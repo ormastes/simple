@@ -18,6 +18,10 @@ use app.llm_caret.workbench.session_contract.{
 }
 use app.llm_caret.workbench.roster_order.{roster_order}
 use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io_runtime.{read_file_text, file_exists}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.a2ui_bridge.{extension_a2ui_mount}
 use common.ui.widget.{UITree}
 use std.common.ui.a2ui.types.{
     a2ui_basic_catalog_id,
@@ -33,6 +37,7 @@ use std.common.ui.a2ui.screen_table.{KeyedCollectionView}
 use std.common.ui.a2ui.surface_state.{
     A2uiSurfaceRegistry,
     a2ui_surface_to_ui_tree,
+    a2ui_surface_to_html,
     a2ui_op_to_json,
     a2ui_admit_wire_json
 }
@@ -84,6 +89,7 @@ pub class CaretA2uiHost:
     selected_key: text
     last_outcome_summary: text
     handler_variant_label: text
+    action_variants: [IdeA2uiHandlerVariant]
     next_grant_seq: i64
 
     static fn create(
@@ -143,6 +149,7 @@ pub class CaretA2uiHost:
             selected_key: "",
             last_outcome_summary: "Draft",
             handler_variant_label: "v1_standard",
+            action_variants: [],
             next_grant_seq: 1
         ))
 
@@ -179,8 +186,29 @@ pub class CaretA2uiHost:
 
         val status_txt = caret_status_summary(qres.collection.order.len(), d.manager_status)
         var sel_summary = "No agent selected"
-        if d.selected >= 0 and d.selected < sessions.len():
-            sel_summary = sessions[d.selected].label
+        if self.selected_key != "":
+            var found_kb = false
+            var bi = 0
+            while bi < self.key_bindings.len():
+                if self.key_bindings[bi].opaque_key == self.selected_key:
+                    sel_summary = self.key_bindings[bi].label
+                    found_kb = true
+                    break
+                bi = bi + 1
+            if not found_kb:
+                self.selected_key = ""
+        if self.selected_key == "" and d.selected >= 0 and d.selected < d.agents.len():
+            val wanted_id = d.agents[d.selected].agent_id
+            var found_sess = false
+            var si = 0
+            while si < sessions.len():
+                if sessions[si].id.value == wanted_id:
+                    sel_summary = sessions[si].label
+                    found_sess = true
+                    break
+                si = si + 1
+            if not found_sess:
+                sel_summary = wanted_id + " (" + d.agents[d.selected].spec + ")"
         val preview_txt = caret_selected_preview(d.screen, pane_authorized, 16384)
 
         val comp_rev = self.runtime.revisions.composition_revision
@@ -212,6 +240,38 @@ pub class CaretA2uiHost:
             case None: return Err("caret_surface_missing")
         a2ui_surface_to_ui_tree(surf)
 
+    me register_action_variant(
+        variant_label: text,
+        abi_tag: text,
+        handler: fn(text, [A2uiObjectEntry], i64) -> Result<text, text>
+    ) -> Result<bool, text>:
+        if variant_label == "" or abi_tag == "":
+            return Err("invalid_action_variant")
+        val variant = IdeA2uiHandlerVariant(
+            variant_label: variant_label,
+            abi_tag: abi_tag,
+            handler: handler
+        )
+        var replaced = false
+        var vi = 0
+        while vi < self.action_variants.len():
+            if self.action_variants[vi].variant_label == variant_label:
+                self.action_variants[vi] = variant
+                replaced = true
+                break
+            vi = vi + 1
+        if not replaced:
+            self.action_variants.push(variant)
+        Ok(true)
+
+    fn _find_action_variant_idx(self, label: text) -> i64:
+        var i = 0
+        while i < self.action_variants.len():
+            if self.action_variants[i].variant_label == label:
+                return i
+            i = i + 1
+        -1
+
     # Dispatch an action under a request-boundary `aspect_dynload_lifecycle_v1` lease.
     me dispatch_action(
         action_name: text,
@@ -226,7 +286,24 @@ pub class CaretA2uiHost:
         val gen_tag = "[gen=" + lease.aspect_lease.generation.to_string() + ":" + self.handler_variant_label + "]"
 
         var result: Result<CommandOutcome, text> = Err("unknown_caret_action:" + action_name)
-        if action_name == "caret.select":
+        val custom_idx = if self.handler_variant_label != "v1_standard":
+            self._find_action_variant_idx(self.handler_variant_label)
+        else:
+            -1
+        if custom_idx >= 0:
+            val cb = self.action_variants[custom_idx].handler
+            match cb(action_name, args, now_ms):
+                case Ok(cb_summary):
+                    self.last_outcome_summary = cb_summary + " " + gen_tag
+                    result = Ok(CommandOutcome(
+                        request_id: request_id, command_id: action_name,
+                        delivery: CommandDeliveryState.Acknowledged,
+                        summary: self.last_outcome_summary, error_code: "",
+                        domain_revision: self.runtime.revisions.data_revision + 1
+                    ))
+                case Err(cb_err):
+                    result = Err(cb_err)
+        elif action_name == "caret.select":
             match app_schema_validate_args(caret_schema_select_args(), args):
                 case Err(e):
                     result = Ok(CommandOutcome(
@@ -315,6 +392,11 @@ pub class CaretA2uiHost:
 
     # Hot-swap handler generation while preserving active surface, drafts, and session state.
     me hot_swap_handler(new_variant_label: text, candidate_abi_tag: text) -> Result<i64, text>:
+        if new_variant_label.trim() == "":
+            return Err("missing_hotswap_variant")
+        val v_idx = self._find_action_variant_idx(new_variant_label)
+        if v_idx >= 0 and self.action_variants[v_idx].abi_tag != candidate_abi_tag:
+            return Err("handler_variant_abi_mismatch:" + self.action_variants[v_idx].abi_tag)
         val new_gen = self.runtime.handler_owner.hot_swap_generation(candidate_abi_tag)?
         self.handler_variant_label = new_variant_label
         self.runtime.revisions.code_generation = new_gen
@@ -325,6 +407,18 @@ pub class CaretA2uiHost:
         self.runtime.admit_screen_composition(
             self.gate, self.compose_grant, self.principal_id, sdn_table_source, 64, now_ms
         )
+
+    # Hot-reload a `.screen.sdn` composition from disk, failing closed on missing/invalid SDN.
+    me hot_reload_screen_from_file(path: text, now_ms: i64) -> Result<i64, text>:
+        val trimmed = path.trim()
+        if trimmed == "":
+            return Err("missing_screen_file_path")
+        if not file_exists(trimmed):
+            return Err("screen_file_not_found:" + trimmed)
+        val sdn_src = read_file_text(trimmed)
+        if sdn_src.trim() == "":
+            return Err("empty_screen_file:" + trimmed)
+        self.update_screen_dynamically(sdn_src, now_ms)
 
     # Export bounded standard A2UI v1.0 wire JSON messages (`sendDataModel: false`).
     fn export_wire_messages(collections: [KeyedCollectionView]) -> Result<[text], text>:
@@ -354,6 +448,23 @@ pub class CaretA2uiHost:
         if self.key_bindings.len() == 0:
             return ""
         self.key_bindings[0].opaque_key
+
+    pub fn selected_agent_id(self) -> text:
+        if self.selected_key == "":
+            return ""
+        var bi = 0
+        while bi < self.key_bindings.len():
+            if self.key_bindings[bi].opaque_key == self.selected_key:
+                return self.key_bindings[bi].session.value
+            bi = bi + 1
+        ""
+
+    pub fn render_live_html(self) -> Result<text, text>:
+        val owner = "caret_app:" + self.session_name
+        val surf = match self.surface_registry.get_surface(owner, self.surface_id):
+            case Some(s): s
+            case None: return Err("caret_surface_missing")
+        a2ui_surface_to_html(surf)
 
     fn code_generation(self) -> i64:
         self.runtime.current_code_generation()
@@ -471,6 +582,8 @@ pub fn cs_resolve_ui_mode(args: [text]) -> text:
             return "a2ui"
         if a == "--a2ui-json":
             return "a2ui_json"
+        if a == "--a2ui-html":
+            return "a2ui_html"
         if a == "--gui-frame-once":
             return "gui_frame_once"
         if a == "--gui":
@@ -487,10 +600,101 @@ pub fn cs_resolve_ui_mode(args: [text]) -> text:
         return "a2ui"
     if env_mode == "a2ui_json":
         return "a2ui_json"
+    if env_mode == "a2ui_html":
+        return "a2ui_html"
     if env_mode == "gui":
         if has_frame_once:
             return "gui_frame_once"
         return "gui"
     "tui"
 
-export CaretA2uiHost, cs_gui_roster_indices, cs_agent_to_session_view, cs_dashboard_session_views, cs_resolve_ui_mode
+pub fn caret_ide_default_action_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    if action_name == "caret.select":
+        app_schema_validate_args(caret_schema_select_args(), args)?
+        val key = match a2ui_obj_get(args, "key"):
+            case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+            case A2uiArgPresence.Omitted: ""
+        return Ok("caret.select:" + key)
+    if action_name == "caret.refresh":
+        app_schema_validate_args(caret_schema_refresh_args(), args)?
+        val search = match a2ui_obj_get(args, "search"):
+            case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+            case A2uiArgPresence.Omitted: ""
+        return Ok("caret.refresh:" + search)
+    Err("unknown_caret_action:" + action_name)
+
+fn _caret_mount_ide_surface(
+    ext_host_opt: ExtensionHost?,
+    ide_host: IdeA2uiHost,
+    view_id: text,
+    principal_id: text,
+    issuer_secret: text,
+    read_only: bool,
+    now_ms: i64
+) -> Result<i64, text>:
+    val policy = caret_default_authority_policy()?
+    var gate = AuthorityGate.new(policy, issuer_secret)?
+    val iface = caret_register_app_interface()?
+    val compose_grant = gate.mint_grant(
+        principal_id, view_id, "caret.ui",
+        [AppOpKind.Compose], ["workspace"],
+        false, "n_caret_ide_compose_" + view_id, now_ms + 3600000
+    )?
+    val initial_sdn = if read_only: caret_readonly_screen_sdn_v1() else: caret_screen_sdn_v1()
+    val initial_variant = IdeA2uiHandlerVariant(
+        variant_label: "v1_standard",
+        abi_tag: "caret_handler_abi_v1",
+        handler: caret_ide_default_action_handler
+    )
+    match ext_host_opt:
+        case Some(ext_host):
+            extension_a2ui_mount(
+                ext_host,
+                ide_host,
+                "caret.workbench",
+                view_id,
+                principal_id,
+                gate,
+                compose_grant,
+                iface,
+                initial_sdn,
+                "caret_handler_abi_v1",
+                initial_variant,
+                now_ms
+            )
+        case None:
+            ide_host.mount_surface(
+                "caret.workbench",
+                view_id,
+                principal_id,
+                gate,
+                compose_grant,
+                iface,
+                initial_sdn,
+                "caret_handler_abi_v1",
+                initial_variant,
+                now_ms
+            )
+
+pub fn caret_mount_into_ide_a2ui_host(
+    ide_host: IdeA2uiHost,
+    view_id: text,
+    principal_id: text,
+    issuer_secret: text,
+    read_only: bool,
+    now_ms: i64
+) -> Result<i64, text>:
+    _caret_mount_ide_surface(None, ide_host, view_id, principal_id, issuer_secret, read_only, now_ms)
+
+pub fn caret_extension_mount_into_ide_a2ui_host(
+    ext_host: ExtensionHost,
+    ide_host: IdeA2uiHost,
+    view_id: text,
+    principal_id: text,
+    issuer_secret: text,
+    read_only: bool,
+    now_ms: i64
+) -> Result<i64, text>:
+    _caret_mount_ide_surface(Some(ext_host), ide_host, view_id, principal_id, issuer_secret, read_only, now_ms)
+
+export CaretA2uiHost, cs_gui_roster_indices, cs_agent_to_session_view, cs_dashboard_session_views, cs_resolve_ui_mode, caret_ide_default_action_handler, caret_mount_into_ide_a2ui_host, caret_extension_mount_into_ide_a2ui_host

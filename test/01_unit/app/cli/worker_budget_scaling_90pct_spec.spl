@@ -3,11 +3,15 @@ use app.io.env_ops.{env_get, env_set, env_unset}
 use std.common.config_core.host_config.{host_config_entries, host_config_resolve}
 use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limits_cache_reset_v1}
 use app.cli.shard_mem_clamp.{shard_tree_headroom_kib_for_pct_v1, shard_host_ram_ceiling_kib_v1,
-    shard_threads_mem_cap, shard_linux_meminfo_field_kb_v1, SHARD_HIR_WORKER_KB_V1,
-    BUILD_MEMORY_RESERVE_CAP_KIB_V1}
+    shard_threads_mem_cap, shard_threads_mem_cap_for_v1, shard_linux_meminfo_field_kb_v1,
+    SHARD_HIR_WORKER_KB_V1, BUILD_MEMORY_RESERVE_CAP_KIB_V1}
 use app.cli.file_worker_pool_refusal.{file_worker_pool_admission_usable_kb_v1,
     file_worker_pool_admission_usable_kb_for_pct_v1,
-    file_worker_pool_unit_admission_usable_kb_v1}
+    file_worker_pool_unit_admission_usable_kb_v1,
+    file_worker_pool_unit_scaled_price_v1,
+    FileWorkerUnitPriceV1, FileWorkerUnitScaleBoundsV1,
+    FILE_WORKER_UNIT_WORKER_KB_V1, FILE_WORKER_UNIT_LARGE_TARGET_KB_V1,
+    FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1}
 use compiler.driver.driver_build.parallel.{ParallelBuildConfig}
 use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_for_v1}
 
@@ -81,3 +85,29 @@ describe "worker and memory budget scaling up to 90% host RAM":
         val _s = env_set("SIMPLE_HOST_TREE_RSS_HOST_PCT", "88")
         expect(host_limit_i64("tree_rss_host_pct", 0)).to_equal(88)
         val _u = env_unset("SIMPLE_HOST_TREE_RSS_HOST_PCT")
+
+    it "lifts 60% haircut and avoids double-deducting reserve on 64-core 60.5 GiB host with tree_rss_host_pct=65":
+        val total_60g = 63449060
+        val headroom = total_60g / 4
+        val pct65_usable = file_worker_pool_admission_usable_kb_for_pct_v1(
+            50 * GIB, 0, 0, 0, headroom, 65, total_60g)
+        # 50 GiB - 15.13 GiB = 34.87 GiB, capped by 65% * 60.5 GiB = 39.33 GiB (no 60% haircut)
+        expect(pct65_usable).to_equal(50 * GIB - headroom)
+        # Standalone calibrated: 56 GiB free, 65% * 60.5 GiB = 39.33 GiB ceiling, 1 GiB parent:
+        # ceiling reserves only parent (38.33 GiB -> 9 x 4 GiB workers), NOT double-deducting headroom.
+        val standalone_64 = shard_threads_mem_cap_for_v1(
+            64, 4 * GIB, 1 * GIB, 56 * GIB, 0, 0, 0, headroom, 65, total_60g, true)
+        expect(standalone_64).to_equal(9)
+        # Tree-capped with tree_rss_host_pct=65 also uses calibrated admission instead of 60% haircut.
+        val tree_64 = shard_threads_mem_cap_for_v1(
+            64, 4 * GIB, 1 * GIB, 56 * GIB, 48 * GIB, 0, 48 * GIB, headroom, 65, total_60g, true)
+        expect(tree_64).to_equal(9)
+        # Unit pool scales unmeasured 6 GiB price to 4 GiB for large closures and 2 GiB for <=256 modules.
+        val unit_big = file_worker_pool_unit_scaled_price_v1(
+            FileWorkerUnitPriceV1(budget_kb: FILE_WORKER_UNIT_WORKER_KB_V1, explicit: false),
+            FileWorkerUnitScaleBoundsV1(usable_kb: 44 * GIB, modules: 4207))
+        expect(unit_big.budget_kb).to_equal(FILE_WORKER_UNIT_LARGE_TARGET_KB_V1)
+        val unit_small = file_worker_pool_unit_scaled_price_v1(
+            FileWorkerUnitPriceV1(budget_kb: FILE_WORKER_UNIT_WORKER_KB_V1, explicit: false),
+            FileWorkerUnitScaleBoundsV1(usable_kb: 44 * GIB, modules: 120))
+        expect(unit_small.budget_kb).to_equal(FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1)

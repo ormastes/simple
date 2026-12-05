@@ -1,0 +1,228 @@
+"""
+## Purpose and audience
+Purpose: an absolutely positioned box is placed against the padding box of
+its NEAREST POSITIONED ANCESTOR (CSS 2.2 10.1), not its direct parent, when
+static boxes sit in between: px and `%` insets through one and two static
+ancestors, `right` / `bottom` anchoring, the static position when every
+inset is auto, `position:fixed` inside a relative box (the viewport), a
+transformed static ancestor (a containing block for abspos descendants), and
+an abspos box whose own containing block is an abspos box behind a static
+wrapper. Companion of `abspos_percent_insets_containing_block_chrome159_spec.spl`
+(direct-parent containing blocks).
+Audience: layout (`simple_web_html_layout_renderer_layout_engine.spl`
+`abspos_containing_block_pass`).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu`, the page in a 400x250 iframe (its viewport),
+`getBoundingClientRect` of each 20x10 leaf, measured 2026-11-29. Every
+container is `position:absolute` 150x40, padding 5px, border 2px (padding
+box 160x50 at border-box + 2). Device px = CSS px x K.
+
+| case | Chrome CSS (x, y) | Simple k=1 base e0de1598836 |
+|------|-------------------|-----------------------------|
+| A `left:10px;top:4px` through 1 static (margin-left 30, padding-top 6) | 22, 11 | see AC |
+| B `left:10%;top:10%` through 2 static | 228, 12 | see AC |
+| C `right:10px;bottom:5px` through 1 static | 142, 102 | see AC |
+| D no insets (static position) through 1 static | 247, 78 | see AC |
+| E fixed `left:10%;top:52%` in a relative box | 40, 130 | see AC |
+| F `left:5px;top:5px` under a static `transform:translateX(0)` box | 262, 137 | see AC |
+| G `right:10%;bottom:10%` through 2 static | 136, 222 | see AC |
+| H `right:5px;bottom:5px`, its block an abspos box behind a static wrapper | 297, 207 | see AC |
+"""
+
+"""
+Traceability: REQ-WEB-001 — the containing block of an absolutely positioned box is its nearest positioned ancestor's padding box (CSS 2.2 10.1).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.c{{position:absolute;width:150px;height:40px;padding:5px;border:2px solid #ccc}}.a{{position:absolute;width:20px;height:10px}}</style></head><body><div class=\"c\" style=\"left:10px;top:5px\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"A\" class=\"a\" style=\"left:10px;top:4px;background:#aa0000\"></div></div></div><div class=\"c\" style=\"left:210px;top:5px\"><div style=\"margin-left:30px;padding-top:6px\"><div style=\"margin-left:7px;padding-top:3px\"><div id=\"B\" class=\"a\" style=\"left:10%;top:10%;background:#0000aa\"></div></div></div></div><div class=\"c\" style=\"left:10px;top:65px\"><div style=\"margin-left:30px;padding-top:6px;height:10px\"><div id=\"C\" class=\"a\" style=\"right:10px;bottom:5px;background:#0000aa\"></div></div></div><div class=\"c\" style=\"left:210px;top:65px\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"D\" class=\"a\" style=\"background:#aa0000\"></div></div></div><div class=\"c\" style=\"left:10px;top:125px;position:relative\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"E\" class=\"a\" style=\"position:fixed;left:10%;top:52%;background:#aa0000\"></div></div></div><div class=\"c\" style=\"left:210px;top:125px\"><div style=\"margin-left:40px;width:100px;height:30px;transform:translateX(0px)\"><div style=\"margin-left:10px\"><div id=\"F\" class=\"a\" style=\"left:5px;top:5px;background:#0000aa\"></div></div></div></div><div class=\"c\" style=\"left:10px;top:185px\"><div style=\"margin-left:30px;padding-top:6px\"><div style=\"margin-left:7px;padding-top:3px\"><div id=\"G\" class=\"a\" style=\"right:10%;bottom:10%;background:#0000aa\"></div></div></div></div><div class=\"c\" style=\"left:210px;top:185px\"><div style=\"margin-left:20px\"><div id=\"M\" style=\"position:absolute;left:10px;top:5px;width:100px;height:30px\"><div style=\"margin-left:30px\"><div id=\"H\" class=\"a\" style=\"right:5px;bottom:5px;background:#aa0000\"></div></div></div></div></div></body></html>"
+
+var g_p4: [u32] = []
+var g_p1: [u32] = []
+
+fn _pp(k: i32) -> [u32]:
+    if k == 4:
+        if g_p4.len() == 0:
+            g_p4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_p4
+    if g_p1.len() == 0:
+        g_p1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_p1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+# "x0..x1 y0..y1" device bounding box of colour want in a CSS rect.
+fn _bbox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pp(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _cases(k: i32) -> text:
+    val a = _bbox(k, 0, 0, 200, 60, "R")
+    val b = _bbox(k, 200, 0, 400, 60, "B")
+    val c = _bbox(k, 0, 60, 200, 120, "B")
+    val d = _bbox(k, 200, 60, 400, 120, "R")
+    val e = _bbox(k, 0, 120, 200, 180, "R")
+    val f = _bbox(k, 200, 120, 400, 180, "B")
+    val g = _bbox(k, 0, 180, 200, 250, "B")
+    val h = _bbox(k, 200, 180, 400, 250, "R")
+    "{a} | {b} | {c} | {d} | {e} | {f} | {g} | {h}"
+
+describe "An abspos box is placed against its nearest positioned ancestor (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_cases(4)).to_equal("88..167 44..83 | 912..991 48..87 | 568..647 408..447 | 988..1067 312..351 | 160..239 520..559 | 1048..1127 548..587 | 544..623 888..927 | 1188..1267 828..867")
+    it "AC-2: k=1":
+        expect(_cases(1)).to_equal("22..41 11..20 | 228..247 12..21 | 142..161 102..111 | 247..266 78..87 | 40..59 130..139 | 262..281 137..146 | 136..155 222..231 | 297..316 207..216")
+
+# Sizing and auto-height containing blocks through a static wrapper. Same
+# oracle and containers: I `left:10px`, top auto, is (22, 18) -- x from the
+# containing block, y the static position; J `left:0;top:0;width:50%` is
+# (212, 7) 80 wide (50% of the 160 px padding box, not of the 125 px
+# wrapper); K `left:10px;right:10px;width:auto` is (22, 67) 140 wide; L
+# `right:0;bottom:5px` in an auto-height (40 px content) block at (210, 65)
+# is (352, 102); N `left:0;top:10%` in the same shape at (10, 135) is
+# (12, 142).
+val PAGE2: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.c{{position:absolute;width:150px;height:40px;padding:5px;border:2px solid #ccc}}.a{{position:absolute;width:20px;height:10px}}</style></head><body><div class=\"c\" style=\"left:10px;top:5px\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"I\" class=\"a\" style=\"left:10px;background:#aa0000\"></div></div></div><div class=\"c\" style=\"left:210px;top:5px\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"J\" class=\"a\" style=\"left:0;top:0;width:50%;background:#0000aa\"></div></div></div><div class=\"c\" style=\"left:10px;top:65px\"><div style=\"margin-left:30px;padding-top:6px\"><div id=\"K\" class=\"a\" style=\"left:10px;right:10px;width:auto;top:0;background:#0000aa\"></div></div></div><div class=\"c\" style=\"left:210px;top:65px;height:auto\"><div style=\"margin-left:30px\"><div style=\"height:40px\"></div><div id=\"L\" class=\"a\" style=\"right:0;bottom:5px;background:#aa0000\"></div></div></div><div class=\"c\" style=\"left:10px;top:135px;height:auto\"><div style=\"margin-left:30px\"><div style=\"height:40px\"></div><div id=\"N\" class=\"a\" style=\"left:0;top:10%;background:#aa0000\"></div></div></div></body></html>"
+
+var g_q4: [u32] = []
+var g_q1: [u32] = []
+
+fn _pq(k: i32) -> [u32]:
+    if k == 4:
+        if g_q4.len() == 0:
+            g_q4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE2, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_q4
+    if g_q1.len() == 0:
+        g_q1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE2, CSS_W, CSS_H, 1, "cpu_simd")
+    g_q1
+
+fn _bbox2(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pq(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _sizing_cases(k: i32) -> text:
+    val i = _bbox2(k, 0, 0, 200, 60, "R")
+    val j = _bbox2(k, 200, 0, 400, 60, "B")
+    val kk = _bbox2(k, 0, 60, 200, 120, "B")
+    val l = _bbox2(k, 200, 60, 400, 130, "R")
+    val n = _bbox2(k, 0, 130, 200, 200, "R")
+    "{i} | {j} | {kk} | {l} | {n}"
+
+describe "An abspos box sizes against its nearest positioned ancestor (Chrome 159)":
+    it "AC-3: k=4":
+        expect(_sizing_cases(4)).to_equal("88..167 72..111 | 848..1167 28..67 | 88..647 268..307 | 1408..1487 408..447 | 48..127 568..607")
+    it "AC-4: k=1":
+        expect(_sizing_cases(1)).to_equal("22..41 18..27 | 212..291 7..16 | 22..161 67..76 | 352..371 102..111 | 12..31 142..151")
+
+# The reported probe and the initial containing block, with the default
+# 8 px body margin. Same oracle: P, the literal probe (`position:relative;
+# padding:20px;width:200px;height:100px` in flow, a `margin-left:30px`
+# wrapper, `left:10%;top:10%`), is (32, 22) -- 24, 14 from the relative
+# box; Q `left:0;bottom:0;width:50%` in the same wrapper is (8, 138) 120
+# wide; S `right:0;top:0;width:25%` inside an item of a relative 200 px
+# flex container is (158, 148) 50 wide; T `right:10px;top:200px` and U
+# `left:0;top:215px;width:50%` under a static `margin-left:40px` wrapper
+# with no positioned ancestor are (370, 200) and (0, 215) 200 wide -- the
+# initial containing block is the 400x250 viewport.
+val PAGE3: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{background:#fff;font:16px/24px 'Liberation Sans'}}.a{{position:absolute;width:10px;height:10px}}</style></head><body><div style=\"position:relative;padding:20px;width:200px;height:100px\"><div style=\"margin-left:30px\"><div id=\"P\" class=\"a\" style=\"left:10%;top:10%;background:#aa0000\"></div><div id=\"Q\" class=\"a\" style=\"left:0;bottom:0;width:50%;background:#0000aa\"></div></div></div><div style=\"display:flex;position:relative;width:200px;height:40px\"><div style=\"width:100px\"><div id=\"S\" class=\"a\" style=\"right:0;top:0;width:25%;background:#0000aa\"></div></div></div><div style=\"margin-left:40px\"><div id=\"T\" class=\"a\" style=\"right:10px;top:200px;width:20px;background:#aa0000\"></div><div id=\"U\" class=\"a\" style=\"left:0;top:215px;width:50%;background:#0000aa\"></div></div></body></html>"
+
+var g_r4: [u32] = []
+var g_r1: [u32] = []
+
+fn _pr(k: i32) -> [u32]:
+    if k == 4:
+        if g_r4.len() == 0:
+            g_r4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE3, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_r4
+    if g_r1.len() == 0:
+        g_r1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE3, CSS_W, CSS_H, 1, "cpu_simd")
+    g_r1
+
+fn _bbox3(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pr(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _icb_cases(k: i32) -> text:
+    val p = _bbox3(k, 0, 0, 400, 60, "R")
+    val q = _bbox3(k, 0, 120, 150, 150, "B")
+    val s = _bbox3(k, 150, 140, 400, 170, "B")
+    val t = _bbox3(k, 200, 190, 400, 210, "R")
+    val u = _bbox3(k, 0, 210, 400, 230, "B")
+    "{p} | {q} | {s} | {t} | {u}"
+
+describe "The reported probe, a flex containing block and the initial containing block (Chrome 159)":
+    it "AC-5: k=4":
+        expect(_icb_cases(4)).to_equal("128..167 88..127 | 32..511 552..591 | 632..831 592..631 | 1480..1559 800..839 | 0..799 860..899")
+    it "AC-6: k=1":
+        expect(_icb_cases(1)).to_equal("32..41 22..31 | 8..127 138..147 | 158..207 148..157 | 370..389 200..209 | 0..199 215..224")

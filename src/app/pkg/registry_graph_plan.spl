@@ -1,0 +1,344 @@
+# Metadata discovery under one already verified snapshot/policy. No archive
+# bytes, package execution, generation preparation or activation belongs here.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection, PackageReleaseArtifacts}
+use app.pkg.registry_dependency.{PackageRegistryDependency, registry_dependency_applies_to_host}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, solve_registry_package_graph}
+use app.pkg.registry_install.{PackageRegistryInstallPlan, PackageRegistryMetadataSource,
+    read_registry_install_catalog, read_registry_install_sidecar}
+use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, PackageReleaseShardCatalog,
+    lookup_package_release_shard, registry_release_shard_key, package_release_archive_endpoint}
+use app.pkg.registry_snapshot.{PackageSnapshotReference, PackageShardRequest, bind_package_snapshot_shard}
+use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use std.io_runtime.{time_now_monotonic_ms}
+
+val REGISTRY_GRAPH_PLAN_PACKAGE_LIMIT = 256
+val REGISTRY_GRAPH_PLAN_RELEASE_LIMIT = 512
+val REGISTRY_GRAPH_PLAN_CATALOG_LIMIT = 64
+val REGISTRY_GRAPH_PLAN_METADATA_LIMIT = 67108864
+val REGISTRY_GRAPH_PLAN_CATALOG_RESERVATION = 1048640
+val REGISTRY_GRAPH_PLAN_DEADLINE_MS = 120000
+
+pub struct PackageRegistryGraphInstallPlan:
+    root: PackageRegistryInstallPlan
+    nodes: [PackageRegistryInstallPlan]
+    graph: PackageRegistryGraph
+
+struct RegistryGraphBoundRelease:
+    reference: PackageReleaseShardReference
+    sidecar: PackageReleaseSidecar
+
+struct RegistryGraphPackageRequest:
+    name: text
+    kind: text
+
+struct RegistryGraphPlanClock:
+    anchor_unix_seconds: i64
+    started_monotonic_ms: i64
+
+enum RegistryGraphEligibility:
+    Eligible(PackageReleaseSidecar)
+    Refused(text)
+
+# Pass prior exact lock selections only for packages not explicitly requested
+# for update. The solver may abandon any preference to satisfy current policy,
+# target compatibility or transitive constraints; frozen replay remains separate.
+pub fn plan_authenticated_registry_graph(root: PackageRegistryInstallPlan,
+        root_sidecar: PackageReleaseSidecar, root_catalog: PackageReleaseShardCatalog,
+        snapshot: PackageSnapshotReference, source: PackageRegistryMetadataSource,
+        host: PackageArchiveHost, preferred: [PackageArchiveSelection] = []) -> Result<PackageRegistryGraphInstallPlan, text>:
+    val policy = root.policy_context.policy
+    _graph_require_snapshot_policy(snapshot, policy, root.policy_context.now_unix_seconds)?
+    val started = time_now_monotonic_ms()
+    if started < 0:
+        return Err("Registry graph planning requires an available monotonic clock")
+    val clock = RegistryGraphPlanClock(anchor_unix_seconds: root.policy_context.now_unix_seconds,
+        started_monotonic_ms: started)
+    val root_identity = root.selection.identity
+    val root_key = registry_release_shard_key(root_identity.name)?
+    _graph_require_catalog(root_catalog, snapshot, root_key)?
+    val root_reference = lookup_package_release_shard(root_catalog, root_identity)?
+    if not _graph_same_release_reference(root_reference, root.policy_context.release):
+        return Err("Exact graph root release differs from its authenticated catalog reference")
+    _graph_require_sidecar(root_sidecar, root_reference)?
+    val root_context = PackageInstallPolicyContext(policy: policy, release: root_reference,
+        now_unix_seconds: _graph_plan_now(clock)?)
+    require_package_variant_host(root.selection.artifact.variant, host)?
+    require_registry_install_policy(root.selection, root_context)?
+    package_release_archive_endpoint(root_reference, root.selection)?
+    _graph_require_root_edges(root_sidecar.dependencies, root_identity.registry, host.triple)?
+
+    var catalogs = [root_catalog]
+    var releases = [RegistryGraphBoundRelease(reference: root_reference, sidecar: root_sidecar)]
+    var completed: Dict<text, bool> = {}
+    var completed_count = 0
+    var pending: [RegistryGraphPackageRequest] = []
+    pending = _graph_enqueue_requests(pending, completed, completed_count, root_sidecar.dependencies,
+        root_identity.name, host.triple)?
+    # Charge the maximum shard body plus its 64-byte signature before each new
+    # read, and signed sidecar lengths before their reads. This is not a
+    # total-network-byte or RSS claim: headers have separate transport bounds;
+    # parsed
+    # models additionally owe the explicit package/release/catalog count caps.
+    if root_reference.sidecar.length < 1 or root_reference.sidecar.length > 1048576:
+        return Err("Registry graph root sidecar length exceeds its authenticated metadata bound")
+    var metadata_bytes = REGISTRY_GRAPH_PLAN_CATALOG_RESERVATION + root_reference.sidecar.length
+    var last_refusal = ""
+    while pending.len() > 0:
+        _graph_plan_now(clock)?
+        val index = _graph_next_request_index(pending)
+        val request = pending[index]
+        var remaining: [RegistryGraphPackageRequest] = []
+        for current in 0..pending.len():
+            if current != index:
+                remaining.push(pending[current])
+        pending = remaining
+        val request_key = request.name + "/" + request.kind
+        completed[request_key] = true
+        completed_count = completed_count + 1
+        val shard_key = registry_release_shard_key(request.name)?
+        # A missing shard in the signed snapshot is authenticated absence, not
+        # a reason to refresh the snapshot or substitute another authority.
+        val present = match snapshot.shards.get(shard_key):
+            case None: false
+            case Some(_): true
+        if not present:
+            continue
+        var cached: PackageReleaseShardCatalog? = None
+        for catalog in catalogs:
+            if catalog.shard == shard_key:
+                cached = Some(catalog)
+        val catalog = match cached:
+            case Some(value): value
+            case None:
+                if catalogs.len() >= REGISTRY_GRAPH_PLAN_CATALOG_LIMIT:
+                    return Err("Registry graph discovery exceeds its 64-catalog limit")
+                if metadata_bytes > REGISTRY_GRAPH_PLAN_METADATA_LIMIT - REGISTRY_GRAPH_PLAN_CATALOG_RESERVATION:
+                    return Err("Registry graph discovery exceeds its 64 MiB metadata-body budget")
+                metadata_bytes = metadata_bytes + REGISTRY_GRAPH_PLAN_CATALOG_RESERVATION
+                val shard_request = PackageShardRequest(shard: shard_key, minimum_generation: 0, previous_sha256: None)
+                val value = read_registry_install_catalog(source, snapshot, shard_request)?
+                _graph_require_catalog(value, snapshot, shard_key)?
+                catalogs.push(value)
+                value
+        # The complete catalog was authenticated/validated once by its owner.
+        # Filter typed identities here: alternative package kinds may belong to
+        # branches the solver rejects, and must not fail unrelated branches.
+        for reference in catalog.releases:
+            val identity = reference.sidecar.identity
+            if identity.name != request.name or identity.kind != request.kind:
+                continue
+            if _graph_find_bound_release(releases, identity).?:
+                continue
+            if releases.len() >= REGISTRY_GRAPH_PLAN_RELEASE_LIMIT:
+                return Err("Registry graph discovery exceeds its 512-release limit")
+            if reference.sidecar.length < 1 or reference.sidecar.length > 1048576:
+                return Err("Registry graph sidecar length exceeds its authenticated metadata bound")
+            if metadata_bytes > REGISTRY_GRAPH_PLAN_METADATA_LIMIT - reference.sidecar.length:
+                return Err("Registry graph discovery exceeds its 64 MiB metadata-body budget")
+            metadata_bytes = metadata_bytes + reference.sidecar.length
+            val sidecar = read_registry_install_sidecar(source, reference)?
+            _graph_require_sidecar(sidecar, reference)?
+            val context = PackageInstallPolicyContext(policy: policy, release: reference,
+                now_unix_seconds: _graph_plan_now(clock)?)
+            val eligible = _graph_policy_eligible_sidecar(sidecar, context, root.selection.artifact.variant.profile, host)?
+            match eligible:
+                case RegistryGraphEligibility.Refused(reason):
+                    last_refusal = identity.name + "@" + identity.version + ": " + reason
+                    continue
+                case RegistryGraphEligibility.Eligible(candidate):
+                    releases.push(RegistryGraphBoundRelease(reference: reference, sidecar: candidate))
+                    # An unsupported branch can never be selected. Keep its
+                    # typed edge evidence for solver diagnostics/backtracking,
+                    # but do not fetch its foreign authority or compiler tool.
+                    if _graph_supported_branch(candidate.dependencies, root_identity.registry, host.triple):
+                        pending = _graph_enqueue_requests(pending, completed, completed_count, candidate.dependencies,
+                            root_identity.name, host.triple)?
+    _graph_plan_now(clock)?
+    var candidates: [PackageReleaseSidecar] = []
+    for index in 1..releases.len():
+        candidates.push(releases[index].sidecar)
+    val graph = match solve_registry_package_graph(root.selection, root_sidecar, candidates, host, preferred):
+        case Ok(value): value
+        case Err(reason):
+            if last_refusal != "":
+                return Err(reason + "; metadata eligibility: " + last_refusal)
+            return Err(reason)
+    var nodes: [PackageRegistryInstallPlan] = []
+    var exact_root: PackageRegistryInstallPlan? = None
+    for selection in graph.nodes:
+        val bound = match _graph_find_bound_release(releases, selection.identity):
+            case Some(value): value
+            case None: return Err("Solved graph node is missing its authenticated release reference")
+        if selection.sidecar_sha256 != bound.reference.sidecar.sha256:
+            return Err("Solved graph node changed its authenticated sidecar identity")
+        val context = PackageInstallPolicyContext(policy: policy, release: bound.reference,
+            now_unix_seconds: _graph_plan_now(clock)?)
+        require_package_variant_host(selection.artifact.variant, host)?
+        require_registry_install_policy(selection, context)?
+        package_release_archive_endpoint(bound.reference, selection)?
+        val plan = PackageRegistryInstallPlan(selection: selection, policy_context: context)
+        nodes.push(plan)
+        if _graph_plan_same_identity(selection.identity, root_identity):
+            exact_root = Some(plan)
+    # The final check progresses the trusted clock across metadata transfer and
+    # solving, rather than reusing the original timestamp as a timeless lease.
+    val final_now = _graph_plan_now(clock)?
+    for plan in nodes:
+        require_registry_install_policy(plan.selection, PackageInstallPolicyContext(policy: policy,
+            release: plan.policy_context.release, now_unix_seconds: final_now))?
+    match exact_root:
+        case Some(root_plan): Ok(PackageRegistryGraphInstallPlan(root: root_plan, nodes: nodes, graph: graph))
+        case None: Err("Solved graph did not retain the exact authenticated root")
+
+fn _graph_require_snapshot_policy(snapshot: PackageSnapshotReference, policy: PackageRegistryPolicy,
+        now: i64) -> Result<(), text>:
+    if now <= 0 or now < snapshot.now_unix_seconds or now >= snapshot.expires_unix_seconds or
+            now >= policy.expires_unix_seconds:
+        return Err("Registry graph snapshot or policy is expired, or its trusted clock moved backwards")
+    if policy.registry != snapshot.registry or policy.snapshot_sha256 != snapshot.sha256 or
+            policy.generation != snapshot.generation or policy.revision != snapshot.policy_revision or
+            policy.expires_unix_seconds > snapshot.expires_unix_seconds:
+        return Err("Registry graph requires one verified snapshot and its exact policy")
+    Ok(())
+
+fn _graph_require_catalog(catalog: PackageReleaseShardCatalog, snapshot: PackageSnapshotReference,
+        key: text) -> Result<(), text>:
+    val bound = bind_package_snapshot_shard(snapshot, PackageShardRequest(shard: key, minimum_generation: 0, previous_sha256: None))?
+    if catalog.registry != snapshot.registry or catalog.shard != key or catalog.sha256 != bound.expected_sha256 or
+            catalog.snapshot_sha256 != snapshot.sha256 or catalog.releases.len() > 512:
+        return Err("Registry graph catalog differs from its pinned snapshot shard")
+    for release in catalog.releases:
+        if release.sidecar.identity.registry != snapshot.registry or release.shard_sha256 != catalog.sha256 or
+                release.snapshot_sha256 != snapshot.sha256 or release.generation != snapshot.generation or
+                release.policy_revision != snapshot.policy_revision or release.expires_unix_seconds > snapshot.expires_unix_seconds:
+            return Err("Registry graph release escaped its authenticated snapshot catalog")
+    Ok(())
+
+fn _graph_require_sidecar(sidecar: PackageReleaseSidecar, release: PackageReleaseShardReference) -> Result<(), text>:
+    if not _graph_plan_same_identity(sidecar.artifacts.identity, release.sidecar.identity) or
+            sidecar.artifacts.sidecar_sha256 != release.sidecar.sha256:
+        return Err("Registry graph sidecar differs from its authenticated release binding")
+    Ok(())
+
+fn _graph_policy_eligible_sidecar(sidecar: PackageReleaseSidecar, context: PackageInstallPolicyContext,
+        profile: text, host: PackageArchiveHost) -> Result<RegistryGraphEligibility, text>:
+    var allowed: [PackageArchiveCandidate] = []
+    var refusal = "No compatible artifact for the requested host, profile and phase"
+    for candidate in sidecar.artifacts.candidates:
+        if candidate.variant.profile != profile or candidate.variant.phase.?:
+            continue
+        match require_package_variant_host(candidate.variant, host):
+            case Err(reason):
+                refusal = reason
+                continue
+            case Ok(_): ()
+        val selection = PackageArchiveSelection(identity: sidecar.artifacts.identity,
+            sidecar_sha256: sidecar.artifacts.sidecar_sha256, artifact: candidate)
+        match require_registry_install_policy(selection, context):
+            case Err(reason):
+                if reason.starts_with("Registry policy denies this "):
+                    refusal = reason
+                    continue
+                return Err(reason)
+            case Ok(_): ()
+        package_release_archive_endpoint(context.release, selection)?
+        allowed.push(candidate)
+    if allowed.len() == 0:
+        return Ok(RegistryGraphEligibility.Refused(refusal))
+    val artifacts = PackageReleaseArtifacts(identity: sidecar.artifacts.identity,
+        sidecar_sha256: sidecar.artifacts.sidecar_sha256, candidates: allowed,
+        dependency_free: sidecar.artifacts.dependency_free)
+    Ok(RegistryGraphEligibility.Eligible(PackageReleaseSidecar(artifacts: artifacts, dependencies: sidecar.dependencies)))
+
+fn _graph_require_root_edges(dependencies: [PackageRegistryDependency], registry: text, host: text) -> Result<(), text>:
+    var domains: Dict<text, text> = {}
+    for dependency in dependencies:
+        if not registry_dependency_applies_to_host(dependency, host):
+            continue
+        if dependency.registry != registry:
+            return Err("Registry graph root has an unsupported foreign authority dependency: " + dependency.registry + ":" + dependency.name)
+        if dependency.kind == "compiler":
+            return Err("Registry graph compiler dependency requires an explicit phase contract: " + dependency.name)
+        val domain = dependency.kind + "/" + dependency.role
+        if domains.contains_key(dependency.name):
+            if domains[dependency.name] != domain:
+                return Err("Registry graph root requires divergent kind/role variants: " + dependency.name)
+        else:
+            domains[dependency.name] = domain
+    Ok(())
+
+fn _graph_supported_branch(dependencies: [PackageRegistryDependency], registry: text, host: text) -> bool:
+    var domains: Dict<text, text> = {}
+    for dependency in dependencies:
+        if not registry_dependency_applies_to_host(dependency, host):
+            continue
+        if dependency.registry != registry or dependency.kind == "compiler":
+            return false
+        val domain = dependency.kind + "/" + dependency.role
+        if domains.contains_key(dependency.name):
+            if domains[dependency.name] != domain:
+                return false
+        else:
+            domains[dependency.name] = domain
+    true
+
+fn _graph_enqueue_requests(pending: [RegistryGraphPackageRequest], completed: Dict<text, bool>,
+        completed_count: i64, dependencies: [PackageRegistryDependency], root_name: text,
+        host: text) -> Result<[RegistryGraphPackageRequest], text>:
+    var next: [RegistryGraphPackageRequest] = []
+    for request in pending:
+        next.push(request)
+    for dependency in dependencies:
+        if dependency.name == root_name or not registry_dependency_applies_to_host(dependency, host):
+            continue
+        val key = dependency.name + "/" + dependency.kind
+        if completed.contains_key(key):
+            continue
+        var exists = false
+        for request in next:
+            if request.name == dependency.name and request.kind == dependency.kind:
+                exists = true
+        if not exists:
+            if next.len() + completed_count >= REGISTRY_GRAPH_PLAN_PACKAGE_LIMIT:
+                return Err("Registry graph discovery exceeds its 256-package request limit")
+            next.push(RegistryGraphPackageRequest(name: dependency.name, kind: dependency.kind))
+    Ok(next)
+
+fn _graph_next_request_index(pending: [RegistryGraphPackageRequest]) -> i64:
+    var best = 0
+    for index in 1..pending.len():
+        if pending[index].name < pending[best].name or
+                (pending[index].name == pending[best].name and pending[index].kind < pending[best].kind):
+            best = index
+    best
+
+fn _graph_find_bound_release(releases: [RegistryGraphBoundRelease], identity: PackageDescriptorIdentity) -> RegistryGraphBoundRelease?:
+    for release in releases:
+        if _graph_plan_same_identity(release.reference.sidecar.identity, identity):
+            return Some(release)
+    None
+
+fn _graph_same_release_reference(left: PackageReleaseShardReference, right: PackageReleaseShardReference) -> bool:
+    _graph_plan_same_identity(left.sidecar.identity, right.sidecar.identity) and
+        left.sidecar.sha256 == right.sidecar.sha256 and left.sidecar.length == right.sidecar.length and
+        left.shard_sha256 == right.shard_sha256 and left.snapshot_sha256 == right.snapshot_sha256 and
+        left.publisher_id == right.publisher_id and left.generation == right.generation and
+        left.policy_revision == right.policy_revision and left.expires_unix_seconds == right.expires_unix_seconds
+
+fn _graph_plan_same_identity(left: PackageDescriptorIdentity, right: PackageDescriptorIdentity) -> bool:
+    left.registry == right.registry and left.name == right.name and left.version == right.version and left.kind == right.kind
+
+fn _graph_plan_now(clock: RegistryGraphPlanClock) -> Result<i64, text>:
+    val monotonic = time_now_monotonic_ms()
+    if monotonic < clock.started_monotonic_ms:
+        return Err("Registry graph monotonic clock moved backwards")
+    val elapsed = monotonic - clock.started_monotonic_ms
+    if elapsed >= REGISTRY_GRAPH_PLAN_DEADLINE_MS:
+        return Err("Registry graph metadata planning exceeded its 120-second deadline")
+    val seconds = elapsed / 1000
+    if clock.anchor_unix_seconds > 9223372036854775807 - seconds:
+        return Err("Registry graph trusted-clock progression overflowed")
+    Ok(clock.anchor_unix_seconds + seconds)

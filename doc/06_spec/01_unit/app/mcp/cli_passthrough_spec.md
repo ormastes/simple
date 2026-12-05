@@ -48,7 +48,7 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val args = _append_cli_args_for_name("", "{\"name\":\"MyFeature\"}", "simple_feature_gen")
+val args = _cli_args_for_name("", "{\"name\":\"MyFeature\"}", "simple_feature_gen")
 val has_name_val = args.contains("MyFeature")
 expect(has_name_val).to_equal(false)
 ```
@@ -64,8 +64,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val args = _append_cli_args_for_name("", "{}", "simple_feature_gen")
-expect(args).to_equal("")
+val args = _cli_args_for_name("", "{}", "simple_feature_gen")
+expect(args).to_equal([])
 ```
 
 </details>
@@ -81,7 +81,7 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val args = _append_cli_args_for_name("", "{\"name\":\"MyTask\"}", "simple_task_gen")
+val args = _cli_args_for_name("", "{\"name\":\"MyTask\"}", "simple_task_gen")
 val has_name_val = args.contains("MyTask")
 expect(has_name_val).to_equal(false)
 ```
@@ -97,8 +97,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val args = _append_cli_args_for_name("", "{}", "simple_task_gen")
-expect(args).to_equal("")
+val args = _cli_args_for_name("", "{}", "simple_task_gen")
+expect(args).to_equal([])
 ```
 
 </details>
@@ -114,8 +114,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val args = _append_cli_args_for_name("", "{\"path\":\"src/foo/bar.spl\"}", "simple_spec_gen")
-expect(args.contains("src/foo/bar.spl")).to_equal(true)
+val args = _cli_args_for_name("", "{\"path\":\"src/app/mcp/cli_passthrough.spl\"}", "simple_spec_gen")
+expect(args.contains("src/app/mcp/cli_passthrough.spl")).to_equal(true)
 ```
 
 </details>
@@ -161,10 +161,8 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val cmd = _append_cli_args_for_name("timeout 120 bin/simple test", "{\"timeout\":\"60;rm -rf /\",\"path\":\"test/unit/foo.spl\"}", "simple_test")
-expect(cmd).to_contain("test/unit/foo.spl")
-expect(cmd).to_contain("--timeout 60")
-expect(cmd.contains("60;rm")).to_equal(false)
+val argv = _cli_args_for_name("test", "{\"timeout\":\"60;rm -rf /\",\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\"}", "simple_test")
+expect(argv).to_equal(["test", "test/01_unit/app/mcp/cli_passthrough_spec.spl", "--timeout", "60"])
 ```
 
 </details>
@@ -178,8 +176,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val cmd = _append_cli_args_for_name("timeout 270 bin/simple test", "{\"timeout\":\"240\",\"path\":\"test/unit/foo.spl\"}", "simple_test")
-expect(cmd).to_contain("--timeout 240")
+val argv = _cli_args_for_name("test", "{\"timeout\":\"240\",\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\"}", "simple_test")
+expect(argv).to_equal(["test", "test/01_unit/app/mcp/cli_passthrough_spec.spl", "--timeout", "240"])
 ```
 
 </details>

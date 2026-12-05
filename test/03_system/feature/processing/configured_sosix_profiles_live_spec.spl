@@ -1,0 +1,185 @@
+"""Switch one prepared scan descriptor from CPU to the physical Vulkan ring."""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+
+describe "Configured SOSIX scan profiles":
+    it "keeps identical stable row IDs and changes the execution receipt":
+        # @req PX-02 PX-04 PX-05 PX-07 PX-09
+        step("Use the configured CPU reference and retain its ticket")
+        val session = SosixCapabilityRef(slot: 17, generation: 1)
+        val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
+            [0xffffffffu32, 0u32, 0x80000000u32, 0xfffffffeu32], 0x80000000u32, 0xffffffffu32))
+        var cpu = processing_open_configured_sosix(session, 3).unwrap()
+        val cpu_plan = cpu.prepare(operation).unwrap()
+        val cpu_ticket = cpu.submit(cpu_plan).unwrap()
+        val cpu_result = cpu.take_result(cpu_ticket).unwrap()
+        expect(cpu_result.origin).to_equal(ProcessingBackendOrigin.Host)
+        match cpu_result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2, 3])
+            case _: fail("the CPU scan returned a different result kind")
+        expect(cpu.shutdown()).to_equal(true)
+
+        step("Prepare the same operation on a leased physical Vulkan device")
+        expect(vulkan_init()).to_equal(true)
+        var vulkan = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 3).unwrap()
+        expect(vulkan_shutdown()).to_equal(false)
+        val busy = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 4)
+        expect(busy.unwrap_err()).to_equal("vulkan-ring-unavailable")
+        expect(vulkan.submit(cpu_plan).unwrap_err()).to_equal("processing-plan-profile-mismatch")
+        val ticket = vulkan.submit(vulkan.prepare(operation).unwrap()).unwrap()
+        expect(vulkan.take_result(ticket).is_err()).to_equal(true)
+        expect(vulkan.observe(cpu_ticket).is_err()).to_equal(true)
+
+        step("Observe the Vulkan receipt and consume its result")
+        var attempts = 0
+        var terminal = false
+        while not terminal and attempts < 200000:
+            match vulkan.observe(ticket).unwrap():
+                case ProcessingObservation.Terminal(_): terminal = true
+                case ProcessingObservation.Pending: pass
+                case _: fail("the Vulkan provider did not establish completion")
+            attempts = attempts + 1
+        expect(terminal).to_equal(true)
+        val result = vulkan.take_result(ticket).unwrap()
+        expect(result.origin).to_equal(ProcessingBackendOrigin.VulkanThenHost)
+        expect(result.completion.completion.transferred).to_equal(24u64)
+        match result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2, 3])
+            case _: fail("the Vulkan scan returned a different result kind")
+        match result.device:
+            case ProcessingDeviceEvidence.Vulkan(identity):
+                expect(identity.device_uuid.len()).to_equal(32)
+                expect(identity.driver_uuid.len()).to_equal(32)
+            case _: fail("the Vulkan result had no physical device identity")
+        expect(vulkan.take_result(ticket).is_err()).to_equal(true)
+        expect(vulkan.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
+
+    it "keeps the previous Vulkan ticket and lease live across a switch to CPU":
+        # @req PX-04 PX-05 PX-07 PX-09
+        step("Submit on the strict Vulkan profile before preparing the CPU generation")
+        expect(vulkan_init()).to_equal(true)
+        val session = SosixCapabilityRef(slot: 22, generation: 1)
+        val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32([7u32, 1u32, 7u32, 4u32], 7u32, 7u32))
+        var old = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanStrict, 3).unwrap()
+        val old_ticket = old.submit(old.prepare(operation).unwrap()).unwrap()
+        expect(old.take_result(old_ticket).is_err()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+
+        step("Run the same operation through CPU while the old ticket is retained")
+        var cpu = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 3).unwrap()
+        val cpu_ticket = cpu.submit(cpu.prepare(operation).unwrap()).unwrap()
+        expect(cpu_ticket.operation.slot).to_equal(old_ticket.operation.slot)
+        expect(cpu_ticket.operation.generation).to_equal(old_ticket.operation.generation)
+        expect(cpu_ticket.binding.provider_generation == old_ticket.binding.provider_generation).to_equal(false)
+        expect(cpu.observe(old_ticket).is_err()).to_equal(true)
+        expect(old.observe(cpu_ticket).is_err()).to_equal(true)
+        val cpu_result = cpu.take_result(cpu_ticket).unwrap()
+        expect(cpu_result.origin).to_equal(ProcessingBackendOrigin.Host)
+        match cpu_result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2])
+            case _: fail("switched CPU operation returned the wrong payload")
+        expect(cpu.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+
+        step("Consume the old result through its original provider and retire the lease")
+        var terminal = false
+        for attempt in 0..200000:
+            if terminal: break
+            match old.observe(old_ticket).unwrap():
+                case ProcessingObservation.Terminal(_): terminal = true
+                case ProcessingObservation.Pending: pass
+                case _: fail("switching did not preserve the old completion authority")
+        expect(terminal).to_equal(true)
+        val old_result = old.take_result(old_ticket).unwrap()
+        expect(old_result.origin).to_equal(ProcessingBackendOrigin.Vulkan)
+        expect(old_result.completion.completion.transferred).to_equal(16u64)
+        expect(old_result.device_readback_bytes.unwrap()).to_equal(12u64)
+        match old_result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2])
+            case _: fail("retained Vulkan operation returned the wrong payload")
+        expect(old.take_result(old_ticket).is_err()).to_equal(true)
+        expect(old.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
+
+describe "Portable legacy placement through configured SOSIX":
+    it "lets a hybrid profile keep a host stage while strict CUDA rejects it":
+        # @req PX-02 PX-04 PX-07 PX-09 REQ-TILE-013
+        val session = SosixCapabilityRef(slot: 18, generation: 1)
+        val operation = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 7u32))
+        step("Prepare the portable fill through the CUDA hybrid owner")
+        var hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 4).unwrap()
+        val plan = hybrid.prepare(operation).unwrap()
+        val ticket = hybrid.submit(plan).unwrap()
+        expect(ticket.operation.generation).to_equal(1u32)
+        expect(hybrid.submit(plan).is_err()).to_equal(true)
+
+        step("Consume a host receipt without a device identity")
+        val result = hybrid.take_result(ticket).unwrap()
+        expect(result.origin).to_equal(ProcessingBackendOrigin.Host)
+        expect(result.completion.completion.transferred).to_equal(12u64)
+        match result.output:
+            case ProcessingCpuOutput.Legacy(values): expect(values).to_equal([7u32, 7u32, 7u32])
+            case _: fail("the host placement returned a different result kind")
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: fail("a portable host stage cannot claim device origin")
+        expect(hybrid.take_result(ticket).is_err()).to_equal(true)
+        expect(hybrid.shutdown()).to_equal(true)
+
+        step("Reject the same fill under the strict native placement requirement")
+        var strict = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 4).unwrap()
+        expect(strict.prepare(operation).unwrap_err()).to_equal("processing-cuda-operation-unsupported")
+        expect(strict.shutdown()).to_equal(true)
+
+    it "keeps optional U32 joins portable across both Hybrid owners":
+        # @req DF-07 PX-02 PX-05 PX-07
+        step("Prepare the same stable Full join on the CUDA and Vulkan Hybrid profiles")
+        expect(vulkan_init()).to_equal(true)
+        val session = SosixCapabilityRef(slot: 29, generation: 1)
+        val left = ProcessingDbJoinU32Column(values: [7u32, 7u32, 9u32], present: [true, false, true])
+        val right = ProcessingDbJoinU32Column(values: [7u32, 7u32, 8u32], present: [true, false, true])
+        for profile in [ProcessingBackendProfile.CudaHybrid, ProcessingBackendProfile.VulkanHybrid]:
+            var owner = ConfiguredSosixProcessingExecutor.open(session, profile, 4).unwrap()
+            val capped = ProcessingCpuOperation.JoinU32(ProcessingDbJoinU32Ir(
+                left: left, right: right, kind: ProcessingDbJoinKind.Full, match_missing: true, max_pairs: 3))
+            expect(owner.submit(owner.prepare(capped).unwrap()).unwrap_err()).to_equal("db-join-output-limit")
+
+            step("Consume the host result without claiming device execution or using the rejected generation")
+            val full = ProcessingCpuOperation.JoinU32(ProcessingDbJoinU32Ir(
+                left: left, right: right, kind: ProcessingDbJoinKind.Full, match_missing: true, max_pairs: 4))
+            val ticket = owner.submit(owner.prepare(full).unwrap()).unwrap()
+            expect(ticket.operation.generation).to_equal(1u32)
+            val result = owner.take_result(ticket).unwrap()
+            expect(result.completion.completion.transferred).to_equal(64u64)
+            expect(result.origin).to_equal(ProcessingBackendOrigin.Host)
+            expect(result.device_readback_bytes.unwrap()).to_equal(0u64)
+            match result.device:
+                case ProcessingDeviceEvidence.NoDevice: pass
+                case _: fail("the host join reported a device execution")
+            match result.output:
+                case ProcessingCpuOutput.JoinU32(pairs):
+                    expect(pairs.len()).to_equal(4)
+                    if pairs.len() == 4:
+                        expect(pairs[0].left.unwrap()).to_equal(0)
+                        expect(pairs[0].right.unwrap()).to_equal(0)
+                        expect(pairs[1].left.unwrap()).to_equal(1)
+                        expect(pairs[1].right.unwrap()).to_equal(1)
+                        expect(pairs[2].left.unwrap()).to_equal(2)
+                        expect(pairs[2].right.is_none()).to_equal(true)
+                        expect(pairs[3].left.is_none()).to_equal(true)
+                        expect(pairs[3].right.unwrap()).to_equal(2)
+                case _: fail("the Full join returned a different output kind")
+            expect(owner.take_result(ticket).is_err()).to_equal(true)
+            expect(owner.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)

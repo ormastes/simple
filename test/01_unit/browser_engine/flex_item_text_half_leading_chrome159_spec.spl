@@ -1,0 +1,138 @@
+"""
+## Purpose and audience
+Purpose: Pin that the text of an inline element that is a flex or grid item
+sits in its line box by HALF-LEADING, like the text of a block. A flex or
+grid item is blockified (CSS Display 3 section 2.7), so its `<span>` is the
+block container of its own line, not an inline box on a parent line. The
+engine kept the span's `display: inline` and gave its text no half-leading.
+In catalog `css-layout` the `column-gap` / `row-gap` examples
+(`<div style="display:flex"><span>First</span><span>Second</span></div>`)
+painted their text and underline 3 px above Chrome 159. AC-10/11 pin the
+second half of the same example: a row item's text starts its line at the
+item's exact (LayoutUnit) left edge, not at the whole px the box snapped to.
+Audience: browser-engine flex / inline-layout maintainers.
+
+Chrome oracle (Chrome 159, `--disable-gpu`, Range.getClientRects of each
+element's contents, page `*{box-sizing:border-box}body{margin:0;font:16px/1.5
+sans-serif}`, Liberation Sans):
+
+| item                                   | box y | text rect top |
+|----------------------------------------|-------|---------------|
+| row flex `<span>`                      | 0     | 3             |
+| column flex `<span>`                   | 24    | 27            |
+| `align-items:center` span, 40 px row   | 56    | 59            |
+| grid `<span>`                          | 88    | 91            |
+| row flex `<span>`, `line-height:2`     | 112   | 119           |
+| bare text in a flex row                | 144   | 147           |
+| span with 4 px padding and 1 px border | 168   | 176           |
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-INLINE-HALF-LEADING-001 — a blockified flex / grid item's text takes the half-leading of its own line.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.io_runtime.{file_exists}
+# Explicit cpu_simd: "auto" can resolve to the qualcomm backend, which has no
+# LCD path, and these ACs pin Chrome LCD pixels. vulkan gives the same frames.
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+
+val VW: i32 = 900
+val VH: i32 = 760
+val HEAD: text = "<html><head><style>*{box-sizing:border-box}body{margin:0;font:16px/1.5 sans-serif}</style></head><body>"
+val BODY: text = "<div style=\"display:flex;column-gap:12px\"><span id=\"a\">First</span><span id=\"b\">Second</span></div>" +
+    "<div style=\"display:flex;flex-direction:column\"><span id=\"c\">First</span></div>" +
+    "<div style=\"display:flex;align-items:center;height:40px\"><span id=\"d\">First</span></div>" +
+    "<div style=\"display:grid\"><span id=\"e\">First</span></div>" +
+    "<div style=\"display:flex;line-height:2\"><span id=\"f\">First</span></div>" +
+    "<div id=\"g\" style=\"display:flex\">Plain</div>" +
+    "<div style=\"display:flex\"><span id=\"h\" style=\"padding:4px;border:1px solid\">Pad</span></div>"
+
+fn probe(id: text, name: text) -> text:
+    simple_web_layout_debug_layout_by_id(HEAD + BODY + "</body></html>", VW, VH, id, name)
+
+describe "a flex / grid item span's text is half-leaded in its own line":
+    it "AC-1: control — the first row flex span box starts at y=0":
+        step("Chrome 159: span box y 0, h 24")
+        expect(probe("a", "y")).to_equal("0")
+
+    it "AC-2: a row flex span's text sits 3 px below its box top":
+        step("Chrome 159: text rect top 3")
+        expect(probe("a", "text_y")).to_equal("3")
+
+    it "AC-3: the second row flex span takes the same half-leading":
+        step("Chrome 159: text rect top 3")
+        expect(probe("b", "text_y")).to_equal("3")
+
+    it "AC-4: a column flex span's text is half-leaded":
+        step("Chrome 159: box y 24, text rect top 27")
+        expect(probe("c", "text_y")).to_equal("27")
+
+    it "AC-5: a centred flex span's text is half-leaded":
+        step("Chrome 159: box y 56 in a 40 px row, text rect top 59")
+        expect(probe("d", "text_y")).to_equal("59")
+
+    it "AC-6: a grid span's text is half-leaded":
+        step("Chrome 159: box y 88, text rect top 91")
+        expect(probe("e", "text_y")).to_equal("91")
+
+    it "AC-7: a 32 px line-height flex span's text is half-leaded by 7":
+        step("Chrome 159: box y 112, text rect top 119")
+        expect(probe("f", "text_y")).to_equal("119")
+
+    it "AC-8: bare text in a flex row is half-leaded":
+        step("Chrome 159: anonymous item y 144, text rect top 147")
+        expect(probe("g", "text_y")).to_equal("147")
+
+    it "AC-9: a padded, bordered flex span's text is inside its frame and half-leaded":
+        step("Chrome 159: box y 168, text rect top 176 (1 border + 4 padding + 3)")
+        expect(probe("h", "text_y")).to_equal("176")
+
+# The second item of `First` / `Second` (12 px gap) starts at 43.109375 in
+# Chrome 159; its glyphs round from that pen, not from the whole-px 43.
+# Chrome 159 `--disable-gpu`, 1x, 200 px viewport, row 10 (span item) and
+# row 34 (div item) of `Second`: (63) f0c085, (64) 3b264c, (65) 7cc0f2,
+# (69) 757392, (71) e2b272. Base painted (63) cc8859 and (65) b6e3ff.
+val PEN_PAGE: text = "<html><head><style>*{box-sizing:border-box}body{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#ffffff}</style></head><body>" +
+    "<div style=\"display:flex;column-gap:12px\"><span>First</span><span>Second</span></div>" +
+    "<div style=\"display:flex;column-gap:12px\"><span>First</span><div>Second</div></div></body></html>"
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val PEN_W: i32 = 200
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+fn _near(px: [u32], x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * PEN_W + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > 8: ok = false
+        shift = shift + 8u32
+    ok
+
+describe "a row flex item's text starts at the item's exact left edge":
+    it "AC-10: a span item after a fractional item takes the exact pen":
+        if not file_exists(SANS):
+            skip("flex_item_text_half_leading_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PEN_PAGE, PEN_W, 50, "cpu_simd")
+        expect(_near(px, 63, 10, 0xf0c085u32)).to_equal(true)
+        expect(_near(px, 64, 10, 0x3b264cu32)).to_equal(true)
+        expect(_near(px, 65, 10, 0x7cc0f2u32)).to_equal(true)
+        expect(_near(px, 69, 10, 0x757392u32)).to_equal(true)
+        expect(_near(px, 71, 10, 0xe2b272u32)).to_equal(true)
+
+    it "AC-11: a div item after a fractional item takes the exact pen":
+        if not file_exists(SANS):
+            skip("flex_item_text_half_leading_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PEN_PAGE, PEN_W, 50, "cpu_simd")
+        expect(_near(px, 63, 34, 0xf0c085u32)).to_equal(true)
+        expect(_near(px, 65, 34, 0x7cc0f2u32)).to_equal(true)
+        expect(_near(px, 71, 34, 0xe2b272u32)).to_equal(true)

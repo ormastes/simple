@@ -8,6 +8,11 @@ ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || {
     echo "push-must-check: FAIL — cannot canonicalize repository root" >&2
     exit 1
 }
+_mc_host_lib="$ROOT/scripts/lib/host.shs"
+[ -r "$_mc_host_lib" ] || _mc_host_lib="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)/scripts/lib/host.shs"
+[ -r "$_mc_host_lib" ] || { echo "push-must-check: ERROR — nothing was checked (missing $_mc_host_lib)" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$_mc_host_lib"
 LEDGER_REL=${MUST_CHECK_LEDGER_REL:-doc/08_tracking/check/must_check_db.sdn}
 MANIFEST_REL=${MUST_CHECK_MANIFEST_REL:-config/check/must_check_gates.sdn}
 SELF_REL=scripts/check/check-push-must-pass.shs
@@ -31,8 +36,9 @@ EVIDENCE_REV=""
 #   Darwin: additionally floored at x4 (see below)
 must_check_default_budget_s() {
     _bf=1
-    case "$(uname -s 2>/dev/null)" in
-        MINGW*|MSYS*|CYGWIN*) _bf=6 ;;
+    _mc_os=$(host_os 2>/dev/null || printf unknown)
+    case "$_mc_os" in
+        windows) _bf=6 ;;
         *)
             _bl=""
             if [ -r /proc/loadavg ]; then
@@ -43,7 +49,7 @@ must_check_default_budget_s() {
                 _bl=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }')
             fi
             if [ -n "$_bl" ]; then
-                _bn=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+                _bn=$(host_ncpu 2>/dev/null || echo 1)
                 _bf=$(awk -v l="${_bl:-0}" -v n="${_bn:-1}" 'BEGIN { if (n < 1) n = 1; f = int((2 * l + n - 1) / n); if (f < 1) f = 1; if (f > 6) f = 6; print f }')
             fi
             ;;
@@ -52,8 +58,8 @@ must_check_default_budget_s() {
     # 146k-file tree): push-tree-size alone took 31.6s wall at 30% CPU
     # (APFS-bound git ls-tree), so every push ERRORed at 10s. Darwin gets a
     # x4 floor on top of the load factor, clamped to the same x6 ceiling.
-    case "$(uname -s 2>/dev/null)" in
-        Darwin) _bf=$(( _bf < 4 ? 4 : _bf )) ;;
+    case "$_mc_os" in
+        macos) _bf=$(( _bf < 4 ? 4 : _bf )) ;;
     esac
     echo $(( 10 * _bf ))
 }
@@ -134,14 +140,19 @@ esac
 fingerprint_rev() {
     _rev=$1
     _tree=$(mktemp) || return 1
-    git -C "$ROOT" ls-tree -r "$_rev" -- src scripts config test rules.sdl doc/07_guide doc/00_llm_process doc/glossary.md >"$_tree" 2>/dev/null || { rm -f "$_tree"; return 1; }
-    sed "\|[[:space:]]$LEDGER_REL$|d" "$_tree" | sha256sum | awk '{print $1}'
+    _tree_filt=$(mktemp) || { rm -f "$_tree"; return 1; }
+    git -C "$ROOT" ls-tree -r "$_rev" -- src scripts config test rules.sdl doc/07_guide doc/00_llm_process doc/glossary.md >"$_tree" 2>/dev/null || { rm -f "$_tree" "$_tree_filt"; return 1; }
+    sed "\|[[:space:]]$LEDGER_REL$|d" "$_tree" >"$_tree_filt"
     _rc=$?
-    rm -f "$_tree"
+    if [ "$_rc" -eq 0 ]; then
+        host_sha256_file "$_tree_filt"
+        _rc=$?
+    fi
+    rm -f "$_tree" "$_tree_filt"
     return "$_rc"
 }
 
-hash_file() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
+hash_file() { host_sha256_file "$1"; }
 
 resolve_evidence_path() {
     _candidate=$1
@@ -177,7 +188,15 @@ hash_resolved_evidence() {
     if [ "$ALLOW_EXTERNAL_EVIDENCE" -eq 1 ]; then
         EVIDENCE_SHA=$(hash_file "$EVIDENCE_PATH") || return 1
     else
-        EVIDENCE_SHA=$(git -C "$ROOT" show "$EVIDENCE_REV:$EVIDENCE_REL" 2>/dev/null | sha256sum | awk '{print $1}') || return 1
+        _ev_tmp=$(mktemp) || return 1
+        if ! git -C "$ROOT" show "$EVIDENCE_REV:$EVIDENCE_REL" >"$_ev_tmp" 2>/dev/null; then
+            rm -f "$_ev_tmp"
+            return 1
+        fi
+        EVIDENCE_SHA=$(host_sha256_file "$_ev_tmp")
+        _ev_rc=$?
+        rm -f "$_ev_tmp"
+        [ "$_ev_rc" -eq 0 ] || return 1
     fi
 }
 
@@ -343,12 +362,25 @@ ledger_is_unpromoted_at_rev() {
 # with whatever budget is left. An overrun is NEVER a pass: the gate is killed,
 # MUST_CHECK_BUDGET_OVERRUN is set, and the caller exits 2 with an ERROR verdict.
 # Slower gates live in the `local` tier of config/check/must_check_gates.sdn.
-push_now_ms() {
-    _ms=$(date +%s%N 2>/dev/null)
-    case "$_ms" in
-        *[!0-9]*|'') echo $(( $(date +%s) * 1000 )) ;;
-        *) echo $(( _ms / 1000000 )) ;;
-    esac
+_clock_lib="$ROOT/scripts/check/lib/gate-clock.shs"
+if [ ! -r "$_clock_lib" ]; then
+    echo "push-must-check: ERROR — nothing was checked (missing elapsed clock helper)" >&2
+    exit 2
+fi
+. "$_clock_lib"
+
+push_elapsed_ms() {
+    if gate_clock_read_ms && [ -n "$1" ] && [ -n "$GATE_CLOCK_MS" ] && [ "$GATE_CLOCK_MS" -ge "$1" ]; then
+        PUSH_ELAPSED_MS=$(( GATE_CLOCK_MS - $1 ))
+        # Both proc samples are truncated to centiseconds. Charge the possible
+        # rounding loss so consecutive gates cannot gain time from truncation.
+        [ "$GATE_CLOCK_BACKEND" != uptime ] || PUSH_ELAPSED_MS=$(( PUSH_ELAPSED_MS + 9 ))
+    else
+        # No elapsed measurement can restore budget. A blocking gate already
+        # ran under timeout; reserve the remaining budget before any next gate.
+        echo "push-must-check: NOTE — elapsed clock unavailable or moved backwards; timing unavailable" >&2
+        PUSH_ELAPSED_MS=${2:-$MUST_CHECK_BUDGET_MS}
+    fi
 }
 
 # Deferred-parallel blocking gates (2026-10-24). Within run_manifest_push_gates
@@ -367,7 +399,8 @@ push_gate_defer_begin() {
     PUSH_PAR_DIR=""
     [ "${SIMPLE_PUSH_SEQUENTIAL_GATES:-0}" = 1 ] && return 0
     PUSH_PAR_DIR=$(mktemp -d) || { PUSH_PAR_DIR=""; return 0; }
-    PUSH_PAR_T0=$(push_now_ms)
+    gate_clock_read_ms || :
+    PUSH_PAR_T0=$GATE_CLOCK_MS
     PUSH_PAR_LEFT=$(( MUST_CHECK_BUDGET_MS - MUST_CHECK_BUDGET_SPENT_MS ))
     PUSH_PAR_N=0
     : > "$PUSH_PAR_DIR/jobs"
@@ -403,7 +436,8 @@ push_gate_defer_collect() {
             _dc_fail=1; continue
         fi
         wait "$_dc_pid"; _dc_rc=$?
-        _dc_ms=$(( $(push_now_ms) - PUSH_PAR_T0 ))
+        push_elapsed_ms "$PUSH_PAR_T0"
+        _dc_ms=$PUSH_ELAPSED_MS
         cat "$_dc_out" 2>/dev/null
         MUST_CHECK_BLOCKING_RUN=$(( MUST_CHECK_BLOCKING_RUN + 1 ))
         echo "push-must-check: gate $_dc_id exit=$_dc_rc ${_dc_ms}ms (parallel batch, budget ${MUST_CHECK_BUDGET_MS}ms)" >&2
@@ -418,7 +452,8 @@ push_gate_defer_collect() {
                 _dc_fail=1 ;;
         esac
     done < "$_dc_jobs"
-    MUST_CHECK_BUDGET_SPENT_MS=$(( MUST_CHECK_BUDGET_SPENT_MS + $(push_now_ms) - PUSH_PAR_T0 ))
+    push_elapsed_ms "$PUSH_PAR_T0"
+    MUST_CHECK_BUDGET_SPENT_MS=$(( MUST_CHECK_BUDGET_SPENT_MS + PUSH_ELAPSED_MS ))
     rm -rf "$_dc_dir"
     return "$_dc_fail"
 }
@@ -439,7 +474,8 @@ run_push_gate() {
         push_gate_defer_launch "$_gate_id" "$@"
         return 0
     fi
-    _gate_t0=$(push_now_ms)
+    gate_clock_read_ms || :
+    _gate_t0=$GATE_CLOCK_MS
     if [ "$_gate_blocking" = true ]; then
         _left=$(( MUST_CHECK_BUDGET_MS - MUST_CHECK_BUDGET_SPENT_MS ))
         if [ "$_left" -le 0 ]; then
@@ -449,7 +485,8 @@ run_push_gate() {
         fi
         "$TIMEOUT_BIN" -k 2 "$(( _left / 1000 )).$(printf '%03d' $(( _left % 1000 )))" sh "$@"
         _gate_rc=$?
-        _gate_ms=$(( $(push_now_ms) - _gate_t0 ))
+        push_elapsed_ms "$_gate_t0"
+        _gate_ms=$PUSH_ELAPSED_MS
         MUST_CHECK_BUDGET_SPENT_MS=$(( MUST_CHECK_BUDGET_SPENT_MS + _gate_ms ))
         MUST_CHECK_BLOCKING_RUN=$(( MUST_CHECK_BLOCKING_RUN + 1 ))
         echo "push-must-check: gate $_gate_id exit=$_gate_rc ${_gate_ms}ms (blocking budget ${MUST_CHECK_BUDGET_SPENT_MS}/${MUST_CHECK_BUDGET_MS}ms)" >&2
@@ -465,7 +502,8 @@ run_push_gate() {
         # Per-gate wall time on every push, so the cost of the push tier is
         # measurable from any push log instead of by re-running it (until
         # 2026-09-23 no push log carried a single duration).
-        echo "push-must-check: gate $_gate_id exit=$_gate_rc $(( $(push_now_ms) - _gate_t0 ))ms (advisory, unbudgeted)" >&2
+        push_elapsed_ms "$_gate_t0" 0
+        echo "push-must-check: gate $_gate_id exit=$_gate_rc ${PUSH_ELAPSED_MS}ms (advisory, unbudgeted)" >&2
     fi
     if [ "$_gate_rc" -eq 0 ]; then
         return 0
@@ -502,7 +540,8 @@ run_three_push_gates_parallel() {
     fi
     _left_s="$(( _left / 1000 )).$(printf '%03d' $(( _left % 1000 )))"
     _pw=$(mktemp -d) || return 1
-    _t0=$(push_now_ms)
+    gate_clock_read_ms || :
+    _t0=$GATE_CLOCK_MS
 
     "$TIMEOUT_BIN" -k 2 "$_left_s" sh "$ROOT/scripts/check/check-tree-size-push.shs" --push-tip "$_p_range" \
         >"$_pw/tree-size.out" 2>&1 &
@@ -520,13 +559,17 @@ run_three_push_gates_parallel() {
     _pid_rt=$!
 
     wait "$_pid_ts"; _rc_ts=$?
-    _ms_ts=$(( $(push_now_ms) - _t0 ))
+    push_elapsed_ms "$_t0"
+    _ms_ts=$PUSH_ELAPSED_MS
     wait "$_pid_cm"; _rc_cm=$?
-    _ms_cm=$(( $(push_now_ms) - _t0 ))
+    push_elapsed_ms "$_t0"
+    _ms_cm=$PUSH_ELAPSED_MS
     wait "$_pid_rt"; _rc_rt=$?
-    _ms_rt=$(( $(push_now_ms) - _t0 ))
+    push_elapsed_ms "$_t0"
+    _ms_rt=$PUSH_ELAPSED_MS
 
-    _batch_ms=$(( $(push_now_ms) - _t0 ))
+    push_elapsed_ms "$_t0"
+    _batch_ms=$PUSH_ELAPSED_MS
     MUST_CHECK_BUDGET_SPENT_MS=$(( MUST_CHECK_BUDGET_SPENT_MS + _batch_ms ))
     MUST_CHECK_BLOCKING_RUN=$(( MUST_CHECK_BLOCKING_RUN + 3 ))
 
@@ -741,7 +784,7 @@ run_manifest_push_gates() {
                 _extern_gap_base=${_range%%..*}
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-interpreter-extern-registry-gap.shs" --scan-only --rev "$_ref" --baseline-rev "$_extern_gap_base" || { rm -f "$_push_rows"; return 1; } ;;
             'push-sffi-v2-authority:ref:sh scripts/check/check-sffi-v2-authority.shs --rev')
-                # ref, not tree, since 2026-09-07. The 46 sub-guards each
+                # ref, not tree, since 2026-09-07. The 44 sub-guards each
                 # resolve their own root from $0, so the wrapper materialises
                 # the revision and executes the COPIES INSIDE it — running
                 # $ROOT/scripts/audit/... with only the cwd changed would read
@@ -1016,6 +1059,13 @@ run_manifest_push_gates() {
                 # rt-dual-implementation row was moved off. See
                 # doc/08_tracking/bug/push_gates_evaluate_working_checkout_not_pushed_commit_2026-09-06.md
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-port-io-single-owner.shs" --rev "$_ref" || { rm -f "$_push_rows"; return 1; } ;;
+            'push-module-decision-coverage:range:sh scripts/check/check-module-decision-coverage.shs --changed {range}')
+                # Advisory (push_blocking=false), diff-scoped: --changed limits the
+                # 95% unit gate to changed functions of modules listed in
+                # config/check/module_decision_coverage.sdn. The selftest runs first
+                # inside the gate on every invocation (minutes on Windows), so this
+                # row must never become blocking in the 20 s push tier.
+                run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-module-decision-coverage.shs" --changed "$_range" || { rm -f "$_push_rows"; return 1; } ;;
             'push-local-ci-receipt-selftest:tree:sh scripts/check/verify-local-ci-receipt.shs --selftest')
                 # Advisory by manifest (push_blocking=false): the verifier lands
                 # in a parallel lane, and a blocking row pointing at a file that
@@ -2026,6 +2076,8 @@ else
     exit 2
 fi
 
+gate_clock_init
+
 # A separate union fixture checks the real 64-commit gate using a local bare
 # remote. No production hooks, refs or gate limits are changed by the fixture.
 if [ "${1:-}" = --self-test-release-union ]; then
@@ -2409,8 +2461,8 @@ if [ "${1:-}" = --self-test ]; then
 
     # Deferred-parallel fixtures: the batch must apply the sequential verdict
     # rules -- a failing, a budget-killed, and an all-pass batch.
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _par_pass_budget_ms=120000; _par_budget_ms=4000; _par_sleep=12 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _par_pass_budget_ms=120000; _par_budget_ms=4000; _par_sleep=12 ;;
         *) _par_pass_budget_ms=5000; _par_budget_ms=1000; _par_sleep=3 ;;
     esac
     printf '#!/bin/sh\nexit 1\n' > "$_tmp/fail-gate.shs"
@@ -2503,8 +2555,8 @@ if [ "${1:-}" = --self-test ]; then
     mkdir -p "$ROOT/scripts/check"
     cp "$_saved_root/scripts/check/check-no-conflict-tree-push.shs" "$ROOT/scripts/check/" || die "rebased fixture guard copy failed"
     printf 'refs/heads/replacement %s refs/heads/old %s\n' "$_rebased_tip" "$_rebased_old" > "$_tmp/rebased/refs"
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _union_budget_ms=180000 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _union_budget_ms=180000 ;;
         *) _union_budget_ms=10000 ;;
     esac
     (
@@ -2523,8 +2575,8 @@ if [ "${1:-}" = --self-test ]; then
     MUST_CHECK_PUSH_REMOTE=origin
     mkdir -p "$_tmp/rebased/slow-bin"
     _real_git=$(command -v git)
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _slow_remote_sleep=150; _slow_remote_bound=90 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _slow_remote_sleep=150; _slow_remote_bound=90 ;;
         *) _slow_remote_sleep=10; _slow_remote_bound=8 ;;
     esac
     cat > "$_tmp/rebased/slow-bin/git" <<SLOW_GIT

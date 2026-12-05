@@ -1,6 +1,40 @@
 # @tag: in-development
 # @cover src/lib/nogc_sync_mut/sffi/collection_capture.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_set_filter.spl
+"""# Shared filter selectivity capture
+
+## Purpose and audience
+For the collection owners of `src/lib/nogc_sync_mut/sffi/collection_capture.spl`
+and the adaptive set filter in `adaptive_set_filter.spl`. It pins the measured
+load contract REQ-PSC-003: a completed filter publishes its selectivity
+(accepted over evaluated, in millionths) to the shared bounded capture for
+the stable `ast://` site of the container, weighted across repeated filters of
+that site, while an empty or failed filter publishes nothing.
+
+## Operator workflow
+Run `bin/simple test test/05_perf/collections/profile_switchable_filter_capture_spec.spl`.
+The scenario opens a capture for the target `x86_64-v3`, runs several
+observed filters over text sets, then reads the captured metric rows back.
+
+## Compatibility and limitations
+Tagged in-development: it is skipped in whole-suite runs and counted in the
+runner summary. It checks the selectivity metric only, not allocation, RSS or
+latency. A site that is not an admitted `ast://` identity must not break the
+filter result, it only drops the capture row.
+
+## Verification guidance and troubleshooting
+A failure means selectivity was mis-weighted across repeated filters of one
+site (one accepted of three evaluated plus one of one gives one half, 500000
+millionths), a failed or empty filter leaked a metric row, or an invalid
+capture site corrupted the filter result.
+"""
+
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: filter-selectivity-capture
+
 use std.spec.*
 use std.nogc_sync_mut.sffi.collection_capture.{collection_capture_begin, collection_capture_finish}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, adaptive_set_default_profile}
@@ -29,6 +63,8 @@ fn captured_filter_selectivity(body: text, site: text) -> i64:
 
 describe "shared filter selectivity capture":
     it "publishes weighted completed observations and omits empty or failed filters":
+        # REQ-PSC-003: lookup and hit/miss distribution is recorded per stable site
+        step("Open a capture and run observed filters of differing selectivity over text sets")
         val target = "x86_64-v3"
         val site = "ast://perf/filter/weighted#stable"
         val rejected_site = "ast://perf/filter/rejected#stable"
@@ -42,22 +78,22 @@ describe "shared filter selectivity capture":
         first.insert("b")
         first.insert("c")
         val first_result = adaptive_set_filter_observed(first, filter_capture_keep_a).unwrap()
-        expect(first_result.observation.unwrap().evaluated).to_equal(3)
-        expect(first_result.observation.unwrap().accepted).to_equal(1)
+        expect(first_result.observation.unwrap().evaluated).to_equal(3)  # oracle: the first filtered set was given three keys a, b and c
+        expect(first_result.observation.unwrap().accepted).to_equal(1)  # oracle: only key "a" passes keep_a, so one of three is accepted
 
         var second = AdaptiveTextSet.with_site_and_target(
             adaptive_set_default_profile(), site, target)
         second.insert("d")
         val second_result = adaptive_set_filter_observed(second, filter_capture_keep_all).unwrap()
-        expect(second_result.observation.unwrap().evaluated).to_equal(1)
-        expect(second_result.observation.unwrap().accepted).to_equal(1)
+        expect(second_result.observation.unwrap().evaluated).to_equal(1)  # oracle: the second set holds the single key d
+        expect(second_result.observation.unwrap().accepted).to_equal(1)  # oracle: keep_all accepts the one evaluated key
 
         var rejected = AdaptiveTextSet.with_site_and_target(
             adaptive_set_default_profile(), rejected_site, target)
         rejected.insert("a")
         rejected.insert("b")
         val rejected_result = adaptive_set_filter_observed(rejected, filter_capture_keep_none).unwrap()
-        expect(rejected_result.observation.unwrap().accepted).to_equal(0)
+        expect(rejected_result.observation.unwrap().accepted).to_equal(0)  # oracle: keep_none rejects every key
 
         val empty = AdaptiveTextSet.with_site_and_target(
             adaptive_set_default_profile(), empty_site, target)
@@ -70,13 +106,15 @@ describe "shared filter selectivity capture":
         val failed_result = adaptive_set_filter_observed(failed, filter_capture_fail)
         expect(failed_result.is_err()).to_be(true)
 
+        step("Finish the capture and read the per-site selectivity rows")
         val body = collection_capture_finish() ?? ""
-        expect(captured_filter_selectivity(body, site)).to_equal(500000)
-        expect(captured_filter_selectivity(body, rejected_site)).to_equal(0)
-        expect(captured_filter_selectivity(body, empty_site)).to_equal(-1)
-        expect(captured_filter_selectivity(body, failed_site)).to_equal(-1)
+        expect(captured_filter_selectivity(body, site)).to_equal(500000)  # oracle: two accepted of four evaluated is 0.5, i.e. 500000 millionths
+        expect(captured_filter_selectivity(body, rejected_site)).to_equal(0)  # oracle: nothing accepted gives selectivity zero
+        expect(captured_filter_selectivity(body, empty_site)).to_equal(-1)  # oracle: -1 is the helper sentinel for an omitted row
+        expect(captured_filter_selectivity(body, failed_site)).to_equal(-1)  # oracle: -1 is the helper sentinel for an omitted row
 
         expect(collection_capture_begin(target)).to_be(true)
+        step("Run a filter on a container whose site is not admitted and check the result survives")
         var invalid_capture_source = AdaptiveTextSet.with_profile(adaptive_set_default_profile())
         invalid_capture_source.insert("kept")
         invalid_capture_source.site_id = "not-an-admitted-site"
@@ -84,6 +122,6 @@ describe "shared filter selectivity capture":
         val completed_despite_capture_error = adaptive_set_filter_observed(
             invalid_capture_source, filter_capture_keep_all).unwrap()
         expect(completed_despite_capture_error.result.snapshot_values()).to_equal(["kept"])
-        expect(completed_despite_capture_error.observation.unwrap().evaluated).to_equal(1)
-        expect(completed_despite_capture_error.observation.unwrap().accepted).to_equal(1)
+        expect(completed_despite_capture_error.observation.unwrap().evaluated).to_equal(1)  # oracle: the invalid-site set holds the single key kept
+        expect(completed_despite_capture_error.observation.unwrap().accepted).to_equal(1)  # oracle: keep_all accepts the one evaluated key
         expect(collection_capture_finish()).to_be_nil()

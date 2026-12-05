@@ -33,6 +33,7 @@ use std.common.contracts.orchestration.ci_v1.{JobV1, PipelineV1, OrderedJobV1,
     expand_pipeline, RUN_POLICY_ALWAYS}
 use std.common.contracts.container.runtime_v1.{RuntimeOperationV1,
     RUNTIME_STATUS_OK, RUNTIME_STATUS_BLOCKED, RUNTIME_STATUS_REJECTED,
+    RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED, RUNTIME_PHASE_RUNNING,
     RUNTIME_PHASE_DESTROYED, runtime_command_empty, runtime_state_empty}
 # TODO(container_app_provider_import_bypass_2026-11-13): move this lane onto the
 # public std.container facade (SimpleContainerOwnerV2). Blocked: the facade has
@@ -44,7 +45,10 @@ use std.common.contracts.container.runtime_v1.{RuntimeOperationV1,
 use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.{LinuxOciRuntimeProviderV1,
     LinuxOciRequestV1}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
-use std.io_runtime.{dir_remove_all}
+use std.io_runtime.{dir_remove_all, file_exists, is_dir}
+use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_mode}
+use std.nogc_sync_mut.io.retained_file.retained_directory_open_trusted_v1
+use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
 
 pub const VERDICT_PASS = "PASS"
 pub const VERDICT_FAIL = "FAIL"
@@ -101,24 +105,36 @@ pub fn node_boot_id() -> text:
 fn engine_present(engine: text) -> bool:
     process_run_timeout(engine, ["--version"], 5000).2.to_i64() == 0
 
-# True when this host permits the namespace work a rootless container needs.
+# Podman's own rootless user namespace, observed through the engine.
 #
-# This is a POSITIVE probe, not a capability list read: it nests a mount
-# namespace inside a user namespace, which is exactly what rootless podman's
-# and runc's nsexec do, and exactly what fails where unprivileged user
-# namespaces are restricted. Checking `--version` alone reports available on a
-# host where every launch fails.
-fn userns_nesting() -> (bool, text):
-    val ns = process_run_timeout("unshare", ["--user", "--mount", "true"], 5000)
-    if ns.2.to_i64() != 0:
-        return (false, ns.1.trim())
-    (true, "")
+# This is a POSITIVE probe through the engine, not a generic namespace test.
+# On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, a bare
+# `unshare --user --mount true` is denied (no AppArmor profile grants the
+# `unshare` binary userns) while Podman, which carries its own profile, launches
+# rootless containers normally — measured 2026-12-01. `newuidmap --version`
+# is not a probe either: it has no such flag and exits 1 even when installed.
+# `podman unshare cat /proc/self/{uid,gid}_map` runs Podman's real userns
+# setup, including the setuid `newuidmap`/`newgidmap` calls; more than one
+# mapped range in EACH map proves the subordinate ids a multi-user image needs.
+fn podman_mapped_ranges(map_file: text) -> (i64, text):
+    val r = process_run_timeout(ENGINE_PODMAN, ["unshare", "cat", map_file], 15000)
+    if r.2.to_i64() != 0:
+        return (-1, r.1.trim())
+    var ranges = 0
+    for line in r.0.split("\n"):
+        if line.trim() != "":
+            ranges = ranges + 1
+    (ranges, "")
 
-# True when a rootless engine can map a range of subordinate ids. Without
-# `newuidmap`/`newgidmap` a rootless container is confined to a single id, which
-# most images cannot run under.
-fn subid_mapping() -> bool:
-    engine_present("newuidmap")
+fn podman_userns_mapping() -> (bool, text):
+    for map_file in ["/proc/self/uid_map", "/proc/self/gid_map"]:
+        val mapped = podman_mapped_ranges(map_file)
+        if mapped.0 < 0:
+            return (false, "userns-unavailable (" + mapped.1 + ")")
+        if mapped.0 < 2:
+            return (false, "subordinate-id-mapping-absent (podman unshare " + map_file +
+                " has " + mapped.0.to_text() + " range)")
+    (true, "")
 
 # Reject unsupported names before any engine invocation.
 pub fn container_engine_error(engine: text) -> text:
@@ -165,17 +181,12 @@ pub fn probe_container_lane(engine: text = ENGINE_PODMAN) -> ProbeV1:
             reason: availability_error)
 
     if engine == ENGINE_PODMAN:
-        val nest = userns_nesting()
-        if nest.0 and subid_mapping():
+        val mapping = podman_userns_mapping()
+        if mapping.0:
             return ProbeV1(available: true, engine: ENGINE_PODMAN, privilege: PRIVILEGE_ROOTLESS,
-                reason: "podman present, user+mount namespace nesting permitted, subordinate id mapping available")
-        var why = ""
-        if not nest.0:
-            why = "userns-nesting-denied (" + nest.1 + ")"
-        else:
-            why = "subordinate-id-mapping-absent (newuidmap/newgidmap missing)"
+                reason: "podman present, its rootless user namespace maps subordinate ids")
         return ProbeV1(available: false, engine: "", privilege: PRIVILEGE_UNKNOWN,
-            reason: "podman-rootless-unavailable: " + why)
+            reason: "podman-rootless-unavailable: " + mapping.1)
 
     if engine == ENGINE_DOCKER:
         # Docker's engine runs as root and the client needs socket access; a
@@ -271,7 +282,11 @@ pub fn cleanup_container_runtime_state(receipt: JobReceiptV1,
     if state_dir == "":
         cleaned.runtime_state_dir = ""
         return cleaned
-    if dir_remove_all(state_dir):
+    # Runtime state is always a directory. A non-directory at that path is not
+    # pipeline-owned state: refuse it before dir_remove_all, whose C runtime
+    # unlinks a regular file and reports success (the Rust seed refuses).
+    val foreign = file_exists(state_dir) and not is_dir(state_dir)
+    if not foreign and dir_remove_all(state_dir):
         cleaned.runtime_state_dir = ""
         return cleaned
     cleaned.runtime_state_dir = state_dir
@@ -281,14 +296,82 @@ pub fn cleanup_container_runtime_state(receipt: JobReceiptV1,
 
 fn finalized_container_operation_receipt(name: text, spec: PodSpecV1,
         result: RuntimeOperationV1, boot: text, attempt: i64,
-        state_dir: text) -> JobReceiptV1:
+        state_dir: text, durable: bool = false) -> JobReceiptV1:
     val receipt = container_operation_receipt(name, spec, result, boot,
         attempt, state_dir)
     if container_runtime_state_requires_recovery(result):
         var retained = receipt
         retained.reason = receipt.reason + "; runtime-state-retained-for-recovery"
         return retained
+    if durable:
+        # A durable attempt whose container is destroyed is settled for good:
+        # its receipt is the record a restarted runner returns instead of a
+        # rerun. Any other durable outcome leaves the job directory alone: it
+        # may hold the journal of an orphan this lifetime could not reach (a
+        # failed probe), and the caller owns and removes the state root.
+        if result.state.phase == RUNTIME_PHASE_DESTROYED:
+            return persist_container_job_receipt(receipt, state_dir)
+        var unsettled = receipt
+        unsettled.runtime_state_dir = ""
+        return unsettled
     cleanup_container_runtime_state(receipt, state_dir)
+
+# Settled-attempt receipt under a durable job directory. The stdout file is
+# written first and the receipt file last, so the receipt is the commit point.
+val JOB_RECEIPT_FILE = "/job-receipt"
+val JOB_STDOUT_FILE = "/job-stdout"
+
+fn receipt_line(key: text, value: text) -> text:
+    key + "=" + value.replace("\r", " ").replace("\n", " ") + "\n"
+
+pub fn persist_container_job_receipt(receipt: JobReceiptV1,
+        state_dir: text) -> JobReceiptV1:
+    val body = receipt_line("verdict", receipt.verdict) +
+        receipt_line("attempt", receipt.attempt.to_text()) +
+        receipt_line("exit_code", receipt.exit_code.to_text()) +
+        receipt_line("native_id", receipt.native_id) +
+        receipt_line("provider_generation", receipt.provider_generation.to_text()) +
+        receipt_line("operation_id", receipt.operation_id) +
+        receipt_line("node_boot_id", receipt.node_boot_id) +
+        receipt_line("reason", receipt.reason)
+    var persisted = receipt
+    if file_atomic_write_mode(state_dir + JOB_STDOUT_FILE, receipt.stdout, 0o600) and
+            file_atomic_write_mode(state_dir + JOB_RECEIPT_FILE, body, 0o600):
+        persisted.runtime_state_dir = ""
+        return persisted
+    persisted.verdict = VERDICT_FAIL
+    persisted.reason = receipt.reason + "; job-receipt-persist-failed"
+    persisted.runtime_state_dir = state_dir
+    persisted
+
+# The persisted receipt of a settled attempt, or None when none was committed.
+# An unreadable receipt is a FAIL that keeps the directory: never a rerun.
+fn load_container_job_receipt(name: text, spec: PodSpecV1, boot: text,
+        state_dir: text) -> JobReceiptV1?:
+    if not file_exists(state_dir + JOB_RECEIPT_FILE):
+        return None
+    var fields: Dict<text, text> = {}
+    for line in (file_read(state_dir + JOB_RECEIPT_FILE) ?? "").split("\n"):
+        val eq = line.index_of("=")
+        if eq > 0:
+            fields[line.substring(0, eq)] = line.substring(eq + 1)
+    val verdict = fields.get("verdict") ?? ""
+    if not file_exists(state_dir + JOB_STDOUT_FILE) or
+            (verdict != VERDICT_PASS and verdict != VERDICT_FAIL) or
+            not fields.has("reason") or not fields.has("exit_code"):
+        var unreadable = blocked_receipt(name, spec, "job-receipt-unreadable", boot)
+        unreadable.verdict = VERDICT_FAIL
+        unreadable.runtime_state_dir = state_dir
+        return Some(unreadable)
+    Some(JobReceiptV1(job_name: name, attempt: (fields.get("attempt") ?? "0").to_i64(),
+        runtime_class: spec.runtime_class, verdict: verdict,
+        reason: (fields.get("reason") ?? "") + "; persisted receipt",
+        exit_code: (fields.get("exit_code") ?? "-1").to_i64(),
+        stdout: file_read(state_dir + JOB_STDOUT_FILE) ?? "",
+        node_boot_id: fields.get("node_boot_id") ?? "",
+        native_id: fields.get("native_id") ?? "",
+        provider_generation: (fields.get("provider_generation") ?? "0").to_i64(),
+        operation_id: fields.get("operation_id") ?? "", runtime_state_dir: ""))
 
 # Keep the journal only when native side effects may exist and recovery could
 # still need its identity. A failed pre-execution journal write proves create
@@ -342,61 +425,139 @@ pub fn ci_container_request_v1(name: text, container: ContainerV1,
 # Real native-container execution is wired through LinuxOciRuntimeProviderV1. The
 # caller has already completed the positive host probe; any provider failure
 # remains a receipt failure/block and is never downgraded to native-process.
+#
+# `state_root` "" keeps the per-job journal in a fresh private temp directory.
+# A non-empty `state_root` is a caller-owned private directory; the job's
+# journal then lives at `<state_root>/<pod_uid>`, a path a restarted runner
+# derives again from the same run id and job name.
 fn run_container_job(name: text, spec: PodSpecV1, boot: text,
-        probe: ProbeV1, run_id: text) -> JobReceiptV1:
-    val c = spec.containers[0]
-    val journal_root = match secure_temp_dir("/tmp", "simpleorch-"):
-        case Ok(path): path
-        case Err(_): return blocked_receipt(name, spec,
-            "secure-runtime-state-directory-unavailable", boot)
+        probe: ProbeV1, run_id: text, state_root: text) -> JobReceiptV1:
+    val request = ci_container_request_v1(name, spec.containers[0], run_id)
+    val durable = state_root != ""
+    var journal_root = ""
+    if durable:
+        journal_root = state_root + "/" + request.pod_uid
+        # -17 = EEXIST: a restarted runner reuses the job's own directory.
+        val made = directory_create_mode(journal_root, 0o700)
+        if made != 0 and made != -17:
+            return blocked_receipt(name, spec, "runtime-state-directory-unavailable", boot)
+    else:
+        journal_root = match secure_temp_dir("/tmp", "simpleorch-"):
+            case Ok(path): path
+            case Err(_): return blocked_receipt(name, spec,
+                "secure-runtime-state-directory-unavailable", boot)
     val provider = LinuxOciRuntimeProviderV1.new("linux", probe.engine, journal_root,
         boot, 1, true, DEFAULT_JOB_TIMEOUT_MS)
+    drive_container_attempt_v1(provider, name, spec, boot, request, journal_root, durable)
+
+# One container attempt through a caller-built provider, from its provider
+# probe to its receipt. Live runs and scripted specs share this path.
+#
+# `durable` (a caller-owned state root) makes the attempt restartable. A
+# runner that finds the job's journal settles the attempt by what `recover`
+# proves, never by creating it again:
+#   * a committed receipt is returned with no engine call;
+#   * created/running/exited containers are adopted (start, wait, logs,
+#     destroy), and the receipt says which phase was recovered;
+#   * a destroyed tombstone without a receipt, or a container that vanished
+#     after create, is a FAIL that is persisted, never a rerun;
+#   * a journaled create proven absent is retried by the provider's own create,
+#     which re-proves absence first;
+#   * any other recovery refusal is a FAIL that retains the journal.
+# @allow(primitive_api) `durable` is a mode switch (caller-owned state root or not), not a domain value
+pub fn drive_container_attempt_v1(provider: LinuxOciRuntimeProviderV1, name: text,
+        spec: PodSpecV1, boot: text, request: LinuxOciRequestV1, journal_root: text,
+        durable: bool) -> JobReceiptV1:
+    if durable:
+        val stored = load_container_job_receipt(name, spec, boot, journal_root)
+        if stored.?: return stored.unwrap()
     val provider_probe = provider.probe()
     if not provider_probe.launch_capable:
         val unavailable = RuntimeOperationV1(status: RUNTIME_STATUS_BLOCKED,
             operation: "probe", command: runtime_command_empty(),
             state: runtime_state_empty(), exit_code: -1, stdout: "", stderr: "",
             reason: provider_probe.reason)
-        return finalized_container_operation_receipt(name, spec, unavailable, boot, 0, journal_root)
-    val request = ci_container_request_v1(name, c, run_id)
-    val prepared = provider.prepare_pod(request)
-    if prepared.status != RUNTIME_STATUS_OK:
-        return finalized_container_operation_receipt(name, spec, prepared, boot, 0, journal_root)
-    val created = provider.create(request)
-    if created.status != RUNTIME_STATUS_OK:
-        if created.state.identity.native_id != "":
+        return finalized_container_operation_receipt(name, spec, unavailable, boot, 0, journal_root, durable)
+    # "fresh" -> prepare+create, "start", "wait", or "observe" (an unwatched exit).
+    var stage = "fresh"
+    var recovered_note = ""
+    if durable:
+        val intent = provider.intent_for(request)
+        if intent.operation_id != "":
+            val recovered = provider.recover(request)
+            if recovered.status == RUNTIME_STATUS_OK:
+                val phase = recovered.state.phase
+                if phase == RUNTIME_PHASE_DESTROYED:
+                    return persist_container_job_receipt(settled_without_result(name, spec, boot,
+                        recovered.state.identity.native_id, recovered.state.identity.provider_generation,
+                        recovered.state.identity.operation_id,
+                        "attempt-destroyed-before-restart; result-not-retained"), journal_root)
+                recovered_note = "; recovered " + phase
+                stage = stage_after(phase)
+            elif recovered.reason == "native-recover-not-found" and
+                    (intent.phase != RUNTIME_PHASE_PREPARED or intent.native_id != ""):
+                return persist_container_job_receipt(settled_without_result(name, spec, boot,
+                    intent.native_id, intent.provider_generation, intent.operation_id,
+                    "previous-native-workload-missing"), journal_root)
+            elif recovered.reason != "native-recover-not-found":
+                return finalized_container_operation_receipt(name, spec, recovered, boot, 1, journal_root, durable)
+    if stage == "fresh":
+        val prepared = provider.prepare_pod(request)
+        if prepared.status != RUNTIME_STATUS_OK:
+            return finalized_container_operation_receipt(name, spec, prepared, boot, 0, journal_root, durable)
+        val created = provider.create(request)
+        if created.status != RUNTIME_STATUS_OK:
+            if created.state.identity.native_id != "":
+                val cleanup = provider.destroy(request, true)
+                return finalized_container_operation_receipt(name, spec,
+                    merge_container_cleanup(created, cleanup), boot, 1, journal_root, durable)
+            return finalized_container_operation_receipt(name, spec, created, boot, 1, journal_root, durable)
+        # The provider's create adopts an existing workload instead of duplicating it.
+        stage = stage_after(created.state.phase)
+    if stage == "start":
+        val started = provider.start(request)
+        if started.status != RUNTIME_STATUS_OK:
             val cleanup = provider.destroy(request, true)
             return finalized_container_operation_receipt(name, spec,
-                merge_container_cleanup(created, cleanup), boot, 1, journal_root)
-        return finalized_container_operation_receipt(name, spec, created, boot, 1, journal_root)
-    val started = provider.start(request)
-    if started.status != RUNTIME_STATUS_OK:
-        val cleanup = provider.destroy(request, true)
-        return finalized_container_operation_receipt(name, spec,
-            merge_container_cleanup(started, cleanup), boot, 1, journal_root)
-    val waited = provider.wait(request)
+                merge_container_cleanup(started, cleanup), boot, 1, journal_root, durable)
+    val waited = provider.wait(request, stage == "observe")
     if waited.status != RUNTIME_STATUS_OK:
         val stopped = provider.stop(request)
         val cleanup = provider.destroy(request, true)
         return finalized_container_operation_receipt(name, spec,
-            merge_container_cleanup(merge_container_cleanup(waited, stopped), cleanup), boot, 1, journal_root)
+            merge_container_cleanup(merge_container_cleanup(waited, stopped), cleanup), boot, 1, journal_root, durable)
     val logs = provider.logs(request)
     if logs.status != RUNTIME_STATUS_OK:
         val cleanup = provider.destroy(request, true)
         return finalized_container_operation_receipt(name, spec,
-            merge_container_cleanup(logs, cleanup), boot, 1, journal_root)
+            merge_container_cleanup(logs, cleanup), boot, 1, journal_root, durable)
     val destroyed = provider.destroy(request, false)
     if destroyed.status != RUNTIME_STATUS_OK:
-        return finalized_container_operation_receipt(name, spec, destroyed, boot, 1, journal_root)
+        return finalized_container_operation_receipt(name, spec, destroyed, boot, 1, journal_root, durable)
     val receipt = JobReceiptV1(job_name: name, attempt: 1, runtime_class: spec.runtime_class,
         verdict: if waited.state.exit_code == 0 then VERDICT_PASS else VERDICT_FAIL,
-        reason: if waited.state.exit_code == 0 then "exited 0; destroyed" else "exit status " + waited.state.exit_code.to_text() + "; destroyed",
+        reason: (if waited.state.exit_code == 0 then "exited 0; destroyed" else "exit status " + waited.state.exit_code.to_text() + "; destroyed") + recovered_note,
         exit_code: waited.state.exit_code, stdout: logs.stdout, node_boot_id: boot,
         native_id: waited.state.identity.native_id,
         provider_generation: waited.state.identity.provider_generation,
         operation_id: waited.state.identity.operation_id,
         runtime_state_dir: journal_root)
+    if durable:
+        return persist_container_job_receipt(receipt, journal_root)
     cleanup_container_runtime_state(receipt, journal_root)
+
+fn stage_after(phase: text) -> text:
+    if phase == RUNTIME_PHASE_CREATED or phase == RUNTIME_PHASE_PREPARED: return "start"
+    if phase == RUNTIME_PHASE_RUNNING: return "wait"
+    "observe"
+
+# A settled attempt whose exit status and output no longer exist anywhere.
+fn settled_without_result(name: text, spec: PodSpecV1, boot: text, native_id: text,
+        generation: i64, operation_id: text, reason: text) -> JobReceiptV1:
+    JobReceiptV1(job_name: name, attempt: 1, runtime_class: spec.runtime_class,
+        verdict: VERDICT_FAIL, reason: reason, exit_code: -1, stdout: "",
+        node_boot_id: boot, native_id: native_id, provider_generation: generation,
+        operation_id: operation_id, runtime_state_dir: "")
 
 fn verdict_of(name: text, receipts: [JobReceiptV1]) -> text:
     for r in receipts:
@@ -408,11 +569,21 @@ fn verdict_of(name: text, receipts: [JobReceiptV1]) -> text:
 # invalid (unresolved reference, cycle); an executed run always returns a
 # receipt, including when every job was blocked.
 pub fn run_pipeline(p: PipelineV1, templates: Dict<text, JobV1>, run_id: text,
-        engine: text = ENGINE_PODMAN) -> Result<RunReceiptV1, RejectionV1>:
+        engine: text = ENGINE_PODMAN, state_root: text = "") -> Result<RunReceiptV1, RejectionV1>:
     val selection_error = container_engine_error(engine)
     if selection_error != "":
         return Err(RejectionV1(kind: "backend", path: "engine",
             message: selection_error, line: 0, col: 0))
+    # A durable state root must be private to this user: a restarted runner
+    # adopts whatever journals it finds there.
+    if state_root != "":
+        match retained_directory_open_trusted_v1(state_root):
+            case Ok(owner):
+                var opened = owner
+                opened.close()
+            case Err(reason):
+                return Err(RejectionV1(kind: "backend", path: "state_root",
+                    message: "runtime-state-root-untrusted: " + reason, line: 0, col: 0))
     var ordered: [OrderedJobV1] = []
     match expand_pipeline(p, templates):
         case Err(r): return Err(r)
@@ -460,7 +631,7 @@ pub fn run_pipeline(p: PipelineV1, templates: Dict<text, JobV1>, run_id: text,
             if not container_probe.available:
                 receipts.push(blocked_receipt(name, spec, container_probe.reason, boot))
                 continue
-            receipts.push(run_container_job(name, spec, boot, container_probe, run_id))
+            receipts.push(run_container_job(name, spec, boot, container_probe, run_id, state_root))
             continue
 
         # Admission above permits only native-process to reach this path.

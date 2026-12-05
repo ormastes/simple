@@ -46,40 +46,179 @@ pub fn backend_shell_tuple(command: text) -> (text, text, i64):
 # (SimpleOS, scrubbed bootstrap environment) yields "" -- the same "not
 # detected" answer the shells gave, with no spawn attempted.
 pub fn backend_tool_on_path(candidates: [text]) -> text:
+    if candidates.len() == 0:
+        return ""
     val windows = host_os() == "windows"
-    val dirs = _backend_tool_search_dirs(windows)
+    val raw_dirs = _backend_tool_search_dirs(windows)
+    var dirs: [text] = []
+    for dir in raw_dirs:
+        if dir == "." or dir_exists(dir):
+            dirs.push(dir)
     val exts = if windows: _backend_tool_path_exts() else: [""]
+    if windows:
+        return _backend_tool_on_path_windows(candidates, dirs, exts)
     for candidate in candidates:
-        val found = _backend_tool_resolve(candidate: candidate, dirs: dirs, exts: exts, windows: windows)
+        val found = _backend_tool_resolve(candidate: candidate, dirs: dirs, exts: exts, windows: false)
         if found != "":
             return found
+    ""
+
+fn _backend_tool_ascii_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90: b + 32 else: b
+
+fn _backend_tool_initial_wanted(b: i64, initials: [i64], allow_non_ascii: bool) -> bool:
+    if b >= 128:
+        return allow_non_ascii
+    val low = _backend_tool_ascii_lower_byte(b)
+    for w in initials:
+        if w == low:
+            return true
+    false
+
+fn _backend_tool_on_path_windows(candidates: [text], dirs: [text], exts: [text]) -> text:
+    val n = candidates.len()
+    var results: [text] = []
+    var is_direct: [bool] = []
+    var cand_lowers: [text] = []
+    var want_initials: [i64] = []
+    var want_non_ascii = false
+    var limit = n
+    var has_bare_before_limit = false
+    var k = 0
+    while k < n:
+        val cand = candidates[k]
+        results.push("")
+        cand_lowers.push(cand.lower())
+        val direct = cand.contains("/") or cand.contains("\\")
+        is_direct.push(direct)
+        if cand != "" and k < limit:
+            if direct:
+                val hit = _backend_tool_resolve(candidate: cand, dirs: [], exts: exts, windows: true)
+                if hit != "":
+                    results[k] = hit
+                    limit = k
+            else:
+                has_bare_before_limit = true
+                val b0 = cand.byte_at(0)
+                if b0 >= 128:
+                    want_non_ascii = true
+                else:
+                    val ch = _backend_tool_ascii_lower_byte(b0)
+                    if not want_initials.contains(ch):
+                        want_initials.push(ch)
+        k = k + 1
+    if not has_bare_before_limit or limit == 0:
+        var i = 0
+        while i < n:
+            if results[i] != "":
+                return results[i]
+            i = i + 1
+        return ""
+    var exts_lower: [text] = []
+    for ext in exts:
+        exts_lower.push(ext.lower())
+    for dir in dirs:
+        var any_hit = false
+        var chk = 0
+        while chk < limit and not any_hit:
+            if not is_direct[chk] and results[chk] == "" and candidates[chk] != "":
+                val cand = candidates[chk]
+                if _backend_tool_file(path: _backend_tool_join(dir: dir, name: cand, windows: true), windows: true):
+                    any_hit = true
+                    break
+                var ei_chk = 0
+                while ei_chk < exts.len():
+                    if _backend_tool_file(path: _backend_tool_join(dir: dir, name: cand + exts[ei_chk], windows: true), windows: true):
+                        any_hit = true
+                        break
+                    ei_chk = ei_chk + 1
+            chk = chk + 1
+        if not any_hit:
+            continue
+        val entries = dir_list_or_empty(dir)
+        if entries.len() == 0:
+            continue
+        var exact_names: Dict<text, bool> = {}
+        var lower_first: Dict<text, text> = {}
+        for entry in entries:
+            if entry.byte_len() > 0 and _backend_tool_initial_wanted(entry.byte_at(0), want_initials, want_non_ascii):
+                exact_names[entry] = true
+                val low = entry.lower()
+                if not lower_first.contains_key(low):
+                    lower_first[low] = entry
+        if exact_names.keys().len() == 0:
+            continue
+        var unresolved_bare = 0
+        var c = 0
+        while c < limit:
+            if not is_direct[c] and results[c] == "" and candidates[c] != "":
+                val cand = candidates[c]
+                val cand_low = cand_lowers[c]
+                var matched = ""
+                var disk_name = ""
+                if exact_names.contains_key(cand):
+                    disk_name = cand
+                elif lower_first.contains_key(cand_low):
+                    disk_name = lower_first[cand_low]
+                if disk_name != "":
+                    val probe = _backend_tool_join(dir: dir, name: disk_name, windows: true)
+                    if _backend_tool_file(path: probe, windows: true):
+                        matched = probe
+                if matched == "":
+                    var ei = 0
+                    while ei < exts.len() and matched == "":
+                        val ext_name = cand + exts[ei]
+                        val ext_low = cand_low + exts_lower[ei]
+                        var ext_disk = ""
+                        if exact_names.contains_key(ext_name):
+                            ext_disk = ext_name
+                        elif lower_first.contains_key(ext_low):
+                            ext_disk = lower_first[ext_low]
+                        if ext_disk != "":
+                            val probe_ext = _backend_tool_join(dir: dir, name: ext_disk, windows: true)
+                            if _backend_tool_file(path: probe_ext, windows: true):
+                                matched = probe_ext
+                        ei = ei + 1
+                if matched != "":
+                    results[c] = matched
+                    if c == 0:
+                        return matched
+                    if c < limit:
+                        limit = c
+                else:
+                    unresolved_bare = unresolved_bare + 1
+            c = c + 1
+        if unresolved_bare == 0:
+            break
+    var i = 0
+    while i < n:
+        if results[i] != "":
+            return results[i]
+        i = i + 1
     ""
 
 fn _backend_tool_search_dirs(windows: bool) -> [text]:
     val path_env = sosix_env_get_nullable("PATH")
     val raw = if path_env.is_some(): path_env! elif windows: "" else: "/usr/local/bin:/usr/bin:/bin"
     var dirs: [text] = []
+    var seen: Dict<text, bool> = {}
     if windows:
         dirs.push(".")
+        seen["."] = true
     for entry in raw.split(if windows: ";" else: ":"):
         val dir = if windows: _backend_tool_strip_quotes(entry) else: entry
-        if dir == "":
-            if not windows:
-                dirs.push(".")
-        else:
-            dirs.push(dir)
+        val resolved_dir = if dir == "" and not windows: "." else: dir
+        if resolved_dir != "":
+            val key = if windows: resolved_dir.lower() else: resolved_dir
+            if not seen.contains_key(key):
+                seen[key] = true
+                dirs.push(resolved_dir)
     dirs
 
 fn _backend_tool_strip_quotes(entry: text) -> text:
-    var out = ""
-    var index = 0
-    val count = entry.len()
-    while index < count:
-        val ch = entry.char_at(index)
-        if ch != "\"":
-            out = out + ch
-        index = index + 1
-    out
+    if not entry.contains("\""):
+        return entry
+    entry.replace("\"", "")
 
 fn _backend_tool_path_exts() -> [text]:
     val raw = sosix_env_get_nullable("PATHEXT") ?? ""
@@ -100,21 +239,6 @@ fn _backend_tool_file(path: text, windows: bool) -> bool:
     val mode = file_mode(path)
     mode >= 0 and (mode & 73) != 0
 
-# Windows reports a hit as the directory entry's own spelling, the way
-# `where` prints it (its match is case-insensitive, its output is on-disk).
-# An exact-spelling entry wins over a case-insensitive one: a
-# case-sensitive NTFS directory can hold both llc.exe and LLC.exe.
-fn _backend_tool_disk_name(dir: text, name: text) -> text:
-    val entries = dir_list_or_empty(dir)
-    for entry in entries:
-        if entry == name:
-            return entry
-    val wanted = name.lower()
-    for entry in entries:
-        if entry.lower() == wanted:
-            return entry
-    name
-
 fn _backend_tool_join(dir: text, name: text, windows: bool) -> text:
     if dir.ends_with("/") or dir.ends_with("\\"):
         return dir + name
@@ -131,19 +255,9 @@ fn _backend_tool_resolve(candidate: text, dirs: [text], exts: [text], windows: b
                 if _backend_tool_file(path: candidate + ext, windows: true):
                     return candidate + ext
         return ""
+    # Windows bare-name lookups route through `_backend_tool_on_path_windows`.
     for dir in dirs:
-        if windows:
-            # `where` lists an exact-name match (even extension-less) before
-            # the PATHEXT forms; pinned by llvm_tool_resolution_spec.spl.
-            val literal = _backend_tool_join(dir: dir, name: candidate, windows: true)
-            if _backend_tool_file(path: literal, windows: true):
-                return _backend_tool_join(dir: dir, name: _backend_tool_disk_name(dir: dir, name: candidate), windows: true)
-            for ext in exts:
-                val with_ext = _backend_tool_join(dir: dir, name: candidate + ext, windows: true)
-                if _backend_tool_file(path: with_ext, windows: true):
-                    return _backend_tool_join(dir: dir, name: _backend_tool_disk_name(dir: dir, name: candidate + ext), windows: true)
-        else:
-            val full = _backend_tool_join(dir: dir, name: candidate, windows: false)
-            if _backend_tool_file(path: full, windows: false):
-                return full
+        val full = _backend_tool_join(dir: dir, name: candidate, windows: false)
+        if _backend_tool_file(path: full, windows: false):
+            return full
     ""

@@ -1,0 +1,9 @@
+# Interpreter byte-to-text adapter checked API mismatch
+
+Status: production correction independently landed; canonical bootstrap and additional regression verification pending. No executable PASS or admission claimed.
+
+Frozen554c4e50 MSVC compilation reported SPL-PAT-001 at interpreter_run_abi.spl:185: Some expects Option but deprecated bytes_to_text returns text (artifact15446670356 stage2-native-build.log; compiled1707/reused0/failed1 before link). The documented checked external_text API returns Result<Text, CodecError>. Release commit4a68535eee8e3a6442192db9d30d399d58898a47 independently corrected the import/call and Ok/Err patterns while preserving compact grammar and Nil on decode error.
+
+The once-fetched release12c4576dea8a47c3d1675e5d2bc4f9764d57f4ad already includes that production fix and a malformed UTF8 regression. This successor preserves its production bytes exactly and adds only three distinct cases in the existing backend spec: empty byte array, truncated UTF8 scalar, and noninteger array element. Existing valid multibyte, malformed and range controls remain. All executable regression cases and current-source bootstrap verification are UNRUN in this repair lane. Broader deprecated API migration remains open.
+
+Own tracking ID: interpreter_bytes_to_text_result_owner_mismatch_2026_12_01; session root-bootstrap-review/interpreter-bytes-abi-20261201. Use supported waiting-verification state, never mark verified fixed from source supersession. Original reviewed patch c1cac71379460ce43f2fa080ef6db8c6b0b530a1 is preserved; redundant compiler hunk is not republished. No seed ordinary tests, forced cache keys, or native dispatch is authorized by this note. External evidence and proposed bootstrap route reside at C:/dev/phase4-checker-evidence/interpreter-bytes-abi-20261201/.

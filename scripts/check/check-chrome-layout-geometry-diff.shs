@@ -22,6 +22,15 @@ set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+# abs_native PATH: the host-native (mixed, absolute) spelling of PATH; on
+# Windows this is what `cygpath -ma` gave, via host_path_native.
+abs_native() {
+    case $1 in /*|[A-Za-z]:*) _an=$1 ;; *) _an="$ROOT_DIR/$1" ;; esac
+    host_path_native "$_an" m
+}
+HOST_IS_WINDOWS=0
+[ "$(host_os)" != windows ] || HOST_IS_WINDOWS=1
 
 # The documented runner mode for this differ, exported here rather than left to
 # the caller's shell so every invocation measures the same thing.
@@ -66,7 +75,7 @@ WIDTH="${GEOM_DIFF_WIDTH:-900}"
 HEIGHT="${GEOM_DIFF_HEIGHT:-760}"
 TIMEOUT_SECS="${GEOM_DIFF_TIMEOUT_SECS:-600}"
 CATALOG_DIR="examples/06_io/ui/web_catalog"
-PAGES="${GEOM_DIFF_PAGES:-overview html css-layout css-paint forms-media animation evidence tab-bar}"
+PAGES="${PAGES:-${GEOM_DIFF_PAGES:-overview html css-layout css-paint forms-media animation evidence tab-bar}}"
 if [ -z "${SIMPLE_BIN:-}" ]; then
     for b in build/cargo-r2/release/simple \
              src/compiler_rust/target/bootstrap/simple \
@@ -85,6 +94,43 @@ err() {
     exit 2
 }
 
+SELFTEST=0
+PRINT_CHROME=0
+HARVEST_ONLY=0
+HARVEST_OUT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        --print-chrome)
+            PRINT_CHROME=1
+            shift
+            ;;
+        --harvest)
+            [ "$#" -ge 3 ] || err "usage: --harvest <page.html> <out.geom>"
+            HARVEST_ONLY=1
+            PAGES="$2"
+            HARVEST_OUT="$3"
+            SIMPLE_BIN="${SIMPLE_BIN:-/bin/true}"
+            shift 3
+            ;;
+        --pages)
+            [ "$#" -ge 2 ] || err "usage: --pages <page-list>"
+            PAGES="$2"
+            shift 2
+            ;;
+        --pages=*)
+            PAGES="${1#--pages=}"
+            shift
+            ;;
+        *)
+            err "unknown argument $1"
+            ;;
+    esac
+done
+
 # CHROME_BIN wins when set. Otherwise the system browsers, then the NEWEST
 # Playwright build under ~/.cache/ms-playwright (a headless shell is preferred
 # over a full browser: its viewport equals --window-size).
@@ -98,7 +144,11 @@ fi
 if [ -z "$CHROME" ]; then
     for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
              /usr/bin/google-chrome /usr/bin/google-chrome-stable \
-             /usr/bin/chromium /usr/bin/chromium-browser; do
+             /usr/bin/chromium /usr/bin/chromium-browser \
+             "/c/Program Files/Google/Chrome/Application/chrome.exe" \
+             "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" \
+             "C:/Program Files/Google/Chrome/Application/chrome.exe" \
+             "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"; do
         [ -x "$c" ] && { CHROME="$c"; break; }
     done
 fi
@@ -114,7 +164,7 @@ fi
 HEADLESS_FLAG="--headless=new"
 case "$CHROME" in *chrome-headless-shell) HEADLESS_FLAG="" ;; esac
 
-if [ "${1:-}" = "--selftest" ]; then
+if [ "$SELFTEST" = "1" ]; then
     # The differ owns the three geometry fixtures (identical / one dy / missing
     # element); running it here makes the selftest fatal for this script too.
     [ -x "$SIMPLE_BIN" ] || err "no simple binary at $SIMPLE_BIN"
@@ -145,22 +195,10 @@ if [ "${1:-}" = "--selftest" ]; then
     exit 0
 fi
 
-# --harvest <page.html> <out.geom>: write Chrome's GEOM rows for ONE page and
-# stop, without running the nth-path differ. The Simple side is not needed.
-HARVEST_ONLY=0
-HARVEST_OUT=""
-if [ "${1:-}" = "--harvest" ]; then
-    [ "$#" -eq 3 ] || err "usage: --harvest <page.html> <out.geom>"
-    HARVEST_ONLY=1
-    PAGES="$2"
-    HARVEST_OUT="$3"
-    SIMPLE_BIN="${SIMPLE_BIN:-/bin/true}"
-fi
-
 [ -n "$CHROME" ] || err "no Chrome/Chromium found"
 # --print-chrome: the binary this script would harvest with, so a caller can
 # record its version without repeating the discovery above.
-if [ "${1:-}" = "--print-chrome" ]; then
+if [ "$PRINT_CHROME" = "1" ]; then
     echo "$CHROME"
     exit 0
 fi
@@ -280,16 +318,26 @@ for page in $PAGES; do
     geom="$BUILD_DIR/$page.geom.txt"
     profile="$BUILD_DIR/chrome-profile-$page"
     rm -rf "$profile"
+    if [ "$HOST_IS_WINDOWS" = 1 ]; then
+        chrome_profile="$(abs_native "$profile")"
+        probe_url="file:///$(abs_native "$probe")"
+    else
+        chrome_profile="$profile"
+        case "$probe" in
+            /*) probe_url="file://$probe" ;;
+            *)  probe_url="file://$ROOT_DIR/$probe" ;;
+        esac
+    fi
     set +e
     # Chrome 152 headless does NOT exit after --dump-dom on this host; it
     # writes the DOM and then lingers, so the harvest must be time-bounded or
     # the whole gate hangs on the first page. The DOM is already complete when
     # the timeout fires.
-    $CHROME_TIMEOUT "$CHROME" $HEADLESS_FLAG --disable-gpu --no-sandbox \
+    $CHROME_TIMEOUT "$CHROME" $HEADLESS_FLAG --disable-gpu --no-sandbox --hide-scrollbars \
         ${GEOM_DIFF_CHROME_EXTRA_FLAGS:-} \
-        --user-data-dir="$profile" \
+        --user-data-dir="$chrome_profile" \
         --window-size="$WIDTH,$HEIGHT" --virtual-time-budget=2000 \
-        --dump-dom "file://$ROOT_DIR/$probe" >"$dom" 2>"$BUILD_DIR/$page.chrome.log"
+        --dump-dom "$probe_url" >"$dom" 2>"$BUILD_DIR/$page.chrome.log"
     set -e
     rm -f "$probe"
     # Un-escape the <pre> text back to plain GEOM lines.
@@ -308,10 +356,12 @@ for page in $PAGES; do
     # final element unreadable. The walker's text is entity-escaped, so a
     # literal `</pre>` can only be the real closing tag; cut it before
     # un-escaping.
-    sed -e 's/<\/pre>.*$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' \
-        -e 's/^.*<pre id="__geom__">GEOM|/GEOM|/' "$dom" \
+    tr -d '\r' <"$dom" \
+        | sed -e 's/<\/pre>.*$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' \
+              -e 's/^.*<pre id="__geom__">GEOM|/GEOM|/' \
         | grep '^GEOM|' >"$geom" || true
-    n_chrome="$(grep -c '^GEOM|' "$geom" 2>/dev/null || echo 0)"
+    n_chrome="$(grep -c '^GEOM|' "$geom" 2>/dev/null || true)"
+    [ -n "$n_chrome" ] || n_chrome=0
     # --harvest: the Chrome rows are the whole product; an id-keyed consumer
     # does its own comparison. 0 rows is ERROR here exactly as below.
     if [ "$HARVEST_ONLY" = "1" ]; then
@@ -326,13 +376,22 @@ for page in $PAGES; do
         continue
     fi
     log="$BUILD_DIR/$page.diff.log"
+    if [ "$HOST_IS_WINDOWS" = 1 ]; then
+        diff_src="$(abs_native "$src")"
+        diff_geom="$(abs_native "$geom")"
+        diff_out="$(abs_native "$BUILD_DIR/$page.geometry_diff")"
+    else
+        diff_src="$src"
+        diff_geom="$geom"
+        diff_out="$BUILD_DIR/$page.geometry_diff"
+    fi
     set +e
     timeout "$TIMEOUT_SECS" "$SIMPLE_BIN" run "$DIFFER" diff \
-        "$src" "$geom" "$BUILD_DIR/$page.geometry_diff" "$WIDTH" "$HEIGHT" \
+        "$diff_src" "$diff_geom" "$diff_out" "$WIDTH" "$HEIGHT" \
         >"$log" 2>"$BUILD_DIR/$page.diff.err"
     set -e
-    compared="$(sed -n 's/^compared=//p' "$log" | tail -n 1)"
-    mismatched="$(sed -n 's/^mismatched=//p' "$log" | tail -n 1)"
+    compared="$(sed -n 's/^compared=//p' "$log" | tail -n 1 | tr -d '\r')"
+    mismatched="$(sed -n 's/^mismatched=//p' "$log" | tail -n 1 | tr -d '\r')"
     [ -n "$compared" ] || compared=0
     [ -n "$mismatched" ] || mismatched=0
     # A differ that timed out prints no compared= line; that is a page NOT

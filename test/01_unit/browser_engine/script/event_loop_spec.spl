@@ -7,7 +7,7 @@
 
 
 """
-# EventLoop Specification
+# ScriptEventLoop Specification
 
 **Feature IDs:** #M15-EVENT-LOOP
 **Category:** Stdlib
@@ -21,13 +21,13 @@
 
 ## Overview
 
-Tests for `EventLoop` in
+Tests for `ScriptEventLoop` in
 `src/lib/gc_async_mut/gpu/browser_engine/script/event_loop.spl` (REQ-4 / AC-3).
 All specs FAIL until that module is implemented.
 
 ## Key Behaviors
 
-- `EventLoop.new()` creates an empty event loop with no pending timers.
+- `ScriptEventLoop.new()` creates an empty event loop with no pending timers.
 - `schedule_raf(callback_id)` registers a callback for the next rAF slot.
 - `cancel_timer(timer_id)` removes a pending macrotask timer.
 - `pending_timer_count()` returns number of pending timers.
@@ -38,23 +38,24 @@ All specs FAIL until that module is implemented.
 
 use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
-    EventLoop
+    ScriptEventLoop
 }
+use std.nogc_async_mut.io.event_loop.{EventLoop}
 
 # ===========================================================================
 # Helper functions
 # ===========================================================================
 
-fn _make_empty_loop() -> EventLoop:
-    return EventLoop.new()
+fn _make_empty_loop() -> ScriptEventLoop:
+    return ScriptEventLoop.new()
 
-fn _loop_with_one_raf() -> EventLoop:
-    var el = EventLoop.new()
+fn _loop_with_one_raf() -> ScriptEventLoop:
+    var el = ScriptEventLoop.new()
     el.schedule_raf(42)
     return el
 
-fn _loop_with_two_rafs() -> EventLoop:
-    var el = EventLoop.new()
+fn _loop_with_two_rafs() -> ScriptEventLoop:
+    var el = ScriptEventLoop.new()
     el.schedule_raf(10)
     el.schedule_raf(20)
     return el
@@ -63,7 +64,7 @@ fn _loop_with_two_rafs() -> EventLoop:
 # Specs
 # ===========================================================================
 
-describe "EventLoop":
+describe "ScriptEventLoop":
     describe "AC-3: creation":
         it "AC-3: new event loop has zero pending timers":
             # @req REQ-4
@@ -104,7 +105,7 @@ describe "EventLoop":
             step("SEC-RAF-001: should bound adversarial rAF registration without disabling animation")
             # evidence(protocol_json): asserted result fields below are the complete typed oracle
             step("Queue callbacks beyond one frame's retained work budget")
-            var el = EventLoop.new()
+            var el = ScriptEventLoop.new()
             var i = 0
             while i < EVENT_LOOP_MAX_PENDING_TASKS + 1:
                 el.schedule_raf(i, 0, 0)
@@ -120,7 +121,7 @@ describe "EventLoop":
             step("align staggered callbacks and defer nested work to the next frame")
             # evidence(protocol_json): asserted result fields below are the complete typed oracle
             step("Register staggered callbacks before one document frame")
-            var el = EventLoop.new()
+            var el = ScriptEventLoop.new()
             el.schedule_raf(10, 0, 0)
             el.schedule_raf(20, 5000, 0)
             expect(el.next_due_micros()).to_equal(16000)  # oracle: el.next_due_micros() must equal 16000 — authoritative contract constant
@@ -147,7 +148,7 @@ describe "EventLoop":
             step("Convert and schedule beyond the final representable frame")
             val maximum = 9223372036854775807
             val now = event_loop_clock_micros(maximum)
-            var el = EventLoop.new()
+            var el = ScriptEventLoop.new()
             el.schedule_raf(40, now, now)
             expect(now).to_equal(maximum)
             expect(el.next_due_micros()).to_equal(-1)  # oracle: el.next_due_micros() must equal -1 — authoritative contract constant
@@ -160,7 +161,7 @@ describe "EventLoop":
             step("reject a timer beyond the retained task budget")
             # evidence(protocol_json): asserted result fields below are the complete typed oracle
             step("Queue timers beyond the shared event-loop work budget")
-            var el = EventLoop.new()
+            var el = ScriptEventLoop.new()
             var i = 0
             var last_id = 0
             while i < EVENT_LOOP_MAX_PENDING_TASKS + 1:
@@ -189,3 +190,36 @@ describe "EventLoop":
             val future_us = 10000000000
             val fired = el.expired_timer_count_before(future_us)
             expect(fired).to_equal(0)  # oracle: fired must equal 0 — authoritative contract constant
+
+        it "drains expired timers in deadline order and keeps ties in registration order":
+            # @req REQ-SSPEC-BROWSER_ENGINE
+            step("Schedule out-of-order deadlines and tie deadlines, then drain up to bound_micros")
+            var el = ScriptEventLoop.new()
+            val _id1 = el.schedule_timer(101, 500, 0)
+            val _id2 = el.schedule_timer(102, 200, 0)
+            val _id3 = el.schedule_timer(103, 200, 0)
+            val _id4 = el.schedule_timer(104, 800, 0)
+            val fired = el.drain_expired_until(600, 1000)
+            expect(fired.len()).to_equal(3)
+            expect(fired[0]).to_equal(102)
+            expect(fired[1]).to_equal(103)
+            expect(fired[2]).to_equal(101)
+            expect(el.pending_timer_count()).to_equal(1)
+            val later = el.drain_expired(1000)
+            expect(later.len()).to_equal(1)
+            expect(later[0]).to_equal(104)
+
+describe "ScriptEventLoop name":
+    it "R3: coexists unaliased with the I/O EventLoop in one file":
+        # @req REQ-SSPEC-BROWSER_ENGINE
+        step("Build the script loop and the I/O loop side by side")
+        # evidence(protocol_json): asserted result fields below are the complete typed oracle
+        val script_loop = ScriptEventLoop.new()
+        expect(script_loop.pending_timer_count()).to_equal(0)  # oracle: a new script loop has no timers
+        var io_result = EventLoop.new()
+        match io_result:
+            case Ok(io_loop):
+                var owned = io_loop
+                expect(owned.close().is_ok()).to_be(true)  # oracle: the I/O loop is the Result-returning io type
+            case Err(_):
+                expect(io_result.is_err()).to_be(true)  # oracle: the I/O loop is the Result-returning io type

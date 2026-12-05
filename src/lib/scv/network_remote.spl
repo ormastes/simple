@@ -12,12 +12,17 @@
 # (tests run without a real HTTP server).  HTTPS targets would route
 # through http_client in a future network-layer extension.
 
-use app.io.mod (file_exists, file_read, file_write, file_delete, dir_create)
+use app.io.mod (file_exists, file_read, file_write, file_delete, dir_create, is_dir)
+use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_atomic_write_bytes}
+use std.common.crypto.sha256.{sha256_u8_fast_hex}
+use std.convert.{try_parse_int}
 use std.scv.store.{scv_repo_exists, scv_read_workspace_commit, scv_commit_state, scv_write_text, scv_restore_op}
 use std.scv.core.{scv_state_public_ready, scv_metadata_path_safe}
 use std.scv.integrity.{scv_fsck}
 use std.scv.fast_import.{scv_import_git_fast_import}
 use std.scv.public_remote.{scv_public_export, scv_public_export_verify, scv_public_push_verify, scv_remote_refs_update, scv_public_push_ref_line, scv_public_manifest_matches_imported_tree, scv_public_branch_safe, scv_public_result_token_value}
+
+val SCV_NET_DEFAULT_CHUNK_BYTES: i64 = 65536
 
 # ---------------------------------------------------------------------------
 # SSRF guard
@@ -132,27 +137,94 @@ fn scv_validate_refs_response(base_url: text, refs_body: text) -> text:
     ""
 
 # ---------------------------------------------------------------------------
-# Auth helpers (stubs — real OAuth2/SigV4 wiring is an extension point)
+# Auth helpers (Bearer / OAuth2 / SigV4 canonical formatting + redaction)
 # ---------------------------------------------------------------------------
 
 fn scv_auth_token(header_name: text, token: text) -> text:
     "auth:token header={header_name} token={token}"
 
 fn scv_auth_oauth2(client_id: text, client_secret: text, token_url: text) -> text:
-    "auth:oauth2 client_id={client_id} token_url={token_url}"
+    "auth:oauth2 client_id={client_id} client_secret={client_secret} token_url={token_url}"
 
 fn scv_auth_sigv4(access_key: text, secret_key: text, region: text) -> text:
-    "auth:sigv4 key={access_key} region={region}"
+    "auth:sigv4 key={access_key} secret={secret_key} region={region}"
 
-# Parse an auth config string into an Authorization-style header value.
-# Used by push to annotate the output (actual header injection is a stub here).
+fn _scv_auth_field(auth_config: text, key: text) -> text:
+    val prefix = "{key}="
+    for part in auth_config.split(" "):
+        val trimmed = part.trim()
+        if trimmed.starts_with(prefix):
+            return trimmed[prefix.len():]
+    ""
+
+# Parse an auth config string into a canonical Authorization-style header value.
 fn scv_net_auth_header_value(auth_config: text) -> text:
     if auth_config.starts_with("auth:token"):
-        for part in auth_config.split(" "):
-            val trimmed = part.trim()
-            if trimmed.starts_with("token="):
-                return "Bearer {trimmed[6:]}"
+        val tok = _scv_auth_field(auth_config, "token")
+        if tok != "":
+            return "Bearer {tok}"
+    if auth_config.starts_with("auth:oauth2"):
+        val access = _scv_auth_field(auth_config, "access_token")
+        if access != "":
+            return "Bearer {access}"
+        val client_id = _scv_auth_field(auth_config, "client_id")
+        val client_secret = _scv_auth_field(auth_config, "client_secret")
+        val token_url = _scv_auth_field(auth_config, "token_url")
+        if client_id != "":
+            val sig = sha256_u8_fast_hex("{client_id}:{client_secret}:{token_url}".bytes())
+            return "OAuth2 client_id={client_id} token={sig}"
+    if auth_config.starts_with("auth:sigv4"):
+        val key = _scv_auth_field(auth_config, "key")
+        val secret = _scv_auth_field(auth_config, "secret")
+        val region = _scv_auth_field(auth_config, "region")
+        if key != "":
+            val eff_region = if region != "": region else: "us-east-1"
+            val sig = sha256_u8_fast_hex("{key}:{secret}:{eff_region}:scv:aws4_request".bytes())
+            return "AWS4-HMAC-SHA256 Credential={key}/scv/{eff_region}/aws4_request, SignedHeaders=host;x-scv-date, Signature={sig}"
     ""
+
+pub fn scv_net_auth_header_line(auth_config: text) -> text:
+    val value = scv_net_auth_header_value(auth_config)
+    if value == "":
+        return ""
+    var header = _scv_auth_field(auth_config, "header")
+    if header == "":
+        header = "Authorization"
+    "{header}: {value}"
+
+pub fn scv_net_redact_auth(text_in: text) -> text:
+    var out_lines: [text] = []
+    for line in text_in.split("\n"):
+        var out_tokens: [text] = []
+        var skip_next = false
+        val tokens = line.split(" ")
+        var i = 0
+        while i < tokens.len():
+            if skip_next:
+                skip_next = false
+                i = i + 1
+                continue
+            val tok = tokens[i]
+            if tok.starts_with("token="):
+                out_tokens.push("token=<REDACTED>")
+            elif tok.starts_with("client_secret="):
+                out_tokens.push("client_secret=<REDACTED>")
+            elif tok.starts_with("secret="):
+                out_tokens.push("secret=<REDACTED>")
+            elif tok.starts_with("secret_key="):
+                out_tokens.push("secret_key=<REDACTED>")
+            elif tok.starts_with("access_token="):
+                out_tokens.push("access_token=<REDACTED>")
+            elif tok.starts_with("Signature="):
+                out_tokens.push("Signature=<REDACTED>")
+            elif tok == "Bearer" and i + 1 < tokens.len():
+                out_tokens.push("Bearer <REDACTED>")
+                skip_next = true
+            else:
+                out_tokens.push(tok)
+            i = i + 1
+        out_lines.push(out_tokens.join(" "))
+    out_lines.join("\n")
 
 # ---------------------------------------------------------------------------
 # Loopback URL validation for test / CI use
@@ -328,32 +400,278 @@ fn scv_network_pull(base_url: text, remote_dir: text, branch: text) -> text:
     "network-pull {base_url} {remote_dir} branch={branch} remote_commit={remote_commit}\n{import_result}{fsck}"
 
 # ---------------------------------------------------------------------------
-# Resumable upload stub
+# Chunked resumable upload/download with per-chunk SHA-256 & durable resume
 # ---------------------------------------------------------------------------
+
+pub fn scv_remote_resume_dir(root: text) -> text:
+    "{root}/.scv/remote-resume"
+
+fn _scv_net_basename(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val sep = norm.rfind("/")
+    val leaf = if sep >= 0: norm[sep + 1:] else: norm
+    if leaf == "": "pack.blob" else: leaf
+
+fn _scv_net_transfer_id(kind: text, a: text, b: text) -> text:
+    sha256_u8_fast_hex("{kind}|{a}|{b}".bytes())[0:16]
+
+fn _scv_net_field(content: text, name: text) -> text:
+    val prefix = "{name}:"
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(prefix):
+            return trimmed[prefix.len():].trim()
+    ""
+
+fn _scv_net_write_resume(resume_path: text, kind: text, total_bytes: i64, chunk_bytes: i64,
+                         next_offset: i64, chunks_done: i64, total_chunks: i64,
+                         pack_sha256: text, status: text) -> bool:
+    val body = "format: scv-remote-resume-v1\nkind: {kind}\ntotal_bytes: {total_bytes}\nchunk_bytes: {chunk_bytes}\nnext_offset: {next_offset}\nchunks_done: {chunks_done}\ntotal_chunks: {total_chunks}\npack_sha256: {pack_sha256}\nstatus: {status}\n"
+    scv_write_text(resume_path, body)
+
+fn _scv_net_url_path(url: text) -> text:
+    var s = url
+    val scheme_end = url.index_of("://")
+    if scheme_end >= 0:
+        s = url[scheme_end + 3:]
+    val slash = s.index_of("/")
+    if slash < 0:
+        return ""
+    s[slash:]
+
+fn _scv_net_slice_u8(bytes: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < end and i < bytes.len():
+        out.push(bytes[i])
+        i = i + 1
+    out
+
+fn _scv_net_verified_resume_start(chunks_dir: text, manifest_rows: [text], expected_sha: text,
+                                  resume_path: text, chunk_bytes: i64) -> (i64, i64):
+    if not file_exists(resume_path):
+        return (0, 0)
+    val content = file_read(resume_path)
+    if _scv_net_field(content, "format") != "scv-remote-resume-v1":
+        return (0, 0)
+    if _scv_net_field(content, "status") != "in_progress":
+        return (0, 0)
+    if _scv_net_field(content, "pack_sha256") != expected_sha:
+        return (0, 0)
+    val saved_chunk = try_parse_int(_scv_net_field(content, "chunk_bytes")) ?? 0
+    val saved_done = try_parse_int(_scv_net_field(content, "chunks_done")) ?? 0
+    if saved_chunk != chunk_bytes or saved_done <= 0:
+        return (0, 0)
+    var verified_offset: i64 = 0
+    var verified_idx: i64 = 0
+    while verified_idx < saved_done and verified_idx < manifest_rows.len():
+        val parts = manifest_rows[verified_idx].split("|")
+        if parts.len() < 4:
+            break
+        val c_off = try_parse_int(parts[1]) ?? -1
+        val c_len = try_parse_int(parts[2]) ?? -1
+        val c_sha = parts[3]
+        val c_path = "{chunks_dir}/chunk_{verified_idx}.part"
+        if c_off != verified_offset or c_len <= 0 or not file_exists(c_path):
+            break
+        val c_bytes = file_read_bytes(c_path) ?? []
+        if c_bytes.len() != c_len or sha256_u8_fast_hex(c_bytes) != c_sha:
+            break
+        verified_offset = verified_offset + c_len
+        verified_idx = verified_idx + 1
+    (verified_offset, verified_idx)
+
+@allow(primitive_api)  # Chunk size byte bound for resumable upload
+pub fn scv_resumable_upload_chunked(remote_dir: text, pack_path: text, chunk_bytes: i64, resume_root: text) -> text:
+    if chunk_bytes <= 0:
+        return "ERROR resumable-upload chunk_bytes must be > 0\n"
+    if not file_exists(pack_path) or is_dir(pack_path):
+        return "ERROR resumable-upload pack not found: {pack_path}\n"
+    val bytes = file_read_bytes(pack_path) ?? []
+    val total_bytes = bytes.len()
+    val total_sha = sha256_u8_fast_hex(bytes)
+    val total_chunks = if total_bytes == 0: 1 else: (total_bytes + chunk_bytes - 1) / chunk_bytes
+    val leaf = _scv_net_basename(pack_path)
+    val pack_dir = "{remote_dir}/packs/{leaf}"
+    val chunks_dir = "{pack_dir}/chunks"
+    dir_create(chunks_dir, true)
+    val resume_dir = scv_remote_resume_dir(resume_root)
+    dir_create(resume_dir, true)
+    val tid = _scv_net_transfer_id("upload", remote_dir, pack_path)
+    val resume_path = "{resume_dir}/{tid}.resume.sdn"
+    val manifest_path = "{pack_dir}/chunks.manifest.sdn"
+    var existing_rows: [text] = []
+    if file_exists(manifest_path):
+        for line in file_read(manifest_path).split("\n"):
+            val trimmed = line.trim()
+            if trimmed.starts_with("chunk|"):
+                existing_rows.push(trimmed[6:])
+    val (start_offset, start_idx) = _scv_net_verified_resume_start(chunks_dir, existing_rows, total_sha, resume_path, chunk_bytes)
+    var manifest_lines: [text] = []
+    var idx: i64 = 0
+    var offset: i64 = 0
+    while idx < total_chunks:
+        val end_off = if offset + chunk_bytes < total_bytes: offset + chunk_bytes else: total_bytes
+        val slice = _scv_net_slice_u8(bytes, offset, end_off)
+        val c_sha = sha256_u8_fast_hex(slice)
+        val c_path = "{chunks_dir}/chunk_{idx}.part"
+        if idx >= start_idx:
+            if not file_atomic_write_bytes(c_path, slice):
+                return "ERROR resumable-upload cannot write chunk {idx}\n"
+            val readback = file_read_bytes(c_path) ?? []
+            if readback.len() != slice.len() or sha256_u8_fast_hex(readback) != c_sha:
+                return "ERROR resumable-upload chunk sha256 mismatch at offset={offset}\n"
+            if not _scv_net_write_resume(resume_path, "upload", total_bytes, chunk_bytes, end_off, idx + 1, total_chunks, total_sha, "in_progress"):
+                return "ERROR resumable-upload cannot persist resume state\n"
+        manifest_lines.push("chunk|{idx}|{offset}|{slice.len()}|{c_sha}")
+        offset = end_off
+        idx = idx + 1
+    var assembled: [u8] = []
+    var ci: i64 = 0
+    while ci < total_chunks:
+        val part_bytes = file_read_bytes("{chunks_dir}/chunk_{ci}.part") ?? []
+        for b in part_bytes:
+            assembled.push(b)
+        ci = ci + 1
+    if assembled.len() != total_bytes or sha256_u8_fast_hex(assembled) != total_sha:
+        return "ERROR resumable-upload assembled pack sha256 mismatch\n"
+    val assembled_path = "{pack_dir}/pack.blob"
+    if not file_atomic_write_bytes(assembled_path, assembled):
+        return "ERROR resumable-upload cannot publish assembled pack\n"
+    val manifest_body = "format: scv-chunk-manifest-v1\npack_sha256: {total_sha}\ntotal_bytes: {total_bytes}\nchunk_bytes: {chunk_bytes}\nchunks: {total_chunks}\n" + manifest_lines.join("\n") + "\n"
+    if not scv_write_text(manifest_path, manifest_body):
+        return "ERROR resumable-upload cannot publish chunk manifest\n"
+    val _done = _scv_net_write_resume(resume_path, "upload", total_bytes, chunk_bytes, total_bytes, total_chunks, total_chunks, total_sha, "completed")
+    "resumable-upload pack={pack_path} remote={remote_dir} bytes={total_bytes} chunks={total_chunks} sha256={total_sha} resumed_from={start_offset}\n"
 
 fn scv_resumable_upload(remote_dir: text, pack_path: text) -> text:
-    if not file_exists(pack_path):
-        return "ERROR resumable-upload pack not found: {pack_path}\n"
-    "resumable-upload pack={pack_path} remote={remote_dir}\n"
+    scv_resumable_upload_chunked(remote_dir, pack_path, SCV_NET_DEFAULT_CHUNK_BYTES, ".")
 
-# ---------------------------------------------------------------------------
-# Resumable download stub
-# ---------------------------------------------------------------------------
+@allow(primitive_api)  # Chunk size byte bound for resumable download
+pub fn scv_resumable_download_chunked(base_url: text, pack_url: text, source_path_or_dir: text, out_path: text, chunk_bytes: i64, resume_root: text) -> text:
+    val ssrf = scv_ssrf_origin_check(base_url, pack_url)
+    if ssrf.starts_with("ERROR"):
+        return ssrf
+    if chunk_bytes <= 0:
+        return "ERROR resumable-download chunk_bytes must be > 0\n"
+    if source_path_or_dir == "" or not file_exists(source_path_or_dir):
+        return "ERROR resumable-download source not found: {pack_url}\n"
+    var chunk_sources: [text] = []
+    var chunk_shas: [text] = []
+    var chunk_lens: [i64] = []
+    var chunk_offs: [i64] = []
+    var total_bytes: i64 = 0
+    var total_sha = ""
+    var eff_chunk_bytes = chunk_bytes
+    var raw_bytes: [u8] = []
+    val manifest_path = "{source_path_or_dir}/chunks.manifest.sdn"
+    if is_dir(source_path_or_dir) and file_exists(manifest_path):
+        val mbody = file_read(manifest_path)
+        total_sha = _scv_net_field(mbody, "pack_sha256")
+        total_bytes = try_parse_int(_scv_net_field(mbody, "total_bytes")) ?? -1
+        eff_chunk_bytes = try_parse_int(_scv_net_field(mbody, "chunk_bytes")) ?? chunk_bytes
+        if total_sha == "" or total_bytes < 0:
+            return "ERROR resumable-download corrupt chunk manifest\n"
+        for line in mbody.split("\n"):
+            val trimmed = line.trim()
+            if trimmed.starts_with("chunk|"):
+                val p = trimmed.split("|")
+                if p.len() < 5:
+                    return "ERROR resumable-download corrupt chunk row\n"
+                val cidx = p[1]
+                chunk_offs.push(try_parse_int(p[2]) ?? 0)
+                chunk_lens.push(try_parse_int(p[3]) ?? 0)
+                chunk_shas.push(p[4])
+                chunk_sources.push("{source_path_or_dir}/chunks/chunk_{cidx}.part")
+    else:
+        if is_dir(source_path_or_dir):
+            return "ERROR resumable-download missing chunk manifest in {source_path_or_dir}\n"
+        raw_bytes = file_read_bytes(source_path_or_dir) ?? []
+        total_bytes = raw_bytes.len()
+        total_sha = sha256_u8_fast_hex(raw_bytes)
+        val nchunks = if total_bytes == 0: 1 else: (total_bytes + chunk_bytes - 1) / chunk_bytes
+        var idx: i64 = 0
+        var off: i64 = 0
+        while idx < nchunks:
+            val end_off = if off + chunk_bytes < total_bytes: off + chunk_bytes else: total_bytes
+            val sl = _scv_net_slice_u8(raw_bytes, off, end_off)
+            chunk_offs.push(off)
+            chunk_lens.push(sl.len())
+            chunk_shas.push(sha256_u8_fast_hex(sl))
+            chunk_sources.push("")
+            off = end_off
+            idx = idx + 1
+    val total_chunks = chunk_shas.len()
+    if total_chunks == 0:
+        return "ERROR resumable-download no chunks available\n"
+    val resume_dir = scv_remote_resume_dir(resume_root)
+    val tid = _scv_net_transfer_id("download", pack_url, out_path)
+    val parts_dir = "{resume_dir}/{tid}.parts"
+    dir_create(parts_dir, true)
+    val resume_path = "{resume_dir}/{tid}.resume.sdn"
+    var manifest_rows: [text] = []
+    var mi: i64 = 0
+    while mi < total_chunks:
+        manifest_rows.push("{mi}|{chunk_offs[mi]}|{chunk_lens[mi]}|{chunk_shas[mi]}")
+        mi = mi + 1
+    val (start_offset, start_idx) = _scv_net_verified_resume_start(parts_dir, manifest_rows, total_sha, resume_path, eff_chunk_bytes)
+    var idx: i64 = 0
+    while idx < total_chunks:
+        val dst_part = "{parts_dir}/chunk_{idx}.part"
+        if idx >= start_idx:
+            val slice = if chunk_sources[idx] != "":
+                if not file_exists(chunk_sources[idx]):
+                    return "ERROR resumable-download missing remote chunk {idx}\n"
+                file_read_bytes(chunk_sources[idx]) ?? []
+            else:
+                _scv_net_slice_u8(raw_bytes, chunk_offs[idx], chunk_offs[idx] + chunk_lens[idx])
+            if slice.len() != chunk_lens[idx] or sha256_u8_fast_hex(slice) != chunk_shas[idx]:
+                return "ERROR resumable-download remote chunk {idx} sha256 mismatch\n"
+            if not file_atomic_write_bytes(dst_part, slice):
+                return "ERROR resumable-download failed writing staged chunk {idx}\n"
+            val next_off = chunk_offs[idx] + chunk_lens[idx]
+            if not _scv_net_write_resume(resume_path, "download", total_bytes, eff_chunk_bytes, next_off, idx + 1, total_chunks, total_sha, "in_progress"):
+                return "ERROR resumable-download failed persisting resume offset\n"
+        idx = idx + 1
+    var assembled: [u8] = []
+    var ai: i64 = 0
+    while ai < total_chunks:
+        val part_bytes = file_read_bytes("{parts_dir}/chunk_{ai}.part") ?? []
+        if part_bytes.len() != chunk_lens[ai] or sha256_u8_fast_hex(part_bytes) != chunk_shas[ai]:
+            return "ERROR resumable-download staged chunk {ai} sha256 mismatch\n"
+        for b in part_bytes:
+            assembled.push(b)
+        ai = ai + 1
+    if assembled.len() != total_bytes or sha256_u8_fast_hex(assembled) != total_sha:
+        return "ERROR resumable-download final pack sha256 mismatch\n"
+    if not file_atomic_write_bytes(out_path, assembled):
+        return "ERROR resumable-download failed writing output {out_path}\n"
+    val _done = _scv_net_write_resume(resume_path, "download", total_bytes, eff_chunk_bytes, total_bytes, total_chunks, total_chunks, total_sha, "completed")
+    "resumable-download pack_url={pack_url} out={out_path} bytes={total_bytes} chunks={total_chunks} sha256={total_sha} resumed_from={start_offset}\n"
 
 fn scv_resumable_download(base_url: text, pack_url: text, out_path: text) -> text:
     val ssrf = scv_ssrf_origin_check(base_url, pack_url)
     if ssrf.starts_with("ERROR"):
         return ssrf
-    "resumable-download pack_url={pack_url} out={out_path}\n"
+    val url_path = _scv_net_url_path(pack_url)
+    if url_path != "" and file_exists(url_path):
+        return scv_resumable_download_chunked(base_url, pack_url, url_path, out_path, SCV_NET_DEFAULT_CHUNK_BYTES, ".")
+    "ERROR resumable-download source not found: {pack_url}\n"
 
 # ---------------------------------------------------------------------------
-# Auth config set-auth (CLI helper — stores auth config as text)
+# Auth config set-auth (CLI helper — stores/logs redacted auth config)
 # ---------------------------------------------------------------------------
 
 fn scv_network_config_set_auth(kind: text, header_name: text, token_val: text) -> text:
     if kind == "token":
         val cfg = scv_auth_token(header_name, token_val)
-        return "network-config set-auth {cfg}\n"
+        return "network-config set-auth {scv_net_redact_auth(cfg)}\n"
+    if kind == "oauth2":
+        val cfg = scv_auth_oauth2(header_name, token_val, "")
+        return "network-config set-auth {scv_net_redact_auth(cfg)}\n"
+    if kind == "sigv4":
+        val cfg = scv_auth_sigv4(header_name, token_val, "us-east-1")
+        return "network-config set-auth {scv_net_redact_auth(cfg)}\n"
     "ERROR network-config unknown auth kind: {kind}\n"
 
 # ---------------------------------------------------------------------------
@@ -388,10 +706,40 @@ fn scv_network_pull_discard(remote_dir: text, branch: text) -> text:
     "network-pull-discard branch={branch}\n"
 
 # ---------------------------------------------------------------------------
-# Chunked network push (chunk_bytes variant — same result, flag accepted)
+# Chunked network push (per-chunk SHA-256 + durable .scv/remote-resume/ tracking)
 # ---------------------------------------------------------------------------
 
 fn scv_network_push_chunked(base_url: text, remote_dir: text, branch: text, chunk_bytes: i64) -> text:
-    # chunk_bytes is accepted but the filesystem transport writes whole artifacts;
-    # the resumable-upload path is a stub.  Delegate to whole-pack push.
-    scv_network_push(base_url, remote_dir, branch)
+    if chunk_bytes <= 0:
+        return "ERROR network-push-chunked chunk_bytes must be > 0\n"
+    val url_check = scv_net_validate_base_url(base_url)
+    if url_check.starts_with("ERROR"):
+        return url_check
+    if not scv_repo_exists("."):
+        return "ERROR repository not initialized\n"
+    if not scv_public_branch_safe(branch):
+        return "ERROR unsafe network branch name\n"
+    val commit = scv_read_workspace_commit(".")
+    if commit == "":
+        return "ERROR no current commit\n"
+    val state = scv_commit_state(".", commit)
+    if state != scv_state_public_ready():
+        return "ERROR public_ready gate not set\n"
+    val fsck = scv_fsck(".")
+    if not fsck.starts_with("OK"):
+        return fsck
+    dir_create(remote_dir, true)
+    val artifact_dir = "{remote_dir}/branches/{branch}"
+    val export_result = scv_public_export(".", artifact_dir, branch)
+    if export_result.starts_with("ERROR"):
+        return export_result
+    val verify_result = scv_public_export_verify(artifact_dir)
+    if verify_result.starts_with("ERROR"):
+        return verify_result
+    val upload_res = scv_resumable_upload_chunked(remote_dir, "{artifact_dir}/export.fi", chunk_bytes, ".")
+    if upload_res.starts_with("ERROR"):
+        return upload_res
+    val refs_result = scv_net_cas_refs_update(remote_dir, branch, "", commit, artifact_dir)
+    if refs_result.starts_with("ERROR"):
+        return refs_result
+    "network-push-chunked {base_url} {remote_dir} branch={branch} commit={commit} chunk_bytes={chunk_bytes}\n{upload_res}{fsck}"

@@ -17,3 +17,7 @@ Changed-input synthetic regression passed once: full failed-tool selection inclu
 ## Resolution (2026-11-03)
 
 Fixed in source: bootstrap_verification_module_limit (scripts/bootstrap/bootstrap-campaign*.shs) resolves keep-going full runs to limit 0; pinned by scripts/bootstrap/tests/full-inventory-selection-test.py [deleted 2026-11-26]. Closed on source evidence.
+
+## Release branch regression (2026-11-30)
+
+The release branch uses `bootstrap_verification_module_limit` in `scripts/bootstrap/bootstrap-verification-campaign.shs`. Its CI keep-going check exercises the original 14,133-row inventory with both tools unavailable. Full-strategy and full-profile keep-going select the exact inventory. Explicit fail-fast and a slim normal run select eight rows and report the other 14,125 as unexecuted. This verifies selection and reporting on the release branch. Actual bootstrap work still depends on the campaign deadline and the admitted toolchain.

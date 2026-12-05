@@ -185,6 +185,8 @@ pub struct InstrContext<'a, M: Module> {
     /// Vtable data IDs by TypeId (HIR TypeId → DataId).
     /// Used by MirInst::StructInit which has type_id, not struct_name.
     pub vtable_type_ids: &'a std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    /// See CodegenBackend::vtable_trait_redirects.
+    pub vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     /// Per-VReg TypeId map derived from MIR.
     ///
     /// Mirrors the SPIR-V backend's `vreg_types` field (spirv_builder.rs:66). Populated
@@ -225,6 +227,10 @@ pub struct InstrContext<'a, M: Module> {
     pub nil_tainted: &'a mut HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)>,
     /// Local slot indices currently holding a nil-flagged value. See `nil_tainted`.
     pub nil_tainted_locals: &'a mut HashMap<usize, (BlockId, cranelift_codegen::ir::Value)>,
+    /// The function's pool-worker flag (`rt_pool_worker_active()`), read once
+    /// at the top of the entry block the first time a back-edge safepoint is
+    /// compiled; `None` until then. See `calls::compile_jit_safepoint`.
+    pub pool_worker_flag: &'a mut Option<cranelift_codegen::ir::Value>,
     /// Mangled function name → declared parameter count for cross-module free functions.
     pub fn_arities: &'a std::sync::Arc<std::collections::HashMap<String, usize>>,
     /// Unqualified/raw symbols colliding across multiple modules in a native project.
@@ -250,6 +256,13 @@ pub struct InstrContext<'a, M: Module> {
     /// offset/width (512<<32 for a 512-element array whose cap is 512).
     /// See doc/08_tracking/aarch64_in_guest_clang_compile_lane_status_2026-09-25.md.
     pub fam_arrays: bool,
+    /// True when this function is compiled by the in-process JIT backend
+    /// (`JitCompiler`), on the calling thread or on a translation worker. Set
+    /// by the backend that owns the module, never inferred from the module's
+    /// type: the workers' `XlateModule` is not a `JITModule`, and a type-name
+    /// test left their code without the runtime error checks. False for AOT
+    /// object backends. See `helpers::jit_reports_runtime_errors`.
+    pub jit_runtime_errors: bool,
 }
 
 impl<'a, M: Module> InstrContext<'a, M> {
@@ -273,6 +286,18 @@ impl<'a, M: Module> InstrContext<'a, M> {
     pub fn new_for_test(
         module: &'a mut M,
         runtime_funcs_by_string: &HashMap<String, cranelift_module::FuncId>,
+    ) -> InstrContext<'a, M> {
+        Self::new_for_test_with_ambiguous(module, runtime_funcs_by_string, std::collections::HashSet::new())
+    }
+
+    /// `new_for_test` with an explicit ambiguous-name set, for tests of the
+    /// fail-closed guards that fire when a bare ambiguous PRIVATE call target
+    /// would otherwise be fabricated as an unmangled extern import.
+    #[doc(hidden)]
+    pub fn new_for_test_with_ambiguous(
+        module: &'a mut M,
+        runtime_funcs_by_string: &HashMap<String, cranelift_module::FuncId>,
+        ambiguous_names: std::collections::HashSet<String>,
     ) -> InstrContext<'a, M> {
         use crate::hir::TypeId;
         use crate::mir::MirFunction;
@@ -308,7 +333,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
         let fn_arities: &'static std::sync::Arc<std::collections::HashMap<String, usize>> =
             Box::leak(Box::new(std::sync::Arc::new(std::collections::HashMap::new())));
         let ambiguous_names: &'static std::sync::Arc<std::collections::HashSet<String>> =
-            Box::leak(Box::new(std::sync::Arc::new(std::collections::HashSet::new())));
+            Box::leak(Box::new(std::sync::Arc::new(ambiguous_names)));
         let enum_defs: &'static std::sync::Arc<
             std::collections::HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>,
         > = Box::leak(Box::new(std::sync::Arc::new(std::collections::HashMap::new())));
@@ -317,6 +342,8 @@ impl<'a, M: Module> InstrContext<'a, M> {
         let vtable_data_ids: &'static std::collections::BTreeMap<String, cranelift_module::DataId> =
             Box::leak(Box::new(std::collections::BTreeMap::new()));
         let vtable_type_ids: &'static std::collections::BTreeMap<TypeId, cranelift_module::DataId> =
+            Box::leak(Box::new(std::collections::BTreeMap::new()));
+        let vtable_trait_redirects: &'static std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>> =
             Box::leak(Box::new(std::collections::BTreeMap::new()));
         let vreg_types: &'a mut HashMap<VReg, TypeId> = Box::leak(Box::new(HashMap::new()));
         let nil_tainted: &'a mut HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)> =
@@ -357,15 +384,18 @@ impl<'a, M: Module> InstrContext<'a, M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             vreg_types,
             nil_tainted,
             nil_tainted_locals,
+            pool_worker_flag: Box::leak(Box::new(None)),
             fn_arities,
             ambiguous_names,
             enum_defs,
             tag_runtime_pool_join_result: false,
             baremetal: false,
             fam_arrays: false,
+            jit_runtime_errors: false,
         }
     }
 }
@@ -1107,6 +1137,7 @@ pub fn compile_instruction<M: Module>(
             dest,
             receiver,
             vtable_slot,
+            trait_name,
             param_types,
             return_type,
             args,
@@ -1117,6 +1148,7 @@ pub fn compile_instruction<M: Module>(
                 dest,
                 *receiver,
                 *vtable_slot as usize,
+                trait_name.as_deref(),
                 param_types,
                 *return_type,
                 args,
@@ -1172,20 +1204,20 @@ pub fn compile_instruction<M: Module>(
         MirInst::EnumUnit {
             dest,
             enum_name,
+            variant_name,
             discriminant,
-            ..
         } => {
-            compile_enum_unit(ctx, builder, *dest, enum_name, *discriminant);
+            compile_enum_unit(ctx, builder, *dest, enum_name, variant_name, *discriminant);
         }
 
         MirInst::EnumWith {
             dest,
             enum_name,
+            variant_name,
             discriminant,
             payload,
-            ..
         } => {
-            compile_enum_with(ctx, builder, *dest, enum_name, *discriminant, *payload);
+            compile_enum_with(ctx, builder, *dest, enum_name, variant_name, *discriminant, *payload);
         }
 
         // Union type instructions - reuse enum runtime functions with type index
@@ -1582,14 +1614,10 @@ pub fn compile_instruction<M: Module>(
                 let promoted = builder.ins().fpromote(types::F64, val);
                 val = builder.ins().bitcast(types::I64, MemFlags::new(), promoted);
             }
-            // int61 truncation (2026-08-09): the old inline `val << 3` had NO
-            // range check, so any |v| >= 2^60 sign-extended back to a DIFFERENT
-            // number (2^60 flipped sign, i64::MAX read as -1, 2^62 as 0).
-            // rt_value_int keeps the bit-identical `v << 3` immediate for
-            // everything that fits the 61-bit payload and heap-boxes only what
-            // does not, so in-range behaviour is unchanged. Mirrors BoxFloat.
-            // doc/08_tracking/bug/int61_bit_truncation_jit_scalars_and_native_container_boxing_2026-08-09.md
-            let boxed = helpers::call_runtime_1(ctx, builder, "rt_value_int", val);
+            // Fast inline tag-shift (val << 3) for 61-bit ints; cold fallback to
+            // rt_value_int when |v| >= 2^60 so wide ints still heap-box without FFI
+            // overhead on the common path.
+            let boxed = helpers::box_i64_inline_ctx(ctx, builder, val);
             ctx.vreg_values.insert(*dest, boxed);
         }
 
@@ -1628,23 +1656,12 @@ pub fn compile_instruction<M: Module>(
                 // Missing VReg, use default 0
                 builder.ins().iconst(types::I64, 0)
             });
-            let three = builder.ins().iconst(types::I64, 3);
-            // int61 truncation (2026-08-09): the inline select chain cannot
-            // decode a heap-boxed WIDE int (BoxInt now routes |v| >= 2^60 through
-            // rt_value_int) — a wide box carries TAG_HEAP and would take the
-            // passthrough arm, yielding a raw pointer. rt_value_unbox_int
-            // implements the identical decision table (wide box -> value,
-            // TAG_INT -> >>3, tagged true/false -> 1/0, everything else verbatim)
-            // and is total on any input, including a raw untagged i64.
-            let unboxed = helpers::call_runtime_1(ctx, builder, "rt_value_unbox_int", val);
-            // Provenance, captured BEFORE the decode destroys it. A stored 3 is
-            // the TAGGED word 24 and a miss is the TAGGED word 3; after
-            // rt_value_unbox_int both are the raw word 3, so the discrimination
-            // is only available here, on `val`. Carry it as an i8 SSA flag.
-            // See InstrContext::nil_tainted.
             let is_nil = builder
                 .ins()
                 .icmp_imm(cranelift_codegen::ir::condcodes::IntCC::Equal, val, 3);
+            // Fast inline untag (val >> 3) when low 3 bits == TAG_INT (0), cold
+            // fallback to rt_value_unbox_int for heap boxes, bools, floats, or passthrough.
+            let unboxed = helpers::unbox_i64_inline_ctx(ctx, builder, val);
             ctx.nil_tainted.insert(*dest, (ctx.mir_block_id, is_nil));
             ctx.vreg_values.insert(*dest, unboxed);
         }

@@ -9,6 +9,7 @@
 
 use app.io.env_ops.{env_get}
 use app.io.process_ops.{process_spawn_async, process_wait}
+use app.io.time_ops.{sleep_ms}
 use app.io.sysinfo_ops.{getpid, cpu_count}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_mem_available_kb_from_field}
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
@@ -19,7 +20,7 @@ use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 # (measured ~85 MB/child tree at 4 concurrent files on Windows; 512 MiB leaves
 # a wide margin for large inputs).
 val CLI_CHILD_RSS_ESTIMATE_KB: i64 = 524288
-val CLI_CHILD_POLL_MS: i64 = 25
+val CLI_CHILD_POLL_MS: i64 = 1
 
 struct CliChildResult:
     stdout: text
@@ -170,6 +171,7 @@ pub fn cli_run_children_ordered(exe: text, argvs: [[text]], max_workers: i64) ->
     var next = 0
     var running = 0
     var finished = 0
+    var idle_rounds = 0
     while finished < n:
         while next < n and running < cap:
             # sh -c 'o=$1; e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh OUT ERR EXE ARGS...
@@ -184,6 +186,7 @@ pub fn cli_run_children_ordered(exe: text, argvs: [[text]], max_workers: i64) ->
                 done[next] = true
                 finished = finished + 1
             next = next + 1
+            idle_rounds = 0
         var k = 0
         var reaped = false
         while k < next:
@@ -204,4 +207,10 @@ pub fn cli_run_children_ordered(exe: text, argvs: [[text]], max_workers: i64) ->
                         file_delete(errs[k])
                     results[k] = CliChildResult(stdout: so, stderr: cli_strip_gc_warnings(se), exit: code, spawned: true)
             k = k + 1
+        if reaped:
+            idle_rounds = 0
+        elif finished < n:
+            val pause_ms = if idle_rounds >= 30: 25 elif idle_rounds >= 10: 10 elif idle_rounds >= 3: 5 else: 2
+            sleep_ms(pause_ms)
+            idle_rounds = idle_rounds + 1
     results

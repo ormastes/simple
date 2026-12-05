@@ -188,6 +188,41 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
+        let key = expr as *const HirExpr as usize;
+        let pending = !self.fresh_obj_pending.is_empty() && self.fresh_obj_pending.contains(&key);
+        // Todo 611: an unbound class temporary whose consumer may free it.
+        let temp = !self.temp_object_releases.sources.is_empty() && self.temp_object_releases.sources.contains(&key);
+        // A fresh struct call passed by value to a copying parameter
+        // (`StructReturnReleases::arg_temp_sources`).
+        let arg_temp = !self.struct_return_releases.arg_temp_sources.is_empty()
+            && self.struct_return_releases.arg_temp_sources.contains(&key);
+        if !pending && !temp && !arg_temp {
+            return self.lower_expr_kind(expr);
+        }
+        let reg = self.lower_expr_kind(expr)?;
+        if arg_temp {
+            self.record_struct_arg_temp(expr, reg);
+        }
+        if pending {
+            self.confirm_fresh_object_source(expr, reg)?;
+        }
+        if temp {
+            self.record_temp_object(expr, reg)?;
+        }
+        Ok(reg)
+    }
+
+    /// Todo 611: `expr` consumes planned class temporaries
+    /// (`TempObjectReleases::consumers`).
+    fn consumes_temp_objects(&self, expr: &HirExpr) -> bool {
+        !self.temp_object_releases.consumers.is_empty()
+            && self
+                .temp_object_releases
+                .consumers
+                .contains_key(&(expr as *const HirExpr as usize))
+    }
+
+    fn lower_expr_kind(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
         let expr_ty = expr.ty;
 
         match &expr.kind {
@@ -205,7 +240,16 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Unary { op, operand } => self.lower_unary_expr(*op, operand),
             HirExprKind::Cast { expr: inner, target } => self.lower_cast_expr(inner, *target),
 
-            HirExprKind::Call { func: callee, args } => self.lower_call_expr(callee, args, expr_ty),
+            HirExprKind::Call { func: callee, args } => {
+                let reg = self.lower_call_expr(callee, args, expr_ty)?;
+                if self.consumes_temp_objects(expr) {
+                    let plain = self.last_plain_call.clone();
+                    self.release_temp_objects(expr, reg, plain.as_ref())?;
+                }
+                self.release_struct_arg_temps(expr, reg)?;
+                self.confirm_param_copy_lends(expr, reg)?;
+                Ok(reg)
+            }
             HirExprKind::BuiltinCall { name, args } => self.lower_builtin_call_expr(name, args, expr_ty),
             HirExprKind::MethodCall {
                 receiver,
@@ -214,10 +258,57 @@ impl<'a> MirLowerer<'a> {
                 dispatch,
                 generic_args,
             } => {
-                if let Some(reg) = self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
-                    return Ok(reg);
+                // Todo 611: a receiver the object release proof lent to `T.method`
+                // must reach exactly that static call (`check_object_lend`).
+                // Arguments lent to `self`-relative position `pos + 1` too.
+                let lent: Vec<(usize, TypeId)> = std::iter::once(&**receiver)
+                    .chain(args.iter())
+                    .enumerate()
+                    .filter_map(|(pos, e)| self.lent_object_local(e).map(|_| (pos, e.ty)))
+                    .collect();
+                let lent = (!lent.is_empty()).then_some(lent);
+                // Todo 878: a released scalar-array local passed as an
+                // argument was admitted only as a lend to a borrowing `T.m`.
+                let array_lent: Vec<(usize, TypeId)> = args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, e)| self.released_array_local_elem(e).map(|elem| (pos + 1, elem)))
+                    .collect();
+                let temps = self.consumes_temp_objects(expr);
+                // A method-factory `Let` confirms its register through
+                // `last_method_result` (JIT release lane only).
+                let track = lent.is_some() || temps || self.block_array_release || !array_lent.is_empty();
+                if track {
+                    self.last_plain_method = None;
                 }
-                self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)
+                let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
+                    Some(reg) => reg,
+                    None => {
+                        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
+                    }
+                };
+                let plain = if track {
+                    self.last_plain_method.take()
+                } else {
+                    None
+                };
+                self.last_method_result = plain.clone().filter(|(_, r)| *r == reg);
+                if let Some(lent) = lent {
+                    self.check_object_lend(
+                        &format!("method call `.{method}`"),
+                        plain.as_ref(),
+                        reg,
+                        args.len() + 1,
+                        &lent,
+                    )?;
+                }
+                if !array_lent.is_empty() {
+                    self.check_array_method_lend(method, plain.as_ref(), reg, args.len() + 1, &array_lent)?;
+                }
+                if temps {
+                    self.release_temp_objects(expr, reg, plain.as_ref())?;
+                }
+                Ok(reg)
             }
             HirExprKind::TypeParamStaticCall {
                 type_param,
@@ -243,11 +334,15 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Array(elements) => self.lower_array_expr(elements, expr_ty),
             HirExprKind::VecLiteral(elements) => self.lower_vec_literal_expr(elements),
             HirExprKind::Dict(pairs) => self.lower_dict_expr(pairs),
-            HirExprKind::ArrayRepeat { value, count } => self.lower_array_repeat_expr(value, count),
+            HirExprKind::ArrayRepeat { value, count } => self.lower_array_repeat_expr(value, count, expr_ty),
 
             HirExprKind::StructInit { ty, fields } => self.lower_struct_init_expr(*ty, fields),
             HirExprKind::FieldAccess { receiver, field_index } => {
-                self.lower_field_access_expr(receiver, *field_index, expr_ty)
+                let reg = self.lower_field_access_expr(receiver, *field_index, expr_ty)?;
+                if self.consumes_temp_objects(expr) {
+                    self.release_temp_objects(expr, reg, None)?;
+                }
+                Ok(reg)
             }
             HirExprKind::Index { receiver, index } => self.lower_index_expr(receiver, index, expr_ty),
 

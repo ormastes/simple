@@ -1,0 +1,190 @@
+# @cover src/app/ui.android_vulkan/app.spl 80%
+# @cover src/app/ui.android_vulkan/backend.spl 80%
+# @cover src/app/ui.android_vulkan/main.spl 80%
+# @cover src/app/ui/backend_factory.spl 80%
+# @tag: system, ui, android, vulkan, spipe
+
+"""
+# Android Pure-Simple Vulkan GUI System Specification
+
+End-to-end SPipe BDD verification for the Android Pure-Simple Vulkan GUI stack:
+- Layer 1: Pure `common.ui.android` contracts & layering (`types`, `lifecycle`, `insets`, `input`)
+- Layer 2: Pure-Simple Vulkan WSI 64-bit C-ABI struct packing & composite alpha fallback
+- Layer 3: Engine2D / DrawIR surface host, lifecycle gating, safe-area insets, DPI scaling, touch/IME
+- Layer 4: `AndroidVulkanApp` + `AndroidVulkanBackend` + `backend_factory` + `adaptive_nav_scaffold`
+           responsiveness across phone/tablet/desktop + honest `AndroidSurfaceProvenance`
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.android.{
+    ANDROID_EXTERNAL_SURFACE_KIND,
+    VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+    AndroidDisplayMetrics,
+    AndroidGestureKind,
+    AndroidImeEvent,
+    AndroidLifecycleEvent,
+    AndroidLifecycleState,
+    AndroidMotionAction,
+    AndroidSurfaceProvenance,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_form_factor,
+    android_keycode_to_canon,
+    android_provenance_label,
+    android_surface_descriptor_new,
+    android_touch_point_new,
+    android_window_insets_zero,
+    compute_safe_viewport
+}
+use common.ui.form_factor.{DeviceClass}
+use common.ui.key_code.{CANON_ENTER, CANON_ESCAPE}
+use std.nogc_sync_mut.gpu.vulkan_android.{
+    VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+    VK_ERROR_OUT_OF_DATE_KHR,
+    AndroidSwapchainAcquireResult,
+    classify_vulkan_swapchain_result,
+    select_android_composite_alpha,
+    vk_android_surface_create_info_bytes,
+    vk_verify_android_surface_create_info_bytes
+}
+use app.ui.backend_factory.{create_backend}
+use app.ui.android_vulkan.app.{
+    AndroidVulkanApp,
+    build_android_responsive_tree,
+    build_desktop_responsive_tree
+}
+use app.ui.android_vulkan.native_bridge.{AndroidNativeEvent}
+use app.ui.android_vulkan.main.{run_android_vulkan_with_args}
+
+fn check_android_contracts_pure() -> bool:
+    val desc = android_surface_descriptor_new(4096, 1080, 2400, AndroidSurfaceRotation.Rot0, "RGBA_8888")
+    val zero_insets = android_window_insets_zero()
+    val metrics = android_display_metrics_default()
+    val enter_canon = android_keycode_to_canon(66)
+    val back_canon = android_keycode_to_canon(4)
+    (ANDROID_EXTERNAL_SURFACE_KIND == 2 and
+     VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR == 1000008000 and
+     desc.valid and
+     zero_insets.ime_bottom == 0 and
+     metrics.density_dpi == 160 and
+     enter_canon == CANON_ENTER and
+     back_canon == CANON_ESCAPE)
+
+fn check_vulkan_android_wsi_abi() -> bool:
+    val bytes = vk_android_surface_create_info_bytes(0x12345678, 0)
+    val layout_ok = vk_verify_android_surface_create_info_bytes(bytes, 0x12345678, 0)
+    val alpha_opaque = select_android_composite_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+    val alpha_inherit = select_android_composite_alpha(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+    val ood = classify_vulkan_swapchain_result(VK_ERROR_OUT_OF_DATE_KHR, 0)
+    val ood_ok = match ood:
+        case AndroidSwapchainAcquireResult.NeedRecreate: true
+        case _: false
+    layout_ok and alpha_opaque == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR and alpha_inherit == VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR and ood_ok
+
+fn check_android_host_lifecycle_and_insets() -> bool:
+    val metrics = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 320, refresh_hz: 60)
+    val insets = AndroidWindowInsets(top: 48, bottom: 64, left: 0, right: 0, ime_bottom: 480, cutout_top: 64)
+    val vp = compute_safe_viewport(metrics, insets)
+    vp.y == 64 and vp.height == 1856 and vp.device_scale_int == 2 and vp.min_touch_dp == 48 and vp.ime_active
+
+fn check_android_shell_headless_present(prov: AndroidSurfaceProvenance, rendered: i64, checksum: u64) -> bool:
+    val not_device_fake = prov != AndroidSurfaceProvenance.AndroidVulkanSwapchain
+    val label_ok = (prov == AndroidSurfaceProvenance.HeadlessLavapipeSwapchain and android_provenance_label(prov) == "headless-lavapipe-swapchain") or
+                   (prov == AndroidSurfaceProvenance.SimulatedSurface and android_provenance_label(prov) == "simulated-surface")
+    not_device_fake and label_ok and rendered > 0 and checksum > 0u64
+
+describe "Android Pure-Simple Vulkan GUI System E2E":
+
+    context "layer 1 contracts and layer 2 WSI ABI":
+        it "passes pure contract checks and WSI struct packing + alpha fallback":
+            step("verify android pure contracts and layering")
+            expect(check_android_contracts_pure()).to_equal(true)
+
+            step("verify pure-simple vulkan wsi struct packing and alpha fallback")
+            expect(check_vulkan_android_wsi_abi()).to_equal(true)
+
+    context "responsive adaptive_nav_scaffold across phone, tablet, and desktop":
+        it "switches navigation patterns and touch target sizes across form factors":
+            step("verify engine2d drawir lifecycle insets and touch-ime translation")
+            expect(check_android_host_lifecycle_and_insets()).to_equal(true)
+
+            val phone_portrait = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 480, refresh_hz: 60)
+            val t_phone_p = build_android_responsive_tree("App", "ok", phone_portrait, android_window_insets_zero(), "home", "", "")
+            expect(t_phone_p.root_node().get_prop("nav_pattern")).to_equal("bottom")
+            expect(android_form_factor(phone_portrait).device).to_equal(DeviceClass.Phone)
+            val phone_nav_btn = t_phone_p.find_widget("nav-home")
+            expect(phone_nav_btn != nil).to_equal(true)
+            expect(phone_nav_btn.get_prop("min_height")).to_equal("48")
+
+            val phone_landscape = AndroidDisplayMetrics(width_px: 2400, height_px: 1080, density_dpi: 480, refresh_hz: 60)
+            val t_phone_l = build_android_responsive_tree("App", "ok", phone_landscape, android_window_insets_zero(), "home", "", "")
+            expect(t_phone_l.root_node().get_prop("nav_pattern")).to_equal("rail")
+
+            val tablet_portrait = AndroidDisplayMetrics(width_px: 1400, height_px: 2000, density_dpi: 320, refresh_hz: 60)
+            val t_tab_p = build_android_responsive_tree("App", "ok", tablet_portrait, android_window_insets_zero(), "home", "", "")
+            expect(android_form_factor(tablet_portrait).device).to_equal(DeviceClass.Tablet)
+            expect(t_tab_p.root_node().get_prop("nav_pattern")).to_equal("rail")
+
+            val tablet_landscape = AndroidDisplayMetrics(width_px: 2400, height_px: 1600, density_dpi: 320, refresh_hz: 60)
+            val t_tab_l = build_android_responsive_tree("App", "ok", tablet_landscape, android_window_insets_zero(), "home", "", "")
+            expect(t_tab_l.root_node().get_prop("nav_pattern")).to_equal("sidebar")
+
+            val t_desktop = build_desktop_responsive_tree(1280, 800, "App", "ok")
+            expect(t_desktop.root_node().get_prop("nav_pattern")).to_equal("sidebar")
+            val desk_nav_btn = t_desktop.find_widget("nav-home")
+            expect(desk_nav_btn != nil).to_equal(true)
+            expect(desk_nav_btn.get_prop("min_height")).to_equal("32")
+
+    context "end-to-end AndroidVulkanApp lifecycle, touch/IME, rendering, and CLI entrypoint":
+        it "runs full lifecycle + insets + touch + IME + rendering + backend_factory with honest provenance":
+            step("verify headless lavapipe or simulated swapchain present")
+            val bf_res = create_backend("android_vulkan", 0)
+            expect(bf_res.is_ok()).to_equal(true)
+            val bf_backend = bf_res.unwrap()
+            expect(bf_backend.backend_name()).to_equal("android_vulkan")
+            expect(bf_backend.supports_touch()).to_equal(true)
+            bf_backend.shutdown()
+
+            var app = AndroidVulkanApp.create_headless_demo(160, 120).unwrap()
+            val script: [AndroidNativeEvent] = [
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnCreate),
+                AndroidNativeEvent.ChoreographerTick(frame_time_ns: 1000),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStart),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnResume),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnSurfaceCreated(window: 777, width: 160, height: 120)),
+                AndroidNativeEvent.Insets(insets: AndroidWindowInsets(top: 12, bottom: 8, left: 0, right: 0, ime_bottom: 24, cutout_top: 16)),
+                AndroidNativeEvent.ChoreographerTick(frame_time_ns: 16666666),
+                AndroidNativeEvent.Touch(action: AndroidMotionAction.Down, points: [android_touch_point_new(0, 80, 60, 500)], timestamp_ms: 100),
+                AndroidNativeEvent.Touch(action: AndroidMotionAction.Move, points: [android_touch_point_new(0, 80, 90, 500)], timestamp_ms: 140),
+                AndroidNativeEvent.Touch(action: AndroidMotionAction.Up, points: [android_touch_point_new(0, 80, 90, 0)], timestamp_ms: 180),
+                AndroidNativeEvent.Ime(event: AndroidImeEvent.Show),
+                AndroidNativeEvent.Ime(event: AndroidImeEvent.Preedit(text_val: "an")),
+                AndroidNativeEvent.Ime(event: AndroidImeEvent.Commit(text_val: "android")),
+                AndroidNativeEvent.Ime(event: AndroidImeEvent.DeleteSurrounding(before: 1, after: 0)),
+                AndroidNativeEvent.ChoreographerTick(frame_time_ns: 33333333),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnPause),
+                AndroidNativeEvent.ChoreographerTick(frame_time_ns: 50000000),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnBackPressed),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStop),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnSurfaceDestroyed),
+                AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnDestroy)
+            ]
+            val rep_res = app.run_script(script)
+            expect(rep_res.is_ok()).to_equal(true)
+            val rep = rep_res.unwrap()
+
+            expect(rep.frames_rendered).to_equal(2)
+            expect(rep.frames_skipped).to_equal(2)
+            expect(rep.input_text).to_equal("androi")
+            expect(rep.ime_preedit).to_equal("")
+            expect(rep.back_press_count).to_equal(1)
+            expect(rep.destroyed).to_equal(true)
+            expect(app.bridge.lifecycle.state).to_equal(AndroidLifecycleState.Destroyed)
+            expect(check_android_shell_headless_present(rep.provenance, rep.frames_rendered, rep.checksum)).to_equal(true)
+            app.shutdown()
+
+            step("verify android vulkan app shell parity on linux host")
+            val cli_rc = run_android_vulkan_with_args(["--demo", "--width", "160", "--height", "120"])
+            expect(cli_rc).to_equal(0)

@@ -158,10 +158,12 @@ pub struct StrBraceSite {
     pub new_text: String,
 }
 
-/// Custom-block `kind{...}` openers whose raw payload never warns.
-const STR_BRACE_BLOCK_KINDS: [&str; 14] = [
-    "m", "sh", "sql", "schema", "style", "re", "rtl", "md", "music", "html", "graph", "img", "ui",
-    "pc",
+/// Custom-block `kind{...}` openers whose raw payload never warns: the
+/// pure-Simple region-kind table (src/compiler/10.frontend/core/region_kinds.spl)
+/// plus the AOP pointcut `pc{...}`. Keep in parity with lint_str_brace.spl.
+const STR_BRACE_BLOCK_KINDS: [&str; 20] = [
+    "m", "sh", "sql", "re", "md", "html", "graph", "img", "schema", "style", "ui", "music", "bim",
+    "cad", "city", "rtl", "loss", "lean", "nograd", "pc",
 ];
 
 /// Bytes that can never begin a Simple expression (`|` excluded: it opens a

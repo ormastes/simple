@@ -552,3 +552,13 @@ Spec: `test/01_unit/lib/xray/xray_spy_backend_v1_spec.spl` 6 pass / 1 fail. Off-
 clang; ERROR exit 2 off Windows x64). Lane: PASS, ~327 s.
 `xray_backend_differential_out_spec.spl`: 2/4 passed (was 1/4); "traces a --xray DLL in-process
 on a Windows x64 host" is green. The 2 remaining failures are the Linux/ELF lanes above.
+
+## Spy/xray stages 10-14 status (2026-11-29)
+
+Landed: #12488 (merge 18e52aa93c) spy/LSP/lint coverage stage 10.
+In review/fixing, NOT landed: spy CLI (`simple spy profile`, D17 metrics,
+`lint --mcp-perf`, Spy dedupe) - see the stage tracker in
+`doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md`.
+Blocked by environment: the xray spy Linux-only spec and MCP server wrappers
+need Linux (review-only from this host); `--mcp-perf` needs a deployed
+pure-Simple full-CLI binary.

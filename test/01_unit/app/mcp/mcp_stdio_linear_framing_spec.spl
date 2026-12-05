@@ -19,6 +19,7 @@ bugs in `app.mcp`:
 use std.spec.{describe, it, expect}
 use std.io_runtime.{env_get, env_set, dir_create, dir_remove_all, read_file_text, time_now_unix_micros}
 use app.mcp.main_lazy_ctx_tools.{ctx_index_text, ctx_stats_text}
+use app.mcp.main_lazy_protocol.{handle_prompts_get}
 
 fn _fresh_ctx_store() -> (text, text):
     val prev = env_get("SIMPLE_CTX_DIR") ?? ""
@@ -32,15 +33,25 @@ fn _fresh_ctx_store() -> (text, text):
     (dir, prev)
 
 describe "MCP linear stdio framing contract":
-    it "declares and calls rt_stdin_read_line_text and rt_stdin_read_chars_text":
+    it "delegates linear stdin reads through app.io.minimal_runtime_ops without direct rt_ externs":
         val src = read_file_text("src/app/mcp/main.spl")
-        expect(src.contains("extern fn rt_stdin_read_line_text() -> text")).to_equal(true)
-        expect(src.contains("extern fn rt_stdin_read_chars_text(n: i64) -> text")).to_equal(true)
+        expect(src.contains("extern fn rt_")).to_equal(false)
         expect(src.contains("extern fn stdin_read_char()")).to_equal(false)
-        expect(src.contains("rt_stdin_read_line_text()")).to_equal(true)
-        expect(src.contains("rt_stdin_read_chars_text(count)")).to_equal(true)
+        expect(src.contains("use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text}")).to_equal(true)
+        expect(src.contains("stdin_read_line_text()")).to_equal(true)
+        expect(src.contains("stdin_read_chars_text(count)")).to_equal(true)
         expect(src.contains("_MCP_MAX_CONTENT_LENGTH")).to_equal(true)
+        expect(src.contains("FRAME_MAX_HEADER_LINES")).to_equal(true)
         expect(src.contains("body.byte_len() < content_length")).to_equal(true)
+
+    it "avoids double JSON escaping and pwd shell-outs in main_lazy_protocol":
+        val proto_src = read_file_text("src/app/mcp/main_lazy_protocol.spl")
+        expect(proto_src.contains("js(escape_json(")).to_equal(false)
+        expect(proto_src.contains("shell_cmd(\"pwd\")")).to_equal(false)
+        expect(proto_src.contains("use app.io.minimal_runtime_ops.{cwd}")).to_equal(true)
+        val prompt_resp = handle_prompts_get("1", "analyze-file", "{\"params\":{\"name\":\"analyze-file\",\"path\":\"demo\\\"file\"}}")
+        expect(prompt_resp.contains("File: demo\\\"file")).to_equal(true)
+        expect(prompt_resp.contains("\\\\\\\"file")).to_equal(false)
 
     it "declares linear stdin text primitives in runtime.h":
         val hdr = read_file_text("src/runtime/runtime.h")

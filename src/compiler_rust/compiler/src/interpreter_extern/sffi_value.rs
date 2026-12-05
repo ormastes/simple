@@ -12,7 +12,7 @@ use simple_runtime::value::sffi::equality::{rt_native_eq, rt_native_neq};
 use simple_runtime::value::sffi::value_ops::{
     rt_value_int, rt_value_float, rt_value_bool, rt_value_nil, rt_value_as_int, rt_value_as_float, rt_value_as_bool,
     rt_value_truthy, rt_value_is_nil, rt_value_is_int, rt_value_is_float, rt_value_is_bool, rt_value_is_heap,
-    rt_value_type_tag, rt_is_error,
+    rt_value_type_tag, rt_is_error, rt_value_unbox_int,
 };
 // Error handling functions from top-level exports
 use simple_runtime::value::{rt_function_not_found, rt_method_not_found};
@@ -94,6 +94,12 @@ pub fn rt_value_as_int_fn(args: &[Value]) -> Result<Value, CompileError> {
 
     let rv = RuntimeValue::from_raw(raw as u64);
     Ok(Value::Int(rt_value_as_int(rv)))
+}
+
+/// Decode the raw runtime word with the compiled UnboxInt owner semantics.
+pub fn rt_value_unbox_int_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let raw = args.first().ok_or_else(|| CompileError::runtime("rt_value_unbox_int expects one argument"))?.as_int()?;
+    Ok(Value::Int(rt_value_unbox_int(RuntimeValue::from_raw(raw as u64))))
 }
 
 /// Extract float from RuntimeValue

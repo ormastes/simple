@@ -66,6 +66,7 @@ pub val SPAB_ALGO_XXH3_128: i64 = 16
 pub val SPAB_ALGO_XXH3_64: i64 = 17
 pub val SPAB_ALGO_CRC32: i64 = 18
 
+@allow(primitive_api) # reason: zero-copy .spab mapped header/section offset fields mirror binary layout directly
 pub struct PackedBlobView:
     addr: i64
     size: i64
@@ -73,6 +74,13 @@ pub struct PackedBlobView:
     flags: i64
     section_count: i64
     section_table_offset: i64
+    digest_table_off: i64
+    digest_table_len: i64
+    str_offsets_off: i64
+    str_offsets_len: i64
+    str_bytes_off: i64
+    str_bytes_len: i64
+    str_count: i64
     error: text
 
 pub struct PackedBlobSection:
@@ -89,7 +97,11 @@ pub struct SpabDigest:
 
 fn _spab_refused(reason: text) -> PackedBlobView:
     PackedBlobView(addr: 0, size: 0, format_version: 0, flags: 0,
-        section_count: 0, section_table_offset: 0, error: reason)
+        section_count: 0, section_table_offset: 0,
+        digest_table_off: -1, digest_table_len: -1,
+        str_offsets_off: -1, str_offsets_len: -1,
+        str_bytes_off: -1, str_bytes_len: -1, str_count: -1,
+        error: reason)
 
 pub fn packed_blob_view_ok(view: PackedBlobView) -> bool:
     view.addr != 0 and view.error == ""
@@ -148,36 +160,44 @@ pub fn packed_blob_map(path: text) -> PackedBlobView:
     if addr == 0:
         return _spab_refused("spab map failed: {path}")
     val probe = PackedBlobView(addr: addr, size: size, format_version: 0, flags: 0,
-        section_count: 0, section_table_offset: 0, error: "")
-    val reason = _spab_validate(probe)
-    if reason != "":
+        section_count: 0, section_table_offset: 0,
+        digest_table_off: -1, digest_table_len: -1,
+        str_offsets_off: -1, str_offsets_len: -1,
+        str_bytes_off: -1, str_bytes_len: -1, str_count: -1,
+        error: "")
+    val validated = _spab_validate_and_cache(probe)
+    if validated.error != "":
         val _unmapped = sosix_file_unmap(addr, size)
-        return _spab_refused(reason)
-    PackedBlobView(addr: addr, size: size,
-        format_version: packed_blob_u16(probe, 8),
-        flags: packed_blob_u32(probe, 16),
-        section_count: packed_blob_u32(probe, 20),
-        section_table_offset: packed_blob_u64(probe, 24), error: "")
+        return _spab_refused(validated.error)
+    validated
 
-fn _spab_validate(view: PackedBlobView) -> text:
+fn _spab_validate_and_cache(view: PackedBlobView) -> PackedBlobView:
     if packed_blob_u64(view, 0) != SPAB_MAGIC:
-        return "spab bad magic"
+        return _spab_refused("spab bad magic")
     if packed_blob_u16(view, 10) > SPAB_FORMAT_VERSION:
-        return "spab requires a newer reader"
+        return _spab_refused("spab requires a newer reader")
     if packed_blob_u16(view, 12) != SPAB_HEADER_BYTES or
             packed_blob_u16(view, 14) != SPAB_SECTION_ENTRY_BYTES:
-        return "spab header/entry size mismatch"
+        return _spab_refused("spab header/entry size mismatch")
     if packed_blob_u64(view, 32) != view.size:
-        return "spab size mismatch (torn entry)"
+        return _spab_refused("spab size mismatch (torn entry)")
+    val fmt_ver = packed_blob_u16(view, 8)
+    val flags = packed_blob_u32(view, 16)
     val count = packed_blob_u32(view, 20)
     val table = packed_blob_u64(view, 24)
     if table < SPAB_HEADER_BYTES or table % 8 != 0 or count < 0 or
             table > view.size or count * SPAB_SECTION_ENTRY_BYTES > view.size - table:
-        return "spab section table out of bounds"
+        return _spab_refused("spab section table out of bounds")
     val table_end = table + count * SPAB_SECTION_ENTRY_BYTES
     var previous_end = table_end
     var previous_id = -1
     var has_digest_table = false
+    var digest_off: i64 = -1
+    var digest_len: i64 = -1
+    var soff_off: i64 = -1
+    var soff_len: i64 = -1
+    var sbytes_off: i64 = -1
+    var sbytes_len: i64 = -1
     var i = 0
     while i < count:
         val entry = table + i * SPAB_SECTION_ENTRY_BYTES
@@ -185,19 +205,41 @@ fn _spab_validate(view: PackedBlobView) -> text:
         val offset = packed_blob_u64(view, entry + 8)
         val length = packed_blob_u64(view, entry + 16)
         if id <= previous_id:
-            return "spab section ids not sorted/unique at {i}"
+            return _spab_refused("spab section ids not sorted/unique at {i}")
         if offset % SPAB_SECTION_ALIGN != 0:
-            return "spab section {i} not 64-byte aligned"
+            return _spab_refused("spab section {i} not 64-byte aligned")
         if offset < previous_end or length < 0 or offset > view.size or length > view.size - offset:
-            return "spab section {i} out of bounds or overlapping"
+            return _spab_refused("spab section {i} out of bounds or overlapping")
         if id == SPAB_SECTION_DIGEST_TABLE:
             has_digest_table = true
+            digest_off = offset
+            digest_len = length
+        elif id == SPAB_SECTION_STRING_OFFSETS:
+            soff_off = offset
+            soff_len = length
+        elif id == SPAB_SECTION_STRING_BYTES:
+            sbytes_off = offset
+            sbytes_len = length
         previous_id = id
         previous_end = offset + length
         i = i + 1
     if not has_digest_table:
-        return "spab missing digest table section"
-    ""
+        return _spab_refused("spab missing digest table section")
+    var str_count: i64 = -1
+    if soff_len >= 4 and sbytes_len >= 0 and soff_len % 4 == 0:
+        val n = soff_len / 4 - 1
+        if packed_blob_u32(view, soff_off + n * 4) == sbytes_len:
+            str_count = n
+    PackedBlobView(
+        addr: view.addr, size: view.size,
+        format_version: fmt_ver, flags: flags,
+        section_count: count, section_table_offset: table,
+        digest_table_off: digest_off, digest_table_len: digest_len,
+        str_offsets_off: soff_off, str_offsets_len: soff_len,
+        str_bytes_off: sbytes_off, str_bytes_len: sbytes_len,
+        str_count: str_count,
+        error: ""
+    )
 
 pub fn packed_blob_unmap(view: PackedBlobView) -> bool:
     if view.addr == 0:
@@ -253,32 +295,37 @@ pub fn packed_blob_elem_u64(view: PackedBlobView, section: PackedBlobSection,
         return -1
     packed_blob_u64(view, section.offset + rel)
 
+val _SPAB_HEX_TABLE = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
 fn _spab_hex(view: PackedBlobView, off: i64, len: i64) -> text:
-    val digits = "0123456789abcdef"
-    var out = ""
+    if len <= 0:
+        return ""
+    var parts: [text] = []
     var i = 0
     while i < len:
         val b = packed_blob_u8(view, off + i)
-        out = out + digits.substring(b >> 4, (b >> 4) + 1) + digits.substring(b & 15, (b & 15) + 1)
+        parts.push(_SPAB_HEX_TABLE[b >> 4])
+        parts.push(_SPAB_HEX_TABLE[b & 15])
         i = i + 1
-    out
+    parts.join("")
 
 # All digest-table entries with a KNOWN algorithm, in table order. Entries
 # with an unknown algorithm are absent. nil when the table is malformed.
 pub fn spab_digests(view: PackedBlobView) -> [SpabDigest]?:
-    val table = packed_blob_section(view, SPAB_SECTION_DIGEST_TABLE)
-    if table.length < 0:
+    val table_off = view.digest_table_off
+    val table_len = view.digest_table_len
+    if table_len < 0 or table_off < 0:
         return None
     var out: [SpabDigest] = []
     var rel = 0
-    while rel < table.length:
-        if rel + 16 > table.length:
+    while rel < table_len:
+        if rel + 16 > table_len:
             return None
-        val at = table.offset + rel
+        val at = table_off + rel
         val subject = packed_blob_u16(view, at)
         val algo = packed_blob_u16(view, at + 2)
         val length = packed_blob_u16(view, at + 4)
-        if rel + 16 + length > table.length:
+        if rel + 16 + length > table_len:
             return None
         val known_length = spab_algo_length(algo)
         if known_length >= 0:
@@ -315,10 +362,9 @@ pub fn spab_digest(view: PackedBlobView, subject: i64, accepted: [i64]) -> text:
 # the codec writer must hash exactly this range. Copies the body once; use
 # for remote/shared hits that require a collision-resistant check.
 pub fn spab_body_start(view: PackedBlobView) -> i64:
-    val table = packed_blob_section(view, SPAB_SECTION_DIGEST_TABLE)
-    if table.length < 0:
+    if view.digest_table_len < 0 or view.digest_table_off < 0:
         return -1
-    table.offset + table.length
+    view.digest_table_off + view.digest_table_len
 
 pub fn spab_verify_body_sha256(view: PackedBlobView) -> bool:
     val expected = spab_digest(view, SPAB_SUBJECT_BODY, [SPAB_ALGO_SHA256])
@@ -329,26 +375,17 @@ pub fn spab_verify_body_sha256(view: PackedBlobView) -> bool:
     sha256_text(body) == expected
 
 pub fn packed_blob_string_count(view: PackedBlobView) -> i64:
-    val offsets = packed_blob_section(view, SPAB_SECTION_STRING_OFFSETS)
-    val bytes = packed_blob_section(view, SPAB_SECTION_STRING_BYTES)
-    if offsets.length < 4 or bytes.length < 0 or offsets.length % 4 != 0:
-        return -1
-    val n = offsets.length / 4 - 1
-    if packed_blob_u32(view, offsets.offset + n * 4) != bytes.length:
-        return -1
-    n
+    view.str_count
 
 # Copy ONE interned string; nil when the index or its byte range is invalid.
 pub fn packed_blob_string(view: PackedBlobView, index: i64) -> text?:
-    val n = packed_blob_string_count(view)
+    val n = view.str_count
     if n < 0 or index < 0 or index >= n:
         return None
-    val offsets = packed_blob_section(view, SPAB_SECTION_STRING_OFFSETS)
-    val bytes = packed_blob_section(view, SPAB_SECTION_STRING_BYTES)
-    val start = packed_blob_u32(view, offsets.offset + index * 4)
-    val end = packed_blob_u32(view, offsets.offset + index * 4 + 4)
-    if start < 0 or end < start or end > bytes.length:
+    val start = packed_blob_u32(view, view.str_offsets_off + index * 4)
+    val end = packed_blob_u32(view, view.str_offsets_off + index * 4 + 4)
+    if start < 0 or end < start or end > view.str_bytes_len:
         return None
     if end == start:
         return Some("")
-    Some(rt_string_new(view.addr + bytes.offset + start, end - start))
+    Some(rt_string_new(view.addr + view.str_bytes_off + start, end - start))

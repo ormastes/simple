@@ -56,17 +56,38 @@ fn _macho_symbol_is_local_tlv(inputs: [MachOInput], definitions: {text: MachOBin
     false
 
 fn _macho_sort_offsets(values: [i64]) -> [i64]:
-    if values.len() <= 1: return values
+    val n = values.len()
+    if n <= 1: return values
     var sorted = values
-    var i: i64 = 1
-    while i < sorted.len():
-        val key = sorted[i]
-        var j = i - 1
-        while j >= 0 and sorted[j] > key:
-            sorted[j + 1] = sorted[j]
-            j = j - 1
-        sorted[j + 1] = key
+    var scratch: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        scratch.push(sorted[i])
         i = i + 1
+    var width: i64 = 1
+    while width < n:
+        var left: i64 = 0
+        while left < n:
+            var mid = left + width
+            if mid > n: mid = n
+            var right = left + width + width
+            if right > n: right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or sorted[a] <= sorted[b]):
+                    scratch[k] = sorted[a]
+                    a = a + 1
+                else:
+                    scratch[k] = sorted[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = sorted
+        sorted = scratch
+        scratch = swapped
+        width = width + width
     var unique: [i64] = []
     for v in sorted:
         if unique.len() == 0 or unique[unique.len() - 1] != v:
@@ -148,9 +169,9 @@ fn _macho_reachable_unresolved_imports(inputs: [MachOInput], definitions: {text:
         val node = queue[head]
         head = head + 1
         val parts = node.split(":")
-        val cur_owner = parts[0].to_int()
-        val cur_ord = parts[1].to_int()
-        val cur_sub = parts[2].to_int()
+        val cur_owner = parts[0].to_int() ?? 0
+        val cur_ord = parts[1].to_int() ?? 0
+        val cur_sub = parts[2].to_int() ?? 0
         val cur_skey = "{cur_owner}:{cur_ord}"
         val cur_sec: MachOSectionInfo = sect_lookup[cur_skey]
         val bounds = sub_bounds[cur_skey]
@@ -214,7 +235,12 @@ fn _macho_reachable_unresolved_imports(inputs: [MachOInput], definitions: {text:
 
 fn macho_hosted_slots(inputs: [MachOInput], definitions: {text: MachOBinding}, libraries: [MachOProviderV1], arm: bool,
         closure: Option<MachOProviderClosureV1> = None, allow_darwin_abi: bool = false,
-        entry_name: text = "_main", live: [[bool]] = []) -> Result<[MachOHostedSlot], text>:
+        entry_name: text = "_main", live: [[bool]] = [],
+        weak_undefined_symbols: [text] = []) -> Result<[MachOHostedSlot], text>:
+    var weak_undef_set: {text: bool} = {}
+    for wsym in weak_undefined_symbols:
+        if wsym != "":
+            weak_undef_set[wsym] = true
     var live_externals: {text: bool} = {}
     if live.len() > 0:
         var live_owner: i64 = 0
@@ -246,7 +272,7 @@ fn macho_hosted_slots(inputs: [MachOInput], definitions: {text: MachOBinding}, l
                         resolved[symbol.name] = binding.unwrap()
                     elif not allow_darwin_abi:
                         return Err("unresolved hosted import {symbol.name}")
-                    elif (symbol.n_desc & 0x40) == 0 and not missing_seen.has(symbol.name):
+                    elif (symbol.n_desc & 0x40) == 0 and not weak_undef_set.has(symbol.name) and not missing_seen.has(symbol.name):
                         missing_seen[symbol.name] = true
                         missing_non_weak.push(symbol.name)
     if allow_darwin_abi and missing_non_weak.len() > 0:
@@ -293,7 +319,7 @@ fn macho_hosted_slots(inputs: [MachOInput], definitions: {text: MachOBinding}, l
                                     tls = (symbol_export.flags & 1) != 0
                             library_index = library_index + 1
                         if ordinal == 0:
-                            if allow_darwin_abi and (symbol.n_desc & 0x40) != 0:
+                            if allow_darwin_abi and ((symbol.n_desc & 0x40) != 0 or weak_undef_set.has(symbol.name)):
                                 weak_unresolved = true
                             else:
                                 return Err("unresolved hosted import {symbol.name}")

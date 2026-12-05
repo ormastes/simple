@@ -816,7 +816,7 @@ impl ExecCore {
         use simple_compiler::codegen::JitCompiler;
         use simple_compiler::hir;
         use simple_compiler::interpreter::evaluate_module;
-        use simple_compiler::mir::lower_to_mir_jit as lower_to_mir;
+        use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
         use simple_parser::Parser;
 
         // Parse the same cfg-filtered text used for diagnostics and lowering.
@@ -842,7 +842,10 @@ impl ExecCore {
         let hir_module = hir::lower(&ast).map_err(|e| format!("HIR lowering error: {}", e))?;
 
         // Lower to MIR
-        let mir_module = lower_to_mir(&hir_module).map_err(|e| format!("MIR lowering error: {}", e))?;
+        let coverage_enabled = simple_compiler::is_coverage_enabled();
+        let coverage_file = coverage_enabled.then(|| "<memory>".to_string());
+        let mir_module = lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file)
+            .map_err(|e| format!("MIR lowering error: {}", e))?;
 
         // Check if we have a proper main function
         let has_main_function = mir_module.functions.iter().any(|f| f.name == "main");
@@ -1094,7 +1097,7 @@ impl ExecCore {
                 }
                 if self.execution_mode.is_jit() {
                     // Try JIT first, fall back to interpreter on failure
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_file_jit_outcome(path))) {
+                    match guarded_jit_attempt(|| self.run_file_jit_outcome(path)) {
                         Ok(Ok(exit_code)) => Ok(exit_code),
                         // The program already ran (on the interpreter, in the
                         // no-main arm) and failed: that is the program's own
@@ -1131,6 +1134,8 @@ impl ExecCore {
                             );
                             self.run_file_interpreted_with_args(path, args)
                         }
+                        // Only a panic raised before the program started gets
+                        // here; `guarded_jit_attempt` resumes any later one.
                         Err(payload) => {
                             simple_common::engine_receipt::record_demotion(
                                 "jit-panic",
@@ -1196,11 +1201,14 @@ impl ExecCore {
         use simple_compiler::codegen::{ExecutionManager, LocalExecutionManager, JitBackend};
         use simple_compiler::hir;
         use simple_compiler::interpreter::{evaluate_module, set_current_file};
-        use simple_compiler::mir::lower_to_mir_jit as lower_to_mir;
-        use simple_compiler::pipeline::module_loader::load_module_with_imports;
+        use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
+        use simple_compiler::pipeline::module_loader::{
+            load_module_with_imports_deferring_unnamed_lazy, load_module_with_imports_reusing_parses,
+        };
         use std::collections::HashSet;
 
         let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
+        let mut phase = RunPhaseTrace::from_env();
         if trace {
             eprintln!("[rust-jit] start path={}", path.display());
         }
@@ -1232,19 +1240,46 @@ impl ExecCore {
                         .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"))
                         && simple_parser::test_analyzer::extract_file_test_meta(&entry.items, None).total_tests > 0
                 });
-        let package_symbol_scope = spec_entry_candidate
-            .then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter);
-
-        // Load with import resolution (handles `use` statements)
-        let mut ast =
-            load_module_with_imports(path, &mut HashSet::new()).map_err(|e| format!("module load error: {}", e))?;
-        drop(package_symbol_scope);
+        // Load with import resolution (handles `use` statements).
+        let package_symbol_scope = || {
+            spec_entry_candidate.then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter)
+        };
+        let load_error = |e| format!("module load error: {}", e);
+        // A `use lazy` whose importer names a name it binds is loaded in place,
+        // exactly as the eager load does. One its importer never names is left
+        // unloaded; if some other kept item names it after all (checked by the
+        // AST prune below), or nothing is scoped to `main` (no `main`, prune
+        // off), the closure is reloaded eagerly, reusing the first parses.
+        // See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
+        let reload_eagerly = |parsed| {
+            let _scope = package_symbol_scope();
+            load_module_with_imports_reusing_parses(path, &mut HashSet::new(), parsed).map_err(load_error)
+        };
+        let prune_enabled = std::env::var("SIMPLE_JIT_AST_PRUNE").map_or(true, |v| v != "0");
+        let scope = package_symbol_scope();
+        let first = load_module_with_imports_deferring_unnamed_lazy(path, &mut HashSet::new()).map_err(load_error)?;
+        drop(scope);
+        let mut ast = first.module;
+        let mut first_parses = first.parsed;
+        let mut deferred_lazy_names = first.deferred_names;
+        if !deferred_lazy_names.is_empty()
+            && (!prune_enabled
+                || !ast
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main")))
+        {
+            ast = reload_eagerly(std::mem::take(&mut first_parses))?;
+            deferred_lazy_names.clear();
+        }
+        phase.mark("load_module_with_imports");
 
         // Drop wrong-arch @cfg(<arch>) fn variants: the JIT executes on the
         // HOST, and codegen's declare_functions is first-wins by source order,
         // so an unstripped wrong-arch variant declared first would be the one
         // that runs (bug x64_freestanding_cfg_multivariant_misdispatch).
         simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
+        phase.mark("cfg_strip");
 
         // Spec files declare their examples at module level and have no `main`.
         // Synthesize the spec entry (module statements in order, then the
@@ -1264,29 +1299,94 @@ impl ExecCore {
             }
         }
 
+        // A mainless SCRIPT (module-level statements, no BDD examples) can get
+        // the same treatment: without it every such program runs whole on the
+        // tree-walk interpreter (fib(28): 3.07 s there vs 0.19 s here).
+        // Default-on (owner decision 2026-12-04): `SIMPLE_JIT_SCRIPT_ENTRY=0`
+        // (or `false`/`off`) opts out and runs the script on the interpreter.
+        // The JIT error-path divergences that blocked this are fixed; see
+        // doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+        // and doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
+        // A JIT compile error below still falls back to the interpreter,
+        // which reloads the module from disk.
+        let script_entry = !spec_entry
+            && script_entry_enabled(std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").as_deref())
+            && synthesize_script_main(&mut ast.items);
+        if script_entry && trace {
+            eprintln!("[jit-script-entry] synthesized main for {}", path.display());
+        }
+
         // HIR lowering has no list/dict comprehension form: under the lenient
         // lowering used below it becomes `nil` (`[x*2 for x in xs].len()` prints
         // -1). Only the interpreter evaluates comprehensions, so drop the whole
         // module to it rather than miscompile.
         // See doc/08_tracking/bug/seed_run_comprehension_empty_hybrid_splice_2026-11-04.md.
-        let comprehension_fn = simple_compiler::compilability::analyze_module(
-            &ast.items,
-            simple_compiler::compilability::CompilabilityMode::HybridJit,
-        )
-        .into_iter()
-        .find(|(_, status)| {
-            status
-                .reasons()
-                .contains(&simple_compiler::compilability::FallbackReason::Comprehension)
-        })
-        .map(|(name, _)| name);
-        if let Some(name) = comprehension_fn {
-            return Err(jit_strict_fallback_error_for(
-                "list/dict comprehension has no JIT lowering",
-                &format!("function `{name}`"),
-                Some(path),
-            ));
+        let comprehension_error = |ast: &simple_parser::ast::Module| {
+            simple_compiler::compilability::analyze_module(
+                &ast.items,
+                simple_compiler::compilability::CompilabilityMode::HybridJit,
+            )
+            .into_iter()
+            .find(|(_, status)| {
+                status
+                    .reasons()
+                    .contains(&simple_compiler::compilability::FallbackReason::Comprehension)
+            })
+            .map(|(name, _)| {
+                jit_strict_fallback_error_for(
+                    "list/dict comprehension has no JIT lowering",
+                    &format!("function `{name}`"),
+                    Some(path),
+                )
+            })
+        };
+        let comprehension_fn = comprehension_error(&ast);
+        phase.mark("compilability");
+        if let Some(err) = comprehension_fn {
+            return Err(err);
         }
+
+        // Drop imported functions nothing reachable can name BEFORE HIR/MIR
+        // lowering (wrapper: 1,283 lowered vs 174 reachable). Runs after the
+        // comprehension check so which modules de-JIT is unchanged. Soundness:
+        // mir/ast_reachability.rs. HIR/MIR lowering must never synthesise a
+        // by-convention call to an imported FREE function: such a callee has no
+        // name in the AST and would be pruned here (`__module_init*`
+        // are safe). Methods are pruned by bare name (see mir/ast_reachability.rs). HIR/MIR errors in pruned dead code no longer force the
+        // interpreter fallback.
+        if prune_enabled {
+            let pruned = simple_compiler::mir::retain_reachable_ast_functions_naming(
+                &mut ast.items,
+                path,
+                &deferred_lazy_names,
+            );
+            if deferred_lazy_names.is_empty() {
+                if let (Some(((before, after), _)), true) = (pruned, trace) {
+                    eprintln!("[rust-jit] ast-reachability items={before} kept={after}");
+                }
+            } else if let Some(((before, after), false)) = pruned {
+                // No kept item names a deferred `use lazy`: drop the entry's
+                // bare statements so HIR pass 0.5b does not parse their targets.
+                ast.items
+                    .retain(|item| !matches!(item, simple_parser::ast::Node::UseStmt(u) if u.is_lazy));
+                if trace {
+                    eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy deferred)");
+                }
+            } else {
+                // A kept item names a deferred `use lazy`: load as before.
+                ast = reload_eagerly(std::mem::take(&mut first_parses))?;
+                simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
+                if let Some(err) = comprehension_error(&ast) {
+                    return Err(err);
+                }
+                if let Some((before, after)) = simple_compiler::mir::retain_reachable_ast_functions(&mut ast.items, path) {
+                    if trace {
+                        eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy reloaded)");
+                    }
+                }
+            }
+        }
+        phase.mark("ast_prune");
 
         // Lower to HIR with context so imported types (enums, classes) are resolved.
         // Lenient variant: aligns this lane's `Lowerer::with_module_resolver`
@@ -1340,15 +1440,27 @@ impl ExecCore {
             std::collections::HashMap::new()
         };
         let _ = hir::take_dropped_unsupported_exprs();
+        // Script mode is the file kind (owner decision 2026-11-27): `.shs` and
+        // `.sscript` entries are scripts, `.spl` (specs included) is compiled.
+        // A script's own functions keep dynamically typed value joins.
+        // A file-header source-mode attribute, `--source-mode` and `simple.sdn [source_mode]` are
+        // not read here yet (plan lanes S4-A / S4-B).
+        let entry_is_script = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("shs" | "sscript")
+        );
+        hir::set_entry_script_mode(entry_is_script);
         let lowered = hir::lower_with_context_lenient_project_hint_and_duplicate_structs(
             &ast,
             path,
             project_hint.as_deref(),
             duplicate_structs,
         );
+        hir::set_entry_script_mode(false);
         // References to a private fn of another directory found in the
         // lowered unit; judged below, once it is known the JIT will run it.
         let private_refs = hir::take_private_ref_violations();
+        phase.mark("hir_lower");
         let hir_module = match lowered {
             Ok(m) => m,
             Err(e) => return Err(jit_strict_fallback_error_for("HIR lowering error", &e, Some(path))),
@@ -1365,10 +1477,13 @@ impl ExecCore {
         }
 
         // Lower to MIR
-        let mut mir_module = match lower_to_mir(&hir_module) {
+        let coverage_enabled = simple_compiler::is_coverage_enabled();
+        let coverage_file = coverage_enabled.then(|| path.display().to_string());
+        let mut mir_module = match lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file) {
             Ok(m) => m,
             Err(e) => return Err(jit_strict_fallback_error_for("MIR lowering error", &e, Some(path))),
         };
+        phase.mark("mir_lower");
         if trace {
             eprintln!(
                 "[rust-jit] lowered functions={} externs={}",
@@ -1457,6 +1572,7 @@ impl ExecCore {
 
         // Check for main function
         let has_main = mir_module.functions.iter().any(|f| f.name == "main");
+        phase.mark("reach_and_externs");
 
         if !has_main {
             // A demotion too: the JIT entry point calls `main`, so with no
@@ -1477,12 +1593,16 @@ impl ExecCore {
             }
             eprintln!(
                 "[jit-fallback] jit-bail:no-main-fn: {} has no `main`; running on the interpreter \
-                 (set SIMPLE_JIT_SPEC_ENTRY=1 to run a spec's module-level examples on the JIT)",
+                 (set SIMPLE_JIT_SPEC_ENTRY=1 to run a spec's module-level examples on the JIT, \
+                 this script ran here because SIMPLE_JIT_SCRIPT_ENTRY is 0/false/off, or the \
+                 JIT refused it)",
                 path.display()
             );
             // From here on the program itself runs: a failure is its verdict,
             // never a reason to fall back and run it again.
+            mark_program_started();
             let outcome = evaluate_module(&ast.items).map_err(|e| JitRunError::AlreadyExecuted(format!("{}", e)));
+            phase.mark("interpret_no_main");
             set_current_file(None);
             self.collect_gc();
             return Ok(outcome);
@@ -1513,7 +1633,7 @@ impl ExecCore {
         // Count only the ENTRY file's own statements: `ast` is the flattened import
         // closure, and imported modules carry top-level statements of their own
         // that must not demote every JIT run.
-        let skipped_statements = Self::jit_entry_skipped_statements(path, &ast.items, spec_entry);
+        let skipped_statements = Self::jit_entry_skipped_statements(path, &ast.items, spec_entry || script_entry);
         if skipped_statements > 0 {
             return Err(format!(
                 "module has {skipped_statements} top-level statement(s) that the JIT entry path \
@@ -1561,6 +1681,7 @@ impl ExecCore {
             eprintln!("[rust-jit] compile start");
         }
         em.compile_module(&mir_module)?;
+        phase.mark("jit_compile");
         // The JIT is about to run this program (every demotion to the
         // interpreter, which applies the same rule per call, is behind us).
         // Product code reaching a private fn of another directory is rejected
@@ -1582,8 +1703,13 @@ impl ExecCore {
         // rt_is_jit_runtime(). Cleared afterwards so a later interpreter
         // fallback in the same process does not misreport.
         simple_runtime::rt_set_jit_runtime(true);
+        // Module init and `main` run from here: a panic is final (see
+        // `guarded_jit_attempt`). An `Err` is still returned only before
+        // `main` is entered, so it stays a fallback.
+        mark_program_started();
         let exit_code = em.execute("main", &[]);
         simple_runtime::rt_set_jit_runtime(false);
+        phase.mark("execute_main");
         let mut exit_code = exit_code?;
         if trace {
             eprintln!("[rust-jit] execute main done exit={}", exit_code);
@@ -1639,7 +1765,7 @@ impl ExecCore {
     /// The args are made available to the Simple program via `sys_get_args()`.
     pub fn run_file_interpreted_with_args(&self, path: &Path, args: Vec<String>) -> Result<i32, String> {
         use simple_compiler::interpreter::{evaluate_module_owned, set_current_file};
-        use simple_compiler::pipeline::module_loader::load_module_with_imports;
+        use simple_compiler::pipeline::module_loader::load_module_with_imports_deferring_lazy;
         use simple_compiler::set_interpreter_args;
         use std::collections::HashSet;
 
@@ -1657,7 +1783,7 @@ impl ExecCore {
         set_current_file(Some(path.to_path_buf()));
 
         let mut module =
-            load_module_with_imports(path, &mut HashSet::new()).map_err(|e| format!("compile failed: {}", e))?;
+            load_module_with_imports_deferring_lazy(path, &mut HashSet::new()).map_err(|e| format!("compile failed: {}", e))?;
 
         // Drop wrong-arch @cfg(<arch>) fn variants before interpretation (the
         // interpreter's registration is also first-wins by source order).
@@ -1700,6 +1826,62 @@ pub(crate) fn synthesize_spec_main(items: &mut Vec<simple_parser::ast::Node>) ->
     if simple_parser::test_analyzer::extract_file_test_meta(items, None).total_tests == 0 {
         return false;
     }
+    wrap_module_statements_into_main(items)
+}
+
+/// `SIMPLE_JIT_SCRIPT_ENTRY`: unset or any value but `0`/`false`/`off` is on.
+fn script_entry_enabled(v: Option<&std::ffi::OsStr>) -> bool {
+    match v.and_then(|v| v.to_str()) {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        None => true,
+    }
+}
+
+/// Wrap the module-level executable statements of a `main`-less script into a
+/// synthesized `fn main() -> i64`, so `simple run script.spl` executes on the
+/// JIT instead of bailing with `jit-bail:no-main-fn` to the tree-walk
+/// interpreter (measured 7x-16x slower on loop- and call-heavy scripts).
+/// The caller gates this behind `script_entry_enabled` (default on).
+///
+/// Fires only when all of these hold; otherwise the module keeps the
+/// interpreter path unchanged:
+/// - no `main`, and no module-level BDD examples (specs stay with
+///   [`synthesize_spec_main`] and its opt-in gate);
+/// - at least one executable statement;
+/// - no global binding after the first executable statement. The JIT runs
+///   every global initializer, in source order, before `main`; a statement
+///   moved into `main` therefore runs after ALL of them. `var s = 1` /
+///   `s = s + 1` / `val t = s * 2` would compute `t` from the un-incremented
+///   `s`, so that shape is refused.
+///
+/// Returns true if a `main` was synthesized.
+/// See doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
+pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
+    use simple_parser::ast::Node as N;
+    if items.iter().any(|i| matches!(i, N::Function(f) if f.name == "main")) {
+        return false;
+    }
+    if simple_parser::test_analyzer::extract_file_test_meta(items, None).total_tests != 0 {
+        return false;
+    }
+    let mut seen_statement = false;
+    for item in items.iter() {
+        if matches!(item, N::Let(_) | N::Const(_) | N::Static(_)) {
+            if seen_statement {
+                return false;
+            }
+        } else if !ExecCore::is_pure_declaration(item) {
+            seen_statement = true;
+        }
+    }
+    seen_statement && wrap_module_statements_into_main(items)
+}
+
+/// Move every module-level item that is neither a global binding
+/// (`val`/`var`/`const`/`static`) nor a pure declaration into a new
+/// `fn main() -> i64` (source order kept, `0` tail), appended to `items`.
+fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
+    use simple_parser::ast::Node as N;
     let mut parser = simple_parser::Parser::new("fn main() -> i64:\n    0\n");
     let Ok(stub) = parser.parse() else { return false };
     let Some(N::Function(mut main_fn)) = stub.items.into_iter().next() else {
@@ -2066,7 +2248,89 @@ fn source_uses_jit_unsafe_graphics_runtime(path: &Path) -> bool {
     // gpu.engine2d sources JIT by default since the cross-module private-symbol
     // collision fix (cranelift_f32_trig_wrapper_codegen_2026-07-02 Residual).
     // Escape hatch: SIMPLE_EXECUTION_MODE=interpreter.
-    source.contains("window_winit")
+    //
+    // The gate keys on what the program IMPORTS, not on text it happens to
+    // contain: the old `source.contains("window_winit")` divert sent any file
+    // that merely mentioned the token in a comment or string literal to the
+    // interpreter, so lane choice depended on comment text and 2D startup
+    // timings were lane timings in disguise. Parse the entry file and divert
+    // only when a `use`-family declaration names `window_winit` as an exact
+    // module path segment or import target. A parse failure keeps the old
+    // conservative substring divert: a winit program must not reach the JIT
+    // lane through a gate-time parse hiccup. See
+    // doc/08_tracking/bug/seed_window_winit_substring_lane_gate_2026-11-26.md.
+    let Ok(ast) = Parser::new(&source).parse() else {
+        return source.contains("window_winit");
+    };
+    ast.items.iter().any(item_imports_window_winit)
+}
+
+/// A top-level item triggers the graphics gate when it is a `use`-family
+/// declaration naming `window_winit` as a module path segment or import
+/// target. Segment-exact, never substring: `std.io.window_winit` matches,
+/// `my_window_winit_utils` does not.
+fn item_imports_window_winit(item: &simple_parser::ast::Node) -> bool {
+    use simple_parser::ast::Node as N;
+    match item {
+        N::UseStmt(stmt) => import_names_window_winit(&stmt.path.segments, &stmt.target),
+        N::MultiUse(multi) => multi
+            .imports
+            .iter()
+            .any(|(path, target)| import_names_window_winit(&path.segments, target)),
+        N::ExportUseStmt(stmt) => import_names_window_winit(&stmt.path.segments, &stmt.target),
+        N::CommonUseStmt(stmt) => import_names_window_winit(&stmt.path.segments, &stmt.target),
+        _ => false,
+    }
+}
+
+fn import_names_window_winit(segments: &[String], target: &simple_parser::ast::ImportTarget) -> bool {
+    use simple_parser::ast::ImportTarget as T;
+    if segments.iter().any(|segment| segment == "window_winit") {
+        return true;
+    }
+    match target {
+        // `use std.io.window_winit` binds the module itself: the final segment
+        // lands in the single/aliased target instead of the path.
+        T::Single(name) => name == "window_winit",
+        T::Aliased { name, .. } => name == "window_winit",
+        T::Group(items) => items.iter().any(import_target_names_window_winit),
+        T::Glob => false,
+    }
+}
+
+fn import_target_names_window_winit(target: &simple_parser::ast::ImportTarget) -> bool {
+    use simple_parser::ast::ImportTarget as T;
+    match target {
+        T::Single(name) => name == "window_winit",
+        T::Aliased { name, .. } => name == "window_winit",
+        T::Group(items) => items.iter().any(import_target_names_window_winit),
+        T::Glob => false,
+    }
+}
+
+thread_local! {
+    /// Set once the user's program begins executing inside a JIT-lane attempt.
+    static PROGRAM_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the program itself is about to run. From here on a failure,
+/// including a panic, is final: nothing may run the program a second time.
+fn mark_program_started() {
+    PROGRAM_STARTED.with(|started| started.set(true));
+}
+
+/// Run a JIT-lane attempt and return its panic payload for the interpreter
+/// fallback, but only while none of the program has run. A panic raised after
+/// [`mark_program_started`] is resumed, because falling back would repeat the
+/// output and side effects the program already produced.
+fn guarded_jit_attempt<T>(attempt: impl FnOnce() -> T) -> Result<T, Box<dyn std::any::Any + Send>> {
+    let outer = PROGRAM_STARTED.with(|started| started.replace(false));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt));
+    let started = PROGRAM_STARTED.with(|started| started.replace(outer));
+    match result {
+        Err(payload) if started => std::panic::resume_unwind(payload),
+        other => other,
+    }
 }
 
 fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
@@ -2082,9 +2346,20 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        interpreter_preference_reason, panic_payload_to_string, should_force_interpreter_for_source,
+        script_entry_enabled, interpreter_preference_reason, panic_payload_to_string, should_force_interpreter_for_source,
         should_prefer_interpreter_for_source, source_uses_cli_args, source_uses_jit_unsafe_graphics_runtime,
     };
+
+    #[test]
+    fn script_entry_is_default_on_and_opt_out() {
+        use std::ffi::OsStr;
+        assert!(script_entry_enabled(None));
+        assert!(script_entry_enabled(Some(OsStr::new("1"))));
+        assert!(script_entry_enabled(Some(OsStr::new(""))));
+        for off in ["0", "false", "off", "OFF", "False"] {
+            assert!(!script_entry_enabled(Some(OsStr::new(off))), "{off}");
+        }
+    }
 
     /// The de-JIT census must NAME the gate that fired, not just return a bool.
     ///
@@ -2205,6 +2480,62 @@ mod tests {
         assert!(!super::synthesize_spec_main(&mut ast.items));
         let mut plain = simple_parser::Parser::new("print \"hi\"\n").parse().unwrap();
         assert!(!super::synthesize_spec_main(&mut plain.items));
+    }
+
+    fn script_main_len(source: &str) -> Option<usize> {
+        use simple_parser::ast::Node as N;
+        let mut ast = simple_parser::Parser::new(source).parse().expect("fixture must parse");
+        if !super::synthesize_script_main(&mut ast.items) {
+            return None;
+        }
+        ast.items.iter().find_map(|i| match i {
+            N::Function(f) if f.name == "main" => Some(f.body.statements.len()),
+            _ => None,
+        })
+    }
+
+    /// A mainless script (module-level statements, no BDD examples) gets a
+    /// synthesized `main` so it runs on the JIT instead of bailing with
+    /// `jit-bail:no-main-fn`. Globals and declarations stay at module level.
+    #[test]
+    fn synthesizes_script_main_for_mainless_script() {
+        use simple_parser::ast::Node as N;
+        let source = "var s = 1\n\nfn twice(n: i64) -> i64:\n    n * 2\n\nwhile s < 10:\n    s = twice(s)\nprint \"s={s}\"\n";
+        let mut ast = simple_parser::Parser::new(source).parse().expect("fixture must parse");
+        assert!(super::synthesize_script_main(&mut ast.items));
+        let main = ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                N::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .expect("main synthesized");
+        // while + print moved into main (+ the `0` tail), in source order.
+        assert_eq!(main.body.statements.len(), 3);
+        assert!(matches!(main.body.statements[0], N::While(_)));
+        assert!(ast.items.iter().any(|i| matches!(i, N::Let(_))));
+        assert!(ast.items.iter().any(|i| matches!(i, N::Function(f) if f.name == "twice")));
+        // Nothing is left for the entry path to skip, and it is idempotent.
+        assert_eq!(super::ExecCore::jit_skipped_top_level_statements(&ast.items), 0);
+        assert!(!super::synthesize_script_main(&mut ast.items));
+    }
+
+    /// Moving a statement into `main` runs it AFTER every global initializer.
+    /// A binding that follows a statement would therefore be initialized
+    /// before that statement instead of after it: refuse, keep the interpreter.
+    #[test]
+    fn script_main_refuses_a_binding_after_a_statement() {
+        assert_eq!(script_main_len("var s = 1\ns = s + 1\nval t = s * 2\nprint \"t={t}\"\n"), None);
+        // Same statements with every binding first are admitted.
+        assert_eq!(script_main_len("var s = 1\nvar t = 0\ns = s + 1\nt = s * 2\nprint \"t={t}\"\n"), Some(4));
+    }
+
+    #[test]
+    fn script_main_never_fires_for_main_spec_or_declaration_only_modules() {
+        assert_eq!(script_main_len("print \"a\"\nfn main():\n    print \"b\"\n"), None);
+        assert_eq!(script_main_len("describe \"g\":\n    it \"a\":\n        expect(1).to_equal(1)\n"), None);
+        assert_eq!(script_main_len("val k = 1\n\nfn helper() -> i64:\n    k\n"), None);
     }
 
     /// Regression: the skipped-statement demotion guard re-parses the entry
@@ -2363,6 +2694,57 @@ mod tests {
 
         assert!(!source_uses_jit_unsafe_graphics_runtime(&script));
         assert!(!should_prefer_interpreter_for_source(&script, "spl", true));
+    }
+
+    /// Regression for
+    /// doc/08_tracking/bug/seed_window_winit_substring_lane_gate_2026-11-26.md:
+    /// the gate used to be `source.contains("window_winit")`, so a COMMENT
+    /// mentioning the token diverted the whole program to the interpreter
+    /// (measured: ~4x faster "startup" that was just the cheaper lane). Only
+    /// an actual import may divert.
+    #[test]
+    fn comment_mention_of_window_winit_stays_on_jit_path() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("commented.spl");
+        fs::write(
+            &script,
+            "# window_winit\nuse std.gc_async_mut.gpu.engine2d.engine.{Engine2D}\nfn main():\n    print \"ok\"\n",
+        )
+        .unwrap();
+
+        assert!(!source_uses_jit_unsafe_graphics_runtime(&script));
+        assert!(!should_prefer_interpreter_for_source(&script, "spl", true));
+    }
+
+    /// The string-literal twin of the comment case (the exact shape of
+    /// test/fixtures/engine_receipt/demote_graphics_text.spl): a program that
+    /// stores "window_winit" in a text value imports nothing and must keep
+    /// the JIT lane.
+    #[test]
+    fn string_literal_mention_of_window_winit_stays_on_jit_path() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("literal.spl");
+        fs::write(
+            &script,
+            "fn main():\n    val backend = \"window_winit\"\n    print \"backend={backend}\"\n",
+        )
+        .unwrap();
+
+        assert!(!source_uses_jit_unsafe_graphics_runtime(&script));
+        assert!(!should_prefer_interpreter_for_source(&script, "spl", true));
+    }
+
+    /// The single-item form `use std.io.window_winit` binds the module itself:
+    /// the final path segment lands in the import target, not the path, and
+    /// must still divert.
+    #[test]
+    fn single_item_window_winit_import_uses_interpreter_fast_path() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("single.spl");
+        fs::write(&script, "use std.io.window_winit\nfn main():\n    print \"gui\"\n").unwrap();
+
+        assert!(source_uses_jit_unsafe_graphics_runtime(&script));
+        assert!(should_prefer_interpreter_for_source(&script, "spl", true));
     }
 
     #[test]
@@ -2558,6 +2940,76 @@ mod execution_mode_validation_tests {
         assert_eq!(written.lines().count(), 1, "program ran more than once: {written:?}");
     }
 
+    /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:
+    /// a main-less script with a failed module-level `assert` ran twice and
+    /// exited 101. The module-level `assert` raised a Rust panic instead of an
+    /// error, and the JIT lane's panic arm re-ran the already started program
+    /// on the interpreter. Red before the fix: the second run's panic escaped
+    /// `run_file_with_args` and the side-effect file held two lines.
+    #[test]
+    fn no_main_failed_assert_runs_once_and_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let side = dir.path().join("side.txt");
+        let entry = dir.path().join("noman_assert.spl");
+        std::fs::write(
+            &entry,
+            format!(
+                "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                 val ok = rt_file_append_text(\"{}\", \"A\\n\")\n\
+                 print \"start\"\n\
+                 assert 1 == 2\n\
+                 print \"end\"\n",
+                side.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let core = super::ExecCore::new();
+        let _env = jit_env_lock();
+        // Pin this in-process test to the `jit-bail:no-main-fn` interpreter arm:
+        // under default-on script entry, the JIT contract check terminates the
+        // process via `std::process::exit(1)` (covered out-of-process by
+        // `driver/tests/jit_script_entry_default.rs`).
+        let _script_entry = ScopedEnvVar::set("SIMPLE_JIT_SCRIPT_ENTRY", "0");
+        for lane in ["default", "interpreted"] {
+            if lane == "default" && !core.execution_mode.is_jit() {
+                continue; // SIMPLE_EXECUTION_MODE overrides the lane under test
+            }
+            let result = if lane == "default" {
+                core.run_file_with_args(&entry, vec![])
+            } else {
+                core.run_file_interpreted_with_args(&entry, vec![])
+            };
+            let err = result.expect_err("a failed assert must fail the run");
+            assert!(
+                err.contains("assertion failed: condition evaluated to false"),
+                "{lane}: unexpected error: {err}"
+            );
+            let written = std::fs::read_to_string(&side).expect("side-effect file");
+            assert_eq!(written.lines().count(), 1, "{lane}: program ran more than once: {written:?}");
+            std::fs::remove_file(&side).unwrap();
+        }
+    }
+
+    /// A panic raised after the program started must reach the caller: the
+    /// interpreter fallback is only for a JIT attempt that ran none of it.
+    #[test]
+    fn jit_attempt_panic_after_program_start_is_not_recoverable() {
+        let escaped = std::panic::catch_unwind(|| {
+            super::guarded_jit_attempt(|| {
+                super::mark_program_started();
+                panic!("after start");
+            })
+        });
+        let payload = escaped.expect_err("a panic after program start must propagate");
+        assert_eq!(super::panic_payload_to_string(payload.as_ref()), "after start");
+
+        let recovered = super::guarded_jit_attempt(|| -> i32 { panic!("before start") });
+        let payload = recovered.expect_err("a panic before program start is returned for fallback");
+        assert_eq!(super::panic_payload_to_string(payload.as_ref()), "before start");
+
+        assert_eq!(super::guarded_jit_attempt(|| 7).ok(), Some(7));
+    }
+
     /// The JIT lane's no-main arm runs the module on the interpreter; the
     /// interpreter's `rt_cli_*` argv store must hold the supplied args there,
     /// as it does on the interpreted lane. Red before the fix: "0|".
@@ -2599,6 +3051,28 @@ mod execution_mode_validation_tests {
     pub(super) fn jit_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
     }
 
     /// Every documented spelling must parse, and must parse to the lane its
@@ -2806,5 +3280,36 @@ mod jit_top_level_statement_tests {
         let module = core.load_module(&plain_out).expect("load");
         assert!(module.interp_snapshot.is_none(), "natively compiled SMF must not carry a snapshot");
         assert_eq!(core.run_smf_with_args(&plain_out, vec![]), Ok(5));
+    }
+}
+
+/// Env-gated phase timer for the `run` JIT lane (`SIMPLE_RUN_PHASE_TRACE=1`).
+///
+/// Prints `[run-phase] <label> +<ms> (total <ms>)` to stderr after each phase
+/// so startup cost can be attributed without an external profiler. Disabled it
+/// costs one env lookup per run.
+struct RunPhaseTrace {
+    start: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl RunPhaseTrace {
+    fn from_env() -> Self {
+        let now = std::env::var_os("SIMPLE_RUN_PHASE_TRACE")
+            .is_some_and(|v| v != "0")
+            .then(std::time::Instant::now);
+        Self { start: now, last: now }
+    }
+
+    fn mark(&mut self, label: &str) {
+        if let (Some(start), Some(last)) = (self.start, self.last) {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[run-phase] {label} +{:.1}ms (total {:.1}ms)",
+                (now - last).as_secs_f64() * 1e3,
+                (now - start).as_secs_f64() * 1e3
+            );
+            self.last = Some(now);
+        }
     }
 }

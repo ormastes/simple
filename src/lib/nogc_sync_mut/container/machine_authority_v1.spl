@@ -185,7 +185,15 @@ pub class MachineContainerAuthorityV1:
         machine_authority_pair_diagnostic_v1(self.local_principal)
 
     pub fn admit_fresh_provider_epoch_v1(epoch: LinuxInstalledFreshEpochOwnerV1) -> MachineFreshEpochAdmissionTurnV1:
-        var retained = MachineFreshEpochAdmissionTurnV1(authority: Some(self), preparation: Some(epoch))
+        var retained = MachineFreshEpochAdmissionTurnV1(
+            owner: None,
+            authority: Some(self),
+            preparation: Some(epoch),
+            successor: None,
+            cleanup: None,
+            commit_digest: "",
+            error: ""
+        )
         val projected = machine_authority_fresh_record_v1(self, epoch.current_v1())
         if projected.is_err():
             retained.error = projected.unwrap_err()
@@ -660,6 +668,13 @@ pub class MachineFreshEpochAdmissionOwnerV1:
         MachineFreshEpochCloseTurnV1(Some(retained), false,
             if retained.error != "": retained.error else: fallback)
 
+    fn retire_engine_group_v1() -> Result<(), text>:
+        for name in self.lifecycle.engine_group_decision_v1()?:
+            if self.custody.is_none(): return Err("machine-fresh-epoch-engine-group-custody-missing")
+            val retired = self.custody.unwrap().retire_engine_group_v3(name, "")?
+            self.lifecycle.engine_group_retired_v1(name)?
+        Ok(())
+
     pub fn close_v1() -> MachineFreshEpochCloseTurnV1:
         var retained = self
         # Plain refusal, not a sticky lifecycle diagnostic: the borrower ends
@@ -684,6 +699,11 @@ pub class MachineFreshEpochAdmissionOwnerV1:
         if closing.is_err(): return MachineFreshEpochCloseTurnV1(Some(retained), false, closing.unwrap_err())
         val process = retained.lifecycle.close_process_v1()
         if process.is_err(): return retained.pending_close_v1(process.unwrap_err())
+        # The provider helper's engine group, after that helper was collected and before the writer and
+        # custody are released. A plain refusal: the group stays under its name and the same close may be
+        # repeated. Killed whatever the store records; this epoch's store is not read again.
+        val engine = retained.retire_engine_group_v1()
+        if engine.is_err(): return MachineFreshEpochCloseTurnV1(Some(retained), false, engine.unwrap_err())
         if val authority = retained.authority:
             val state = authority.close_v1()
             val diagnostic = authority.close_diagnostic_v1()
@@ -1097,6 +1117,35 @@ pub class MachineFreshWorkloadTransferV2:
         machine_fresh_workload_settle_cpu_v3(self.admission.authority.unwrap().storage,
             self.admission.custody.unwrap(), self.state)
 
+    # Exited-start sibling of settle_v2 (which stays byte-unchanged): same current-epoch gate, same storage and custody.
+    pub fn settle_exited_start_v3() -> Result<(), text>:
+        val current = self.current_v2()?
+        machine_fresh_workload_settle_exited_start_bounded_v3(self.admission.authority.unwrap().storage,
+            self.admission.custody.unwrap(), self.state)
+
+    # Retires this owner's engine groups (what its start helper's leader left behind, moved by the group
+    # runtime). The destroy action calls it after Absence and before either settle; settle_v2 and its pinned
+    # body are unchanged and refuse through the lifecycle gate while a group is still recorded.
+    pub fn retire_engine_groups_v3() -> Result<(), text>:
+        val current = self.current_v2()?
+        machine_fresh_workload_engine_group_retire_v3(self.admission.custody.unwrap(), self.state)
+
+    # Close-driven attempt of the same retirement. Additive like settle_exited_pending_v3: a refusal is not
+    # latched here; the lifecycle close refuses while a group is still recorded.
+    fn retire_engine_groups_pending_v3() -> Result<(), text>:
+        if self.current_v2().is_err(): return Ok(())
+        self.retire_engine_groups_v3()
+
+    # Cleanup-driven attempt of the same settle, for an owner whose destroy already completed Stop, Remove and
+    # Absence on a proven exited start and was refused only at the cohort census. Strictly additive: when the
+    # owner is not current or nothing is pending it does nothing, and a refusal is returned to the caller,
+    # never latched and never retained as a diagnostic.
+    fn settle_exited_pending_v3() -> Result<(), text>:
+        if self.current_v2().is_err(): return Ok(())
+        val pending = self.state.exited_settlement_pending_v3()
+        if pending.is_err() or not pending.unwrap(): return Ok(())
+        self.settle_exited_start_v3()
+
     pub fn native_id_v2() -> Result<text, text>:
         val current = self.current_v2()?
         self.state.native_id_v2()
@@ -1119,6 +1168,8 @@ pub class MachineFreshWorkloadTransferV2:
     pub fn configuration_v2(kind: LinuxFreshWorkloadActionV2) -> Result<text, text>: self.state.configuration_v2(kind, self.current_v2()?)
     pub fn operation_v2(action: LinuxFreshWorkloadActionV2) -> Result<DistributedOperationStateV2, text>: self.state.action_state_v2(linux_fresh_workload_action_name_v2(action))
     pub fn settled_v2() -> Result<bool, text>: self.state.settled_v2()
+    # @allow(primitive_api) reason: forwards the lifecycle predicate over the owner's own retained outputs; bool is the predicate result
+    pub fn exited_start_v3() -> Result<bool, text>: self.state.exited_start_v3()
     pub fn close_v2() -> MachineFreshWorkloadCloseTurnV2:
         var retained = self
         # milestone_0021: plain refusals while any V4 loan is active (no-ops for V7: transfer_workload_v2 refuses a
@@ -1132,12 +1183,14 @@ pub class MachineFreshWorkloadTransferV2:
         val phase = retained.admission.lifecycle.phase_v1()
         if phase.is_err(): return MachineFreshWorkloadCloseTurnV2(Some(retained), false, phase.unwrap_err())
         if phase.unwrap() == "closed": return MachineFreshWorkloadCloseTurnV2(nil, true, retained.admission.lifecycle.diagnostic_v1().unwrap())
+        val settle = retained.settle_exited_pending_v3()
+        val engine = retained.retire_engine_groups_pending_v3()
         val already = retained.state.closed_state_v3()
         val native = if already.is_ok() and already.unwrap(): Ok(()) else: retained.state.close_native_v2()
         val native_diagnostic = retained.state.diagnostic_v2()
         if native_diagnostic.is_ok():
             val first = retained.admission.lifecycle.retain_diagnostic_v1(native_diagnostic.unwrap())
-        if native.is_err(): return MachineFreshWorkloadCloseTurnV2(Some(retained), false, if retained.admission.lifecycle.diagnostic_v1().unwrap() != "": retained.admission.lifecycle.diagnostic_v1().unwrap() else: native.unwrap_err())
+        if native.is_err(): return MachineFreshWorkloadCloseTurnV2(Some(retained), false, if retained.admission.lifecycle.diagnostic_v1().unwrap() != "": retained.admission.lifecycle.diagnostic_v1().unwrap() else: (if settle.is_err(): settle.unwrap_err() else: native.unwrap_err()))
         if val authority = retained.admission.authority:
             val closed = authority.close_v1()
             var diagnostic = authority.close_diagnostic_v1()
@@ -1226,7 +1279,15 @@ pub fn machine_container_authority_open_local_v1() -> MachineContainerAuthorityO
 # It never accepts a caller record, root, policy or missing-CURRENT marker.
 pub fn machine_container_authority_open_prepared_workspace_v3(storage: MachineStorageOwnerV1,
         epoch: LinuxInstalledFreshEpochOwnerV1) -> MachineFreshEpochAdmissionTurnV1:
-    var retained = MachineFreshEpochAdmissionTurnV1()
+    var retained = MachineFreshEpochAdmissionTurnV1(
+        owner: None,
+        authority: None,
+        preparation: None,
+        successor: None,
+        cleanup: None,
+        commit_digest: "",
+        error: ""
+    )
     retained.preparation = Some(epoch)
     retained.cleanup = Some(MachineContainerAuthorityCleanupV1.Storage(storage))
     val prepared = machine_authority_prepare_storage_v3(storage, epoch)
@@ -1243,7 +1304,15 @@ pub fn machine_container_authority_open_prepared_workspace_v3(storage: MachineSt
 # A genuine preparation capability is retained before opening the original
 # writer. Generic opening and generic missing-CURRENT behavior are unchanged.
 pub fn machine_container_authority_open_fresh_epoch_v1() -> MachineFreshEpochAdmissionTurnV1:
-    var retained = MachineFreshEpochAdmissionTurnV1()
+    var retained = MachineFreshEpochAdmissionTurnV1(
+        owner: None,
+        authority: None,
+        preparation: None,
+        successor: None,
+        cleanup: None,
+        commit_digest: "",
+        error: ""
+    )
     val epoch = match linux_installed_fresh_epoch_open_v1():
         case LinuxFreshEpochOpenV1.Rejected(reason):
             retained.error = reason

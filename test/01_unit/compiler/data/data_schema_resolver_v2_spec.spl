@@ -2,11 +2,44 @@
 # @cover src/compiler/00.common/data/data_schema_resolver_v2.spl 80%
 # @cover src/compiler/00.common/data/data_schema_sdn_v2.spl 80%
 """
-Shared SPL and SDN data schema resolver V2: explicit views and logical property
-contracts over the frozen V1 name/type resolver. These are structural assertions,
-not evidence of generated accessors, compiler binding, effect purity or storage.
-Execute with an admitted self-hosted runtime; no Rust-seed qualification.
+## Purpose and audience
+Contract for the shared SPL and SDN data schema resolver V2: explicit views and
+logical property contracts over the frozen V1 name and type resolver. Views are
+declared independently of fields, including fieldless views. Each property is
+stored, computed or forwarded, with explicit access owners, phase, effects and
+dependencies, resolved under the tree's explicit authority. An SPL declaration
+and the equivalent dedicated V2 SDN input enter the same resolver, so their
+outer digests and exact canonical types agree, each origin stays available, and
+matching dual declarations keep both provenances without changing the semantic
+identity. The V1 projection stays unchanged for legacy consumers, and the V2
+digest also covers views, access owners, kinds, accessor symbols, phase, effects
+and dependencies. Readers are the compiler authors who own
+`src/compiler/00.common/data/`.
+## Operator workflow
+Run `bin/simple test test/01_unit/compiler/data/data_schema_resolver_v2_spec.spl`
+with an admitted self-hosted runtime. Scenarios build declarations with the `v2_*`
+helpers, resolve them through `data_schema_resolve_v2` or the SDN reader and read
+back the surface, digests and diagnostics.
+## Compatibility and limitations
+These are structural assertions. They are not evidence of source annotation
+parsing, body or type binding, generated field access, effect purity, lifecycle
+enforcement, storage conversion or runtime observation, and carry no Rust-seed
+qualification. The V1 and V3 resolvers have their own specs.
+## Verification guidance and troubleshooting
+A failing view or authority scenario means an undeclared view or foreign owner was
+accepted. A failing property scenario means a malformed stored, computed or
+forwarded contract, a missing dependency or a dependency cycle was resolved. A
+failing digest scenario means declaration order, duplicates or a restriction
+owner changed the semantic identity. A failing SDN scenario means an unknown key,
+a duplicate key, a wrong scalar, list or mapping shape or an old schema version
+was accepted.
 """
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data_schema_v2_contract_extension.md
+# Requirements: doc/02_requirements/feature/node_attributes.md
+# @manual_section: data-schema-resolver-v2
 use std.spec.*
 use compiler.common.data.data_schema_contracts.*
 use compiler.common.data.data_schema_contracts_v2.*
@@ -77,17 +110,18 @@ fn v2_sdn_resolve(source: text) -> Result<DataSchemaSurfaceV2, [DataSchemaDiagno
 
 describe "Shared SPL and SDN data schema resolver V2":
     it "retains explicitly declared fieldless views in the semantic identity":
-        step("Declare explicit views and property contracts")
+        # @req REQ-001
+        step("Resolve an empty view list and a single explicit fieldless view, then compare the digests")
         val empty = v2_resolve_views([], v2_views([])).unwrap()
         val fieldless = v2_resolve_views([], v2_views(["compiler.ast.Empty"])).unwrap()
-        expect(fieldless.contract_version).to_equal(2)
+        expect(fieldless.contract_version).to_equal(2)  # oracle: contract_version 2 is the V2 schema contract
         expect(fieldless.views[0].name).to_equal("compiler.ast.Empty")
-        expect(fieldless.base.attrs.len()).to_equal(0)
+        expect(fieldless.base.attrs.len()).to_equal(0)  # oracle: a fieldless view declares no attributes
         expect(fieldless.schema_digest == empty.schema_digest).to_equal(false)
         expect(fieldless.base.schema_digest).to_equal(empty.base.schema_digest)
 
     it "resolves equivalent SPL and SDN input through one base authority":
-        step("Resolve equivalent SPL and SDN inputs")
+        step("Resolve the same source_span attribute from SPL and from the dedicated V2 SDN input and compare digests")
         val spl = v2_resolve([v2_attr("source_span", v2_stored())]).unwrap()
         val sdn = v2_sdn_resolve(v2_sdn_fixture()).unwrap()
         expect(sdn.schema_digest).to_equal(spl.schema_digest)
@@ -96,23 +130,26 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(sdn.base.attrs[0].provenances[0].line).to_be_greater_than(0)
 
     it "unions matching dual declarations and retains both provenances":
+        step("Resolve an SPL declaration together with the same declaration read from SDN")
         val from_sdn = data_schema_decls_from_sdn_v2(v2_sdn_fixture(), "schema.sdn", "compiler.ast").unwrap()
         val decls = [v2_attr("source_span", v2_stored())] + from_sdn.decls
         val both = v2_resolve_views(decls, v2_views(["compiler.ast.Binary"]) + from_sdn.views).unwrap()
-        expect(both.base.attrs[0].provenances.len()).to_equal(2)
-        expect(both.views[0].provenances.len()).to_equal(2)
+        expect(both.base.attrs[0].provenances.len()).to_equal(2)  # oracle: one SPL and one SDN declaration of source_span
+        expect(both.views[0].provenances.len()).to_equal(2)  # oracle: the Binary view is declared by both inputs
         expect(both.schema_digest).to_equal(v2_resolve([decls[0]]).unwrap().schema_digest)
 
     it "keeps the V1 projection digest and contract unchanged":
+        # @req REQ-013
+        step("Resolve one declaration through the V1 resolver and through the V2 resolver")
         val decl = v2_attr("source_span", v2_stored())
         val v1 = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), [decl.base], []).unwrap()
         val v2 = v2_resolve([decl]).unwrap()
-        expect(v2.base.contract_version).to_equal(1)
+        expect(v2.base.contract_version).to_equal(1)  # oracle: the V2 base keeps the frozen V1 contract version 1
         expect(v2.base.schema_digest).to_equal(v1.schema_digest)
         expect(v2.schema_digest == v1.schema_digest).to_equal(false)
 
     it "rejects undeclared views and unauthorized explicit view injection":
-        step("Reject incompatible logical contracts")
+        step("Resolve a declaration whose view is not declared, then an explicit view injected by a foreign owner")
         expect(v2_resolve_views([v2_attr("span", v2_stored())], []).is_err()).to_equal(true)
         val forged = DataViewDeclV2(tree: "compiler.ast", name: "compiler.ast.Binary",
             provenance: data_decl_provenance_v1(DataDeclOriginV1.Sdn, "foreign.sdn", 1, "foreign.owner"))
@@ -120,6 +157,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(diagnostics[0].kind == DataSchemaErrorKindV1.UnauthorizedInjection).to_equal(true)
 
     it "rejects a nominal type conflict rather than replacing one declaration":
+        step("Declare span as SourceSpan from SPL and as RegionId from SDN")
         val left = v2_attr("span", v2_stored())
         var right = v2_attr("span", v2_stored(), "compiler.ast.Binary", "compiler.RegionId")
         right.base.provenance = data_decl_provenance_v1(DataDeclOriginV1.Sdn, "other.sdn", 7, "compiler.ast")
@@ -128,6 +166,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(diagnostics[0].message).to_contain("other.sdn:7")
 
     it "rejects per-view property disagreement with both declaration origins":
+        step("Declare span read-only on the Binary view and writable on the Unary view")
         var other = v2_attr("span", v2_stored(true), "compiler.ast.Unary")
         other.base.provenance = data_decl_provenance_v1(DataDeclOriginV1.Sdn, "unary.sdn", 9, "compiler.ast")
         val diagnostics = v2_resolve_views([v2_attr("span", v2_stored()), other],
@@ -136,7 +175,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(diagnostics[0].message).to_contain("unary.sdn:9")
 
     it "includes visibility restriction owners and phase in the digest":
-        step("Verify canonical identities")
+        step("Resolve an owner-restricted property with two different owners and two phases and compare the digests")
         var owner = v2_stored()
         owner.visibility = DataVisibilityV2.Owner
         owner.visibility_owner = "compiler.ast.Binary"
@@ -148,6 +187,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("span", owner)]).unwrap().schema_digest == second.schema_digest).to_equal(false)
 
     it "validates public and restricted visibility keys without guessing from provenance":
+        step("Set a visibility owner on a public property, omit it on a module property, then supply it")
         var property = v2_stored()
         property.visibility_owner = "compiler.ast"
         expect(v2_resolve([v2_attr("span", property)]).is_err()).to_equal(true)
@@ -158,6 +198,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("span", property)]).is_ok()).to_equal(true)
 
     it "requires explicit mutation owners and forbids read-only write facts":
+        step("Declare a writable property with no mutation owner and a read-only property with a write effect")
         var property = v2_stored(true)
         property.mutation_owner = ""
         expect(v2_resolve([v2_attr("span", property)]).is_err()).to_equal(true)
@@ -166,6 +207,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("span", property)]).is_err()).to_equal(true)
 
     it "normalizes effect order and duplicates while retaining effect changes":
+        step("Resolve the same read effects reordered and duplicated, then with the effects removed")
         var property = v2_stored()
         property.read_effects = ["effects.io", "effects.alloc", "effects.io"]
         val first = v2_resolve([v2_attr("span", property)]).unwrap()
@@ -175,6 +217,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("span", property)]).unwrap().schema_digest == first.schema_digest).to_equal(false)
 
     it "retains computed getter and setter contracts without executing them":
+        step("Declare a computed property with a getter and a setter, then drop the setter")
         var property = v2_computed(["span"])
         property.writable = true
         property.mutation_owner = "compiler.ast"
@@ -186,6 +229,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("span", v2_stored()), v2_attr("derived", property)]).is_err()).to_equal(true)
 
     it "rejects stored accessors and computed initializer/default claims":
+        step("Give a stored property a getter, then give a computed property a default expression")
         var property = v2_stored()
         property.getter = "compiler.ast.get_span"
         expect(v2_resolve([v2_attr("span", property)]).is_err()).to_equal(true)
@@ -195,6 +239,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([computed]).is_err()).to_equal(true)
 
     it "validates forwarding target type, mutability and dependency binding":
+        step("Forward an alias to a span target of matching mutability, then of differing mutability and type, then to a missing target")
         val valid = v2_resolve([v2_attr("span", v2_stored(true)), v2_attr("alias", v2_forward("span", true))]).unwrap()
         expect(valid.properties[0].property.dependencies).to_equal(["span"])
         expect(v2_resolve([v2_attr("span", v2_stored()), v2_attr("alias", v2_forward("span", true))]).is_err()).to_equal(true)
@@ -203,6 +248,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([v2_attr("alias", v2_forward("missing"))]).is_err()).to_equal(true)
 
     it "rejects dependencies that do not apply to every view":
+        step("Compute a property from span, which exists only on the Unary view, while two views are declared")
         val declarations = [v2_attr("span", v2_stored(), "compiler.ast.Unary"),
             v2_attr("derived", v2_computed(["span"]))]
         val diagnostics = v2_resolve_views(declarations,
@@ -210,6 +256,7 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(diagnostics[0].message).to_contain("does not apply")
 
     it "rejects direct, indirect and forwarding dependency cycles":
+        step("Declare a self-dependency, a two-attribute dependency loop and a two-attribute forwarding loop")
         expect(v2_resolve([v2_attr("span", v2_computed(["span"]))]).is_err()).to_equal(true)
         expect(v2_resolve([v2_attr("left", v2_computed(["right"])),
             v2_attr("right", v2_computed(["left"]))]).is_err()).to_equal(true)
@@ -217,6 +264,7 @@ describe "Shared SPL and SDN data schema resolver V2":
             v2_attr("right", v2_forward("left"))]).is_err()).to_equal(true)
 
     it "resolves a reverse canonical dependency chain and rejects its back edge":
+        step("Chain 95 computed properties onto a stored tail, then point the tail back at the head")
         var declarations: [DataAttrDeclV2] = []
         var index = 0
         while index < 95:
@@ -226,13 +274,14 @@ describe "Shared SPL and SDN data schema resolver V2":
             index = index + 1
         declarations.push(v2_attr("n1095", v2_stored()))
         val surface = v2_resolve(declarations).unwrap()
-        expect(surface.properties.len()).to_equal(96)
+        expect(surface.properties.len()).to_equal(96)  # oracle: 95 computed properties plus the stored tail n1095
         expect(surface.properties[0].property.dependencies).to_equal(["n1001"])
         declarations[95] = v2_attr("n1095", v2_computed(["n1000"]))
         val diagnostics = v2_resolve(declarations).unwrap_err()
         expect(diagnostics[0].message).to_contain("cycle")
 
     it "bounds SPL arguments, authority owners and implicit forwarding dependencies":
+        step("Exceed the type argument limit, the forwarding dependency limit and the authority owner limit one at a time")
         var arguments: [text] = []
         var dependencies: [text] = []
         var index = 0
@@ -256,10 +305,11 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(data_schema_resolve_v2(authority, [], [], []).unwrap_err()[0].message).to_contain("input limit")
 
     it "bounds Unicode default expressions by UTF-8 bytes rather than code points":
+        step("Build a default expression of exactly 64 KiB from two-byte characters, then add one byte")
         var expression = "é"
         for index in 0..15:
             expression = expression + expression
-        expect(expression.byte_len()).to_equal(65536)
+        expect(expression.byte_len()).to_equal(65536)  # oracle: "é" is 2 bytes and 15 doublings give 2 * 2^15 = 64 KiB, the documented limit
         var decl = v2_attr("span", v2_stored())
         decl.base.requiredness = DataRequirednessV1.Defaulted
         decl.base.default_value = expression
@@ -268,15 +318,17 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_resolve([decl]).unwrap_err()[0].message).to_contain("64 KiB")
 
     it "keeps declaration and view ordering out of semantic identity":
+        step("Resolve the same declarations and views in two different orders")
         val a = v2_attr("a", v2_stored())
         val b = v2_attr("b", v2_stored())
         val first = v2_resolve_views([a, b], v2_views(["compiler.ast.Binary", "compiler.ast.Empty"])).unwrap()
         val second = v2_resolve_views([b, a], v2_views(["compiler.ast.Empty", "compiler.ast.Binary"])).unwrap()
         expect(first.schema_digest).to_equal(second.schema_digest)
-        expect(first.base.attrs[0].id.ordinal).to_equal(1)
-        expect(first.base.attrs[1].id.ordinal).to_equal(2)
+        expect(first.base.attrs[0].id.ordinal).to_equal(1)  # oracle: attribute a sorts first in canonical-name order
+        expect(first.base.attrs[1].id.ordinal).to_equal(2)  # oracle: attribute b sorts second in canonical-name order
 
     it "refuses ambiguous flat type and alias spellings instead of merging them":
+        step("Resolve flat type arguments and alias targets that contain delimiter characters")
         var bad = v2_attr("value", v2_stored(), "compiler.ast.Binary", "compiler.Box")
         bad.base.type_ref.args = ["A,B"]
         expect(v2_resolve([bad]).is_err()).to_equal(true)
@@ -287,17 +339,20 @@ describe "Shared SPL and SDN data schema resolver V2":
             v2_views(["compiler.ast.Binary"]), [v2_attr("value", v2_stored())], aliases).is_err()).to_equal(true)
 
     it "normalizes explicit computed accessor contracts equally from SPL and SDN":
+        step("Express the same computed getter in SPL and in SDN, then give the SDN getter a non-text value")
         val computed = v2_sdn_fixture().replace("kind: stored", "kind: computed\n                        getter: compiler.ast.project_span")
         val source = v2_resolve([v2_attr("source_span", v2_computed([]))]).unwrap()
         expect(v2_sdn_resolve(computed).unwrap().schema_digest).to_equal(source.schema_digest)
         expect(v2_sdn_resolve(computed.replace("getter: compiler.ast.project_span", "getter: 3")).is_err()).to_equal(true)
 
     it "rejects missing explicit effect lists, unknown keys and unsupported versions":
+        step("Remove the read_effects list, add an unknown key, then change the schema version")
         expect(v2_sdn_resolve(v2_sdn_fixture().replace("                        read_effects: []\n", "")).is_err()).to_equal(true)
         expect(v2_sdn_resolve(v2_sdn_fixture().replace("phase: core", "phase: core\n                        mystery: true")).is_err()).to_equal(true)
         expect(v2_sdn_resolve(v2_sdn_fixture().replace("simple.data-policy/v2", "simple.data-policy/v1")).is_err()).to_equal(true)
 
     it "rejects malformed scalar, list and mapping shapes and duplicate keys":
+        step("Break the scalar, list, mapping and duplicate-key shapes of the SDN input")
         val fixture = v2_sdn_fixture()
         expect(v2_sdn_resolve(fixture.replace("writable: false", "writable: 3")).is_err()).to_equal(true)
         expect(v2_sdn_resolve(fixture.replace("read_effects: []", "read_effects: [3]")).is_err()).to_equal(true)
@@ -305,8 +360,9 @@ describe "Shared SPL and SDN data schema resolver V2":
         expect(v2_sdn_resolve("data_policy: []\n").is_err()).to_equal(true)
 
     it "accepts an explicit SDN fieldless view and rejects missing attributes":
+        step("Read an SDN view with empty attributes, then the same view with no attributes key")
         val empty = "data_policy:\n    schema: simple.data-policy/v2\n    declarations:\n        empty:\n            tree: compiler.ast\n            view: compiler.ast.Empty\n            attributes: {}\n"
         val surface = v2_sdn_resolve(empty).unwrap()
         expect(surface.views[0].name).to_equal("compiler.ast.Empty")
-        expect(surface.base.attrs.len()).to_equal(0)
+        expect(surface.base.attrs.len()).to_equal(0)  # oracle: an SDN fieldless view declares no attributes
         expect(v2_sdn_resolve(empty.replace("            attributes: {}\n", "")).is_err()).to_equal(true)

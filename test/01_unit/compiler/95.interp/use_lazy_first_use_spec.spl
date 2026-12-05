@@ -1,0 +1,60 @@
+# Purpose: `use lazy` defers loading a module until a name it binds is first
+# used. Before that, the module is not parsed and its initializers do not run;
+# at first use it loads once and then behaves exactly like an eager import.
+# Interpreted lanes only: native/JIT/compile lanes load the closure eagerly.
+# Failure cases (a failing initializer, a second use of a failed load) cannot
+# be passing examples: they are pinned by the cargo tests in
+# src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs.
+# Semantics: doc/07_guide/quick_reference/syntax_quick_reference.md (Lazy Imports).
+# Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md
+
+use std.spec.*
+use test.fixtures.compiler.use_lazy.init_log.{init_count}
+use lazy test.fixtures.compiler.use_lazy.lazy_never.{never_used}
+use lazy test.fixtures.compiler.use_lazy.lazy_heavy.{HEAVY_CONST, Heavy, Shade, heavy_value, heavy_bump, heavy_count}
+use lazy test.fixtures.compiler.use_lazy.lazy_stmt.{stmt_value}
+use lazy test.fixtures.compiler.use_lazy.lazy_worker.{worker_value}
+use lazy test.fixtures.compiler.use_lazy.lazy_ns
+use std.concurrent.thread.{thread_spawn}
+
+fn shade_score(s: Shade) -> i64:
+    match s:
+        Shade.Dark: 2
+        Shade.Light: 100
+
+describe "use lazy first-use loading":
+    it "does not initialize a lazily imported module before first use":
+        expect(init_count("heavy")).to_equal(0)
+
+    it "loads the module at the first call and runs its initializer once":
+        expect(heavy_value()).to_equal(42)
+        expect(init_count("heavy")).to_equal(1)
+        expect(heavy_value()).to_equal(42)
+        expect(init_count("heavy")).to_equal(1)
+
+    it "binds constants, classes and enums like an eager import":
+        val h = Heavy(v: 5)
+        expect(HEAVY_CONST + h.v).to_equal(40)
+        expect(shade_score(Shade.Dark)).to_equal(2)
+
+    it "keeps one identity for module globals after loading":
+        heavy_bump()
+        heavy_bump()
+        expect(heavy_count()).to_equal(2)
+
+    it "never initializes a lazy import that is never used":
+        expect(init_count("never")).to_equal(0)
+
+    it "runs top-level statements of the module at first use":
+        expect(init_count("stmt")).to_equal(0)
+        expect(stmt_value()).to_equal(11)
+        expect(init_count("stmt")).to_equal(1)
+
+    it "loads a lazy import on an isolated worker at its first use there":
+        val handle = thread_spawn(\: worker_value() + 3)
+        expect(handle.join().unwrap()).to_equal(23)
+
+    it "resolves a bare call through a lazy namespace import at first use":
+        expect(init_count("ns")).to_equal(0)
+        expect(ns_value()).to_equal(5)
+        expect(init_count("ns")).to_equal(1)

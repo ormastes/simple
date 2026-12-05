@@ -1,0 +1,159 @@
+# @cover src/app/editor/ide_a2ui_shell_render.spl 80%
+# @cover src/app/editor/editor_controller.spl 80%
+# @cover src/app/editor/gui_shell.spl 80%
+# @cover src/app/editor/gui_shell_render.spl 80%
+# @cover src/app/editor/tui_shell.spl 80%
+# @cover src/lib/common/ui/a2ui/surface_state.spl 80%
+# @req REQ-A2UI-011 REQ-A2UI-012 REQ-CARET-EXT-003
+"""
+## Purpose and audience
+Purpose: Integration verification for live IDE GUI/TUI shell A2UI loops:
+`EditorController` holding `IdeA2uiHost` + `IdeA2uiFileWatchCoordinator`,
+`:a2ui` / `view.show` palette commands, `gui_shell_render_frame` HTML fragment
+embedding, `gui_shell_handle_event("a2ui-action" | "a2ui-draft", ...)` dispatch,
+`ide_a2ui_render_panel_tui_lines` bounded TUI rendering, and `ctrl._poll_file_watcher`
+auto-reload + fail-closed invalid SDN rollback preserving `/draft` and document buffers.
+Audience: IDE shell, A2UI runtime, and integration engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_write, file_delete, dir_create_all}
+use std.editor.core.session.{EditSession}
+use std.editor.a2ui.{
+    IdeA2uiHost,
+    IdeA2uiFileWatchCoordinator,
+    trace_explorer_mount,
+    agent_dashboard_tools_mount
+}
+use std.common.ui.a2ui.types.{A2uiValue}
+use app.editor.editor_controller.{EditorController}
+use app.editor.gui_shell.{
+    GuiShellState,
+    gui_shell_new,
+    gui_shell_apply_profile,
+    gui_shell_render_frame,
+    gui_shell_handle_event
+}
+use app.editor.gui_shell_render.{gui_render_side_panel_html}
+use app.editor.ide_a2ui_shell_render.{
+    ide_a2ui_render_panel_html,
+    ide_a2ui_render_panel_tui_lines
+}
+use app.editor.ide_a2ui_builtin_view_binders.{
+    agent_dashboard_bind_and_mount,
+    agent_dashboard_sync_tools
+}
+
+fn _watch_screen_v1() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "title, root, children, 0, workspace, null, null, \"Text(text=\\\"Live Tools v1\\\")\"\n" +
+    "toolbar, root, children, 1, tools, null, null, \"Row()\"\n" +
+    "filter_input, toolbar, children, 0, tools, null, null, \"TextField(label=\\\"Filter\\\", value=$/draft/filter)\"\n" +
+    "refresh_btn, toolbar, children, 1, tools, null, null, \"Button(action=Event(\\\"agent_dashboard.refresh\\\", context={filter: $/draft/filter}))\"\n" +
+    "refresh_lbl, refresh_btn, child, 0, tools, null, null, \"Text(text=\\\"Refresh\\\")\""
+
+fn _watch_screen_v2() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "title, root, children, 0, workspace, null, null, \"Text(text=\\\"Live Tools v2 Reloaded\\\")\"\n" +
+    "toolbar, root, children, 1, tools, null, null, \"Row()\"\n" +
+    "filter_input, toolbar, children, 0, tools, null, null, \"TextField(label=\\\"Filter\\\", value=$/draft/filter)\"\n" +
+    "refresh_btn, toolbar, children, 1, tools, null, null, \"Button(action=Event(\\\"agent_dashboard.refresh\\\", context={filter: $/draft/filter}))\"\n" +
+    "refresh_lbl, refresh_btn, child, 0, tools, null, null, \"Text(text=\\\"Refresh\\\")\""
+
+fn _watch_screen_invalid() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "bad, root, children, 0, forbidden_escalation_region, null, null, \"Text(text=\\\"Blocked\\\")\""
+
+describe "Live IDE GUI/TUI A2UI Shell Integration":
+
+    it "REQ-A2UI-011 REQ-A2UI-012: mounts views, renders GUI dock HTML & TUI lines, dispatches GUI events, and polls file watcher with rollback":
+        expect(dir_create_all("build/tmp")).to_equal(true)
+        val doc_path = "build/tmp/ide_a2ui_open_doc.spl"
+        val screen_path = "build/tmp/ide_a2ui_live_tools.screen.sdn"
+        expect(file_write(doc_path, "fn untouched():\n    42\n")).to_equal(true)
+        expect(file_write(screen_path, _watch_screen_v1())).to_equal(true)
+
+        var session = EditSession.new()
+        session.open_file(doc_path)
+        var state = gui_shell_new(session)
+        gui_shell_apply_profile(state, "editor")
+
+        step("Activate agent-dashboard and mount agent_dashboard.tools onto ctrl.a2ui_host")
+        expect(state.ctrl.extension_host.activate("agent-dashboard")).to_equal(true)
+        val mount_res = agent_dashboard_bind_and_mount(
+            state.ctrl.extension_host,
+            state.ctrl.a2ui_host,
+            "alice",
+            "ide_shell_loop_secret_2026",
+            1000
+        )
+        expect(mount_res.is_ok()).to_equal(true)
+        expect(agent_dashboard_sync_tools(state.ctrl.a2ui_host, "", "editor.open_file").is_ok()).to_equal(true)
+
+        step("Open mounted A2UI view in dock_layout via view.show and verify gui_shell_render_frame")
+        val show_act = state.ctrl._execute_palette_command("view.show", "agent_dashboard.tools")
+        expect(show_act.redraw).to_equal(true)
+        expect(show_act.status_msg).to_contain("agent_dashboard.tools")
+        expect(state.ctrl.session.dock_layout.active_right).to_equal("agent_dashboard.tools")
+
+        val frame = gui_shell_render_frame(state)
+        expect(frame.editor_html).to_contain("class=\"a2ui-dock-pane\"")
+        expect(frame.editor_html).to_contain("data-a2ui-view=\"agent_dashboard.tools\"")
+        expect(frame.editor_html).to_contain("data-event=\"a2ui-action\"")
+        expect(frame.editor_html).to_contain("data-a2ui-owner=\"agent-dashboard\"")
+        expect(frame.editor_html).to_contain("data-a2ui-surface=\"agent_dashboard.tools\"")
+        expect(frame.editor_html).to_contain("data-a2ui-action=\"agent_dashboard.refresh\"")
+        expect(frame.editor_html).to_contain("Agent Dashboard MCP Tools")
+        expect(frame.editor_html.contains("<!DOCTYPE html>")).to_equal(false)
+
+        val side_html = gui_render_side_panel_html(state, "a2ui:agent_dashboard.tools")
+        expect(side_html).to_contain("data-a2ui-view=\"agent_dashboard.tools\"")
+
+        step("Render bounded TUI lines for mounted A2UI surface")
+        val tui_lines = ide_a2ui_render_panel_tui_lines(state.ctrl.a2ui_host, "agent_dashboard.tools", 48, 8)
+        expect(tui_lines.len() > 0).to_equal(true)
+        expect(tui_lines.len() <= 8).to_equal(true)
+        for tl in tui_lines:
+            expect(tl.len() <= 48).to_equal(true)
+        expect(tui_lines.join("\n")).to_contain("agent_dashboard.tools")
+        expect(tui_lines.join("\n")).to_contain("Agent Dashboard MCP Tools")
+
+        step("Dispatch GUI a2ui-draft and a2ui-action events via gui_shell_handle_event")
+        state = gui_shell_handle_event(state, "a2ui-draft", "agent_dashboard.tools|/draft/filter|read_buffer")
+        expect(state.ctrl.a2ui_host.surface_draft_text("agent_dashboard.tools", "/draft/filter")).to_equal("read_buffer")
+        expect(state.ctrl.status_msg).to_contain("a2ui draft:")
+
+        state = gui_shell_handle_event(state, "a2ui-action", "agent_dashboard.tools|agent_dashboard.select|key=editor.open_file")
+        expect(state.ctrl.status_msg).to_contain("agent_dashboard.live.select:editor.open_file")
+
+        step("Bind .screen.sdn watch via :a2ui watch and auto-reload on ctrl._poll_file_watcher")
+        val watch_act = state.ctrl._execute_palette_command("a2ui", "watch agent_dashboard.tools " + screen_path)
+        expect(watch_act.status_msg).to_contain("a2ui watching:")
+        val poll1 = state.ctrl._poll_file_watcher()
+        expect(poll1.status_msg).to_contain("a2ui reloaded: agent_dashboard.tools")
+        val html1 = ide_a2ui_render_panel_html(state.ctrl.a2ui_host, "agent_dashboard.tools")
+        expect(html1).to_contain("Live Tools v1")
+
+        expect(file_write(screen_path, _watch_screen_v2())).to_equal(true)
+        val poll2 = state.ctrl._poll_file_watcher()
+        expect(poll2.status_msg).to_contain("a2ui reloaded: agent_dashboard.tools")
+        val html2 = ide_a2ui_render_panel_html(state.ctrl.a2ui_host, "agent_dashboard.tools")
+        expect(html2).to_contain("Live Tools v2 Reloaded")
+        val rev_before_bad = state.ctrl.a2ui_host.surface_composition_revision("agent_dashboard.tools")
+
+        step("Verify invalid .screen.sdn rolls back cleanly preserving /draft and open document buffer")
+        expect(file_write(screen_path, _watch_screen_invalid())).to_equal(true)
+        val poll_bad = state.ctrl._poll_file_watcher()
+        expect(poll_bad.redraw).to_equal(true)
+        expect(poll_bad.status_msg).to_contain("rollback")
+        expect(state.ctrl.a2ui_host.surface_composition_revision("agent_dashboard.tools")).to_equal(rev_before_bad)
+        expect(state.ctrl.a2ui_host.surface_draft_text("agent_dashboard.tools", "/draft/filter")).to_equal("read_buffer")
+        expect(ide_a2ui_render_panel_html(state.ctrl.a2ui_host, "agent_dashboard.tools")).to_contain("Live Tools v2 Reloaded")
+        expect(state.ctrl.active_buffer().to_text()).to_contain("fn untouched():")
+
+        val _d1 = file_delete(doc_path)
+        val _d2 = file_delete(screen_path)

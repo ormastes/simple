@@ -1,0 +1,233 @@
+# Portable backend MIR function records with explicit HIR-carrier admission.
+use compiler.common.attributes.{DriverManifestAttr}
+use compiler.hir.hir_types.{HirType, SymbolId}
+use compiler.mir.mir_enum_semantic_types.{MirEnumMatchSemanticV1}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1, cold_has_driver_manifest_attr_v1, cold_driver_manifest_attr_v1,
+    cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_verification_contract_v1}
+use compiler.mir.mir_instruction_support.{BlockId}
+use compiler.mir.mir_types.{LayoutPhase, MirLocal}
+use compiler.mir.portable_mir_block_codec_v1.{portable_mir_block_decode_v1, portable_mir_block_encode_v1}
+use compiler.mir.portable_mir_contract_codec_v1.{portable_mir_contract_decode_v1, portable_mir_contract_encode_v1}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_enum_codec_v1.{portable_mir_enum_match_decode_v1, portable_mir_enum_match_encode_v1}
+use compiler.mir.portable_mir_function_attributes_v1.{portable_mir_driver_manifest_decode_v1,
+    portable_mir_driver_manifest_encode_v1, portable_mir_vhdl_hardware_decode_v1,
+    portable_mir_vhdl_hardware_encode_v1}
+use compiler.mir.portable_mir_hir_type_codec_v1.{
+    portable_mir_hir_type_decode_v1, portable_mir_hir_type_encode_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_local_decode_v1,
+    portable_mir_local_encode_v1, portable_mir_span_decode_v1, portable_mir_span_encode_v1}
+use compiler.mir.portable_mir_structured_opcode_metadata_v1.{
+    portable_mir_texts_decode_v1, portable_mir_texts_encode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{portable_mir_array_v1, portable_mir_bool_v1,
+    portable_mir_int_v1, portable_mir_signature_decode_v1, portable_mir_signature_encode_v1,
+    portable_mir_text_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn portable_mir_optional_text_encode_v1(value: text?) -> SdnValue:
+    match value:
+        case Some(label): SdnValue.String(label)
+        case None: SdnValue.Null
+
+fn portable_mir_optional_text_decode_v1(value: SdnValue) -> Result<text?, text>:
+    match value:
+        case SdnValue.String(label): Ok(Some(label))
+        case SdnValue.Null: Ok(None)
+        case _: Err("invalid portable MIR optional text")
+
+fn portable_mir_layout_phase_encode_v1(value: LayoutPhase?) -> SdnValue:
+    match value:
+        case None: SdnValue.Null
+        case Some(phase):
+            val tag = match phase:
+                case LayoutPhase.Startup: "startup"
+                case LayoutPhase.FirstFrame: "first_frame"
+                case LayoutPhase.Steady: "steady"
+                case LayoutPhase.Cold: "cold"
+            SdnValue.String(tag)
+
+fn portable_mir_layout_phase_decode_v1(value: SdnValue) -> Result<LayoutPhase?, text>:
+    match value:
+        case SdnValue.Null: Ok(None)
+        case SdnValue.String(tag):
+            match tag:
+                case "startup": Ok(Some(LayoutPhase.Startup))
+                case "first_frame": Ok(Some(LayoutPhase.FirstFrame))
+                case "steady": Ok(Some(LayoutPhase.Steady))
+                case "cold": Ok(Some(LayoutPhase.Cold))
+                case _: Err("unknown portable MIR layout phase")
+        case _: Err("invalid portable MIR layout phase")
+
+fn portable_mir_short_contracts_encode_v1(contracts: Dict<text, [text]>) -> SdnValue:
+    var records: [SdnValue] = []
+    for name in contracts.keys().sorted():
+        records.push(SdnValue.Array([SdnValue.String(name), portable_mir_texts_encode_v1(contracts[name])]))
+    SdnValue.Array(records)
+
+fn portable_mir_short_contracts_decode_v1(value: SdnValue) -> Result<Dict<text, [text]>, text>:
+    val records = portable_mir_array_v1(value)?
+    var contracts: Dict<text, [text]> = {}
+    for record in records:
+        val fields = portable_mir_fields_v1(record, 2, "short call contract")?
+        val name = portable_mir_text_v1(fields[0])?
+        if contracts.has(name): return Err("duplicate portable MIR short call contract")
+        contracts[name] = portable_mir_texts_decode_v1(fields[1])?
+    Ok(contracts)
+
+fn portable_mir_type_bindings_encode_v1(bindings: Dict<text, HirType>) -> Result<SdnValue, text>:
+    var rows: [SdnValue] = []
+    for name in bindings.keys().sorted():
+        val type_ = portable_mir_hir_type_encode_v1(bindings[name])?
+        rows.push(SdnValue.Array([SdnValue.String(name), type_]))
+    Ok(SdnValue.Array(rows))
+
+fn portable_mir_type_bindings_decode_v1(value: SdnValue) -> Result<Dict<text, HirType>, text>:
+    val rows = portable_mir_array_v1(value)?
+    var bindings: Dict<text, HirType> = {}
+    for row in rows:
+        val fields = portable_mir_fields_v1(row, 2, "HIR type binding")?
+        val name = portable_mir_text_v1(fields[0])?
+        if bindings.has(name): return Err("duplicate portable MIR HIR type binding")
+        bindings[name] = portable_mir_hir_type_decode_v1(fields[1])?
+    Ok(bindings)
+
+fn portable_mir_locals_encode_v1(values: [MirLocal]) -> Result<SdnValue, text>:
+    var records: [SdnValue] = []
+    for value in values:
+        records.push(portable_mir_local_encode_v1(value)?)
+    Ok(SdnValue.Array(records))
+
+fn portable_mir_locals_decode_v1(value: SdnValue) -> Result<[MirLocal], text>:
+    val records = portable_mir_array_v1(value)?
+    var values: [MirLocal] = []
+    for record in records:
+        values.push(portable_mir_local_decode_v1(record)?)
+    Ok(values)
+
+fn portable_mir_blocks_encode_v1(values: [MirBlock]) -> Result<SdnValue, text>:
+    var records: [SdnValue] = []
+    for value in values:
+        records.push(portable_mir_block_encode_v1(value)?)
+    Ok(SdnValue.Array(records))
+
+fn portable_mir_blocks_decode_v1(value: SdnValue) -> Result<[MirBlock], text>:
+    val records = portable_mir_array_v1(value)?
+    var values: [MirBlock] = []
+    for record in records:
+        values.push(portable_mir_block_decode_v1(record)?)
+    Ok(values)
+
+fn portable_mir_enum_matches_encode_v1(values: [MirEnumMatchSemanticV1]) -> Result<SdnValue, text>:
+    var records: [SdnValue] = []
+    for value in values:
+        records.push(portable_mir_enum_match_encode_v1(value)?)
+    Ok(SdnValue.Array(records))
+
+fn portable_mir_enum_matches_decode_v1(value: SdnValue) -> Result<[MirEnumMatchSemanticV1], text>:
+    val records = portable_mir_array_v1(value)?
+    var values: [MirEnumMatchSemanticV1] = []
+    for record in records:
+        values.push(portable_mir_enum_match_decode_v1(record)?)
+    Ok(values)
+
+pub fn portable_mir_function_encode_v1(function: MirFunction) -> Result<SdnValue, text>:
+    val driver_manifest = if cold_has_driver_manifest_attr_v1(function.cold):
+        portable_mir_driver_manifest_encode_v1(cold_driver_manifest_attr_v1(function.cold))
+    else:
+        SdnValue.Null
+    Ok(SdnValue.Array([
+        SdnValue.Int(function.symbol.id),
+        SdnValue.String(function.name),
+        portable_mir_signature_encode_v1(function.signature, 0)?,
+        portable_mir_locals_encode_v1(function.locals)?,
+        portable_mir_blocks_encode_v1(function.blocks)?,
+        SdnValue.Int(function.entry_block.id),
+        portable_mir_span_encode_v1(function.span),
+        portable_mir_texts_encode_v1(function.generic_params),
+        SdnValue.Bool(function.is_generic_template),
+        portable_mir_optional_text_encode_v1(function.specialization_of),
+        portable_mir_type_bindings_encode_v1(function.type_bindings)?,
+        portable_mir_layout_phase_encode_v1(function.layout_phase),
+        SdnValue.Bool(function.is_kernel),
+        SdnValue.String(function.gpu_target),
+        SdnValue.String(function.gpu_backend_order),
+        SdnValue.Bool(function.is_export_c),
+        SdnValue.String(function.export_name),
+        SdnValue.Bool(cold_has_driver_manifest_attr_v1(function.cold)),
+        driver_manifest,
+        SdnValue.Bool(cold_has_vhdl_metadata_v1(function.cold)),
+        portable_mir_vhdl_hardware_encode_v1(cold_vhdl_metadata_v1(function.cold)),
+        SdnValue.Bool(function.has_fast_math),
+        SdnValue.Int(function.unroll_factor),
+        SdnValue.Int(function.pipeline_ii),
+        SdnValue.Int(function.memory_banks),
+        portable_mir_contract_encode_v1(cold_verification_contract_v1(function.cold))?,
+        SdnValue.Bool(function.is_naked),
+        SdnValue.Bool(function.is_inline),
+        SdnValue.String(function.section),
+        SdnValue.Int(function.align),
+        SdnValue.Bool(function.is_global),
+        SdnValue.Bool(function.is_comdat),
+        SdnValue.String(function.simd_req_level),
+        SdnValue.String(function.simd_req_backend),
+        SdnValue.Bool(function.simd_disabled),
+        SdnValue.Bool(function.nogc_strict),
+        portable_mir_short_contracts_encode_v1(function.short_call_contracts),
+        portable_mir_enum_matches_encode_v1(function.enum_matches)?,
+        SdnValue.Int(function.xray_mode)]))
+
+pub fn portable_mir_function_decode_v1(value: SdnValue) -> Result<MirFunction, text>:
+    val fields = portable_mir_fields_v1(value, 39, "function")?
+    val type_bindings = portable_mir_type_bindings_decode_v1(fields[10])?
+    val has_driver_manifest = portable_mir_bool_v1(fields[17])?
+    val driver_manifest: DriverManifestAttr? = if has_driver_manifest:
+        Some(portable_mir_driver_manifest_decode_v1(fields[18])?)
+    else:
+        match fields[18]:
+            case SdnValue.Null: None
+            case _: return Err("inactive portable MIR driver manifest has a record")
+    val has_vhdl_metadata = portable_mir_bool_v1(fields[19])?
+    val vhdl_metadata = portable_mir_vhdl_hardware_decode_v1(fields[20])?
+    val cold = function_cold_attrs_v1(None, driver_manifest,
+        if has_vhdl_metadata: Some(vhdl_metadata) else: None,
+        portable_mir_contract_decode_v1(fields[25])?)
+    var function = MirFunction(
+        symbol: SymbolId(id: portable_mir_int_v1(fields[0])?),
+        name: portable_mir_text_v1(fields[1])?,
+        signature: portable_mir_signature_decode_v1(fields[2], 0)?,
+        locals: portable_mir_locals_decode_v1(fields[3])?,
+        blocks: portable_mir_blocks_decode_v1(fields[4])?,
+        entry_block: BlockId(id: portable_mir_int_v1(fields[5])?),
+        span: portable_mir_span_decode_v1(fields[6])?,
+        generic_params: portable_mir_texts_decode_v1(fields[7])?,
+        is_generic_template: portable_mir_bool_v1(fields[8])?,
+        specialization_of: portable_mir_optional_text_decode_v1(fields[9])?,
+        type_bindings: type_bindings,
+        layout_phase: portable_mir_layout_phase_decode_v1(fields[11])?,
+        is_kernel: portable_mir_bool_v1(fields[12])?,
+        gpu_target: portable_mir_text_v1(fields[13])?,
+        gpu_backend_order: portable_mir_text_v1(fields[14])?,
+        is_export_c: portable_mir_bool_v1(fields[15])?,
+        export_name: portable_mir_text_v1(fields[16])?,
+        has_fast_math: portable_mir_bool_v1(fields[21])?,
+        unroll_factor: portable_mir_int_v1(fields[22])?,
+        pipeline_ii: portable_mir_int_v1(fields[23])?,
+        memory_banks: portable_mir_int_v1(fields[24])?,
+        is_naked: portable_mir_bool_v1(fields[26])?,
+        is_inline: portable_mir_bool_v1(fields[27])?,
+        section: portable_mir_text_v1(fields[28])?,
+        align: portable_mir_int_v1(fields[29])?,
+        is_global: portable_mir_bool_v1(fields[30])?,
+        is_comdat: portable_mir_bool_v1(fields[31])?,
+        simd_req_level: portable_mir_text_v1(fields[32])?,
+        simd_req_backend: portable_mir_text_v1(fields[33])?,
+        simd_disabled: portable_mir_bool_v1(fields[34])?,
+        nogc_strict: portable_mir_bool_v1(fields[35])?,
+        short_call_contracts: portable_mir_short_contracts_decode_v1(fields[36])?,
+        enum_matches: portable_mir_enum_matches_decode_v1(fields[37])?,
+        xray_mode: portable_mir_int_v1(fields[38])?)
+    # Assigned after construction (trailing defaulted field; the seed fills
+    # partial named constructions positionally).
+    function.cold = cold
+    Ok(function)

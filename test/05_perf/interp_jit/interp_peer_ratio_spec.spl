@@ -1,0 +1,227 @@
+# @cover src/lib/common/spec/evidence/format/peer_receipt.spl 60%
+"""
+## Purpose and audience
+Ratchet gate for Simple's interpreter and JIT against CPython: process
+start-up time and memory, raw interpreter speed (`--no-jit`), and JIT speed.
+Category: Testing. Audience: interpreter and JIT maintainers.
+
+What is measured: on 2026-11-30 the only runnable Simple interpreter is the
+Rust bootstrap seed (`diagnostic-seed-interp`); no pure-Simple interpreter
+binary exists. These ratchets therefore record the seed's baseline, not a
+pure-Simple claim, and the receipts say so in their admission column.
+
+Two receipts, each named per scenario:
+- full-matrix receipt (`simple_interp` = `<seed> run file`, default mode with
+  the JIT): start-up, JIT beats CPython, recorded JIT losses.
+- interpreter receipt from `profile-interpreter-jit-vs-bun-python.shs`
+  (`simple_interp_normal` = `--no-jit`, `simple_interp_jit` =
+  `--jit-threshold=10`): raw interpreter and forced-JIT ratchets.
+
+## Operator workflow
+1. `sh scripts/check/profile-cross-language-full-matrix.shs --quick --simple-native-compiler <stage2> --simple-interp <seed>`
+2. `sh scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs --runs 5 --warmups 1 --simple-interp <seed>`
+3. `FULL_MATRIX_RECEIPT=<1> INTERP_JIT_RECEIPT_PATH=<2> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/interp_jit/interp_peer_ratio_spec.spl`
+
+## Compatibility and limitations
+- The interpreter receipt must come from the harness with the nanosecond
+  wall clock (2026-11-30); older receipts had 10 ms resolution and recorded
+  p50 = 0 rows, which fail here as `invalid-sample:`.
+- JIT losses to CPython that are red today are targets in
+  `interp_peer_wave_targets_spec.spl`.
+
+## Verification guidance and troubleshooting
+- `slower-than-cpython:` — a JIT workload that is not a recorded exception
+  now loses to CPython.
+- `*-over-budget:` — a ratio got worse than its ratchet; the box is shared,
+  so rerun once before treating a small excess as a regression.
+"""
+# @manual_section: Interpreter and JIT peer ratio gate
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerReceipt, peer_receipt_parse, peer_ratio_p50, peer_ratio_rss,
+    peer_table_rows, peer_parse_i64
+}
+
+val DEFAULT_MATRIX = "build/test-artifacts/05_perf/cross_language_full_matrix/receipt.sdn"
+val DEFAULT_INTERP = "build/test-artifacts/05_perf/interp_jit_vs_bun_python/receipt.sdn"
+
+# Ratchets, 2026-11-30, per-mille of Simple over CPython (python 3.12.3);
+# may only go down. Binary: interim seed f43f68c218e, sha256
+# f5e6d28ee6bb6585074b52a0df7f78b71a8f5f56245076a87e1403166aad822a,
+# admission diagnostic-seed-interp. Load 9-17 (shared box).
+# Rule (coordinator decision 2026-11-30), every row: 2.0 x the median over
+# the valid receipts, rounded up; if a receipt exceeds 2.0 x median the row
+# is `noisy: true`, cap = observed max x 1.2, and the comment names it.
+# A workload near parity with CPython (median 0.8-1.25x) gets a 1.3x cap in
+# matrix_jit_parity instead of the win/lose check (same noisy rule).
+# Valid receipts (record the seed sha in their toolchains table):
+#   matrix (lane-A / held-out / lane-C m1 / lane-C m2 / r5 --runs 5):
+#     startup_noop time 1017/1871/1598/1920/1960, rss 2493/3901/3869/3815/3973;
+#     startup_hello time 2398/5745/2066/1659/1859, rss 3811/2614/3955/3969/4173;
+#     run_array_sum 1149/1136/1070/1575/1354; run_string_build 2294/8233/3918/1831/3091
+#   interp (run 3 / held-out / r5 --runs 5):
+#     --no-jit run_int_loop 6828/4835/5511, run_fib 33238/26780/34557;
+#     forced JIT int_loop 330/205/202, fib 569/962/655, array_sum 620/672/894,
+#     dict_struct 1199/2669/1395, string_build 1581/1240/2413, hot_call_jit 855/809/987
+# Excluded: interp run 1 (10 ms clock), interp run 2 (taken beside another
+# heavy job), the planning-session matrix (old harness, no provenance).
+# NOISY 2026-11-30: matrix startup_hello and run_string_build (held-out
+# matrix, laneA/heldout/matrix: seed run took 124-155 ms against 30-44 ms
+# elsewhere); matrix run_array_sum parity (lane-C m2 1575, r5 1354 > 1300).
+val BUDGETS = "matrix_time |workload, max_permille, noisy|\n    startup_noop, 3742, false\n    startup_hello, 6894, true\nmatrix_rss |workload, max_permille, noisy|\n    startup_noop, 7738, false\n    startup_hello, 7910, false\nmatrix_jit_exceptions |workload, max_permille, noisy|\n    run_string_build, 9880, true\nmatrix_jit_parity |workload, max_permille, noisy|\n    run_array_sum, 1890, true\ninterp_normal |workload, max_permille, noisy|\n    run_int_loop, 11022, false\n    run_fib, 66476, false\ninterp_jit |workload, max_permille, noisy|\n    run_int_loop, 410, false\n    run_fib, 1310, false\n    run_array_sum, 1344, false\n    run_dict_struct, 2790, false\n    run_string_build, 3162, false\n    run_hot_call_jit, 1710, false\n"
+
+# The budgets were measured on this admission class only.
+val BUDGET_CLASS = "diagnostic-seed-interp"
+val MATRIX_JIT_WORKLOADS = ["run_int_loop", "run_fib", "run_array_sum", "run_string_build", "run_parallel"]
+val MATRIX_MUST_BEAT = ["run_int_loop", "run_fib", "run_parallel"]
+
+fn read_or_empty(env_name: text, fallback: text) -> text:
+    var path = env_get(env_name)
+    if path == "":
+        path = fallback
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn receipt_problem(content: text, env_name: text, fallback: text, schema: text, produce: text) -> text:
+    if content == "":
+        return "missing-receipt:" + fallback + " — produce it with: " + produce + " (or set " + env_name + ")"
+    val r = peer_receipt_parse(content)
+    if r.error != "":
+        return "bad-receipt:" + r.error
+    if r.schema != schema:
+        return "wrong-schema:" + r.schema
+    ""
+
+fn matrix_text() -> text:
+    read_or_empty("FULL_MATRIX_RECEIPT", DEFAULT_MATRIX)
+
+fn interp_text() -> text:
+    read_or_empty("INTERP_JIT_RECEIPT_PATH", DEFAULT_INTERP)
+
+fn matrix_problem(content: text) -> text:
+    receipt_problem(content, "FULL_MATRIX_RECEIPT", DEFAULT_MATRIX, "cross-language-full-matrix-v1",
+        "sh scripts/check/profile-cross-language-full-matrix.shs --quick --simple-native-compiler <stage2> --simple-interp <seed>")
+
+fn interp_problem(content: text) -> text:
+    receipt_problem(content, "INTERP_JIT_RECEIPT_PATH", DEFAULT_INTERP, "interp-jit-vs-bun-python-v1",
+        "sh scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs --runs 5 --warmups 1 --simple-interp <seed>")
+
+fn budget(budgets: text, table: text, workload: text) -> i64:
+    for row in peer_table_rows(budgets, table):
+        if row.len() >= 2 and row[0] == workload:
+            return peer_parse_i64(row[1])
+    -1
+
+# Every row of `table` in the budgets: ratio of `lang` over python, time or RSS.
+fn ratchet_errors(r: PeerReceipt, budgets: text, table: text, lang: text, phase: text, rss: bool) -> text:
+    var errors: [text] = []
+    for row in peer_table_rows(budgets, table):
+        val w = row[0]
+        val max = peer_parse_i64(row[1])
+        var ratio = peer_ratio_p50(r, w, lang, "python", phase)
+        if rss:
+            ratio = peer_ratio_rss(r, w, lang, "python", phase)
+        if ratio.error != "":
+            errors.push(ratio.error)
+        elif ratio.permille > max:
+            errors.push(table + "-over-budget:" + w + "=" + ratio.permille.to_string() + ">" + max.to_string())
+    errors.join("; ")
+
+fn jit_vs_cpython_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> text:
+    var errors: [text] = []
+    for w in workloads:
+        val ratio = peer_ratio_p50(r, w, "simple_interp", "python", "run")
+        if ratio.error != "":
+            errors.push(ratio.error)
+            continue
+        if ratio.permille < 1000:
+            continue
+        val cap = budget(budgets, "matrix_jit_exceptions", w)
+        val parity = budget(budgets, "matrix_jit_parity", w)
+        if cap > 0:
+            if ratio.permille > cap:
+                errors.push("jit-exception-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + cap.to_string())
+        elif parity > 0:
+            if ratio.permille > parity:
+                errors.push("jit-parity-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + parity.to_string())
+        else:
+            errors.push("slower-than-cpython:" + w + "=" + ratio.permille.to_string())
+    errors.join("; ")
+
+fn seed_admission_error(content: text, target: text) -> text:
+    for row in peer_table_rows(content, "toolchains"):
+        if row.len() >= 6 and row[0] == target:
+            if row[1] != "available":
+                return "target-unavailable:" + target
+            if row[5] != BUDGET_CLASS:
+                return "admission-mismatch:" + target + "=" + row[5] + " expected " + BUDGET_CLASS
+            return ""
+    "missing-toolchain:" + target
+
+# Adverse fixture: matrix schema, one must-beat workload and one exception.
+val ADVERSE_BASE = "schema: cross-language-full-matrix-v1\n\nmetrics |workload, lang, phase, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, scratch_bytes, checksum, reason|\n    run_fib, simple_interp, run, complete, 3, 1, 40000, 1, 40000, 0, 0, \"fib30=832040\", \"measured\"\n    run_fib, python, run, complete, 3, 1, 80000, 1, 10000, 0, 0, \"fib30=832040\", \"measured\"\n    run_array_sum, simple_interp, run, complete, 3, 1, 30000, 1, 40000, 0, 0, \"arr=1\", \"measured\"\n    run_array_sum, python, run, complete, 3, 1, 20000, 1, 10000, 0, 0, \"arr=1\", \"measured\"\n"
+val ADVERSE_BUDGETS = "matrix_jit_exceptions |workload, max_permille|\n    run_array_sum, 2000\n"
+
+fn adverse(edit_from: text, edit_to: text) -> text:
+    adverse_with(edit_from, edit_to, "")
+
+fn adverse_with(edit_from: text, edit_to: text, extra_budgets: text) -> text:
+    var content = ADVERSE_BASE
+    if edit_from != "":
+        content = ADVERSE_BASE.replace(edit_from, edit_to)
+    val r = peer_receipt_parse(content)
+    if r.error != "":
+        return r.error
+    jit_vs_cpython_errors(r, ADVERSE_BUDGETS + extra_budgets, ["run_fib", "run_array_sum"])
+
+describe "Interpreter and JIT against CPython":
+    it "starts up within the ratchet ratio of CPython in time and memory":
+        step("Read the full-matrix receipt's startup_noop and startup_hello rows")
+        val content = matrix_text()
+        expect(matrix_problem(content)).to_equal("")
+        expect(seed_admission_error(content, "simple_interp")).to_equal("")
+        val r = peer_receipt_parse(content)
+        expect(ratchet_errors(r, BUDGETS, "matrix_time", "simple_interp", "startup", false)).to_equal("")
+        expect(ratchet_errors(r, BUDGETS, "matrix_rss", "simple_interp", "startup", true)).to_equal("")
+
+    it "keeps the raw interpreter (--no-jit) within the ratchet ratio of CPython":
+        val content = interp_text()
+        expect(interp_problem(content)).to_equal("")
+        expect(seed_admission_error(content, "simple_interp_normal")).to_equal("")
+        expect(ratchet_errors(peer_receipt_parse(content), BUDGETS, "interp_normal", "simple_interp_normal", "run", false)).to_equal("")
+
+    it "keeps the forced JIT within the ratchet ratio of CPython":
+        val content = interp_text()
+        expect(interp_problem(content)).to_equal("")
+        expect(ratchet_errors(peer_receipt_parse(content), BUDGETS, "interp_jit", "simple_interp_jit", "run", false)).to_equal("")
+
+    it "beats CPython with the default JIT on int_loop, fib and run_parallel":
+        val content = matrix_text()
+        expect(matrix_problem(content)).to_equal("")
+        expect(jit_vs_cpython_errors(peer_receipt_parse(content), "", MATRIX_MUST_BEAT)).to_equal("")
+
+    it "loses to CPython only on the recorded JIT exceptions, within their caps":
+        val content = matrix_text()
+        expect(matrix_problem(content)).to_equal("")
+        expect(jit_vs_cpython_errors(peer_receipt_parse(content), BUDGETS, MATRIX_JIT_WORKLOADS)).to_equal("")
+
+    it "rejects an adverse receipt":
+        step("The unedited fixture passes")
+        expect(adverse("", "")).to_equal("")
+        step("fib becoming slower than CPython is a new, unrecorded loss")
+        expect(adverse("run_fib, simple_interp, run, complete, 3, 1, 40000", "run_fib, simple_interp, run, complete, 3, 1, 160000")).to_equal("slower-than-cpython:run_fib=2000")
+        step("A near-parity row may lose to CPython only up to its cap")
+        val fib_parity = "matrix_jit_parity |workload, max_permille, noisy|\n    run_fib, 1300, false\n"
+        expect(adverse_with("run_fib, simple_interp, run, complete, 3, 1, 40000", "run_fib, simple_interp, run, complete, 3, 1, 104000", fib_parity)).to_equal("")
+        expect(adverse_with("run_fib, simple_interp, run, complete, 3, 1, 40000", "run_fib, simple_interp, run, complete, 3, 1, 112000", fib_parity)).to_equal("jit-parity-over-cap:run_fib=1400>1300")
+        step("A recorded exception that gets worse breaks its cap")
+        expect(adverse("run_array_sum, simple_interp, run, complete, 3, 1, 30000", "run_array_sum, simple_interp, run, complete, 3, 1, 60000")).to_equal("jit-exception-over-cap:run_array_sum=3000>2000")
+        step("Different output from CPython is a correctness failure")
+        expect(adverse("\"fib30=832040\", \"measured\"\n    run_array_sum", "\"fib30=0\", \"measured\"\n    run_array_sum")).to_equal("checksum-mismatch:run_fib/python")
+        step("A missing CPython row is named")
+        expect(adverse("    run_fib, python, run, complete, 3, 1, 80000, 1, 10000, 0, 0, \"fib30=832040\", \"measured\"\n", "")).to_equal("missing-row:run_fib/python")
+        step("A zero-time sample is refused, never read as infinitely fast")
+        expect(adverse("run_fib, python, run, complete, 3, 1, 80000", "run_fib, python, run, complete, 3, 1, 0")).to_equal("invalid-sample:run_fib/python")

@@ -1,0 +1,318 @@
+# Purpose and audience: Phase 3 executable specification for complete JWT/JWKS,
+# strict OIDC validation, PKCE, RFC 8628 Device Flow, atomic refresh rotation,
+# DPoP, WebAuthn Level 3, Web BFF, ssod server endpoints, and mobile lifecycle.
+# @req REQ-SEC-PHASE3-SSO
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.contracts.security.provider_v1.{AssuranceLevel}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.decode.{json_parse_object}
+use std.common.jwt.encode.{base64url_encode, base64url_encode_bytes}
+use std.common.jwt.jwks.{JwksKeyCacheV1}
+use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.common.jwt.verify.{verify_jwt_with_jwks, verify_signature}
+use std.nogc_sync_mut.oidc.id_token.{IdTokenValidator}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.sso.refresh_manager_v1.{
+    ClientRefreshStateV1,
+    ClientSessionTokensV1,
+    SingleFlightRefreshManagerV1
+}
+use std.nogc_sync_mut.security.sso.dpop_v1.{create_dpop_proof, verify_dpop_proof}
+use std.nogc_sync_mut.security.web.webauthn_v1.{
+    WebAuthnAssertionResponseV1,
+    WebAuthnCredentialRecordV1,
+    rp_id_sha256_hex,
+    webauthn_assertion_payload
+}
+use std.nogc_sync_mut.security.web.bff_v1.{WebBffServiceV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.workload.admission_v1.{WorkloadExecutionIntentV1}
+use std.nogc_sync_mut.security.mobile.mobile_session_v1.{
+    AndroidBinderTransactionV1,
+    MobileRecoveryActionV1,
+    MobileSessionControllerV1,
+    verify_android_binder_caller
+}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{
+    SsodClientRegistrationV1,
+    SsodServerV1
+}
+
+fn _seed3(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 11) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Phase 3 JWT/JWKS, strict OIDC, PKCE, Device Flow, and ssod server":
+    it "verifies EdDSA JWT via JWKS, rejects alg:none and jku, and validates strict OIDC claims":
+        step("Verify full ssod PKCE + OIDC ID token + JWKS verification + refresh replay revocation")
+        var srv = SsodServerV1.new(
+            "corp.local",
+            "https://sso.corp.local",
+            _seed3(1u8),
+            _seed3(2u8),
+            _seed3(3u8),
+            _seed3(4u8),
+            "sso.corp.local",
+            ["https://caret.corp.local"]
+        ).unwrap()
+        srv.store.register_principal("alice")
+        srv.register_client(SsodClientRegistrationV1(
+            client_id: "caret-cli",
+            redirect_uri: "http://127.0.0.1:49152/callback",
+            allowed_scopes: ["openid", "profile"],
+            is_public_client: true
+        ))
+
+        val disc = srv.handle_http_request("GET", "/.well-known/openid-configuration", "", 1000)
+        expect(disc.status).to_equal(200)
+        expect(disc.body).to_contain("https://sso.corp.local")
+
+        val jwks_resp = srv.handle_http_request("GET", "/.well-known/jwks.json", "", 1000)
+        expect(jwks_resp.status).to_equal(200)
+        val jwks_json = jwks_resp.body
+
+        # Bounded JWKS cache + negative miss cache
+        var cache = JwksKeyCacheV1.new(4, 30)
+        expect(cache.put_jwks("https://sso.corp.local", "oidc", jwks_json).unwrap()).to_equal(1)
+        expect(cache.get_key("https://sso.corp.local", "ssod-oidc-k1", "oidc").?).to_equal(true)
+        cache.record_negative_miss("https://sso.corp.local", "unknown-kid", "oidc", 1000)
+        expect(cache.is_negatively_cached("https://sso.corp.local", "unknown-kid", "oidc", 1010)).to_equal(true)
+
+        # PKCE S256 login flow through ssod
+        val verifier = "a123456789b123456789c123456789d123456789e1234"
+        val pkce = create_pkce_pair(verifier).unwrap()
+        val auth_body = "{\"client_id\":\"caret-cli\",\"redirect_uri\":\"http://127.0.0.1:49152/callback\",\"state\":\"st-1\",\"nonce\":\"nonce-xyz\",\"code_challenge\":\"" + pkce.code_challenge + "\",\"code_challenge_method\":\"S256\",\"principal_id\":\"alice\",\"scope\":\"openid\"}"
+        val auth_resp = srv.handle_http_request("POST", "/oauth2/authorize", auth_body, 1000)
+        expect(auth_resp.status).to_equal(200)
+        val code = get_claim(json_parse_object(auth_resp.body), "code")
+
+        # Wrong verifier fails
+        expect(srv.exchange_authorization_code("caret-cli", "http://127.0.0.1:49152/callback", code, "wrong-verifier-000000000000000000000000000000000", 1005).is_err()).to_equal(true)
+
+        # Valid code exchange returns EdDSA id_token & refresh_token
+        val tok = srv.exchange_authorization_code("caret-cli", "http://127.0.0.1:49152/callback", code, verifier, 1005).unwrap()
+        expect(verify_signature(tok.id_token, jwks_json, "EdDSA")).to_equal(true)
+        expect(verify_signature(tok.id_token, jwks_json, "RS256")).to_equal(false)
+
+        # Replay of authorization code fails and revokes session
+        expect(srv.exchange_authorization_code("caret-cli", "http://127.0.0.1:49152/callback", code, verifier, 1006).is_err()).to_equal(true)
+
+        # Strict OIDC validator accepts matching iss/aud/nonce/time and rejects wrong nonce/iss/alg:none
+        val validator = IdTokenValidator.new("https://sso.corp.local", "caret-cli")
+        val claims = validator.validate_strict(tok.id_token, jwks_json, "nonce-xyz", ["EdDSA"], 1010).unwrap()
+        expect(claims.subject).to_equal("alice")
+        expect(validator.validate_strict(tok.id_token, jwks_json, "wrong-nonce", ["EdDSA"], 1010).is_err()).to_equal(true)
+        expect(validator.validate_strict(tok.id_token, jwks_json, "nonce-xyz", ["EdDSA"], 99999).is_err()).to_equal(true)
+
+        # Reject alg:none and jku header injection
+        val none_tok = base64url_encode("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." + base64url_encode("{\"iss\":\"https://sso.corp.local\",\"sub\":\"alice\"}") + ".sig"
+        expect(verify_jwt_with_jwks(none_tok, jwks_json, ["EdDSA"]).is_err()).to_equal(true)
+        val jku_tok = base64url_encode("{\"alg\":\"EdDSA\",\"jku\":\"https://evil.example/jwks.json\"}") + "." + base64url_encode("{\"sub\":\"alice\"}") + ".sig"
+        expect(verify_jwt_with_jwks(jku_tok, jwks_json, ["EdDSA"]).is_err()).to_equal(true)
+
+    it "enforces atomic refresh rotation, replay family revocation, crash recovery, and DPoP":
+        step("Verify SingleFlightRefreshManagerV1, Device Flow, and DPoP")
+        var srv = SsodServerV1.new(
+            "corp.local",
+            "https://sso.corp.local",
+            _seed3(5u8),
+            _seed3(6u8),
+            _seed3(7u8),
+            _seed3(8u8),
+            "sso.corp.local",
+            ["https://caret.corp.local"]
+        ).unwrap()
+        srv.store.register_principal("bob")
+        srv.register_client(SsodClientRegistrationV1(
+            client_id: "headless-cli",
+            redirect_uri: "http://127.0.0.1:49153/cb",
+            allowed_scopes: ["openid"],
+            is_public_client: true
+        ))
+
+        # Device flow
+        val dev_rec = srv.device_flow.begin_device_authorization("headless-cli", "openid", "https://sso.corp.local", 2000, 600).unwrap()
+        expect(srv.device_flow.poll_device_code(dev_rec.device_code, "headless-cli", 2006).is_err()).to_equal(true)
+        expect(srv.device_flow.approve_user_code(dev_rec.user_code, "bob", 2008).is_ok()).to_equal(true)
+        val dev_tok = srv.exchange_device_code("headless-cli", dev_rec.device_code, 2015).unwrap()
+
+        # Single-flight atomic refresh rotation
+        var rm = SingleFlightRefreshManagerV1.new()
+        rm.register_session("s1", ClientSessionTokensV1(
+            family_id: dev_tok.refresh_family_id,
+            client_id: "headless-cli",
+            access_token: dev_tok.access_token,
+            refresh_token: dev_tok.refresh_token,
+            state: ClientRefreshStateV1.Idle,
+            generation: 1
+        ))
+        val rotated = rm.execute_refresh("s1", srv.store, "rt-2", "acc-2").unwrap()
+        expect(rotated.generation).to_equal(2)
+
+        # Replay of old refresh token revokes whole family
+        expect(srv.exchange_refresh_token("headless-cli", dev_tok.refresh_family_id, dev_tok.refresh_token, 2020).is_err()).to_equal(true)
+        expect(srv.exchange_refresh_token("headless-cli", dev_tok.refresh_family_id, "rt-2", 2021).is_err()).to_equal(true)
+
+        # Crash after exchange surfaces RecoverOrReauthenticate
+        rm.mark_crashed_after_exchange("s1")
+        expect(rm.execute_refresh("s1", srv.store, "rt-3", "acc-3").is_err()).to_equal(true)
+
+        # DPoP proof creation & verification
+        val dpop_seed = _seed3(90u8)
+        val thumb = bytes_to_hex(sha256_bytes(ed25519_pubkey(dpop_seed)))
+        val proof = create_dpop_proof(dpop_seed, "POST", "https://sso.corp.local/api/build", "jti-1", 2025, dev_tok.access_token).unwrap()
+        expect(verify_dpop_proof(proof, "POST", "https://sso.corp.local/api/build", dev_tok.access_token, thumb, 2030, 60).is_ok()).to_equal(true)
+        expect(verify_dpop_proof(proof, "DELETE", "https://sso.corp.local/api/build", dev_tok.access_token, thumb, 2030, 60).is_err()).to_equal(true)
+
+describe "Phase 3 WebAuthn Level 3, Web BFF, and Mobile Lifecycle":
+    it "verifies WebAuthn origin/RP/UV/counter and separates backup eligibility from attestation":
+        step("Verify WebAuthn Level 3 positive and negative assertions")
+        var srv = SsodServerV1.new(
+            "corp.local",
+            "https://sso.corp.local",
+            _seed3(11u8),
+            _seed3(12u8),
+            _seed3(13u8),
+            _seed3(14u8),
+            "caret.corp.local",
+            ["https://caret.corp.local"]
+        ).unwrap()
+        srv.store.register_principal("alice")
+        val wa_seed = _seed3(77u8)
+        val wa_pub = ed25519_pubkey(wa_seed)
+        expect(srv.webauthn.register_credential(WebAuthnCredentialRecordV1(
+            credential_id: "cred-synced-1",
+            principal_id: "alice",
+            pubkey_32: wa_pub,
+            rp_id: "caret.corp.local",
+            sign_count: 10,
+            backup_eligible: true,
+            hardware_attested: false,
+            revoked: false
+        )).is_ok()).to_equal(true)
+
+        # Requiring hardware attestation rejects synced/unattested passkey
+        val hw_ch = srv.webauthn.begin_authentication("https://caret.corp.local", true, true, true, 3000, 120).unwrap()
+        val rph = rp_id_sha256_hex("caret.corp.local")
+        val bad_sig = pure_ed25519_sign(wa_seed, wa_pub, webauthn_assertion_payload(hw_ch.challenge_text, "https://caret.corp.local", rph, 11, true, true))
+        expect(srv.webauthn.verify_assertion(WebAuthnAssertionResponseV1(
+            challenge_id: hw_ch.challenge_id,
+            credential_id: "cred-synced-1",
+            client_data_type: "webauthn.get",
+            client_data_challenge: hw_ch.challenge_text,
+            client_data_origin: "https://caret.corp.local",
+            rp_id_hash_hex: rph,
+            user_present: true,
+            user_verified: true,
+            backup_eligible: true,
+            sign_count: 11,
+            signature: bad_sig
+        ), 3005).is_err()).to_equal(true)
+
+        # Standard passkey auth succeeds, and rejects wrong origin / counter regression
+        val ch2 = srv.webauthn.begin_authentication("https://caret.corp.local", true, false, false, 3010, 120).unwrap()
+        val good_sig = pure_ed25519_sign(wa_seed, wa_pub, webauthn_assertion_payload(ch2.challenge_text, "https://caret.corp.local", rph, 11, true, true))
+        expect(srv.webauthn.verify_assertion(WebAuthnAssertionResponseV1(
+            challenge_id: ch2.challenge_id,
+            credential_id: "cred-synced-1",
+            client_data_type: "webauthn.get",
+            client_data_challenge: ch2.challenge_text,
+            client_data_origin: "https://evil.example",
+            rp_id_hash_hex: rph,
+            user_present: true,
+            user_verified: true,
+            backup_eligible: true,
+            sign_count: 11,
+            signature: good_sig
+        ), 3015).is_err()).to_equal(true)
+
+        val sess = srv.authenticate_webauthn_and_create_session(WebAuthnAssertionResponseV1(
+            challenge_id: ch2.challenge_id,
+            credential_id: "cred-synced-1",
+            client_data_type: "webauthn.get",
+            client_data_challenge: ch2.challenge_text,
+            client_data_origin: "https://caret.corp.local",
+            rp_id_hash_hex: rph,
+            user_present: true,
+            user_verified: true,
+            backup_eligible: true,
+            sign_count: 11,
+            signature: good_sig
+        ), 3016)
+        expect(sess.is_ok()).to_equal(true)
+
+    it "enforces Caret Web BFF HttpOnly/Strict cookies, CSRF, WebSocket origin, and multi-tab logout":
+        step("Verify WebBffServiceV1 and MobileSessionControllerV1")
+        var bff = WebBffServiceV1.new("https://caret.corp.local", "caret-web-bff", "https://caret.corp.local/auth/callback")
+        val begin = bff.begin_login("b123456789c123456789d123456789e123456789f1234", 4000).unwrap()
+        val tx = begin.0
+        expect(begin.1.http_only).to_equal(true)
+        expect(begin.1.same_site).to_equal("Lax")
+
+        val done = bff.complete_callback(tx.tx_cookie, tx.state, "https://caret.corp.local/auth/callback", "alice", "acc-srv", "rt-srv", 4010, 3600).unwrap()
+        val sess = done.0
+        expect(done.1.same_site).to_equal("Strict")
+        expect(done.1.http_only).to_equal(true)
+        expect(done.1.secure).to_equal(true)
+
+        # Replay callback fails
+        expect(bff.complete_callback(tx.tx_cookie, tx.state, "https://caret.corp.local/auth/callback", "alice", "acc-srv", "rt-srv", 4011, 3600).is_err()).to_equal(true)
+
+        # CSRF & origin enforcement on gateway dispatch
+        var auth_store = AuthorityStoreV1.new("corp.local")
+        val intent = WorkloadExecutionIntentV1(
+            operation_id: "bff-op-1",
+            host_audience: "host://ws-1",
+            workspace_root: "/ws/proj",
+            environment_digest: "",
+            operation: "caret.run",
+            is_agent_workload: false,
+            may_outlive_session: false,
+            max_lease_ms: 60000
+        )
+        expect(bff.dispatch_authorized_command(sess.session_cookie, "https://sibling.corp.local", sess.csrf_token, auth_store, intent, "host://ws-1", ["caret.run"], 4020).is_err()).to_equal(true)
+        expect(bff.dispatch_authorized_command(sess.session_cookie, "https://caret.corp.local", "bad-csrf", auth_store, intent, "host://ws-1", ["caret.run"], 4020).is_err()).to_equal(true)
+        expect(bff.dispatch_authorized_command(sess.session_cookie, "https://caret.corp.local", sess.csrf_token, auth_store, intent, "host://ws-1", ["caret.run"], 4020).is_ok()).to_equal(true)
+
+        # WebSocket origin & multi-tab logout
+        expect(bff.open_websocket("ws-tab1", sess.session_cookie, "https://evil.example", 4025).is_err()).to_equal(true)
+        expect(bff.open_websocket("ws-tab1", sess.session_cookie, "https://caret.corp.local", 4025).is_ok()).to_equal(true)
+        expect(bff.authorize_websocket_command("ws-tab1", 4026).is_ok()).to_equal(true)
+        bff.logout(sess.session_cookie)
+        expect(bff.authorize_websocket_command("ws-tab1", 4027).is_err()).to_equal(true)
+
+        # Mobile lifecycle & Binder caller verification
+        expect(verify_android_binder_caller(AndroidBinderTransactionV1(calling_uid: 10123, calling_pid: 900, expected_uid: 10123, has_signature_permission: true, claimed_package_name: "dev.simple.caret")).is_ok()).to_equal(true)
+        expect(verify_android_binder_caller(AndroidBinderTransactionV1(calling_uid: 10999, calling_pid: 901, expected_uid: 10123, has_signature_permission: true, claimed_package_name: "dev.simple.caret")).is_err()).to_equal(true)
+
+        var mob = MobileSessionControllerV1.new("dev.simple.caret", "ios", AssuranceLevel.UserVerifiedHardware, 1, 5000)
+        mob.on_background()
+        val res_ok = mob.resume_and_revalidate(4100, 1, true)
+        val is_ready = match res_ok:
+            MobileRecoveryActionV1.Ready: true
+            _: false
+        expect(is_ready).to_equal(true)
+
+        mob.on_authority_revoked(2)
+        val res_rev = mob.resume_and_revalidate(4200, 2, true)
+        val needs_reauth = match res_rev:
+            MobileRecoveryActionV1.RequireReauthentication(_): true
+            _: false
+        expect(needs_reauth).to_equal(true)
+
+        mob.on_backup_restored_on_new_device()
+        val res_bak = mob.resume_and_revalidate(4210, 1, true)
+        val needs_reenroll = match res_bak:
+            MobileRecoveryActionV1.RequireDeviceReenrollment(_): true
+            _: false
+        expect(needs_reenroll).to_equal(true)

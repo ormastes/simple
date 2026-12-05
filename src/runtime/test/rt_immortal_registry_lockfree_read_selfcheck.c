@@ -14,10 +14,13 @@
  *      look up pointers that are registered for their whole lifetime; a
  *      reader must never see one of them as unregistered (no false negative
  *      across a resize), and an erased pointer must read as unregistered.
+ *   3. a reader that has already seen a pointer observes removal and
+ *      reinsertion by a different thread.
  */
 #include "../runtime_native.c"
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -38,6 +41,23 @@ static uintptr_t fake_ptr(uint64_t salt, uint64_t i) {
 }
 
 static atomic_int locked_lookup_done;
+static atomic_int cached_lookup_phase;
+
+static void await_cached_lookup_phase(int phase) {
+    while (atomic_load(&cached_lookup_phase) != phase) sched_yield();
+}
+
+static void* lookup_across_erase(void* arg) {
+    assert(rt_core_is_registered_immortal_ptr(arg));
+    assert(rt_core_is_registered_immortal_ptr(arg));
+    atomic_store(&cached_lookup_phase, 1);
+    await_cached_lookup_phase(2);
+    assert(!rt_core_is_registered_immortal_ptr(arg));
+    atomic_store(&cached_lookup_phase, 3);
+    await_cached_lookup_phase(4);
+    assert(rt_core_is_registered_immortal_ptr(arg));
+    return NULL;
+}
 
 static void* lookup_while_locked(void* arg) {
     (void)arg;
@@ -101,6 +121,18 @@ int main(void) {
             verdict == 0 ? "blocked" : "missed a registered pointer");
         return 1;
     }
+
+    uintptr_t replaced = fake_ptr(2, 0);
+    assert(rt_core_register_immortal_ptr((void*)replaced));
+    assert(pthread_create(&t, NULL, lookup_across_erase, (void*)replaced) == 0);
+    await_cached_lookup_phase(1);
+    assert(rt_core_immortal_registry_erase(replaced));
+    atomic_store(&cached_lookup_phase, 2);
+    await_cached_lookup_phase(3);
+    assert(rt_core_register_immortal_ptr((void*)replaced));
+    atomic_store(&cached_lookup_phase, 4);
+    pthread_join(t, NULL);
+    assert(rt_core_immortal_registry_erase(replaced));
 
     /* 2. stress */
     pthread_t readers[READERS], writers[WRITERS];

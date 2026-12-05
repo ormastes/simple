@@ -20,6 +20,29 @@ fn _display_js(v: JsValue) -> text:
         JsValue.Function(id): "[Function]"
         JsValue.Symbol(id): "Symbol()"
 
+fn _commit_next_fetch(
+    session: BrowserSession, expected_url: text, headers: text, body: text
+):
+    match session.take_pending_request():
+        Some(request):
+            expect(request.url).to_equal(expected_url)
+            val committed = session.commit_network_response(
+                BrowserResponse.create(
+                    request_id: request.id,
+                    kind: "fetch",
+                    url: request.url,
+                    status: 200,
+                    headers: headers,
+                    body: body,
+                    error: ""
+                )
+            )
+            match committed:
+                Ok(_): expect(request.kind).to_equal("fetch")
+                Err(e): fail("Expected fetch response commit to succeed: {e}")
+        nil:
+            fail("Expected pending fetch request for {expected_url}")
+
 describe "BrowserSession async fetch":
 
     it "adopts promises returned from then callbacks":
@@ -216,7 +239,7 @@ describe "BrowserSession async fetch":
                 expect(old_fetch.id).to_equal("fetch-1")
                 match new_request:
                     Some(new_fetch):
-                        expect(new_fetch.id).to_equal("fetch-2")
+                        expect(new_fetch.id).to_equal("fetch-3")
                         expect(new_fetch.url).to_equal(old_fetch.url)
                         val late = session.commit_network_response(
                             BrowserResponse.create(
@@ -314,7 +337,7 @@ describe "BrowserSession async fetch":
                         val result = session.eval_script("meta + ':' + document.body.textContent")
                         match result:
                             Ok(value) =>
-                                expect(_display_js(value)).to_equal("404:false:X-Test: missing\n:missing:missing:404:false:X-Test: missing\n:missing:missing")
+                                expect(_display_js(value)).to_equal("404:false:X-Test: missing\n:missing:[object Object]:404:false:X-Test: missing\n:missing:[object Object]")
                             Err(e) =>
                                 fail("Expected HTTP error response metadata output to evaluate: {e}")
                     Err(e) =>
@@ -457,7 +480,7 @@ describe "BrowserSession async fetch":
         var session = BrowserSession.new()
         session.open_html(
             "https://example.com/app",
-            "<html><body><script>var meta = 'start'; window.fetch('/data.txt').then(function(r) { meta = typeof r.text().then; return r.text(); }).then(function(t) { document.body.textContent = meta + ':' + t; });</script></body></html>"
+            "<html><body><script>var meta = 'start'; window.fetch('/data.txt').then(function(r) { var text = r.text(); meta = typeof text.then; return text; }).then(function(t) { document.body.textContent = meta + ':' + t; });</script></body></html>"
         )
 
         match session.take_pending_request():
@@ -484,11 +507,51 @@ describe "BrowserSession async fetch":
             nil:
                 fail("Expected pending fetch request for response.text promise")
 
-    it "marks response.bodyUsed after text consumption":
+    it "consumes text, JSON, blob, and array-buffer response bodies once":
+        step("Queue one fetch for every response body reader")
         var session = BrowserSession.new()
         session.open_html(
             "https://example.com/app",
-            "<html><body><script>var meta = 'start'; window.fetch('/data.txt').then(function(r) { var before = r.bodyUsed; var text = r.text(); meta = before + ':' + r.bodyUsed + ':' + text; document.body.textContent = meta; });</script></body></html>"
+            """
+            <html><body><script>
+            var order = '';
+            var textFirst = ''; var textSecond = 'pending'; var textUsed = '';
+            var jsonFirst = ''; var jsonSecond = 'pending'; var jsonUsed = '';
+            var blobFirst = ''; var blobSecond = 'pending'; var blobUsed = '';
+            var bufferFirst = ''; var bufferSecond = 'pending'; var bufferUsed = '';
+            var badJsonFirst = 'pending'; var badJsonSecond = 'pending'; var badJsonUsed = '';
+            fetch('/text').then(function(r) {
+                var first = r.text(); textUsed = '' + r.bodyUsed; r.bodyUsed = false; textUsed = textUsed + ':' + r.bodyUsed;
+                var second = r.json();
+                first.then(function(v) { textFirst = v; order = order + 'text:first>'; });
+                second.then(function() { textSecond = 'fulfilled'; }, function(e) { textSecond = e; order = order + 'text:second>'; });
+            });
+            fetch('/json').then(function(r) {
+                var first = r.json(); jsonUsed = '' + r.bodyUsed; r.bodyUsed = false; jsonUsed = jsonUsed + ':' + r.bodyUsed;
+                var second = r.blob();
+                first.then(function(v) { jsonFirst = '' + v; order = order + 'json:first>'; });
+                second.then(function() { jsonSecond = 'fulfilled'; }, function(e) { jsonSecond = e; order = order + 'json:second>'; });
+            });
+            fetch('/blob').then(function(r) {
+                var first = r.blob(); blobUsed = '' + r.bodyUsed; r.bodyUsed = false; blobUsed = blobUsed + ':' + r.bodyUsed;
+                var second = r.arrayBuffer();
+                first.then(function(v) { blobFirst = v.size + ':' + v.type; order = order + 'blob:first>'; return v.text(); }).then(function(v) { blobFirst = blobFirst + ':' + v; });
+                second.then(function() { blobSecond = 'fulfilled'; }, function(e) { blobSecond = e; order = order + 'blob:second>'; });
+            });
+            fetch('/buffer').then(function(r) {
+                var first = r.arrayBuffer(); bufferUsed = '' + r.bodyUsed; r.bodyUsed = false; bufferUsed = bufferUsed + ':' + r.bodyUsed;
+                var second = r.text();
+                first.then(function(v) { bufferFirst = '' + v.byteLength; order = order + 'buffer:first>'; });
+                second.then(function() { bufferSecond = 'fulfilled'; }, function(e) { bufferSecond = e; order = order + 'buffer:second>'; });
+            });
+            fetch('/bad-json').then(function(r) {
+                var first = r.json(); badJsonUsed = '' + r.bodyUsed; r.bodyUsed = false; badJsonUsed = badJsonUsed + ':' + r.bodyUsed;
+                var second = r.text();
+                first.then(function() { badJsonFirst = 'fulfilled'; }, function(e) { badJsonFirst = e; order = order + 'bad-json:first>'; });
+                second.then(function() { badJsonSecond = 'fulfilled'; }, function(e) { badJsonSecond = e; order = order + 'bad-json:second>'; });
+            });
+            </script></body></html>
+            """
         )
 
         step("Resolve each first body consumption")
@@ -518,6 +581,39 @@ describe "BrowserSession async fetch":
                 )
             Err(e):
                 fail("Expected response body consumption state to evaluate: {e}")
+
+    it "keeps Response.bodyUsed read-only before and after the body is consumed":
+        step("Verify: keeps Response.bodyUsed read-only before and after the body is consumed")
+        # WHATWG Fetch: `bodyUsed` is a read-only accessor over the internal
+        # disturbed flag. Sloppy-mode assignment is silently ignored in BOTH
+        # directions: forcing `true` before a read must not disturb the body
+        # (the read still succeeds), and forcing `false` after a read must not
+        # un-disturb it. Neighbour of the "consumes ... once" example above.
+        # The Response is kept in scope by a NESTED callback (no script-global
+        # hoist), which is the idiomatic Fetch shape. Closure capture of an
+        # enclosing function's parameter is covered directly by
+        # browser_session_js_closure_scope_spec.spl.
+        var session = BrowserSession.new()
+        session.open_html(
+            "https://example.com/app",
+            """
+            <html><body><script>
+            var out = '';
+            fetch('/text').then(function(r) {
+                r.bodyUsed = true; out = '' + r.bodyUsed;
+                return r.text().then(function(v) {
+                    r.bodyUsed = false; out = out + ':' + v + ':' + r.bodyUsed;
+                });
+            });
+            </script></body></html>
+            """
+        )
+        _commit_next_fetch(session, "https://example.com/text", "", "alpha")
+        match session.eval_script("out"):
+            Ok(value):
+                expect(_display_js(value)).to_equal("false:alpha:true")
+            Err(e):
+                fail("Expected bodyUsed read-only probe to evaluate: {e}")
 
     it "returns a promise from response.json for simple JSON bodies":
         var session = BrowserSession.new()
@@ -825,3 +921,140 @@ describe "BrowserSession async fetch":
                         fail("Expected pump-delivered stylesheet body to commit: {e}")
             nil:
                 fail("Expected a pending stylesheet request after linking an unregistered stylesheet")
+
+fn _pump_eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(v):
+            match v:
+                JsValue.String(t): t
+                _: "<non-string>"
+        Err(e): "<err {e}>"
+
+describe "BrowserSession script turn pump":
+    it "runs one turn in order: JS timer, its microtasks, then Simple timers":
+        # @req WEB-PUMP-001
+        step("a JS timer and a Simple timer due at the same time: JS first, its promise job before the Simple callback")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setTimeout(function(){ document.title = 'J'; window.trace = 'J'; Promise.resolve().then(function(){ window.trace = window.trace + 'm'; document.title = 'Jm'; }); }, 10);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-order.html", html).is_ok()).to_equal(true)
+        expect(session.advance_time(10)).to_be_greater_than(1)
+        expect(session.current_title).to_equal("S")  # oracle: the Simple callback ran last
+        match session.eval_script("window.trace"):
+            Ok(v):
+                match v:
+                    JsValue.String(t): expect(t).to_equal("Jm")
+                    _: fail("trace is not a string")
+            Err(e): fail("eval failed: {e}")
+
+    it "fires a JS interval once per period across one advance_time jump":
+        # @req WEB-PUMP-002
+        step("setInterval(100) over advance_time(1000) runs ten times, as ten 100 ms steps would")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>var n = 0; setInterval(function(){ n = n + 1; document.title = 'n' + n; }, 100);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-interval.html", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(1000)
+        expect(session.current_title).to_equal("n10")
+        val _b = session.advance_time(1250)
+        expect(session.current_title).to_equal("n12")
+
+    it "fires a Simple-script interval once per period across one jump":
+        # @req WEB-PUMP-003
+        var session = BrowserSession.new()
+        val html = "<html><body><script type='text/simple'>callback 1|title \"tick\"\ninterval 1 100</script></body></html>"
+        expect(session.open_html("https://example.com/pump-simple-interval.html", html).is_ok()).to_equal(true)
+        expect(session.advance_time(1000)).to_equal(10)
+
+    it "runs a self-rescheduling animation frame at most once per timer step":
+        # @req WEB-PUMP-004
+        step("a jump steps through timer deadlines only; frames do not add steps")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>var f = 0; function frame(){ f = f + 1; document.title = 'f' + f; requestAnimationFrame(frame); } requestAnimationFrame(frame);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-raf.html", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(1000)
+        expect(session.current_title).to_equal("f1")
+
+    it "keeps due timers past the 256-step cap due, in order, for the next turn":
+        # @req WEB-PUMP-005
+        step("a 1 ms interval spends the step budget; one-shots at 300/301/900 stay due")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>window.tr = ''; window.a = 0; setInterval(function(){ window.a = window.a + 1; }, 1); setTimeout(function(){ window.tr = window.tr + 'A'; }, 300); setTimeout(function(){ window.tr = window.tr + 'B'; }, 301); setTimeout(function(){ window.tr = window.tr + 'C'; }, 900);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-cap.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("256")
+        expect(session.monotonic_time_ms).to_equal(1000)
+        step("the next turn runs them in deadline order; the interval fires once for the backlog")
+        val _t2 = session.advance_time(1000)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("ABC")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("257")
+        step("a third turn runs nothing extra")
+        val t3 = session.advance_time(1000)
+        expect(t3).to_equal(0)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("ABC")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("257")
+
+    it "ends a capped turn when a self-rescheduling timer spends the budget":
+        # @req WEB-PUMP-006
+        step("no busy loop: the capped turn returns after 256 steps and the next turn runs one more")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>window.z = 0; function again(){ window.z = window.z + 1; setTimeout(again, 1); } setTimeout(again, 1);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-chain.html", html).is_ok()).to_equal(true)
+        val first = session.advance_time(1000)
+        expect(first).to_equal(256)
+        expect(_pump_eval_text(session, "String(window.z)")).to_equal("256")
+        val second = session.advance_time(1000)
+        expect(second).to_equal(1)
+        expect(_pump_eval_text(session, "String(window.z)")).to_equal("257")
+
+    it "publishes once per turn when JS and Simple intervals share a jump":
+        # @req WEB-PUMP-007
+        step("a Simple callback that only schedules timers does not force a per-step DOM publish")
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='o'>0</div><script>var n = 0; setInterval(function(){ n = n + 1; document.getElementById('o').textContent = 'n' + n; }, 10);</script><script type='text/simple'>callback 1|cancel_timer 99\ninterval 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-publish.html", html).is_ok()).to_equal(true)
+        val rev_before = session.dom_revision
+        val ran = session.advance_time(1000)
+        expect(ran).to_equal(200)
+        expect(session.dom_revision - rev_before).to_equal(1)
+        expect(_pump_eval_text(session, "document.getElementById('o').textContent")).to_equal("n100")
+
+    it "still publishes before a Simple callback that rewrites the body":
+        # @req WEB-PUMP-008
+        step("a DOM-touching Simple callback observes the JS mutation made earlier in the same step")
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='o'>0</div><script>var n = 0; setInterval(function(){ n = n + 1; document.getElementById('o').textContent = 'n' + n; }, 10);</script><script type='text/simple'>callback 1|body_text \"simple\"\ninterval 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-publish-dom.html", html).is_ok()).to_equal(true)
+        val _t = session.advance_time(30)
+        expect(_pump_eval_text(session, "String(n)")).to_equal("3")
+        expect(session.current_body_html).to_contain("simple")
+        expect(session.current_body_html.contains("n3")).to_equal(false)
+
+    it "runs a backlog across JS and Simple engines in deadline order":
+        # @req WEB-PUMP-009
+        step("a 1 ms JS interval spends the 256-step cap; Simple@300 and JS@900 stay due")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 900);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 300</script></body></html>"
+        expect(session.open_html("https://example.com/pump-order-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        step("the next turn jumps to 1000: Simple (300) first, then JS (900) last, so the title is J not S")
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("J")
+
+    it "keeps JS-then-Simple at equal backlog deadlines":
+        # @req WEB-PUMP-009
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 500);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 500</script></body></html>"
+        expect(session.open_html("https://example.com/pump-tie-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("S")
+
+    it "does not drain a future Simple animation_frame before an earlier JS backlog timer":
+        # @req WEB-PUMP-009
+        step("Simple timeout@256 schedules animation_frame@272; JS@270 must still run before 272 on catch-up")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 270);</script><script type='text/simple'>callback 1|animation_frame 2\ncallback 2|title \"R\"\ntimeout 1 256</script></body></html>"
+        expect(session.open_html("https://example.com/pump-raf-order-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("R")

@@ -121,7 +121,14 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
                 variant,
                 u32::from(payload.is_some()),
             );
-            simple_runtime::value::rt_enum_new(
+            // A user variant named `None` carries the stamp a compiled
+            // constructor gives it (`enum_constructor_symbol`).
+            let new_enum = if variant == "None" && enum_id >= 2 {
+                simple_runtime::value::rt_enum_new_none
+            } else {
+                simple_runtime::value::rt_enum_new
+            };
+            new_enum(
                 enum_id,
                 discriminant,
                 payload.as_deref().map_or(RuntimeValue::NIL, value_to_runtime),
@@ -180,6 +187,27 @@ pub fn value_to_runtime(v: &Value) -> RuntimeValue {
 /// crossing (see `value_to_runtime`).
 pub fn runtime_to_value(rv: RuntimeValue) -> Value {
     object_bridge::with_crossing(|| runtime_to_value_inner(rv))
+}
+
+thread_local! {
+    /// Nesting of the `runtime_to_value_inner` calls running on this thread,
+    /// the depth at which they stop, and whether one stopped.
+    static TO_VALUE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TO_VALUE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static TO_VALUE_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `runtime_to_value` for a value the host does not trust (JIT sandbox
+/// results): `None` when it nests deeper than `max_depth`, instead of
+/// recursing past the host stack.
+pub fn runtime_to_value_bounded(rv: RuntimeValue, max_depth: usize) -> Option<Value> {
+    let base = TO_VALUE_DEPTH.with(|depth| depth.get());
+    let previous = TO_VALUE_LIMIT.with(|limit| limit.replace(base.saturating_add(max_depth)));
+    let was_cut = TO_VALUE_CUT.with(|cut| cut.replace(false));
+    let value = runtime_to_value(rv);
+    TO_VALUE_LIMIT.with(|limit| limit.set(previous));
+    let cut = TO_VALUE_CUT.with(|cut| cut.replace(was_cut));
+    (!cut).then_some(value)
 }
 
 /// Class instances and struct values across the interpreter <-> native
@@ -452,6 +480,23 @@ fn values_to_runtime_array<'a>(items: impl IntoIterator<Item = &'a Value>) -> Ru
 
 /// Convert a RuntimeValue to an interpreter Value (one level; see `runtime_to_value`).
 fn runtime_to_value_inner(rv: RuntimeValue) -> Value {
+    struct Level;
+    impl Drop for Level {
+        fn drop(&mut self) {
+            TO_VALUE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+    let depth = TO_VALUE_DEPTH.with(|depth| depth.get());
+    if depth >= TO_VALUE_LIMIT.with(|limit| limit.get()) {
+        TO_VALUE_CUT.with(|cut| cut.set(true));
+        return Value::Nil;
+    }
+    TO_VALUE_DEPTH.with(|d| d.set(depth + 1));
+    let _level = Level;
+    runtime_to_value_level(rv)
+}
+
+fn runtime_to_value_level(rv: RuntimeValue) -> Value {
     use simple_runtime::value::tags as rt_tags;
 
     // Full-precision floats use HeapObjectType::Float at erased/Any/container
@@ -676,6 +721,29 @@ mod tests {
         assert_eq!(rt_enum_id(runtime), i64::from(enum_runtime_type_id("Option")));
         assert_eq!(rt_enum_discriminant(runtime), i64::from(hash_variant_discriminant("Some")));
         assert_eq!(rt_enum_payload(runtime).as_int(), 42);
+    }
+
+    /// A user variant named `None` crosses the bridge with the stamp a
+    /// compiled constructor gives it; the builtin `None` and other variants
+    /// carry none (`rt_is_none` answers for the builtin).
+    /// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+    #[test]
+    fn value_to_runtime_stamps_a_user_none_variant() {
+        use simple_runtime::value::{rt_is_none_variant, rt_is_some};
+
+        let unit = |enum_name: &str, variant: &str| {
+            value_to_runtime(&Value::Enum {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: None,
+            })
+        };
+        let user_none = unit("BridgeStampQ", "None");
+        assert!(rt_is_none_variant(user_none) && rt_is_some(user_none));
+        assert!(!rt_is_none_variant(unit("BridgeStampQ", "Here")));
+        let builtin_none = unit("Option", "None");
+        assert!(!rt_is_some(builtin_none) && rt_is_none_variant(builtin_none));
+        assert!(!rt_is_none_variant(unit("Result", "None")));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std.nogc_sync_mut.debug.remote.session_model.{
     debug_backend_catalog, debug_select_backend, debug_bootstrap_plan
 }
 use std.common.debug.capability.{CapLevel}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
 use std.common.debug.contracts_v1.{
     DebugSessionId, DebugPerturbationV1, DebugVerificationV1, DebugRootOperationV1,
     DebugTargetNodeV1, DebugCapabilityV1,
@@ -30,8 +31,10 @@ use std.common.debug.service_v1.{
 }
 
 use std.io_runtime.{process_is_running, process_kill, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
 use app.io.process_env_ops.{process_spawn_async_env}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_child_environment}
+use .main_lazy_json.{mcp_parse_int_or}
 
 fn dap_child_environment() -> {text: text}:
     var environment: {text: text} = {}
@@ -126,28 +129,13 @@ fn dap_empty_backend(target: DebugTargetDescriptor) -> DebugBackendRegistration:
         attach_semantics: ""
     )
 
-fn dap_to_int_or(s: text, default_val: i32) -> i32:
-    val t = s.trim()
-    if t == "" or t == "-":
-        return default_val
-    var i = 0
-    for ch in t:
-        if ch >= "0" and ch <= "9":
-            i = i + 1
-            continue
-        if i == 0 and ch == "-":
-            i = i + 1
-            continue
-        return default_val
-    int(t)
-
 fn dap_make_connection_hints(host: text, port: text, config_path: text, probe_serial: text,
                              bitbang_host: text, bitbang_port: text, jtag_device: text) -> DebugConnectionHints:
     var hints = DebugConnectionHints.empty()
     if host.trim() != "":
         hints.host = host.trim()
     if port.trim() != "":
-        hints.port = dap_to_int_or(port, 0)
+        hints.port = mcp_parse_int_or(port, 0) as i32
     if config_path.trim() != "":
         hints.config_path = config_path.trim()
     if probe_serial.trim() != "":
@@ -155,7 +143,7 @@ fn dap_make_connection_hints(host: text, port: text, config_path: text, probe_se
     if bitbang_host.trim() != "":
         hints.bitbang_host = bitbang_host.trim()
     if bitbang_port.trim() != "":
-        hints.bitbang_port = dap_to_int_or(bitbang_port, 0)
+        hints.bitbang_port = mcp_parse_int_or(bitbang_port, 0) as i32
     if jtag_device.trim() != "":
         hints.jtag_device = jtag_device.trim()
     hints
@@ -386,3 +374,28 @@ fn dap_session_supports(session: DapSession, capability: text) -> bool:
         if entry == capability:
             return true
     false
+
+fn _dap_sessions_snapshot() -> [DapSession]:
+    DAP_SESSIONS
+
+fn _dap_sessions_clear():
+    DAP_SESSIONS = []
+
+pub fn dap_cleanup_all_sessions():
+    """Terminate and reap all active DAP subprocesses on MCP server exit."""
+    val sessions = _dap_sessions_snapshot()
+    if sessions.len() == 0:
+        return
+    for s in sessions:
+        val changed = s.pid > 0
+        if s.pid > 0:
+            val _killed = process_kill(s.pid)
+            val _reaped = process_wait(s.pid, 200)
+        if s.debug_session_id != "":
+            val debug_id = DebugSessionId(value: s.debug_session_id)
+            central_debug_service_v1_record(debug_id, DebugRootOperationV1.Control, DebugPerturbationV1.Cooperative, "mcp.dap.transport.close", true, changed, "")
+            central_debug_service_v1_close(debug_id)
+    _dap_sessions_clear()
+
+pub fn dap_sessions_promote():
+    val _p = transient_promote(DAP_SESSIONS)

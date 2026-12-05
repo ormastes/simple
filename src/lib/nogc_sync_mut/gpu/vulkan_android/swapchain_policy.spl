@@ -1,0 +1,484 @@
+#![allow(primitive_api)] # Exposes Vulkan WSI constants, handles, image counts, and swapchain policy selectors
+# Pure-Simple Vulkan Android Swapchain Policy & WSI Session
+#
+# Provides Vulkan WSI constants, composite-alpha fallback policy (OPAQUE ->
+# INHERIT_BIT_KHR -> PRE_MULTIPLIED -> POST_MULTIPLIED), RGBA8/BGRA8 format
+# selection, preTransform preservation, VkResult classification, and an
+# injectable AndroidVulkanWsiSession state machine for Linux host testing.
+#
+# Layering invariant: no gc_async_mut, compiler, or app imports.
+
+use common.ui.android.types.{
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceRotation,
+}
+use std.nogc_sync_mut.gpu.vulkan_android.wsi_abi.{vk_swapchain_create_info_bytes}
+
+# ============================================================================
+# Vulkan WSI Constants
+# ============================================================================
+
+pub val VK_SUCCESS: i64 = 0
+pub val VK_SUBOPTIMAL_KHR: i64 = 1000001003
+pub val VK_ERROR_OUT_OF_DATE_KHR: i64 = -1000001004
+pub val VK_ERROR_SURFACE_LOST_KHR: i64 = -1000000000
+
+# Unsigned 32-bit representations when VkResult is masked with 0xFFFFFFFF
+val VK_ERROR_OUT_OF_DATE_KHR_U32: i64 = 3294966292
+val VK_ERROR_SURFACE_LOST_KHR_U32: i64 = 3294967296
+
+pub val VK_FORMAT_R8G8B8A8_UNORM: i64 = 37
+pub val VK_FORMAT_R8G8B8A8_SRGB: i64 = 43
+pub val VK_FORMAT_B8G8R8A8_UNORM: i64 = 44
+pub val VK_FORMAT_B8G8R8A8_SRGB: i64 = 50
+pub val VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: i64 = 0
+
+pub val VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: i64 = 1
+pub val VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: i64 = 2
+pub val VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: i64 = 4
+pub val VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: i64 = 8
+
+pub val VK_PRESENT_MODE_IMMEDIATE_KHR: i64 = 0
+pub val VK_PRESENT_MODE_MAILBOX_KHR: i64 = 1
+pub val VK_PRESENT_MODE_FIFO_KHR: i64 = 2
+
+pub val VK_IMAGE_USAGE_TRANSFER_DST_BIT: i64 = 2
+pub val VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: i64 = 16
+pub val VK_SHARING_MODE_EXCLUSIVE: i64 = 0
+
+pub val VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: i64 = 1
+pub val VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: i64 = 2
+pub val VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: i64 = 4
+pub val VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: i64 = 8
+
+# Sentinel value Vulkan uses for undefined surface extent (0xFFFFFFFF)
+val VK_UNDEFINED_EXTENT: i64 = 4294967295
+
+# ============================================================================
+# Capabilities, Config & Result Contracts
+# ============================================================================
+
+pub struct AndroidSurfaceCapabilitiesSummary:
+    min_image_count: i64
+    max_image_count: i64
+    current_width: i64
+    current_height: i64
+    current_transform_bits: i64
+    supported_composite_alpha_bits: i64
+    supported_usage_bits: i64
+
+pub struct AndroidSwapchainConfig:
+    min_image_count: i64
+    image_format: i64
+    image_color_space: i64
+    width: i64
+    height: i64
+    image_array_layers: i64
+    image_usage: i64
+    image_sharing_mode: i64
+    pre_transform: i64
+    composite_alpha: i64
+    present_mode: i64
+    clipped: bool
+
+pub enum AndroidSwapchainAcquireResult:
+    OkIndex(index: i64)
+    Suboptimal(index: i64)
+    NeedRecreate
+    SurfaceLost
+    Error(message: text)
+
+# ============================================================================
+# Policy Selection Helpers
+# ============================================================================
+
+fn _contains_i64(items: [i64], target: i64) -> bool:
+    var i: i64 = 0
+    while i < items.len():
+        if items[i] == target:
+            return true
+        i = i + 1
+    false
+
+pub fn select_android_composite_alpha(supported_bits: i64) -> i64:
+    """Select Android-safe compositeAlpha bit: OPAQUE -> INHERIT_BIT_KHR -> PRE_MULTIPLIED -> POST_MULTIPLIED."""
+    if (supported_bits & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0:
+        return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+    if (supported_bits & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0:
+        return VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+    if (supported_bits & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0:
+        return VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+    if (supported_bits & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0:
+        return VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+    VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+
+pub fn select_android_surface_format(preferred_formats: [i64]) -> i64:
+    """Select swapchain VkFormat preferring RGBA8 SRGB/UNORM over BGRA8 fallback."""
+    if _contains_i64(preferred_formats, VK_FORMAT_R8G8B8A8_SRGB):
+        return VK_FORMAT_R8G8B8A8_SRGB
+    if _contains_i64(preferred_formats, VK_FORMAT_R8G8B8A8_UNORM):
+        return VK_FORMAT_R8G8B8A8_UNORM
+    if _contains_i64(preferred_formats, VK_FORMAT_B8G8R8A8_UNORM):
+        return VK_FORMAT_B8G8R8A8_UNORM
+    if _contains_i64(preferred_formats, VK_FORMAT_B8G8R8A8_SRGB):
+        return VK_FORMAT_B8G8R8A8_SRGB
+    if preferred_formats.len() > 0:
+        return preferred_formats[0]
+    VK_FORMAT_R8G8B8A8_UNORM
+
+pub fn select_android_present_mode(present_modes: [i64]) -> i64:
+    """Select MAILBOX when supported, otherwise fall back to guaranteed FIFO."""
+    if _contains_i64(present_modes, VK_PRESENT_MODE_MAILBOX_KHR):
+        return VK_PRESENT_MODE_MAILBOX_KHR
+    if _contains_i64(present_modes, VK_PRESENT_MODE_FIFO_KHR):
+        return VK_PRESENT_MODE_FIFO_KHR
+    VK_PRESENT_MODE_FIFO_KHR
+
+pub fn android_rotation_to_vk_transform(rotation: AndroidSurfaceRotation) -> i64:
+    """Map AndroidSurfaceRotation to VkSurfaceTransformFlagBitsKHR."""
+    match rotation:
+        case AndroidSurfaceRotation.Rot0:
+            return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        case AndroidSurfaceRotation.Rot90:
+            return VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+        case AndroidSurfaceRotation.Rot180:
+            return VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR
+        case AndroidSurfaceRotation.Rot270:
+            return VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR
+
+pub fn select_android_pre_transform(caps: AndroidSurfaceCapabilitiesSummary, descriptor: AndroidSurfaceDescriptor) -> i64:
+    """Preserve surface current_transform_bits for SurfaceFlinger pre-rotation, or derive from descriptor."""
+    if caps.current_transform_bits > 0:
+        return caps.current_transform_bits
+    android_rotation_to_vk_transform(descriptor.rotation)
+
+fn _select_image_count(caps: AndroidSurfaceCapabilitiesSummary) -> i64:
+    val base_min = if caps.min_image_count > 0: caps.min_image_count else: 2
+    var count = base_min + 1
+    if caps.max_image_count > 0 and count > caps.max_image_count:
+        count = caps.max_image_count
+    if count < base_min:
+        count = base_min
+    count
+
+fn _select_dimension(cap_dim: i64, desc_dim: i64) -> i64:
+    if cap_dim > 0 and cap_dim != VK_UNDEFINED_EXTENT:
+        return cap_dim
+    if desc_dim > 0:
+        return desc_dim
+    1
+
+fn _select_usage(supported_usage_bits: i64) -> i64:
+    val desired = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    if supported_usage_bits <= 0:
+        return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    val masked = desired & supported_usage_bits
+    if masked != 0:
+        return masked
+    supported_usage_bits
+
+pub fn select_android_swapchain_config(
+    caps: AndroidSurfaceCapabilitiesSummary,
+    preferred_formats: [i64],
+    present_modes: [i64],
+    descriptor: AndroidSurfaceDescriptor
+) -> AndroidSwapchainConfig:
+    """Select an Android-compliant swapchain configuration from surface capabilities and preferences."""
+    AndroidSwapchainConfig(
+        min_image_count: _select_image_count(caps),
+        image_format: select_android_surface_format(preferred_formats),
+        image_color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+        width: _select_dimension(caps.current_width, descriptor.width),
+        height: _select_dimension(caps.current_height, descriptor.height),
+        image_array_layers: 1,
+        image_usage: _select_usage(caps.supported_usage_bits),
+        image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        pre_transform: select_android_pre_transform(caps, descriptor),
+        composite_alpha: select_android_composite_alpha(caps.supported_composite_alpha_bits),
+        present_mode: select_android_present_mode(present_modes),
+        clipped: true
+    )
+
+pub fn vk_swapchain_create_info_from_config_bytes(
+    surface: i64,
+    config: AndroidSwapchainConfig,
+    old_swapchain: i64
+) -> [u8]:
+    """Encode an AndroidSwapchainConfig into a 104-byte VkSwapchainCreateInfoKHR C ABI buffer."""
+    vk_swapchain_create_info_bytes(
+        surface,
+        config.min_image_count,
+        config.image_format,
+        config.image_color_space,
+        config.width,
+        config.height,
+        config.image_array_layers,
+        config.image_usage,
+        config.image_sharing_mode,
+        0,
+        0,
+        config.pre_transform,
+        config.composite_alpha,
+        config.present_mode,
+        config.clipped,
+        old_swapchain,
+        0
+    )
+
+pub fn classify_vulkan_swapchain_result(vk_result: i64, image_index: i64) -> AndroidSwapchainAcquireResult:
+    """Classify a VkResult from vkAcquireNextImageKHR or vkQueuePresentKHR into swapchain lifecycle action."""
+    if vk_result == VK_SUCCESS:
+        return AndroidSwapchainAcquireResult.OkIndex(index: image_index)
+    if vk_result == VK_SUBOPTIMAL_KHR:
+        return AndroidSwapchainAcquireResult.Suboptimal(index: image_index)
+    if vk_result == VK_ERROR_OUT_OF_DATE_KHR or vk_result == VK_ERROR_OUT_OF_DATE_KHR_U32:
+        return AndroidSwapchainAcquireResult.NeedRecreate
+    if vk_result == VK_ERROR_SURFACE_LOST_KHR or vk_result == VK_ERROR_SURFACE_LOST_KHR_U32:
+        return AndroidSwapchainAcquireResult.SurfaceLost
+    AndroidSwapchainAcquireResult.Error(message: "VkResult={vk_result}")
+
+# ============================================================================
+# Injectable WSI Ops & Swapchain Lifecycle Session
+# ============================================================================
+
+pub struct AndroidVulkanWsiOps:
+    create_surface_fn: fn(AndroidSurfaceDescriptor) -> Result<i64, text>
+    query_caps_fn: fn(i64) -> Result<AndroidSurfaceCapabilitiesSummary, text>
+    query_formats_fn: fn(i64) -> Result<[i64], text>
+    query_present_modes_fn: fn(i64) -> Result<[i64], text>
+    create_swapchain_fn: fn(i64, AndroidSwapchainConfig, i64) -> Result<i64, text>
+    acquire_next_image_fn: fn(i64, i64) -> AndroidSwapchainAcquireResult
+    present_fn: fn(i64, i64) -> AndroidSwapchainAcquireResult
+    destroy_swapchain_fn: fn(i64) -> Result<(), text>
+    destroy_surface_fn: fn(i64) -> Result<(), text>
+
+fn _sim_create_surface(desc: AndroidSurfaceDescriptor) -> Result<i64, text>:
+    if not desc.valid:
+        return Err("invalid AndroidSurfaceDescriptor")
+    Ok(desc.native_window_handle + 1000)
+
+fn _sim_query_caps(surface: i64) -> Result<AndroidSurfaceCapabilitiesSummary, text>:
+    if surface <= 0:
+        return Err("null Vulkan surface")
+    Ok(AndroidSurfaceCapabilitiesSummary(
+        min_image_count: 2,
+        max_image_count: 4,
+        current_width: 0,
+        current_height: 0,
+        current_transform_bits: VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+        supported_composite_alpha_bits: VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        supported_usage_bits: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    ))
+
+fn _sim_query_formats(surface: i64) -> Result<[i64], text>:
+    if surface <= 0:
+        return Err("null Vulkan surface")
+    Ok([VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM])
+
+fn _sim_query_present_modes(surface: i64) -> Result<[i64], text>:
+    if surface <= 0:
+        return Err("null Vulkan surface")
+    Ok([VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR])
+
+fn _sim_create_swapchain(surface: i64, config: AndroidSwapchainConfig, old_swapchain: i64) -> Result<i64, text>:
+    if surface <= 0:
+        return Err("null Vulkan surface")
+    if config.width <= 0 or config.height <= 0:
+        return Err("invalid swapchain extent")
+    if old_swapchain <= 0:
+        return Ok(7000)
+    Ok(old_swapchain + 1)
+
+fn _sim_acquire_next_image(swapchain: i64, generation: i64) -> AndroidSwapchainAcquireResult:
+    if swapchain <= 0:
+        return AndroidSwapchainAcquireResult.Error(message: "null swapchain")
+    AndroidSwapchainAcquireResult.OkIndex(index: generation % 3)
+
+fn _sim_present(swapchain: i64, image_index: i64) -> AndroidSwapchainAcquireResult:
+    if swapchain <= 0 or image_index < 0:
+        return AndroidSwapchainAcquireResult.Error(message: "invalid present args")
+    AndroidSwapchainAcquireResult.OkIndex(index: image_index)
+
+fn _sim_destroy_swapchain(swapchain: i64) -> Result<(), text>:
+    Ok(())
+
+fn _sim_destroy_surface(surface: i64) -> Result<(), text>:
+    Ok(())
+
+pub fn simulated_android_vulkan_wsi_ops() -> AndroidVulkanWsiOps:
+    """Return deterministic simulated WSI ops for Linux host testing without Vulkan hardware."""
+    AndroidVulkanWsiOps(
+        create_surface_fn: _sim_create_surface,
+        query_caps_fn: _sim_query_caps,
+        query_formats_fn: _sim_query_formats,
+        query_present_modes_fn: _sim_query_present_modes,
+        create_swapchain_fn: _sim_create_swapchain,
+        acquire_next_image_fn: _sim_acquire_next_image,
+        present_fn: _sim_present,
+        destroy_swapchain_fn: _sim_destroy_swapchain,
+        destroy_surface_fn: _sim_destroy_surface
+    )
+
+pub class AndroidVulkanWsiSession:
+    descriptor: AndroidSurfaceDescriptor
+    ops: AndroidVulkanWsiOps
+    surface_handle: i64
+    swapchain_handle: i64
+    config: AndroidSwapchainConfig
+    generation: i64
+    recreate_count: i64
+    suspended: bool
+    last_image_index: i64
+    present_count: i64
+
+impl AndroidVulkanWsiSession:
+    pub static fn create(descriptor: AndroidSurfaceDescriptor, ops: AndroidVulkanWsiOps) -> Result<AndroidVulkanWsiSession, text>:
+        """Create a Vulkan WSI surface and initial swapchain using the provided ops."""
+        if not descriptor.valid:
+            return Err("invalid AndroidSurfaceDescriptor")
+        val surface_res = ops.create_surface_fn(descriptor)
+        val surface_handle = match surface_res:
+            case Ok(h): h
+            case Err(e): return Err(e)
+        if surface_handle <= 0:
+            return Err("create_surface_fn returned null handle")
+
+        val caps = match ops.query_caps_fn(surface_handle):
+            case Ok(c): c
+            case Err(e):
+                _ = ops.destroy_surface_fn(surface_handle)
+                return Err(e)
+        val formats = match ops.query_formats_fn(surface_handle):
+            case Ok(f): f
+            case Err(e):
+                _ = ops.destroy_surface_fn(surface_handle)
+                return Err(e)
+        val present_modes = match ops.query_present_modes_fn(surface_handle):
+            case Ok(p): p
+            case Err(e):
+                _ = ops.destroy_surface_fn(surface_handle)
+                return Err(e)
+
+        val config = select_android_swapchain_config(caps, formats, present_modes, descriptor)
+        val swapchain_handle = match ops.create_swapchain_fn(surface_handle, config, 0):
+            case Ok(sc): sc
+            case Err(e):
+                _ = ops.destroy_surface_fn(surface_handle)
+                return Err(e)
+        if swapchain_handle <= 0:
+            _ = ops.destroy_surface_fn(surface_handle)
+            return Err("create_swapchain_fn returned null handle")
+
+        Ok(AndroidVulkanWsiSession(
+            descriptor: descriptor,
+            ops: ops,
+            surface_handle: surface_handle,
+            swapchain_handle: swapchain_handle,
+            config: config,
+            generation: 1,
+            recreate_count: 0,
+            suspended: false,
+            last_image_index: -1,
+            present_count: 0
+        ))
+
+    pub me acquire_next_image() -> AndroidSwapchainAcquireResult:
+        """Acquire the next swapchain image index, or report NeedRecreate/SurfaceLost/Error."""
+        if self.suspended or self.swapchain_handle <= 0 or self.surface_handle <= 0:
+            return AndroidSwapchainAcquireResult.Error(message: "swapchain suspended or uninitialized")
+        val res = self.ops.acquire_next_image_fn(self.swapchain_handle, self.generation)
+        match res:
+            case AndroidSwapchainAcquireResult.OkIndex(idx):
+                self.last_image_index = idx
+                res
+            case AndroidSwapchainAcquireResult.Suboptimal(idx):
+                self.last_image_index = idx
+                res
+            case _:
+                res
+
+    pub me present(image_index: i64) -> AndroidSwapchainAcquireResult:
+        """Present a previously acquired swapchain image."""
+        if self.suspended or self.swapchain_handle <= 0 or self.surface_handle <= 0:
+            return AndroidSwapchainAcquireResult.Error(message: "swapchain suspended or uninitialized")
+        val res = self.ops.present_fn(self.swapchain_handle, image_index)
+        match res:
+            case AndroidSwapchainAcquireResult.OkIndex(_):
+                self.present_count = self.present_count + 1
+                res
+            case AndroidSwapchainAcquireResult.Suboptimal(_):
+                self.present_count = self.present_count + 1
+                res
+            case _:
+                res
+
+    pub me recreate(new_descriptor: AndroidSurfaceDescriptor) -> Result<AndroidSwapchainConfig, text>:
+        """Recreate the swapchain (passing oldSwapchain) for a new size, rotation, or OUT_OF_DATE event."""
+        if not new_descriptor.valid:
+            return Err("cannot recreate swapchain with invalid AndroidSurfaceDescriptor")
+        if self.surface_handle <= 0:
+            val recreated_surface = match self.ops.create_surface_fn(new_descriptor):
+                case Ok(h): h
+                case Err(e): return Err(e)
+            if recreated_surface <= 0:
+                return Err("create_surface_fn returned null handle during recreate")
+            self.surface_handle = recreated_surface
+
+        val caps = match self.ops.query_caps_fn(self.surface_handle):
+            case Ok(c): c
+            case Err(e): return Err(e)
+        val formats = match self.ops.query_formats_fn(self.surface_handle):
+            case Ok(f): f
+            case Err(e): return Err(e)
+        val present_modes = match self.ops.query_present_modes_fn(self.surface_handle):
+            case Ok(p): p
+            case Err(e): return Err(e)
+
+        val new_config = select_android_swapchain_config(caps, formats, present_modes, new_descriptor)
+        val old_swapchain = self.swapchain_handle
+        val new_swapchain = match self.ops.create_swapchain_fn(self.surface_handle, new_config, old_swapchain):
+            case Ok(sc): sc
+            case Err(e): return Err(e)
+        if new_swapchain <= 0:
+            return Err("create_swapchain_fn returned null handle during recreate")
+
+        if old_swapchain > 0 and old_swapchain != new_swapchain:
+            _ = self.ops.destroy_swapchain_fn(old_swapchain)
+
+        self.descriptor = new_descriptor
+        self.swapchain_handle = new_swapchain
+        self.config = new_config
+        self.generation = self.generation + 1
+        self.recreate_count = self.recreate_count + 1
+        self.suspended = false
+        Ok(new_config)
+
+    pub me suspend() -> Result<(), text>:
+        """Destroy the active swapchain on pause/surface-loss while preserving session metadata."""
+        if self.swapchain_handle > 0:
+            val res = self.ops.destroy_swapchain_fn(self.swapchain_handle)
+            self.swapchain_handle = 0
+            self.suspended = true
+            return res
+        self.suspended = true
+        Ok(())
+
+    pub me destroy() -> Result<(), text>:
+        """Destroy swapchain and surface handles and mark the session suspended."""
+        var first_err: text = ""
+        if self.swapchain_handle > 0:
+            match self.ops.destroy_swapchain_fn(self.swapchain_handle):
+                case Ok(_): pass_do_nothing
+                case Err(e): first_err = e
+            self.swapchain_handle = 0
+        if self.surface_handle > 0:
+            match self.ops.destroy_surface_fn(self.surface_handle):
+                case Ok(_): pass_do_nothing
+                case Err(e):
+                    if first_err == "":
+                        first_err = e
+            self.surface_handle = 0
+        self.suspended = true
+        if first_err != "":
+            return Err(first_err)
+        Ok(())

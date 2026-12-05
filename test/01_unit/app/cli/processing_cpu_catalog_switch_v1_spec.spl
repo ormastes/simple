@@ -1,0 +1,258 @@
+use test.helpers.processing_cpu_catalog_fixture.{unsigned_processing_catalog_fixture}
+use app.cli.environment_processing_ready_deployer_v1.{AppProcessingReadyDeployerV1}
+use std.spec.*
+use app.cli.environment_processing_deployment_v1.{app_issue_static_processing_cpu_files_v1}
+use app.io.mod.{file_atomic_write, file_write_bytes, file_delete, getpid}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.nogc_sync_mut.io.kernel_image_digest_v1.{kernel_image_digest_v1}
+use app.cli.environment_processing_activation_v1.{app_switch_admitted_processing_environment_v1, app_issue_static_processing_cpu_generation_v1}
+use compiler.driver.environment_composite_publication_owner_v1.*
+use compiler.common.structural_contracts.environment_variant_policy_v1.*
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.*
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.composition.environment_variants.dependency_resolver_v1.{environment_dependency_resolve_v1}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BindingRuntimeV1}
+use std.nogc_sync_mut.composition.provider_generation.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32, processing_ir_outputs_equal}
+use std.gc_async_mut.processing.activation_owner_v1.{ProcessingActivationOwnerV1}
+use test.helpers.processing_root_publication_fixture.{publication, evidence, d}
+
+# This test signer is the deployer authority for the fixture only.
+struct CpuFixtureEvidence:
+    content: text
+    signature: [u8]
+    key: SffiAdmissionTrustRootV1
+
+fn fixture_evidence(publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        artifact: text, signed_target: text, alter_descriptor: bool, corrupt_signature: bool) -> CpuFixtureEvidence:
+    val publication = environment_processing_cpu_publication_project_v1(publications, token).unwrap()
+    val descriptor = if alter_descriptor: d(999u64) else: publication.root_descriptor_digest
+    val abi = "1300000000000000000000000000000000000000000000000000000000000000"
+    val report = environment_processing_cpu_build_report_v1(descriptor, signed_target, artifact, abi)
+    val fixture_input = sha256_text("test-only processing deployment build inputs")
+    val content = "schema\tsimple.sffi-evidence.v2\nprovider_id\tsimple.processing.cpu-reference.v1\ntarget\t" + signed_target +
+        "\nsigner_key_id\tcpu-fixture\nartifact_sha256\t" + artifact + "\ncanonical_source_tree_sha256\t" + fixture_input +
+        "\nexact_build_input_sha256\t" + fixture_input + "\ncompiler_artifact_sha256\t" + fixture_input +
+        "\nabi_registry_sha256\t" + abi + "\nverification_report_sha256\t" + report +
+        "\nsymbol_count\t1\nsymbol\trt_file_hash_sha256\t" + fixture_input + "\n"
+    val seed = text_to_bytes("static-cpu-fixture-signer-seed01")
+    val keys = pure_ed25519_keypair_from_seed(seed)
+    val message = if corrupt_signature: content + "tampered" else: content
+    val signature = pure_ed25519_sign(seed, keys.1, text_to_bytes(message))
+    val key = SffiAdmissionTrustRootV1(key_id: "cpu-fixture", public_key: keys.1)
+    CpuFixtureEvidence(content: content, signature: signature, key: key)
+
+fn sign_build(publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        artifact: text, signed_target: text, expected_target: text, alter_descriptor: bool, corrupt_signature: bool) -> Result<bool, text>:
+    val signed = fixture_evidence(publications, token, artifact, signed_target, alter_descriptor, corrupt_signature)
+    environment_processing_cpu_publication_verify_build_v1(publications, token, expected_target, signed.content, signed.signature, [signed.key])
+
+fn catalog_token(publications: EnvironmentCompositePublicationOwnerV1, revision: u64, generation: u64,
+        required: text, cpu: bool, gpu_api: u32, artifact_sha: text = "0300000000000000000000000000000000000000000000000000000000000000", signed: bool = true) -> Result<EnvironmentCompositePublicationOwnerTokenV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    val token = unsigned_processing_catalog_fixture(publications, revision, generation, required, cpu, gpu_api, artifact_sha)?
+    if signed:
+        if sign_build(publications, token, artifact_sha, "aarch64-linux-gnu", "aarch64-linux-gnu", false, false).is_err():
+            return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    Ok(token)
+
+fn activate(manager: ProviderGenerationManagerV1, handle: u64, hash: text) -> u64:
+    provider_generation_activate_v1(manager, ProviderActivationCandidateV1(provider_handle: handle,
+        provider_identity_digest: 1u64, implementation_digest: 2u64, abi_digest: 19u64, expected_artifact_digest: hash,
+        artifact_digest: hash, query_symbol_address: 4096, admitted: true, process_callable: true)).generation
+
+describe "CPU processing catalog cutover":
+    it "requires an explicit CPU policy and a static reference variant without a device requirement":
+        val publications = EnvironmentCompositePublicationOwnerV1.create()
+        expect(catalog_token(publications, 1u64, 1u64, "", true, 0u32).is_err()).to_equal(true)
+        expect(catalog_token(publications, 1u64, 1u64, "cuda-strict", true, 0u32).is_err()).to_equal(true)
+        expect(catalog_token(publications, 1u64, 1u64, "cpu-reference", false, 0u32).is_err()).to_equal(true)
+        expect(catalog_token(publications, 1u64, 1u64, "cpu-reference", true, 1u32).is_err()).to_equal(true)
+
+    it "withholds issuance until a trusted build binds the exact descriptor, executable and deployment target":
+        val publications = EnvironmentCompositePublicationOwnerV1.create()
+        val image = kernel_image_digest_v1().unwrap().sha256
+        val token = catalog_token(publications, 1u64, 1u64, "cpu-reference", true, 0u32, image, false).unwrap()
+        val target = "aarch64-linux-gnu"
+        expect(environment_processing_cpu_signed_publication_project_v1(publications, token).is_err()).to_equal(true)
+        expect(sign_build(publications, token, image, target, target, false, true).is_err()).to_equal(true)
+        expect(sign_build(publications, token, image, target, "x86_64-linux-gnu", false, false).is_err()).to_equal(true)
+        expect(sign_build(publications, token, image, target, target, true, false).is_err()).to_equal(true)
+        expect(sign_build(publications, token, sha256_text("a different image"), target, target, false, false).is_err()).to_equal(true)
+        expect(environment_processing_cpu_signed_publication_project_v1(publications, token).is_err()).to_equal(true)
+        expect(sign_build(publications, token, image, target, target, false, false).unwrap()).to_equal(true)
+        expect(environment_processing_cpu_signed_publication_project_v1(publications, token).is_ok()).to_equal(true)
+
+    it "checks the pinned artifact and preserves the accepted ticket across two admitted publications":
+        val publications = EnvironmentCompositePublicationOwnerV1.create()
+        val runtime = BindingRuntimeV1.create()
+        val manager = ProviderGenerationManagerV1.create()
+        val owner = ProcessingActivationOwnerV1.create(SosixCapabilityRef(slot: 11u32, generation: 1u32), 3u32, runtime, manager)
+        val deployer = AppProcessingReadyDeployerV1.start(owner, publications).unwrap()
+        val hash = kernel_image_digest_v1().unwrap().sha256
+        val first = catalog_token(publications, 1u64, 1u64, "cpu-reference", true, 0u32, hash, false).unwrap()
+        expect(deployer.prepare_signed_cuda_tile(first, 41u64).unwrap_err()).to_equal("processing-live-policy-unadmitted")
+        val target = "aarch64-linux-gnu"
+        val packet = fixture_evidence(publications, first, hash, target, false, false)
+        val evidence_path = "/tmp/processing-static-file-fixture-{getpid()}.evidence"
+        val signature_path = "/tmp/processing-static-file-fixture-{getpid()}.signature"
+        expect(file_atomic_write(evidence_path, packet.content)).to_equal(true)
+        expect(file_write_bytes(signature_path, [0u8])).to_equal(true)
+        expect(app_issue_static_processing_cpu_files_v1(manager, publications, first, 41u64, target, [packet.key],
+            evidence_path, signature_path).unwrap_err()).to_equal("processing-static-deployment-signature-size")
+        expect(file_write_bytes(signature_path, packet.signature)).to_equal(true)
+        expect(file_write_bytes(evidence_path, [255u8])).to_equal(true)
+        expect(app_issue_static_processing_cpu_files_v1(manager, publications, first, 41u64, target, [packet.key],
+            evidence_path, signature_path).unwrap_err()).to_equal("processing-static-deployment-evidence-encoding")
+        expect(file_atomic_write(evidence_path, packet.content)).to_equal(true)
+        expect(app_issue_static_processing_cpu_files_v1(manager, publications, first, 41u64, target, [],
+            evidence_path, signature_path).is_err()).to_equal(true)
+        expect(deployer.prepare(first, 41u64, target, [packet.key], evidence_path, signature_path).unwrap()).to_equal(true)
+        expect(deployer.prepare(first, 41u64, target, [packet.key], evidence_path, signature_path).is_err()).to_equal(true)
+        val entered = unsafe(capabilities: [ffi]):
+            deployer.activate()
+        val ready = entered.unwrap()
+        val plan = ready.prepare(ProcessingCpuOperation.Legacy(processing_ir_fill_u32(2, 7u32))).unwrap()
+        val old = ready.submit(plan).unwrap()
+        val wrong = catalog_token(publications, 2u64, activate(manager, 43u64, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "cpu-reference", true, 0u32, hash).unwrap()
+        val rejected = unsafe(capabilities: [ffi]):
+            app_switch_admitted_processing_environment_v1(owner, publications, wrong, [43u64])
+        expect(rejected.unwrap_err()).to_equal("processing-live-provider-artifact-mismatch")
+        expect(runtime.active_publication_generation).to_equal(1u64)
+        expect(runtime.staged.is_some()).to_equal(false)
+        val other_image = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val other = catalog_token(publications, 3u64, activate(manager, 44u64, other_image), "cpu-reference", true, 0u32, other_image).unwrap()
+        expect(app_issue_static_processing_cpu_generation_v1(manager, publications, other, 45u64).unwrap_err()).to_equal("processing-live-static-image-mismatch")
+        val substituted = unsafe(capabilities: [ffi]):
+            app_switch_admitted_processing_environment_v1(owner, publications, other, [44u64])
+        expect(substituted.unwrap_err()).to_equal("processing-live-static-image-mismatch")
+        expect(runtime.active_publication_generation).to_equal(1u64)
+        expect(runtime.staged.is_some()).to_equal(false)
+        val next = catalog_token(publications, 4u64, 4u64, "cpu-reference", true, 0u32, hash, false).unwrap()
+        expect(deployer.prepare(next, 42u64, target, [packet.key], evidence_path, signature_path).unwrap()).to_equal(true)
+        val switched = unsafe(capabilities: [ffi]):
+            deployer.activate()
+        expect(switched.is_ok()).to_equal(true)
+        expect(runtime.active_publication_generation).to_equal(4u64)
+        expect(deployer.drain_departing()).to_equal(false)
+        val waiting = catalog_token(publications, 5u64, 5u64, "cpu-reference", true, 0u32, hash, false).unwrap()
+        expect(deployer.prepare(waiting, 45u64, target, [packet.key], evidence_path, signature_path).unwrap()).to_equal(true)
+        val busy = unsafe(capabilities: [ffi]):
+            deployer.activate()
+        expect(busy.unwrap_err()).to_equal("processing-deployer-drain-pending")
+        expect(runtime.active_publication_generation).to_equal(4u64)
+        file_delete(evidence_path)
+        file_delete(signature_path)
+        match ready.observe(old).unwrap():
+            case ProcessingObservation.Terminal(_): ()
+            case _: assert(false)
+        match ready.take_result(old).unwrap().output:
+            case ProcessingCpuOutput.Legacy(output): expect(processing_ir_outputs_equal(output, [7u32, 7u32])).to_equal(true)
+            case _: assert(false)
+        expect(deployer.drain_departing()).to_equal(true)
+        val resumed = unsafe(capabilities: [ffi]):
+            deployer.activate()
+        expect(resumed.is_ok()).to_equal(true)
+        expect(runtime.active_publication_generation).to_equal(5u64)
+        expect(deployer.shutdown()).to_equal(true)
+        expect(ready.prepare(ProcessingCpuOperation.Legacy(processing_ir_fill_u32(1, 0u32))).is_err()).to_equal(true)
+
+describe "Strict Vulkan processing catalog verification":
+    it "requires the registered Vulkan semantics and selected device envelope":
+        val old = publication(ENV_FACET_PROCESSING_V1, environment_processing_root_contract_identity_v1(), 1u64, 1u64)
+        var root = old.root_descriptor
+        root.semantic_identity = environment_processing_vulkan_strict_semantic_identity_v1()
+        root.placement = ENV_PLACEMENT_STATIC_V1
+        root.required_device_api = ENV_GPU_API_VULKAN_V1
+        root.minimum_device_api_version = 0x00402000u32
+        root.minimum_device_buffer_bytes = 134217728u64
+        root.minimum_workgroup_invocations = 128u32
+        root.minimum_queue_family_count = 1u32
+        val features = root.required_cpu_features
+        val ceiling = EnvironmentVariantCatalogPolicyAuthorityV1(
+            parser_provider_identity: d(0u64), scalar_variant_identity: d(0u64), simd_variant_identity: d(0u64),
+            execution_architecture: features.architecture, native_feature_ceiling: features,
+            x86_v1_feature_ceiling: features, x86_v2_feature_ceiling: features, x86_v3_feature_ceiling: features,
+            x86_v4_feature_ceiling: features, max_startup_budget_us: 10u64, max_placement: ENV_PLACEMENT_STATIC_V1)
+        val empty = environment_variant_policy_layer_empty_v1()
+        var selected = environment_variant_policy_layer_empty_v1()
+        selected.processing_require = "vulkan-strict"
+        val input = EnvironmentVariantPolicyInputsV1(cli: selected, env: empty, project: empty, user: empty,
+            admin: environment_variant_admin_restrictions_empty_v1())
+        val decision = environment_variant_policy_resolve_v1(input).unwrap()
+        expect(decision.processing_require_vulkan_strict).to_equal(true)
+        expect(decision.processing_require_cpu_reference).to_equal(false)
+        val projection = environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root).unwrap()
+        expect(projection.selection_request.requested_provider).to_equal(root.provider_identity)
+        expect(projection.selection_request.preferred_variant).to_equal(root.variant_identity)
+        expect(environment_processing_cpu_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.required_device_features = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+        expect(environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.required_device_features = EnvironmentArenaRangeV1(offset: 0u32, count: 0u32)
+        root.required_memory_domain_bits = 1u64
+        expect(environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.required_memory_domain_bits = 0u64
+        root.minimum_device_buffer_bytes = 134217727u64
+        expect(environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.minimum_device_buffer_bytes = 134217728u64
+        root.semantic_identity = environment_processing_cpu_semantic_identity_v1()
+        expect(environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+
+    it "requires a signed CUDA Tile service with a declared image dependency":
+        val old = publication(ENV_FACET_PROCESSING_V1, environment_processing_root_contract_identity_v1(), 1u64, 1u64)
+        var root = old.root_descriptor
+        root.semantic_identity = environment_processing_cuda_signed_tile_semantic_identity_v1()
+        root.placement = ENV_PLACEMENT_STATIC_V1
+        root.required_device_api = ENV_GPU_API_CUDA_V1
+        root.dependencies = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+        val features = root.required_cpu_features
+        val ceiling = EnvironmentVariantCatalogPolicyAuthorityV1(
+            parser_provider_identity: d(0u64), scalar_variant_identity: d(0u64), simd_variant_identity: d(0u64),
+            execution_architecture: features.architecture, native_feature_ceiling: features,
+            x86_v1_feature_ceiling: features, x86_v2_feature_ceiling: features, x86_v3_feature_ceiling: features,
+            x86_v4_feature_ceiling: features, max_startup_budget_us: 10u64, max_placement: ENV_PLACEMENT_STATIC_V1)
+        val empty = environment_variant_policy_layer_empty_v1()
+        var selected = environment_variant_policy_layer_empty_v1()
+        selected.processing_require = "cuda-signed-tile"
+        val input = EnvironmentVariantPolicyInputsV1(cli: selected, env: empty, project: empty, user: empty,
+            admin: environment_variant_admin_restrictions_empty_v1())
+        var decision = environment_variant_policy_resolve_v1(input).unwrap()
+        expect(decision.processing_require_cuda_signed_tile).to_equal(true)
+        expect(decision.processing_require_vulkan_strict).to_equal(false)
+        expect(decision.processing_require_cpu_reference).to_equal(false)
+        val projection = environment_processing_cuda_signed_tile_catalog_project_v1(decision, ceiling, root).unwrap()
+        expect(projection.selection_request.requested_provider).to_equal(root.provider_identity)
+        expect(projection.selection_request.preferred_variant).to_equal(root.variant_identity)
+        root.required_device_api = ENV_GPU_API_VULKAN_V1
+        expect(environment_processing_cuda_signed_tile_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.required_device_api = ENV_GPU_API_CUDA_V1
+        root.dependencies = EnvironmentArenaRangeV1(offset: 0u32, count: 0u32)
+        expect(environment_processing_cuda_signed_tile_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+        root.dependencies = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+        decision.processing_require_vulkan_strict = true
+        expect(environment_processing_cuda_signed_tile_catalog_project_v1(decision, ceiling, root).is_err()).to_equal(true)
+
+    it "rejects an owner-issued CPU token as Vulkan strict authority":
+        val publications = EnvironmentCompositePublicationOwnerV1.create()
+        val token = unsigned_processing_catalog_fixture(
+            publications, 1u64, 1u64, "cpu-reference", true, 0u32,
+            "0300000000000000000000000000000000000000000000000000000000000000").unwrap()
+        expect(environment_composite_publication_owner_project_v1(publications, token).is_ok()).to_equal(true)
+        expect(environment_processing_vulkan_strict_publication_project_v1(publications, token).is_err()).to_equal(true)
+
+
+    it "does not attach strict Vulkan build authority to a valid signed CPU publication":
+        val publications = EnvironmentCompositePublicationOwnerV1.create()
+        val image = "0300000000000000000000000000000000000000000000000000000000000000"
+        val token = catalog_token(publications, 1u64, 1u64, "cpu-reference", true, 0u32, image).unwrap()
+        val signed = fixture_evidence(publications, token, image, "aarch64-linux-gnu", false, false)
+        expect(environment_processing_vulkan_strict_publication_verify_build_v1(
+            publications, token, "aarch64-linux-gnu", signed.content, signed.signature, [signed.key]).unwrap_err())
+            .to_equal("processing-vulkan-build-catalog-unadmitted")
+        expect(environment_processing_vulkan_strict_signed_publication_project_v1(publications, token).is_err()).to_equal(true)
+        expect(environment_processing_cpu_signed_publication_project_v1(publications, token).is_ok()).to_equal(true)

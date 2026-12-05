@@ -1,0 +1,217 @@
+"""Unit tests for ExecIR expanded opcodes, selective zero-skip, and fault_detection safepoints."""
+
+# @req: REQ-COMPILER-INTERP-001
+# @cover src/compiler/95.interp/execir.spl
+# @cover src/compiler/95.interp/mir_interpreter.spl
+
+use std.spec.*
+use compiler.interp.execir.{
+    execir_encode, execir_run_result, execir_encode_call, execir_run_module,
+    execir_run_module_arena, execir_run_module_arena_with_args,
+    execir_depth_cap, ExecIrArenaCtx
+}
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_support.{SwitchCase}
+use compiler.mir.mir_types.*
+use compiler.hir.hir_types.{SymbolId}
+use std.nogc_sync_mut.fault_detection.{
+    set_max_recursion_depth, get_max_recursion_depth,
+    set_stack_overflow_detection_enabled, set_fault_execution_limit,
+    reset_timeout, set_timeout_exceeded, reset_recursion_depth
+}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn eo_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: None, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn eo_lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn eo_inst(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: None)
+
+fn eo_blk(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: None, instructions: insts, terminator: term)
+
+fn eo_fn(name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(-1), name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals, blocks: blocks, entry_block: BlockId.new(0),
+        span: None, generic_params: [], is_generic_template: false,
+        specialization_of: None, type_bindings: {}, layout_phase: None,
+        is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+    )
+
+fn eo_str(s: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(s), MirType.i64()))
+
+fn eo_leaf_add_fn() -> MirFunction:
+    val locals = [eo_local(0, LocalKind.Arg(0)), eo_local(1, LocalKind.Temp)]
+    val b0 = eo_blk(0, [
+        eo_inst(MirInstKind.BinOp(eo_lid(1), MirBinOp.Add, mir_operand_copy(eo_lid(0)), mir_operand_const_int(5)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(eo_lid(1)))))
+    eo_fn("leaf_add", locals, [b0])
+
+fn eo_uninit_then_read_fn() -> MirFunction:
+    # r1 is not initialized in entry_block; must still read 0 across repeated runs
+    val locals = [eo_local(0, LocalKind.Var), eo_local(1, LocalKind.Var)]
+    val b0 = eo_blk(0, [
+        eo_inst(MirInstKind.Const(eo_lid(0), MirConstValue.Int(1), MirType.i64()))
+    ], MirTerminator.If(mir_operand_copy(eo_lid(0)), BlockId.new(1), BlockId.new(2)))
+    val b1 = eo_blk(1, [], MirTerminator.Ret(Some(mir_operand_copy(eo_lid(1)))))
+    val b2 = eo_blk(2, [
+        eo_inst(MirInstKind.Const(eo_lid(1), MirConstValue.Int(99), MirType.i64()))
+    ], MirTerminator.Ret(Some(mir_operand_copy(eo_lid(1)))))
+    eo_fn("uninit_read", locals, [b0, b1, b2])
+
+fn eo_switch_intrinsic_fn(x: i64) -> MirFunction:
+    val locals = [eo_local(0, LocalKind.Var), eo_local(1, LocalKind.Temp), eo_local(2, LocalKind.Temp)]
+    val b0 = eo_blk(0, [
+        eo_inst(MirInstKind.Nop),
+        eo_inst(MirInstKind.DebugValue(eo_lid(0), "x")),
+        eo_inst(MirInstKind.Intrinsic(Some(eo_lid(0)), "abs", [mir_operand_const_int(x)])),
+        eo_inst(MirInstKind.Intrinsic(Some(eo_lid(1)), "min", [mir_operand_copy(eo_lid(0)), mir_operand_const_int(4)])),
+        eo_inst(MirInstKind.Intrinsic(Some(eo_lid(2)), "max", [mir_operand_copy(eo_lid(1)), mir_operand_const_int(1)])),
+        eo_inst(MirInstKind.ResultMatchSemantic(eo_lid(0), eo_lid(0), BlockId.new(0), BlockId.new(0), BlockId.new(0), eo_lid(0), eo_lid(0))),
+        eo_inst(MirInstKind.Drop(eo_lid(1)))
+    ], MirTerminator.Switch(mir_operand_copy(eo_lid(2)), [
+        SwitchCase(value: 1, target: BlockId.new(1)),
+        SwitchCase(value: 4, target: BlockId.new(2))
+    ], BlockId.new(3)))
+    val b1 = eo_blk(1, [], MirTerminator.Ret(Some(mir_operand_const_int(10))))
+    val b2 = eo_blk(2, [], MirTerminator.Ret(Some(mir_operand_const_int(40))))
+    val b3 = eo_blk(3, [], MirTerminator.Ret(Some(mir_operand_const_int(25))))
+    eo_fn("sw_intrin", locals, [b0, b1, b2, b3])
+
+fn eo_countdown_fn() -> MirFunction:
+    val locals = [
+        eo_local(0, LocalKind.Arg(0)), eo_local(1, LocalKind.Temp),
+        eo_local(2, LocalKind.Temp), eo_local(3, LocalKind.Temp)
+    ]
+    val b0 = eo_blk(0, [
+        eo_inst(MirInstKind.BinOp(eo_lid(1), MirBinOp.Le, mir_operand_copy(eo_lid(0)), mir_operand_const_int(0)))
+    ], MirTerminator.If(mir_operand_copy(eo_lid(1)), BlockId.new(1), BlockId.new(2)))
+    val b1 = eo_blk(1, [], MirTerminator.Ret(Some(mir_operand_const_int(0))))
+    val b2 = eo_blk(2, [
+        eo_inst(MirInstKind.BinOp(eo_lid(2), MirBinOp.Sub, mir_operand_copy(eo_lid(0)), mir_operand_const_int(1))),
+        eo_inst(MirInstKind.Call(Some(eo_lid(3)), eo_str("countdown"), [mir_operand_copy(eo_lid(2))])),
+        eo_inst(MirInstKind.BinOp(eo_lid(3), MirBinOp.Add, mir_operand_copy(eo_lid(3)), mir_operand_const_int(1)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(eo_lid(3)))))
+    eo_fn("countdown", locals, [b0, b1, b2])
+
+fn eo_loop_n_fn(n: i64) -> MirFunction:
+    val locals = [eo_local(0, LocalKind.Var), eo_local(1, LocalKind.Temp)]
+    val b0 = eo_blk(0, [
+        eo_inst(MirInstKind.Const(eo_lid(0), MirConstValue.Int(0), MirType.i64()))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b1 = eo_blk(1, [
+        eo_inst(MirInstKind.BinOp(eo_lid(1), MirBinOp.Lt, mir_operand_copy(eo_lid(0)), mir_operand_const_int(n)))
+    ], MirTerminator.If(mir_operand_copy(eo_lid(1)), BlockId.new(2), BlockId.new(3)))
+    val b2 = eo_blk(2, [
+        eo_inst(MirInstKind.BinOp(eo_lid(0), MirBinOp.Add, mir_operand_copy(eo_lid(0)), mir_operand_const_int(1)))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b3 = eo_blk(3, [], MirTerminator.Ret(Some(mir_operand_copy(eo_lid(0)))))
+    eo_fn("loop_n", locals, [b0, b1, b2, b3])
+
+describe "ExecIR expanded opcodes, selective zeroing, and MirInterpreter safepoints":
+    it "matches MirInterpreter on Switch, abs/min/max intrinsics, and Nop/Drop/DebugValue/ResultMatchSemantic":
+        # @req: REQ-COMPILER-INTERP-001
+        rt_env_set("SIMPLE_EXECIR", "1")
+        var on = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "0")
+        var off = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "1")
+
+        val f_low = eo_switch_intrinsic_fn(0)
+        val f_mid = eo_switch_intrinsic_fn(-3)
+        val f_high = eo_switch_intrinsic_fn(-10)
+        expect(on.execute_function(f_low)[0] ?? -1).to_equal(10)
+        expect(off.execute_function(f_low)[0] ?? -1).to_equal(10)
+        expect(on.execute_function(f_mid)[0] ?? -1).to_equal(25)
+        expect(off.execute_function(f_mid)[0] ?? -1).to_equal(25)
+        expect(on.execute_function(f_high)[0] ?? -1).to_equal(40)
+        expect(off.execute_function(f_high)[0] ?? -1).to_equal(40)
+
+        val p_opt = execir_encode(f_mid)
+        expect(p_opt.is_some()).to_equal(true)
+        expect(execir_run_result(p_opt.unwrap())[0] ?? -1).to_equal(25)
+
+    it "skips zeroing provably initialized frames while still zeroing uninitialized locals across runs":
+        # @req: REQ-COMPILER-INTERP-001
+        val leaf_mod = execir_encode_call(eo_leaf_add_fn(), {}).unwrap()
+        expect(leaf_mod.entry_zero_len).to_equal(0)
+        var ctx = ExecIrArenaCtx.create(leaf_mod)
+        expect(ctx.run_with_args(leaf_mod, [37])[0] ?? -1).to_equal(42)
+        expect(ctx.run_with_args(leaf_mod, [10])[0] ?? -1).to_equal(15)
+
+        val uninit_mod = execir_encode_call(eo_uninit_then_read_fn(), {}).unwrap()
+        expect(uninit_mod.entry_zero_len).to_equal(2)
+        var uctx = ExecIrArenaCtx.create(uninit_mod)
+        uctx.regs[1] = 777
+        expect(uctx.run(uninit_mod)[0] ?? -1).to_equal(0)
+
+    it "honors configured fault_detection recursion cap in both ExecIR and tree-walk MirInterpreter":
+        # @req: REQ-COMPILER-INTERP-001
+        set_stack_overflow_detection_enabled(true)
+        set_max_recursion_depth(4)
+        reset_recursion_depth()
+        expect(execir_depth_cap()).to_equal(4)
+
+        val cd = eo_countdown_fn()
+        val caller_ok = eo_fn("caller_ok", [eo_local(0, LocalKind.Var)], [
+            eo_blk(0, [eo_inst(MirInstKind.Call(Some(eo_lid(0)), eo_str("countdown"), [mir_operand_const_int(3)]))],
+                   MirTerminator.Ret(Some(mir_operand_copy(eo_lid(0)))))
+        ])
+        val caller_deep = eo_fn("caller_deep", [eo_local(0, LocalKind.Var)], [
+            eo_blk(0, [eo_inst(MirInstKind.Call(Some(eo_lid(0)), eo_str("countdown"), [mir_operand_const_int(5)]))],
+                   MirTerminator.Ret(Some(mir_operand_copy(eo_lid(0)))))
+        ])
+        val mod_ok = execir_encode_call(caller_ok, {"countdown": cd}).unwrap()
+        expect(execir_run_module_arena(mod_ok)[0] ?? -1).to_equal(3)
+        val mod_deep = execir_encode_call(caller_deep, {"countdown": cd}).unwrap()
+        val err_res = execir_run_module_arena(mod_deep)
+        expect(err_res[1].is_some()).to_equal(true)
+        expect(err_res[1].unwrap().message()).to_contain("call depth exceeded")
+
+        rt_env_set("SIMPLE_EXECIR", "0")
+        var walk = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "1")
+        walk.set_function_table({"countdown": cd})
+        val walk_ok = walk.execute_function(caller_ok)
+        expect(walk_ok[0] ?? -1).to_equal(3)
+        val walk_deep = walk.execute_function(caller_deep)
+        expect(walk_deep[1].is_some()).to_equal(true)
+        expect(walk_deep[1].unwrap().message()).to_contain("recursion depth exceeded")
+
+        set_max_recursion_depth(1000)
+        reset_recursion_depth()
+        expect(execir_depth_cap()).to_equal(200)
+
+    it "replaces fixed 10000 cap with fault_detection safepoints and polls ExecIR timeout":
+        # @req: REQ-COMPILER-INTERP-001
+        reset_timeout()
+        set_fault_execution_limit(0)
+        rt_env_set("SIMPLE_EXECIR", "0")
+        var walk = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "1")
+        # 5000 iterations => > 10000 basic blocks executed (header+body+goto), must pass unarmed
+        val big_loop = eo_loop_n_fn(5000)
+        expect(walk.execute_function(big_loop)[0] ?? -1).to_equal(5000)
+
+        set_fault_execution_limit(20)
+        val lim_res = walk.execute_function(eo_loop_n_fn(1000))
+        expect(lim_res[1].is_some()).to_equal(true)
+        expect(lim_res[1].unwrap().message()).to_contain("Execution limit")
+        set_fault_execution_limit(0)
+
+        set_timeout_exceeded()
+        val mod_loop = execir_encode_call(eo_loop_n_fn(200), {}).unwrap()
+        val to_res = execir_run_module_arena(mod_loop)
+        reset_timeout()
+        expect(to_res[1].is_some()).to_equal(true)
+        expect(to_res[1].unwrap().message()).to_contain("Execution timeout exceeded")

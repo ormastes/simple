@@ -9,14 +9,15 @@ use std.scv.compile_snapshot_values_v1.*
 use std.scv.build_retention_v1.{build_retention_sdn_v1}
 use std.scv.build_retention_codec_v1.{build_retention_parse_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1, compile_source_inventory_plain_checkout_v1}
-use app.io.mod.{file_exists, file_delete, dir_exists, dir_create}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_sync_mut.io_runtime.{dir_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{env_get}
 use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
 use std.nogc_sync_mut.io.file_ops.{file_modified_time, file_lock, file_unlock}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, dir_remove, getpid}
 use std.nogc_sync_mut.io.process_ops.{process_exists, eprint}
-use std.scv.store.{scv_write_text}
 
 export scv_compile_snapshot_recover_v1, scv_compile_snapshot_gc_v1
 export scv_compile_snapshot_gc_authorized_v1, scv_compile_snapshot_retain_newest_v1
@@ -27,17 +28,36 @@ export scv_compile_snapshot_lease_acquire_v1, scv_compile_snapshot_lease_release
 export scv_compile_snapshot_lease_pin_v1, scv_compile_snapshot_lease_unpin_v1
 export scv_compile_snapshot_pin_warning_v1, scv_compile_snapshot_pin_max_v1
 
+fn _scv_parse_nonneg_i64_v1(raw: text) -> i64:
+    val input = raw.trim().bytes()
+    if input.len() == 0:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < input.len():
+        val b = input[i] as i64
+        if b < 48 or b > 57:
+            return -1
+        val digit = b - 48
+        if acc > (9223372036854775807 - digit) / 10:
+            return -1
+        acc = acc * 10 + digit
+        i = i + 1
+    acc
+
 fn scv_compile_snapshot_recover_v1(cache_root: text) -> i64:
     val snapshots_root = "{cache_root}/snapshots"
     if not dir_exists(snapshots_root):
         return 0
+    val self_pid = getpid()
     var removed = 0
     for name in dir_list_or_empty(snapshots_root):
         if name.starts_with(".tmp."):
             val parts = name.split(".")
-            val owner_pid = if parts.len() >= 4: parts[2].parse_i64() else: nil
-            if owner_pid != nil and owner_pid! > 0 and not process_exists(owner_pid!) and dir_remove("{snapshots_root}/{name}", true):
-                removed = removed + 1
+            if parts.len() >= 4:
+                val owner_pid = _scv_parse_nonneg_i64_v1(parts[2])
+                if owner_pid > 0 and owner_pid != self_pid and not process_exists(owner_pid) and dir_remove("{snapshots_root}/{name}", true):
+                    removed = removed + 1
     removed
 
 fn scv_compile_snapshot_gc_v1(
@@ -205,17 +225,17 @@ fn scv_compile_snapshot_gc_authorized_v1(
 fn scv_compile_snapshot_max_keep_v1() -> i64:
     val raw = env_get("SIMPLE_SCV_SNAPSHOT_MAX")
     if raw != "":
-        val parsed = raw.parse_i64()
-        if parsed != nil and parsed! > 0:
-            return parsed!
+        val parsed = _scv_parse_nonneg_i64_v1(raw)
+        if parsed > 0:
+            return parsed
     4
 
 fn scv_compile_snapshot_min_age_v1() -> i64:
     val raw = env_get("SIMPLE_SCV_SNAPSHOT_MIN_AGE_S")
     if raw != "":
-        val parsed = raw.parse_i64()
-        if parsed != nil and parsed! >= 0:
-            return parsed!
+        val parsed = _scv_parse_nonneg_i64_v1(raw)
+        if parsed >= 0:
+            return parsed
     600
 
 # Per-reader lease: one file per (snapshot, process), written lock-free by its
@@ -230,7 +250,7 @@ fn scv_compile_snapshot_lease_path_v1(cache_root: text, name: text, pid: i64) ->
 fn scv_compile_snapshot_lease_acquire_v1(cache_root: text, name: text):
     if not dir_exists(cache_root + "/receipts"): dir_create(cache_root + "/receipts", true)
     val pid = getpid()
-    val _written = scv_write_text(scv_compile_snapshot_lease_path_v1(cache_root, name, pid), "{pid}")
+    val _written = scv_compile_write_text_v1(scv_compile_snapshot_lease_path_v1(cache_root, name, pid), "{pid}")
     # One lease per process per store: a build compiles from the snapshot it
     # opened last, so moving the lease releases the one it no longer reads.
     val own_suffix = ".lease.{pid}"
@@ -255,9 +275,9 @@ fn scv_compile_snapshot_pin_path_v1(cache_root: text, name: text, pid: i64) -> t
 fn scv_compile_snapshot_pin_max_v1() -> i64:
     val raw = env_get("SIMPLE_SCV_PIN_MAX")
     if raw != "":
-        val parsed = raw.parse_i64()
-        if parsed != nil and parsed! > 0:
-            return parsed!
+        val parsed = _scv_parse_nonneg_i64_v1(raw)
+        if parsed > 0:
+            return parsed
     16
 
 fn scv_compile_snapshot_own_pin_count_v1(cache_root: text) -> i64:
@@ -288,7 +308,7 @@ fn scv_compile_snapshot_lease_pin_v1(cache_root: text, name: text) -> Result<i64
     val before = scv_compile_snapshot_own_pin_count_v1(cache_root)
     if before >= scv_compile_snapshot_pin_max_v1():
         return Err("scv pin: cap SIMPLE_SCV_PIN_MAX={scv_compile_snapshot_pin_max_v1()} reached; unpin first")
-    if not scv_write_text(path, "{pid}"):
+    if not scv_compile_write_text_v1(path, "{pid}"):
         return Err("scv pin: write failed")
     val warning = scv_compile_snapshot_pin_warning_v1(cache_root)
     # Emit once, on the pin that crosses a threshold.
@@ -326,15 +346,15 @@ fn scv_compile_snapshot_has_live_lease_v1(cache_root: text, name: text) -> bool:
 # Records last use (epoch seconds) so retention is LRU, not first-publish.
 fn scv_compile_snapshot_touch_v1(cache_root: text, name: text):
     if not dir_exists(cache_root + "/receipts"): dir_create(cache_root + "/receipts", true)
-    val _written = scv_write_text("{cache_root}/receipts/{name}.used", "{time_now_seconds()}")
+    val _written = scv_compile_write_text_v1("{cache_root}/receipts/{name}.used", "{time_now_seconds()}")
     scv_compile_snapshot_lease_acquire_v1(cache_root, name)
 
 fn scv_compile_snapshot_last_use_v1(cache_root: text, name: text) -> i64:
     val used_path = "{cache_root}/receipts/{name}.used"
     if file_exists(used_path):
-        val parsed = scv_compile_snapshot_read_text_v1(used_path).trim().parse_i64()
-        if parsed != nil and parsed! > 0:
-            return parsed!
+        val parsed = _scv_parse_nonneg_i64_v1(scv_compile_snapshot_read_text_v1(used_path))
+        if parsed > 0:
+            return parsed
     file_modified_time(scv_compile_snapshot_receipt_path_v1(cache_root, cache_root + "/snapshots/" + name, name))
 
 # Evicts least recently used snapshots (last use, then name) until at most

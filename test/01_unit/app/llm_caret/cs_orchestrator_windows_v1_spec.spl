@@ -1,0 +1,105 @@
+# Windows runtime directory and fail-closed remote Caret dispatch unit tests.
+# @req REQ-CARET-WIN-001 REQ-CARET-WIN-002
+use std.spec.*
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.io.env_ops.{host_os, env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.dir_remove_all
+use std.common.config_core.server_context_types_v1.ServerRecordV1
+use std.nogc_sync_mut.daemon_sdk.local_gateway_protocol_v1.LocalGatewayHeaderV1
+use app.orchestrator.server_ssh_types_v1.ServerSshProfileV1
+use app.orchestrator.server_ssh_transport_v1.{server_ssh_argv_v1, server_ssh_start_v1}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_default_runtime_dir_v1,
+    cs_orchestrator_dispatch_v1, cs_orchestrator_remote_close_v1}
+use app.orchestrator.controller_gateway_v1.{ControllerGatewayRequestV1, controller_gateway_request_encode_v1}
+
+describe "Caret Orchestrator Windows path and fail-closed remote dispatch":
+    it "resolves default runtime dir under TEMP/TMP on Windows without /tmp or MSYS paths":
+        val prev_explicit = env_get("SIMPLE_ORCHESTRATOR_RUNTIME_DIR")
+        val prev_tmpdir = env_get("TMPDIR")
+        env_set("SIMPLE_ORCHESTRATOR_RUNTIME_DIR", "")
+        env_set("TMPDIR", "")
+        val resolved = cs_orchestrator_default_runtime_dir_v1("win-unit-session")
+        env_set("SIMPLE_ORCHESTRATOR_RUNTIME_DIR", prev_explicit)
+        env_set("TMPDIR", prev_tmpdir)
+        expect(host_path_is_absolute(resolved)).to_equal(true)
+        expect(resolved).to_end_with("/simple-orchestrator-cs-win-unit-session")
+        if host_os() == "windows":
+            expect(resolved.starts_with("/tmp/")).to_equal(false)
+            expect(resolved.contains("\\")).to_equal(false)
+
+    it "respects explicit SIMPLE_ORCHESTRATOR_RUNTIME_DIR and normalizes Windows separators":
+        val prev_explicit = env_get("SIMPLE_ORCHESTRATOR_RUNTIME_DIR")
+        val target = if host_os() == "windows": "C:\\Users\\Public\\caret-rt-explicit" else: "/tmp/caret-rt-explicit"
+        env_set("SIMPLE_ORCHESTRATOR_RUNTIME_DIR", target)
+        val resolved = cs_orchestrator_default_runtime_dir_v1("ignored")
+        env_set("SIMPLE_ORCHESTRATOR_RUNTIME_DIR", prev_explicit)
+        if host_os() == "windows":
+            expect(resolved).to_equal("C:/Users/Public/caret-rt-explicit")
+        else:
+            expect(resolved).to_end_with("caret-rt-explicit")
+
+    it "refuses Caret remote dispatch before SSH process launch on missing profile or local transport":
+        val base = env_get("TEMP")
+        val root = secure_temp_dir(if base != "": base else: "/tmp", "cs-orch-win-test-").unwrap()
+        val norm_root = root.replace("\\", "/")
+        val cfg = norm_root + "/servers.sdn"
+        val req_file = norm_root + "/inspect.sdn"
+        val missing_prof = norm_root + "/0000000000000000000000000000000000000000000000000000000000000000.profile"
+        val sdn = ("version: 1\ncurrentContext: workstation\nservers:\n" +
+            "    local:\n        transport: local\n" +
+            "    shared:\n        transport: ssh\n        host: build.example.test\n        port: 22\n" +
+            "        authRef: \"secret://work/build-login\"\n        tlsRef: \"trust://work/known-hosts\"\n" +
+            "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+            "contexts:\n    workstation:\n        sharedServer: shared\n" +
+            "    dev:\n        sharedServer: shared\n        consumers:\n            caret: local\n")
+        assert(file_atomic_write(cfg, sdn))
+        val pkt = controller_gateway_request_encode_v1(ControllerGatewayRequestV1(action: "inspect",
+            controller_id: "controller-a", request_uid: "req-win-001", source: "", ns: "", name: "",
+            source_digest: "")).unwrap()
+        assert(file_atomic_write(req_file, pkt))
+        val local_reply = cs_orchestrator_dispatch_v1("win-remote-test",
+            ["remote", cfg, "dev", "-", missing_prof, req_file])
+        expect(local_reply).to_equal("orchestrator remote requires an SSH server")
+        val ssh_reply = cs_orchestrator_dispatch_v1("win-remote-test",
+            ["remote", cfg, "workstation", "shared", missing_prof, req_file])
+        expect(ssh_reply).to_contain("server-ssh-profile")
+        expect(cs_orchestrator_remote_close_v1("win-remote-test")).to_equal("")
+        val _rm = dir_remove_all(root)
+
+    it "refuses mismatched SSH trust/auth references and formats Windows OpenSSH argv":
+        val prefix = if host_os() == "windows": "C:" else: ""
+        val record = ServerRecordV1(name: "shared", transport: "ssh", host: "build.example.test", port: 22,
+            container_host: "", auth_ref: "secret://work/build-login", tls_ref: "trust://work/known-hosts",
+            remote_executable: "/opt/simple/bin/simple-orchestrator")
+        val bad_trust = ServerSshProfileV1(auth_ref: "secret://work/build-login", trust_ref: "trust://work/wrong-pin",
+            user: "builder", ssh_executable: prefix + "/Windows/System32/OpenSSH/ssh.exe",
+            identity_path: prefix + "/Users/Public/id_ed25519", known_hosts_path: prefix + "/Users/Public/known_hosts",
+            host_key_alias: "build.example.test")
+        val bad_auth = ServerSshProfileV1(auth_ref: "secret://work/wrong-auth", trust_ref: "trust://work/known-hosts",
+            user: "builder", ssh_executable: prefix + "/Windows/System32/OpenSSH/ssh.exe",
+            identity_path: prefix + "/Users/Public/id_ed25519", known_hosts_path: prefix + "/Users/Public/known_hosts",
+            host_key_alias: "build.example.test")
+        val valid_profile = ServerSshProfileV1(auth_ref: "secret://work/build-login", trust_ref: "trust://work/known-hosts",
+            user: "builder", ssh_executable: prefix + "/Windows/System32/OpenSSH/ssh.exe",
+            identity_path: prefix + "/Users/Public/id_ed25519", known_hosts_path: prefix + "/Users/Public/known_hosts",
+            host_key_alias: "build.example.test")
+        val req = ControllerGatewayRequestV1(action: "inspect", controller_id: "controller-a",
+            request_uid: "req-win-002", source: "", ns: "", name: "", source_digest: "")
+        val payload = controller_gateway_request_encode_v1(req).unwrap()
+        val header = LocalGatewayHeaderV1(response: false, request_id: "a".repeat(64), action: "inspect",
+            operation_id: "req-win-002", exit_code: 0, payload_bytes: payload.byte_len(), handoff_metadata: "")
+        val mismatch = server_ssh_start_v1(record, bad_trust, header, payload)
+        expect(mismatch.is_err()).to_equal(true)
+        expect(mismatch.unwrap_err()).to_equal("server-ssh-trust-reference-mismatch")
+        val auth_mismatch = server_ssh_start_v1(record, bad_auth, header, payload)
+        expect(auth_mismatch.is_err()).to_equal(true)
+        expect(auth_mismatch.unwrap_err()).to_equal("server-ssh-auth-reference-mismatch")
+        val argv_res = server_ssh_argv_v1(record, valid_profile)
+        expect(argv_res.is_ok()).to_equal(true)
+        val argv = argv_res.unwrap()
+        expect(argv.contains("StrictHostKeyChecking=yes")).to_equal(true)
+        expect(argv.contains("IdentitiesOnly=yes")).to_equal(true)
+        expect(argv.contains("ForwardAgent=no")).to_equal(true)
+        expect(argv.contains("ClearAllForwardings=yes")).to_equal(true)
+        expect(argv.contains("UserKnownHostsFile=" + prefix + "/Users/Public/known_hosts")).to_equal(true)

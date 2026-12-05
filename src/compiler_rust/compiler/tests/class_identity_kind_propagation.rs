@@ -269,8 +269,11 @@ struct SCell:
 class BCell:
     n: i64
 
+fn ident(x: i64) -> i64:
+    return x
+
 fn take_struct(a: SCell) -> i64:
-    return a.n
+    return ident(a.n)
 
 fn take_class(a: BCell) -> i64:
     return a.n
@@ -357,4 +360,321 @@ fn struct_and_class_parameter_binding_diverge_in_emitted_mir() {
         struct_copies,
         class_copies
     );
+}
+
+// =============================================================================
+// Site J elision — a read-only LEAF struct parameter needs no entry copy
+// =============================================================================
+//
+// doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md: the site-J
+// copy is `rt_alloc`'d on every call and never freed (~105 B/call). When the
+// callee only reads scalar fields of the parameter, never lets it escape, never
+// stores through anything but a plain local, and calls no user code (so the
+// caller's original cannot be mutated while the callee still reads it), the
+// copy is unobservable and must not be emitted. Every other shape keeps it.
+//
+// SABOTAGE CHECK: making `struct_param_is_read_only_leaf` return `false`
+// unconditionally makes `read_only_leaf_struct_param_emits_no_copy` fail;
+// making it return `true` makes every `*_keeps_copy` test fail.
+
+const ELIDE_SITE_SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+class Holder:
+    m: Memo
+
+var G: i64 = 0
+
+fn helper(x: i64) -> i64:
+    return x + 1
+
+fn read_leaf(m: Memo, i: i64) -> i64:
+    var acc = 0
+    var k = 0
+    while k < i:
+        acc = acc + m.length + m.inner.v
+        k = k + 1
+    if m.content.len() > 0:
+        return acc + m.content.len()
+    acc
+
+fn returns_param(m: Memo) -> Memo:
+    m
+
+fn binds_param(m: Memo) -> i64:
+    val c = m
+    c.length
+
+fn passes_param(m: Memo) -> i64:
+    returns_param(m).length
+
+fn calls_user_fn(m: Memo) -> i64:
+    helper(m.length)
+
+fn captures_param(m: Memo) -> i64:
+    val f = \x: x + m.length
+    f(1)
+
+fn mut_sibling(m: Memo, mut other: Memo) -> i64:
+    other.length = 9
+    m.length
+
+fn stores_global(m: Memo) -> i64:
+    G = m.length
+    m.length
+
+fn reads_nested_struct(m: Memo) -> Inner:
+    m.inner
+
+fn builds_array(m: Memo) -> i64:
+    val xs = [m]
+    xs.len()
+
+fn compares_user(m: Memo, a: Inner, b: Inner) -> bool:
+    a == b and m.length > 0
+"#;
+
+fn elide_copies(func_name: &str) -> usize {
+    let hir = parse_and_lower(ELIDE_SITE_SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    assert!(
+        mir.functions.iter().any(|f| f.name == func_name
+            || f.name.ends_with(&format!("__{}", func_name))
+            || f.name.ends_with(&format!(".{}", func_name))),
+        "fixture must lower {func_name} into MIR"
+    );
+    aggregate_copies_in(&mir, func_name)
+        .iter()
+        .filter(|n| n.as_deref() == Some("Memo"))
+        .count()
+}
+
+#[test]
+fn read_only_leaf_struct_param_emits_no_copy() {
+    assert_eq!(
+        elide_copies("read_leaf"),
+        0,
+        "a struct parameter that is only read through scalar field chains in a \
+         leaf body must not be copied on entry (per-call rt_alloc leak)"
+    );
+}
+
+#[test]
+fn struct_param_returned_keeps_copy() {
+    assert!(elide_copies("returns_param") > 0, "a returned parameter escapes");
+}
+
+#[test]
+fn struct_param_bound_keeps_copy() {
+    assert!(elide_copies("binds_param") > 0, "a bare binding is not a field read");
+}
+
+#[test]
+fn struct_param_passed_to_call_keeps_copy() {
+    assert!(elide_copies("passes_param") > 0, "a parameter passed on escapes");
+}
+
+#[test]
+fn struct_param_with_user_call_in_body_keeps_copy() {
+    assert!(
+        elide_copies("calls_user_fn") > 0,
+        "user code may mutate the caller's original while the callee still reads it"
+    );
+}
+
+#[test]
+fn struct_param_captured_by_lambda_keeps_copy() {
+    assert!(elide_copies("captures_param") > 0, "a captured parameter escapes");
+}
+
+#[test]
+fn struct_param_beside_mut_param_keeps_copy() {
+    assert!(
+        elide_copies("mut_sibling") > 0,
+        "f(x, x) aliases a mut sibling: writes through it would be observed"
+    );
+}
+
+#[test]
+fn struct_param_with_global_store_keeps_copy() {
+    assert!(elide_copies("stores_global") > 0, "stores through a non-local are not leaf-local");
+}
+
+#[test]
+fn struct_param_nested_struct_read_keeps_copy() {
+    assert!(
+        elide_copies("reads_nested_struct") > 0,
+        "a field chain ending in a value struct hands out the deep-copied inner block"
+    );
+}
+
+#[test]
+fn struct_param_in_array_literal_keeps_copy() {
+    assert!(elide_copies("builds_array") > 0, "an array element escapes");
+}
+
+#[test]
+fn struct_param_beside_user_type_operator_keeps_copy() {
+    assert!(
+        elide_copies("compares_user") > 0,
+        "an operator on a user type may dispatch to user code"
+    );
+}
+
+// =============================================================================
+// Site J free-on-exit — a non-leaf struct parameter that never escapes frees
+// its entry copy on every return path
+// =============================================================================
+//
+// The read-only-leaf elision above keeps the copy whenever the callee runs user
+// code or writes the parameter. That copy was still never freed. When every
+// mention of the parameter is the root of a field chain (no bare use, no
+// capture, no suspension), nothing outside the frame can hold the copy's outer
+// block, so it is released with `rt_free` before each `return`. The free is
+// guarded at runtime by `copy != incoming`, because `AggregateCopy` hands back
+// its source unchanged for a non-heap handle.
+//
+// SABOTAGE CHECK: making `param_copy_exit_plan` return `None`
+// unconditionally makes `non_escaping_struct_param_copy_is_freed` fail; making
+// it admit every parameter makes every `*_copy_not_freed` test fail.
+
+const FREE_SITE_SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+fn helper(x: i64) -> i64:
+    return x + 1
+
+fn keep(m: Memo) -> Memo:
+    return m
+
+fn non_escaping(m: Memo, i: i64) -> i64:
+    if i < 0:
+        return helper(m.inner.v)
+    helper(m.length) + i
+
+fn escapes_by_return(m: Memo) -> Memo:
+    helper(m.length)
+    m
+
+fn escapes_by_arg(m: Memo) -> i64:
+    keep(m).length
+
+fn escapes_by_capture(m: Memo) -> i64:
+    val f = \x: x + m.length
+    f(helper(1))
+
+fn escapes_by_array(m: Memo) -> i64:
+    val xs = [m]
+    helper(xs.len())
+
+fn escapes_by_binding(m: Memo) -> i64:
+    val c = m
+    helper(c.length)
+
+impl Inner:
+    fn twice() -> i64:
+        self.v * 2
+
+fn method_on_field(m: Memo) -> i64:
+    helper(m.inner.twice())
+
+fn escapes_by_receiver(m: Memo) -> i64:
+    helper(m.total())
+
+impl Memo:
+    fn total() -> i64:
+        self.length + self.inner.v
+
+fn cast_of_field(m: Memo) -> i64:
+    helper(m.length as i64)
+"#;
+
+fn frees_in(func_name: &str) -> usize {
+    let hir = parse_and_lower(FREE_SITE_SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let funcs: Vec<_> = mir
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name == func_name
+                || f.name.ends_with(&format!("__{}", func_name))
+                || f.name.ends_with(&format!(".{}", func_name))
+        })
+        .collect();
+    assert!(!funcs.is_empty(), "fixture must lower {func_name} into MIR");
+    funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+        .count()
+}
+
+#[test]
+fn non_escaping_struct_param_copy_is_freed() {
+    // Two return paths (early `return` and the implicit tail): on each, the
+    // guarded free of the copy's outer block and of its deep-copied inner
+    // block (every mention is a scalar field read; `struct_param_copy_exit_free`).
+    assert_eq!(frees_in("non_escaping"), 4, "every return path must free the entry copy");
+}
+
+#[test]
+fn returned_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_return"), 0);
+}
+
+#[test]
+fn struct_param_copy_passed_to_a_copying_param_is_freed() {
+    // `keep` takes its own entry copy and never keeps the incoming block
+    // (`entry_copy_params`), so the pass is not an escape: outer + inner.
+    // Non-copying callees are pinned in `struct_param_copy_exit_free.rs`.
+    assert_eq!(frees_in("escapes_by_arg"), 2);
+}
+
+#[test]
+fn captured_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_capture"), 0);
+}
+
+#[test]
+fn array_element_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_array"), 0);
+}
+
+#[test]
+fn bound_struct_param_copy_is_freed() {
+    // `val c = m` deep-copies the parameter (site G), so the bare mention hands
+    // nothing out: outer + inner of the entry copy are freed.
+    // ... and so is the bound copy `c` itself (outer + inner).
+    assert_eq!(frees_in("escapes_by_binding"), 4);
+}
+
+#[test]
+fn method_on_field_struct_param_copy_is_freed() {
+    // The receiver is a field word (a separate nested block), never the
+    // outer block.
+    assert_eq!(frees_in("method_on_field"), 1);
+}
+
+#[test]
+fn receiver_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_receiver"), 0);
+}
+
+#[test]
+fn cast_struct_param_copy_not_freed() {
+    // Fail closed: a cast over the parameter is treated as an escape.
+    assert_eq!(frees_in("cast_of_field"), 0);
 }

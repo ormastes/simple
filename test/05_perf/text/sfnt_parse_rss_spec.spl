@@ -1,0 +1,114 @@
+# @jit_spec_entry
+# @tag:in-development, unix
+# Reason: Requires @jit_spec_entry JIT runtime and Linux /proc/self/status or /bin/ps.
+"""Font table parsers must not retain a copy of the font per call.
+
+Every Engine2D font load parses the selected face (fvar axes, cmap format 4 /
+12). Under the seed JIT a `val blob = font.blob` local in those parsers kept
+one full copy of the 1.7 MB face per call (the JIT frees no array that is
+passed as a call argument: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md,
+stage S2), which was most of the per-frame RSS growth of one-shot CPU GUI
+frames (doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md).
+
+The interpreter never retained these copies, so the spec requires JIT mode
+via `# @jit_spec_entry` and verifies `rt_is_jit_runtime()` directly.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use common.encoding.font_registry.{selected_font_asset_local_path_for_identity}
+use std.nogc_sync_mut.encoding.font_registry_io.{load_selected_font_file}
+use common.encoding.sfnt.{parse_offset_table, parse_fvar_axes}
+use common.encoding.sfnt_cmap.{parse_cmap_format4, parse_cmap_format12}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val _NOTO_SANS_MONO_VAR: text = "sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100"
+val _CALLS: i64 = 20
+
+fn _digit_value(ch: text) -> i64:
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    -1
+
+fn _parse_ps_decimal(s: text) -> i64:
+    var i = 0
+    val n = s.len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch != " " and ch != "\t" and ch != "\r" and ch != "\n":
+            break
+        i = i + 1
+    var value: i64 = 0
+    var seen_digit = false
+    while i < n:
+        val d = _digit_value(s.substring(i, i + 1))
+        if d < 0:
+            break
+        value = value * 10 + d
+        seen_digit = true
+        i = i + 1
+    if not seen_digit:
+        return -1
+    value
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    val pid = getpid()
+    val (out, _err, code) = process_run("/bin/ps", ["-o", "rss=", "-p", "{pid}"])
+    if code == 0:
+        return _parse_ps_decimal(out)
+    -1
+
+fn _parse_growth_kb_per_call() -> (i64, i64, i64, i64):
+    val path = selected_font_asset_local_path_for_identity(_NOTO_SANS_MONO_VAR)
+    val blob = load_selected_font_file(path).0
+    if blob.len() < 1000000:
+        return (-1, -1, 0, -1)
+    var seen: i64 = 0
+    var before: i64 = 0
+    var i: i64 = 0
+    while i < _CALLS + 2:
+        if i == 2:
+            before = _rss_kb()
+        match parse_offset_table(blob):
+            Some(font):
+                seen = seen + parse_fvar_axes(font).len()
+                if parse_cmap_format4(font).is_some():
+                    seen = seen + 1
+                if parse_cmap_format12(font).is_some():
+                    seen = seen + 1
+            None: ()
+        i = i + 1
+    val after = _rss_kb()
+    if before <= 0 or after <= 0 or seen == 0:
+        return (before, after, seen, -1)
+    val per_call = (after - before) / _CALLS
+    print "[rss] sfnt parse: blob={blob.len()} parsed={seen} before_kb={before} after_kb={after} per_call_kb={per_call}"
+    (before, after, seen, per_call)
+
+describe "sfnt table parsers":
+    it "retain no copy of the face per call":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val (before, after, seen, per_call) = _parse_growth_kb_per_call()
+        expect(before > 0).to_equal(true)
+        expect(after > 0).to_equal(true)
+        expect(seen > 0).to_equal(true)
+        # Normal OS page reclamation can make `after < before` (negative delta);
+        # reject only unbounded per-call growth above allocator noise.
+        # One retained copy is ~1,668 KB; allocator noise is a few KB.
+        expect(per_call < 256).to_equal(true)

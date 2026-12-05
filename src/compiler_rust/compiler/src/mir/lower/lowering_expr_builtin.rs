@@ -426,6 +426,12 @@ impl<'a> MirLowerer<'a> {
             && matches!(expr_ty, TypeId::BOOL | TypeId::F32 | TypeId::F64 | TypeId::U64)
         {
             let arg_reg = self.lower_expr(&args[0])?;
+            // A float optional may be the Option enum holding RAW IEEE bits
+            // (explicit `Some(x)`) or the flat tagged float; read either
+            // exactly. seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
+            if matches!(expr_ty, TypeId::F32 | TypeId::F64) {
+                return self.read_present_float_option_payload(arg_reg, expr_ty);
+            }
             let raw_result = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -650,13 +656,18 @@ impl<'a> MirLowerer<'a> {
             // TAGGED RuntimeValue (measured: stored 3 arrives as word 24), so
             // the raw-payload rt_opt_* helpers do not apply. Bug:
             // doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
-            if self.flat_opt_to_string_fn(arg.ty).is_some() {
+            if let Some(raw_fn) = self.flat_opt_to_string_fn(arg.ty) {
+                let target_name = if raw_fn == "rt_opt_f64_to_string" {
+                    "rt_opt_f64_value_to_string"
+                } else {
+                    "rt_opt_value_to_string"
+                };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: CallTarget::from_name("rt_opt_value_to_string"),
+                        target: CallTarget::from_name(target_name),
                         args: vec![arg_reg],
                     });
                     dest
@@ -968,15 +979,32 @@ impl<'a> MirLowerer<'a> {
 
         // Lower all arguments
         let mut arg_regs = Vec::new();
-        for arg in args {
-            arg_regs.push(self.lower_expr(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let reg = self.lower_expr(arg)?;
+            // `{expr:spec}` (rt_value_format_string): the runtime reads a
+            // tagged RuntimeValue, so a native int/float/bool must be boxed by
+            // its static type exactly like `{expr}` (rt_value_to_string).
+            // Unboxed, an f64 printed as `<value:0x..>` and an int as a
+            // denormal. The spec text (arg 1) is split into ptr/len by the
+            // codegen text-arg table. See
+            // doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md
+            let reg = if name == "rt_value_format_string" && i == 0 {
+                self.box_arg_for_any_param(reg, arg)?
+            } else {
+                reg
+            };
+            arg_regs.push(reg);
         }
 
-        let fresh_string_args: Vec<VReg> = if self.block_array_release
-            && matches!(
-                name,
-                "rt_string_concat" | "rt_value_to_string" | "rt_value_format_string"
-            ) {
+        // Drop fresh pieces of an interpolation chain after the call that
+        // consumed them, exactly as string `+` does (lowering_expr_ops.rs).
+        // `rt_string_concat` always copies both operands, so on every lane.
+        // The conversions stay JIT-only: the C runtime's `rt_to_string`
+        // returns a string argument unchanged, so freeing that argument could
+        // free the result.
+        let fresh_string_args: Vec<VReg> = if name == "rt_string_concat"
+            || (self.block_array_release && matches!(name, "rt_value_to_string" | "rt_value_format_string"))
+        {
             args.iter()
                 .zip(arg_regs.iter())
                 .filter_map(|(arg, reg)| super::array_move::is_fresh_string_expr(arg).then_some(*reg))

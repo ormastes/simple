@@ -1,3 +1,5 @@
+#![allow(primitive_api)] # WM IPC outbound wire helpers accept explicit primitive port/window/dimension scalars
+
 # WmService protocol/transport extension.
 #
 # This module contains IPC lifecycle, bounded wire parsing, and outbound event
@@ -6,14 +8,20 @@
 
 use os.services.wm.wm_service_core.{WmService, SYS_IPC_RECV, SYS_IPC_DESTROY_PORT, SYS_IPC_PORT_OWNER, SYS_IPC_CREATE_PORT, SYS_IPC_CONNECT, WM_PORT_NAME, STATUS_OK, STATUS_ERR, STATUS_INVALID, WM_MAX_IPC_PAYLOAD_BYTES, WM_MAX_APP_ID_BYTES}
 use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_CREATE_WEB_WINDOW, COMP_DESTROY_WINDOW, COMP_UPDATE_TREE, COMP_FOCUS, COMP_RESIZE, COMP_MOVE, COMP_SET_TITLE, COMP_MINIMIZE, COMP_MAXIMIZE, COMP_RESTORE, COMP_INPUT_EVENT, COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED, COMP_TEST_API_REQ}
+use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
 use os.userlib.syscall_raw.{syscall}
 use os.kernel.log.klog_api.{log_raw_println}
 use common.window_protocol.geometry.{WindowId}
 use common.window_protocol.window_protocol.{WmCreateRequest, WmInputEvent, WmCloseRequest, WmResizeRequest, WmMoveRequest, WM_STATUS_NO_SPACE, WM_EVENT_CLOSE, WM_INPUT_TEXT_MAX_BYTES}
+use std.common.binary_io.{f64_to_bits}
 use os.services.launcher.launcher.{launcher_get_process_app_id_for_pid}
 use os.services.wm.wm_world.{WmAction, wm_action_none, Geometry, WIN_STATE_NORMAL, WIN_STATE_MINIMIZED, WIN_STATE_MAXIMIZED}
 use os.services.wm.wm_codec.{wm_send_create_reply, wm_send_create_response, wm_send_status_reply, wm_send_error_reply, _read_u8, _read_u32, _read_u64, _read_i32, _read_text, _push_u32, _push_i32, _push_u64, _ipc_send}
 extern fn unsafe_addr_of(ref: any) -> u64
+
+var _wm_outbound_capture_enabled: bool = false
+var _wm_outbound_capture_ports: [u64] = []
+var _wm_outbound_capture_payloads: [[u8]] = []
 
 impl WmService:
     me init() -> bool:
@@ -413,8 +421,9 @@ impl WmService:
             var gy: i32 = 0
             val geo_slot = self.world.geometries.get_slot(e)
             if geo_slot >= 0:
-                gx = self.world.geometries.dense[geo_slot].x
-                gy = self.world.geometries.dense[geo_slot].y
+                val geo: Geometry = self.world.geometries.dense[geo_slot]
+                gx = geo.x
+                gy = geo.y
             # two-hop mutation workaround: bug selfhost_two_hop_field_method_mutation_lost_2026-07-27
             val ecs_tick = self.world.base.now()
             var geometries_s = self.world.geometries
@@ -453,8 +462,9 @@ impl WmService:
         if not e.is_null():
             val geo_slot = self.world.geometries.get_slot(e)
             if geo_slot >= 0:
-                val current_w = self.world.geometries.dense[geo_slot].w
-                val current_h = self.world.geometries.dense[geo_slot].h
+                val geo: Geometry = self.world.geometries.dense[geo_slot]
+                val current_w = geo.w
+                val current_h = geo.h
                 val ecs_tick = self.world.base.now()
                 var geometries_s = self.world.geometries
                 geometries_s.insert(e, Geometry(x: x, y: y, w: current_w, h: current_h), ecs_tick)
@@ -582,6 +592,80 @@ impl WmService:
 
     # -- Outbound Event Delivery ---------------------------------------------
 
+    static fn enable_outbound_test_capture(enabled: bool):
+        _wm_outbound_capture_enabled = enabled
+        _wm_outbound_capture_ports = []
+        _wm_outbound_capture_payloads = []
+
+    static fn take_outbound_test_ports() -> [u64]:
+        val ports = _wm_outbound_capture_ports
+        _wm_outbound_capture_ports = []
+        ports
+
+    static fn take_outbound_test_payloads() -> [[u8]]:
+        val payloads = _wm_outbound_capture_payloads
+        _wm_outbound_capture_payloads = []
+        payloads
+
+    static fn encode_close_request_bytes(window_id: u64) -> [u8]:
+        var buf: [u8] = []
+        _push_u32(buf, COMP_CLOSE_REQUEST)
+        _push_u64(buf, window_id)
+        buf
+
+    static fn encode_focus_changed_bytes(window_id: u64, focused: bool) -> [u8]:
+        var buf: [u8] = []
+        _push_u32(buf, COMP_FOCUS_CHANGED)
+        _push_u64(buf, window_id)
+        val focused_byte: u8 = if focused: 1u8 else: 0u8
+        buf.push(focused_byte)
+        buf
+
+    static fn encode_resize_event_bytes(window_id: u64, width: i32, height: i32) -> [u8]:
+        var buf: [u8] = []
+        _push_u32(buf, COMP_RESIZE_EVENT)
+        _push_u64(buf, window_id)
+        _push_i32(buf, width)
+        _push_i32(buf, height)
+        buf
+
+    static fn encode_input_event_bytes(event: WmInputEvent) -> [u8]?:
+        val text_bytes = event.committed_text.bytes()
+        if text_bytes.len() > WM_INPUT_TEXT_MAX_BYTES.to_i64():
+            return None
+        var buf: [u8] = []
+        # Method header
+        _push_u32(buf, COMP_INPUT_EVENT)
+        # Event payload
+        _push_u64(buf, event.window_id.value)
+        _push_u32(buf, event.event_type.to_u32())
+        _push_u32(buf, event.key_code.code)
+        _push_i32(buf, event.point.x.to_i32())
+        _push_i32(buf, event.point.y.to_i32())
+        var modifier_bits: u32 = 0
+        if event.modifiers.shift:
+            modifier_bits = modifier_bits | 1u32
+        if event.modifiers.ctrl:
+            modifier_bits = modifier_bits | 2u32
+        if event.modifiers.alt:
+            modifier_bits = modifier_bits | 4u32
+        if event.modifiers.meta:
+            modifier_bits = modifier_bits | 8u32
+        _push_u32(buf, modifier_bits)
+        _push_u32(buf, text_bytes.len().to_u32())
+        for byte in text_bytes:
+            buf.push(byte.to_u8())
+        _push_u64(buf, f64_to_bits(event.scroll_dx))
+        _push_u64(buf, f64_to_bits(event.scroll_dy))
+        Some(buf)
+
+    me _dispatch_outbound(dst_port: u64, buf: [u8]) -> bool:
+        if _wm_outbound_capture_enabled:
+            _wm_outbound_capture_ports = _wm_outbound_capture_ports.push(dst_port)
+            _wm_outbound_capture_payloads = _wm_outbound_capture_payloads.push(buf)
+            return true
+        _ipc_send(dst_port, self.port_id, buf) >= 0
+
     me send_input_to_owner(window_id: u64, event: WmInputEvent) -> bool:
         """Send an input event to the app that owns this window via IPC.
 
@@ -589,7 +673,8 @@ impl WmService:
         Encodes the WmInputEvent as:
           method(u32=COMP_INPUT_EVENT) | window_id(u64) | event_type(u32) |
           key_code(u32) | mouse_x(i32) | mouse_y(i32) | modifiers(u32) |
-          text_len(u32) | committed_utf8(text_len)
+          text_len(u32) | committed_utf8(text_len) | scroll_dx_bits(u64) |
+          scroll_dy_bits(u64)
         """
         # WmService is the one focus/sequence/queue authority. The compositor
         # proposes a target; no direct IPC delivery occurs until the canonical
@@ -617,10 +702,8 @@ impl WmService:
         if owner == 0:
             return
 
-        var buf: [u8] = []
-        _push_u32(buf, COMP_CLOSE_REQUEST)
-        _push_u64(buf, window_id)
-        _ipc_send(owner, self.port_id, buf)
+        val buf = WmService.encode_close_request_bytes(window_id)
+        val _ = self._dispatch_outbound(owner, buf)
         log_raw_println("[wm-service] Sent close request for window {window_id} to port {owner}")
 
     me send_focus_changed(window_id: u64, focused: bool):
@@ -632,13 +715,41 @@ impl WmService:
         val owner = self.find_owner(window_id)
         if owner == 0:
             return
+        val _ = self.send_focus_changed_to_port(owner, window_id, focused)
 
-        var buf: [u8] = []
-        _push_u32(buf, COMP_FOCUS_CHANGED)
-        _push_u64(buf, window_id)
-        val focused_byte: u8 = if focused: 1 else: 0
-        buf.push(focused_byte)
-        _ipc_send(owner, self.port_id, buf)
+    me send_focus_changed_to_port(port: u64, window_id: u64, focused: bool) -> bool:
+        """Notify an explicit IPC port that a window gained or lost focus."""
+        if port == 0u64 or window_id == 0u64:
+            return false
+        val buf = WmService.encode_focus_changed_bytes(window_id, focused)
+        self._dispatch_outbound(port, buf)
+
+    me send_focus_pair(old_port: u64, old_wid: u64, new_port: u64, new_wid: u64) -> bool:
+        """Emit blur (focused=false) for the prior window and focus (focused=true) for the new window."""
+        var ok = true
+        if old_port != 0u64 and old_wid != 0u64 and old_wid != new_wid:
+            if not self.send_focus_changed_to_port(old_port, old_wid, false):
+                ok = false
+        if new_port != 0u64 and new_wid != 0u64:
+            if not self.send_focus_changed_to_port(new_port, new_wid, true):
+                ok = false
+        ok
+
+    me send_resize_event(port: u64, window_id: u64, width: i32, height: i32) -> bool:
+        """Send COMP_RESIZE_EVENT (16u32) to a remote window's IPC port."""
+        if port == 0u64 or window_id == 0u64:
+            return false
+        if not self.geometry_valid(0, 0, width, height):
+            return false
+        val buf = WmService.encode_resize_event_bytes(window_id, width, height)
+        self._dispatch_outbound(port, buf)
+
+    me send_resize_event_to_owner(window_id: u64, width: i32, height: i32) -> bool:
+        """Send COMP_RESIZE_EVENT to the registered owner of window_id."""
+        val owner = self.find_owner(window_id)
+        if owner == 0u64:
+            return false
+        self.send_resize_event(owner, window_id, width, height)
 
     me send_input_to_port(dst_port: u64, event: WmInputEvent) -> bool:
         """Send an input event to a specific IPC port.
@@ -646,30 +757,9 @@ impl WmService:
         Called by the shell to deliver input events to remote app windows.
         The shell owns the compositor and drains pending_remote_events itself.
         """
-        val text_bytes = event.committed_text.bytes()
-        if text_bytes.len() > WM_INPUT_TEXT_MAX_BYTES.to_i64():
-            log_raw_println("[wm-service] rejected oversized committed text event")
+        if dst_port == 0u64:
             return false
-        var buf: [u8] = []
-        # Method header
-        _push_u32(buf, COMP_INPUT_EVENT)
-        # Event payload
-        _push_u64(buf, event.window_id.value)
-        _push_u32(buf, event.event_type.to_u32())
-        _push_u32(buf, event.key_code.code)
-        _push_i32(buf, event.point.x.to_i32())
-        _push_i32(buf, event.point.y.to_i32())
-        var modifier_bits: u32 = 0
-        if event.modifiers.shift:
-            modifier_bits = modifier_bits | 1u32
-        if event.modifiers.ctrl:
-            modifier_bits = modifier_bits | 2u32
-        if event.modifiers.alt:
-            modifier_bits = modifier_bits | 4u32
-        if event.modifiers.meta:
-            modifier_bits = modifier_bits | 8u32
-        _push_u32(buf, modifier_bits)
-        _push_u32(buf, text_bytes.len().to_u32())
-        for byte in text_bytes:
-            buf.push(byte.to_u8())
-        _ipc_send(dst_port, self.port_id, buf) >= 0
+        if val Some(buf) = WmService.encode_input_event_bytes(event):
+            return self._dispatch_outbound(dst_port, buf)
+        log_raw_println("[wm-service] rejected oversized committed text event")
+        false

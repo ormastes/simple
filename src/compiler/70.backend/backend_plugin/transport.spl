@@ -6,7 +6,10 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use compiler.common.backend_plugin.model.{BackendRole, BackendCapability,
     BackendPluginRequestV1}
 use compiler.mir.mir_data.{MirModule}
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1, vhdl_catalog_request_encode_v1}
 use compiler.mir.mir_serialization.{serialize_mir_module}
+use compiler.mir.portable_mir_module_codec_v1.{
+    PORTABLE_MIR_ABI_DIGEST_V1, portable_mir_module_encode_v1}
 
 val BACKEND_PLUGIN_BRIDGE_MAGIC_V1: i64 = 0x31504253
 val BACKEND_PLUGIN_BRIDGE_VERSION_V1: i64 = 1
@@ -16,6 +19,7 @@ val BACKEND_PLUGIN_REQUEST_MAGIC_V1: i64 = 0x31514253
 val BACKEND_PLUGIN_REQUEST_MAX_V1: i64 = 65536
 val BACKEND_PLUGIN_PROVIDER_HANDLE_MAGIC_V1: i64 = 0x31484253
 val BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1: i64 = 16
+val BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1: i64 = 5
 
 @unsafe(
     reason: "runtime-owned boxed [u8] backend plugin bridge; result envelope is validated before use",
@@ -24,6 +28,12 @@ val BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1: i64 = 16
 extern fn spl_backend_plugin_run_v1(
     path_bytes: [u8], request_bytes: [u8], mir_bytes: [u8]
 ) -> [u8]
+
+@unsafe(
+    reason: "runtime-owned boxed [u8] backend plugin descriptor report; envelope is validated before use",
+    capabilities: [ffi],
+)
+extern fn spl_backend_plugin_describe_v1(provider_bytes: [u8]) -> [u8]
 
 @unsafe(reason: "runtime-owned retained backend batch session", capabilities: [ffi])
 extern fn spl_backend_plugin_batch_open_v1(
@@ -47,15 +57,35 @@ struct BackendPluginBridgeEnvelopeV1:
     payload: [u8]
     diagnostic: text
 
+fn backend_plugin_mir_wire_payload_v1(
+    mir_abi_digest: text, module: MirModule
+) -> Result<[u8], text>:
+    if mir_abi_digest == PORTABLE_MIR_ABI_DIGEST_V1:
+        return portable_mir_module_encode_v1(module)
+    Ok(text_to_bytes(serialize_mir_module(module)))
+
 class BackendPluginBatchBridgeV1:
     handle: i64
     closed: bool
+    mir_abi_digest: text
+    cancelled: bool = false
+
+    me cancel() -> bool:
+        self.cancelled = true
+        true
+
+    fn is_cancelled() -> bool:
+        self.cancelled
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compile", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn compile(module: MirModule) -> BackendPluginBridgeEnvelopeV1:
         if self.closed or self.handle <= 0:
             return backend_plugin_bridge_invalid_v1("batch-session-closed")
-        val mir_bytes = text_to_bytes(serialize_mir_module(module))
+        if self.cancelled:
+            return backend_plugin_bridge_invalid_v1("batch-session-cancelled")
+        val mir_bytes = match backend_plugin_mir_wire_payload_v1(self.mir_abi_digest, module):
+            case Ok(value): value
+            case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
         val response = unsafe(capabilities: [ffi]):
             spl_backend_plugin_batch_compile_v1(self.handle, mir_bytes)
         backend_plugin_envelope_decode_v1(response)
@@ -64,6 +94,8 @@ class BackendPluginBatchBridgeV1:
     fn finalize() -> BackendPluginBridgeEnvelopeV1:
         if self.closed or self.handle <= 0:
             return backend_plugin_bridge_invalid_v1("batch-session-closed")
+        if self.cancelled:
+            return backend_plugin_bridge_invalid_v1("batch-session-cancelled")
         val response = unsafe(capabilities: [ffi]):
             spl_backend_plugin_batch_finalize_v1(self.handle)
         backend_plugin_envelope_decode_v1(response)
@@ -130,6 +162,8 @@ fn backend_plugin_capability_bit_v1(capability: BackendCapability) -> i64:
         case BackendCapability.Optimization: 8
         case BackendCapability.CrossTarget: 16
         case BackendCapability.IncrementalCompilation: 32
+        case BackendCapability.SourceEmit: 64
+        case BackendCapability.GpuEmit: 128
 
 fn backend_plugin_request_encode_v1(request: BackendPluginRequestV1) -> [u8]:
     # Selection-only plugin_path stays local; all provider configuration is
@@ -184,7 +218,7 @@ fn backend_plugin_request_decode_v1(data: [u8]) -> Result<BackendPluginRequestV1
         return Err("request-schema")
     val role = backend_plugin_read_u32_le_v1(data, 12)
     val caps = backend_plugin_read_u64_le_v1(data, 16)
-    if (role != 1 and role != 2) or caps < 0 or caps > 63: return Err("request-role-capabilities")
+    if (role != 1 and role != 2) or caps < 0 or caps > 255: return Err("request-role-capabilities")
     var offset = BACKEND_PLUGIN_REQUEST_SIZE_V1
     var texts: [text] = []
     var features: [text] = []
@@ -218,7 +252,8 @@ fn backend_plugin_request_decode_v1(data: [u8]) -> Result<BackendPluginRequestV1
     var capabilities: [BackendCapability] = []
     for capability in [BackendCapability.JitExecute, BackendCapability.ObjectEmit,
             BackendCapability.DebugInfo, BackendCapability.Optimization,
-            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation]:
+            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation,
+            BackendCapability.SourceEmit, BackendCapability.GpuEmit]:
         if (caps & backend_plugin_capability_bit_v1(capability)) != 0: capabilities.push(capability)
     Ok(BackendPluginRequestV1(if role == 1: BackendRole.InterpreterJit else: BackendRole.CompilerAot,
         texts[0], texts[1], texts[2], features, texts[3], texts[4], capabilities, "", false))
@@ -287,7 +322,9 @@ fn backend_plugin_run_module_v1(
     val request_bytes = backend_plugin_request_encode_v1(request)
     if request_bytes.len() == 0:
         return backend_plugin_bridge_invalid_v1("invalid-provider-request")
-    val mir_bytes = text_to_bytes(serialize_mir_module(module))
+    val mir_bytes = match backend_plugin_mir_wire_payload_v1(request.mir_abi_digest, module):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
     val response = unsafe(capabilities: [ffi]):
         spl_backend_plugin_run_v1(
             text_to_bytes(provider_path), request_bytes, mir_bytes)
@@ -302,11 +339,37 @@ fn backend_plugin_run_admitted_module_v1(
     val request_bytes = backend_plugin_request_encode_v1(request)
     if request_bytes.len() == 0:
         return backend_plugin_bridge_invalid_v1("invalid-provider-request")
-    val mir_bytes = text_to_bytes(serialize_mir_module(module))
+    val mir_bytes = match backend_plugin_mir_wire_payload_v1(request.mir_abi_digest, module):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
+    backend_plugin_call_admitted_wire_v1(provider_handle, request_bytes, mir_bytes)
+
+# The provider handle is a fixed-width token owned by the admitted runtime bridge.
+@allow(primitive_api)
+fn backend_plugin_run_admitted_vhdl_catalog_v1(provider_handle: i64,
+        request: BackendPluginRequestV1, catalog: VhdlCatalogRequestV1) -> BackendPluginBridgeEnvelopeV1:
+    if provider_handle <= 0:
+        return backend_plugin_bridge_invalid_v1("missing-provider-handle")
+    if request.backend_name != "vhdl" or request.role != BackendRole.CompilerAot or
+       request.mir_abi_digest != PORTABLE_MIR_ABI_DIGEST_V1 or
+       not request.required_capabilities.contains(BackendCapability.SourceEmit) or
+       request.required_capabilities.contains(BackendCapability.GpuEmit):
+        return backend_plugin_bridge_invalid_v1("VHDL catalog requires an admitted portable VHDL source backend")
+    val request_bytes = backend_plugin_request_encode_v1(request)
+    if request_bytes.len() == 0:
+        return backend_plugin_bridge_invalid_v1("invalid-provider-request")
+    val payload = match vhdl_catalog_request_encode_v1(catalog):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
+    backend_plugin_call_admitted_wire_v1(provider_handle, request_bytes, payload)
+
+@representation_boundary(kind: "ffi", reason: "Invoke the retained backend wire transport", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn backend_plugin_call_admitted_wire_v1(provider_handle: i64, request_bytes: [u8],
+        payload: [u8]) -> BackendPluginBridgeEnvelopeV1:
     val response = unsafe(capabilities: [ffi]):
         spl_backend_plugin_run_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle),
-            request_bytes, mir_bytes)
+            request_bytes, payload)
     backend_plugin_envelope_decode_v1(response)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in backend_plugin_open_admitted_batch_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -323,7 +386,114 @@ fn backend_plugin_open_admitted_batch_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle), request_bytes)
     if handle <= 0:
         return Err("provider batch open status " + (-handle).to_string())
-    Ok(BackendPluginBatchBridgeV1(handle, false))
+    Ok(BackendPluginBatchBridgeV1(handle, false, request.mir_abi_digest, false))
+
+# The provider's real descriptor as reported by spl_backend_plugin_describe_v1.
+# `target_entries` are the decoded targets_wire entries, never request-derived.
+struct BackendPluginDescriptorWireV1:
+    provider_identity: text
+    provider_version: text
+    build_id: text
+    mir_abi_digest: text
+    roles: [BackendRole]
+    capabilities: [BackendCapability]
+    target_entries: [text]
+
+# targets_wire: the bare byte "*", or concatenated "<decimal length>:<bytes>"
+# entries (length 1..4096, no leading zero, at most 4 digits). Same grammar as
+# the C bridge; anything malformed or empty is an error and never admits.
+fn backend_plugin_targets_wire_decode_v1(wire: [u8]) -> Result<[text], text>:
+    if wire.len() == 0: return Err("describe-targets-empty")
+    if wire.len() == 1 and wire[0] == 42: return Ok(["*"])
+    var entries: [text] = []
+    var at = 0
+    while at < wire.len():
+        if wire[at] == 48: return Err("describe-targets-malformed")
+        var length = 0
+        var digits = 0
+        while at < wire.len() and wire[at] >= 48 and wire[at] <= 57 and digits < 5:
+            length = length * 10 + (wire[at] as i64) - 48
+            digits = digits + 1
+            at = at + 1
+        if digits == 0 or digits > 4 or at >= wire.len() or wire[at] != 58:
+            return Err("describe-targets-malformed")
+        at = at + 1
+        if length == 0 or length > 4096 or length > wire.len() - at:
+            return Err("describe-targets-malformed")
+        entries.push(backend_plugin_request_text_v1(wire, at, length)?)
+        at = at + length
+    Ok(entries)
+
+fn backend_plugin_target_arch_v1(target: text) -> text:
+    val lowered = target.lower()
+    val dash = lowered.index_of("-")
+    val arch = if dash >= 0: lowered.substring(0, dash) else: lowered
+    if arch == "amd64" or arch == "x64": return "x86_64"
+    if arch == "arm64": return "aarch64"
+    arch
+
+# Mirrors C bridge_targets_admit: "*" admits all, "host" only a request for
+# "host", an entry without '-' is an arch selector, otherwise a full triple.
+@allow(primitive_api)  # decoded targets_wire entries and one request target selector
+fn backend_plugin_targets_admit_v1(entries: [text], target: text) -> bool:
+    if target == "": return false
+    val want = target.lower()
+    val want_arch = backend_plugin_target_arch_v1(target)
+    for entry in entries:
+        val have = entry.lower()
+        if have == "*": return true
+        if have == "host":
+            if want == "host": return true
+        elif have == want: return true
+        elif not have.contains("-") and want_arch != "" and want_arch.len() < 16 and
+                backend_plugin_target_arch_v1(have) == want_arch:
+            return true
+    false
+
+fn backend_plugin_describe_decode_v1(response: [u8]) -> Result<BackendPluginDescriptorWireV1, text>:
+    val envelope = backend_plugin_envelope_decode_v1(response)
+    if not envelope.valid: return Err(envelope.reason)
+    if envelope.status != 0: return Err("provider status " + envelope.status.to_string())
+    if envelope.result_kind != BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1 or envelope.diagnostic != "":
+        return Err("describe-result-kind")
+    val data = envelope.payload
+    var texts: [text] = []
+    var at = 0
+    var field = 0
+    while field < 4:
+        if data.len() - at < 4: return Err("describe-truncated")
+        val length = backend_plugin_read_u32_le_v1(data, at)
+        at = at + 4
+        if length > 4096 or length > data.len() - at: return Err("describe-field-length")
+        texts.push(backend_plugin_request_text_v1(data, at, length)?)
+        at = at + length
+        field = field + 1
+    if data.len() - at < 20: return Err("describe-truncated")
+    val role_bits = backend_plugin_read_u64_le_v1(data, at)
+    val capability_bits = backend_plugin_read_u64_le_v1(data, at + 8)
+    val wire_len = backend_plugin_read_u32_le_v1(data, at + 16)
+    at = at + 20
+    if wire_len != data.len() - at: return Err("describe-targets-length")
+    val entries = backend_plugin_targets_wire_decode_v1(backend_plugin_copy_range_v1(data, at, wire_len))?
+    var roles: [BackendRole] = []
+    if (role_bits & 1) != 0: roles.push(BackendRole.InterpreterJit)
+    if (role_bits & 2) != 0: roles.push(BackendRole.CompilerAot)
+    var capabilities: [BackendCapability] = []
+    for capability in [BackendCapability.JitExecute, BackendCapability.ObjectEmit,
+            BackendCapability.DebugInfo, BackendCapability.Optimization,
+            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation,
+            BackendCapability.SourceEmit, BackendCapability.GpuEmit]:
+        if (capability_bits & backend_plugin_capability_bit_v1(capability)) != 0: capabilities.push(capability)
+    Ok(BackendPluginDescriptorWireV1(
+        texts[0], texts[1], texts[2], texts[3], roles, capabilities, entries))
+
+@allow(primitive_api)  # provider handle is a fixed-width token owned by the admitted runtime bridge
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in backend_plugin_describe_admitted_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn backend_plugin_describe_admitted_v1(provider_handle: i64) -> Result<BackendPluginDescriptorWireV1, text>:
+    if provider_handle <= 0: return Err("missing-provider-handle")
+    val response = unsafe(capabilities: [ffi]):
+        spl_backend_plugin_describe_v1(backend_plugin_provider_handle_encode_v1(provider_handle))
+    backend_plugin_describe_decode_v1(response)
 
 fn backend_plugin_copy_payload_v1(
     envelope: BackendPluginBridgeEnvelopeV1, output: [u8]
@@ -340,13 +510,77 @@ fn backend_plugin_copy_payload_v1(
         index = index + 1
     Ok(envelope.payload.len())
 
+@allow(primitive_api)  # reason: mirrors C bridge result_kind tag and single-release lifecycle counters (released, release_count)
+pub class BackendOwnedResultBufferV1:
+    """Single-release ownership wrapper around an admitted backend result buffer."""
+    payload: [u8]
+    result_kind: i64
+    released: bool
+    release_count: i64
+
+    @allow(missing_reserve)  # reason: copies bounded payload bytes out of decoded bridge envelope
+    pub static fn from_envelope(
+        envelope: BackendPluginBridgeEnvelopeV1
+    ) -> Result<BackendOwnedResultBufferV1, text>:
+        if not envelope.valid:
+            return Err(envelope.reason)
+        if envelope.status != 0:
+            return Err("provider status " + envelope.status.to_string())
+        var copied: [u8] = []
+        for byte in envelope.payload:
+            copied.push(byte)
+        Ok(BackendOwnedResultBufferV1(
+            payload: copied,
+            result_kind: envelope.result_kind,
+            released: false,
+            release_count: 0))
+
+    @allow(primitive_api)  # reason: returns byte length of the retained buffer (0 after release)
+    pub fn byte_len() -> i64:
+        if self.released:
+            return 0
+        self.payload.len()
+
+    @allow(primitive_api)  # reason: boolean predicate indicating whether this single-release buffer was released
+    pub fn is_released() -> bool:
+        self.released
+
+    @allow(primitive_api)  # reason: returns written byte length matching backend_plugin_copy_payload_v1
+    @allow(const_ref_default)  # reason: caller supplies pre-allocated byte slice output buffer matching backend_plugin_copy_payload_v1
+    @allow(panic_free)  # reason: loop bounds index < self.payload.len() and capacity check guarantees index < output.len()
+    pub fn copy_into(output: [u8]) -> Result<i64, text>:
+        if self.released:
+            return Err("result-buffer-released")
+        if output.len() < self.payload.len():
+            return Err("output capacity " + output.len().to_string()
+                + " is smaller than required " + self.payload.len().to_string())
+        var index = 0
+        while index < self.payload.len():
+            output[index] = self.payload[index]
+            index = index + 1
+        Ok(self.payload.len())
+
+    @allow(primitive_api)  # reason: returns true on first release and false on any subsequent release attempt
+    pub me release() -> bool:
+        if self.released:
+            return false
+        self.payload = []
+        self.released = true
+        self.release_count = self.release_count + 1
+        true
+
 export BACKEND_PLUGIN_BRIDGE_MAGIC_V1, BACKEND_PLUGIN_BRIDGE_VERSION_V1
 export BACKEND_PLUGIN_BRIDGE_HEADER_SIZE_V1, BACKEND_PLUGIN_REQUEST_SIZE_V1
 export BACKEND_PLUGIN_PROVIDER_HANDLE_MAGIC_V1, BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1
 export BackendPluginBridgeEnvelopeV1
-export BackendPluginBatchBridgeV1
+export BackendPluginBatchBridgeV1, BackendOwnedResultBufferV1
 export backend_plugin_request_encode_v1, backend_plugin_request_decode_v1, backend_plugin_provider_handle_encode_v1
+export backend_plugin_mir_wire_payload_v1
 export backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1
 export backend_plugin_run_module_v1, backend_plugin_run_admitted_module_v1
+export backend_plugin_run_admitted_vhdl_catalog_v1
 export backend_plugin_open_admitted_batch_v1
+export BackendPluginDescriptorWireV1, BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1
+export backend_plugin_describe_decode_v1, backend_plugin_describe_admitted_v1
+export backend_plugin_targets_wire_decode_v1, backend_plugin_targets_admit_v1
 export backend_plugin_copy_payload_v1

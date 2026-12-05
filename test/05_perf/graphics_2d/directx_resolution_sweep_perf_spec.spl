@@ -1,0 +1,223 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, engine2d, vulkan, directx, gpu_offload, sweep
+"""Engine2D DirectX vs Vulkan vs Software resolution sweep (256x256 to 3840x2160).
+
+Runs an alternated 2D workload (rects, outlines, rounded rects, clip, circles,
+triangle, line, gradient, images) across 5 resolutions:
+  256x256, 512x512, 1280x720, 1920x1080, 3840x2160
+
+For each available GPU backend (Vulkan, DirectX) it asserts:
+- `source == "device_readback"` on every steady-state frame;
+- `diff == 0` pixels against the software oracle on every steady-state frame.
+
+If a backend is unavailable on the host, it prints `not exercised` and skips
+gracefully. Resolutions >= 1280x720 require JIT mode (`SIMPLE_JIT_SPEC_ENTRY=1`).
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/graphics_2d/directx_resolution_sweep_perf_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.io_runtime.{env_get}
+use std.gc_async_mut.env.platform.{is_windows}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_engine
+}
+
+val WARM_FRAMES: i64 = 1
+val STEADY_FRAMES: i64 = 3
+val ROUNDS: i64 = 3
+val WIDTHS: [i32] = [256, 512, 1280, 1920, 3840]
+val HEIGHTS: [i32] = [256, 512, 720, 1080, 2160]
+
+struct SweepRoundResult:
+    samples: [i64]
+    mismatches: i64
+    device_frames: i64
+
+fn _release(px: [u32]):
+    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(px)
+
+fn _sx(v: i32, w: i32) -> i32:
+    (v * w) / 256
+
+fn _sy(v: i32, h: i32) -> i32:
+    (v * h) / 256
+
+fn _sr(v: i32, w: i32, h: i32) -> i32:
+    (v * (if w < h: w else: h)) / 256
+
+fn make_sweep_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | 0x88u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn draw_sweep_scene(eng: Engine2D, w: i32, h: i32, patch: [u32]):
+    var e = eng
+    e.clear(0xFF101824u32)
+    e.draw_rect_filled(_sx(12, w), _sy(12, h), _sx(100, w), _sy(64, h), 0xFF3B82F6u32)
+    e.draw_rect_filled(_sx(60, w), _sy(40, h), _sx(120, w), _sy(72, h), 0x80EF4444u32)
+    e.draw_rect(_sx(10, w), _sy(10, h), _sx(104, w), _sy(68, h), 0xFFE2E8F0u32)
+    e.draw_rounded_rect(_sx(20, w), _sy(130, h), _sx(110, w), _sy(56, h), _sr(12, w, h), 0xFF10B981u32)
+    e.draw_rounded_rect(_sx(80, w), _sy(148, h), _sx(120, w), _sy(60, h), _sr(14, w, h), 0xCC8B5CF6u32)
+    e.set_clip(_sx(40, w), _sy(30, h), _sx(170, w), _sy(180, h))
+    e.draw_rect_filled(0, 0, w, _sy(48, h), 0x60F59E0Bu32)
+    e.draw_rounded_rect(_sx(30, w), _sy(20, h), _sx(90, w), _sy(60, h), _sr(10, w, h), 0xB0EC4899u32)
+    e.draw_circle_filled(_sx(190, w), _sy(90, h), _sr(28, w, h), 0xFF22D3EEu32)
+    e.draw_circle(_sx(190, w), _sy(90, h), _sr(32, w, h), 0xFFFACC15u32)
+    e.draw_triangle_filled(_sx(120, w), _sy(110, h), _sx(168, w), _sy(172, h), _sx(92, w), _sy(178, h), 0xCC34D399u32)
+    e.draw_line(_sx(44, w), _sy(34, h), _sx(180, w), _sy(190, h), 0xFFFFFFFFu32, 1)
+    e.clear_clip()
+    e.draw_gradient_rect(_sx(180, w), _sy(170, h), _sx(64, w), _sy(64, h), 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.draw_image(_sx(140, w), _sy(16, h), 32, 32, patch)
+    e.draw_image_blend(_sx(156, w), _sy(32, h), 32, 32, patch)
+    e.submit_batch()
+
+fn measure_lane_round(w: i32, h: i32, lane: text, patch: [u32], oracle: [u32], require_device: bool) -> SweepRoundResult:
+    var samples: [i64] = []
+    var mismatches: i64 = 0
+    var device_frames: i64 = 0
+    if lane == "software":
+        var sw = Engine2D.create_with_backend(w, h, "software")
+        var k: i64 = 0
+        while k < WARM_FRAMES:
+            draw_sweep_scene(sw, w, h, patch)
+            val warm = sw.read_pixels_with_source()
+            _release(warm.pixels)
+            k = k + 1
+        var n: i64 = 0
+        while n < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            draw_sweep_scene(sw, w, h, patch)
+            val rb = sw.read_pixels_with_source()
+            samples.push(gpu_perf_now_us() - t0)
+            mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle)
+            _release(rb.pixels)
+            n = n + 1
+        sw.shutdown()
+        return SweepRoundResult(samples: samples, mismatches: mismatches, device_frames: 0)
+
+    val created = Engine2D.create_requested_backend(w, h, lane)
+    expect(created.is_ok()).to_equal(true)
+    if val Ok(live) = created:
+        var eng = live
+        var k: i64 = 0
+        while k < WARM_FRAMES:
+            draw_sweep_scene(eng, w, h, patch)
+            val warm = eng.read_pixels_with_source()
+            _release(warm.pixels)
+            k = k + 1
+        var n: i64 = 0
+        while n < STEADY_FRAMES:
+            val t1 = gpu_perf_now_us()
+            draw_sweep_scene(eng, w, h, patch)
+            val rb = eng.read_pixels_with_source()
+            samples.push(gpu_perf_now_us() - t1)
+            if require_device:
+                expect(rb.source).to_equal("device_readback")
+            if rb.source == "device_readback":
+                device_frames = device_frames + 1
+            mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle)
+            _release(rb.pixels)
+            n = n + 1
+        eng.shutdown()
+    SweepRoundResult(samples: samples, mismatches: mismatches, device_frames: device_frames)
+
+describe "Engine2D DirectX vs Vulkan vs Software resolution sweep":
+    it "sweeps 256x256 through 3840x2160 at 0 px parity and device readback":
+        # @req REQ-2D-OFFLOAD-002
+        val vk_available = backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan"))
+        val dx_available = backend_probe_initialized_or_note(Engine2D.probe_backend_viable("directx"))
+        if not vk_available:
+            print "[perf] dx_sweep vulkan: not exercised (probe not initialized)"
+        if not dx_available:
+            print "[perf] dx_sweep directx: not exercised (probe not initialized)"
+            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("directx lane").to_equal("exercised")
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(vk_available or dx_available).to_equal(true)
+
+        val patch = make_sweep_patch(32, 32)
+        var res_idx: i64 = 0
+        while res_idx < WIDTHS.len().to_i64():
+            val w = WIDTHS[res_idx]
+            val h = HEIGHTS[res_idx]
+            if w >= 1280 and gpu_perf_engine() != "jit":
+                print "[perf] dx_sweep {w}x{h}: not exercised (engine={gpu_perf_engine()}; JIT required for >=1280x720)"
+            else:
+                step("Resolution sweep {w}x{h}")
+                var sw_oracle_eng = Engine2D.create_with_backend(w, h, "software")
+                draw_sweep_scene(sw_oracle_eng, w, h, patch)
+                val oracle = sw_oracle_eng.read_pixels_with_source().pixels
+                sw_oracle_eng.shutdown()
+                expect(oracle.len()).to_equal(w.to_i64() * h.to_i64())
+
+                var sw_samples: [i64] = []
+                var vk_samples: [i64] = []
+                var dx_samples: [i64] = []
+                var sw_mismatches: i64 = 0
+                var vk_mismatches: i64 = 0
+                var dx_mismatches: i64 = 0
+                var vk_device_frames: i64 = 0
+                var dx_device_frames: i64 = 0
+
+                var r: i64 = 0
+                while r < ROUNDS:
+                    val order = if (r % 3) == 0:
+                        ["software", "vulkan", "directx"]
+                    elif (r % 3) == 1:
+                        ["vulkan", "directx", "software"]
+                    else:
+                        ["directx", "software", "vulkan"]
+                    for lane in order:
+                        if lane == "software":
+                            val res = measure_lane_round(w, h, "software", patch, oracle, false)
+                            for s in res.samples:
+                                sw_samples.push(s)
+                            sw_mismatches = sw_mismatches + res.mismatches
+                        elif lane == "vulkan" and vk_available:
+                            val res = measure_lane_round(w, h, "vulkan", patch, oracle, true)
+                            for s in res.samples:
+                                vk_samples.push(s)
+                            vk_mismatches = vk_mismatches + res.mismatches
+                            vk_device_frames = vk_device_frames + res.device_frames
+                        elif lane == "directx" and dx_available:
+                            val res = measure_lane_round(w, h, "directx", patch, oracle, true)
+                            for s in res.samples:
+                                dx_samples.push(s)
+                            dx_mismatches = dx_mismatches + res.mismatches
+                            dx_device_frames = dx_device_frames + res.device_frames
+                    r = r + 1
+
+                val sw_steady_us = gpu_perf_median(sw_samples)
+                val vk_steady_us = if vk_available: gpu_perf_median(vk_samples) else: -1
+                val dx_steady_us = if dx_available: gpu_perf_median(dx_samples) else: -1
+                val vk_permille = if vk_available: gpu_perf_ratio_permille(vk_steady_us, sw_steady_us) else: -1
+                val dx_permille = if dx_available: gpu_perf_ratio_permille(dx_steady_us, sw_steady_us) else: -1
+                val dx_vs_vk_permille = if vk_available and dx_available: gpu_perf_ratio_permille(dx_steady_us, vk_steady_us) else: -1
+
+                print "[perf] dx_sweep {w}x{h}: engine={gpu_perf_engine()} sw_steady_us={sw_steady_us} vk_steady_us={vk_steady_us} dx_steady_us={dx_steady_us} vk_permille={vk_permille} dx_permille={dx_permille} dx_vs_vk_permille={dx_vs_vk_permille} vk_diff={vk_mismatches} dx_diff={dx_mismatches}"
+
+                expect(sw_mismatches).to_equal(0)
+                if vk_available:
+                    expect(vk_mismatches).to_equal(0)
+                    expect(vk_device_frames).to_equal(ROUNDS * STEADY_FRAMES)
+                if dx_available:
+                    expect(dx_mismatches).to_equal(0)
+                    expect(dx_device_frames).to_equal(ROUNDS * STEADY_FRAMES)
+                _release(oracle)
+            res_idx = res_idx + 1

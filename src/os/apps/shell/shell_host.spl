@@ -17,14 +17,11 @@ use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
 use os.services.vfs.vfs.{VfsManager, Filesystem, SeekWhence}
 use std.nogc_sync_mut.binary_io.{bytes_to_string}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_delete, file_read_bytes_result, file_write,
-    file_append_text, file_size, is_dir, dir_create, dir_remove, dir_list_optional, rename_path,
-    env_set_process, cwd_process}
-use std.nogc_sync_mut.io.env_ops.{env_vars}
-use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
-use std.nogc_sync_mut.sosix.process.{sosix_process_run_bounded}
-
-pub const SHELL_HOST_RUN_TIMEOUT_MS = 600000
-pub const SHELL_HOST_RUN_MAX_OUTPUT = 16777216
+    file_append_text, file_size, is_dir, dir_create, dir_remove, dir_list_optional, rename_path}
+export use os.apps.shell.host_runtime.{
+    SHELL_HOST_RUN_TIMEOUT_MS, SHELL_HOST_RUN_MAX_OUTPUT,
+    shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_run
+}
 
 # Open-handle table (handle = index + 1). Module state, not class state:
 # Filesystem trait methods are `fn`, and a pane owns one shell process.
@@ -86,6 +83,13 @@ impl Filesystem for HostFilesystem:
             if not file_write(path, ""): return Err("cannot create: {path}")
         elif not file_exists(path) and not is_dir(path):
             return Err("no such file or directory: {path}")
+        var slot: i64 = 0
+        while slot < _host_open_paths.len():
+            if _host_open_paths[slot] == "":
+                _host_open_paths[slot] = path
+                _host_open_offsets[slot] = 0
+                return Ok((slot + 1) as u64)
+            slot = slot + 1
         _host_open_paths.push(path)
         _host_open_offsets.push(0)
         Ok(_host_open_paths.len() as u64)
@@ -94,9 +98,10 @@ impl Filesystem for HostFilesystem:
         val idx = _host_slot(handle)?
         val all = file_read_bytes_result(_host_open_paths[idx])?
         val start = _host_open_offsets[idx] as i64
-        if start >= all.len(): return Ok([])
-        var end = start + size as i64
-        if end > all.len(): end = all.len()
+        if start < 0 or start >= all.len(): return Ok([])
+        val remaining = all.len() - start
+        val take: i64 = if size > (remaining as u64): remaining else: size as i64
+        val end = start + take
         _host_open_offsets[idx] = end as u64
         Ok(all.slice(start, end))
 
@@ -109,20 +114,27 @@ impl Filesystem for HostFilesystem:
     fn close(handle: u64) -> Result<bool, text>:
         val idx = _host_slot(handle)?
         _host_open_paths[idx] = ""
+        _host_open_offsets[idx] = 0
         Ok(true)
 
     fn seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>:
         val idx = _host_slot(handle)?
         match whence:
             SeekWhence.Set:
+                if offset < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = offset as u64
                 Ok(offset as u64)
             SeekWhence.Cur:
                 val next = _host_open_offsets[idx] as i64 + offset
+                if next < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = next as u64
                 Ok(next as u64)
             SeekWhence.End:
                 val next = file_size(_host_open_paths[idx]) + offset
+                if next < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = next as u64
                 Ok(next as u64)
 
@@ -175,26 +187,4 @@ pub fn shell_host_vfs() -> VfsManager:
     vfs.mount("/", "hostfs", "host", false, HostFilesystem.new())
     vfs
 
-# The host environment as shell env pairs ([] when unreadable).
-pub fn shell_host_env() -> [(text, text)]:
-    val vars = unsafe(capabilities: [ffi]):
-        env_vars()
-    vars ?? []
-
-pub fn shell_host_cwd() -> text:
-    cwd_process()
-
-# Keep the host process cwd in step with `cd`, so launched programs see it.
-pub fn shell_host_chdir(path: text) -> bool:
-    env_set_cwd_raw(path)
-
-pub fn shell_host_export(key: text, value: text) -> bool:
-    env_set_process(key, value)
-
-# Launch a host program through the SOSIX process facade; returns
-# (stdout, stderr, exit_code). Resolution uses the host PATH.
-pub fn shell_host_run(command: text, args: [text]) -> (text, text, i64):
-    sosix_process_run_bounded(command, args, SHELL_HOST_RUN_TIMEOUT_MS, SHELL_HOST_RUN_MAX_OUTPUT)
-
-export HostFilesystem, SHELL_HOST_RUN_TIMEOUT_MS, SHELL_HOST_RUN_MAX_OUTPUT
-export shell_host_vfs, shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_run
+export HostFilesystem, shell_host_vfs

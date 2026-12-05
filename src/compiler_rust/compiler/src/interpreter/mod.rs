@@ -26,7 +26,7 @@ pub(crate) use crate::interpreter_unit::*;
 #[path = "../interpreter_state.rs"]
 mod interpreter_state;
 pub(crate) use interpreter_state::{
-    decode_import_binding_marker, decode_module_namespace_marker, flatten_owner_mangled_name, FLATTEN_OWNER_SYMBOL_PREFIX, clear_moved_vars, const_trace, const_trace_target,
+    decode_import_binding_marker, decode_module_namespace_marker, flatten_owner_mangled_name, flatten_owner_source_name, FLATTEN_OWNER_SYMBOL_PREFIX, clear_moved_vars, const_trace, const_trace_target,
     get_aop_config, get_di_config, mark_as_moved, set_aop_config, set_di_config, ExecutionMode,
     debug_call_stack_snapshot, field_access_debug_enabled, note_enum_payload_function, note_enum_payload_function_opt,
 };
@@ -52,6 +52,7 @@ pub use interpreter_state::{
     // Stack overflow detection
     is_stack_overflow_detection_enabled,
     push_call_depth,
+    recursion_depth_budget,
     set_max_recursion_depth,
     set_stack_overflow_detection_enabled,
     reset_recursion_depth,
@@ -113,7 +114,7 @@ pub(crate) mod place;
 // Node execution
 mod node_exec;
 pub(crate) use node_exec::{
-    coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment,
+    coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
     exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
@@ -192,12 +193,14 @@ pub(crate) use module_cache::bump_registry_generation;
 pub use module_cache::{
     clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_flattened_owner_class,
     record_flattened_owner_enum, refresh_cached_class, resolve_class_for_instance, resolve_class_for_receiver,
-    resolve_class_in_scope,
+    resolve_class_in_scope, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
 };
+pub(crate) use module_cache::{class_identity_matches, note_renamed_class, renamed_classes_present, class_name_owned_elsewhere, class_name_is_shared, note_enum_owner, enum_name_owned_elsewhere, enum_name_is_shared, enum_name_declared, enum_declared_by, enum_static_key, shared_enum_statics_present, note_shared_enum_static, is_shared_enum_static, owner_module_def, class_slot_key, with_exec_owner, clear_owner_qualified_classes, enable_owner_qualified_classes};
+pub(crate) use module_cache::owned_class_candidates;
 pub use module_cache::clear_module_cache;
 pub use module_cache::{clear_probe_source_cache, probe_source_cached};
 pub use module_cache::{
-    clear_parsed_source_cache, parsed_source_cache_len, shared_source, shared_source_for_target, shared_source_seed,
+    clear_parsed_source_cache, parsed_source_cache_len, shared_source, shared_source_for_target, shared_source_reuse, shared_source_seed,
     shared_source_lookup, shared_source_lookup_for_target, SharedSource,
 };
 pub(crate) use module_cache::take_shared_ast;
@@ -232,6 +235,7 @@ pub use interpreter_eval::PRELUDE_UNSHADOWABLE;
 // applying runtime function decorators.
 pub(crate) use interpreter_eval::call_value_with_args;
 pub(crate) use interpreter_eval::initialize_extern_functions;
+pub(crate) use interpreter_eval::record_resolved_import_binding;
 
 #[path = "../interpreter_method/mod.rs"]
 mod interpreter_method;
@@ -240,7 +244,7 @@ pub(crate) use interpreter_method::{
     eval_bdd_matcher_on_values, evaluate_call_args, find_and_exec_method_with_self, find_and_exec_method_with_self_owned,
     exec_resolved_method_with_self_owned_values, resolve_object_method, ResolvedMethod, shared_text_is_ascii, text_cp_len,
 };
-pub(crate) use interpreter_method::{lookup_class_method_index, lookup_impl_method_index};
+pub(crate) use interpreter_method::{dict_read_method_on_values, lookup_class_method_index, lookup_impl_method_index};
 use interpreter_method::{evaluate_negated_bdd_matcher, is_argless_bdd_matcher, peel_bdd_matcher_receiver};
 pub use interpreter_method::clear_pinned_strings;
 mod macros;

@@ -137,3 +137,45 @@ risk baselining other sessions' in-flight changes.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 main-gate debt ledger; bookkeeping record, not a per-lane fix.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-verification:**
+  - **Offender 1 (guard wiring & `check-context-pack-reduces.shs`):** Resolved. `check-context-pack-reduces.shs` is wired in `.github/workflows/aot-lane-fences.yml:159` and passes (`PASS — 5 file(s) packed, worst reduction 88.0%`, exit 0). After clearing 10 unwired guards and 5 stale opt-out/baseline entries in this lane, `sh scripts/check/check-guard-wiring.shs` now passes (`PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned, 587 baselined, 0 NEW unwired`, exit 0).
+  - **2026-09-01 `push-must-check` ledger staleness:** Resolved. Simulated `sh scripts/check/check-push-must-pass.shs --from-pre-push-hook` over `HEAD~1..HEAD` passes (`PASS — 1 ref(s) range-gated: 16 blocking gate(s) checked in 2165ms total, bootstrap ledger validated`, exit 0).
+  - **Offender 2 (`check-repo-hygiene.shs`):** Still RED with `Violations: 89` (forbidden-extension debt) and 2 numbered artifacts (`sdk-observer-evidence-v1.shs`, `host_acceptance_config_v1.spl`).
+  - Status remains `open` for the remaining repo-hygiene debt.
+
+## Update 2026-11-30 — p3-w3 lane (Windows x86_64, base `3c31accdba0`, release/1.0.0)
+
+**Still OPEN.** Hygiene is still red, and the gate is now fast enough to say so on Windows.
+
+- **The gate could not finish on this host.** `check-repo-hygiene.shs` hit the
+  600 s and 1200 s timeouts (rc=124) because of per-item process spawns.
+  Fixed in this lane:
+  - forbidden-extension fingerprints now come from one batched `sha256sum`
+    (170 files: >600 s before, 3.6 s after). Rows are normalised and the step
+    fails closed if the path set differs.
+  - the `src/lib` dir-naming check is one `grep` (7.9 s), replacing three spawns per
+    directory over ~700 directories. That loop was not timed alone. The measured
+    effect of both fixes together: full gate rc=124 at 1200 s before, rc=1 at 974 s after.
+  - Selftest: 19/19 with `MSYS=winsymlinks:nativestrict`. Default `ln -s`
+    copies files on this host, so the 3 symlink fixtures fail without it.
+- **Full gate verdict at tip:** `rc=1` in 16m14s, `Violations: 130`:
+  - 125 tracked `.py`/`.sh` files that are not in the exact-hash baseline
+    (e.g. `scripts/check/phase4-*.py`, `tools/claude-plugin/*/build.sh`,
+    `test/05_perf/cross_language_suite/workloads/*/bench.py`);
+  - 4 stale baseline rows: `scripts/bootstrap/run-process-group-bounded-log-windows.py`,
+    `scripts/bootstrap/stage4-tools-only.sh`, `scripts/check/compiled-check-tree.py`,
+    `scripts/bootstrap/bootstrap-windows.sh`;
+  - 1 numbered-artifact `--changed-from` failure against the merge-base with
+    `origin/main`: `security_sso_qualification_report_v1.md`,
+    `sdk-observer-evidence-v1.shs`, `host_acceptance_config_v1.spl`,
+    `caret_ssh_inspect_v1.spl`.
+
+  This differs from the 2026-11-29 Linux count (89). The cause was not
+  established. The baseline was **not** regenerated, since that would hide the debt.
+- **Offender 1 (guard wiring):** `check-guard-wiring.shs` selftest passed
+  45/45, but the scan hit the 1500 s timeout on this host. Only the
+  2026-11-29 Linux PASS stands as evidence.

@@ -209,7 +209,7 @@ in app code:
   DSL bakes profiles into style tokens (`common.ui.design_tokens`,
   `common.ui.glass.tokens`, `common.ui.ios.theme`, …).
   For the **web/Tauri/mobile** backends the same `profile.spl` breakpoints
-  (compact `<= 600`, regular `<= 1200`, expanded `> 1200`) are emitted as
+  (width: compact `< 600`, regular `600–839`, expanded `>= 840`; height: compact `< 480`, regular `480–899`, expanded `>= 900`) are emitted as
   responsive `@media` CSS by `generate_css`, so the webview applies the size
   class client-side from its real device width (single column, 16px base font
   and 44px touch targets on phones). See

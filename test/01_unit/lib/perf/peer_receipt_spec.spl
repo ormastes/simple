@@ -1,0 +1,100 @@
+# @cover src/lib/common/spec/evidence/format/peer_receipt.spl 80%
+"""
+## Purpose and audience
+Unit contract for the cross-language peer-ratio receipt reader used by the
+native, compiler and interpreter peer-ratio perf specs. It parses the three
+receipt schemas the perf harnesses write (`cross-language-suite-v1`,
+`cross-language-full-matrix-v1`, `interp-jit-vs-bun-python-v1`), computes
+integer per-mille ratios of Simple against a named peer or the fastest of a
+peer set, and names every reason a ratio cannot be trusted.
+Category: Testing. Audience: perf maintainers.
+## Operator workflow
+SIMPLE_LIB=$PWD/src <simple> test test/01_unit/lib/perf/peer_receipt_spec.spl
+## Compatibility and limitations
+Pure text parsing; no process launch, no file I/O.
+## Verification guidance and troubleshooting
+A RED here means the peer-ratio specs would compute or reject ratios wrongly;
+fix the reader before trusting any ratchet verdict.
+"""
+# @manual_section: Peer receipt reader
+
+use std.spec.*
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerReceipt, PeerRatio, peer_receipt_parse, peer_receipt_header,
+    peer_ratio_p50, peer_ratio_rss, peer_best_ratio, peer_table_rows,
+    peer_provenance_error
+}
+
+val SUITE = "schema: cross-language-suite-v1\nruns: 2\ncc_path: \"/usr/bin/clang\"\ncc_kind: \"clang\"\nsimple_sha256: \"abc\"\nsimple_admission: \"bootstrap-seed\"\n\nmetrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|\n    fannkuch, simple_native, complete, 1, 3000, 1, 1500, 9, \"fannkuch=8629,30\", \"bootstrap-seed\"\n    fannkuch, c, complete, 1, 1000, 1, 1000, 9, \"fannkuch=8629,30\", \"measured\"\n    fannkuch, go, complete, 1, 1500, 1, 1600, 9, \"fannkuch=8629,30\", \"measured\"\n    fannkuch, rust, unavailable, 0, 0, 0, 0, 0, \"none\", \"rustc-not-found\"\n    fannkuch, python, complete, 1, 2000, 1, 1, 9, \"fannkuch=1,1\", \"measured\"\n    fannkuch, java, complete, 1, 0, 1, 1, 9, \"fannkuch=8629,30\", \"measured\"\n"
+
+val MATRIX = "schema: cross-language-full-matrix-v1\n\ntoolchains |lang, status, binary_path, sha256, version, admission, runtime_bytes|\n    c, available, \"/usr/bin/clang\", \"aa\", \"clang version 23.1.0\", \"detected\", 1\n\nmetrics |workload, lang, phase, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, scratch_bytes, checksum, reason|\n    compile_tiny, simple_native, compile, complete, 1, 9, 2000, 9, 400, 23, 0, \"none\", \"measured\"\n    compile_tiny, c, compile, complete, 3, 9, 1000, 9, 100, 9, 0, \"none\", \"measured\"\n\nphases |workload, lang, phase, ms, rss_kib|\n    compile_tiny, simple_native, parse, 12, 400\n"
+
+val INTERP = "schema: interp-jit-vs-bun-python-v1\n\nmetrics |workload, target, phase, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, runtime_bytes, artifact_bytes, scratch_bytes, residual_temp_bytes, checksum, reason|\n    run_fib, simple_interp_jit, run, complete, 3, 9, 4000, 9, 40000, 1, 0, 0, 0, \"fib30=832040\", \"measured\"\n    run_fib, python, run, complete, 3, 9, 8000, 9, 10000, 1, 0, 0, 0, \"fib30=832040\", \"measured\"\n"
+
+describe "Peer receipt reader":
+    it "parses the suite schema and keeps quoted checksums that contain commas":
+        step("Parse a suite receipt whose checksum is \"fannkuch=8629,30\"")
+        val r = peer_receipt_parse(SUITE)
+        expect(r.error).to_equal("")
+        expect(r.schema).to_equal("cross-language-suite-v1")
+        expect(r.rows.len()).to_equal(6)
+        expect(peer_receipt_header(r, "cc_kind")).to_equal("clang")
+
+    it "computes an integer per-mille ratio against one peer":
+        val r = peer_receipt_parse(SUITE)
+        val ratio = peer_ratio_p50(r, "fannkuch", "simple_native", "c", "")
+        expect(ratio.error).to_equal("")
+        expect(ratio.permille).to_equal(3000)
+        expect(ratio.peer).to_equal("c")
+        val rss = peer_ratio_rss(r, "fannkuch", "simple_native", "c", "")
+        expect(rss.permille).to_equal(1500)
+
+    it "picks the fastest complete peer and skips an unavailable one":
+        val r = peer_receipt_parse(SUITE)
+        val best = peer_best_ratio(r, "fannkuch", "simple_native", ["rust", "go", "c"], "")
+        expect(best.error).to_equal("")
+        expect(best.peer).to_equal("c")
+        expect(best.permille).to_equal(3000)
+
+    it "names a missing peer, a checksum mismatch, and a zero sample":
+        val r = peer_receipt_parse(SUITE)
+        expect(peer_ratio_p50(r, "fannkuch", "simple_native", "bun", "").error).to_equal("missing-row:fannkuch/bun")
+        expect(peer_ratio_p50(r, "fannkuch", "simple_native", "rust", "").error).to_equal("row-not-complete:fannkuch/rust=unavailable")
+        expect(peer_ratio_p50(r, "fannkuch", "simple_native", "python", "").error).to_equal("checksum-mismatch:fannkuch/python")
+        expect(peer_ratio_p50(r, "fannkuch", "simple_native", "java", "").error).to_equal("invalid-sample:fannkuch/java")
+        expect(peer_best_ratio(r, "fannkuch", "simple_native", ["rust", "bun"], "").error).to_equal("no-peer-available:fannkuch")
+
+    it "rejects an unknown schema and an empty receipt":
+        expect(peer_receipt_parse("schema: something-else-v9\n").error).to_equal("unknown-schema:something-else-v9")
+        expect(peer_receipt_parse("").error).to_equal("missing-schema")
+
+    it "names missing provenance and a gcc C peer":
+        val ok = peer_receipt_parse(SUITE)
+        expect(peer_provenance_error(ok)).to_equal("")
+        val gcc = peer_receipt_parse(SUITE.replace("cc_kind: \"clang\"", "cc_kind: \"gcc\""))
+        expect(peer_provenance_error(gcc)).to_equal("gcc-c-peer")
+        val bare = peer_receipt_parse(SUITE.replace("simple_sha256: \"abc\"\n", ""))
+        expect(peer_provenance_error(bare)).to_equal("missing-provenance:simple_sha256")
+
+    it "reads the full-matrix phase column and extra tables":
+        val r = peer_receipt_parse(MATRIX)
+        expect(r.error).to_equal("")
+        val ratio = peer_ratio_p50(r, "compile_tiny", "simple_native", "c", "compile")
+        expect(ratio.permille).to_equal(2000)
+        val phases = peer_table_rows(MATRIX, "phases")
+        expect(phases.len()).to_equal(1)
+        expect(phases[0][3]).to_equal("12")
+
+    it "drops a trailing comment from a table row":
+        val rows = peer_table_rows("time_ratio |workload, max_permille|\n    nbody, 505703    # measured 337135\n", "time_ratio")
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].len()).to_equal(2)
+        expect(rows[0][1]).to_equal("505703")
+
+    it "reads the interpreter schema keyed by target":
+        val r = peer_receipt_parse(INTERP)
+        expect(r.error).to_equal("")
+        val ratio = peer_ratio_p50(r, "run_fib", "simple_interp_jit", "python", "run")
+        expect(ratio.permille).to_equal(500)
+        val rss = peer_ratio_rss(r, "run_fib", "simple_interp_jit", "python", "run")
+        expect(rss.permille).to_equal(4000)

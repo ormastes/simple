@@ -1,0 +1,242 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl 80%
+"""
+## Purpose and audience
+Unit specification for the generic JavaScript DOM bridge in
+`std.gc_async_mut.web.browser_session` covering `[role="tab"]` and
+`[role="tabpanel"]` selectors, `Array.prototype.slice.call(querySelectorAll(...))`,
+`setAttribute`/`removeAttribute`, `focus()`/`blur()`/`document.activeElement`,
+and bidirectional `tabIndex` and `hidden` reflection required by
+`examples/06_io/ui/browser_common_elements_showcase.html`.
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomIdentityIndex, DomNodeRoute
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_attr, be_dom_has_attr, be_dom_node_for_route
+}
+
+fn _tab_bridge_index(session: BrowserSession) -> DomIdentityIndex:
+    match session.current_dom_identity_index():
+        Some(index): index
+        nil: fail("Expected BrowserSession document identity index")
+
+fn _tab_bridge_route(session: BrowserSession, author_id: text) -> DomNodeRoute:
+    match _tab_bridge_index(session).route_for_author_id(author_id):
+        Some(route): route
+        nil: fail("Expected indexed route for #{author_id}")
+
+fn _tab_bridge_node(session: BrowserSession, author_id: text) -> BeDomNode:
+    val index = _tab_bridge_index(session)
+    val route = _tab_bridge_route(session, author_id)
+    match be_dom_node_for_route(session.dom_root(), index, route):
+        Some(node): node
+        nil: fail("Expected live DOM node for #{author_id}")
+
+fn _showcase_tab_fixture_html() -> text:
+    "<!doctype html><html><head><title>Showcase Tabs</title><style>" +
+    ".tabs button[aria-selected=\"true\"] {{ background: #4f46e5; }}" +
+    "[role=\"tabpanel\"][hidden] {{ display: none; }}" +
+    "</style></head><body>" +
+    "<nav class=\"tabs\" role=\"tablist\">" +
+    "<button role=\"tab\" id=\"tab-overview\" aria-controls=\"panel-overview\" aria-selected=\"true\" tabindex=\"0\">Overview</button>" +
+    "<button role=\"tab\" id=\"tab-html\" aria-controls=\"panel-html\" aria-selected=\"false\" tabindex=\"-1\">HTML</button>" +
+    "<button role=\"tab\" id=\"tab-css-layout\" aria-controls=\"panel-css-layout\" aria-selected=\"false\" tabindex=\"-1\">CSS Layout</button>" +
+    "<button role=\"tab\" id=\"tab-evidence\" aria-controls=\"panel-evidence\" aria-selected=\"false\" tabindex=\"-1\">Evidence</button>" +
+    "</nav>" +
+    "<main>" +
+    "<section id=\"panel-overview\" role=\"tabpanel\" aria-labelledby=\"tab-overview\"><p>Overview body</p></section>" +
+    "<section id=\"panel-html\" role=\"tabpanel\" aria-labelledby=\"tab-html\" hidden><p>HTML body</p></section>" +
+    "<section id=\"panel-css-layout\" role=\"tabpanel\" aria-labelledby=\"tab-css-layout\" hidden><p>Layout body</p></section>" +
+    "<section id=\"panel-evidence\" role=\"tabpanel\" aria-labelledby=\"tab-evidence\" hidden><p>Evidence body</p></section>" +
+    "</main>" +
+    "<script>" +
+    "(function () {{ " +
+    "var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=\"tab\"]')); " +
+    "var panels = Array.prototype.slice.call(document.querySelectorAll('[role=\"tabpanel\"]')); " +
+    "function focusTab(index) {{ " +
+    "tabs.forEach(function (tab, i) {{ tab.tabIndex = i === index ? 0 : -1; }}); " +
+    "tabs[index].focus(); " +
+    "}} " +
+    "function activate(index) {{ " +
+    "tabs.forEach(function (tab, i) {{ tab.setAttribute('aria-selected', i === index ? 'true' : 'false'); }}); " +
+    "panels.forEach(function (panel, i) {{ panel.hidden = i !== index; }}); " +
+    "focusTab(index); " +
+    "}} " +
+    "tabs.forEach(function (tab, index) {{ " +
+    "tab.addEventListener('click', function () {{ activate(index); }}); " +
+    "tab.addEventListener('keydown', function (event) {{ " +
+    "var next = index; " +
+    "if (event.key === 'ArrowRight') next = (index + 1) % tabs.length; " +
+    "else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length; " +
+    "else if (event.key === 'Home') next = 0; " +
+    "else if (event.key === 'End') next = tabs.length - 1; " +
+    "else if (event.key === 'Enter' || event.key === ' ') {{ activate(index); return; }} " +
+    "else return; " +
+    "event.preventDefault(); " +
+    "focusTab(next); " +
+    "}}); " +
+    "}}); " +
+    "}}());" +
+    "</script></body></html>"
+
+describe "BrowserSession generic JS DOM tab bridge":
+
+    it "supports attribute selectors, Array.prototype.slice.call, focus/blur, activeElement, tabIndex, and hidden reflection":
+        step("Open document with tabs, panels, and interactive/non-interactive controls")
+        var session = BrowserSession.new()
+        val opened = session.open_html(
+            "https://example.test/dom-bridge-primitives",
+            "<html><head><title>Init</title></head><body>" +
+            "<button role=\"tab\" id=\"t0\" aria-selected=\"true\" tabindex=\"0\">Tab 0</button>" +
+            "<button role=\"tab\" id=\"t1\" aria-selected=\"false\" tabindex=\"-1\">Tab 1</button>" +
+            "<section id=\"p0\" role=\"tabpanel\">Panel 0</section>" +
+            "<section id=\"p1\" role=\"tabpanel\" hidden>Panel 1</section>" +
+            "<div id=\"box\">Box</div>" +
+            "</body></html>"
+        )
+        expect(opened.is_ok()).to_equal(true)
+
+        step("Verify querySelectorAll attribute selectors, Array.prototype.slice.call, tabIndex defaults, hidden, and activeElement")
+        val check_res = session.eval_script(
+            "var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=\"tab\"]')); " +
+            "var p1 = document.getElementById('p1'); " +
+            "var p0 = document.getElementById('p0'); " +
+            "var box = document.getElementById('box'); " +
+            "var btn = document.createElement('button'); " +
+            "var dv = document.createElement('div'); " +
+            "var initialActiveIsBody = (document.activeElement === document.body); " +
+            "tabs[1].focus(); " +
+            "var activeAfterFocus = document.activeElement ? document.activeElement.id : ''; " +
+            "tabs[1].blur(); " +
+            "var activeAfterBlurIsBody = (document.activeElement === document.body); " +
+            "tabs[0].focus(); " +
+            "tabs[0].setAttribute('aria-selected', 'false'); " +
+            "tabs[1].setAttribute('aria-selected', 'true'); " +
+            "tabs[0].tabIndex = -1; " +
+            "tabs[1].tabIndex = 0; " +
+            "p0.hidden = true; " +
+            "p1.hidden = false; " +
+            "p1.setAttribute('data-revealed', 'yes'); " +
+            "document.title = [tabs.length, p0.hidden, p1.hidden, p1.hasAttribute('hidden'), box.tabIndex, btn.tabIndex, dv.tabIndex, initialActiveIsBody, activeAfterFocus, activeAfterBlurIsBody, tabs[1].getAttribute('aria-selected'), tabs[1].getAttribute('tabindex')].join('|');"
+        )
+        expect(check_res.is_ok()).to_equal(true)
+        expect(session.current_title).to_equal(
+            "2|true|false|false|-1|0|-1|true|t1|true|true|0"
+        )
+
+        step("Verify synced BeDomNode reflects hidden, tabIndex, aria-selected, and single data-focused target without stale hidden re-addition")
+        val t0 = _tab_bridge_node(session, "t0")
+        val t1 = _tab_bridge_node(session, "t1")
+        val p0 = _tab_bridge_node(session, "p0")
+        val p1 = _tab_bridge_node(session, "p1")
+        val box = _tab_bridge_node(session, "box")
+        expect(be_dom_get_attr(t0, "aria-selected")).to_equal("false")
+        expect(be_dom_get_attr(t0, "tabindex")).to_equal("-1")
+        expect(be_dom_has_attr(t0, "data-focused")).to_equal(true)
+        expect(be_dom_get_attr(t1, "aria-selected")).to_equal("true")
+        expect(be_dom_get_attr(t1, "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(t1, "data-focused")).to_equal(false)
+        expect(be_dom_has_attr(p0, "hidden")).to_equal(true)
+        expect(be_dom_has_attr(p1, "hidden")).to_equal(false)
+        expect(be_dom_get_attr(p1, "data-revealed")).to_equal("yes")
+        expect(be_dom_has_attr(box, "tabindex")).to_equal(false)
+
+        step("Verify setAttribute('hidden', '') and removeAttribute('hidden') and removeAttribute('tabindex') round-trip")
+        expect(session.eval_script(
+            "document.getElementById('p1').setAttribute('hidden', ''); " +
+            "document.getElementById('p0').removeAttribute('hidden'); " +
+            "document.getElementById('t0').removeAttribute('tabindex'); " +
+            "document.title = String(document.getElementById('p1').hidden) + '|' + String(document.getElementById('p0').hidden) + '|' + String(document.getElementById('t0').tabIndex);"
+        ).is_ok()).to_equal(true)
+        expect(session.current_title).to_equal("true|false|0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "p1"), "hidden")).to_equal(true)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "p0"), "hidden")).to_equal(false)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "t0"), "tabindex")).to_equal(false)
+
+    it "runs the showcase tab script for click, ArrowRight, Enter, End, Space, Home, and ArrowLeft":
+        step("Open the showcase-style tablist document")
+        var session = BrowserSession.new()
+        val opened = session.open_html(
+            "https://example.test/showcase-tabs",
+            _showcase_tab_fixture_html()
+        )
+        expect(opened.is_ok()).to_equal(true)
+
+        step("Verify initial DOM state before interaction")
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-overview"), "aria-selected")).to_equal("true")
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "aria-selected")).to_equal("false")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-overview"), "hidden")).to_equal(false)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-html"), "hidden")).to_equal(true)
+
+        step("Click tab-html and verify aria-selected, tabindex, focus, and panel hidden reflection")
+        val click_html = session.dispatch_dom_event_route(
+            _tab_bridge_route(session, "tab-html"), "click", true, true
+        )
+        expect(click_html.is_ok()).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-overview"), "aria-selected")).to_equal("false")
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-overview"), "tabindex")).to_equal("-1")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-overview"), "data-focused")).to_equal(false)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "aria-selected")).to_equal("true")
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-html"), "data-focused")).to_equal(true)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-overview"), "hidden")).to_equal(true)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-html"), "hidden")).to_equal(false)
+
+        step("Press ArrowRight (39) on tab-html to rove focus to tab-css-layout without changing active panel")
+        val arrow_right = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-html")), 39, true, false
+        ).unwrap()
+        expect(arrow_right.event.default_prevented).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "tabindex")).to_equal("-1")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-html"), "data-focused")).to_equal(false)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-css-layout"), "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-css-layout"), "data-focused")).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "aria-selected")).to_equal("true")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-html"), "hidden")).to_equal(false)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-css-layout"), "hidden")).to_equal(true)
+
+        step("Press Enter (13) on tab-css-layout to activate panel-css-layout")
+        val enter_css = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-css-layout")), 13, true, false
+        )
+        expect(enter_css.is_ok()).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-css-layout"), "aria-selected")).to_equal("true")
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-html"), "aria-selected")).to_equal("false")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-html"), "hidden")).to_equal(true)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-css-layout"), "hidden")).to_equal(false)
+
+        step("Press End (35) then Space (32) to focus and activate tab-evidence")
+        val end_key = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-css-layout")), 35, true, false
+        ).unwrap()
+        expect(end_key.event.default_prevented).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-evidence"), "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-evidence"), "data-focused")).to_equal(true)
+        val space_key = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-evidence")), 32, true, false
+        )
+        expect(space_key.is_ok()).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-evidence"), "aria-selected")).to_equal("true")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-evidence"), "hidden")).to_equal(false)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "panel-css-layout"), "hidden")).to_equal(true)
+
+        step("Press Home (36) then ArrowLeft (37) to wrap roving focus back to tab-evidence")
+        val home_key = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-evidence")), 36, true, false
+        ).unwrap()
+        expect(home_key.event.default_prevented).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-overview"), "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-overview"), "data-focused")).to_equal(true)
+        val arrow_left = session.dispatch_dom_keyboard_code_event(
+            Some(_tab_bridge_route(session, "tab-overview")), 37, true, false
+        ).unwrap()
+        expect(arrow_left.event.default_prevented).to_equal(true)
+        expect(be_dom_get_attr(_tab_bridge_node(session, "tab-evidence"), "tabindex")).to_equal("0")
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-evidence"), "data-focused")).to_equal(true)
+        expect(be_dom_has_attr(_tab_bridge_node(session, "tab-overview"), "data-focused")).to_equal(false)

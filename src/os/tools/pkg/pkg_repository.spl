@@ -4,7 +4,9 @@
 use os.tools.pkg.pkg_manifest.{PackageManifest, parse_manifest}
 use os.userlib.fs.{read_text, write_text}
 use os.userlib.net.{IpAddr, SockAddr, Socket, socket, connect, send, recv}
-use app.ui.web.tls_client.{TlsClient}
+use app.ui.web.tls_client.{TlsClient, tls_client_close_runtime}
+
+extern fn rt_bytes_to_text(data: [u8]) -> text
 
 struct Repository:
     name: text
@@ -15,7 +17,18 @@ struct PackageIndex:
 
 fn load_repositories() -> Result<[Repository], text>:
     """Load repository list from /etc/pkg/repos.sdn."""
-    val content = read_text("/etc/pkg/repos.sdn")
+    repositories_from_index(read_text("/etc/pkg/repos.sdn"))
+
+fn repositories_from_index(read: Result<text, text>) -> Result<[Repository], text>:
+    """Parse a repos.sdn read result.
+
+    A read error is treated exactly like an empty index, on purpose: a fresh
+    system has no /etc/pkg/repos.sdn, and pkg must still find the local
+    repository rather than fail. Malformed lines are skipped, not reported.
+    """
+    val content = match read:
+        Ok(body): body
+        Err(_): ""
     if content == "":
         return Result.Ok([Repository(name: "local", url: "/pkg/repo/local")])
 
@@ -86,14 +99,14 @@ fn _http_get(host: text, port: i32, path: text) -> Result<text, text>:
                         return Result.Err("connect: {msg}")
 
                     val request = "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-                    val send_result = send(sock, request.as_bytes())
+                    val send_result = send(sock, request.bytes())
                     if val Err(msg) = send_result:
                         return Result.Err("send: {msg}")
 
                     val recv_result = recv(sock, 65536)
                     match recv_result:
                         Ok(bytes):
-                            val raw = bytes.as_text()
+                            val raw = rt_bytes_to_text(bytes)
                             val separator = "\r\n\r\n"
                             val sep_idx = raw.index_of(separator)
                             if sep_idx >= 0:
@@ -114,11 +127,13 @@ fn _https_get(host: text, port: i32, path: text) -> Result<text, text>:
             val request = "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
             val write_result = TlsClient.write(handle, request)
             if val Err(msg) = write_result:
-                TlsClient.close(handle)
+                if handle > 0:
+                    tls_client_close_runtime(handle)
                 return Result.Err("TLS write: {msg}")
 
             val read_result = TlsClient.read(handle, 65536)
-            TlsClient.close(handle)
+            if handle > 0:
+                tls_client_close_runtime(handle)
             match read_result:
                 Ok(raw):
                     val separator = "\r\n\r\n"

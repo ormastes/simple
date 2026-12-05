@@ -109,14 +109,7 @@ fn _cbd_rb() -> text:
     char_from_code(125)
 
 fn _cbd_join(items: [text], sep: text) -> text:
-    var out = ""
-    var first = true
-    for item in items:
-        if not first:
-            out = out + sep
-        out = out + item
-        first = false
-    out
+    items.join(sep)
 
 fn _cbd_text_list_eq(lhs: [text], rhs: [text]) -> bool:
     if lhs.len() != rhs.len():
@@ -666,6 +659,8 @@ fn _cbd_json_read_entries_array(tokens: [(text, text)], pos: i64) -> Result<([Pe
         val pair = _cbd_json_read_entry(tokens, p)?
         out.push(pair.0)
         p = pair.1
+        # Independent bound: an entry has 13 keys, so more than 16384 entries
+        # already exceed the 1 MiB size limit checked first.
         if out.len() > 16384:
             return Err("perf-baseline-json-entries-limit-exceeded")
         if p >= tokens.len():
@@ -683,8 +678,6 @@ fn parse_baseline_json_v1(raw: text) -> Result<PerfBaselineSnapshotV1, text>:
     if raw.trim() == "" or raw.byte_len() > 1048576:
         return Err("perf-baseline-json-size-invalid")
     val tokens = json_tokenize(raw)
-    if tokens.len() == 0:
-        return Err("perf-baseline-json-empty")
     for tok in tokens:
         if tok.0 == "INVALID":
             return Err("perf-baseline-json-invalid-token:" + tok.1)
@@ -784,6 +777,17 @@ fn parse_baseline_auto_v1(raw: text, path_hint: text) -> Result<PerfBaselineSnap
 # Differential Baseline Comparison (§12.5, C16, PERF-COST-002)
 # ============================================================================
 
+fn _cbd_entry_key(function_id: text, resource: PerfResourceDimension) -> text:
+    function_id + "\u0000" + resource.name()
+
+fn _cbd_index_entries(entries: [PerfBaselineEntryV1]) -> Dict<text, PerfBaselineEntryV1>:
+    var idx: Dict<text, PerfBaselineEntryV1> = {}
+    for entry in entries:
+        val k = _cbd_entry_key(entry.function_id, entry.resource)
+        if not idx.contains_key(k):
+            idx[k] = entry
+    idx
+
 fn _cbd_find_entry(
     entries: [PerfBaselineEntryV1],
     function_id: text,
@@ -792,7 +796,7 @@ fn _cbd_find_entry(
     for entry in entries:
         if entry.function_id == function_id and entry.resource == resource:
             return Option.Some(entry)
-    Option.None
+    None
 
 fn _cbd_compare_bounds(base: PerfBaselineEntryV1, curr: PerfBaselineEntryV1) -> i64:
     if curr.max_degree > base.max_degree:
@@ -957,56 +961,59 @@ fn compare_complexity_baselines_v1(
     var imp_cnt = 0
     var unc_cnt = 0
 
+    val baseline_idx = _cbd_index_entries(baseline.entries)
+    val current_idx = _cbd_index_entries(current.entries)
+
     for curr_entry in current.entries:
-        match _cbd_find_entry(baseline.entries, curr_entry.function_id, curr_entry.resource):
-            case Option.Some(base_entry):
-                val delta = _cbd_classify_pair(baseline, current, base_entry, curr_entry)
-                deltas.push(delta)
-                if delta.rule_code == "PERF-COST-002":
-                    warnings.push(delta)
-                match delta.kind:
-                    case BaselineDeltaKindV1.SourceRegression: src_reg = src_reg + 1
-                    case BaselineDeltaKindV1.ModelOrAnalyzerChange: mod_chg = mod_chg + 1
-                    case BaselineDeltaKindV1.CoverageChange: cov_chg = cov_chg + 1
-                    case BaselineDeltaKindV1.ConfigChange: cfg_chg = cfg_chg + 1
-                    case BaselineDeltaKindV1.Improved: imp_cnt = imp_cnt + 1
-                    case BaselineDeltaKindV1.Unchanged: unc_cnt = unc_cnt + 1
-            case Option.None:
-                val kind = BaselineDeltaKindV1.CoverageChange
-                val added_delta = ComplexityBaselineDeltaV1(
-                    function_id: curr_entry.function_id,
-                    resource: curr_entry.resource,
-                    kind: kind,
-                    category_label: kind.category_label(),
-                    rule_code: "",
-                    previous_bound: "absent",
-                    current_bound: curr_entry.bound_expression,
-                    root_dependency_changed: false,
-                    is_hot_path: curr_entry.is_hot_path,
-                    message: "New analyzed function entry in current snapshot (" + curr_entry.bound_expression + ")"
-                )
-                deltas.push(added_delta)
-                cov_chg = cov_chg + 1
+        val curr_key = _cbd_entry_key(curr_entry.function_id, curr_entry.resource)
+        if baseline_idx.contains_key(curr_key):
+            val base_entry = baseline_idx[curr_key]
+            val delta = _cbd_classify_pair(baseline, current, base_entry, curr_entry)
+            deltas.push(delta)
+            if delta.rule_code == "PERF-COST-002":
+                warnings.push(delta)
+            match delta.kind:
+                case BaselineDeltaKindV1.SourceRegression: src_reg = src_reg + 1
+                case BaselineDeltaKindV1.ModelOrAnalyzerChange: mod_chg = mod_chg + 1
+                case BaselineDeltaKindV1.CoverageChange: cov_chg = cov_chg + 1
+                case BaselineDeltaKindV1.ConfigChange: cfg_chg = cfg_chg + 1
+                case BaselineDeltaKindV1.Improved: imp_cnt = imp_cnt + 1
+                case BaselineDeltaKindV1.Unchanged: unc_cnt = unc_cnt + 1
+        else:
+            val kind = BaselineDeltaKindV1.CoverageChange
+            val added_delta = ComplexityBaselineDeltaV1(
+                function_id: curr_entry.function_id,
+                resource: curr_entry.resource,
+                kind: kind,
+                category_label: kind.category_label(),
+                rule_code: "",
+                previous_bound: "absent",
+                current_bound: curr_entry.bound_expression,
+                root_dependency_changed: false,
+                is_hot_path: curr_entry.is_hot_path,
+                message: "New analyzed function entry in current snapshot (" + curr_entry.bound_expression + ")"
+            )
+            deltas.push(added_delta)
+            cov_chg = cov_chg + 1
 
     for base_entry in baseline.entries:
-        match _cbd_find_entry(current.entries, base_entry.function_id, base_entry.resource):
-            case Option.Some(_): pass_do_nothing
-            case Option.None:
-                val kind = BaselineDeltaKindV1.CoverageChange
-                val removed_delta = ComplexityBaselineDeltaV1(
-                    function_id: base_entry.function_id,
-                    resource: base_entry.resource,
-                    kind: kind,
-                    category_label: kind.category_label(),
-                    rule_code: "",
-                    previous_bound: base_entry.bound_expression,
-                    current_bound: "absent",
-                    root_dependency_changed: false,
-                    is_hot_path: base_entry.is_hot_path,
-                    message: "Function entry present in baseline is absent from current snapshot"
-                )
-                deltas.push(removed_delta)
-                cov_chg = cov_chg + 1
+        val base_key = _cbd_entry_key(base_entry.function_id, base_entry.resource)
+        if not current_idx.contains_key(base_key):
+            val kind = BaselineDeltaKindV1.CoverageChange
+            val removed_delta = ComplexityBaselineDeltaV1(
+                function_id: base_entry.function_id,
+                resource: base_entry.resource,
+                kind: kind,
+                category_label: kind.category_label(),
+                rule_code: "",
+                previous_bound: base_entry.bound_expression,
+                current_bound: "absent",
+                root_dependency_changed: false,
+                is_hot_path: base_entry.is_hot_path,
+                message: "Function entry present in baseline is absent from current snapshot"
+            )
+            deltas.push(removed_delta)
+            cov_chg = cov_chg + 1
 
     ComplexityBaselineDiffReportV1(
         baseline_revision: baseline.source_revision,

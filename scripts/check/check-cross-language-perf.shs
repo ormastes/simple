@@ -36,8 +36,19 @@ case "${1:-}" in
         ;;
 esac
 
+RUNS="${RUNS:-20}"
+case "$RUNS" in
+    *[!0-9]*) invalid_runs=1 ;;
+    *) invalid_runs=0 ;;
+esac
+if [ "$invalid_runs" -eq 1 ] || ! [ "$RUNS" -gt 0 ] 2>/dev/null; then
+    echo "error=RUNS must be a strictly positive integer: $RUNS" >&2
+    exit 2
+fi
+
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+. "$ROOT_DIR/scripts/lib/host.shs"
 
 PROFILE_DOCKER_ISOLATION="${PROFILE_DOCKER_ISOLATION:-0}"
 PROFILE_DOCKER_INSIDE="${PROFILE_DOCKER_INSIDE:-0}"
@@ -127,7 +138,6 @@ BUILD_DIR="${BUILD_DIR:-build/cross_lang_perf}"
 CANONICAL_CROSS_LANGUAGE_REPORT="${CANONICAL_CROSS_LANGUAGE_REPORT:-doc/09_report/cross_language_perf_2026-06-11_thread_fix_refresh_freshbin.md}"
 REPORT_PATH="${REPORT_PATH:-$CANONICAL_CROSS_LANGUAGE_REPORT}"
 PROFILE_REPORT_CONTRACT_TEST="${PROFILE_REPORT_CONTRACT_TEST:-test/05_perf/profile_scripts/profile_report_contract_test.shs}"
-RUNS="${RUNS:-20}"
 FIB_N="${FIB_N:-35}"
 CPU_WORKERS="${CPU_WORKERS:-${WORKERS:-100}}"
 OS_THREAD_WORKERS="${OS_THREAD_WORKERS:-$CPU_WORKERS}"
@@ -242,16 +252,16 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 run_bounded() {
     _cmd="$1"
-    if have timeout; then
-        timeout "$RUN_TIMEOUT" sh -c "$_cmd"
+    if have timeout || have gtimeout || have perl; then
+        host_timeout "$RUN_TIMEOUT" sh -c "$_cmd"
     else
         sh -c "$_cmd"
     fi
 }
 
 run_bounded_argv() {
-    if have timeout; then
-        timeout "$RUN_TIMEOUT" "$@"
+    if have timeout || have gtimeout || have perl; then
+        host_timeout "$RUN_TIMEOUT" "$@"
     else
         "$@"
     fi
@@ -262,7 +272,7 @@ bytes_of() {
 }
 
 simple_runtime_path() {
-    _path="$(readlink -f "$SIMPLE_BINARY")"
+    _path="$(host_readlink_f "$SIMPLE_BINARY")"
     _dir="$(dirname "$_path")"
     _wrapped="$_dir/x86_64-unknown-linux-gnu/simple"
     if [ "$(basename "$_path")" = "simple" ] && [ -x "$_wrapped" ]; then
@@ -281,19 +291,23 @@ human_bytes() {
 }
 
 avg_ms() {
-    _cmd="$1"; _runs="$2"
+    _runs="$1"
+    shift
     i=0; total=0; ok=0
     while [ "$i" -lt "$_runs" ]; do
         start="$(date +%s%N)"
-        if run_bounded "$_cmd" >/dev/null 2>&1; then
+        if run_bounded_argv "$@" >/dev/null 2>&1; then
             end="$(date +%s%N)"
             total=$((total + (end - start)))
             ok=$((ok + 1))
         fi
         i=$((i + 1))
     done
-    if [ "$ok" -eq 0 ]; then echo "fail"
-    else awk "BEGIN {printf \"%.3f\", ($total / $ok) / 1000000}"; fi
+    # A partial sample set is not a timing result.  Treat any failed or timed
+    # out iteration as a failed row instead of biasing the average toward the
+    # surviving samples.
+    if [ "$ok" -ne "$_runs" ]; then echo "fail"
+    else awk "BEGIN {printf \"%.3f\", ($total / $_runs) / 1000000}"; fi
 }
 
 failure_reason() {
@@ -384,32 +398,36 @@ SIMPLE
 }
 
 # Warm fib: runs fib(35) WARM_IN_PROCESS times in-process, reports steady-state
-# Uses extern rt_time_now_unix_micros — only works in native mode.
-# Interpreter/SMF fall back to outer-process measurement (shell-level timing).
+# Time the same in-process work through the shared monotonic owner.
 write_simple_fib_warm() {
     cat >"$BUILD_DIR/fib_warm.spl" <<SIMPLE
-extern fn rt_time_now_unix_micros() -> i64
+use std.io_runtime.{time_now_monotonic_ms}
+use std.common.crypto.constant_time.{black_box}
 
 fn fib(n: i64) -> i64:
     if n < 2:
         return n
     return fib(n - 1) + fib(n - 2)
 
-fn main():
+fn main() -> i64:
     val warmup = ${WARM_IN_PROCESS}
     val measured = ${RUNS}
     var checksum: i64 = 0
     for i in 0..warmup:
-        checksum = fib(35)
-    val start = rt_time_now_unix_micros()
+        checksum = black_box(fib(black_box(35)))
+    val start_ms = time_now_monotonic_ms()
     for i in 0..measured:
-        checksum = fib(35)
-    val elapsed = rt_time_now_unix_micros() - start
-    val avg_us = elapsed / measured
+        checksum = black_box(fib(black_box(35)))
+    val elapsed_ms = time_now_monotonic_ms() - start_ms
+    if start_ms < 0 or elapsed_ms <= 0:
+        println("error: monotonic timing unavailable")
+        return 1
+    val avg_us = elapsed_ms * 1000 / measured
     val avg_ms_int = avg_us / 1000
-    val avg_ms_frac = avg_us % 1000
+    val avg_ms_frac = (1000 + avg_us % 1000).to_text().substring(1)
     println("warm_ms: {avg_ms_int}.{avg_ms_frac}")
     println("fib(35) = {checksum}")
+    0
 SIMPLE
 }
 
@@ -886,11 +904,12 @@ write_c_fib_warm() {
 static int64_t fib(int64_t n) { return n < 2 ? n : fib(n-1) + fib(n-2); }
 int main(void) {
     int warmup = ${WARM_IN_PROCESS}, measured = ${RUNS};
+    volatile int64_t n = 35;
     volatile int64_t result = 0;
-    for (int i = 0; i < warmup; i++) result = fib(35);
+    for (int i = 0; i < warmup; i++) result = fib(n);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < measured; i++) result = fib(35);
+    for (int i = 0; i < measured; i++) result = fib(n);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     int64_t ns = (t1.tv_sec - t0.tv_sec)*1000000000LL + (t1.tv_nsec - t0.tv_nsec);
     printf("warm_ms: %.3f\n", (double)ns / measured / 1e6);
@@ -1551,11 +1570,13 @@ if [ "${SKIP_PROFILE_REPORT_CONTRACT:-0}" = "1" ]; then
     PROFILE_CONTRACT_STATUS="skipped by SKIP_PROFILE_REPORT_CONTRACT=1"
 fi
 
+_clp_arch=$(host_arch 2>/dev/null) || _clp_arch=unknown
+_clp_os=$(host_os 2>/dev/null) || _clp_os=unknown
 cat >"$REPORT_PATH" <<EOF
 # Cross-Language Performance Profile
 
 **Date:** $(date +%Y-%m-%d)
-**Machine:** $(uname -m) / $(uname -s) $(uname -r)
+**Machine:** $_clp_arch / $_clp_os $(uname -r)
 **CPU:** $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "unknown")
 **Runs per measurement:** $RUNS | **Warmup (in-process):** $WARM_IN_PROCESS | **fib(N):** $FIB_N | **CPU workers:** $CPU_WORKERS | **Go GOMAXPROCS:** $GOMAXPROCS | **OS thread workers:** $OS_THREAD_WORKERS | **Cooperative green workers:** $COOPERATIVE_GREEN_WORKERS | **Multicore green workers:** $MULTICORE_GREEN_WORKERS | **Fanout workers:** $FANOUT_WORKERS | **Fanout cooperative green workers:** $FANOUT_COOPERATIVE_GREEN_WORKERS | **Fanout multicore green workers:** $FANOUT_MULTICORE_GREEN_WORKERS | **Fanout iters:** $FANOUT_ITERS | **Fanout stress workers:** $FANOUT_STRESS_WORKERS | **Fanout stress iters:** $FANOUT_STRESS_ITERS | **Per-run timeout:** ${RUN_TIMEOUT}s
 **Profile script:** \`scripts/check/check-cross-language-perf.shs\`
@@ -1658,7 +1679,7 @@ final_actual_mode() {
 if [ -x "$SIMPLE_BINARY" ]; then
     _cold_engine=$(final_actual_mode "$SIMPLE_BINARY" "$BUILD_DIR/hello.spl")
     if [ -n "$_cold_engine" ]; then
-        ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/hello.spl" "$RUNS")
+        ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/hello.spl")
         row "Simple (interpreter)" "$ms" "$_cold_engine" "" ""
     else
         row "Simple (interpreter)" "n/a" "blocked: no final-engine actual-mode receipt" "" ""
@@ -1667,22 +1688,22 @@ fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/hello_simple.smf" ]; then
     _cold_loader=$(final_actual_mode "$SIMPLE_BINARY" "$BUILD_DIR/hello_simple.smf")
     if [ -n "$_cold_loader" ]; then
-        ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/hello_simple.smf" "$RUNS")
+        ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/hello_simple.smf")
         row "Simple (SMF loader)" "$ms" "$_cold_loader" "" ""
     else
         row "Simple (SMF loader)" "n/a" "blocked: no final-loader actual-mode receipt" "" ""
     fi
 fi
 if [ -x "$BUILD_DIR/hello_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/hello_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/hello_simple_native")
     row "Simple (native)" "$ms" "native" "" ""
 fi
 if [ -x "$BUILD_DIR/hello_c" ]; then
-    ms=$(avg_ms "$BUILD_DIR/hello_c" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/hello_c")
     row "C (gcc -O2)" "$ms" "native" "" ""
 fi
 if have python3; then
-    ms=$(avg_ms "python3 -c 'print(\"Hello World\")'" "$RUNS")
+    ms=$(avg_ms "$RUNS" python3 -c 'print("Hello World")')
     row "Python" "$ms" "interpret" "" ""
 fi
 
@@ -1702,7 +1723,7 @@ warm_row() {
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fib.spl" ]; then
     _warm_engine=$(final_actual_mode "$SIMPLE_BINARY" "$BUILD_DIR/fib.spl")
     if [ -n "$_warm_engine" ]; then
-        ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/fib.spl" "$RUNS")
+        ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/fib.spl")
         warm_row "Simple (interpreter)" "$ms" "$_warm_engine (outer-process, no in-proc timing)"
     else
         warm_row "Simple (interpreter)" "n/a" "blocked: no final-engine actual-mode receipt"
@@ -1711,7 +1732,7 @@ fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fib_simple.smf" ]; then
     _warm_loader=$(final_actual_mode "$SIMPLE_BINARY" "$BUILD_DIR/fib_simple.smf")
     if [ -n "$_warm_loader" ]; then
-        ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/fib_simple.smf" "$RUNS")
+        ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/fib_simple.smf")
         warm_row "Simple (SMF loader)" "$ms" "$_warm_loader (outer-process, no in-proc timing)"
     else
         warm_row "Simple (SMF loader)" "n/a" "blocked: no final-loader actual-mode receipt"
@@ -1760,17 +1781,17 @@ par_row() {
 
 par_row "Simple (interpreter)" "n/a" "extern thread FFI not supported"
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/parallel_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/parallel_simple.smf")
     par_row "Simple (SMF loader)" "$ms" "std thread_spawn fork-join (bytecode)"
 fi
 if [ -x "$BUILD_DIR/parallel_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/parallel_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/parallel_simple_native")
     par_row "Simple (native)" "$ms" "thread_spawn fork-join OS threads"
 else
     par_row "Simple (native)" "n/a" "compile failed"
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_cooperative_green.spl" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY run $BUILD_DIR/parallel_cooperative_green.spl --mode=interpreter" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" run "$BUILD_DIR/parallel_cooperative_green.spl" --mode=interpreter)
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY run $BUILD_DIR/parallel_cooperative_green.spl --mode=interpreter")
         par_row "Simple cooperative green (interp)" "$ms" "cooperative_green_spawn cooperative queue on current OS thread ($reason)"
@@ -1779,7 +1800,7 @@ if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_cooperative_green.spl" ]
     fi
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_cooperative_green_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/parallel_cooperative_green_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/parallel_cooperative_green_simple.smf")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY $BUILD_DIR/parallel_cooperative_green_simple.smf")
         par_row "Simple cooperative green (SMF)" "$ms" "cooperative_green_spawn cooperative queue on current OS thread ($reason)"
@@ -1788,13 +1809,13 @@ if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_cooperative_green_simple
     fi
 fi
 if [ -x "$BUILD_DIR/parallel_cooperative_green_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/parallel_cooperative_green_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/parallel_cooperative_green_simple_native")
     par_row "Simple cooperative green (native)" "$ms" "cooperative_green_spawn cooperative queue on current OS thread"
 else
     par_row "Simple cooperative green (native)" "n/a" "compile failed"
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_multicore_green_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/parallel_multicore_green_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/parallel_multicore_green_simple.smf")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY $BUILD_DIR/parallel_multicore_green_simple.smf")
         par_row "Simple multicore green (SMF)" "$ms" "multicore_green runtime pool candidate ($reason)"
@@ -1804,7 +1825,7 @@ if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/parallel_multicore_green_simple.s
     fi
 fi
 if [ -x "$BUILD_DIR/parallel_multicore_green_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/parallel_multicore_green_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/parallel_multicore_green_simple_native")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/parallel_multicore_green_simple_native")
         par_row "Simple multicore green (native)" "$ms" "multicore_green runtime pool candidate ($reason)"
@@ -1816,27 +1837,27 @@ else
     par_row "Simple multicore green (native)" "n/a" "compile failed"
 fi
 if [ -x "$BUILD_DIR/parallel_c" ]; then
-    ms=$(avg_ms "$BUILD_DIR/parallel_c" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/parallel_c")
     par_row "C (pthreads)" "$ms" "OS threads"
 fi
 if [ -x "$BUILD_DIR/parallel_go" ]; then
-    ms=$(avg_ms "$BUILD_DIR/parallel_go" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/parallel_go")
     par_row "Go" "$ms" "goroutines + chan result (M:N)"
 fi
 if have python3; then
-    ms=$(avg_ms "python3 $BUILD_DIR/parallel.py" "$RUNS")
+    ms=$(avg_ms "$RUNS" python3 "$BUILD_DIR/parallel.py")
     par_row "Python" "$ms" "threading (GIL)"
 fi
 if have bun; then
-    ms=$(avg_ms "bun $BUILD_DIR/parallel.js" "$RUNS")
+    ms=$(avg_ms "$RUNS" bun "$BUILD_DIR/parallel.js")
     par_row "Bun" "$ms" "worker_threads"
 fi
 if have java; then
-    ms=$(avg_ms "java -cp $BUILD_DIR Parallel" "$RUNS")
+    ms=$(avg_ms "$RUNS" java -cp "$BUILD_DIR" Parallel)
     par_row "Java" "$ms" "ThreadPool"
 fi
 if have erl; then
-    ms=$(avg_ms "erl -noshell -pa $BUILD_DIR -eval 'parallel:main([]).' -s init stop" "$RUNS")
+    ms=$(avg_ms "$RUNS" erl -noshell -pa "$BUILD_DIR" -eval 'parallel:main([]).' -s init stop)
     par_row "Erlang" "$ms" "lightweight processes"
 fi
 
@@ -1853,7 +1874,7 @@ fanout_row() {
 
 fanout_row "Simple (interpreter)" "n/a" "extern thread FFI not supported"
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/fanout_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/fanout_simple.smf")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY $BUILD_DIR/fanout_simple.smf")
         fanout_row "Simple (SMF loader)" "$ms" "std thread_spawn fanout ($reason)"
@@ -1864,7 +1885,7 @@ elif echo "$COMPILE_FAIL_SMF" | grep -q 'smf:fanout(timeout)'; then
     fanout_row "Simple (SMF loader)" "n/a" "std thread_spawn fanout compile timeout"
 fi
 if [ -x "$BUILD_DIR/fanout_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_simple_native")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/fanout_simple_native")
         fanout_row "Simple (native)" "$ms" "OS-thread fork-join fanout ($reason)"
@@ -1877,7 +1898,7 @@ else
     fanout_row "Simple (native)" "n/a" "compile failed"
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_cooperative_green.spl" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY run $BUILD_DIR/fanout_cooperative_green.spl --mode=interpreter" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" run "$BUILD_DIR/fanout_cooperative_green.spl" --mode=interpreter)
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY run $BUILD_DIR/fanout_cooperative_green.spl --mode=interpreter")
         fanout_row "Simple cooperative green (interp)" "$ms" "cooperative queue fanout on current OS thread ($reason)"
@@ -1886,7 +1907,7 @@ if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_cooperative_green.spl" ]; 
     fi
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_cooperative_green_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/fanout_cooperative_green_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/fanout_cooperative_green_simple.smf")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY $BUILD_DIR/fanout_cooperative_green_simple.smf")
         fanout_row "Simple cooperative green (SMF)" "$ms" "cooperative queue fanout on current OS thread ($reason)"
@@ -1895,13 +1916,13 @@ if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_cooperative_green_simple.s
     fi
 fi
 if [ -x "$BUILD_DIR/fanout_cooperative_green_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_cooperative_green_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_cooperative_green_simple_native")
     fanout_row "Simple cooperative green (native)" "$ms" "cooperative queue fanout on current OS thread"
 else
     fanout_row "Simple cooperative green (native)" "n/a" "compile failed"
 fi
 if [ -x "$SIMPLE_BINARY" ] && [ -f "$BUILD_DIR/fanout_multicore_green_simple.smf" ]; then
-    ms=$(avg_ms "$SIMPLE_BINARY $BUILD_DIR/fanout_multicore_green_simple.smf" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$SIMPLE_BINARY" "$BUILD_DIR/fanout_multicore_green_simple.smf")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$SIMPLE_BINARY $BUILD_DIR/fanout_multicore_green_simple.smf")
         fanout_row "Simple multicore green (SMF)" "$ms" "multicore_green runtime pool fanout ($reason)"
@@ -1913,7 +1934,7 @@ elif echo "$COMPILE_FAIL_SMF" | grep -q 'smf:fanout_multicore_green(timeout)'; t
     fanout_row "Simple multicore green (SMF)" "n/a" "multicore_green runtime pool fanout compile timeout"
 fi
 if [ -x "$BUILD_DIR/fanout_multicore_green_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_multicore_green_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_multicore_green_simple_native")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/fanout_multicore_green_simple_native")
         fanout_row "Simple multicore green (native)" "$ms" "multicore_green runtime pool fanout ($reason)"
@@ -1927,7 +1948,7 @@ else
     fanout_row "Simple multicore green (native)" "n/a" "compile failed"
 fi
 if [ -x "$BUILD_DIR/fanout_c" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_c" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_c")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/fanout_c")
         fanout_row "C (pthreads)" "$ms" "one OS thread per tiny task ($reason)"
@@ -1936,23 +1957,23 @@ if [ -x "$BUILD_DIR/fanout_c" ]; then
     fi
 fi
 if [ -x "$BUILD_DIR/fanout_go" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_go" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_go")
     fanout_row "Go" "$ms" "goroutine per tiny task + channel"
 fi
 if have python3; then
-    ms=$(avg_ms "python3 $BUILD_DIR/fanout.py" "$RUNS")
+    ms=$(avg_ms "$RUNS" python3 "$BUILD_DIR/fanout.py")
     fanout_row "Python" "$ms" "threading per tiny task (GIL)"
 fi
 if have bun; then
-    ms=$(avg_ms "bun $BUILD_DIR/fanout.js" "$RUNS")
+    ms=$(avg_ms "$RUNS" bun "$BUILD_DIR/fanout.js")
     fanout_row "Bun" "$ms" "worker_thread per tiny task"
 fi
 if have java; then
-    ms=$(avg_ms "java -cp $BUILD_DIR Fanout" "$RUNS")
+    ms=$(avg_ms "$RUNS" java -cp "$BUILD_DIR" Fanout)
     fanout_row "Java" "$ms" "cached ThreadPool future per tiny task"
 fi
 if have erl; then
-    ms=$(avg_ms "erl -noshell -pa $BUILD_DIR -eval 'fanout:main([]).' -s init stop" "$RUNS")
+    ms=$(avg_ms "$RUNS" erl -noshell -pa "$BUILD_DIR" -eval 'fanout:main([]).' -s init stop)
     fanout_row "Erlang" "$ms" "BEAM process per tiny task"
 fi
 
@@ -1968,7 +1989,7 @@ stress_row() {
 }
 
 if [ -x "$BUILD_DIR/fanout_stress_c" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_stress_c" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_stress_c")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/fanout_stress_c")
         stress_row "C (pthreads)" "$ms" "pthread per stress task ($reason)"
@@ -1977,7 +1998,7 @@ if [ -x "$BUILD_DIR/fanout_stress_c" ]; then
     fi
 fi
 if [ -x "$BUILD_DIR/fanout_stress_multicore_green_simple_native" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_stress_multicore_green_simple_native" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_stress_multicore_green_simple_native")
     if [ "$ms" = "fail" ]; then
         reason=$(failure_reason "$BUILD_DIR/fanout_stress_multicore_green_simple_native")
         stress_row "Simple multicore green (native)" "$ms" "multicore_green stress fanout ($reason)"
@@ -1991,7 +2012,7 @@ else
     stress_row "Simple multicore green (native)" "n/a" "compile failed"
 fi
 if [ -x "$BUILD_DIR/fanout_stress_go" ]; then
-    ms=$(avg_ms "$BUILD_DIR/fanout_stress_go" "$RUNS")
+    ms=$(avg_ms "$RUNS" "$BUILD_DIR/fanout_stress_go")
     stress_row "Go" "$ms" "goroutine per stress task (M:N)"
 fi
 
@@ -2332,10 +2353,7 @@ cat >>"$REPORT_PATH" <<'EOF'
 EOF
 
 sha256_file() {
-    if have sha256sum; then sha256sum "$1" | awk '{print $1}'
-    elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
-    else echo unavailable
-    fi
+    host_sha256_file "$1" 2>/dev/null || echo unavailable
 }
 
 retained_unavailable_row() {
@@ -2349,10 +2367,10 @@ retained_measure() {
     _requested="$5"; _actual="$6"; shift 6
     case "$_language" in
         simple_*) _compiler_real="$SIMPLE_COMPILER_REAL" ;;
-        c) _compiler_real="$(readlink -f "$(command -v gcc)")" ;;
-        rust) _compiler_real="$(readlink -f "$(command -v rustc)")" ;;
-        go) _compiler_real="$(readlink -f "$(command -v go)")" ;;
-        python|bun) _compiler_real="$(readlink -f "$_executable")" ;;
+        c) _compiler_real="$(host_readlink_f "$(command -v gcc)")" ;;
+        rust) _compiler_real="$(host_readlink_f "$(command -v rustc)")" ;;
+        go) _compiler_real="$(host_readlink_f "$(command -v go)")" ;;
+        python|bun) _compiler_real="$(host_readlink_f "$_executable")" ;;
         *) _compiler_real=n/a ;;
     esac
     if [ "$_compiler_real" = n/a ]; then _compiler_hash=n/a; else _compiler_hash="$(sha256_file "$_compiler_real")"; fi
@@ -2388,7 +2406,7 @@ retained_measure() {
     _p50_line=$(( (RUNS + 1) / 2 )); _p95_line=$(( (RUNS * 95 + 99) / 100 ))
     _p50=$(sed -n "${_p50_line}p" "$_sorted"); _p95=$(sed -n "${_p95_line}p" "$_sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
-    _real_exec=$(readlink -f "$_executable")
+    _real_exec=$(host_readlink_f "$_executable")
     _hash=$(sha256_file "$_real_exec")
     printf '| %s | %s | %s | %s | %s | %s | %s | recursive-fib-35-in-process | %s | %s | false | %s | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: in-process timing and checksum receipt | n/a |\n' \
         "$_language" "$_toolchain" "$_compiler_real" "$_compiler_hash" "$_real_exec" "$_hash" "$_selfhost" \
@@ -2429,7 +2447,7 @@ retained_simple_mode_measure() {
     _p50=$(sed -n "$(( (RUNS + 1) / 2 ))p" "${_tmp}.sorted")
     _p95=$(sed -n "$(( (RUNS * 95 + 99) / 100 ))p" "${_tmp}.sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
-    _artifact_real=$(readlink -f "$_artifact")
+    _artifact_real=$(host_readlink_f "$_artifact")
     printf '| %s | %s | %s | %s | %s | %s | %s | recursive-fib-35-in-process | %s | %s | false | %s | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: exactly one `%s` receipt per process | n/a |\n' \
         "$_language" "$SIMPLE_COMPILER_VERSION" "$SIMPLE_COMPILER_REAL" "$(sha256_file "$SIMPLE_COMPILER_REAL")" \
         "$_artifact_real" "$(sha256_file "$_artifact_real")" "$SIMPLE_COMPILER_ADMISSION" \
@@ -2469,7 +2487,7 @@ retained_compile_measure() {
     _p50=$(sed -n "${_p50_line}p" "$_sorted"); _p95=$(sed -n "${_p95_line}p" "$_sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
     _compiler_hash=$(sha256_file "$SIMPLE_COMPILER_REAL")
-    _out_real=$(readlink -f "$_out"); _out_hash=$(sha256_file "$_out_real")
+    _out_real=$(host_readlink_f "$_out"); _out_hash=$(sha256_file "$_out_real")
     printf '| simple_compiler_native | %s | %s | %s | %s | %s | %s | compile-recursive-fib-35 | native-compile | native-compile | false | 0 | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: verified provenance, --native, no-stub-fallback, executable checksum | n/a |\n' \
         "$SIMPLE_COMPILER_VERSION" "$SIMPLE_COMPILER_REAL" "$_compiler_hash" "$_out_real" "$_out_hash" \
         "$SIMPLE_COMPILER_ADMISSION" "$RUNS" "$_samples" "$_p50" "$_p95" "$_max_rss" >>"$REPORT_PATH"
@@ -2507,7 +2525,7 @@ retained_byte_measure() {
     _samples=$(paste -sd, "${_tmp}.samples")
     printf '| simple_bytes_native_%s | Simple selfhost | %s | %s | %s | %s | %s | bytes-zero-fill-%s | native | native | false | 0 | %s | %s | %s | %s | %s | 0 | len=%s;zero_fill_checksum=0 | admitted: verified provenance, exact length/content, total process RSS | n/a |\n' \
         "$_bytes" "$SIMPLE_COMPILER_REAL" "$(sha256_file "$SIMPLE_COMPILER_REAL")" \
-        "$(readlink -f "$_executable")" "$(sha256_file "$_executable")" "$SIMPLE_COMPILER_ADMISSION" \
+        "$(host_readlink_f "$_executable")" "$(sha256_file "$_executable")" "$SIMPLE_COMPILER_ADMISSION" \
         "$_bytes" "$RUNS" "$_samples" "$_p50" "$_p95" "$_max_rss" "$_bytes" >>"$REPORT_PATH"
 }
 

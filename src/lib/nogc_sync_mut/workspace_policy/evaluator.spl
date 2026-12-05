@@ -1,0 +1,225 @@
+"""
+# Shared Workspace Policy Evaluator
+
+Compiles `FILE.md` manifests (column-1-only table parsing; G03/G04) and
+`config/workspace/policy.sdn` into one immutable `WorkspacePolicy`, then
+evaluates repository-relative paths in O(K * D) time by validating root
+membership FIRST (G05) and every governed ancestor edge (G01).
+"""
+
+use std.common.workspace_policy.contracts.*
+use std.io_runtime.{file_exists, file_read}
+
+fn _strip_cr(s: text) -> text:
+    s.replace("\r", "")
+
+fn _extract_col1_token(line: text) -> Result<text?, text>:
+    val parts = line.split("|")
+    if parts.len() < 3:
+        return Ok(None)
+    val cell = parts[1].trim()
+    if cell == "" or cell == "File/Directory" or cell == "File" or cell == "Entry" or cell == "Path":
+        return Ok(None)
+    if cell.starts_with("---") or cell.starts_with(":--"):
+        return Ok(None)
+    if cell.starts_with("`") and cell.ends_with("`") and cell.len() >= 2:
+        var item = cell.substring(1, cell.len() - 1)
+        if item.ends_with("/"):
+            item = item.substring(0, item.len() - 1)
+        return Ok(Some(item))
+    if cell.starts_with("**") and cell.ends_with("**") and cell.len() >= 4:
+        var item = cell.substring(2, cell.len() - 2)
+        if item.ends_with("/"):
+            item = item.substring(0, item.len() - 1)
+        return Ok(Some(item))
+    Err("malformed column-1 entry: " + cell)
+
+fn _is_safe_rel_path(p: text) -> bool:
+    if p == "" or p.starts_with("/") or p.contains("\\"):
+        return false
+    for seg in p.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
+pub fn parse_root_manifest_entries(content: text) -> Result<[text], PolicyError>:
+    val cleaned = _strip_cr(content)
+    var in_table = false
+    var entries: [text] = []
+    var seen: Dict<text, bool> = {}
+    for line in cleaned.split("\n"):
+        if line.starts_with("## Quick Reference") or line.starts_with("## Root Files"):
+            in_table = true
+            continue
+        if in_table and line.starts_with("**No other files at root."):
+            in_table = false
+            continue
+        if in_table and line.starts_with("## "):
+            in_table = false
+            continue
+        if in_table and line.trim().starts_with("|"):
+            match _extract_col1_token(line):
+                case Ok(Some(item)):
+                    if item == "" or item == "." or item == ".." or item.contains("/") or item.contains("\\"):
+                        return Err(PolicyError.PathEscape("FILE.md:" + item))
+                    if seen.contains_key(item):
+                        return Err(PolicyError.DuplicateEntry("FILE.md", item))
+                    seen[item] = true
+                    entries.push(item)
+                case Ok(None): ()
+                case Err(detail):
+                    return Err(PolicyError.MalformedManifest("FILE.md", detail))
+    if entries.len() == 0:
+        return Err(PolicyError.MalformedManifest("FILE.md", "declares zero root entries"))
+    Ok(entries)
+
+pub fn parse_child_manifest_links(content: text, parent_dir: text) -> Result<[(text, bool)], PolicyError>:
+    val cleaned = _strip_cr(content)
+    var in_sect = false
+    var links: [(text, bool)] = []
+    for line in cleaned.split("\n"):
+        if line.starts_with("## Child Manifests"):
+            in_sect = true
+            continue
+        if in_sect and line.starts_with("## "):
+            in_sect = false
+            continue
+        if in_sect and line.trim().starts_with("|"):
+            val cols = line.split("|")
+            val desc = if cols.len() >= 4: cols[2].lower() else: ""
+            val is_optional = desc.contains("optional")
+            match _extract_col1_token(line):
+                case Ok(Some(raw_path)):
+                    if not _is_safe_rel_path(raw_path):
+                        return Err(PolicyError.PathEscape(raw_path))
+                    val full_path = if parent_dir == "": raw_path else: parent_dir + "/" + raw_path
+                    links.push((full_path, is_optional))
+                case Ok(None): ()
+                case Err(detail):
+                    return Err(PolicyError.MalformedManifest(parent_dir + "/FILE.md", detail))
+    Ok(links)
+
+pub fn parse_child_manifest_entries(content: text, manifest_path: text, dir_path: text) -> Result<[text], PolicyError>:
+    val cleaned = _strip_cr(content)
+    var in_sect = false
+    var entries: [text] = []
+    var seen: Dict<text, bool> = {}
+    for line in cleaned.split("\n"):
+        if line.starts_with("## Allowed Entries") or line.starts_with("## Directory Structure"):
+            in_sect = true
+            continue
+        if in_sect and line.starts_with("## "):
+            in_sect = false
+            continue
+        if in_sect and line.trim().starts_with("|"):
+            match _extract_col1_token(line):
+                case Ok(Some(item)):
+                    if not _is_safe_rel_path(item):
+                        return Err(PolicyError.PathEscape(manifest_path + ":" + item))
+                    if seen.contains_key(item):
+                        return Err(PolicyError.DuplicateEntry(manifest_path, item))
+                    seen[item] = true
+                    entries.push(dir_path + "/" + item)
+                case Ok(None): ()
+                case Err(detail):
+                    return Err(PolicyError.MalformedManifest(manifest_path, detail))
+    if entries.len() == 0:
+        return Err(PolicyError.MalformedManifest(manifest_path, "declares zero allowed entries"))
+    Ok(entries)
+
+fn _dir_of(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx < 0: "" else: path.substring(0, idx)
+
+fn _matches_prefix(path: text, prefixes: [text]) -> bool:
+    for p in prefixes:
+        if path == p or path.starts_with(p + "/"):
+            return true
+    false
+
+pub fn load_workspace_policy_from_root(repo_root: text) -> Result<WorkspacePolicy, PolicyError>:
+    val root_manifest_path = repo_root + "/FILE.md"
+    if not file_exists(root_manifest_path):
+        return Err(PolicyError.MissingRootManifest("FILE.md"))
+    val root_content = file_read(root_manifest_path)
+    val allowed_roots = parse_root_manifest_entries(root_content)?
+
+    var mutable_subtrees: [text] = [".simple/storage", "build", ".build", "tmp", "target", ".scv", ".spipe"]
+    var spipe_scopes: [text] = [".spipe", "plugins/spipe", "bin/spipe_mcp_server", "scripts/spipe"]
+    val policy_sdn_path = repo_root + "/config/workspace/policy.sdn"
+    if file_exists(policy_sdn_path):
+        val sdn = _strip_cr(file_read(policy_sdn_path))
+        if not sdn.contains("schema: " + WORKSPACE_POLICY_SCHEMA_V1):
+            return Err(PolicyError.UnsupportedSchema(policy_sdn_path))
+
+    var manifest_dirs: [text] = []
+    var manifest_entries: [text] = []
+    var visited: Dict<text, bool> = {}
+    val root_links = parse_child_manifest_links(root_content, "")?
+    for link in root_links:
+        val rel_mpath = link.0
+        val is_opt = link.1
+        if visited.contains_key(rel_mpath):
+            continue
+        val abs_mpath = repo_root + "/" + rel_mpath
+        if not file_exists(abs_mpath):
+            if is_opt:
+                continue
+            return Err(PolicyError.MissingChildManifest(rel_mpath))
+        visited[rel_mpath] = true
+        val mdir = _dir_of(rel_mpath)
+        manifest_dirs.push(mdir)
+        val child_entries = parse_child_manifest_entries(file_read(abs_mpath), rel_mpath, mdir)?
+        for ce in child_entries:
+            manifest_entries.push(ce)
+
+    Ok(WorkspacePolicy(
+        schema: WORKSPACE_POLICY_SCHEMA_V1,
+        policy_digest: "loaded",
+        allowed_roots: allowed_roots,
+        allowed_root_children: [],
+        manifest_dirs: manifest_dirs,
+        manifest_entries: manifest_entries,
+        mutable_subtrees: mutable_subtrees,
+        lock_exempt_roots: mutable_subtrees,
+        spipe_scopes: spipe_scopes,
+    ))
+
+pub fn evaluate_workspace_path(policy: WorkspacePolicy, operation: WorkspaceOperation, raw_path: text) -> PolicyDecision:
+    var rel = raw_path.replace("\\", "/")
+    if rel.starts_with("./"):
+        rel = rel.substring(2)
+    if rel == "" or rel == "." or rel == ".git" or rel == ".jj" or rel.starts_with(".git/") or rel.starts_with(".jj/"):
+        return PolicyDecision.Allow
+    if rel.starts_with("/") or rel.starts_with("../") or rel.contains("/../"):
+        return PolicyDecision.Deny(code: "WRG000", reason: "Path escapes workspace root: " + raw_path)
+
+    val parts = rel.split("/")
+    if parts.len() == 0:
+        return PolicyDecision.Allow
+    val first = parts[0]
+
+    # G05: Root membership ALWAYS precedes mutable-subtree exemptions.
+    if not policy.allowed_roots.contains(first):
+        return PolicyDecision.Deny(code: "WRG001", reason: "root entry is not allowed by FILE.md: " + first)
+
+    if parts.len() == 1:
+        return PolicyDecision.Allow
+
+    if _matches_prefix(rel, policy.mutable_subtrees) or _matches_prefix(rel, policy.spipe_scopes):
+        return PolicyDecision.Allow
+
+    # G01: Check every manifest-governed ancestor edge.
+    var prefix = first
+    var k = 1
+    while k < parts.len():
+        val edge = prefix + "/" + parts[k]
+        if _matches_prefix(edge, policy.mutable_subtrees) or _matches_prefix(edge, policy.spipe_scopes):
+            return PolicyDecision.Allow
+        if policy.manifest_dirs.contains(prefix):
+            if not policy.manifest_entries.contains(edge):
+                return PolicyDecision.Deny(code: "WRG003", reason: "entry not declared by " + prefix + "/FILE.md: " + edge)
+        prefix = edge
+        k = k + 1
+
+    PolicyDecision.Allow

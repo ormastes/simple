@@ -171,7 +171,9 @@ a few seconds with two modules and `native-build --threads 1`.
 Record: `doc/08_tracking/bug/hir_lambda_param_hint_outlives_module_scope_2026-11-14.md`.
 
 ### Frontend node attribute layouts (2026-11-16)
-In `10.frontend/core/_AstExpr/nodes.spl`, `expr_attr_apply_config` accepts
+In `10.frontend/core/_AstExpr/expr_attr_switch.spl` (the switch owner since 2026-11-28;
+`nodes.spl` keeps the owner arrays and calls it through functions only),
+`expr_attr_apply_config` accepts
 `extra|s_val|op=<direct|column|array_index|sparse_hash>` and `layout=<aos|soa>`.
 Mode ints are fixed: 0 direct, 1 column, 2 sparse_hash, 3 array_index.
 `array_ptr` / `hash_ptr` are rejected, which resets everything to off.
@@ -188,3 +190,101 @@ or payload variants still fail with "not a call-site constant". The
 pure-Simple compiler has no such rejection. Specs:
 `hir/lower/tests/const_default_callsite_tests.rs`,
 `test/01_unit/compiler/default_param_enum_variant_fill_spec.spl`.
+
+## 2026-11-29 - function cold-attribute record (container plan P8)
+
+`HirFunction` and `MirFunction` no longer carry `has_export_attr`/`export_attr`,
+`has_driver_manifest_attr`/`driver_manifest_attr`, `has_vhdl_metadata`/`vhdl_metadata`
+or `verification_contract`. They carry ONE trailing field
+`cold: FunctionColdAttrsV1?` (struct in `20.hir/hir_definitions.spl`), None for
+ordinary functions. Build, update and read it only through
+`src/compiler/20.hir/function_cold_attrs_v1.spl`:
+`function_cold_attrs_v1(...)` (None when all absent), `cold_with_*_v1`,
+`cold_has_*_v1` / `cold_*_v1` (absent reads as the shared default), and
+`cold_for_mir_v1` (drops export; MIR keeps `is_export_c`/`export_name`).
+- Never name `cold:` in a partial named construction on the seed path; assign
+  `x.cold = ...` after construction (positional-fill hazard).
+- HIR VHDL presence = `is_hardware` (`cold_hir_vhdl_metadata_v1`).
+- HIR codec v25 / canonical v15; `RUNTIME_STD_MIR_FIELD_SET_V1` lists `cold`.
+- `HirClass` still has its own `has_export_attr`/`export_attr` (out of scope).
+- Source `@driver(...)` on a function does not reach HIR on the
+  `parse_full_frontend` path (true before P8 too); tests attach drivers via
+  `cold_with_driver_manifest_attr_v1`.
+
+### Config-selected compiler collections (2026-11-28, default OFF)
+A converted site keeps its builtin `Dict` field and gains an i64 handle field
+`<name>_alt` (-1 = not selected). Every use site tests the handle inline and runs
+the original Dict code when it is negative, so an unselected site costs one integer
+compare. A selected site opens an `AdaptiveMap` pinned to linear / hash / ordered in
+`00.common/data/collection_site_alt_v1.spl` once, at construction, and uses the typed
+functions there (`site_alt_<k>_<v>_{open,has,get,set,remove,clear,len,algorithm}_v1`).
+Point operations only: a site that iterates its Dict must not be converted, because
+the algorithms do not all keep insertion order. The selection itself (site id ->
+token) lives in `00.common/data/collection_site_select_v1.spl`, which imports no
+container code. `80.driver/driver_collection_policy_latch.spl` fills it from the SDN
+file named by `SIMPLE_COLLECTION_POLICY_SDN` (example:
+`config/data_policy/compiler_collections_v1.sdn`) through
+`collection_source_rules_v1` -> `resolved_collection_policy_for_site_v1` ->
+`collection_policy_decide_v1`; `CompilerDriver.create` calls it only when the
+variable is set. `SIMPLE_COLLECTION_POLICY_EXPLAIN=1` prints one line per site.
+A rule with `pin: false` is a hint and still selects when no pin exists.
+Sites so far: driver `native_parsed_classifications`,
+`native_parsed_objectless_proofs`; MIR `extern_fn_symbols`.
+Off-path RSS from the alt/latch modules is avoided once the seed `use lazy` fix
+(#12957) defers loading unused lazy imports when nothing is selected.
+
+## 2026-12-01 - seed JIT: package-sibling imports, glob definers, blind vtable loads
+
+- A package sibling spliced under its `__init__.spl`
+  (`load_matching_package_siblings`) is now stripped under its OWN path. Its
+  `use` statements used to become import bindings of the `__init__`: the
+  sibling had none ("neither defines nor imports" -> ambiguous call) and it
+  could overwrite the `__init__`'s own `export use` edge.
+- `package_bare_export_definers`: a `pub use m.*` sibling is a candidate
+  definer only when `m` might define the name (unknown target: still a
+  candidate, fail-closed).
+- Receiver-blind field loads fail closed when a candidate owner implements a
+  trait (8-byte vtable header; codegen cannot shift without an owner). Typed
+  receivers are unaffected.
+- Diagnosing "fix one name, the next appears": log every lowering error and
+  continue (temporary instrumentation in `lower_function_collecting_type_errors`
+  and the ambiguity branch of `lower_identifier`), then classify. Census of the
+  desktop-shell unit: `doc/08_tracking/bug/desktop_shell_jit_lowering_blockers_2026-12-01.md`.
+- Open: an `extern fn` reached through a glob never wins over same-named Simple
+  functions, in either lane (`extern_and_simple_fn_same_name_binding_2026-12-01.md`).
+
+## 2026-12-02 - seed HIR: named arguments on method calls bind by name
+`q.m(b: 2, a: 1)` used to run `m(a=2, b=1)` on the seed JIT. Only a directly
+named free function was re-bound (`bind_named_call_args`). The method paths
+(`lower_method_call_with_generics` in `expr/mod.rs` and
+`lower_static_method_call` in `expr/simd.rs`) passed arguments in source order
+and never filled omitted defaults for a named call.
+
+They now go through `bind_named_method_args`, using names from
+`Lowerer::method_param_names` (`Owner.method`, covering local and imported
+impl/class/struct/enum/trait methods). The owner is looked up as given, then bare
+(module path and generic arguments stripped). Another owner's row is adopted
+only when nothing is recorded for the receiver's owner, every `*.method` row
+agrees, and every slot is filled. Otherwise source order is kept only if it
+equals declared order for every candidate, and anything else is a lowering error
+(the JIT demotes; `native-build` fails).
+
+The binder is now two-pass (named first, then positional), so `f(2, a: 1)` is
+a=1, b=2, as in the interpreter.
+
+Evaluation order (fixed 2026-12-02): `keep_source_evaluation_order`, at the end
+of `bind_named_call_args`, classifies arguments as inert (literal, immutable
+local), pure (var/global read, field chain, closure, literal of pure parts) or
+impure. Only a conflicting out-of-order pair binds the source-earlier non-inert
+arguments to `LetIn` temporaries inside slot 0 (after a method receiver). With
+no conflict, the HIR is unchanged. Trap: a binding hides a class temporary from
+the todo 611 release (`LetIn` locals are never released), so constructor
+literals bind their FIELDS, and bindings go inside the first operand of a slot-0
+literal or direct call. An overtaken fresh-factory result or `var` class local
+still leaks (documented, never a double free). Spec:
+`test/01_unit/compiler/driver/jit_named_arg_eval_order_spec.spl`.
+Still open: a constructor `Pt(y: next(), x: next())` evaluates its fields in
+declared order on the JIT (field_order 1 2 vs interpreter 2 1); separate site.
+
+Spec: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl`. Bug:
+`doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md`.

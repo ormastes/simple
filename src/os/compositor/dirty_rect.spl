@@ -69,6 +69,9 @@ struct DirtyRegionCheckpoint:
     epoch: i64
     count: i64
 
+# Retained-rect ceiling for one DirtyRegion owner.
+val DIRTY_REGION_MAX_RECTS = 32
+
 # DirtyRegion — accumulates invalidation rects each frame.
 class DirtyRegion:
     rects: [IRect]
@@ -77,19 +80,66 @@ class DirtyRegion:
     # it invalidates every older checkpoint, including clear-and-readd ABA.
     prefix_epoch: i64
     active_checkpoint_count: i64
+    # Saturated: every pending point lives in rects[0] (one bounding box).
+    coalesced: bool
+    # Bounded owners clip damage to [0, bound_w) x [0, bound_h).
+    bounded: bool
+    bound_w: i32
+    bound_h: i32
 
     static fn new() -> DirtyRegion:
         DirtyRegion(
             rects: [], has_any: false, prefix_epoch: 1,
-            active_checkpoint_count: -1)
+            active_checkpoint_count: -1, coalesced: false,
+            bounded: false, bound_w: 0, bound_h: 0)
 
-    # Add a rectangle to the dirty set.
+    static fn new_bounded(screen_w: i32, screen_h: i32) -> DirtyRegion:
+        var region = DirtyRegion.new()
+        region.bounded = true
+        region.bound_w = screen_w
+        region.bound_h = screen_h
+        region
+
+    # Add a rectangle to the dirty set. Retained state never exceeds
+    # DIRTY_REGION_MAX_RECTS: one more rect collapses everything into a
+    # conservative bounding box (no invalidated point is lost).
     me add_rect(x: i32, y: i32, w: i32, h: i32):
         if w <= 0 or h <= 0:
             return
-        val r = IRect(x: x, y: y, w: w, h: h)
-        self.rects.push(r)
+        var r = IRect(x: x, y: y, w: w, h: h)
+        if self.bounded:
+            # Endpoints in i64 so x + w cannot wrap.
+            val x0 = if x.to_i64() < 0: 0 else: x.to_i64()
+            val y0 = if y.to_i64() < 0: 0 else: y.to_i64()
+            val x_end = x.to_i64() + w.to_i64()
+            val y_end = y.to_i64() + h.to_i64()
+            val x1 = if x_end > self.bound_w.to_i64(): self.bound_w.to_i64() else: x_end
+            val y1 = if y_end > self.bound_h.to_i64(): self.bound_h.to_i64() else: y_end
+            if x1 <= x0 or y1 <= y0:
+                return
+            r = IRect(x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32())
+        if self.coalesced:
+            self.rects = [irect_union(self.rects[0], r)]
+            self._advance_prefix_epoch()
+        elif self.rects.len() >= DIRTY_REGION_MAX_RECTS:
+            val collapsed = irect_union(self.bounding_box(), r)
+            self.rects = [collapsed]
+            self.coalesced = true
+            self._advance_prefix_epoch()
+        else:
+            self.rects.push(r)
         self.has_any = true
+
+    me is_coalesced() -> bool:
+        self.coalesced
+
+    # The display coordinate domain changed: drop pending damage (it was in
+    # the old domain) and the sticky coalesced state.
+    me reset_bounds(screen_w: i32, screen_h: i32):
+        self.clear()
+        self.bounded = true
+        self.bound_w = screen_w
+        self.bound_h = screen_h
 
     # Add a whole-screen dirty rect (convenience).
     me add_full_screen(screen_w: i32, screen_h: i32):
@@ -118,6 +168,7 @@ class DirtyRegion:
     me clear():
         self.rects = []
         self.has_any = false
+        self.coalesced = false
         self._advance_prefix_epoch()
 
     me _advance_prefix_epoch():
@@ -160,6 +211,7 @@ class DirtyRegion:
             i = i + 1
         self.rects = remaining
         self.has_any = remaining.len() > 0
+        self.coalesced = self.coalesced and self.has_any
         self._advance_prefix_epoch()
         true
 

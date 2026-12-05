@@ -11,6 +11,7 @@ use compiler.loader.module_loader.{lazymoduleloader_with_defaults,
     moduleloader_any_heavy_service_created}
 use compiler.loader.smf_group_batch_load.{
     moduleloader_load_native_batch_v1}
+use compiler.loader.loader.module_loader.{moduleloader_try_unload_v1}
 use compiler.loader.loader.smf_mmap_native.{native_mmap_read_bytes,
     native_exec_memory_count}
 use std.platform.{get_host_os, get_host_arch}
@@ -123,6 +124,45 @@ fn batch_test_write_rodata_anchor(path: text) -> bool:
         return false
     file_write_bytes(path, batch_test_bytes(image.unwrap()))
 
+fn batch_test_write_mixed_relocation_sections(path: text) -> bool:
+    var writer = SmfWriter.create_target(batch_test_host_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+    writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
+        DataSectionKind.ReadOnly)
+    writer.add_symbol(batch_test_symbol("batch_mixed_first", true))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_second",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Function,
+        section_index: 0, value: 8, size: 8, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_data",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Object,
+        section_index: 1, value: 0, size: 16, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_rodata",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Object,
+        section_index: 2, value: 0, size: 8, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
+    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+    val image = writer.write()
+    if image.is_err():
+        return false
+    file_write_bytes(path, batch_test_bytes(image.unwrap()))
+
 fn batch_test_write_v11_data(path: text) -> bool:
     var writer = SmfWriter.create_target(batch_test_host_platform(),
         Arch.X86_64)
@@ -182,6 +222,13 @@ describe "native group batch loader":
         expect(moduleloader_load_native_batch_v1(loader, [a, b], 2).is_err()).to_equal(true)
         expect(loader.modules.len()).to_equal(0)
         expect(loader.global_symbols.len()).to_equal(0)
+        step("Reject an address-only import without a retainable owner")
+        loader.global_symbol_addresses["native_batch_missing"] = 1234
+        val unowned = moduleloader_load_native_batch_v1(loader, [a], 1)
+        expect(unowned.is_err()).to_equal(true)
+        if unowned.is_err():
+            expect(unowned.unwrap_err()).to_contain("lifetime owner is unavailable")
+        expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
 
     it "rolls back both mapped modules when a later relocation fails":
         step("Force an out-of-range Abs32 patch after both symbols are mapped")
@@ -225,10 +272,25 @@ describe "native group batch loader":
         expect(native_mmap_read_bytes(fn_b, 0, 8)).to_equal(batch_test_le(data_a))
         expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
         expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
-        moduleloader_unload(loader, b)
-        moduleloader_unload(loader, a)
-        expect(loader.native_group_data_sections.len()).to_equal(0)
-        expect(native_exec_memory_count()).to_equal(before)
+        step("Retain both executable and data owners across cyclic native edges")
+        val resident = native_exec_memory_count()
+        expect(resident > before).to_equal(true)
+        expect(loader.jit_cell[0].exec_mapper.owner_is_retained(a)).to_equal(true)
+        expect(loader.jit_cell[0].exec_mapper.owner_is_retained(b)).to_equal(true)
+        val refusal_b = moduleloader_try_unload_v1(loader, b)
+        val refusal_a = moduleloader_try_unload_v1(loader, a)
+        expect(refusal_b.is_err()).to_equal(true)
+        expect(refusal_a.is_err()).to_equal(true)
+        if refusal_b.is_err():
+            expect(refusal_b.unwrap_err()).to_contain("SMF-E-LIFETIME-UNQUALIFIED")
+        if refusal_a.is_err():
+            expect(refusal_a.unwrap_err()).to_contain("SMF-E-LIFETIME-UNQUALIFIED")
+        expect(loader.modules.has(a)).to_equal(true)
+        expect(loader.modules.has(b)).to_equal(true)
+        expect(loader.native_group_data_sections.len()).to_equal(2)
+        expect(native_exec_memory_count()).to_equal(resident)
+        expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
+        expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
 
     it "patches a local RoData section anchor and rejects ordinary v1.2 loading":
         step("Keep local section base private, then seal its mapping read-only")
@@ -253,6 +315,25 @@ describe "native group batch loader":
         expect(native_mmap_read_bytes(fn_addr, 0, 8)).to_equal(batch_test_le(ro_addr))
         expect(native_mmap_read_bytes(ro_addr, 0, 8)).to_equal(batch_test_le(fn_addr))
         expect(loader.native_group_data_sections[path][0].readonly).to_equal(true)
+        moduleloader_unload(loader, path)
+
+    it "applies admitted relocation buckets to each function and data section":
+        step("Build one image with interleaved Code, Data and RoData relocations")
+        val _ = mkdir_p("build/test")
+        val path = "build/test/native_group_batch_mixed_relocations.smf"
+        expect(batch_test_write_mixed_relocation_sections(path)).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        expect(moduleloader_load_native_batch_v1(loader, [path], 1).is_ok()).to_equal(true)
+        step("Check both function-local offsets and all section-local data patches")
+        val first = loader.modules[path].symbols["batch_mixed_first"].address
+        val second = loader.modules[path].symbols["batch_mixed_second"].address
+        val data = loader.modules[path].symbols["batch_mixed_data"].address
+        val rodata = loader.modules[path].symbols["batch_mixed_rodata"].address
+        expect(native_mmap_read_bytes(first, 0, 8)).to_equal(batch_test_le(data))
+        expect(native_mmap_read_bytes(second, 0, 8)).to_equal(batch_test_le(rodata))
+        expect(native_mmap_read_bytes(data, 0, 8)).to_equal(batch_test_le(second))
+        expect(native_mmap_read_bytes(data, 8, 8)).to_equal(batch_test_le(rodata))
+        expect(native_mmap_read_bytes(rodata, 0, 8)).to_equal(batch_test_le(first))
         moduleloader_unload(loader, path)
 
     it "maps v1.1 Data when no data-source relocation is present":

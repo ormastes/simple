@@ -14,7 +14,7 @@
 
 use compiler.core.ast_expr.{
     EXPR_CALL, EXPR_METHOD_CALL, EXPR_IDENT,
-    EXPR_BINARY, EXPR_UNARY, EXPR_LAMBDA, EXPR_ARRAY_LIT, EXPR_INDEX,
+    EXPR_BINARY, EXPR_UNARY, EXPR_LAMBDA, EXPR_BLOCK, EXPR_ARRAY_LIT, EXPR_INDEX,
     expr_get_tag, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_owner_arg_names, expr_get_stmts
 }
 use compiler.frontend.core.ast_stmt.{
@@ -215,14 +215,10 @@ fn check_expr_calls(e: i64) -> [DuplicateTypedArgWarning]:
                 callee_name = expr_get_str(callee)
         if callee_name != "":
             val call_args = expr_get_args(e)
-            var named: {i64: bool} = {}
             val arg_names = expr_owner_arg_names(e)
-            var arg_idx = 0
-            while arg_idx < arg_names.len():
-                if arg_names[arg_idx] != "":
-                    named[arg_idx] = true
-                arg_idx = arg_idx + 1
-            val ws = check_call_site(callee_name, call_args.len(), named)
+            val span = expr_get_span(e)
+            val call_line = if span_is_valid(span): span_line(span) else: 0
+            val ws = check_call_site(callee_name, call_args.len(), arg_names, call_line)
             for w in ws:
                 warnings.push(w)
 
@@ -241,14 +237,10 @@ fn check_expr_calls(e: i64) -> [DuplicateTypedArgWarning]:
         val method_name = expr_get_str(e)
         if method_name != "":
             val call_args = expr_get_args(e)
-            var named: {i64: bool} = {}
             val arg_names = expr_owner_arg_names(e)
-            var arg_idx = 0
-            while arg_idx < arg_names.len():
-                if arg_names[arg_idx] != "":
-                    named[arg_idx] = true
-                arg_idx = arg_idx + 1
-            val ws = check_call_site(method_name, call_args.len(), named)
+            val span = expr_get_span(e)
+            val call_line = if span_is_valid(span): span_line(span) else: 0
+            val ws = check_call_site(method_name, call_args.len(), arg_names, call_line)
             for w in ws:
                 warnings.push(w)
 
@@ -277,11 +269,24 @@ fn check_expr_calls(e: i64) -> [DuplicateTypedArgWarning]:
         for w in operand_ws:
             warnings.push(w)
 
-    elif tag == EXPR_LAMBDA:
-        val body_stmts = expr_get_stmts(e)
-        val stmts_ws = check_stmts_calls(body_stmts)
+    elif tag == EXPR_BLOCK:
+        val blk_stmts = expr_get_stmts(e)
+        val stmts_ws = check_stmts_calls(blk_stmts)
         for w in stmts_ws:
             warnings.push(w)
+        val tail = expr_get_left(e)
+        if tail >= 0:
+            val tail_ws = check_expr_calls(tail)
+            for w in tail_ws:
+                warnings.push(w)
+
+    elif tag == EXPR_LAMBDA:
+        # EXPR_LAMBDA stmts holds body expressions (often a single EXPR_BLOCK).
+        val body_exprs = expr_get_stmts(e)
+        for be in body_exprs:
+            val be_ws = check_expr_calls(be)
+            for w in be_ws:
+                warnings.push(w)
 
     elif tag == EXPR_ARRAY_LIT:
         val elems = expr_get_args(e)

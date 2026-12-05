@@ -1,0 +1,155 @@
+use std.spec.*
+use std.io_runtime.{
+    env_get_nullable, env_set, file_exists, file_write, file_delete,
+    dir_create_all, dir_remove_all, process_run, getpid, cwd, time_now_unix_micros
+}
+use compiler.backend.runtime_compiler.{
+    compile_runtime_objects, find_c_compiler, find_c_compiler_for_target
+}
+use compiler.backend.llvm_native_link_hosted_support.{
+    compile_entry_point_c_with_receipt_v2, cleanup_entry_object_v1
+}
+use compiler.backend.llvm_native_link.{link_llvm_native, NativeLinkOptions}
+use compiler.backend.simpleos_native_guards.{
+    simpleos_elf_weak_empty_names_v1, simpleos_module_init_symbols
+}
+use compiler.backend.linker.mold.{find_linker_path}
+use compiler.backend.linker.crt_discovery.{find_crt_files}
+use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig}
+
+describe "linker perf lane A contracts":
+    it "memoizes find_c_compiler, find_linker_path, and find_crt_files while respecting env changes":
+        val cc1 = find_c_compiler_for_target("")
+        val cc2 = find_c_compiler_for_target("")
+        expect(cc1 != "").to_equal(true)
+        expect(cc2).to_equal(cc1)
+
+        val saved_linker = env_get_nullable("SIMPLE_LINKER") ?? ""
+        val _s1 = env_set("SIMPLE_LINKER", "")
+        val l1 = find_linker_path()
+        val l2 = find_linker_path()
+        expect(l1.is_ok()).to_equal(true)
+        expect(l2.unwrap()).to_equal(l1.unwrap())
+
+        val _s2 = env_set("SIMPLE_LINKER", "internal")
+        val li = find_linker_path()
+        expect(li.is_err()).to_equal(true)
+        val _s3 = env_set("SIMPLE_LINKER", saved_linker)
+
+        val crt1 = find_crt_files(true, false)
+        val crt2 = find_crt_files(true, false)
+        expect(crt1.found).to_equal(true)
+        expect(crt2.crt1).to_equal(crt1.crt1)
+        expect(crt2.crtbegin).to_equal(crt1.crtbegin)
+
+    it "canonicalizes rt_dir cache keys, builds libsimple_rt.a, and wires vendored liburing for core-c":
+        val cc = find_c_compiler()
+        expect(cc != "").to_equal(true)
+        val pid = getpid()
+        val cache_dir = "/tmp/simple_lane_a_rt_cache_{pid}_{time_now_unix_micros()}"
+        val saved_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
+        val saved_root = env_get_nullable("SIMPLE_PROJECT_ROOT") ?? ""
+        val _c0 = dir_create_all(cache_dir)
+
+        val _e1 = env_set("SIMPLE_RT_OBJ_CACHE_DIR", cache_dir)
+        val _r1 = env_set("SIMPLE_PROJECT_ROOT", "")
+        val res_rel = compile_runtime_objects(false, 2, true, cc, false, "core-c")
+        expect(res_rel.is_ok()).to_equal(true)
+        val paths_rel = res_rel.unwrap()
+        var has_archive = false
+        for p in paths_rel:
+            if p.ends_with("/libsimple_rt.a"):
+                has_archive = true
+                expect(file_exists(p)).to_equal(true)
+        expect(has_archive).to_equal(true)
+
+        # Switching SIMPLE_PROJECT_ROOT to the absolute repo root must hit the
+        # exact same canonical cache directory and return identical paths.
+        val _r2 = env_set("SIMPLE_PROJECT_ROOT", cwd())
+        val res_abs = compile_runtime_objects(false, 2, true, cc, false, "core-c")
+        expect(res_abs.is_ok()).to_equal(true)
+        expect(res_abs.unwrap()).to_equal(paths_rel)
+
+        val _e2 = env_set("SIMPLE_RT_OBJ_CACHE_DIR", saved_cache)
+        val _r3 = env_set("SIMPLE_PROJECT_ROOT", saved_root)
+        val _rm = dir_remove_all(cache_dir)
+
+    it "caches invariant simple_entry.o without leaking the cache entry on cleanup":
+        val cc = find_c_compiler()
+        expect(cc != "").to_equal(true)
+        val pid = getpid()
+        val cache_dir = "/tmp/simple_lane_a_entry_cache_{pid}_{time_now_unix_micros()}"
+        val saved_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
+        val _c0 = dir_create_all(cache_dir)
+        val _e1 = env_set("SIMPLE_RT_OBJ_CACHE_DIR", cache_dir)
+
+        val r1 = compile_entry_point_c_with_receipt_v2([], pid, false, 2, cc)
+        expect(r1.is_ok()).to_equal(true)
+        val obj1 = r1.unwrap().object_path
+        expect(file_exists(obj1)).to_equal(true)
+        expect(cleanup_entry_object_v1(obj1)).to_equal(true)
+        expect(file_exists(obj1)).to_equal(false)
+
+        # Warm hit stages a fresh per-PID copy from the preserved cache entry.
+        val r2 = compile_entry_point_c_with_receipt_v2([], pid + 1, false, 2, cc)
+        expect(r2.is_ok()).to_equal(true)
+        val obj2 = r2.unwrap().object_path
+        expect(file_exists(obj2)).to_equal(true)
+        expect(cleanup_entry_object_v1(obj2)).to_equal(true)
+
+        val _e2 = env_set("SIMPLE_RT_OBJ_CACHE_DIR", saved_cache)
+        val _rm = dir_remove_all(cache_dir)
+
+    it "inspects ELF SHT_SYMTAB in-process for weak-empty and module-init symbols":
+        val cc = find_c_compiler()
+        expect(cc != "").to_equal(true)
+        val pid = getpid()
+        val dir = "/tmp/simple_lane_a_symtab_{pid}_{time_now_unix_micros()}"
+        val _mk = dir_create_all(dir)
+        val src = "{dir}/probe.c"
+        val obj = "{dir}/probe.o"
+        val _w = file_write(src, "void __module_init_alpha(void) {}\n__attribute__((weak)) void weak_real(void) {}\n")
+        val (_o, _e, code) = process_run(cc, ["-c", src, "-o", obj])
+        expect(code).to_equal(0)
+
+        val weak_res = simpleos_elf_weak_empty_names_v1(obj)
+        expect(weak_res.is_some()).to_equal(true)
+        expect(weak_res.unwrap()).to_equal([])
+
+        val inits = simpleos_module_init_symbols([obj])
+        expect(inits).to_equal(["__module_init_alpha"])
+
+        val _rm = dir_remove_all(dir)
+
+    it "links hosted ELF objects with libsimple_rt.a via both external and internal core-c":
+        val cc = find_c_compiler()
+        expect(cc != "").to_equal(true)
+        val pid = getpid()
+        val dir = "/tmp/simple_lane_a_link_{pid}_{time_now_unix_micros()}"
+        val _mk = dir_create_all(dir)
+        val src = "{dir}/hello.c"
+        val obj = "{dir}/hello.o"
+        val out_ext = "{dir}/hello_ext"
+        val out_int = "{dir}/hello_int"
+        val _w = file_write(src, "long long __simple_main(void) { return 42; }\n")
+        val (_o, _e, code) = process_run(cc, ["-c", src, "-o", obj])
+        expect(code).to_equal(0)
+
+        var opts = NativeLinkOptions.default()
+        opts.runtime_bundle = "core-c"
+
+        val saved_linker = env_get_nullable("SIMPLE_LINKER") ?? ""
+        val _s0 = env_set("SIMPLE_LINKER", "")
+        val ext_res = link_llvm_native([obj], out_ext, opts)
+        expect(ext_res.is_ok()).to_equal(true)
+        val (_eo, _ee, e_code) = process_run(out_ext, [])
+        expect(e_code).to_equal(42)
+
+        val _s1 = env_set("SIMPLE_LINKER", "internal")
+        val int_res = link_llvm_native([obj], out_int, opts)
+        val _s2 = env_set("SIMPLE_LINKER", saved_linker)
+        expect(int_res.is_ok()).to_equal(true)
+        val (_io, _ie, i_code) = process_run(out_int, [])
+        expect(i_code).to_equal(42)
+
+        val _rm = dir_remove_all(dir)

@@ -82,3 +82,8 @@ the gap on the tracked seed @ 46fe8f6b6def):
   `test/01_unit/compiler/hir/unsafe_block_binding_type_spec.spl` — **3/3 PASS**
   this lane (plus `unsafe_call_argument_parser_spec` 8/8 and
   `unsafe_block_expression_spec` 5/5).
+
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Status: CLOSED (stale, fixed at tip).** Re-verified on seed `C:/dev/keep/seeds/simple-local-20261127l.exe`: `test/01_unit/compiler/hir/unsafe_block_binding_type_spec.spl` 3/3, `test/01_unit/compiler/frontend/unsafe_call_argument_parser_spec.spl` 8/8, `test/01_unit/compiler/interpreter/unsafe_block_expression_spec.spl` 5/5.

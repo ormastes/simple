@@ -48,8 +48,12 @@ fn sg_list_single(buffer_id: u64, offset: u64, len: u64) -> ScatterGatherList:
 
 fn sg_list_append(sg: ScatterGatherList, vec: IoVec) -> ScatterGatherList:
     """Append one IoVec segment to the list."""
+    var next_vecs: [IoVec] = []
+    for existing in sg.vecs:
+        next_vecs.push(existing)
+    next_vecs.push(vec)
     ScatterGatherList(
-        vecs: sg.vecs,
+        vecs: next_vecs,
         total_len: sg.total_len + vec.len
     )
 
@@ -59,8 +63,7 @@ fn sg_list_len(sg: ScatterGatherList) -> u64:
 
 fn sg_list_segment_count(sg: ScatterGatherList) -> u64:
     """Number of segments in the list."""
-    val cnt: u64 = 0u64
-    cnt
+    sg.vecs.len().to_u64()
 
 fn sg_list_is_empty(sg: ScatterGatherList) -> bool:
     """True when the list contains no bytes."""
@@ -68,7 +71,7 @@ fn sg_list_is_empty(sg: ScatterGatherList) -> bool:
 
 fn sg_list_summary(sg: ScatterGatherList) -> text:
     """One-line human-readable summary for CI logs."""
-    "sg: total_len={sg.total_len}"
+    "sg: segments={sg.vecs.len()}, total_len={sg.total_len}"
 
 fn sg_split(sg: ScatterGatherList, at_byte: u64) -> SgSplitResult:
     """Split a scatter-gather list at a byte boundary.
@@ -77,8 +80,25 @@ fn sg_split(sg: ScatterGatherList, at_byte: u64) -> SgSplitResult:
     If at_byte >= total_len the tail is empty.
     """
     val clamped = if at_byte > sg.total_len: sg.total_len else: at_byte
-    val head = ScatterGatherList(vecs: [], total_len: clamped)
-    val tail = ScatterGatherList(vecs: [], total_len: sg.total_len - clamped)
+    var head_vecs: [IoVec] = []
+    var tail_vecs: [IoVec] = []
+    var taken: u64 = 0u64
+    for v in sg.vecs:
+        if taken >= clamped:
+            tail_vecs.push(v)
+        elif taken + v.len <= clamped:
+            head_vecs.push(v)
+            taken = taken + v.len
+        else:
+            val head_part = clamped - taken
+            val tail_part = v.len - head_part
+            if head_part > 0u64:
+                head_vecs.push(IoVec(buffer_id: v.buffer_id, offset: v.offset, len: head_part))
+            if tail_part > 0u64:
+                tail_vecs.push(IoVec(buffer_id: v.buffer_id, offset: v.offset + head_part, len: tail_part))
+            taken = clamped
+    val head = ScatterGatherList(vecs: head_vecs, total_len: clamped)
+    val tail = ScatterGatherList(vecs: tail_vecs, total_len: sg.total_len - clamped)
     SgSplitResult(
         head: head,
         tail: tail,

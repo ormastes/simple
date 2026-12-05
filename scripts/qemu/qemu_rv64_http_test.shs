@@ -19,6 +19,9 @@ set -eu
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+QEMU_LINEAGE_LIB_ONLY=1
+. "$REPO_ROOT/scripts/qemu/simple-qemu-lineage.shs"
+
 # ---- defaults ----
 ELF="${ELF:-build/os/simpleos_riscv64.elf}"
 HTTP_PORT="${HTTP_PORT:-8080}"
@@ -33,16 +36,32 @@ WITH_STORAGE=false
 WITH_DB=false
 STORAGE_IMG="build/qemu-rv64-storage-probe.img"
 ALLOW_PREBUILT_ARTIFACT=false
+RUN_NONCE="${SIMPLEOS_QEMU_NONCE:-}"
+REQUIRE_CLEAN_SOURCE="${REQUIRE_CLEAN_SOURCE:-false}"
 
 # ---- parse args ----
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --elf)
       shift
+      [ "$#" -gt 0 ] || { echo "error: --elf requires a path" >&2; exit 2; }
       ELF="$1"
       ;;
     --elf=*)
       ELF="${1#*=}"
+      ;;
+    --nonce)
+      shift
+      [ "$#" -gt 0 ] || { echo "error: --nonce requires a value" >&2; exit 2; }
+      [ -n "$1" ] || { echo "error: --nonce requires a non-empty value" >&2; exit 2; }
+      RUN_NONCE="$1"
+      ;;
+    --nonce=*)
+      RUN_NONCE="${1#*=}"
+      [ -n "$RUN_NONCE" ] || { echo "error: --nonce= requires a non-empty value" >&2; exit 2; }
+      ;;
+    --require-clean-source)
+      REQUIRE_CLEAN_SOURCE=true
       ;;
     --expect-deferred)
       EXPECT_DEFERRED=true
@@ -64,9 +83,12 @@ while [ "$#" -gt 0 ]; do
       ALLOW_PREBUILT_ARTIFACT=true
       ;;
     --help|-h)
-      echo "Usage: sh scripts/qemu/qemu_rv64_http_test.shs [--elf <path>] [--expect-deferred] [--expect-http-only] [--with-display] [--with-storage] [--with-db] [--allow-prebuilt-artifact]"
+      echo "Usage: sh scripts/qemu/qemu_rv64_http_test.shs [--elf <path>] [--nonce <nonce>] [--require-clean-source] [--expect-deferred] [--expect-http-only] [--with-display] [--with-storage] [--with-db] [--allow-prebuilt-artifact]"
       echo ""
       echo "  --elf <path>        Path to SimpleOS RV64 ELF (default: build/os/simpleos_riscv64.elf)"
+      echo "  --nonce <nonce>     Require per-run nonce correlation (or SIMPLEOS_QEMU_NONCE)"
+      echo "  --require-clean-source"
+      echo "                      Require clean git source_identity and non-seed simple_bin in build stamp"
       echo "  --expect-deferred   Pass when virtio is detected but packet RX is unavailable"
       echo "  --expect-http-only  Pass the live HTTP gate while HTTPS/TLS remains blocked"
       echo "  --with-display      Expose a virtio-gpu PCI device and require display readiness"
@@ -84,6 +106,10 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ -n "$RUN_NONCE" ]; then
+  qemu_lineage_validate_nonce "$RUN_NONCE" || exit 1
+fi
+
 # ---- verify prerequisites ----
 if [ ! -f "$ELF" ]; then
   echo "error: ELF not found: ${ELF}" >&2
@@ -97,25 +123,13 @@ fi
 
 BUILD_STAMP="${ELF}.build_stamp"
 if [ "$ALLOW_PREBUILT_ARTIFACT" = "false" ]; then
-  if [ ! -f "$BUILD_STAMP" ]; then
-    echo "error: current-source build stamp not found: ${BUILD_STAMP}" >&2
+  set -- --arch riscv64 --elf "$ELF" --stamp "$BUILD_STAMP" --target riscv64-unknown-none --backend llvm --entry src/os/kernel/arch/riscv64/boot.spl
+  [ "$REQUIRE_CLEAN_SOURCE" = "true" ] && set -- "$@" --require-clean
+  [ -n "$RUN_NONCE" ] && set -- "$@" --nonce "$RUN_NONCE"
+  if ! qemu_lineage_validate_build_stamp "$@"; then
     echo "  Refusing to treat ${ELF} as current-source RV64 QEMU evidence." >&2
     echo "  Build through: bin/simple os build --arch=riscv64" >&2
     echo "  For limited smoke-only evidence from a known prebuilt ELF, rerun with --allow-prebuilt-artifact." >&2
-    exit 1
-  fi
-  if ! grep -Eq '^backend=llvm$' "$BUILD_STAMP" 2>/dev/null ||
-     ! grep -q '^target=riscv64-unknown-none$' "$BUILD_STAMP" 2>/dev/null ||
-     ! grep -q '^entry=src/os/kernel/arch/riscv64/boot.spl$' "$BUILD_STAMP" 2>/dev/null; then
-    echo "error: build stamp does not describe the RV64 current-source boot lane: ${BUILD_STAMP}" >&2
-    exit 1
-  fi
-  if [ ! "$BUILD_STAMP" -nt "$ELF" ]; then
-    echo "error: build stamp is older than the RV64 ELF: ${BUILD_STAMP}" >&2
-    exit 1
-  fi
-  if grep -Eq '^simple_bin=.*(compiler_rust|simple_seed)' "$BUILD_STAMP" 2>/dev/null; then
-    echo "error: Rust-seed provenance is not self-hosted RV64 evidence: ${BUILD_STAMP}" >&2
     exit 1
   fi
 else
@@ -233,6 +247,9 @@ while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
     grep -q "Network packet RX unavailable" "$SERIAL_LOG" 2>/dev/null &&
     grep -q "HTTP server deferred" "$SERIAL_LOG" 2>/dev/null &&
     grep -q "Entering boot idle loop" "$SERIAL_LOG" 2>/dev/null; then
+    if [ -n "$RUN_NONCE" ]; then
+      qemu_lineage_validate_serial_nonce --serial "$SERIAL_LOG" --nonce "$RUN_NONCE" || exit 1
+    fi
     echo "  Deferred network gate verified after ${WAITED}s"
     echo "DEFERRED PASSED"
     exit 0
@@ -435,6 +452,17 @@ if [ "$WITH_DB" = "true" ]; then
     PASS=$((PASS + 1))
   else
     echo "FAIL (expected DB query result, got: ${DB_RESPONSE})"
+    FAIL=$((FAIL + 1))
+  fi
+fi
+
+if [ -n "$RUN_NONCE" ]; then
+  printf '%s' "  Serial run-nonce correlation... "
+  if qemu_lineage_validate_serial_nonce --serial "$SERIAL_LOG" --nonce "$RUN_NONCE"; then
+    echo "PASS ($RUN_NONCE)"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL (nonce missing from $SERIAL_LOG)"
     FAIL=$((FAIL + 1))
   fi
 fi

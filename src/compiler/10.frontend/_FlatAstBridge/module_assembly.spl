@@ -178,13 +178,13 @@ fn flat_decl_field_text(idx: i64, field: text) -> text:
     flat_module_env_get("SIMPLE_BOOTSTRAP_DECL_" + int_to_str(idx) + "_" + field)
 
 fn flat_bootstrap_enabled() -> bool:
-    flat_module_env_get("SIMPLE_BOOTSTRAP") == "1"
+    flat_bridge_bootstrap_enabled()
 
 fn flat_bridge_trace_enabled() -> bool:
     frontend_compiler_trace_enabled()
 
 fn flat_module_trace_function(stage: text, fn_: ParserFunction):
-    if flat_module_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1":
+    if flat_bridge_focused_diag_enabled():
         val return_name = parser_type_kind_named_name(fn_.return_type.kind)
         eprint("[flat-function-roundtrip] phase={stage} name={fn_.name} return={return_name}")
 
@@ -316,12 +316,69 @@ fn flat_parser_field_from_nodes(
 
 use compiler.frontend.core.representation_declarations_v1.{representation_parser_metadata_v1, representation_parser_has_metadata_v1, representation_parser_refuse_restored_metadata_v1}
 
-fn flat_ast_to_module(path: text) -> ParserModule:
+# ===== Bridge-scoped arena read mode =========================================
+#
+# flat_ast_bridge_phase3_snapshot_throughput_2026-08-31: in the legacy
+# interpreted lane (SIMPLE_BOOTSTRAP=1, no SIMPLE_NATIVE_ARENA_DECLS=1) every
+# flat-AST getter crosses into the process environment mirror
+# (SIMPLE_BOOTSTRAP_{DECL,STMT,EXPR,MODULE_DECL}_*), and each crossing costs an
+# interpreter/SFFI round trip per field per node. While this scope is active,
+# the decl/stmt/expr/module-decl getters read the arena arrays instead, and the
+# per-declaration control flags are frozen at their scope-entry values, so a
+# conversion performs zero environment reads. This is safe because:
+#   - the arena arrays and the env mirror are written in lockstep by the
+#     constructors/mode setters, so both hold the same values at conversion
+#     time (the env-first legacy getters agree with the arrays);
+#   - the frontend-cache HIT path (build_module_from_flat_pool_blob) already
+#     converts whole modules from restored arrays alone in this lane — the
+#     mirror is empty there and every getter falls back to the arrays.
+# The scope engages only for the legacy env-mirror lane; arena-preferred lanes
+# (compiled stage4, SIMPLE_NATIVE_ARENA_DECLS=1) already read the arrays, and
+# entering it there would add overhead for no benefit.
+#
+# Deviation from the doc's candidate, measured and deliberate: the candidate's
+# per-file canonical dump/restore admission (flat_pools_dump_all +
+# flat_pools_restore_all) costs ~0.6-0.8 s at 1600 declarations in the
+# interpreted lane — 2-5x the entire legacy conversion it guards — so it is
+# NOT part of this scope. The codec itself is untouched; the dump/restore
+# gates (check-flat-ast-codec-complete.shs, check-flat-ast-roundtrip.shs)
+# still pass unchanged.
+var _fab_bridge_scope_depth: i64 = 0
+
+fn flat_ast_to_module_scoped(path: text) -> ParserModule:
+    if _fab_bridge_scope_depth > 0:
+        return flat_ast_to_module_body(path)
+    if ast_decl_prefer_arena():
+        # Arena-preferred lane: getters already read the arena; no scope needed
+        # and none admitted (behaviour and cost unchanged).
+        return flat_ast_to_module_body(path)
+    # Operator/test escape hatch: SIMPLE_FLAT_BRIDGE_ARENA_SCOPE=0 keeps the
+    # legacy env-mirror conversion. Read per call (one control-plane crossing)
+    # so parity specs can toggle it mid-process. This is the doc's preserved
+    # fallback path, not a field-by-field silent fallback.
+    if (_sffi_env_get("SIMPLE_FLAT_BRIDGE_ARENA_SCOPE") ?? "") == "0":
+        return flat_ast_to_module_body(path)
+    _fab_bridge_scope_depth = 1
+    ast_decl_bridge_scope_enter()
+    stmt_bridge_scope_enter()
+    expr_bridge_scope_enter()
+    ast_module_decl_bridge_scope_enter()
+    flat_bridge_scope_control_enter()
+    val built = flat_ast_to_module_body(path)
+    flat_bridge_scope_control_exit()
+    ast_module_decl_bridge_scope_exit()
+    expr_bridge_scope_exit()
+    stmt_bridge_scope_exit()
+    ast_decl_bridge_scope_exit()
+    _fab_bridge_scope_depth = 0
+    built
+
+pub fn flat_ast_to_module(path: text) -> ParserModule:
     # The unit suffix scope is process-global and shared with the core
     # interpreter, which checks it at eval time: an interpreted script calling
     # parse_and_build_module must get its own `use unit` scope back.
     val saved_unit_scope = unit_scope_save()
-    val built = flat_ast_to_module_body(path)
+    val built = flat_ast_to_module_scoped(path)
     unit_scope_restore(saved_unit_scope)
     built
 
@@ -584,7 +641,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 if span_is_valid(s_flat_span):
                     val s_start = span_start(s_flat_span)
                     val s_end = span_end(s_flat_span)
-                    s_span = Span(start: s_start, end: s_end, line: span_line(s_flat_span), col: span_col(s_flat_span), file: path, length: s_end - s_start)
+                    s_span = flat_bridge_apply_span_origin(Span(start: s_start, end: s_end, line: span_line(s_flat_span), col: span_col(s_flat_span), file: path, length: s_end - s_start))
                 if decl_get_is_value_type(idx) == 0:
                     # `class` decl (parse_struct_decl(is_class: true) ->
                     # decl_set_is_value_type(struct_d, 0)) -- route into the
@@ -834,14 +891,14 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             if span_is_valid(flat_span):
                 val start_pos = span_start(flat_span)
                 val end_pos = span_end(flat_span)
-                span = Span(
+                span = flat_bridge_apply_span_origin(Span(
                     start: start_pos,
                     end: end_pos,
                     line: span_line(flat_span),
                     col: span_col(flat_span),
                     file: path,
                     length: end_pos - start_pos
-                )
+                ))
             val body = decl_get_body(idx)
             var init = Expr(kind: ExprKind.NilLit, span: span)
             if body.len() > 0:
@@ -857,7 +914,8 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val const_type_tag = decl_get_ret_type(idx)
             if c_name.starts_with("_expr_"):
                 match init.kind:
-                    case ExprKind.Call(callee, args):
+                    case ExprKind.Call(callee, call_args):
+                        val args: [CallArg] = call_args
                         match callee.kind:
                             case ExprKind.Ident(helper_name):
                                 if helper_name == "__domain_block" and args.len() >= 2 and decl_get_manifest_role_v1(idx) == "domain":
@@ -1069,7 +1127,8 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                                     # `friend PKG` / `internal_export NAME`
                                     # directives: fold into the module facts,
                                     # drop the marker.
-                                    match args[0].value.kind:
+                                    val access_arg: CallArg = args[0]
+                                    match access_arg.value.kind:
                                         case ExprKind.StringLit(access_names, _):
                                             for access_name in access_names.split(","):
                                                 if access_name != "":
@@ -1185,9 +1244,9 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             if span_is_valid(import_flat_span):
                 val import_start = span_start(import_flat_span)
                 val import_end = span_end(import_flat_span)
-                import_span = Span(start: import_start, end: import_end,
+                import_span = flat_bridge_apply_span_origin(Span(start: import_start, end: import_end,
                     line: span_line(import_flat_span), col: span_col(import_flat_span),
-                    file: path, length: import_end - import_start)
+                    file: path, length: import_end - import_start))
             imports.push(ParserImport(
                 module: module_path,
                 items: import_items,
@@ -1817,7 +1876,7 @@ pub fn parse_and_build_module_checked_reference_v1(source: text, path: text) -> 
     Ok(receipt.module)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in parse_and_build_module_with_scope_owner", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn parse_and_build_module_with_scope_owner(source: text, path: text,
+pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     streaming_scope: bool, borrowed_scope: bool, reference_checked: bool) -> FlatReferenceCheckedParseV1:
     val admission: ParserProviderAdmissionV1 = match parser_provider_v1_admit(parser_provider_v1_default()):
         case Err(reason): panic("flat AST parser provider admission failed: {reason}")
@@ -1873,17 +1932,17 @@ fn parse_and_build_module_with_scope_owner(source: text, path: text,
     # (closures capture by value and are read-only). MIR lowers a closure body
     # against a by-value snapshot, so without this the write is silently
     # dropped. Must run before desugar_collections, which rewrites
-    # `x = x + y` into `x.merge(y)` and so erases the assignment. An error
+    # `x = x + y` into `x.__plus_merge__(y)` and so erases the assignment. An error
     # parse is never stored; build_module_from_flat_pool_blob re-checks a hit.
     var capture_write_warned = false
     val capture_write_level = flat_capture_write_level()
-    if capture_write_level != "off":
+    if reference_checked or capture_write_level != "off":
         val capture_write_diagnostic = capture_write_check_module()
         for capture_warning in capture_write_warnings():
             eprint("{path}: {capture_warning}")
         if capture_write_diagnostic != "":
             val capture_write_line = capture_write_error_line()
-            if capture_write_level == "warning":
+            if not reference_checked and capture_write_level == "warning":
                 print "[capture_write_check] warning: {path}: line {capture_write_line}: {capture_write_diagnostic}"
                 capture_write_warned = true
             elif capture_write_line > 0:
@@ -2159,45 +2218,51 @@ fn bridge_embed_attribute(spelling: text, span: Span) -> Attribute?:
             args.push(bridge_embed_arg_expr(piece, span))
     Some(Attribute(name: "embed", args: args, span: span))
 
-# Forward ONLY `@embed` / `@embed(...)` onto structs so 100% of existing
-# non-`@embed` struct ABIs remain unchanged.
+fn bridge_scalar_or_call_attr(spelling: text, name: text, span: Span) -> Attribute?:
+    if spelling == name:
+        return Some(Attribute(name: name, args: [], span: span))
+    val prefix = name + "("
+    if not (spelling.starts_with(prefix) and spelling.ends_with(")")):
+        return None
+    val inside = spelling.substring(prefix.byte_len(), spelling.byte_len() - 1).trim()
+    if inside == "":
+        return Some(Attribute(name: name, args: [], span: span))
+    var args: [Expr] = []
+    for raw_arg in inside.split(","):
+        val arg = raw_arg.trim()
+        if arg != "":
+            args.push(bridge_embed_arg_expr(arg, span))
+    Some(Attribute(name: name, args: args, span: span))
+
+fn bridge_common_layout_or_policy_attr(spelling: text, span: Span) -> Attribute?:
+    if val a = bridge_embed_attribute(spelling, span):
+        return Some(a)
+    for name in ["attr_storage", "data_policy", "layout", "repr", "packed", "align", "preserve_order"]:
+        if val a = bridge_scalar_or_call_attr(spelling, name, span):
+            return Some(a)
+    None
+
+# Forward layout/policy attributes (`@embed`, `@attr_storage`, `@data_policy`,
+# `@layout`, `@repr`, `@packed`, `@align`, `@preserve_order`) onto structs.
 fn bridge_struct_embed_attributes(spellings: [text], span: Span) -> [Attribute]:
     if spellings.len() == 0:
         return []
     var out: [Attribute] = []
     for spelling in spellings:
-        if val embed_attr = bridge_embed_attribute(spelling, span):
-            out.push(embed_attr)
+        if val attr = bridge_common_layout_or_policy_attr(spelling, span):
+            out.push(attr)
     out
 
-# Forwarded onto a class: `@node_tree("tree")` (data plan W2b),
-# `@support_async_immutable` / `@support_async_immutable("f", ...)`
-# (immutable-views sub-plan P1), and `@embed` / `@embed(...)`. Every other class
-# decorator stays dropped on this path as before, so no existing layout/export
-# behavior changes.
+# Forwarded onto a class: `@node_tree("tree")`, `@support_async_immutable`,
+# `@attr_storage`, `@data_policy`, `@layout`, `@embed`, `@repr`, `@packed`,
+# `@align`, and `@preserve_order`.
 fn bridge_node_tree_attributes(spellings: [text], span: Span) -> [Attribute]:
     var out: [Attribute] = []
     for spelling in spellings:
-        if val embed_attr = bridge_embed_attribute(spelling, span):
-            out.push(embed_attr)
-        elif spelling.starts_with("node_tree(") and spelling.ends_with(")"):
-            var arg = spelling.substring(10, spelling.byte_len() - 1).trim()
-            if arg.len() >= 2 and arg.starts_with("\"") and arg.ends_with("\""):
-                arg = arg.substring(1, arg.byte_len() - 1)
-            out.push(Attribute(name: "node_tree",
-                args: [Expr(kind: ExprKind.StringLit(arg, None), span: span)], span: span))
-        elif spelling == "support_async_immutable":
-            # Sub-plan P1 (immutable_views_async_init_revisions_2026-11-13.md section 3.1):
-            # bare form authorizes every field for async initialization.
-            out.push(Attribute(name: "support_async_immutable", args: [], span: span))
-        elif spelling.starts_with("support_async_immutable(") and spelling.ends_with(")"):
-            # `support_async_immutable("f", "g")`: only the named fields.
-            var field_args: [Expr] = []
-            for raw_name in spelling.substring(24, spelling.byte_len() - 1).split(","):
-                var name = raw_name.trim()
-                if name.len() >= 2 and name.starts_with("\"") and name.ends_with("\""):
-                    name = name.substring(1, name.byte_len() - 1)
-                if name.len() > 0:
-                    field_args.push(Expr(kind: ExprKind.StringLit(name, None), span: span))
-            out.push(Attribute(name: "support_async_immutable", args: field_args, span: span))
+        if val common_attr = bridge_common_layout_or_policy_attr(spelling, span):
+            out.push(common_attr)
+        elif val node_attr = bridge_scalar_or_call_attr(spelling, "node_tree", span):
+            out.push(node_attr)
+        elif val async_attr = bridge_scalar_or_call_attr(spelling, "support_async_immutable", span):
+            out.push(async_attr)
     out

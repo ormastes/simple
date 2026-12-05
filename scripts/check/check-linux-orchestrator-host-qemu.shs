@@ -33,13 +33,24 @@ set -eu
 #   ORCH_UBUNTU_RELEASE=24.04  ORCH_IMAGE_URL / ORCH_SHA256SUMS_URL override
 #   ORCH_SRC_REV=HEAD          git rev whose source subset --run-specs ships to the guest
 #   ORCH_SPEC_TIMEOUT=3600     per-spec wall timeout in the guest (124 => ERROR)
+#   ORCH_SCV_PRESEED=0         1 = seed one SCV chunk before the first guest run (P4 workaround)
+#   ORCH_NO_COVER_CHECK=0      1 = run specs with --no-cover-check (diagnostic; never a row result)
+#   BIN's sibling lib/ (RUNPATH $ORIGIN/lib) is shipped to the guest next to BIN when present.
 #
-# Known limit, stated rather than hidden: the provision-startup preflight
-# requires the installed Host unit's MainPID to be the spec process itself.
-# --run-specs runs `simple test` over SSH as root, so that case needs the
-# supervised AOT route (doc/07_guide/infra/testing/native_test_binary_workflow.md):
-# put `Environment=SIMPLE_HOST_EXEC=<staged spec exe> --simple-native-evidence=<dir>`
-# in a drop-in for simple-orchestrator-host.service and start the unit.
+# Installed-unit route: the provision-startup preflight requires the installed Host
+# unit's MainPID to be the spec process itself (linux_fresh_epoch_manager_v1:
+# MainPID == fresh.process.process_id). `simple test` runs each spec in a CHILD of
+# the runner, and over SSH that runner is not in the unit at all, so this one spec
+# runs as the unit's main process instead: a drop-in replaces ExecStart with
+# `bin/simple run <spec>`, which executes the spec in-process (measured: the spec's
+# getpid() equals the `simple run` pid; under `simple test` it differs). The guest
+# log records ExecMainPID, ExecMainStatus and every PID sampled in the unit cgroup.
+# A self-hosted AOT spec executable (doc/07_guide/infra/testing/native_test_binary_workflow.md)
+# can replace `bin/simple run` in the same drop-in.
+#
+# The unit carries NO `SIMPLE_*` environment (owner decision 2026-11-28; the broker
+# rule refuses every such key). What a spec needs is in the root-owned SDN file
+# $GUEST_CFG (root:root 0644), read by std.nogc_sync_mut.io.linux_host_config_v1.
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -68,8 +79,11 @@ SEED_ISO="${VM_DIR}/cloudinit-seed.iso"
 VARS="${VM_DIR}/efi-vars.fd"
 PIDFILE="${VM_DIR}/qemu.pid"
 SERIAL="${VM_DIR}/serial.log"
-MARKER=/var/lib/simple-orch-guest/provisioned.v1
-GUEST_ENV=/etc/simple/orchestrator-host.env
+# Bump this version when the persisted guest configuration changes.
+PROVISION_VERSION=v4
+MARKER="/var/lib/simple-orch-guest/provisioned.${PROVISION_VERSION}"
+PROVISION_RECEIPT="${VM_DIR}/provisioned.${PROVISION_VERSION}.ok"
+GUEST_CFG=/etc/simple-host/host.sdn
 
 say() { printf 'linux-orch-guest: %s\n' "$*"; }
 die() {
@@ -196,17 +210,23 @@ do_smoke() {
 guest_provision_script() {
     cat <<'GUEST'
 set -eu
-MARKER=/var/lib/simple-orch-guest/provisioned.v1
+MARKER="$1"
 if [ -f "$MARKER" ]; then echo "already provisioned: $(cat "$MARKER")"; exit 0; fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q podman uidmap slirp4netns fuse-overlayfs dbus-user-session openssl acl rsync >/dev/null
 
-# Static rootless Podman service account with subordinate ID ranges.
+# Static rootless Podman service account with subordinate ID ranges. Its home is the absent
+# `/nonexistent` (doc/05_design/linux_installed_fresh_epoch_lower_v1_20261115.md, "Supported deployment
+# and trust"; checked by epoch_native_accounts_v1 and epoch_native_no_user_bus_v1). Engine helpers get
+# HOME/XDG_RUNTIME_DIR = run root from linux_fresh_epoch_helper_environment_v1, not from this record.
 SVC=simple-host; SVC_UID=950; SVC_GID=950
 getent group "$SVC" >/dev/null || groupadd --system --gid "$SVC_GID" "$SVC"
 getent passwd "$SVC" >/dev/null || useradd --system --uid "$SVC_UID" --gid "$SVC_GID" \
-    --home-dir /var/lib/simple-host --create-home --shell /usr/sbin/nologin "$SVC"
+    --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$SVC"
+# An account made by an earlier provisioning (home /var/lib/simple-host) is moved to the absent home.
+[ "$(getent passwd "$SVC" | cut -d: -f6)" = /nonexistent ] || usermod --home /nonexistent "$SVC"
+[ ! -e /nonexistent ] || { echo "/nonexistent exists; custody requires it absent"; exit 1; }
 grep -q "^${SVC}:" /etc/subuid || echo "${SVC}:200000:65536" >> /etc/subuid
 grep -q "^${SVC}:" /etc/subgid || echo "${SVC}:200000:65536" >> /etc/subgid
 
@@ -221,7 +241,10 @@ systemctl mask podman.service podman.socket simple-podman.service simple-podman.
 install -d -o root -g root -m 0755 /etc/simple /etc/simple/container
 install -d -o root -g root -m 0755 /var/lib/simple
 install -d -o root -g root -m 0711 /var/lib/simple/container
-install -d -o "$SVC" -g "$SVC" -m 0700 /var/lib/simple-host/podman /var/lib/simple-host/podman/graph
+# Every ancestor of graphRoot is a custody `root-dir` (root-owned, no group/other write); only the
+# graph itself is the service's private 0700 directory (`private-dir`).
+install -d -o root -g root -m 0755 /var/lib/simple-host /var/lib/simple-host/podman
+install -d -o "$SVC" -g "$SVC" -m 0700 /var/lib/simple-host/podman/graph
 # Admitted build-root prefix of the fresh route (profile key workloadBuildRootPrefix);
 # service-owned and private, so no other local user can plant a path beneath it.
 install -d -o "$SVC" -g "$SVC" -m 0700 /var/lib/simple-host/live-work
@@ -239,110 +262,51 @@ install -d -o "$SVC" -g "$SVC" -m 0700 "$F/output-store" "$F/output-store/journa
 # (test/fixtures/orchestrator/enrolled_host_signed_fixture_gen.spl) on every fresh run overlay.
 
 MID=$(cat /etc/machine-id)
-PODMAN=$(command -v podman); PODMAN_SHA=$(sha256sum "$PODMAN" | awk '{print $1}')
-UNIT=simple-orchestrator-host.service
 
-# Profile skeletons: field names are exactly the decoder key sets in
-# machine_policy_v1.spl, linux_fresh_epoch_v1.spl and
-# linux_installed_supervisor_profile_v1.spl. Digest fields that require the
-# canonical Simple encoder are AUTHOR_WITH_SIMPLE until a self-hosted binary
-# rewrites them; these files are NOT decoder-validated.
-cat > /etc/simple/container/machine-policy.sdn <<EOF
-version: 1
-kind: "machine-container-policy"
-authorityId: "fixture-authority"
-physicalHostId: "simple-orch-host"
-nativeMachineId: "${MID}"
-mode: "standalone"
-managedAuthorityId: ""
-managedAuthorityPolicyDigest: ""
-cpuMillis: 8000
-memoryBytes: 8589934592
-providers: [{backend: "linux-podman", identityDigest: "${PODMAN_SHA}", policyBytes: ""}]
-localPrincipals: ["${SVC}"]
-EOF
-cat > /etc/simple/container/fresh-epoch-profile.sdn <<EOF
-kind: "linux-fresh-provider-epoch"
-version: 1
-epochId: "fixture-epoch-1"
-machinePolicyDigest: "AUTHOR_WITH_SIMPLE"
-serviceName: "${SVC}"
-serviceUid: ${SVC_UID}
-serviceGid: ${SVC_GID}
-subuidStart: 200000
-subuidCount: 65536
-subgidStart: 200000
-subgidCount: 65536
-hostUnit: "${UNIT}"
-providerUnit: "simple-podman.service"
-providerSocketUnit: "simple-podman.socket"
-partitionCgroup: "/sys/fs/cgroup/simple.slice"
-delegatedCgroup: "/sys/fs/cgroup/system.slice/${UNIT}"
-supervisorCgroup: "/sys/fs/cgroup/system.slice/${UNIT}/supervisor"
-partitionCpuMillis: 6000
-partitionMemoryBytes: 6442450944
-reservedCpuMillis: 1000
-reservedMemoryBytes: 1073741824
-outsideCpuMillis: 1000
-outsideMemoryBytes: 1073741824
-providerExecutable: "${PODMAN}"
-providerExecutableSha256: "${PODMAN_SHA}"
-providerPolicyDigest: "AUTHOR_WITH_SIMPLE"
-graphRoot: "/var/lib/simple-host/podman/graph"
-runRoot: "/run/simple-host/podman"
-staticRoot: "/var/lib/simple-host/podman/libpod"
-endpointPath: "/run/simple-host/podman/podman.sock"
-storageDriver: "overlay"
-cgroupManager: "systemd"
-brokerExecutable: "/opt/simple/bin/simple"
-brokerExecutableSha256: "AUTHOR_WITH_SIMPLE"
-workloadBuildRootPrefix: "/var/lib/simple-host/live-work"
-workloadTerminalMode: "tty"
-EOF
-cat > /etc/simple/container/supervisor-profile.sdn <<EOF
-kind: "linux-installed-supervisor"
-version: 1
-machinePolicyDigest: "AUTHOR_WITH_SIMPLE"
-serviceUid: ${SVC_UID}
-supervisorUnit: "${UNIT}"
-providerUnit: "simple-podman.service"
-activationUnits: ["simple-podman.socket"]
-providerPolicy: "AUTHOR_WITH_SIMPLE"
-closedActivationModel: "dedicated-uid-system-units-no-login-user-manager-cron-v1"
-closedProviderModel: "single-rootless-uid-all-stores-pinned-v1"
-EOF
-chown root:root /etc/simple/container/*.sdn; chmod 0644 /etc/simple/container/*.sdn
+# The three /etc/simple/container profiles (machine-policy, fresh-epoch-profile, supervisor-profile) are
+# NOT written here: --run-specs generates them on every fresh run overlay with the canonical encoders
+# (enrolled_host_signed_fixture_gen.spl, todo 481), from this guest's machine-id, service UID/GID and podman sha256.
 
-# Protected acceptance environment (root:svc 0640, resolvable by the service UID).
-cat > /etc/simple/orchestrator-host.env <<EOF
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_INPUT_DIR=${F}/input
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_DISPATCH_ROOT=${F}/machine-parent/dispatch
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_CONTROLLER=fixture-controller
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_KEY_STORE=${F}/key-store
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_OUTPUT_STORE=${F}/output-store
-SIMPLE_LINUX_PROVISION_ACCEPTANCE_APPROVER=fixture-approver
-SIMPLE_LINUX_ATTACH_V6_READY=${F}/attach-v6/ready.sdn
-SIMPLE_LINUX_ATTACH_V6_ATTACH=${F}/attach-v6/attach.sdn
-SIMPLE_LINUX_ATTACH_V6_INVOKE=${F}/attach-v6/invoke.sdn
-SIMPLE_LINUX_ATTACH_V6_DETACH=${F}/attach-v6/detach.sdn
-SIMPLE_LINUX_SERVICE_INSTALL_FIXTURE_PARENT=${F}/installer-parent
-SIMPLE_CARET_SSH_ACCEPTANCE_CONFIG=${F}/caret-ssh/config.sdn
-SIMPLE_CARET_SSH_ACCEPTANCE_CONTEXT=${F}/caret-ssh/context.sdn
-SIMPLE_CARET_SSH_ACCEPTANCE_SERVER=${F}/caret-ssh/server.sdn
-SIMPLE_CARET_SSH_ACCEPTANCE_PROFILE=${F}/caret-ssh/profile.sdn
-SIMPLE_CARET_SSH_ACCEPTANCE_REQUEST=${F}/caret-ssh/request.sdn
+# Host configuration (owner decision 2026-11-28): one flat SDN object, root:root 0644 in a root:root
+# 0755 directory, read by linux_host_config_v1. It replaces the unit's former environment file; the
+# unit below carries no `SIMPLE_*` environment. host.candidates.sdn names every fixture; --run-specs
+# rewrites host.sdn from it with the entries whose fixture content exists.
+install -d -o root -g root -m 0755 /etc/simple-host
+CFG_NEW=$(mktemp)
+cat > "$CFG_NEW" <<EOF
+provisionInputDir: "${F}/input"
+provisionDispatchRoot: "${F}/machine-parent/dispatch"
+provisionController: "fixture-controller"
+provisionKeyStore: "${F}/key-store"
+provisionOutputStore: "${F}/output-store"
+provisionApprover: "fixture-approver"
+attachReady: "${F}/attach-v6/ready.sdn"
+attachAttach: "${F}/attach-v6/attach.sdn"
+attachInvoke: "${F}/attach-v6/invoke.sdn"
+attachDetach: "${F}/attach-v6/detach.sdn"
+serviceInstallFixtureParent: "${F}/installer-parent"
+caretSshConfig: "${F}/caret-ssh/config.sdn"
+caretSshContext: "${F}/caret-ssh/context.sdn"
+caretSshServer: "${F}/caret-ssh/server.sdn"
+caretSshProfile: "${F}/caret-ssh/profile.sdn"
+caretSshRequest: "${F}/caret-ssh/request.sdn"
 EOF
-chown root:"$SVC" /etc/simple/orchestrator-host.env; chmod 0640 /etc/simple/orchestrator-host.env
+install -o root -g root -m 0644 "$CFG_NEW" /etc/simple-host/host.candidates.sdn
+install -o root -g root -m 0644 "$CFG_NEW" /etc/simple-host/host.sdn
+rm -f "$CFG_NEW"
+# The environment file of an image provisioned before v3.
+rm -f /etc/simple/orchestrator-host.e*
 
-# Host unit: static account, numeric group, delegated cgroup. Installed but
-# not enabled or started; ExecStart is a drop-in so a staged spec executable
-# can become MainPID.
+# Host unit: static account, numeric group, delegated cgroup, no environment directive. Installed
+# but not enabled or started; a drop-in replaces ExecStart with the staged spec executable so that
+# executable is MainPID.
 cat > /opt/simple/host/host-entry <<'EOF'
 #!/bin/sh
-[ -n "${SIMPLE_HOST_EXEC:-}" ] || { echo "SIMPLE_HOST_EXEC unset" >&2; exit 64; }
-exec $SIMPLE_HOST_EXEC
+echo "no ExecStart drop-in: name the staged executable there (configuration: /etc/simple-host/host.sdn)" >&2
+exit 64
 EOF
 chmod 0755 /opt/simple/host/host-entry
+UNIT=simple-orchestrator-host.service
 cat > /etc/systemd/system/${UNIT} <<EOF
 [Unit]
 Description=Simple orchestrator enrolled Linux Host (acceptance fixture)
@@ -353,8 +317,6 @@ Type=exec
 User=${SVC}
 Group=${SVC_GID}
 Delegate=yes
-EnvironmentFile=/etc/simple/orchestrator-host.env
-Environment=SIMPLE_HOST_EXEC=
 ExecStart=/opt/simple/host/host-entry
 NoNewPrivileges=yes
 EOF
@@ -373,18 +335,99 @@ guest_prove_script() {
     cat <<'GUEST'
 set -eu
 echo "== id: $(id -un) uid=$(id -u)"
-echo "== marker: $(cat /var/lib/simple-orch-guest/provisioned.v1)"
+MARKER="$1"
+[ -s "$MARKER" ] || { echo "FAIL: missing current provision marker: $MARKER"; exit 1; }
+echo "== marker: $(cat "$MARKER")"
 echo "== /etc/simple/container"; ls -l /etc/simple/container
 stat -c '%n %U:%G %a' /etc/simple/container /var/lib/simple/container
-head -5 /etc/simple/container/machine-policy.sdn
-echo "== unit"; systemctl cat simple-orchestrator-host.service | grep -E '^(User|Group|Delegate|EnvironmentFile)='
+echo "== unit"; systemctl cat simple-orchestrator-host.service | grep -E '^(User|Group|Delegate|ExecStart)='
 echo "unit Delegate property: $(systemctl show -p Delegate simple-orchestrator-host.service)"
+# Custody (owner decision 2026-11-28): no SIMPLE_* environment and no environment file on the unit,
+# drop-ins included; the configuration is the root-owned SDN file.
+UENV=$(systemctl show -p Environment -p PassEnvironment simple-orchestrator-host.service)
+UFILES=$(systemctl show -p EnvironmentFiles --value simple-orchestrator-host.service)
+echo "unit environment: $(echo $UENV) EnvironmentFiles=[$UFILES]"
+case "$UENV" in *SIMPLE_*) echo "FAIL: unit carries SIMPLE_ environment"; exit 1;; esac
+[ -z "$UFILES" ] || { echo "FAIL: unit carries SIMPLE_ environment through an environment file"; exit 1; }
+CFG_DIR=$(stat -c '%U:%G %a %F' /etc/simple-host); CFG_FILE=$(stat -c '%U:%G %a %F' /etc/simple-host/host.sdn)
+echo "== host config: /etc/simple-host [$CFG_DIR] host.sdn [$CFG_FILE]"; cat /etc/simple-host/host.sdn
+[ "$CFG_DIR" = "root:root 755 directory" ] && [ "$CFG_FILE" = "root:root 644 regular file" ] \
+    || { echo "FAIL: host config is not root:root 0644 in a root:root 0755 directory"; exit 1; }
 echo "masked: podman.socket=$(systemctl is-enabled podman.socket 2>&1) user@950=$(systemctl is-enabled user@950.service 2>&1)"
 echo "== stores"; stat -c '%n %U:%G %a' /srv/simple-fixture/key-store /srv/simple-fixture/output-store/journal
 echo "== podman"; podman --version; podman run --rm docker.io/library/busybox:1.36 true && echo "podman run --rm busybox:1.36 true: rc=0"
-echo "== env file $(stat -c '%U:%G %a' /etc/simple/orchestrator-host.env)"; cat /etc/simple/orchestrator-host.env
 echo "== podman-live env"; cat /etc/simple/podman-live-spec.env
 echo "template: $(ls -l /etc/simple/podman-live-launch-template.sdn 2>&1)"
+GUEST
+}
+
+# Rewrites the root-owned host.sdn from host.candidates.sdn (one `key: "value"` per line), keeping a
+# path entry only when its fixture content exists.
+guest_config_script() {
+    cat <<'GUEST'
+set -eu
+D=/etc/simple-host
+NEW=$(mktemp)
+while IFS= read -r line; do
+    k=${line%%:*}; v=${line#*\"}; v=${v%\"}
+    # provisionInputDir also holds engine-policy.sdn, which the generator writes on every run; the
+    # provision-startup spec consumes the directory through binding.sdn, so gate the key on that file.
+    # A non-empty directory without it would turn the spec's BLOCKED gate into a binding-unavailable FAIL.
+    if [ "$k" = provisionInputDir ] && [ ! -f "$v/binding.sdn" ]; then
+        echo "# config: omit $k (no binding.sdn)"; continue
+    fi
+    case "$v" in /*)
+        [ -f "$v" ] || { [ -d "$v" ] && [ -n "$(ls -A "$v")" ]; } || { echo "# config: omit $k (no fixture content)"; continue; };;
+    esac
+    printf '%s: "%s"\n' "$k" "$v" >> "$NEW"
+done < "$D/host.candidates.sdn"
+install -o root -g root -m 0644 "$NEW" "$D/host.sdn"
+rm -f "$NEW"
+GUEST
+}
+
+# Runs one spec as the MainPID of the installed Host unit (args: spec, log, timeout seconds).
+# The drop-in replaces only ExecStart, WorkingDirectory and the output file: User, Group,
+# Delegate and the empty environment of the provisioned unit stay as they are. The log
+# receives the spec output, then `# unit-route:` lines and `rc=<ExecMainStatus>` (124 on timeout).
+guest_unit_spec_script() {
+    cat <<'GUEST'
+set -u
+SPEC=$1; LOG=$2; TMO=$3
+UNIT=simple-orchestrator-host.service
+D=/etc/systemd/system/${UNIT}.d
+install -d -o root -g root -m 0755 "$D"
+cat > "$D/spec-main.conf" <<EOF
+[Service]
+WorkingDirectory=/opt/simple/checkout
+ExecStart=
+ExecStart=/opt/simple/checkout/bin/simple run ${SPEC}
+StandardOutput=truncate:${LOG}
+StandardError=inherit
+EOF
+systemctl daemon-reload
+systemctl reset-failed "$UNIT" 2>/dev/null || true
+note() { printf '# unit-route: %s\n' "$*" >> "$LOG.route"; }
+: > "$LOG.route"
+systemctl start "$UNIT" || note "systemctl start failed"
+cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")
+pids=""; end=$(( $(date +%s) + TMO )); rc=""
+while systemctl is-active -q "$UNIT"; do
+    if [ "$(date +%s)" -ge "$end" ]; then systemctl stop "$UNIT"; rc=124; break; fi
+    for p in $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+        case " $pids " in *" $p "*) ;; *) pids="$pids $p";; esac
+    done
+    sleep 1
+done
+main=$(systemctl show -p ExecMainPID --value "$UNIT")
+[ -n "$rc" ] || rc=$(systemctl show -p ExecMainStatus --value "$UNIT")
+note "unit=$UNIT ExecStart=bin/simple run $SPEC user=$(systemctl show -p User --value "$UNIT")"
+note "ExecMainPID=$main ExecMainCode=$(systemctl show -p ExecMainCode --value "$UNIT") ExecMainStatus=$rc cgroup-pids-sampled=${pids# } (simple run exits 6 for a BLOCKED spec)"
+if [ -n "$pids" ] && [ "${pids# }" = "$main" ]; then note "MAINPID-ONLY: every sampled unit process was ExecMainPID $main"
+else note "MAINPID-MISMATCH: sampled unit processes {${pids# }} vs ExecMainPID $main"; fi
+cat "$LOG.route" >> "$LOG"; rm -f "$LOG.route" "$D/spec-main.conf"
+systemctl daemon-reload
+echo "rc=$rc" >> "$LOG"
 GUEST
 }
 
@@ -410,19 +453,20 @@ install_podman_live_env() {
 
 do_provision() {
     vm_running || { do_image; do_start "$PROVISIONED"; }
-    guest_provision_script | ssh_vm 'sudo sh -s' || die "guest provisioning failed"
+    guest_provision_script | ssh_vm "sudo sh -s -- '$MARKER'" || die "guest provisioning failed"
     install_podman_live_env
     guest_podman_live_script | ssh_vm 'sudo sh -s' || die "podman-live provisioning failed"
     do_stop
-    date -u +%Y-%m-%dT%H:%M:%SZ > "${VM_DIR}/provisioned.ok"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$PROVISION_RECEIPT"
     printf 'PASS — linux-orch-guest provisioned (%s)\n' "$PROVISIONED"
 }
 
 do_prove() {
     started=0
     vm_running || { do_start "$PROVISIONED"; started=1; }
-    guest_prove_script | ssh_vm 'sudo sh -s'
+    prove_rc=0; guest_prove_script | ssh_vm "sudo sh -s -- '$MARKER'" || prove_rc=$?
     [ "$started" -eq 0 ] || do_stop
+    [ "$prove_rc" -eq 0 ] || die "guest proof failed (rc=$prove_rc)"
 }
 
 SPECS="test/03_system/app/orchestrator/feature/enrolled_host_signed_fixture_spec.spl
@@ -467,7 +511,7 @@ do_run_specs() {
     trap 'exit 130' INT TERM HUP
     # Unattended: stop a leftover guest, provision first if no saved overlay exists.
     vm_running && do_stop
-    if [ ! -f "$PROVISIONED" ] || [ ! -f "${VM_DIR}/provisioned.ok" ]; then
+    if [ ! -f "$PROVISIONED" ] || [ ! -f "$PROVISION_RECEIPT" ]; then
         do_provision || run_error "provisioning failed"
     fi
     # Fresh throwaway overlay over the provisioned one: the one-use credential
@@ -476,52 +520,86 @@ do_run_specs() {
     qemu-img create -q -f qcow2 -F qcow2 -b "$PROVISIONED" "$RUN_OVERLAY" || run_error "run overlay create failed"
     do_start "$RUN_OVERLAY"
     ssh_vm "sudo test -f $MARKER" || run_error "run overlay is not provisioned"
-    # Repo layout in the guest: /opt/simple/src/bin/simple next to src/ and test/.
-    ssh_vm 'sudo rm -rf /opt/simple/src && sudo install -d -o "$(id -un)" -m 0755 /opt/simple/src /opt/simple/src/bin' \
+    # Repo layout in the guest: /opt/simple/checkout/bin/simple next to src/ and test/.
+    # The root must not be named `src`: module path derivation keys on the first `/src/`
+    # segment (doc/08_tracking/bug/module_path_derivation_src_named_checkout_root_2026-12-01.md).
+    ssh_vm 'sudo rm -rf /opt/simple/checkout && sudo install -d -o "$(id -un)" -m 0755 /opt/simple/checkout /opt/simple/checkout/bin' \
         || run_error "guest source dir setup failed"
-    ssh_vm 'cat > /opt/simple/src/bin/simple && chmod 0755 /opt/simple/src/bin/simple' < "$bin" || run_error "binary transfer failed"
+    ssh_vm 'cat > /opt/simple/checkout/bin/simple && chmod 0755 /opt/simple/checkout/bin/simple' < "$bin" || run_error "binary transfer failed"
+    # A binary linked with RUNPATH $ORIGIN/lib carries its shared libraries in a sibling lib/.
+    bin_dir=$(dirname "$bin")
+    if [ -d "${bin_dir}/lib" ]; then
+        tar -C "$bin_dir" -cf - lib | ssh_vm 'tar -xf - -C /opt/simple/checkout/bin' || run_error "lib dir transfer failed"
+        (cd "$bin_dir" && sha256sum lib/*) | sed 's/^/# lib sha256=/' >> "$RUN_OUT"
+    fi
     paths=""
-    for p in src/lib src/app src/compiler src/compositions test/fixtures test/03_system/app/orchestrator \
-             test/03_system/app/container test/03_system/tools config VERSION; do
+    for p in src/lib src/app src/compiler src/compositions src/os/apps/smux test/fixtures \
+             test/03_system/app/orchestrator test/03_system/app/container test/03_system/tools config VERSION \
+             scripts/check/private_import_baseline.txt examples/10_tooling/trace32_tools; do
+        # examples/10_tooling/trace32_tools: target of the src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp}
+        # symlinks; a dangling one fails SCV admission (directory-alias-inventory-invalid).
+        # src/os/apps/smux (1.2M of src/os's 29M): the only src/os subtree in the import closure of the
+        # two generators and the six specs; src/app/orchestrator/validation.spl imports
+        # os.apps.smux.runtime_connection_recovery_v5, and without it the signed-fixture generator stops
+        # with `unresolved import 'os.apps.smux...'` before printing any FIXTURE line.
+        # scripts/check/private_import_baseline.txt: the interpreter reads it from the repository root
+        # (module_loader.rs PRIVATE_IMPORT_BASELINE); without it every baselined private-fn import is
+        # refused (`private fn file_mode ... is not visible`) once the generator reaches the authority step.
         git -C "$ROOT_DIR" cat-file -e "${src_sha}:$p" 2>/dev/null && paths="$paths $p"
     done
     # shellcheck disable=SC2086
     git -C "$ROOT_DIR" archive --format=tar "$src_sha" -- $paths \
-        | ssh_vm 'tar -xf - -C /opt/simple/src' || run_error "source subset transfer failed"
-    ssh_vm 'sudo chown -R root:root /opt/simple/src'
-    ldd_missing=$(ssh_vm 'ldd /opt/simple/src/bin/simple 2>&1 | grep "not found" || true')
-    [ -z "$ldd_missing" ] || run_error "binary has missing shared libraries in guest: $ldd_missing"
-    ssh_vm 'cd /opt/simple/src && sudo timeout 120 bin/simple --version' >> "$RUN_OUT" 2>&1 \
-        || run_error "binary --version failed in guest"
-    # Podman-live spec, header steps 1-3 on the fresh run overlay: env file from
-    # the shipped fixture, registry pull, then the template generator with the
-    # installed fresh-epoch profile's runRoot. It must print `TEMPLATE OK <path>`.
-    install_podman_live_env
-    guest_podman_live_script | ssh_vm 'sudo sh -s' >> "$RUN_OUT" 2>&1 || run_error "podman-live pull failed"
-    gen=test/fixtures/container/podman_live_launch_template_gen.spl
-    if git -C "$ROOT_DIR" cat-file -e "${src_sha}:$gen" 2>/dev/null; then
-        tpl_out=$(ssh_vm "sudo sh -c 'RR=\$(sed -n \"s/^runRoot: *\\\"\\(.*\\)\\\"\$/\\1/p\" /etc/simple/container/fresh-epoch-profile.sdn); \
-            cd /opt/simple/src && SIMPLE_PODMAN_LIVE_RUN_ROOT=\$RR timeout 600 bin/simple run $gen 2>&1'" || true)
-        printf '%s\n' "$tpl_out" | sed 's/^/# template-gen: /' >> "$RUN_OUT"
-        printf '%s\n' "$tpl_out" | grep -q '^TEMPLATE OK ' || printf '# template-gen: no TEMPLATE OK line; podman live spec will report BLOCKED\n' >> "$RUN_OUT"
+        | ssh_vm 'tar -xf - -C /opt/simple/checkout' || run_error "source subset transfer failed"
+    ssh_vm 'sudo chown -R root:root /opt/simple/checkout'
+    # SCV admission refuses a source root that is not a git repository
+    # (`source-inventory-root-not-git`), so the shipped subset is committed in the guest.
+    ssh_vm 'command -v git >/dev/null' || run_error "git missing in guest"
+    ssh_vm "sudo sh -c 'cd /opt/simple/checkout && git init -q && git add -A -- . \":!bin\" && \
+        git -c user.name=orch-guest -c user.email=orch-guest@localhost commit -q -m \"source subset $src_sha\"'" \
+        || run_error "guest source git commit failed"
+    # ORCH_SCV_PRESEED=1 (default off): seed one chunk into the empty SCV chunk store
+    # before the first run. Workaround for doc/08_tracking/bug/scv_first_chunk_staging_removed_p4_2026-12-01.md.
+    if [ "${ORCH_SCV_PRESEED:-0}" = 1 ]; then
+        printf '# ORCH_SCV_PRESEED=1: src/app/__init__.spl chunk pre-seeded (workaround)\n' >> "$RUN_OUT"
+        ssh_vm "sudo sh -c 'cd /opt/simple/checkout && d=build/scv/objects/chunks && mkdir -p \$d && \
+            h=\$(sha256sum src/app/__init__.spl | cut -c1-64) && cp src/app/__init__.spl \$d/sha256_\$h.blob && \
+            chmod 0444 \$d/sha256_\$h.blob'" || run_error "SCV chunk pre-seed failed"
     fi
-    printf '# template: %s\n' "$(ssh_vm 'ls -l /etc/simple/podman-live-launch-template.sdn 2>&1')" >> "$RUN_OUT"
-    # Signed fixtures from the canonical encoders (todos 481-487): OpenSSH issuer/approver keys at their
-    # protected leaf names, the authority policy, the installed dispatch root, binding.sdn when its five
-    # pinned inputs exist, and the Caret inspection request. They replace the provision-time placeholders
-    # (the PKCS#8 .pem keys are removed first: host-linux-enrollment-issue reads OpenSSH files only).
+    ldd_missing=$(ssh_vm 'ldd /opt/simple/checkout/bin/simple 2>&1 | grep "not found" || true')
+    [ -z "$ldd_missing" ] || run_error "binary has missing shared libraries in guest: $ldd_missing"
+    ssh_vm 'cd /opt/simple/checkout && sudo timeout 120 bin/simple --version' >> "$RUN_OUT" 2>&1 \
+        || run_error "binary --version failed in guest"
+    # Signed fixtures and installed profiles from the canonical encoders (todos 481-487): the three
+    # /etc/simple/container profiles and engine-policy.sdn from this guest's machine-id, service UID/GID,
+    # podman path + sha256 and broker binary sha256; OpenSSH issuer/approver keys at their protected leaf
+    # names, the authority policy, the installed dispatch root, binding.sdn when its five pinned inputs
+    # exist, and the Caret inspection request (the PKCS#8 .pem keys are removed first:
+    # host-linux-enrollment-issue reads OpenSSH files only). Runs before the podman template generator,
+    # which needs the fresh-epoch profile; both take the run root from GUEST_RUN_ROOT.
     # `FIXTURE ERROR` is a canonical-encoder refusal and counts as FAIL; `FIXTURE BLOCKED` is reported
     # on its own and leaves the consuming spec's fixture unset, so that spec reports BLOCKED.
+    GUEST_RUN_ROOT=/run/simple-host/podman
     gen_fail=0
     sgen=test/fixtures/orchestrator/enrolled_host_signed_fixture_gen.spl
     if git -C "$ROOT_DIR" cat-file -e "${src_sha}:$sgen" 2>/dev/null; then
-        sgen_out=$(ssh_vm "sudo sh -c 'F=/srv/simple-fixture; rm -f \$F/key-store/*.pem; \
+        sgen_out=$(ssh_vm "sudo sh -c 'F=/srv/simple-fixture; SVC=simple-host; rm -f \$F/key-store/*.pem; \
             install -d -o root -g root -m 0700 \$F/host-root; \
-            cd /opt/simple/src && SIMPLE_ORCH_FIXTURE_KEY_STORE=\$F/key-store \
+            cd /opt/simple/checkout && SIMPLE_ORCH_FIXTURE_KEY_STORE=\$F/key-store \
             SIMPLE_ORCH_FIXTURE_DISPATCH_ROOT=\$F/machine-parent/dispatch SIMPLE_ORCH_FIXTURE_HOST_ROOT=\$F/host-root \
             SIMPLE_ORCH_FIXTURE_MACHINE_PARENT=\$F/machine-parent SIMPLE_ORCH_FIXTURE_INPUT_DIR=\$F/input \
             SIMPLE_ORCH_FIXTURE_PROVIDER_DIGEST=\$(sha256sum \$(command -v podman) | cut -d\" \" -f1) \
             SIMPLE_ORCH_FIXTURE_CARET_REQUEST=\$F/caret-ssh/request.sdn \
+            SIMPLE_ORCH_FIXTURE_MACHINE_ID_FILE=/etc/machine-id SIMPLE_ORCH_FIXTURE_PROFILE_DIR=/etc/simple/container \
+            SIMPLE_ORCH_FIXTURE_SERVICE_NAME=\$SVC SIMPLE_ORCH_FIXTURE_SERVICE_UID=\$(id -u \$SVC) \
+            SIMPLE_ORCH_FIXTURE_SERVICE_GID=\$(id -g \$SVC) SIMPLE_ORCH_FIXTURE_PODMAN_PATH=\$(command -v podman) \
+            SIMPLE_ORCH_FIXTURE_PODMAN_SHA256=\$(sha256sum \$(command -v podman) | cut -d\" \" -f1) \
+            SIMPLE_ORCH_FIXTURE_BROKER_PATH=/opt/simple/checkout/bin/simple \
+            SIMPLE_ORCH_FIXTURE_BROKER_SHA256=\$(sha256sum /opt/simple/checkout/bin/simple | cut -d\" \" -f1) \
+            SIMPLE_ORCH_FIXTURE_PODMAN_VERSION=\$(podman --version | awk '\''{print \$3}'\'') \
+            SIMPLE_ORCH_FIXTURE_PARTITION_CGROUP=/system.slice \
+            SIMPLE_ORCH_FIXTURE_RUN_ROOT=$GUEST_RUN_ROOT \
+            SIMPLE_ORCH_FIXTURE_WORKLOAD_BUILD_ROOT_PREFIX=/var/lib/simple-host/live-work \
+            SIMPLE_ORCH_FIXTURE_WORKLOAD_TERMINAL_MODE=tty \
             timeout 600 bin/simple run $sgen 2>&1'" || true)
         printf '%s\n' "$sgen_out" | grep '^FIXTURE ' | sed 's/^/# signed-fixture-gen: /' >> "$RUN_OUT"
         printf '%s\n' "$sgen_out" | grep '^FIXTURE BLOCKED ' | sed 's/^FIXTURE BLOCKED /BLOCKED signed-fixture /' | tee -a "$RUN_OUT"
@@ -530,25 +608,50 @@ do_run_specs() {
         # The generator always ends with `FIXTURE DONE`; without it (crash, timeout) the run is a FAIL.
         printf '%s\n' "$sgen_out" | grep -q '^FIXTURE DONE$' || {
             printf 'FAIL signed-fixture generator did not finish (no FIXTURE DONE line)\n' | tee -a "$RUN_OUT"
+            printf '%s\n' "$sgen_out" | grep -v -E 'progress|^\[build\]' | tail -n 8 | sed 's/^/# signed-fixture-gen tail: /' >> "$RUN_OUT"
             gen_fail=$((gen_fail + 1)); }
     fi
-    # Export a path variable only when its fixture content exists (file present
-    # or directory non-empty), so a spec whose signed fixture is not yet
-    # authored reports BLOCKED (pending) instead of a misleading FAIL.
-    ssh_vm "sudo sh -c 'while IFS== read -r k v; do case \"\$v\" in /*) \
-        [ -f \"\$v\" ] || { [ -d \"\$v\" ] && [ -n \"\$(ls -A \"\$v\")\" ]; } || { echo \"# unset \$k (no fixture content)\"; continue; };; esac; \
-        echo \"\$k=\$v\"; done < $GUEST_ENV > $GUEST_ENV.run'" \
-        || run_error "guest env assembly failed"
-    ssh_vm "sudo cat $GUEST_ENV.run" | sed 's/^/# env: /' >> "$RUN_OUT"
+    printf '# profiles: %s\n' "$(ssh_vm 'ls -l /etc/simple/container 2>&1 | tr "\n" " "')" >> "$RUN_OUT"
+    # Podman-live spec, header steps 1-3 on the fresh run overlay: env file from
+    # the shipped fixture, registry pull, then the template generator with the
+    # same run root the fresh-epoch profile was generated with. It must print `TEMPLATE OK <path>`.
+    install_podman_live_env
+    guest_podman_live_script | ssh_vm 'sudo sh -s' >> "$RUN_OUT" 2>&1 || run_error "podman-live pull failed"
+    gen=test/fixtures/container/podman_live_launch_template_gen.spl
+    if git -C "$ROOT_DIR" cat-file -e "${src_sha}:$gen" 2>/dev/null; then
+        tpl_out=$(ssh_vm "sudo sh -c 'cd /opt/simple/checkout && SIMPLE_PODMAN_LIVE_RUN_ROOT=$GUEST_RUN_ROOT timeout 600 bin/simple run $gen 2>&1'" || true)
+        printf '%s\n' "$tpl_out" | sed 's/^/# template-gen: /' >> "$RUN_OUT"
+        printf '%s\n' "$tpl_out" | grep -q '^TEMPLATE OK ' || printf '# template-gen: no TEMPLATE OK line; podman live spec will report BLOCKED\n' >> "$RUN_OUT"
+    fi
+    printf '# template: %s\n' "$(ssh_vm 'ls -l /etc/simple/podman-live-launch-template.sdn 2>&1')" >> "$RUN_OUT"
+    # Keep a path entry only when its fixture content exists (file present or
+    # directory non-empty), so a spec whose signed fixture is not yet authored
+    # reports BLOCKED (pending) instead of a misleading FAIL. The specs read
+    # $GUEST_CFG; nothing is exported into their environment.
+    guest_config_script | ssh_vm 'sudo sh -s' >> "$RUN_OUT" || run_error "guest host config assembly failed"
+    ssh_vm "sudo cat $GUEST_CFG" | sed 's/^/# config: /' >> "$RUN_OUT"
     logs="${VM_DIR}/last-run-logs"; rm -rf "$logs"; mkdir -p "$logs"
     nfail=$gen_fail; nerr=0; nblock=0; npass=0
+    # ORCH_NO_COVER_CHECK=1 (default off, diagnostic only): pass --no-cover-check so a spec without a
+    # `# @cover` header executes instead of stopping at the runner's cover admission.
+    cover_flag=""
+    if [ "${ORCH_NO_COVER_CHECK:-0}" = 1 ]; then
+        cover_flag="--no-cover-check"
+        printf '# ORCH_NO_COVER_CHECK=1: specs run with --no-cover-check (diagnostic, cover gate disabled)\n' >> "$RUN_OUT"
+    fi
     for spec in $SPECS; do
         name=$(basename "$spec" .spl); glog="/var/log/simple-spec-${name}.log"
         if ! git -C "$ROOT_DIR" cat-file -e "${src_sha}:$spec" 2>/dev/null; then
             printf 'ERROR %s NOT IN SOURCE %s\n' "$spec" "$src_sha" | tee -a "$RUN_OUT"; nerr=$((nerr+1)); continue
         fi
-        ssh_vm "sudo sh -c 'set -a; . $GUEST_ENV.run; set +a; cd /opt/simple/src && \
-            timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose > $glog 2>&1; echo rc=\$? >> $glog'" || true
+        case "$spec" in
+            */host_linux_provision_startup_v3_spec.spl)
+                # Installed-unit route (see the header): the spec must be the unit's MainPID.
+                guest_unit_spec_script | ssh_vm "sudo sh -s -- $spec $glog ${ORCH_SPEC_TIMEOUT:-3600}" || true ;;
+            *)
+                ssh_vm "sudo sh -c 'cd /opt/simple/checkout && \
+                    timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose $cover_flag > $glog 2>&1; echo rc=\$? >> $glog'" || true ;;
+        esac
         ssh_vm "sudo cat $glog" > "${logs}/${name}.log" 2>/dev/null || true
         status=$(classify_spec_log < "${logs}/${name}.log")
         verdict=$(grep -h 'SPEC FILE VERDICT' "${logs}/${name}.log" | tail -1 || true)

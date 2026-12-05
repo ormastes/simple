@@ -22,6 +22,7 @@ typedef struct SplArray SplArray;
 
 extern SplArray* rt_array_new(int64_t cap);
 extern SplArray* rt_byte_array_new_len(uint64_t len);
+extern void rt_array_free(SplArray* array);
 extern int8_t rt_array_push(SplArray* array, int64_t value);
 extern int8_t rt_array_set(SplArray* array, int64_t idx, int64_t value);
 extern int64_t rt_array_get(SplArray* array, int64_t idx);
@@ -36,6 +37,9 @@ extern int64_t rt_shared_new(int64_t value);
 extern int64_t rt_shared_get(int64_t shared);
 extern int64_t rt_shared_downgrade(int64_t shared);
 extern int64_t rt_weak_upgrade(int64_t weak);
+extern SplArray* rt_array_new_with_cap_u64(int64_t cap);
+extern int8_t rt_array_push_i64_raw(SplArray* array, int64_t value);
+extern int64_t rt_value_unbox_int(int64_t value);
 
 #define NIL ((int64_t)3)
 
@@ -74,6 +78,22 @@ int main(void) {
     int64_t byte_sum = 0;
     for (int64_t i = 0; i < 6; i++) byte_sum += rt_array_get(bytes, i);
     CHECK(rt_array_sum((int64_t)(intptr_t)bytes) == rt_value_int(byte_sum), "sum(bytes) sums raw bytes");
+    const int64_t boundaries[] = {31, 32, 33, 63, 64, 65};
+    for (size_t n = 0; n < sizeof(boundaries) / sizeof(boundaries[0]); n++) {
+        int64_t len = boundaries[n];
+        SplArray* sample = rt_byte_array_new_len((uint64_t)len);
+        CHECK(sample != NULL, "packed boundary array allocated");
+        if (!sample) continue;
+        int64_t expected = 0;
+        for (int64_t i = 0; i < len; i++) {
+            int64_t value = 255 - i;
+            expected += value;
+            CHECK(rt_array_set(sample, i, rt_value_int(value)), "packed boundary byte stored");
+        }
+        CHECK(rt_array_sum((int64_t)(intptr_t)sample) == rt_value_int(expected),
+              "sum(bytes) handles vector blocks and the final tail");
+        rt_array_free(sample);
+    }
     SplArray* mixed = rt_array_new(4);
     rt_array_push(mixed, rt_value_int(1));
     rt_array_push(mixed, rt_value_float(2.5));
@@ -81,6 +101,20 @@ int main(void) {
     CHECK(rt_value_is_float(ms) && rt_value_as_float(ms) == 3.5, "sum(1, 2.5) == 3.5 float");
     CHECK(rt_array_sum((int64_t)(intptr_t)rt_array_new(0)) == rt_value_int(0), "sum([]) == 0");
     CHECK(rt_array_sum(rt_value_int(5)) == NIL, "sum(non-array) is nil");
+
+    int64_t wide = INT64_C(1) << 62;
+    SplArray* tagged = rt_array_new(3);
+    CHECK(rt_array_push(tagged, rt_value_int(wide)), "wide element stored");
+    CHECK(rt_array_push(tagged, rt_value_int(-17)), "negative element stored");
+    CHECK(rt_array_push(tagged, NIL), "nonnumeric element stored");
+    CHECK(rt_value_unbox_int(rt_array_sum((int64_t)(intptr_t)tagged)) == wide - 17,
+          "sum(tagged) handles wide and negative integers and ignores nil");
+
+    SplArray* words = rt_array_new_with_cap_u64(2);
+    CHECK(rt_array_push_i64_raw(words, wide), "packed wide word stored");
+    CHECK(rt_array_push_i64_raw(words, -17), "packed negative word stored");
+    CHECK(rt_value_unbox_int(rt_array_sum((int64_t)(intptr_t)words)) == wide - 17,
+          "sum(packed words) reads raw values");
 
     /* 4. weak round trip on a live shared value. */
     int64_t shared = rt_shared_new(rt_value_int(42));

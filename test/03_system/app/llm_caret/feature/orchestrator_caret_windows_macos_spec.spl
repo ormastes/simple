@@ -1,0 +1,351 @@
+"""
+# Orchestrator + Caret Suite Windows & macOS Cross-Platform System Spec
+
+Verifies cross-platform behavior of `src/app/orchestrator/**`,
+`src/app/llm_caret/**`, and `AgentSession` SDN validation across Windows,
+macOS, and Linux:
+- OS-specific `AgentSession` SDN generation (`runtimeClassRef`, `template.os.name`)
+  validated against `validation.spl`, `agent_session_v1.spl`, and `local_controller.spl`
+- Bounded `crashed-list` strict-SDN serialization within frame and node limits
+- Cross-platform runtime directory and container store root canonicalization
+- Cross-platform binary discovery (`.exe`/`.cmd` + release triples)
+- Windows and POSIX path validation in Caret orchestrator clients
+- `cs_show_focus` preserving `pins`/`mru` without `Nil` iteration errors
+
+**Design:** doc/05_design/orchestrator_caret_windows_macos.md
+**Plan:** doc/03_plan/agent_tasks/orchestrator_caret_windows_macos.md
+"""
+# @req REQ-ORCH-WIN-MAC-001 REQ-ORCH-WIN-MAC-002 REQ-ORCH-WIN-MAC-003 REQ-ORCH-WIN-MAC-004
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{file_read, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.macos_seatbelt_canonical_path_v1
+use std.common.contracts.orchestration.agent_session_v1.decode_agent_session
+use app.orchestrator.validation.orchestrator_validate_source_v1
+use app.orchestrator.local_controller.orchestrator_local_input_command_v1
+use app.orchestrator.caret_session_protocol_v1.{
+    orchestrator_caret_join_path_for_v1, orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_write_frame_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_int_v1,
+    orchestrator_caret_bool_v1, orchestrator_caret_arr_v1
+}
+use app.orchestrator.caret_session_service_v1.{
+    orchestrator_caret_os_name_v1, orchestrator_caret_runtime_class_v1,
+    orchestrator_caret_pod_sdn_for_os_v1, orchestrator_caret_encode_crashed_reply_v1
+}
+use app.llm_caret.cs_orchestrator_v1.{
+    cs_orchestrator_canonical_path_for_v1, cs_orchestrator_default_runtime_dir_for_v1,
+    cs_orchestrator_binary_candidates_for_v1, cs_orchestrator_resolve_spawn_for_v1,
+    cs_orchestrator_spawn_command_for_v1
+}
+use app.llm_caret.cs_container.{cs_container_name, cs_container_owner}
+use app.llm_caret.cs_container_lifecycle_v1.{
+    CsContainerSessionRecordV1, cs_host_canonical_path_for_v1,
+    cs_container_session_store_root_for_v1, cs_container_session_store_root_v1,
+    cs_container_write_runner_for_os_v1, cs_container_record_save_v1,
+    cs_container_prepare_relaunch_for_os_v1
+}
+use app.llm_caret.orchestrator_client.{
+    CaretOrchestratorRequestV1, caret_orchestrator_validate_path_for_v1,
+    caret_orchestrator_argv_v1
+}
+use app.llm_caret.orchestrator_execution_client_v2.{
+    CaretExecutionRequestV2, caret_execution_validate_path_for_v2,
+    caret_execution_argv_v2
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
+use app.llm_caret.cs_dashboard.{cs_frame_rows}
+use app.llm_caret.pane_backend.windows_batch_quote_arg
+use app.llm_caret.cs_main.{cs_show_focus, cs_live_input_supported}
+use app.llm_caret.workbench.key_resolver.KeyFocus
+
+fn _sample_crashed_record(idx: i64, path_pad: text) -> CsContainerSessionRecordV1:
+    val n = idx.to_text()
+    CsContainerSessionRecordV1(
+        name: "cs-sess-a" + n,
+        owner: "cs-sess-0000000000",
+        session: "sess",
+        agent_id: "a" + n,
+        spec: "agy --worktree" + path_pad,
+        backend: "macos-seatbelt",
+        image: "macos-seatbelt",
+        executable: "/usr/local/bin/agy",
+        argv: ["--prompt", "hi"],
+        repo_root: "/tmp/repo",
+        worktree_path: "/tmp/wt/a" + n + path_pad,
+        worktree_owned: true,
+        attempt_dir: "/tmp/attempt/a" + n,
+        stderr_path: "",
+        pane_id: "",
+        pid: -1,
+        instance: "cs1-1",
+        network: "host",
+        mounts: [],
+        env: [],
+        state: "crashed",
+        exit_code: 2
+    )
+
+describe "Orchestrator + Caret Suite Windows and macOS cross-platform support":
+
+    it "resolves AgentSession runtimeClassRef and os.name per platform and validates with the real schema and local controller":
+        step("Verify OS and runtimeClass mapping for macOS, Windows, Linux, and FreeBSD")
+        expect(orchestrator_caret_os_name_v1("macos")).to_equal("macos")
+        expect(orchestrator_caret_os_name_v1("windows")).to_equal("windows")
+        expect(orchestrator_caret_os_name_v1("linux")).to_equal("linux")
+        expect(orchestrator_caret_os_name_v1("freebsd")).to_equal("freebsd")
+        expect(orchestrator_caret_runtime_class_v1("macos", ["agy"])).to_equal("macos-seatbelt")
+        expect(orchestrator_caret_runtime_class_v1("windows", ["agy"])).to_equal("windows-docker-process")
+        expect(orchestrator_caret_runtime_class_v1("linux", ["agy"])).to_equal("podman-rootless")
+        expect(orchestrator_caret_runtime_class_v1("macos", ["agy", "--container", "host-process"])).to_equal("native-process")
+
+        step("Validate generated AgentSession SDN across macOS, Windows, and Linux through validation.spl and agent_session_v1")
+        for os_name in ["macos", "windows", "linux"]:
+            val sdn = orchestrator_caret_pod_sdn_for_os_v1("caret", "agent-1", "agy", "task-1", os_name, ["agy"])
+            val val_reply = orchestrator_validate_source_v1(sdn)
+            expect(val_reply.exit_code).to_equal(0)
+            expect(val_reply.output).to_contain("schema-valid")
+            val decoded = decode_agent_session(sdn).unwrap()
+            expect(decoded.template.os_name).to_equal(os_name)
+            if os_name == "macos":
+                expect(decoded.runtime_class_ref).to_equal("macos-seatbelt")
+                expect(decoded.template.runtime_class).to_equal("native-sandbox")
+            elif os_name == "windows":
+                expect(decoded.runtime_class_ref).to_equal("windows-docker-process")
+                expect(decoded.template.runtime_class).to_equal("native-container")
+            else:
+                expect(decoded.runtime_class_ref).to_equal("podman-rootless")
+                expect(decoded.template.runtime_class).to_equal("native-container")
+
+        step("Keep rejecting macos paired with native-container podman-rootless and unknown spec.template.os fields")
+        val bad_macos = orchestrator_caret_pod_sdn_for_os_v1("caret", "agent-bad", "agy", "task-1", "macos", ["agy"]).replace("macos-seatbelt", "podman-rootless")
+        val bad_res = decode_agent_session(bad_macos)
+        expect(bad_res.is_err()).to_equal(true)
+        expect(bad_res.unwrap_err().kind).to_equal("unsupported_os_runtime_class")
+        val bad_os_field = orchestrator_caret_pod_sdn_for_os_v1("caret", "agent-bad2", "agy", "task-1", "macos", ["agy"]).replace("        os:\n            name: macos", "        os:\n            name: macos\n            extraBogusKey: 1")
+        expect(bad_os_field).to_contain("extraBogusKey")
+        val bad_os_res = decode_agent_session(bad_os_field)
+        expect(bad_os_res.is_err()).to_equal(true)
+
+        step("Submit generated AgentSession SDN through local_controller local-init + submit and clean up")
+        val tmp_root = secure_temp_dir("/tmp", "orch-winmac-ctrl-").unwrap()
+        val init_reply = orchestrator_local_input_command_v1(["local-init", tmp_root, "ctrl-winmac"], None)
+        expect(init_reply.exit_code).to_equal(0)
+        val init_dict = orchestrator_caret_parse_dict_v1(init_reply.output).unwrap()
+        val state_root = orchestrator_caret_str_v1(init_dict, "stateRoot")
+        val mac_sdn = orchestrator_caret_pod_sdn_for_os_v1("caret", "agent-1", "agy", "task-1", "macos", ["agy"])
+        val sub_reply = orchestrator_local_input_command_v1(["submit", state_root, "ctrl-winmac", "req-1", "framed-source", "caret", "agent-1"], Some(mac_sdn))
+        val _rm = dir_remove_all(tmp_root)
+        expect(sub_reply.exit_code).to_equal(0)
+        expect(sub_reply.output).to_contain("intent-retained")
+
+    it "bounds crashed-list SDN replies within strict node and 64 KiB single-line frame limits":
+        step("Encode 200 crashed records (above the old ~170-node failure threshold) and parse strictly")
+        var many: [CsContainerSessionRecordV1] = []
+        var i = 0
+        while i < 200:
+            many.push(_sample_crashed_record(i, ""))
+            i = i + 1
+        val wire = orchestrator_caret_encode_crashed_reply_v1(many)
+        expect(wire.byte_len() < 65536).to_equal(true)
+        val parsed = orchestrator_caret_parse_dict_v1(wire).unwrap()
+        expect(orchestrator_caret_bool_v1(parsed, "ok")).to_equal(true)
+        expect(orchestrator_caret_str_v1(parsed, "status")).to_equal("crashed-list")
+        expect(orchestrator_caret_int_v1(parsed, "crashedCount", -1)).to_equal(200)
+        expect(orchestrator_caret_int_v1(parsed, "returnedCount", -1)).to_equal(64)
+        expect(orchestrator_caret_bool_v1(parsed, "truncated")).to_equal(true)
+        expect(orchestrator_caret_arr_v1(parsed, "crashedNames").len()).to_equal(64)
+
+        step("Verify the byte budget stops early when individual records carry long paths")
+        val long_pad = "/" + "x".repeat(2000)
+        var heavy: [CsContainerSessionRecordV1] = []
+        var j = 0
+        while j < 30:
+            heavy.push(_sample_crashed_record(j, long_pad))
+            j = j + 1
+        val heavy_wire = orchestrator_caret_encode_crashed_reply_v1(heavy)
+        expect(heavy_wire.byte_len() < 65536).to_equal(true)
+        val heavy_dict = orchestrator_caret_parse_dict_v1(heavy_wire).unwrap()
+        expect(orchestrator_caret_int_v1(heavy_dict, "crashedCount", -1)).to_equal(30)
+        expect(orchestrator_caret_bool_v1(heavy_dict, "truncated")).to_equal(true)
+        expect(orchestrator_caret_int_v1(heavy_dict, "returnedCount", 0) < 30).to_equal(true)
+
+        step("Clamp single heavily escaped crashed record below 64 KiB and verify frame line-length guard")
+        val quoted_pad = "\"" + "\"".repeat(24000)
+        val escaped_wire = orchestrator_caret_encode_crashed_reply_v1([_sample_crashed_record(1, quoted_pad)])
+        expect(escaped_wire.byte_len() < 65536).to_equal(true)
+        val escaped_dict = orchestrator_caret_parse_dict_v1(escaped_wire).unwrap()
+        expect(orchestrator_caret_bool_v1(escaped_dict, "ok")).to_equal(true)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val client_stream = TcpStream.connect(addr).unwrap()
+        val frame_err = orchestrator_caret_write_frame_v1(client_stream, "a".repeat(65536))
+        val _sc = client_stream.close()
+        val _lc = listener.close()
+        expect(frame_err.is_err()).to_equal(true)
+        expect(frame_err.unwrap_err()).to_equal("orchestrator-caret-frame-line-too-long")
+
+    it "handles Windows drive paths, macOS /private/tmp canonicalization, and Linux runtime directories cleanly":
+        step("Resolve Windows runtime_dir from TEMP, TMP, LOCALAPPDATA, and explicit override without macOS rewriting")
+        expect(cs_orchestrator_default_runtime_dir_for_v1("s1", "windows", "", "", "C:\\Users\\op\\AppData\\Local\\Temp\\", "", ""))
+            .to_equal("C:/Users/op/AppData/Local/Temp/simple-orchestrator-cs-s1")
+        expect(cs_orchestrator_default_runtime_dir_for_v1("s1", "windows", "", "", "", "D:\\Tmp\\", ""))
+            .to_equal("D:/Tmp/simple-orchestrator-cs-s1")
+        expect(cs_orchestrator_default_runtime_dir_for_v1("s1", "windows", "E:\\Orch\\rt\\", "", "C:\\Temp", "", ""))
+            .to_equal("E:/Orch/rt")
+        expect(cs_orchestrator_canonical_path_for_v1("C:\\Work\\dir\\", "windows")).to_equal("C:/Work/dir")
+
+        step("Resolve macOS /tmp consistently and Linux without /private prefix")
+        expect(cs_orchestrator_default_runtime_dir_for_v1("s1", "macos", "", "/tmp/", "", "", ""))
+            .to_equal(macos_seatbelt_canonical_path_v1("/tmp/simple-orchestrator-cs-s1"))
+        expect(cs_orchestrator_default_runtime_dir_for_v1("s1", "linux", "", "/tmp/", "", "", ""))
+            .to_equal("/tmp/simple-orchestrator-cs-s1")
+
+        step("Verify container store root and protocol path joins for Windows and POSIX")
+        val win_store = cs_container_session_store_root_for_v1("main", "windows", "", "", "C:\\Temp\\", "", "")
+        expect(win_store).to_start_with("C:/Temp/simple-cs-containers/cs-main-")
+        expect(cs_host_canonical_path_for_v1("D:\\store\\sub\\", "windows")).to_equal("D:/store/sub")
+        expect(orchestrator_caret_join_path_for_v1("C:\\rt\\", "server.sdn", "windows")).to_equal("C:/rt/server.sdn")
+        expect(orchestrator_caret_join_path_for_v1("C:\\", "server.sdn", "windows")).to_equal("C:/server.sdn")
+        expect(orchestrator_caret_join_path_for_v1("/tmp/rt/", "server.sdn", "macos")).to_equal("/tmp/rt/server.sdn")
+
+        step("Verify Windows run.cmd / POSIX run.sh runner generation and non-macOS Seatbelt relaunch refusal")
+        val run_tmp = secure_temp_dir("/tmp", "orch-winmac-run-").unwrap()
+        val win_rec = CsContainerSessionRecordV1(
+            name: "cs-run-a1", owner: "cs-run-0", session: "run", agent_id: "a1",
+            spec: "agy --worktree", backend: "host-worktree", image: "",
+            executable: "C:/repo/bin/simple.exe", argv: ["--version"],
+            repo_root: "C:/repo", worktree_path: "C:/wt", worktree_owned: true,
+            attempt_dir: run_tmp + "/win-attempt", stderr_path: run_tmp + "/stderr",
+            pane_id: "", pid: -1, instance: "i1", network: "", mounts: [], env: [],
+            state: "running", exit_code: -1)
+        val win_run = cs_container_write_runner_for_os_v1(win_rec, ["C:/repo/bin/simple.exe", "--version", "a & b", "%TEMP%"], "windows").unwrap()
+        expect(win_run).to_end_with("/run.cmd")
+        val win_script = file_read(win_run)
+        expect(win_script).to_contain("@echo off")
+        expect(win_script).to_contain("cd /d C:\\wt")
+        expect(win_script).to_contain("\"a & b\"")
+        expect(win_script).to_contain("\"%%TEMP%%\"")
+        expect(win_script).to_contain("move /y ")
+        expect(windows_batch_quote_arg("say \"hi & bye\"")).to_equal("\"say \"\\^\"\"hi & bye\"\\^\"")
+        val mac_rec = CsContainerSessionRecordV1(
+            name: "cs-run-a2", owner: "cs-run-0", session: "run", agent_id: "a2",
+            spec: "agy --worktree", backend: "host-worktree", image: "",
+            executable: "/usr/bin/true", argv: [],
+            repo_root: run_tmp, worktree_path: run_tmp, worktree_owned: true,
+            attempt_dir: run_tmp + "/mac-attempt", stderr_path: run_tmp + "/stderr",
+            pane_id: "", pid: -1, instance: "i1", network: "", mounts: [], env: [],
+            state: "running", exit_code: -1)
+        val mac_run = cs_container_write_runner_for_os_v1(mac_rec, ["/usr/bin/true"], "macos").unwrap()
+        expect(mac_run).to_end_with("/run.sh")
+        expect(file_read(mac_run)).to_contain("#!/bin/sh")
+        val _rm_run = dir_remove_all(run_tmp)
+
+        val rl_sess = "winmac-relaunch-test"
+        val rl_root = cs_container_session_store_root_v1(rl_sess)
+        val rl_name = cs_container_name(rl_sess, "a1")
+        val rl_attempt = rl_root + "/containers/" + rl_name
+        val _mk_wt = dir_create_all(rl_root + "/wt")
+        val rl_rec = CsContainerSessionRecordV1(
+            name: rl_name, owner: cs_container_owner(rl_sess), session: rl_sess,
+            agent_id: "a1", spec: "agy", backend: "macos-seatbelt", image: "macos-seatbelt",
+            executable: "/usr/bin/true", argv: [], repo_root: rl_root,
+            worktree_path: "", worktree_owned: false, attempt_dir: rl_attempt,
+            stderr_path: rl_root + "/stderr", pane_id: "", pid: -1, instance: "old-inst",
+            network: "none", mounts: [], env: [], state: "crashed", exit_code: 2)
+        expect(cs_container_record_save_v1(rl_rec)).to_equal(true)
+        val win_rl = cs_container_prepare_relaunch_for_os_v1(rl_sess, "a1", [], [], "new-inst", "/tmp", "windows")
+        expect(win_rl.is_err()).to_equal(true)
+        expect(win_rl.unwrap_err()).to_contain("only supported on macOS")
+        if rl_root.starts_with("/"):
+            val mac_rl = cs_container_prepare_relaunch_for_os_v1(rl_sess, "a1", [], [], "new-inst", "/tmp", "macos")
+            expect(mac_rl.is_ok()).to_equal(true)
+        val _rm_rl = dir_remove_all(rl_root)
+
+    it "discovers Windows .exe/.cmd and macOS release binaries cleanly without picking POSIX bin/simple on Windows":
+        step("Check Windows candidates exclude POSIX bin/simple and prefer release .exe")
+        val win_cands = cs_orchestrator_binary_candidates_for_v1("windows", "x86_64", ["C:\\repo"])
+        expect(win_cands[0]).to_equal("C:/repo/bin/release/x86_64-pc-windows-msvc/simple.exe")
+        expect(win_cands.contains("C:/repo/bin/simple.exe")).to_equal(true)
+        expect(win_cands.contains("C:/repo/bin/simple.cmd")).to_equal(true)
+        expect(win_cands.contains("C:/repo/bin/simple")).to_equal(false)
+
+        val win_resolved = cs_orchestrator_resolve_spawn_for_v1("windows", "", "", "C:/repo/src/app/orchestrator/main.spl",
+            win_cands, ["--runtime-dir", "C:/rt"], ["C:/repo/bin/release/x86_64-pc-windows-msvc/simple.exe"]).unwrap()
+        expect(win_resolved.0).to_equal("C:/repo/bin/release/x86_64-pc-windows-msvc/simple.exe")
+        expect(win_resolved.1).to_equal(["C:/repo/src/app/orchestrator/main.spl", "caret-serve", "--runtime-dir", "C:/rt"])
+
+        val win_env_bin = cs_orchestrator_resolve_spawn_for_v1("windows", "C:/tools/simple-orch", "", "",
+            win_cands, ["--runtime-dir", "C:/rt"], ["C:/tools/simple-orch.exe"]).unwrap()
+        expect(win_env_bin.0).to_equal("C:/tools/simple-orch.exe")
+        expect(win_env_bin.1).to_equal(["caret-serve", "--runtime-dir", "C:/rt"])
+
+        val win_shadow = cs_orchestrator_resolve_spawn_for_v1("windows", "C:/repo/bin/simple", "", "",
+            win_cands, ["--runtime-dir", "C:/rt"], ["C:/repo/bin/simple", "C:/repo/bin/simple.exe"]).unwrap()
+        expect(win_shadow.0).to_equal("C:/repo/bin/simple.exe")
+        val win_posix_only = cs_orchestrator_resolve_spawn_for_v1("windows", "C:/repo/bin/simple", "", "",
+            [], ["--runtime-dir", "C:/rt"], ["C:/repo/bin/simple"])
+        expect(win_posix_only.is_err()).to_equal(true)
+
+        val win_cmd_spawn = cs_orchestrator_spawn_command_for_v1("windows", "C:/repo/bin/simple.cmd", ["caret-serve"])
+        expect(win_cmd_spawn.0).to_equal("cmd.exe")
+        expect(win_cmd_spawn.1).to_equal(["/d", "/c", "call", "C:\\repo\\bin\\simple.cmd", "caret-serve"])
+        val win_exe_spawn = cs_orchestrator_spawn_command_for_v1("windows", "C:/repo/bin/simple.exe", ["caret-serve"])
+        expect(win_exe_spawn.0).to_equal("C:\\repo\\bin\\simple.exe")
+        val mac_sh_spawn = cs_orchestrator_spawn_command_for_v1("macos", "/repo/bin/simple", ["caret-serve"])
+        expect(mac_sh_spawn.0).to_equal("/bin/sh")
+
+        step("Check macOS candidates prefer aarch64 release binary, normalize uppercase ARM64/AMD64, and fall back to bin/simple")
+        expect(cs_orchestrator_binary_candidates_for_v1("macos", "ARM64", ["/repo"])[0])
+            .to_equal("/repo/bin/release/aarch64-apple-darwin-macho/simple")
+        expect(cs_orchestrator_binary_candidates_for_v1("windows", "AMD64", ["C:\\repo"])[0])
+            .to_equal("C:/repo/bin/release/x86_64-pc-windows-msvc/simple.exe")
+        val mac_cands = cs_orchestrator_binary_candidates_for_v1("macos", "aarch64", ["/repo"])
+        expect(mac_cands[0]).to_equal("/repo/bin/release/aarch64-apple-darwin-macho/simple")
+        expect(mac_cands.contains("/repo/bin/release/macos-arm64/simple")).to_equal(true)
+        expect(mac_cands.contains("/repo/bin/simple")).to_equal(true)
+        val mac_resolved = cs_orchestrator_resolve_spawn_for_v1("macos", "", "", "/repo/src/app/orchestrator/main.spl",
+            mac_cands, ["--runtime-dir", "/tmp/rt"], ["/repo/bin/release/aarch64-apple-darwin-macho/simple"]).unwrap()
+        expect(mac_resolved.0).to_equal("/repo/bin/release/aarch64-apple-darwin-macho/simple")
+
+    it "validates Windows and POSIX paths in Caret orchestrator clients with 4096-byte bounds":
+        step("Accept Windows drive backslash, forward-slash, and UNC paths while rejecting drive-relative /tmp")
+        expect(caret_orchestrator_validate_path_for_v1("C:\\Program Files\\Simple\\orch.exe", "windows").is_ok()).to_equal(true)
+        expect(caret_orchestrator_validate_path_for_v1("C:/opt/simple/orch.exe", "windows").is_ok()).to_equal(true)
+        expect(caret_orchestrator_validate_path_for_v1("\\\\server\\share\\orch.exe", "windows").is_ok()).to_equal(true)
+        expect(caret_orchestrator_validate_path_for_v1("/tmp/orch", "windows").is_err()).to_equal(true)
+        expect(caret_execution_validate_path_for_v2("C:\\state\\root", "windows").is_ok()).to_equal(true)
+        expect(caret_execution_validate_path_for_v2("/tmp/state", "windows").is_err()).to_equal(true)
+
+        step("Verify POSIX path validation and 4096-byte boundary")
+        expect(caret_orchestrator_validate_path_for_v1("/opt/simple/orch", "macos").is_ok()).to_equal(true)
+        expect(caret_orchestrator_validate_path_for_v1("C:\\opt\\orch.exe", "macos").is_err()).to_equal(true)
+        val exact_4096 = "/" + "a".repeat(4095)
+        val over_4096 = "/" + "a".repeat(4096)
+        expect(caret_orchestrator_validate_path_for_v1(exact_4096, "macos").is_ok()).to_equal(true)
+        expect(caret_orchestrator_validate_path_for_v1(over_4096, "macos").is_err()).to_equal(true)
+        expect(caret_execution_validate_path_for_v2(exact_4096, "linux").is_ok()).to_equal(true)
+        expect(caret_execution_validate_path_for_v2(over_4096, "linux").is_err()).to_equal(true)
+
+    it "preserves pins and mru in cs_show_focus so live dashboard rendering never hits Nil":
+        step("Construct dashboard with agents, pins, and mru, apply cs_show_focus, and render full frame")
+        val base = cs_dashboard_new("winmac-sess")
+        val a1 = CsAgent(agent_id: "a1", spec: "agy", status: "running", pid: 101,
+            pane_id: "%1", cpu_pct: 1.0, rss_mb: 12, detail: "ok")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running", pid: 102,
+            pane_id: "%2", cpu_pct: 2.0, rss_mb: 24, detail: "ok")
+        val d = CsDashboard(session: base.session, manager_status: "connected: smux",
+            agents: [a1, a2], selected: 0, input: "", log: [], screen: ["ready"],
+            pins: ["a2"], mru: ["a1", "a2"])
+        val focused = cs_show_focus(d, KeyFocus.NativeView)
+        expect(focused.pins).to_equal(["a2"])
+        expect(focused.mru).to_equal(["a1", "a2"])
+        expect(focused.manager_status).to_contain("focus: command")
+        val rows = cs_frame_rows(focused, 100, 14, "12:00:00 UTC", true, [])
+        expect(rows.len()).to_equal(14)
+        expect(rows.join("\n")).to_contain("a2")
+        expect(cs_live_input_supported("posix", true, true)).to_equal(true)
+        expect(cs_live_input_supported("windows", true, true)).to_equal(false)

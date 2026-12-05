@@ -1,0 +1,134 @@
+"""Run the same authored typed Group and Window on the configured Ready owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_group_count.{processing_submit_u32_group_count_by_ready}
+use std.gc_async_mut.processing.dataframe_u32_window_sum.{processing_submit_u32_window_sum_by_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Entry:
+    ordinal: i64
+    category: u32?
+    reading: u32?
+
+var visits: [i64] = []
+
+fn group_key(row: Entry) -> u32?:
+    visits.push(row.ordinal * 10 + 1)
+    row.category
+
+fn group_value(row: Entry) -> u32?:
+    visits.push(row.ordinal * 10 + 2)
+    row.reading
+
+fn window_value(row: Entry) -> u32?:
+    visits.push(row.ordinal)
+    row.reading
+
+fn check_ticket(ticket: ProcessingTicket, generation: u32):
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.binding.session.slot == 29u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.operation.slot == 7u32 and ticket.operation.generation == generation)
+
+fn await_terminal(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket):
+    for poll in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                return
+            case _: panic("expected a completed Ready operation")
+    panic("Ready operation did not reach a terminal state")
+
+fn check_location(expected: ProcessingBackendProfile, origin: ProcessingBackendOrigin,
+        device: ProcessingDeviceEvidence, bytes: u64?, physical_bytes: u64) -> text:
+    match device:
+        case ProcessingDeviceEvidence.NoDevice:
+            assert(expected == ProcessingBackendProfile.CpuReference and origin == ProcessingBackendOrigin.Host)
+            assert(bytes.unwrap() == 0u64)
+            "host"
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(expected == ProcessingBackendProfile.CudaStrict and origin == ProcessingBackendOrigin.Cuda)
+            assert(identity > 0 and bytes.unwrap() == physical_bytes)
+            identity.to_text()
+        case ProcessingDeviceEvidence.Vulkan(physical):
+            assert(expected == ProcessingBackendProfile.VulkanStrict and origin == ProcessingBackendOrigin.Vulkan)
+            assert(physical.device_uuid != "" and physical.driver_uuid != "" and bytes.unwrap() == physical_bytes)
+            physical.device_uuid + "/" + physical.driver_uuid
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val expected = match profile:
+        case ProcessingBackendProfile.CpuReference: "--expect-cpu_reference"
+        case ProcessingBackendProfile.CudaStrict: "--expect-cuda_strict"
+        case ProcessingBackendProfile.VulkanStrict: "--expect-vulkan_strict"
+        case _: return 1
+    val args = get_args()
+    var selectors = 0
+    for arg in args:
+        if arg.starts_with("--expect-"): selectors = selectors + 1
+    if selectors != 1 or not args.contains(expected): return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if vulkan and not vulkan_init(): return 2
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 29u32, generation: 1u32), 7u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val ready = scope.operations
+    val maximum = 0xffffffffu32
+    val rows = [
+        Entry(ordinal: 0, category: Some(0u32), reading: None),
+        Entry(ordinal: 1, category: None, reading: Some(maximum)),
+        Entry(ordinal: 2, category: Some(0u32), reading: Some(maximum)),
+        Entry(ordinal: 3, category: Some(maximum), reading: Some(0u32)),
+        Entry(ordinal: 4, category: None, reading: None)
+    ]
+    val expected_visits = [1, 2, 11, 12, 21, 22, 31, 32, 41, 42]
+    val capped = processing_submit_u32_group_count_by_ready(ready, rows, group_key, group_value, true, 2)
+    assert(capped.unwrap_err() == "db-group-output-limit" and visits == expected_visits)
+    visits = []
+
+    var group = processing_submit_u32_group_count_by_ready(ready, rows, group_key, group_value, true, 3).unwrap()
+    val group_ticket = group.ticket()
+    check_ticket(group_ticket, 1u32)
+    await_terminal(ready, group_ticket)
+    val counts = group.take().unwrap()
+    assert(group.take().is_err() and visits == expected_visits)
+    assert(processing_tickets_match(counts.completion.ticket, group_ticket))
+    assert(counts.completion.completion.status == 0i32 and counts.completion.completion.transferred == 84u64)
+    assert(counts.groups.len() == 3)
+    val first = counts.groups[0]
+    val missing = counts.groups[1]
+    val last = counts.groups[2]
+    assert(first.key.unwrap() == 0u32 and first.first_row == 0 and first.row_count == 2 and first.value_count == 1)
+    assert(missing.key.is_none() and missing.first_row == 1 and missing.row_count == 2 and missing.value_count == 1)
+    assert(last.key.unwrap() == maximum and last.first_row == 3 and last.row_count == 1 and last.value_count == 1)
+    val group_place = check_location(profile, counts.origin, counts.device, counts.device_readback_bytes, 68u64)
+
+    visits = []
+    val window = processing_submit_u32_window_sum_by_ready(ready, rows, window_value, 2, 1).unwrap()
+    val window_ticket = window.ticket()
+    check_ticket(window_ticket, 2u32)
+    assert(group_ticket.binding.provider_generation == window_ticket.binding.provider_generation)
+    assert(ready.observe(group_ticket).is_err())
+    await_terminal(ready, window_ticket)
+    val sums = window.take().unwrap()
+    assert(window.take().is_err() and visits == [0, 1, 2, 3, 4])
+    assert(processing_tickets_match(sums.completion.ticket, window_ticket))
+    assert(sums.completion.completion.status == 0i32 and sums.completion.completion.transferred == 80u64)
+    assert(sums.rows.len() == 5)
+    assert(sums.rows[0].sum.is_none() and sums.rows[0].observations == 0)
+    assert(sums.rows[1].sum.unwrap() == 4294967295u64 and sums.rows[1].observations == 1)
+    assert(sums.rows[2].sum.unwrap() == 8589934590u64 and sums.rows[2].observations == 2)
+    assert(sums.rows[3].sum.unwrap() == 4294967295u64 and sums.rows[3].observations == 2)
+    assert(sums.rows[4].sum.unwrap() == 0u64 and sums.rows[4].observations == 1)
+    assert(check_location(profile, sums.origin, sums.device, sums.device_readback_bytes, 60u64) == group_place)
+    assert(scope.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS identical authored typed Group and Window, option order, Ready tickets, and exact placement")
+    0

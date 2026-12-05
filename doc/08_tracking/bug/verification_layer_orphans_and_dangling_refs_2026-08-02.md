@@ -484,3 +484,46 @@ Still a large repo-governance backlog (orphaned-guard count, dangling extern
 references) — a measurement/census document with two owned backlogs, not a
 single localized code defect fixable in a shard pass. No change made.
 Leaving OPEN.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-measurement & wiring repair:**
+  - `sh scripts/check/check-extern-registration.shs`: exits 0 in report-only mode (`extern_decl_total=14735`, `extern_registered=3615`, `extern_bare_exempt=29`, `extern_unregistered=1465`).
+  - `sh scripts/check/check-guard-wiring.shs`: repaired 10 NEW unwired guards + 3 stale opt-outs + 2 stale unwired-baseline entries across `.github/workflows/repo-hygiene.yml`, `scripts/check/guard_wiring_optout.txt`, and `scripts/check/guard_wiring_unwired_baseline.txt`; now passes with `PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (exit 0, selftest 43/43).
+  - `sh scripts/check/check-dangling-references.shs --quiet`: `check-dangling-references: FAIL -- 1384 dangling reference(s) in 20148 file(s)` (exit 1).
+  - Status remains `open` for the 1384 dangling references and 587 baselined orphan entries.
+
+## Update 2026-11-30 (lane p3-x4, Windows host) — the 3 "open" guards from Backlog 1 resolved
+
+| Guard | 2026-08-02 | Now |
+|---|---|---|
+| `check-gpu-runnable.shs` | open (needs `bin/simple`) | **wired**: `.github/workflows/core-mcp-dev-pipeline.yml:197` runs `sh scripts/check/check-gpu-runnable.shs` |
+| `stage4-diagnostic-two-phase.shs` | open, "likely misfiled" | **deleted** as dead code (see below) |
+| `check-utf8-slice-audit-live.shs` | open (needs `bin/simple`) | **kept, explicitly unwired**: it refuses to trust a UTF-8 slice measurement from a binary built without `SIMPLE_UTF8_SLICE_AUDIT`, so it needs a specially instrumented deployed binary; no CI lane that builds one was found. Its line stays in `guard_wiring_unwired_baseline.txt` as known debt. |
+
+**Why `stage4-diagnostic-two-phase.shs` was deleted, not wired.** It is a
+generic scheduler that needs caller-supplied `--compile-runner`,
+`--semantic-runner` and `--eval-runner` executables. No runner exists anywhere in
+the tree (see its 2026-08-08 opt-out reason). The only caller was its own fixture
+test, `test/02_integration/stage4_diagnostic_two_phase_test.shs`, which drove it
+with fake runners and was itself unwired (`unwired_shs_tests_2026-11-26.md`).
+Outside those two files the name appears only in four baseline/opt-out lists,
+plus these bug records. The repo rule is "never add unused code — delete
+completely", so all of the following were removed:
+
+- `scripts/check/stage4-diagnostic-two-phase.shs`
+- `test/02_integration/stage4_diagnostic_two_phase_test.shs`
+- its lines in `scripts/check/guard_wiring_optout.txt`, `fail_open_baseline.txt`,
+  `non_vacuity_baseline.txt` and `silent_fail_open_baseline.txt` (a baseline line
+  for a missing file is stale)
+
+**Verification limit.** The full `check-guard-wiring.shs` scan was **not** re-run
+on this host. Process start here is extremely slow (`check-no-direct-rt.shs
+--selftest-only` took 113 minutes), and an earlier full scan on Windows died on
+fork exhaustion. Evidence is the reference census only: after the edit, no
+`scripts/`, `.github/`, `config/`, `src/`, `tools/`, `bin/`, `test/` or `.claude/`
+file names the script. CI's "Guard-wiring ratchet gate" step will confirm.
+
+Backlog 2 (dangling references, 1384 per the 2026-11-29 Linux run) and the
+587-entry unwired baseline are unchanged. Status stays **open**.

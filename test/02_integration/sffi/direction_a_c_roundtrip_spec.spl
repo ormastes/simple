@@ -14,13 +14,13 @@
 ## Overview
 
 Full pipeline verification for Direction A (Simple -> C):
-1. Compile Simple source to shared library (.so)
+1. Compile Simple source to shared library (platform shared object)
 2. Generate C header from exported types/functions
 3. Compile C consumer against the generated header
 4. Link C consumer against the shared library
 5. Execute and verify correct results
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec.step
@@ -30,9 +30,12 @@ use std.spec
 use compiler.driver.driver_public_api.{generate_headers}
 use compiler.driver.driver_public_shared.{aot_shared_library}
 
+use std.platform.{temp_dir, is_windows, lib_ext, exe_ext}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_c_roundtrip"
-val FIXTURE_DIR = "test/integration/sffi/fixtures"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_c_roundtrip"
+val FIXTURE_DIR = "test/02_integration/sffi/fixtures"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -45,28 +48,34 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
+
+fn rpath_flag() -> text:
+    if is_windows():
+        "-L" + TEST_DIR
+    else:
+        "-Wl,-rpath," + TEST_DIR
+
+fn lib_path_env() -> text:
+    if is_windows():
+        "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
-
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
-
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
 
 fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 
 describe "Direction A: Simple -> C round-trip":
@@ -77,12 +86,12 @@ describe "Direction A: Simple -> C round-trip":
             step("compiles a Simple library to shared object")
             setup_test_dir()
             val source_path = FIXTURE_DIR + "/calculator.spl"
-            val output_path = TEST_DIR + "/libcalculator.so"
+            val output_path = TEST_DIR + "/libcalculator" + lib_ext()
 
             val result = aot_shared_library(source_path, output_path)
             assert_ok(result.is_success(), "shared library build failed")
             assert_ok(rt_file_exists(output_path), "shared library output missing")
-            expect(output_path).to_end_with(".so")
+            expect(output_path).to_end_with(lib_ext())
 
         it "generates C header for exported types":
             # @req REQ-SSPEC-INTEGRATION
@@ -112,12 +121,12 @@ describe "Direction A: Simple -> C round-trip":
             # @req REQ-SSPEC-INTEGRATION
             step("compiles C test program against generated header and shared library")
             if not has_c_compiler():
-                return "skip: no C compiler available (gcc/cc)"
+                return "skip: no C compiler available (clang)"
             setup_test_dir()
 
             val cc = c_compiler()
             val c_source = FIXTURE_DIR + "/test_calculator.c"
-            val output_bin = TEST_DIR + "/test_calculator"
+            val output_bin = TEST_DIR + "/test_calculator" + exe_ext()
 
             val (out, err, code) = rt_process_run(cc, [
                 "-o", output_bin,
@@ -125,12 +134,12 @@ describe "Direction A: Simple -> C round-trip":
                 c_source,
                 "-L" + TEST_DIR,
                 "-lcalculator",
-                "-Wl,-rpath," + TEST_DIR
+                rpath_flag()
             ])
 
             if code != 0:
-                print("gcc stdout: " + out)
-                print("gcc stderr: " + err)
+                print("clang stdout: " + out)
+                print("clang stderr: " + err)
             expect(code).to_equal(0)
             assert_ok(rt_file_exists(output_bin), "C output binary missing")
 
@@ -138,14 +147,14 @@ describe "Direction A: Simple -> C round-trip":
             # @req REQ-SSPEC-INTEGRATION
             step("executes C test program and verifies PASS output")
             if not has_c_compiler():
-                return "skip: no C compiler available (gcc/cc)"
+                return "skip: no C compiler available (clang)"
 
-            val output_bin = TEST_DIR + "/test_calculator"
+            val output_bin = TEST_DIR + "/test_calculator" + exe_ext()
             if not rt_file_exists(output_bin):
                 return "skip: test binary not built"
 
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " " + output_bin
-            val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val env_cmd = lib_path_env() + output_bin
+            val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
                 print("test stdout: " + out)

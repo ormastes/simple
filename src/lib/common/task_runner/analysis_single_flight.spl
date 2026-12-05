@@ -4,11 +4,18 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
 
-@unsafe(reason: "read-only filesystem existence probe for negative dependency absence witness", capabilities: [ffi])
-extern fn rt_file_exists(path: text) -> bool
-
 struct NegativeDependencyWitnessV1:
     absent_paths: [text]
+
+struct AnalysisFlightTelemetryV1:
+    started_flights: i64 = 0
+    coalesced_waiters: i64 = 0
+    completed_publications: i64 = 0
+    stale_commit_rejections: i64 = 0
+    owner_mismatch_rejections: i64 = 0
+    aborted_crashes: i64 = 0
+    cancelled_flights: i64 = 0
+    released_waiters: i64 = 0
 
 struct AnalysisFlightEntryV1:
     snapshot_id: text
@@ -20,9 +27,18 @@ struct AnalysisFlightEntryV1:
     status: text
     result_digest: text
     negative_witness: NegativeDependencyWitnessV1
+    retry_count: i64 = 0
 
 struct AnalysisSingleFlightV1:
     flights: [AnalysisFlightEntryV1]
+    telemetry: AnalysisFlightTelemetryV1 = AnalysisFlightTelemetryV1()
+
+struct AnalysisFlightAbortResultV1:
+    table: AnalysisSingleFlightV1
+    accepted: bool
+    released_waiter_ids: [text]
+    retried: bool
+    reason: text
 
 struct AnalysisFlightAttachResultV1:
     table: AnalysisSingleFlightV1
@@ -45,9 +61,10 @@ struct AnalysisFlightLeaseResultV1:
     accepted: bool
     reason: text
 
-fn _analysis_fs_path_exists_v1(path: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_file_exists(path)
+fn _analysis_fail_closed_exists_v1(path: text) -> bool:
+    # Core tier has no filesystem probe; non-empty witnesses fail closed unless
+    # the host caller supplies an existence predicate.
+    true
 
 fn negative_dependency_witness_error_v1(witness: NegativeDependencyWitnessV1) -> text:
     for path in witness.absent_paths:
@@ -86,11 +103,11 @@ fn negative_dependency_witness_valid_v1(
             return false
     true
 
-fn negative_dependency_witness_fs_valid_v1(witness: NegativeDependencyWitnessV1) -> bool:
-    negative_dependency_witness_valid_v1(witness, _analysis_fs_path_exists_v1)
-
 fn analysis_single_flight_new_v1() -> AnalysisSingleFlightV1:
-    AnalysisSingleFlightV1(flights: [])
+    AnalysisSingleFlightV1(flights: [], telemetry: AnalysisFlightTelemetryV1())
+
+fn analysis_flight_telemetry_v1(table: AnalysisSingleFlightV1) -> AnalysisFlightTelemetryV1:
+    table.telemetry
 
 fn _analysis_flight_index_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text
@@ -117,9 +134,10 @@ fn _analysis_flight_token_valid_v1(token: text) -> bool:
     token != "" and token.len() <= 4096 and
         not token.contains("\n") and not token.contains("\r")
 
-fn attach_waiter(
+fn attach_waiter_with_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
-    waiter_id: text, owner_id: text, pinned_by_build: bool = false
+    waiter_id: text, owner_id: text, pinned_by_build: bool,
+    exists_fn: fn(text) -> bool
 ) -> AnalysisFlightAttachResultV1:
     if not _analysis_flight_key_valid_v1(snapshot_id, analysis_key):
         return AnalysisFlightAttachResultV1(table, false, false, "invalid-flight-key")
@@ -139,33 +157,39 @@ fn attach_waiter(
             negative_witness: NegativeDependencyWitnessV1(absent_paths: []))
         var flights = table.flights
         flights = flights.push(created)
+        var telemetry = table.telemetry
+        telemetry.started_flights = telemetry.started_flights + 1
         return AnalysisFlightAttachResultV1(
-            AnalysisSingleFlightV1(flights: flights), true, false, "ok")
+            AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), true, false, "ok")
 
     var current = table.flights[index]
     if current.status == "running":
         var waiters = current.waiter_ids
+        var telemetry = table.telemetry
         if not waiters.contains(waiter_id):
             waiters = waiters.push(waiter_id)
+            telemetry.coalesced_waiters = telemetry.coalesced_waiters + 1
         current.waiter_ids = waiters
         if pinned_by_build:
             current.pinned_by_build = true
         var flights = table.flights
         flights[index] = current
         return AnalysisFlightAttachResultV1(
-            AnalysisSingleFlightV1(flights: flights), true, true, "ok")
+            AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), true, true, "ok")
 
-    if current.status == "completed" and negative_dependency_witness_fs_valid_v1(current.negative_witness):
+    if current.status == "completed" and negative_dependency_witness_valid_v1(current.negative_witness, exists_fn):
         var waiters = current.waiter_ids
+        var telemetry = table.telemetry
         if not waiters.contains(waiter_id):
             waiters = waiters.push(waiter_id)
+            telemetry.coalesced_waiters = telemetry.coalesced_waiters + 1
         current.waiter_ids = waiters
         if pinned_by_build:
             current.pinned_by_build = true
         var flights = table.flights
         flights[index] = current
         return AnalysisFlightAttachResultV1(
-            AnalysisSingleFlightV1(flights: flights), true, true, "ok")
+            AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), true, true, "ok")
 
     val restarted = AnalysisFlightEntryV1(
         snapshot_id: snapshot_id,
@@ -179,8 +203,27 @@ fn attach_waiter(
         negative_witness: NegativeDependencyWitnessV1(absent_paths: []))
     var flights = table.flights
     flights[index] = restarted
+    var telemetry = table.telemetry
+    telemetry.started_flights = telemetry.started_flights + 1
     AnalysisFlightAttachResultV1(
-        AnalysisSingleFlightV1(flights: flights), true, false, "ok")
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), true, false, "ok")
+
+fn attach_waiter(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    waiter_id: text, owner_id: text, pinned_by_build: bool = false
+) -> AnalysisFlightAttachResultV1:
+    attach_waiter_with_v1(
+        table, snapshot_id, analysis_key, waiter_id, owner_id,
+        pinned_by_build, _analysis_fail_closed_exists_v1)
+
+fn analysis_flight_attach_waiter_with_v1(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    waiter_id: text, owner_id: text, pinned_by_build: bool,
+    exists_fn: fn(text) -> bool
+) -> AnalysisFlightAttachResultV1:
+    attach_waiter_with_v1(
+        table, snapshot_id, analysis_key, waiter_id, owner_id,
+        pinned_by_build, exists_fn)
 
 fn analysis_flight_attach_waiter_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
@@ -208,8 +251,11 @@ fn pin_flight_by_build(
             negative_witness: NegativeDependencyWitnessV1(absent_paths: []))
         var flights = table.flights
         flights = flights.push(created)
-        return AnalysisSingleFlightV1(flights: flights)
+        var telemetry = table.telemetry
+        telemetry.started_flights = telemetry.started_flights + 1
+        return AnalysisSingleFlightV1(flights: flights, telemetry: telemetry)
     var current = table.flights[index]
+    var telemetry = table.telemetry
     if current.status == "running" or current.status == "completed":
         current.pinned_by_build = true
     else:
@@ -223,9 +269,10 @@ fn pin_flight_by_build(
             status: "running",
             result_digest: "",
             negative_witness: NegativeDependencyWitnessV1(absent_paths: []))
+        telemetry.started_flights = telemetry.started_flights + 1
     var flights = table.flights
     flights[index] = current
-    AnalysisSingleFlightV1(flights: flights)
+    AnalysisSingleFlightV1(flights: flights, telemetry: telemetry)
 
 fn analysis_flight_pin_build_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text, owner_id: text
@@ -250,12 +297,15 @@ fn detach_waiter(
         return AnalysisFlightDetachResultV1(table, false, "waiter-not-attached")
     current.waiter_ids = remaining
     var cancelled = false
+    var telemetry = table.telemetry
     if current.status == "running" and current.waiter_ids.len() == 0 and not current.pinned_by_build:
         current.status = "cancelled"
         cancelled = true
+        telemetry.cancelled_flights = telemetry.cancelled_flights + 1
     var flights = table.flights
     flights[index] = current
-    AnalysisFlightDetachResultV1(AnalysisSingleFlightV1(flights: flights), cancelled, "ok")
+    AnalysisFlightDetachResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), cancelled, "ok")
 
 fn analysis_flight_detach_waiter_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text, waiter_id: text
@@ -273,12 +323,15 @@ fn unpin_flight_by_build(
         return AnalysisFlightDetachResultV1(table, false, "not-pinned")
     current.pinned_by_build = false
     var cancelled = false
+    var telemetry = table.telemetry
     if current.status == "running" and current.waiter_ids.len() == 0:
         current.status = "cancelled"
         cancelled = true
+        telemetry.cancelled_flights = telemetry.cancelled_flights + 1
     var flights = table.flights
     flights[index] = current
-    AnalysisFlightDetachResultV1(AnalysisSingleFlightV1(flights: flights), cancelled, "ok")
+    AnalysisFlightDetachResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), cancelled, "ok")
 
 fn analysis_flight_unpin_build_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text
@@ -300,28 +353,42 @@ fn supersede_flight_lease(
     current.owner_id = new_owner_id
     var flights = table.flights
     flights[index] = current
-    AnalysisFlightLeaseResultV1(AnalysisSingleFlightV1(flights: flights), true, "ok")
+    AnalysisFlightLeaseResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: table.telemetry), true, "ok")
 
 fn analysis_flight_supersede_lease_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text, new_owner_id: text
 ) -> AnalysisFlightLeaseResultV1:
     supersede_flight_lease(table, snapshot_id, analysis_key, new_owner_id)
 
-fn commit_flight_with_witness(
+fn _commit_flight_internal(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
-    lease_generation: i64, result_digest: text,
-    negative_witness: NegativeDependencyWitnessV1
+    lease_generation: i64, expected_owner_id: text, check_owner: bool,
+    result_digest: text, negative_witness: NegativeDependencyWitnessV1
 ) -> AnalysisFlightCommitResultV1:
     val index = _analysis_flight_index_v1(table, snapshot_id, analysis_key)
     if index < 0:
         return AnalysisFlightCommitResultV1(table, false, "flight-missing")
     var current = table.flights[index]
     if lease_generation < current.lease_generation:
-        return AnalysisFlightCommitResultV1(table, false, "stale-lease-generation")
+        var telemetry = table.telemetry
+        telemetry.stale_commit_rejections = telemetry.stale_commit_rejections + 1
+        val next_table = AnalysisSingleFlightV1(flights: table.flights, telemetry: telemetry)
+        return AnalysisFlightCommitResultV1(next_table, false, "stale-lease-generation")
     if lease_generation > current.lease_generation:
         return AnalysisFlightCommitResultV1(table, false, "invalid-lease-generation")
     if current.status != "running":
+        if current.status == "completed":
+            var telemetry = table.telemetry
+            telemetry.stale_commit_rejections = telemetry.stale_commit_rejections + 1
+            val next_table = AnalysisSingleFlightV1(flights: table.flights, telemetry: telemetry)
+            return AnalysisFlightCommitResultV1(next_table, false, "flight-not-running")
         return AnalysisFlightCommitResultV1(table, false, "flight-not-running")
+    if check_owner and (expected_owner_id == "" or expected_owner_id != current.owner_id):
+        var telemetry = table.telemetry
+        telemetry.owner_mismatch_rejections = telemetry.owner_mismatch_rejections + 1
+        val next_table = AnalysisSingleFlightV1(flights: table.flights, telemetry: telemetry)
+        return AnalysisFlightCommitResultV1(next_table, false, "owner-mismatch")
     if not builder_digest_valid_v1(result_digest):
         return AnalysisFlightCommitResultV1(table, false, "invalid-result-digest")
     val canonical_witness = match negative_dependency_witness_canonical_v1(negative_witness.absent_paths):
@@ -332,7 +399,106 @@ fn commit_flight_with_witness(
     current.negative_witness = canonical_witness
     var flights = table.flights
     flights[index] = current
-    AnalysisFlightCommitResultV1(AnalysisSingleFlightV1(flights: flights), true, "ok")
+    var telemetry = table.telemetry
+    telemetry.completed_publications = telemetry.completed_publications + 1
+    AnalysisFlightCommitResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry), true, "ok")
+
+fn commit_flight_with_witness(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    lease_generation: i64, result_digest: text,
+    negative_witness: NegativeDependencyWitnessV1
+) -> AnalysisFlightCommitResultV1:
+    _commit_flight_internal(
+        table, snapshot_id, analysis_key, lease_generation, "", false,
+        result_digest, negative_witness)
+
+fn commit_flight_with_owner_v1(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    lease_generation: i64, owner_id: text, result_digest: text,
+    negative_witness: NegativeDependencyWitnessV1
+) -> AnalysisFlightCommitResultV1:
+    _commit_flight_internal(
+        table, snapshot_id, analysis_key, lease_generation, owner_id, true,
+        result_digest, negative_witness)
+
+fn cancel_flight_lease_v1(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    lease_generation: i64
+) -> AnalysisFlightAbortResultV1:
+    val index = _analysis_flight_index_v1(table, snapshot_id, analysis_key)
+    if index < 0:
+        return AnalysisFlightAbortResultV1(table, false, [], false, "flight-missing")
+    var current = table.flights[index]
+    if lease_generation < current.lease_generation:
+        var telemetry = table.telemetry
+        telemetry.stale_commit_rejections = telemetry.stale_commit_rejections + 1
+        return AnalysisFlightAbortResultV1(
+            AnalysisSingleFlightV1(flights: table.flights, telemetry: telemetry),
+            false, [], false, "stale-lease-generation")
+    if lease_generation > current.lease_generation:
+        return AnalysisFlightAbortResultV1(table, false, [], false, "invalid-lease-generation")
+    if current.status != "running":
+        return AnalysisFlightAbortResultV1(table, false, [], false, "flight-not-running")
+    val released = current.waiter_ids
+    current.waiter_ids = []
+    current.pinned_by_build = false
+    current.status = "cancelled"
+    current.result_digest = ""
+    current.negative_witness = NegativeDependencyWitnessV1(absent_paths: [])
+    var flights = table.flights
+    flights[index] = current
+    var telemetry = table.telemetry
+    telemetry.cancelled_flights = telemetry.cancelled_flights + 1
+    telemetry.released_waiters = telemetry.released_waiters + released.len()
+    AnalysisFlightAbortResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry),
+        true, released, false, "ok")
+
+fn crash_flight_lease_v1(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    lease_generation: i64, new_owner_id: text = "", max_retries: i64 = 0
+) -> AnalysisFlightAbortResultV1:
+    val index = _analysis_flight_index_v1(table, snapshot_id, analysis_key)
+    if index < 0:
+        return AnalysisFlightAbortResultV1(table, false, [], false, "flight-missing")
+    var current = table.flights[index]
+    if lease_generation < current.lease_generation:
+        var telemetry = table.telemetry
+        telemetry.stale_commit_rejections = telemetry.stale_commit_rejections + 1
+        return AnalysisFlightAbortResultV1(
+            AnalysisSingleFlightV1(flights: table.flights, telemetry: telemetry),
+            false, [], false, "stale-lease-generation")
+    if lease_generation > current.lease_generation:
+        return AnalysisFlightAbortResultV1(table, false, [], false, "invalid-lease-generation")
+    if current.status != "running":
+        return AnalysisFlightAbortResultV1(table, false, [], false, "flight-not-running")
+    var telemetry = table.telemetry
+    telemetry.aborted_crashes = telemetry.aborted_crashes + 1
+    current.result_digest = ""
+    current.negative_witness = NegativeDependencyWitnessV1(absent_paths: [])
+    if (new_owner_id != "" and _analysis_flight_token_valid_v1(new_owner_id) and
+            current.retry_count < max_retries):
+        current.lease_generation = current.lease_generation + 1
+        current.retry_count = current.retry_count + 1
+        current.owner_id = new_owner_id
+        current.status = "running"
+        telemetry.started_flights = telemetry.started_flights + 1
+        var flights = table.flights
+        flights[index] = current
+        return AnalysisFlightAbortResultV1(
+            AnalysisSingleFlightV1(flights: flights, telemetry: telemetry),
+            true, [], true, "retried")
+    val released = current.waiter_ids
+    current.waiter_ids = []
+    current.pinned_by_build = false
+    current.status = "crashed"
+    telemetry.released_waiters = telemetry.released_waiters + released.len()
+    var flights = table.flights
+    flights[index] = current
+    AnalysisFlightAbortResultV1(
+        AnalysisSingleFlightV1(flights: flights, telemetry: telemetry),
+        true, released, false, "crashed")
 
 fn commit_flight(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
@@ -361,23 +527,20 @@ fn analysis_flight_cache_lookup_with_v1(
         return None
     Some(entry.result_digest)
 
-fn analysis_flight_cache_lookup_v1(
-    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text
-) -> text?:
-    analysis_flight_cache_lookup_with_v1(table, snapshot_id, analysis_key, _analysis_fs_path_exists_v1)
-
 export NegativeDependencyWitnessV1
 export negative_dependency_witness_error_v1, negative_dependency_witness_canonical_v1
 export negative_dependency_witness_digest_v1
-export negative_dependency_witness_valid_v1, negative_dependency_witness_fs_valid_v1
-export AnalysisFlightEntryV1, AnalysisSingleFlightV1
+export negative_dependency_witness_valid_v1
+export AnalysisFlightEntryV1, AnalysisSingleFlightV1, AnalysisFlightTelemetryV1
 export AnalysisFlightAttachResultV1, AnalysisFlightDetachResultV1
-export AnalysisFlightCommitResultV1, AnalysisFlightLeaseResultV1
-export analysis_single_flight_new_v1, analysis_flight_find_v1
-export attach_waiter, analysis_flight_attach_waiter_v1
+export AnalysisFlightCommitResultV1, AnalysisFlightLeaseResultV1, AnalysisFlightAbortResultV1
+export analysis_single_flight_new_v1, analysis_flight_find_v1, analysis_flight_telemetry_v1
+export attach_waiter, attach_waiter_with_v1
+export analysis_flight_attach_waiter_v1, analysis_flight_attach_waiter_with_v1
 export detach_waiter, analysis_flight_detach_waiter_v1
 export pin_flight_by_build, analysis_flight_pin_build_v1
 export unpin_flight_by_build, analysis_flight_unpin_build_v1
 export supersede_flight_lease, analysis_flight_supersede_lease_v1
-export commit_flight, commit_flight_with_witness, analysis_flight_commit_v1
-export analysis_flight_cache_lookup_with_v1, analysis_flight_cache_lookup_v1
+export commit_flight, commit_flight_with_witness, commit_flight_with_owner_v1, analysis_flight_commit_v1
+export cancel_flight_lease_v1, crash_flight_lease_v1
+export analysis_flight_cache_lookup_with_v1

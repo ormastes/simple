@@ -31,10 +31,99 @@ The CI application EXECUTES. `Pipeline` decodes and expands into ordered `Job`s;
 `native-process` lane and writes nonce-verified receipts. 24 examples green — on
 the RUST SEED only; nothing here is self-hosted evidence yet.
 
-The `native-container` lane is BLOCKED on this host (docker socket group-denied;
-`runc --rootless` dies on `kernel.apparmor_restrict_unprivileged_userns=1`).
-TODO DB rows 275-277. A blocked container job is recorded BLOCKED and never
-downgraded to a host process — that refusal is asserted in the spec.
+The `native-container` lane runs real rootless Podman containers on this host
+since 2026-12-01 (`.spipe/simple_orchestrator/state.md` § Slice 2c; Rust seed
+interpreter, diagnostic). Trap: a probe must go THROUGH the engine. With
+`kernel.apparmor_restrict_unprivileged_userns=1` a bare `unshare --user` is
+denied while Podman (own AppArmor profile) launches fine; `newuidmap` has no
+`--version`; and a process-holding leaf cgroup's `cgroup.subtree_control` is
+always empty (read the parent). On a host without the lane a container job is
+still recorded BLOCKED with the probe's reason and never downgraded to a host
+process — both branches are asserted in the spec, plus a probe-versus-direct
+`podman run` oracle.
+
+Provider restart/recover is proven live in
+`test/02_integration/lib/container/oci_restart_recover_live_spec.spl` (§ Slice 2d,
+Rust seed, diagnostic). It SIGKILLs a child runner and recovers the container
+from the journal plus the engine. It also covers an out-of-band kill (exit 137)
+and churn (`SIMPLEORCH_CHURN_N`). Traps:
+- Podman 4.9.3's untyped `podman inspect <name>` reports absence as `no such
+  object`, not `no such container`.
+- The intent journal is keyed by provider generation, so a foreign-generation
+  provider sees `intent-binding-required`, not a generation mismatch.
+- `process_run_timeout` reports death by signal N as `-(128+N)` (SIGKILL = -137).
+- `pipeline_runner.spl` never calls `recover`.
+- A failed journal save names its step (2026-12-03):
+  `LinuxOciRuntimeProviderV1.last_journal_failure_v1()` returns
+  `lock-unavailable`, `reread-rejected`, `stage-write-failed`,
+  `publish-target-exists`, `publish-failed`, `write-failed`, `dir-fsync-failed`,
+  `binding-remember-failed`, or a pre-write rejection. It holds the last save
+  only: an op that saves nothing (recover) leaves the previous value in place.
+  `intent-journal-update-failed` carries it as a `: <step>` suffix.
+  `intent-journal-write-failed` stays byte-exact, because
+  `pipeline_runner.spl:380` matches it.
+- Errno is surfaced since 2026-12-05. On `write-failed` / `stage-write-failed`,
+  `_journal_reject` keeps the atomic-write failure word
+  (`file_atomic_write_last_error_code`, #14221).
+  `last_journal_failure_detail_v1()` renders it through
+  `oci_journal_failure_text_v1`, e.g. `write-failed (step=write errno=28 (ENOSPC:
+  no space left on device))`. The update-failed reason carries that detail.
+  A failed create's PREPARED save keeps the byte-exact reason and puts the
+  detail in the refusal's `stderr`.
+  - The errno depends on the lane. The C runtime records the errno. The Rust
+    interpreter's mode writer records `provider/0` for `temp-open`, because
+    `tempfile` hides the OS error. So the spec pins only the step.
+  Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_journal_failure_step_spec.spl`.
+  The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
+  not a provider cascade: one injected failure gives exactly one failed
+  attempt. See `doc/08_tracking/bug/oci_journal_update_failed_under_churn_2026-12-03.md`.
+- The cause of that window was a host-wide ENOSPC on `/` (2026-12-04). To
+  check a host-side journal failure burst, run
+  `journalctl --since <t0> --until <t1> | grep "No space left"`; on this host
+  rsyslogd logs ENOSPC first.
+- A failed first record must not leave residue. An implicit prepare that
+  `create` makes, followed by a failed PREPARED save, used to leak its PREPARED
+  state for good: destroy rejects PREPARED, and eviction takes DESTROYED only.
+  `_forget_prepared_attempt_v1` now drops it. An explicit `prepare_pod` and an
+  already-durable record keep theirs. Since 2026-12-04 every rejection before
+  the native call (blocked lane, command-build error, failed first save) goes
+  through `_refused_before_native_v1` under one predicate
+  (`index < 0 and saved_intent.operation_id == ""`); before that, 256 blocked
+  creates exhausted state capacity for good.
+- `.lock` / `.create.lock` files are never pruned, on purpose: `rt_file_lock`
+  is `open(O_CREAT)+flock` with no inode revalidation in any runtime, so
+  unlinking a held lock lets two processes both hold it.
+- Since 2026-12-05, destroy reclaims a `previous-native-workload-missing`
+  attempt. Before that, an attempt whose journal recorded a created workload
+  (phase past PREPARED, or a native ID) was stuck once the engine had lost it.
+  After a restart, destroy said `attempt-not-prepared`. On the PREPARED
+  residue of the refused create, it hit a native-ID mismatch.
+  - Now, with no live cached state, destroy first runs `recover` on the exact
+    native ID:
+    - live: the recovered state is destroyed natively (RUNNING still needs
+      force);
+    - `native-recover-not-found`: `_reclaim_missing_native_v1` publishes the
+      DESTROYED tombstone first, then retires the state (reason
+      `reclaimed missing native workload`);
+    - anything else (ambiguous inspect, identity mismatch): that rejection is
+      returned, and the journal is kept.
+  - Lock files stay.
+  - The disk re-read runs only when no live cached state exists, so the
+    ordinary destroy path costs nothing extra.
+  - Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_destroy_missing_native_spec.spl`.
+- Scripted results seem to be consumed in order and once each, so script a
+  repeated inspect twice and put it before the create. This was inferred from
+  the spec fixture, not checked in the executor.
+- Provider op latency (2026-12-04, seed `ea197a54`, diagnostic): the cost was
+  pure-Simple recomputation, not I/O. `linux_oci_request_digest_v1` is ~9 ms
+  interpreted (17 `sha256_text` calls) and SDN `runtime_bound_intent_decode_v2`
+  ~9.5 ms; create/recover/destroy ran 12/3/10 digests and 4/3/9 decodes. Each
+  public op now hashes once and threads `known_digest` to the journal helpers,
+  and `_decode_bound_intent_v1` skips the parse only when the bytes read from
+  disk equal the cached binding's canonical encoding (the read is never skipped).
+  Churn op p50 ~182 -> ~41 ms. The 5 ms p95 budget cannot be met with the
+  durable journal on this ext4 host: 6 fsyncs per attempt at 3.6-5.4 ms each.
+  Pin: `oci_request_binding_spec` "re-reads the journal under a warm binding cache".
 
 **Corrected 2026-09-07:** an earlier revision of this file said M2+ was blocked
 because `src/lib/nogc_async_mut/kernel_plugin/` is absent. The directory is
@@ -794,13 +883,70 @@ remote enrollment, operator key-policy enrollment, agent workspace close) has an
 - Producers: `test/fixtures/orchestrator/enrolled_host_signed_fixture_v1.spl` (lib) and
   `enrolled_host_signed_fixture_gen.spl` (guest entry, env `SIMPLE_ORCH_FIXTURE_*`, prints
   `FIXTURE OK|BLOCKED|ERROR <class>`). Spec: `test/03_system/app/orchestrator/feature/enrolled_host_signed_fixture_spec.spl`
-  (seed: executed=10 passed=7 blocked=3). The guest wrapper `--run-specs` runs the generator first (hook NOT_RUN;
+  (seed: executed=14 passed=9 blocked=5). The guest wrapper `--run-specs` runs the generator first (hook NOT_RUN;
   requires the final `FIXTURE DONE` line; keys are created exclusively after the dispatch install).
 - Trap: `host-linux-enrollment-issue` reads **OpenSSH** Ed25519 private files (`host_identity_private_encode_v1`) at
   `controller_authority_key_leaf_v1` names; openssl PKCS#8 PEM is refused.
-- Trap: `controller_dispatch_config_install_v1` creates files 0644 (`rt_file_create_excl`) then refuses them as
-  `dispatch-file-not-private` unless umask 077 (todo 483; `controller_dispatch_config_spec` fails 5/7 on the seed for this); the
-  generator pre-writes 0600.
+- Fixed 2026-11-27 (todo 483): `controller_dispatch_config_install_v1` used to create files 0666&~umask (`rt_file_create_excl`)
+  and then refuse them as `dispatch-file-not-private`. It now creates them 0600 itself: a 0600 stage (`file_atomic_write_mode`)
+  published by `file_hardlink` (exclusive, no-follow), never chmod-after. The seed has no `umask` extern, so the umask
+  case relies on the runner's inherited umask (run under `umask 022`). `controller_dispatch_config_spec` 9/9.
+- Profiles (todo 481): `enrolled_fixture_profiles_v1` builds all three from one engine policy; canonical SDN is ONE line
+  (`{a: 1, runRoot: /run/x}`, strings unquoted), so never `sed` a field out of a generated profile; pass the value instead.
+  The supervisor decoder is private: specs under `test/` may call it (`supervisor_profile_decode_v1`).
+- Pinned inputs (todo 484): only `host-config.sdn` lacks an encoder (`decode_host_config` only); the three template
+  wrappers use `group_process_stream_template_encode_v3` but need live broker measurements.
 - Trap: the machine-policy decoder needs `version: 2` and canonical bytes; hand-written SDN never decodes.
 - The pure codecs (ed25519, entropy, gateway, binding, authority policy, enrollment issuer) all run on the seed; the
   installed-profile/policy/native-identity openers fail on the seed with `unknown extern function: gettid`.
+- Host unit configuration (owner decision 2026-11-28): the guest Host unit carries no `SIMPLE_*` environment. The
+  enrolled-Host system specs read `/etc/simple-host/host.sdn` (root:root 0644, flat object, 16 closed keys) through
+  `std.nogc_sync_mut.io.linux_host_config_v1` and `test/fixtures/orchestration/host_acceptance_config_v1.spl`; the
+  manager check refuses a `SIMPLE_*` entry in the unit's `Environment`. Trap: `retained_directory_open_trusted_v1`
+  refuses a group-writable final directory (`SCVDB_DIR_FINAL_UNTRUSTED`), so a umask-0002 `mkdir` needs `chmod 755`.
+  Trap: `INVOCATION_ID` is set under `systemd-run --scope` too; it does not identify the installed unit.
+
+## Validation reply vs cleanup owners (owner decision 2026-12-03, "Split cleanup out")
+
+- `OrchestratorValidationReplyV1` (`src/app/orchestrator/validation.spl`) is the wire reply only: `exit_code`,
+  `output`. It must never name a cleanup-owner type again; `validation_reply_closure_v1_spec` pins its fields
+  and imports.
+- Owners travel in `OrchestratorOwnedReplyV1` (`src/app/orchestrator/owned_reply_v1.spl`): same flat
+  `exit_code`/`output` plus the 13 process-local owner fields. Every writer that can retain an owner, the
+  dispatcher `orchestrator_command_v1`, `orchestrator_reply_cleanup_v2`, the gateway dispatch and the caret
+  `cs_orchestrator`/remote-pane readers use it. Light commands keep returning the validation reply and the
+  dispatcher lifts them with `orchestrator_owned_reply_v1` (no owners, so nothing can be dropped).
+- The host identity family (`host_identity_command_v1`, `host_identity_profile_v1`) returns
+  `HostIdentityReplyV1` (leaf `host_identity_reply_v1.spl`: `exit_code`, `output`, `host_identity_cleanup`) and is lifted with
+  `orchestrator_owned_host_identity_reply_v1`. Do not make those modules import `owned_reply_v1`: that file
+  imports the host-service-domain, SMUX-recovery and controller-dispatch owners (~600 modules each), and
+  P4 pays ~20 MB per module.
+- Trap: do not rely on the seed to reject an owner-field read on the wrong struct type (it is lax about
+  imports and visibility). After touching these types, grep each owner field name and check the receiver by hand.
+- Static closure: `host_identity_v1_spec` 753 -> 153 (P4: 818 -> 186, loads at 5.0 GB in 1:27 instead of >18 GB at a 900 s timeout; P4 then stops on a separate `invalid operands for <=` interpreter defect), `host_identity_profile_v1_spec` 759 -> 161.
+  Record: `doc/08_tracking/bug/orchestrator_spec_closure_18gb_2026-12-03.md`.
+
+## Native qualification pre-run traps (2026-12-04, DIAGNOSTIC P4 `final5`)
+
+Results: `doc/03_plan/agent_tasks/orchestrator_native_qual_diag_20261204.md`.
+- `final5` fails every `test`/`run`/`native-build` in a fresh worktree with
+  `SCV-E-ADMISSION: snapshot-chunk-publish-failed:src/app/__init__.spl`: its staging
+  reaper calls `kill(8*pid, 0)` on its own `.tmp.<pid>.` dir and removes it. Pre-seed the
+  `src/app/__init__.spl` chunk (same as `ORCH_SCV_PRESEED=1`); try the clean P4 without it.
+- The runner exports `SIMPLE_MCDC_MODE=on`; on `final5` the quadratic MC/DC manifest
+  OOMs even a unit spec at 10 and 18 GiB. `SIMPLE_MCDC_INCLUDE=no/such/dir` is the
+  diagnostic knob (4.5 GB for `host_identity_v1_spec`).
+- The runner classifies a memory kill (`TERMINATED: Memory limit exceeded`, rc 5,
+  `outcome=NOT_RUN`) as `NOT_RUN`, which does not fail the run. Read the logs, not the
+  exit code, before calling a row clean.
+- `ORCH_QUAL_PEER_SCOPE=0` fails the runner selftest (case 7). To keep the whole row
+  under one cap, set `ORCH_QUAL_MEM_MAX=0` inside an outer scope instead, and never run
+  the ssh phase that way: the peer build's own scope leaves the outer cgroup.
+- 103 of the 108 `test/03_system` specs in the qualification list have no `# @cover`
+  header and are refused before execution (`COVER ADMISSION FAILED`, rc 2) by the
+  P4 test runner; `--no-cover-check` is diagnostic only and the runner never passes it.
+- Trap (2026-12-05, P4 `takeover12`): `simple test` runs its `run` child in its OWN sibling
+  `systemd-run` scope, copying the ancestor's `MemoryMax`/`swap.max`. An outer scope's
+  `memory.peak` therefore excludes the spec child; read GNU time's `%M` or the child scope.
+- Trap: on an rc 124 lane timeout the runner's `peak_rss_kb` is the `simple test` parent
+  (~1.5 GB) while the child was seen at 7.1 GB; treat it as unknown, not as the spec's peak.

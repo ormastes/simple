@@ -9,12 +9,14 @@
 # seed-runnably in compile_snapshot_revision_reuse_spec.spl.
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
-use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_acquire_v1}
+use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_acquire_v1,
+    scv_compile_snapshot_acquire_cost_v2}
+use std.scv.compile_cost_v1.{ScvCompileCostV1}
 use std.scv.compile_source_inventory.{
     compile_source_inventory_filesystem_event_v1,
-    compile_source_inventory_apply_and_publish_v1
+    compile_source_inventory_apply_and_publish_v1, compile_source_inventory_read_current_v1
 }
-use app.io.mod.{dir_create, file_hash_sha256}
+use app.io.mod.{dir_create, file_exists, file_hash_sha256}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io_runtime.{getpid}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
@@ -48,6 +50,53 @@ fn reuse_second(root: text) -> ScvCompileSnapshotV1:
     scv_compile_snapshot_acquire_v1(root, "{root}/build/scv", ["src"])
 
 describe "SCV snapshot revision reuse":
+    it "selects the admitted generation and its ancestor manifests after CURRENT advances":
+        val root = reuse_root("admitted-generation")
+        val cache = "{root}/build/scv"
+        val selectors = ["src/changing.spl"]
+        val manifests = ["src/__init__.spl"]
+        val manifest = "# published in a newer generation\n"
+        val seeded = reuse_seed(root)
+        expect(seeded.valid).to_equal(true)
+        val admitted = compile_source_inventory_read_current_v1(cache)
+        expect(admitted.valid).to_equal(true)
+        val generation = admitted.inventory!.generation
+        val first = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation, manifests)
+        expect(first.valid).to_equal(true)
+
+        val advanced = reuse_second(root)
+        expect(advanced.valid).to_equal(true)
+        expect(reuse_publish(root, "src/__init__.spl", manifest, "create")).to_equal(true)
+        val current = compile_source_inventory_read_current_v1(cache)
+        expect(current.valid).to_equal(true)
+        val latest = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, current.digest, current.inventory!.generation, manifests)
+        expect(latest.valid).to_equal(true)
+        expect(latest.revision_id == first.revision_id).to_equal(false)
+        expect(file_hash_sha256("{latest.snapshot_root}/src/changing.spl").unwrap()).to_equal(sha256_text(REUSE_SECOND))
+        expect(file_hash_sha256("{latest.snapshot_root}/src/__init__.spl").unwrap()).to_equal(sha256_text(manifest))
+
+        val pinned_cost = ScvCompileCostV1()
+        val pinned = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, Some(pinned_cost), admitted.digest, generation, manifests)
+        expect(pinned_cost.snapshot_inventory_read_ns >= 0).to_equal(true)
+        expect(pinned_cost.snapshot_selection_ns >= 0).to_equal(true)
+        expect(pinned_cost.snapshot_manifest_plan_ns >= 0).to_equal(true)
+        expect(pinned_cost.snapshot_reopen_ns >= 0).to_equal(true)
+        expect(pinned_cost.materialize_calls).to_equal(0)
+        expect(pinned.valid).to_equal(true)
+        expect(pinned.revision_id).to_equal(first.revision_id)
+        expect(file_hash_sha256("{pinned.snapshot_root}/src/changing.spl").unwrap()).to_equal(sha256_text(REUSE_FIRST))
+        expect(file_exists("{pinned.snapshot_root}/src/__init__.spl")).to_equal(false)
+        val mismatched = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, selectors, None, admitted.digest, generation + 1, manifests)
+        expect(mismatched.valid).to_equal(false)
+        expect(mismatched.reason).to_equal("snapshot-inventory-unavailable")
+        val missing = scv_compile_snapshot_acquire_cost_v2(root, cache, selectors, None, sha256_text("missing generation"))
+        expect(missing.valid).to_equal(false)
+        expect(missing.reason).to_equal("snapshot-inventory-unavailable")
+
     it "copies an unchanged row from the published revision without re-reading its source":
         val root = reuse_root("unchanged")
         val first = reuse_seed(root)

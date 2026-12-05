@@ -32,6 +32,7 @@ on:
       - 'src/runtime/test/runtime_host_file_exports_test_stubs.c'
       - 'scripts/setup/materialize-symlinks-windows.shs'
       - 'test/01_unit/scripts/materialize_symlinks_windows_real_checkout_test.shs'
+      - 'scripts/bootstrap/build-phase3-phase4.shs'
       - 'scripts/bootstrap/build-phase3-phase4.sh'
       - 'scripts/bootstrap/build-phase3-phase4.bat'
       - 'scripts/bootstrap/bootstrap-windows.sh'
@@ -48,10 +49,22 @@ on:
         description: 'Bootstrap parallel build jobs (1-64)'
         type: number
         default: 24
+      producer_only:
+        description: 'Qualify and retain canonical MSVC P3; skip legacy stage2 diagnostics'
+        type: boolean
+        default: false
+      single_unit_diagnostic:
+        description: 'Explicit monitored Phase C one-unit diagnostic; producer_only and jobs=1 required; strict gates unchanged'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -78,6 +91,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate explicit single-unit diagnostic selection
+        shell: pwsh
+        run: >-
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py inputs
+          --enabled "${{ github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic || false }}"
+          --producer-only "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only || false }}"
+          --jobs "${{ github.event_name == 'workflow_dispatch' && inputs.jobs || 24 }}"
+
       - name: Validate bootstrap job count
         shell: bash
         env:
@@ -88,6 +109,17 @@ jobs:
           [ "${#jobs}" -le 2 ] && [ "$jobs" -le 64 ] || { echo 'jobs must be an integer from 1 through 64' >&2; exit 2; }
           echo "SIMPLE_WINDOWS_BOOTSTRAP_JOBS=$jobs" >> "$GITHUB_ENV"
           echo "Windows bootstrap jobs: $jobs"
+
+      - name: Verify native single-unit selector wire protocol
+        if: github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic
+        timeout-minutes: 5
+        shell: pwsh
+        run: python scripts/check/tests/test_prepare_msvc_single_unit_diagnostic.py --native-selector-protocol
+
+      - name: Verify pinned source relative submodule origin ownership
+        timeout-minutes: 5
+        shell: bash
+        run: python -m unittest discover -s scripts/check/tests -p test_bootstrap_pin_origin.py -v
 
       - name: Verify Windows bootstrap path-alive matrix and unified contract
         shell: bash
@@ -237,7 +269,25 @@ jobs:
           target_libdir=$(rustc --target "${{ matrix.rust-target }}" --print target-libdir)
           test -d "$target_libdir"
 
+      - name: Project producer Cargo cache authority
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: bash
+        run: sh scripts/check/windows-msvc-producer-controller.shs cargo
+
+      - name: Restore canonical producer Cargo cache
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-
+
       - name: Cache Cargo
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         uses: actions/cache@v4
         with:
           path: |
@@ -308,13 +358,43 @@ jobs:
         shell: bash
         run: |
           SEED="src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/simple.exe"
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only }}" = true ]; then
+            SEED="$(cygpath -u "$CARGO_TARGET_DIR")/${{ matrix.rust-target }}/bootstrap/simple.exe"
+          fi
           if [ ! -f "$SEED" ]; then
             echo "::error::Seed binary not found at $SEED"
             exit 1
           fi
           echo "Seed binary size: $(wc -c < "$SEED") bytes"
           "$SEED" --version
-          SIMPLE_BIN="$PWD/$SEED" sh scripts/check/fast-verify-bootstrap-scripts.shs
+          SIMPLE_BIN="$(cygpath -am "$SEED")" sh scripts/check/fast-verify-bootstrap-scripts.shs
+
+      - name: Project canonical MSVC source and storage authorities
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: bash
+        run: sh scripts/check/windows-msvc-producer-controller.shs prepare
+
+      - name: Acquire pinned historical MIR refusal evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic && inputs.producer_only
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wire = Join-Path $env:RUNNER_TEMP 'msvc-single-unit-prior-api'
+          New-Item -ItemType Directory -Path $wire -ErrorAction Stop | Out-Null
+          gh api repos/ormastes/simple/actions/runs/46342268925 | Set-Content -LiteralPath (Join-Path $wire 'run.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'historical run metadata acquisition failed' }
+          gh api 'repos/ormastes/simple/actions/runs/46342268925/artifacts?per_page=100' | Set-Content -LiteralPath (Join-Path $wire 'artifacts.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'historical artifact metadata acquisition failed' }
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py metadata --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --run-json (Join-Path $wire 'run.json') --artifacts-json (Join-Path $wire 'artifacts.json')
+          if ($LASTEXITCODE -ne 0) { throw 'historical artifact pin validation failed' }
+          $download = Join-Path $env:GITHUB_WORKSPACE '.msvc-single-unit-diagnostic/download'
+          gh run download 46342268925 --repo ormastes/simple --name msvc-bootstrap-critical-228bc0c873f1315fa2fb853075a39b8ca28fb87c --dir "$download"
+          if ($LASTEXITCODE -ne 0) { throw 'historical critical evidence download failed' }
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py restore --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --github-env "$env:GITHUB_ENV"
+          if ($LASTEXITCODE -ne 0) { throw 'historical member/request verification failed' }
 
       - name: Strict full bootstrap
         id: strict_full_bootstrap
@@ -325,6 +405,14 @@ jobs:
           SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
           SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only }}" = true ]; then
+            if [ "${{ inputs.single_unit_diagnostic }}" = true ]; then
+              MSVC_SINGLE_UNIT_DIAGNOSTIC=1 sh scripts/check/windows-msvc-producer-controller.shs build
+            else
+              sh scripts/check/windows-msvc-producer-controller.shs build
+            fi
+            exit 0
+          fi
           bash scripts/bootstrap/bootstrap-windows.sh \
             --${{ matrix.toolchain }} \
             --backend=cranelift \
@@ -347,8 +435,36 @@ jobs:
             --bootstrap-receipt="$bootstrap_receipt" \
             --resume-stage3-from-admitted=build/bootstrap
 
+      - name: Verify ordinary diagnostic evidence upload boundary
+        id: single-unit-evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py evidence
+          --workspace "$env:GITHUB_WORKSPACE" --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Preserve explicit diagnostic request and historical pins
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic && steps.single-unit-evidence.outputs.safe == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msvc-single-unit-request-${{ github.sha }}
+          path: |
+            .msvc-single-unit-diagnostic/metadata.sdn
+            .msvc-single-unit-diagnostic/request.sdn
+            .msvc-single-unit-diagnostic/normal-mir-refusals.log
+            .msvc-single-unit-diagnostic/download/retention.sdn
+            .msvc-single-unit-diagnostic/download/matrix/verification/logs/compiler_cli_build.log
+            .msvc-single-unit-diagnostic/download/matrix/verification/logs/test_runner_build.log
+            .msvc-single-unit-diagnostic/run-api.json
+            .msvc-single-unit-diagnostic/artifacts-api.json
+            .msvc-single-unit-diagnostic/evidence-check.sdn
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Upload strict bootstrap failure logs
-        if: failure() && steps.strict_full_bootstrap.outcome == 'failure'
+        if: failure() && steps.strict_full_bootstrap.outcome == 'failure' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
         with:
           name: windows-bootstrap-failure-${{ matrix.toolchain }}-${{ github.sha }}
@@ -356,8 +472,93 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Qualify and package canonical MSVC P3
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
+        shell: pwsh
+        env:
+          SIMPLE_WINDOWS_ABI: msvc
+          SIMPLE_LINKER_FLAVOR: msvc
+          SIMPLE_NO_STUB_FALLBACK: "1"
+        run: >-
+          python scripts/check/package-windows-msvc-producer.py
+          --source-root "${{ env.MSVC_PINNED_ROOT }}"
+          --storage-receipt "${{ env.MSVC_STORAGE_RECEIPT }}"
+          --expected-build-root "${{ env.MSVC_CANONICAL_BUILD_ROOT }}"
+
+      - name: Upload qualified MSVC P3 producer
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
+        uses: actions/upload-artifact@v4
+        with:
+          name: approved-producer-windows-x86_64-msvc-p3-${{ github.sha }}
+          path: build/msvc-producer/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Capture critical canonical MSVC failure evidence first
+        id: critical-retention
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/retain-windows-msvc-bootstrap.py collect
+          --workspace "${{ github.workspace }}" --source "${{ github.sha }}"
+          --descriptor build/msvc-producer-controller/retention-roots.sdn --mode critical
+          --fallback-descriptor build/msvc-producer-controller/cargo-retention-roots.sdn
+          --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Upload critical canonical MSVC evidence independently
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && steps.critical-retention.outputs.safe == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msvc-bootstrap-critical-${{ github.sha }}
+          path: .msvc-retention/critical/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Package declared canonical MSVC bytes
+        id: payload-retention
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/retain-windows-msvc-bootstrap.py collect
+          --workspace "${{ github.workspace }}" --source "${{ github.sha }}"
+          --descriptor build/msvc-producer-controller/retention-roots.sdn --mode payload
+          --fallback-descriptor build/msvc-producer-controller/cargo-retention-roots.sdn
+          --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Upload regular-byte canonical MSVC package
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && steps.payload-retention.outputs.safe == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msvc-bootstrap-retained-${{ github.sha }}
+          path: .msvc-retention/payload/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save canonical producer Cargo work after failure
+        id: producer-cargo-save
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Record actual Cargo save action outcome
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: bash
+        run: |
+          printf 'Canonical Cargo cache save action outcome: %s\n' '${{ steps.producer-cargo-save.outcome }}' >> "$GITHUB_STEP_SUMMARY"
+
       # Stage 2: compile Simple compiler from source using the seed
       - name: Stage 2 compile
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: bash
         env:
           SIMPLE_LINKER_FLAVOR: ${{ matrix.linker-flavor }}
@@ -377,12 +578,14 @@ jobs:
       # MinGW is used only as the target linker for this post-bootstrap
       # PE/COFF relocation test; the seed C compiler remains verified clang-cl.
       - name: Install MinGW relocation linker
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc
 
       - name: Verify Windows bootstrap global relocations
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: msys2 {0}
         env:
           SIMPLE_BINARY: build/bootstrap/simple_stage2.exe
@@ -390,6 +593,7 @@ jobs:
 
       # Stage 2 LLVM: compile Simple compiler using stage1 + LLVM lib backend
       - name: Stage 2 with LLVM lib backend
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: bash
         env:
           SIMPLE_BOOTSTRAP: "1"
@@ -415,8 +619,8 @@ jobs:
           fi
 
       - name: Upload LLVM stage2 binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: llvm-stage2-${{ matrix.toolchain }}-${{ github.sha }}
           path: build/bootstrap/simple_llvm_stage2.exe
@@ -424,8 +628,8 @@ jobs:
           retention-days: 7
 
       - name: Upload seed binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: seed-${{ matrix.toolchain }}-${{ github.sha }}
           path: src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/simple.exe
@@ -433,8 +637,8 @@ jobs:
           retention-days: 7
 
       - name: Upload stage2 binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: stage2-${{ matrix.toolchain }}-${{ github.sha }}
           path: build/bootstrap/simple_stage2.exe

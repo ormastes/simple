@@ -1,5 +1,5 @@
 # 4edef8fab8 stale-snapshot clobber: 458 files still unrepaired, 32,530 lines missing
-## Open 2026-09-16 — needs owner triage
+## Resolved-duplicate 2026-11-30 (was: Open 2026-09-16 — needs owner triage)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -7,7 +7,7 @@ evidence found in the body. This is bookkeeping, not verification.
 **Date:** 2026-08-27
 **Offending commit:** `4edef8fab8` "feat: snapshot current development state"
 (2026-08-26 01:21) — **11,225 files, +1,275,284 / −860,823**
-**Status:** OPEN — greatly reduced; 2026-08-27 counts stale. Re-measured 2026-11-11 (lane ne4): 96 files / 20,852 lines still below pre-snapshot baseline (was 458 / 32,530); sampled residue is mostly intentional post-snapshot refactor, see addendum
+**Status:** RESOLVED-DUPLICATE of `stale_snapshot_clobber_4edef8fab8e_2026-08-26` (2026-11-30). Historical: greatly reduced; 2026-08-27 counts stale. Re-measured 2026-11-11 (lane ne4): 96 files / 20,852 lines still below pre-snapshot baseline (was 458 / 32,530); sampled residue is mostly intentional post-snapshot refactor, see addendum
 **Severity:** critical — it is an ANCESTOR of `origin/main`, so the deletions are live
 
 ## What it is
@@ -238,3 +238,19 @@ Full machine-readable report: `build/review/hunk-audit-20261111.sdn`
 were all from the same office-fix campaign as the known
 68596e901bd1 instance — the transplant dropped that campaign nearly
 wholesale, not as a one-off.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Re-measured regeneration count (`4edef8fab8~1` vs `HEAD` across `src/**`):** **90 files / 20,864 lines** below baseline (down from 96 files / 20,852 lines on 2026-11-11, and 458 files / 32,530 lines on 2026-08-27).
+- **Breakdown:** 29 of the 90 are absent at their original paths (post-snapshot refactors/moves such as `40.mono/` absorbed into `50.mir/` and `70.backend/` plugins moved to `src/plugins/`), and 61 are surviving files with fewer lines than `4edef8fab8~1` without a completed per-file refactor-vs-loss disambiguation.
+- **Status:** `open` (partially repaired; final per-file audit over the 61 partial-shrink files remains open).
+
+## Update 2026-11-30 — resolved-duplicate
+
+- **Lane:** p3-w1. **Status:** `resolved-duplicate` of
+  `stale_snapshot_clobber_4edef8fab8e_2026-08-26` — both records describe the same
+  commit `4edef8fab8e` (single parent `993760b729f`); that record is canonical.
+- This record's unique open residue — the **61 surviving `src/` files** still below
+  their `4edef8fab8e~1` line count without a per-file refactor-vs-loss audit — is
+  carried into the canonical record as an open item.

@@ -13,7 +13,7 @@
 #   canonicalizer does not get to erase either of those on the candidate's
 #   behalf (see boundary_spirv_canonicalize.spl); if the candidate is to agree
 #   with glslang it has to actually emit them.
-# Counterpart: /usr/bin/glslangValidator, a `process_bridge` provider,
+# Counterpart: glslangValidator, a `process_bridge` provider,
 #   independence group `khronos-glslang` (NOT `mesa` — glslang is Khronos's
 #   own reference compiler, not a Mesa component). It compiles the
 #   semantically equivalent GLSL compute shader source.
@@ -33,6 +33,9 @@
 
 use plugins.backend_vulkan.vulkan.spirv_builder.{SpirvBuilder}
 use std.nogc_sync_mut.io_runtime.{file_exists, mkdir_p, read_file, write_file}
+use std.io_runtime.{platform_name}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical_for, host_path_is_absolute_for}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.spec.evidence.counterpart.package_registry.{artifact_sha256_of_file}
 use std.nogc_sync_mut.spec.evidence.counterpart.provider_registry.{
@@ -51,6 +54,16 @@ pub val SPIRV_AS_PATH: text = "/usr/bin/spirv-as"
 pub val SPIRV_DIS_PATH: text = "/usr/bin/spirv-dis"
 pub val SPIRV_VAL_PATH: text = "/usr/bin/spirv-val"
 pub val GLSLANG_PATH: text = "/usr/bin/glslangValidator"
+
+fn spirv_tool_path(posix_path: text, tool: text) -> text:
+    val platform = platform_name()
+    if platform != "windows": return posix_path
+    val sdk = env_get("VULKAN_SDK")
+    if not host_path_is_absolute_for(sdk, platform): return ""
+    host_path_canonical_for(sdk, platform) + "/Bin/" + tool + ".exe"
+
+pub fn spirv_glslang_tool_path() -> text:
+    spirv_tool_path(GLSLANG_PATH, "glslangValidator")
 
 fn spirv_run(cmd: text, args: [text]) -> (text, text, i64):
     process_run_bounded(cmd, args, 30000, 4194304)
@@ -107,23 +120,26 @@ pub fn spirv_candidate_module_text(bad_workgroup_z: bool, drop_label: bool, drop
 # Returns (ok, canonical_disassembly_or_empty, detail). `ok == false` means
 # the source is unavailable/crashed/invalid — never a silent pass.
 pub fn spirv_candidate_disassembly(bad_workgroup_z: bool, drop_label: bool, drop_extinst: bool) -> (bool, text, text):
-    if not file_exists(SPIRV_AS_PATH) or not file_exists(SPIRV_DIS_PATH) or not file_exists(SPIRV_VAL_PATH):
-        return (false, "", "spirv-as/spirv-dis/spirv-val not installed at pinned paths: unavailable, not a pass")
+    val assembler = spirv_tool_path(SPIRV_AS_PATH, "spirv-as")
+    val disassembler = spirv_tool_path(SPIRV_DIS_PATH, "spirv-dis")
+    val validator = spirv_tool_path(SPIRV_VAL_PATH, "spirv-val")
+    if not file_exists(assembler) or not file_exists(disassembler) or not file_exists(validator):
+        return (false, "", "spirv-as/spirv-dis/spirv-val unavailable in VULKAN_SDK on Windows or /usr/bin on other hosts")
     mkdir_p(SPIRV_BOUNDARY_TMP_DIR)
     val asm_path = SPIRV_BOUNDARY_TMP_DIR + "/candidate.spvasm"
     val bin_path = SPIRV_BOUNDARY_TMP_DIR + "/candidate.spv"
     write_file(asm_path, spirv_candidate_module_text(bad_workgroup_z, drop_label, drop_extinst))
 
     val (_as_out, as_err, as_code) = spirv_run(
-        SPIRV_AS_PATH, ["--target-env", "vulkan1.0", "-o", bin_path, asm_path])
+        assembler, ["--target-env", "vulkan1.0", "-o", bin_path, asm_path])
     if as_code != 0:
         return (false, "", "spirv-as exited " + as_code.to_text() + ": " + as_err)
 
-    val (val_out, val_err, val_code) = spirv_run(SPIRV_VAL_PATH, [bin_path])
+    val (val_out, val_err, val_code) = spirv_run(validator, [bin_path])
     if val_code != 0:
         return (false, "", "spirv-val rejected the candidate module: " + val_out + val_err)
 
-    val (dis_out, dis_err, dis_code) = spirv_run(SPIRV_DIS_PATH, ["--no-header", bin_path])
+    val (dis_out, dis_err, dis_code) = spirv_run(disassembler, ["--no-header", bin_path])
     if dis_code != 0:
         return (false, "", "spirv-dis exited " + dis_code.to_text() + ": " + dis_err)
     (true, dis_out, "")
@@ -134,25 +150,28 @@ pub fn spirv_counterpart_glsl_source() -> text:
     "#version 450\nlayout(local_size_x=1, local_size_y=1, local_size_z=1) in;\nvoid main() {}\n"
 
 pub fn spirv_counterpart_disassembly() -> (bool, text, text):
-    if not file_exists(GLSLANG_PATH):
-        return (false, "", "glslangValidator not installed at " + GLSLANG_PATH + ": unavailable, not a pass")
-    if not file_exists(SPIRV_DIS_PATH) or not file_exists(SPIRV_VAL_PATH):
-        return (false, "", "spirv-dis/spirv-val not installed at pinned paths: unavailable, not a pass")
+    val glslang = spirv_glslang_tool_path()
+    val disassembler = spirv_tool_path(SPIRV_DIS_PATH, "spirv-dis")
+    val validator = spirv_tool_path(SPIRV_VAL_PATH, "spirv-val")
+    if not file_exists(glslang):
+        return (false, "", "glslangValidator unavailable in VULKAN_SDK on Windows or /usr/bin on other hosts")
+    if not file_exists(disassembler) or not file_exists(validator):
+        return (false, "", "spirv-dis/spirv-val unavailable in VULKAN_SDK on Windows or /usr/bin on other hosts")
     mkdir_p(SPIRV_BOUNDARY_TMP_DIR)
     val src_path = SPIRV_BOUNDARY_TMP_DIR + "/shader.comp"
     val bin_path = SPIRV_BOUNDARY_TMP_DIR + "/glslang.spv"
     write_file(src_path, spirv_counterpart_glsl_source())
 
     val (gl_out, gl_err, gl_code) = spirv_run(
-        GLSLANG_PATH, ["-V", "--target-env", "vulkan1.0", "-S", "comp", "-o", bin_path, src_path])
+        glslang, ["-V", "--target-env", "vulkan1.0", "-S", "comp", "-o", bin_path, src_path])
     if gl_code != 0:
         return (false, "", "glslangValidator exited " + gl_code.to_text() + ": " + gl_out + gl_err)
 
-    val (val_out, val_err, val_code) = spirv_run(SPIRV_VAL_PATH, [bin_path])
+    val (val_out, val_err, val_code) = spirv_run(validator, [bin_path])
     if val_code != 0:
         return (false, "", "spirv-val rejected the counterpart module: " + val_out + val_err)
 
-    val (dis_out, dis_err, dis_code) = spirv_run(SPIRV_DIS_PATH, ["--no-header", bin_path])
+    val (dis_out, dis_err, dis_code) = spirv_run(disassembler, ["--no-header", bin_path])
     if dis_code != 0:
         return (false, "", "spirv-dis exited " + dis_code.to_text() + ": " + dis_err)
     (true, dis_out, "")
@@ -241,7 +260,7 @@ pub fn spirv_glslang_component() -> ComponentManifest:
 # will invoke, never a fabricated or copy-pasted value — a swapped binary
 # changes this hash.
 pub fn spirv_glslang_artifact_hash() -> text:
-    artifact_sha256_of_file(GLSLANG_PATH)
+    artifact_sha256_of_file(spirv_glslang_tool_path())
 
 pub fn spirv_glslang_manifest() -> ProviderManifest:
     provider_manifest(
@@ -257,4 +276,4 @@ pub fn spirv_glslang_manifest() -> ProviderManifest:
 
 pub fn spirv_glslang_registry() -> ProviderRegistry:
     provider_registry_register(
-        provider_registry(), spirv_glslang_manifest(), GLSLANG_PATH, "")
+        provider_registry(), spirv_glslang_manifest(), spirv_glslang_tool_path(), "")

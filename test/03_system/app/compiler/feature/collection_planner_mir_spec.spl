@@ -1,24 +1,55 @@
 """
-Collection query reuse legality at the production MIR block-pass boundary.
-Hand-built MIR exercises real transformations, not compiled program execution.
-Runtime ownership admission is a fixture proof, not evidence of driver wiring.
+## Purpose and audience
+Reuse legality of collection queries at the production MIR block-pass boundary
+(requirement REQ-008, fusion and lowering), written for the MIR optimizer and
+collection-planner maintainers. Five scenarios, CP-MIR-01 to CP-MIR-05, call the
+production block canonicalizer `canonicalize_collection_pure_queries_block` on
+hand-built MIR: runtime-looking calls without an ownership proof stay, a generic
+method name such as `get` cannot be admitted, an explicitly admitted stable read
+is reused as one call plus a copy, and a reassigned index or an overwritten
+cached result keeps both calls.
+## Operator workflow
+Run: bin/simple test test/03_system/app/compiler/feature/collection_planner_mir_spec.spl
+Each scenario prepares MIR query fixtures, then applies the production MIR
+query pass and reads the surviving call count and the reuse counter.
+## Compatibility and limitations
+The MIR is hand built, so these scenarios exercise real transformations but not
+compiled program execution, compiler-driver wiring, backend parity or optimizer
+performance. Admission in the positive scenario is an explicit test-owned proof
+assumption; it does not prove runtime ownership for production string-shaped MIR
+callees.
+## Verification guidance and troubleshooting
+A call count of one in a retained-read scenario means the pass reused a read it
+had no proof for, or kept a cached result after its inputs or result local were
+overwritten. A call count of two in the admitted scenario means admission or
+reuse regressed. A nonzero reuse counter in any retained-read scenario means the
+pass counted a reuse it did not perform.
 """
 # @req REQ-008
 # @cover src/compiler/60.mir_opt/mir_opt/collection_opt_core.spl
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/sys_test/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner.md
+# @manual_section: mir-query-legality
 use std.spec.*
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.MirBlock
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir_opt.collection_opt.create_collection_opt_pass
 
 fn planner_mir_copy(id: i64) -> MirOperand:
     MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
 
-fn planner_mir_read(name: text, dest: i64) -> MirInst:
-    val callee = MirOperand(kind: MirOperandKind.Const(
+fn planner_mir_read_with_origin(name: text, dest: i64, origin: MirCallOrigin) -> MirInst:
+    val callee = MirOperand(call_origin: origin, kind: MirOperandKind.Const(
         MirConstValue.Str(name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
     ))
     MirInst(kind: MirInstKind.Call(LocalId(id: dest), callee, [planner_mir_copy(1), planner_mir_copy(2)]), span: nil)
+
+fn planner_mir_read(name: text, dest: i64) -> MirInst:
+    planner_mir_read_with_origin(name, dest, MirCallOrigin.Runtime)
 
 fn planner_mir_block(instructions: [MirInst]) -> MirBlock:
     MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: instructions, terminator: MirTerminator.Ret(nil))
@@ -35,42 +66,46 @@ fn planner_mir_call_count(block: MirBlock) -> i64:
 
 describe "collection planner MIR query legality":
     it "CP-MIR-01 retains runtime-looking calls without ownership proof":
+        # @req REQ-008
         step("prepare MIR query fixtures")
         var optimizer = create_collection_opt_pass()
         val block = planner_mir_block([planner_mir_read("rt_array_get", 10), planner_mir_read("rt_array_get", 11)])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
-        expect(planner_mir_call_count(result)).to_equal(2)
-        expect(optimizer.pure_queries_reused).to_equal(0)
+        expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+        expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
 
     it "CP-MIR-02 refuses generic method names even when submitted for admission":
+        # @req REQ-008
         step("prepare MIR query fixtures")
         var optimizer = create_collection_opt_pass()
         optimizer.admit_collection_runtime_reads(["get"])
         val block = planner_mir_block([planner_mir_read("get", 10), planner_mir_read("get", 11)])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
-        expect(planner_mir_call_count(result)).to_equal(2)
-        expect(optimizer.pure_queries_reused).to_equal(0)
+        expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+        expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
 
     it "CP-MIR-03 reuses an admitted read with stable inputs and result":
+        # @req REQ-008
         step("prepare MIR query fixtures")
         var optimizer = create_collection_opt_pass()
         optimizer.admit_collection_runtime_reads(["rt_array_get"])
         val block = planner_mir_block([planner_mir_read("rt_array_get", 10), planner_mir_read("rt_array_get", 11)])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
-        expect(planner_mir_call_count(result)).to_equal(1)
-        expect(result.instructions.len()).to_equal(2)
-        expect(optimizer.pure_queries_reused).to_equal(1)
+        expect(planner_mir_call_count(result)).to_equal(1)  # oracle: the duplicate read was replaced by a copy, so one call remains
+        expect(result.instructions.len()).to_equal(2)  # oracle: one call plus one copy replace the two original calls
+        expect(optimizer.pure_queries_reused).to_equal(1)  # oracle: exactly one duplicate read was reused
         match result.instructions[1].kind:
             case Copy(dest, source):
-                expect(dest.id).to_equal(11)
-                expect(source.id).to_equal(10)
+                expect(dest.id).to_equal(11)  # oracle: the duplicate read wrote local 11
+                expect(source.id).to_equal(10)  # oracle: the first read cached its result in local 10
             case _:
                 fail("duplicate admitted read must copy its valid cached result")
 
     it "CP-MIR-04 retains the read after its index changes":
+        # @req REQ-008
         step("prepare MIR query fixtures")
         var optimizer = create_collection_opt_pass()
         optimizer.admit_collection_runtime_reads(["rt_array_get"])
@@ -78,10 +113,11 @@ describe "collection planner MIR query legality":
         val block = planner_mir_block([planner_mir_read("rt_array_get", 10), overwrite, planner_mir_read("rt_array_get", 11)])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
-        expect(planner_mir_call_count(result)).to_equal(2)
-        expect(optimizer.pure_queries_reused).to_equal(0)
+        expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+        expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
 
     it "CP-MIR-05 retains the read after its cached result is overwritten":
+        # @req REQ-008
         step("prepare MIR query fixtures")
         var optimizer = create_collection_opt_pass()
         optimizer.admit_collection_runtime_reads(["rt_array_get"])
@@ -89,5 +125,19 @@ describe "collection planner MIR query legality":
         val block = planner_mir_block([planner_mir_read("rt_array_get", 10), overwrite, planner_mir_read("rt_array_get", 11)])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
-        expect(planner_mir_call_count(result)).to_equal(2)
-        expect(optimizer.pure_queries_reused).to_equal(0)
+        expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+        expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
+
+    it "CP-MIR-06 refuses non-runtime call origin even when runtime read is admitted":
+        # @req REQ-008
+        step("prepare MIR query fixtures with unknown call origin")
+        var optimizer = create_collection_opt_pass()
+        optimizer.admit_collection_runtime_reads(["rt_array_get"])
+        val block = planner_mir_block([
+            planner_mir_read_with_origin("rt_array_get", 10, MirCallOrigin.Unknown),
+            planner_mir_read_with_origin("rt_array_get", 11, MirCallOrigin.Unknown)
+        ])
+        step("apply the production MIR query pass")
+        val result = optimizer.canonicalize_collection_pure_queries_block(block)
+        expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+        expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused

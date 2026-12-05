@@ -1,0 +1,45 @@
+"""Actual JSON string owners: lexical IDs and exactly-once value decoding."""
+use std.spec.{describe, it, expect, step}
+use app.t32_lsp_mcp.json_helpers.{lsp_jo1, lsp_jo2, lsp_jp, lsp_extract_id,
+    lsp_extract_field_raw, lsp_extract_field, lsp_result_error}
+
+describe "T32 JSON raw string ownership":
+    it "preserves escaped quotes and backslashes in path-hostile request IDs":
+        step("Extract and echo an absolute lexical JSON oracle without re-quoting")
+        val lexical_id = "\"portable/a:?\\\"\\\\end\""
+        val request = lsp_jo2(lsp_jp("id", lexical_id), lsp_jp("other", "7"))
+        val extracted = lsp_extract_id(request)
+        expect(extracted).to_equal(lexical_id)
+        val response = lsp_result_error(extracted, -32002, "missing native backend")
+        expect(lsp_extract_id(response)).to_equal(lexical_id)
+
+    it "echoes Unicode and control escapes verbatim without decoding an ID":
+        val lexical_id = "\"\\u03bb\\u000a\\\\n\""
+        val request = lsp_jo1(lsp_jp("id", lexical_id))
+        expect(lsp_extract_id(request)).to_equal(lexical_id)
+        expect(lsp_extract_id(lsp_result_error(lsp_extract_id(request), -32002, "absent"))).to_equal(lexical_id)
+
+    it "keeps numeric null and quoted-null IDs distinct":
+        for literal in ["0", "3", "7", "null", "\"null\""]:
+            expect(lsp_extract_id(lsp_jo1(lsp_jp("id", literal)))).to_equal(literal)
+
+    it "rejects an unterminated string whose final quote is escaped":
+        val malformed = lsp_jo1(lsp_jp("id", "\"unfinished\\\""))
+        expect(lsp_extract_id(malformed)).to_equal("null")
+
+describe "T32 JSON value fields decode one wire layer":
+    it "recovers quoted multiline CMM source and literal Unicode exactly":
+        val lexical = "\"PRINT \\\"λ\\\"\\nPRINT C:\\\\work\\\\new.cmm\\r\\n\\tENDDO\""
+        val expected = "PRINT \"λ\"\nPRINT C:\\work\\new.cmm\r\n\tENDDO"
+        val request = lsp_jo1(lsp_jp("source", lexical))
+        expect(lsp_extract_field_raw(request, "source")).to_equal(lexical)
+        expect(lsp_extract_field(request, "source")).to_equal(expected)
+
+    it "does not turn a literal backslash-n or backslash-t into a control character":
+        val lexical = "\"literal\\\\n and literal\\\\t\""
+        val request = lsp_jo1(lsp_jp("source", lexical))
+        expect(lsp_extract_field(request, "source")).to_equal("literal\\n and literal\\t")
+
+    it "decodes actual newline carriage-return and tab escapes once":
+        val lexical = "\"line1\\nline2\\r\\n\\tend\""
+        expect(lsp_extract_field(lsp_jo1(lsp_jp("source", lexical)), "source")).to_equal("line1\nline2\r\n\tend")

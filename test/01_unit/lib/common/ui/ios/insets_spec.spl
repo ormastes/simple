@@ -1,0 +1,188 @@
+# @cover src/lib/common/ui/ios/insets.spl 90%
+# @tag: unit, ui, ios, insets, dpi
+# Pure unit tests for iOS safe-area insets, @1x/@2x/@3x points/pixels, Dynamic Type, keyboard avoidance, and form factor.
+
+use std.spec.{describe, it, expect, step}
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosSafeAreaInsets,
+    ios_display_metrics_default,
+    ios_safe_area_insets_zero
+}
+use common.ui.ios.insets.{
+    IOS_BASE_BODY_FONT_PT,
+    IOS_DYNAMIC_ISLAND_TOP_PT,
+    IOS_HOME_INDICATOR_LANDSCAPE_BOTTOM_PT,
+    IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT,
+    IOS_MIN_TOUCH_PT,
+    IOS_NOTCH_TOP_PT,
+    IosDeviceCutoutKind,
+    IosDynamicTypeSize,
+    IosSafeViewport,
+    compute_safe_viewport,
+    ios_adjust_height_for_keyboard,
+    ios_clamp_scale_factor,
+    ios_dynamic_type_is_accessibility,
+    ios_dynamic_type_scale_permille,
+    ios_form_factor,
+    ios_insets_with_keyboard,
+    ios_keyboard_avoidance_offset,
+    ios_metrics_height_px,
+    ios_metrics_width_px,
+    ios_pixels_to_points,
+    ios_points_to_pixels,
+    ios_safe_area_insets_for_device,
+    ios_scale_font_pt,
+    ios_scale_to_permille
+}
+use common.ui.form_factor.{DeviceClass}
+use common.ui.profile.{Orientation, SizeClass}
+
+describe "iOS points <-> physical pixels (@1x/@2x/@3x)":
+    it "clamps scale factors and converts points and pixels accurately":
+        step("Verify @1x, @2x, @3x conversions and clamping")
+        expect(ios_clamp_scale_factor(0)).to_equal(1)
+        expect(ios_clamp_scale_factor(1)).to_equal(1)
+        expect(ios_clamp_scale_factor(2)).to_equal(2)
+        expect(ios_clamp_scale_factor(3)).to_equal(3)
+        expect(ios_clamp_scale_factor(5)).to_equal(3)
+
+        expect(ios_scale_to_permille(1)).to_equal(1000)
+        expect(ios_scale_to_permille(2)).to_equal(2000)
+        expect(ios_scale_to_permille(3)).to_equal(3000)
+
+        expect(ios_points_to_pixels(390, 3)).to_equal(1170)
+        expect(ios_points_to_pixels(844, 3)).to_equal(2532)
+        expect(ios_points_to_pixels(768, 2)).to_equal(1536)
+        expect(ios_pixels_to_points(1170, 3)).to_equal(390)
+        expect(ios_pixels_to_points(1536, 2)).to_equal(768)
+
+        val def = ios_display_metrics_default()
+        expect(ios_metrics_width_px(def)).to_equal(1170)
+        expect(ios_metrics_height_px(def)).to_equal(2532)
+
+describe "iOS Dynamic Island, notch, home-indicator insets and keyboard avoidance":
+    it "builds Dynamic Island, Notch, and HomeIndicatorOnly safe-area insets":
+        step("Verify portrait and landscape safe-area presets")
+        val di_port = ios_safe_area_insets_for_device(IosDeviceCutoutKind.DynamicIsland, false, 0)
+        expect(di_port.top).to_equal(IOS_DYNAMIC_ISLAND_TOP_PT)
+        expect(di_port.bottom).to_equal(IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT)
+        expect(di_port.left).to_equal(0)
+        expect(di_port.right).to_equal(0)
+
+        val di_land = ios_safe_area_insets_for_device(IosDeviceCutoutKind.DynamicIsland, true, 0)
+        expect(di_land.top).to_equal(0)
+        expect(di_land.bottom).to_equal(IOS_HOME_INDICATOR_LANDSCAPE_BOTTOM_PT)
+        expect(di_land.left).to_equal(IOS_DYNAMIC_ISLAND_TOP_PT)
+        expect(di_land.right).to_equal(IOS_DYNAMIC_ISLAND_TOP_PT)
+
+        val notch_port = ios_safe_area_insets_for_device(IosDeviceCutoutKind.Notch, false, 0)
+        expect(notch_port.top).to_equal(IOS_NOTCH_TOP_PT)
+        expect(notch_port.bottom).to_equal(IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT)
+
+        val ipad = ios_safe_area_insets_for_device(IosDeviceCutoutKind.HomeIndicatorOnly, false, 0)
+        expect(ipad.top).to_equal(24)
+        expect(ipad.bottom).to_equal(20)
+
+    it "computes safe viewport in points and pixels with keyboard avoidance":
+        step("Verify Dynamic Island portrait viewport with and without software keyboard")
+        val metrics = IosDisplayMetrics(width_pt: 393, height_pt: 852, scale_factor: 3, refresh_hz: 120)
+        val no_kb = ios_safe_area_insets_for_device(IosDeviceCutoutKind.DynamicIsland, false, 0)
+        val vp_no_kb = compute_safe_viewport(metrics, no_kb)
+        expect(vp_no_kb.x_pt).to_equal(0)
+        expect(vp_no_kb.y_pt).to_equal(59)
+        expect(vp_no_kb.width_pt).to_equal(393)
+        expect(vp_no_kb.height_pt).to_equal(759)
+        expect(vp_no_kb.x_px).to_equal(0)
+        expect(vp_no_kb.y_px).to_equal(177)
+        expect(vp_no_kb.width_px).to_equal(1179)
+        expect(vp_no_kb.height_px).to_equal(2277)
+        expect(vp_no_kb.scale_factor).to_equal(3)
+        expect(vp_no_kb.scale_permille).to_equal(3000)
+        expect(vp_no_kb.min_touch_pt).to_equal(IOS_MIN_TOUCH_PT)
+        expect(vp_no_kb.keyboard_active).to_equal(false)
+        expect(vp_no_kb.keyboard_avoidance_pt).to_equal(0)
+
+        val with_kb = ios_insets_with_keyboard(no_kb, 336)
+        expect(ios_keyboard_avoidance_offset(with_kb)).to_equal(302)
+        expect(ios_adjust_height_for_keyboard(759, 34, 336)).to_equal(457)
+
+        val vp_kb = compute_safe_viewport(metrics, with_kb)
+        expect(vp_kb.keyboard_active).to_equal(true)
+        expect(vp_kb.keyboard_avoidance_pt).to_equal(302)
+        expect(vp_kb.height_pt).to_equal(457)
+        expect(vp_kb.height_px).to_equal(1371)
+
+    it "clamps safe viewport dimensions to 0 when insets exceed display bounds":
+        step("Verify zero clamping and keyboard inactive when keyboard_bottom <= bottom")
+        val small = IosDisplayMetrics(width_pt: 320, height_pt: 480, scale_factor: 2, refresh_hz: 60)
+        val huge_insets = IosSafeAreaInsets(top: 300, bottom: 250, left: 200, right: 200, keyboard_bottom: 200)
+        val vp = compute_safe_viewport(small, huge_insets)
+        expect(vp.width_pt).to_equal(0)
+        expect(vp.height_pt).to_equal(0)
+        expect(vp.width_px).to_equal(0)
+        expect(vp.height_px).to_equal(0)
+        expect(vp.keyboard_active).to_equal(false)
+
+        val zero_vp = compute_safe_viewport(small, ios_safe_area_insets_zero())
+        expect(zero_vp.width_pt).to_equal(320)
+        expect(zero_vp.height_pt).to_equal(480)
+        expect(zero_vp.width_px).to_equal(640)
+        expect(zero_vp.height_px).to_equal(960)
+
+describe "iOS Dynamic Type font scaling":
+    it "scales base font points across standard and accessibility Dynamic Type categories":
+        step("Verify Dynamic Type permille scale, font pt rounding, and accessibility flag")
+        expect(IOS_BASE_BODY_FONT_PT).to_equal(17)
+        expect(ios_dynamic_type_scale_permille(IosDynamicTypeSize.Large)).to_equal(1000)
+        expect(ios_scale_font_pt(17, IosDynamicTypeSize.Large)).to_equal(17)
+        expect(ios_scale_font_pt(17, IosDynamicTypeSize.ExtraSmall)).to_equal(14)
+        expect(ios_scale_font_pt(17, IosDynamicTypeSize.ExtraExtraExtraLarge)).to_equal(23)
+        expect(ios_scale_font_pt(17, IosDynamicTypeSize.AccessibilityExtraExtraExtraLarge)).to_equal(53)
+        expect(ios_scale_font_pt(0, IosDynamicTypeSize.Large)).to_equal(0)
+
+        expect(ios_dynamic_type_is_accessibility(IosDynamicTypeSize.Large)).to_equal(false)
+        expect(ios_dynamic_type_is_accessibility(IosDynamicTypeSize.ExtraExtraExtraLarge)).to_equal(false)
+        expect(ios_dynamic_type_is_accessibility(IosDynamicTypeSize.AccessibilityMedium)).to_equal(true)
+        expect(ios_dynamic_type_is_accessibility(IosDynamicTypeSize.AccessibilityExtraExtraExtraLarge)).to_equal(true)
+
+describe "ios_form_factor using profile.spl breakpoints (600/840 width, 480/900 height)":
+    it "classifies portrait and landscape iPhones using 600/840 width and 480/900 height":
+        step("Verify iPhone portrait (390x844) and landscape (844x390)")
+        val iphone_port = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 60)
+        val ff_port = ios_form_factor(iphone_port)
+        expect(ff_port.device).to_equal(DeviceClass.Phone)
+        expect(ff_port.platform).to_equal("ios")
+        expect(ff_port.touch).to_equal(true)
+        expect(ff_port.scale_permille).to_equal(3000)
+        expect(ff_port.layout.horizontal).to_equal(SizeClass.Compact)
+        expect(ff_port.layout.vertical).to_equal(SizeClass.Regular)
+        expect(ff_port.layout.orientation).to_equal(Orientation.Portrait)
+
+        val iphone_land = IosDisplayMetrics(width_pt: 844, height_pt: 390, scale_factor: 3, refresh_hz: 60)
+        val ff_land = ios_form_factor(iphone_land)
+        expect(ff_land.device).to_equal(DeviceClass.Phone)
+        expect(ff_land.layout.horizontal).to_equal(SizeClass.Expanded)
+        expect(ff_land.layout.vertical).to_equal(SizeClass.Compact)
+        expect(ff_land.layout.orientation).to_equal(Orientation.Landscape)
+
+    it "classifies iPad boundary and desktop-sized tablets across 600/840 and 480/900 breakpoints":
+        step("Verify 599x900 Phone vs 600x900 Tablet and 1024x768 iPad landscape")
+        val below_600 = IosDisplayMetrics(width_pt: 599, height_pt: 900, scale_factor: 2, refresh_hz: 60)
+        val ff_below = ios_form_factor(below_600)
+        expect(ff_below.device).to_equal(DeviceClass.Phone)
+        expect(ff_below.layout.horizontal).to_equal(SizeClass.Compact)
+        expect(ff_below.layout.vertical).to_equal(SizeClass.Expanded)
+
+        val ipad_port = IosDisplayMetrics(width_pt: 768, height_pt: 1024, scale_factor: 2, refresh_hz: 120)
+        val ff_ipad_port = ios_form_factor(ipad_port)
+        expect(ff_ipad_port.device).to_equal(DeviceClass.Tablet)
+        expect(ff_ipad_port.scale_permille).to_equal(2000)
+        expect(ff_ipad_port.layout.horizontal).to_equal(SizeClass.Regular)
+        expect(ff_ipad_port.layout.vertical).to_equal(SizeClass.Expanded)
+
+        val ipad_land = IosDisplayMetrics(width_pt: 1024, height_pt: 768, scale_factor: 2, refresh_hz: 120)
+        val ff_ipad_land = ios_form_factor(ipad_land)
+        expect(ff_ipad_land.device).to_equal(DeviceClass.Tablet)
+        expect(ff_ipad_land.layout.horizontal).to_equal(SizeClass.Expanded)
+        expect(ff_ipad_land.layout.vertical).to_equal(SizeClass.Regular)

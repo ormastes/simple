@@ -1,6 +1,9 @@
 /* Runtime-owned synchronous process capsule used by the registered language
  * ABI. Focused C selfchecks cover provider and receipt failure paths; deployed
  * qualification still requires source-matched Stage2/native facade evidence. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "runtime.h"
 #include "runtime_nonnull.h"
 
@@ -75,6 +78,7 @@ static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, S
 #include <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
 #include <spawn.h>
+#include <sys/clonefile.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #endif
@@ -1178,6 +1182,77 @@ RT_OWNED_MAYBE_UNUSED static int pov4_environment_steers_loader(char* const* env
     return 0;
 }
 
+/* Private-library (dynlib) pin class, Linux (definitions beside the pin).
+ * An owned pin of a thin executable whose DT_RUNPATH names only
+ * $ORIGIN-relative directories also seals, at pin time, every DT_NEEDED
+ * library it resolves inside its own directory. Under fexecve of the memfd,
+ * $ORIGIN no longer names that directory, so a pinned launch preloads exactly
+ * those sealed memfds (LD_PRELOAD=/proc/self/fd/N:..., set by the runtime
+ * after the caller's own LD_* is refused); glibc then satisfies each DT_NEEDED
+ * by the SONAME of the already-loaded object. `count == 0` for every other
+ * pin, which launches exactly as before. */
+#define RT_PIN_MAX_LIBS 16
+typedef struct RtPinLaunchLibs {
+    int count;
+    int fds[RT_PIN_MAX_LIBS];
+    char preload[16 + RT_PIN_MAX_LIBS * 26];
+} RtPinLaunchLibs;
+RT_OWNED_MAYBE_UNUSED static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out);
+RT_OWNED_MAYBE_UNUSED static void rt_pin_launch_libs_release(RtPinLaunchLibs* libs);
+RT_OWNED_MAYBE_UNUSED static char** rt_pin_launch_environment(char* const* environment,
+                                                              const RtPinLaunchLibs* libs);
+RT_OWNED_MAYBE_UNUSED static int rt_pin_launch_child_prepare(int executable_fd, int exec_error_fd,
+                                                             const RtPinLaunchLibs* libs);
+
+RT_OWNED_MAYBE_UNUSED static void rt_pin_launch_libs_release(RtPinLaunchLibs* libs) {
+    for (int i = 0; libs && i < libs->count; i++) if (libs->fds[i] >= 0) close(libs->fds[i]);
+    if (libs) libs->count = 0;
+}
+
+/* The pinned launch environment: the caller's entries, refused outright when
+ * any of them steers the loader (LD_*), plus the runtime's own LD_PRELOAD
+ * naming the sealed private libraries when the pin carries any. Only the
+ * array is allocated (free() it); the strings are borrowed. */
+RT_OWNED_MAYBE_UNUSED static char** rt_pin_launch_environment(char* const* environment,
+                                                              const RtPinLaunchLibs* libs) {
+    if (pov4_environment_steers_loader(environment)) { errno = EPERM; return NULL; }
+    size_t count = 0;
+    while (environment && environment[count]) count++;
+    char** result = (char**)malloc((count + 2) * sizeof(*result));
+    if (!result) { errno = ENOMEM; return NULL; }
+    for (size_t i = 0; i < count; i++) result[i] = environment[i];
+    if (libs && libs->count > 0) result[count++] = (char*)libs->preload;
+    result[count] = NULL;
+    return result;
+}
+
+/* Child side, after fork: close every inherited fd except the image, the exec
+ * error pipe and the private library memfds, which must also survive exec. */
+RT_OWNED_MAYBE_UNUSED static int rt_pin_launch_child_prepare(int executable_fd, int exec_error_fd,
+                                                             const RtPinLaunchLibs* libs) {
+#if defined(__linux__) && defined(SYS_close_range)
+    int keep[RT_PIN_MAX_LIBS + 2], n = 0;
+    keep[n++] = executable_fd; keep[n++] = exec_error_fd;
+    for (int i = 0; libs && i < libs->count; i++) keep[n++] = libs->fds[i];
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && keep[j - 1] > keep[j]; j--) { int t = keep[j]; keep[j] = keep[j - 1]; keep[j - 1] = t; }
+    unsigned int next = STDERR_FILENO + 1;
+    for (int i = 0; i < n; i++) {
+        if (keep[i] <= STDERR_FILENO) { errno = EBADF; return 0; }
+        if ((unsigned int)keep[i] > next &&
+            syscall(SYS_close_range, next, (unsigned int)keep[i] - 1U, 0U) != 0) return 0;
+        next = (unsigned int)keep[i] + 1U;
+    }
+    if (syscall(SYS_close_range, next, ~0U, 0U) != 0) return 0;
+    for (int i = 0; libs && i < libs->count; i++)
+        if (fcntl(libs->fds[i], F_SETFD, 0) != 0) return 0;
+    return 1;
+#else
+    (void)executable_fd; (void)exec_error_fd; (void)libs;
+    return 0;
+#endif
+}
+
 static void owned_close_start_fds(int pinned_executable_fd, int configured_cwd_fd) {
     if (pinned_executable_fd >= 0) close(pinned_executable_fd);
     if (configured_cwd_fd >= 0) close(configured_cwd_fd);
@@ -1261,6 +1336,22 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
         receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
     }
+    /* A private-library pin also carries its sealed libraries across exec. */
+    static char* const owned_pinned_default_environment[] = {
+        (char*)"LANG=C", (char*)"LC_ALL=C", (char*)"TZ=UTC", (char*)"PATH=/nonexistent", NULL};
+    RtPinLaunchLibs launch_libs; memset(&launch_libs, 0, sizeof(launch_libs));
+    char** launch_environment = NULL;
+    if (pinned_executable_fd >= 0 &&
+        (!rt_pin_launch_libs_for_fd(pinned_executable_fd, &launch_libs) ||
+         !(launch_environment = rt_pin_launch_environment(
+               v4 ? v4->environment : owned_pinned_default_environment, &launch_libs)))) {
+        int saved = errno ? errno : ESTALE;
+        rt_pin_launch_libs_release(&launch_libs);
+        close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
+        if (pipe_stdin) { close(in_pipe[0]); close(in_pipe[1]); }
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         close(exec_pipe[0]);
@@ -1294,23 +1385,22 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
                 owned_child_exec_failed(exec_pipe[1], errno);
             if (raise(SIGSTOP) != 0)
                 owned_child_exec_failed(exec_pipe[1], errno);
-            if (!owned_child_close_inherited_except2(
-                    pinned_executable_fd, exec_pipe[1]))
+            if (!rt_pin_launch_child_prepare(
+                    pinned_executable_fd, exec_pipe[1], &launch_libs))
                 owned_child_exec_failed(exec_pipe[1], errno ? errno : EIO);
-            fexecve(pinned_executable_fd, (char* const*)argv,
-                    v4->environment);
+            fexecve(pinned_executable_fd, (char* const*)argv, launch_environment);
             owned_child_exec_failed(exec_pipe[1], errno);
         }
         if (pinned_executable_fd >= 0) {
-            char* pinned_environment[] = {(char*)"LANG=C", (char*)"LC_ALL=C", (char*)"TZ=UTC", (char*)"PATH=/nonexistent", NULL};
             if (chdir("/") != 0) owned_child_exec_failed(exec_pipe[1], errno);
-            if (!owned_child_close_inherited_except2(
-                    pinned_executable_fd, exec_pipe[1]))
+            if (!rt_pin_launch_child_prepare(
+                    pinned_executable_fd, exec_pipe[1], &launch_libs))
                 owned_child_exec_failed(exec_pipe[1], errno ? errno : EIO);
-            fexecve(pinned_executable_fd, (char* const*)argv, pinned_environment);
+            fexecve(pinned_executable_fd, (char* const*)argv, launch_environment);
         } else execvp(cmd, (char* const*)argv);
         owned_child_exec_failed(exec_pipe[1], errno);
     }
+    rt_pin_launch_libs_release(&launch_libs); free(launch_environment);
     close(exec_pipe[1]);
     close(out_pipe[1]); close(err_pipe[1]);
     if (pipe_stdin) close(in_pipe[0]);
@@ -3378,6 +3468,18 @@ static enum Pov4StartOutcome pov4_start_exact(
         close(executable_fd);close(cwd_fd);RT_OWNED_HOST_FREE(retained);
         owned_release(index,generation);errno=admission;return POV4_START_NO_CHILD;
     }
+    RtPinLaunchLibs launch_libs;
+    char** launch_environment=NULL;
+    if (!rt_pin_launch_libs_for_fd(executable_fd,&launch_libs) ||
+        !(launch_environment=rt_pin_launch_environment(request->environment,&launch_libs))) {
+        int saved=errno?errno:ESTALE;
+        if (launch_libs.count>0) rt_pin_launch_libs_release(&launch_libs);
+        close(out_pipe[0]);close(out_pipe[1]);close(err_pipe[0]);close(err_pipe[1]);
+        close(exec_pipe[0]);close(exec_pipe[1]);
+        if (request->atomic_input_bound) {close(in_pipe[0]);close(in_pipe[1]);}
+        close(executable_fd);close(cwd_fd);RT_OWNED_HOST_FREE(retained);
+        owned_release(index,generation);*exec_error_out=saved;errno=saved;return POV4_START_NO_CHILD;
+    }
     pid_t pid=fork();
     if(pid==0){
         close(exec_pipe[0]); close(out_pipe[0]); close(err_pipe[0]);
@@ -3406,13 +3508,14 @@ static enum Pov4StartOutcome pov4_start_exact(
         }
         if(ptrace(PTRACE_TRACEME,0,NULL,NULL)!=0 || raise(SIGSTOP)!=0)
             owned_child_exec_failed(exec_pipe[1],errno?errno:EIO);
-        if(!owned_child_close_inherited_except2(executable_fd,exec_pipe[1]))
+        if(!rt_pin_launch_child_prepare(executable_fd,exec_pipe[1],&launch_libs))
             owned_child_exec_failed(exec_pipe[1],errno?errno:EIO);
         int exec_admission=pov5_submission_admission_check(request->submission_expires_unix_ms);
         if(exec_admission) owned_child_exec_failed(exec_pipe[1],exec_admission);
-        fexecve(executable_fd,request->argv,request->environment);
+        fexecve(executable_fd,request->argv,launch_environment);
         owned_child_exec_failed(exec_pipe[1],errno);
     }
+    rt_pin_launch_libs_release(&launch_libs); free(launch_environment);
     close(exec_pipe[1]); close(out_pipe[1]); close(err_pipe[1]);
     if(request->atomic_input_bound) close(in_pipe[0]);
     close(executable_fd); close(cwd_fd);
@@ -5104,29 +5207,44 @@ static int64_t owned_darwin_pin_create(const char* canonical_path) {
     if (snprintf(pin.path, sizeof(pin.path), "%s/image", pin.directory) >= (int)sizeof(pin.path)) {
         pin.path[0] = '\0'; close(source); owned_darwin_pin_discard(&pin); return -1;
     }
-    int writer = open(pin.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    int ok = writer >= 0;
-    uint8_t buffer[16384]; off_t copied = 0;
-    while (ok && copied < st.st_size) {
-        size_t want = (size_t)(st.st_size - copied);
-        if (want > sizeof(buffer)) want = sizeof(buffer);
-        ssize_t count = pread(source, buffer, want, copied);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) { ok = 0; break; }
-        ssize_t done = 0;
-        while (ok && done < count) {
-            ssize_t written = write(writer, buffer + done, (size_t)(count - done));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) ok = 0; else done += written;
+    int ok = 0;
+    off_t copied = 0;
+    /* Try zero-block APFS CoW clonefile first; fall back to read/write across filesystems. */
+    if (fclonefileat(source, AT_FDCWD, pin.path, CLONE_NOFOLLOW) == 0) {
+        pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (pin.fd >= 0 && fchmod(pin.fd, 0500) == 0) {
+            ok = 1;
+            copied = st.st_size;
+        } else {
+            if (pin.fd >= 0) { close(pin.fd); pin.fd = -1; }
+            (void)unlink(pin.path);
         }
-        copied += count;
     }
-    uint8_t probe;
-    if (ok && pread(source, &probe, 1, copied) != 0) ok = 0;
+    if (!ok) {
+        int writer = open(pin.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        ok = writer >= 0;
+        uint8_t buffer[16384];
+        while (ok && copied < st.st_size) {
+            size_t want = (size_t)(st.st_size - copied);
+            if (want > sizeof(buffer)) want = sizeof(buffer);
+            ssize_t count = pread(source, buffer, want, copied);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { ok = 0; break; }
+            ssize_t done = 0;
+            while (ok && done < count) {
+                ssize_t written = write(writer, buffer + done, (size_t)(count - done));
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) ok = 0; else done += written;
+            }
+            copied += count;
+        }
+        uint8_t probe;
+        if (ok && pread(source, &probe, 1, copied) != 0) ok = 0;
+        if (ok && fchmod(writer, 0500) != 0) ok = 0;
+        if (writer >= 0 && close(writer) != 0) ok = 0;
+        if (ok) pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
     close(source);
-    if (ok && fchmod(writer, 0500) != 0) ok = 0;
-    if (writer >= 0 && close(writer) != 0) ok = 0;
-    if (ok) pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     struct stat snapshot;
     if (!ok || pin.fd < 0 || fstat(pin.fd, &snapshot) != 0 || snapshot.st_size != copied) {
         owned_darwin_pin_discard(&pin); return -1;
@@ -5202,6 +5320,10 @@ SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
     for (int i = 0; i < 32; i++)
         if (!rt_array_push(result, rt_value_int(digest[i]))) { rt_array_free(result); return NULL; }
     return result;
+}
+
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
+    return rt_process_pinned_executable_sha256_value(handle);
 }
 
 bool rt_process_close_pinned_executable_owned(int64_t handle) {
@@ -5289,6 +5411,8 @@ static void owned_darwin_pin_release(uint64_t ref) { (void)ref; }
  * (doc/08_tracking/bug/profile_hir_workers_linux_pin_rejects_dynamic_elf_2026-11-12.md).
  * Harnesses that stub the pin define RT_OWNED_EXTERNAL_PIN. */
 #include <elf.h>
+#include <link.h>
+#include <sys/sysmacros.h>
 #ifndef SYS_memfd_create
 #error "Linux executable pin requires SYS_memfd_create"
 #endif
@@ -5319,6 +5443,18 @@ static void owned_darwin_pin_release(uint64_t ref) { (void)ref; }
 struct RtPinnedExecutable {
     uint64_t handle;
     int fd;
+    /* Private-library class: the image carries an $ORIGIN-only DT_RUNPATH and
+     * lib_fds are the sealed memfds of the libraries it resolves there, in
+     * preload (breadth-first DT_NEEDED) order. dev/ino name the image memfd
+     * so a launch holding only its acquired fd finds this set. */
+    int private_class;
+    int lib_count;
+    int lib_fds[RT_PIN_MAX_LIBS];
+    dev_t dev;
+    ino_t ino;
+    /* "<soname> <sha256 hex>\n" per private library, in preload order
+     * (malloc'd; NULL outside the private-library class). */
+    char* lib_identity;
 };
 static struct RtPinnedExecutable s_pinned_executables[RT_PINNED_EXEC_MAX];
 static pthread_mutex_t s_pinned_executables_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5356,26 +5492,137 @@ static pthread_mutex_t s_pinned_executables_lock = PTHREAD_MUTEX_INITIALIZER;
 #define RT_HAL_ELF_MAX_LOADS 64
 #define RT_HAL_ELF_MAX_DYN_ENTRIES 4096
 #define RT_HAL_ELF_MAX_NEEDED 256
-#define RT_HAL_ELF_MAX_STRTAB (1024 * 1024)
+/* The dynamic string table also carries every exported symbol name: the P3a
+ * libsimple-compiler.so has 1,433,309 bytes, over the old 1 MiB bound. The
+ * table is read once per object and already lies inside the bounded image. */
+#define RT_HAL_ELF_MAX_STRTAB (64 * 1024 * 1024)
 
-static bool hal_elf64_loader_closure_ok(int fd, off_t size, const Elf64_Ehdr* eh,
-                                           char* loader_out) {
-    Elf64_Phdr interp, dynamic, loads[RT_HAL_ELF_MAX_LOADS];
-    int interp_count = 0, dynamic_count = 0, load_count = 0;
-    memset(&interp, 0, sizeof(interp)); memset(&dynamic, 0, sizeof(dynamic));
+/* One pass over an ELF64 image's program headers and dynamic section. The
+ * dynamic string table is copied out when any NEEDED, RUNPATH or SONAME needs
+ * it. Bounds rules are the ones the system-loader class always applied. */
+typedef struct HalElfDyn {
+    int interp_count, dynamic_count;
+    Elf64_Phdr interp;
+    char* strings; Elf64_Xword strsz;
+    Elf64_Xword needed[RT_HAL_ELF_MAX_NEEDED]; size_t needed_count;
+    int rpath_count, runpath_count, soname_count;
+    Elf64_Xword runpath, soname;
+} HalElfDyn;
+
+static void hal_elf_dyn_free(HalElfDyn* d) { free(d->strings); d->strings = NULL; }
+
+static const char* hal_elf_dyn_string(const HalElfDyn* d, Elf64_Xword offset) {
+    if (!d->strings || offset >= d->strsz) return NULL;
+    size_t room = (size_t)(d->strsz - offset);
+    size_t length = strnlen(d->strings + offset, room);
+    return length == room ? NULL : d->strings + offset;
+}
+
+static bool hal_elf64_dyn_scan(int fd, off_t size, const Elf64_Ehdr* eh, HalElfDyn* d) {
+    memset(d, 0, sizeof(*d));
+    Elf64_Phdr dynamic, loads[RT_HAL_ELF_MAX_LOADS];
+    int load_count = 0;
+    memset(&dynamic, 0, sizeof(dynamic));
     for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
         Elf64_Phdr ph;
         off_t at = (off_t)(eh->e_phoff + (Elf64_Off)i * sizeof(ph));
         if (pread(fd, &ph, sizeof(ph), at) != (ssize_t)sizeof(ph)) return false;
-        if (ph.p_type == PT_INTERP) { interp = ph; interp_count++; }
-        else if (ph.p_type == PT_DYNAMIC) { dynamic = ph; dynamic_count++; }
+        if (ph.p_type == PT_INTERP) { d->interp = ph; d->interp_count++; }
+        else if (ph.p_type == PT_DYNAMIC) { dynamic = ph; d->dynamic_count++; }
         else if (ph.p_type == PT_LOAD) {
             if (load_count == RT_HAL_ELF_MAX_LOADS) return false;
             loads[load_count++] = ph;
         }
     }
-    if (interp_count != 1 || dynamic_count != 1) return false;
+    if (d->dynamic_count != 1) return false;
+    if (dynamic.p_filesz < sizeof(Elf64_Dyn) || dynamic.p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        dynamic.p_offset > (Elf64_Off)size || dynamic.p_filesz > (Elf64_Xword)size - dynamic.p_offset ||
+        dynamic.p_filesz / sizeof(Elf64_Dyn) > RT_HAL_ELF_MAX_DYN_ENTRIES) return false;
+    Elf64_Addr strtab = 0; Elf64_Xword strsz = 0;
+    for (Elf64_Xword off = 0; off < dynamic.p_filesz; off += sizeof(Elf64_Dyn)) {
+        Elf64_Dyn e;
+        if (pread(fd, &e, sizeof(e), (off_t)(dynamic.p_offset + off)) != (ssize_t)sizeof(e)) return false;
+        if (e.d_tag == DT_NULL) break;
+        if (e.d_tag == DT_RPATH) d->rpath_count++;
+        else if (e.d_tag == DT_RUNPATH) { d->runpath_count++; d->runpath = e.d_un.d_val; }
+        else if (e.d_tag == DT_SONAME) { d->soname_count++; d->soname = e.d_un.d_val; }
+        else if (e.d_tag == DT_STRTAB) strtab = e.d_un.d_ptr;
+        else if (e.d_tag == DT_STRSZ) strsz = e.d_un.d_val;
+        else if (e.d_tag == DT_NEEDED) {
+            if (d->needed_count == RT_HAL_ELF_MAX_NEEDED) return false;
+            d->needed[d->needed_count++] = e.d_un.d_val;
+        }
+    }
+    if (d->needed_count == 0 && d->runpath_count == 0 && d->soname_count == 0) return true;
+    if (strtab == 0 || strsz == 0 || strsz > RT_HAL_ELF_MAX_STRTAB) return false;
+    off_t string_offset = -1;
+    for (int i = 0; i < load_count; i++) {
+        if (strtab >= loads[i].p_vaddr && strtab - loads[i].p_vaddr < loads[i].p_filesz &&
+            strsz <= loads[i].p_filesz - (strtab - loads[i].p_vaddr)) {
+            string_offset = (off_t)(loads[i].p_offset + (strtab - loads[i].p_vaddr));
+            break;
+        }
+    }
+    if (string_offset < 0 || string_offset > size || strsz > (Elf64_Xword)(size - string_offset))
+        return false;
+    d->strings = (char*)malloc((size_t)strsz);
+    if (!d->strings) return false;
+    d->strsz = strsz;
+    if (pread(fd, d->strings, (size_t)strsz, string_offset) != (ssize_t)strsz) { hal_elf_dyn_free(d); return false; }
+    return true;
+}
+
+/* A DT_RUNPATH the private-library class admits: every ':'-separated entry is
+ * exactly `$ORIGIN` or `$ORIGIN/<a>/<b>...` with each component non-empty,
+ * not `.` or `..`, and free of `$`. So an empty entry (the cwd), an absolute
+ * or relative path, `${ORIGIN}`, `$LIB`/`$PLATFORM` and any `..` escape are
+ * refused before a single directory is opened. */
+static bool hal_runpath_origin_only(const char* runpath) {
+    if (!runpath) return false;
+    const char* p = runpath;
+    for (;;) {
+        const char* end = strchr(p, ':');
+        size_t length = end ? (size_t)(end - p) : strlen(p);
+        if (length < 7 || memcmp(p, "$ORIGIN", 7) != 0) return false;
+        size_t i = 7;
+        if (i < length && p[i] != '/') return false;
+        while (i < length) {
+            size_t start = ++i;
+            while (i < length && p[i] != '/') { if (p[i] == '$') return false; i++; }
+            size_t component = i - start;
+            if (component == 0) return false;
+            if (p[start] == '.' && (component == 1 || (component == 2 && p[start + 1] == '.'))) return false;
+        }
+        if (!end) return true;
+        p = end + 1;
+    }
+}
+
+/* Library search may not be steered: no DT_RPATH ever; a DT_RUNPATH only in
+ * the private-library class and only $ORIGIN-relative; every NEEDED a bare
+ * soname. */
+static bool hal_elf_dyn_search_ok(const HalElfDyn* d, int allow_origin_runpath) {
+    if (d->rpath_count != 0) return false;
+    if (d->runpath_count != 0) {
+        if (!allow_origin_runpath || d->runpath_count != 1 ||
+            !hal_runpath_origin_only(hal_elf_dyn_string(d, d->runpath))) return false;
+    }
+    for (size_t i = 0; i < d->needed_count; i++) {
+        const char* name = hal_elf_dyn_string(d, d->needed[i]);
+        if (!name || !name[0] || strchr(name, '/')) return false;
+    }
+    return true;
+}
+
+static bool hal_elf64_loader_closure_ok(int fd, off_t size, const Elf64_Ehdr* eh,
+                                           char* loader_out, int allow_origin_runpath) {
+    HalElfDyn d;
+    if (!hal_elf64_dyn_scan(fd, size, eh, &d)) { hal_elf_dyn_free(&d); return false; }
+    bool ok = d.interp_count == 1 && hal_elf_dyn_search_ok(&d, allow_origin_runpath);
+    hal_elf_dyn_free(&d);
+    if (!ok) return false;
     /* Loader: the exact path the kernel will open at exec. */
+    Elf64_Phdr interp = d.interp;
     if (interp.p_filesz < 2 || interp.p_filesz > PATH_MAX ||
         interp.p_offset > (Elf64_Off)size || interp.p_filesz > (Elf64_Xword)size - interp.p_offset)
         return false;
@@ -5387,53 +5634,21 @@ static bool hal_elf64_loader_closure_ok(int fd, off_t size, const Elf64_Ehdr* eh
     struct stat ld;
     if (stat(loader, &ld) != 0 || !S_ISREG(ld.st_mode) || ld.st_uid != 0 ||
         (ld.st_mode & (S_IWGRP | S_IWOTH)) != 0) return false;
-    /* Dynamic section: no search-path steering; every NEEDED a bare soname. */
-    if (dynamic.p_filesz < sizeof(Elf64_Dyn) || dynamic.p_filesz % sizeof(Elf64_Dyn) != 0 ||
-        dynamic.p_offset > (Elf64_Off)size || dynamic.p_filesz > (Elf64_Xword)size - dynamic.p_offset ||
-        dynamic.p_filesz / sizeof(Elf64_Dyn) > RT_HAL_ELF_MAX_DYN_ENTRIES) return false;
-    Elf64_Addr strtab = 0; Elf64_Xword strsz = 0;
-    Elf64_Xword needed[RT_HAL_ELF_MAX_NEEDED]; size_t needed_count = 0;
-    for (Elf64_Xword off = 0; off < dynamic.p_filesz; off += sizeof(Elf64_Dyn)) {
-        Elf64_Dyn d;
-        if (pread(fd, &d, sizeof(d), (off_t)(dynamic.p_offset + off)) != (ssize_t)sizeof(d)) return false;
-        if (d.d_tag == DT_NULL) break;
-        if (d.d_tag == DT_RPATH || d.d_tag == DT_RUNPATH) return false;
-        if (d.d_tag == DT_STRTAB) strtab = d.d_un.d_ptr;
-        else if (d.d_tag == DT_STRSZ) strsz = d.d_un.d_val;
-        else if (d.d_tag == DT_NEEDED) {
-            if (needed_count == RT_HAL_ELF_MAX_NEEDED) return false;
-            needed[needed_count++] = d.d_un.d_val;
-        }
-    }
-    if (needed_count > 0) {
-        if (strtab == 0 || strsz == 0 || strsz > RT_HAL_ELF_MAX_STRTAB) return false;
-        off_t string_offset = -1;
-        for (int i = 0; i < load_count; i++) {
-            if (strtab >= loads[i].p_vaddr && strtab - loads[i].p_vaddr < loads[i].p_filesz &&
-                strsz <= loads[i].p_filesz - (strtab - loads[i].p_vaddr)) {
-                string_offset = (off_t)(loads[i].p_offset + (strtab - loads[i].p_vaddr));
-                break;
-            }
-        }
-        if (string_offset < 0 || string_offset > size || strsz > (Elf64_Xword)(size - string_offset))
-            return false;
-        char* strings = (char*)malloc((size_t)strsz);
-        if (!strings) return false;
-        if (pread(fd, strings, (size_t)strsz, string_offset) != (ssize_t)strsz) { free(strings); return false; }
-        for (size_t i = 0; i < needed_count; i++) {
-            if (needed[i] >= strsz) { free(strings); return false; }
-            const char* name = strings + needed[i];
-            size_t room = (size_t)(strsz - needed[i]);
-            size_t length = strnlen(name, room);
-            if (length == 0 || length == room || memchr(name, '/', length)) { free(strings); return false; }
-        }
-        free(strings);
-    }
     if (loader_out) memcpy(loader_out, loader, (size_t)interp.p_filesz);
     return true;
 }
 
-static bool hal_pinnable_elf_fd(int fd, off_t size, char* loader_out) {
+static bool hal_elf64_header(int fd, off_t size, Elf64_Ehdr* eh) {
+    unsigned char ident[EI_NIDENT];
+    if (pread(fd, ident, sizeof(ident), 0) != (ssize_t)sizeof(ident) ||
+        memcmp(ident, ELFMAG, SELFMAG) != 0 || ident[EI_DATA] != ELFDATA2LSB ||
+        ident[EI_CLASS] != ELFCLASS64) return false;
+    return pread(fd, eh, sizeof(*eh), 0) == (ssize_t)sizeof(*eh) &&
+        eh->e_phentsize == sizeof(Elf64_Phdr) && eh->e_phnum != 0 && eh->e_phoff <= (Elf64_Off)size &&
+        (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= (uint64_t)size - eh->e_phoff;
+}
+
+static bool hal_pinnable_elf_fd(int fd, off_t size, char* loader_out, int allow_origin_runpath) {
     if (loader_out) loader_out[0] = '\0';
     unsigned char ident[EI_NIDENT];
     if (pread(fd, ident, sizeof(ident), 0) != (ssize_t)sizeof(ident) ||
@@ -5441,11 +5656,7 @@ static bool hal_pinnable_elf_fd(int fd, off_t size, char* loader_out) {
         return false;
     if (ident[EI_CLASS] == ELFCLASS64) {
         Elf64_Ehdr eh;
-        if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh) ||
-            (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
-            eh.e_phentsize != sizeof(Elf64_Phdr) ||
-            eh.e_phnum == 0 || eh.e_phoff > (Elf64_Off)size ||
-            (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > (uint64_t)size - eh.e_phoff) return false;
+        if (!hal_elf64_header(fd, size, &eh) || (eh.e_type != ET_EXEC && eh.e_type != ET_DYN)) return false;
         bool has_interp = false, has_dynamic = false;
         for (Elf64_Half i = 0; i < eh.e_phnum; i++) {
             Elf64_Phdr ph;
@@ -5455,7 +5666,8 @@ static bool hal_pinnable_elf_fd(int fd, off_t size, char* loader_out) {
             if (ph.p_type == PT_DYNAMIC) has_dynamic = true;
         }
         if (!has_interp && !has_dynamic) return eh.e_type == ET_EXEC;
-        if (has_interp && has_dynamic) return hal_elf64_loader_closure_ok(fd, size, &eh, loader_out);
+        if (has_interp && has_dynamic)
+            return hal_elf64_loader_closure_ok(fd, size, &eh, loader_out, allow_origin_runpath);
         return false;
     }
     if (ident[EI_CLASS] == ELFCLASS32) {
@@ -5475,7 +5687,24 @@ static bool hal_pinnable_elf_fd(int fd, off_t size, char* loader_out) {
     return false;
 }
 
-static int64_t pinned_handle_install(int fd) {
+#define RT_PIN_SEALS (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
+
+/* The sealed private libraries an owned pin carries (see RtPinLaunchLibs). */
+typedef struct RtPinLibSet {
+    int private_class;
+    int count;
+    int fds[RT_PIN_MAX_LIBS];
+    char* identity;
+} RtPinLibSet;
+
+static void pin_lib_set_close(RtPinLibSet* set) {
+    for (int i = 0; set && i < set->count; i++) if (set->fds[i] >= 0) close(set->fds[i]);
+    if (set) { set->count = 0; free(set->identity); set->identity = NULL; }
+}
+
+static int64_t pinned_handle_install(int fd, RtPinLibSet* set) {
+    struct stat image;
+    if (fstat(fd, &image) != 0) return -1;
     if (pthread_mutex_lock(&s_pinned_executables_lock) != 0) return -1;
     int free_slot = -1;
     for (int i = 0; i < RT_PINNED_EXEC_MAX; i++) {
@@ -5494,97 +5723,490 @@ static int64_t pinned_handle_install(int fd) {
             if (s_pinned_executables[i].handle == candidate) candidate = 0;
     }
     if (!candidate) { pthread_mutex_unlock(&s_pinned_executables_lock); errno = EAGAIN; return -1; }
-    s_pinned_executables[free_slot].handle = candidate;
-    s_pinned_executables[free_slot].fd = fd;
+    struct RtPinnedExecutable* slot = &s_pinned_executables[free_slot];
+    memset(slot, 0, sizeof(*slot));
+    slot->handle = candidate;
+    slot->fd = fd;
+    slot->dev = image.st_dev;
+    slot->ino = image.st_ino;
+    slot->private_class = set ? set->private_class : 0;
+    slot->lib_count = set ? set->count : 0;
+    for (int i = 0; i < slot->lib_count; i++) slot->lib_fds[i] = set->fds[i];
+    if (set) { slot->lib_identity = set->identity; set->identity = NULL; }
     pthread_mutex_unlock(&s_pinned_executables_lock);
     return (int64_t)candidate;
+}
+
+static int pin_fd_fully_sealed(int fd) {
+    int seals = fcntl(fd, F_GET_SEALS);
+    return seals >= 0 && (seals & RT_PIN_SEALS) == RT_PIN_SEALS;
 }
 
 int64_t rt_process_acquire_pinned_executable(int64_t handle) {
     if (handle <= 0) return -1;
     if (pthread_mutex_lock(&s_pinned_executables_lock) != 0) return -1;
-    int duplicate = -1;
+    int duplicate = -1, private_class = 0;
     for (int i = 0; i < RT_PINNED_EXEC_MAX; i++) {
         if (s_pinned_executables[i].handle == (uint64_t)handle) {
             duplicate = fcntl(s_pinned_executables[i].fd, F_DUPFD_CLOEXEC, 3);
+            private_class = s_pinned_executables[i].private_class;
             break;
         }
     }
     pthread_mutex_unlock(&s_pinned_executables_lock);
     if (duplicate < 0) return -1;
     struct stat st;
-    int seals = fcntl(duplicate, F_GET_SEALS);
     if (fstat(duplicate, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        st.st_size > RT_HAL_PIN_IMAGE_MAX_BYTES || seals < 0 ||
-        (seals & (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) !=
-        (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
-        !hal_pinnable_elf_fd(duplicate, st.st_size, NULL)) {
+        st.st_size > RT_HAL_PIN_IMAGE_MAX_BYTES || !pin_fd_fully_sealed(duplicate) ||
+        !hal_pinnable_elf_fd(duplicate, st.st_size, NULL, private_class)) {
         close(duplicate); errno = ESTALE; return -1;
     }
     return duplicate;
 }
 
-/* Streams the sealed image through the shared owned_sha256_block. Until
+/* Streams a sealed image through the shared owned_sha256_block. Until
  * 2026-11-13 this used a private copy whose round-constant table had 63 entries
  * (0xc76c51a3 missing), so the "digest" was not SHA-256 and matched only
  * itself. */
-SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
-    int fd = (int)rt_process_acquire_pinned_executable(handle);
-    if (fd < 0) return NULL;
-    struct stat image;
-    if (fstat(fd, &image) != 0 || image.st_size <= 0 || image.st_size > RT_HAL_PIN_IMAGE_MAX_BYTES) {
-        close(fd); return NULL;
-    }
+static int pin_fd_sha256(int fd, off_t size, uint8_t out[32]) {
     uint32_t state[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    uint8_t block[64], buffer[4096]; uint64_t total = 0; off_t offset = 0; size_t used = 0; int failed = 0;
-    while (offset < image.st_size) {
-        size_t want = (size_t)(image.st_size - offset);
+    uint8_t block[64], buffer[4096]; uint64_t total = 0; off_t offset = 0; size_t used = 0;
+    while (offset < size) {
+        size_t want = (size_t)(size - offset);
         if (want > sizeof(buffer)) want = sizeof(buffer);
         ssize_t n = pread(fd, buffer, want, offset);
-        if (n < 0) { if (errno == EINTR) continue; failed = 1; break; }
-        if (n == 0) { failed = 1; break; }
-        if (UINT64_MAX - total < (uint64_t)n) { failed = 1; break; }
+        if (n < 0) { if (errno == EINTR) continue; return 0; }
+        if (n == 0) return 0;
+        if (UINT64_MAX - total < (uint64_t)n) return 0;
         total += (uint64_t)n; offset += n;
         for (ssize_t i=0;i<n;i++) { block[used++] = buffer[i]; if (used == 64) { owned_sha256_block(state, block); used = 0; } }
     }
-    if (!failed && total == (uint64_t)image.st_size && total <= UINT64_MAX / 8) {
-        block[used++] = 0x80;
-        if (used > 56) { while (used < 64) block[used++] = 0; owned_sha256_block(state, block); used = 0; }
-        while (used < 56) block[used++] = 0;
-        uint64_t bits = total * 8;
-        for (int i=7;i>=0;i--) block[used++] = (uint8_t)(bits >> (8*i));
-        owned_sha256_block(state, block);
-    } else failed = 1;
-    close(fd);
-    if (failed) return NULL;
+    if (total != (uint64_t)size || total > UINT64_MAX / 8) return 0;
+    block[used++] = 0x80;
+    if (used > 56) { while (used < 64) block[used++] = 0; owned_sha256_block(state, block); used = 0; }
+    while (used < 56) block[used++] = 0;
+    uint64_t bits = total * 8;
+    for (int i=7;i>=0;i--) block[used++] = (uint8_t)(bits >> (8*i));
+    owned_sha256_block(state, block);
+    for (int i=0;i<8;i++) for (int j=0;j<4;j++) out[i*4+j] = (uint8_t)(state[i] >> (24 - 8*j));
+    return 1;
+}
+
+static bool pin_image_sha256(int fd, uint8_t digest[32]) {
+    struct stat image;
+    return fstat(fd, &image) == 0 && S_ISREG(image.st_mode) && image.st_size > 0 &&
+        image.st_size <= RT_HAL_PIN_IMAGE_MAX_BYTES && pin_fd_sha256(fd, image.st_size, digest);
+}
+
+static SplArray* pin_digest_value(const uint8_t digest[32]) {
     SplArray* result = rt_array_new(32);
     if (!result) return NULL;
-    for (int i=0;i<8;i++) for (int j=3;j>=0;j--)
-        if (!rt_array_push(result, rt_value_int((state[i] >> (8*j)) & 255))) { rt_array_free(result); return NULL; }
+    for (int i = 0; i < 32; i++)
+        if (!rt_array_push(result, rt_value_int(digest[i]))) { rt_array_free(result); return NULL; }
     return result;
+}
+
+/* Capture the closure of this slot, including the distinction between an
+ * executable-only pin and a private RUNPATH with no private dependencies. */
+static bool pin_identity_snapshot(int64_t handle, int* private_class, char** lines) {
+    *private_class = 0;
+    *lines = NULL;
+    if (pthread_mutex_lock(&s_pinned_executables_lock) != 0) return false;
+    bool found = false;
+    for (int i = 0; i < RT_PINNED_EXEC_MAX; i++) {
+        const struct RtPinnedExecutable* pin = &s_pinned_executables[i];
+        if (pin->handle != (uint64_t)handle) continue;
+        *private_class = pin->private_class;
+        if (pin->lib_identity) *lines = strdup(pin->lib_identity);
+        found = !pin->lib_identity || *lines;
+        break;
+    }
+    pthread_mutex_unlock(&s_pinned_executables_lock);
+    return found;
+}
+
+/* A file path alone is no proof of the producer's loaded dependency. Hash
+ * only after the opened file matches the kernel's mapping device and inode.
+ * The closed pin manifest supplies the comparison digest. */
+static bool pin_map_matches(const char* path, unsigned int device_major,
+                            unsigned int device_minor, unsigned long long inode,
+                            const char* expected) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    uint8_t digest[32];
+    bool ok = fstat(fd, &st) == 0 && major(st.st_dev) == device_major &&
+        minor(st.st_dev) == device_minor && (unsigned long long)st.st_ino == inode &&
+        pin_image_sha256(fd, digest);
+    close(fd);
+    if (!ok) return false;
+    const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++)
+        if (expected[2 * i] != hex[digest[i] >> 4] ||
+            expected[2 * i + 1] != hex[digest[i] & 0x0f]) return false;
+    return true;
+}
+
+typedef struct RtPinLoadedLib {
+    const char* name;
+    const char* digest;
+    uintptr_t load_address;
+    bool loaded;
+    bool matched;
+} RtPinLoadedLib;
+
+typedef struct RtPinLoadedSet {
+    RtPinLoadedLib libs[RT_PIN_MAX_LIBS];
+    int count;
+} RtPinLoadedSet;
+
+static int pin_note_loaded_library(struct dl_phdr_info* info, size_t size, void* context) {
+    (void)size;
+    RtPinLoadedSet* set = context;
+    const char* path = info->dlpi_name;
+    if (!path || !*path) return 0;
+    const char* slash = strrchr(path, '/');
+    const char* name = slash ? slash + 1 : path;
+    for (int i = 0; i < set->count; i++) {
+        RtPinLoadedLib* lib = &set->libs[i];
+        if (strcmp(lib->name, name)) continue;
+        if (lib->loaded) return 1;
+        for (int j = 0; j < info->dlpi_phnum; j++) {
+            const ElfW(Phdr)* header = &info->dlpi_phdr[j];
+            if (header->p_type != PT_LOAD || header->p_offset != 0 || !header->p_filesz) continue;
+            lib->load_address = (uintptr_t)info->dlpi_addr + (uintptr_t)header->p_vaddr;
+            lib->loaded = true;
+            return 0;
+        }
+        return 1;
+    }
+    /* A missing bundle file must not silently select a different system
+     * object. Include every loaded partition library in the producer pin. */
+    return strncmp(name, "libsimple-", 10) == 0;
+}
+
+static bool pin_matches_loaded_private_libraries(char* manifest) {
+    RtPinLoadedSet set = {0};
+    for (char* row = manifest; row && *row; ) {
+        char* separator = strchr(row, ' '), *end = strchr(row, '\n');
+        if (!separator || !end || end - separator != 65 || set.count == RT_PIN_MAX_LIBS) return false;
+        *separator = '\0';
+        RtPinLoadedLib* lib = &set.libs[set.count++];
+        lib->name = row;
+        lib->digest = separator + 1;
+        row = end + 1;
+    }
+    if (dl_iterate_phdr(pin_note_loaded_library, &set)) return false;
+    for (int i = 0; i < set.count; i++)
+        if (!set.libs[i].loaded) return false;
+
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return false;
+    char line[PATH_MAX + 256];
+    bool ok = true;
+    while (ok && fgets(line, sizeof(line), maps)) {
+        unsigned long start, end, offset;
+        unsigned int device_major, device_minor;
+        unsigned long long inode;
+        char mode[5];
+        int path_offset = 0;
+        char* newline = strchr(line, '\n');
+        if (!newline || sscanf(line, "%lx-%lx %4s %lx %x:%x %llu %n",
+                &start, &end, mode, &offset, &device_major, &device_minor, &inode, &path_offset) != 7) {
+            ok = false;
+            break;
+        }
+        if (offset != 0 || !inode || path_offset <= 0 || line[path_offset] != '/') continue;
+        *newline = '\0';
+        const char* path = line + path_offset;
+        for (int i = 0; ok && i < set.count; i++) {
+            RtPinLoadedLib* lib = &set.libs[i];
+            if (lib->load_address < start || lib->load_address >= end) continue;
+            ok = !lib->matched && pin_map_matches(path, device_major, device_minor, inode, lib->digest);
+            lib->matched = ok;
+        }
+    }
+    if (ferror(maps)) ok = false;
+    fclose(maps);
+    for (int i = 0; ok && i < set.count; i++) ok = set.libs[i].matched;
+    return ok;
+}
+
+/* Worker source-closure receipts bind the main executable's SHA-256. For a
+ * dynlib producer, report that SHA only after the pin's sealed members match
+ * those loaded by the calling compiler. V4 gets the independent bundle SHA. */
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
+    int fd = (int)rt_process_acquire_pinned_executable(handle);
+    if (fd < 0) return NULL;
+    uint8_t digest[32];
+    bool ok = pin_image_sha256(fd, digest);
+    close(fd);
+    int private_class;
+    char* lines;
+    if (!ok || !pin_identity_snapshot(handle, &private_class, &lines)) return NULL;
+    if (private_class) {
+        int current = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        uint8_t current_digest[32];
+        ok = current >= 0 && pin_image_sha256(current, current_digest) &&
+            !memcmp(digest, current_digest, sizeof(digest)) &&
+            pin_matches_loaded_private_libraries(lines);
+        if (current >= 0) close(current);
+    }
+    free(lines);
+    return ok ? pin_digest_value(digest) : NULL;
+}
+
+/* A private library pin includes each sealed soname and member SHA-256 in
+ * preload order. Executable-only pins keep the historical digest. */
+SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
+    int fd = (int)rt_process_acquire_pinned_executable(handle);
+    if (fd < 0) return NULL;
+    uint8_t digest[32];
+    bool ok = pin_image_sha256(fd, digest);
+    close(fd);
+    int private_class;
+    char* lines;
+    if (!ok || !pin_identity_snapshot(handle, &private_class, &lines)) return NULL;
+    if (lines) {
+        size_t length = sizeof("simple-pin-closure-v1\n") + 65 + strlen(lines);
+        char* closure = malloc(length);
+        if (!closure) { free(lines); return NULL; }
+        int used = snprintf(closure, length, "simple-pin-closure-v1\n");
+        for (int i = 0; i < 32; i++) used += snprintf(closure + used, length - (size_t)used, "%02x", digest[i]);
+        snprintf(closure + used, length - (size_t)used, "\n%s", lines);
+        owned_sha256((const uint8_t*)closure, strlen(closure), digest);
+        free(closure);
+        free(lines);
+    }
+    return pin_digest_value(digest);
 }
 
 bool rt_process_close_pinned_executable_owned(int64_t handle) {
     if (handle <= 0 || pthread_mutex_lock(&s_pinned_executables_lock) != 0)
         return false;
     int fd = -1;
+    RtPinLibSet libs; libs.count = 0; libs.identity = NULL;
     for (int i = 0; i < RT_PINNED_EXEC_MAX; i++) {
         if (s_pinned_executables[i].handle == (uint64_t)handle) {
             fd = s_pinned_executables[i].fd;
+            libs.count = s_pinned_executables[i].lib_count;
+            for (int j = 0; j < libs.count; j++) libs.fds[j] = s_pinned_executables[i].lib_fds[j];
+            libs.identity = s_pinned_executables[i].lib_identity;
             memset(&s_pinned_executables[i], 0, sizeof(s_pinned_executables[i]));
             break;
         }
     }
     pthread_mutex_unlock(&s_pinned_executables_lock);
+    pin_lib_set_close(&libs);
     return fd >= 0 && close(fd) == 0;
+}
+
+/* Copy `size` bytes of `source` into a memfd and seal it (0500, all four
+ * seals). Returns the sealed fd or -1. */
+static int pin_seal_copy(int source, off_t size, const char* name) {
+    int pinned = (int)syscall(SYS_memfd_create, name, 0x0003U);
+    if (pinned < 0) return -1;
+    uint8_t buffer[65536];
+    off_t copied = 0;
+    for (;;) {
+        ssize_t count = read(source, buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            close(pinned); return -1;
+        }
+        if (copied > size - count) { close(pinned); errno = EFBIG; return -1; }
+        ssize_t offset = 0;
+        while (offset < count) {
+            ssize_t written = write(pinned, buffer + offset, (size_t)(count - offset));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) { close(pinned); return -1; }
+            offset += written;
+        }
+        copied += count;
+    }
+    struct stat pinned_stat;
+    if (copied != size || lseek(pinned, 0, SEEK_SET) < 0 || fchmod(pinned, 0500) != 0 ||
+        fcntl(pinned, F_ADD_SEALS, RT_PIN_SEALS) != 0 ||
+        fstat(pinned, &pinned_stat) != 0 || pinned_stat.st_size != copied || !pin_fd_fully_sealed(pinned)) {
+        close(pinned); return -1;
+    }
+    return pinned;
+}
+
+/* Canonical directory of an open directory fd (Linux /proc readlink; no
+ * realpath, which this translation unit's feature macros do not expose). */
+static int pin_dir_canonical(int dirfd, char out[PATH_MAX]) {
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", dirfd);
+    ssize_t n = readlink(link, out, PATH_MAX - 1);
+    if (n <= 0 || out[0] != '/') return 0;
+    out[n] = '\0';
+    return 1;
+}
+
+static int pin_dir_within(const char* dir, const char* root) {
+    size_t length = strlen(root);
+    if (length == 1 && root[0] == '/') return 1;
+    return strncmp(dir, root, length) == 0 && (dir[length] == '\0' || dir[length] == '/');
+}
+
+/* glibc's own components must come from the system next to the PT_INTERP
+ * loader they were built with; a private copy beside the executable is the
+ * classic shadowing injection, so the private-library class refuses it. */
+static int pin_is_c_runtime_soname(const char* name) {
+    static const char* const stems[] = {"libc.so", "libm.so", "libmvec.so", "libpthread.so", "libdl.so",
+        "librt.so", "libresolv.so", "libutil.so", "libanl.so", "libnsl.so", "libcrypt.so",
+        "libthread_db.so", "libBrokenLocale.so", "libnss_", "ld-linux", "ld64.so", "ld.so"};
+    for (size_t i = 0; i < sizeof(stems) / sizeof(stems[0]); i++)
+        if (strncmp(name, stems[i], strlen(stems[i])) == 0) return 1;
+    return 0;
+}
+
+/* One private library: a regular ELF64 ET_DYN of the executable's machine,
+ * SONAME exactly the DT_NEEDED name it was found for, its own search path held
+ * to the same $ORIGIN-only rule. */
+static bool pin_private_lib_ok(int fd, off_t size, uint16_t machine, const char* name, HalElfDyn* d) {
+    Elf64_Ehdr eh;
+    memset(d, 0, sizeof(*d));
+    if (!hal_elf64_header(fd, size, &eh) || eh.e_type != ET_DYN || eh.e_machine != machine) return false;
+    if (!hal_elf64_dyn_scan(fd, size, &eh, d)) { hal_elf_dyn_free(d); return false; }
+    const char* soname = d->soname_count == 1 ? hal_elf_dyn_string(d, d->soname) : NULL;
+    if (!soname || strcmp(soname, name) != 0 || !hal_elf_dyn_search_ok(d, 1)) { hal_elf_dyn_free(d); return false; }
+    return true;
+}
+
+/* Walks the DT_NEEDED closure of a private-library image breadth first, the
+ * order the loader maps it. A name is looked up in each $ORIGIN entry of the
+ * object that needs it, $ORIGIN being that object's own canonical directory.
+ * A directory must canonicalise inside the executable's directory; a library
+ * found there is opened O_NOFOLLOW (a symlink is refused, not followed),
+ * validated, sealed, and validated again from the sealed copy, whose own
+ * DT_NEEDED and RUNPATH continue the walk. A name found in no $ORIGIN entry
+ * is left to the system loader paths exactly as in the system-loader class.
+ * Any other outcome refuses the whole pin. `why` names the refusal. */
+static bool pin_private_closure(int exe_fd, off_t exe_size, const char* exe_dir, RtPinLibSet* set,
+                                const char** why) {
+    struct { char dir[PATH_MAX]; HalElfDyn dyn; char name[256]; } *objects = NULL;
+    int object_count = 0;
+    bool ok = false;
+    Elf64_Ehdr eh;
+    *why = "executable dynamic section";
+    objects = calloc(RT_PIN_MAX_LIBS + 1, sizeof(*objects));
+    if (!objects || !hal_elf64_header(exe_fd, exe_size, &eh) ||
+        !hal_elf64_dyn_scan(exe_fd, exe_size, &eh, &objects[0].dyn)) goto done;
+    object_count = 1;
+    snprintf(objects[0].dir, PATH_MAX, "%s", exe_dir);
+    for (int index = 0; index < object_count; index++) {
+        HalElfDyn* owner = &objects[index].dyn;
+        const char* runpath = owner->runpath_count ? hal_elf_dyn_string(owner, owner->runpath) : NULL;
+        for (size_t n = 0; n < owner->needed_count; n++) {
+            const char* name = hal_elf_dyn_string(owner, owner->needed[n]);
+            *why = "DT_NEEDED name";
+            if (!name || strlen(name) >= sizeof(objects[0].name)) goto done;
+            int known = 0;
+            for (int k = 1; k < object_count && !known; k++) known = strcmp(objects[k].name, name) == 0;
+            if (known || !runpath) continue;
+            const char* p = runpath;
+            for (;;) {
+                const char* end = strchr(p, ':');
+                size_t length = end ? (size_t)(end - p) : strlen(p);
+                char candidate[PATH_MAX];
+                if ((size_t)snprintf(candidate, sizeof(candidate), "%s%.*s", objects[index].dir,
+                                     (int)(length - 7), p + 7) >= sizeof(candidate)) { *why = "path length"; goto done; }
+                int dirfd = open(candidate, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dirfd < 0) {
+                    if (errno != ENOENT && errno != ENOTDIR) { *why = "RUNPATH directory unreadable"; goto done; }
+                } else {
+                    char canonical[PATH_MAX];
+                    if (!pin_dir_canonical(dirfd, canonical) || !pin_dir_within(canonical, exe_dir)) {
+                        close(dirfd); *why = "RUNPATH directory outside the executable directory"; goto done;
+                    }
+                    int lib = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    int lib_errno = errno;
+                    close(dirfd);
+                    if (lib < 0 && lib_errno != ENOENT) { *why = "private library is a symlink or unreadable"; goto done; }
+                    if (lib >= 0 && pin_is_c_runtime_soname(name)) {
+                        close(lib); *why = "a C runtime library (libc/libm/ld.so family) in an $ORIGIN directory"; goto done;
+                    }
+                    if (lib >= 0) {
+                        struct stat ls; HalElfDyn probe;
+                        *why = "private library not admissible";
+                        if (fstat(lib, &ls) != 0 || !S_ISREG(ls.st_mode) || ls.st_size <= 0 ||
+                            ls.st_size > RT_HAL_PIN_IMAGE_MAX_BYTES) { close(lib); goto done; }
+                        if (!pin_private_lib_ok(lib, ls.st_size, eh.e_machine, name, &probe)) { close(lib); goto done; }
+                        hal_elf_dyn_free(&probe);
+                        if (object_count > RT_PIN_MAX_LIBS) { close(lib); *why = "too many private libraries"; goto done; }
+                        int sealed = pin_seal_copy(lib, ls.st_size, "simple-rthal-lib");
+                        close(lib);
+                        if (sealed < 0) { *why = "private library seal"; goto done; }
+                        set->fds[set->count++] = sealed;
+                        if (!pin_private_lib_ok(sealed, ls.st_size, eh.e_machine, name, &objects[object_count].dyn)) goto done;
+                        snprintf(objects[object_count].dir, PATH_MAX, "%s", canonical);
+                        snprintf(objects[object_count].name, sizeof(objects[0].name), "%s", name);
+                        object_count++;
+                        break;
+                    }
+                }
+                if (!end) break;
+                p = end + 1;
+            }
+        }
+    }
+    ok = true;
+done:
+    for (int i = 0; objects && i <= RT_PIN_MAX_LIBS; i++) hal_elf_dyn_free(&objects[i].dyn);
+    /* The pinning process's own loader steering must not disagree with the
+     * closure: LD_PRELOAD (any) or an LD_LIBRARY_PATH entry (searched before
+     * DT_RUNPATH; empty = cwd) holding a file named like a private library
+     * means the producer this process admitted is not the set sealed here. */
+    if (ok && object_count > 1) {
+        const char* preload = getenv("LD_PRELOAD");
+        const char* search = getenv("LD_LIBRARY_PATH");
+        if (preload && preload[0]) { ok = false; *why = "LD_PRELOAD is set in the pinning process"; }
+        for (const char* p = search; ok && p; ) {
+            const char* end = strpbrk(p, ":;");
+            size_t length = end ? (size_t)(end - p) : strlen(p);
+            for (int i = 1; ok && i < object_count; i++) {
+                char probe[PATH_MAX];
+                int n = length ? snprintf(probe, sizeof(probe), "%.*s/%s", (int)length, p, objects[i].name)
+                               : snprintf(probe, sizeof(probe), "%s", objects[i].name);
+                struct stat ps;
+                if (n < 0 || (size_t)n >= sizeof(probe) || lstat(probe, &ps) == 0) {
+                    ok = false; *why = "LD_LIBRARY_PATH in the pinning process shadows a private library";
+                }
+            }
+            p = end ? end + 1 : NULL;
+        }
+    }
+    if (ok && object_count > 1) {
+        size_t cap = (size_t)(object_count - 1) * (sizeof(objects[0].name) + 66) + 1, used = 0;
+        set->identity = (char*)malloc(cap);
+        if (!set->identity) { ok = false; *why = "private library identity"; }
+        for (int i = 1; ok && i < object_count; i++) {
+            uint8_t digest[32]; struct stat ls;
+            if (fstat(set->fds[i - 1], &ls) != 0 || !pin_fd_sha256(set->fds[i - 1], ls.st_size, digest)) { ok = false; *why = "private library digest"; break; }
+            used += (size_t)snprintf(set->identity + used, cap - used, "%s ", objects[i].name);
+            for (int b = 0; b < 32; b++) used += (size_t)snprintf(set->identity + used, cap - used, "%02x", digest[b]);
+            used += (size_t)snprintf(set->identity + used, cap - used, "\n");
+            fprintf(stderr, "[rt-pin]   private library %s sha256=%.64s (%s)\n", objects[i].name,
+                    set->identity + used - 65, objects[i].dir);
+        }
+    }
+    free(objects);
+    return ok;
 }
 
 /* Linux-only race-free executable pinning for the RT/HAL comparator host.
  * The caller hashes /proc/self/fd/<returned-fd>; later spawns execute this same
  * open file description with fexecve, so pathname replacement cannot change
- * the admitted image. The descriptor remains caller-owned and reusable. */
-int64_t rt_process_pin_executable(const char* canonical_path) {
+ * the admitted image. The descriptor remains caller-owned and reusable.
+ * `set` is NULL for the raw pin, which has no slot to carry private libraries
+ * and so still refuses every DT_RUNPATH image. */
+static int pin_image(const char* canonical_path, RtPinLibSet* set) {
+    if (set) memset(set, 0, sizeof(*set));
     if (!canonical_path || canonical_path[0] != '/') return -1;
+    int allow_private = set != NULL;
     int source = open(canonical_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (source < 0) return -1;
     struct stat st;
@@ -5592,7 +6214,7 @@ int64_t rt_process_pin_executable(const char* canonical_path) {
     if (fstat(source, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size <= 0 || st.st_size > RT_HAL_PIN_IMAGE_MAX_BYTES ||
         (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0 ||
-        !hal_pinnable_elf_fd(source, st.st_size, NULL)) {
+        !hal_pinnable_elf_fd(source, st.st_size, NULL, allow_private)) {
         /* Say why, mirroring the admission line: a bare "pin was rejected"
          * upstream gives no clue which rule refused the image. */
         fprintf(stderr, "[rt-pin] refused: %s (size %lld, limit %lld, or not an admissible "
@@ -5603,44 +6225,49 @@ int64_t rt_process_pin_executable(const char* canonical_path) {
         close(source);
         return -1;
     }
-    int pinned = (int)syscall(SYS_memfd_create, "simple-rthal", 0x0003U);
-    if (pinned < 0) { close(source); return -1; }
-    uint8_t buffer[65536];
-    off_t copied = 0;
-    for (;;) {
-        ssize_t count = read(source, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            close(source); close(pinned); return -1;
-        }
-        if (copied > st.st_size - count) {
-            close(source); close(pinned); errno = EFBIG; return -1;
-        }
-        ssize_t offset = 0;
-        while (offset < count) {
-            ssize_t written = write(
-                pinned, buffer + offset, (size_t)(count - offset));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) {
-                close(source); close(pinned); return -1;
-            }
-            offset += written;
-        }
-        copied += count;
-    }
+    int pinned = pin_seal_copy(source, st.st_size, "simple-rthal");
     close(source);
-    struct stat pinned_stat;
     char loader[PATH_MAX];
-    if (copied != st.st_size || lseek(pinned, 0, SEEK_SET) < 0 || fchmod(pinned, 0500) != 0 ||
-        fcntl(pinned, F_ADD_SEALS,
-              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0 ||
-        fstat(pinned, &pinned_stat) != 0 || pinned_stat.st_size != copied ||
-        !hal_pinnable_elf_fd(pinned, pinned_stat.st_size, loader) ||
-        (fcntl(pinned, F_GET_SEALS) & (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) !=
-            (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
-        close(pinned);
+    struct stat pinned_stat;
+    if (pinned < 0 || fstat(pinned, &pinned_stat) != 0 ||
+        !hal_pinnable_elf_fd(pinned, pinned_stat.st_size, loader, allow_private)) {
+        if (pinned >= 0) close(pinned);
         return -1;
+    }
+    if (allow_private) {
+        /* The class is decided from the SEALED bytes: an image with a
+         * DT_RUNPATH (already held to $ORIGIN-only above) is private-class. */
+        Elf64_Ehdr eh; HalElfDyn d; memset(&d, 0, sizeof(d));
+        int has_runpath = hal_elf64_header(pinned, pinned_stat.st_size, &eh) &&
+            hal_elf64_dyn_scan(pinned, pinned_stat.st_size, &eh, &d) && d.runpath_count == 1;
+        hal_elf_dyn_free(&d);
+        if (has_runpath) {
+            set->private_class = 1;
+            char dir_path[PATH_MAX], exe_dir[PATH_MAX];
+            const char* slash = strrchr(canonical_path, '/');
+            size_t length = (size_t)(slash - canonical_path);
+            int dirfd = -1;
+            const char* why = "executable directory";
+            snprintf(dir_path, sizeof(dir_path), "%.*s", (int)(length ? length : 1), canonical_path);
+            if (length < sizeof(dir_path) && (dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) >= 0 &&
+                pin_dir_canonical(dirfd, exe_dir)) {
+                close(dirfd); dirfd = -1;
+                fprintf(stderr, "[rt-pin] dynlib ELF admission (private-library class): %s\n", canonical_path);
+                if (pin_private_closure(pinned, pinned_stat.st_size, exe_dir, set, &why)) {
+                    fprintf(stderr, "[rt-pin] dynlib ELF admitted (private-library class): main image and %d "
+                            "$ORIGIN librar%s sealed; the pinned launch preloads exactly those; loader %s and "
+                            "system DT_NEEDED libraries are not pinned: %s\n",
+                            set->count, set->count == 1 ? "y" : "ies", loader, canonical_path);
+                    return pinned;
+                }
+            }
+            if (dirfd >= 0) close(dirfd);
+            fprintf(stderr, "[rt-pin] refused: private library closure not admissible (%s): %s\n",
+                    why, canonical_path);
+            pin_lib_set_close(set);
+            close(pinned);
+            return -1;
+        }
     }
     if (loader[0] != '\0') {
         /* The weaker class is never admitted silently. */
@@ -5648,18 +6275,57 @@ int64_t rt_process_pin_executable(const char* canonical_path) {
                 "main image sealed and digest-bound; loader %s and its DT_NEEDED libraries "
                 "are not pinned: %s\n", loader, canonical_path);
     }
-    return (int64_t)pinned;
+    return pinned;
+}
+
+int64_t rt_process_pin_executable(const char* canonical_path) {
+    return (int64_t)pin_image(canonical_path, NULL);
 }
 
 int64_t rt_process_pin_executable_owned(const char* canonical_path) {
-    int raw_fd = (int)rt_process_pin_executable(canonical_path);
+    RtPinLibSet set;
+    int raw_fd = pin_image(canonical_path, &set);
     if (raw_fd < 0) return -1;
     int owner_fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, 3);
-    if (owner_fd < 0) { close(raw_fd); return -1; }
-    int64_t handle = pinned_handle_install(owner_fd);
-    if (handle < 0) close(owner_fd);
+    if (owner_fd < 0) { close(raw_fd); pin_lib_set_close(&set); return -1; }
+    int64_t handle = pinned_handle_install(owner_fd, &set);
+    if (handle < 0) { close(owner_fd); pin_lib_set_close(&set); }
     close(raw_fd);
     return handle;
+}
+
+/* Finds the pin slot whose image memfd is `executable_fd` (same inode). */
+static int pin_slot_for_fd_locked(int executable_fd) {
+    struct stat image;
+    if (fstat(executable_fd, &image) != 0) return -1;
+    for (int i = 0; i < RT_PINNED_EXEC_MAX; i++)
+        if (s_pinned_executables[i].handle != 0 && s_pinned_executables[i].dev == image.st_dev &&
+            s_pinned_executables[i].ino == image.st_ino) return i;
+    return -1;
+}
+
+static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out) {
+    memset(out, 0, sizeof(*out));
+    if (pthread_mutex_lock(&s_pinned_executables_lock) != 0) return 0;
+    int slot = pin_slot_for_fd_locked(executable_fd);
+    bool failed = slot < 0;
+    if (!failed) {
+        for (int i = 0; i < s_pinned_executables[slot].lib_count; i++) {
+            int fd = fcntl(s_pinned_executables[slot].lib_fds[i], F_DUPFD_CLOEXEC, 3);
+            if (fd < 0) { failed = 1; break; }
+            out->fds[out->count++] = fd;
+        }
+    }
+    pthread_mutex_unlock(&s_pinned_executables_lock);
+    size_t used = (size_t)snprintf(out->preload, sizeof(out->preload), "LD_PRELOAD=");
+    for (int i = 0; !failed && i < out->count; i++) {
+        if (!pin_fd_fully_sealed(out->fds[i])) { failed = 1; break; }
+        used += (size_t)snprintf(out->preload + used, sizeof(out->preload) - used, "%s/proc/self/fd/%d",
+                                 i ? ":" : "", out->fds[i]);
+        if (used >= sizeof(out->preload)) failed = 1;
+    }
+    if (failed) { rt_pin_launch_libs_release(out); errno = ESTALE; return 0; }
+    return 1;
 }
 
 int64_t rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path_len) {
@@ -5675,6 +6341,12 @@ int64_t rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path
 
 int rt_process_close_pinned_executable_owned_value(int64_t handle) {
     return rt_process_close_pinned_executable_owned(handle) ? 1 : 0;
+}
+#else
+/* No Linux pin in this build (another host, or a harness that owns the pin):
+ * no pin ever carries private libraries, so every launch is unchanged. */
+static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out) {
+    (void)executable_fd; memset(out, 0, sizeof(*out)); return 1;
 }
 #endif /* __linux__ && !RT_OWNED_EXTERNAL_PIN */
 
@@ -5725,6 +6397,8 @@ int rt_process_close_pinned_executable_owned_value(int64_t handle) {
 #endif
 #include <windows.h>
 #include "platform/spl_win_utf16_private.h"
+#include "platform/windows_batch_args_private.h"
+#include "platform/windows_program_resolve_private.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -5839,7 +6513,20 @@ static int owned_win_is_file(const WCHAR* p) {
  * a separator, so a caller passing `bin/simple` must be probed for
  * `bin/simple.exe` here — the runtime twin of the wrapper `.exe` gap. */
 static WCHAR* owned_win_resolve_exe(const char* cmd) {
-    int has_sep = (strchr(cmd, '/') != NULL) || (strchr(cmd, '\\') != NULL);
+    int has_sep = (strchr(cmd, '/') != NULL) || (strchr(cmd, '\\') != NULL) ||
+                  (strchr(cmd, ':') != NULL);
+    if (!has_sep) {
+        /* Bare name: PATH only, .exe/.com only. CreateProcessW / SearchPathW
+         * would also search the application and CURRENT directory, so a
+         * planted ./rg.exe could shadow rg (windows_program_resolve_private.h).
+         * Batch files are deliberately not found here: the batch gate checks
+         * `cmd`, so a bare name must never silently become a .bat. */
+        char* found = win_resolve_program_exts(cmd, ".EXE;.COM");
+        if (!found) return NULL;
+        WCHAR* wf = owned_win_widen(found);
+        free(found);
+        return wf;
+    }
     WCHAR* w = owned_win_widen(cmd);
     if (!w) return NULL;
     for (WCHAR* q = w; *q; q++) {
@@ -5858,9 +6545,7 @@ static WCHAR* owned_win_resolve_exe(const char* cmd) {
         RT_OWNED_HOST_FREE(w2);
     }
     RT_OWNED_HOST_FREE(w);
-    /* No such file: with a separator this will fail in CreateProcessW and be
-     * reported as ENOENT; without one, PATH search is the correct behaviour. */
-    (void)has_sep;
+    /* No such file: the caller reports ENOENT. */
     return NULL;
 }
 
@@ -6001,11 +6686,17 @@ static bool owned_win_run_bounded_impl(const char* cmd, const char* const* argv,
         goto done;
     }
 
+    /* .bat/.cmd targets are re-parsed by cmd.exe: refuse metacharacters
+     * (platform/windows_batch_args_private.h). */
+    if (!win_cmd_batch_args_allowed(cmd, argv, -1)) { rt_err = EINVAL; goto done; }
     cmdline = owned_win_build_cmdline(argv);
     if (!cmdline) { rt_err = ENOMEM; goto done; }
     wcmdline = owned_win_widen(cmdline);
     if (!wcmdline) { rt_err = ENOMEM; goto done; }
-    wapp = owned_win_resolve_exe(cmd); /* NULL => PATH search from the cmdline */
+    wapp = owned_win_resolve_exe(cmd);
+    /* Never fall back to CreateProcessW's own search (it includes the current
+     * directory): an unresolved program is ENOENT. */
+    if (!wapp) { rt_err = ENOENT; goto done; }
 
     /* Inherit EXACTLY the three std handles. A bare bInheritHandles=TRUE hands
      * the child every inheritable handle in the process, so two concurrent
@@ -7187,7 +7878,7 @@ SplArray* rt_process_observation_v4_ack_collect_value(SplArray* ticket, SplArray
 /* Group-stream broker mode is explicitly unavailable outside its admitted
  * Linux provider. Keep generic process/SOSIX facades link-complete without
  * fabricating a lease or altering legacy Windows pipe ownership. */
-#if !defined(__linux__) || defined(RT_PROCESS_OWNED_CORE_ONLY)
+#if !defined(__linux__) && !defined(RT_PROCESS_OWNED_CORE_ONLY)
 static SplArray* group_stream_unavailable_v2(int count) {
     SplArray* values=rt_array_new((uint64_t)count);
     if(!values)return NULL;

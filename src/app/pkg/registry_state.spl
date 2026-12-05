@@ -1,0 +1,133 @@
+# Persistent rollback floor shared by all installs for a registry.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_snapshot.{PackageSnapshotReference}
+use app.pkg.release_sidecar.{_release_integer, _release_text}
+use app.pkg.storage.{_resolve_package_storage_schema}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.simd_scan.{scalar_bytes_equal}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{directory_fsync, file_exists, file_lock, file_unlock,
+    file_read_under_root_bytes, file_write_bytes_under_root}
+
+val REGISTRY_STATE_FILE = "accepted.sdn"
+val REGISTRY_STATE_LIMIT = 4096
+
+# reason: numeric fields preserve the signed generation and policy-revision wire counters for rollback comparison
+@allow(primitive_api)
+pub struct PackageRegistrySnapshotFloor:
+    registry: text
+    minimum_generation: i64
+    previous_sha256: text?
+    minimum_policy_revision: i64
+
+fn _registry_state_root(registry: text) -> Result<text, text>:
+    if registry == "":
+        return Err("Registry rollback state requires an authority")
+    val key = package_bytes_sha256(text_to_bytes_linear(registry))?
+    val selection = _resolve_package_storage_schema(key, "registry-state-v1")?
+    val parent = selection.path.value
+    if not dir_is_real_no_follow(parent):
+        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
+            return Err("Cannot open an owned registry state directory")
+    Ok(parent)
+
+pub fn load_registry_snapshot_floor(registry: text) -> Result<PackageRegistrySnapshotFloor, text>:
+    _read_registry_snapshot_floor(_registry_state_root(registry)?, registry)
+
+# reason: generation and revision are exact signed registry wire counters, checked against the persisted rollback floor
+@allow(primitive_api)
+pub fn require_current_registry_snapshot(registry: text, generation: i64, revision: i64, digest: text) -> Result<(), text>:
+    _require_registry_floor_match(load_registry_snapshot_floor(registry)?, generation, revision, digest)
+
+# reason: signed generation/revision counters and the native file_lock handle retain their owner ABI; errors never return a handle
+@allow(primitive_api)
+pub fn lock_current_registry_snapshot(registry: text, generation: i64, revision: i64, digest: text) -> Result<i64, text>:
+    val parent = _registry_state_root(registry)?
+    val lock = _lock_registry_state(parent)?
+    val verdict = match _read_registry_snapshot_floor(parent, registry):
+        case Ok(floor): _require_registry_floor_match(floor, generation, revision, digest)
+        case Err(reason): Err(reason)
+    match verdict:
+        case Ok(_): Ok(lock)
+        case Err(reason):
+            if not file_unlock(lock):
+                return Err("Cannot release registry rollback state lock")
+            Err(reason)
+
+fn _require_registry_floor_match(floor: PackageRegistrySnapshotFloor, generation: i64,
+        revision: i64, digest: text) -> Result<(), text>:
+    if _require_registry_snapshot_advance(floor, generation, revision, digest)?:
+        return Err("Install requires the accepted registry snapshot")
+    Ok(())
+
+fn _read_registry_snapshot_floor(parent: text, registry: text) -> Result<PackageRegistrySnapshotFloor, text>:
+    if not file_exists(parent + "/" + REGISTRY_STATE_FILE):
+        return Ok(PackageRegistrySnapshotFloor(registry: registry, minimum_generation: 0,
+            previous_sha256: None, minimum_policy_revision: 0))
+    val bytes = file_read_under_root_bytes(parent, REGISTRY_STATE_FILE, REGISTRY_STATE_LIMIT)?
+    if bytes.len() == 0:
+        return Err("Registry rollback state is empty")
+    val limits = SdnStrictLimitsV1(max_source_bytes: REGISTRY_STATE_LIMIT, max_depth: 3,
+        max_nodes: 16, max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): _bind_registry_snapshot_floor(document.value, registry)
+        case Err(issue): Err("Invalid registry rollback state ({issue.code})")
+
+fn _bind_registry_snapshot_floor(record: SdnValue, registry: text) -> Result<PackageRegistrySnapshotFloor, text>:
+    if _release_text(record, "schema")? != "simple-registry-state/1" or _release_text(record, "registry")? != registry:
+        return Err("Registry rollback state has a different authority or schema")
+    val generation = _release_integer(record, "generation")?
+    val digest = _release_text(record, "snapshot_sha256")?
+    val revision = _release_integer(record, "policy_revision")?
+    if generation < 1 or not sha256_lower_hex_valid(digest):
+        return Err("Registry rollback state has an invalid snapshot binding")
+    Ok(PackageRegistrySnapshotFloor(registry: registry, minimum_generation: generation,
+        previous_sha256: Some(digest), minimum_policy_revision: revision))
+
+pub fn record_verified_registry_snapshot(snapshot: PackageSnapshotReference) -> Result<(), text>:
+    val registry = snapshot.registry
+    val parent = _registry_state_root(registry)?
+    val lock = _lock_registry_state(parent)?
+    val outcome = _commit_registry_snapshot_floor(parent, registry, snapshot.generation, snapshot.policy_revision, snapshot.sha256)
+    if not file_unlock(lock):
+        return Err("Cannot release registry rollback state lock")
+    outcome
+
+fn _lock_registry_state(parent: text) -> Result<i64, text>:
+    val lock = file_lock(parent + "/.state.lock", 5)
+    if lock < 0:
+        return Err("Cannot acquire registry rollback state lock")
+    Ok(lock)
+
+fn _require_registry_snapshot_advance(floor: PackageRegistrySnapshotFloor, generation: i64,
+        revision: i64, digest: text) -> Result<bool, text>:
+    if generation < 1 or revision < 0 or not sha256_lower_hex_valid(digest):
+        return Err("Registry rollback state requires a valid signed snapshot identity")
+    if generation < floor.minimum_generation or revision < floor.minimum_policy_revision:
+        return Err("Registry snapshot would roll back accepted metadata or policy")
+    if generation == floor.minimum_generation:
+        if digest != (floor.previous_sha256 ?? "") or revision != floor.minimum_policy_revision:
+            return Err("Registry snapshot changed at the accepted generation")
+        return Ok(false)
+    Ok(true)
+
+fn _commit_registry_snapshot_floor(parent: text, registry: text, generation: i64,
+        revision: i64, digest: text) -> Result<(), text>:
+    val floor = _read_registry_snapshot_floor(parent, registry)?
+    if not _require_registry_snapshot_advance(floor, generation, revision, digest)?:
+        return Ok(())
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-state/1"), "registry": SdnValue.String(registry),
+        "generation": SdnValue.Int(generation), "policy_revision": SdnValue.Int(revision), "snapshot_sha256": SdnValue.String(digest)})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record))
+    if not file_write_bytes_under_root(parent, REGISTRY_STATE_FILE, bytes):
+        return Err("Cannot atomically record the accepted registry snapshot")
+    val observed = file_read_under_root_bytes(parent, REGISTRY_STATE_FILE, REGISTRY_STATE_LIMIT)?
+    if observed.len() != bytes.len() or not scalar_bytes_equal(bytes, 0, observed, 0, bytes.len()):
+        return Err("Registry rollback state readback differs from the written record")
+    directory_fsync(parent)
+    Ok(())

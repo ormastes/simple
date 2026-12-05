@@ -1,8 +1,11 @@
 # MCP Lazy Server - JSON helpers
 # Extracted from main_lazy.spl
 
-use std.io_runtime.{env_get, process_run, process_run_bounded, file_read, file_write}
+use std.io_runtime.{env_get, process_run_bounded, file_read, file_write}
 use std.common.json.tokenizer.{json_unescape_string}
+
+const _MCP_SHELL_DEFAULT_TIMEOUT_MS: i64 = 30000
+const _MCP_SHELL_MAX_OUTPUT_BYTES: i64 = 1048576
 
 # --- Safe string helpers (workaround for 2-arg substring bug) ---
 
@@ -349,10 +352,14 @@ fn log_level_to_int(level: text) -> i64:
 export LB, RB, Q, jp, js, jo1, jo2, jo3, jo4, make_tool_result, make_tool_result_status, make_tool_error
 export escape_json_text
 export extract_json_string, extract_json_value, make_error_response, log_level_to_int
-export first_n_chars, strip_ansi, shell_cmd, mcp_run_argv
+export first_n_chars, strip_ansi, shell_cmd, mcp_run_argv, mcp_cleanup_dap_sessions, mcp_parse_int_or
+
+fn mcp_cleanup_dap_sessions():
+    use app.mcp.dap_bridge.{dap_cleanup_all_sessions}
+    dap_cleanup_all_sessions()
 
 # --- Shell helper ---
-# Uses process_run (returns tuple). Note: val (a,b) = expr is broken
+# Uses process_run_bounded (returns tuple). Note: val (a,b) = expr is broken
 # in interpreter, so we use var + assignment destructuring instead.
 
 fn _mcp_detect_shell() -> text:
@@ -364,7 +371,7 @@ fn _mcp_detect_shell() -> text:
         var sh_out = ""
         var sh_err = ""
         var sh_rc: i64 = 0
-        (sh_out, sh_err, sh_rc) = process_run("sh", ["-c", "echo ok"])
+        (sh_out, sh_err, sh_rc) = process_run_bounded("sh", ["-c", "echo ok"], 5000, 4096)
         if sh_rc == 0 and sh_out.trim() == "ok":
             return "sh"
         return "cmd"
@@ -441,15 +448,20 @@ fn shell_cmd(command: text) -> (text, i64):
     if shell == "cmd":
         # Strip Unix timeout prefix — cmd.exe doesn't have coreutils timeout
         val cmd = _strip_timeout_prefix(command)
-        (stdout, stderr, code) = process_run("cmd", ["/C", cmd])
+        (stdout, stderr, code) = process_run_bounded(
+            "cmd", ["/C", cmd], _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
     elif shell == "sh":
         # Windows Git Bash: < /dev/null breaks piped commands, so omit it
-        (stdout, stderr, code) = process_run(shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command])
+        (stdout, stderr, code) = process_run_bounded(
+            shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command],
+            _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
     else:
-        (stdout, stderr, code) = process_run(shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command + " < /dev/null"])
+        (stdout, stderr, code) = process_run_bounded(
+            shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command + " < /dev/null"],
+            _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
     if stdout != "":
         stdout = strip_ansi(stdout)
-    (stdout, code)
+    (stdout, _mcp_normalize_process_exit(code, stderr))
 
 # Execute literal argv with bounded time and captured output. Public MCP fields
 # must never be reconstructed into a shell command.
@@ -462,6 +474,18 @@ fn mcp_run_argv(
     if output != "":
         output = strip_ansi(output)
     (output, _mcp_normalize_process_exit(code, stderr))
+
+# A client-supplied value placed into a child argv must not be read as an
+# option (leading '-') or truncated at a NUL byte.
+# @allow(primitive_api)
+# reason: public MCP argv safety predicate used by VCS tool handlers
+pub fn mcp_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
 
 fn _mcp_normalize_process_exit(code: i64, stderr: text) -> i64:
     if code == -1:
@@ -476,3 +500,20 @@ fn _mcp_normalize_process_exit(code: i64, stderr: text) -> i64:
 
 fn text_byte_len(s: text) -> i64:
     s.byte_len()
+
+# @allow(primitive_api)
+# reason: shared integer flag/header parser across lazy MCP handlers (avoids stdlib import)
+pub fn mcp_parse_int_or(s: text, default_val: i64) -> i64:
+    val t = s.trim()
+    if t == "" or t == "-":
+        return default_val
+    var i = 0
+    for ch in t:
+        if ch >= "0" and ch <= "9":
+            i = i + 1
+            continue
+        if i == 0 and ch == "-":
+            i = i + 1
+            continue
+        return default_val
+    int(t)

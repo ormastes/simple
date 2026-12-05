@@ -6,6 +6,36 @@
 # Callers that share a process group intentionally share its recovery lifetime;
 # use portable-session-exec.pl when an independently recoverable lane is needed.
 
+_portable_lock_load_host_lib() {
+  [ "${HOST_SHS_LOADED:-0}" != 1 ] || return 0
+  _pl_hl=""
+  if [ -n "${PORTABLE_LOCK_HOST_LIB_PATH:-}" ] && [ -r "${PORTABLE_LOCK_HOST_LIB_PATH}" ]; then
+    _pl_hl=${PORTABLE_LOCK_HOST_LIB_PATH}
+  elif [ -n "${PORTABLE_LOCK_ATOMIC_HELPER_PATH:-}" ] &&
+    [ -r "${PORTABLE_LOCK_ATOMIC_HELPER_PATH%/scripts/check/lib/*}/scripts/lib/host.shs" ]; then
+    _pl_hl="${PORTABLE_LOCK_ATOMIC_HELPER_PATH%/scripts/check/lib/*}/scripts/lib/host.shs"
+  else
+    for _pl_root in "${ROOT:-}" "${REPO_ROOT:-}" "${root:-}" "${repo_root:-}"; do
+      if [ -n "${_pl_root}" ] && [ -r "${_pl_root}/scripts/lib/host.shs" ]; then
+        _pl_hl="${_pl_root}/scripts/lib/host.shs"
+        break
+      fi
+    done
+    if [ -z "${_pl_hl}" ] && [ -r "scripts/lib/host.shs" ]; then
+      _pl_hl="scripts/lib/host.shs"
+    elif [ -z "${_pl_hl}" ]; then
+      _pl_git_root=$(git rev-parse --show-toplevel 2>/dev/null || :)
+      if [ -n "${_pl_git_root}" ] && [ -r "${_pl_git_root}/scripts/lib/host.shs" ]; then
+        _pl_hl="${_pl_git_root}/scripts/lib/host.shs"
+      fi
+    fi
+  fi
+  [ -n "${_pl_hl}" ] && [ -r "${_pl_hl}" ] || return 1
+  # shellcheck source=/dev/null
+  . "${_pl_hl}"
+}
+_portable_lock_load_host_lib || :
+
 portable_lock_manifest_value() {
   portable_lock_manifest_key=$1
   portable_lock_manifest_path=$2
@@ -301,18 +331,13 @@ portable_lock_recover_stale() {
   [ "${portable_lock_recover_admitted}" -eq 1 ]
 }
 
-# Owner PID liveness for orphan reaping. POSIX: kill -0. MSYS/Cygwin: also ask
-# the native process table, because kill -0 only sees MSYS pids.
+# Owner PID liveness for orphan reaping. Delegates to host_kill_pid PID 0
+# (POSIX kill -0, plus MSYS/Cygwin /proc/<pid>/winpid -> tasklist fallback).
 portable_lock_pid_alive() {
-  kill -0 "$1" 2>/dev/null && return 0
-  case "$(uname -s 2>/dev/null)" in
-    MINGW*|MSYS*|CYGWIN*)
-      portable_lock_winpid=$(cat "/proc/$1/winpid" 2>/dev/null || printf '%s' "$1")
-      tasklist //FI "PID eq ${portable_lock_winpid}" //NH 2>/dev/null |
-        grep -q "[[:space:]]${portable_lock_winpid}[[:space:]]" && return 0
-      ;;
-  esac
-  return 1
+  if [ "${HOST_SHS_LOADED:-0}" != 1 ]; then
+    _portable_lock_load_host_lib || return 0
+  fi
+  host_kill_pid "$1" 0 2>/dev/null
 }
 
 # A surviving worker may still write build outputs after its owner exits,

@@ -1,0 +1,90 @@
+# @req REQ-SSPEC-UNIT
+# Regression: the plugin fixture's unload destructor must observe the marker
+# path set through rt_env_set. On Windows the host setter updates the Win32
+# environment block while a bare CRT getenv() in the provider reads the CRT's
+# private copy, so the destructor silently wrote no marker and the unload-
+# evidence assertions in dynamic_versioned_negotiate_spec failed.
+use std.spec.*
+use std.sffi.dynamic.{DynLib}
+use std.platform.{temp_dir, is_windows, is_macos, lib_ext}
+use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_c_compiler}
+
+extern fn rt_process_run(command: text, args: [text]) -> (text, text, i64)
+extern fn rt_env_set(key: text, value: text) -> bool
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+
+val FIXTURE_SOURCE = "test/fixtures/sffi/plugin_entry_v1_fixture.c"
+
+fn fixture_dir() -> text:
+    temp_dir().replace("\\", "/") + "/simple-test-phase6-sffi"
+
+fn resolve_clang_compiler() -> text:
+    val resolved = test_kind_c_compiler()
+    val lower = resolved.lower()
+    if lower == "gcc" or lower.ends_with("/gcc") or lower.ends_with("\\gcc") or lower.ends_with("gcc.exe"):
+        return "clang"
+    if resolved == "cc" or resolved == "":
+        return "clang"
+    resolved
+
+fn build_marker_fixture(name: text) -> text:
+    val dir = fixture_dir()
+    expect(rt_dir_create(dir, true)).to_equal(true)
+    val path = "{dir}/{name}{lib_ext()}"
+    rt_file_delete(path)
+    val shared_flag = if is_macos(): "-dynamiclib" else: "-shared"
+    val compiler = resolve_clang_compiler()
+    var args = [shared_flag]
+    if not is_windows():
+        args.push("-fPIC")
+    args.push(FIXTURE_SOURCE)
+    args.push("-o")
+    args.push(path)
+    val (_out, err, code) = rt_process_run(compiler, args)
+    expect(code).to_equal(0)
+    expect(err).to_equal("")
+    path
+
+describe "plugin fixture unload marker":
+    it "writes the marker named through rt_env_set when the provider is closed":
+        step("Compile the unload fixture and set SIMPLE_PHASE6_UNLOAD_MARKER via rt_env_set")
+        val dir = fixture_dir()
+        val marker = "{dir}/env-visible.closed"
+        rt_file_delete(marker)
+        expect(rt_env_set("SIMPLE_PHASE6_UNLOAD_MARKER", marker)).to_equal(true)
+        val lib_path = build_marker_fixture("env-visible")
+
+        step("Load the compiled provider and verify the unload marker does not exist yet")
+        val loaded = unsafe(capabilities: [ffi]): DynLib.load_checked(lib_path)
+        expect(loaded.is_ok()).to_equal(true)
+        var library = loaded.unwrap()
+        expect(rt_file_exists(marker)).to_equal(false)
+
+        step("Close the provider and confirm the destructor observed rt_env_set and wrote the marker")
+        unsafe(capabilities: [ffi]): library.close()
+        val marker_written = rt_file_exists(marker)
+        rt_file_delete(marker)
+        rt_file_delete(lib_path)
+        expect(rt_env_set("SIMPLE_PHASE6_UNLOAD_MARKER", "")).to_equal(true)
+        expect(marker_written).to_equal(true)
+
+    it "writes no marker when the variable is cleared":
+        step("Set and then clear SIMPLE_PHASE6_UNLOAD_MARKER via rt_env_set")
+        val dir = fixture_dir()
+        val marker = "{dir}/env-cleared.closed"
+        rt_file_delete(marker)
+        expect(rt_env_set("SIMPLE_PHASE6_UNLOAD_MARKER", marker)).to_equal(true)
+        expect(rt_env_set("SIMPLE_PHASE6_UNLOAD_MARKER", "")).to_equal(true)
+        val lib_path = build_marker_fixture("env-cleared")
+
+        step("Load and close the provider and verify no unload marker is created")
+        val loaded = unsafe(capabilities: [ffi]): DynLib.load_checked(lib_path)
+        expect(loaded.is_ok()).to_equal(true)
+        var library = loaded.unwrap()
+        unsafe(capabilities: [ffi]): library.close()
+        val marker_written = rt_file_exists(marker)
+        rt_file_delete(marker)
+        rt_file_delete(lib_path)
+        expect(marker_written).to_equal(false)

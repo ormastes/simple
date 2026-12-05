@@ -1,0 +1,823 @@
+#!/bin/sh
+set -eu
+
+# Simple Interpreter (Normal) & Simple Interpreter (JIT) vs Bun & Python benchmark matrix.
+# Captures 3 axes per (workload, target):
+#   - Running Perf: cold_us, p50_us, p95_us, samples
+#   - Memory Usage: peak_rss_kib (Windows PeakWorkingSetSize / POSIX maxrss)
+#   - Storage Usage: runtime_bytes, artifact_bytes, scratch_bytes, residual_temp_bytes
+#
+# Targets (4):
+#   - simple_interp_normal : Simple with --no-jit (pure-Simple) + SIMPLE_EXECUTION_MODE=interpret
+#   - simple_interp_jit    : Simple with SIMPLE_EXECUTION_MODE=jit --jit-threshold=10 (pure-Simple)
+#   - bun                  : bun run <script.js>
+#   - python               : python3 <script.py> or python <script.py>
+#
+# Usage:
+#   sh scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs [options]
+#
+# Options:
+#   --runs N                measured warm rounds (default: 5, minimum: 3)
+#   --warmups N             unrecorded warmup rounds (default: 1)
+#   --quick                 preset: --runs 3 --warmups 1
+#   --out PATH              output SDN receipt path
+#   --simple-interp PATH    Simple interpreter binary override
+#   --help                  show this help
+
+usage() {
+    sed -n '16,26p' "$0"
+}
+
+RUNS=5
+WARMUPS=1
+OUT_PATH=""
+SIMPLE_INTERP_BIN="${SIMPLE_INTERP_BIN:-${SIMPLE_BINARY:-}}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --runs) RUNS=${2:?missing runs}; shift 2 ;;
+        --warmups) WARMUPS=${2:?missing warmups}; shift 2 ;;
+        --quick) RUNS=3; WARMUPS=1; shift ;;
+        --out) OUT_PATH=${2:?missing out path}; shift 2 ;;
+        --simple-interp) SIMPLE_INTERP_BIN=${2:?missing simple-interp}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+case "$RUNS:$WARMUPS" in
+    *[!0-9:]*|:*|*:) echo "error=invalid_count" >&2; exit 2 ;;
+esac
+[ "$RUNS" -ge 3 ] || { echo "error=runs_must_be_at_least_3" >&2; exit 2; }
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$ROOT"
+. "$ROOT/scripts/lib/host.shs"
+
+ARTIFACT_DIR="${INTERP_JIT_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/interp_jit_vs_bun_python}"
+[ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
+SCRATCH="$ARTIFACT_DIR/scratch"
+rm -rf "$SCRATCH"
+mkdir -p "$ARTIFACT_DIR" "$SCRATCH/src" "$SCRATCH/work" "$SCRATCH/tmp"
+mkdir -p "$(dirname -- "$OUT_PATH")"
+
+cleanup() {
+    rm -rf "$SCRATCH" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT HUP INT TERM
+
+HOST_OS=$(host_os 2>/dev/null) || HOST_OS=unknown
+HOST_ARCH=$(host_arch 2>/dev/null) || HOST_ARCH=unknown
+IS_WINDOWS=0
+if [ "$HOST_OS" = windows ]; then
+    IS_WINDOWS=1
+fi
+
+if [ "$IS_WINDOWS" = 1 ]; then
+    for _raw_d in \
+        "${LOCALAPPDATA:-}/Microsoft/WinGet/Links" \
+        "$HOME/.bun/bin" \
+        "$HOME/.cargo/bin"; do
+        [ -n "$_raw_d" ] || continue
+        _d=$(host_path_posix "$_raw_d" 2>/dev/null) || _d="$_raw_d"
+        [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d" ;; esac
+    done
+    export PATH
+fi
+
+tool_path() { command -v "$1" 2>/dev/null || :; }
+sha256_of() {
+    host_sha256_file "$1" 2>/dev/null || echo "unavailable"
+}
+bytes_of() {
+    if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi
+}
+dir_bytes_of() {
+    if [ -d "$1" ]; then
+        find "$1" -type f -exec wc -c {} + 2>/dev/null | awk '{sum += $1} END {printf "%d", sum + 0}'
+    elif [ -f "$1" ]; then
+        bytes_of "$1"
+    else
+        echo 0
+    fi
+}
+one_line() {
+    "$@" 2>&1 | grep -vE '^WARNING: this Rust-built Simple|^Build and use the pure-Simple' | sed -n '1p' | tr '\t\r"' '   '
+}
+native_path() {
+    host_path_native "$1" m
+}
+win_exec_path() {
+    case "$1" in
+        /*) _wep_abs="$1" ;;
+        */*) _wep_abs=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1") ;;
+        *) _wep_abs="$1" ;;
+    esac
+    host_path_native "$_wep_abs" w
+}
+
+# Resolve Simple interpreter binary (default to the requested seed when present)
+if [ -z "$SIMPLE_INTERP_BIN" ]; then
+    for _c in \
+        "/c/dev/keep/seeds/simple-local-20261129-lazy.exe" \
+        "C:/dev/keep/seeds/simple-local-20261129-lazy.exe" \
+        "$ROOT/bin/release/x86_64-pc-windows-gnu/simple.exe" \
+        "$ROOT/bin/release/x86_64-pc-windows-msvc/simple.exe" \
+        "$ROOT/bin/release/x86_64-unknown-linux-gnu/simple" \
+        "$ROOT/bin/simple"; do
+        if [ -x "$_c" ] && "$_c" --version >/dev/null 2>&1; then
+            SIMPLE_INTERP_BIN="$_c"
+            break
+        fi
+    done
+fi
+
+PYTHON_BIN=${PYTHON:-$(tool_path python3)}
+[ -n "$PYTHON_BIN" ] || PYTHON_BIN=$(tool_path python)
+BUN_BIN=${BUN:-$(tool_path bun)}
+
+TOOL_TSV="$SCRATCH/toolchains.tsv"
+METRICS_TSV="$SCRATCH/metrics.tsv"
+WIN_JOBS_TSV="$SCRATCH/win_jobs.tsv"
+: >"$TOOL_TSV"
+: >"$METRICS_TSV"
+: >"$WIN_JOBS_TSV"
+
+SIMPLE_IS_SEED=0
+SIMPLE_RT_BYTES=0
+if [ -n "$SIMPLE_INTERP_BIN" ] && [ -x "$SIMPLE_INTERP_BIN" ]; then
+    _si_real=$(CDPATH= cd -- "$(dirname -- "$SIMPLE_INTERP_BIN")" && pwd -P)/$(basename -- "$SIMPLE_INTERP_BIN")
+    _si_sha=$(sha256_of "$_si_real")
+    _si_ver=$(one_line "$_si_real" --version)
+    SIMPLE_RT_BYTES=$(bytes_of "$_si_real")
+    if "$_si_real" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
+        SIMPLE_IS_SEED=1
+        _adm_norm="diagnostic-seed-interp"
+        _adm_jit="diagnostic-seed-jit"
+    else
+        SIMPLE_IS_SEED=0
+        _adm_norm="pure-simple-interp"
+        _adm_jit="pure-simple-jit"
+    fi
+    printf 'simple_interp_normal\tavailable\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_si_real" "$_si_sha" "$_si_ver" "$_adm_norm" "$SIMPLE_RT_BYTES" >>"$TOOL_TSV"
+    printf 'simple_interp_jit\tavailable\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_si_real" "$_si_sha" "$_si_ver" "$_adm_jit" "$SIMPLE_RT_BYTES" >>"$TOOL_TSV"
+    SIMPLE_INTERP_BIN="$_si_real"
+else
+    printf 'simple_interp_normal\tunavailable\tunavailable\tunavailable\tunavailable\tinterpreter-not-found\t0\n' >>"$TOOL_TSV"
+    printf 'simple_interp_jit\tunavailable\tunavailable\tunavailable\tunavailable\tinterpreter-not-found\t0\n' >>"$TOOL_TSV"
+fi
+
+BUN_RT_BYTES=0
+if [ -n "$BUN_BIN" ] && [ -x "$BUN_BIN" ]; then
+    _b_real=$(CDPATH= cd -- "$(dirname -- "$BUN_BIN")" && pwd -P)/$(basename -- "$BUN_BIN")
+    BUN_RT_BYTES=$(bytes_of "$_b_real")
+    printf 'bun\tavailable\t%s\t%s\t%s\tdetected\t%s\n' \
+        "$_b_real" "$(sha256_of "$_b_real")" "$(one_line "$_b_real" --version)" "$BUN_RT_BYTES" >>"$TOOL_TSV"
+    BUN_BIN="$_b_real"
+else
+    printf 'bun\tunavailable\tunavailable\tunavailable\tunavailable\ttoolchain-not-found\t0\n' >>"$TOOL_TSV"
+fi
+
+PY_RT_BYTES=0
+if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+    _p_real=$(CDPATH= cd -- "$(dirname -- "$PYTHON_BIN")" && pwd -P)/$(basename -- "$PYTHON_BIN")
+    PY_RT_BYTES=$(bytes_of "$_p_real")
+    printf 'python\tavailable\t%s\t%s\t%s\tdetected\t%s\n' \
+        "$_p_real" "$(sha256_of "$_p_real")" "$(one_line "$_p_real" --version)" "$PY_RT_BYTES" >>"$TOOL_TSV"
+    PYTHON_BIN="$_p_real"
+else
+    printf 'python\tunavailable\tunavailable\tunavailable\tunavailable\ttoolchain-not-found\t0\n' >>"$TOOL_TSV"
+fi
+
+is_avail() {
+    awk -F '\t' -v l="$1" '$1==l {exit !($2=="available")}' "$TOOL_TSV"
+}
+tool_reason() {
+    awk -F '\t' -v l="$1" '$1==l {print $6; exit}' "$TOOL_TSV"
+}
+target_rt_bytes() {
+    awk -F '\t' -v l="$1" '$1==l {print $7; exit}' "$TOOL_TSV"
+}
+
+if [ "$IS_WINDOWS" != 1 ]; then
+    case "$(date +%N)" in
+        *N*|"") echo "error=no_nanosecond_clock: date +%N is unsupported; POSIX rows need it" >&2; exit 2 ;;
+    esac
+fi
+
+run_posix_timed_samples() {
+    _exe=$1; _args_str=$2; _expected=$3; _warmups=$4; _runs=$5; _cwd=$6; _env_kv=$7; _forbid_demote=$8
+    _samples="$SCRATCH/posix.samples"
+    : >"$_samples"
+    _cold=0; _max_kib=0; _i=0
+    _total=$((_warmups + _runs))
+    while [ "$_i" -lt "$_total" ]; do
+        _tf="$SCRATCH/posix.time"
+        _of="$SCRATCH/posix.out"
+        _ef="$SCRATCH/posix.err"
+        _rc=0
+        # Wall time comes from a nanosecond clock around the run: GNU time's %e
+        # has 10 ms resolution, which recorded p50=0 for bun and rounded every
+        # interpreter row to a 10 ms step (measured 2026-11-30). %M stays the
+        # peak-RSS source.
+        _t0=$(date +%s%N)
+        (
+            cd "$_cwd"
+            if [ -n "$_env_kv" ]; then
+                OLDIFS=$IFS; IFS=';'; for _p in $_env_kv; do [ -n "$_p" ] && export "$_p"; done; IFS=$OLDIFS
+            fi
+            /usr/bin/time -f '%M' -o "$_tf" sh -c "exec \"$_exe\" $_args_str" >"$_of" 2>"$_ef"
+        ) || _rc=$?
+        _t1=$(date +%s%N)
+        if [ "$_rc" -ne 0 ]; then
+            echo "FAIL|exit_$_rc"; return 0
+        fi
+        if [ "$_forbid_demote" = "1" ] && grep -q '\[engine-demotion\]' "$_ef" 2>/dev/null; then
+            echo "FAIL|jit_engine_demotion"; return 0
+        fi
+        _got=$(tr -d '\r\n' <"$_of")
+        if [ "$_expected" = "__EMPTY__" ] && [ -n "$_got" ]; then
+            echo "FAIL|expected_empty"; return 0
+        elif [ "$_expected" != "__ANY__" ] && [ "$_expected" != "__EMPTY__" ] && [ "$_got" != "$_expected" ]; then
+            echo "FAIL|checksum_mismatch"; return 0
+        fi
+        _us=$(( (_t1 - _t0) / 1000 ))
+        _kib=$(tail -n 1 "$_tf" | tr -d ' \r')
+        [ "$_cold" -eq 0 ] && _cold=$_us
+        [ "$_kib" -gt "$_max_kib" ] && _max_kib=$_kib
+        if [ "$_i" -ge "$_warmups" ]; then
+            printf '%s\n' "$_us" >>"$_samples"
+        fi
+        _i=$((_i + 1))
+    done
+    _p50=$(sort -n "$_samples" | sed -n "$((( _runs + 1 ) / 2))p")
+    _p95=$(sort -n "$_samples" | sed -n "$((( _runs * 95 + 99 ) / 100))p")
+    echo "OK|$_cold|$_p50|$_p95|$_max_kib"
+}
+
+record_metric() {
+    # workload target phase status samples cold_us p50_us p95_us peak_rss_kib runtime_bytes artifact_bytes scratch_bytes residual_temp_bytes checksum reason
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >>"$METRICS_TSV"
+}
+
+# ── Generate 8 Checksum-Verified Workloads ────────────────────────────────────
+SRC_DIR="$SCRATCH/src"
+
+# 1) startup_noop
+printf 'fn main():\n    pass\n' >"$SRC_DIR/noop.spl"
+printf 'export {};\n' >"$SRC_DIR/noop.js"
+printf 'pass\n' >"$SRC_DIR/noop.py"
+
+# 2) startup_hello
+printf 'fn main():\n    print "hello"\n' >"$SRC_DIR/hello.spl"
+printf 'console.log("hello");\n' >"$SRC_DIR/hello.js"
+printf 'print("hello")\n' >"$SRC_DIR/hello.py"
+
+# 3) run_int_loop (Park-Miller LCG 2,000,000 iters -> lcg_2m=477511824)
+cat >"$SRC_DIR/int_loop.spl" <<'EOF'
+fn main():
+    var s: i64 = 1234567
+    var i: i64 = 0
+    while i < 2000000:
+        s = (s * 48271) % 2147483647
+        i = i + 1
+    print "lcg_2m={s}"
+EOF
+cat >"$SRC_DIR/int_loop.js" <<'EOF'
+let s = 1234567;
+for (let i = 0; i < 2000000; i++) s = (s * 48271) % 2147483647;
+console.log(`lcg_2m=${s}`);
+EOF
+cat >"$SRC_DIR/int_loop.py" <<'EOF'
+s = 1234567
+for _ in range(2000000):
+    s = (s * 48271) % 2147483647
+print(f"lcg_2m={s}")
+EOF
+
+# 4) run_fib (fib(28) recursive -> fib28=317811)
+cat >"$SRC_DIR/fib.spl" <<'EOF'
+fn fib(n: i64) -> i64:
+    if n <= 1:
+        return n
+    fib(n - 1) + fib(n - 2)
+fn main():
+    val r = fib(28)
+    print "fib28={r}"
+EOF
+cat >"$SRC_DIR/fib.js" <<'EOF'
+function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+console.log(`fib28=${fib(28)}`);
+EOF
+cat >"$SRC_DIR/fib.py" <<'EOF'
+def fib(n):
+    return n if n <= 1 else fib(n - 1) + fib(n - 2)
+print(f"fib28={fib(28)}")
+EOF
+
+# 5) run_array_sum (100,000 elements LCG sum)
+cat >"$SRC_DIR/array_sum.spl" <<'EOF'
+fn main():
+    var arr: [i64] = []
+    var s: i64 = 1234567
+    var i: i64 = 0
+    while i < 100000:
+        s = (s * 48271) % 2147483647
+        arr.push(s % 997)
+        i = i + 1
+    var sum: i64 = 0
+    var j: i64 = 0
+    while j < arr.len():
+        sum = sum + arr[j]
+        j = j + 1
+    print "arr_sum={sum}"
+EOF
+cat >"$SRC_DIR/array_sum.js" <<'EOF'
+const arr = [];
+let s = 1234567;
+for (let i = 0; i < 100000; i++) {
+  s = (s * 48271) % 2147483647;
+  arr.push(s % 997);
+}
+let sum = 0;
+for (let j = 0; j < arr.length; j++) sum += arr[j];
+console.log(`arr_sum=${sum}`);
+EOF
+cat >"$SRC_DIR/array_sum.py" <<'EOF'
+arr = []
+s = 1234567
+for _ in range(100000):
+    s = (s * 48271) % 2147483647
+    arr.append(s % 997)
+print(f"arr_sum={sum(arr)}")
+EOF
+
+# 6) run_dict_struct (2,000 dict/struct key-value upserts & lookups -> dict_struct=48751000)
+cat >"$SRC_DIR/dict_struct.spl" <<'EOF'
+struct KvPair:
+    k: text
+    v: i64
+
+fn main():
+    var d: {text: i64} = {}
+    var i: i64 = 0
+    while i < 2000:
+        val key = "k_{i % 250}"
+        d[key] = (i * 13 + 7) % 1000003
+        i = i + 1
+    var sum: i64 = 0
+    var j: i64 = 0
+    while j < 2000:
+        val key = "k_{j % 250}"
+        val p = KvPair(k: key, v: d[key] ?? 0)
+        sum = sum + p.v
+        j = j + 1
+    print "dict_struct={sum}"
+EOF
+cat >"$SRC_DIR/dict_struct.js" <<'EOF'
+const d = Object.create(null);
+for (let i = 0; i < 2000; i++) {
+  const key = `k_${i % 250}`;
+  d[key] = (i * 13 + 7) % 1000003;
+}
+let sum = 0;
+for (let j = 0; j < 2000; j++) {
+  const key = `k_${j % 250}`;
+  const p = { k: key, v: d[key] ?? 0 };
+  sum += p.v;
+}
+console.log(`dict_struct=${sum}`);
+EOF
+cat >"$SRC_DIR/dict_struct.py" <<'EOF'
+d = {}
+for i in range(2000):
+    key = f"k_{i % 250}"
+    d[key] = (i * 13 + 7) % 1000003
+total = 0
+for j in range(2000):
+    key = f"k_{j % 250}"
+    p = {"k": key, "v": d.get(key, 0)}
+    total += p["v"]
+print(f"dict_struct={total}")
+EOF
+
+# 7) run_string_build (10,000 string appends + interpolation -> str_len=40000)
+cat >"$SRC_DIR/str_build.spl" <<'EOF'
+fn main():
+    var s = ""
+    var i: i64 = 0
+    while i < 10000:
+        s = "{s}ab12"
+        i = i + 1
+    print "str_len={s.len()}"
+EOF
+cat >"$SRC_DIR/str_build.js" <<'EOF'
+let s = "";
+for (let i = 0; i < 10000; i++) s = `${s}ab12`;
+console.log(`str_len=${s.length}`);
+EOF
+cat >"$SRC_DIR/str_build.py" <<'EOF'
+s = ""
+for _ in range(10000):
+    s = f"{s}ab12"
+print(f"str_len={len(s)}")
+EOF
+
+# 8) run_hot_call_jit (50,000 calls to hot arithmetic kernel function step_kernel(x))
+cat >"$SRC_DIR/hot_call.spl" <<'EOF'
+fn step_kernel(x: i64) -> i64:
+    ((x * 48271) + 12345) % 2147483647
+
+fn main():
+    var x: i64 = 98765
+    var i: i64 = 0
+    while i < 50000:
+        x = step_kernel(x)
+        i = i + 1
+    print "hot_jit={x}"
+EOF
+cat >"$SRC_DIR/hot_call.js" <<'EOF'
+function stepKernel(x) {
+  return ((x * 48271) + 12345) % 2147483647;
+}
+let x = 98765;
+for (let i = 0; i < 50000; i++) x = stepKernel(x);
+console.log(`hot_jit=${x}`);
+EOF
+cat >"$SRC_DIR/hot_call.py" <<'EOF'
+def step_kernel(x):
+    return ((x * 48271) + 12345) % 2147483647
+
+x = 98765
+for _ in range(50000):
+    x = step_kernel(x)
+print(f"hot_jit={x}")
+EOF
+
+if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+    ORACLE_HELLO="hello"
+    ORACLE_INT=$("$PYTHON_BIN" "$SRC_DIR/int_loop.py" | tr -d '\r')
+    ORACLE_FIB=$("$PYTHON_BIN" "$SRC_DIR/fib.py" | tr -d '\r')
+    ORACLE_ARR=$("$PYTHON_BIN" "$SRC_DIR/array_sum.py" | tr -d '\r')
+    ORACLE_DICT=$("$PYTHON_BIN" "$SRC_DIR/dict_struct.py" | tr -d '\r')
+    ORACLE_STR=$("$PYTHON_BIN" "$SRC_DIR/str_build.py" | tr -d '\r')
+    ORACLE_HOT=$("$PYTHON_BIN" "$SRC_DIR/hot_call.py" | tr -d '\r')
+else
+    ORACLE_HELLO="hello"
+    ORACLE_INT="lcg_2m=477511824"
+    ORACLE_FIB="fib28=317811"
+    ORACLE_ARR="arr_sum=49925739"
+    ORACLE_DICT="dict_struct=48751000"
+    ORACLE_STR="str_len=40000"
+    ORACLE_HOT="hot_jit=415519914"
+fi
+
+echo "oracles: int=$ORACLE_INT fib=$ORACLE_FIB arr=$ORACLE_ARR dict=$ORACLE_DICT str=$ORACLE_STR hot=$ORACLE_HOT"
+
+    if [ "$IS_WINDOWS" = 1 ]; then
+        _m_root=$(native_path "$ROOT")
+        _w_root=$(win_exec_path "$ROOT")
+        _m_scratch=$(native_path "$SCRATCH")
+        _w_scratch=$(win_exec_path "$SCRATCH")
+        _w_simple=""
+        [ -n "$SIMPLE_INTERP_BIN" ] && _w_simple=$(win_exec_path "$SIMPLE_INTERP_BIN")
+        _w_bun=""
+        [ -n "$BUN_BIN" ] && _w_bun=$(win_exec_path "$BUN_BIN")
+        _w_py=""
+        [ -n "$PYTHON_BIN" ] && _w_py=$(win_exec_path "$PYTHON_BIN")
+    fi
+
+AVAIL_simple_interp_normal=0; REASON_simple_interp_normal="interpreter-not-found"; RT_simple_interp_normal=0
+AVAIL_simple_interp_jit=0; REASON_simple_interp_jit="interpreter-not-found"; RT_simple_interp_jit=0
+AVAIL_bun=0; REASON_bun="toolchain-not-found"; RT_bun=0
+AVAIL_python=0; REASON_python="toolchain-not-found"; RT_python=0
+
+if [ -n "$SIMPLE_INTERP_BIN" ] && [ -x "$SIMPLE_INTERP_BIN" ]; then
+    AVAIL_simple_interp_normal=1; REASON_simple_interp_normal="measured"; RT_simple_interp_normal=$SIMPLE_RT_BYTES
+    AVAIL_simple_interp_jit=1; REASON_simple_interp_jit="measured"; RT_simple_interp_jit=$SIMPLE_RT_BYTES
+fi
+if [ -n "$BUN_BIN" ] && [ -x "$BUN_BIN" ]; then
+    AVAIL_bun=1; REASON_bun="measured"; RT_bun=$BUN_RT_BYTES
+fi
+if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+    AVAIL_python=1; REASON_python="measured"; RT_python=$PY_RT_BYTES
+fi
+
+schedule_or_run_target() {
+    _wk=$1; _base=$2; _target=$3; _phase=$4; _exp=$5; _chk_label=$6
+    eval "_avail=\$AVAIL_${_target}; _unavail_reason=\$REASON_${_target}; _rt_bytes=\$RT_${_target}"
+    _run_tmp="$SCRATCH/tmp/${_wk}_${_target}"
+    _run_work="$SCRATCH/work/${_wk}_${_target}"
+    mkdir -p "$_run_tmp" "$_run_work"
+    _exe=""
+    _args=""
+    _env=""
+    _src_bytes=0
+    _forbid_demote=0
+
+    if [ "$_avail" = 1 ]; then
+        if [ "$IS_WINDOWS" = 1 ]; then
+            _m_tmp="${_m_scratch}/tmp/${_wk}_${_target}"
+            _m_lib="${_m_root}/src"
+            _wtmp="${_w_scratch}\\tmp\\${_wk}_${_target}"
+            _wcwd="${_w_scratch}\\work\\${_wk}_${_target}"
+        else
+            _m_tmp="$_run_tmp"
+            _m_lib="$ROOT/src"
+        fi
+        case "$_target" in
+            simple_interp_normal)
+                _src_file="$SRC_DIR/${_base}.spl"
+                _src_bytes=$(wc -c <"$_src_file" | tr -d ' ')
+                if [ "$IS_WINDOWS" = 1 ]; then
+                    _m_src="${_m_scratch}/src/${_base}.spl"
+                    _exe="$_w_simple"
+                else
+                    _m_src="$_src_file"
+                    _exe="$SIMPLE_INTERP_BIN"
+                fi
+                if [ "$SIMPLE_IS_SEED" = 1 ]; then
+                    _args="run \"$_m_src\""
+                else
+                    _args="--no-jit run \"$_m_src\""
+                fi
+                _env="SIMPLE_LIB=${_m_lib};SIMPLE_EXECUTION_MODE=interpret;SIMPLE_NO_JIT=1;TMP=${_m_tmp};TEMP=${_m_tmp};TMPDIR=${_m_tmp}"
+                ;;
+            simple_interp_jit)
+                _src_file="$SRC_DIR/${_base}.spl"
+                _src_bytes=$(wc -c <"$_src_file" | tr -d ' ')
+                if [ "$IS_WINDOWS" = 1 ]; then
+                    _m_src="${_m_scratch}/src/${_base}.spl"
+                    _exe="$_w_simple"
+                else
+                    _m_src="$_src_file"
+                    _exe="$SIMPLE_INTERP_BIN"
+                fi
+                if [ "$SIMPLE_IS_SEED" = 1 ]; then
+                    _args="run \"$_m_src\""
+                else
+                    _args="--jit-threshold=10 run \"$_m_src\""
+                fi
+                _env="SIMPLE_LIB=${_m_lib};SIMPLE_EXECUTION_MODE=jit;TMP=${_m_tmp};TEMP=${_m_tmp};TMPDIR=${_m_tmp}"
+                _forbid_demote=1
+                ;;
+            bun)
+                _src_file="$SRC_DIR/${_base}.js"
+                _src_bytes=$(wc -c <"$_src_file" | tr -d ' ')
+                if [ "$IS_WINDOWS" = 1 ]; then
+                    _m_src="${_m_scratch}/src/${_base}.js"
+                    _exe="$_w_bun"
+                else
+                    _m_src="$_src_file"
+                    _exe="$BUN_BIN"
+                fi
+                _args="run \"$_m_src\""
+                _env="TMP=${_m_tmp};TEMP=${_m_tmp};TMPDIR=${_m_tmp}"
+                ;;
+            python)
+                _src_file="$SRC_DIR/${_base}.py"
+                _src_bytes=$(wc -c <"$_src_file" | tr -d ' ')
+                if [ "$IS_WINDOWS" = 1 ]; then
+                    _m_src="${_m_scratch}/src/${_base}.py"
+                    _exe="$_w_py"
+                else
+                    _m_src="$_src_file"
+                    _exe="$PYTHON_BIN"
+                fi
+                _args="\"$_m_src\""
+                _env="TMP=${_m_tmp};TEMP=${_m_tmp};TMPDIR=${_m_tmp}"
+                ;;
+        esac
+    else
+        if [ "$IS_WINDOWS" = 1 ]; then
+            _wtmp="${_w_scratch}\\tmp\\${_wk}_${_target}"
+            _wcwd="${_w_scratch}\\work\\${_wk}_${_target}"
+        fi
+    fi
+
+    if [ "$IS_WINDOWS" = 1 ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_wk" "$_target" "$_phase" "$_avail" "$_unavail_reason" "$_exe" "$_args" "$_exp" "$_chk_label" "$_wcwd" "$_wtmp" "$_env" "$_forbid_demote" "$_rt_bytes" "$_src_bytes" >>"$WIN_JOBS_TSV"
+        return 0
+    fi
+
+    if [ "$_avail" = 0 ]; then
+        record_metric "$_wk" "$_target" "$_phase" "unavailable" 0 0 0 0 0 "$_rt_bytes" 0 0 0 "$_chk_label" "$_unavail_reason"
+        return 0
+    fi
+
+    _res=$(run_posix_timed_samples "$_exe" "$_args" "$_exp" "$WARMUPS" "$RUNS" "$_run_work" "$_env" "$_forbid_demote")
+    _work_bytes=$(dir_bytes_of "$_run_work")
+    _tmp_left=$(dir_bytes_of "$_run_tmp")
+    _art_bytes=$_work_bytes
+    _scratch_bytes=$((_src_bytes + _tmp_left + _work_bytes))
+    _residual_bytes=$_tmp_left
+
+    case "$_res" in
+        OK\|*)
+            IFS='|' read -r _st _cold _p50 _p95 _rss <<EOF
+$_res
+EOF
+            record_metric "$_wk" "$_target" "$_phase" "complete" "$RUNS" "$_cold" "$_p50" "$_p95" "$_rss" "$_rt_bytes" "$_art_bytes" "$_scratch_bytes" "$_residual_bytes" "$_chk_label" "measured"
+            ;;
+        *)
+            record_metric "$_wk" "$_target" "$_phase" "failed" 0 0 0 0 0 "$_rt_bytes" "$_art_bytes" "$_scratch_bytes" "$_residual_bytes" "$_chk_label" "${_res#FAIL|}"
+            ;;
+    esac
+}
+
+run_workload() {
+    _wk=$1; _base=$2; _phase=$3; _exp=$4; _chk_label=$5
+    for _t in simple_interp_normal simple_interp_jit bun python; do
+        schedule_or_run_target "$_wk" "$_base" "$_t" "$_phase" "$_exp" "$_chk_label"
+    done
+}
+
+run_workload "startup_noop" "noop" "startup" "__EMPTY__" "empty"
+run_workload "startup_hello" "hello" "startup" "$ORACLE_HELLO" "$ORACLE_HELLO"
+run_workload "run_int_loop" "int_loop" "run" "$ORACLE_INT" "$ORACLE_INT"
+run_workload "run_fib" "fib" "run" "$ORACLE_FIB" "$ORACLE_FIB"
+run_workload "run_array_sum" "array_sum" "run" "$ORACLE_ARR" "$ORACLE_ARR"
+run_workload "run_dict_struct" "dict_struct" "run" "$ORACLE_DICT" "$ORACLE_DICT"
+run_workload "run_string_build" "str_build" "run" "$ORACLE_STR" "$ORACLE_STR"
+run_workload "run_hot_call_jit" "hot_call" "run" "$ORACLE_HOT" "$ORACLE_HOT"
+
+if [ "$IS_WINDOWS" = 1 ]; then
+    WIN_PS1="$SCRATCH/win_bench.ps1"
+    cat >"$WIN_PS1" <<'PSEOF'
+param(
+    [string]$JobsPath,
+    [string]$OutMetricsPath,
+    [int]$Warmups,
+    [int]$Runs
+)
+$ErrorActionPreference = "Stop"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BmMem {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PMC {
+    public uint cb;
+    public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize;
+    public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage;
+    public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage;
+    public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage;
+    public UIntPtr PeakPagefileUsage;
+  }
+  [DllImport("psapi.dll", SetLastError=true)]
+  public static extern bool GetProcessMemoryInfo(IntPtr h, out PMC c, uint cb);
+  public static ulong Peak(IntPtr h) {
+    PMC c;
+    c.cb = (uint)Marshal.SizeOf(typeof(PMC));
+    if (!GetProcessMemoryInfo(h, out c, c.cb)) return 0;
+    return (ulong)c.PeakWorkingSetSize;
+  }
+}
+"@
+
+function DirBytes([string]$d) {
+    if (-not (Test-Path -LiteralPath $d)) { return [int64]0 }
+    $sum = (Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $sum) { return [int64]0 }
+    return [int64]$sum
+}
+
+function RunOnce([string]$exe, [string]$argsStr, [string]$cwd, [string]$envStr) {
+    $si = New-Object System.Diagnostics.ProcessStartInfo
+    $si.FileName = $exe
+    $si.Arguments = $argsStr
+    $si.WorkingDirectory = $cwd
+    $si.UseShellExecute = $false
+    $si.RedirectStandardOutput = $true
+    $si.RedirectStandardError = $true
+    if ($envStr -and $envStr.Trim() -ne "") {
+        foreach ($pair in $envStr.Split(";")) {
+            $idx = $pair.IndexOf("=")
+            if ($idx -gt 0) {
+                $k = $pair.Substring(0, $idx)
+                $v = $pair.Substring($idx + 1)
+                $si.EnvironmentVariables[$k] = $v
+            }
+        }
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = [System.Diagnostics.Process]::Start($si)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEnd()
+    $err = $errTask.GetAwaiter().GetResult()
+    $p.WaitForExit()
+    $sw.Stop()
+    $peak = [BmMem]::Peak($p.Handle)
+    $us = [math]::Max(1, [math]::Round($sw.Elapsed.TotalMilliseconds * 1000.0))
+    $kib = [math]::Max(1, [math]::Floor($peak / 1024))
+    return @{ code = $p.ExitCode; out = $out.Trim(); err = $err.Trim(); us = [int64]$us; kib = [int64]$kib }
+}
+
+$lines = [System.IO.File]::ReadAllLines($JobsPath)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($OutMetricsPath, "", $utf8NoBom)
+foreach ($line in $lines) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $f = $line.Split("`t")
+    $wk = $f[0]; $target = $f[1]; $phase = $f[2]; $avail = $f[3]; $unavailReason = $f[4]
+    $exe = $f[5]; $argsStr = $f[6]; $exp = $f[7]; $chkLabel = $f[8]
+    $cwd = $f[9]; $tmpDir = $f[10]; $envStr = $f[11]; $noDemote = $f[12]
+    $rtBytes = [int64]$f[13]; $srcBytes = [int64]$f[14]
+
+    if ($avail -ne "1") {
+        $row = "$wk`t$target`t$phase`tunavailable`t0`t0`t0`t0`t0`t$rtBytes`t0`t0`t0`t$chkLabel`t$unavailReason"
+        [System.IO.File]::AppendAllText($OutMetricsPath, $row + "`n", $utf8NoBom)
+        continue
+    }
+
+    $coldUs = [int64]0
+    $maxKib = [int64]0
+    $samples = New-Object System.Collections.Generic.List[int64]
+    $failReason = ""
+    $peakTmpBytes = [int64]0
+
+    for ($i = 0; $i -lt $Warmups; $i++) {
+        $r = RunOnce $exe $argsStr $cwd $envStr
+        $tb = DirBytes $tmpDir
+        if ($tb -gt $peakTmpBytes) { $peakTmpBytes = $tb }
+        if ($r.code -ne 0) { $failReason = "exit_" + $r.code; break }
+        if ($noDemote -eq "1" -and $r.err -match "\[engine-demotion\]") { $failReason = "jit_engine_demotion"; break }
+        if ($exp -eq "__EMPTY__" -and $r.out -ne "") { $failReason = "expected_empty_got_" + ($r.out -replace "\s+", "_"); break }
+        if ($exp -ne "__ANY__" -and $exp -ne "__EMPTY__" -and $r.out -ne $exp) { $failReason = "checksum_mismatch_got_" + ($r.out -replace "\s+", "_"); break }
+        if ($i -eq 0) { $coldUs = $r.us }
+        if ($r.kib -gt $maxKib) { $maxKib = $r.kib }
+    }
+
+    if ($failReason -eq "") {
+        for ($i = 0; $i -lt $Runs; $i++) {
+            $r = RunOnce $exe $argsStr $cwd $envStr
+            $tb = DirBytes $tmpDir
+            if ($tb -gt $peakTmpBytes) { $peakTmpBytes = $tb }
+            if ($r.code -ne 0) { $failReason = "exit_" + $r.code; break }
+            if ($noDemote -eq "1" -and $r.err -match "\[engine-demotion\]") { $failReason = "jit_engine_demotion"; break }
+            if ($exp -eq "__EMPTY__" -and $r.out -ne "") { $failReason = "expected_empty_got_" + ($r.out -replace "\s+", "_"); break }
+            if ($exp -ne "__ANY__" -and $exp -ne "__EMPTY__" -and $r.out -ne $exp) { $failReason = "checksum_mismatch_got_" + ($r.out -replace "\s+", "_"); break }
+            if ($coldUs -eq 0) { $coldUs = $r.us }
+            if ($r.kib -gt $maxKib) { $maxKib = $r.kib }
+            $samples.Add($r.us)
+        }
+    }
+
+    $workBytes = DirBytes $cwd
+    $tmpLeft = DirBytes $tmpDir
+    $artBytes = $workBytes
+    $scratchBytes = $srcBytes + [math]::Max($peakTmpBytes, $tmpLeft) + $workBytes
+    $residualBytes = $tmpLeft
+
+    if ($failReason -eq "") {
+        $sorted = $samples.ToArray() | Sort-Object
+        $p50Idx = [math]::Floor(($sorted.Count - 1) / 2)
+        $p95Idx = [math]::Min($sorted.Count - 1, [math]::Floor(($sorted.Count * 95 + 99) / 100) - 1)
+        if ($p95Idx -lt 0) { $p95Idx = 0 }
+        $p50 = $sorted[$p50Idx]
+        $p95 = $sorted[$p95Idx]
+        $row = "$wk`t$target`t$phase`tcomplete`t$Runs`t$coldUs`t$p50`t$p95`t$maxKib`t$rtBytes`t$artBytes`t$scratchBytes`t$residualBytes`t$chkLabel`tmeasured"
+    } else {
+        $row = "$wk`t$target`t$phase`tfailed`t0`t0`t0`t0`t0`t$rtBytes`t$artBytes`t$scratchBytes`t$residualBytes`t$chkLabel`t$failReason"
+    }
+    [System.IO.File]::AppendAllText($OutMetricsPath, $row + "`n", $utf8NoBom)
+    Write-Output "done=$wk/$target p50=$p50 rss=$maxKib"
+}
+PSEOF
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(win_exec_path "$WIN_PS1")" \
+        -JobsPath "$(win_exec_path "$WIN_JOBS_TSV")" \
+        -OutMetricsPath "$(win_exec_path "$METRICS_TSV")" \
+        -Warmups "$WARMUPS" \
+        -Runs "$RUNS"
+fi
+
+{
+    echo "# Interpreter (Normal) & Interpreter (JIT) vs Bun & Python perf receipt (SDN)"
+    echo "schema: interp-jit-vs-bun-python-v1"
+    echo "host_os: \"$HOST_OS\""
+    echo "host_arch: \"$HOST_ARCH\""
+    echo "runs: $RUNS"
+    echo "warmups: $WARMUPS"
+    echo ""
+    echo "toolchains |target, status, binary_path, sha256, version, admission, runtime_bytes|"
+    tab=$(printf '\t')
+    while IFS="$tab" read -r _t _st _bp _sha _ver _adm _sz; do
+        echo "    $_t, $_st, \"$_bp\", \"$_sha\", \"$_ver\", \"$_adm\", $_sz"
+    done <"$TOOL_TSV"
+    echo ""
+    echo "metrics |workload, target, phase, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, runtime_bytes, artifact_bytes, scratch_bytes, residual_temp_bytes, checksum, reason|"
+    while IFS="$tab" read -r _wk _t _ph _st _n _cold _p50 _p95 _rss _rtb _ab _sb _resb _chk _rsn; do
+        echo "    $_wk, $_t, $_ph, $_st, $_n, $_cold, $_p50, $_p95, $_rss, $_rtb, $_ab, $_sb, $_resb, \"$_chk\", \"$_rsn\""
+    done <"$METRICS_TSV"
+} >"$OUT_PATH"
+
+echo "receipt=$OUT_PATH"
+echo "toolchains_count=$(wc -l <"$TOOL_TSV" | tr -d ' ')"
+echo "metrics_count=$(wc -l <"$METRICS_TSV" | tr -d ' ')"

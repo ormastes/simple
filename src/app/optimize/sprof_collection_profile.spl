@@ -4,7 +4,10 @@
 
 use app.optimize.sprof_loader.{
     SprofCounterRecord, sprof_counter_record_valid,
-    sprof_load_profile_text, sprof_serialize_record
+    sprof_load_profile_text, sprof_serialize_record, sprof_load_data_observations
+}
+use std.common.trace.data.data_observation_contracts.{
+    DataObservationV1, DataObservationKindV1, DataCollectionOpV1, DataMetricStateV1
 }
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveSetObservation, AdaptiveSetWorkloadProfile, AdaptiveTextSet,
@@ -770,6 +773,45 @@ fn sprof_indexed_collection_metric_stats(
         return _empty_collection_metric_stats()
     index.summaries[position]
 
+fn _data_op_metric_name(op: DataCollectionOpV1) -> text:
+    match op:
+        case DataCollectionOpV1.Lookup: "lookup_count"
+        case DataCollectionOpV1.Insert: "collection_size"
+        case DataCollectionOpV1.Remove: "materialization_count"
+        case DataCollectionOpV1.Iterate: "loop_trip_count"
+        case DataCollectionOpV1.Resize: "collection_size"
+        case DataCollectionOpV1.None: ""
+
+fn sprof_ingest_data_observations_to_collection_metrics(
+    profile_text: text,
+    target_profile_id: text
+) -> [SprofCollectionMetric]:
+    """Ingest sprof-v2 `ext;data_minor=1` collection records into SprofCollectionMetric rows."""
+    if not _collection_token_safe(target_profile_id):
+        return []
+    val loaded = sprof_load_data_observations(profile_text)
+    if loaded.diagnostics.len() > 0 or loaded.minor <= 0:
+        return []
+    var out: [SprofCollectionMetric] = []
+    for obs in loaded.records:
+        if (obs.count.state == DataMetricStateV1.Dropped or
+                obs.count.state == DataMetricStateV1.Overflowed or
+                obs.aux.state == DataMetricStateV1.Dropped or
+                obs.aux.state == DataMetricStateV1.Overflowed):
+            return []
+        if obs.kind == DataObservationKindV1.CollectionOp and obs.count.state == DataMetricStateV1.Measured:
+            val metric_name = _data_op_metric_name(obs.op)
+            if metric_name != "":
+                val metric = SprofCollectionMetric(
+                    site_id: "ast://site/{obs.site_id}",
+                    target_profile_id: target_profile_id,
+                    name: metric_name,
+                    value: obs.count.value as i64
+                )
+                if sprof_collection_metric_valid(metric):
+                    out.push(metric)
+    out
+
 export SprofCollectionLoad
 export SprofCollectionSample
 export SprofCollectionSelection
@@ -797,3 +839,4 @@ export sprof_load_and_install_collection_feedback_text
 export sprof_load_and_install_collection_feedback_file
 export sprof_collection_metric_stats
 export sprof_build_collection_metric_index, sprof_indexed_collection_metric_stats
+export sprof_ingest_data_observations_to_collection_metrics

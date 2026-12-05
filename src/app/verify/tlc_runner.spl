@@ -1,0 +1,137 @@
+# Live TLC runner for `simple verify --exec-tlc`.
+#
+# Runs the pinned TLA+/TLC v1.7.4 tool against native spec/tla models with a
+# fixed argument array (no shell interpolation), classifies the -tool framed
+# output via the TLA backend adapter, and qualifies the scoped receipt. A
+# finite TLC pass is admitted as Specified only; it never permits a verified
+# release by itself.
+
+use app.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.io_runtime.{file_read_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use compiler.common.assurance.scoped_verification.{TrustedAdmissionPolicyV1, qualify_scoped_receipt}
+use plugins.backend_tla.manifest.{TlaJobRequest, tla_manifest_v174_pinned}
+use plugins.backend_tla.tlc_adapter.{classify_tlc_run}
+
+val VERIFY_TLC_DEFAULT_JAR_REL = "/.local/share/tla/tla2tools.jar"
+val VERIFY_TLC_PRODUCER = "backend.verification.tla"
+val VERIFY_TLC_CHECKER = "tlc-live-v174"
+val VERIFY_TLC_BASE = "local-worktree"
+val VERIFY_TLC_POLICY = "verify-exec-tlc-v1"
+
+pub struct VerifyTlcRunRequest:
+    model_selector: text
+    tlc_jar_override: text
+
+# @allow(primitive_api): CLI exit status, model count, and summary text are the process-boundary result of `simple verify --exec-tlc`
+@allow(primitive_api)
+pub struct VerifyTlcRunResult:
+    exit_code: i64
+    models_checked: i64
+    all_passed: bool
+    summary: text
+
+fn verify_tlc_model_bases(selector: text) -> [text]:
+    val sel = selector.trim()
+    if sel == "" or sel == "all":
+        return ["spec/tla/BuildRunner", "spec/tla/BuildRunnerProd", "spec/tla/ProviderLoader", "spec/tla/FileLockProtocol"]
+    if sel == "build.runner":
+        return ["spec/tla/BuildRunner"]
+    if sel == "build.runner.prod":
+        return ["spec/tla/BuildRunnerProd"]
+    if sel == "provider.loader":
+        return ["spec/tla/ProviderLoader"]
+    if sel == "file.lock":
+        return ["spec/tla/FileLockProtocol"]
+    if sel.ends_with(".tla"):
+        return [sel.substring(0, sel.byte_len() - 4)]
+    [sel]
+
+fn verify_tlc_resolve_jar(override_path: text) -> text:
+    if override_path.trim() != "":
+        return override_path.trim()
+    val from_env = env_get("TLC_JAR")
+    if from_env.trim() != "":
+        return from_env.trim()
+    env_get("HOME") + VERIFY_TLC_DEFAULT_JAR_REL
+
+fn verify_tlc_cfg_properties(cfg_text: text) -> [text]:
+    """Collect INVARIANT(S)/PROPERTY(IES) names declared in a TLC .cfg."""
+    var props: [text] = []
+    for raw in cfg_text.split("\n"):
+        val words = raw.trim().split(" ")
+        if words.len() > 1:
+            val head = words[0]
+            if head == "INVARIANT" or head == "INVARIANTS" or head == "PROPERTY" or head == "PROPERTIES":
+                var wi = 1
+                while wi < words.len():
+                    val w = words[wi].trim()
+                    if w != "":
+                        props.push(w)
+                    wi = wi + 1
+    props
+
+fn verify_tlc_cfg_has_temporal(cfg_text: text) -> bool:
+    for raw in cfg_text.split("\n"):
+        val t = raw.trim()
+        if t.starts_with("PROPERTY ") or t.starts_with("PROPERTIES "):
+            return true
+    false
+
+fn verify_tlc_unavailable(reason: text) -> VerifyTlcRunResult:
+    VerifyTlcRunResult(exit_code: 2, models_checked: 0, all_passed: false, summary: "TLC unavailable: " + reason)
+
+fn verify_tlc_check_model(jar: text, base: text, idx: i64) -> text:
+    """Run one model; return "" on pass, otherwise a failure description."""
+    val tla_file = base + ".tla"
+    val cfg_file = base + ".cfg"
+    # Per-process metadir: concurrent `--exec-tlc` runs must not share TLC state.
+    val pid = match getpid_checked():
+        case Ok(v): v
+        case Err(_): 0
+    val metadir = "/tmp/simple-verify-tlc-run-{pid}-{idx}"
+    val argv = ["-Xmx512m", "-cp", jar, "tlc2.TLC", "-tool", "-workers", "1", "-metadir", metadir, "-config", cfg_file, tla_file]
+    val (stdout, stderr, code) = process_run_timeout("java", argv, 60000)
+    val (_rm_out, _rm_err, _rm_code) = process_run_timeout("rm", ["-rf", metadir], 5000)
+    val tlc_exit = code as i64
+    val cfg_text = file_read(cfg_file)
+    val req = TlaJobRequest(base, "tla.cfg", file_read(tla_file), cfg_text,
+        verify_tlc_cfg_properties(cfg_text), verify_tlc_cfg_has_temporal(cfg_text), false, false, false,
+        base, cfg_file, "a-" + base, "f-" + base, "i-" + base, 60000)
+    val run_res = classify_tlc_run(tla_manifest_v174_pinned(), req, 0, tlc_exit, stdout + "\n" + stderr, true,
+        VERIFY_TLC_CHECKER, VERIFY_TLC_PRODUCER, VERIFY_TLC_BASE, VERIFY_TLC_POLICY, "verify-exec-tlc-{idx}")
+    val pol = TrustedAdmissionPolicyV1([VERIFY_TLC_PRODUCER], VERIFY_TLC_CHECKER, VERIFY_TLC_POLICY, VERIFY_TLC_BASE, true)
+    val adm = qualify_scoped_receipt(run_res.receipt, base, run_res.receipt.input_closure_digest, "tla-tool-v174", pol)
+    if tlc_exit == 0 and adm.admitted and not adm.resulting_status.permits_verified_release():
+        return ""
+    "exit={tlc_exit} outcome={run_res.outcome.name()} admitted={adm.admitted} detail={run_res.counterexample_summary}"
+
+pub fn run_verify_exec_tlc(req: VerifyTlcRunRequest) -> VerifyTlcRunResult:
+    val jar = verify_tlc_resolve_jar(req.tlc_jar_override)
+    if not file_exists(jar):
+        return verify_tlc_unavailable("tla2tools.jar not found at " + jar)
+    # Receipts stamp the manifest digest, so the jar must actually be that build.
+    val want_sha = tla_manifest_v174_pinned().tool_jar_sha256
+    val got_sha = sha256_u8_hex(file_read_bytes(jar))
+    if got_sha != want_sha:
+        return verify_tlc_unavailable("tla2tools.jar at " + jar + " has sha256 " + got_sha + ", pinned " + want_sha)
+    val bases = verify_tlc_model_bases(req.model_selector)
+    for base in bases:
+        if not file_exists(base + ".tla") or not file_exists(base + ".cfg"):
+            return verify_tlc_unavailable("model files missing for " + base + " (.tla/.cfg)")
+    var lines: [text] = []
+    var all_ok = true
+    var idx: i64 = 0
+    for base in bases:
+        val failure = verify_tlc_check_model(jar, base, idx)
+        if failure == "":
+            lines.push("PASS " + base + " (TLC finite check admitted as Specified)")
+        else:
+            all_ok = false
+            lines.push("FAIL " + base + " " + failure)
+        idx = idx + 1
+    val code: i64 = if all_ok: 0 else: 1
+    VerifyTlcRunResult(exit_code: code, models_checked: bases.len(), all_passed: all_ok, summary: lines.join("\n"))

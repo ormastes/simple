@@ -1,0 +1,723 @@
+#![allow(primitive_api)] # Subscription profile contracts expose ports, timestamps, and booleans
+# Pure-Simple contracts for multi-subscription profile planning, secret-free SDN
+# persistence, and login challenge parsing. No plaintext tokens/secrets allowed.
+
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+
+pub enum SubscriptionAuthModeV1:
+    BrowserOAuth
+    DeviceCode
+    ApiKeyEnv
+    AdcEnterprise
+
+pub enum LoginBrowserBackendV1:
+    SystemDefault
+    IsolatedCommonBrowser
+    RemoteUserRelay
+    SimpleWebBrowser
+
+pub enum LoginHandoffStateV1:
+    Idle
+    LaunchingCli
+    CapturingChallenge
+    AwaitingUserBrowser
+    AwaitingUserInput
+    VerifyingStatus
+    Authenticated
+    Failed
+    Cancelled
+
+pub struct SubscriptionProfileV1:
+    sub_id: text
+    provider: ProviderCliProviderV1
+    label: text
+    config_dir: text
+    auth_mode: SubscriptionAuthModeV1
+    region: text = ""
+    email_hint: text = ""
+    browser_backend: LoginBrowserBackendV1 = LoginBrowserBackendV1.SystemDefault
+    browser_profile_dir: text = ""
+    adc_credentials_path: text = ""
+    api_key_env_name: text = ""
+    is_default: bool = false
+    created_at_ms: i64 = 0
+    last_verified_at_ms: i64 = 0
+
+pub struct LoginChallengeV1:
+    provider: ProviderCliProviderV1
+    sub_id: text
+    state: LoginHandoffStateV1
+    auth_url: text = ""
+    callback_port: i64 = 0
+    callback_host: text = ""
+    device_code: text = ""
+    is_google_oauth: bool = false
+    hw_key_hint: bool = false
+    summary: text = ""
+
+pub struct LoginEnvVarV1:
+    name: text
+    value: text
+
+pub struct LoginEnvPlanV1:
+    provider: ProviderCliProviderV1
+    sub_id: text
+    program: text
+    isolated_dir: text
+    env_vars: [LoginEnvVarV1]
+    passthrough_secret_env_names: [text]
+    login_argv: [text]
+    status_argv: [text]
+    logout_argv: [text]
+    requires_tunnel: bool
+    browser_backend: LoginBrowserBackendV1
+
+pub struct SubscriptionRegistrySnapshotV1:
+    schema_version: i64 = 1
+    active_sub_id: text = ""
+    profiles: [SubscriptionProfileV1] = []
+
+val SUBSCRIPTION_REGISTRY_SDN_SCHEMA_V1: text = "simple-subscription-registry-v1"
+
+fn _is_safe_ascii(value: text, allow_controls: bool) -> bool:
+    for byte in value.bytes():
+        if byte == 0 or byte > 126:
+            return false
+        if byte < 32 and (not allow_controls or (byte != 9 and byte != 10 and byte != 13)):
+            return false
+    true
+
+fn _is_valid_sub_id(sub_id: text) -> bool:
+    if sub_id.byte_len() < 1 or sub_id.byte_len() > 64:
+        return false
+    if sub_id.contains("..") or sub_id.starts_with("."):
+        return false
+    for byte in sub_id.bytes():
+        val is_num = byte >= 48 and byte <= 57
+        val is_upper = byte >= 65 and byte <= 90
+        val is_lower = byte >= 97 and byte <= 122
+        val is_punct = byte == 45 or byte == 95 or byte == 46
+        if not (is_num or is_upper or is_lower or is_punct):
+            return false
+    true
+
+fn _is_valid_env_name(name: text) -> bool:
+    if name.byte_len() < 1 or name.byte_len() > 64:
+        return false
+    val first = name.byte_at(0)
+    if not ((first >= 65 and first <= 90) or first == 95):
+        return false
+    for byte in name.bytes():
+        val is_num = byte >= 48 and byte <= 57
+        val is_upper = byte >= 65 and byte <= 90
+        if not (is_num or is_upper or byte == 95):
+            return false
+    true
+
+fn _is_valid_dir_path(path: text) -> bool:
+    if path.byte_len() < 1 or path.byte_len() > 512:
+        return false
+    _is_safe_ascii(path, false)
+
+pub fn subscription_provider_name_v1(provider: ProviderCliProviderV1) -> text:
+    match provider:
+        case ProviderCliProviderV1.Codex: "codex"
+        case ProviderCliProviderV1.Claude: "claude"
+        case ProviderCliProviderV1.Gemini: "gemini"
+        case ProviderCliProviderV1.Kimi: "kimi"
+        case ProviderCliProviderV1.Agy: "agy"
+
+fn _provider_from_name(name: text) -> Result<ProviderCliProviderV1, text>:
+    match name:
+        case "codex": Ok(ProviderCliProviderV1.Codex)
+        case "claude": Ok(ProviderCliProviderV1.Claude)
+        case "gemini": Ok(ProviderCliProviderV1.Gemini)
+        case "kimi": Ok(ProviderCliProviderV1.Kimi)
+        case "agy": Ok(ProviderCliProviderV1.Agy)
+        case _: Err("subscription-unknown-provider")
+
+fn _auth_mode_name(mode: SubscriptionAuthModeV1) -> text:
+    match mode:
+        case SubscriptionAuthModeV1.BrowserOAuth: "browser_oauth"
+        case SubscriptionAuthModeV1.DeviceCode: "device_code"
+        case SubscriptionAuthModeV1.ApiKeyEnv: "api_key_env"
+        case SubscriptionAuthModeV1.AdcEnterprise: "adc_enterprise"
+
+fn _auth_mode_from_name(name: text) -> Result<SubscriptionAuthModeV1, text>:
+    match name:
+        case "browser_oauth": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "device_code": Ok(SubscriptionAuthModeV1.DeviceCode)
+        case "api_key_env": Ok(SubscriptionAuthModeV1.ApiKeyEnv)
+        case "adc_enterprise": Ok(SubscriptionAuthModeV1.AdcEnterprise)
+        case _: Err("subscription-unknown-auth-mode")
+
+fn _browser_backend_name(backend: LoginBrowserBackendV1) -> text:
+    match backend:
+        case LoginBrowserBackendV1.SystemDefault: "system_default"
+        case LoginBrowserBackendV1.IsolatedCommonBrowser: "isolated_common_browser"
+        case LoginBrowserBackendV1.RemoteUserRelay: "remote_user_relay"
+        case LoginBrowserBackendV1.SimpleWebBrowser: "simple_web_browser"
+
+fn _browser_backend_from_name(name: text) -> Result<LoginBrowserBackendV1, text>:
+    match name:
+        case "system_default": Ok(LoginBrowserBackendV1.SystemDefault)
+        case "isolated_common_browser": Ok(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        case "remote_user_relay": Ok(LoginBrowserBackendV1.RemoteUserRelay)
+        case "simple_web_browser": Ok(LoginBrowserBackendV1.SimpleWebBrowser)
+        case _: Err("subscription-unknown-browser-backend")
+
+pub fn subscription_profile_new(
+    sub_id: text,
+    provider: ProviderCliProviderV1,
+    label: text,
+    config_dir: text,
+    auth_mode: SubscriptionAuthModeV1,
+) -> Result<SubscriptionProfileV1, text>:
+    if not _is_valid_sub_id(sub_id):
+        return Err("subscription-invalid-sub-id")
+    if label.byte_len() < 1 or label.byte_len() > 128 or not _is_safe_ascii(label, false):
+        return Err("subscription-invalid-label")
+    if not _is_valid_dir_path(config_dir):
+        return Err("subscription-invalid-config-dir")
+    Ok(SubscriptionProfileV1(
+        sub_id: sub_id,
+        provider: provider,
+        label: label,
+        config_dir: config_dir,
+        auth_mode: auth_mode,
+        region: "",
+        email_hint: "",
+        browser_backend: LoginBrowserBackendV1.SystemDefault,
+        browser_profile_dir: "",
+        adc_credentials_path: "",
+        api_key_env_name: "",
+        is_default: false,
+        created_at_ms: 0,
+        last_verified_at_ms: 0,
+    ))
+
+fn _validate_profile(profile: SubscriptionProfileV1) -> Result<(), text>:
+    if not _is_valid_sub_id(profile.sub_id):
+        return Err("subscription-invalid-sub-id")
+    if profile.label.byte_len() < 1 or profile.label.byte_len() > 128 or not _is_safe_ascii(profile.label, false):
+        return Err("subscription-invalid-label")
+    if not _is_valid_dir_path(profile.config_dir):
+        return Err("subscription-invalid-config-dir")
+    if profile.region != "" and profile.region != "mainland-cn" and profile.region != "global":
+        return Err("subscription-invalid-region")
+    if profile.email_hint != "" and (profile.email_hint.byte_len() > 256 or not _is_safe_ascii(profile.email_hint, false) or profile.email_hint.starts_with("-")):
+        return Err("subscription-invalid-email-hint")
+    if profile.browser_profile_dir != "" and not _is_valid_dir_path(profile.browser_profile_dir):
+        return Err("subscription-invalid-browser-profile-dir")
+    if profile.adc_credentials_path != "" and not _is_valid_dir_path(profile.adc_credentials_path):
+        return Err("subscription-invalid-adc-path")
+    if profile.api_key_env_name != "" and not _is_valid_env_name(profile.api_key_env_name):
+        return Err("subscription-invalid-api-key-env-name")
+    Ok(())
+
+pub fn login_env_plan_get_v1(plan: LoginEnvPlanV1, key: text) -> text:
+    for entry in plan.env_vars:
+        if entry.name == key:
+            return entry.value
+    ""
+
+pub fn subscription_env_plan_v1(
+    profile: SubscriptionProfileV1,
+    is_remote: bool,
+    browser_hook_path: text,
+) -> Result<LoginEnvPlanV1, text>:
+    _validate_profile(profile)?
+    if browser_hook_path != "" and (browser_hook_path.byte_len() > 512 or not _is_safe_ascii(browser_hook_path, false)):
+        return Err("subscription-invalid-browser-hook-path")
+
+    var env_vars: [LoginEnvVarV1] = []
+    var passthrough_names: [text] = []
+    var login_argv: [text] = []
+    var status_argv: [text] = []
+    var logout_argv: [text] = []
+    val program = subscription_provider_name_v1(profile.provider)
+
+    match profile.provider:
+        case ProviderCliProviderV1.Claude:
+            env_vars.push(LoginEnvVarV1(name: "CLAUDE_CONFIG_DIR", value: profile.config_dir))
+            login_argv = ["auth", "login"]
+            if profile.auth_mode == SubscriptionAuthModeV1.AdcEnterprise:
+                login_argv.push("--sso")
+            else:
+                login_argv.push("--claudeai")
+            if profile.email_hint != "":
+                login_argv.push("--email")
+                login_argv.push(profile.email_hint)
+            status_argv = ["auth", "status", "--json"]
+            logout_argv = ["auth", "logout"]
+        case ProviderCliProviderV1.Codex:
+            env_vars.push(LoginEnvVarV1(name: "CODEX_HOME", value: profile.config_dir))
+            if profile.auth_mode == SubscriptionAuthModeV1.DeviceCode:
+                login_argv = ["login", "--device-auth"]
+            else:
+                login_argv = ["login"]
+            status_argv = ["login", "status"]
+            logout_argv = ["logout"]
+        case ProviderCliProviderV1.Kimi:
+            env_vars.push(LoginEnvVarV1(name: "KIMI_CODE_HOME", value: profile.config_dir))
+            env_vars.push(LoginEnvVarV1(name: "KIMI_HOME", value: profile.config_dir))
+            env_vars.push(LoginEnvVarV1(name: "HOME", value: profile.config_dir))
+            login_argv = ["login"]
+            if profile.region != "":
+                login_argv.push("--region")
+                login_argv.push(profile.region)
+            status_argv = ["doctor"]
+        case ProviderCliProviderV1.Agy:
+            env_vars.push(LoginEnvVarV1(name: "HOME", value: profile.config_dir))
+            env_vars.push(LoginEnvVarV1(name: "XDG_CONFIG_HOME", value: profile.config_dir + "/.config"))
+            if profile.auth_mode == SubscriptionAuthModeV1.AdcEnterprise and profile.adc_credentials_path != "":
+                env_vars.push(LoginEnvVarV1(name: "GOOGLE_APPLICATION_CREDENTIALS", value: profile.adc_credentials_path))
+        case ProviderCliProviderV1.Gemini:
+            env_vars.push(LoginEnvVarV1(name: "HOME", value: profile.config_dir))
+            env_vars.push(LoginEnvVarV1(name: "XDG_CONFIG_HOME", value: profile.config_dir + "/.config"))
+            if profile.auth_mode == SubscriptionAuthModeV1.AdcEnterprise and profile.adc_credentials_path != "":
+                env_vars.push(LoginEnvVarV1(name: "GOOGLE_APPLICATION_CREDENTIALS", value: profile.adc_credentials_path))
+
+    if profile.auth_mode == SubscriptionAuthModeV1.ApiKeyEnv and profile.api_key_env_name != "":
+        passthrough_names.push(profile.api_key_env_name)
+
+    val uses_browser_oauth = profile.auth_mode == SubscriptionAuthModeV1.BrowserOAuth
+    if browser_hook_path != "" and uses_browser_oauth:
+        env_vars.push(LoginEnvVarV1(name: "BROWSER", value: browser_hook_path))
+
+    val effective_backend = if is_remote and uses_browser_oauth:
+        LoginBrowserBackendV1.RemoteUserRelay
+    else:
+        profile.browser_backend
+    val requires_tunnel = is_remote and uses_browser_oauth
+
+    Ok(LoginEnvPlanV1(
+        provider: profile.provider,
+        sub_id: profile.sub_id,
+        program: program,
+        isolated_dir: profile.config_dir,
+        env_vars: env_vars,
+        passthrough_secret_env_names: passthrough_names,
+        login_argv: login_argv,
+        status_argv: status_argv,
+        logout_argv: logout_argv,
+        requires_tunnel: requires_tunnel,
+        browser_backend: effective_backend,
+    ))
+
+fn _is_forbidden_secret_key(raw_key: text) -> bool:
+    val k = raw_key.trim().lower()
+    if k == "api_key_env_name":
+        return false
+    if (k == "token" or k == "access_token" or k == "refresh_token" or
+            k == "id_token" or k == "oauth_token" or k == "secret" or
+            k == "client_secret" or k == "password" or k == "passwd" or
+            k == "api_key" or k == "apikey" or k == "private_key" or
+            k == "credential" or k == "credentials" or k == "bearer" or
+            k == "authorization" or k == "cookie" or k == "session_secret"):
+        return true
+    (k.contains("token") or k.contains("secret") or k.contains("password") or
+        k.contains("passwd") or k.contains("private_key") or k.contains("api_key") or
+        k.contains("apikey"))
+
+fn _sub_sdn_escape(value: text) -> Result<text, text>:
+    if value.byte_len() > 512 or not _is_safe_ascii(value, false):
+        return Err("subscription-sdn-value-out-of-bounds")
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    Ok(out)
+
+fn _sub_sdn_unescape(value: text) -> Result<text, text>:
+    if value.byte_len() > 1024:
+        return Err("subscription-sdn-encoded-out-of-bounds")
+    var out = ""
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val ch = value.substring(i, i + 1)
+        if ch == "\\":
+            if i + 2 > n:
+                return Err("subscription-sdn-malformed-escape")
+            val code = value.substring(i + 1, i + 2)
+            if code == "\"":
+                out = out + "\""
+            elif code == "\\":
+                out = out + "\\"
+            else:
+                return Err("subscription-sdn-malformed-escape")
+            i = i + 2
+        else:
+            if ch == "\"":
+                return Err("subscription-sdn-unescaped-quote")
+            out = out + ch
+            i = i + 1
+    if out.byte_len() > 512 or not _is_safe_ascii(out, false):
+        return Err("subscription-sdn-value-out-of-bounds")
+    Ok(out)
+
+fn _sub_meta_row(field: text, value: text) -> Result<text, text>:
+    val esc = _sub_sdn_escape(value)?
+    Ok("    \"{field}\", \"{esc}\"\n")
+
+fn _sub_profile_row(index: i64, field: text, value: text) -> Result<text, text>:
+    val esc = _sub_sdn_escape(value)?
+    Ok("    \"{index}\", \"{field}\", \"{esc}\"\n")
+
+pub fn subscription_registry_encode_sdn_v1(snapshot: SubscriptionRegistrySnapshotV1) -> Result<text, text>:
+    if snapshot.schema_version != 1:
+        return Err("subscription-registry-unsupported-schema-version")
+    if snapshot.active_sub_id != "" and not _is_valid_sub_id(snapshot.active_sub_id):
+        return Err("subscription-invalid-active-sub-id")
+    if snapshot.profiles.len() > 256:
+        return Err("subscription-registry-too-many-profiles")
+
+    var out = "subscription_registry_v1 |field, value|\n"
+    out = out + _sub_meta_row("schema", SUBSCRIPTION_REGISTRY_SDN_SCHEMA_V1)?
+    out = out + _sub_meta_row("schema_version", "1")?
+    out = out + _sub_meta_row("active_sub_id", snapshot.active_sub_id)?
+    out = out + _sub_meta_row("profile_count", snapshot.profiles.len().to_text())?
+    out = out + "subscription_profiles |index, field, value|\n"
+
+    var idx = 0
+    while idx < snapshot.profiles.len():
+        val p = snapshot.profiles[idx]
+        _validate_profile(p)?
+        out = out + _sub_profile_row(idx, "sub_id", p.sub_id)?
+        out = out + _sub_profile_row(idx, "provider", subscription_provider_name_v1(p.provider))?
+        out = out + _sub_profile_row(idx, "label", p.label)?
+        out = out + _sub_profile_row(idx, "config_dir", p.config_dir)?
+        out = out + _sub_profile_row(idx, "auth_mode", _auth_mode_name(p.auth_mode))?
+        out = out + _sub_profile_row(idx, "region", p.region)?
+        out = out + _sub_profile_row(idx, "email_hint", p.email_hint)?
+        out = out + _sub_profile_row(idx, "browser_backend", _browser_backend_name(p.browser_backend))?
+        out = out + _sub_profile_row(idx, "browser_profile_dir", p.browser_profile_dir)?
+        out = out + _sub_profile_row(idx, "adc_credentials_path", p.adc_credentials_path)?
+        out = out + _sub_profile_row(idx, "api_key_env_name", p.api_key_env_name)?
+        val def_str = if p.is_default: "true" else: "false"
+        out = out + _sub_profile_row(idx, "is_default", def_str)?
+        out = out + _sub_profile_row(idx, "created_at_ms", p.created_at_ms.to_text())?
+        out = out + _sub_profile_row(idx, "last_verified_at_ms", p.last_verified_at_ms.to_text())?
+        idx = idx + 1
+    Ok(out)
+
+fn _sub_split_quoted_cells(line: text) -> Result<[text], text>:
+    if not _is_safe_ascii(line, false):
+        return Err("subscription-sdn-non-ascii")
+    var cells: [text] = []
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) != "\"":
+            return Err("subscription-sdn-expected-quote")
+        i = i + 1
+        var raw = ""
+        var closed = false
+        while i < n:
+            val ch = line.substring(i, i + 1)
+            if ch == "\\":
+                if i + 2 > n:
+                    return Err("subscription-sdn-malformed-escape")
+                raw = raw + ch + line.substring(i + 1, i + 2)
+                i = i + 2
+            elif ch == "\"":
+                closed = true
+                i = i + 1
+                break
+            else:
+                raw = raw + ch
+                i = i + 1
+        if not closed:
+            return Err("subscription-sdn-unclosed-quote")
+        cells.push(_sub_sdn_unescape(raw)?)
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i < n:
+            if line.substring(i, i + 1) != ",":
+                return Err("subscription-sdn-expected-comma")
+            i = i + 1
+    Ok(cells)
+
+fn _check_raw_line_for_secret_keys(trimmed: text) -> Result<(), text>:
+    if trimmed == "" or trimmed.starts_with("#"):
+        return Ok(())
+    if trimmed.contains("|"):
+        return Ok(())
+    if trimmed.starts_with("\""):
+        val cells = _sub_split_quoted_cells(trimmed)?
+        if cells.len() == 2 and _is_forbidden_secret_key(cells[0]):
+            return Err("subscription-registry-secret-key-forbidden")
+        if cells.len() == 3 and _is_forbidden_secret_key(cells[1]):
+            return Err("subscription-registry-secret-key-forbidden")
+        return Ok(())
+    if trimmed.contains(":"):
+        val colon = trimmed.index_of(":") ?? -1
+        if colon > 0:
+            val key = trimmed.substring(0, colon)
+            if _is_forbidden_secret_key(key):
+                return Err("subscription-registry-secret-key-forbidden")
+    if trimmed.contains("="):
+        val eq = trimmed.index_of("=") ?? -1
+        if eq > 0:
+            val key = trimmed.substring(0, eq)
+            if _is_forbidden_secret_key(key):
+                return Err("subscription-registry-secret-key-forbidden")
+    Ok(())
+
+fn _sub_parse_nonneg_i64(raw: text) -> Result<i64, text>:
+    if raw == "":
+        return Err("subscription-sdn-empty-int")
+    for byte in raw.bytes():
+        if byte < 48 or byte > 57:
+            return Err("subscription-sdn-invalid-int")
+    Ok(raw.to_i64() ?? 0)
+
+pub fn subscription_registry_decode_sdn_v1(source: text) -> Result<SubscriptionRegistrySnapshotV1, text>:
+    if source.byte_len() < 1 or source.byte_len() > 262144:
+        return Err("subscription-registry-sdn-size-bound")
+    val lines = source.split("\n")
+    for raw_line in lines:
+        _check_raw_line_for_secret_keys(raw_line.trim())?
+
+    if lines.len() < 6 or lines[0] != "subscription_registry_v1 |field, value|":
+        return Err("subscription-registry-sdn-header-invalid")
+
+    var schema = ""
+    var schema_version: i64 = 0
+    var active_sub_id = ""
+    var profile_count: i64 = -1
+    var profiles_header_idx: i64 = -1
+
+    var i = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line == "subscription_profiles |index, field, value|":
+            profiles_header_idx = i
+            break
+        if line.trim() == "":
+            i = i + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("subscription-registry-sdn-indent-invalid")
+        val cells = _sub_split_quoted_cells(line.trim())?
+        if cells.len() != 2:
+            return Err("subscription-registry-sdn-meta-row-invalid")
+        if _is_forbidden_secret_key(cells[0]):
+            return Err("subscription-registry-secret-key-forbidden")
+        match cells[0]:
+            case "schema": schema = cells[1]
+            case "schema_version": schema_version = _sub_parse_nonneg_i64(cells[1])?
+            case "active_sub_id": active_sub_id = cells[1]
+            case "profile_count": profile_count = _sub_parse_nonneg_i64(cells[1])?
+            case _: return Err("subscription-registry-unknown-key")
+        i = i + 1
+
+    if profiles_header_idx < 0:
+        return Err("subscription-registry-profiles-table-missing")
+    if schema != SUBSCRIPTION_REGISTRY_SDN_SCHEMA_V1:
+        return Err("subscription-registry-sdn-schema-invalid")
+    if schema_version != 1:
+        return Err("subscription-registry-unsupported-schema-version")
+    if profile_count < 0 or profile_count > 256:
+        return Err("subscription-registry-profile-count-invalid")
+    if active_sub_id != "" and not _is_valid_sub_id(active_sub_id):
+        return Err("subscription-invalid-active-sub-id")
+
+    var profiles: [SubscriptionProfileV1] = []
+    var cur_idx: i64 = 0
+    while cur_idx < profile_count:
+        profiles.push(SubscriptionProfileV1(
+            sub_id: "",
+            provider: ProviderCliProviderV1.Claude,
+            label: "",
+            config_dir: "",
+            auth_mode: SubscriptionAuthModeV1.BrowserOAuth,
+        ))
+        cur_idx = cur_idx + 1
+
+    var j = profiles_header_idx + 1
+    while j < lines.len():
+        val line = lines[j]
+        if line.trim() == "":
+            j = j + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("subscription-registry-sdn-indent-invalid")
+        val cells = _sub_split_quoted_cells(line.trim())?
+        if cells.len() != 3:
+            return Err("subscription-registry-sdn-profile-row-invalid")
+        val pidx = _sub_parse_nonneg_i64(cells[0])?
+        if pidx < 0 or pidx >= profile_count:
+            return Err("subscription-registry-profile-index-out-of-bounds")
+        val field = cells[1]
+        val value = cells[2]
+        if _is_forbidden_secret_key(field):
+            return Err("subscription-registry-secret-key-forbidden")
+        var p = profiles[pidx]
+        match field:
+            case "sub_id": p.sub_id = value
+            case "provider": p.provider = _provider_from_name(value)?
+            case "label": p.label = value
+            case "config_dir": p.config_dir = value
+            case "auth_mode": p.auth_mode = _auth_mode_from_name(value)?
+            case "region": p.region = value
+            case "email_hint": p.email_hint = value
+            case "browser_backend": p.browser_backend = _browser_backend_from_name(value)?
+            case "browser_profile_dir": p.browser_profile_dir = value
+            case "adc_credentials_path": p.adc_credentials_path = value
+            case "api_key_env_name": p.api_key_env_name = value
+            case "is_default":
+                if value != "true" and value != "false":
+                    return Err("subscription-registry-invalid-bool")
+                p.is_default = value == "true"
+            case "created_at_ms": p.created_at_ms = _sub_parse_nonneg_i64(value)?
+            case "last_verified_at_ms": p.last_verified_at_ms = _sub_parse_nonneg_i64(value)?
+            case _: return Err("subscription-registry-unknown-key")
+        profiles[pidx] = p
+        j = j + 1
+
+    for p in profiles:
+        _validate_profile(p)?
+
+    Ok(SubscriptionRegistrySnapshotV1(
+        schema_version: schema_version,
+        active_sub_id: active_sub_id,
+        profiles: profiles,
+    ))
+
+fn _is_url_stop(byte: i64) -> bool:
+    (byte <= 32 or byte == 34 or byte == 39 or byte == 60 or byte == 62 or
+        byte == 41 or byte == 93 or byte == 127)
+
+fn _extract_first_auth_url(text_out: text) -> text:
+    val prefixes = ["https://", "http://127.0.0.1", "http://localhost"]
+    var best_idx: i64 = -1
+    for prefix in prefixes:
+        val found = text_out.index_of(prefix) ?? -1
+        if found >= 0 and (best_idx < 0 or found < best_idx):
+            best_idx = found
+    if best_idx < 0:
+        return ""
+    var end_idx = best_idx
+    val total = text_out.byte_len()
+    while end_idx < total:
+        val b = text_out.byte_at(end_idx)
+        if _is_url_stop(b):
+            break
+        end_idx = end_idx + 1
+    var url = text_out.slice(best_idx, end_idx)
+    while url.ends_with(".") or url.ends_with(",") or url.ends_with(";"):
+        url = url.slice(0, url.byte_len() - 1)
+    url
+
+fn _extract_callback_host_port(text_out: text) -> (text, i64):
+    val patterns = [
+        ("127.0.0.1:", "127.0.0.1"),
+        ("127.0.0.1%3A", "127.0.0.1"),
+        ("127.0.0.1%3a", "127.0.0.1"),
+        ("localhost:", "localhost"),
+        ("localhost%3A", "localhost"),
+        ("localhost%3a", "localhost"),
+    ]
+    var best_idx: i64 = -1
+    var best_host = ""
+    var best_port: i64 = 0
+    val total = text_out.byte_len()
+    for entry in patterns:
+        val needle = entry.0
+        val host = entry.1
+        val idx = text_out.index_of(needle) ?? -1
+        if idx >= 0:
+            var p = idx + needle.byte_len()
+            var digits = ""
+            while p < total:
+                val b = text_out.byte_at(p)
+                if b >= 48 and b <= 57:
+                    digits = digits + text_out.slice(p, p + 1)
+                    p = p + 1
+                else:
+                    break
+            if digits.byte_len() >= 1 and digits.byte_len() <= 5:
+                val port = digits.to_i64() ?? 0
+                if port >= 1 and port <= 65535 and (best_idx < 0 or idx < best_idx):
+                    best_idx = idx
+                    best_host = host
+                    best_port = port
+    (best_host, best_port)
+
+fn _is_code_char(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 48 and b <= 57)
+
+fn _is_code_boundary(b: i64) -> bool:
+    (b <= 32 or b == 34 or b == 39 or b == 40 or b == 41 or b == 44 or
+        b == 46 or b == 58 or b == 59 or b == 91 or b == 93 or b == 127)
+
+fn _extract_device_code(text_out: text) -> text:
+    val n = text_out.byte_len()
+    if n < 9:
+        return ""
+    var i = 0
+    while i + 9 <= n:
+        if text_out.byte_at(i + 4) == 45:
+            val left_ok = i == 0 or _is_code_boundary(text_out.byte_at(i - 1))
+            val right_ok = (i + 9 == n) or _is_code_boundary(text_out.byte_at(i + 9))
+            if left_ok and right_ok:
+                var all_valid = true
+                var has_alpha = false
+                for offset in [0, 1, 2, 3, 5, 6, 7, 8]:
+                    val b = text_out.byte_at(i + offset)
+                    if not _is_code_char(b):
+                        all_valid = false
+                        break
+                    if b >= 65 and b <= 90:
+                        has_alpha = true
+                if all_valid and has_alpha:
+                    return text_out.slice(i, i + 9)
+        i = i + 1
+    ""
+
+pub fn login_challenge_parse_output_v1(
+    provider: ProviderCliProviderV1,
+    sub_id: text,
+    text_out: text,
+) -> LoginChallengeV1:
+    val auth_url = _extract_first_auth_url(text_out)
+    val cb = _extract_callback_host_port(text_out)
+    val callback_host = cb.0
+    val callback_port = cb.1
+    val device_code = _extract_device_code(text_out)
+    val lower = text_out.lower()
+    val is_google_oauth = (lower.contains("accounts.google.com") or
+        lower.contains("oauth2.googleapis.com") or lower.contains("google oauth"))
+    val hw_key_hint = (lower.contains("webauthn") or lower.contains("fido2") or
+        lower.contains("security key") or lower.contains("hardware key") or
+        lower.contains("yubikey") or lower.contains("passkey") or
+        lower.contains("tap your key"))
+
+    var state = LoginHandoffStateV1.CapturingChallenge
+    var summary = "awaiting_challenge"
+    if hw_key_hint:
+        state = LoginHandoffStateV1.AwaitingUserBrowser
+        summary = "hw_key_required"
+    elif auth_url != "":
+        state = LoginHandoffStateV1.AwaitingUserBrowser
+        summary = "oauth_url_detected"
+    elif device_code != "":
+        state = LoginHandoffStateV1.AwaitingUserInput
+        summary = "device_code_detected"
+
+    LoginChallengeV1(
+        provider: provider,
+        sub_id: sub_id,
+        state: state,
+        auth_url: auth_url,
+        callback_port: callback_port,
+        callback_host: callback_host,
+        device_code: device_code,
+        is_google_oauth: is_google_oauth,
+        hw_key_hint: hw_key_hint,
+        summary: summary,
+    )

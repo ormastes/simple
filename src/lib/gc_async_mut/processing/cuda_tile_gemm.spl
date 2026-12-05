@@ -1,0 +1,585 @@
+"""Synchronous CUDA device executor for checked binary16 tile GEMM."""
+
+use std.common.processing.tile_aot_admission_v1.{ProcessingTileAotPackedOperandsV1}
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotInvocationV1, ProcessingTileAotCallOutcomeV1}
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View,
+    ProcessingTileGemmIr,
+    processing_tile_gemm_validate, processing_tile_gemm_packed_validation, processing_tile_pack_f16_view_words
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_device_count, cuda_device_get, cuda_device_compute_capability, cuda_memcpy_dtoh, cuda_memcpy_htod}
+use std.common.processing.tile_ir.{ProcessingTileRowPrefixKind, ProcessingTileRowReductionKind}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.processing.cuda_tile_row_min_f16_kernel.{CUDA_TILE_ROW_MIN_F16_PTX}
+use std.gc_async_mut.processing.cuda_tile_row_reduce_f16_kernel.{CUDA_TILE_ROW_REDUCE_F16_PTX}
+use std.gc_async_mut.processing.cuda_tile_row_prefix_f16_kernel.{CUDA_TILE_ROW_PREFIX_F16_PTX}
+use std.gc_async_mut.processing.cuda_tile_row_prefix_max_f16_kernel.{CUDA_TILE_ROW_PREFIX_MAX_F16_PTX}
+use std.gc_async_mut.processing.cuda_tile_row_prefix_min_f16_kernel.{CUDA_TILE_ROW_PREFIX_MIN_F16_PTX}
+use std.gc_async_mut.processing.cuda_tile_outer_product_kernel.{
+    TILE_CUDA_OUTER_PRODUCT_PTX_BODY, processing_cuda_tile_outer_product_eligible
+}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw}
+
+use std.common.processing.tile_two_slot_word_abi.{
+    ProcessingTileTwoSlotProgram, ProcessingTileTwoSlotWords, processing_tile_two_slot_geometry,
+    processing_tile_two_slot_words_for
+}
+use std.gc_async_mut.processing.cuda_tile_two_slot_16x16x8_kernel.{CUDA_TILE_TWO_SLOT_16X16X8_PTX}
+use std.gc_async_mut.processing.cuda_tile_two_slot_kernel.{CUDA_TILE_TWO_SLOT_PTX}
+
+val TILE_CUDA_THREADS: i64 = 128
+val TILE_CUDA_ARG_BYTES: i64 = 80
+
+# One CTA owns one output tile. The K loop visits valid elements in ascending
+# order. Separate rounding instructions enforce the binary32 reference policy.
+val TILE_CUDA_GEMM_PTX: text = """.version 7.0
+.target sm_53
+.address_size 64
+
+.visible .entry processing_tile_gemm(
+    .param .u64 output,
+    .param .u64 left_input,
+    .param .u64 right_input,
+    .param .u64 rows,
+    .param .u64 cols,
+    .param .u64 depth,
+    .param .u64 tile_rows,
+    .param .u64 tile_cols,
+    .param .u64 inner_step,
+    .param .u64 relu
+) {
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<3>;
+    .reg .b64 %d<34>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %d0, [output];
+    ld.param.u64 %d1, [left_input];
+    ld.param.u64 %d2, [right_input];
+    ld.param.u64 %d3, [rows];
+    ld.param.u64 %d4, [cols];
+    ld.param.u64 %d5, [depth];
+    ld.param.u64 %d6, [tile_rows];
+    ld.param.u64 %d7, [tile_cols];
+    ld.param.u64 %d8, [inner_step];
+    ld.param.u64 %d9, [relu];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ntid.x;
+    cvt.u64.u32 %d10, %r0;
+    cvt.u64.u32 %d11, %r1;
+    cvt.u64.u32 %d12, %r2;
+
+    add.u64 %d13, %d4, %d7;
+    sub.u64 %d13, %d13, 1;
+    div.u64 %d13, %d13, %d7;
+    div.u64 %d14, %d10, %d13;
+    rem.u64 %d15, %d10, %d13;
+    mul.lo.u64 %d14, %d14, %d6;
+    mul.lo.u64 %d15, %d15, %d7;
+    sub.u64 %d16, %d3, %d14;
+    sub.u64 %d17, %d4, %d15;
+    min.u64 %d16, %d16, %d6;
+    min.u64 %d17, %d17, %d7;
+    mul.lo.u64 %d18, %d16, %d17;
+
+cell:
+    setp.ge.u64 %p0, %d11, %d18;
+    @%p0 bra done;
+    div.u64 %d19, %d11, %d17;
+    rem.u64 %d20, %d11, %d17;
+    add.u64 %d19, %d19, %d14;
+    add.u64 %d20, %d20, %d15;
+    mul.lo.u64 %d21, %d19, %d5;
+    mul.lo.u64 %d22, %d19, %d4;
+    add.u64 %d22, %d22, %d20;
+    shl.b64 %d22, %d22, 2;
+    add.u64 %d22, %d22, %d0;
+    mov.u64 %d23, 0;
+    mov.f32 %f0, 0f00000000;
+
+chunk:
+    setp.ge.u64 %p0, %d23, %d5;
+    @%p0 bra epilogue;
+    sub.u64 %d24, %d5, %d23;
+    min.u64 %d24, %d24, %d8;
+    add.u64 %d24, %d24, %d23;
+
+inner:
+    add.u64 %d25, %d21, %d23;
+    mul.lo.u64 %d26, %d23, %d4;
+    add.u64 %d26, %d26, %d20;
+    shl.b64 %d25, %d25, 1;
+    shl.b64 %d26, %d26, 1;
+    add.u64 %d25, %d25, %d1;
+    add.u64 %d26, %d26, %d2;
+    ld.global.b16 %h0, [%d25];
+    ld.global.b16 %h1, [%d26];
+    cvt.f32.f16 %f1, %h0;
+    cvt.f32.f16 %f2, %h1;
+    mul.rn.f32 %f3, %f1, %f2;
+    add.rn.f32 %f0, %f0, %f3;
+    add.u64 %d23, %d23, 1;
+    setp.lt.u64 %p0, %d23, %d24;
+    @%p0 bra inner;
+    bra chunk;
+
+epilogue:
+    setp.ne.u64 %p0, %d9, 0;
+    setp.lt.f32 %p1, %f0, 0f00000000;
+    and.pred %p0, %p0, %p1;
+    @%p0 mov.f32 %f0, 0f00000000;
+    st.global.f32 [%d22], %f0;
+    add.u64 %d11, %d11, %d12;
+    bra cell;
+
+done:
+    ret;
+}
+"""
+
+struct ProcessingCudaTileResult:
+    completed: bool
+    submitted: bool
+    device_origin: bool
+    completion_unknown: bool
+    device_identity: i64
+    reason: text
+    values: [f32]
+    device_readback_bytes: u64 = 0u64
+    left_upload_bytes: u64 = 0u64
+    right_upload_bytes: u64 = 0u64
+
+# The configured CUDA owner currently creates its CudaSession on ordinal 0.
+# An admitted identity therefore requires that exact handle and one visible GPU.
+# @allow(primitive_api) CUDA loader identity and ordinal-zero CUdevice are opaque tokens in the existing native session ABI.
+pub(package) fn cuda_tile_aot_device_refusal_v1(expected_cuda_identity: i64, device: i64) -> text:
+    if expected_cuda_identity <= 0:
+        return "tile-aot-cuda-device-identity-required"
+    if cuda_device_count() != 1:
+        return "tile-aot-cuda-single-visible-device-required"
+    if cuda_device_get(0) != device:
+        return "tile-aot-cuda-session-device-mismatch"
+    val actual = cuda_device_identity(device)
+    if actual <= 0:
+        return "tile-aot-cuda-device-identity-unavailable"
+    if actual != expected_cuda_identity:
+        return "tile-aot-cuda-device-identity-mismatch"
+    ""
+
+fn _tile_cuda_launch_extents(ir: ProcessingTileGemmIr) -> (i64, i64):
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    (if ir.tile_rows > rows: rows else: ir.tile_rows,
+        if ir.tile_cols > cols: cols else: ir.tile_cols)
+
+class ProcessingCudaTileExecutor:
+    session: CudaSession
+    closed: bool
+    required_aot: ProcessingTileAotInvocationV1?
+    expected_cuda_identity: i64
+
+    static fn create(required_aot: ProcessingTileAotInvocationV1? = None,
+            expected_cuda_identity: i64 = 0) -> ProcessingCudaTileExecutor:
+        ProcessingCudaTileExecutor(session: CudaSession.create(), closed: false,
+            required_aot: required_aot, expected_cuda_identity: expected_cuda_identity)
+
+    fn validate_route(ir: ProcessingTileGemmIr) -> text:
+        if self.required_aot.is_some():
+            val reason = self.required_aot.unwrap().validate(ir)
+            if reason != "ok":
+                return reason
+        val packed = processing_tile_gemm_packed_validation(ir)
+        if packed.reason == "tile-gemm-packed-input-limit":
+            return "cuda-tile-input-limit"
+        packed.reason
+
+    me _prepare_session() -> text:
+        if self.closed:
+            return "cuda-tile-executor-closed"
+        if self.session.completion_unknown:
+            return "cuda-tile-completion-unknown"
+        if not self.session.is_valid():
+            if self.session.init() != CUDA_SUCCESS:
+                return "cuda-tile-init-failed"
+            if self.expected_cuda_identity != 0:
+                val refusal = cuda_tile_aot_device_refusal_v1(self.expected_cuda_identity, self.session.device)
+                if refusal != "":
+                    # Leave the rejected context with the explicit shutdown owner.
+                    # It can never be reused by another prepare on this executor.
+                    self.closed = true
+                    return refusal
+        if self.session.activate() != CUDA_SUCCESS:
+            return "cuda-tile-context-activate-failed"
+        "ok"
+
+    me prepare() -> text:
+        val reason = self._prepare_session()
+        if reason != "ok": return reason
+        if not self.required_aot.is_some() and self.session.module_cache <= 0:
+            if self.session.load_module(TILE_CUDA_GEMM_PTX + TILE_CUDA_OUTER_PRODUCT_PTX_BODY) <= 0:
+                return "cuda-tile-module-load-failed"
+        "ok"
+
+    fn ptx_companion_route_reason() -> text:
+        if self.required_aot.is_some(): "tile-aot-gemm-only-operation" else: ""
+
+    me prepare_row_reduction(kind: ProcessingTileRowReductionKind) -> text:
+        val refusal = self.ptx_companion_route_reason()
+        if refusal != "": return refusal
+        val reason = self._prepare_session()
+        if reason != "ok": return reason
+        match kind:
+            case ProcessingTileRowReductionKind.Maximum | ProcessingTileRowReductionKind.Sum:
+                if self.session.tile_rows_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileRowReductionF16,
+                            CUDA_TILE_ROW_REDUCE_F16_PTX):
+                    return "cuda-tile-row-reduction-module-load-failed"
+            case ProcessingTileRowReductionKind.Minimum:
+                if self.session.tile_rows_min_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileRowMinimumF16,
+                            CUDA_TILE_ROW_MIN_F16_PTX):
+                    return "cuda-tile-row-minimum-module-load-failed"
+        "ok"
+
+    me prepare_row_prefix(kind: ProcessingTileRowPrefixKind) -> text:
+        val refusal = self.ptx_companion_route_reason()
+        if refusal != "": return refusal
+        val reason = self._prepare_session()
+        if reason != "ok": return reason
+        match kind:
+            case ProcessingTileRowPrefixKind.Sum:
+                if self.session.tile_prefix_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileRowPrefixF16,
+                            CUDA_TILE_ROW_PREFIX_F16_PTX):
+                    return "cuda-tile-row-prefix-module-load-failed"
+            case ProcessingTileRowPrefixKind.Maximum:
+                if self.session.tile_prefix_max_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileRowPrefixMaxF16,
+                            CUDA_TILE_ROW_PREFIX_MAX_F16_PTX):
+                    return "cuda-tile-row-prefix-max-module-load-failed"
+            case ProcessingTileRowPrefixKind.Minimum:
+                if self.session.tile_prefix_min_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileRowPrefixMinF16,
+                            CUDA_TILE_ROW_PREFIX_MIN_F16_PTX):
+                    return "cuda-tile-row-prefix-min-module-load-failed"
+        "ok"
+
+    me prepare_two_slot(program: ProcessingTileTwoSlotProgram) -> text:
+        val refusal = self.ptx_companion_route_reason()
+        if refusal != "": return refusal
+        val reason = self._prepare_session()
+        if reason != "ok": return reason
+        if cuda_device_compute_capability(self.session.device) < 75:
+            return "cuda-tile-two-slot-launch-limits-unavailable"
+        match program:
+            case ProcessingTileTwoSlotProgram.Tile2x2x2:
+                if self.session.tile_two_slot_module_cache == 0 and
+                        not self.session.install_processing_module(CudaProcessingCompanion.TileTwoSlotF16, CUDA_TILE_TWO_SLOT_PTX):
+                    return "cuda-tile-two-slot-module-load-failed"
+            case ProcessingTileTwoSlotProgram.Tile16x16x8:
+                if self.session.tile_two_slot_wide_module_cache == 0:
+                    if not self.session.install_processing_module(CudaProcessingCompanion.TileTwoSlotWideF16,
+                            CUDA_TILE_TWO_SLOT_16X16X8_PTX):
+                        return "cuda-tile-two-slot-module-load-failed"
+        "ok"
+
+    me prepare_gemm(ir: ProcessingTileGemmIr) -> text:
+        val reason = self.prepare()
+        if reason != "ok": return reason
+        if val invocation = self.required_aot:
+            if invocation.preparation_uncertain:
+                return "tile-aot-executor-preparation-unknown"
+            if invocation.needs_native_retirement() and
+                    not invocation.matches_prepared_native(ir, self.session.ctx, self.session.generation):
+                if not self._retire_prepared_child(invocation):
+                    return "tile-aot-executor-reprepare-retirement-unconfirmed"
+                if self.session.activate() != CUDA_SUCCESS:
+                    return "cuda-tile-context-activate-failed"
+            return unsafe(capabilities: [ffi, raw_ptr]):
+                invocation.prepare_native(ir, self.session.ctx, self.session.generation)
+        val (tile_rows, tile_cols) = _tile_cuda_launch_extents(ir)
+        if processing_cuda_tile_outer_product_eligible(
+                ir.left.rows, ir.right.cols, ir.left.cols, tile_rows, tile_cols):
+            # Retention is optional. If the binding cannot be installed, the
+            # already loaded generic compact CUDA kernel handles this shape.
+            self.session.prepare_tile_outer_product(ir.left.rows, ir.right.cols)
+        "ok"
+
+    me _retire_prepared_child(invocation: ProcessingTileAotInvocationV1) -> bool:
+        # This owner serializes the preflight/submit boundary. Prepare refuses
+        # outstanding SOSIX tickets. Check physical quiescence as well before
+        # releasing the child's exact context and legacy-stream resources.
+        if self.session.activate() != CUDA_SUCCESS or self.session.sync() != CUDA_SUCCESS:
+            return false
+        unsafe(capabilities: [ffi, raw_ptr]):
+            invocation.retire_native(self.session.ctx, self.session.generation)
+
+    fn aot_preparation_epoch() -> i64:
+        if val invocation = self.required_aot:
+            return invocation.prepared_epoch
+        0
+
+    fn matches_aot_preparation(ir: ProcessingTileGemmIr, epoch: i64) -> bool:
+        if val invocation = self.required_aot:
+            if invocation.capability.prepared_executor and not self.session.is_valid():
+                return false
+            return invocation.prepared_epoch == epoch and
+                invocation.matches_prepared_native(ir, self.session.ctx, self.session.generation)
+        epoch == 0
+
+    me shutdown(checked_native_context: bool = false) -> bool:
+        # The caller retains the executor until a provider can establish retirement.
+        if self.session.completion_unknown:
+            return false
+        self.closed = true
+        if val invocation = self.required_aot:
+            if invocation.needs_native_retirement() and not self._retire_prepared_child(invocation):
+                return false
+            if not self.session.retire_owned_native_context():
+                return false
+            # Keep the image pin until the exact CUDA context has retired.
+            return unsafe(capabilities: [ffi]):
+                invocation.retire()
+        if checked_native_context:
+            return self.session.retire_owned_native_context()
+        self.session.shutdown()
+        true
+
+fn tile_cuda_failure(reason: text, submitted: bool, completion_unknown: bool,
+                     device_identity: i64) -> ProcessingCudaTileResult:
+    ProcessingCudaTileResult(completed: false, submitted: submitted, device_origin: false,
+        completion_unknown: completion_unknown, device_identity: device_identity,
+        reason: reason, values: [])
+
+struct _TileCudaOperandUpload:
+    buffer: i64 = 0
+    transferred: u64 = 0u64
+
+fn tile_cuda_upload(session: CudaSession, view: ProcessingTileF16View) -> _TileCudaOperandUpload:
+    val words = match processing_tile_pack_f16_view_words(view):
+        case Ok(packed): packed
+        case Err(_): return _TileCudaOperandUpload()
+    tile_cuda_upload_words(session, words)
+
+fn tile_cuda_upload_words(session: CudaSession, words: [u32]) -> _TileCudaOperandUpload:
+    val byte_count = words.len().to_i64() * 4
+    val host = raw_alloc(byte_count)
+    if host == 0:
+        return _TileCudaOperandUpload()
+    var device = 0
+    if rt_write_u32s_to_raw(host, words) == words.len().to_i64():
+        device = session.alloc(byte_count)
+        if device > 0 and cuda_memcpy_htod(device, host, byte_count) != CUDA_SUCCESS:
+            session.free(device)
+            device = 0
+    raw_free(host, byte_count)
+    _TileCudaOperandUpload(buffer: device, transferred: if device > 0: byte_count.to_u64() else: 0u64)
+
+val TILE_CUDA_ARG_COUNT: i64 = 10
+val TILE_CUDA_RETAINED_ARG_COUNT: i64 = 3
+
+fn tile_cuda_args(values_ptr: i64, args_ptr: i64, values: [i64], count: i64):
+    var index = 0
+    while index < count:
+        val offset = index * 8
+        raw_write_i64(values_ptr, offset, values[index])
+        raw_write_i64(args_ptr, offset, values_ptr + offset)
+        index = index + 1
+
+fn tile_cuda_dispatch(session: CudaSession, ir: ProcessingTileGemmIr,
+                      left: i64, right: i64, output: i64, identity: i64) -> ProcessingCudaTileResult:
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    val (tile_rows, tile_cols) = _tile_cuda_launch_extents(ir)
+    val relu = if ir.relu: 1 else: 0
+    val compact = processing_cuda_tile_outer_product_eligible(rows, cols, ir.left.cols, tile_rows, tile_cols)
+    val retained = compact and session.has_prepared_tile_outer_product(rows, cols)
+    val values: [i64] = if retained:
+        [output, left, right]
+    else:
+        [output, left, right, rows, cols, ir.left.cols, tile_rows, tile_cols, ir.inner_step, relu]
+    val arg_count = if retained: TILE_CUDA_RETAINED_ARG_COUNT else: TILE_CUDA_ARG_COUNT
+    val arg_bytes = arg_count * 8
+    val values_ptr = raw_alloc(arg_bytes * 2)
+    if values_ptr == 0:
+        return tile_cuda_failure("cuda-tile-argument-allocation-failed", false, false, identity)
+    val args_ptr = values_ptr + arg_bytes
+    tile_cuda_args(values_ptr, args_ptr, values, arg_count)
+    val launch_status = if retained:
+        session.launch_tile_outer_product(rows, cols, ir.relu, args_ptr)
+    elif compact:
+        session.launch_kernel_args("processing_tile_gemm_outer_product_f16", 1, 1, 1, cols, rows, 1, args_ptr)
+    else:
+        val grid = ((rows + tile_rows - 1) / tile_rows) * ((cols + tile_cols - 1) / tile_cols)
+        session.launch_kernel_args("processing_tile_gemm", grid, 1, 1, TILE_CUDA_THREADS, 1, 1, args_ptr)
+    val launched = launch_status == CUDA_SUCCESS
+    raw_free(values_ptr, arg_bytes * 2)
+    if not launched:
+        session.quarantine_completion_unknown()
+        return tile_cuda_failure("cuda-tile-launch-completion-unknown", true, true, identity)
+    if session.sync() != CUDA_SUCCESS:
+        return tile_cuda_failure("cuda-tile-completion-unknown", true, true, identity)
+    tile_cuda_readback(output, rows * cols, identity)
+
+fn tile_cuda_readback(output: i64, count: i64, identity: i64) -> ProcessingCudaTileResult:
+    val byte_count = count * 4
+    val host = raw_alloc(byte_count)
+    if host == 0:
+        return tile_cuda_failure("cuda-tile-readback-allocation-failed", true, false, identity)
+    val copied = cuda_memcpy_dtoh(host, output, byte_count) == CUDA_SUCCESS
+    val words: [u32] = if copied: raw_read_u32s(host, count) else: []
+    raw_free(host, byte_count)
+    if words.len().to_i64() != count:
+        return tile_cuda_failure("cuda-tile-readback-failed", true, false, identity)
+    var values: [f32] = []
+    for word in words:
+        values.push(f32_from_bits(word))
+    ProcessingCudaTileResult(completed: true, submitted: true, device_origin: true,
+        completion_unknown: false, device_identity: identity, reason: "ok", values: values, device_readback_bytes: byte_count.to_u64())
+
+fn tile_cuda_dispatch_selected(executor: ProcessingCudaTileExecutor, ir: ProcessingTileGemmIr,
+        left: i64, right: i64, output: i64, identity: i64) -> ProcessingCudaTileResult:
+    match executor.required_aot:
+        case Some(invocation):
+            val result = unsafe(capabilities: [ffi, raw_ptr]):
+                invocation.submit(ir, left, right, output, executor.session.ctx, executor.session.generation)
+            match result:
+                case ProcessingTileAotCallOutcomeV1.Rejected(reason):
+                    return tile_cuda_failure(reason, false, false, identity)
+                case ProcessingTileAotCallOutcomeV1.Unknown:
+                    executor.session.quarantine_completion_unknown()
+                    return tile_cuda_failure("tile-aot-launch-completion-unknown", true, true, identity)
+                case ProcessingTileAotCallOutcomeV1.Enqueued: pass
+            if executor.session.sync() != CUDA_SUCCESS:
+                executor.session.quarantine_completion_unknown()
+                return tile_cuda_failure("tile-aot-completion-unknown", true, true, identity)
+            tile_cuda_readback(output, ir.left.rows * ir.right.cols, identity)
+        case None:
+            tile_cuda_dispatch(executor.session, ir, left, right, output, identity)
+
+fn processing_tile_gemm_execute_cuda_with_executor(executor: ProcessingCudaTileExecutor,
+                                                   ir: ProcessingTileGemmIr) -> ProcessingCudaTileResult:
+    val valid = processing_tile_gemm_validate(ir)
+    if not valid.valid:
+        return tile_cuda_failure(valid.reason, false, false, 0)
+    val signed_operands: ProcessingTileAotPackedOperandsV1? = match executor.required_aot:
+        case Some(invocation):
+            match invocation.pack_validated_operands(ir):
+                case Ok(words): Some(words)
+                case Err(reason):
+                    val reported = if reason == "tile-gemm-packed-input-limit": "cuda-tile-input-limit" else: reason
+                    return tile_cuda_failure(reported, false, false, 0)
+        case None:
+            val route = executor.validate_route(ir)
+            if route != "ok":
+                return tile_cuda_failure(route, false, false, 0)
+            None
+    if ir.left.rows == 0 or ir.right.cols == 0:
+        return ProcessingCudaTileResult(completed: true, submitted: false, device_origin: false,
+            completion_unknown: false, device_identity: 0, reason: "no-op", values: [])
+    # Ready callers arrive with a matching preparation, so this only
+    # activates the context on that path. Direct callers also bind the
+    # selected GEMM child or attempt the retained compact specialization.
+    val prepared = executor.prepare_gemm(ir)
+    if prepared != "ok":
+        return tile_cuda_failure(prepared, false, executor.session.completion_unknown, 0)
+    val identity = cuda_device_identity(executor.session.device)
+    if identity <= 0:
+        return tile_cuda_failure("cuda-tile-device-identity-unavailable", false, false, 0)
+
+    val (left_upload, right_upload) = match signed_operands:
+        case Some(words):
+            (tile_cuda_upload_words(executor.session, words.left), tile_cuda_upload_words(executor.session, words.right))
+        case None:
+            if ir.left.cols > 0:
+                (tile_cuda_upload(executor.session, ir.left), tile_cuda_upload(executor.session, ir.right))
+            else:
+                (_TileCudaOperandUpload(), _TileCudaOperandUpload())
+    val left = left_upload.buffer
+    val right = right_upload.buffer
+    val output = executor.session.alloc(ir.left.rows * ir.right.cols * 4)
+    var result = if output <= 0 or (ir.left.cols > 0 and (left <= 0 or right <= 0)):
+        tile_cuda_failure("cuda-tile-buffer-allocation-or-upload-failed", false, false, identity)
+    else:
+        tile_cuda_dispatch_selected(executor, ir, left, right, output, identity)
+    if not result.completion_unknown:
+        executor.session.free(left)
+        executor.session.free(right)
+        executor.session.free(output)
+    if result.completed:
+        result.left_upload_bytes = left_upload.transferred
+        result.right_upload_bytes = right_upload.transferred
+    result
+
+fn _tile_cuda_two_slot_upload(destination: i64, words: [u32]) -> bool:
+    val count = words.len().to_i64()
+    if count == 0: return true
+    val bytes = count * 4
+    val host = raw_alloc(bytes)
+    if host <= 0: return false
+    val copied = rt_write_u32s_to_raw(host, words) == count and
+        cuda_memcpy_htod(destination, host, bytes) == CUDA_SUCCESS
+    raw_free(host, bytes)
+    copied
+
+fn _tile_cuda_two_slot_dispatch(session: CudaSession, storage: i64, packet: ProcessingTileTwoSlotWords,
+        program: ProcessingTileTwoSlotProgram, output_offset: i64, identity: i64) -> ProcessingCudaTileResult:
+    if not _tile_cuda_two_slot_upload(storage, packet.left) or
+            not _tile_cuda_two_slot_upload(storage + packet.left.len().to_i64() * 4, packet.right):
+        return tile_cuda_failure("cuda-tile-two-slot-upload-failed", false, false, identity)
+    val parameters = raw_alloc(TILE_CUDA_ARG_BYTES * 2)
+    if parameters <= 0:
+        return tile_cuda_failure("cuda-tile-two-slot-argument-allocation-failed", false, false, identity)
+    val arguments = parameters + TILE_CUDA_ARG_BYTES
+    var values: [i64] = [storage]
+    for value in packet.push:
+        values.push(value.to_i64())
+    tile_cuda_args(parameters, arguments, values, values.len().to_i64())
+    val lanes = processing_tile_two_slot_geometry(program).lanes
+    val launched = match program:
+        case ProcessingTileTwoSlotProgram.Tile2x2x2:
+            session.launch_processing_module(CudaProcessingCompanion.TileTwoSlotF16,
+                "tile_gemm_two_slot_f16_v1", packet.groups, lanes, arguments)
+        case ProcessingTileTwoSlotProgram.Tile16x16x8:
+            session.launch_processing_module(CudaProcessingCompanion.TileTwoSlotWideF16,
+                "tile_gemm_two_slot_16x16x8_f16_v1", packet.groups, lanes, arguments)
+    raw_free(parameters, TILE_CUDA_ARG_BYTES * 2)
+    if launched != CUDA_SUCCESS or session.sync() != CUDA_SUCCESS:
+        session.quarantine_completion_unknown()
+        return tile_cuda_failure("cuda-tile-two-slot-completion-unknown", true, true, identity)
+    tile_cuda_readback(storage + output_offset * 4, packet.output_words, identity)
+
+fn processing_tile_gemm_two_slot_execute_cuda(executor: ProcessingCudaTileExecutor,
+        ir: ProcessingTileGemmIr, program: ProcessingTileTwoSlotProgram) -> ProcessingCudaTileResult:
+    val refusal = executor.ptx_companion_route_reason()
+    if refusal != "":
+        return tile_cuda_failure(refusal, false, false, 0)
+    val packet = match processing_tile_two_slot_words_for(ir, program):
+        case Ok(words): words
+        case Err(reason): return tile_cuda_failure(reason, false, false, 0)
+    if packet.output_words == 0:
+        return tile_cuda_failure("cuda-tile-two-slot-no-work", false, false, 0)
+    if packet.push.len().to_i64() != TILE_CUDA_ARG_COUNT - 1:
+        return tile_cuda_failure("cuda-tile-two-slot-argument-count-mismatch", false, false, 0)
+    val prepared = executor.prepare_two_slot(program)
+    if prepared != "ok":
+        return tile_cuda_failure(prepared, false, false, 0)
+    val identity = cuda_device_identity(executor.session.device)
+    if identity <= 0:
+        return tile_cuda_failure("cuda-tile-device-identity-unavailable", false, false, 0)
+    val offset = packet.left.len().to_i64() + packet.right.len().to_i64()
+    val storage = executor.session.alloc((offset + packet.output_words) * 4)
+    if storage <= 0:
+        return tile_cuda_failure("cuda-tile-two-slot-device-allocation-failed", false, false, identity)
+    val result = _tile_cuda_two_slot_dispatch(executor.session, storage, packet, program, offset, identity)
+    if not result.completion_unknown:
+        executor.session.free(storage)
+    result
+
+export ProcessingCudaTileExecutor, ProcessingCudaTileResult
+export processing_tile_gemm_execute_cuda_with_executor, processing_tile_gemm_two_slot_execute_cuda

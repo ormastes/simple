@@ -208,14 +208,27 @@ fi
 if [ "\${1:-}" = "release" ] && [ "\${2:-}" = "download" ]; then
   tag=\$3
   dir=
+  triple="simple-bootstrap-\${tag#rc-}-x86_64-pc-windows-msvc.spk"
+  triple_matches=0
   shift 3
   while [ \$# -gt 0 ]; do
     case "\$1" in
+      --pattern)
+        case "\$triple" in \$2) triple_matches=1 ;; esac
+        shift 2 ;;
       -D) dir=\$2; shift 2 ;;
       *) shift ;;
     esac
   done
-  cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64.spk"
+  case "\${FIXTURE_RELEASE_NAMING:-legacy}" in
+    triple|ambiguous)
+      [ "\$triple_matches" -eq 1 ] || exit 1
+      cp "$fx/spks/\${tag}.spk" "\$dir/\$triple"
+      if [ "\$FIXTURE_RELEASE_NAMING" = ambiguous ]; then
+        cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64-msvc.spk"
+      fi ;;
+    *) cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64.spk" ;;
+  esac
   exit 0
 fi
 exit 1
@@ -235,4 +248,120 @@ grep -Fq "rel-phase3" "$fx/invoked.log" || fail "expected release phase 3 probed
 if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "release phase 2 must be skipped before probing"; fi
 grep -Fq "phase 2 < min_phase 3" "$fx/err12" || fail "expected phase 2 skip diagnostic"
 
-echo "PASS — resolve-bootstrap-compiler --min-phase and windows-msvc.sdn contracts verified (12 checks)"
+# 13. A published target-triple spelling still passes the original phase/Hello gates.
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING=triple \
+  SIMPLE_BOOTSTRAP_COMPILER=release \
+  sh "$resolver" --platform windows-x86_64-msvc --config config/bootstrap/windows-msvc.sdn \
+  --work-dir "$fx/work-triple" 2>"$fx/err-triple")
+case "$out" in
+  *"/release-rc-1.0.0-rc.3/"*" 3") ;;
+  *) fail "expected target-triple release phase 3, got '$out'" ;;
+esac
+[ -f "$fx/work-triple/release-rc-1.0.0-rc.3/simple-bootstrap-1.0.0-rc.3-x86_64-pc-windows-msvc.spk" ] || fail "target-triple SPK missing"
+grep -Fq "rel-phase3" "$fx/invoked.log" || fail "target-triple compiler never probed"
+if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "target-triple phase 2 compiler was probed"; fi
+
+# 14-15. A different ABI and two matching archives must both be refused.
+for naming in triple ambiguous; do
+  platform=windows-x86_64
+  if [ "$naming" = ambiguous ]; then platform=windows-x86_64-msvc; fi
+  : > "$fx/invoked.log"
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING="$naming" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform "$platform" \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/refused-$naming" 2>"$fx/error-$naming")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$naming archive falsely qualified"
+  [ ! -s "$fx/invoked.log" ] || fail "$naming archive reached the compiler probe"
+done
+grep -Fq 'expected one SPK' "$fx/error-ambiguous" || fail "missing ambiguous package diagnostic"
+
+# 16-18. Operational failures remain distinct, redacted and never qualify.
+# These are resolver fixtures, not actual compiler/release admission evidence.
+cat > "$fx/fakebin/gh" <<'GH_FAILURE'
+#!/bin/sh
+if [ "$2" = list ]; then
+  if [ "$FIXTURE_FAILURE" = list ]; then
+    echo 'HTTP 403 https://example.invalid/api?token=secret-query' >&2
+    echo 'Authorization: Bearer secret-header' >&2
+    echo 'credential ghp_fixtureSecret123 token=secret-value' >&2
+    exit 23
+  fi
+  echo rc-fixture
+  exit 0
+fi
+echo 'HTTP 429 https://user:secret-password@example.invalid/asset?signature=secret-signature' >&2
+exit 29
+GH_FAILURE
+chmod +x "$fx/fakebin/gh"
+for failure in list download; do
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_FAILURE="$failure" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform windows-x86_64 \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/failure-$failure" 2>"$fx/error-$failure")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$failure failure falsely qualified"
+  case $failure in list) expected=23 ;; download) expected=29 ;; esac
+  grep -Fq "operation=release-$failure exit=$expected classification=release_${failure}_failed" "$fx/error-$failure" || fail "missing $failure diagnostic"
+  grep -Rq "exit_status: $expected" "$fx/failure-$failure" || fail "missing retained $failure status"
+  if grep -REq 'secret-|fixtureSecret123' "$fx/error-$failure" "$fx/failure-$failure"; then
+    fail "credential leaked in $failure diagnostic"
+  fi
+  [ -z "$(find "$fx/failure-$failure" -name '*.raw' -print)" ] || fail "raw stderr retained"
+done
+
+cat > "$fx/lane/stage3/simple.exe" <<'VERSION_FAILURE'
+#!/bin/sh
+echo 'missing runtime DLL https://example.invalid/runtime?token=secret-version' >&2
+exit 37
+VERSION_FAILURE
+set +e
+out=$(cd "$fx/repo" && SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap/windows-msvc.sdn \
+  --lane-dir "$fx/lane" --work-dir "$fx/failure-version" 2>"$fx/error-version")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && [ -z "$out" ] || fail "failed version falsely qualified"
+grep -Fq 'operation=candidate-version exit=37 classification=candidate_version_failed' "$fx/error-version" || fail "missing version classification"
+grep -Rq 'exit_status: 37' "$fx/failure-version" || fail "missing retained candidate exit"
+grep -Rq 'missing runtime DLL' "$fx/failure-version" || fail "missing decisive version stderr"
+if grep -Rq 'secret-version' "$fx/error-version" "$fx/failure-version"; then fail "version URL credential leaked"; fi
+[ -z "$(find "$fx/failure-version" -name 'build.log' -print)" ] || fail "version failure reached Hello compile"
+
+# 19-20. Hello probe defaults SIMPLE_BUILD_MEMORY_RESERVE_BYTES to 256 MiB when unset
+# and preserves an explicit caller override.
+cat > "$fx/lane/stage3/simple.exe" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ]; then
+  echo "mock-simple-reserve"
+  exit 0
+fi
+if [ "\${1:-}" = "native-build" ] && [ "\${3:-}" = "-o" ]; then
+  printf '%s\n' "\${SIMPLE_BUILD_MEMORY_RESERVE_BYTES-unset}" > "$fx/captured-reserve"
+  cat > "\$4" <<'PROG'
+#!/bin/sh
+echo "bootstrap-compiler-probe"
+PROG
+  chmod +x "\$4"
+  exit 0
+fi
+exit 9
+EOF
+chmod +x "$fx/lane/stage3/simple.exe"
+out=$(cd "$fx/repo" && env -u SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-default")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for default reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "268435456" ] || fail "expected default 256 MiB reserve, got '$(cat "$fx/captured-reserve")'"
+
+out=$(cd "$fx/repo" && SIMPLE_BUILD_MEMORY_RESERVE_BYTES=536870912 SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-override")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for override reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "536870912" ] || fail "expected caller 512 MiB reserve preserved, got '$(cat "$fx/captured-reserve")'"
+
+echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (20 checks)"

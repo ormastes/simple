@@ -1,0 +1,120 @@
+"""Shared plain GEMM operand admission and checked, strided binary16 packing."""
+
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_f16_pack_size_fits,
+    processing_tile_gemm_cpu_execute, processing_tile_gemm_packed_validation,
+    processing_tile_pack_f16_view_words
+}
+
+fn check_transposed(max_coordinate: i64, pad: u16) -> i64:
+    val source = ProcessingTileF16View(
+        values: [pad, 0x3c00u16, 0x4000u16, 0x4200u16, pad, pad, 0x4400u16, 0x4500u16, 0x4600u16, pad, pad],
+        rows: 2, cols: 3, offset: 1, row_stride: 5)
+    val view = source.transpose().unwrap()
+    if view.rows != 3 or view.cols != 2 or view.offset != 1 or view.row_stride != 1 or
+            view.column_stride != 5 or view.values != source.values:
+        return 10
+    val restored = view.transpose().unwrap()
+    if restored.rows != source.rows or restored.cols != source.cols or restored.offset != source.offset or
+            restored.row_stride != source.row_stride or restored.column_stride != 1 or restored.values != source.values:
+        return 11
+
+    val column = view.tile(0, 1, 3, 1).unwrap()
+    if column.offset != 6 or column.row_stride != 1 or column.column_stride != 5 or
+            processing_tile_pack_f16_view_words(column).unwrap() != [0x45004400u32, 0x00004600u32]:
+        return 12
+    val loaded = view.load_tile_cpu(1, 1, 3, 2, pad: pad).unwrap()
+    if loaded.validity.valid_rows != 2 or loaded.validity.valid_cols != 1 or
+            loaded.values != [0x4500u16, pad, 0x4600u16, pad, pad, pad]:
+        return 13
+    if processing_tile_pack_f16_view_words(view).unwrap() != [0x44003c00u32, 0x45004000u32, 0x46004200u32]:
+        return 14
+
+    val arbitrary = ProcessingTileF16View(values: source.values, rows: 3, cols: 2, offset: 1,
+        row_stride: 2, column_stride: 3)
+    val last = arbitrary.tile(2, 1, 1, 1).unwrap()
+    if last.offset != 8 or last.load_tile_cpu(0, 0, 1, 1, pad: pad).unwrap().values != [0x4600u16]:
+        return 15
+    val aliases = ProcessingTileF16View(values: source.values, rows: 3, cols: 2, offset: 1,
+        row_stride: 2, column_stride: 4)
+    val overflow = ProcessingTileF16View(values: source.values, rows: 1, cols: 3, offset: 1,
+        row_stride: 1, column_stride: max_coordinate)
+    val broadcast = ProcessingTileF16View(values: source.values, rows: 1, cols: 3, offset: 1,
+        row_stride: 1, column_stride: 0)
+    if aliases.transpose().unwrap_err() != "tile-view-invalid-parent" or
+            processing_tile_pack_f16_view_words(overflow).unwrap_err() != "tile-gemm-invalid-packed-view" or
+            broadcast.transpose().unwrap_err() != "tile-view-invalid-parent":
+        return 16
+    val empty = ProcessingTileF16View(values: [pad], rows: 3, cols: 0, offset: 1, row_stride: 0)
+    val empty_transpose = empty.transpose().unwrap()
+    if empty_transpose.rows != 0 or empty_transpose.cols != 3 or empty_transpose.column_stride != 0 or
+            empty_transpose.offset != 1 or processing_tile_pack_f16_view_words(empty_transpose).unwrap() != []:
+        return 17
+
+    val right = ProcessingTileF16View(values: [0x3c00u16, 0u16, 0u16, 0x3c00u16, 0xbc00u16, 0x3c00u16],
+        rows: 3, cols: 2, offset: 0, row_stride: 2).transpose().unwrap()
+    val ir = ProcessingTileGemmIr(left: view, right: right, tile_rows: 2, tile_cols: 2, inner_step: 1, relu: false)
+    val result = processing_tile_gemm_cpu_execute(ir)
+    val oracle: [f32] = [1.0, 4.0, 3.0, 2.0, 5.0, 3.0, 3.0, 6.0, 3.0]
+    if not processing_tile_gemm_packed_validation(ir).valid or not result.valid or result.values != oracle:
+        return 18
+    0
+
+fn main() -> i64:
+    val limit = 16777216
+    val max_coordinate = 0x7fffffffffffffff
+    if not processing_tile_f16_pack_size_fits(4096, 4096) or
+            not processing_tile_f16_pack_size_fits(1, limit) or
+            not processing_tile_f16_pack_size_fits(limit, 1):
+        return 1
+    if processing_tile_f16_pack_size_fits(4096, 4097) or
+            processing_tile_f16_pack_size_fits(1, limit + 1) or
+            processing_tile_f16_pack_size_fits(max_coordinate, max_coordinate) or
+            processing_tile_f16_pack_size_fits(-1, 0) or processing_tile_f16_pack_size_fits(0, -1):
+        return 2
+    if not processing_tile_f16_pack_size_fits(max_coordinate, 0) or
+            not processing_tile_f16_pack_size_fits(0, max_coordinate):
+        return 3
+
+    val pad = 0x7e55u16
+    val left = ProcessingTileF16View(values: [pad, 0x3c00u16, 0x4000u16, 0x4200u16, pad],
+        rows: 1, cols: 3, offset: 1, row_stride: 4)
+    val right = ProcessingTileF16View(values: [pad, 0x3c00u16, pad, 0x4000u16, pad, 0x4200u16, pad],
+        rows: 3, cols: 1, offset: 1, row_stride: 2)
+    val ir = ProcessingTileGemmIr(left: left, right: right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: false)
+    if not processing_tile_gemm_packed_validation(ir).valid:
+        return 4
+    val expected = [0x40003c00u32, 0x00004200u32]
+    if processing_tile_pack_f16_view_words(left).unwrap() != expected or
+            processing_tile_pack_f16_view_words(right).unwrap() != expected:
+        return 5
+    val result = processing_tile_gemm_cpu_execute(ir)
+    val oracle: [f32] = [14.0]
+    if not result.valid or result.values != oracle:
+        return 6
+    val overlap = ProcessingTileF16View(values: right.values, rows: 3, cols: 1, offset: 1, row_stride: 0)
+    val corrupt = ProcessingTileGemmIr(left: left, right: overlap, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: false)
+    if processing_tile_gemm_packed_validation(corrupt).reason != "tile-gemm-invalid-right-view" or
+            processing_tile_pack_f16_view_words(overlap).unwrap_err() != "tile-gemm-invalid-packed-view":
+        return 7
+
+    val empty_left = ProcessingTileF16View(values: [], rows: 0, cols: max_coordinate, offset: 0, row_stride: max_coordinate)
+    val empty_right = ProcessingTileF16View(values: [], rows: max_coordinate, cols: 0, offset: 0, row_stride: 0)
+    val empty = ProcessingTileGemmIr(left: empty_left, right: empty_right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: false)
+    if not processing_tile_gemm_packed_validation(empty).valid or
+            processing_tile_pack_f16_view_words(empty_left).unwrap().len() != 0 or
+            processing_tile_pack_f16_view_words(empty_right).unwrap().len() != 0:
+        return 8
+    val zero_left = ProcessingTileF16View(values: [], rows: 1, cols: 0, offset: 0, row_stride: 0)
+    val zero_right = ProcessingTileF16View(values: [], rows: 0, cols: 1, offset: 0, row_stride: 1)
+    val zero_inner = ProcessingTileGemmIr(left: zero_left, right: zero_right,
+        tile_rows: 64, tile_cols: 64, inner_step: 32, relu: true)
+    val zero: [f32] = [0.0]
+    if not processing_tile_gemm_packed_validation(zero_inner).valid or
+            processing_tile_gemm_cpu_execute(zero_inner).values != zero:
+        return 9
+    val transposed = check_transposed(max_coordinate, pad)
+    if transposed != 0:
+        return transposed
+    print("PASS common native Tile GEMM operand limits and exact strided FP16 words")
+    0

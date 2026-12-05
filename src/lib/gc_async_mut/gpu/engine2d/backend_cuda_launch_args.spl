@@ -8,9 +8,14 @@ extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
 extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
 @unsafe(reason: "nonnull caller-owned host buffer with checked eight-byte offset", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "nonnull caller-owned host buffer of at least values.len() * 4 bytes", capabilities: [ffi, raw_ptr])
+extern fn rt_write_u32s_to_raw(addr: i64, values: [u32]) -> i64
+@unsafe(reason: "nonnull caller-owned host buffer of at least count * 4 bytes", capabilities: [ffi, raw_ptr])
+extern fn rt_u32s_from_raw(data_ptr: i64, count: i64) -> [u32]
 
 val CUDA_FONT_ARG_COUNT: i64 = 15
 pub val CUDA_FONT_ARG_BYTES: i64 = CUDA_FONT_ARG_COUNT * 8
+pub val CUDA_2D_EXT_ARG_BYTES: i64 = 20 * 8
 # Private runtime PTX ABI: two pointer-valued u64 slots followed by thirteen
 # s64 slots. Unsigned dimensions/color are zero-extended; destination offsets
 # remain signed. The same pointer array is valid for compiler-emitted CUDA C:
@@ -20,12 +25,10 @@ fn cuda_launch_args_read_i32(addr: i64, offset: i64) -> i32:
     rt_ptr_read_i32(addr, offset)
 
 fn cuda_launch_args_write_u8(addr: i64, offset: i64, value: i64):
-    unsafe(capabilities: [ffi, raw_ptr]):
-        rt_ptr_write_u8(addr, offset, value)
+    rt_ptr_write_u8(addr, offset, value)
 
 fn cuda_launch_args_write_i64(addr: i64, offset: i64, value: i64):
-    unsafe(capabilities: [ffi, raw_ptr]):
-        rt_ptr_write_i64(addr, offset, value)
+    rt_ptr_write_i64(addr, offset, value)
 
 fn _i64(v: i32) -> i64:
     v as i64
@@ -34,6 +37,12 @@ fn _i64_from_u32(v: u32) -> i64:
     v as i64
 
 fn _read_u32_pixels_from_host(ptr: i64, count: i32) -> [u32]:
+    # One native copy: the per-pixel read loop below cost ~1.3 s for one
+    # 520x340 frame under the interpreter.
+    if ptr != 0 and count > 0:
+        val bulk = rt_u32s_from_raw(ptr, count.to_i64())
+        if bulk.len() == count.to_i64():
+            return bulk
     var out: [u32] = [0u32; count]
     var idx = 0
     while idx < count:
@@ -201,7 +210,18 @@ fn _write_font_atlas_composite_launch_args(
         cuda_launch_args_write_i64(args_ptr, offset, val_ptr + offset)
         index = index + 1
 
+fn cuda_write_u32s_to_host(ptr: i64, words: [u32]) -> bool:
+    """One native copy of `words` into a host buffer of at least words.len() * 4
+    bytes, little-endian (the byte layout of the per-byte loop below)."""
+    if ptr == 0:
+        return false
+    val written = rt_write_u32s_to_raw(ptr, words)
+    written == words.len()
+
 fn _write_u32_pixels_to_host(ptr: i64, pixels: [u32], count: i32):
+    # Whole array: one native copy instead of four FFI writes per pixel.
+    if count.to_i64() == pixels.len() and cuda_write_u32s_to_host(ptr, pixels):
+        return
     var idx = 0
     while idx < count:
         val pixel = pixels[idx] as i64
@@ -211,3 +231,106 @@ fn _write_u32_pixels_to_host(ptr: i64, pixels: [u32], count: i32):
         cuda_launch_args_write_u8(ptr, base + 2, (pixel >> 16) & 0xFF)
         cuda_launch_args_write_u8(ptr, base + 3, (pixel >> 24) & 0xFF)
         idx = idx + 1
+
+fn _write_ext_ptr_table(val_ptr: i64, args_ptr: i64, count: i64):
+    var idx: i64 = 0
+    while idx < count:
+        val offset = idx * 8
+        cuda_launch_args_write_i64(args_ptr, offset, val_ptr + offset)
+        idx = idx + 1
+
+fn _write_clip_tail(val_ptr: i64, base_slot: i64, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool):
+    val b = base_slot * 8
+    cuda_launch_args_write_i64(val_ptr, b, _i64(clip_x))
+    cuda_launch_args_write_i64(val_ptr, b + 8, _i64(clip_y))
+    cuda_launch_args_write_i64(val_ptr, b + 16, _i64(clip_w))
+    cuda_launch_args_write_i64(val_ptr, b + 24, _i64(clip_h))
+    cuda_launch_args_write_i64(val_ptr, b + 32, if clip_enabled: 1 else: 0)
+
+fn _write_rect_clipped_launch_args(
+    val_ptr: i64, args_ptr: i64, d_framebuffer: i64,
+    x: i32, y: i32, w: i32, h: i32, color: u32, stride: i32, surface_h: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool
+):
+    cuda_launch_args_write_i64(val_ptr, 0, d_framebuffer)
+    cuda_launch_args_write_i64(val_ptr, 8, _i64(x))
+    cuda_launch_args_write_i64(val_ptr, 16, _i64(y))
+    cuda_launch_args_write_i64(val_ptr, 24, _i64(w))
+    cuda_launch_args_write_i64(val_ptr, 32, _i64(h))
+    cuda_launch_args_write_i64(val_ptr, 40, _i64_from_u32(color))
+    cuda_launch_args_write_i64(val_ptr, 48, _i64(stride))
+    cuda_launch_args_write_i64(val_ptr, 56, _i64(surface_h))
+    _write_clip_tail(val_ptr, 8, clip_x, clip_y, clip_w, clip_h, clip_enabled)
+    _write_ext_ptr_table(val_ptr, args_ptr, 13)
+
+fn _write_rounded_rect_aa_launch_args(
+    val_ptr: i64, args_ptr: i64, d_framebuffer: i64,
+    x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, stride: i32, surface_h: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool
+):
+    cuda_launch_args_write_i64(val_ptr, 0, d_framebuffer)
+    cuda_launch_args_write_i64(val_ptr, 8, _i64(x))
+    cuda_launch_args_write_i64(val_ptr, 16, _i64(y))
+    cuda_launch_args_write_i64(val_ptr, 24, _i64(w))
+    cuda_launch_args_write_i64(val_ptr, 32, _i64(h))
+    cuda_launch_args_write_i64(val_ptr, 40, _i64(radius))
+    cuda_launch_args_write_i64(val_ptr, 48, _i64_from_u32(color))
+    cuda_launch_args_write_i64(val_ptr, 56, _i64(stride))
+    cuda_launch_args_write_i64(val_ptr, 64, _i64(surface_h))
+    _write_clip_tail(val_ptr, 9, clip_x, clip_y, clip_w, clip_h, clip_enabled)
+    _write_ext_ptr_table(val_ptr, args_ptr, 14)
+
+fn _write_circle_clipped_launch_args(
+    val_ptr: i64, args_ptr: i64, d_framebuffer: i64,
+    cx: i32, cy: i32, r: i32, color: u32, stride: i32, surface_h: i32, filled: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool
+):
+    cuda_launch_args_write_i64(val_ptr, 0, d_framebuffer)
+    cuda_launch_args_write_i64(val_ptr, 8, _i64(cx))
+    cuda_launch_args_write_i64(val_ptr, 16, _i64(cy))
+    cuda_launch_args_write_i64(val_ptr, 24, _i64(r))
+    cuda_launch_args_write_i64(val_ptr, 32, _i64_from_u32(color))
+    cuda_launch_args_write_i64(val_ptr, 40, _i64(stride))
+    cuda_launch_args_write_i64(val_ptr, 48, _i64(surface_h))
+    cuda_launch_args_write_i64(val_ptr, 56, _i64(filled))
+    _write_clip_tail(val_ptr, 8, clip_x, clip_y, clip_w, clip_h, clip_enabled)
+    _write_ext_ptr_table(val_ptr, args_ptr, 13)
+
+fn _write_triangle_launch_args(
+    val_ptr: i64, args_ptr: i64, d_framebuffer: i64,
+    x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32,
+    stride: i32, surface_h: i32, min_x: i32, min_y: i32, box_w: i32, box_h: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool
+):
+    cuda_launch_args_write_i64(val_ptr, 0, d_framebuffer)
+    cuda_launch_args_write_i64(val_ptr, 8, _i64(x1))
+    cuda_launch_args_write_i64(val_ptr, 16, _i64(y1))
+    cuda_launch_args_write_i64(val_ptr, 24, _i64(x2))
+    cuda_launch_args_write_i64(val_ptr, 32, _i64(y2))
+    cuda_launch_args_write_i64(val_ptr, 40, _i64(x3))
+    cuda_launch_args_write_i64(val_ptr, 48, _i64(y3))
+    cuda_launch_args_write_i64(val_ptr, 56, _i64_from_u32(color))
+    cuda_launch_args_write_i64(val_ptr, 64, _i64(stride))
+    cuda_launch_args_write_i64(val_ptr, 72, _i64(surface_h))
+    cuda_launch_args_write_i64(val_ptr, 80, _i64(min_x))
+    cuda_launch_args_write_i64(val_ptr, 88, _i64(min_y))
+    cuda_launch_args_write_i64(val_ptr, 96, _i64(box_w))
+    cuda_launch_args_write_i64(val_ptr, 104, _i64(box_h))
+    _write_clip_tail(val_ptr, 14, clip_x, clip_y, clip_w, clip_h, clip_enabled)
+    _write_ext_ptr_table(val_ptr, args_ptr, 19)
+
+fn _write_image_blend_clipped_launch_args(
+    val_ptr: i64, args_ptr: i64, d_framebuffer: i64, d_src: i64,
+    x: i32, y: i32, w: i32, h: i32, stride: i32, surface_h: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, clip_enabled: bool
+):
+    cuda_launch_args_write_i64(val_ptr, 0, d_framebuffer)
+    cuda_launch_args_write_i64(val_ptr, 8, d_src)
+    cuda_launch_args_write_i64(val_ptr, 16, _i64(x))
+    cuda_launch_args_write_i64(val_ptr, 24, _i64(y))
+    cuda_launch_args_write_i64(val_ptr, 32, _i64(w))
+    cuda_launch_args_write_i64(val_ptr, 40, _i64(h))
+    cuda_launch_args_write_i64(val_ptr, 48, _i64(stride))
+    cuda_launch_args_write_i64(val_ptr, 56, _i64(surface_h))
+    _write_clip_tail(val_ptr, 8, clip_x, clip_y, clip_w, clip_h, clip_enabled)
+    _write_ext_ptr_table(val_ptr, args_ptr, 13)

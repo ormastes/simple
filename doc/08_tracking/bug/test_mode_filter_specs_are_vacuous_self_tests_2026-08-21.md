@@ -106,3 +106,11 @@ Verified (seed `bin/simple.exe`, release/1.0.0 tip):
 - Canary `test/02_integration/app/context_log_modes_spec.spl` — 4/4 GREEN
 
 `grep -rl skip-marker-removed test/ --include=*.spl` now returns zero files.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Stale-closed (fixed 2026-11-13). Re-verified: skip_native_spec (both copies), mode_filter_spec, tag_parsing_spec -- see run below.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Re-verified at tip (seed simple-local-20261127l.exe): skip_native_spec 1/1, mode_filter_spec 20/20, tag_parsing_spec 18/18; git grep skip-marker-removed in test/ -> 0 hits.

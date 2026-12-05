@@ -12,6 +12,7 @@
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_tldr_import_flag_v1.{tldr_imports_enabled_v1}
 use compiler.common.driver_core_types.{CompileMode, CompileOptions}
+use compiler.common.module_path_naming.{module_canonical_lexical_path}
 use compiler.driver.driver_source_loading.{_driver_physical_source_key}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.io_runtime.{env_get_opt}
@@ -43,16 +44,35 @@ pub fn driver_source_entry_closure_enabled(ctx: CompileContext) -> bool:
     driver_explicit_source_entry(ctx) != "" or
         (driver_env_get_opt("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "") == "1"
 
+@allow(primitive_api) # reason: path-matching predicate accepts raw file path strings across entry resolution callers
+pub fn driver_paths_match_entry(candidate_path: text, requested_entry: text) -> bool:
+    """Match two source paths via canonical lexical normalization, safe relative suffix, or physical key."""
+    if requested_entry == "" or candidate_path == "":
+        return false
+    if candidate_path == requested_entry:
+        return true
+    val canon_cand = module_canonical_lexical_path(candidate_path)
+    val canon_req = module_canonical_lexical_path(requested_entry)
+    if canon_cand == canon_req:
+        return true
+    if canon_req != "" and not canon_req.starts_with("/") and canon_cand.ends_with("/" + canon_req):
+        return true
+    if canon_cand != "" and not canon_cand.starts_with("/") and canon_req.ends_with("/" + canon_cand):
+        return true
+    val phys_cand = _driver_physical_source_key(canon_cand)
+    val phys_req = _driver_physical_source_key(canon_req)
+    phys_cand != "" and phys_cand == phys_req
+
 pub fn bootstrap_entry_module_name(ctx: CompileContext) -> text:
     val requested_entry = driver_source_entry_request(ctx)
     if requested_entry != "":
         for source in ctx.sources:
-            if source.path == requested_entry or source.path.ends_with("/" + requested_entry):
+            if driver_paths_match_entry(source.path, requested_entry):
                 return source.module_name
     val positional_entry = bootstrap_last_fixed_input(ctx.options)
     if positional_entry.ends_with(".spl"):
         for source in ctx.sources:
-            if source.path == positional_entry or source.path.ends_with("/" + positional_entry):
+            if driver_paths_match_entry(source.path, positional_entry):
                 return source.module_name
     for source in ctx.sources:
         if source.path.ends_with("/app/cli/bootstrap_main.spl"):
@@ -67,10 +87,17 @@ pub fn driver_source_matches_entry(
 ) -> bool:
     val requested_entry = driver_source_entry_request(ctx)
     if requested_entry != "":
-        return path == requested_entry or path.ends_with("/" + requested_entry)
-    path.ends_with("/app/cli/bootstrap_main.spl") or
-        path == "./src/app/cli/bootstrap_main.spl" or
-        module_name == "app.cli.bootstrap_main"
+        return driver_paths_match_entry(path, requested_entry)
+    val positional_entry = bootstrap_last_fixed_input(ctx.options)
+    if positional_entry.ends_with(".spl"):
+        return driver_paths_match_entry(path, positional_entry)
+    if path.ends_with("/app/cli/bootstrap_main.spl") or
+            path == "./src/app/cli/bootstrap_main.spl" or
+            module_name == "app.cli.bootstrap_main":
+        return true
+    if ctx.sources.len() == 1:
+        return driver_paths_match_entry(path, ctx.sources[0].path) or module_name == ctx.sources[0].module_name
+    false
 
 pub fn driver_streaming_surface_route(ctx: CompileContext) -> i64:
     # The frozen TLDR Check caller carries surfaces through phase 3 just like
@@ -116,9 +143,14 @@ fn bootstrap_last_fixed_input(options: CompileOptions) -> text:
         case 5: options.bootstrap_input_4
         case 6: options.bootstrap_input_5
         case 7: options.bootstrap_input_6
+        case 8: options.bootstrap_input_7
+        case 9: options.bootstrap_input_8
+        case 10: options.bootstrap_input_9
+        case 11: options.bootstrap_input_10
         case _: ""
 
-fn bootstrap_entry_source_index(ctx: CompileContext) -> i64:
+@allow(primitive_api) # reason: returns zero-based index into ctx.sources array matching internal source table ABI
+pub fn bootstrap_entry_source_index(ctx: CompileContext) -> i64:
     # Entry precedence is compiler-owned request, native-build environment,
     # positional fixed input, historical default, then first source.
     val native_entry = driver_source_entry_request(ctx)
@@ -131,7 +163,8 @@ fn bootstrap_entry_source_index(ctx: CompileContext) -> i64:
         var source_index = 0
         while source_index < ctx.sources.len():
             val source_key = _driver_physical_source_key(ctx.sources[source_index].path)
-            if source_key.len() == requested_len and hm_hash_text(source_key) == requested_hash:
+            if (source_key.len() == requested_len and hm_hash_text(source_key) == requested_hash) or
+                    driver_paths_match_entry(ctx.sources[source_index].path, requested_entry):
                 return source_index
             source_index = source_index + 1
     var default_index = 0

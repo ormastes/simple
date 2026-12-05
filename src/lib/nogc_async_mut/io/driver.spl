@@ -27,6 +27,7 @@ driver.close()
 """
 
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
 
 val ERR_UNSUPPORTED: i64 = -38
 
@@ -46,6 +47,16 @@ val _OP_UDP_SEND: i64 = 13
 val _OP_UDP_BIND: i64 = 14
 val _OP_SEND_BYTES: i64 = 15
 
+# One timer wait may use only the remaining caller budget and the next
+# deadline. The helper is private; source-context tests supply exact clocks.
+fn io_timer_wait_budget_ms_v1(started_ms: i64, observed_ms: i64, deadline_ms: i64, timeout_ms: i64) -> i64:
+    val timer_remaining = if deadline_ms > observed_ms: deadline_ms - observed_ms else: 0
+    if timeout_ms < 0:
+        return timer_remaining
+    val elapsed = if observed_ms > started_ms: observed_ms - started_ms else: 0
+    val caller_remaining = if timeout_ms > elapsed: timeout_ms - elapsed else: 0
+    if timer_remaining < caller_remaining: timer_remaining else: caller_remaining
+
 @unsafe(reason: "raw accepted descriptor; negative sentinel conflates timeout and failure", capabilities: [ffi])
 extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
 @unsafe(reason: "raw connected descriptor; negative sentinel conflates timeout and failure", capabilities: [ffi])
@@ -64,7 +75,7 @@ extern fn rt_io_tcp_set_read_timeout(fd: i64, ms: i64) -> bool
 extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
 @unsafe(reason: "raw descriptor flush status; false means flush failed", capabilities: [ffi])
 extern fn rt_io_tcp_flush(fd: i64) -> bool
-use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.file_ops.{file_read_text, file_read_text_at, file_write_text_at, file_write, file_fsync}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{time_now_unix_micros}
 use std.common.encoding.external_text.{ExternalTextDecoder, external_text_decoder, utf8_format}
@@ -94,12 +105,42 @@ extern fn rt_event_loop_register(loop_fd: i64, fd: i64, interest: i64, token: i6
 extern fn rt_event_loop_deregister(loop_fd: i64, fd: i64) -> bool
 extern fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: i64) -> i64
 extern fn rt_event_loop_poll_get_fd(index: i64) -> i64
+extern fn rt_event_loop_poll_get_ready(index: i64) -> i64
 extern fn rt_event_loop_close(loop_fd: i64) -> bool
 
 struct IoCompletion:
     id: i64
     result: i64
     flags: i64
+
+enum TcpPeerProbe:
+    Alive
+    Closed
+    DataPending
+    Unsupported
+
+@unsafe(reason: "raw non-consuming peer probe; 0=Alive 1=Closed 2=DataPending 3=Unsupported, anything else is treated as Unsupported", capabilities: [ffi])
+extern fn rt_io_tcp_probe_peer(fd: i64) -> i64
+
+@allow(primitive_api)  # reason: decodes raw integer probe status code returned by C/Rust runtime ABI
+pub fn tcp_peer_probe_from_code(code: i64) -> TcpPeerProbe:
+    """Decode the backend probe code. Unknown codes fail closed to Unsupported
+    so a backend without the probe keeps the bounded write-timeout reclaim."""
+    if code == 0:
+        return TcpPeerProbe.Alive
+    if code == 1:
+        return TcpPeerProbe.Closed
+    if code == 2:
+        return TcpPeerProbe.DataPending
+    TcpPeerProbe.Unsupported
+
+@allow(primitive_api)  # reason: takes OS socket file descriptor integer matching IoDriver fd API
+pub fn probe_tcp_peer(fd: i64) -> TcpPeerProbe:
+    """Non-consuming peer-state probe: never reads, never creates a receive op."""
+    var code: i64 = 3
+    unsafe(capabilities: [ffi]):
+        code = rt_io_tcp_probe_peer(fd)
+    tcp_peer_probe_from_code(code)
 
 class IoDriver:
     _p_id: [i64]
@@ -121,6 +162,7 @@ class IoDriver:
     _next_id: i64
     _next_fh: i64
     _fh_ids: [i64]
+    _fh_paths: [text]
     _fh_data: [text]
     _bytes_pending_ids: [i64]
     _bytes_pending_data: [[u8]]
@@ -139,7 +181,7 @@ class IoDriver:
             _p_path: [], _p_time: [],
             _c_id: [], _c_result: [], _c_flags: [], _c_data: [], _c_fd: [], _c_recv_byte_data: [],
             _next_id: 1, _next_fh: 10000,
-            _fh_ids: [], _fh_data: [],
+            _fh_ids: [], _fh_paths: [], _fh_data: [],
             _bytes_pending_ids: [],
             _bytes_pending_data: [],
             _recv_byte_ids: [],
@@ -199,21 +241,54 @@ class IoDriver:
         var i = 0
         while i < self._fh_ids.len():
             if self._fh_ids[i] == handle:
-                return self._fh_data[i]
+                if i < self._fh_data.len() and self._fh_data[i].len() > 0:
+                    return self._fh_data[i]
+                if i < self._fh_paths.len() and self._fh_paths[i] != "":
+                    return file_read_text(self._fh_paths[i])
+                return ""
             i = i + 1
         ""
 
-    me _remove_file(handle: i64):
-        var new_ids: [i64] = []
-        var new_data: [text] = []
+    fn _find_file_path(self, handle: i64) -> text:
         var i = 0
         while i < self._fh_ids.len():
-            if self._fh_ids[i] != handle:
-                new_ids.push(self._fh_ids[i])
-                new_data.push(self._fh_data[i])
+            if self._fh_ids[i] == handle:
+                if i < self._fh_paths.len():
+                    return self._fh_paths[i]
+                return ""
             i = i + 1
-        self._fh_ids = new_ids
-        self._fh_data = new_data
+        ""
+
+    fn _has_file_handle(self, handle: i64) -> bool:
+        var i = 0
+        while i < self._fh_ids.len():
+            if self._fh_ids[i] == handle:
+                return true
+            i = i + 1
+        false
+
+    me _remove_file(handle: i64):
+        var write_idx = 0
+        var i = 0
+        val n = self._fh_ids.len()
+        while i < n:
+            if self._fh_ids[i] != handle:
+                if write_idx != i:
+                    self._fh_ids[write_idx] = self._fh_ids[i]
+                    if i < self._fh_paths.len():
+                        self._fh_paths[write_idx] = self._fh_paths[i]
+                    if i < self._fh_data.len():
+                        self._fh_data[write_idx] = self._fh_data[i]
+                write_idx = write_idx + 1
+            i = i + 1
+        if write_idx == 0:
+            self._fh_ids = []
+            self._fh_paths = []
+            self._fh_data = []
+        elif write_idx < n:
+            self._fh_ids = self._fh_ids[0:write_idx]
+            self._fh_paths = self._fh_paths[0:write_idx]
+            self._fh_data = self._fh_data[0:write_idx]
 
     # NOTE: _keep_pending was removed because arrays are value types in Simple.
     # Passing arrays to a helper function and pushing onto them only modifies
@@ -340,6 +415,62 @@ class IoDriver:
                 return true
             i = i + 1
         false
+
+    fn _ready_mode_for(ready_fds: [i64], ready_modes: [i64], fd: i64) -> i64:
+        var i = 0
+        while i < ready_fds.len() and i < ready_modes.len():
+            if ready_fds[i] == fd:
+                return ready_modes[i]
+            i = i + 1
+        -1
+
+    fn _is_read_ready(ready_fds: [i64], ready_modes: [i64], fd: i64) -> bool:
+        val mode = self._ready_mode_for(ready_fds, ready_modes, fd)
+        mode == 0 or mode == 2
+
+    fn _is_write_ready(ready_fds: [i64], ready_modes: [i64], fd: i64) -> bool:
+        val mode = self._ready_mode_for(ready_fds, ready_modes, fd)
+        mode == 1 or mode == 2
+
+    me _copy_pending(dst: i64, src: i64):
+        if dst == src:
+            return
+        self._p_id[dst] = self._p_id[src]
+        self._p_type[dst] = self._p_type[src]
+        self._p_fd[dst] = self._p_fd[src]
+        self._p_fd2[dst] = self._p_fd2[src]
+        self._p_data[dst] = self._p_data[src]
+        self._p_size[dst] = self._p_size[src]
+        self._p_offset[dst] = self._p_offset[src]
+        self._p_length[dst] = self._p_length[src]
+        self._p_path[dst] = self._p_path[src]
+        self._p_time[dst] = self._p_time[src]
+
+    me _finish_compact_pending(write_idx: i64, total: i64):
+        if write_idx == total:
+            return
+        if write_idx == 0:
+            self._p_id = []
+            self._p_type = []
+            self._p_fd = []
+            self._p_fd2 = []
+            self._p_data = []
+            self._p_size = []
+            self._p_offset = []
+            self._p_length = []
+            self._p_path = []
+            self._p_time = []
+            return
+        self._p_id = self._p_id[0:write_idx]
+        self._p_type = self._p_type[0:write_idx]
+        self._p_fd = self._p_fd[0:write_idx]
+        self._p_fd2 = self._p_fd2[0:write_idx]
+        self._p_data = self._p_data[0:write_idx]
+        self._p_size = self._p_size[0:write_idx]
+        self._p_offset = self._p_offset[0:write_idx]
+        self._p_length = self._p_length[0:write_idx]
+        self._p_path = self._p_path[0:write_idx]
+        self._p_time = self._p_time[0:write_idx]
 
     me _store_recv_bytes(op_id: i64, data: [u8]):
         var i = 0
@@ -480,40 +611,15 @@ class IoDriver:
 
     me cancel_fd(fd: i64):
         self._ev_deregister(fd)
-        var new_id: [i64] = []
-        var new_type: [i64] = []
-        var new_fd: [i64] = []
-        var new_fd2: [i64] = []
-        var new_data: [text] = []
-        var new_size: [i64] = []
-        var new_offset: [i64] = []
-        var new_length: [i64] = []
-        var new_path: [text] = []
-        var new_time: [i64] = []
+        val total = self._p_id.len()
+        var write_idx = 0
         var i = 0
-        while i < self._p_id.len():
+        while i < total:
             if self._p_fd[i] != fd:
-                new_id.push(self._p_id[i])
-                new_type.push(self._p_type[i])
-                new_fd.push(self._p_fd[i])
-                new_fd2.push(self._p_fd2[i])
-                new_data.push(self._p_data[i])
-                new_size.push(self._p_size[i])
-                new_offset.push(self._p_offset[i])
-                new_length.push(self._p_length[i])
-                new_path.push(self._p_path[i])
-                new_time.push(self._p_time[i])
+                self._copy_pending(write_idx, i)
+                write_idx = write_idx + 1
             i = i + 1
-        self._p_id = new_id
-        self._p_type = new_type
-        self._p_fd = new_fd
-        self._p_fd2 = new_fd2
-        self._p_data = new_data
-        self._p_size = new_size
-        self._p_offset = new_offset
-        self._p_length = new_length
-        self._p_path = new_path
-        self._p_time = new_time
+        self._finish_compact_pending(write_idx, total)
 
     # ---- Batch Control ----
 
@@ -545,94 +651,68 @@ class IoDriver:
         self._recv_byte_ids = []
         self._recv_byte_data = []
 
-        var accept_fast_index: i64 = -1
-        var accept_scan = 0
-        while accept_scan < self._p_id.len():
-            if self._p_type[accept_scan] == _OP_ACCEPT:
-                accept_fast_index = accept_scan
-                accept_scan = self._p_id.len()
-            else:
-                accept_scan = accept_scan + 1
-        if accept_fast_index >= 0 and max > 0:
-            val accept_ms = if self._p_id.len() > 1: 1 elif timeout_ms > 0: timeout_ms else: 1
-            val accept_res = unsafe(capabilities: [ffi]):
-                rt_io_tcp_accept_timeout(self._p_fd[accept_fast_index], accept_ms)
-            if accept_res >= 0:
-                self._complete_fd(self._p_id[accept_fast_index], accept_res, 0, "", self._p_fd[accept_fast_index])
-                var keep_id: [i64] = []
-                var keep_type: [i64] = []
-                var keep_fd: [i64] = []
-                var keep_fd2: [i64] = []
-                var keep_data: [text] = []
-                var keep_size: [i64] = []
-                var keep_offset: [i64] = []
-                var keep_length: [i64] = []
-                var keep_path: [text] = []
-                var keep_time: [i64] = []
-                var keep_i = 0
-                while keep_i < self._p_id.len():
-                    if keep_i != accept_fast_index:
-                        keep_id.push(self._p_id[keep_i])
-                        keep_type.push(self._p_type[keep_i])
-                        keep_fd.push(self._p_fd[keep_i])
-                        keep_fd2.push(self._p_fd2[keep_i])
-                        keep_data.push(self._p_data[keep_i])
-                        keep_size.push(self._p_size[keep_i])
-                        keep_offset.push(self._p_offset[keep_i])
-                        keep_length.push(self._p_length[keep_i])
-                        keep_path.push(self._p_path[keep_i])
-                        keep_time.push(self._p_time[keep_i])
-                    keep_i = keep_i + 1
-                self._p_id = keep_id
-                self._p_type = keep_type
-                self._p_fd = keep_fd
-                self._p_fd2 = keep_fd2
-                self._p_data = keep_data
-                self._p_size = keep_size
-                self._p_offset = keep_offset
-                self._p_length = keep_length
-                self._p_path = keep_path
-                self._p_time = keep_time
-                return self._c_id.len()
+        val total = self._p_id.len()
+        if total == 0 or max <= 0:
+            return 0
+        val poll_started_ms = self._now_ms()
+
+        # Compute effective epoll wait timeout: avoid blocking when non-epoll ops
+        # can make immediate progress, and respect earliest pending timer.
+        var has_immediate = false
+        var has_timer = false
+        var min_timer_ms: i64 = 0
+        var min_timer_deadline_ms: i64 = 0
+        var timer_only = true
+        var now_ms: i64 = -1
+        var scan = 0
+        while scan < total:
+            val sot = self._p_type[scan]
+            if sot != _OP_TIMEOUT:
+                timer_only = false
+            if sot == _OP_TIMEOUT:
+                if now_ms < 0:
+                    now_ms = self._now_ms()
+                val rem = self._p_time[scan] - now_ms
+                if rem <= 0:
+                    has_immediate = true
+                elif not has_timer or rem < min_timer_ms:
+                    has_timer = true
+                    min_timer_ms = rem
+                    min_timer_deadline_ms = self._p_time[scan]
+            elif sot != _OP_ACCEPT and sot != _OP_RECV and sot != _OP_SEND and sot != _OP_SEND_BYTES and sot != _OP_UDP_RECV:
+                has_immediate = true
+            scan = scan + 1
+
+        var ev_timeout = timeout_ms
+        if has_immediate:
+            ev_timeout = 0
+        elif has_timer:
+            ev_timeout = io_timer_wait_budget_ms_v1(poll_started_ms, self._now_ms(), min_timer_deadline_ms, timeout_ms)
 
         var ready_fds: [i64] = []
-        var has_ev = self._ev_fd >= 0
-        var ev_has_results = false
+        var ready_modes: [i64] = []
+        val has_ev = self._ev_fd >= 0
         if has_ev:
-            val raw_count = rt_event_loop_poll(self._ev_fd, 64, timeout_ms)
+            val raw_count = rt_event_loop_poll(self._ev_fd, 64, ev_timeout)
             var ri = 0
             while ri < raw_count:
                 val ready_fd = rt_event_loop_poll_get_fd(ri)
                 if ready_fd >= 0:
                     ready_fds.push(ready_fd)
-                    ev_has_results = true
+                    ready_modes.push(rt_event_loop_poll_get_ready(ri))
                 ri = ri + 1
+        elif timer_only and has_timer and ev_timeout > 0:
+            # No descriptor has initialized the event loop. Wait once through
+            # the existing host-time owner rather than busy-polling timers.
+            sleep_ms(ev_timeout)
 
-        var np_id: [i64] = []
-        var np_type: [i64] = []
-        var np_fd: [i64] = []
-        var np_fd2: [i64] = []
-        var np_data: [text] = []
-        var np_size: [i64] = []
-        var np_offset: [i64] = []
-        var np_length: [i64] = []
-        var np_path: [text] = []
-        var np_time: [i64] = []
-
+        var write_idx = 0
         var i = 0
 
-        while i < self._p_id.len():
+        while i < total:
             if self._c_id.len() >= max:
-                np_id.push(self._p_id[i])
-                np_type.push(self._p_type[i])
-                np_fd.push(self._p_fd[i])
-                np_fd2.push(self._p_fd2[i])
-                np_data.push(self._p_data[i])
-                np_size.push(self._p_size[i])
-                np_offset.push(self._p_offset[i])
-                np_length.push(self._p_length[i])
-                np_path.push(self._p_path[i])
-                np_time.push(self._p_time[i])
+                self._copy_pending(write_idx, i)
+                write_idx = write_idx + 1
                 i = i + 1
                 continue
 
@@ -646,49 +726,42 @@ class IoDriver:
                 continue
 
             if ot == _OP_ACCEPT:
-                val a_ms = if self._c_id.len() > 0: 1 elif timeout_ms > 0: timeout_ms else: 1
-                val res = unsafe(capabilities: [ffi]):
-                    rt_io_tcp_accept_timeout(fd, a_ms)
-                if res >= 0:
-                    self._complete_fd(oid, res, 0, "", fd)
-                    i = i + 1
-                    continue
-                np_id.push(self._p_id[i])
-                np_type.push(self._p_type[i])
-                np_fd.push(self._p_fd[i])
-                np_fd2.push(self._p_fd2[i])
-                np_data.push(self._p_data[i])
-                np_size.push(self._p_size[i])
-                np_offset.push(self._p_offset[i])
-                np_length.push(self._p_length[i])
-                np_path.push(self._p_path[i])
-                np_time.push(self._p_time[i])
-                i = i + 1
-                continue
+                val accept_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
+                if accept_ready:
+                    val a_ms = if has_ev or self._c_id.len() > 0: 1 elif timeout_ms > 0: timeout_ms else: 1
+                    val res = unsafe(capabilities: [ffi]):
+                        rt_io_tcp_accept_timeout(fd, a_ms)
+                    if res >= 0:
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd(oid, res, 0, "", fd)
+                        i = i + 1
+                        continue
 
             elif ot == _OP_SEND:
-                val send_ready = self._ready_contains(ready_fds, fd)
-                val res = unsafe(capabilities: [ffi]):
-                    rt_io_tcp_write_text(fd, self._p_data[i])
-                if res > 0 or (ev_has_results and send_ready):
-                    self._ev_complete_fd_interest(fd, oid)
-                    self._complete_fd(oid, res, 0, "", fd)
-                    i = i + 1
-                    continue
+                val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
+                if send_ready:
+                    val res = unsafe(capabilities: [ffi]):
+                        rt_io_tcp_write_text(fd, self._p_data[i])
+                    if res > 0 or has_ev:
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd(oid, res, 0, "", fd)
+                        i = i + 1
+                        continue
 
             elif ot == _OP_SEND_BYTES:
-                val send_ready = self._ready_contains(ready_fds, fd)
-                val bdata = self._load_send_bytes(oid)
-                var bres: i64 = 0
-                if bdata.len() > 0:
-                    unsafe(capabilities: [ffi]):
-                        bres = rt_io_tcp_write_bytes(fd, bdata)
-                if bres > 0 or (ev_has_results and send_ready):
-                    self._store_send_bytes(oid, [])
-                    self._ev_complete_fd_interest(fd, oid)
-                    self._complete_fd(oid, bres, 0, "", fd)
-                    i = i + 1
-                    continue
+                val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
+                if send_ready:
+                    val bdata = self._load_send_bytes(oid)
+                    var bres: i64 = 0
+                    if bdata.len() > 0:
+                        unsafe(capabilities: [ffi]):
+                            bres = rt_io_tcp_write_bytes(fd, bdata)
+                    if bres > 0 or has_ev:
+                        self._store_send_bytes(oid, [])
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd(oid, bres, 0, "", fd)
+                        i = i + 1
+                        continue
 
             elif ot == _OP_CONNECT:
                 val timeout = if self._p_fd2[i] > 0: self._p_fd2[i] else: 1
@@ -700,48 +773,95 @@ class IoDriver:
                 continue
 
             elif ot == _OP_RECV:
-                val recv_ready = self._ready_contains(ready_fds, fd)
-                val bytes = unsafe(capabilities: [ffi]):
-                    rt_io_tcp_read(fd, self._p_size[i])
-                if bytes == nil:
-                    self._ev_complete_fd_interest(fd, oid)
-                    self._complete_fd(oid, -1, 0, "", fd)
-                    i = i + 1
-                    continue
-                if bytes!.len() > 0:
-                    val txt = self._recv_text(fd, bytes!)
-                    self._store_recv_bytes(oid, bytes!)
-                    self._ev_complete_fd_interest(fd, oid)
-                    self._complete_fd_bytes(oid, bytes!.len(), 0, txt, fd, bytes!)
-                    i = i + 1
-                    continue
-                if ev_has_results and recv_ready:
-                    self._ev_complete_fd_interest(fd, oid)
-                    self._complete_fd(oid, 0, 0, "", fd)
-                    i = i + 1
-                    continue
+                val recv_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
+                if recv_ready:
+                    val bytes = unsafe(capabilities: [ffi]):
+                        rt_io_tcp_read(fd, self._p_size[i])
+                    if bytes == nil:
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd(oid, -1, 0, "", fd)
+                        i = i + 1
+                        continue
+                    if bytes!.len() > 0:
+                        val txt = self._recv_text(fd, bytes!)
+                        self._store_recv_bytes(oid, bytes!)
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd_bytes(oid, bytes!.len(), 0, txt, fd, bytes!)
+                        i = i + 1
+                        continue
+                    if has_ev:
+                        self._ev_complete_fd_interest(fd, oid)
+                        self._complete_fd(oid, 0, 0, "", fd)
+                        i = i + 1
+                        continue
 
             elif ot == _OP_OPEN:
                 val path = self._p_path[i]
-                if file_exists(path):
+                val flags = self._p_fd[i]
+                val create_flag = (flags & 64) != 0
+                val trunc_flag = (flags & 512) != 0
+                val exists = file_exists(path)
+                if exists or create_flag:
+                    if trunc_flag or not exists:
+                        val _ok = file_write(path, "")
                     val fh = self._next_fh
                     self._next_fh = fh + 1
-                    val content = file_read_text(path)
                     self._fh_ids.push(fh)
-                    self._fh_data.push(content)
+                    self._fh_paths.push(path)
+                    self._fh_data.push("")
                     self._complete(oid, fh, 0, "")
                 else:
                     self._complete(oid, -2, 0, "")
                 i = i + 1
                 continue
 
+            elif ot == _OP_READ:
+                val fpath = self._find_file_path(fd)
+                if fpath == "":
+                    self._complete_fd(oid, -9, 0, "", fd)
+                else:
+                    val rsize = self._p_size[i]
+                    val roff = self._p_offset[i]
+                    match file_read_text_at(fpath, roff, rsize):
+                        case Ok(chunk):
+                            self._complete_fd(oid, chunk.len(), 0, chunk, fd)
+                        case Err(_):
+                            self._complete_fd(oid, -5, 0, "", fd)
+                i = i + 1
+                continue
+
+            elif ot == _OP_WRITE:
+                val fpath = self._find_file_path(fd)
+                if fpath == "":
+                    self._complete_fd(oid, -9, 0, "", fd)
+                else:
+                    val wdata = self._p_data[i]
+                    val woff = self._p_offset[i]
+                    val written = file_write_text_at(fpath, woff, wdata)
+                    if written < 0:
+                        self._complete_fd(oid, -5, 0, "", fd)
+                    else:
+                        self._complete_fd(oid, written, 0, "", fd)
+                i = i + 1
+                continue
+
             elif ot == _OP_SENDFILE:
-                val content = self._find_file(self._p_fd2[i])
+                val fhandle = self._p_fd2[i]
+                val fpath = self._find_file_path(fhandle)
                 val off = self._p_offset[i]
-                var end_pos = off + self._p_length[i]
-                if end_pos > content.len():
-                    end_pos = content.len()
-                val chunk = content.slice(off, end_pos)
+                val req_len = self._p_length[i]
+                var chunk = ""
+                if fpath != "":
+                    match file_read_text_at(fpath, off, req_len):
+                        case Ok(c): chunk = c
+                        case Err(_): chunk = ""
+                else:
+                    val content = self._find_file(fhandle)
+                    var end_pos = off + req_len
+                    if end_pos > content.len():
+                        end_pos = content.len()
+                    if off < end_pos:
+                        chunk = content.slice(off, end_pos)
                 val res = unsafe(capabilities: [ffi]):
                     rt_io_tcp_write_text(fd, chunk)
                 self._complete_fd(oid, res, 0, "", fd)
@@ -749,8 +869,7 @@ class IoDriver:
                 continue
 
             elif ot == _OP_CLOSE:
-                val is_file = self._find_file(fd).len() > 0
-                if is_file:
+                if self._has_file_handle(fd):
                     self._remove_file(fd)
                 else:
                     self._ev_deregister(fd)
@@ -762,13 +881,18 @@ class IoDriver:
                 continue
 
             elif ot == _OP_TIMEOUT:
-                val now = self._now_ms()
-                if now >= self._p_time[i]:
+                # A preceding native/fallback wait or I/O call may have moved
+                # time past the deadline; never reuse the pre-wait sample.
+                now_ms = self._now_ms()
+                if now_ms >= self._p_time[i]:
                     self._complete(oid, 0, 0, "")
                     i = i + 1
                     continue
 
             elif ot == _OP_FSYNC:
+                val fpath = self._find_file_path(fd)
+                if fpath != "":
+                    val _synced = file_fsync(fpath)
                 self._complete(oid, 0, 0, "")
                 i = i + 1
                 continue
@@ -782,7 +906,7 @@ class IoDriver:
                 continue
 
             elif ot == _OP_UDP_RECV:
-                if (not ev_has_results) or self._ready_contains(ready_fds, fd):
+                if (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd):
                     val udp_result = unsafe(capabilities: [ffi]):
                         rt_io_udp_recv_from(fd, self._p_size[i])
                     if udp_result != nil:
@@ -801,29 +925,11 @@ class IoDriver:
                 i = i + 1
                 continue
 
-            np_id.push(self._p_id[i])
-            np_type.push(self._p_type[i])
-            np_fd.push(self._p_fd[i])
-            np_fd2.push(self._p_fd2[i])
-            np_data.push(self._p_data[i])
-            np_size.push(self._p_size[i])
-            np_offset.push(self._p_offset[i])
-            np_length.push(self._p_length[i])
-            np_path.push(self._p_path[i])
-            np_time.push(self._p_time[i])
+            self._copy_pending(write_idx, i)
+            write_idx = write_idx + 1
             i = i + 1
 
-        self._p_id = np_id
-        self._p_type = np_type
-        self._p_fd = np_fd
-        self._p_fd2 = np_fd2
-        self._p_data = np_data
-        self._p_size = np_size
-        self._p_offset = np_offset
-        self._p_length = np_length
-        self._p_path = np_path
-        self._p_time = np_time
-
+        self._finish_compact_pending(write_idx, total)
         self._c_id.len()
 
     fn poll_id(index: i64) -> i64:
@@ -872,43 +978,18 @@ class IoDriver:
     # ---- Cancel ----
 
     me cancel(op_id: i64) -> bool:
-        var nid: [i64] = []
-        var nty: [i64] = []
-        var nfd: [i64] = []
-        var nf2: [i64] = []
-        var nda: [text] = []
-        var nsz: [i64] = []
-        var nof: [i64] = []
-        var nle: [i64] = []
-        var npa: [text] = []
-        var nti: [i64] = []
+        val total = self._p_id.len()
         var found = false
+        var write_idx = 0
         var i = 0
-        while i < self._p_id.len():
+        while i < total:
             if self._p_id[i] == op_id:
                 found = true
             else:
-                nid.push(self._p_id[i])
-                nty.push(self._p_type[i])
-                nfd.push(self._p_fd[i])
-                nf2.push(self._p_fd2[i])
-                nda.push(self._p_data[i])
-                nsz.push(self._p_size[i])
-                nof.push(self._p_offset[i])
-                nle.push(self._p_length[i])
-                npa.push(self._p_path[i])
-                nti.push(self._p_time[i])
+                self._copy_pending(write_idx, i)
+                write_idx = write_idx + 1
             i = i + 1
-        self._p_id = nid
-        self._p_type = nty
-        self._p_fd = nfd
-        self._p_fd2 = nf2
-        self._p_data = nda
-        self._p_size = nsz
-        self._p_offset = nof
-        self._p_length = nle
-        self._p_path = npa
-        self._p_time = nti
+        self._finish_compact_pending(write_idx, total)
         found
 
     # ---- Query ----
@@ -948,7 +1029,10 @@ class IoDriver:
         self._c_result = []
         self._c_flags = []
         self._c_data = []
+        self._c_fd = []
+        self._c_recv_byte_data = []
         self._fh_ids = []
+        self._fh_paths = []
         self._fh_data = []
         self._bytes_pending_ids = []
         self._bytes_pending_data = []
@@ -958,4 +1042,6 @@ class IoDriver:
         self._utf8_decoders = []
         if self._ev_fd >= 0:
             rt_event_loop_close(self._ev_fd)
-        self._ev_registered = {}
+            self._ev_fd = -2
+        self._ev_registered = []
+        self._ev_registered_modes = []

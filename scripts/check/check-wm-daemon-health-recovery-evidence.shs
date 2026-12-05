@@ -1,34 +1,6 @@
 #!/bin/sh
-# check-wm-daemon-health-recovery-evidence.shs
-#
-# Item 3 of the WM hardening plan: the daemon's `health` verb
-# (wm_daemon_ensure_healthy(), src/app/play/wm_daemon_ensure.spl) must
-# detect a hung daemon (SIGSTOP-simulated) and kill (pid>0 GUARDED) +
-# relaunch it, and must also recover a stale lock file with no live process
-# behind it (relaunch without a kill call).
-#
-# Two sub-gates:
-#   A. hang:       start the daemon, SIGSTOP its pid, run `daemon health`,
-#                   assert the "[wm-daemon] unhealthy: killed pid=<pid>,
-#                   relaunched" marker, then SIGCONT-safety-net any leftover
-#                   stopped process so nothing is left wedged.
-#   B. stale-lock: write a lock file whose pid does not exist, run
-#                   `daemon health`, assert a "stale-lock-relaunched" result
-#                   with NO kill error.
-#
-# Known environment caveat (see doc/00_llm_process -- seed vs self-hosted):
-# the currently-deployed bootstrap seed binary has an unrelated, pre-existing
-# bug where a long-lived interpreted process's rt_dir_list(dir) extern
-# returns a snapshot cached at first call and never observes files created in
-# that directory afterward by OTHER processes (reproduced independently of
-# this WM daemon code with a two-line probe). Since the daemon's serve loop
-# depends on rt_dir_list to see request files written by the client process,
-# THIS SPECIFIC seed build cannot complete a live request/response round
-# trip across two processes at all (every daemon_submit_and_wait call times
-# out, whether or not the daemon is actually healthy) -- so this gate
-# fails-closed with BLOCKED_ENV on that seed rather than reporting a false
-# PASS/FAIL. Re-run on the pure-Simple self-hosted binary once available.
-set -u
+# Prove hang and stale-lock recovery in private WM daemon state directories.
+set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -36,78 +8,174 @@ cd "$ROOT_DIR"
 BUILD_DIR="${BUILD_DIR:-build/wm_daemon_health}"
 REPORT="$BUILD_DIR/report.md"
 GUI_BIN="${SIMPLE_BIN:-bin/simple}"
-WM_LOCK="$HOME/.simple/cache/wm_daemon/daemon.lock"
-DAEMON_ARGS_HEALTH="play daemon health"
-DAEMON_ARGS_SERVE="play daemon serve"
+serve_pid=""
 
-mkdir -p "$BUILD_DIR"
-rm -f "$REPORT"
-
-run_simple() {
-    SIMPLE_LIB="${SIMPLE_LIB:-src}" SIMPLE_BIN="$GUI_BIN" "$GUI_BIN" run "$@"
+blocked() {
+    printf 'wm_daemon_health_status=blocked_env\nwm_daemon_health_reason=%s\n' "$1"
+    exit 2
 }
 
-# Precondition probe: does a single `bin/simple run` invocation of ANY file
-# using get_cli_args()-based argv parsing work on this deployed binary? If
-# not (pre-existing, unrelated seed gap -- confirmed also on untouched
-# src/app/process/main.spl), the CLI verbs this gate needs to shell out to
-# cannot run at all; fail closed with a clear marker instead of a false
-# result.
-PROBE_OUT="$("$GUI_BIN" run src/app/process/main.spl -- list 2>&1 || true)"
-if printf '%s' "$PROBE_OUT" | grep -q 'unknown extern function: rt_cli_arg_count'; then
-    {
-        echo "wm_daemon_health_status=blocked_env"
-        echo "wm_daemon_health_reason=deployed-seed-lacks-rt_cli_arg_count-for-argv-entrypoints"
-    } | tee "$REPORT"
-    echo "BLOCKED: deployed seed cannot run any argv-based simple-<app> CLI entrypoint; re-run once the self-hosted binary (see .claude/rules/bootstrap.md) is deployed."
-    exit 0
-fi
-
-rm -rf "$(dirname "$WM_LOCK")"
-
-# --- Sub-gate A: SIGSTOP hang -> kill + relaunch ---
-run_simple $DAEMON_ARGS_SERVE >"$BUILD_DIR/serve.log" 2>&1 &
-SERVE_SH_PID=$!
-DEADLINE=$(($(date +%s) + 30))
-while [ ! -f "$WM_LOCK" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do sleep 1; done
-if [ ! -f "$WM_LOCK" ]; then
-    echo "wm_daemon_health_status=fail" | tee "$REPORT"
-    echo "FAIL: daemon-did-not-acquire-lock"
-    kill -9 "$SERVE_SH_PID" 2>/dev/null || true
+fail() {
+    printf 'wm_daemon_health_status=fail\nwm_daemon_health_reason=%s\nwm_daemon_health_evidence_dir=%s\n' \
+        "$1" "$state_root" | tee "$REPORT"
     exit 1
-fi
-DAEMON_PID="$(head -1 "$WM_LOCK" | tr -d '\r\n ')"
-kill -STOP "$DAEMON_PID" 2>/dev/null || true
+}
 
-HEALTH_OUT="$(run_simple $DAEMON_ARGS_HEALTH 2>&1 || true)"
-KILL_MARKER="no"
-printf '%s' "$HEALTH_OUT" | grep -q "\[wm-daemon\] unhealthy: killed pid=$DAEMON_PID, relaunched" && KILL_MARKER="yes"
+owned_serve() {
+    [ -n "$serve_pid" ] &&
+        [ "$(ps -p "$serve_pid" -o ppid= 2>/dev/null | tr -d '[:space:]')" = "$$" ]
+}
 
-# Safety net: SIGCONT + SIGKILL the stopped pid unconditionally so nothing is
-# left wedged in the sandbox regardless of gate outcome.
-kill -CONT "$DAEMON_PID" 2>/dev/null || true
-kill -9 "$DAEMON_PID" 2>/dev/null || true
-kill -9 "$SERVE_SH_PID" 2>/dev/null || true
-pkill -9 -f "wm_daemon.*serve" 2>/dev/null || true
+stop_owned_serve() {
+    [ -n "$serve_pid" ] || return 0
+    if owned_serve; then
+        kill -KILL "$serve_pid" 2>/dev/null || return 1
+    elif kill -0 "$serve_pid" 2>/dev/null; then
+        return 1
+    fi
+    wait "$serve_pid" 2>/dev/null || :
+    serve_pid=""
+}
 
-# --- Sub-gate B: stale lock, no live process -> relaunch without kill ---
-rm -rf "$(dirname "$WM_LOCK")"
-mkdir -p "$(dirname "$WM_LOCK")"
-printf '999999999\n0\n' > "$WM_LOCK"   # pid that (almost certainly) does not exist
-STALE_OUT="$(run_simple $DAEMON_ARGS_HEALTH 2>&1 || true)"
-STALE_MARKER="no"
-printf '%s' "$STALE_OUT" | grep -q "stale-lock" && STALE_MARKER="yes"
-pkill -9 -f "wm_daemon.*serve" 2>/dev/null || true
-rm -rf "$(dirname "$WM_LOCK")"
+wait_for_daemon() {
+    case_dir="$1"
+    exclude_pid="$2"
+    deadline=$(($(date +%s) + 30))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        pid=""
+        if [ -f "$case_dir/daemon.lock" ]; then
+            IFS= read -r pid <"$case_dir/daemon.lock" || :
+        fi
+        case "$pid" in
+            ""|*[!0-9]*) ;;
+            *)
+                if [ "$pid" -gt 1 ] && [ "$pid" != "$exclude_pid" ] && kill -0 "$pid" 2>/dev/null; then
+                    printf '%s\n' "$pid"
+                    return 0
+                fi
+                ;;
+        esac
+        sleep 1
+    done
+    return 1
+}
+
+run_daemon() {
+    run_timeout 20 env SIMPLE_WM_DAEMON_DIR="$1" SIMPLE_LIB="${SIMPLE_LIB:-src}" \
+        SIMPLE_BIN="$GUI_BIN" "$GUI_BIN" play daemon "$2"
+}
+
+stop_case() {
+    [ -f "$1/daemon.lock" ] || return 0
+    run_daemon "$1" stop >"$1/stop.log" 2>&1 || return 1
+    grep -Fqx 'wm daemon: stopped' "$1/stop.log" || return 1
+    stop_deadline=$(($(date +%s) + 5))
+    while [ -f "$1/daemon.lock" ] && [ "$(date +%s)" -lt "$stop_deadline" ]; do sleep 1; done
+    [ ! -f "$1/daemon.lock" ]
+}
+
+provenance_self_check() {
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/wm-daemon-provenance.XXXXXX")
+    fixture=$(CDPATH= cd -- "$fixture" && pwd -P)
+    trap 'stop_owned_serve || :; rm -f "$fixture/fake-simple" "$fixture/out" "$fixture/report.md" "$fixture/launch" "$fixture/daemon.lock"; rmdir "$fixture"' EXIT
+    cat >"$fixture/fake-simple" <<'FAKE'
+#!/bin/sh
+printf 'called\n' >"$BUILD_DIR/launch"
+printf 'unknown extern function: rt_cli_arg_count\n'
+exit 0
+FAKE
+    chmod +x "$fixture/fake-simple"
+    printf 'prior evidence\n' >"$fixture/report.md"
+    result=0
+    SIMPLE_BIN="$fixture/fake-simple" BUILD_DIR="$fixture" \
+        sh "$0" >"$fixture/out" 2>&1 || result=$?
+    [ "$result" -eq 2 ]
+    grep -Fqx "wm_daemon_health_reason=unprovenanced-simple-bin:$fixture/fake-simple" "$fixture/out"
+    grep -Fqx 'prior evidence' "$fixture/report.md"
+    [ ! -e "$fixture/launch" ]
+
+    case "$(uname -s)" in
+        Linux|Darwin|FreeBSD)
+            sleep 60 &
+            serve_pid=$!
+            fixture_pid="$serve_pid"
+            printf '%s\n' "$serve_pid" >"$fixture/daemon.lock"
+            [ "$(wait_for_daemon "$fixture" '')" = "$serve_pid" ]
+            owned_serve
+            kill -STOP "$serve_pid"
+            stop_owned_serve
+            if kill -0 "$fixture_pid" 2>/dev/null; then exit 1; fi
+            echo "WM daemon owned child check: PASS"
+            ;;
+    esac
+    echo "WM daemon health provenance self-check: PASS"
+}
+
+case "${1:-}" in
+    --self-check) provenance_self_check; exit 0 ;;
+    "") ;;
+    *) echo "usage: $0 [--self-check]" >&2; exit 2 ;;
+esac
+
+[ -f "$GUI_BIN" ] && [ -x "$GUI_BIN" ] || blocked "missing-simple-executable:$GUI_BIN"
+BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$STAGE4_PROVENANCE_HELPER_PATH"
+canonical_bin=$(bootstrap_stage3_canonical_native_command "$GUI_BIN") || blocked "unprovenanced-simple-bin:$GUI_BIN"
+GUI_BIN="$canonical_bin"
+[ -f "$GUI_BIN.provenance.env" ] && \
+    stage4_verify_candidate_provenance "$GUI_BIN.provenance.env" "$GUI_BIN" "$ROOT_DIR" || \
+    blocked "unprovenanced-simple-bin:$GUI_BIN"
+
+case "$(uname -s)" in
+    Linux|Darwin|FreeBSD) ;;
+    *) blocked "SIGSTOP recovery requires a supported Unix host" ;;
+esac
+command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || blocked missing-timeout
+. "$ROOT_DIR/scripts/bootstrap/lib/run-timeout.shs"
+
+mkdir -p "$BUILD_DIR" || blocked "cannot-create-build-directory:$BUILD_DIR"
+state_root=$(mktemp -d "$BUILD_DIR/wm-daemon-proof.XXXXXX") || blocked cannot-create-private-daemon-state
+state_root=$(CDPATH= cd -- "$state_root" && pwd -P)
+hang_dir="$state_root/hang"
+stale_dir="$state_root/stale"
+mkdir "$hang_dir" "$stale_dir"
+trap 'stop_owned_serve || :; stop_case "$hang_dir" || :; stop_case "$stale_dir" || :' EXIT
+trap 'exit 1' HUP INT TERM
+
+env SIMPLE_WM_DAEMON_DIR="$hang_dir" SIMPLE_LIB="${SIMPLE_LIB:-src}" SIMPLE_BIN="$GUI_BIN" \
+    "$GUI_BIN" play daemon serve >"$hang_dir/serve.log" 2>&1 &
+serve_pid=$!
+first_pid="$serve_pid"
+lock_pid=$(wait_for_daemon "$hang_dir" '') || fail daemon-did-not-acquire-private-lock
+[ "$lock_pid" = "$first_pid" ] && owned_serve || fail unexpected-private-daemon-owner
+kill -STOP "$first_pid" || fail could-not-stop-owned-daemon
+
+run_daemon "$hang_dir" health >"$hang_dir/health.log" 2>&1 || fail hang-health-command-failed
+grep -Fqx "[wm-daemon] unhealthy: killed pid=$first_pid, relaunched" "$hang_dir/health.log" && \
+    grep -Fqx '[wm-daemon] health-check result=unhealthy-killed-relaunched' "$hang_dir/health.log" || \
+    fail hang-recovery-marker-missing
+wait_for_daemon "$hang_dir" "$first_pid" >/dev/null || fail hang-replacement-did-not-acquire-lock
+if owned_serve; then fail hung-daemon-remained-live; fi
+stop_owned_serve || fail hang-daemon-cleanup-failed
+stop_case "$hang_dir" || fail hang-replacement-cleanup-failed
+
+stale_pid=999999999
+if kill -0 "$stale_pid" 2>/dev/null; then fail stale-control-pid-is-live; fi
+printf '%s\n0\n' "$stale_pid" >"$stale_dir/daemon.lock"
+run_daemon "$stale_dir" health >"$stale_dir/health.log" 2>&1 || fail stale-health-command-failed
+grep -Fqx '[wm-daemon] health-check result=stale-lock-relaunched' "$stale_dir/health.log" || \
+    fail stale-recovery-marker-missing
+if grep -Fq '[wm-daemon] unhealthy: killed pid=' "$stale_dir/health.log"; then fail stale-lock-attempted-kill; fi
+wait_for_daemon "$stale_dir" "$stale_pid" >/dev/null || fail stale-replacement-did-not-acquire-lock
+stop_case "$stale_dir" || fail stale-replacement-cleanup-failed
 
 {
-    echo "wm_daemon_health_hang_kill_marker=$KILL_MARKER"
-    echo "wm_daemon_health_stale_lock_marker=$STALE_MARKER"
+    echo "wm_daemon_health_status=pass"
+    echo "wm_daemon_health_hang_kill_marker=yes"
+    echo "wm_daemon_health_stale_lock_marker=yes"
+    echo "wm_daemon_health_evidence_dir=$state_root"
 } | tee "$REPORT"
-
-if [ "$KILL_MARKER" = "yes" ] && [ "$STALE_MARKER" = "yes" ]; then
-    echo "PASS"
-    exit 0
-fi
-echo "FAIL: hang_kill=$KILL_MARKER stale_lock=$STALE_MARKER"
-exit 1
+echo "PASS"

@@ -1,0 +1,83 @@
+# Compile with the qualified native core-C producer. The external checker runs
+# admit in the invocation cwd, then claim in a DISTINCT child cwd with the
+# emitted absolute root. Neither mode copies the admission or claim algorithm.
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{dir_create_all, getpid}
+use app.io.env_ops.{cwd}
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
+    native_build_cache_admission_restore_v1}
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_claim_reason_v1}
+
+fn admission_probe_arg(args: [text], name: text) -> text:
+    var index = 0
+    while index + 1 < args.len():
+        if args[index] == name:
+            return args[index + 1]
+        index = index + 1
+    ""
+
+fn admission_probe_scalar(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n") + "\""
+
+fn main() -> i64:
+    val args = get_cli_args()
+    val mode = admission_probe_arg(args, "--case")
+    val root = admission_probe_arg(args, "--root")
+    if root == "":
+        eprint("required --case admit|claim --root ROOT")
+        return 2
+    if mode == "admit":
+        val invocation = match native_build_cache_invocation_cwd_v1():
+            case Ok(value): value
+            case Err(reason):
+                eprint(reason)
+                return 1
+        val plan = match native_build_cache_admit_at_v1(["--cache-dir", root], [0], invocation):
+            case Ok(value): value
+            case Err(reason):
+                eprint(reason)
+                return 1
+        if not native_build_cache_admission_apply_v1(plan):
+            return 1
+        val applied = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") == plan.native_root and
+            sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR") == plan.frontend_root and
+            sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR") == plan.hir_root
+        val restored = native_build_cache_admission_restore_v1(plan)
+        val exact = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") == plan.previous_native and
+            sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR") == plan.previous_frontend and
+            sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR") == plan.previous_hir
+        print "schema: native-build-cache-admission-observation-v1"
+        print "case: admit"
+        print "cwd: {admission_probe_scalar(invocation)}"
+        print "root: {admission_probe_scalar(plan.args[1])}"
+        print "argument_root: {admission_probe_scalar(plan.args[1])}"
+        print "pid: {getpid()}"
+        print "applied: {applied}"
+        print "restored: {restored and exact}"
+        if not applied or not restored or not exact:
+            return 1
+        return 0
+    if mode == "claim":
+        val owner = admission_probe_arg(args, "--owner")
+        val module_name = admission_probe_arg(args, "--module")
+        val key = admission_probe_arg(args, "--key")
+        if owner == "" or module_name == "" or key == "" or not host_path_is_absolute(root):
+            eprint("claim requires absolute --root and --owner OWNER --module MODULE --key KEY")
+            return 2
+        val _made = dir_create_all(root)
+        val code = hir_shard_recovery_claim(root, owner, module_name, key)
+        print "schema: native-build-cache-admission-observation-v1"
+        print "case: claim"
+        print "cwd: {admission_probe_scalar(cwd())}"
+        print "root: {admission_probe_scalar(root)}"
+        print "pid: {getpid()}"
+        print "claim_code: {code}"
+        print "claim_reason: {admission_probe_scalar(hir_shard_claim_reason_v1(code))}"
+        if code != 1:
+            return 1
+        return 0
+    eprint("unknown admission probe case")
+    2

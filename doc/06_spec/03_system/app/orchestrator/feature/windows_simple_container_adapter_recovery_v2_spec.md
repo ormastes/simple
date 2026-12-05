@@ -1,7 +1,7 @@
 # Windows common API recovery-only candidate regression
 
-Requirements: REQ-WDP-007, REQ-WDP-010. Status: **AUTHORED_NOT_RUN**.
-No compiler, build, test, native capture or Docker command was executed.
+Requirements: REQ-WDP-007, REQ-WDP-010. Status: **PASS (4/4, Rust bootstrap seed interpreter)**.
+Executed on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; native compiler, capture, and Docker execution remain pending. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 The executable scenario uses the actual Windows scripted provider, actual
 Windows adapter and portable Simple Container API. An explicit test-only wrapper

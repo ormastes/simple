@@ -1,0 +1,238 @@
+# Diagnostic-Only Full Scans & Qualified Incremental Runtime Invariants (M6, INV-01..INV-08, TRACE-01..02)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §9, §7.8
+# Enforces:
+#   INV-01: Full optional scans allowed ONLY in Diagnostic/VerificationCi (including startup/restore/fallback)
+#   INV-02: Qualified O(k) delta check matches diagnostic full scan across insert/delete/replace/bulk/rollback
+#   INV-03: Untracked alias/SFFI/unsafe writes invalidate monitor before trust
+#   INV-04: Restored baseline requires matching state/schema/monitor/epoch receipt
+#   INV-05: Data & summary commit atomically at transaction/publication boundary
+#   INV-06: Missing-trigger and always-success mutants are detected
+#   INV-07: Statically disabled monitor records zero probes/allocations
+#   INV-08: Mandatory safety/authorization/error checks stay active when diagnostics disabled
+
+enum InvariantRuntimeProfile:
+    Fast
+    Robust
+    Diagnostic
+    VerificationCi
+
+impl InvariantRuntimeProfile:
+    fn permits_full_scan() -> bool:
+        match self:
+            case InvariantRuntimeProfile.Diagnostic | InvariantRuntimeProfile.VerificationCi: true
+            case InvariantRuntimeProfile.Fast | InvariantRuntimeProfile.Robust: false
+
+struct MonitorBaselineReceiptV1:
+    monitor_id: text
+    schema_version: text
+    epoch: i64
+    state_digest: text
+    summary_digest: text
+    qualified_baseline: bool
+
+enum MutationKind:
+    Insert
+    Delete
+    Replace
+    BulkImport
+    Restore
+    Rollback
+    UntrackedAliasOrSffi
+
+struct MutationEventV1:
+    kind: MutationKind
+    key: text
+    old_val: i64
+    new_val: i64
+    old_valid: bool
+    new_valid: bool
+    tracked_trigger: bool
+
+struct MonitorStateV1:
+    profile: InvariantRuntimeProfile
+    statically_enabled: bool
+    schema_version: text
+    monitor_id: text
+    epoch: i64
+    items: Dict<text, i64>
+    maintained_sum: i64
+    capacity_limit: i64
+    invalidated_by_untracked_write: bool
+    full_scan_count: i64
+    delta_probe_count: i64
+    baseline_valid: bool
+
+struct MonitorResultV1:
+    ok: bool
+    full_scan_executed: bool
+    baseline_rejected: bool
+    invalidated: bool
+    reason: text
+
+fn restore_monitor_with_baseline(
+    profile: InvariantRuntimeProfile,
+    statically_enabled: bool,
+    monitor_id: text,
+    schema_version: text,
+    expected_epoch: i64,
+    items: Dict<text, i64>,
+    maintained_sum: i64,
+    capacity_limit: i64,
+    receipt: MonitorBaselineReceiptV1
+) -> (MonitorStateV1, MonitorResultV1):
+    """Restore/initialize monitor WITHOUT secret full-state fallback scan in production (INV-01, INV-04)."""
+    val receipt_matches = (receipt.qualified_baseline and
+        receipt.monitor_id == monitor_id and
+        receipt.schema_version == schema_version and
+        receipt.epoch == expected_epoch)
+    if not receipt_matches:
+        val st = MonitorStateV1(
+            profile: profile, statically_enabled: statically_enabled,
+            schema_version: schema_version, monitor_id: monitor_id,
+            epoch: expected_epoch, items: items, maintained_sum: maintained_sum,
+            capacity_limit: capacity_limit, invalidated_by_untracked_write: false,
+            full_scan_count: 0, delta_probe_count: 0, baseline_valid: false
+        )
+        return (st, MonitorResultV1(false, false, true, false, "INV-04: baseline receipt mismatch; full production scan refused"))
+
+    var full_scans: i64 = 0
+    var full_ok = true
+    if statically_enabled and profile.permits_full_scan():
+        full_scans = 1
+        var actual_sum: i64 = 0
+        for k in items.keys():
+            val v = items[k]
+            if v < 0:
+                full_ok = false
+            actual_sum = actual_sum + v
+        if actual_sum != maintained_sum or actual_sum > capacity_limit:
+            full_ok = false
+
+    val st = MonitorStateV1(
+        profile: profile, statically_enabled: statically_enabled,
+        schema_version: schema_version, monitor_id: monitor_id,
+        epoch: expected_epoch, items: items, maintained_sum: maintained_sum,
+        capacity_limit: capacity_limit, invalidated_by_untracked_write: false,
+        full_scan_count: full_scans, delta_probe_count: 0, baseline_valid: full_ok
+    )
+    (st, MonitorResultV1(full_ok, full_scans > 0, not full_ok, false, if full_ok: "" else: "diagnostic baseline check failed"))
+
+fn request_full_invariant_scan(state: MonitorStateV1) -> (MonitorStateV1, MonitorResultV1):
+    """INV-01: Refuse full invariant scans unless profile is Diagnostic/VerificationCi."""
+    if not state.statically_enabled:
+        return (state, MonitorResultV1(true, false, false, false, "statically disabled"))
+    if not state.profile.permits_full_scan():
+        return (state, MonitorResultV1(false, false, false, false, "INV-01: full invariant scan forbidden in Fast/Robust production profile"))
+    var next_state = state
+    next_state.full_scan_count = state.full_scan_count + 1
+    var actual_sum: i64 = 0
+    for k in state.items.keys():
+        val v = state.items[k]
+        if v < 0:
+            return (next_state, MonitorResultV1(false, true, false, false, "elementwise invariant failed"))
+        actual_sum = actual_sum + v
+    if actual_sum != state.maintained_sum or actual_sum > state.capacity_limit:
+        return (next_state, MonitorResultV1(false, true, false, false, "summary relation or capacity invariant failed"))
+    (next_state, MonitorResultV1(true, true, false, false, ""))
+
+fn apply_tracked_mutation_delta(state: MonitorStateV1, ev: MutationEventV1) -> (MonitorStateV1, MonitorResultV1):
+    """INV-02/03/05/07: Apply O(1)/O(k) delta check and atomic data+summary commit."""
+    if not state.statically_enabled:
+        # INV-07: statically disabled optional monitor records zero probes.
+        return (state, MonitorResultV1(true, false, false, false, ""))
+
+    if not ev.tracked_trigger or ev.kind == MutationKind.UntrackedAliasOrSffi:
+        # INV-03: untracked write invalidates monitor before affected state is trusted.
+        var inv_st = state
+        inv_st.invalidated_by_untracked_write = true
+        inv_st.baseline_valid = false
+        return (inv_st, MonitorResultV1(false, false, false, true, "INV-03: untracked mutation invalidated monitor"))
+
+    if not state.baseline_valid or state.invalidated_by_untracked_write:
+        return (state, MonitorResultV1(false, false, true, state.invalidated_by_untracked_write, "INV-04: monitor has no valid baseline"))
+
+    var next_state = state
+    next_state.delta_probe_count = state.delta_probe_count + 1
+
+    # Check delta before atomic commit (INV-05): reject invalid element or capacity overflow without mutating state.
+    var delta: i64 = 0
+    match ev.kind:
+        case MutationKind.Insert:
+            if not ev.new_valid or ev.new_val < 0:
+                return (next_state, MonitorResultV1(false, false, false, false, "delta element invalid on insert"))
+            delta = ev.new_val
+        case MutationKind.Delete:
+            delta = 0 - ev.old_val
+        case MutationKind.Replace | MutationKind.Rollback:
+            if not ev.new_valid or ev.new_val < 0:
+                return (next_state, MonitorResultV1(false, false, false, false, "delta element invalid on replace"))
+            delta = ev.new_val - ev.old_val
+        case MutationKind.BulkImport | MutationKind.Restore:
+            if not ev.new_valid or ev.new_val < 0:
+                return (next_state, MonitorResultV1(false, false, false, false, "delta invalid on bulk/restore"))
+            delta = ev.new_val - ev.old_val
+        case MutationKind.UntrackedAliasOrSffi:
+            next_state.invalidated_by_untracked_write = true
+            return (next_state, MonitorResultV1(false, false, false, true, "untracked write"))
+
+    val candidate_sum = state.maintained_sum + delta
+    if candidate_sum < 0 or candidate_sum > state.capacity_limit:
+        return (next_state, MonitorResultV1(false, false, false, false, "delta capacity invariant exceeded"))
+
+    # Atomic commit of data and summary together.
+    var new_items: Dict<text, i64> = {}
+    for k in state.items.keys():
+        if ev.kind == MutationKind.Delete and k == ev.key:
+            continue
+        new_items[k] = state.items[k]
+    if ev.kind != MutationKind.Delete:
+        new_items[ev.key] = ev.new_val
+
+    next_state.items = new_items
+    next_state.maintained_sum = candidate_sum
+    next_state.epoch = state.epoch + 1
+    (next_state, MonitorResultV1(true, false, false, false, ""))
+
+fn mandatory_authorization_guard(authorized: bool, diagnostics_enabled: bool) -> Result<bool, text>:
+    """INV-08: Mandatory safety/authorization/error checks never disable when diagnostics are off."""
+    val _unused = diagnostics_enabled
+    if not authorized:
+        return Err("E-AUTH-001: mandatory authorization check failed")
+    Ok(true)
+
+# Trace projection conformance (TRACE-01..TRACE-02, §7.8)
+struct TraceEventV1:
+    seq_no: i64
+    epoch: i64
+    action_name: text
+    state_projection: text
+    mapped: bool
+
+struct TraceConformanceResult:
+    valid: bool
+    status: text
+    contradiction_observed: bool
+    reason: text
+
+fn validate_implementation_trace(
+    expected_init_projection: text,
+    expected_epoch: i64,
+    observed_init_projection: text,
+    events: [TraceEventV1],
+    model_permits_sequence: bool
+) -> TraceConformanceResult:
+    if observed_init_projection != expected_init_projection:
+        return TraceConformanceResult(false, "incomplete", false, "TRACE-01: wrong initial state projection")
+    var expected_seq: i64 = 1
+    for ev in events:
+        if not ev.mapped:
+            return TraceConformanceResult(false, "incomplete", false, "TRACE-01: unmapped implementation action '" + ev.action_name + "'")
+        if ev.seq_no != expected_seq:
+            return TraceConformanceResult(false, "incomplete", false, "TRACE-01: lost/out-of-order trace event")
+        if ev.epoch < expected_epoch:
+            return TraceConformanceResult(false, "incomplete", false, "TRACE-01: stale producer epoch")
+        expected_seq = expected_seq + 1
+    if not model_permits_sequence:
+        return TraceConformanceResult(false, "contradiction", true, "TRACE-02: valid complete trace contradicts model specification")
+    TraceConformanceResult(true, "complete", false, "")

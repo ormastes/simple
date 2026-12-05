@@ -1,0 +1,84 @@
+"""Real private-file owners and direct-runner contracts; no backend mocks."""
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read_text}
+use app.io.file_ops.{file_exists, file_create_exclusive, file_delete, file_size_raw}
+use std.nogc_sync_mut.io.dir_ops.{is_dir as dir_exists, dir_remove}
+use app.t32_lsp_mcp.main.{lsp_tool_args_create_v1, lsp_tool_args_cleanup_v1,
+    lsp_tool_direct_command_v1, lsp_tool_direct_timed_out_v1}
+
+describe "T32 portable direct fallback owns its private arguments":
+    it "creates distinct private UTF-8 files and removes only its staging":
+        step("Use the actual platform temporary-directory and exclusive-file owners twice")
+        val payload = "{\"source\":\"PRINT λ\\n\"}"
+        val first_result = lsp_tool_args_create_v1(payload)
+        val second_result = lsp_tool_args_create_v1(payload)
+        val first = match first_result:
+            case Ok(path): path
+            case Err(_): ""
+        val second = match second_result:
+            case Ok(path): path
+            case Err(_): ""
+        val first_content = if first.len() > 0: file_read_text(first + "/arguments.json") ?? "" else: ""
+        val second_content = if second.len() > 0: file_read_text(second + "/arguments.json") ?? "" else: ""
+        val first_size = if first.len() > 0: file_size_raw(first + "/arguments.json") else: -1
+        val second_size = if second.len() > 0: file_size_raw(second + "/arguments.json") else: -1
+        # Settle owned resources before assertions so a failed content check
+        # does not strand its successful sibling's private directory.
+        val cleaned_first = lsp_tool_args_cleanup_v1(first)
+        val cleaned_second = lsp_tool_args_cleanup_v1(second)
+        expect(first_result.is_ok()).to_equal(true)
+        expect(second_result.is_ok()).to_equal(true)
+        expect(first == second).to_equal(false)
+        expect(first_content).to_equal(payload)
+        expect(second_content).to_equal(payload)
+        expect(first_size).to_equal(payload.byte_len())
+        expect(second_size).to_equal(payload.byte_len())
+        expect(cleaned_first).to_equal(true)
+        expect(cleaned_second).to_equal(true)
+        expect(dir_exists(first)).to_equal(false)
+        expect(dir_exists(second)).to_equal(false)
+
+    it "reports cleanup failure instead of recursively deleting backend entries":
+        val created = lsp_tool_args_create_v1("{}")
+        val directory = match created:
+            case Ok(path): path
+            case Err(_): ""
+        val extra = if directory.len() > 0: directory + "/backend.extra" else: ""
+        val wrote_extra = if directory.len() > 0: file_create_exclusive(extra, "keep") else: false
+        val cleaned = lsp_tool_args_cleanup_v1(directory)
+        val kept_extra = if extra.len() > 0: file_exists(extra) else: false
+        val extra_content = if kept_extra: file_read_text(extra) ?? "" else: ""
+        val removed_extra = if kept_extra: file_delete(extra) else: false
+        val removed_directory = if directory.len() > 0 and dir_exists(directory): dir_remove(directory, false) else: false
+        expect(created.is_ok()).to_equal(true)
+        expect(wrote_extra).to_equal(true)
+        expect(cleaned).to_equal(false)
+        expect(kept_extra).to_equal(true)
+        expect(extra_content).to_equal("keep")
+        expect(removed_extra).to_equal(true)
+        expect(removed_directory).to_equal(true)
+
+describe "T32 direct backend command and deadline contracts":
+    it "selects an absent configured native runner without ambient fallback":
+        val id = "\"portable/a:?\""
+        val (program, args) = lsp_tool_direct_command_v1(id, "unknown", "private/arguments.json",
+            "absent-native-runner.exe", "forbidden-runtime.exe", "tool_runner.spl")
+        expect(program).to_equal("absent-native-runner.exe")
+        expect(args).to_equal([id, "unknown", "private/arguments.json"])
+
+    it "preserves the source-runtime entrypoint before the protocol arguments":
+        val (program, args) = lsp_tool_direct_command_v1("7", "unknown", "private/arguments.json",
+            "", "qualified-runtime", "tool_runner.spl")
+        expect(program).to_equal("qualified-runtime")
+        expect(args).to_equal(["tool_runner.spl", "7", "unknown", "private/arguments.json"])
+
+    it "recognizes the canonical bounded-provider and Unix timeout markers":
+        expect(lsp_tool_direct_timed_out_v1(-1, "\nTIMEOUT\n")).to_equal(true)
+        expect(lsp_tool_direct_timed_out_v1(-1, "\n[TIMEOUT: Process killed after 8000ms]")).to_equal(true)
+        expect(lsp_tool_direct_timed_out_v1(-1, "\n[TIMEOUT: Process killed after 8s]")).to_equal(true)
+
+    it "does not treat an ordinary exit 124 or child text as an owned deadline":
+        expect(lsp_tool_direct_timed_out_v1(124, "\nTIMEOUT\n")).to_equal(false)
+        expect(lsp_tool_direct_timed_out_v1(0, "\nTIMEOUT\n")).to_equal(false)
+        expect(lsp_tool_direct_timed_out_v1(-1, "process spawn failed")).to_equal(false)
+        expect(lsp_tool_direct_timed_out_v1(-1, "child said TIMEOUT but continued")).to_equal(false)

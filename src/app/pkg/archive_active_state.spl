@@ -1,0 +1,138 @@
+# Resolve a committed pointer only through its exact generation receipt.
+use app.pkg.archive_activation.{PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX, _parse_package_active_pointer}
+use app.pkg.archive_generation.{_package_stage_generation}
+use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.release_sidecar.{_release_integer, _release_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+
+pub struct ActivePackagePointer:
+    generation: text
+    registry: text
+    package_name: text
+    version: text
+    archive_sha256: text
+    receipt_sha256: text
+    snapshot_sha256: text
+    @allow(primitive_api) # reason: exact snapshot generation integer decoded from the canonical active.sdn wire record
+    snapshot_generation: i64
+    @allow(primitive_api) # reason: exact moderation revision integer decoded from the canonical active.sdn wire record
+    policy_revision: i64
+
+pub struct ActivePackageGeneration:
+    pointer: ActivePackagePointer
+    payload_root: text
+    pointer_sha256: text
+
+pub fn read_active_package_generation(parent: text, registry: text, package_name: text) -> Result<ActivePackageGeneration, text>:
+    val (active, _) = _read_active_package_generation_and_receipt(parent, registry, package_name)?
+    Ok(active)
+
+pub struct VerifiedActivePackageBytes:
+    active: ActivePackageGeneration
+    proof: PackageGenerationByteProof
+
+pub fn verify_active_package_member_bytes(parent: text, registry: text, package_name: text) -> Result<VerifiedActivePackageBytes, text>:
+    val (active, receipt) = _read_active_package_generation_and_receipt(parent, registry, package_name)?
+    val proof = verify_bound_generation_member_bytes(active.payload_root, receipt)?
+    require_unchanged_package_pointer(parent, active.pointer_sha256)?
+    Ok(VerifiedActivePackageBytes(active: active, proof: proof))
+
+# Identity-only no-op decisions and full verification share the exact pointer
+# witness. A concurrent activation may change the pointer after the original
+# read; do not report the earlier generation as the current committed one.
+fn require_unchanged_package_pointer(parent: text, expected_sha256: text) -> Result<(), text>:
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("Package pointer witness has an invalid digest")
+    val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    if package_bytes_sha256(pointer_bytes)? != expected_sha256:
+        return Err("Active package pointer changed during verification")
+    Ok(())
+
+fn _read_active_package_generation_and_receipt(parent: text, registry: text, package_name: text) -> Result<(ActivePackageGeneration, SdnValue), text>:
+    if not dir_is_real_no_follow(parent):
+        return Err("Package activation requires an owned real generation parent")
+    val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    val value = _parse_package_active_pointer(pointer_bytes)?
+    val pointer = _read_active_package_pointer_fields(value, parent, registry, package_name)?
+    val payload_root = _active_payload_root(parent, pointer.generation)
+    if not dir_is_real_no_follow(payload_root):
+        return Err("Active package payload is unavailable")
+    val receipt_bytes = file_read_under_root_bytes(parent, pointer.generation + ".sdn", 4194304)?
+    if package_bytes_sha256(receipt_bytes)? != pointer.receipt_sha256:
+        return Err("Active package generation receipt digest differs from its pointer")
+    val receipt = decode_installed_generation_receipt(receipt_bytes)?
+    _require_active_package_receipt_fields(receipt, pointer)?
+    val digest = package_bytes_sha256(pointer_bytes)?
+    Ok((ActivePackageGeneration(pointer: pointer, payload_root: payload_root, pointer_sha256: digest), receipt))
+
+fn decode_installed_generation_receipt(bytes: [u8]) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 4194304, max_depth: 8, max_nodes: 131072,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid active package generation receipt ({issue.code})")
+
+fn _read_active_package_pointer_fields(value: SdnValue, parent: text, registry: text, package_name: text) -> Result<ActivePackagePointer, text>:
+    if _release_text(value, "schema")? != "simple-package-active/1" or _release_text(value, "registry")? != registry or
+            _release_text(value, "package")? != package_name:
+        return Err("Active pointer belongs to a different package authority")
+    val generation = _release_text(value, "generation")?
+    _package_stage_generation(parent, _active_payload_root(parent, generation))?
+    val archive = _release_text(value, "archive_sha256")?
+    val receipt = _release_text(value, "receipt_sha256")?
+    val snapshot = _release_text(value, "snapshot_sha256")?
+    if not sha256_lower_hex_valid(archive) or not sha256_lower_hex_valid(receipt) or not sha256_lower_hex_valid(snapshot):
+        return Err("Active package pointer has an invalid digest")
+    val snapshot_generation = _release_integer(value, "snapshot_generation")?
+    if snapshot_generation == 0:
+        return Err("Active package pointer has no admitted snapshot generation")
+    Ok(ActivePackagePointer(generation: generation, registry: registry, package_name: package_name,
+        version: _release_text(value, "version")?, archive_sha256: archive, receipt_sha256: receipt,
+        snapshot_sha256: snapshot, snapshot_generation: snapshot_generation, policy_revision: _release_integer(value, "policy_revision")?))
+
+fn _active_payload_root(parent: text, generation: text) -> text:
+    val root = if host_is_windows_host(): parent.replace("\\", "/") else: parent
+    if root.ends_with("/"):
+        return root + generation
+    root + "/" + generation
+
+fn _require_active_package_receipt_fields(receipt: SdnValue, pointer: ActivePackagePointer) -> Result<(), text>:
+    if _release_text(receipt, "schema")? != "simple-package-generation/1" or
+            _release_text(receipt, "generation")? != pointer.generation or
+            _release_text(receipt, "registry")? != pointer.registry or _release_text(receipt, "package")? != pointer.package_name or
+            _release_text(receipt, "version")? != pointer.version or _release_text(receipt, "archive_sha256")? != pointer.archive_sha256:
+        return Err("Active generation receipt does not match its package pointer")
+    match receipt.get("members"):
+        case Some(SdnValue.Array(members)):
+            if members.len() >= 2 and members.len() <= 8194:
+                if _release_text(members[0], "path")? == "metadata/package.sdn" and
+                        _release_text(members[1], "path")? == "metadata/integrity.sdn":
+                    return Ok(())
+        case _: ()
+    Err("Active generation receipt has no complete package metadata inventory")
+
+# This managed-store fast path validates the receipt, while explicit verify
+# checks payload contents. Always enforce policy even if bytes are unchanged.
+@allow(primitive_api) # reason: UTC Unix seconds enter the receipt-policy boundary; named match predicate returns only identity equality after validation
+pub fn active_package_matches_plan(active: ActivePackageGeneration, plan: PackageRegistryInstallPlan, now: i64) -> Result<bool, text>:
+    val prior = plan.policy_context
+    if now < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
+    require_registry_install_policy(plan.selection, current)?
+    val pointer = active.pointer
+    if pointer.snapshot_generation > prior.policy.generation or pointer.policy_revision > prior.policy.revision or
+            (pointer.snapshot_generation == prior.policy.generation and pointer.snapshot_sha256 != prior.policy.snapshot_sha256):
+        return Err("Package plan predates the active registry snapshot or policy")
+    val identity = plan.selection.identity
+    Ok(pointer.registry == identity.registry and pointer.package_name == identity.name and pointer.version == identity.version and
+        pointer.archive_sha256 == plan.selection.artifact.sha256)

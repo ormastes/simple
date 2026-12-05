@@ -210,18 +210,55 @@ fn check_security_dependency(from_module: text, to_module: text) -> text?:
     return Some("security layer '{from_layer}' cannot depend on higher layer '{to_layer}'")
     None
 
+fn _matches_security_subpath(module_path: text, root: text) -> bool:
+    if module_path == root:
+        return true
+    if module_path.starts_with(root + "."):
+        return true
+    false
+
+fn _matches_security_segment(module_path: text, segment: text) -> bool:
+    if module_path.contains(".security." + segment + "."):
+        return true
+    if module_path.ends_with(".security." + segment):
+        return true
+    false
+
 fn _security_module_layer(module_path: text) -> text:
-    if module_path == "std.security.crypto":
+    if _matches_security_subpath(module_path, "std.security.crypto") or _matches_security_subpath(module_path, "std.common.crypto") or _matches_security_segment(module_path, "crypto"):
         return LAYER_CRYPTO
-    if module_path == "std.security.enforcement":
+    if _matches_security_subpath(module_path, "std.security.enforcement") or _matches_security_segment(module_path, "enforcement"):
         return LAYER_ENFORCEMENT
-    if module_path == "std.security.validation":
+    if _matches_security_subpath(module_path, "std.security.validation") or _matches_security_subpath(module_path, "std.security.sanitize") or _matches_security_segment(module_path, "validation") or module_path.ends_with(".security.sanitize"):
         return LAYER_VALIDATION
-    if module_path == "std.security.auth":
+    if _matches_security_subpath(module_path, "std.security.auth") or _matches_security_segment(module_path, "auth"):
         return LAYER_AUTH
-    if module_path == "std.security.audit":
+    if _matches_security_subpath(module_path, "std.security.audit") or _matches_security_subpath(module_path, "std.security.audit_log") or _matches_security_subpath(module_path, "std.security.audit_chain") or _matches_security_subpath(module_path, "std.security.types") or _matches_security_segment(module_path, "audit") or module_path.ends_with(".security.audit_log") or module_path.ends_with(".security.audit_chain") or module_path.ends_with(".security.types"):
         return LAYER_AUDIT
     ""
+
+## Classify a module path into its security layer, or "" if outside security layers.
+fn classify_security_module(module_path: text) -> text:
+    _security_module_layer(module_path)
+
+## Reject unclassified privileged exports in protected security capsules.
+fn check_security_export_classified(module_path: text, export_name: text) -> Result<text, text>:
+    val layer = _security_module_layer(module_path)
+    if layer != "":
+        return Ok(layer)
+    if module_path.starts_with("std.security.") or module_path.contains(".security."):
+        return Err("unclassified privileged export '{export_name}' in security module '{module_path}'")
+    Err("module '{module_path}' is not in a classified security layer")
+
+## Verify active SecurityGate coverage when a function requires a gate.
+fn verify_security_gate_coverage(function_name: text, module_path: text,
+                                 attributes: [text], requires_gate: bool) -> Result<bool, text>:
+    if not requires_gate:
+        return Ok(true)
+    val gate = detect_security_gate(function_name, module_path, attributes)
+    if gate.?:
+        return Ok(true)
+    Err("missing SecurityGate for privileged function '{module_path}.{function_name}'")
 
 fn _security_layer_level(layer_name: text) -> i64:
     val layers = security_layer_order()
@@ -346,5 +383,20 @@ fn validate_security_dimension(dim: DimensionDef) -> Result<bool, text>:
         if level != i:
             return Err("security layer '{layer_name}' at wrong position: expected {i}, got {level}")
         i = i + 1
+
+    # Check direction is lower_to_upper
+    match dim.layer.direction:
+        LayerDirection.LowerToUpper: pass_do_nothing
+        _: return Err("security dimension direction must be lower_to_upper")
+
+    # Check dependency cycles are rejected
+    if not dim.rejects_cycles():
+        return Err("security dimension must reject dependency cycles")
+
+    # Check explicit binding and forbidden implicit symbol merges
+    if not dim.is_explicit_bind():
+        return Err("security dimension must require explicit_bind_only participation")
+    if dim.symbol_merge != "forbid_implicit":
+        return Err("security dimension must forbid implicit symbol merges")
 
     Ok(true)

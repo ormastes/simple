@@ -27,12 +27,11 @@ int main(void) { puts("SKIP: rt_process_wait_eintr_selfcheck is POSIX-only; no W
  *      caller can tell "died by signal" from "I could not determine status".
  *
  * Build + run (Linux/POSIX):
- *   clang -O1 -I src/runtime -o /tmp/pw_selfcheck \
- *       src/runtime/test/rt_process_wait_eintr_selfcheck.c src/runtime/runtime_process.c
- *   /tmp/pw_selfcheck
+ *   sh scripts/check/check-process-wait-eintr-retry.shs --native-only
  *
  * Exit 0 = PASS, 1 = FAIL.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <signal.h>
@@ -41,29 +40,6 @@ int main(void) { puts("SKIP: rt_process_wait_eintr_selfcheck is POSIX-only; no W
 #include <sys/wait.h>
 
 extern int64_t rt_process_wait(int64_t pid, int64_t timeout_ms);
-
-/* Link stubs: runtime_process.c references the rt_* value API, which this
- * wait path never touches. Never let a stub be silently reached. */
-static void stub_unreachable(const char *who) {
-    fprintf(stderr, "FAIL: unreachable runtime stub called: %s\n", who);
-    _exit(1);
-}
-void *rt_array_new(void) { stub_unreachable("rt_array_new"); return 0; }
-void *rt_array_get(void *a, int64_t i) { (void)a; (void)i; stub_unreachable("rt_array_get"); return 0; }
-int64_t rt_array_len(void *a) { (void)a; stub_unreachable("rt_array_len"); return 0; }
-void rt_array_free(void *a) { (void)a; stub_unreachable("rt_array_free"); }
-void *rt_array_push(void *a, void *v) { (void)a; (void)v; stub_unreachable("rt_array_push"); return 0; }
-void *rt_string_new(const char *s, int64_t n) { (void)s; (void)n; stub_unreachable("rt_string_new"); return 0; }
-const char *rt_string_data(void *s) { (void)s; stub_unreachable("rt_string_data"); return 0; }
-void *rt_value_int(int64_t v) { (void)v; stub_unreachable("rt_value_int"); return 0; }
-void rt_fork_child_exit(void) { stub_unreachable("rt_fork_child_exit"); }
-void rt_fork_child_setup(void) { stub_unreachable("rt_fork_child_setup"); }
-int rt_fork_parent_signaled(void) { stub_unreachable("rt_fork_parent_signaled"); return 0; }
-void *rt_fork_parent_stderr(void) { stub_unreachable("rt_fork_parent_stderr"); return 0; }
-void *rt_fork_parent_stdout(void) { stub_unreachable("rt_fork_parent_stdout"); return 0; }
-int rt_fork_parent_timed_out(void) { stub_unreachable("rt_fork_parent_timed_out"); return 0; }
-int rt_fork_parent_wait(void) { stub_unreachable("rt_fork_parent_wait"); return 0; }
-int rt_fork_parent_wait_bounded(void) { stub_unreachable("rt_fork_parent_wait_bounded"); return 0; }
 
 static volatile sig_atomic_t g_ticks = 0;
 static void on_alarm(int sig) { (void)sig; g_ticks++; }
@@ -99,6 +75,10 @@ static void test_eintr_is_retried(void) {
 
     check(g_ticks > 0, "the wait really was interrupted at least once", (int64_t)g_ticks, 1);
     check(code == 7, "interrupted blocking wait retries and returns the child's exit code", code, 7);
+    if (code == -1) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 /* 2. A signal-terminated child must be distinguishable from a wait failure. */

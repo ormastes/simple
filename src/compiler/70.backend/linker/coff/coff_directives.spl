@@ -2,8 +2,10 @@
 # Unknown directives remain outside this resolution-focused contract; malformed
 # forms of the directives we own fail closed rather than being partly applied.
 
+@when(os = "windows" or feature = "coff"):
 use compiler.backend.linker.coff.coff_object.{CoffObject, COFF_SECTION_LNK_INFO}
 use compiler.backend.linker.name_text.{linker_name_text}
+@end
 
 struct CoffAlternateName:
     weak_name: text
@@ -43,12 +45,8 @@ fn _coff_directive_tokens(content: text) -> Result<[text], text>:
             token = token + ch
         index = index + 1
     if quoted: return Err("unterminated quote in COFF .drectve section")
-    if token != "": result = result.push(token)
+    if token != "": result.push(token)
     Ok(result)
-
-fn _coff_directive_add_unique(values: [text], value: text) -> [text]:
-    if values.contains(value): return values
-    values.push(value)
 
 fn _coff_export_same(left: CoffExportDirective,
         right: CoffExportDirective) -> bool:
@@ -107,41 +105,50 @@ fn coff_parse_export_directive(value: text) -> Result<CoffExportDirective, text>
 fn coff_parse_directives(content: text) -> Result<CoffDirectives, text>:
     val tokens = _coff_directive_tokens(content)?
     var defaults: [text] = []
+    var default_seen: {text: bool} = {}
     var excluded_defaults: [text] = []
+    var excluded_seen: {text: bool} = {}
     var exclude_all_defaults = false
     var mismatch: {text: text} = {}
     var includes: [text] = []
+    var include_seen: {text: bool} = {}
     var alternates: [CoffAlternateName] = []
+    var alt_seen: {text: text} = {}
     var exports: [CoffExportDirective] = []
+    var export_idx: {text: i64} = {}
     for token in tokens:
         val lower = token.lower()
         if lower.starts_with("/defaultlib:") or lower.starts_with("-defaultlib:"):
             val value = token.substring("/defaultlib:".len())
             if value == "": return Err("COFF /DEFAULTLIB requires a library name")
-            defaults = _coff_directive_add_unique(defaults, value)
+            if not default_seen.has(value):
+                default_seen[value] = true
+                defaults.push(value)
         elif lower == "/nodefaultlib" or lower == "-nodefaultlib":
             exclude_all_defaults = true
         elif lower.starts_with("/nodefaultlib:") or lower.starts_with("-nodefaultlib:"):
             val value = token.substring("/nodefaultlib:".len())
             if value == "": return Err("COFF /NODEFAULTLIB requires a library name")
-            excluded_defaults = _coff_directive_add_unique(excluded_defaults, value)
+            if not excluded_seen.has(value):
+                excluded_seen[value] = true
+                excluded_defaults.push(value)
         elif lower.starts_with("/include:") or lower.starts_with("-include:"):
             val value = token.substring("/include:".len())
             if value == "": return Err("COFF /INCLUDE requires a symbol name")
-            includes = _coff_directive_add_unique(includes, value)
+            if not include_seen.has(value):
+                include_seen[value] = true
+                includes.push(value)
         elif lower.starts_with("/alternatename:") or lower.starts_with("-alternatename:"):
             val value = token.substring("/alternatename:".len())
             val parts = value.split("=")
             if parts.len() != 2 or parts[0] == "" or parts[1] == "":
                 return Err("COFF /ALTERNATENAME requires weak=default names")
-            var duplicate = false
-            for alternate in alternates:
-                if alternate.weak_name == parts[0]:
-                    if alternate.default_name != parts[1]:
-                        return Err("conflicting COFF /ALTERNATENAME for '{parts[0]}'")
-                    duplicate = true
-            if not duplicate:
-                alternates = alternates.push(CoffAlternateName(
+            if alt_seen.has(parts[0]):
+                if alt_seen[parts[0]] != parts[1]:
+                    return Err("conflicting COFF /ALTERNATENAME for '{parts[0]}'")
+            else:
+                alt_seen[parts[0]] = parts[1]
+                alternates.push(CoffAlternateName(
                     weak_name: parts[0], default_name: parts[1]))
         elif lower.starts_with("/failifmismatch:") or lower.starts_with("-failifmismatch:"):
             val value = token.substring("/failifmismatch:".len())
@@ -155,13 +162,13 @@ fn coff_parse_directives(content: text) -> Result<CoffDirectives, text>:
         elif lower.starts_with("/export:") or lower.starts_with("-export:"):
             val parsed_export = coff_parse_export_directive(
                 token.substring("/export:".len()))?
-            var duplicate = false
-            for existing in exports:
-                if existing.public_name == parsed_export.public_name:
-                    if not _coff_export_same(existing, parsed_export):
-                        return Err("conflicting COFF /EXPORT for '{parsed_export.public_name}'")
-                    duplicate = true
-            if not duplicate: exports = exports.push(parsed_export)
+            if export_idx.has(parsed_export.public_name):
+                val existing = exports[export_idx[parsed_export.public_name]]
+                if not _coff_export_same(existing, parsed_export):
+                    return Err("conflicting COFF /EXPORT for '{parsed_export.public_name}'")
+            else:
+                export_idx[parsed_export.public_name] = exports.len()
+                exports.push(parsed_export)
         elif lower.starts_with("/defaultlib") or lower.starts_with("-defaultlib"):
             return Err("malformed COFF /DEFAULTLIB directive")
         elif lower.starts_with("/nodefaultlib") or lower.starts_with("-nodefaultlib"):
@@ -180,14 +187,20 @@ fn coff_parse_directives(content: text) -> Result<CoffDirectives, text>:
         fail_if_mismatch: mismatch,
         includes: includes, alternate_names: alternates, exports: exports))
 
+@when(os = "windows" or feature = "coff"):
 fn coff_collect_directives(objects: [CoffObject]) -> Result<CoffDirectives, text>:
     var defaults: [text] = []
+    var default_seen: {text: bool} = {}
     var excluded_defaults: [text] = []
+    var excluded_seen: {text: bool} = {}
     var exclude_all_defaults = false
     var mismatch: {text: text} = {}
     var includes: [text] = []
+    var include_seen: {text: bool} = {}
     var alternates: [CoffAlternateName] = []
+    var alt_seen: {text: text} = {}
     var exports: [CoffExportDirective] = []
+    var export_idx: {text: i64} = {}
     for object in objects:
         for section in object.sections:
             if section.name != ".drectve": continue
@@ -195,15 +208,19 @@ fn coff_collect_directives(objects: [CoffObject]) -> Result<CoffDirectives, text
                 return Err("COFF .drectve section is missing LNK_INFO")
             var non_zero: [u8] = []
             for byte in section.data:
-                if byte != 0: non_zero = non_zero.push(byte)
+                if byte != 0: non_zero.push(byte)
             val content: text = match linker_name_text(non_zero, "COFF .drectve section"):
                 case Ok(v): v
                 case Err(e): return Err(e)
             val parsed = coff_parse_directives(content)?
             for value in parsed.default_libraries:
-                defaults = _coff_directive_add_unique(defaults, value)
+                if not default_seen.has(value):
+                    default_seen[value] = true
+                    defaults.push(value)
             for value in parsed.excluded_default_libraries:
-                excluded_defaults = _coff_directive_add_unique(excluded_defaults, value)
+                if not excluded_seen.has(value):
+                    excluded_seen[value] = true
+                    excluded_defaults.push(value)
             if parsed.exclude_all_default_libraries: exclude_all_defaults = true
             for key in parsed.fail_if_mismatch.keys():
                 val value = parsed.fail_if_mismatch[key]
@@ -212,28 +229,30 @@ fn coff_collect_directives(objects: [CoffObject]) -> Result<CoffDirectives, text
                         "'{mismatch[key]}' versus '{value}'")
                 mismatch[key] = value
             for value in parsed.includes:
-                includes = _coff_directive_add_unique(includes, value)
+                if not include_seen.has(value):
+                    include_seen[value] = true
+                    includes.push(value)
             for alternate in parsed.alternate_names:
-                var duplicate = false
-                for existing in alternates:
-                    if existing.weak_name == alternate.weak_name:
-                        if existing.default_name != alternate.default_name:
-                            return Err("conflicting COFF /ALTERNATENAME for '{alternate.weak_name}'")
-                        duplicate = true
-                if not duplicate: alternates = alternates.push(alternate)
+                if alt_seen.has(alternate.weak_name):
+                    if alt_seen[alternate.weak_name] != alternate.default_name:
+                        return Err("conflicting COFF /ALTERNATENAME for '{alternate.weak_name}'")
+                else:
+                    alt_seen[alternate.weak_name] = alternate.default_name
+                    alternates.push(alternate)
             for parsed_export in parsed.exports:
-                var duplicate_export = false
-                for existing in exports:
-                    if existing.public_name == parsed_export.public_name:
-                        if not _coff_export_same(existing, parsed_export):
-                            return Err("conflicting COFF /EXPORT for '{parsed_export.public_name}'")
-                        duplicate_export = true
-                if not duplicate_export: exports = exports.push(parsed_export)
+                if export_idx.has(parsed_export.public_name):
+                    val existing = exports[export_idx[parsed_export.public_name]]
+                    if not _coff_export_same(existing, parsed_export):
+                        return Err("conflicting COFF /EXPORT for '{parsed_export.public_name}'")
+                else:
+                    export_idx[parsed_export.public_name] = exports.len()
+                    exports.push(parsed_export)
     Ok(CoffDirectives(default_libraries: defaults,
         excluded_default_libraries: excluded_defaults,
         exclude_all_default_libraries: exclude_all_defaults,
         fail_if_mismatch: mismatch,
         includes: includes, alternate_names: alternates, exports: exports))
+@end
 
 fn _coff_library_key(name: text) -> text:
     var key = name.trim().lower().replace("\\", "/")
@@ -244,14 +263,15 @@ fn _coff_library_key(name: text) -> text:
 
 fn coff_effective_default_libraries(directives: CoffDirectives) -> [text]:
     if directives.exclude_all_default_libraries: return []
-    var excluded: [text] = []
+    var excluded: {text: bool} = {}
     for name in directives.excluded_default_libraries:
-        val key = _coff_library_key(name)
-        if not excluded.contains(key): excluded = excluded.push(key)
+        excluded[_coff_library_key(name)] = true
     var result: [text] = []
+    var seen: {text: bool} = {}
     for name in directives.default_libraries:
-        if not excluded.contains(_coff_library_key(name)):
-            result = _coff_directive_add_unique(result, name)
+        if not excluded.has(_coff_library_key(name)) and not seen.has(name):
+            seen[name] = true
+            result.push(name)
     result
 
 fn coff_resolve_alternate_name(name: text, aliases: {text: text}) -> Result<text, text>:
@@ -277,7 +297,10 @@ fn coff_alternate_name_map(directives: CoffDirectives) -> Result<{text: text}, t
     Ok(aliases)
 
 export CoffAlternateName, CoffExportDirective, CoffDirectives
-export coff_parse_directives, coff_collect_directives
+export coff_parse_directives
+@when(os = "windows" or feature = "coff"):
+export coff_collect_directives
+@end
 export coff_parse_export_directive
 export coff_resolve_alternate_name, coff_alternate_name_map
 export coff_effective_default_libraries

@@ -1,0 +1,52 @@
+# Windows-only retained pull transport boundary. Framing/hash/policy stay Simple.
+@unsafe(reason: "async WinHTTP GET with pinned IPv4 and system certificate identity", capabilities: [ffi])
+extern fn rt_win_https_stream_open_v1(url: text, address: text, headers: [text], timeout_ms: i64) -> i64
+@unsafe(reason: "one bounded WinHTTP read from a generation-tagged exclusive lease", capabilities: [ffi])
+extern fn rt_win_https_stream_read_v1(handle: i64, maximum: i64, remaining_ms: i64) -> i64
+@unsafe(reason: "consume the WinHTTP lease while callback context survives final handle retirement", capabilities: [ffi])
+extern fn rt_win_https_stream_close_v1(handle: i64) -> bool
+@unsafe(reason: "validate a runtime tuple carrier before reading typed fields", capabilities: [ffi])
+extern fn rt_tuple_len(tuple: i64) -> i64
+@unsafe(reason: "decode an in-range runtime tuple slot", capabilities: [ffi])
+extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T
+@unsafe(reason: "decode the selected runtime integer carrier", capabilities: [ffi])
+extern fn rt_value_unbox_int(value: i64) -> i64
+
+pub struct WindowsHttpsStreamOpenV1:
+    @allow(primitive_api) # reason: generation-tagged OS stream lease, consumed by close
+    handle: i64
+    headers: [u8]
+
+@representation_boundary(kind: "ffi", reason: "Windows retained HTTPS stream open and runtime tuple materialization", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+@allow(primitive_api) # reason: remaining absolute-deadline milliseconds cross the OS boundary
+pub fn windows_https_stream_open_v1(url: text, address: text, remaining_ms: i64) -> Result<WindowsHttpsStreamOpenV1, text>:
+    val headers = ["Accept: application/octet-stream", "Accept-Encoding: identity", "Connection: close"]
+    val carrier = unsafe(capabilities: [ffi]): rt_win_https_stream_open_v1(url, address, headers, remaining_ms)
+    val arity = unsafe(capabilities: [ffi]): rt_tuple_len(carrier)
+    if arity != 3: return Err("http_windows_stream_invalid_open_carrier")
+    val word = unsafe(capabilities: [ffi]): rt_tuple_get<i64>(carrier, 0)
+    val handle = unsafe(capabilities: [ffi]): rt_value_unbox_int(word)
+    val bytes = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(carrier, 1)
+    val reason = unsafe(capabilities: [ffi]): rt_tuple_get<text>(carrier, 2)
+    if reason != "" or handle < 1:
+        return Err("http_windows_stream_open_failed: " + reason)
+    Ok(WindowsHttpsStreamOpenV1(handle: handle, headers: bytes))
+
+@representation_boundary(kind: "ffi", reason: "Windows retained HTTPS stream read and runtime tuple materialization", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+@allow(primitive_api) # reason: native stream handle, byte request and remaining deadline are ABI values
+pub fn windows_https_stream_read_v1(handle: i64, maximum: i64, remaining_ms: i64) -> Result<[u8], text>:
+    if maximum < 1 or maximum > 8192: return Err("http_windows_stream_read_bounds")
+    val carrier = unsafe(capabilities: [ffi]): rt_win_https_stream_read_v1(handle, maximum, remaining_ms)
+    val arity = unsafe(capabilities: [ffi]): rt_tuple_len(carrier)
+    if arity != 2: return Err("http_windows_stream_invalid_read_carrier")
+    val bytes = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(carrier, 0)
+    val reason = unsafe(capabilities: [ffi]): rt_tuple_get<text>(carrier, 1)
+    if reason != "": return Err("http_windows_stream_read_failed: " + reason)
+    if bytes.len() > maximum: return Err("http_windows_stream_read_contract")
+    Ok(bytes)
+
+@representation_boundary(kind: "ffi", reason: "Windows retained HTTPS lease close", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+@allow(primitive_api) # reason: opaque generation-tagged native lease is consumed exactly once
+pub fn windows_https_stream_close_v1(handle: i64) -> Result<(), text>:
+    val closed = unsafe(capabilities: [ffi]): rt_win_https_stream_close_v1(handle)
+    if closed: Ok(()) else: Err("http_windows_stream_close_failed")

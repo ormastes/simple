@@ -1,0 +1,171 @@
+# @cover src/lib/nogc_sync_mut/ui/window_scene_draw_ir_font.spl 80%
+# @cover src/lib/common/ui/window_scene_draw_ir.spl 10%
+"""
+Unit spec for pure WM DrawIR text fallback, DI metric resolution, and the host font adapter.
+"""
+
+use std.spec.*
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_COMMAND_TEXT,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_empty_glyph_run_payload
+}
+use common.ui.taskbar_model.{TaskbarModel, empty_taskbar_model}
+use common.ui.widget_draw_ir.{WidgetTextMetrics}
+use common.ui.window_scene.{
+    SharedWmScene,
+    SharedWmWindow,
+    WM_CHROME_KIND_TITLED,
+    shared_wm_background_color
+}
+use common.ui.window_scene_draw_ir.{
+    shared_wm_scene_draw_ir_composition,
+    shared_wm_scene_draw_ir_composition_with_content,
+    shared_wm_scene_draw_ir_composition_with_metrics,
+    shared_wm_scene_draw_ir_composition_with_content_and_metrics
+}
+use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
+    wm_resolve_font_metrics,
+    shared_wm_scene_draw_ir_composition_font,
+    shared_wm_scene_draw_ir_composition_with_content_font
+}
+
+fn _sample_scene() -> SharedWmScene:
+    val win = SharedWmWindow(
+        surface_id: "surf-1",
+        window_id: "win-1",
+        surface_kind: "legacy",
+        process_id: 1u64,
+        app_id: "app.demo",
+        title: "Pure Title",
+        language: "und",
+        x: 40,
+        y: 30,
+        width: 320,
+        height: 200,
+        tree: None,
+        html: "",
+        minimized: false,
+        focused: true,
+        z_index: 1,
+        chrome_kind: WM_CHROME_KIND_TITLED
+    )
+    SharedWmScene(
+        width: 640,
+        height: 480,
+        backend: "cpu",
+        windows: [win],
+        background: shared_wm_background_color(0xFF102030u32)
+    )
+
+fn _find_text_command(comp: DrawIrComposition, needle: text) -> DrawIrCommand?:
+    for batch in comp.batches:
+        for cmd in batch.commands:
+            if cmd.kind == DRAW_IR_COMMAND_TEXT and cmd.text_value == needle:
+                return Some(cmd)
+    None
+
+fn _style_val(cmd: DrawIrCommand, key: text) -> text:
+    for prop in cmd.computed_style:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _custom_metrics_resolver(family: text, content: text, font_size: i32, language: text) -> WidgetTextMetrics:
+    var advances: [i32] = []
+    for _ch in content:
+        advances.push(8)
+    WidgetTextMetrics(
+        valid: true,
+        family: "Custom Di Font",
+        identity: "sha256=di-custom-font",
+        advances: advances,
+        width: (advances.len() as i32) * 8,
+        line_height: font_size + 4,
+        shaping_required: false,
+        glyph_run: draw_ir_empty_glyph_run_payload()
+    )
+
+describe "window_scene_draw_ir pure fallback and DI font adapter":
+    it "emits fallback draw_ir_text with empty computed_style in pure core tier":
+        val scene = _sample_scene()
+        val taskbar = empty_taskbar_model()
+        val comp = shared_wm_scene_draw_ir_composition(scene, taskbar, DRAW_IR_BACKEND_CPU, 1000, "12:00", 0)
+        val title_cmd = _find_text_command(comp, "Pure Title")
+        val clock_cmd = _find_text_command(comp, "12:00")
+        expect(title_cmd.is_some()).to_equal(true)
+        expect(clock_cmd.is_some()).to_equal(true)
+        if val title = title_cmd:
+            expect(title.computed_style.len()).to_equal(0)
+        if val clock = clock_cmd:
+            expect(clock.computed_style.len()).to_equal(0)
+
+    it "emits fallback draw_ir_text for with_content in pure core tier":
+        val scene = _sample_scene()
+        val taskbar = empty_taskbar_model()
+        val comp = shared_wm_scene_draw_ir_composition_with_content(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:01", 0
+        )
+        val title_cmd = _find_text_command(comp, "Pure Title")
+        expect(title_cmd.is_some()).to_equal(true)
+        if val title = title_cmd:
+            expect(title.computed_style.len()).to_equal(0)
+
+    it "injects custom WidgetTextMetrics resolver through *_with_metrics":
+        val scene = _sample_scene()
+        val taskbar = empty_taskbar_model()
+        val comp = shared_wm_scene_draw_ir_composition_with_metrics(
+            scene, taskbar, DRAW_IR_BACKEND_CPU, 1000, "12:02", 0, _custom_metrics_resolver
+        )
+        val title_cmd = _find_text_command(comp, "Pure Title")
+        val clock_cmd = _find_text_command(comp, "12:02")
+        expect(title_cmd.is_some()).to_equal(true)
+        expect(clock_cmd.is_some()).to_equal(true)
+        if val title = title_cmd:
+            expect(_style_val(title, "font-family")).to_equal("Custom Di Font")
+            expect(_style_val(title, "font-identity")).to_equal("sha256=di-custom-font")
+        if val clock = clock_cmd:
+            expect(_style_val(clock, "font-identity")).to_equal("sha256=di-custom-font")
+
+    it "injects custom WidgetTextMetrics resolver through *_with_content_and_metrics":
+        val scene = _sample_scene()
+        val taskbar = empty_taskbar_model()
+        val comp = shared_wm_scene_draw_ir_composition_with_content_and_metrics(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:03", 0, _custom_metrics_resolver
+        )
+        val title_cmd = _find_text_command(comp, "Pure Title")
+        expect(title_cmd.is_some()).to_equal(true)
+        if val title = title_cmd:
+            expect(_style_val(title, "font-identity")).to_equal("sha256=di-custom-font")
+
+    it "resolves host font metrics and sha256 identity via window_scene_draw_ir_font":
+        val metrics = wm_resolve_font_metrics("Noto Sans Mono", "12:04", 12, "en")
+        expect(metrics.valid).to_equal(true)
+        expect(metrics.identity).to_start_with("sha256=")
+
+        val scene = _sample_scene()
+        val taskbar = empty_taskbar_model()
+        val comp = shared_wm_scene_draw_ir_composition_font(
+            scene, taskbar, DRAW_IR_BACKEND_CPU, 1000, "12:04", 0
+        )
+        val title_cmd = _find_text_command(comp, "Pure Title")
+        val clock_cmd = _find_text_command(comp, "12:04")
+        expect(title_cmd.is_some()).to_equal(true)
+        expect(clock_cmd.is_some()).to_equal(true)
+        if val title = title_cmd:
+            expect(_style_val(title, "font-family")).to_equal("Noto Sans Mono")
+            expect(_style_val(title, "font-identity")).to_start_with("sha256=")
+        if val clock = clock_cmd:
+            expect(_style_val(clock, "font-family")).to_equal("Noto Sans Mono")
+            expect(_style_val(clock, "font-identity")).to_start_with("sha256=")
+
+        val comp_content = shared_wm_scene_draw_ir_composition_with_content_font(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:05", 0
+        )
+        val clock_content = _find_text_command(comp_content, "12:05")
+        expect(clock_content.is_some()).to_equal(true)
+        if val clock = clock_content:
+            expect(_style_val(clock, "font-identity")).to_start_with("sha256=")

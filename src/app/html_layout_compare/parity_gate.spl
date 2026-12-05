@@ -1,0 +1,148 @@
+# GPU offload parity/provenance gate for the Chrome vs Simple Web compare app.
+#
+# Pure functions only (no GPU, no BrowserSession, no JS) so the logic runs
+# under the interpreter in
+# test/03_system/app/simple_web/feature/gpu_offload_web_vulkan_cuda_spec.spl.
+#
+# Rules (Wave 2 review M1):
+# - A GPU lane counts as EXERCISED only when its frame carries device
+#   provenance: readback source "device_readback", a non-zero backend handle,
+#   a non-zero device identity, a full-length frame, and no degraded/demoted
+#   render. Anything else (cpu_fallback, unavailable, a pixel API with no
+#   readback) is NOT EXERCISED: printed as such, and a FAIL when requested.
+# - GPU vs CPU parity is exact; an empty or short frame is never a match.
+# - Animation: every t > 0 frame must differ from t = 0 (frozen = FAIL).
+# - Events: the click must change the frame; GPU after == CPU after.
+# - Any failure makes the app exit non-zero.
+
+val GATE_DEVICE_READBACK_SOURCE: text = "device_readback"
+val GATE_CPU_ORACLE_SOURCE: text = "cpu_oracle"
+
+struct LaneProvenance:
+    backend: text
+    resolved_backend: text
+    source: text
+    backend_handle: i64
+    device_identity: i64
+    pixel_count: i64
+    expected_pixel_count: i64
+    degraded: bool
+
+struct LaneVerdict:
+    backend: text
+    exercised: bool
+    reason: text
+    source: text
+    backend_handle: i64
+    device_identity: i64
+
+fn gate_is_cpu_backend(backend_name: text) -> bool:
+    val low = backend_name.trim().to_lower()
+    low == "" or low == "software" or low == "cpu" or low == "cpu_simd"
+
+fn gate_cpu_provenance(backend: text, pixel_count: i64, expected_pixel_count: i64) -> LaneProvenance:
+    LaneProvenance(
+        backend: backend, resolved_backend: backend, source: GATE_CPU_ORACLE_SOURCE,
+        backend_handle: 0, device_identity: 0, pixel_count: pixel_count,
+        expected_pixel_count: expected_pixel_count, degraded: false
+    )
+
+fn gate_unproven_provenance(backend: text, why: text, pixel_count: i64, expected_pixel_count: i64) -> LaneProvenance:
+    """A GPU frame produced through an API that returns no readback record."""
+    LaneProvenance(
+        backend: backend, resolved_backend: "", source: why,
+        backend_handle: 0, device_identity: 0, pixel_count: pixel_count,
+        expected_pixel_count: expected_pixel_count, degraded: false
+    )
+
+fn _verdict(p: LaneProvenance, exercised: bool, reason: text) -> LaneVerdict:
+    LaneVerdict(
+        backend: p.backend, exercised: exercised, reason: reason, source: p.source,
+        backend_handle: p.backend_handle, device_identity: p.device_identity
+    )
+
+fn gate_lane_verdict(p: LaneProvenance) -> LaneVerdict:
+    if p.expected_pixel_count <= 0 or p.pixel_count != p.expected_pixel_count:
+        return _verdict(p, false, "pixel_count={p.pixel_count} expected={p.expected_pixel_count}")
+    if p.degraded:
+        return _verdict(p, false, "degraded_render")
+    if gate_is_cpu_backend(p.backend):
+        return _verdict(p, true, "cpu_oracle")
+    if gate_is_cpu_backend(p.resolved_backend) and p.resolved_backend != "":
+        return _verdict(p, false, "demoted_to={p.resolved_backend}")
+    if p.source != GATE_DEVICE_READBACK_SOURCE:
+        return _verdict(p, false, "source={p.source}")
+    if p.backend_handle <= 0:
+        return _verdict(p, false, "backend_handle=0")
+    if p.device_identity <= 0:
+        return _verdict(p, false, "device_identity=0")
+    _verdict(p, true, "device_readback")
+
+fn gate_lane_line(case_id: text, v: LaneVerdict) -> text:
+    if v.exercised:
+        return "lane {v.backend} case={case_id}: exercised ({v.reason}) source={v.source} handle={v.backend_handle} device={v.device_identity}"
+    "lane {v.backend} case={case_id}: not exercised ({v.reason}) source={v.source} handle={v.backend_handle} device={v.device_identity}"
+
+fn gate_lane_failure(case_id: text, v: LaneVerdict, requested: bool) -> text:
+    """"" when the lane is exercised or was not requested; else a FAIL line."""
+    if v.exercised or not requested:
+        return ""
+    "FAIL lane {v.backend} case={case_id} requested but not exercised: {v.reason}"
+
+fn gate_pixel_mismatches(a: [u32], b: [u32]) -> i64:
+    """Exact mismatch count; -1 when either frame is empty or lengths differ."""
+    if a.len() == 0 or b.len() == 0 or a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+fn gate_gpu_vs_cpu_failure(case_id: text, backend: text, cpu_px: [u32], gpu_px: [u32]) -> text:
+    if gate_is_cpu_backend(backend):
+        return ""
+    val mism = gate_pixel_mismatches(cpu_px, gpu_px)
+    if mism == 0:
+        return ""
+    if mism < 0:
+        return "FAIL parity {backend} case={case_id}: frame missing or length mismatch (cpu={cpu_px.len()} gpu={gpu_px.len()})"
+    "FAIL parity {backend} case={case_id}: {mism} pixel(s) differ from CPU oracle"
+
+fn gate_animation_failure(backend: text, time_ms: i64, diff_from_t0: i64) -> text:
+    if time_ms <= 0:
+        return ""
+    if diff_from_t0 > 0:
+        return ""
+    "FAIL animation {backend} t={time_ms}ms: frame identical to t=0 (diff_from_t0={diff_from_t0}); animation frozen"
+
+fn gate_event_failure(backend: text, before_px: [u32], after_px: [u32], cpu_after_px: [u32]) -> text:
+    val changed = gate_pixel_mismatches(before_px, after_px)
+    if changed < 0:
+        return "FAIL event {backend}: before/after frame missing (before={before_px.len()} after={after_px.len()})"
+    if changed == 0:
+        return "FAIL event {backend}: click did not change the frame (before == after)"
+    gate_gpu_vs_cpu_failure("ev01_after_click", backend, cpu_after_px, after_px)
+
+fn gate_push_failure(failures: [text], line: text) -> [text]:
+    var out = failures
+    if line != "":
+        out.push(line)
+    out
+
+fn gate_exit_code(failures: [text]) -> i64:
+    if failures.len() == 0: 0 else: 1
+
+fn gate_verdict_line(checked: i64, not_exercised: i64, failures: [text]) -> text:
+    if checked <= 0:
+        return "ERROR — nothing was checked"
+    if failures.len() == 0:
+        return "PASS — {checked} lane frame(s) checked, {not_exercised} not exercised, 0 failures"
+    "FAIL — {checked} lane frame(s) checked, {not_exercised} not exercised, {failures.len()} failure(s)"
+
+export LaneProvenance, LaneVerdict, GATE_DEVICE_READBACK_SOURCE, GATE_CPU_ORACLE_SOURCE
+export gate_is_cpu_backend, gate_cpu_provenance, gate_unproven_provenance, gate_lane_verdict
+export gate_lane_line, gate_lane_failure, gate_pixel_mismatches, gate_gpu_vs_cpu_failure
+export gate_animation_failure, gate_event_failure, gate_push_failure, gate_exit_code, gate_verdict_line

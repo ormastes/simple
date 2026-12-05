@@ -28,6 +28,58 @@ set -eu
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$REPO_ROOT"
 
+verify_capset_serial_log() {
+  LOG_FILE=$1
+  if [ ! -s "$LOG_FILE" ]; then
+    echo "ERROR — no serial log produced (aborted/empty run)"
+    return 2
+  fi
+  if grep -qE '^VIRTIO_GPU_CAPSETS n=[0-9]+ venus=[01]$' "$LOG_FILE"; then
+    LINE=$(grep -E '^VIRTIO_GPU_CAPSETS n=[0-9]+ venus=[01]$' "$LOG_FILE" | head -1)
+    N=$(echo "$LINE" | sed -E 's/.*n=([0-9]+).*/\1/')
+    if [ "$N" -ge 1 ]; then
+      echo "PASS — $LINE"
+      return 0
+    fi
+    echo "FAIL — capset count is 0: $LINE"
+    return 1
+  fi
+  echo "FAIL — no VIRTIO_GPU_CAPSETS line found in $LOG_FILE"
+  tail -20 "$LOG_FILE"
+  return 1
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  ST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/virtio-gpu-capset-selftest.XXXXXX")
+  trap 'rm -rf "$ST_TMP"' EXIT HUP INT TERM
+
+  sh -n "$REPO_ROOT/scripts/check/check-virtio-gpu-capset-qemu.shs" || exit 1
+  sh -n "$REPO_ROOT/scripts/os/build_virtio_gpu_capset_probe_image.shs" || exit 1
+  grep -Fq 'gpu_capset_probe_main' "$REPO_ROOT/examples/09_embedded/simple_os/arch/x86_64/virtio_gpu_capset_probe_entry.spl" \
+    || { echo "FAIL — probe entry missing gpu_capset_probe_main" >&2; exit 1; }
+  PLAN_OUT=$(sh "$REPO_ROOT/scripts/os/build_virtio_gpu_capset_probe_image.shs" --plan)
+  printf '%s\n' "$PLAN_OUT" | grep -Fq 'boot_chain=ovmf-pflash->grub-efi->multiboot1' \
+    || { echo "FAIL — build plan missing OVMF/GRUB-EFI chain" >&2; exit 1; }
+
+  printf '%s\n' '=== SimpleOS ===' 'VIRTIO_GPU_CAPSETS n=2 venus=1' > "$ST_TMP/good.log"
+  verify_capset_serial_log "$ST_TMP/good.log" >/dev/null || exit 1
+
+  printf '%s\n' 'VIRTIO_GPU_CAPSETS n=0 venus=0' > "$ST_TMP/zero.log"
+  if verify_capset_serial_log "$ST_TMP/zero.log" >/dev/null 2>&1; then
+    echo "FAIL — zero capsets wrongly accepted" >&2; exit 1
+  fi
+
+  : > "$ST_TMP/empty.log"
+  set +e
+  verify_capset_serial_log "$ST_TMP/empty.log" >/dev/null 2>&1
+  EMPTY_RC=$?
+  set -e
+  [ "$EMPTY_RC" -eq 2 ] || { echo "FAIL — empty log did not exit 2" >&2; exit 1; }
+
+  echo "PASS check-virtio-gpu-capset-qemu --self-test"
+  exit 0
+fi
+
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 GUEST_IMAGE="${SIMPLEOS_VIRTIO_GPU_GUEST_IMAGE:-build/os/simpleos_x86_64_virtio_gpu_capset_probe.img}"
 LOG="${SIMPLEOS_VIRTIO_GPU_QEMU_LOG:-build/test-artifacts/virtio-gpu-capset-qemu/serial.log}"
@@ -53,22 +105,8 @@ timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -m 512 \
   -display none -serial file:"$LOG" -monitor none -no-reboot \
   || true
 
-if [ ! -s "$LOG" ]; then
-  echo "ERROR — no serial log produced (aborted/empty run)"
-  exit 2
-fi
-
-if grep -qE '^VIRTIO_GPU_CAPSETS n=[0-9]+ venus=[01]$' "$LOG"; then
-  LINE=$(grep -E '^VIRTIO_GPU_CAPSETS n=[0-9]+ venus=[01]$' "$LOG" | head -1)
-  N=$(echo "$LINE" | sed -E 's/.*n=([0-9]+).*/\1/')
-  if [ "$N" -ge 1 ]; then
-    echo "PASS — $LINE"
-    exit 0
-  fi
-  echo "FAIL — capset count is 0: $LINE"
-  exit 1
-fi
-
-echo "FAIL — no VIRTIO_GPU_CAPSETS line found in $LOG"
-tail -20 "$LOG"
-exit 1
+set +e
+verify_capset_serial_log "$LOG"
+RC=$?
+set -e
+exit "$RC"

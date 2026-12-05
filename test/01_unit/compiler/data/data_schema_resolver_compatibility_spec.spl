@@ -1,7 +1,40 @@
+"""
+## Purpose and audience
+Compatibility contract for the versioned data schema wrappers. The V1 and V2
+resolvers now run on one shared normalized reducer, and this spec pins that the
+public wrappers keep their prior logical outputs and diagnostics: a known V1
+serialization digest, canonical attribute and alias results, declaration
+provenance order and schema-local ordinal assignment. Invalid declaration and
+owner diagnostics keep their input order before reduction, a type conflict keeps
+its exact established message and takes precedence over a requiredness conflict
+for the same duplicate declaration, and V2 keeps its explicit fieldless views,
+properties, contract version and frozen V1 projection. Readers are the compiler
+authors who own `src/compiler/00.common/data/` and anyone refactoring the
+reducer, the property extraction or the SDN reader.
+## Operator workflow
+Run `bin/simple test test/01_unit/compiler/data/data_schema_resolver_compatibility_spec.spl`.
+The original V1 and V2 resolver specs in the same directory must be run with it
+whenever an admitted runtime is available. Each scenario builds declarations
+with the `compat_*` helpers and resolves them through `data_schema_resolve_v1`
+or `data_schema_resolve_v2`.
+## Compatibility and limitations
+These are runtime assertions only; authored source alone does not establish a
+compatibility pass. Static equality of the digest body is useful source evidence
+but does not replace executing these scenarios and the original specs. The V3
+reducer has its own spec.
+## Verification guidance and troubleshooting
+A failing digest scenario means the V1 serialization changed: check whether the
+change is intended before touching the pinned SHA-256. A failing ordering or
+message scenario means a wrapper no longer reports diagnostics in input order, or
+the type-conflict wording or precedence moved.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data_schema_v2_contract_extension.md
+# Requirements: doc/02_requirements/feature/node_attributes.md
 # @req REQ-001, REQ-013
-# Versioned wrappers must retain their prior logical outputs and diagnostics
-# when using the shared normalized reducer. These are runtime assertions;
-# authored source alone does not establish compatibility PASS.
+# @manual_section: data-schema-compatibility
 use std.spec.*
 use compiler.common.data.data_schema_contracts.*
 use compiler.common.data.data_schema_contracts_v2.*
@@ -20,15 +53,18 @@ fn compat_resolve(decls: [DataAttrDeclV1]) -> Result<DataSchemaSurfaceV1, [DataS
 
 describe "Versioned data schema compatibility":
     it "retains the frozen V1 serialization digest for an independent known fixture":
+        # @req REQ-001
         step("Verify canonical identities")
+        step("Resolve one span attribute of type compiler.SourceSpan and compare its digest with the frozen V1 serialization")
         val surface = compat_resolve([compat_attr("span", "compiler.SourceSpan", compat_at())]).unwrap()
         # SHA-256 of the literal frozen V1 serialization, independent of reducer
         # implementation: tree=12:compiler.ast; span/SourceSpan/Required/Binary.
         expect(surface.schema_digest).to_equal("6c9d0a1a1cbce71f4df27655cde5de03fb7f925c1e2e57cfc7a739f86cd21406")
-        expect(surface.attrs[0].id.ordinal).to_equal(1)
+        expect(surface.attrs[0].id.ordinal).to_equal(1)  # oracle: span is the only attribute, so the first canonical ordinal is 1
         expect(surface.attrs[0].type_canonical).to_equal("compiler.SourceSpan")
 
     it "retains canonical order, alias conversion and declaration provenance order":
+        step("Declare z through an alias and again by its canonical type, plus a, and resolve them with the alias mapped to compiler.SourceSpan")
         val first = compat_attr("z", "Alias", compat_at(7))
         val second = compat_attr("a", "compiler.SourceSpan", compat_at(8))
         val third = compat_attr("z", "compiler.SourceSpan", compat_at(9))
@@ -36,30 +72,34 @@ describe "Versioned data schema compatibility":
             [first, second, third], [data_type_alias_v1("Alias", "compiler.SourceSpan")]).unwrap()
         expect(surface.attrs[0].name).to_equal("a")
         expect(surface.attrs[1].name).to_equal("z")
-        expect(surface.attrs[1].provenances[0].line).to_equal(7)
-        expect(surface.attrs[1].provenances[1].line).to_equal(9)
+        expect(surface.attrs[1].provenances[0].line).to_equal(7)  # oracle: the aliased z declaration was created at line 7
+        expect(surface.attrs[1].provenances[1].line).to_equal(9)  # oracle: the second z declaration was created at line 9
         expect(surface.attrs[1].type_canonical).to_equal("compiler.SourceSpan")
 
     it "retains validation diagnostic ordering before reduction":
+        step("Resolve one malformed declaration together with one from an unauthorized owner")
         var malformed = compat_attr("bad", "", compat_at(2))
         val unauthorized = compat_attr("foreign", "compiler.SourceSpan", compat_at(3, "foreign.owner"))
         val diagnostics = compat_resolve([malformed, unauthorized]).unwrap_err()
-        expect(diagnostics.len()).to_equal(2)
+        expect(diagnostics.len()).to_equal(2)  # oracle: both bad declarations are reported, none is dropped
         expect(diagnostics[0].kind == DataSchemaErrorKindV1.InvalidDeclaration).to_equal(true)
-        expect(diagnostics[0].first.line).to_equal(2)
+        expect(diagnostics[0].first.line).to_equal(2)  # oracle: the malformed declaration was created at line 2
         expect(diagnostics[1].kind == DataSchemaErrorKindV1.UnauthorizedInjection).to_equal(true)
-        expect(diagnostics[1].first.line).to_equal(3)
+        expect(diagnostics[1].first.line).to_equal(3)  # oracle: the unauthorized declaration was created at line 3
 
     it "retains exact conflict text and type-before-requiredness precedence":
+        step("Resolve two declarations of span that differ in both type and requiredness")
         val first = compat_attr("span", "compiler.SourceSpan", compat_at(1))
         var second = compat_attr("span", "compiler.RegionId", compat_at(4))
         second.requiredness = DataRequirednessV1.Optional
         val diagnostics = compat_resolve([first, second]).unwrap_err()
-        expect(diagnostics.len()).to_equal(1)
+        expect(diagnostics.len()).to_equal(1)  # oracle: only the type conflict is reported because it takes precedence over requiredness
         expect(diagnostics[0].kind == DataSchemaErrorKindV1.TypeConflict).to_equal(true)
         expect(diagnostics[0].message).to_equal("attribute type 'span': 'compiler.SourceSpan' at spl:compat.spl:1 conflicts with 'compiler.RegionId' at spl:compat.spl:4")
 
     it "retains V2 explicit views, properties and V1 projection digest":
+        # @req REQ-013
+        step("Resolve the same declaration through the V1 resolver and the V2 resolver with two explicit views")
         val base = compat_attr("span", "compiler.SourceSpan", compat_at())
         val property = DataPropertyContractV2(kind: DataPropertyKindV2.Stored,
             visibility: DataVisibilityV2.Public, visibility_owner: "", writable: false,
@@ -69,7 +109,7 @@ describe "Versioned data schema compatibility":
             DataViewDeclV2(tree: "compiler.ast", name: "compiler.ast.Binary", provenance: compat_at())]
         val v2 = data_schema_resolve_v2(data_schema_authority_v1("compiler.ast", ["compiler.ast"]),
             views, [DataAttrDeclV2(base: base, property: property)], []).unwrap()
-        expect(v2.contract_version).to_equal(2)
+        expect(v2.contract_version).to_equal(2)  # oracle: contract_version 2 is the V2 schema contract
         expect(v2.views[0].name).to_equal("compiler.ast.Binary")
         expect(v2.views[1].name).to_equal("compiler.ast.Empty")
         expect(v2.base.schema_digest).to_equal(compat_resolve([base]).unwrap().schema_digest)

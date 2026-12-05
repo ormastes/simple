@@ -1,0 +1,189 @@
+"""Serialized Arrow source ownership for the canonical copy route."""
+
+use std.common.binary_io.{f64_from_bits}
+use std.common.processing.arrow_primitive_slice.{ProcessingArrowPrimitiveSlice, ProcessingArrowValidity}
+use std.common.processing.arrow_record_batch.{
+    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch, processing_arrow_record_schema_indices, processing_arrow_read_u32_field, processing_arrow_read_f64_field_with
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+
+pub struct ProcessingArrowSchemaSnapshot:
+    root: ProcessingArrowFieldSchema
+    fields: [ProcessingArrowFieldSchema]
+
+# @allow(primitive_api) The row count uses the same signed extent as ArrowArray.length.
+pub struct ProcessingArrowBatchSnapshot:
+    columns: [ProcessingArrowPrimitiveSlice]
+    length: i64
+    validity: ProcessingArrowValidity
+
+# @allow(primitive_api) The callbacks carry opaque foreign handles at the native producer boundary.
+pub struct ProcessingArrowSnapshotPort:
+    # Successful acquisition grants one positive resource handle. Errors own
+    # no resource. An absent batch is end of stream.
+    acquire_schema: fn(i64) -> Result<i64, text>
+    acquire_batch: fn(i64) -> Result<i64?, text>
+    # Copy callbacks return independently owned Simple data. A failed copy
+    # still leaves the acquired foreign handle to be released by the cursor.
+    copy_schema: fn(i64) -> Result<ProcessingArrowSchemaSnapshot, text>
+    copy_batch: fn(i64, ProcessingArrowSchemaSnapshot) -> Result<ProcessingArrowBatchSnapshot, text>
+    release_schema: fn(i64)
+    release_batch: fn(i64)
+    release_stream: fn(i64)
+
+# @allow(primitive_api) Packet acquisition and release carry the same opaque foreign stream handle.
+pub struct ProcessingArrowPacketPort:
+    # Copy and release any foreign batch before publishing its owned packet.
+    next_packet: fn(i64) -> Result<[u8]?, text>
+    release_stream: fn(i64)
+
+enum _ProcessingArrowStreamPort:
+    Snapshots(ProcessingArrowSnapshotPort)
+    Packets(ProcessingArrowPacketPort)
+
+fn _same_field(left: ProcessingArrowFieldSchema, right: ProcessingArrowFieldSchema) -> bool:
+    left.name == right.name and left.format == right.format and left.flags == right.flags and
+        left.child_count == right.child_count and left.has_dictionary == right.has_dictionary and
+        left.has_extension == right.has_extension
+
+fn _copy_admitted_schema(port: ProcessingArrowSnapshotPort, handle: i64) -> Result<ProcessingArrowSchemaSnapshot, text>:
+    val acquire = port.acquire_schema
+    val schema_handle = acquire(handle)?
+    if schema_handle <= 0: return Err("arrow-stream-invalid-schema-handle")
+    val copy = port.copy_schema
+    val copied = copy(schema_handle)
+    val release = port.release_schema
+    release(schema_handle)
+    val snapshot = copied?
+    processing_arrow_record_schema_indices(snapshot.root, snapshot.fields)?
+    Ok(snapshot)
+
+# @allow(primitive_api) The control ABI uses an opaque stream handle and boolean close acknowledgement.
+pub class ProcessingArrowOwnedStream:
+    port: _ProcessingArrowStreamPort
+    var schema: ProcessingArrowSchemaSnapshot?
+    var handle: i64
+    var reading: bool
+    decode_f64: fn(u64) -> f64
+
+    static fn open(port: ProcessingArrowSnapshotPort, handle: i64) -> Result<ProcessingArrowOwnedStream, text>:
+        # Ownership of a valid stream transfers even if its schema is refused.
+        if handle <= 0: return Err("arrow-stream-invalid-handle")
+        match _copy_admitted_schema(port, handle):
+            case Ok(schema): Ok(ProcessingArrowOwnedStream(port: _ProcessingArrowStreamPort.Snapshots(port),
+                schema: Some(schema), handle: handle, reading: false, decode_f64: f64_from_bits))
+            case Err(reason):
+                val release_stream = port.release_stream
+                release_stream(handle)
+                Err(reason)
+
+    static fn open_packet(port: ProcessingArrowPacketPort, handle: i64) -> Result<ProcessingArrowOwnedStream, text>:
+        ProcessingArrowOwnedStream.open_packet_with_f64_decoder(port, handle, f64_from_bits)
+
+    # @allow(primitive_api) reason: Opaque stream handle and IEEE-754 f64 bit-decoder injection for pure vs native consumers.
+    static fn open_packet_with_f64_decoder(port: ProcessingArrowPacketPort, handle: i64,
+            decode_f64: fn(u64) -> f64) -> Result<ProcessingArrowOwnedStream, text>:
+        if handle <= 0: return Err("arrow-stream-invalid-handle")
+        Ok(ProcessingArrowOwnedStream(port: _ProcessingArrowStreamPort.Packets(port),
+            schema: None, handle: handle, reading: false, decode_f64: decode_f64))
+
+    me next() -> Result<ProcessingArrowRecordBatch?, text>:
+        if self.reading: return Err("arrow-stream-busy")
+        if self.handle == 0: return Ok(None)
+        self.reading = true
+        val result = self._read_owned()
+        self.reading = false
+        match result:
+            case Ok(Some(batch)): Ok(Some(batch))
+            case Ok(None):
+                self.close()
+                Ok(None)
+            case Err(reason):
+                self.close()
+                Err(reason)
+
+    me next_u32_column(name: text) -> Result<ProcessingDbJoinU32Column?, text>:
+        """Copy one batch's named optional U32 column. EOF and projection failure close the cursor."""
+        val batch = match self.next()?:
+            case Some(value): value
+            case None: return Ok(None)
+        match processing_arrow_read_u32_field(batch, name):
+            case Ok(column): Ok(Some(column))
+            case Err(reason):
+                self.close()
+                Err(reason)
+
+    me next_f64_column(name: text) -> Result<[f64?]?, text>:
+        """Read an owned optional binary64 column in source order."""
+        val batch = match self.next()?:
+            case Some(value): value
+            case None: return Ok(None)
+        val decode = self.decode_f64
+        match processing_arrow_read_f64_field_with(batch, name, decode):
+            case Ok(column): Ok(Some(column))
+            case Err(reason):
+                self.close()
+                Err(reason)
+
+    me _read_owned() -> Result<ProcessingArrowRecordBatch?, text>:
+        match self.port:
+            case _ProcessingArrowStreamPort.Snapshots(port):
+                self._read_snapshot(port, self.schema.unwrap())
+            case _ProcessingArrowStreamPort.Packets(port):
+                self._read_packet(port)
+
+    fn _read_snapshot(port: ProcessingArrowSnapshotPort,
+            schema: ProcessingArrowSchemaSnapshot) -> Result<ProcessingArrowRecordBatch?, text>:
+        val acquire = port.acquire_batch
+        match acquire(self.handle)?:
+            case None: Ok(None)
+            case Some(handle):
+                if handle <= 0: return Err("arrow-stream-invalid-batch-handle")
+                val copy = port.copy_batch
+                val copied = copy(handle, schema)
+                val release = port.release_batch
+                release(handle)
+                val batch = copied?
+                if batch.length < 0 or batch.columns.len() != schema.fields.len():
+                    return Err("arrow-record-invalid-shape")
+                for column in batch.columns:
+                    if column.length != batch.length: return Err("arrow-stream-column-length")
+                # A returned batch owns its schema slots independently of
+                # the cursor retained for the next foreign call.
+                var fields: [ProcessingArrowFieldSchema] = []
+                for field in schema.fields:
+                    fields.push(field)
+                Ok(Some(ProcessingArrowRecordBatch(schema: schema.root, fields: fields,
+                    columns: batch.columns, length: batch.length, validity: batch.validity)))
+
+    me _read_packet(port: ProcessingArrowPacketPort) -> Result<ProcessingArrowRecordBatch?, text>:
+        val read = port.next_packet
+        val packet = match read(self.handle)?:
+            case None: return Ok(None)
+            case Some(value): value
+        val batch = processing_arrow_decode_snapshot(packet)?
+        if val expected = self.schema:
+            if not _same_field(expected.root, batch.schema) or expected.fields.len() != batch.fields.len():
+                return Err("arrow-stream-schema-changed")
+            for index in 0..batch.fields.len():
+                if not _same_field(expected.fields[index], batch.fields[index]):
+                    return Err("arrow-stream-schema-changed")
+        else:
+            var fields: [ProcessingArrowFieldSchema] = []
+            for field in batch.fields:
+                fields.push(field)
+            self.schema = Some(ProcessingArrowSchemaSnapshot(root: batch.schema, fields: fields))
+        Ok(Some(batch))
+
+    me close() -> bool:
+        # Do not release the stream during one of its synchronous callbacks.
+        if self.reading: return false
+        if self.handle == 0: return true
+        val handle = self.handle
+        self.handle = 0
+        val release = match self.port:
+            case _ProcessingArrowStreamPort.Snapshots(port): port.release_stream
+            case _ProcessingArrowStreamPort.Packets(port): port.release_stream
+        release(handle)
+        true

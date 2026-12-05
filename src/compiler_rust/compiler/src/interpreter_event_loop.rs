@@ -38,6 +38,12 @@ mod platform {
         static EPOLL_LOOPS: RefCell<HashMap<i64, EpollState>> = RefCell::new(HashMap::new());
     }
 
+    /// Interpreter sockets are handles (1000+), not descriptors: resolve a
+    /// handle to its raw fd; anything else is taken as a raw fd already.
+    fn raw_fd(fd: i64) -> i32 {
+        crate::interpreter::interpreter_native_net::socket_handle_raw_fd(fd).unwrap_or(fd as i32)
+    }
+
     pub fn create() -> i64 {
         let epfd = unsafe { libc::epoll_create1(0) };
         if epfd < 0 {
@@ -74,13 +80,15 @@ mod platform {
                 events |= libc::EPOLLET as u32;
             }
 
-            // Store fd in data.u64 so poll() knows which descriptor fired
+            // Store the caller's fd/handle in data.u64 so poll() reports what
+            // the caller registered; the kernel gets the raw descriptor.
             let mut ev = libc::epoll_event { events, u64: fd as u64 };
+            let raw = raw_fd(fd);
 
-            let ret = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_ADD, fd as i32, &mut ev) };
+            let ret = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_ADD, raw, &mut ev) };
             if ret < 0 {
                 // Try MOD in case it was already registered
-                let ret2 = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_MOD, fd as i32, &mut ev) };
+                let ret2 = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_MOD, raw, &mut ev) };
                 if ret2 != 0 {
                     return false;
                 }
@@ -98,7 +106,7 @@ mod platform {
                 return false;
             };
             state.tokens.remove(&(fd as i32));
-            let ret = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_DEL, fd as i32, std::ptr::null_mut()) };
+            let ret = unsafe { libc::epoll_ctl(state.epfd, libc::EPOLL_CTL_DEL, raw_fd(fd), std::ptr::null_mut()) };
             ret == 0
         })
     }
@@ -122,8 +130,10 @@ mod platform {
             for i in 0..n as usize {
                 let ev = &events[i];
                 let stored_fd = ev.u64 as i64;
-                // Look up full i64 token from side-table
-                let stored_token = state.tokens.get(&(stored_fd as i32)).copied().unwrap_or(0);
+                // Look up full i64 token from side-table; an fd with no
+                // registered token reports the fd itself (same rule as the
+                // C and Rust runtimes).
+                let stored_token = state.tokens.get(&(stored_fd as i32)).copied().unwrap_or(stored_fd);
 
                 // Map epoll event flags back to interest encoding
                 let readable = (ev.events & libc::EPOLLIN as u32) != 0;
@@ -180,6 +190,15 @@ mod platform {
     thread_local! {
         /// Maps handle id -> raw kqueue fd
         static KQUEUE_FDS: RefCell<HashMap<i64, i32>> = RefCell::new(HashMap::new());
+        /// (loop handle, raw fd) -> what the caller registered (socket handle
+        /// or raw fd), so poll reports the caller's value, not ev.ident.
+        static KQUEUE_CALLERS: RefCell<HashMap<(i64, i32), i64>> = RefCell::new(HashMap::new());
+    }
+
+    /// Interpreter sockets are handles (1000+), not descriptors: resolve a
+    /// handle to its raw fd; anything else is taken as a raw fd already.
+    fn raw_fd(fd: i64) -> i32 {
+        crate::interpreter::interpreter_native_net::socket_handle_raw_fd(fd).unwrap_or(fd as i32)
     }
 
     #[cfg(target_os = "freebsd")]
@@ -245,11 +264,12 @@ mod platform {
             };
 
             let mut changes: Vec<libc::kevent> = Vec::with_capacity(2);
+            let raw = raw_fd(fd);
 
             // interest: 0=Read, 1=Write, 2=ReadWrite
             if interest == 0 || interest == 2 {
                 changes.push(make_kevent(
-                    fd as libc::uintptr_t,
+                    raw as libc::uintptr_t,
                     libc::EVFILT_READ,
                     flags,
                     0,
@@ -259,7 +279,7 @@ mod platform {
             }
             if interest == 1 || interest == 2 {
                 changes.push(make_kevent(
-                    fd as libc::uintptr_t,
+                    raw as libc::uintptr_t,
                     libc::EVFILT_WRITE,
                     flags,
                     0,
@@ -282,6 +302,9 @@ mod platform {
                     std::ptr::null(),
                 )
             };
+            if ret >= 0 {
+                KQUEUE_CALLERS.with(|c| c.borrow_mut().insert((loop_fd, raw), fd));
+            }
             ret >= 0
         })
     }
@@ -293,30 +316,23 @@ mod platform {
                 return false;
             };
 
-            // Remove both filters; ignore ENOENT if one wasn't registered
-            let changes = [
-                make_kevent(
-                    fd as libc::uintptr_t,
-                    libc::EVFILT_READ,
+            let raw = raw_fd(fd);
+            KQUEUE_CALLERS.with(|c| c.borrow_mut().remove(&(loop_fd, raw)));
+            // Remove both filters, one per kevent call: with no event list
+            // kevent stops at the first failing change, so a missing READ
+            // filter (write-only registration) would otherwise leave WRITE.
+            // ENOENT for a filter that was never added is expected.
+            for filter in [libc::EVFILT_READ, libc::EVFILT_WRITE] {
+                let change = make_kevent(
+                    raw as libc::uintptr_t,
+                    filter,
                     libc::EV_DELETE as u16,
                     0,
                     0,
                     std::ptr::null_mut(),
-                ),
-                make_kevent(
-                    fd as libc::uintptr_t,
-                    libc::EVFILT_WRITE,
-                    libc::EV_DELETE as u16,
-                    0,
-                    0,
-                    std::ptr::null_mut(),
-                ),
-            ];
-
-            // Best-effort: at least one delete should succeed
-            let ret = unsafe { libc::kevent(kqfd, changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null()) };
-            // ret < 0 with ENOENT is acceptable (filter wasn't registered)
-            let _ = ret;
+                );
+                let _ = unsafe { libc::kevent(kqfd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            }
             true
         })
     }
@@ -354,7 +370,10 @@ mod platform {
 
             for i in 0..n as usize {
                 let ev = &events[i];
-                let ev_fd = ev.ident as i64;
+                let raw = ev.ident as i32;
+                let ev_fd = KQUEUE_CALLERS
+                    .with(|c| c.borrow().get(&(loop_fd, raw)).copied())
+                    .unwrap_or(raw as i64);
                 let ev_token = ev.udata as i64;
                 let ready: i64 = if ev.filter == libc::EVFILT_READ {
                     0 // Read
@@ -392,6 +411,7 @@ mod platform {
             let mut fds = fds.borrow_mut();
             if let Some(kqfd) = fds.remove(&loop_fd) {
                 unsafe { libc::close(kqfd) };
+                KQUEUE_CALLERS.with(|c| c.borrow_mut().retain(|(lp, _), _| *lp != loop_fd));
                 true
             } else {
                 false
@@ -406,6 +426,7 @@ mod platform {
                 unsafe { libc::close(kqfd) };
             }
         });
+        KQUEUE_CALLERS.with(|c| c.borrow_mut().clear());
     }
 
     pub fn backend_name() -> &'static str {
@@ -628,30 +649,42 @@ pub fn rt_event_loop_poll_interp(args: &[Value]) -> Result<Value, CompileError> 
     let max_events = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(64);
     let timeout_ms = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(-1);
     let fds = platform::poll(loop_fd, max_events, timeout_ms);
-    // Contract: `extern fn rt_event_loop_poll(...) -> [i64]` — a flat
-    // (fd, ready, token) triple array, same as the native runtime and the
-    // rt_kqueue_poll/rt_iocp_poll interp shims below. This shim used to
-    // return Int(count) (an obsolete count+get_fd protocol), which surfaced
-    // in .spl as `raw` being i64 0 so EventLoop.poll's `raw.len()` died with
-    // "method `len` not found on type `i64`" (see
-    // doc/08_tracking/bug/interp_empty_event_array_result_match_erasure_2026-07-21.md).
-    // LAST_POLL_RESULTS is still populated so rt_event_loop_poll_get_fd
-    // keeps working for any remaining old-protocol caller.
-    LAST_POLL_RESULTS.with(|r| *r.borrow_mut() = fds.clone());
-    Ok(Value::array(fds))
+    // Contract: `extern fn rt_event_loop_poll(...) -> i64` — the ready-event
+    // COUNT, identical to the native runtime (runtime_native.c, net.rs) and the
+    // codegen spec. Each event's fd is read back with rt_event_loop_poll_get_fd(i);
+    // `platform_event.event_loop_poll_ready` is the canonical typed accessor that
+    // rebuilds the [i64] triple array from that protocol.
+    // LAST_POLL_RESULTS keeps the flat (fd, ready, token) triples; get_fd,
+    // get_ready and get_token read one column each.
+    let count = (fds.len() / 3) as i64;
+    LAST_POLL_RESULTS.with(|r| *r.borrow_mut() = fds);
+    Ok(Value::Int(count))
 }
 
-pub fn rt_event_loop_poll_get_fd_interp(args: &[Value]) -> Result<Value, CompileError> {
+fn poll_result_column(args: &[Value], column: usize) -> Value {
     let index = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(-1);
-    let fd = LAST_POLL_RESULTS.with(|r| {
+    let value = LAST_POLL_RESULTS.with(|r| {
         let results = r.borrow();
-        if index >= 0 && (index as usize) < results.len() {
-            results[index as usize].as_int().unwrap_or(-1)
+        let slot = (index as usize).saturating_mul(3).saturating_add(column);
+        if index >= 0 && slot < results.len() {
+            results[slot].as_int().unwrap_or(-1)
         } else {
             -1
         }
     });
-    Ok(Value::Int(fd))
+    Value::Int(value)
+}
+
+pub fn rt_event_loop_poll_get_fd_interp(args: &[Value]) -> Result<Value, CompileError> {
+    Ok(poll_result_column(args, 0))
+}
+
+pub fn rt_event_loop_poll_get_ready_interp(args: &[Value]) -> Result<Value, CompileError> {
+    Ok(poll_result_column(args, 1))
+}
+
+pub fn rt_event_loop_poll_get_token_interp(args: &[Value]) -> Result<Value, CompileError> {
+    Ok(poll_result_column(args, 2))
 }
 
 pub fn rt_event_loop_close_interp(args: &[Value]) -> Result<Value, CompileError> {
@@ -891,5 +924,30 @@ pub fn rt_event_ports_close_interp(args: &[Value]) -> Result<Value, CompileError
     {
         let _ = args;
         Ok(Value::Bool(false))
+    }
+}
+
+// epoll and kqueue backends must resolve interpreter socket handles
+// (1000+) to raw fds before epoll_ctl / kevent, and report the caller's handle back.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+mod handle_mapping_tests {
+    use super::*;
+    use crate::interpreter::rt_io_udp_bind_interp;
+
+    #[test]
+    fn writable_udp_handle_reports_handle_write_and_token() {
+        let handle = rt_io_udp_bind_interp(&[Value::text("127.0.0.1:0".to_string())])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert!(handle >= 1000, "interpreter sockets are handles, not fds");
+        let lp = platform::create();
+        assert!(lp >= 0);
+        assert!(platform::register(lp, handle, 1, 4242, false));
+        let got: Vec<i64> = platform::poll(lp, 8, 1000).iter().map(|v| v.as_int().unwrap()).collect();
+        assert_eq!(got, vec![handle, 1, 4242]);
+        assert!(platform::deregister(lp, handle));
+        assert!(platform::poll(lp, 8, 0).is_empty());
+        assert!(platform::close(lp));
     }
 }

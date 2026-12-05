@@ -1,0 +1,81 @@
+use std.spec.*
+use std.io_runtime.{file_read, file_delete}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.platform.{temp_dir}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1, tldr_summary_produce_v1,
+    tldr_summary_parse_v1, tldr_summary_publish_v1, tldr_summary_path_v1, tldr_summary_ensure_v1}
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1}
+
+describe "TLDR sections respect multiline string ownership":
+    it "does not require the real I/O module's documentation-only classes":
+        val source = file_read("src/lib/common/io/traits.spl")
+        expect(source.contains("class FileStream")).to_equal(true)
+        expect(source.contains("class StringReader")).to_equal(true)
+        val rows = tldr_summary_entries_v1("std.io.traits", source)
+        expect(unit_tldr_required_nominals_v1(rows).len()).to_equal(0)
+        expect(rows.join("\n").contains("trait|trait Read")).to_equal(true)
+        expect(rows.join("\n").contains("layout|")).to_equal(false)
+
+    it "retains active declarations even when documentation uses the same name":
+        val source = "\"\"\"\nclass FileStream:\n    fake: text\n\"\"\"\nclass FileStream:\n    actual: i64\nstruct Active<T>:\n    value: T\n"
+        val rows = tldr_summary_entries_v1("pkg.active", source)
+        val required = unit_tldr_required_nominals_v1(rows)
+        expect(required.len()).to_equal(2)
+        expect(required.contains("class FileStream")).to_equal(true)
+        expect(required.contains("struct Active")).to_equal(true)
+        expect(rows.contains("layout|class FileStream:\n    actual: i64")).to_equal(true)
+        expect(rows.join("\n").contains("fake: text")).to_equal(false)
+
+    it "keeps a real block through unindented literal contents without swallowing its successor":
+        val source = "class Real:\n    val doc = \"\"\"\nclass Phantom:\n    fake: text\n\"\"\"\n    after: i64\nclass Next:\n    next: i64\n"
+        val sections = module_tldr_sections_of_source_v1(source)
+        expect(sections.len()).to_equal(2)
+        expect(sections[0].starts_with("layout|class Real:")).to_equal(true)
+        expect(sections[0].ends_with("    after: i64")).to_equal(true)
+        expect(sections[0].contains("class Next:")).to_equal(false)
+        expect(sections[1]).to_equal("layout|class Next:\n    next: i64")
+        val required = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("pkg.blocks", source))
+        expect(required.contains("class Phantom")).to_equal(false)
+        expect(required.contains("class Real")).to_equal(true)
+        expect(required.contains("class Next")).to_equal(true)
+
+    it "ignores triple delimiters in comments and ordinary quoted strings":
+        val source = "# \"\"\"\nval marker = '\"\"\"'\nval quote = \"\\\"\\\"\\\"\"\nclass Live:\n    field: i64\n"
+        val required = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("pkg.quotes", source))
+        expect(required).to_equal(["class Live"])
+
+    it "does not promote method-shaped literal text to an impl member":
+        val source = "impl Real:\n    \"\"\"\n    fn phantom() -> i64:\n        9\n    \"\"\"\n    fn actual() -> i64:\n        1\n"
+        val sections = module_tldr_sections_of_source_v1(source)
+        expect(sections.len()).to_equal(1)
+        expect(sections[0]).to_equal("impl|impl Real:\n    fn actual() -> i64:")
+
+    it "keeps an unterminated documentation block fail closed":
+        val rows = tldr_summary_entries_v1("pkg.unclosed", "\"\"\"\nclass Phantom:\n    field: i64\n")
+        expect(unit_tldr_required_nominals_v1(rows).len()).to_equal(0)
+        expect(rows.contains("fallback|unclosed-docstring")).to_equal(true)
+
+    it "regenerates a same-source prior-version cache through the real publisher":
+        val created = secure_temp_dir(temp_dir(), "tldr-lexical-spec-")
+        val root = match created:
+            case Ok(path): path
+            case Err(error): fail("private cache setup failed: " + error)
+        val source = "\"\"\"\nclass Phantom:\n    fake: text\n\"\"\"\nclass Live:\n    actual: i64\n"
+        val current = tldr_summary_produce_v1("owner", source)
+        val old = current.replace("tldr-summary-v1.4\n", "tldr-summary-v1.3\n")
+        val path = tldr_summary_path_v1(root, "owner")
+        val published = tldr_summary_publish_v1(path, old)
+        val old_rejected = tldr_summary_parse_v1(file_read(path)).is_none()
+        val regenerated = tldr_summary_ensure_v1(root, "owner", source)
+        val disk = file_read(path)
+        val removed_file = file_delete(path)
+        val removed_root = dir_remove(root, false)
+        expect(published).to_equal(true)
+        expect(old_rejected).to_equal(true)
+        expect(regenerated.is_some()).to_equal(true)
+        expect(disk.starts_with("tldr-summary-v1.4\n")).to_equal(true)
+        expect(unit_tldr_required_nominals_v1(regenerated.unwrap())).to_equal(["class Live"])
+        expect(removed_file).to_equal(true)
+        expect(removed_root).to_equal(true)

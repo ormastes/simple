@@ -1,0 +1,189 @@
+# Exact graph selections, independent of rotating trust and policy generations.
+# Replay must rebind every node/edge to CURRENT authenticated metadata and policy.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_stage.{_package_stage_bytes_equal}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge, _graph_same_identity}
+use app.pkg.registry_dependency.{encode_registry_dependency, decode_registry_dependency, registry_dependency_applies_to_host}
+use app.pkg.registry_version.{parse_registry_version, registry_version_satisfies}
+use app.pkg.register.{validate_registration_registry_id, validate_registration_package, registration_component}
+use app.pkg.release_sidecar.{_decode_release_artifact, _release_text, _release_mapping}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+
+val REGISTRY_GRAPH_LOCK_MAX_BYTES = 1048576
+
+pub struct PackageRegistryGraphLock:
+    inputs: text
+    graph: PackageRegistryGraph
+
+fn _lock_identity(identity: PackageDescriptorIdentity) -> SdnValue:
+    SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+
+fn _lock_read_identity(value: SdnValue) -> Result<PackageDescriptorIdentity, text>:
+    val registry = _release_text(value, "registry")?
+    val name = _release_text(value, "name")?
+    val version = _release_text(value, "version")?
+    val kind = _release_text(value, "kind")?
+    validate_registration_registry_id(registry)?
+    validate_registration_package(name)?
+    parse_registry_version(version)?
+    if not registration_component(kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64):
+        return Err("Invalid graph lock package kind")
+    Ok(PackageDescriptorIdentity(registry: registry, name: name, version: version, kind: kind))
+
+fn _lock_selection(selection: PackageArchiveSelection) -> SdnValue:
+    val v = selection.artifact.variant
+    var artifact: Dict<text, SdnValue> = {"role": SdnValue.String(v.role)}
+    if val phase = v.phase:
+        artifact["phase_schema"] = SdnValue.String(phase.schema)
+        artifact["phase"] = SdnValue.Int(phase.number)
+    var platform: Dict<text, SdnValue> = {"host": SdnValue.String(v.host), "profile": SdnValue.String(v.profile)}
+    if val value = v.cpu_baseline: platform["cpu_baseline"] = SdnValue.String(value)
+    if val value = v.libc: platform["libc"] = SdnValue.String(value)
+    if val value = v.minimum_libc: platform["minimum_libc"] = SdnValue.String(value)
+    var compatibility: Dict<text, SdnValue> = {"package_epoch": SdnValue.Int(v.package_epoch)}
+    if val value = v.compiler_abi: compatibility["compiler_abi"] = SdnValue.Int(value)
+    if val value = v.runtime_abi: compatibility["runtime_abi"] = SdnValue.Int(value)
+    if val value = v.plugin_abi: compatibility["plugin_abi"] = SdnValue.Int(value)
+    SdnValue.Dict({"package": _lock_identity(selection.identity), "sidecar_sha256": SdnValue.String(selection.sidecar_sha256),
+        "selected": SdnValue.Dict({"sha256": SdnValue.String(selection.artifact.sha256), "length": SdnValue.Int(selection.artifact.length),
+            "artifact": SdnValue.Dict(artifact), "platform": SdnValue.Dict(platform), "compatibility": SdnValue.Dict(compatibility)})})
+
+fn _lock_read_selection(value: SdnValue) -> Result<PackageArchiveSelection, text>:
+    val identity = _lock_read_identity(_release_mapping(value, "package")?)?
+    val sidecar = _release_text(value, "sidecar_sha256")?
+    if not sha256_lower_hex_valid(sidecar):
+        return Err("Graph lock sidecar digest is invalid")
+    val artifact = _decode_release_artifact(_release_mapping(value, "selected")?, identity.kind)?
+    Ok(PackageArchiveSelection(identity: identity, sidecar_sha256: sidecar, artifact: artifact))
+
+fn _lock_array(value: SdnValue, field: text, maximum: i64) -> Result<[SdnValue], text>:
+    match value.get(field):
+        case Some(SdnValue.Array(entries)):
+            if entries.len() <= maximum:
+                return Ok(entries)
+        case _: ()
+    Err("Graph lock requires bounded '{field}' array")
+
+fn _graph_lock_source(graph: PackageRegistryGraph, inputs: text) -> Result<[u8], text>:
+    if not sha256_lower_hex_valid(inputs) or graph.nodes.len() == 0 or graph.nodes.len() > 128 or graph.edges.len() > 4096:
+        return Err("Graph lock exceeds its input or graph bounds")
+    var nodes: Dict<text, SdnValue> = {}
+    val root_variant = graph.root.artifact.variant
+    for selection in graph.nodes:
+        if nodes.contains_key(selection.identity.name):
+            return Err("Graph lock contains duplicate package names")
+        val variant = selection.artifact.variant
+        if variant.host != root_variant.host or variant.profile != root_variant.profile or
+                variant.package_epoch != root_variant.package_epoch:
+            return Err("Graph lock node differs from the root host, profile or package epoch")
+        nodes[selection.identity.name] = _lock_selection(selection)
+    var ordered: [SdnValue] = []
+    for name in sdn_canonical_key_order(nodes.keys()): ordered.push(nodes[name])
+    var edges: Dict<text, SdnValue> = {}
+    for edge in graph.edges:
+        if not registry_dependency_applies_to_host(edge.dependency, root_variant.host):
+            return Err("Graph lock contains an inactive dependency for the root host")
+        if edge.dependency.kind == "compiler":
+            return Err("Graph lock compiler dependency requires an explicit phase contract")
+        val record = SdnValue.Dict({"source": _lock_identity(edge.source), "dependency": encode_registry_dependency(edge.dependency)?})
+        val key = sdn_encode_canonical(record)
+        if edges.contains_key(key):
+            return Err("Graph lock contains duplicate edges")
+        edges[key] = record
+    var ordered_edges: [SdnValue] = []
+    for key in sdn_canonical_key_order(edges.keys()): ordered_edges.push(edges[key])
+    val source = SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-lock/1"), "inputs": SdnValue.String(inputs),
+        "root": _lock_selection(graph.root), "nodes": SdnValue.Array(ordered), "edges": SdnValue.Array(ordered_edges)})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(source))
+    if bytes.len() > REGISTRY_GRAPH_LOCK_MAX_BYTES:
+        return Err("Graph lock exceeds its byte limit")
+    Ok(bytes)
+
+pub fn encode_registry_graph_lock(graph: PackageRegistryGraph, inputs: text) -> Result<[u8], text>:
+    val bytes = _graph_lock_source(graph, inputs)?
+    decode_registry_graph_lock(bytes, inputs)?
+    Ok(bytes)
+
+pub fn decode_registry_graph_lock(bytes: [u8], expected_inputs: text) -> Result<PackageRegistryGraphLock, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: REGISTRY_GRAPH_LOCK_MAX_BYTES, max_depth: 12, max_nodes: 65536,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val value = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid graph lock ({issue.code})")
+    if _release_text(value, "schema")? != "simple-registry-graph-lock/1":
+        return Err("Unsupported graph lock schema")
+    val inputs = match value.get("inputs"):
+        case Some(SdnValue.String(source)): source
+        case _: return Err("Graph lock requires exact input binding")
+    if inputs != expected_inputs or not sha256_lower_hex_valid(inputs):
+        return Err("Graph lock inputs differ from requested install")
+    val root = _lock_read_selection(_release_mapping(value, "root")?)?
+    val entries = _lock_array(value, "nodes", 128)?
+    if entries.len() == 0:
+        return Err("Graph lock has no nodes")
+    var nodes: [PackageArchiveSelection] = []
+    var indexed: Dict<text, PackageArchiveSelection> = {}
+    var root_found = false
+    for entry in entries:
+        val node = _lock_read_selection(entry)?
+        if node.identity.registry != root.identity.registry or indexed.contains_key(node.identity.name):
+            return Err("Graph lock contains foreign authority or duplicate package")
+        indexed[node.identity.name] = node
+        nodes.push(node)
+        if sdn_encode_canonical(_lock_selection(node)) == sdn_encode_canonical(_lock_selection(root)):
+            root_found = true
+    if not root_found:
+        return Err("Graph lock root is not an exact selected node")
+    var edges: [PackageRegistryGraphEdge] = []
+    for entry in _lock_array(value, "edges", 4096)?:
+        val source = _lock_read_identity(_release_mapping(entry, "source")?)?
+        val dependency = decode_registry_dependency(_release_mapping(entry, "dependency")?)?
+        if not indexed.contains_key(source.name) or not indexed.contains_key(dependency.name):
+            return Err("Graph lock edge references an absent node")
+        val selected = indexed[dependency.name]
+        if not _graph_same_identity(indexed[source.name].identity, source) or dependency.registry != root.identity.registry or
+                dependency.kind != selected.identity.kind or dependency.role != selected.artifact.variant.role or
+                not registry_version_satisfies(parse_registry_version(selected.identity.version)?, dependency.parsed_constraint):
+            return Err("Graph lock edge differs from its exact selected nodes")
+        edges.push(PackageRegistryGraphEdge(source: source, dependency: dependency))
+    var reached: Dict<text, text> = {root.identity.name: ""}
+    var rounds = 0
+    while rounds < nodes.len():
+        for edge in edges:
+            if reached.contains_key(edge.source.name):
+                reached[edge.dependency.name] = ""
+        rounds = rounds + 1
+    if reached.len() != nodes.len():
+        return Err("Graph lock contains nodes unreachable from its root")
+    val graph = PackageRegistryGraph(root: root, nodes: nodes, edges: edges)
+    val canonical = _graph_lock_source(graph, inputs)?
+    if not _package_stage_bytes_equal(bytes, canonical):
+        return Err("Graph lock must use canonical schema fields and ordering")
+    Ok(PackageRegistryGraphLock(inputs: inputs, graph: graph))
+
+pub fn write_registry_graph_lock_noreplace(parent: text, filename: text,
+        graph: PackageRegistryGraph, inputs: text) -> Result<(), text>:
+    if not dir_is_real_no_follow(parent) or filename == "" or filename.starts_with(".") or filename.ends_with("."):
+        return Err("Graph lock requires a real parent and direct filename")
+    for character in filename.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-".contains(character):
+            return Err("Graph lock filename must be one safe component")
+    val bytes = encode_registry_graph_lock(graph, inputs)?
+    if not publish_package_bytes_noreplace(parent, filename, bytes)?:
+        val existing = file_read_under_root_bytes(parent, filename, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
+        if not _package_stage_bytes_equal(existing, bytes):
+            return Err("Existing graph lock conflicts with requested exact selections")
+    val observed = file_read_under_root_bytes(parent, filename, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
+    if not _package_stage_bytes_equal(observed, bytes):
+        return Err("Graph lock readback differs after publication")
+    Ok(())

@@ -12,7 +12,7 @@ use compiler.hir.hir_definitions.{
     HirFunction, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind
 }
 use compiler.semantics.perf_facts.{
-    CollectionOperationRegistry, HirPerfCostClass,
+    CollectionOperationRegistry, HirPerfCostClass, HirPerfReceiverKind,
     hir_perf_receiver_kind, hir_perf_resolved_method_symbol,
     hir_perf_receiver_matches, hir_perf_iteration_is_fixed_small
 }
@@ -187,20 +187,28 @@ fn _expr_is_nonconstant_scan(expr: CostExprV1) -> bool:
 # reason: computes deterministic SHA-256 hex digest of semantic summary surface (excluding line spans I04)
 @allow(primitive_api)
 pub fn cost_summary_exported_digest_v1(summary: FunctionCostSummaryV1) -> text:
-    var payload = "PERF-SUMMARY-EXPORT-V1|" + summary.function_id + "|" + summary.effects_summary_id + "|" + summary.model_version + "|"
+    var parts: [text] = [
+        "PERF-SUMMARY-EXPORT-V1|",
+        summary.function_id,
+        "|",
+        summary.effects_summary_id,
+        "|",
+        summary.model_version,
+        "|"
+    ]
     for sp in summary.size_parameters:
-        payload = payload + sp.param_name + ":" + sp.measure.name() + ":" + sp.canonical_var + ";"
-    payload = payload + "|"
+        parts.push(sp.param_name + ":" + sp.measure.name() + ":" + sp.canonical_var + ";")
+    parts.push("|")
     for sr in summary.size_relations:
-        payload = payload + sr.lhs_var + sr.relation_op + sr.rhs_var + ";"
-    payload = payload + "|"
+        parts.push(sr.lhs_var + sr.relation_op + sr.rhs_var + ";")
+    parts.push("|")
     for rb in summary.resource_bounds:
-        payload = payload + rb.resource.name() + "=" + rb.rendered_expression + ":" + rb.relation.name() + ":" + rb.regime.name() + ":" + rb.status.name() + ";"
-    payload = payload + "|out=" + render_cost_expr_with_params_v1(
-        summary.output_cardinality, summary.size_parameters, summary.size_relations)
-    payload = payload + "|cb=" + summary.callback_cost_parameters.join(",")
-    payload = payload + "|unk=" + summary.unresolved_terms.join(",")
-    sha256_text(payload)
+        parts.push(rb.resource.name() + "=" + rb.rendered_expression + ":" + rb.relation.name() + ":" + rb.regime.name() + ":" + rb.status.name() + ";")
+    parts.push("|out=" + render_cost_expr_with_params_v1(
+        summary.output_cardinality, summary.size_parameters, summary.size_relations))
+    parts.push("|cb=" + summary.callback_cost_parameters.join(","))
+    parts.push("|unk=" + summary.unresolved_terms.join(","))
+    sha256_text(parts.join(""))
 
 fn _merge_size_param(params: [SizeParameterV1], candidate: SizeParameterV1) -> [SizeParameterV1]:
     for existing in params:
@@ -219,6 +227,7 @@ pub fn summarize_function_model_v1(
     var values: [RegionValueV1] = []
     var prov_nodes: [ProvenanceEdgeV1] = []
     var dep_hashes: [text] = []
+    var dep_hash_seen: Dict<text, bool> = {}
     var effective_params = model.size_parameters
     var findings: [PerfFindingRecordV1] = []
     var amplified_callees: [text] = []
@@ -234,8 +243,9 @@ pub fn summarize_function_model_v1(
                 val prov_id = model.function_id + ":n" + nodes_visited.to_text()
                 match node:
                     case PerfBodyNodeV1.StepWork(cost, desc, span):
+                        val step_rel = if desc.starts_with("upper:"): BoundRelation.UpperBound else: BoundRelation.Exact
                         val wb = make_inferred_bound_v1(
-                            PerfResourceDimension.Work, cost, BoundRelation.Exact,
+                            PerfResourceDimension.Work, cost, step_rel,
                             BoundRegime.WorstCase, config.model_version, ["normal_completion"], prov_id)
                         prov_nodes.push(ProvenanceEdgeV1(
                             node_id: prov_id, role: "step_work", file: model.file,
@@ -280,7 +290,9 @@ pub fn summarize_function_model_v1(
                         if callee_summaries.contains_key(callee_id):
                             val callee_sum = callee_summaries[callee_id]
                             val callee_digest = cost_summary_exported_digest_v1(callee_sum)
-                            if not dep_hashes.contains(callee_digest): dep_hashes.push(callee_digest)
+                            if not dep_hash_seen.contains_key(callee_digest):
+                                dep_hash_seen[callee_digest] = true
+                                dep_hashes.push(callee_digest)
                             val callee_work_opt = find_resource_bound_v1(callee_sum, PerfResourceDimension.Work)
                             val callee_work_expr = if callee_work_opt.?:
                                 callee_work_opt.unwrap().expression
@@ -459,21 +471,19 @@ pub fn summarize_function_model_v1(
     ):
         val big_o = render_big_o_with_params_v1(norm_work_expr, effective_params, model.size_relations)
         var related: [ProvenanceEdgeV1] = []
-        if outer_loop_spans.len() > 0:
-            related.push(ProvenanceEdgeV1(
-                node_id: model.function_id + ":cause:loop", role: "outer_traversal",
-                file: model.file, span: outer_loop_spans[0],
-                summary_line: "outer traversal multiplies inner scan cost", child_ids: []))
+        related.push(ProvenanceEdgeV1(
+            node_id: model.function_id + ":cause:loop", role: "outer_traversal",
+            file: model.file, span: outer_loop_spans[0],
+            summary_line: "outer traversal multiplies inner scan cost", child_ids: []))
         if amplified_callees.len() > 0:
             val cid = amplified_callees[0]
             related.push(ProvenanceEdgeV1(
                 node_id: model.function_id + ":cause:call:" + cid, role: "amplified_call",
                 file: model.file, span: amplified_call_spans[0],
                 summary_line: "per-iteration linear scan in " + cid, child_ids: []))
-            if callee_summaries.contains_key(cid):
-                for pn in callee_summaries[cid].provenance_nodes:
-                    if pn.role == "outer_loop" or pn.role == "function_summary":
-                        related.push(pn)
+            for pn in callee_summaries[cid].provenance_nodes:
+                if pn.role == "outer_loop" or pn.role == "function_summary":
+                    related.push(pn)
         else:
             related.push(ProvenanceEdgeV1(
                 node_id: model.function_id + ":cause:nested", role: "inner_scan",
@@ -503,9 +513,11 @@ enum HirToModelTaskV1:
     VisitBlock(block: HirBlock)
     VisitStmt(stmt: HirStmt)
     VisitExpr(expr: HirExpr)
+    PushNode(node: PerfBodyNodeV1)
     BuildSeq(count: i64, span: Span)
     BuildFor(shape: PerfLoopShapeV1, span: Span)
     BuildBranch(span: Span)
+    BuildBranchChain(count: i64, span: Span)
 
 fn _hir_param_measure(type_: HirType) -> Option<SizeMeasureKind>:
     match type_.kind:
@@ -522,6 +534,20 @@ fn _hir_type_is_callable(type_: HirType) -> bool:
         case HirTypeKind.Function(_, _, _): true
         case _: false
 
+# Exact trip count of a loop that hir_perf_iteration_is_fixed_small accepted: an array
+# literal's element count, a repeated literal's count, or a typed array's declared size.
+fn _hir_fixed_trip_count(iter: HirExpr) -> i64:
+    match iter.kind:
+        case HirExprKind.ArrayLit(elems, _): elems.len()
+        case HirExprKind.ArrayRepeat(_, count, _):
+            match count.kind:
+                case HirExprKind.IntLit(v, _): v
+                case _: 1
+        case _:
+            match iter.type_.kind:
+                case HirTypeKind.Array(_, size): size.unwrap()
+                case _: 1
+
 fn _hir_expr_size_ref(expr: HirExpr, sym_names: Dict<i64, text>) -> CostExprV1:
     match expr.kind:
         case HirExprKind.NamedVar(_, name): CostExprV1.Size(name, SizeMeasureKind.Length)
@@ -530,20 +556,102 @@ fn _hir_expr_size_ref(expr: HirExpr, sym_names: Dict<i64, text>) -> CostExprV1:
             else: CostExprV1.Size("sym_" + sym.id.to_text(), SizeMeasureKind.Length)
         case _: CostExprV1.UnknownTerm("unmodeled_collection_expr")
 
+fn _classify_hir_type_receiver(ty: HirType) -> HirPerfReceiverKind:
+    match ty.kind:
+        case HirTypeKind.Array(_, _): HirPerfReceiverKind.Array
+        case HirTypeKind.Slice(_): HirPerfReceiverKind.Slice
+        case HirTypeKind.Dict(_, _): HirPerfReceiverKind.Dict
+        case HirTypeKind.Str: HirPerfReceiverKind.Text
+        case HirTypeKind.Ref(inner, _): _classify_hir_type_receiver(inner)
+        case HirTypeKind.Isolated(inner): _classify_hir_type_receiver(inner)
+        case HirTypeKind.Named(sym, _): HirPerfReceiverKind.Named(symbol_id: sym.id)
+        case _: HirPerfReceiverKind.Unknown("untyped_receiver")
+
+fn _hir_receiver_kind_with_env(
+    receiver: HirExpr,
+    sym_types: Dict<i64, HirType>,
+    name_types: Dict<text, HirType>
+) -> HirPerfReceiverKind:
+    val direct = hir_perf_receiver_kind(receiver)
+    match direct:
+        case HirPerfReceiverKind.Unknown(_):
+            match receiver.kind:
+                case HirExprKind.Var(sym):
+                    if sym_types.contains_key(sym.id):
+                        return _classify_hir_type_receiver(sym_types[sym.id])
+                    direct
+                case HirExprKind.NamedVar(sym, nm):
+                    if sym_types.contains_key(sym.id):
+                        return _classify_hir_type_receiver(sym_types[sym.id])
+                    if name_types.contains_key(nm):
+                        return _classify_hir_type_receiver(name_types[nm])
+                    direct
+                case _: direct
+        case _: direct
+
+fn _hir_fallback_method_node(
+    recv_kind: HirPerfReceiverKind,
+    recv_size: CostExprV1,
+    method_name: text,
+    span: Span
+) -> Option<PerfBodyNodeV1>:
+    match recv_kind:
+        case HirPerfReceiverKind.Array | HirPerfReceiverKind.Slice:
+            if method_name == "contains" or method_name == "index_of" or method_name == "find":
+                return Some(PerfBodyNodeV1.LoopRegion(
+                    PerfLoopShapeV1.LinearScan(recv_size),
+                    PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "upper:Array." + method_name, span),
+                    span))
+            if method_name == "len" or method_name == "is_empty":
+                return Some(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "Array." + method_name, span))
+            None
+        case HirPerfReceiverKind.Dict:
+            if (method_name == "contains" or method_name == "contains_key" or
+                    method_name == "has" or method_name == "get" or
+                    method_name == "len" or method_name == "is_empty"):
+                return Some(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "Dict." + method_name, span))
+            None
+        case _:
+            None
+
+# True for the argument shapes a method call's model descends into: a call,
+# or an operator expression whose operands may hold one.
+fn _hir_expr_is_call_like(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _): true
+        case HirExprKind.MethodCall(_, _, _, _): true
+        case HirExprKind.Binary(_, _, _): true
+        case _: false
+
+fn _hir_callee_name(callee: HirExpr, sym_names: Dict<i64, text>) -> text:
+    match callee.kind:
+        case HirExprKind.NamedVar(_, nm): nm
+        case HirExprKind.Var(sym):
+            if sym_names.contains_key(sym.id): sym_names[sym.id] else: ""
+        case _: ""
+
 # reason: file and semantic_revision identify the source snapshot of the summarized HirFunction
 @allow(primitive_api)
-pub fn summarize_hir_function_v1(
-    function: HirFunction, file: text, semantic_revision: text,
+pub fn build_hir_perf_function_model_with_symbols_v1(
+    function: HirFunction,
+    file: text,
+    semantic_revision: text,
     registry: CollectionOperationRegistry,
-    callee_summaries: Dict<text, FunctionCostSummaryV1>,
-    config: PerfSummarizerConfigV1
-) -> PerfSummaryResultV1:
+    known_symbols: Dict<i64, text>,
+    callee_param_names: Dict<text, [text]>
+) -> PerfFunctionModelV1:
     var size_params: [SizeParameterV1] = []
     var cb_params: [text] = []
     var sym_names: Dict<i64, text> = {}
+    var sym_types: Dict<i64, HirType> = {}
+    var name_types: Dict<text, HirType> = {}
+    for sym_id in known_symbols.keys():
+        sym_names[sym_id] = known_symbols[sym_id]
 
     for param in function.params:
         sym_names[param.symbol.id] = param.name
+        sym_types[param.symbol.id] = param.type_
+        name_types[param.name] = param.type_
         val m_opt = _hir_param_measure(param.type_)
         if m_opt.?:
             size_params.push(SizeParameterV1(param_name: param.name, measure: m_opt.unwrap(), canonical_var: ""))
@@ -556,6 +664,8 @@ pub fn summarize_hir_function_v1(
     while tasks.len() > 0:
         val task = tasks.pop().unwrap()
         match task:
+            case HirToModelTaskV1.PushNode(node):
+                built.push(node)
             case HirToModelTaskV1.VisitBlock(block):
                 var total_children = block.stmts.len() + (if block.has: 1 else: 0)
                 if total_children == 0:
@@ -570,19 +680,20 @@ pub fn summarize_hir_function_v1(
             case HirToModelTaskV1.VisitStmt(stmt):
                 match stmt.kind:
                     case HirStmtKind.Expr(e): tasks.push(HirToModelTaskV1.VisitExpr(e))
-                    case HirStmtKind.Let(_, _, init): tasks.push(HirToModelTaskV1.VisitExpr(init))
+                    case HirStmtKind.Let(sym, ty, init):
+                        sym_types[sym.id] = ty
+                        tasks.push(HirToModelTaskV1.VisitExpr(init))
                     case HirStmtKind.Assign(_, _, val_expr): tasks.push(HirToModelTaskV1.VisitExpr(val_expr))
                     case HirStmtKind.Block(b): tasks.push(HirToModelTaskV1.VisitBlock(b))
                     case _: built.push(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "stmt", stmt.span))
             case HirToModelTaskV1.VisitExpr(expr):
                 match expr.kind:
+                    case HirExprKind.NamedVar(sym, name):
+                        sym_names[sym.id] = name
+                        built.push(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "var:" + name, expr.span))
                     case HirExprKind.For(_, iter_expr, body_block, _):
                         val shape = if hir_perf_iteration_is_fixed_small(iter_expr):
-                            var fixed_count = 1
-                            match iter_expr.kind:
-                                case HirExprKind.ArrayLit(elems, _): fixed_count = elems.len()
-                                case _: fixed_count = 1
-                            PerfLoopShapeV1.ConstantTrip(fixed_count)
+                            PerfLoopShapeV1.ConstantTrip(_hir_fixed_trip_count(iter_expr))
                         else:
                             PerfLoopShapeV1.LinearScan(_hir_expr_size_ref(iter_expr, sym_names))
                         tasks.push(HirToModelTaskV1.BuildFor(shape, expr.span))
@@ -593,15 +704,99 @@ pub fn summarize_hir_function_v1(
                     case HirExprKind.Loop(body_block, _):
                         tasks.push(HirToModelTaskV1.BuildFor(PerfLoopShapeV1.WhileUnbounded("unbounded_loop_expr"), expr.span))
                         tasks.push(HirToModelTaskV1.VisitBlock(body_block))
-                    case HirExprKind.If(_, then_b, else_opt):
+                    case HirExprKind.If(cond, then_b, else_opt):
+                        tasks.push(HirToModelTaskV1.BuildSeq(2, expr.span))
                         tasks.push(HirToModelTaskV1.BuildBranch(expr.span))
-                        if else_opt.?: tasks.push(HirToModelTaskV1.VisitBlock(else_opt.unwrap()))
-                        else: built.push(PerfBodyNodeV1.StepWork(CostExprV1.Const(0), "no_else", expr.span))
+                        if else_opt.?:
+                            tasks.push(HirToModelTaskV1.VisitBlock(else_opt.unwrap()))
+                        else:
+                            tasks.push(HirToModelTaskV1.PushNode(PerfBodyNodeV1.StepWork(CostExprV1.Const(0), "no_else", expr.span)))
                         tasks.push(HirToModelTaskV1.VisitBlock(then_b))
+                        tasks.push(HirToModelTaskV1.VisitExpr(cond))
+                    case HirExprKind.IfChain(arms, else_opt):
+                        val branch_count = arms.len() + (if else_opt.?: 1 else: 0)
+                        if branch_count == 0:
+                            built.push(PerfBodyNodeV1.StepWork(CostExprV1.Const(0), "empty_if_chain", expr.span))
+                        else:
+                            tasks.push(HirToModelTaskV1.BuildBranchChain(branch_count, expr.span))
+                            if else_opt.?:
+                                tasks.push(HirToModelTaskV1.VisitBlock(else_opt.unwrap()))
+                            var arm_i = arms.len() - 1
+                            while arm_i >= 0:
+                                tasks.push(HirToModelTaskV1.BuildSeq(2, arms[arm_i].span))
+                                tasks.push(HirToModelTaskV1.VisitBlock(arms[arm_i].then_))
+                                tasks.push(HirToModelTaskV1.VisitExpr(arms[arm_i].cond))
+                                arm_i = arm_i - 1
+                    case HirExprKind.MatchCase(scrutinee, arms):
+                        if arms.len() == 0:
+                            tasks.push(HirToModelTaskV1.VisitExpr(scrutinee))
+                        else:
+                            tasks.push(HirToModelTaskV1.BuildSeq(2, expr.span))
+                            tasks.push(HirToModelTaskV1.BuildBranchChain(arms.len(), expr.span))
+                            var marm_i = arms.len() - 1
+                            while marm_i >= 0:
+                                tasks.push(HirToModelTaskV1.VisitBlock(arms[marm_i].body))
+                                marm_i = marm_i - 1
+                            tasks.push(HirToModelTaskV1.VisitExpr(scrutinee))
+                    case HirExprKind.Call(callee, args, _):
+                        val callee_name = _hir_callee_name(callee, sym_names)
+                        if callee_name != "":
+                            var formal_names: [text] = if callee_param_names.contains_key(callee_name):
+                                callee_param_names[callee_name]
+                            else:
+                                []
+                            var bindings: [PerfCallArgBindingV1] = []
+                            var arg_i = 0
+                            while arg_i < args.len():
+                                val a = args[arg_i]
+                                val f_name = if a.has_name and a.name != "":
+                                    a.name
+                                elif arg_i < formal_names.len():
+                                    formal_names[arg_i]
+                                else:
+                                    "arg" + arg_i.to_text()
+                                bindings.push(PerfCallArgBindingV1(
+                                    formal_param: f_name,
+                                    actual_size: _hir_expr_size_ref(a.value, sym_names)
+                                ))
+                                arg_i = arg_i + 1
+                            # A formal the call does not supply is bound to an unknown
+                            # term, so the callee's formal name is never read as a
+                            # same-named variable of the caller.
+                            for formal_name in formal_names:
+                                var is_bound = false
+                                for b in bindings:
+                                    if b.formal_param == formal_name:
+                                        is_bound = true
+                                if not is_bound:
+                                    bindings.push(PerfCallArgBindingV1(
+                                        formal_param: formal_name,
+                                        actual_size: CostExprV1.UnknownTerm("unbound_argument_" + formal_name)))
+                            val call_node = PerfBodyNodeV1.CalleeCall(
+                                callee_name, 0, bindings, [], CostExprV1.Const(1), expr.span)
+                            if args.len() == 0:
+                                built.push(call_node)
+                            else:
+                                tasks.push(HirToModelTaskV1.BuildSeq(args.len() + 1, expr.span))
+                                tasks.push(HirToModelTaskV1.PushNode(call_node))
+                                var rev_a = args.len() - 1
+                                while rev_a >= 0:
+                                    tasks.push(HirToModelTaskV1.VisitExpr(args[rev_a].value))
+                                    rev_a = rev_a - 1
+                        else:
+                            if args.len() == 0:
+                                tasks.push(HirToModelTaskV1.VisitExpr(callee))
+                            else:
+                                tasks.push(HirToModelTaskV1.BuildSeq(args.len() + 1, expr.span))
+                                var rev_a = args.len() - 1
+                                while rev_a >= 0:
+                                    tasks.push(HirToModelTaskV1.VisitExpr(args[rev_a].value))
+                                    rev_a = rev_a - 1
+                                tasks.push(HirToModelTaskV1.VisitExpr(callee))
                     case HirExprKind.MethodCall(receiver, method_name, args, resolution):
                         val recv_size = _hir_expr_size_ref(receiver, sym_names)
                         val resolved_sym = hir_perf_resolved_method_symbol(resolution)
-                        val recv_kind = hir_perf_receiver_kind(receiver)
+                        val recv_kind = _hir_receiver_kind_with_env(receiver, sym_types, name_types)
                         if registry.is_structurally_valid() and resolved_sym.?:
                             val op_opt = registry.lookup(resolved_sym.unwrap())
                             if op_opt.?:
@@ -628,9 +823,40 @@ pub fn summarize_hir_function_v1(
                                 else:
                                     built.push(PerfBodyNodeV1.UnknownRegion("method_contract_mismatch_" + method_name, expr.span))
                             else:
-                                built.push(PerfBodyNodeV1.UnknownRegion("unregistered_method_" + method_name, expr.span))
+                                match _hir_fallback_method_node(recv_kind, recv_size, method_name, expr.span):
+                                    case Some(fb): built.push(fb)
+                                    case None: built.push(PerfBodyNodeV1.UnknownRegion("unregistered_method_" + method_name, expr.span))
                         else:
-                            built.push(PerfBodyNodeV1.UnknownRegion("unresolved_method_" + method_name, expr.span))
+                            match _hir_fallback_method_node(recv_kind, recv_size, method_name, expr.span):
+                                case Some(fb): built.push(fb)
+                                case None: built.push(PerfBodyNodeV1.UnknownRegion("unresolved_method_" + method_name, expr.span))
+                        # A call inside an argument (`out.push(f(x))`) is lowered too,
+                        # so caller propagation sees it (C07).
+                        var nested_calls: [HirExpr] = []
+                        for m_arg in args:
+                            if _hir_expr_is_call_like(m_arg.value):
+                                nested_calls.push(m_arg.value)
+                        if nested_calls.len() > 0:
+                            tasks.push(HirToModelTaskV1.BuildSeq(nested_calls.len() + 1, expr.span))
+                            var rev_n = nested_calls.len() - 1
+                            while rev_n >= 0:
+                                tasks.push(HirToModelTaskV1.VisitExpr(nested_calls[rev_n]))
+                                rev_n = rev_n - 1
+                    case HirExprKind.Block(b):
+                        tasks.push(HirToModelTaskV1.VisitBlock(b))
+                    case HirExprKind.Return(val_opt):
+                        if val_opt.?:
+                            tasks.push(HirToModelTaskV1.VisitExpr(val_opt.unwrap()))
+                        else:
+                            built.push(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "return", expr.span))
+                    case HirExprKind.Unary(_, operand):
+                        tasks.push(HirToModelTaskV1.VisitExpr(operand))
+                    case HirExprKind.Cast(inner_e, _):
+                        tasks.push(HirToModelTaskV1.VisitExpr(inner_e))
+                    case HirExprKind.As(inner_e, _):
+                        tasks.push(HirToModelTaskV1.VisitExpr(inner_e))
+                    case HirExprKind.ConvertCall(inner_e, _):
+                        tasks.push(HirToModelTaskV1.VisitExpr(inner_e))
                     case HirExprKind.Binary(_, left_e, right_e):
                         tasks.push(HirToModelTaskV1.BuildSeq(2, expr.span))
                         tasks.push(HirToModelTaskV1.VisitExpr(right_e))
@@ -655,14 +881,44 @@ pub fn summarize_hir_function_v1(
                 val else_node = built.pop().unwrap()
                 val then_node = built.pop().unwrap()
                 built.push(PerfBodyNodeV1.Branch(CostExprV1.Const(1), then_node, else_node, span))
+            case HirToModelTaskV1.BuildBranchChain(count, span):
+                var items: [PerfBodyNodeV1] = []
+                var k = 0
+                while k < count:
+                    items.push(built.pop().unwrap())
+                    k = k + 1
+                var acc = items[0]
+                var b_idx = 1
+                while b_idx < items.len():
+                    acc = PerfBodyNodeV1.Branch(CostExprV1.Const(1), items[b_idx], acc, span)
+                    b_idx = b_idx + 1
+                built.push(acc)
 
-    val root_body = if built.len() > 0: built.pop().unwrap() else: PerfBodyNodeV1.StepWork(CostExprV1.Const(0), "empty", function.span)
-    val fn_model = PerfFunctionModelV1(
+    val root_body = built.pop().unwrap()
+    PerfFunctionModelV1(
         function_id: function.name, function_symbol_id: function.symbol.id,
         file: file, primary_span: function.span, semantic_revision: semantic_revision,
         size_parameters: size_params, size_relations: [],
         callback_cost_parameters: cb_params, effects_summary_id: "hir_effects:" + function.effect_region,
         output_cardinality: CostExprV1.Const(1), body: root_body)
+
+# reason: file and semantic_revision identify the source snapshot of the summarized HirFunction
+@allow(primitive_api)
+pub fn build_hir_perf_function_model_v1(
+    function: HirFunction, file: text, semantic_revision: text,
+    registry: CollectionOperationRegistry
+) -> PerfFunctionModelV1:
+    build_hir_perf_function_model_with_symbols_v1(function, file, semantic_revision, registry, {}, {})
+
+# reason: file and semantic_revision identify the source snapshot of the summarized HirFunction
+@allow(primitive_api)
+pub fn summarize_hir_function_v1(
+    function: HirFunction, file: text, semantic_revision: text,
+    registry: CollectionOperationRegistry,
+    callee_summaries: Dict<text, FunctionCostSummaryV1>,
+    config: PerfSummarizerConfigV1
+) -> PerfSummaryResultV1:
+    val fn_model = build_hir_perf_function_model_v1(function, file, semantic_revision, registry)
     summarize_function_model_v1(fn_model, callee_summaries, config)
 
 export PerfLoopShapeV1, PerfCallArgBindingV1, PerfCallbackBindingV1
@@ -670,4 +926,5 @@ export PerfBodyNodeV1, PerfFunctionModelV1, PerfSummarizerConfigV1, PerfSummaryR
 export default_perf_summarizer_config_v1
 export find_resource_bound_v1, substitute_cost_expr_for_call_v1
 export cost_summary_exported_digest_v1
+export build_hir_perf_function_model_with_symbols_v1, build_hir_perf_function_model_v1
 export summarize_function_model_v1, summarize_hir_function_v1

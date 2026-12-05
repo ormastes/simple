@@ -24,6 +24,11 @@ mod lowering_expr_struct;
 mod lowering_gpu;
 mod lowering_stmt;
 mod lowering_types;
+mod object_borrow;
+mod generic_instantiate;
+mod generic_type_subst;
+mod receiver_field_rewrite;
+mod returned_struct_free;
 
 #[cfg(test)]
 mod tests;
@@ -46,16 +51,41 @@ pub fn lower_to_mir(hir: &HirModule) -> MirLowerResult<MirModule> {
         .lower_module(hir)
 }
 
-/// [`lower_to_mir`] for the in-process JIT lane: additionally emits the S1
-/// block-end `rt_array_free` of proven-unique scalar array locals
-/// (`array_move.rs`, doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md).
-pub fn lower_to_mir_jit(hir: &HirModule) -> MirLowerResult<MirModule> {
+/// [`lower_to_mir`] for the JIT sandbox: no returned-struct or literal-local
+/// `rt_free` releases (the sandbox import allow-list has no `rt_free`).
+pub fn lower_to_mir_sandbox(hir: &HirModule) -> MirLowerResult<MirModule> {
     MirLowerer::new()
-        .with_block_array_release(true)
+        .with_struct_releases(false)
         .with_refined_types(&hir.refined_types)
         .with_type_registry(&hir.types)
         .with_trait_infos(&hir.trait_infos)
         .lower_module(hir)
+}
+
+/// [`lower_to_mir`] for the in-process JIT lane: additionally emits the S1
+/// block-end `rt_array_free` of proven-unique scalar array locals
+/// (`array_move.rs`, doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md).
+pub fn lower_to_mir_jit(hir: &HirModule) -> MirLowerResult<MirModule> {
+    lower_to_mir_jit_with_coverage(hir, false, None)
+}
+
+/// [`lower_to_mir_jit`] with optional runtime coverage probe emission and
+/// source file attribution for `DecisionProbe` / `ConditionProbe` instructions.
+pub fn lower_to_mir_jit_with_coverage(
+    hir: &HirModule,
+    coverage_enabled: bool,
+    file: Option<String>,
+) -> MirLowerResult<MirModule> {
+    let mut lowerer = MirLowerer::new()
+        .with_block_array_release(true)
+        .with_coverage(coverage_enabled)
+        .with_refined_types(&hir.refined_types)
+        .with_type_registry(&hir.types)
+        .with_trait_infos(&hir.trait_infos);
+    if let Some(f) = file {
+        lowerer = lowerer.with_file(f);
+    }
+    lowerer.lower_module(hir)
 }
 
 /// [`lower_to_mir`] with an explicit `[i64]` word-lane switch (false for

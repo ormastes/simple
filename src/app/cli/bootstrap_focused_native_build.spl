@@ -1,10 +1,12 @@
+use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
 # Pure-Simple native-build dispatch for exact, focused compiler capsules.
 #
 # This module drives CompilerDriver directly, with no legacy native-build FFI,
 # so exact Stage4 provider composition stays on the localized
 # compiler-backfill + core-runtime lane.
 
-use compiler.driver.bootstrap_api_fixed.{aot_native_project_with_backend_fixed_v2, bootstrap_native_driver_with_backend_fixed_v1}
+use compiler.driver.bootstrap_api_fixed.{aot_native_project_with_backend_fixed_v2, bootstrap_native_driver_with_backend_fixed_v1, bootstrap_native_driver_with_startup_policy_v1}
+use compiler.driver.driver.{compiler_driver_run_compile}
 use app.cli.bootstrap_surface_inspection_v1.{bootstrap_surface_inspection_publish_v1}
 use compiler.driver.driver_native_surface_inspection_v1.{NativeSurfaceInspectionRequestV1, driver_inspect_native_surfaces_v1}
 use compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1,
@@ -13,7 +15,7 @@ use compiler.backend.backend_port.{codegen_optimization_from_scalar_v1}
 use compiler.common.driver_compile_result.{CompileResult, compile_result_is_success, compile_result_errors}
 use std.nogc_sync_mut.io.env_ops.{env_get, env_set, host_os, host_arch}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_stage3_capsule_shard_entry_selected_v1}
 use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
@@ -40,6 +42,8 @@ pub use app.cli.bootstrap_focused_native_build_args.{
 use app.cli.collection_planner_options.{collection_planner_options}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode}
 use app.io.native_build_output_mode.{native_build_output_mode_snapshot, native_build_output_mode_bind, native_build_output_mode_restore}
+use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1, resolved_native_mode_export_linker_env_v1}
+use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 
 enum FocusedNativeExecutionV1:
     Compiled(CompileResult)
@@ -51,6 +55,28 @@ pub fn run_focused_native_surface_inspection_v1(args: [text], request: NativeSur
     run_focused_native_build_plan(args, false, Some(request))
 
 pub fn focused_native_build_error(args: [text], inspection: NativeSurfaceInspectionRequestV1? = None) -> text:
+    _focused_native_build_error_v1(args, inspection, false)
+
+pub fn focused_native_build_stage4_error(args: [text], inspection: NativeSurfaceInspectionRequestV1? = None) -> text:
+    _focused_native_build_error_v1(args, inspection, true)
+
+fn _focused_last_arg_value_v1(args: [text], flag: text) -> text:
+    var out = ""
+    val prefix = flag + "="
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            out = args[i + 1]
+            i = i + 2
+            continue
+        elif a.starts_with(prefix):
+            out = a.substring(prefix.len())
+        i = i + 1
+    out
+
+fn _focused_native_build_error_v1(args: [text], inspection: NativeSurfaceInspectionRequestV1?,
+        exact_stage4_capsule: bool) -> text:
     val output_mode = bootstrap_native_build_output_mode(args)
     if output_mode == "conflict":
         return "Error: --emit-object, --emit-entry-object, --emit-archive, and --emit-shared are mutually exclusive"
@@ -65,20 +91,29 @@ pub fn focused_native_build_error(args: [text], inspection: NativeSurfaceInspect
     val mode = focused_native_build_arg_value(args, "--mode")
     if mode != "" and mode != "dynload" and mode != "one-binary":
         return "Error: invalid --mode '{mode}' (expected dynload or one-binary)"
-    val sources = focused_native_build_sources(args)
-    if sources.len() > 6:
-        return "Error: focused native-build accepts at most six --source roots"
-    if focused_native_build_arg_value(args, "--entry") == "":
-        return "Error: focused native-build requires --entry"
-    if (focused_native_build_arg_value(args, "--output") == "" and
-        focused_native_build_arg_value(args, "-o") == "") and inspection == None:
-        return "Error: focused native-build requires --output"
+    val sources = focused_native_build_effective_sources(args, exact_stage4_capsule)
+    if sources.len() > 10:
+        return "Error: focused native-build accepts at most ten --source roots"
+    val explain_only = focused_native_build_has_flag(args, "--explain-profile")
+    if not explain_only:
+        if focused_native_build_arg_value(args, "--entry") == "":
+            return "Error: focused native-build requires --entry"
+        if (focused_native_build_arg_value(args, "--output") == "" and
+            focused_native_build_arg_value(args, "-o") == "") and inspection == None:
+            return "Error: focused native-build requires --output"
     if focused_native_build_has_flag(args, "--xray-startup-consumer"):
         if not focused_native_build_has_flag(args, "--xray") or (mode != "" and mode != "one-binary"):
             return "XRAY-E-STARTUP-CONSUMER: requires --xray --mode one-binary executable output"
-        val explicit_target = focused_native_build_target(args)
+        val explicit_target = _focused_last_arg_value_v1(args, "--target")
         if explicit_target != "" and not explicit_target.contains("-linux"):
             return "XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only (got '{explicit_target}')"
+    val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+    val cap = probe_build_mode_capability_v1(_focused_last_arg_value_v1(args, "--target"))
+    val defer_xray = if explain_only: "false" else: "true"
+    match build_mode_resolve_with_cap_from_args_v1(
+        args, sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(), cap, "true", "prod", defer_xray):
+        case Err(msg): return msg
+        case Ok(_): pass
     ""
 
 pub fn run_focused_native_build(args: [text]) -> i64:
@@ -114,25 +149,50 @@ fn _focused_default_xray_target_v1(explicit_target: text) -> text:
         return explicit_target
     val os_name = host_os()
     val raw_arch = host_arch()
-    val arch = if raw_arch == "arm64": "aarch64" else: raw_arch
+    val arch = if raw_arch == "arm64": "aarch64" elif raw_arch == "amd64": "x86_64" else: raw_arch
     if os_name == "macos" or os_name == "darwin":
         return "{arch}-apple-darwin"
     if os_name == "linux":
         return "{arch}-unknown-linux-gnu"
+    if os_name == "windows" and (arch == "x86_64" or arch == "aarch64"):
+        return "{arch}-pc-windows-gnu"
     ""
 
 fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
         inspection: NativeSurfaceInspectionRequestV1? = None) -> i64:
-    val plan_error = focused_native_build_error(args, inspection)
+    val startup_error = native_startup_extension_request_error(args)
+    if startup_error != "":
+        print startup_error
+        return 2
+    if args.contains("--no-startup-extensions") and (exact_stage4_capsule or inspection.?):
+        print "--no-startup-extensions requires a hosted application link"
+        return 2
+    val plan_error = _focused_native_build_error_v1(args, inspection, exact_stage4_capsule)
     if plan_error != "":
         print plan_error
         return 1
 
-    val selected_profile = focused_native_build_target_profile_v1(args)
-    if selected_profile.is_err():
-        print selected_profile.unwrap_err()
-        return 1
-    val target_profile = selected_profile.unwrap()
+    val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+    val resolved_mode_res = build_mode_resolve_with_cap_from_args_v1(
+        args, sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(),
+        probe_build_mode_capability_v1(_focused_last_arg_value_v1(args, "--target")),
+        "true", "prod",
+        if focused_native_build_has_flag(args, "--explain-profile"): "false" else: "true")
+    val resolved_mode = match resolved_mode_res:
+        case Ok(v): v
+        case Err(msg):
+            print msg
+            return 1
+    if focused_native_build_has_flag(args, "--explain-profile"):
+        print build_mode_explain_sdn_v1(resolved_mode)
+        return 0
+
+    val selected_profile = focused_native_build_target_profile_v1(args, resolved_mode.release_mode == "true")
+    val target_profile = match selected_profile:
+        case Ok(v): v
+        case Err(msg):
+            print msg
+            return 1
 
     # Exact Stage3/Stage4 dispatch returns here before bootstrap_main's
     # positional-route installation. Admit the selected composition before
@@ -143,27 +203,27 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
         return 1
 
     val sources = focused_native_build_effective_sources(args, exact_stage4_capsule)
-    val entry = focused_native_build_arg_value(args, "--entry")
-    var output = focused_native_build_arg_value(args, "--output")
+    val entry = _focused_last_arg_value_v1(args, "--entry")
+    var output = _focused_last_arg_value_v1(args, "--output")
     if output == "":
-        output = focused_native_build_arg_value(args, "-o")
-    val backend = focused_native_build_backend(args)
+        output = _focused_last_arg_value_v1(args, "-o")
+    val explicit_backend_cli = _focused_last_arg_value_v1(args, "--backend")
+    val backend = if explicit_backend_cli != "": explicit_backend_cli else: resolved_mode.backend
     val backend_plugin_path = focused_native_build_backend_plugin(args)
-    val xray_enabled = focused_native_build_has_flag(args, "--xray")
+    val xray_enabled = focused_native_build_has_flag(args, "--xray") or resolved_mode.spy != "off"
     val xray_startup_consumer = focused_native_build_has_flag(args, "--xray-startup-consumer")
-    val debug_requested = focused_native_build_has_flag(args, "--debug") or focused_native_build_has_flag(args, "-g")
     val target = if xray_enabled:
-        _focused_default_xray_target_v1(focused_native_build_target(args))
+        _focused_default_xray_target_v1(_focused_last_arg_value_v1(args, "--target"))
     else:
-        focused_native_build_target(args)
+        _focused_last_arg_value_v1(args, "--target")
     if xray_startup_consumer and not target.contains("-linux"):
         print "XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only (got '{target}')"
         return 1
-    val opt_level = if focused_native_build_arg_value(args, "--opt-level") != "":
-        focused_native_build_opt_level(args)
-    elif not target_profile.release:
+    val opt_level = if resolved_mode.opt_level_num == "0":
         0
-    elif backend == "cranelift":
+    elif resolved_mode.opt_level_num == "1":
+        1
+    elif resolved_mode.opt_level_num == "2":
         2
     else:
         3
@@ -208,6 +268,24 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     val old_lib_units = native_build_env_saved_v1("SIMPLE_NATIVE_LIBRARY_UNITS")
     val old_stage3_dynlib = native_build_env_saved_v1("SIMPLE_STAGE3_LIB_DYNLIB")
     val old_dynlib_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT")
+    val old_linker = native_build_env_saved_v1("SIMPLE_LINKER")
+    val old_lto = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO")
+    val old_dbg_storage = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE")
+    val old_dbg_info = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
+    val old_threads = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_THREADS")
+    val req_threads = _focused_last_arg_value_v1(args, "--threads")
+    if req_threads != "":
+        env_set("SIMPLE_NATIVE_BUILD_THREADS", req_threads)
+    val eff_lto = resolved_mode.lto
+    val eff_spy = if resolved_mode.spy == "off" and xray_enabled: "full_functions" else: resolved_mode.spy
+    val eff_dbg_storage = resolved_mode.debug_storage
+    val eff_dbg_info = resolved_mode.debug_info
+    val eff_linker = resolved_mode.linker_effective
+    env_set("SIMPLE_NATIVE_BUILD_LTO", eff_lto)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", eff_dbg_storage)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", eff_dbg_info)
+    env_set("SIMPLE_LINKER", resolved_native_mode_export_linker_env_v1(
+        resolved_mode, target, host_os(), host_arch()))
     val requested_mode = focused_native_build_arg_value(args, "--mode")
     val effective_cache_dir = focused_native_build_profile_cache_dir_v1(args, old_cache_dir, target_profile)
     val effective_receipt_dir = focused_native_build_receipt_dir_from_env_v1(
@@ -242,7 +320,7 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
 
     val effective_strip = focused_native_build_strip(args, exact_stage4_capsule)
-    val debug_info_override = if debug_requested: 1 elif target_profile.release: 0 else: 1
+    val debug_info_override = if eff_dbg_info != "none": 1 else: 0
     val execution = if val request = inspection:
         val inspected = match bootstrap_native_driver_with_backend_fixed_v1(
             focused_native_build_source_at(sources, 0),
@@ -263,11 +341,58 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
             backend_plugin_path,
             xray_enabled,
             xray_startup_consumer,
-            debug_info_override
+            debug_info_override,
+            focused_native_build_source_at(sources, 6),
+            focused_native_build_source_at(sources, 7),
+            focused_native_build_source_at(sources, 8),
+            focused_native_build_source_at(sources, 9),
+            target_profile.profile,
+            eff_lto,
+            eff_spy,
+            eff_dbg_info,
+            eff_dbg_storage,
+            eff_linker
         ):
             case Ok(driver): driver_inspect_native_surfaces_v1(driver, request)
             case Err(reason): Err(reason)
         FocusedNativeExecutionV1.Inspected(inspected)
+    elif args.contains("--no-startup-extensions"):
+        val prepared = bootstrap_native_driver_with_startup_policy_v1(
+            focused_native_build_source_at(sources, 0),
+            focused_native_build_source_at(sources, 1),
+            focused_native_build_source_at(sources, 2),
+            focused_native_build_source_at(sources, 3),
+            focused_native_build_source_at(sources, 4),
+            focused_native_build_source_at(sources, 5),
+            sources.len(),
+            entry,
+            output,
+            backend,
+            effective_strip,
+            target_profile.release,
+            opt_level,
+            focused_native_build_has_flag(args, "--no-borrow-check"),
+            target_profile.managed_build_phase,
+            backend_plugin_path,
+            xray_enabled,
+            xray_startup_consumer,
+            debug_info_override,
+            focused_native_build_source_at(sources, 6),
+            focused_native_build_source_at(sources, 7),
+            focused_native_build_source_at(sources, 8),
+            focused_native_build_source_at(sources, 9),
+            true,
+            target_profile.profile,
+            eff_lto,
+            eff_spy,
+            eff_dbg_info,
+            eff_dbg_storage,
+            eff_linker
+        )
+        val compiled = match prepared:
+            case Ok(driver): compiler_driver_run_compile(driver)
+            case Err(reason): CompileResult.RuntimeError(reason)
+        FocusedNativeExecutionV1.Compiled(compiled)
     else:
         FocusedNativeExecutionV1.Compiled(aot_native_project_with_backend_fixed_v2(
             focused_native_build_source_at(sources, 0),
@@ -288,7 +413,17 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
             backend_plugin_path,
             xray_enabled,
             xray_startup_consumer,
-            debug_info_override
+            debug_info_override,
+            focused_native_build_source_at(sources, 6),
+            focused_native_build_source_at(sources, 7),
+            focused_native_build_source_at(sources, 8),
+            focused_native_build_source_at(sources, 9),
+            target_profile.profile,
+            eff_lto,
+            eff_spy,
+            eff_dbg_info,
+            eff_dbg_storage,
+            eff_linker
         ))
     val active_receipt_dir = focused_native_build_receipt_dir_from_env_v1(
         env_get("SIMPLE_NATIVE_BUILD_RECEIPT_DIR"), target_profile, effective_cache_dir, xray_enabled)
@@ -308,6 +443,11 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     native_build_env_restore_v1("SIMPLE_NATIVE_LIBRARY_UNITS", old_lib_units)
     native_build_env_restore_v1("SIMPLE_STAGE3_LIB_DYNLIB", old_stage3_dynlib)
     native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_dynlib_explicit)
+    native_build_env_restore_v1("SIMPLE_LINKER", old_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", old_lto)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", old_dbg_storage)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", old_dbg_info)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_THREADS", old_threads)
 
     val output_restored = native_build_output_mode_restore(previous_output_mode)
     if not output_restored:

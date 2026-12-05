@@ -231,6 +231,27 @@ impl Value {
                     .collect();
                 format!("{}{{{}}}", class, parts.join(","))
             }
+            // Reference-class instances are keyed identically to value structs:
+            // the same canonical sorted-field form the `Value::Object` arm
+            // produces. Without this arm a `class`-keyed Dict keyed on
+            // `format!("{other:?}")` below, whose HashMap field order is
+            // randomized per instance -- two structurally equal class keys
+            // landed in different buckets, so a copied/equal class key missed
+            // lookups and memoization under-reported, even though `==` on the
+            // same pair is structural (residual of
+            // dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 on
+            // the interpreter lane). The snapshot under the read lock is a
+            // plain HashMap, exactly like the Object arm's `fields`.
+            Value::ClassInstance(instance) => {
+                let fields = instance.fields_snapshot();
+                let mut names: Vec<&String> = fields.keys().collect();
+                names.sort();
+                let parts: Vec<String> = names
+                    .into_iter()
+                    .map(|name| format!("{}={}", name, fields.get(name).unwrap().to_key_string()))
+                    .collect();
+                format!("{}{{{}}}", instance.class(), parts.join(","))
+            }
             Value::Enum {
                 enum_name,
                 variant,
@@ -540,7 +561,7 @@ impl Value {
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
                     .collect();
-                format!("{}({})", class, parts.join(", "))
+                format!("{}({})", crate::interpreter::flatten_owner_source_name(class), parts.join(", "))
             }
             Value::ClassInstance(instance) => {
                 let fields = instance.fields_snapshot();
@@ -548,7 +569,7 @@ impl Value {
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
                     .collect();
-                format!("{}({})", instance.class(), parts.join(", "))
+                format!("{}({})", crate::interpreter::flatten_owner_source_name(instance.class()), parts.join(", "))
             }
             Value::Enum {
                 enum_name,
@@ -602,7 +623,7 @@ impl Value {
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_debug_string()))
                     .collect();
-                format!("{}({})", class, parts.join(", "))
+                format!("{}({})", crate::interpreter::flatten_owner_source_name(class), parts.join(", "))
             }
             Value::Enum {
                 enum_name,
@@ -794,7 +815,7 @@ impl Value {
                 // same-named function of another module
                 // (seed_interp_cross_module_free_fn_collision_2026_11_06).
                 if let Some(class) = self.aggregate_class() {
-                    class == type_name
+                    crate::interpreter::class_identity_matches(class, type_name)
                 } else if let Value::Enum { enum_name, .. } = self {
                     enum_name == type_name
                 } else if matches!(self, Value::NativeFunction(_)) {

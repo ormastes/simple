@@ -1,0 +1,50 @@
+#!/bin/sh
+# Self-test for multiarch --arch dispatch and bootstrap_result.json evidence wiring.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT"
+
+fail() {
+    echo "FAIL check-multiarch-bootstrap-arch-dispatch: $*" >&2
+    exit 1
+}
+
+sh -n scripts/bootstrap/bootstrap-from-scratch.sh || fail "bootstrap-from-scratch.sh syntax error"
+
+HELP_OUT=$(timeout 15 sh scripts/bootstrap/bootstrap-from-scratch.sh --help 2>&1) || fail "--help failed"
+printf '%s\n' "$HELP_OUT" | grep -Fq -- '--arch=<triple>' || fail "--help output missing --arch=<triple>"
+
+set +e
+CONFLICT_OUT=$(SIMPLE_BOOTSTRAP_LIVE_TREE=1 timeout 15 sh scripts/bootstrap/bootstrap-from-scratch.sh --arch=x86_64 --target=simpleos-x86_64 2>&1)
+CONFLICT_RC=$?
+set -e
+[ "$CONFLICT_RC" -ne 0 ] || fail "--arch + --target conflict did not fail closed"
+printf '%s\n' "$CONFLICT_OUT" | grep -Fq 'cannot be combined' || fail "unexpected conflict diagnostic: $CONFLICT_OUT"
+
+set +e
+INVALID_OUT=$(SIMPLE_BOOTSTRAP_LIVE_TREE=1 timeout 15 sh scripts/bootstrap/bootstrap-from-scratch.sh --arch=bogus-arch 2>&1)
+INVALID_RC=$?
+set -e
+[ "$INVALID_RC" -ne 0 ] || fail "invalid --arch did not fail closed"
+printf '%s\n' "$INVALID_OUT" | grep -Fq 'unsupported target' || fail "unexpected invalid arch diagnostic: $INVALID_OUT"
+
+for lane in simpleos-x86_64 simpleos-i686 simpleos-aarch64 simpleos-armv7 simpleos-riscv64 simpleos-riscv32; do
+    grep -Fq "$lane)" scripts/bootstrap/bootstrap-from-scratch.sh || fail "missing lane $lane in bootstrap-from-scratch.sh"
+done
+
+grep -Fq '_write_cross_bootstrap_result' src/os/port/_BootstrapCross/cross_bootstrap_pipeline.spl \
+    || fail "cross_bootstrap_pipeline.spl missing _write_cross_bootstrap_result"
+grep -Fq 'bootstrap_result.json' src/os/port/_BootstrapCross/cross_bootstrap_pipeline.spl \
+    || fail "cross_bootstrap_pipeline.spl missing bootstrap_result.json emitter"
+
+grep -Fq 'arch: text = ""' src/lib/nogc_sync_mut/test_runner/test_runner_types.spl \
+    || fail "test_runner_types.spl missing TestOptions.arch"
+grep -Fq 'arg.starts_with("--arch=")' src/lib/nogc_sync_mut/test_runner/test_runner_args.spl \
+    || fail "test_runner_args.spl missing --arch= parser"
+grep -Fq '["test", "--arch={options.arch}"]' src/app/test_runner_new/test_runner_main.spl \
+    || fail "test_runner_main.spl missing --arch dispatch to os.cli.handle_os"
+grep -Fq 'return handle_os(os_args)' src/app/test_runner_new/test_runner_main.spl \
+    || fail "test_runner_main.spl missing handle_os(os_args) return"
+
+echo "PASS check-multiarch-bootstrap-arch-dispatch"

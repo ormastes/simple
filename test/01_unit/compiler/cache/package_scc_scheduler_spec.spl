@@ -3,13 +3,16 @@ use compiler.driver.cache.package_tldr_metadata.{
     ConfigVariantKeyV1, PackageSmfSectionV1, PackageTldrHeaderV1
 }
 use compiler.driver.cache.package_scc_scheduler.{
-    PackageCompileResultV1, package_scc_consume_index_schedule_v1,
-    package_scc_publication_batch_v1, package_scc_schedule_v1
+    PackageCompileResultV1, PackageSccWorkMetricsV1,
+    package_scc_consume_index_schedule_v1,
+    package_scc_publication_batch_v1, package_scc_schedule_v1,
+    package_scc_schedule_with_metrics_v1
 }
 use compiler.driver.cache.package_module_index.{
     PackageModuleIndexEntryV1, PackageModuleIndexGenerationV1
 }
 use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 
 fn scheduler_variant() -> ConfigVariantKeyV1:
     ConfigVariantKeyV1(
@@ -156,3 +159,164 @@ describe "deterministic SCC package scheduling":
         val partial = package_scc_publication_batch_v1(group, [b])
         expect(partial.valid).to_equal(false)
         expect(partial.reason).to_equal("partial-group-result")
+
+fn pkg_padded_name(index: i64) -> text:
+    if index < 10:
+        return "pkg-00{index}"
+    if index < 100:
+        return "pkg-0{index}"
+    "pkg-{index}"
+
+fn push_unique_text(items: [text], value: text) -> [text]:
+    if items.contains(value):
+        return items
+    var out = items
+    out.push(value)
+    out
+
+fn build_120_package_dag_cycle_graph(reverse_order: bool) -> [PackageTldrHeaderV1]:
+    val count = 120
+    var imports_by_idx: [[text]] = []
+    var dependents_by_idx: [[text]] = []
+    var i = 0
+    while i < count:
+        imports_by_idx.push([])
+        dependents_by_idx.push([])
+        i = i + 1
+
+    # Embed 4 three-package cycles at 0, 30, 60, 90
+    for base in [0, 30, 60, 90]:
+        val a = base
+        val b = base + 1
+        val c = base + 2
+        imports_by_idx[a] = push_unique_text(imports_by_idx[a], pkg_padded_name(b))
+        dependents_by_idx[b] = push_unique_text(dependents_by_idx[b], pkg_padded_name(a))
+        imports_by_idx[b] = push_unique_text(imports_by_idx[b], pkg_padded_name(c))
+        dependents_by_idx[c] = push_unique_text(dependents_by_idx[c], pkg_padded_name(b))
+        imports_by_idx[c] = push_unique_text(imports_by_idx[c], pkg_padded_name(a))
+        dependents_by_idx[a] = push_unique_text(dependents_by_idx[a], pkg_padded_name(c))
+
+    # Add DAG dependencies so all 120 packages are reachable from pkg-000
+    i = 3
+    while i < count:
+        val p1 = i - 1
+        val p3 = i - 3
+        imports_by_idx[i] = push_unique_text(imports_by_idx[i], pkg_padded_name(p1))
+        dependents_by_idx[p1] = push_unique_text(dependents_by_idx[p1], pkg_padded_name(i))
+        imports_by_idx[i] = push_unique_text(imports_by_idx[i], pkg_padded_name(p3))
+        dependents_by_idx[p3] = push_unique_text(dependents_by_idx[p3], pkg_padded_name(i))
+        if i >= 10 and (i % 10) == 0:
+            val p10 = i - 10
+            imports_by_idx[i] = push_unique_text(imports_by_idx[i], pkg_padded_name(p10))
+            dependents_by_idx[p10] = push_unique_text(dependents_by_idx[p10], pkg_padded_name(i))
+        i = i + 1
+
+    var headers: [PackageTldrHeaderV1] = []
+    if reverse_order:
+        i = count - 1
+        while i >= 0:
+            headers.push(scheduler_header(
+                pkg_padded_name(i),
+                canonical_identity_sort_texts(imports_by_idx[i]),
+                canonical_identity_sort_texts(dependents_by_idx[i])))
+            i = i - 1
+    else:
+        i = 0
+        while i < count:
+            headers.push(scheduler_header(
+                pkg_padded_name(i),
+                canonical_identity_sort_texts(imports_by_idx[i]),
+                canonical_identity_sort_texts(dependents_by_idx[i])))
+            i = i + 1
+    headers
+
+describe "O(H+E) indexed package SCC scheduler":
+    """
+    User-visible scheduling guarantees for large package graphs:
+    1. A 120-package DAG with embedded cycles schedules deterministically
+       regardless of header discovery order.
+    2. Work metrics (graph_visits, header_lookups) stay linearly bounded
+       by O(H + E).
+    3. Multi-package SCC index consumption preserves wave topology and
+       lexicographical tie-breaking.
+    """
+
+    it "schedules a 120-package DAG and cycle graph deterministically in linear O(H+E) work":
+        val forward_headers = build_120_package_dag_cycle_graph(false)
+        val reverse_headers = build_120_package_dag_cycle_graph(true)
+
+        val forward_res = package_scc_schedule_with_metrics_v1(
+            forward_headers, scheduler_variant(), ["pkg-000"])
+        val schedule = forward_res.0
+        val metrics = forward_res.1
+
+        val reverse_res = package_scc_schedule_with_metrics_v1(
+            reverse_headers, scheduler_variant(), ["pkg-000"])
+        val reverse_schedule = reverse_res.0
+
+        expect(schedule.valid).to_equal(true)
+        expect(schedule.reason).to_equal("ok")
+        expect(schedule.dirty_packages.len()).to_equal(120)
+        expect(schedule.groups.len()).to_equal(112)
+        expect(schedule.waves.len()).to_be_greater_than(10)
+        expect(schedule.waves[0].groups[0].members).to_equal(["pkg-000", "pkg-001", "pkg-002"])
+
+        expect(reverse_schedule.valid).to_equal(true)
+        expect(reverse_schedule.dirty_packages).to_equal(schedule.dirty_packages)
+        expect(reverse_schedule.groups.len()).to_equal(schedule.groups.len())
+        expect(reverse_schedule.waves.len()).to_equal(schedule.waves.len())
+        expect(reverse_schedule.waves[0].groups[0].identity).to_equal(
+            schedule.waves[0].groups[0].identity)
+
+        var wave_idx = 0
+        while wave_idx < schedule.waves.len():
+            expect(reverse_schedule.waves[wave_idx].groups.len()).to_equal(
+                schedule.waves[wave_idx].groups.len())
+            var grp_idx = 0
+            while grp_idx < schedule.waves[wave_idx].groups.len():
+                expect(reverse_schedule.waves[wave_idx].groups[grp_idx].identity).to_equal(
+                    schedule.waves[wave_idx].groups[grp_idx].identity)
+                grp_idx = grp_idx + 1
+            wave_idx = wave_idx + 1
+
+        expect(metrics.header_count).to_equal(120)
+        expect(metrics.edge_count).to_be_greater_than(120)
+        expect(metrics.scc_count).to_equal(schedule.groups.len())
+        expect(metrics.graph_visits).to_be_greater_than(0)
+        expect(metrics.header_lookups).to_be_greater_than(0)
+        expect(metrics.elapsed_us).to_be_greater_than(-1)
+
+        val work_unit = metrics.header_count + metrics.edge_count
+        expect(metrics.graph_visits).to_be_less_than(6 * work_unit + 1)
+        expect(metrics.header_lookups).to_be_less_than(4 * work_unit + 1)
+
+    it "consumes multi-package SCC index schedules across parallel and dependent waves":
+        val generation = PackageModuleIndexGenerationV1(
+            schema_version: 1,
+            producer_digest: sha256_text("producer"),
+            root_generation: "root-multi-v1",
+            scv_revision_id: "revision-multi-v1",
+            scv_commit_id: "commit-multi-v1",
+            scv_tree_id: "tree-multi-v1",
+            inventory_digest: sha256_text("inventory-multi"),
+            entries: [
+                index_entry("pkg-e", "pkg-e", "scc-top", ["pkg-c", "pkg-d"], []),
+                index_entry("pkg-c", "pkg-c", "scc-mid", ["pkg-a", "pkg-d"], ["pkg-e", "pkg-d"]),
+                index_entry("pkg-d", "pkg-d", "scc-mid", ["pkg-b", "pkg-c"], ["pkg-e", "pkg-c"]),
+                index_entry("pkg-a", "pkg-a", "scc-base-a", ["pkg-b"], ["pkg-b", "pkg-c"]),
+                index_entry("pkg-b", "pkg-b", "scc-base-a", ["pkg-a"], ["pkg-a", "pkg-d"]),
+                index_entry("pkg-f", "pkg-f", "scc-base-b", ["pkg-g"], ["pkg-g"]),
+                index_entry("pkg-g", "pkg-g", "scc-base-b", ["pkg-f"], ["pkg-f"])
+            ])
+        val consumed = package_scc_consume_index_schedule_v1(
+            generation, ["pkg-e", "pkg-g", "pkg-d", "pkg-b", "pkg-f", "pkg-c", "pkg-a"])
+        expect(consumed.valid).to_equal(true)
+        expect(consumed.reason).to_equal("ok")
+        expect(consumed.waves).to_equal([
+            ["pkg-a", "pkg-b", "pkg-f", "pkg-g"],
+            ["pkg-c", "pkg-d"],
+            ["pkg-e"]
+        ])
+        expect(consumed.package_order).to_equal([
+            "pkg-a", "pkg-b", "pkg-f", "pkg-g", "pkg-c", "pkg-d", "pkg-e"
+        ])

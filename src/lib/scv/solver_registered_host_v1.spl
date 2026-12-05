@@ -4,6 +4,7 @@ Candidate configuration is never passed here. Exact artifact bytes and metadata
 permit built-in proposal code to run, but no runtime owner attests the current
 process binary, so all outcomes remain explicitly unqualified.
 """
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.scv.solver_contract_v1.*
 use std.scv.solver_provider_registry_v1.*
@@ -12,6 +13,8 @@ use std.scv.solver_budget_v1.{solver_budget_host_v1}
 use std.scv.solver_source_v1.{SourceMergeInputV1}
 use std.scv.solver_simple_v1.{SourceSimpleMergeInputV1}
 use std.scv.solver_simple_host_v1.{SimpleSourceSolveV1, solve_simple_source_v1}
+use std.scv.solver_config_v1.{ConfigSolveV1, solve_config_v1}
+use std.scv.solver_validator_v1.{ValidatorReceiptV1, solver_execute_validators_v1}
 use std.scv.solver_db_adapters_v1.{DbSchemaSolveV1, DbRowsSolveV1, solve_db_schema_v1, solve_db_rows_v1}
 use std.scv.solver_db_rows_schema_v1.{DbRowsSchemaInputV1, DbRowsSchemaSolveV1, solve_db_rows_schema_v1}
 use std.scv.db_schema_identity_v2.{DbSchemaV2}
@@ -73,7 +76,7 @@ pub fn solve_registered_source_v1(root: text, accepted_lock_sha256: text, reques
         var solved = solve_source_v1(charged_request, accepted_policy, input)
         solved.result.logical_work = solved.result.logical_work + resolution.charged_work
         return solved
-    SourceSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, nil, [], resolution.charged_work, 0), inputs: input, candidate: nil)
+    SourceSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0), inputs: input, candidate: None)
 
 pub fn solve_registered_simple_source_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
         accepted_policy: SolverHostPolicyV1, input: SourceSimpleMergeInputV1, limits: SdnStrictLimitsV1) -> SimpleSourceSolveV1:
@@ -84,7 +87,7 @@ pub fn solve_registered_simple_source_v1(root: text, accepted_lock_sha256: text,
         var solved = solve_simple_source_v1(charged_request, accepted_policy, input)
         solved.result.logical_work = solved.result.logical_work + resolution.charged_work
         return solved
-    SimpleSourceSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, nil, [], resolution.charged_work, 0), inputs: input, candidate: nil)
+    SimpleSourceSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0), inputs: input, candidate: None)
 
 pub fn solve_registered_db_schema_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
         accepted_policy: SolverHostPolicyV1, base: DbSchemaV2, left: DbSchemaV2, right: DbSchemaV2,
@@ -96,8 +99,8 @@ pub fn solve_registered_db_schema_v1(root: text, accepted_lock_sha256: text, req
         var solved = solve_db_schema_v1(charged_request, accepted_policy, base, left, right)?
         solved.result.logical_work = solved.result.logical_work + resolution.charged_work
         return Ok(solved)
-    Ok(DbSchemaSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, nil, [], resolution.charged_work, 0),
-        base: base, left: left, right: right, proposal: nil))
+    Ok(DbSchemaSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0),
+        base: base, left: left, right: right, proposal: None))
 
 pub fn solve_registered_db_rows_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
         accepted_policy: SolverHostPolicyV1, state: MaterializedState, patch: DbPatch,
@@ -109,8 +112,8 @@ pub fn solve_registered_db_rows_v1(root: text, accepted_lock_sha256: text, reque
         var solved = solve_db_rows_v1(charged_request, accepted_policy, state, patch, accepted_config)?
         solved.result.logical_work = solved.result.logical_work + resolution.charged_work
         return Ok(solved)
-    Ok(DbRowsSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, nil, [], resolution.charged_work, 0),
-        state: state, patch: patch, preview: nil))
+    Ok(DbRowsSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0),
+        state: state, patch: patch, preview: None))
 
 pub fn solve_registered_db_rows_schema_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
         accepted_policy: SolverHostPolicyV1, input: DbRowsSchemaInputV1, limits: SdnStrictLimitsV1) -> DbRowsSchemaSolveV1:
@@ -121,9 +124,185 @@ pub fn solve_registered_db_rows_schema_v1(root: text, accepted_lock_sha256: text
         var solved = solve_db_rows_schema_v1(charged_request, accepted_policy, input)
         solved.result.logical_work = solved.result.logical_work + resolution.charged_work
         return solved
-    DbRowsSchemaSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, nil, [], resolution.charged_work, 0),
-        inputs: input, uid_edits: [], preview: nil)
+    DbRowsSchemaSolveV1(result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0),
+        inputs: input, uid_edits: [], preview: None)
+
+pub fn solve_registered_config_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
+        accepted_policy: SolverHostPolicyV1, base_sdn: text, left_sdn: text, right_sdn: text,
+        limits: SdnStrictLimitsV1) -> ConfigSolveV1:
+    val resolution = registered_request_resolution_v1(root, accepted_lock_sha256, request, accepted_policy, request.binding.domain, limits)
+    if resolution.status == "resolved-unqualified" and not resolution.execution_attested:
+        var charged_request = request
+        charged_request.logical_work_budget = request.logical_work_budget - resolution.charged_work
+        var solved = solve_config_v1(charged_request, accepted_policy, base_sdn, left_sdn, right_sdn)
+        solved.result.logical_work = solved.result.logical_work + resolution.charged_work
+        return solved
+    ConfigSolveV1(
+        result: solver_host_result_v1(request, accepted_policy, resolution.status, None, [], resolution.charged_work, 0),
+        base: None, left: None, right: None, candidate: None, candidate_sdn: "",
+        base_sdn: base_sdn, left_sdn: left_sdn, right_sdn: right_sdn
+    )
+
+pub fn solve_registered_validated_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
+        accepted_policy: SolverHostPolicyV1, base_text: text, candidate_text: text,
+        conflicts: [SolverConflictV1], limits: SdnStrictLimitsV1) -> SolveResultV1:
+    val resolution = registered_request_resolution_v1(root, accepted_lock_sha256, request, accepted_policy, request.binding.domain, limits)
+    if resolution.status != "resolved-unqualified":
+        return solver_host_result_v1(request, accepted_policy, resolution.status, None, conflicts, resolution.charged_work, 0)
+
+    val input_key = solver_result_key_v1(request, accepted_policy)
+    val retained = base_text.byte_len() + candidate_text.byte_len()
+    val work = resolution.charged_work + retained
+    if request.logical_work_budget < work or request.memory_budget < retained:
+        return solver_host_result_v1(request, accepted_policy, "resource_limited", None, conflicts, work, retained)
+
+    if conflicts.len() > 0:
+        return SolveResultV1(
+            request_id: request.request_id,
+            status: "conflicted",
+            candidate_root: None,
+            conflicts: conflicts,
+            required_checks: [],
+            input_binding: request.binding,
+            input_binding_key: input_key,
+            deterministic_result_key: "",
+            logical_work: work,
+            retained_input_bytes: retained,
+            complete_proposal: false,
+            validation_status: "conflicted",
+            execution_status: "registered-validated-v1"
+        )
+
+    if candidate_text == "":
+        return SolveResultV1(
+            request_id: request.request_id,
+            status: "needs_inputs",
+            candidate_root: None,
+            conflicts: [],
+            required_checks: [],
+            input_binding: request.binding,
+            input_binding_key: input_key,
+            deterministic_result_key: "",
+            logical_work: work,
+            retained_input_bytes: retained,
+            complete_proposal: false,
+            validation_status: "missing-candidate",
+            execution_status: "registered-validated-v1"
+        )
+
+    val receipts = solver_execute_validators_v1(request.binding.domain, candidate_text, base_text, accepted_policy)
+    if receipts.len() == 0:
+        return SolveResultV1(
+            request_id: request.request_id,
+            status: "needs_inputs",
+            candidate_root: None,
+            conflicts: [],
+            required_checks: [],
+            input_binding: request.binding,
+            input_binding_key: input_key,
+            deterministic_result_key: "",
+            logical_work: work,
+            retained_input_bytes: retained,
+            complete_proposal: false,
+            validation_status: "validators-unavailable",
+            execution_status: "registered-validated-v1"
+        )
+
+    var checks: [RequiredCheckV1] = []
+    var failed_conflicts: [SolverConflictV1] = []
+    var any_failed = false
+    var any_unavailable = false
+    for receipt in receipts:
+        checks.push(RequiredCheckV1(
+            check_id: receipt.check_id,
+            subject_digest: receipt.subject_digest,
+            required_producer_id: receipt.producer_id,
+            required_producer_lock: receipt.producer_lock
+        ))
+        if not receipt.passed or receipt.status != "passed":
+            if receipt.status == "unavailable":
+                any_unavailable = true
+            else:
+                any_failed = true
+            failed_conflicts.push(SolverConflictV1(
+                domain: request.binding.domain,
+                code: "VALIDATOR_FAILED:" + receipt.check_id,
+                subject: receipt.detail,
+                input_key: input_key
+            ))
+
+    if any_failed:
+        return SolveResultV1(
+            request_id: request.request_id,
+            status: "conflicted",
+            candidate_root: None,
+            conflicts: failed_conflicts,
+            required_checks: checks,
+            input_binding: request.binding,
+            input_binding_key: input_key,
+            deterministic_result_key: "",
+            logical_work: work,
+            retained_input_bytes: retained,
+            complete_proposal: false,
+            validation_status: "failed",
+            execution_status: "registered-validated-v1"
+        )
+
+    if any_unavailable:
+        return SolveResultV1(
+            request_id: request.request_id,
+            status: "needs_inputs",
+            candidate_root: None,
+            conflicts: failed_conflicts,
+            required_checks: checks,
+            input_binding: request.binding,
+            input_binding_key: input_key,
+            deterministic_result_key: "",
+            logical_work: work,
+            retained_input_bytes: retained,
+            complete_proposal: false,
+            validation_status: "needs_inputs",
+            execution_status: "registered-validated-v1"
+        )
+
+    val candidate_digest = sha256_u8_hex(candidate_text.bytes())
+    val det_key = sha256_text(
+        "scv-validated-result-v1" +
+        solver_frame_v1(input_key) +
+        solver_frame_v1(resolution.lock_sha256) +
+        solver_frame_v1(candidate_digest)
+    )
+    SolveResultV1(
+        request_id: request.request_id,
+        status: "proposed",
+        candidate_root: Some(candidate_digest),
+        conflicts: [],
+        required_checks: checks,
+        input_binding: request.binding,
+        input_binding_key: input_key,
+        deterministic_result_key: det_key,
+        logical_work: work,
+        retained_input_bytes: retained,
+        complete_proposal: true,
+        validation_status: "validated",
+        execution_status: "registered-validated-v1"
+    )
+
+pub fn solve_registered_config_validated_v1(root: text, accepted_lock_sha256: text, request: SolveRequestV1,
+        accepted_policy: SolverHostPolicyV1, base_sdn: text, left_sdn: text, right_sdn: text,
+        limits: SdnStrictLimitsV1) -> ConfigSolveV1:
+    var solved = solve_registered_config_v1(root, accepted_lock_sha256, request, accepted_policy, base_sdn, left_sdn, right_sdn, limits)
+    if solved.result.status == "cancelled" or solved.result.status == "resource_limited" or solved.result.status == "failed" or solved.result.status == "unsupported":
+        return solved
+    val validated = solve_registered_validated_v1(root, accepted_lock_sha256, request, accepted_policy,
+        base_sdn, solved.candidate_sdn, solved.result.conflicts, limits)
+    solved.result = validated
+    if validated.status != "proposed":
+        solved.candidate = None
+        solved.candidate_sdn = ""
+    solved
 
 export solver_registered_provider_preflight_v1
 export solve_registered_source_v1, solve_registered_simple_source_v1
 export solve_registered_db_schema_v1, solve_registered_db_rows_v1, solve_registered_db_rows_schema_v1
+export solve_registered_config_v1, solve_registered_validated_v1, solve_registered_config_validated_v1

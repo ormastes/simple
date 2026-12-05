@@ -1,0 +1,205 @@
+# @cover src/lib/nogc_sync_mut/script_cache/mod.spl 80%
+"""
+Unified Script Cache Facade Unit & Integration Specification.
+
+Verifies config-to-policy bridging (`ScriptCompileConfig` -> `ScriptCachePolicy` /
+`PackedLibPolicy`), format switching (`auto` / `smf` / `dynlib`), `.lsm` and
+grouped `dynlib` end-to-end packing from loaded SDN+CLI configuration, and
+fail-closed hostile web-page isolation.
+"""
+
+use std.spec.{describe, it, expect, assert_true, expect_not}
+use std.io_runtime.{
+    env_get_nullable,
+    env_set,
+    env_remove_process,
+    file_exists,
+    file_write,
+    getpid
+}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.script_cache.mod.{
+    ScriptCompileConfig,
+    ScriptCachePolicy,
+    PackedLibModuleInput,
+    PackedLibModCacheEntry,
+    script_compile_config_default,
+    script_compile_config_load_from_paths,
+    script_cache_policy_from_config,
+    script_cache_packed_policy_from_config,
+    script_cache_load_policy,
+    script_cache_resolve_format_v1,
+    script_lib_pack_with_config_v1,
+    script_lib_load_plan_v1
+}
+
+var _facade_compile_calls: i64 = 0
+var _facade_link_calls: i64 = 0
+
+fn _fc_reset():
+    _facade_compile_calls = 0
+    _facade_link_calls = 0
+
+fn _fc_test_root(tag: text) -> text:
+    "/tmp/simple_script_cache_facade_" + getpid().to_text() + "_" + tag
+
+fn _fc_restore_env(name: text, prev: text?):
+    match prev:
+        case Some(v):
+            env_set(name, v)
+        case None:
+            env_remove_process(name)
+
+fn _fc_clear_envs():
+    env_remove_process("SIMPLE_SCRIPT_FORMAT")
+    env_remove_process("SIMPLE_SCRIPT_BG_COMPILE")
+    env_remove_process("SIMPLE_SCRIPT_PACK_LIBS")
+
+fn _fc_mock_compile_smf(mod_in: PackedLibModuleInput, out_smf_path: text) -> i64:
+    _facade_compile_calls = _facade_compile_calls + 1
+    val tag_byte = (mod_in.module_name.byte_at(0) & 255).to_u8()
+    val payload: [u8] = [83u8, 77u8, 70u8, 0u8, 1u8, 0u8, tag_byte, (mod_in.module_sha256.len() & 255).to_u8()]
+    if file_write_bytes(out_smf_path, payload):
+        return 0
+    1
+
+fn _fc_mock_link_dynlib(lib_id: text, entries: [PackedLibModCacheEntry], out_dynlib_path: text) -> i64:
+    _facade_link_calls = _facade_link_calls + 1
+    val elf: [u8] = [127u8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8]
+    if file_write_bytes(out_dynlib_path, elf):
+        return 0
+    1
+
+fn _fc_sample_modules() -> [PackedLibModuleInput]:
+    [
+        PackedLibModuleInput(module_name: "app/core", source_path: "core.spl", module_sha256: "sha_core_v1", obj_path: ""),
+        PackedLibModuleInput(module_name: "app/util", source_path: "util.spl", module_sha256: "sha_util_v1", obj_path: "")
+    ]
+
+describe "script_cache.mod unified facade":
+    """Verifies SDN/CLI config loading, policy conversion, and switchable .lsm/dynlib packing."""
+    it "bridges ScriptCompileConfig into ScriptCachePolicy and PackedLibPolicy preserving every field":
+        var cfg = script_compile_config_default()
+        cfg.pack_libraries = false
+        cfg.background = false
+        cfg.cache_dir = "/tmp/custom_sc_dir"
+        cfg.leaf_script_bg_min_runs = 5
+        cfg.max_bg_workers = 4
+
+        val pol = script_cache_policy_from_config(cfg)
+        expect(pol.artifact_format).to_equal("auto")
+        expect_not(pol.pack_libraries)
+        expect_not(pol.background)
+        expect(pol.cache_dir).to_equal("/tmp/custom_sc_dir")
+        expect(pol.leaf_script_bg_min_runs).to_equal(5)
+        expect(pol.max_bg_workers).to_equal(4)
+        expect(pol.web_hostile_format).to_equal("jir_smf")
+
+        val ppol = script_cache_packed_policy_from_config(cfg)
+        expect(ppol.artifact_format).to_equal("auto")
+        expect_not(ppol.pack_libraries)
+        expect(ppol.cache_dir).to_equal("/tmp/custom_sc_dir")
+
+    it "loads policy directly from a repo_root config/script_compile.sdn and CLI flags":
+        """Tests repo_root SDN discovery combined with CLI override and hostile isolation."""
+        val prev_fmt = env_get_nullable("SIMPLE_SCRIPT_FORMAT")
+        val prev_bg = env_get_nullable("SIMPLE_SCRIPT_BG_COMPILE")
+        val prev_pack = env_get_nullable("SIMPLE_SCRIPT_PACK_LIBS")
+        _fc_clear_envs()
+
+        val root = _fc_test_root("load_policy")
+        dir_remove_all(root)
+        dir_create_all(root + "/config")
+        val sdn = "script_compile:\n  artifact_format: smf\n  pack_libraries: true\n  background: true\n  cache_dir: " + root + "/cache\n  leaf_script_bg_min_runs: 3\n  max_bg_workers: 2\n  web_hostile_format: jir_smf\n"
+        assert_true(file_write(root + "/config/script_compile.sdn", sdn))
+
+        val res = script_cache_load_policy(repo_root: root, cli_args: ["--no-script-bg-compile"])
+        _fc_restore_env("SIMPLE_SCRIPT_FORMAT", prev_fmt)
+        _fc_restore_env("SIMPLE_SCRIPT_BG_COMPILE", prev_bg)
+        _fc_restore_env("SIMPLE_SCRIPT_PACK_LIBS", prev_pack)
+
+        assert_true(res.is_ok())
+        match res:
+            case Ok(pol):
+                expect(pol.artifact_format).to_equal("smf")
+                assert_true(pol.pack_libraries)
+                expect_not(pol.background)
+                expect(pol.cache_dir).to_equal(root + "/cache")
+                expect(pol.leaf_script_bg_min_runs).to_equal(3)
+                expect(script_cache_resolve_format_v1(pol, "hostile_web_page", "")).to_equal("smf")
+                var auto_pol = pol
+                auto_pol.artifact_format = "auto"
+                expect(script_cache_resolve_format_v1(auto_pol, "hostile_web_page", "")).to_equal("jir_smf")
+                expect(script_cache_resolve_format_v1(auto_pol, "trusted_library", "")).to_equal("dynlib")
+                expect(script_cache_resolve_format_v1(auto_pol, "leaf_script", "")).to_equal("smf")
+            case Err(_):
+                assert_true(false)
+        dir_remove_all(root)
+
+    it "switches packed library output between .lsm and grouped dynlib from SDN+CLI config":
+        """Verifies end-to-end auto->.lsm, --script-format=dynlib, and hostile refusal."""
+        _fc_reset()
+        val prev_fmt = env_get_nullable("SIMPLE_SCRIPT_FORMAT")
+        val prev_bg = env_get_nullable("SIMPLE_SCRIPT_BG_COMPILE")
+        val prev_pack = env_get_nullable("SIMPLE_SCRIPT_PACK_LIBS")
+        _fc_clear_envs()
+
+        val root = _fc_test_root("pack_switch")
+        dir_remove_all(root)
+        dir_create_all(root)
+        val cfg_path = root + "/script_compile.sdn"
+        val sdn = "script_compile:\n  artifact_format: auto\n  pack_libraries: true\n  background: true\n  cache_dir: " + root + "/cache\n  leaf_script_bg_min_runs: 2\n  max_bg_workers: 2\n  web_hostile_format: jir_smf\n"
+        assert_true(file_write(cfg_path, sdn))
+
+        val auto_cfg_res = script_compile_config_load_from_paths(repo_config_path: cfg_path, user_config_path: root + "/missing_user.sdn", cli_args: [])
+        val dyn_cfg_res = script_compile_config_load_from_paths(repo_config_path: cfg_path, user_config_path: root + "/missing_user.sdn", cli_args: ["--script-format=dynlib"])
+
+        _fc_restore_env("SIMPLE_SCRIPT_FORMAT", prev_fmt)
+        _fc_restore_env("SIMPLE_SCRIPT_BG_COMPILE", prev_bg)
+        _fc_restore_env("SIMPLE_SCRIPT_PACK_LIBS", prev_pack)
+
+        assert_true(auto_cfg_res.is_ok())
+        assert_true(dyn_cfg_res.is_ok())
+
+        val mods = _fc_sample_modules()
+        match auto_cfg_res:
+            case Ok(auto_cfg):
+                val lsm_res = script_lib_pack_with_config_v1(
+                    auto_cfg, "mylib", mods, root + "/out", "1", "aarch64-unknown-linux-gnu",
+                    _fc_mock_compile_smf, _fc_mock_link_dynlib)
+                assert_true(lsm_res.ok)
+                expect(lsm_res.format).to_equal("smf")
+                assert_true(lsm_res.artifact_path.ends_with(".lsm"))
+                expect(_facade_compile_calls).to_equal(2)
+                expect(_facade_link_calls).to_equal(0)
+
+                val lsm_plan = script_lib_load_plan_v1("smf", lsm_res.artifact_path, ["app/core", "app/util"], lsm_res.digest, "1", "aarch64-unknown-linux-gnu")
+                assert_true(lsm_plan.ok)
+            case Err(_):
+                assert_true(false)
+
+        match dyn_cfg_res:
+            case Ok(dyn_cfg):
+                val dyn_res = script_lib_pack_with_config_v1(
+                    dyn_cfg, "mylib", mods, root + "/out", "1", "aarch64-unknown-linux-gnu",
+                    _fc_mock_compile_smf, _fc_mock_link_dynlib)
+                assert_true(dyn_res.ok)
+                expect(dyn_res.format).to_equal("dynlib")
+                expect(dyn_res.reused_modules).to_equal(2)
+                expect(dyn_res.rebuilt_modules).to_equal(0)
+                expect(_facade_compile_calls).to_equal(2)
+                expect(_facade_link_calls).to_equal(1)
+
+                val dyn_plan = script_lib_load_plan_v1("dynlib", dyn_res.artifact_path, ["app/core", "app/util"], dyn_res.digest, "1", "aarch64-unknown-linux-gnu")
+                assert_true(dyn_plan.ok)
+
+                val refused = script_lib_pack_with_config_v1(
+                    dyn_cfg, "untrusted_page", mods, root + "/out", "1", "aarch64-unknown-linux-gnu",
+                    _fc_mock_compile_smf, _fc_mock_link_dynlib, "hostile_web_page")
+                expect_not(refused.ok)
+                expect(refused.status).to_equal("refused")
+                expect(refused.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+            case Err(_):
+                assert_true(false)
+        dir_remove_all(root)

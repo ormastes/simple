@@ -5,7 +5,8 @@ export use std.gc_async_mut.gpu.browser_engine.simple_web_css_property_id.{CSS_P
 use std.gc_async_mut.gpu.browser_engine.simple_web_box_geometry_provenance.{
     web_box_geometry_capture_tokens, web_box_geometry_tokens_reason,
     web_fractional_capture_authored_decls}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, parse_percent_permille, gradient_has_length_stop, font_milli_of, font_milli_round_px, font_milli_store, grid_fr_number_micro, grid_fr_format_micro}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, parse_signed_leading_int, parse_percent_permille, gradient_has_length_stop, font_milli_of, font_milli_round_px, font_milli_store, grid_fr_number_micro, grid_fr_format_micro, svg_number_milli}
+use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
 
 fn sticky_top_inset_value(
     raw: text, parsed: i32, position_sticky: bool
@@ -234,6 +235,46 @@ fn _padding_integer_px_values(raw: text, maximum: i32, font_px: i32 = 16) -> [i3
             return []
         values.push(value)
     values
+
+# The sub-pixel rest (milli-px, 0..999) of one authored padding side on
+# Chrome's LayoutUnit grid (`99.25px` -> 250; whole px or a percentage -> 0),
+# from the same declarations `_resolve_authored_padding` reads; `initial` when
+# none sets that side. `side`: 0 top, 1 right, 2 bottom, 3 left.
+fn _resolve_authored_padding_side_milli(decl_tbl: [text], side: i32, initial: i32, font_px: i32 = 16) -> i32:
+    var out = initial
+    val horizontal = side == 1 or side == 3
+    val start = side == 0 or side == 3
+    val side_name = if side == 0: "padding-top" elif side == 1: "padding-right" elif side == 2: "padding-bottom" else: "padding-left"
+    val logical_name = if horizontal: (if start: "padding-inline-start" else: "padding-inline-end") else: (if start: "padding-block-start" else: "padding-block-end")
+    val pair_name = if horizontal: "padding-inline" else: "padding-block"
+    var index = 0
+    while index < decl_tbl.len():
+        val name = decl_tbl[index]
+        val raw = decl_tbl[index + 1]
+        var tok = ""
+        if name == "padding":
+            val values = _padding_integer_px_values(raw, 4, font_px)
+            if values.len() > 0:
+                val tokens = css_value_tokens(raw)
+                val n = tokens.len()
+                # CSS box shorthand: 1 = all, 2 = block inline, 3 = top inline
+                # bottom, 4 = top right bottom left.
+                val slot = if n == 4: side elif n == 3: (if side == 3: 1 else: side) elif n == 2: (if horizontal: 1 else: 0) else: 0
+                tok = tokens[slot]
+        elif name == side_name or name == logical_name:
+            if _padding_integer_px_values(raw, 1, font_px).len() == 1:
+                tok = raw
+        elif name == pair_name:
+            if _padding_integer_px_values(raw, 2, font_px).len() > 0:
+                val tokens = css_value_tokens(raw)
+                tok = if not start and tokens.len() >= 2: tokens[1] else: tokens[0]
+        if tok != "":
+            val whole = _padding_length_px(tok, font_px)
+            val exact = _decl_gap_exact_milli(tok, font_px)
+            val frac = if whole >= 0 and exact >= 0: exact - (whole as i64) * 1000 else: 0
+            out = if frac > 0 and frac < 1000: frac as i32 else: 0
+        index = index + 2
+    out
 
 fn _resolve_authored_padding(
     decl_tbl: [text], initial_top: i32, initial_right: i32,
@@ -621,6 +662,8 @@ fn decl_tbl_get_last_valid_nonnegative_px(
             val value = decl_tbl[i + 1].trim().lower()
             if (
                 parse_supported_nonnegative_px(value) >= 0 or
+                _decl_gap_exact_milli(value, 16) >= 0 or
+                _decl_gap_pair_exact_milli(value, 16).len() == 2 or
                 value == "initial" or value == "unset" or
                 value == "inherit"
             ):
@@ -817,7 +860,7 @@ fn _apply_decls_dispatch(
         css_probe_note()
         val z_index_decl = decl_tbl_get(decl_tbl, "z-index")
         if z_index_decl.len() > 0:
-            st.z_index = parse_int(z_index_decl)
+            st.z_index = parse_signed_leading_int(z_index_decl.trim())
     if css_prop_mask_has(mask, CSS_PROP_JUSTIFY_CONTENT):
         css_probe_note()
         val justify_content_decl = decl_tbl_get(decl_tbl, "justify-content")
@@ -842,11 +885,23 @@ fn _apply_decls_dispatch(
             st.gap_px = 0
             st.row_gap_px = 0
             st.column_gap_px = 0
+            st.column_gap_milli = 0
+            st.row_gap_milli = 0
         else:
-            val gv = parse_supported_nonnegative_px(gap_value)
+            val gap_exact = _decl_gap_exact_milli(gap_value, st.font_size)
+            val gv = if gap_exact >= 0: (gap_exact / 1000) as i32 else: parse_supported_nonnegative_px(gap_value)
+            st.column_gap_milli = if gap_exact >= 0: (gap_exact % 1000) as i32 else: 0
+            st.row_gap_milli = st.column_gap_milli
             st.gap_px = gv
             st.row_gap_px = gv
             st.column_gap_px = gv
+            val gap_pair = _decl_gap_pair_exact_milli(gap_value, st.font_size)
+            if gap_pair.len() == 2:
+                st.gap_px = (gap_pair[0] / 1000) as i32
+                st.row_gap_px = st.gap_px
+                st.row_gap_milli = (gap_pair[0] % 1000) as i32
+                st.column_gap_px = (gap_pair[1] / 1000) as i32
+                st.column_gap_milli = (gap_pair[1] % 1000) as i32
     if css_prop_mask_has(mask, CSS_PROP_FLEX_BASIS):
         css_probe_note()
         val flex_basis_decl = decl_tbl_get(decl_tbl, "flex-basis")
@@ -941,6 +996,10 @@ fn _apply_decls_dispatch(
         st.pad_r = padding_slot_px(resolved_pad_r)
         st.pad_b = padding_slot_px(resolved_pad_b)
         st.pad_l = padding_slot_px(resolved_pad_l)
+        st.pad_l_milli = _resolve_authored_padding_side_milli(decl_tbl, 3, st.pad_l_milli, st.font_size)
+        st.pad_t_milli = _resolve_authored_padding_side_milli(decl_tbl, 0, st.pad_t_milli, st.font_size)
+        st.pad_r_milli = _resolve_authored_padding_side_milli(decl_tbl, 1, st.pad_r_milli, st.font_size)
+        st.pad_b_milli = _resolve_authored_padding_side_milli(decl_tbl, 2, st.pad_b_milli, st.font_size)
         st.pad_t_pct = padding_slot_pct_milli(resolved_pad_t)
         st.pad_r_pct = padding_slot_pct_milli(resolved_pad_r)
         st.pad_b_pct = padding_slot_pct_milli(resolved_pad_b)
@@ -984,6 +1043,10 @@ fn _apply_decls_dispatch(
         st.width_px = 0
         st.height_px = 0
         st.pad_l = 0
+        st.pad_l_milli = 0
+        st.pad_t_milli = 0
+        st.pad_r_milli = 0
+        st.pad_b_milli = 0
         st.pad_t = 0
         st.pad_r = 0
         st.pad_b = 0
@@ -1146,6 +1209,16 @@ fn grid_expand_track_functions(raw: text) -> text:
         guard = guard + 1
     out
 
+# A decimal px number (`99.25`) -> `99.250px`, its thousandths kept; "" when
+# it is malformed, whole (the caller reads those) or below 1 px.
+fn grid_fractional_px_track(digits: text) -> text:
+    val milli = _padding_decimal_milli(digits)
+    if milli < 1000 or milli % 1000 == 0 or milli > 1000000000:
+        return ""
+    val frac = milli % 1000
+    val pad = if frac < 10: "00" elif frac < 100: "0" else: ""
+    "{milli / 1000}.{pad}{frac}px"
+
 fn normalized_grid_track_list(raw_declaration: text) -> text:
     val raw = grid_expand_track_functions(raw_declaration)
     val parts = raw.trim().split(" ")
@@ -1190,11 +1263,16 @@ fn normalized_grid_track_list(raw_declaration: text) -> text:
         val size = normalized_grid_positive_int(
             token.substring(0, token.byte_len() - 2)
         )
-        if size <= 0:
+        # A fractional px track (`99.25px`) keeps its fraction as
+        # `<whole>.<3 digits>px`; whole-px readers (`parse_int`) see its floor
+        # and `grid_px_track_exact_milli` its LayoutUnit (Chrome 159). A track
+        # below 1 px stays rejected.
+        val track = if size > 0: size.to_string() + "px" else: grid_fractional_px_track(token.substring(0, token.byte_len() - 2))
+        if track == "":
             return ""
         if normalized != "":
             normalized = normalized + " "
-        normalized = normalized + size.to_string() + "px"
+        normalized = normalized + track
     # A `0+` mark is dropped from a token start (never from inside `10+1fr`).
     if has_auto: normalized else: (" " + normalized).replace(" 0+", " ").trim()
 
@@ -1521,7 +1599,7 @@ fn _inset_token_is_auto(token: text) -> bool:
 
 fn _authored_inset_auto(
     previous_auto: bool, table: [text], longhand: text, inset_index: i32,
-    axis_shorthand: text, start_longhand: text
+    axis_shorthand: text, axis_index: i32, start_longhand: text
 ) -> bool:
     var is_auto = previous_auto
     val longhand_pos = decl_tbl_last_index(table, longhand)
@@ -1536,7 +1614,7 @@ fn _authored_inset_auto(
     val axis_pos = decl_tbl_last_index(table, axis_shorthand)
     if axis_pos >= 0 and axis_pos > longhand_pos:
         is_auto = _inset_token_is_auto(
-            nth_box_token(decl_tbl_get(table, axis_shorthand), 0))
+            nth_box_token(decl_tbl_get(table, axis_shorthand), axis_index))
     val start_pos = decl_tbl_last_index(table, start_longhand)
     val start_value = decl_tbl_get(table, start_longhand)
     if start_pos >= 0 and start_pos > longhand_pos and start_value.len() > 0:
@@ -1555,15 +1633,33 @@ fn apply_authored_style_metadata(
     st.scrollbar_width_none = previous.scrollbar_width_none
     st.display_inline_flex_authored = previous.display_inline_flex_authored
     st.pointer_events_none = previous.pointer_events_none
+    st.text_decoration_skip_ink_none = previous.text_decoration_skip_ink_none
+    st.min_width_milli = previous.min_width_milli
+    st.max_width_milli = previous.max_width_milli
+    st.inherit_font_size_nano = previous.inherit_font_size_nano
+    st = _apply_authored_font_size_nano(st, previous, table)
+    # A UA form control's `normal` line height is stood in for by the 1.2
+    # ratio sized for its 13.333px font (FORM_CONTROL_UA_LINE_HEIGHT_RATIO). Once
+    # the author changes the font size it is the face's own `normal` (Chrome
+    # 159: a 200px `<button>` label line is 230 px, not 240).
+    if previous.line_height_px == FORM_CONTROL_UA_LINE_HEIGHT_RATIO and previous.font_size == FORM_CONTROL_UA_FONT_SIZE_PX and previous.font_size_milli == FORM_CONTROL_UA_FONT_SIZE_MILLI and st.line_height_px == FORM_CONTROL_UA_LINE_HEIGHT_RATIO and decl_tbl_last_index(table, "line-height") < 0 and decl_tbl_last_index(table, "font") < 0 and (st.font_size != FORM_CONTROL_UA_FONT_SIZE_PX or st.font_size_milli != FORM_CONTROL_UA_FONT_SIZE_MILLI):
+        st.line_height_px = line_height_after_normal_keyword(st.line_height_px, _decl_has_measured_host_fonts())
     val pointer_events = decl_tbl_get(table, "pointer-events").trim().lower()
     if pointer_events.len() > 0 and pointer_events != "inherit":
         st.pointer_events_none = pointer_events == "none"
+    val skip_ink = decl_tbl_get(table, "text-decoration-skip-ink").trim().lower()
+    if skip_ink == "none" or skip_ink == "auto" or skip_ink == "all" or skip_ink == "initial":
+        st.text_decoration_skip_ink_none = skip_ink == "none"
     # Mirrors the left/top precedence in apply_decls: the longhand, then each
     # shorthand that appears after it.
     st.left_auto = _authored_inset_auto(
-        previous.left_auto, table, "left", 3, "inset-inline", "inset-inline-start")
+        previous.left_auto, table, "left", 3, "inset-inline", 0, "inset-inline-start")
     st.top_auto = _authored_inset_auto(
-        previous.top_auto, table, "top", 0, "inset-block", "inset-block-start")
+        previous.top_auto, table, "top", 0, "inset-block", 0, "inset-block-start")
+    st.right_auto = _authored_inset_auto(
+        previous.right_auto, table, "right", 1, "inset-inline", 1, "inset-inline-end")
+    st.bottom_auto = _authored_inset_auto(
+        previous.bottom_auto, table, "bottom", 2, "inset-block", 1, "inset-block-end")
     st.white_space_newline = previous.white_space_newline
     st.white_space_spaces_kept = previous.white_space_spaces_kept
     val white_space = decl_tbl_get(table, "white-space").trim().lower()
@@ -1607,6 +1703,40 @@ fn apply_authored_style_metadata(
         decl_tbl_last_index(table, "place-items") >= 0
     ):
         st.align_items_authored = true
+    val min_width_pos = decl_tbl_last_index(table, "min-width")
+    val min_inline_pos = decl_tbl_last_index(table, "min-inline-size")
+    val min_block_pos = decl_tbl_last_index(table, "min-block-size")
+    var min_width_tok = ""
+    if min_width_pos >= 0:
+        min_width_tok = decl_tbl_get(table, "min-width")
+    if logical_inline_is_height and min_block_pos > min_width_pos:
+        min_width_tok = decl_tbl_get(table, "min-block-size")
+    elif (not logical_inline_is_height) and min_inline_pos > min_width_pos:
+        min_width_tok = decl_tbl_get(table, "min-inline-size")
+    if min_width_tok.len() > 0:
+        val mw_trim = min_width_tok.trim().lower()
+        if mw_trim == "auto" or mw_trim == "none" or mw_trim.starts_with("-"):
+            st.min_width_milli = 0
+        elif mw_trim.contains("%") or mw_trim.ends_with("vw"):
+            st.min_width_milli = -1
+        else:
+            val mw_px = _decl_width_length_px(mw_trim, st.font_size)
+            val mw_frac = _decl_width_frac_milli(mw_trim, st.font_size, mw_px)
+            if mw_px >= 0 and mw_frac >= 0:
+                st.min_width_px = mw_px
+                st.min_width_milli = mw_frac
+            else:
+                st.min_width_milli = 0
+    elif decl_tbl_last_index(table, "width") >= 0:
+        val mw_width_raw = decl_tbl_get(table, "width")
+        val mw_width_implied = css_math_implied_min_px(mw_width_raw)
+        if mw_width_implied > 0 and st.min_width_px == mw_width_implied:
+            st.min_width_milli = 0
+    if decl_tbl_last_index(table, "max-width") >= 0:
+        val xw_trim = decl_tbl_get(table, "max-width").trim().lower()
+        val xw_px = _decl_width_length_px(xw_trim, st.font_size)
+        val xw_frac = if xw_trim.contains("%") or xw_trim.ends_with("vw") or xw_trim.starts_with("-"): -1 else: _decl_width_frac_milli(xw_trim, st.font_size, xw_px)
+        st.max_width_milli = if xw_frac > 0 and xw_px == st.max_width_px: xw_frac else: 0
     st
 
 fn _apply_decls_on_writing_mode(
@@ -1701,6 +1831,126 @@ fn apply_decls(st: Style, decls: text, em_base: i32) -> Style:
 # 13.333 px (`Simple` in a default field ends on column 43, 42 at 13 px).
 val FORM_CONTROL_UA_FONT_SIZE_PX: i32 = 13
 val FORM_CONTROL_UA_FONT_SIZE_MILLI: i32 = 13333
+# The same size as Chrome's float (`Style.font_size_nano`): html.css says
+# 13.333333px, f32 13.333333015441895, which device-scales to exactly 40 px
+# at 3x as Chrome's float size does (milli 13333 x 3 was 39.999).
+val FORM_CONTROL_UA_FONT_SIZE_NANO: i64 = 13333333015
+
+# A CSS size as Chrome's f32, in nano-px (exact: f32 spacing is far above
+# 1e-9 px for any font size).
+fn font_f32_nano(v: f64) -> i64:
+    val f: f32 = v as f32
+    ((f as f64) * 1000000000.0).round() as i64
+
+fn font_nano_f32(nano: i64) -> f32:
+    ((nano as f64) / 1000000000.0) as f32
+
+# The milli-px that stands for the f32 size `nano` when milli-px holds it
+# (13.0 -> 13000, f32(14.4) -> 14400), else its floor (13.33333302 -> 13333).
+fn font_nano_milli(nano: i64) -> i64:
+    val f = font_nano_f32(nano) as f64
+    val near = (f * 1000.0).round() as i64
+    if ((near as f64) / 1000.0) as f32 == font_nano_f32(nano): near else: (f * 1000.0).floor() as i64
+
+# True when no milli-px value is the f32 size `nano`, so it needs the nano
+# channel: 13.333333 does, 13.333 / 14.4 / 12.0 do not.
+fn font_nano_needs_channel(nano: i64) -> bool:
+    val near = ((font_nano_f32(nano) as f64) * 1000.0).round() as i64
+    ((near as f64) / 1000.0) as f32 != font_nano_f32(nano)
+
+# `nano` (a `Style.font_size_nano`) when it is still the size the style
+# carries (whole px + milli) and milli-px cannot hold it, else 0: a tag
+# default or a declaration that changed the size leaves no stale float.
+fn font_size_nano_of(nano: i64, font_size: i32, font_size_milli: i32) -> i64:
+    if nano <= 0 or not font_nano_needs_channel(nano):
+        return 0
+    val milli = font_nano_milli(nano)
+    if milli == font_milli_of(font_size, font_size_milli) as i64 and font_size == font_milli_round_px(milli as i32): nano else: 0
+
+# The leading decimal number of a CSS value (`13.333333px`, `0.9em`,
+# `110%`) as a double, as Chrome's tokenizer reads it; -1 when there is none.
+fn _css_leading_decimal(s: text) -> f64:
+    val n = s.byte_len()
+    var i = 0
+    var whole: i64 = 0
+    var digits = 0
+    while i < n and dec_val(s.substring(i, i + 1)) < 10:
+        whole = whole * 10 + dec_val(s.substring(i, i + 1)) as i64
+        digits = digits + 1
+        i = i + 1
+    var frac: i64 = 0
+    var scale: i64 = 1
+    if i < n and s.substring(i, i + 1) == ".":
+        i = i + 1
+        while i < n and dec_val(s.substring(i, i + 1)) < 10 and scale < 1000000000000:
+            frac = frac * 10 + dec_val(s.substring(i, i + 1)) as i64
+            scale = scale * 10
+            digits = digits + 1
+            i = i + 1
+    if digits == 0:
+        return -1.0
+    ((whole * scale + frac) as f64) / (scale as f64)
+
+# The px size token of a `font` shorthand (`400 13.333333px/1.2 Arial`) as a
+# double, or -1.
+fn _font_shorthand_px_decimal(s: text) -> f64:
+    for token in s.split(" "):
+        val size_part = token.split("/")[0]
+        if size_part.ends_with("px") and size_part.byte_len() > 2 and dec_val(size_part.substring(0, 1)) < 10:
+            return _css_leading_decimal(size_part)
+        if size_part.ends_with("px") and size_part.starts_with(".") and size_part.byte_len() > 3:
+            return _css_leading_decimal("0" + size_part)
+    -1.0
+
+# Chrome's float font size after the authored declarations
+# (`Style.font_size_nano`). A px `font-size` or sized `font` is f32(value);
+# an em / % one is f32(parent f32 x factor), the factor a double (Chrome
+# 159: 0.9em of 13.333333px is exactly 12.0 px, 12px and 0.9em paint the
+# same cells, 11.999999px does not); `inherit` takes the parent's; any other
+# authored size clears it, and no authored size keeps the tag default. When
+# the float decides the size, `font_size_milli` / `font_size` are re-derived
+# from it (0.9em of the UA font is 12000 milli, not 13333 x 0.9 = 11999).
+# An em / % child of a parent with no float, or a size above the render cap,
+# keeps the milli path unchanged.
+# bug=authored_font_size_sub_milli_3x_2026-12-05
+fn _apply_authored_font_size_nano(mut st: Style, previous: Style, table: [text]) -> Style:
+    var nano = previous.font_size_nano
+    val font_pos = decl_tbl_last_index(table, "font")
+    val size_pos = decl_tbl_last_index(table, "font-size")
+    val font_v = decl_tbl_get(table, "font").trim().lower()
+    val size_v = decl_tbl_get(table, "font-size").trim().lower()
+    val font_sets = font_pos >= 0 and (font_v == "inherit" or parse_font_shorthand_size_milli(font_v) > 0)
+    val size_sets = size_pos >= 0 and size_v != ""
+    val size_last = size_sets and (not font_sets or size_pos > font_pos)
+    val last_v = if size_last: size_v elif font_sets: font_v else: ""
+    var derived: f64 = -1.0
+    if last_v == "inherit":
+        nano = previous.inherit_font_size_nano
+    elif last_v != "":
+        nano = 0
+        if size_last and last_v.ends_with("px"):
+            derived = _css_leading_decimal(last_v)
+        elif not size_last:
+            derived = _font_shorthand_px_decimal(last_v)
+        elif (last_v.ends_with("%") or (last_v.ends_with("em") and not last_v.ends_with("rem"))) and previous.inherit_font_size_nano > 0:
+            val parent_milli = font_milli_of(previous.inherit_font_size, previous.inherit_font_size_milli) as i64
+            val factor_milli = svg_number_milli(last_v)
+            val old_milli = if last_v.ends_with("%"): parent_milli * factor_milli / 100000 else: parent_milli * factor_milli / 1000
+            # Only where the milli path derived this size from that parent.
+            if font_nano_milli(previous.inherit_font_size_nano) == parent_milli and old_milli == font_milli_of(st.font_size, st.font_size_milli) as i64:
+                val factor = _css_leading_decimal(last_v)
+                if factor > 0.0:
+                    val per = if last_v.ends_with("%"): factor / 100.0 else: factor
+                    derived = (font_nano_f32(previous.inherit_font_size_nano) as f64) * per
+    if derived > 0.0 and derived <= (FONT_RENDER_MAX_SIZE_PX as f64):
+        val d_nano = font_f32_nano(derived)
+        val d_milli = font_nano_milli(d_nano)
+        if d_milli > 0:
+            st.font_size_milli = font_milli_store(d_milli as i32)
+            st.font_size = font_milli_round_px(d_milli as i32)
+            nano = d_nano
+    st.font_size_nano = font_size_nano_of(nano, st.font_size, st.font_size_milli)
+    st
 # `normal` as a unitless ratio sentinel (-12 == 1.2), which resolves to the 15 px
 # line box Chrome reports at 13 px. The plain `normal` sentinel (0) is NOT used:
 # `style_line_h`'s fallback is `9 * (fs / 8)`, which yields 9 px at fs=13.
@@ -1713,6 +1963,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     var display_v = st.display
     var font_size_v = st.font_size
     var font_size_milli_v = st.font_size_milli
+    var font_size_nano_v = st.font_size_nano
     var font_family_v = st.font_family
     var pad_l_v = st.pad_l
     var pad_t_v = st.pad_t
@@ -1832,6 +2083,10 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
         display_v = "inline"
         st.bg = web_argb(255, 255, 0)
         fg_v = web_argb(0, 0, 0)
+    elif tag == "bdo":
+        # HTML UA sheet (Chrome 159 computed value): bdo { unicode-bidi:
+        # isolate-override }. With dir=rtl the run paints fully reversed.
+        st.unicode_bidi = "isolate-override"
     elif tag == "sub" or tag == "sup":
         # Selected medium-UA profile: `smaller` is 5/6 of the inherited size,
         # rounded half up. `line-height` is inherited like any other inline
@@ -1920,6 +2175,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
         display_v = if tag == "textarea": "inline-block" else: "inline"
         font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
         font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_nano_v = FORM_CONTROL_UA_FONT_SIZE_NANO
         line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
         if tag == "textarea":
             font_family_v = "monospace"
@@ -1952,6 +2208,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
         # Form controls do not inherit `font` from their ancestors.
         font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
         font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_nano_v = FORM_CONTROL_UA_FONT_SIZE_NANO
         line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
         font_family_v = "sans-serif"
         bold_v = false
@@ -2003,6 +2260,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     st.fg = fg_v
     st.font_size = font_size_v
     st.font_size_milli = font_size_milli_v
+    st.font_size_nano = font_size_nano_of(font_size_nano_v, font_size_v, font_size_milli_v)
     st.font_family = font_family_v
     st.line_height_px = line_height_v
     st.border_box = border_box_v
@@ -2045,8 +2303,16 @@ fn tag_defaults(st: Style, tag: text) -> Style:
     out.height_auto = st.height_auto
     out.left_auto = st.left_auto
     out.top_auto = st.top_auto
+    out.right_auto = st.right_auto
+    out.bottom_auto = st.bottom_auto
+    out.left_pct = st.left_pct
+    out.top_pct = st.top_pct
+    out.right_pct = st.right_pct
+    out.bottom_pct = st.bottom_pct
     out.left_milli = st.left_milli
     out.width_milli = st.width_milli
+    out.min_width_milli = st.min_width_milli
+    out.max_width_milli = st.max_width_milli
     out.top_milli = st.top_milli
     out.right_milli = st.right_milli
     out.bottom_milli = st.bottom_milli
@@ -2057,7 +2323,9 @@ fn tag_defaults(st: Style, tag: text) -> Style:
     out.display_inline_flex_authored = st.display_inline_flex_authored
     out.list_style_none = st.list_style_none
     out.pointer_events_none = st.pointer_events_none
+    out.text_decoration_skip_ink_none = st.text_decoration_skip_ink_none
     out.contain_size = st.contain_size
+    out.contain_layout = st.contain_layout
     out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
     out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
     out

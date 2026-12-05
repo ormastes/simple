@@ -4,8 +4,10 @@
 # Split out of simple_web_html_layout_renderer.spl, which re-exports every
 # name defined here.
 
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{compute_styles, extract_css_vw, SIMPLE_WEB_STICKY_TOP_AUTO, Style, split_top_level_commas, shadow_length_prefix, web_canvas_background_authored, build_ancestor_clip_cache, paint_clip_at, input_accepts_text_overlay, input_text_paint_plan, input_text_paint_plan_with_overlay, paint, paint_tiled, layout, web_html_layout_tree, LayoutResult, TextWrapCache, zero_i32_list, neg_one_i32_list, shifted_i32_list, empty_i32_lists, browser_layout_framebuffer_filled}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{_SimpleWebAnimationFrameIndex, _SimpleWebAnimationSchedule}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{_SimpleWebAnimationFrameIndex, _SimpleWebAnimationSchedule, _simple_web_hit_target_node}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_id}
 use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrEmbeddingConfig, DrawIrSourceInfo, draw_ir_batch_with_source, draw_ir_embedding_config}
@@ -84,6 +86,16 @@ pub fn simple_web_layout_hit_test_index(
     index: SimpleWebLayoutHitIndex, x: i32, y: i32
 ) -> text:
     _simple_web_hit_target_key(
+        index.nodes, index.styles, index.child_index, index.boxes,
+        index.width, index.height, x, y
+    )
+
+# reason: mirrors sibling simple_web_layout_hit_test_index(index, x, y) pixel hit coordinates and node index
+# @allow(primitive_api)
+pub fn simple_web_layout_hit_test_index_node(
+    index: SimpleWebLayoutHitIndex, x: i32, y: i32
+) -> i32:
+    _simple_web_hit_target_node(
         index.nodes, index.styles, index.child_index, index.boxes,
         index.width, index.height, x, y
     )
@@ -185,9 +197,8 @@ fn _simple_web_scrolled_layout(
                 has_sticky_ancestor[parent] or styles[parent].position_sticky
             else:
                 false
-            shifted_by[node_index] = (
-                shifted_by[node_index] + inherited_delta
-            )
+            val next_y = shifted_by[node_index] + inherited_delta
+            shifted_by[node_index] = next_y
             var own_delta = 0
             val style = styles[node_index]
             if (
@@ -270,15 +281,34 @@ fn _simple_web_element_scrolled_layout(
             )
         )
     # A viewport-fixed descendant does not move with an element scrollport.
-    # The current paint path has one translated layout box per descendant,
-    # so reject that tree until fixed containing blocks are represented.
-    var inside: [bool] = [false; nodes.len()]
+    # For positioned descendants whose containing block lies inside `selected`,
+    # scroll membership follows the containing-block chain rather than the DOM
+    # parent chain (so an abspos box escaping a static scroller stays fixed to
+    # its outer CB, while a fixed box inside a transformed/contained CB scrolls
+    # with that CB).
+    var dom_inside: [bool] = [false; nodes.len()]
+    var scrolls: [bool] = [false; nodes.len()]
+    var abs_cb_below: [i32] = [-1; nodes.len()]
+    var fixed_cb_below: [i32] = [-1; nodes.len()]
+    var chain_parents: [i32] = [-1; nodes.len()]
     var scan_index = 0
     while scan_index < nodes.len():  # cpu-lane-loop-ok: one parent-first descendant preflight, bounded by node count
         val parent = nodes[scan_index].parent as i32
+        var cur_abs_cb = -1
+        var cur_fixed_cb = -1
         if parent >= 0:
-            inside[scan_index] = parent == selected or inside[parent]
-            if inside[scan_index] and styles[scan_index].position_fixed:
+            dom_inside[scan_index] = parent == selected or dom_inside[parent]
+            cur_abs_cb = abs_cb_below[parent]
+            cur_fixed_cb = fixed_cb_below[parent]
+            val st = styles[scan_index]
+            val chain_parent = if st.position_fixed:
+                cur_fixed_cb
+            elif st.position_absolute:
+                cur_abs_cb
+            else:
+                parent
+            chain_parents[scan_index] = chain_parent
+            if st.position_fixed and dom_inside[scan_index] and chain_parent < 0:
                 return _SimpleWebElementScrolledLayout(
                     boxes: boxes, selected_index: -1,
                     state: SimpleWebElementScrollState(
@@ -289,6 +319,18 @@ fn _simple_web_element_scrolled_layout(
                         degrade_detail: ""
                     )
                 )
+            scrolls[scan_index] = if chain_parent >= 0:
+                chain_parent == selected or scrolls[chain_parent]
+            else:
+                false
+        abs_cb_below[scan_index] = if style_establishes_abs_containing_block(styles[scan_index]):
+            scan_index
+        else:
+            cur_abs_cb
+        fixed_cb_below[scan_index] = if style_establishes_fixed_containing_block(styles[scan_index]):
+            scan_index
+        else:
+            cur_fixed_cb
         scan_index = scan_index + 1
     val descendants = _html_draw_ir_descendant_bottom(nodes, styles, boxes)
     val inner_bottom = (
@@ -324,44 +366,45 @@ fn _simple_web_element_scrolled_layout(
     var i = 0
     while i < nodes.len():  # cpu-lane-loop-ok: one top-down descendant translation and sticky pass, bounded by node count
         val parent = nodes[i].parent as i32
-        if parent >= 0:
-            if inside[i]:
-                val inherited = sticky_subtree_delta[parent]
-                val shifted_y = (
-                    boxes.by[i].to_i64() - resolved + inherited.to_i64()
+        val chain_parent = chain_parents[i]
+        if parent >= 0 and scrolls[i] and chain_parent >= 0:
+            val inherited = sticky_subtree_delta[chain_parent]
+            val shifted_y = (
+                boxes.by[i].to_i64() - resolved + inherited.to_i64()
+            )
+            shifted_by[i] = _html_draw_ir_saturated_i32(shifted_y)
+            inner_scroll_ancestor[i] = if chain_parent == selected:
+                false
+            else:
+                inner_scroll_ancestor[chain_parent] or
+                styles[chain_parent].overflow_auto_y or
+                styles[chain_parent].overflow_scroll_y or
+                styles[chain_parent].overflow_hidden
+            var own_delta = 0
+            if (
+                styles[i].position_sticky and
+                styles[i].top_px != SIMPLE_WEB_STICKY_TOP_AUTO and
+                not inner_scroll_ancestor[i]
+            ):
+                val sticky_top = (
+                    boxes.by[selected].to_i64() +
+                    styles[selected].border_t.to_i64() +
+                    styles[i].top_px.to_i64()
                 )
-                shifted_by[i] = _html_draw_ir_saturated_i32(shifted_y)
-                inner_scroll_ancestor[i] = if parent == selected:
-                    false
-                else:
-                    inner_scroll_ancestor[parent] or
-                    styles[parent].overflow_auto_y or
-                    styles[parent].overflow_hidden
-                var own_delta = 0
-                if (
-                    styles[i].position_sticky and
-                    styles[i].top_px != SIMPLE_WEB_STICKY_TOP_AUTO and
-                    not inner_scroll_ancestor[i]
-                ):
-                    val sticky_top = (
-                        boxes.by[selected].to_i64() +
-                        styles[selected].border_t.to_i64() +
-                        styles[i].top_px.to_i64()
-                    )
-                    val parent_bottom = (
-                        shifted_by[parent].to_i64() +
-                        boxes.bh[parent].to_i64() -
-                        styles[parent].border_b.to_i64() -
-                        boxes.bh[i].to_i64()
-                    )
-                    var target_y = sticky_top
-                    if target_y > parent_bottom:
-                        target_y = parent_bottom
-                    if target_y > shifted_by[i].to_i64():
-                        val sticky_y = _html_draw_ir_saturated_i32(target_y)
-                        own_delta = sticky_y - shifted_by[i]
-                        shifted_by[i] = sticky_y
-                sticky_subtree_delta[i] = inherited + own_delta
+                val parent_bottom = (
+                    shifted_by[parent].to_i64() +
+                    boxes.bh[parent].to_i64() -
+                    styles[parent].border_b.to_i64() -
+                    boxes.bh[i].to_i64()
+                )
+                var target_y = sticky_top
+                if target_y > parent_bottom:
+                    target_y = parent_bottom
+                if target_y > shifted_by[i].to_i64():
+                    val sticky_y = _html_draw_ir_saturated_i32(target_y)
+                    own_delta = sticky_y - shifted_by[i]
+                    shifted_by[i] = sticky_y
+            sticky_subtree_delta[i] = inherited + own_delta
         i = i + 1
     val shifted = LayoutResult(
         bx: boxes.bx, by: shifted_by, bw: boxes.bw, bh: boxes.bh,
@@ -620,8 +663,9 @@ val CSS_ANIMATION_MIN_TIME_MS: i64 = -9223372036854775808
 fn _css_animation_iteration_count(raw: text) -> f64:
     if raw == "infinite":
         return -1.0
-    if val parsed = parse_animation_iteration_number_token(raw):
-        return parsed
+    val parsed_opt = parse_animation_iteration_number_token(raw)
+    if parsed_opt.is_some():
+        return parsed_opt ?? 1.0
     1.0
 
 fn _css_animation_add_ms_no_wrap(base_ms: i64, delta_ms: i64) -> i64:

@@ -1,0 +1,74 @@
+#!/bin/sh
+# Run bootstrap tool fixtures against their actual Linux runtime owners.
+set -eu
+
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+if [ "$(host_os)" != linux ]; then
+    echo 'Bootstrap owner fixtures require a native Linux host.' >&2
+    exit 2
+fi
+case "$#:${1:-}" in
+    1:--sdl-core|2:--rust-archive) ;;
+    *)
+        echo 'Usage: check-bootstrap-owner-fixtures.shs --sdl-core | --rust-archive ARCHIVE' >&2
+        exit 2
+        ;;
+esac
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime="$root/src/runtime"
+work=$(mktemp -d "${TMPDIR:-/tmp}/simple-bootstrap-owners.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+cc=${CC:-clang}
+
+if [ "$1" = --sdl-core ]; then
+    "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections -I"$runtime" \
+        -c "$runtime/runtime.c" -o "$work/core.o"
+    "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections -I"$runtime" \
+        "$runtime/test/bootstrap_tools_sdl_core_selfcheck.c" "$work/core.o" \
+        -Wl,--gc-sections -lm -lpthread -ldl -o "$work/sdl"
+    SDL_VIDEODRIVER=dummy timeout 30 "$work/sdl"
+    exit
+fi
+
+archive=$2
+if [ ! -r "$archive" ]; then
+    printf 'Unreadable Rust runtime archive %s\n' "$archive" >&2
+    exit 2
+fi
+# These ABI exports must be unique. Check the actual production members before
+# linking so an archive using a C string owner cannot satisfy the Rust tests.
+if ! nm -Ag --defined-only "$archive" > "$work/symbols" 2> "$work/nm-errors"; then
+    tail -20 "$work/nm-errors" >&2
+    exit 1
+fi
+awk '
+    $2 ~ /^[TW]$/ && $3 ~ /^(rt_string_(data|free|len|new)|rt_native_build|rt_shared_parse_cell_read_v1|rt_dir_is_real_no_follow|spl_thread_current_id)$/ {
+        print
+        count[$3]++
+        total++
+    }
+    END {
+        if (total != 8) exit 1
+        for (symbol in count) if (count[symbol] != 1) exit 1
+    }
+' "$work/symbols" > "$work/owners"
+for symbol in rt_string_data rt_string_free rt_string_len rt_string_new; do
+    grep -E "[.]simple_runtime[.].* T $symbol$" "$work/owners" >/dev/null
+done
+grep -E 'runtime_secure_staging[.]o:.* T rt_shared_parse_cell_read_v1$' "$work/owners" >/dev/null
+grep -E 'runtime_bootstrap_linux_provider[.]o:.* T rt_dir_is_real_no_follow$' "$work/owners" >/dev/null
+grep -E 'runtime_bootstrap_linux_provider[.]o:.* T spl_thread_current_id$' "$work/owners" >/dev/null
+grep -E '[.]simple_compiler[.].* T rt_native_build$' "$work/owners" >/dev/null
+cat "$work/owners"
+
+"$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections -I"$runtime" -fuse-ld=lld -Wl,--gc-sections \
+    "$runtime/test/bootstrap_linux_provider_selfcheck.c" "$archive" -ldl -lm -lpthread -o "$work/linux-provider"
+TMPDIR="$work" timeout 30 "$work/linux-provider"
+
+"$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections -I"$runtime" -fuse-ld=lld -Wl,--gc-sections \
+    "$runtime/test/bootstrap_tools_sqlite_owner_selfcheck.c" "$runtime/runtime_sqlite.c" "$archive" \
+    -lsqlite3 -ldl -lm -lpthread -o "$work/sqlite-owner"
+timeout 30 "$work/sqlite-owner"

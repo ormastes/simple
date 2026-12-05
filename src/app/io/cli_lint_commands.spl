@@ -22,7 +22,7 @@ use lazy compiler.tools.fix.perf_safe_edit_service_v1.{commit_perf_safe_edits_fo
 use lazy compiler.tools.fix.main.{collect_fixes_from_source, FixToolApplicator, apply_fixes_to_disk, fix_read_source}
 use lazy compiler.tools.fix.engine.{fix_filter_by_code, fix_validate, fix_outcome_diff, snapshots_from_sources}
 use lazy compiler.tools.fix.rules.impl_.lint_simd.{check_simd_opportunities, easyfix_id_text, easyfix_description_text}
-use lazy compiler.tools.fix.rules.{check_short_grammar_refactor}
+use lazy compiler.tools.fix.rules.impl_.lint_short_grammar.{check_short_grammar_refactor}
 use lazy compiler.tools.fix.rules.impl_.lint_nil_unsafe.{check_nil_unsafe}
 use lazy compiler.tools.fix.rules.impl_.lint_unexported_primitive_pub.{check_unexported_primitive_pub, PrivPubScope, PrivPubScanMode, RepoFileCount}
 use lazy compiler.tools.fix.rules.impl_.lint_single_prim_unit.{check_single_prim_unit}
@@ -33,6 +33,7 @@ use std.tooling.easy_fix.types.{EasyFix, easyfix_id, easyfix_description, easyfi
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 use std.nogc_sync_mut.io.mod_stub.{is_dir}
 use app.io.source_discovery.{discover_spl_files, source_path_identity}
+use app.io.cli_mcp_perf_lint.{cli_run_mcp_perf_lint_warnings}
 use app.io.cli_ops.{_cli_eprint, _cli_process_run, _cli_run_workspace_root_guard}
 use app.io.cli_ops.{cli_kernel_executable_path, cli_env_get}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
@@ -48,6 +49,25 @@ use common.text.{escape_json}
 
 fn _lint_positive_int_ok(raw: text) -> bool:
     (raw.trim().to_i64() ?? 0) > 0
+
+fn _host_access_rule_explanation(code_u: text) -> text:
+    if code_u == "HOST-ACCESS-001":
+        return "Unauthorized host OS access outside an approved SoSIX provider or startup adapter. Route through std.nogc_async_mut.sosix.* or std.io_runtime."
+    if code_u == "HOST-ACCESS-002":
+        return "Unauthorized hardware/device/MMIO/port/asm access outside an approved HAL provider or startup adapter. Route through baremetal.mmio / volatile_ops / rt_hal."
+    if code_u == "HOST-ACCESS-003":
+        return "Unclassified foreign symbol or unbounded dynamic lookup / function pointer. Classify the origin or bind a bounded provider registry."
+    if code_u == "HOST-ACCESS-004":
+        return "Invalid, unknown, or copied @host_access grant ID. Tags reference config/policy/host_access_policy.sdn and confer zero authority outside their bound owner."
+    if code_u == "HOST-ACCESS-005":
+        return "Execution domain or target mismatch for @host_access grant (e.g. build_host vs target_runtime or x86_64-linux-gnu vs baremetal)."
+    if code_u == "HOST-ACCESS-006":
+        return "Phase or permitted_entry violation (e.g. pre_runtime early mapping called post-handoff, or pure launch plan performing I/O)."
+    if code_u == "HOST-ACCESS-007":
+        return "Expired temporary migration waiver. Migrate callers to the SoSIX/HAL facade or obtain reviewed extension."
+    if code_u == "HOST-ACCESS-008":
+        return "Public portable API leaks raw handle/MMIO pointer type (RawFd, RawHandle, MmioPtr, UnsafeRawPtr, LibcHandle). Expose typed SoSIX/HAL contracts instead."
+    "SoSIX/HAL host-access policy family (HOST-ACCESS-001..008); see doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md."
 
 fn _args_requests_json(args: [text]) -> bool:
     var i = 0
@@ -182,7 +202,7 @@ pub fn lint_option_error(args: [text]) -> text:
         other_count = other_count + 1
         # --wm-lane enables the default-off WM/GUI/web/2D portable-lane
         # dependency boundary rule (wm_lane_boundary) and nothing else.
-        if arg == "--deny-all" or arg == "--warn-all" or arg == "--json" or arg == "--fix" or arg == "--fix-all" or arg == "--fix-dry-run" or arg == "--fix-safe" or arg == "--changed" or arg == "--mcp-perf" or arg == "--all" or arg == "--simd" or arg == "--fast" or arg == "--wm-lane" or arg == "--gpu-2d-perf":
+        if arg == "--deny-all" or arg == "--warn-all" or arg == "--json" or arg == "--fix" or arg == "--fix-all" or arg == "--fix-dry-run" or arg == "--fix-safe" or arg == "--changed" or arg == "--mcp-perf" or arg == "--all" or arg == "--simd" or arg == "--fast" or arg == "--quick" or arg == "--analytic" or arg == "--wm-lane" or arg == "--gpu-2d-perf" or arg == "--host-access":
             continue
         if arg == "--format":
             expect_format_val = true
@@ -450,6 +470,14 @@ pub fn run_lint_command(args: [text]) -> i64:
                     print(format_perf_rule_explanation_text_v1(exp))
                 return 0
             case None:
+                val code_u = lint_policy.explain_code.trim().upper()
+                if code_u.starts_with("HOST-ACCESS-") or code_u == "HOST_ACCESS":
+                    val msg = _host_access_rule_explanation(code_u)
+                    if json_output:
+                        print "{{\"rule_code\":\"{escape_json(code_u)}\",\"family\":\"host_access\",\"explanation\":\"{escape_json(msg)}\"}}"
+                    else:
+                        print "{code_u} (host_access): {msg}"
+                    return 0
                 val exp_err = "unknown rule code for --explain: " + lint_policy.explain_code
                 if json_output:
                     print "{{\"type\":\"lint-error\",\"message\":\"{escape_json(exp_err)}\"}"
@@ -501,9 +529,13 @@ pub fn run_lint_command(args: [text]) -> i64:
             if gate.exit != 0:
                 exit_code = 1
 
+    # MCP001-MCP004 warnings are folded into the run receipt below, so the
+    # human summary reports them instead of "Lint passed" next to rc=1.
+    var mcp_perf_warnings: u32 = 0u32
     if run_mcp_perf:
-        _cli_eprint("Error: --mcp-perf is unavailable until its repository scanner has a production owner")
-        exit_code = 1
+        mcp_perf_warnings = cli_run_mcp_perf_lint_warnings(files)
+        if mcp_perf_warnings > 0u32:
+            exit_code = 1
         if files.len() == 0:
             return exit_code
 
@@ -518,9 +550,9 @@ pub fn run_lint_command(args: [text]) -> i64:
         print "  - Collection performance anti-patterns (COLL001-COLL008)"
         print "  - Duplicate typed arguments (DTYP001)"
         print "  - Bare primitive types in public APIs"
-        print "  - MCP performance lint fails closed until its repository scanner has a production owner"
+        print "  - MCP wrapper, hot-path, and invalidation regressions MCP001-MCP004 (--mcp-perf)"
         print "  - SIMD vectorisation opportunities L-SIMD-001..011 (--simd, info only)"
-        print "  - Repository UI/hot-loop gates; MCP performance currently fails closed (--all)"
+        print "  - Repository UI/hot-loop gates plus MCP performance (--all)"
         print "Use 'simple fix' to apply source changes."
         return 1
 
@@ -754,7 +786,7 @@ pub fn run_lint_command(args: [text]) -> i64:
         lint_policy, run_mcp_perf,
         lint_files.len() as u32, completed_files, not_linted_files as u32,
         timed_out_files, hard_failed_files,
-        diagnostic_files, error_files, warning_files,
+        diagnostic_files + mcp_perf_warnings, error_files, warning_files + mcp_perf_warnings,
         exempt_mask_lo, exempt_mask_hi, budget_exhausted, lint_files.join("|")
     )
     set_active_cli_perf_profile_v1(None)

@@ -11,6 +11,7 @@
 # transitively loaded when os.crypto.rsa is imported.
 
 use std.common.jwt.encode.{base64url_encode, base64url_decode, base64url_encode_bytes, base64url_decode_to_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
 use os.crypto.rsa.{rsa_sha256_sign, rsa_sha256_verify}
 use os.crypto.ecdsa_p256.{ecdsa_p256_sign_fixed, ecdsa_p256_verify_fixed}
 
@@ -169,8 +170,8 @@ fn _jwt_sha256_bytes(bytes: list) -> list:
 fn _jwt_text_to_bytes(s: text) -> list:
     var result = []
     var i = 0
-    while i < s.length():
-        result.push(s.char_code_at(i) & 0xFF)
+    while i < s.byte_len():
+        result.push((s.byte_at(i) as i64) & 0xFF)
         i = i + 1
     result
 
@@ -250,12 +251,12 @@ fn constant_time_compare_bytes(a: list, b: list) -> bool:
 
 # Constant-time text comparison (prevent timing attacks on JWT signatures)
 fn constant_time_compare(a: text, b: text) -> bool:
-    if a.length() != b.length():
+    if a.byte_len() != b.byte_len():
         return false
     var acc = 0
     var i = 0
-    while i < a.length():
-        acc = acc | (a.char_code_at(i) ^ b.char_code_at(i))
+    while i < a.byte_len():
+        acc = acc | ((a.byte_at(i) as i64) ^ (b.byte_at(i) as i64))
         i = i + 1
     acc == 0
 
@@ -267,8 +268,8 @@ fn constant_time_compare(a: text, b: text) -> bool:
 fn _u8_list_from_text(s: text) -> [u8]:
     var result: [u8] = []
     var i = 0
-    while i < s.length():
-        result.push(s.char_code_at(i).to_u8())
+    while i < s.byte_len():
+        result.push(s.byte_at(i))
         i = i + 1
     result
 
@@ -407,5 +408,41 @@ fn jwt_verify_es256(compact: text, spki: [u8]) -> Result<text, text>:
     val valid = ecdsa_p256_verify_fixed(spki, signing_input, sig)
     if not valid:
         return Err("ECDSA signature verification failed")
+    val payload_json = base64url_decode(payload_b64)
+    Ok(payload_json)
+
+# Sign with EdDSA (Ed25519).
+# seed_32: 32-byte Ed25519 private seed.
+pub fn jwt_sign_eddsa(payload_json: text, seed_32: [u8], kid: text) -> Result<text, text>:
+    if seed_32.len() != 32u64:
+        return Err("EdDSA seed must be 32 bytes")
+    val header_json = if kid != "":
+        "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}"
+    else:
+        "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"
+    val header_b64 = base64url_encode(header_json)
+    val payload_b64 = base64url_encode(payload_json)
+    val signing_input = _u8_list_from_text(header_b64 + "." + payload_b64)
+    val pub_bytes = ed25519_pubkey(seed_32)
+    val sig = pure_ed25519_sign(seed_32, pub_bytes, signing_input)
+    val sig_b64 = base64url_encode_bytes(sig)
+    Ok(header_b64 + "." + payload_b64 + "." + sig_b64)
+
+# Verify EdDSA (Ed25519) compact JWT.
+pub fn jwt_verify_eddsa(compact: text, pubkey_32: [u8]) -> Result<text, text>:
+    if pubkey_32.len() != 32u64:
+        return Err("EdDSA public key must be 32 bytes")
+    var parts = compact.split(".")
+    if parts.len() != 3:
+        return Err("invalid JWT: expected 3 segments")
+    val header_b64 = parts.get(0)
+    val payload_b64 = parts.get(1)
+    val sig_b64 = parts.get(2)
+    val signing_input = _u8_list_from_text(header_b64 + "." + payload_b64)
+    val sig = base64url_decode_to_bytes(sig_b64)
+    if sig.len() != 64u64:
+        return Err("EdDSA signature must be 64 bytes")
+    if not pure_ed25519_verify(pubkey_32, signing_input, sig):
+        return Err("EdDSA signature verification failed")
     val payload_json = base64url_decode(payload_b64)
     Ok(payload_json)

@@ -1,0 +1,41 @@
+"""
+## Purpose and audience
+Verifies adaptation hysteresis bounds against workload oscillation, cooldown
+periods, minimum sample gates, gain margin thresholds, and per-window migration
+budgets.
+Category: Compiler / Adaptive Data.
+"""
+# @cover src/compiler/00.common/data/adaptation_hysteresis.spl
+
+use std.spec.*
+use compiler.common.data.adaptation_hysteresis.*
+
+describe "adaptation hysteresis policy":
+    it "blocks premature or oscillating switches via sample, gain, cooldown, and budget gates":
+        val policy = hysteresis_default_policy_v1()
+        var state = hysteresis_state_new_v1("linear")
+
+        val low_samples = hysteresis_evaluate_v1(policy, state, "hash", 3, 2500, 1)
+        expect(low_samples.outcome).to_equal(HysteresisOutcomeV1.BlockedMinSamples)
+
+        val low_gain = hysteresis_evaluate_v1(policy, state, "hash", 16, 400, 1)
+        expect(low_gain.outcome).to_equal(HysteresisOutcomeV1.BlockedInsufficientGain)
+
+        val first_go = hysteresis_evaluate_v1(policy, state, "hash", 16, 2000, 1)
+        expect(first_go.outcome).to_equal(HysteresisOutcomeV1.Migrate)
+        state = hysteresis_apply_v1(state, first_go, 1)
+        expect(state.current_representation).to_equal("hash")
+
+        val cooldown = hysteresis_evaluate_v1(policy, state, "ordered", 32, 3000, 2)
+        expect(cooldown.outcome).to_equal(HysteresisOutcomeV1.BlockedCooldown)
+
+        val second_go = hysteresis_evaluate_v1(policy, state, "ordered", 32, 3000, 5)
+        expect(second_go.outcome).to_equal(HysteresisOutcomeV1.Migrate)
+        state = hysteresis_apply_v1(state, second_go, 5)
+
+        val budget_hit = hysteresis_evaluate_v1(policy, state, "linear", 64, 5000, 10)
+        expect(budget_hit.outcome).to_equal(HysteresisOutcomeV1.BlockedBudgetExhausted)
+
+        state = hysteresis_reset_window_v1(state)
+        val after_reset = hysteresis_evaluate_v1(policy, state, "linear", 64, 5000, 10)
+        expect(after_reset.outcome).to_equal(HysteresisOutcomeV1.Migrate)

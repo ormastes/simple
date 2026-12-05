@@ -113,6 +113,18 @@ describe "Linux OCI LinuxOciRuntimeProviderV1":
         missing_controller.cgroup_controllers = "cpu memory"
         expect(rootless_capability_error(missing_controller)).to_equal("rootless-cgroup-v2-controllers-unavailable")
 
+    it "reads delegation from the parent of the caller's own leaf cgroup":
+        # cgroup v2 forbids a process-holding non-root cgroup from enabling
+        # subtree controllers, so the caller's leaf `cgroup.subtree_control` is
+        # always empty and can never prove delegation. Measured 2026-12-01 on a
+        # rootless Podman 4.9.3 host whose launches enforce --memory/--cpus.
+        expect(rootless_delegation_cgroup_dir("0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-1.scope\n"))
+            .to_equal("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice")
+        expect(rootless_delegation_cgroup_dir("0::/session.scope\n")).to_equal("/sys/fs/cgroup")
+        expect(rootless_delegation_cgroup_dir("0::/\n")).to_equal("/sys/fs/cgroup")
+        expect(rootless_delegation_cgroup_dir("0::/a/../b\n")).to_equal("")
+        expect(rootless_delegation_cgroup_dir("")).to_equal("")
+
     it "rejects missing create policy instead of silently launching unbounded":
         var unbounded = request()
         unbounded.pid_limit = 0
@@ -134,6 +146,12 @@ describe "Linux OCI LinuxOciRuntimeProviderV1":
     it "classifies only engine-specific definitive absence as not found":
         expect(native_inspect_definitively_not_found(OCI_ENGINE_PODMAN, 125,
             "Error: no such container abc")).to_equal(true)
+        # Podman 4.9.3's untyped `podman inspect <name>` (the recover argv)
+        # reports a missing container this way, measured live 2026-12-01.
+        expect(native_inspect_definitively_not_found(OCI_ENGINE_PODMAN, 125,
+            "Error: no such object: \"simpleorch-pod-1-1\"")).to_equal(true)
+        expect(native_inspect_definitively_not_found(OCI_ENGINE_PODMAN, 1,
+            "Error: no such object: \"simpleorch-pod-1-1\"")).to_equal(false)
         expect(native_inspect_definitively_not_found(OCI_ENGINE_DOCKER, 1,
             "Error: No such object: abc")).to_equal(true)
         expect(native_inspect_definitively_not_found(OCI_ENGINE_PODMAN, 125,
@@ -251,6 +269,7 @@ describe "Linux OCI LinuxOciRuntimeProviderV1":
         val recovered = fresh.recover(r)
         expect(recovered.status).to_equal(RUNTIME_STATUS_OK)
         expect(recovered.state.identity.native_id).to_equal("ctr-disk")
+        expect(dir_remove_all(journal_dir)).to_equal(true)
 
     it "honors a durable destroyed tombstone after restart without native recreation":
         val r = request()
@@ -273,6 +292,7 @@ describe "Linux OCI LinuxOciRuntimeProviderV1":
         expect(recreate.status).to_equal(RUNTIME_STATUS_REJECTED)
         expect(recreate.reason).to_equal("attempt-already-destroyed")
         expect(recreate.command.args.len()).to_equal(0)
+        expect(dir_remove_all(journal_dir)).to_equal(true)
 
     it "rejects destroyed tombstones from another provider identity":
         val r = request()

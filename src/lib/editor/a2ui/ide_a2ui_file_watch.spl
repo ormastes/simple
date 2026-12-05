@@ -1,0 +1,295 @@
+#![allow(primitive_api)] # IDE A2UI file-watch coordinator exposes millisecond timestamps, poll intervals, and revision counters
+# IDE A2UI FileWatcher Auto-Reload Coordinator
+#
+# Bridges `FileWatcher` poll/debounce change detection to `IdeA2uiHost`
+# `.screen.sdn` content-hash guarded hot-reload with fail-closed behavior on
+# deleted files, unreadable files, and invalid screen compositions while
+# preserving the prior live screen and owner-scoped `/draft` state.
+
+use std.io_runtime.{file_exists, read_file_text_result}
+use std.editor.services.file_watcher.{FileWatcher, FileWatchEvent}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
+
+# Watch binding state for a single mounted IDE A2UI surface view.
+pub struct IdeA2uiScreenWatchBinding:
+    view_id: text
+    screen_path: text
+    last_reload_ms: i64
+    reload_count: i64
+    rollback_count: i64
+    last_error: text
+
+# Diagnostic record emitted when a watched `.screen.sdn` file is evaluated.
+pub struct IdeA2uiReloadDiagnostic:
+    view_id: text
+    screen_path: text
+    event_kind: text
+    reloaded: bool
+    rolled_back: bool
+    composition_revision: i64
+    message: text
+    timestamp_ms: i64
+
+# Coordinates `FileWatcher` polling/debouncing and `IdeA2uiHost` `.screen.sdn` hot-reloads.
+pub class IdeA2uiFileWatchCoordinator:
+    watcher: FileWatcher
+    bindings: [IdeA2uiScreenWatchBinding]
+    diagnostics: [IdeA2uiReloadDiagnostic]
+    pending_initial_views: [text]
+
+    # Create a coordinator with an empty binding table and default `FileWatcher`.
+    static fn create() -> IdeA2uiFileWatchCoordinator:
+        IdeA2uiFileWatchCoordinator(
+            watcher: FileWatcher.new(),
+            bindings: [],
+            diagnostics: [],
+            pending_initial_views: []
+        )
+
+    # Configure underlying `FileWatcher` debounce interval and ignore globs.
+    me configure_policy(poll_interval_ms: i64, ignore_globs: [text]):
+        self.watcher.configure_policy(poll_interval_ms, ignore_globs)
+
+    fn _find_binding_index(self, view_id: text) -> i64:
+        var i = 0
+        while i < self.bindings.len():
+            if self.bindings[i].view_id == view_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _has_other_binding_for_path(self, screen_path: text, excluded_view_id: text) -> bool:
+        var i = 0
+        while i < self.bindings.len():
+            val b = self.bindings[i]
+            if b.view_id != excluded_view_id and b.screen_path == screen_path:
+                return true
+            i = i + 1
+        false
+
+    fn _is_pending_initial(self, view_id: text) -> bool:
+        var i = 0
+        while i < self.pending_initial_views.len():
+            if self.pending_initial_views[i] == view_id:
+                return true
+            i = i + 1
+        false
+
+    me _mark_pending_initial(view_id: text):
+        if not self._is_pending_initial(view_id):
+            self.pending_initial_views.push(view_id)
+
+    me _clear_pending_initial(view_id: text):
+        var kept: [text] = []
+        var i = 0
+        while i < self.pending_initial_views.len():
+            if self.pending_initial_views[i] != view_id:
+                kept.push(self.pending_initial_views[i])
+            i = i + 1
+        self.pending_initial_views = kept
+
+    # Bind `view_id` to watch and auto-reload `.screen.sdn` changes from `screen_path`.
+    me bind_screen_file(view_id: text, screen_path: text) -> Result<bool, text>:
+        if view_id == "" or screen_path == "":
+            return Err("invalid_screen_watch_binding")
+        val existing_idx = self._find_binding_index(view_id)
+        if existing_idx >= 0:
+            var existing = self.bindings[existing_idx]
+            val old_path = existing.screen_path
+            existing.screen_path = screen_path
+            existing.last_error = ""
+            self.bindings[existing_idx] = existing
+            if old_path != screen_path and not self._has_other_binding_for_path(old_path, view_id):
+                self.watcher.unwatch(old_path)
+        else:
+            self.bindings.push(IdeA2uiScreenWatchBinding(
+                view_id: view_id,
+                screen_path: screen_path,
+                last_reload_ms: -1,
+                reload_count: 0,
+                rollback_count: 0,
+                last_error: ""
+            ))
+        self._mark_pending_initial(view_id)
+        self.watcher.watch(screen_path)
+        Ok(true)
+
+    # Remove the watch binding for `view_id` and unwatch its path if no longer shared.
+    me unbind_view(view_id: text) -> bool:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return false
+        val removed_path = self.bindings[idx].screen_path
+        var kept: [IdeA2uiScreenWatchBinding] = []
+        var i = 0
+        while i < self.bindings.len():
+            if i != idx:
+                kept.push(self.bindings[i])
+            i = i + 1
+        self.bindings = kept
+        self._clear_pending_initial(view_id)
+        if not self._has_other_binding_for_path(removed_path, view_id):
+            self.watcher.unwatch(removed_path)
+        true
+
+    me _record_diagnostic(diag: IdeA2uiReloadDiagnostic):
+        self.diagnostics.push(diag)
+
+    me _process_binding_poll(
+        host: IdeA2uiHost,
+        idx: i64,
+        has_event: bool,
+        change_type: i64,
+        now_ms: i64
+    ) -> IdeA2uiReloadDiagnostic:
+        var binding = self.bindings[idx]
+        val rev_before = host.surface_composition_revision(binding.view_id)
+
+        if (has_event and change_type == 3) or not file_exists(binding.screen_path):
+            val err_kind = if has_event and change_type == 3 then "deleted" else: "missing"
+            val err_msg = if has_event and change_type == 3 then "screen_file_deleted:" + binding.screen_path else: "screen_file_missing:" + binding.screen_path
+            binding.last_error = err_msg
+            self.bindings[idx] = binding
+            val diag = IdeA2uiReloadDiagnostic(
+                view_id: binding.view_id,
+                screen_path: binding.screen_path,
+                event_kind: err_kind,
+                reloaded: false,
+                rolled_back: false,
+                composition_revision: rev_before,
+                message: err_msg,
+                timestamp_ms: now_ms
+            )
+            self._record_diagnostic(diag)
+            return diag
+
+        val sdn_source = match read_file_text_result(binding.screen_path):
+            case Ok(text_content):
+                text_content
+            case Err(read_err):
+                val err_msg = "screen_file_read_error:" + read_err
+                binding.last_error = err_msg
+                self.bindings[idx] = binding
+                val diag = IdeA2uiReloadDiagnostic(
+                    view_id: binding.view_id,
+                    screen_path: binding.screen_path,
+                    event_kind: "read_error",
+                    reloaded: false,
+                    rolled_back: false,
+                    composition_revision: rev_before,
+                    message: err_msg,
+                    timestamp_ms: now_ms
+                )
+                self._record_diagnostic(diag)
+                return diag
+
+        match host.poll_screen_content_reload(binding.view_id, sdn_source, now_ms):
+            case Ok(did_reload):
+                val rev_after = host.surface_composition_revision(binding.view_id)
+                binding.last_error = ""
+                if did_reload:
+                    binding.reload_count = binding.reload_count + 1
+                    binding.last_reload_ms = now_ms
+                    self.bindings[idx] = binding
+                    val diag = IdeA2uiReloadDiagnostic(
+                        view_id: binding.view_id,
+                        screen_path: binding.screen_path,
+                        event_kind: "reloaded",
+                        reloaded: true,
+                        rolled_back: false,
+                        composition_revision: rev_after,
+                        message: "",
+                        timestamp_ms: now_ms
+                    )
+                    self._record_diagnostic(diag)
+                    return diag
+                self.bindings[idx] = binding
+                val diag = IdeA2uiReloadDiagnostic(
+                    view_id: binding.view_id,
+                    screen_path: binding.screen_path,
+                    event_kind: "unchanged",
+                    reloaded: false,
+                    rolled_back: false,
+                    composition_revision: rev_after,
+                    message: "content_hash_unchanged",
+                    timestamp_ms: now_ms
+                )
+                self._record_diagnostic(diag)
+                diag
+            case Err(reload_err):
+                val rev_after = host.surface_composition_revision(binding.view_id)
+                binding.rollback_count = binding.rollback_count + 1
+                binding.last_error = reload_err
+                self.bindings[idx] = binding
+                val diag = IdeA2uiReloadDiagnostic(
+                    view_id: binding.view_id,
+                    screen_path: binding.screen_path,
+                    event_kind: "rollback",
+                    reloaded: false,
+                    rolled_back: true,
+                    composition_revision: rev_after,
+                    message: reload_err,
+                    timestamp_ms: now_ms
+                )
+                self._record_diagnostic(diag)
+                diag
+
+    me _apply_events(host: IdeA2uiHost, events: [FileWatchEvent], now_ms: i64) -> [IdeA2uiReloadDiagnostic]:
+        var emitted: [IdeA2uiReloadDiagnostic] = []
+        var i = 0
+        while i < self.bindings.len():
+            val binding = self.bindings[i]
+            var has_event = false
+            var event_change_type: i64 = 0
+            var ei = 0
+            while ei < events.len():
+                if events[ei].path == binding.screen_path:
+                    has_event = true
+                    event_change_type = events[ei].change_type
+                    break
+                ei = ei + 1
+            val pending_initial = self._is_pending_initial(binding.view_id)
+            if has_event or pending_initial:
+                self._clear_pending_initial(binding.view_id)
+                val diag = self._process_binding_poll(host, i, has_event, event_change_type, now_ms)
+                emitted.push(diag)
+            i = i + 1
+        emitted
+
+    # Poll all bound screen files immediately and apply any changed `.screen.sdn` compositions.
+    me poll_and_reload(host: IdeA2uiHost, now_ms: i64) -> [IdeA2uiReloadDiagnostic]:
+        val events = self.watcher.check_events()
+        self._apply_events(host, events, now_ms)
+
+    # Poll bound screen files only when the configured debounce interval has elapsed.
+    me poll_and_reload_debounced(host: IdeA2uiHost, elapsed_ms: i64, now_ms: i64) -> [IdeA2uiReloadDiagnostic]:
+        val should_poll = self.watcher.poll_interval_ms <= 0 or (self.watcher.debounce_elapsed_ms + elapsed_ms) >= self.watcher.poll_interval_ms
+        val events = self.watcher.check_events_debounced(elapsed_ms)
+        if not should_poll:
+            return []
+        self._apply_events(host, events, now_ms)
+
+    # Return all recorded reload diagnostics for `view_id` in chronological order.
+    fn diagnostics_for(self, view_id: text) -> [IdeA2uiReloadDiagnostic]:
+        var out: [IdeA2uiReloadDiagnostic] = []
+        var i = 0
+        while i < self.diagnostics.len():
+            if self.diagnostics[i].view_id == view_id:
+                out.push(self.diagnostics[i])
+            i = i + 1
+        out
+
+    # Return the most recently recorded reload diagnostic across all bound views, if any.
+    fn last_diagnostic(self) -> IdeA2uiReloadDiagnostic?:
+        if self.diagnostics.len() == 0:
+            return None
+        Some(self.diagnostics[self.diagnostics.len() - 1])
+
+    # Return the current watch binding state for `view_id`, if bound.
+    fn binding_for(self, view_id: text) -> IdeA2uiScreenWatchBinding?:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return None
+        Some(self.bindings[idx])
+
+export IdeA2uiScreenWatchBinding, IdeA2uiReloadDiagnostic, IdeA2uiFileWatchCoordinator

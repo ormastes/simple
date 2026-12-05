@@ -17,7 +17,8 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst,
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.mir.mir_lowering.{bootstrap_mir_function_count, bootstrap_mir_function_at, bootstrap_mir_function_name_at,
     bootstrap_mir_function_module_at, bootstrap_mir_function_return_type_tag_at,
     bootstrap_mir_function_return_unsigned_at, bootstrap_mir_function_param_count_at,
@@ -163,19 +164,20 @@ fn debug_info_split_path(path: text) -> (text, text):
         return (path, ".")
     val parts = path.split("/")
     val filename = parts[parts.len() - 1]
-    var directory = ""
+    var dir_parts: [text] = []
     var i = 0
     while i < parts.len() - 1:
-        if i > 0:
-            directory = directory + "/"
-        directory = directory + parts[i]
+        dir_parts.push(parts[i])
         i = i + 1
+    var directory = dir_parts.join("/")
     if directory == "":
         directory = "/"
     (filename, directory)
 
 @unsafe(reason: "raw nullable environment-read ABI", capabilities: [ffi])
 extern fn rt_env_get(key: text) -> text?
+@unsafe(reason: "raw path canonicalization ABI", capabilities: [ffi])
+extern fn rt_path_absolute(path: text) -> text?
 @unsafe(reason: "raw tagged-value discriminant ABI", capabilities: [ffi])
 extern fn rt_enum_discriminant(value: MirInstKind) -> i64
 @unsafe(reason: "raw tagged-value payload ABI", capabilities: [ffi])
@@ -191,6 +193,12 @@ extern fn rt_value_as_int(value: i64) -> i64
 fn _sffi_env_get(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_path_absolute", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_path_absolute(path: text) -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_path_absolute(path)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_enum_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -325,21 +333,13 @@ pub fn llvm_first_duplicate_ssa_def(ir: text) -> text:
             continue
         if not trimmed.starts_with("%"):
             continue
-        val eq = trimmed.index_of(" = ")
-        if eq < 0:
+        # Split at " = " rather than scanning with index_of + splitting every RHS
+        # space token (calls/aggregates often have 15-30 RHS space tokens).
+        val eq_parts = trimmed.split(" = ")
+        if eq_parts.len() < 2:
             continue
-        # `split(" ")[0]`, NOT `substring(0, eq)`: on the run-24 Stage 2 candidate
-        # this slice returned the WHOLE line, so the seen-key degenerated to the
-        # full instruction text -- which still catches two byte-identical
-        # definitions (it did) but would MISS a duplicate whose two definitions
-        # differ on the right-hand side. The single fault that explains BOTH that
-        # and the empty function name above is `index_of` returning a
-        # not-found sentinel that is >= 0 (see
-        # .claude/memory/bug_index_of_brace_needle.md); `substring` itself is
-        # unconfirmed. `split` is a different primitive; it is assumed, not
-        # measured, to be sound in the native lane -- if it also diverges the
-        # key is no worse than the whole-line key it replaces.
-        val name = trimmed.split(" ")[0]
+        val lhs = eq_parts[0]
+        val name = if lhs.contains(" "): lhs.split(" ")[0] else: lhs
         if seen.has(name):
             return "{current_fn}:{name}"
         seen[name] = true
@@ -353,12 +353,44 @@ extern fn rt_time_now_nanos() -> i64
 # record so the log survives a kill (print is block-buffered and lost). Unset
 # => "" and the whole feature is a no-op.
 # doc/08_tracking/bug/seed_emit_object_superlinear_hang_large_module_2026-07-20.md
+# Cache only a scalar tri-state (-1 = unchecked, 0 = unset/empty, 1 = set) so
+# no heap `text` pointer is retained across per-module `transient_scope_end()`.
+var _llvm_trace_enabled_cached: i64 = -1
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_emit_trace_path", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn llvm_emit_trace_path() -> text:
+    if _llvm_trace_enabled_cached == 0:
+        return ""
     var path = ""
     unsafe(capabilities: [ffi]):
         path = rt_env_get("SIMPLE_EMIT_TRACE") ?? ""
+    if path == "":
+        _llvm_trace_enabled_cached = 0
+        return ""
+    _llvm_trace_enabled_cached = 1
     path
+
+var _llvm_inst_discs_ready: bool = false
+var _llvm_const_disc: i64 = 0
+var _llvm_agg_disc: i64 = 0
+var _llvm_copy_disc: i64 = 0
+var _llvm_store_global_disc: i64 = 0
+var _llvm_load_global_disc: i64 = 0
+var _llvm_global_addr_disc: i64 = 0
+var _llvm_call_disc: i64 = 0
+
+fn _llvm_ensure_inst_discs():
+    if not _llvm_inst_discs_ready:
+        _llvm_const_disc = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _llvm_agg_disc = _sffi_enum_discriminant(
+            MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
+        _llvm_copy_disc = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _llvm_store_global_disc = _sffi_enum_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
+        _llvm_load_global_disc = _sffi_enum_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
+        _llvm_global_addr_disc = rt_enum_discriminant(MirInstKind.GlobalAddr(
+            LocalId(id: 0), SymbolId(id: 0), false))
+        _llvm_call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
+        _llvm_inst_discs_ready = true
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_emit_trace_now", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn llvm_emit_trace_now() -> i64:
@@ -458,7 +490,29 @@ fn llvm_module_name_from_entry_path(path: text) -> text:
     # module_path_naming.spl for history (this used to be one of four
     # hand-duplicated copies; a 70a29867bc2 drift between copies broke the
     # whole native-smoke-matrix 0/19).
-    module_logical_name_from_path(path)
+    module_logical_name_from_path(module_canonical_lexical_path(path))
+
+fn llvm_module_name_matches_entry(module_name: text, entry_name: text) -> bool:
+    if module_name == entry_name:
+        return true
+    module_name == module_canonical_fold_name(entry_name) or module_canonical_fold_name(module_name) == entry_name
+
+fn llvm_paths_match_physical_entry(span_path: text, entry_path: text) -> bool:
+    if span_path == "" or entry_path == "":
+        return false
+    val canon_span = module_canonical_lexical_path(span_path)
+    val canon_entry = module_canonical_lexical_path(entry_path)
+    if canon_span == canon_entry:
+        return true
+    if not canon_entry.starts_with("/") and canon_span.ends_with("/" + canon_entry):
+        return true
+    if not canon_span.starts_with("/") and canon_entry.ends_with("/" + canon_span):
+        return true
+    val abs_span = _sffi_path_absolute(canon_span) ?? ""
+    val abs_entry = _sffi_path_absolute(canon_entry) ?? ""
+    if abs_span != "" and abs_entry != "":
+        return module_canonical_lexical_path(abs_span) == module_canonical_lexical_path(abs_entry)
+    false
 
 fn llvm_module_is_native_entry(module_name: text) -> bool:
     val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
@@ -469,10 +523,28 @@ fn llvm_module_is_native_entry(module_name: text) -> bool:
     # `dot.1/hello.spl` and `dot.2/hello.spl` the same entry: the driver keeps
     # external dotted names unfolded (_driver_physical_module_identity), so the
     # neighbour must not match.
-    val entry_name = llvm_module_name_from_entry_path(native_entry)
-    if module_name == entry_name:
+    val lex_entry = module_canonical_lexical_path(native_entry)
+    val entry_name = llvm_module_name_from_entry_path(lex_entry)
+    if llvm_module_name_matches_entry(module_name, entry_name):
         return true
-    module_name == module_canonical_fold_name(entry_name) or module_canonical_fold_name(module_name) == entry_name
+    val abs_entry = _sffi_path_absolute(lex_entry) ?? ""
+    if abs_entry != "":
+        val abs_entry_name = llvm_module_name_from_entry_path(abs_entry)
+        if llvm_module_name_matches_entry(module_name, abs_entry_name):
+            return true
+    false
+
+fn llvm_module_is_native_entry_for_module(module: MirModule) -> bool:
+    if llvm_module_is_native_entry(module.name):
+        return true
+    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    if native_entry == "":
+        return true
+    for fn_ in mir_module_functions_sorted(module):
+        if fn_.name == "main" and fn_.span.file != "":
+            if llvm_paths_match_physical_entry(fn_.span.file, native_entry):
+                return true
+    false
 
 # XRay function attributes (design A.5, LLVM stage 1). xray_mode 2 ->
 # `xray-always`: LLVM's XRayInstrumentation pass then emits the entry sled,
@@ -507,7 +579,7 @@ impl MirTextCodegen for MirToLlvm:
 
     me translate_module(module: MirModule) -> text:
         self.translate_module_with_entry_policy(
-            module, llvm_module_is_native_entry(module.name), true)
+            module, llvm_module_is_native_entry_for_module(module), true)
 
     me translate_module_with_entry(module: MirModule, is_entry_module: bool) -> text:
         self.translate_module_with_entry_policy(module, is_entry_module, false)
@@ -535,6 +607,8 @@ impl MirTextCodegen for MirToLlvm:
             print "[llvm-translate] runtime"
         self.emit_runtime_declarations()
 
+        val sorted_funcs = mir_module_functions_sorted(module)
+
         # DS3: line-table debug info. Emit the DWARF compile-unit header once,
         # up front, keyed off the first function whose MIR span carries a
         # real source file (begin_function's caller passes fn_.span for
@@ -545,7 +619,7 @@ impl MirTextCodegen for MirToLlvm:
         # translate_function.
         if self.debug_info:
             var dbg_source_file = ""
-            for fn_dbg in mir_module_functions_sorted(module):
+            for fn_dbg in sorted_funcs:
                 if fn_dbg.span.file != "":
                     dbg_source_file = fn_dbg.span.file
                     break
@@ -572,7 +646,7 @@ impl MirTextCodegen for MirToLlvm:
         # See doc/08_tracking/bug/stage2_cross_module_call_mangling_asymmetry_undefined_symbol_2026-09-13.md
         self.module_qualified_symbol_names = {}
         if not is_entry_module and module.name != "":
-            for fn_qualify in mir_module_functions_sorted(module):
+            for fn_qualify in sorted_funcs:
                 # A COMDAT instance keeps its bare mangled name: every object
                 # that instantiated it must spell the same symbol to dedupe.
                 if not fn_qualify.name.contains(".") and not fn_qualify.is_comdat:
@@ -585,7 +659,7 @@ impl MirTextCodegen for MirToLlvm:
         self.xray_flag_guard = false
         self.xray_site = {}
         self.xray_guard_seq = 0
-        for fn_owner in mir_module_functions_sorted(module):
+        for fn_owner in sorted_funcs:
             # Source-facing runtime aliases can also have ordinary local bodies.
             # Remember their identity before emission: callers may sort before
             # definitions. These aliases are not reserved runtime symbols, so
@@ -648,18 +722,20 @@ impl MirTextCodegen for MirToLlvm:
             # __TEXT,__stubs page sharing, and -Wl,-dead_strip); Linux: LLVM sleds.
             val darwin_xray = (self.target_os.starts_with("darwin") or self.target_os.starts_with("macos")) and
                 (self.target_arch == "aarch64" or self.target_arch == "arm64" or self.target_arch == "x86_64")
-            self.xray_flag_guard = self.target_os.starts_with("windows") or darwin_xray
+            val win64_xray = self.target_os.starts_with("windows") and
+                (self.target_arch == "x86_64" or self.target_arch == "amd64" or self.target_arch == "aarch64" or self.target_arch == "arm64")
+            self.xray_flag_guard = win64_xray or darwin_xray
             if not self.xray_flag_guard and not self.target_os.starts_with("linux"):
-                self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay sleds are admitted for Linux, Darwin (aarch64/x86_64), and Windows triples only (target os '{self.target_os}', arch '{self.target_arch}')")
-            # MSVC (clang-cl / --msvc) has no auto-export: emit_xray_flag_guard_globals
-            # writes an explicit `/EXPORT:<sym>,DATA` list into .drectve instead.
+                self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay sleds are admitted for Linux, Darwin (aarch64/x86_64), and 64-bit Windows triples only (target os '{self.target_os}', arch '{self.target_arch}')")
+            # Windows and Darwin use per-function activation slots in dedicated
+            # writable sections (COFF `.xray$m`, Mach-O `__DATA,__xray_fn_slots`).
             if bootstrap_debug:
                 self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay is not supported on the bootstrap translation path")
-            for fn_mode in mir_module_functions_sorted(module):
+            for fn_mode in sorted_funcs:
                 if fn_mode.xray_mode == 1:
                     self.codegen_error("XRAY-E-UNSUPPORTED-MODE: LLVM cannot emit exit sleds without tail-exit sleds (xray_mode 1 in '{fn_mode.name}')")
             if self.xray_flag_guard:
-                self.emit_xray_flag_guard_globals(module)
+                self.emit_xray_flag_guard_globals_for_funcs(module, sorted_funcs)
 
         # mutglobal lane (module-level `var` mutation storage, see
         # scratchpad/mutglobal_plan.md): emit real LLVM `@name = global ...`
@@ -760,7 +836,7 @@ impl MirTextCodegen for MirToLlvm:
                 print "[llvm-translate] function-done"
                 bootstrap_fni = bootstrap_fni + 1
         else:
-            for fn_ in mir_module_functions_sorted(module):
+            for fn_ in sorted_funcs:
                 # Signature discovery needs no rewritten blocks. Both SSA
                 # transforms return MirFunction.with_blocks, which preserves
                 # the signature; lower the body once in the emission loop.
@@ -781,7 +857,8 @@ impl MirTextCodegen for MirToLlvm:
                 if body_return_ty.kind == MirTypeKind.Unit:
                     var blk_i = 0
                     while blk_i < body.blocks.len():
-                        val ret_kind = body.blocks[blk_i].bootstrap_ret_kind()
+                        val blk_item: MirBlock = self.block_at(body.blocks, blk_i)
+                        val ret_kind = blk_item.bootstrap_ret_kind()
                         if ret_kind == 1 or ret_kind == 2:
                             body_return_ty = MirType.i64()
                             blk_i = body.blocks.len()
@@ -794,7 +871,7 @@ impl MirTextCodegen for MirToLlvm:
                 self.remember_function_return_unsigned(fn_name, ret_unsigned)
                 self.remember_function_param_types_from_signature(fn_.name, fn_.signature)
                 self.remember_function_param_types_from_signature(fn_name, fn_.signature)
-            for fn_ in mir_module_functions_sorted(module):
+            for fn_ in sorted_funcs:
                 val body = MirBody.from_function(llvm_bootstrap_ssa_function(
                     fn_, self.bootstrap_mode_enabled()))
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
@@ -804,7 +881,7 @@ impl MirTextCodegen for MirToLlvm:
             self.builder.emit("")
             self.builder.emit("; External call declarations")
             # Sorted: declaration order sets .o symbol-table order (fixpoint determinism).
-            for unknown_name in self.unknown_func_decls.keys().sort():
+            for unknown_name in canonical_identity_sort_texts(self.unknown_func_decls.keys()):
                 # rt_* runtime builtins covered by the static runtime-declares
                 # block are registered in defined_func_names; skip those so we
                 # never emit a wrong-signature llc redefinition. Any other
@@ -1001,23 +1078,35 @@ impl MirTextCodegen for MirToLlvm:
 
         var params: [text] = []
         var param_types: [text] = []
+        var arg_buckets: Dict<i64, [i64]> = {}
+        var param_local_i = 0
+        while param_local_i < body.locals.len():
+            val local: MirLocal = body.locals[param_local_i]
+            match local.kind:
+                case Arg(index):
+                    val local_id = self.local_id_value(local.id)
+                    if arg_buckets.contains_key(index):
+                        var bucket = arg_buckets[index]
+                        bucket.push(local_id)
+                        arg_buckets[index] = bucket
+                    else:
+                        arg_buckets[index] = [local_id]
+                case _:
+                    ()
+            param_local_i = param_local_i + 1
         var arg_i = 0
         while arg_i < body.arg_count:
-            var param_local_i = 0
-            while param_local_i < body.locals.len():
-                val local: MirLocal = body.locals[param_local_i]
-                match local.kind:
-                    case Arg(index):
-                        if index == arg_i:
-                            val local_id = self.local_id_value(local.id)
-                            val maybe_param_ty = self.get_local_type(local_id)
-                            val param_ty = self.valid_llvm_type(maybe_param_ty)
-                            self.defined_locals[local_id] = true
-                            param_types = param_types.push(param_ty)
-                            params = params.push("{param_ty} {self.get_local(local_id)}")
-                    case _:
-                        ()
-                param_local_i = param_local_i + 1
+            if arg_buckets.contains_key(arg_i):
+                val bucket = arg_buckets[arg_i]
+                var bi = 0
+                while bi < bucket.len():
+                    val local_id = bucket[bi]
+                    val maybe_param_ty = self.get_local_type(local_id)
+                    val param_ty = self.valid_llvm_type(maybe_param_ty)
+                    self.defined_locals[local_id] = true
+                    param_types = param_types.push(param_ty)
+                    params = params.push("{param_ty} {self.get_local(local_id)}")
+                    bi = bi + 1
             arg_i = arg_i + 1
         if bootstrap_debug:
             print "[mir-to-llvm] function:params {name}"
@@ -1253,142 +1342,79 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[mir-to-llvm] function:done {name}"
 
-    me emit_darwin_xray_flag_guard_globals(module: MirModule):
-        """Darwin Mach-O flag-guard route: one 32-byte per-function slot in
-        `__DATA,__xray_fn_slots` (`{ magic, func_addr, func_name, func_id, enabled }`).
-        Avoids `__TEXT` self-modification on Apple Silicon (`maxprot=r-x`,
-        `LC_CODE_SIGNATURE`, `__TEXT,__stubs` page sharing, `-Wl,-dead_strip`)
-        and carries zero cross-object global symbol collisions across multi-module links."""
-        self.defined_func_names["__simple_darwin_xray_edge_v1"] = true
+    me emit_xray_section_slots_for_funcs(sorted_funcs: [MirFunction], edge_fn: text, name_prefix: text,
+            slot_prefix: text, section_name: text, banner: text):
+        """Emit 32-byte per-function activation slots (`{ magic, func_addr,
+        func_name, func_id, enabled }`) in `section_name` so multi-module links
+        have zero cross-object global symbol collisions."""
+        self.defined_func_names[edge_fn] = true
         self.builder.emit("")
-        self.builder.emit("; XRay flag-guard slots (Darwin Mach-O __DATA,__xray_fn_slots)")
-        self.builder.emit("declare void @__simple_darwin_xray_edge_v1(ptr, i32)")
+        self.builder.emit(banner)
+        self.builder.emit("declare void @{edge_fn}(ptr, i32)")
         var slot_idx = 0
-        for fn_slot in mir_module_functions_sorted(module):
+        for fn_slot in sorted_funcs:
             if fn_slot.xray_mode > 0 and not fn_slot.is_naked and fn_slot.blocks.len() > 0:
                 val symbol = self.llvm_function_symbol_name(fn_slot.name)
                 self.xray_site[fn_slot.name] = slot_idx
                 self.xray_site[symbol] = slot_idx
                 val name_len = escaped_string_byte_len(symbol) + 1
                 val name_text = escape_llvm_string(symbol)
-                self.builder.emit("@__simple_xray_dname_{slot_idx} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
-                self.builder.emit("@__simple_xray_dslot_{slot_idx} = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433073, ptr @{symbol}, ptr @__simple_xray_dname_{slot_idx}, i32 0, i32 0 }}, section \"__DATA,__xray_fn_slots\", align 8")
+                self.builder.emit("@{name_prefix}{slot_idx} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
+                self.builder.emit("@{slot_prefix}{slot_idx} = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433073, ptr @{symbol}, ptr @{name_prefix}{slot_idx}, i32 0, i32 0 }}, section \"{section_name}\", align 8")
                 slot_idx = slot_idx + 1
 
-    me emit_xray_flag_guard_globals(module: MirModule):
-        """Windows flag-guard route: one activation slot per sled function, one
-        exported descriptor `{ count, [count x ptr] }` listing the slots in site
-        order, and the edge hook declaration. Site id = index in that order."""
-        if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
-            self.emit_darwin_xray_flag_guard_globals(module)
-            return
-        var slots: [text] = []
-        var slot_names: [text] = []
-        for fn_slot in mir_module_functions_sorted(module):
-            if fn_slot.xray_mode > 0:
-                val symbol = self.llvm_function_symbol_name(fn_slot.name)
-                self.xray_site[fn_slot.name] = slots.len()
-                slots = slots.push("ptr @__simple_xray_slot_{symbol}")
-                slot_names = slot_names.push("@__simple_xray_slot_{symbol}")
-        self.builder.emit("")
-        self.builder.emit("; XRay flag-guard sleds (Windows)")
-        # No dllexport: one explicit export turns MinGW lld auto-export off and
-        # the DLL loses every function export (bug
-        # xray_win_flag_guard_dllexport_disables_mingw_auto_export_2026-11-15).
-        # MSVC link has no auto-export: export the data symbols by an explicit
-        # list in the object's .drectve (read by lld-link, link.exe and the
-        # in-house COFF linker). MinGW keeps auto-export (no list, no dllexport).
+    me emit_xray_section_slots(module: MirModule, edge_fn: text, name_prefix: text,
+            slot_prefix: text, section_name: text, banner: text):
+        self.emit_xray_section_slots_for_funcs(mir_module_functions_sorted(module),
+            edge_fn, name_prefix, slot_prefix, section_name, banner)
+
+    me emit_darwin_xray_flag_guard_globals_for_funcs(sorted_funcs: [MirFunction]):
+        """Darwin Mach-O flag-guard route: one 32-byte per-function slot in
+        `__DATA,__xray_fn_slots` (`{ magic, func_addr, func_name, func_id, enabled }`).
+        Avoids `__TEXT` self-modification on Apple Silicon (`maxprot=r-x`,
+        `LC_CODE_SIGNATURE`, `__TEXT,__stubs` page sharing, `-Wl,-dead_strip`)
+        and carries zero cross-object global symbol collisions across multi-module links."""
+        self.emit_xray_section_slots_for_funcs(sorted_funcs, "__simple_darwin_xray_edge_v1",
+            "__simple_xray_dname_", "__simple_xray_dslot_", "__DATA,__xray_fn_slots",
+            "; XRay flag-guard slots (Darwin Mach-O __DATA,__xray_fn_slots)")
+
+    me emit_darwin_xray_flag_guard_globals(module: MirModule):
+        self.emit_darwin_xray_flag_guard_globals_for_funcs(mir_module_functions_sorted(module))
+
+    me emit_windows_xray_flag_guard_globals_for_funcs(module: MirModule, sorted_funcs: [MirFunction]):
+        """Windows COFF multi-module flag-guard route: one 32-byte per-function
+        slot in `.xray$m` (`{ magic, func_addr, func_name, func_id, enabled }`).
+        COFF alphabetical `$` section merging packs all `.o` slots between
+        `.xray$a` and `.xray$z` in `xray_llvm_runtime_windows.c` with zero
+        cross-object global symbol collisions across multi-module links."""
+        self.emit_xray_section_slots_for_funcs(sorted_funcs, "__simple_xray_win_edge_v1",
+            "__simple_xray_wname_", "__simple_xray_wslot_", ".xray$m",
+            "; XRay flag-guard slots (Windows COFF .xray$m)")
+        if module.xray_ring_wrap:
+            self.builder.emit("$__simple_xray_ring_wrap_v2 = comdat any")
+            self.builder.emit("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+            self.builder.emit("@__simple_xray_wslot_wrap_0 = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433074, ptr null, ptr null, i32 0, i32 1 }}, section \".xray$m\", align 8")
         if self.target_env == "msvc":
             self.builder.emit("module asm \".section .drectve,\\22yn\\22\"")
             for directive in xray_msvc_export_directives_for_arch(module.xray_ring_wrap, self.target_arch):
                 self.builder.emit("module asm \".ascii \\22 {directive}\\22\"")
             self.builder.emit("module asm \".text\"")
-        for slot_name in slot_names:
-            self.builder.emit("{slot_name} = internal global i8 0")
-        self.builder.emit("@__simple_xray_descriptor_v1 = constant {{ i64, [{slots.len()} x ptr] }} {{ i64 {slots.len()}, [{slots.len()} x ptr] [{slots.join(", ")}] }}")
-        # Site id -> Simple function name, parallel to the descriptor.
-        var name_refs: [text] = []
-        var site_index = 0
-        for fn_name in mir_module_functions_sorted(module):
-            if fn_name.xray_mode > 0:
-                val name_len = escaped_string_byte_len(fn_name.name) + 1
-                val name_text = escape_llvm_string(fn_name.name)
-                self.builder.emit("@__simple_xray_name_{site_index} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
-                name_refs = name_refs.push("ptr @__simple_xray_name_{site_index}")
-                site_index = site_index + 1
-        self.builder.emit("@__simple_xray_names_v1 = constant {{ i64, [{name_refs.len()} x ptr] }} {{ i64 {name_refs.len()}, [{name_refs.len()} x ptr] [{name_refs.join(", ")}] }}")
-        self.builder.emit("@__simple_xray_hook_v1 = global ptr null")
-        # Ring mode (PROVISIONAL): with a null hook the edge appends one
-        # {site, kind, pad, seq, ts} record to this exported fixed-size ring (ABI
-        # v2; ts = llvm.readcyclecounter at the edge, v1 had no ts). The
-        # write index is claimed by atomicrmw add (lockless); a claim past
-        # capacity is dropped and counted; seq = index+1 is release-stored last
-        # so a reader sees only complete records.
-        val cap = XRAY_RING_CAPACITY_V2
-        val ring_ty = "{{ i64, i64, i64, [{cap} x {{ i64, i32, i32, i64, i64 }}] }}"
-        self.builder.emit("@__simple_xray_ring_v2 = global {ring_ty} {{ i64 {cap}, i64 0, i64 0, [{cap} x {{ i64, i32, i32, i64, i64 }}] zeroinitializer }}")
-        self.builder.emit("define internal void @__simple_xray_edge_v1(i64 %site, i32 %kind) nounwind {{")
-        self.builder.emit("xe_entry:")
-        self.builder.emit("  %h = load volatile ptr, ptr @__simple_xray_hook_v1")
-        self.builder.emit("  %set = icmp ne ptr %h, null")
-        self.builder.emit("  br i1 %set, label %xe_call, label %xe_ring")
-        self.builder.emit("xe_call:")
-        self.builder.emit("  call void %h(i64 %site, i32 %kind)")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_ring:")
-        self.builder.emit("  %xe_widx = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 1")
-        if module.xray_ring_wrap:
-            self.emit_xray_ring_wrap_store(ring_ty, cap)
-            return
-        self.builder.emit("  %xe_i = atomicrmw add ptr %xe_widx, i64 1 monotonic")
-        self.builder.emit("  %xe_full = icmp uge i64 %xe_i, {cap}")
-        self.builder.emit("  br i1 %xe_full, label %xe_drop, label %xe_store")
-        self.builder.emit("xe_drop:")
-        self.builder.emit("  %xe_dropped = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 2")
-        self.builder.emit("  %xe_d = atomicrmw add ptr %xe_dropped, i64 1 monotonic")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_store:")
-        self.builder.emit("  %xe_rsite = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 0")
-        self.builder.emit("  store i64 %site, ptr %xe_rsite, align 8")
-        self.builder.emit("  %xe_rkind = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 1")
-        self.builder.emit("  store i32 %kind, ptr %xe_rkind, align 4")
-        self.builder.emit("  %xe_ts = call i64 @llvm.readcyclecounter()")
-        self.builder.emit("  %xe_rts = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 4")
-        self.builder.emit("  store i64 %xe_ts, ptr %xe_rts, align 8")
-        self.builder.emit("  %xe_seq = add i64 %xe_i, 1")
-        self.builder.emit("  %xe_rseq = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 3")
-        self.builder.emit("  store atomic i64 %xe_seq, ptr %xe_rseq release, align 8")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_done:")
-        self.builder.emit("  ret void")
-        self.builder.emit("}}")
-        self.builder.emit("declare i64 @llvm.readcyclecounter()")
 
-    me emit_xray_ring_wrap_store(ring_ty: text, cap: i64):
-        """Wrap ring (MirModule.xray_ring_wrap): keep the most recent `cap`
-        edges. Slot = claim mod cap; seq := 0, fence, payload, seq := claim+1
-        (release), so a reader rejects a slot whose seq is not claim+1 before
-        and after reading it (overwritten or torn). Never drops."""
-        self.builder.emit("  %xe_c = atomicrmw add ptr %xe_widx, i64 1 monotonic")
-        self.builder.emit("  %xe_i = urem i64 %xe_c, {cap}")
-        self.builder.emit("  %xe_rseq = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 3")
-        self.builder.emit("  store atomic i64 0, ptr %xe_rseq monotonic, align 8")
-        self.builder.emit("  fence release")
-        self.builder.emit("  %xe_rsite = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 0")
-        self.builder.emit("  store i64 %site, ptr %xe_rsite, align 8")
-        self.builder.emit("  %xe_rkind = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 1")
-        self.builder.emit("  store i32 %kind, ptr %xe_rkind, align 4")
-        self.builder.emit("  %xe_ts = call i64 @llvm.readcyclecounter()")
-        self.builder.emit("  %xe_rts = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 4")
-        self.builder.emit("  store i64 %xe_ts, ptr %xe_rts, align 8")
-        self.builder.emit("  %xe_seq = add i64 %xe_c, 1")
-        self.builder.emit("  store atomic i64 %xe_seq, ptr %xe_rseq release, align 8")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_done:")
-        self.builder.emit("  ret void")
-        self.builder.emit("}}")
-        self.builder.emit("declare i64 @llvm.readcyclecounter()")
-        self.builder.emit("@__simple_xray_ring_wrap_v2 = constant i64 1")
+    me emit_windows_xray_flag_guard_globals(module: MirModule):
+        self.emit_windows_xray_flag_guard_globals_for_funcs(module, mir_module_functions_sorted(module))
+
+    me emit_xray_flag_guard_globals_for_funcs(module: MirModule, sorted_funcs: [MirFunction]):
+        """Windows / Darwin flag-guard route: per-function activation slots in
+        dedicated writable sections so multi-module links have zero collisions."""
+        if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
+            self.emit_darwin_xray_flag_guard_globals_for_funcs(sorted_funcs)
+            return
+        if self.target_os.starts_with("windows"):
+            self.emit_windows_xray_flag_guard_globals_for_funcs(module, sorted_funcs)
+            return
+
+    me emit_xray_flag_guard_globals(module: MirModule):
+        self.emit_xray_flag_guard_globals_for_funcs(module, mir_module_functions_sorted(module))
 
     me emit_xray_flag_guard(name: text, kind: i64, continue_label: text):
         """Load the slot; when set call the edge hook. Falls through to
@@ -1396,23 +1422,15 @@ impl MirTextCodegen for MirToLlvm:
         val seq = self.xray_guard_seq
         self.xray_guard_seq = seq + 1
         val site = self.xray_site[name]
-        if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
-            self.builder.emit("  %xg_ptr{seq} = getelementptr inbounds {{ i64, ptr, ptr, i32, i32 }}, ptr @__simple_xray_dslot_{site}, i32 0, i32 4")
-            self.builder.emit("  %xg{seq} = load volatile i32, ptr %xg_ptr{seq}, align 4")
-            self.builder.emit("  %xc{seq} = icmp ne i32 %xg{seq}, 0")
-            self.builder.emit("  br i1 %xc{seq}, label %xs{seq}, label %{continue_label}")
-            self.builder.emit_label("xs{seq}")
-            self.builder.emit("  call void @__simple_darwin_xray_edge_v1(ptr @__simple_xray_dslot_{site}, i32 {kind})")
-            self.builder.emit("  br label %{continue_label}")
-            if continue_label == "xr{seq}":
-                self.builder.emit_label(continue_label)
-            return
-        val symbol = self.llvm_function_symbol_name(name)
-        self.builder.emit("  %xg{seq} = load volatile i8, ptr @__simple_xray_slot_{symbol}")
-        self.builder.emit("  %xc{seq} = icmp ne i8 %xg{seq}, 0")
+        val is_darwin = self.target_os.starts_with("darwin") or self.target_os.starts_with("macos")
+        val slot_prefix = if is_darwin: "__simple_xray_dslot_" else: "__simple_xray_wslot_"
+        val edge_fn = if is_darwin: "__simple_darwin_xray_edge_v1" else: "__simple_xray_win_edge_v1"
+        self.builder.emit("  %xg_ptr{seq} = getelementptr inbounds {{ i64, ptr, ptr, i32, i32 }}, ptr @{slot_prefix}{site}, i32 0, i32 4")
+        self.builder.emit("  %xg{seq} = load volatile i32, ptr %xg_ptr{seq}, align 4")
+        self.builder.emit("  %xc{seq} = icmp ne i32 %xg{seq}, 0")
         self.builder.emit("  br i1 %xc{seq}, label %xs{seq}, label %{continue_label}")
         self.builder.emit_label("xs{seq}")
-        self.builder.emit("  call void @__simple_xray_edge_v1(i64 {site}, i32 {kind})")
+        self.builder.emit("  call void @{edge_fn}(ptr @{slot_prefix}{site}, i32 {kind})")
         self.builder.emit("  br label %{continue_label}")
         if continue_label == "xr{seq}":
             self.builder.emit_label(continue_label)
@@ -1511,13 +1529,14 @@ impl MirTextCodegen for MirToLlvm:
             print "[mir-to-llvm] instruction:entry index={index}"
         val inst: MirInst = instructions[index]
         self.current_inst_span = inst.span
+        _llvm_ensure_inst_discs()
         val inst_kind = inst.kind
+        val inst_disc = _sffi_enum_discriminant(inst_kind)
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:kind index={index}"
-        val const_disc = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:const-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == const_disc:
+        if inst_disc == _llvm_const_disc:
             val payload = _sffi_enum_payload(inst_kind)
             val dest: LocalId = _sffi_local_id_payload_req(payload, 0)
             val value: MirConstValue = _sffi_mir_const_value_payload_req(payload, 1)
@@ -1539,18 +1558,14 @@ impl MirTextCodegen for MirToLlvm:
         # MIR module assembly and backend dispatch; if BOTH fire, it reaches the
         # backend and is lost inside translation.
         if mir_trace_enabled():
-            val agg_bk_disc = _sffi_enum_discriminant(
-                MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
-            if _sffi_enum_discriminant(inst_kind) == agg_bk_disc:
+            if inst_disc == _llvm_agg_disc:
                 # Print the fast-path discriminants alongside the Aggregate's.
                 # translate_aggregate is NEVER entered (four probes inside it,
                 # all silent) even though the instruction reaches here, so one
                 # of the fast paths below must be matching it and returning.
                 # A COLLISION between these values is the mechanism; this line
                 # shows it directly instead of costing a build per suspect.
-                val d_copy = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
-                val d_const = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
-                eprint("MIRB-AGG discs agg={agg_bk_disc} copy={d_copy} const={d_const} inst={_sffi_enum_discriminant(inst_kind)} index={index}\n")
+                eprint("MIRB-AGG discs agg={_llvm_agg_disc} copy={_llvm_copy_disc} const={_llvm_const_disc} inst={inst_disc} index={index}\n")
 
         # AGGREGATE FAST PATH (2026-08-31). Same mechanism, and the same reason,
         # as the Const/Copy/GlobalAddr fast paths around it: on the staged lane
@@ -1566,9 +1581,7 @@ impl MirTextCodegen for MirToLlvm:
         #     "use of undefined value".
         # Dispatching on the discriminant bypasses the arm binding, exactly as
         # the neighbouring fast paths do for the same reason.
-        val aggregate_disc = _sffi_enum_discriminant(
-            MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
-        if _sffi_enum_discriminant(inst_kind) == aggregate_disc:
+        if inst_disc == _llvm_agg_disc:
             val agg_payload = _sffi_enum_payload(inst_kind)
             val agg_dest: LocalId = _sffi_local_id_payload_req(agg_payload, 0)
             val agg_kind: AggregateKind = _sffi_aggregate_kind_payload_req(agg_payload, 1)
@@ -1585,10 +1598,9 @@ impl MirTextCodegen for MirToLlvm:
             self.mark_instruction_dest_defined_at(instructions, index)
             return
 
-        val copy_disc = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:copy-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == copy_disc:
+        if inst_disc == _llvm_copy_disc:
             val payload = _sffi_enum_payload(inst_kind)
             val dest: LocalId = _sffi_local_id_payload_req(payload, 0)
             val src: LocalId = _sffi_local_id_payload_req(payload, 1)
@@ -1598,17 +1610,15 @@ impl MirTextCodegen for MirToLlvm:
             self.mark_instruction_dest_defined_at(instructions, index)
             return
 
-        val store_global_disc = _sffi_enum_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:store-global-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == store_global_disc:
+        if inst_disc == _llvm_store_global_disc:
             self.translate_store_global_at(instructions, index, module_index, ir_handle)
             return
 
-        val load_global_disc = _sffi_enum_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:load-global-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == load_global_disc:
+        if inst_disc == _llvm_load_global_disc:
             # Read both payload slots through the typed MirInst accessors, the
             # same shape translate_store_global_at has always used for
             # StoreGlobal. The previous raw decode here
@@ -1631,11 +1641,9 @@ impl MirTextCodegen for MirToLlvm:
             self.translate_load_global_ids(load_dest_id, load_symbol_id, module_index, ir_handle)
             return
 
-        val global_addr_disc = rt_enum_discriminant(MirInstKind.GlobalAddr(
-            LocalId(id: 0), SymbolId(id: 0), false))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:global-addr-discriminant index={index}"
-        if rt_enum_discriminant(inst_kind) == global_addr_disc:
+        if inst_disc == _llvm_global_addr_disc:
             # Use the typed accessors on both normal and bootstrap paths.  In
             # the staged interpreter SymbolId remains an object inside the enum
             # payload, so raw tuple/integer decoding is not representation-safe.
@@ -1660,8 +1668,7 @@ impl MirTextCodegen for MirToLlvm:
         # MIR inventory, which would defeat the emission receipt in
         # `translate_call_at` and make both this panic and
         # `first_unemitted_call_destination` vacuous.
-        val call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
-        if _sffi_enum_discriminant(inst_kind) == call_disc:
+        if inst_disc == _llvm_call_disc:
             if bootstrap_debug:
                 print "[mir-to-llvm] instruction:call-discriminant index={index}"
             self.translate_call_at(instructions, index, ir_handle)
@@ -3190,7 +3197,7 @@ impl MirTextCodegen for MirToLlvm:
         while arg_i < args.len():
             if bootstrap_debug:
                 print "[mir-to-llvm] call:arg-before index={index} arg={arg_i}"
-            val arg = args[arg_i]
+            val arg: MirOperand = self.operand_at(args, arg_i)
             var arg_val = self.translate_operand_at(args, arg_i)
             val maybe_arg_ty = self.get_operand_type_at(args, arg_i)
             var arg_ty = self.valid_llvm_type(maybe_arg_ty)
@@ -3354,6 +3361,12 @@ impl MirTextCodegen for MirToLlvm:
             case MirTypeKind.Struct(_) | MirTypeKind.Enum(_) | MirTypeKind.Tuple(_) | MirTypeKind.Array(_, _) | MirTypeKind.Dict(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Union(_): "ptr"
             case MirTypeKind.Promise(_) | MirTypeKind.Generator(_, _) | MirTypeKind.ActorType(_): "ptr"
             case _: self.native_int_type
+
+    fn operand_at(operands: [MirOperand], index: i64) -> MirOperand:
+        operands[index]
+
+    fn block_at(blocks: [MirBlock], index: i64) -> MirBlock:
+        blocks[index]
 
     me translate_operand_at(operands: [MirOperand], index: i64) -> text:
         val operand = operands[index]

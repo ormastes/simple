@@ -1,0 +1,88 @@
+# Local PAX record inspection for an explicitly selected future package profile.
+# It does not change the canonical USTAR parser or authorize extraction.
+use std.common.string_core.{char_from_code}
+
+@allow(primitive_api) # reason: size is an explicit bounded archive member byte count
+pub struct PaxLocalMetadataV1:
+    path: text?
+    size: i64?
+
+fn _pax_decimal(data: [u8], start: i64, end: i64, ceiling: i64) -> Result<i64, text>:
+    if start >= end or ceiling < 0:
+        return Err("Empty or invalid PAX decimal")
+    if end - start > 1 and data[start] == 48u8:
+        return Err("Noncanonical PAX decimal")
+    var value: i64 = 0
+    var index = start
+    while index < end:
+        val digit = (data[index] as i64) - 48
+        if digit < 0 or digit > 9 or digit > ceiling or value > (ceiling - digit) / 10:
+            return Err("Invalid or out-of-bounds PAX decimal")
+        value = value * 10 + digit
+        index = index + 1
+    Ok(value)
+
+# A narrow interoperable ASCII path subset. Host/device/destination policy is
+# still required by the package owner before a selected member may be staged.
+fn _pax_path(data: [u8], start: i64, end: i64) -> Result<text, text>:
+    if start >= end or end - start > 1024:
+        return Err("Invalid PAX path length")
+    var chars: [text] = []
+    var index = start
+    while index < end:
+        val byte = data[index] as i64
+        if byte < 32 or byte >= 127 or byte == 92 or byte == 58:
+            return Err("Unsupported PAX path byte")
+        chars.push(char_from_code(byte))
+        index = index + 1
+    val path = chars.join("")
+    for component in path.split("/"):
+        if component == "" or component == "." or component == ".." or component.byte_len() > 255:
+            return Err("Invalid PAX path component")
+    Ok(path)
+
+# Inspect exactly one local PAX payload: only unique path and size records.
+# Unknown keys, global headers, links and filesystem effects are not admitted.
+@allow(primitive_api) # reason: explicit byte budgets for metadata and eventual payload
+pub fn pax_local_metadata_v1(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64) -> Result<PaxLocalMetadataV1, text>:
+    val length = data.len() as i64
+    if max_metadata_bytes <= 0 or max_metadata_bytes > 4096 or max_member_bytes < 0 or max_member_bytes > 1099511627776 or length == 0 or length > max_metadata_bytes:
+        return Err("Invalid PAX metadata bounds")
+    var path: text? = None
+    var size: i64? = None
+    var offset = 0
+    while offset < length:
+        var delimiter = offset
+        while delimiter < length and data[delimiter] != 32u8:
+            if data[delimiter] < 48u8 or data[delimiter] > 57u8:
+                return Err("Invalid PAX record length")
+            delimiter = delimiter + 1
+        if delimiter == length:
+            return Err("Missing PAX record delimiter")
+        val record_length = _pax_decimal(data, offset, delimiter, length - offset)?
+        val end = offset + record_length
+        if end <= delimiter + 2 or data[end - 1] != 10u8:
+            return Err("Truncated PAX record")
+        var equal = delimiter + 1
+        var key_chars: [text] = []
+        while equal < end - 1 and data[equal] != 61u8:
+            val byte = data[equal] as i64
+            if byte < 97 or byte > 122 or equal - delimiter > 4:
+                return Err("Unsupported PAX key")
+            key_chars.push(char_from_code(byte))
+            equal = equal + 1
+        if equal == end - 1:
+            return Err("Missing PAX record assignment")
+        val key = key_chars.join("")
+        if key == "path":
+            if val previous = path:
+                return Err("Duplicate PAX path")
+            path = Some(_pax_path(data, equal + 1, end - 1)?)
+        elif key == "size":
+            if val previous = size:
+                return Err("Duplicate PAX size")
+            size = Some(_pax_decimal(data, equal + 1, end - 1, max_member_bytes)?)
+        else:
+            return Err("Unsupported PAX key")
+        offset = end
+    Ok(PaxLocalMetadataV1(path: path, size: size))

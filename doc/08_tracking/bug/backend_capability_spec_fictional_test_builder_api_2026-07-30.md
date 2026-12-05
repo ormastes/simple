@@ -179,3 +179,10 @@ capability-check design described under "To actually fix"; that is
 non-trivial test-authoring/production-src work, out of scope for a triage
 lane. Status left at PARTIALLY RESOLVED 2026-07-30, which remains accurate.
 Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
+
+## Update 2026-11-29
+
+Verified **CLOSED** on `origin/release/1.0.0` (Linux aarch64, `bin/simple` via `SIMPLE_LIB=src`, `--mode=interpreter`):
+- `test/01_unit/compiler/backend/backend_capability_spec.spl` has been rewritten to wire all 6 test groups (Groups 1–6) onto live `mir_test_builder_full`, `backend_sffi`, `capability_tracker`, `matrix_builder`, `MirToC`, and `MirToLlvm` APIs with zero commented tests and zero `pass` stubs (`Results: 21 total, 21 passed, 0 failed`, `outcome=OK`).
+- Prevention guard `test/01_unit/compiler/backend/backend_capability_builder_prevention_spec.spl` also passes (`Results: 1 total, 1 passed, 0 failed`, `outcome=OK`).
+

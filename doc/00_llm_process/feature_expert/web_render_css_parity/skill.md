@@ -1,6 +1,8 @@
 (numbers pending: re-measured against Chrome 159 — see the baseline file)
 # Web Render CSS Parity Feature Expert
 
+**Script, VM, JIT or web-text work is out of scope here — read first:** [simple_web_shared_execution](../simple_web_shared_execution/skill.md).
+
 ## Role
 
 Own feature-specific process knowledge for pushing the pure-Simple Web software
@@ -2193,7 +2195,7 @@ The packed font kernel (`shaders/font_atlas_batch.comp`, blob `backend_vulkan_fo
 - **One workgroup per quad.** The opacity gate needs the whole quad, so an LCD batch dispatches X = 1 (the kernel strides over the quad's pixels); gray batches keep one group per 64 pixels.
 - **Tables travel in the params buffer, not a 4th binding.** The seed fixes the pipeline layout at bindings 0..2 (`interpreter_extern/gpu.rs` ~5054). The glyph record stays 7 words (Metal parity, `VULKAN_FONT_PACKED_MAX_BYTES == 114720`). Header word 7 bit 31 marks an opt-in trailer after the glyph records: `G` words (low 16 bits = table index, 0xFFFF = no LCD; high 16 bits = chain length, see "Chains" below) then one 768-word s32 table per distinct LCD text colour (cap 32; more is refused, not drawn gray). Tables come from `engine2d_lcd_s32_tables` (`helpers/lcd_s32_tables.spl`, moved out of `engine.spl`, not duplicated). The pooled params buffers are `VULKAN_FONT_PACKED_POOL_BYTES` (max + trailer).
 - **Trap: the 5x7 bitmap atlas has rgb = 0**, which the LCD-cell test would read as "LCD cell, zero coverage" and blank the text. The packer skips LCD for `VULKAN_BITMAP_FONT_CONFIG_IDENTITY` batches.
-- **Trap: clip trimming hides surface overhang.** Draw IR clips each text box, so `vulkan_bitmap_text_clip_quads` bakes the clip into the quad and the kernel only sees the on-surface part. The CPU reads the UNTRIMMED quad back (off-surface reads as 0, not opaque) and paints an overhanging quad (a glyph at x=0 or flush right, because LCD padding reaches 1 px out) gray. `vulkan_font_lcd_veto_keys` records those trimmed quads on `VulkanBackend.font_lcd_veto_keys` and the packer draws them gray. Without it a page with margin:0 text differs on the first/last glyph.
+- **Clip trimming and surface overhang (updated 2026-11-30).** Draw IR clips each text box, so `vulkan_bitmap_text_clip_quads` bakes the clip into the quad and the kernel only sees the on-surface part. Since #13038 the CPU lane also clips each quad to the surface and keeps LCD on an edge-crossing glyph, so the Vulkan side no longer vetoes trimmed quads (the old `vulkan_font_lcd_veto_keys` was removed) and the kernel's opacity gate tests on-surface pixels only. html.html 900x760 vulkan == cpu_simd byte for byte.
 - **`runtime-glsl` keeps the legacy layout.** The packer only emits the trailer and the X = 1 grid when `pipeline.artifact_mode == "precompiled-spirv"`; the common gray GLSL has no stride loop and would draw 64 pixels per glyph.
 - **Chains: an overlapping LCD batch is ONE dispatch (2026-11-19).** LCD quads carry 1 px of padding, so the glyphs of a word overlap. `vulkan_font_partition_quads` (bucket = 1 + highest earlier overlapping bucket) then needed one dispatch per glyph of the longest word, and each sub-batch re-ran the whole composite (validate, identity, 768-word table pack). Now `composite_font_batch` sorts each connected group of overlapping quads ("chain", `vulkan_font_chain_ids/_order/_lens`) into consecutive records in painter order, and the kernel workgroup of a chain's first quad blends the whole chain, quad after quad, with `memoryBarrierBuffer(); barrier();` between quads; the other members' workgroups return at once. Chains share no pixel, so no race. Taken only when the batch overlaps, the kernel is `precompiled-spirv`, and `vulkan_font_lcd_color_count` is 1..32 (the batch WILL carry the trailer). Gray batches, `runtime-glsl`, and more than 32 colours keep the split.
   - Measured (lavapipe, blend seed, typed atlas upload): 900x760 three-family text page 456 -> 60 font dispatches, `font_packed_params` 2556 -> 635 ms, `font_composite` 6195 -> 5405 ms, wall 25.6 -> 24.2 s (cpu_simd 29.9 s); 12 one-face pages (sans/serif/mono x 4 styles, 8..64 px) 28..62 -> 10..12 dispatches each.
@@ -3288,7 +3290,7 @@ Pure moves, no logic edits, to get files under the 110 KiB lane target (spec cap
   - A check mark is #3b3b3b instead of white when the accent colour's WCAG contrast against white is below 3 (#8686ff 3.06 white, #8888ff 2.996 dark, #22c55e dark).
 - **Was:** a square frame; every `<input>` border-box and every `<textarea>` content-box whatever the doctype; the control font carried as 13 px; `8N + 15` textarea columns and, at any other font size, the UA numbers times `font_size / 8` (a 16px input was 354 px wide, Chrome 215); k x the CSS width at k > 1; a white check mark on every accent colour.
 - **Fix:**
-  - `form_control_chrome.spl`: `chrome_frame_spans(kind, w, h, k)` builds ring and fill from four corner blocks (aliased for a field, 8 x 8 supersampled for a button, the k = 1 button hairline as a table) plus plain rects for the straight runs; a translucent (disabled) fill stops at the ring's inner edge. `_fcc_accent_needs_dark_mark` picks the mark colour.
+  - `form_control_chrome.spl`: `chrome_frame_spans(kind, w, h, k)` builds ring and fill from four corner blocks (aliased for a field, 8 x 8 supersampled for a disabled button, the k = 1 button hairline as a table; an enabled button at k > 1 walks the SkStroke rrect with AAA since 2026-12-05, see rendering_parity skill.md) plus plain rects for the straight runs; a translucent (disabled) fill stops at the ring's inner edge. `_fcc_accent_needs_dark_mark` picks the mark colour.
   - `Style.native_frame` (set by `_apply_native_control_look`, copied by `copy_from`) marks the control. Outside widget mode the Draw IR lane suppresses the box (`_html_draw_ir_widget_suppressed_box`) and pushes `_html_draw_ir_native_frame_commands`; the staging raster skips the box's fill / border and blends the same spans. `Style.bg` / border keep their colours for every other reader.
   - `HNode.standards_mode` on the root node (`html_source_has_doctype`); `form_control_ua_box_decls(node, standards_mode)`. The UA decls are part of the cascade memo key, so the mode needs no key of its own.
   - `tag_defaults`: controls carry `font_size_milli = 13333` (`font_size` stays 13).
@@ -6013,3 +6015,1903 @@ pins the border-box form, the default-UA gap is unfiled.
     `ui_showcase/hosts/host_2d_vulkan`), not the web catalog. The web
     opaque-box qualifier already refused base's dashes (clipped overlay rects
     without the required paint keys), so nothing changes there.
+
+## 2026-11-28 — "svg 3 device rows high at 4x" is the block cursor dropping an authored height's fraction
+
+- **The svg is not the cause, and the catalog `animation` svg was never off.** On
+  base `d40623d3f59` its rect is 76800 px at x 678..1157, y 1179..1338 in both
+  frames (1x: 169..288 / 295..334) and nothing in the box differs by more than 3.
+  A whole-px svg on the baseline, with or without text, and with
+  `vertical-align: top/bottom`, matches Chrome, as do canvas and inline-block
+  twins (each case in its own block, k=4).
+- **Cause:** a block that follows a sibling with an authored fractional `height`
+  started at the sibling's whole-px height. `height: 10.25 / 10.5 / 10.75px` put
+  the next block, its line and any svg on it 1 / 2 / 3 device rows high at k=4,
+  and one CSS px high at k=1 from .5 up. A text-only block moved the same way.
+  The block's return said "an authored height ends at start + h exactly" and
+  handed back the start fraction, while paint already extended the box's own
+  bottom by the fraction (`authored_height_frac_milli`), so only the box itself
+  was right.
+- **Fix (layout_engine block return + block cursor):** the end residual of an
+  authored-height box is start + its sub-pixel part. The parent cursor takes the
+  whole px once the residual reaches half a px. At k=1 the box itself takes the
+  snapped px (10.5px from a whole-px top is 11 rows in Chrome), so no seam row
+  opens above the next block. `authored_height_frac_milli` and
+  `layout_root_font_px` moved from paint_layout to layout_foundation; one copy.
+- Spec: `test/01_unit/browser_engine/block_after_fractional_height_chrome159_spec.spl`
+  (1/6 -> 8/8; k=4 and k=1, Chrome values in its header).
+- **Clamp trap (review catch):** `height:10.75px; max-height:10px` is 10px in
+  Chrome. `h == explicit_h` does not see that clamp (max 10 is not below the
+  whole-px 10), so the fraction is dropped when `max_height_px <= height_px`,
+  in layout and in paint's `_html_box_device_extra_h` (it used `<`). AC-8.
+- **Floats still drop the fraction** (on base too): a 10.75px float paints
+  1400..1439 at k=4, Chrome ..1442, and a `clear:both` sibling starts at 1440,
+  Chrome 1443. Bug: `doc/08_tracking/bug/db/web_render_float_fractional_height_dropped_2026-11-28.sdn` (fixed).
+- **Not covered, measured in the same sweep (k=4, unowned):**
+  - a flex container or form control with an authored fractional height (other
+    return paths);
+  - fractional `padding` (`padding-top: 2.5px` is 2 px: 2 device rows short);
+  - `height: 0.65em` at 16px paints 36 device rows, Chrome 42;
+  - svg-specific, red handoff spec
+    `svg_fractional_size_and_middle_4x_chrome159_spec` (in-development, 1/5):
+    a viewBox-derived height is rounded to whole px (`width=49`, 4:1 is 12 px,
+    Chrome 12.25; `width=50`, 3:1 is 17 px, Chrome 16.667; at most 2 device
+    rows); `width="40.5" height="20.3"` is 160 x 80 device px, Chrome 162 x 81;
+    `vertical-align: middle` is 1 device row high.
+- **Separate regression found on the way (not fixed here):** 4x `animation` raw
+  mismatch went 15997 -> 18267 px (0.14 -> 0.16) between `17351eb0855` and
+  `589d7493a0c` (13 first-parent commits; #12215, W5-5 layout fixes, is the only
+  one touching render paths). First-parent bisect on raw `mismatch_px`; frames
+  at `17351eb0855` and `95ed8f463d6` are byte-identical. The two Simple frames
+  differ in 2985 px on three feature-list text rows (device y 1984..2052,
+  2304..2367, 2736..2783); ink boxes are unchanged, so it is a pen sub-pixel
+  phase change in those lines, not a row shift.
+- Method: give every case its own fixed-height block and a unique background
+  and fill, then read first..last device row per colour in both frames. One
+  page with stacked cases hides which case moved, because the error accumulates.
+## 2026-11-28 — text `<input>` value on Chrome's device line at k>1 (`work/webrender-input-row-20261128`)
+
+- **Finding first.** On the catalog forms-media page the `Name` value is NOT a row high at 4x: Chrome and Simple both ink rows 528..577, and shifting Simple by -1/0/+1 rows gives 1465/1101/1519 mismatched px in that crop (0 is best). What is left there is column/AA edge difference (glyph raster). The one-row-high value is real for other inputs (the `font-family:monospace` probe of the 2026-11-27 note).
+- **Rule (Chrome 159, UA control font 13.333px, k = 2..4).** The value's `normal` line is the face's DEVICE line, centred in the DEVICE content box with the half px rounding down the page, and the text hangs from the device strut baseline: `baseline = (k x content_h + extra_h - L_dev + 1) / 2 + strut_dev`, with no centring term when the box is not taller than the line.
+  - Simple centred in CSS px, multiplied by k, and added the painter's ascent at the rounded device size, with no device correction.
+  - DejaVu Sans Mono k=4: line 63, strut 50, painter ascent 49: one row high (330 vs 331).
+  - `height:40px` Liberation Sans k=4: 4 x 13 = 52 vs (160 - 61 + 1) / 2 = 50: two rows low. `height:41px` is 52 on both sides.
+  - Liberation Sans k=3: strut 35, painter 36: one row low, every auto-height sans input.
+  - Liberation Sans auto height k=4: 48 and 48. That is why the catalog page already matched.
+- **Fix (paint side).** `input_value_line_device_dy(st, content_h, extra_h)` in layout_foundation returns Chrome's baseline minus the painter's; `_html_draw_ir_input_value_command` pushes it as `device-y-offset` (it sums with the box's device top in `_html_draw_ir_device_top`). `extra_h` is `box_device_extra_h_at(i)`. Flat, password and overlay paths are untouched; k=1 returns 0.
+- **Pin.** `input_value_device_line_dpr4_chrome159_spec`: 4x abspos cells, 4x in-flow label lines, 3x, 2x, and a 1x guard. Red on base 4/5, green 5/5.
+- **Open, not fixed here.**
+  - Author font size inputs are excluded (`style_is_ua_control_font` guard): a 16px Liberation Sans input is 19 CSS / 76 device px tall here, 18 / 74 (k=2 37, k=3 55) in Chrome, so the formula on Simple's line moves the value the wrong way. Fix the control's `normal` line first (layout), then drop the guard. Base rows there: 16px k=4 614 vs Chrome 615; 20px monospace k=2/3 one row low.
+  - In-flow `height:40px` input on a label line: value one row low at 1x (151 vs 150), 2 device rows at k=4 after this fix (605 vs 603). Line/box placement, layout-owned.
+  - k=3 40 px DejaVu Sans Mono `E` is one row taller at the top than Chrome's (rasterizer); the spec pins that cell by its last row.
+  - The default UA input paints a dark bottom-border run Chrome does not (1x rows 239..240).
+  - Arabic value (DejaVu Sans fallback) at k=2 is one row high (164..189 vs 165..190) and at k=4 inks 330..379 vs 328..380; a CJK value is not on Chrome's rows at any k, 1x included. Glyph extents / fallback face, not this rule.
+  - An author `font-size:13.333px; line-height:1.2` is taken for the UA font by `style_is_ua_control_font` and gets the `normal` line. Recorded, not fixed.
+- **Review follow-up (same branch).**
+  - The offset goes through `_html_draw_ir_add_device_dy`, not a second `device-y-offset` prop: `_html_draw_ir_resolved_text_command` already adds one for a fallback face, `_dir_device_y_offset` reads the first and `_html_draw_ir_device_top` the last, so one was lost. Arabic value at k=3: 247..284 with two props, 246..284 (Chrome) summed.
+  - Button-type values (`submit`, `button`, `reset`) and placeholders share the command and the rule. Chrome agrees at k = 2..4 (k=3 submit 46..73, button 247..274, reset in 40px 495..522; placeholders by baseline row), so the scope stays; AC-6 pins them.
+  - Baseline: dpr4 forms-media row lowered 0.27 -> 0.19, the value base and head both measure. The drop is from earlier landed work, not this change.
+
+## 2026-11-28 — lead-space run: exact advance for the run, LayoutUnit snap for what follows
+
+- **Rule.** Chrome snaps an inline ITEM's width up to a LayoutUnit (1/64 px); glyphs inside the
+  item sit at float advances. A run that opens with a collapsible space after an inline element
+  (`<code>x</code> — partial`) is one item: its first glyph starts at the item start plus the
+  EXACT space advance, and only the pen after the run takes the snap. A whitespace-only node
+  between two elements is an item of its own, so its space is snapped (bug
+  `web_render_space_layoutunit_tie_2026-11-27`).
+- **Trap.** PR #12215 put `layout_unit_ceil_milli` on the lead space before `run_pen_err` was
+  read in `layout_with_style_flow`. The run moved by at most 8 milli-px, but at k=4 that crosses
+  a quarter-device-px phase on some rows: catalog animation 4x went 15997 -> 18267 px (3 of 22
+  inventory rows), with every 1x page and every spec green. The engine now keeps the raw lead
+  for the run's pen origin and adds the snap remainder (`lead_snap_milli`) to `inline_err_milli`
+  just before the item-width carry.
+- **Probe.** `inline_lead_space_run_pen_phase_k4_chrome159_spec.spl`: em-dash darkness centroid
+  (green `<code>` so it has no weight) and a red marker after the run, 22 rows, Chrome k=4.
+  Give each row `height:24px`: a `<code>` in a 24px line grows the line box in Chrome and the
+  rows drift.
+- **Not measured.** Chrome snaps the whole item once; Simple adds a snapped lead to a separately
+  snapped run width. The two differ by under 1/64 px and no row here tells them apart.
+- **k == 1 is the other way (measured).** With the exact lead at k=1 the 1x catalog rose (html
+  0.30 -> 0.36, css-paint 0.41 -> 0.44, animation 0.37 -> 0.41): there the run starts on a whole
+  px and the snapped lead breaks the rounding tie Chrome's way. So the exact lead is `k > 1`
+  only; k=1 keeps #12215's pen byte for byte. Run BOTH catalogs for any pen-carry change.
+
+## 2026-11-27 — gray glyphs above 48 device px: Skia analytic AA at one sample per pixel (`work/webrender-glyph-coverage-20261127`)
+
+- **Premise check.** "Simple text is lighter than Chrome" is not a global ink
+  deficit: total darkness Simple/Chrome is 1.001..1.005 on every catalog page at
+  1x and 4x. At 4x the mismatching px lean lighter (60/40) because round
+  shoulders lose ink while counters gain it. Gamma, preblend and stem darkening
+  were NOT touched (each would move total ink the wrong way).
+- **Root cause (4x, all body text: 16px x k4 = 64 device px, gray).** Chrome
+  fills a gray glyph's path with `SkScan_AAAPath` exactly like its LCD glyphs,
+  minus the 4x horizontal scale and the FIR (`GenerateImageFromPath`, A8:
+  translate by the mask origin). `sfnt_gray_outline_raster` used the float
+  exact-area accumulator (`_area_cells(.., 1)`).
+- **Proof (libskia harness, 13 glyphs `o e a s c g 8 S O R m n H`, 16px k4,
+  tolerance 8):** engine vs Chrome 454 px; libskia AAA of the engine's OWN gray
+  outline at the same quarter phase vs Chrome **0 px**; engine vs libskia 1815.
+  So outline, phase and bearing were already right; only the fill differed.
+- **Trap — "exact area" is not Chrome.** The true-curve exact area (no snapping,
+  finer chords) is FURTHER from Chrome: 1167..1628 px on the same fixture
+  (engine vs libskia 4710..6519). Skia's quad edges (forward differencing,
+  quarter-row snaps, few chords) bulge outside the true curve; only a port of
+  the walker reproduces it. Do not "improve" the fill toward the ideal area.
+- **Fix (`sfnt_glyf.spl`).** `_lcd_aaa_mask(.., per_px, rec)`: per_px 4 = LCD
+  (unchanged), per_px 1 = gray (`x' = (x*scale + phase) - x0`).
+  `sfnt_gray_outline_raster` reads that mask. Byte-exact against libskia:
+  1312 masks (Liberation Sans 64, Sans Bold 72, Serif 96, DejaVu Sans Mono 56;
+  41 glyphs x 4 phases x 2 record orders), max delta 0.
+- **Phase replay (perf).** At one sample per pixel a quarter phase is a
+  sub-sample shift, so the LCD phase-0 mask memo does not carry over. The WALK
+  does: a phase moves every x by one fixed amount and leaves strips, edge order
+  and y alone. The first phase drawn records each trapezoid row raw and
+  unclamped (`_gray_aaa_recs`, by `slo_key`); other phases replay them shifted
+  (`_gray_aaa_replay`) and redo only the clip clamps, the previous-span right
+  end, the real-blitter test `nrb` and the per-pixel coverage.
+  - Trap: record UNCLAMPED x. A clamped left edge replayed at another phase
+    put `&` phase 3 column 0 at 255 instead of 247.
+  - Only the non-convex SafeRLE walk records. Rect, convex and mask-plane
+    (`irw <= 32` and area <= 1024) routes stay direct; the replay re-checks the
+    mask-plane rule at its own phase.
+- **Same-pipeline perf work (pixels identical).** Cell copy mask -> `[u8]` as
+  one native `write_span` per row (the per-pixel copy was a fifth of a cold
+  cell); `_aaa_flush` skips untouched samples four at a time;
+  `_insert_font_atlas_glyph` reads gray atlas words from a 256-entry table,
+  four pixels a step. Tried, no gain: `fill_span` for whole-pixel runs.
+- **Interpreter cost of a cold 64 px cell:** exact-area 5.4 ms; AAA direct
+  ~12.5 ms (walk 5.2, trapezoid rows 3.8, flush 1.2, record 0.8, build 0.8);
+  AAA replay ~6.8 ms. A 4x catalog page draws ~180..195 gray cells from
+  ~83..96 outlines (2.2 phases per outline).
+- **1x residual is not this (catalog only).** The catalog has no k=1 text above
+  48 CSS px, so its 1x frames are byte-identical base vs head. Any k=1 text
+  above 48 px (a 64px heading) DOES take this gray path and changes. Catalog
+  1x body text is LCD (<= 48 device px) and its
+  mask is already byte-exact libskia for the engine's outline; 1x PPMs are
+  byte-identical base vs head on all 8 pages. What is left at 1x is the slight
+  autohinter's outline (see the lcdround entry), layout and box AA.
+- **Tools kept in the lane scratch (not in git):** `skgray.cpp` (libskia A8
+  path fill of a dumped outline), `graydump.spl`, `cm.c` (mask vs mask, mask
+  vs Chrome crop with phase and offset search).
+- **Perf follow-up (2026-11-27/28, owner: specialise first).**
+  - Quiet-host split (css-paint 4x, load 7-8, in-process timers): gray raster
+    0.96 -> 1.64 s, atlas insert 0.34 -> 0.185 s; the whole-run CPU delta
+    matches it. Earlier +6..13 % rounds were load 16-20 noise, not GC or atlas
+    growth.
+  - Where it goes: the FIRST phase of each outline (83 of 181 cells) pays the
+    walk: per 64 px glyph 86 strips for ~46 rows, 268 edge steps, 24 quad
+    updates, 103 trapezoid rows. No allocation or f64 in the hot loop; it is
+    interpreter statement count. Strip count is Skia's quarter-row stepping
+    and cannot drop without losing byte-exactness.
+  - `_aaa_trap_row_gray`: `_aaa_trap_row` without the mask-plane block and the
+    convex accumulate branch, the row check hoisted to one test per call.
+    Used by the recording walk and by `_gray_aaa_replay`; derived line for
+    line, so a change to one must be made in both. A record is taken only on
+    the non-convex walk (`convex` paths never record).
+  - The walker itself was NOT duplicated: its clip clamps are live (edge x
+    between strips goes 1/65536 px outside the frame), so a copy would only
+    drop the `rec_on` tests, ~2 of ~22 statements per edge step.
+  - Also: `_aaa_flush` walks a touched run without the group test, the
+    saturation test is hoisted out of the interior loop, replay updates
+    `prev_rite` on whole-row strips only.
+  - If more is needed: the walker as a seed kernel (like the blend spans), or
+    measure on the JIT lane once a JIT seed can load the tree.
+  - Guard: `sfnt_gray_aaa_replay_spec` pins the recording pass and every
+    replayed phase byte-equal to a record-free fill through the unspecialised
+    `_aaa_trap_row` (no libskia needed). `_gray_aaa_recs` is bounded by 512
+    outlines and by `_GRAY_AAA_REC_SLOT_BUDGET` (2,000,000 i64 slots).
+  - Final quiet-host A/B (load < 8 at each pair, 4 alternated rounds, seed
+    fb80903917d6): css-paint 4x -0.4 / +2.0 / +2.8 / +2.5 % (mean +1.7 %),
+    html 4x +3.2 / +1.7 / +1.9 / +8.9 % (mean +3.9 %, median ~+2.5 %).
+    In-process on css-paint: gray raster 0.97 -> 1.61 s, atlas insert
+    0.34 -> 0.19 s, net +0.48 s (~2.4 %). Still at or just over the 2 % line.
+
+## 2026-11-28 — tab bar: a row of auto-width `<button>` flex items on Chrome's exact edges and label pens (`work/webrender-tabbar-20261128`)
+
+- **Symptom.** tab-bar was the one catalog page the 4x glyph work did not move (0.13 at 4x, 0.23 at 1x). Not raster: split by layout vs paint, every difference above AA level was one of three geometry causes, all in "auto-width `<button>` items of a row flex container".
+- **How it was split.** Row scans of the two frames for runs of the exact border colour give the 14 box edges; per-label ink boxes with a -3..3 px shift search give the label pen. 1x boxes were already equal; 4x boxes differed on 8 of 14 edges; labels whose exact left edge is whole (`Overview` 57.0, `CSS Paint` 297.97) had only AA-level deltas, every other label was 1..2 px off.
+- **Chrome 159 (`getBoundingClientRect`, same CSS as the catalog):** tab lefts 0 / 81.5625 / 143.855 / 241.004 / 328.512 / 444.895 / 530.18 CSS px at k = 4, label left = tab left + 9 exactly. k = 1 widths 73.547 / 54.297 / 89.125 / 79.5 / 108.359 / 77.281 / 72.844, k = 4 widths 73.5625 / 54.293 / 89.148 / 79.508 / 108.383 / 77.285 / 72.848: the label is shaped at the DEVICE font size (13.3333 px x k, FreeType 26.6 size), so the k = 4 width is not the k = 1 width.
+- **Cause 1 (1x and 4x, most of the pixels): label pen.** The flex row already carried each button's fractional left (`frac_adj_milli`) but only snapped the box; the label started at the whole-px pen. `run_pen_origin` also refuses any centred line, and a button is `text-align:center`. An auto-width button has no centring slack, so its label starts at the box's exact left + border + padding. Fix: the row now places a button through `box_x_snap` at every k (records `box_line_start_err`), and `flex_row_button_label_at_edge` lets the label take that error as its pen origin.
+- **Cause 2 (k > 1): item edges were k x the whole-CSS-px edges.** The device records were gated off for form controls in the flex row, and the button's own layout reset `box_device_extra_w` to 0 (`button_device_extra_w` returns 0 under a flex parent). Fix: a button item records round(k x exact right) - round(k x exact left) in the row, and its own layout leaves that record alone (`button_in_flex_row`).
+- **Cause 3 (k > 1): label width.** `form_control_label_width_milli_px` measured at an oversampled size and floored to 1/64 CSS px, i.e. the k = 1 width. At k > 1 it now resolves the label at the device font size (`resolve_font_metrics_with_language_milli`, `num x 1000 x k / den`) and ceils to a LayoutUnit of a device px. This applies to every button label at k > 1, not only flex items; the existing button specs (`button_follower_*`, `button_label_width`, `form_control_width_dpr`) are unchanged.
+- **Result (base 4b3a7b2f457 -> head, seed1126b):** tab-bar 1x 0.23 -> 0.02, 4x 0.13 -> 0.01. The other seven 4x frames are byte-identical to base and the other 1x rows measure the same; matrix 77. Perf, 4 alternated rounds, median ms: tab-bar 4x 5620 -> 5397, tab-bar 1x 2520 -> 2537, forms-media 4x 20866 -> 20766; RSS equal.
+- **Spec:** `test/01_unit/browser_engine/flex_row_button_tabs_chrome159_spec.spl` (14 border columns and 14 label ink columns at k = 1 and k = 4; red 1/4 on base, green 4/4).
+- **Traps.**
+  - A label-ink threshold of 128 put Chrome's `F` stem column (113, 118, 130) on one side and Simple's (109, 114, 126) on the other. That is 4 levels of AA, not geometry; the spec uses 160 like the other button specs.
+  - On a 33 px tall button with a 5 px radius, row 28 is already inside the corner at k = 1; scan edges on row 26.
+  - 1x "LCD raster" attribution on this page was wrong for 5 of 7 labels: check the pen (ink first/last column) before blaming coverage.
+- **Open (not done here).**
+  - Label of an INLINE (non-flex) auto-width button still starts at the whole pen; only flex-row items got the exact pen.
+  - Reversed and wrapped flex rows keep the old button placement (the new paths are gated to a plain `nowrap` row), as does a button with a `min-width` (centring slack) and a centred row (`justify-content:center` is a whole-px offset).
+  - What is left on tab-bar is AA level (max delta 72): glyph edge coverage at 53.33 px and the 5 px corner arcs.
+## 2026-11-28 — 1x catalog breakdown by cause; LCD pens as exact unit sums (`work/webrender-1x-lcd-20261128`)
+
+- **Breakdown (1x, base 4b3a7b2f457, 17,108 mismatching px over 8 pages).**
+  - Text vs non-text (Chrome re-captured with `*{color:transparent}`; a text px is one that
+    changes, dilated 3x2): 96..100 % text on every page (css-layout 104 px, animation 16 px
+    non-text).
+  - Fill, FIR, preblend, composite: ~0. The engine's own outline through libskia
+    (`SkScan_AAAPath` 4x + `pack4xHToMask`) against the engine's render: 3 px of 1,760 ink px.
+    `#172033` text mismatches like black (165 vs 160 px): gamma / contrast are not a cause.
+  - **Hinted outline: the biggest cause, ~55..60 %** (components of 15 px or less: 53..68 % on
+    the six content pages). Chrome 159 hints through Skia's Fontations backend (skrifa
+    autohinter, `SkFontHinting::kSlight` -> light, forced for glyf). FreeType's
+    `FT_LOAD_TARGET_LIGHT` outline through libskia reproduces Chrome at 16 px: Regular a..z
+    3 px, A..Z 2, digits 0; Bold a..z 2, A..Z 1 (engine: 76, 57, 83 on the Regular glyphs at
+    Chrome's own phases). **It does NOT at 13 and 14 px** (Regular, 26 glyphs a line: 34..53
+    px, e.g. `A` 9, `T` 4; the engine has 47..112 there). FreeType and skrifa differ at those
+    sizes or the probe does; settle that before using `ftpath` as the oracle below 16 px.
+  - **Quarter phase of a pen: ~10..15 %.** One glyph at the wrong phase is 60..100 px
+    (a glyph with a hinter residual is 3..12). Fixed here for in-run drift and the k=1 lead.
+  - **Placement outside a run: the rest.** tab-bar is 97 % `<button>` label phase (flex item x
+    is whole px, Chrome's is fractional); css-layout has one 514 px component, the `absolute`
+    pill 1 row low. Both are layout.
+- **Trap — the outline has to be exact to 1/64 px, not close.** `o` at 16 px differs from
+  FreeType by at most 1/64 px in y on seven points and still mismatches 8 px: Skia's quad
+  chord count and quarter-row snaps flip on a 1/64 px change. Two measured sources of that
+  1/64: (1) an implied on-curve point must be the TRUNCATING midpoint of its two hinted 26.6
+  controls (`FT_Outline_Decompose`), not a midpoint in font units hinted on its own (124 such
+  points in a..z; alone worth 77 -> 73 px); (2) points between edges need FreeType's integer
+  arithmetic (`af_glyph_hints_align_strong_points`: `FT_MulFix(u - before.fpos, scale)`;
+  weak points: IUP per CONTOUR). The engine maps every point through one global knot map in
+  f64: `e`'s left extremum goes through the crossbar knots and lands 0.34 px low.
+- **Design for the outline (not done).** Port `af_latin` vertical hinting as integer code
+  beside `_hstem_knots`: point flags and directions (`af_glyph_hints_reload`), segments, edges,
+  blue edges, `af_latin_hint_edges`, then align edge / strong / weak points, x by `FT_MulFix`,
+  midpoints after hinting. Oracle per glyph and size: `ftpath` (below) must match point for
+  point at 0/64; then `orc` against a Chrome capture must report 0.
+- **Fix (pens).** At an integer size a pen is a whole number of font units. The engine summed
+  advances each rounded to milli-px and snapped the SUM to the unit grid, which holds only
+  while the drift is under half a unit (3.9 milli at 16 px): about ten glyphs.
+  `_lcd_apply_pen_phases` now snaps each STEP (advance + kern, off by at most 1 milli) and
+  keeps the pen as a count of 1/steps_per_px px, where 1/steps_per_px = gcd(1/64 px, size/upem
+  px) is the grid an in-run Chrome pen sits on (16 px at 2048 upem: 1/128 px). The quarter is
+  `floor((8 d + D) / 2D)` over exact pen + milli origin: an exact tie stays a tie and rounds
+  up. The origin takes its nearest grid step (measured: 1x html 0.29 with it, 0.32 without).
+  LCD runs only: a GRAY run (all 16 px text at k=4) keeps the old sum snap, because with the
+  exact grid one k=4 row of `inline_lead_space_run_pen_phase_k4_chrome159_spec` AC-2 moved a
+  quarter device px (its origin carries a 13.33 px mono `<code>`, which is not on that grid). Letter- / word-spaced and
+  fractional-size runs keep the milli path.
+- **k == 1 lead space is exact now too** (`layout_with_style_flow`), and that alone is NOT a
+  gain: Chrome's pen is ceil64(item) + exact lead; the engine had exact item + ceil64(lead)
+  and now has exact item + exact lead. Each is right on the lines whose item parity suits it.
+  Fixture `<li><code>button|audio|a|kbd</code> — ...` (4 lines, mismatching px): base 934,
+  snapped lead with exact pens 1052, exact lead with exact pens 1050, each wrong on two
+  lines. It was switched because with the snapped lead forms-media rose 0.39 -> 0.42; with the
+  exact lead no catalog page rises. No AC pins it. The item ceil below settles it.
+- **Off-grid runs keep the old path.** A step that is not a whole number of the face's units
+  (fallback glyph, no-glyph estimate) would add its rounding to every later pen, so such a run
+  keeps the sum snap and the milli quarter (`on_grid`).
+- **Open, layout owner:** the item before a run is not rounded up to a LayoutUnit
+  (bug `web_render_inline_item_layoutunit_ceil_pen_2026-11-28`, red in-development spec
+  `inline_item_layoutunit_ceil_pen_chrome159_spec`). Single-glyph phase misses left on the 1x
+  catalog: html 3, forms-media 4, animation 1; a trial ceil removed one on each page.
+- **Numbers (seed1126b, interpreter).** 1x base -> head: overview 0.17 -> 0.16, html 0.30 ->
+  0.29, css-layout 0.41 -> 0.40, css-paint 0.41 -> 0.35, forms-media 0.39 -> 0.34, animation
+  0.37 -> 0.34, evidence 0.18 -> 0.08, tab-bar 0.23 -> 0.23. 4x: every page on its row.
+- **Tools (lane scratch `lcd1x/`, not in git).** `ftpath` (FreeType hinted outline, 26.6),
+  `orc` (outline -> libskia LCD mask -> best phase / offset against a black-on-white Chrome
+  band, per glyph; `ORC_LUT` = measured raw-coverage -> Chrome level table, a pure function
+  over 7,731 samples), `od.sh` (engine outline vs FreeType point by point), `pd` / `cc` /
+  `blobs` (text vs non-text, component sizes, per-glyph mismatch). Build against
+  `~/skia-n2/skia/out/simple-upstream-ganesh-vulkan` (libskia + libfreetype2).
+  - Trap: `SkFont::getPath` returns the UNHINTED outline; load through FreeType directly.
+  - Trap: libskia's own FreeType LCD (`FT_Render_Glyph`) is not Chrome's raster; Chrome is
+    `GenerateImageFromPath` because Fontations sets `computeFromPath`.
+- **After the rebase on 8b2da8a67a1 (tab-bar fix in): the k=1 lead was decided by an A/B.**
+  1x catalog with the pen fix in, mismatching px: exact lead 13,762, snapped lead 14,275
+  (exact / snapped: overview 0.16 / 0.16, html 0.29 / 0.27, css-layout 0.40 / 0.37, css-paint
+  0.35 / 0.40, forms-media 0.34 / 0.42, animation 0.34 / 0.32, evidence 0.08 / 0.08, tab-bar
+  0.02 / 0.02). Exact kept; bug shard `web_render_k1_lead_space_run_start_tie_2026-11-28`
+  updated. The `<li><code>` fixture is still worse than upstream (1050 vs 934 px) until the
+  item ceil lands.
+- **Bug shards:** `web_render_lcd_hinted_outline_not_freetype_exact_2026-11-28` (the af_latin
+  port, the 13/14 px oracle question, the tools) and
+  `web_render_inline_item_layoutunit_ceil_pen_2026-11-28` (layout hand-off).
+
+
+## 2026-11-28 — fractional float bottoms, fractional svg sizes, `middle` on the device row (`work/webrender-frac-float-svg-20261128`)
+
+- **Scope.** None of these cases is on a catalog page; the proof is three Chrome-measured specs at k = 1 and k = 4: `float_fractional_height_clear_chrome159_spec` (1/10 -> 10/10), `svg_fractional_size_and_middle_4x_chrome159_spec` (1/8 -> 8/8, in-development tag removed), `svg_fractional_size_interactions_chrome159_spec` (3/9 -> 9/9).
+- **Float (layout_engine).** The float context kept whole-px bottoms. `g_float_y1_frac` now holds the milli-px a float's exact margin-box bottom lies past `g_float_y1` (the float's returned end residual plus its bottom margin's fraction). Readers: `clear` on a block, a formatting-context root's auto height, a float moved down to another float's bottom. The float's top takes the cursor residual and its top margin in milli px and hands it to the float as its origin. Line boxes still read whole px, so text beside floats did not move.
+- **svg size.** One channel, three sources. (1) `presentational_attr_decls` truncated `width="40.5"` to `40px`; an svg's plain decimal now maps to `40.5px` and takes the authored-size path. (2) The replaced-box branch returns before the block return, so no fractional height was ever recorded for a replaced box: it now keeps the fraction of an authored or viewBox-ratio height (`svg_exact_content_size_milli`, 1/64 grid) as device extra height at k > 1, the snapped px at k = 1, and an end residual for the block cursor / float context. (3) The `<rect>` shapes were whole CSS px; with a fractional size they go on the device grid from the box's snapped origin at the exact scale (`device-rect`).
+- **`middle`.** `align_inline_line_device_dy` skipped middle boxes, so they sat on k x the CSS-snapped top: 1 device row high for 40x20, 3 for 40x21, svg and inline-block alike. Device top = floor((64 x device ascent - k x half x-height64 - 32 x device margin box + 32) / 64), against the ascent of the baseline-aligned boxes only (a top-aligned box on the same line must not raise it).
+- **Chrome facts worth keeping.**
+  - A replaced box's origin is pixel-snapped; its content keeps the exact scale from that origin. `width=50 viewBox="0 0 3 1"` at k = 4: box top 723.375 -> 723, content 66.625 rows: rows 723..788 full, row 789 blended. A row/column scan for the exact colour is therefore one px short of the box on the anti-aliased side: print the RGB at the edge before pinning.
+  - Half-px rule at k = 1: a box that starts on a whole px (a block, or an inline box taller than the strut) rounds its height half up (20.5px paints 21 rows); a box hanging from the whole-px baseline snaps its top, so the half stays out (12.5px paints 12 rows).
+  - A float's own box was already right at k = 4. It looked 3 rows short only because the block cleared 3 rows high painted over it. Put a gap (a bottom margin) between the two before blaming the float's height.
+- **Traps.**
+  - A headless capture with `--window-size=400,100` came back with everything below the first box blank; 300 px high is the floor that works.
+  - `tail -N` on a probe's output hides `print` debug lines of the first (k = 4) render; the k = 1 lines survive and make it look like the code path is not taken at k = 4.
+  - A `width` / `height` attribute reaches layout as `st.width_px` / `st.height_px`, never as an attribute: `attr_value(node.attrs_raw, "width")` branches in the replaced path are dead for sized elements.
+- **Open (bugs filed).** Float painted under a later block's background (`web_render_float_painted_under_later_block_background_2026-11-28`); text on a `top` / `bottom` line 2 device rows high at k = 4, inline-block `12.5px` below the strut at k = 1, `clear` with a top margin larger than the float, svg edge px not blended, `<br clear>` whole px (`web_render_fractional_layout_followups_2026-11-28`).
+- **Review catch (clamps).** Layout dropped the fraction under a min/max clamp but the svg paint path recomputed the exact size from the style, so `height:20.75px; max-height:20px` with a viewBox scaled to 20.75 and started 2 device rows low. An overflowing `<rect>` with no viewBox cannot show a scale error; a clamp case needs a viewBox whose rect fills it. The clamp now lives in `svg_exact_content_size_milli`, read by both sides (interactions spec AC-9).
+
+## 2026-11-28 — inline item width: LayoutUnit ceil from font units, once per item (`work/webrender-inline-ceil-20261128`)
+
+- **Rule.** Chrome stores a text item's width as `LayoutUnit::FromFloatCeil` of its exact advance
+  sum and starts the next item there. An item is everything one text node puts on the line: its
+  lead space, the run, its trailing space. Glyphs inside the item sit at float advances. So the
+  pen after `<code>a</code>` (9.6328125 px) is at 9.640625, and the run after it starts at that
+  plus the EXACT lead space.
+- **A LayoutUnit is 1/(64 k) CSS px at device scale k.** Chrome lays out in zoomed px
+  (zoom-for-dsf). At k=4 `x` + nine `a` (88.0859375 CSS px) is 22550/64 device px and is not
+  rounded at all. A 1/64 CSS px ceil there moved the next item a quarter device px right
+  (`inline_run_start_quarter_phase_k4_chrome159_spec` AC-1 row 9). With an integer font size and
+  integer k on a 2048-upem face the k=4 ceil is a no-op; it only acts on fractional sizes.
+- **Never ceil a milli width.** `button` (16 px DejaVu Sans Mono) is exactly 3699/64 px. Its milli
+  width reads 57.797 (or 57.798 as a sum of milli advances) and a ceil of either is 3700/64. The
+  width now also travels in 2^-20 px from the run's font-unit sum:
+  `FontRenderer.measure_text_width_exact` -> `ResolvedFontMetrics.width_q20` ->
+  `Style.resolved_font_width_q20` / `resolved_space_q20` / `resolved_lead_space_q20` /
+  `resolved_trail_space_q20`. -1 means no unit sum (shaped, off-grid, spaced runs); such a run
+  keeps the old carry (exact milli width, lead space ceiled on its own).
+- **Where.** `inline_item_width_err_milli(..., lead_milli)` in layout_foundation takes the ceil in
+  every text branch (one run, edge spaces, kerned edge spaces, nowrap collapsed lead) through
+  `layout_unit_ceil_q20_milli`. `layout_with_style_flow` passes the lead it charged; the separate
+  `lead_snap_milli` is gone.
+- **Milli is too coarse for a tie: round the item width UP to milli, at every k.** A
+  quarter-device-px tie is an odd multiple of 1000/8k milli-px (31.25 at k=4), and Skia rounds a
+  tie up. Whatever feeds the pen must not land under it: the item width is rounded UP to milli
+  from the LayoutUnit value, and at k > 1 the lead space (`lead_space_exact_milli`) too. With
+  nearest rounding `x<code>abcd</code>l` (pen 186.125 device px) went a quarter low, and two
+  forms-media inventory rows went from 71 to 992 mismatching px (4445.3125 milli lead read as
+  4445). k=1 needs it as well: nearest put a space item at 4453 (true 4453.125), and
+  `ib`(margin-right:.6px) sp `z` sp `ib` (109.5 px, Chrome 110) at 109
+  (`inline_line_end_space_align_chrome159_spec` AC-20). Rounding up at k=1 left the LCD specs and
+  the shard fixture (804) where nearest had them; 1x catalog html measured 0.26 (0.25 with
+  nearest, 0.29 on base), the other pages equal.
+- **Probe.** `inline_item_layoutunit_ceil_pen_chrome159_spec` (nowrap, one-run branch) and the
+  shard's `<li><code>button|audio|a|kbd</code> — ...` fixture (normal wrap, lead-charged branch;
+  they are different paths, check both). Fixture, mismatching px per line: 202 270 260 318
+  (1050) -> 202 212 197 193 (804).
+- **Open (not caused here, pre-existing origin error).** Text after an inline `<button>` at k > 1:
+  the pen after the button is taken from its device-snapped width
+  (`box_device_extra_w_at / k`), Chrome's is the button's LayoutUnit width. Glyphs of
+  `Not exercised` (forms-media, after `Exercise controls`) that sit on a tie flip with any
+  sub-milli change of the space item: 4x band y=1360..1440 is 1526 px on base and 1947 here,
+  while the `Name` row above it gained 80. Page total stays 0.05. Bug
+  `web_render_k4_button_follower_pen_from_device_width_2026-11-28`.
+- **Perf trap: the units-per-em memo was one entry.** `measure_text_width_exact` asks the
+  face's upem once per measured run; a page alternates faces (regular, bold, mono), so
+  `_fr_units_per_em` missed on almost every run and re-read the font blob and its table
+  directory: html 1x layout +5.1 % interpreter dispatches (21.85 M -> 22.96 M), css-layout
+  +1.6 %. It is a per-face `Dict` now (`_fr_units_per_em_known` answers before the blob is
+  read): html +0.9 %, css-layout +0.8 % for layout alone, and a full html render is +0.07 %
+  at 1x because the draw path stopped re-parsing too. What is left is the per-glyph unit loop.
+- **Measuring on a loaded host.** With load 20-30 a wall-clock A/B of a 5 s layout swings
+  +-25 % between rounds. `SIMPLE_INTERP_PROFILE=1 SIMPLE_INTERP_PROFILE_OUT=<file>` prints the
+  interpreter's `Expr` dispatch histogram at exit; the total is identical run to run, so it
+  bisects a regression hunk by hunk in one run per side. It does not see native cost (a blob
+  copy, a wider struct clone): confirm with an alternated wall A/B when the host is quiet.
+- **Rebased on ba32f7509eb's milli item ceil (2026-11-28).** Upstream landed the same
+  once-per-item ceil from milli widths (`inline_item_width_err_milli_with_lead`,
+  `lead_item_exact_milli`). Both are kept: the font-unit (`*_q20`) ceil when the run has a
+  font-unit width, upstream's milli ceil otherwise. Its `_text_pen_milli` snap loop took each
+  step against an already-snapped boundary; fixed in its own commit (long-run and target specs).
+  With the per-face upem memo that loop no longer re-parses the face per run: layout-only
+  dispatches vs 8fac9c07e44 are html -3.3 %, css-layout -0.1 %.
+- **In-place snap trap.** A loop that rewrites `boundaries[i]` while reading
+  `boundaries[i + 1] - boundaries[i]` mixes a snapped and an unsnapped sum; keep the previous
+  raw value in a local.
+
+## 2026-11-28 — catalog ratchet bound is noise-sized: max(0.02, 5% of row) (`work/catalog-tolerance-20261128`)
+
+- **Rule.** `check-chrome-catalog-pixel-diff.shs` fails a page above `row + max(0.02, 5% of the row)` (bound included, compared in whole 1/10000 points). The flat `+0.25` it replaces was larger than most rows: it passed css-layout 1x at 0.40 on a 0.35 row and would have passed any 4x page (rows 0.00 to 0.05) at 0.27.
+- **Noise behind the bound.** Three serial 1x runs on one binary (seed1126b, `f4993f775b8`) gave the same value on all 8 pages. The 557 full-catalog logs then in the scratchpad hold 39 distinct 1x vectors and 52 distinct 4x vectors; every change between neighbours traced to a code change (the html 0.29 / 0.32 / 0.29 and 4x html 0.03 / 0.02 flips in `lcd1x` were edits between runs). The widest same-code spread on record is animation 3.47 to 3.59 (3.4% of the row), from before the capture dropped `--virtual-time-budget`. So 0.02 is two display steps, and 5% only matters for rows above 0.40 (today the 4K Vulkan lane).
+- **A page above its row is a regression until proven otherwise.** css-layout 1x reads 0.40 on a 0.35 row and now FAILs. It is not host drift: on the same binary and host, `cc85cd23dda` (parent) measures 0.35 and `589d7493a0c` (merge of PR #12215, `work/w5-5-layout-engine-chrome159-20261127`) measures 0.41; the LCD pen lane later took it to 0.40. The row stays 0.35.
+- **Traps.**
+  - Float awk gets the boundary wrong (`0.35 + 0.02` is not `0.37`); keep the integer compare.
+  - A row or measurement that is not a plain decimal is an offender (`<page>:unreadable`), not a silent zero.
+  - Do not edit the script while a catalog run is using it: `sh` reads it incrementally.
+## 2026-11-28 — 1x LCD outline: integer `af_latin` port (`work/webrender-af-latin-hint-20261128`)
+
+- **What changed.** The knot hinter (`_lcd_hint_knots`, `_hstem_knots`, `_hint_commands`; about 590 lines of f64 in `sfnt_glyf.spl`) no longer hints Latin fonts; it stays for fonts behind the Devanagari gate only (below). `src/lib/common/encoding/sfnt_af_latin.spl` is an integer port of FreeType's Latin autohinter in light mode (`afhints.c` / `aflatin.c`): face metrics (standard width of `o`, the six Latin blue zones), scaled metrics (x-height fit of the scale, fitted blues), then per glyph `af_glyph_hints_reload` (directions, weak points), segments, links, edges, blue edges, `af_latin_hint_edges` and edge / strong / weak point alignment. `_glyph_outline` feeds it the raw glyf points (`SfntGlyfOutline.sgo_points`: x, y, tag; composites transformed and rounded) and decomposes the hinted points like `FT_Outline_Decompose` (`_af_commands`: an implied on-curve point is the truncating midpoint of its two HINTED controls).
+- **Oracle question settled: FreeType's light autohinter IS Chrome at 13, 14 and 16 px.** The "34..53 px at 13 / 14 px" of the previous lane was the probe, not the hinter: `orc` compared a window 3 px around each glyph blob, and at 13 px the LCD fringe of the NEXT glyph falls inside it for narrow-bearing glyphs (`A T V W Y k f j t`). With the window at 1 px (`ORC_PAD=1`, scratch `afl/orc2`) the FreeType outline through libskia reproduces the Chrome capture with 0 mismatching and 0 non-exact px on a..z, A..Z and 0..9 at 13, 14 and 16 px, and on a..z at 11, 12, 15, 18, 20 and 24 px (one non-exact px at 20). Light and forced-autohint loads are byte-identical.
+- **`orc` is blind below about 10 px and to shifts under about 1/10 px.** At 8..10 px the glyph blobs of a spaced row merge and the blob-to-character map slips (it reported 320..680 px there, and `^` / `_` as wrong at 10 px while the page pixels are identical to Chrome's). A 6/64 px vertical move of the dot of `i` changes no output level (the raw-coverage -> level table sends thin coverage to 0). Below 11 px, and for any single-glyph question, compare the PAGE render to the capture (`afl/dl`, `afl/px`).
+- **The port equals FreeType 2.14 point for point, except where 2.14 has something Chrome does not.** `afl/cmp.sh` (engine outline vs `ftpath`, command by command at 0/64): 90 printable ASCII glyphs x 19 sizes (6..32 px) x 8 Liberation faces (Sans Regular / Bold / Italic, Serif Regular / Bold / Italic, Mono Regular / Bold), plus 36..48 px and the fractional sizes 853, 896, 1197 and 1216 /64: equal on 101 of the 152 face-size cells; on the other 51 only `i` and `j` differ, by the lift of the dot that 2.14 has and Chrome does not (6..61/64 px, mostly at 6..13 px).
+- **Other fonts.** DejaVu Sans, DejaVu Sans Mono and Mono Bold (10..20 px, FreeType with the autohinter forced, `CMP_MODE=auto`): equal but for the same `i` / `j` lift. Every glyph id of nine fonts (the three DejaVu faces and DejaVu Serif, Kacst Book (Arabic), Lohit Assamese, three Liberation faces: about 23,700 glyphs) builds at 13 and 16 px without a hang or an index error (`afl/gall.spl`).
+- **FreeType 2.14's diacritic adjustment database is NOT in Chrome 159 (skrifa).** 2.14 (`afadjust.c`) moves an accent or the dot of `i` / `j` up until a whole pixel separates it from the base glyph, stretches tildes and switches blue alignment off under `Ç` / `ç`. Chrome's 8 px `i` has the dot against the stem (2.14 lifts it 40/64 px: a whole row), and a row of accented letters (`é è ê ë á à â ä å í ó ö ú ü ñ ã õ É È Å Ö Ü Ñ ø Ø`, 8..20 px) matches Chrome WITHOUT the database (0..16 mismatching px a row, all cedilla or run-end columns; base 120..540). A first version of the port carried the database and matched FreeType on 84 of 95 Latin-1 glyphs; it was removed. The mandatory spec that caught it: `browser_renderer_spec` / `simple_web_renderer_spec` (8 px text).
+- **Chrome-vs-FreeType facts the port depends on.**
+  - **x-height threshold is 40/64 at every size.** FreeType's `increase-x-height` (52/64 for 6..14 ppem) is off by default (`AF_PROP_INCREASE_X_HEIGHT_MAX` 0), and Chrome agrees: 8 px `x` is 4 rows, 6 px 3. The old "refuse a round-up that grows the em 1.25 px" rule was this threshold seen from the other side. The fitted blue is the zone's SHOOT (the round `o` top), not the flat `x` top.
+  - **The scale change is refused when it moves `max(upem, blue ascenders, -descenders)` by 2 px or more** (`-128 < dist < 128` in 26.6), not when the cap height moves.
+  - **`^ _ `` ~` and the other `af_latn_nonbase_uniranges` glyphs take no blue zone** (`_` then sits on a half-pixel centre instead of the descender zone); a glyph selected by index gets the mark through the cmap (`_af_glyph_nonbase`).
+- **Catalog (seed1126b, interpreter), base 85ea9caddc5 -> head.** 1x: overview 0.16 -> 0.02, html 0.29 -> 0.05, css-layout 0.40 -> 0.12, css-paint 0.35 -> 0.00, forms-media 0.34 -> 0.04, animation 0.34 -> 0.02, evidence 0.08 -> 0.00, tab-bar 0.02 -> 0.00. 4x: every page unchanged (0.03 0.02 0.02 0.01 0.05 0.02 0.00 0.01): at k = 4 text is above the LCD cutoff and takes the unhinted gray outline. Combo matrix 77 = base.
+- **After the rebase on 3cb5a3d3eeb the same head measures higher, with the base.** 1x base -> head: overview 0.17 -> 0.03, html 0.30 -> 0.06, css-layout 0.40 -> 0.12, css-paint 0.40 -> 0.06, forms-media 0.38 -> 0.08, animation 0.37 -> 0.05, evidence 0.18 -> 0.10, tab-bar 0.02 -> 0.00. The rows are min(row, measured), so evidence stays 0.08. What rose between the two bases (evidence 0.08 -> 0.18 on the base alone) is not the hinter.
+- **After the second rebase, on a3b55a1bc49 (inline item LayoutUnit ceil in), the 1x pages measure 0.02 0.02 0.09 0.00 0.04 0.00 0.00 0.00** (rows before: 0.16 0.26 0.35 0.35 0.33 0.32 0.08 0.02) and the rows are those values; 4x equals the rows of that base. Both pins hold there (rtl ink 86, darkest pixel 0xFF4B3E5A).
+- **Two engine-state pins moved.** `simple_web_renderer_spec` "uses explicit line-height for wrapped text layout" pins the darkest ink pixel of an 8 px page: 0xFF483751 -> 0xFF4B3E5A, which is Chrome's own value (whole image vs Chrome 77 -> 4 px). `browser_renderer_spec` "renders direction rtl Latin text ..." pins non-white ink counts: rtl 87 -> 86 (Chrome 87; owner decision 2026-11-28) while the line's mismatch against Chrome fell 88 -> 84; what is left there is the rtl run's pen phase (`web_render_rtl_run_pen_phase_residual_2026-11-28`); the owed quiet-window wall-clock A/B has its own shard, `web_render_af_latin_port_wall_clock_ab_owed_2026-11-28`.
+- **Interpreter cost: field arrays, not records.** The first port kept each point as 13 slots of one flat array (`p[i * _PS + _P_FX]`) and cost 3.1 ms a glyph against about 1.5 ms for the knot hinter. Measured per operation on the interpreter lane: a store through two module constants 0.52 us, through literals 0.26 us, into a one-field array 0.16 us; a call of a one-line helper 1.1 us more than the inline expression; `push` 0.35 us an element against nothing for `[0; n]`. One array per field, `[0; n]` allocation, inlined `abs` / `FT_MulFix` in the per-point loops and interpolating `py` against `oy` in place (FreeType copies both to `u` / `v`) brought a whole outline build (parse memo, hint, decompose, frame) from 4.05 ms to about 3.0 ms a glyph against 2.5..2.9 ms on the base (62 glyphs at 13 and 14 px, interpreter, minimum of eight alternating runs at head bbbc1cf0e87). Trap: an element of a nested array is a COPY (`val a = bundle[0]; a[7] = 1` does not write the bundle), so the field arrays are separate parameters.
+- **Perf was argued from counts, not from page wall time.** The box ran at load 20..30 (other lanes, bootstraps): the same page took 3.2, 6.7 and 9.6 CPU-seconds in three rounds, on both sides, so an alternating page A/B cannot resolve 2 % (4 rounds, medians: total -5.8 %, single pages -31 %..+17 %). What is stable: outline builds a page (a temporary `print` in `_glyph_outline`: evidence 40, tab-bar 54, overview 74, css-paint 98, animation 102, css-layout 103, html 113, forms-media 139) times the build cost above (+0.5 ms): 20..70 ms on pages of 3..20 s, 0.3..0.9 %. RSS equal (about 870 MB both sides). Interpreter dispatch counts (`SIMPLE_INTERP_PROFILE=1`, whole 1x render, head against base 3cb5a3d3eeb): html 223,697,890 -> 224,324,954 (+0.28 %), css-paint 350,726,239 -> 351,168,972 (+0.13 %).
+- **Devanagari-gated fonts keep the knot hinter.** With the Latin port on Noto Sans Devanagari, `devanagari_mark_position_chrome159_spec` (in-development) fell from 8 of 9 to 6 of 9: the low u-matra (glyph 702, unhinted y -3.41..0.26 px at 16 px) is centred on a half pixel by the Latin stem rule (-3.16..0.98) and its last ink row is lost (AC-8, AC-10); the knot hinter had it at -4.16..0. No hinting at all gave 4 of 9 and `devanagari_render` 9 of 10; the port without blue zones 4 of 9. FreeType hints these glyphs in its `deva` style (own blue strings, top-to-bottom edge order, matras as non-base), which is the real fix; until then `_glyph_outline` sends an `_lcd_area_font` font through the old knots, and its outlines are identical to the base (all 1,110 glyphs of Noto Sans Devanagari at 13 and 16 px, `afl/gall.spl` checksums).
+- **Not ported / open (bug shards).** The superscript / subscript styles `latp` / `latb` and every non-Latin style (Cyrillic, Greek, Devanagari keep the Latin zones or the area mask) (`web_render_af_non_latin_styles_not_ported_2026-11-28`). The cedilla of `ç` / `Ç` is the one accent that still differs from Chrome (7 px a glyph at 16 px; FreeType 2.14's rule for it is not Chrome's either) (`web_render_af_cedilla_hint_differs_from_chrome_2026-11-28`).
+- **Found on the way: the last ink column of a run's last glyph is not painted** (base too), nor the left fringe column of its first glyph (`A` at `left:10px` loses x = 9). After the port these are the whole residual: the lane's fixture has one such px per row, and the previous lane's glyph fixture (`fx2.html`: a..z, A..Z, 0..9 at 13 / 14 / 16 px and Bold, through the page path with glyph-index selection) went from 621 mismatching px to 8, all of them first or last ink columns. It comes back when more text follows in the run; a wider box does not bring it back. Red in-development spec `lcd_run_end_ink_column_chrome159_spec`, shard `web_render_lcd_run_end_ink_column_not_painted_2026-11-28`.
+- **Tools (lane scratch `afl/`, not in git).** `orc2` (`orc` plus `ORC_PAD`, `ORC_XH` = FreeType `increase-x-height`, `ORC_V` per-pixel dump), `cmp.sh` / `cmp2.sh` / `cmpf.sh` (ASCII / Latin-1 codepoint range / fractional size against `ftpath`, exact), `sweep.sh` (sizes x faces), `dl` (mismatch count and list for a row band), `px` (ink grid, Chrome | engine), `nw` (non-white counts), `reg` (region mismatch, summed delta, darkest pixel), `prof.spl` (per-phase microseconds of the hinter on the interpreter), `ab.sh` (alternating page A/B).
+  - Trap: `go` and `pass` are reserved words; a variable of that name is a parse error that names only the token.
+  - Trap: a `c = c + 1` one level too shallow closes the `while` above it and spins without output; the 900 s probe timeout hid it for three minutes.
+  - Trap: `bug-db-shard.shs check` passes a shard that has lost its `bugs_active` table (a greedy rewrite of the log rows ate it here); after editing a shard by script, count its tables and its active row.
+  - Trap: a newer FreeType is not a better oracle. Check the feature against a Chrome capture at the smallest size first: a rule that moves a contour by a whole pixel shows there and nowhere else.
+
+## 2026-11-28 combo-matrix 77 -> 130 regression (#12385)
+- Culprit: 3822f0bdb58 (commit 5358ad442c6) ceiled EVERY `#text` piece in
+  `_lay_flex_item_max_content_width_inner` (layout_text.spl). Inline pieces of one line
+  (`ab <code>cd</code> ef`) are not boxes; ceiling each grew shrink-to-fit tables/buttons
+  by up to 2 px (tt-td-*-w/-p, tt-*-button-c, tc-button-*-t, ln-tt-*: 68 new ids).
+- Fix: ceil only when `row_flex` (each text child is its own anonymous flex item).
+  Pinned by the "split inline text" case in overlay_inline_css_layout_parity_spec.spl.
+- Trap: a matrix width creeping by exactly 1-2 px across every button/td cell is a
+  per-piece rounding change in max-content, not a font change. Bisect with a mini page
+  through `layout_geometry_diff.spl simple-geom` (~2 s) before running the full matrix (~25 min).
+## 2026-11-28 — gray AAA: narrow glyphs replay their walk too (`work/webrender-glyph-raster-cost-20261128`)
+
+- **Measured cause (bugs `web_render_4x_run_phase_glyph_raster_cost_2026-11-28`, `web_4x_gray_glyph_aaa_first_phase_walk_interpreter_cost_2026-11-28`).** A temporary print per `sfnt_gray_outline_raster` call on html / css-paint / animation 4x: calls == distinct (outline, phase) cells (391 / 322 / 239), no memo drops. The phase-cell cache does not repeat work; a new quarter phase costs one replay. The repeat was elsewhere: 69 / 67 / 52 calls were full re-walks, mostly because a narrow glyph (ir width <= 32, padded area <= 1024: most 64 px lowercase) takes `_lcd_aaa_mask`'s mask plane, which was never recorded.
+- **Fix.** The mask-plane walk records like the SafeRLE one (`_aaa_walk` writes those rows through `_aaa_trap_row`, which has the mask plane), and `_gray_aaa_replay(.., mask)` replays a record into either blitter: clip irl..irr and `_aaa_trap_row` for the mask plane, 0..aw and `_aaa_trap_row_gray` for SafeRLE. The walk depends on the blitter only through the head sentinel's left-clip x; `_aaa_walk` drops a record whose edge-order test reaches that sentinel left of the sample bounds, so a kept record from one blitter replays into the other (Nunito 65 px `e`/`x`, 73 px `z`/`J`, 55 px `bdgpqEL` flip blitter between phases).
+- **Trap: convexity is not translation-invariant.** After the f32 point rounding, Nunito `.` at 64 px is convex at phases 1..3 only and `I` at 60 / 69 px at some phases. A convex phase takes `_aaa_walk_convex`, so a replay there is wrong (13 bytes off on `.`). `_gray_aaa_convex_at` re-tests single-contour paths at the target phase; rectangles are never recorded (mask plane draws them with `_aaa_fat_rect`). Html 4x after: 182 first walks, 190 replays, 19 re-walk calls over 18 unrecorded outlines (6 convex, 6 fat rect, 6 aborted records); the after-split was measured on html only.
+- **Gain is small.** Interpreter dispatches at 4x: html -0.15 %, css-paint -0.08 %, animation -0.32 %, evidence -1.85 %, tab-bar -1.73 %; 1x: html +0.01 %, forms-media +0.04 %, css-layout -0.03 %, the rest within noise (same-code repeats differ by ~2k); the 1x pages have a few gray (large) glyphs and the per-replay convex test costs a little more there than it saves. html 4x user CPU and max RSS: no regression (within noise, 3 alternated rounds). All 16 PPMs byte-identical. A cold 64 px first walk is ~124k dispatches: points 2k, edge build 20k, sort 6k, edge stepping 49k, rows + flush 47k; a replay ~80k, almost all row writes. Nothing there repeats, so trimming statements does not pay (dropping the accumulator clamps saved 2.6 % of a replay); the seed-kernel or JIT options in the first-phase bug remain the real fix.
+
+## 2026-11-28 — button / input-button label width and pen at device scale (`work/webrender-button-label-cluster-20261128`)
+
+- **Spec:** `test/01_unit/browser_engine/button_input_device_width_chrome159_spec.spl` (rewritten with Chrome 159 columns at k = 1 and 4; the old assertions were not measured, and one of them, "no device-extra-width on a grown / min-width flex button", contradicted Chrome).
+- **Huge fonts.** `_measure_button_label_width_milli` oversampled a 200 px label at only 2x (cap 512) and rounded the run to a whole px, so `Go` was 267, not 266.797. A capped oversample now takes the run's exact `width_milli` as a LayoutUnit of a device px. Chrome sizes a 200 px label identically at k = 1 and k = 4.
+- **Input buttons.** `inline_item_width_err_milli_with_lead` had no `<input type=submit|button|reset>` branch, so the pen after one was whole px (k = 1) or taken from its device-snapped box (k = 4). The label helpers live in `layout_text.spl` (`input_button_label_text`, `input_button_label_exact_milli`).
+- **Right edges at k > 1.** An atomic button / input-button on a line now records its device extra width as `round(k x exact right) - snapped left - k x bw` (`inline_control_device_delta_milli`), not a width rounded on its own: after a 108.383 px input, a 108.383 px button spans 434..867 device px, not 434..868.
+- **Follower pen at k > 1.** `inline_button_width_err_milli` used the k = 1 label width. Chrome shapes at the device size (`Exercise controls` 119.5078 at k = 4 vs 119.4844). The column-level ink threshold (160) cannot see this; dark-run starts (green < 128) per device row can (AC-5).
+- **Wrapped rows at k = 1.** The wrap loop now records `inline_button_k1_snap_px` for an auto-width button, as the nowrap row does.
+- **Still open.** Sized / grown / min-width flex items (div or button) drop the row's exact carry (`web_render_flex_button_device_width_gate_mismatch_2026-11-28`, numbers in the shard). Glyph runs above ~512 device px paint shrunken or not at all (`web_render_glyph_run_over_512_device_px_not_painted_2026-11-28`).
+- **Probe recipe.** Chrome: headless `--force-device-scale-factor=k --screenshot` plus `--dump-dom` with a load script that writes `getBoundingClientRect` into a `<pre>`. Decode the PNG with `std.common.image.png_decode` in the probe (the playwright ffmpeg has no PNG decoder). Render Simple only as tall as the bands you measure: it shrinks the canvas, not the resolution.
+
+## 2026-11-28 — CSS comments in rule bodies, the fractional follow-ups (`work/webrender-css-comment-frac-20261128`)
+
+- **CSS comments (`core_css_rules`).** The rule scanner splits a `<style>` sheet on `{` `}` `;` and never removed `/* */`, so `{/* a:1;b:2 */}` leaked `b:2`, a comment before or inside a selector made the selector fail, and a comment inside a value broke it. `_css_strip_comments` now replaces each comment with a space before the custom-property pre-pass and before the rule scan (CSS Syntax 3: comments are consumed before tokenizing). It is quote-aware (a `/*` in `"..."` / `'...'` is string content) and a sheet without `/*` is returned untouched. Pinned by `css_rule_body_comment_chrome159_spec` (0/5 -> 5/5; values from `getBoundingClientRect`).
+- **Fractional follow-ups, re-measured on base `2bc96bcf7de` before fixing.** Items 1 (text on a `top` svg line), 2 (12.5 px inline-block below the strut), 6 (clamped svg width) and 7 (text in a `middle` box) already matched Chrome at k=1 and k=4; only the shard's numbers were stale (measured at `8b2da8a67a1`). Re-measure before fixing a shard written on an older base.
+- **Item 3 was a crash, not a geometry bug.** The clearance code for a `clear` block that is the first in-flow child of a box without top border / padding read `st.contain_layout` / `st.contain_paint`, which `Style` does not have. The interpreter only reports a missing field when the line runs, so every such page stopped with `semantic: undefined field 'contain_layout'` and the parent-collapse logic beside it was never exercised. Containment is an attribute in this engine (`node_contain_layout`, `contain_value_contains_paint`). With the read fixed the existing logic matches Chrome (k=4 rows 123..162).
+- **Item 5: `<br clear>`.** `presentational_attr_decls` had no `clear` mapping (HTML UA sheet: `left` / `right` / `all` / `both`); it is checked only for `<br>`, outside the per-element prefilter. The cleared line also took the float's whole-px bottom; it now takes `float_ctx_clear_bottom_frac` like a cleared block (k=4: 692 -> Chrome's 695).
+- **Item 4: viewBox edges of a whole-px svg.** The coverage path (fill the fully covered device px, blend the edge px) ran only for a fractional used size. A whole-px box whose viewBox puts a shape edge between CSS px (`min-height:17px` on 3:1) now takes it too, and the edge blend also runs at k=1 (Chrome blends there: row 70 `fa2afa`, Simple `fa2bfa`).
+- **Pins:** `fractional_layout_followups_device_rows_chrome159_spec` (all 7 items, k=1 and k=4; red on base: the item-3 page does not render).
+- **Probe recipe without sips / magick:** `decode_png_to_argb` reads Chrome's screenshot in a scratch `.spl`, and the same query set runs on `simple_web_layout_render_html_pixels_engine2d_at_device_scale`. Calibrate on a known row first (middle 40x20 = 13..92 at k=4).
+- **Side effect of the clearance fix:** `svg_fractional_size_interactions_chrome159_spec` (0/9 -> 9/9) and `float_fractional_height_clear_chrome159_spec` (0/10 -> 10/10) were red on base because every case in each file shared the crashing page path. The older `fractional_layout_followups_chrome159_spec` stays 3/5: AC-1 and AC-3 pin Draw IR props (a `device-y-offset` the text command never carries; a 330 + 3/4 split where the lane emits 331 - 1/4). Both land on Chrome's device rows; pin device rows, not the internal split.
+- **Name check before writing a spec:** `ls test/... | grep <name>` first; the Write tool replaced an existing spec of the same name here (caught by `git status` showing `M`, not `??`).
+- **Review fixes (same lane).** (1) The whole-px svg coverage path is gated to `fractional or (edge_frac and radius == 0 and opaque)`: a rounded (`rx`) or translucent rect sent there lost its partly covered edge px at k=1 (Chrome `f744f7` / `eba1eb` at x=2 of `rect x=3.4` in a 16 px `0 0 24 24` svg); pinned as item 4 of the device-rows spec, red with the wide gate. (2) `_css_strip_comments` now skips a backslash-escaped quote, ends a bad string at its newline (CSS Syntax 4.3.5) and does not open a comment inside an unquoted `url(...)` (4.3.6); AC-6 of `css_rule_body_comment_chrome159_spec`. (3) CSS `contain: layout` (and `strict` / `content`, which imply layout and paint) is a `Style` field and blocks parent-child margin collapse and clearance through the parent; `css_contain_layout_margin_chrome159_spec`. The HTML `contain` attribute is still read too (Chrome ignores it; not pinned).
+- **Trap: a spec string literal can lose its escapes.** In a long CSS literal with several `W-STR-BRACE-001` groups, every `\n` from a group holding `\"` to the end of a later group stayed undecoded, so the renderer saw a different sheet and the spec failed for a reason outside the code under test. Print the literal from a probe spec when a CSS spec fails oddly; write such groups as `{{ ... }}` pieces. Filed: `doc/08_tracking/bug/str_literal_brace_group_with_escaped_quote_skips_escapes_2026-11-28.md`.
+- **Second review pass (2026-11-28 evening).** The three FIX items were already in the code; the pass added specs that a mutation turns red, because the first cases passed with the feature broken (`height` came last, so a leaked declaration lost anyway). AC-7 / AC-9 now leak a `width:40px` inside the comment: `_css_byte_escaped` forced false turns AC-7 red, ignoring the bad-string newline turns AC-9 red; AC-8 covers `url(//x/*y.png)`. The svg gate widened to `fractional or edge_frac` turns the rounded / translucent item-4 case red, and that case passes on base. `css_contain_layout_margin_chrome159_spec` AC-3..5 pin `strict` / `content` / `paint` (Chrome: `contain:strict` with no height is 0 tall, size containment) and the value helpers directly, since `overflow_hidden` from paint containment alone already blocks the collapse.
+- **Trap: mutation-test a new parser spec.** Put the probe declaration where a mis-parse changes the box (a leaked width), not last in the rule; otherwise the spec is green with the fix removed.
+- **Owner note.** Upstream's bug row for `css_rule_body_comment_decl_leak_2026-11-28` says the earlier p3-sweep fix was postponed by owner directive ("css html fixes to postpone"). The merged row keeps that log line beside this lane's.
+
+## 2026-11-28 — Draw IR paint order: atomic inline / flex / grid units and layers on the Appendix E scopes (`work/webrender-float-paint-order-20261128`)
+
+- **Base.** `ba32f7509eb` gave `_html_draw_ir_node_paint_order` CSS 2.2 Appendix E scopes: `scope_blocks`, `scope_floats`, `scope_inlines`, with a float or an opacity/backdrop group as a sub-scope (`_html_draw_ir_emit_scope`). That fixed `web_render_float_painted_under_later_block_background_2026-11-28`. This lane adds to the same design; it does not replace it.
+- **Chrome 159 (measured, k = 1 and 4, `float_paint_order_chrome159_spec`, 12 cases; 6 failed on the base).**
+  - An inline-block pulled over a float by a negative margin paints over the float; so does the inline-block of an EARLIER block when a later float is pulled up over it. A 20px inline-block in a 10px block paints over the next block's background. So `inline-*` belongs to Step 7, not Step 4.
+  - Two grid items, or two flex items, the second pulled 60px over the first: the second item's background covers the first item's text. An item paints as one unit.
+  - An `opacity:0.5` block paints over a later block pulled up under it (`#55aa00` = green over yellow): a block-level opacity box is a layer (Step 8), not a Step 4 block.
+- **Added** (`simple_web_html_layout_renderer_paint_layout.spl`; no layout change).
+  - A sub-scope is now anything with `scope_self[i + 1] == i`. An atomic inline (`display: inline-*`) and a flex or grid item (`_html_draw_ir_lays_out_items` on the parent) open one and are listed in `scope_inlines`, so each paints whole at its tree slot in Step 7. A flex or grid item ignores `float`.
+  - `_html_draw_ir_emit_scope` skips block-level groups in the Step 4 loop and emits them after the inline content; an inline group still paints at its slot. Each group stays one contiguous run.
+- **Workaround (named fix).** A block-level form control (`_html_draw_ir_is_form_control_box`) is a sub-scope listed in `scope_inlines`, in tree order. It must be a sub-scope: listed alone, a `display:block` `<button>` painted its background over its own block child (Chrome 159 paints the child on top; AC-13). Its value text carries no font identity, and Engine2D `draw_text` paints such a run with the face the previous text command selected (also across frames). Emitting a `display:block` input before the page's text made the CPU frame of `direction_rtl_bidi_order_chrome159_spec` differ from the Vulkan frame by 132 px (AC-6), and its AC-1..3 index text commands by position. Bug `engine2d_plain_text_inherits_selected_face_2026-11-28`; drop the form-control test once the value run has its own face.
+- **Not changed (open).** A block inside an inline box paints in Step 4. A transformed box is not a layer. A non-positioned layer and a z-auto positioned box are not interleaved in tree order. Flex / grid `order` does not reorder painting. Hit-testing without generated content breaks ties by arena order. `z-index` on a static flex or grid item is not honoured. An opacity box inside a float or unit stays in that unit. An inline-level opacity group paints at Step 7. A `display:block` form control overlapped by a float now paints over the float (the deliberate trade above). A negative `z-index` is parsed as positive (`parse_int` drops the sign; bug `web_render_negative_z_index_parsed_positive_2026-11-28`), so the absolute / fixed exclusion from flex / grid items is unreachable and unpinned.
+- **Traps.**
+  - An inline-block is NOT a probe for "item text over the next item": on the scope design before this change it was a Step 4 block and already painted under the later item. Use real text and count pixels that are not the covering colour.
+  - Use a solid `vertical-align:top` inline-block as the "inline content" probe for float cases: its rows are exact at k = 1 and 4, where glyph ink is not.
+  - Chrome's `opacity:0.5` green over white is `#7fd47f` on most columns but `#7ed47e` on some at k = 4; pin the float column, not the block column, inside an opacity group.
+  - `diff a b | cut ... && echo SAME` prints SAME on a difference (the status is `cut`'s). A keyword sweep for float / opacity specs misses what an order change breaks: also run specs that mention `draw_ir`, `outline`, `z-index`, `scrollbar`, `::before`, `overflow`.
+  - Wall clock and user CPU are noise at host load 15-30 (css-layout medians moved -1% to +6% between identical runs); compare `SIMPLE_INTERP_PROFILE=1` dispatch totals instead.
+  - On seed `wr-seed1126b`, `float_fractional_height_clear_chrome159_spec` (0/10) and `float_paint_stacking_order_chrome159_spec` (1/3) fail on semantic errors on base and lane alike (`Style` has no field `contain_layout`; `DrawIrComposition` has no field `commands`): compare failing test names and expected text, not just counts, before calling them "equal to base".
+  - Perf of the unit recursion (`order` passed by value through `_html_draw_ir_emit_scope`): a Draw IR render of 200 / 800 inline-blocks costs +15.8k / +62.6k interpreter dispatches over base (about 79 per unit, linear), wall within 1 %, RSS equal. Measure through `simple_web_layout_render_html_pixels_engine2d_at_device_scale`: `examples/06_io/ui/web_render_page_ppm.spl` on such a page showed lane = base within 200 dispatches, i.e. it never reached this code.
+
+## Negative z-index paint order — 2026-11-28 (work/webrender-negative-z-index-20261128)
+
+- **Bug** `web_render_negative_z_index_parsed_positive_2026-11-28`: `z-index` was read with `parse_int`, which skips a leading `-`, so every negative-z box opened a positive context and painted on top. Both z-index sites (`declarations.spl` and `decl_apply.spl`) now call `parse_signed_leading_int(value.trim())`. `parse_int` keeps its unsigned contract: 164 callers, none of which gained or lost a sign. Same-class sign drops remain at `text-indent`, `outline-offset` and the logical insets (`inset-*-start/end`), which are unfixed.
+- **Paint step** (CSS 2.2 Appendix E Step 3): `_html_draw_ir_opens_context` takes every positioned box. `_html_draw_ir_emit_scope` sorts a context's child contexts once (ties in tree order), emits the `z < 0` prefix right after the context root and before Step 4, and emits the rest where it did before.
+- **Trap — the document has no root node.** Context 0's html/body boxes are ordinary Step 4 blocks, so a negative context painted before them is covered by body's white fill. When context 0 has a negative child, the leading `#root`, `html` and `body` blocks are emitted before Step 3; `body` only when `html` has no background, meaning body's is the propagated canvas one. The tree has a `#root` node ahead of `html`, so a scan that expects `html` first stops at once.
+- **The `is_item` absolute/fixed guard (#12425) is still unreachable.** Unreachable by construction: an absolute or fixed box always opens a context. A mutation run that removed the clause stayed green, but the source was restored 30 s into the run, so that run is not evidence. AC-5 pins the behaviour, not the line. With only the sign fix and no paint step, AC-3 and AC-5 pass and AC-1, AC-2 and AC-4 fail.
+- **Still open:** `z-index:auto` on a positioned box is stored as 0 and opens a z=0 context, so a negative child of a `position:relative` wrapper paints over the wrapper's background, not under the parent context.
+- **Spec:** `test/01_unit/browser_engine/negative_z_index_paint_order_chrome159_spec.spl` (k=1 and k=4, Liberation Sans on both sides, Chrome 159 window 400x300, PNG read back through a canvas page). 0/5 on base `1f1ebb62124`, 5/5 on the lane.
+- **Gates vs base:** 1x catalog rows are equal, the matrix is 74 on both sides, and interpreter dispatches are forms-media +0.004 % and html +0.001 %. No catalog page uses a negative z-index.
+- **Also checked:** AC-6 pins the 1x catalog entry (`simple_web_render_html_to_pixels_with_engine2d_backend`). `overlay_zindex_list_img_raster_spec` (6/6) and `simple_web_html_layout_renderer_coverage_spec` (37/39) are equal on lane and base; both use `z-index:-1`. `style_property_id.spid_parse_int` (the hot-slot path) was already signed. The 4x catalog rows are equal on both sides.
+- **Trap, caught in review:** if `body` or `html` is an opacity/backdrop sub-scope (a Step 8 layer), the early push must stop there. Otherwise the layer is emitted twice. AC-7 and AC-8 pin this. Still open: opacity < 1 is not a stacking context in Draw IR. Chrome paints a negative child inside the 50 % group (k=1 column 50: `#7ed47e` 0..19, `#d47e7e` 20..39); Simple paints it opaque under the group. When a context root's deferred outline meets a negative child, it is flushed before the child rather than in the outline phase.
+
+## Negative CSS lengths — 2026-11-29 (work/webrender-css-negative-lengths-20261129)
+
+- **Bug** `web_render_negative_css_lengths_parsed_positive_2026-11-29`: same root as the negative z-index bug. `parse_int` skips a leading `-`, and `decl_apply.spl` used it for `text-indent`, `outline-offset`, `inset-inline-start`, `inset-block-start` and the start components of `inset` / `inset-inline` / `inset-block`. They now use `_decl_signed_int_or_zero` (whole px, unit-blind, as before). `parse_int` is unchanged (164 callers).
+- **Audit — already signed:** `margin*` (`_decl_*_margin_*`), `top`, `left`, `order` (`_decl_signed_int_or_zero`), `letter-spacing`, `word-spacing` (`_decl_signed_spacing_milli`), `translate` (`parse_signed_nth_length_milli`), `z-index`, `text-underline-offset`.
+- **Trap — do not sign `right` / `bottom` / end insets.** `Style.right_px` / `bottom_px` use `-1` as `auto` and layout tests `>= 0` (`layout_foundation` ~3346..3686), so a signed `-20` would read as auto. Needs `right_auto` / `bottom_auto` flags like `left_auto`; pinned red by the in-development hand-off spec `negative_end_insets_chrome159_spec.spl` (with Chrome 159 rows).
+- **Gap — `text-indent` on an atomic inline.** text-indent is applied only at text paint (`line_base_x = text_x + st.text_indent_px`), so a first-line inline-block ignores it (Chrome x 20..49, Simple 40..69 with `padding-left:40px;text-indent:-20px`). Same hand-off spec.
+- **Not fixed — `background-position` negative lengths.** `_background_position_value` encodes keywords / percentages as -1000..-1100, and the two-url layer plan re-reads its fields with `parse_int`; a sign fix there needs an encoding change.
+- **Spec:** `test/01_unit/browser_engine/negative_css_lengths_chrome159_spec.spl` (k=1, k=4 and the 1x catalog entry; Liberation Sans both sides; Chrome 159 window 400x300, PNG read back through a canvas). Base 0aed24ae8f3 0/8, lane 8/8. The text-indent probe is the ink extent of `HHHH`: base is exactly Chrome + 40 px, so the glyph raster already matches.
+- **Gates vs a fresh base worktree (0aed24ae8f3, same seed):** mandatory specs, negative z-index, float / RTL order and `negative_offset_and_order` equal on both sides; matrix 74 / 74; 1x and 4x catalog rows identical; interpreter dispatches forms-media +0.006 %, html +0.0004 %, 1x PPMs byte-identical. No catalog page uses a negative text-indent, outline-offset or logical inset.
+## 2026-11-28 — Glyph runs above 512 device px paint (2048 cap + atlas tiles) (`work/webrender-glyph-run-512-20261128`)
+
+- **The limit was the device FONT SIZE, not the run width.** A 636 device px wide run at 512 device px (128px at k = 4) painted exactly as Chrome; 544 device px (136px at k = 4) and 530px at k = 1 painted no ink. About 25 gates said `font_size > 512`: the Draw IR font-size parse (`_engine2d_draw_ir_text_font_size` returned **12** above it), `font_render_config_valid`, the FontRenderer glyph / staging / metric gates, the layout resolver `_resolve_font_metrics_with_language_config_uncached` (a k = 1 run above 512 then had no advances and took the 5x7 bitmap fallback), and the SFNT raster, measure, outline, advance, line-metric and kern entries (`sfnt_glyf.spl`, `sfnt_kern.spl`).
+- **Fix.** One bound: `FONT_RENDER_MAX_SIZE_PX` (`text_layout/font_types.spl`) and `SFNT_RASTER_MAX_SIZE_PX` (`common/encoding/sfnt_kern.spl`, imported by `sfnt_glyf.spl`), both 2048. A Draw IR size above it paints AT 2048, never at 12 px. Sizes <= 512 take the same code path as before.
+- **Second cap: the 1024 x 1024 glyph atlas.** `_stage_text_active` resets the atlas once on overflow, then used to stage an invalid batch (ink dropped). Now it sets `staged_atlas_overflow`, and `Engine2D._draw_text_atlas_tiles` redraws the run as tiles: per glyph, per <= 512 px window, `FontRenderer.set_atlas_tile` + a normal `stage_text_with_advances_configured` (same pens) on a fresh atlas, one quad per batch. Tile passes take the phase-0 cell (no deferred cells, no quarter-phase pass). A 1500px `G` at k = 1 (980 x 1063 px glyph) matches Chrome's columns and ink count.
+- **Chrome 159 (`glyph_run_over_512_device_px_chrome159_spec`, ink box of `<span style=font-size:Npx;line-height:1>Go</span>`):** 128@k4 x 25..661 y 75..437; 136@k4 x 27..702 y 79..464; 500@k1 x 25..645 y 74..427; 530@k1 x 26..684 y 79..454; 800@k1 x 40..1033 y 118..684; 1500 `G`@k1 x 75..1054 y 222..1284; `Hamburg on` 136@k4 (ten 544 device px glyphs, more than one atlas: drawn in tiles, verified) x 44..2958 y 64..571. Simple is within 1 px and 1 % ink on all of them (136@k4 and `Hamburg on` are exact boxes). Before the line-metric gates were lifted the 1500 `G` sat 6 rows high and the 800px span box was 900 tall, not 894: the SFNT line metrics were capped too. Base: 2/7, lane 7/7.
+- **Above 2048 (open).** `G` at 515px k = 4 (2060 device) paints at 2048: x 103..1439 y 304..1753 vs Chrome 103..1448, 305..1763. At k = 1, 2100px gets no layout advances (the resolver stops at 2048) and paints the 5x7 bitmap fallback: present but blocky.
+- **Tile fallback scope (open).** Only `draw_text_with_advances_configured` falls back to tiles. The shaped and glyph-run stagers and `draw_text_configured` lifted their size gates but still drop a batch that overflows the atlas (as before). `staged_atlas_overflow` is cleared only in `_stage_text_active`.
+- **Split out:** a 200px `<button>` label is 5 CSS px low at EVERY k (k = 1: Chrome y 48..189, Simple 53..194) — a layout cause, `web_render_button_huge_font_label_5px_low_2026-11-28`. The spec pins that label by size only.
+- **Traps.**
+  - `env_get("X") ?? "Go"` in a probe gave "" (not "Go") for an unset variable on seed `wr-seed1126b`: the page lost its text and looked like a paint regression. Test the value against "".
+  - `perl -i -p script.pl file` reads `script.pl` as an INPUT file; use `perl -i -p -e 'do "./script.pl"' file`.
+  - The blend seed cannot run `bin/simple test` on base `bb987d874a9` (`unknown decorator @representation_boundary` in `test_runner_client.spl`); use `wr-seed1126b`, which `lane_gates.shs` already uses.
+
+## Percentage-width buttons and input buttons — 2026-11-29 (`work/webrender-button-percent-width-20261129`)
+
+- **Bug** `web_render_input_button_percent_width_ignored_2026-11-28` (now `fix-implemented-verification-pending`). On base `94af735ea66` the filed 8 px box no longer reproduced; what remained was a set of `%` paths that each resolved the sentinel (`width_px < 0`) wrongly. Spec: `test/01_unit/browser_engine/button_input_percent_width_chrome159_spec.spl` (3 pages, k = 1 and 4, Chrome 159 window 400x300, same sans-serif face; base 0 of 3, lane 3 of 3).
+- **Flex row: the percentage was applied twice.** The row loop set `remaining_w` from the percentage but handed `layout_with_style` the sentinel, which resolved it again against the item's own width: `width:30%` in a 390 px row was 30% of 117 px, for every item kind (a `<p>` too). Now `flex_item_percent_used_outer_milli` resolves it once (content-box frame added, `%` max-/min-width clamped exactly from the RAW style, because `flex_item_percent_style` floors them), the item is laid out with that definite width, its milli remainder rides `item_frac_delta_milli`, and at k > 1 it records its device width. The free-space measure enters a `%` item at its clamped hypothetical size (`width:80%;max-width:25%` no longer forces a shrink). Wrapped rows measured a `%` item as the whole line (`if cst.width_px < 0: iw`); now its used width.
+- **Trap — `<= 0` auto-width gates admit the `%` sentinel.** `plain_button_item`, `auto_button_err_total`, `wrap_frac_delta`, the `layout_with_style` button device-extra tail and the inline auto-button / input-button err paths all tested `width_px <= 0` (or `min/max_width_px <= 0`) for "auto", so a `width:30%` or `max-width:10%` button took the auto button's label-fraction snap. Use `== 0`.
+- **Block line: a sized control is exact.** `sized_button_outer_milli` (px + LayoutUnit remainder, or `%` of the block parent's content width) makes the pen error carry past a sized button / input button, so the auto input after a `width:30%` button ends at 199.5 (column 199), not 198. At k = 1 an input button or sized button may paint 1 px WIDER (`inline_control_k1_snap_px`; paint `_html_draw_ir_k1_extra_w` now takes the signed snap for buttons and input buttons, an auto `<button>` still only narrows); at k > 1 `inline_control_device_delta_milli` gives a sized one k x its exact width (99.9 px is 400 device px).
+- **Measure `%` against px twins.** Replacing every percentage by its px value gives identical Chrome pixels, so a row that stays red with px is not a percentage bug. Filed that way: `web_render_sized_button_label_center_subpixel_2026-11-29` (a sized control's label is centred at a whole px, up to 1 CSS px left of Chrome), `web_render_flex_row_input_button_and_fraction_follower_2026-11-29` (an auto input-button flex item drops its label remainder; at k = 4 the item after a fractional one lands on round(CSS x)), `web_render_form_control_px_width_max_width_gaps_2026-11-29` (px `max-width` on controls and fractional px widths in a flex row).
+- **Trap — `--dump-dom` lays out at a different viewport.** The rect probe (`document.title` from a script, `--dump-dom`) laid the block page out ~485 px wide even with `--window-size=400,300` (30% came back 145.5). Take block-line widths from the screenshot; only rects inside a fixed-width container are usable.
+- **Trap — the opposite overreach: `== 0` on min/max.** Rewriting `min_width_px <= 0 and max_width_px <= 0` to `== 0` in the inline auto-button / input-button pen checks made every `%` min/max non-auto, even one that does not clamp: `<button style="max-width:50%">Go</button>` lost its 0.785 px label remainder (next edges 95 131 for Chrome 94 130 at k=1), and `min-width:2%` opened a 2 device px gap at k=4. A `%` min/max is auto exactly when it does not clamp: `auto_width_min_max_unclamped` (layout_foundation) compares the laid-out box with the `%` of the block parent's content width, and every changed site (two pen checks, `inline_control_device_delta_milli`, the `layout_with_style` button device-extra tail) uses it. Pinned by spec AC-4 (BP_CLAMP). Review follow-ups on the bug shard: a border-box `width:20%;padding:0 50px` flex item is not floored at padding+border (pre-existing), and an abs-pos `left:40.25px;width:30.5px` button now paints col 70 like Chrome (base 69).
+
+## CSS length units in text-indent / outline-offset / logical insets — 2026-11-29 (work/webrender-css-length-units-20261129)
+
+- **Bug** follow-up (d) of `web_render_negative_css_lengths_parsed_positive_2026-11-29`: these read only the first digit run (`text-indent:2em` was 2px, `10%` 10px, `calc(100% - 10px)` 100px).
+- **Reuse, no new parser.** Insets (`inset-*-start/end`, `inset`, `inset-inline`, `inset-block`) go through `_decl_inset_exact_milli` like `left`/`top` (`_decl_start_inset_px_milli` / `_decl_end_inset_px_milli`, end sides keep the `>= 0` guard) and now fill `*_milli`. `text-indent` uses `css_length_percentage_milli`, a sibling entry of the calc core: `%` operands resolve against `g_css_calc_percent_basis_px`, and calc() is evaluated at basis 0 and 100 px (it is affine in `%`) to split `[milli-px, percent x 1000]`.
+- **text-indent `%`** is of the BLOCK'S OWN content width (Chrome 159: `10%` on a 200px block in a 300px parent is 20px). Carried as `Style.text_indent_pct_x1000` and resolved at paint by `text_indent_exact_milli` (nearest non-inline ancestor); inherits as a percentage (`inherit_from`, `copy_from`, `inherited_digest`, the layout_foundation style rebuilds).
+- **Sub-pixel.** Chrome rounds `text-indent:10.5px` to x 11 at k=1 and keeps 42 device px at k=4: whole px round half up, rest `Style.text_indent_milli`, emitted as `device-x-offset` on the first-line text command (subtree dx folded in — the scaler reads the FIRST one). `outline-offset` is TRUNCATED to device px (2.5px is 2 at k=1, 10 at k=4): `Style.outline_offset_milli` -> Draw IR `outline-offset-milli` -> `_dir_scale_style` writes `trunc(k x exact)`.
+- **Not fixed — `%` insets** (`left:10%` too): decl_apply resolves insets before the containing block exists. Needs a percent carrier resolved in layout_foundation's `absolute_child_x/y`; new bug `web_render_percent_insets_resolved_as_px_2026-11-29`, in-development hand-off spec `css_length_percent_insets_chrome159_spec.spl`.
+- **Spec:** `test/01_unit/browser_engine/css_length_units_chrome159_spec.spl` (k=1, k=4, 1x catalog entry; Liberation Sans both sides, root 20px so rem != em). Base ae3f8f0631f 0/8, lane 8/8. Only `css-paint` uses one of these (`outline-offset:8px`, whole), so catalog rows are unchanged.
+
+## 2026-11-29 — huge font caps unified, linear atlas tile plan (`work/webrender-huge-font-caps-20261129`)
+
+Bug `web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29` (follow-up of the 512 → 2048 lift).
+- **One cap.** Every font-size gate above 512 px now reads `FONT_RENDER_MAX_SIZE_PX` (2048; `SFNT_RASTER_MAX_SIZE_PX` in `common/`, pinned equal by the spec). Sites: `decl_apply` computed `em`/`rem`/`%`/fractional size, `engine.draw_text_bg`, `draw_ir_adv` fresh-device admission, paint `_ttf_effective_milli`, `sfnt_font_cache_key_milli_px`, `FontRenderer._lcd_apply_pen_phases` and `resolve_font_metrics_with_language_milli` (these two move together: paint takes its fractional pens from that layout model).
+- **Trap: decl_apply DROPPED a computed size above 512 px** — a `40em` / `600%` / `700.5px` element silently kept its inherited size (integer `NNNpx` was never capped). Now clamped to the cap.
+- **Kept:** the `ref > 512` reference-grid clamps (font_renderer `_lcd_apply_pen_phases`, `resolve_font_metrics_with_language_milli`) — the reference size only sets grid precision. `FORM_CONTROL_MEASURE_MAX_PX = 512` (layout_text, consumed in layout_foundation) is untouched (other lane's file).
+- **draw_text_bg** with the pure-Simple outline face: `horizontal_line_metric` answers 0 without an SFFI rasterizer, so the background was `font_size` tall; it is now ascent + descent each rounded (Chrome's inline content area: Liberation Sans 600 px = 543 + 127 = 670). This applies at EVERY size, not only above 512: Chrome 159 measured 17 / 44 rows at 16 / 40 px k=1 and 72 / 179 at k=4, all ascent + descent at the device size (base painted 16 / 40).
+- **Atlas tile fallback is linear.** `FontRenderer.stage_atlas_tile_plan` stages the run ONCE in `tile_plan_mode` (every glyph quad at its final, advance-shifted pen, no atlas cell); `stage_atlas_tile(entry, tx, ty, w, h)` crops one window of one plan entry onto a fresh atlas, keeping the entry's full glyph across its tiles. Entries are the STAGED quads, so a tile can no longer pick the wrong glyph when the layout is not one entry per codepoint (the old loop counted codepoints `gi` against layout index `i`; latent with the pure-Simple fallback layout, which is one entry per codepoint). Measured glyph-cache lookups (the spec's atlas-tiled 1800 px `Hamburg`, 7 glyphs): 994 → 70, pixels identical (ink 2944615 both sides). Wall time did not move: rasterising the glyphs dominates and no cache eviction was observed at 1800 px.
+- **Not fixed:** at k=4 a CSS size above 512 px is above 2048 device px and still paints at the cap; a fractional em box width at k=4 (`.5em` of 700.5px = 350.25 CSS) lays out at 1400 device px against Chrome 1401 (layout, not this lane); `height:.1em` on a huge-font block fills the viewport (also on base; bug `web_render_em_height_on_huge_font_fills_viewport_2026-11-29`).
+- **Spec:** `test/01_unit/browser_engine/huge_font_caps_unified_chrome159_spec.spl` (k=1 glyph boxes, k=4 em boxes, k=4 tiled fractional and non-ASCII runs, draw_text_bg at 600 px, tile-run lookup bound).
+## Percentage insets and negative end insets — 2026-11-29 (work/webrender-percent-insets-20261129)
+
+- **Bugs** `web_render_percent_insets_resolved_as_px_2026-11-29` and follow-up (a) of `web_render_negative_css_lengths_parsed_positive_2026-11-29` (both `fix-implemented-verification-pending`).
+- **Percent carrier.** `Style.left_pct` / `top_pct` / `right_pct` / `bottom_pct` (percent x 1000, signed) hold a plain `%` inset of an absolute or fixed box; its px / milli are 0 so a translation decl_apply folds in survives (`_decl_start_inset_parts`). `style_with_resolved_percent_insets` (layout_foundation) ADDS basis x pct, LayoutUnit-floored, and clears the slots. `absolute_percent_inset_style` picks the basis the placement code already measures from: the parent's padding box (`containing_w + pad_l + pad_r`, `content_height_limit + pad_t + pad_b`), the viewport for fixed and for a box with no positioned ancestor. It is applied once where `cst` is built at the four abs sites in layout_engine (block flow, column flex, both row-flex loops), so `absolute_child_x/y`, `absolute_outer_width`, `absolute_child_style`, the frac-milli helpers and `absolute_box_snap` all see resolved px.
+- **Auto-height containing block.** At placement the padding box of an auto-height block is only its padding, so `_adjust_positioned_container_abs_bottom_children` re-resolves a `%` top (and a `%` bottom with top auto) against the final padding box: Chrome 159 `top:10%` in a 60 px auto block is 6 px.
+- **Signed end insets.** `right` / `bottom` keep `-1` as the stored auto (draw IR, animation computed values unchanged); `Style.right_auto` / `bottom_auto` (from `_authored_inset_auto`, which gained an `axis_index` so `inset-inline: a b` reads `b` for the end side) say a NEGATIVE value is set. Every layout test `right_px >= 0` / `bottom_px < 0` is now `right_inset_set()` / `not bottom_inset_set()` (foundation, layout_engine, `gpu_web/layout/adapter.spl`). `right:auto` was read as `right:0` (parse_int of `auto`); it is -1 now.
+- **Trap — every new Style field needs the four copy sites:** `Style.copy_from`, `tag_defaults` (declarations), and the two post-assignment blocks after the giant `Style(...)` clones in layout_foundation (`style_with_width` is one, and every `style_with_resolved_percent_*` goes through it). The decl_apply constructor line is left untouched: the pct slots are set on the returned object.
+- **Measuring.** Chrome rects via a `srcdoc` iframe of 400x250 (`getBoundingClientRect`, `--dump-dom`): the iframe IS the viewport, so `position:fixed` and ICB percentages are exact, unlike the top-level `--dump-dom` viewport (~500x213 here).
+- **Specs.** `css_length_percent_insets_chrome159_spec.spl` 0/2 -> 2/2 (in-development tag removed); new `abspos_percent_insets_containing_block_chrome159_spec.spl` (right/bottom %, negative %, padding box, logical end, auto-height, fixed; AC-3/4: auto-sized boxes from four % insets or `inset:10%`, explicit `auto` longhands / shorthand at the static position, negative `left` %) 0/4 -> 4/4; `negative_end_insets_chrome159_spec.spl` 0/3 -> 2/3, then split: the right/bottom cases are enforced in `negative_end_insets_rb_chrome159_spec.spl` (2/2), only the text-indent AC-1 stays in development.
+- **Not fixed.** `position:relative` `%` insets keep the legacy px reading and relative `right`/`bottom` stay ignored (`relative_layout_result` has no containing-block size): bug `web_render_relative_percent_insets_resolved_as_px_2026-11-29`, in-development spec `relative_percent_insets_chrome159_spec.spl` (0/2). calc() insets. A negative `text-indent` does not move an inline-block (negative_end_insets AC-1, which keeps the spec in development).
+- **Gates vs a fresh base worktree (8f654546173, seed wr-seed1126b):** mandatory specs and every `*position*` / `*inset*` / `*absolute*` / negative-length / units / z-index / float / RTL order spec equal on both sides except the three above; matrix 74 -> 73 (`cc-po-absolute-pct-t` left the baseline); 1x and 4x catalog rows identical (no row to lower); interpreter dispatches html +0.026 %, forms-media +0.049 %, and both pages render byte-identical PPMs. The failing ACs of `simple_web_renderer_spec`, `abspos_fractional_inset`, `abspos_transform_translate` and `float_paint_stacking_order` are the same names AND values on both sides.
+
+## Abspos containing block = nearest positioned ancestor — 2026-11-29 (work/webrender-abspos-containing-block-20261129)
+
+- **Bug** `web_render_abspos_containing_block_is_direct_parent_2026-11-29` (`fix-implemented-verification-pending`). An abspos box was placed, sized and `%`-resolved against its DIRECT PARENT; CSS 2.2 10.1 uses the padding box of the nearest ancestor that is positioned OR transformed (Chrome 159: a static `transform:translateX(0)` box counts), the viewport rect for the ICB and for `position:fixed`.
+- **Predicate.** `style_establishes_abs_containing_block` (layout_foundation) — non-static position or a non-`none` `transform` / `translate` / `scale` / `rotate`. `absolute_has_positioned_ancestor` and `absolute_containing_block_rtl` use it too. Containment (`contain: layout`) is not modelled.
+- **Sizing, top-down, O(1).** `layout_with_style` saves / sets / restores `g_abs_cb_node` around every box that establishes a containing block; the four abs placement sites call `abs_cb_containing_width` (CB padding width from `out_bw[cb]`, which the CB's own flow wrote before its children), so `width:%`, `left+right` stretch and the shrink-to-fit cap see the real block. Trap: `w` passed to `layout_with_style` is the AVAILABLE width, not the box's border width — read `out_bw[cb]`.
+- **Position, one post-pass.** `abspos_containing_block_pass` (end of `web_html_layout_tree` and of the `layout_selected` subtree relayout, after the button centre pass): preorder over nodes with a per-node nearest-CB table, O(n). For a non-fixed abs box whose CB is not its parent (or is the ICB) each axis with a non-auto inset is moved against the CB's FINAL padding box (`%` re-resolved there); a both-auto axis keeps the static position. A fixed box is put back where it was placed (`abs_fixed_placed_record`), undoing the drag of a later ancestor move (relative offset). The sub-pixel part goes through `box_x_snap` / `box_device_top_record` again — without it k=4 was off by 1 device px for `%` insets that had been resolved against the wrong basis.
+- **Spec** `abspos_containing_block_ancestor_chrome159_spec.spl` (Chrome 159 via 400x250 iframe): px/% through 1 and 2 static boxes, right/bottom, static position, fixed in a relative box (was not painted at all: dragged off-screen by the relative shift), transformed static ancestor, abs-in-abs behind a wrapper, left-only, `width:50%`, left+right stretch, bottom/`%` top against an auto-height block, the literal reported probe (in-flow relative box), a flex-container CB, ICB `right` / `width:50%` under a margined static wrapper. Red 0/6 on base e0de1598836, green 6/6.
+- **Matrix** 73 -> 68; 7 abs rows left the baseline (`tc-{span,li,td,button,img}-abs-*-t`). 1x and 4x catalog rows equal to base (none moved, none lowered); interpreter dispatches html 1x +0.07 %, forms-media 1x +0.05 %. `layout_selected` resets the fixed-placement table before its subtree relayout, so only fixed boxes it re-placed are restored.
+- **Not fixed.** Vertical sizing through static boxes (`height:%`, `top+bottom` stretch) still uses the parent's height; `overflow:hidden` on a static box between the abs box and its CB still clips it; fractional CB origins are not carried into the moved box; an ICB right-anchored auto-width box drops its auto-width fraction; a fixed box under a transformed ancestor still uses the viewport.
+
+## Relative `%` insets and relative `right` / `bottom` — 2026-11-29 (work/webrender-relative-insets-20261129)
+
+- **Bug** `web_render_relative_percent_insets_resolved_as_px_2026-11-29` (`fix-implemented-verification-pending`). A `position:relative` `left:10%` moved 10 px whatever the containing block, and relative `right` / `bottom` were ignored (`relative_layout_result` only read `left_px` / `top_px`).
+- **Carrier.** `decl_apply` now keeps a `%` in `Style.*_pct` for a relative box too (`_decl_start_inset_parts(.., position_absolute_v or position_relative_v)` at all 16 inset parse sites). A static box still gets the legacy whole-px reading; nothing reads it.
+- **Resolve.** `relative_percent_inset_style(st, cb_w, cb_h, cb_rtl)` (layout_foundation) runs where each flow builds the child style: block flow (`layout_with_style_flow` else-arm; `cb_h` only when the parent has `height_px > 0`, never `content_height_limit`'s `min-height` fallback), flex (`flex_item_percent_style`, the column else-arm, and the reverse-column `flow_y`, which re-reads raw `styles[rc]`), and grid (width only, `cb_h` 0; a template-less grid has no sized track, `grid_child_width` is 0, so it falls back to the content box `iw` — the review caught x=180 vs Chrome 200, pinned AC-9/10). An auto-height `cb_h` turns a `%` top / bottom into `auto` (`top_auto` / `bottom_auto` set), so the opposite side applies.
+- **Offset.** `relative_offset_x` / `relative_offset_y`: `left` beats `right` and `top` beats `bottom` unless the winner is `*_auto`; the `*_px` slots also carry a `translate` decl_apply folded in, so `left_px` is added even when `left` is auto. Trap: never test `left_px != 0` or `right_px >= 0` for "is set" — `left:0;right:30px` must keep `right` out (pinned). Under an rtl containing block (block flow only) `right` wins: `left` is dropped only when `transform_raw` and `translate_raw` are `none`, because the folded translation cannot be split back out. `rtl_row_flex_item_offset` uses the same helper.
+- **Trap — `transform` promotes a static box to the relative lane** (`decl_apply` sets `position_relative_v` so the translation moves it). Such a box must not pick up its own `right` / `bottom` (Chrome ignores insets on a static box): the promotion zeroes `right_*` / `bottom_*` (pinned, AC-7/8). Its `left` / `top` are still folded in with the translation, as on base (pre-existing, not fixed).
+- **Spec** `relative_percent_insets_chrome159_spec.spl` 0/2 on base -> 10/10, in-development tag removed. Chrome 159 at k=1 and k=4: definite / auto-height `%`, `right`/`bottom` `%`, `right:10px`, `bottom:10%`, negative `%` on both sides, `left`+`right` / `top`+`bottom` both set, `left:0;right:30px`, rtl right-wins, a flex item `%`, static vs relative box with `transform` + `right` / `bottom`.
+- **Gates vs a fresh base worktree (494e05c65cb, seed wr-seed1126b):** the 4 mandatory specs and every `*position*` / `*inset*` / `*relative*` / `*abspos*` spec, negative z-index, float / rtl order, decl-apply coverage and transform specs equal on both sides (the same 9 failing test names on both sides). Matrix 68 -> 66 PASS (`cc-po-relative-pct-t`, `cc-po-relative-rb-t` left the baseline). 1x and 4x catalog rows identical to base (none moved, none to lower). Interpreter counters (every non-`_NS_` row of `SIMPLE_PERF_COUNTERS`): max delta html +0.09 %, forms-media +0.06 %; html and forms-media 1x PPMs byte-identical.
+- **Not verified.** rtl right-wins inside flex / grid (`cb_rtl` false there), flex `%` top / bottom resolve against `content_height_limit` including its `min-height` fallback, grid-area `%` top / bottom (treated as auto, Chrome uses the area height), flex `min-height`-only containers (lane y=15, Chrome 5, base 25), a static box with a transform folding its own `left` / `top` (`web_render_static_transform_folds_left_top_inset_2026-11-29`), and `gpu_web/layout/adapter.spl` (separate engine) still reads `left_px` raw.
+## 2026-11-29 — end-anchored rtl line takes Chrome's exact LayoutUnit pen (`work/webrender-rtl-pen-phase-20261129`)
+
+- **Symptom:** rtl `ABC` (8 px, 96 px div) painted every glyph 0.45 px right of Chrome 159 at 1x and 4x (bug `web_render_rtl_run_pen_phase_residual_2026-11-28`). The engine's rtl ink was its ltr ink shifted by exactly 80 px (320 device px).
+- **Cause:** `_html_draw_ir_aligned_line_x` right-aligns by the WHOLE-px width (byte advances, 16). Chrome uses the exact width rounded up to a LayoutUnit: `Range.getClientRects` gives A 79.546875, B 85.3125, C 90.65625, run 16.453125 (`96 - 16.453125`). Get per-glyph pens with `--dump-dom` and a `<script>` writing the rects into a `<pre>`; column sums alone cannot tell exact from LayoutUnit-ceil.
+- **Fix (paint_draw_ir):** `_html_draw_ir_rtl_end_pen_milli` = whole-px width x 1000 minus `layout_unit_ceil_milli(exact width)` of the drawn substring, pushed as `pen-origin-milli` on the single line, the wrapped first line and each `_line{n}` command. The command x stays whole-px. Skipped when a layout pen origin is already present, for ellipsis, `text_rtl_run_starts_box`, letter/word spacing, a face that is not the run's resolved face, or |d| >= 1 px.
+- **Result (mismatch px > 8 levels vs Chrome, base -> fix):** rtl `ABC` 82 -> 20 (1x), 765 -> 235 (4x); wrapped `ABC ABC ABC` in 40 px 253 -> 0, 2404 -> 1181. The ltr floor is 29 / 319, so what remains is glyph coverage. Spec `rtl_run_pen_phase_chrome159_spec` 0/4 -> 4/4. Pin `browser_renderer_spec` rtl ink 86 -> 88 (Chrome 87).
+- **Not fixed:** ltr `text-align: right` / `center` use the same whole-px anchor. Ltr right `ABC` measures 82 / 765, the same as rtl before the fix. Extending the helper to them needs its own catalog A/B.
+- **Review fix (same lane):** the end pen applies only when the line's box is wider than its whole-px width, so the run really was end-anchored. Without that guard, an inline `direction:rtl` span on an ltr line moved 0.45 px left (Chrome does not move it); AC-5 pins it against a plain `<span>`. Caret, selection, hit-test and the CPU raster path still use the whole-px anchor (shard log row 2).
+
+## 2026-11-29 — overflow clip follows the containing-block chain (`work/webrender-abspos-overflow-clip-20261129`)
+
+- **Symptom:** an abspos box whose containing block sat above a static `overflow:hidden|auto|scroll` box was still clipped by that box. A `position:fixed` box was clipped by every overflow ancestor too. This was the gap left open by the abspos containing-block lane (bug `web_render_abspos_containing_block_is_direct_parent_2026-11-29`).
+- **Cause:** `build_ancestor_clip_cache` (`paint_raster`) built each node's clip from its DOM parent's clip. That one cache feeds Draw IR, the raster lane and hit testing.
+- **Fix:** each node takes its clip from a clip SOURCE (CSS 2.2 11.1.1):
+  - an in-flow box: its parent;
+  - abspos: the nearest ancestor for which `style_establishes_abs_containing_block` holds;
+  - fixed: the nearest ancestor for which the new `style_establishes_fixed_containing_block` holds (transform / translate / scale / rotate), else the viewport.
+  
+  It is still one O(n) forward pass. `PaintClipCache.sources` stores the chain, and two consumers walk it instead of `nodes[].parent`: `_html_draw_ir_clip_edge_owners` (k>1 device-clip edges) and `_html_draw_ir_effective_clip` (tall pages).
+- **Spec** `abspos_overflow_clip_containing_block_chrome159_spec.spl`, measured on Chrome 159 at k=1 and k=4: red 0/2 on base, green 2/2. It covers static hidden/auto/scroll clippers (not clipped), positioned clippers (clipped), fixed in a positioned hidden box, and the nested chain static hidden > relative > static hidden > abs. The probe red boxes overflow only the clipper's left/top, so no scrollbar can cover them.
+- **Gates vs a fresh base (829cdba8e22, seed wr-seed1126b):**
+  - the 4 mandatory specs and every `*overflow*` / `*clip*` / `*abspos*` / `*position*` / `*fixed*` / `*scroll*` / negative z-index / float paint-order spec give equal counts;
+  - matrix 66 / 66;
+  - 1x and 4x catalog rows identical;
+  - dispatches html +0.17 %, forms-media +0.12 %.
+- **Not covered:**
+  - Every probe coordinate is an integer, so the k>1 edge-owner path is unexercised.
+  - The transformed-ancestor `fixed` branch is untested.
+  - The scroll extent (`descendant_bottom`) still propagates abspos overflow through the DOM parent, so a static `overflow:auto` box may scroll for an abspos child whose containing block is outside it. Not probed.
+  - Chrome's other fixed-CB triggers (filter, contain:paint, will-change) are not modelled.
+- **Review follow-up (same lane):**
+  - The spec gained four reviewer controls: a truly relative containing block (not clipped), abs inside a relative hidden box (clipped to it), and in-flow and relative children of a static hidden box (still clipped, already green on base).
+  - **Trap:** the clipper's margin-top should collapse through a relative 180x65 parent (Chrome 159 puts the parent at y 30). Simple does not collapse it. The control makes the parent a `flow-root` so it tests the clip only; this is logged on the shard for the layout lane.
+  - **Filed P3** `web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29`: paint clips a fixed box to its transformed ancestor, but layout still places it against the viewport. Measured at k=1: a fixed box inside a transformed `overflow:hidden` box paints nothing (Chrome draws it at 110..129).
+- **Second follow-up (same lane):** reverted the transformed-ancestor clip source for fixed boxes.
+  - Layout still places a fixed box against the viewport, so clipping it to a transformed `overflow:hidden` ancestor made it disappear. Base also paints nothing (measured ink 0), because its DOM-parent clip removes the box too.
+  - Every `position:fixed` box now takes the viewport clip, and `style_establishes_fixed_containing_block` is gone.
+  - **Rule:** paint and layout must agree on a fixed box's containing block; change both together (P3 shard).
+  - Spec AC-5/AC-6 pin the ink: 400 at k=1 and 6400 at k=4, Chrome 159. Red on base, green on the lane: the box now paints, though misplaced.
+## 2026-11-29 — right / end / center-aligned lines take Chrome's LayoutUnit pen (`work/webrender-align-pen-phase-20261129`)
+
+- **Symptom:** the follow-up of the rtl pen lane above: ltr `text-align: right` / `end` / `center` and rtl `center` still aligned the line by its WHOLE-px width, so `ABC` (8 px) sat up to 0.5 px off Chrome 159 at 1x and 4x (bug shard `web_render_rtl_run_pen_phase_residual_2026-11-28`, log row 3).
+- **Chrome rule (measured with `Range.getBoundingClientRect` per glyph):** right = box minus the exact width rounded up to a LayoutUnit (96 px box -> A 79.546875); center = `floor((box*64 - ceil64(exact)) / 2) / 64` (96 px box -> 39.765625, odd-slack 95 px box -> 39.265625). Each wrapped line takes its own pen (40 px `ABC ABC ABC` right: line 1 5.53125, line 2 23.546875).
+- **Fix (paint_draw_ir):** `_html_draw_ir_rtl_end_pen_milli` is renamed `_html_draw_ir_aligned_pen_milli` and resolves `start`/`end` by direction like `text_line_aligned_x`; it returns the right or center delta for ltr and rtl. Same call sites, same `box_w > line_w` guard, plus `_html_draw_ir_box_sized_to_text`: no pen when the owner is an auto-width button / inline-block / float / abspos AND the box is within 1 px of the exact width. Chrome makes such a box the exact width, so it has no slack (forms-media buttons, 1x 0.04 -> 0.11 without it). Trap: a plain "slack < 1 px" guard is wrong -- an authored 17 px box around 16.45 px text has 0.55 px of real slack and Chrome uses it (rtl start 17 px: 26 / 235 with the pen, 84 / 775 without).
+- **Fix (layout_engine, one clause, own commit):** ltr `text-align: end` did not widen a sole `#text` run to the line box (the widening clause listed only center / right / rtl start), so layout shifted the run by whole px and paint never saw the slack. It now widens like `right`.
+- **Result (mismatch px > 8 levels vs Chrome, base -> fix, 1x / 4x):** ltr right `ABC` 82 -> 20 / 765 -> 235; ltr end same; ltr center 96 px 65 -> 0 / 650 -> 234; 95 px 87 -> 0 / 674 -> 234; wrapped right 253 -> 0 / 2404 -> 1181; wrapped center 191 -> 0 / 2077 -> 1061; rtl center 65 -> 0 / 650 -> 234. rtl left is start-anchored (29 / 319, the floor). Spec `test/01_unit/browser_engine/text_align_pen_phase_chrome159_spec.spl`: base 1/8 -> 8/8.
+- **Trap:** a multi-run aligned line (`hi <span>ABC</span> yo`, right) is placed by layout (`align_inline_line_horizontal`, whole-px `free_w` shift) and each run box is its own width, so the guard keeps it on base pixels (AC-8). It is still 196 / 2015 px off: the gap before the span is 1 px wider right-aligned than left-aligned. Chrome shifts the whole line by one LayoutUnit offset; modelling that belongs in layout.
+- **Trap:** never edit the lane worktree while its catalog runs. Every page render reads `src/lib` as source, so the 4x run mixes old and new code. Stop the lane run and restart it.
+- **Not fixed:** caret, selection and hit-test (`text_line_aligned_x`) and the CPU raster path still use the whole-px anchor for these alignments.
+- **Gates vs a fresh base worktree (829cdba8e22, seed wr-seed1126b):** the 4 mandatory specs, `rtl_run_pen_phase`, `direction_rtl_bidi_order` and all 57 `*align*` / `*text*` / `*button*` / `*pen*` specs under `test/01_unit/browser_engine` give the same results on both sides (no exact-count pin moved); matrix 66 / 66; 1x and 4x catalog rows equal (none fell at 2 decimals); interpreter dispatches html +0.024 %, css-paint +0.008 %.
+- **Review fix — text-indent (same lane):** the pen used to stack on `_html_draw_ir_text_indent_device_dx` at k>1, so a fractional indent counted twice (right + `text-indent:3.5px` 4x: base 495, lane 791). The pen now aligns the exact width in the exact line box (content minus the LayoutUnit indent, line 0 only) and carries the indent's sub-px rest itself; the caller drops the device offset whenever the pen is non-zero. Chrome: right ignores the indent (A 79.546875), center is `indent + floor((box - indent - W)/2)` (41.515625), and an rtl indent insets the line END (rtl start: A 76.046875). The engine had put the rtl indent on the left (`_html_draw_ir_indent_lead_px` now gives 0 for rtl). Base -> fix, 1x / 4x: right indent 82 -> 20 / 495 -> 235, center indent 84 -> 0 / 339 -> 234, rtl indent 106 -> 0 / 951 -> 235, and the 17 px ltr right / center boxes (center used to draw flush left) 84 / 88 -> 26 / 27 and 775 / 670 -> 235 / 234. Spec AC-9..AC-12.
+- **Still open on both trees:** letter/word-spacing aligned lines (the pen skips them), the lone-span right line (82 / 765) and the multi-run span line (196 / 2015).
+- **Gates after the review fix (fresh base 595300c516e, seed wr-seed1126b):** the 4 mandatory specs, the 57 align / text / button / pen specs (incl. `rtl_run_pen_phase`, `direction_rtl_bidi_order`, `browser_renderer`) equal on both sides; matrix 66 / 66; 1x and 4x catalog rows identical; dispatches html +0.026 %, forms-media +0.021 %.
+
+## 2026-11-29 — a transformed box is the containing block of `position:fixed` (`work/webrender-fixed-in-transform-20261129`)
+
+- **Bug** `web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29` (`fix-implemented-verification-pending`). Supersedes the two notes above that say a fixed box under a transformed ancestor still uses the viewport and that `style_establishes_fixed_containing_block` is gone: it is back, and layout and paint now agree on it.
+- **Predicate.** `style_establishes_fixed_containing_block` (layout_foundation): a non-`none` transform / translate / scale / rotate. `style_establishes_abs_containing_block` is now "positioned or that". Filter, contain and will-change are not modelled.
+- **Layout.** `layout_with_style` saves / sets / restores `g_fixed_cb_node` next to `g_abs_cb_node` (`fixed_cb_ancestor_of` seeds it for a `layout_selected` relayout). Sizing at the four abs sites goes through `fixed_cb_padding_box`: `abs_cb_containing_width`, `abs_cb_containing_height` (replaces the four `if cst.position_fixed: viewport_h` lines) and `abs_percent_inset_style_cb` (`%` insets for a fixed box under a transformed box), so `inset:10%`, four-inset stretch and `height:%` size against the real block. Position: `abspos_containing_block_pass` keeps a `fixed_cb` table and moves such a fixed box exactly like an abs box against that padding box; a fixed box with no transformed ancestor is still restored to its viewport placement.
+- **Paint.** `build_ancestor_clip_cache` takes a fixed box's clip source from its nearest transformed ancestor (`fixed_cb[]`), else the viewport.
+- **Spec** `fixed_in_transformed_containing_block_chrome159_spec.spl`, Chrome 159 screenshots at k=1 and k=4 (bbox + pixel count): translated static ancestor, transformed `overflow:hidden` clip, `%` insets + `width:%` (both ltr ends), `inset:%` / four insets / `height:%` sizing, and a no-transform control (relative `overflow:hidden` in between: viewport, unclipped). 2/10 on base cc570ce078c, 10/10.
+- **Trap — class-rule transform.** With the transformed wrappers styled by a CLASS rule, the second element the rule matches had `transform_raw` none in `styles[]` (a temporary print in the pass), so its fixed child fell back to the viewport. Inline styles are fine; P5 is written inline. Filed `web_render_class_transform_lost_on_second_matching_element_2026-11-29`.
+- **Gates vs a fresh base worktree (cc570ce078c, seed wr-seed1126b):** the 4 mandatory specs and all 27 `*fixed*` / `*abspos*` / `*position*` / `*transform*` / `*overflow*` / `*clip*` specs under `test/01_unit/browser_engine` give identical counts on both sides; matrix 66 / 66; 1x catalog rows identical; 4x catalog rows identical (animation max_delta 213 -> 214, mismatch 0.02 both); html and forms-media 1x PPMs byte-identical; interpreter dispatches html +0.08 %, forms-media +0.06 %.
+- **Not covered:** a fixed box whose transformed containing block is an auto-height ANCESTOR (not the parent) sizes `height:%` against the parent until that ancestor's `bh` is written; scroll of a fixed box inside a transformed box (it should scroll with the page); Chrome's other fixed-CB triggers.
+## 2026-11-29 — P3 text paint: run-box clip, spaced aligned pen, cedilla (`work/webrender-p3-text-paint-20261129`)
+
+- **Run start/end ink column (bug `web_render_lcd_run_end_ink_column_not_painted`):** the cause was neither the LCD cell width nor the run bitmap. `_engine2d_draw_ir_render_text_into_state` (draw_ir_adv.spl) clipped every resolved-advance run to a band of its laid-out width, so ink past the advance box was cut: the 1x LCD fringe at both ends, and at any scale an overhanging outline (`f` hook, `j` descender; 4x `j` lost device columns 38..39).
+  - **Fix:** the band (added 92b33870986 for degraded runs painted in a wider face) applies only to a run with no `font-identity`. A run in its measured face is not clipped, as in Chrome 159. The bitmap-fallback band and the shadow mask pad are unchanged.
+  - **Result:** spec fixture mismatch px (> 8) 1x 11 -> 0, 4x 263 -> 248. `lcd_run_end_ink_column_chrome159_spec` 0/3 -> 3/3 (k=1 and k=4, out of in-development).
+  - **Pin moved:** `browser_renderer_spec` ltr `ABC` ink 84 -> 88 (Chrome 86), while its mismatch against the Chrome capture fell 29 -> 25. An ink COUNT is not a parity measure; re-pin it from a capture diff.
+- **Letter/word-spaced aligned lines:** Chrome 159 aligns the exact width WITH spacing (letter-spacing after every character, the last one included; word-spacing per space), ceil to a LayoutUnit. `ABC` 8 px `letter-spacing:1.3px` right in 96 px: A at 75.640625 = 96 - ceil64(16.453125 + 3.9).
+  - **Fix:** `_html_draw_ir_aligned_pen_milli` no longer skips spaced lines; it adds `spaced_extra_milli` (foundation, same Arabic no-gap rule as `spaced_advances_milli`).
+  - **Result (1x / 4x):** ls right 91 -> 0 / 718 -> 341, ls center 54 -> 0 / 634 -> 295, ws right 90 -> 20 / 766 -> 291, ws center 90 -> 0 / 691 -> 333 (left-aligned ls floor 25 / 325). Spec `text_align_spacing_pen_chrome159_spec` 0/5 -> 5/5.
+- **Cedilla (still open):** U+00E7 / U+00C7 are composites (c / C + cedilla gid 122, dx 268 / 510, flags 0x1107). U+00E9 has the same composite shape and matches Chrome, so flattening alone is not the cause. Next step is in the shard log.
+- **Trap:** `systemd-run --user --wait --pipe` does not pass the caller's environment. `PAGE_DEVICE_SCALE=4 systemd-run ... simple run web_render_page_ppm.spl` silently renders at 1x. Put the variables after `env` inside the unit command.
+- **Gates vs a fresh base worktree (413477a5ac9, seed wr-seed1126b):** the 4 mandatory specs, `sfnt_gray_aaa_replay` and all 94 `*lcd*` / `*glyph*` / `*font*` / `*text*` / `*align*` / `*rtl*` / `*af_*` specs under `test/01_unit/browser_engine` and `test/01_unit/lib/common/encoding` give the same results on both sides except `lcd_run_end_ink_column` (0/1 -> 3/3). Matrix 66 / 66. 1x catalog: forms-media 0.04 -> 0.03 (baseline row lowered), the rest equal. 4x catalog identical. Interpreter dispatches: css-paint -0.21 %, html -0.18 %.
+## 2026-11-29 — form-control sizing and label placement (`work/webrender-p3-form-controls-20261129`)
+
+- **Spec:** `test/01_unit/browser_engine/form_control_sizing_label_chrome159_spec.spl` (7 ACs, k=1 and k=4, Chrome 159 measured). Base 0/7, lane 7/7.
+- **Padding+border floor (AC-1):** a border-box `width:20%;padding:0 50px` button in a flex row was narrower than its padding+border frame. `flex_item_percent_used_outer_milli` and `sized_button_outer_milli` (via `sized_control_floor_milli`) now floor at the frame; `css_outer_width` floors a non-zero border-box width at the frame. A width of 0 stays 0 so percent callers can add on top.
+- **px max-width keeps its sub-px part (AC-2/3):** new `CssStyle.max_width_milli`, parsed in `apply_authored_style_metadata`. A flex item with a fractional px width or a clamping max-width takes the new `flex_item_px_used_outer_milli` branch (exact outer, carried into `frac_adj_milli`), like the percent branch.
+- **Followers of an input button (AC-4):** an auto-width `<input type=button>` in a flex row carries its label's sub-px width (`flex_input_button_label_frac_delta_milli`). At k>1 it is carry-only (`item_carry_only_milli`): adding it to the width widened the box by one device px. `frac_left_device` snaps a follower's left edge whenever a fractional carry exists.
+- **Input label pen (AC-5/6):** `_html_draw_ir_input_label_pen_milli` pushes `pen-origin-milli` for button-kind inputs: LayoutUnit centring slack minus the engine's whole-px dx plus `box_line_start_err`. It skips boxes with a `box_frac_w`/`box_device_extra_w` record — the record already moves the box, and adding the pen double-counts.
+- **Huge-font controls (AC-7):** the UA line-height sentinel 1.2 (`FORM_CONTROL_UA_LINE_HEIGHT_RATIO`) was kept when an author set only `font-size`. Chrome uses `normal` there, so the label sat 5 px low at 200px. Declarations now switch to `line_height_after_normal_keyword` when the font size changes with no `line-height`/`font` decl.
+- **Still open:** `<button>` (not input) label centring and k=4 `x` labels at 1 device px (`sized_button_label_center_subpixel`); a k=4 flex:1 grow share rounds whole px (1164/1200 vs Chrome 1163/1199, `flex_button_device_width_gate_mismatch`); new shard `web_render_button_overflow_label_start_aligned_2026-11-29` — Chrome start-aligns an overflowing label, Simple centres it.
+- **Trap:** changing the `<button>` aligned pen the same way as the input pen made it worse; the `<button>` path goes through layout's inline line, not `_html_draw_ir_input_value_command`.
+
+## 2026-11-29 P3 layout / transform cluster (work/webrender-p3-layout-transform-20261129)
+
+Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spec.spl` (14 ACs, Chrome 159 bbox + pixel count at k=1 and k=4, 0/12 on base 8356cf1bcdb).
+- **Cascade memo drops fields `Style.copy_from` does not list.** A memo hit (`web_style_cascade_memo_lookup`, keyed by the matched-rule decls) copies field by field; `transform_raw` / `translate_raw` / `scale_raw` / `rotate_raw` were missing, so every later element a class rule matched lost its transform (containing block of fixed boxes, Draw IR transform props). Any new cascade-set `Style` field MUST be added to `copy_from`. `contain_size` / `contain_layout` / `contain_intrinsic_*` had the same gap; added after review. `parse_line_height_value` had the same leading-dot bug as `parse_decimal_x10` (`line-height:.5` was 5.5); fixed.
+- **Translation fold is per declaration block.** decl_apply folds `transform` / `translate` into `left_px` / `top_px`; the cascade runs one block per source (rules, inline, important), so an inline `left` used to overwrite a class-rule translate and a second transform added onto the first. Now every block undoes the previous fold (`Style.transform_fold_dx_px` / `_dx_milli` / `_dy_px` / `_dy_milli`, `transform_fold_promoted`) and folds again; only the block that declares `transform` / `translate` parses it, later blocks reuse the stored amount (`transform_fold_tx_milli` / `translate_fold_tx_milli`, ...) because `width_v` may already be scaled by `scale()` and a `%` would re-resolve against it. A static box folds from zero insets (Chrome ignores its `left` / `top`). A Style field-list copier that drops the fold fields degrades to the old (base) behaviour, never a double fold.
+- **`parse_decimal_x10(".1em")` was 11.** `parse_int` skips a leading non-digit run, so the fraction digit became the whole part; `.1em` height on a 600px font was 660px. The whole part is read before the dot now.
+- **`fixed_cb_padding_box`** uses the transformed box's definite px height while `bh[T]` is unwritten (`height:%` of a fixed box in an abs box in a transformed box). An auto / `%` height transformed box still falls back to the abs parent (Chrome 10..69, Simple 10..39; open in the fixed-in-transform shard).
+## 2026-11-29 — HTML `dir` attribute sets direction (`work/webrender-rtl-align-start-20261129`)
+
+- **Symptom (P3 `web_render_dir_attr_rtl_ignored`):** `<div dir="rtl">` with `text-align:start` or no text-align painted at the LEFT edge, and with `end` at the right. CSS `direction:rtl` was already correct. The engine never read the attribute.
+- **Fix:** `presentational_attr_decls` (core.spl) emits `direction:rtl` / `direction:ltr` for `dir=rtl` / `dir=ltr`, as Chrome's UA sheet does (`[dir=rtl i] { direction: rtl }`). It is applied below author rules like the other hints. The `html_has_presentational_attr` prefilter admits `dir`. `dir=auto` is not modelled.
+- **Result (mismatch px > 8, 1x / 4x):** start 159 -> 20 / 1244 -> 235; no text-align the same; end 163 -> 29 / 1262 -> 319. The CSS-direction control stays 20 / 235. Spec `rtl_dir_attr_align_start_chrome159_spec` 0/4 -> 4/4.
+- **Trap:** test rtl with BOTH the attribute and CSS `direction`. They are separate code paths, and only the CSS one was covered.
+
+## 2026-11-29 — P3 layout follow-ups (nbsp line, fixed `%` in transform, scale/rotate compounding)
+
+- **scale / rotate are a cascade-time size hack and must not compound.** Each
+  decl_apply block restores the pre-resize size from `Style.size_fold_w/_h`
+  (when `size_fold_on`) and re-applies the last-declared transform
+  scale/rotate and `scale`/`rotate` property amounts once (stored in
+  `size_fold_tscale/_trot/_pscale/_prot` for blocks that do not redeclare
+  them). Any new cascade-set Style field must also go into `copy_from`, or a
+  cascade-memo hit drops it. `parse_scale_pct` still uses `parse_int`:
+  `scale:1.5` reads as unscaled (open gap).
+- **Fixed `%` size in a transformed box:** the transformed ancestor's height
+  is unknown while its fixed descendant lays out, so
+  `fixed_cb_percent_size_pass` (layout_engine, before
+  `abspos_containing_block_pass`, both main and `layout_selected`) resizes a
+  childless fixed box against the final padding box. A fixed box with
+  children keeps its in-flow size.
+- **nbsp-only line (held, two halves):** the html parser's Unicode `trim()`
+  strips U+00A0, so the text node vanishes; an ASCII-only trim fixes the
+  height, but a lone U+00A0 then paints a `.notdef` box in the text paint
+  path (glyph lane). Hand-off spec
+  `test/01_unit/browser_engine/nbsp_only_line_height_chrome159_spec.spl`
+  (`@tag:in-development`).
+- Chrome-159 trap: compare scale against `transform-origin:0 0`, and a
+  60x20 rotate(90deg) against `transform-origin:10px 10px`, or the box does
+  not land where the layout-time swap puts it.
+## 2026-11-29 — form-control follow-ups (`work/webrender-p3-form-followups-20261129`, stacked on 007d5a931bd)
+
+- **Spec:** `test/01_unit/browser_engine/form_control_followups_chrome159_spec.spl` (5 ACs, k=1 and k=4, Chrome 159 chrome-headless-shell-1255). Base 0/5, lane 5/5.
+- **Author-sized submit one device row high at k=4 (AC-1):** the previous lane gave an author `font-size` control the `normal` line (line_height_px 0), but `input_value_line_device_dy` still applied only to the UA 13.33px font, so the value kept the painter's rows. It now also applies when `line_height_px == 0`. 14 / 16 / 20px submits ink 310 / 304 / 293..349 like Chrome.
+- **Overflow is start-aligned (AC-2, AC-4):** `text_line_aligned_x` start-aligns a line wider than its line box (CSS Text 3). This fixes the padding-floored `width:20%;padding:0 50px` button (`Go` at 52, was 44) and the `max-width:10%` `Exercise controls` button.
+- **0 px content box (AC-3):** `_html_draw_ir_has_input_text` dropped every input whose content box was 0 px wide. A button label is clipped to the padding box, so it now needs only a non-empty padding box (`x` inks 236..240).
+- **Sized `<button>` label centre (AC-5):** `_html_draw_ir_aligned_pen_milli` adds the owner's exact content width (`sized_button_outer_milli` in a block line, `box_frac_w` in a flex row, where it can be negative: -100 for 99.9 px in a 100 px box) to the LayoutUnit box. The pen limit rises to 1.5 px only when that remainder is non-zero.
+- **Trap:** `simple run` and `simple test` can disagree on a page: the run-mode probe showed the 14/16px submit high on the base, while the spec on the base failed only at 20px. Pin with the spec.
+- **Still open:** at k=4, input-button `x` / `Go` labels ink 1 device px left of Chrome, although the pen matches the LayoutUnit maths (glyph quarter-phase in the engine2d stager, text-paint lane). The k=4 flex grow-share whole-px edges (`flex_button_device_width_gate_mismatch`) were not attempted. In flex rows, stretched `<button>` labels sit 2 rows high at k=4.
+
+## 2026-11-30: warm-frame cost map (html catalog, interim seed, interpreter)
+
+- Warm frames reuse the cached document (`_simple_web_layout_draw_ir_cached`,
+  ~0.3 ms); parse/style/layout do NOT re-run. Chrome re-parses every frame.
+- 4K warm frame, both backends: text ~3.0-3.5 s (Vulkan `font_composite`
+  ~1.6 s, owned by the vulkan-font lane; FontRenderer staging ~1.36 s spread
+  over measure 0.28 / stage_active 0.56 / pen_phases 0.37), box rects ~1.36 s
+  (background 0.49, shadows 0.30, borders 0.24, style parse 0.18), readback
+  0.07-1.7 s on Vulkan (`vulkan_font_promote_flushed_batch`, owned), 0.47 s cpu.
+- Fixed: `emu_draw_linear_gradient_stops` blitted one row per call; on Vulkan
+  that is one image composite per row (the 120deg header: 97 per frame,
+  430 ms at 4K). Now blocks of <=262144 px, in-surface rows only.
+  Vulkan warm p50 900x760 2682 -> 2372 ms, 4K 5081 -> 4843 ms; cpu flat.
+- Trap: the shadow "hole" in `_engine2d_draw_ir_render_box` never fires for
+  web boxes (producer writes `backdrop-filter-capability: not-requested`, the
+  gate wants ""), but enabling it saves nothing: the software shadow cost is
+  the blur profile + per-row band walk, and Vulkan ignores the hole.
+
+## 2026-11-30: 4K speed + pixel check (`check-web-4k-perf-parity.shs`)
+
+- **Gate:** `sh scripts/check/check-web-4k-perf-parity.shs` (bootstrap-tier
+  automated row `web-4k-perf-parity`, never push tier: a full run is 12-18
+  min). 3840x2160 CSS px, DPR 1. `--selftest` (29 assertions over 12 fixture
+  trees, ~1 s, no Chrome/GPU/binary) runs first and is fatal; `--judge-only
+  DIR` re-judges saved receipts (`DIR` = a run's `perf/`).
+- **Pixels:** calls `check-chrome-catalog-pixel-diff.shs --width 3840 --height
+  2160 --backend <b>` for `vulkan` and `cpu_simd` (`--pixel-backends`). Rows:
+  `chrome_catalog_pixel_diff_baseline.Linux-aarch64.3840x2160.{vulkan,cpu_simd}.txt`,
+  against headless `--disable-gpu` Chrome. The vulkan file was
+  lavapipe-measured (html 1.67, css-paint 2.41 ...); on NVIDIA GB10 every page
+  measured 0.00-0.02, rows lowered. A lane that reports "compared, not judged"
+  (no 4K row for the host) is ERROR here.
+- **Speed:** `examples/06_io/ui/web_render_page_bench.spl` (N renders in one
+  process, frame 0 cold, default `--frames 8`) and
+  `scripts/check/chrome_web_bench.mjs` (CDP; warm frame = re-parse + style +
+  layout + double rAF, headed on Xvfb for the GPU leg). Legs vulkan /
+  chrome_gpu / cpu_simd / chrome_nogpu, serial, order reversed every other
+  round, each run under `systemd-run --user --scope -p MemoryMax=14G` after a
+  `free -g` >= 15 GB gate. p50 (pooled, per round) is printed for every leg;
+  the JUDGED value is the Simple FAST3 (mean of the three fastest warm frames
+  over all valid rounds) vs `web_4k_perf_baseline.Linux-aarch64.3840x2160.txt`,
+  FAIL past +15%. Chrome rows are reference only.
+- **ERROR, never PASS, when:** a Simple leg has no row for its mode (rows are
+  keyed `seed-interpreter`; a self-hosted Stage4 binary runs as
+  `selfhosted-interpreter` and has NO row until someone measures it -- do not
+  invent one), the baseline file is missing, the 1-minute load average is
+  above 0.5 x nproc at the start or end of the perf leg ("host too loaded to
+  judge"), or `SIMPLE_BIN` is set but not executable (no silent fallback to
+  `bin/simple`).
+- **Why fast3, not p50:** eight runs of one binary: pooled vulkan p50 swings
+  30-60% with no code change (per-frame 4.7 -> 7.7 s inside one run; Vulkan
+  readback is 0.07-1.7 s per warm frame, see the cost map above). With 8
+  frames per run, fast3 of two runs at the tip agreed within 4.3% (cpu_simd
+  0.7%). A single minimum was tried first and rejected in review: one lucky
+  frame decides it. Limit: a change that only makes slow frames more frequent
+  does not move the fast3. The full run table is in the baseline header.
+- **Discarded, and named in the output:** Chrome GPU runs whose
+  `gpu_compositing` is not `enabled` or whose GL renderer is SwiftShader /
+  llvmpipe / Disabled; Simple runs whose `backend_reported` differs, or that
+  log `rt_vulkan_init failed` / `unavailable (strict mode)` / llvmpipe. A leg
+  with no valid run is ERROR. `VK_ICD_FILENAMES` is pinned to the NVIDIA ICD
+  so lavapipe cannot be picked silently.
+- **At release/1.0.0 e5b5ae3a128 (interim seed, interpreter, html):** vulkan
+  fast3 3222 ms (pooled p50 4375), cpu_simd 4002 ms (4131), Chrome GPU 27.8 ms,
+  no-GPU 28.9 ms. About 1.5x faster than at 26dc48e7108 (vulkan 4705, cpu_simd
+  5121). Pixels vs headed Chrome GPU (tol 8): Simple vulkan 2526 px (max
+  delta 232), cpu_simd byte-identical, Chrome no-GPU 157 px (max 23).
+- **Open observation:** on vulkan the LAST warm frame of a run is
+  consistently the fastest (3195 / 3137 / 3393 ms vs ~4.2-4.7 s for the
+  others); cause not traced.
+- **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
+  VK_ERROR_INITIALIZATION_FAILED` under contention (animation needed 4
+  attempts); the pixel script retries the strict failure, never falls back.
+
+## 2026-12-01: Chrome event/animation goldens in the compare app (dpr4, per GPU lane)
+
+- **Chrome side.** Capture with
+  `tools/electron-shell/html_layout_compare_app.js --capture-chrome <out> --suites events,animation --device-scale 4`.
+  - It runs on Electron 42.5.0 (Chromium 148) and needs `--no-sandbox` plus
+    an X display (rootless Xvfb `:99`).
+  - Install: `npm ci`, then `node node_modules/electron/install.js` in
+    `tools/electron-shell`.
+  - ev01 is clicked with `sendInputEvent`. anim01 is frozen per frame with
+    `getAnimations()` pause plus `currentTime = t`.
+  - The run passes `--hide-scrollbars`, the same switch the catalog gate uses.
+    Simple paints no viewport scrollbars.
+- **Simple side.** Run
+  `html_layout_compare --suite events,animation --device-scale 4 --require-chrome --chrome-baseline <file>`.
+  - Every lane, the CPU oracle included, renders through
+    `simple_web_layout_render_html_readback_engine2d_result_at_device_scale`
+    (time + scroll + device scale), so GPU frames keep device provenance.
+- **Trap: the test runner interprets specs.** It sets
+  `SIMPLE_EXECUTION_MODE=interpret` and `SIMPLE_MCDC_MODE=on`.
+  - A dpr4 render in-process wrote no frame in 10 minutes. Under JIT a frame
+    takes 9-75 ms.
+  - Heavy renders therefore run as a JIT child:
+    `env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE -u SIMPLE_MCDC_MODE <bin> run ...`.
+  - Probe GPU lanes in that child too, not in the spec process.
+- **Measured** (seed `cargo-target-gpu-w4`, 63259176 bytes):
+  - anim01 near12 is 99.76% on every frame and lane, with 0 px GPU vs
+    software.
+  - ev01 near12 (scored offline) is 99.87 before, 99.85 after the click and
+    99.92 scrolled.
+  - ev01 from the committed JIT path matches those values.
+- **Trap: JS engine module identity.** `JsRuntime` is the nogc engine.
+  - Hand it `JsLogger`/`JsError` from `std.nogc_sync_mut.js.engine.js_error`,
+    never `std.common...`: a mixed `LogLevel` aborts a JIT `match`.
+  - The seed JIT misses nested `Ok(JsValue.X(..))` patterns. Bind the payload
+    first (`doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`).
+- **GPU lane refusals** print `[engine2d] backend <b> unavailable, using cpu:
+  <reason>`. Inside the spec, CUDA context creation is refused
+  intermittently; that lane is reported `not exercised in this run`.
+
+## 2026-12-01 — html @ 3840x2160: bdo override and collapsed caption (2526 -> 597 px)
+
+- **Method.** Diff Simple vs Chrome GPU at tol 8, then flood-fill the mismatch
+  mask with a 6 px radius and rank components by pixel count and max delta.
+  Two clusters held 76% of the gap and all of its large deltas.
+- **`<bdo dir=rtl>` painted logical order** (1177 px, max delta 232).
+  - Chrome's computed value is `unicode-bidi: isolate-override` (read with
+    `getComputedStyle`, not recalled).
+  - `unicode-bidi` is NOT inherited (`inherit_from` skips it; only `copy_from`
+    copies it). Paint reads the `#text` node's own style, so a tag default on
+    `bdo` alone does nothing. The text node takes its parent's override.
+  - Every painter and the advance-table measure (`core.spl` metric text) must
+    use the same visual string: `bidi_visual_text_for_style`.
+  - Limit: whole-run reversal. A wrapped override run keeps logical wrap ranges.
+- **Collapsed-table caption sat 0.5 px left** (756 px, max delta 115). The
+  caption was laid out over `table_inner_width`, which excludes the outer
+  halves of the collapsed cell borders (`collapse_outer_x/_r`). Chrome centres
+  it over the table border box.
+  - Isolate such a shift with an ink bbox/centroid of the cluster rows. Then
+    build a 10-width repro (300..309 px) to tell a layout cause from a
+    glyph-raster cause. Without cells the repro matched Chrome; with 1 px
+    collapsed cells it was off by one column on alternate widths.
+- **Result** (interim seed f43f68c218e, interpreter, NVIDIA GB10):
+  - 4K: 2526 px / max 232 -> 597 px / max 24, Vulkan and cpu_simd identical.
+  - 900x760: 186 both before and after (both rows are below the fold).
+  - Warm frame time is unchanged.
+  - Catalog ratchet reference (headless `--disable-gpu`): html 1929 -> 2 px
+    at 4K. The other seven pages are unchanged pixel for pixel. The 4K html
+    rows are lowered 0.02 -> 0.00.
+  - The pure-Simple differ (`pixel_diff.spl`) in interpreter mode ran more
+    than 58 min on one 4K page. Diff 4K frames with a scratch differ at the
+    same tol 8.
+- **Leftover at 4K, ranked:**
+
+  | Cluster | Pixels | Max delta |
+  |---|---|---|
+  | Isolated single pixels (AA rounding just over tolerance) | 261 | 10 |
+  | List bullets (15 × 5x5) | 105 | 24 |
+  | 1x6 glyph stems | 84 | 10 |
+  | Header icons (11x11 / 10x10) | 54 | 17 |
+
+  Chrome GPU vs no-GPU differ by 157 px, so this is about 3.8x the noise floor.
+- Specs: `test/01_unit/browser_engine/bdo_bidi_override_chrome159_spec.spl`,
+  `test/01_unit/browser_engine/table_caption_collapse_center_chrome159_spec.spl`.
+
+## 2026-12-01 — bdo nested inline, combining marks, collapsed shrink-to-fit caption (follow-up to #13189)
+
+- **The override reaches descendants through plain inlines.** `unicode-bidi`
+  stays non-inherited; a `#text` run walks up its inline ancestors
+  (`unicode-bidi: normal`, `display: inline`) to the nearest
+  `bidi-override` / `isolate-override` and paints with it AND with that
+  box's direction (`core.spl`, the `#text` fast path). A CSS `direction`
+  change alone does not stop it: Chrome reverses `mi` in
+  `<bdo dir=rtl>ab<span style="direction:ltr">mi</span>ef</bdo>` (AC-12).
+  Any other `unicode-bidi` value, an HTML-UA isolate (`<bdi>`, any element
+  with a `dir` attribute -- the engine does not compute `isolate` for them,
+  so both walks test the tag and attribute directly), or a non-inline box
+  ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>` stays `abcdef`
+  (negative case AC-9).
+- **Pieces are reordered, not just runs.** `bidi_override_inline_reorder`
+  (`layout_engine.spl`) runs right after an rtl override inline box's own
+  layout, inside the inline loop. It is NOT a post-pass beside
+  `button_content_centre_pass`: the subtree-relayout path re-runs those
+  post-passes on retained boxes and a mirror is not idempotent. Pieces are
+  `#text` runs or whole isolating subtrees (own `unicode-bidi`, `dir`
+  attribute, `<bdi>`, non-inline / replaced box); plain inline boxes between
+  them (`<b>`) are mirrored as boxes and walked into.
+  - Mirror every piece with its OWN exact extent about the common one: a run
+    from `bx * 1000 + pen_origin_milli` over `bw * 1000 +
+    inline_item_width_err_milli` (whole-px `bw` is a ceil -- it put `dc`
+    2 px off), an isolating subtree and each plain box over its margin box.
+    Each run keeps its sub-pixel remainder in `pen_origin_milli`.
+  - Trap (review of #13193): taking a piece's width as "the gap to the next
+    piece" charges an inline box's padding/border/margin to the piece before
+    it, so after mirroring `<b style="padding:0 10px">` had its `dc` 0 px
+    from one edge and 20 px from the other, and box and text disagreed.
+    AC-11 pins padding, a 2 px `<code>` border and margin against Chrome.
+  - Line check: `by` of the runs differs by 1 px before baseline alignment
+    (bold `<b>`), so "same line" is "within half a line height".
+  - Chrome: `<bdo dir=rtl>ab<X>mi</X>ef</bdo>` paints `femiba` for X =
+    `bdo dir=ltr`, `span dir=ltr`, `span dir=rtl`, `bdi` and
+    `span style=unicode-bidi:isolate`. Use an asymmetric inner string: `cd`
+    vs `dc` differ by ONE run start by 1 px, inside the spec tolerance.
+  - Limits: one-line content only (wrapped runs keep logical order); an
+    override on a BLOCK with several inline children is not reordered.
+- **Reversal keeps combining marks after their base** (`reverse_text_for_paint`,
+  base + following marks/ZWJ/VS as one unit; not full UAX #29). Also used by
+  the plain RTL path.
+  - Separate bug: a combining mark takes its own `hmtx` advance in measure and
+    paint (Chrome zeroes it and attaches it over the base), so `olle&#x301;h`
+    puts `h` 4 px right of Chrome:
+    `doc/08_tracking/bug/web_render_combining_mark_takes_spacing_advance_2026-12-01.md`.
+    AC-7 pins a case with nothing painted after the marked cluster
+    (`e&#x301;ab` -> `bae&#x301;`) so it tests order only.
+- **Shrink-to-fit collapsed table box was 1 px narrower than its caption**
+  with cell borders >= 2 px: the box added only `collapse_outer_x`, the
+  caption both outer halves. Chrome (`getBoundingClientRect`): table ==
+  caption == cell border box + both outer halves (82.92 / 84.92 / 86.92 px
+  for 1 / 2 / 3 px). The box side was wrong; it now adds `collapse_outer_r`
+  too. The wider-than-container branch is unchanged.
+- **Probe without Python:** a scratch Node PNG reader (zlib inflate +
+  unfilter) prints ink-run starts per band from a headless Chrome screenshot;
+  `getBoundingClientRect` via `--dump-dom` gives exact box widths. Simple's
+  table background also paints under the caption (Chrome does not), so do not
+  use a table background to read the box width.
+- Catalog: no page has a nested inline in `<bdo>`, a combining mark, or a
+  shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
+- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-12,
+  `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.
+
+## 2026-12-01 — a combining mark takes no advance and sits over its base
+
+- **Bug:** `olle&#x301;h` put the `h` 4 px right of Chrome; a mark got its
+  own `hmtx` advance like a spacing glyph. Chrome 159 (HarfBuzz) zeroes it.
+- **One predicate:** `codepoint_is_cluster_extend` in
+  `std.common.encoding.utf8` (Mn subset + ZWJ + variation selectors). The bdo
+  reversal (`reverse_text_for_paint`), the pen model and both paint lanes read
+  it, so measure, wrap, alignment and paint agree.
+- **Where the advance lives (three pens):** `FontRenderer._text_pen_milli`
+  (font_renderer.spl; feeds `measure_text_advances`, the exact width, LCD/gray
+  pen phases and therefore layout + the cpu_simd Draw IR lane),
+  `ttf_measure_text_px_milli` and `ttf_paint_text_aa_clip_range_adv`
+  (gray `ttf_*` raster lane). A mark takes no step and no kern; the base stays
+  the kerning neighbour. The style-advance clamp in `core.spl` must not floor
+  a mark to 1 px.
+- **cpu_simd does NOT paint through `ttf_paint_text_aa_clip_range_adv`** —
+  a trace there never fired for a `cpu_simd` render. It stages quads in
+  `_stage_text_with_advances_active`; marks are re-centred there by
+  `font_batch_center_marks` (font_advance_layout.spl) after the pen phases.
+- **Placement rule (measured, 64 px, Chrome 159 default sans = Liberation
+  metrics):** Chrome's mark ink centre is the base's advance centre + ~2.5 px
+  for `e`, `l`, `m` (GPOS anchors). Simple centres the mark's quad box on the
+  advance centre: ~2.5 px left at 64 px (< 1 px at 16 px). Vertical: Simple
+  keeps the font's design height (acute y 5..13 at 64 px); Chrome lowers it
+  ~9 px over an x-height base (`e`: 14..23) and raises it over `l` (3..10).
+  No mark-to-mark stacking. Chrome also COMPOSES `A`+U+0301 to `Á` (other
+  kern pairs); Simple does not.
+- **Kern across a mark:** the base's kern with the next glyph must land on
+  the base; left on the mark it is a NEGATIVE step and
+  `font_batch_apply_advances` drops the staged run (`_text_pen_milli`
+  back-fills the pending marks' boundaries after the kern).
+- **Gray `ttf_*` mark branch is unexercised** by any spec (cpu_simd never
+  reaches it).
+- Spec: `combining_mark_zero_advance_chrome159_spec.spl` AC-1..AC-6 (40 px
+  band pitch: at 20 px stacked marks leak into the band above). AC-6 is red
+  without the quad centring, AC-5 red without the kern back-fill.
+- **Glyphless marks (review fix):** a cluster-extend codepoint without a
+  glyph, and always ZWJ / U+FE00..FE0F, paints nothing (cpu_simd: its quads
+  are emptied in `font_batch_center_marks`; gray lane: skipped). TRAP:
+  `_resolved_font_cjk_fallback_family` counts any codepoint >= U+2E80 the face
+  lacks as "missing CJK" — U+FE0F sent whole Latin runs to Noto Sans SC.
+  Cluster-extend codepoints are excluded there now. Spec AC-7/AC-8.
+
+## 2026-12-01 — LCD preblend uses Skia's quantized gamma/contrast (html 4K 597 -> 159 px vs Chrome GPU)
+
+- **The remaining 4K html gap was two classes, not four.** Diff each Simple
+  frame against BOTH Chrome references (GPU and `--disable-gpu`), not just GPU.
+  - Bullets (15 x 5x5) and the four header icons are the Chrome GPU-vs-raster
+    split itself. Simple's disc equals the raster disc to 1 level. Chrome GPU
+    draws circles with analytic distance coverage
+    (`clamp(r + 0.5 - |p - c|, 0, 1)` at pixel centres); raster does not. The
+    GPU-vs-no-GPU diff is exactly these 19 components (157 px). No disc fits
+    both references (bottom corner 192 raster vs 215 GPU). Do NOT "fix" them:
+    the ratchet reference is `--disable-gpu`, and every page with a bullet
+    would regress.
+  - The 1x6 stems and the "isolated single pixels" were one bug: five
+    coverage entries one LCD16 step off for #172033 text. Simple sat 7 from
+    raster (hidden under tol 8) and 10 from GPU.
+- **How it was found.** Decode each channel of text pixels (#172033 on white)
+  back to its s32 step `k` on both sides and cross-tabulate Simple `k` against
+  Chrome `k`, including the matches. Only R k = 11, 14, 20, 23 (one step up)
+  and G/B k = 13 (one step down) split. A split that depends on the luminance
+  table and nothing else is a preblend-table error, not a raster or pen error.
+- **Cause.** `SkScalerContextRec` stores device gamma as a truncated 2.6 byte
+  (`InternalGammaFromExternal`: `(uint8_t)(1.2f * 64)` = 76, so 1.1875). It
+  stores contrast as `round(c * 255) / 255` (0.2 stays 0.2). The 2026-11-23
+  lane used 1.2 and fitted contrast 0.2125 on black text, which hid the
+  truncation. With 76/64 and 51/255 (`lcd_s32_tables.spl`):
+  - The node replica differs from the old tables in exactly the observed
+    entries: bits 0 c97/c122/c164/c189 and bits 1 c102.
+  - f64 and float32 builds of the new tables are byte-identical for all eight
+    luminance tables.
+  - `glyph_raster_shape_chrome159_spec` (the calibration spec) and the other
+    `lcd_*_chrome159` specs keep their base results. `engine_lcd_text_paint_small_spec`
+    is red on base and head (stale frame-hash pins); this change moves the
+    hash again and does not re-pin it.
+  - All eight luminance tables move, not just the two #172033 uses: tables
+    0..7 move 4, 1, 2, 5, 9, 11, 14 and 23 entries. White text moves the most.
+    White 16 / 13 px on black (200x48) is byte-identical to Chrome 159
+    `--disable-gpu` after the change; base was 394 px off, by up to 16.
+- **Result** (interim seed f43f68c218e, interpreter, NVIDIA GB10; Vulkan and
+  cpu_simd identical, 2 alternating rounds):
+
+  | Frame | Before | After |
+  |---|---|---|
+  | html 3840x2160 vs Chrome GPU | 597 px / max 24 | 159 px / max 24 |
+  | html 900x760 vs Chrome GPU | 186 px / max 24 | 61 px / max 24 |
+  | html 3840x2160 vs Chrome `--disable-gpu` | 2 px / max 14 | 0 px / max 3 |
+
+  - The 159 left at 4K is exactly the 19 bullet and icon components of the
+    GPU-vs-raster floor.
+  - Warm frame time is unchanged (only table values changed).
+  - Catalog vs Chrome `--disable-gpu` (px over tol 8, base -> head): at
+    3840x2160 on Vulkan and cpu_simd and at 900x760 (default backend, one
+    run), html 2 -> 0 and
+    tab-bar 5 -> 0. The other six pages are identical. 900x760 html row
+    0.02 -> 0.00; the 4K rows were already 0.00.
+- **Twin not changed:** `src/lib/skia/feature/text/text_render_parity.spl`
+  carries the same 1.2 / 0.2125 pair. It is the Skia-parity lib, not the web
+  paint path.
+- Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/lcd_preblend_quantized_gamma_chrome159_spec.spl`
+  (Chrome raster values as expected, GPU value in the header comment; rows
+  for #172033 tables, white-on-black, and #0f172a wrapped text).
+- **Trap — "auto" backend falls back to qualcomm.** When CUDA context
+  creation fails (two GPU-using runs at once), `_resolved_backend_name(..., "auto")`
+  selects `qualcomm`, which has no LCD path. Text then paints gray and
+  Chrome-pinned LCD pixels go red on base and head alike. Seen on
+  `simple_web_renderer_spec` "uses explicit line-height for wrapped text
+  layout" (0x4B3E5A: 1 px on cpu_simd / vulkan / cuda, 0 on qualcomm, both
+  sides). Read the `[backend-resolve] selected` line before trusting an LCD
+  failure; pin a backend in new specs.
+
+## 2026-12-01 — flex / grid items and abspos spans are blockified for their own line (`work/web-catalog-gap-20261201`)
+
+- **Method (reuse it).** Diff every page against BOTH Chrome 159 frames
+  (GPU = ANGLE Vulkan via `scripts/check/chrome_web_bench.mjs gpu`, and
+  `--disable-gpu`). Count a pixel as Simple-only when it is off both and the
+  two Chrome frames agree; cluster those (16 / 32 px cells, 8-neighbour) and
+  rank by px and max. The headless `--screenshot` "GPU" capture is NOT a GPU
+  frame on this host: it is byte-identical to `--disable-gpu`. Use the CDP
+  bench for the GPU reference (checked on html and overview at both sizes).
+- **Ranked Simple-only clusters on base** (2b5a67b6bd2, interim seed
+  f43f68c218e, NVIDIA GB10, vulkan = cpu_simd byte for byte):
+  1. css-layout 4K, `column-gap` / `row-gap` examples: 945 px, max 209.
+     Text and underline 3 px high.
+  2. css-layout `.badge` (abspos span, `right:10px`): 518 px, max 125, both
+     sizes. Text 0.5 px right.
+  3. forms-media `<summary>Disclosure widget</summary>`: 254 px, max 64.
+     Single glyphs one LCD phase off; cause not found.
+  4. overview `<ol>` markers `1.` / `2.`: 117 px, max 56. Not analysed.
+  5. Underline vs descenders: overview 20 px max 255 (`working anchor` g,
+     and the underline end under `.`), css-layout and css-paint 7 px max
+     209 / 185 (`Sample` p). Chrome skips the underline around descenders
+     (`text-decoration-skip-ink: auto`, gap = ink + ~1 px each side) and
+     AA-ends it at the run's fractional end. Simple has no skip-ink. This is
+     the source of every page's 185-255 max delta outside the floor.
+  6. css-layout `section` shadow edges, 18 + 18 px, max 19.
+- **Cause 1, half-leading.** A flex / grid item is blockified (CSS Display 3
+  §2.7), but the style keeps `display: inline`, so
+  `align_inline_line_baselines` treated the `<span>` item's line as an inline
+  box on a parent line and gave its text no half-leading. A bare run directly
+  in a flex / grid container (anonymous item) is laid out by the `#text`
+  branch and never meets a line, so it lacked it too. Chrome 159: text rect
+  top = item top + 3 (16px/1.5), +7 at `line-height:2`.
+  Fix: `inline_line_owner_is_flex_or_grid_item` joins abspos / float / fixed
+  in the `text_half_leading` condition, and the `#text` branch adds the
+  floored half-leading when its parent is a flex / grid container.
+- **Cause 2, line-start pen.** `layout_with_style_flow` takes a box's line
+  start error from the parent line (`enter_err_milli`) when its style says
+  `inline`. An abspos / fixed / floated span and a flex / grid item span are
+  blockified, so they now take their own `box_line_start_err_at(i)`. The
+  badge's `box_x_snap` already recorded -500 (113.5 snapped to 114); it was
+  dropped.
+- **Cause 3, row flex item pen.** At k = 1 a row flex item snapped
+  `round(exact_left)` and recorded the remainder only for an input button.
+  Every item now records it, so `Second` after a 31.109 px `First` and a
+  12 px gap starts its line at 43.109, not 43. Span AND div items were off.
+- **Result** (px over tol 8 / max, base -> head, vulkan = cpu_simd, both
+  one base and one head round per leg; the first fix alone was run twice):
+
+  | Frame | vs Chrome GPU | vs `--disable-gpu` | Simple-only |
+  |---|---|---|---|
+  | css-layout 900x760 | 634/125 -> 115/24 | 622/126 -> 104/35 | 554 -> 36 |
+  | css-layout 3840x2160 | 1707/209 -> 244/209 | 1577/209 -> 117/209 | 1508 -> 48 |
+
+  The other seven pages are byte-identical base vs head at both sizes on
+  both backends. Ratchet: 900x760 css-layout 0.09 -> 0.01; 4K vulkan /
+  cpu_simd css-layout 0.01 -> 0.00.
+- Specs: `test/01_unit/browser_engine/flex_item_text_half_leading_chrome159_spec.spl`
+  (11 ACs: row / column / centred / grid / `line-height:2` / bare text /
+  padded span, plus span and div item pens; base 1/11, head 11/11) and
+  `abspos_inline_badge_pen_chrome159_spec.spl` (base 2/3, head 3/3; the
+  `<div>` control was already green, which is what pinned the cause).
+- **Not fixed / open:** bare text with `align-items:center` (the alignment
+  pass skips `#text`; not measured); skip-ink (item 5); the summary glyph
+  phase (3) and the `<ol>` markers (4).
+- **Gates vs a fresh base worktree (2b5a67b6bd2, same seed):** 97 flex /
+  grid / abspos / pen / button / tab / half-leading / line-box / renderer
+  specs run one per process on both sides. Two go red -> green
+  (`abspos_fractional_inset_chrome159_spec` AC-1 and
+  `abspos_transform_translate_chrome159_spec` AC-2, both "k=1 abspos text
+  keeps the exact pen"); the 12 that fail on base fail the same names on head.
+- **Perf trap (fixed in the lane):** the first version read the parent's
+  `Style` for every box (`styles[parent].display`) and cost css-layout 4K
+  +0.7 % warm frame on Vulkan (layout phase +75 ms of 2.3 s), measured over
+  4 alternating rounds. The check is now `node_is_flex_or_grid_item`, called
+  only after the cheap `display == "inline"` / `vertical_align` tests. After
+  that, 4 alternating rounds (warm frames, ms): base 10743 10751 10759 /
+  10753 12917 10918 / 10676 10720 10659 / 10699 10661 10692, head 10726
+  10711 10707 / 10676 10631 10663 / 10743 10748 10822 / 10721 10738 10733.
+  Max RSS equal (3.24-3.26 GB). html 4K unchanged (2.51-2.55 s both).
+- **More gates (rebased on e1d41e41771):** dpr4 (900x760 CSS px, k=4,
+  cpu_simd) frames of all 8 pages are byte-identical base vs head. The 11
+  `*float*` specs give equal results on both sides, so floats switching to
+  their own line-start error changed nothing measured. The rebased head
+  css-layout 1x frame equals the measured one. Seed sha256
+  `f5e6d28ee6bb6585074b...` (interim f43f68c218e). Frame time was measured on
+  Vulkan only. The change is layout-only, so cpu_simd shares the layout cost.
+  The new pixel ACs render through
+  `simple_web_render_html_to_pixels_with_resolved_engine2d_backend(..., "cpu_simd")`
+  (the qualcomm `auto` fallback has no LCD path).
+- **Not measured:** bare text in column and wrapping flex containers against
+  Chrome (only the row and grid cases are pinned).
+
+## 2026-12-01 — underline skip-ink and kana sound marks (`work/web-skipink-kana-20261201`)
+
+- **Skip-ink (`text-decoration-skip-ink: auto`, the initial value).** Blink
+  asks Skia for each glyph's x intercept with the underline band
+  (`SkTextBlob::getIntercepts` -> `SkGlyph` path intercepts: the band's top
+  and bottom lines cut every line / quad segment, and every on- or
+  off-curve point inside the band widens the interval). It widens each
+  interval by the dilation min(thickness, 13) device px on both sides and
+  clips it out with a NON-antialiased rect, so a gap edge is round(x) of a
+  device column. Here: `sfnt_glyph_band_intercepts_milli` (sfnt_glyf.spl,
+  unhinted outline, kerned `hmtx` pens) -> `browser_face_skip_ink_intercepts_milli`
+  (font_renderer.spl, primary face) -> `_html_draw_ir_skip_ink_cuts` /
+  `_html_draw_ir_skip_ink_spans` (paint_layout.spl), which split the one
+  underline rect into one rect per unclipped span (`device-rect` dx per span
+  at k > 1).
+- **Band, fitted (not derived):** device [gap + 0.5, gap + 0.5 + t] below the
+  baseline, t the UNFLOORED thickness (font-size / 10 for `auto`). Shifts
+  0.25..0.8 device px, NOT scaled by k, fit all seven measured rows (Liberation
+  Sans 16/24/40 px at k = 1 and 4, 20 px letter-spaced at k = 4); 0 fails 40 px
+  at k = 1 and k/4 fails the letter-spaced row, each by one column. Letter- and
+  word-spacing move each later glyph's intercept as paint's spaced pens do.
+- **Trap — `text-decoration-color` is not inherited.** It travels with the
+  decoration from the element that declares `text-decoration`. A probe that
+  puts the color on the parent and `text-decoration:underline` on the child
+  paints a BLACK underline in Chrome; use `text-decoration: underline #0f0`.
+- **Trap — skip-ink is read from the TEXT's style.** `skip-ink: none` on the
+  decorating box and `auto` on a child: Chrome cuts the child's underline.
+  `text_decoration_skip_ink_none` is an inherited Style field
+  (`apply_authored_style_metadata`), not part of the `text-decoration`
+  shorthand.
+- **Residual (measured, not fixed):** the `y` and `j` LEFT edges (their tails) cut ~1
+  device px wider than Chrome at 20 px (Liberation with letter-spacing,
+  DejaVu Sans without); no band shift or height fits it together with the
+  seven rows above, so the remaining difference is elsewhere (candidate: Skia
+  builds the intercept path at its canonical 64 px size with slight hinting,
+  which can move the tail's y). Shaped runs (`used_face_units` set) get no
+  cuts. A `#text` node the primary face does not fully cover gets no cuts on
+  ANY of its lines: `browser_face_covers_text` (font_renderer.spl, over
+  `sfnt_blob_covers_codepoints`) is asked of `node.text_data` before the line
+  loop, and `sfnt_glyph_band_intercepts_milli` also answers [] for an
+  uncovered run. A RUN is uncovered when ANY codepoint maps to glyph 0 or is a
+  bidi control (U+061C, 200E/200F, 202A..202E, 2066..2069); a NODE may also
+  hold glyph-less tab / LF / FF / CR, which are trimmed before any run.
+- **Trap — no "ignorable" codepoint is safe for the pen walk.** b8153b71a65
+  exempted controls, ZW / bidi format chars, BOM and variation selectors;
+  Fable's pixel probe (16 px, `pre`) found U+FE0F / FE00 cuts ~12 px right,
+  `pre` tab / U+2060 / U+2028 / U+2062 ~4 px right, U+200E / 202A ~4 px left,
+  and U+FEFF sends the run to another face. Spec AC-8 pins seven of them.
+- **Trap — a source newline INSIDE a normal-flow text node is not collapsed.**
+  `gypsy\npage` (or `\t`, `\r\n`) keeps the raw codepoint in the run's
+  `text_value` and paints a box at 53-57 where Chrome paints a space (ink
+  probe, 16 px Liberation Sans) — pre-existing, not skip-ink; such runs now
+  get no cuts. Leading / trailing source whitespace is trimmed and keeps its
+  cuts (AC-8b).
+- **Coverage is decided per NODE (over-suppression, safe).** In a wrapped
+  `gypsy page gypsy 日本語 gypsy jumping` only line 3 reports the fallback
+  `font-identity`; lines 1, 2, 4, 5 are painted in Liberation Sans yet lose
+  their cuts because the node check fails (spec AC-5b pins one rule per line).
+  A per-line check would cut them (14 rects for 5 lines) and is likely right;
+  not switched without a pixel proof.
+- **Trap — this engine falls back per RUN, Chrome per cluster.** One `日`,
+  `✓`, `★`, `⌘`, emoji, Hangul or Thai codepoint (or a kana mark U+3099 in a
+  Latin family, sent to the CJK face by `_resolved_font_cjk_fallback_family`)
+  repaints the WHOLE run in another face with other advances, so cuts walked
+  in the primary face's `hmtx` landed under the wrong glyphs (Fable probe on
+  54e2d9e269d: `日本語 gypsy page` cut under 語 and struck y/p/g; drift also
+  before an emoji). Those runs now keep one unbroken rule (pre-PR behaviour);
+  Chrome would cut their Latin descenders. Computing cuts in the painting face
+  needs that face per segment (emoji have no `glyf` outlines at all) — open.
+  Spec AC-5 / AC-6 also assert the CJK/kana run's Draw IR `font-identity`
+  differs from the Latin control's, so they cannot pass vacuously on a host
+  without the fallback face. Simple paints
+  the underline AFTER the text; Chrome paints it before, so with
+  `skip-ink: none` black descenders show through Chrome's rule and not ours.
+  `text-underline-offset: 2px` puts Chrome's rule at baseline + 2 (the offset
+  REPLACES the auto gap); ours is gap + offset, 2 rows low (pre-existing).
+- **Kana sound marks U+3099 / U+309A.** HarfBuzz composes a kana base with
+  its mark to the precomposed kana (`か` + U+3099 inks and advances exactly as
+  `が`). `text_compose_kana_voicing` (utf8.spl, table in
+  `kana_voicing_compose`) runs when the HTML tree builder creates or merges a
+  `#text` node, so measure, wrap and paint all see `が`. A mark with no
+  composition (`ん` + U+3099, `x` + U+3099) is now cluster-extend (zero
+  advance) but is NOT centred: CJK faces draw it left of its own origin, over
+  the upper right of the previous char, and Chrome keeps that
+  (`font_batch_center_marks` and the gray `ttf_*` lane both skip it). The
+  CJK-fallback check still counts the two marks as CJK, unlike U+FE0F.
+- **Limits:** generated content (`content:`), input values and button labels
+  are not composed. `font-family: 'Noto Sans CJK JP'` resolves here to Noto
+  Sans SC variable at `wght=100` (Draw IR `font-identity ...;axes=wght=100`),
+  a thin face; Chrome uses NotoSansCJK-Regular.ttc index 0. Kana glyphs
+  therefore differ from Chrome in face and weight (pre-existing font
+  resolution, not this lane), so the kana spec compares composed and
+  precomposed bands on the same engine. Its AC-4 (`キ` + U+3099 keeps the
+  mark's design placement) is red with the centring re-enabled.
+- **Probe without Python:** a scratch Node PNG/PPM reader prints the green
+  column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
+  intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
+  scanning the band shift against every measured row at once.
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-8b (AC-4: letter-spaced k = 4; AC-5/5b/6: fallback-face runs; AC-7: `initial`; AC-8/8b: glyph-less format chars, trimmed source whitespace),
+  `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-4 (red on base
+  151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
+  AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
+- **Catalog vs Chrome `--disable-gpu`** (scratch Node differ, px over tol 8,
+  seed f43f68c218e, base 151b7911bc9 -> lane, render order alternated):
+
+  | Frame | overview | css-layout | css-paint | other 5 pages |
+  |---|---|---|---|---|
+  | 900x760 cpu_simd | 137 -> 128 | 104 = | 0 = | equal |
+  | 900x760 k=4 cpu_simd | 1582 -> 1417 | 2204 = | 1153 = | equal |
+  | 3840x2160 cpu_simd | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+  | 3840x2160 vulkan | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+
+  No ratchet row moves at its two-decimal resolution. Overview's remaining
+  max-255 cluster is the `working anchor` rule's right END (Chrome ends on an
+  antialiased column, ours one full column later), not skip-ink.
+- **Perf:** the intercepts reuse the glyph parse memo (`_sfnt_font_memo`, a
+  byte-equal blob hit) and a kern index kept with the blob; a first version
+  that called `sfnt_glyf_measure_codepoint_advances_kerned` re-parsed the
+  table directory twice and the kern table once per underlined run. Measured
+  html / overview at k = 4 cpu_simd, 3 alternated rounds, median wall: base
+  20.9 / 11.8 s, lane 20.5 / 10.5 s; max RSS 3.1 GB both.
+- **Perf, link-heavy page** (300 underlined `<a>` runs, 800x3000 k = 1
+  cpu_simd, one render per process, order alternated, seed f43f68c218e
+  56124544 B, box load 50-60, so wall times are noisy): first-frame auto vs
+  none was 1.3-1.7x before the memo and is unchanged by it (final: auto
+  2.36 / 4.09 / 2.30 s, none 1.37 / 1.46 / 1.09 s) — the review's 2-3x
+  reproduced here only as 1.3-2.8x. The real evidence is the call probe:
+  intercepts are memoized per (family, style, size, band, content), so 300
+  repeat calls go 301 -> 1-5 ms and a repainted frame pays nothing; face
+  blobs + kern index are kept per candidate path, 8 slots, oldest ONE
+  evicted. **Trap (Fable, b8153b71a65):** resolving the face before the memo
+  lookup and clearing the whole blob cache when full re-read font files on
+  every frame past 8 faces. The memo is now looked up first. 12-face page
+  (Liberation Sans / Serif / Mono x 4 styles, 72 underlined lines, Draw IR,
+  warm frames 1-3, two alternated runs, load ~55): before auto 355/152/173
+  and 78/87/80 ms, after auto 86/94/92 and 64/69/67 ms; `none` 44-173 ms
+  either side. The FIRST
+  frame of a page with distinct link texts still pays ~1-3 ms per run (300
+  distinct calls 271-1052 ms under load). A per-(face, glyph, size, band)
+  memo inside the pen walk was NOT built — open.
+- `text-decoration-skip-ink: initial` is `auto` (spec AC-7: a `none` parent
+  with an `initial` child cuts).
+
+## 2026-12-01 — 1x `<summary>` text pen and `<ol>` marker pen keep Chrome's fraction (`work/web-summary-ol-20261201`)
+
+- **Symptom (3840x2160, DPR 1, vs `--disable-gpu` Chrome).** forms-media: 254 px
+  in the `Disclosure widget` row; overview: 117 px on the `1.` / `2.` markers.
+  Neither is an offset of the whole run. Only `o`, `w` and `g` of the label
+  moved (+0.24 px), and only the digit of `1.` moved (-0.24 px) while the `.`
+  matched to 0.01 px. A whole-glyph move of ~0.25 px with its neighbours
+  untouched is a quarter-phase (LCD subpixel) flip: the run's fractional pen
+  is a little off, and only glyphs whose exact pen sits near a phase boundary
+  change cell.
+- **Method.** Per-glyph LCD ink centroid (R/G/B at x + 1/6, 1/2, 5/6, weight
+  255 - channel) per Chrome ink run in a row band. A flip shows as 200-250
+  milli; glyphs placed alike agree within 35 milli. The pixel count alone
+  ("254 px off") does not say which.
+- **`<summary>` (layout_engine, k = 1).** Chrome starts the text at
+  trunc64(0.66em) + trunc64(0.4em) = 16.9375 px (20: 21.1875, 24: 25.421875,
+  13: 13.765625). k = 1 kept the whole-px round (17 / 21 / 25 / 14) and
+  carried no rest, so the label pen was +0.0625 / -0.19 / -0.42 / +0.23 px
+  off. Now `summary_err` = `summary_marker_inline_milli_k1` (rounded UP, so a
+  LayoutUnit tie does not land under itself) - 17000 rides the first line's
+  pen; the box stays at 17 (`details_summary_rendering_spec` pins it).
+- **`<ol>` (paint_layout `_html_draw_ir_list_marker_commands`).** Chrome
+  sizes the outside marker by the LayoutUnit-CEILED width of `"N. "` and ends
+  it on the content edge: 16 px 17.7890625 -> 17.796875, so the pen is
+  content - 17.797. Simple started at content - 18 (the command's whole-px
+  width). The marker command now carries `pen-origin-milli` = whole width -
+  ceiled exact width (grid 1/(64k) px). Limit: the content edge is taken as a
+  whole px; an `<ol>` whose li content edge is fractional (a flex item after
+  fractional content) still misses that fraction.
+- **Trap:** an absolutely positioned `<details>` with no width wraps
+  `Disclosure widget` onto two lines in Simple (Chrome: one line). The spec
+  sets `width:380px`; TODO 546.
+- **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
+  (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
+  text guards). Base 0/2 (AC-1: 11 of 16 windows off, AC-2: 6 of 12), head 2/2.
+- **Result** (base 151b7911bc9, interim seed f43f68c218e, interpreter, tol 8
+  vs `--disable-gpu` Chrome): 3840x2160 cpu_simd and vulkan alike, overview
+  137 -> 20 px, forms-media 264 -> 10 px; 900x760 1x the same counts (rows
+  lowered to 0.00); dpr4 overview 1582 -> 1122, dpr4 forms-media unchanged
+  (6535). The other six pages are byte-identical to base in all four lanes.
+  4K warm fast3 (6 frames x 3 rounds, order alternated, host load ~40):
+  overview 1136 -> 1154 ms, forms-media 3943 -> 4012 ms, within noise.
+- **Trap: a 4K catalog page here renders in 6-15 s under the interpreter**;
+  the slow part of the official gate is the pure-Simple differ, not the
+  render. A Node differ over `--screenshot` PNGs (zlib inflate + unfilter)
+  is enough for side-by-side work.
+
+## 2026-12-02 — k > 1 `<summary>` triangle ends on the DEVICE strut baseline (`work/render-parity-20261202`)
+
+- **Ranked dpr4 gaps on base 32ff8f3d066** (catalog gate `--device-scale 4`,
+  Chrome 159.0.8154.6 `--disable-gpu`, interim seed f43f68c218e, cpu_simd; a
+  scratch Node differ, tol 8, 32 px cells, 8-neighbour clusters, first 3040
+  rows). Page totals: overview 957, html 1313, css-layout 2204, css-paint
+  1153, forms-media 6535, animation 2779, evidence 377, tab-bar 2066.
+  Ranked by cause (px, pages):
+  1. `section` rounded-border corner AA (12px radius, `#c7d2fe`): ~2100 px,
+     7 pages, max 46. Arc coverage ramp differs; position is right.
+  2. animation media-control time `0:00 / 0:00` text phase: 1674 px, 1 page, max 214.
+  3. forms-media `<summary>` row (triangle + label + button): 1483 px, max 232.
+     The triangle alone: 228 px, max 232 — the only max > 100 outside text.
+  4. css-layout cluster at (3072,896): 1288 px, max 79 (text AA).
+  5. forms-media `input value="Simple"` text phase: 1273 px, max 147.
+  6. `ul` disc bullets: ~980 px, 5 pages, max 94. Same size as Chrome
+     (19 device px); Chrome's oval is ~0.05 px smaller on the axes and much
+     lighter on the diagonals (Skia conic AA), not a position error.
+  7. tab-bar labels: 822 px, max 63 (text phase).
+  Fixed here: #3's triangle (cheapest exact cause with the largest max).
+  Open: 1, 2, 4, 5, 7. (#6 fixed 2026-12-03, see the disc AA section below; 1 and 2 and 4 and 5 fixed in round 2.)
+- **Cause.** `_html_draw_ir_summary_marker_command` put the triangle's bottom
+  on `line_top + inline_line_strut_baseline_offset(st)` in CSS px and let
+  `draw_ir_composition_at_device_scale` multiply by k. Chrome (zoom-for-dsf)
+  ends it on the DEVICE strut baseline: 16px/1.5 at k=4 is 12 + 58 = 70
+  device px, not 4 x 17 = 68, so the triangle sat 2 device rows high
+  (20px/normal 1 high, 13px/23px 1 low, 24px/1.5 equal).
+- **Fix.** At k > 1 the producer computes `line_top * k +
+  inline_line_strut_baseline_offset_device(st, k)` (now `pub`), sizes the
+  square from the device font (`fs * k * 66 * 64 / 100`, 1/64 device px)
+  and emits the points in 1/64 DEVICE px with `path-units` = 64k: the
+  scaler's k x on the points and the larger unit cancel, so no new device
+  prop is needed. k = 1 is untouched (probe frames `cmp`-identical).
+- **Size variant checked.** k x the CSS square (`k * summary_marker_symbol_64`)
+  vs the device square: summed probe mismatch 190 vs 185 px, same rows.
+  Chrome's ink areas sit between them (24px: Chrome 1721.6, k x CSS 1723.1,
+  device 1725.9 device px^2). Kept the device square to match
+  `summary_marker_inline_milli`'s advance model. Residual per triangle is AA
+  only: 0-59 px, max <= 33, centroid within 0.04 device px of Chrome.
+- **Result** (forms-media, dpr4): triangle box 228 px / max 232 -> 32 / 31;
+  `<summary>` cluster 1483 / 232 -> 1287 / 57; page 6535 -> 6339 px, page
+  max 232 -> 147. The other seven pages give identical cluster lists base vs
+  head. No ratchet row moves at two decimals (forms-media stays 0.05 on its
+  0.04 row, inside the band).
+- **Vulkan:** the probe page at k=4 on `--backend vulkan`
+  (`VK_ICD_FILENAMES=.../nvidia_icd.json`, STRICT) is byte-identical to
+  cpu_simd. **Skia GPU:** not compared — `chrome_web_bench.mjs gpu` drives
+  dpr 1 only, and the k = 1 path is unchanged by this fix.
+- Spec: `test/01_unit/browser_engine/summary_marker_device_baseline_chrome159_spec.spl`
+  (AC-1 closed 16/20/24/13 px, AC-2 open, AC-3 k = 1 guard): base 1/3, head
+  3/3. `summary_disclosure_marker`, `summary_marker_advance_dpr4`,
+  `marker_pen_phase`, `list_disc_marker_device_scale` and the paint_layout
+  coverage closure stay green; `details_summary_rendering_spec` fails 2/2
+  with identical messages on base and head (pre-existing).
+- **Trap:** the 20px/normal top row stays one row off (116 vs 117): its
+  coverage is just over the < 128 threshold. Pin bottom rows for that case.
+
+### 2026-12-02 Round 2: rounded border analytic AA + shrunk thick-border bg, audio time inherited line-height, and k > 1 form-control pen residual
+- **Gap #1 (rounded border analytic AA + background bleed shrink, `draw_ir_box_effects.spl`, `draw_ir_adv.spl`):**
+  - `_e2d_box_ring_strip` now evaluates Skia conic->quad polyline monotone analytic area coverage (`_e2d_build_corner_arc_pts` + `_e2d_mono_arc_cov_tl` with 2-px band fast-reject) on both outer circle and inner ellipse corners instead of boolean center-point membership.
+  - `draw_ir_adv.spl` (`_engine2d_draw_ir_opaque_thick_border_insets`) extends Blink `kBackgroundBleedShrinkBackground` to rounded opaque borders >= 2 px (`ins_s = width_s / 2`) while keeping `_engine2d_draw_ir_opaque_hairline_border` and 1x paths untouched.
+- **Gap #2 (`<audio controls>` inherited line-height, `layout_foundation.spl`, `paint_draw_ir.spl`):**
+  - `_html_draw_ir_replaced_media_commands` no longer resets `label_st.line_height_px = 0`; instead it clears `used_face_units` and shares `centred_line_css_top(label_st, box_h)` with `centred_line_device_dy(label_st, box_h)`, preserving 1x rows (0:00 / 0:00 diff=0 at 1x) while moving 4x `animation` `0:00 / 0:00` up 1 device row to match Chrome (`dy = 87..126`).
+- **Gap #4 (`<input>`/`<select>`/`<textarea>` sub-device-px pen residual at k > 1, `layout_engine.spl`):**
+  - At `ctrl_k > 1`, `layout_engine.spl` now forwards `round((run_pen_origin * k - box_dx * 1000) / k)` via `text_pen_origin_record` for column-sized `<input>`, `<select>`, and `<textarea>` so `draw_ir_device_scale` places text on Chrome's exact quarter-device-px origin (leaving submit/button/reset to `_html_draw_ir_input_label_pen_milli`).
+- **Vulkan visibility:** `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl` now explicitly exports its `vulkan_sffi_*` symbols so `bin/local/simple` resolves `vulkan_sffi_is_available` through the `nogc_async_mut` / `gc_async_mut` facades.
+- **Result (dpr4, 3600x3040, tol 8 vs Chrome 159, before -> after):**
+  `overview` 957 -> 711 (0.00%), `html` 1313 -> 1029 (0.00%), `css-layout` 2204 -> 1930 (0.01%), `css-paint` 1153 -> 865 (0.00%), `forms-media` 6339 -> 4322 (0.03%, max 147 -> 94), `animation` 2779 -> 919 (0.00%, max 214 -> 94), `evidence` 377 -> 131 (0.00%), `tab-bar` 2066 -> 1259 (0.01%). Total mismatches: **17,188 -> 11,166 (-35.0%)**.
+  1x (`900x760`): PASS (all 8 within baseline `worst=0.01`). Vulkan 4x: all 8 pages byte-identical to `cpu_simd` (`backend_reported=vulkan`, strict mode).
+- **Specs:** `rounded_border_analytic_aa_4x_chrome159_spec`, `media_controls_inherited_line_height_4x_chrome159_spec`, `input_value_subpixel_pen_k4_chrome159_spec`, `border_per_corner_radius_chrome159_spec` (CPU + Vulkan), `border_double_radius_chrome159_spec` (CPU + Vulkan), `border_rounded_mixed_sides_chrome159_spec` (CPU + Vulkan), `media_controls_paint_chrome159_spec`, `rounded_hairline_border_corner_chrome159_spec`, `border_ring_taller_than_cap_spec`, `button_input_device_width_chrome159_spec`, `form_control_text_pen_chrome159_spec`, `inline_run_start_quarter_phase_k4_chrome159_spec` all PASS. `draw_ir_border_ring_tall_box_spec` `RING_HASH` updated `3908529834 -> 334078876`.
+
+## 2026-12-03 — `ul` disc bullet edge AA at k > 1: Skia's analytic oval (`work/render-bullet-aa-20261203`)
+
+- **Gap (was #6 above):** the 19 device px disc (16px face, k = 4) had Chrome's size and place but a different edge ramp: ~980 px over 5 pages, max 94. Oracle: Chrome 159 (Playwright chromium-1255) `--disable-gpu`, 400x300 page, dumped as a 19x19 green table (in the spec).
+- **Cause.** The k > 1 disc was one overlay rect with `border-radius` = side, filled by `_gt_corner_cov256` (a 1 px linear-distance ramp), not area coverage. Base vs Chrome on the 19 px disc: 70 px over tol 8, sum |d| 3371, max 91.
+- **What Skia does (fitted, not guessed).** An exact-area circle is NOT it either (59 px over tol). The model that fits: conic quarter -> `computeQuadPOW2` (tol 0.25; 2 quads for r = 9.5) -> each quad flattened by `SkAnalyticQuadraticEdge` into `1 << shift` segments, where `shift = diff_to_shift(second difference / 4 in 1/256 px)`, min 1, max 6. A 19 px circle's leaf is **2 segments**, so the disc is a coarse polygon (that is why axes are lighter than a circle and diagonals fatter). Exact polyline area with 2 segments/leaf: 22 px over tol, sum 579, max 56.
+- **Trap: the ring heuristic over-segments small arcs.** `_e2d_append_arc_conic` picks 4/8/16 segments per leaf from `|mid - p1|` thresholds 0.25/1/4 px; Skia's rule gives 2 at e = 1.4 px (the heuristic says 8). I did NOT change the ring path (its 12 px / r = 48 cases are pinned); `skia_n = true` selects the Skia rule (`_e2d_skia_leaf_segments`) for the disc only. Checking the ring against this rule is an open follow-up.
+- **Fix.** `e2d_disc_alpha_grid(side)` (`draw_ir_box_effects.spl`) builds the polyline at radius side/2 and reuses `_e2d_mono_arc_cov_tl` (the round-2 coverage function) on a 2x2 sub-cell grid of the doubled polyline, mirrored into one quadrant (an odd side's centre pixel straddles the quadrant edge, which the corner function cannot represent directly). `chrome_disc_spans_device` (`form_control_chrome.spl`) turns the alpha grid into spans through the same `_fcc_append_grid` as the 1x disc; `_html_draw_ir_list_marker_commands` lowers them with `_html_draw_ir_chrome_span_commands` at k > 1. k = 1 keeps the measured 4..7 px tables, untouched.
+  - **Superseded 2026-12-04** (`work/css-layout-html-4x-20261204`): `e2d_disc_alpha_grid` is deleted. Blink paints the disc with drawOval, which Skia raster fills through SkScan::AntiFillPath's AAA walk, so `chrome_disc_spans_device` now takes `engine2d_oval_fill_aaa_grid` coverage (alpha = cell - 1): the 19 px disc goes from 22 px off (max 56) to 1 (max 10); `list_disc_marker_aa_4x_chrome159_spec` AC-2.
+- **Result (dpr4, 3600x3040 first 3040 rows, tol 8 vs Chrome 159, scratch Node differ, interim seed f43f68c218e, cpu_simd):**
+
+  | page | before | after |
+  |---|---|---|
+  | overview | 711 | 729 (see trap) |
+  | html | 1029 | 981 |
+  | css-layout | 1930 | 1786 |
+  | css-paint | 865 | 673 |
+  | forms-media | 4322 | 4178 |
+  | animation | 919 | 775 |
+  | evidence | 131 | 131 |
+  | tab-bar | 1259 | 1259 |
+
+  page max delta 94 -> 64..79 on the five pages (the remaining max is text, not the disc). 1x unchanged (the k = 1 path is not touched). Vulkan 4x strict (`nvidia_icd.json`): all 8 pages byte-identical to cpu_simd.
+- **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixed 2026-12-03 (see the last section).
+- **Residual per disc:** ~22 px over tol, max 56. Chrome's AAA is not mirror symmetric (bottom row up to 33 lighter, one vertex pixel +56); a symmetric analytic model cannot match it.
+- **Spec:** `list_disc_marker_aa_4x_chrome159_spec` (misses < 30, sum < 700, max < 60): base 70 / 3371 / 91 (red), now 22 / 579 / 56 (green).
+
+## 2026-12-03 — a flex-wrap item after an auto-width list keeps Chrome's ZOOMED LayoutUnit fraction (`work/render-flex-fracx-20261203`)
+
+- **Gap (the open fractional-x item of 2026-11-24 / 2026-12-03):** the overview `ul` after an `ol` had its discs at device x 877, Chrome 876 (k = 4, Playwright chromium-1255, `--disable-gpu`, 400x500 window).
+- **Root cause: a grid, not the x model.** The flex item's x already carried a fraction (`_item_run_width_frac` -> `flex_item_text_frac_delta_milli_px` -> `box_x_snap`). But the width was ceiled on Chrome's 1/64 CSS px grid (`layout_unit_ceil_milli`: 93.375 + 40 = 133.375, so 1.5 device px at k = 4, which `box_device_top_px` rounds UP to 2). Chrome lays out at the zoomed unit, 1/(64 k) CSS px, so the `ol` is a hair under 133.375 and the `ul` snaps 1 device px. The disc then sat at `content - 45` + 2 instead of + 1.
+- **Fix.** `_item_run_width_frac` (layout_foundation) ceils `resolved_font_width_q20` with `layout_unit_ceil_q20_milli` (the k-aware 1/(64 k) grid every inline item already uses) and falls back to the milli ceil. At k = 1 the two grids are equal.
+- **Not an origin bug.** The old pin `flex_wrap_list_fractional_x_chrome159_spec` (container at x 0) was ALSO red on base (disc 697 vs Chrome 696); the 45 px section/main origin only moved both by the same device offset. Both are green now.
+- **Spec:** `flex_wrap_list_fractional_x_offset_origin_chrome159_spec` (container at whole x 45; Chrome discs 876-894 at k = 4, 214-218 and text 232-338 at k = 1). Red on base (877-895), green now.
+- **Result (tol 8, px over tolerance vs Chrome 159, interim seed f43f68c218e, cpu_simd):** 4x overview 729 -> 721, css-layout 1786 -> 1623, the other six identical; 1x all eight identical (overview 11, css-layout 104, forms-media 10, animation 16, rest 0). Vulkan 4x (`nvidia_icd.json`, strict) byte-identical to cpu_simd on all 8 pages.
+- **Same loss elsewhere:** css-layout lost 163 px (its flex rows use the same item width path); no other catalog page moved. The remaining overview cluster at the `ul` text is glyph sub-pixel phase (same ink bbox as Chrome), left to the text lane.
+
+| gap | status |
+|---|---|
+| flex item after `ol`: disc at 877 vs 876 (k = 4) | FIXED (zoomed LayoutUnit ceil) |
+| `ul` text glyph sub-pixel phase in that row | open (text lane) |
+
+## 2026-12-03 — Round 3: Skia GPU three-way at 4x (`work/render-parity-r3-20261203`)
+
+- **Capture.** `chrome_web_bench.mjs` takes `DEVICE_SCALE=K` (round 1 noted it drove dpr 1 only): `--force-device-scale-factor`, the CDP device-metrics override and the screenshot clip all use K, and it throws unless the PNG is exactly `(W*K)x(H*K)`. K=4 gives 3600x3040. It also prints `skia_features=` from `SystemInfo.featureStatus`.
+- **Which Skia.** `gpu_compositing=enabled rasterization=enabled_force`, `gl_impl=(gl=egl-angle,angle=vulkan)` on NVIDIA GB10, `skia_graphite:disabled_off` => **Skia Ganesh** (not Graphite) on Chromium 159.0.8154.6.
+- **Gate.** `sh scripts/check/check-chrome-gpu-three-way.shs [--reuse] [--out DIR]` (needs `SIMPLE_BIN`, `CHROME_BIN`, `CHROME_NO_SANDBOX=1`, `DISPLAY` of a rootless Xvfb, e.g. `:99`). It reuses the catalog gate for Chrome CPU + Simple cpu_simd + Simple vulkan, captures Chrome GPU, diffs six pairs and ratchets `simple_cpu_vs_gpu` against `chrome_gpu_three_way_baseline.linux-aarch64.dpr4.txt` (row + max(50 px, 5 %)). It FAILs if vulkan differs from cpu_simd at all. `--reuse` skips the Simple/Chrome-CPU renders.
+- **Traps.** (1) Exporting `VK_ICD_FILENAMES` for Simple's Vulkan lane makes Chrome fall back to software (`gpu_compositing=disabled_software`): the script drops it for Chrome. (2) The Chrome GPU process comes up in software mode on about half the first starts, and a CDP session can hang for 20+ minutes: the script retries (4x), wraps node in `timeout`, and refuses any frame whose log lacks `gpu_compositing=enabled`. (3) Never `pgrep -f <script>` in a wait loop: it matches its own shell.
+- **Table (px > 8 levels, 4x, 900x760 CSS px, interim seed f43f68c218e, base d368380e638).** Identical on two runs.
+
+  | page | Chrome GPU vs CPU | Simple cpu vs GPU | Simple vulkan vs GPU | Simple cpu vs CPU | Simple vulkan vs CPU | vulkan vs cpu |
+  |---|---|---|---|---|---|---|
+  | overview | 198 | 629 | 629 | 711 | 711 | 0 |
+  | html | 124 | 989 | 989 | 1029 | 1029 | 0 |
+  | css-layout | 753 | 1920 | 1920 | 1930 | 1930 | 0 |
+  | css-paint | 289 | 775 | 775 | 865 | 865 | 0 |
+  | forms-media | 940 | 3860 | 3860 | 4322 | 4322 | 0 |
+  | animation | 610 | 620 | 620 | 919 | 919 | 0 |
+  | evidence | 88 | 56 | 56 | 131 | 131 | 0 |
+  | tab-bar | 280 | 1000 | 1000 | 1259 | 1259 | 0 |
+
+  Chrome's own GPU and software frames differ by up to 940 px, so a Simple frame cannot match both; Simple is closer to the GPU frame on every page (evidence 56 vs 131, animation 620 vs 919). The CPU columns equal the round 2 totals (no drift).
+- **RenderDoc: works here.** `renderdoccmd` from `~/toolchains/renderdoc/build` (v1.36, built without root, `etc/vulkan/implicit_layer.d/renderdoc_capture.json` present). Steps: `VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`. First try on `evidence.html` (900x760, 1x): `renderdoc_start=1 capturing_after_start=1 renderdoc_end=1 num_captures=1`, `web_capture.rdc` 208,485 bytes, magic `RDOC`, `renderdoccmd convert -c xml` names driver Vulkan and `NVIDIA GB10`. Limits: that capture program has no device-scale input, so the frame is 1x; the hardcoded seed path in `check-renderdoc-vulkan-capture.shs` (`src/compiler_rust/target/release/simple`) does not exist in a worktree. Chrome-side capture was not attempted.
+
+### 2026-12-03 Round 3: gap table re-measured at 4x vs Chrome CPU, and why no renderer fix landed
+
+- **Round 1's candidates are closed.** Media time `0:00 / 0:00` and the forms-media input value were fixed in round 2 (animation 919 px, no cluster at the media text; forms-media has no input cluster in the top 8). `ul` bullet edge shading is owned by another lane; not touched here.
+- **Re-measured clusters** (8-neighbour, 32 px cells, tol 8; `/tmp` scratch Node differ, not committed). Totals: overview 711, html 1029, css-layout 1930, css-paint 865, forms-media 4322, animation 919, evidence 131, tab-bar 1259 (same as round 2: no drift).
+  1. forms-media (183..657, 1376..1605): 1065 px, max 57. "Exercise controls" button label + `<summary>` "Disclosure widget".
+  2. css-layout (3074..3379, 907..1034): 1288 px, max 79. White "absolute" label on a green pill.
+  3. forms-media `values=eleme…` text rows, 2 x 347 + 2 x 190 + 2 x 182 px, max 66.
+  4. tab-bar (201..533, 140..267): 625 px, max 17 (just above tol).
+  5. 70 px max 94 clusters at (379, y): `ul` bullets (other lane).
+- **Diagnosis: none of 1-4 has a placement cause.** For each region I computed the best sub-pixel shift of Simple's ink column / row profile against Chrome's: 0.00 px in x and y for the button label, the summary text and the forms-media text, -0.10 px x for the white pill label. Per-row ink sums agree to < 0.5 % (e.g. `values=` rows 2518..2553: Chrome 5272 vs Simple 5285 at one row), yet each row still has 7..15 pixels over tol 8. Coverage cross-tab of the summary text: Chrome cov = Simple cov within 0.3 of 32 steps (no LUT, so not a preblend error); Simple has slightly MORE ink for dark text (mass +0.7 %) and LESS for light-on-dark text (-1.5 %, -1.8 %), i.e. the sign flips with polarity.
+- **Conclusion.** What is left is per-edge anti-aliasing coverage of the gray glyph outline fill (Skia AAA vs our `_aaa_walk_*`), with a polarity-dependent mass bias. That is font-rasterizer internals, not a small change, so no guess was committed (assignment rule). Next step for whoever takes it: dump the same glyph (`v`, `e`, `=`) at 64 device px from Skia's `SkScan_AAAPath` and from `sfnt_gray_outline_raster` and diff per-edge coverage; check light-on-dark first, since the bias is largest there (white pill label: Simple mass 1,973,560 vs Chrome 2,004,315).
+
+## 2026-12-03 — Round 4: rounded border ring arcs match Skia's quad count (`work/render-gap-r4-20261203`)
+
+- **Cluster table (4x vs Chrome CPU, 8-neighbour, 24 px cells, tol 8; before).** tab-bar 1259: one 581 px band (css 58,45 55x10, max 15, sub-threshold glyph AA = text) plus ~70 small text clusters, so nothing non-text there. animation 775: the two largest are 105 + 101 px, max 72, at the two top corners of the `section` (css 24,24 and 864,24, 12x12), i.e. the 1 css px amber border ring's rounded corner; css-paint 673: 244 + 80 px, max 64, at css (470,218), 8x12 (an arc/ring); css-layout 1623: 872 px max 16 (text) and 130 + 123 px max 48 at the pill label (text). Remaining clusters are `ul` bullet and glyph rows.
+- **Gap picked:** the ring corner arcs (candidate b). Fixture `test/01_unit/browser_engine/border_ring_aa_4x_chrome159_spec.spl`: a 120x80 box, `1px solid #f59e0b`, `border-radius:12px`, Chrome 159 `--headless=new --disable-gpu --force-device-scale-factor=4`, 52x52 corner, blue channel. Red: 107 px off by more than 8, sum |delta| 3154, max 78. Green after the fix: 64 / 1410 / 34 (spec limits 80 / 1800 / 50).
+- **Cause.** `_e2d_build_corner_arc_pts` flattened with the ring heuristic (8 or 16 points per leaf) and chopped the 48 px corner into 4 quads (device-space `computeQuadPOW2`). Fitting a supersampled outer-minus-inner model to the Chrome pixels (JS scratch, not committed) picked 2 quads per quarter for both the 48 px outer and 44 px inner arc, and the leaf point count of `_e2d_skia_leaf_segments` (8 outer, 4 inner). Per-radius fits at 4x: r 32 -> 2 quads, 48 -> 2, 80 -> 4, 120 -> 4, i.e. the conic is chopped as if in CSS space, so the pow2 steps are at r = 16.5 / 66 / 264 device px, not 4 / 16.5 / 66.
+- **Fix** (`draw_ir_box_effects.spl`): `_e2d_build_corner_arc_pts` uses `skia_n = true` and `pow2 = r > 264 ? 3 : r > 66 ? 2 : 1`. The old `r > 32 -> 2` band is the only thing that changed for the 4x catalog.
+- **Results (px > 8 vs Chrome CPU, 4x, interim seed f43f68c218e).** overview 721 -> 651, html 981 -> 933, css-layout 1623 -> 1591, css-paint 673 -> 614, forms-media 4178 -> 4112, animation 775 -> 639, evidence 131 -> 61, tab-bar 1259 -> 1116. 1x (catalog gate, vs Chrome CPU): identical before and after on all 8 pages (overview 11, css-layout 104, forms-media 10, animation 16, others 0). Simple Vulkan is byte-identical to cpu_simd (`cmp` of the 8 PPMs).
+- **Trap: the GPU ratchet column rises.** Simple cpu vs Chrome GPU frame: overview 709 -> 765, html 981 -> 1039, css-layout 1748 -> 1806, forms-media 3836 -> 3974, animation 596 -> 824, evidence 56 -> 112, tab-bar 1000 -> 1048. Chrome's GPU raster (Ganesh) draws the same ring differently from its CPU raster, and the fix follows the CPU frame the 4x gate and the specs use. `check-chrome-gpu-three-way.shs` therefore also FAILs animation (824 > 620) and evidence (112 > 56) on top of the existing overview row; its baseline was not edited. css-paint's Chrome GPU frame failed to capture in the run (`no-gpu-frame`, the software-start trap above).
+- **Not understood / not fixed.** The model still leaves 64 px off in the 52x52 corner (the inner arc diagonal; Skia's AAA quarter-pixel y snapping lowered the model's sum from 1442 to 1223, not applied). The rule above is fitted at 4x only; at 1x/2x the fits disagreed (e.g. 1x r 12 preferred 4 quads), because the engine has no device scale in the ring painter. Pre-existing failure: `draw_ir_border_ring_tall_box_spec` fails before and after.
+
+## 2026-12-03 RenderDoc capture at device scale 4
+
+`src/app/test/renderdoc_web_page_capture.spl` now takes `PAGE_DEVICE_SCALE=k`
+(default 1), the same contract as `examples/06_io/ui/web_render_page_ppm.spl`:
+`PAGE_W`/`PAGE_H` stay CSS px, the Vulkan Engine2D frame is (W*k)x(H*k), and k>1
+renders through `simple_web_layout_render_html_pixels_engine2d_at_device_scale`
+(no second scaling path). Sizing lives in `src/app/test/renderdoc_web_frame_size.spl`,
+pinned host-independently by `test/01_unit/app/renderdoc_web_frame_size_spec.spl`
+(red: module missing; green: 900x760 at 4 -> 3600x3040).
+
+Recipe (same as the 1x steps above, plus the ICD, strict backend and scale):
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret SIMPLE_2D_BACKEND_STRICT=1 PAGE_DEVICE_SCALE=4 RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`
+(wrap in `systemd-run --user --scope -p MemoryMax=16G`).
+
+Measured on evidence.html (900x760 CSS, k=4): `size=3600x3040`, `backend=vulkan`,
+`pixels=10944000`, `num_captures=1`, `web_capture.rdc` 564,523 bytes (1x: 208,485),
+magic `RDOC`; `renderdoccmd convert -c xml` names Vulkan and `NVIDIA GB10`. The XML
+has no explicit 3600x3040 image extent (compute path); the frame size shows as a
+43,776,000-byte (3600*3040*4) buffer `size`/`allocationSize` (23 hits).
+
+## 2026-12-03 canvas 2D (Chrome 159 CPU raster, canvas 200x40 at DPR 1, coordinates x4 of a 10 css px cell)
+
+`CanvasContext2D` (`src/lib/gc_async_mut/gpu/browser_engine/script/canvas_api.spl`) used to rasterize only fillRect/strokeRect/clearRect and 5x7 bitmap text; `arc`/`bezierCurveTo`/`quadraticCurveTo`/`fill` were recorded as commands and drew nothing, and fillRect rounded to whole px. This lane wires single-contour path fill and fractional fillRect to engine2d's exact-area coverage (`engine2d/helpers/path_coverage.spl`, moved out of `draw_ir_adv.spl` unchanged and made pub, plus a per-row band variant). Curves are flattened in the canvas (arc step from 0.02 px chord error, Bezier ~3 px segments, quadratic by exact degree elevation).
+
+| cell (alpha, 40x40, tol 8) | px off before | px off after | max level diff after |
+|---|---|---|---|
+| fractional fillRect 5.3,6.7 28.4x22.6 | 102 | 0 | <= 57 (worst cell) |
+| arc r13.3 fill | 599 | <= 62 | 57 |
+| bezier blob | 492 | <= 26 | - |
+| triangle | 519 | <= 64 | - |
+| quadratic blob | 350 | <= 5 | - |
+
+Spec: `test/01_unit/browser/script/canvas_chrome/canvas_path_fill_chrome_spec.spl` (fixtures = Chrome getImageData alpha; probe page next to it). Spec file wall 4.7 s (blank rasters) -> ~16 s on the seed interpreter (about 1.1 s per shape; coverage is bounded to each shape's bbox).
+
+- **Residual is Skia, not geometry.** Exact area coverage is not Skia's: Chrome's edge alphas differ from exact area by up to +-26 levels on slanted edges (both signs, not a function of exact coverage) and up to 57 at the bottom of the circle (near-horizontal edge quantised by Skia's 4 sub-scanlines). Modelling 4 sub-scanlines with 1/4 or 1/16 px x quantisation in a node model did not reproduce it (38..108 px off vs 64 for exact), so the next step needs Skia's SkScan_AntiPath edge setup, not a tweak.
+- **Traps:** headless `--dump-dom` of a page that prints `getImageData` alpha as hex is enough to capture Chrome pixels (no screenshot, no Xvfb); `--disable-gpu` keeps canvas on the CPU raster. `canvas_api_spec` has 6 pre-existing failures on the seed (f64 text formatting `10.0` vs `10` in command strings), identical on release/1.0.0 before this change.
+- **Follow-ups:** Draw IR route (needed for Vulkan parity; no canvas Vulkan lane exists), winding rules and multiple subpaths, stroke/joins/caps, gradients, clip, transforms, globalAlpha.
+
+## 2026-12-03 canvas 2D PR 2: stroke, joins, caps, globalAlpha, transforms (Chrome 159 CPU raster)
+
+`CanvasContext2D` now rasterizes `stroke()`/`strokeRect` (fractional lineWidth, lineJoin miter/round/bevel with miterLimit, lineCap butt/round/square), applies `globalAlpha` to fill and stroke, and applies `translate/rotate/scale/setTransform` to path points at build time (fillRect under rotation becomes a polygon fill). No new rasterizer: every stroke piece goes through engine2d's `path_coverage.spl`.
+
+- **Union choice:** the outline is built from convex pieces that only abut (segment quads, the OUTER join wedge, miter quad, half-disc/square cap pieces); per-pixel coverages are summed and clamped to 1. Exact for abutting pieces; slight over-count only at partially covered inner-corner pixels where two segment quads overlap. Chosen over max-per-pixel (max under-counts at every shared cut edge, visible as seams on flattened curves) and over non-zero winding (needs a new scanline rasterizer).
+- **Stroke width under transform:** scaled by sqrt(|det|); exact for rotation/uniform scale, wrong for non-uniform scale (follow-up).
+- **save/restore** now also keeps globalAlpha, lineJoin, lineCap, miterLimit, the matrix and lineWidth (10 stack entries per save; lineWidth was not restored before).
+
+Probe: `test/01_unit/browser/script/canvas_chrome/canvas_stroke_probe.html` (400x40 canvas, 40x40 cells, lineWidth 6.5 = 1.625 css px at x4); spec `canvas_stroke_chrome_spec.spl`. px off = pixels with |alpha diff| > 8 of 1600 (ceilings in the spec = measured):
+
+| cell | before px off (max) | after px off (max) |
+|---|---|---|
+| miter join | 430 (255) | 80 (29) |
+| round join | 423 (255) | 91 (62) |
+| bevel join | 414 (255) | 90 (30) |
+| miter limit 1.2 -> bevel | 414 (255) | 90 (30) |
+| butt cap | 222 (255) | 21 (20) |
+| round cap | 258 (255) | 29 (46) |
+| square cap | 272 (255) | 19 (18) |
+| rotated rect fill | 336 (255) | 44 (26) |
+| globalAlpha 0.5 over fill | 340 (127) | 0 (0) |
+| fractional strokeRect | 613 (255) | 2 (11) |
+
+Wall time of the 10-cell probe render on the seed interpreter: 7.6 s -> 20.7 s (about 1.3 s per stroked cell; strokes cost one coverage pass per piece over its bbox).
+
+- **Residual is Skia, again.** Total stroke area is within 1.3% of Chrome (miter cell 92142 vs 93389 alpha-sum; strokeRect 143335 vs 143410), so geometry is right; the 80-90 px off in the 1.6 px-wide joins are +-8..30 level edge differences from Skia's stroker/AA, worst at round joins and round caps (Chrome's round outline is fatter than the true circle by about 0.15 px at the apex: 102/69 vs 40/40). Fixing it needs Skia's SkStroke offset curves and AA scan converter, not tuning here.
+- **Follow-ups:** Draw IR route (Vulkan parity), winding rules and multiple subpaths, dashes, gradients, clip, non-uniform-scale strokes, Skia AA model.
+
+## 2026-12-03 1x gaps: a 1px vertical dashed side is exact at ONE device px (`work/render-1x-gaps-20261203`)
+
+- **Start (1x, 900x760, tol 8, cpu_simd vs Chrome 159 CPU, seed f43f68c218e, scratch Node differ with 8-neighbour clusters):** css-layout 104, animation 16, overview 11, forms-media 10, others 0. Vulkan byte-identical to cpu_simd.
+- **css-layout 104 = 36 (dashes) + 68 (pill).** Clusters: the `.badge` pill caps (x 769..783 and 830..844, y 227..258, 32 + 36 px, filled rrect corner AA: the open "Chrome corner AA is not our formula" item, shape AA, not touched); the `.scroll` 1px dashed border's vertical sides (x 45 and 854, ~2-4 px per dash, 36 px).
+- **Cause of the 36.** `_border_dash_pixel_alpha` modelled the partly covered dash end on a VERTICAL side as the share of four sub-scanline centres (quarter steps). That was fitted on a 53 px box whose dash starts all sit on quarter pixels, so it could not tell the models apart. On the `.scroll` side (L 90, dash i at i*87/17) Chrome paints 89/77/65/53/42/29/19/6 %: the exact fraction. Chrome probe (400x300, `border:1px dashed`, boxes of L 90 and 140): exact for t = 1 (`1C 3C 58 78 94 B4 ...`), still quarter steps for t = 2 and 3 (L 90: 9:192 15:64 for a 9.33 start). So: vertical side of ONE device px is exact, 2+ device px keeps the four-row model. At k = 4 a 1px side is 4 device px, so 4x frames are byte-identical (checked on all 8 pages) and the 4x pin `border_dash_device_aa_chrome159_spec` stays green.
+- **Fix.** `border_dash_aa_runs` passes `quarter_rows = vertical and t >= 2` (device thickness) to `_border_dash_pixel_alpha`. Raster and cpu_simd share it (Draw IR `dash-runs`).
+- **Spec:** `border_dash_vertical_exact_1x_chrome159_spec` (97 x 90 box, left column profile from Chrome 159): red 23 / 24 mismatching rows (raster / cpu_simd, e.g. `row 15 got 0 want 28`), green 0 / 0. `border_dash_device_aa_chrome159_spec` 3/3 and the opacity cases 3/3 before and after.
+- **Result 1x (px over tol 8):** css-layout 104 -> 68; overview 11, forms-media 10, animation 16, html/css-paint/evidence/tab-bar 0, all unchanged and byte-identical frames. 4x: all 8 Simple frames byte-identical to base (overview 721, html 981, css-layout 1623, css-paint 673, forms-media 4178, animation 775, evidence 131, tab-bar 1259). Vulkan == cpu_simd byte for byte on all 8 pages at 1x and 4x. 1x baseline row css-layout 0.01 -> 0.00.
+- **Trap: animation Chrome frame drifts between runs** (4x vs the same Simple frame: 1473 px in one capture, 775 in the next; 1x stable at 16). Compare against one Chrome capture per before/after pair, never across runs.
+- **Left, all classified (none guessed):**
+  - overview 11 = placement, root cause found, not fixed: Chrome kerns across the inline boundary (`working anchor</a>.`: the `r` + `.` pair) because the whole inline run is one shaping unit; Simple shapes and measures each `#text` node alone, so the link box (and its underline) ends 1.5 px late and the `.` lands 1 px right. Reproduced without the underline (`<span>` too) and absent for `working</a>.` (no kern pair). A fix is a cross-node kern in the inline width tables (milli widths, q20 at k > 1, lead/trail edge-space kerning already there), needs its own spec and a 4x check.
+  - animation 16 = tiny round dots (4x4 px AA ring: Chrome `df 6a 6a df`, Simple `e6 6f 6f e6`), shape AA.
+  - forms-media 10 = check-mark and `x` glyph edge AA (shape/glyph AA).
+  - css-layout 68 = pill corner caps, shape AA (the `draw_ir_box_effects.spl` ring lane is another owner's).
+
+## 2026-12-03 canvas 2D PR 3: subpaths, fill rules, clip, gradients (Chrome 159 CPU raster)
+
+`CanvasContext2D` now keeps multiple subpaths (`moveTo` starts a contour; `closePath` flags it; a segment after `closePath` restarts at the closed contour's first point), fills them with non-zero or even-odd (`fill()` / `fill_with_rule("evenodd")`), strokes all contours in one accumulation, supports `clip()` / `clip_with_rule()` with a coverage mask that intersects across `save/restore`, and `createLinearGradient` / `createRadialGradient` (two-circle) + `add_color_stop` + `set_fill_gradient` / `set_stroke_gradient`. The gradient colour is evaluated per pixel centre through the inverse transform; stops interpolate unpremultiplied.
+
+- **Winding choice.** Per pixel, sum each contour's SIGNED clipped area (new `engine2d_path_band_pixel_signed_area`, same Sutherland-Hodgman band clip as PR 1) = the integral of the winding number over the pixel. Non-zero = min(|S|,1); even-odd = triangle wave of |S| with period 2. Exact whenever a pixel mixes two adjacent winding levels (every boundary pixel, same-direction donut hole edge, opposite-direction hole edge, self-overlap edges); only a pixel where three levels meet (a pentagram vertex) is approximate. Chosen over per-pixel centre sampling because it keeps AA on every edge with one helper and no new rasterizer.
+- **Arc directions** now follow Chromium's `Path::AddArc` end-angle adjustment (an anticlockwise 0..2pi arc is a full circle; the old code produced a zero sweep).
+- **Fast paths off under clip/gradient:** `fillRect` skips the solid-span interior when a clip or gradient is active (every pixel goes through the masked blend). `clearRect` and `fillText` ignore the clip.
+- **Trap:** PR 2 (#13871) merged with `@allow(primitive_api)` lines on class FIELDS, which the seed parser rejects (`expected Fn, found Identifier`), so `canvas_api.spl` did not compile on release/1.0.0 until this PR; the required CI job does not run Simple. The annotation now sits on the class. Always re-run the specs after the last commit, including "lint-only" ones.
+
+Probe `canvas_chrome/canvas_clip_grad_probe.html` (320x40, 40x40 cells at x4 coordinates); spec `canvas_clip_grad_chrome_spec.spl`. px off = pixels with any channel |diff| > 8 of 1600 (gradients compare R,G,B, others alpha):
+
+| cell | before px off (max) | after px off (max) |
+|---|---|---|
+| donut even-odd | 736 (255) | 85 (54) |
+| donut non-zero, same direction (hole filled) | 614 (255) | 56 (54) |
+| donut non-zero, opposite direction | 614 (255) | 87 (54) |
+| star non-zero | 36 (14) | 36 (14) |
+| star even-odd | 136 (255) | 44 (14) |
+| clip circle over fillRect | 996 (255) | 52 (46) |
+| linear gradient | 1600 (255) | 0 (1) |
+| radial gradient | 1600 (255) | 0 (1) |
+
+Star non-zero was already close before because the single self-overlapping contour was filled by abs area. Wall time of the 8-cell probe on the seed interpreter: 11.7 s (API stubs, nothing rasterized) -> 21.6 s. The 85-87 px-off donut cells and 52 clip cell are the circle-edge quantisation seen since PR 1 (max 46-54 levels at near-horizontal arc edges), not geometry. PR 1, PR 2 specs unchanged and green; `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures).
+
+Follow-ups: Draw IR route (Vulkan parity), dashes, pattern fills, clip for clearRect/fillText, three-level winding exactness, non-uniform-scale strokes, Skia AA model.
+
+## 2026-12-03 cross-node kerning + exact underline ends (`work/render-xnode-kern-20261203`)
+
+- **Gap:** catalog overview 1x, 11 px over tol 8: `working anchor</a>.` (the `r` + `.` pair). Chrome 159 shapes the whole inline run, so the pair kerns across the element boundary: the link box (and underline) ends 0.88 px earlier (width 108.500 -> 107.618 at 16 px) and the `.` sits that much left. Simple measured each `#text` node alone.
+- **Fix 1, kerning.** `_apply_cross_node_kerning` (`..._core.spl`, end of `compute_styles_with_material`) walks each parent's visible children; for adjacent siblings it takes the LEFT sibling's last text leaf and the RIGHT sibling's first text leaf (`_xnode_edge_leaf`: a text node, or a chain of `display: inline` elements; a block, inline-block, `<br>`, display none or a whitespace edge gives -1). If both use the same face, size, no letter/word spacing, no transform/nowrap/rtl, `cross_node_kern` (`pair - a - b` milli widths, q20 too, memoised) is added to the LEFT leaf's `resolved_font_width_milli` / `_q20` (Blink charges the kern to the left glyph's advance). Edge spaces keep their existing `edge_space_kerned` path.
+- **Fix 2, underline ends at 1x.** The underline was an integer rect, so even a correct width missed Chrome's partly covered end pixels (Chrome `[112.06, 219.69]`). For a one-line, edge-space-free `#text` run at k = 1, `_html_draw_ir_underline_commands` now uses the exact box (`run.x * 1000 + pen-origin-milli` .. + `resolved_font_width_milli`) and paints the end pixels at their coverage alpha (`border_color_at_coverage`); a start/end more than 1/2 px from the integer box is ignored (the integer width runs ~1 px long). k > 1 untouched.
+- **Spec:** `inline_cross_node_kerning_chrome159_spec` (crop of the Chrome 159 frame, x 206..229, y 10..25, red channel): red (period glyph and underline off, e.g. `x=221 y=15 got 255 want 175`) -> kerning only: 2 px left (underline end) -> green. cpu_simd only: the software raster lane draws 5x7 bitmap glyphs and is not a Chrome-parity lane.
+- **Results (px over tol 8 vs Chrome 159 CPU, interim seed f43f68c218e):** 1x overview 11 -> 0; every other 1x frame byte-identical. 4x (all frames change, all improve): overview 721 -> 581, html 981 -> 933, css-layout 1623 -> 1591, css-paint 673 -> 614, forms-media 4178 -> 4112, animation 775 -> 639, evidence 131 -> 61, tab-bar 1259 -> 1116. Vulkan == cpu_simd at 1x and 4x (see PR).
+- **Traps:** a `Style` array element is a value: `_xnode_kern_pair` copies, edits and stores back (`styles[left] = st`). `font_size_milli` is 0 for an integer size: use `font_milli_of(font_size, font_size_milli)`, never test it `> 0`. `resolved_font_width` (int) is NOT `(milli + 500) / 1000` (108.500 -> 108); underline/run extents are integer layout boxes ~1 px longer than the exact width, so exact-end code guards the difference.
+
+## 2026-12-03 canvas 2D PR 4: setLineDash / getLineDash / lineDashOffset (Chrome 159 CPU raster)
+
+`stroke()` now honours `set_line_dash` / `get_line_dash` / `set_line_dash_offset`. The flattened contour (device space; dash lengths and offset scale by sqrt(|det|) like the line width) is split into dash runs before the outline is built; each run goes through `_stroke_collect` as an open polyline, so caps apply to every dash and joins survive inside a run. An odd-length array is stored repeated (getLineDash returns the repeated form, as Chrome does), negative or non-finite values are ignored, and dash + offset are saved/restored (12 stack entries per save now). A closed contour is walked as its perimeter from its first vertex. Zero-length dashes (dots with round caps) are not drawn yet.
+
+Probe `canvas_chrome/canvas_dash_probe.html` (200x40, 40x40 cells at x4); spec `canvas_dash_chrome_spec.spl`. px off (alpha |diff| > 8 of 1600) and max diff:
+
+| cell | before (solid stroke) | after |
+|---|---|---|
+| dashed line [6,4], lw 4 | 114 (255) | 31 (27) |
+| dashed arc [5,3.5], lw 3.5 | 239 (255) | 136 (120) |
+| dash offset 3 | 118 (255) | 38 (27) |
+| round caps [4,9], lw 5 | 107 (255) | 36 (40) |
+| odd array [5,3,2] | 68 (255) | 0 (0) |
+
+The arc cell keeps 136 px off: dashes line up to within about a pixel but the last dash at the start seam and the phase (Chrome measures the conic, we measure a 0.02 px chord polyline) differ. Wall time of the 5-cell probe 10.2 s (solid) -> about the same order; dashing adds only a polyline walk. Canvas specs run on the final tree: dash 7/7, clip_grad 8/8, stroke 10/10, path_fill 6/6, `canvas_api_spec` 65/71 (same 6 pre-existing failures).
+
+Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent and there is no script-to-frame bridge or Draw IR image resource channel (another lane owns it).
+
+## 2026-12-03 1x shape AA: filled rrect corners are Skia's flattened arc, not a distance ramp (`work/render-1x-shape-aa-20261203`)
+
+- **Start (1x, tol 8, cpu_simd vs Chrome 159 CPU, seed f43f68c218e):** css-layout 68 (`.badge` pill caps, r 16), animation 16, forms-media 10, overview 11, others 0.
+- **Cause (css-layout).** A FILLED rounded box is not the ring painter: `draw_ir_adv.spl` sends it to `eng.draw_rounded_rect`, whose corner is a one-pixel linear distance ramp (`r + 0.5 - dist`, the "shared rounded-rect corner coverage formula v1"). Chrome fills the rrect from conic quarters chopped to quads, so its corner is the exact area under a polyline. The ring arc chop of #13858 (thresholds 16.5/66/264) is a different code path (`_e2d_build_corner_arc_pts`) and is untouched: all 4x ring results stay byte-identical.
+- **Probe (Chrome 159 CPU, 10 black boxes r 2..40 at 1x and at 4x, scratch Node).** Area-model fit of the corner block against Chrome, px over tol 8 per corner: the ramp gives 19 (r 16), 31 (r 24), 55 (r 40); the polyline of Skia's quads with their natural leaf segment count gives 12 / 16..24 / 21 (2 quads), i.e. about half. r 2..3 fit 1 quad (Skia's rule: no chop up to r 4.1); r >= 5 fit 4 quads at both scales (4x r 12..160 fit 4 quads too), so `pow2 = max(Skia rule, 2)` for r > 4. Fits are flat across 2/3 chops for r 12..40; no rule explains the last 10..20 px per corner (see "Left").
+- **Fix.** `engine2d_rrect_fill_corner_table(r)` (`draw_ir_box_effects.spl`): r x r coverage from `_e2d_append_arc_conic` + `_e2d_mono_arc_cov_tl` (the disc marker's integrator). `engine2d_draw_ir_render_aa_rrect_fill` paints the straight spans as rects and the four corners with `_e2d_corner_table_blend`; `draw_ir_adv.spl` calls it for the uniform, unclipped, non-thick-border background in place of `draw_rounded_rect`. The framebuffer painter (`_fb_rounded_rect_corners_opacity_clip_in_place`, used for a BOX WITHOUT CHILDREN in the 1x lane) takes the same tables. The two lanes differ by content: an empty rounded `div` goes through the framebuffer painter, a box with a text child (the badge) through Draw IR. The spec pins both.
+- **Spec** `test/01_unit/browser_engine/rrect_fill_aa_1x_chrome159_spec.spl` (numbers captured from Chrome 159: r 16 corner of an 80x80 box, a 4x4 r 2 dot, the 12x12 cap of a 60x24 pill, the same pill with a text child). Misses over tol 8 base -> fixed: 19 -> 9, 12 -> 0, 14 -> 9, 14 -> 9 (limits 11 / 1 / 11 / 11); red on base 0/4, green 4/4. The pill max delta is not pinned (it rose 29 -> 39 at the tangent end pixels while the count fell).
+- **Results (px over tol 8 vs Chrome CPU).**
+
+  | page | 1x before | 1x after | 4x before | 4x after |
+  |---|---|---|---|---|
+  | overview | 11 | 11 | 651 | 651 (identical) |
+  | html | 0 | 0 | 933 | 933 (identical) |
+  | css-layout | 68 | 24 | 1591 | 1480 |
+  | css-paint | 0 | 0 | 614 | 614 (identical) |
+  | forms-media | 10 | 10 | 4112 | 4112 (identical) |
+  | animation | 16 | 16 (160 px changed, sum of deltas 70211 -> 70083) | 1337 | 1337 (674 px changed, sum 1505006 -> 1504556) |
+  | evidence | 0 | 0 | 61 | 61 (identical) |
+  | tab-bar | 0 | 0 | 1116 | 1116 (identical) |
+
+  Same Chrome frame per before/after pair (animation's Chrome frame drifts between captures: 639 / 775 / 1337 on the same Simple frame). Vulkan is byte-identical to cpu_simd on all 8 pages at 1x and at 4x. 4x improves only where a filled rrect is a corner (css-layout pills, animation).
+- **Left, classified (none guessed).**
+  - css-layout 24 = the four pill caps, 5..7 px each at the two tangent ends of the arc (Chrome has less coverage on the first pixel of the flat end, 15 vs 36 on the top row of an r 12 cap). Area under any quad/segment count fits to about 10 px per corner and no better; the rest is Skia AAA's per-edge fixed-point and quarter-row y snapping, i.e. its full AA model. Not guessed.
+  - animation 16 = three stacked 4x4 `ul` disc bullets (x 566..569, y 302/307/312), not a rounded box: Chrome's bullet is `dd 69 69 dd / 78 00 00 80` (left and right edge differ), Simple's measured 1x table `e4 6e 6e e4 / 6f 00 00 6f`; the 9-level gap over tol 8 is the disc's sub-pixel phase in `chrome_disc_spans`, the disc lane's table.
+  - forms-media 10 = check mark / `x` edge (a path stroke, `_FCC` shapes), overview 11 = cross-node kerning (PR #13903).
+- **Traps.** (1) `scripts/check/check-chrome-catalog-pixel-diff.shs` at 1x calls `simple_web_render_html_to_pixels_with_engine2d_backend`, at k > 1 `simple_web_layout_render_html_pixels_engine2d_at_device_scale`; both reach Draw IR for a box with children, so a one-lane edit looks inert on one of them. (2) A childless rounded `div` is painted by the framebuffer painter, so a fixture made of empty divs does not exercise the Draw IR hook. Always diff a catalog page (frames `cmp` base vs new) before claiming an effect. (3) `simple test` stdout hides `step(...)`: reproduce the numbers with `examples/06_io/ui/web_render_page_ppm.spl` and a Node differ.
+
+## 2026-12-03 page canvas (`work/web-canvas-image-channel-20261203`)
+
+A `<canvas>` drawn by page script now paints through `simple_web_page_canvas_render_at_device_scale` (other render paths: see the split below). Design note: `doc/05_design/ui/web/page_canvas_image_channel.md`.
+
+- **No new channel was needed.** `<img>` already reaches the frame as a `DRAW_IR_COMMAND_IMAGE` keyed by uri, emitted by `_html_draw_ir_image_command` only when the caller's `[SimpleOsHostGpuImageResource]` holds that uri, and resolved by `engine2d_draw_ir_adv_composition_with_images`. `<canvas>` reuses it with `image_uri = "simple-canvas:<n>"` (`page_canvas_image_uri`, n = ordinal among `<canvas>` nodes). No resource => no command, so a script-less canvas (catalog `animation.html`) stays transparent.
+- **Bridge.** The session DOM shim (`browser_session.spl`, `__simple_canvas_get_context`) gives `CANVAS` elements `getContext('2d')` = a JS recorder: one op line per draw call, with the style state (fillStyle / gradient + stops, strokeStyle, lineWidth, join, cap, miter, globalAlpha, font) recorded before each draw op, since property assignment cannot be intercepted. `__simple_canvas_snapshot()` returns all canvases in document order. `script/page_canvas_bridge.spl` replays them on `CanvasContext2D` (one new method there: `to_argb_pixels`, a dense O(stored) export; `get_image_data` is O(stored) per px), upscales, and `simple_web_page_canvas_render_at_device_scale` calls the existing readback-at-device-scale entry with the resources.
+- **Chrome's canvas upscale is bilinear.** Chrome 159 at DPR 4 ramps an integer `fillRect` edge over device px 62..65 as 1/8, 3/8, 5/8, 7/8 (pixel-centre bilinear, edge clamped). The bridge does that once on the CPU in premultiplied space, to a `(w*k)x(h*k)` resource, so both backends do a 1:1 SRC_OVER blit of the same bytes.
+- **Spec** `test/01_unit/browser/script/canvas_chrome/page_canvas_render_chrome_spec.spl` (page `page_canvas_probe.html`: canvas 100x60 at css (12,10), fillRect + arc + linear gradient; fixture `page_canvas_probe.chrome159_dpr4.png`, Chrome `--headless=new --disable-gpu --force-device-scale-factor=4 --window-size=400,500` cropped to 640x400). Red (canvas Draw IR disabled): canvas area inked px 0, px off vs Chrome (any channel > 8) 61501. Green: inked > 50000, Vulkan == cpu_simd byte for byte (backend `vulkan`, readback not `cpu_fallback`), px off 1906 (ceiling = measured). All 1906 are on the arc edge (fillRect 0, gradient 0, max 49): the known `CanvasContext2D`-vs-Skia AA residual, multiplied by the 16x upscale.
+- **Run recipe.** `simple test <spec>` passes with no env on this host (Vulkan readback source `device_readback`). Under `simple run`, `SIMPLE_EXECUTION_MODE=interpret` is REQUIRED: without it the session JS runtime fails init (`browser runtime initialization returned invalid result`) on seed f43f68c218e. Spec wall ~75 s. Trap: `text.to_f64()` is not available on the interpreter path ("method 'to_f64' not found on value of type str"); the bridge parses JS numbers itself (`page_canvas_parse_number`).
+- **Catalog unchanged.** 8 pages at 1x and 4x, cpu_simd and vulkan: before (base c5283db1017) and after PPMs are `cmp`-identical, and vulkan == cpu_simd on all 16. px off vs Chrome CPU (> 8): 1x overview 11, css-layout 104, forms-media 10, animation 16, others 0; 4x overview 651, html 933, css-layout 1591, css-paint 614, forms-media 4112, animation 639, evidence 61, tab-bar 1116 (same as round 4). The catalog lane runs no page script, so `animation.html`'s canvas is untouched by design.
+- **Limits.** Snapshot after load only (no rAF/timers). Canvas matched by document order. `_web_draw_ir_choose_route` (`SIMPLE_WEB_GPU_PAINT=1`) and the plain 1x / at_device_scale pixel entries take no images, so a scripted canvas paints only through `simple_web_page_canvas_render_at_device_scale` (and any `_with_images` entry given the resources). CSS that resizes a canvas off its bitmap falls to the executor's nearest crop.
+- **Split (PR 2, done: see "page canvas PR 2" below).** Only `simple_web_page_canvas_render_at_device_scale` (and the spec) builds the canvas resources. The browser session render path (`simple_web_render_html_with_scripts_to_rgba_pixels`, which lays out `render_html_document()`), the catalog renderer `web_render_page_ppm.spl`, and the 1x / gpu-paint routes do not call the bridge yet, so a scripted canvas in an ordinary Simple page view is still transparent. Ordinal keying is exercised with one canvas only (two canvases, the first script-less, is untested).
+
+## 2026-12-03 canvas 2D PR 5: fillText with real fonts, textAlign/textBaseline, measureText (Chrome 159 CPU raster)
+
+`CanvasContext2D.fill_text` no longer draws the 5x7 bitmap glyphs. It calls the page renderer's SFNT rasterizer (`engine2d_sfnt_rasterize_run`, the same 4x4-supersampled run raster `draw_text_sfnt_baseline_aa` uses) and composites the glyph coverage through the masked blend, so `globalAlpha`, `clip()` and gradients apply. `font` is parsed from the CSS shorthand (px size incl. decimals, bold/600+, family class: sans-serif/Arial -> LiberationSans, serif/Times -> LiberationSerif, monospace/Courier -> DejaVuSansMono; same files the page path resolves). `set_text_align` (start/end/left/right/center) shifts by the run advance; `set_text_baseline` (alphabetic/top/middle/bottom, hanging = top, ideographic = bottom) uses Chrome's rule, measured on a 64px probe: ascent and descent are the hhea values rounded to whole px (58 / 14 at 64px, 14 / 3 at 16px), top = baseline - (size - descent), middle = (em ascent - descent) / 2, bottom = baseline + descent. `measure_width` / `canvas_measure_text` sum hmtx advances (two new engine2d helpers: `engine2d_sfnt_text_advance_px`, `engine2d_sfnt_descender_px`); Chrome applies no kerning to Liberation Sans "Hello", so `64px` = 145.84375, `16px` = 36.4609375, `bold 64px` = 156.46875 match to the last digit.
+
+Probe `canvas_chrome/canvas_text_probe.html` (1200x80, 200x80 cells, 64px = 16 css px at x4), spec `canvas_text_chrome_spec.spl`. Placement is judged by the ink bounding box (alpha >= 64) and total ink, not glyph AA (owned elsewhere):
+
+| cell | Chrome ink box (x0 y0 x1 y1) / ink sum | Simple |
+|---|---|---|
+| "Hello" alphabetic | 13 13 150 60 / 546690 | 13 13 150 60 / 545810 |
+| textAlign center | 32 13 169 60 / 546690 | 32 13 169 60 / 539996 |
+| textBaseline top | 13 11 150 58 / 546690 | 13 11 150 58 / 545810 |
+| textBaseline middle | 13 11 150 58 | 13 11 150 58 |
+| textBaseline bottom | 13 11 150 58 | 13 11 150 58 |
+| bold | 12 13 161 60 / 794632 | 12 13 161 60 / 788845 |
+| measureText Hello 64px | 145.84375 | 145.84375 (before: 40.0, a char-count estimate) |
+
+Every edge is pixel-exact; total ink is within 1.2%. Spec time 8.4 s. Before: `set_text_align`/`set_text_baseline` did not exist and `canvas_measure_text` returned 8 px per character.
+
+- **Not done:** `strokeText` still only records a command (needs glyph outlines through the stroker); glyph scale/rotation under a transform (the origin follows the transform, the size scales by sqrt|det|); kerning/shaping for other fonts; font fallback when a face file is missing (the engine's default face is used). Do not call `get_image_data` on large regions in a spec: it is a linear scan per pixel (read `_pixel_xs/_pixel_data` instead).
+- **Traps:** `str.slice(..).to_f64()` / `.replace(..).to_f64()` fail on the seed ("method to_f64 not found on value of type str"); parse with `to_i64`. A `s.indexOf('\n\n')` cut of a function followed directly by `use` lines deleted every `use` below it while editing; re-run the specs after any scripted edit. The save stack is now 13 entries per save (added textBaseline); an earlier revision stored dash and offset in swapped order, which this PR also fixes (the spec pins it).
+
+## 2026-12-03 page canvas PR 2: default render paths, dash, text state, measureText (`work/web-canvas-default-paths-20261203`)
+
+A scripted page `<canvas>` now paints on every default web render path, not only `simple_web_page_canvas_render_at_device_scale`. Design note updated: `doc/05_design/ui/web/page_canvas_image_channel.md`.
+
+- **Split.** `script/page_canvas_replay.spl` is the session-free half (parse, replay, bilinear upscale, resources, measureText table); `page_canvas_bridge.spl` keeps only what opens a `BrowserSession`. That split is what lets `BrowserSession` import it: the bridge imports `BrowserSession`, so the session could not import the bridge.
+- **Session paths.** `BrowserSession.render_image_resources(html, k)` = loaded images + canvas resources from the session's OWN JS (`page_canvas_snapshot_text`), used by `render`, `render_to_pixels` and `simple_web_render_html_with_scripts_to_rgba_pixels` (no second script run). That last entry paints through the CPU raster (`_raster_paint_node_box_and_img`), which painted only `<img>` by `src`: it now paints `<canvas>` by `page_canvas_image_uri(html_canvas_ordinal(nodes, i))` (both helpers moved down into `paint_raster.spl`; `paint_layout.spl` imports them).
+- **GPU paint route.** `_web_draw_ir_choose_route` and its upload / oracle / gpu legs take the frame's images (they passed `[]`, so a canvas command had no resource). The route-state key appends `|img=<uri>:<pixel_checksum>` per image, so a redrawn canvas under the same uri cannot reuse a validated frame; with no images the key is unchanged. New `simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images`; the old entry delegates with `[]`.
+- **Example.** `web_render_page_ppm.spl` sends a page containing both `<canvas` and `<script` through `simple_web_page_canvas_render_pixels_at_device_scale` at any k (1x included); other pages take the unchanged entries. The bridge has the same gate (catalog `animation.html` has a script-less `<canvas>`, so it opens no session); the session paths gate on `<canvas` only (their session already exists).
+- **Recorder.** `setLineDash` (DOM validation: negative/NaN/Inf ignored, odd length doubled), `getLineDash` (copy), `lineDashOffset`, `textAlign`, `textBaseline`, all on the JS save/restore stack; emitted as `ld|a,b` `ldo|n` (with every stroke) and `ta|` `tb|` (with every text op). `strokeText` replays through `stroke_text` (rastered since #13915, canvas 2D PR 6, merged into this branch).
+- **measureText.** JS cannot call Simple synchronously (no host-call hook in the session runtime; DOM geometry is pushed as `__simple_rect`). So `install_document_state`, for a DOM with a `<canvas>`, evals `page_canvas_metrics_js()`: hmtx advances (font units, ASCII 32..126) and upem for the six faces `canvas_font_face_path` resolves (new 4-line `canvas_api.spl` helper; new `engine2d_sfnt_units_per_em`). The shim sums units * size / upem, the same arithmetic as `measure_width`: "Simple" bold 20px = 65.576171875 on both, compared with `==`. That needed `page_canvas_parse_number` to build one integer mantissa and apply ONE power of ten (the old digit * 0.1^k accumulation returned 65.57617187499999). Other code points measure upem / 2.
+- **Spec** `canvas_chrome/two_canvas_render_chrome_spec.spl`, page `two_canvas_probe.html` (#a 120x70 at css (8,8), #b 60x90 at (140,4), #b drawn first; viewport 210x100), fixtures `two_canvas_probe.chrome159_dpr{4,1}.png` (Chrome 159 `--headless=new --disable-gpu --force-device-scale-factor={4,1} --window-size=400,500`, cropped). Split in two (each file stays small; both timed out once under host load 154): `two_canvas_render_chrome_spec.spl` (record, measureText, strokeText, 4x/1x ink, Vulkan == cpu, Chrome) and `two_canvas_session_gpu_route_spec.spl` (script renderer + `BrowserSession.render` ink; `SIMPLE_WEB_GPU_PAINT=1` over 4 frames of the `_with_images` entry (frame 2 opens a fresh route state, samples 1,1,2,3, with or without images on this branch; not checked on base): consults 4, samples 3, `pixels_match`, `gpu_device_proven`, `commands_complete`, 0 px off; prior env restored). Red on base 3c663ae19f3: the 3 checks the base API could reach fail (dash/align ops missing, session render ink 0 of 8400). px off (> 8) vs Chrome: 4x 4924 (max 51), 1x 375, ALL inside the canvas fillText glyphs ("Simple" 4388 + "ok" 536 at 4x); rects, both dashes, the restored dash and the measureText bar are exact. Vulkan == cpu_simd at 4x and 1x (`device_readback`). Catalog (8 pages x cpu_simd/vulkan x 1x/4x, measured at 78635e10ebb, before the `<script` gate narrowed it further): 32 PPMs sha256-identical to base, vulkan == cpu 16/16.
+- **Limits.** A canvas page's session render replays every op and bypasses the document cache on each frame (images non-empty). `simple_web_layout_render_html_readback` (the presenter's `gpu-first` mode) still takes no images. One Vulkan run of `page_canvas_render_chrome_spec` read back `cpu_mirror` under host contention (rerun: `device_readback`, 4/4).
+- **Trap.** `simple run examples/...` has a 10 s wall watchdog; the catalog sets `SIMPLE_TIMEOUT_SECONDS=0` and `SIMPLE_EXECUTION_MODE=interpreter` (that spelling also brings the session JS runtime up).
+
+## 2026-12-03 canvas 2D PR 6: strokeText, transformed text, zero-length dashes (Chrome 159 CPU raster)
+
+- **strokeText:** new `engine2d_sfnt_text_outline` returns the run's glyph outlines flattened (quads subdivided like the glyph rasterizer) in device space with the CTM applied, as contours + closed flags; `stroke_text` feeds them to `_raster_stroke_contours`, so join, cap, miterLimit, dash and lineWidth all apply. textAlign/textBaseline offsets are shared with fillText.
+- **Transformed fillText:** when the matrix has any linear part (rotate, skew, scale) `fill_text` calls `engine2d_sfnt_rasterize_run` with `use_ctm=true` and the canvas matrix (m00=a, m01=c, m02=e, m10=b, m11=d, m12=f), so glyphs are rasterized from the outline under the full CTM instead of origin + sqrt(det). Pure translation keeps the exact axis-aligned path.
+- **Zero-length dashes:** a dash of length 0 is a dot: round cap = disc, square cap = square aligned with the line direction (`_stroke_dot`). Only dots on a segment interior are drawn; a zero-length dash exactly at the path end is not.
+
+Probe `canvas_chrome/canvas_text2_probe.html`; spec `canvas_text2_chrome_spec.spl`. Text cells: ink box (alpha >= 64) and ink sum; dot cells: alpha per pixel (tolerance 8).
+
+| cell | Chrome | before | after |
+|---|---|---|---|
+| strokeText "Hi" 64px lw 3 | 11 11 65 61 / 260894 | nothing drawn | 11 12 65 61 / 259597 |
+| fillText rotate(0.3) 48px | 38 19 141 78 / 304932 | 38 14 141 49 (origin only) | 38 19 141 78 / 305128 |
+| fillText scale(1.6, 0.7) 48px | 14 36 179 59 / 337391 | 12 23 121 60 | 14 35 179 60 / 341025 |
+| strokeText bold lw 2 | 11 12 68 60 / 180198 | nothing drawn | 11 12 68 60 / 179783 |
+| round-cap dots, dash [0,16] lw 8 | (alpha) | 120 px off (255) | 45 px off (46) |
+| square-cap dots, dash [0,12] lw 6 | (alpha) | 108 px off (255) | 0 px off (0) |
+
+Edges are within 1 px (rotated text exact), ink within 2%. All canvas_chrome specs run on the final tree: clip_grad 8, dash 7, path_fill 6, stroke 10, text 8, text2 6, `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures). Trap: `git checkout -- .` to "clean" a tracked-files diff reverts uncommitted work; re-applying the edit script recovered it.
+
+## 2026-12-03: GPU-paint route frame 2 reset — the first frame is keyed before the device is parked
+
+Trap: `_web_draw_ir_choose_route` keys the route state on `web_draw_ir_route_key`,
+which includes the PARKED engine's device token
+(`_web_fast_engine_cached_device_token`). On frame 1 of a page no engine is
+parked yet, so the token is `""`; that frame parks the vulkan engine, and frame 2's
+key names `vulkan;owner=..;surface=..;device=..`. Frame 2 therefore opened a
+fresh state: `sample_count` 1,1,2,3 over four frames instead of 1,2,3,3.
+Measured on the vulkan,cuda seed `f43f68c218e` with a no-canvas page, on the
+release tip AND on pre-#13953 `eb046187787^1` — not a #13953 regression. On a
+no-device host the token stays `""` and the bug does not show, so specs written
+there were green.
+
+Fix (`work/gpu-route-frame2-reset-20261203`): at the end of a sampling frame
+whose entry token was `""`, move the state to the device key, but only if the
+gpu readback is bound to the parked owner
+(`_web_fast_engine_validated_device_token`), its device matches the state's
+proved `device_identity`, and nothing latched a failure (pixels, both device
+proofs, commands, readback absence). A failed first frame stays behind and the
+device key re-arms fresh; a token change from device A to device B still re-arms.
+Pinned by `web_draw_ir_route_key_generation_independence_spec.spl`
+(`1,2,3,3,3,` over five frames on the vulkan seed).
+
+Open, for evidence only: the cold frame-1 sample now counts. Its upload leg runs
+first and absorbs device init (single run: upload p95 2.42 s vs p50 62 ms on a
+120x60 page), and p95 is the max, so `should_offload` can flip to true on a cold
+outlier. Routing is NOT affected — `_web_draw_ir_device_authorized` (pixels +
+gpu proof + commands) authorizes the steady gpu route, not the timing margin.
+
+## 2026-12-03 1x gaps round 2: Skia's quarter-row y snap (`work/render-1x-gaps-b-20261203`)
+
+- **Correction.** The forms-media 1x residual was never the checkbox mark (the checked 13 px checkbox is a measured table and exact). The 10 px were: 6 on the closed `<details>` disclosure triangle (x 45..52, y 371..377), 3 on the `<select>` chevron (x 158..166, y 240..245), 1 LCD text fringe (blue channel left of the `A` foot in the select label, x 111 y 247: Simple's FIR leaks into the left pixel, Chrome's does not; text lane, not touched).
+- **Mechanism: SkAnalyticEdge snaps y.** Skia AAA (`SkAnalyticEdge::setLine`, `SnapY`) rounds every edge end's y to a quarter device px (half up) and takes the slope from the snapped ends; only then is the area exact. Fitted on 4 triangles (16 / 13 / 20 px, closed and open, y phases 27, 29, 52 /64) at Simple's real geometry: exact area 7..14 px over tol 8 per triangle at 1x, snapped vertices 0..1 (max 4..12); "original line, snapped y range" fits no better than exact. At 4x the snap also fits the closed triangles (16 / 13 / 20 px: 0 / 22 / 0 misses snapped vs 49 / 41 / 45 exact); the open one was not fitted at 4x.
+- **Fix 1 (triangle).** `_engine2d_draw_ir_path_fill` (`draw_ir_adv.spl`) snaps each vertex y (`_engine2d_draw_ir_path_snap_y`); the only `path-fill` producer is the summary marker.
+- **Fix 2 (chevron).** `chrome_select_arrow_spans` at k == 1 uses Chrome's measured 10x9 grid (`_FCC_SELECT_ARROW_1X`, from `form_control_paint_chrome159_spec` ARROW_REF, origin (-1, -3)); Skia's stroke is left-right asymmetric (114 / 112, 105 / 101). The grid is the same on #fff and #efefef (catalog) and for two select heights (padding 8 and 7 px). k > 1 keeps the supersampled shape.
+- **Fix 3 (filled rrect corners).** `engine2d_rrect_fill_corner_table` snaps each flattened-arc point's y the same way and drops the `pow2 >= 2` floor (it had been fitted without the snap; with it Skia's own computeQuadPOW2 fits better). A cell whose area is under one 1/256 level is dropped (`_e2d_mono_arc_cov_tl_q(.., drop_sliver)`): the snapped r 6 corner otherwise inks one level where Chrome is white (`border_per_corner_radius_chrome159_spec` raster `(30,16)`). Full truncation of every cell fits 1x as well but cost css-layout 4x 1480 -> 1482, so the other cells still round. `rrect_fill_aa_1x_chrome159_spec` misses: corner 9 -> 3, dot 0 -> 0, pill 9 -> 5, badge 9 -> 5 (limits tightened to 4 / 1 / 6 / 6). Ring and disc paths (`_e2d_build_corner_arc_pts`) are untouched.
+- **Probe page** (scratch, not committed: four triangles 16 / 13 / 20 px closed, 20 px open, two selects): px over tol 8 vs Chrome 159, 1x 41 -> 3, 4x 406 -> 216.
+- **Trap: 4x-derived pins in a 1x spec.** `border_dashed_rounded_chrome159_spec` renders at 1x but pins pixels whose Chrome 4x block is uniform; Chrome's own 1x frame disagrees with 134 of its 7505 pins. The snap moved (47,6) to Chrome 1x's (11,11,255), off the 4x pin #00f, so that one pin is re-pinned to Chrome 1x 0xFF0B0BFF with a per-channel tolerance of 8 (raster 11, cpu_simd 12; every other pin stays exact; main review of #14031). Check a failing pin against a real Chrome 1x capture before "fixing" the raster back.
+- **Spec** `test/01_unit/browser_engine/disclosure_chevron_aa_1x_chrome159_spec.spl` (Chrome 159 red channel of a closed 16px summary triangle and the select chevron): red 5 / 3 misses -> green 0 / 0.
+- **Results (px over tol 8 vs Chrome 159 CPU, same Chrome frames before and after, seed f43f68c218e, base 999cd18c84c):**
+
+  | page | 1x before | 1x after | 4x before | 4x after |
+  |---|---|---|---|---|
+  | overview | 0 | 0 | 581 | 581 (identical) |
+  | html | 0 | 0 | 933 | 933 (identical) |
+  | css-layout | 24 | 21 | 1480 | 1479 |
+  | css-paint | 0 | 0 | 614 | 614 (identical) |
+  | forms-media | 10 | 1 | 4112 | 4085 |
+  | animation | 16 | 16 (sum of deltas 70083 -> 70070) | 639 | 639 (sum 1470849 -> 1470823) |
+  | evidence | 0 | 0 | 61 | 61 (identical) |
+  | tab-bar | 0 | 0 | 1116 | 1116 (identical) |
+
+  Vulkan PPM is `cmp`-identical to cpu_simd on all 16 frames before and after.
+- **Left, classified.** css-layout 21 = the `.badge` r 16 caps, now in the arc middle (y 233..236 and 249..254), and Chrome's cap is top/bottom ASYMMETRIC (row 234 = 121, mirror row 251 = 144; Simple's mirrored table is symmetric). Cause open (not established): a mirrored corner table cannot produce it; candidates are Skia walking each edge top-down (the two left arcs start from different tangents) and AAA's per-row trapezoid accumulation. Read `SkAnalyticEdge::updateQuadratic` / `SkScan_AAAPath` before modelling it. forms-media 1 = LCD fringe (text lane). animation 16 = the 4x4 disc bullets' sub-pixel phase (unchanged).
+- **Trap.** A quick Node model of the corner must index the Chrome array with ITS width: a 4x4 dot block is not a 2x2 corner (a false "max 169" came from that).
+
+## 2026-12-03 1x gaps round 3: Skia AAA convex walker for rounded fills (`work/render-1x-gaps-c-20261203`)
+
+- **Mechanism.** Chrome fills `drawRRect` with `SkScan_AAAPath`'s convex walker: each conic quarter is chopped to quads (`computeQuadPOW2`, tol 0.25 device px), quads are forward-differenced top-down by `SkAnalyticQuadraticEdge` (points `trunc(p*256)`, `diff_to_shift` segments), y is snapped to 1/4 px (whole px when a step's |dy| >= 2, x moved along the slope), x is snapped to 1/16, and each row is blitted as trapezoids/triangles with Skia's 5-bit partial-alpha arithmetic. The left and right arcs start from different tangents, so the top and bottom caps of a pill are NOT mirror images: no single mirrored corner table can reproduce them.
+- **Port.** `engine2d_rrect_fill_aaa_corner_cells(w, h, tl, tr, br, bl)` (`engine2d/draw_ir_box_effects.spl`) runs that walk over the four corner blocks only (the middle band is skipped) and returns the four blocks, each in its own orientation. Both the Draw IR AA rrect fill and the framebuffer `_fb_rounded_rect_corners_opacity_clip_in_place` use it. Bit-exact against a Node model of the walker on 10 box/radius cases; per-call cost equal to the old table (interpreter: r16 12 ms vs 10.6, r64 64 ms vs 67).
+- **Traps.** (1) The literal `0.7071067811865475` is one ulp below `Math.SQRT1_2` and flips a 1/256 truncation in 6 cells; use `0.7071067811865476`. (2) Chrome antialiases per 256-px raster tile: a box straddling x = 256k differs from any per-box model, so pin specs off the seam. (3) Private `_aaa_*` helper names collided with `common/encoding/sfnt_glyf.spl` (cross-module private collision warning); the port uses `_rrf_*`. (4) `go` is a keyword.
+- **Result (seed runs, vs the same Chrome 159 frames).** 1x pixels > 8: css-layout 21 -> 0, animation 16 -> 4, all other pages unchanged (forms-media 1, rest 0). 4x: css-layout 1479 -> 1372, animation 639 -> 539, every other page unchanged. Vulkan byte-identical to cpu_simd on all 16 frames. Specs: `rrect_fill_aaa_corners_1x_chrome159_spec` (new, red 0/3 -> green 3/3), `rrect_fill_aa_1x_chrome159_spec` tightened to 0 misses / max 1.
+- **Not fixed: stroked rounded rings.** Blink paints a uniform rounded border as a STROKED rrect (`FillDRRect` -> `IsSimpleDRRect` -> `drawRRect` with stroke style): a 1px border at 1x is an antialiased hairline, thicker ones go through `SkPathStroker` + the general (non-convex) AAA walker. "Outer fill minus inner fill" with the convex walker does not fit (good for 2-3 px rings at 1x, worse at 4x). Needs a stroker + general walker port. Side finding: the childless-div framebuffer ring painter misses 141 px on a 1px r8 ring at 1x where the Draw IR hairline lane gets 0.
+- **Animation 16 -> 4: the `<audio controls>` kebab dots.** They are NOT list discs: they are `more_vert` (`media_control_chrome.spl` `_mcc_append_kebab`, three circles of diameter 10/3 device px at 1x). Chrome reads `dd 69 69 dd / 78 00 00 80 / 78 00 00 78 / dd 69 69 dd` (left/right asymmetric), which is exactly `SkPath::addOval` through the same AAA walk: `engine2d_oval_fill_aaa_grid(l, t, d, n)` fills a fractional circle into an n x n grid (bit-exact vs the Node model on 4 cases) and the dots now sit within 1 level of Chrome at 1x. 4x animation 639 -> 539. The 4 px left at 1x are the `volume_up` arcs (x 538..542), a different shape. **Trap:** fit small shapes with one window per shape: an 8-row window over 5-row-pitched dots swallowed the neighbours and made a perfect fit look like 16 misses, max 136.
+
+## 2026-12-04 canvas 4x vs Chrome CPU: premultiplied store, AAA arc, subpixel canvas text (`work/canvas-4x-chrome-20261204`)
+
+px over tol 8 vs Chrome 159 CPU raster (seed f43f68c218e, same Chrome fixtures): **page_canvas 4x 1906 -> 0, two_canvas 4x 4924 -> 96**, two_canvas 1x 375 -> 375.
+
+- **Backing store (checked first, not the cause).** Chrome keeps the canvas bitmap at its `width`/`height` attributes and the compositor upscales it bilinearly to the device box; `page_canvas_upscale_bilinear` already did that.
+- **Cause 1: premultiplied store read as straight (page_canvas 1906 -> 268).** `CanvasContext2D` stores PREMULTIPLIED RGBA (`_raster_push_pixel` keeps `rgb * a`, `_raster_blend_at_index` is premultiplied source-over), but the upscale treated `to_argb_pixels()` as straight and multiplied by alpha again, and k == 1 passed it through unchanged. Every antialiased edge drawn over transparency got a dark fringe (red 0xcb under a 0xe5 circle). The upscale now interpolates the premultiplied channels and divides by the interpolated alpha once; k == 1 only unpremultiplies (`page_canvas_unpremultiply`). Limit: `set_pixel` / `put_image_data` still write STRAIGHT values into the same store (no page-replay op reaches them; `get_image_data` reads the mixed store raw).
+- **Cause 2: arc fill = Skia AAA (268 -> 0).** Chrome fills a canvas `arc()` circle with SkScan_AAAPath's convex walker over its conic quarters; exact-area coverage of the flattened polygon is up to ~30/255 off it on the diagonals. `_raster_fill_circle_aaa` routes a path that is exactly ONE full-circle arc (translate + uniform positive scale; recorded as `_path_circle`, pinned by the point count so any later segment drops it) to `engine2d_oval_fill_aaa_grid` (#14094's walker). Other paths keep exact-area coverage. A radius larger than the canvas falls back to the polygon (the grid is n x n). Approximations: grid side = bounds rounded out to even (can flip Skia's mask-vs-RLE blitter choice near 32 px); a full circle starting at a non-axis angle uses axis-aligned conic quarters.
+- **Cause 3: canvas text at device scale > 1 (4924 -> 96).** Chrome 159's own dpr1 canvas, bilinear-upscaled, is 4718 px (max 115) off its dpr4 frame: the canvas bitmap's TEXT differs with the device scale. Inferred from the two fixtures and the fit (measured at k = 1 and 4 only): Chrome on Linux uses subpixel glyph positioning (unhinted, quarter-px origins) when DSF > 1. `page_canvas_replay` sets `CanvasContext2D.text_quarter_phase` for k > 1; `fill_text` (axis-aligned matrix) then places each glyph at `floor(pen * 4 + 0.5) / 4` (pen unrounded) and draws the analytic gray glyph (`sfnt_gray_glyph_outline_baseline` + `sfnt_gray_outline_raster`, Skia AAA). Quarter origins alone with the 4x4 run raster: 4531 (a 4x4 supersampler cannot move an edge less than 1/4 px). Non-integer sizes or an unreadable face fall back to the run raster at the same quarter origin. k == 1 keeps the run raster (Chrome hints there; not modelled).
+- **Opt-in baseline anchor (`sfnt_glyf.spl`).** Below 49 px `_gray_frame` hangs the cell from its own ink top, so the ink floats up to ~0.5 px off the baseline (row sums: canvas text sat about half a row high; the ink-top frame was only binned, not run through the spec). `sfnt_gray_glyph_outline_baseline` anchors on the baseline at every size and caches under its own key (`|a`); `sfnt_gray_glyph_outline` and its page-text callers are byte-unchanged.
+- **Specs.** `canvas_chrome/canvas_arc_fill_aaa_chrome159_spec.spl` (red on base: the AAA-cells, premultiply and Chrome examples fail, arc box 1906; green: 0, plus fractional-phase, page-sized-radius and far-off-centre guards) and `canvas_chrome/canvas_text_dpr4_subpixel_chrome159_spec.spl` (two_canvas text boxes, ink box / ink of quarter-phase vs run raster, a non-ASCII glyph selected by codepoint; red on base: all 3 fail, text boxes 4911). page_canvas / two_canvas ceilings ratcheted to 0 / 96.
+- **Method trap.** Bitmap-space estimates from a 4x frame: average the 2x2 device block at each bitmap pixel's centre (samples at +-1/8) on BOTH sides; the leakage is the same, so differences are real. A Chrome dpr1 frame is NOT the bitmap target for a dpr4 compare when text is involved (see cause 3).
+- **Catalog unchanged.** All 8 showcase pages (overview, html, css-layout, css-paint, forms-media, animation, evidence, tab-bar) at 1x and 4x, cpu_simd, via `check-chrome-catalog-pixel-diff.shs --simple-only`: base `ec01b85fe68` and after PPMs are `cmp`-identical on all 16 frames (no catalog page has a scripted canvas), so their Chrome px off is unchanged. All 11 `canvas_chrome` spec files + `canvas_api_spec` (71/71) green; Vulkan == cpu_simd still holds in page_canvas / two_canvas.
+- **Perf.** two_canvas spec wall 182.3 s base -> 190.7 s after (+4.6%, per-glyph outline parse, no outline cache), max RSS 1864 -> 1823 MB.
+- **Left.** two_canvas 4x 96 px: "Simple" 43 (delta sum 640) + 12px right-aligned "ok" 53 (sum 905, max 37); not classified further and two_canvas 1x 375 px (Chrome hints canvas text at DSF 1; the run raster is unhinted).
+
+## 2026-12-04 canvas 1x text: quarter-px origins + light autohint; checkbox mark / radio ring as one SkStroke path (`work/canvas-1x-hint-20261204`)
+
+- **Chrome's canvas text settings, from source (Chromium tag 159.0.8154.6 via `gh api`, Skia tree `~/skia-n2/skia` at 35d5edf, June 2025, not Chrome 159's pin).**
+  - `ui/gfx/font_render_params_linux.cc:267-272`: `subpixel_positioning = device_scale_factor > 1`; "To enable subpixel positioning, we need to disable hinting" -> `HINTING_NONE` only then. At DSF 1 fontconfig's hint style (hintslight) stays.
+  - `third_party/blink/renderer/platform/fonts/web_font_render_style.cc:106-110` (`ApplyToSkFont`): force-enables `SkFont::setSubpixel` unless hinting is `kFull` (or web tests). So canvas glyphs sit at quarter-px origins at EVERY scale, not only at k > 1 (the 2026-12-04 PR 3 note above inferred "k > 1 only" from two fixtures).
+  - Skia `src/ports/SkFontHost_FreeType.cpp:960-962`: `SkFontHinting::kSlight` -> `FT_LOAD_TARGET_LIGHT` ("This implies FORCE_AUTOHINT"), `linearMetrics = true` (advances unrounded). Light autohint moves y only.
+  - Hint level kSlight: gfx `QueryFontconfig` (`font_render_params_linux.cc:128,245`) takes the fontconfig hint style; this host reports `hintstyle: 1` (hintslight, `fc-match -v sans-serif`). Glyph origin rounding: Skia `src/core/SkGlyph.cpp:692-705` (`HalfAxisSampleFreq`): subpixel + kX axis -> x to 1/4 px, y snapped to a whole px.
+  - Raster: in this Skia tree an A8 outline glyph goes through `FT_Outline_Get_Bitmap` (`SkFontHost_FreeType_common.cpp:1762`); Simple uses its Skia AAA gray port and measures 0 px over tol 8, so the two agree on this probe.
+- **Measured (seed f43f68c218e, two_canvas 1x, px over tol 8):** whole-run 4x4 raster 375; hinted + whole-px origins 192 (the `o` of "ok" sits ~0.3 px left); unhinted + quarter origins 231 in canvas #a; hinted + quarter origins **0**. Hinting at 4x instead: 4717, so k > 1 stays unhinted.
+- **Fix:** `CanvasContext2D.text_light_hint` (new field; one construction site); `page_canvas_replay` sets `text_quarter_phase(true)` and `text_light_hint(k == 1)`; `_raster_fill_text` takes `sfnt_lcd_glyph_outline` (the light-autohinted outline page 1x text uses) into `sfnt_gray_outline_raster` at the quarter phase. A non-integer size or unreadable face at k = 1 keeps the old whole-run raster (unmeasured). Memos do not cross: gray AAA records (`_gray_aaa_recs`) and LCD masks (`_lcd_aaa_memo`) are separate; pinned by AC-3 (page text pixels identical with and without canvas text).
+- **Specs:** `canvas_chrome/canvas_text_dpr1_light_hint_chrome159_spec.spl` (new: two_canvas text box 0 px, canvas #a hinted 0 vs unhinted 231, page text unchanged; red on base: the old path is 375 px off in canvas #a and `set_text_light_hint` does not exist). two_canvas ceilings 96 / 375 -> 0 / 0 (4x already measured 0 on the tip); `canvas_text_dpr4_subpixel` ceiling 96 -> 0.
+- **Checkbox mark / radio ring at k > 1** (`form_control_chrome.spl`). The forms-media 4x clusters (213,678)-(230,703) and (206,799)-(245,838) were the checked `#enabled` checkbox and the checked radio: `checkable_analytic_aa_4x_chrome159_spec` (the same parts on their own page) had 17 + 17 misses, matching the two 17 px clusters, and the gate's forms-media frame lost exactly those 34 px. Chrome (`ui/native_theme/native_theme_base.cc:642-648`, `PaintCheckboxRadioCommon:1128-1133`) strokes both as ONE path:
+  - mark: `SkStroke` of the open polyline, butt caps, miter (sharp angle, normal dot ~ -0.11, never past limit 4): one contour = outer offsets with the miter point replacing the first segment's end on the convex side, butt cap, inner offsets reversed with `HandleInnerJoin`'s detour THROUGH THE PIVOT on the concave side (`SkStrokerPriv.cpp:72-84,139-215`, `SkStroke.cpp finishContour:357-366`). The old two convex halves summed coverage at the seam; `_fcc_mark_path` builds the exact contour in CSS px f32 (exact x4) for `sfnt_aaa_fill_path_coverage`.
+  - radio ring: `engine2d_stroked_rrect_path` (new, `draw_ir_box_effects.spl`): the circle as 4 conics, `_e2d_conic_stroke` quads, outer contour + reversed inner contour, one nonzero AAA fill; replaces outer-oval minus inner-oval.
+  - Result: checkbox 17 -> 0 misses (sum 966 -> 100, max 1), radio 17 -> 0 (sum 1809 -> 263, max 1); spec tightened to 0 misses, max 1. Dead after this: `engine2d_oval_fill_aaa_grid_quads`, `engine2d_convex_poly_fill_aaa_grid`, `_fcc_stroke_quad_level` (deleted). The unchecked checkbox ring keeps its outer-minus-inner model (not in any cluster).
+- **Catalog (seed runs, px over tol 8, before -> after):** 1x overview 0, html 0, css-layout 0, css-paint 0, forms-media 1, animation 0, evidence 0, tab-bar 0 (all 8 frames byte-identical); 4x overview 190, html 2, css-layout 70, css-paint 7, forms-media **51 -> 17**, animation 13, evidence 0, tab-bar 7 (7 frames byte-identical).
+- **Left:** forms-media 4x 17 px are other elements (3 px max 40 at (461,540), the rest 1-2 px stragglers at y 964..2855); forms-media 1x 1 px = the LCD fringe left of the select label's `A` (text lane, not touched).
+- **Trap:** the session scratchpad is shared by sibling lanes; a plain `$S/base4` held another lane's frames. Use a lane-unique subdirectory.
+
+## 2026-12-04 Chrome reference capture adds `--disable-prefer-compositing-to-lcd-text` (`work/chrome-lcd-text-flag-20261204`)
+
+- **Owner decision:** every Chrome CPU reference capture for the render catalog gate passes `--disable-prefer-compositing-to-lcd-text`. Chrome CPU raster stays THE reference. Without the flag Chrome composites css-layout's `overflow:auto` `.scroll` box as a cc layer at k=4, and that layer's 254-pitch tile grid (anchored at the inventory shadow's ink left) seams through the badge pill cap and the nested section's top corners (`doc/08_tracking/bug/css_layout_4x_composited_scroller_tile_origin_2026-12-04.md`, now RESOLVED by the flag).
+- **Where:** `scripts/check/check-chrome-catalog-pixel-diff.shs` (viewport probe + capture). `check-chrome-gpu-three-way.shs` gets its CPU frames from that script; its GPU leg (`chrome_web_bench.mjs gpu`) keeps its own flags (compared, never the reference). The canvas fixture headers (`canvas_chrome/page_canvas_render_chrome_spec.spl`, `two_canvas_render_chrome_spec.spl`) name the flag. Not changed: `chrome_web_bench.mjs nogpu` (perf timing only), `vulkan_cpu_chrome_bench.spl` / `run-simple-browser-vulkan-cpu-chrome-compare.shs` (macOS perf bench, not `--disable-gpu`), Electron/Tauri and geometry/DOM lanes (not Chrome CPU pixel references).
+- **Measured (seed f43f68c218e runs on release 286f3f83cd8; no pure-Simple full-CLI binary is deployed here, `bin/simple` is the seed; px over tol 8, old flags -> flag; Simple frames byte-identical):**
+
+  | page | 1x | 4x |
+  |---|---|---|
+  | overview | 0 -> 0 | 4 -> 4 |
+  | html | 0 -> 0 | 2 -> 2 |
+  | css-layout | 0 -> 0 | **70 -> 6** |
+  | css-paint | 0 -> 0 | 7 -> 7 |
+  | forms-media | 1 -> 1 | 17 -> 17 |
+  | animation | 0 -> 0 | 13 -> 13 |
+  | evidence | 0 -> 0 | 0 -> 0 |
+  | tab-bar | 0 -> 0 | 7 -> 7 |
+
+  Only the css-layout 4x Chrome frame changes; the other 15 catalog frames and the 3840x2160 captures are byte-identical. page_canvas 4x and two_canvas 4x/1x Chrome captures are byte-identical with the flag, so the committed fixtures stand (specs: page_canvas px off 0, two_canvas k4 0 / k1 0, seed runs with the nvidia ICD). Baselines: all rows already 0.00 pct; measured px recorded as comment lines; three-way rows unchanged (`simple_cpu_vs_gpu` reads no Chrome CPU frame).
+- **Left:** css-layout 4x 6 px = the list discs (separate gap).
+- **Trap:** the gate prints `mismatch_pct` to 2 decimals, so a 64 px change at 4x is invisible in it; compare px with `pixel_diff.spl --pair --ref-viewport-rows <H*K>`, and `cmp` the Chrome frames to see which pages the flag touches.
+
+## 2026-12-04 — Skia AAA walk now cell-exact vs Chrome: legacy f32 conic chop, mask single alpha, bounds clamp (`work/render-disc-overview-20261204`)
+
+- **Gap:** the 4x catalog's last disc pixels (19 px `ul` disc, 2 px per disc: left column rows 7..8 and right column row 9..10): overview 4, html 2, css-layout 6, css-paint 7, animation part of 13. Chrome's disc is left/right ASYMMETRIC (left column 136 / 176, right 128 / 168 at rows 7 / 8); Simple's was symmetric (127 / 167 both).
+- **Oracle (method worth reusing):** a clang++ scratch program linking `~/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a` (Skia 35d5edf) and drawing `drawOval` into an N32 surface (RAW alpha: draw black on transparent, read A). Plain libskia was off Chrome on the right column (216 / 248 vs 208 / 240). Two Chrome-specific pieces close it: Chromium's `skia/config/SkUserConfig.h` defines **`SK_SUPPORT_LEGACY_CONIC_CHOP`** (rebuild `src/core/SkGeometry.cpp` with `-DSK_SUPPORT_LEGACY_CONIC_CHOP`, link the .o before the archive), and Chrome 159's Skia (DEPS `skia_revision` 8a40104d31d) `aaa_walk_convex_edges` (patch the walker hunks into a copy of SkScan_AAAPath.cpp; needs `-fno-rtti`). With both the oracle equals the catalog's Chrome disc in every cell.
+- **Three causes in `_rrf_*` (`engine2d/draw_ir_box_effects.spl`):**
+  1. **f32 conic chop.** Skia chops in float: `(p0 + w p1) * (1 / (1 + w))` with w = 0.70710677f puts a control at 0.99999994, which `int(x * 256)` truncates to 255; f64 gave 256. That shifted a quad's forward-difference by 1/512 px and one 1/16 px snap bucket. `_rrf_add_conic` now runs the legacy chop formula with every step rounded through `_e2d_sf`, the weight is `_E2D_STROKE_CONIC_W` (the f32 value), subdivide()'s y-monotonic fixups are ported, and `_rrf_oval_edges` builds its rect / centre in f32.
+  2. **Mask single alpha.** `blit_single_alpha` with the mask blitter and fullAlpha 255 does `maskRow[x] = alpha` (unscaled overwrite); Simple added `alpha * 255 >> 8`, one level low on every vertical-ish edge pixel.
+  3. **Bounds clamp.** With the mask blitter Skia clamps each strip's edge x into the path's whole-px bounds (Chrome 159: `clamp(fX, leftBound, riteBound)` and every next x into `[bound + 1/32]`), and bumps y to the edges' upper y after an update. Without it the smooth jump leaked 2..3 levels one column outside the disc. `_rrf_fill` takes the path bounds and makes the mask-vs-RLE choice from them (not the grid).
+- **Verified bit-exact vs the Chrome-config oracle:** ovals (1,1,19)/22, (0,0,19)/20, (0.3,0.6,10)/12, (2.25,1.5,7.5)/12, (0,0,28)/28, (1,1,3.3333)/6; rrect BR corners 80x32 r16, 30x20 r10, 24x24 r7, 100x40 r12 (base was off on all four, max 8).
+- **Catalog (seed bec67a7cec4, px over tol 8, base 259e2b2e2df -> head, same Chrome frames):** 4x overview 4 -> 0, html 2 -> 0, css-layout 6 -> 0, css-paint 7 -> 0, forms-media 17 -> 12, animation 13 -> 7, evidence 0, tab-bar 7; 1x px identical (forms-media 1, rest 0). 1x css-layout / animation frames change by 1..3 levels on 6 / a few pill-corner pixels (all within tol; css-layout sum of |d| +5, animation -9).
+- **Spec:** `list_disc_marker_aa_4x_chrome159_spec` AC-3 (walk == oracle grid, 0 cells off) and AC-4 (0 disc pixels over tol 8): red on base (2 failed), green now.
+- **Trap:** Chrome-config means Chromium's SkUserConfig, not Skia's default build. Check `skia/config/SkUserConfig.h` for `SK_SUPPORT_LEGACY_*` before trusting a libskia oracle.
+
+## 2026-12-04: style-block path cascade moved closer to Chrome (not full parity)
+
+`style_block.process_style_blocks` (the DOM `<style>` applicator, not the
+renderer) used to apply rules in source order, accept any ancestor for
+` `/`+`/`~`, and bucket `*:not(.x)` / `div:not(.x)` under the class key
+`x)`, silently dropping the rule. What it does now:
+- one cascade per element, `style_block.sb_cascade_element`, shared by the
+  full restyle and by `style_invalidation`'s incremental restyle. Write
+  order: sheet normal (packed (a,b,c) specificity from
+  `style_block_resolve.sb_selector_specificity`, then source order), inline
+  `style` normal, sheet `!important`, inline `!important`. `color` and
+  `font-size` go through all four tiers first so `em` resolves against the
+  winning size. `parse_declarations` strips `!important` into
+  `CssDecl.important`. The cascade also runs when there are no `<style>`
+  rules, so inline styles always apply (a page with neither rules nor
+  `style=` skips the walk). `build_selector_rule_index` keeps the last
+  index in a one-entry cache keyed by the selector list, so a restyle
+  with an unchanged sheet does not re-parse selectors;
+- combinators match right to left over the real ancestor chain
+  (`selector_matches_in_chain`). The walk keeps one push/pop stack of
+  ancestors plus each parent's element-children list, so there is no
+  per-node copy and no per-match sibling rebuild. Single-compound selectors
+  take a fast path. A dangling or doubled combinator (`div >`, `div > > p`)
+  makes the selector invalid;
+- compounds split on top-level simple selectors only
+  (`style_block.sb_compound_tokens`), so `.`/`#` inside `(...)`/`[...]`
+  never pick a bucket key or a match branch. `:before`, `:after`,
+  `:first-line` and `:first-letter` count as pseudo-elements (0,0,1).
+
+Still open (known gaps against Chrome):
+- escaped class/id names (`.a\:b`) are not unescaped;
+- a selector list with one invalid member keeps its valid members (Chrome
+  drops the whole rule);
+- `:not()`, `:is()` and `:has()` arguments with combinators are scored but
+  matched as single compounds;
+- `collect_css_vars` ignores `!important` on custom properties;
+- `style_invalidation` skips a rematch when the element's own bucket keys
+  are unchanged and none is dirty (`apply_rules_to_node_invalidated`), so
+  the incremental restyle can diverge from a full one when:
+  - an ancestor or sibling changes (combinator rules are not re-run);
+  - the element's own inline style, attributes or position change while
+    its tag/id/classes do not (universal-bucket rules: `[attr]`,
+    `:nth-child`, `:empty`, `:has()`);
+  - the stylesheet changes but the same state is reused;
+  - a rule stops matching: the skip never clears the declarations it wrote,
+    and a rematch writes over the node's old style instead of starting
+    from defaults;
+- a relative `font-size` (`2em`) from several matching rules compounds;
+- a quoted `(` or `]` inside an attribute value (`[title="a(b"] > p`)
+  unbalances the selector splitters, which do not track quotes.
+Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.

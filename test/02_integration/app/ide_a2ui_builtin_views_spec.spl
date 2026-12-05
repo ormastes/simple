@@ -1,0 +1,254 @@
+# @cover src/lib/editor/a2ui/ide_a2ui_builtin_views.spl 80%
+# @cover src/app/editor/ide_a2ui_builtin_view_binders.spl 80%
+# @req REQ-A2UI-011 REQ-A2UI-012 REQ-CARET-EXT-003 REQ-CARET-TRC-001
+"""
+## Purpose and audience
+Purpose: Integration verification for the 3 non-Caret built-in IDE A2UI views
+(`trace.explorer`, `agent_dashboard.tools`, `db_admin.sessions`): default-deny
+activation gating, mounting onto `IdeA2uiHost`, syncing live snapshots from
+`trace_view_host`, `editor_mcp_tools`, and `SessionDb`, dispatching actions,
+hot-swapping handler variants, and deactivation cleanup.
+Audience: IDE extension, A2UI runtime, and integration engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use std.common.traceability.model.*
+use std.common.traceability.query_nodes_v1.{TraceNodeQueryV1}
+use std.common.traceability.trace_ids_v1.*
+use std.editor.extensions.host.{ExtensionHost, extension_host_with_builtin_handlers}
+use std.editor.extensions.a2ui_bridge.{
+    extension_a2ui_can_mount,
+    extension_a2ui_declared_screen,
+    extension_a2ui_route_action,
+    extension_a2ui_deactivate
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.a2ui.ide_a2ui_builtin_views.{ide_a2ui_builtin_abi_tag}
+use std.editor.core.session_db.{SessionDb}
+use app.editor.trace_view_host.{TraceViewInput}
+use app.editor.ide_a2ui_builtin_view_binders.{
+    trace_explorer_bind_and_mount,
+    trace_explorer_sync_snapshot,
+    agent_dashboard_bind_and_mount,
+    agent_dashboard_sync_tools,
+    db_admin_bind_and_mount,
+    db_admin_sync_session_db,
+    db_admin_apply_live_action
+}
+
+fn _arg_text(args: [A2uiObjectEntry], key: text) -> text:
+    match a2ui_obj_get(args, key):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+
+fn _trace_v2_custom_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    Ok("trace_v2:" + action_name + ":" + _arg_text(args, "key") + _arg_text(args, "filter"))
+
+fn _agent_v2_custom_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    Ok("agent_v2:" + action_name + ":" + _arg_text(args, "key") + _arg_text(args, "filter"))
+
+fn _db_v2_custom_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    Ok("db_v2:" + action_name + ":" + _arg_text(args, "mode") + _arg_text(args, "key"))
+
+fn _sample_trace_input() -> TraceViewInput:
+    val subject = SnapshotSubject(
+        repository_id: "simple",
+        snapshot_id: "snapshot:builtin_test",
+        kind: "worktree_preview",
+        revision_id: "",
+        tree_id: "t1",
+        object_format: "sha256"
+    )
+    val nodes = [
+        TraceNode(id: "REQ-IDE-001", kind: TraceNodeKind.Requirement, title: "Trace Explorer A2UI View"),
+        TraceNode(id: "REQ-IDE-002", kind: TraceNodeKind.Requirement, title: "Agent Dashboard Tools View")
+    ]
+    val graph = TraceGraph(
+        subject: subject,
+        input_manifest_id: "inputs-ide",
+        nodes: nodes,
+        test_definitions: [],
+        claims: [],
+        edges: [],
+        edge_origins: [],
+        origins: [],
+        locators: [],
+        diagnostics: [],
+        generation_id: "gen:1",
+        complete: true
+    )
+    val query = TraceNodeQueryV1(
+        snapshot_id: "snapshot:builtin_test",
+        operation: "list",
+        kind: "requirements",
+        limit: TracePageLimitV1(value: 20)
+    )
+    TraceViewInput(
+        graph: graph,
+        query: query,
+        quals: [],
+        snapshot: "snapshot:builtin_test",
+        refs: None,
+        source_present: true,
+        expected_generation: "gen:1"
+    )
+
+describe "Built-in Non-Caret IDE A2UI Views Integration":
+
+    it "REQ-A2UI-012 REQ-CARET-EXT-003 REQ-CARET-TRC-001: activates, mounts, syncs live data, dispatches actions, and hot-swaps all 3 views":
+        var ext_host = extension_host_with_builtin_handlers()
+        var ide_host = IdeA2uiHost.create()
+
+        step("Verify all 3 views are denied before their owning extensions activate")
+        expect(extension_a2ui_can_mount(ext_host, "caret.workbench", "trace.explorer")).to_equal(false)
+        expect(extension_a2ui_can_mount(ext_host, "agent-dashboard", "agent_dashboard.tools")).to_equal(false)
+        expect(extension_a2ui_can_mount(ext_host, "db-admin", "db_admin.sessions")).to_equal(false)
+
+        expect(trace_explorer_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1000).is_err()).to_equal(true)
+        expect(agent_dashboard_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1000).is_err()).to_equal(true)
+        expect(db_admin_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1000).is_err()).to_equal(true)
+
+        step("Activate caret.workbench, agent-dashboard, and db-admin and verify declared A2UI screens")
+        expect(ext_host.activate("caret.workbench")).to_equal(true)
+        expect(ext_host.activate("agent-dashboard")).to_equal(true)
+        expect(ext_host.activate("db-admin")).to_equal(true)
+
+        expect(extension_a2ui_declared_screen(ext_host, "caret.workbench", "trace.explorer").is_some()).to_equal(true)
+        expect(extension_a2ui_declared_screen(ext_host, "agent-dashboard", "agent_dashboard.tools").is_some()).to_equal(true)
+        expect(extension_a2ui_declared_screen(ext_host, "db-admin", "db_admin.sessions").is_some()).to_equal(true)
+
+        step("Mount all 3 views onto IdeA2uiHost")
+        expect(trace_explorer_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1001).is_ok()).to_equal(true)
+        expect(agent_dashboard_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1002).is_ok()).to_equal(true)
+        expect(db_admin_bind_and_mount(ext_host, ide_host, "alice", "ide_builtin_secret_2026", 1003).is_ok()).to_equal(true)
+
+        expect(ide_host.has_surface("trace.explorer")).to_equal(true)
+        expect(ide_host.has_surface("agent_dashboard.tools")).to_equal(true)
+        expect(ide_host.has_surface("db_admin.sessions")).to_equal(true)
+        expect(ide_host.surface_ids().len()).to_equal(3)
+
+        step("Sync real TraceViewInput snapshot into trace.explorer and dispatch actions")
+        val trace_tree_res = trace_explorer_sync_snapshot(ext_host, ide_host, Some(_sample_trace_input()), "", "REQ-IDE-001")
+        expect(trace_tree_res.is_ok()).to_equal(true)
+        match ide_host.render_surface_html("trace.explorer"):
+            case Ok(html):
+                expect(html).to_contain("Trace Explorer")
+                expect(html).to_contain("REQ-IDE-001")
+                expect(html).to_contain("REQ-IDE-002")
+            case Err(_): expect(false).to_equal(true)
+
+        val trace_act = extension_a2ui_route_action(
+            ext_host, ide_host, "trace.explorer", "trace.select",
+            [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: "REQ-IDE-001"))],
+            1004
+        )
+        expect(trace_act.is_ok()).to_equal(true)
+        match trace_act:
+            case Ok(msg): expect(msg).to_equal("trace.live.select:REQ-IDE-001")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Sync real editor_mcp_tools() into agent_dashboard.tools and dispatch actions")
+        val tools_tree_res = agent_dashboard_sync_tools(ide_host, "wiki", "editor.wiki_search")
+        expect(tools_tree_res.is_ok()).to_equal(true)
+        match ide_host.render_surface_html("agent_dashboard.tools"):
+            case Ok(html):
+                expect(html).to_contain("Agent Dashboard MCP Tools")
+                expect(html).to_contain("editor.wiki_search")
+                expect(html).to_contain("editor.wiki_open")
+            case Err(_): expect(false).to_equal(true)
+
+        val tool_act = extension_a2ui_route_action(
+            ext_host, ide_host, "agent_dashboard.tools", "agent_dashboard.select",
+            [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: "editor.open_file"))],
+            1005
+        )
+        expect(tool_act.is_ok()).to_equal(true)
+        match tool_act:
+            case Ok(msg): expect(msg).to_contain("agent_dashboard.live.select:editor.open_file")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Sync real SessionDb snapshot into db_admin.sessions and execute live state + checkpoint actions")
+        expect(dir_create_all("build/tmp")).to_equal(true)
+        val db_path = "build/tmp/ide_a2ui_builtin_test.db"
+        val wal_path = "build/tmp/ide_a2ui_builtin_test.wal"
+        val _d0 = file_delete(db_path)
+        val _d1 = file_delete(wal_path)
+        var db = SessionDb.new(db_path, wal_path)
+        db.save_open_tab(7, "src/app/editor/mcp_tools.spl", 12, 3)
+        db.save_editor_state(7, "normal", 2)
+
+        val db_tree_res = db_admin_sync_session_db(ide_host, db, "7")
+        expect(db_tree_res.is_ok()).to_equal(true)
+        match ide_host.render_surface_html("db_admin.sessions"):
+            case Ok(html):
+                expect(html).to_contain("DB Admin Sessions")
+                expect(html).to_contain("src/app/editor/mcp_tools.spl")
+            case Err(_): expect(false).to_equal(true)
+
+        val db_save_act = db_admin_apply_live_action(
+            db, ide_host, "db_admin.save_state",
+            [A2uiObjectEntry(key: "mode", value: A2uiValue.Text(value: "insert"))],
+            7, 2, 1006
+        )
+        expect(db_save_act.is_ok()).to_equal(true)
+        match db_save_act:
+            case Ok(msg): expect(msg).to_equal("db_admin.live.save_state:insert")
+            case Err(_): expect(false).to_equal(true)
+
+        val db_ckpt_act = db_admin_apply_live_action(db, ide_host, "db_admin.checkpoint", [], 7, 2, 1007)
+        expect(db_ckpt_act.is_ok()).to_equal(true)
+        match db_ckpt_act:
+            case Ok(msg): expect(msg).to_equal("db_admin.live.checkpoint:ok")
+            case Err(_): expect(false).to_equal(true)
+
+        match ide_host.render_surface_html("db_admin.sessions"):
+            case Ok(html):
+                expect(html).to_contain("src/app/editor/mcp_tools.spl")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Hot-swap handler variants across all 3 views with ABI check and draft preservation")
+        expect(ide_host.edit_surface_draft("trace.explorer", "alice", "/draft/filter", "REQ-IDE").is_ok()).to_equal(true)
+        expect(ide_host.edit_surface_draft("agent_dashboard.tools", "alice", "/draft/filter", "wiki").is_ok()).to_equal(true)
+        expect(ide_host.edit_surface_draft("db_admin.sessions", "alice", "/draft/mode", "visual").is_ok()).to_equal(true)
+
+        val abi = ide_a2ui_builtin_abi_tag()
+        expect(ide_host.register_handler_variant("trace.explorer", IdeA2uiHandlerVariant(variant_label: "v2_custom", abi_tag: abi, handler: _trace_v2_custom_handler)).is_ok()).to_equal(true)
+        expect(ide_host.register_handler_variant("agent_dashboard.tools", IdeA2uiHandlerVariant(variant_label: "v2_custom", abi_tag: abi, handler: _agent_v2_custom_handler)).is_ok()).to_equal(true)
+        expect(ide_host.register_handler_variant("db_admin.sessions", IdeA2uiHandlerVariant(variant_label: "v2_custom", abi_tag: abi, handler: _db_v2_custom_handler)).is_ok()).to_equal(true)
+
+        expect(ide_host.hot_swap_handler("trace.explorer", "v2_custom", "wrong_abi").is_err()).to_equal(true)
+        expect(ide_host.hot_swap_handler("trace.explorer", "v2_custom", abi).is_ok()).to_equal(true)
+        expect(ide_host.hot_swap_handler("agent_dashboard.tools", "v2_custom", abi).is_ok()).to_equal(true)
+        expect(ide_host.hot_swap_handler("db_admin.sessions", "v2_custom", abi).is_ok()).to_equal(true)
+
+        match extension_a2ui_route_action(ext_host, ide_host, "trace.explorer", "trace.select", [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: "REQ-IDE-002"))], 1008):
+            case Ok(out): expect(out).to_equal("trace_v2:trace.select:REQ-IDE-002")
+            case Err(_): expect(false).to_equal(true)
+
+        match extension_a2ui_route_action(ext_host, ide_host, "agent_dashboard.tools", "agent_dashboard.refresh", [A2uiObjectEntry(key: "filter", value: A2uiValue.Text(value: "lsp"))], 1009):
+            case Ok(out): expect(out).to_equal("agent_v2:agent_dashboard.refresh:lsp")
+            case Err(_): expect(false).to_equal(true)
+
+        match extension_a2ui_route_action(ext_host, ide_host, "db_admin.sessions", "db_admin.save_state", [A2uiObjectEntry(key: "mode", value: A2uiValue.Text(value: "visual"))], 1010):
+            case Ok(out): expect(out).to_equal("db_v2:db_admin.save_state:visual")
+            case Err(_): expect(false).to_equal(true)
+
+        expect(ide_host.surface_draft_text("trace.explorer", "/draft/filter")).to_equal("REQ-IDE")
+        expect(ide_host.surface_draft_text("agent_dashboard.tools", "/draft/filter")).to_equal("wiki")
+        expect(ide_host.surface_draft_text("db_admin.sessions", "/draft/mode")).to_equal("visual")
+
+        step("Deactivate all 3 extensions and verify clean unmount + zero leftovers")
+        expect(extension_a2ui_deactivate(ext_host, ide_host, "caret.workbench")).to_equal(1)
+        expect(extension_a2ui_deactivate(ext_host, ide_host, "agent-dashboard")).to_equal(1)
+        expect(extension_a2ui_deactivate(ext_host, ide_host, "db-admin")).to_equal(1)
+        expect(ide_host.surface_ids().len()).to_equal(0)
+        expect(ext_host.extension_leftover_count("caret.workbench")).to_equal(0)
+        expect(ext_host.extension_leftover_count("agent-dashboard")).to_equal(0)
+        expect(ext_host.extension_leftover_count("db-admin")).to_equal(0)
+
+        val _d2 = file_delete(db_path)
+        val _d3 = file_delete(wal_path)

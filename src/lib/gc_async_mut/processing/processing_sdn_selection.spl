@@ -1,0 +1,62 @@
+"""Non-overlaid SDN backend/producer/lock selection helpers for processing (TL2-B).
+
+Unlike `backend_selection.spl` and `producer_selection.spl` (which are replaced
+by active `variants/` overlays), this module is never shadowed by variant roots.
+"""
+
+use compiler.module_resolver.var_resolution.{
+    VarSelection, var_config_named_profile_v1, var_config_selections, var_selection_for
+}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute, ProcessingTileProducer,
+    processing_backend_profile_parse, processing_tile_producer_parse,
+    processing_tile_producer_route
+}
+
+fn _sdn_active_profile_name(config_source: text) -> text:
+    for raw in config_source.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("profile:"):
+            val parts = line.split(":")
+            if parts.len() >= 2:
+                return parts[1].trim()
+    ""
+
+fn _sdn_profile_selections(config_source: text, profile_override: text) -> Result<[VarSelection], text>:
+    if profile_override != "":
+        return var_config_named_profile_v1(config_source, profile_override)
+    val active = _sdn_active_profile_name(config_source)
+    if active != "":
+        return var_config_named_profile_v1(config_source, active)
+    Ok(var_config_selections(config_source, ""))
+
+pub fn processing_backend_from_sdn(config_source: text, profile_override: text) -> Result<ProcessingBackendProfile, text>:
+    val sels = _sdn_profile_selections(config_source, profile_override)?
+    val raw = var_selection_for(sels, "processing.backend", "default")
+    processing_backend_profile_parse(raw)
+
+pub fn processing_producer_from_sdn(config_source: text, profile_override: text) -> Result<ProcessingTileProducer, text>:
+    val sels = _sdn_profile_selections(config_source, profile_override)?
+    val raw = var_selection_for(sels, "processing.producer", "default")
+    processing_tile_producer_parse(raw)
+
+pub fn processing_producer_lock_from_sdn(config_source: text, profile_override: text) -> Result<text, text>:
+    val sels = _sdn_profile_selections(config_source, profile_override)?
+    val explicit = var_selection_for(sels, "processing.toolchain_lock", "")
+    if explicit != "" and explicit != "default":
+        return Ok(explicit)
+    val legacy = var_selection_for(sels, "toolchain_lock", "")
+    if legacy != "" and legacy != "default":
+        return Ok(legacy)
+    Ok("")
+
+pub fn processing_producer_route_from_sdn(config_source: text, profile_override: text,
+        default_lock: text) -> Result<ProcessingProfileRoute, text>:
+    val profile = processing_backend_from_sdn(config_source, profile_override)?
+    val producer = processing_producer_from_sdn(config_source, profile_override)?
+    val sdn_lock = processing_producer_lock_from_sdn(config_source, profile_override)?
+    val effective_lock = if sdn_lock != "": sdn_lock else: default_lock
+    processing_tile_producer_route(profile, producer, effective_lock)
+
+export processing_backend_from_sdn, processing_producer_from_sdn,
+    processing_producer_lock_from_sdn, processing_producer_route_from_sdn

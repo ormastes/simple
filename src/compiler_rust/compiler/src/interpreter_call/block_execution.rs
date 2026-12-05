@@ -8,7 +8,7 @@ use super::super::interpreter_helpers::{
 use super::bdd::{BDD_AFTER_ALL, BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_INDENT};
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{
-    evaluate_expr, exec_assignment, exec_augmented_assignment, exec_with, get_type_name, pattern_matches,
+    evaluate_expr, exec_assignment, exec_augmented_assignment, lazy_assign_target, exec_with, get_type_name, pattern_matches,
     eval_decision_cond, record_decision_site, sub_elif, SUB_GUARD, SUB_STMT, BLOCK_SCOPED_ENUMS, CONST_NAMES,
     CONTEXT_OBJECT, CONTEXT_VAR_NAME, EXTERN_FUNCTIONS, GLOBAL_ENUMS, IMMUTABLE_VARS, MACRO_DEFINITION_ORDER, MIXINS,
     MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER, MODULE_GLOBALS_BY_OWNER, CURRENT_EXEC_MODULE, TRAIT_IMPLS, TRAITS,
@@ -495,6 +495,7 @@ pub(super) fn exec_block_closure_into(
                 last_value = Value::Nil;
             }
             Node::Assignment(assign_stmt) => {
+                lazy_assign_target(&assign_stmt.target, &mut local_env, functions, classes)?;
                 let global_target = match &assign_stmt.target {
                     simple_parser::ast::Expr::Identifier(name) => {
                         module_global_target(name, &local_env).map(|target| (name.clone(), target))
@@ -1620,6 +1621,7 @@ fn exec_block_closure_mut_inner(
                 last_value = Value::Nil;
             }
             Node::Assignment(assign_stmt) => {
+                lazy_assign_target(&assign_stmt.target, local_env, functions, classes)?;
                 let global_target = match &assign_stmt.target {
                     simple_parser::ast::Expr::Identifier(name) => {
                         module_global_target(name, local_env).map(|target| (name.clone(), target))

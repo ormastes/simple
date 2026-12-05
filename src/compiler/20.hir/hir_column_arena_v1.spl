@@ -1,0 +1,232 @@
+"""Compact columnar HIR storage arena (Wave 5 memory-efficiency pilot).
+
+Stores flattened Span coordinates + interned file IDs, compacted expression
+boolean flags, statement kind tags, and function statement slice ranges in
+parallel primitive arrays instead of allocating duplicated Span path strings
+and multi-word wrappers per node. Non-owning over HirModule (wire layout
+and HIR_CODEC_VERSION stay untouched).
+"""
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{span_intern_file_v1, span_file_text_v1}
+use compiler.hir.hir_types.{HirModule, SymbolId}
+use compiler.hir.hir_definitions.{HirFunction, HirExpr, HirExprKind, HirStmt, HirStmtKind}
+
+val HIR_EXPR_FLAG_HAS_TYPE: i64 = 1
+val HIR_EXPR_FLAG_UNINIT_MARKER: i64 = 2
+val HIR_EXPR_FLAG_BRACKET_SLICE: i64 = 4
+val HIR_EXPR_FLAG_ARROW_UPDATE: i64 = 8
+
+class HirColumnArenaV1:
+    span_file_ids: [i64]
+    span_starts: [i64]
+    span_ends: [i64]
+    span_lines: [i64]
+    span_cols: [i64]
+    expr_kind_tags: [i64]
+    expr_span_ids: [i64]
+    expr_flags: [i64]
+    stmt_kind_tags: [i64]
+    stmt_span_ids: [i64]
+    fn_names: [text]
+    fn_span_ids: [i64]
+    fn_stmt_offsets: [i64]
+    fn_stmt_counts: [i64]
+    unique_file_ids: [i64]
+
+    fn span_count() -> i64:
+        self.span_starts.len()
+
+    fn expr_count() -> i64:
+        self.expr_kind_tags.len()
+
+    fn stmt_count() -> i64:
+        self.stmt_kind_tags.len()
+
+    fn fn_count() -> i64:
+        self.fn_names.len()
+
+class HirColumnStatsV1:
+    fn_count: i64
+    stmt_count: i64
+    expr_count: i64
+    span_count: i64
+    unique_files: i64
+    dense_span_bytes_est: i64
+    columnar_span_bytes_est: i64
+
+fn hir_column_arena_new_v1() -> HirColumnArenaV1:
+    HirColumnArenaV1(
+        span_file_ids: [],
+        span_starts: [],
+        span_ends: [],
+        span_lines: [],
+        span_cols: [],
+        expr_kind_tags: [],
+        expr_span_ids: [],
+        expr_flags: [],
+        stmt_kind_tags: [],
+        stmt_span_ids: [],
+        fn_names: [],
+        fn_span_ids: [],
+        fn_stmt_offsets: [],
+        fn_stmt_counts: [],
+        unique_file_ids: []
+    )
+
+fn _record_unique_file(arena: HirColumnArenaV1, file_id: i64):
+    if file_id <= 0:
+        return
+    var i = 0
+    while i < arena.unique_file_ids.len():
+        if arena.unique_file_ids[i] == file_id:
+            return
+        i = i + 1
+    arena.unique_file_ids = arena.unique_file_ids.push(file_id)
+
+fn hir_column_arena_push_span_v1(arena: HirColumnArenaV1, span: Span) -> i64:
+    val file_id = span_intern_file_v1(span.file)
+    _record_unique_file(arena, file_id)
+    val idx = arena.span_starts.len()
+    arena.span_file_ids = arena.span_file_ids.push(file_id)
+    arena.span_starts = arena.span_starts.push(span.start)
+    arena.span_ends = arena.span_ends.push(span.end)
+    arena.span_lines = arena.span_lines.push(span.line)
+    arena.span_cols = arena.span_cols.push(span.col)
+    idx
+
+fn hir_column_arena_span_at_v1(arena: HirColumnArenaV1, idx: i64) -> Span:
+    if idx < 0 or idx >= arena.span_starts.len():
+        return Span.empty()
+    val start = arena.span_starts[idx]
+    val end = arena.span_ends[idx]
+    val length = if end >= start: end - start else: 0
+    Span(
+        start: start,
+        end: end,
+        line: arena.span_lines[idx],
+        col: arena.span_cols[idx],
+        file: span_file_text_v1(arena.span_file_ids[idx]),
+        length: length
+    )
+
+fn hir_column_arena_pack_expr_flags_v1(has_type_: bool, is_uninit_marker: bool, bracket_slice: bool, arrow_update: bool) -> i64:
+    var flags = 0
+    if has_type_:
+        flags = flags + HIR_EXPR_FLAG_HAS_TYPE
+    if is_uninit_marker:
+        flags = flags + HIR_EXPR_FLAG_UNINIT_MARKER
+    if bracket_slice:
+        flags = flags + HIR_EXPR_FLAG_BRACKET_SLICE
+    if arrow_update:
+        flags = flags + HIR_EXPR_FLAG_ARROW_UPDATE
+    flags
+
+fn hir_column_arena_has_flag_v1(flags: i64, bit: i64) -> bool:
+    ((flags / bit) % 2) == 1
+
+fn hir_column_arena_push_expr_v1(arena: HirColumnArenaV1, kind_tag: i64, expr: HirExpr) -> i64:
+    val span_id = hir_column_arena_push_span_v1(arena, expr.span)
+    val flags = hir_column_arena_pack_expr_flags_v1(
+        expr.has_type_,
+        expr.is_uninit_marker,
+        expr.bracket_slice,
+        expr.arrow_update
+    )
+    val idx = arena.expr_kind_tags.len()
+    arena.expr_kind_tags = arena.expr_kind_tags.push(kind_tag)
+    arena.expr_span_ids = arena.expr_span_ids.push(span_id)
+    arena.expr_flags = arena.expr_flags.push(flags)
+    idx
+
+fn hir_column_arena_push_stmt_v1(arena: HirColumnArenaV1, kind_tag: i64, stmt: HirStmt) -> i64:
+    val span_id = hir_column_arena_push_span_v1(arena, stmt.span)
+    val idx = arena.stmt_kind_tags.len()
+    arena.stmt_kind_tags = arena.stmt_kind_tags.push(kind_tag)
+    arena.stmt_span_ids = arena.stmt_span_ids.push(span_id)
+    idx
+
+fn _classify_expr_kind_tag(expr: HirExpr) -> i64:
+    match expr.kind:
+        case HirExprKind.IntLit(_, _): 1
+        case HirExprKind.FloatLit(_, _): 2
+        case HirExprKind.StringLit(_, _): 3
+        case HirExprKind.BoolLit(_): 4
+        case HirExprKind.NilLit: 5
+        case HirExprKind.Var(_): 6
+        case HirExprKind.Call(_, _, _): 7
+        case HirExprKind.MethodCall(_, _, _, _): 8
+        case HirExprKind.Binary(_, _, _): 9
+        case HirExprKind.Unary(_, _): 10
+        case HirExprKind.Field(_, _, _): 11
+        case HirExprKind.Index(_, _): 12
+        case HirExprKind.Block(_): 13
+        case HirExprKind.If(_, _, _): 14
+        case _: 99
+
+fn _classify_stmt_and_ingest(arena: HirColumnArenaV1, stmt: HirStmt):
+    var tag = 99
+    match stmt.kind:
+        case HirStmtKind.Expr(expr):
+            tag = 1
+            val expr_tag = _classify_expr_kind_tag(expr)
+            val _eid = hir_column_arena_push_expr_v1(arena, expr_tag, expr)
+        case HirStmtKind.Let(_, _, init):
+            tag = 2
+            val init_tag = _classify_expr_kind_tag(init)
+            val _eid = hir_column_arena_push_expr_v1(arena, init_tag, init)
+        case HirStmtKind.Assign(target, _, value):
+            tag = 3
+            val _t_id = hir_column_arena_push_expr_v1(arena, _classify_expr_kind_tag(target), target)
+            val _v_id = hir_column_arena_push_expr_v1(arena, _classify_expr_kind_tag(value), value)
+        case HirStmtKind.Block(block):
+            tag = 4
+            var si = 0
+            while si < block.stmts.len():
+                _classify_stmt_and_ingest(arena, block.stmts[si])
+                si = si + 1
+        case HirStmtKind.AsmAssert(_):
+            tag = 5
+    val _sid = hir_column_arena_push_stmt_v1(arena, tag, stmt)
+
+fn hir_column_arena_from_module_v1(module: HirModule) -> HirColumnArenaV1:
+    val arena = hir_column_arena_new_v1()
+    for (_sym, func) in module.functions:
+        val fn_span_id = hir_column_arena_push_span_v1(arena, func.span)
+        val offset = arena.stmt_kind_tags.len()
+        val stmts = func.body.stmts
+        var si = 0
+        while si < stmts.len():
+            _classify_stmt_and_ingest(arena, stmts[si])
+            si = si + 1
+        val count = arena.stmt_kind_tags.len() - offset
+        arena.fn_names = arena.fn_names.push(func.name)
+        arena.fn_span_ids = arena.fn_span_ids.push(fn_span_id)
+        arena.fn_stmt_offsets = arena.fn_stmt_offsets.push(offset)
+        arena.fn_stmt_counts = arena.fn_stmt_counts.push(count)
+    arena
+
+fn hir_column_arena_stats_v1(arena: HirColumnArenaV1) -> HirColumnStatsV1:
+    val spans = arena.span_starts.len()
+    val files = arena.unique_file_ids.len()
+    # Dense Span holds 5 i64 fields + 1 RuntimeValue text header (48 B) + per-node file string clone (~48 B).
+    val dense_bytes = spans * 96
+    # Columnar stores 5 i64 columns per span (40 B) + one unique interned path table (~48 B per unique file).
+    val columnar_bytes = (spans * 40) + (files * 48)
+    HirColumnStatsV1(
+        fn_count: arena.fn_names.len(),
+        stmt_count: arena.stmt_kind_tags.len(),
+        expr_count: arena.expr_kind_tags.len(),
+        span_count: spans,
+        unique_files: files,
+        dense_span_bytes_est: dense_bytes,
+        columnar_span_bytes_est: columnar_bytes
+    )
+
+export HirColumnArenaV1, HirColumnStatsV1
+export HIR_EXPR_FLAG_HAS_TYPE, HIR_EXPR_FLAG_UNINIT_MARKER
+export HIR_EXPR_FLAG_BRACKET_SLICE, HIR_EXPR_FLAG_ARROW_UPDATE
+export hir_column_arena_new_v1, hir_column_arena_push_span_v1, hir_column_arena_span_at_v1
+export hir_column_arena_pack_expr_flags_v1, hir_column_arena_has_flag_v1
+export hir_column_arena_push_expr_v1, hir_column_arena_push_stmt_v1
+export hir_column_arena_from_module_v1, hir_column_arena_stats_v1

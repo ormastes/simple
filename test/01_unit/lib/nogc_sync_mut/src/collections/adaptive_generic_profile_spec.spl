@@ -1,5 +1,33 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+"""
+## Purpose and audience
+`AdaptiveMap<K, V>` and `AdaptiveSet<K>` are the generic adaptive containers:
+per instance they hold linear, hash or ordered storage, chosen by an
+attribute, a measured workload profile (including paired hash probe and
+collision counts) or live collision counters. These scenarios show that auto
+storage stays sound for a key without native order, that measured and live
+collision feedback moves integer keys to ordered storage without losing
+values, and that a present `None` payload counts as a hit. Readers are
+standard-library and compiler authors who choose a container algorithm.
+Category: Library.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_generic_profile_spec.spl
+## Compatibility and limitations
+Interpreter lane. The opaque-key fixture relies on the interpreter returning
+an extern's array value through an `i64` key (see the fixture comment); it is
+not a native-lane fixture.
+## Verification guidance and troubleshooting
+If the first scenario reports `Ordered` where `Hash` is expected, check its
+first two expectations: when the fixture key is natively ordered, ordered
+storage is the correct choice and the fixture, not the map, is wrong.
+## Lifecycle links
+Research: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Architecture: doc/04_architecture/compiler/profile_switchable_container_algorithms.md
+Design: doc/05_design/compiler/profile_switchable_container_algorithms.md
+Requirements: doc/02_requirements/feature/profile_switchable_container_algorithms.md
+"""
+# @req REQ-PSC-002 REQ-PSC-003
+# @manual_section: Generic adaptive map and set storage
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
@@ -9,11 +37,27 @@ use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveSetWorkloadProfile
 }
 
-extern fn rt_dict_new(cap_hint: i64) -> i64
+# Opaque key fixture: an erased generic key whose runtime value has no native
+# order. The interpreter returns this extern's glyph rows as an array value;
+# erased through `i64` it reaches spl_ordered_key_cmp as a registered Array
+# heap object, so ordered_key_native_usable is false. Distinct codepoints give
+# distinct, self-equal keys. The earlier fixture `rt_dict_new(8)` stopped
+# working: the interpreter returns that handle as a plain Int, and the
+# spl_ordered_key_cmp bridge (compiler_rust/compiler/src/interpreter_extern/
+# collection_capture.rs `word`) re-encodes an Int as a tagged integer, so the
+# handle looked natively ordered. Interpreter lane only. The same rt_dict_new
+# key is still used by test/fixtures/profile_switchable/unsupported_ordered_key_probe.spl:7
+# and has the same problem there (recorded in the pr1870/pr1830 bug doc).
+extern fn rt_gui_get_glyph_8x16(codepoint: i64) -> i64
+
+fn opaque_key_for(codepoint: i64) -> i64:
+    rt_gui_get_glyph_8x16(codepoint)
 
 describe "generic adaptive collections consume paired collision feedback":
     it "keeps auto storage sound when a key has no native order":
-        val opaque_key = rt_dict_new(8)
+        # @req REQ-PSC-002
+        step("Confirm the fixture key has no native order while an integer key does")
+        val opaque_key = opaque_key_for(65)
         expect(ordered_key_native_usable(7)).to_be(true)
         expect(ordered_key_native_usable(opaque_key)).to_be(false)
         val policy = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
@@ -52,7 +96,7 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(empty.get(opaque_key) ?? "").to_equal("value")
         expect(empty.keys()).to_equal([opaque_key])
         val empty_snapshot = empty.entries()
-        expect(empty_snapshot.len()).to_equal(1)
+        expect(empty_snapshot.len()).to_equal(1)  # oracle: one opaque key was inserted
         expect(empty_snapshot[0].value).to_equal("value")
         empty.clear()
         expect(empty.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
@@ -77,9 +121,9 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(mixed.put(opaque_key, "opaque-updated")).to_be(false)
         expect(mixed.keys()).to_equal([opaque_key, 7])
         val mixed_snapshot = mixed.entries()
-        expect(mixed_snapshot.len()).to_equal(2)
+        expect(mixed_snapshot.len()).to_equal(2)  # oracle: the opaque key and key 7
         expect(mixed_snapshot[0].key).to_equal(opaque_key)
-        expect(mixed_snapshot[1].key).to_equal(7)
+        expect(mixed_snapshot[1].key).to_equal(7)  # oracle: insertion order keeps 7 after the opaque key
         var saw_opaque = false
         var saw_supported = false
         for entry in mixed_snapshot:
@@ -94,7 +138,7 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(mixed.remove(opaque_key) ?? "").to_equal("opaque-updated")
         expect(mixed.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(mixed.get(7) ?? "").to_equal("seven")
-        val second_opaque_key = rt_dict_new(8)
+        val second_opaque_key = opaque_key_for(66)
         var two_opaque: AdaptiveMap<i64, text> = AdaptiveMap.with_site_and_target(
             policy, prior.site_id, prior.target_profile_id)
         expect(two_opaque.put(opaque_key, "first")).to_be(true)
@@ -131,12 +175,12 @@ describe "generic adaptive collections consume paired collision feedback":
         existing.set_attribute(AdaptiveSetAttribute.Linear)
         expect(existing.keys()).to_equal([3, 7, opaque_key, 5])
         val linear_snapshot = existing.entries()
-        expect(linear_snapshot.len()).to_equal(4)
+        expect(linear_snapshot.len()).to_equal(4)  # oracle: keys 3, 7, the opaque key and 5
         expect(linear_snapshot[2].value).to_equal("opaque")
         existing.set_attribute(AdaptiveSetAttribute.Hash)
         expect(existing.keys()).to_equal([3, 7, opaque_key, 5])
         val hash_snapshot = existing.entries()
-        expect(hash_snapshot.len()).to_equal(4)
+        expect(hash_snapshot.len()).to_equal(4)  # oracle: keys 3, 7, the opaque key and 5
         expect(hash_snapshot[2].value).to_equal("opaque")
         expect(existing.remove(opaque_key) ?? "").to_equal("opaque")
         expect(existing.keys()).to_equal([3, 5, 7])
@@ -151,6 +195,8 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(fallback_set.snapshot_values()).to_equal([3, 7])
 
     it "moves auto integer-key map and set after live hash collisions":
+        # @req REQ-PSC-002
+        step("Drive many missing-key probes through hash storage until live collisions move it to ordered storage")
         val policy = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
         var map: AdaptiveMap<i64, text> = AdaptiveMap.with_profile(policy)
         var set: AdaptiveSet<i64> = AdaptiveSet.with_profile(policy)
@@ -173,24 +219,28 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "counts a present nil payload as a lookup hit in every storage":
+        # @req REQ-PSC-002
+        step("Store a None payload and read it in linear, hash and ordered storage")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         var map: AdaptiveMap<i64, text?> = AdaptiveMap.with_profile(policy)
         expect(map.put(7, nil)).to_be(true)
         expect(map.contains_key(7)).to_be(true)
         map.get(7)
-        expect(map.observation().hits).to_equal(2)
-        expect(map.observation().misses).to_equal(0)
+        expect(map.observation().hits).to_equal(2)  # oracle: contains_key and get both hit key 7
+        expect(map.observation().misses).to_equal(0)  # oracle: no absent key was probed
         map.set_attribute(AdaptiveSetAttribute.Hash)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
         map.get(7)
-        expect(map.observation().hits).to_equal(3)
+        expect(map.observation().hits).to_equal(3)  # oracle: one more hit after the hash switch
         map.set_attribute(AdaptiveSetAttribute.Ordered)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         map.get(7)
-        expect(map.observation().hits).to_equal(4)
-        expect(map.observation().misses).to_equal(0)
+        expect(map.observation().hits).to_equal(4)  # oracle: one more hit after the ordered switch
+        expect(map.observation().misses).to_equal(0)  # oracle: no absent key was probed
 
     it "uses ordered integer-key storage from a hot no-hash profile":
+        # @req REQ-PSC-003
+        step("Apply a hot profile to a map and a set whose policy forbids hash storage")
         val policy = AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 32, allow_hash: false)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://generic/no-hash#stable", target_profile_id: "x86_64-v3",
@@ -211,6 +261,8 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(set.contains(7)).to_be(true)
 
     it "moves integer-key map entries to ordered storage without losing values":
+        # @req REQ-PSC-003
+        step("Apply a high-collision profile to a map, then to a map forced to hash")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://generic/map-collision#stable", target_profile_id: "x86_64-v3",
@@ -233,6 +285,8 @@ describe "generic adaptive collections consume paired collision feedback":
         expect(forced.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
 
     it "delegates integer-key set feedback to one ordered map backing":
+        # @req REQ-PSC-003
+        step("Apply a high-collision profile to a set and use it")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://generic/set-collision#stable", target_profile_id: "x86_64-v3",

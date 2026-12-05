@@ -178,3 +178,38 @@ de-collide by merging `host_os`/`host_arch`/`resolve_command` into
 `platform/__init__.spl`, pick ONE `exe_ext`/`lib_ext` owner (the `target_ext`
 seam looks load-bearing for cross-target baking), and only then delete
 `platform.spl`. Until then the shadowing pair is latent, not active.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+No change; Defect 1 needs stage-2 native verification (exe_ext/lib_ext owner choice) before either module is deleted.
+
+---
+
+## 2026-11-30 (lane p3-y1) — census of the collision class; still OPEN, blocked
+
+Fix item 3 asked for a guard against `X.spl` beside `X/__init__.spl`. A census
+of `src/lib/**` shows the pattern is a **convention, not a one-off**: there are
+**28 pairs** (759 `__init__.spl` checked).
+
+- **22 are pure facades** with no `fn` definitions in the file module, for
+  example `{gc_async_mut,gc_sync_mut,nogc_async_mut,nogc_sync_mut}/{io,net,spec,platform}.spl`
+  and `*/src/tensor.spl`.
+- **6 define their own functions** beside a directory module. These are the
+  real shadowing hazards of this record's Defect 1 kind:
+
+| file module | fns |
+|---|---|
+| `common/math.spl` | 39 |
+| `nogc_async_mut/concurrent.spl` | 9 |
+| `nogc_sync_mut/debug.spl` | 5 |
+| `nogc_sync_mut/platform.spl` | 19 (this record) |
+| `nogc_sync_mut/spec.spl` | 113 |
+| `nogc_sync_mut/src/tensor.spl` | 16 |
+
+The guard was **deliberately not added**. Whether to ban the pattern or allow
+facade-only files is an owner policy decision, and a P3 lane should not impose
+a 28-entry ratchet. Defect 1 itself (merging the two `platform` modules) stays
+blocked on stage-2 native verification of the `exe_ext`/`lib_ext` owner
+(`target_ext` seam vs hardcoded), as recorded 2026-11-13 and 2026-11-29.

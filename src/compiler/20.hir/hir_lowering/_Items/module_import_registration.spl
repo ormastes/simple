@@ -19,11 +19,14 @@ use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{hash_text}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
 use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_symbol_table_methods.{hir_symbol_declaration_category_v1}
 use compiler.hir.hir_lowering.type_aliases.*
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_type, hir_dependency_type_name, hir_dependency_is_qualified_path}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
+use compiler.common.visibility.{effective_visibility}
+use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_init_field_v1, RequiredInitClassV1, RequiredInitFieldV1}
 use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1, module_surface_export_origin_index_lookup, module_surface_name_position, ModuleSurfaceEnum, ModuleSurfaceTrait, ModuleSurfaceComposite}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_container, hir_compilation_declares_nominal}
 use compiler.hir.hir_lowering._Items.module_import_resolution.{private_import_is_test_importer}
@@ -33,7 +36,7 @@ use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_
 use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.dependency.{member_access_scope_for_modules, member_visibility_allows, aggregate_constructor_visibility_allows}
-use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_package_name, module_surface_package_name_from_name}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_package_name, module_surface_package_name_from_name}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_relative_name_from_path}
 use compiler.core.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
 use compiler.core.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
@@ -56,10 +59,10 @@ impl HirLowering:
         # Fully qualified annotations name their declaring module, not a local
         # symbol whose spelling happens to contain dots. Never fall back to a
         # same-named type in the importing module on an owner miss.
-        var separator = name.len() - 1
+        var separator = name.byte_len() - 1
         while separator >= 0 and name.substring(separator, separator + 1) != ".":
             separator = separator - 1
-        if separator <= 0 or separator + 1 >= name.len():
+        if separator <= 0 or separator + 1 >= name.byte_len():
             return -1
         val owner_name = name.substring(0, separator)
         val member_name = name.substring(separator + 1)
@@ -147,18 +150,19 @@ impl HirLowering:
         # types are lowered without a provider declaration. Match the callable
         # dependency policy, including optional sugar, before the owner chase.
         # Capitalized user types and container names still require resolution.
-        if hir_dependency_is_builtin_type(hir_dependency_type_name(dependency)):
+        val dependency_name = hir_dependency_type_name(dependency)
+        if hir_dependency_is_builtin_type(dependency_name):
             return
         # A fully-qualified field spelling resolves through
         # resolve_qualified_named_type (types.spl); see hir_dependency_is_qualified_path.
-        if hir_dependency_is_qualified_path(hir_dependency_type_name(dependency)):
+        if hir_dependency_is_qualified_path(dependency_name):
             return
         # `i64?` / `Option<T>` fields name `Option`, which lower_named_kind
         # resolves without a declaration; chase it only if some module declares it.
-        if hir_dependency_is_builtin_container(hir_dependency_type_name(dependency)) and
-           not hir_compilation_declares_nominal(self.module_surfaces, hir_dependency_type_name(dependency)):
+        if hir_dependency_is_builtin_container(dependency_name) and
+           not hir_compilation_declares_nominal(self.module_surfaces, dependency_name):
             return
-        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency) >= 0:
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
             return
         # A field dependency is TRANSITIVE: the importer never named it. It
         # keeps the seed's bare binding (`use dep.{make_holder}` then
@@ -180,24 +184,24 @@ impl HirLowering:
         # An ambiguous bare name counts as taken; only an explicit import
         # (supersede_transitive_bare_type) or the module's own declaration
         # can bind it afterwards.
-        val bare_bound_before = self.import_binding_or_invalid(dependency).is_valid()
-        val bare_taken = bare_bound_before or self.transitive_bare_is_ambiguous(dependency)
-        val dependency_local = if bare_taken: "{imported_mod.module_name}::{dependency}" else: dependency
+        val bare_bound_before = self.import_binding_or_invalid(dependency_name).is_valid()
+        val bare_taken = bare_bound_before or self.transitive_bare_is_ambiguous(dependency_name)
+        val dependency_local = if bare_taken: "{imported_mod.module_name}::{dependency_name}" else: dependency_name
         val saved_field_dependency = self.registering_field_dependency
         self.registering_field_dependency = true
         self.register_imported_symbol(
-            imported_mod.physical_index, imported_mod_name, dependency, dependency_local,
+            imported_mod.physical_index, imported_mod_name, dependency_name, dependency_local,
             import_span, materialize_enum)
         self.registering_field_dependency = saved_field_dependency
-        self.note_transitive_bare_type(dependency, imported_mod.module_name, bare_taken)
-        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency) >= 0:
+        self.note_transitive_bare_type(dependency_name, imported_mod.module_name, bare_taken)
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
             return
         self.materialize_imported_callable_explicit_dependency(
-            imported_mod, dependency, import_span, materialize_enum)
-        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency) >= 0:
+            imported_mod, dependency_name, import_span, materialize_enum)
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
             return
         self.materialize_imported_field_package_dependency(
-            imported_index, dependency, import_span, materialize_enum)
+            imported_index, dependency_name, import_span, materialize_enum)
 
     fn import_binding_or_invalid(local_name: text) -> SymbolId:
         if self.registering_lexical_import:
@@ -853,6 +857,17 @@ impl HirLowering:
             self.prescan_type_parameters = saved_parameters
             val canonical_composite_name = imported_mod.module_name + "." + imported_name
             self.struct_field_types_by_name[canonical_composite_name] = imported_field_types
+            if composite.async_immutable:
+                var required_fields: [RequiredInitFieldV1] = []
+                for raw_field in composite.fields:
+                    val field: ModuleSurfaceField = raw_field
+                    required_fields.push(hir_required_init_field_v1(self.symbols,
+                        field.name, imported_field_types[field.name], field.has_default))
+                self.imported_required_init[imported_type.id] = RequiredInitClassV1(
+                    name: canonical_composite_name, symbol_id: imported_type.id,
+                    public: effective_visibility(composite.name, imported_mod.canonical_path, composite.is_public),
+                    async_enabled: true, async_fields: composite.async_immutable_fields,
+                    tree: "", fields: required_fields, span: composite.span)
             # bug=hir_imported_nominal_return_layout_not_transported_2026-11-12:
             # record the imported struct in the NON-owning side table. The row
             # is identity-only (imported_layout_row_v1.spl): a per-importer copy
@@ -1056,10 +1071,24 @@ impl HirLowering:
             # CHAINWB (2026-09-01): split from a two-hop chain rooted at `self`.
             val existing_alias_symbol_id = self.import_binding_or_invalid(local_name)
             val already_bound = existing_alias_symbol_id.is_valid()
+            var alias_same_owner = false
+            if already_bound and self.symbols.symbols.has(existing_alias_symbol_id.id):
+                val existing_alias_sym: HirSymbol = self.symbols.symbols[existing_alias_symbol_id.id]
+                if val existing_alias_owner = existing_alias_sym.defining_module:
+                    alias_same_owner = existing_alias_owner == imported_mod.module_name
+            if already_bound and not alias_same_owner:
+                val qualified_local = "{imported_mod.module_name}::{imported_name}"
+                if local_name == qualified_local:
+                    return selected_category
+                self.register_imported_symbol(
+                    imported_mod.physical_index, imported_mod_name,
+                    imported_name, qualified_local, import_span,
+                    materialize_enum)
+                return selected_category
             if not already_bound:
-                # SymbolTable.define's type-level first-write-wins list does
-                # not include TypeAlias. Guard the define itself so an alias
-                # cycle or competing import cannot shadow the first binding.
+                # Guard before define as well so an alias cycle or competing
+                # import skips template registration cleanly (SymbolTable.define
+                # also enforces first-write-wins for TypeAlias).
                 val imported_type = self.symbols.define(local_name, SymbolKind.TypeAlias, nil, import_span, Visibility.Public, false, Some(imported_mod.module_name))
                 self.symbols.rename_symbol(imported_type, imported_name)
                 self.symbols.bind_qualified_type(imported_mod.module_name, imported_name, imported_type)
@@ -1149,13 +1178,123 @@ impl HirLowering:
                 self.symbols.rename_symbol(imported_fn_sym, imported_name)
             self.qualify_imported_function_symbol(imported_fn_sym, imported_mod.module_name, imported_name)
             val imported_callable: ModuleSurfaceCallable = imported_mod.callable_values[callable_position]
-            self.record_surface_call_arity_row(imported_fn_sym.id, imported_callable, false)
+            # Candidate literals only become facts after selecting the physical
+            # standard-library declaration, never the importing alias.
+            val defaults = imported_callable.cooperative_tile_literal_defaults_v1
+            var trusted_tile_defaults = false
+            if defaults != "":
+                val owner = module_surface_fold_std_alias(imported_mod.module_name)
+                val path = imported_mod.canonical_path
+                trusted_tile_defaults = (imported_name == "tiles" and
+                    owner == "lib.gc_async_mut.gpu.tile_domain" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile_domain.spl")) or
+                    ((imported_name == "gemm_region" or imported_name == "gemm_region_ready" or
+                    imported_name == "gemm_region_two_slot_ready" or imported_name == "gemm_region_two_slot_ready_cpu") and
+                    owner == "lib.gc_async_mut.gpu.tile" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile.spl"))
+            if trusted_tile_defaults:
+                self.record_surface_tile_call_arity_row(imported_fn_sym.id, imported_callable)
+            else:
+                self.record_surface_call_arity_row(imported_fn_sym.id, imported_callable, false)
             self.symbols.mark_generic_callable(imported_fn_sym, imported_callable.type_params.len())
             self.prescan_imported_generic_function_return(imported_fn_sym, imported_callable, fn_type)
             if not fn_type.?:
                 val declared_params = self.declared_imported_param_types_v1(
                     imported_callable, imported_mod.module_name, None)
                 self.symbols.mark_declared_callable_params_v1(imported_fn_sym, declared_params)
+            # The authored operation owns its prepared implementation. Keep its
+            # caller-local binding separate from any user function of the same name.
+            if (imported_name == "store_region_ready" or imported_name == "store_region_ready_cpu") and
+                    not imported_callable.is_extern and
+                    imported_callable.params.len() == 4 and imported_callable.type_params.len() == 0 and
+                    (imported_mod.module_name == "std.gc_async_mut.gpu.tile" or imported_mod.module_name == "lib.gc_async_mut.gpu.tile"):
+                val canonical = "gemm_store_region_two_slot_ready"
+                val physical = if module_surface_name_position(imported_mod.callable_names, canonical) >= 0: canonical
+                    else: "gemm_store_region_two_slot_ready_cpu"
+                if module_surface_name_position(imported_mod.callable_names, physical) >= 0:
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                        physical, ":processing:tile:two-slot-store", 0, 9)
+            if (imported_name == "processing_submit_u32_query" or imported_name == "processing_submit_u32_query_ready") and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_scan" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_scan"):
+                val ready = imported_name == "processing_submit_u32_query_ready"
+                val physical = if ready: "processing_submit_u32_record_scan_ready" else: "processing_submit_u32_record_scan"
+                val alias = if ready: ":processing:u32-query:ready-submit" else: ":processing:u32-query:record-submit"
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span, physical, alias, 1, 5)
+                val empty_helper = if ready: "processing_submit_u32_empty_record_scan_ready" else: "processing_submit_u32_empty_record_scan"
+                if module_surface_name_position(imported_mod.callable_names, empty_helper) >= 0:
+                    val empty_alias = if ready: ":processing:u32-query:empty-ready-submit" else: ":processing:u32-query:empty-submit"
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span, empty_helper, empty_alias, 1, 5)
+            if imported_name == "processing_submit_u32_reduction_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_reduce" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_reduce"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_reduce_projection_ready", ":processing:u32-query:reduction-submit", 0, 2)
+            if imported_name == "processing_submit_u32_window_sum_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_window_sum" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_window_sum"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_window_projection_ready", ":processing:u32-query:window-submit", 1, 5)
+            if imported_name == "processing_submit_f64_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_join_projection_ready", ":processing:f64-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_u32_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_sort_projection_ready", ":processing:u32-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_u32_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_top_k_projection_ready", ":processing:u32-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_f64_sort_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_sort_records_projection_ready", ":processing:f64-record-query:sort-submit", 1, 6)
+            if imported_name == "processing_submit_text_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_sort_projection_ready", ":processing:text-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_f64_top_k_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_top_k_records_projection_ready", ":processing:f64-record-query:top_k-submit", 1, 7)
+            if imported_name == "processing_submit_text_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_top_k_projection_ready", ":processing:text-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_u32_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_distinct_projection_ready", ":processing:u32-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_join_projection_ready", ":processing:u32-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_text_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_join_projection_ready", ":processing:text-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_f64_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_distinct_projection_ready", ":processing:f64-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_group_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_group_count" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_group_count"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_group_projection_ready", ":processing:u32-query:group-submit", 0, 4)
             if self.reference_origins_v1.enabled:
                 self.reference_origins_v1.record_imported_callable(
                     imported_fn_sym.id, imported_mod.module_name, imported_name,
@@ -1176,6 +1315,15 @@ impl HirLowering:
             val imported_constant_symbol = self.symbols.define(local_name, SymbolKind.Const, imported_constant_type, import_span,
                 Visibility.Public, imported_constant.is_mutable,
                 Some(imported_mod.module_name))
+            if not imported_constant.has_type_ and imported_constant.has_inferred_type_:
+                for dependency in parser_type_named_dependencies(imported_constant.inferred_type_):
+                    self.materialize_imported_callable_dependency(
+                        imported_mod, imported_mod_name, dependency,
+                        import_span, materialize_enum)
+                val inferred_hir_type = self.imported_surface_type(
+                    imported_constant.inferred_type_, imported_mod.module_name)
+                if hir_const_type_settled(inferred_hir_type):
+                    self.record_imported_const_inferred_type(imported_constant_symbol.id, inferred_hir_type)
             # Lexical aliases are lookup keys, never declaration identities.
             if local_name != imported_name:
                 self.symbols.rename_symbol(imported_constant_symbol, imported_name)
@@ -1280,6 +1428,36 @@ impl HirLowering:
                         self.warning("[W-HIR-UNDECL-IMPORT-001] " + undecl_msg, import_span)
                 eprint("[hir-reexport-chase-unresolved] facade={imported_mod.module_name} item={imported_name} local={local_name} importer={self.module_filename}: the facade neither declares this name nor routes it through a resolvable re-export; nothing was registered and a later `unresolved type`/`unresolved name: {imported_name}` will be reported against an importing module instead")
         selected_category
+
+    # This alias cannot be spelled as a source identifier. Register it before
+    # completing caller HIR so closure naming and generic signature projection
+    # use the normal import owner and are part of the pre-expansion snapshot.
+    me register_processing_query_submit_target(imported_index: i64, surface: ModuleSurface, span: Span,
+            physical: text, alias: text, generic_count: i64, parameter_count: i64):
+        val origin = hir_export_origin_lookup_v1(self.module_surfaces, surface, physical)
+        if origin.found and (hir_export_origin_surface_index(self.module_surfaces, origin.owner_module) != imported_index or
+                origin.source_name != physical):
+            self.error("prepared record submit must be declared by the query owner", span)
+            return
+        val prior = self.import_binding_or_invalid(alias)
+        if prior.is_valid():
+            val existing = self.symbols.get_symbol(Some(prior))
+            if val symbol = existing:
+                if symbol.kind == SymbolKind.Function and symbol.defining_module == Some(surface.module_name) and
+                        (symbol.name == physical or symbol.name == surface.module_name + "." + physical):
+                    return
+            self.error("conflicting compiler binding for prepared record submit", span)
+            return
+        val position = module_surface_name_position(surface.callable_names, physical)
+        if position < 0:
+            self.error("prepared query declaration lacks its record submit implementation", span)
+            return
+        val target = surface.callable_values[position]
+        if target.is_extern or target.type_params.len() != generic_count or target.params.len() != parameter_count:
+            self.error("prepared record submit declaration has incompatible shape", span)
+            return
+        self.register_imported_symbol_selected_v1(imported_index, surface.preferred_registry_name,
+            physical, alias, span, false)
 
     me report_reexport_chase_stats():
         """Level-gated (SIMPLE_HIR_REEXPORT_STATS=1, default off) readout for the

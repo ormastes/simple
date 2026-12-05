@@ -1,0 +1,147 @@
+"""
+## Purpose and audience
+Verifies typed AoS/SoA native field reads, writes, and loop-index storage
+projections across widths 1, 2, 4, and 8 bytes through MIR projection lowering
+and x86_64 instruction selection.
+Category: Compiler / Storage Layout.
+"""
+# @cover src/compiler/60.mir_opt/mir_opt/storage_projection_lowering.spl
+# @req REQ-LAY-07 REQ-LAY-08 REQ-LAY-09
+
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.spec.step
+use std.common.structural.storage_layout.storage_layout_contracts.{
+    StorageConversionPolicy, StorageLayoutKind, storage_layout_plan_v1
+}
+use compiler.mir_opt.storage_projection_lowering.{
+    MIR_STORAGE_PROJECT_FIELD_READ_V1, MIR_STORAGE_PROJECT_FIELD_WRITE_V1,
+    MIR_STORAGE_PROJECT_LOAD_V1, MIR_STORAGE_PROJECT_STORE_V1,
+    lower_mir_storage_project_fields_v1, mir_storage_field_binding_v1,
+    mir_storage_view_binding_v1, mir_storage_view_site_binding_v1
+}
+use compiler.mir.mir_data.*
+use compiler.backend.native.isel_x86_64.{isel_module}
+use compiler.backend.native.mach_inst.{
+    X86_OP_ADD, X86_OP_IMUL,
+    X86_OP_MOVZX_REG_MEM8, X86_OP_MOVSX_REG_MEM16, X86_OP_MOV_REG_MEM32, X86_OP_MOV_REG_MEM,
+    X86_OP_MOV_MEM8_REG, X86_OP_MOV_MEM16_REG, X86_OP_MOV_MEM32_REG, X86_OP_MOV_MEM_REG
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+
+fn _mixed_width_plan(layout: StorageLayoutKind):
+    storage_layout_plan_v1(7101, layout, 1, 8, false,
+        StorageConversionPolicy.Cached, "w7-native-rw-v1", "typed-mixed-widths")
+
+fn _mixed_width_binding(layout: StorageLayoutKind):
+    mir_storage_view_binding_v1(7101, 1, 32, 1024, 16, false,
+        _mixed_width_plan(layout), [
+            mir_storage_field_binding_v1(0, 0, 1, 0),
+            mir_storage_field_binding_v1(1, 2, 2, 32),
+            mir_storage_field_binding_v1(2, 4, 4, 96),
+            mir_storage_field_binding_v1(3, 8, 8, 224)
+        ])
+
+fn _rw_loop_module(field_id: i64, signed_read: i64) -> MirModule:
+    val i64_type = MirType(kind: MirTypeKind.I64)
+    val ptr_type = MirType(kind: MirTypeKind.Ptr(pointee: i64_type, mutable: true))
+    val locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("base"), type_: ptr_type, kind: LocalKind.Arg(0)),
+        MirLocal(id: LocalId(id: 1), name: Some("idx"), type_: i64_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 2), name: Some("loaded"), type_: i64_type, kind: LocalKind.Temp),
+        MirLocal(id: LocalId(id: 3), name: Some("next_val"), type_: i64_type, kind: LocalKind.Temp)
+    ]
+    val read_inst = MirInst(kind: MirInstKind.Intrinsic(
+        Some(LocalId(id: 2)), MIR_STORAGE_PROJECT_FIELD_READ_V1, [
+            MirOperand.copy(LocalId(id: 0)),
+            MirOperand.copy(LocalId(id: 1)),
+            MirOperand.const_int(field_id),
+            MirOperand.const_int(signed_read)
+        ]), span: nil)
+    val write_inst = MirInst(kind: MirInstKind.Intrinsic(
+        None, MIR_STORAGE_PROJECT_FIELD_WRITE_V1, [
+            MirOperand.copy(LocalId(id: 0)),
+            MirOperand.copy(LocalId(id: 1)),
+            MirOperand.const_int(field_id),
+            MirOperand.copy(LocalId(id: 3))
+        ]), span: nil)
+    val entry = MirBlock(id: BlockId.new(0), label: Some("entry"), instructions: [],
+        terminator: MirTerminator.Goto(BlockId.new(1)))
+    val loop_hdr = MirBlock(id: BlockId.new(1), label: Some("loop_body"),
+        instructions: [read_inst, write_inst],
+        terminator: MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 2)))))
+    val func = MirFunction(
+        symbol: SymbolId.new(55), name: "rw_loop",
+        signature: MirSignature(params: [ptr_type], return_type: i64_type, is_variadic: false),
+        locals: locals, blocks: [entry, loop_hdr], entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {})
+    var funcs: Dict<SymbolId, MirFunction> = {}
+    funcs[SymbolId.new(55)] = func
+    MirModule(name: "storage_rw_loop", functions: funcs, statics: {}, constants: {}, types: {})
+
+fn _has_opcode(mod: MirModule, expected_op: i64) -> bool:
+    val mach = isel_module(mod)
+    for blk in mach.functions[0].blocks:
+        for inst in blk.insts:
+            if inst.opcode == expected_op:
+                return true
+    false
+
+describe "typed native storage field reads and writes across widths":
+    it "lowers 1, 2, 4, and 8 byte SoA reads and writes in a loop block to x86_64 opcodes":
+        # @req REQ-LAY-07 REQ-LAY-08
+        step("Lower loop-carried storage reads and writes for widths 1, 2, 4, and 8")
+        val site = mir_storage_view_site_binding_v1(55, 0, true, _mixed_width_binding(StorageLayoutKind.SoA))
+        val widths = [1, 2, 4, 8]
+        val signed_flags = [0, 1, 0, 0]
+        val expected_loads = [X86_OP_MOVZX_REG_MEM8, X86_OP_MOVSX_REG_MEM16, X86_OP_MOV_REG_MEM32, X86_OP_MOV_REG_MEM]
+        val expected_stores = [X86_OP_MOV_MEM8_REG, X86_OP_MOV_MEM16_REG, X86_OP_MOV_MEM32_REG, X86_OP_MOV_MEM_REG]
+        var i = 0
+        while i < 4:
+            val lowered = lower_mir_storage_project_fields_v1(_rw_loop_module(i, signed_flags[i]), [site])
+            assert_true(lowered.ok)
+            assert_equal(lowered.rewritten_count, 2)
+            val insts = lowered.module.functions[SymbolId.new(55)].blocks[1].instructions
+            match insts[0].kind:
+                case Intrinsic(_, name, args):
+                    assert_equal(name, MIR_STORAGE_PROJECT_LOAD_V1)
+                    match args[4].kind:
+                        case Const(MirConstValue.Int(w), _): assert_equal(w, widths[i])
+                        case _: assert_true(false)
+                case _: assert_true(false)
+            match insts[1].kind:
+                case Intrinsic(_, name, _): assert_equal(name, MIR_STORAGE_PROJECT_STORE_V1)
+                case _: assert_true(false)
+            assert_true(_has_opcode(lowered.module, expected_loads[i]))
+            assert_true(_has_opcode(lowered.module, expected_stores[i]))
+            assert_true(_has_opcode(lowered.module, X86_OP_ADD))
+            i = i + 1
+
+    it "agrees across AoS and SoA scales for 2-byte and 4-byte field writes":
+        # @req REQ-LAY-08 REQ-LAY-09
+        step("Verify AoS uses stride=16 while SoA uses packed element width scale=2 and scale=4")
+        val aos_site = mir_storage_view_site_binding_v1(55, 0, true, _mixed_width_binding(StorageLayoutKind.AoS))
+        val aos_lowered = lower_mir_storage_project_fields_v1(_rw_loop_module(1, 1), [aos_site])
+        assert_true(aos_lowered.ok)
+        val inst = aos_lowered.module.functions[SymbolId.new(55)].blocks[1].instructions[1]
+        match inst.kind:
+            case Intrinsic(_, _, args):
+                match args[2].kind:
+                    case Const(MirConstValue.Int(scale), _): assert_equal(scale, 16)
+                    case _: assert_true(false)
+                match args[3].kind:
+                    case Const(MirConstValue.Int(offset), _): assert_equal(offset, 2)
+                    case _: assert_true(false)
+            case _: assert_true(false)
+        assert_true(_has_opcode(aos_lowered.module, X86_OP_IMUL))
+
+    it "rejects unsupported non-power-of-two native field width cleanly":
+        # @req REQ-LAY-09
+        step("Reject a 3-byte field read with native-storage-field-width-unsupported")
+        val bad_binding = mir_storage_view_binding_v1(7101, 1, 16, 256, 8, false,
+            _mixed_width_plan(StorageLayoutKind.SoA), [mir_storage_field_binding_v1(0, 0, 3, 0)])
+        val site = mir_storage_view_site_binding_v1(55, 0, true, bad_binding)
+        val res = lower_mir_storage_project_fields_v1(_rw_loop_module(0, 0), [site])
+        assert_false(res.ok)
+        assert_equal(res.reason, "native-storage-field-width-unsupported")

@@ -85,6 +85,20 @@ pub(crate) fn clear_socket_handles() {
     SOCKET_HANDLES.clear();
 }
 
+/// Raw OS fd behind an interpreter socket handle (1000+), for the event-loop
+/// backends: they must hand the kernel the real descriptor, not the handle id
+/// (same mapping the Rust runtime's rt_event_loop_poll does via SOCKET_REGISTRY).
+#[cfg(unix)]
+pub(crate) fn socket_handle_raw_fd(id: i64) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    socket_entry(id).map(|entry| match entry.as_ref() {
+        SocketHandle::TcpListener(s) => s.as_raw_fd(),
+        SocketHandle::TcpStream(s) => s.as_raw_fd(),
+        SocketHandle::UdpSocket(s) => s.as_raw_fd(),
+        SocketHandle::RawSocket(s) => s.as_raw_fd(),
+    })
+}
+
 fn allocate_socket(socket: SocketHandle) -> i64 {
     let id = NEXT_SOCKET_HANDLE_ID.fetch_add(1, NetOrdering::SeqCst);
     SOCKET_HANDLES.insert(id, Arc::new(socket));
@@ -621,6 +635,34 @@ pub fn rt_tls_server_upgrade_tcp_interp(args: &[Value]) -> Result<Value, Compile
         release_socket(tcp);
     }
     Ok(Value::Int(conn))
+}
+
+/// `rt_tls_client_upgrade_tcp(tcp_fd, server_name) -> i64`: STARTTLS client
+/// upgrade of an interpreter TCP handle. The returned handle is a runtime
+/// rustls client connection, so the existing `rt_tls_client_*` delegates read,
+/// write and close it. The TCP handle is released only on success.
+pub fn rt_tls_client_upgrade_tcp_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let tcp = extract_handle(args, 0)?;
+    let Some(Value::Str(server_name)) = args.get(1) else {
+        return Err(crate::error::factory::argument_must_be(1, "text"));
+    };
+    let Ok(stream) = with_tcp_stream(tcp, |stream| stream.try_clone()) else {
+        return Ok(Value::Int(-1));
+    };
+    let conn = simple_runtime::value::net::tls_client_upgrade_stream(stream, server_name.as_str());
+    if conn >= 0 {
+        release_socket(tcp);
+    }
+    Ok(Value::Int(conn))
+}
+
+/// `rt_io_tcp_probe_peer(fd) -> i64`: non-consuming peer probe,
+/// 0=Alive 1=Closed 2=DataPending 3=Unsupported (unknown handle).
+pub fn rt_io_tcp_probe_peer_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = extract_handle(args, 0)?;
+    let code = with_tcp_stream(handle, |stream| Ok(simple_runtime::value::net::tcp_probe_peer_stream(stream)))
+        .unwrap_or(3);
+    Ok(Value::Int(code))
 }
 
 pub fn rt_io_tcp_accept_timeout_interp(args: &[Value]) -> Result<Value, CompileError> {

@@ -3,6 +3,8 @@
 
 use std.math
 use std.hash.Hash
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.sffi.ordered_key_cmp.{erased_key_native_hash}
 
 # ============================================================================
 # Map Entry (preserved for facade export compatibility)
@@ -77,8 +79,10 @@ struct Map<K, V> where K: Hash + Eq:
         self.size == 0
 
     fn hash_key(key: K) -> i64:
-        """Compute hash for key using Hash trait."""
-        key.hash()
+        """Compute hash for key using Hash trait (or erased runtime hash on compiled lanes)."""
+        if is_interpreter_runtime():
+            return key.hash()
+        erased_key_native_hash(key)
 
     fn bucket_for(self, hash: i64) -> i32:
         """Compute initial probe slot index from hash."""
@@ -299,6 +303,12 @@ struct Map<K, V> where K: Hash + Eq:
                     self.entry_keys.pop()
                     self.entry_values.pop()
                     self.size = self.size - 1
+                    if self.size == 0 and self.capacity > 64:
+                        self.slots = []
+                        self.capacity = 0
+                        self.tombstones = 0
+                    elif (self.tombstones as i64) * 2 > (self.capacity as i64) and self.capacity >= 16:
+                        self._rebuild_slots(self.capacity)
                     return Some(removed_val)
             slot = slot + 1
             if slot >= self.capacity:
@@ -309,11 +319,15 @@ struct Map<K, V> where K: Hash + Eq:
 
     me clear(self):
         """Remove all entries from map."""
-        val slot_len = self.slots.len() as i32
-        var i: i32 = 0
-        while i < slot_len:
-            self.slots[i] = MAP_SLOT_EMPTY
-            i = i + 1
+        if self.capacity > 64:
+            self.slots = []
+            self.capacity = 0
+        else:
+            val slot_len = self.slots.len() as i32
+            var i: i32 = 0
+            while i < slot_len:
+                self.slots[i] = MAP_SLOT_EMPTY
+                i = i + 1
         self.entry_hashes = []
         self.entry_keys = []
         self.entry_values = []

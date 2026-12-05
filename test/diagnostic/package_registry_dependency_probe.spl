@@ -1,0 +1,118 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_dependency.{decode_registry_dependency, decode_registry_dependencies,
+    encode_registry_dependency, registry_dependency_applies_to_host}
+use app.pkg.registry_version.{parse_registry_version, registry_version_satisfies}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PackageReleaseSidecar,
+    decode_package_release_sidecar, decode_package_release_artifacts, encode_packed_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    match dependency_probe():
+        case Ok(_):
+            print "PASS registry dependency typed roundtrip, constraints, host filters, field refusals, hash-bound sidecar and empty-edge compatibility"
+            return 0
+        case Err(reason):
+            print "FAIL registry dependency probe: {reason}"
+            return 1
+
+fn dependency_probe() -> Result<(), text>:
+    val record = dependency_record()
+    print "dependency probe: typed dependency"
+    val dependency = decode_registry_dependency(record)?
+    if dependency.registry != "simple.official" or dependency.name != "@alice/core" or dependency.kind != "library" or dependency.role != "distribution":
+        return Err("Dependency identity changed during typed decoding")
+    if not registry_version_satisfies(parse_registry_version("1.5.0")?, dependency.parsed_constraint) or
+            registry_version_satisfies(parse_registry_version("2.0.0")?, dependency.parsed_constraint):
+        return Err("Decoded dependency constraint was not preserved as the parsed model")
+    if sdn_encode_canonical(encode_registry_dependency(dependency)?) != sdn_encode_canonical(record):
+        return Err("Dependency canonical writing changed wire types or values")
+    if not registry_dependency_applies_to_host(dependency, "x86_64-pc-windows-msvc"):
+        return Err("Unconditional dependency did not apply")
+    print "dependency probe: conditional dependency"
+    val conditional = decode_registry_dependency(dependency_with("hosts", SdnValue.Array([SdnValue.String("x86_64-pc-windows-msvc")])))?
+    if not registry_dependency_applies_to_host(conditional, "x86_64-pc-windows-msvc") or
+            registry_dependency_applies_to_host(conditional, "x86_64-unknown-linux-gnu"):
+        return Err("Dependency host condition did not preserve exact triple selection")
+    if sdn_encode_canonical(encode_registry_dependency(conditional)?) != sdn_encode_canonical(dependency_with("hosts", SdnValue.Array([SdnValue.String("x86_64-pc-windows-msvc")]))):
+        return Err("Conditional dependency lost its hosts list")
+    print "dependency probe: invalid dependency fields"
+    for wrong in [dependency_with("constraint", SdnValue.Int(1)), dependency_with("registry", SdnValue.Int(1)),
+            dependency_with("name", SdnValue.String("@alice/../escape")), dependency_with("constraint", SdnValue.String("run(compiler)")),
+            dependency_with("kind", SdnValue.String("Library")), dependency_with("role", SdnValue.Array([])),
+            dependency_with("source", SdnValue.String("https://untrusted.invalid")),
+            dependency_with("hosts", SdnValue.Array([])), dependency_with("hosts", SdnValue.String("*")),
+            dependency_with("hosts", SdnValue.Array([SdnValue.Int(1)])),
+            dependency_with("hosts", SdnValue.Array([SdnValue.String("*-windows")])),
+            dependency_with("hosts", SdnValue.Array([SdnValue.String("x86_64-pc-windows-msvc"), SdnValue.String("x86_64-pc-windows-msvc")]))]:
+        match decode_registry_dependency(wrong):
+            case Ok(_): return Err("Invalid, executable, or contradictory dependency fields were accepted")
+            case Err(_): ()
+    match decode_registry_dependencies(SdnValue.Dict({})):
+        case Ok(_): return Err("Missing dependency declaration was accepted as an empty graph")
+        case Err(_): ()
+    var excessive: [SdnValue] = []
+    for index in 0..257:
+        excessive.push(record)
+    match decode_registry_dependencies(SdnValue.Dict({"dependencies": SdnValue.Array(excessive)})):
+        case Ok(_): return Err("Dependency count limit was not enforced")
+        case Err(_): ()
+    print "dependency probe: complete signed sidecar"
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val descriptor = dependency_descriptor(SdnValue.Array([record]))
+    val archive_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val source = encode_packed_release_sidecar(identity, descriptor, archive_digest, 1234)?
+    print "dependency probe: encoded sidecar"
+    val typed = bound_dependency_sidecar(source, identity)?
+    print "dependency probe: decoded bound sidecar"
+    if typed.dependencies.len() != 1 or typed.dependencies[0].name != "@alice/core" or typed.artifacts.dependency_free:
+        return Err("Authenticated sidecar lost dependency edges or advertised a dependency-free install")
+    val bytes = text_to_bytes_linear(source)
+    val binding = PackageReleaseSidecarBinding(identity: identity, sha256: package_bytes_sha256(bytes)?, length: bytes.len())
+    if decode_package_release_artifacts(bytes, binding)?.dependency_free:
+        return Err("Existing direct installer facade incorrectly marked a transitive release dependency-free")
+    val empty = bound_dependency_sidecar(encode_packed_release_sidecar(identity, dependency_descriptor(SdnValue.Array([])), archive_digest, 1234)?, identity)?
+    if empty.dependencies.len() != 0 or not empty.artifacts.dependency_free:
+        return Err("Explicit empty dependency sidecars lost compatibility")
+    match encode_packed_release_sidecar(identity, dependency_descriptor(SdnValue.Array([SdnValue.String("bad")])), archive_digest, 1234):
+        case Ok(_): return Err("Sidecar writer accepted an invalid dependency")
+        case Err(_): ()
+    val duplicated = source.replace("dependencies: [", "dependencies: [], dependencies: [")
+    if duplicated == source:
+        return Err("Fixture could not create duplicate dependency keys")
+    match bound_dependency_sidecar(duplicated, identity):
+        case Ok(_): return Err("Authenticated sidecar strict parser accepted duplicate dependency keys")
+        case Err(_): ()
+    val wrong_binding = PackageReleaseSidecarBinding(identity: identity, sha256: archive_digest, length: bytes.len())
+    match decode_package_release_sidecar(bytes, wrong_binding):
+        case Ok(_): return Err("Sidecar dependency decoding ignored the trusted digest")
+        case Err(_): ()
+    Ok(())
+
+fn dependency_record() -> SdnValue:
+    SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String("@alice/core"),
+        "constraint": SdnValue.String("^1.2.0"), "kind": SdnValue.String("library"), "role": SdnValue.String("distribution")})
+
+fn dependency_with(key: text, value: SdnValue) -> SdnValue:
+    match dependency_record():
+        case SdnValue.Dict(fields):
+            var updated: Dict<text, SdnValue> = fields
+            updated[key] = value
+            SdnValue.Dict(updated)
+        case _: SdnValue.Null
+
+fn dependency_descriptor(dependencies: SdnValue) -> SdnValue:
+    SdnValue.Dict({"dependencies": dependencies,
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+
+fn bound_dependency_sidecar(source: text, identity: PackageDescriptorIdentity) -> Result<PackageReleaseSidecar, text>:
+    val bytes = text_to_bytes_linear(source)
+    print "dependency probe: serialized sidecar bytes"
+    val digest = package_bytes_sha256(bytes)?
+    print "dependency probe: hashed sidecar bytes"
+    val binding = PackageReleaseSidecarBinding(identity: identity, sha256: digest, length: bytes.len())
+    decode_package_release_sidecar(bytes, binding)

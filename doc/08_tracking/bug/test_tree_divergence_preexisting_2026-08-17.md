@@ -44,3 +44,10 @@ whichever lane last touched the duplicate trees; nothing here widens it.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded status: OPEN (backlog pre-existing); the newly-introduced pair was FIXED in the original triage. The surviving divergence items are pre-existing backlog owned by their lanes. No in-lane change.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Duplicate tree retirement:** Legacy `test/unit/` and `test/integration/` no longer exist (consolidated into `test/01_unit/` and `test/02_integration/` across PRs #7927, #7928, #7930, #7931, #7932, #7934). `scripts/check/check-test-tree-divergence.shs`, `check-test-tree-divergence-delta.shs`, and baseline files were retired in `abb2fe62cc6` / PR #7935 (`cf05511bb47`, 2026-11-09).
+- **Live verification:** `test/01_unit/lib/crypto/ed25519_ct_property_spec.spl` is the sole copy in `test/` and passes (`SIMPLE_LIB=src bin/simple test test/01_unit/lib/crypto/ed25519_ct_property_spec.spl --mode=interpreter`: `outcome=OK`, `8 passed, 0 failed`).
+- **Status:** `closed-obsolete`.

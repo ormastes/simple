@@ -1,0 +1,299 @@
+# AUTHORED_UNQUALIFIED: rc.71 interpreter attempt failed without a test result;
+# denial-revision additions remain unrun. This is not signing/deployment admission.
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_policy.{PackageInstallDenial, PackageRegistryPolicy, decode_package_registry_policy}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, _bind_package_snapshot, bind_package_snapshot_shard,
+    PackageShardRequest, PackageSnapshotReference, verify_package_snapshot}
+use app.pkg.registry_release_shard.{_bind_release_shard_reference, package_release_archive_endpoint}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport,
+    PackageSnapshotExportInput, PackageUnsignedRegistryObject, PackageSnapshotSigningRole,
+    PackageUnsignedSnapshotExport, export_unsigned_package_snapshot}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn _export_test_digest(bytes: [u8]) -> text:
+    match package_bytes_sha256(bytes):
+        case Ok(value): value
+        case Err(reason): panic("Fixture SHA-256 failed: " + reason)
+
+fn _export_test_plan(input: PackageSnapshotExportInput) -> PackageUnsignedSnapshotExport:
+    match export_unsigned_package_snapshot(input):
+        case Ok(value): value
+        case Err(reason): panic("Unsigned fixture export failed: " + reason)
+
+# Use actual strict SDN decoding against a fixture snapshot byte binding.
+# The reference is intentionally not claimed as a real signed snapshot.
+fn _policy_test_decode(denials: [SdnValue]) -> Result<PackageRegistryPolicy, text>:
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"),
+        "registry": SdnValue.String("simple.fixture"), "revision": SdnValue.Int(1),
+        "expires_unix_seconds": SdnValue.Int(200), "install_denials": SdnValue.Array(denials)})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    val digest = _export_test_digest(bytes)
+    val snapshot = PackageSnapshotReference(sha256: digest, generation: 1, policy_revision: 1,
+        expires_unix_seconds: 200, policy_sha256: digest, policy_length: bytes.len(), registry: "simple.fixture",
+        release_shard_key: [], now_unix_seconds: 100, minimum_policy_revision: 1, shards: SdnValue.Dict({}))
+    decode_package_registry_policy(bytes, snapshot)
+
+fn _policy_test_denial(denial: PackageInstallDenial) -> SdnValue:
+    var fields: Dict<text, SdnValue> = {"kind": SdnValue.String(denial.kind), "subject": SdnValue.String(denial.subject),
+        "reason": SdnValue.String(denial.reason)}
+    match denial.version:
+        case Some(version): fields["version"] = SdnValue.String(version)
+        case None: ()
+    SdnValue.Dict(fields)
+
+fn _export_test_refused(input: PackageSnapshotExportInput) -> bool:
+    match export_unsigned_package_snapshot(input):
+        case Ok(_): false
+        case Err(_): true
+
+fn _export_test_artifact(digest: text) -> SdnValue:
+    SdnValue.Dict({"sha256": SdnValue.String(digest), "length": SdnValue.Int(4096),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+
+fn _export_test_release(name: text, version: text, artifacts: [SdnValue],
+        locations: [PackageReviewedArtifactLocation]) -> PackageReviewedReleaseExport:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: name, version: version, kind: "library")
+    val package = SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(name),
+        "version": SdnValue.String(version), "kind": SdnValue.String("library")})
+    val source = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"), "package": package,
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array(artifacts)})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(source) + "\n")
+    val binding = PackageReleaseSidecarBinding(identity: identity, sha256: _export_test_digest(bytes), length: bytes.len())
+    PackageReviewedReleaseExport(publisher_id: "test-publisher-1", sidecar: binding, sidecar_bytes: bytes, locations: locations)
+
+fn _export_test_location(digest: text) -> PackageReviewedArtifactLocation:
+    PackageReviewedArtifactLocation(sha256: digest, length: 4096, https: "https://publisher.example/releases/tool.spk")
+
+fn _export_test_one(name: text) -> PackageReviewedReleaseExport:
+    val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    _export_test_release(name, "1.0.0", [_export_test_artifact(digest)], [_export_test_location(digest)])
+
+fn _export_test_input(releases: [PackageReviewedReleaseExport], denials: [PackageInstallDenial]) -> PackageSnapshotExportInput:
+    # Public-key-shaped role expectations only; no seed/private signing key.
+    var snapshot_key: [u8] = []
+    var shard_key: [u8] = []
+    for index in 0..32:
+        snapshot_key.push(1u8)
+        shard_key.push(2u8)
+    PackageSnapshotExportInput(registry: "simple.fixture", generation: 2, previous_generation: 1,
+        policy_revision: 3, previous_policy_revision: 2,
+        previous_denial_content_sha256: Some(_export_test_digest(text_to_bytes_linear("[]\n"))),
+        issued_unix_seconds: 100, now_unix_seconds: 110,
+        expires_unix_seconds: 200, snapshot_public_key: snapshot_key, release_shard_public_key: shard_key,
+        releases: releases, denials: denials)
+
+fn _export_test_record(object: PackageUnsignedRegistryObject) -> SdnValue:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 10, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(object.bytes, limits):
+        case Ok(document): document.value
+        case Err(issue): panic("Unsigned fixture SDN failed: " + issue.message)
+
+fn _export_test_trust(input: PackageSnapshotExportInput) -> PackageSnapshotTrust:
+    PackageSnapshotTrust(registry: input.registry, snapshot_key: input.snapshot_public_key,
+        release_shard_key: input.release_shard_public_key, now_unix_seconds: input.now_unix_seconds,
+        minimum_generation: input.previous_generation, previous_sha256: None, minimum_policy_revision: input.previous_policy_revision)
+
+describe "deterministic unsigned registry snapshot export":
+    it "emits the same bytes and addresses independently of release and denial input order":
+        val a = _export_test_one("@test/alpha")
+        val b = _export_test_one("@test/beta")
+        val deny_a = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "quarantine")
+        val deny_b = PackageInstallDenial(kind: "publisher", subject: "other-publisher", version: None, reason: "suspended")
+        val first = _export_test_plan(_export_test_input([a, b], [deny_a, deny_b]))
+        val second = _export_test_plan(_export_test_input([b, a], [deny_b, deny_a]))
+        expect(first.snapshot.bytes).to_equal(second.snapshot.bytes)
+        expect(first.denial_content_sha256).to_equal(second.denial_content_sha256)
+        expect(first.objects.len()).to_equal(second.objects.len())
+        for index in 0..first.objects.len():
+            expect(first.objects[index].relative_path).to_equal(second.objects[index].relative_path)
+            expect(first.objects[index].bytes).to_equal(second.objects[index].bytes)
+            val digest = _export_test_digest(first.objects[index].bytes)
+            expect(first.objects[index].sha256).to_equal(digest)
+            expect(first.objects[index].relative_path).to_equal("objects/sha256/" + digest + ".sdn")
+
+    it "reuses client field and policy checks but never emits an accepted signature":
+        val release = _export_test_one("@test/alpha")
+        val input = _export_test_input([release], [])
+        val output = _export_test_plan(input)
+        val trust = _export_test_trust(input)
+        val snapshot = match _bind_package_snapshot(_export_test_record(output.snapshot), output.snapshot.sha256, trust):
+            case Ok(value): value
+            case Err(reason): panic("Snapshot field binding failed: " + reason)
+        val unsigned_refused = match verify_package_snapshot(output.snapshot.bytes, [], trust):
+            case Ok(_): false
+            case Err(_): true
+        expect(unsigned_refused).to_be(true)
+        expect(output.snapshot.relative_path).to_equal("snapshot.sdn")
+        expect(output.signing_requests.len()).to_equal(2)
+        val shard_request = output.signing_requests[0]
+        val snapshot_request = output.signing_requests[1]
+        expect(shard_request.role).to_equal(PackageSnapshotSigningRole.ReleaseShard)
+        expect(snapshot_request.role).to_equal(PackageSnapshotSigningRole.Snapshot)
+        expect(shard_request.expected_public_key).to_equal(input.release_shard_public_key)
+        expect(snapshot_request.expected_public_key).to_equal(input.snapshot_public_key)
+        expect(snapshot_request.object.bytes).to_equal(output.snapshot.bytes)
+        expect(snapshot_request.signature_path).to_equal("snapshot.ed25519")
+        expect(shard_request.signature_path).to_equal("objects/sha256/" + shard_request.object.sha256 + ".ed25519")
+        val name_hash = _export_test_digest(text_to_bytes_linear(release.sidecar.identity.name))
+        val shard_trust = match bind_package_snapshot_shard(snapshot,
+                PackageShardRequest(shard: name_hash.substring(0, 2), minimum_generation: 1, previous_sha256: None)):
+            case Ok(value): value
+            case Err(reason): panic("Snapshot shard binding failed: " + reason)
+        val bound_release = match _bind_release_shard_reference(_export_test_record(shard_request.object),
+                shard_request.object.sha256, shard_trust, release.sidecar.identity):
+            case Ok(value): value
+            case Err(reason): panic("Release shard field binding failed: " + reason)
+        val sidecar = match decode_package_release_sidecar(release.sidecar_bytes, release.sidecar):
+            case Ok(value): value
+            case Err(reason): panic("Release sidecar decode failed: " + reason)
+        val selection = PackageArchiveSelection(identity: release.sidecar.identity,
+            sidecar_sha256: release.sidecar.sha256, artifact: sidecar.artifacts.candidates[0])
+        val endpoint = match package_release_archive_endpoint(bound_release, selection):
+            case Ok(value): value
+            case Err(reason): panic("Release location binding failed: " + reason)
+        expect(endpoint).to_equal(release.locations[0].https)
+        var policy_checked = false
+        for object in output.objects:
+            if object.sha256 == snapshot.policy_sha256:
+                val policy = match decode_package_registry_policy(object.bytes, snapshot):
+                    case Ok(value): value
+                    case Err(reason): panic("Policy field binding failed: " + reason)
+                expect(policy.denials.len()).to_equal(0)
+                policy_checked = true
+        expect(policy_checked).to_be(true)
+
+    it "rejects stale generations, policy rollback, invalid windows and missing or shared signer roles":
+        var input = _export_test_input([], [])
+        input.generation = 1
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.policy_revision = 1
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.issued_unix_seconds = 111
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.expires_unix_seconds = 110
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.snapshot_public_key = []
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.release_shard_public_key = input.snapshot_public_key
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        input.previous_denial_content_sha256 = None
+        expect(_export_test_refused(input)).to_be(true)
+
+    it "permits expiry renewal at one policy revision but refuses changed denial content until a higher revision":
+        val denial = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "quarantine")
+        val original = _export_test_plan(_export_test_input([], [denial]))
+        var renewal = _export_test_input([], [denial])
+        renewal.generation = 3
+        renewal.previous_generation = 2
+        renewal.previous_policy_revision = 3
+        renewal.previous_denial_content_sha256 = Some(original.denial_content_sha256)
+        renewal.issued_unix_seconds = 120
+        renewal.now_unix_seconds = 125
+        renewal.expires_unix_seconds = 300
+        val renewed = _export_test_plan(renewal)
+        expect(renewed.denial_content_sha256).to_equal(original.denial_content_sha256)
+        expect(renewed.snapshot.sha256 == original.snapshot.sha256).to_be(false)
+        renewal.denials = []
+        expect(_export_test_refused(renewal)).to_be(true)
+        renewal.policy_revision = 4
+        val changed = _export_test_plan(renewal)
+        expect(changed.denial_content_sha256).to_equal(_export_test_digest(text_to_bytes_linear("[]\n")))
+        expect(changed.denial_content_sha256 == original.denial_content_sha256).to_be(false)
+
+    it "rejects sidecar tampering, contradictory locations and duplicate release or variant bindings":
+        val release = _export_test_one("@test/alpha")
+        var tampered = release
+        tampered.sidecar_bytes = text_to_bytes_linear("changed")
+        expect(_export_test_refused(_export_test_input([tampered], []))).to_be(true)
+        expect(_export_test_refused(_export_test_input([release, release], []))).to_be(true)
+        val digest = release.locations[0].sha256
+        val bad_length = PackageReviewedArtifactLocation(sha256: digest, length: 4095, https: release.locations[0].https)
+        val wrong = _export_test_release("@test/alpha", "1.0.0", [_export_test_artifact(digest)], [bad_length])
+        expect(_export_test_refused(_export_test_input([wrong], []))).to_be(true)
+        val http = PackageReviewedArtifactLocation(sha256: digest, length: 4096, https: "http://publisher.example/tool.spk")
+        val unsafe_location = _export_test_release("@test/alpha", "1.0.0", [_export_test_artifact(digest)], [http])
+        expect(_export_test_refused(_export_test_input([unsafe_location], []))).to_be(true)
+        val second_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val conflicting = _export_test_release("@test/alpha", "1.0.0",
+            [_export_test_artifact(digest), _export_test_artifact(second_digest)],
+            [_export_test_location(digest), _export_test_location(second_digest)])
+        expect(_export_test_refused(_export_test_input([conflicting], []))).to_be(true)
+
+    it "rejects malformed, duplicated and version-ambiguous denial projections":
+        val invalid_version = PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("latest"), reason: "blocked")
+        expect(_export_test_refused(_export_test_input([], [invalid_version]))).to_be(true)
+        val duplicate = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "blocked")
+        expect(_export_test_refused(_export_test_input([], [duplicate, duplicate]))).to_be(true)
+        val unknown = PackageInstallDenial(kind: "allow", subject: "@test/alpha", version: None, reason: "override")
+        expect(_export_test_refused(_export_test_input([], [unknown]))).to_be(true)
+        val scoped = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: Some("1.0.0"), reason: "blocked")
+        expect(_export_test_refused(_export_test_input([], [scoped]))).to_be(true)
+
+    it "uses the same moderation record contract when exporting and decoding policy bytes":
+        step("Accept a package denial and distinct exact version denials in a byte-bound fixture")
+        val package = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "review")
+        val first = PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("1.0.0"), reason: "review")
+        val second = PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("1.0.1"), reason: "review")
+        expect(_policy_test_decode([_policy_test_denial(package), _policy_test_denial(first), _policy_test_denial(second)]).unwrap().denials.len()).to_equal(3)
+        expect(_export_test_refused(_export_test_input([], [package, first, second]))).to_equal(false)
+        step("Refuse duplicate subjects without collapsing or changing approved reasons")
+        val repeated = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "second review")
+        expect(_policy_test_decode([_policy_test_denial(package), _policy_test_denial(repeated)]).is_err()).to_equal(true)
+        expect(_export_test_refused(_export_test_input([], [package, repeated]))).to_equal(true)
+        step("Reject noncanonical package identities, missing reasons, and inexact versions at either boundary")
+        for invalid in [PackageInstallDenial(kind: "package", subject: "@Test/alpha", version: None, reason: "review"),
+                PackageInstallDenial(kind: "publisher", subject: "publisher 42", version: None, reason: "review"),
+                PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: ""),
+                PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("latest"), reason: "review")]:
+            expect(_policy_test_decode([_policy_test_denial(invalid)]).is_err()).to_equal(true)
+            expect(_export_test_refused(_export_test_input([], [invalid]))).to_equal(true)
+
+    it "bounds release and denial counts before materializing metadata":
+        var input = _export_test_input([], [])
+        var releases: [PackageReviewedReleaseExport] = []
+        val release = _export_test_one("@test/alpha")
+        for index in 0..513:
+            releases.push(release)
+        input.releases = releases
+        expect(_export_test_refused(input)).to_be(true)
+        input = _export_test_input([], [])
+        var denials: [PackageInstallDenial] = []
+        val denial = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "blocked")
+        for index in 0..2049:
+            denials.push(denial)
+        input.denials = denials
+        expect(_export_test_refused(input)).to_be(true)
+
+    it "refuses to export different publisher bindings across versions of a package":
+        step("Construct two different versions with the same stable publisher")
+        val first = _export_test_one("@test/alpha")
+        val digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        var second = _export_test_release("@test/alpha", "1.1.0", [_export_test_artifact(digest)], [_export_test_location(digest)])
+        expect(export_unsigned_package_snapshot(_export_test_input([first, second], [])).is_ok()).to_equal(true)
+        step("Refuse to generate signing requests for conflicting publisher bindings")
+        second.publisher_id = "test-publisher-2"
+        val mixed = export_unsigned_package_snapshot(_export_test_input([first, second], []))
+        match mixed:
+            case Ok(_): panic("Conflicting export must fail")
+            case Err(reason): expect(reason).to_equal("Snapshot export contains conflicting package publisher bindings")
+        step("Allow different publishers for different package identities")
+        var independent = _export_test_one("@test/beta")
+        independent.publisher_id = "test-publisher-2"
+        expect(export_unsigned_package_snapshot(_export_test_input([first, independent], [])).is_ok()).to_equal(true)

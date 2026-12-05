@@ -17,6 +17,7 @@
 # never crashes and never falls back to another backend.
 
 use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.backend.static_backend_registry.{installed_k1_static_backend_policy_v1}
 
@@ -26,7 +27,12 @@ pub struct DriverVhdlLaneV1:
     compile_driver_fn: fn(CompilerDriver, text) -> CompileResult
     compile_file_fn: fn(text, text) -> CompileResult
 
+pub struct DriverVhdlCatalogProviderSlotV1:
+    name: text
+    compile_catalog_fn: fn(CompileContext, text) -> CompileResult
+
 var _driver_vhdl_lanes_v1: [DriverVhdlLaneV1] = []
+var _driver_vhdl_catalog_providers_v1: [DriverVhdlCatalogProviderSlotV1] = []
 
 pub fn install_driver_vhdl_lane_v1(lane: DriverVhdlLaneV1) -> bool:
     if lane.name == "":
@@ -34,6 +40,16 @@ pub fn install_driver_vhdl_lane_v1(lane: DriverVhdlLaneV1) -> bool:
     if _driver_vhdl_lanes_v1.len() > 0:
         return _driver_vhdl_lanes_v1[0].name == lane.name
     _driver_vhdl_lanes_v1 = [lane]
+    true
+
+# reason: boolean installation verdict matches install_driver_vhdl_lane_v1 ABI
+@allow(primitive_api)
+pub fn install_driver_vhdl_catalog_provider_v1(slot: DriverVhdlCatalogProviderSlotV1) -> bool:
+    if slot.name == "":
+        return false
+    if _driver_vhdl_catalog_providers_v1.len() > 0:
+        return _driver_vhdl_catalog_providers_v1[0].name == slot.name
+    _driver_vhdl_catalog_providers_v1 = [slot]
     true
 
 pub fn installed_driver_vhdl_lane_name_v1() -> text:
@@ -49,7 +65,38 @@ pub fn driver_vhdl_lane_unavailable_message_v1(request: text) -> text:
         "(plugins.backend_registry.full_static_backend_registry, linked by the full CLI " +
         "src/app/cli/main.spl) or the simple-vhdl entry (src/app/cli/vhdl_compile_entry.spl)"
 
+pub fn driver_vhdl_entry_module(ctx: CompileContext) -> Result<text, text>:
+    var selected = ""
+    var input_i = 0
+    while input_i < ctx.options.input_files.len():
+        val input_path = ctx.options.input_files[input_i]
+        var source_i = 0
+        while source_i < ctx.sources.len():
+            val source = ctx.sources[source_i]
+            if source.path == input_path:
+                if selected != "" and selected != source.module_name:
+                    return Err(
+                        "VHDL compilation entry is ambiguous: multiple explicit input files match loaded modules")
+                selected = source.module_name
+            source_i = source_i + 1
+        input_i = input_i + 1
+    if selected == "" and ctx.options.bootstrap_input_count == 1:
+        val input_path = ctx.options.bootstrap_input_0
+        var source_i = 0
+        while source_i < ctx.sources.len():
+            val source = ctx.sources[source_i]
+            if source.path == input_path:
+                selected = source.module_name
+            source_i = source_i + 1
+    if selected == "":
+        return Err(
+            "VHDL compilation requires one explicit entry file in compile options")
+    Ok(selected)
+
 pub fn driver_vhdl_lane_compile_v1(driver: CompilerDriver, output: text) -> CompileResult:
+    val ctx: CompileContext = driver.ctx
+    if ctx.options.backend_plugin_path != "" and _driver_vhdl_catalog_providers_v1.len() > 0:
+        return _driver_vhdl_catalog_providers_v1[0].compile_catalog_fn(ctx, output)
     if _driver_vhdl_lanes_v1.len() == 0:
         return CompileResult.CodegenError(driver_vhdl_lane_unavailable_message_v1("--backend=vhdl"))
     _driver_vhdl_lanes_v1[0].compile_driver_fn(driver, output)

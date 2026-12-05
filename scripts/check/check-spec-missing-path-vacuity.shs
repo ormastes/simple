@@ -45,29 +45,35 @@
 
 set -u
 
-REPO=$(git rev-parse --show-toplevel 2>/dev/null) || {
+scan_error() {
+  printf '%s\n' "$1" >&2
   echo "ERROR -- nothing was checked"
   exit 2
 }
-cd "$REPO" || { echo "ERROR -- nothing was checked"; exit 2; }
 
-WORK=$(mktemp -d) || { echo "ERROR -- nothing was checked"; exit 2; }
+REPO=$(git rev-parse --show-toplevel) || scan_error "cannot resolve the repository root"
+cd "$REPO" || scan_error "cannot enter the repository root"
+
+WORK=$(mktemp -d) || scan_error "cannot create the scan workspace"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 TRACKED="$WORK/tracked.txt"
-git ls-files > "$TRACKED" 2>/dev/null
-if [ ! -s "$TRACKED" ]; then
-  echo "ERROR -- nothing was checked"
-  exit 2
-fi
+git -c core.quotePath=false ls-files > "$TRACKED" || scan_error "cannot list tracked files"
+[ -s "$TRACKED" ] || scan_error "no tracked files found"
+
 # Directory prefixes of every tracked file, so a spec naming a directory counts.
-awk '{ n = split($0, seg, "/"); acc = seg[1]; for (i = 2; i < n; i++) { print acc; acc = acc "/" seg[i] } if (n > 1) print acc }' "$TRACKED" \
-  | sort -u > "$WORK/dirs.txt"
-sort -u "$TRACKED" "$WORK/dirs.txt" > "$WORK/known.txt"
+awk '{ n = split($0, seg, "/"); acc = seg[1]; for (i = 2; i < n; i++) { print acc; acc = acc "/" seg[i] } if (n > 1) print acc }' \
+  "$TRACKED" > "$WORK/dirs.txt" || scan_error "cannot list tracked directories"
+sort -u "$TRACKED" "$WORK/dirs.txt" > "$WORK/known.txt" || scan_error "cannot sort known paths"
+
+list_specs() {
+  find "$@" -name '*_spec.spl' -type f
+}
 
 # extract_paths <listfile> -> stdout: "path<TAB>spec" per candidate, ONE awk pass over all specs
 extract_paths() {
-  tr '\n' '\000' < "$1" | xargs -0 awk '
+  tr '\n' '\000' < "$1" > "$1.nul" || return 2
+  xargs -0 awk '
     function reset() {
       split("", kinds); split("", values); split("", scopes); split("", parent)
       split("", bound); split("", scope_stack); split("", indents)
@@ -154,36 +160,36 @@ extract_paths() {
       }
     }
     END { if (cur != "") flush() }
-  '
+  ' < "$1.nul"
 }
 
 scan() {
   # $1 = file listing specs to scan; writes hits to $2; echoes "<specs> <hits>"
   _list="$1"; _out="$2"
-  : > "$_out"
+  : > "$_out" || return 2
   _cand="$_out.cand"
-  : > "$_cand"
+  : > "$_cand" || return 2
   _nspecs=0
   while IFS= read -r spec; do
-    [ -f "$spec" ] || continue
+    [ -f "$spec" ] || return 2
     _nspecs=$((_nspecs + 1))
-    printf '%s\n' "$spec"
-  done < "$_list" > "$_out.files"
+    printf '%s\n' "$spec" || return 2
+  done < "$_list" > "$_out.files" || return 2
   if [ "$_nspecs" -gt 0 ]; then
-    extract_paths "$_out.files" > "$_cand"
+    extract_paths "$_out.files" > "$_cand" || return 2
   fi
   # Batch existence check: one pass over the known-path set, not one grep per
   # candidate (a per-candidate grep over 110k tracked paths does not terminate).
   if [ -s "$_cand" ]; then
-    sort -u "$_cand" > "$_cand.s"
+    sort -u "$_cand" > "$_cand.s" || return 2
     awk -F'\t' 'NR==FNR { known[$0]=1; next } { if (!($1 in known)) print $2 "\t" $1 }' \
-      "$WORK/known.txt" "$_cand.s" > "$_cand.missing"
+      "$WORK/known.txt" "$_cand.s" > "$_cand.missing" || return 2
     # second gate: present on disk but untracked (build outputs) is NOT a miss
     while IFS="$(printf '\t')" read -r sp pp; do
       [ -n "$pp" ] || continue
       [ -e "$pp" ] && continue
-      printf '%s\t%s\n' "$sp" "$pp" >> "$_out"
-    done < "$_cand.missing"
+      printf '%s\t%s\n' "$sp" "$pp" >> "$_out" || return 2
+    done < "$_cand.missing" || return 2
   fi
   echo "$_nspecs"
 }
@@ -249,11 +255,15 @@ EOF
   echo "$st/bound_spec.spl" > "$st/bound.list"
   echo "$st/nonread_spec.spl" > "$st/nonread.list"
 
-  np=$(scan "$st/pos.list" "$st/pos.hits")
-  nn=$(scan "$st/neg.list" "$st/neg.hits")
-  nc=$(scan "$st/cmt.list" "$st/cmt.hits")
-  nb=$(scan "$st/bound.list" "$st/bound.hits")
-  nr=$(scan "$st/nonread.list" "$st/nonread.hits")
+  if list_specs "$st" "$st/absent-root" > "$st/partial.list" 2>/dev/null; then
+    echo "selftest: FAILED -- partial spec discovery succeeded"
+    return 1
+  fi
+  np=$(scan "$st/pos.list" "$st/pos.hits") || return 1
+  nn=$(scan "$st/neg.list" "$st/neg.hits") || return 1
+  nc=$(scan "$st/cmt.list" "$st/cmt.hits") || return 1
+  nb=$(scan "$st/bound.list" "$st/bound.hits") || return 1
+  nr=$(scan "$st/nonread.list" "$st/nonread.hits") || return 1
 
   ok=1
   [ "$np" = "1" ] || { echo "selftest: positive spec not counted"; ok=0; }
@@ -268,7 +278,7 @@ EOF
     echo "selftest: FAILED -- non-read/comment/docstring literals harvested"; ok=0;
   }
   [ "$ok" = "1" ] || return 1
-  echo "selftest: OK -- 5 controls (missing, present, comment, bound/multiline, non-read discrimination)"
+  echo "selftest: OK -- 6 controls (discovery, missing, present, comment, bound/multiline, non-read discrimination)"
   return 0
 }
 
@@ -279,28 +289,22 @@ fi
 
 case "${1:-}" in
   --selftest-only)
-    echo "PASS -- selftest only, 5 controls checked"
+    echo "PASS -- selftest only, 6 controls checked"
     exit 0
     ;;
 esac
 
-ROOTS="$*"
-[ -n "$ROOTS" ] || ROOTS="test"
-find $ROOTS -name '*_spec.spl' -type f 2>/dev/null | sort > "$WORK/specs.list"
-if [ ! -s "$WORK/specs.list" ]; then
-  echo "ERROR -- nothing was checked"
-  exit 2
-fi
+[ "$#" -gt 0 ] || set -- test
+list_specs "$@" > "$WORK/specs.unsorted" || scan_error "cannot enumerate all requested spec roots"
+sort -u "$WORK/specs.unsorted" > "$WORK/specs.list" || scan_error "cannot sort the spec list"
+[ -s "$WORK/specs.list" ] || scan_error "no specs found"
 
-N=$(scan "$WORK/specs.list" "$WORK/hits.txt")
-if [ -z "$N" ] || [ "$N" -eq 0 ] 2>/dev/null; then
-  echo "ERROR -- nothing was checked"
-  exit 2
-fi
+N=$(scan "$WORK/specs.list" "$WORK/hits.txt") || scan_error "cannot inspect all discovered specs"
+[ "$N" -gt 0 ] 2>/dev/null || scan_error "no specs inspected"
 
-M=$(wc -l < "$WORK/hits.txt" | tr -d ' ')
+M=$(awk 'END { print NR }' "$WORK/hits.txt") || scan_error "cannot count missing-path references"
 if [ "$M" -gt 0 ]; then
-  sort -u "$WORK/hits.txt"
+  sort -u "$WORK/hits.txt" || scan_error "cannot report missing-path references"
   echo "FAIL -- $N specs checked, $M missing-path references"
   exit 1
 fi

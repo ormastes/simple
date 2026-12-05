@@ -1,0 +1,201 @@
+# @cover src/lib/nogc_sync_mut/ui/embedded_runtime_abi.spl 90%
+# @tag: unit, ui, mobile, embedded_runtime, abi
+
+use std.spec.{describe, it, expect, step}
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind
+}
+use std.nogc_sync_mut.ui.embedded_runtime_abi.{
+    DomPatchOp,
+    dom_patch_op_label,
+    dom_patch_compute,
+    dom_patch_diff_props,
+    dom_patch_envelope_to_json,
+    simple_embedded_app_v1_abi_version,
+    simple_embedded_app_v1_reset_registry,
+    simple_embedded_app_v1_init,
+    simple_embedded_app_v1_has_session,
+    simple_embedded_app_v1_get_session,
+    simple_embedded_app_v1_dispatch,
+    simple_embedded_app_v1_render,
+    simple_embedded_app_v1_render_patch,
+    simple_embedded_app_v1_suspend,
+    simple_embedded_app_v1_resume,
+    simple_embedded_app_v1_save_state,
+    simple_embedded_app_v1_shutdown
+}
+
+describe "Embedded runtime C ABI v1 handle registry":
+    it "reports ABI version 1 and rejects disallowed store modes":
+        step("Verify version constant and store policy enforcement on init")
+        simple_embedded_app_v1_reset_registry()
+        expect(simple_embedded_app_v1_abi_version()).to_equal(EMBEDDED_RUNTIME_ABI_VERSION)
+        expect(simple_embedded_app_v1_abi_version()).to_equal(1)
+
+        val disallowed_ios = simple_embedded_app_v1_init(
+            "com.simple.ui",
+            "src/app/ui.tauri/tauri_entry.spl",
+            MobilePlatformTarget.Ios,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.SubprocessInterpreter,
+            390,
+            844,
+            3000,
+            ""
+        )
+        expect(disallowed_ios).to_equal(-1)
+
+        val disallowed_android = simple_embedded_app_v1_init(
+            "com.simple.ui",
+            "src/app/ui.tauri/tauri_entry.spl",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.SubprocessInterpreter,
+            412,
+            915,
+            2750,
+            ""
+        )
+        expect(disallowed_android).to_equal(-1)
+
+        val empty_app = simple_embedded_app_v1_init(
+            "",
+            "src/app/ui.tauri/tauri_entry.spl",
+            MobilePlatformTarget.Ios,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.InProcessInterpreter,
+            390,
+            844,
+            3000,
+            ""
+        )
+        expect(empty_app).to_equal(-1)
+
+    it "drives full v1 C ABI lifecycle init, dispatch, render, suspend, resume, save_state, and shutdown":
+        step("Initialize in-process iOS Tauri session and run full lifecycle")
+        simple_embedded_app_v1_reset_registry()
+        val handle = simple_embedded_app_v1_init(
+            "com.simple.ui",
+            "src/app/ui.tauri/tauri_entry.spl",
+            MobilePlatformTarget.Ios,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.InProcessInterpreter,
+            390,
+            844,
+            3000,
+            "boot"
+        )
+        expect(handle).to_be_greater_than(0)
+        expect(simple_embedded_app_v1_has_session(handle)).to_equal(true)
+
+        val session_opt = simple_embedded_app_v1_get_session(handle)
+        expect(session_opt == None).to_equal(false)
+        if val Some(sess) = session_opt:
+            expect(sess.session_id).to_equal(handle)
+            expect(sess.abi_version).to_equal(1)
+            expect(sess.initialized).to_equal(true)
+            expect(sess.suspended).to_equal(false)
+
+        val ev = simple_embedded_app_v1_dispatch(handle, "action", "btn_inc", "increment", 10, 20, 1000)
+        expect(ev.handled).to_equal(true)
+        expect(ev.dirty).to_equal(true)
+        expect(ev.action_name).to_equal("action:increment")
+        expect(ev.next_state).to_contain("@rev=1")
+
+        val frame = simple_embedded_app_v1_render(handle, 1, 390, 844, 3000, 1016)
+        expect(frame.rendered).to_equal(true)
+        expect(frame.frame_index).to_equal(1)
+
+        val susp = simple_embedded_app_v1_suspend(handle)
+        expect(susp.suspended).to_equal(true)
+        expect(susp.state_saved).to_equal(true)
+        expect(susp.snapshot_token).to_start_with("snap-v1-")
+
+        val blocked_ev = simple_embedded_app_v1_dispatch(handle, "tap", "btn_inc", "", 0, 0, 1032)
+        expect(blocked_ev.handled).to_equal(false)
+        expect(blocked_ev.action_name).to_equal("session-suspended")
+
+        val res = simple_embedded_app_v1_resume(handle)
+        expect(res.resumed).to_equal(true)
+        expect(res.needs_redraw).to_equal(true)
+        expect(res.restored_token).to_equal(susp.snapshot_token)
+
+        val snap = simple_embedded_app_v1_save_state(handle)
+        expect(snap.abi_version).to_equal(1)
+        expect(snap.app_id).to_equal("com.simple.ui")
+        expect(snap.revision).to_equal(1)
+        expect(snap.payload).to_contain("increment")
+
+        expect(simple_embedded_app_v1_shutdown(handle)).to_equal(true)
+        expect(simple_embedded_app_v1_has_session(handle)).to_equal(false)
+        expect(simple_embedded_app_v1_shutdown(handle)).to_equal(false)
+
+describe "Incremental DOM/UI patch envelope":
+    it "emits FullDocument on cold start, zero patches when unchanged, and SetText on targeted update":
+        step("Compute incremental DOM patches across render transitions")
+        simple_embedded_app_v1_reset_registry()
+        val handle = simple_embedded_app_v1_init(
+            "com.simple.ui",
+            "src/app/ui.tauri/tauri_entry.spl",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.AotCompiled,
+            412,
+            915,
+            2750,
+            ""
+        )
+        expect(handle).to_be_greater_than(0)
+
+        val first = simple_embedded_app_v1_render_patch(
+            handle, "main", "", "<div id=\"counter\">0</div>", "", 412, 915, 2750, 100
+        )
+        expect(first.abi_version).to_equal(1)
+        expect(first.is_full_replace).to_equal(true)
+        expect(first.patches.len()).to_equal(1)
+        expect(dom_patch_op_label(first.patches[0].op)).to_equal("full_document")
+
+        val noop = simple_embedded_app_v1_render_patch(
+            handle, "main", "", "<div id=\"counter\">0</div>", "", 412, 915, 2750, 116
+        )
+        expect(noop.is_full_replace).to_equal(false)
+        expect(noop.patches.len()).to_equal(0)
+
+        val inc = simple_embedded_app_v1_render_patch(
+            handle, "main", "#counter", "<div id=\"counter\">1</div>", "1", 412, 915, 2750, 132
+        )
+        expect(inc.is_full_replace).to_equal(false)
+        expect(inc.patches.len()).to_equal(1)
+        expect(dom_patch_op_label(inc.patches[0].op)).to_equal("set_text")
+        expect(inc.patches[0].selector).to_equal("#counter")
+        expect(inc.patches[0].value).to_equal("1")
+
+        val json = dom_patch_envelope_to_json(inc)
+        expect(json).to_contain("\"type\":\"domPatch\"")
+        expect(json).to_contain("\"is_full_replace\":false")
+        expect(json).to_contain("\"op\":\"set_text\"")
+
+    it "diffs widget attributes into minimal SetAttr and RemoveAttr patches":
+        step("Compute attribute diff envelope for prop updates and removals")
+        val env = dom_patch_diff_props(
+            7,
+            3,
+            "main",
+            "submit_btn",
+            ["label", "disabled"],
+            ["Save", "true"],
+            ["label", "aria-busy"],
+            ["Saved", "false"]
+        )
+        expect(env.is_full_replace).to_equal(false)
+        expect(env.patches.len()).to_equal(3)
+        expect(dom_patch_op_label(env.patches[0].op)).to_equal("set_attr")
+        expect(env.patches[0].attr_name).to_equal("label")
+        expect(env.patches[0].value).to_equal("Saved")
+        expect(dom_patch_op_label(env.patches[1].op)).to_equal("set_attr")
+        expect(env.patches[1].attr_name).to_equal("aria-busy")
+        expect(dom_patch_op_label(env.patches[2].op)).to_equal("remove_attr")
+        expect(env.patches[2].attr_name).to_equal("disabled")

@@ -1,3 +1,5 @@
+# @tag:in-development
+# Reason: Uses before_all: / after_all: hook block syntax which is not supported in std.spec / current parser
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-INTEGRATION
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
@@ -16,11 +18,13 @@ Compiled-mode SFFI proof for the RSA host-key signing contract:
 use std.spec.step
 
 use std.spec
+use std.platform.{temp_dir, is_windows, lib_ext}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_rsa_sha512_reference"
-val LIB_PATH = TEST_DIR + "/librsa_reference.so"
-val PARTIAL_LIB_PATH = TEST_DIR + "/librsa_partial.so"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_rsa_sha512_reference"
+val LIB_PATH = TEST_DIR + "/librsa_reference" + lib_ext()
+val PARTIAL_LIB_PATH = TEST_DIR + "/librsa_partial" + lib_ext()
 val RSA_PEM = TEST_DIR + "/rsa.pem"
 val RSA_PK8 = TEST_DIR + "/rsa.pk8"
 val RSA_SPKI = TEST_DIR + "/rsa.spki"
@@ -38,34 +42,41 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn tool_available(name: text) -> bool:
-    val (_out, _err, code) = rt_process_run("which", [name])
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
+
+fn lib_path_env() -> text:
+    if is_windows():
+        "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
+
+fn tool_available(name: text, probe_arg: text) -> bool:
+    val (_out, _err, code) = rt_process_run(name, [probe_arg])
     code == 0
 
 fn openssl_dev_available() -> bool:
-    if not tool_available("pkg-config"):
+    if not tool_available("pkg-config", "--version"):
         return false
     val (_out, _err, code) = rt_process_run("pkg-config", ["--exists", "openssl"])
     code == 0
 
 fn has_build_tools() -> bool:
-    tool_available("openssl") and (tool_available("gcc") or tool_available("cc")) and openssl_dev_available()
+    tool_available("openssl", "version") and tool_available("clang", "--version") and openssl_dev_available()
 
 fn c_compiler() -> text:
-    if tool_available("gcc"):
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 fn write_source(path: text, content: text) -> bool:
     val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    val (_out, _err, code) = shell_run(cmd)
     code == 0
 
 fn generate_crypto_fixtures() -> bool:
@@ -80,7 +91,7 @@ fn generate_crypto_fixtures() -> bool:
     ]
 
     for cmd in commands:
-        val (out, err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+        val (out, err, code) = shell_run(cmd)
         if code != 0:
             print("fixture cmd stdout: " + out)
             print("fixture cmd stderr: " + err)
@@ -181,7 +192,7 @@ fn build_reference_library() -> bool:
 
     assert_ok(write_source(c_source, c_code), "failed to write C reference source")
     val compile_cmd = c_compiler() + " -shared -fPIC -o " + LIB_PATH + " " + c_source + " $(pkg-config --cflags --libs openssl)"
-    val (out, err, code) = rt_process_run("/bin/sh", ["-c", compile_cmd])
+    val (out, err, code) = shell_run(compile_cmd)
     if code != 0:
         print("compile stdout: " + out)
         print("compile stderr: " + err)
@@ -211,7 +222,7 @@ describe "RSA SHA-512 C reference import round-trip":
         # @req REQ-SSPEC-INTEGRATION
         step("compiles the OpenSSL-backed reference library")
         if not has_build_tools():
-            return "skip: missing cc/gcc, openssl, or pkg-config openssl"
+            return "skip: missing clang, openssl, or pkg-config openssl"
         expect(generate_crypto_fixtures()).to_equal(true)
         expect(build_reference_library()).to_equal(true)
 
@@ -219,7 +230,7 @@ describe "RSA SHA-512 C reference import round-trip":
         # @req REQ-SSPEC-INTEGRATION
         step("signs valid PKCS#8, re-signs deterministically, verifies, and rejects malformed and wrong-key inputs")
         if not has_build_tools():
-            return "skip: missing cc/gcc, openssl, or pkg-config openssl"
+            return "skip: missing clang, openssl, or pkg-config openssl"
         if not rt_file_exists(LIB_PATH):
             if not generate_crypto_fixtures() or not build_reference_library():
                 return "skip: failed to build reference library"
@@ -247,8 +258,8 @@ describe "RSA SHA-512 C reference import round-trip":
             "print \"PASS: rsa_sha512 reference import\"" + NL
 
         expect(write_source(spl_source, spl_code)).to_equal(true)
-        val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + LIB_PATH
-        val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+        val env_cmd = lib_path_env() + "bin/simple run " + spl_source + " --link " + LIB_PATH
+        val (out, err, code) = shell_run(env_cmd)
         if code != 0:
             print("driver stdout: " + out)
             print("driver stderr: " + err)
@@ -259,7 +270,7 @@ describe "RSA SHA-512 C reference import round-trip":
         # @req REQ-SSPEC-INTEGRATION
         step("reports a missing symbol when the linked library does not export the verify entrypoint")
         if not has_build_tools():
-            return "skip: missing cc/gcc, openssl, or pkg-config openssl"
+            return "skip: missing clang, openssl, or pkg-config openssl"
         if not rt_file_exists(PARTIAL_LIB_PATH):
             if not build_partial_library():
                 return "skip: failed to build partial library"
@@ -271,8 +282,8 @@ describe "RSA SHA-512 C reference import round-trip":
             "print rc" + NL
 
         expect(write_source(spl_source, spl_code)).to_equal(true)
-        val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + PARTIAL_LIB_PATH + " 2>&1"
-        val (out, _err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+        val env_cmd = lib_path_env() + "bin/simple run " + spl_source + " --link " + PARTIAL_LIB_PATH + " 2>&1"
+        val (out, _err, code) = shell_run(env_cmd)
         if code == 0:
             expect("missing symbol should fail").to_equal("")
         expect(out).to_contain("rsa_sha512_verify_file")

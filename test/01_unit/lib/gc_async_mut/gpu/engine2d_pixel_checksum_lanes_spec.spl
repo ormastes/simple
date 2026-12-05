@@ -1,0 +1,80 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend.spl 5%
+# @tag: engine2d, readback, checksum
+"""`engine2d_pixel_checksum` gives one value on every lane.
+
+The interpreter sums per row and per 256-pixel block, reusing repeated rows,
+repeated blocks and flat blocks; compiled lanes sum in one pass, because the
+row route allocates a row copy and block slices that the seed JIT never
+frees. Both must equal (sum of pixels) mod 2147483647. The frame mixes every
+case the row route special-cases: repeated rows, a repeated block under a
+changed one, flat blocks, a short last block (width 600) and a short last
+row, with alpha-heavy pixels so the sum passes 2^31.
+
+Run on both lanes:
+`bin/simple test test/01_unit/lib/gc_async_mut/gpu/engine2d_pixel_checksum_lanes_spec.spl`
+and `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <same file>`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+val W: i64 = 600
+val H: i64 = 37
+
+fn mixed_frame() -> [u32]:
+    var px: [u32] = [0u32; W * H + 123]
+    var y: i64 = 0
+    while y < H:
+        var x: i64 = 0
+        while x < W:
+            # Rows 10..19 repeat row 9; block 1 of odd rows differs; the
+            # rest is flat per block.
+            val ry = if y >= 10 and y < 20: 9 else: y
+            var v: u32 = 0xff000000u32 + ((ry * 7919) as u32)
+            if x >= 256 and x < 512 and (ry % 2) == 1:
+                v = 0xfe000000u32 + ((x * 31 + ry) as u32)
+            px[y * W + x] = v
+            x = x + 1
+        y = y + 1
+    var t: i64 = W * H
+    while t < W * H + 123:
+        px[t] = 0xf0f0f0f0u32 - (t as u32)
+        t = t + 1
+    px
+
+fn reference_sum(px: [u32]) -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < px.len():
+        s = s + (px[i] as i64)
+        i = i + 1
+    s % 2147483647
+
+describe "engine2d_pixel_checksum":
+    it "equals the plain modular sum with and without the row width":
+        val px = mixed_frame()
+        val want = reference_sum(px)
+        expect(want > 0).to_equal(true)
+        expect(engine2d_pixel_checksum(px, W)).to_equal(want)
+        expect(engine2d_pixel_checksum(px, 0)).to_equal(want)
+        expect(engine2d_pixel_checksum([], W)).to_equal(0)
+
+    it "matches hand-computed values on small known buffers":
+        # 1 + 2 + 0xffffffff + 0x80000000 = 6442450946 = 3 * 2147483647 + 5
+        val mixed: [u32] = [1u32, 2u32, 0xffffffffu32, 0x80000000u32]
+        expect(engine2d_pixel_checksum(mixed, 2)).to_equal(5)
+        expect(engine2d_pixel_checksum(mixed, 0)).to_equal(5)
+        # 6 * 0xffffffff = 25769803770 = 12 * 2147483647 + 6 (repeated rows)
+        val flat: [u32] = [0xffffffffu32; 6]
+        expect(engine2d_pixel_checksum(flat, 2)).to_equal(6)
+        expect(engine2d_pixel_checksum(flat, 0)).to_equal(6)
+
+    it "equals the plain modular sum for every tail length of the eight-wide compiled loop":
+        var px: [u32] = []
+        var n: i64 = 0
+        while n <= 33:
+            expect(engine2d_pixel_checksum(px, 0)).to_equal(reference_sum(px))
+            expect(engine2d_pixel_checksum(px, 5)).to_equal(reference_sum(px))
+            px.push(0xfff00000u32 + ((n * 2654435) as u32))
+            n = n + 1

@@ -1,0 +1,294 @@
+# Early Validation Stages (V0-V5), Structured Diagnostic Contract & Target Preflight (M2, BE-01..BE-03)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §11, §19
+# Catches missing required lowerings (E-DOM-021), unregistered externs (Bug DB Class #7),
+# cross-module ABI/layout skew (Bug DB Class #6), and capability mismatches before codegen.
+
+use compiler.common.extension_sdk.provider_manifest.{
+    ProviderManifestV1, validate_provider_manifest_v0
+}
+
+enum ValidationStage:
+    V0Package
+    V1CoreDomain
+    V2Preflight
+    V3Provider
+    V4Admission
+    V5DiagnosticVerify
+
+impl ValidationStage:
+    fn name() -> text:
+        match self:
+            case ValidationStage.V0Package: "V0_package"
+            case ValidationStage.V1CoreDomain: "V1_core_domain"
+            case ValidationStage.V2Preflight: "V2_preflight"
+            case ValidationStage.V3Provider: "V3_provider"
+            case ValidationStage.V4Admission: "V4_admission"
+            case ValidationStage.V5DiagnosticVerify: "V5_diagnostic_verify"
+
+enum RequirementSeverity:
+    SemanticRequired
+    AdvisoryHint
+
+struct DomainOperationUse:
+    source_location: text
+    domain_id: text
+    extension_id: text
+    operation_id: text
+    operand_signature: text
+    severity: RequirementSeverity
+
+struct DiagnosticContractV1:
+    code: text
+    stage: ValidationStage
+    source_span: text
+    domain_id: text
+    extension_id: text
+    operation_or_rule: text
+    target_provider: text
+    reason: text
+    status: text
+    is_advisory: bool
+    verification_command: text
+
+impl DiagnosticContractV1:
+    fn render() -> text:
+        self.code + "  " + self.operation_or_rule + " [" + self.stage.name() + "]\n" +
+            "Source: " + self.source_span + "\n" +
+            "Domain: " + self.domain_id + "\n" +
+            "Extension: " + self.extension_id + "\n" +
+            "Target: " + self.target_provider + "\n" +
+            "Reason: " + self.reason + "\n" +
+            "Status: " + self.status
+
+struct PreflightReport:
+    admitted: bool
+    source_only_valid: bool
+    target_checked: bool
+    diagnostics: [DiagnosticContractV1]
+
+fn _has_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn preflight_v0_package(manifest: ProviderManifestV1, host_abi_major: i64) -> PreflightReport:
+    match validate_provider_manifest_v0(manifest, host_abi_major):
+        case Ok(_):
+            PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])
+        case Err(msg):
+            val diag = DiagnosticContractV1(
+                code: "E-PKG-001",
+                stage: ValidationStage.V0Package,
+                source_span: manifest.identity.package_id,
+                domain_id: manifest.domain_id,
+                extension_id: "",
+                operation_or_rule: manifest.identity.package_id,
+                target_provider: manifest.lowering_table.provider_id,
+                reason: msg,
+                status: "package resolution blocked",
+                is_advisory: false,
+                verification_command: "simple verify --affected"
+            )
+            PreflightReport(admitted: false, source_only_valid: false, target_checked: true, diagnostics: [diag])
+
+fn preflight_v2_target_requirements(
+    uses: [DomainOperationUse],
+    manifest: ProviderManifestV1,
+    host_abi_major: i64
+) -> PreflightReport:
+    """V2 preflight: checks per-use operand/shape combinations against actual registered lowerings."""
+    val v0 = preflight_v0_package(manifest, host_abi_major)
+    if not v0.admitted:
+        return v0
+
+    var diags: [DiagnosticContractV1] = []
+    var blocked = false
+
+    for cap in manifest.required_capabilities:
+        if not _has_text(manifest.supported_capabilities, cap):
+            blocked = true
+            diags.push(DiagnosticContractV1(
+                code: "E-CAP-010",
+                stage: ValidationStage.V2Preflight,
+                source_span: manifest.target_triple,
+                domain_id: manifest.domain_id,
+                extension_id: "",
+                operation_or_rule: cap,
+                target_provider: manifest.lowering_table.provider_id,
+                reason: "selected provider lacks required capability '" + cap + "'",
+                status: "target admission blocked",
+                is_advisory: false,
+                verification_command: "simple verify --affected"
+            ))
+
+    for u in uses:
+        if not manifest.lowering_table.supports_operation(u.operation_id, u.operand_signature):
+            if u.severity == RequirementSeverity.AdvisoryHint:
+                diags.push(DiagnosticContractV1(
+                    code: "W-DOM-001",
+                    stage: ValidationStage.V2Preflight,
+                    source_span: u.source_location,
+                    domain_id: u.domain_id,
+                    extension_id: u.extension_id,
+                    operation_or_rule: u.operation_id,
+                    target_provider: manifest.lowering_table.provider_id,
+                    reason: "advisory hint ignored: provider has no specialized lowering for " + u.operand_signature,
+                    status: "advisory warning recorded",
+                    is_advisory: true,
+                    verification_command: ""
+                ))
+            else:
+                blocked = true
+                diags.push(DiagnosticContractV1(
+                    code: "E-DOM-021",
+                    stage: ValidationStage.V2Preflight,
+                    source_span: u.source_location,
+                    domain_id: u.domain_id,
+                    extension_id: u.extension_id,
+                    operation_or_rule: u.operation_id,
+                    target_provider: manifest.lowering_table.provider_id,
+                    reason: "the selected provider has no qualified lowering for operand form " + u.operand_signature,
+                    status: "target admission blocked",
+                    is_advisory: false,
+                    verification_command: "simple verify --affected"
+                ))
+
+    PreflightReport(
+        admitted: not blocked,
+        source_only_valid: true,
+        target_checked: true,
+        diagnostics: diags
+    )
+
+fn preflight_extern_symbols(
+    referenced_externs: [text],
+    manifest: ProviderManifestV1,
+    source_span: text
+) -> PreflightReport:
+    """Fail early on unregistered extern/SFFI symbols (prevents Bug DB Class #7 & P3-9)."""
+    var diags: [DiagnosticContractV1] = []
+    for sym in referenced_externs:
+        if not _has_text(manifest.extern_symbols, sym):
+            diags.push(DiagnosticContractV1(
+                code: "E-EXT-001",
+                stage: ValidationStage.V2Preflight,
+                source_span: source_span,
+                domain_id: manifest.domain_id,
+                extension_id: "",
+                operation_or_rule: sym,
+                target_provider: manifest.lowering_table.provider_id,
+                reason: "unregistered extern/SFFI symbol '" + sym + "' on target " + manifest.target_triple,
+                status: "target admission blocked",
+                is_advisory: false,
+                verification_command: "simple lint --analytic"
+            ))
+    PreflightReport(
+        admitted: diags.is_empty(),
+        source_only_valid: true,
+        target_checked: true,
+        diagnostics: diags
+    )
+
+fn preflight_abi_layout(
+    expected_layout_digest: text,
+    manifest: ProviderManifestV1,
+    source_span: text
+) -> PreflightReport:
+    """Fail early on cross-module/provider ABI layout skew (prevents Bug DB Class #6)."""
+    if expected_layout_digest == "" or manifest.abi_layout_digest != expected_layout_digest:
+        val diag = DiagnosticContractV1(
+            code: "E-ABI-001",
+            stage: ValidationStage.V2Preflight,
+            source_span: source_span,
+            domain_id: manifest.domain_id,
+            extension_id: "",
+            operation_or_rule: "abi_layout",
+            target_provider: manifest.lowering_table.provider_id,
+            reason: "provider ABI/layout digest '" + manifest.abi_layout_digest + "' differs from host '" + expected_layout_digest + "'",
+            status: "target admission blocked",
+            is_advisory: false,
+            verification_command: "simple verify --affected"
+        )
+        return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
+    PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])
+
+pub struct PreclosedInventoryRequest:
+    required_modules: [text]
+    inventory_modules: [text]
+    producer_label: text
+    source_span: text
+
+pub fn preflight_preclosed_source_inventory(req: PreclosedInventoryRequest) -> PreflightReport:
+    """Fail early on missing required modules in a preclosed source inventory (E-INV-001)."""
+    if req.required_modules.is_empty():
+        return PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])
+
+    var diags: [DiagnosticContractV1] = []
+    for mod_name in req.required_modules:
+        if not _has_text(req.inventory_modules, mod_name):
+            diags.push(DiagnosticContractV1(
+                code: "E-INV-001",
+                stage: ValidationStage.V0Package,
+                source_span: req.source_span,
+                domain_id: "",
+                extension_id: "",
+                operation_or_rule: mod_name,
+                target_provider: req.producer_label,
+                reason: "required module '" + mod_name + "' missing from preclosed source inventory",
+                status: "target admission blocked",
+                is_advisory: false,
+                verification_command: "simple arch check --affected"
+            ))
+
+    val ok = diags.is_empty()
+    PreflightReport(
+        admitted: ok,
+        source_only_valid: ok,
+        target_checked: true,
+        diagnostics: diags
+    )
+
+# @allow(primitive_api) capacity probe DTO carries raw byte counts reported by OS/storage probes
+pub struct CapacityProbeRequest:
+    probe_name: text
+    reported_bytes: i64
+    required_bytes: i64
+    source_span: text
+
+pub fn preflight_capacity_probe_fail_closed(req: CapacityProbeRequest) -> PreflightReport:
+    """Fail closed when capacity probe returns non-positive bytes or insufficient headroom (E-CAP-001)."""
+    if req.reported_bytes <= 0:
+        val diag = DiagnosticContractV1(
+            code: "E-CAP-001",
+            stage: ValidationStage.V4Admission,
+            source_span: req.source_span,
+            domain_id: "",
+            extension_id: "",
+            operation_or_rule: req.probe_name,
+            target_provider: "",
+            reason: "capacity probe '" + req.probe_name + "' returned non-positive bytes (" + "{req.reported_bytes}" + "); fail-closed instead of admitting",
+            status: "target admission blocked",
+            is_advisory: false,
+            verification_command: "simple verify --affected"
+        )
+        return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
+
+    if req.reported_bytes < req.required_bytes:
+        val diag = DiagnosticContractV1(
+            code: "E-CAP-001",
+            stage: ValidationStage.V4Admission,
+            source_span: req.source_span,
+            domain_id: "",
+            extension_id: "",
+            operation_or_rule: req.probe_name,
+            target_provider: "",
+            reason: "capacity probe '" + req.probe_name + "' reported " + "{req.reported_bytes}" + " bytes, insufficient headroom vs required " + "{req.required_bytes}" + " bytes",
+            status: "target admission blocked",
+            is_advisory: false,
+            verification_command: "simple verify --affected"
+        )
+        return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
+
+    PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])

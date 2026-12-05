@@ -8,6 +8,22 @@
 # is isolated in tiered_jit_manager.spl.
 
 use compiler.mir_opt.pattern.rules_clib_parity.{CLibParityRule, clib_parity_rule_table}
+use compiler.mir_opt.jit_var_facts.{
+    JitHotspotSpecializationProvider, JitVarOptimizationFacts,
+    jit_var_optimization_facts, jit_var_optimization_facts_none,
+    jit_var_optimization_fact_list, _jit_append_var_optimization_facts,
+    jit_var_optimization_implies_scalar_cleanup, jit_var_optimization_reason,
+    jit_hotspot_specialization_provider, jit_hotspot_analysis_has_semantic_proof,
+    jit_hotspot_specialization_provider_from_analysis
+}
+export use compiler.mir_opt.jit_var_facts.{
+    JitHotspotSpecializationProvider, JitVarOptimizationFacts,
+    jit_var_optimization_facts, jit_var_optimization_facts_none,
+    jit_var_optimization_fact_list, _jit_append_var_optimization_facts,
+    jit_var_optimization_implies_scalar_cleanup, jit_var_optimization_reason,
+    jit_hotspot_specialization_provider, jit_hotspot_analysis_has_semantic_proof,
+    jit_hotspot_specialization_provider_from_analysis
+}
 use compiler.mir_opt.pattern.rule_engine.{get_eligible_rules_for_function}
 use compiler.mir_opt.mod.{
     OptLevel, optlevel_name,
@@ -17,6 +33,18 @@ use compiler.mir_opt.mod.{
 use compiler.mir_opt.general_patterns.{
     BackendOptimizationDecision,
     backend_optimization_plan_for_budget_with_facts
+}
+use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
+    RecoveryCapability, TierEligibility, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, ProfileCounterKind, profile_key_for_unit
+}
+use std.common.exec_contract.hotspot_service.{
+    SharedExecTier, HotspotServiceConfig, SharedHotspotDecision, HotspotService,
+    hotspot_service_config, shared_exec_tier_code
 }
 
 # ============================================================================
@@ -100,20 +128,7 @@ struct JitHotspotOptimizationPlan:
     plugin_recommendations: [text]
     skipped_plugin_recommendations: [BackendOptimizationDecision]
 
-struct JitHotspotSpecializationProvider:
-    name: text
-    enabled: bool
-    specialized_source: text
-    semantic_proof: bool
-    eligible_rules: [CLibParityRule]
-
-struct JitVarOptimizationFacts:
-    has_var_reassignment: bool
-    reassignment_count: i64
-    ssa_transform: bool
-    escape_analyzed: bool
-    no_escape: bool
-    borrow_reassign_safe: bool
+# Moved to compiler.mir_opt.jit_var_facts (re-exported above)
 
 # ============================================================================
 # Hotspot optimization facts
@@ -168,55 +183,7 @@ fn jit_hotspot_plan_from_profile(
         facts: facts
     )
 
-fn jit_var_optimization_facts(
-    has_var_reassignment: bool,
-    reassignment_count: i64,
-    ssa_transform: bool,
-    escape_analyzed: bool,
-    no_escape: bool,
-    borrow_reassign_safe: bool
-) -> JitVarOptimizationFacts:
-    JitVarOptimizationFacts(
-        has_var_reassignment: has_var_reassignment,
-        reassignment_count: reassignment_count,
-        ssa_transform: ssa_transform,
-        escape_analyzed: escape_analyzed,
-        no_escape: no_escape,
-        borrow_reassign_safe: borrow_reassign_safe
-    )
-
-fn jit_var_optimization_facts_none() -> JitVarOptimizationFacts:
-    jit_var_optimization_facts(false, 0, false, false, true, true)
-
-fn jit_var_optimization_fact_list(var_facts: JitVarOptimizationFacts) -> [text]:
-    var facts: [text] = []
-    if var_facts.has_var_reassignment and var_facts.reassignment_count > 0:
-        facts = facts.push("var.reassignment")
-    if var_facts.ssa_transform:
-        facts = facts.push("ssa.var_transform")
-    if var_facts.escape_analyzed:
-        facts = facts.push("escape.analyzed")
-    if var_facts.no_escape:
-        facts = facts.push("escape.no_escape")
-    if var_facts.borrow_reassign_safe:
-        facts = facts.push("borrow.reassign_safe")
-    facts
-
-fn jit_var_optimization_implies_scalar_cleanup(var_facts: JitVarOptimizationFacts) -> bool:
-    var_facts.has_var_reassignment and var_facts.reassignment_count > 0 and var_facts.ssa_transform and var_facts.escape_analyzed and var_facts.no_escape and var_facts.borrow_reassign_safe
-
-fn jit_var_optimization_reason(var_facts: JitVarOptimizationFacts) -> text:
-    if not var_facts.has_var_reassignment or var_facts.reassignment_count == 0:
-        return "ready"
-    if not var_facts.ssa_transform:
-        return "missing ssa.var_transform"
-    if not var_facts.escape_analyzed:
-        return "missing escape.analyzed"
-    if not var_facts.no_escape:
-        return "missing escape.no_escape"
-    if not var_facts.borrow_reassign_safe:
-        return "missing borrow.reassign_safe"
-    "ready"
+# Var optimization fact helpers live in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_plan_with_var_facts(
     profile: FunctionProfile,
@@ -227,9 +194,7 @@ fn jit_hotspot_plan_with_var_facts(
 ) -> JitHotspotPlan:
     val base = jit_hotspot_plan_from_profile(profile, config, typed_mir, safe_deopt)
     val var_reason = jit_var_optimization_reason(var_facts)
-    var merged_facts = base.facts
-    for fact in jit_var_optimization_fact_list(var_facts):
-        merged_facts = merged_facts.push(fact)
+    val merged_facts = _jit_append_var_optimization_facts(base.facts, var_facts)
     if not base.eligible:
         return JitHotspotPlan(
             function_name: base.function_name,
@@ -394,13 +359,13 @@ fn _jit_zero_source_scan_counters() -> JitHotspotSourceScanCounters:
         needle_byte_comparisons: 0
     )
 
-fn _jit_bytes_match_at(bytes: [u8], total_bytes: i64, pos: i64, pat: [u8]) -> (bool, i64):
-    val pat_len = pat.len()
+fn _jit_bytes_match_at(bytes: [u8], total_bytes: i64, pos: i64, pat: text) -> (bool, i64):
+    val pat_len = pat.byte_len()
     if pos + pat_len > total_bytes:
         return (false, 0)
     var k: i64 = 0
     while k < pat_len:
-        if bytes[pos + k] != pat[k]:
+        if bytes[pos + k] != pat.byte_at(k) as u8:
             return (false, k + 1)
         k = k + 1
     (true, pat_len)
@@ -442,7 +407,7 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
         elif b == 46:
             has_dot = true
             needle_attempts = needle_attempts + 1
-            val (m_len, c_len) = _jit_bytes_match_at(bytes, total_bytes, idx, [46, 108, 101, 110])
+            val (m_len, c_len) = _jit_bytes_match_at(bytes, total_bytes, idx, ".len")
             needle_comparisons = needle_comparisons + c_len
             if m_len:
                 has_upper_bound = true
@@ -452,30 +417,30 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
             has_vector_op = true
             has_checksum_op = true
             needle_attempts = needle_attempts + 1
-            val (m_p1, c_p1) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 32, 49])
+            val (m_p1, c_p1) = _jit_bytes_match_at(bytes, total_bytes, idx, "+ 1")
             needle_comparisons = needle_comparisons + c_p1
             if m_p1:
                 advances_index = true
             needle_attempts = needle_attempts + 1
-            val (m_peq, c_peq) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61])
+            val (m_peq, c_peq) = _jit_bytes_match_at(bytes, total_bytes, idx, "+=")
             needle_comparisons = needle_comparisons + c_peq
             if m_peq:
                 has_acc_update = true
                 needle_attempts = needle_attempts + 1
-                val (m_peq1, c_peq1) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61, 32, 49])
+                val (m_peq1, c_peq1) = _jit_bytes_match_at(bytes, total_bytes, idx, "+= 1")
                 needle_comparisons = needle_comparisons + c_peq1
                 if m_peq1:
                     advances_index = true
                     needle_attempts = needle_attempts + 1
-                    val (m_peq16, c_peq16) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61, 32, 49, 54])
+                    val (m_peq16, c_peq16) = _jit_bytes_match_at(bytes, total_bytes, idx, "+= 16")
                     needle_comparisons = needle_comparisons + c_peq16
                     if m_peq16:
                         strength_reduce = true
                 else:
                     needle_attempts = needle_attempts + 3
-                    val (m_peq2, c_peq2) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61, 32, 50])
-                    val (m_peq4, c_peq4) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61, 32, 52])
-                    val (m_peq8, c_peq8) = _jit_bytes_match_at(bytes, total_bytes, idx, [43, 61, 32, 56])
+                    val (m_peq2, c_peq2) = _jit_bytes_match_at(bytes, total_bytes, idx, "+= 2")
+                    val (m_peq4, c_peq4) = _jit_bytes_match_at(bytes, total_bytes, idx, "+= 4")
+                    val (m_peq8, c_peq8) = _jit_bytes_match_at(bytes, total_bytes, idx, "+= 8")
                     needle_comparisons = needle_comparisons + c_peq2 + c_peq4 + c_peq8
                     if m_peq2 or m_peq4 or m_peq8:
                         strength_reduce = true
@@ -484,10 +449,10 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
         elif b == 42:
             has_vector_op = true
             needle_attempts = needle_attempts + 4
-            val (m_m2, c_m2) = _jit_bytes_match_at(bytes, total_bytes, idx, [42, 32, 50])
-            val (m_m4, c_m4) = _jit_bytes_match_at(bytes, total_bytes, idx, [42, 32, 52])
-            val (m_m8, c_m8) = _jit_bytes_match_at(bytes, total_bytes, idx, [42, 32, 56])
-            val (m_m16, c_m16) = _jit_bytes_match_at(bytes, total_bytes, idx, [42, 32, 49, 54])
+            val (m_m2, c_m2) = _jit_bytes_match_at(bytes, total_bytes, idx, "* 2")
+            val (m_m4, c_m4) = _jit_bytes_match_at(bytes, total_bytes, idx, "* 4")
+            val (m_m8, c_m8) = _jit_bytes_match_at(bytes, total_bytes, idx, "* 8")
+            val (m_m16, c_m16) = _jit_bytes_match_at(bytes, total_bytes, idx, "* 16")
             needle_comparisons = needle_comparisons + c_m2 + c_m4 + c_m8 + c_m16
             if m_m2 or m_m4 or m_m8 or m_m16:
                 strength_reduce = true
@@ -495,46 +460,46 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
             has_vector_op = true
             has_checksum_op = true
             needle_attempts = needle_attempts + 1
-            val (m_xeq, c_xeq) = _jit_bytes_match_at(bytes, total_bytes, idx, [94, 61])
+            val (m_xeq, c_xeq) = _jit_bytes_match_at(bytes, total_bytes, idx, "^=")
             needle_comparisons = needle_comparisons + c_xeq
             if m_xeq:
                 has_acc_update = true
         elif b == 60:
             needle_attempts = needle_attempts + 1
-            val (m_shl, c_shl) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 60])
+            val (m_shl, c_shl) = _jit_bytes_match_at(bytes, total_bytes, idx, "<<")
             needle_comparisons = needle_comparisons + c_shl
             if m_shl:
                 strength_reduce = true
                 has_checksum_op = true
             else:
                 needle_attempts = needle_attempts + 5
-                val (m_lt2, c_lt2) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 32, 50])
-                val (m_lt3, c_lt3) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 32, 51])
-                val (m_lt4, c_lt4) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 32, 52])
-                val (m_lt8, c_lt8) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 32, 56])
-                val (m_lt16, c_lt16) = _jit_bytes_match_at(bytes, total_bytes, idx, [60, 32, 49, 54])
+                val (m_lt2, c_lt2) = _jit_bytes_match_at(bytes, total_bytes, idx, "< 2")
+                val (m_lt3, c_lt3) = _jit_bytes_match_at(bytes, total_bytes, idx, "< 3")
+                val (m_lt4, c_lt4) = _jit_bytes_match_at(bytes, total_bytes, idx, "< 4")
+                val (m_lt8, c_lt8) = _jit_bytes_match_at(bytes, total_bytes, idx, "< 8")
+                val (m_lt16, c_lt16) = _jit_bytes_match_at(bytes, total_bytes, idx, "< 16")
                 needle_comparisons = needle_comparisons + c_lt2 + c_lt3 + c_lt4 + c_lt8 + c_lt16
                 if m_lt2 or m_lt3 or m_lt4 or m_lt8 or m_lt16:
                     has_small_bound = true
         elif b == 62:
             needle_attempts = needle_attempts + 1
-            val (m_shr, c_shr) = _jit_bytes_match_at(bytes, total_bytes, idx, [62, 62])
+            val (m_shr, c_shr) = _jit_bytes_match_at(bytes, total_bytes, idx, ">>")
             needle_comparisons = needle_comparisons + c_shr
             if m_shr:
                 has_checksum_op = true
         elif b == 61:
             needle_attempts = needle_attempts + 1
-            val (m_eq0, c_eq0) = _jit_bytes_match_at(bytes, total_bytes, idx, [61, 32, 48])
+            val (m_eq0, c_eq0) = _jit_bytes_match_at(bytes, total_bytes, idx, "= 0")
             needle_comparisons = needle_comparisons + c_eq0
             if m_eq0:
                 starts_at_zero = true
         elif b == 32:
             needle_attempts = needle_attempts + 5
-            val (m_aeq, c_aeq) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 61, 32])
-            val (m_slt, c_slt) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 60, 32])
-            val (m_sgt, c_sgt) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 62, 32])
-            val (m_seq, c_seq) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 61, 61, 32])
-            val (m_sne, c_sne) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 33, 61, 32])
+            val (m_aeq, c_aeq) = _jit_bytes_match_at(bytes, total_bytes, idx, " = ")
+            val (m_slt, c_slt) = _jit_bytes_match_at(bytes, total_bytes, idx, " < ")
+            val (m_sgt, c_sgt) = _jit_bytes_match_at(bytes, total_bytes, idx, " > ")
+            val (m_seq, c_seq) = _jit_bytes_match_at(bytes, total_bytes, idx, " == ")
+            val (m_sne, c_sne) = _jit_bytes_match_at(bytes, total_bytes, idx, " != ")
             needle_comparisons = needle_comparisons + c_aeq + c_slt + c_sgt + c_seq + c_sne
             if m_aeq:
                 has_assign_eq = true
@@ -542,28 +507,28 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
                 has_scalar_compare = true
             if m_slt:
                 needle_attempts = needle_attempts + 3
-                val (m_ubn, c_ubn) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 60, 32, 110])
-                val (m_ubl, c_ubl) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 60, 32, 108, 101, 110])
-                val (m_ublg, c_ublg) = _jit_bytes_match_at(bytes, total_bytes, idx, [32, 60, 32, 108, 101, 110, 103, 116, 104])
+                val (m_ubn, c_ubn) = _jit_bytes_match_at(bytes, total_bytes, idx, " < n")
+                val (m_ubl, c_ubl) = _jit_bytes_match_at(bytes, total_bytes, idx, " < len")
+                val (m_ublg, c_ublg) = _jit_bytes_match_at(bytes, total_bytes, idx, " < length")
                 needle_comparisons = needle_comparisons + c_ubn + c_ubl + c_ublg
                 if m_ubn or m_ubl or m_ublg:
                     has_upper_bound = true
         elif b == 119:
             needle_attempts = needle_attempts + 1
-            val (m_wh, c_wh) = _jit_bytes_match_at(bytes, total_bytes, idx, [119, 104, 105, 108, 101])
+            val (m_wh, c_wh) = _jit_bytes_match_at(bytes, total_bytes, idx, "while")
             needle_comparisons = needle_comparisons + c_wh
             if m_wh:
                 has_loop = true
         elif b == 102:
             needle_attempts = needle_attempts + 1
-            val (m_for, c_for) = _jit_bytes_match_at(bytes, total_bytes, idx, [102, 111, 114, 32])
+            val (m_for, c_for) = _jit_bytes_match_at(bytes, total_bytes, idx, "for ")
             needle_comparisons = needle_comparisons + c_for
             if m_for:
                 has_loop = true
         elif b == 105:
             needle_attempts = needle_attempts + 2
-            val (m_if, c_if) = _jit_bytes_match_at(bytes, total_bytes, idx, [105, 102, 32])
-            val (m_inl, c_inl) = _jit_bytes_match_at(bytes, total_bytes, idx, [105, 110, 108, 105, 110, 101, 95, 116, 97, 114, 103, 101, 116, 40])
+            val (m_if, c_if) = _jit_bytes_match_at(bytes, total_bytes, idx, "if ")
+            val (m_inl, c_inl) = _jit_bytes_match_at(bytes, total_bytes, idx, "inline_target(")
             needle_comparisons = needle_comparisons + c_if + c_inl
             if m_if:
                 has_branch = true
@@ -571,49 +536,49 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
                 has_direct_call = true
         elif b == 101:
             needle_attempts = needle_attempts + 1
-            val (m_el, c_el) = _jit_bytes_match_at(bytes, total_bytes, idx, [101, 108, 115, 101])
+            val (m_el, c_el) = _jit_bytes_match_at(bytes, total_bytes, idx, "else")
             needle_comparisons = needle_comparisons + c_el
             if m_el:
                 has_branch = true
                 has_select_shape = true
         elif b == 115:
             needle_attempts = needle_attempts + 1
-            val (m_sel, c_sel) = _jit_bytes_match_at(bytes, total_bytes, idx, [115, 101, 108, 101, 99, 116])
+            val (m_sel, c_sel) = _jit_bytes_match_at(bytes, total_bytes, idx, "select")
             needle_comparisons = needle_comparisons + c_sel
             if m_sel:
                 has_select_shape = true
         elif b == 114:
             needle_attempts = needle_attempts + 1
-            val (m_ret, c_ret) = _jit_bytes_match_at(bytes, total_bytes, idx, [114, 101, 116, 117, 114, 110])
+            val (m_ret, c_ret) = _jit_bytes_match_at(bytes, total_bytes, idx, "return")
             needle_comparisons = needle_comparisons + c_ret
             if m_ret:
                 has_return_word = true
                 needle_attempts = needle_attempts + 1
-                val (m_rets, c_rets) = _jit_bytes_match_at(bytes, total_bytes, idx, [114, 101, 116, 117, 114, 110, 32])
+                val (m_rets, c_rets) = _jit_bytes_match_at(bytes, total_bytes, idx, "return ")
                 needle_comparisons = needle_comparisons + c_rets
                 if m_rets:
                     has_return_space = true
                     needle_attempts = needle_attempts + 1
-                    val (m_retn1, c_retn1) = _jit_bytes_match_at(bytes, total_bytes, idx, [114, 101, 116, 117, 114, 110, 32, 45, 49])
+                    val (m_retn1, c_retn1) = _jit_bytes_match_at(bytes, total_bytes, idx, "return -1")
                     needle_comparisons = needle_comparisons + c_retn1
                     if m_retn1:
                         has_return_neg_one = true
         elif b == 98:
             needle_attempts = needle_attempts + 1
-            val (m_brk, c_brk) = _jit_bytes_match_at(bytes, total_bytes, idx, [98, 114, 101, 97, 107])
+            val (m_brk, c_brk) = _jit_bytes_match_at(bytes, total_bytes, idx, "break")
             needle_comparisons = needle_comparisons + c_brk
             if m_brk:
                 has_break = true
         elif b == 97:
             needle_attempts = needle_attempts + 1
-            val (m_acc, c_acc) = _jit_bytes_match_at(bytes, total_bytes, idx, [97, 99, 99, 32, 61])
+            val (m_acc, c_acc) = _jit_bytes_match_at(bytes, total_bytes, idx, "acc =")
             needle_comparisons = needle_comparisons + c_acc
             if m_acc:
                 has_acc_update = true
         elif b == 99:
             needle_attempts = needle_attempts + 2
-            val (m_chk, c_chk) = _jit_bytes_match_at(bytes, total_bytes, idx, [99, 104, 101, 99, 107, 115, 117, 109, 32, 61])
-            val (m_cal, c_cal) = _jit_bytes_match_at(bytes, total_bytes, idx, [99, 97, 108, 108, 101, 101, 40])
+            val (m_chk, c_chk) = _jit_bytes_match_at(bytes, total_bytes, idx, "checksum =")
+            val (m_cal, c_cal) = _jit_bytes_match_at(bytes, total_bytes, idx, "callee(")
             needle_comparisons = needle_comparisons + c_chk + c_cal
             if m_chk:
                 has_acc_update = true
@@ -621,20 +586,20 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
                 has_direct_call = true
         elif b == 104:
             needle_attempts = needle_attempts + 2
-            val (m_hlp, c_hlp) = _jit_bytes_match_at(bytes, total_bytes, idx, [104, 101, 108, 112, 101, 114, 40])
-            val (m_hc, c_hc) = _jit_bytes_match_at(bytes, total_bytes, idx, [104, 111, 116, 95, 99, 97, 108, 108, 40])
+            val (m_hlp, c_hlp) = _jit_bytes_match_at(bytes, total_bytes, idx, "helper(")
+            val (m_hc, c_hc) = _jit_bytes_match_at(bytes, total_bytes, idx, "hot_call(")
             needle_comparisons = needle_comparisons + c_hlp + c_hc
             if m_hlp or m_hc:
                 has_direct_call = true
         elif b == 108:
             needle_attempts = needle_attempts + 1
-            val (m_lf, c_lf) = _jit_bytes_match_at(bytes, total_bytes, idx, [108, 101, 97, 102, 40])
+            val (m_lf, c_lf) = _jit_bytes_match_at(bytes, total_bytes, idx, "leaf(")
             needle_comparisons = needle_comparisons + c_lf
             if m_lf:
                 has_direct_call = true
         elif b == 120:
             needle_attempts = needle_attempts + 1
-            val (m_xor, c_xor) = _jit_bytes_match_at(bytes, total_bytes, idx, [120, 111, 114])
+            val (m_xor, c_xor) = _jit_bytes_match_at(bytes, total_bytes, idx, "xor")
             needle_comparisons = needle_comparisons + c_xor
             if m_xor:
                 has_checksum_op = true
@@ -669,9 +634,8 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
     )
 
 fn _jit_hotspot_backend_plugin_fact_build(profile: FunctionProfile, config: TieredJitConfig, backend_name: text) -> JitHotspotFactBuild:
-    var facts = jit_hotspot_profile_facts(profile, config, profile.typed_mir, profile.safe_deopt)
-    for fact in jit_var_optimization_fact_list(profile.var_facts):
-        facts = facts.push(fact)
+    var facts = _jit_append_var_optimization_facts(
+        jit_hotspot_profile_facts(profile, config, profile.typed_mir, profile.safe_deopt), profile.var_facts)
     if profile.typed_mir and profile.safe_deopt and jit_var_optimization_implies_scalar_cleanup(profile.var_facts):
         facts = facts.push("ssa.canonical")
         facts = facts.push("alias_stable")
@@ -923,18 +887,7 @@ fn jit_hotspot_consume_plan(
         reason: "jit.hotspot_plan accepted"
     )
 
-fn jit_hotspot_specialization_provider(
-    name: text,
-    specialized_source: text,
-    semantic_proof: bool
-) -> JitHotspotSpecializationProvider:
-    JitHotspotSpecializationProvider(
-        name: name,
-        enabled: true,
-        specialized_source: specialized_source,
-        semantic_proof: semantic_proof,
-        eligible_rules: []
-    )
+# jit_hotspot_specialization_provider lives in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_specialization_provider_with_rules(
     name: text,
@@ -953,29 +906,7 @@ fn jit_hotspot_specialization_provider_with_rules(
         eligible_rules: rules
     )
 
-fn jit_hotspot_analysis_has_semantic_proof(facts: [text]) -> bool:
-    if not facts.contains("typed_mir"):
-        return false
-    if not facts.contains("safe_deopt"):
-        return false
-    if not facts.contains("ssa.var_transform"):
-        return false
-    if not facts.contains("escape.analyzed"):
-        return false
-    if not facts.contains("escape.no_escape"):
-        return false
-    facts.contains("borrow.reassign_safe")
-
-fn jit_hotspot_specialization_provider_from_analysis(
-    name: text,
-    specialized_source: text,
-    facts: [text]
-) -> JitHotspotSpecializationProvider:
-    jit_hotspot_specialization_provider(
-        name,
-        specialized_source,
-        jit_hotspot_analysis_has_semantic_proof(facts)
-    )
+# Semantic proof & analysis-provider helpers live in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_specialization_provider_from_profile_analysis(
     name: text,
@@ -1041,3 +972,70 @@ fn release_config() -> TieredJitConfig:
 
 fn eager_config() -> TieredJitConfig:
     TieredJitConfig(tier1_threshold: 8, tier2_threshold: 128, debug_mode: true)
+
+# ============================================================================
+# Shared Hotspot Execution Service Bridge (`exec_contract`)
+# ============================================================================
+
+fn jit_hotspot_shared_service_create(config: TieredJitConfig) -> HotspotService:
+    val bc = if config.tier1_threshold > 8: 8 elif config.tier1_threshold > 1: config.tier1_threshold / 2 else: 1
+    var svc_cfg = hotspot_service_config(bc, config.tier1_threshold)
+    HotspotService.create(svc_cfg)
+
+fn jit_hotspot_profile_to_unit(profile: FunctionProfile, function_index: i64) -> FunctionUnit:
+    val validated = profile.source != ""
+    FunctionUnit(
+        module_id: 1u64,
+        language: ExecLanguage.Simple,
+        semantic_version: 1u32,
+        function_index: function_index as u32,
+        site_count: 1u32,
+        ir: IrHandle(id: (function_index + 1) as u64, validated: validated),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: [],
+        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        debug_name: profile.name,
+        source_map: 0u64
+    )
+
+fn jit_hotspot_profile_key(profile: FunctionProfile, function_index: i64, language: ExecLanguage, epoch: u64) -> ProfileKey:
+    val unit = FunctionUnit(
+        module_id: 1u64,
+        language: language,
+        semantic_version: 1u32,
+        function_index: function_index as u32,
+        site_count: 1u32,
+        ir: IrHandle(id: (function_index + 1) as u64, validated: profile.source != ""),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: [],
+        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        debug_name: profile.name,
+        source_map: 0u64
+    )
+    profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, epoch)
+
+fn jit_hotspot_unit_eligibility(unit: FunctionUnit, recovery: RecoveryCapability) -> TierEligibility:
+    function_unit_eligibility(unit, recovery)
+
+fn jit_tier_from_shared(tier: SharedExecTier) -> JitTier:
+    match tier:
+        case SharedExecTier.Interpreted: JitTier.Interpreted
+        case SharedExecTier.Bytecode: JitTier.Interpreted
+        case SharedExecTier.SandboxedJit: JitTier.Fast
+        case SharedExecTier.OptimizingJit: JitTier.Optimized

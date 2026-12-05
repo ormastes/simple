@@ -161,3 +161,9 @@ both seeds, at their real paths:
 
 So only the ReplyStore shape was this bug. The other three had already
 stopped reproducing. All four now use the chained form.
+
+## Windows verification addendum 2026-11-29 (lane p3-sweep1l)
+
+Verified closed at `origin/release/1.0.0` (`3a5451c3463`) on Windows with
+`SIMPLE_LIB=C:/dev/lanes/p3-wc/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/bugs/expect_ordered_compare_single_eval_spec.spl --mode=interpreter`:
+`outcome=OK declared>=10 executed=10 passed=10 failed=0`. Shard closed and resealed.

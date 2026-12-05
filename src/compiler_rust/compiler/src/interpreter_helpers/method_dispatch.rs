@@ -264,8 +264,14 @@ pub(crate) fn call_method_on_value_with_args(
                     None => Value::Int(-1),
                 });
             }
-            "to_i64" | "to_int" => {
+            "to_i64" => {
                 return Ok(s.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::Nil));
+            }
+            "to_int" => {
+                return Ok(match s.trim().parse::<i64>() {
+                    Ok(n) => Value::some(Value::Int(n)),
+                    Err(_) => Value::none(),
+                });
             }
             _ => {}
         },
@@ -734,6 +740,11 @@ pub(crate) fn call_method_on_value_with_args(
             "to_f32" => return Ok(Value::Float32(*n as f32)),
             // Unsigned view; see interpreter_method/primitives.rs.
             "to_u64" => return Ok(Value::UInt { value: *n as u64, width: 64 }),
+            // Chained `x.f().to_hex()` must reach the builtin (same format as
+            // interpreter_method/primitives.rs), not a same-named free fn.
+            "to_hex" => return Ok(Value::text(format!("{:x}", n))),
+            "to_bin" => return Ok(Value::text(format!("{:b}", n))),
+            "to_oct" => return Ok(Value::text(format!("{:o}", n))),
             "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
                 let tname = &method[3..];
                 let nt = NumericType::from_name(tname).expect("handled above");
@@ -756,6 +767,9 @@ pub(crate) fn call_method_on_value_with_args(
             "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
             "to_f32" => return Ok(Value::Float32(*value as f32)),
             "to_u64" => return Ok(Value::UInt { value: *value, width: 64 }),
+            "to_hex" => return Ok(Value::text(format!("{:x}", value))),
+            "to_bin" => return Ok(Value::text(format!("{:b}", value))),
+            "to_oct" => return Ok(Value::text(format!("{:o}", value))),
             "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
                 let tname = &method[3..];
                 let nt = NumericType::from_name(tname).expect("handled above");
@@ -1005,6 +1019,18 @@ pub(crate) fn call_method_on_value_with_args(
             // Not found — fall through to trait/UFCS/error below.
         }
 
+        // Read-only dict methods on a chained receiver
+        // (`plan.unwrap().contains_key("--confirm")`). Mirrors the read arms of
+        // `handle_dict_methods` (interpreter_method/collections.rs) over the
+        // already-evaluated arguments; anything else falls through to the
+        // trait/UFCS/error path below.
+        // Bug: seed_nested_call_dict_methods_missing_2026-11-28.
+        Value::Dict(map) | Value::FrozenDict(map) => {
+            if let Some(result) = crate::interpreter::dict_read_method_on_values(map, method, _args)? {
+                return Ok(result);
+            }
+        }
+
         _ => {}
     }
 
@@ -1099,7 +1125,11 @@ pub(crate) fn call_method_on_value_with_args(
 
     // UFCS Fallback: Try to find a free function with the method name
     // This allows both len(x) and x.len() syntax to work in chained calls
-    if let Some(func) = _functions.get(method).cloned() {
+    if let Some(func) = _functions
+        .get(method)
+        .filter(|func| crate::interpreter::interpreter_call::ufcs_receiver_accepted(func, &recv_val, _classes, _enums))
+        .cloned()
+    {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
             crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
@@ -1114,16 +1144,59 @@ pub(crate) fn call_method_on_value_with_args(
     // Bare-payload Option/Result convention: a present Some(x)/Ok(x) is stored as
     // the bare value x. In a chained/nested call (e.g. `obj.get().unwrap()`), these
     // Option/Result methods on a present value reduce to the value itself or a
-    // constant, so they never need the (already-evaluated) args. None/Err is
-    // Value::Nil and is left to the generic path below.
-    // ponytail: covers payload-returning + predicate methods; map/and_then on an
-    // Option in nested position would need the AST closure arg — add only if a real
-    // case needs it.
+    // constant, so they never need the (already-evaluated) args. Absent `None` is
+    // `Value::Nil`, which mirrors `interpreter_method/mod.rs` directly below.
+    // ponytail: covers payload-returning + predicate methods; map/and_then on a
+    // present Option in nested position would need the AST closure arg — add only
+    // if a real case needs it.
     if !matches!(recv_val, Value::Nil) {
         match method {
             "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" => return Ok(recv_val),
             "is_some" | "is_ok" => return Ok(Value::Bool(true)),
             "is_none" | "is_err" => return Ok(Value::Bool(false)),
+            _ => {}
+        }
+    } else {
+        match method {
+            "map" | "and_then" | "flat_map" => return Ok(Value::Nil),
+            "unwrap_or" => return Ok(_args.first().cloned().unwrap_or(Value::Nil)),
+            "is_some" | "is_present" => return Ok(Value::Bool(false)),
+            "is_none" | "is_nil" | "is_null" => return Ok(Value::Bool(true)),
+            "ok_or" => return Ok(Value::err(_args.first().cloned().unwrap_or(Value::Nil))),
+            "unwrap" => {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::INVALID_OPERATION)
+                    .with_help("use unwrap_or(default) or check with is_some() first");
+                return Err(CompileError::semantic_with_context(
+                    "called unwrap() on None/nil value".to_string(),
+                    ctx,
+                ));
+            }
+            "expect" => {
+                let msg = _args
+                    .first()
+                    .map(Value::to_display_string)
+                    .unwrap_or_else(|| "expected Some value".to_string());
+                let ctx = ErrorContext::new().with_code(codes::INVALID_OPERATION);
+                return Err(CompileError::semantic_with_context(
+                    format!("expect() failed: {msg}"),
+                    ctx,
+                ));
+            }
+            "or_else" | "unwrap_or_else" => {
+                if let Some(Value::Lambda {
+                    params: _,
+                    body,
+                    env: captured,
+                }) = _args.first()
+                {
+                    let _closure_origin =
+                        crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured);
+                    let mut local_env = Env::clone(captured);
+                    return evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods);
+                }
+                return Ok(Value::Nil);
+            }
             _ => {}
         }
     }
@@ -1453,6 +1526,39 @@ mod tests {
         );
         assert_eq!(call(normalized, "rfind", &[Value::text(":".to_string())]), Value::Int(-1));
         assert_eq!(call(Value::text("café/a/b".to_string()), "rfind", &[Value::text("/".to_string())]), Value::Int(7));
+    }
+
+    /// `plan.unwrap().contains_key(k)`: a dict in chained position used to
+    /// fail "method 'contains_key' not found on value of type dict in nested
+    /// call context" (seed_nested_call_dict_methods_missing_2026-11-28).
+    #[test]
+    fn nested_dict_read_methods_dispatch_on_temporary_dict() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        let mut map = crate::value::DictMap::new();
+        map.insert("a".to_string(), Value::text("1".to_string()));
+        for dict in [Value::Dict(Arc::new(map.clone())), Value::FrozenDict(Arc::new(map))] {
+            let mut call = |method: &str, args: &[Value]| {
+                call_method_on_value(dict.clone(), method, args, &mut env, &mut functions, &mut classes, &enums, &impl_methods)
+                    .expect("nested dict read method should dispatch")
+            };
+            let a = Value::text("a".to_string());
+            let z = Value::text("z".to_string());
+            for m in ["contains_key", "has", "contains"] {
+                assert_eq!(call(m, &[a.clone()]), Value::Bool(true), "{m}");
+                assert_eq!(call(m, &[z.clone()]), Value::Bool(false), "{m}");
+            }
+            assert_eq!(call("len", &[]), Value::Int(1));
+            assert_eq!(call("is_empty", &[]), Value::Bool(false));
+            assert_eq!(call("get", &[a.clone()]), Value::text("1".to_string()));
+            assert_eq!(call("get", &[z.clone()]), Value::Nil);
+            assert_eq!(call("get_or", &[z, Value::Int(7)]), Value::Int(7));
+            assert_eq!(call("keys", &[]), Value::array(vec![a]));
+            assert_eq!(call("values", &[]), Value::array(vec![Value::text("1".to_string())]));
+        }
     }
 
     #[test]

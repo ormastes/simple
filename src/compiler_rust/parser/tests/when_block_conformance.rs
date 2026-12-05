@@ -182,7 +182,7 @@ fn owner_files_parse_for_every_corpus_target() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect();
-    assert_eq!(files.len(), 9, "owner_files.txt must list every @when owner");
+    assert_eq!(files.len(), 10, "owner_files.txt must list every @when owner");
     for file in &files {
         let source = read_path(&repo_root().join(file));
         assert!(source.contains("@when("), "{file}: no longer carries @when; update owner_files.txt");
@@ -195,6 +195,32 @@ fn owner_files_parse_for_every_corpus_target() {
                     .parse()
                     .unwrap_or_else(|e| panic!("{file} {os}/{arch}: {e:?}"));
             }
+        }
+    }
+}
+
+#[test]
+fn actual_dynlib_owner_excludes_kernel_import_on_hosted_targets() {
+    let source = read_path(&repo_root().join("src/os/posix/dynlib.spl"));
+    assert!(source.contains("@when(baremetal or simpleos):"));
+    let explicit_os_source = source.replace("@when(baremetal or simpleos):", "@when(os=\"none\" or os=\"simpleos\"):");
+    for os in TARGET_OS {
+        for arch in TARGET_ARCH {
+            let selected = select_branches(&source, os, arch);
+            let explicit_selected = select_branches(&explicit_os_source, os, arch);
+            assert!(explicit_selected.balanced && explicit_selected.diagnostics.is_empty());
+            assert_eq!(selected.source, explicit_selected.source, "alias/explicit OS mismatch: {os}/{arch}");
+            assert!(selected.balanced && selected.diagnostics.is_empty(), "{os}/{arch}: {:?}", selected.diagnostics);
+            let kernel = os == "simpleos" || os == "none";
+            assert_eq!(selected.source.contains("use os.posix.dylib_async.{"), kernel, "{os}/{arch}");
+            for declaration in ["fn dylib_open(path:", "fn dylib_symbol(handle:",
+                "fn dylib_symbol_is_process_callable(handle:", "fn dylib_close(handle:"] {
+                assert_eq!(selected.source.contains(declaration), !kernel, "{os}/{arch}: {declaration}");
+            }
+            assert!(selected.source.contains("use os.posix.host_dynlib_sffi.{"));
+            assert_eq!(selected.source.split('\n').count(), source.split('\n').count());
+            Parser::new_for_target(&source, os, arch).parse()
+                .unwrap_or_else(|e| panic!("dynlib {os}/{arch}: {e:?}"));
         }
     }
 }

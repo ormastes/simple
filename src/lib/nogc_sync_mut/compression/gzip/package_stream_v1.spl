@@ -1,0 +1,320 @@
+# Incremental RFC1952 single-member package profile: FLG=0 and RFC1951
+# stored/fixed/dynamic blocks. Optional headers require explicit decoder opt-in.
+# Delivered bytes remain untrusted until Finished validates CRC/ISIZE and EOF.
+use std.nogc_sync_mut.compression.gzip.package_dynamic_v1.{GzipDynamicParseV1, GzipDynamicTablesV1, gzip_stream_dynamic_tables_v1, gzip_stream_huffman_symbol_v1}
+use std.nogc_sync_mut.compression.gzip.inflate.{_bits, _peek, _fixed_tables}
+use std.nogc_sync_mut.compression.gzip.header.{gzip_header_parse_at_bytes, gzip_footer_parse_bytes}
+use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
+
+val GZIP_STREAM_LENGTH_BASES = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+
+val GZIP_STREAM_LENGTH_EXTRAS = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+
+val GZIP_STREAM_DISTANCE_BASES = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+
+val GZIP_STREAM_DISTANCE_EXTRAS = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+
+pub enum GzipStreamErrorV1:
+    Bounds
+    InputBackpressure
+    InputAfterEof
+    UnsupportedProfile
+    MalformedHeader
+    MalformedDeflate
+    Truncated
+    ExpandedLimit
+    CompressedLimit
+    CrcMismatch
+    SizeMismatch
+    TrailingBytes
+    AlreadyFinished
+    HeaderLimit
+
+pub enum GzipStreamPhaseV1:
+    Header
+    Block
+    DynamicTables
+    StoredLength
+    StoredBody
+    Fixed
+    Copy
+    Footer
+    End
+    Done
+
+@allow(primitive_api) # reason: exact compressed and expanded codec byte receipts
+pub struct GzipStreamReceiptV1:
+    compressed_bytes: i64
+    expanded_bytes: i64
+
+pub enum GzipStreamStepV1:
+    NeedInput
+    Output([u8])
+    Finished(GzipStreamReceiptV1)
+
+@allow(primitive_api) # reason: bounded byte/bit cursors, checksum register and DEFLATE wire state
+pub class GzipPackageStreamV1:
+    max_output: i64
+    max_header_bytes: i64
+    var input: [u8]
+    var bp: i64
+    var input_total: i64
+    var output_total: i64
+    var history: [u8]
+    var history_at: i64
+    var crc: u32
+    fixed_literals: [i64]
+    fixed_distances: [i64]
+    var dynamic: GzipDynamicTablesV1?
+    var phase: GzipStreamPhaseV1
+    var final_block: bool
+    var remaining: i64
+    var distance: i64
+    var eof: bool
+    var failure: GzipStreamErrorV1?
+
+    static fn create(max_output: i64) -> Result<GzipPackageStreamV1, GzipStreamErrorV1>:
+        GzipPackageStreamV1.create_with_optional_headers(max_output, 10)
+
+    # The strict canonical profile remains the default. Explicit interoperability
+    # mode admits bounded RFC1952 optional metadata, never filesystem paths.
+    static fn create_with_optional_headers(max_output: i64, max_header_bytes: i64) -> Result<GzipPackageStreamV1, GzipStreamErrorV1>:
+        if max_header_bytes < 10 or max_header_bytes > 1024:
+            return Err(GzipStreamErrorV1.Bounds)
+        if max_output < 0 or max_output > 1099511627776:
+            return Err(GzipStreamErrorV1.Bounds)
+        var history: [u8] = []
+        for index in 0..32768: history.push(0u8)
+        val tables = _fixed_tables()
+        Ok(GzipPackageStreamV1(max_output: max_output, max_header_bytes: max_header_bytes, input: [], bp: 0, input_total: 0,
+            output_total: 0, history: history, history_at: 0, crc: crc32_init(),
+            fixed_literals: tables[0].fast, fixed_distances: tables[1].fast,
+            dynamic: None, phase: GzipStreamPhaseV1.Header, final_block: false, remaining: 0, distance: 0,
+            eof: false, failure: None))
+
+    me compact():
+        val consumed = self.bp >> 3
+        if consumed == 0: return
+        var retained: [u8] = []
+        for index in consumed..self.input.len(): retained.push(self.input[index])
+        self.input = retained
+        self.bp = self.bp & 7
+
+    # Backpressure errors do not poison state: drain with pull before retrying.
+    me feed(chunk: [u8]) -> Result<(), GzipStreamErrorV1>:
+        if val issue = self.failure: return Err(issue)
+        if self.eof or self.phase == GzipStreamPhaseV1.Done: return Err(GzipStreamErrorV1.InputAfterEof)
+        self.compact()
+        if chunk.len() > 8192 or chunk.len() > 16384 - self.input.len():
+            return Err(GzipStreamErrorV1.InputBackpressure)
+        if chunk.len() > 1099511627776 - self.input_total:
+            self.failure = Some(GzipStreamErrorV1.CompressedLimit)
+            return Err(GzipStreamErrorV1.CompressedLimit)
+        var pending = self.input
+        for byte in chunk: pending.push(byte)
+        self.input = pending
+        self.input_total = self.input_total + chunk.len()
+        Ok(())
+
+    me finish_input() -> Result<(), GzipStreamErrorV1>:
+        if val issue = self.failure: return Err(issue)
+        if self.eof: return Err(GzipStreamErrorV1.InputAfterEof)
+        self.eof = true
+        Ok(())
+
+    me fail(issue: GzipStreamErrorV1) -> Result<GzipStreamStepV1, GzipStreamErrorV1>:
+        self.failure = Some(issue)
+        Err(issue)
+
+    me deliver(output: [u8]) -> Result<GzipStreamStepV1, GzipStreamErrorV1>:
+        self.crc = crc32_update_portable(self.crc, output)
+        self.compact()
+        Ok(GzipStreamStepV1.Output(output))
+
+    me need(output: [u8]) -> Result<GzipStreamStepV1, GzipStreamErrorV1>:
+        if output.len() > 0: return self.deliver(output)
+        if self.eof: return self.fail(GzipStreamErrorV1.Truncated)
+        self.compact()
+        Ok(GzipStreamStepV1.NeedInput)
+
+    me remember(byte: u8):
+        self.history[self.history_at] = byte
+        self.history_at = (self.history_at + 1) % 32768
+        self.output_total = self.output_total + 1
+
+    me end_block():
+        if self.final_block:
+            self.bp = ((self.bp + 7) >> 3) << 3
+            self.phase = GzipStreamPhaseV1.Footer
+        else:
+            self.phase = GzipStreamPhaseV1.Block
+
+    me pull(max_bytes: i64) -> Result<GzipStreamStepV1, GzipStreamErrorV1>:
+        if val issue = self.failure: return Err(issue)
+        if max_bytes < 1 or max_bytes > 8192: return Err(GzipStreamErrorV1.Bounds)
+        if self.phase == GzipStreamPhaseV1.Done: return Err(GzipStreamErrorV1.AlreadyFinished)
+        var output: [u8] = []
+        while true:
+            if output.len() == max_bytes: return self.deliver(output)
+            val total = self.input.len() * 8
+            match self.phase:
+                case GzipStreamPhaseV1.Header:
+                    if total - self.bp < 80: return self.need(output)
+                    if self.input[0] != 31u8 or self.input[1] != 139u8 or self.input[2] != 8u8 or (self.input[3] & 224u8) != 0u8:
+                        return self.fail(GzipStreamErrorV1.MalformedHeader)
+                    if self.input[3] != 0u8 and self.max_header_bytes == 10:
+                        return self.fail(GzipStreamErrorV1.UnsupportedProfile)
+                    val extent = _bounded_gzip_header_extent(self.input, self.max_header_bytes)
+                    if extent < 0: return self.fail(GzipStreamErrorV1.HeaderLimit)
+                    if extent == 0: return self.need(output)
+                    # The shared parser validates FHCRC as well as the base header.
+                    val header = gzip_header_parse_at_bytes(self.input, 0) ?? []
+                    if header.len() != 5 or header[4] != extent: return self.fail(GzipStreamErrorV1.MalformedHeader)
+                    self.bp = extent * 8
+                    self.phase = GzipStreamPhaseV1.Block
+                case GzipStreamPhaseV1.Block:
+                    if total - self.bp < 3: return self.need(output)
+                    val kind = _bits(self.input, self.bp + 1, 2)
+                    self.dynamic = None
+                    self.final_block = _bits(self.input, self.bp, 1) == 1
+                    self.bp = self.bp + 3
+                    if kind == 0:
+                        self.bp = ((self.bp + 7) >> 3) << 3
+                        self.phase = GzipStreamPhaseV1.StoredLength
+                    elif kind == 1: self.phase = GzipStreamPhaseV1.Fixed
+                    elif kind == 2: self.phase = GzipStreamPhaseV1.DynamicTables
+                    else: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                case GzipStreamPhaseV1.DynamicTables:
+                    match gzip_stream_dynamic_tables_v1(self.input, self.bp):
+                        case GzipDynamicParseV1.NeedInput: return self.need(output)
+                        case GzipDynamicParseV1.Malformed: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                        case GzipDynamicParseV1.Ready(tables):
+                            self.dynamic = Some(tables)
+                            self.bp = tables.end
+                            self.phase = GzipStreamPhaseV1.Fixed
+                case GzipStreamPhaseV1.StoredLength:
+                    if total - self.bp < 32: return self.need(output)
+                    val length = _bits(self.input, self.bp, 16)
+                    if (length ^ _bits(self.input, self.bp + 16, 16)) != 65535:
+                        return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                    if length > self.max_output - self.output_total: return self.fail(GzipStreamErrorV1.ExpandedLimit)
+                    self.bp = self.bp + 32
+                    self.remaining = length
+                    self.phase = GzipStreamPhaseV1.StoredBody
+                case GzipStreamPhaseV1.StoredBody:
+                    if self.remaining == 0:
+                        self.end_block()
+                        continue
+                    if total - self.bp < 8: return self.need(output)
+                    val byte = self.input[self.bp >> 3]
+                    self.bp = self.bp + 8
+                    self.remaining = self.remaining - 1
+                    self.remember(byte)
+                    output.push(byte)
+                case GzipStreamPhaseV1.Fixed:
+                    if self.bp >= total: return self.need(output)
+                    var width = 0
+                    var symbol = 0
+                    match self.dynamic:
+                        case Some(tables):
+                            val answer = gzip_stream_huffman_symbol_v1(self.input, self.bp, tables.literal)
+                            if answer.symbol == -2: return self.need(output)
+                            if answer.symbol < 0: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                            width = answer.end - self.bp
+                            symbol = answer.symbol
+                        case None:
+                            val packed = self.fixed_literals[_peek(self.input, self.bp, 9)]
+                            width = packed & 15
+                            if total - self.bp < width: return self.need(output)
+                            symbol = packed >> 4
+                    if symbol < 256:
+                        if self.output_total >= self.max_output: return self.fail(GzipStreamErrorV1.ExpandedLimit)
+                        self.bp = self.bp + width
+                        self.remember(symbol as u8)
+                        output.push(symbol as u8)
+                    elif symbol == 256:
+                        self.bp = self.bp + width
+                        self.end_block()
+                    elif symbol > 285: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                    else:
+                        val index = symbol - 257
+                        var next = self.bp + width
+                        if total - next < GZIP_STREAM_LENGTH_EXTRAS[index]: return self.need(output)
+                        val length = GZIP_STREAM_LENGTH_BASES[index] + _bits(self.input, next, GZIP_STREAM_LENGTH_EXTRAS[index])
+                        next = next + GZIP_STREAM_LENGTH_EXTRAS[index]
+                        var distance_code = 0
+                        match self.dynamic:
+                            case Some(tables):
+                                val answer = gzip_stream_huffman_symbol_v1(self.input, next, tables.distance)
+                                if answer.symbol == -2: return self.need(output)
+                                if answer.symbol < 0: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                                distance_code = answer.symbol
+                                next = answer.end
+                            case None:
+                                if total - next < 5: return self.need(output)
+                                distance_code = self.fixed_distances[_peek(self.input, next, 9)] >> 4
+                                next = next + 5
+                        if distance_code > 29: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                        if total - next < GZIP_STREAM_DISTANCE_EXTRAS[distance_code]: return self.need(output)
+                        val distance = GZIP_STREAM_DISTANCE_BASES[distance_code] + _bits(self.input, next, GZIP_STREAM_DISTANCE_EXTRAS[distance_code])
+                        if distance > self.output_total or distance > 32768: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                        if length > self.max_output - self.output_total: return self.fail(GzipStreamErrorV1.ExpandedLimit)
+                        self.bp = next + GZIP_STREAM_DISTANCE_EXTRAS[distance_code]
+                        self.remaining = length
+                        self.distance = distance
+                        self.phase = GzipStreamPhaseV1.Copy
+                case GzipStreamPhaseV1.Copy:
+                    if self.remaining == 0:
+                        self.phase = GzipStreamPhaseV1.Fixed
+                        continue
+                    val source = (self.history_at + 32768 - self.distance) % 32768
+                    val byte = self.history[source]
+                    self.remember(byte)
+                    output.push(byte)
+                    self.remaining = self.remaining - 1
+                case GzipStreamPhaseV1.Footer:
+                    if output.len() > 0: return self.deliver(output)
+                    if total - self.bp < 64: return self.need(output)
+                    val footer = gzip_footer_parse_bytes(self.input, self.bp >> 3) ?? []
+                    if footer.len() != 2: return self.fail(GzipStreamErrorV1.Truncated)
+                    if footer[0] != (crc32_finalize(self.crc) as i64): return self.fail(GzipStreamErrorV1.CrcMismatch)
+                    if footer[1] != (self.output_total & 4294967295): return self.fail(GzipStreamErrorV1.SizeMismatch)
+                    self.bp = self.bp + 64
+                    self.phase = GzipStreamPhaseV1.End
+                case GzipStreamPhaseV1.End:
+                    if self.bp != total: return self.fail(GzipStreamErrorV1.TrailingBytes)
+                    if not self.eof:
+                        self.compact()
+                        return Ok(GzipStreamStepV1.NeedInput)
+                    self.phase = GzipStreamPhaseV1.Done
+                    self.compact()
+                    return Ok(GzipStreamStepV1.Finished(GzipStreamReceiptV1(compressed_bytes: self.input_total, expanded_bytes: self.output_total)))
+                case GzipStreamPhaseV1.Done: return Err(GzipStreamErrorV1.AlreadyFinished)
+
+# Returns zero for incomplete input, -1 for an exceeded metadata budget, and
+# otherwise the exact header byte extent. Never scan payload beyond the cap.
+# The only repeated scan is bounded to 1024 bytes even under bytewise feeds.
+@allow(primitive_api) # reason: RFC1952 byte offsets and bounded metadata lengths
+fn _bounded_gzip_header_extent(input: [u8], maximum: i64) -> i64:
+    val flags = input[3] as i64
+    var offset = 10
+    if (flags & 4) != 0:
+        if offset + 2 > maximum: return -1
+        if offset + 2 > input.len(): return 0
+        val extra = (input[offset] as i64) | ((input[offset + 1] as i64) << 8)
+        offset = offset + 2 + extra
+        if offset > maximum: return -1
+        if offset > input.len(): return 0
+    for mask in [8, 16]:
+        if (flags & mask) != 0:
+            while true:
+                if offset >= maximum: return -1
+                if offset >= input.len(): return 0
+                val byte = input[offset]
+                offset = offset + 1
+                if byte == 0u8: break
+    if (flags & 2) != 0:
+        offset = offset + 2
+        if offset > maximum: return -1
+        if offset > input.len(): return 0
+    offset

@@ -122,15 +122,32 @@ fn quarantine() -> &'static Mutex<QuarantineState> {
 }
 
 /// True if `ptr` currently sits in the quarantine ring (freed, not yet
-/// really deallocated) — used to give double-free-of-a-quarantined-block the
-/// same refusal as any other double free.
+/// really deallocated).
+#[cfg(test)]
 fn quarantine_contains(ptr: usize) -> bool {
-    quarantine()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .ring
-        .iter()
-        .any(|e| e.ptr == ptr)
+    harden_double_free_diagnostic(ptr).is_some()
+}
+
+/// Exit status of a HARDEN double free. Same value as the C quarantine's
+/// `RT_MEM_HARDEN_DOUBLE_FREE_EXIT` in `src/runtime/runtime_memory.c`, and
+/// distinct from glibc's own double-free abort (SIGABRT, 134).
+#[cfg_attr(test, allow(dead_code))]
+const HARDEN_DOUBLE_FREE_EXIT: i32 = 86;
+
+/// `Some(diagnostic)` when `ptr` is a block still in the quarantine ring,
+/// i.e. freeing it again is a double free (todo 704: a silent refusal here
+/// hid real double frees under HARDEN). Alloc/free sites are not tracked.
+fn harden_double_free_diagnostic(ptr: usize) -> Option<String> {
+    let q = quarantine().lock().unwrap_or_else(|e| e.into_inner());
+    let len = q.ring.len();
+    let (idx, entry) = q.ring.iter().enumerate().rev().find(|(_, e)| e.ptr == ptr)?;
+    Some(format!(
+        "SIMPLE_MEM_HARDEN: double free of block {:#x} (size {} bytes); \
+         first freed {} free(s) ago and still quarantined (alloc/free sites not tracked)",
+        ptr,
+        entry.size,
+        len - idx
+    ))
 }
 
 /// Poison `size` bytes at `ptr` and push onto the quarantine ring, evicting
@@ -903,8 +920,19 @@ pub fn rt_free(args: &[Value]) -> Result<Value, CompileError> {
         return Ok(Value::Nil);
     }
     let Some(size) = hosted_free_take(ptr) else {
-        // Double free (including of an already-quarantined block) or a
-        // foreign pointer — refuse (do not touch the allocator).
+        // HARDEN: a second free of a still-quarantined block is a double
+        // free and must fail loudly (mirrors runtime_memory.c).
+        if let Some(diagnostic) = harden_enabled().then(|| harden_double_free_diagnostic(ptr)).flatten() {
+            #[cfg(test)]
+            return Err(CompileError::runtime(diagnostic));
+            #[cfg(not(test))]
+            {
+                eprintln!("{diagnostic}");
+                std::process::exit(HARDEN_DOUBLE_FREE_EXIT);
+            }
+        }
+        // Otherwise: an evicted double free or a foreign pointer — refuse
+        // (do not touch the allocator).
         return Ok(Value::Nil);
     };
     // HARDEN mode: poison + defer the real free through the quarantine ring
@@ -1909,7 +1937,7 @@ pub fn rt_invlpg(args: &[Value]) -> Result<Value, CompileError> {
 /// accessors. The volatile operations preserve the native lane's access
 /// semantics while the registered barriers above preserve ordering.
 ///
-/// Callable from Simple as: `rt_volatile_read_u8(addr: i64) -> i64`
+/// Callable from Simple as: `rt_volatile_read_u8(addr: i64) -> u8`
 pub fn rt_volatile_read_u8(args: &[Value]) -> Result<Value, CompileError> {
     if args.is_empty() {
         return Err(CompileError::runtime("rt_volatile_read_u8 requires 1 argument (addr)"));
@@ -1918,7 +1946,7 @@ pub fn rt_volatile_read_u8(args: &[Value]) -> Result<Value, CompileError> {
     unsafe { Ok(Value::Int((addr as *const u8).read_volatile() as i64)) }
 }
 
-/// Callable from Simple as: `rt_volatile_read_u16(addr: i64) -> i64`
+/// Callable from Simple as: `rt_volatile_read_u16(addr: i64) -> u16`
 pub fn rt_volatile_read_u16(args: &[Value]) -> Result<Value, CompileError> {
     if args.is_empty() {
         return Err(CompileError::runtime("rt_volatile_read_u16 requires 1 argument (addr)"));
@@ -1927,7 +1955,7 @@ pub fn rt_volatile_read_u16(args: &[Value]) -> Result<Value, CompileError> {
     unsafe { Ok(Value::Int((addr as *const u16).read_volatile() as i64)) }
 }
 
-/// Callable from Simple as: `rt_volatile_read_u32(addr: i64) -> i64`
+/// Callable from Simple as: `rt_volatile_read_u32(addr: i64) -> u32`
 pub fn rt_volatile_read_u32(args: &[Value]) -> Result<Value, CompileError> {
     if args.is_empty() {
         return Err(CompileError::runtime("rt_volatile_read_u32 requires 1 argument (addr)"));
@@ -1936,7 +1964,7 @@ pub fn rt_volatile_read_u32(args: &[Value]) -> Result<Value, CompileError> {
     unsafe { Ok(Value::Int((addr as *const u32).read_volatile() as i64)) }
 }
 
-/// Callable from Simple as: `rt_volatile_read_u64(addr: i64) -> i64`
+/// Callable from Simple as: `rt_volatile_read_u64(addr: i64) -> u64`
 pub fn rt_volatile_read_u64(args: &[Value]) -> Result<Value, CompileError> {
     if args.is_empty() {
         return Err(CompileError::runtime("rt_volatile_read_u64 requires 1 argument (addr)"));
@@ -2635,9 +2663,12 @@ mod tests {
         // pre-free snapshot (other tests only add, never remove, our entry).
         assert!(hosted_live_alloc_bytes() <= live_before_free - 128);
 
-        // Double free: pointer no longer in the map -> must be refused, not crash.
+        // Double free: pointer no longer in the map -> must be refused, not
+        // crash. HARDEN is process-global (another test enables it); a block
+        // that landed in its quarantine must instead be reported (todo 704).
+        let quarantined = quarantine_contains(ptr as usize);
         let result = rt_free(&[Value::Int(ptr)]);
-        assert!(result.is_ok(), "double free must be refused gracefully");
+        assert_eq!(result.is_ok(), !quarantined, "double free outcome");
         assert!(!map_contains(ptr));
     }
 
@@ -2808,9 +2839,14 @@ mod tests {
             "rt_mem_harden_check must report >=1 tampered block, got {tampered}"
         );
 
-        // Double free of a quarantined (not really-freed) block must still
-        // be refused, not touch the allocator.
-        assert!(rt_free(&[Value::Int(ptr)]).is_ok());
+        // Double free of a quarantined (not really-freed) block must fail
+        // loudly (todo 704) -- the production build prints this diagnostic
+        // and exits HARDEN_DOUBLE_FREE_EXIT; the test build returns it.
+        let err = rt_free(&[Value::Int(ptr)]).expect_err("double free must be reported");
+        assert!(
+            format!("{err:?}").contains("SIMPLE_MEM_HARDEN: double free"),
+            "diagnostic must name the double free: {err:?}"
+        );
     }
 
     #[test]

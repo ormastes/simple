@@ -1,3 +1,4 @@
+use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1}
 use compiler.hir.hir_types.{SymbolKind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
@@ -11,9 +12,25 @@ use compiler.common.attributes.{FunctionAttr}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitMethodSlot, NativeTraitImplementation}
 use compiler.types.type_layout.{layoutattr_default_}
 use std.io_runtime.{env_get_opt}
+
+pub fn mir_provider_sorted_unique_indices_v1(candidates: [i64]) -> [i64]:
+    if candidates.len() < 2:
+        return candidates
+    # Provider indices stay in closure order for owner discovery and the
+    # ambiguity checks that report the first matching provider.
+    val ordered = candidates.sorted()
+    var out: [i64] = [ordered[0]]
+    var i = 1
+    while i < ordered.len():
+        val candidate: i64 = ordered[i]
+        if candidate != ordered[i - 1]:
+            out.push(candidate)
+        i = i + 1
+    out
 
 fn mir_class_identity_raw(symbols: SymbolTable, raw: i64) -> text:
     """mir_class_identity read through the scalar accessors: no HirSymbol
@@ -203,7 +220,7 @@ fn mir_provider_extension_owner_key(module_name: text, source_name: text) -> tex
 
 fn mir_provider_function_name(owner: text, symbols: SymbolTable, func: HirFunction, is_entry_module: bool = false) -> text:
     mir_provider_function_name_fields_v1(owner, symbols, func.symbol, func.name,
-        func.is_extern, func.has_export_attr, func.func_attr, is_entry_module)
+        func.is_extern, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module)
 
 fn mir_provider_function_name_fields_v1(owner: text, symbols: SymbolTable, symbol: SymbolId,
         name: text, is_extern: bool, has_export_attr: bool, attr: FunctionAttr,
@@ -237,9 +254,28 @@ fn mir_provider_callable_identity_for_mode(owner: text, source_name: text, no_ma
 # modules defining one leaf would silently produce duplicate (or, in an
 # archive, first-wins) C symbols, so the second definition fails closed.
 var _mir_no_mangle_leaf_owners: Dict<text, text> = {}
+var _mir_no_mangle_leaf_owners_dirty: bool = false
 
 pub fn mir_no_mangle_leaf_claims_reset():
     _mir_no_mangle_leaf_owners = {}
+    # Mark dirty so a reset inside an active transient scope still promotes
+    # the freshly allocated Dict handle before scope end.
+    _mir_no_mangle_leaf_owners_dirty = true
+
+pub fn mir_no_mangle_leaf_owners_discard_if_dirty_v1():
+    # Called only after a doomed transient scope has ended so the replacement
+    # Dict is allocated outside the ended scope and no freed entries remain.
+    if _mir_no_mangle_leaf_owners_dirty:
+        _mir_no_mangle_leaf_owners = {}
+        _mir_no_mangle_leaf_owners_dirty = false
+
+pub fn mir_no_mangle_leaf_owners_promote_v1() -> bool:
+    if not _mir_no_mangle_leaf_owners_dirty:
+        return true
+    val ok = promote_and_release_transient_owner_roots([_mir_no_mangle_leaf_owners])
+    if ok:
+        _mir_no_mangle_leaf_owners_dirty = false
+    ok
 
 fn mir_no_mangle_claim_leaf(leaf: text, owner: text) -> text:
     val module_name = _hir_symbol_owner_module(owner)
@@ -249,6 +285,7 @@ fn mir_no_mangle_claim_leaf(leaf: text, owner: text) -> text:
             return "--no-mangle symbol collision: '{leaf}' is defined by both {prior} and {module_name}; rename one definition or build without --no-mangle"
         return ""
     _mir_no_mangle_leaf_owners[leaf] = module_name
+    _mir_no_mangle_leaf_owners_dirty = true
     ""
 
 fn mir_provider_default_is_error(expr: HirExpr) -> bool:
@@ -305,7 +342,7 @@ fn mir_provider_default_children_valid(expr: HirExpr) -> bool:
 impl MirLowering:
     me register_provider_callable_link(owner: text, symbols: SymbolTable, func: HirFunction, is_entry_module: bool = false):
         self.register_provider_callable_link_fields_v1(owner, symbols, func.symbol, func.name,
-            func.is_extern, func.is_method, func.is_static, func.has_export_attr,
+            func.is_extern, func.is_method, func.is_static, cold_has_export_attr_v1(func.cold),
             func.func_attr, is_entry_module)
 
     me register_provider_callable_link_fields_v1(owner: text, symbols: SymbolTable,
@@ -1484,10 +1521,7 @@ impl MirLowering:
                                 val type_symbol: HirSymbol = present_type_symbol
                                 owner_key = mir_trait_dispatch_identity(type_symbol, module_name)
                     case _: ()
-                var owners = self.trait_impl_owners.get(trait_key) ?? []
-                if not owners.contains(owner_key):
-                    owners = owners.push(owner_key)
-                    self.trait_impl_owners[trait_key] = owners
+                self.record_trait_impl_owner_v1(trait_key, owner_key)
                 for method_name in impl_def.methods.keys():
                     val method_id: SymbolId = impl_def.methods[method_name]
                     if not is_local:
@@ -1712,6 +1746,15 @@ impl MirLowering:
                 self.record_trait_impl_scalar_target_v1(scoped_scalar_key, candidate)
                 self.record_trait_impl_scalar_target_v1(scalar_key, candidate)
 
+    me record_trait_impl_owner_v1(trait_key: text, owner_key: text):
+        val seen_key = "{trait_key}::{owner_key}"
+        if self.trait_impl_owner_seen.contains(seen_key):
+            return
+        self.trait_impl_owner_seen[seen_key] = true
+        var owners = self.trait_impl_owners.get(trait_key) ?? []
+        owners = owners.push(owner_key)
+        self.trait_impl_owners[trait_key] = owners
+
     me trait_impl_owners_materialize_v1(trait_key: text):
         """Merge the provider owners of `trait_key` into trait_impl_owners
         on first lookup (local owners were registered first)."""
@@ -1725,14 +1768,19 @@ impl MirLowering:
         if rows.len() == 0:
             return
         var owners = self.trait_impl_owners.get(trait_key) ?? []
+        var changed = false
         for raw_row in rows:
             val row: i64 = raw_row
             if self.provider_trait_row_is_consumer_v1(self.provider_trait_owner_row_provider[row]):
                 continue
             val owner_key = self.provider_trait_owner_row_owner[row]
-            if not owners.contains(owner_key):
+            val seen_key = "{trait_key}::{owner_key}"
+            if not self.trait_impl_owner_seen.contains(seen_key):
+                self.trait_impl_owner_seen[seen_key] = true
                 owners = owners.push(owner_key)
-        self.trait_impl_owners[trait_key] = owners
+                changed = true
+        if changed or not self.trait_impl_owners.contains(trait_key):
+            self.trait_impl_owners[trait_key] = owners
 
     me trait_impl_method_materialize_v1(impl_key: text):
         """Relocate the provider impl method(s) filed under `impl_key` into
@@ -1860,7 +1908,23 @@ impl MirLowering:
                 if val present_owner_symbol = optional_owner_symbol:
                     val owner_symbol: HirSymbol = present_owner_symbol
                     self.provider_layout_demand_v1(owner_symbol.name)
-                    for owner_key in [mir_class_identity_raw(self.symbols, owner_sym.id), owner_symbol.name]:
+                    # The owner's own declaration row decides. A struct's row
+                    # is its declaration layout key, never the dotted class
+                    # identity (which no struct registers). The bare leaf row
+                    # is last-writer-wins across every module one lowering
+                    # serves, so it is consulted only when the owner has no
+                    # declaration row and the leaf never held a different
+                    # layout. Reading it first let a same-named tier twin
+                    # (99.loader/jit_instantiator.spl's class JitInstantiator)
+                    # type `jit.exec_mapper` for the inner struct twin
+                    # (doc/08_tracking/bug/loader_relative_import_binds_toplevel_jit_instantiator_2026-12-05.md).
+                    val exact_owner_key = if owner_symbol.kind == SymbolKind.Struct: self.declared_struct_layout_key(self.composite_layout_key(owner_symbol)) else: mir_class_identity_raw(self.symbols, owner_sym.id)
+                    var owner_keys: [text] = []
+                    if self.struct_field_order.has(exact_owner_key):
+                        owner_keys.push(exact_owner_key)
+                    elif not self.struct_field_order_conflict_warned.contains(owner_symbol.name):
+                        owner_keys.push(owner_symbol.name)
+                    for owner_key in owner_keys:
                         if self.struct_field_order.has(owner_key) and self.struct_field_hir_type.has(owner_key):
                             val names = self.struct_field_order[owner_key]
                             val types = self.struct_field_hir_type[owner_key]
@@ -1967,6 +2031,7 @@ impl MirLowering:
                 check_i = check_i + 1
             if same:
                 return
+        self.provider_session_needs_promotion = true
         self.provider_default_literal_owners_v1 = {}
         self.provider_default_literal_consts_v1 = {}
         self.clear_previous_session_class_types_v1()
@@ -2240,7 +2305,7 @@ impl MirLowering:
 
     fn session_owner_provider_indices_v1(prefix: text, keys: [text]) -> [i64]:
         """Ordered, deduplicated provider indices filed under `prefix + key`."""
-        var out: [i64] = []
+        var candidates: [i64] = []
         var ki = 0
         while ki < keys.len():
             val lookup_key = prefix + keys[ki]
@@ -2250,24 +2315,9 @@ impl MirLowering:
             val bucket: [i64] = self.provider_layout_rows_by_name[lookup_key]
             var bi = 0
             while bi < bucket.len():
-                val candidate: i64 = bucket[bi]
+                candidates.push(bucket[bi])
                 bi = bi + 1
-                var exists = false
-                var oi = 0
-                while oi < out.len():
-                    if out[oi] == candidate:
-                        exists = true
-                        break
-                    oi = oi + 1
-                if not exists:
-                    out.push(candidate)
-                    var pos = out.len() - 1
-                    while pos > 0 and out[pos - 1] > out[pos]:
-                        val tmp = out[pos - 1]
-                        out[pos - 1] = out[pos]
-                        out[pos] = tmp
-                        pos = pos - 1
-        out
+        mir_provider_sorted_unique_indices_v1(candidates)
 
     me register_all_provider_enums_session_v1(consumer_name: text, providers: [HirModule]):
         """Session-indexed enum replay across only enum-bearing providers,

@@ -38,6 +38,8 @@ use lib.common.compress.typed.zstd_typed.{
     ZSTD_BLOCK_RLE,
     ZSTD_BLOCK_COMP
 }
+use std.common.compress.zstd_fse.{zstd_fse_build_decode_table}
+use std.common.compress.zstd_types.{ZSTD_LL_DEFAULT_DISTRIBUTION}
 
 # ---------------------------------------------------------------------------
 # 1. FseTable scaffold — MUST be first to avoid [i64] cross-test pollution
@@ -100,6 +102,26 @@ describe "FseTable scaffold":
         # sym must be in 0..3 (a valid symbol index)
         val ok = (sym_at_0 >= 0 and sym_at_0 <= 3)
         assert_true(ok)
+
+    it "matches the real decoder table state-for-state on the predefined LL distribution":
+        # @req REQ-SSPEC-UNIT
+        step("FseTable vs zstd_fse_build_decode_table: symbol, nb_bits, baseline for all 64 states")
+        # Oracle: the predefined Literals_Length distribution (RFC 8878
+        # §3.1.1.3.2.2, table_log 6, includes four -1 counts) decoded through
+        # the real sequence decoder table that libzstd frames verify against.
+        val tbl = FseTable.from_normalized_counts(ZSTD_LL_DEFAULT_DISTRIBUTION, 6)
+        val real = zstd_fse_build_decode_table(6, ZSTD_LL_DEFAULT_DISTRIBUTION).unwrap()
+        assert_equal(tbl.entries.len(), 64)
+        assert_equal(real.entries.len(), 64)
+        var mismatches = 0
+        var st = 0
+        while st < 64:
+            val a = tbl.entries[st]
+            val b = real.entries[st]
+            if a.symbol != b.symbol or a.nb_bits != b.bits or a.baseline != b.baseline:
+                mismatches = mismatches + 1
+            st = st + 1
+        assert_equal(mismatches, 0)
 
 # ---------------------------------------------------------------------------
 # 2. Frame header interop KATs
@@ -399,9 +421,11 @@ describe "RLE block decode KAT":
         assert_equal(res.data[0].to_i64(), 0)
         assert_equal(res.data[4].to_i64(), 0)
 
-    it "compressed block type returns ok=false with deferral message":
+    it "corrupt compressed block returns ok=false":
         # @req REQ-SSPEC-UNIT
-        step("compressed block type returns ok=false with deferral message")
+        step("corrupt compressed block returns ok=false")
+        # RLE literals header 0x41 (8 x 0x42) then Number_of_Sequences 0x43
+        # with no Symbol_Compression_Modes byte: truncated sequences section.
         var frame: [u8] = []
         frame.push(0x28u8)
         frame.push(0xB5u8)
@@ -420,3 +444,23 @@ describe "RLE block decode KAT":
 
         val res = zstd_decompress(frame)
         assert_true(not res.ok)
+        assert_true(res.error.len() > 0)
+
+    it "libzstd compressed-block frame decodes byte-exact":
+        # @req REQ-SSPEC-UNIT
+        step("libzstd compressed-block frame decodes byte-exact")
+        # Oracle: libzstd 1.5.x via python-zstandard 0.25.0,
+        # ZstdCompressor(level=3, write_checksum=True).compress(b"simple zstd simple zstd simple zstd simple zstd!")
+        # -> 32-byte frame: one Compressed_Block (raw literals "simple zstd !",
+        # 1 predefined-FSE sequence) + XXH64 content checksum.
+        val frame: [u8] = [
+            0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x24u8, 0x30u8, 0x9Du8, 0x00u8,
+            0x00u8, 0x68u8, 0x73u8, 0x69u8, 0x6Du8, 0x70u8, 0x6Cu8, 0x65u8,
+            0x20u8, 0x7Au8, 0x73u8, 0x74u8, 0x64u8, 0x20u8, 0x21u8, 0x01u8,
+            0x00u8, 0x4Eu8, 0x96u8, 0x24u8, 0xB8u8, 0x26u8, 0x9Bu8, 0x92u8
+        ]
+        val expected = "simple zstd simple zstd simple zstd simple zstd!".bytes()
+        val res = zstd_decompress(frame)
+        assert_true(res.ok)
+        assert_true(zstd_bytes_equal(res.data, expected))
+        assert_equal(res.data.len(), 48)

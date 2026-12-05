@@ -2,12 +2,19 @@
 # Typed lifecycle inspection, local record production, and observe-only planning.
 
 use app.io.mod.{file_exists, file_read}
+use app.io.env_ops.{env_get, host_os, host_arch}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_str_array, json_value_serialize}
 use app.sj.lifecycle_policy.{parse_canonical_lifecycle_vcs_policy}
-use app.devhub.version_manifest.{parse_version_manifest, version_undeclared_consumers, version_render_plan, version_explain}
+use app.devhub.version_manifest.{parse_version_manifest, version_undeclared_consumers, version_render_plan, version_explain, version_identity_json}
+use app.devhub.provider.lifecycle_local.{local_scv_provider}
+use app.devhub.provider.lifecycle_github.{github_lifecycle_provider, github_provider_probe}
+use std.scv.lifecycle.model.{RemoteBinding}
 use std.scv.lifecycle.store.{lifecycle_store_probe, lifecycle_store_path, lifecycle_store_write}
 use std.scv.lifecycle.codec.{lifecycle_field_valid}
 use std.scv.lifecycle.identity.{lifecycle_change_identity}
-use std.scv.lifecycle.entity_codec.{change_record}
+use std.scv.lifecycle.entity_codec.{change_record, review_session_from_record}
+use std.scv.lifecycle.sync.{lifecycle_sync_field, lifecycle_outbox_id, lifecycle_outbox_event_at, lifecycle_persist_sync_conflict, lifecycle_outbox_enqueue}
 use std.io.dir_ops.{dir_walk}
 
 fn _lifecycle_json(value: text) -> text:
@@ -60,7 +67,7 @@ fn lifecycle_projection_version(path: text) -> text:
     _projection_version(path)
 
 fn lifecycle_capabilities_json() -> text:
-    '{"output_version":"devhub/v1","status":"ok","mutation":"local-only","remote_mutation":"disabled","domains":["change","review","feature","task","release","sync"],"operations":["inspect","policy-check","dry-run","record-change"],"provider_semantics":"capability-explicit"}'
+    '{"output_version":"devhub/v1","status":"ok","mutation":"local-only","remote_mutation":"disabled","domains":["change","review","feature","task","release","sync"],"operations":["inspect","policy-check","dry-run","record-change","sync","provider-status","review"],"provider_semantics":"capability-explicit"}'
 
 fn lifecycle_policy_json(path: text) -> (text, i64):
     if not file_exists(path):
@@ -126,23 +133,174 @@ fn lifecycle_dry_run_json(root: text, domain: text, entity_id: text) -> (text, i
     ('{"output_version":"devhub/v1","status":"planned","domain":"' + _lifecycle_json(domain) + '","entity_id":"' + _lifecycle_json(entity_id) + '","record_digest":"' + record.digest + '","field_count":' + record.fields.len().to_text() + ',"mutation":"none","plan":"observe-only projection of the local envelope; no remote binding is applied"}', 0)
 
 fn _lifecycle_flag(args: [text], name: text, fallback: text) -> text:
+    val prefix = name + "="
     var i = 0
-    while i + 1 < args.len():
-        if args[i] == name:
+    while i < args.len():
+        if args[i] == name and i + 1 < args.len():
             return args[i + 1]
+        if args[i].starts_with(prefix):
+            return args[i][prefix.len():]
         i = i + 1
     fallback
+
+fn _lifecycle_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name:
+            return true
+    false
 
 fn _lifecycle_positionals(args: [text]) -> [text]:
     var out: [text] = []
     var i = 0
     while i < args.len():
-        if args[i] == "--root":
+        val arg = args[i]
+        if arg == "--experimental" or arg == "--enqueue":
+            i = i + 1
+            continue
+        if arg == "--root" or arg == "--binding" or arg == "--field" or arg == "--base" or arg == "--local" or arg == "--remote" or arg == "--authority" or arg == "--provider" or arg == "--repo" or arg == "--review" or arg == "--pr" or arg == "--rev" or arg == "--verdict" or arg == "--idempotency" or arg == "--entity-id" or arg == "--entity-type" or arg == "--time":
             i = i + 2
             continue
-        out.push(args[i])
+        if arg.starts_with("--"):
+            i = i + 1
+            continue
+        out.push(arg)
         i = i + 1
     out
+
+fn lifecycle_sync_json(root: text, binding_id: text, entity_type: text, entity_id: text, field: text, base_val: text, local_val: text, remote_val: text, authority: text, idempotency_key: text, occurred_at: text, enqueue: bool) -> (text, i64):
+    if binding_id == "" or field == "":
+        return ('{"output_version":"devhub/v1","status":"rejected","code":"SYNC_INPUT_REQUIRED","message":"--binding and --field are required"}', 2)
+    val resolved_entity = if entity_id != "": entity_id else: binding_id
+    val resolved_type = if entity_type != "": entity_type else: "review"
+    val resolved_auth = if authority != "": authority else: "field_split"
+    val binding = RemoteBinding(
+        binding_id: binding_id,
+        entity_type: resolved_type,
+        entity_id: resolved_entity,
+        provider_instance: "github",
+        remote_kind: "pull_request",
+        remote_id: binding_id,
+        remote_revision: remote_val,
+        authority_policy_id: resolved_auth,
+        sync_base_digest: sha256_text(base_val),
+        state: "bound"
+    )
+    val plan = lifecycle_sync_field(binding, field, base_val, local_val, remote_val, resolved_auth)
+    val payload_digest = sha256_text(binding_id + "|" + field + "|" + plan.action + "|" + plan.value)
+    val idem = if idempotency_key != "": idempotency_key else: lifecycle_outbox_id("devhub", "sync." + plan.action, resolved_entity, binding_id + ":" + field, payload_digest)
+    val ts = if occurred_at != "": occurred_at else: "1970-01-01T00:00:00Z"
+    val event = lifecycle_outbox_event_at("devhub", "sync." + plan.action, resolved_entity, ts, "scv-lifecycle/1", binding_id, "", idem, payload_digest)
+    var conflict_persisted = false
+    var conflict_id = ""
+    if plan.action == "conflict":
+        if val c = plan.conflict:
+            conflict_id = c.conflict_id
+            conflict_persisted = lifecycle_persist_sync_conflict(root, plan)
+    var outbox_enqueued = false
+    if enqueue:
+        outbox_enqueued = lifecycle_outbox_enqueue(root, event)
+    val status = if plan.action == "conflict": "conflict" else: "ok"
+    val out = json_value_serialize(json_value_object_from([
+        ("output_version", JsonValue.Str("devhub/v1")),
+        ("status", JsonValue.Str(status)),
+        ("binding_id", JsonValue.Str(binding_id)),
+        ("field", JsonValue.Str(field)),
+        ("action", JsonValue.Str(plan.action)),
+        ("value", JsonValue.Str(plan.value)),
+        ("event_id", JsonValue.Str(event.event_id)),
+        ("conflict_id", JsonValue.Str(conflict_id)),
+        ("conflict_persisted", JsonValue.Bool(conflict_persisted)),
+        ("outbox_enqueued", JsonValue.Bool(outbox_enqueued))
+    ]))
+    (out, 0)
+
+fn lifecycle_provider_status_json(root: text, provider_filter: text, repo: text, experimental: bool) -> (text, i64):
+    val local_p = local_scv_provider()
+    val local_caps = local_p.discover_capabilities()
+    val gh_p = github_lifecycle_provider(repo, root, experimental)
+    val gh_caps = gh_p.discover_capabilities()
+    val gh_probe = github_provider_probe(gh_p)
+    var providers: [JsonValue] = []
+    if provider_filter == "" or provider_filter == "all" or provider_filter == local_p.provider_id():
+        providers.push(json_value_object_from([
+            ("provider_id", JsonValue.Str(local_p.provider_id())),
+            ("api_version", JsonValue.Str(local_caps.api_version)),
+            ("available", JsonValue.Bool(true)),
+            ("status", JsonValue.Str("available")),
+            ("code", JsonValue.Str("")),
+            ("inline_threads", JsonValue.Bool(local_caps.review.?.inline_threads)),
+            ("merge_queue", JsonValue.Bool(local_caps.review.?.merge_queue))
+        ]))
+    if provider_filter == "" or provider_filter == "all" or provider_filter == gh_p.provider_id():
+        providers.push(json_value_object_from([
+            ("provider_id", JsonValue.Str(gh_p.provider_id())),
+            ("api_version", JsonValue.Str(gh_caps.api_version)),
+            ("available", JsonValue.Bool(gh_probe.ok)),
+            ("status", JsonValue.Str(if gh_probe.ok: "available" else: "unavailable")),
+            ("code", JsonValue.Str(gh_probe.code)),
+            ("pre_commit_review", JsonValue.Bool(gh_caps.review.?.pre_commit_review)),
+            ("patchsets", JsonValue.Bool(gh_caps.review.?.patchsets)),
+            ("inline_threads", JsonValue.Bool(gh_caps.review.?.inline_threads)),
+            ("merge_queue", JsonValue.Bool(gh_caps.review.?.merge_queue))
+        ]))
+    if providers.len() == 0:
+        return ('{"output_version":"devhub/v1","status":"rejected","code":"PROVIDER_UNKNOWN","provider":"' + _lifecycle_json(provider_filter) + '"}', 2)
+    val payload = json_value_serialize(json_value_object_from([
+        ("output_version", JsonValue.Str("devhub/v1")),
+        ("status", JsonValue.Str("ok")),
+        ("providers", JsonValue.Array(providers))
+    ]))
+    (payload, 0)
+
+fn lifecycle_review_projection_json(root: text, action: text, review_id: text, repo: text, remote_id: text, rev_id: text, verdict: text, idempotency_key: text, experimental: bool) -> (text, i64):
+    if action == "" or action == "inspect":
+        if review_id == "":
+            return ('{"output_version":"devhub/v1","status":"rejected","code":"REVIEW_ID_REQUIRED","message":"--review is required"}', 2)
+        val probe = lifecycle_store_probe(root, "review", review_id)
+        if probe.status == "corrupt" or probe.status == "rejected":
+            return ('{"output_version":"devhub/v1","status":"rejected","code":"LIFECYCLE_STORE_INTEGRITY","message":"' + _lifecycle_json(probe.error) + '"}', 1)
+        if probe.status != "found":
+            return ('{"output_version":"devhub/v1","status":"rejected","code":"REVIEW_RECORD_ABSENT","review_id":"' + _lifecycle_json(review_id) + '"}', 1)
+        val session_opt = review_session_from_record(probe.record.?)
+        if session_opt.is_none():
+            return ('{"output_version":"devhub/v1","status":"rejected","code":"REVIEW_RECORD_INVALID"}', 1)
+        val s = session_opt.unwrap()
+        val out = json_value_serialize(json_value_object_from([
+            ("output_version", JsonValue.Str("devhub/v1")),
+            ("status", JsonValue.Str("found")),
+            ("review_id", JsonValue.Str(s.review_id)),
+            ("change_id", JsonValue.Str(s.change_id)),
+            ("base_revision_id", JsonValue.Str(s.base_revision_id)),
+            ("head_revision_id", JsonValue.Str(s.head_revision_id)),
+            ("target_ref", JsonValue.Str(s.target_ref)),
+            ("profile", JsonValue.Str(s.profile)),
+            ("state", JsonValue.Str(s.state))
+        ]))
+        return (out, 0)
+    if action == "project":
+        val gh = github_lifecycle_provider(repo, root, experimental)
+        val target_remote = if remote_id != "": remote_id else: review_id
+        val res = if verdict != "":
+            gh.submit_verdict(target_remote, rev_id, verdict, idempotency_key)
+        elif rev_id != "" and idempotency_key != "":
+            gh.publish_revision(target_remote, rev_id, idempotency_key)
+        else:
+            gh.fetch_review(target_remote, rev_id)
+        if not res.ok:
+            val err_payload = json_value_serialize(json_value_object_from([
+                ("output_version", JsonValue.Str("devhub/v1")),
+                ("status", JsonValue.Str("rejected")),
+                ("code", JsonValue.Str(res.code)),
+                ("message", JsonValue.Str(res.message))
+            ]))
+            return (err_payload, 1)
+        val ok_payload = json_value_serialize(json_value_object_from([
+            ("output_version", JsonValue.Str("devhub/v1")),
+            ("status", JsonValue.Str(res.status)),
+            ("entity_id", JsonValue.Str(res.entity_id))
+        ]))
+        return (ok_payload, 0)
+    ('{"output_version":"devhub/v1","status":"rejected","code":"UNKNOWN_REVIEW_ACTION"}', 2)
 
 fn lifecycle_source_files(root: text) -> [text]:
     # The native walk enumerates real non-directory entries and canonicalizes
@@ -191,7 +349,8 @@ fn handle_lifecycle(args: [text]) -> i64:
             print '{"output_version":"devhub/v1","status":"rejected","code":"VERSION_MANIFEST_NOT_FOUND"}'
             return 1
         val manifest = parse_version_manifest(file_read(path))
-        print '{"output_version":"devhub/v1","status":"' + (if manifest.valid: "ok" else: "rejected") + '","explain":"' + _lifecycle_json(version_explain(manifest)) + '","render_count":' + version_render_plan(manifest).len().to_text() + '}'
+        val id_json = version_identity_json(manifest, env_get("SIMPLE_BUILD_COMMIT"), host_os() + "-" + host_arch(), "cli")
+        print '{"output_version":"devhub/v1","status":"' + (if manifest.valid: "ok" else: "rejected") + '","explain":"' + _lifecycle_json(version_explain(manifest)) + '","render_count":' + version_render_plan(manifest).len().to_text() + ',"identity":' + id_json + '}'
         return if manifest.valid: 0 else: 1
     if args[0] == "inspect":
         val root = _lifecycle_flag(args, "--root", ".")
@@ -220,8 +379,49 @@ fn handle_lifecycle(args: [text]) -> i64:
         val (payload, code) = lifecycle_dry_run_json(root, domain, entity_id)
         print payload
         return code
+    if args[0] == "sync":
+        val root = _lifecycle_flag(args, "--root", ".")
+        val rest = _lifecycle_positionals(args)
+        val binding_id = _lifecycle_flag(args, "--binding", if rest.len() > 1: rest[1] else: "")
+        val field = _lifecycle_flag(args, "--field", if rest.len() > 2: rest[2] else: "")
+        val entity_type = _lifecycle_flag(args, "--entity-type", "review")
+        val entity_id = _lifecycle_flag(args, "--entity-id", binding_id)
+        val base_val = _lifecycle_flag(args, "--base", "")
+        val local_val = _lifecycle_flag(args, "--local", "")
+        val remote_val = _lifecycle_flag(args, "--remote", "")
+        val authority = _lifecycle_flag(args, "--authority", "field_split")
+        val idempotency_key = _lifecycle_flag(args, "--idempotency", "")
+        val occurred_at = _lifecycle_flag(args, "--time", "")
+        val enqueue = _lifecycle_has_flag(args, "--enqueue")
+        val (payload, code) = lifecycle_sync_json(root, binding_id, entity_type, entity_id, field, base_val, local_val, remote_val, authority, idempotency_key, occurred_at, enqueue)
+        print payload
+        return code
+    if args[0] == "provider-status":
+        val root = _lifecycle_flag(args, "--root", ".")
+        val rest = _lifecycle_positionals(args)
+        val provider_filter = _lifecycle_flag(args, "--provider", if rest.len() > 1: rest[1] else: "")
+        val repo = _lifecycle_flag(args, "--repo", env_get("DEVHUB_GITHUB_REPO"))
+        val experimental = _lifecycle_has_flag(args, "--experimental") or env_get("DEVHUB_GITHUB_LIFECYCLE") == "1"
+        val (payload, code) = lifecycle_provider_status_json(root, provider_filter, repo, experimental)
+        print payload
+        return code
+    if args[0] == "review":
+        val root = _lifecycle_flag(args, "--root", ".")
+        val rest = _lifecycle_positionals(args)
+        val action = if rest.len() > 1: rest[1] else: "inspect"
+        val review_id = _lifecycle_flag(args, "--review", if rest.len() > 2: rest[2] else: "")
+        val repo = _lifecycle_flag(args, "--repo", env_get("DEVHUB_GITHUB_REPO"))
+        val remote_id = _lifecycle_flag(args, "--pr", "")
+        val rev_id = _lifecycle_flag(args, "--rev", "")
+        val verdict = _lifecycle_flag(args, "--verdict", "")
+        val idempotency_key = _lifecycle_flag(args, "--idempotency", "")
+        val experimental = _lifecycle_has_flag(args, "--experimental") or env_get("DEVHUB_GITHUB_LIFECYCLE") == "1"
+        val (payload, code) = lifecycle_review_projection_json(root, action, review_id, repo, remote_id, rev_id, verdict, idempotency_key, experimental)
+        print payload
+        return code
     print '{"output_version":"devhub/v1","status":"rejected","code":"UNKNOWN_LIFECYCLE_COMMAND"}'
     1
 
 export lifecycle_capabilities_json, lifecycle_policy_json, lifecycle_domain_known, lifecycle_inspect_json, lifecycle_projection_version, handle_lifecycle
 export lifecycle_inspect_root_json, lifecycle_record_change_json, lifecycle_dry_run_json
+export lifecycle_sync_json, lifecycle_provider_status_json, lifecycle_review_projection_json

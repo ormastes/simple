@@ -383,7 +383,7 @@ already; plus existing `arch/arm/pl011_common.spl`.)
 | Sub-system | Current per-arch LoC (avg) | Shared target file | Estimated shared LoC | Per-arch reduction |
 |---|---:|---|---:|---:|
 | Console framing (`writeln`, `write`, hex/dec format) | ~50 each | `arch/common/console_framing.spl` | ~80 | 6 × ~30 = 180 |
-| Paging tree-walk skeleton (level descent loop, flag mask) | ~120 each | `arch/common/paging_walker.spl` | ~150 | 6 × ~80 = 480 |
+| Paging tree-walk skeleton (level descent loop, flag mask) | ~120 each | not extracted (see 8.2: the never-wired first attempt was deleted) | ~150 | 6 × ~80 = 480 |
 | Interrupt vector dispatch shell (mask/unmask/eoi switch) | ~60 each | `arch/common/interrupt_dispatch.spl` | ~100 | 6 × ~40 = 240 |
 | Timer deadline math (ns ↔ ticks, jitter clamp) | ~60 each | `std.common.contracts.sosix.time_v1` (shared with hosted SOSIX) | ~80 | 6 × ~40 = 240 |
 | Context-switch fixed-frame format (offsets, magic) | ~40 each | `arch/common/context_layout.spl` | ~60 | 6 × ~25 = 150 |
@@ -409,7 +409,7 @@ from per-arch** = **~21% per-arch baseline shrink**. To reach 40%, the
 **paging.spl files (3,105 LoC across 6 archs, the heavyweight)** must absorb
 the biggest cuts: extract the page-table-walking algorithmic core (level
 descent, PTE flag encode/decode, CoW fault walker) into
-`arch/common/paging_walker.spl` and reduce per-arch paging files from
+a shared `arch/common/` walker (not extracted yet, see 8.2) and reduce per-arch paging files from
 ~500 LoC each to ~250 LoC each (just MMU-register access + flag layout).
 That alone yields another 1,500 LoC reduction.
 
@@ -425,7 +425,7 @@ scope.
 ```
 src/os/kernel/arch/common/
 ├── console_framing.spl          # writeln, hex, dec, byte-string framing
-├── paging_walker.spl            # generic level-descent + PTE encode helper
+(paging walker: not extracted; the never-wired first attempt was deleted 2026-11-30)
 ├── interrupt_dispatch.spl       # mask/unmask/eoi switch table
 (timer unit conversion: std.common.contracts.sosix.time_v1 sosix_time_scale_u64)
 ├── context_layout.spl           # ArchContext common-frame magic + offsets
@@ -580,7 +580,7 @@ which are runtime-only, not on-disk.
 | File | Action |
 |---|---|
 | `src/os/kernel/arch/common/console_framing.spl` | CREATE |
-| `src/os/kernel/arch/common/paging_walker.spl` | CREATE |
+| `src/os/kernel/arch/common/paging_walker.spl` | SUPERSEDED 2026-11-30: never wired (zero consumers); deleted. Re-extract from a live per-arch paging.spl when the dedupe is actually done |
 | `src/os/kernel/arch/common/interrupt_dispatch.spl` | CREATE |
 | `src/os/kernel/arch/common/timer_math.spl` | SUPERSEDED 2026-10-04: never wired; deleted for `std.common.contracts.sosix.time_v1` |
 | `src/os/kernel/arch/common/context_layout.spl` | CREATE |
@@ -601,7 +601,7 @@ For each `<arch>` ∈ {x86_64, x86_32, arm64, arm32, riscv64, riscv32}:
 | `src/os/kernel/arch/<arch>/canary.spl` | CREATE — HalCanary impl |
 | `src/os/kernel/arch/<arch>/barrier.spl` | CREATE — HalBarrier impl |
 | `src/os/kernel/arch/<arch>/cache.spl` | CREATE — HalCache impl |
-| `src/os/kernel/arch/<arch>/paging.spl` | MODIFY — refactor to use `arch/common/paging_walker.spl`, target ≤270 LoC each |
+| `src/os/kernel/arch/<arch>/paging.spl` | MODIFY — refactor onto a shared `arch/common/` walker once one is re-extracted (row above), target ≤270 LoC each |
 | `src/os/kernel/arch/<arch>/console.spl` | MODIFY — use `arch/common/console_framing.spl` |
 | `src/os/kernel/arch/<arch>/interrupt.spl` | MODIFY — use `arch/common/interrupt_dispatch.spl` |
 | `src/os/kernel/arch/<arch>/timer.spl` | MODIFY — use `std.common.contracts.sosix.time_v1.sosix_time_scale_u64` |
@@ -747,7 +747,7 @@ src/os/kernel/arch/
 │   └── pl011_common.spl          (extend Wave 2)
 ├── common/                       (NEW — Wave 2 creates)
 │   ├── console_framing.spl
-│   ├── paging_walker.spl
+│   (paging walker: not extracted; never-wired first attempt deleted 2026-11-30)
 │   ├── interrupt_dispatch.spl
 │   (timer math: std.common.contracts.sosix.time_v1)
 │   ├── context_layout.spl

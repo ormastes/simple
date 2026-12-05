@@ -1,0 +1,38 @@
+use std.spec.{describe, it, expect}
+use std.common.processing.db_filter_u32_ir.{
+    processing_ir_db_filter_u32, processing_db_filter_u32_cpu_row_ids
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_db_filter_u32.{ProcessingDbVulkanExecutor}
+
+describe "Vulkan unsigned scan with stable host compaction":
+    it "rejects an invalid selected generation before submitting work":
+        val executor = ProcessingDbVulkanExecutor.create(0)
+        val result = executor.execute(processing_ir_db_filter_u32([1u32], 1u32, 1u32))
+        expect(result.submitted).to_equal(false)
+        expect(result.completion_unknown).to_equal(false)
+        expect(result.reason).to_equal("vulkan-scan-bound-physical-device-required")
+        expect(executor.shutdown()).to_equal(true)
+
+    it "runs two predicates on the selected physical device and preserves source order":
+        expect(vulkan_init()).to_equal(true)
+        val token = vulkan_get_device()
+        val executor = ProcessingDbVulkanExecutor.create(token)
+        expect(executor.prepare()).to_equal("")
+        var values: [u32] = []
+        for i in 0..259:
+            values.push(if i % 3 == 0: 0x80000000u32 else: 0xffffffffu32)
+        val filter = processing_ir_db_filter_u32(values, 0x80000000u32, 0xfffffffeu32)
+        val first = executor.execute(filter)
+        val all = processing_ir_db_filter_u32(values, 0u32, 0xffffffffu32)
+        val second = executor.execute(all)
+        val retired = executor.shutdown()
+        if retired:
+            expect(vulkan_shutdown()).to_equal(true)
+        expect(retired).to_equal(true)
+        expect(first.completed).to_equal(true)
+        expect(first.device_identity).to_be_greater_than(0)
+        expect(first.row_ids).to_equal(processing_db_filter_u32_cpu_row_ids(filter))
+        expect(second.completed).to_equal(true)
+        expect(second.device_identity).to_equal(first.device_identity)
+        expect(second.row_ids).to_equal(processing_db_filter_u32_cpu_row_ids(all))

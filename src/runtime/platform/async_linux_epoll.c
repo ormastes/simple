@@ -4,7 +4,7 @@
  * Emulates a completion-based (proactor) API on top of epoll's readiness model.
  * Network operations are dispatched directly via epoll_wait + syscall on ready.
  * File I/O operations (open, read, write, close, fsync) are offloaded to a
- * small threadpool because regular files are not meaningfully pollable by epoll.
+ * bounded/growable threadpool with eventfd wakeup into epoll_wait.
  * Timeouts use timerfd for seamless integration with the epoll event loop.
  *
  * See async_driver.h for the interface contract.
@@ -13,11 +13,14 @@
 #if defined(__linux__)
 
 /* Required for pread/pwrite, strdup, accept4, SOCK_NONBLOCK, etc. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "async_driver.h"
 
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -26,6 +29,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -43,6 +47,13 @@ void      spl_array_push_i64(SplArray* a, int64_t n);
 
 #define EPOLL_MAX_EVENTS  256
 #define HASH_LOAD_LIMIT   70   /* percent — rehash above this */
+#define FD_TABLE_MAX_CAP  (1024 * 1024)
+
+/* epoll_event.data.u64 tag bits (low 2 bits) */
+#define EP_TAG_MASK       3ULL
+#define EP_TAG_NET_FD     0ULL
+#define EP_TAG_TIMER_ID   1ULL
+#define EP_TAG_WAKE_EFD   2ULL
 
 /* ===== Op Types ===== */
 
@@ -66,36 +77,60 @@ typedef struct pending_op {
     int64_t  op_id;       /* 0 = empty slot, -1 = tombstone */
     int      op_type;
     int      fd;
-    char*    buf;         /* heap-allocated for recv/read results */
+    char*    buf;         /* heap-allocated for recv/send net ops */
     int64_t  buf_len;
     int64_t  offset;
-    char*    path;        /* strdup'd for open */
     char*    addr;        /* strdup'd for connect */
     int64_t  port;
-    int64_t  flags;
-    int64_t  mode;
-    int64_t  timeout_ms;
     int      file_fd;     /* source fd for sendfile */
     int      timerfd;     /* fd from timerfd_create, -1 if unused */
+    int64_t  next_fd_op_id; /* intrusive FIFO link for same-fd queued ops */
 } pending_op;
+
+/* Value-copied work item for the file I/O threadpool (immune to ops rehash). */
+typedef struct file_work_item {
+    int64_t  op_id;
+    int      op_type;
+    int      fd;
+    char*    buf;         /* owned by worker until completion */
+    int64_t  buf_len;
+    int64_t  offset;
+    char*    path;        /* owned by worker for OP_OPEN */
+    int64_t  flags;
+    int64_t  mode;
+} file_work_item;
+
+/* O(1) per-fd state: avoids O(ops_cap) scans and preserves EPOLLIN|EPOLLOUT. */
+typedef struct fd_slot {
+    int64_t  read_head_id;   /* FIFO head of OP_ACCEPT / OP_RECV */
+    int64_t  read_tail_id;   /* FIFO tail */
+    int64_t  write_head_id;  /* FIFO head of OP_CONNECT / OP_SEND / OP_SENDFILE */
+    int64_t  write_tail_id;  /* FIFO tail */
+    uint32_t events;         /* currently armed epoll interest */
+} fd_slot;
 
 /* ===== Driver Structure ===== */
 
 typedef struct {
     spl_driver      base;
     int             epoll_fd;
+    int             wake_efd;
 
     /* Open-addressing hash table of pending ops (keyed by op_id) */
     pending_op*     ops;
     int64_t         ops_cap;
     int64_t         ops_count;
 
+    /* O(1) fd -> active read/write op_id & epoll mask */
+    fd_slot*        fd_table;
+    int             fd_cap;
+
     /* Threadpool for file I/O */
     pthread_t*      pool_threads;
     int             pool_size;
 
-    /* Work queue: pending ops pushed here for pool threads */
-    pending_op**    work_queue;
+    /* Work queue: value items pushed here for pool threads */
+    file_work_item* work_queue;
     int64_t         work_head;
     int64_t         work_tail;
     int64_t         work_cap;
@@ -121,6 +156,7 @@ static inline int64_t hash_id(int64_t id, int64_t cap) {
 }
 
 static pending_op* map_find(epoll_driver* ed, int64_t op_id) {
+    if (op_id <= 0) return NULL;
     int64_t idx = hash_id(op_id, ed->ops_cap);
     for (int64_t i = 0; i < ed->ops_cap; i++) {
         pending_op* slot = &ed->ops[(idx + i) & (ed->ops_cap - 1)];
@@ -131,60 +167,41 @@ static pending_op* map_find(epoll_driver* ed, int64_t op_id) {
     return NULL;
 }
 
-static pending_op* map_find_by_fd(epoll_driver* ed, int fd, int op_type) {
-    for (int64_t i = 0; i < ed->ops_cap; i++) {
-        pending_op* slot = &ed->ops[i];
-        if (slot->op_id > 0 && slot->fd == fd && slot->op_type == op_type)
-            return slot;
-    }
-    return NULL;
-}
-
-static pending_op* map_find_by_timerfd(epoll_driver* ed, int tfd) {
-    for (int64_t i = 0; i < ed->ops_cap; i++) {
-        pending_op* slot = &ed->ops[i];
-        if (slot->op_id > 0 && slot->timerfd == tfd)
-            return slot;
-    }
-    return NULL;
-}
-
-static void map_rehash(epoll_driver* ed);
+static bool map_rehash(epoll_driver* ed);
 
 static pending_op* map_insert(epoll_driver* ed, int64_t op_id) {
     if (ed->ops_count * 100 / ed->ops_cap >= HASH_LOAD_LIMIT) {
-        map_rehash(ed);
+        if (!map_rehash(ed) && ed->ops_count >= ed->ops_cap - 1)
+            return NULL;
     }
     int64_t idx = hash_id(op_id, ed->ops_cap);
     for (int64_t i = 0; i < ed->ops_cap; i++) {
         pending_op* slot = &ed->ops[(idx + i) & (ed->ops_cap - 1)];
         if (slot->op_id <= 0) {  /* empty (0) or tombstone (-1) */
             memset(slot, 0, sizeof(*slot));
-            slot->op_id  = op_id;
+            slot->op_id   = op_id;
             slot->timerfd = -1;
             ed->ops_count++;
             return slot;
         }
     }
-    /* Should never reach here if load factor is maintained */
     return NULL;
 }
 
 static void map_remove(epoll_driver* ed, pending_op* op) {
-    if (op->path)  { free(op->path);  op->path = NULL; }
     if (op->addr)  { free(op->addr);  op->addr = NULL; }
     if (op->buf)   { free(op->buf);   op->buf  = NULL; }
     op->op_id = -1;  /* tombstone */
     ed->ops_count--;
 }
 
-static void map_rehash(epoll_driver* ed) {
+static bool map_rehash(epoll_driver* ed) {
     int64_t old_cap = ed->ops_cap;
     pending_op* old_ops = ed->ops;
 
     int64_t new_cap = old_cap * 2;
     pending_op* new_ops = (pending_op*)calloc((size_t)new_cap, sizeof(pending_op));
-    if (!new_ops) return;  /* out of memory — keep old table */
+    if (!new_ops) return false;  /* out of memory — keep old table */
 
     ed->ops       = new_ops;
     ed->ops_cap   = new_cap;
@@ -201,9 +218,167 @@ static void map_rehash(epoll_driver* ed) {
         }
     }
     free(old_ops);
+    return true;
 }
 
-/* ===== Threadpool Worker ===== */
+/* ===== O(1) fd Table + Combined EPOLLIN|EPOLLOUT Management ===== */
+
+static fd_slot* fd_slot_ensure(epoll_driver* ed, int fd) {
+    if (fd < 0 || fd >= FD_TABLE_MAX_CAP)
+        return NULL;
+    if (fd >= ed->fd_cap) {
+        int new_cap = ed->fd_cap ? ed->fd_cap : 256;
+        while (new_cap <= fd) {
+            if (new_cap >= FD_TABLE_MAX_CAP / 2) {
+                new_cap = FD_TABLE_MAX_CAP;
+                break;
+            }
+            new_cap *= 2;
+        }
+        fd_slot* grown = (fd_slot*)realloc(
+            ed->fd_table, (size_t)new_cap * sizeof(fd_slot));
+        if (!grown) return NULL;
+        memset(grown + ed->fd_cap, 0,
+               (size_t)(new_cap - ed->fd_cap) * sizeof(fd_slot));
+        ed->fd_table = grown;
+        ed->fd_cap = new_cap;
+    }
+    return &ed->fd_table[fd];
+}
+
+static fd_slot* fd_slot_get(epoll_driver* ed, int fd) {
+    if (fd < 0 || fd >= ed->fd_cap)
+        return NULL;
+    return &ed->fd_table[fd];
+}
+
+static void fd_queue_push(epoll_driver* ed, fd_slot* fs, bool is_write, int64_t op_id) {
+    int64_t* head = is_write ? &fs->write_head_id : &fs->read_head_id;
+    int64_t* tail = is_write ? &fs->write_tail_id : &fs->read_tail_id;
+    if (*tail > 0) {
+        pending_op* prev = map_find(ed, *tail);
+        if (prev) prev->next_fd_op_id = op_id;
+    } else {
+        *head = op_id;
+    }
+    *tail = op_id;
+}
+
+static void fd_queue_pop_head(epoll_driver* ed, fd_slot* fs, bool is_write, pending_op* head_op) {
+    int64_t* head = is_write ? &fs->write_head_id : &fs->read_head_id;
+    int64_t* tail = is_write ? &fs->write_tail_id : &fs->read_tail_id;
+    int64_t next_id_val = head_op ? head_op->next_fd_op_id : 0;
+    (void)ed;
+    *head = next_id_val;
+    if (next_id_val == 0) *tail = 0;
+}
+
+static void fd_queue_remove_id(epoll_driver* ed, fd_slot* fs, bool is_write, int64_t op_id) {
+    int64_t* head = is_write ? &fs->write_head_id : &fs->read_head_id;
+    int64_t* tail = is_write ? &fs->write_tail_id : &fs->read_tail_id;
+    int64_t prev_id = 0;
+    int64_t cur_id = *head;
+    while (cur_id > 0) {
+        pending_op* cur = map_find(ed, cur_id);
+        if (!cur) break;
+        if (cur_id == op_id) {
+            if (prev_id > 0) {
+                pending_op* prev = map_find(ed, prev_id);
+                if (prev) prev->next_fd_op_id = cur->next_fd_op_id;
+            } else {
+                *head = cur->next_fd_op_id;
+            }
+            if (*tail == op_id) {
+                *tail = prev_id;
+            }
+            cur->next_fd_op_id = 0;
+            return;
+        }
+        prev_id = cur_id;
+        cur_id = cur->next_fd_op_id;
+    }
+}
+
+static int ep_update_fd_interest(epoll_driver* ed, int fd, fd_slot* fs) {
+    uint32_t want = 0;
+    if (fs->read_head_id > 0)  want |= EPOLLIN;
+    if (fs->write_head_id > 0) want |= EPOLLOUT;
+
+    if (want == fs->events)
+        return 0;
+
+    if (want == 0) {
+        if (fs->events != 0) {
+            int rc = epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+            if (rc < 0 && errno != ENOENT && errno != EBADF)
+                return -errno;
+            fs->events = 0;
+        }
+        return 0;
+    }
+
+    struct epoll_event ev;
+    ev.events   = want;
+    ev.data.u64 = ((uint64_t)(uint32_t)fd << 2) | EP_TAG_NET_FD;
+
+    if (fs->events == 0) {
+        if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            if (errno == EEXIST) {
+                if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_MOD, fd, &ev) < 0)
+                    return -errno;
+            } else {
+                return -errno;
+            }
+        }
+    } else {
+        if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_MOD, fd, &ev) < 0) {
+            if (errno == ENOENT) {
+                if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0)
+                    return -errno;
+            } else {
+                return -errno;
+            }
+        }
+    }
+    fs->events = want;
+    return 0;
+}
+
+/* ===== Threadpool Worker & Bounded/Growable Queues ===== */
+
+static bool done_queue_push_locked(epoll_driver* ed, spl_completion c) {
+    int64_t used = ed->done_tail - ed->done_head;
+    if (used >= ed->done_cap) {
+        int64_t new_cap = ed->done_cap * 2;
+        spl_completion* next = (spl_completion*)malloc(
+            (size_t)new_cap * sizeof(spl_completion));
+        if (!next)
+            return false;
+        int64_t mask = ed->done_cap - 1;
+        for (int64_t i = 0; i < used; i++) {
+            next[i] = ed->done_queue[(ed->done_head + i) & mask];
+        }
+        free(ed->done_queue);
+        ed->done_queue = next;
+        ed->done_cap   = new_cap;
+        ed->done_head  = 0;
+        ed->done_tail  = used;
+    }
+    ed->done_queue[ed->done_tail & (ed->done_cap - 1)] = c;
+    ed->done_tail++;
+    return true;
+}
+
+static void signal_wake_efd(epoll_driver* ed) {
+    if (ed->wake_efd < 0)
+        return;
+    uint64_t one = 1;
+    ssize_t wr;
+    do {
+        wr = write(ed->wake_efd, &one, sizeof(one));
+    } while (wr < 0 && errno == EINTR);
+    (void)wr;
+}
 
 static void* pool_worker(void* arg) {
     epoll_driver* ed = (epoll_driver*)arg;
@@ -217,68 +392,107 @@ static void* pool_worker(void* arg) {
             pthread_mutex_unlock(&ed->work_mutex);
             break;
         }
-        pending_op* op = ed->work_queue[ed->work_head & (ed->work_cap - 1)];
+        file_work_item item = ed->work_queue[ed->work_head & (ed->work_cap - 1)];
         ed->work_head++;
         pthread_mutex_unlock(&ed->work_mutex);
 
         /* Execute the file I/O syscall */
         spl_completion c;
-        c.id       = op->op_id;
+        c.id       = item.op_id;
         c.flags    = 0;
         c.data     = NULL;
         c.data_len = 0;
 
-        switch (op->op_type) {
+        switch (item.op_type) {
         case OP_OPEN: {
-            int fd = open(op->path, (int)op->flags, (mode_t)op->mode);
+            int fd = open(item.path, (int)item.flags, (mode_t)item.mode);
             c.result = (fd >= 0) ? fd : -errno;
+            free(item.path);
+            item.path = NULL;
             break;
         }
         case OP_READ: {
-            ssize_t n = pread(op->fd, op->buf, (size_t)op->buf_len, (off_t)op->offset);
+            ssize_t n = pread(item.fd, item.buf, (size_t)item.buf_len,
+                              (off_t)item.offset);
             c.result = (n >= 0) ? n : -errno;
             if (n > 0) {
-                c.data     = op->buf;
+                c.data     = item.buf;
                 c.data_len = n;
-                op->buf    = NULL;
+                item.buf   = NULL;
+            } else {
+                free(item.buf);
+                item.buf = NULL;
             }
             break;
         }
         case OP_WRITE: {
-            ssize_t n = pwrite(op->fd, op->buf, (size_t)op->buf_len, (off_t)op->offset);
+            ssize_t n = pwrite(item.fd, item.buf, (size_t)item.buf_len,
+                               (off_t)item.offset);
             c.result = (n >= 0) ? n : -errno;
+            free(item.buf);
+            item.buf = NULL;
             break;
         }
         case OP_CLOSE: {
-            int rc = close(op->fd);
+            int rc = close(item.fd);
             c.result = (rc == 0) ? 0 : -errno;
             break;
         }
         case OP_FSYNC: {
-            int rc = fsync(op->fd);
+            int rc = fsync(item.fd);
             c.result = (rc == 0) ? 0 : -errno;
             break;
         }
         default:
             c.result = -ENOTSUP;
+            free(item.buf);
+            free(item.path);
             break;
         }
 
-        /* Push completion onto done queue */
+        /* Push completion onto done queue and wake epoll_wait if needed */
         pthread_mutex_lock(&ed->done_mutex);
-        ed->done_queue[ed->done_tail & (ed->done_cap - 1)] = c;
-        ed->done_tail++;
+        bool pushed = done_queue_push_locked(ed, c);
+        bool should_wake = pushed && ((ed->done_tail - ed->done_head) == 1);
         pthread_mutex_unlock(&ed->done_mutex);
+
+        if (!pushed) {
+            free(c.data);
+            c.data = NULL;
+            c.data_len = 0;
+        } else if (should_wake) {
+            signal_wake_efd(ed);
+        }
     }
     return NULL;
 }
 
-static void pool_submit(epoll_driver* ed, pending_op* op) {
+static bool pool_submit(epoll_driver* ed, file_work_item item) {
     pthread_mutex_lock(&ed->work_mutex);
-    ed->work_queue[ed->work_tail & (ed->work_cap - 1)] = op;
+    int64_t used = ed->work_tail - ed->work_head;
+    if (used >= ed->work_cap) {
+        int64_t new_cap = ed->work_cap * 2;
+        file_work_item* next = (file_work_item*)malloc(
+            (size_t)new_cap * sizeof(file_work_item));
+        if (!next) {
+            pthread_mutex_unlock(&ed->work_mutex);
+            return false;
+        }
+        int64_t mask = ed->work_cap - 1;
+        for (int64_t i = 0; i < used; i++) {
+            next[i] = ed->work_queue[(ed->work_head + i) & mask];
+        }
+        free(ed->work_queue);
+        ed->work_queue = next;
+        ed->work_cap   = new_cap;
+        ed->work_head  = 0;
+        ed->work_tail  = used;
+    }
+    ed->work_queue[ed->work_tail & (ed->work_cap - 1)] = item;
     ed->work_tail++;
     pthread_cond_signal(&ed->work_cond);
     pthread_mutex_unlock(&ed->work_mutex);
+    return true;
 }
 
 /* ===== Helper: next op_id ===== */
@@ -292,7 +506,9 @@ static int64_t next_id(epoll_driver* ed) {
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -errno;
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
+    if ((flags & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
+    }
     return 0;
 }
 
@@ -312,17 +528,32 @@ static void ep_destroy(spl_driver* d) {
     }
     free(ed->pool_threads);
 
+    /* Free any uncompleted file items remaining in queues */
+    while (ed->work_head != ed->work_tail) {
+        file_work_item* it = &ed->work_queue[ed->work_head & (ed->work_cap - 1)];
+        free(it->buf);
+        free(it->path);
+        ed->work_head++;
+    }
+    while (ed->done_head != ed->done_tail) {
+        spl_completion* c = &ed->done_queue[ed->done_head & (ed->done_cap - 1)];
+        free(c->data);
+        c->data = NULL;
+        c->data_len = 0;
+        ed->done_head++;
+    }
+
     /* Clean up pending ops */
     for (int64_t i = 0; i < ed->ops_cap; i++) {
         pending_op* op = &ed->ops[i];
         if (op->op_id > 0) {
             if (op->timerfd >= 0) close(op->timerfd);
-            free(op->path);
             free(op->addr);
             free(op->buf);
         }
     }
     free(ed->ops);
+    free(ed->fd_table);
 
     /* Destroy synchronization */
     pthread_mutex_destroy(&ed->work_mutex);
@@ -332,6 +563,7 @@ static void ep_destroy(spl_driver* d) {
     free(ed->work_queue);
     free(ed->done_queue);
 
+    if (ed->wake_efd >= 0) close(ed->wake_efd);
     close(ed->epoll_fd);
     free(ed);
 }
@@ -340,17 +572,25 @@ static void ep_destroy(spl_driver* d) {
 
 static int64_t ep_submit_accept(spl_driver* d, int64_t listen_fd) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (listen_fd < 0 || listen_fd > INT_MAX) return -EINVAL;
+    int fd = (int)listen_fd;
 
+    fd_slot* fs = fd_slot_ensure(ed, fd);
+    if (!fs) return -ENOMEM;
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
     if (!op) return -ENOMEM;
     op->op_type = OP_ACCEPT;
-    op->fd      = (int)listen_fd;
+    op->fd      = fd;
 
-    struct epoll_event ev;
-    ev.events  = EPOLLIN;
-    ev.data.fd = (int)listen_fd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, (int)listen_fd, &ev);
+    fd_queue_push(ed, fs, false, id);
+    int rc = ep_update_fd_interest(ed, fd, fs);
+    if (rc < 0) {
+        fd_queue_remove_id(ed, fs, false, id);
+        map_remove(ed, op);
+        return rc;
+    }
 
     return id;
 }
@@ -358,20 +598,26 @@ static int64_t ep_submit_accept(spl_driver* d, int64_t listen_fd) {
 static int64_t ep_submit_connect(spl_driver* d, int64_t fd,
                                   const char* addr, int64_t port) {
     epoll_driver* ed = (epoll_driver*)d;
+    if (fd < 0 || fd > INT_MAX || !addr) return -EINVAL;
     int sfd = (int)fd;
 
-    set_nonblocking(sfd);
+    int nb_rc = set_nonblocking(sfd);
+    if (nb_rc < 0) return nb_rc;
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port   = htons((uint16_t)port);
-    inet_pton(AF_INET, addr, &sa.sin_addr);
+    if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1)
+        return -EINVAL;
 
     int rc = connect(sfd, (struct sockaddr*)&sa, sizeof(sa));
     if (rc < 0 && errno != EINPROGRESS) {
         return -errno;
     }
+
+    fd_slot* fs = fd_slot_ensure(ed, sfd);
+    if (!fs) return -ENOMEM;
 
     int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
@@ -380,33 +626,42 @@ static int64_t ep_submit_connect(spl_driver* d, int64_t fd,
     op->fd      = sfd;
     op->addr    = strdup(addr);
     op->port    = port;
+    if (!op->addr) { map_remove(ed, op); return -ENOMEM; }
 
-    struct epoll_event ev;
-    ev.events  = EPOLLOUT;
-    ev.data.fd = sfd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, sfd, &ev);
+    fd_queue_push(ed, fs, true, id);
+    int ep_rc = ep_update_fd_interest(ed, sfd, fs);
+    if (ep_rc < 0) {
+        fd_queue_remove_id(ed, fs, true, id);
+        map_remove(ed, op);
+        return ep_rc;
+    }
 
     return id;
 }
 
 static int64_t ep_submit_recv(spl_driver* d, int64_t fd, int64_t buf_size) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (fd < 0 || fd > INT_MAX || buf_size <= 0) return -EINVAL;
+    int rfd = (int)fd;
 
+    fd_slot* fs = fd_slot_ensure(ed, rfd);
+    if (!fs) return -ENOMEM;
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
     if (!op) return -ENOMEM;
     op->op_type = OP_RECV;
-    op->fd      = (int)fd;
+    op->fd      = rfd;
     op->buf     = (char*)malloc((size_t)buf_size);
     op->buf_len = buf_size;
     if (!op->buf) { map_remove(ed, op); return -ENOMEM; }
 
-    struct epoll_event ev;
-    ev.events  = EPOLLIN;
-    ev.data.fd = (int)fd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_MOD, (int)fd, &ev);
-    if (errno == ENOENT) {
-        epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, (int)fd, &ev);
+    fd_queue_push(ed, fs, false, id);
+    int ep_rc = ep_update_fd_interest(ed, rfd, fs);
+    if (ep_rc < 0) {
+        fd_queue_remove_id(ed, fs, false, id);
+        map_remove(ed, op);
+        return ep_rc;
     }
 
     return id;
@@ -415,23 +670,28 @@ static int64_t ep_submit_recv(spl_driver* d, int64_t fd, int64_t buf_size) {
 static int64_t ep_submit_send(spl_driver* d, int64_t fd,
                                const char* data, int64_t len) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (fd < 0 || fd > INT_MAX || len < 0 || (len > 0 && !data)) return -EINVAL;
+    int sfd = (int)fd;
 
+    fd_slot* fs = fd_slot_ensure(ed, sfd);
+    if (!fs) return -ENOMEM;
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
     if (!op) return -ENOMEM;
     op->op_type = OP_SEND;
-    op->fd      = (int)fd;
-    op->buf     = (char*)malloc((size_t)len);
+    op->fd      = sfd;
+    op->buf     = (char*)malloc((size_t)(len > 0 ? len : 1));
     op->buf_len = len;
     if (!op->buf) { map_remove(ed, op); return -ENOMEM; }
-    memcpy(op->buf, data, (size_t)len);
+    if (len > 0) memcpy(op->buf, data, (size_t)len);
 
-    struct epoll_event ev;
-    ev.events  = EPOLLOUT;
-    ev.data.fd = (int)fd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_MOD, (int)fd, &ev);
-    if (errno == ENOENT) {
-        epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, (int)fd, &ev);
+    fd_queue_push(ed, fs, true, id);
+    int ep_rc = ep_update_fd_interest(ed, sfd, fs);
+    if (ep_rc < 0) {
+        fd_queue_remove_id(ed, fs, true, id);
+        map_remove(ed, op);
+        return ep_rc;
     }
 
     return id;
@@ -441,22 +701,28 @@ static int64_t ep_submit_sendfile(spl_driver* d, int64_t sock_fd,
                                    int64_t file_fd,
                                    int64_t offset, int64_t len) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (sock_fd < 0 || sock_fd > INT_MAX || file_fd < 0 || offset < 0 || len < 0)
+        return -EINVAL;
+    int sfd = (int)sock_fd;
 
+    fd_slot* fs = fd_slot_ensure(ed, sfd);
+    if (!fs) return -ENOMEM;
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
     if (!op) return -ENOMEM;
     op->op_type = OP_SENDFILE;
-    op->fd      = (int)sock_fd;
+    op->fd      = sfd;
     op->file_fd = (int)file_fd;
     op->offset  = offset;
     op->buf_len = len;
 
-    struct epoll_event ev;
-    ev.events  = EPOLLOUT;
-    ev.data.fd = (int)sock_fd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_MOD, (int)sock_fd, &ev);
-    if (errno == ENOENT) {
-        epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, (int)sock_fd, &ev);
+    fd_queue_push(ed, fs, true, id);
+    int ep_rc = ep_update_fd_interest(ed, sfd, fs);
+    if (ep_rc < 0) {
+        fd_queue_remove_id(ed, fs, true, id);
+        map_remove(ed, op);
+        return ep_rc;
     }
 
     return id;
@@ -467,54 +733,99 @@ static int64_t ep_submit_sendfile(spl_driver* d, int64_t sock_fd,
 static int64_t ep_submit_read(spl_driver* d, int64_t fd,
                                int64_t buf_size, int64_t offset) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (buf_size <= 0 || offset < 0) return -EINVAL;
 
+    char* buf = (char*)malloc((size_t)buf_size);
+    if (!buf) return -ENOMEM;
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
-    if (!op) return -ENOMEM;
+    if (!op) { free(buf); return -ENOMEM; }
     op->op_type = OP_READ;
     op->fd      = (int)fd;
-    op->buf     = (char*)malloc((size_t)buf_size);
-    op->buf_len = buf_size;
-    op->offset  = offset;
-    if (!op->buf) { map_remove(ed, op); return -ENOMEM; }
 
-    pool_submit(ed, op);
+    file_work_item item = {
+        .op_id   = id,
+        .op_type = OP_READ,
+        .fd      = (int)fd,
+        .buf     = buf,
+        .buf_len = buf_size,
+        .offset  = offset,
+        .path    = NULL,
+        .flags   = 0,
+        .mode    = 0
+    };
+    if (!pool_submit(ed, item)) {
+        free(buf);
+        map_remove(ed, op);
+        return -ENOMEM;
+    }
     return id;
 }
 
 static int64_t ep_submit_write(spl_driver* d, int64_t fd,
                                 const char* data, int64_t len, int64_t offset) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t id = next_id(ed);
+    if (len <= 0 || !data || offset < 0) return -EINVAL;
 
+    char* copy = (char*)malloc((size_t)len);
+    if (!copy) return -ENOMEM;
+    memcpy(copy, data, (size_t)len);
+
+    int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
-    if (!op) return -ENOMEM;
+    if (!op) { free(copy); return -ENOMEM; }
     op->op_type = OP_WRITE;
     op->fd      = (int)fd;
-    op->buf     = (char*)malloc((size_t)len);
-    op->buf_len = len;
-    op->offset  = offset;
-    if (!op->buf) { map_remove(ed, op); return -ENOMEM; }
-    memcpy(op->buf, data, (size_t)len);
 
-    pool_submit(ed, op);
+    file_work_item item = {
+        .op_id   = id,
+        .op_type = OP_WRITE,
+        .fd      = (int)fd,
+        .buf     = copy,
+        .buf_len = len,
+        .offset  = offset,
+        .path    = NULL,
+        .flags   = 0,
+        .mode    = 0
+    };
+    if (!pool_submit(ed, item)) {
+        free(copy);
+        map_remove(ed, op);
+        return -ENOMEM;
+    }
     return id;
 }
 
 static int64_t ep_submit_open(spl_driver* d, const char* path,
                                int64_t flags, int64_t mode) {
     epoll_driver* ed = (epoll_driver*)d;
+    if (!path) return -EINVAL;
+
+    char* path_copy = strdup(path);
+    if (!path_copy) return -ENOMEM;
+
     int64_t id = next_id(ed);
-
     pending_op* op = map_insert(ed, id);
-    if (!op) return -ENOMEM;
+    if (!op) { free(path_copy); return -ENOMEM; }
     op->op_type = OP_OPEN;
-    op->path    = strdup(path);
-    op->flags   = flags;
-    op->mode    = mode;
-    if (!op->path) { map_remove(ed, op); return -ENOMEM; }
 
-    pool_submit(ed, op);
+    file_work_item item = {
+        .op_id   = id,
+        .op_type = OP_OPEN,
+        .fd      = -1,
+        .buf     = NULL,
+        .buf_len = 0,
+        .offset  = 0,
+        .path    = path_copy,
+        .flags   = flags,
+        .mode    = mode
+    };
+    if (!pool_submit(ed, item)) {
+        free(path_copy);
+        map_remove(ed, op);
+        return -ENOMEM;
+    }
     return id;
 }
 
@@ -527,7 +838,21 @@ static int64_t ep_submit_close(spl_driver* d, int64_t fd) {
     op->op_type = OP_CLOSE;
     op->fd      = (int)fd;
 
-    pool_submit(ed, op);
+    file_work_item item = {
+        .op_id   = id,
+        .op_type = OP_CLOSE,
+        .fd      = (int)fd,
+        .buf     = NULL,
+        .buf_len = 0,
+        .offset  = 0,
+        .path    = NULL,
+        .flags   = 0,
+        .mode    = 0
+    };
+    if (!pool_submit(ed, item)) {
+        map_remove(ed, op);
+        return -ENOMEM;
+    }
     return id;
 }
 
@@ -540,7 +865,21 @@ static int64_t ep_submit_fsync(spl_driver* d, int64_t fd) {
     op->op_type = OP_FSYNC;
     op->fd      = (int)fd;
 
-    pool_submit(ed, op);
+    file_work_item item = {
+        .op_id   = id,
+        .op_type = OP_FSYNC,
+        .fd      = (int)fd,
+        .buf     = NULL,
+        .buf_len = 0,
+        .offset  = 0,
+        .path    = NULL,
+        .flags   = 0,
+        .mode    = 0
+    };
+    if (!pool_submit(ed, item)) {
+        map_remove(ed, op);
+        return -ENOMEM;
+    }
     return id;
 }
 
@@ -548,6 +887,7 @@ static int64_t ep_submit_fsync(spl_driver* d, int64_t fd) {
 
 static int64_t ep_submit_timeout(spl_driver* d, int64_t timeout_ms) {
     epoll_driver* ed = (epoll_driver*)d;
+    if (timeout_ms < 0) return -EINVAL;
 
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (tfd < 0) return -errno;
@@ -567,14 +907,18 @@ static int64_t ep_submit_timeout(spl_driver* d, int64_t timeout_ms) {
     int64_t id = next_id(ed);
     pending_op* op = map_insert(ed, id);
     if (!op) { close(tfd); return -ENOMEM; }
-    op->op_type    = OP_TIMEOUT;
-    op->timerfd    = tfd;
-    op->timeout_ms = timeout_ms;
+    op->op_type = OP_TIMEOUT;
+    op->timerfd = tfd;
 
     struct epoll_event ev;
-    ev.events  = EPOLLIN;
-    ev.data.fd = tfd;
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, tfd, &ev);
+    ev.events   = EPOLLIN;
+    ev.data.u64 = ((uint64_t)id << 2) | EP_TAG_TIMER_ID;
+    if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, tfd, &ev) < 0) {
+        int err = errno;
+        map_remove(ed, op);
+        close(tfd);
+        return -err;
+    }
 
     return id;
 }
@@ -589,12 +933,51 @@ static int64_t ep_flush(spl_driver* d) {
 
 /* --- Poll --- */
 
-/* A network op finished on `fd`: drop the fd's interest, retire the op, and
- * emit `c`. Order matters: `c` already owns any recv buffer taken from `op`. */
-static void ep_finish_net_op(epoll_driver* ed, int fd, pending_op* op,
+static int64_t ep_drain_done_queue(epoll_driver* ed, spl_completion* out,
+                                   int64_t count, int64_t max) {
+    while (count < max) {
+        spl_completion batch[64];
+        int64_t n = 0;
+        int64_t want = max - count;
+        if (want > 64) want = 64;
+
+        pthread_mutex_lock(&ed->done_mutex);
+        while (ed->done_head != ed->done_tail && n < want) {
+            batch[n++] = ed->done_queue[ed->done_head & (ed->done_cap - 1)];
+            ed->done_head++;
+        }
+        pthread_mutex_unlock(&ed->done_mutex);
+
+        if (n == 0)
+            break;
+
+        for (int64_t i = 0; i < n; i++) {
+            pending_op* op = map_find(ed, batch[i].id);
+            if (op) {
+                map_remove(ed, op);
+                out[count++] = batch[i];
+            } else {
+                /* Cancelled while in-flight in threadpool: discard payload. */
+                free(batch[i].data);
+                batch[i].data = NULL;
+                batch[i].data_len = 0;
+            }
+        }
+    }
+    return count;
+}
+
+/* A network op finished on `fd`: pop it from its direction FIFO, update fd
+ * interest (MOD if opposite direction or more ops remain, DEL only when idle),
+ * retire the op, and emit `c`. */
+static void ep_finish_net_op(epoll_driver* ed, int fd, fd_slot* fs,
+                             bool is_write, pending_op* op,
                              spl_completion c, spl_completion* out,
                              int64_t* count) {
-    epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+    if (fs) {
+        fd_queue_pop_head(ed, fs, is_write, op);
+        (void)ep_update_fd_interest(ed, fd, fs);
+    }
     map_remove(ed, op);
     out[(*count)++] = c;
 }
@@ -602,26 +985,12 @@ static void ep_finish_net_op(epoll_driver* ed, int fd, pending_op* op,
 static int64_t ep_poll(spl_driver* d, spl_completion* out,
                         int64_t max, int64_t timeout_ms) {
     epoll_driver* ed = (epoll_driver*)d;
-    int64_t count = 0;
+    if (max <= 0) return 0;
 
-    /* 1. Drain completed file I/O from done_queue */
-    pthread_mutex_lock(&ed->done_mutex);
-    while (ed->done_head != ed->done_tail && count < max) {
-        spl_completion c = ed->done_queue[ed->done_head & (ed->done_cap - 1)];
-        ed->done_head++;
-        out[count++] = c;
-    }
-    pthread_mutex_unlock(&ed->done_mutex);
-
-    /* Remove file-I/O ops that completed from the pending map */
-    for (int64_t i = 0; i < count; i++) {
-        pending_op* op = map_find(ed, out[i].id);
-        if (op) map_remove(ed, op);
-    }
-
+    int64_t count = ep_drain_done_queue(ed, out, 0, max);
     if (count >= max) return count;
 
-    /* 2. epoll_wait for network/timer completions */
+    /* 2. epoll_wait for network/timer/eventfd completions */
     int epoll_timeout;
     if (count > 0) {
         epoll_timeout = 0;  /* already have results, don't block */
@@ -641,97 +1010,159 @@ static int64_t ep_poll(spl_driver* d, spl_completion* out,
         return (count > 0) ? count : -errno;
     }
 
+    bool wake_signaled = false;
     for (int i = 0; i < nfds && count < max; i++) {
-        int fd = events[i].data.fd;
-        uint32_t ev = events[i].events;
+        uint64_t raw_data = events[i].data.u64;
+        uint64_t tag      = raw_data & EP_TAG_MASK;
+        uint32_t ev       = events[i].events;
+
+        if (tag == EP_TAG_WAKE_EFD) {
+            uint64_t val = 0;
+            ssize_t r;
+            do { r = read(ed->wake_efd, &val, sizeof(val)); } while (r < 0 && errno == EINTR);
+            (void)r;
+            wake_signaled = true;
+            continue;
+        }
+
         spl_completion c;
         c.flags    = 0;
         c.data     = NULL;
         c.data_len = 0;
 
-        /* Check if this is a timerfd */
-        pending_op* top = map_find_by_timerfd(ed, fd);
-        if (top) {
-            uint64_t expirations;
-            ssize_t r = read(fd, &expirations, sizeof(expirations));
-            (void)r;
-            c.id     = top->op_id;
-            c.result = 0;  /* timeout completed successfully */
-            epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-            close(fd);
-            map_remove(ed, top);
-            out[count++] = c;
-            continue;
-        }
-
-        /* Check for accept */
-        pending_op* aop = map_find_by_fd(ed, fd, OP_ACCEPT);
-        if (aop && (ev & EPOLLIN)) {
-            struct sockaddr_in peer;
-            socklen_t plen = sizeof(peer);
-            int client = accept4(fd, (struct sockaddr*)&peer, &plen,
-                                  SOCK_NONBLOCK | SOCK_CLOEXEC);
-            c.id     = aop->op_id;
-            c.result = (client >= 0) ? client : -errno;
-            /* Keep listening: re-register for next accept is caller's job */
-            ep_finish_net_op(ed, fd, aop, c, out, &count);
-            continue;
-        }
-
-        /* Check for connect */
-        pending_op* cop = map_find_by_fd(ed, fd, OP_CONNECT);
-        if (cop && (ev & EPOLLOUT)) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
-            c.id     = cop->op_id;
-            c.result = (err == 0) ? 0 : -err;
-            ep_finish_net_op(ed, fd, cop, c, out, &count);
-            continue;
-        }
-
-        /* Check for recv */
-        pending_op* rop = map_find_by_fd(ed, fd, OP_RECV);
-        if (rop && (ev & EPOLLIN)) {
-            ssize_t n = recv(fd, rop->buf, (size_t)rop->buf_len, 0);
-            c.id       = rop->op_id;
-            c.result   = (n >= 0) ? n : -errno;
-            c.data     = NULL;
-            c.data_len = 0;
-            if (n > 0) {
-                c.data     = rop->buf;
-                c.data_len = n;
-                rop->buf   = NULL;
+        if (tag == EP_TAG_TIMER_ID) {
+            int64_t op_id = (int64_t)(raw_data >> 2);
+            pending_op* top = map_find(ed, op_id);
+            if (top && top->op_type == OP_TIMEOUT && top->timerfd >= 0) {
+                int tfd = top->timerfd;
+                uint64_t expirations;
+                ssize_t r = read(tfd, &expirations, sizeof(expirations));
+                (void)r;
+                c.id     = top->op_id;
+                c.result = 0;  /* timeout completed successfully */
+                epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, tfd, NULL);
+                close(tfd);
+                map_remove(ed, top);
+                out[count++] = c;
             }
-            ep_finish_net_op(ed, fd, rop, c, out, &count);
             continue;
         }
 
-        /* Check for send */
-        pending_op* sop = map_find_by_fd(ed, fd, OP_SEND);
-        if (sop && (ev & EPOLLOUT)) {
-            ssize_t n = send(fd, sop->buf, (size_t)sop->buf_len, MSG_NOSIGNAL);
-            c.id     = sop->op_id;
-            c.result = (n >= 0) ? n : -errno;
-            ep_finish_net_op(ed, fd, sop, c, out, &count);
+        int fd = (int)(uint32_t)(raw_data >> 2);
+        fd_slot* fs = fd_slot_get(ed, fd);
+        if (!fs) {
+            if (ev & (EPOLLERR | EPOLLHUP)) {
+                epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+            }
             continue;
         }
 
-        /* Check for sendfile */
-        pending_op* sfop = map_find_by_fd(ed, fd, OP_SENDFILE);
-        if (sfop && (ev & EPOLLOUT)) {
-            off_t off = (off_t)sfop->offset;
-            ssize_t n = sendfile(fd, sfop->file_fd, &off, (size_t)sfop->buf_len);
-            c.id     = sfop->op_id;
-            c.result = (n >= 0) ? n : -errno;
-            ep_finish_net_op(ed, fd, sfop, c, out, &count);
-            continue;
+        /* Write-side operations (checked first so combined EPOLLIN|EPOLLOUT
+         * completes write ops per fd event while keeping read_head_id armed). */
+        if (fs->write_head_id > 0 && (ev & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
+            bool did_write = false;
+            while (fs->write_head_id > 0 && count < max) {
+                pending_op* wop = map_find(ed, fs->write_head_id);
+                if (!wop) {
+                    fs->write_head_id = 0;
+                    fs->write_tail_id = 0;
+                    (void)ep_update_fd_interest(ed, fd, fs);
+                    break;
+                }
+                if (wop->op_type == OP_CONNECT) {
+                    int err = 0;
+                    socklen_t elen = sizeof(err);
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+                    c.id     = wop->op_id;
+                    c.result = (err == 0) ? 0 : -err;
+                    ep_finish_net_op(ed, fd, fs, true, wop, c, out, &count);
+                    did_write = true;
+                    break;
+                }
+                if (wop->op_type == OP_SEND) {
+                    ssize_t n = send(fd, wop->buf, (size_t)wop->buf_len, MSG_NOSIGNAL);
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && did_write)
+                        break;
+                    c.id     = wop->op_id;
+                    c.result = (n >= 0) ? n : -errno;
+                    ep_finish_net_op(ed, fd, fs, true, wop, c, out, &count);
+                    did_write = true;
+                    if (n < 0) break;
+                    continue;
+                }
+                if (wop->op_type == OP_SENDFILE) {
+                    off_t off = (off_t)wop->offset;
+                    ssize_t n = sendfile(fd, wop->file_fd, &off, (size_t)wop->buf_len);
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && did_write)
+                        break;
+                    c.id     = wop->op_id;
+                    c.result = (n >= 0) ? n : -errno;
+                    ep_finish_net_op(ed, fd, fs, true, wop, c, out, &count);
+                    did_write = true;
+                    if (n < 0) break;
+                    continue;
+                }
+                break;
+            }
+            if (did_write) continue;
         }
 
-        /* EPOLLERR / EPOLLHUP with no matching op — stale fd, remove */
-        if (ev & (EPOLLERR | EPOLLHUP)) {
-            epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+        /* Read-side operations */
+        if (fs->read_head_id > 0 && (ev & (EPOLLIN | EPOLLERR | EPOLLHUP))) {
+            bool did_read = false;
+            while (fs->read_head_id > 0 && count < max) {
+                pending_op* rop = map_find(ed, fs->read_head_id);
+                if (!rop) {
+                    fs->read_head_id = 0;
+                    fs->read_tail_id = 0;
+                    (void)ep_update_fd_interest(ed, fd, fs);
+                    break;
+                }
+                if (rop->op_type == OP_ACCEPT) {
+                    struct sockaddr_in peer;
+                    socklen_t plen = sizeof(peer);
+                    int client = accept4(fd, (struct sockaddr*)&peer, &plen,
+                                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (client < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && did_read)
+                        break;
+                    c.id     = rop->op_id;
+                    c.result = (client >= 0) ? client : -errno;
+                    ep_finish_net_op(ed, fd, fs, false, rop, c, out, &count);
+                    did_read = true;
+                    if (client < 0) break;
+                    continue;
+                }
+                if (rop->op_type == OP_RECV) {
+                    ssize_t n = recv(fd, rop->buf, (size_t)rop->buf_len, 0);
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && did_read)
+                        break;
+                    c.id       = rop->op_id;
+                    c.result   = (n >= 0) ? n : -errno;
+                    c.data     = NULL;
+                    c.data_len = 0;
+                    if (n > 0) {
+                        c.data     = rop->buf;
+                        c.data_len = n;
+                        rop->buf   = NULL;
+                    }
+                    ep_finish_net_op(ed, fd, fs, false, rop, c, out, &count);
+                    did_read = true;
+                    if (n <= 0) break;
+                    continue;
+                }
+                break;
+            }
+            if (did_read) continue;
         }
+
+        /* Stale error/hup with no matching op */
+        if (fs->read_head_id == 0 && fs->write_head_id == 0 && (ev & (EPOLLERR | EPOLLHUP))) {
+            (void)ep_update_fd_interest(ed, fd, fs);
+        }
+    }
+
+    if (wake_signaled && count < max) {
+        count = ep_drain_done_queue(ed, out, count, max);
     }
 
     return count;
@@ -747,12 +1178,24 @@ static bool ep_cancel(spl_driver* d, int64_t op_id) {
     /* Remove from epoll if it's a network op or timer */
     switch (op->op_type) {
     case OP_ACCEPT:
-    case OP_CONNECT:
-    case OP_RECV:
-    case OP_SEND:
-    case OP_SENDFILE:
-        epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, op->fd, NULL);
+    case OP_RECV: {
+        fd_slot* fs = fd_slot_get(ed, op->fd);
+        if (fs) {
+            fd_queue_remove_id(ed, fs, false, op_id);
+            (void)ep_update_fd_interest(ed, op->fd, fs);
+        }
         break;
+    }
+    case OP_CONNECT:
+    case OP_SEND:
+    case OP_SENDFILE: {
+        fd_slot* fs = fd_slot_get(ed, op->fd);
+        if (fs) {
+            fd_queue_remove_id(ed, fs, true, op_id);
+            (void)ep_update_fd_interest(ed, op->fd, fs);
+        }
+        break;
+    }
     case OP_TIMEOUT:
         if (op->timerfd >= 0) {
             epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, op->timerfd, NULL);
@@ -761,7 +1204,7 @@ static bool ep_cancel(spl_driver* d, int64_t op_id) {
         break;
     default:
         /* File I/O ops in the threadpool cannot be cancelled mid-flight,
-         * but we mark them removed so their completion is discarded. */
+         * but removing from `ops` makes ep_poll discard their completion. */
         break;
     }
 
@@ -828,6 +1271,7 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
 
     ed->base.vtable     = &epoll_vtable;
     ed->base.next_op_id = 0;
+    ed->wake_efd        = -1;
 
     ed->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (ed->epoll_fd < 0) {
@@ -835,11 +1279,23 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
         return NULL;
     }
 
+    ed->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ed->wake_efd >= 0) {
+        struct epoll_event wev;
+        wev.events   = EPOLLIN;
+        wev.data.u64 = EP_TAG_WAKE_EFD;
+        if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, ed->wake_efd, &wev) < 0) {
+            close(ed->wake_efd);
+            ed->wake_efd = -1;
+        }
+    }
+
     /* Hash table — round queue_depth up to next power of 2, minimum 256 */
     int64_t cap = 256;
     while (cap < queue_depth * 2) cap *= 2;
     ed->ops = (pending_op*)calloc((size_t)cap, sizeof(pending_op));
     if (!ed->ops) {
+        if (ed->wake_efd >= 0) close(ed->wake_efd);
         close(ed->epoll_fd);
         free(ed);
         return NULL;
@@ -847,15 +1303,18 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
     ed->ops_cap   = cap;
     ed->ops_count = 0;
 
+    /* Per-fd table */
+    ed->fd_cap   = 256;
+    ed->fd_table = (fd_slot*)calloc((size_t)ed->fd_cap, sizeof(fd_slot));
+
     /* Work queue for file I/O threadpool */
     ed->work_cap = (queue_depth > 64) ? queue_depth : 64;
-    /* Round to power of 2 */
     {
         int64_t wc = 64;
         while (wc < ed->work_cap) wc *= 2;
         ed->work_cap = wc;
     }
-    ed->work_queue = (pending_op**)calloc((size_t)ed->work_cap, sizeof(pending_op*));
+    ed->work_queue = (file_work_item*)calloc((size_t)ed->work_cap, sizeof(file_work_item));
     ed->work_head  = 0;
     ed->work_tail  = 0;
     pthread_mutex_init(&ed->work_mutex, NULL);
@@ -868,11 +1327,12 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
     ed->done_tail  = 0;
     pthread_mutex_init(&ed->done_mutex, NULL);
 
-    if (!ed->work_queue || !ed->done_queue) {
-        /* Partial init failure */
+    if (!ed->fd_table || !ed->work_queue || !ed->done_queue) {
+        free(ed->fd_table);
         free(ed->work_queue);
         free(ed->done_queue);
         free(ed->ops);
+        if (ed->wake_efd >= 0) close(ed->wake_efd);
         close(ed->epoll_fd);
         free(ed);
         return NULL;
@@ -885,9 +1345,11 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
     ed->pool_size = (ncpu < 8) ? ncpu : 8;
     ed->pool_threads = (pthread_t*)calloc((size_t)ed->pool_size, sizeof(pthread_t));
     if (!ed->pool_threads) {
+        free(ed->fd_table);
         free(ed->work_queue);
         free(ed->done_queue);
         free(ed->ops);
+        if (ed->wake_efd >= 0) close(ed->wake_efd);
         close(ed->epoll_fd);
         free(ed);
         return NULL;
@@ -901,9 +1363,11 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
                 pthread_join(ed->pool_threads[j], NULL);
             }
             free(ed->pool_threads);
+            free(ed->fd_table);
             free(ed->work_queue);
             free(ed->done_queue);
             free(ed->ops);
+            if (ed->wake_efd >= 0) close(ed->wake_efd);
             close(ed->epoll_fd);
             free(ed);
             return NULL;

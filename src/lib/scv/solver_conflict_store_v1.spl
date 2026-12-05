@@ -1,0 +1,304 @@
+# Durable SDN conflict and guarded resolution-receipt store (SCVN-P05).
+#
+# Persists conflict objects and resolution receipts under:
+#   <root>/.scv/conflicts/<input_key>.sdn
+#
+# Reuse guard fails closed whenever the binding key, any model digest,
+# policy revision, domain, or receipt integrity digest fails to match.
+
+use app.io.mod.{file_exists, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_list}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.scv.scv_config_fields_v1.{scv_config_dict_v1, scv_config_int_v1}
+use std.scv.solver_contract_v1.*
+
+val CONFLICT_STORE_MAX_BYTES_V1: i64 = 1048576
+val CONFLICT_STORE_SCAN_LIMIT_V1: i64 = 256
+
+struct ScvConflictRecordV1:
+    input_key: text
+    input_binding_key: text
+    binding_digest: text
+    domain: text
+    code: text
+    subject: text
+    policy_revision: text
+    status: text
+    resolution_root: text
+    resolver: text
+    base_model_id: text
+    left_model_id: text
+    right_model_id: text
+    receipt_digest: text
+
+fn _conflict_key_safe_v1(key: text) -> bool:
+    if key.byte_len() <= 0 or key.byte_len() > 128:
+        return false
+    for code in key.bytes():
+        val is_digit = code >= 48u8 and code <= 57u8
+        val is_upper = code >= 65u8 and code <= 90u8
+        val is_lower = code >= 97u8 and code <= 122u8
+        val is_sep = code == 45u8 or code == 95u8
+        if not (is_digit or is_upper or is_lower or is_sep):
+            return false
+    true
+
+fn _conflict_root_safe_v1(root: text) -> bool:
+    root != "" and not root.contains("\n") and not root.contains("\r") and not root.contains("\0")
+
+fn _conflict_dir_v1(root: text) -> text:
+    root + "/.scv/conflicts"
+
+fn _conflict_path_v1(root: text, input_key: text) -> text:
+    _conflict_dir_v1(root) + "/" + input_key + ".sdn"
+
+fn _conflict_opt_text_v1(value: SdnValue, path: text) -> Result<text, text>:
+    match value:
+        case String(s): Ok(s)
+        case _: Err("wrong_type: " + path + " requires text")
+
+fn _conflict_receipt_digest_v1(rec: ScvConflictRecordV1) -> text:
+    var encoded = "scv-conflict-receipt-v1"
+    for item in [
+        rec.input_key, rec.input_binding_key, rec.binding_digest,
+        rec.domain, rec.code, rec.subject, rec.policy_revision,
+        rec.status, rec.resolution_root, rec.resolver,
+        rec.base_model_id, rec.left_model_id, rec.right_model_id
+    ]:
+        encoded = encoded + solver_frame_v1(item)
+    sha256_text(encoded)
+
+fn _conflict_encode_sdn_v1(rec: ScvConflictRecordV1) -> text:
+    val lines = [
+        "schema_version: 1",
+        "conflict:",
+        "    input_key: " + sdn_encode_canonical(SdnValue.String(rec.input_key)),
+        "    input_binding_key: " + sdn_encode_canonical(SdnValue.String(rec.input_binding_key)),
+        "    binding_digest: " + sdn_encode_canonical(SdnValue.String(rec.binding_digest)),
+        "    domain: " + sdn_encode_canonical(SdnValue.String(rec.domain)),
+        "    code: " + sdn_encode_canonical(SdnValue.String(rec.code)),
+        "    subject: " + sdn_encode_canonical(SdnValue.String(rec.subject)),
+        "    policy_revision: " + sdn_encode_canonical(SdnValue.String(rec.policy_revision)),
+        "    status: " + sdn_encode_canonical(SdnValue.String(rec.status)),
+        "    resolution_root: " + sdn_encode_canonical(SdnValue.String(rec.resolution_root)),
+        "    resolver: " + sdn_encode_canonical(SdnValue.String(rec.resolver)),
+        "    base_model_id: " + sdn_encode_canonical(SdnValue.String(rec.base_model_id)),
+        "    left_model_id: " + sdn_encode_canonical(SdnValue.String(rec.left_model_id)),
+        "    right_model_id: " + sdn_encode_canonical(SdnValue.String(rec.right_model_id)),
+        "    receipt_digest: " + sdn_encode_canonical(SdnValue.String(rec.receipt_digest)),
+    ]
+    lines.join("\n") + "\n"
+
+fn _conflict_parse_sdn_v1(source: text) -> Result<ScvConflictRecordV1, text>:
+    val doc = match sdn_parse_strict_bytes_v1(source.bytes(), sdn_strict_limits_v1()):
+        case Ok(d): d
+        case Err(issue): return Err(issue.code + ": " + issue.message)
+    val root = scv_config_dict_v1(doc.value, "conflict_store", ["schema_version", "conflict"])?
+    scv_config_int_v1(root["schema_version"], "conflict_store.schema_version", 1, 1)?
+    val fields = scv_config_dict_v1(root["conflict"], "conflict", [
+        "input_key", "input_binding_key", "binding_digest",
+        "domain", "code", "subject", "policy_revision",
+        "status", "resolution_root", "resolver",
+        "base_model_id", "left_model_id", "right_model_id",
+        "receipt_digest"
+    ])?
+    val rec = ScvConflictRecordV1(
+        input_key: _conflict_opt_text_v1(fields["input_key"], "input_key")?,
+        input_binding_key: _conflict_opt_text_v1(fields["input_binding_key"], "input_binding_key")?,
+        binding_digest: _conflict_opt_text_v1(fields["binding_digest"], "binding_digest")?,
+        domain: _conflict_opt_text_v1(fields["domain"], "domain")?,
+        code: _conflict_opt_text_v1(fields["code"], "code")?,
+        subject: _conflict_opt_text_v1(fields["subject"], "subject")?,
+        policy_revision: _conflict_opt_text_v1(fields["policy_revision"], "policy_revision")?,
+        status: _conflict_opt_text_v1(fields["status"], "status")?,
+        resolution_root: _conflict_opt_text_v1(fields["resolution_root"], "resolution_root")?,
+        resolver: _conflict_opt_text_v1(fields["resolver"], "resolver")?,
+        base_model_id: _conflict_opt_text_v1(fields["base_model_id"], "base_model_id")?,
+        left_model_id: _conflict_opt_text_v1(fields["left_model_id"], "left_model_id")?,
+        right_model_id: _conflict_opt_text_v1(fields["right_model_id"], "right_model_id")?,
+        receipt_digest: _conflict_opt_text_v1(fields["receipt_digest"], "receipt_digest")?
+    )
+    if rec.input_key == "" or rec.domain == "" or rec.code == "" or rec.policy_revision == "":
+        return Err("conflict_required_fields_missing")
+    if rec.status != "unresolved" and rec.status != "resolved":
+        return Err("conflict_invalid_status")
+    val expected_digest = _conflict_receipt_digest_v1(rec)
+    if rec.receipt_digest != expected_digest:
+        return Err("conflict_receipt_digest_mismatch")
+    Ok(rec)
+
+fn _conflict_write_record_v1(root: text, rec: ScvConflictRecordV1) -> Result<text, text>:
+    if not _conflict_root_safe_v1(root) or not _conflict_key_safe_v1(rec.input_key):
+        return Err("invalid_conflict_store_path")
+    val dir = _conflict_dir_v1(root)
+    if not dir_create_all(dir):
+        return Err("conflict_dir_create_failed")
+    var sealed = rec
+    sealed.receipt_digest = _conflict_receipt_digest_v1(sealed)
+    val encoded = _conflict_encode_sdn_v1(sealed)
+    val path = _conflict_path_v1(root, sealed.input_key)
+    if not file_atomic_write(path, encoded):
+        return Err("conflict_atomic_write_failed")
+    Ok(path)
+
+fn _conflict_read_record_v1(root: text, input_key: text) -> Result<ScvConflictRecordV1, text>:
+    if not _conflict_root_safe_v1(root) or not _conflict_key_safe_v1(input_key):
+        return Err("invalid_conflict_key")
+    val path = _conflict_path_v1(root, input_key)
+    if not file_exists(path):
+        return Err("conflict_not_found")
+    val content = file_read_regular_no_follow_bounded(path, CONFLICT_STORE_MAX_BYTES_V1)?
+    _conflict_parse_sdn_v1(content)
+
+pub fn scv_conflict_binding_key_v1(request: SolveRequestV1) -> text:
+    sha256_text(solver_binding_bytes_v1(request.binding))
+
+pub fn scv_conflict_store_save_v1(root: text, conflict: SolverConflictV1,
+        resolution_root: text, policy_revision: text) -> text:
+    if not _conflict_root_safe_v1(root) or not _conflict_key_safe_v1(conflict.input_key):
+        return "ERROR: invalid root or input_key"
+    if conflict.domain == "" or conflict.code == "" or policy_revision == "":
+        return "ERROR: domain, code, and policy_revision are required"
+    val status = if resolution_root != "": "resolved" else: "unresolved"
+    val rec = ScvConflictRecordV1(
+        input_key: conflict.input_key,
+        input_binding_key: conflict.input_key,
+        binding_digest: "",
+        domain: conflict.domain,
+        code: conflict.code,
+        subject: conflict.subject,
+        policy_revision: policy_revision,
+        status: status,
+        resolution_root: resolution_root,
+        resolver: "",
+        base_model_id: "",
+        left_model_id: "",
+        right_model_id: "",
+        receipt_digest: ""
+    )
+    match _conflict_write_record_v1(root, rec):
+        case Ok(path): path
+        case Err(reason): "ERROR: " + reason
+
+pub fn scv_conflict_store_save_bound_v1(root: text, request: SolveRequestV1,
+        conflict: SolverConflictV1, resolution_root: text, policy_revision: text) -> text:
+    if not _conflict_root_safe_v1(root) or not _conflict_key_safe_v1(conflict.input_key):
+        return "ERROR: invalid root or input_key"
+    if conflict.domain == "" or conflict.code == "" or policy_revision == "":
+        return "ERROR: domain, code, and policy_revision are required"
+    val status = if resolution_root != "": "resolved" else: "unresolved"
+    val rec = ScvConflictRecordV1(
+        input_key: conflict.input_key,
+        input_binding_key: conflict.input_key,
+        binding_digest: scv_conflict_binding_key_v1(request),
+        domain: conflict.domain,
+        code: conflict.code,
+        subject: conflict.subject,
+        policy_revision: policy_revision,
+        status: status,
+        resolution_root: resolution_root,
+        resolver: "",
+        base_model_id: request.binding.base_model_id,
+        left_model_id: request.binding.left_model_id,
+        right_model_id: request.binding.right_model_id,
+        receipt_digest: ""
+    )
+    match _conflict_write_record_v1(root, rec):
+        case Ok(path): path
+        case Err(reason): "ERROR: " + reason
+
+pub fn scv_conflict_store_load_v1(root: text, input_key: text) -> text:
+    match _conflict_read_record_v1(root, input_key):
+        case Err(_): ""
+        case Ok(_):
+            val path = _conflict_path_v1(root, input_key)
+            match file_read_regular_no_follow_bounded(path, CONFLICT_STORE_MAX_BYTES_V1):
+                case Ok(text_content): text_content
+                case Err(_): ""
+
+pub fn scv_conflict_resolve_v1(root: text, input_key: text, resolution_root: text, resolver: text) -> text:
+    if resolution_root == "" or resolver == "":
+        return "ERROR: resolution_root and resolver are required"
+    var rec = match _conflict_read_record_v1(root, input_key):
+        case Ok(value): value
+        case Err(reason): return "ERROR: " + reason
+    rec.status = "resolved"
+    rec.resolution_root = resolution_root
+    rec.resolver = resolver
+    rec.receipt_digest = _conflict_receipt_digest_v1(rec)
+    match _conflict_write_record_v1(root, rec):
+        case Ok(_): rec.receipt_digest
+        case Err(reason): "ERROR: " + reason
+
+fn _conflict_record_matches_request_v1(rec: ScvConflictRecordV1, request: SolveRequestV1,
+        binding_key: text, expected_policy_revision: text) -> bool:
+    if rec.status != "resolved" or rec.resolution_root == "":
+        return false
+    if rec.policy_revision == "" or rec.policy_revision != expected_policy_revision:
+        return false
+    if request.binding.policy_revision != expected_policy_revision:
+        return false
+    if rec.domain != request.binding.domain:
+        return false
+    if rec.binding_digest != "":
+        if rec.binding_digest != binding_key:
+            return false
+    elif rec.input_binding_key != binding_key:
+        return false
+    if rec.base_model_id != "" and rec.base_model_id != request.binding.base_model_id:
+        return false
+    if rec.left_model_id != "" and rec.left_model_id != request.binding.left_model_id:
+        return false
+    if rec.right_model_id != "" and rec.right_model_id != request.binding.right_model_id:
+        return false
+    true
+
+pub fn scv_conflict_reuse_guarded_v1(root: text, request: SolveRequestV1, expected_policy_revision: text) -> text:
+    if request.cancelled:
+        return ""
+    if not _conflict_root_safe_v1(root) or expected_policy_revision == "":
+        return ""
+    if request.binding.policy_revision == "" or request.binding.policy_revision != expected_policy_revision:
+        return ""
+    if request.binding.base_model_id == "" or request.binding.left_model_id == "" or request.binding.right_model_id == "":
+        return ""
+    val binding_key = scv_conflict_binding_key_v1(request)
+    match _conflict_read_record_v1(root, binding_key):
+        case Ok(rec):
+            if _conflict_record_matches_request_v1(rec, request, binding_key, expected_policy_revision):
+                return rec.resolution_root
+            return ""
+        case Err(_): ()
+    val dir = _conflict_dir_v1(root)
+    if not is_dir(dir):
+        return ""
+    val entries = dir_list(dir)
+    var checked = 0
+    for entry in entries:
+        if checked >= CONFLICT_STORE_SCAN_LIMIT_V1:
+            break
+        val norm = entry.replace("\\", "/")
+        var name = norm
+        val slash = norm.rfind("/")
+        if slash >= 0:
+            name = norm[slash + 1:]
+        if not name.ends_with(".sdn"):
+            continue
+        checked = checked + 1
+        val key = name[0:name.len() - 4]
+        match _conflict_read_record_v1(root, key):
+            case Ok(rec):
+                if rec.binding_digest == binding_key and _conflict_record_matches_request_v1(rec, request, binding_key, expected_policy_revision):
+                    return rec.resolution_root
+            case Err(_): ()
+    ""
+
+export scv_conflict_binding_key_v1
+export scv_conflict_store_save_v1, scv_conflict_store_save_bound_v1
+export scv_conflict_store_load_v1, scv_conflict_resolve_v1
+export scv_conflict_reuse_guarded_v1

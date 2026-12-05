@@ -648,6 +648,10 @@ fn tag_node_function_owners(node: &mut Node, owner: &str) {
         // different return types, and HIR types each call by its own module's
         // declaration (`Lowerer::flatten_extern_owner_returns`).
         Node::Extern(definition) => Some((&mut definition.attributes, definition.span)),
+        // Type aliases too: an alias naming a same-named class of several
+        // owners resolves through its declaring module's scope
+        // (`hir::lower::module_lowering::flatten_struct_owner`).
+        Node::TypeAlias(definition) => Some((&mut definition.attributes, definition.span)),
         _ => None,
     };
     if let Some((attributes, span)) = declaration {
@@ -753,6 +757,222 @@ fn append_flattened_import_binding_markers(
     }
 }
 
+/// A package `__init__.spl` re-exporting with a bare `export f` declares nothing
+/// itself: `f` is defined by a sibling file that `load_matching_package_siblings`
+/// splices in under the SIBLING's owner. Record `__init__ -> sibling` for each
+/// exported name, so an importer's binding to the `__init__` reaches the one
+/// definition the package exports. Only names the `__init__` exports get an
+/// edge, and only when exactly one sibling (never `__init__`/`mod_stub`)
+/// defines the name; otherwise no edge is recorded (fail-closed: ambiguous).
+/// An aliased `export f as g` is skipped (no edge): the importer requests `g`,
+/// so `load_matching_package_siblings` never splices the sibling defining `f`.
+/// Bug: doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
+fn append_package_bare_export_binding_markers(
+    items: &mut Vec<Node>,
+    export_use: &simple_parser::ast::ExportUseStmt,
+    definers: &HashMap<String, PathBuf>,
+    owner_name: &str,
+) {
+    let mut exported: Vec<String> = Vec::new();
+    bare_export_names(&export_use.target, &mut exported);
+    for name in exported {
+        let Some(definer) = definers.get(&name) else {
+            continue;
+        };
+        let source_owner = normalize_path_key(definer).to_string_lossy().into_owned();
+        items.push(Node::Const(ConstStmt {
+            span: export_use.span,
+            name: import_binding_marker_name(owner_name, &name, &source_owner, &name),
+            ty: None,
+            value: Expr::Nil,
+            visibility: Visibility::Private,
+            attributes: vec![],
+        }));
+    }
+}
+
+/// Unaliased names a bare `export` statement publishes.
+fn bare_export_names(target: &ImportTarget, out: &mut Vec<String>) {
+    match target {
+        ImportTarget::Glob => {}
+        ImportTarget::Single(name) => out.push(name.clone()),
+        // Skipped on purpose, see `append_package_bare_export_binding_markers`.
+        ImportTarget::Aliased { .. } => {}
+        ImportTarget::Group(targets) => {
+            for nested in targets {
+                bare_export_names(nested, out);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// `name -> sole defining sibling` per package `__init__.spl`, computed once
+    /// for ALL of its bare exports: per-statement scanning re-read every sibling
+    /// once per `export` line (`nogc_sync_mut/io`: ~300 lines x ~270 files).
+    /// Cleared with `clear_module_source_text_cache`.
+    static PACKAGE_BARE_EXPORT_DEFINERS: RefCell<HashMap<PathBuf, Rc<HashMap<String, PathBuf>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The sole defining sibling of each bare-exported name of `module_path` when
+/// it is a package `__init__.spl`; `None` for any other module or when it has
+/// no bare export. Each sibling is read and line-scanned once (see below).
+fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc<HashMap<String, PathBuf>>> {
+    if module_path.file_name().is_none_or(|name| name != "__init__.spl") {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        if let Node::ExportUseStmt(export_use) = item {
+            if export_use.path.segments.is_empty() {
+                bare_export_names(&export_use.target, &mut names);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    if let Some(hit) = PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow().get(module_path).cloned()) {
+        return Some(hit);
+    }
+    let package_dir = module_path.parent()?;
+    let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut siblings: Vec<PathBuf> = fs::read_dir(package_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "spl")
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name != "__init__.spl" && name != "mod_stub.spl")
+                        && p_is_file(path)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    siblings.sort();
+    // One cheap pass per sibling: the exported names it mentions on a
+    // column-0 line that is not a `use`/`import` or comment (where a top-level
+    // definition or re-export must sit). Only a name with several such
+    // candidates pays for `source_might_define_requested_symbol`, per file.
+    // Precision only decides fail-closed-ness: an edge to a file that does not
+    // define the name is ignored by `flatten_reexport_definer`'s defines check.
+    let mut sources: Vec<Option<String>> = Vec::with_capacity(siblings.len());
+    let mut candidates: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut matches_any: Vec<usize> = Vec::new();
+    // Glob-re-exporting sibling -> the sources its `pub use m.*` /
+    // `export use m.*` lines name (`None`: unparsed or unresolvable).
+    let mut glob_reexport_sources: HashMap<usize, Option<Vec<String>>> = HashMap::new();
+    for (index, path) in siblings.iter().enumerate() {
+        let Ok(source) = fs::read_to_string(path) else {
+            sources.push(None);
+            continue;
+        };
+        // A glob re-export line makes the heuristic accept any name; such a
+        // sibling is still scanned below, so its OWN definitions count.
+        if source.contains(".*") && source_might_define_requested_symbol(&source, &["\u{1}".to_string()]) {
+            matches_any.push(index);
+            glob_reexport_sources.insert(index, glob_reexport_target_sources(path, &source));
+        }
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut in_triple_quote = false;
+            for line in source.lines() {
+                let quote_runs = line.matches("\"\"\"").count();
+                let skip = in_triple_quote
+                    || line.starts_with([' ', '\t', '#'])
+                    || line.starts_with("use ")
+                    || line.starts_with("import ");
+                if quote_runs % 2 == 1 {
+                    in_triple_quote = !in_triple_quote;
+                }
+                if skip {
+                    continue;
+                }
+                for word in line.split(|ch: char| !is_simple_ident_char(ch)) {
+                    if let Some(name) = wanted.get(word) {
+                        if seen.insert(name) {
+                            candidates.entry(name).or_default().push(index);
+                        }
+                    }
+                }
+            }
+        }
+        sources.push(Some(source));
+    }
+    let mut definers: HashMap<String, PathBuf> = HashMap::new();
+    for name in &names {
+        let mut all: Vec<usize> = candidates.get(name.as_str()).cloned().unwrap_or_default();
+        if all.len() > 1 {
+            let wanted_one = [name.clone()];
+            all.retain(|index| {
+                sources[*index]
+                    .as_deref()
+                    .is_some_and(|source| source_might_define_requested_symbol(source, &wanted_one))
+            });
+        }
+        // A glob-re-exporting sibling is a candidate only when one of the
+        // modules it globs might define `name`. It used to be a candidate for
+        // EVERY name, so one `pub use abi.*` sibling made the package's bare
+        // `export file_exists` resolve to nothing (fail-closed: ambiguous).
+        // Unknown targets stay candidates for every name. A sibling that
+        // defines `name` itself is already in `all` from the line scan.
+        let wanted_one = [name.clone()];
+        let own = all.clone();
+        all.extend(matches_any.iter().copied().filter(|index| !own.contains(index)).filter(|index| {
+            match glob_reexport_sources.get(index) {
+                Some(Some(targets)) => targets
+                    .iter()
+                    .any(|target| source_might_define_requested_symbol(target, &wanted_one)),
+                _ => true,
+            }
+        }));
+        if let [only] = all.as_slice() {
+            definers.insert(name.clone(), siblings[*only].clone());
+        }
+    }
+    let definers = Rc::new(definers);
+    PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().insert(module_path.to_path_buf(), Rc::clone(&definers)));
+    Some(definers)
+}
+
+/// Sources of the modules a package sibling re-exports wholesale
+/// (`pub use m.*` / `export use m.*`), for `package_bare_export_definers`.
+/// `None` when the sibling does not parse or a target does not resolve: the
+/// caller then keeps the sibling a candidate for every name (fail-closed).
+/// A target that itself glob-re-exports matches any name in
+/// `source_might_define_requested_symbol`, so nesting stays conservative.
+fn glob_reexport_target_sources(sibling: &Path, source: &str) -> Option<Vec<String>> {
+    let module = Parser::new(source).parse().ok()?;
+    let base = sibling.parent().unwrap_or(Path::new("."));
+    let mut targets = Vec::new();
+    for item in &module.items {
+        let Node::ExportUseStmt(export_use) = item else {
+            continue;
+        };
+        if export_use.path.segments.is_empty() || !matches!(export_use.target, ImportTarget::Glob) {
+            continue;
+        }
+        let as_use = UseStmt {
+            span: export_use.span,
+            path: export_use.path.clone(),
+            target: ImportTarget::Glob,
+            is_type_only: false,
+            is_lazy: false,
+            attributes: Vec::new(),
+        };
+        let resolved = resolve_use_to_path(&as_use, base)?;
+        targets.push(fs::read_to_string(&resolved).ok()?);
+    }
+    if targets.is_empty() {
+        // The `.*` the caller saw is not a parsed glob re-export: unknown.
+        return None;
+    }
+    Some(targets)
+}
+
 fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str) -> String {
     format!(
         "{FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX}{}:{importer}{}:{local}{}:{source_owner}",
@@ -762,12 +982,108 @@ fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str)
     )
 }
 
+/// In an IMPORTED module, a bare top-level `NAME = value` whose name the module
+/// has not declared, assigned or `use`-imported earlier is an implicit
+/// DECLARATION owned by that module. Rewrite it to a `Let` (ALL_CAPS immutable,
+/// else mutable) on the module's own items, before any import is flattened in,
+/// so the flattener tags it with its owner like a `val`/`var`. Left as an
+/// `Assignment` it ran as a write into the flat namespace and hit whatever
+/// same-named global an earlier-flattened module put there ("cannot assign to
+/// const" in the interpreter, the foreign value on the JIT lane). See
+/// doc/08_tracking/bug/interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30.md
+fn declare_bare_top_level_assignments(items: &mut [Node]) {
+    let mut bound_names: HashSet<String> = HashSet::new();
+    for item in items.iter() {
+        match item {
+            Node::UseStmt(use_stmt) => {
+                collect_local_import_bindings(&use_stmt.target, &mut bound_names);
+            }
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                collect_local_import_bindings(&export_use.target, &mut bound_names);
+            }
+            Node::CommonUseStmt(common_use) => {
+                collect_local_import_bindings(&common_use.target, &mut bound_names);
+            }
+            Node::MultiUse(multi_use) => {
+                for (_, target) in &multi_use.imports {
+                    collect_local_import_bindings(target, &mut bound_names);
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in items.iter_mut() {
+        let declared = match &*item {
+            Node::Assignment(assign) => match (&assign.op, &assign.target) {
+                (simple_parser::ast::AssignOp::Assign, Expr::Identifier(name)) if !bound_names.contains(name) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            },
+            Node::Let(stmt) => {
+                crate::interpreter::visit_pattern_binding_names(&stmt.pattern, &mut |n| {
+                    bound_names.insert(n.to_string());
+                });
+                None
+            }
+            Node::Const(stmt) => {
+                bound_names.insert(stmt.name.clone());
+                None
+            }
+            Node::Static(stmt) => {
+                bound_names.insert(stmt.name.clone());
+                None
+            }
+            _ => None,
+        };
+        let Some(name) = declared else { continue };
+        let Node::Assignment(assign) = &*item else { continue };
+        let is_all_caps = name.chars().all(|c| c.is_uppercase() || c.is_numeric() || c == '_')
+            && name.chars().any(|c| c.is_alphabetic());
+        let mutability = if is_all_caps {
+            simple_parser::ast::Mutability::Immutable
+        } else {
+            simple_parser::ast::Mutability::Mutable
+        };
+        let declaration = Node::Let(simple_parser::ast::LetStmt {
+            span: assign.span,
+            pattern: simple_parser::ast::Pattern::Identifier(name.clone()),
+            ty: None,
+            value: Some(assign.value.clone()),
+            mutability,
+            storage_class: Default::default(),
+            is_ghost: false,
+            is_suspend: false,
+        });
+        bound_names.insert(name);
+        *item = declaration;
+    }
+}
+
+fn collect_local_import_bindings(target: &ImportTarget, out: &mut HashSet<String>) {
+    match target {
+        ImportTarget::Single(name) => {
+            out.insert(name.clone());
+        }
+        ImportTarget::Aliased { alias, .. } => {
+            out.insert(alias.clone());
+        }
+        ImportTarget::Group(targets) => {
+            for nested in targets {
+                collect_local_import_bindings(nested, out);
+            }
+        }
+        ImportTarget::Glob => {}
+    }
+}
+
 fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_path = normalize_path_key(module_path);
     let owner_name = owner_path.to_string_lossy();
     let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
     let mut items = Vec::new();
     let mut next_global_already_tagged = false;
+    let bare_export_definers = package_bare_export_definers(module_path, &module.items);
     for mut item in module.items {
         tag_node_function_owners(&mut item, &owner_name);
         if let Node::Const(marker) = &item {
@@ -786,7 +1102,9 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
 
         match item {
             Node::UseStmt(use_stmt) => {
-                append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
+                if !defer_lazy_import(&use_stmt, module_path) {
+                    append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
+                }
                 next_global_already_tagged = false;
             }
             Node::ExportUseStmt(export_use) => {
@@ -805,6 +1123,8 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                         attributes: export_use.attributes,
                     };
                     append_flattened_import_binding_markers(&mut items, &reexport_as_use, module_path, &owner_name);
+                } else if let Some(definers) = &bare_export_definers {
+                    append_package_bare_export_binding_markers(&mut items, &export_use, definers, &owner_name);
                 }
                 next_global_already_tagged = false;
             }
@@ -1349,7 +1669,26 @@ fn load_matching_package_siblings(
     for sibling_path in sibling_files {
         let imported =
             load_module_with_imports_internal(&sibling_path, visited, importing_capabilities, true, target_arch)?;
-        collected.extend(imported.items);
+        // These items are spliced under the package `__init__.spl`, whose
+        // strip pass would stamp IT as their owner. Stamp the declaring
+        // sibling first (the innermost tag wins), or a re-exported class is
+        // credited to two owners and renamed to an owner-exact symbol no
+        // scope table holds (bug: init bare-export class identity).
+        //
+        // The sibling's own `use` statements must be turned into import
+        // binding markers HERE, under the sibling's path. Left as `UseStmt`
+        // nodes, the package's strip pass recorded them as imports OF THE
+        // `__init__`: the sibling had no bindings at all ("neither defines
+        // nor imports" -> ambiguous call), and a sibling's `use std.io.{f}`
+        // overwrote the `__init__`'s own `export use m.{f}` edge.
+        // Bug: doc/08_tracking/bug/seed_jit_package_sibling_imports_attributed_to_init_2026-12-01.md
+        let sibling_owner = normalize_path_key(&sibling_path);
+        let sibling_owner = sibling_owner.to_string_lossy();
+        let mut items = strip_flattened_import_nodes(imported, &sibling_path).items;
+        for item in &mut items {
+            tag_node_function_owners(item, &sibling_owner);
+        }
+        collected.extend(items);
     }
 
     Ok(collected)
@@ -1820,6 +2159,157 @@ pub fn load_module_with_imports(path: &Path, visited: &mut HashSet<PathBuf>) -> 
     load_module_with_imports_for_target(path, visited, simple_common::target::TargetArch::host())
 }
 
+thread_local! {
+    /// Set while the interpreter lane, or the JIT lane's first attempt,
+    /// flattens its entry closure. Compile and native lanes need the whole
+    /// closure up front, so they keep loading `use lazy` imports eagerly.
+    static DEFER_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// JIT lane: defer only a `use lazy` its importer never names; a named one
+    /// is loaded in place, exactly as the eager load does.
+    static DEFER_ONLY_UNNAMED_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The names bound by every `use lazy` the current deferring load left
+    /// unloaded, from the entry and from nested modules (a nested module's
+    /// bare `UseStmt` does not survive flattening, so the JIT lane can only
+    /// see it here). A glob adds none; the JIT lane never defers one.
+    static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Modules the current deferring load parsed.
+    static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+    /// Set during `load_module_with_imports_reusing_parses`: these modules
+    /// take their already-printed parse from the cross-lane cache.
+    static REUSE_DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn defer_lazy_import(use_stmt: &UseStmt, importer: &Path) -> bool {
+    use_stmt.is_lazy
+        && DEFER_LAZY_IMPORTS.with(std::cell::Cell::get)
+        && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) && importer_names_lazy_binding(use_stmt, importer))
+}
+
+/// Does the importer's own text name a name this `use lazy` binds, outside
+/// its `use` lines? Errs toward yes: a glob, an unreadable file, and a comment,
+/// string or continuation line mentioning the name all count.
+fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
+    let Ok(source) = read_module_source_text_cached(importer) else {
+        return true;
+    };
+    let Some(names) = lazy_binding_names(use_stmt) else {
+        return true;
+    };
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("use ") || line.starts_with("export use "))
+        })
+        .any(|line| {
+            line.split(|c: char| !is_ident(c))
+                .any(|word| names.contains(&word))
+        })
+}
+
+/// The names a `use` binds in its importer: each group item (or its alias)
+/// plus the module's namespace name, or the single item / alias. `None` for a
+/// glob, whose names are unknown until its target is parsed.
+fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
+    let mut names: Vec<&str> = Vec::new();
+    match &use_stmt.target {
+        ImportTarget::Glob => return None,
+        ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+        ImportTarget::Group(items) => {
+            for item in items {
+                match item {
+                    ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+                    ImportTarget::Glob | ImportTarget::Group(_) => return None,
+                }
+            }
+            names.extend(use_stmt.path.segments.last().map(String::as_str));
+        }
+    }
+    Some(names)
+}
+
+/// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
+/// left in the module as a bare `UseStmt` -- its target file is not opened,
+/// parsed or flattened -- and the interpreter loads it on first use of a name
+/// it binds (interpreter_module/lazy_imports.rs).
+/// Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md
+pub fn load_module_with_imports_deferring_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<Module, CompileError> {
+    load_deferring_lazy(path, visited, false).map(|load| load.module)
+}
+
+/// Result of [`load_module_with_imports_deferring_unnamed_lazy`].
+pub struct DeferredLazyLoad {
+    pub module: Module,
+    /// The names bound by every `use lazy` left unloaded (entry and nested
+    /// modules).
+    pub deferred_names: HashSet<String>,
+    /// Every module parsed; hand it to
+    /// [`load_module_with_imports_reusing_parses`] for an eager reload.
+    pub parsed: HashSet<PathBuf>,
+}
+
+/// JIT lane load. A `use lazy` whose importer names a name it binds is loaded
+/// in place, as the eager load does; one its importer never names is left
+/// unloaded and reported, with every module parsed, so the caller can reload
+/// eagerly if some other module turns out to name it.
+pub fn load_module_with_imports_deferring_unnamed_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<DeferredLazyLoad, CompileError> {
+    load_deferring_lazy(path, visited, true)
+}
+
+fn load_deferring_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    only_unnamed: bool,
+) -> Result<DeferredLazyLoad, CompileError> {
+    struct Restore(bool, bool, HashSet<String>, HashSet<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
+            DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.set(self.1));
+            DEFERRED_LAZY_NAMES.with(|log| *log.borrow_mut() = std::mem::take(&mut self.2));
+            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.3));
+        }
+    }
+    let _restore = Restore(
+        DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)),
+        DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.replace(only_unnamed)),
+        DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
+    );
+    let module = load_module_with_imports(path, visited)?;
+    Ok(DeferredLazyLoad {
+        module,
+        deferred_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
+    })
+}
+
+/// Plain eager `load_module_with_imports`, after a deferring load of the same
+/// entry: each module in `parsed` reuses that pass's parse when the cross-lane
+/// cache still holds it for the same text, so it is neither parsed nor has
+/// its parser hints printed a second time. The result is the eager AST.
+pub fn load_module_with_imports_reusing_parses(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    parsed: HashSet<PathBuf>,
+) -> Result<Module, CompileError> {
+    struct Restore(HashSet<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REUSE_DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(REUSE_DEFERRED_PASS_PARSES.with(|set| set.replace(parsed)));
+    load_module_with_imports(path, visited)
+}
+
 /// Collect same-named struct/class field-layout variants from a flattened
 /// module, keyed by bare type name.
 ///
@@ -1893,7 +2383,9 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
     for item in &module.items {
         match item {
             Node::UseStmt(use_stmt) => {
-                append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
+                if !defer_lazy_import(use_stmt, path) {
+                    append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
+                }
             }
             Node::MultiUse(multi_use) => {
                 for (module_path, target) in &multi_use.imports {
@@ -2106,13 +2598,10 @@ fn warn_duplicate_private_signatures(module: &Module) {
     use std::sync::{Mutex, OnceLock};
 
     let mut by_name: HashMap<&str, Vec<(String, &str)>> = HashMap::new();
-    // Classes live in the same flat by-name registry as functions (see
-    // `classes.insert(c.name.clone(), ...)` in interpreter/node_exec.rs), so two
-    // co-loaded modules that each define a same-named class cross-dispatch method
-    // bodies onto instances of the wrong class. The symptom does NOT look like a
-    // collision — it reads as "method not found" or "no field named X" on a class
-    // that plainly has the member. See
-    // doc/08_tracking/bug/interp_class_name_collision_breaks_test_db_persistence_2026-08-10.md
+    // Same-named classes: both lanes give them owner-exact identities since
+    // 2026-11-27 (`hir::lower::module_lowering::flatten_struct_owner`), but the
+    // JIT does not check class identity in match patterns, so the collision is
+    // still reported (bug jit_pattern_same_name_class_identity_unchecked_2026_11_27).
     let mut classes_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for item in &module.items {
         match item {
@@ -2127,11 +2616,12 @@ fn warn_duplicate_private_signatures(module: &Module) {
                     .push((render_signature(f), function_owner_module(f)));
             }
             Node::Class(c) => {
-                // ClassDef itself carries no owner tag; its methods do (the flatten
-                // pass stamps every method via `tag_node_function_owners`), so the
-                // first method's owner attributes the class. A method-less class
-                // falls back to "<entry file>".
-                let owner = c.methods.first().map(function_owner_module).unwrap_or("<entry file>");
+                let owner = c
+                    .attributes
+                    .iter()
+                    .find_map(|a| a.name.strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+                    .or_else(|| c.methods.first().map(function_owner_module))
+                    .unwrap_or("<entry file>");
                 classes_by_name.entry(c.name.as_str()).or_default().push(owner);
             }
             _ => {}
@@ -2253,20 +2743,13 @@ fn warn_duplicate_private_signatures(module: &Module) {
         eprintln!("{summary}");
     }
 
-    // Class-name collisions. Unlike functions there is no signature to compare —
-    // the interpreter's class registry is keyed on the bare name alone, so ANY
-    // cross-module duplicate mis-dispatches. Always-on (not behind the same-sig
-    // env gate): the census of the whole repo is large, but co-loading into ONE
-    // flattened module is exactly the live, wrong-answer case. Warn once per
-    // (name, owner-set) per process. Same-file redefinition is left to local
+    // Class-name collisions co-loaded into ONE flattened module. Warn once per
+    // (name, owner-set) per process; same-file redefinition is left to local
     // redefinition checks.
     let mut class_names: Vec<&str> = classes_by_name.keys().copied().collect();
     class_names.sort();
     for name in class_names {
         let entries = &classes_by_name[name];
-        if entries.len() < 2 {
-            continue;
-        }
         let mut owners: Vec<&str> = entries.clone();
         owners.sort();
         owners.dedup();
@@ -2280,15 +2763,15 @@ fn warn_duplicate_private_signatures(module: &Module) {
             }
         }
         eprintln!(
-            "warning: class `{}` has {} co-compiled definitions across {} modules; the \
-             interpreter resolves class members by NAME across modules, so method bodies \
-             from one definition execute against instances of the other — the failure reads \
-             as `method not found` or `no field named ...` on a class that has the member. \
-             Defined in: {}. Rename one of the classes to a unique name. \
+            "warning: class `{}` has {} co-compiled definitions across {} modules; each is \
+             identified by its owner module, but a JIT `match` pattern naming `{}` does not \
+             check the owner and can match the other module's instance. Defined in: {}. \
+             Rename one of the classes to a unique name. \
              [compiler_cross_module_private_symbol_collision]",
             name,
             entries.len(),
             owners.len(),
+            name,
             owners.join(", "),
         );
     }
@@ -2783,6 +3266,7 @@ thread_local! {
 /// served stale.
 pub fn clear_module_source_text_cache() {
     MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow_mut().clear());
+    PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().clear());
 }
 
 /// Read `path` (already canonicalized by the caller) once per process,
@@ -2849,15 +3333,31 @@ fn load_module_with_imports_internal(
             source = lenient;
         }
     }
-    let mut parser = simple_parser::Parser::new(&source);
-    let mut module = parser
-        .parse()
-        .map_err(|e| CompileError::Parse(format!("in {}: {e}", crate::display_path::display_path(&path))))?;
-    // Hand this parse to the cross-lane cache so HIR import loading does not
-    // parse the same file again (375 second parses on the web renderer).
-    if let Some(raw) = raw_source {
-        crate::interpreter::shared_source_seed(&path, raw, &source, &module);
-    }
+    // The JIT lane's eager reload after a deferring pass reuses the parse that
+    // pass made of this module (its hints were printed then).
+    let reused = raw_source
+        .as_deref()
+        .filter(|_| REUSE_DEFERRED_PASS_PARSES.with(|set| set.borrow().contains(&path)))
+        .and_then(|raw| crate::interpreter::shared_source_reuse(&path, raw, &source));
+    let mut parser = None;
+    let mut module = match reused {
+        Some(module) => module,
+        None => {
+            let module = parser
+                .insert(simple_parser::Parser::new(&source))
+                .parse()
+                .map_err(|e| CompileError::Parse(format!("in {}: {e}", crate::display_path::display_path(&path))))?;
+            // Hand this parse to the cross-lane cache so HIR import loading does not
+            // parse the same file again (375 second parses on the web renderer).
+            if let Some(raw) = raw_source {
+                crate::interpreter::shared_source_seed(&path, raw, &source, &module);
+            }
+            if DEFER_LAZY_IMPORTS.with(std::cell::Cell::get) {
+                DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
+            }
+            module
+        }
+    };
     crate::pipeline::cfg_strip::strip_inactive_cfg_arch_fns(&mut module, target_arch);
     // Private fn names must be known before any importer's flattened top-level
     // initializer runs, and to the JIT lane, which never runs the interpreter
@@ -2870,8 +3370,14 @@ fn load_module_with_imports_internal(
     // Reject it for every loaded module (entry and imports) so the loss is loud.
     reject_captured_local_writes(&module, &path)?;
 
+    if importing_capabilities.is_some() {
+        declare_bare_top_level_assignments(&mut module.items);
+    }
+
     // Display error hints (warnings, etc.) from parser
-    display_parser_hints(&parser, &source, &path);
+    if let Some(parser) = &parser {
+        display_parser_hints(parser, &source, &path);
+    }
 
     // Auto-import std.shell.* for .shs files
     if path.extension().and_then(|e| e.to_str()) == Some("shs") {
@@ -2895,10 +3401,25 @@ fn load_module_with_imports_internal(
     let mut items = Vec::new();
     for item in module.items {
         if let Node::UseStmt(use_stmt) = &item {
+            if defer_lazy_import(use_stmt, &path) {
+                // Interpreter lane: keep the bare `use lazy`; the target is
+                // neither resolved nor parsed until first use.
+                if let Some(names) = lazy_binding_names(use_stmt) {
+                    DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                }
+                items.push(item);
+                continue;
+            }
             if let Some(resolved) = resolve_use_to_path(use_stmt, path.parent().unwrap_or(Path::new("."))) {
                 // The JIT lane never runs the interpreter loader, so apply its
                 // unprovided braced-use rule here (same message / strict outcome).
-                crate::interpreter::interpreter_module::check_unprovided_use_in_resolved_module(use_stmt, &path, &resolved)?;
+                // When the import is loaded below, check AFTER loading it: the
+                // load seeds the shared parse cache the check reads, so the
+                // check reuses that AST instead of parsing the module a second
+                // time (141 ms of 1.55 s on a 79-module closure, 2026-11-28).
+                if !flatten_imports {
+                    crate::interpreter::interpreter_module::check_unprovided_use_in_resolved_module(use_stmt, &path, &resolved)?;
+                }
                 if flatten_imports {
                     let flatten_this_import = should_flatten_import(use_stmt, &source, &resolved, path.parent().unwrap_or(Path::new(".")));
                     let mut imported = load_module_with_imports_internal(
@@ -2908,6 +3429,7 @@ fn load_module_with_imports_internal(
                         flatten_this_import,
                         target_arch,
                     )?;
+                    crate::interpreter::interpreter_module::check_unprovided_use_in_resolved_module(use_stmt, &path, &resolved)?;
                     if flatten_this_import && resolved.file_name().is_some_and(|name| name == "__init__.spl") {
                         imported.items.extend(load_matching_package_siblings(
                             &resolved,
@@ -3497,6 +4019,107 @@ mod tests {
         fs::write(&aliased, "use sem.pkg_c.facade_g as g3\n\nfn main():\n    print(\"{g3(2)}\")\n").unwrap();
         let aliased_jit = load_module_with_imports(&aliased, &mut HashSet::new()).unwrap();
         assert!(has_facade(&aliased_jit), "`use pkg.sym as alias` flattens like `use pkg.{{sym as alias}}`");
+    }
+
+    /// The interpreter lane leaves a `use lazy` target unopened (a broken file
+    /// is never parsed) and keeps the bare `UseStmt` for the interpreter to
+    /// register; every other lane still flattens it eagerly.
+    /// See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
+    #[test]
+    fn use_lazy_target_is_not_parsed_on_the_interpreter_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
+        fs::write(temp.path().join("lazy_ok.spl"), "pub fn lazy_f() -> i64:\n    1\n").unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(
+            &entry,
+            "use lazy lazy_broken.{broken}\nuse lazy lazy_ok.{lazy_f}\n\nfn main() -> i64:\n    0\n",
+        )
+        .unwrap();
+        clear_module_source_text_cache();
+
+        let deferred = load_module_with_imports_deferring_lazy(&entry, &mut HashSet::new())
+            .expect("a lazy target must not be parsed on the interpreter lane");
+        assert!(
+            !deferred.items.iter().any(|i| matches!(i, Node::Function(f) if f.name == "lazy_f")),
+            "lazy target must not be flattened"
+        );
+        let kept = deferred
+            .items
+            .iter()
+            .filter(|i| matches!(i, Node::UseStmt(u) if u.is_lazy))
+            .count();
+        assert_eq!(kept, 2, "both bare `use lazy` statements stay for the interpreter");
+
+        assert!(
+            load_module_with_imports(&entry, &mut HashSet::new()).is_err(),
+            "the compile lane still loads `use lazy` eagerly"
+        );
+    }
+
+    /// The JIT lane sees every deferred `use lazy`, including a nested
+    /// module's, whose bare `UseStmt` does not survive flattening.
+    #[test]
+    fn deferring_load_logs_entry_and_nested_lazy_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
+        fs::write(
+            temp.path().join("mid.spl"),
+            "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
+        )
+        .unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use mid.{mid_ok}\nuse lazy lazy_broken.{broken as b2}\n\nfn main() -> i64:\n    mid_ok()\n").unwrap();
+        clear_module_source_text_cache();
+
+        let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new())
+            .expect("a lazy target must not be parsed while deferring");
+        let module = load.module;
+        assert_eq!(load.parsed.len(), 2, "entry and mid were parsed, the lazy target was not");
+        let mut names: Vec<_> = load.deferred_names.into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["b2", "broken", "lazy_broken"], "entry and nested `use lazy` names are both logged");
+        assert_eq!(
+            module.items.iter().filter(|i| matches!(i, Node::UseStmt(u) if u.is_lazy)).count(),
+            1,
+            "only the entry's bare `use lazy` survives flattening"
+        );
+        let plain = temp.path().join("plain.spl");
+        fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
+        let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
+        assert!(again.deferred_names.is_empty(), "each load starts from an empty log");
+    }
+
+    /// The JIT lane's eager reload after a deferring pass reuses that pass's
+    /// parses and must still produce exactly the plain eager AST.
+    #[test]
+    fn reload_reusing_deferred_parses_equals_eager_load() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("heavy.spl"), "pub fn heavy_value() -> i64:\n    7\n").unwrap();
+        fs::write(
+            temp.path().join("mid.spl"),
+            "use lazy heavy.{heavy_value}\n\npub fn mid_on() -> i64:\n    heavy_value()\n",
+        )
+        .unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use mid.{mid_on}\nuse lazy heavy.{heavy_value as hv}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
+        clear_module_source_text_cache();
+
+        let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
+        let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
+        assert_eq!(first.deferred_names.len(), 2, "mid names heavy_value (loaded in place); the entry never names `hv`");
+        let reloaded =
+            load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
+        assert_eq!(format!("{reloaded:?}"), format!("{eager:?}"));
+
+        // A closure whose every `use lazy` is named by its importer loads in
+        // one pass, exactly as the eager load does.
+        let named = temp.path().join("named.spl");
+        fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
+        let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
+        let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
+        assert!(split.deferred_names.is_empty());
+        assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 
     /// Ordering pin for the fix above: a same-named `<pkg>.spl` file next to a
@@ -4856,5 +5479,88 @@ pub fn top_fn(arg: i64):
                 "must match `{present}`"
             );
         }
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_ignores_bare_local_export() {
+        let mut module = simple_parser::Parser::new("export MY_CONST\nMY_CONST = 7\n")
+            .parse()
+            .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        let let_stmt = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Node::Let(stmt) => Some(stmt),
+                _ => None,
+            })
+            .expect("bare local export must not prevent rewriting MY_CONST = 7 to Let");
+        assert!(matches!(
+            &let_stmt.pattern,
+            simple_parser::ast::Pattern::Identifier(name) if name == "MY_CONST"
+        ));
+        assert_eq!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable);
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_uses_alias_not_original_for_aliased_import() {
+        let mut module = simple_parser::Parser::new(
+            "use val_owner.{BMC_BLOCK_KIND as OTHER_KIND}\nBMC_BLOCK_KIND = 9\nOTHER_KIND = 10\n",
+        )
+        .parse()
+        .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        assert!(
+            matches!(
+                &module.items[1],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "BMC_BLOCK_KIND")
+                        && stmt.mutability == simple_parser::ast::Mutability::Immutable
+            ),
+            "unaliased original name BMC_BLOCK_KIND must be declared locally, got {:?}",
+            module.items[1]
+        );
+        assert!(
+            matches!(
+                &module.items[2],
+                Node::Assignment(assign)
+                    if matches!(&assign.target, Expr::Identifier(n) if n == "OTHER_KIND")
+            ),
+            "bound alias OTHER_KIND must stay an Assignment, got {:?}",
+            module.items[2]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_tracks_common_use_and_multi_use_bindings() {
+        let mut module = simple_parser::Parser::new(
+            "common use pkg.a.{SHARED_VAR}\nuse pkg.a.FIRST_VAR, pkg.b.SECOND_VAR\nSHARED_VAR = 1\nFIRST_VAR = 2\nSECOND_VAR = 3\nLOCAL_ONLY = 4\n",
+        )
+        .parse()
+        .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        for (idx, expected_name) in [(2, "SHARED_VAR"), (3, "FIRST_VAR"), (4, "SECOND_VAR")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Assignment(assign)
+                        if matches!(&assign.target, Expr::Identifier(n) if n == expected_name)
+                ),
+                "imported `{expected_name}` at item {idx} must stay Assignment, got {:?}",
+                module.items[idx]
+            );
+        }
+        assert!(
+            matches!(
+                &module.items[5],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "LOCAL_ONLY")
+            ),
+            "unbound LOCAL_ONLY must rewrite to Let, got {:?}",
+            module.items[5]
+        );
     }
 }

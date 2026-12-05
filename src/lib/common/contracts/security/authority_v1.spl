@@ -1,0 +1,193 @@
+# Pure Security Authority Contracts (Phase 0)
+#
+# Immutable semantic IDs, wire-versioning descriptors, audit durability
+# obligations, and the four distinct non-interconvertible authority objects:
+#   1. IdentityEvidenceV1
+#   2. AuthenticatedSessionV1
+#   3. CredentialLeaseV1
+#   4. ExecutionPermitV1
+# Plus GateDescriptorV1 (decoupled from compiler MIR join-point types) and
+# AuthorizationDenialV1.
+#
+# Pure domain/contracts only: no OS IO, FFI, or compiler dependencies.
+
+# Wire-version descriptor for security contracts and protocol frames.
+struct SecurityWireVersionV1:
+    major: i64
+    minor: i64
+    schema: text
+
+impl SecurityWireVersionV1:
+    static fn v1() -> SecurityWireVersionV1:
+        SecurityWireVersionV1(
+            major: 1,
+            minor: 0,
+            schema: "simple.security.authority.v1"
+        )
+
+    fn is_compatible_with(other: SecurityWireVersionV1) -> bool:
+        self.major == other.major and self.minor >= other.minor and self.schema == other.schema
+
+# Explicit audit durability obligation attached to privileged operations.
+enum AuditDurabilityObligation:
+    Buffered
+    DurableIntentBeforeEffect
+    DurableReceiptRequired
+
+# Immutable semantic identity wrappers (distinct types, not plain text).
+struct RealmId:
+    value: text
+
+impl RealmId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct PrincipalId:
+    value: text
+
+impl PrincipalId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct DeviceId:
+    value: text
+
+impl DeviceId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct HostId:
+    value: text
+
+impl HostId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct WorkloadId:
+    value: text
+
+impl WorkloadId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct ClientId:
+    value: text
+
+impl ClientId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+struct SessionId:
+    value: text
+
+impl SessionId:
+    fn is_empty() -> bool:
+        self.value == ""
+
+# Object 1: Verified identity evidence produced by protocol verification.
+# Does not by itself grant an authenticated session, lease, or permit.
+struct IdentityEvidenceV1:
+    realm: RealmId
+    principal: PrincipalId
+    issuer: text
+    subject: text
+    verified_at_ms: i64
+    assurance: text
+
+impl IdentityEvidenceV1:
+    fn is_valid() -> bool:
+        (not self.realm.is_empty()) and (not self.principal.is_empty()) and self.issuer != "" and self.subject != "" and self.verified_at_ms > 0
+
+# Object 2: Authenticated session bound to realm, principal, device, and generations.
+struct AuthenticatedSessionV1:
+    session_id: SessionId
+    realm: RealmId
+    principal: PrincipalId
+    device_id: DeviceId
+    session_generation: i64
+    policy_revision: i64
+    expires_at_ms: i64
+    revoked: bool
+    assurance: text
+
+impl AuthenticatedSessionV1:
+    fn is_active_at(now_ms: i64, expected_generation: i64, min_policy_revision: i64) -> bool:
+        if self.revoked:
+            return false
+        if self.session_id.is_empty() or self.realm.is_empty() or self.principal.is_empty():
+            return false
+        if self.expires_at_ms <= now_ms:
+            return false
+        if self.session_generation != expected_generation:
+            return false
+        if self.policy_revision < min_policy_revision:
+            return false
+        true
+
+# Object 3: Purpose-scoped credential lease bound to an active session generation.
+struct CredentialLeaseV1:
+    lease_id: text
+    session_id: SessionId
+    session_generation: i64
+    target: text
+    purpose: text
+    audience: text
+    scope: text
+    expires_at_ms: i64
+
+impl CredentialLeaseV1:
+    fn is_valid_at(now_ms: i64, active_session_gen: i64, expected_purpose: text) -> bool:
+        if self.lease_id == "" or self.session_id.is_empty():
+            return false
+        if self.expires_at_ms <= now_ms:
+            return false
+        if self.session_generation != active_session_gen:
+            return false
+        if self.purpose != expected_purpose:
+            return false
+        true
+
+# Object 4: Single-operation or bounded execution permit returned by AuthorizationKernel.
+struct ExecutionPermitV1:
+    permit_id: text
+    operation: text
+    resource: text
+    principal: PrincipalId
+    session_id: SessionId
+    session_generation: i64
+    policy_revision: i64
+    expires_at_ms: i64
+    durability: AuditDurabilityObligation
+
+impl ExecutionPermitV1:
+    fn is_valid_at(now_ms: i64, active_session_gen: i64, active_policy_rev: i64, required_operation: text, required_resource: text) -> bool:
+        if self.permit_id == "" or self.principal.is_empty() or self.session_id.is_empty():
+            return false
+        if self.expires_at_ms <= now_ms:
+            return false
+        if self.session_generation != active_session_gen:
+            return false
+        if self.policy_revision != active_policy_rev:
+            return false
+        if self.operation != required_operation:
+            return false
+        if self.resource != "*" and self.resource != required_resource:
+            return false
+        true
+
+# Runtime gate descriptor decoupled from compiler-owned MirJoinPoint types.
+struct GateDescriptorV1:
+    module_path: text
+    function_name: text
+    required_capability: text
+    resource_scope: text
+    requires_auth: bool
+    durability: AuditDurabilityObligation
+
+# Structured authorization denial returned by policy admission and gates.
+struct AuthorizationDenialV1:
+    code: text
+    reason: text
+    operation: text
+    resource: text
+    policy_revision: i64

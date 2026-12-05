@@ -6,6 +6,9 @@ use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_load_v2}
 use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1,
     scv_gateway_bearer_valid_v1, scv_gateway_bearer_load_v1}
 use app.scv.gateway_publish_service_v2.{scv_gateway_publish_serve_v2}
+use app.scv.gateway_publish_client_v2.{scv_gateway_publish_client_command_v2,
+    scv_gateway_publish_client_help_v2}
+use app.scv.gateway_service_v1.{scv_gateway_tls_server_supported_v1}
 
 pub struct ScvGatewayPublishCommandResultV2:
     exit_code: i64
@@ -21,16 +24,22 @@ fn _scv_gateway_publish_command_result_v2(code: i64, status: text, detail: text)
         output: sdn_encode_canonical(SdnValue.Dict(fields)))
 
 pub fn scv_gateway_publish_command_help_v2() -> text:
-    "scv gateway publish-serve --config <native.sdn> --development-loopback --reason <audit reason> (host policy, loopback development only; production TLS unavailable)"
+    "scv gateway publish-serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason>; " + scv_gateway_publish_client_help_v2()
 
 pub fn scv_gateway_publish_command_v2(args: [text]) -> ScvGatewayPublishCommandResultV2:
     if args.len() == 0 or (args.len() == 1 and args[0] == "--help"):
         return _scv_gateway_publish_command_result_v2(0, "usage", scv_gateway_publish_command_help_v2())
+    if ["prepare", "reconcile", "topic", "publish", "landing-reconcile"].contains(args[0]):
+        val client_res = scv_gateway_publish_client_command_v2(args)
+        return ScvGatewayPublishCommandResultV2(exit_code: client_res.exit_code, output: client_res.output)
     if args[0] != "serve":
         return _scv_gateway_publish_command_result_v2(1, "invalid_request", scv_gateway_publish_command_help_v2())
     var config_path = ""
     var reason = ""
+    var tls_cert = ""
+    var tls_key = ""
     var development = false
+    var tls_proxy = false
     var index = 1
     while index < args.len():
         if args[index] == "--config" and config_path == "" and index + 1 < args.len():
@@ -39,15 +48,27 @@ pub fn scv_gateway_publish_command_v2(args: [text]) -> ScvGatewayPublishCommandR
         elif args[index] == "--reason" and reason == "" and index + 1 < args.len():
             reason = args[index + 1]
             index = index + 2
+        elif args[index] == "--tls-cert" and tls_cert == "" and index + 1 < args.len():
+            tls_cert = args[index + 1]
+            index = index + 2
+        elif args[index] == "--tls-key" and tls_key == "" and index + 1 < args.len():
+            tls_key = args[index + 1]
+            index = index + 2
         elif args[index] == "--development-loopback" and not development:
             development = true
+            index = index + 1
+        elif args[index] == "--tls-terminated-proxy" and not tls_proxy:
+            tls_proxy = true
             index = index + 1
         else:
             return _scv_gateway_publish_command_result_v2(1, "invalid_request",
                 "Unknown, missing or duplicate gateway publish argument")
-    if not development:
+    if (tls_cert != "" or tls_key != "") and not scv_gateway_tls_server_supported_v1():
         return _scv_gateway_publish_command_result_v2(1, "tls_unavailable",
-            "Production service refused: native TLS owner is not qualified; development requires loopback and an audit reason")
+            "Native TLS server stream is unavailable (GAP-TLS-3); use --tls-terminated-proxy on 127.0.0.1 with --reason")
+    if not development and not tls_proxy:
+        return _scv_gateway_publish_command_result_v2(1, "tls_unavailable",
+            "Production service refused: native TLS owner is not qualified; development requires loopback or --tls-terminated-proxy and an audit reason")
     if config_path == "" or reason == "":
         return _scv_gateway_publish_command_result_v2(1, "invalid_request", scv_gateway_publish_command_help_v2())
     val loaded = match scv_gateway_publish_config_load_v2(config_path):
@@ -66,7 +87,8 @@ pub fn scv_gateway_publish_command_v2(args: [text]) -> ScvGatewayPublishCommandR
     if not scv_gateway_bearer_valid_v1(token):
         return _scv_gateway_publish_command_result_v2(1, "credential_unavailable",
             "Configured gateway credential is invalid")
-    match scv_gateway_publish_serve_v2(loaded.gateway, loaded.policy, token, development, reason):
+    val effective_reason = if tls_proxy and not development: "tls-terminated-proxy: " + reason else: reason
+    match scv_gateway_publish_serve_v2(loaded.gateway, loaded.policy, token, true, effective_reason):
         case Err(_): _scv_gateway_publish_command_result_v2(1, "service_refused",
             "Loopback publish service stopped with an error; inspect host logs for the operation outcome")
         case Ok(_): _scv_gateway_publish_command_result_v2(0, "stopped",

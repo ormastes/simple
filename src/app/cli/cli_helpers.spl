@@ -7,9 +7,14 @@
 # - sdn_line_indent, strip_sdn_quotes: SDN helpers
 # - check_self_contained: Self-contained binary detection
 
-use app.io.mod (file_exists, file_read, dir_create, cwd, env_get, shell, file_size_raw, path_basename)
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_size_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use std.nogc_sync_mut.io.env_ops.{cwd, env_get}
+use std.nogc_sync_mut.io.sysinfo_ops.{path_basename}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use app.io.mod.{ProcessResult}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_seek, io_file_close}
+use std.nogc_sync_mut.io.file_bytes.{file_read_borrowed_bytes}
+use app.io._CliCommands.sdn_config_reader.{run_read_sdn_run_config}
 use app.cli.help_surface_inventory.{
     cli_surface_snapshot_v1,
 }
@@ -356,29 +361,7 @@ fn handle_init(args: [text]) -> i64:
     return 0
 
 fn read_sdn_run_config() -> text:
-    val current_dir = cwd()
-    val sdn_path = "{current_dir}/simple.sdn"
-    if not file_exists(sdn_path):
-        return ""
-    val content = file_read(sdn_path)
-    if content == "":
-        return ""
-    # Simple line-based parsing for execution.run-config
-    var in_execution = false
-    val lines = content.split("\n")
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed == "" or trimmed.starts_with("#"):
-            continue
-        val indent = sdn_line_indent(line)
-        if indent == 0 and trimmed.ends_with(":"):
-            in_execution = trimmed == "execution:"
-            continue
-        if in_execution and indent >= 2:
-            if trimmed.starts_with("run-config:"):
-                val value = trimmed[11:].trim()
-                return strip_sdn_quotes(value)
-    ""
+    run_read_sdn_run_config("simple.sdn")
 
 fn sdn_line_indent(line: text) -> i64:
     var count = 0
@@ -416,20 +399,23 @@ fn check_self_contained() -> bool:
     if size < 33:
         return false
 
-    # Read last 4 bytes to check magic "SMFE" (83 77 70 69)
+    # Read 32-byte trailer in-process and check magic "SMFE" (83 77 70 69)
     val trailer_offset = size - 32
-    val strip_ws = " " + "\n"
-    val magic_result = shell("dd if='{exe_path}' bs=1 skip={trailer_offset} count=4 2>/dev/null | od -A n -t x1 | tr -d '{strip_ws}'")
-    if magic_result.exit_code != 0:
+    val fd = io_file_open(exe_path, 0)
+    if fd < 0:
         return false
-
-    val magic_hex = magic_result.stdout.replace("\n", "")
-    if magic_hex != "534d4645":
+    val seek_pos = io_file_seek(fd, trailer_offset, 0)
+    if seek_pos < 0:
+        val _ = io_file_close(fd)
         return false
-
-    # This is a self-contained binary - extract SMF offset and size from trailer
-    val trailer_result = shell("dd if='{exe_path}' bs=1 skip={trailer_offset} count=32 2>/dev/null | od -A n -t x1 | tr -d '{strip_ws}'")
-    if trailer_result.exit_code != 0:
+    val trailer_res = file_read_borrowed_bytes(fd, 32)
+    val _ = io_file_close(fd)
+    val trailer = match trailer_res:
+        case Ok(bytes): bytes
+        case Err(_): return false
+    if trailer.len() != 32:
+        return false
+    if trailer[0] != 83u8 or trailer[1] != 77u8 or trailer[2] != 70u8 or trailer[3] != 69u8:
         return false
 
     eprint("[WARNING] SMF loader not yet available in Simple; cannot load embedded SMF directly")

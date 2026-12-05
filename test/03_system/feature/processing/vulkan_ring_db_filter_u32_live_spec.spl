@@ -1,0 +1,60 @@
+use std.spec.{describe, it, expect, fail}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+
+describe "Vulkan ring-owned prepared U32 scan":
+    it "holds the selected generation through readback and releases it only after close":
+        expect(vulkan_init()).to_equal(true)
+        val device = vulkan_get_device()
+        val scan = ProcessingVulkanRingScan.open()
+        expect(scan.prepare(0).unwrap_err()).to_equal("vulkan-ring-bound-physical-device-required")
+        expect(scan.prepare(device).unwrap()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+        val filter = processing_ir_db_filter_u32(
+            [0xffffffffu32, 2u32, 0x80000000u32, 0xfffffffeu32, 3u32, 0x80000000u32],
+            0x80000000u32, 0xfffffffeu32)
+        val ticket = match scan.submit(filter):
+            case ProcessingVulkanRingScanOutcome.Pending(token): token
+            case _: 0
+        expect(ticket).to_be_greater_than(0)
+        match scan.submit(filter):
+            case ProcessingVulkanRingScanOutcome.Rejected(reason):
+                expect(reason).to_equal("vulkan-ring-scan-not-ready")
+            case _: fail("private scan storage was reused before retirement")
+        var observed = scan.observe(ticket)
+        var attempts = 0
+        var pending = true
+        while pending and attempts < 200000:
+            match observed:
+                case ProcessingVulkanRingScanOutcome.Pending(_): observed = scan.observe(ticket)
+                case _: pending = false
+            attempts = attempts + 1
+        match observed:
+            case ProcessingVulkanRingScanOutcome.Completed(result):
+                expect(result.row_ids).to_equal([2, 3, 5])
+                expect(result.device_uuid.len()).to_equal(32)
+                expect(result.driver_uuid.len()).to_equal(32)
+            case _: fail("no authoritative ring scan readback")
+        match scan.observe(ticket):
+            case ProcessingVulkanRingScanOutcome.Rejected(reason):
+                expect(reason).to_equal("vulkan-ring-scan-stale-ticket")
+            case _: fail("duplicate result publication")
+        expect(scan.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
+
+    it "closes an unobserved submission without publishing its output":
+        expect(vulkan_init()).to_equal(true)
+        val scan = ProcessingVulkanRingScan.open()
+        expect(scan.prepare(vulkan_get_device()).unwrap()).to_equal(true)
+        val filter = processing_ir_db_filter_u32([0u32, 1u32, 2u32], 1u32, 2u32)
+        val ticket = match scan.submit(filter):
+            case ProcessingVulkanRingScanOutcome.Pending(token): token
+            case _: 0
+        expect(ticket).to_be_greater_than(0)
+        expect(scan.shutdown()).to_equal(true)
+        match scan.observe(ticket):
+            case ProcessingVulkanRingScanOutcome.Rejected(reason):
+                expect(reason).to_equal("vulkan-ring-scan-stale-ticket")
+            case _: fail("discarded submission published an output")
+        expect(vulkan_shutdown()).to_equal(true)

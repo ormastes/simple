@@ -1,0 +1,37 @@
+# Purpose: Target semantic check hook decoupling specification.
+# Verifies core TargetSemanticCheckRegistry operates without GPU imports and
+# fails closed when no target hook is registered, while gpu_checker plugs in
+# cleanly via register_gpu_semantic_checks.
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.semantics.target_semantic_hook.{TargetSemanticCheckRegistry}
+use compiler.semantics.gpu_checker.{register_gpu_semantic_checks}
+
+describe "TargetSemanticCheckRegistry decoupling seam":
+    it "fails closed when no GPU semantic hook is registered":
+        val reg = TargetSemanticCheckRegistry.empty()
+        expect(reg.has_target_family("gpu")).to_equal(false)
+        val diags = reg.check_kernel_target("gpu", "cuda", 10)
+        expect(diags.len()).to_equal(1)
+        expect(diags[0].code).to_equal("TARGET-E-NO-HOOK")
+        expect(reg.is_allowed_intrinsic("gpu", "gpu_thread_id_x")).to_equal(false)
+
+    it "delegates kernel target, param, backend order, and intrinsic checks once gpu hook is registered":
+        var reg = TargetSemanticCheckRegistry.empty()
+        expect(register_gpu_semantic_checks(reg)).to_equal(true)
+        expect(reg.has_target_family("gpu")).to_equal(true)
+
+        expect(reg.check_kernel_target("gpu", "cuda", 5).len()).to_equal(0)
+        expect(reg.check_kernel_target("gpu", "directx", 5)[0].code).to_equal("GPU-E-TARGET")
+        expect(reg.check_kernel_param("gpu", "x", "f32", 6).len()).to_equal(0)
+        expect(reg.check_kernel_param("gpu", "s", "text", 6)[0].code).to_equal("GPU-E-PARAM")
+        expect(reg.check_backend_order("gpu", "cuda,vulkan", 7).len()).to_equal(0)
+        expect(reg.check_backend_order("gpu", "cuda,directx", 7)[0].code).to_equal("GPU-E-BACKEND-ORDER")
+        expect(reg.is_allowed_intrinsic("gpu", "gpu_thread_id_x")).to_equal(true)
+        expect(reg.is_allowed_intrinsic("gpu", "rt_file_read_text")).to_equal(false)
+
+    it "keeps 35.semantics/__init__.spl free of eager gpu_checker re-exports":
+        val init_src = file_read("src/compiler/35.semantics/__init__.spl")
+        expect(init_src).to_contain("target_semantic_hook")
+        expect(init_src.contains("compiler.semantics.gpu_checker")).to_equal(false)

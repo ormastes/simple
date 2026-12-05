@@ -1,0 +1,98 @@
+# Purpose and audience: unit specification for slim hosted shs (`HostedShell`) POSIX parity and minimal-closure isolation.
+# @req REQ-SHS-HOST-PARITY-SLIM
+# architecture: doc/05_design/pty_shell_kinds_shs_default.md
+
+use std.spec
+use std.spec.step
+use os.apps.shell.hosted_shell.{HostedShell}
+use os.apps.shell.shell_parse.{shell_parse_command, shell_has_pipeline, shell_expr_eval}
+use std.nogc_sync_mut.io_runtime.{file_read_result, file_write, dir_create, cwd_process}
+
+fn _fixture_dir() -> text:
+    val dir = cwd_process() + "/build/hosted_shell_spec"
+    val _made = dir_create(dir, true)
+    val _w = file_write(dir + "/sample.txt", "hosted-shs-line\n")
+    dir
+
+fn _run(shell: HostedShell, line: text) -> text:
+    val _drain = shell.take_remote_output()
+    val _alive = shell.feed_remote_input(line + "\n")
+    shell.take_remote_output()
+
+describe "slim hosted shs (HostedShell)":
+    it "emits banner, runs expr, pwd, cd, echo, quoting, and exit cleanly":
+        val dir = _fixture_dir()
+        var shell = HostedShell.hosted_on_host()
+        expect(shell.hosted).to_equal(true)
+        expect(shell.take_remote_output()).to_contain("SimpleOS Shell")
+        expect(shell.cwd).to_equal(cwd_process())
+
+        step("evaluate built-in expr and quoting")
+        expect(_run(shell, "expr 40 + 2")).to_contain("42")
+        expect(shell.last_exit_code).to_equal(0)
+        expect(_run(shell, "echo \"hello world\" 'single' a\\ b")).to_contain("hello world single a b")
+
+        step("cd into fixture, list, cat, and cd back")
+        val _cd = _run(shell, "cd build/hosted_shell_spec")
+        expect(shell.cwd).to_equal(dir)
+        expect(_run(shell, "pwd")).to_contain(dir)
+        expect(_run(shell, "ls")).to_contain("sample.txt")
+        expect(_run(shell, "cat sample.txt")).to_contain("hosted-shs-line")
+        val _back = _run(shell, "cd ../..")
+        expect(cwd_process()).to_equal(shell.cwd)
+
+        step("exit stops the hosted shell with logout")
+        val _drain = shell.take_remote_output()
+        val alive = shell.feed_remote_input("exit\n")
+        expect(alive).to_equal(false)
+        expect(shell.running).to_equal(false)
+        expect(shell.take_remote_output()).to_contain("logout")
+
+    it "expands $VAR, supports &&/|| chains, executes host programs, and refuses unsupported pipes/redirects":
+        var shell = HostedShell.hosted_on_host()
+        val _e = _run(shell, "export SHS_SLIM_TEST_VAR=slim-ok")
+        expect(_run(shell, "echo val=$SHS_SLIM_TEST_VAR")).to_contain("val=slim-ok")
+        expect(_run(shell, "sh -c 'printenv SHS_SLIM_TEST_VAR'")).to_contain("slim-ok")
+        expect(_run(shell, "false && echo nope || echo fallback")).to_contain("fallback")
+
+        val _x = _run(shell, "sh -c 'exit 4'")
+        expect(shell.last_exit_code).to_equal(4)
+        expect(_run(shell, "no_such_cmd_slim_shs_xyz")).to_contain("command not found")
+        expect(shell.last_exit_code).to_equal(127)
+
+        expect(_run(shell, "echo a | cat")).to_contain("not supported in hosted shs")
+        expect(_run(shell, "echo hi > x.txt")).to_contain("not supported in hosted shs")
+        expect(_run(shell, "sleep 1 &")).to_contain("not supported in hosted shs")
+        expect(shell.last_exit_code).to_equal(2)
+        expect(shell.running).to_equal(true)
+
+    it "keeps hosted shs closure free of SimpleOS kernel, GUI, compositor, and window imports":
+        val hosted_files = [
+            "src/app/shs/main.spl",
+            "src/os/apps/shell/hosted_shell.spl",
+            "src/os/apps/shell/host_runtime.spl",
+            "src/os/apps/shell/shell_parse.spl",
+            "src/os/apps/shell/shell_expand.spl",
+            "src/os/apps/shell/shell_script.spl"
+        ]
+        val forbidden = [
+            "common.ui.",
+            "nogc_sync_mut.ui.",
+            "common.window_protocol.",
+            "os.userlib.",
+            "os.kernel.",
+            "os.services.vfs.",
+            "os.apps.terminal.",
+            "os.tools.shell.test."
+        ]
+        for path in hosted_files:
+            val content = file_read_result(path).unwrap()
+            for bad in forbidden:
+                expect(content.contains("use " + bad)).to_equal(false)
+
+        expect(shell_parse_command("echo \"a b\" 'c|d'")).to_equal(["echo", "a b", "c|d"])
+        expect(shell_has_pipeline("echo 'a | b'")).to_equal(false)
+        expect(shell_has_pipeline("echo a | cat")).to_equal(true)
+        val expr_res = shell_expr_eval(["6", "*", "7"])
+        expect(expr_res.0).to_equal("42")
+        expect(expr_res.2).to_equal(0)

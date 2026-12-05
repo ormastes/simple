@@ -1,0 +1,88 @@
+# Financial Statements — Trial Balance, Income Statement, Balance Sheet
+# Derived purely by projecting JournalEntry records; never stored counters.
+
+use kernel.projection.{JournalEntry, account_balance}
+use kernel.posting.{
+    cash_account, ar_account, inventory_account, ap_account, tax_payable_account,
+    equity_account, revenue_account, cogs_account, expense_account, payroll_expense_account
+}
+
+struct TrialBalanceRow:
+    val account_id: i64
+    val name: text
+    val debit_minor: i64
+    val credit_minor: i64
+
+struct TrialBalance:
+    val rows: [TrialBalanceRow]
+    val total_debit: i64
+    val total_credit: i64
+    val balanced: bool
+
+struct IncomeStatement:
+    val revenue_minor: i64
+    val cogs_minor: i64
+    val gross_profit_minor: i64
+    val operating_expense_minor: i64
+    val net_income_minor: i64
+
+struct BalanceSheet:
+    val assets_minor: i64
+    val liabilities_minor: i64
+    val equity_with_earnings_minor: i64
+    val balanced: bool
+
+fn append_tb_row(rows: [TrialBalanceRow], entries: [JournalEntry], account_id: i64, name: text, currency: text) -> [TrialBalanceRow]:
+    val bal = account_balance(entries, account_id, currency).minor
+    if bal == 0:
+        return rows
+    var next = rows
+    if bal > 0:
+        next.push(TrialBalanceRow { account_id: account_id, name: name, debit_minor: bal, credit_minor: 0 })
+    else:
+        next.push(TrialBalanceRow { account_id: account_id, name: name, debit_minor: 0, credit_minor: 0 - bal })
+    return next
+
+pub fn trial_balance(entries: [JournalEntry], currency: text) -> TrialBalance:
+    var rows: [TrialBalanceRow] = []
+    rows = append_tb_row(rows, entries, cash_account(), "Cash", currency)
+    rows = append_tb_row(rows, entries, ar_account(), "Accounts Receivable", currency)
+    rows = append_tb_row(rows, entries, inventory_account(), "Inventory", currency)
+    rows = append_tb_row(rows, entries, ap_account(), "Accounts Payable", currency)
+    rows = append_tb_row(rows, entries, tax_payable_account(), "Tax Payable", currency)
+    rows = append_tb_row(rows, entries, equity_account(), "Equity", currency)
+    rows = append_tb_row(rows, entries, revenue_account(), "Revenue", currency)
+    rows = append_tb_row(rows, entries, cogs_account(), "COGS", currency)
+    rows = append_tb_row(rows, entries, expense_account(), "Operating Expense", currency)
+    rows = append_tb_row(rows, entries, payroll_expense_account(), "Payroll Expense", currency)
+
+    var total_debit = 0
+    var total_credit = 0
+    for r in rows:
+        total_debit = total_debit + r.debit_minor
+        total_credit = total_credit + r.credit_minor
+    return TrialBalance { rows: rows, total_debit: total_debit, total_credit: total_credit, balanced: total_debit == total_credit }
+
+pub fn income_statement(entries: [JournalEntry], currency: text) -> IncomeStatement:
+    val rev = 0 - account_balance(entries, revenue_account(), currency).minor
+    val cogs = account_balance(entries, cogs_account(), currency).minor
+    val op_exp = account_balance(entries, expense_account(), currency).minor + account_balance(entries, payroll_expense_account(), currency).minor
+    val gross = rev - cogs
+    val net = gross - op_exp
+    return IncomeStatement { revenue_minor: rev, cogs_minor: cogs, gross_profit_minor: gross, operating_expense_minor: op_exp, net_income_minor: net }
+
+pub fn balance_sheet(entries: [JournalEntry], currency: text) -> BalanceSheet:
+    val cash = account_balance(entries, cash_account(), currency).minor
+    val ar = account_balance(entries, ar_account(), currency).minor
+    val inv = account_balance(entries, inventory_account(), currency).minor
+    val assets = cash + ar + inv
+
+    val ap = 0 - account_balance(entries, ap_account(), currency).minor
+    val tax = 0 - account_balance(entries, tax_payable_account(), currency).minor
+    val liabilities = ap + tax
+
+    val eq = 0 - account_balance(entries, equity_account(), currency).minor
+    val is_stmt = income_statement(entries, currency)
+    val eq_with_earnings = eq + is_stmt.net_income_minor
+
+    return BalanceSheet { assets_minor: assets, liabilities_minor: liabilities, equity_with_earnings_minor: eq_with_earnings, balanced: assets == liabilities + eq_with_earnings }

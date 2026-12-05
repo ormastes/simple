@@ -1,0 +1,118 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 30%
+# @tag: perf, gui, engine2d, vulkan, cuda, gpu_offload
+"""GUI content per-frame perf: software vs GPU lanes, ratcheted.
+
+Renders one fixed GUI-session scene (a settings form) the way the hosted
+compositor does: every lane, software included, through
+`GuiContentEngineCache.render_selected` (one retained engine per window; the
+software oracle frame comes from the one-shot CPU producer). For every
+GPU lane the host can run it asserts
+
+- device provenance and pixel parity: `device_readback`, 0 px vs software,
+  on every steady-state frame;
+- one engine for the window across all frames;
+- perf: the steady-state per-frame median as permille of the software
+  median, measured in this process, must not exceed the committed ratchet
+  `gui_<lane>_permille` in `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+
+Frame 1 (engine creation) is printed but not ratcheted. A lane the host
+cannot run prints `not exercised`; a missing budget row fails closed.
+
+Run: `bin/simple test test/05_perf/gui/gpu_offload_gui_perf_spec.spl`
+(GPU lanes need a Vulkan ICD, e.g. `VK_ICD_FILENAMES=.../nvidia_icd.json`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_engine
+}
+
+val W: i32 = 152
+val H: i32 = 84
+val STEADY_FRAMES: i64 = 4
+
+fn scene_session() -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ])))
+    session.dispatch(UIEvent.Resize(W, H))
+    session
+
+describe "GUI content per-frame perf, software vs GPU lanes":
+    it "keeps each GPU lane at software parity and within its per-frame ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        step("Software lane: one warm frame, then the steady-state median")
+        var s0 = scene_session()
+        val oracle = gui_session_content_frame_on_backend(
+            s0, "1", "", 0, 0, W, H, 1, 1, [], "software")
+        expect(oracle.frame.pixels.len()).to_equal((W * H).to_i64())
+        # Timed the way the compositor renders a CPU window since #13191:
+        # `render_selected` on one retained CPU engine, the same call the GPU
+        # lanes are timed through. The one-shot producer above re-creates
+        # the engine (and re-loads the GUI face) every frame.
+        var sw_cache = GuiContentEngineCache.empty()
+        var sw_warm = scene_session()
+        val sw_first = sw_cache.render_selected(sw_warm, "1", "", 0, 0, W, H, 1, 1, [], "software")
+        expect(gpu_perf_count_mismatches(sw_first.frame.pixels, oracle.frame.pixels)).to_equal(0)
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            var s = scene_session()
+            val t0 = gpu_perf_now_us()
+            val _f = sw_cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            i = i + 1
+        expect(sw_cache.engines_created).to_equal(1)
+        sw_cache.release_all()
+        val sw_us = gpu_perf_median(sw_samples)
+        for lane in ["vulkan", "cuda", "cuda_vulkan", "directx"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] gui {lane}: not exercised (probe not initialized)"
+            else:
+                step("GPU lane on a retained per-window engine")
+                var cache = GuiContentEngineCache.empty()
+                var s1 = scene_session()
+                val t1 = gpu_perf_now_us()
+                val first = cache.render_selected(s1, "1", "", 0, 0, W, H, 1, 1, [], lane)
+                val first_us = gpu_perf_now_us() - t1
+                expect(first.gpu_fallback_reason).to_equal("")
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    var s = scene_session()
+                    val t2 = gpu_perf_now_us()
+                    val got = cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(got.gpu_fallback_reason).to_equal("")
+                    expect(got.readback.source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, oracle.frame.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] gui {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} engines={cache.engines_created} mismatches={mismatches}"
+                expect(mismatches).to_equal(0)
+                expect(cache.engines_created).to_equal(1)
+                val verdict = gpu_perf_judge(gpu_perf_budget_mode(), "gui_" + lane + "_permille", permille, gpu_us)
+                if lane == "directx" and verdict.starts_with("budget-missing:"):
+                    print "[perf] gui directx: provisional (no ratchet row yet: {verdict})"
+                else:
+                    expect(verdict).to_equal("")
+                cache.release_all()
+        reset_wm_chrome_theme()

@@ -1,0 +1,308 @@
+"""
+## Purpose and audience
+Purpose: Regression specification for immediate tagged integers (`value.spl`,
+`ops.spl`), O(k) dirty-bucket scope reset (`env.spl`), and hot-path evaluator
+cleanups (`eval.spl`, `eval_stmts.spl`, `eval_calls.spl`, `interp_resource_tracker.spl`).
+Audience: compiler engineers maintaining `src/compiler/10.frontend/core/interpreter/`.
+
+## Operator workflow
+Run `bin/simple test --no-db test/01_unit/compiler/interp_jit_perf/core_interp_imm_int_and_scope_regression_spec.spl`
+from the repository root.
+
+## Compatibility and limitations
+Exercises the core interpreter value arena, ops, environment, resource tracker,
+and `core_jit_interpret` end-to-end in interpreter mode.
+"""
+# @manual_section: core-interp-imm-int-and-scope-regression
+# @req REQ-INTERP-IMM-001 immediate integer arithmetic and comparison boundary parity
+# @req REQ-INTERP-IMM-002 zero arena growth during immediate integer arithmetic
+# @req REQ-INTERP-IMM-003 val_free no-op for immediate ints and slot recycling for arena ints
+# @req REQ-INTERP-IMM-004 division and modulo by zero error reporting
+# @req REQ-INTERP-SCOPE-001 scope push/pop reuse across bucket collisions with zero stale bindings
+# @req REQ-INTERP-EVAL-001 end-to-end evaluator compound assign, control conditions, and IRT reuse
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.interpreter.value.{
+    VAL_NIL, VAL_INT, VAL_NONE,
+    VAL_IMM_INT_BASE, VAL_IMM_INT_ZERO, VAL_IMM_INT_MIN, VAL_IMM_INT_MAX,
+    val_reset, val_init_cache, val_count, val_free,
+    val_make_int, val_get_kind, val_get_int, val_get_bool,
+    val_is_int, val_is_nil, val_is_bool, val_is_float, val_is_text,
+    val_is_array, val_is_struct, val_is_function, val_is_thunk,
+    val_is_truthy, val_exists, val_to_text, val_equals
+}
+use compiler.core.interpreter.ops.{
+    ops_clear_error, ops_get_error,
+    val_add, val_sub, val_mul, val_div, val_mod,
+    val_eq, val_neq, val_lt, val_lteq, val_gt, val_gteq,
+    val_negate, val_compound_op
+}
+use compiler.core.interpreter.env.{
+    env_init, env_push_scope, env_pop_scope, env_define, env_lookup, env_scope_depth
+}
+use compiler.core.interpreter.hashmap.{SCOPE_HM_SIZE, hm_hash_text}
+use compiler.core.interpreter.interp_resource_tracker.{
+    irt_init, irt_begin_module, irt_track_func_owned, irt_unload_module,
+    irt_tracked_count, irt_is_tracked
+}
+use compiler.core.interpreter.mod.{core_jit_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+
+fn find_scope_collision_pair(prefix: text) -> (text, text):
+    var seen: [text] = []
+    var i: i64 = 0
+    while i < SCOPE_HM_SIZE:
+        seen.push("")
+        i = i + 1
+    i = 0
+    while i <= SCOPE_HM_SIZE * 2:
+        val candidate = "{prefix}_{i}"
+        val bucket = hm_hash_text(candidate) % SCOPE_HM_SIZE
+        if seen[bucket] != "":
+            return (seen[bucket], candidate)
+        seen[bucket] = candidate
+        i = i + 1
+    ("", "")
+
+describe "Core interpreter immediate integers and O(k) scope reset":
+    """
+    Verifies exact semantic parity across cached, immediate, and arena-boxed
+    integers alongside collision-safe O(k) scope slot reuse.
+    """
+
+    it "preserves exact arithmetic and comparison parity across immediate and arena boundaries":
+        # @req REQ-INTERP-IMM-001
+        step("Construct cached, immediate, boundary, and 64-bit extreme integer values")
+        val_reset()
+        val_init_cache()
+        val i64_min = -9223372036854775807 - 1
+        val i64_max = 9223372036854775807
+        val samples: [i64] = [
+            0, 255, 256, -1,
+            VAL_IMM_INT_MIN, VAL_IMM_INT_MIN - 1,
+            VAL_IMM_INT_MAX, VAL_IMM_INT_MAX + 1,
+            i64_min, i64_max
+        ]
+        for n in samples:
+            val vid = val_make_int(n)
+            expect(vid >= 0).to_equal(true)  # oracle: valid ValueIds are always non-negative
+            expect(val_get_kind(vid)).to_equal(VAL_INT)  # oracle: all boundary ints report VAL_INT
+            expect(val_is_int(vid)).to_equal(true)
+            expect(val_is_nil(vid)).to_equal(false)
+            expect(val_is_bool(vid)).to_equal(false)
+            expect(val_is_float(vid)).to_equal(false)
+            expect(val_is_text(vid)).to_equal(false)
+            expect(val_is_array(vid)).to_equal(false)
+            expect(val_is_struct(vid)).to_equal(false)
+            expect(val_is_function(vid)).to_equal(false)
+            expect(val_is_thunk(vid)).to_equal(false)
+            expect(val_get_int(vid)).to_equal(n)  # oracle: round-trip decode matches input
+            expect(val_is_truthy(vid)).to_equal(n != 0)
+            expect(val_exists(vid)).to_equal(true)
+            expect(val_to_text(vid)).to_equal("{n}")
+
+        step("Verify immediate vs arena tag placement and arithmetic transitions across boundaries")
+        val v_zero = val_make_int(0)
+        val v_255 = val_make_int(255)
+        val v_256 = val_make_int(256)
+        val v_neg1 = val_make_int(-1)
+        val v_min = val_make_int(VAL_IMM_INT_MIN)
+        val v_min_m1 = val_make_int(VAL_IMM_INT_MIN - 1)
+        val v_max = val_make_int(VAL_IMM_INT_MAX)
+        val v_max_p1 = val_make_int(VAL_IMM_INT_MAX + 1)
+
+        expect(v_zero < VAL_IMM_INT_BASE).to_equal(true)   # oracle: 0..255 uses cache_ints
+        expect(v_255 < VAL_IMM_INT_BASE).to_equal(true)    # oracle: 255 uses cache_ints
+        expect(v_256 >= VAL_IMM_INT_BASE).to_equal(true)   # oracle: 256 uses immediate tag
+        expect(v_neg1 >= VAL_IMM_INT_BASE).to_equal(true)  # oracle: -1 uses immediate tag
+        expect(v_min >= VAL_IMM_INT_BASE).to_equal(true)   # oracle: VAL_IMM_INT_MIN is immediate
+        expect(v_min_m1 < VAL_IMM_INT_BASE).to_equal(true) # oracle: VAL_IMM_INT_MIN - 1 spills to arena
+        expect(v_max >= VAL_IMM_INT_BASE).to_equal(true)   # oracle: VAL_IMM_INT_MAX is immediate
+        expect(v_max_p1 < VAL_IMM_INT_BASE).to_equal(true) # oracle: VAL_IMM_INT_MAX + 1 spills to arena
+
+        # Overflow out of immediate range and back into immediate range
+        val one_imm = val_make_int(1001)
+        val thousand_imm = val_make_int(1000)
+        val delta_one = val_sub(one_imm, thousand_imm)
+        val spill_up = val_add(v_max, val_make_int(256))
+        expect(spill_up < VAL_IMM_INT_BASE).to_equal(true)  # oracle: VAL_IMM_INT_MAX + 256 spills to arena
+        expect(val_get_int(spill_up)).to_equal(VAL_IMM_INT_MAX + 256)
+        val back_in = val_sub(spill_up, v_256)
+        expect(back_in >= VAL_IMM_INT_BASE).to_equal(true)  # oracle: subtracting back into range yields immediate
+        expect(val_get_int(back_in)).to_equal(VAL_IMM_INT_MAX)
+
+        val spill_down = val_sub(v_min, val_make_int(256))
+        expect(spill_down < VAL_IMM_INT_BASE).to_equal(true)
+        expect(val_get_int(spill_down)).to_equal(VAL_IMM_INT_MIN - 256)
+
+        val neg_min = val_negate(v_min)
+        expect(neg_min < VAL_IMM_INT_BASE).to_equal(true)  # oracle: -VAL_IMM_INT_MIN == VAL_IMM_INT_MAX + 1 -> arena
+        expect(val_get_int(neg_min)).to_equal(VAL_IMM_INT_MAX + 1)
+        expect(val_get_int(val_negate(v_neg1))).to_equal(1)
+
+        # Arithmetic parity across immediate pairs and mixed cached/immediate/arena pairs
+        val a = val_make_int(1000)
+        val b = val_make_int(-300)
+        expect(val_get_int(val_add(a, b))).to_equal(700)
+        expect(val_get_int(val_sub(a, b))).to_equal(1300)
+        expect(val_get_int(val_mul(a, b))).to_equal(-300000)
+        expect(val_get_int(val_div(a, b))).to_equal(-3)
+        expect(val_get_int(val_mod(a, b))).to_equal(100)
+        expect(val_get_int(val_compound_op(60, a, b))).to_equal(700)
+        expect(val_get_int(val_compound_op(102, a, b))).to_equal(1300)
+        expect(val_get_int(val_add(v_255, delta_one))).to_equal(256)
+
+        # Comparisons across all boundaries
+        expect(val_get_bool(val_lt(v_min_m1, v_min))).to_equal(true)
+        expect(val_get_bool(val_lt(v_neg1, v_zero))).to_equal(true)
+        expect(val_get_bool(val_lt(v_zero, v_256))).to_equal(true)
+        expect(val_get_bool(val_lt(v_max, v_max_p1))).to_equal(true)
+        expect(val_get_bool(val_lt(val_make_int(i64_min), v_min_m1))).to_equal(true)
+        expect(val_get_bool(val_gt(val_make_int(i64_max), v_max_p1))).to_equal(true)
+        expect(val_get_bool(val_lteq(v_max, v_max))).to_equal(true)
+        expect(val_get_bool(val_gteq(v_min, v_min))).to_equal(true)
+        expect(val_get_bool(val_eq(v_256, val_make_int(256)))).to_equal(true)
+        expect(val_get_bool(val_neq(v_256, v_255))).to_equal(true)
+        expect(val_equals(val_make_int(0), val_sub(a, a))).to_equal(true)  # oracle: cached 0 equals immediate/computed 0
+        expect(val_equals(v_max_p1, val_add(v_max, delta_one))).to_equal(true)
+
+    it "keeps val_count constant with zero arena growth across 10,000 immediate arithmetic ops":
+        # @req REQ-INTERP-IMM-002
+        step("Execute 10,000 immediate-int arithmetic operations and verify zero arena allocation")
+        val_reset()
+        val_init_cache()
+        val c1 = val_make_int(1000)
+        val c2 = val_make_int(997)
+        val c3 = val_make_int(300)
+        val c4 = val_make_int(-7)
+        var acc = val_make_int(500)
+        val before_count = val_count()
+        var i: i64 = 0
+        while i < 2000:
+            val s1 = val_add(acc, c1)
+            val s2 = val_sub(s1, c2)
+            val p1 = val_mul(c3, c4)
+            val d1 = val_div(p1, c4)
+            val m1 = val_mod(s2, c3)
+            if val_get_bool(val_lt(m1, d1)):
+                acc = s2
+            else:
+                acc = s1
+            i = i + 1
+        val after_count = val_count()
+        expect(after_count - before_count).to_equal(0)  # oracle: 10,000+ immediate-int ops allocate 0 arena slots
+        expect(val_get_int(acc)).to_equal(6500)  # oracle: 500 + 2000 * 3 = 6500
+
+    it "treats val_free on immediate ints as a safe no-op while recycling arena ints":
+        # @req REQ-INTERP-IMM-003
+        step("Free immediate int and verify it stays valid without changing arena count")
+        val_reset()
+        val_init_cache()
+        val imm = val_make_int(12345)
+        expect(imm >= VAL_IMM_INT_BASE).to_equal(true)
+        val count_after_imm = val_count()
+        val_free(imm)
+        expect(val_count()).to_equal(count_after_imm)  # oracle: val_free on immediate int does not mutate arena
+        expect(val_get_int(imm)).to_equal(12345)  # oracle: immediate int remains readable after val_free
+
+        step("Allocate an arena int, free it, and verify slot reuse on next arena allocation")
+        val arena_a = val_make_int(VAL_IMM_INT_MAX + 10)
+        expect(arena_a < VAL_IMM_INT_BASE).to_equal(true)
+        val count_with_arena = val_count()
+        val_free(arena_a)
+        val arena_b = val_make_int(VAL_IMM_INT_MAX + 20)
+        expect(arena_b).to_equal(arena_a)  # oracle: freed arena int slot is recycled immediately
+        expect(val_count()).to_equal(count_with_arena)  # oracle: recycling does not grow val_kinds
+        expect(val_get_int(arena_b)).to_equal(VAL_IMM_INT_MAX + 20)
+
+    it "sets ops_last_error and returns -1 on immediate and arena division/modulo by zero":
+        # @req REQ-INTERP-IMM-004
+        step("Verify immediate and arena division and modulo by zero")
+        val_reset()
+        val_init_cache()
+        val num_imm = val_make_int(1000)
+        val zero_imm = val_sub(num_imm, num_imm)
+        val zero_cached = val_make_int(0)
+        val num_arena = val_make_int(VAL_IMM_INT_MAX + 5)
+
+        ops_clear_error()
+        expect(val_div(num_imm, zero_imm)).to_equal(-1)  # oracle: imm div by 0 returns VAL_NONE (-1)
+        expect(ops_get_error()).to_contain("division by zero")
+
+        ops_clear_error()
+        expect(val_mod(num_imm, zero_imm)).to_equal(-1)  # oracle: imm mod by 0 returns VAL_NONE (-1)
+        expect(ops_get_error()).to_contain("modulo by zero")
+
+        ops_clear_error()
+        expect(val_compound_op(63, num_imm, zero_imm)).to_equal(-1)
+        expect(ops_get_error()).to_contain("division by zero")
+
+        ops_clear_error()
+        expect(val_compound_op(64, num_imm, zero_imm)).to_equal(-1)
+        expect(ops_get_error()).to_contain("modulo by zero")
+
+        ops_clear_error()
+        expect(val_div(num_arena, zero_cached)).to_equal(-1)
+        expect(ops_get_error()).to_contain("division by zero")
+
+    it "reuses scope slots across bucket collision chains with zero stale bindings":
+        # @req REQ-INTERP-SCOPE-001
+        step("Construct two keys that collide in the same SCOPE_HM_SIZE bucket")
+        val coll = find_scope_collision_pair("scope_coll")
+        expect(coll.0 != "" and coll.1 != "").to_equal(true)
+        expect(hm_hash_text(coll.0) % SCOPE_HM_SIZE).to_equal(hm_hash_text(coll.1) % SCOPE_HM_SIZE)
+
+        val_reset()
+        val_init_cache()
+        env_init()
+
+        step("Cycle scope push/define/pop with collision chains, single bindings, and empty scopes")
+        var cycle: i64 = 0
+        while cycle < 200:
+            env_push_scope()
+            expect(env_lookup(coll.0)).to_equal(-1)  # oracle: reused slot has no stale head for coll.0
+            expect(env_lookup(coll.1)).to_equal(-1)  # oracle: reused slot has no stale head for coll.1
+            env_define(coll.0, val_make_int(1000 + cycle))
+            env_define(coll.1, val_make_int(2000 + cycle))
+            expect(val_get_int(env_lookup(coll.0))).to_equal(1000 + cycle)
+            expect(val_get_int(env_lookup(coll.1))).to_equal(2000 + cycle)
+            env_pop_scope()
+
+            # Reuse with empty scope (0 defines -> 0 bucket resets)
+            env_push_scope()
+            expect(env_lookup(coll.0)).to_equal(-1)
+            expect(env_lookup(coll.1)).to_equal(-1)
+            env_pop_scope()
+
+            # Reuse defining only second colliding key
+            env_push_scope()
+            expect(env_lookup(coll.0)).to_equal(-1)
+            env_define(coll.1, val_make_int(3000 + cycle))
+            expect(env_lookup(coll.0)).to_equal(-1)
+            expect(val_get_int(env_lookup(coll.1))).to_equal(3000 + cycle)
+            env_pop_scope()
+            cycle = cycle + 1
+
+        expect(env_scope_depth()).to_equal(1)
+
+    it "runs end-to-end evaluator loops, compound assigns, control conditions, and IRT slot reuse":
+        # @req REQ-INTERP-EVAL-001
+        step("Evaluate a core_jit_interpret program exercising +=, if/while logic, and large ints")
+        val src = "var g = 1000\nfn step_acc(n: i64) -> i64:\n    var acc = 500\n    var i = 0\n    while i < n and not (acc < 0):\n        if i % 2 == 0 or i < 3:\n            acc += 300\n        else:\n            acc -= 100\n        i += 1\n    g += acc\n    acc\nfn main() -> i64:\n    val r = step_acc(10)\n    r + g\n"
+        val res = core_jit_interpret(src, "imm_int_e2e.spl", 999999)
+        expect(eval_has_error()).to_equal(false)
+        # i=0..9: even(0,2,4,6,8) + i=1 (i<3) => 6 times +300 (+1800), 4 times -100 (-400) => net +1400 => acc=1900; g=2900; main=4800
+        expect(val_get_int(res)).to_equal(4800)  # oracle: 1900 + (1000 + 1900) = 4800
+
+        step("Verify interp_resource_tracker reuses tombstoned module slots without leaking")
+        irt_init()
+        irt_begin_module("mod_a")
+        irt_track_func_owned("mod_a", "fa", 1)
+        expect(irt_tracked_count()).to_equal(1)
+        val _ = irt_unload_module("mod_a")
+        expect(irt_tracked_count()).to_equal(0)
+        expect(irt_is_tracked("mod_a")).to_equal(false)
+        irt_begin_module("mod_b")
+        irt_track_func_owned("mod_b", "fb", 2)
+        expect(irt_tracked_count()).to_equal(1)
+        expect(irt_is_tracked("mod_b")).to_equal(true)

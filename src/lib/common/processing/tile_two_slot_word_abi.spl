@@ -1,0 +1,160 @@
+"""Checked packed-word envelope for exact native paired-panel programs."""
+
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_domain,
+    processing_tile_gemm_validate, processing_tile_pack_f16_view_words
+}
+
+val PROCESSING_TILE_TWO_SLOT_LOCAL_SIZE: i64 = 4
+val PROCESSING_TILE_TWO_SLOT_SHARED_BYTES: i64 = 64
+val PROCESSING_TILE_TWO_SLOT_PUSH_WORDS: i64 = 9
+val PROCESSING_TILE_TWO_SLOT_MAX_GROUPS: i64 = 131072
+
+val TILE_TWO_SLOT_WORD_TRANSFER_LIMIT: i64 = 16777216
+val TILE_TWO_SLOT_STORAGE_WORD_LIMIT: i64 = 33554432
+
+enum ProcessingTileTwoSlotProgram:
+    Tile2x2x2
+    Tile16x16x8
+
+struct ProcessingTileTwoSlotGeometry:
+    tile_rows: i64
+    tile_cols: i64
+    inner_step: i64
+    lanes: i64
+    shared_bytes: i64
+
+fn processing_tile_two_slot_geometry(program: ProcessingTileTwoSlotProgram) -> ProcessingTileTwoSlotGeometry:
+    match program:
+        case ProcessingTileTwoSlotProgram.Tile2x2x2:
+            ProcessingTileTwoSlotGeometry(tile_rows: 2, tile_cols: 2, inner_step: 2,
+                lanes: PROCESSING_TILE_TWO_SLOT_LOCAL_SIZE, shared_bytes: PROCESSING_TILE_TWO_SLOT_SHARED_BYTES)
+        case ProcessingTileTwoSlotProgram.Tile16x16x8:
+            ProcessingTileTwoSlotGeometry(tile_rows: 16, tile_cols: 16, inner_step: 8,
+                lanes: 128, shared_bytes: 2048)
+
+struct ProcessingTileTwoSlotWorkerLayout:
+    # Each worker publishes one cell of each operand panel in row-major order.
+    left_row: i64
+    left_inner: i64
+    right_inner: i64
+    right_col: i64
+    # The worker owns output_rows cells in one column. Adjacent owned cells
+    # are output_row_stride rows apart, as in both admitted artifacts.
+    output_row: i64
+    output_col: i64
+    output_rows: i64
+    output_row_stride: i64
+
+fn _tile_two_slot_worker_row_stride(geometry: ProcessingTileTwoSlotGeometry) -> Result<i64, text>:
+    """Validate the paired-panel worker coverage, storage and output stripes."""
+    val lanes = geometry.lanes
+    val depth = geometry.inner_step
+    val rows = geometry.tile_rows
+    val cols = geometry.tile_cols
+    if lanes <= 0 or depth <= 0 or rows <= 0 or cols <= 0:
+        return Err("tile-two-slot-invalid-worker-layout")
+    # A and B panel areas must each equal the worker count. Check by
+    # division to avoid overflowing on malformed descriptors.
+    if lanes % depth != 0 or lanes / depth != rows or lanes % cols != 0 or lanes / cols != depth:
+        return Err("tile-two-slot-invalid-worker-layout")
+    val output_row_stride = lanes / cols
+    if rows % output_row_stride != 0:
+        return Err("tile-two-slot-invalid-output-distribution")
+    # Two slots, two operands, one FP32 staged value per worker for each.
+    val bytes_per_worker = 2 * 2 * 4
+    if geometry.shared_bytes <= 0 or geometry.shared_bytes % bytes_per_worker != 0 or
+            geometry.shared_bytes / bytes_per_worker != lanes:
+        return Err("tile-two-slot-invalid-shared-footprint")
+    Ok(output_row_stride)
+
+fn processing_tile_two_slot_worker_at(geometry: ProcessingTileTwoSlotGeometry,
+        worker: i64) -> Result<ProcessingTileTwoSlotWorkerLayout, text>:
+    val row_stride = _tile_two_slot_worker_row_stride(geometry)?
+    if worker < 0 or worker >= geometry.lanes:
+        return Err("tile-two-slot-worker-out-of-range")
+    Ok(ProcessingTileTwoSlotWorkerLayout(left_row: worker / geometry.inner_step,
+        left_inner: worker % geometry.inner_step, right_inner: worker / geometry.tile_cols,
+        right_col: worker % geometry.tile_cols, output_row: worker / geometry.tile_cols,
+        output_col: worker % geometry.tile_cols, output_rows: geometry.tile_rows / row_stride,
+        output_row_stride: row_stride))
+
+fn processing_tile_two_slot_program_for(ir: ProcessingTileGemmIr) -> Result<ProcessingTileTwoSlotProgram, text>:
+    for program in [ProcessingTileTwoSlotProgram.Tile2x2x2, ProcessingTileTwoSlotProgram.Tile16x16x8]:
+        val geometry = processing_tile_two_slot_geometry(program)
+        if ir.tile_rows == geometry.tile_rows and ir.tile_cols == geometry.tile_cols and ir.inner_step == geometry.inner_step:
+            return Ok(program)
+    Err("tile-two-slot-schedule-unsupported")
+
+struct ProcessingTileTwoSlotWords:
+    left: [u32]
+    right: [u32]
+    push: [u32]
+    groups: i64
+    output_words: i64
+
+struct _TileTwoSlotLayout:
+    groups: i64
+    output_words: i64
+    left_words: i64
+    right_words: i64
+
+fn _tile_two_slot_layout(ir: ProcessingTileGemmIr, program: ProcessingTileTwoSlotProgram) -> Result<_TileTwoSlotLayout, text>:
+    val checked = processing_tile_gemm_validate(ir)
+    if not checked.valid:
+        return Err(checked.reason)
+    val geometry = processing_tile_two_slot_geometry(program)
+    if ir.tile_rows != geometry.tile_rows or ir.tile_cols != geometry.tile_cols or ir.inner_step != geometry.inner_step:
+        return Err("tile-two-slot-schedule-unsupported")
+    _ = _tile_two_slot_worker_row_stride(geometry)?
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    val inner = ir.left.cols
+    if rows == 0 or cols == 0:
+        return Ok(_TileTwoSlotLayout(groups: 0, output_words: 0, left_words: 0, right_words: 0))
+    if inner > TILE_TWO_SLOT_WORD_TRANSFER_LIMIT / rows or inner > TILE_TWO_SLOT_WORD_TRANSFER_LIMIT / cols:
+        return Err("tile-two-slot-input-limit")
+    val domain = processing_tile_domain(ProcessingTileOutputRegion(row: 0, col: 0, rows: rows, cols: cols),
+        geometry.tile_rows, geometry.tile_cols)?
+    val groups = domain.row_tiles * domain.col_tiles
+    if groups > PROCESSING_TILE_TWO_SLOT_MAX_GROUPS:
+        return Err("tile-two-slot-dispatch-limit")
+    val output_words = rows * cols
+    val left_words = (rows * inner + 1) / 2
+    val right_words = (inner * cols + 1) / 2
+    if output_words > TILE_TWO_SLOT_WORD_TRANSFER_LIMIT or left_words + right_words + output_words > TILE_TWO_SLOT_STORAGE_WORD_LIMIT:
+        return Err("tile-two-slot-storage-limit")
+    Ok(_TileTwoSlotLayout(groups: groups, output_words: output_words,
+        left_words: left_words, right_words: right_words))
+
+fn processing_tile_two_slot_validate_for(ir: ProcessingTileGemmIr, program: ProcessingTileTwoSlotProgram) -> Result<bool, text>:
+    val layout = _tile_two_slot_layout(ir, program)?
+    Ok(layout.output_words != 0)
+
+fn processing_tile_two_slot_words_for(ir: ProcessingTileGemmIr,
+        program: ProcessingTileTwoSlotProgram) -> Result<ProcessingTileTwoSlotWords, text>:
+    val layout = _tile_two_slot_layout(ir, program)?
+    if layout.output_words == 0:
+        return Ok(ProcessingTileTwoSlotWords(left: [], right: [], push: [], groups: 0, output_words: 0))
+    val left = processing_tile_pack_f16_view_words(ir.left)?
+    val right = processing_tile_pack_f16_view_words(ir.right)?
+    val relu = if ir.relu: 1u32 else: 0u32
+    val push = [ir.left.rows.to_u32(), ir.right.cols.to_u32(), ir.left.cols.to_u32(), layout.left_words.to_u32(),
+        (layout.left_words + layout.right_words).to_u32(), ir.inner_step.to_u32(), relu,
+        ir.tile_rows.to_u32(), ir.tile_cols.to_u32()]
+    Ok(ProcessingTileTwoSlotWords(left: left, right: right, push: push, groups: layout.groups,
+        output_words: layout.output_words))
+
+# Existing runtime owners select the original binary explicitly until admitted for the larger artifact.
+fn processing_tile_two_slot_validate(ir: ProcessingTileGemmIr) -> Result<bool, text>:
+    processing_tile_two_slot_validate_for(ir, ProcessingTileTwoSlotProgram.Tile2x2x2)
+
+fn processing_tile_two_slot_words(ir: ProcessingTileGemmIr) -> Result<ProcessingTileTwoSlotWords, text>:
+    processing_tile_two_slot_words_for(ir, ProcessingTileTwoSlotProgram.Tile2x2x2)
+
+export ProcessingTileTwoSlotProgram, ProcessingTileTwoSlotGeometry, processing_tile_two_slot_geometry
+export ProcessingTileTwoSlotWorkerLayout, processing_tile_two_slot_worker_at
+export processing_tile_two_slot_program_for, processing_tile_two_slot_validate_for, processing_tile_two_slot_words_for
+export ProcessingTileTwoSlotWords, processing_tile_two_slot_words, processing_tile_two_slot_validate
+export PROCESSING_TILE_TWO_SLOT_LOCAL_SIZE, PROCESSING_TILE_TWO_SLOT_SHARED_BYTES, PROCESSING_TILE_TWO_SLOT_PUSH_WORDS
+export PROCESSING_TILE_TWO_SLOT_MAX_GROUPS

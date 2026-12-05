@@ -1,0 +1,64 @@
+use app.pkg.archive_integrity.{_package_integrity_digests, package_payload_in_canonical_order, validate_package_archive_integrity}
+use std.common.archive.ustar.{UstarFile}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val descriptor = UstarFile(path: "metadata/package.sdn", mode: 420, data: [])
+    val integrity = UstarFile(path: "metadata/integrity.sdn", mode: 420, data: [])
+    val payload = UstarFile(path: "share/empty", mode: 420, data: [])
+    match validate_package_archive_integrity([descriptor, payload]):
+        case Ok(_):
+            print "FAIL accepted missing integrity member"
+            return 1
+        case Err(reason):
+            if not reason.contains("as its second member"):
+                print "FAIL unexpected member verdict: {reason}"
+                return 1
+    val files = [descriptor, integrity, payload]
+    val empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    match _package_integrity_digests(files, _probe_table({"share/empty": SdnValue.String(empty)})):
+        case Ok(digests):
+            if digests.len() != 1 or digests[0] != empty:
+                print "FAIL returned digest differs from the bound payload"
+                return 1
+        case Err(reason):
+            print "FAIL valid integrity map: {reason}"
+            return 1
+    if not _probe_refuses(files, {}, "must cover exactly"):
+        return 1
+    if not _probe_refuses(files, {"share/other": SdnValue.String(empty)}, "missing 'share/empty'"):
+        return 1
+    if not _probe_refuses(files, {"share/empty": SdnValue.String("invalid")}, "Invalid SHA-256"):
+        return 1
+    print "PASS package integrity member order, exact coverage and digest grammar"
+    val accented = UstarFile(path: "share/é", mode: 420, data: [255u8])
+    val tool = UstarFile(path: "bin/tool", mode: 493, data: [128u8])
+    val ordered = match package_payload_in_canonical_order([descriptor, accented, payload, tool]):
+        case Ok(members): members
+        case Err(reason):
+            print "FAIL ordering payload: {reason}"
+            return 1
+    if ordered.len() != 3:
+        print "FAIL ordered payload count"
+        return 1
+    if ordered[0].path != "bin/tool" or ordered[1].path != "share/empty" or ordered[2].path != "share/é":
+        print "FAIL payload paths out of UTF-8 byte order"
+        return 1
+    if ordered[0].mode != 493 or ordered[0].data[0] != 128u8 or ordered[2].data[0] != 255u8:
+        print "FAIL ordering changed payload bytes or mode"
+        return 1
+    print "PASS package payload order preserves binary data, modes and UTF-8 paths"
+    0
+
+fn _probe_table(entries: Dict<text, SdnValue>) -> SdnValue:
+    SdnValue.Dict({"schema": SdnValue.String("simple-package-integrity/1"), "files": SdnValue.Dict(entries)})
+
+fn _probe_refuses(files: [UstarFile], entries: Dict<text, SdnValue>, diagnostic: text) -> bool:
+    match _package_integrity_digests(files, _probe_table(entries)):
+        case Ok(_):
+            print "FAIL expected integrity refusal: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected integrity verdict: {reason}"
+    false

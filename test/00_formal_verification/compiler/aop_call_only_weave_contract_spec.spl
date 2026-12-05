@@ -4,24 +4,46 @@
 # pins it on the real weaver sources; a weaver that starts copying bodies must
 # fail here (and the source binding) before the advice-body gap can reopen.
 use std.spec
-
-extern fn rt_file_read_text(path: text) -> text?
+use std.io_runtime.{file_read}
 
 fn count(haystack: text, needle: text) -> i64:
     (haystack.split(needle).len() - 1) as i64
 
+fn _ends_with_identifier_char(prefix: text) -> bool:
+    val identifier_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    for ch in identifier_chars.chars():
+        if prefix.ends_with(ch):
+            return true
+    false
+
+fn count_indexed_name(source: text, name: text) -> i64:
+    val parts = source.split(name + "[")
+    var found = 0
+    var index = 0
+    while index < parts.len() - 1:
+        val prefix = parts[index]
+        if not _ends_with_identifier_char(prefix):
+            found = found + 1
+        index = index + 1
+    found
+
 describe "AOP weaving is call-only":
     it "MIR injection builds exactly one instruction kind: a Call to the advice name":
-        val src = rt_file_read_text("src/compiler/50.mir/mir_aop_injection.spl") ?? ""
+        val src = file_read("src/compiler/50.mir/mir_aop_injection.spl")
         expect(src.len() > 0).to_equal(true)
         expect(count(src, "MirInst(")).to_equal(1)
         expect(src.contains("kind: MirInstKind.Call(None, func_operand, [])")).to_equal(true)
         expect(src.contains("MirConstValue.Str(advice_fn_name)")).to_equal(true)
         # never looks up another function's body
-        expect(count(src, "functions[")).to_equal(0)
+        expect(count_indexed_name(src, "functions")).to_equal(0)
+
+    it "distinguishes destination maps from source function lookups":
+        expect(count_indexed_name("woven_functions[x] = f\nother_functions[y] = f", "functions")).to_equal(0)
+        expect(count_indexed_name("functions[advice]\nmodule.functions[advice]", "functions")).to_equal(2)
+        expect(count_indexed_name("woven_functions[x] = module.functions[advice]", "functions")).to_equal(1)
 
     it "HIR forward weaving inserts one call statement and reads only the join point's own body":
-        val src = rt_file_read_text("src/compiler/35.semantics/aspect_weave.spl") ?? ""
+        val src = file_read("src/compiler/35.semantics/aspect_weave.spl")
         expect(src.len() > 0).to_equal(true)
         expect(count(src, "HirStmt(")).to_equal(1)
         expect(src.contains("kind: HirStmtKind.Expr(_advice_call_expr(advice_fn_name, body.span))")).to_equal(true)

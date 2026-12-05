@@ -50,9 +50,14 @@
 # script), so A64_MEM beyond that is headroom for future heap growth, not yet
 # usable by the in-kernel bump heap (512 MiB, baremetal_stubs.c).
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT_DIR"
+
+QEMU_LINEAGE_LIB_ONLY=1
+. "$ROOT_DIR/scripts/qemu/simple-qemu-lineage.shs"
 
 LLVM_WORK="${LLVM_WORK:-/home/yoon/llvm-project-simpleos/build-os-llvm}"
 GUEST_BIN_DIR="$LLVM_WORK/cross-aarch64-unknown-simpleos/bin"
@@ -104,8 +109,9 @@ LD_LIBRARY_PATH=\"\$HOME/.local/lib\"; \\
 sh scripts/qemu/check_simpleos_arm64_clang_compile.shs'"
 fi
 command -v qemu-system-aarch64 >/dev/null 2>&1 || fail "qemu-system-aarch64 missing"
-SEED=$(readlink -f "$SEED") || fail "SEED unresolvable: $SEED"
+SEED=$(host_readlink_f "$SEED") || fail "SEED unresolvable: $SEED"
 [ -x "$SEED" ] || fail "compiler missing: $SEED"
+qemu_lineage_validate_compiler_bin "$SEED" || fail "compiler rejected by release lineage: $SEED"
 note "compiler: $SEED"
 [ -x "$GUEST_BIN_DIR/clang-20" ] || fail "guest clang missing: $GUEST_BIN_DIR/clang-20"
 [ -x "$GUEST_BIN_DIR/lld" ] || fail "guest lld missing: $GUEST_BIN_DIR/lld"
@@ -284,7 +290,7 @@ note "R1 PASS: image at $IMAGE ($(wc -c < "$IMAGE" | tr -d ' ') bytes)"
 # ------------------------------------------------------------------ kernel --
 if [ ! -s "$KERNEL" ] || [ "${REBUILD_KERNEL:-0}" = 1 ]; then
     note "building arm64 clang-bringup kernel (compiler: $SEED, cranelift)"
-    env TMPDIR="$STAGE_DIR/tmp" SIMPLE_BINARY="$SEED" SIMPLE_BIN="$SEED" \
+    if ! env TMPDIR="$STAGE_DIR/tmp" SIMPLE_BINARY="$SEED" SIMPLE_BIN="$SEED" \
         SIMPLE_BOOT_MINIMAL=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_LIB="$ROOT_DIR/src" \
         SIMPLE_COMPILER_PHASE_PROFILE="${SIMPLE_COMPILER_PHASE_PROFILE:-1}" \
         "$SEED" native-build \
@@ -296,7 +302,11 @@ if [ ! -s "$KERNEL" ] || [ "${REBUILD_KERNEL:-0}" = 1 ]; then
         --target aarch64-unknown-none \
         --output "$KERNEL" \
         --linker-script examples/09_embedded/simple_os/arch/arm64/fs_exec_linker.ld \
-        > "$OUT/kernel-build.log" 2>&1 || { tail -30 "$OUT/kernel-build.log"; fail "kernel build failed"; }
+        > "$OUT/kernel-build.log" 2>&1; then
+        [ -s "$OUT/kernel-build.log" ] || note "WARNING: kernel build produced zero-byte log ($OUT/kernel-build.log)"
+        tail -30 "$OUT/kernel-build.log" 2>/dev/null || true
+        fail "kernel build failed"
+    fi
     if [ ! -s "$KERNEL" ] || [ ! -s "$OUT/kernel-build.log" ]; then
         note "WARNING: kernel build produced zero-byte log ($OUT/kernel-build.log)"
     fi

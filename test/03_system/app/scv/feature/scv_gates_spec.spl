@@ -1,50 +1,158 @@
-# @cover src/app/scv/main.spl 20%
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-SYSTEM
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @cover src/lib/scv/gates.spl 70%
+# @cover src/lib/scv/public_remote.spl 60%
+"""# SCV Verification Gates and Public Publication Specification
 
-use std.spec.step
+## Overview
 
-use app.io.mod (process_run)
+SCV enforces explicit commit state progression before public export or
+filesystem remote push: `scv_public_ready` refuses commits that have not passed
+`test_ok`, `scv_public_export` emits and verifies publish bundles only after
+`public_ready`, and `scv_public_push` publishes branch refs and verifies remote
+integrity.
 
-fn _scv_gates_doc_script(script: text) -> text:
-    val (out, err, code) = process_run("/bin/sh", ["-c", script])
-    "{out}{err}\nexit={code}\n"
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
 
+## Examples
+
+```simple
+val err = scv_public_ready(root)
+val ok = scv_mark_current_state(root, scv_state_test_ok())
+val ready = scv_public_ready(root)
+```
+
+## Verification and Troubleshooting
+
+- All scenarios isolate temporary repositories under `get_temp_dir()` via
+  `secure_temp_dir`, exercise `scv_dispatch_main_args` and `std.scv.*`
+  owners directly, and verify emitted `publish.sdn` and `refs.sdn` files with
+  `capture_file` and closed `oracle_spec` comparisons.
+- If `scv_public_ready` fails unexpectedly, confirm `scv_mark_current_state`
+  marked `test_ok` on the current workspace commit.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{file_write, file_read, dir_create, dir_remove_all, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.scv.core.{scv_state_test_ok}
+use std.scv.store.{scv_init_repo, scv_mark_current_state}
+use std.scv.working_copy.{scv_snapshot, scv_log}
+use std.scv.gates.{scv_public_ready}
+use std.scv.public_remote.{scv_public_export, scv_public_export_verify, scv_public_push, scv_public_push_verify}
+use app.scv.main.{scv_dispatch_main_args}
+
+fn _gates_repo(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-gates-{tag}-").unwrap()
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+# @manual_section: Verification Gate Progression
 describe "REQ-007 verification gates":
+    # @manual: show
+    # @req REQ-007
+    # @capture(text)
+    # @troubleshooting(symptom: "public-ready succeeds on private_dirty commit", fix: "check scv_public_ready state guard in src/lib/scv/gates.spl")
     it "requires test_ok before public_ready":
-        # @req REQ-007
-        # @req REQ-017
-        # @req REQ-018
-        # @req REQ-007
-        # @req REQ-SSPEC-SYSTEM
-        step("requires test_ok before public_ready")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-gates.XXXXXX)\nprintf 'ok\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-ready)\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" test-gate true >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-ready >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" log\n"
-        val out = _scv_gates_doc_script(script)
-        expect(out).to_contain("ERROR current commit is not test_ok")
-        expect(out).to_contain("bad_code=1")
-        expect(out).to_contain("state=public_ready")
+        step("Create an unverified snapshot and verify public-ready fails closed")
+        val root = _gates_repo("req007")
+        expect(file_write("{root}/a.txt", "ok\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        val bad_out = scv_public_ready(root)
+        val bad_code = scv_dispatch_main_args(root, ["public-ready"])
 
+        step("Mark commit test_ok, advance to public_ready, and confirm log state")
+        expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+        val ready_code = scv_dispatch_main_args(root, ["public-ready"])
+        val log_out = scv_log(root)
+        val ev = canonical_evidence("scv_gates", "scv.gates.state", [
+            evidence_node_at("scv.gates.state.bad_err", bad_out.trim(), 0),
+            evidence_node_at("scv.gates.state.bad_code", "{bad_code}", 1),
+            evidence_node_at("scv.gates.state.ready_code", "{ready_code}", 2),
+            evidence_node_at("scv.gates.state.log_ready", if log_out.contains("state=public_ready"): "true" else: "false", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.gates.state", [
+            check_exact("scv.gates.state.bad_err", "ERROR current commit is not test_ok"),
+            check_exact("scv.gates.state.bad_code", "1"),
+            check_exact("scv.gates.state.ready_code", "0"),
+            check_exact("scv.gates.state.log_ready", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Public Export Artifacts
 describe "REQ-017 public export":
+    # @manual: show
+    # @req REQ-017
+    # @capture(text)
+    # @troubleshooting(symptom: "public-export-verify rejects generated export bundle", fix: "check scv_public_export and publish.sdn format")
     it "creates publish artifacts only after public_ready":
-        # @req REQ-SSPEC-SYSTEM
-        step("creates publish artifacts only after public_ready")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-public-export.XXXXXX)\nPUB=$(mktemp -d /tmp/scv-doc-public-out.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" test-gate true >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-ready >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-export \"$PUB\" main\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-export-verify \"$PUB\"\ncat \"$PUB/publish.sdn\"\nsed -n '1,12p' \"$PUB/export.fi\"\n"
-        val out = _scv_gates_doc_script(script)
-        expect(out).to_contain("public-export /tmp/scv-doc-public-out.")
-        expect(out).to_contain("public-export-verify /tmp/scv-doc-public-out.")
-        expect(out).to_contain("format: scv-public-export-v1")
-        expect(out).to_contain("state: public_ready")
-        expect(out).to_contain("commit refs/heads/main")
+        step("Promote commit to public_ready and export publish bundle to output directory")
+        val root = _gates_repo("export")
+        val pub_dir = secure_temp_dir(get_temp_dir(), "scv-gates-pub-").unwrap()
+        expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+        expect(scv_public_ready(root)).to_start_with("state public_ready ")
 
+        val exp_out = scv_public_export(root, pub_dir, "main")
+        val ver_out = scv_public_export_verify(pub_dir)
+        val pub_sdn = file_read("{pub_dir}/publish.sdn")
+        val exp_fi = file_read("{pub_dir}/export.fi")
+
+        step("Verify publish.sdn on disk via capture_file and check export contents")
+        expect(compare_evidence(file_capture_to_evidence(capture_file("{pub_dir}/publish.sdn"), "scv.gates.pubsdn"), oracle_spec("scv.gates.pubsdn", [
+            check_exact("scv.gates.pubsdn.path", "{pub_dir}/publish.sdn"),
+            check_exact("scv.gates.pubsdn.exists", "true"),
+            check_exact("scv.gates.pubsdn.size_bytes", "{pub_sdn.len()}"),
+            check_exact("scv.gates.pubsdn.sha256", sha256_text(pub_sdn))
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(exp_out).to_contain("public-export {pub_dir}")
+        expect(ver_out).to_contain("public-export-verify {pub_dir}")
+        expect(pub_sdn).to_contain("format: scv-public-export-v1")
+        expect(pub_sdn).to_contain("state: public_ready")
+        expect(exp_fi).to_contain("commit refs/heads/main")
+        dir_remove_all(root)
+        dir_remove_all(pub_dir)
+
+# @manual_section: Filesystem Public Push
 describe "REQ-018 filesystem public push":
+    # @manual: show
+    # @req REQ-018
+    # @capture(text)
+    # @troubleshooting(symptom: "public-push-verify fails on pushed remote", fix: "check scv_public_push and refs.sdn formatting")
     it "pushes only public_ready artifacts to a filesystem remote":
-        # @req REQ-SSPEC-SYSTEM
-        step("pushes only public_ready artifacts to a filesystem remote")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-public-push.XXXXXX)\nREMOTE=$(mktemp -d /tmp/scv-doc-public-remote.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" test-gate true >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-ready >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-push \"$REMOTE\" main\ncat \"$REMOTE/refs.sdn\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-export-verify \"$REMOTE/branches/main\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" public-push-verify \"$REMOTE\" main\n"
-        val out = _scv_gates_doc_script(script)
-        expect(out).to_contain("public-push /tmp/scv-doc-public-remote.")
-        expect(out).to_contain("format: scv-remote-refs-v1")
-        expect(out).to_contain("main|commit_")
-        expect(out).to_contain("public-export-verify /tmp/scv-doc-public-remote.")
-        expect(out).to_contain("public-push-verify /tmp/scv-doc-public-remote.")
+        step("Push a public_ready commit to a filesystem remote and verify branch artifacts")
+        val root = _gates_repo("push")
+        val remote = secure_temp_dir(get_temp_dir(), "scv-gates-remote-").unwrap()
+        expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+        expect(scv_public_ready(root)).to_start_with("state public_ready ")
+
+        val push_out = scv_public_push(root, remote, "main")
+        val refs_sdn = file_read("{remote}/refs.sdn")
+        val br_ver = scv_public_export_verify("{remote}/branches/main")
+        val push_ver = scv_public_push_verify(remote, "main")
+
+        step("Verify remote refs.sdn on disk and push verification outputs")
+        expect(compare_evidence(file_capture_to_evidence(capture_file("{remote}/refs.sdn"), "scv.gates.refs"), oracle_spec("scv.gates.refs", [
+            check_exact("scv.gates.refs.path", "{remote}/refs.sdn"),
+            check_exact("scv.gates.refs.exists", "true"),
+            check_exact("scv.gates.refs.size_bytes", "{refs_sdn.len()}"),
+            check_exact("scv.gates.refs.sha256", sha256_text(refs_sdn))
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(push_out).to_contain("public-push {remote}")
+        expect(refs_sdn).to_contain("format: scv-remote-refs-v1")
+        expect(refs_sdn).to_contain("main|commit_")
+        expect(br_ver).to_contain("public-export-verify {remote}/branches/main")
+        expect(push_ver).to_contain("public-push-verify {remote}")
+        dir_remove_all(root)
+        dir_remove_all(remote)

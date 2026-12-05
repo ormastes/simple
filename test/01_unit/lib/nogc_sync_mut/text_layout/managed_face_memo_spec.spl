@@ -1,0 +1,58 @@
+"""
+Purpose: Pin the per-face memo of validated managed (registry-pinned) face bytes.
+
+A hosted WM window title batch paints its title in the bundled GUI face, a
+platform face (Liberation Sans) and the GUI face again, on every frame. Each
+switch back to the managed face re-read the 1.7 MB asset, hashed it twice and
+kept the copy, and under the seed JIT the replaced copy was never freed: the
+hosted compositor grew by one face file per frame. The memo keeps the
+validated bytes per managed path, so switching back reads nothing and hands
+out the same holder.
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-MANAGED-FACE-MEMO-001 — a switch back to a managed face reuses the bytes validated on its first load.
+"""
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_exists}
+use std.common.encoding.font_registry.{selected_font_asset_candidates}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, _managed_face_load, _managed_face_memo_misses}
+
+val UNMANAGED_FACE = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+fn managed_path() -> text:
+    for candidate in selected_font_asset_candidates():
+        val path = candidate.local_path
+        if path != "" and selected_font_asset_candidate_for_path(path).is_some() and file_exists(path):
+            return path
+    ""
+
+describe "Managed face memo":
+    it "reuses the validated bytes of a managed face on a switch back":
+        val path = managed_path()
+        expect(path != "").to_equal(true)
+
+        step("the first load reads the asset once")
+        val misses0 = _managed_face_memo_misses()
+        val first = _managed_face_load(path)
+        expect(first.bytes.len() > 0).to_equal(true)
+        expect(_managed_face_memo_misses()).to_equal(misses0 + 1)
+
+        step("a renderer alternating managed and platform faces reads the asset no more")
+        var renderer = FontRenderer.new()
+        val unmanaged = file_exists(UNMANAGED_FACE)
+        var i = 0
+        while i < 4:
+            expect(renderer.try_load_runtime_ttf(path)).to_equal(true)
+            expect(renderer.current_font_identity()).to_equal(selected_font_asset_identity_for_path(path))
+            expect(renderer.selected_outline.bytes.len()).to_equal(first.bytes.len())
+            if unmanaged:
+                expect(renderer.try_load_runtime_ttf(UNMANAGED_FACE)).to_equal(true)
+            i = i + 1
+        expect(_managed_face_memo_misses()).to_equal(misses0 + 1)
+
+        step("a path the registry does not own is refused without a read")
+        expect(_managed_face_load(UNMANAGED_FACE).bytes.len()).to_equal(0)
+        expect(_managed_face_memo_misses()).to_equal(misses0 + 1)

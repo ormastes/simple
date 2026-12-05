@@ -1,0 +1,173 @@
+# ============================================================================
+# compiler/00.common/data/data_policy_includes_v1.spl — SDN include DAG loader
+# for data_policy / collection policy configuration (plan W1 / C2).
+#
+# Resolves `data_policy.includes` (required) and `data_policy.optional_includes`
+# (missing file tolerated), detects include cycles over canonical paths, merges
+# declarations and rules deterministically without OS imports, and rejects
+# equal-specificity conflicting rules via the shared W1 resolver.
+# ============================================================================
+
+use std.common.sdn.parser.{parse_with_spans_and_issues}
+use std.common.sdn.value.{SdnValue}
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_resolver.{
+    data_schema_decls_from_sdn_v1,
+    data_policy_rules_from_sdn_v1,
+    data_policy_resolve_rules_v1
+}
+
+pub struct DataPolicyIncludeBundleV1:
+    loaded_paths: [text]
+    decls: [DataAttrDeclV1]
+    rules: [DataPolicyRuleV1]
+
+pub fn data_policy_canonical_path_v1(path: text) -> text:
+    """Normalize `./`, `//`, and `dir/../` segments canonically without filesystem access."""
+    val cleaned = path.replace("\\", "/")
+    var parts: [text] = []
+    val leading_slash = cleaned.starts_with("/")
+    for seg in cleaned.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if parts.len() > 0 and parts[parts.len() - 1] != "..":
+                parts.pop()
+            elif not leading_slash:
+                parts.push("..")
+        else:
+            parts.push(seg)
+    val joined = parts.join("/")
+    if leading_slash: "/" + joined else: joined
+
+fn data_policy_parent_dir_v1(canonical_path: text) -> text:
+    var parts = canonical_path.split("/")
+    if parts.len() <= 1:
+        return ""
+    parts.pop()
+    val joined = parts.join("/")
+    if canonical_path.starts_with("/") and joined == "":
+        return "/"
+    joined
+
+fn data_policy_join_rel_v1(base_dir: text, target: text) -> text:
+    if target.starts_with("/") or base_dir == "":
+        return data_policy_canonical_path_v1(target)
+    data_policy_canonical_path_v1(base_dir + "/" + target)
+
+fn data_policy_extract_include_list_v1(doc: SdnValue, key: text, path: text,
+                                       owner: text) -> Result<[text], [DataSchemaDiagnosticV1]>:
+    val here = data_decl_provenance_v1(DataDeclOriginV1.Sdn, path, 0, owner)
+    match doc.get_path("data_policy." + key):
+        case None: Ok([])
+        case Some(node):
+            match node.as_array():
+                case None:
+                    Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, key, here, here,
+                        "'data_policy.{key}' must be a list of paths")])
+                case Some(items):
+                    var out: [text] = []
+                    for item in items:
+                        match item.as_str():
+                            case Some(s):
+                                if s.trim() == "":
+                                    return Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, key, here, here,
+                                        "empty include entry in 'data_policy.{key}' at {path}")])
+                                out.push(s)
+                            case None:
+                                return Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, key, here, here,
+                                    "non-text include entry in 'data_policy.{key}' at {path}")])
+                    Ok(out)
+
+fn data_policy_check_equal_specificity_conflicts_v1(rules: [DataPolicyRuleV1]) -> Result<bool, [DataSchemaDiagnosticV1]>:
+    var subjects: [text] = []
+    for r in rules:
+        var seen = false
+        for s in subjects:
+            if s == r.subject:
+                seen = true
+                break
+        if not seen:
+            subjects.push(r.subject)
+    for kind in [DataPolicyKindV1.Layout, DataPolicyKindV1.Collection, DataPolicyKindV1.Pointer]:
+        val wanted_code = data_policy_kind_code_v1(kind)
+        for subject in subjects:
+            var matched: [DataPolicyRuleV1] = []
+            for r in rules:
+                if data_policy_kind_code_v1(r.kind) == wanted_code and r.subject == subject:
+                    matched.push(r)
+            if matched.len() > 1:
+                match data_policy_resolve_rules_v1(kind, matched, "auto"):
+                    case Err(diag): return Err([diag])
+                    case Ok(_): pass
+    Ok(true)
+
+fn data_policy_load_visit_v1(canonical_path: text, owner: text, required: bool,
+                             read_fn: fn(text) -> text?,
+                             visiting: [text],
+                             visited: [text],
+                             out_paths: [text],
+                             out_decls: [DataAttrDeclV1],
+                             out_rules: [DataPolicyRuleV1]) -> Result<([text], [text], [DataAttrDeclV1], [DataPolicyRuleV1]), [DataSchemaDiagnosticV1]>:
+    val here = data_decl_provenance_v1(DataDeclOriginV1.Sdn, canonical_path, 0, owner)
+    for active in visiting:
+        if active == canonical_path:
+            return Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, canonical_path, here, here,
+                "include cycle detected at '{canonical_path}'")])
+    for done in visited:
+        if done == canonical_path:
+            return Ok((visited, out_paths, out_decls, out_rules))
+    val maybe_text = read_fn(canonical_path)
+    val content = match maybe_text:
+        case Some(t): t
+        case None:
+            if not required:
+                return Ok((visited, out_paths, out_decls, out_rules))
+            return Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, canonical_path, here, here,
+                "required include not found: '{canonical_path}'")])
+    val parsed = match parse_with_spans_and_issues(content):
+        case Err(e):
+            return Err([data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, canonical_path, here, here,
+                "SDN parse error in '{canonical_path}': {e}")])
+        case Ok(p): p.0
+    val req_incs = data_policy_extract_include_list_v1(parsed, "includes", canonical_path, owner)?
+    val opt_incs = data_policy_extract_include_list_v1(parsed, "optional_includes", canonical_path, owner)?
+    val base_dir = data_policy_parent_dir_v1(canonical_path)
+    var next_visiting = visiting
+    next_visiting.push(canonical_path)
+    var cur_visited = visited
+    var cur_paths = out_paths
+    var cur_decls = out_decls
+    var cur_rules = out_rules
+    for inc in req_incs:
+        val target = data_policy_join_rel_v1(base_dir, inc)
+        val res = data_policy_load_visit_v1(target, owner, true, read_fn,
+            next_visiting, cur_visited, cur_paths, cur_decls, cur_rules)?
+        cur_visited = res.0
+        cur_paths = res.1
+        cur_decls = res.2
+        cur_rules = res.3
+    for inc in opt_incs:
+        val target = data_policy_join_rel_v1(base_dir, inc)
+        val res = data_policy_load_visit_v1(target, owner, false, read_fn,
+            next_visiting, cur_visited, cur_paths, cur_decls, cur_rules)?
+        cur_visited = res.0
+        cur_paths = res.1
+        cur_decls = res.2
+        cur_rules = res.3
+    val own_decls = data_schema_decls_from_sdn_v1(content, canonical_path, owner)?
+    val own_rules = data_policy_rules_from_sdn_v1(content, canonical_path, owner)?
+    for d in own_decls:
+        cur_decls.push(d)
+    for r in own_rules:
+        cur_rules.push(r)
+    cur_visited.push(canonical_path)
+    cur_paths.push(canonical_path)
+    Ok((cur_visited, cur_paths, cur_decls, cur_rules))
+
+pub fn data_policy_load_with_includes_v1(root_path: text, owner: text,
+                                         read_fn: fn(text) -> text?) -> Result<DataPolicyIncludeBundleV1, [DataSchemaDiagnosticV1]>:
+    val canon = data_policy_canonical_path_v1(root_path)
+    val res = data_policy_load_visit_v1(canon, owner, true, read_fn, [], [], [], [], [])?
+    data_policy_check_equal_specificity_conflicts_v1(res.3)?
+    Ok(DataPolicyIncludeBundleV1(loaded_paths: res.1, decls: res.2, rules: res.3))

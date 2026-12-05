@@ -38,3 +38,24 @@ rule); the remaining suspect is the native/GPU atlas-upload lane, which needs a
 pure-Simple self-hosted binary or the browser_renderer GPU lane. The adjacent
 stb_truetype variable-font-instancing gap remains a seed/runtime-font
 limitation. No in-lane change.
+
+---
+
+## 2026-11-30 — lane p3-x5 (Windows host, base 60ad9721034)
+
+**Verdict: OPEN, blocked.** The remaining suspect is the native/GPU atlas-upload
+lane. Browser and GPU work is postponed for this sweep.
+
+- Ran with `C:/dev/keep/seeds/simple-local-20261127l.exe test`:
+  - `test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_atlas_ink_spec.spl`
+    passed 2/2;
+  - `test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_variable_raster_ink_spec.spl`
+    passed 1/1.
+- The 2026-11-29 wr-text-stager log covers all CPU paths. Today's run agrees
+  with it: the blank atlas (`selected=true ok=true nonwhite=0`) does not
+  reproduce in FontRenderer or the runtime font.
+- Closing this needs the native/GPU atlas upload to run on the browser_renderer
+  lane. The adjacent `wght` instancing gap in stb_truetype (`runtime_font.c`) is
+  unchanged.
+- In the shard, the status moved from `fixing` to `open`. I released the stale
+  2026-11-09 claim: it had no session and no heartbeat for 20 days.

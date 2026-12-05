@@ -119,6 +119,14 @@ pub mod gc_flags {
     /// store / generic-consumer loop cannot re-box the whole array every
     /// iteration (it degrades to the pre-lane behaviour: one box per wide store).
     pub const NO_REPACK: u8 = 0b100_0000;
+    /// RuntimeArray stores raw IEEE-754 doubles in data (`[f64]` lane). Always
+    /// set TOGETHER with `U64_PACKED`, so every site that treats a word-packed
+    /// array as leaf words (free, child walks, promote) stays memory-safe;
+    /// never combined with `LAZY_WORDS` / `NO_REPACK`, and never cleared: a
+    /// packed f64 array is not unpacked. Sites that decode or store elements
+    /// test this bit BEFORE `U64_PACKED`. Same value as the C lane's
+    /// `RT_CORE_ARRAY_FLAG_F64_PACKED`.
+    pub const F64_PACKED: u8 = 0b1000_0000;
 }
 
 impl HeapHeader {
@@ -706,6 +714,34 @@ fn erase_selected(
     }
 }
 
+type ExternalHeapPtrChecker = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+
+static EXTERNAL_HEAP_PTR_CHECKER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Register a C runtime fallback predicate for heap pointers allocated by
+/// `runtime_native.c` outside the Rust heap registry (e.g. `host-gpu-native-all`).
+#[no_mangle]
+pub extern "C" fn rt_heap_set_external_ptr_checker(checker: usize) {
+    EXTERNAL_HEAP_PTR_CHECKER.store(checker, std::sync::atomic::Ordering::Release);
+}
+
+pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+    if addr < MIN_VALID_HEAP_ADDR || addr & 0x7 != 0 {
+        return None;
+    }
+    let shard = heap_registry_shard(addr);
+    let registry = shard.set.try_lock().ok()?;
+    if !registry.contains(&addr) {
+        return None;
+    }
+    let header = unsafe { &*(addr as *const HeapHeader) };
+    if header.object_type != expected_kind {
+        return None;
+    }
+    Some(header.size)
+}
+
 #[inline]
 pub fn is_registered_heap_ptr(ptr: *mut HeapHeader) -> bool {
     let addr = ptr as usize;
@@ -714,11 +750,20 @@ pub fn is_registered_heap_ptr(ptr: *mut HeapHeader) -> bool {
     if addr != 0 && validated_cached(addr, epoch) {
         return true;
     }
-    let present = shard
+    let mut present = shard
         .set
         .lock()
         .map(|registry| registry.contains(&addr))
         .unwrap_or(false);
+    if !present && addr != 0 {
+        let ext = EXTERNAL_HEAP_PTR_CHECKER.load(std::sync::atomic::Ordering::Acquire);
+        if ext != 0 {
+            let checker: ExternalHeapPtrChecker = unsafe { std::mem::transmute(ext) };
+            if unsafe { checker(ptr as *mut std::ffi::c_void) } != 0 {
+                present = true;
+            }
+        }
+    }
     if present {
         validated_remember(addr, epoch);
     } else {
@@ -791,6 +836,7 @@ fn array_free_quarantine_check(addr: usize) {
     };
     if set.lock().is_ok_and(|set| set.contains(&addr)) {
         eprintln!("[array-free-quarantine] HIT: use of freed array at {addr:#x} (SIMPLE_ARRAY_FREE_QUARANTINE=1)");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
 }
@@ -1339,6 +1385,28 @@ mod validated_cache_tests {
         register_heap_ptr(ptr);
         assert!(is_registered_heap_ptr(ptr), "re-registered address validates again");
         assert!(unregister_heap_ptr_checked(ptr));
+        unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
+    }
+
+    #[test]
+    fn external_ptr_checker_accepts_core_c_registered_heap_ptrs() {
+        static SENTINEL_ADDR: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn test_checker(p: *mut std::ffi::c_void) -> i32 {
+            if (p as usize) == SENTINEL_ADDR.load(std::sync::atomic::Ordering::Acquire) {
+                1
+            } else {
+                0
+            }
+        }
+        let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut HeapHeader;
+        SENTINEL_ADDR.store(ptr as usize, std::sync::atomic::Ordering::Release);
+        assert!(!is_registered_heap_ptr(ptr));
+        rt_heap_set_external_ptr_checker(test_checker as usize);
+        assert!(is_registered_heap_ptr(ptr));
+        rt_heap_set_external_ptr_checker(0);
+        SENTINEL_ADDR.store(0, std::sync::atomic::Ordering::Release);
         unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
     }
 }

@@ -5761,6 +5761,54 @@ fn test_build_use_map_glob_import_populates_symbol_entries() {
     assert_eq!(use_map.get("log_info"), Some(&expected));
 }
 
+/// seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28:
+/// the use map's bare multi-candidate scan brings in names the `use` did not
+/// write. It must not do so for a text-only builtin: importing `helper` from a
+/// module that also owns a free `byte_len` must not put `byte_len` in scope,
+/// while naming it in the `use` still does. `dup_name` is the control showing
+/// the scan itself still runs.
+#[test]
+fn use_map_bare_scan_never_imports_text_only_builtin_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let src_root = temp.path().join("src");
+    let bytes_path = src_root.join("util/bytes.spl");
+    let other_path = src_root.join("util/other.spl");
+    let consumer_path = src_root.join("app/consumer.spl");
+    std::fs::create_dir_all(bytes_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(consumer_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bytes_path,
+        "fn byte_len(data: [u8]) -> i64:\n    99\n\nfn dup_name() -> i64:\n    1\n\nfn helper() -> i64:\n    2\n",
+    )
+    .unwrap();
+    // A second candidate for both names makes them multi-candidate.
+    std::fs::write(
+        &other_path,
+        "struct Buf:\n    n: i64\n\nimpl Buf:\n    fn byte_len() -> i64:\n        self.n\n\nfn dup_name() -> i64:\n    3\n",
+    )
+    .unwrap();
+    std::fs::write(&consumer_path, "use util.bytes.{helper}\nfn main():\n    helper()\n").unwrap();
+
+    let file_sources: Vec<(PathBuf, String)> = [&bytes_path, &other_path, &consumer_path]
+        .iter()
+        .map(|path| ((*path).clone(), std::fs::read_to_string(path).unwrap()))
+        .collect();
+    let result = super::imports::build_import_map(&file_sources, std::slice::from_ref(&src_root), &src_root);
+    let bytes_prefix = module_prefix_from_path(&bytes_path, &src_root);
+
+    let use_map_for = |source: &str| {
+        let ast = simple_parser::Parser::new(source).parse().unwrap();
+        super::imports::build_use_map_from_ast(&ast, &result.all_mangled, &result.re_exports)
+    };
+    let unnamed = use_map_for("use util.bytes.{helper}\nfn main():\n    helper()\n");
+    assert_eq!(unnamed.get("helper"), Some(&format!("{bytes_prefix}__helper")));
+    assert_eq!(unnamed.get("dup_name"), Some(&format!("{bytes_prefix}__dup_name")));
+    assert_eq!(unnamed.get("byte_len"), None, "byte_len was not named in the use");
+
+    let named = use_map_for("use util.bytes.{helper, byte_len}\nfn main():\n    helper()\n");
+    assert_eq!(named.get("byte_len"), Some(&format!("{bytes_prefix}__byte_len")));
+}
+
 #[test]
 fn native_project_fs_platform_aliases_keep_the_sync_path_owner() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -9103,10 +9151,10 @@ fn test_cache_invalid_read_never_unlinks_concurrent_publication_path() {
 }
 
 #[test]
-fn test_cache_excludes_entry_and_inline_asm_objects() {
-    assert!(!super::object_cache_eligible(true, "fn main():\n    return 0\n"));
-    assert!(!super::object_cache_eligible(false, "asm { nop }\n"));
-    assert!(super::object_cache_eligible(false, "fn helper():\n    return 0\n"));
+fn test_cache_admits_entry_and_excludes_inline_asm_objects() {
+    assert!(super::object_cache_eligible("fn main():\n    return 0\n"));
+    assert!(!super::object_cache_eligible("asm { nop }\n"));
+    assert!(super::object_cache_eligible("fn helper():\n    return 0\n"));
 }
 
 /// Regression test for a suspected cache hit/miss mix bug (issue #64): when an
@@ -10497,6 +10545,81 @@ fn suffix_index_keeps_leading_underscore_of_private_helper() {
 }
 
 #[test]
+fn suffix_of_dot_escaped_private_method_never_splits_inside_dot_escape() {
+    use super::imports::{build_suffix_index, resolve_by_suffix, suffix_of};
+    let priv_method = "lib__common__exec_contract__profile_key__ProfileTable_dot__index_of".to_string();
+    assert_eq!(suffix_of(&priv_method), Some("ProfileTable_dot__index_of"));
+    assert_eq!(
+        suffix_of("pkg__mod__Owner_dot___priv"),
+        Some("Owner_dot___priv")
+    );
+    assert_eq!(suffix_of("a_dot_b__Foo"), Some("Foo"));
+    assert_eq!(suffix_of("ProfileTable_dot__index_of"), None);
+    assert_eq!(suffix_of("_dot__foo"), None);
+
+    let mut all = std::collections::HashMap::new();
+    all.insert("ProfileTable._index_of".to_string(), vec![priv_method]);
+    let index = build_suffix_index(&all);
+    assert!(index.get("index_of").is_none());
+    assert!(index.get("_index_of").is_none());
+    assert_eq!(resolve_by_suffix("str.last_index_of", &index), None);
+}
+
+#[test]
+fn mangle_mir_preserves_text_last_index_of_even_with_profile_table_import() {
+    let mut mir = crate::mir::MirModule::new();
+    let mut func = crate::mir::MirFunction::new(
+        "main".to_string(),
+        crate::hir::TypeId::VOID,
+        simple_parser::Visibility::Private,
+    );
+    func.blocks[0].instructions.push(crate::mir::MirInst::MethodCallStatic {
+        dest: Some(crate::mir::VReg(1)),
+        receiver: crate::mir::VReg(0),
+        func_name: "str.last_index_of".to_string(),
+        args: vec![],
+    });
+    func.blocks[0].instructions.push(crate::mir::MirInst::MethodCallStatic {
+        dest: Some(crate::mir::VReg(2)),
+        receiver: crate::mir::VReg(0),
+        func_name: "last_index_of".to_string(),
+        args: vec![],
+    });
+    func.blocks[0].terminator = crate::mir::Terminator::Return(None);
+    mir.functions.push(func);
+
+    let priv_method = "lib__common__exec_contract__profile_key__ProfileTable_dot__index_of".to_string();
+    let import_map = std::collections::HashMap::from([
+        ("ProfileTable._index_of".to_string(), priv_method.clone()),
+    ]);
+    let suffix_index = std::collections::HashMap::from([
+        ("index_of".to_string(), vec!["other__mod__index_of".to_string()]),
+        ("of".to_string(), vec!["other__mod__of".to_string()]),
+        ("ProfileTable_dot__index_of".to_string(), vec![priv_method]),
+    ]);
+    super::mangle::mangle_mir(
+        &mut mir,
+        "lib__nogc_sync_mut__io__disk_bound",
+        true,
+        &import_map,
+        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
+        &suffix_index,
+    );
+
+    match (&mir.functions[0].blocks[0].instructions[0], &mir.functions[0].blocks[0].instructions[1]) {
+        (
+            crate::mir::MirInst::MethodCallStatic { func_name: qual, .. },
+            crate::mir::MirInst::MethodCallStatic { func_name: bare, .. },
+        ) => {
+            assert_eq!(qual, "str.last_index_of");
+            assert_eq!(bare, "last_index_of");
+        }
+        other => panic!("expected static method calls, got {other:?}"),
+    }
+}
+
+#[test]
 fn core_c_vector_provider_pin_is_validated_and_scoped_to_the_loader_tu() {
     use super::tools::{
         core_c_vector_provider_pin, core_c_vector_provider_pin_define,
@@ -10810,14 +10933,14 @@ fn erased_some_arm_user_enum_identity_survives_runtime_name_qualification() {
 /// qualification stamps `pkg.owner.Option`) and a generic Some-owner.
 #[test]
 fn erased_some_arm_binds_user_option_and_generic_owner_after_qualification() {
-    let source = "enum Option:\n    Some(i64)\n    None\n\nenum Bi<T>:\n    Some(T)\n    None\n\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return -5\n    -9\n\nfn main() -> i64:\n    val b: Bi<i64> = Bi.Some(7)\n    g(Option::Some(42)) * 10 + g(b)\n";
+    let source = "enum Opt:\n    Some(i64)\n    None\n\nenum Bi<T>:\n    Some(T)\n    None\n\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return -5\n    -9\n\nfn main() -> i64:\n    val b: Bi<i64> = Bi.Some(7)\n    g(Opt::Some(42)) * 10 + g(b)\n";
     let ast = simple_parser::Parser::new(source).parse().unwrap();
     let mut lowerer = crate::hir::Lowerer::new();
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
     let lowered = lowerer.lower_module(&ast).expect("module should lower");
     let mut mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
-    for name in ["Option", "Bi"] {
+    for name in ["Opt", "Bi"] {
         mir.local_globals.insert(name.to_string());
     }
     super::mangle::qualify_enum_runtime_names(
@@ -10831,4 +10954,308 @@ fn erased_some_arm_binds_user_option_and_generic_owner_after_qualification() {
     let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
     jit.compile_module(&mir).expect("JIT compilation");
     assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 427);
+}
+
+/// The erased bare-`None` arm names user enums through the qualified identity
+/// too, so a native build matches `Opt.None` and `Q.None` (a `None`-only enum).
+/// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+#[test]
+fn erased_none_arm_user_enum_identity_survives_runtime_name_qualification() {
+    let source = "enum Opt:\n    Some(i64)\n    None\n\nenum Q:\n    Here(i64)\n    None\n\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return -5\n    -9\n\nfn q(x) -> i64:\n    match x:\n        None: return -6\n        Here(v): return v\n    -9\n\nfn main() -> i64:\n    g(Opt.Some(4)) * 1000 + g(Opt.None) * -100 + q(Q.None) * -10 + q(Q.Here(3))\n";
+    let ast = simple_parser::Parser::new(source).parse().unwrap();
+    let mut lowerer = crate::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let lowered = lowerer.lower_module(&ast).expect("module should lower");
+    let mut mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
+    for name in ["Opt", "Q"] {
+        mir.local_globals.insert(name.to_string());
+    }
+    super::mangle::qualify_enum_runtime_names(
+        &mut mir,
+        "pkg.owner",
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
+    jit.compile_module(&mir).expect("JIT compilation");
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 4563);
+}
+
+/// The erased `f64?` boundary (Option `Some` -> tagged float) tests the
+/// builtin Option identity, which native qualification must leave alone.
+/// seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
+#[test]
+fn erased_f64_option_some_boundary_survives_runtime_name_qualification() {
+    let source = "enum Opt:\n    Some(i64)\n    None\n\nfn h(x) -> i64:\n    match x:\n        Some(v):\n            if v == 0.1:\n                return 1\n            return 3\n        None: return 4\n    5\n\nfn main() -> i64:\n    val a: f64? = Some(0.1)\n    val c: f64? = None\n    h(a) * 100 + h(c) * 10 + h(Opt.None)\n";
+    let ast = simple_parser::Parser::new(source).parse().unwrap();
+    let mut lowerer = crate::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let lowered = lowerer.lower_module(&ast).expect("module should lower");
+    let mut mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
+    mir.local_globals.insert("Opt".to_string());
+    super::mangle::qualify_enum_runtime_names(
+        &mut mir,
+        "pkg.owner",
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
+    jit.compile_module(&mir).expect("JIT compilation");
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 144);
+}
+
+/// The bare `None` arm tests the stamp the constructors leave, so it carries no
+/// enum id for qualification to re-point: None-first owners sharing a
+/// discriminant still match exactly after qualification, and Result values
+/// never do.
+/// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+#[test]
+fn erased_none_arm_stamp_survives_runtime_name_qualification() {
+    let source = "enum Q1:\n    None\n    A(i64)\n\nenum Q2:\n    None\n    B(i64)\n\nfn g(x) -> i64:\n    match x:\n        None: return 1\n        _: return 0\n    -9\n\nfn main() -> i64:\n    val ok: Result<i64, text> = Ok(3)\n    var s = 0\n    var i = 0\n    while i < 2:\n        s = s * 10000 + g(Q1.None) * 1000 + g(Q2.None) * 100 + g(Q2.B(4)) * 10 + g(ok)\n        i = i + 1\n    s\n";
+    let ast = simple_parser::Parser::new(source).parse().unwrap();
+    let mut lowerer = crate::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let lowered = lowerer.lower_module(&ast).expect("module should lower");
+    let mut mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
+    for name in ["Q1", "Q2"] {
+        mir.local_globals.insert(name.to_string());
+    }
+    super::mangle::qualify_enum_runtime_names(
+        &mut mir,
+        "pkg.owner_set",
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    // One arm, one call, and nothing but the subject in it.
+    let tests: Vec<usize> = mir
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+        .filter_map(|inst| match inst {
+            crate::mir::MirInst::Call { target, args, .. } if target.name() == "rt_is_none_variant" => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tests, vec![1]);
+    let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
+    jit.compile_module(&mir).expect("JIT compilation");
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 11_001_100);
+}
+
+/// Typed `f64?` readers over an explicit `Some(x)` (the Option enum holding the
+/// RAW IEEE bits) built as a real native archive and linked against the core-C
+/// runtime: every reader must return `x` exactly. Bit `k` of the result marks
+/// a mismatch; the denormals `4.9e-324`, `* 2.0` and `* 9.0` carry the low-3-bit
+/// patterns 0b001 (TAG_HEAP) and 0b010 (TAG_FLOAT).
+/// seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
+#[cfg(target_os = "linux")]
+#[test]
+fn native_typed_f64_option_some_readers_keep_exact_bits_against_c_runtime() {
+    let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("probe.spl"),
+        concat!(
+            "fn same(g: f64, w: f64) -> bool:\n    if w != w:\n        return g != g\n",
+            "    if w == 0.0:\n        return g == 0.0 and (1.0 / g) == (1.0 / w)\n    g == w\n",
+            "fn bit(ok: bool, k: i64) -> i64:\n    if ok:\n        return 0\n    k\n",
+            "fn mk(x: f64) -> f64?:\n    return Some(x)\n",
+            "fn readers(x: f64) -> i64:\n    var r = 0\n    val c: f64? = Some(x)\n",
+            "    r = r + bit(same(c ?? 9.0, x), 1)\n",
+            "    var iv = 9.0\n    if val v = c:\n        iv = v\n    r = r + bit(same(iv, x), 2)\n",
+            "    r = r + bit(same(c.unwrap(), x), 4)\n",
+            "    r = r + bit(same(mk(x) ?? 9.0, x), 8)\n",
+            "    r\n",
+            // `[f64].at` boxes the payload as a heap float: the C twin of
+            // rt_option_float_bits must read that form too.
+            "fn boxed(c: f64?, x: f64) -> i64:\n    var mv = 9.0\n    match c:\n        Some(v): mv = v\n        None: mv = 8.0\n",
+            "    bit(same(c ?? 9.0, x), 1) + bit(same(mv, x), 2) + bit(same(c.unwrap(), x), 4)\n",
+            "fn check() -> i64:\n    val ys: [f64] = [0.1, 0.2]\n",
+            "    readers(0.1) + readers(4.9e-324 * 2.0) * 16 + readers(1e-300) * 4096 + boxed(ys.at(0), 0.1) * 65536 + (readers(4.9e-324) + readers(4.9e-324 * 9.0)) * 524288\n",
+        ),
+    )
+    .unwrap();
+    let archive = temp.path().join("probe.a");
+    let result = NativeProjectBuilder::new(temp.path().to_path_buf(), archive.clone())
+        .source_dir(src)
+        .config(NativeBuildConfig {
+            emit_archive: true,
+            backend: "cranelift".to_string(),
+            num_threads: Some(1),
+            ..Default::default()
+        })
+        .build()
+        .expect("native-project compilation");
+    assert_eq!(result.failed, 0);
+    let runtime = build_core_c_runtime_library(temp.path()).expect("real core-C runtime");
+    let runner = temp.path().join("runner.c");
+    fs::write(
+        &runner,
+        "#include <stdint.h>\n#include <stdio.h>\nextern int64_t probe__check(void);\nint main(void) {\n    int64_t r = probe__check();\n    printf(\"mismatch=%lld\\n\", (long long)r);\n    return r != 0;\n}\n",
+    )
+    .unwrap();
+    let executable = temp.path().join("probe");
+    let link = std::process::Command::new(find_c_compiler())
+        .arg("-I")
+        .arg(repo_root_for_native_project_tests().join("src/runtime"))
+        .arg(runner)
+        .arg(archive)
+        .arg(runtime)
+        .args(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let output = std::process::Command::new(executable).output().unwrap();
+    assert!(
+        output.status.success(),
+        "typed f64? readers lost payload bits: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Inline (tag, bits) typed `f64?` locals, built as a real native archive and
+/// linked against the core-C runtime (the C twins of `rt_option_float_tag` /
+/// `rt_option_float_pack`). Bit `k` of the result marks a mismatch. Covers the
+/// nil-word denormal (`4.9e-324 * 3.0`, bits == 3), None vs Some(NaN), every
+/// carrier (local, copy, return, param, struct field, array element, erased
+/// generic), and the `unwrap_or` / `?` readers (`expect` is left to the JIT spec: the
+/// core-C runtime has no `rt_expect_or_trap`).
+/// seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+/// seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27
+#[cfg(target_os = "linux")]
+#[test]
+fn native_inline_f64_option_carriers_and_readers_are_exact_against_c_runtime() {
+    let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("probe.spl"),
+        concat!(
+            "struct Holder:\n    a: f64?\n",
+            "fn same(g: f64, w: f64) -> bool:\n    if w != w:\n        return g != g\n",
+            "    if w == 0.0:\n        return g == 0.0 and (1.0 / g) == (1.0 / w)\n    g == w\n",
+            "fn bit(ok: bool, k: i64) -> i64:\n    if ok:\n        return 0\n    k\n",
+            "fn mk(x: f64) -> f64?:\n    return Some(x)\n",
+            "fn flat(x: f64) -> f64?:\n    return x\n",
+            "fn thru(c: f64?) -> f64?:\n    c\n",
+            "fn ident<T>(o: T?) -> T?:\n    o\n",
+            "fn tryq(c: f64?) -> f64?:\n    val v = c?\n    Some(v)\n",
+            "fn chk(x: f64) -> i64:\n    val c: f64? = Some(x)\n    var r = 0\n",
+            "    r = r + bit(same(c ?? 9.0, x), 1)\n",
+            "    r = r + bit(same(c.unwrap(), x), 2)\n",
+            "    var iv = 9.0\n    if val v = c:\n        iv = v\n    r = r + bit(same(iv, x), 4)\n",
+            "    var mv = 9.0\n    match c:\n        Some(v): mv = v\n        None: mv = 8.0\n    r = r + bit(same(mv, x), 8)\n",
+            "    r = r + bit(c != nil, 16)\n",
+            "    var d: f64? = None\n    r = r + bit(d == nil, 32)\n    d = c\n    r = r + bit(same(d ?? 9.0, x), 64)\n",
+            "    d = nil\n    r = r + bit(same(d ?? 9.0, 9.0), 128)\n",
+            "    val m: f64? = mk(x)\n    r = r + bit(same(m ?? 9.0, x), 256)\n",
+            "    val p: f64? = thru(c)\n    r = r + bit(same(p ?? 9.0, x), 512)\n",
+            "    val fl: f64? = flat(x)\n    r = r + bit(same(fl ?? 9.0, x), 1024)\n",
+            "    val h = Holder(a: c)\n    r = r + bit(same(h.a ?? 9.0, x), 2048)\n",
+            "    val xs: [f64?] = [c, None]\n    r = r + bit(same(xs[0] ?? 9.0, x), 4096)\n",
+            "    val e1: f64? = xs[1]\n    r = r + bit(e1 == nil, 8192)\n",
+            "    val g: f64? = ident(c)\n    r = r + bit(same(g ?? 9.0, x), 16384)\n",
+            "    val u: f64 = c.unwrap_or(9.0)\n    r = r + bit(same(u, x), 32768)\n",
+            "    val nn: f64? = None\n    r = r + bit(same(nn.unwrap_or(9.0), 9.0), 65536)\n",
+            "    val nl: f64? = nil\n    val ud: f64 = nl.unwrap_or(x)\n    r = r + bit(same(ud, x), 262144)\n",
+            // The same local escapes twice: both callees must see the value.
+            "    r = r + bit(same(thru(c) ?? 9.0, x) and same(thru(c) ?? 9.0, x), 524288)\n",
+            "    val t: f64? = tryq(c)\n    r = r + bit(same(t ?? 9.0, x), 131072)\n",
+            "    r\n",
+            "fn check() -> i64:\n    val nan = 0.0 / 0.0\n",
+            "    chk(4.9e-324 * 3.0) + chk(0.1) + chk(nan) + chk(4.9e-324) + chk(4.9e-324 * 2.0) + chk(-0.0)\n",
+        ),
+    )
+    .unwrap();
+    let archive = temp.path().join("probe.a");
+    let result = NativeProjectBuilder::new(temp.path().to_path_buf(), archive.clone())
+        .source_dir(src)
+        .config(NativeBuildConfig {
+            emit_archive: true,
+            backend: "cranelift".to_string(),
+            num_threads: Some(1),
+            ..Default::default()
+        })
+        .build()
+        .expect("native-project compilation");
+    assert_eq!(result.failed, 0);
+    let runtime = build_core_c_runtime_library(temp.path()).expect("real core-C runtime");
+    let runner = temp.path().join("runner.c");
+    fs::write(
+        &runner,
+        "#include <stdint.h>\n#include <stdio.h>\nextern int64_t probe__check(void);\nint main(void) {\n    int64_t r = probe__check();\n    printf(\"mismatch=%lld\\n\", (long long)r);\n    return r != 0;\n}\n",
+    )
+    .unwrap();
+    let executable = temp.path().join("probe");
+    let link = std::process::Command::new(find_c_compiler())
+        .arg("-I")
+        .arg(repo_root_for_native_project_tests().join("src/runtime"))
+        .arg(runner)
+        .arg(archive)
+        .arg(runtime)
+        .args(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let output = std::process::Command::new(executable).output().unwrap();
+    assert!(
+        output.status.success(),
+        "inline f64? carriers/readers mismatch: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The one-word form of an escaping inline `f64?` local is built at the
+/// ASSIGNMENT, like the one-word slot it replaces. Built lazily at the first
+/// escaping read it belonged to the transient scope open at that read:
+/// assigned outside a scope, first read inside one, read again after
+/// `rt_transient_array_scope_end` returned a freed pointer (`b` and `k` read
+/// 1081.0, a later allocation, instead of 1.25).
+/// seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+#[test]
+fn jit_inline_f64_option_word_outlives_the_scope_of_its_first_escaping_read() {
+    let source = concat!(
+        "extern fn rt_transient_array_scope_begin() -> bool\n",
+        "extern fn rt_transient_array_scope_end() -> bool\n",
+        "fn id(o: f64?) -> f64?:\n    o\n",
+        "fn rd(o: f64?) -> f64:\n    o ?? -1.0\n",
+        "fn churn(n: i64) -> f64:\n    var t = 0.0\n    var xs: [f64?] = []\n    var i = 0\n",
+        "    while i < n:\n        xs.push(Some(i.to_f64() + 1000.0))\n        i = i + 1\n",
+        "    for x in xs:\n        t = t + (x ?? 0.0)\n    t\n",
+        "fn main() -> i64:\n    val c: f64? = Some(1.25)\n",
+        "    rt_transient_array_scope_begin()\n    val a = rd(id(c))\n    rt_transient_array_scope_end()\n",
+        "    val t = churn(2000)\n    val b = rd(id(c))\n    val k = id(c)\n    var r = 0\n",
+        "    if a != 1.25:\n        r = r + 1\n    if b != 1.25:\n        r = r + 2\n",
+        "    if (k ?? -2.0) != 1.25:\n        r = r + 4\n    if t != 3999000.0:\n        r = r + 8\n    r\n",
+    );
+    let ast = simple_parser::Parser::new(source).parse().unwrap();
+    let mut lowerer = crate::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let lowered = lowerer.lower_module(&ast).expect("module should lower");
+    let mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
+    let main = mir.functions.iter().find(|f| f.name == "main").expect("main");
+    assert!(
+        main.locals.iter().any(|l| l.name == "c$word"),
+        "the escaping local keeps a one-word slot"
+    );
+    let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
+    jit.compile_module(&mir).expect("JIT compilation");
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 0);
 }

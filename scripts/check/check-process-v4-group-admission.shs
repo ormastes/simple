@@ -2,10 +2,10 @@
 # Host component evidence: V4 lifecycle, Linux ProcessGroup retirement through
 # the real V4 start path, and strict cgroup population decoding.
 # This does not qualify all-descendant containment or the BuildRunner gate.
-# The V4 checks run first: the population-only selfcheck no longer builds
-# standalone (doc/08_tracking/bug/linux_group_owner_unavailable_selfcheck_stale_2026-11-13.md).
 set -eu
-if [ "$(uname -s)" != Linux ]; then
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+if [ "$(host_os)" != linux ]; then
     echo 'process-v4-group-admission: requires Linux (not a PASS)' >&2
     exit 77
 fi
@@ -34,7 +34,50 @@ timeout 60 "$scratch/group-retire-selfcheck"
     -o "$scratch/group-retire-fault-selfcheck"
 timeout 60 "$scratch/group-retire-fault-selfcheck"
 sh "$root/scripts/check/check-linux-cgroup-events-parser.shs"
-"$cc" -D_GNU_SOURCE -std=c11 -O1 -Wall -Wextra \
-    "$root/src/runtime/test/runtime_linux_group_owner_unavailable_selfcheck.c" \
-    -o "$scratch/group-selfcheck"
-timeout 10 "$scratch/group-selfcheck" --population-only
+# Group-stream component checks use real native value and transport providers.
+runtime="$root/src/runtime"
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -c "$runtime/runtime_native.c" -o "$scratch/runtime_native.o"
+
+for name in group_stream_no_child_scope_v2 group_stream_profile_v3 piped_group_stream_v2; do
+    case "$name" in
+        piped_group_stream_v2) provider="$runtime/runtime_socket_nonblock.c" ;;
+        *) provider="$runtime/runtime_process_tree.c" ;;
+    esac
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" "$scratch/runtime_native.o" \
+        "$provider" -o "$scratch/$name"
+    TMPDIR="$scratch" timeout 30 "$scratch/$name"
+done
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -I"$runtime" -c "$runtime/runtime_process.c" -o "$scratch/runtime_process.o"
+
+# The legacy population fixture includes the real process owner and therefore
+# also needs its process-stream and local Unix transport providers.
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -I"$runtime" "$runtime/test/runtime_linux_group_owner_unavailable_selfcheck.c" \
+    "$scratch/runtime_native.o" "$scratch/runtime_process.o" "$runtime/runtime_socket_nonblock.c" \
+    "$runtime/runtime_process_tree.c" -o "$scratch/group-population"
+TMPDIR="$scratch" timeout 10 "$scratch/group-population" --population-only
+
+# Bounded byte capture uses the actual POSIX process owner and native values.
+for name in process_bytes_posix process_bytes_posix_exit127 runtime_process_nul_capture; do
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" \
+        "$scratch/runtime_native.o" "$scratch/runtime_process.o" "$runtime/runtime_fork.c" "$runtime/runtime_memtrack.c" -o "$scratch/$name"
+    timeout 10 "$scratch/$name"
+done
+
+# These fixtures include the process owner to observe the real registry and
+# input state. Only the input-control fixture supplies a test write wrapper.
+for name in piped_process_ref_v1 process_input_control_v1; do
+    case "$name" in
+        process_input_control_v1) set -- -Wl,--wrap=write ;;
+        *) set -- ;;
+    esac
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" \
+        "$scratch/runtime_native.o" "$runtime/runtime_socket_nonblock.c" "$runtime/runtime_process_tree.c" "$@" -o "$scratch/$name"
+    TMPDIR="$scratch" timeout 30 "$scratch/$name"
+    printf 'PASS: process owner fixture %s\n' "$name"
+done

@@ -190,3 +190,156 @@ Disposition: BLOCKED. Header flipped OPEN → BLOCKED 2026-11-11 (lane p3-comp9)
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lanes boot16/p3-comp9: BLOCKED — the verbatim grant (sanctioned native-build run) is re-recorded intact in the boot16 addendum; the Windows native-build path cannot be exercised in this lane. No in-lane change.
+
+## 2026-11-29 p3-wd — reproduced on this Windows host with the Rust engine; new, different blocker
+
+Seed built from this branch (`C:/dev/lanes/p3-wb-target/release/simple.exe`, 68700672 B),
+llvm-mingw UCRT on PATH. The fast Rust engine (not the ~28 min interpreted worker) was used:
+
+```
+$ SIMPLE_NATIVE_BUILD_RUST=1 simple.exe native-build --source src/compiler --source src/app \
+    --source src/lib --entry-closure --entry src/app/mcp/main.spl -o build/tmp/mcp.exe
+[native-build] compiled=194 reused=0 failed=736 scope=scope-1f95854d8f40d507
+  - src\app\mcp\main_dispatch.spl => timeout (300s)
+  (other 735 = "NOT_ATTEMPTED: previous native worker timed out; refusing replacement admission")
+```
+
+So the HIR-entry abort is gone on this engine (194 modules compile; no `undefined field
+'symbols'`, no enum-len error), and the blocker is now ONE module, `src/app/mcp/main_dispatch.spl`
+(777 lines), whose per-file native worker exceeds the 300s budget; the admission rule then
+refuses the other 735. An entry-closure build of `main_dispatch.spl` alone also had not finished
+at 200s. Not diagnosed (compile-time blowup in HIR/MIR/codegen for that module; needs a
+per-phase profile, e.g. bisect the dispatch function). Status stays BLOCKED/OPEN with this
+sharper, reproducible shape; MIR error count still unobtainable.
+
+## Update 2026-11-29
+
+Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- Inspected `src/app/mcp/main_dispatch.spl` (777 lines): uses function-local `use` imports in `_dispatch_*` handlers, linear `if name == "..."` chains in `_is_in_process_tool` / `_dispatch_ip_*`, and a 55-arm `match name:` in `_cli_passthrough_spec`.
+- Probed `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_LIB=src bin/simple native-build --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/mcp/main_dispatch.spl -o /tmp/mcp_disp_test`: compiled all 915 closure modules (`compiled=915 reused=0 failed=0`) within 45s (link failed on seed-missing `rt_value_eq`), confirming the >300s per-file worker timeout on `main_dispatch.spl` is Windows-host-specific and did not reproduce on Linux aarch64. Status remains `open`.
+
+## 2026-11-30 p3-x3 — WHERE `main_dispatch.spl` spends its time: import-closure walk + 24-entry parse-cache thrash (Windows; the Windows-vs-Linux multiplier is NOT explained)
+
+Seed: built from this branch at `C:/dev/lanes/p3-x3-target/release/simple.exe`
+(adds the gated `SIMPLE_TRACE_IMPORT_LOAD=1` tracer in
+`src/compiler_rust/compiler/src/hir/lower/import_loader.rs`). **Held:** the tracer did not land with this record; it waits for a Fable seed review on branch `work/p3-x3-20261129` (commit `a5560d8a016`). Binary identity:
+the segment table below ran on the 69116416-byte build of 2026-11-30 03:19;
+the earlier phase-only runs used the 68832768-byte (01:23) and 68939776-byte
+(02:13) builds of the same branch plus one run on the p3-wb seed
+(`C:/dev/lanes/p3-wb-target/release/simple.exe`, 68937728 B). The tracer is
+inert when the env var is unset. Command, fresh `SIMPLE_CACHE_SCOPE` per run,
+runs back to back, never concurrent:
+
+```
+SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_TRACE_IMPORT_LOAD=1 \
+  SIMPLE_CACHE_SCOPE=<fresh> sh scripts/perf/measure-peak-rss.shs -- simple.exe native-build \
+  --source src/compiler --source src/app --source src/lib --entry-closure \
+  --entry src/app/mcp/main_dispatch.spl -o out.exe
+```
+
+**Phase profile (`SIMPLE_NATIVE_FILE_TIMING=1`), 4 runs at the default cache:**
+`parse` 0.19-0.22s, `pre_hir` 2.1-4.4s, **`hir` 284-348s**, `mir` 0.6-0.7s,
+`codegen` 0.9-1.2s; file wall 291-355s, cpu 205-238s (32 workers, loaded host —
+the 300s budget is wall-clock and cpu stays under it).
+
+**Inside `hir`: the first import to reach the compiler closure costs ~90%.**
+`fn _dispatch_ip_source` does `use app.mcp.main_lazy_source_tools.{handle_source_open, handle_set_visibility}`;
+that module imports `app.source_view.service` and
+`app.simple_lsp_mcp.visibility_state`, through which the compiler frontend is
+reached (no other `main_lazy_*` handler imports `compiler.*`/`app.cli`
+directly). That single `load_imported_types` call took 256-303s: **1787
+uncached walks over 562 units, 0 failures**; walks == distinct
+`(unit, target)` keys, e.g. `compiler/10.frontend/core/ast.spl` 174 walks for
+174 distinct targets, `types.spl` 91, `lexer.spl` 29. The figure is
+order-dependent (later imports in the file run warm); all other
+function-local uses in the file total ~25s.
+
+Segment split (exclusive of nested walks), default cache vs
+`SIMPLE_PARSED_SOURCE_CACHE_MAX=1024`, same binary, one run each:
+
+| | default (24/thread) | cache 1024 |
+|---|---|---|
+| that import | 256.4s | 143.7s |
+| AST parses on the thread | **1321** (562 units) | 569 |
+| parse at walk entry | 104.7s | 8.1s |
+| preregister loop (incl. first parses) | 72.1s | 54.9s |
+| dependency loop (cached-hit path) | 51.7s | 52.3s |
+| symbol registration | 20.5s | 20.7s |
+| `main_dispatch` hir / file wall | 284.2s / 291.3s | 164.5s / 171.5s |
+| build peak RSS (`measure-peak-rss`, ps-sample) | **1.95 GB** | **8.57 GB** |
+
+(Both builds failed — 450 vs 368 modules compiled before the admission rule
+stopped them — so their total walls are not comparable and are not reported.)
+
+Where the time goes, in cost order:
+1. **Parse-cache thrash.** Compile workers cap the thread-local
+   `PARSED_SOURCE_CACHE` at 24 (`PARSED_SOURCE_CACHE_COMPILE_MAX_DEFAULT`,
+   `module_cache.rs:54`), but one file's import walk touches 562 units, so ASTs
+   are evicted and re-parsed (~750 re-parses, ~100s). Raising the cap fixes the
+   time but multiplies memory by ~4.4x because every one of the 32 workers keeps
+   its own copy — **not acceptable as the fix**; the cap was not changed.
+2. **Per-target re-walk.** A unit is walked once per distinct import target set;
+   each walk re-runs its whole dependency loop even though every dependency
+   request is then a cache hit (~52s of cached-hit path overhead, ~29 ms/walk),
+   plus registration (~20s).
+3. The import itself is heavy by design: the MCP dispatcher's source tools pull
+   in the compiler frontend.
+
+**What this does NOT explain:** every count above (cap 24, 1787 walks, 1321
+parses) is platform-independent, yet the 2026-11-29 Linux aarch64 probe built all
+915 modules within 45s while here one file burns 205-238s of CPU. These numbers
+locate the cost; they do not show why Windows is that much slower per unit of
+work. The allocator choice is not the difference (mimalloc is the default
+`#[global_allocator]` on every platform, `driver/Cargo.toml:103`). Contention
+discriminator: see the `--threads 4` addendum below — it shows the multiplier is CPU inflation at 32 workers.
+
+It is **not specific to `main_dispatch.spl`**: in the same builds
+`perf_analysis_rule.spl` (hir 229s; its compiler import: 915 walks / 428 parses),
+`entry_and_fixes.spl` (hir 240s; 1712 walks / 1189 parses),
+`symbol_views.spl` (hir 282s; 1728 walks / 1257 parses),
+`feature_visibility.spl` and `traceability_and_assertions.spl` ran 288-311s
+wall. Independently, `parser_stmts.spl` (3153 lines) spends 56-226s in
+**codegen** across runs (hir 76-82s) and timed out once on that alone. Each
+build had 1-4 timeouts; editing `main_dispatch.spl` alone cannot unblock the
+entry-closure build.
+
+**Fix sketch (seed, not attempted — exceeds the P3 box; premises marked):**
+parse each closure file once per PROCESS, not per worker thread, via an
+immutable `Arc<Module>` map built before the parallel phase and shared by all
+workers without locks. UNVERIFIED premises: (a) `simple_parser::ast::Module` is
+`Send + Sync` (only `parser/src/ast*` was grepped for `Rc`/`RefCell`, none
+found); (b) discovery already parses every closure file once
+(`pipeline/native_project/discovery.rs:929`) but with its own OS-branch / cfg
+preprocessing, so reusing those ASTs needs proof that it matches
+`parsed_imported_module`'s cfg pipeline. Second, skip the dependency loop on a
+repeat walk of a unit whose previous walk's dependency loads all completed
+(needs proof that the `bind_imported_*` hit-path calls are idempotent for a
+fixed `caller_key`, and care for cycle-skipped dependencies). Status stays
+**open**: the cost is located, the Windows multiplier is not.
+
+### 2026-11-30 p3-x3 — contention discriminator: `--threads 4` unblocks the build
+
+Same binary (69116416 B, 03:19), fresh scope `p3x3e`, same command plus
+`--threads 4` (the default resolved to 32 workers):
+
+- `main_dispatch.spl`: **hir 42.0s, file wall 42.6s, cpu 22.6s** — for the
+  *identical* work (still 1787 walks / 562 units / **1321 parses**; that import
+  25.8s: parse 11.4s, prereg 8.0s, deps 3.7s, register 2.1s). At 32 workers the
+  same work cost cpu 205-238s, i.e. **~10x more CPU per unit of work**.
+- Slowest file in the whole build: 46.2s wall (`compiler/90.tools/lint/main.spl`);
+  **0 timeouts**; `compiled=916 reused=0 failed=1`.
+- The one failure is a real, unrelated HIR type error, now the next blocker:
+  `src/lib/common/crypto/sha1.spl:312` `_sha1_load_be_word(block: list, ...) -> i64`
+  — `error[E1003] ... declared to return i64 but returns any?` (untyped `list`
+  `.get()` yields `any?`). Not fixed here.
+
+So the Windows multiplier is **CPU inflation under 32-way parallelism**, not the
+walk counts: the counts are identical at 4 and 32 workers, the CPU is not. CPU
+time (not wall) inflating ~10x points at contention on something shared by the
+workers (spinning/atomics on a process-global structure, allocator cross-thread
+traffic, or cache/memory-bandwidth thrash on a loaded host) rather than
+oversubscription alone; which one is NOT yet identified (needs a sampling
+profiler at 32 vs 4 workers). Mitigation available today without code change:
+`--threads 4` (or a lower default worker count on Windows). The parse-thrash
+and repeat-walk costs above remain real but are second-order (~26s at 4
+workers). One run at 4 workers; the host load during it was not controlled.

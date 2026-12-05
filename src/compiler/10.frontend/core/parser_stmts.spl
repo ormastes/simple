@@ -306,6 +306,8 @@ fn try_parse_bare_ident_string_call() -> (bool, i64):
     # Handle comma-separated additional arguments: `describe "name", fn(): ...`
     while par_kind_get() == TOK_COMMA:
         parser_advance()
+        if par_kind_get() == TOK_COLON:
+            break
         val next_arg = parse_expr()
         bc_args.push(next_arg)
     lex_snapshot_commit(bc_snap)
@@ -315,6 +317,22 @@ fn try_parse_bare_ident_string_call() -> (bool, i64):
     val bc_ident_span = flat_span_new(bc_start, bc_end, bc_line, bc_col)
     val bc_call_span = flat_span_new(bc_start, lex_token_start_get(), bc_line, bc_col)
     (true, expr_call(expr_ident(bc_name, bc_ident_span), bc_args, bc_call_span))
+
+fn try_parse_ident_colon_block_call(callee_expr: i64) -> (bool, i64):
+    """Parse a bare `ident:\\n <block>` statement as a zero-arg colon-block call."""
+    if par_kind_get() != TOK_COLON or expr_get_tag(callee_expr) != EXPR_IDENT:
+        return (false, 0)
+    val cb_snap = lex_snapshot_save()
+    val (cb_tok_n, cb_tok_t) = parser_tok_save()
+    parser_advance()
+    val is_nl = par_kind_get() == TOK_NEWLINE
+    lex_snapshot_rollback(cb_snap)
+    parser_tok_restore(cb_tok_n, cb_tok_t)
+    if not is_nl:
+        return (false, 0)
+    var zero_args: [i64] = []
+    val call_expr = expr_call(callee_expr, zero_args, expr_get_span(callee_expr))
+    (true, parse_trailing_colon_block_arg(call_expr))
 
 fn parse_trailing_colon_block_arg(call_expr: i64) -> i64:
     val cb_start = lex_token_start_get()
@@ -670,6 +688,10 @@ fn parse_unsafe_block_expr_if_present() -> i64:
     if par_kind_get() == TOK_LPAREN:
         var unsafe_caps: [text] = []
         var unsafe_ok = true
+        # Set once `unsafe(reason:` / `unsafe(capabilities:` is seen: from then
+        # on this can only be an unsafe header, so a malformed tail is a parse
+        # error instead of a silent rollback into an ordinary call.
+        var unsafe_header = false
         parser_advance()
         while par_kind_get() != TOK_RPAREN and par_kind_get() != TOK_EOF:
             parser_skip_newlines()
@@ -684,6 +706,7 @@ fn parse_unsafe_block_expr_if_present() -> i64:
             if par_kind_get() != TOK_COLON:
                 unsafe_ok = false
                 break
+            unsafe_header = true
             parser_advance()
             if unsafe_arg == "reason" and par_kind_get() == TOK_STRING_LIT:
                 parser_advance()
@@ -731,10 +754,17 @@ fn parse_unsafe_block_expr_if_present() -> i64:
                 lex_snapshot_commit(unsafe_snap)
                 representation_record_region_v1(unsafe_caps)
                 return expr_unsafe_block_with_caps(unsafe_body, unsafe_caps, 0)
+            # A well-formed header with no `:` is an ordinary call such as
+            # `sink(unsafe(capabilities: [ffi]))`, unless an operand follows
+            # directly: `unsafe(capabilities: [ffi]) rt_read(addr)` lost its `:`.
+            if unsafe_header and par_kind_get() == TOK_IDENT:
+                parser_error("missing `:` after unsafe header `unsafe(...)`")
+        elif unsafe_header:
+            parser_error("malformed unsafe header: expected `unsafe(reason: \"...\", capabilities: [a, b]):` followed by a block")
 
     lex_snapshot_rollback(unsafe_snap)
     parser_tok_restore(unsafe_tok_nums, unsafe_tok_text)
-    -1
+    return -1
 
 fn collection_attribute_error_stmt() -> i64:
     # An invalid decorator must still consume tokens so parse_block can make
@@ -873,6 +903,8 @@ fn parse_attributed_nested_decl_stmt() -> i64:
             parser_error("[E-LOCK-LEVEL-001] nested ranked declarations are not supported")
         if nested_attr_name == "lock_level_exception" or nested_attr_name == "lock_order_exception" or nested_attr_name == "lock_order_exempt":
             parser_error("[E-LOCK-LEVEL-004] source-only lock-order exceptions have no reviewed authority")
+        if nested_attr_name == "collection_site":
+            parser_error("retired @collection_site attribute: pass the site label as the 2nd argument to @collection_algorithm(\"algo\", \"label\")")
         val representation_attribute = nested_attr_name == "representation_boundary"
         parser_advance()
         if representation_attribute:
@@ -1046,8 +1078,13 @@ fn parse_statement() -> i64:
             mleft = parse_binary_from(mleft)
             kind = par_kind_get()
             if kind == 100:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
                 parser_advance()
-                return stmt_expr_stmt(expr_assign(mleft, parse_expr(), 0), 0)
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_assign(mleft, rhs_expr, assign_span), assign_span)
             if kind == 106:
                 # Walrus creates a val binding, and `val match` is reserved
                 # (see parse_val_decl_stmt) -- reject the sugar form too.
@@ -1056,20 +1093,49 @@ fn parse_statement() -> i64:
                 return stmt_expr_stmt(parse_expr(), 0)
             kind = par_kind_get()
             if kind == 101:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
                 parser_advance()
-                return stmt_expr_stmt(expr_compound_assign(60, mleft, parse_expr(), 0), 0)
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_compound_assign(60, mleft, rhs_expr, assign_span), assign_span)
             kind = par_kind_get()
             if kind == 102:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
                 parser_advance()
-                return stmt_expr_stmt(expr_compound_assign(61, mleft, parse_expr(), 0), 0)
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_compound_assign(61, mleft, rhs_expr, assign_span), assign_span)
             kind = par_kind_get()
             if kind == 103:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
                 parser_advance()
-                return stmt_expr_stmt(expr_compound_assign(62, mleft, parse_expr(), 0), 0)
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_compound_assign(62, mleft, rhs_expr, assign_span), assign_span)
             kind = par_kind_get()
             if kind == 104:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
                 parser_advance()
-                return stmt_expr_stmt(expr_compound_assign(63, mleft, parse_expr(), 0), 0)
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_compound_assign(63, mleft, rhs_expr, assign_span), assign_span)
+            kind = par_kind_get()
+            if kind == 105:
+                val op_start = lex_token_start_get()
+                val op_line = par_line_get()
+                val op_col = par_col_get()
+                parser_advance()
+                val rhs_expr = parse_expr()
+                val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
+                return stmt_expr_stmt(expr_compound_assign(64, mleft, rhs_expr, assign_span), assign_span)
             return stmt_expr_stmt(mleft, 0)
         return parse_match_stmt_tail()
 
@@ -1433,6 +1499,9 @@ fn parse_statement() -> i64:
     kind = par_kind_get()
     if kind == TOK_COLON and (expr_get_tag(expression) == EXPR_CALL or expr_get_tag(expression) == EXPR_METHOD_CALL):
         return stmt_expr_stmt(parse_trailing_colon_block_arg(expression), 0)
+    val (icb_matched, icb_expr) = try_parse_ident_colon_block_call(expression)
+    if icb_matched:
+        return stmt_expr_stmt(icb_expr, 0)
     if kind == TOK_IDENT:
         val lane_name = par_text_get()
         if lane_name == "gpu" or lane_name == "host":
@@ -3018,7 +3087,7 @@ fn parse_gpu_launch_stmt() -> i64:
 
 # ===== Exports =====
 export parse_block, parse_statement, parse_trailing_colon_block_arg
-export try_parse_bare_ident_string_call
+export try_parse_bare_ident_string_call, try_parse_ident_colon_block_call
 export parse_val_decl_stmt, parse_lazy_val_decl_stmt, parse_var_decl_stmt
 export var_no_init_default_expr, fixed_array_no_init_default_expr
 export struct_zero_expr_v1

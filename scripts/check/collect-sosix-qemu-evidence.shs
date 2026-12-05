@@ -1,13 +1,13 @@
 #!/bin/sh
 # Import one immutable evidence bundle for every SOSIX QEMU matrix cell.
 #
-# Stable input schema (v1/v2): SOURCE/HOST/GUEST/BUNDLE/evidence.env.  See
-# `--schema` for the closed identity and output-manifest definitions.  The
+# Stable input schema (v1/v2): SOURCE/HOST/GUEST/BUNDLE/evidence.env. See
+# `--schema` for the closed identity and output-manifest definitions. The
 # collector never evaluates evidence as shell code.
 set -eu
 
 usage() {
-    echo "usage: collect-sosix-qemu-evidence.shs --source-root DIR [--output DIR]" >&2
+    echo "usage: collect-sosix-qemu-evidence.shs --source-root DIR [--output DIR] [--compiler-designation-fixture HOST:GUEST]" >&2
     exit 64
 }
 
@@ -16,77 +16,39 @@ schema() {
 SOSIX QEMU evidence collector schema v2
 
 Input location: SOURCE/{linux,windows,macos,freebsd}/{x86_32,x86_64,arm32,arm64,riscv32,riscv64}/BUNDLE/evidence.env
-Required exactly-once scalar keys: schema_version, host, guest, status, reason,
-owner, reviewer, resume_command, source_identity, compiler_identity,
-kernel_identity, image_identity, qemu_identity, qemu_argv,
-accelerator_identity, firmware_identity, firmware_mode, run_nonce,
-firmware_path, firmware_version, firmware_sha256, firmware_stage_markers,
-transcript_identity, program_identity,
-compiler_in_filesystem, compiler_version_evidence_path,
-compiler_hello_evidence_path, artifact_count. status is
-pass|failed|blocked|unsupported. compiler_in_filesystem is true|false. It must
-remain false unless the selected guest media contains the compiler. A true row
-requires distinct, bundle-relative compiler version and compile/run hello
-evidence paths, both present in the declared artifact set. Nonpass rows require
-nonempty reason, owner, reviewer, and resume_command; every row requires owner
-and reviewer. artifact_count must be positive. For each 1..artifact_count:
-artifact_I_path is required and bundle-relative; artifact_I_sha256 is optional
-and, when nonempty, is a lowercase sha256sum verified before and after copying.
-source_identity is `git:COMMIT:tree:TREE:clean`, using lowercase 40-64 digit
-object IDs. For PASS rows, image_identity is `sha256:HEX` and must select
-exactly one declared artifact, binding the selected guest image to retained
-bytes. run_nonce is 16-128 safe ASCII characters and must occur literally
-in the unique artifact selected by transcript_identity (`sha256:HEX`). For PASS
-rows, program_identity is also `sha256:HEX` and must select exactly one declared
-artifact, so an unattached label cannot stand in for the filesystem program.
-
-Schema v2 adds `direct-kernel`: no external firmware (`firmware_identity=firmware:none`,
-`firmware_path=none`, `firmware_version=version:none`, `firmware_sha256=none`) and
-exactly one ordered firmware-stage marker, `guest-entry`. The guest must emit
-that literal marker before the nonce-bound workload markers. v1 remains
-accepted for existing UEFI/OpenSBI/board-ROM bundles but cannot use direct-kernel.
-
-Output matrix.env: sosix_qemu_matrix_manifest_version=2,
-sosix_qemu_matrix_row_count=24, then indexed sosix_qemu_matrix_row_I_* fields.
-host, guest, status, evidence_sha256, admission_record_sha256, and
-artifact_count are plain ASCII.
-reason, evidence_path, resume_command, owner, reviewer, source_identity,
-compiler_identity, kernel_identity, image_identity, qemu_identity, qemu_argv,
-accelerator_identity, firmware_identity, firmware_mode, firmware_path,
-firmware_version, firmware_sha256, firmware_stage_markers, run_nonce,
-transcript_identity, and program_identity use
-an `_b64` suffix and RFC 4648 base64 without line wrapping.
-Each imported row also owns `admission.env`, a closed thirteen-field record of the
-collector-verified manifest version, status, evidence hash, artifact count,
-clean source identity, transcript identity, program identity, firmware identity,
-firmware mode, absolute path, version, digest, and ordered stage markers. Its relative
-path is emitted as `admission_record_path_b64`; the SHA-256 of its exact bytes
-is emitted as `admission_record_sha256`. Callers do not supply admission
-booleans.
-compiler_in_filesystem is plain true|false; compiler_version_evidence_path and
-compiler_hello_evidence_path use `_b64`. evidence_path is
-relative to the immutable import directory. Rows are sorted by source path,
-which canonically orders host then guest. The manifest feeds the fields of
-SosixQemuMatrixRow after base64 decoding; identity fields are additional
-provenance. Imported evidence.env files remain byte-exact and all artifacts
-remain hash-exact.
+Output matrix.env: sosix_qemu_matrix_manifest_version=1, sosix_qemu_matrix_row_count=24,
+then 42 fields per row matching SosixQemuManifestRowDescriptor, plus sosix_qemu_matrix_bundle_id.
+Each imported row owns admission.env with 41 collector-verified scalar fields
+followed by artifact_I_path and artifact_I_sha256 pairs.
 EOF
 }
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-. "$repo_root/scripts/check/lib/sosix-qemu-lineage.shs"
+. "$repo_root/scripts/check/lib/sosix-qemu-compiler-designation.shs"
+SOSIX_QEMU_COMPILER_DESIGNATION_POLICY=${SOSIX_QEMU_COMPILER_DESIGNATION_POLICY:-$repo_root/scripts/check/lib/sosix-qemu-compiler-designation-v1.tsv}
+export SOSIX_QEMU_COMPILER_DESIGNATION_POLICY
+
 source_root=
 output=
+compiler_designation_fixture=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --source-root) [ "$#" -ge 2 ] || usage; source_root=$2; shift 2 ;;
         --output) [ "$#" -ge 2 ] || usage; output=$2; shift 2 ;;
+        --compiler-designation-fixture) [ "$#" -ge 2 ] || usage; compiler_designation_fixture=$2; shift 2 ;;
         --schema) schema; exit 0 ;;
         *) usage ;;
     esac
 done
 [ -n "$source_root" ] && [ -d "$source_root" ] || usage
 source_root=$(CDPATH= cd -- "$source_root" && pwd)
+
+die() { echo "sosix-qemu-evidence: $*" >&2; exit 2; }
+if [ -n "$compiler_designation_fixture" ] && [ "${SOSIX_QEMU_TEST_MODE:-}" != 1 ]; then
+    die "--compiler-designation-fixture requires SOSIX_QEMU_TEST_MODE=1"
+fi
+sosix_qemu_compiler_designation_policy_validate "$SOSIX_QEMU_COMPILER_DESIGNATION_POLICY" \
+    || die "invalid compiler designation policy table"
 
 if [ -z "$output" ]; then
     storage_root=$("$repo_root/scripts/qemu/simple-big-storage-root.shs" --print |
@@ -95,272 +57,556 @@ if [ -z "$output" ]; then
 fi
 case "$output" in /*) ;; *) output=$PWD/$output ;; esac
 
-die() { echo "sosix-qemu-evidence: $*" >&2; exit 2; }
-is_host() { case "$1" in linux|windows|macos|freebsd) return 0;; *) return 1;; esac; }
-is_guest() { case "$1" in x86_32|x86_64|arm32|arm64|riscv32|riscv64) return 0;; *) return 1;; esac; }
+exec python3 - "$source_root" "$output" "$SOSIX_QEMU_COMPILER_DESIGNATION_POLICY" "$compiler_designation_fixture" "${SOSIX_QEMU_TEST_MODE:-0}" <<'PY'
+import base64
+import hashlib
+import os
+import re
+import shutil
+import sys
+import tempfile
 
-field() {
-    key=$1 file=$2
-    count=$(awk -F= -v k="$key" '$1 == k { n++ } END { print n+0 }' "$file")
-    [ "$count" -eq 1 ] || die "$file: field $key occurs $count times"
-    awk -F= -v k="$key" '$1 == k { print substr($0, index($0,"=")+1) }' "$file"
+source_root, output_dir, policy_path, fixture_arg, test_mode = sys.argv[1:6]
+
+HOSTS = ("linux", "windows", "macos", "freebsd")
+GUESTS = ("x86_32", "x86_64", "arm32", "arm64", "riscv32", "riscv64")
+ALLOWED_SCALAR_KEYS = {
+    "schema_version", "host", "guest", "status", "reason", "owner", "reviewer",
+    "resume_command", "source_identity", "compiler_identity",
+    "compiler_identity_scope", "compiler_policy_sha256", "compiler_policy_value",
+    "compiler_payload_identity", "compiler_image_identity",
+    "compiler_alias_identity", "compiler_manifest_identity",
+    "kernel_identity", "image_identity", "qemu_identity", "qemu_argv",
+    "accelerator_identity", "firmware_identity", "firmware_mode",
+    "firmware_path", "firmware_version", "firmware_sha256",
+    "firmware_stage_markers", "boot_correlation_marker", "run_nonce",
+    "transcript_identity", "program_identity",
+    "compiler_in_filesystem", "compiler_designation_scope",
+    "compiler_version_evidence_path", "compiler_hello_evidence_path",
+    "compiler_alias_evidence_path", "compiler_manifest_evidence_path",
+    "artifact_count",
 }
-optional_field() {
-    key=$1 file=$2
-    count=$(awk -F= -v k="$key" '$1 == k { n++ } END { print n+0 }' "$file")
-    [ "$count" -le 1 ] || die "$file: field $key occurs $count times"
-    [ "$count" -eq 1 ] && awk -F= -v k="$key" '$1 == k { print substr($0, index($0,"=")+1) }' "$file" || true
+ARTIFACT_KEY_RE = re.compile(r"^artifact_([0-9]+)_(path|sha256)$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+SOURCE_CLEAN_RE = re.compile(r"^git:([0-9a-f]{40}|[0-9a-f]{64}):tree:([0-9a-f]{40}|[0-9a-f]{64}):clean$")
+NONCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$")
+FW_ID_RE = re.compile(r"^firmware:[A-Za-z0-9][A-Za-z0-9._+-]+$")
+FW_VER_RE = re.compile(r"^version:[A-Za-z0-9][A-Za-z0-9._+-]+$")
+VALID_FW_MARKERS = {
+    ("uefi-pflash", "firmware-entry>firmware-handoff>guest-entry"),
+    ("uefi-pflash", "BdsDxe: starting Boot>[grub-uefi] multiboot loading>guest-entry"),
+    ("opensbi-bios", "opensbi-entry>opensbi-handoff>guest-entry"),
+    ("board-rom", "rom-entry>rom-handoff>guest-entry"),
+    ("direct-kernel", "guest-entry"),
 }
-b64() { printf %s "$1" | base64 | tr -d '\n'; }
-hash_file() { sha256sum "$1" | awk '{print $1}'; }
 
-list=$(mktemp)
-stage=$(mktemp -d "${TMPDIR:-/tmp}/sosix-qemu-import.XXXXXX")
-trap 'rm -f "$list"; rm -rf "$stage"' EXIT HUP INT TERM
-find "$source_root" -mindepth 4 -maxdepth 4 -type f -name evidence.env -print | LC_ALL=C sort > "$list"
-[ "$(wc -l < "$list" | tr -d ' ')" -eq 24 ] || die "expected exactly 24 evidence bundles"
 
-manifest=$stage/matrix.env
-printf '%s\n' 'sosix_qemu_matrix_manifest_version=2' 'sosix_qemu_matrix_row_count=24' > "$manifest"
-seen=$stage/seen
-: > "$seen"
-row=0
-nonpass_rows=0
-while IFS= read -r env_file; do
-    relative=${env_file#"$source_root"/}
-    path_host=${relative%%/*}; tail=${relative#*/}; path_guest=${tail%%/*}
-    is_host "$path_host" || die "$env_file: unknown path host"
-    is_guest "$path_guest" || die "$env_file: unknown path guest"
-    host=$(field host "$env_file"); guest=$(field guest "$env_file")
-    [ "$host" = "$path_host" ] || die "$env_file: host relabeling rejected"
-    [ "$guest" = "$path_guest" ] || die "$env_file: guest relabeling rejected"
-    if ! awk -F= '
-        /^[A-Za-z0-9_]+=/ {
-            k=$1
-            if (k == "schema_version" || k == "host" || k == "guest" ||
-                k == "status" || k == "reason" || k == "owner" ||
-                k == "reviewer" || k == "resume_command" ||
-                k == "source_identity" || k == "compiler_identity" ||
-                k == "kernel_identity" || k == "image_identity" ||
-                k == "qemu_identity" || k == "qemu_argv" ||
-                k == "accelerator_identity" || k == "firmware_identity" ||
-                k == "firmware_mode" || k == "firmware_path" ||
-                k == "firmware_version" || k == "firmware_sha256" ||
-                k == "firmware_stage_markers" || k == "run_nonce" ||
-                k == "transcript_identity" || k == "program_identity" ||
-                k == "compiler_in_filesystem" ||
-                k == "compiler_version_evidence_path" ||
-                k == "compiler_hello_evidence_path" ||
-                k == "artifact_count" ||
-                k ~ /^artifact_[0-9]+_(path|sha256)$/) next
-        }
-        { bad=1 }
-        END { exit bad }
-    ' "$env_file"; then
-        die "$env_file: malformed or unknown field"
-    fi
-    cell=$host/$guest
-    grep -Fx "$cell" "$seen" >/dev/null 2>&1 && die "duplicate cell $cell"
-    echo "$cell" >> "$seen"
+def die(msg):
+    sys.stderr.write(f"sosix-qemu-evidence: {msg}\n")
+    raise SystemExit(2)
 
-    version=$(field schema_version "$env_file"); case "$version" in 1|2) ;; *) die "$env_file: unsupported schema";; esac
-    status=$(field status "$env_file")
-    case "$status" in pass|failed|blocked|unsupported) ;; *) die "$env_file: invalid status";; esac
-    reason=$(field reason "$env_file"); owner=$(field owner "$env_file")
-    reviewer=$(field reviewer "$env_file"); resume=$(field resume_command "$env_file")
-    [ -n "$owner" ] && [ -n "$reviewer" ] || die "$env_file: missing owner/reviewer"
-    if [ "$status" != pass ]; then
-        [ -n "$reason" ] && [ -n "$resume" ] || die "$env_file: nonpass requires reason and resume_command"
-        nonpass_rows=$((nonpass_rows + 1))
-    fi
-    run_nonce=$(field run_nonce "$env_file")
-    compiler_in_filesystem=$(field compiler_in_filesystem "$env_file")
-    case "$compiler_in_filesystem" in true|false) ;; *) die "$env_file: invalid compiler_in_filesystem";; esac
-    compiler_version_evidence_path=$(field compiler_version_evidence_path "$env_file")
-    compiler_hello_evidence_path=$(field compiler_hello_evidence_path "$env_file")
-    if [ "$compiler_in_filesystem" = true ]; then
-        [ -n "$compiler_version_evidence_path" ] || die "$env_file: designated compiler row missing version evidence path"
-        [ -n "$compiler_hello_evidence_path" ] || die "$env_file: designated compiler row missing hello evidence path"
-        [ "$compiler_version_evidence_path" != "$compiler_hello_evidence_path" ] || die "$env_file: designated compiler evidence paths must be distinct"
-    else
-        [ -z "$compiler_version_evidence_path" ] && [ -z "$compiler_hello_evidence_path" ] || die "$env_file: non-designated row carries compiler evidence paths"
-    fi
-    for key in source_identity compiler_identity kernel_identity image_identity qemu_identity qemu_argv accelerator_identity firmware_identity firmware_mode firmware_path firmware_version firmware_sha256 firmware_stage_markers transcript_identity program_identity; do
-        value=$(field "$key" "$env_file")
-        [ -n "$value" ] || die "$env_file: empty $key"
-    done
-    [ -n "$run_nonce" ] || die "$env_file: empty run_nonce"
-    if [ "$status" = pass ]; then
-        firmware_identity=$(field firmware_identity "$env_file")
-        firmware_mode=$(field firmware_mode "$env_file")
-        firmware_path=$(field firmware_path "$env_file")
-        firmware_version=$(field firmware_version "$env_file")
-        firmware_sha256=$(field firmware_sha256 "$env_file")
-        firmware_stage_markers=$(field firmware_stage_markers "$env_file")
-        printf '%s\n' "$firmware_identity" | grep -Eq '^firmware:[A-Za-z0-9][A-Za-z0-9._+-]+$' || die "$env_file: invalid firmware_identity"
-        case "$firmware_mode" in uefi-pflash|opensbi-bios|board-rom|direct-kernel) ;; *) die "$env_file: invalid firmware_mode";; esac
-        if [ "$firmware_mode" = direct-kernel ]; then
-            [ "$version" = 2 ] || die "$env_file: direct-kernel requires schema v2"
-            [ "$firmware_identity" = firmware:none ] && [ "$firmware_path" = none ] &&
-                [ "$firmware_version" = version:none ] && [ "$firmware_sha256" = none ] ||
-                die "$env_file: direct-kernel must declare no external firmware"
-        else
-            case "$firmware_path" in /*|[A-Za-z]:\\*|[A-Za-z]:/*) ;; *) die "$env_file: firmware_path must be absolute";; esac
-        fi
-        printf '%s\n' "$firmware_version" | grep -Eq '^version:[A-Za-z0-9][A-Za-z0-9._+-]+$' || die "$env_file: invalid firmware_version"
-        if [ "$firmware_mode" != direct-kernel ]; then
-            printf '%s\n' "$firmware_sha256" | grep -Eq '^sha256:[0-9a-f]{64}$' || die "$env_file: invalid firmware_sha256"
-        fi
-        case "$firmware_mode:$firmware_stage_markers" in
-            'uefi-pflash:firmware-entry>firmware-handoff>guest-entry'|'uefi-pflash:BdsDxe: starting Boot>[grub-uefi] multiboot loading>guest-entry'|'opensbi-bios:opensbi-entry>opensbi-handoff>guest-entry'|'board-rom:rom-entry>rom-handoff>guest-entry'|'direct-kernel:guest-entry') ;;
-            *) die "$env_file: firmware stage markers do not match firmware_mode";;
-        esac
-    fi
-    # A nonce names an immutable run and must not be reused across cells.
-    grep -F "|$run_nonce|" "$seen" >/dev/null 2>&1 && die "$env_file: duplicate run nonce"
-    echo "nonce|$run_nonce|" >> "$seen"
 
-    artifact_count=$(field artifact_count "$env_file")
-    case "$artifact_count" in ''|*[!0-9]*) die "$env_file: invalid artifact_count";; esac
-    [ "$artifact_count" -gt 0 ] || die "$env_file: empty artifact bundle"
-    if [ "$status" = pass ] && [ "$(field firmware_mode "$env_file")" = direct-kernel ]; then
-        [ "$artifact_count" -eq 8 ] || die "$env_file: direct-kernel PASS requires exactly 8 artifacts"
-    fi
-    bundle_dir=${env_file%/*}
-    if [ "$status" = pass ]; then
-        sosix_qemu_validate_lineage "$env_file" "$bundle_dir" || die "$env_file: source lineage or nonce correlation rejected"
-        program_identity=$(field program_identity "$env_file")
-        printf '%s\n' "$program_identity" | grep -Eq '^sha256:[0-9a-f]{64}$' || die "$env_file: program_identity must be sha256:<lowercase-hex>"
-        program_hash=${program_identity#sha256:}
-        image_identity=$(field image_identity "$env_file")
-        printf '%s\n' "$image_identity" | grep -Eq '^sha256:[0-9a-f]{64}$' || die "$env_file: image_identity must be sha256:<lowercase-hex>"
-        image_hash=${image_identity#sha256:}
-    fi
-    dest=$stage/rows/$host/$guest
-    mkdir -p "$dest/artifacts"
-    cp "$env_file" "$dest/evidence.env"
-    artifact_seen=$dest/artifact-paths
-    : > "$artifact_seen"
-    i=1
-    program_matches=0
-    image_matches=0
-    transcript_matches=0
-    transcript_file=
-    while [ "$i" -le "$artifact_count" ]; do
-        artifact_path=$(field "artifact_${i}_path" "$env_file")
-        expected=$(optional_field "artifact_${i}_sha256" "$env_file")
-        case "$artifact_path" in ''|/*|*../*|../*|*/..|..|*//*) die "$env_file: unsafe artifact path";; esac
-        grep -Fx "$artifact_path" "$artifact_seen" >/dev/null 2>&1 && die "$env_file: duplicate artifact path"
-        echo "$artifact_path" >> "$artifact_seen"
-        src=$bundle_dir/$artifact_path
-        [ -f "$src" ] || die "$env_file: missing artifact $artifact_path"
-        actual=$(hash_file "$src")
-        if [ "$status" = pass ] && [ "$actual" = "$program_hash" ]; then
-            program_matches=$((program_matches + 1))
-        fi
-        if [ "$status" = pass ] && [ "$actual" = "$image_hash" ]; then
-            image_matches=$((image_matches + 1))
-        fi
-        if [ "$status" = pass ] && [ "sha256:$actual" = "$(field transcript_identity "$env_file")" ]; then
-            transcript_matches=$((transcript_matches + 1))
-            transcript_file=$src
-        fi
-        if [ -n "$expected" ] && ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
-            die "$env_file: malformed sha256 for $artifact_path"
-        fi
-        [ -z "$expected" ] || [ "$actual" = "$expected" ] || die "$env_file: hash mismatch for $artifact_path"
-        mkdir -p "$dest/artifacts/$(dirname -- "$artifact_path")"
-        cp "$src" "$dest/artifacts/$artifact_path"
-        [ "$(hash_file "$dest/artifacts/$artifact_path")" = "$actual" ] || die "$env_file: import changed artifact hash"
-        i=$((i + 1))
-    done
-    if [ "$status" = pass ] && [ "$program_matches" -ne 1 ]; then
-        die "$env_file: program_identity must select exactly one declared artifact"
-    fi
-    if [ "$status" = pass ] && [ "$image_matches" -ne 1 ]; then
-        die "$env_file: image_identity must select exactly one declared artifact"
-    fi
-    if [ "$status" = pass ]; then
-        [ "$transcript_matches" -eq 1 ] || die "$env_file: transcript_identity must select exactly one declared artifact"
-        old_ifs=$IFS; IFS='>'
-        for marker in $firmware_stage_markers; do
-            grep -F "$marker" "$transcript_file" >/dev/null 2>&1 || die "$env_file: firmware stage marker missing from transcript: $marker"
-        done
-        IFS=$old_ifs
-    fi
-    if [ "$compiler_in_filesystem" = true ]; then
-        grep -Fx "$compiler_version_evidence_path" "$artifact_seen" >/dev/null 2>&1 || die "$env_file: compiler version evidence is not a declared artifact"
-        grep -Fx "$compiler_hello_evidence_path" "$artifact_seen" >/dev/null 2>&1 || die "$env_file: compiler hello evidence is not a declared artifact"
-    fi
-    imported_env_hash=$(hash_file "$dest/evidence.env")
-    {
-        echo 'manifest_version=2'
-        echo "status=$status"
-        echo "evidence_sha256=$imported_env_hash"
-        echo "artifact_count=$artifact_count"
-        echo "source_identity=$(field source_identity "$env_file")"
-        echo "transcript_identity=$(field transcript_identity "$env_file")"
-        echo "program_identity=$(field program_identity "$env_file")"
-        echo "firmware_identity=$(field firmware_identity "$env_file")"
-        echo "firmware_mode=$(field firmware_mode "$env_file")"
-        echo "firmware_path=$(field firmware_path "$env_file")"
-        echo "firmware_version=$(field firmware_version "$env_file")"
-        echo "firmware_sha256=$(field firmware_sha256 "$env_file")"
-        echo "firmware_stage_markers=$(field firmware_stage_markers "$env_file")"
-    } > "$dest/admission.env"
-    admission_record_hash=$(hash_file "$dest/admission.env")
-    row=$((row + 1))
-    prefix=sosix_qemu_matrix_row_$row
-    {
-        echo "${prefix}_host=$host"
-        echo "${prefix}_guest=$guest"
-        echo "${prefix}_status=$status"
-        echo "${prefix}_reason_b64=$(b64 "$reason")"
-        echo "${prefix}_evidence_path_b64=$(b64 "rows/$host/$guest/evidence.env")"
-        echo "${prefix}_admission_record_path_b64=$(b64 "rows/$host/$guest/admission.env")"
-        echo "${prefix}_admission_record_sha256=$admission_record_hash"
-        echo "${prefix}_resume_command_b64=$(b64 "$resume")"
-        echo "${prefix}_owner_b64=$(b64 "$owner")"
-        echo "${prefix}_reviewer_b64=$(b64 "$reviewer")"
-        echo "${prefix}_compiler_in_filesystem=$compiler_in_filesystem"
-        echo "${prefix}_compiler_version_evidence_path_b64=$(b64 "$compiler_version_evidence_path")"
-        echo "${prefix}_compiler_hello_evidence_path_b64=$(b64 "$compiler_hello_evidence_path")"
-        for key in source_identity compiler_identity kernel_identity image_identity qemu_identity qemu_argv accelerator_identity firmware_identity firmware_mode firmware_path firmware_version firmware_sha256 firmware_stage_markers run_nonce transcript_identity program_identity; do
-            value=$(field "$key" "$env_file")
-            echo "${prefix}_${key}_b64=$(b64 "$value")"
-        done
-        echo "${prefix}_evidence_sha256=$imported_env_hash"
-        echo "${prefix}_artifact_count=$artifact_count"
-    } >> "$manifest"
-    [ "$(hash_file "$dest/admission.env")" = "$admission_record_hash" ] ||
-        die "$env_file: admission record changed after manifest binding"
-    rm "$artifact_seen"
-done < "$list"
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
-for host in linux windows macos freebsd; do
-    for guest in x86_32 x86_64 arm32 arm64 riscv32 riscv64; do
-        [ "$(grep -Fxc "$host/$guest" "$seen")" -eq 1 ] || die "missing or duplicate cell $host/$guest"
-    done
-done
 
-if [ "$nonpass_rows" -eq 0 ]; then
-    echo 'sosix_qemu_matrix_promotion_status=pass' >> "$manifest"
-else
-    echo 'sosix_qemu_matrix_promotion_status=pending' >> "$manifest"
-fi
-echo "sosix_qemu_matrix_nonpass_row_count=$nonpass_rows" >> "$manifest"
+def b64(s):
+    return base64.b64encode(s.encode("utf-8")).decode("ascii")
 
-mkdir -p "$output"
-bundle_id=$(hash_file "$manifest" | cut -c1-16)
-echo "sosix_qemu_matrix_bundle_id=$bundle_id" >> "$manifest"
-final=$output/matrix-v2-$bundle_id
-[ ! -e "$final" ] || die "destination already exists: $final"
-mv "$stage" "$final"
-trap 'rm -f "$list"' EXIT HUP INT TERM
-if [ "$nonpass_rows" -eq 0 ]; then
-    echo "sosix_qemu_evidence_status=pass"
-else
-    echo "sosix_qemu_evidence_status=pending"
-    echo "sosix_qemu_evidence_reason=nonpass-rows:$nonpass_rows"
-fi
-echo "sosix_qemu_evidence_manifest=$final/matrix.env"
+
+def load_policy(path):
+    table = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split("|")
+            if len(parts) != 3 or parts[0] not in HOSTS or parts[1] not in GUESTS or parts[2] not in ("true", "false"):
+                die("malformed compiler designation policy")
+            k = (parts[0], parts[1])
+            if k in table:
+                die("duplicate compiler designation policy row")
+            table[k] = parts[2]
+    if len(table) != 24:
+        die("incomplete compiler designation policy")
+    return sha256_file(path), table
+
+
+def parse_env_file(path):
+    fields = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            m = re.match(r"^([A-Za-z0-9_]+)=(.*)$", line)
+            if not m:
+                die(f"{path}: malformed line")
+            k, v = m.group(1), m.group(2)
+            if k not in ALLOWED_SCALAR_KEYS and not ARTIFACT_KEY_RE.match(k):
+                die(f"{path}: unknown field {k}")
+            if k in fields:
+                die(f"{path}: duplicate field {k}")
+            fields[k] = v
+    return fields
+
+
+def req(fields, path, key):
+    if key not in fields:
+        die(f"{path}: missing field {key}")
+    return fields[key]
+
+
+def validate_transcript(transcript_path, stage_spec, boot_marker, nonce):
+    with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+        lines = [line.rstrip("\r\n") for line in fh]
+    stages = [s for s in stage_spec.split(">") if s]
+    if not stages:
+        die(f"{transcript_path}: empty firmware_stage_markers")
+
+    def unique_line(needle):
+        hits = []
+        for idx, ln in enumerate(lines, 1):
+            cnt = ln.count(needle)
+            if cnt > 1:
+                die(f"{transcript_path}: duplicate marker on single line: {needle}")
+            if cnt == 1:
+                hits.append(idx)
+        if len(hits) != 1:
+            die(f"{transcript_path}: expected 1 occurrence of {needle}, got {len(hits)}")
+        return hits[0]
+
+    stage_lines = [unique_line(s) for s in stages]
+    for a, b in zip(stage_lines, stage_lines[1:]):
+        if a >= b:
+            die(f"{transcript_path}: firmware stage markers out of order")
+    guest_line = stage_lines[-1]
+    boot_line = unique_line(boot_marker)
+    if boot_line >= guest_line:
+        die(f"{transcript_path}: boot_correlation_marker must precede guest-entry")
+    nonce_lines = [idx for idx, ln in enumerate(lines, 1) if nonce in ln]
+    if not nonce_lines or nonce_lines[0] <= guest_line:
+        die(f"{transcript_path}: run_nonce must follow guest-entry")
+
+
+def validate_compiler_artifacts(bundle_dir, host, guest, nonce, source_id, payload_id, image_id, transcript_path, v_path, h_path, a_path, m_path):
+    def read_lines(rel):
+        with open(os.path.join(bundle_dir, rel), "r", encoding="utf-8") as fh:
+            return [ln.rstrip("\r\n") for ln in fh]
+
+    with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+        t_lines = set(ln.rstrip("\r\n") for ln in fh)
+
+    tok = f"host={host} guest={guest} nonce={nonce}"
+    v_lines = read_lines(v_path)
+    if not any(ln.startswith(f"SOSIX_QEMU_COMPILER_VERSION {tok} ") and "target_native=true" in ln for ln in v_lines):
+        die(f"{bundle_dir}: compiler version identity check failed")
+    if not all(ln in t_lines for ln in v_lines):
+        die(f"{bundle_dir}: compiler version lines missing from transcript")
+
+    h_lines = read_lines(h_path)
+    if f"SOSIX_QEMU_PROGRAM_STDOUT {tok} text=hello-{nonce}" not in h_lines:
+        die(f"{bundle_dir}: compiler hello stdout correlation failed")
+    if not all(ln in t_lines for ln in h_lines):
+        die(f"{bundle_dir}: compiler hello lines missing from transcript")
+
+    a_lines = read_lines(a_path)
+    if not any(ln.startswith("SIMPLEOS_COMPILER_PLACEMENT ") and tok in ln and f"image_identity={image_id}" in ln for ln in a_lines):
+        die(f"{bundle_dir}: compiler alias placement check failed")
+    if not all(ln in t_lines for ln in a_lines):
+        die(f"{bundle_dir}: compiler alias lines missing from transcript")
+
+    alias_sha = sha256_file(os.path.join(bundle_dir, a_path))
+    m_lines = read_lines(m_path)
+    if not any(
+        ln.startswith("SIMPLEOS_COMPILER_MANIFEST ")
+        and tok in ln
+        and f"source_identity={source_id}" in ln
+        and f"payload_identity={payload_id}" in ln
+        and f"image_identity={image_id}" in ln
+        and f"placement_identity=sha256:{alias_sha}" in ln
+        for ln in m_lines
+    ):
+        die(f"{bundle_dir}: compiler manifest binding check failed")
+    if not all(ln in t_lines for ln in m_lines):
+        die(f"{bundle_dir}: compiler manifest lines missing from transcript")
+
+
+policy_sha256, policy_table = load_policy(policy_path)
+
+env_files = []
+for dirpath, dirnames, filenames in os.walk(source_root):
+    rel = os.path.relpath(dirpath, source_root)
+    depth = 0 if rel == "." else len(rel.split(os.sep))
+    if depth == 3 and "evidence.env" in filenames:
+        env_files.append(os.path.join(dirpath, "evidence.env"))
+    if depth >= 3:
+        dirnames[:] = []
+env_files.sort()
+if len(env_files) != 24:
+    die(f"expected exactly 24 evidence bundles, got {len(env_files)}")
+
+stage = tempfile.mkdtemp(prefix="sosix-qemu-import.")
+try:
+    manifest_lines = ["sosix_qemu_matrix_manifest_version=1", "sosix_qemu_matrix_row_count=24"]
+    seen_cells = set()
+    seen_nonces = set()
+    nonpass_rows = 0
+    row_num = 0
+
+    for env_file in env_files:
+        rel = os.path.relpath(env_file, source_root).split(os.sep)
+        path_host, path_guest = rel[0], rel[1]
+        if path_host not in HOSTS or path_guest not in GUESTS:
+            die(f"{env_file}: unknown host/guest path")
+        f = parse_env_file(env_file)
+        host = req(f, env_file, "host")
+        guest = req(f, env_file, "guest")
+        if host != path_host or guest != path_guest:
+            die(f"{env_file}: host/guest relabeling rejected")
+        cell = (host, guest)
+        if cell in seen_cells:
+            die(f"duplicate cell {host}/{guest}")
+        seen_cells.add(cell)
+
+        version = req(f, env_file, "schema_version")
+        if version not in ("1", "2"):
+            die(f"{env_file}: unsupported schema")
+        status = req(f, env_file, "status")
+        if status not in ("pass", "failed", "blocked", "unsupported"):
+            die(f"{env_file}: invalid status")
+        reason = req(f, env_file, "reason")
+        owner = req(f, env_file, "owner")
+        reviewer = req(f, env_file, "reviewer")
+        resume = req(f, env_file, "resume_command")
+        if not owner or not reviewer:
+            die(f"{env_file}: missing owner/reviewer")
+        if status != "pass" and (not reason or not resume):
+            die(f"{env_file}: nonpass requires reason and resume_command")
+
+        run_nonce = req(f, env_file, "run_nonce")
+        if not run_nonce or run_nonce in seen_nonces:
+            die(f"{env_file}: empty or duplicate run_nonce")
+        seen_nonces.add(run_nonce)
+
+        boot_marker = req(f, env_file, "boot_correlation_marker")
+        if not boot_marker:
+            die(f"{env_file}: empty boot_correlation_marker")
+
+        comp_fs = req(f, env_file, "compiler_in_filesystem")
+        if comp_fs not in ("true", "false"):
+            die(f"{env_file}: invalid compiler_in_filesystem")
+        comp_id_scope = req(f, env_file, "compiler_identity_scope")
+        comp_pol_sha = req(f, env_file, "compiler_policy_sha256")
+        comp_pol_val = req(f, env_file, "compiler_policy_value")
+        comp_des_scope = req(f, env_file, "compiler_designation_scope")
+        comp_payload_id = req(f, env_file, "compiler_payload_identity")
+        comp_image_id = req(f, env_file, "compiler_image_identity")
+        comp_alias_id = req(f, env_file, "compiler_alias_identity")
+        comp_man_id = req(f, env_file, "compiler_manifest_identity")
+        comp_ver_path = req(f, env_file, "compiler_version_evidence_path")
+        comp_hello_path = req(f, env_file, "compiler_hello_evidence_path")
+        comp_alias_path = req(f, env_file, "compiler_alias_evidence_path")
+        comp_man_path = req(f, env_file, "compiler_manifest_evidence_path")
+
+        if comp_pol_sha != policy_sha256:
+            die(f"{env_file}: compiler_policy_sha256 mismatch")
+        live_val = policy_table[cell]
+        if comp_pol_val != live_val:
+            die(f"{env_file}: compiler_policy_value mismatch")
+        expected_claim = "true" if (test_mode == "1" and fixture_arg == f"{host}:{guest}") else live_val
+        if comp_fs != expected_claim:
+            die(f"{env_file}: compiler designation rejected claim={comp_fs}")
+        if comp_fs == live_val:
+            if comp_des_scope != "live-policy":
+                die(f"{env_file}: expected live-policy scope")
+        else:
+            if comp_des_scope != "contract-fixture":
+                die(f"{env_file}: expected contract-fixture scope")
+
+        if comp_fs == "true":
+            if comp_id_scope != "target-filesystem":
+                die(f"{env_file}: invalid compiler_identity_scope")
+            paths_4 = [comp_ver_path, comp_hello_path, comp_alias_path, comp_man_path]
+            if any(not p for p in paths_4) or len(set(paths_4)) != 4:
+                die(f"{env_file}: designated compiler evidence paths must be distinct and nonempty")
+            if any(not SHA256_ID_RE.match(x) for x in (comp_payload_id, comp_image_id, comp_alias_id, comp_man_id)):
+                die(f"{env_file}: invalid target-filesystem compiler identity")
+        else:
+            if comp_id_scope != "source-toolchain":
+                die(f"{env_file}: invalid compiler_identity_scope")
+            if any((comp_ver_path, comp_hello_path, comp_alias_path, comp_man_path,
+                    comp_payload_id, comp_image_id, comp_alias_id, comp_man_id)):
+                die(f"{env_file}: non-designated row carries compiler fields")
+
+        required_nonempty = (
+            "source_identity", "compiler_identity", "kernel_identity", "image_identity",
+            "qemu_identity", "qemu_argv", "accelerator_identity", "firmware_identity",
+            "firmware_mode", "firmware_path", "firmware_version", "firmware_sha256",
+            "firmware_stage_markers", "transcript_identity", "program_identity",
+        )
+        for k in required_nonempty:
+            if not req(f, env_file, k):
+                die(f"{env_file}: empty {k}")
+
+        source_id = f["source_identity"]
+        compiler_id = f["compiler_identity"]
+        kernel_id = f["kernel_identity"]
+        image_id = f["image_identity"]
+        qemu_id = f["qemu_identity"]
+        qemu_argv = f["qemu_argv"]
+        accel_id = f["accelerator_identity"]
+        fw_id = f["firmware_identity"]
+        fw_mode = f["firmware_mode"]
+        fw_path = f["firmware_path"]
+        fw_ver = f["firmware_version"]
+        fw_sha = f["firmware_sha256"]
+        fw_markers = f["firmware_stage_markers"]
+        transcript_id = f["transcript_identity"]
+        program_id = f["program_identity"]
+
+        ac_str = req(f, env_file, "artifact_count")
+        if not ac_str.isdigit() or int(ac_str) <= 0:
+            die(f"{env_file}: invalid artifact_count")
+        artifact_count = int(ac_str)
+
+        if status == "pass":
+            if not SOURCE_CLEAN_RE.match(source_id):
+                die(f"{env_file}: source_identity is not clean git")
+            if not NONCE_RE.match(run_nonce):
+                die(f"{env_file}: invalid run_nonce")
+            if not SHA256_ID_RE.match(transcript_id) or not SHA256_ID_RE.match(program_id) or not SHA256_ID_RE.match(image_id):
+                die(f"{env_file}: invalid pass sha256 identity")
+            if not FW_ID_RE.match(fw_id) or not FW_VER_RE.match(fw_ver):
+                die(f"{env_file}: invalid firmware identity/version")
+            if fw_mode not in ("uefi-pflash", "opensbi-bios", "board-rom", "direct-kernel"):
+                die(f"{env_file}: invalid firmware_mode")
+            if fw_mode == "direct-kernel":
+                if version != "2" or fw_id != "firmware:none" or fw_path != "none" or fw_ver != "version:none" or fw_sha != "none" or artifact_count != 8:
+                    die(f"{env_file}: invalid direct-kernel declaration")
+            else:
+                if not (fw_path.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", fw_path)):
+                    die(f"{env_file}: firmware_path must be absolute")
+                if not SHA256_ID_RE.match(fw_sha):
+                    die(f"{env_file}: invalid firmware_sha256")
+            if (fw_mode, fw_markers) not in VALID_FW_MARKERS:
+                die(f"{env_file}: firmware_stage_markers mismatch")
+
+        bundle_dir = os.path.dirname(env_file)
+        dest = os.path.join(stage, "rows", host, guest)
+        os.makedirs(os.path.join(dest, "artifacts"), exist_ok=True)
+        shutil.copyfile(env_file, os.path.join(dest, "evidence.env"))
+
+        artifact_hashes = {}
+        artifact_records = []
+        program_hash = program_id[7:] if status == "pass" else ""
+        image_hash = image_id[7:] if status == "pass" else ""
+        transcript_hash = transcript_id[7:] if status == "pass" else ""
+        program_matches = 0
+        image_matches = 0
+        transcript_matches = 0
+        transcript_file = None
+
+        for idx in range(1, artifact_count + 1):
+            ap = req(f, env_file, f"artifact_{idx}_path")
+            exp_sha = f.get(f"artifact_{idx}_sha256", "")
+            if not ap or ap.startswith("/") or ".." in ap.split("/") or "//" in ap:
+                die(f"{env_file}: unsafe artifact path {ap}")
+            if ap in artifact_hashes:
+                die(f"{env_file}: duplicate artifact path {ap}")
+            src = os.path.join(bundle_dir, ap)
+            if not os.path.isfile(src):
+                die(f"{env_file}: missing artifact {ap}")
+            actual = sha256_file(src)
+            if exp_sha:
+                if not HEX64_RE.match(exp_sha) or actual != exp_sha:
+                    die(f"{env_file}: hash mismatch for {ap}")
+            dst_art = os.path.join(dest, "artifacts", ap)
+            os.makedirs(os.path.dirname(dst_art), exist_ok=True)
+            shutil.copyfile(src, dst_art)
+            if sha256_file(dst_art) != actual:
+                die(f"{env_file}: import changed artifact hash for {ap}")
+            artifact_hashes[ap] = actual
+            artifact_records.append((idx, ap, actual))
+            if status == "pass":
+                if actual == program_hash:
+                    program_matches += 1
+                if actual == image_hash:
+                    image_matches += 1
+                if actual == transcript_hash:
+                    transcript_matches += 1
+                    transcript_file = src
+
+        if status == "pass":
+            if program_matches != 1 or image_matches != 1 or transcript_matches != 1 or not transcript_file:
+                die(f"{env_file}: program/image/transcript identity must select exactly one artifact")
+            if run_nonce not in open(transcript_file, "r", encoding="utf-8", errors="replace").read():
+                die(f"{env_file}: transcript does not contain run_nonce")
+            validate_transcript(transcript_file, fw_markers, boot_marker, run_nonce)
+
+        if comp_fs == "true":
+            for req_p in (comp_ver_path, comp_hello_path, comp_alias_path, comp_man_path):
+                if req_p not in artifact_hashes:
+                    die(f"{env_file}: missing declared compiler artifact {req_p}")
+            if comp_alias_id != f"sha256:{artifact_hashes[comp_alias_path]}":
+                die(f"{env_file}: compiler_alias_identity mismatch")
+            if comp_man_id != f"sha256:{artifact_hashes[comp_man_path]}":
+                die(f"{env_file}: compiler_manifest_identity mismatch")
+            if comp_image_id != image_id:
+                die(f"{env_file}: compiler_image_identity must match image_identity")
+            expected_cid = f"target-native-simple:payload={comp_payload_id}:image={comp_image_id}:alias={comp_alias_id}:manifest={comp_man_id}"
+            if compiler_id != expected_cid:
+                die(f"{env_file}: compiler_identity mismatch")
+            validate_compiler_artifacts(
+                bundle_dir, host, guest, run_nonce, source_id, comp_payload_id,
+                image_id, transcript_file, comp_ver_path, comp_hello_path,
+                comp_alias_path, comp_man_path,
+            )
+
+        out_status = status
+        out_reason = reason
+        out_resume = resume
+        if comp_des_scope == "contract-fixture":
+            out_status = "blocked"
+            out_reason = "contract-fixture-only"
+            out_resume = "contract-fixture-is-not-release-admissible"
+        if out_status != "pass":
+            nonpass_rows += 1
+
+        imported_env_hash = sha256_file(os.path.join(dest, "evidence.env"))
+        evidence_rel = f"rows/{host}/{guest}/evidence.env"
+        admission_rel = f"rows/{host}/{guest}/admission.env"
+        admission_lines = [
+            "manifest_version=1",
+            f"host={host}",
+            f"guest={guest}",
+            f"status={out_status}",
+            f"reason={out_reason}",
+            f"resume_command={out_resume}",
+            f"owner={owner}",
+            f"reviewer={reviewer}",
+            f"evidence_path={evidence_rel}",
+            f"evidence_sha256={imported_env_hash}",
+            f"artifact_count={artifact_count}",
+            f"source_identity={source_id}",
+            f"compiler_identity={compiler_id}",
+            f"compiler_identity_scope={comp_id_scope}",
+            f"compiler_policy_sha256={comp_pol_sha}",
+            f"compiler_policy_value={comp_pol_val}",
+            f"compiler_payload_identity={comp_payload_id}",
+            f"compiler_image_identity={comp_image_id}",
+            f"compiler_alias_identity={comp_alias_id}",
+            f"compiler_manifest_identity={comp_man_id}",
+            f"kernel_identity={kernel_id}",
+            f"image_identity={image_id}",
+            f"qemu_identity={qemu_id}",
+            f"qemu_argv={qemu_argv}",
+            f"accelerator_identity={accel_id}",
+            f"transcript_identity={transcript_id}",
+            f"program_identity={program_id}",
+            f"firmware_identity={fw_id}",
+            f"firmware_mode={fw_mode}",
+            f"firmware_path={fw_path}",
+            f"firmware_version={fw_ver}",
+            f"firmware_sha256={fw_sha}",
+            f"firmware_stage_markers={fw_markers}",
+            f"boot_correlation_marker={boot_marker}",
+            f"run_nonce={run_nonce}",
+            f"compiler_in_filesystem={comp_fs}",
+            f"compiler_designation_scope={comp_des_scope}",
+            f"compiler_version_evidence_path={comp_ver_path}",
+            f"compiler_hello_evidence_path={comp_hello_path}",
+            f"compiler_alias_evidence_path={comp_alias_path}",
+            f"compiler_manifest_evidence_path={comp_man_path}",
+        ]
+        for idx, ap, actual in artifact_records:
+            admission_lines.append(f"artifact_{idx}_path={ap}")
+            admission_lines.append(f"artifact_{idx}_sha256={actual}")
+        admission_path = os.path.join(dest, "admission.env")
+        with open(admission_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(admission_lines) + "\n")
+        admission_hash = sha256_file(admission_path)
+
+        row_num += 1
+        p = f"sosix_qemu_matrix_row_{row_num}"
+        manifest_lines.extend([
+            f"{p}_host={host}",
+            f"{p}_guest={guest}",
+            f"{p}_status={out_status}",
+            f"{p}_reason_b64={b64(out_reason)}",
+            f"{p}_evidence_path_b64={b64(evidence_rel)}",
+            f"{p}_admission_record_path_b64={b64(admission_rel)}",
+            f"{p}_resume_command_b64={b64(out_resume)}",
+            f"{p}_owner_b64={b64(owner)}",
+            f"{p}_reviewer_b64={b64(reviewer)}",
+            f"{p}_compiler_in_filesystem={comp_fs}",
+            f"{p}_compiler_identity_scope={comp_id_scope}",
+            f"{p}_compiler_policy_sha256={comp_pol_sha}",
+            f"{p}_compiler_policy_value={comp_pol_val}",
+            f"{p}_compiler_designation_scope={comp_des_scope}",
+            f"{p}_compiler_version_evidence_path_b64={b64(comp_ver_path)}",
+            f"{p}_compiler_hello_evidence_path_b64={b64(comp_hello_path)}",
+            f"{p}_compiler_alias_evidence_path_b64={b64(comp_alias_path)}",
+            f"{p}_compiler_manifest_evidence_path_b64={b64(comp_man_path)}",
+            f"{p}_source_identity_b64={b64(source_id)}",
+            f"{p}_compiler_identity_b64={b64(compiler_id)}",
+            f"{p}_compiler_payload_identity_b64={b64(comp_payload_id)}",
+            f"{p}_compiler_image_identity_b64={b64(comp_image_id)}",
+            f"{p}_compiler_alias_identity_b64={b64(comp_alias_id)}",
+            f"{p}_compiler_manifest_identity_b64={b64(comp_man_id)}",
+            f"{p}_kernel_identity_b64={b64(kernel_id)}",
+            f"{p}_image_identity_b64={b64(image_id)}",
+            f"{p}_qemu_identity_b64={b64(qemu_id)}",
+            f"{p}_qemu_argv_b64={b64(qemu_argv)}",
+            f"{p}_accelerator_identity_b64={b64(accel_id)}",
+            f"{p}_firmware_identity_b64={b64(fw_id)}",
+            f"{p}_firmware_mode_b64={b64(fw_mode)}",
+            f"{p}_firmware_path_b64={b64(fw_path)}",
+            f"{p}_firmware_version_b64={b64(fw_ver)}",
+            f"{p}_firmware_sha256_b64={b64(fw_sha)}",
+            f"{p}_firmware_stage_markers_b64={b64(fw_markers)}",
+            f"{p}_boot_correlation_marker_b64={b64(boot_marker)}",
+            f"{p}_run_nonce_b64={b64(run_nonce)}",
+            f"{p}_transcript_identity_b64={b64(transcript_id)}",
+            f"{p}_program_identity_b64={b64(program_id)}",
+            f"{p}_evidence_sha256={imported_env_hash}",
+            f"{p}_admission_record_sha256={admission_hash}",
+            f"{p}_artifact_count={artifact_count}",
+        ])
+
+    for h in HOSTS:
+        for g in GUESTS:
+            if (h, g) not in seen_cells:
+                die(f"missing cell {h}/{g}")
+
+    manifest_path = os.path.join(stage, "matrix.env")
+    manifest_body = "\n".join(manifest_lines) + "\n"
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        fh.write(manifest_body)
+    bundle_id = hashlib.sha256(manifest_body.encode("utf-8")).hexdigest()[:16]
+    with open(manifest_path, "a", encoding="utf-8") as fh:
+        fh.write(f"sosix_qemu_matrix_bundle_id={bundle_id}\n")
+
+    os.makedirs(output_dir, exist_ok=True)
+    final_dir = os.path.join(output_dir, f"matrix-v2-{bundle_id}")
+    if os.path.exists(final_dir):
+        die(f"destination already exists: {final_dir}")
+    shutil.move(stage, final_dir)
+    stage = None
+    if nonpass_rows == 0:
+        print("sosix_qemu_evidence_status=pass")
+    else:
+        print("sosix_qemu_evidence_status=pending")
+        print(f"sosix_qemu_evidence_reason=nonpass-rows:{nonpass_rows}")
+    print(f"sosix_qemu_evidence_manifest={final_dir}/matrix.env")
+finally:
+    if stage and os.path.exists(stage):
+        shutil.rmtree(stage, ignore_errors=True)
+PY

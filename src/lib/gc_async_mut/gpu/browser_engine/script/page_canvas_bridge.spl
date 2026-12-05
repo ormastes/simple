@@ -1,0 +1,76 @@
+# Page <canvas> -> frame image channel, for a caller that has only HTML.
+#
+# Opens a BrowserSession on the page (which runs its scripts), takes the
+# canvases the session DOM shim recorded, and renders the page with them.
+# The session-free half (parse, replay, upscale, resources) lives in
+# page_canvas_replay.spl so BrowserSession's own render can use it.
+# Design: doc/05_design/ui/web/page_canvas_image_channel.md.
+
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{
+    PageCanvasSnapshot, page_canvas_parse_snapshot, page_canvas_resources
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    SimpleWebLayoutEngine2DReadbackResult,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale,
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
+}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_ui_access.*
+
+class PageCanvasSession:
+    """Result of running a page's scripts: did the session open, and the
+    canvases in document order (empty when no script ran)."""
+    opened: bool
+    error: text
+    canvases: [PageCanvasSnapshot]
+
+# reason: the page HTML is raw document text, the same input every web render entry takes
+# @allow(primitive_api)
+pub fn page_canvas_run_scripts(html: text) -> PageCanvasSession:
+    var session = BrowserSession.new()
+    match session.open_html("https://page.canvas.invalid/", html):
+        Err(e):
+            return PageCanvasSession(opened: false, error: e, canvases: [])
+        Ok(_):
+            pass_dn
+    PageCanvasSession(
+        opened: true, error: "",
+        canvases: page_canvas_parse_snapshot(session.page_canvas_snapshot_text()))
+
+# Resources for the page's drawn canvases at device scale k; [] (no session
+# opened, no script run) when the HTML has no <canvas> or no <script>, so such a page
+# renders exactly as before.
+fn _page_canvas_images(html: text, k: i32) -> [SimpleOsHostGpuImageResource]:
+    if not html.contains("<canvas") or not html.contains("<script"):
+        return []
+    page_canvas_resources(page_canvas_run_scripts(html).canvases, k)
+
+# Run the page's scripts, then render it at device scale k with its drawn
+# canvases on `backend_name` (cpu_simd, vulkan, ...). Layout uses the page's
+# own HTML: the canvas ops do not change the DOM.
+# reason: mirrors simple_web_layout_render_html_readback_engine2d_result_at_device_scale (html, css size, scale, backend)
+# @allow(primitive_api)
+pub fn simple_web_page_canvas_render_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, css_width, css_height, device_scale, backend_name, -1, 0,
+        _page_canvas_images(html, device_scale))
+
+# Pixel twin of the above through the default pixel entry, so the
+# SIMPLE_WEB_GPU_PAINT route sees the canvases too.
+# reason: mirrors simple_web_layout_render_html_pixels_engine2d_at_device_scale (html, css size, scale, backend)
+# @allow(primitive_api)
+pub fn simple_web_page_canvas_render_pixels_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text
+) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(
+        html, css_width, css_height, device_scale, backend_name,
+        _page_canvas_images(html, device_scale))
+
+export PageCanvasSession
+export page_canvas_run_scripts
+export simple_web_page_canvas_render_at_device_scale, simple_web_page_canvas_render_pixels_at_device_scale

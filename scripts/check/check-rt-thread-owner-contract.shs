@@ -13,6 +13,7 @@
 set -u
 
 repo=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ERROR — nothing was checked (not in a git checkout)"; exit 2; }
+. "$repo/scripts/lib/host.shs"
 work=${1:-$(mktemp -d)}
 mkdir -p "$work" || { echo "ERROR — nothing was checked (cannot create $work)"; exit 2; }
 rt="$repo/src/runtime"
@@ -21,14 +22,15 @@ sources=$(awk '/^pub fn runtime_core_c_sources_v1/ {f=1} f && /^    \["/ {print;
     sed 's/^    \[\(.*\)\]$/\1/' | tr -d '" ' | tr ',' ' ')
 [ -n "$sources" ] || { echo "ERROR — nothing was checked (no core-C source list in $rc_spl)"; exit 2; }
 
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) msvc=1 ;;
+_rt_os=$(host_os 2>/dev/null || printf unknown)
+case "$_rt_os" in
+    windows) msvc=1 ;;
     *) msvc=0 ;;
 esac
 # clang-cl receives $work raw (MSYS2_ARG_CONV_EXCL='*'), so a POSIX path such as
 # mktemp's /tmp/... cannot be opened: hand it a Windows path.
-if [ "$msvc" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-    work=$(cygpath -m "$work")
+if [ "$msvc" = 1 ]; then
+    work=$(host_path_native "$work" m 2>/dev/null || printf '%s' "$work")
 fi
 
 objs=""
@@ -51,14 +53,14 @@ compile() {
 }
 
 for name in $sources; do compile "$name" "$rt/$name.c"; done
-if [ "$msvc" = 0 ] && [ "$(uname -s)" = Linux ]; then
+if [ "$msvc" = 0 ] && [ "$_rt_os" = linux ]; then
     for name in hosted_cocoa hosted_win32; do compile "$name" "$rt/$name.c"; done
 fi
 compile selfcheck "$rt/test/rt_thread_owner_contract_selfcheck.c"
 
-exe="$work/rt_thread_owner_contract_selfcheck"
+exe="$work/rt_thread_owner_contract_selfcheck$(host_exe_suffix 2>/dev/null || printf '')"
 if [ "$msvc" = 1 ]; then
-    exe="$exe.exe"
+    case "$exe" in *.exe) ;; *) exe="$exe.exe" ;; esac
     # shellcheck disable=SC2086
     MSYS2_ARG_CONV_EXCL='*' clang-cl /nologo $objs "/Fe$exe" kernel32.lib user32.lib ws2_32.lib winhttp.lib bcrypt.lib \
         advapi32.lib userenv.lib ntdll.lib d3d11.lib dxgi.lib pdh.lib netapi32.lib psapi.lib powrprof.lib \

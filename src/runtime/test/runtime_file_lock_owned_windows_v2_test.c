@@ -1,8 +1,12 @@
-/* Windows-only actual-handle retention regressions. NOT_RUN. Fault wrappers
+/* Windows-only actual-handle retention regressions. Fault wrappers
  * leave the real handle live on selected failures, then invoke native retry. */
 #if !defined(_WIN32)
-#error "requires an authorized Windows native test slot"
-#endif
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: runtime_file_lock_owned_windows_v2_test requires an authorized Windows native test slot");
+    return 77;
+}
+#else
 #include <windows.h>
 #include <assert.h>
 #include <stdint.h>
@@ -69,3 +73,4 @@ int main(void) {
     assert(DeleteFileW(wide));
     return 0;
 }
+#endif

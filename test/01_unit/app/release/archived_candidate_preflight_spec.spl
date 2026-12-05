@@ -1,0 +1,352 @@
+# @req REQ-SSPEC-APP
+"""
+# Archived Windows candidate preflight
+
+## Overview
+
+Read-only admission, exact archive and provider metadata checks. Provider
+responses in these scenarios are synthetic. The independently pinned summary
+checks model a reviewed producer step without establishing live authentication.
+
+## Examples
+
+Run this focused spec with the qualified release CLI using
+`simple test test/01_unit/app/release/archived_candidate_preflight_spec.spl --mode=interpreter --assert-ran`.
+Expect the candidate identity, qualification receipt and provider metadata checks
+to accept the matching fixtures and refuse the mismatches listed below.
+
+**Requirements:** doc/05_design/infra/archived_candidate_preflight.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** N/A
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair}
+use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
+use app.release.support_policy.{parse_support_policy, required_support_json}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open}
+
+val WINDOWS = "x86_64-pc-windows-msvc"
+val LINUX = "x86_64-unknown-linux-gnu"
+val COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val ARTIFACTS = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val EVIDENCE = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val ARCHIVE = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+val SUPPORT = "support:\nschema: simple-release-support/2\nrc:\n- target: x86_64-pc-windows-msvc\n  tier: tier_1\n  runner: self-hosted\n  required: true\n  availability: supported\n  bootstrap: full\n  whole_tests: required\n"
+
+fn _sha(value: text) -> text:
+    package_bytes_sha256(text_to_bytes_linear(value)).unwrap()
+
+fn _candidate() -> CandidateManifest:
+    CandidateManifest(version: "1.0.0-rc.1", attempt: 2, candidate_ref: "candidate/v1.0.0-rc.1/a002",
+        commit_sha: COMMIT, source_tree_sha256: EVIDENCE, policy_sha256: EVIDENCE, version_manifest_sha256: EVIDENCE,
+        toolchain_manifest_sha256: EVIDENCE, support_manifest_sha256: _sha(SUPPORT), build_graph_sha256: EVIDENCE,
+        creator_identity: "windows-fixture", evidence_manifest_sha256: EVIDENCE)
+
+fn _pins(artifact_id: text) -> ArchivedCandidateIdentity:
+    ArchivedCandidateIdentity(repository: "ormastes/simple", workflow: ".github/workflows/windows-candidate.yml",
+        run_id: "42", run_attempt: "2", artifact_id: artifact_id,
+        artifact_name: "candidate-1.0.0-rc.1-a002-" + COMMIT, candidate_ref: "candidate/v1.0.0-rc.1/a002",
+        commit_sha: COMMIT, archive_sha256: ARCHIVE, archive_bytes: 120u64)
+
+fn _acquisition(artifact_id: text, target: text, extraction_digest: text, receipt_digest: text) -> ArchivedCandidateAcquisition:
+    ArchivedCandidateAcquisition(observation: _pins(artifact_id), conclusion: "success", target: target,
+        extracted_archive_sha256: extraction_digest, artifact_manifest_sha256: ARTIFACTS, qualification_sha256: receipt_digest)
+
+fn _receipt(candidate: CandidateManifest, rows: text, passed: text) -> text:
+    val expected_rows = required_support_json(parse_support_policy(SUPPORT), "rc")
+    "{\"schema\":\"simple-release-qualification/1\",\"candidate_identity\":\"" + candidate_identity(candidate) +
+        "\",\"candidate_commit_sha\":\"" + candidate.commit_sha + "\",\"build_graph_sha256\":\"" + candidate.build_graph_sha256 +
+        "\",\"artifact_manifest_sha256\":\"" + ARTIFACTS + "\",\"evidence_manifest_sha256\":\"" + EVIDENCE +
+        "\",\"required_support_sha256\":\"" + _sha(expected_rows) + "\",\"required_support_passed\":" + passed +
+        ",\"required_support\":" + rows + "}"
+
+fn _admission(candidate: CandidateManifest, qualification_digest: text) -> ReleaseAdmission:
+    ReleaseAdmission(candidate_version: candidate.version, candidate_attempt: candidate.attempt,
+        candidate_ref: candidate.candidate_ref, candidate_identity: candidate_identity(candidate), candidate_commit_sha: candidate.commit_sha,
+        source_tree_sha256: candidate.source_tree_sha256, policy_sha256: candidate.policy_sha256,
+        version_manifest_sha256: candidate.version_manifest_sha256, toolchain_manifest_sha256: candidate.toolchain_manifest_sha256,
+        support_manifest_sha256: candidate.support_manifest_sha256, build_graph_sha256: candidate.build_graph_sha256,
+        creator_identity: candidate.creator_identity, artifact_manifest_sha256: ARTIFACTS, evidence_manifest_sha256: EVIDENCE,
+        qualification_receipt_sha256: qualification_digest, admission_receipt_schema: "spipe-review-admission/1", admission_receipt_sha256: EVIDENCE)
+
+fn _check_receipt(candidate: CandidateManifest, receipt: text) -> bool:
+    val digest = _sha(receipt)
+    check_archived_candidate_qualification(candidate, _admission(candidate, digest),
+        _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), text_to_bytes_linear(receipt)).is_ok()
+
+fn _metadata_authority() -> ArchivedCandidateMetadataAuthority:
+    ArchivedCandidateMetadataAuthority(credential_slot: "fixture-reader", repository: "ormastes/simple",
+        workflow: ".github/workflows/windows-candidate.yml", run_id: "42", run_attempt: "2", artifact_id: "7",
+        candidate_ref: "candidate/v1.0.0-rc.1/a002", commit_sha: COMMIT, api_address: "8.8.8.8")
+
+fn _metadata_response(target: BoundedHttpTargetV1, body: text) -> ArchivedCandidateMetadataResponse:
+    val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json\r\nContent-Length: " +
+        str(body.byte_len()) + "\r\nConnection: close\r\n\r\n" + body
+    ArchivedCandidateMetadataResponse(target: target, credential_slot: "fixture-reader", wire: text_to_bytes_linear(wire))
+
+fn _provider_run() -> text:
+    "{\"id\":42,\"run_attempt\":2,\"head_sha\":\"" + COMMIT +
+        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"path\":\".github/workflows/windows-candidate.yml\"," +
+        "\"status\":\"completed\",\"conclusion\":\"success\",\"event\":\"push\"," +
+        "\"repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}," +
+        "\"head_repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}}"
+
+fn _provider_artifact() -> text:
+    "{\"id\":7,\"name\":\"candidate-1.0.0-rc.1-a002-" + COMMIT +
+        "\",\"size_in_bytes\":120,\"digest\":\"sha256:" + ARCHIVE +
+        "\",\"expired\":false,\"workflow_run\":{\"id\":42,\"head_sha\":\"" + COMMIT +
+        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"repository_id\":10,\"head_repository_id\":10}}"
+
+# Independently hashed synthetic bytes matching the reviewed candidate.yml summary.
+val FIXTURE_SUMMARY_SHA = "50ac3a2cf19f4a9a1ed3829d7b78d132c144dea1484937c41d6928899fe16819"
+val FIXTURE_ZIP_SUMMARY_SHA = "12596fc1ffc565659bdec089979e330fe3b1265759cccd4a06640a322200f7ca"
+fn _attempt_summary() -> text:
+    "## Immutable candidate artifact identity\n\n- artifact-id: 7\n- artifact-digest: " + ARCHIVE +
+        "\n- artifact-name: candidate-1.0.0-rc.1-a002-" + COMMIT +
+        "\n- workflow-run-id: 42\n- workflow-run-attempt: 2\n"
+
+fn _check_provider(run_record: text, artifact_record: text) -> bool:
+    check_archived_candidate_provider_metadata(_candidate(), _pins("7"), run_record, artifact_record).is_ok()
+
+# Standard STORE ZIP independently produced with Python zipfile. One member
+# a.txt contains "fixture-data"; no content represents a real release.
+val FIXTURE_ARCHIVE_SHA = "b9b0afe6867b08e04d3afcfbd60fd85d17d86ac6ca2543c9c45ecdd17b75655d"
+fn _fixture_zip() -> [u8]:
+    [80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 33u8, 92u8, 90u8, 247u8,
+     106u8, 173u8, 12u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+     116u8, 120u8, 116u8, 102u8, 105u8, 120u8, 116u8, 117u8, 114u8, 101u8, 45u8, 100u8, 97u8, 116u8, 97u8,
+     80u8, 75u8, 1u8, 2u8, 20u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 33u8, 92u8,
+     90u8, 247u8, 106u8, 173u8, 12u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8,
+     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 1u8, 0u8, 0u8, 0u8, 0u8, 97u8, 46u8, 116u8,
+     120u8, 116u8, 80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 51u8, 0u8,
+     0u8, 0u8, 47u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+describe "Archived Windows candidate preflight":
+    it "binds the immutable provider artifact to the independently approved pins":
+        step("Confirm matching independently approved pins and reject divergent acquisition evidence")
+        val candidate = _candidate()
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(true)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("8", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", WINDOWS, EVIDENCE, EVIDENCE)).is_ok()).to_equal(false)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", LINUX, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
+
+    it "checks the exact qualification bytes and required Windows support row":
+        step("Verify the qualification receipt against admission and required Windows support")
+        val candidate = _candidate()
+        val rows = required_support_json(parse_support_policy(SUPPORT), "rc")
+        val receipt = _receipt(candidate, rows, "true")
+        expect(_check_receipt(candidate, receipt)).to_equal(true)
+        expect(_check_receipt(candidate, _receipt(candidate, rows.replace(WINDOWS, LINUX), "true"))).to_equal(false)
+        expect(_check_receipt(candidate, _receipt(candidate, rows, "\"true\""))).to_equal(false)
+        step("Refuse different retained qualification bytes")
+        val digest = _sha(receipt)
+        val altered = text_to_bytes_linear(receipt + "\n")
+        expect(check_archived_candidate_qualification(candidate, _admission(candidate, digest),
+            _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), altered).is_ok()).to_equal(false)
+
+    it "checks provider metadata against the exact candidate and archive pins":
+        step("Confirm the completed attempt and its immutable artifact coordinates against the approved pins")
+        val run_record = _provider_run()
+        val artifact_record = _provider_artifact()
+        expect(_check_provider(run_record, artifact_record)).to_equal(true)
+
+        step("Refuse incorrect run, repository, workflow, ref or artifact coordinates")
+        expect(_check_provider(run_record.replace("\"run_attempt\":2", "\"run_attempt\":3"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("ormastes/simple", "another/simple"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("windows-candidate.yml", "other.yml"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("a002", "a003"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"conclusion\":\"success\"", "\"conclusion\":\"failure\""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"event\":\"push\"", "\"event\":\"pull_request\""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"head_repository_id\":10", "\"head_repository_id\":11"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"workflow_run\":{\"id\":42", "\"workflow_run\":{\"id\":43"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":121"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace(ARCHIVE, EVIDENCE))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":true"))).to_equal(false)
+
+        step("Refuse missing, duplicate or wrongly typed authority fields")
+        expect(_check_provider(run_record.replace("\"run_attempt\":2,", ""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"run_attempt\":2", "\"run_attempt\":2,\"run_attempt\":2"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"id\":7", "\"id\":\"7\""))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":120.0"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":\"false\""))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false,", ""))).to_equal(false)
+
+    it "requires independently pinned producer evidence for the exact rerun attempt":
+        step("Verify the exact producer summary and its independently computed digest")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val summary = _attempt_summary()
+        val bytes = text_to_bytes_linear(summary)
+        expect(package_bytes_sha256(bytes).unwrap()).to_equal(FIXTURE_SUMMARY_SHA)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, bytes).is_ok()).to_equal(true)
+        step("Reject evidence whose bytes differ from its independent pin")
+        expect(check_archived_candidate_attempt_summary(candidate, pins, EVIDENCE, bytes).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, []).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, "", bytes).is_err()).to_equal(true)
+        step("Reject wrong attempt or artifact even when the summary digest matches those bytes")
+        for wrong in [summary.replace("attempt: 2", "attempt: 1"), summary.replace("artifact-id: 7", "artifact-id: 8"),
+                      summary.replace(ARCHIVE, EVIDENCE), summary.replace("run-id: 42", "run-id: 43"),
+                      summary + "- workflow-run-attempt: 3\n", summary.replace("\n", "\r\n")]:
+            val wrong_bytes = text_to_bytes_linear(wrong)
+            expect(check_archived_candidate_attempt_summary(candidate, pins, package_bytes_sha256(wrong_bytes).unwrap(), wrong_bytes).is_err()).to_equal(true)
+
+    it "plans exact repository scoped reads only from approved candidate coordinates":
+        step("Derive the attempt, artifact and archive resource from the validated pins")
+        val plan = plan_archived_candidate_provider_reads(_candidate(), _pins("7")).unwrap()
+        expect(plan.api_host).to_equal("api.github.com")
+        expect(plan.attempt_resource).to_equal("repos/ormastes/simple/actions/runs/42/attempts/2")
+        expect(plan.artifact_resource).to_equal("repos/ormastes/simple/actions/artifacts/7")
+        expect(plan.archive_resource).to_equal("repos/ormastes/simple/actions/artifacts/7/zip")
+        expect(plan.archive_bytes).to_equal(120u64)
+        expect(plan.archive_sha256).to_equal(ARCHIVE)
+        step("Refuse unapproved or noncanonical artifact identifiers before any provider read")
+        expect(plan_archived_candidate_provider_reads(_candidate(), _pins("07")).is_err()).to_equal(true)
+        expect(plan_archived_candidate_provider_reads(_candidate(), _pins("7/zip")).is_err()).to_equal(true)
+
+    it "materializes approved HTTPS metadata targets without archive or credential authority":
+        step("Review the exact attempt and artifact HTTPS targets before credential selection")
+        val targets = plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "192.0.2.10").unwrap()
+        expect(targets.attempt.tls).to_equal(true)
+        expect(targets.attempt.host).to_equal("api.github.com")
+        expect(targets.attempt.port).to_equal(443)
+        expect(targets.attempt.address).to_equal("192.0.2.10")
+        expect(targets.attempt.path).to_equal("/repos/ormastes/simple/actions/runs/42/attempts/2")
+        expect(targets.artifact.path).to_equal("/repos/ormastes/simple/actions/artifacts/7")
+        step("Refuse loopback, unspecified, malformed addresses and redirected resource pins")
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "127.0.0.2").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "0.0.0.0").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "api.github.com").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "192.0.2.10").is_err()).to_equal(true)
+
+    it "binds a nonsecret configured credential slot to exactly the approved metadata routes":
+        step("Select matching independent candidate and credential authority without reading a credential")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val authority = _metadata_authority()
+        val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.attempt).is_ok()).to_equal(true)
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.artifact).is_ok()).to_equal(true)
+        step("Refuse other credential slots, repositories, attempts and nonpublic metadata dial addresses")
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, authority, "other-reader").is_err()).to_equal(true)
+        var wrong = authority
+        wrong.repository = "other/simple"
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        wrong = authority
+        wrong.run_attempt = "3"
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        for address in ["127.0.0.1", "10.1.2.3", "169.254.1.1", "192.168.1.1", "192.0.2.1", "0.0.0.0"]:
+            wrong = authority
+            wrong.api_address = address
+            expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        step("Refuse non-metadata routes, alternate hosts, ports and transport addresses")
+        var changed = targets.artifact
+        changed.path = changed.path + "/zip"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.host = "example.invalid"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.port = 444
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.address = "1.1.1.1"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.tls = false
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+
+    it "validates the scoped framed response pair before interpreting provider metadata":
+        step("Associate bounded synthetic responses with their exact attempt and artifact requests")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val authority = _metadata_authority()
+        val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+        val attempt = _metadata_response(targets.attempt, _provider_run())
+        val artifact = _metadata_response(targets.artifact, _provider_artifact())
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, artifact).is_ok()).to_equal(true)
+        step("Refuse swapped response association, mixed credential scope, and mismatched exact artifact identity")
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, artifact, attempt).is_err()).to_equal(true)
+        var changed = artifact
+        changed.credential_slot = "other-reader"
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        changed = _metadata_response(targets.artifact, _provider_artifact().replace("\"id\":7", "\"id\":8"))
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        step("Refuse trailing or truncated frame data even when the original response was valid")
+        changed = artifact
+        var extra = changed.wire
+        extra.push(32u8)
+        changed.wire = extra
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        changed = artifact
+        changed.wire = text_to_bytes_linear("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{")
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+
+    it "admits only bounded explicit GitHub JSON response framing":
+        step("Accept a small JSON response with an explicit UTF-8 media type")
+        val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        var reader = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+        expect(reader.feed(text_to_bytes_linear(wire)).is_ok()).to_equal(true)
+        expect(reader.finish_bytes().unwrap()).to_equal(text_to_bytes_linear("{}"))
+        step("Reject redirect, unexpected representation, encoding and oversized body")
+        for rejected in [wire.replace("200 OK", "302 Found"), wire.replace("application/json; charset=utf-8", "text/html"),
+                         wire.replace("charset=utf-8", "charset=iso-8859-1"),
+                         wire.replace("Connection: close", "Connection: close\r\nLocation: https://example.invalid"),
+                         wire.replace("Connection: close", "Connection: close\r\nContent-Encoding: gzip"),
+                         wire.replace("Content-Length: 2", "Content-Length: 3"), wire + " "]:
+            var refused = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+            expect(refused.feed(text_to_bytes_linear(rejected)).is_err()).to_equal(true)
+        step("Keep the existing SDN and binary distribution profiles strict")
+        var sdn = BoundedHttpReadV1.create_for_media(2, "application/sdn")
+        var binary = BoundedHttpReadV1.create_for_media(2, "application/octet-stream")
+        expect(sdn.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
+        expect(binary.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
+
+    it "binds a retained real ZIP to its matching provider metadata and approved digest":
+        step("Prepare the independently generated ZIP and its exact synthetic provider records")
+        val bytes = _fixture_zip()
+        expect(bytes.len()).to_equal(120)
+        expect(package_bytes_sha256(bytes).unwrap()).to_equal(FIXTURE_ARCHIVE_SHA)
+        var pins = _pins("7")
+        pins.archive_sha256 = FIXTURE_ARCHIVE_SHA
+        val run = _provider_run()
+        val artifact = _provider_artifact().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+        val root = secure_temp_dir(".", "archived-provider-").unwrap()
+        val path = root + "/candidate.zip"
+        var output = retained_file_open(path, 120u64, true).unwrap()
+        output.write(bytes).unwrap()
+        expect(output.close()).to_equal(true)
+        var file = retained_file_open(path, 120u64).unwrap()
+        step("Verify exact bytes while retaining the caller's descriptor and sequential cursor")
+        expect(file.read_exact(4).unwrap()).to_equal([80u8, 75u8, 3u8, 4u8])
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, file).is_ok()).to_equal(true)
+        expect(file.position).to_equal(4u64)
+        step("Bind the same retained bytes to the independent producer attempt evidence")
+        val summary = _attempt_summary().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+        val summary_bytes = text_to_bytes_linear(summary)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, file).is_ok()).to_equal(true)
+        expect(file.position).to_equal(4u64)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, EVIDENCE, summary_bytes, file).is_err()).to_equal(true)
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run,
+            artifact.replace("\"id\":7", "\"id\":8"), file).is_err()).to_equal(true)
+        expect(file.close()).to_equal(true)
+        expect(file_remove(path)).to_equal(true)
+        step("Reject a same-length changed ZIP even with matching provider metadata")
+        var changed = bytes
+        changed[35] = 103u8
+        var changed_output = retained_file_open(path, 120u64, true).unwrap()
+        changed_output.write(changed).unwrap()
+        expect(changed_output.close()).to_equal(true)
+        var changed_file = retained_file_open(path, 120u64).unwrap()
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, changed_file).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, changed_file).is_err()).to_equal(true)
+        expect(changed_file.close()).to_equal(true)
+        expect(file_remove(path)).to_equal(true)
+        expect(dir_remove(root, false)).to_equal(true)

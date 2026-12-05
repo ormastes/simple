@@ -54,7 +54,9 @@ var _exec_sources: Dict<i64, text> = {}
 var _exec_hir_modules: Dict<i64, HirModule> = {}
 var _exec_has_hir: Dict<i64, bool> = {}
 var _exec_fn_lists: Dict<i64, [text]> = {}
-var _exec_fn_lookup: Dict<text, bool> = {}
+var _exec_names_maps: Dict<i64, Dict<i64, text>> = {}
+var _exec_fn_indices: Dict<i64, Dict<text, HirFunction>> = {}
+var _exec_temp_files: Dict<i64, [text]> = {}
 
 fn _write_file(fpath: text, content: text) -> bool:
     file_write(fpath, content)
@@ -69,6 +71,29 @@ fn _delete_file(fpath: text):
 
 fn _handle_path(handle: i64) -> text:
     "tmp/jit/simple_soft_jit_{handle}.spl"
+
+fn _track_temp_file(handle: i64, fpath: text):
+    if handle <= 0 or fpath == "":
+        return
+    var tracked: [text] = if _exec_temp_files.has(handle): _exec_temp_files[handle] else: []
+    for existing in tracked:
+        if existing == fpath:
+            return
+    tracked.push(fpath)
+    _exec_temp_files[handle] = tracked
+
+fn _cleanup_handle_temp_files(handle: i64):
+    if handle <= 0:
+        return
+    val default_path = _handle_path(handle)
+    if file_exists(default_path):
+        _delete_file(default_path)
+    if _exec_temp_files.has(handle):
+        val tracked = _exec_temp_files[handle]
+        for fpath in tracked:
+            if fpath != "" and file_exists(fpath):
+                _delete_file(fpath)
+        _exec_temp_files[handle] = []
 
 fn _parse_int_output_or_neg_one(out: text) -> i64:
     out.to_int() ?? -1
@@ -132,12 +157,25 @@ fn _parse_function_names(src: text) -> [text]:
                 names.push(rest.slice(0, idx).trim())
     names
 
-fn _clear_handle_functions(handle: i64):
-    if _exec_fn_lists.has(handle):
-        val prev_names = _exec_fn_lists[handle]
-        for prev_fn in prev_names:
-            _exec_fn_lookup["{handle}:{prev_fn}"] = false
-    _exec_fn_lists[handle] = []
+fn _release_handle_storage(handle: i64):
+    if _exec_hir_modules.has(handle):
+        var kept_hir: Dict<i64, HirModule> = {}
+        for k in _exec_hir_modules.keys():
+            if k != handle:
+                kept_hir[k] = _exec_hir_modules[k]
+        _exec_hir_modules = kept_hir
+    if _exec_names_maps.has(handle):
+        var kept_names: Dict<i64, Dict<i64, text>> = {}
+        for k in _exec_names_maps.keys():
+            if k != handle:
+                kept_names[k] = _exec_names_maps[k]
+        _exec_names_maps = kept_names
+    if _exec_fn_indices.has(handle):
+        var kept_indices: Dict<i64, Dict<text, HirFunction>> = {}
+        for k in _exec_fn_indices.keys():
+            if k != handle:
+                kept_indices[k] = _exec_fn_indices[k]
+        _exec_fn_indices = kept_indices
 
 fn _compile_source_to_hir(handle: i64, source: text) -> Result<HirModule, text>:
     val vpath = "soft_jit/soft_jit_{handle}.spl"
@@ -157,25 +195,37 @@ fn _compile_source_to_hir(handle: i64, source: text) -> Result<HirModule, text>:
                 return Err(hl.errors[0].message)
             Ok(hir)
 
-fn _execute_compiled_hir_fn(hir: HirModule, name: text, val_args: [Value]) -> Result<Value, text>:
-    val interp = InterpreterBackendImpl.new()
-    val env = Environment.new()
+fn _build_hir_exec_cache(hir: HirModule) -> (Dict<i64, text>, Dict<text, HirFunction>, [text]):
     var names_map: Dict<i64, text> = {}
     for nsym_ in hir.symbols.symbols.values():
         val ns: HirSymbol = nsym_
         val ns_id: i64 = ns.id.id
         names_map[ns_id] = ns.name
     var fn_index: Dict<text, HirFunction> = {}
-    var target_fn: HirFunction? = None
+    var names: [text] = []
     for fidx_fn_ in hir.functions.values():
         val fidx_f: HirFunction = fidx_fn_
+        if not fn_index.has(fidx_f.name):
+            names.push(fidx_f.name)
         fn_index[fidx_f.name] = fidx_f
+    (names_map, fn_index, names)
+
+fn _execute_compiled_hir_fn_cached(
+    hir: HirModule,
+    names_map: Dict<i64, text>,
+    fn_index: Dict<text, HirFunction>,
+    name: text,
+    val_args: [Value]
+) -> Result<Value, text>:
+    if not fn_index.has(name):
+        return Err("Function '{name}' not found")
+    val target_fn = fn_index[name]
+    val interp = InterpreterBackendImpl.new()
+    val env = Environment.new()
+    for indexed_fn in fn_index.values():
+        val fidx_f: HirFunction = indexed_fn
         val g_fv: FunctionValue = FunctionValue(symbol: fidx_f.symbol, name: fidx_f.name)
         env.define_global(fidx_f.name, backend_value_function_v1(g_fv))
-        if fidx_f.name == name:
-            target_fn = Some(fidx_f)
-    if not target_fn.?:
-        return Err("Function '{name}' not found")
     val ctx = EvalContext(
         env: env,
         module: hir,
@@ -185,11 +235,15 @@ fn _execute_compiled_hir_fn(hir: HirModule, name: text, val_args: [Value]) -> Re
         has_fn_index: true,
         strict_mem: false
     )
-    match interp.call_hir_function(target_fn.unwrap(), val_args, ctx):
+    match interp.call_hir_function(target_fn, val_args, ctx):
         case Ok(v):
             Ok(v)
         case Err(err):
             Err(err.message)
+
+fn _execute_compiled_hir_fn(hir: HirModule, name: text, val_args: [Value]) -> Result<Value, text>:
+    val (names_map, fn_index, _) = _build_hir_exec_cache(hir)
+    _execute_compiled_hir_fn_cached(hir, names_map, fn_index, name, val_args)
 
 # reason: low-level JIT runtime SFFI configuration takes backend name text and returns admission boolean
 @allow(primitive_api)
@@ -226,19 +280,19 @@ pub fn rt_exec_manager_create(backend: text) -> i64:
     _exec_sources[handle] = ""
     _exec_has_hir[handle] = false
     _exec_fn_lists[handle] = []
+    _exec_temp_files[handle] = []
     handle
 
 # reason: low-level execution manager SFFI cleanup takes scalar handle and returns status code
 @allow(primitive_api)
 pub fn rt_exec_manager_cleanup(handle: i64) -> i64:
     if handle > 0:
-        _clear_handle_functions(handle)
+        _exec_fn_lists[handle] = []
+        _release_handle_storage(handle)
         _exec_valid_handles[handle] = false
         _exec_sources[handle] = ""
         _exec_has_hir[handle] = false
-        val p = _handle_path(handle)
-        if file_exists(p):
-            _delete_file(p)
+        _cleanup_handle_temp_files(handle)
     0
 
 # reason: low-level execution manager SFFI source compilation takes scalar handle and source text and returns error text
@@ -248,30 +302,31 @@ pub fn rt_exec_manager_compile_source(handle: i64, source: text) -> text:
         return "Invalid execution manager handle"
     val trimmed = source.trim()
     if trimmed == "":
+        _cleanup_handle_temp_files(handle)
         return "Empty source"
     if _looks_like_serialized_mir(trimmed):
+        _cleanup_handle_temp_files(handle)
         return "Soft JIT backend cannot compile raw serialized MIR payload"
     val normalized = _dedent(trimmed)
+    val already_compiled = if _exec_has_hir.has(handle): _exec_has_hir[handle] else: false
+    if already_compiled and _exec_sources.has(handle) and _exec_sources[handle] == normalized:
+        return ""
     match _compile_source_to_hir(handle, normalized):
         case Err(err_msg):
+            _cleanup_handle_temp_files(handle)
             err_msg
         case Ok(hir):
-            var seen: Dict<text, bool> = {}
-            var names: [text] = []
-            for fn_item in hir.functions.values():
-                val f: HirFunction = fn_item
-                if not seen.has(f.name):
-                    seen[f.name] = true
-                    names.push(f.name)
+            val (names_map, fn_index, names) = _build_hir_exec_cache(hir)
             if names.len() == 0:
+                _cleanup_handle_temp_files(handle)
                 return "No functions found in source"
-            _clear_handle_functions(handle)
-            for fn_name in names:
-                _exec_fn_lookup["{handle}:{fn_name}"] = true
             _exec_sources[handle] = normalized
             _exec_hir_modules[handle] = hir
+            _exec_names_maps[handle] = names_map
+            _exec_fn_indices[handle] = fn_index
             _exec_has_hir[handle] = true
             _exec_fn_lists[handle] = names
+            _cleanup_handle_temp_files(handle)
             ""
 
 # reason: low-level execution manager SFFI compile entry takes scalar handle and payload text and returns error text
@@ -317,8 +372,12 @@ pub fn rt_exec_manager_execute_checked(handle: i64, name: text, args: [i64]) -> 
     val hir = _exec_hir_modules[handle]
     var val_args: [Value] = []
     for a in args:
-        val_args = val_args.push(backend_value_int_v1(a))
-    match _execute_compiled_hir_fn(hir, name, val_args):
+        val_args.push(backend_value_int_v1(a))
+    val exec_res = if _exec_names_maps.has(handle) and _exec_fn_indices.has(handle):
+        _execute_compiled_hir_fn_cached(hir, _exec_names_maps[handle], _exec_fn_indices[handle], name, val_args)
+    else:
+        _execute_compiled_hir_fn(hir, name, val_args)
+    match exec_res:
         case Err(err_msg):
             (false, 0, err_msg)
         case Ok(v):
@@ -347,8 +406,12 @@ fn _exec_manager_execute_string_checked(handle: i64, name: text, args: [text]) -
     val hir = _exec_hir_modules[handle]
     var val_args: [Value] = []
     for a in args:
-        val_args = val_args.push(backend_value_string_v1(a))
-    match _execute_compiled_hir_fn(hir, name, val_args):
+        val_args.push(backend_value_string_v1(a))
+    val exec_res = if _exec_names_maps.has(handle) and _exec_fn_indices.has(handle):
+        _execute_compiled_hir_fn_cached(hir, _exec_names_maps[handle], _exec_fn_indices[handle], name, val_args)
+    else:
+        _execute_compiled_hir_fn(hir, name, val_args)
+    match exec_res:
         case Err(err_msg):
             Err(err_msg)
         case Ok(v):
@@ -373,7 +436,11 @@ pub fn rt_exec_manager_execute_void(handle: i64, name: text) -> bool:
     if not has_hir:
         return false
     val hir = _exec_hir_modules[handle]
-    match _execute_compiled_hir_fn(hir, name, []):
+    val exec_res = if _exec_names_maps.has(handle) and _exec_fn_indices.has(handle):
+        _execute_compiled_hir_fn_cached(hir, _exec_names_maps[handle], _exec_fn_indices[handle], name, [])
+    else:
+        _execute_compiled_hir_fn(hir, name, [])
+    match exec_res:
         case Ok(_): true
         case Err(_): false
 
@@ -382,9 +449,11 @@ pub fn rt_exec_manager_execute_void(handle: i64, name: text) -> bool:
 pub fn rt_exec_manager_has_function(handle: i64, name: text) -> bool:
     if not rt_exec_manager_is_valid(handle):
         return false
-    val key = "{handle}:{name}"
-    if _exec_fn_lookup.has(key):
-        return _exec_fn_lookup[key]
+    # The per-handle HIR index is already authoritative for execution.
+    # Do not construct duplicate handle:name keys on every query.
+    if _exec_fn_indices.has(handle):
+        val functions = _exec_fn_indices[handle]
+        return functions.has(name)
     false
 
 # reason: low-level execution manager SFFI function listing takes scalar handle and returns function name list

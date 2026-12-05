@@ -1,0 +1,1054 @@
+#!/bin/sh
+# Cross-compile the Simple compiler binary (`simple` / `simple.exe`) and
+# backend plugin dynamic libraries (`libbackend_<name>-<triple>-v1.{so,dll}`)
+# for any supported non-MSVC, non-macOS target platform from a Linux host.
+#
+# Supported platforms (all except Windows MSVC config and macOS):
+#   linux-x86_64, linux-aarch64, linux-riscv64, linux-i686, linux-armv7,
+#   windows-x86_64 (MinGW UCRT), windows-aarch64 (MinGW UCRT),
+#   freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+#
+# Usage:
+#   sh scripts/release/cross-compile-platform-rc.shs \
+#     --platform <platform> --compiler <host-simple> --out <dir> \
+#     [--source-root <dir>] [--phase <N>] [--entry <spl>] \
+#     [--backends <auto|all|none|csv>] [--skip-bin] [--skip-dynlibs] \
+#     [--threads <N>] [--cache-dir <dir>] [--llvm-bin <dir>] \
+#     [--llvm-mingw <dir>] [--linux-sysroot <dir>] [--freebsd-sysroot <dir>] \
+#     [--verify] [--dry-run] [--selftest]
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+
+ALL_CROSS_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+EXTENDED_CROSS_PLATFORMS="$ALL_CROSS_PLATFORMS linux-i686 linux-armv7"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/cross-compile-platform-rc.shs [OPTIONS]
+
+Cross-compile Simple binary and backend dynlibs for non-MSVC, non-macOS targets.
+
+Options:
+  --platform <name>          Target platform (required except --selftest/--list)
+  --compiler <file>          Host Simple compiler binary
+  --out <dir>                Output directory for bin/, lib/, logs/, receipt.sdn
+  --source-root <dir>        Repository root (default: script repo root)
+  --phase <N>                Phase number to record in PHASE (default: 4)
+  --entry <path>             Simple binary entrypoint (default: src/app/cli/bootstrap_main.spl)
+  --composition <mode>       Composition overlay: auto (default: core-host-slim if present) | core-host-slim | default
+  --closure-budget <N>       Max compiled source files for binary (0 = report-only, default: 0)
+  --variant <mode>           Binary variant: release (default) | debug | both
+  --backends <spec>          Backend dynlibs: auto|all|none|csv (default: auto)
+  --skip-bin                 Do not build the simple binary (dynlibs only)
+  --reuse-bin <file>         Reuse an already-built simple release binary for this platform
+  --reuse-debug-bin <file>   Reuse an already-built simple debug binary for this platform
+  --skip-dynlibs             Do not build backend dynlibs (binary only)
+  --threads <N>              Build worker threads (default: 2)
+  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file)
+  --stream-log               Tee compiler output live to stdout while writing logs
+  --cache-dir <dir>          Incremental build cache directory
+  --llvm-bin <dir>           Directory containing clang, ld.lld, llvm-nm, llvm-readobj
+  --llvm-mingw <dir>         Root directory of llvm-mingw UCRT toolchain
+  --linux-sysroot <dir>      Optional root containing usr/<gnu-triple>/{include,lib}
+  --freebsd-sysroot <dir>    FreeBSD base.txz extracted sysroot for freebsd-* targets
+  --verify                   Verify ELF/PE32+ format and simple_backend_plugin_v1 export
+  --dry-run                  Resolve target/toolchain plan and print commands without building
+  --list                     List supported cross platforms and exit
+  --selftest                 Run isolated self-tests and exit
+  --help, -h                 Show this help
+EOF
+}
+
+host_linux_platform() {
+  _m=$(host_arch 2>/dev/null || echo unknown)
+  case "$_m" in
+    x86_64|amd64) echo linux-x86_64 ;;
+    aarch64|arm64) echo linux-aarch64 ;;
+    riscv64) echo linux-riscv64 ;;
+    *) echo "linux-$_m" ;;
+  esac
+}
+
+sha256_of() {
+  host_sha256_file "$1" 2>/dev/null || echo "none"
+}
+
+write_sha256_file() {
+  _ws_file=$1
+  _ws_hash=$(sha256_of "$_ws_file")
+  [ "$_ws_hash" != "none" ] || return 1
+  printf '%s  %s\n' "$_ws_hash" "$(basename -- "$_ws_file")" > "${_ws_file}.sha256"
+}
+
+# Resolve target metadata into T_* globals. Refuses Windows MSVC and macOS.
+resolve_platform() {
+  T_PLATFORM=$1
+  T_TRIPLE=""
+  T_CLANG_TRIPLE=""
+  T_FAMILY=""
+  T_EXE=""
+  T_DYNEXT="so"
+  T_CLASS="ELF64"
+  T_ARCH_RE=""
+  T_GNU_MULTIARCH=""
+  T_EXTRA_CFLAGS=""
+  T_DEFAULT_BACKENDS=""
+  case "$T_PLATFORM" in
+    windows-*-msvc|*-windows-msvc|windows-msvc)
+      echo "cross-compile-platform-rc: refusing '$T_PLATFORM' (Windows MSVC config requires native Windows MSVC runner, excluded by cross-compile policy)" >&2
+      return 2
+      ;;
+    darwin-*|macos-*|*-apple-darwin)
+      echo "cross-compile-platform-rc: refusing '$T_PLATFORM' (macOS requires Apple SDK on macOS runner, excluded by cross-compile policy)" >&2
+      return 2
+      ;;
+    linux-x86_64)
+      T_TRIPLE="x86_64-unknown-linux-gnu"
+      T_CLANG_TRIPLE="x86_64-unknown-linux-gnu"
+      T_FAMILY="linux"
+      T_ARCH_RE="x86-64|X86-64|X86_64"
+      T_GNU_MULTIARCH="x86_64-linux-gnu"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl"
+      ;;
+    linux-aarch64)
+      T_TRIPLE="aarch64-unknown-linux-gnu"
+      T_CLANG_TRIPLE="aarch64-unknown-linux-gnu"
+      T_FAMILY="linux"
+      T_ARCH_RE="aarch64|AArch64|AARCH64"
+      T_GNU_MULTIARCH="aarch64-linux-gnu"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl"
+      ;;
+    linux-riscv64)
+      T_TRIPLE="riscv64gc-unknown-linux-gnu"
+      T_CLANG_TRIPLE="riscv64-unknown-linux-gnu"
+      T_FAMILY="linux"
+      T_ARCH_RE="RISC-V|riscv64"
+      T_GNU_MULTIARCH="riscv64-linux-gnu"
+      T_EXTRA_CFLAGS="-march=rv64gc -mabi=lp64d"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl"
+      ;;
+    linux-i686)
+      T_TRIPLE="i686-unknown-linux-gnu"
+      T_CLANG_TRIPLE="i686-unknown-linux-gnu"
+      T_FAMILY="linux"
+      T_CLASS="ELF32"
+      T_ARCH_RE="80386|Intel 80386"
+      T_GNU_MULTIARCH="i686-linux-gnu"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,opencl,lean,lua,vhdl"
+      ;;
+    linux-armv7)
+      T_TRIPLE="armv7-unknown-linux-gnueabihf"
+      T_CLANG_TRIPLE="armv7-unknown-linux-gnueabihf"
+      T_FAMILY="linux"
+      T_CLASS="ELF32"
+      T_ARCH_RE="ARM"
+      T_GNU_MULTIARCH="arm-linux-gnueabihf"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,opencl,lean,lua,vhdl"
+      ;;
+    windows-x86_64)
+      T_TRIPLE="x86_64-pc-windows-gnu"
+      T_CLANG_TRIPLE="x86_64-w64-windows-gnu"
+      T_FAMILY="windows-mingw"
+      T_EXE=".exe"
+      T_DYNEXT="dll"
+      T_CLASS="PE32+"
+      T_ARCH_RE="x86-64|AMD64|X86-64"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl"
+      ;;
+    windows-aarch64)
+      T_TRIPLE="aarch64-pc-windows-gnu"
+      T_CLANG_TRIPLE="aarch64-w64-windows-gnu"
+      T_FAMILY="windows-mingw"
+      T_EXE=".exe"
+      T_DYNEXT="dll"
+      T_CLASS="PE32+"
+      T_ARCH_RE="Aarch64|ARM64|AArch64"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl"
+      ;;
+    freebsd-x86_64)
+      T_TRIPLE="x86_64-unknown-freebsd"
+      T_CLANG_TRIPLE="x86_64-unknown-freebsd14"
+      T_FAMILY="freebsd"
+      T_ARCH_RE="x86-64|X86-64|X86_64"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,opencl,lean,lua,vhdl"
+      ;;
+    freebsd-aarch64)
+      T_TRIPLE="aarch64-unknown-freebsd"
+      T_CLANG_TRIPLE="aarch64-unknown-freebsd14"
+      T_FAMILY="freebsd"
+      T_ARCH_RE="aarch64|AArch64|AARCH64"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,opencl,lean,lua,vhdl"
+      ;;
+    freebsd-riscv64)
+      T_TRIPLE="riscv64gc-unknown-freebsd"
+      T_CLANG_TRIPLE="riscv64-unknown-freebsd14"
+      T_FAMILY="freebsd"
+      T_ARCH_RE="RISC-V|riscv64"
+      T_EXTRA_CFLAGS="-march=rv64gc -mabi=lp64d"
+      T_DEFAULT_BACKENDS="c,wasm,vulkan,opencl,lean,lua,vhdl"
+      ;;
+    *)
+      echo "cross-compile-platform-rc: unsupported platform '$T_PLATFORM'" >&2
+      return 2
+      ;;
+  esac
+  return 0
+}
+
+resolve_backends_csv() {
+  _spec=$1
+  case "$_spec" in
+    none) echo "" ;;
+    auto) echo "$T_DEFAULT_BACKENDS" ;;
+    all) echo "c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl" ;;
+    *) echo "$_spec" ;;
+  esac
+}
+
+discover_llvm_bin() {
+  if [ -n "${LLVM_BIN:-}" ] && [ -x "$LLVM_BIN/clang" ]; then
+    echo "$LLVM_BIN"
+    return 0
+  fi
+  _arch=$(host_arch 2>/dev/null || echo x86_64)
+  case "$_arch" in amd64) _arch=x86_64 ;; arm64) _arch=aarch64 ;; esac
+  for _cand in \
+    "${HOME}/.cache/simple/storage/toolchains/llvm/23.1.1/${_arch}-unknown-linux-gnu/bin" \
+    "${HOME}/.simple/toolchains/llvm/23.1.1/${_arch}-unknown-linux-gnu/bin" \
+    /usr/lib/llvm-23/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin /usr/bin; do
+    if [ -x "$_cand/clang" ] && [ -x "$_cand/ld.lld" ]; then
+      echo "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+discover_llvm_mingw() {
+  if [ -n "${LLVM_MINGW_DIR:-}" ] && [ -x "$LLVM_MINGW_DIR/bin/clang" ]; then
+    echo "$LLVM_MINGW_DIR"
+    return 0
+  fi
+  for _cand in \
+    "${SIMPLE_LLVM_MINGW:-}" \
+    "${SIMPLE_LLVM_MINGW_ROOT:-}" \
+    "${HOME}/.cache/simple/storage/toolchains/cross/llvm-mingw" \
+    "${HOME}/.simple/toolchains/llvm-mingw" \
+    "${HOME}"/.simple/toolchains/llvm-mingw-*-ucrt-* \
+    "${HOME}"/toolchains/llvm-mingw-*-ucrt-*; do
+    if [ -n "$_cand" ] && [ -x "$_cand/bin/clang" ]; then
+      echo "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+discover_linux_sysroot() {
+  if [ -n "${LINUX_SYSROOT:-}" ] && [ -d "$LINUX_SYSROOT/usr/$T_GNU_MULTIARCH" ]; then
+    echo "$LINUX_SYSROOT"
+    return 0
+  fi
+  for _cand in \
+    "${HOME}/.cache/simple/storage/toolchains/cross/linux-sysroots" \
+    "${HOME}/.simple/toolchains/cross/linux-sysroots"; do
+    if [ -d "$_cand/usr/$T_GNU_MULTIARCH/lib" ]; then
+      echo "$_cand"
+      return 0
+    fi
+  done
+  if [ -d "/usr/$T_GNU_MULTIARCH/lib" ]; then
+    echo "/"
+    return 0
+  fi
+  return 1
+}
+
+discover_freebsd_sysroot() {
+  if [ -n "${FREEBSD_SYSROOT:-}" ] && [ -d "$FREEBSD_SYSROOT/usr/lib" ]; then
+    echo "$FREEBSD_SYSROOT"
+    return 0
+  fi
+  for _cand in \
+    "${SIMPLE_FREEBSD_SYSROOT:-}" \
+    "${HOME}/.cache/simple/storage/toolchains/cross/${T_PLATFORM}" \
+    "${HOME}/.simple/toolchains/cross/${T_PLATFORM}" \
+    "/tmp/toolchains/freebsd-${T_PLATFORM}"; do
+    if [ -n "$_cand" ] && [ -d "$_cand/usr/lib" ]; then
+      echo "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_cc_wrapper() {
+  _wrapper=$1
+  _llvm_bin=$2
+  _host_plat=$(host_linux_platform)
+  mkdir -p "$(dirname -- "$_wrapper")"
+  case "$T_FAMILY" in
+    windows-mingw)
+      _mingw=$(discover_llvm_mingw) || {
+        echo "cross-compile-platform-rc: missing llvm-mingw UCRT toolchain for $T_PLATFORM (pass --llvm-mingw or set SIMPLE_LLVM_MINGW)" >&2
+        return 1
+      }
+      cat > "$_wrapper" <<EOF
+#!/bin/sh
+exec "$_mingw/bin/clang" --target=$T_CLANG_TRIPLE -fuse-ld=lld "\$@"
+EOF
+      chmod +x "$_wrapper"
+      CC_PATH_PREFIX="$_mingw/bin:$_llvm_bin"
+      ;;
+    freebsd)
+      _fbsd_sr=$(discover_freebsd_sysroot) || {
+        echo "cross-compile-platform-rc: missing FreeBSD sysroot for $T_PLATFORM (pass --freebsd-sysroot <dir> with extracted base.txz)" >&2
+        return 1
+      }
+      cat > "$_wrapper" <<EOF
+#!/bin/sh
+exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS --sysroot="$_fbsd_sr" -fuse-ld=lld "\$@"
+EOF
+      chmod +x "$_wrapper"
+      CC_PATH_PREFIX="$_llvm_bin"
+      ;;
+    linux)
+      if [ "$_host_plat" = "$T_PLATFORM" ]; then
+        cat > "$_wrapper" <<EOF
+#!/bin/sh
+exec "$_llvm_bin/clang" -fuse-ld=lld "\$@"
+EOF
+        chmod +x "$_wrapper"
+        CC_PATH_PREFIX="$_llvm_bin"
+      else
+        _sr=$(discover_linux_sysroot) || {
+          echo "cross-compile-platform-rc: missing Linux cross sysroot for $T_PLATFORM ($T_GNU_MULTIARCH)" >&2
+          return 1
+        }
+        _sr_prefix="${_sr%/}"
+        _gccdir=""
+        for _g in "$_sr_prefix/usr/lib/gcc-cross/$T_GNU_MULTIARCH"/*; do
+          [ -d "$_g" ] && _gccdir="$_g"
+        done
+        _sr_flag=""
+        if [ "$_sr" != "/" ]; then
+          _sr_flag="--sysroot=$_sr"
+        fi
+        _gcc_flags=""
+        if [ -n "$_gccdir" ]; then
+          _gcc_flags="-B$_gccdir -L$_gccdir"
+        fi
+        cat > "$_wrapper" <<EOF
+#!/bin/sh
+exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag -B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib $_gcc_flags -L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib -isystem $_sr_prefix/usr/$T_GNU_MULTIARCH/include "\$@"
+EOF
+        chmod +x "$_wrapper"
+        CC_PATH_PREFIX="$_llvm_bin"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+verify_binary_artifact() {
+  _art=$1
+  _kind=$2 # bin | dynlib
+  _llvm_bin=$3
+  [ -f "$_art" ] && [ -s "$_art" ] || { echo "verify FAIL: missing or empty $_art" >&2; return 1; }
+  _finfo=$(file -b "$_art" 2>/dev/null || echo "")
+  case "$T_CLASS" in
+    ELF64)
+      printf '%s\n' "$_finfo" | grep -q 'ELF 64-bit' || { echo "verify FAIL: expected ELF 64-bit for $_art, got: $_finfo" >&2; return 1; }
+      ;;
+    ELF32)
+      printf '%s\n' "$_finfo" | grep -q 'ELF 32-bit' || { echo "verify FAIL: expected ELF 32-bit for $_art, got: $_finfo" >&2; return 1; }
+      ;;
+    PE32+)
+      printf '%s\n' "$_finfo" | grep -q 'PE32+' || { echo "verify FAIL: expected PE32+ for $_art, got: $_finfo" >&2; return 1; }
+      ;;
+  esac
+  printf '%s\n' "$_finfo" | grep -E -i -q "$T_ARCH_RE" || {
+    echo "verify FAIL: expected arch /$T_ARCH_RE/ for $_art, got: $_finfo" >&2
+    return 1
+  }
+  if [ "$_kind" = "bin_debug" ]; then
+    case "$T_CLASS" in
+      ELF*)
+        if ! printf '%s\n' "$_finfo" | grep -E -q 'not stripped|with debug_info'; then
+          echo "verify FAIL: expected unstripped debug ELF for $_art, got: $_finfo" >&2
+          return 1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$_kind" = "dynlib" ]; then
+    case "$T_CLASS" in
+      ELF*)
+        printf '%s\n' "$_finfo" | grep -q 'shared object' || { echo "verify FAIL: expected shared object for $_art, got: $_finfo" >&2; return 1; }
+        ;;
+      PE32+)
+        printf '%s\n' "$_finfo" | grep -q 'DLL' || { echo "verify FAIL: expected DLL for $_art, got: $_finfo" >&2; return 1; }
+        ;;
+    esac
+    _sym_ok=0
+    if [ -x "$_llvm_bin/llvm-nm" ]; then
+      if "$_llvm_bin/llvm-nm" -D "$_art" 2>/dev/null | grep -q 'simple_backend_plugin_v1'; then
+        _sym_ok=1
+      elif "$_llvm_bin/llvm-nm" "$_art" 2>/dev/null | grep -q 'simple_backend_plugin_v1'; then
+        _sym_ok=1
+      fi
+    fi
+    if [ "$_sym_ok" -eq 0 ] && [ -x "$_llvm_bin/llvm-readobj" ]; then
+      if "$_llvm_bin/llvm-readobj" --coff-exports "$_art" 2>/dev/null | grep -q 'simple_backend_plugin_v1'; then
+        _sym_ok=1
+      fi
+    fi
+    if [ "$_sym_ok" -eq 0 ]; then
+      echo "verify FAIL: exported symbol simple_backend_plugin_v1 not found in $_art" >&2
+      return 1
+    fi
+  fi
+  echo "verify PASS [$_kind] $(basename -- "$_art"): $_finfo"
+  return 0
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/cross-rc-selftest.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  # 1. Must reject Windows MSVC and macOS platforms
+  for _blocked in windows-x86_64-msvc windows-aarch64-msvc darwin-arm64 darwin-x86_64; do
+    if resolve_platform "$_blocked" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted excluded platform $_blocked" >&2
+      exit 1
+    fi
+  done
+  # 2. Must accept all non-MSVC, non-Mac platforms
+  for _p in $EXTENDED_CROSS_PLATFORMS; do
+    resolve_platform "$_p" || { echo "SELFTEST FAIL: rejected supported platform $_p" >&2; exit 1; }
+    [ -n "$T_TRIPLE" ] && [ -n "$T_CLANG_TRIPLE" ] && [ -n "$T_ARCH_RE" ] || {
+      echo "SELFTEST FAIL: incomplete metadata for $_p" >&2
+      exit 1
+    }
+  done
+  # 3. Verify dry-run output for linux-riscv64 and windows-aarch64
+  _dry_rv=$(sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/rv" --backends c,wasm --dry-run)
+  printf '%s\n' "$_dry_rv" | grep -Fq 'TARGET_TRIPLE=riscv64gc-unknown-linux-gnu' || {
+    echo "SELFTEST FAIL: dry-run missing riscv64 triple" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_rv" | grep -Fq 'DYNLIB_ARTIFACT=libbackend_c-riscv64gc-unknown-linux-gnu-v1.so' || {
+    echo "SELFTEST FAIL: dry-run missing riscv64 backend_c dynlib" >&2
+    exit 1
+  }
+  _dry_win=$(sh "$0" --platform windows-aarch64 --compiler /bin/true --out "$_st_tmp/wa" --backends c --dry-run)
+  printf '%s\n' "$_dry_win" | grep -Fq 'TARGET_TRIPLE=aarch64-pc-windows-gnu' || {
+    echo "SELFTEST FAIL: dry-run missing windows-aarch64 triple" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_win" | grep -Fq 'BIN_ARTIFACT=simple.exe' || {
+    echo "SELFTEST FAIL: dry-run missing simple.exe" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_win" | grep -Fq 'DYNLIB_ARTIFACT=libbackend_c-aarch64-pc-windows-gnu-v1.dll' || {
+    echo "SELFTEST FAIL: dry-run missing windows-aarch64 backend_c dll" >&2
+    exit 1
+  }
+  # 4. Verify debug & both variant dry-runs
+  _dry_dbg=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/dbg" --variant debug --skip-dynlibs --dry-run)
+  printf '%s\n' "$_dry_dbg" | grep -Fq 'VARIANT=debug' || {
+    echo "SELFTEST FAIL: dry-run missing VARIANT=debug" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_dbg" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug' || {
+    echo "SELFTEST FAIL: dry-run missing DEBUG_BIN_ARTIFACT=simple-debug" >&2
+    exit 1
+  }
+  _dry_both=$(sh "$0" --platform windows-x86_64 --compiler /bin/true --out "$_st_tmp/both" --variant both --backends none --dry-run)
+  printf '%s\n' "$_dry_both" | grep -Fq 'BIN_ARTIFACT=simple.exe' || {
+    echo "SELFTEST FAIL: both dry-run missing simple.exe" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_both" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug.exe' || {
+    echo "SELFTEST FAIL: both dry-run missing simple-debug.exe" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run verified)"
+  exit 0
+}
+
+PLATFORM=""
+COMPILER=""
+OUT_DIR=""
+SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+PHASE="4"
+ENTRY="src/app/cli/bootstrap_main.spl"
+COMPOSITION="${SIMPLE_RC_COMPOSITION:-auto}"
+CLOSURE_BUDGET="${SIMPLE_RC_CLOSURE_BUDGET:-0}"
+VARIANT="release"
+BACKENDS="auto"
+BUILD_BIN=1
+REUSE_BIN=""
+REUSE_DEBUG_BIN=""
+BUILD_DYNLIBS=1
+THREADS=$(host_ncpu 2>/dev/null || echo 4)
+FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
+STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
+CACHE_DIR=""
+LLVM_BIN=""
+LLVM_MINGW_DIR=""
+LINUX_SYSROOT=""
+FREEBSD_SYSROOT=""
+VERIFY=0
+DRY_RUN=0
+DO_LIST=0
+DO_SELFTEST=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --platform) PLATFORM=${2:?}; shift 2 ;;
+    --platform=*) PLATFORM=${1#*=}; shift ;;
+    --compiler) COMPILER=${2:?}; shift 2 ;;
+    --compiler=*) COMPILER=${1#*=}; shift ;;
+    --out) OUT_DIR=${2:?}; shift 2 ;;
+    --out=*) OUT_DIR=${1#*=}; shift ;;
+    --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
+    --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --phase) PHASE=${2:?}; shift 2 ;;
+    --phase=*) PHASE=${1#*=}; shift ;;
+    --entry) ENTRY=${2:?}; shift 2 ;;
+    --entry=*) ENTRY=${1#*=}; shift ;;
+    --composition) COMPOSITION=${2:?}; shift 2 ;;
+    --composition=*) COMPOSITION=${1#*=}; shift ;;
+    --closure-budget) CLOSURE_BUDGET=${2:?}; shift 2 ;;
+    --closure-budget=*) CLOSURE_BUDGET=${1#*=}; shift ;;
+    --variant) VARIANT=${2:?}; shift 2 ;;
+    --variant=*) VARIANT=${1#*=}; shift ;;
+    --backends) BACKENDS=${2:?}; shift 2 ;;
+    --backends=*) BACKENDS=${1#*=}; shift ;;
+    --skip-bin) BUILD_BIN=0; shift ;;
+    --reuse-bin) REUSE_BIN=${2:?}; shift 2 ;;
+    --reuse-bin=*) REUSE_BIN=${1#*=}; shift ;;
+    --reuse-debug-bin) REUSE_DEBUG_BIN=${2:?}; shift 2 ;;
+    --reuse-debug-bin=*) REUSE_DEBUG_BIN=${1#*=}; shift ;;
+    --skip-dynlibs) BUILD_DYNLIBS=0; shift ;;
+    --threads) THREADS=${2:?}; shift 2 ;;
+    --threads=*) THREADS=${1#*=}; shift ;;
+    --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
+    --file-workers=*) FILE_WORKERS=${1#*=}; shift ;;
+    --stream-log) STREAM_LOG=1; shift ;;
+    --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
+    --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
+    --llvm-bin) LLVM_BIN=${2:?}; shift 2 ;;
+    --llvm-bin=*) LLVM_BIN=${1#*=}; shift ;;
+    --llvm-mingw) LLVM_MINGW_DIR=${2:?}; shift 2 ;;
+    --llvm-mingw=*) LLVM_MINGW_DIR=${1#*=}; shift ;;
+    --linux-sysroot) LINUX_SYSROOT=${2:?}; shift 2 ;;
+    --linux-sysroot=*) LINUX_SYSROOT=${1#*=}; shift ;;
+    --freebsd-sysroot) FREEBSD_SYSROOT=${2:?}; shift 2 ;;
+    --freebsd-sysroot=*) FREEBSD_SYSROOT=${1#*=}; shift ;;
+    --verify) VERIFY=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --list) DO_LIST=1; shift ;;
+    --selftest) DO_SELFTEST=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "cross-compile-platform-rc: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$DO_SELFTEST" -eq 1 ]; then
+  run_selftest
+fi
+
+if [ "$DO_LIST" -eq 1 ]; then
+  for _p in $EXTENDED_CROSS_PLATFORMS; do
+    resolve_platform "$_p"
+    printf '%s\t%s\t%s\t%s\n' "$_p" "$T_TRIPLE" "$T_CLASS" "$T_DYNEXT"
+  done
+  exit 0
+fi
+
+[ -n "$PLATFORM" ] || { echo "cross-compile-platform-rc: --platform is required" >&2; exit 2; }
+[ -n "$OUT_DIR" ] || { echo "cross-compile-platform-rc: --out is required" >&2; exit 2; }
+case "$VARIANT" in
+  release|debug|both) ;;
+  *) echo "cross-compile-platform-rc: unsupported --variant '$VARIANT' (expected release|debug|both)" >&2; exit 2 ;;
+esac
+WANT_RELEASE=0
+WANT_DEBUG=0
+case "$VARIANT" in
+  release) WANT_RELEASE=1 ;;
+  debug) WANT_DEBUG=1 ;;
+  both) WANT_RELEASE=1; WANT_DEBUG=1 ;;
+esac
+resolve_platform "$PLATFORM" || exit $?
+
+case "$COMPOSITION" in
+  auto|core-host-slim|default) ;;
+  *) echo "cross-compile-platform-rc: unsupported --composition '$COMPOSITION' (expected auto|core-host-slim|default)" >&2; exit 2 ;;
+esac
+if [ "$COMPOSITION" = "auto" ]; then
+  if [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    COMPOSITION="core-host-slim"
+  else
+    COMPOSITION="default"
+  fi
+fi
+case "$CLOSURE_BUDGET" in
+  ""|*[!0-9]*) echo "cross-compile-platform-rc: invalid --closure-budget '$CLOSURE_BUDGET'" >&2; exit 2 ;;
+esac
+rc_one_binary_sources() {
+  _obs="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled"
+  if [ "$COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    _obs="$_obs --source src/compositions/core_host_slim"
+  fi
+  _obs="$_obs --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib"
+  case "$COMPOSITION:$ENTRY" in
+    core-host-slim:*bootstrap_main.spl) _obs="$_obs --source src/os" ;;
+    core-host-slim:*) ;;
+    *) _obs="$_obs --source src/os" ;;
+  esac
+  printf '%s\n' "$_obs"
+}
+measure_rc_closure_files() {
+  _mcf_log=$1
+  _mcf_val=$(sed -n 's/.*phase=source_closure.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*selected_source[=:] *\([0-9][0-9]*\).*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*phase=load_sources.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*closure progress.*queued=\([0-9][0-9]*\).*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  printf '%s\n' "${_mcf_val:-unknown}"
+}
+check_rc_closure_budget() {
+  _ccb_label=$1
+  _ccb_measured=$2
+  _ccb_status="REPORT"
+  if [ "$CLOSURE_BUDGET" -gt 0 ]; then
+    case "$_ccb_measured" in
+      ""|*[!0-9]*) _ccb_status="FAIL" ;;
+      *) if [ "$_ccb_measured" -gt "$CLOSURE_BUDGET" ]; then _ccb_status="FAIL"; else _ccb_status="PASS"; fi ;;
+    esac
+  fi
+  echo "=== [rc-closure:$_ccb_label] composition=$COMPOSITION closure=$_ccb_measured budget=$CLOSURE_BUDGET status=$_ccb_status ==="
+  [ "$_ccb_status" != "FAIL" ]
+}
+ONE_BINARY_SOURCES=$(rc_one_binary_sources)
+BACKENDS_CSV=$(resolve_backends_csv "$BACKENDS")
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "PLATFORM=$T_PLATFORM"
+  echo "TARGET_TRIPLE=$T_TRIPLE"
+  echo "CLANG_TRIPLE=$T_CLANG_TRIPLE"
+  echo "FAMILY=$T_FAMILY"
+  echo "VARIANT=$VARIANT"
+  echo "COMPOSITION=$COMPOSITION"
+  echo "CLOSURE_BUDGET=$CLOSURE_BUDGET"
+  echo "ONE_BINARY_SOURCES=$ONE_BINARY_SOURCES"
+  if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
+    echo "BIN_ARTIFACT=simple$T_EXE"
+  fi
+  if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_DEBUG" -eq 1 ]; then
+    echo "DEBUG_BIN_ARTIFACT=simple-debug$T_EXE"
+  fi
+  echo "BACKENDS=$BACKENDS_CSV"
+  if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
+    for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
+      _b=${_b#backend_}
+      echo "DYNLIB_ARTIFACT=libbackend_${_b}-${T_TRIPLE}-v1.${T_DYNEXT}"
+    done
+  fi
+  exit 0
+fi
+
+[ -n "$COMPILER" ] && [ -x "$COMPILER" ] || {
+  echo "cross-compile-platform-rc: --compiler must point to an executable Simple binary: ${COMPILER:-<unset>}" >&2
+  exit 2
+}
+COMPILER=$(CDPATH= cd -- "$(dirname -- "$COMPILER")" && printf '%s/%s' "$(pwd -P)" "$(basename -- "$COMPILER")")
+SOURCE_ROOT=$(CDPATH= cd -- "$SOURCE_ROOT" && pwd -P)
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd -P)
+[ -n "$CACHE_DIR" ] || CACHE_DIR="$OUT_DIR/cache"
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib" "$OUT_DIR/logs" "$OUT_DIR/tmp" "$OUT_DIR/toolchain" "$CACHE_DIR"
+CACHE_DIR=$(CDPATH= cd -- "$CACHE_DIR" && pwd -P)
+
+RESOLVED_LLVM_BIN=$(discover_llvm_bin) || {
+  echo "cross-compile-platform-rc: clang + ld.lld not found (pass --llvm-bin)" >&2
+  exit 1
+}
+
+CC_WRAPPER="$OUT_DIR/toolchain/cc-clang"
+CC_PATH_PREFIX="$RESOLVED_LLVM_BIN"
+write_cc_wrapper "$CC_WRAPPER" "$RESOLVED_LLVM_BIN"
+
+SOURCE_REV=$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+COMPILER_SHA=$(sha256_of "$COMPILER")
+BIN_STATUS="skipped"
+BIN_SHA="none"
+BIN_CLOSURE_FILES="unknown"
+BIN_PATH="$OUT_DIR/bin/simple$T_EXE"
+DEBUG_BIN_STATUS="skipped"
+DEBUG_BIN_SHA="none"
+DEBUG_BIN_CLOSURE_FILES="unknown"
+DEBUG_BIN_PATH="$OUT_DIR/bin/simple-debug$T_EXE"
+DYNLIB_OK=0
+DYNLIB_FAIL=0
+DYNLIB_TOTAL=0
+
+run_clean_native_build() {
+  _label=$1
+  _log=$2
+  _scope=$3
+  _cdir=$4
+  shift 4
+  mkdir -p "$_cdir/frontend" "$_cdir/hir" "$OUT_DIR/tmp/$_label"
+  _win_env=""
+  if [ "$T_FAMILY" = "windows-mingw" ]; then
+    _win_env="SIMPLE_WINDOWS_ABI=gnu"
+  fi
+  _single_low_mem=""
+  if [ "$THREADS" -le 1 ]; then
+    _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
+  fi
+  _stage_env=""
+  if [ "$_label" = "bin" ] || [ "$_label" = "bin-debug" ]; then
+    case "$ENTRY" in
+      *cli/main.spl|*os/main.spl)
+        _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE4=1"
+        ;;
+      *)
+        _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE3=1"
+        ;;
+    esac
+  fi
+  _rc_file="$OUT_DIR/tmp/$_label.rc"
+  rm -f "$_rc_file"
+  if [ "$STREAM_LOG" -eq 1 ]; then
+    (
+      cd "$SOURCE_ROOT"
+      set +e
+      env -i \
+        HOME="$HOME" \
+        USER="${USER:-builder}" \
+        PATH="$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" \
+        LANG="C.UTF-8" \
+        TMPDIR="$OUT_DIR/tmp/$_label" \
+        CC="$CC_WRAPPER" \
+        SIMPLE_CC="$CC_WRAPPER" \
+        SIMPLE_LIB="$SOURCE_ROOT/src" \
+        SIMPLE_CACHE_SCOPE="$_scope" \
+        SIMPLE_FRONTEND_CACHE="1" \
+        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_HIR_CACHE="1" \
+        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_SHARD_CLAIM_LIMIT="256" \
+        SIMPLE_NATIVE_ARENA_DECLS="1" \
+        SIMPLE_NO_STUB_FALLBACK="1" \
+        SIMPLE_NO_DEPRECATED_WARNINGS="1" \
+        SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
+        SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
+        SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
+        SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
+        SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
+        SIMPLE_MIR_SHARDING="1" \
+        SIMPLE_MIR_SHARD_COUNT="64" \
+        SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+        SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+        SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
+        SIMPLE_SHARD_MEM_CLAMP="1" \
+        SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        $_stage_env $_win_env $_single_low_mem \
+        "$COMPILER" native-build "$@" 2>&1
+      printf '%s\n' "$?" > "$_rc_file"
+    ) | tee "$_log"
+    _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
+    rm -f "$_rc_file"
+    return "$_nb_rc"
+  else
+    (
+      cd "$SOURCE_ROOT"
+      # Clean env avoids HIR worker profile rejection of ambient shell/agent keys
+      # while keeping TMPDIR isolated per target so runtime object caches never collide.
+      env -i \
+        HOME="$HOME" \
+        USER="${USER:-builder}" \
+        PATH="$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" \
+        LANG="C.UTF-8" \
+        TMPDIR="$OUT_DIR/tmp/$_label" \
+        CC="$CC_WRAPPER" \
+        SIMPLE_CC="$CC_WRAPPER" \
+        SIMPLE_LIB="$SOURCE_ROOT/src" \
+        SIMPLE_CACHE_SCOPE="$_scope" \
+        SIMPLE_FRONTEND_CACHE="1" \
+        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_HIR_CACHE="1" \
+        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_SHARD_CLAIM_LIMIT="256" \
+        SIMPLE_NATIVE_ARENA_DECLS="1" \
+        SIMPLE_NO_STUB_FALLBACK="1" \
+        SIMPLE_NO_DEPRECATED_WARNINGS="1" \
+        SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
+        SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
+        SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
+        SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
+        SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
+        SIMPLE_MIR_SHARDING="1" \
+        SIMPLE_MIR_SHARD_COUNT="64" \
+        SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+        SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+        SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
+        SIMPLE_SHARD_MEM_CLAMP="1" \
+        SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        $_stage_env $_win_env $_single_low_mem \
+        "$COMPILER" native-build "$@"
+    ) > "$_log" 2>&1
+  fi
+}
+
+if [ "$WANT_RELEASE" -eq 1 ]; then
+  if [ -n "$REUSE_BIN" ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple release binary ($REUSE_BIN) ==="
+    if [ -f "$REUSE_BIN" ] && [ -s "$REUSE_BIN" ]; then
+      cp "$REUSE_BIN" "$BIN_PATH"
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
+    else
+      BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] --reuse-bin missing or empty: $REUSE_BIN" >&2
+    fi
+  elif [ "$BUILD_BIN" -eq 1 ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Building simple release binary ($T_TRIPLE) ==="
+    _bin_rc=0
+    # shellcheck disable=SC2086
+    run_clean_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "cross-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
+      --target "$T_TRIPLE" \
+      --backend llvm \
+      --runtime-bundle core-c-bootstrap \
+      $ONE_BINARY_SOURCES \
+      --entry-closure \
+      --mode one-binary \
+      --profile=prod --release --strip \
+      --threads "$THREADS" \
+      --cache-dir "$CACHE_DIR/bin" \
+      --entry "$ENTRY" \
+      -o "$BIN_PATH" || _bin_rc=$?
+    BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-bin.log")
+    if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if ! check_rc_closure_budget "$T_PLATFORM-release" "$BIN_CLOSURE_FILES"; then
+        BIN_STATUS="failed_closure_budget"
+      elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
+    else
+      BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] simple release binary build failed (rc=$_bin_rc); tail:" >&2
+      tail -n 30 "$OUT_DIR/logs/simple-bin.log" >&2 || true
+    fi
+  fi
+fi
+
+if [ "$WANT_DEBUG" -eq 1 ]; then
+  if [ -n "$REUSE_DEBUG_BIN" ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple debug binary ($REUSE_DEBUG_BIN) ==="
+    if [ -f "$REUSE_DEBUG_BIN" ] && [ -s "$REUSE_DEBUG_BIN" ]; then
+      cp "$REUSE_DEBUG_BIN" "$DEBUG_BIN_PATH"
+      chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
+        DEBUG_BIN_STATUS="failed_verify"
+      else
+        DEBUG_BIN_STATUS="ok"
+        DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$DEBUG_BIN_PATH"
+      fi
+    else
+      DEBUG_BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] --reuse-debug-bin missing or empty: $REUSE_DEBUG_BIN" >&2
+    fi
+  elif [ "$BUILD_BIN" -eq 1 ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Building simple debug binary ($T_TRIPLE) ==="
+    _dbin_rc=0
+    _dbg_mode="one-binary"
+    case "$ENTRY" in
+      *bootstrap_main.spl) _dbg_mode="dynload" ;;
+    esac
+    if [ "$_dbg_mode" = "dynload" ]; then
+      run_clean_native_build "bin-debug" "$OUT_DIR/logs/simple-debug-bin.log" "cross-rc-debug-bin-$T_PLATFORM" "$CACHE_DIR/bin-debug" \
+        --target "$T_TRIPLE" \
+        --backend llvm \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compositions/kernel_llvm_cranelift \
+        --source src/compositions/cuda_disabled \
+        --source src/compiler \
+        --source src/app \
+        --source src/lib \
+        --source src/os \
+        --entry-closure \
+        --mode dynload \
+        --profile=dev \
+        --threads "$THREADS" \
+        --cache-dir "$CACHE_DIR/bin-debug" \
+        --entry "$ENTRY" \
+        -o "$DEBUG_BIN_PATH" || _dbin_rc=$?
+    else
+      # shellcheck disable=SC2086
+      run_clean_native_build "bin-debug" "$OUT_DIR/logs/simple-debug-bin.log" "cross-rc-debug-bin-$T_PLATFORM" "$CACHE_DIR/bin-debug" \
+        --target "$T_TRIPLE" \
+        --backend llvm \
+        --runtime-bundle core-c-bootstrap \
+        $ONE_BINARY_SOURCES \
+        --entry-closure \
+        --mode one-binary \
+        --profile=dev \
+        --threads "$THREADS" \
+        --cache-dir "$CACHE_DIR/bin-debug" \
+        --entry "$ENTRY" \
+        -o "$DEBUG_BIN_PATH" || _dbin_rc=$?
+    fi
+    DEBUG_BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-debug-bin.log")
+    if [ "$_dbin_rc" -eq 0 ] && [ -s "$DEBUG_BIN_PATH" ]; then
+      chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
+      if ! check_rc_closure_budget "$T_PLATFORM-debug" "$DEBUG_BIN_CLOSURE_FILES"; then
+        DEBUG_BIN_STATUS="failed_closure_budget"
+      elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
+        DEBUG_BIN_STATUS="failed_verify"
+      else
+        DEBUG_BIN_STATUS="ok"
+        DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$DEBUG_BIN_PATH"
+      fi
+    else
+      DEBUG_BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] simple debug binary build failed (rc=$_dbin_rc); tail:" >&2
+      tail -n 30 "$OUT_DIR/logs/simple-debug-bin.log" >&2 || true
+    fi
+  fi
+fi
+
+DYNLIB_ROWS="$OUT_DIR/tmp/dynlib-rows.sdn"
+: > "$DYNLIB_ROWS"
+: > "$OUT_DIR/lib/STATUS"
+
+if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
+  for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
+    _b=${_b#backend_}
+    _entry="src/plugins/backend_${_b}/provider_entry.spl"
+    if [ ! -f "$SOURCE_ROOT/$_entry" ]; then
+      echo "backend_${_b}=not-built: missing $_entry" >> "$OUT_DIR/lib/STATUS"
+      continue
+    fi
+    DYNLIB_TOTAL=$((DYNLIB_TOTAL + 1))
+    _art_name="libbackend_${_b}-${T_TRIPLE}-v1.${T_DYNEXT}"
+    _art_path="$OUT_DIR/lib/$_art_name"
+    _dlog="$OUT_DIR/logs/dynlib-backend_${_b}.log"
+    echo "=== [cross-rc:$T_PLATFORM] Building backend dynlib $_art_name ==="
+    _drc=0
+    run_clean_native_build "dynlib-$_b" "$_dlog" "cross-rc-dynlib-$T_PLATFORM-$_b" "$CACHE_DIR/dynlib-$_b" \
+      --target "$T_TRIPLE" \
+      --backend llvm \
+      --runtime-bundle core-c-bootstrap \
+      --source src/compositions/kernel_llvm_cranelift \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib \
+      --source src/plugins \
+      --entry-closure \
+      --emit-shared \
+      --profile=prod --release \
+      --threads "$THREADS" \
+      --cache-dir "$CACHE_DIR/dynlib-$_b" \
+      --entry "$_entry" \
+      -o "$_art_path" || _drc=$?
+    _dstatus="failed"
+    _dsha="none"
+    if [ "$_drc" -eq 0 ] && [ -s "$_art_path" ]; then
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$_art_path" dynlib "$RESOLVED_LLVM_BIN"; then
+        _dstatus="failed_verify"
+        rm -f "$_art_path"
+      else
+        _dstatus="ok"
+        _dsha=$(sha256_of "$_art_path")
+        write_sha256_file "$_art_path"
+      fi
+    else
+      echo "ERROR: [cross-rc:$T_PLATFORM] dynlib $_art_name failed (rc=$_drc); tail:" >&2
+      tail -n 25 "$_dlog" >&2 || true
+    fi
+    if [ "$_dstatus" = "ok" ]; then
+      DYNLIB_OK=$((DYNLIB_OK + 1))
+    else
+      DYNLIB_FAIL=$((DYNLIB_FAIL + 1))
+    fi
+    echo "backend_${_b}=${_dstatus}" >> "$OUT_DIR/lib/STATUS"
+    {
+      echo "  - backend: $_b"
+      echo "    artifact: $_art_name"
+      echo "    status: $_dstatus"
+      echo "    sha256: $_dsha"
+    } >> "$DYNLIB_ROWS"
+  done
+fi
+
+OVERALL_STATUS="ok"
+if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ] && [ "$BIN_STATUS" != "ok" ]; then
+  OVERALL_STATUS="failed"
+fi
+if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_DEBUG" -eq 1 ] && [ "$DEBUG_BIN_STATUS" != "ok" ]; then
+  OVERALL_STATUS="failed"
+fi
+if [ "$BUILD_DYNLIBS" -eq 1 ] && [ "$DYNLIB_TOTAL" -gt 0 ] && [ "$DYNLIB_OK" -eq 0 ]; then
+  OVERALL_STATUS="failed"
+fi
+if [ "$DYNLIB_FAIL" -gt 0 ] && [ "$OVERALL_STATUS" = "ok" ]; then
+  OVERALL_STATUS="partial"
+fi
+
+{
+  echo "schema: simple-cross-platform-rc-receipt-v1"
+  echo "source_revision: $SOURCE_REV"
+  echo "platform: $T_PLATFORM"
+  echo "target_triple: $T_TRIPLE"
+  echo "phase: $PHASE"
+  echo "variant: $VARIANT"
+  echo "composition: $COMPOSITION"
+  echo "closure_budget: $CLOSURE_BUDGET"
+  echo "host_platform: $(host_linux_platform)"
+  echo "compiler_sha256: $COMPILER_SHA"
+  echo "overall_status: $OVERALL_STATUS"
+  echo "bin_status: $BIN_STATUS"
+  echo "bin_artifact: simple$T_EXE"
+  echo "bin_sha256: $BIN_SHA"
+  echo "bin_closure_files: $BIN_CLOSURE_FILES"
+  echo "debug_bin_status: $DEBUG_BIN_STATUS"
+  echo "debug_bin_artifact: simple-debug$T_EXE"
+  echo "debug_bin_sha256: $DEBUG_BIN_SHA"
+  echo "debug_bin_closure_files: $DEBUG_BIN_CLOSURE_FILES"
+  echo "dynlib_ok_count: $DYNLIB_OK"
+  echo "dynlib_fail_count: $DYNLIB_FAIL"
+  echo "dynlib_total_count: $DYNLIB_TOTAL"
+  echo "dynlibs:"
+  cat "$DYNLIB_ROWS"
+} > "$OUT_DIR/receipt.sdn"
+
+cat "$OUT_DIR/receipt.sdn"
+if [ "$OVERALL_STATUS" = "failed" ]; then
+  exit 1
+fi
+exit 0

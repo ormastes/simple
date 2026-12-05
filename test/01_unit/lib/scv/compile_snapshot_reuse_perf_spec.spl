@@ -1,0 +1,149 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+fn tail_after_first(s: text, marker: text) -> text:
+    val parts = s.split(marker)
+    if parts.len() < 2:
+        return ""
+    var rest = parts[1]
+    var i = 2
+    while i < parts.len():
+        rest = rest + marker + parts[i]
+        i = i + 1
+    rest
+
+fn section_between(s: text, start_marker: text, end_marker: text) -> text:
+    val after = tail_after_first(s, start_marker)
+    if after == "":
+        return ""
+    val end_parts = after.split(end_marker)
+    if end_parts.len() < 2:
+        return ""
+    end_parts[0]
+
+fn ref_reuse_marks(planned: [text], published: [text]) -> [bool]:
+    var marks: [bool] = []
+    var cursor = 0
+    for row in planned:
+        val id = row.split("|")[0]
+        while cursor < published.len():
+            if not (published[cursor].split("|")[0] < id):
+                break
+            cursor = cursor + 1
+        val hit = if cursor < published.len(): published[cursor] == row else: false
+        marks.push(hit)
+    marks
+
+struct ReuseSelectRes:
+    marks: [bool]
+    hits: i64
+
+fn fast_reuse_one(planned: [text], planned_ids: [text], count: i64, best_hits: i64, published: [text]) -> ReuseSelectRes:
+    if count <= best_hits:
+        return ReuseSelectRes(marks: [], hits: 0)
+    var marks: [bool] = []
+    var cursor = 0
+    var hits = 0
+    var pi = 0
+    while pi < planned.len():
+        val id = planned_ids[pi]
+        while cursor < published.len():
+            if not (published[cursor].split("|")[0] < id):
+                break
+            cursor = cursor + 1
+        val hit = if cursor < published.len(): published[cursor] == planned[pi] else: false
+        if hit:
+            hits = hits + 1
+        marks.push(hit)
+        pi = pi + 1
+    ReuseSelectRes(marks: marks, hits: hits)
+
+fn fast_reuse_select3(
+    planned: [text],
+    cnt0: i64, cand0: [text],
+    cnt1: i64, cand1: [text],
+    cnt2: i64, cand2: [text]
+) -> ReuseSelectRes:
+    var planned_ids: [text] = []
+    for row in planned:
+        planned_ids.push(row.split("|")[0])
+    var best = ReuseSelectRes(marks: [], hits: 0)
+    val r0 = fast_reuse_one(planned, planned_ids, cnt0, best.hits, cand0)
+    if r0.hits > best.hits:
+        best = r0
+    if best.hits < planned.len():
+        val r1 = fast_reuse_one(planned, planned_ids, cnt1, best.hits, cand1)
+        if r1.hits > best.hits:
+            best = r1
+    if best.hits < planned.len():
+        val r2 = fast_reuse_one(planned, planned_ids, cnt2, best.hits, cand2)
+        if r2.hits > best.hits:
+            best = r2
+    best
+
+fn marks_tag(marks: [bool]) -> text:
+    var out = ""
+    for m in marks:
+        if m:
+            out = out + "1"
+        else:
+            out = out + "0"
+    out
+
+describe "SCV compile_snapshot reuse selection latency and authority safeguards":
+    it "validates SCV_COMPILE_INVENTORY once via shared open helper and retains all integrity checks":
+        val src = file_read("src/lib/scv/compile_snapshot.spl")
+        val open_body = section_between(
+            src,
+            "fn scv_compile_snapshot_open_unscoped_with_rows_v1(",
+            "fn scv_compile_snapshot_manifest_error_v1(")
+        expect(open_body.contains("sha256_text(inventory) != inventory_digest")).to_equal(true)
+        expect(open_body.contains("rows.len() != inventory_count")).to_equal(true)
+        expect(open_body.contains("scv_compile_snapshot_inventory_rows_error_v1(rows)")).to_equal(true)
+        expect(open_body.contains("receipt_matches")).to_equal(true)
+        expect(open_body.contains("ScvCompileSnapshotOpenedRowsV1(snapshot, if collect_rows: rows else: [])")).to_equal(true)
+
+    it "prunes inferior snapshot candidates by count before reading SCV_COMPILE_INVENTORY and scopes candidate buffers":
+        val src = file_read("src/lib/scv/compile_snapshot.spl")
+        val cand_unscoped = section_between(
+            src,
+            "fn scv_compile_snapshot_reuse_candidate_unscoped_v1(",
+            "fn scv_compile_snapshot_reuse_candidate_v1(")
+        expect(cand_unscoped.contains("val candidate_count = lines[5].substring(6).to_i64() ?? -1")).to_equal(true)
+        expect(cand_unscoped.contains("if candidate_count <= best_hits:")).to_equal(true)
+        expect(cand_unscoped.contains("scv_compile_snapshot_open_unscoped_with_rows_v1(")).to_equal(true)
+        expect(cand_unscoped.contains("scv_compile_snapshot_open_v1(")).to_equal(false)
+
+        val cand_scoped = section_between(
+            src,
+            "fn scv_compile_snapshot_reuse_candidate_v1(",
+            "fn scv_compile_snapshot_reuse_select_v1(")
+        expect(cand_scoped.contains("transient_scope_begin()")).to_equal(true)
+        expect(cand_scoped.contains("transient_promote(candidate)")).to_equal(true)
+        expect(cand_scoped.contains("transient_scope_end()")).to_equal(true)
+
+        val select_body = section_between(
+            src,
+            "fn scv_compile_snapshot_reuse_select_v1(",
+            "fn scv_compile_snapshot_reuse_source_unscoped_v1(")
+        expect(select_body.contains("val planned_identities = scv_compile_snapshot_reuse_identities_v1(planned_rows)")).to_equal(true)
+        expect(select_body.contains("if best.hits >= planned_rows.len():\n                break")).to_equal(true)
+
+    it "matches exhaustive baseline across pruned counts, ties, and exact full hits":
+        val planned = [
+            "src/a.spl|sha256_a|10",
+            "src/b.spl|sha256_b|20",
+            "src/c.spl|sha256_c|30"
+        ]
+        val c0 = ["src/a.spl|sha256_a|10", "src/x.spl|sha256_x|5"]
+        val c1 = ["src/a.spl|sha256_a|10", "src/b.spl|sha256_b|20"]
+        val c2 = ["src/a.spl|sha256_a|10"]
+        val c3 = ["src/a.spl|sha256_a|10", "src/b.spl|sha256_b|20", "src/c.spl|sha256_c|30"]
+        val res1 = fast_reuse_select3(planned, 2, c0, 2, c1, 1, c2)
+        expect(res1.hits).to_equal(2)
+        expect(marks_tag(res1.marks)).to_equal(marks_tag(ref_reuse_marks(planned, c1)))
+        expect(marks_tag(res1.marks)).to_equal("110")
+
+        val res2 = fast_reuse_select3(planned, 2, c0, 3, c3, 2, c1)
+        expect(res2.hits).to_equal(3)
+        expect(marks_tag(res2.marks)).to_equal("111")

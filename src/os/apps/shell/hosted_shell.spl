@@ -1,0 +1,862 @@
+# Slim Hosted Simple Shell (shs) — POSIX/host-parity shell engine.
+#
+# Runs `src/app/shs/main.spl` on a host (Linux/macOS/Windows/BSD) with minimal
+# closure: only std host FS/env/process + pure shell parsing/expansion/scripting.
+# SimpleOS kernel, GUI, compositor, WindowClient, VFS, launcher, and QEMU
+# adapters stay isolated in SimpleOS-specific shell modules.
+#
+# MDSOC: feature dimension, shell layer
+
+use std.common.path_pure.{path_normalize}
+use os.apps.shell.host_runtime.{
+    shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_run,
+    host_fs_is_dir, host_fs_exists, host_fs_read_text, host_fs_write_text,
+    host_fs_mkdir, host_fs_list_names, host_fs_remove, host_fs_copy, host_fs_rename
+}
+use os.apps.shell.shell_parse.{
+    shell_parse_command, shell_find_chain_op, shell_has_host_unsupported_op,
+    shell_parent_path, shell_basename_of, shell_unquote_simple, shell_expr_eval
+}
+use os.apps.shell.shell_expand.{shell_expand, shell_apply_alias}
+use os.apps.shell.shell_script.{ScriptEngine, Stmt, StmtKind}
+
+fn _host_join_lines(lines: [text]) -> text:
+    var result = ""
+    for line in lines:
+        result = "{result}{line}\n"
+    result
+
+fn _host_find_char(s: text, target: text) -> i64:
+    s.find_str(target)
+
+fn _host_utf8_floor_cut(s: text, max_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if max_bytes <= 0:
+        return 0
+    if max_bytes >= n:
+        return n
+    var cut = max_bytes
+    while cut > 0 and ((bs[cut] as i64) & 0xC0) == 0x80:
+        cut = cut - 1
+    cut
+
+fn _host_utf8_ceil_start(s: text, start_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if start_bytes <= 0:
+        return 0
+    if start_bytes >= n:
+        return n
+    var start = start_bytes
+    while start < n and ((bs[start] as i64) & 0xC0) == 0x80:
+        start = start + 1
+    start
+
+fn _host_printf_format(args: [text]) -> text:
+    if args.len() == 0:
+        return ""
+    val fmt = args[0]
+    var arg_idx: i32 = 1
+    var output = ""
+    var escaped = false
+    var percent = false
+    for ch in fmt:
+        if escaped:
+            if ch == "n":
+                output = "{output}\n"
+            elif ch == "t":
+                output = "{output}\t"
+            elif ch == "\\":
+                output = "{output}\\"
+            else:
+                output = "{output}\\{ch}"
+            escaped = false
+        elif percent:
+            if ch == "s":
+                val sval = if arg_idx < args.len() as i32: args[arg_idx] else: ""
+                output = "{output}{sval}"
+                arg_idx = arg_idx + 1
+            elif ch == "d":
+                val dval = if arg_idx < args.len() as i32: args[arg_idx] else: "0"
+                output = "{output}{dval}"
+                arg_idx = arg_idx + 1
+            elif ch == "%":
+                output = "{output}%"
+            else:
+                output = "{output}%{ch}"
+            percent = false
+        elif ch == "\\":
+            escaped = true
+        elif ch == "%":
+            percent = true
+        else:
+            output = "{output}{ch}"
+    output
+
+@allow(primitive_api)
+pub class HostedShell:
+    """Minimal-closure hosted Simple shell preserving ShellApp host PTY parity."""
+    cwd: text
+    history: [text]
+    env: [(text, text)]
+    prompt: text
+    running: bool
+    last_exit_code: i32
+    output_lines: [text]
+    variables: [(text, text)]
+    aliases: [(text, text)]
+    shell_functions: [(text, text)]
+    capture_mode: bool
+    capture_lines: [text]
+    exit_on_error: bool
+    hosted: bool
+    input_buffer: text
+    output_buffer: text
+
+@allow(primitive_api)
+impl HostedShell:
+    static fn new() -> HostedShell:
+        """Create a hosted shell buffer initialized with the standard banner."""
+        HostedShell(
+            cwd: "/",
+            history: [],
+            env: [("HOME", "/"), ("PATH", "/bin:/usr/bin"), ("SHELL", "/bin/sosh")],
+            prompt: "$ ",
+            running: true,
+            last_exit_code: 0,
+            output_lines: [],
+            variables: [],
+            aliases: [
+                ("rg", "grep"),
+                ("fd", "find"),
+                ("fdfind", "find"),
+                ("bat", "cat"),
+                ("batcat", "cat"),
+                ("eza", "ls"),
+                ("ag", "grep"),
+            ],
+            shell_functions: [],
+            capture_mode: false,
+            capture_lines: [],
+            exit_on_error: false,
+            hosted: true,
+            input_buffer: "",
+            output_buffer: "SimpleOS Shell v0.2\nType 'help' for available commands.\n\n",
+        )
+
+    static fn hosted_on_host() -> HostedShell:
+        """Create a host-parity shell seeded from host cwd and environment."""
+        var shell = HostedShell.new()
+        shell.hosted = true
+        shell.cwd = shell_host_cwd()
+        val host_env = shell_host_env()
+        if host_env.len() > 0:
+            shell.env = host_env
+        shell
+
+    me show_prompt():
+        """Append prompt string to the transport output buffer."""
+        var user = "user"
+        var host = "host"
+        for pair in self.env:
+            if pair.0 == "USER" or pair.0 == "LOGNAME":
+                user = pair.1
+            elif pair.0 == "HOSTNAME" or pair.0 == "HOST":
+                host = pair.1
+        self._write_inline("{user}@{host}:{self.cwd}$ ")
+
+    me feed_remote_input(input: text) -> bool:
+        """Feed transport text into the hosted shell and execute complete lines."""
+        val max_in: i64 = 65536
+        if input != "" and self.input_buffer.byte_len() < max_in:
+            val remain = max_in - self.input_buffer.byte_len()
+            val piece = if input.byte_len() > remain:
+                val cut = _host_utf8_floor_cut(input, remain)
+                input.slice(0, cut)
+            else:
+                input
+            self.input_buffer = "{self.input_buffer}{piece}"
+        while self.check_input():
+            if not self.process_pending():
+                return false
+        self.running
+
+    me take_remote_output() -> text:
+        """Drain transport output written since the last call."""
+        val out = self.output_buffer
+        self.output_buffer = ""
+        out
+
+    fn check_input() -> bool:
+        self.input_buffer.contains("\n")
+
+    me process_pending() -> bool:
+        val nl = self.input_buffer.find_str("\n")
+        if nl >= 0:
+            val line = self.input_buffer.slice(0, nl + 1)
+            self.input_buffer = self.input_buffer.slice(nl + 1, self.input_buffer.byte_len())
+            val cmd_line = line.trim()
+            if cmd_line != "":
+                val max_hist: i64 = 1000
+                if self.history.len() >= max_hist:
+                    self.history = self.history.slice(max_hist / 2, self.history.len())
+                self.history.push(cmd_line)
+                self._write_inline("\n")
+                self.execute(cmd_line)
+            else:
+                self._write_inline("\n")
+            self.show_prompt()
+        self.running
+
+    fn parse_command(input: text) -> [text]:
+        shell_parse_command(input)
+
+    me _append_output_bounded(s: text):
+        val max_out: i64 = 262144
+        val cur_b = self.output_buffer.byte_len()
+        val add_b = s.byte_len()
+        if cur_b + add_b <= max_out:
+            self.output_buffer = "{self.output_buffer}{s}"
+        else:
+            val combined = "{self.output_buffer}{s}"
+            val c_len = combined.byte_len()
+            val raw_start = if c_len > max_out: c_len - max_out else: 0
+            val keep_start = _host_utf8_ceil_start(combined, raw_start)
+            self.output_buffer = combined.slice(keep_start, c_len)
+
+    me _write_inline(s: text):
+        if self.capture_mode:
+            self.capture_lines.push(s)
+        else:
+            self._append_output_bounded(s)
+
+    me _write_line(line: text):
+        if self.capture_mode:
+            self.capture_lines.push(line)
+        else:
+            self._append_output_bounded("{line}\n")
+        val max_lines: i64 = 4096
+        if self.output_lines.len() >= max_lines:
+            self.output_lines = self.output_lines.slice(max_lines / 2, self.output_lines.len())
+        self.output_lines.push(line)
+
+    me _write_error(msg: text):
+        val esc = "\u{001b}"
+        if self.capture_mode:
+            self.capture_lines.push(msg)
+        else:
+            self._append_output_bounded("{esc}[31m{msg}{esc}[0m\n")
+
+    fn _get_env(key: text) -> text:
+        for pair in self.env:
+            if pair.0 == key:
+                return pair.1
+        ""
+
+    me _set_env(key: text, value: text):
+        var i: i64 = 0
+        val n = self.env.len()
+        while i < n:
+            if self.env[i].0 == key:
+                self.env[i] = (key, value)
+                shell_host_export(key, value)
+                return
+            i = i + 1
+        self.env.push((key, value))
+        shell_host_export(key, value)
+
+    fn _resolve_path(path: text) -> text:
+        if path.starts_with("/"):
+            return path_normalize(path)
+        if path == "~":
+            return self._get_env("HOME")
+        if path.starts_with("~/"):
+            return "{self._get_env("HOME")}{path.slice(1, path.byte_len())}"
+        if path == "..":
+            return shell_parent_path(self.cwd)
+        if path == ".":
+            return self.cwd
+        val full = if self.cwd == "/": "/{path}" else: "{self.cwd}/{path}"
+        path_normalize(full)
+
+    me _expand_cmd_substitution(s: text) -> text:
+        val bs = s.bytes()
+        val slen = bs.len()
+        var parts: [text] = []
+        var plain_start: i64 = 0
+        var i: i64 = 0
+        while i < slen:
+            val b = bs[i] as i64
+            if b == 36 and i + 1 < slen and (bs[i + 1] as i64) == 40:
+                if i > plain_start:
+                    parts.push(s.slice(plain_start, i))
+                var depth = 1
+                var j = i + 2
+                while j < slen and depth > 0:
+                    val jb = bs[j] as i64
+                    if jb == 40:
+                        depth = depth + 1
+                    elif jb == 41:
+                        depth = depth - 1
+                    j = j + 1
+                if depth != 0:
+                    parts.push(s.slice(i, slen))
+                    plain_start = slen
+                    break
+                val inner = s.slice(i + 2, j - 1)
+                val output = self.execute_capture(inner)
+                parts.push(output)
+                i = j
+                plain_start = j
+            elif b == 96:
+                if i > plain_start:
+                    parts.push(s.slice(plain_start, i))
+                var j = i + 1
+                while j < slen and (bs[j] as i64) != 96:
+                    j = j + 1
+                if j >= slen:
+                    parts.push(s.slice(i, slen))
+                    plain_start = slen
+                    break
+                val inner = s.slice(i + 1, j)
+                val output = self.execute_capture(inner)
+                parts.push(output)
+                i = j + 1
+                plain_start = j + 1
+            else:
+                i = i + 1
+        if plain_start == 0:
+            return s
+        if plain_start < slen:
+            parts.push(s.slice(plain_start, slen))
+        parts.join("")
+
+    me execute_capture(cmd: text) -> text:
+        val trimmed = cmd.trim()
+        if trimmed == "pwd":
+            return self.cwd
+        if trimmed.starts_with("echo "):
+            return trimmed.slice(5, trimmed.byte_len()).trim()
+        if trimmed.starts_with("dirname "):
+            return shell_parent_path(shell_unquote_simple(trimmed.slice(8, trimmed.byte_len()).trim()))
+        if trimmed.starts_with("basename "):
+            return shell_basename_of(shell_unquote_simple(trimmed.slice(9, trimmed.byte_len()).trim()))
+        val old_lines = self.capture_lines
+        self.capture_lines = []
+        self.capture_mode = true
+        self.execute(trimmed)
+        self.capture_mode = false
+        var buf = ""
+        for line in self.capture_lines:
+            val clean = line.trim_end()
+            if buf == "":
+                buf = clean
+            else:
+                buf = "{buf}\n{clean}"
+        self.capture_lines = old_lines
+        buf
+
+    me _expand_vars(s: text) -> text:
+        val pre = self._expand_cmd_substitution(s)
+        shell_expand(pre, self.variables, self.env, self.last_exit_code, [])
+
+    me _execute_chain(cmd: text):
+        var remaining = cmd
+        var last_op = "&&"
+        var first = true
+        while remaining.len() > 0:
+            var segment = remaining
+            var next_op = ""
+            var next_remaining = ""
+            val and_pos = shell_find_chain_op(remaining, " && ")
+            val or_pos = shell_find_chain_op(remaining, " || ")
+            if and_pos >= 0 and (or_pos < 0 or and_pos < or_pos):
+                segment = remaining.slice(0, and_pos)
+                next_op = "&&"
+                next_remaining = remaining.slice(and_pos + 4, remaining.len())
+            elif or_pos >= 0:
+                segment = remaining.slice(0, or_pos)
+                next_op = "||"
+                next_remaining = remaining.slice(or_pos + 4, remaining.len())
+
+            val run = if first: true
+                      elif last_op == "&&": self.last_exit_code == 0
+                      else: self.last_exit_code != 0
+            if run:
+                self.execute(segment.trim())
+            first = false
+            last_op = next_op
+            remaining = next_remaining
+
+    me execute(cmd: text):
+        """Parse and execute a command line with host PTY parity."""
+        if cmd.contains(" && ") or cmd.contains(" || "):
+            self._execute_chain(cmd)
+            return
+
+        val plain = self.parse_command(cmd)
+        if plain.len() == 0:
+            return
+
+        if shell_has_host_unsupported_op(cmd, plain):
+            self._write_error("shs: pipelines, redirections and & are not supported in hosted shs yet (SIMPLE_PTY_SHELL=native)")
+            self.last_exit_code = 2
+            return
+
+        val command = plain[0]
+        var args: [text] = []
+        var idx = 1
+        while idx < plain.len():
+            val raw_arg = plain[idx]
+            if raw_arg.contains("$"):
+                args = args.push(self._expand_vars(raw_arg))
+            else:
+                args = args.push(raw_arg)
+            idx = idx + 1
+
+        val host_owned = command == "uname" or command == "hostname" or command == "uptime" or
+            command == "dmesg" or command == "mem" or command == "ps" or command == "kill" or
+            command == "mount" or command == "umount" or command == "date"
+        if host_owned:
+            self._try_external(command, args)
+        elif self._is_builtin(command):
+            self._dispatch_builtin(command, args)
+        else:
+            self._try_external(command, args)
+
+        if self.exit_on_error and self.last_exit_code != 0:
+            self.running = false
+
+    me _try_external(command: text, args: [text]):
+        val (out, err, code) = shell_host_run(command, args)
+        if out != "":
+            self._write_inline(out)
+        if err != "":
+            self._write_inline(err)
+        if (code == 127 or code < 0) and out == "" and err == "":
+            self._write_error("shs: command not found: {command}")
+            self.last_exit_code = 127
+            return
+        self.last_exit_code = code as i32
+
+    fn _is_builtin(command: text) -> bool:
+        match command:
+            "cd": true
+            "pwd": true
+            "echo": true
+            "ls": true
+            "list": true
+            "cat": true
+            "mkdir": true
+            "rm": true
+            "cp": true
+            "mv": true
+            "expr": true
+            "env": true
+            "export": true
+            "printenv": true
+            "true": true
+            "false": true
+            "clear": true
+            "help": true
+            "history": true
+            "exit": true
+            "reboot": true
+            "set": true
+            "printf": true
+            "alias": true
+            "unalias": true
+            "source": true
+            ".": true
+            "which": true
+            _: false
+
+    me _dispatch_builtin(command: text, args: [text]):
+        match command:
+            "cd": self._cmd_cd(args)
+            "pwd":
+                self._write_line(self.cwd)
+                self.last_exit_code = 0
+            "echo": self._cmd_echo(args)
+            "ls": self._cmd_ls(args)
+            "list": self._cmd_ls(args)
+            "cat": self._cmd_cat(args)
+            "mkdir": self._cmd_mkdir(args)
+            "rm": self._cmd_rm(args)
+            "cp": self._cmd_cp(args)
+            "mv": self._cmd_mv(args)
+            "expr":
+                val (out, err, code) = shell_expr_eval(args)
+                if out != "":
+                    self._write_line(out)
+                if err != "":
+                    self._write_error(err)
+                self.last_exit_code = code
+            "env":
+                for pair in self.env:
+                    self._write_line("{pair.0}={pair.1}")
+                self.last_exit_code = 0
+            "export": self._cmd_export(args)
+            "printenv": self._cmd_printenv(args)
+            "true": self.last_exit_code = 0
+            "false": self.last_exit_code = 1
+            "clear":
+                self._write_inline("\u{001b}[2J\u{001b}[H")
+                self.last_exit_code = 0
+            "help": self._cmd_help()
+            "history":
+                var i = 0
+                for h in self.history:
+                    self._write_line("  {i + 1}  {h}")
+                    i = i + 1
+                self.last_exit_code = 0
+            "exit":
+                self.running = false
+                self._write_line("logout")
+            "reboot":
+                self._write_error("reboot: not available in hosted shs")
+                self.last_exit_code = 1
+            "set":
+                for arg in args:
+                    if arg == "-e" or arg == "-o" or arg == "errexit":
+                        self.exit_on_error = true
+                    elif arg == "+e":
+                        self.exit_on_error = false
+                self.last_exit_code = 0
+            "printf":
+                self._write_inline(_host_printf_format(args))
+                self.last_exit_code = 0
+            "alias": self._cmd_alias(args)
+            "unalias": self._cmd_unalias(args)
+            "source": self._cmd_source(args)
+            ".": self._cmd_source(args)
+            "which": self._cmd_which(args)
+            _:
+                self.last_exit_code = 127
+
+    me _cmd_cd(args: [text]):
+        val target = if args.len() > 0: args[0] else: self._get_env("HOME")
+        val resolved = self._resolve_path(target)
+        if not host_fs_exists(resolved):
+            self._write_error("cd: no such directory: {resolved}")
+            self.last_exit_code = 1
+            return
+        if not host_fs_is_dir(resolved):
+            self._write_error("cd: not a directory: {resolved}")
+            self.last_exit_code = 1
+            return
+        shell_host_chdir(resolved)
+        self.cwd = resolved
+        self.last_exit_code = 0
+
+    me _cmd_echo(args: [text]):
+        var out = ""
+        var i = 0
+        for arg in args:
+            if i > 0:
+                out = "{out} "
+            out = "{out}{self._expand_vars(arg)}"
+            i = i + 1
+        self._write_line(out)
+        self.last_exit_code = 0
+
+    me _cmd_ls(args: [text]):
+        var target = self.cwd
+        var show_all = false
+        for arg in args:
+            if arg == "-a" or arg == "-la" or arg == "-al":
+                show_all = true
+            elif not arg.starts_with("-"):
+                target = self._resolve_path(arg)
+        val res = host_fs_list_names(target)
+        if res.is_err():
+            self._write_error("ls: {res.unwrap_err()}")
+            self.last_exit_code = 1
+            return
+        for name in res.unwrap():
+            if not show_all and name.starts_with("."):
+                continue
+            self._write_line(name)
+        self.last_exit_code = 0
+
+    me _cmd_cat(args: [text]):
+        if args.len() == 0:
+            self._write_error("cat: missing file operand")
+            self.last_exit_code = 1
+            return
+        self.last_exit_code = 0
+        for filename in args:
+            val path = self._resolve_path(filename)
+            val res = host_fs_read_text(path)
+            if res.is_err():
+                self._write_error("cat: {path}: {res.unwrap_err()}")
+                self.last_exit_code = 1
+            else:
+                self._write_line(res.unwrap())
+
+    me _cmd_mkdir(args: [text]):
+        var recursive = false
+        var paths: [text] = []
+        for arg in args:
+            if arg == "-p":
+                recursive = true
+            else:
+                paths = paths.push(arg)
+        if paths.len() == 0:
+            self._write_error("mkdir: missing operand")
+            self.last_exit_code = 1
+            return
+        self.last_exit_code = 0
+        for p in paths:
+            val res = host_fs_mkdir(self._resolve_path(p), recursive)
+            if res.is_err():
+                self._write_error("mkdir: {res.unwrap_err()}")
+                self.last_exit_code = 1
+
+    me _cmd_rm(args: [text]):
+        var recursive = false
+        var force = false
+        var paths: [text] = []
+        for arg in args:
+            if arg == "-r" or arg == "-R":
+                recursive = true
+            elif arg == "-f":
+                force = true
+            elif arg == "-rf" or arg == "-fr":
+                recursive = true
+                force = true
+            else:
+                paths = paths.push(arg)
+        if paths.len() == 0:
+            self._write_error("rm: missing operand")
+            self.last_exit_code = 1
+            return
+        self.last_exit_code = 0
+        for p in paths:
+            val res = host_fs_remove(self._resolve_path(p), recursive, force)
+            if res.is_err():
+                self._write_error("rm: {res.unwrap_err()}")
+                self.last_exit_code = 1
+
+    me _cmd_cp(args: [text]):
+        var recursive = false
+        var ops: [text] = []
+        for arg in args:
+            if arg == "-r" or arg == "-R":
+                recursive = true
+            else:
+                ops = ops.push(arg)
+        if ops.len() < 2:
+            self._write_error("cp: missing operand")
+            self.last_exit_code = 1
+            return
+        val res = host_fs_copy(self._resolve_path(ops[0]), self._resolve_path(ops[1]), recursive)
+        if res.is_err():
+            self._write_error("cp: {res.unwrap_err()}")
+            self.last_exit_code = 1
+        else:
+            self.last_exit_code = 0
+
+    me _cmd_mv(args: [text]):
+        if args.len() < 2:
+            self._write_error("mv: missing operand")
+            self.last_exit_code = 1
+            return
+        val res = host_fs_rename(self._resolve_path(args[0]), self._resolve_path(args[1]))
+        if res.is_err():
+            self._write_error("mv: {res.unwrap_err()}")
+            self.last_exit_code = 1
+        else:
+            self.last_exit_code = 0
+
+    me _cmd_export(args: [text]):
+        self.last_exit_code = 0
+        for arg in args:
+            val eq_pos = _host_find_char(arg, "=")
+            if eq_pos >= 0:
+                val key = arg.slice(0, eq_pos)
+                val value = arg.slice(eq_pos + 1, arg.byte_len())
+                self._set_env(key, value)
+            else:
+                self._write_error("export: invalid format, use KEY=VALUE")
+                self.last_exit_code = 1
+
+    me _cmd_printenv(args: [text]):
+        if args.len() == 0:
+            for pair in self.env:
+                self._write_line("{pair.0}={pair.1}")
+            self.last_exit_code = 0
+            return
+        var all_found = true
+        for name in args:
+            var found = false
+            for pair in self.env:
+                if pair.0 == name:
+                    self._write_line(pair.1)
+                    found = true
+            if not found:
+                all_found = false
+        self.last_exit_code = if all_found: 0 else: 1
+
+    me _cmd_alias(args: [text]):
+        if args.len() == 0:
+            for pair in self.aliases:
+                self._write_line("alias {pair.0}='{pair.1}'")
+            self.last_exit_code = 0
+            return
+        for arg in args:
+            val eq_pos = _host_find_char(arg, "=")
+            if eq_pos >= 0:
+                val name = arg.slice(0, eq_pos)
+                val value = shell_unquote_simple(arg.slice(eq_pos + 1, arg.byte_len()))
+                var new_aliases: [(text, text)] = []
+                var found = false
+                for pair in self.aliases:
+                    if pair.0 == name:
+                        new_aliases = new_aliases.push((name, value))
+                        found = true
+                    else:
+                        new_aliases = new_aliases.push(pair)
+                if not found:
+                    new_aliases = new_aliases.push((name, value))
+                self.aliases = new_aliases
+        self.last_exit_code = 0
+
+    me _cmd_unalias(args: [text]):
+        for arg in args:
+            var new_aliases: [(text, text)] = []
+            for pair in self.aliases:
+                if pair.0 != arg:
+                    new_aliases = new_aliases.push(pair)
+            self.aliases = new_aliases
+        self.last_exit_code = 0
+
+    me _cmd_source(args: [text]):
+        if args.len() == 0:
+            self._write_error("source: usage: source <file> [args...]")
+            self.last_exit_code = 1
+            return
+        val path = self._resolve_path(args[0])
+        var script_args: [text] = [args[0]]
+        var i = 1
+        while i < args.len():
+            script_args = script_args.push(args[i])
+            i = i + 1
+        val res = host_fs_read_text(path)
+        if res.is_err():
+            self._write_error("source: {path}: not found")
+            self.last_exit_code = 1
+            return
+        self.execute_script_text(res.unwrap(), script_args)
+
+    me execute_script_text(source: text, script_args: [text]):
+        val engine = ScriptEngine.new()
+        val stmts = engine.parse(source)
+        var i = 0
+        while i < stmts.len():
+            self._execute_stmt(stmts[i], script_args)
+            i = i + 1
+
+    me _execute_stmt(stmt: Stmt, script_args: [text]):
+        match stmt.kind:
+            case StmtKind.Command:
+                if stmt.args.len() > 0:
+                    val aliased = shell_apply_alias(stmt.args[0], self.aliases)
+                    var expanded = shell_expand(aliased, self.variables, self.env, self.last_exit_code, script_args)
+                    var i = 1
+                    while i < stmt.args.len():
+                        expanded = "{expanded} {shell_expand(stmt.args[i], self.variables, self.env, self.last_exit_code, script_args)}"
+                        i = i + 1
+                    self.execute(expanded)
+            case StmtKind.Assign:
+                val key = stmt.var_name
+                val value = shell_expand(stmt.args[0], self.variables, self.env, self.last_exit_code, script_args)
+                var new_vars: [(text, text)] = []
+                var found = false
+                for pair in self.variables:
+                    if pair.0 == key:
+                        new_vars = new_vars.push((key, value))
+                        found = true
+                    else:
+                        new_vars = new_vars.push(pair)
+                if not found:
+                    new_vars = new_vars.push((key, value))
+                self.variables = new_vars
+            case StmtKind.If:
+                var executed = false
+                for branch in stmt.branches:
+                    val cond_expanded = shell_expand(branch.condition, self.variables, self.env, self.last_exit_code, script_args)
+                    if cond_expanded != "" and cond_expanded != "0" and cond_expanded != "false":
+                        self.execute_script_text(_host_join_lines(branch.body), script_args)
+                        executed = true
+                        break
+                if not executed:
+                    self.execute_script_text(_host_join_lines(stmt.else_body), script_args)
+            case StmtKind.While:
+                var keep_going = true
+                while keep_going:
+                    val cond = shell_expand(stmt.condition, self.variables, self.env, self.last_exit_code, script_args)
+                    if cond == "" or cond == "0" or cond == "false":
+                        keep_going = false
+                    else:
+                        self.execute_script_text(_host_join_lines(stmt.body), script_args)
+                        if self.last_exit_code == -1:
+                            self.last_exit_code = 0
+                            keep_going = false
+            case StmtKind.For:
+                for item in stmt.items:
+                    var new_vars2: [(text, text)] = []
+                    var found2 = false
+                    for pair in self.variables:
+                        if pair.0 == stmt.var_name:
+                            new_vars2 = new_vars2.push((stmt.var_name, item))
+                            found2 = true
+                        else:
+                            new_vars2 = new_vars2.push(pair)
+                    if not found2:
+                        new_vars2 = new_vars2.push((stmt.var_name, item))
+                    self.variables = new_vars2
+                    self.execute_script_text(_host_join_lines(stmt.body), script_args)
+                    if self.last_exit_code == -1:
+                        self.last_exit_code = 0
+                        break
+            case StmtKind.Source:
+                self._cmd_source(stmt.args)
+            case StmtKind.BreakStmt:
+                self.last_exit_code = -1
+            case StmtKind.ContinueStmt:
+                self.last_exit_code = -2
+            case StmtKind.ReturnStmt:
+                if stmt.args.len() > 0:
+                    self.last_exit_code = stmt.args[0].to_i32()
+                else:
+                    self.last_exit_code = 0
+            case _:
+                pass
+
+    me _cmd_which(args: [text]):
+        if args.len() == 0:
+            self._write_error("which: missing command name")
+            self.last_exit_code = 1
+            return
+        self.last_exit_code = 0
+        for cmd in args:
+            if self._is_builtin(cmd):
+                self._write_line("{cmd}: shell built-in command")
+            else:
+                val (out, _err, code) = shell_host_run("which", [cmd])
+                if code == 0 and out != "":
+                    self._write_inline(out)
+                else:
+                    self._write_error("{cmd} not found")
+                    self.last_exit_code = 1
+
+    me _cmd_help():
+        self._write_line("SimpleOS Hosted Shell (shs) Built-in Commands:")
+        self._write_line("  cd, pwd, echo, ls, cat, mkdir, rm, cp, mv, expr")
+        self._write_line("  env, export, printenv, true, false, clear, history, exit")
+        self._write_line("  alias, unalias, source, printf, set, which, help")
+        self.last_exit_code = 0
+
+export HostedShell

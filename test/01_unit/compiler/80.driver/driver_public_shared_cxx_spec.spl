@@ -1,0 +1,105 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Windows GNU C++ driver selection for wrapped shared libraries
+
+`_build_wrapped_shared_library` on Windows `.dll` outputs must select an
+llvm-mingw `clang++` whose `-dumpmachine` is not `-msvc`, never Program Files
+MSVC LLVM.
+"""
+# @tag: unit, compiler, driver
+
+use std.spec.{describe, it, expect}
+use compiler.driver.driver_public_shared.{
+    _parse_exports,
+    _emit_wrapper_cpp,
+    native_shared_library_compile_args,
+    windows_gnu_cxx_normalize_path,
+    windows_gnu_cxx_triple_is_msvc,
+    windows_gnu_cxx_is_usable_triple,
+    windows_gnu_cxx_env_dirs,
+    windows_gnu_cxx_home_bin_dirs,
+    windows_gnu_cxx_path_candidates,
+    windows_gnu_cxx_where_lines,
+    windows_gnu_cxx_not_found_diagnostic
+}
+
+describe "Windows GNU C++ driver selection":
+    it "normalizes Windows backslashes, MSYS drive prefixes, and trailing slashes":
+        expect(windows_gnu_cxx_normalize_path("C:\\llvm-mingw\\bin\\")).to_equal("C:/llvm-mingw/bin")
+        expect(windows_gnu_cxx_normalize_path("/c/Users/user/.simple/toolchains/")).to_equal("c:/Users/user/.simple/toolchains")
+        expect(windows_gnu_cxx_normalize_path("C:\\")).to_equal("C:/")
+
+    it "rejects -msvc triples and admits GNU triples":
+        expect(windows_gnu_cxx_triple_is_msvc("x86_64-pc-windows-msvc\r\n")).to_equal(true)
+        expect(windows_gnu_cxx_triple_is_msvc("x86_64-w64-windows-gnu\n")).to_equal(false)
+        expect(windows_gnu_cxx_is_usable_triple(0, "x86_64-w64-windows-gnu\r\n")).to_equal(true)
+        expect(windows_gnu_cxx_is_usable_triple(0, "x86_64-pc-windows-msvc\n")).to_equal(false)
+        expect(windows_gnu_cxx_is_usable_triple(1, "x86_64-w64-windows-gnu")).to_equal(false)
+        expect(windows_gnu_cxx_is_usable_triple(0, "   ")).to_equal(false)
+
+    it "builds deduplicated env bin dirs in priority order":
+        val dirs = windows_gnu_cxx_env_dirs(
+            "/d/tools/llvm-mingw/bin/",
+            "d:\\tools\\llvm-mingw",
+            "C:\\mingw",
+            "/e/llvm-mingw"
+        )
+        expect(dirs.len()).to_equal(3)
+        expect(dirs[0]).to_equal("d:/tools/llvm-mingw/bin")
+        expect(dirs[1]).to_equal("C:/mingw/bin")
+        expect(dirs[2]).to_equal("e:/llvm-mingw/bin")
+
+    it "orders user toolchains newest descending and filters non-ucrt entries":
+        val dirs = windows_gnu_cxx_home_bin_dirs(
+            "C:\\Users\\user\\",
+            [
+                "llvm-msvc-23.1.1",
+                "llvm-mingw-20250101-ucrt-x86_64",
+                "llvm-mingw-20260922-ucrt-x86_64\r",
+                "sysroot"
+            ]
+        )
+        expect(dirs.len()).to_equal(2)
+        expect(dirs[0]).to_equal("C:/Users/user/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin")
+        expect(dirs[1]).to_equal("C:/Users/user/.simple/toolchains/llvm-mingw-20250101-ucrt-x86_64/bin")
+
+    it "lists mingw-prefixed clang++ before bare clang++":
+        val cands = windows_gnu_cxx_path_candidates()
+        expect(cands.len()).to_equal(2)
+        expect(cands[0]).to_equal("x86_64-w64-mingw32-clang++")
+        expect(cands[1]).to_equal("clang++")
+
+    it "parses and deduplicates where output lines":
+        val hits = windows_gnu_cxx_where_lines("C:\\Program Files\\LLVM\\bin\\clang++.exe\r\nC:\\llvm-mingw\\bin\\clang++.exe\r\nC:/llvm-mingw/bin/clang++.exe\n")
+        expect(hits.len()).to_equal(2)
+        expect(hits[0]).to_equal("C:/Program Files/LLVM/bin/clang++.exe")
+        expect(hits[1]).to_equal("C:/llvm-mingw/bin/clang++.exe")
+
+    it "reports checked paths and MSVC-only LLVM clearly on failure":
+        val diag_msvc = windows_gnu_cxx_not_found_diagnostic(
+            ["C:/Program Files/LLVM/bin/clang++.exe", "clang++"],
+            ["C:/Program Files/LLVM/bin/clang++.exe"]
+        )
+        expect(diag_msvc).to_contain("only MSVC-targeted LLVM found")
+        expect(diag_msvc).to_contain("C:/Program Files/LLVM/bin/clang++.exe")
+        expect(diag_msvc).to_contain("checked:")
+
+        val diag_none = windows_gnu_cxx_not_found_diagnostic(["x86_64-w64-mingw32-clang++", "clang++"], [])
+        expect(diag_none).to_contain("Windows GNU C++ driver not found")
+        expect(diag_none).to_contain("x86_64-w64-mingw32-clang++")
+
+    it "pins GNU-PE target for native .dll builds unless MSVC is requested":
+        val gnu_dll = native_shared_library_compile_args("a.spl", "out/liba_core.dll", "", "")
+        expect(gnu_dll.contains("--target=x86_64-pc-windows-gnu")).to_equal(true)
+        val msvc_dll = native_shared_library_compile_args("a.spl", "out/liba_core.dll", "msvc", "")
+        expect(msvc_dll.contains("--target=x86_64-pc-windows-gnu")).to_equal(false)
+        val posix_so = native_shared_library_compile_args("a.spl", "out/liba_core.so", "", "")
+        expect(posix_so.contains("--target=x86_64-pc-windows-gnu")).to_equal(false)
+
+    it "marks emitted wrapper exports with SPL_EXPORT for Windows DLLs":
+        val src = "@export(\"C\")\nclass Box:\n    v: i64\n    static fn create() -> Box:\n        Box(v: 0)\n\n@export(\"C\")\nfn box_id(x: i64) -> i64:\n    x\n"
+        val parsed = _parse_exports(src)
+        val cpp = _emit_wrapper_cpp(parsed)
+        expect(cpp).to_contain("#define SPL_EXPORT __declspec(dllexport)")
+        expect(cpp).to_contain("SPL_EXPORT int64_t box_id(int64_t x)")
+        expect(cpp).to_contain("SPL_EXPORT spl_Box* spl_Box_create(void)")

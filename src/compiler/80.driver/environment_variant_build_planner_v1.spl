@@ -15,6 +15,7 @@ use std.nogc_sync_mut.composition.environment_variants.target_codegen_profile_v1
 
 pub const ENV_VARIANT_BUILD_PLAN_SCHEMA_V1: u16 = 1u16
 pub const ENV_VARIANT_SCOPE_PARSER_V1: u16 = 1u16
+pub const ENV_VARIANT_SCOPE_TILE_PRODUCER_V1: u16 = 2u16
 
 pub enum EnvironmentVariantBuildPlanErrorV1:
     InvalidIdentity
@@ -196,3 +197,168 @@ pub fn environment_variant_build_plan_v1(
     Ok(EnvironmentVariantBuildPlanV1(schema_version: ENV_VARIANT_BUILD_PLAN_SCHEMA_V1,
         baseline_core_identity: baseline_core_identity, baseline_core_profile: baseline_core_profile,
         artifacts: artifacts, plan_identity: _hash(plan_material)))
+
+# Tile producer build planning (TL2-D).
+# Explicit output targets and producer toolchains are admitted strictly from
+# caller-supplied target profiles, toolchain locks, and producer capabilities,
+# with zero dependence on the build host's hardware or installed runtime.
+pub enum TileBuildProducerKindV1:
+    Native
+    CutlassAot
+    TileLang
+
+pub enum TileArtifactPlacementV1:
+    Static
+    NativeDynlib
+    Smf
+    Jit
+
+pub enum TileProducerBuildPlanErrorV1:
+    InvalidIdentity
+    InvalidTargetProfile
+    MissingToolchainLock
+    MissingProducerToolchain
+    UnsupportedBackendFeatures
+    DuplicateVariant
+    EmptyVariantSet
+    CapacityExceeded
+    NonCanonicalRequestOrder
+
+pub struct TileProducerBuildRequestV1:
+    variant_identity: EnvironmentDigest256V1
+    producer: TileBuildProducerKindV1
+    placement: TileArtifactPlacementV1
+    target_profile: TargetCodegenProfileV1
+    source_or_ir_digest: EnvironmentDigest256V1
+    compiler_digest: EnvironmentDigest256V1
+    toolchain_lock_digest: EnvironmentDigest256V1
+    producer_toolchain_digest: EnvironmentDigest256V1
+    optimization_policy_digest: EnvironmentDigest256V1
+    artifact_format_digest: EnvironmentDigest256V1
+
+pub struct TileProducerArtifactPlanV1:
+    variant_identity: EnvironmentDigest256V1
+    producer: TileBuildProducerKindV1
+    placement: TileArtifactPlacementV1
+    target_profile: TargetCodegenProfileV1
+    toolchain_lock_digest: EnvironmentDigest256V1
+    producer_toolchain_digest: EnvironmentDigest256V1
+    artifact_identity: EnvironmentDigest256V1
+    cache_key: EnvironmentDigest256V1
+
+pub struct TileProducerBuildPlanV1:
+    baseline_core_identity: EnvironmentDigest256V1
+    baseline_core_profile: TargetCodegenProfileV1
+    artifacts: [TileProducerArtifactPlanV1]
+    plan_identity: EnvironmentDigest256V1
+
+fn _tile_producer_tag(producer: TileBuildProducerKindV1) -> u64:
+    match producer:
+        case TileBuildProducerKindV1.Native: 1u64
+        case TileBuildProducerKindV1.CutlassAot: 2u64
+        case TileBuildProducerKindV1.TileLang: 3u64
+
+fn _tile_placement_code(placement: TileArtifactPlacementV1) -> u64:
+    match placement:
+        case TileArtifactPlacementV1.Static: ENV_PLACEMENT_NATIVE_DYNLIB_V1 as u64 - 1u64
+        case TileArtifactPlacementV1.NativeDynlib: ENV_PLACEMENT_NATIVE_DYNLIB_V1 as u64
+        case TileArtifactPlacementV1.Smf: ENV_PLACEMENT_SMF_V1 as u64
+        case TileArtifactPlacementV1.Jit: ENV_PLACEMENT_JIT_V1 as u64
+
+pub fn environment_variant_tile_producer_plan_v1(
+    baseline_core_identity: EnvironmentDigest256V1,
+    baseline_core_profile: TargetCodegenProfileV1,
+    baseline_feature_words: [u64],
+    requests: [TileProducerBuildRequestV1],
+    request_feature_words: [[u64]],
+    producer_supported_features: [EnvironmentFeatureSetV1],
+    producer_feature_words: [[u64]]
+) -> Result<TileProducerBuildPlanV1, TileProducerBuildPlanErrorV1>:
+    if requests.len() > 256 or baseline_feature_words.len() > 64:
+        return Err(TileProducerBuildPlanErrorV1.CapacityExceeded)
+    if requests.len() != request_feature_words.len() or
+       requests.len() != producer_supported_features.len() or
+       requests.len() != producer_feature_words.len():
+        return Err(TileProducerBuildPlanErrorV1.InvalidTargetProfile)
+    if requests.len() == 0:
+        return Err(TileProducerBuildPlanErrorV1.EmptyVariantSet)
+    var preflight = 0
+    while preflight < requests.len():
+        if request_feature_words[preflight].len() > 64 or producer_feature_words[preflight].len() > 64:
+            return Err(TileProducerBuildPlanErrorV1.CapacityExceeded)
+        val prod_range = producer_supported_features[preflight].words
+        if prod_range.offset > producer_feature_words[preflight].len() as u32 or
+           prod_range.count > producer_feature_words[preflight].len() as u32 - prod_range.offset:
+            return Err(TileProducerBuildPlanErrorV1.InvalidTargetProfile)
+        if preflight > 0:
+            val order = _digest_order(requests[preflight - 1].variant_identity,
+                requests[preflight].variant_identity)
+            if order == 0: return Err(TileProducerBuildPlanErrorV1.DuplicateVariant)
+            if order > 0: return Err(TileProducerBuildPlanErrorV1.NonCanonicalRequestOrder)
+        preflight = preflight + 1
+    if not _declared(baseline_core_identity):
+        return Err(TileProducerBuildPlanErrorV1.InvalidIdentity)
+    if target_codegen_profile_validate_v1(baseline_core_profile, baseline_feature_words) != Ok(()):
+        return Err(TileProducerBuildPlanErrorV1.InvalidTargetProfile)
+    var artifacts: [TileProducerArtifactPlanV1] = []
+    var plan_material: [u8] = []
+    _push_u64(plan_material, ENV_VARIANT_SCOPE_TILE_PRODUCER_V1 as u64)
+    _push_digest(plan_material, baseline_core_identity)
+    _profile_material(plan_material, baseline_core_profile, baseline_feature_words)
+    for index in 0..requests.len():
+        val request = requests[index]
+        val words = request_feature_words[index]
+        if target_codegen_profile_validate_v1(request.target_profile, words) != Ok(()):
+            return Err(TileProducerBuildPlanErrorV1.InvalidTargetProfile)
+        if not _declared(request.toolchain_lock_digest):
+            return Err(TileProducerBuildPlanErrorV1.MissingToolchainLock)
+        if request.producer != TileBuildProducerKindV1.Native and
+           not _declared(request.producer_toolchain_digest):
+            return Err(TileProducerBuildPlanErrorV1.MissingProducerToolchain)
+        var comparison_words = words
+        for word in producer_feature_words[index]: comparison_words.append(word)
+        val producer_features = EnvironmentFeatureSetV1(
+            architecture: producer_supported_features[index].architecture,
+            words: EnvironmentArenaRangeV1(
+                offset: words.len() as u32 + producer_supported_features[index].words.offset,
+                count: producer_supported_features[index].words.count))
+        if not target_codegen_features_subset_v1(request.target_profile.requested_features,
+            producer_features, comparison_words):
+            return Err(TileProducerBuildPlanErrorV1.UnsupportedBackendFeatures)
+        if not _declared(request.variant_identity) or not _declared(request.source_or_ir_digest) or
+           not _declared(request.compiler_digest) or
+           not _declared(request.optimization_policy_digest) or not _declared(request.artifact_format_digest):
+            return Err(TileProducerBuildPlanErrorV1.InvalidIdentity)
+        var material: [u8] = []
+        _push_u64(material, ENV_VARIANT_BUILD_PLAN_SCHEMA_V1 as u64)
+        _push_u64(material, ENV_VARIANT_SCOPE_TILE_PRODUCER_V1 as u64)
+        _push_u64(material, _tile_producer_tag(request.producer))
+        _push_digest(material, request.variant_identity)
+        _push_u64(material, _tile_placement_code(request.placement))
+        _profile_material(material, request.target_profile, words)
+        _push_digest(material, request.source_or_ir_digest)
+        _push_digest(material, request.compiler_digest)
+        _push_digest(material, request.toolchain_lock_digest)
+        _push_digest(material, request.producer_toolchain_digest)
+        _push_digest(material, request.optimization_policy_digest)
+        _push_digest(material, request.artifact_format_digest)
+        val cache_key = _hash(material)
+        var identity_material = material
+        _push_digest(identity_material, cache_key)
+        val artifact_identity = _hash(identity_material)
+        artifacts.append(TileProducerArtifactPlanV1(
+            variant_identity: request.variant_identity,
+            producer: request.producer,
+            placement: request.placement,
+            target_profile: request.target_profile,
+            toolchain_lock_digest: request.toolchain_lock_digest,
+            producer_toolchain_digest: request.producer_toolchain_digest,
+            artifact_identity: artifact_identity,
+            cache_key: cache_key))
+        _push_digest(plan_material, artifact_identity)
+        _push_digest(plan_material, cache_key)
+    Ok(TileProducerBuildPlanV1(
+        baseline_core_identity: baseline_core_identity,
+        baseline_core_profile: baseline_core_profile,
+        artifacts: artifacts,
+        plan_identity: _hash(plan_material)))

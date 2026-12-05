@@ -590,8 +590,9 @@ int64_t rt_pool_uses_work_stealing(void) {
     return 1;
 }
 
-int64_t rt_pool_safepoint(void) {
-    if (!g_pool_worker_tls) return 0;
+/* Kept out of line so the per-loop-back-edge rt_pool_safepoint call on a
+ * non-worker thread is a TLS load and a return, with no stack frame. */
+static __attribute__((noinline)) int64_t pool_safepoint_yield_worker(void) {
     rt_pool_mark_worker_blocked();
     int64_t spawned = rt_pool_maybe_spawn_compensation_worker();
 #ifdef RT_POOL_PTHREAD
@@ -601,6 +602,20 @@ int64_t rt_pool_safepoint(void) {
 #endif
     rt_pool_mark_worker_unblocked();
     return spawned;
+}
+
+int64_t rt_pool_safepoint(void) {
+    if (__builtin_expect(!g_pool_worker_tls, 1)) return 0;
+    return pool_safepoint_yield_worker();
+}
+
+/* Nonzero when the calling thread is a pool worker. The answer is constant
+ * for the life of a thread: the flag is set once, in rt_pool_worker_main
+ * before the first task runs, and never cleared. Compiled code may therefore
+ * read it once per function activation and skip the per-back-edge
+ * rt_pool_safepoint call (a no-op on every other thread) while it is 0. */
+int64_t rt_pool_worker_active(void) {
+    return g_pool_worker_tls ? 1 : 0;
 }
 
 static void rt_pool_task_sync_init(RtPoolTask* task) {

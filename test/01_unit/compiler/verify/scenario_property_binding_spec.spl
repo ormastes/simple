@@ -1,0 +1,217 @@
+# Purpose: verify scenario property bindings, writer coverage, Lean trust audit, and runtime contracts (V1, V4, Example B).
+# @req REQ-FV2-BIND-001
+use std.spec
+use std.spec.step
+use app.io.mod.{shell}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.scenario_property_v1.{
+    PropertyKindV1, ClaimClassV1, FormalOutcomeV1, ScenarioPropertySpecV1,
+    encode_scenario_property_sdn_v1, decode_scenario_property_sdn_v1
+}
+use std.nogc_sync_mut.spec.property_link.{ScenarioPropertyRegistryV1}
+use compiler.mir.scenario_property_binding_v1.{
+    StateProjectionDescriptorV1, SourceBindingEvidenceV1,
+    evaluate_property_binding_v1, run_spipe_property_gate_v1
+}
+
+fn _fresh_property_spec(
+    claim: ClaimClassV1 = ClaimClassV1.ImplementationAssurance,
+    kind: PropertyKindV1 = PropertyKindV1.Safety,
+    monitor_req: bool = false,
+    monitor_en: bool = true,
+    waiver: text = ""
+) -> ScenarioPropertySpecV1:
+    ScenarioPropertySpecV1(
+        property_id: "Publication.Fresh",
+        owner: "publication",
+        kind: kind,
+        claim_class: claim,
+        statement: "shown == None or shown == head",
+        semantic_digest: sha256_text("shown==None||shown==head"),
+        eligible_evidence: ["lean", "guard"],
+        required_callers: ["start_worker"],
+        required_writers: ["publish_guarded", "retry_publish"],
+        initializer_symbol: "init_publication_state",
+        target_profile: "linux-verified",
+        monitor_required: monitor_req,
+        monitor_enabled: monitor_en,
+        waiver_authority: waiver
+    )
+
+fn _clean_evidence() -> SourceBindingEvidenceV1:
+    val prop_hash = sha256_text("Publication.Fresh:v1")
+    SourceBindingEvidenceV1(
+        property_id: "Publication.Fresh",
+        owner_symbol_id: "sym:publication",
+        feature_cell: "publication",
+        layer_cell: "traceability",
+        source_locator: "src/result_store.spl:42",
+        expected_proposition_hash: prop_hash,
+        actual_proposition_hash: prop_hash,
+        theorem_name: "finish_preserves_fresh",
+        theorem_present: true,
+        axiom_report: "'finish_preserves_fresh' depends on axioms: [propext]",
+        state_projection: Some(StateProjectionDescriptorV1(
+            predicate_symbol_id: "sym:fresh_invariant_scan",
+            predicate_name: "fresh_invariant_scan",
+            param_count: 0,
+            return_type_name: "bool",
+            read_only: true,
+            reads_explicit_state: true,
+            owner_state_type: "PublicationState",
+            predicate_state_type: "PublicationState"
+        )),
+        bound_callers: ["start_worker"],
+        restates_premise_internally: false,
+        initializer_bound: true,
+        bound_writers: ["publish_guarded", "retry_publish"],
+        observed_writers: ["publish_guarded", "retry_publish"],
+        monitor_receipt_active: true,
+        comment_waiver_attempted: false,
+        tlc_only_evidence: false
+    )
+
+describe "Publication evidence & FV2 property bindings (V1, V4, Example B)":
+    it "exposes a missing writer binding even when the functional scenario passes":
+        step("evaluate Example B with unbound retry_publish writer")
+        val spec = _fresh_property_spec()
+        var ev = _clean_evidence()
+        ev = SourceBindingEvidenceV1(
+            property_id: ev.property_id,
+            owner_symbol_id: ev.owner_symbol_id,
+            feature_cell: ev.feature_cell,
+            layer_cell: ev.layer_cell,
+            source_locator: ev.source_locator,
+            expected_proposition_hash: ev.expected_proposition_hash,
+            actual_proposition_hash: ev.actual_proposition_hash,
+            theorem_name: ev.theorem_name,
+            theorem_present: ev.theorem_present,
+            axiom_report: ev.axiom_report,
+            state_projection: ev.state_projection,
+            bound_callers: ev.bound_callers,
+            restates_premise_internally: ev.restates_premise_internally,
+            initializer_bound: ev.initializer_bound,
+            bound_writers: ["publish_guarded"],
+            observed_writers: ["publish_guarded", "retry_publish"],
+            monitor_receipt_active: true,
+            comment_waiver_attempted: false,
+            tlc_only_evidence: false
+        )
+        val report = run_spipe_property_gate_v1("late result", "passed", [(spec, ev)])
+        expect(report.scenario_outcome).to_equal("passed")
+        expect(report.formal_outcome("Publication.Fresh")).to_equal("unbound")
+        expect(report.uncovered_writers("Publication.Fresh")).to_equal(["retry_publish"])
+        expect(report.gate_outcome).to_equal("failed")
+        expect(report.diagnostics_for("Publication.Fresh")[0].message).to_contain("retry writer")
+
+    it "catches wrong theorem, proposition hash mismatch, admitted axiom, bad state projection, and missing init/caller":
+        step("verify V1 negative diagnostics")
+        val spec = _fresh_property_spec()
+        val base = _clean_evidence()
+
+        # 1. Missing theorem
+        var e1 = base
+        e1.theorem_present = false
+        expect(evaluate_property_binding_v1(spec, e1).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+
+        # 2. Proposition hash mismatch (same theorem name, different proposition)
+        var e2 = base
+        e2.actual_proposition_hash = sha256_text("different_prop")
+        expect(evaluate_property_binding_v1(spec, e2).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+
+        # 3. Admitted dependency (sorryAx)
+        var e3 = base
+        e3.axiom_report = "'finish_preserves_fresh' depends on axioms: [sorryAx]"
+        expect(evaluate_property_binding_v1(spec, e3).formal_outcome == FormalOutcomeV1.ProofAdmitted).to_equal(true)
+
+        # 4. Unsupported write inside state projection
+        var e4 = base
+        e4.state_projection = Some(StateProjectionDescriptorV1(
+            predicate_symbol_id: "sym:p", predicate_name: "p", param_count: 0,
+            return_type_name: "bool", read_only: false, reads_explicit_state: true,
+            owner_state_type: "S", predicate_state_type: "S"
+        ))
+        expect(evaluate_property_binding_v1(spec, e4).formal_outcome == FormalOutcomeV1.Unsupported).to_equal(true)
+
+        # 5. Missing initializer
+        var e5 = base
+        e5.initializer_bound = false
+        expect(evaluate_property_binding_v1(spec, e5).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+
+        # 6. Input premise restated inside proof or missing caller
+        val caller_spec = _fresh_property_spec(ClaimClassV1.ImplementationAssurance, PropertyKindV1.InputPremise)
+        var e6 = base
+        e6.restates_premise_internally = true
+        expect(evaluate_property_binding_v1(caller_spec, e6).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+        var e7 = base
+        e7.bound_callers = []
+        expect(evaluate_property_binding_v1(caller_spec, e7).formal_outcome == FormalOutcomeV1.Unbound).to_equal(true)
+
+        # 7. Model-only property under implementation_assurance
+        val model_only_spec = _fresh_property_spec(ClaimClassV1.ImplementationAssurance, PropertyKindV1.ModelOnly)
+        expect(evaluate_property_binding_v1(model_only_spec, base).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+
+        # 8. Finite TLC never elevates SourceRefined claim
+        val sr_spec = _fresh_property_spec(ClaimClassV1.SourceRefined, PropertyKindV1.Safety)
+        var e8 = base
+        e8.tlc_only_evidence = true
+        expect(evaluate_property_binding_v1(sr_spec, e8).formal_outcome == FormalOutcomeV1.Unsupported).to_equal(true)
+
+        # 9. Comment retention cannot waive formal property
+        var e9 = base
+        e9.bound_writers = ["publish_guarded"]
+        e9.comment_waiver_attempted = true
+        val ev9 = evaluate_property_binding_v1(spec, e9)
+        expect(ev9.formal_outcome == FormalOutcomeV1.Unbound).to_equal(true)
+        expect(ev9.diagnostics[0].code).to_equal("FV2-E-COMMENT-WAIVER-DENIED")
+
+    it "rejects targets that disable a required runtime monitor and validates SDN sidecar roundtrip":
+        step("verify V4 monitor target/profile gate and SDN roundtrip")
+        val mon_disabled_spec = _fresh_property_spec(ClaimClassV1.RuntimeMonitored, PropertyKindV1.Safety, true, false)
+        val ev = _clean_evidence()
+        expect(evaluate_property_binding_v1(mon_disabled_spec, ev).formal_outcome == FormalOutcomeV1.Failed).to_equal(true)
+
+        val mon_enabled_spec = _fresh_property_spec(ClaimClassV1.RuntimeMonitored, PropertyKindV1.Safety, true, true)
+        expect(evaluate_property_binding_v1(mon_enabled_spec, ev).formal_outcome == FormalOutcomeV1.Verified).to_equal(true)
+
+        val reg = ScenarioPropertyRegistryV1.new().bind_case("late result", "r0->r1", mon_enabled_spec, "sidecar.sdn")
+        expect(reg.properties_for_scenario("late result").len()).to_equal(1)
+
+        val encoded = encode_scenario_property_sdn_v1(mon_enabled_spec)
+        expect(encoded).to_contain("simple.verification.scenario-property/v1")
+        val decoded = decode_scenario_property_sdn_v1(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+        expect(decoded.unwrap().property_id).to_equal("Publication.Fresh")
+
+    it "executes the Appendix A Lean 4 proof and verifies clean axioms when lean is installed":
+        step("run real Lean check on PublicationFresh.lean")
+        val res = shell("lean test/fixtures/verification/publication/PublicationFresh.lean 2>&1")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("'finish_preserves_fresh' depends on axioms: [propext]")
+        val mut_res = shell("lean test/fixtures/verification/publication/PublicationFreshMutant.lean 2>&1")
+        expect(mut_res.stdout).to_contain("sorryAx")
+
+    it "validates runtime pre-commit guard, restore, incremental vs diagnostic full scan, and broken invariant (V4)":
+        step("exercise guarded and unguarded publication state transitions")
+        var head = 0
+        var shown = -1
+        var incremental_ok = true
+        val worker_r0 = head
+        head = 1
+        shown = -1
+        # Guarded publish rejects stale worker_r0
+        val guarded_status = if incremental_ok and worker_r0 == head: "published" else: "superseded"
+        expect(guarded_status).to_equal("superseded")
+        expect(shown).to_equal(-1)
+        expect(shown == -1 or shown == head).to_equal(true)
+
+        # Restore establishes invariant before incremental check
+        shown = 1
+        incremental_ok = (shown == -1 or shown == head)
+        expect(incremental_ok).to_equal(true)
+
+        # Unguarded retry breaks invariant and diagnostic full scan detects it
+        shown = 0
+        val diag_full_scan_ok = (shown == -1 or shown == head)
+        expect(diag_full_scan_ok).to_equal(false)

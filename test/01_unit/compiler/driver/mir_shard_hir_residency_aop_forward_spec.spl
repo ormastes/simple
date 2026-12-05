@@ -1,0 +1,97 @@
+"""
+## Purpose and audience
+Purpose: pin that the MIR-shard interface-only HIR projection keeps the bodies
+that HIR-level `@advice(forward, ...)` weaving needs.
+Audience: compiler driver engineers maintaining SIMPLE_MIR_SHARD_INTERFACE_HIR.
+"""
+# @req: REQ-COMPILER-SEMANTICS-001
+#
+# Bug: doc/08_tracking/bug/mir_shard_interface_hir_drops_forward_advice_2026-11-29.md
+#
+# `forward_join_points` (35.semantics/join_point_model.spl:236) decides that a
+# function is a forward join point FROM ITS BODY (join_point_forward_target(
+# func.body)). `hir_module_interface_only_v1`
+# (80.driver/driver_mir_shard_hir_residency_v1.spl) replaces every ordinary
+# body with a unit placeholder, so a forwarder in a non-entry module stops
+# being a join point. In a shard worker the HIR stage then runs
+# validate_aspect_contracts + aop_weave_forward_advice_cached_v1 over
+# interface copies (driver_hir_pipeline_support.spl:678-683): the advice
+# either reports "no such logical join point" or, for a claimed module, the
+# weave is discarded when the claim loop reloads the raw cached body
+# (driver_pipeline_lowering.spl:1810-1818).
+#
+# Fixed two ways, both pinned here: with `keep_forwarders` (the per-file unit
+# arm) the keep rule retains pure-forwarder bodies, so validation still sees
+# the join point; and the shard arm, which strips them, refuses when any
+# `@advice` claim exists, with a fatal guard for a claim declared after the arm
+# (so a weave is never dropped by the claim-time reload).
+#
+# Tier: pure driver predicates and HIR lowering run on the interpreter; no
+# native shard build is exercised.
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.join_point_model.{forward_join_points}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
+    mir_shard_hir_residency_refusal_v1, mir_shard_hir_residency_weave_violation_v1}
+use compiler.common.config.{Logger}
+
+# `submit_view` is a pure forwarder (one delegating call); `submit_impl` is not.
+val FORWARDER_SRC = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n"
+
+# Neither function forwards: one computes, the other binds before it calls.
+val LOGIC_SRC = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_logged(n: i64) -> i64:\n    val m = n + 1\n    submit_impl(m)\n"
+
+fn ihir_lower(src: text, path: text) -> HirModule:
+    val module = parse_full_frontend(src, path, "ihir_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+describe "MIR shard interface-only HIR and forward advice":
+
+    it "full HIR has exactly one forward join point (oracle)":
+        step("Verify: full HIR has exactly one forward join point (oracle)")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_full.spl")
+        expect(forward_join_points({"ihir_probe": hir}).len()).to_equal(1)
+
+    it "the interface-only projection keeps the forward join point when asked to keep forwarders":
+        step("Verify: the interface-only projection keeps the forward join point")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_iface.spl")
+        val (projected, _stripped) = hir_module_interface_only_v1(hir, true)
+        expect(forward_join_points({"ihir_probe": projected}).len()).to_equal(1)
+
+    it "keeps only the forwarder body and still strips business logic":
+        step("Verify: one body kept, one stripped")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_count.spl")
+        val (_projected, stripped) = hir_module_interface_only_v1(hir, true)
+        expect(stripped).to_equal(1)
+
+    it "strips the forwarder too on the shard arm, which never holds a claim":
+        step("Verify: keep_forwarders false strips both bodies")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_shard.spl")
+        val (projected, stripped) = hir_module_interface_only_v1(hir, false)
+        expect(stripped).to_equal(2)
+        expect(forward_join_points({"ihir_probe": projected}).len()).to_equal(0)
+
+    it "still strips a two-statement body that ends in a call":
+        step("Verify: a body with a binding is logic, not a forwarder")
+        val hir = ihir_lower(LOGIC_SRC, "ihir_logic.spl")
+        expect(forward_join_points({"ihir_probe": hir}).len()).to_equal(0)
+        val (projected, stripped) = hir_module_interface_only_v1(hir, true)
+        expect(stripped).to_equal(2)
+        expect(forward_join_points({"ihir_probe": projected}).len()).to_equal(0)
+
+    it "refuses to arm the shard when an advice claim exists":
+        step("Verify: aspect-advice refusal, and no refusal without a claim")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, true)).to_equal("aspect-advice")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("", "0/2", "", "", "", "", false, false, false, true, false, true)).to_equal("flag-off")
+
+    it "fails closed when a claim appears after the shard armed":
+        step("Verify: weave guard")
+        expect(mir_shard_hir_residency_weave_violation_v1(true, 1).contains("error[aspect]")).to_equal(true)
+        expect(mir_shard_hir_residency_weave_violation_v1(true, 0)).to_equal("")
+        expect(mir_shard_hir_residency_weave_violation_v1(false, 3)).to_equal("")

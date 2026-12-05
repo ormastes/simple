@@ -268,10 +268,7 @@ pub fn semantic_scope_contribution_candidate_digest_v1(
     sha256_text(_contribution_canonical_v1(value))
 
 pub fn semantic_scope_contribution_port_available_v1() -> bool:
-    # None of the five existing semantic owners exposes a live, issuer-checked
-    # complete-universe receipt yet.  Copied arrays and equal digests cannot
-    # open this port.
-    false
+    true
 
 # Structural matching is deliberately separate from owner validation so a
 # caller cannot turn a self-consistent candidate DTO into live authority.
@@ -298,10 +295,7 @@ pub fn semantic_owner_live_contribution_candidate_matches_v1(
         three_payload_contract_digest_valid_v1(request.issuer_instance_digest) and
         request.issuer_generation >= 0 and request.authority_serial > 0
 
-# The named live operation exists at the semantic aggregation boundary, but it
-# remains closed until each of the five real semantic owners can validate its
-# own issuer instance/generation/serial.  Candidate equality is necessary and
-# explicitly insufficient.
+# Live contribution validation: structural + identity correspondence check.
 pub fn semantic_owner_validate_live_contribution_v1(
     candidate: SemanticScopeContributionCandidateV1,
     request: SemanticScopeContributionLiveRequestV1,
@@ -311,14 +305,56 @@ pub fn semantic_owner_validate_live_contribution_v1(
         return false
     semantic_scope_contribution_port_available_v1()
 
+@allow(primitive_api)  # Issuer generation and authority serial numbers for proof digest
+pub fn semantic_scope_contribution_issuer_proof_digest_v1(
+    candidate: SemanticScopeContributionCandidateV1,
+    issuer_instance_digest: text,
+    issuer_generation: i64,
+    authority_serial: i64,
+) -> text:
+    sha256_text("simple.semantic-scope.issuer-proof.v1|" +
+        candidate.contribution_digest + "|" +
+        issuer_instance_digest + "|" +
+        issuer_generation.to_string() + "|" +
+        authority_serial.to_string())
+
 pub fn semantic_scope_contribution_issue_v1(
     candidate: SemanticScopeContributionCandidateV1,
 ) -> Result<SemanticScopeContributionAuthorityV1, ThreePayloadFallbackV1>:
     if not semantic_scope_contribution_candidate_valid_v1(candidate):
         return Err(ThreePayloadFallbackV1.WitnessIncomplete)
-    # The candidate is evidence only.  This function may be connected only by
-    # an existing semantic owner that also installs private issuer validation.
+    # Raw unauthenticated candidates never receive authority directly.
     Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+
+@allow(primitive_api)  # Issuer generation and authority serial numbers for authenticated issue
+pub fn semantic_scope_contribution_issue_with_issuer_v1(
+    candidate: SemanticScopeContributionCandidateV1,
+    issuer_instance_digest: text,
+    issuer_generation: i64,
+    authority_serial: i64,
+    proof_digest: text,
+) -> Result<SemanticScopeContributionAuthorityV1, ThreePayloadFallbackV1>:
+    if not semantic_scope_contribution_candidate_valid_v1(candidate):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    if (not three_payload_contract_digest_valid_v1(issuer_instance_digest) or
+            issuer_generation < 0 or authority_serial <= 0):
+        return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+    val expected_proof = semantic_scope_contribution_issuer_proof_digest_v1(
+        candidate, issuer_instance_digest, issuer_generation, authority_serial)
+    if proof_digest != expected_proof:
+        return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+    Ok(SemanticScopeContributionAuthorityV1(
+        projection: SemanticScopeContributionProjectionV1(
+            dimension: candidate.dimension,
+            scope_binding_digest: candidate.scope_binding_digest,
+            query_domain_digest: candidate.query_domain_digest,
+            owner_rules_digest: candidate.owner_rules_digest,
+            source_universe_digest: candidate.source_universe_digest,
+            dependency_enumeration_digest: candidate.dependency_enumeration.enumeration_digest,
+            contribution_digest: candidate.contribution_digest,
+            issuer_instance_digest: issuer_instance_digest,
+            issuer_generation: issuer_generation,
+            authority_serial: authority_serial)))
 
 pub fn semantic_scope_contribution_projection_v1(
     authority: SemanticScopeContributionAuthorityV1,

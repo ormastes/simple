@@ -3,6 +3,7 @@
 set -eu
 root=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}
 . "$root/scripts/bootstrap/bootstrap-cache-policy.shs"
+. "$root/scripts/bootstrap/bootstrap-verification-campaign.shs"
 policy_temp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
 work=$(mktemp -d "$policy_temp_base/bootstrap-keep-going.XXXXXX")
 case "$work" in "$policy_temp_base"/bootstrap-keep-going.??????) ;;
@@ -93,6 +94,38 @@ check_matrix 1
 bootstrap_compile_failure_policy --keep-going
 [ "$(bootstrap_strategy_failure_policy normal)" = inventory-to-end ] || fail 'host strategy stops early'
 
+# The failed Stage 2 tool build in #3302 left this many modules to diagnose.
+# Exercise both full entry options and retain bounded fail-fast/slim controls.
+awk 'BEGIN { for (i = 1; i <= 14133; i++) printf "src/module_%05d.spl\n", i }' >"$work/modules"
+while read -r strategy profile fail_fast selected_count unexecuted_count; do
+  limit=$(bootstrap_verification_module_limit "$strategy" "$profile" "$fail_fast" 8) ||
+    fail 'failed-tool inventory policy rejected a valid campaign'
+  selection="$work/modules.$strategy.$profile.$fail_fast"
+  (
+    unset MODULE_PROGRESS_STATE MODULE_PROGRESS_HELPER MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+    bootstrap_verification_select_modules "$work/modules" "$selection" 0 0 "$limit" "$selection.summary"
+  ) || fail 'failed-tool module selection failed'
+  grep -qx 'module_compile_inventory_count=14133' "$selection.summary" || fail 'full module count missing'
+  grep -qx "module_compile_selected_count=$selected_count" "$selection.summary" ||
+    fail "wrong module count for $strategy/$profile fail-fast=$fail_fast"
+  grep -qx "module_compile_unexecuted_count=$unexecuted_count" "$selection.summary" ||
+    fail 'unexecuted module count missing'
+  if [ "$unexecuted_count" = 0 ]; then
+    cmp -s "$work/modules" "$selection" || fail 'full campaign lost module paths'
+    [ ! -e "$selection.unexecuted" ] || fail 'full campaign wrote a checkpoint'
+  else
+    grep -q 'result=INCOMPLETE|status=bounded-campaign-checkpoint|count=14125|' "$selection.summary" ||
+      fail 'bounded campaign omitted its incomplete verdict'
+    cat "$selection" "$selection.unexecuted" >"$selection.recombined"
+    cmp -s "$work/modules" "$selection.recombined" || fail 'bounded campaign lost module paths'
+  fi
+done <<'CASES'
+full full 0 14133 0
+normal full 0 14133 0
+full full 1 8 14125
+normal slim 0 8 14125
+CASES
+
 # Execute the supervisor's actual cancellation branch with a recording kill
 # function. Admission/failure-manifest handling remains outside this branch.
 sed -n '/    if \[ "$qualifier_rc" -ne 0 \] &&/,/    fi/p' \
@@ -179,4 +212,4 @@ sh "$phase_script" --phase=stage2 --compiler="$work/compiler" \
 [ "$invalid_status" -eq 2 ] || fail 'invalid admission was not fatal'
 grep -q 'canonical compiler hash mismatch' "$work/invalid.log" || fail 'invalid snapshot reached wrong gate'
 [ ! -s "$POLICY_EXECUTION_LOG" ] || fail 'invalid compiler executed'
-printf '%s\n' 'PASS: host/CI collect-all default, explicit fail-fast, ordered overrides, child policy, cache retention, inventory receipts, fatal admission'
+printf '%s\n' 'PASS: host/CI collect-all default, explicit fail-fast, ordered overrides, failed-tool inventory, child policy, cache retention, inventory receipts, fatal admission'

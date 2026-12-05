@@ -1289,10 +1289,27 @@ fn atomic_write_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+// Failure steps go to the runtime crate's thread-local record, the same cell
+// the compiled lanes write, so `rt_file_atomic_write_last_error` answers for
+// whichever lane performed the write.
+use simple_runtime::value::sffi::file_io::file_ops as atomic_record;
+
+fn atomic_write_fail(step: i64, error: &std::io::Error) -> bool {
+    atomic_record::atomic_write_record_io_failure(step, error);
+    false
+}
+
+fn atomic_write_content_refused() -> bool {
+    atomic_record::atomic_write_record_failure(atomic_record::ATOMIC_WRITE_STEP_CONTENT_CONTRACT,
+        atomic_record::ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
+    false
+}
+
 fn atomic_write_file(path: &Path, content: &[u8]) -> bool {
+    atomic_record::atomic_write_clear_last_error();
     let parent = atomic_write_parent(path);
-    if fs::create_dir_all(parent).is_err() {
-        return false;
+    if let Err(error) = fs::create_dir_all(parent) {
+        return atomic_write_fail(atomic_record::ATOMIC_WRITE_STEP_PARENT_CREATE, &error);
     }
     let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1305,18 +1322,36 @@ fn atomic_write_file(path: &Path, content: &[u8]) -> bool {
     let temp_path = std::path::PathBuf::from(temp_name);
     // Not tempfile::NamedTempFile: its 0600 would reach new files. create_new
     // uses 0666 & ~umask, matching file_write and the native runtimes.
-    let Ok(mut temp) = fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) else {
-        return false;
+    let mut temp = match fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+        Ok(temp) => temp,
+        Err(error) => return atomic_write_fail(atomic_record::ATOMIC_WRITE_STEP_TEMP_OPEN, &error),
     };
-    let staged = temp.write_all(content).is_ok()
-        && permissions.map_or(true, |permissions| temp.set_permissions(permissions).is_ok())
-        && temp.sync_all().is_ok();
-    drop(temp);
-    if staged && fs::rename(&temp_path, path).is_ok() {
-        return true;
+    let mut staged = temp.write_all(content).map_err(|e| (atomic_record::ATOMIC_WRITE_STEP_WRITE, e));
+    if let (Ok(()), Some(permissions)) = (&staged, permissions) {
+        staged = temp
+            .set_permissions(permissions)
+            .map_err(|e| (atomic_record::ATOMIC_WRITE_STEP_PRESERVE_MODE, e));
     }
-    let _ = fs::remove_file(&temp_path);
-    false
+    if staged.is_ok() {
+        staged = temp.sync_all().map_err(|e| (atomic_record::ATOMIC_WRITE_STEP_COMMIT, e));
+    }
+    drop(temp);
+    if staged.is_ok() {
+        staged = fs::rename(&temp_path, path).map_err(|e| (atomic_record::ATOMIC_WRITE_STEP_RENAME, e));
+    }
+    match staged {
+        Ok(()) => true,
+        Err((step, error)) => {
+            let _ = fs::remove_file(&temp_path);
+            atomic_write_fail(step, &error)
+        }
+    }
+}
+
+/// Packed failure word of this thread's most recent atomic write (any lane);
+/// 0 after a success. Layout: domain << 40 | step << 32 | errno.
+pub fn rt_file_atomic_write_last_error(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(atomic_record::rt_file_atomic_write_last_error()))
 }
 
 /// Atomically write text to a file through a same-directory unique temp file.
@@ -1335,14 +1370,14 @@ pub fn rt_file_atomic_write_bytes(args: &[Value]) -> Result<Value, CompileError>
     let items: Vec<Value> = match args.get(1) {
         Some(Value::Array(items)) => items.iter().cloned().collect(),
         Some(Value::FrozenArray(items)) => items.iter().cloned().collect(),
-        _ => return Ok(Value::Bool(false)),
+        _ => return Ok(Value::Bool(atomic_write_content_refused())),
     };
     let mut bytes = Vec::with_capacity(items.len());
     for item in items.iter() {
         match item {
             Value::Int(value) => bytes.push(*value as u8),
             Value::UInt { value, .. } => bytes.push(*value as u8),
-            _ => return Ok(Value::Bool(false)),
+            _ => return Ok(Value::Bool(atomic_write_content_refused())),
         }
     }
     Ok(Value::Bool(atomic_write_file(Path::new(&path), &bytes)))
@@ -1396,29 +1431,37 @@ fn atomic_write_file_mode(path: &Path, content: &[u8], mode: u32) -> bool {
     {
         use std::os::unix::fs::PermissionsExt;
 
+        use atomic_record::{
+            ATOMIC_WRITE_STEP_COMMIT, ATOMIC_WRITE_STEP_PARENT_CREATE, ATOMIC_WRITE_STEP_RENAME,
+            ATOMIC_WRITE_STEP_SET_MODE, ATOMIC_WRITE_STEP_TEMP_OPEN, ATOMIC_WRITE_STEP_WRITE,
+        };
+
+        atomic_record::atomic_write_clear_last_error();
         let parent = atomic_write_parent(path);
-        if fs::create_dir_all(parent).is_err() {
-            return false;
+        if let Err(error) = fs::create_dir_all(parent) {
+            return atomic_write_fail(ATOMIC_WRITE_STEP_PARENT_CREATE, &error);
         }
-        let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) else {
-            return false;
+        // tempfile wraps open errors with path context, so the errno may be
+        // absent here; the record then reads provider/0 for temp-open.
+        let mut temp = match tempfile::NamedTempFile::new_in(parent) {
+            Ok(temp) => temp,
+            Err(error) => return atomic_write_fail(ATOMIC_WRITE_STEP_TEMP_OPEN, &error),
         };
         // Narrow BEFORE the secret bytes are written, so the content never
         // exists on disk under a wider mode even transiently.
-        if temp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .is_err()
-        {
-            return false;
+        if let Err(error) = temp.as_file().set_permissions(fs::Permissions::from_mode(mode)) {
+            return atomic_write_fail(ATOMIC_WRITE_STEP_SET_MODE, &error);
         }
-        if temp.write_all(content).is_err() {
-            return false;
+        if let Err(error) = temp.write_all(content) {
+            return atomic_write_fail(ATOMIC_WRITE_STEP_WRITE, &error);
         }
-        if temp.as_file().sync_all().is_err() {
-            return false;
+        if let Err(error) = temp.as_file().sync_all() {
+            return atomic_write_fail(ATOMIC_WRITE_STEP_COMMIT, &error);
         }
-        temp.persist(path).is_ok()
+        match temp.persist(path) {
+            Ok(_) => true,
+            Err(error) => atomic_write_fail(ATOMIC_WRITE_STEP_RENAME, &error.error),
+        }
     }
     #[cfg(not(unix))]
     {
@@ -4032,15 +4075,15 @@ pub fn rt_getpid(_args: &[Value]) -> Result<Value, CompileError> {
 }
 
 /// Host target architecture code for backend selection:
-/// 0 = x86_64, 1 = aarch64, 2 = riscv64. Unknown architectures fall back to 0
-/// (the compiler's default host target), keeping the result in the 0..=2 range
-/// the backend selector expects.
+/// 0 = x86_64, 1 = aarch64, 2 = riscv64, -1 = other/unknown (matches
+/// `runtime_native.c` and compiled `env_process.rs` so 32-bit hosts fall
+/// through to `host_arch()`).
 pub fn rt_get_host_target_code(_args: &[Value]) -> Result<Value, CompileError> {
     let code = match std::env::consts::ARCH {
         "x86_64" => 0,
         "aarch64" | "arm64" => 1,
         "riscv64" => 2,
-        _ => 0,
+        _ => -1,
     };
     Ok(Value::Int(code))
 }
@@ -4831,4 +4874,13 @@ pub fn rt_file_lock_owned_release_v2(args: &[Value]) -> Result<Value, CompileErr
     Ok(Value::Int(unsafe {
         simple_runtime::value::sffi::file_lock_owned_v2::rt_file_lock_owned_release_v2(token)
     }))
+}
+
+pub fn rt_file_open_under_root_read_v1(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 4 { return Ok(Value::Int(-1)); }
+    let values: Option<Vec<i64>> = args.iter().map(|arg| if let Value::Int(value) = arg { Some(*value) } else { None }).collect();
+    let Some(values) = values else { return Ok(Value::Int(-1)); };
+    let result = unsafe { simple_runtime::value::rt_file_open_under_root_read_v1(
+        values[0] as *const u8, values[1], values[2] as *const u8, values[3]) };
+    Ok(Value::Int(result))
 }

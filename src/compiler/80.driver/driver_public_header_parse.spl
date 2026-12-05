@@ -181,32 +181,84 @@ struct PublicSignatureParse:
     return_type: text
     error: text
 
+@allow(primitive_api)  # signature text index helper shared with driver_public_shared
+pub fn find_matching_close_paren(text_val: text, open_idx: i64) -> i64:
+    var i = open_idx
+    val n = text_val.byte_len()
+    var paren = 0
+    while i < n:
+        val ch = text_val.substring(i, i + 1)
+        if ch == "(":
+            paren = paren + 1
+        elif ch == ")":
+            paren = paren - 1
+            if paren == 0:
+                return i
+        i = i + 1
+    -1
+
+@allow(primitive_api)  # signature text parameter splitter shared with driver_public_shared
+pub fn split_top_level_params(params_text: text) -> [text]:
+    var parts: [text] = []
+    val n = params_text.byte_len()
+    var start = 0
+    var i = 0
+    var paren = 0
+    var angle = 0
+    var bracket = 0
+    while i < n:
+        val ch = params_text.substring(i, i + 1)
+        if ch == "(":
+            paren = paren + 1
+        elif ch == ")":
+            if paren > 0:
+                paren = paren - 1
+        elif ch == "<":
+            angle = angle + 1
+        elif ch == ">":
+            val is_arrow = i > 0 and params_text.substring(i - 1, i) == "-"
+            if not is_arrow and angle > 0:
+                angle = angle - 1
+        elif ch == "[":
+            bracket = bracket + 1
+        elif ch == "]":
+            if bracket > 0:
+                bracket = bracket - 1
+        elif ch == "," and paren == 0 and angle == 0 and bracket == 0:
+            parts = parts.push(params_text.substring(start, i).trim())
+            start = i + 1
+        i = i + 1
+    val tail = params_text.substring(start, n).trim()
+    if tail != "":
+        parts = parts.push(tail)
+    parts
+
 fn _parse_signature_parts(signature: text) -> PublicSignatureParse:
-    val fn_parts = signature.split("(")
-    if fn_parts.len() < 2:
+    val open = signature.find("(")
+    if open < 0:
         return PublicSignatureParse(name: "", params: [], return_type: "", error: "failed to parse exported function declaration")
-    val fn_name = fn_parts[0].trim()
-    val tail = fn_parts[1]
-    val tail_parts = tail.split(")")
-    if tail_parts.len() < 2:
+    val fn_name = signature.substring(0, open).trim()
+    val close = find_matching_close_paren(signature, open)
+    if close < 0:
         return PublicSignatureParse(name: "", params: [], return_type: "", error: "failed to parse exported function declaration")
-    val params_text = tail_parts[0].trim()
+    val params_text = signature.substring(open + 1, close).trim()
     var params: [text] = []
     if params_text != "":
-        val parts = params_text.split(",")
+        val parts = split_top_level_params(params_text)
         var i = 0
         while i < parts.len():
             val param = parts[i].trim()
-            val param_parts = param.split(":")
-            if param_parts.len() < 2:
+            val colon = param.find(":")
+            if colon < 0:
                 return PublicSignatureParse(name: "", params: [], return_type: "", error: "failed to parse parameter in exported function: {fn_name}")
-            params = params.push(param_parts[1].trim())
+            params = params.push(param.substring(colon + 1).trim())
             i = i + 1
     var return_type = "unit"
-    if tail_parts[1].contains("->"):
-        val ret_parts = tail_parts[1].split("->")
-        if ret_parts.len() >= 2:
-            val suffix = ret_parts[1].trim()
-            val suffix_parts = suffix.split(":")
-            return_type = suffix_parts[0].trim()
+    val tail = signature.substring(close + 1).trim()
+    if tail.starts_with("->"):
+        var suffix = tail.substring(2).trim()
+        if suffix.ends_with(":"):
+            suffix = suffix.substring(0, suffix.byte_len() - 1).trim()
+        if suffix != "":
+            return_type = suffix
     PublicSignatureParse(name: fn_name, params: params, return_type: return_type, error: "")

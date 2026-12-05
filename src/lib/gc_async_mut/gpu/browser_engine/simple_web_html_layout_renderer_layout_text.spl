@@ -19,6 +19,39 @@ class IntrinsicWidthResult:
     width: i32
     widths: [i32]
 
+var g_lay_iw: [i32] = []
+var g_lay_iw_active: bool = false
+
+fn lay_iw_begin(n: i32, copy_retained: bool, src: [i32]):
+    if copy_retained and src.len() == n:
+        g_lay_iw = src + []
+        g_lay_iw_active = true
+        return
+    var arr: [i32] = [-1; n]
+    if src.len() == n:
+        var k: i32 = 0
+        while k < n:
+            if src[k] != -1:
+                arr[k] = src[k]
+            k = k + 1
+    g_lay_iw = arr
+    g_lay_iw_active = true
+
+fn lay_iw_finish() -> [i32]:
+    val out = g_lay_iw
+    g_lay_iw = []
+    g_lay_iw_active = false
+    out
+
+fn lay_iw_in_place() -> bool:
+    g_lay_iw_active
+
+fn lay_iw_at(i: i32) -> i32:
+    g_lay_iw[i]
+
+fn lay_iw_set(i: i32, w: i32):
+    g_lay_iw[i] = w
+
 class LineWrapRanges:
     starts: [i32]
     ends: [i32]
@@ -62,6 +95,11 @@ fn line_h(fs: i32) -> i32:
 fn style_line_h(st: Style) -> i32:
     if st.line_height_px > 0:
         return st.line_height_px
+    if st.line_height_px <= -10000:
+        val mult100 = (0 - st.line_height_px) - 10000
+        val lh100 = font_milli_of(st.font_size, st.font_size_milli) * mult100 / 100000
+        if lh100 > 0:
+            return lh100
     if st.line_height_px < 0:
         # negative sentinel = unitless line-height multiplier * 10 (e.g. 1.6 -> -16),
         # resolved here against the element's final font-size.
@@ -275,7 +313,9 @@ fn replaced_default_box_w(tag: text) -> i32:
 val FORM_CONTROL_UA_FONT_TRUNCATED_PX: i32 = 13
 val FORM_CONTROL_UA_FONT_NUM: i32 = 40
 val FORM_CONTROL_UA_FONT_DEN: i32 = 3
-# Largest size the font resolver accepts is 512 px.
+# Measurement ceiling for a control label: above it the label is measured by
+# oversampling instead (the font resolver itself accepts up to
+# FONT_RENDER_MAX_SIZE_PX, 2048 px).
 val FORM_CONTROL_MEASURE_MAX_PX: i32 = 512
 val FORM_CONTROL_MEASURE_OVERSAMPLE: i32 = 10
 
@@ -629,26 +669,49 @@ fn form_control_intrinsic_content_w(node: HNode, st: Style, cols: i32) -> i32:
 # reason: column count in, CSS px out; layout scalars.
 # @allow(primitive_api)
 pub fn input_auto_content_w(node: HNode, st: Style, cols: i32) -> i32:
-    val kind = attr_value(node.attrs_raw, "type").trim().lower()
-    if node.tag != "input" or not (kind == "submit" or kind == "button" or kind == "reset"):
+    if not input_is_button_kind(node):
         return form_control_intrinsic_content_w(node, st, cols)
-    var label = attr_value(node.attrs_raw, "value")
-    if label == "" and kind == "submit":
-        label = "Submit"
-    elif label == "" and kind == "reset":
-        label = "Reset"
+    val label = input_button_label_text(node)
     if label == "":
         return 0
-    # The label at the control's real (13.333 px) size, in milli-px: `Submit`
-    # 41.481 (Chrome 41.484), where the oversampled whole-px measure reads
-    # 41.500 and rounds the wrong way.
-    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
-    val metrics = resolve_font_metrics_with_language_milli(family, label, font_milli_of(st.font_size, st.font_size_milli), "")
-    if not metrics.valid or metrics.width_milli < 0:
+    val exact = input_button_label_exact_milli(st, label)
+    if exact < 0:
         return form_control_label_width_px(st, label)
     # The box keeps the label's fractional width; a box at a whole-px x
     # paints it rounded (57.48 -> 57), unlike a `<select>`'s ceiled label.
-    (metrics.width_milli + 500) / 1000
+    ((exact + 500) / 1000) as i32
+
+# True for `<input type=submit|button|reset>`, whose box is sized by its label.
+fn input_is_button_kind(node: HNode) -> bool:
+    val kind = attr_value(node.attrs_raw, "type").trim().lower()
+    node.tag == "input" and (kind == "submit" or kind == "button" or kind == "reset")
+
+# The label an `<input type=submit|button|reset>` shows (its `value`, or the
+# UA `Submit` / `Reset`), "" for any other control or an empty button.
+# reason: the label is the control's own `value` attribute text.
+# @allow(primitive_api)
+pub fn input_button_label_text(node: HNode) -> text:
+    if not input_is_button_kind(node):
+        return ""
+    val kind = attr_value(node.attrs_raw, "type").trim().lower()
+    val label = attr_value(node.attrs_raw, "value")
+    if label == "" and kind == "submit":
+        return "Submit"
+    if label == "" and kind == "reset":
+        return "Reset"
+    label
+
+# The label at the control's real (13.333 px) size, in milli-px, -1 when the
+# face has no exact width: `Submit` 41.481 (Chrome 41.484), where the
+# oversampled whole-px measure reads 41.500 and rounds the wrong way.
+# reason: style and label in, milli-px width out; a layout scalar.
+# @allow(primitive_api)
+pub fn input_button_label_exact_milli(st: Style, label: text) -> i64:
+    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val metrics = resolve_font_metrics_with_language_milli(family, label, font_milli_of(st.font_size, st.font_size_milli), "")
+    if not metrics.valid or metrics.width_milli < 0:
+        return -1
+    metrics.width_milli
 
 # reason: column count and device scale in, device px out; all layout scalars.
 # @allow(primitive_api)
@@ -725,14 +788,17 @@ fn inline_replaced_predicted_width(node: HNode, st: Style) -> i32:
     )
 
 fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, widths: [i32]) -> IntrinsicWidthResult:
-    if widths[i] >= 0:
+    if g_lay_iw_active:
+        if g_lay_iw[i] >= 0:
+            return IntrinsicWidthResult(width: g_lay_iw[i], widths: [])
+    elif widths[i] >= 0:
         return IntrinsicWidthResult(width: widths[i], widths: widths)
     # A textarea's value wraps inside its own box, so it never widens the
     # control: the textarea is as wide as its `cols` (Chrome 159 keeps a
     # textarea holding a 71-column value on its label's line).
     if nodes[i].tag == "textarea":
         return IntrinsicWidthResult(width: text_control_auto_outer_w(nodes[i], styles[i]), widths: widths)
-    var out_widths = widths
+    var out_widths = if g_lay_iw_active: [] else: widths
     var width = 0
     # One collapsed space separates two inline items when the white space
     # between them survives collapsing (`ab <img> ef`): it sits at neither
@@ -793,6 +859,9 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
         # The label is painted at the truncated 13 px control size but Chrome
         # sizes the button from it at 13.3333 px.
         width = width + form_control_button_label_correction_px(nodes, styles, child_index, i)
+    if g_lay_iw_active:
+        g_lay_iw[i] = width
+        return IntrinsicWidthResult(width: width, widths: [])
     out_widths[i] = width
     IntrinsicWidthResult(width: width, widths: out_widths)
 
@@ -860,17 +929,26 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
         if ctag == "#text" and kept_breaks == 0:
             val txt: text = nodes[c].text_trimmed
             if txt.len() > 0:
-                if inline_run > 0 and (gap_pending or text_starts_with_collapsible_space(nodes[c].text_data)) and not cst.white_space_pre:
-                    inline_run = inline_run + resolved_space_advance(cst, text_codepoints(txt))
-                gap_pending = text_ends_with_collapsible_space(nodes[c].text_data) and not cst.white_space_pre
-                val resolved = cst.resolved_font_width
+                if row_flex:
+                    if row_items > 0:
+                        inline_run = inline_run + styles[i].column_gap_px
+                    row_items = row_items + 1
+                else:
+                    if inline_run > 0 and (gap_pending or text_starts_with_collapsible_space(nodes[c].text_data)) and not cst.white_space_pre:
+                        inline_run = inline_run + resolved_space_advance(cst, text_codepoints(txt))
+                    gap_pending = text_ends_with_collapsible_space(nodes[c].text_data) and not cst.white_space_pre
+                # A row-flex text child is its own anonymous flex item, so its
+                # width is ceiled. Inline pieces of one line are not: ceiling
+                # "ab ", "cd" and " ef" one by one grew a shrink-to-fit table
+                # or button by 2 px (combo matrix tt-td-code-w 65 -> 67).
+                val resolved = if row_flex and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
                 if resolved > 0:
                     inline_run = inline_run + resolved
                 else:
                     val glyph_w = style_char_w(cst)
                     val ink_w = if glyph_w > 1: glyph_w - 1 else: glyph_w
                     inline_run = inline_run + (text_cell_width(txt) as i32) * ink_w
-            elif nodes[c].text_data.byte_len() > 0 and not cst.white_space_pre and inline_run > 0:
+            elif not row_flex and nodes[c].text_data.byte_len() > 0 and not cst.white_space_pre and inline_run > 0:
                 # A whitespace-only text node between two inline boxes
                 # (`<a>Edit</a> <a>Del</a>`) is one collapsible space.
                 gap_pending = true
@@ -882,7 +960,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
             gap_pending = false
         elif cst.display != "none" and cst.display != "marker":
             var child_w = if cst.width_px > 0:
-                cst.width_px + cst.pad_l + cst.pad_r + cst.border_l + cst.border_r
+                css_outer_width(nodes[c], cst, cst.width_px)
             else:
                 flex_item_max_content_width(nodes, styles, child_index, c)
             # A replaced inline child (img, input, ...) has an intrinsic or
@@ -979,7 +1057,7 @@ fn _table_text_min_content_width(txt: text, cst: Style) -> i32:
 # same layout already measured its items; only the wrap branch did not. See
 # doc/08_tracking/bug/web_flex_wrap_auto_width_item_fills_line_2026-09-12.md.
 fn _lay_flex_wrap_auto_base_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, item: i32, cst: Style, iw: i32, caller_base_w: i32) -> i32:
-    if cst.flex_basis_px > 0 or cst.width_px != 0 or cst.flex_grow != 0:
+    if cst.flex_basis_px > 0 or cst.flex_basis_zero or cst.width_px != 0:
         return caller_base_w
     val max_content = flex_item_max_content_width(nodes, styles, child_index, item)
     if max_content <= 0 or max_content >= iw:
@@ -1115,7 +1193,7 @@ fn _lay_inline_text_advance_width_inner(node: HNode, st: Style) -> i32:
             if edges > 0 and st.resolved_font_width_milli >= 0 and st.resolved_space_milli > 0:
                 return ((st.resolved_font_width_milli + edge_milli + 500) / 1000) as i32
             return st.resolved_font_width + edges * resolved_space_advance(st, trimmed_cps)
-    if raw == " " and node.text_trimmed == "":
+    if node.text_trimmed == "" and not st.white_space_spaces_kept:
         # The inline loop already charges this space as the next run's lead
         # space (mid-line) or drops it (line start); with the face known the
         # node adds nothing more (Chrome 159: one 4.4453 px space in total).
@@ -1214,10 +1292,14 @@ fn style_text_line_advance_width(txt: text, start: i32, endv: i32, st: Style, ad
 fn html_text_paint_fully_transparent(nd: HNode, st: Style) -> bool:
     nd.tag == "#text" and (st.fg >> 24) == 0u32 and st.text_shadow_color == 0u32
 
+# A line too long for its box is start-aligned (CSS Text 3 7.1; Chrome 159:
+# a `width:20%;padding:0 50px` button inks `Go` from its content left, 52).
 fn text_line_aligned_x(base_x: i32, line_box_w: i32, line_w: i32, st: Style, line_i: i32, line_count: i32) -> i32:
     var align = st.text_align
     if line_i == line_count - 1 and st.text_align_last != "auto":
         align = st.text_align_last
+    if line_w > line_box_w:
+        align = "start"
     if align == "start":
         align = if st.direction_rtl: "right" else: "left"
     elif align == "end":
@@ -1424,6 +1506,18 @@ fn compute_style_wrap_ranges_float_band(txt: text, full_w: i32, line_boxes: [i32
         return LineWrapRanges(starts: [0; 1], ends: [0; 1])
     LineWrapRanges(starts: starts, ends: ends)
 
+# Flat cells-per-line wrap with CSS overflow semantics: when the line is cut at
+# the cpl boundary with no break opportunity in range, the whole WORD is taken
+# and overflows (overflow-wrap: normal) instead of being chopped mid-word --
+# mirroring the style-aware wrap's `word_end_byte` fallback. `web_wrap_line_end`
+# itself is left untouched: unit specs pin its raw boundary cut.
+fn _lay_flat_wrap_line_end(txt: text, off: i32, cpl: i32) -> i32:
+    val endc = web_wrap_line_end(txt, off, cpl)
+    val n = txt.byte_len()
+    if endc < n and txt.bytes()[endc] != 32:
+        return word_end_byte(txt.bytes(), off, n)
+    endc
+
 fn _lay_compute_wrap_ranges_inner(txt: text, cpl: i32) -> LineWrapRanges:
     val txt_len = txt.byte_len()
     if txt_len == 0:
@@ -1431,7 +1525,7 @@ fn _lay_compute_wrap_ranges_inner(txt: text, cpl: i32) -> LineWrapRanges:
     var line_count = 0
     var count_off = 0
     while count_off < txt_len:
-        val endc = web_wrap_line_end(txt, count_off, cpl)
+        val endc = _lay_flat_wrap_line_end(txt, count_off, cpl)
         line_count = line_count + 1
         count_off = skip_wrap_spaces(txt, endc)
     if line_count <= 0:
@@ -1441,7 +1535,7 @@ fn _lay_compute_wrap_ranges_inner(txt: text, cpl: i32) -> LineWrapRanges:
     var off = 0
     var line = 0
     while off < txt_len:
-        val endc = web_wrap_line_end(txt, off, cpl)
+        val endc = _lay_flat_wrap_line_end(txt, off, cpl)
         starts[line] = off
         ends[line] = endc
         off = skip_wrap_spaces(txt, endc)
@@ -1651,11 +1745,19 @@ fn word_end_byte(tb: [u8], start: i32, n: i32) -> i32:
         k = k + 1
     n
 
+# Outer width of a box whose `width` is `css_width`. A border-box width
+# below the box's padding+border is floored at padding+border (CSS Box
+# Sizing 3: the content width cannot be negative; Chrome 159 paints
+# `<button style="width:78px;padding:0 50px">` 102 px wide). `css_width` 0
+# stays 0 for a border-box box: callers add a percentage on top of it.
 fn css_outer_width(node: HNode, st: Style, css_width: i32) -> i32:
     val legacy_widget_box = node.has_widget_class or node.has_icon_image_class
-    if legacy_widget_box or st.border_box:
+    if legacy_widget_box:
         return css_width
-    css_width + st.pad_l + st.pad_r + st.border_l + st.border_r
+    val frame = st.pad_l + st.pad_r + st.border_l + st.border_r
+    if st.border_box:
+        return if css_width > 0 and css_width < frame: frame else: css_width
+    css_width + frame
 
 fn constrained_outer_width(node: HNode, st: Style, candidate_width: i32) -> i32:
     # CSS 2.1 10.4: max-width first, then min-width, so min wins a conflict.

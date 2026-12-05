@@ -1,0 +1,9 @@
+# Vulkan Tile post-acquire fault regression
+
+The host fixture submits strict Vulkan row sum and two-slot GEMM through Configured SOSIX and Ready. The linker companion delegates device setup and command acquisition to the real Vulkan owner. Its only fault changes are a false command-finalization return or a zero submit return. Both are injected after a positive native token and neither fault reaches actual submission. Normal controls use unmodified calls.
+
+Compile `main.spl` as a normal native entry with the strict Vulkan backend overlay, the pinned genuine Vulkan runtime archive and an isolated cache. Preserve its native link command and referenced objects. Compile `native_fault_wrap.c` with the host C compiler. From the same build work directory, use `python3 relink.py LINK_RECORD WRAPPER_OBJECT FRESH_ELF` to render the link with four GNU `--wrap` options. Inspect the rendered command before executing it. The initial unwrapped image and all retained objects stay intact.
+
+With a coordinated physical device slot, run `bash run.sh --device-and-lock FRESH_ELF NEW_RECEIPT_DIR EXACT_NVIDIA_ICD`. The six bounded executions use independent processes. They require a real device completion in each control and a positive acquired native token, the selected fault, a still-observable Unknown ticket, refused result consumption and secondary submission, and real provider recovery in each faulted case. The fixture checks that no faulted path forwarded an actual queue submission.
+
+The existing higher-level `SIMPLE_GPU_FAULT_INJECT` probe targets synchronous ProcessingIR. The lower-level injected Rust suite targets runtime recovery in isolation. These wraps target the boundary actually used by the configured Vulkan Tile ring. The production device evidence and resource checks remain in force, so executing the full fixture requires an admitted physical Vulkan device or an independently qualified provider exposing the same capabilities.

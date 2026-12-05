@@ -1,0 +1,274 @@
+# Purpose and audience: executable SSpec system tests for host-only static backend
+# composition, stage 3/4 dynlib policy, provider admission, and BSD contracts.
+# @req REQ-HOST-DYN-BSD-001
+# @req REQ-HOST-DYN-BSD-002
+# @req REQ-HOST-DYN-BSD-003
+# @req REQ-HOST-DYN-BSD-004
+# @tag:unix
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, dir_remove_all, process_run}
+use app.build.targets.build_targets.{parse_targets_text, find_target, BACKEND_PROVIDER_ABI_VERSION}
+use app.build.targets.provider_entry.{render_provider_descriptor, emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate, provider_sidecar_path, parse_provider_descriptor}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request, backend_plugin_receipt}
+use compiler.backend.static_backend_registry.{resolve_backend_composition_mode_v1, backend_composition_receipt_v1, format_backend_composition_receipt_v1}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+
+fn _bsd_scratch_root() -> text:
+    "build/tmp/backend_host_static_dynlib_bsd_spec"
+
+fn _cleanup_bsd_scratch():
+    val root = _bsd_scratch_root()
+    if file_exists(root):
+        dir_remove_all(root)
+
+fn _bsd_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
+fn _bsd_targets_sdn(output_path: text) -> text:
+    "group backends_c:\n" +
+    "    default: false\n" +
+    "    members: //backend:c\n\n" +
+    "target //backend:c:\n" +
+    "    kind: shared\n" +
+    "    entry: src/plugins/backend_c/c_backend.spl\n" +
+    "    output: " + output_path + "\n"
+
+fn _bsd_plugin_request(triple: text, cpu: text, plugin_path: text) -> BackendPluginRequestV1:
+    BackendPluginRequestV1(
+        role: BackendRole.CompilerAot,
+        backend_name: "c",
+        target: triple,
+        cpu: cpu,
+        features: [],
+        optimization: "O2",
+        mir_abi_digest: "mir-abi-v1",
+        required_capabilities: [BackendCapability.ObjectEmit],
+        plugin_path: plugin_path,
+        has_plugin_path: true
+    )
+
+fn _is_unsupported_target(target: text, inst: TraceInstrumentationV1, bk: TraceBackendV1) -> bool:
+    val res = trace_build_route_v1(target, inst, bk)
+    match res:
+        case Err(TraceFailureV1.UnsupportedTarget): true
+        case _: false
+
+fn _is_route_off(target: text) -> bool:
+    val res = trace_build_route_v1(target, TraceInstrumentationV1.Off, TraceBackendV1.None)
+    match res:
+        case Ok(route): route.kind == TraceBuildRouteKindV1.Off
+        case _: false
+
+describe "Backend host static + dynlib policy (BSD)":
+    it "REQ-HOST-DYN-BSD-001: resolves Stage 3 policy for freebsd-x86_64 and freebsd-aarch64 and refuses cross-OS/CPU mismatch":
+        step "Evaluate Stage 3 policy env for freebsd-x86_64 and freebsd-aarch64"
+        val (out_x64, err_x64, code_x64) = process_run("sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host=freebsd-x86_64",
+            "--print-env"
+        ])
+        expect(code_x64).to_equal(0)
+        expect(out_x64).to_contain("STAGE3_RESOLVED_TARGET=\"x86_64-unknown-freebsd\"")
+        expect(out_x64).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-freebsd-x86_64.a\"")
+        expect(out_x64).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+        expect(out_x64).to_contain("SIMPLE_STAGE3_NATIVE_HOST_MATCH=\"1\"")
+
+        val (out_arm, err_arm, code_arm) = process_run("sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host=freebsd-aarch64",
+            "--print-env"
+        ])
+        expect(code_arm).to_equal(0)
+        expect(out_arm).to_contain("STAGE3_RESOLVED_TARGET=\"aarch64-unknown-freebsd\"")
+        expect(out_arm).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-freebsd-aarch64.a\"")
+        expect(out_arm).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+
+        step "Verify host-only composition receipt matches Stage 3 marker"
+        expect(resolve_backend_composition_mode_v1("", "1")).to_equal("host-only")
+        val receipt = backend_composition_receipt_v1("host-only", "llvm-cranelift", false)
+        val formatted = format_backend_composition_receipt_v1(receipt)
+        expect(formatted).to_contain("composition_mode: host-only")
+        expect(formatted).to_contain("optional_static_backends_installed: false")
+
+        step "Verify cross-OS and cross-CPU mismatches are refused fail-closed"
+        val (out_lin, err_lin, code_lin) = process_run("sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host=freebsd-x86_64",
+            "--target=x86_64-unknown-linux-gnu",
+            "--check"
+        ])
+        expect(code_lin).to_be_greater_than(0)
+        expect(out_lin + err_lin).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+        expect(out_lin + err_lin).to_contain("native_host_match=false")
+
+        val (out_cpu, err_cpu, code_cpu) = process_run("sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host=freebsd-x86_64",
+            "--target=aarch64-unknown-freebsd",
+            "--check"
+        ])
+        expect(code_cpu).to_be_greater_than(0)
+        expect(out_cpu + err_cpu).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+    it "REQ-HOST-DYN-BSD-002: passes build-phase3-phase4.shs path-check for freebsd-x86_64 and freebsd-aarch64 (Tier 2 plain-debug xray=0)":
+        val profiles: [(text, text, text)] = [
+            ("freebsd-x86_64", "x86_64", "x86_64-unknown-freebsd"),
+            ("freebsd-aarch64", "aarch64", "aarch64-unknown-freebsd")
+        ]
+        for entry in profiles:
+            val sim_host = entry.0
+            val cpu = entry.1
+            val triple = entry.2
+            step "Run build-phase3-phase4.shs --path-check for " + sim_host
+            val (out, err, code) = process_run("sh", [
+                "scripts/bootstrap/build-phase3-phase4.shs",
+                "--path-check",
+                "--phase=all",
+                "--simulate-host=" + sim_host
+            ])
+            expect(code).to_equal(0)
+            expect(out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
+            expect(out).to_contain("step=verify-dynlib-units-no-extra-backends")
+            expect(out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+            expect(out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=freebsd|cpu=" + cpu + "|target=" + triple + "|actions=17|status=PASS")
+
+            val idx_dbg = _bsd_line_index(out, "step=cli-debug-xray|")
+            val idx_dyn_dbg = _bsd_line_index(out, "step=dynlib-backends-debug|")
+            val idx_dyn_san = _bsd_line_index(out, "step=dynlib-backends-sanity|")
+            val idx_rel = _bsd_line_index(out, "step=cli-release|")
+            val idx_dyn_rel = _bsd_line_index(out, "step=dynlib-backends-release|")
+            expect(idx_dbg).to_be_greater_than(-1)
+            expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+            expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+            expect(idx_rel).to_be_greater_than(idx_dyn_san)
+            expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (dr_bsd, _dr_err, dr_code) = process_run("sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=freebsd-x86_64"
+        ])
+        expect(dr_code).to_equal(0)
+        expect(dr_bsd).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_bsd).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,lean,lua,vhdl")
+
+    it "REQ-HOST-DYN-BSD-003: admits all 6 BSD triples and enforces BSD kernel and CPU ABI isolation":
+        _cleanup_bsd_scratch()
+        val scratch = _bsd_scratch_root()
+        expect(dir_create_all(scratch)).to_equal(true)
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(BACKEND_PLUGIN_ABI_VERSION_V1)
+
+        val bsd_triples: [(text, text)] = [
+            ("x86_64-unknown-freebsd", "x86_64"),
+            ("aarch64-unknown-freebsd", "aarch64"),
+            ("x86_64-unknown-openbsd", "x86_64"),
+            ("aarch64-unknown-openbsd", "aarch64"),
+            ("x86_64-unknown-netbsd", "x86_64"),
+            ("aarch64-unknown-netbsd", "aarch64")
+        ]
+
+        step "Emit sidecars and admit provider + BackendPluginRequestV1 for all 6 BSD triples"
+        for item in bsd_triples:
+            val triple = item.0
+            val cpu = item.1
+            val case_dir = scratch + "/" + triple
+            val receipt_dir = case_dir + "/receipts"
+            val artifact = case_dir + "/backend_c-v1.so"
+            expect(dir_create_all(case_dir)).to_equal(true)
+            expect(file_write(artifact, "ELF-BSD-PROVIDER-" + triple)).to_equal(true)
+
+            val ts = parse_targets_text(_bsd_targets_sdn(artifact))
+            val idx = find_target(ts, "//backend:c")
+            expect(idx).to_be_greater_than(-1)
+            val target = ts.targets[idx]
+
+            val emit_err = emit_provider_sidecar("backends_c", artifact, triple)
+            expect(emit_err).to_equal("")
+            val sidecar_path = provider_sidecar_path(artifact)
+            expect(file_exists(sidecar_path)).to_equal(true)
+
+            val parsed_desc = parse_provider_descriptor(file_read(sidecar_path))
+            expect(parsed_desc.is_ok()).to_equal(true)
+            expect(parsed_desc.unwrap().host_triple).to_equal(triple)
+            expect(parsed_desc.unwrap().abi_version).to_equal(BACKEND_PROVIDER_ABI_VERSION)
+
+            val gate_res = provider_gate(ts, target, artifact, artifact, triple, receipt_dir)
+            expect(gate_res).to_equal("")
+            expect(file_exists(receipt_dir + "/backends_c.sdn")).to_equal(true)
+
+            val req = _bsd_plugin_request(triple, cpu, artifact)
+            val req_res = validate_backend_plugin_request(req)
+            expect(req_res.is_ok()).to_equal(true)
+
+        step "Prove BSD kernel and CPU ABI isolation against freebsd x86_64 provider sidecar"
+        val fbsd_artifact = scratch + "/x86_64-unknown-freebsd/backend_c-v1.so"
+        val fbsd_ts = parse_targets_text(_bsd_targets_sdn(fbsd_artifact))
+        val fbsd_target = fbsd_ts.targets[find_target(fbsd_ts, "//backend:c")]
+
+        val openbsd_refusal = provider_gate(
+            fbsd_ts, fbsd_target, fbsd_artifact, fbsd_artifact,
+            "x86_64-unknown-openbsd", scratch + "/iso_openbsd"
+        )
+        expect(openbsd_refusal).to_start_with("SPL-PROVIDER-ABI-001")
+        expect(openbsd_refusal).to_contain("triple-mismatch")
+
+        val netbsd_refusal = provider_gate(
+            fbsd_ts, fbsd_target, fbsd_artifact, fbsd_artifact,
+            "x86_64-unknown-netbsd", scratch + "/iso_netbsd"
+        )
+        expect(netbsd_refusal).to_start_with("SPL-PROVIDER-ABI-001")
+        expect(netbsd_refusal).to_contain("triple-mismatch")
+
+        val arm_refusal = provider_gate(
+            fbsd_ts, fbsd_target, fbsd_artifact, fbsd_artifact,
+            "aarch64-unknown-freebsd", scratch + "/iso_fbsd_arm"
+        )
+        expect(arm_refusal).to_start_with("SPL-PROVIDER-ABI-001")
+        expect(arm_refusal).to_contain("triple-mismatch")
+
+        _cleanup_bsd_scratch()
+
+    it "REQ-HOST-DYN-BSD-004: verifies BSD DynLib, sysctl memory, QEMU contracts, and spy fail-closed baseline":
+        step "Inspect dynamic.spl and dynamic_versioned.spl FreeBSD .so conventions"
+        val dyn_src = file_read("src/lib/nogc_sync_mut/sffi/dynamic.spl")
+        expect(dyn_src).to_contain("pub fn platform_name() -> text:")
+        expect(dyn_src).to_contain("ostype.starts_with(\"freebsd\")")
+        expect(dyn_src).to_contain("pub fn platform_lib_extension() -> text:")
+        expect(dyn_src).to_contain("\".so\"")
+        expect(dyn_src).to_contain("sffi_lib_candidates_for_platform")
+
+        val ver_src = file_read("src/lib/nogc_sync_mut/sffi/dynamic_versioned.spl")
+        expect(ver_src).to_contain("if platform == \"linux\" or platform == \"freebsd\":")
+        expect(ver_src).to_contain("LD_LIBRARY_PATH")
+        expect(ver_src).to_contain("lib{{name}}.so.{{version.major}}")
+
+        step "Inspect process_memory.spl FreeBSD @when(os=\"freebsd\") sysctl probe"
+        val mem_src = file_read("src/lib/nogc_sync_mut/sffi/process_memory.spl")
+        expect(mem_src).to_contain("@when(os=\"freebsd\"):")
+        expect(mem_src).to_contain("freebsd_vm_available_kib_from_sysctl")
+        expect(mem_src).to_contain("vm.stats.vm.v_free_count")
+
+        step "Inspect FreeBSD QEMU bootstrap check contract (--smoke and --full)"
+        val qemu_src = file_read("scripts/check/check-freebsd-bootstrap-qemu.shs")
+        expect(qemu_src).to_contain("--smoke")
+        expect(qemu_src).to_contain("--full")
+        expect(qemu_src).to_contain("BASIC-CLOUDINIT-ufs")
+
+        step "Verify Tier 2 BSD spy-debug route currently fails closed with UnsupportedTarget (plain debug used until Tier 2 spy lands) while Off succeeds"
+        expect(_is_unsupported_target("x86_64-unknown-freebsd", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)).to_equal(true)
+        expect(_is_unsupported_target("x86_64-unknown-openbsd", TraceInstrumentationV1.Dynamic, TraceBackendV1.Auto)).to_equal(true)
+        expect(_is_route_off("x86_64-unknown-freebsd")).to_equal(true)

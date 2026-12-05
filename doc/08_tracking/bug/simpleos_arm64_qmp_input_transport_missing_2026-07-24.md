@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** PARTIAL — ARM64/RV64 source implemented; live proof remains open
+**Status:** fix-implemented-verification-pending
 **Scope:** `arm64-desktop-engine2d` and `riscv64-display-smoke` on QEMU `virt`
 **Observed:** 2026-07-24
 
@@ -161,3 +161,10 @@ guest-owned backing bytes directly. The current wrapper instead uses
    after guest IRQ, WM-state, later frame generation, and distinct pixels all
    correlate; serial-only or host-nonce-only evidence remains invalid.
 
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Host harness verification added:** `scripts/check/check-qmp-send-virtio-input.shs` verifies `scripts/check/qmp-send-virtio-input.shs` over a real `AF_UNIX` QMP mock socket (capabilities handshake, 16-event `input-send-event` sequence, `--capture-only` `stop` + `screendump` + strict `P6` PPM single-whitespace parse, and uniform capture rejection) — PASS.
+- **Pending:** live QEMU ARM64/RV64 boot with QMP input + `pmemsave`/`screendump` correlation.

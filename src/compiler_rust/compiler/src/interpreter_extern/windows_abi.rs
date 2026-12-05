@@ -21,7 +21,16 @@
 use crate::error::CompileError;
 use crate::value::Value;
 
+use std::cell::Cell;
 use std::os::raw::c_void;
+
+thread_local! {
+    /// Captures Win32 `GetLastError()` immediately after every `windows_abi` call
+    /// so Rust interpreter allocations/env checks between Simple FFI invocations
+    /// never clobber the observed Win32 error code (e.g. with `203`
+    /// `ERROR_ENVVAR_NOT_FOUND`).
+    static LAST_WINDOWS_ABI_ERROR: Cell<u32> = const { Cell::new(0) };
+}
 
 use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
 use windows_sys::Win32::System::Threading::CreateProcessW;
@@ -313,7 +322,8 @@ pub fn is_supported_name(name: &str) -> bool {
 }
 
 fn trace(name: &str, args: &[Value]) {
-    if std::env::var_os("SIMPLE_WINDOWS_ABI_TRACE").is_some() {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var_os("SIMPLE_WINDOWS_ABI_TRACE").is_some()) {
         eprintln!("[windows-abi] {name} argc={} args={args:?}", args.len());
     }
 }
@@ -343,6 +353,17 @@ fn opt_ptr(value: i64) -> *mut c_void {
 /// Dispatch a Win64 ABI extern by name against pre-evaluated argument values.
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
     trace(name, args);
+    if name == "GetLastError" {
+        return Ok(Value::Int(LAST_WINDOWS_ABI_ERROR.with(|c| c.get()) as i64));
+    }
+    let result = dispatch_inner(name, args);
+    if result.is_ok() {
+        LAST_WINDOWS_ABI_ERROR.with(|c| c.set(unsafe { GetLastError() }));
+    }
+    result
+}
+
+fn dispatch_inner(name: &str, args: &[Value]) -> Result<Value, CompileError> {
     match name {
         "GetProcessHeap" => Ok(Value::Int(unsafe { GetProcessHeap() } as i64)),
         "GetModuleFileNameW" => {

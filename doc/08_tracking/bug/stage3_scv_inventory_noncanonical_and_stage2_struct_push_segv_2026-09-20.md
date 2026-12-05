@@ -153,3 +153,15 @@ the emitted comparison path before changing MIR or SCV publication.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lane boot14: OPEN — section 2 (stage-2 struct-push SEGV) remains the live leg; needs the sanctioned stage-2 build path to fix and verify. No in-lane change.
+
+## Update 2026-11-29
+
+Re-checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- Section 2 (stage-2 struct-push SEGV) remains FIXED per PR #1144.
+- Section 1 (SCV inventory canonicalization): `compile_source_inventory_sort_v1` in `src/lib/scv/compile_source_inventory_core.spl` uses the stable bottom-up merge sort (`O(n log n)`); `compile_source_inventory_identity_cmp_v1` (`2e728cd61d7`) uses `left < right` relying on MIR lowering routing `str` ordering through `rt_text_cmp_any` (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:7828-7847`).
+- SCV unit specs pass under `SIMPLE_LIB=src bin/simple test ... --mode=interpreter`:
+  - `test/01_unit/lib/scv/compile_source_inventory_cold_spec.spl`: 9/9 PASS
+  - `test/01_unit/lib/scv/compile_source_inventory_verified_digest_spec.spl`: 3/3 PASS
+  - `test/01_unit/lib/scv/compile_source_inventory_startup_perf_spec.spl`: 6/6 PASS
+  - `test/01_unit/lib/scv/compile_source_inventory_spec.spl`: 22/22 PASS
+- End-to-end FreeBSD Stage-2 -> Stage-3 cold-init remeasure (`SIMPLE_SCV_INVENTORY_COLD_INIT=1`) remains blocked without a Stage-3-capable FreeBSD binary; status stays `fix-implemented-verification-pending`.

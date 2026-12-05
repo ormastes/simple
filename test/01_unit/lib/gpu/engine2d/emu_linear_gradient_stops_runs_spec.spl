@@ -9,10 +9,16 @@
 # per-pixel evaluation (the reference below is that loop), and translucent
 # stops (draw_image_blend rows) are pinned by a hash measured on the base
 # implementation (release/1.0.0 3a28b397fd7). The cost is pinned by a budget.
+#
+# A box of the runs size class is evaluated once per (size, visible rows,
+# angle, stops): a warm frame that repaints it replays the memoized row
+# blocks (the 810 x 97 header of html.html cost ~170 ms of every warm
+# interpreter frame). Each key part must miss, and a replay at another
+# position must equal the per-pixel evaluation there.
 
 use std.spec.*
 use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
-use std.gc_async_mut.gpu.engine2d.backend_emu.{emu_draw_linear_gradient_stops, gradient_corner_dir_q16, _emu_gradient_sin_cos_q16, _emu_gradient_color_at_q16}
+use std.gc_async_mut.gpu.engine2d.backend_emu.{emu_draw_linear_gradient_stops, gradient_corner_dir_q16, _emu_gradient_sin_cos_q16, _emu_gradient_color_at_q16, _emu_linear_gradient_memo_misses}
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
 
 val FRAME_W = 3600
@@ -113,3 +119,59 @@ describe "N-stop linear gradient rows":
         print "linear_gradient_header elapsed_us={elapsed} hash={h}"
         expect(h).to_equal(HEADER_HASH)
         expect(elapsed < 1000000).to_equal(true)
+
+fn painted_at(fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, colors: [u32], positions: [i32], angle_deg: i32) -> [u32]:
+    var backend = SoftwareBackend.create_cpu_simd()
+    expect(backend.init(fw, fh)).to_equal(true)
+    backend.clear(0xff000000u32)
+    emu_draw_linear_gradient_stops(backend, x, y, w, h, colors, positions, angle_deg)
+    val px = backend.read_pixels()
+    backend.shutdown()
+    px
+
+# The per-pixel evaluation placed at (x, y) on a cleared fw x fh surface.
+fn reference_at(fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, colors: [u32], positions: [i32], angle_deg: i32) -> [u32]:
+    val box = reference_pixels(w, h, colors, positions, angle_deg)
+    var out: [u32] = [0xff000000u32; fw * fh]
+    var py: i32 = 0
+    # cpu-lane-loop-ok: spec reference placement of the per-pixel ramp
+    while py < h:
+        var px: i32 = 0
+        while px < w:
+            val dx = x + px
+            val dy = y + py
+            if dx >= 0 and dx < fw and dy >= 0 and dy < fh:
+                out[dy * fw + dx] = box[py * w + px]
+            px = px + 1
+        py = py + 1
+    out
+
+describe "N-stop linear gradient warm-frame memo":
+    it "replays a repainted box and misses on every key change":
+        val colors: [u32] = [0xff173b7au32, 0xff6d28d9u32]
+        val positions: [i32] = [0, 1000]
+        val m0 = _emu_linear_gradient_memo_misses()
+
+        step("first paint evaluates the box")
+        expect(painted_at(900, 200, 45, 21, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 45, 21, 810, 97, colors, positions, 120))
+        expect(_emu_linear_gradient_memo_misses()).to_equal(m0 + 1)
+
+        step("the same box at another position, fully visible, replays")
+        expect(painted_at(900, 200, 30, 90, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 30, 90, 810, 97, colors, positions, 120))
+        expect(painted_at(900, 200, 45, 21, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 45, 21, 810, 97, colors, positions, 120))
+        expect(_emu_linear_gradient_memo_misses()).to_equal(m0 + 1)
+
+        step("angle, colour, stop position, size and visible rows each miss")
+        val other_colors: [u32] = [0xff173b7au32, 0xff6d28dau32]
+        val other_positions: [i32] = [0, 900]
+        expect(painted_at(900, 200, 45, 21, 810, 97, colors, positions, 121)).to_equal(reference_at(900, 200, 45, 21, 810, 97, colors, positions, 121))
+        expect(painted_at(900, 200, 45, 21, 810, 97, other_colors, positions, 120)).to_equal(reference_at(900, 200, 45, 21, 810, 97, other_colors, positions, 120))
+        expect(painted_at(900, 200, 45, 21, 810, 97, colors, other_positions, 120)).to_equal(reference_at(900, 200, 45, 21, 810, 97, colors, other_positions, 120))
+        expect(painted_at(900, 200, 45, 21, 810, 96, colors, positions, 120)).to_equal(reference_at(900, 200, 45, 21, 810, 96, colors, positions, 120))
+        expect(painted_at(900, 200, 45, 150, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 45, 150, 810, 97, colors, positions, 120))
+        expect(painted_at(900, 200, 45, -30, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 45, -30, 810, 97, colors, positions, 120))
+        expect(_emu_linear_gradient_memo_misses()).to_equal(m0 + 7)
+
+        step("a clipped window replays only for the same window")
+        expect(painted_at(900, 200, 45, 150, 810, 97, colors, positions, 120)).to_equal(reference_at(900, 200, 45, 150, 810, 97, colors, positions, 120))
+        expect(_emu_linear_gradient_memo_misses()).to_equal(m0 + 7)

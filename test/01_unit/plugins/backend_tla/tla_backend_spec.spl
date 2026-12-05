@@ -1,0 +1,109 @@
+# @tag:in-development
+# Reason: Compiler driver excludes /verification/ modules (std.common.verification.verify_dsl_parser) from closure
+# Purpose and audience: executable specification for TLA+/TLC manifest, exporter, and -tool protocol decoder.
+# @req REQ-DET-ARCH-TLA-01 REQ-DET-ARCH-TLA-02 REQ-DET-ARCH-TLA-03 REQ-DET-ARCH-TLA-04 REQ-DET-ARCH-TLA-05 REQ-DET-ARCH-TLA-06 REQ-DET-ARCH-TLA-07 REQ-DET-ARCH-TLA-08
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use std.common.verification.verify_dsl_parser.{parse_verify_region}
+use compiler.common.assurance.scoped_verification.{ScopedProviderOutcomeV1, TraceAvailabilityV1}
+use plugins.backend_tla.manifest.{
+    TlaJobRequest, tla_manifest_v174_pinned, tla_preflight_job, probe_tla_tool_flags_from_help
+}
+use plugins.backend_tla.exporter.{export_transition_model_to_tla}
+use plugins.backend_tla.tlc_adapter.{
+    build_sany_argv, build_tlc_argv, parse_tlc_tool_frames, classify_tlc_run, tla_unavailable_output
+}
+
+fn _base_req() -> TlaJobRequest:
+    TlaJobRequest(
+        model_name: "BuildRunner",
+        input_format: "tla.cfg",
+        tla_source: "---- MODULE BuildRunner ----",
+        cfg_source: "SPECIFICATION Spec",
+        selected_properties: ["TypeOK", "NoInvalidPublication", "Completion"],
+        has_temporal_liveness: true,
+        use_symmetry: false,
+        require_json_trace: false,
+        require_unbounded_proof: false,
+        model_digest: "cca6",
+        config_digest: "5b0e",
+        assumptions_digest: "a1",
+        fairness_digest: "wf1",
+        imports_digest: "imp1",
+        budget_ms: 60000
+    )
+
+describe "TLA+/TLC backend provider (TLA-01..TLA-08, BOOT-01)":
+    it "enforces tested v1.7.4 capabilities: rejects -dumpTrace JSON (TLA-03) and liveness+symmetry (TLA-04)":
+        step("verify v1.7.4 manifest rejects JSON trace export when requested")
+        val man = tla_manifest_v174_pinned()
+        var json_req = _base_req()
+        json_req.require_json_trace = true
+        val r_json = tla_preflight_job(man, json_req)
+        expect(r_json.is_err()).to_equal(true)
+        expect(r_json.unwrap_err()).to_start_with("Unsupported:")
+        expect(probe_tla_tool_flags_from_help("-tool -workers -metadir")).to_equal(false)
+
+        step("reject liveness + symmetry combination")
+        var sym_req = _base_req()
+        sym_req.use_symmetry = true
+        val r_sym = tla_preflight_job(man, sym_req)
+        expect(r_sym.is_err()).to_equal(true)
+        expect(r_sym.unwrap_err()).to_contain("TLA-04")
+
+    it "exports Transition IR deterministically with terminal unchanged loop, deadlock enabled, and Work fairness (TLA-06)":
+        val dsl = """
+model BoundedCounter:
+    const limit: Nat
+    assume positive_limit: limit > 0
+    state count: Nat = 0
+    action increment:
+        require count < limit
+        next count = count + 1
+    invariant bounded: count <= limit
+    terminal done: count == limit
+    temporal complete: eventually count == limit
+    fair weak increment
+"""
+        val unit_ir = parse_verify_region("counter.spl", dsl).unwrap()
+        val exp_res = export_transition_model_to_tla(unit_ir.models[0], {"limit": "3"}, true)
+        expect(exp_res.is_ok()).to_equal(true)
+        val bundle = exp_res.unwrap()
+        expect(bundle.tla_text).to_contain("Next == Work \\/ (Terminal /\\ UNCHANGED vars)")
+        expect(bundle.tla_text).to_contain("WF_vars(increment)")
+        expect(bundle.cfg_text).to_contain("CHECK_DEADLOCK TRUE")
+        expect(bundle.cfg_text).to_contain("INVARIANTS bounded")
+
+    it "decodes -tool frames for safe pass, missing completion (TLA-02), incomplete-trace violation (TLA-07/08), and Unavailable (BOOT-01)":
+        val man = tla_manifest_v174_pinned()
+        val req = _base_req()
+        expect(build_sany_argv("tla2tools.jar", "BuildRunner.tla").len()).to_equal(4)
+        expect(build_tlc_argv("tla2tools.jar", "states", "BuildRunner.cfg", "BuildRunner.tla", 1).len()).to_equal(12)
+
+        step("safe completion frame classifies as PassedWithinScope without auto-promoting ArtifactVerified")
+        val ok_frames = "@!@!@STARTMSG 2186\nModel checking completed. No error has been found.\n@!@!@ENDMSG 2186\n"
+        val res_ok = classify_tlc_run(man, req, 0, 0, ok_frames, true, "chk", "tla-prod", "base1", "pol1", "run1")
+        expect(res_ok.outcome).to_equal(ScopedProviderOutcomeV1.PassedWithinScope)
+        expect(res_ok.receipt.promotes_to_artifact_verified).to_equal(false)
+
+        step("exit 0 without completion frame is ToolError (TLA-02)")
+        val res_nocomp = classify_tlc_run(man, req, 0, 0, "no frame", true, "chk", "tla-prod", "base1", "pol1", "run2")
+        expect(res_nocomp.outcome).to_equal(ScopedProviderOutcomeV1.ToolError)
+
+        step("violation without trace keeps Violated and marks TraceAvailability.Incomplete (TLA-07)")
+        val bad_frames = "@!@!@STARTMSG 2110\nInvariant NoInvalidPublication is violated.\n@!@!@ENDMSG 2110\n"
+        val res_viol = classify_tlc_run(man, req, 0, 12, bad_frames, false, "chk", "tla-prod", "base1", "pol1", "run3")
+        expect(res_viol.outcome).to_equal(ScopedProviderOutcomeV1.Violated)
+        expect(res_viol.trace_status).to_equal(TraceAvailabilityV1.Incomplete)
+
+        step("violation with unmapped state trace sets NeedsMapping (TLA-08)")
+        val trace_frames = bad_frames + "@!@!@STARTMSG 2217\nState 1: count = 0\n@!@!@ENDMSG 2217\n"
+        val res_map = classify_tlc_run(man, req, 0, 12, trace_frames, false, "chk", "tla-prod", "base1", "pol1", "run4")
+        expect(res_map.trace_status).to_equal(TraceAvailabilityV1.NeedsMapping)
+        expect(res_map.needs_realizability_mapping).to_equal(true)
+
+        step("missing Java/jar yields clean Unavailable receipt (BOOT-01)")
+        val unavail = tla_unavailable_output(req, "java runtime absent in host bootstrap")
+        expect(unavail.outcome).to_equal(ScopedProviderOutcomeV1.Unavailable)

@@ -194,3 +194,57 @@ compiler front-end lane). First-hand this lane: `sh scripts/check/check-rules-sd
 re-run at this exact base prints `PASS — 10 gates checked, 0 shrank, 0 skipped (ref HEAD)` — the
 committed rules.sdl is digest-consistent here, so the ne4 lane's binding repair stands merged.
 Per-gate owner programs unchanged.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-measurement:**
+  - `sh scripts/check/check-core-lib-purity.shs`: `FAIL — 1597 file(s) scanned, 43 new violation(s), 1 stale baseline entry(ies)` (exit 1; real host-tier refactor debt).
+  - `sh scripts/check/check-seed-extern-registry.shs`: `FAIL — 2755 extern(s) checked, 64 new unregistered, 168 stale baseline entry(ies)` (exit 1; registration/baseline owner debt).
+  - `sh scripts/check/check-bodyless-block-parity.shs`: `FAIL — 8 case(s) checked, divergent: native-build/shapeB native-build/shapeD` (exit 1; `run/` path green, pure-Simple `native-build` B/D still failing).
+  - `sh scripts/check/check-sffi-v2-authority.shs`: `FAIL — 14 of 44 guard(s) failed` (exit 1; SFFI lane work).
+  - Context gates: `sh scripts/check/check-rules-sdl.shs --group quick` -> `PASS — 10 gates checked, 0 shrank, 0 skipped (ref HEAD, group quick)` (exit 0); `sh scripts/check/check-interpreter-extern-registry-gap.shs` -> `FAIL — 262 symbol(s) checked, 1 new, 10 stale` (new: `rt_actor_try_send`); `sh scripts/check/check-type-walk-constructor-parity.shs` -> `FAIL — 14 constructor(s) checked; unprojected and unallowlisted: Shared Unique; stale allowlist (now projected): Optional Reference` (exit 1).
+  - **Fixed in this lane:** `scripts/check/check-rt-free-abi.shs` was false-RED (`exit 1`) because its regex matched `_insert_free(...)` (missing `\b` word boundary) and `"extern fn rt_free(ptr: i64)",` (trailing comma outside closing `)`), and lacked em-dash verdicts (`rg ... || true`). Fixed the regex, added direct `rg` exit-code handling, and conformed verdicts (`PASS — 6 rt_free ABI checks passed`, `exit 0`; verified with clean/sabotage/error fixtures and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` 1/1 PASS).
+  - Status stays `open` for the remaining real compiler/lib/SFFI debt.
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`, Windows, base `c307391b76f`)
+
+Re-measured each gate one at a time, exit code read directly:
+
+| gate | before (this lane) | after |
+|---|---|---|
+| `check-interpreter-extern-registry-gap.shs` | FAIL — 262 checked, 1 new (`rt_actor_try_send`), 10 stale | **PASS — 262 symbol(s) checked, 0 new, 0 stale** (exit 0) |
+| `check-type-walk-constructor-parity.shs` | FAIL — Shared Unique unprojected; stale Optional Reference | **PASS — 14 constructor(s) checked, 0 unprojected and unallowlisted** (exit 0; `--selftest` exit 0) |
+| `check-core-lib-purity.shs` | FAIL — 1631 scanned, 44 new, 2 stale (`compress/zstd.spl`, `ui/win_text_access.spl`) | FAIL — 1631 scanned, 44 new, **0 stale** (exit 1; `new` unchanged, so both removed rows were genuinely stale) |
+| `check-seed-extern-registry.shs` | FAIL — 2762 checked, 64 new, 168 stale (identical to 11-29 Linux) | unchanged — registration owner debt |
+| `check-rules-sdl.shs --group quick` | PASS — 10 gates checked | unchanged |
+| `check-sffi-v2-authority.shs` | `timeout 1500` -> rc 124: 35 of 44 guards started, 12 FAIL before the deadline (backend-exhaustiveness, bootstrap-main, bootstrap-probe-args, compiler-cache-lease, dashboard-remote-collector, dashboard-schedule-collector, engine-math2d, io [11 of 16 assertions], lint-cross-ref, play-session-store, portal-template, sffi-unsafe-backlog) | incomplete; Linux 11-29 gave 14 of 44 failed |
+| `check-bodyless-block-parity.shs`, `check-use-target-resolves.shs` | **not re-run** (native-build / full-tree scan) | — |
+
+Fixes (all advisory gates; no baseline absorbed new debt):
+
+- **Type-walk parity was a guard-text defect.** `imported_surface_type`
+  (`20.hir/hir_lowering/_Items/module_callable_types.spl:785-799`) DOES project
+  `Unique`/`Shared` via `parser_type_kind_is_unique` / `_is_shared`, but the guard's
+  `proj_markers` map had no entry for them. Added the two markers; dropped the stale
+  `Optional`/`Reference` allowlist rows (projected at lines 761/774). `Weak` had the
+  same defect: the guard's marker `parser_type_kind_weak_inner` no longer exists
+  anywhere, while the materialization walk handles `TypeKind.Weak` (grep of
+  `parser_type_named_dependencies_into` today) and the projection arm handles it via
+  `parser_type_kind_is_weak` (`HirTypeKind.Weak` when `nogc_strict`). Marker swapped to
+  `parser_type_kind_is_weak` and the outdated `Weak` allowlist row ("HIR has no Weak
+  kind") dropped; the allowlist now holds only `Atomic`/`Isolated`/`Projection`.
+  Re-run: `PASS — 14 constructor(s) checked, 0 unprojected and unallowlisted`, exit 0
+  (the script runs its 7-fixture selftest before every scan; `--selftest` alone exits 0
+  and prints nothing on success, by design — it only prints failing fixtures).
+- **Interpreter-extern gap:** `rt_actor_try_send` is the rename of the baselined
+  `rt_actor_send` (`feb33fe99a1`), and its absence from the registry is deliberate —
+  `interpreter_extern/mod.rs` test `actor_hosted_symbols_keep_dynamic_fallback`
+  asserts both names stay OUT of `EXTERN_DISPATCH`. Baseline row renamed; the 9 other
+  stale rows (no longer gaps per the gate, same set on Linux 11-29) removed.
+- **Core-lib purity:** both stale files have no `extern fn` / `@extern` and no host-tier
+  `use`; removed from `core_purity_baseline.txt`. The 44 new violations stay
+  (host-tier refactor program).
+
+Status stays `open` (core-lib-purity, seed-extern-registry, sffi-v2-authority,
+bodyless-parity remain red on the merits).

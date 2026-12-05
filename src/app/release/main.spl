@@ -31,7 +31,9 @@ use app.release.candidate_authority.{
     create_candidate_plan, load_candidate_status, record_candidate_admission,
     plan_persisted_candidate_promotion
 }
+use app.release.product_inventory_cli.{run_release_products}
 use app.release.windows_local_artifacts.{check_windows_rc1_local_artifacts}
+use app.release.windows_package_artifacts.{check_windows_rc1_packaged_local_artifacts}
 use app.release.self_review_policy.{
     SelfReviewRequest, load_self_review_policy_db,
     load_self_review_changed_manifest, evaluate_self_review,
@@ -63,9 +65,12 @@ fn print_help():
     print "  candidate-create     Persist a create-once candidate plan from a registered session"
     print "  candidate-status     Read and verify persisted candidate/admission state"
     print "  candidate-admit      Persist create-once qualification/admission state"
+    print "  products             Validate and project canonical product obligations (read-only; --root=PATH)"
     print "  support-check        Validate and render policy-required release support"
     print "  promote-check        Plan promotion from persisted candidate/admission state"
     print "  windows-local-check  Verify exact admitted local Windows RC1 artifacts"
+    print "                       --artifact-target=x86_64-pc-windows-msvc (separate from session --target)"
+    print "                       --artifact-profile=canonical-spk-v1 includes the admitted Phase4 .spk and sidecar"
     print "  withdraw-check       Validate non-destructive rollback/withdrawal"
     print ""
     print "Release policy invariants:"
@@ -122,7 +127,7 @@ fn print_plan_json():
     print "{\"output_version\":\"simple-release/v1\",\"command\":\"release plan\",\"status\":\"blocked\",\"steps\":4,\"implemented\":2,\"partial\":0,\"pending\":2,\"reason\":\"release execution evidence and the external signed review broker remain unavailable\"}"
 
 fn print_help_json():
-    print "{\"output_version\":\"simple-release/v1\",\"command\":\"release help\",\"status\":\"ok\",\"mutation\":\"none\",\"commands\":[\"plan\",\"version-check\",\"version-render-plan\",\"version-bump-plan\",\"version-bump\",\"session-register\",\"session-status\",\"session-cleanup-check\",\"session-close\",\"beta-prepare\",\"backport-check\",\"convergence-discover\",\"convergence-receipt\",\"convergence-admission\",\"self-review-plan\",\"candidate-check\",\"candidate-create\",\"candidate-status\",\"candidate-admit\",\"support-check\",\"promote-check\",\"windows-local-check\",\"withdraw-check\"]}"
+    print "{\"output_version\":\"simple-release/v1\",\"command\":\"release help\",\"status\":\"ok\",\"mutation\":\"none\",\"commands\":[\"plan\",\"version-check\",\"version-render-plan\",\"version-bump-plan\",\"version-bump\",\"session-register\",\"session-status\",\"session-cleanup-check\",\"session-close\",\"beta-prepare\",\"backport-check\",\"convergence-discover\",\"convergence-receipt\",\"convergence-admission\",\"self-review-plan\",\"candidate-check\",\"candidate-create\",\"candidate-status\",\"candidate-admit\",\"support-check\",\"products\",\"promote-check\",\"windows-local-check\",\"withdraw-check\"]}"
 
 fn arg_value(args: [text], key: text) -> text:
     val prefix = "--{key}="
@@ -862,11 +867,20 @@ fn run_promote_check(args: [text], as_json: bool) -> i64:
 fn run_windows_local_check(args: [text], as_json: bool) -> i64:
     var keys = _candidate_lookup_value_keys()
     keys.push("state-digest")
-    keys.push("target")
+    keys.push("artifact-target")
     keys.push("artifact-dir")
+    keys.push("artifact-profile")
     val args_check = _validate_command_args(args, keys, [])
     if not args_check.valid:
         return _print_release_check("windows-local-check", args_check, as_json)
+    var session_target_count = 0
+    var artifact_target_count = 0
+    for arg in args:
+        if arg.starts_with("--target="): session_target_count = session_target_count + 1
+        if arg.starts_with("--artifact-target="): artifact_target_count = artifact_target_count + 1
+    val artifact_target = arg_value(args, "artifact-target")
+    if session_target_count != 1 or artifact_target_count != 1 or artifact_target != "x86_64-pc-windows-msvc":
+        return _print_release_check("windows-local-check", ReleaseCheck(valid: false, reason: "Specify one session --target and one --artifact-target=x86_64-pc-windows-msvc"), as_json)
     val root = if arg_value(args, "root") == "": "." else: arg_value(args, "root")
     val registered = verify_registered_release_session(root, _session_from_args(args))
     if not registered.valid:
@@ -876,7 +890,13 @@ fn run_windows_local_check(args: [text], as_json: bool) -> i64:
     val observed = verify_release_session(root, _session_from_args(args))
     if not observed.valid or not status.valid or status.candidate.commit_sha != observed.current_head:
         return _print_release_check("windows-local-check", ReleaseCheck(valid: false, reason: "local Windows candidate does not match registered source HEAD"), as_json)
-    val check = check_windows_rc1_local_artifacts(root, arg_value(args, "version"), attempt, arg_value(args, "state-digest"), arg_value(args, "target"), arg_value(args, "artifact-dir"))
+    val profile = arg_value(args, "artifact-profile")
+    if profile != "" and profile != "canonical-spk-v1":
+        return _print_release_check("windows-local-check", ReleaseCheck(valid: false, reason: "unknown Windows artifact profile"), as_json)
+    val check = if profile == "canonical-spk-v1":
+        check_windows_rc1_packaged_local_artifacts(root, arg_value(args, "version"), attempt, arg_value(args, "state-digest"), artifact_target, arg_value(args, "artifact-dir"))
+    else:
+        check_windows_rc1_local_artifacts(root, arg_value(args, "version"), attempt, arg_value(args, "state-digest"), artifact_target, arg_value(args, "artifact-dir"))
     _print_release_check("windows-local-check", check, as_json)
 
 fn run_withdraw_check(args: [text], as_json: bool) -> i64:
@@ -974,6 +994,8 @@ fn run_release(args: [text]) -> i64:
             return run_candidate_status(sub_args, as_json)
         case "candidate-admit":
             return run_candidate_admit(sub_args, as_json)
+        case "products":
+            return run_release_products(sub_args, as_json)
         case "support-check":
             return run_support_check(sub_args, as_json)
         case "promote-check":

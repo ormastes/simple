@@ -97,6 +97,30 @@ pub fn data_observation_merge_v1(a: DataObservationV1, b: DataObservationV1) -> 
     merged.aux = data_metric_merge_v1(a.aux, b.aux)
     Ok(merged)
 
+const DATA_FLAG_SELECTED: u8 = 1u8
+const DATA_FLAG_EVER_SELECTED: u8 = 2u8
+const DATA_STATE_SHIFT_COUNT: i64 = 2
+const DATA_STATE_SHIFT_AUX: i64 = 5
+const DATA_STATE_MASK: i64 = 7
+
+fn data_pack_flags_v1(selected: bool, ever: bool, count_code: i64, aux_code: i64) -> u8:
+    var v: i64 = (if selected: 1 else: 0) | (if ever: 2 else: 0)
+    v = v | ((count_code & DATA_STATE_MASK) << DATA_STATE_SHIFT_COUNT)
+    v = v | ((aux_code & DATA_STATE_MASK) << DATA_STATE_SHIFT_AUX)
+    v as u8
+
+fn data_flag_selected_v1(flags: u8) -> bool:
+    (flags & DATA_FLAG_SELECTED) != 0u8
+
+fn data_flag_ever_selected_v1(flags: u8) -> bool:
+    (flags & DATA_FLAG_EVER_SELECTED) != 0u8
+
+fn data_flag_count_code_v1(flags: u8) -> i64:
+    ((flags as i64) >> DATA_STATE_SHIFT_COUNT) & DATA_STATE_MASK
+
+fn data_flag_aux_code_v1(flags: u8) -> i64:
+    ((flags as i64) >> DATA_STATE_SHIFT_AUX) & DATA_STATE_MASK
+
 pub class DataObservationAggregatorV1:
     manifest: DataSiteManifestV1
     # site_id -> table index, built once in create; record() is O(1).
@@ -105,10 +129,9 @@ pub class DataObservationAggregatorV1:
     active: bool
     drained: bool
     generation: u64
-    selected: [bool]
-    ever_selected: [bool]
-    counts: [DataMetricV1]
-    aux: [DataMetricV1]
+    flags: [u8]
+    count_vals: [u64]
+    aux_vals: [u64]
     recorded: u64
     lost: u64
     transitions: u64
@@ -120,12 +143,12 @@ impl DataObservationAggregatorV1:
             return Err(TraceFailureV1.InvalidArgument)
         if manifest.sites.len() > DATA_AGGREGATOR_MAX_SITES_V1:
             return Err(TraceFailureV1.ResourceExhausted)
-        # Four independent tables; never share one array between fields.
-        var selected: [bool] = []
-        var ever: [bool] = []
-        var counts: [DataMetricV1] = []
-        var aux: [DataMetricV1] = []
+        # Compact flat arrays: 1 byte packed flags/states + 2x u64 counters per site.
+        var flags: [u8] = []
+        var count_vals: [u64] = []
+        var aux_vals: [u64] = []
         var slots: Dict<i64, i64> = {}
+        val init_flags = data_pack_flags_v1(false, false, 2, 2)
         for i in 0..manifest.sites.len():
             val site = manifest.sites[i]
             if site.site_id == 0 or not data_observation_valid_v1(data_probe_v1(site, manifest.module_instance)):
@@ -133,39 +156,41 @@ impl DataObservationAggregatorV1:
             if slots.contains_key(site.site_id as i64):
                 return Err(TraceFailureV1.InvalidMap)
             slots[site.site_id as i64] = i
-            selected.push(false)
-            ever.push(false)
-            counts.push(data_metric_not_measured_v1())
-            aux.push(data_metric_not_measured_v1())
+            flags.push(init_flags)
+            count_vals.push(0u64)
+            aux_vals.push(0u64)
         Ok(DataObservationAggregatorV1(manifest: manifest, site_slots: slots, prepared: false, active: false,
-            drained: false, generation: 0, selected: selected, ever_selected: ever,
-            counts: counts, aux: aux, recorded: 0, lost: 0, transitions: 0, saturated: false))
+            drained: false, generation: 0, flags: flags, count_vals: count_vals,
+            aux_vals: aux_vals, recorded: 0, lost: 0, transitions: 0, saturated: false))
 
     fn site_index(site_id: u32) -> i64:
         val key = site_id as i64
         if self.site_slots.contains_key(key): self.site_slots[key] else: -1
 
-    # Validates the whole selection before changing anything.
+    # Validates the whole selection before changing anything (clear+mark in-place on pass).
     me apply_selection(selection: TraceSelectionV1) -> Result<bool, TraceFailureV1>:
         if self.manifest.sites.len() == 0:
             return Err(TraceFailureV1.InstrumentationAbsent)
         if selection.manifest_incarnation != self.manifest.manifest_incarnation:
             return Err(TraceFailureV1.InvalidMap)
-        var wanted: [bool] = []
-        for i in 0..self.manifest.sites.len():
-            wanted.push(false)
+        var matched_indices: [i64] = []
         for site in selection.sites:
             if site.module_instance != self.manifest.module_instance:
                 return Err(TraceFailureV1.InvalidMap)
             val index = self.site_index(site.site_id)
             if index < 0:
                 return Err(TraceFailureV1.InvalidMap)
-            wanted[index] = true
-        for i in 0..wanted.len():
-            if wanted[i] and not self.ever_selected[i]:
-                self.ever_selected[i] = true
-                self.counts[i] = data_metric_measured_v1(0)
-            self.selected[i] = wanted[i]
+            matched_indices.push(index)
+        for i in 0..self.flags.len():
+            self.flags[i] = self.flags[i] & (~DATA_FLAG_SELECTED)
+        for idx in matched_indices:
+            var f = self.flags[idx]
+            if not data_flag_ever_selected_v1(f):
+                f = data_pack_flags_v1(true, true, 1, data_flag_aux_code_v1(f))
+                self.count_vals[idx] = 0u64
+            else:
+                f = f | DATA_FLAG_SELECTED
+            self.flags[idx] = f
         Ok(true)
 
     me prepare(config: TraceConfigV1, selection: TraceSelectionV1) -> Result<bool, TraceFailureV1>:
@@ -217,12 +242,20 @@ impl DataObservationAggregatorV1:
         if not self.active:
             return false
         val index = self.site_index(site_id)
-        if index < 0 or not self.selected[index]:
+        if index < 0 or not data_flag_selected_v1(self.flags[index]):
             return false
-        val next = data_metric_add_v1(self.counts[index], delta)
-        if data_metric_state_code_v1(next.state) == 5:
-            self.saturated = true
-        self.counts[index] = next
+        val f = self.flags[index]
+        val state_code = data_flag_count_code_v1(f)
+        if state_code == 1:
+            if self.count_vals[index] > DATA_AGGREGATOR_U64_MAX_V1 - delta:
+                self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), 5, data_flag_aux_code_v1(f))
+                self.count_vals[index] = 0u64
+                self.saturated = true
+            else:
+                self.count_vals[index] = self.count_vals[index] + delta
+        elif state_code == 2:
+            self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), 1, data_flag_aux_code_v1(f))
+            self.count_vals[index] = delta
         self.recorded = data_next_counter_v1(self.recorded)
         true
 
@@ -230,22 +263,36 @@ impl DataObservationAggregatorV1:
         if not self.active:
             return false
         val index = self.site_index(site_id)
-        if index < 0 or not self.selected[index]:
+        if index < 0 or not data_flag_selected_v1(self.flags[index]):
             return false
-        self.aux[index] = data_metric_add_v1(self.aux[index], delta)
+        val f = self.flags[index]
+        val state_code = data_flag_aux_code_v1(f)
+        if state_code == 1:
+            if self.aux_vals[index] > DATA_AGGREGATOR_U64_MAX_V1 - delta:
+                self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), data_flag_count_code_v1(f), 5)
+                self.aux_vals[index] = 0u64
+            else:
+                self.aux_vals[index] = self.aux_vals[index] + delta
+        elif state_code == 2:
+            self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), data_flag_count_code_v1(f), 1)
+            self.aux_vals[index] = delta
         true
 
     me record_aux_unsupported(site_id: u32):
         val index = self.site_index(site_id)
-        if self.active and index >= 0 and self.selected[index]:
-            self.aux[index] = data_metric_unsupported_v1()
+        if self.active and index >= 0 and data_flag_selected_v1(self.flags[index]):
+            val f = self.flags[index]
+            self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), data_flag_count_code_v1(f), 3)
+            self.aux_vals[index] = 0u64
 
     # An admitted observation that could not be kept (e.g. a busy hook).
     me record_dropped(site_id: u32):
         val index = self.site_index(site_id)
-        if self.active and index >= 0 and self.selected[index]:
-            if data_metric_state_code_v1(self.counts[index].state) != 5:
-                self.counts[index] = data_metric_dropped_v1()
+        if self.active and index >= 0 and data_flag_selected_v1(self.flags[index]):
+            val f = self.flags[index]
+            if data_flag_count_code_v1(f) != 5:
+                self.flags[index] = data_pack_flags_v1(true, data_flag_ever_selected_v1(f), 4, data_flag_aux_code_v1(f))
+                self.count_vals[index] = 0u64
             self.lost = data_next_counter_v1(self.lost)
 
     me drain() -> Result<DataDrainV1, TraceFailureV1>:
@@ -256,17 +303,79 @@ impl DataObservationAggregatorV1:
         var records: [DataObservationV1] = []
         var unsupported: u64 = 0
         for i in 0..self.manifest.sites.len():
-            if self.ever_selected[i]:
-                if data_metric_state_code_v1(self.aux[i].state) == 3:
+            val f = self.flags[i]
+            if data_flag_ever_selected_v1(f):
+                val count_state = data_metric_state_from_code_v1(data_flag_count_code_v1(f)).unwrap_or(DataMetricStateV1.NotMeasured)
+                val aux_code = data_flag_aux_code_v1(f)
+                val aux_state = data_metric_state_from_code_v1(aux_code).unwrap_or(DataMetricStateV1.NotMeasured)
+                if aux_code == 3:
                     unsupported = data_next_counter_v1(unsupported)
                 val site = self.manifest.sites[i]
                 records.push(DataObservationV1(kind: site.kind, generation: self.generation,
                     module_instance: self.manifest.module_instance, site_id: site.site_id,
                     schema_index: site.schema_index, attr_ordinal: site.attr_ordinal, op: site.op,
-                    count: self.counts[i], aux: self.aux[i],
+                    count: DataMetricV1(state: count_state, value: self.count_vals[i]),
+                    aux: DataMetricV1(state: aux_state, value: self.aux_vals[i]),
                     # One representation per session until W3 introduces epochs.
                     representation_epoch: 0))
         val stats = TraceStatsV1(generation: self.generation, recorded: self.recorded, lost: self.lost,
             transitions: self.transitions, unsupported_sites: unsupported, queue_high_water: 0, backend_errors: 0)
         Ok(DataDrainV1(records: records, stats: stats,
             complete: self.lost == 0 and self.transitions == 0 and not self.saturated))
+
+fn _data_observation_dedup_key_v1(o: DataObservationV1) -> text:
+    "{data_observation_kind_code_v1(o.kind)}|{o.generation}|{o.module_instance}|{o.site_id}|{o.schema_index}|{o.attr_ordinal}|{data_collection_op_code_v1(o.op)}|{o.representation_epoch}"
+
+fn data_observation_dedup_compact_v1(records: [DataObservationV1]) -> Result<[DataObservationV1], text>:
+    var out: [DataObservationV1] = []
+    var slots: Dict<text, i64> = {}
+    var i = 0
+    while i < records.len():
+        val rec = records[i]
+        if not data_observation_valid_v1(rec):
+            return Err("invalid data observation in shard")
+        val key = _data_observation_dedup_key_v1(rec)
+        if slots.contains_key(key):
+            val idx = slots[key]
+            out[idx] = data_observation_merge_v1(out[idx], rec)?
+        else:
+            slots[key] = out.len()
+            out.push(rec)
+        i = i + 1
+    Ok(out)
+
+fn data_merge_worker_drains_v1(drains: [DataDrainV1]) -> Result<DataDrainV1, text>:
+    if drains.len() == 0:
+        return Err("at least one worker drain is required")
+    val generation = drains[0].stats.generation
+    var combined: [DataObservationV1] = []
+    var recorded: u64 = 0u64
+    var lost: u64 = 0u64
+    var transitions: u64 = 0u64
+    var unsupported: u64 = 0u64
+    var backend_errors: u64 = 0u64
+    var all_complete = true
+    var i = 0
+    while i < drains.len():
+        val d = drains[i]
+        if d.stats.generation != generation:
+            return Err("cannot merge worker drains from different generations")
+        for r in d.records:
+            combined.push(r)
+        recorded = recorded + d.stats.recorded
+        lost = lost + d.stats.lost
+        transitions = transitions + d.stats.transitions
+        unsupported = unsupported + d.stats.unsupported_sites
+        backend_errors = backend_errors + d.stats.backend_errors
+        all_complete = all_complete and d.complete
+        i = i + 1
+    val compacted = data_observation_dedup_compact_v1(combined)?
+    val stats = TraceStatsV1(generation: generation, recorded: recorded, lost: lost,
+        transitions: transitions, unsupported_sites: unsupported, queue_high_water: 0,
+        backend_errors: backend_errors)
+    Ok(DataDrainV1(records: compacted, stats: stats,
+        complete: all_complete and lost == 0u64 and transitions == 0u64))
+
+export DATA_AGGREGATOR_MAX_SITES_V1, DataSiteV1, DataSiteManifestV1, DataDrainV1
+export data_metric_merge_v1, data_observation_merge_v1, DataObservationAggregatorV1
+export data_observation_dedup_compact_v1, data_merge_worker_drains_v1

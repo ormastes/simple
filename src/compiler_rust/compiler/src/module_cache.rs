@@ -391,6 +391,23 @@ pub fn shared_source_seed(path: &Path, raw: String, parsed_text: &str, ast: &sim
     );
 }
 
+/// The cached parse of `path`, when it is exactly the parse of `parsed_text`:
+/// the cached file text equals `raw` and `parsed_text` is what
+/// `shared_source_for_target` parses for that text (the condition
+/// [`shared_source_seed`] fills under). Lets the JIT lane's eager reload after
+/// a deferring pass skip parsing every module a second time.
+pub fn shared_source_reuse(path: &Path, raw: &str, parsed_text: &str) -> Option<simple_parser::ast::Module> {
+    let target = crate::pipeline::cfg_strip::cfg_target();
+    let key = (normalize_path_key(path), target);
+    let hit = PARSED_SOURCE_CACHE.with(|cache| cache.borrow().get(&key))?;
+    let SharedSource::Parsed { source, ast: Ok(ast) } = hit else {
+        return None;
+    };
+    let same_text = source.as_str() == raw
+        && crate::pipeline::cfg_strip::strip_os_when_blocks(raw, &key.1).is_ok_and(|selected| selected == parsed_text);
+    same_text.then(|| (*ast).clone())
+}
+
 /// Preserve original source bytes while selecting OS branches before parsing.
 /// Callers provide the conditional-compilation target names (`cfg_target()`).
 pub fn shared_source_for_target(path: &Path, target: crate::pipeline::cfg_strip::CfgTarget) -> SharedSource {
@@ -445,10 +462,16 @@ pub fn shared_source_for_target(path: &Path, target: crate::pipeline::cfg_strip:
     entry
 }
 
+/// Cache-miss parses of [`shared_source`]. Modules the loader already parsed
+/// are seeded, so a regression to re-parsing shows up here on every platform
+/// (`[resolve-stats] shared_parses=`).
+pub(crate) static SHARED_SOURCE_PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn parse_shared_source(
     source: &str,
     target: &crate::pipeline::cfg_strip::CfgTarget,
 ) -> Result<Arc<simple_parser::ast::Module>, Arc<str>> {
+    SHARED_SOURCE_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let selected = crate::pipeline::cfg_strip::strip_os_when_blocks(source, target)
         .map_err(|error| Arc::<str>::from(error))?;
     simple_parser::Parser::new(&selected)
@@ -595,6 +618,8 @@ pub fn clear_module_cache() {
     MODULE_EXPORT_OWNERS.with(|cache| cache.borrow_mut().clear());
     MODULE_CLASSES_CACHE.with(|cache| cache.borrow_mut().clear());
     CLASS_NAME_OWNERS.with(|t| t.borrow_mut().clear());
+    ENUM_NAME_OWNERS.with(|t| t.borrow_mut().clear());
+    SHARED_ENUM_STATICS.with(|names| names.borrow_mut().clear());
     FLATTEN_OWNER_CLASSES.with(|t| t.borrow_mut().clear());
     MODULE_FUNCTIONS_CACHE.with(|cache| cache.borrow_mut().clear());
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -1105,6 +1130,7 @@ pub fn cache_module_definitions(
     classes: &HashMap<String, Arc<ClassDef>>,
     functions: &HashMap<String, Arc<FunctionDef>>,
     enums: &HashMap<String, Arc<EnumDef>>,
+    declares_class: impl Fn(&str) -> bool,
 ) {
     let key = normalize_path_key(path);
     trace!(path = ?key, classes = classes.len(), functions = functions.len(), enums = enums.len(), "Caching module definitions");
@@ -1112,8 +1138,14 @@ pub fn cache_module_definitions(
         cache.borrow_mut().insert(key.clone(), classes.clone());
     bump_registry_generation();
     });
+    // Only a class this module DECLARES makes it an owner. Its table also
+    // carries classes it merely re-exports (an `__init__.spl` bare `export
+    // Name` of a sibling); counting those made the declaring sibling, when
+    // evaluated later, the "second owner" of its own class and renamed it to
+    // an owner-exact symbol no scope table held ("class `__spl_flat_..._Name`
+    // not found in this scope").
     let owner = key.to_string_lossy();
-    for name in classes.keys() {
+    for name in classes.keys().filter(|name| declares_class(name)) {
         note_class_owner(name, &owner);
     }
     MODULE_FUNCTIONS_CACHE.with(|cache| {
@@ -1128,6 +1160,18 @@ pub fn cache_module_definitions(
         if n % interval == 0 {
             report_cache_sizes(&format!("modules={}", n));
         }
+    }
+}
+
+/// Key a module's class `name` is merged into an importer's flat class table
+/// under: its owner-exact identity when the declaring module gave it one
+/// (a second module declaring that class name), else `name`. The bare slot
+/// of the importer is never overwritten by another owner's class.
+pub fn class_slot_key(name: &str, class_def: &ClassDef) -> String {
+    if class_def.name != name && class_def.name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) {
+        class_def.name.clone()
+    } else {
+        name.to_string()
     }
 }
 
@@ -1146,7 +1190,7 @@ pub fn merge_cached_module_definitions(
     MODULE_CLASSES_CACHE.with(|cache| {
         if let Some(cached_classes) = cache.borrow().get(&key) {
             for (name, class_def) in cached_classes {
-                classes.insert(name.clone(), class_def.clone());
+                classes.insert(class_slot_key(name, class_def), class_def.clone());
             }
             found = true;
         }
@@ -1751,7 +1795,7 @@ pub fn owner_module_enum(name: &str) -> Option<Arc<EnumDef>> {
 /// Walk from the executing module (or `<entry>` at top level) through explicit
 /// `use m.{Name}` bindings to the declaring module, returning its definition.
 /// Bounded: facade chains resolve, cycles cannot hang.
-fn owner_module_def<T>(name: &str, lookup: impl Fn(&str, &str) -> Option<Arc<T>>) -> Option<Arc<T>> {
+pub(crate) fn owner_module_def<T>(name: &str, lookup: impl Fn(&str, &str) -> Option<Arc<T>>) -> Option<Arc<T>> {
     let mut owner = crate::interpreter::CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));
@@ -1806,8 +1850,90 @@ fn note_class_owner(name: &str, owner: &str) {
     });
 }
 
-fn class_name_is_shared(name: &str) -> bool {
+thread_local! {
+    /// Every owner that declares an enum of a given bare name. Separate from
+    /// `CLASS_NAME_OWNERS`: an enum and a class sharing a name never rename
+    /// one another.
+    static ENUM_NAME_OWNERS: RefCell<HashMap<String, Vec<Arc<str>>>> = RefCell::new(HashMap::new());
+    /// Bare `Type__m` names whose enum another module also declares (or an enum
+    /// and another module's class of that name): the first owner registered
+    /// them bare, so a call from a module that sees the other `Type` must
+    /// resolve through its scope instead of taking the bare entry.
+    /// Empty unless two modules declare an enum (or an enum and a class) of
+    /// one name; while non-empty, every identifier call hashes its name
+    /// against it.
+    static SHARED_ENUM_STATICS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub(crate) fn note_shared_enum_static(bare_name: String) {
+    SHARED_ENUM_STATICS.with(|names| names.borrow_mut().insert(bare_name));
+}
+
+pub(crate) fn is_shared_enum_static(name: &str) -> bool {
+    SHARED_ENUM_STATICS.with(|names| {
+        let names = names.borrow();
+        !names.is_empty() && names.contains(name)
+    })
+}
+
+/// Whether any enum static is shared (see `SHARED_ENUM_STATICS`).
+pub(crate) fn shared_enum_statics_present() -> bool {
+    SHARED_ENUM_STATICS.with(|names| !names.borrow().is_empty())
+}
+
+/// Record `owner` as a declarer of enum `name`.
+pub(crate) fn note_enum_owner(name: &str, owner: &str) {
+    ENUM_NAME_OWNERS.with(|t| {
+        let mut t = t.borrow_mut();
+        let owners = t.entry(name.to_owned()).or_default();
+        if !owners.iter().any(|o| **o == *owner) {
+            owners.push(Arc::from(owner));
+        }
+    });
+}
+
+/// Whether a module other than `owner` already declared an enum named `name`.
+pub(crate) fn enum_name_owned_elsewhere(name: &str, owner: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o != *owner)))
+}
+
+/// Whether any module is recorded as declaring an enum named `name`.
+pub(crate) fn enum_name_declared(name: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().contains_key(name))
+}
+
+/// Whether `owner` is recorded as a declarer of enum `name`.
+pub(crate) fn enum_declared_by(name: &str, owner: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o == *owner)))
+}
+
+/// Prefix the statics of `owner`'s enum `name` register under (`<key>__m`):
+/// the bare name for the first recorded declarer, unless another module's
+/// class of that name already holds it; the owner identity otherwise. Record
+/// `owner` with `note_enum_owner` first. Independent of where the enum or an
+/// `impl` of it sits in its file.
+pub(crate) fn enum_static_key(name: &str, owner: &str) -> String {
+    let first_owner = ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).and_then(|owners| owners.first().cloned()));
+    if first_owner.is_some_and(|first| *first != *owner) || class_name_owned_elsewhere(name, owner) {
+        crate::interpreter::flatten_owner_mangled_name(owner, name)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Whether several modules declare an enum named `name`.
+pub(crate) fn enum_name_is_shared(name: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
+}
+
+pub(crate) fn class_name_is_shared(name: &str) -> bool {
     CLASS_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
+}
+
+/// Whether a module other than `owner` already declared a class named `name`
+/// (the lazily evaluated module is then the second owner of that name).
+pub(crate) fn class_name_owned_elsewhere(name: &str, owner: &str) -> bool {
+    CLASS_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o != *owner)))
 }
 
 /// Drop every owner for which `keep` is false (mirrors a selective cache clear).
@@ -1884,12 +2010,17 @@ pub fn record_flattened_owner_class(class_def: &Arc<ClassDef>) {
 
 fn record_owner_class(owner: Arc<str>, class_def: &Arc<ClassDef>) {
     bump_registry_generation();
-    note_class_owner(&class_def.name, &owner);
+    // A class renamed to its owner-exact symbol (same-named classes of
+    // several flattened modules) is still written by its own module under the
+    // source name, so the owner walk indexes it by that name and hands back
+    // the renamed definition.
+    let source_name = crate::interpreter::flatten_owner_source_name(&class_def.name);
+    note_class_owner(source_name, &owner);
     FLATTEN_OWNER_CLASSES.with(|t| {
         t.borrow_mut()
             .entry(owner)
             .or_default()
-            .insert(class_def.name.clone(), Arc::clone(class_def));
+            .insert(source_name.to_string(), Arc::clone(class_def));
     });
 }
 
@@ -1933,6 +2064,14 @@ pub fn clear_entry_owner_classes() {
         t.borrow_mut().remove(ENTRY_OWNER);
     });
     retain_class_owners(|owner| owner != ENTRY_OWNER);
+    // The entry's enums too: the next entry records its own.
+    ENUM_NAME_OWNERS.with(|t| {
+        let mut t = t.borrow_mut();
+        for owners in t.values_mut() {
+            owners.retain(|o| **o != *ENTRY_OWNER);
+        }
+        t.retain(|_, owners| !owners.is_empty());
+    });
 }
 
 /// After an `impl` block enriched a class definition (`Arc::make_mut` gave
@@ -1958,7 +2097,7 @@ pub fn refresh_cached_class(prior: &Arc<ClassDef>, enriched: &Arc<ClassDef>) {
     });
     FLATTEN_OWNER_CLASSES.with(|t| {
         for owner_classes in t.borrow_mut().values_mut() {
-            if let Some(slot) = owner_classes.get_mut(&enriched.name) {
+            if let Some(slot) = owner_classes.get_mut(crate::interpreter::flatten_owner_source_name(&enriched.name)) {
                 if Arc::ptr_eq(slot, prior) {
                     *slot = Arc::clone(enriched);
                 }
@@ -2010,7 +2149,12 @@ fn current_owner() -> Arc<str> {
 /// order. Two slots that hold the same allocation or the same owner count
 /// once (identity, never a structural `ClassDef` compare). Memoised per
 /// generation: a hit is one hash probe plus an `Arc` clone.
-fn owned_class_candidates(name: &str) -> Arc<[(Arc<str>, Arc<ClassDef>)]> {
+///
+/// `pub(crate)` for the tier-shim exemption in
+/// `interpreter_call::provable_class_rejection` (runtime-tier shim modules
+/// re-declare byte-identical struct families; the exemption needs each
+/// definition's owner path and a pairwise layout comparison).
+pub(crate) fn owned_class_candidates(name: &str) -> Arc<[(Arc<str>, Arc<ClassDef>)]> {
     let generation = registry_generation();
     let hit = CANDIDATES_CACHE.with(|c| {
         c.borrow()
@@ -2076,6 +2220,134 @@ fn scoped_walk(owner: &Arc<str>, name: &str) -> Option<Arc<ClassDef>> {
     answer
 }
 
+thread_local! {
+    /// Set once a flattened unit renamed same-named classes to owner-exact
+    /// symbols (`interpreter_eval::evaluate_module_items`); gates the
+    /// identifier / namespace-member probes below so units without such a
+    /// collision pay one `Cell` load.
+    static OWNER_QUALIFIED_CLASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set once ANY class got an owner-exact identity (flattened census or a
+    /// lazily loaded second owner); gates the per-call owner-exact checks.
+    static RENAMED_CLASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whole-module imports of the flattened unit: importer owner -> local
+    /// namespace name -> source owner (`__simple_flatten_module_namespace__=`).
+    static FLATTEN_MODULE_NAMESPACES: RefCell<HashMap<Arc<str>, HashMap<String, Arc<str>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Arm the owner-qualified class probes and record the unit's whole-module
+/// import namespaces (`(importer, local, source_owner)`).
+pub(crate) fn enable_owner_qualified_classes<'a>(namespaces: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+    OWNER_QUALIFIED_CLASSES.with(|flag| flag.set(true));
+    note_renamed_class();
+    FLATTEN_MODULE_NAMESPACES.with(|table| {
+        let mut table = table.borrow_mut();
+        for (importer, local, source) in namespaces {
+            // Marker owners are already `normalize_path_key` strings (or `<entry>`).
+            table.entry(Arc::<str>::from(importer)).or_default().insert(local.to_string(), Arc::<str>::from(source));
+        }
+    });
+}
+
+/// Whether any flattened unit renamed a class for a same-name collision (the
+/// identifier hooks are skipped entirely otherwise).
+#[inline]
+pub fn owner_qualified_classes_enabled() -> bool {
+    OWNER_QUALIFIED_CLASSES.with(|flag| flag.get())
+}
+
+/// Record that a class got an owner-exact identity.
+pub(crate) fn note_renamed_class() {
+    RENAMED_CLASSES.with(|flag| flag.set(true));
+}
+
+/// Whether any class got an owner-exact identity in this process (monotonic:
+/// lazily loaded modules outlive `clear_interpreter_state`).
+#[inline]
+pub(crate) fn renamed_classes_present() -> bool {
+    RENAMED_CLASSES.with(|flag| flag.get())
+}
+
+/// Forget the owner-qualified class state (a fresh interpreter run).
+pub(crate) fn clear_owner_qualified_classes() {
+    OWNER_QUALIFIED_CLASSES.with(|flag| flag.set(false));
+    FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow_mut().clear());
+}
+
+fn owner_qualified_symbol(def: &ClassDef, local: &str) -> Option<String> {
+    (def.name != local && def.name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX)).then(|| def.name.clone())
+}
+
+/// Owner-exact class symbol a bare (or aliased) name denotes in the executing
+/// module, when that class was renamed for a same-name collision. A local
+/// name such as `Legacy` in `use pb.Thing as Legacy` is otherwise bound to the
+/// source module's bare `Thing` constructor, which the scope walk would then
+/// re-resolve from the importer (owner decision 2026-11-27: classes are
+/// identified by their owner module).
+pub fn owner_qualified_class_symbol(name: &str) -> Option<String> {
+    if !OWNER_QUALIFIED_CLASSES.with(|flag| flag.get()) {
+        return None;
+    }
+    let owner = current_owner();
+    scoped_walk(&owner, name).and_then(|def| owner_qualified_symbol(&def, name))
+}
+
+/// Whether a value whose class identity is `instance` is an instance of the
+/// type spelled `type_name` in the executing module (patterns, typed match
+/// arms, overload scoring). An owner-exact identity (`__spl_flat_...__Thing`)
+/// satisfies `Thing` -- or a local alias of it -- when that name denotes
+/// exactly this class in the executing module's scope. With no scope answer a
+/// SHARED name fails closed (the module imported no owner of it, so the bare
+/// name cannot denote this class); a single owner resolves through the flat
+/// table by its source name.
+pub fn class_identity_matches(instance: &str, type_name: &str) -> bool {
+    if instance == type_name {
+        // A bare identity is this module's `type_name` only when the name has
+        // one owner, or the scope resolves it to the bare (unrenamed) class --
+        // never when the scope denotes another module's renamed class.
+        if !class_name_is_shared(type_name) {
+            return true;
+        }
+        return scoped_walk(&current_owner(), type_name).is_none_or(|def| def.name == type_name);
+    }
+    if !instance.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) {
+        return false;
+    }
+    let source = crate::interpreter::flatten_owner_source_name(instance);
+    match scoped_walk(&current_owner(), type_name) {
+        Some(def) => def.name == instance,
+        // Fail closed on a shared name the executing module never bound:
+        // accepting the owner-exact instance by source name alone let a
+        // module that imported no owner of the name match another module's
+        // class (bug interpreter_class_identity_no_scope_fallback_fail_open_2026_11_27).
+        None => !class_name_is_shared(type_name) && source == type_name,
+    }
+}
+
+/// Run `f` with `owner` as the executing module (the declaring module of a
+/// candidate whose parameter types are being scored).
+pub(crate) fn with_exec_owner<R>(owner: Option<Arc<str>>, f: impl FnOnce() -> R) -> R {
+    let Some(owner) = owner else {
+        return f();
+    };
+    let saved = crate::interpreter::CURRENT_EXEC_MODULE.with(|c| c.replace(Some(owner)));
+    let result = f();
+    crate::interpreter::CURRENT_EXEC_MODULE.with(|c| *c.borrow_mut() = saved);
+    result
+}
+
+/// Owner-exact class symbol for `ns.Name` where `ns` is a whole-module
+/// import of the executing module and `Name` a renamed class of that module.
+pub fn owner_qualified_namespace_class_symbol(namespace: &str, name: &str) -> Option<String> {
+    if !OWNER_QUALIFIED_CLASSES.with(|flag| flag.get()) {
+        return None;
+    }
+    let owner = current_owner();
+    let source = FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&owner)?.get(namespace).cloned())?;
+    let def = FLATTEN_OWNER_CLASSES.with(|t| t.borrow().get(&source).and_then(|m| m.get(name).cloned()))?;
+    owner_qualified_symbol(&def, name)
+}
+
 /// Resolve a bare class name the way the SOURCE module sees it:
 ///
 /// 1. the executing module's own definition, or the one its `use m.{Name}`
@@ -2097,6 +2369,11 @@ pub fn resolve_class_in_scope(
     if let Some(def) = scoped_walk(&owner, name) {
         return Ok(Some(def));
     }
+    // The caller's `name` is an enum another module's class shares the name
+    // with: no class is in scope, so `Name.m(..)` reaches the enum's statics.
+    if enum_name_declared(name) && owner_module_enum(name).is_some() {
+        return Ok(None);
+    }
     if !class_name_is_shared(name) {
         // One owner at most: the flat table, else that owner's definition
         // (an import path that did not merge the class into the caller's
@@ -2105,6 +2382,16 @@ pub fn resolve_class_in_scope(
             .get(name)
             .cloned()
             .or_else(|| owned_class_candidates(name).first().map(|(_, d)| Arc::clone(d))));
+    }
+    // A runtime (block-scoped / lazily loaded) `use m.{Name}` binds the
+    // constructor into the flat global surface but records no owner binding,
+    // so the walk above dead-ends and this name would read as "not imported
+    // by" the executing module. That constructor IS the import: resolve the
+    // identity it denotes, accepting only the definition whose identity still
+    // matches it -- a flat slot overtaken by a different identity keeps the
+    // ambiguity error below.
+    if let Some(def) = runtime_imported_class(classes, name) {
+        return Ok(Some(def));
     }
     let candidates = owned_class_candidates(name);
     if *DBG_COLLISION {
@@ -2128,6 +2415,24 @@ pub fn resolve_class_in_scope(
     }
 }
 
+/// The class denoted by a runtime-imported constructor bound under `name` in
+/// the flat global surface. Block-scoped and lazily loaded `use` statements
+/// (`load_and_merge_module`) unpack the imported constructor into
+/// `MODULE_GLOBALS` and the local env without an owner binding, so a shared
+/// bare name imported that way dead-ends the owner walk. `class_name` is
+/// owner-exact for a renamed (second-owner) class and bare for the first
+/// owner, and each import merged the matching definition into the caller's
+/// flat class table -- so the flat slot the import wrote answers exactly,
+/// while a slot since overtaken by a different identity is rejected.
+fn runtime_imported_class(classes: &HashMap<String, Arc<ClassDef>>, name: &str) -> Option<Arc<ClassDef>> {
+    let bound = crate::interpreter::MODULE_GLOBALS.with(|globals| globals.borrow().get(name).cloned())?;
+    let Value::Constructor { class_name } = bound else {
+        return None;
+    };
+    let def = classes.get(&class_name)?;
+    (def.name == class_name).then(|| Arc::clone(def))
+}
+
 /// Resolve the class of a live instance. A `Value::Object` carries only its
 /// bare class name, so when same-named classes are loaded the instance's own
 /// field set is the tie-breaker: the definition whose declared fields are
@@ -2140,8 +2445,21 @@ pub fn resolve_class_for_instance<V>(
     name: &str,
     fields: &HashMap<String, V>,
 ) -> Option<Arc<ClassDef>> {
+    // An instance carries its class IDENTITY. An owner-exact identity
+    // (`__spl_flat_...`) names exactly one definition; a bare-named instance
+    // is never an instance of a definition that has an owner-exact identity.
+    if name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) {
+        return classes.get(name).cloned().or_else(|| {
+            let source = crate::interpreter::flatten_owner_source_name(name);
+            owned_class_candidates(source)
+                .iter()
+                .find(|(_, d)| d.name == name)
+                .map(|(_, d)| Arc::clone(d))
+        });
+    }
     let owner = current_owner();
-    let walked = scoped_walk(&owner, name);
+    let same_identity = |def: &Arc<ClassDef>| !def.name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX);
+    let walked = scoped_walk(&owner, name).filter(same_identity);
     if !class_name_is_shared(name) {
         return walked.or_else(|| classes.get(name).cloned());
     }
@@ -2151,15 +2469,16 @@ pub fn resolve_class_for_instance<V>(
     if let Some(def) = walked.as_ref().filter(|d| fields_match(d)) {
         return Some(Arc::clone(def));
     }
-    let flat = classes.get(name).cloned();
+    let flat = classes.get(name).cloned().filter(same_identity);
     if let Some(def) = flat.as_ref().filter(|d| fields_match(d)) {
         return Some(Arc::clone(def));
     }
     let candidates = owned_class_candidates(name);
-    if let Some((_, def)) = candidates.iter().find(|(_, d)| fields_match(d)) {
+    let mut same = candidates.iter().filter(|(_, d)| same_identity(d));
+    if let Some((_, def)) = same.clone().find(|(_, d)| fields_match(d)) {
         return Some(Arc::clone(def));
     }
-    walked.or(flat).or_else(|| candidates.first().map(|(_, d)| Arc::clone(d)))
+    walked.or(flat).or_else(|| same.next().map(|(_, d)| Arc::clone(d)))
 }
 
 /// [`resolve_class_for_instance`] for a method receiver's `self` table. A
@@ -2345,6 +2664,17 @@ mod class_collision_tests {
         let got = with_exec_module(Some(use_a), || resolve_class_in_scope(&scope, "Vec3"));
         assert!(Arc::ptr_eq(&got.unwrap().unwrap(), &a));
         uncache(&[geo_a, geo_b, use_a]);
+    }
+
+    #[test]
+    fn enum_and_class_census_are_independent() {
+        note_enum_owner("CensusColor", "/census/enum.spl");
+        assert!(!class_name_owned_elsewhere("CensusColor", "/census/class.spl"));
+        note_class_owner("CensusShape", "/census/class.spl");
+        assert!(!enum_name_owned_elsewhere("CensusShape", "/census/enum.spl"));
+        assert!(enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
+        clear_module_cache();
+        assert!(!enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
     }
 
     #[test]

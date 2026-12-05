@@ -17,6 +17,7 @@ use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is 
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_lowering.type_aliases.*
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
@@ -52,7 +53,90 @@ fn unannotated_dict_global_type(value: Expr, span: Span) -> HirType?:
             Some(HirType(kind: HirTypeKind.Dict(HirType(kind: HirTypeKind.Any, span: span), HirType(kind: HirTypeKind.Any, span: span)), span: span))
         case _: None
 
+fn hir_is_builtin_type_name(name: text) -> bool:
+    """Built-in type names derived from the compiler primitive and semantic
+    type tables (20.hir/hir_lowering/types.spl and Rust TypeRegistry::new()).
+    Declaring a user type with any of these names is a compile error per
+    owner decision 2026-11-29."""
+    match name:
+        case "void" | "Void" | "bool" | "Bool": true
+        case "i8" | "i16" | "i32" | "i64" | "int" | "Int": true
+        case "u8" | "u16" | "u32" | "u64": true
+        case "f16" | "f32" | "f64" | "float" | "Float": true
+        case "str" | "Str" | "text" | "String": true
+        case "nil" | "Nil" | "any" | "Any" | "char": true
+        case "unit" | "usize" | "isize" | "u128" | "i128": true
+        case "Option" | "Result" | "Dict" | "Self": true
+        case _: false
+
+fn hir_is_canonical_stdlib_builtin_definition(filename: text, name: text) -> bool:
+    val norm = filename.replace("\\", "/")
+    if name == "Option":
+        return norm.ends_with("core/option.spl") or norm.ends_with("core.option")
+    if name == "Result":
+        return norm.ends_with("core/result.spl") or norm.ends_with("core.result")
+    if name == "text":
+        return norm.ends_with("core/string_core.spl") or norm.ends_with("core.string_core")
+    false
+
 impl HirLowering:
+    me check_not_builtin_type_name(kind: text, name: text, span: Span):
+        if not hir_is_builtin_type_name(name):
+            return
+        if hir_is_canonical_stdlib_builtin_definition(self.module_filename, name):
+            return
+        self.error("cannot declare {kind} `{name}`: `{name}` is a built-in type name and cannot be shadowed", span)
+
+    me validate_user_type_declarations_v1(module: ParserModule):
+        val decl_span = Span.empty()
+        val module_classes = module.classes
+        var cls_keys = module_classes.keys()
+        cls_keys.sort()
+        var idx = 0
+        while idx < cls_keys.len():
+            self.check_not_builtin_type_name("class", cls_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_structs = module.structs
+        var str_keys = module_structs.keys()
+        str_keys.sort()
+        idx = 0
+        while idx < str_keys.len():
+            self.check_not_builtin_type_name("struct", str_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_enums = module.enums
+        var enum_keys = module_enums.keys()
+        enum_keys.sort()
+        idx = 0
+        while idx < enum_keys.len():
+            self.check_not_builtin_type_name("enum", enum_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_bitfields = module.bitfields
+        var bf_keys = module_bitfields.keys()
+        bf_keys.sort()
+        idx = 0
+        while idx < bf_keys.len():
+            self.check_not_builtin_type_name("bitfield", bf_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_traits = module.traits
+        var trait_keys = module_traits.keys()
+        trait_keys.sort()
+        idx = 0
+        while idx < trait_keys.len():
+            self.check_not_builtin_type_name("trait", trait_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_type_aliases = module.type_aliases
+        var alias_keys = module_type_aliases.keys()
+        alias_keys.sort()
+        idx = 0
+        while idx < alias_keys.len():
+            self.check_not_builtin_type_name("type", alias_keys[idx], decl_span)
+            idx = idx + 1
+
     me bootstrap_flat_error_expr(kind_label: text, index: i64, span: Span) -> HirExpr:
         # Mirror flat_bridge_report_unhandled_node's fail-closed policy: record
         # a real lowering diagnostic and return an explicit unsupported marker,
@@ -284,9 +368,13 @@ impl HirLowering:
         while idx < alias_keys.len():
             val name = alias_keys[idx]
             val alias_decl: ParserTypeAlias = module_type_aliases[name]
-            val alias_id = self.symbols.define(name, SymbolKind.TypeAlias, nil, decl_span, decl_visibility, false, mod_name)
-            self.bind_source_declaration_origin_v1(source_intents, alias_id, "type_alias", name)
-            self.register_type_alias_template(alias_id, alias_decl.type_, alias_decl.type_params, self.module_filename)
+            val alias_id = self.define_own_module_type(name, SymbolKind.TypeAlias, decl_span, decl_visibility, mod_name)
+            var is_own_alias = false
+            if val alias_sym = self.symbols.get_symbol_raw(alias_id.id):
+                is_own_alias = alias_sym.kind == SymbolKind.TypeAlias
+            if is_own_alias:
+                self.bind_source_declaration_origin_v1(source_intents, alias_id, "type_alias", name)
+                self.register_type_alias_template(alias_id, alias_decl.type_, alias_decl.type_params, self.module_filename)
             idx = idx + 1
 
         # ParserFunction, module-constant, and impl signatures are pre-declared
@@ -352,6 +440,10 @@ impl HirLowering:
                 constant_type = Some(self.lower_type(constant.type_))
             else:
                 constant_type = unannotated_dict_global_type(constant.value, decl_span)
+                if constant_type.is_none():
+                    val shape_t = self.unannotated_const_type(constant.value, decl_span)
+                    if hir_const_type_settled(shape_t):
+                        constant_type = Some(shape_t)
             val declared_constant = self.symbols.define(name, SymbolKind.Const, constant_type, decl_span, decl_visibility, false, mod_name)
             self.bind_source_declaration_origin_v1(source_intents, declared_constant, "constant", name)
             if not constant.is_mutable:
@@ -442,6 +534,10 @@ impl HirLowering:
                     method_type = self.declared_callable_type(method, owner_context)
                 val declared_method = self.symbols.define(symbol_name, symbol_kind, method_type, decl_span, decl_visibility, false, mod_name)
                 self.record_call_arity_row(declared_method.id, method, not method.is_static)
+                if method.is_mutable and not method.is_static:
+                    self.mutable_method_symbols[declared_method.id] = true
+                    if owner_name != "":
+                        self.mutable_method_keys[owner_name + "::" + name] = true
                 mi = mi + 1
             if impl_.has_trait_:
                 val trait_name = parser_type_kind_named_name(impl_.trait_.kind)
@@ -471,6 +567,10 @@ impl HirLowering:
                                 method_type = self.declared_callable_type(trait_method, owner_context)
                             val declared_default = self.symbols.define(method_symbol, symbol_kind, method_type, decl_span, decl_visibility, false, mod_name)
                             self.record_call_arity_row(declared_default.id, trait_method, not trait_method.is_static)
+                            if trait_method.is_mutable and not trait_method.is_static:
+                                self.mutable_method_symbols[declared_default.id] = true
+                                if owner_name != "":
+                                    self.mutable_method_keys[owner_name + "::" + name] = true
                 else:
                     pass
             self.current_method_self_type = previous_impl_self_type

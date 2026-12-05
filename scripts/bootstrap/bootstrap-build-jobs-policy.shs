@@ -23,8 +23,30 @@ bootstrap_build_jobs_validate_uint() {
 }
 
 bootstrap_build_jobs_detect_host_cpus() {
-  bbj_host=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+  bbj_host=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
   case "$bbj_host" in ''|*[!0-9]*|0) bbj_host=1 ;; esac
+  bbj_cg_fs=${BOOTSTRAP_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  bbj_cg_self=${BOOTSTRAP_CGROUP_SELF:-/proc/self/cgroup}
+  if [ -r "$bbj_cg_self" ] && { [ -z "${BOOTSTRAP_MEMINFO_PATH+x}" ] || [ -n "${BOOTSTRAP_CGROUP_SELF:-}${BOOTSTRAP_CGROUP_FS_ROOT:-}" ]; }; then
+    bbj_cg_rel=$(sed -n 's/^0:://p' "$bbj_cg_self" 2>/dev/null | head -n 1)
+    while [ -n "$bbj_cg_rel" ]; do
+      case "$bbj_cg_rel" in /*) ;; *) break ;; esac
+      if [ -r "$bbj_cg_fs$bbj_cg_rel/cpu.max" ]; then
+        read -r bbj_q bbj_p <"$bbj_cg_fs$bbj_cg_rel/cpu.max" 2>/dev/null || { bbj_q=; bbj_p=; }
+        case "$bbj_q:$bbj_p" in
+          *[!0-9:]*|:*|*:|0:*|*:0) ;;
+          *)
+            bbj_q_cpus=$(( (bbj_q + bbj_p - 1) / bbj_p ))
+            [ "$bbj_q_cpus" -ge 1 ] || bbj_q_cpus=1
+            [ "$bbj_q_cpus" -lt "$bbj_host" ] && bbj_host=$bbj_q_cpus
+            ;;
+        esac
+      fi
+      [ "$bbj_cg_rel" = "/" ] && break
+      bbj_cg_parent=${bbj_cg_rel%/*}
+      bbj_cg_rel=${bbj_cg_parent:-/}
+    done
+  fi
   printf '%s\n' "$bbj_host"
 }
 
@@ -43,10 +65,10 @@ bootstrap_build_jobs_resolve() {
   bbj_source=${2:-default}
   bbj_host=${3:-}
   # Ceiling precedence: explicit arg > SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS >
-  # host config max_build_jobs > built-in 16.
+  # host config max_build_jobs > BOOTSTRAP_BUILD_JOBS_HARD_MAX (80).
   bbj_ceiling=${4:-${SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS:-}}
   [ -n "$bbj_ceiling" ] || bbj_ceiling=${SIMPLE_HOST_MAX_BUILD_JOBS:-$(bootstrap_build_jobs_host_config max_build_jobs)}
-  [ -n "$bbj_ceiling" ] || bbj_ceiling=16
+  [ -n "$bbj_ceiling" ] || bbj_ceiling=$BOOTSTRAP_BUILD_JOBS_HARD_MAX
 
   case "$bbj_source" in default|env|cli) ;; *)
     echo "error: build jobs source must be default, env, or cli" >&2
@@ -70,8 +92,8 @@ bootstrap_build_jobs_resolve() {
       }
       bbj_requested=default; bbj_desired=1
       ;;
-    auto|min|minimal|minimum) bbj_desired=1 ;;
-    full) bbj_desired=$bbj_host; bbj_symbolic_clamp=1 ;;
+    min|minimal|minimum) bbj_desired=1 ;;
+    auto|full) bbj_desired=$bbj_host; bbj_symbolic_clamp=1 ;;
     half)
       bbj_desired=$((bbj_host / 2))
       [ "$bbj_desired" -ge 1 ] || bbj_desired=1
@@ -233,6 +255,40 @@ bootstrap_build_jobs_memory_sample() {
   if [ -z "$bbj_avail_kb" ]; then
     bbj_avail_kb=$(bootstrap_build_jobs_available_kib_fallback)
     case "$bbj_avail_kb" in ''|*[!0-9]*) bbj_avail_kb="" ;; esac
+  fi
+  # Bound by live cgroup v2/v1 memory spare so a host-wide MemAvailable does not
+  # over-admit workers inside a MemoryMax container or systemd scope.
+  bbj_cg_fs=${BOOTSTRAP_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  bbj_cg_self=${BOOTSTRAP_CGROUP_SELF:-/proc/self/cgroup}
+  if [ -r "$bbj_cg_self" ] && { [ -z "${BOOTSTRAP_MEMINFO_PATH+x}" ] || [ -n "${BOOTSTRAP_CGROUP_SELF:-}${BOOTSTRAP_CGROUP_FS_ROOT:-}" ]; }; then
+    bbj_cg_spare_kb=
+    bbj_cg_rel=$(sed -n 's/^0:://p' "$bbj_cg_self" 2>/dev/null | head -n 1)
+    while [ -n "$bbj_cg_rel" ]; do
+      case "$bbj_cg_rel" in /*) ;; *) break ;; esac
+      if [ -r "$bbj_cg_fs$bbj_cg_rel/memory.max" ] && [ -r "$bbj_cg_fs$bbj_cg_rel/memory.current" ]; then
+        bbj_cmax=$(cat "$bbj_cg_fs$bbj_cg_rel/memory.max" 2>/dev/null || :)
+        bbj_ccur=$(cat "$bbj_cg_fs$bbj_cg_rel/memory.current" 2>/dev/null || :)
+        case "$bbj_cmax:$bbj_ccur" in
+          *[!0-9:]*|:*|*:) ;;
+          *)
+            if [ "$bbj_cmax" -gt "$bbj_ccur" ]; then
+              bbj_c_kb=$(( (bbj_cmax - bbj_ccur) / 1024 ))
+            else
+              bbj_c_kb=0
+            fi
+            [ -z "$bbj_cg_spare_kb" ] || [ "$bbj_c_kb" -lt "$bbj_cg_spare_kb" ] && bbj_cg_spare_kb=$bbj_c_kb
+            ;;
+        esac
+      fi
+      [ "$bbj_cg_rel" = "/" ] && break
+      bbj_cg_parent=${bbj_cg_rel%/*}
+      bbj_cg_rel=${bbj_cg_parent:-/}
+    done
+    if [ -n "$bbj_cg_spare_kb" ]; then
+      if [ -z "$bbj_avail_kb" ] || [ "$bbj_cg_spare_kb" -lt "$bbj_avail_kb" ]; then
+        bbj_avail_kb=$bbj_cg_spare_kb
+      fi
+    fi
   fi
   return 0
 }

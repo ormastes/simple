@@ -1,6 +1,8 @@
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
 
+val _WM_TRACE: bool = false
+
 impl DesktopShell:
     me run(executor: Engine2dWmFrameExecutor):
         """Main desktop shell loop.
@@ -12,7 +14,9 @@ impl DesktopShell:
         self.compositor.running = true
         while self.compositor.running:
             self.drain_wm_actions()
+            self._snapshot_tracked_surfaces()
             self.compositor.handle_input()
+            self._sync_compositor_transitions()
             self.handle_pending_wm_pointer_step()
             self.handle_pending_shell_input(false)
             self.reconcile_dead_process_windows()
@@ -23,7 +27,8 @@ impl DesktopShell:
 
         Apps that own the remote-window protocol publish their surface through
         WmService. Other successful launches are materialized immediately as a
-        compositor-owned surface. A failed launch leaves no visible window.
+        compositor-owned surface. Built-in primitive tools materialize as
+        interactive GUI/document windows when no external binary is present.
         """
         if not self.launcher_initialized:
             launcher_init()
@@ -33,8 +38,31 @@ impl DesktopShell:
             log_info("[desktop] " + "[shell] launched (baremetal): {name} pid={pid}")
             if not self.materialize_process_launch(name, pid.to_u64()):
                 log_info("[desktop] " + "[shell] baremetal materialization failed for {name} pid={pid}")
+        elif self.open_builtin_primitive_tool(name):
+            log_info("[desktop] " + "[shell] opened built-in primitive tool: {name}")
         else:
             log_info("[desktop] " + "[shell] launcher launch failed for {name}; no window created")
+
+    me admit_dirty_frame_damage(scene_revision: i64, taskbar_revision: i64):
+        """Admit dirty window/workspace damage into WmService before frame present."""
+        var dirty_count: i64 = 0
+        var first_dirty: u64 = 0u64
+        var second_dirty: u64 = 0u64
+        for s in self.compositor.surfaces:
+            if s.dirty:
+                if dirty_count == 0:
+                    first_dirty = s.id.to_u64()
+                elif dirty_count == 1:
+                    second_dirty = s.id.to_u64()
+                dirty_count = dirty_count + 1
+        if dirty_count == 1:
+            val _d = self._admit_wm_window_damage(first_dirty, 0u64, "dirty-window-present")
+        elif dirty_count == 2:
+            val _d = self._admit_wm_window_damage(first_dirty, second_dirty, "dirty-windows-present")
+        elif dirty_count > 2:
+            val _d = self._admit_wm_full_damage("dirty-workspace-present")
+        elif scene_revision != self.last_rendered_scene_revision or taskbar_revision != self.last_rendered_taskbar_revision:
+            val _d = self._admit_wm_full_damage("workspace-transition-present")
 
     me render_baremetal_frame(executor: Engine2dWmFrameExecutor) -> i64:
         """Render one authoritative WM snapshot through Draw IR + Engine2D."""
@@ -53,9 +81,10 @@ impl DesktopShell:
         if _WM_TRACE: serial_println("[wm-render-step] at=scene-revision")
         val scene_revision = self.runtime_scene_revision()
         if _WM_TRACE: serial_println("[wm-render-step] at=taskbar-revision")
-        val taskbar_revision = self.runtime_taskbar_revision()
+        val taskbar_revision = simpleos_runtime_taskbar_revision(taskbar, self.clock_text)
         if _WM_TRACE: serial_println("[wm-render-step] at=content-frames scene_revision={scene_revision}")
         val content_frames = self.runtime_content_frames(scene_revision)
+        self.admit_dirty_frame_damage(scene_revision, taskbar_revision)
         if _WM_TRACE: serial_println("[wm-render-step] at=executor-render")
         val rendered_revision = executor.render(scene, taskbar, content_frames, scene_revision, taskbar_revision, self.clock_text)
         if _WM_TRACE: serial_println("[wm-render-step] at=done rendered={rendered_revision}")
@@ -168,6 +197,7 @@ impl DesktopShell:
             # discardable copies, so the PS/2 poll's pending_fullscreen_
             # sequence write was lost and F11 never correlated (proven live).
             # Mutate a local handle and commit it back on any input.
+            self._snapshot_tracked_surfaces()
             var input_compositor = self.compositor
             if val event = backend_event:
                 input_compositor.apply_polled_input_backend_event(event)
@@ -269,6 +299,7 @@ impl DesktopShell:
                 remote_text_shift = input_compositor.pending_wm_text_shift
                 input_compositor.pending_wm_text_valid = false
             self.compositor = input_compositor
+            self._sync_compositor_transitions()
             self.drain_wm_actions()
             self.handle_pending_wm_pointer_step()
             # drain_wm_actions may close, minimize, or refocus a surface after
@@ -401,29 +432,36 @@ impl DesktopShell:
 
     me runtime_content_frames(scene_revision: i64) -> [WmContentFrame]:
         var frames: [WmContentFrame] = []
-        for surface in self.compositor.surfaces:
+        # Stage3 materializes `self.compositor.method()` receivers as
+        # discardable copies (same pattern as line 196); keep gui_content_engines
+        # in a local handle during the render pass and commit it back once.
+        var compositor = self.compositor
+        var gui_engines = compositor.gui_content_engines
+        var touched_gui_engines = false
+        for surface in compositor.surfaces:
             if surface.visible:
                 val content_w = surface.width - 8
                 val content_h = surface.height - 36
                 if content_w > 0 and content_h > 0:
                     if surface.content_kind == WM_CONTENT_KIND_GUI_SESSION:
-                        val registry_index = self.compositor.gui_content_index(
+                        val registry_index = compositor.gui_content_index(
                             surface.content_handle
                         )
                         if registry_index >= 0:
                             var session = UISession.new(
-                                self.compositor.gui_content_trees[registry_index]
+                                compositor.gui_content_trees[registry_index]
                             )
-                            val focused_id = self.compositor.gui_content_focused_ids[registry_index]
+                            val focused_id = compositor.gui_content_focused_ids[registry_index]
                             if focused_id != "":
                                 session.dispatch(UIEvent.FocusEvent(
                                     focused_id, "focus"
                                 ))
-                            frames.push(gui_session_content_frame(
+                            touched_gui_engines = true
+                            frames.push(gui_engines.render_selected(
                                 session, surface.id.to_text(), "", 0, 0,
                                 content_w, content_h, scene_revision,
-                                surface.content_revision, []
-                            ))
+                                surface.content_revision, [], "cpu"
+                            ).frame)
                     elif surface.content_kind == WM_CONTENT_KIND_WEB_DOCUMENT:
                         val installed_theme_id = active_wm_theme_id()
                         val content_theme_id = if installed_theme_id != "":
@@ -433,16 +471,19 @@ impl DesktopShell:
                         val render_h = content_paint_full_height(
                             content_h, surface.scroll_y
                         )
-                        var cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         var cache_index = -1
                         var cache_scan = 0
                         while cache_scan < self.baremetal_web_cache_ids.len():
                             if self.baremetal_web_cache_ids[cache_scan] == surface.id as i64:
                                 cache_index = cache_scan
                             cache_scan = cache_scan + 1
-                        if cache_index >= 0:
-                            cache = self.baremetal_web_caches[cache_index]
+                        var cache = if cache_index >= 0:
+                            self.baremetal_web_caches[cache_index]
+                        else:
+                            WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         if cache.width != content_w or cache.height != render_h:
+                            if cache.pixel_cache.last_pixels.len() > 0:
+                                heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
                             cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         val content_revision = simple_web_content_revision_with_theme(
                             content_theme_id, surface.title, surface.content_html,
@@ -464,14 +505,14 @@ impl DesktopShell:
                             surface.content_handle
                         )
                         if length == content_w * content_h:
-                            var pixels: [u32] = []
+                            var pixels: [u32] = [0u32; length]
                             var pixel: i64 = 0
                             while pixel < length:
-                                pixels.push(pixel_content_store_color(
+                                pixels[pixel] = pixel_content_store_color(
                                     self.compositor.pixel_content_registry_addr,
                                     surface.content_handle,
                                     pixel
-                                ))
+                                )
                                 pixel = pixel + 1
                             # Same active-or-default resolution as the web
                             # branch above: the compositor admits a frame only
@@ -493,6 +534,9 @@ impl DesktopShell:
                                 surface.content_revision,
                                 content_theme_id
                             ))
+        if touched_gui_engines:
+            compositor.gui_content_engines = gui_engines
+            self.compositor = compositor
         frames
 
     fn runtime_scene_snapshot() -> SharedWmScene:
@@ -543,8 +587,30 @@ impl DesktopShell:
                 title: surface.title,
                 minimized: not surface.visible
             ))
+        var tray: [TrayItem] = [TrayItem(item_id: "clock", label: self.clock_text, icon: "clock")]
+        val unread = self.notification_center.unread_count()
+        if unread > 0 or self.notification_center.is_visible():
+            tray.push(TrayItem(item_id: "notifications", label: "{unread}", icon: "bell"))
         TaskbarModel(
             pinned: pinned,
             running: running,
-            tray: [TrayItem(item_id: "clock", label: self.clock_text, icon: "clock")]
+            tray: tray
         )
+
+    me _evict_baremetal_web_cache(window_id: i64):
+        """Release and drop retained baremetal web pixel cache entries on window close."""
+        var kept_ids: [i64] = []
+        var kept_caches: [WebRenderPixelArtifactCache] = []
+        var i: i64 = 0
+        while i < self.baremetal_web_cache_ids.len():
+            val cid = self.baremetal_web_cache_ids[i]
+            val cache = self.baremetal_web_caches[i]
+            if cid == window_id:
+                if cache.pixel_cache.last_pixels.len() > 0:
+                    heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
+            else:
+                kept_ids.push(cid)
+                kept_caches.push(cache)
+            i = i + 1
+        self.baremetal_web_cache_ids = kept_ids
+        self.baremetal_web_caches = kept_caches

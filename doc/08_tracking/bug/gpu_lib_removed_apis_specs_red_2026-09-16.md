@@ -18,7 +18,7 @@ census + `git log -S` history probes):
   (`simd_kernels_owned_copy_spec.spl`).
 - object_vm group (`gpu_mmu_placement_planner_spec.spl`,
   `gpu_mmu_placement_rss_spec.spl`, `gpu_mmu_placement_contracts_spec.spl`,
-  `gpu_mmu_store_recovery_spec.spl`, `object_vm_descriptor_spec.spl`):
+  `gpu_mmu_store_recovery_spec.spl`; `object_vm_descriptor_spec.spl` was deleted 2026-12-05, its claims ported to `descriptor_table_spec.spl`):
   `placement_object_state`, `placement_modeled_peak_host_rss`,
   `ArenaResidency`, `hash128` (in placement_contracts.storage),
   `GpuCasStore`, `DescriptorTable` — none in

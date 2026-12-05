@@ -14,7 +14,7 @@ use compiler.backend.linker.coff.coff_object.{
     COFF_REL_ARM64_SECTION, COFF_REL_ARM64_ADDR64, COFF_REL_ARM64_REL32,
     COFF_SECTION_LNK_INFO, COFF_SECTION_LNK_REMOVE, COFF_SECTION_LNK_COMDAT,
     coff_parse_object, coff_symbol_at_table_index, coff_symbol_resolution_name, coff_is_weak_alias,
-    coff_weak_primary_map, coff_symbol_is_relocated,
+    coff_weak_primary_map,
     coff_apply_amd64_relocation, coff_apply_arm64_relocation, coff_apply_i386_relocation,
     coff_apply_arm64_section_relocation}
 use compiler.backend.linker.coff.pe_image_writer.{
@@ -22,7 +22,8 @@ use compiler.backend.linker.coff.pe_image_writer.{
     PE_I386_IMAGE_BASE, PE_MACHINE_AMD64, PE_MACHINE_ARM64, PE_MACHINE_I386, pe_align_up,
     pe_validate_policy, pe_write_image_policy}
 use compiler.backend.linker.coff.archive_closure.{
-    CoffArchiveMember, CoffArchiveClosure, coff_archive_closure_retained_aliases}
+    CoffArchiveMember, CoffArchiveClosure, coff_archive_index, coff_archive_closure_from_index}
+use compiler.backend.linker.coff.coff_import.{CoffImportObject}
 use compiler.backend.linker.coff.pe_import_builder.{
     pe_build_amd64_imports, pe_build_arm64_imports, pe_build_i386_imports}
 use compiler.backend.linker.coff.pe_base_relocation.{
@@ -54,11 +55,13 @@ struct CoffResolvedAddress:
     absolute: bool
 
 struct _CoffImageLayout:
+    imports: [CoffImportObject]
     rvas: [[i64]]
     section_bases: {text: i64}
     section_indices: {text: i64}
     import_thunk_rva: i64
     common_layout: CoffCommonLayout
+    tls_alignment_code: i64
     next_rva: i64
 
 struct CoffPreparedLink:
@@ -99,19 +102,23 @@ fn _coff_first_definition_objects(objects: [CoffObject]) -> [CoffObject]:
 
 fn _coff_merge_exports(base: [CoffExportDirective],
         added: [CoffExportDirective]) -> Result<[CoffExportDirective], text>:
-    var result = base
+    var result: [CoffExportDirective] = []
+    var seen: {text: i64} = {}
+    for item in base:
+        seen[item.public_name] = result.len()
+        result.push(item)
     for candidate in added:
-        var duplicate = false
-        for existing in result:
-            if existing.public_name == candidate.public_name:
-                if (existing.internal_name != candidate.internal_name or
-                        existing.ordinal != candidate.ordinal or
-                        existing.noname != candidate.noname or
-                        existing.data != candidate.data or
-                        existing.private_export != candidate.private_export):
-                    return Err("conflicting COFF /EXPORT for '{candidate.public_name}'")
-                duplicate = true
-        if not duplicate: result = result.push(candidate)
+        if seen.has(candidate.public_name):
+            val existing = result[seen[candidate.public_name]]
+            if (existing.internal_name != candidate.internal_name or
+                    existing.ordinal != candidate.ordinal or
+                    existing.noname != candidate.noname or
+                    existing.data != candidate.data or
+                    existing.private_export != candidate.private_export):
+                return Err("conflicting COFF /EXPORT for '{candidate.public_name}'")
+        else:
+            seen[candidate.public_name] = result.len()
+            result.push(candidate)
     Ok(result)
 
 fn _coff_read_u32(section: [u8], offset: i64) -> Result<i64, text>:
@@ -251,19 +258,17 @@ fn _coff_gc_target_indexed(objects: [CoffObject], accepted: [[bool]],
                 section_index: section_index, rva: 0))
     if symbol.is_absolute() or (not symbol.is_defined() and symbol.value > 0):
         return Ok(CoffSymbolLocation(object_index: -1, section_index: -1, rva: 0))
-    var names: [text] = [symbol.name]
     val resolved = coff_symbol_resolution_name(objects[source_object], symbol)
     if resolved.is_err(): return Err(resolved.unwrap_err())
     val alternate = coff_resolve_alternate_name(resolved.unwrap(), aliases)
     if alternate.is_err(): return Err(alternate.unwrap_err())
-    if not names.contains(alternate.unwrap()): names = names.push(alternate.unwrap())
-    for name in names:
-        if ext_locs.has(name):
-            val locs = ext_locs[name]
-            if locs.len() > 1:
-                return Err("duplicate external COFF symbol '{name}'")
-            if locs.len() == 1:
-                return Ok(locs[0])
+    val name = if ext_locs.has(symbol.name): symbol.name else: alternate.unwrap()
+    if ext_locs.has(name):
+        val locs = ext_locs[name]
+        if locs.len() > 1:
+            return Err("duplicate external COFF symbol '{name}'")
+        if locs.len() == 1:
+            return Ok(locs[0])
     Ok(CoffSymbolLocation(object_index: -1, section_index: -1, rva: 0))
 
 fn _coff_section_gc_eligible(section: CoffSection) -> bool:
@@ -327,19 +332,13 @@ fn _coff_gc_accepted(objects: [CoffObject], accepted: [[bool]],
         if root == "": continue
         val alternate = coff_resolve_alternate_name(root, aliases)
         if alternate.is_err(): return Err(alternate.unwrap_err())
-        var names: [text] = [root]
-        if not names.contains(alternate.unwrap()):
-            names = names.push(alternate.unwrap())
-        var found_root = false
-        for name in names:
-            if found_root: continue
-            if ext_locs.has(name):
-                for loc in ext_locs[name]:
-                    if not live[loc.object_index][loc.section_index]:
-                        live[loc.object_index][loc.section_index] = true
-                        work_oi.push(loc.object_index)
-                        work_si.push(loc.section_index)
-                    found_root = true
+        val name = if ext_locs.has(root): root else: alternate.unwrap()
+        if ext_locs.has(name):
+            for loc in ext_locs[name]:
+                if not live[loc.object_index][loc.section_index]:
+                    live[loc.object_index][loc.section_index] = true
+                    work_oi.push(loc.object_index)
+                    work_si.push(loc.section_index)
 
     var cursor: i64 = 0
     while cursor < work_oi.len():
@@ -354,6 +353,7 @@ fn _coff_gc_accepted(objects: [CoffObject], accepted: [[bool]],
                     work_si.push(child_si)
         val section = objects[cur_oi].sections[cur_si]
         for relocation in section.relocations:
+            if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
             val symbol_result = coff_symbol_at_table_index(
                 objects[cur_oi], relocation.symbol_index)
             if symbol_result.is_err(): return Err(symbol_result.unwrap_err())
@@ -455,11 +455,73 @@ fn _coff_common_alignment(size: i64) -> i64:
         alignment = alignment * 2
     alignment
 
+fn _coff_live_imports(objects: [CoffObject], accepted: [[bool]],
+        imports: [CoffImportObject], roots: [text], aliases: {text: text},
+        defined: {text: bool}, commons: {text: i64}, image_base_name: text
+        ) -> Result<[CoffImportObject], text>:
+    if imports.len() == 0: return Ok(imports)
+    # Match the global binding order in _coff_relocation_symbol_address_indexed:
+    # common, import, then defined or absolute. Only an unbound primary may
+    # resolve through its weak default and /ALTERNATENAME.
+    var is_import: {text: bool} = {}
+    for name in defined.keys(): is_import[name] = false
+    for object in objects:
+        for symbol in object.symbols:
+            if symbol.is_external() and symbol.is_absolute(): is_import[symbol.name] = false
+    for row in imports:
+        is_import[row.public_name] = true
+        is_import[row.iat_symbol()] = true
+    for name in commons.keys(): is_import[name] = false
+    if not defined.has(image_base_name): is_import[image_base_name] = false
+
+    var needed: {text: bool} = {}
+    for root in roots:
+        var name = root
+        if not is_import.has(name): name = coff_resolve_alternate_name(name, aliases)?
+        if is_import.has(name) and is_import[name]: needed[name] = true
+    var oi: i64 = 0
+    while oi < objects.len():
+        val object = objects[oi]
+        var si: i64 = 0
+        while si < object.sections.len():
+            if accepted[oi][si]:
+                for relocation in object.sections[si].relocations:
+                    if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
+                    val symbol = coff_symbol_at_table_index(object, relocation.symbol_index)?
+                    if not symbol.is_external() or symbol.is_absolute(): continue
+                    if symbol.is_defined() and accepted[oi][symbol.section_number - 1]: continue
+                    var name = symbol.name
+                    if not is_import.has(name):
+                        val fallback = coff_symbol_resolution_name(object, symbol)?
+                        name = coff_resolve_alternate_name(fallback, aliases)?
+                    if is_import.has(name) and is_import[name]: needed[name] = true
+            si = si + 1
+        oi = oi + 1
+    var live: [CoffImportObject] = []
+    for row in imports:
+        if needed.has(row.public_name) or needed.has(row.iat_symbol()): live.push(row)
+    Ok(live)
+
+fn _coff_section_is_icf_eligible(section: CoffSection, logical_size: i64) -> bool:
+    """Identical COMDAT folding only applies to non-empty, read-only, initialized
+    non-associative COMDAT sections. Folding writable (.data/.bss/.tls) sections
+    aliases distinct mutable globals onto the same address."""
+    if logical_size <= 0:
+        return false
+    if (section.characteristics & COFF_SECTION_LNK_COMDAT) == 0:
+        return false
+    if section.comdat_selection == 5:
+        return false
+    # Exclude IMAGE_SCN_MEM_WRITE (0x80000000) and IMAGE_SCN_CNT_UNINITIALIZED_DATA (0x00000080).
+    if (section.characteristics & 0x80000080) != 0:
+        return false
+    true
+
 fn _coff_layout_sections(objects: [CoffObject],
         section_alignment: i64, gc_sections: bool,
         icf_sections: bool, roots: [text],
         aliases: {text: text}, machine: i64,
-        import_code_count: i64) -> Result<_CoffImageLayout, text>:
+        selected_imports: [CoffImportObject]) -> Result<_CoffImageLayout, text>:
     var result: [[i64]] = []
     var accepted: [[bool]] = []
     for object in objects:
@@ -552,6 +614,15 @@ fn _coff_layout_sections(objects: [CoffObject],
 
     val defined = _coff_defined_symbols_from_accepted(objects, accepted)
     val common_sizes = _coff_common_symbol_sizes(objects, defined)
+    val image_base_name = _coff_decorate(machine, "__ImageBase")
+    var imports = selected_imports
+    if gc_sections:
+        imports = _coff_live_imports(objects, accepted, selected_imports, roots,
+            aliases, defined, common_sizes, image_base_name)?
+
+    var import_code_count: i64 = 0
+    for row in imports:
+        if row.is_code(): import_code_count = import_code_count + 1
 
     var group_names: [text] = []
     var group_seen: {text: bool} = {}
@@ -608,6 +679,7 @@ fn _coff_layout_sections(objects: [CoffObject],
         group_names[gb] = current
         ga = ga + 1
 
+    var tls_alignment_code: i64 = 0
     var next_rva = section_alignment
     var section_bases: {text: i64} = {}
     var section_indices: {text: i64} = {}
@@ -661,9 +733,7 @@ fn _coff_layout_sections(objects: [CoffObject],
                 val section = objects[oi].sections[si]
                 val logical_size = if section.virtual_size > section.data.len(): section.virtual_size else: section.data.len()
                 var folded_rva: i64 = 0
-                if (icf_sections and
-                        (section.characteristics & COFF_SECTION_LNK_COMDAT) != 0 and
-                        section.comdat_selection != 5):
+                if icf_sections and _coff_section_is_icf_eligible(section, logical_size):
                     val bucket_key = "{group}|{logical_size}|{section.characteristics}|{section.relocations.len()}|{section.data.len()}"
                     if icf_buckets_oi.has(bucket_key):
                         val cand_ois = icf_buckets_oi[bucket_key]
@@ -697,8 +767,20 @@ fn _coff_layout_sections(objects: [CoffObject],
                     continue
                 val alignment = _coff_section_alignment(section)
                 if alignment.is_err(): return Err(alignment.unwrap_err())
-                group_offset = pe_align_up(
-                    next_rva + group_offset, alignment.unwrap()) - next_rva
+
+                if group == ".tls":
+                    # COFF defaults to 16-byte alignment without an alignment flag.
+                    # The legacy TYPE_NO_PAD flag requests one-byte alignment.
+                    var code = (section.characteristics >> 20) & 15
+                    if (section.characteristics & 8) != 0: code = 1
+                    elif code == 0: code = 5
+                    # The loader copies the section into an aligned TLS block.
+                    # Member offsets must therefore be relative to the template.
+                    group_offset = pe_align_up(group_offset, 1 << (code - 1))
+                    if code > tls_alignment_code: tls_alignment_code = code
+                else:
+                    group_offset = pe_align_up(
+                        next_rva + group_offset, alignment.unwrap()) - next_rva
                 val section_rva = next_rva + group_offset
                 result[oi][si] = section_rva
                 if group_base_rva == 0 or section_rva < group_base_rva:
@@ -740,12 +822,12 @@ fn _coff_layout_sections(objects: [CoffObject],
 
     # lld-link synthesizes __ImageBase (RVA 0, the image's own load address);
     # MSVC CRT objects reference it. It occupies no common storage.
-    val image_base_name = _coff_decorate(machine, "__ImageBase")
     if not defined.has(image_base_name): common_symbols[image_base_name] = 0
     if common_size == 0: common_base_rva = next_rva
     if import_thunk_rva == 0: import_thunk_rva = next_rva
-    Ok(_CoffImageLayout(rvas: result, section_bases: section_bases,
+    Ok(_CoffImageLayout(imports: imports, rvas: result, section_bases: section_bases,
         section_indices: section_indices, import_thunk_rva: import_thunk_rva,
+        tls_alignment_code: tls_alignment_code,
         common_layout: CoffCommonLayout(virtual_address: common_base_rva,
             size: common_size, symbol_rvas: common_symbols),
         next_rva: next_rva))
@@ -847,6 +929,10 @@ fn coff_attach_amd64_tls_directory(sections: [PeImageSection],
 fn coff_attach_tls_directory_sized(sections: [PeImageSection],
         directory_rva: i64, directory_size: i64) -> Result<[PeImageSection], text>:
     """Attach a file-backed TLS directory (40 bytes PE32+, 24 bytes PE32)."""
+    _coff_attach_tls_directory(sections, directory_rva, directory_size, 0)
+
+fn _coff_attach_tls_directory(sections: [PeImageSection], directory_rva: i64,
+        directory_size: i64, alignment_code: i64) -> Result<[PeImageSection], text>:
     var result = sections
     var found = false
     var index: i64 = 0
@@ -856,6 +942,11 @@ fn coff_attach_tls_directory_sized(sections: [PeImageSection],
         if offset >= 0 and offset + directory_size <= section.data.len():
             if found: return Err("COFF TLS directory overlaps multiple output sections")
             var updated = section
+            if alignment_code > 0:
+                # Characteristics occupies the last DWORD in both PE32 and PE32+.
+                val index_in_data = offset + directory_size - 2
+                updated.data[index_in_data] = ((updated.data[index_in_data] as i64 & 0x0f) |
+                    (alignment_code << 4)) as u8
             updated.tls_directory_offset = offset
             updated.tls_directory_size = directory_size
             result[index] = updated
@@ -891,6 +982,57 @@ fn coff_attach_amd64_load_config(sections: [PeImageSection],
         return Err("COFF _load_config_used is not file-backed in an output section")
     Ok(result)
 
+fn _coff_sort_pdata_records(records: [[u8]]) -> [[u8]]:
+    """Sort runtime-function records by ascending BeginAddress RVA in O(N log N)."""
+    val n = records.len()
+    if n < 2:
+        return records
+    var begins: [i64] = []
+    var order: [i64] = []
+    var scratch: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        begins.push(_coff_read_u32(records[i], 0).unwrap())
+        order.push(i)
+        scratch.push(i)
+        i = i + 1
+    var width: i64 = 1
+    while width < n:
+        var left: i64 = 0
+        while left < n:
+            var mid = left + width
+            if mid > n:
+                mid = n
+            var right = left + width + width
+            if right > n:
+                right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                var take_left = false
+                if a < mid:
+                    if b >= right:
+                        take_left = true
+                    elif begins[order[a]] <= begins[order[b]]:
+                        take_left = true
+                if take_left:
+                    scratch[k] = order[a]
+                    a = a + 1
+                else:
+                    scratch[k] = order[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = order
+        order = scratch
+        scratch = swapped
+        width = width + width
+    var sorted_records: [[u8]] = []
+    for idx in order:
+        sorted_records.push(records[idx])
+    sorted_records
+
 fn coff_sort_amd64_exception_table(
         sections: [PeImageSection]) -> Result<[PeImageSection], text>:
     """Sort 12-byte AMD64 RUNTIME_FUNCTION rows by BeginAddress RVA."""
@@ -904,31 +1046,24 @@ fn coff_sort_amd64_exception_table(
             var records: [[u8]] = []
             var offset: i64 = 0
             while offset < section.data.len():
-                var record: [u8] = []
+                var record: [u8] = [0u8; 12]
                 var byte_index: i64 = 0
                 while byte_index < 12:
-                    record = record.push(section.data[offset + byte_index])
+                    record[byte_index] = section.data[offset + byte_index]
                     byte_index = byte_index + 1
                 val begin = _coff_read_u32(record, 0).unwrap()
                 val end = _coff_read_u32(record, 4).unwrap()
                 if begin >= end:
                     return Err("AMD64 .pdata entry has BeginAddress {begin} >= EndAddress {end}")
-                records = records.push(record)
+                records.push(record)
                 offset = offset + 12
-            var a: i64 = 0
-            while a < records.len():
-                var b = a + 1
-                while b < records.len():
-                    if _coff_read_u32(records[b], 0).unwrap() <
-                            _coff_read_u32(records[a], 0).unwrap():
-                        val temporary = records[a]
-                        records[a] = records[b]
-                        records[b] = temporary
-                    b = b + 1
-                a = a + 1
-            var sorted: [u8] = []
-            for record in records:
-                for byte in record: sorted = sorted.push(byte)
+            val ordered_records = _coff_sort_pdata_records(records)
+            var sorted: [u8] = [0u8; section.data.len()]
+            var out_off: i64 = 0
+            for record in ordered_records:
+                for byte in record:
+                    sorted[out_off] = byte
+                    out_off = out_off + 1
             var updated = section
             updated.data = sorted
             result[index] = updated
@@ -948,30 +1083,23 @@ fn coff_sort_arm64_exception_table(
             var records: [[u8]] = []
             var offset: i64 = 0
             while offset < section.data.len():
-                var record: [u8] = []
+                var record: [u8] = [0u8; 8]
                 var byte_index: i64 = 0
                 while byte_index < 8:
-                    record = record.push(section.data[offset + byte_index])
+                    record[byte_index] = section.data[offset + byte_index]
                     byte_index = byte_index + 1
                 val begin = _coff_read_u32(record, 0).unwrap()
                 if begin % 4 != 0:
                     return Err("ARM64 .pdata BeginAddress {begin} is not instruction-aligned")
-                records = records.push(record)
+                records.push(record)
                 offset = offset + 8
-            var a: i64 = 0
-            while a < records.len():
-                var b = a + 1
-                while b < records.len():
-                    if _coff_read_u32(records[b], 0).unwrap() <
-                            _coff_read_u32(records[a], 0).unwrap():
-                        val temporary = records[a]
-                        records[a] = records[b]
-                        records[b] = temporary
-                    b = b + 1
-                a = a + 1
-            var sorted: [u8] = []
-            for record in records:
-                for byte in record: sorted = sorted.push(byte)
+            val ordered_records = _coff_sort_pdata_records(records)
+            var sorted: [u8] = [0u8; section.data.len()]
+            var out_off: i64 = 0
+            for record in ordered_records:
+                for byte in record:
+                    sorted[out_off] = byte
+                    out_off = out_off + 1
             var updated = section
             updated.data = sorted
             result[index] = updated
@@ -1493,16 +1621,6 @@ fn _coff_entry_rva(objects: [CoffObject], rvas: [[i64]], requested: text) -> Res
         if resolved.is_ok(): return resolved
     Err("COFF link request has no defined entry symbol (tried mainCRTStartup, _start, main)")
 
-fn _coff_symbol_is_live_relocated(object: CoffObject, rvas: [i64],
-        symbol_index: i64) -> bool:
-    var si: i64 = 0
-    while si < object.sections.len():
-        if si < rvas.len() and rvas[si] > 0:
-            for relocation in object.sections[si].relocations:
-                if relocation.symbol_index == symbol_index: return true
-        si = si + 1
-    false
-
 fn _coff_validate_symbols(objects: [CoffObject], rvas: [[i64]],
         import_symbols: {text: i64}, common_symbols: {text: i64},
         aliases: {text: text}, gc_sections: bool) -> Result<bool, text>:
@@ -1533,11 +1651,13 @@ fn _coff_validate_symbols(objects: [CoffObject], rvas: [[i64]],
             while si < object.sections.len():
                 if si < rvas[oi].len() and rvas[oi][si] > 0:
                     for relocation in object.sections[si].relocations:
+                        if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
                         live_relocated_syms[relocation.symbol_index] = true
                 si = si + 1
         elif weak_primaries.len() > 0:
             for section in object.sections:
                 for relocation in section.relocations:
+                    if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
                     all_relocated_syms[relocation.symbol_index] = true
         for symbol in object.symbols:
             if symbol.name != "" and symbol.is_external() and not symbol.is_defined() and
@@ -1579,6 +1699,23 @@ fn _coff_root_defines(roots: [CoffObject], name: text) -> bool:
                 return true
     false
 
+fn _coff_objects_have_tls_section(objects: [CoffObject]) -> bool:
+    for object in objects:
+        for section in object.sections:
+            if _coff_section_is_image_input(section) and
+                    (section.name == ".tls" or section.name.starts_with(".tls$")):
+                return true
+    false
+
+fn _coff_with_implicit_roots(closure_roots: [text], roots: [CoffObject],
+        entry: text, machine: i64, include_tls: bool) -> [text]:
+    var result = _coff_with_entry_roots(closure_roots, roots, entry)
+    if include_tls:
+        val tls_name = _coff_decorate(machine, "_tls_used")
+        if not result.contains(tls_name):
+            result.push(tls_name)
+    result
+
 fn _coff_with_entry_roots(closure_roots: [text], roots: [CoffObject],
         entry: text) -> [text]:
     """Archive-closure roots plus the entry symbol, as lld-link roots /ENTRY.
@@ -1588,13 +1725,17 @@ fn _coff_with_entry_roots(closure_roots: [text], roots: [CoffObject],
     console CRT startup symbol, which lives in msvcrt.lib and carries the
     /DEFAULTLIB rows for vcruntime.lib and ucrt.lib. Kept apart from the
     retained roots: a missing auto entry is not a missing /INCLUDE."""
-    var result = closure_roots
+    var result: [text] = []
+    var seen: {text: bool} = {}
+    for item in closure_roots:
+        result.push(item)
+        seen[item] = true
     var wanted = ""
     if entry != "auto":
         wanted = entry
     elif _coff_root_defines(roots, "main") and not _coff_root_defines(roots, "mainCRTStartup"):
         wanted = "mainCRTStartup"
-    if wanted != "" and not result.contains(wanted): result = result.push(wanted)
+    if wanted != "" and not seen.has(wanted): result.push(wanted)
     result
 
 fn _coff_weak_alias_rows(aliases: {text: text}, roots: [CoffObject],
@@ -1646,33 +1787,49 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
     var aliases = aliases_result.unwrap()
     var alias_count = directives.alternate_names.len()
     var export_count = directives.exports.len()
-    var closure_roots = retained_symbols
+    var closure_roots: [text] = []
+    var closure_root_seen: {text: bool} = {}
+    for name in retained_symbols:
+        closure_roots.push(name)
+        closure_root_seen[name] = true
     for name in directives.includes:
-        if not closure_roots.contains(name): closure_roots = closure_roots.push(name)
+        if not closure_root_seen.has(name):
+            closure_root_seen[name] = true
+            closure_roots.push(name)
     for exported in directives.exports:
-        if not closure_roots.contains(exported.internal_name):
-            closure_roots = closure_roots.push(exported.internal_name)
-    var closure = coff_archive_closure_retained_aliases(
-        roots, request.archives, _coff_with_entry_roots(closure_roots, roots, request.entry), aliases)
+        if not closure_root_seen.has(exported.internal_name):
+            closure_root_seen[exported.internal_name] = true
+            closure_roots.push(exported.internal_name)
+    var had_tls_sections = _coff_objects_have_tls_section(roots)
+    val archive_index = coff_archive_index(request.archives)?
+    var closure = coff_archive_closure_from_index(
+        roots, archive_index,
+        _coff_with_implicit_roots(closure_roots, roots, request.entry, machine, had_tls_sections), aliases)
     if closure.is_err(): return Err(closure.unwrap_err())
     var selected = closure.unwrap()
     var roots_changed = true
     var all_directives = directives
     while roots_changed:
         roots_changed = false
-        var directive_objects = roots
-        for member in selected.members: directive_objects = directive_objects.push(member.object)
+        var directive_objects: [CoffObject] = []
+        for root_obj in roots: directive_objects.push(root_obj)
+        for member in selected.members: directive_objects.push(member.object)
+        if not had_tls_sections and _coff_objects_have_tls_section(directive_objects):
+            had_tls_sections = true
+            roots_changed = true
         val selected_directives = coff_collect_directives(directive_objects)
         if selected_directives.is_err(): return Err(selected_directives.unwrap_err())
         all_directives = selected_directives.unwrap()
         for name in all_directives.includes:
-            if not closure_roots.contains(name):
-                closure_roots = closure_roots.push(name)
+            if not closure_root_seen.has(name):
+                closure_root_seen[name] = true
+                closure_roots.push(name)
                 roots_changed = true
         if all_directives.exports.len() != export_count:
             for exported in all_directives.exports:
-                if not closure_roots.contains(exported.internal_name):
-                    closure_roots = closure_roots.push(exported.internal_name)
+                if not closure_root_seen.has(exported.internal_name):
+                    closure_root_seen[exported.internal_name] = true
+                    closure_roots.push(exported.internal_name)
                     roots_changed = true
             export_count = all_directives.exports.len()
         if all_directives.alternate_names.len() != alias_count:
@@ -1687,8 +1844,9 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
             aliases = with_weak.unwrap()
             roots_changed = true
         if roots_changed:
-            closure = coff_archive_closure_retained_aliases(
-                roots, request.archives, _coff_with_entry_roots(closure_roots, roots, request.entry), aliases)
+            closure = coff_archive_closure_from_index(
+                roots, archive_index,
+                _coff_with_implicit_roots(closure_roots, roots, request.entry, machine, had_tls_sections), aliases)
             if closure.is_err(): return Err(closure.unwrap_err())
             selected = closure.unwrap()
     var objects = roots
@@ -1920,14 +2078,21 @@ fn _coff_machine_name(machine: i64) -> text:
     else: "AMD64"
 
 fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
-    """Absolute zero symbols lld-link always defines so the MSVC CRT load-config
-    and enclave tables link without /guard:cf (Driver.cpp addAbsolute rows)."""
+    """Absolute symbols used by MSVC load-config and enclave tables without /guard:cf."""
     var defined_names: {text: bool} = {}
+    var guard_flags: i64 = 0
     for object in objects:
+        var feature_bits: i64 = 0
         for symbol in object.symbols:
+            if symbol.name == "@feat.00" and symbol.is_absolute():
+                feature_bits = symbol.value
             if symbol.name != "" and symbol.is_external() and
                     (symbol.is_defined() or symbol.is_absolute()):
                 defined_names[symbol.name] = true
+        # The last absolute @feat.00 describes this selected object. MSVC's
+        # GuardCF feature bit contributes IMAGE_GUARD_CF_INSTRUMENTED even
+        # when the link does not build CFG function tables.
+        if (feature_bits & 0x800) != 0: guard_flags = 0x100
     var symbols: [CoffSymbol] = []
     var table_index: i64 = 0
     for base_name in ["__guard_fids_count", "__guard_fids_table", "__guard_flags",
@@ -1936,7 +2101,8 @@ fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
             "__guard_eh_cont_table"]:
         val name = _coff_decorate(machine, base_name)
         if defined_names.has(name): continue
-        symbols = symbols.push(CoffSymbol(name: name, value: 0, section_number: -1,
+        val value = if base_name == "__guard_flags": guard_flags else: 0
+        symbols = symbols.push(CoffSymbol(name: name, value: value, section_number: -1,
             symbol_type: 0, storage_class: COFF_STORAGE_CLASS_EXTERNAL,
             auxiliary_count: 0, table_index: table_index, weak_default_index: -1,
             weak_characteristics: 0))
@@ -2018,10 +2184,15 @@ fn _coff_link_retained(request: CoffLinkRequest,
     val valid_policy = pe_validate_policy(policy)
     if valid_policy.is_err(): return Err(valid_policy.unwrap_err())
     val machine_name = _coff_machine_name(machine)
-    var effective_roots = retained_symbols
+    var effective_roots: [text] = []
+    var effective_seen: {text: bool} = {}
+    for name in retained_symbols:
+        effective_roots.push(name)
+        effective_seen[name] = true
     for exported in command_exports:
-        if not effective_roots.contains(exported.internal_name):
-            effective_roots = effective_roots.push(exported.internal_name)
+        if not effective_seen.has(exported.internal_name):
+            effective_seen[exported.internal_name] = true
+            effective_roots.push(exported.internal_name)
     val prepared_result = _coff_prepare_link_machine(
         request, effective_roots, machine, machine_name)
     if prepared_result.is_err(): return Err(prepared_result.unwrap_err())
@@ -2030,7 +2201,8 @@ fn _coff_link_retained(request: CoffLinkRequest,
         _coff_first_definition_objects(prepared.objects)
     else:
         prepared.objects
-    var objects = input_objects
+    var objects: [CoffObject] = []
+    for input_obj in input_objects: objects.push(input_obj)
     objects.push(_coff_synthetic_absolutes(input_objects, machine))
     val mingw_lists = _coff_synthetic_mingw_lists(input_objects, machine)
     if mingw_lists.sections.len() > 0: objects.push(mingw_lists)
@@ -2062,22 +2234,29 @@ fn _coff_link_retained(request: CoffLinkRequest,
             found = retained_present.has(alternate.unwrap())
         if not found: return Err("retained COFF symbol not found: {name}")
 
-    var gc_roots = closure_roots
+    var gc_roots: [text] = []
+    var gc_seen: {text: bool} = {}
+    for gr in closure_roots:
+        gc_roots.push(gr)
+        gc_seen[gr] = true
     if request.entry == "auto":
         var auto_root = ""
         for candidate in ["mainCRTStartup", "_start", "main"]:
             if auto_root == "" and defined_present.has(candidate):
                 auto_root = candidate
-        if auto_root != "" and not gc_roots.contains(auto_root):
-            gc_roots = gc_roots.push(auto_root)
-    elif not gc_roots.contains(request.entry):
-        gc_roots = gc_roots.push(request.entry)
-    var import_code_count: i64 = 0
-    for import_object in selected.imports:
-        if import_object.is_code(): import_code_count = import_code_count + 1
+        if auto_root != "" and not gc_seen.has(auto_root):
+            gc_seen[auto_root] = true
+            gc_roots.push(auto_root)
+    elif not gc_seen.has(request.entry):
+        gc_seen[request.entry] = true
+        gc_roots.push(request.entry)
+    for special_name in [_coff_decorate(machine, "_tls_used"), _coff_decorate(machine, "_load_config_used")]:
+        if defined_present.has(special_name) and not gc_seen.has(special_name):
+            gc_seen[special_name] = true
+            gc_roots.push(special_name)
     val layout_result = _coff_layout_sections(
         objects, policy.section_alignment, gc_sections, icf_sections,
-        gc_roots, aliases, machine, import_code_count)
+        gc_roots, aliases, machine, selected.imports)
     if layout_result.is_err(): return Err(layout_result.unwrap_err())
     val layout = layout_result.unwrap()
     val rvas = layout.rvas
@@ -2086,11 +2265,11 @@ fn _coff_link_retained(request: CoffLinkRequest,
     val import_thunk_rva = layout.import_thunk_rva
     val import_idata_rva = import_base_rva
     val import_result = if machine == COFF_MACHINE_ARM64:
-        pe_build_arm64_imports(selected.imports, import_thunk_rva, import_idata_rva)
+        pe_build_arm64_imports(layout.imports, import_thunk_rva, import_idata_rva)
     elif machine == COFF_MACHINE_I386:
-        pe_build_i386_imports(selected.imports, import_thunk_rva, import_idata_rva, image_base)
+        pe_build_i386_imports(layout.imports, import_thunk_rva, import_idata_rva, image_base)
     else:
-        pe_build_amd64_imports(selected.imports, import_thunk_rva, import_idata_rva)
+        pe_build_amd64_imports(layout.imports, import_thunk_rva, import_idata_rva)
     if import_result.is_err(): return Err(import_result.unwrap_err())
     val import_image = import_result.unwrap()
     val symbols_valid = _coff_validate_symbols(objects, rvas,
@@ -2277,15 +2456,14 @@ fn _coff_link_retained(request: CoffLinkRequest,
             val output_name = _coff_output_section_name(section.name)
             if output_name.is_err(): return Err(output_name.unwrap_err())
             var folded_duplicate = false
+            val is_icf_eligible = _coff_section_is_icf_eligible(section, logical_size)
             val icf_key = "{rvas[oi][si]}|{output_name.unwrap()}"
-            if (icf_sections and
-                    (section.characteristics & COFF_SECTION_LNK_COMDAT) != 0 and
-                    emitted_icf.has(icf_key)):
+            if (icf_sections and is_icf_eligible and emitted_icf.has(icf_key)):
                 val emitted = emitted_icf[icf_key]
                 if (emitted.virtual_size != logical_size or
                         emitted.data != patched or
                         emitted.characteristics != section.characteristics):
-                    return Err("COFF ICF produced non-identical folded sections")
+                    return Err("COFF ICF produced non-identical folded sections for {section.name} at rva={rvas[oi][si]} (emitted size={emitted.virtual_size} chars={emitted.characteristics} vs size={logical_size} chars={section.characteristics})")
                 folded_duplicate = true
             if folded_duplicate:
                 si = si + 1
@@ -2296,7 +2474,7 @@ fn _coff_link_retained(request: CoffLinkRequest,
                 virtual_address: rvas[oi][si], virtual_size: logical_size,
                 data: patched, characteristics: section.characteristics)
             output_sections = output_sections.push(emitted_section)
-            if icf_sections:
+            if icf_sections and is_icf_eligible:
                 emitted_icf[icf_key] = emitted_section
             si = si + 1
         oi = oi + 1
@@ -2329,9 +2507,10 @@ fn _coff_link_retained(request: CoffLinkRequest,
     val tls_name = _coff_decorate(machine, "_tls_used")
     val tls_directory = _coff_global_symbol_rva_indexed(sym_index, tls_name)
     if tls_directory.is_ok():
-        val attached = coff_attach_tls_directory_sized(
+        val attached = _coff_attach_tls_directory(
             output_sections, tls_directory.unwrap(),
-            if machine == COFF_MACHINE_I386: 24 else: 40)
+            if machine == COFF_MACHINE_I386: 24 else: 40,
+            if has_tls_data: layout.tls_alignment_code else: 0)
         if attached.is_err(): return Err(attached.unwrap_err())
         output_sections = attached.unwrap()
     elif has_tls_data:

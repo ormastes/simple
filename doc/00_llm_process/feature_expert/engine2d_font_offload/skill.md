@@ -137,3 +137,94 @@ the sequence moving. `atlas_unpublished_mutation` makes `_stage_batch` publish
 Controls: `SIMPLE_FONT_ATLAS_PARK=0` (producer park off),
 `SIMPLE_VK_FONT_PER_OWNER_MIRROR=0` (consumer mirrors off). Record:
 `doc/08_tracking/bug/vulkan_font_atlas_shared_mirror_repacks_2026-09-12.md`.
+
+## Atlas pixels live in a holder; a face switch moves a reference (2026-12-01)
+
+`FontRenderer.atlas_live: FontAtlasPixels` (a class) holds the active owner's
+1024x1024 `u32` atlas, and each `FontAtlasPark.live` holds a parked one. A
+switch stores a holder reference. Before, `self.atlas_pixels = park.pixels`
+was a field-to-field array store: the seed JIT lowers that to a whole-array
+`rt_array_copy` (4 MB, 0.6-1.7 ms per switch, the replaced value never freed;
+~16.8 MB of array capacity per two-face web frame).
+
+JIT array-copy rules measured for this (seed `db800f2d82523104`):
+
+- class-reference field store (`self.live = park.live`): no copy;
+- struct literal from a nested field (`Batch(pixels: self.atlas_live.pixels)`):
+  no copy;
+- take-off through a NESTED place (`var a = self.atlas_live.pixels;
+  self.atlas_live.pixels = []; ...; self.atlas_live.pixels = a`): copies the
+  whole array per call. The same take-off on `self.pixels` inside the
+  holder's own method does not. So glyph rows are written by
+  `FontAtlasPixels.write_glyph_rows`.
+
+Invariant: a holder belongs to one owner. Parking hands it to the park; the
+active owner then takes a new holder (`_reset_font_atlas`) or the restored one,
+whose park leaves the list. Pinned by
+`test/01_unit/lib/nogc_sync_mut/text_layout/font_atlas_switch_no_copy_jit_spec.spl`.
+Record: `doc/08_tracking/bug/font_atlas_restore_copies_atlas_per_face_switch_2026-12-01.md`.
+
+## Packed params: the LCD trailer tables are cached bytes (2026-11-30, lane A3)
+
+`font_packed_params` was ~8 ms per batch interpreted. Split with temporary
+buckets (html.html 900x760, 4 frames, 108 batches): LCD trailer 589 ms, glyph
+records 149 ms, LCD-cell scan 48 ms. The trailer re-serialised each colour's
+768-word s32 table through `_vulkan_font_pack_i32_le` on every batch of every
+frame (~3.6 ms per table; one native `[u8].extend` of the same bytes is ~32 us).
+`_vulkan_font_lcd_table_bytes` now keeps the serialised bytes per colour
+(bounded at `VULKAN_FONT_LCD_TABLE_CACHE_COLORS`, restarts past it; never stale
+because `engine2d_lcd_s32_tables` is a pure function of the colour) and the
+packer appends them. `vulkan_font_lcd_table_serialization_count()` is the
+spec-visible counter. A whole-batch packed cache was NOT added: batches are
+rebuilt every frame, no O(1) content identity covers quads + atlas generation,
+and a content key costs as much as the packing it would skip.
+Pins: `vulkan_font_lcd_packed_params_spec.spl` (across-frames rows),
+`vulkan_font_lcd_trailer_cache_pixel_parity_spec.spl` (cold + warm frame ==
+cpu_simd, zero warm serialisations). Next bucket in `font_composite`: the
+O(n^2) `vulkan_font_partition_quads` + `vulkan_font_chain_ids` /
+`vulkan_font_lcd_color_count` in `composite_font_batch` (~475 ms / 4 frames).
+
+## CUDA LCD text on the device (2026-11-30, lane W4)
+
+- LCD batches on a selected `cuda` surface go to `CudaBackend.draw_font_batch_ordered`
+  (`backend_cuda_lcd.spl`): one block walks the quads in painter order with the
+  CPU lane's rules (surface clip, LCD cell + opaque-destination gate, gray
+  subrect + color.spl `blend()`, writes inside the clip). One quad upload, one
+  launch, no sync; s32 tables resident per colour. CUDA C source sits in the
+  file header; regenerate the PTX with nvcc `--ptx -arch=compute_75`.
+- Trap: the device atlas cache identity needs a non-empty artifact name.
+  `_upload_font_atlas` used `session.font_module_identity`, which is empty when
+  only the LCD module is loaded, so every upload refused. `_upload_font_atlas_for`
+  takes the kernel's own identity.
+- Trap: `_read_u32_pixels_from_host` was one interpreted FFI call per pixel,
+  1.3 s per 520x340 readback, which dwarfed every device op. It is now one
+  `rt_u32s_from_raw`. `cuda_timing_table()` shows the per-op host time.
+- Evidence: `gpu_offload_web_cuda_device_spec` asserts 0 region readbacks per
+  frame (was 180-565) and 0 px vs software.
+- Trap: the SFNT run cache (`_e2d_sfnt_run_cache`, engine.spl) is a FIFO of
+  256 runs (64 until 2026-12-03). A frame that draws more distinct runs than
+  the cap replaces the whole cache every frame: every run is rasterized again
+  and, on the seed JIT, each miss leaks. The IDE draws 8 + 2 runs per visible
+  line, so 64 thrashed above ~28 lines: 4K cost 530 ms and 89 MB per frame
+  from this alone. An evicted bitmap is not freed (callers may hold it), so a
+  view past 256 runs still leaks.
+- Trap: on the `software` backend (not `cpu`) text blends go through
+  `emu_draw_image_blend`, which allocates a region read and a result per run;
+  both are released there. `cpu` takes the native blend and never reaches it.
+- IDE frames: render through `IdeGuiFrameEngine` (one retained engine per
+  window). `ide_render_gui_frame` is the one-shot oracle. Spec:
+  `test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`.
+- One-shot engines: `Engine2D.shutdown` gives back a software/cpu
+  framebuffer the engine alone holds
+  (`SoftwareBackend.release_private_framebuffer`, todo 611). Rules: hand the
+  array itself out only through `lend_framebuffer` (it disables the release
+  for that surface); plain `SoftwareBackend.shutdown()` never frees, because
+  other holders store their own arrays into the public `buf`; the damage
+  mirror and Vulkan `host_buf` are not released. Ownership table:
+  `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+  Spec: `test/05_perf/graphics_2d/engine2d_shutdown_framebuffer_release_spec.spl`
+  (run it with `SIMPLE_ARRAY_FREE_QUARANTINE=1` too).
+- Trap: a spec not written for the JIT can pin interpreter behaviour.
+  `engine_software_lane_contract_spec.spl` pins `software_backend` as a
+  detached copy; under `SIMPLE_JIT_SPEC_ENTRY=1` it is one object and that
+  example fails on release/1.0.0 as well.

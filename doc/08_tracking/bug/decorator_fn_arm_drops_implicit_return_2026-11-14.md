@@ -45,3 +45,10 @@ the arm through the normal function body path, which is a separate change.
 Already resolved in `src/compiler_rust/compiler/src/interpreter_eval.rs` (delegates `Value::Function` calls in `call_value_with_args` through `execute_function_body`, with regression test `test/01_unit/interpreter/decorator_fn_implicit_return_spec.spl` in tree).
 
 - Verified `cargo test -p simple-compiler -j 2 --lib call_value_with_args_function_preserves_implicit_tail_return`: `1 passed; 0 failed; 5059 filtered out`.
+
+## Tip Re-verification (2026-11-29, p3-sweep2o)
+
+- Confirmed closed/stale at tip (`ded8ea49b58`):
+  - `cargo test --release -p simple-compiler -j 2 --lib call_value_with_args_function_preserves_implicit_tail_return`: `1 passed; 0 failed; 5213 filtered out`.
+  - `SIMPLE_LIB=C:/dev/lanes/p3-wb/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/interpreter/decorator_fn_implicit_return_spec.spl`: `2 examples, 0 failures` (`outcome=OK`).
+  - `SIMPLE_EXECUTION_MODE=interpret` `@mk` decorator repro: rc 0, prints `42`.

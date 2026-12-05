@@ -227,12 +227,12 @@ fn _package_module_index_entry_encode_v1(
     ]
     if include_generated:
         fields.push(entry.generated_source_digest)
-    var encoded = ""
+    var parts: [text] = []
     for field in fields:
         if not package_module_index_text_valid_v1(field):
             return ""
-        encoded = encoded + package_module_index_frame_v1(field)
-    encoded
+        parts.push(package_module_index_frame_v1(field))
+    parts.join("")
 
 fn package_module_index_entry_encode_v1(entry: PackageModuleIndexEntryV1) -> text:
     _package_module_index_entry_encode_v1(entry, false)
@@ -364,23 +364,24 @@ fn package_module_index_entry_action_digest_v1(
         entry.scc_identity,
         imports
     ]
-    var encoded = if generation.schema_version >= PACKAGE_MODULE_INDEX_SCHEMA_V2:
+    val prefix = if generation.schema_version >= PACKAGE_MODULE_INDEX_SCHEMA_V2:
         package_module_index_frame_v1(generation.variant_digest)
     else:
         ""
+    var encoded_parts: [text] = [prefix]
     if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3:
-        encoded = encoded + package_module_index_frame_v1(
-            generation.scope_entry_source_identity)
+        encoded_parts.push(package_module_index_frame_v1(
+            generation.scope_entry_source_identity))
     elif (generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4 and
             generation.scope_entry_source_identity != ""):
-        encoded = encoded + package_module_index_frame_v1(
-            generation.scope_entry_source_identity)
+        encoded_parts.push(package_module_index_frame_v1(
+            generation.scope_entry_source_identity))
     if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4:
-        encoded = encoded + package_module_index_frame_v1(
-            entry.generated_source_digest)
+        encoded_parts.push(package_module_index_frame_v1(
+            entry.generated_source_digest))
     for part in parts:
-        encoded = encoded + package_module_index_frame_v1(part)
-    sha256_text(encoded)
+        encoded_parts.push(package_module_index_frame_v1(part))
+    sha256_text(encoded_parts.join(""))
 
 fn package_module_index_validate_v1(generation: PackageModuleIndexGenerationV1) -> text:
     if generation.schema_version != PACKAGE_MODULE_INDEX_SCHEMA_V1 and
@@ -703,6 +704,42 @@ fn package_module_index_read_current_v1(cache_root: text) -> PackageModuleIndexR
     if sha256_text(content) != pointer:
         return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
     val decoded = package_module_index_decode_v1(content)
+    if not decoded.valid or decoded.generation.is_none():
+        return PackageModuleIndexReadV1(false, decoded.reason, "", None)
+    decoded
+
+pub fn package_module_index_read_current_lockless_v1(
+    cache_root: text
+) -> PackageModuleIndexReadV1:
+    """Lockless optimistic reader for concurrent compiler workers.
+
+    `{pointer}.index` is content-addressed by its SHA-256 digest and written
+    atomically before `CURRENT` is swapped via rename, so readers can verify
+    snapshot integrity via `sha256_text(content) == pointer` with bounded
+    retries and never contend on `CURRENT.lock`.
+    """
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    if not rt_file_exists("{dir}/CURRENT"):
+        return PackageModuleIndexReadV1(false, "missing-or-invalid-generation", "", None)
+    var pointer = ""
+    var content = ""
+    var capture_err = ""
+    var attempt = 0
+    while attempt < 4:
+        val captured = _package_module_index_capture_locked_v1(dir)
+        capture_err = captured.2
+        if capture_err == "":
+            pointer = captured.0
+            content = captured.1
+            if sha256_text(content) == pointer:
+                break
+            capture_err = "generation-digest-mismatch"
+        attempt = attempt + 1
+    if capture_err != "":
+        return PackageModuleIndexReadV1(false, capture_err, "", None)
+    if sha256_text(content) != pointer:
+        return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
+    val decoded = package_module_index_decode_v1(content)
     if not decoded.valid:
         return decoded
     if decoded.digest != pointer:
@@ -894,6 +931,7 @@ export package_module_index_decode_v1, package_module_index_digest_v1
 export package_module_index_entry_action_digest_v1
 export package_module_index_publish_v1, package_module_index_publish_if_current_v1
 export package_module_index_read_current_v1
+export package_module_index_read_current_lockless_v1
 export package_module_index_gc_v1
 export package_module_index_find_v1, package_module_index_invalidate_v1
 export package_module_index_invalidate_changes_v1

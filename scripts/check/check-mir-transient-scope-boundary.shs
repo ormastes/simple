@@ -182,9 +182,16 @@ scan_tree() {
         !inbody { next }
         /"""/ { doc = !doc; next }
         doc || /^[[:space:]]*(#|$)/ { next }
+        /^        if self\.provider_session_needs_promotion:$/ {
+            guard = 1; print "provider-session-rebuild"; next
+        }
+        guard && /^            [^[:space:]]/ {
+            sub(/^            /, "guarded "); print; next
+        }
+        { guard = 0 }
         { sub(/^[[:space:]]*/, ""); print }
     ' "${_owner}")
-    _actual=$(printf '%s\n' "${_owner_code}" | sed -n 's/^ok = promote_and_release_transient_owner_roots(\[\(self\.[A-Za-z_0-9.]*\)\]) and ok$/\1/p')
+    _actual=$(printf '%s\n' "${_owner_code}" | sed -n 's/^guarded //; s/^ok = promote_and_release_transient_owner_roots(\[\(self\.[A-Za-z_0-9.]*\)\]) and ok$/\1/p')
     _checked=$((_checked + 1))
     # Coverage is a set: repeating an already retained root cannot make a
     # missing or unexpected root valid. Do not reject safe duplicate roots
@@ -192,13 +199,24 @@ scan_tree() {
     if [ -z "${_expected}" ] || [ "$(printf '%s\n' "${_expected}" | sort -u)" != "$(printf '%s\n' "${_actual}" | sort -u)" ]; then
         _fails="${_fails}${_fails:+; }owner-field-inventory-drift"
     fi
-    # Match a deliberately small straight-line helper grammar: promote each
-    # field through a one-element managed array (released by the helper),
-    # fold every result into `ok`, and return it. Reject whole-owner
-    # promotion, early success, and ignored promotion failure.
+    # Require direct checked promotion of each field. The only conditional
+    # group contains the immutable provider indexes, and only the rebuild
+    # flag can guard those roots. Reject early success and dropped failures.
     _checked=$((_checked + 1))
     if ! printf '%s\n' "${_owner_code}" | awk '
         NR == 1 && $0 == "var ok = true" { state = 1; next }
+        state == 1 && !seen_guard && $0 == "provider-session-rebuild" {
+            seen_guard = 1; state = 2; next
+        }
+        state == 2 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_session_links]) and ok" {
+            state = 5; count++; next
+        }
+        state == 5 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_method_row_keys]) and ok" {
+            state = 6; count++; next
+        }
+        state == 6 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_layout_rows_by_name]) and ok" {
+            state = 1; count++; next
+        }
         state == 1 && /^ok = promote_and_release_transient_owner_roots\(\[self\.[A-Za-z_0-9.]*\]\) and ok$/ { count++; next }
         state == 1 && count > 0 && $0 == "ok" { state = 4; next }
         { bad = 1 }

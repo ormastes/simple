@@ -1,0 +1,313 @@
+# Pure protected-caller preflight, NOT durable admission. All scope, policy,
+# provider observations, existing catalog and trusted receipt subjects must be
+# independently authenticated by the caller. Public structs are forgeable data.
+# Never derive trusted scope/receipts from a publisher's approval fields. No I/O,
+# signature, key access, current-state lookup, reservation or publication occurs.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, ReviewedPackageReleaseProposalV1,
+    prepare_package_release_review_v1, require_package_release_provider_v1}
+use app.pkg.publish_remote_observation.{validate_github_release_observations_v1, _remote_git_sha}
+use app.pkg.publish_submission.{validate_publication_github_location}
+use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
+use app.pkg.registry_policy.{PackageRegistryPolicy, registry_install_denial_matches, validate_registry_install_denials}
+use app.pkg.registry_version.{parse_registry_version}
+use app.pkg.registry_snapshot_export.{PackageReviewedReleaseExport, PackageReviewedArtifactLocation,
+    _snapshot_export_locations, _snapshot_export_variant_key, _validate_export_publisher}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.json.value.{JsonValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+@allow(primitive_api) # reason: protected scope pins protocol generation/revision and explicit UTC freshness bounds
+pub struct PackageReleaseAdmissionScopeV1:
+    registry: text
+    publisher_id: text
+    request_id: text
+    namespace_sha256: text
+    approved_source_commit: text
+    review_receipt_sha256: text
+    observation_receipt_sha256: text
+    existing_catalog_sha256: text
+    snapshot_sha256: text
+    generation: i64
+    policy_revision: i64
+    now_unix_seconds: i64
+    minimum_evidence_unix_seconds: i64
+    qualification_profile: text
+
+@allow(primitive_api) # reason: authenticated collector UTC timestamp is checked against independently scoped freshness
+pub struct PackageReleaseAdmissionProviderV1:
+    publisher: TrustedGithubPublisherEvidenceV1
+    repository: JsonValue
+    release: JsonValue
+    reference: JsonValue
+    annotated_tags: [JsonValue]
+    receipt_sha256: text
+    observed_unix_seconds: i64
+
+pub struct PackageReleaseReceiptSubjectV1:
+    selection: PackageArchiveSelection
+    source_commit: text
+    @allow(primitive_api) # reason: exact downloaded sidecar length complements its selected SHA-256
+    sidecar_length: i64
+
+@allow(primitive_api) # reason: verified receipt UTC time is checked against protected freshness bounds
+pub struct TrustedPackageReleaseReceiptV1:
+    subject: PackageReleaseReceiptSubjectV1
+    profile: text
+    receipt_sha256: text
+    verified_unix_seconds: i64
+
+pub struct PackageReleaseAdmissionVariantV1:
+    asset_url: text
+    exact_bytes: TrustedPackageReleaseReceiptV1
+    qualification: TrustedPackageReleaseReceiptV1
+
+pub struct PackageReleaseAdmissionInputV1:
+    request_bytes: [u8]
+    namespace_bytes: [u8]
+    scope: PackageReleaseAdmissionScopeV1
+    provider: PackageReleaseAdmissionProviderV1
+    variants: [PackageReleaseAdmissionVariantV1]
+    policy: PackageRegistryPolicy
+    existing: [PackageReviewedReleaseExport]
+
+pub enum PackageReleaseAdmissionDispositionV1:
+    NewRelease
+    AlreadyAdmittedSameBytes
+
+pub struct PreparedPackageReleaseAdmissionV1:
+    disposition: PackageReleaseAdmissionDispositionV1
+    record: SdnValue
+    canonical_bytes: [u8]
+    sha256: text
+    release_export: PackageReviewedReleaseExport
+
+pub fn prepare_release_admission(input: PackageReleaseAdmissionInputV1) -> Result<PreparedPackageReleaseAdmissionV1, text>:
+    val scope = input.scope
+    _admission_scope(input)?
+    val prepared = prepare_package_release_review_v1(input.request_bytes, input.namespace_bytes)?
+    val reviewed = require_package_release_provider_v1(prepared, input.provider.publisher)?
+    if reviewed.request_id != scope.request_id or reviewed.selection.identity.registry != scope.registry:
+        return Err("admission_request_scope_mismatch")
+    if not registration_component(reviewed.selection.identity.kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64):
+        return Err("admission_package_kind_invalid")
+    if package_bytes_sha256(input.namespace_bytes)? != scope.namespace_sha256:
+        return Err("admission_namespace_scope_mismatch")
+    if input.existing.len() > 1024: return Err("admission_catalog_limit")
+    for prior in input.existing:
+        if prior.sidecar.identity.registry != scope.registry:
+            return Err("admission_catalog_registry_mismatch")
+    if release_admission_catalog_sha256_v1(input.existing)? != scope.existing_catalog_sha256:
+        return Err("admission_catalog_base_mismatch")
+    val binding = PackageReleaseSidecarBinding(identity: reviewed.selection.identity,
+        sha256: reviewed.selection.sidecar_sha256, length: reviewed.sidecar_bytes.len())
+    val decoded = decode_package_release_sidecar(reviewed.sidecar_bytes, binding)?
+    if input.variants.len() != decoded.artifacts.candidates.len() or input.variants.len() == 0 or input.variants.len() > 256:
+        return Err("admission_variant_evidence_incomplete")
+    var locations: [PackageReviewedArtifactLocation] = []
+    var receipts: Dict<text, SdnValue> = {}
+    var selected_seen = false
+    for candidate in decoded.artifacts.candidates:
+        val selection = PackageArchiveSelection(identity: binding.identity, sidecar_sha256: binding.sha256, artifact: candidate)
+        val key = _snapshot_export_variant_key(candidate.variant)
+        if receipts.contains_key(key): return Err("admission_duplicate_variant")
+        var evidence: PackageReleaseAdmissionVariantV1? = None
+        for variant in input.variants:
+            if _snapshot_export_variant_key(variant.exact_bytes.subject.selection.artifact.variant) == key:
+                if evidence.?: return Err("admission_duplicate_evidence")
+                evidence = Some(variant)
+        val matched = match evidence:
+            case Some(value): value
+            case None: return Err("admission_variant_evidence_missing")
+        _admission_receipt(matched.exact_bytes, selection, binding.length, scope, "exact-archive-and-sidecar-bytes/1")?
+        _admission_receipt(matched.qualification, selection, binding.length, scope, scope.qualification_profile)?
+        validate_publication_github_location(reviewed.repository, reviewed.tag, matched.asset_url)?
+        if key == _snapshot_export_variant_key(reviewed.selection.artifact.variant):
+            if matched.asset_url != reviewed.asset_url: return Err("admission_selected_asset_mismatch")
+            selected_seen = true
+        val variant_review = ReviewedPackageReleaseProposalV1(request_id: reviewed.request_id, selection: selection,
+            declared_artifacts: reviewed.declared_artifacts, sidecar_bytes: reviewed.sidecar_bytes,
+            repository: reviewed.repository, tag: reviewed.tag, asset_url: matched.asset_url, evidence_needed: reviewed.evidence_needed)
+        val observed = validate_github_release_observations_v1(variant_review, input.provider.publisher, scope.approved_source_commit,
+            input.provider.repository, input.provider.release, input.provider.reference, input.provider.annotated_tags)?
+        _admission_policy(selection, scope.publisher_id, input.policy)?
+        locations.push(PackageReviewedArtifactLocation(sha256: candidate.sha256, length: candidate.length, https: matched.asset_url))
+        receipts[key] = SdnValue.Dict({"archive_sha256": SdnValue.String(candidate.sha256), "archive_length": SdnValue.Int(candidate.length),
+            "https": SdnValue.String(matched.asset_url), "asset_id": SdnValue.Int(observed.asset_id), "release_id": SdnValue.Int(observed.release_id),
+            "exact_bytes_receipt_sha256": SdnValue.String(matched.exact_bytes.receipt_sha256),
+            "qualification_receipt_sha256": SdnValue.String(matched.qualification.receipt_sha256)})
+    if not selected_seen: return Err("admission_selected_variant_missing")
+    val release = PackageReviewedReleaseExport(publisher_id: scope.publisher_id, sidecar: binding,
+        sidecar_bytes: reviewed.sidecar_bytes, locations: locations)
+    val location_record = _snapshot_export_locations(release, decoded.artifacts.candidates)?
+    val disposition = _admission_existing(release, location_record, input.existing)?
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-admission-proposal/1"),
+        "status": SdnValue.String("proposed"), "request_id": SdnValue.String(scope.request_id),
+        "package": _admission_identity(binding.identity), "publisher_id": SdnValue.String(scope.publisher_id),
+        "source_commit": SdnValue.String(scope.approved_source_commit), "namespace_sha256": SdnValue.String(scope.namespace_sha256),
+        "repository": SdnValue.String(reviewed.repository), "tag": SdnValue.String(reviewed.tag),
+        "github_owner_id": SdnValue.Int(prepared.expected_owner_id), "github_repository_id": SdnValue.Int(prepared.expected_repository_id),
+        "review_receipt_sha256": SdnValue.String(scope.review_receipt_sha256), "provider_receipt_sha256": SdnValue.String(scope.observation_receipt_sha256),
+        "existing_catalog_sha256": SdnValue.String(scope.existing_catalog_sha256), "snapshot_sha256": SdnValue.String(scope.snapshot_sha256),
+        "generation": SdnValue.Int(scope.generation), "policy_revision": SdnValue.Int(scope.policy_revision),
+        "minimum_evidence_unix_seconds": SdnValue.Int(scope.minimum_evidence_unix_seconds),
+        "provider_observed_unix_seconds": SdnValue.Int(input.provider.observed_unix_seconds),
+        "checked_unix_seconds": SdnValue.Int(scope.now_unix_seconds), "sidecar_sha256": SdnValue.String(binding.sha256),
+        "sidecar_length": SdnValue.Int(binding.length), "qualification_profile": SdnValue.String(scope.qualification_profile),
+        "variants": SdnValue.Dict(receipts), "disposition": SdnValue.String(if disposition == PackageReleaseAdmissionDispositionV1.NewRelease: "new" else: "same_bytes")})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    if bytes.len() > 1048576: return Err("admission_record_limit")
+    Ok(PreparedPackageReleaseAdmissionV1(disposition: disposition, record: record, canonical_bytes: bytes,
+        sha256: package_bytes_sha256(bytes)?, release_export: release))
+
+fn _admission_scope(input: PackageReleaseAdmissionInputV1) -> Result<(), text>:
+    val scope = input.scope
+    for digest in [scope.request_id, scope.namespace_sha256, scope.review_receipt_sha256, scope.observation_receipt_sha256,
+            scope.existing_catalog_sha256, scope.snapshot_sha256]:
+        if not sha256_lower_hex_valid(digest): return Err("admission_scope_digest_invalid")
+    _remote_git_sha(scope.approved_source_commit)?
+    _validate_export_publisher(scope.publisher_id)?
+    if scope.now_unix_seconds <= 0 or scope.minimum_evidence_unix_seconds <= 0 or
+            scope.minimum_evidence_unix_seconds > scope.now_unix_seconds or scope.generation < 1 or scope.policy_revision < 1:
+        return Err("admission_scope_clock_or_revision_invalid")
+    if not registration_component(scope.qualification_profile, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-", 128) or
+            scope.qualification_profile == "exact-archive-and-sidecar-bytes/1": return Err("admission_qualification_profile_invalid")
+    val policy = input.policy
+    if policy.registry != scope.registry or policy.snapshot_sha256 != scope.snapshot_sha256 or policy.generation != scope.generation or
+            policy.revision != scope.policy_revision or scope.now_unix_seconds >= policy.expires_unix_seconds or policy.denials.len() > 2048:
+        return Err("admission_current_policy_scope_mismatch")
+    match validate_registry_install_denials(policy.denials):
+        case Err(_): return Err("admission_policy_record_invalid")
+        case Ok(_): ()
+    if input.provider.receipt_sha256 != scope.observation_receipt_sha256:
+        return Err("admission_provider_receipt_scope_mismatch")
+    _admission_fresh(input.provider.observed_unix_seconds, scope)
+
+@allow(primitive_api) # reason: receipt UTC timestamp is checked against explicitly trusted operation freshness bounds
+fn _admission_fresh(observed: i64, scope: PackageReleaseAdmissionScopeV1) -> Result<(), text>:
+    if observed < scope.minimum_evidence_unix_seconds or observed > scope.now_unix_seconds: return Err("admission_evidence_stale")
+    Ok(())
+
+@allow(primitive_api) # reason: exact selected sidecar byte count is bound by both independent receipt subjects
+fn _admission_receipt(receipt: TrustedPackageReleaseReceiptV1, selection: PackageArchiveSelection, sidecar_length: i64,
+        scope: PackageReleaseAdmissionScopeV1, profile: text) -> Result<(), text>:
+    if receipt.profile != profile or not sha256_lower_hex_valid(receipt.receipt_sha256): return Err("admission_receipt_role_invalid")
+    _admission_fresh(receipt.verified_unix_seconds, scope)?
+    val subject = receipt.subject
+    val actual = subject.selection
+    # The export key's absent sentinels are safe only for validated variants.
+    # Public receipt structs must not alias None with Some("") or Some(-1).
+    for value in [actual.artifact.variant.cpu_baseline, actual.artifact.variant.libc, actual.artifact.variant.minimum_libc]:
+        match value:
+            case Some(text_value):
+                if text_value == "": return Err("admission_receipt_subject_invalid")
+            case None: ()
+    for value in [actual.artifact.variant.compiler_abi, actual.artifact.variant.runtime_abi, actual.artifact.variant.plugin_abi]:
+        match value:
+            case Some(number):
+                if number < 0: return Err("admission_receipt_subject_invalid")
+            case None: ()
+    if sdn_encode_canonical(_admission_identity(actual.identity)) != sdn_encode_canonical(_admission_identity(selection.identity)) or
+            actual.sidecar_sha256 != selection.sidecar_sha256 or subject.sidecar_length != sidecar_length or
+            actual.artifact.sha256 != selection.artifact.sha256 or actual.artifact.length != selection.artifact.length or
+            _snapshot_export_variant_key(actual.artifact.variant) != _snapshot_export_variant_key(selection.artifact.variant) or
+            subject.source_commit != scope.approved_source_commit: return Err("admission_receipt_subject_mismatch")
+    Ok(())
+
+# New releases have no authenticated shard yet. Reuse current policy's typed
+# install-denial vocabulary directly; do not fabricate an admitted shard.
+fn _admission_policy(selection: PackageArchiveSelection, publisher: text, policy: PackageRegistryPolicy) -> Result<(), text>:
+    for denial in policy.denials:
+        if registry_install_denial_matches(denial, selection.identity, publisher, selection.artifact.sha256)?:
+            return Err("admission_current_policy_denied")
+    Ok(())
+
+fn _admission_identity(identity: PackageDescriptorIdentity) -> SdnValue:
+    SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+
+# Protected storage can use this stable catalog projection as its CAS base. The
+# caller must bind that base independently, not compute scope from untrusted rows.
+pub fn release_admission_catalog_sha256_v1(existing: [PackageReviewedReleaseExport]) -> Result<text, text>:
+    package_bytes_sha256(release_admission_catalog_bytes_v1(existing)?)
+
+# These exact canonical bytes, not a reconstructed JSON or SDN rendering, are
+# the digest preimage for the protected writer. They reference sidecar bytes;
+# the caller must retain the immutable sidecar objects separately.
+pub fn release_admission_catalog_bytes_v1(existing: [PackageReviewedReleaseExport]) -> Result<[u8], text>:
+    if existing.len() > 1024: return Err("admission_catalog_limit")
+    var rows: Dict<text, SdnValue> = {}
+    var publishers: Dict<text, text> = {}
+    var retained = 0
+    for release in existing:
+        retained = retained + release.sidecar_bytes.len()
+        if retained > 16777216: return Err("admission_catalog_limit")
+        _validate_export_publisher(release.publisher_id)?
+        val decoded = decode_package_release_sidecar(release.sidecar_bytes, release.sidecar)?
+        val locations = _snapshot_export_locations(release, decoded.artifacts.candidates)?
+        val identity = release.sidecar.identity
+        validate_registration_registry_id(identity.registry)?
+        validate_registration_package(identity.name)?
+        parse_registry_version(identity.version)?
+        if not registration_component(identity.kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64): return Err("admission_package_kind_invalid")
+        val package_key = identity.registry + ":" + identity.name
+        if publishers.contains_key(package_key) and publishers[package_key] != release.publisher_id:
+            return Err("admission_catalog_publisher_conflict")
+        publishers[package_key] = release.publisher_id
+        val key = package_key + "@" + identity.version
+        if rows.contains_key(key): return Err("admission_catalog_duplicate_release")
+        rows[key] = SdnValue.Dict({"package": _admission_identity(identity), "publisher_id": SdnValue.String(release.publisher_id),
+            "sidecar_sha256": SdnValue.String(release.sidecar.sha256), "sidecar_length": SdnValue.Int(release.sidecar.length), "locations": locations})
+    Ok(text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict(rows)) + "\n"))
+
+fn _admission_existing(release: PackageReviewedReleaseExport, locations: SdnValue,
+        existing: [PackageReviewedReleaseExport]) -> Result<PackageReleaseAdmissionDispositionV1, text>:
+    val identity = release.sidecar.identity
+    for prior in existing:
+        val old = prior.sidecar.identity
+        if old.registry != identity.registry or old.name != identity.name: continue
+        # This ledger schema has no authorized transfer event. A new version
+        # is not a namespace transfer, and must not change moderation identity.
+        if prior.publisher_id != release.publisher_id:
+            return Err("admission_publisher_transfer_requires_separate_authority")
+        if old.version != identity.version: continue
+        if old.kind != identity.kind or prior.sidecar.sha256 != release.sidecar.sha256 or
+                prior.sidecar.length != release.sidecar.length: return Err("admission_immutable_release_conflict")
+        val decoded = decode_package_release_sidecar(prior.sidecar_bytes, prior.sidecar)?
+        if sdn_encode_canonical(_snapshot_export_locations(prior, decoded.artifacts.candidates)?) != sdn_encode_canonical(locations):
+            return Err("admission_location_change_requires_separate_authority")
+        return Ok(PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes)
+    Ok(PackageReleaseAdmissionDispositionV1.NewRelease)
+
+# Pure compare-and-swap plan for the protected catalog writer. The caller must
+# hold/recheck the independently authenticated catalog and policy base during
+# durable commit; constructing this plan does not mutate or admit anything.
+pub struct PackageReleaseAdmissionTransitionV1:
+    prepared: PreparedPackageReleaseAdmissionV1
+    base_catalog_sha256: text
+    next_catalog_sha256: text
+    next_catalog_bytes: [u8]
+    next_catalog: [PackageReviewedReleaseExport]
+
+pub fn plan_release_admission_transition_v1(input: PackageReleaseAdmissionInputV1) -> Result<PackageReleaseAdmissionTransitionV1, text>:
+    # Always run the full preflight on the supplied current catalog, not a
+    # forgeable prepared result supplied by a caller.
+    val prepared = prepare_release_admission(input)?
+    var next_catalog: [PackageReviewedReleaseExport] = []
+    for release in input.existing:
+        next_catalog.push(release)
+    if prepared.disposition == PackageReleaseAdmissionDispositionV1.NewRelease:
+        next_catalog.push(prepared.release_export)
+    # Revalidate the entire successor including its size bounds and stable
+    # publisher bindings before proposing the new expected catalog hash.
+    val next_bytes = release_admission_catalog_bytes_v1(next_catalog)?
+    val next_digest = package_bytes_sha256(next_bytes)?
+    if prepared.disposition == PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes and next_digest != input.scope.existing_catalog_sha256:
+        return Err("admission_replay_catalog_changed")
+    Ok(PackageReleaseAdmissionTransitionV1(prepared: prepared, base_catalog_sha256: input.scope.existing_catalog_sha256,
+        next_catalog_sha256: next_digest, next_catalog_bytes: next_bytes, next_catalog: next_catalog))

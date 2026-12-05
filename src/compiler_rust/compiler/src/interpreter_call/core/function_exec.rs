@@ -1,11 +1,11 @@
 // Core function execution logic
 
-use super::arg_binding::{bind_args, bind_args_with_values, bind_args_with_values_named, name_callee};
+use super::arg_binding::{bind_args, bind_args_with_places, bind_args_with_values, bind_args_with_values_named, name_callee};
 use super::async_support::{is_async_function, wrap_async_result};
 use super::macros::*;
 use crate::error::CompileError;
 use crate::interpreter::{
-    exec_block_fn, Control, CONST_NAMES, IMMUTABLE_VARS, IN_IMMUTABLE_FN_METHOD, GENERATOR_YIELDS, CURRENT_EXEC_MODULE,
+    evaluate_expr, exec_block_fn, Control, CONST_NAMES, IMMUTABLE_VARS, IN_IMMUTABLE_FN_METHOD, GENERATOR_YIELDS, CURRENT_EXEC_MODULE,
     FUNCTION_MODULE_OWNER, MODULE_ENV_BY_OWNER, MODULE_GLOBALS, owned_global, owned_globals_snapshot, owner_bindings,
     owner_has_globals, seed_owner_globals, set_owned_global, visit_pattern_binding_names,
 };
@@ -216,7 +216,7 @@ pub(crate) fn validate_sffi_return_contract(
     }
 }
 
-fn function_module_owner(func: &FunctionDef) -> Option<Arc<str>> {
+pub(crate) fn function_module_owner(func: &FunctionDef) -> Option<Arc<str>> {
     let key = func as *const FunctionDef as usize;
     FUNCTION_MODULE_OWNER
         .with(|cell| cell.borrow().get(&key).cloned())
@@ -244,6 +244,10 @@ fn function_module_owner(func: &FunctionDef) -> Option<Arc<str>> {
 // (cached per-owner env template + write-log patching, 2026-08-21) still
 // cloned a growing overlay per call and rescanned every binding per changed
 // global; measured at 2.1 GB RSS and >150 s on `lint driver_types.spl`.
+// The caller-side publish/refresh walks that still run on every call out of a
+// frame iterate `publish_candidate_entries` (names the frame wrote or
+// synced), so a wide module-level caller frame no longer pays
+// O(module globals) per call either (2026-11-27, same bug doc).
 // doc/08_tracking/bug/seed_interpreter_env_rebuild_per_call_o_globals_2026-08-21.md
 
 /// The module scope for functions owned by `owner`, over the CURRENT live
@@ -331,20 +335,20 @@ fn env_audit_enabled() -> bool {
 }
 
 pub(crate) fn publish_live_bound_globals(env: &Env) {
-    // Counted, not guessed: this scan is O(caller frame width) and runs on
-    // every call out of the frame. See the PUBLISH_GLOBALS_* comment in
-    // perf_counters.rs.
+    // Counted, not guessed: this scan is O(names the frame wrote or synced)
+    // and runs on every call out of the frame. See the PUBLISH_GLOBALS_*
+    // comment in perf_counters.rs.
     // This runs on EVERY call out of a frame, so the instrumentation is behind
     // ONE `enabled()` load rather than one per counter.
     if crate::perf_counters::enabled() {
         crate::perf_counters::bump(&crate::perf_counters::PUBLISH_GLOBALS_CALLS, 1);
         crate::perf_counters::bump(
             &crate::perf_counters::PUBLISH_GLOBALS_SCANNED,
-            env.nonlocal_overlay_len() as u64,
+            env.publish_candidate_len() as u64,
         );
         crate::perf_counters::bump(
             &crate::perf_counters::PUBLISH_GLOBALS_NONLOCAL,
-            env.nonlocal_overlay_entries().count() as u64,
+            env.nonlocal_overlay_len() as u64,
         );
         // Fail-closed audit of the superset invariant: any overlay name the
         // superset does not cover would have its global write dropped here.
@@ -359,9 +363,14 @@ pub(crate) fn publish_live_bound_globals(env: &Env) {
         }
     }
     // Empty for the ordinary frame, and `Vec::new()` does not allocate, so the
-    // common path here is a single `is_empty` on the superset.
+    // common path here is a single pass over an empty candidate set.
+    // Candidate-driven (see CowEnv::publish_candidate_entries): O(names this
+    // frame wrote or synced), not O(superset) — a module-level caller frame's
+    // superset holds every declared global, and this scan runs on EVERY call
+    // out of the frame. `changed` is identical to the superset walk: the
+    // candidates are exactly the overlay entries a publish can act on.
     let changed = env
-        .nonlocal_overlay_entries()
+        .publish_candidate_entries()
         .filter(|(name, _)| !env.is_refreshed_global(name))
         .filter_map(|(name, value)| {
             env.global_binding(name)
@@ -390,10 +399,11 @@ pub(crate) fn publish_live_bound_globals(env: &Env) {
 /// refresh of any stale global copy sitting in the frame's own overlay.
 pub(crate) fn refresh_live_bound_globals(env: &mut Env) {
     env.refresh_scope(owned_globals_snapshot());
-    // Same set the overlay walk produced, off the `nonlocal_overlay` superset
-    // (see CowEnv::nonlocal_overlay): O(aliases) instead of O(frame width).
+    // Same set the superset walk produced, off the publish candidates
+    // (see CowEnv::publish_candidate_entries): O(names written or synced)
+    // instead of O(frame width).
     let stale = env
-        .nonlocal_overlay_entries()
+        .publish_candidate_entries()
         .filter_map(|(name, _)| env.global_binding(name))
         .collect::<HashSet<_>>();
     for (owner, name) in stale {
@@ -410,7 +420,7 @@ pub(crate) fn sync_live_bound_globals(local_env: &Env, outer_env: &mut Env) {
         .forwarded_globals()
         .map(|((owner, name), value)| ((Arc::clone(owner), name.clone()), value.clone()))
         .collect::<HashMap<_, _>>();
-    for (local_name, _) in local_env.nonlocal_overlay_entries() {
+    for (local_name, _) in local_env.publish_candidate_entries() {
         let Some((owner, source_name)) = local_env.global_binding(local_name) else {
             continue;
         };
@@ -447,10 +457,10 @@ pub(crate) fn sync_owned_captured_globals(func: &FunctionDef, local_env: &Env, o
     }
     let mut changed = Vec::new();
     let mut live_for_caller = Vec::new();
-    // Superset-driven (see CowEnv::nonlocal_overlay): the `is_local` half of
-    // this filter is now structural, so the walk is O(aliases), not O(callee
-    // frame width).
-    for (local_name, value) in local_env.nonlocal_overlay_entries() {
+    // Candidate-driven (see CowEnv::publish_candidate_entries): the `is_local`
+    // half of this filter is now structural, so the walk is O(names written or
+    // synced), not O(callee frame width).
+    for (local_name, value) in local_env.publish_candidate_entries() {
         if func.params.iter().any(|param| param.name == *local_name) {
             continue;
         }
@@ -553,6 +563,10 @@ fn mark_block_locals(block: &Block, env: &mut Env) {
 
 static INTERPRETER_CALL_TRACE: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("SIMPLE_INTERPRETER_CALL_TRACE").ok());
+
+pub(crate) fn is_call_trace_active() -> bool {
+    INTERPRETER_CALL_TRACE.is_some()
+}
 
 fn trace_interpreter_call_enter(func: &FunctionDef) -> Option<Instant> {
     let filter = INTERPRETER_CALL_TRACE.as_deref()?;
@@ -792,8 +806,22 @@ pub(crate) fn execute_function_body(
 
     // Save current CONST_NAMES and IMMUTABLE_VARS, clear for function scope
     // Use std::mem::take to swap+clear in one step (avoids clone allocation)
-    let saved_const_names = CONST_NAMES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let saved_immutable_vars = IMMUTABLE_VARS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let saved_const_names = CONST_NAMES.with(|cell| {
+        let mut r = cell.borrow_mut();
+        if r.is_empty() {
+            HashSet::new()
+        } else {
+            std::mem::take(&mut *r)
+        }
+    });
+    let saved_immutable_vars = IMMUTABLE_VARS.with(|cell| {
+        let mut r = cell.borrow_mut();
+        if r.is_empty() {
+            HashSet::new()
+        } else {
+            std::mem::take(&mut *r)
+        }
+    });
     if let Some(traced) = crate::interpreter::const_trace_target() {
         if saved_const_names.contains(traced) {
             eprintln!(
@@ -923,8 +951,16 @@ pub(crate) fn execute_function_body(
             );
         }
     }
-    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
+    CONST_NAMES.with(|cell| {
+        if !saved_const_names.is_empty() || !cell.borrow().is_empty() {
+            *cell.borrow_mut() = saved_const_names;
+        }
+    });
+    IMMUTABLE_VARS.with(|cell| {
+        if !saved_immutable_vars.is_empty() || !cell.borrow().is_empty() {
+            *cell.borrow_mut() = saved_immutable_vars;
+        }
+    });
     if simple_runtime::value::heap::rt_mem_attr_enabled() != 0 {
         if let Some(owner) = &saved_exec_module {
             simple_runtime::value::heap::set_current_owner(owner.as_ref());
@@ -968,7 +1004,7 @@ pub(crate) fn execute_function_body(
             },
             None,
         ),
-        Err(CompileError::TryError(val)) => (SffiReturnOrigin::ForeignRawResult, Some(*val)),
+        Err(CompileError::TryError(val) | CompileError::ArmReturn(val)) => (SffiReturnOrigin::ForeignRawResult, Some(*val)),
         Err(e) => return Err(e),
     };
     let result = match extracted {
@@ -1130,6 +1166,7 @@ pub(crate) fn exec_function_with_bound_args(
 pub(crate) fn exec_function_with_values_and_writeback(
     func: &FunctionDef,
     args: Vec<Value>,
+    arg_places: Vec<Option<crate::interpreter::place::Place>>,
     original_args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -1142,7 +1179,44 @@ pub(crate) fn exec_function_with_values_and_writeback(
             func,
             args,
             original_args,
+            arg_places,
             outer_env,
+            None,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )
+    })
+}
+
+/// `exec_function_with_captured_env` for arguments the caller has ALREADY
+/// evaluated: the closure body runs over `captured_env`, while `original_args`
+/// only map parameters back to caller places for write-back (never evaluated
+/// again). Used when the unqualified-call overload probe evaluated the
+/// arguments and then fell through to an env-bound function value.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+#[allow(clippy::too_many_arguments)] // reason: mirrors exec_function_with_captured_env with pre-evaluated values
+pub(crate) fn exec_function_with_values_and_captured_env(
+    func: &FunctionDef,
+    args: Vec<Value>,
+    arg_places: Vec<Option<crate::interpreter::place::Place>>,
+    original_args: &[Argument],
+    outer_env: &mut Env,
+    captured_env: &Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    with_effect_check!(func, {
+        exec_function_with_values_and_writeback_inner(
+            func,
+            args,
+            original_args,
+            arg_places,
+            outer_env,
+            Some(captured_env),
             functions,
             classes,
             enums,
@@ -1237,8 +1311,7 @@ pub(crate) fn exec_function_with_captured_env(
         let mut local_env = captured_env_with_live_globals(func, captured_env);
 
         let self_mode = SelfMode::IncludeSelf;
-        let arg_places = capture_argument_places(args, outer_env, functions, classes, enums, impl_methods);
-        let bound_args = bind_args(
+        let (bound_args, arg_places) = bind_args_with_places(
             &func.params,
             args,
             outer_env,
@@ -1911,6 +1984,196 @@ fn merge_aliased_mut_array_group(base: &Arc<ArrayData>, forks: &[Value]) -> Opti
     changed.then_some(merged)
 }
 
+/// True when every index expression on the place path of `expr` can be
+/// evaluated a second time without running user code, so the argument may be
+/// read by plain evaluation after `resolve_place` already ran each index.
+///
+/// Literals, bound names and field reads never dispatch. An operator or a
+/// nested index can: `a + b` calls a user `__add__` and `o[k]` a user
+/// `__getitem__` when the operand is an `Object`. Receiver types are only known
+/// at run time, so those shapes are decided on the CURRENT values: operator
+/// operands must be builtin scalars and a nested index receiver a builtin
+/// container, read from `env` (a name or a field chain on a name). Anything
+/// else (an object, an unbound or module-level name, a call) takes the
+/// hidden-binding path, which reads every index once.
+/// Bug: doc/08_tracking/bug/seed_call_arg_operator_index_may_run_twice_2026-11-30.md
+pub(crate) fn place_indices_side_effect_free(expr: &Expr, env: &Env) -> bool {
+    fn literal(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Nil
+        )
+    }
+    fn is_scalar(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Int(_)
+                | Value::UInt { .. }
+                | Value::Float(_)
+                | Value::Float32(_)
+                | Value::Bool(_)
+                | Value::Str(_)
+                | Value::StrBytes(_)
+                | Value::Nil
+        )
+    }
+    fn is_builtin_container(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Array(_)
+                | Value::FrozenArray(_)
+                | Value::ByteArray(_)
+                | Value::FrozenByteArray(_)
+                | Value::FixedSizeArray { .. }
+                | Value::Tuple(_)
+                | Value::LabeledTuple { .. }
+                | Value::Dict(_)
+                | Value::FrozenDict(_)
+                | Value::Str(_)
+                | Value::StrBytes(_)
+        )
+    }
+    // Stored value of `name.f.g`; `None` for anything that is not a plain
+    // field chain on a bound name.
+    fn field_value(receiver: &Expr, field: &str, env: &Env) -> Option<Value> {
+        match receiver {
+            Expr::Identifier(name) => env.get(name)?.aggregate_field(field),
+            Expr::FieldAccess { receiver, field: inner } => field_value(receiver, inner, env)?.aggregate_field(field),
+            _ => None,
+        }
+    }
+    // Is the current value of `expr` (a name or a field chain) of the kind `want` accepts?
+    fn value_is(expr: &Expr, env: &Env, want: fn(&Value) -> bool) -> bool {
+        match expr {
+            Expr::Identifier(name) => env.get(name).is_some_and(want),
+            Expr::FieldAccess { receiver, field } => field_value(receiver, field, env).is_some_and(|v| want(&v)),
+            _ => false,
+        }
+    }
+    // Operand of an operator: a builtin scalar, so no `__add__` / `__neg__` /
+    // ... overload can be selected.
+    fn scalar(expr: &Expr, env: &Env) -> bool {
+        match expr {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => value_is(expr, env, is_scalar),
+            Expr::Unary { operand, .. } => scalar(operand, env),
+            Expr::Binary { left, right, .. } => scalar(left, env) && scalar(right, env),
+            other => literal(other),
+        }
+    }
+    fn pure(expr: &Expr, env: &Env) -> bool {
+        match expr {
+            Expr::Identifier(_) => true,
+            Expr::FieldAccess { receiver, .. } => pure(receiver, env),
+            // Receiver of a nested index: a builtin container, so no `__getitem__`.
+            Expr::Index { receiver, index } => value_is(receiver, env, is_builtin_container) && pure(index, env),
+            Expr::Unary { .. } | Expr::Binary { .. } => scalar(expr, env),
+            other => literal(other),
+        }
+    }
+    match expr {
+        Expr::Index { receiver, index } => pure(index, env) && place_indices_side_effect_free(receiver, env),
+        Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver, env),
+        _ => true,
+    }
+}
+
+/// Evaluate ONE call argument, at its turn in source order, together with the
+/// caller place it designates (for the post-call `mut` write-back).
+///
+/// The place is resolved first; `resolve_place` runs each index expression
+/// exactly once. When an index could run user code (`f(xs[c.next()])`,
+/// `f(g[g.len() - 1])`), the argument value is then read through that same
+/// place: the expression is evaluated with every index replaced by a hidden
+/// binding holding the value the index already produced, so no index runs a
+/// second time and any index value (int, text, float, object) works. Arguments
+/// whose indices are pure keep the plain evaluation. A non-place argument
+/// (call result, literal) gets `None`: `resolve_place` returns `None` before
+/// evaluating any index there, so it is evaluated exactly once as written.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+pub(crate) fn evaluate_argument_with_place(
+    expr: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Value, Option<crate::interpreter::place::Place>), CompileError> {
+    use crate::interpreter::place::{resolve_place, Projection};
+    if place_indices_side_effect_free(expr, env) {
+        let place = resolve_place(expr, env, functions, classes, enums, impl_methods).unwrap_or(None);
+        let value = evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
+        return Ok((value, place));
+    }
+    let Some(place) = resolve_place(expr, env, functions, classes, enums, impl_methods)? else {
+        return Ok((evaluate_expr(expr, env, functions, classes, enums, impl_methods)?, None));
+    };
+    // Same root-first order `resolve_place` pushed the index projections in.
+    fn bind_indices(expr: &Expr, names: &mut Vec<String>) -> Expr {
+        match expr {
+            Expr::Index { receiver, .. } => {
+                let receiver = bind_indices(receiver, names);
+                // NUL-prefixed: no Simple program can spell this binding.
+                let name = format!("\u{0}arg_index_{}", names.len());
+                names.push(name.clone());
+                Expr::Index { receiver: Box::new(receiver), index: Box::new(Expr::Identifier(name)) }
+            }
+            Expr::FieldAccess { receiver, field } => {
+                Expr::FieldAccess { receiver: Box::new(bind_indices(receiver, names)), field: field.clone() }
+            }
+            Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(bind_indices(inner, names))),
+            other => other.clone(),
+        }
+    }
+    let mut names = Vec::new();
+    let read = bind_indices(expr, &mut names);
+    let indices = place.projections.iter().filter_map(|p| match p {
+        Projection::Index(value) => Some(value.clone()),
+        _ => None,
+    });
+    let mut saved = Vec::with_capacity(names.len());
+    for (name, value) in names.iter().zip(indices) {
+        saved.push((name.clone(), env.get(name).cloned()));
+        env.insert(name.clone(), value);
+    }
+    let value = evaluate_expr(&read, env, functions, classes, enums, impl_methods);
+    for (name, old) in saved.into_iter().rev() {
+        match old {
+            Some(old) => {
+                env.insert(name, old);
+            }
+            None => {
+                env.remove(&name);
+            }
+        }
+    }
+    Ok((value?, Some(place)))
+}
+
+/// Evaluate every argument once, left to right, with its write-back place
+/// (see `evaluate_argument_with_place`). A spread argument has no place.
+pub(crate) fn evaluate_arguments_with_places(
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Vec<Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut places = Vec::with_capacity(args.len());
+    for arg in args {
+        if matches!(arg.value, Expr::Spread(_)) {
+            values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
+            places.push(None);
+        } else {
+            let (value, place) = evaluate_argument_with_place(&arg.value, env, functions, classes, enums, impl_methods)?;
+            values.push(value);
+            places.push(place);
+        }
+    }
+    Ok((values, places))
+}
+
 // Bug #19 fix: write back mutable-container parameters to caller's bindings.
 //
 // When a function is called with a simple identifier argument (e.g., `f(a)`)
@@ -1923,28 +2186,6 @@ fn merge_aliased_mut_array_group(base: &Arc<ArrayData>, forks: &[Value]) -> Opti
 //
 // This is only done for identifier arguments and positional one-level field
 // arguments, and only for container types; primitives keep value semantics.
-/// Capture argument places BEFORE `bind_args` runs: the post-call write-back
-/// merges shared containers through these places, and any index expressions
-/// in the argument must resolve at argument-evaluation time, not after the
-/// body ran. Non-place arguments (calls, literals) get `None` and keep their
-/// previous no-write-back behavior.
-#[allow(clippy::too_many_arguments)]
-fn capture_argument_places(
-    args: &[Argument],
-    outer_env: &mut Env,
-    functions: &mut HashMap<String, Arc<FunctionDef>>,
-    classes: &mut HashMap<String, Arc<ClassDef>>,
-    enums: &Enums,
-    impl_methods: &ImplMethods,
-) -> Vec<Option<crate::interpreter::place::Place>> {
-    args.iter()
-        .map(|arg| {
-            crate::interpreter::place::resolve_place(&arg.value, outer_env, functions, classes, enums, impl_methods)
-                .unwrap_or(None)
-        })
-        .collect()
-}
-
 fn write_back_mutable_arguments(
     func: &FunctionDef,
     args: &[Argument],
@@ -2543,8 +2784,7 @@ fn exec_function_inner(
     } else {
         SelfMode::IncludeSelf
     };
-    let arg_places = capture_argument_places(args, outer_env, functions, classes, enums, impl_methods);
-    let bound = bind_args(
+    let (bound, arg_places) = bind_args_with_places(
         &func.params,
         args,
         outer_env,
@@ -2598,7 +2838,9 @@ fn exec_function_with_values_and_writeback_inner(
     func: &FunctionDef,
     args: Vec<Value>,
     original_args: &[Argument],
+    arg_places: Vec<Option<crate::interpreter::place::Place>>,
     outer_env: &mut Env,
+    captured_env: Option<&Env>,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
@@ -2622,12 +2864,9 @@ fn exec_function_with_values_and_writeback_inner(
     publish_and_repoint(outer_env);
     phase_end(&pc::OWNED_NS_PUBLISH_REPOINT, t);
     let t = phase_start();
-    let mut local_env = captured_env_with_live_globals(func, &Env::new());
+    let mut local_env = captured_env_with_live_globals(func, captured_env.unwrap_or(&Env::new()));
     phase_end(&pc::OWNED_NS_SCOPE, t);
     let self_mode = SelfMode::IncludeSelf;
-    let t = phase_start();
-    let arg_places = capture_argument_places(original_args, outer_env, functions, classes, enums, impl_methods);
-    phase_end(&pc::OWNED_NS_ARG_PLACES, t);
     let t = phase_start();
     let bound = bind_args_with_values_named(
         &func.params,
@@ -2665,7 +2904,9 @@ fn exec_function_with_values_and_writeback_inner(
         classes,
         enums,
         impl_methods,
-        true,
+        // A captured-env (closure) call does not wrap async, matching
+        // `exec_function_with_captured_env`.
+        captured_env.is_none(),
     );
     phase_end(&pc::OWNED_NS_BODY, t);
     // The callee is done executing: drop its snapshot so the sync below

@@ -1,0 +1,391 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+# Pure-Simple MIR lowering frees compiler-created string temporaries
+
+Bug: doc/08_tracking/bug/pure_simple_twin_string_temporaries_never_dropped_2026-12-01.md
+
+Twin of the Rust seed's `string_interp_drop_tests.rs` (PR #13318). The seed
+drops a fresh piece of a string `+` or an interpolation after the concat that
+consumed it. The pure-Simple lowering emitted no free, so every intermediate of
+`"k{i}_v"` or `a + b + c` stayed allocated on a self-hosted native build.
+
+The twin frees with an explicit `rt_string_free` call (`MirInstKind.Drop` is a
+no-op in LLVM codegen). A piece is freed only when it is a compiler-created
+fresh string consumed by the concat:
+
+- a concat result (`rt_strcat_tagged`) used as an operand of another concat;
+- a scalar rendered for the concat (`rt_raw_{i64,u64,bool,f64}_to_string`,
+  `rt_char_from_code`);
+- an interpolation's literal segment. Twin-specific: the seed's literals are
+  constants, the twin builds each segment with `rt_string_new` at run time.
+
+Never freed: named locals, fields, parameters, captures, conversions of a
+value that may already be text (`rt_value_to_string` / `rt_to_string`: the C
+runtime returns a string argument unchanged), and any returned, stored or
+appended value.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val NL: text = "\n"
+
+val TEMP_PRODUCERS: [text] = [
+    "rt_strcat_tagged", "rt_string_new", "rt_raw_i64_to_string", "rt_raw_u64_to_string",
+    "rt_raw_bool_to_string", "rt_raw_f64_to_string", "rt_char_from_code"
+]
+
+class DropReport:
+    found: bool
+    # Producer of each freed value: the callee that defined it, "<copy>" for a
+    # local assigned from another local, "<none>" for a parameter/unknown.
+    producers: [text]
+    # Freed locals still read after the free in the same block.
+    used_after_free: i64
+    # Locals freed more than once.
+    double_frees: i64
+    # MIR lowering errors: a fixture that did not lower proves nothing.
+    errors: i64
+    # rt_strcat_tagged calls in the function (the concat was really lowered).
+    concats: i64
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn inst_reads(inst: MirInst, id: i64) -> bool:
+    match inst.kind:
+        case Call(_, _, args):
+            for a in args:
+                if op_local(a) == id:
+                    return true
+            false
+        case Copy(_, src): src.id == id
+        case Move(_, src): src.id == id
+        case _: false
+
+fn term_reads(term: MirTerminator, id: i64) -> bool:
+    match term:
+        case Ret(value):
+            if val v = value:
+                return op_local(v) == id
+            false
+        case _: false
+
+fn report_for(function: MirFunction) -> DropReport:
+    var producer: Dict<i64, text> = {}
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(dest, func, _):
+                    if val d = dest:
+                        producer[d.id] = callee_name(func)
+                case Copy(dest, _): producer[dest.id] = "<copy>"
+                case Move(dest, _): producer[dest.id] = "<copy>"
+                case _: ()
+    var producers: [text] = []
+    var concats = 0
+    var freed: Dict<i64, bool> = {}
+    var used_after = 0
+    var doubles = 0
+    for block in function.blocks:
+        val insts = block.instructions
+        var i = 0
+        while i < insts.len():
+            match insts[i].kind:
+                case Call(_, func, args):
+                    if callee_name(func) == "rt_strcat_tagged":
+                        concats = concats + 1
+                    if callee_name(func) == "rt_string_free" and args.len() == 1:
+                        val id = op_local(args[0])
+                        producers.push(producer.get(id) ?? "<none>")
+                        if freed.contains(id):
+                            doubles = doubles + 1
+                        freed[id] = true
+                        var j = i + 1
+                        while j < insts.len():
+                            if inst_reads(insts[j], id):
+                                used_after = used_after + 1
+                            j = j + 1
+                        if term_reads(block.terminator, id):
+                            used_after = used_after + 1
+                case _: ()
+            i = i + 1
+    DropReport(found: true, producers: producers, used_after_free: used_after, double_frees: doubles, errors: 0, concats: concats)
+
+fn lower_report(src: text, name: text, bootstrap: text) -> DropReport:
+    val module = parse_full_frontend(src, "string_temp_drop.spl", "string_temp_drop.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("string_temp_drop.spl")
+    env_set("SIMPLE_BOOTSTRAP", bootstrap)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    env_set("SIMPLE_BOOTSTRAP", "")
+    val error_count = mir_lowering.errors.len()
+    for err in mir_lowering.errors:
+        print("MIR lowering error (boot={bootstrap}, fn={name}): {err.message}")
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        if short == name:
+            val r = report_for(function)
+            return DropReport(found: true, producers: r.producers, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: error_count, concats: r.concats)
+    DropReport(found: false, producers: [], used_after_free: 0, double_frees: 0, errors: error_count, concats: 0)
+
+fn count_of(r: DropReport, name: text) -> i64:
+    var n = 0
+    for p in r.producers:
+        if p == name:
+            n = n + 1
+    n
+
+fn conversions(r: DropReport) -> i64:
+    count_of(r, "rt_raw_i64_to_string") + count_of(r, "rt_raw_u64_to_string") +
+        count_of(r, "rt_raw_bool_to_string") + count_of(r, "rt_raw_f64_to_string")
+
+fn only_temporaries(r: DropReport) -> bool:
+    for p in r.producers:
+        if not TEMP_PRODUCERS.contains(p):
+            print("dropped a non-temporary string, producer={p}; drops={r.producers}")
+            return false
+    r.used_after_free == 0 and r.double_frees == 0
+
+fn lower_llvm(src: text) -> text:
+    val module = parse_full_frontend(src, "string_temp_drop.spl", "string_temp_drop.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("string_temp_drop.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    MirToLlvm.create("test.string_temp_drop", CodegenTarget.X86_64, nil).translate_module(mir)
+
+fn ssa_def(lines: [text], ssa: text) -> text:
+    for line in lines:
+        if line.trim().starts_with(ssa + " = "):
+            return line.trim()
+    ""
+
+fn free_arg_producer(lines: [text], call: text) -> text:
+    """Callee that produced a `rt_string_free` argument, following at most
+    one bit-preserving ptrtoint/inttoptr hop."""
+    val open = call.find("@rt_string_free(i64 ")
+    var ssa = call.substring(open + 20, call.len())
+    ssa = ssa.substring(0, ssa.find(")"))
+    var def = ssa_def(lines, ssa)
+    if def.contains(" = ptrtoint ") or def.contains(" = inttoptr "):
+        val parts = def.split(" ")
+        def = ssa_def(lines, parts[parts.len() - 3])
+    val at = def.find(" @")
+    if at < 0 or not def.contains(" = call "):
+        return "<none>"
+    val rest = def.substring(at + 2, def.len())
+    rest.substring(0, rest.find("("))
+
+val PRELUDE: text = "struct Holder:" + NL + "    name: text" + NL + "    n: i64" + NL + NL
+
+val BOOT_PATHS: [text] = ["1", ""]
+
+describe "pure-Simple MIR lowering frees string temporaries":
+    it "interpolation frees the scalar conversion and the inner concat":
+        val src = PRELUDE + "fn f(i: i64) -> i64:" + NL + "    val t = \"k{{i}}_v\"" + NL + "    t.len()" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
+            expect(count_of(r, "rt_strcat_tagged")).to_equal(1)
+
+    it "interpolation with a format spec drops only temporaries":
+        # The seed's case drops the rt_value_format_string piece. The twin
+        # lowers `"v={x:.2}!"` with no concat and no renderer at all (measured
+        # 2026-12-01: the only runtime call is rt_string_char_count), so there
+        # is nothing to free; this pins that no free appears.
+        val src = PRELUDE + "fn f(x: f64) -> i64:" + NL + "    val t = \"v={{x:.2}}!\"" + NL + "    t.len()" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.producers.len()).to_equal(0)
+
+    it "interpolation keeps named text pieces":
+        val src = PRELUDE + "fn f(s: text, h: Holder) -> text:" + NL +
+            "    val p = \"x\"" + NL +
+            "    val g = \\: \"{{p}}-{{s}}\"" + NL +
+            "    val r = \"{{s}}-{{h.name}}-{{p}}\"" + NL +
+            "    r + g()" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            # Typed path: every piece is text, nothing is rendered. On the
+            # flat bootstrap path `h.name` loads as an i64 word and goes
+            # through rt_raw_i64_to_string (pre-existing); that render is a
+            # new string, so freeing it never frees the field.
+            if boot == "":
+                expect(conversions(r)).to_equal(0)
+
+    it "interpolation keeps conversions of a value that may already be text":
+        val src = PRELUDE +
+            "fn a(x: i64 | text) -> text:" + NL + "    \"a{{x}}b\"" + NL + NL +
+            "fn b(x: text?) -> text:" + NL + "    \"a{{x}}b\"" + NL + NL +
+            "fn c<T>(x: T) -> text:" + NL + "    \"a{{x}}b\"" + NL + NL +
+            "fn d(s: text, x: i64 | text) -> text:" + NL + "    s + \"{{x}}\"" + NL
+        for boot in BOOT_PATHS:
+            for name in ["a", "b", "c", "d"]:
+                val r = lower_report(src, name, boot)
+                expect(r.found).to_equal(true)
+                expect(r.errors).to_equal(0)
+                expect(r.concats > 0).to_equal(true)
+                expect(only_temporaries(r)).to_equal(true)
+                expect(count_of(r, "rt_value_to_string")).to_equal(0)
+                expect(count_of(r, "rt_to_string")).to_equal(0)
+
+    it "self-interpolation accumulator frees temporaries plus one proven accumulator release":
+        # TODO 510: `s` is the only holder of each value it holds (fresh
+        # writes, reads only as concat operands and the return), so
+        # text_accum_release_v1 frees the replaced value once per iteration
+        # (text_accum_release_spec.spl). Every other free is a temporary.
+        val src = PRELUDE + "fn f(n: i64) -> text:" + NL +
+            "    var s = \"\"" + NL +
+            "    var i = 0" + NL +
+            "    while i < n:" + NL +
+            "        s = \"{{s}}{{i}},\"" + NL +
+            "        i = i + 1" + NL +
+            "    s" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(count_of(r, "<copy>")).to_equal(1)
+            var others: [text] = []
+            for p in r.producers:
+                if p != "<copy>":
+                    others.push(p)
+            val rest = DropReport(found: true, producers: others, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: r.errors, concats: r.concats)
+            expect(only_temporaries(rest)).to_equal(true)
+
+    it "returned interpolation result is never freed":
+        val src = PRELUDE + "fn f(i: i64) -> text:" + NL + "    \"k{{i}}\"" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "chained text plus frees the inner concat only":
+        val src = PRELUDE + "fn f(a: text, b: text, c: text) -> text:" + NL + "    a + b + c" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            expect(count_of(r, "rt_strcat_tagged")).to_equal(1)
+
+    it "text plus a scalar frees the rendered scalar":
+        val src = PRELUDE + "fn f(a: text, n: i64) -> text:" + NL + "    a + n" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "text plus a fresh interpolation frees it but not the named left side":
+        val src = PRELUDE + "fn f(s: text, i: i64) -> text:" + NL + "    s + \"<{{i}}>\"" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            expect(count_of(r, "rt_strcat_tagged") >= 2).to_equal(true)
+
+    it "a let-bound concat is a named value and is never freed":
+        val src = PRELUDE + "fn f(a: text, b: text, c: text) -> text:" + NL +
+            "    val t = a + b" + NL +
+            "    val u = \"{{a}}-\"" + NL +
+            "    t + u + c" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            # Fresh: the interpolation's own intermediate and `t + u`
+            # (consumed by `+ c`). t and u are named and stay alive.
+            expect(count_of(r, "rt_strcat_tagged")).to_equal(2)
+
+    it "appended and stored concats are never freed":
+        val src = PRELUDE + "fn f(a: text, b: text, h: Holder) -> [text]:" + NL +
+            "    var xs: [text] = []" + NL +
+            "    xs.push(a + b)" + NL +
+            "    xs.push(\"{{a}}!\")" + NL +
+            "    var k = h" + NL +
+            "    k.name = a + b" + NL +
+            "    xs.push(k.name)" + NL +
+            "    xs" + NL
+        for boot in BOOT_PATHS:
+            val r = lower_report(src, "f", boot)
+            expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
+            expect(only_temporaries(r)).to_equal(true)
+            # Only the interpolation's own intermediate concat; neither
+            # pushed value nor the stored field is freed.
+            expect(count_of(r, "rt_strcat_tagged")).to_equal(1)
+
+describe "string temporary frees in LLVM IR":
+    it "frees the concat and render results themselves, never an unwrapped copy":
+        val src = "fn f(a: text, b: text, c: text) -> text:" + NL + "    a + b + c" + NL + NL +
+            "fn g(i: i64) -> i64:" + NL + "    val t = \"k{{i}}_v\"" + NL + "    t.len()" + NL
+        # SSA names are per function: resolve each free inside its own body.
+        var bodies: [[text]] = []
+        var current: [text] = []
+        for line in lower_llvm(src).split(NL):
+            if line.starts_with("define "):
+                current = []
+            elif line.trim() == "}":
+                bodies.push(current)
+                current = []
+            else:
+                current.push(line)
+        var frees = 0
+        for lines in bodies:
+            for line in lines:
+                if line.contains("call i64 @rt_string_free(i64 "):
+                    frees = frees + 1
+                    val producer = free_arg_producer(lines, line)
+                    if not TEMP_PRODUCERS.contains(producer):
+                        print("rt_string_free of a non-temporary: {line} (producer {producer})")
+                    expect(TEMP_PRODUCERS.contains(producer)).to_equal(true)
+        # f: one inner concat; g: two segments, one render, one concat.
+        expect(frees).to_equal(5)

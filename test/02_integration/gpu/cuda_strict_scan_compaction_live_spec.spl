@@ -1,0 +1,72 @@
+"""Physical CUDA stable row-ID compaction across every device prefix level."""
+
+# @tag: integration, cuda, hardware, strict, processing-ir
+use std.common.processing.db_filter_u32_ir.*
+use std.gc_async_mut.processing.cuda_db_filter_u32.*
+use std.spec.*
+
+describe "strict native CUDA U32 scan":
+    it "preserves stable rows and masks across partial blocks and prefix groups":
+        # @req PX-06 PX-08
+        val size = 66049
+        var values: [u32] = []
+        var index = 0
+        while index < size:
+            val value = if index % 4 == 1 or index % 7 == 2: 0xfffffffeu32 else: 0u32
+            values.push(value)
+            index = index + 1
+        val ir = processing_ir_db_filter_u32(values, 0x80000000u32, 0xffffffffu32)
+        val expected_mask = processing_db_filter_u32_cpu_mask(ir)
+        val expected_rows = processing_db_filter_u32_cpu_row_ids(ir)
+        var executor = ProcessingDbCudaExecutor.create()
+        val strict = processing_db_filter_u32_execute_cuda_strict_with_executor(executor, ir)
+        val hybrid = processing_db_filter_u32_execute_cuda_with_executor(executor, ir)
+        val closed = executor.shutdown()
+        expect(strict.reason).to_equal("ok")
+        expect(strict.completed).to_equal(true)
+        expect(strict.submitted).to_equal(true)
+        expect(strict.completion_unknown).to_equal(false)
+        expect(strict.device_identity).to_be_greater_than(0)
+        expect(strict.mask).to_equal(expected_mask)
+        expect(strict.row_ids).to_equal(expected_rows)
+        expect(hybrid.reason).to_equal("ok")
+        expect(hybrid.device_identity).to_equal(strict.device_identity)
+
+        step("Read only the strict row IDs and preserve the same result")
+        val rows_only = executor.execute_strict_rows(ir)
+        expect(rows_only.completed).to_equal(true)
+        expect(rows_only.device_identity).to_equal(strict.device_identity)
+        expect(rows_only.row_ids).to_equal(strict.row_ids)
+        expect(rows_only.mask.len()).to_equal(0)
+        expect(hybrid.row_ids).to_equal(expected_rows)
+        expect(closed).to_equal(true)
+
+    it "reads back both dense and empty matches without stale row IDs":
+        # @req PX-06
+        val values = [0u32, 0xffffffffu32, 0x80000000u32, 7u32, 7u32]
+        var executor = ProcessingDbCudaExecutor.create()
+        val all_match = executor.execute_strict(processing_ir_db_filter_u32(values, 0u32, 0xffffffffu32))
+        val none_match = executor.execute_strict(processing_ir_db_filter_u32(values, 8u32, 8u32))
+        val closed = executor.shutdown()
+        expect(all_match.reason).to_equal("ok")
+        expect(all_match.device_identity).to_be_greater_than(0)
+        expect(all_match.row_ids).to_equal([0, 1, 2, 3, 4])
+        expect(none_match.reason).to_equal("ok")
+        expect(none_match.submitted).to_equal(true)
+        expect(none_match.device_identity).to_equal(all_match.device_identity)
+        expect(none_match.mask).to_equal([0u32, 0u32, 0u32, 0u32, 0u32])
+        expect(none_match.row_ids.len()).to_equal(0)
+        expect(closed).to_equal(true)
+
+    it "rejects malformed scan requests before opening or submitting to CUDA":
+        # @req PX-07
+        var executor = ProcessingDbCudaExecutor.create()
+        val empty = executor.execute_strict(processing_ir_db_filter_u32([], 0u32, 1u32))
+        val invalid = executor.execute_strict(processing_ir_db_filter_u32([1u32], 2u32, 1u32))
+        val closed = executor.shutdown()
+        expect(empty.reason).to_equal("db-filter-input-empty")
+        expect(empty.submitted).to_equal(false)
+        expect(invalid.reason).to_equal("db-filter-range-invalid")
+        expect(invalid.submitted).to_equal(false)
+        expect(invalid.device_identity).to_equal(0)
+        expect(closed).to_equal(true)

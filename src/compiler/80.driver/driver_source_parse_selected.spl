@@ -15,6 +15,7 @@ use compiler.common.dependency.manifest_visibility_v1.{ParserManifestVisibilityV
 use compiler.common.driver_source_file.{source_file_with_manifest_evidence_v1}
 # CompilerDriver phase-2 source parsing.
 
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_dir_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use std.io_runtime.{env_set, exit}
@@ -128,6 +129,14 @@ use compiler.driver.driver_source_parse_support.{
     rt_transient_heap_promote, driver_parse_env_get_v1, driver_parse_transient_scope_begin_v1,
     driver_parse_transient_scope_pause_v1, driver_promote_retained_frontend_owners_v1, driver_end_transient_parse_scope
 }
+
+fn _release_unscoped_parse_scratch_if_idle_v1():
+    if transient_array_scope_state_v1() == 0:
+        compiler_coverage_inventory_release_parse_scratch()
+        placeholder_release_parse_scratch()
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+        ast_reset()
 
 impl CompilerDriver:
     # Called only after successful full parsing while the AST scope is alive.
@@ -243,12 +252,15 @@ impl CompilerDriver:
         # too. Promote them before teardown without retaining flat-AST scratch.
         val aot = self.ctx.options.mode == CompileMode.Aot or
             self.ctx.options.cli_mode_text == "aot"
-        if not aot:
+        if not aot and transient_array_scope_state_v1() != 0:
             return self.parse_full_frontend_unscoped_selected_v1(
                 parse_text, source_path, source_module_name)
         ast_prepare_persistent_owner_v1()
         val parser_generation = parser_initialization_generation_v1()
         if not driver_parse_transient_scope_begin_v1():
+            if not aot:
+                return self.parse_full_frontend_unscoped_selected_v1(
+                    parse_text, source_path, source_module_name)
             panic("transient retained parser scope unavailable for {source_path}")
         val parsed = self.parse_full_frontend_in_borrowed_scope_selected_v1(
             parse_text, source_path, source_module_name)
@@ -274,18 +286,24 @@ impl CompilerDriver:
         source_module_name: text) -> Result<ParserModule, text>:
         pp_declare_parse_scope(self.ctx.runtime_std_full_inventory_selection.is_some(), self.ctx.native_target)
         if self.ctx.runtime_std_full_inventory_selection.is_some():
-            return self.parse_target_cfg_selected_v1(source_content, source_path,
+            val target_result = self.parse_target_cfg_selected_v1(source_content, source_path,
                 source_module_name, false)
-        match parse_full_frontend_with_advisory_policy_v1(source_content,
-                source_path, source_module_name, self.ctx.logger,
-                self.ctx.frontend_advisory_policy,
-                self.ctx.environment_variant_frontend_owner_id,
-                self.ctx.environment_variant_frontend_session_id,
-                self.ctx.environment_variant_frontend_generation,
-                self.ctx.environment_variant_frontend_cache_identity):
-            case Ok(module): Ok(module)
-            case Err(_): Err(
-                "required environment variant frontend provider unavailable for {source_path}")
+            _release_unscoped_parse_scratch_if_idle_v1()
+            return target_result
+        val selected = parse_full_frontend_with_advisory_policy_v1(source_content,
+            source_path, source_module_name, self.ctx.logger,
+            self.ctx.frontend_advisory_policy,
+            self.ctx.environment_variant_frontend_owner_id,
+            self.ctx.environment_variant_frontend_session_id,
+            self.ctx.environment_variant_frontend_generation,
+            self.ctx.environment_variant_frontend_cache_identity)
+        var result: Result<ParserModule, text> = Err(
+            "required environment variant frontend provider unavailable for {source_path}")
+        match selected:
+            case Ok(module): result = Ok(module)
+            case Err(_): ()
+        _release_unscoped_parse_scratch_if_idle_v1()
+        result
 
     me parse_full_frontend_in_borrowed_scope_selected_v1(source_content: text, source_path: text,
         source_module_name: text) -> Result<ParserModule, text>:

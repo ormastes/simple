@@ -1,0 +1,147 @@
+"""One source path for CPU, strict CUDA, and physical Vulkan Tile GEMM."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileOutputRegion}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn finish(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    var attempts = 0
+    while attempts < 200000:
+        match executor.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return executor.take_result(ticket)
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Unknown): return Err("fixture-completion-unknown")
+            case Err(reason): return Err(reason)
+        attempts = attempts + 1
+    Err("fixture-completion-not-observed")
+
+fn exact_tile(result: ProcessingSosixResult, rows: i64, cols: i64, expected: [f32]) -> bool:
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if tile.rows != rows or tile.cols != cols or tile.values.len() != expected.len():
+                return false
+            for i in 0..expected.len():
+                if tile.values[i] != expected[i]:
+                    return false
+            true
+        case _: false
+
+fn exact_origin(result: ProcessingSosixResult, profile: ProcessingBackendProfile) -> bool:
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            profile == ProcessingBackendProfile.CudaStrict and identity > 0 and result.origin == ProcessingBackendOrigin.Cuda
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            profile == ProcessingBackendProfile.VulkanHybrid and
+                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32 and
+                result.origin == ProcessingBackendOrigin.Vulkan
+        case ProcessingDeviceEvidence.NoDevice:
+            profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
+
+fn empty_tile(executor: ConfiguredSosixProcessingExecutor,
+              left: ProcessingTileF16View, right: ProcessingTileF16View,
+              rows: i64, columns: i64, generation: u32) -> bool:
+    val ticket = gpu.gemm(executor, left, right).unwrap()
+    if ticket.operation.generation != generation:
+        return false
+    val result = finish(executor, ticket).unwrap()
+    if result.origin != ProcessingBackendOrigin.NoWork or result.completion.completion.transferred != 0u64:
+        return false
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: exact_tile(result, rows, columns, [])
+        case _: false
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
+    val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
+    val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
+    val wrong = gpu.matrix_f16_bits([0x4000u16, 0x4200u16], rows: 2, cols: 1)
+    if gpu.gemm(executor, left: left, right: wrong).unwrap_err() != "tile-gemm-incompatible-shapes":
+        return 1
+    val empty_rows = gpu.matrix_f16_bits([], rows: 0, cols: 1)
+    val empty_cols = gpu.matrix_f16_bits([], rows: 1, cols: 0)
+    if not empty_tile(executor, empty_rows, right, 0, 3, 1u32):
+        return 18
+    if not empty_tile(executor, left, empty_cols, 2, 0, 2u32):
+        return 19
+    val ticket = match gpu.gemm(executor, left: left, right: right, relu: true):
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return 2
+    if ticket.operation.generation != 3u32:
+        return 3
+    val whole = match finish(executor, ticket):
+        case Ok(result): result
+        case Err(reason):
+            print(reason)
+            return 4
+    if not exact_origin(whole, profile) or not exact_tile(whole, 2, 3, [6.0, 8.0, 0.0, 0.0, 0.0, 1.0]):
+        return 5
+    if whole.completion.completion.transferred != 24u64:
+        return 6
+
+    val scan = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
+        [0x80000000u32, 7u32, 0xffffffffu32], 0x80000000u32, 0xffffffffu32))
+    val scan_ticket = executor.submit(executor.prepare(scan).unwrap()).unwrap()
+    if scan_ticket.operation.generation != 4u32:
+        return 7
+    match finish(executor, scan_ticket).unwrap().output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            if rows.len() != 2 or rows[0] != 0 or rows[1] != 2: return 8
+        case _: return 9
+
+    val invalid = ProcessingTileOutputRegion(row: 1, col: 1, rows: 2, cols: 2)
+    if gpu.gemm_region(executor, left, right, invalid).unwrap_err() != "tile-gemm-output-region-out-of-bounds":
+        return 10
+    val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+    val region_ticket = gpu.gemm_region(executor, left, right, region).unwrap()
+    if region_ticket.operation.generation != 5u32:
+        return 11
+    val clipped = finish(executor, region_ticket).unwrap()
+    if not exact_origin(clipped, profile) or not exact_tile(clipped, 1, 2, [-4.0, 1.0]):
+        return 12
+    if clipped.completion.completion.transferred != 8u64 or executor.take_result(region_ticket).is_ok():
+        return 13
+    val zero_left = gpu.matrix_f16_bits([], rows: 2, cols: 0)
+    val zero_right = gpu.matrix_f16_bits([], rows: 0, cols: 3)
+    val zero_inner = finish(executor, gpu.gemm(executor, zero_left, zero_right, relu: true).unwrap()).unwrap()
+    if not exact_origin(zero_inner, profile) or not exact_tile(zero_inner, 2, 3, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]):
+        return 20
+    if zero_inner.completion.completion.transferred != 24u64:
+        return 21
+    0
+
+fn main() -> i32:
+    val args = cli_get_args()
+    val vulkan = args.contains("--vulkan")
+    val cuda = args.contains("--cuda")
+    if vulkan and not vulkan_init():
+        return 14
+    val profile = if cuda: ProcessingBackendProfile.CudaStrict
+        elif vulkan: ProcessingBackendProfile.VulkanHybrid
+        else: ProcessingBackendProfile.CpuReference
+    val session = SosixCapabilityRef(slot: 4, generation: 1)
+    val open_result = if vulkan or cuda:
+        ConfiguredSosixProcessingExecutor.open(session, profile, 9)
+    else:
+        processing_open_configured_sosix(session, 9)
+    var executor = match open_result:
+        case Ok(owner): owner
+        case Err(reason):
+            print(reason)
+            return 15
+    val status = exercise(executor, profile)
+    val retired = executor.shutdown()
+    if vulkan and not vulkan_shutdown():
+        return 16
+    if not retired:
+        return 17
+    if status == 0:
+        print("PASS configured Tile source GEMM, scan, and region GEMM")
+    status

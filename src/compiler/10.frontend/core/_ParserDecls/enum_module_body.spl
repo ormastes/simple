@@ -4,6 +4,7 @@ use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use compiler.core.ast.{decl_set_param_defaults}
 # Declaration parsing: enum, top-level visibility, module body.
 use compiler.frontend.core.parser_decls.*
+use compiler.frontend.core.region_kinds.{is_domain_block_kind}
 # Parser — Declaration Module
 #
 # Declaration parsing: fn, extern fn, struct/class, enum.
@@ -29,7 +30,7 @@ use compiler.core.ast.{decl_set_visibility_text}
 use compiler.core.ast.{decl_set_gpu_target_text, decl_set_gpu_target_arg_name_text, decl_set_gpu_backends_text, decl_set_rt_hal_flags, decl_set_asm_placement}
 use compiler.core.ast.{decl_set_unroll_factor, decl_set_pipeline_ii, decl_set_memory_banks}
 use compiler.core.ast.{decl_is_gpu_kernel_set_at, decl_is_simd_set_at, decl_is_packed_set_at, decl_derives_set_at}
-use compiler.core.ast.{decl_get_name, decl_get_fields, decl_get_field_bits, decl_get_derives, decl_set_derives}
+use compiler.core.ast.{decl_get_name, decl_get_tag, decl_get_fields, decl_get_field_bits, decl_get_derives, decl_set_derives}
 use compiler.core.ast.{module_set_path}
 use compiler.frontend.core._Ast.module_state.{module_add_decl, module_decl_at, module_decl_count_get}
 use compiler.frontend.core._Ast.decl_nodes.{decl_count}
@@ -64,7 +65,7 @@ use compiler.frontend.core.static_lock_level_metadata.{lock_level_metadata_promo
 # Import from sibling split modules
 use compiler.frontend.core.parser_expr.{parse_expr, parse_int_text}
 use compiler.frontend.core.parser_stmts.{parse_block, parse_if_expr, parse_for_expr, parse_while_expr}
-use compiler.frontend.core.parser_stmts.{parse_trailing_colon_block_arg, try_parse_bare_ident_string_call}
+use compiler.frontend.core.parser_stmts.{parse_trailing_colon_block_arg, try_parse_bare_ident_string_call, try_parse_ident_colon_block_call}
 use compiler.core.ast.{EXPR_CALL, EXPR_METHOD_CALL, expr_get_tag}
 use compiler.core.tokens.{TOK_COLON}
 use compiler.core.ast.{macro_fact_def_push}
@@ -868,6 +869,11 @@ fn record_top_level_visibility_intent_v1(source_start: i64, explicit_pri: bool, 
 # Nested parsers may register synthetic impls before returning the source node;
 # the generic module_add_decl must never infer which declaration owns a row.
 fn module_add_source_decl_v1(source_id: i64, observation_row: i64):
+    # `pass(x)` is the pass-with-message statement, so a bare call can never
+    # reach a free function of that name. Members (`T.pass(..)`) are added to
+    # their owner, not through this module-level path, and stay legal.
+    if source_id >= 0 and decl_get_tag(source_id) == DECL_FN and decl_get_name(source_id) == "pass":
+        parser_error("reserved keyword 'pass' cannot be used as a function name")
     module_add_decl(source_id)
     module_bind_source_decl_row_v1(source_id, observation_row)
 
@@ -1043,7 +1049,7 @@ fn parse_module_decl_with_visibility(loop_index: i64, visibility: text) -> i64:
             return finalize_decl_visibility(ta_d, visibility)
         return -1
     parser_error("expected declaration after visibility modifier")
-    -1
+    return -1
 
 # unit ByteCount: u64 as Bc -- canonical nominal unit declaration. Called at the
 # `unit` soft keyword. `as suffix` is optional; a suffix-less unit is
@@ -1381,7 +1387,7 @@ fn parser_pending_asm_placement() -> text:
     """Asm-embedding contract (design A.2): the subset of the pending
     decorator spellings that place or shape a function symbol
     (`naked`, `section(...)`, `align(n)`, `global`, `noreturn`, `entry`,
-    `interrupt`, `export(C[,name:sym])`, `inline`), "|"-joined for
+    `interrupt`, `export(C[,name:sym])`, `inline`, `simd`), "|"-joined for
     decl_set_asm_placement. Everything else in PENDING_DECL_ATTRS keeps its
     existing rt/gpu/vhdl routing. `export` is here because it fixes the
     symbol's linkage name: dropped from the flat pool, HirFunction lost
@@ -1394,7 +1400,7 @@ fn parser_pending_asm_placement() -> text:
     for spelling in PENDING_DECL_ATTRS:
         val paren = spelling.index_of("(")
         val attr_name = if paren >= 0: spelling[0:paren] else: spelling
-        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline":
+        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd":
             out.push(spelling)
         elif paren < 0:
             # Bare marker decorators (`@logged`) reach ParserFunction.attributes
@@ -2450,6 +2456,9 @@ pub fn parse_module_body():
                 if par_kind_get() == 20 or par_kind_get() == 34:
                     val d = parse_fn_decl(0)
                     decl_is_simd_set_at(d, 1)
+                    decl_set_asm_placement(d, parser_pending_asm_placement())
+                    parser_apply_pending_kernel_attrs(d)
+                    parser_record_unsafe_annotation(d)
                     module_add_decl(d)
                     parser_reset_pending_vhdl_decorators()
             elif decorator_name == "packed":
@@ -2816,7 +2825,13 @@ pub fn parse_module_body():
                     val (bc0_matched, bc0_call) = try_parse_bare_ident_string_call()
                     val expression0 = if bc0_matched: bc0_call else: parse_expr()
                     val is_call0 = bc0_matched or expr_get_tag(expression0) == EXPR_CALL or expr_get_tag(expression0) == EXPR_METHOD_CALL
-                    val expression = if par_kind_get() == TOK_COLON and is_call0: parse_trailing_colon_block_arg(expression0) else: expression0
+                    var expression = expression0
+                    if par_kind_get() == TOK_COLON and is_call0:
+                        expression = parse_trailing_colon_block_arg(expression0)
+                    else:
+                        val (icb0_matched, icb0_expr) = try_parse_ident_colon_block_call(expression0)
+                        if icb0_matched:
+                            expression = icb0_expr
                     # Byte offsets: LexSpan and source slicing are byte-based; the
                     # raw lexer positions are char-based and broke UTF-8 spans.
                     val top_expr_span = flat_span_new(lex_source_byte_offset(top_expr_start), lex_current_token_decl_end_byte(), top_expr_line, top_expr_col)

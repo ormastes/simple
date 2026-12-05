@@ -1,0 +1,139 @@
+# Purpose and audience: executable specification for immutable session block catalogs and bounded lexical region capture.
+# @req REQ-DET-ARCH-FE-01 REQ-DET-ARCH-FE-02 REQ-DET-ARCH-FE-03 REQ-DET-ARCH-FE-04 REQ-DET-ARCH-FE-05
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.blocks.registry.{block_registry_to_session_catalog}
+use compiler.blocks.default_composition.{default_block_registry}
+use compiler.blocks.session_catalog.{
+    SessionBlockCatalog, SessionCatalogBuilder, DomainRegionSpec,
+    ExtensionDialectSpec, ExtensionLevel, CaptureEnvelopeErrorKind,
+    validate_capture_envelope
+}
+
+describe "Slim frontend seam and immutable session catalog (FE-01..FE-05)":
+    it "reports domain-free compilation with zero active domains or providers (FE-03)":
+        step("build an empty session catalog from builtin registry")
+        val reg = default_block_registry()
+        val cat = block_registry_to_session_catalog(reg, 1)
+        expect(cat.frozen).to_equal(true)
+        expect(cat.has_active_domains()).to_equal(false)
+        expect(cat.builtin_keywords.len()).to_be_greater_than(0)
+
+    it "binds explicit imported regions without global keyword mutation and isolates E3 extension cache keys (FE-01, FE-02)":
+        step("bind compute.tile as stile and compute.tile.ext.nvidia as nv")
+        var builder = SessionCatalogBuilder.new(42)
+        builder.register_builtin_keyword("sql")
+        val tile_spec = DomainRegionSpec(
+            domain_id: "compute.tile",
+            version: "1.0.0",
+            abi_major: 1,
+            allow_raw_escape: false,
+            supports_nested_extensions: true
+        )
+        expect(builder.bind_imported_region("stile", tile_spec, "app.kernels")).to_equal(true)
+        val nv_ext = ExtensionDialectSpec(
+            extension_id: "compute.tile.ext.nvidia",
+            parent_domain_id: "compute.tile",
+            version: "1.0.0",
+            level: ExtensionLevel.E3NestedRegion,
+            hook_name: "nv",
+            grammar_digest: "gram-v1",
+            selects_provider: false
+        )
+        expect(builder.bind_extension_dialect(nv_ext)).to_equal(true)
+        val cat_res = builder.build()
+        expect(cat_res.is_ok()).to_equal(true)
+        val cat = cat_res.unwrap()
+        expect(cat.has_active_domains()).to_equal(true)
+        expect(cat.resolve_region_alias("stile").is_ok()).to_equal(true)
+        expect(cat.resolve_nested_extension("compute.tile", "nv").is_ok()).to_equal(true)
+
+        step("E3 extension grammar digest change invalidates affected region key without changing domain version")
+        val key_v1 = cat.cache_key_for_region("stile", "payload-h1")
+        var builder2 = SessionCatalogBuilder.new(43)
+        expect(builder2.bind_imported_region("stile", tile_spec, "app.kernels")).to_equal(true)
+        val nv_ext_v2 = ExtensionDialectSpec(
+            extension_id: "compute.tile.ext.nvidia",
+            parent_domain_id: "compute.tile",
+            version: "1.0.1",
+            level: ExtensionLevel.E3NestedRegion,
+            hook_name: "nv",
+            grammar_digest: "gram-v2",
+            selects_provider: false
+        )
+        expect(builder2.bind_extension_dialect(nv_ext_v2)).to_equal(true)
+        val cat2 = builder2.build().unwrap()
+        val key_v2 = cat2.cache_key_for_region("stile", "payload-h1")
+        expect(key_v1 == key_v2).to_equal(false)
+
+    it "rejects missing imports, alias collisions, implicit provider selection, and malformed brace nesting (FE-04)":
+        step("reject missing import alias lookup")
+        val empty_cat = SessionBlockCatalog.empty(1)
+        val missing = empty_cat.resolve_region_alias("verify")
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.unwrap_err().kind.name()).to_equal("missing-import")
+
+        step("reject builtin keyword collision and implicit provider selection")
+        var b = SessionCatalogBuilder.new(2)
+        b.register_builtin_keyword("sql")
+        val d = DomainRegionSpec("domain.sqlx", "1.0.0", 1, false, false)
+        expect(b.bind_imported_region("sql", d, "app.main")).to_equal(false)
+        val bad_ext = ExtensionDialectSpec("ext.bad", "domain.sqlx", "1.0.0", ExtensionLevel.E3NestedRegion, "bad", "g1", true)
+        expect(b.bind_extension_dialect(bad_ext)).to_equal(false)
+        expect(b.build().is_err()).to_equal(true)
+
+        step("accept balanced quotes, comments, and nested braces inside capture envelope")
+        val ok_env = validate_capture_envelope("verify", "model C:\n  # comment }}\n  s = \"}}\"\n  nv{{ x }}\n", false)
+        expect(ok_env.is_ok()).to_equal(true)
+
+        step("reject unbalanced closing brace or unterminated string")
+        val bad_brace = validate_capture_envelope("verify", "model C: }}\n", false)
+        expect(bad_brace.is_err()).to_equal(true)
+        expect(bad_brace.unwrap_err().kind.name()).to_equal("malformed-nesting")
+        val bad_str = validate_capture_envelope("verify", "s = \"unterminated", false)
+        expect(bad_str.is_err()).to_equal(true)
+
+    it "binds the same alias independently in two sessions built from one base (M1 isolation)":
+        step("seed two builders from one immutable base")
+        val base = block_registry_to_session_catalog(default_block_registry(), 1)
+        val spec_a = DomainRegionSpec("domain.alpha", "1.0.0", 1, false, false)
+        val spec_b = DomainRegionSpec("domain.beta", "2.0.0", 1, false, false)
+        var ba = SessionCatalogBuilder.from_catalog(base, 10)
+        var bb = SessionCatalogBuilder.from_catalog(base, 11)
+        expect(ba.bind_imported_region("dsl", spec_a, "app.a")).to_equal(true)
+        expect(bb.bind_imported_region("dsl", spec_b, "app.b")).to_equal(true)
+        val cat_a = ba.build().unwrap()
+        val cat_b = bb.build().unwrap()
+        expect(cat_a.resolve_region_alias("dsl").unwrap().domain_spec.domain_id).to_equal("domain.alpha")
+        expect(cat_b.resolve_region_alias("dsl").unwrap().domain_spec.domain_id).to_equal("domain.beta")
+        expect(base.has_active_domains()).to_equal(false)
+        # A keyword registered on one seeded builder must not leak to a sibling.
+        val base_kw_count = base.builtin_keywords.len()
+        var bc = SessionCatalogBuilder.from_catalog(base, 12)
+        var bd = SessionCatalogBuilder.from_catalog(base, 13)
+        bc.register_builtin_keyword("kwonly")
+        expect(bd.bind_imported_region("kwonly", spec_a, "app.d")).to_equal(true)
+        expect(base.builtin_keywords.len()).to_equal(base_kw_count)
+
+    it "rejects duplicate, invalid, and ambiguous alias metadata with specific errors (M1)":
+        val spec = DomainRegionSpec("domain.alpha", "1.0.0", 1, false, false)
+        var b = SessionCatalogBuilder.new(3)
+        expect(b.bind_imported_region("dsl", spec, "app.a")).to_equal(true)
+        expect(b.bind_imported_region("dsl", DomainRegionSpec("domain.beta", "1.0.0", 1, false, false), "app.b")).to_equal(false)
+        expect(b.bind_imported_region("", spec, "app.a")).to_equal(false)
+        expect(b.bind_imported_region("9bad", spec, "app.a")).to_equal(false)
+        expect(b.bind_imported_region("a-b", spec, "app.a")).to_equal(false)
+        expect(b.bind_imported_region("ok", DomainRegionSpec("", "1.0.0", 1, false, false), "app.a")).to_equal(false)
+        expect(b.bind_imported_region("ok", DomainRegionSpec("d", "", 1, false, false), "app.a")).to_equal(false)
+        expect(b.bind_imported_region("ok", DomainRegionSpec("d", "1.0.0", 0, false, false), "app.a")).to_equal(false)
+        val errs = b.build().unwrap_err()
+        expect(errs.len()).to_equal(7)
+        expect(errs[0].kind.name()).to_equal("alias-collision")
+        expect(errs[1].kind.name()).to_equal("invalid-alias")
+        expect(errs[2].kind.name()).to_equal("invalid-alias")
+        expect(errs[3].kind.name()).to_equal("invalid-alias")
+        expect(errs[4].kind.name()).to_equal("invalid-metadata")
+        expect(errs[5].kind.name()).to_equal("invalid-metadata")
+        expect(errs[6].kind.name()).to_equal("invalid-metadata")

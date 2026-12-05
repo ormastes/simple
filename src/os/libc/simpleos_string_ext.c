@@ -1,7 +1,7 @@
 /*
  * SimpleOS Libc Shim — Extended string and memory-search functions
  *
- * strerror, strncat, strspn/strcspn, strtok/strtok_r,
+ * strerror/strerror_r, strncat, strspn/strcspn/strpbrk, strtok/strtok_r,
  * strndup, strnlen, memchr, strcasecmp/strncasecmp.
  *
  * These complement the core functions already in simpleos_libc.c
@@ -64,6 +64,18 @@ char *strerror(int errnum) {
     }
 }
 
+/* XSI strerror_r; required by the Rust libstd SimpleOS patch
+ * (src/os/port/rust/patches/libstd_pal_simpleos/os.rs.patch). */
+int strerror_r(int errnum, char *buf, size_t buflen) {
+    if (!buf || buflen == 0) return 22;
+    const char *msg = strerror(errnum);
+    size_t len = strlen(msg);
+    size_t copy = len < buflen - 1 ? len : buflen - 1;
+    memcpy(buf, msg, copy);
+    buf[copy] = '\0';
+    return len < buflen ? 0 : 34;
+}
+
 /* ====================================================================
  * 2. String concatenation / span
  * ==================================================================== */
@@ -103,6 +115,19 @@ size_t strcspn(const char *s, const char *reject) {
         count++;
     }
     return count;
+}
+
+/* Declared in include/string.h; called by the SimpleOS runtime
+ * (src/runtime/runtime_native.c, src/runtime/runtime_process_owned.c). */
+char *strpbrk(const char *s, const char *accept) {
+    for (; *s; s++) {
+        const char *a = accept;
+        while (*a) {
+            if (*s == *a) return (char *)s;
+            a++;
+        }
+    }
+    return NULL;
 }
 
 /* ====================================================================

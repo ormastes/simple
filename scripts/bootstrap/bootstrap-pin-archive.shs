@@ -22,20 +22,100 @@
 #
 # Usage:
 #   bootstrap-pin-archive.shs <repo> <rev> <dest-parent>   # prints snapshot dir on stdout
+# Append --private-windows-gitlink only for a fresh private shared clone;
+# initialize its recorded child with ordinary Git placeholders before publication.
 #   bootstrap-pin-archive.shs --selftest
 # Snapshot dir = <dest-parent>/pinned-<sha12>; holds .bootstrap-pinned-sha.
 # Exit 2 = nothing built (bad rev / empty checkout / clone or worktree failure).
 set -u
+pin_url_safe() {
+    pu_candidate=$1
+    case "$pu_candidate" in *://*)
+        pu_authority=${pu_candidate#*://}; pu_authority=${pu_authority%%/*}
+        case "$pu_authority" in *@*)
+            case "$pu_candidate" in
+                ssh://*) case "${pu_authority%@*}" in *:*) return 1 ;; esac ;;
+                *) return 1 ;;
+            esac ;;
+        esac ;;
+    esac
+    return 0
+}
+prepare_private_windows_gitlink() {
+    pw_root=$1; pw_sha=$2
+    pw_oid=$(git -C "$pw_root" rev-parse "$pw_sha:.spipe/spipe" 2>/dev/null) || return 2
+    case "$(git -C "$pw_root" ls-tree "$pw_sha" -- .spipe/spipe)" in
+        "160000 commit $pw_oid"*) ;; *) echo 'ERROR: private source requires its recorded SPipe gitlink' >&2; return 2 ;;
+    esac
+    pw_relative=$(git -C "$pw_root" config --blob "$pw_sha:.gitmodules" --get submodule..spipe/spipe.url 2>/dev/null) || return 2
+    [ "$pw_relative" = ../Spipe.git ] || {
+        echo 'ERROR: unexpected private SPipe URL contract' >&2; return 2; }
+    pw_tree=$(git -C "$pw_root" rev-parse "$pw_sha^{tree}") || return 2
+    [ "$(git -C "$pw_root" write-tree)" = "$pw_tree" ] || return 2
+    git -C "$pw_root" diff --quiet --no-ext-diff "$pw_sha" -- .gitmodules || return 2
+    git -C "$pw_root" submodule init -- .spipe/spipe || return 2
+    pw_url=$(git -C "$pw_root" config --local --get submodule..spipe/spipe.url) || {
+        echo 'ERROR: private Gitlink URL absent from owned local configuration' >&2; return 2; }
+    pin_url_safe "$pw_url" || {
+        echo 'ERROR: credential-bearing private Gitlink URL refused' >&2; return 2; }
+    pw_child=$pw_root/.spipe/spipe
+    # The outer pin is still private .tmp, with no initialized child to replace.
+    [ ! -e "$pw_child/.git" ] && [ ! -L "$pw_child/.git" ] || return 2
+    GIT_TERMINAL_PROMPT=0 timeout 120 git clone -q --no-checkout -- "$pw_url" "$pw_child" || return 2
+    [ -d "$pw_child/.git" ] && [ ! -L "$pw_child/.git" ] || return 2
+    pw_physical=$(cd "$pw_root" && pwd -P) || return 2
+    pw_gitdir=$(cd "$pw_child/.git" && pwd -P) || return 2
+    case "$pw_gitdir" in "$pw_physical"/*) ;; *) echo 'ERROR: private child Git directory escaped pin' >&2; return 2 ;; esac
+    pw_actual_gitdir=$(git -C "$pw_child" rev-parse --absolute-git-dir) || return 2
+    case "$pw_actual_gitdir" in [A-Za-z]:*) pw_actual_gitdir=$(cygpath -u "$pw_actual_gitdir") || return 2 ;; esac
+    [ "$(cd "$pw_actual_gitdir" && pwd -P)" = "$pw_gitdir" ] || return 2
+    # Stable local settings precede the FIRST checkout, including hermetic Git.
+    git -C "$pw_child" config --local core.symlinks false &&
+        git -C "$pw_child" config --local core.autocrlf false &&
+        git -C "$pw_child" config --local core.longpaths true &&
+        git -C "$pw_child" config --local core.hooksPath NUL &&
+        git -C "$pw_child" checkout -q --detach "$pw_oid" || return 2
+    [ "$(git -C "$pw_child" rev-parse HEAD)" = "$pw_oid" ] || return 2
+    [ "$(git -C "$pw_child" write-tree)" = "$(git -C "$pw_child" rev-parse 'HEAD^{tree}')" ] || return 2
+    pw_status=$(GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 git -C "$pw_child" status --porcelain=v1 --untracked-files=all) || return 2
+    [ -z "$pw_status" ] || return 2
+    [ "$(git -C "$pw_root" rev-parse HEAD)" = "$pw_sha" ] &&
+        [ "$(git -C "$pw_root" write-tree)" = "$pw_tree" ] &&
+        git -C "$pw_root" diff --quiet --no-ext-diff HEAD -- .gitmodules .spipe/spipe || return 2
+    printf 'schema: "private-windows-gitlink-preparation-v1"\nchild: ".spipe/spipe"\nhead: "%s"\nparent_tree: "%s"\ncore_symlinks: false\ncore_autocrlf: false\ncore_longpaths: true\nchild_git_directory_contained: true\nstatus: "prepared-not-admitted"\n' \
+        "$pw_oid" "$pw_tree" > "$pw_root/.git/private-windows-gitlink.sdn"
+}
 pin_archive() {
-    pa_repo=$1; pa_rev=$2; pa_parent=$3
+    pa_repo=$1; pa_rev=$2; pa_parent=$3; pa_policy=${4:-default}
+    case "$pa_policy" in default|--private-windows-gitlink) ;; *) echo 'ERROR: unknown private pin policy' >&2; return 2 ;; esac
     pa_sha=$(git -C "$pa_repo" rev-parse --verify "${pa_rev}^{commit}" 2>/dev/null) || {
         echo "ERROR — nothing was checked (cannot resolve rev '${pa_rev}')" >&2; return 2; }
+    pa_origin=$(git -C "$pa_repo" remote get-url origin 2>/dev/null || :)
+    # A shared clone otherwise records the local checkout as origin, making
+    # committed relative submodule URLs resolve beside that checkout. Preserve
+    # the host's remote spelling, but never copy credential-bearing URL data.
+    pin_url_safe "$pa_origin" || {
+        echo 'ERROR: credential-bearing host origin cannot be copied into a source pin' >&2; return 2; }
     pa_dir="${pa_parent}/pinned-$(echo "$pa_sha" | cut -c1-12)"
+    pa_symlinks=$(git -C "$pa_repo" config --get core.symlinks 2>/dev/null || :)
+    if [ "$pa_policy" = --private-windows-gitlink ]; then
+        [ ! -e "$pa_dir" ] && [ ! -L "$pa_dir" ] && [ ! -e "$pa_dir.tmp" ] && [ ! -L "$pa_dir.tmp" ] &&
+            [ ! -e "$pa_dir.private-stage" ] && [ ! -L "$pa_dir.private-stage" ] || {
+            echo 'ERROR: private Gitlink preparation refuses an existing or published pin' >&2; return 2; }
+        [ "$pa_symlinks" != false ] || {
+            echo 'ERROR: private Gitlink preparation requires a new shared clone, not a worktree' >&2; return 2; }
+    fi
     # Reuse an intact snapshot of the same sha: a bootstrap output tree lives
     # INSIDE the snapshot (<snapshot>/build/<lane>), so re-materialising it on a
     # resume would delete the admitted Stage 2 the resume is about to consume.
-    if [ "$(cat "$pa_dir/.bootstrap-pinned-sha" 2>/dev/null)" = "$pa_sha" ] &&
+    if [ "$pa_policy" = default ] &&
+       [ "$(cat "$pa_dir/.bootstrap-pinned-sha" 2>/dev/null)" = "$pa_sha" ] &&
        [ "$(git -C "$pa_dir" rev-parse HEAD 2>/dev/null)" = "$pa_sha" ]; then
+        if [ -n "$pa_origin" ] &&
+           [ "$(git -C "$pa_dir" remote get-url origin 2>/dev/null)" != "$pa_origin" ]; then
+            echo 'ERROR: existing source pin origin differs from the verified host origin; preserve it and choose a fresh destination' >&2
+            return 2
+        fi
         # Never expand an already published snapshot: it may have live users.
         if [ "$(git -C "$pa_dir" config --bool core.sparseCheckout 2>/dev/null)" = true ]; then
             echo "ERROR: sparse pinned snapshot cannot be reused; select a fresh destination parent: ${pa_dir}" >&2
@@ -46,8 +126,15 @@ pin_archive() {
         printf '%s\n' "$pa_dir"
         return 0
     fi
-    rm -rf "$pa_dir.tmp"; mkdir -p "$pa_parent" || return 2
-    if [ "$(git -C "$pa_repo" config --get core.symlinks 2>/dev/null)" = false ]; then
+    if [ "$pa_policy" = --private-windows-gitlink ]; then
+        # Exclusive staging ownership; never execute generic destructive cleanup.
+        pa_stage=$pa_dir.private-stage
+        mkdir -p "$pa_parent" && mkdir "$pa_stage" || return 2
+    else
+        pa_stage=$pa_dir.tmp
+        rm -rf "$pa_stage"; mkdir -p "$pa_parent" || return 2
+    fi
+    if [ "$pa_symlinks" = false ]; then
         # core.symlinks=false (Windows): `git archive | tar` cannot create the
         # tracked symlinks, and the Windows materializer that turns them into
         # junctions/hardlinks (scripts/setup/materialize-symlinks-windows.shs)
@@ -83,14 +170,42 @@ pin_archive() {
     # the exact sha instead of whatever branch HEAD names. LFS smudge is skipped
     # (the archive form also shipped pointer files). stderr is NOT silenced: an
     # opaque "failed" is the class this script's header exists to prevent.
-    GIT_LFS_SKIP_SMUDGE=1 git clone -q --shared --no-checkout "$pa_repo" "$pa_dir.tmp" &&
-        GIT_LFS_SKIP_SMUDGE=1 git -C "$pa_dir.tmp" checkout -q --detach "$pa_sha" || {
-        rm -rf "$pa_dir.tmp"; echo "ERROR — pinned clone/checkout of ${pa_sha} failed" >&2; return 2; }
-    pa_n=$(git -C "$pa_dir.tmp" ls-files | wc -l)
-    [ "$pa_n" -gt 0 ] || { rm -rf "$pa_dir.tmp"; echo "ERROR — empty checkout for ${pa_sha}" >&2; return 2; }
-    printf '%s\n' "$pa_sha" > "$pa_dir.tmp/.bootstrap-pinned-sha"
-    printf '.bootstrap-pinned-sha\n' >> "$pa_dir.tmp/.git/info/exclude"   # keep the snapshot git-clean
-    rm -rf "$pa_dir"; mv "$pa_dir.tmp" "$pa_dir" || return 2
+    GIT_LFS_SKIP_SMUDGE=1 git clone -q --shared --no-checkout "$pa_repo" "$pa_stage" &&
+        GIT_LFS_SKIP_SMUDGE=1 git -C "$pa_stage" checkout -q --detach "$pa_sha" || {
+        [ "$pa_policy" = --private-windows-gitlink ] || rm -rf "$pa_stage"
+        echo "ERROR — pinned clone/checkout of ${pa_sha} failed" >&2; return 2; }
+    if [ -n "$pa_origin" ]; then
+        git -C "$pa_stage" remote set-url origin "$pa_origin" || {
+            echo 'ERROR: cannot preserve verified host origin in fresh source pin' >&2; return 2; }
+    fi
+    if [ "$pa_policy" = --private-windows-gitlink ]; then
+        prepare_private_windows_gitlink "$pa_stage" "$pa_sha" || {
+            echo 'ERROR: private Windows Gitlink preparation failed before pin publication' >&2; return 2; }
+    fi
+    pa_n=$(git -C "$pa_stage" ls-files | wc -l)
+    [ "$pa_n" -gt 0 ] || {
+        [ "$pa_policy" = --private-windows-gitlink ] || rm -rf "$pa_stage"
+        echo "ERROR — empty checkout for ${pa_sha}" >&2; return 2; }
+    printf '%s\n' "$pa_sha" > "$pa_stage/.bootstrap-pinned-sha"
+    printf '.bootstrap-pinned-sha\n' >> "$pa_stage/.git/info/exclude"   # keep the snapshot git-clean
+    if [ "$pa_policy" = --private-windows-gitlink ]; then
+        # Windows rename is same-volume, atomic, and refuses ANY existing dst.
+        # Keep owned failed staging intact; never delete/merge a racing pin.
+        python - "$pa_stage" "$pa_dir" <<'PRIVATE_PUBLISH'
+import os
+import sys
+if os.name != "nt":
+    sys.exit("ERROR: private pin publication requires Windows no-replace rename")
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as error:
+    sys.exit("ERROR: private pin publication refused; destination and owned staging preserved; errno="
+             + str(error.errno) + " winerror=" + str(getattr(error, "winerror", None)))
+PRIVATE_PUBLISH
+        [ "$?" = 0 ] || return 2
+    else
+        rm -rf "$pa_dir"; mv "$pa_stage" "$pa_dir" || return 2
+    fi
     echo "pinned-archive: ${pa_sha} (${pa_n} files) -> ${pa_dir}" >&2
     printf '%s\n' "$pa_dir"
 }
@@ -132,5 +247,5 @@ selftest() {
 case "${1:-}" in
     --selftest) selftest; exit $? ;;
     "") echo "usage: $0 <repo> <rev> <dest-parent> | --selftest" >&2; exit 2 ;;
-    *) pin_archive "${1}" "${2:?rev}" "${3:?dest-parent}"; exit $? ;;
+    *) pin_archive "${1}" "${2:?rev}" "${3:?dest-parent}" "${4:-default}"; exit $? ;;
 esac

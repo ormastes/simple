@@ -1,0 +1,67 @@
+# SimpleScript VM primitive semantics. Pins the evaluator's observable results
+# so the parse cache (simple_script_vm_parse_cache_spec.spl) cannot change them.
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _ss_vm_for(html: text) -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build(html), true)
+    vm
+
+fn _ss_run_logs(script: text) -> [text]:
+    var vm = _ss_vm_for("<html><body><div id='out'>0</div></body></html>")
+    val _ = vm.execute(script)
+    vm.logs
+
+describe "SimpleScript VM primitives":
+    it "evaluates arithmetic with precedence, parens and unary minus":
+        val logs = _ss_run_logs("print(1 + 2 * 3)\nprint((1 + 2) * 3)\nprint(10 - 4 - 3)\nprint(7 % 3)\nprint(7 / 2)\nprint(-5 + 2)\nprint(1.5 * 2)")
+        expect(logs).to_equal(["7", "9", "3", "1", "3", "-3", "3"])
+
+    it "concatenates strings and interpolates":
+        val logs = _ss_run_logs("val a = \"ab\"\nval n = 3\nprint(a + \"cd\")\nprint(a + n)\nprint(\"n={{n * 2}}\")")
+        expect(logs).to_equal(["abcd", "ab3", "n=6"])
+
+    it "compares values and combines booleans":
+        val logs = _ss_run_logs("print(2 < 3)\nprint(3 <= 2)\nprint(2 == 2.0)\nprint(\"a\" != \"b\")\nprint(1 < 2 and 3 > 4)\nprint(1 > 2 or 3 > 2)\nprint(not true)")
+        expect(logs).to_equal(["true", "false", "true", "true", "false", "true", "false"])
+
+    it "runs if, elif, else and while":
+        val logs = _ss_run_logs("var i = 0\nvar s = 0\nwhile i < 5:\n    if i == 1:\n        s += 10\n    elif i == 3:\n        s += 100\n    else:\n        s += 1\n    i += 1\nprint(s)")
+        expect(logs).to_equal(["113"])
+
+    it "calls user functions and lambdas":
+        val logs = _ss_run_logs("fn add(a, b):\n    return a + b\nval sq = fn(x): x * x\nprint(add(2, 3))\nprint(sq(4))\nprint(add(sq(2), 1))")
+        expect(logs).to_equal(["5", "16", "5"])
+
+    it "resolves shadowed names local first, then closure, then global":
+        val logs = _ss_run_logs("var x = 1\nfn outer():\n    val x = 2\n    fn inner():\n        return x\n    return inner()\nfn shadow(x):\n    return x\nprint(outer())\nprint(shadow(9))\nprint(x)")
+        expect(logs).to_equal(["2", "9", "1"])
+
+    it "re-evaluates the same expression text with new values":
+        val logs = _ss_run_logs("var acc = \"\"\nvar i = 0\nwhile i < 3:\n    acc = acc + i\n    i += 1\nprint(acc)")
+        expect(logs).to_equal(["012"])
+
+    it "allocates a fresh lambda per loop evaluation, bound to the latest value":
+        # A module-level lambda captures the shared global scope, so every entry
+        # sees the final `v`; each evaluation still pushes its own fn.
+        var vm = _ss_vm_for("<html><body></body></html>")
+        val _ = vm.execute("var cbs = []\nfor v in [1, 2, 3]:\n    cbs.push(fn(): v)\nprint(cbs.len())\nval f0 = cbs[0]\nprint(f0())")
+        expect(vm.logs).to_equal(["3", "3"])
+        expect(vm.fns.len()).to_equal(3)
+
+    it "reads and writes DOM text":
+        var vm = _ss_vm_for("<html><body><div id='out'>hello</div></body></html>")
+        val ok = vm.execute("val o = document.getElementById(\"out\")\nval t = o.textContent\no.textContent = t + \"!\"\nprint(o.textContent)")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["hello!"])
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "out").unwrap())).to_equal("hello!")
+
+    it "resets globals when the document is replaced":
+        var vm = _ss_vm_for("<html><body><div id='out'>0</div></body></html>")
+        val _ = vm.execute("var g = 41\ng += 1\nprint(g)")
+        vm.install_document(html_tree_builder_build("<html><body></body></html>"), true)
+        val _ = vm.execute("print(g == nil)\nvar g = 5\nprint(g)")
+        expect(vm.logs).to_equal(["true", "5"])

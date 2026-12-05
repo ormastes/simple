@@ -1,44 +1,819 @@
+# Paint App — Interactive Pure-Simple CutefishOS Drawing Studio
+#
+# Provides a bounded pixel/cell canvas buffer (default 32x20, configurable up
+# to 64x48), real pixel/brush/Bresenham-line/rectangle/midpoint-circle/BFS
+# flood-fill algorithms, color palette, brush size 1..5, bounded undo/redo
+# snapshot history (max 16), and interactive UISession rendering.
+
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
-use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, label, statusbar,
+    build_tree_with_title
+}
+
+val DEFAULT_CANVAS_WIDTH: i32 = 32
+val DEFAULT_CANVAS_HEIGHT: i32 = 20
+val MAX_CANVAS_WIDTH: i32 = 64
+val MAX_CANVAS_HEIGHT: i32 = 48
+val MAX_UNDO_HISTORY: i32 = 16
+val MIN_BRUSH_SIZE: i32 = 1
+val MAX_BRUSH_SIZE: i32 = 5
+
+val COLOR_WHITE: i32 = 0
+val COLOR_BLACK: i32 = 1
+val COLOR_RED: i32 = 2
+val COLOR_GREEN: i32 = 3
+val COLOR_BLUE: i32 = 4
+val COLOR_YELLOW: i32 = 5
+val COLOR_ORANGE: i32 = 6
+val COLOR_PURPLE: i32 = 7
+val COLOR_CYAN: i32 = 8
+val COLOR_GRAY: i32 = 9
+
+# ============================================================================
+# Palette & Buffer Helpers
+# ============================================================================
+
+struct PaletteColor:
+    index: i32
+    name: text
+    hex: text
+    glyph: text
+
+fn default_palette() -> [PaletteColor]:
+    [
+        PaletteColor(index: COLOR_WHITE, name: "white", hex: "#FFFFFF", glyph: "."),
+        PaletteColor(index: COLOR_BLACK, name: "black", hex: "#1E1E2E", glyph: "#"),
+        PaletteColor(index: COLOR_RED, name: "red", hex: "#E53935", glyph: "R"),
+        PaletteColor(index: COLOR_GREEN, name: "green", hex: "#43A047", glyph: "G"),
+        PaletteColor(index: COLOR_BLUE, name: "blue", hex: "#1E88E5", glyph: "B"),
+        PaletteColor(index: COLOR_YELLOW, name: "yellow", hex: "#FDD835", glyph: "Y"),
+        PaletteColor(index: COLOR_ORANGE, name: "orange", hex: "#FB8C00", glyph: "O"),
+        PaletteColor(index: COLOR_PURPLE, name: "purple", hex: "#8E24AA", glyph: "P"),
+        PaletteColor(index: COLOR_CYAN, name: "cyan", hex: "#00ACC1", glyph: "C"),
+        PaletteColor(index: COLOR_GRAY, name: "gray", hex: "#757575", glyph: "+")
+    ]
+
+fn color_index_by_name(name: text) -> i32:
+    match name:
+        "white": return COLOR_WHITE
+        "black": return COLOR_BLACK
+        "red": return COLOR_RED
+        "green": return COLOR_GREEN
+        "blue": return COLOR_BLUE
+        "yellow": return COLOR_YELLOW
+        "orange": return COLOR_ORANGE
+        "purple": return COLOR_PURPLE
+        "cyan": return COLOR_CYAN
+        "gray": return COLOR_GRAY
+        _: return -1
+
+fn color_name_by_index(idx: i32) -> text:
+    match idx:
+        0: return "White"
+        1: return "Black"
+        2: return "Red"
+        3: return "Green"
+        4: return "Blue"
+        5: return "Yellow"
+        6: return "Orange"
+        7: return "Purple"
+        8: return "Cyan"
+        9: return "Gray"
+        _: return "White"
+
+fn color_glyph_by_index(idx: i32) -> text:
+    match idx:
+        0: return "."
+        1: return "#"
+        2: return "R"
+        3: return "G"
+        4: return "B"
+        5: return "Y"
+        6: return "O"
+        7: return "P"
+        8: return "C"
+        9: return "+"
+        _: return "."
+
+fn _make_blank_buffer(width: i32, height: i32, fill_color: i32) -> [i32]:
+    if width <= 0 or height <= 0:
+        return []
+    val total = width * height
+    [fill_color; total]
+
+fn _clone_buffer(buf: [i32]) -> [i32]:
+    val n = buf.len()
+    if n == 0:
+        return []
+    var copy: [i32] = [0; n]
+    var i: i64 = 0
+    while i < n:
+        copy[i] = buf[i]
+        i = i + 1
+    copy
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0: -v else: v
+
+fn _isqrt_i32(n: i32) -> i32:
+    if n <= 0:
+        return 0
+    val n64: i64 = n as i64
+    var x: i64 = n64
+    var y: i64 = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n64 / x) / 2
+    x as i32
+
+fn _parse_nonneg_i32(raw: text) -> i32:
+    val bytes = raw.bytes()
+    if bytes.len() == 0:
+        return -1
+    var acc: i32 = 0
+    for b in bytes:
+        if b < 48 or b > 57:
+            return -1
+        if acc > 200000000:
+            return -1
+        acc = acc * 10 + ((b - 48) as i32)
+    acc
+
+fn _inc_stroke_count(count: i32) -> i32:
+    if count >= 2147483647:
+        return 2147483647
+    count + 1
+
+fn _clip_line_f64(x0: f64, y0: f64, x1: f64, y1: f64, xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> (bool, i64, i64, i64, i64):
+    val dx = x1 - x0
+    val dy = y1 - y0
+    var t0: f64 = 0.0
+    var t1: f64 = 1.0
+    val p0 = -dx
+    val q0 = x0 - xmin
+    val p1 = dx
+    val q1 = xmax - x0
+    val p2 = -dy
+    val q2 = y0 - ymin
+    val p3 = dy
+    val q3 = ymax - y0
+    val ps: [f64] = [p0, p1, p2, p3]
+    val qs: [f64] = [q0, q1, q2, q3]
+    var i: i32 = 0
+    while i < 4:
+        val p = ps[i]
+        val q = qs[i]
+        if p == 0.0:
+            if q < 0.0:
+                return (false, 0, 0, 0, 0)
+        else:
+            val r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return (false, 0, 0, 0, 0)
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return (false, 0, 0, 0, 0)
+                if r < t1:
+                    t1 = r
+        i = i + 1
+    val nx0 = (x0 + t0 * dx) as i64
+    val ny0 = (y0 + t0 * dy) as i64
+    val nx1 = (x0 + t1 * dx) as i64
+    val ny1 = (y0 + t1 * dy) as i64
+    (true, nx0, ny0, nx1, ny1)
+
+# ============================================================================
+# PaintApp
+# ============================================================================
 
 class PaintApp:
+    width: i32
+    height: i32
+    pixels: [i32]
+    active_tool: text
+    active_color: i32
+    bg_color: i32
+    brush_size: i32
+    fill_shapes: bool
+    cursor_x: i32
+    cursor_y: i32
+    has_anchor: bool
+    anchor_x: i32
+    anchor_y: i32
+    undo_stack: [[i32]]
+    redo_stack: [[i32]]
+    palette: [PaletteColor]
+    stroke_count: i32
+    status_message: text
 
     static fn new() -> PaintApp:
-        PaintApp()
+        """Create a PaintApp with a default 32x20 bounded canvas."""
+        PaintApp.with_size(DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT)
+
+    static fn with_size(width: i32, height: i32) -> PaintApp:
+        """Create a PaintApp with a custom bounded canvas clamped to 1..64 x 1..48."""
+        var w = width
+        if w < 1: w = 1
+        if w > MAX_CANVAS_WIDTH: w = MAX_CANVAS_WIDTH
+        var h = height
+        if h < 1: h = 1
+        if h > MAX_CANVAS_HEIGHT: h = MAX_CANVAS_HEIGHT
+        PaintApp(
+            width: w,
+            height: h,
+            pixels: _make_blank_buffer(w, h, COLOR_WHITE),
+            active_tool: "pencil",
+            active_color: COLOR_BLACK,
+            bg_color: COLOR_WHITE,
+            brush_size: 1,
+            fill_shapes: false,
+            cursor_x: 0,
+            cursor_y: 0,
+            has_anchor: false,
+            anchor_x: 0,
+            anchor_y: 0,
+            undo_stack: [],
+            redo_stack: [],
+            palette: default_palette(),
+            stroke_count: 0,
+            status_message: "Canvas ready ({w}x{h})"
+        )
+
+    # ------------------------------------------------------------------------
+    # Pixel Access & Bounded History
+    # ------------------------------------------------------------------------
+
+    fn in_bounds(x: i32, y: i32) -> bool:
+        x >= 0 and x < self.width and y >= 0 and y < self.height
+
+    fn get_pixel(x: i32, y: i32) -> i32:
+        if not self.in_bounds(x, y):
+            return -1
+        self.pixels[y * self.width + x]
+
+    me _set_pixel_raw(x: i32, y: i32, color_idx: i32):
+        if self.in_bounds(x, y):
+            self.pixels[y * self.width + x] = color_idx
+
+    me _stamp_raw(cx: i32, cy: i32, color_idx: i32, size: i32):
+        var s = size
+        if s < MIN_BRUSH_SIZE: s = MIN_BRUSH_SIZE
+        if s > MAX_BRUSH_SIZE: s = MAX_BRUSH_SIZE
+        if s == 1:
+            self._set_pixel_raw(cx, cy, color_idx)
+            return
+        val start = -(s / 2)
+        var dy: i32 = 0
+        while dy < s:
+            var dx: i32 = 0
+            while dx < s:
+                self._set_pixel_raw(cx + start + dx, cy + start + dy, color_idx)
+                dx = dx + 1
+            dy = dy + 1
+
+    me _push_undo_buf(buf: [i32]):
+        val n = self.undo_stack.len()
+        if n >= MAX_UNDO_HISTORY:
+            var i: i64 = 0
+            while i + 1 < n:
+                self.undo_stack[i] = self.undo_stack[i + 1]
+                i = i + 1
+            self.undo_stack[n - 1] = buf
+        else:
+            self.undo_stack.push(buf)
+
+    me _push_redo_buf(buf: [i32]):
+        val n = self.redo_stack.len()
+        if n >= MAX_UNDO_HISTORY:
+            var i: i64 = 0
+            while i + 1 < n:
+                self.redo_stack[i] = self.redo_stack[i + 1]
+                i = i + 1
+            self.redo_stack[n - 1] = buf
+        else:
+            self.redo_stack.push(buf)
+
+    me _push_undo_snapshot():
+        self._push_undo_buf(_clone_buffer(self.pixels))
+        self.redo_stack = []
+
+    fn undo_depth() -> i32:
+        self.undo_stack.len() as i32
+
+    fn redo_depth() -> i32:
+        self.redo_stack.len() as i32
+
+    fn count_color_pixels(color_idx: i32) -> i32:
+        var count: i32 = 0
+        for px in self.pixels:
+            if px == color_idx:
+                count = count + 1
+        count
+
+    fn render_row(y: i32) -> text:
+        """Render a single canvas row as palette glyphs."""
+        if y < 0 or y >= self.height:
+            return ""
+        var chars: [text] = ["."; self.width]
+        var x: i32 = 0
+        val base = y * self.width
+        while x < self.width:
+            chars[x] = color_glyph_by_index(self.pixels[base + x])
+            x = x + 1
+        chars.join("")
+
+    # ------------------------------------------------------------------------
+    # Tool, Color, & Brush Settings
+    # ------------------------------------------------------------------------
+
+    me set_tool(tool: text) -> bool:
+        if tool == "pencil" or tool == "brush" or tool == "eraser" or tool == "fill" or tool == "line" or tool == "rect" or tool == "circle":
+            self.active_tool = tool
+            self.has_anchor = false
+            self.status_message = "Tool: {tool}"
+            return true
+        false
+
+    me set_color_name(name: text) -> bool:
+        val idx = color_index_by_name(name)
+        if idx < 0:
+            return false
+        self.active_color = idx
+        self.status_message = "Color: {color_name_by_index(idx)}"
+        true
+
+    me set_color_index(idx: i32) -> bool:
+        if idx < 0 or idx >= self.palette.len():
+            return false
+        self.active_color = idx
+        self.status_message = "Color: {color_name_by_index(idx)}"
+        true
+
+    me set_brush_size(size: i32):
+        var s = size
+        if s < MIN_BRUSH_SIZE: s = MIN_BRUSH_SIZE
+        if s > MAX_BRUSH_SIZE: s = MAX_BRUSH_SIZE
+        self.brush_size = s
+        self.status_message = "Brush size: {s}px"
+
+    # ------------------------------------------------------------------------
+    # Drawing Algorithms
+    # ------------------------------------------------------------------------
+
+    me plot_pixel(x: i32, y: i32) -> bool:
+        """Plot a single pixel at (x, y) using active_color with undo history."""
+        if not self.in_bounds(x, y):
+            return false
+        self._push_undo_snapshot()
+        self._set_pixel_raw(x, y, self.active_color)
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Plotted ({x},{y})"
+        true
+
+    me draw_point(x: i32, y: i32) -> bool:
+        """Apply the active point tool (pencil/brush/eraser/fill) at (x, y)."""
+        if not self.in_bounds(x, y):
+            return false
+        if self.active_tool == "fill":
+            return self.flood_fill(x, y)
+        self._push_undo_snapshot()
+        if self.active_tool == "eraser":
+            self._stamp_raw(x, y, self.bg_color, self.brush_size)
+        else if self.active_tool == "brush":
+            self._stamp_raw(x, y, self.active_color, self.brush_size)
+        else:
+            self._set_pixel_raw(x, y, self.active_color)
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Drew {self.active_tool} at ({x},{y})"
+        true
+
+    me draw_line(x0: i32, y0: i32, x1: i32, y1: i32):
+        """Draw a line using overflow-safe clipped integer Bresenham's algorithm."""
+        self._push_undo_snapshot()
+        val draw_color = if self.active_tool == "eraser": self.bg_color else: self.active_color
+        val stroke_sz = if self.active_tool == "brush" or self.active_tool == "eraser": self.brush_size else: 1
+        val pad: i64 = MAX_BRUSH_SIZE as i64
+        val min_x: i64 = -pad
+        val min_y: i64 = -pad
+        val max_x: i64 = (self.width as i64) + pad
+        val max_y: i64 = (self.height as i64) + pad
+        var sx0: i64 = x0 as i64
+        var sy0: i64 = y0 as i64
+        var sx1: i64 = x1 as i64
+        var sy1: i64 = y1 as i64
+        val inside0 = sx0 >= min_x and sx0 <= max_x and sy0 >= min_y and sy0 <= max_y
+        val inside1 = sx1 >= min_x and sx1 <= max_x and sy1 >= min_y and sy1 <= max_y
+        if not inside0 or not inside1:
+            val clipped = _clip_line_f64(
+                x0 as f64, y0 as f64, x1 as f64, y1 as f64,
+                min_x as f64, min_y as f64, max_x as f64, max_y as f64
+            )
+            if not clipped.0:
+                self.stroke_count = _inc_stroke_count(self.stroke_count)
+                self.status_message = "Line ({x0},{y0})->({x1},{y1})"
+                return
+            sx0 = clipped.1
+            sy0 = clipped.2
+            sx1 = clipped.3
+            sy1 = clipped.4
+        var x: i64 = sx0
+        var y: i64 = sy0
+        val dx: i64 = _abs_i64(sx1 - sx0)
+        val dy: i64 = -_abs_i64(sy1 - sy0)
+        val step_x: i64 = if sx0 < sx1: 1 else: -1
+        val step_y: i64 = if sy0 < sy1: 1 else: -1
+        var err: i64 = dx + dy
+        val max_steps: i64 = ((self.width + self.height + MAX_BRUSH_SIZE * 4) as i64) * 2 + 4
+        var steps: i64 = 0
+        while steps < max_steps:
+            self._stamp_raw(x as i32, y as i32, draw_color, stroke_sz)
+            if x == sx1 and y == sy1:
+                break
+            val e2: i64 = 2 * err
+            if e2 >= dy:
+                err = err + dy
+                x = x + step_x
+            if e2 <= dx:
+                err = err + dx
+                y = y + step_y
+            steps = steps + 1
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Line ({x0},{y0})->({x1},{y1})"
+
+    me draw_rect(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool):
+        """Draw an axis-aligned rectangle outline or filled interior."""
+        self._push_undo_snapshot()
+        val draw_color = if self.active_tool == "eraser": self.bg_color else: self.active_color
+        val min_x = if x0 < x1: x0 else: x1
+        val max_x = if x0 > x1: x0 else: x1
+        val min_y = if y0 < y1: y0 else: y1
+        val max_y = if y0 > y1: y0 else: y1
+        val cx0 = if min_x < 0: 0 else: min_x
+        val cx1 = if max_x >= self.width: self.width - 1 else: max_x
+        val cy0 = if min_y < 0: 0 else: min_y
+        val cy1 = if max_y >= self.height: self.height - 1 else: max_y
+        if filled:
+            var y = cy0
+            while y <= cy1:
+                val row_base = y * self.width
+                var x = cx0
+                while x <= cx1:
+                    self.pixels[row_base + x] = draw_color
+                    x = x + 1
+                y = y + 1
+        else:
+            if min_y >= 0 and min_y < self.height:
+                val top_base = min_y * self.width
+                var x = cx0
+                while x <= cx1:
+                    self.pixels[top_base + x] = draw_color
+                    x = x + 1
+            if max_y >= 0 and max_y < self.height and max_y != min_y:
+                val bot_base = max_y * self.width
+                var x = cx0
+                while x <= cx1:
+                    self.pixels[bot_base + x] = draw_color
+                    x = x + 1
+            if min_x >= 0 and min_x < self.width:
+                var y = cy0
+                while y <= cy1:
+                    self.pixels[y * self.width + min_x] = draw_color
+                    y = y + 1
+            if max_x >= 0 and max_x < self.width and max_x != min_x:
+                var y = cy0
+                while y <= cy1:
+                    self.pixels[y * self.width + max_x] = draw_color
+                    y = y + 1
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Rect ({min_x},{min_y})-({max_x},{max_y})"
+
+    me _set_pixel_i64(px: i64, py: i64, color_idx: i32):
+        if px >= 0 and px < (self.width as i64) and py >= 0 and py < (self.height as i64):
+            self.pixels[(py as i32) * self.width + (px as i32)] = color_idx
+
+    me draw_circle(cx: i32, cy: i32, radius: i32, filled: bool):
+        """Draw a circle outline (midpoint algorithm) or filled disk."""
+        var r64: i64 = radius as i64
+        if r64 < 0:
+            r64 = -r64
+        val max_span: i64 = (self.width + self.height) as i64
+        if r64 > max_span:
+            r64 = max_span
+        val r: i32 = r64 as i32
+        self._push_undo_snapshot()
+        val draw_color = if self.active_tool == "eraser": self.bg_color else: self.active_color
+        val cx64: i64 = cx as i64
+        val cy64: i64 = cy as i64
+        if r == 0:
+            self._set_pixel_raw(cx, cy, draw_color)
+            self.stroke_count = _inc_stroke_count(self.stroke_count)
+            self.status_message = "Circle ({cx},{cy}) r=0"
+            return
+        if filled:
+            val r2 = r64 * r64
+            var y0: i64 = cy64 - r64
+            if y0 < 0: y0 = 0
+            var y1: i64 = cy64 + r64
+            if y1 >= (self.height as i64): y1 = (self.height - 1) as i64
+            var x0: i64 = cx64 - r64
+            if x0 < 0: x0 = 0
+            var x1: i64 = cx64 + r64
+            if x1 >= (self.width as i64): x1 = (self.width - 1) as i64
+            var y: i64 = y0
+            while y <= y1:
+                val dy = y - cy64
+                val dy2 = dy * dy
+                val row_base = (y as i32) * self.width
+                var x: i64 = x0
+                while x <= x1:
+                    val dx = x - cx64
+                    if dx * dx + dy2 <= r2:
+                        self.pixels[row_base + (x as i32)] = draw_color
+                    x = x + 1
+                y = y + 1
+        else:
+            var x: i64 = r64
+            var y: i64 = 0
+            var err: i64 = 1 - x
+            while x >= y:
+                self._set_pixel_i64(cx64 + x, cy64 + y, draw_color)
+                self._set_pixel_i64(cx64 + y, cy64 + x, draw_color)
+                self._set_pixel_i64(cx64 - y, cy64 + x, draw_color)
+                self._set_pixel_i64(cx64 - x, cy64 + y, draw_color)
+                self._set_pixel_i64(cx64 - x, cy64 - y, draw_color)
+                self._set_pixel_i64(cx64 - y, cy64 - x, draw_color)
+                self._set_pixel_i64(cx64 + y, cy64 - x, draw_color)
+                self._set_pixel_i64(cx64 + x, cy64 - y, draw_color)
+                y = y + 1
+                if err < 0:
+                    err = err + 2 * y + 1
+                else:
+                    x = x - 1
+                    err = err + 2 * (y - x) + 1
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Circle ({cx},{cy}) r={r}"
+
+    me flood_fill(start_x: i32, start_y: i32) -> bool:
+        """Iterative bounded BFS flood fill replacing contiguous target color."""
+        if not self.in_bounds(start_x, start_y):
+            return false
+        val w = self.width
+        val h = self.height
+        val start_idx = start_y * w + start_x
+        val target = self.pixels[start_idx]
+        val replacement = self.active_color
+        if target == replacement:
+            self.status_message = "Flood fill: already target color"
+            return false
+        self._push_undo_snapshot()
+        val total = w * h
+        var queue: [i32] = [0; total]
+        queue[0] = start_idx
+        self.pixels[start_idx] = replacement
+        var head: i32 = 0
+        var tail: i32 = 1
+        while head < tail:
+            val idx = queue[head]
+            head = head + 1
+            val cx = idx % w
+            val cy = idx / w
+            if cx > 0 and self.pixels[idx - 1] == target:
+                self.pixels[idx - 1] = replacement
+                queue[tail] = idx - 1
+                tail = tail + 1
+            if cx + 1 < w and self.pixels[idx + 1] == target:
+                self.pixels[idx + 1] = replacement
+                queue[tail] = idx + 1
+                tail = tail + 1
+            if cy > 0 and self.pixels[idx - w] == target:
+                self.pixels[idx - w] = replacement
+                queue[tail] = idx - w
+                tail = tail + 1
+            if cy + 1 < h and self.pixels[idx + w] == target:
+                self.pixels[idx + w] = replacement
+                queue[tail] = idx + w
+                tail = tail + 1
+        self.stroke_count = _inc_stroke_count(self.stroke_count)
+        self.status_message = "Filled {tail} pixel(s)"
+        true
+
+    me clear_canvas():
+        """Clear the entire canvas to background color with undo snapshot."""
+        self._push_undo_buf(self.pixels)
+        self.redo_stack = []
+        self.pixels = _make_blank_buffer(self.width, self.height, self.bg_color)
+        self.has_anchor = false
+        self.status_message = "Canvas cleared"
+
+    me undo() -> bool:
+        """Restore the previous canvas snapshot from the bounded undo stack."""
+        if self.undo_stack.len() == 0:
+            self.status_message = "Nothing to undo"
+            return false
+        self._push_redo_buf(self.pixels)
+        val prev = self.undo_stack.pop()
+        if val restored = prev:
+            self.pixels = restored
+        self.has_anchor = false
+        self.status_message = "Undo ({self.undo_stack.len()} left)"
+        true
+
+    me redo() -> bool:
+        """Re-apply the last undone canvas snapshot."""
+        if self.redo_stack.len() == 0:
+            self.status_message = "Nothing to redo"
+            return false
+        self._push_undo_buf(self.pixels)
+        val next_buf = self.redo_stack.pop()
+        if val restored = next_buf:
+            self.pixels = restored
+        self.has_anchor = false
+        self.status_message = "Redo ({self.redo_stack.len()} left)"
+        true
+
+    me apply_tool_at(x: i32, y: i32):
+        """Interactive single-click or two-click tool application at (x, y)."""
+        if not self.in_bounds(x, y):
+            return
+        self.cursor_x = x
+        self.cursor_y = y
+        if self.active_tool == "line" or self.active_tool == "rect" or self.active_tool == "circle":
+            if not self.has_anchor:
+                self.has_anchor = true
+                self.anchor_x = x
+                self.anchor_y = y
+                self.status_message = "Anchor set at ({x},{y}); choose second point"
+            else:
+                val ax = self.anchor_x
+                val ay = self.anchor_y
+                self.has_anchor = false
+                if self.active_tool == "line":
+                    self.draw_line(ax, ay, x, y)
+                else if self.active_tool == "rect":
+                    self.draw_rect(ax, ay, x, y, self.fill_shapes)
+                else:
+                    val dx = x - ax
+                    val dy = y - ay
+                    val r = _isqrt_i32(dx * dx + dy * dy)
+                    self.draw_circle(ax, ay, r, self.fill_shapes)
+        else:
+            self.draw_point(x, y)
+
+    # ------------------------------------------------------------------------
+    # Action & Keyboard Dispatch
+    # ------------------------------------------------------------------------
+
+    me handle_action(action: text):
+        """Dispatch interactive Paint UI actions."""
+        val blen = action.byte_len()
+        if action.starts_with("paint.tool."):
+            val t = action.slice(11, blen)
+            self.set_tool(t)
+        else if action.starts_with("paint.color."):
+            val cname = action.slice(12, blen)
+            self.set_color_name(cname)
+        else if action == "paint.size.up":
+            self.set_brush_size(self.brush_size + 1)
+        else if action == "paint.size.down":
+            self.set_brush_size(self.brush_size - 1)
+        else if action.starts_with("paint.size."):
+            val sz = _parse_nonneg_i32(action.slice(11, blen))
+            if sz >= MIN_BRUSH_SIZE and sz <= MAX_BRUSH_SIZE:
+                self.set_brush_size(sz)
+        else if action == "paint.undo":
+            self.undo()
+        else if action == "paint.redo":
+            self.redo()
+        else if action == "paint.clear":
+            self.clear_canvas()
+        else if action == "paint.toggle_fill_shape":
+            self.fill_shapes = not self.fill_shapes
+            val mode = if self.fill_shapes: "Filled" else: "Outline"
+            self.status_message = "Shape mode: {mode}"
+        else if action == "paint.apply":
+            self.apply_tool_at(self.cursor_x, self.cursor_y)
+        else if action.starts_with("paint.draw."):
+            val coords = action.slice(11, blen)
+            val parts = coords.split(".")
+            if parts.len() == 2:
+                val px = _parse_nonneg_i32(parts[0])
+                val py = _parse_nonneg_i32(parts[1])
+                if px >= 0 and py >= 0:
+                    self.apply_tool_at(px, py)
+
+    me handle_key(key: text):
+        """Dispatch keyboard drawing cursor and tool shortcuts."""
+        match key:
+            "left":
+                if self.cursor_x > 0: self.cursor_x = self.cursor_x - 1
+            "h":
+                if self.cursor_x > 0: self.cursor_x = self.cursor_x - 1
+            "right":
+                if self.cursor_x + 1 < self.width: self.cursor_x = self.cursor_x + 1
+            "l":
+                if self.cursor_x + 1 < self.width: self.cursor_x = self.cursor_x + 1
+            "up":
+                if self.cursor_y > 0: self.cursor_y = self.cursor_y - 1
+            "k":
+                if self.cursor_y > 0: self.cursor_y = self.cursor_y - 1
+            "down":
+                if self.cursor_y + 1 < self.height: self.cursor_y = self.cursor_y + 1
+            "j":
+                if self.cursor_y + 1 < self.height: self.cursor_y = self.cursor_y + 1
+            "space": self.apply_tool_at(self.cursor_x, self.cursor_y)
+            "enter": self.apply_tool_at(self.cursor_x, self.cursor_y)
+            "[": self.set_brush_size(self.brush_size - 1)
+            "-": self.set_brush_size(self.brush_size - 1)
+            "]": self.set_brush_size(self.brush_size + 1)
+            "+": self.set_brush_size(self.brush_size + 1)
+            "u": self.undo()
+            "ctrl+z": self.undo()
+            "y": self.redo()
+            "ctrl+y": self.redo()
+            "c": self.clear_canvas()
+            "1": self.set_tool("pencil")
+            "2": self.set_tool("brush")
+            "3": self.set_tool("eraser")
+            "4": self.set_tool("fill")
+            "5": self.set_tool("line")
+            "6": self.set_tool("rect")
+            "7": self.set_tool("circle")
+            _: pass_do_nothing
+
+    # ------------------------------------------------------------------------
+    # UI Builder
+    # ------------------------------------------------------------------------
+
+    fn _tool_label(id_name: text, display_name: text) -> text:
+        if self.active_tool == id_name:
+            return "[{display_name}]"
+        display_name
 
     me build_ui() -> UISession:
+        """Build the interactive CutefishOS Paint widget tree."""
         val tool_palette = panel("tool_palette", "Tools", [
             row("tools_row1", [
-                button("btn_pencil", "Pencil", "paint.tool.pencil"),
-                button("btn_brush", "Brush", "paint.tool.brush"),
-                button("btn_eraser", "Eraser", "paint.tool.eraser")
+                button("btn_pencil", self._tool_label("pencil", "Pencil"), "paint.tool.pencil"),
+                button("btn_brush", self._tool_label("brush", "Brush"), "paint.tool.brush"),
+                button("btn_eraser", self._tool_label("eraser", "Eraser"), "paint.tool.eraser")
             ]),
             row("tools_row2", [
-                button("btn_fill", "Fill", "paint.tool.fill"),
-                button("btn_line", "Line", "paint.tool.line"),
-                button("btn_rect", "Rectangle", "paint.tool.rect")
+                button("btn_fill", self._tool_label("fill", "Fill"), "paint.tool.fill"),
+                button("btn_line", self._tool_label("line", "Line"), "paint.tool.line"),
+                button("btn_rect", self._tool_label("rect", "Rectangle"), "paint.tool.rect")
             ]),
             row("tools_row3", [
-                button("btn_circle", "Circle", "paint.tool.circle")
+                button("btn_circle", self._tool_label("circle", "Circle"), "paint.tool.circle"),
+                button("btn_shape_fill", if self.fill_shapes: "Mode: Filled" else: "Mode: Outline", "paint.toggle_fill_shape")
+            ]),
+            row("brush_row", [
+                label("lbl_brush", "Size: {self.brush_size}px"),
+                button("btn_size_dn", "-", "paint.size.down"),
+                button("btn_size_up", "+", "paint.size.up")
+            ]),
+            row("history_row", [
+                button("btn_undo", "Undo ({self.undo_stack.len()})", "paint.undo"),
+                button("btn_redo", "Redo ({self.redo_stack.len()})", "paint.redo"),
+                button("btn_clear", "Clear", "paint.clear")
             ])
         ])
 
-        val color_palette = panel("color_palette", "Colors", [
-            row("colors_row", [
-                button("btn_red", "Red", "paint.color.red"),
-                button("btn_green", "Green", "paint.color.green"),
-                button("btn_blue", "Blue", "paint.color.blue"),
-                button("btn_black", "Black", "paint.color.black"),
-                button("btn_white", "White", "paint.color.white")
-            ])
+        var color_row1: [WidgetNode] = []
+        var color_row2: [WidgetNode] = []
+        var c_idx: i32 = 0
+        for pcol in self.palette:
+            val clbl = if pcol.index == self.active_color: "[{pcol.name}]" else: pcol.name
+            val btn = button("btn_color_{pcol.name}", clbl, "paint.color.{pcol.name}")
+            if c_idx < 5:
+                color_row1.push(btn)
+            else:
+                color_row2.push(btn)
+            c_idx = c_idx + 1
+
+        val color_palette = panel("color_palette", "Palette", [
+            row("colors_row_1", color_row1),
+            row("colors_row_2", color_row2)
         ])
 
-        val canvas = panel("canvas_area", "Canvas", [
-            text_widget("canvas_placeholder", "[Canvas Area - 800x600]")
-        ])
+        var canvas_rows: [WidgetNode] = []
+        var y: i32 = 0
+        while y < self.height:
+            canvas_rows.push(text_widget("canvas_row_{y}", self.render_row(y)))
+            y = y + 1
 
-        val status = statusbar("paint_status", "Tool: Pencil  Color: Black", "800x600 | PNG")
+        val canvas = panel("canvas_area", "Canvas ({self.width}x{self.height})", canvas_rows)
+
+        val cur_color = color_name_by_index(self.active_color)
+        val status = statusbar(
+            "paint_status",
+            "Tool: {self.active_tool}  Color: {cur_color}  Size: {self.brush_size}px  Cursor: ({self.cursor_x},{self.cursor_y})",
+            "{self.width}x{self.height} | Undo {self.undo_stack.len()}/{MAX_UNDO_HISTORY} | {self.status_message}"
+        )
 
         val root = column("paint_root", [
             row("paint_top", [
@@ -53,3 +828,10 @@ class PaintApp:
 
         val tree = build_tree_with_title(root, "Paint", "dark")
         UISession.new(tree)
+
+export PaintApp, PaletteColor
+export DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT, MAX_CANVAS_WIDTH, MAX_CANVAS_HEIGHT
+export MAX_UNDO_HISTORY, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE
+export COLOR_WHITE, COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_BLUE
+export COLOR_YELLOW, COLOR_ORANGE, COLOR_PURPLE, COLOR_CYAN, COLOR_GRAY
+export default_palette, color_index_by_name, color_name_by_index, color_glyph_by_index

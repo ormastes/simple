@@ -1,0 +1,47 @@
+# @cover src/compiler_rust/runtime/src/executor.rs 80%
+# @req REQ-RUNTIME-DARWIN-CODE-PROBE-TWIN
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, file_delete, process_run, getpid}
+use std.nogc_sync_mut.env.platform.{is_macos}
+
+describe "Darwin worker code probe C/Rust twin parity":
+    it "uses mach_vm_region_recurse + VM_PROT_EXECUTE and excludes macOS from dladdr in both runtimes":
+        step("Verify C runtime_thread.c and Rust executor.rs both enforce Mach VM submap execute checks")
+        val c_path = "src/runtime/runtime_thread.c"
+        val rs_path = "src/compiler_rust/runtime/src/executor.rs"
+        val rs_tests_path = "src/compiler_rust/runtime/src/executor_tests.rs"
+        expect(file_exists(c_path)).to_equal(true)
+        expect(file_exists(rs_path)).to_equal(true)
+        expect(file_exists(rs_tests_path)).to_equal(true)
+
+        val c_src = file_read(c_path)
+        val rs_src = file_read(rs_path)
+        val rs_tests_src = file_read(rs_tests_path)
+
+        expect(c_src).to_contain("mach_vm_region_recurse")
+        expect(c_src).to_contain("VM_PROT_EXECUTE")
+        expect(c_src).to_contain("#elif defined(__APPLE__)")
+        expect(rs_src).to_contain("mach_vm_region_recurse")
+        expect(rs_src).to_contain("VM_PROT_EXECUTE")
+        expect(rs_src).to_contain("target_os = \"macos\"")
+        expect(rs_src).to_contain("target_os = \"ios\"")
+        expect(rs_tests_src).to_contain("test_darwin_native_address_is_code_mach_vm_submaps_and_data_rejection")
+
+    it "skips cleanly with exit 77 under -U__APPLE__":
+        step("Compile darwin_thread_code_dispatch_test.c with -U__APPLE__ and verify exit 77 skip")
+        val test_src = "src/runtime/test/darwin_thread_code_dispatch_test.c"
+        expect(file_exists(test_src)).to_equal(true)
+        if not is_macos():
+            return
+
+        val bin = "/tmp/darwin_code_probe_skip_" + getpid().to_text()
+        val build_cmd = "clang -O2 -std=gnu11 -Wall -Wextra -Werror -U__APPLE__ " + test_src + " -o " + bin
+        val (b_out, b_err, b_rc) = process_run("/bin/sh", ["-c", build_cmd])
+        expect(b_rc).to_equal(0)
+
+        val (r_out, r_err, r_rc) = process_run(bin, [])
+        val _ = file_delete(bin)
+        expect(r_rc).to_equal(77)
+        expect(r_out).to_contain("SKIP: darwin_thread_code_dispatch_test requires macOS/Darwin")

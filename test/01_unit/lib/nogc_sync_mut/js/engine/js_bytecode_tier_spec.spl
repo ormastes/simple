@@ -1,0 +1,221 @@
+# JS register bytecode tier: every script here runs once on the tree-walker
+# and once with the bytecode tier on, and both must give the same result.
+# Expected values are Chromium's.
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` with the bytecode tier on or off; returns
+# "<functions compiled>|<global r>".
+fn run_tier(source: text, bytecode: bool) -> text:
+    run_tier_impl(source, bytecode, 0, false, false)
+
+# The same with a step budget (`budget` > 0), for scripts that never end.
+fn run_tier_budget(source: text, bytecode: bool, budget: i64) -> text:
+    run_tier_impl(source, bytecode, budget, false, false)
+
+fn run_tier_impl(source: text, bytecode: bool, budget: i64, with_window: bool, with_globals: bool) -> text:
+    val logger = JsLogger.new("js-bytecode-tier-spec", LogLevel.Error)
+    var interpreter = JsInterpreter.new(logger)
+    if with_globals:
+        interpreter.setup_globals()
+    var cache = interpreter.bytecode
+    cache.enabled = bytecode
+    interpreter.bytecode = cache
+    if budget > 0:
+        interpreter.execution_step_budget = budget
+    if with_window:
+        val win_id = interpreter.create_object()
+        interpreter.host_window_id = win_id
+        interpreter.define_global_value("window", JsValue.Object(id: win_id))
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    var compiled = 0
+                    for state in interpreter.bytecode.states:
+                        if state >= 2:
+                            compiled = compiled + 1
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): "{compiled}|{js_to_string(v)}"
+                        None: "{compiled}|<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn compare_tiers(walked: text, compiled: text) -> text:
+    val walked_r = walked.slice(walked.index_of("|") ?? 0, walked.byte_len())
+    val compiled_r = compiled.slice(compiled.index_of("|") ?? 0, compiled.byte_len())
+    if walked_r == compiled_r:
+        return compiled
+    "DIFF walker={walked} bytecode={compiled}"
+
+# Both tiers on one script: "<compiled>|<r>" when they agree, else both texts.
+fn both(source: text) -> text:
+    compare_tiers(run_tier(source, false), run_tier(source, true))
+
+# Both tiers with the host builtins installed (`setup_globals`), as a
+# JsRuntime page has them: `JSON` and `Math` are real namespace objects.
+fn both_with_globals(source: text) -> text:
+    compare_tiers(run_tier_impl(source, false, 0, false, true), run_tier_impl(source, true, 0, false, true))
+
+# Both tiers with a sloppy-mode host window attached.
+fn both_with_window(source: text) -> text:
+    compare_tiers(run_tier_impl(source, false, 0, true, false), run_tier_impl(source, true, 0, true, false))
+
+describe "JS bytecode tier":
+    it "compiles nothing when the tier is off":
+        expect(run_tier("function f(a) { return a + 1; } var r = '' + f(1);", false)).to_equal("0|2")
+
+    it "runs arithmetic, comparison and recursion":
+        expect(both("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } var r = '' + fib(15);")).to_equal("1|610")
+        expect(both("function f(a, b) { return a * b - a / b + a % b; } var r = '' + f(7, 2);")).to_equal("1|11.5")
+        expect(both("function f(a, b) { return '' + (a < b) + (a <= b) + (a > b) + (a >= b) + (a === b) + (a !== b) + (a == b); } var r = f(1, 2);")).to_equal("1|truetruefalsefalsefalsetruefalse")
+
+    it "runs locals, while loops and if/else":
+        expect(both("function sum(n) { var t = 0; var i = 0; while (i < n) { t = t + i; i = i + 1; } return t; } var r = '' + sum(100);")).to_equal("1|4950")
+        expect(both("function f(n) { var k = 0; if (n > 5) { k = 1; } else { k = 2; } if (n > 100) { k = 3; } return k; } var r = '' + f(9) + f(1);")).to_equal("1|12")
+        expect(both("function f() { var a = b; var b = 2; return typeof a + ':' + b; } var r = f();")).to_equal("1|undefined:2")
+
+    it "runs step and compound assignment on locals":
+        expect(both("function f(n) { var i = 0; var s = ''; while (i < n) { s += i++; } var j = 5; return s + ':' + (--j) + ':' + (j--) + ':' + j + ':' + (++j); } var r = f(4);")).to_equal("1|0123:4:4:3:4")
+        expect(both("function f(x) { x++; return typeof x + x; } var r = f('5');")).to_equal("1|number6")
+
+    it "keeps JavaScript coercion for mixed operands":
+        expect(both("function f(a, b) { return a + b; } var r = f('1', 2) + '|' + f(1, '2') + '|' + f(1, 2) + '|' + f(null, 1) + '|' + f(undefined, 1) + '|' + f(true, 1);")).to_equal("1|12|12|3|1|NaN|2")
+        expect(both("function f(a, b) { return '' + (a < b) + (a - b) + (a * b); } var r = f('10', '9') + '|' + f('3', 2) + '|' + f('x', 1);")).to_equal("1|true190|false16|falseNaNNaN")
+
+    it "short-circuits && and || and returns the operand":
+        expect(both("var hits = 0; function bump() { hits = hits + 1; return 1; } function f(a) { var x = a && bump(); var y = a || bump(); return '' + x + y; } var r = f(0) + f(5) + ':' + hits;")).to_equal("2|0115:2")
+
+    it "reads and writes globals and calls other functions":
+        expect(both("var g = 10; function add(a) { return a + g; } function f(n) { g = g + 1; return add(n) + add(1); } var r = '' + f(2) + ':' + g;")).to_equal("2|25:11")
+        expect(both("function f(cb, v) { return cb(v) + 1; } var r = '' + f(function(x) { return x * 2; }, 4);")).to_equal("2|9")
+
+    it "calls builtins and methods with local arguments":
+        expect(both("function f(s, n) { return String(n) + s.length + s.toUpperCase() + s.charAt(1); } var r = f('7x', 2);")).to_equal("1|227Xx")
+        expect(both("function f(a, v) { a.push(v); a.push(v + 1); return a.length + ':' + a[0] + a[a.length - 1] + ':' + a.join('-'); } var r = f([9], 4);")).to_equal("1|3:95:9-4-5")
+
+    it "reads and writes object members":
+        expect(both(r"function f(o, v) { o.x = v; o.n = o.n + 1; return o.x + ':' + o.n + ':' + typeof o.missing; } var r = f({ n: 1 }, 'a');")).to_equal("1|a:2:undefined")
+
+    it "propagates a throw out of compiled code":
+        expect(both("function thrower() { throw 'boom'; } function f(n) { var x = thrower(); return 'not reached'; } var r; try { f(1); r = 'no'; } catch (e) { r = 'caught ' + e; }")).to_equal("2|caught boom")
+        expect(both(r"function f(o) { return o.a.b; } var r; try { f({}); r = 'no'; } catch (e) { r = 'caught'; }")).to_equal("1|caught")
+
+    it "compiles for loops, arguments, this, closures, and try/catch/finally":
+        expect(both("function f() { return arguments.length; } function g() { return this === undefined; } function h(n) { for (var i = 0; i < n; i++) { } return i; } function k() { return function() { return 1; }; } var r = '' + f(1, 2) + g() + h(3) + k()();")).to_equal("5|2true31")
+        expect(both("function f(a) { try { return a.b; } catch (e) { return 'c'; } } var r = f(null);")).to_equal("1|c")
+        expect(both("function f(x) { var log = ''; try { if (x < 0) { throw 'bad'; } log += 't'; return 'r:' + log; } catch (e) { log += e; return 'c:' + log; } finally { log += 'f'; } } var r = f(1) + '|' + f(-1);")).to_equal("1|r:t|c:bad")
+
+    it "compiles switch, do-while, break, continue, labels, let/const, and template literals":
+        expect(both("function f(x) { var s = ''; switch (x) { case 1: s += 'a'; break; case 2: case 3: s += 'b'; default: s += 'd'; } return s; } var r = f(1) + '|' + f(2) + '|' + f(9);")).to_equal("1|a|bd|d")
+        expect(both("function f(n) { var i = 0; var s = 0; do { i++; if (i == 2) { continue; } if (i > n) { break; } s += i; } while (i < 10); return s; } var r = '' + f(4);")).to_equal("1|8")
+        expect(both("function f() { var fns = []; for (var i = 0; i < 3; i++) { let k = i; fns.push(function() { return k; }); } return '' + fns[0]() + fns[1]() + fns[2](); } var r = f();")).to_equal("4|012")
+        expect(run_tier("function f() { var fns = []; for (let i = 0; i < 3; i++) { fns.push(function() { return i; }); } return '' + fns[0]() + fns[1]() + fns[2](); } var r = f();", true)).to_equal("4|012")
+        expect(both(r"function f(a, b) { const sum = a + b; return `v=${sum}`; } var r = f(2, 5);")).to_equal("1|v=7")
+
+    it "compiles constructors, new, instanceof, in, delete, and multi-level closures":
+        expect(both("function Box(x) { this.x = x; } Box.prototype.get = function() { return this.x; }; function f(v) { var b = new Box(v); var has = 'x' in b; var inst = b instanceof Box; var d = delete b.x; return '' + has + ':' + inst + ':' + d + ':' + typeof b.get(); } var r = f(9);")).to_equal("3|true:true:true:undefined")
+        expect(both("function outer(a) { var b = a + 1; return function(c) { return function() { b = b + c; return b; }; }; } var g = outer(10)(3); var r = '' + g() + ':' + g();")).to_equal("3|14:17")
+
+    it "stops runaway compiled code with the watchdog":
+        val spin = "function spin() { var k = 0; while (true) { k = k + 1; } return k; } var r = 'before'; r = spin();"
+        expect(run_tier_budget(spin, false, 20000)).to_equal("ERR: RangeError: Script execution step limit reached")
+        expect(run_tier_budget(spin, true, 20000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "throws RangeError for unbounded recursion in compiled code":
+        expect(both("function f(n) { return f(n + 1); } var r; try { f(0); r = 'no'; } catch (e) { r = String(e); }")).to_equal("1|RangeError: Maximum call stack size exceeded")
+
+    it "makes a global on undeclared assignment on both tiers":
+        # Todo 598: with `var` hoisted, the walker defines the global as the
+        # tier (JS_BC_SETG) and Chromium do.
+        expect(both("function f() { zz = 5; } f(); var r = typeof zz;")).to_equal("1|number")
+
+    it "keeps a hoisted var assigned before its declaration local on both tiers":
+        # The declaration sits after the return; a bare `var x;` only
+        # declares, so it never resets a value (todo 637).
+        expect(both("function f() { x = 1; return x; var x; } var r = f() + ':' + typeof x;")).to_equal("1|1:undefined")
+        expect(both("function f() { for (i = 0; i < 3; i = i + 1) { } return i; var i; } var r = f() + ':' + typeof i;")).to_equal("1|3:undefined")
+        expect(both("function f() { var k = 1; function g() { k = 2; } g(); return k; } var r = f() + ':' + typeof k;")).to_equal("2|2:undefined")
+
+    it "leaves unsupported constructs on the tree-walker":
+        expect(both("function f(o) { var s = ''; for (var k in o) { s += k; } return s; } var r = f({ a: 1, b: 2 });")).to_equal("0|ab")
+
+    it "leaves async function and generator bodies on the tree-walker":
+        # The async/generator parser (#13336) marks those bodies with this
+        # leading directive; compiling one would return a plain value where
+        # a Promise or a generator is due.
+        # Only "nothing compiled and the tiers agree" is pinned: once #13336
+        # is on the base the walker runs these as a real async function and
+        # generator, so `r` becomes a Promise / generator object.
+        expect(both("function f(a) { '__simple_coroutine:async'; return a + 1; } var r = '' + f(1);").slice(0, 2)).to_equal("0|")
+        expect(both("function g(a) { '__simple_coroutine:generator'; return a; } var r = '' + g(3);").slice(0, 2)).to_equal("0|")
+        # Real async functions and generators (#13336), node 22.14 values.
+        expect(both("async function f(a) { return a + 1; } var r = typeof f(1) + ':' + (f(1) instanceof Promise);")).to_equal("0|object:true")
+        expect(both("function* g(a) { yield a; return a + 1; } var it = g(5); var r = typeof it + ':' + it.next().value + ':' + it.next().value;")).to_equal("0|object:5:6")
+
+    it "preserves left-to-right eval order without aliasing live local registers":
+        expect(both("function f(x) { return x + (x = 5); } var r = '' + f(1);")).to_equal("1|6")
+        expect(both("function g(a, b) { return a + ':' + b; } function f(x) { return g(x, x = 5); } var r = f(1);")).to_equal("2|1:5")
+        expect(both("function g(a, b) { return a + ':' + b; } function f(x) { return g(x = 1, x = 2) + '|' + g(x += 1, x = 5); } var r = f(0);")).to_equal("2|1:2|3:5")
+        expect(both("function h() { return 2; } function f() { var fn = function() { return 1; }; return fn(fn = h); } var r = '' + f();")).to_equal("3|1")
+        expect(both("var fn = function() { return 1; }; var h = function() { return 2; }; var r = '' + fn(fn = h);")).to_equal("2|1")
+        expect(both("function f() { var o = { x: 1 }; var p = { x: 2 }; var orig = o; o.x = (o = p); return orig.x.x + ':' + (orig.x === p) + ':' + p.x; } var r = f();")).to_equal("1|2:true:2")
+        expect(both("function f() { var a = [10, 20]; var i = 0; a[i] = (i = 1); return a[0] + ':' + a[1] + ':' + i; } var r = f();")).to_equal("1|1:20:1")
+        expect(both("function f() { var o = { tag: 'O', m: function(x) { return this.tag + ':' + x.tag; } }; var p = { tag: 'P', m: function(x) { return 'BAD'; } }; return o.m(o = p); } var r = f();")).to_equal("3|O:P")
+        expect(both("function f() { var a = [10, 20]; var b = [99, 88]; return '' + a[(a = b) && 0] + ':' + (a === b); } var r = f();")).to_equal("1|10:true")
+        expect(both("function f(x) { switch (x) { case (x = 2): return 'two'; case 1: return 'one'; default: return 'other'; } } var r = f(1);")).to_equal("1|one")
+        expect(both("function f() { var x = 42; x = { v: x }; var y = 10; var z = 0; y = (y > 0 && (z = y)); return x.v + ':' + y + ':' + z; } var r = f();")).to_equal("1|42:10:10")
+
+    it "keeps JS coercion on JS_BC_STEP_LOCAL for -= 1, = x - 1, and += 1":
+        expect(both("function f(x) { x -= 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|number:4")
+        expect(both("function f(x) { x = x - 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|number:4")
+        expect(both("function f(x) { x += 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|string:51")
+        expect(both("function f(x) { x = x + 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|string:51")
+
+    it "binds sloppy-mode window this in bytecode plain calls and preserves method/call/apply/bind this":
+        expect(both_with_window(r"function f() { return this === window; } var g = function() { return this === window; }; var r = '' + f() + ':' + g() + ':' + (function() { return this === window; })();")).to_equal("3|true:true:true")
+        expect(both_with_window(r"var topArrow = () => this === window; function outer() { var innerArrow = () => this === window; return innerArrow(); } var r = '' + topArrow() + ':' + topArrow.call({ v: 1 }) + ':' + outer();")).to_equal("3|true:true:true")
+        expect(both_with_window(r"var o = { v: 4, m: function() { return this.v; } }; function f() { return this === window ? 'W' : (this === null ? 'N' : '' + this.v); } var b = f.bind({ v: 7 }); var r = '' + o.m() + ':' + f.call({ v: 9 }) + ':' + f.apply({ v: 8 }, []) + ':' + b() + ':' + f.call(null) + ':' + f.call(undefined);")).to_equal("2|4:9:8:7:N:W")
+
+    it "keeps receiver-before-arguments order and builtin namespace calls with literal arguments":
+        expect(both(r"var o = { m: function() { return 1; } }; var p = { m: function() { return 2; } }; function f() { return o.m((o = p, 0)); } var r = f();")).to_equal("2|1")
+        expect(both(r"var o = { m: function() { return 1; } }; var p = { m: function() { return 2; } }; function sw() { o = p; return 0; } function f() { return o.m(sw()); } var r = f();")).to_equal("4|1")
+        expect(both(r"function f() { return JSON.stringify({ a: 1 }) + ':' + Object.keys({ a: 1 }).join(',') + ':' + JSON.stringify([1, 2]); } var r = f();")).to_equal("1|{" + "\"a\":1}:a:[1,2]")
+
+    it "dispatches builtin namespace methods through a register-held receiver":
+        val js_stringify_impure = r"function g() { return { a: 1 }; } function f() { return JSON.stringify(g()); } var r = f();"
+        val obj_keys_impure = r"function g() { return { a: 1, b: 2 }; } function f() { return Object.keys(g()).join(','); } var r = f();"
+        val math_max_impure = r"function g() { return 5; } function f() { return Math.max(g(), 1); } var r = f();"
+        val json_alias_global = r"var J = JSON; function f() { return J.stringify({ a: 1 }) + ':' + J.parse('[1,2]').length; } var r = f();"
+        val json_alias_local = r"function f() { var J = JSON; return J.stringify({ a: 1 }); } var r = f();"
+        val object_alias = r"function f() { var O = Object; return O.keys({ a: 1, b: 2 }).join(','); } var r = f();"
+        expect(both(js_stringify_impure)).to_equal("2|{" + "\"a\":1}")
+        expect(both_with_globals(js_stringify_impure)).to_equal("2|{" + "\"a\":1}")
+        expect(both(obj_keys_impure)).to_equal("2|a,b")
+        expect(both_with_globals(obj_keys_impure)).to_equal("2|a,b")
+        expect(both(math_max_impure)).to_equal("2|5")
+        expect(both_with_globals(math_max_impure)).to_equal("2|5")
+        expect(both(json_alias_global)).to_equal("1|{" + "\"a\":1}:2")
+        expect(both_with_globals(json_alias_global)).to_equal("1|{" + "\"a\":1}:2")
+        expect(both(json_alias_local)).to_equal("1|{" + "\"a\":1}")
+        expect(both_with_globals(json_alias_local)).to_equal("1|{" + "\"a\":1}")
+        expect(both(object_alias)).to_equal("1|a,b")
+        expect(both_with_globals(object_alias)).to_equal("1|a,b")
+
+    it "throws TypeError for a non-function member call on both tiers":
+        val nope_caught = r"function f() { var o = {}; try { o.nope(); return 'no throw'; } catch (e) { return String(e).indexOf('TypeError') === 0 ? 'TypeError' : 'other: ' + e; } } var r = f();"
+        val nope_impure = r"function g() { return {}; } function f() { try { g().nope(1); return 'no throw'; } catch (e) { return String(e).indexOf('TypeError') === 0 ? 'TypeError' : 'other: ' + e; } } var r = f();"
+        expect(both(nope_caught)).to_equal("1|TypeError")
+        expect(both_with_globals(nope_caught)).to_equal("1|TypeError")
+        expect(both(nope_impure)).to_equal("2|TypeError")
+        expect(both_with_globals(nope_impure)).to_equal("2|TypeError")
+
+    it "dispatches other builtin statics through a register-held receiver":
+        val statics_impure = r"function g() { return 65; } function f() { return String.fromCharCode(g()) + ':' + Symbol.for(g()) + ':' + ArrayBuffer.isView(new Uint8Array(g())) + ':' + Uint8Array.from([g(), 1]).length + ':' + typeof Object.create(Object.prototype, g() ? undefined : undefined); } var r = f();"
+        expect(both_with_globals(statics_impure)).to_equal("2|A:Symbol.for(65):true:2:object")

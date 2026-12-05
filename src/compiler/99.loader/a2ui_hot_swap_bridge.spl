@@ -1,0 +1,161 @@
+#![allow(primitive_api)] # A2UI SMF hot-swap bridge exposes generation counters, pin IDs, and image bytes
+# Concrete SMF Hot-Swap Bridge for IDE A2UI Native Code Swap Port
+#
+# Adapts `compiler.loader.hot_swap_pin` (`HotSwapSlot` + `HotSwapRead`) to the
+# backend-independent `NativeCodeSwapBackend` port in `std.editor.a2ui.native_code_swap_port`.
+
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry}
+use compiler.loader.hot_swap_pin.{
+    HotSwapSlot,
+    HotSwapRead,
+    hot_swap_slot_load,
+    hot_swap_try,
+    hot_swap_rollback,
+    hot_swap_read_begin,
+    hot_swap_read_end,
+    hot_swap_reclaim,
+    hot_swap_image_live,
+    hot_swap_slot_release
+}
+use std.editor.a2ui.native_code_swap_port.{
+    NativeCodeSwapImage,
+    NativeCodeSwapPin,
+    NativeCodeSwapBackend
+}
+
+# Active reader pin entry mapping an opaque `pin_id` to its `HotSwapRead` guard.
+pub struct SmfPinnedRead:
+    pin_id: i64
+    read: HotSwapRead
+
+# Owns pinned `HotSwapSlot` instances keyed by `module_id` and active `HotSwapRead` pins.
+pub class SmfHotSwapBridge:
+    slots: Dict<text, HotSwapSlot>
+    pins: [SmfPinnedRead]
+    next_pin_id: i64
+
+    me alloc_pin(read: HotSwapRead) -> i64:
+        val id = self.next_pin_id
+        self.next_pin_id = id + 1
+        self.pins.push(SmfPinnedRead(pin_id: id, read: read))
+        id
+
+    me release_pin(pin_id: i64) -> bool:
+        var found = false
+        var released_read: HotSwapRead? = None
+        var kept: [SmfPinnedRead] = []
+        var i = 0
+        while i < self.pins.len():
+            val entry = self.pins[i]
+            if entry.pin_id == pin_id and not found:
+                found = true
+                released_read = Some(entry.read)
+            else:
+                kept.push(entry)
+            i = i + 1
+        self.pins = kept
+        match released_read:
+            case Some(r):
+                hot_swap_read_end(r)
+                true
+            case None:
+                false
+
+# Create an empty `SmfHotSwapBridge`.
+pub fn smf_hot_swap_bridge_new() -> SmfHotSwapBridge:
+    SmfHotSwapBridge(slots: {}, pins: [], next_pin_id: 1)
+
+# Pin `module_id` to `pinned` with `initial_image` at slot generation 0.
+# Re-registering the exact same identity is an idempotent no-op returning the current generation.
+pub fn register_pinned_module(
+    bridge: SmfHotSwapBridge,
+    module_id: text,
+    pinned: SmfManifestEntry,
+    initial_image: [u8]
+) -> Result<i64, text>:
+    if module_id == "":
+        return Err("SMF-E-HOTSWAP-INVALID-MODULE: module_id must not be empty")
+    if bridge.slots.has(module_id):
+        val existing = bridge.slots[module_id]
+        val p = existing.pinned
+        if p.iface_digest != pinned.iface_digest or p.abi_digest != pinned.abi_digest or
+                p.native_target != pinned.native_target or p.profile != pinned.profile or
+                p.allowed_families != pinned.allowed_families:
+            return Err("SMF-E-HOTSWAP-ALREADY-PINNED: " + module_id + " is pinned to a different unit identity")
+        return Ok(existing.current_generation())
+    val slot = hot_swap_slot_load(pinned, initial_image)?
+    bridge.slots[module_id] = slot
+    Ok(slot.current_generation())
+
+# Release a pinned module's `HotSwapSlot` and remove it from `bridge`.
+pub fn release_module(bridge: SmfHotSwapBridge, module_id: text) -> Result<i64, text>:
+    if not bridge.slots.has(module_id):
+        return Err("SMF-E-HOTSWAP-NOT-PINNED: " + module_id)
+    val freed = hot_swap_slot_release(bridge.slots[module_id])?
+    var kept: Dict<text, HotSwapSlot> = {}
+    for k in bridge.slots.keys():
+        if k != module_id:
+            kept[k] = bridge.slots[k]
+    bridge.slots = kept
+    Ok(freed)
+
+# Current generation of `module_id`, or `-1` if not pinned.
+pub fn slot_generation(bridge: SmfHotSwapBridge, module_id: text) -> i64:
+    if not bridge.slots.has(module_id):
+        return -1
+    bridge.slots[module_id].current_generation()
+
+# Whether `generation` is still live (not reclaimed) for `module_id`.
+pub fn slot_image_live(bridge: SmfHotSwapBridge, module_id: text, generation: i64) -> bool:
+    if not bridge.slots.has(module_id):
+        return false
+    hot_swap_image_live(bridge.slots[module_id], generation)
+
+# Expose `bridge` as a compiler-agnostic `NativeCodeSwapBackend` closure record.
+pub fn as_native_code_swap_backend(bridge: SmfHotSwapBridge) -> NativeCodeSwapBackend:
+    val b = bridge
+    val try_swap_fn = fn(module_id: text, observed: i64, image: NativeCodeSwapImage) -> Result<i64, text>:
+        if not b.slots.has(module_id):
+            return Err("SMF-E-HOTSWAP-NOT-PINNED: " + module_id)
+        hot_swap_try(b.slots[module_id], observed, image.image_bytes)
+
+    val rollback_fn = fn(module_id: text, committed: i64) -> Result<i64, text>:
+        if not b.slots.has(module_id):
+            return Err("SMF-E-HOTSWAP-NOT-PINNED: " + module_id)
+        hot_swap_rollback(b.slots[module_id], committed)
+
+    val read_begin_fn = fn(module_id: text) -> Result<NativeCodeSwapPin, text>:
+        if not b.slots.has(module_id):
+            return Err("SMF-E-HOTSWAP-NOT-PINNED: " + module_id)
+        val read = hot_swap_read_begin(b.slots[module_id])?
+        val pin_id = b.alloc_pin(read)
+        Ok(NativeCodeSwapPin(
+            pin_id: pin_id,
+            module_id: module_id,
+            generation: read.generation(),
+            image_bytes: read.image()
+        ))
+
+    val read_end_fn = fn(pin: NativeCodeSwapPin):
+        val _released = b.release_pin(pin.pin_id)
+
+    val reclaim_fn = fn(module_id: text) -> i64:
+        if not b.slots.has(module_id):
+            return 0
+        hot_swap_reclaim(b.slots[module_id])
+
+    val current_gen_fn = fn(module_id: text) -> i64:
+        slot_generation(b, module_id)
+
+    NativeCodeSwapBackend(
+        try_swap: try_swap_fn,
+        rollback: rollback_fn,
+        read_begin: read_begin_fn,
+        read_end: read_end_fn,
+        reclaim: reclaim_fn,
+        current_generation: current_gen_fn
+    )
+
+export SmfPinnedRead, SmfHotSwapBridge, smf_hot_swap_bridge_new
+export register_pinned_module, as_native_code_swap_backend, release_module
+export slot_generation, slot_image_live

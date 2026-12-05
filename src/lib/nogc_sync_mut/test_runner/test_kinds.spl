@@ -18,14 +18,28 @@
 # FIXTURE linked into another harness, not a test program.
 # `--kind=<k> --list` enumerates without running; an explicit positional path
 # filters items by substring (for rust it is the cargo test-name filter).
+# Internal kinds select exactly their named lane. --whole independently
+# selects repository-wide discovery for that category; configured complements
+# remain enabled for ordinary requests without an explicit kind.
 
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_spawn_async, process_wait}
 use std.nogc_sync_mut.io.dir_ops.{dir_walk_native, dir_create_all, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
-use std.io_runtime.{file_write, file_delete, file_hash_sha256_or_empty}
+use std.io_runtime.{file_write, file_delete, file_hash_sha256_or_empty, thread_sleep}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
 use std.nogc_sync_mut.test_runner.rust_test_runner.{parse_cargo_test_output}
+use std.nogc_sync_mut.test_runner.test_kinds_args.{
+    TEST_KIND_PERF_DIR,
+    test_kind_names, test_kind_is_known, test_kind_is_external,
+    test_kind_requested, test_kind_strip_args, test_kind_validation_error,
+    test_kind_perf_path
+}
+export use std.nogc_sync_mut.test_runner.test_kinds_args.{
+    test_kind_names, test_kind_is_known, test_kind_is_external,
+    test_kind_requested, test_kind_strip_args, test_kind_validation_error,
+    test_kind_perf_path
+}
 
 val TEST_KIND_RUST_MANIFEST: text = "src/compiler_rust/Cargo.toml"
 val TEST_KIND_RUST_WINDOWS_TARGET: text = "x86_64-pc-windows-gnullvm"
@@ -34,58 +48,6 @@ val TEST_KIND_RUST_TOOLCHAIN_FILE: text = "src/compiler_rust/rust-toolchain.toml
 val TEST_KIND_RUST_WINDOWS_ENV_LIB: text = "scripts/check/lib/bootstrap-stage3/authority.shs"
 val TEST_KIND_SHS_DIR: text = "scripts/check"
 val TEST_KIND_C_DIR: text = "src/runtime/test"
-val TEST_KIND_PERF_DIR: text = "test/05_perf"
-
-pub fn test_kind_names() -> [text]:
-    ["unit", "integration", "system", "perf", "sdoctest", "spl-doctest", "rust", "shs-selftest", "c-runtime"]
-
-pub fn test_kind_is_known(kind: text) -> bool:
-    for name in test_kind_names():
-        if name == kind:
-            return true
-    false
-
-pub fn test_kind_is_external(kind: text) -> bool:
-    kind == "rust" or kind == "shs-selftest" or kind == "c-runtime"
-
-pub fn test_kind_requested(args: [text]) -> text:
-    """The value of the last `--kind=<k>` argument, or "" when absent."""
-    var kind = ""
-    for arg in args:
-        if arg.starts_with("--kind="):
-            kind = arg.substring(7)
-    kind
-
-pub fn test_kind_strip_args(args: [text]) -> [text]:
-    """Drop `--kind=` and translate an in-runner kind to its existing flag."""
-    val kind = test_kind_requested(args)
-    var out: [text] = []
-    for arg in args:
-        if not arg.starts_with("--kind="):
-            out.push(arg)
-    if kind == "unit":
-        out.push("--unit")
-    elif kind == "integration":
-        out.push("--integration")
-    elif kind == "system":
-        out.push("--system")
-    elif kind == "sdoctest":
-        out.push("--sdoctest")
-    elif kind == "spl-doctest":
-        out.push("--spl-doctest")
-    out
-
-pub fn test_kind_validation_error(kind: text) -> text:
-    if kind == "" or kind == "list" or test_kind_is_known(kind):
-        return ""
-    val known = test_kind_names().join(", ")
-    "unknown test kind: {kind} (known: {known}, list)"
-
-pub fn test_kind_perf_path(kind: text, path: text, path_explicit: bool) -> text:
-    """perf selects test/05_perf unless the caller already named a path."""
-    if kind == "perf" and not path_explicit:
-        return TEST_KIND_PERF_DIR
-    path
 
 fn _test_kind_children(dir: text, suffix: text) -> [text]:
     var out: [text] = []
@@ -451,6 +413,44 @@ fn _test_kind_c_object_args(dir: text, name: text) -> [text]:
     args.push("{TEST_KIND_C_RUNTIME_DIR}/{name}.c")
     args
 
+fn _test_kind_c_reap_step(pending_in: [i64], pending_names_in: [text], failed_in: [text]) -> ([i64], [text], [text]):
+    """Poll all active C compilation jobs without head-of-line blocking and reap any ready."""
+    var pending = pending_in
+    var pending_names = pending_names_in
+    var failed = failed_in
+    var poll_iter = 0
+    while pending.len() > 0:
+        var next_pending: [i64] = []
+        var next_names: [text] = []
+        var reaped_any = false
+        var idx = 0
+        while idx < pending.len():
+            val pid = pending[idx]
+            val name = pending_names[idx]
+            if pid <= 0:
+                failed.push(name)
+                reaped_any = true
+            else:
+                var code = process_wait(pid, 1)
+                if code > 2147483647:
+                    code = code - 4294967296
+                if code != -2:
+                    reaped_any = true
+                    if code != 0:
+                        failed.push(name)
+                else:
+                    next_pending.push(pid)
+                    next_names.push(name)
+            idx = idx + 1
+        pending = next_pending
+        pending_names = next_names
+        if reaped_any:
+            return (pending, pending_names, failed)
+        val pause_ms = if poll_iter >= 30: 25 elif poll_iter >= 10: 10 elif poll_iter >= 3: 5 else: 2
+        thread_sleep(pause_ms)
+        poll_iter = poll_iter + 1
+    (pending, pending_names, failed)
+
 fn _test_kind_c_build_core(cc: text) -> TestKindCCore:
     """Compile (or reuse) the canonical core-C runtime archive for this host."""
     val roster = file_read(TEST_KIND_C_RUNTIME_ROSTER) ?? ""
@@ -477,15 +477,15 @@ fn _test_kind_c_build_core(cc: text) -> TestKindCCore:
         pending.push(process_spawn_async(cc, _test_kind_c_object_args(dir, name)))
         pending_names.push(name)
         if pending.len() >= TEST_KIND_C_JOBS:
-            if process_wait(pending[0], 600000) != 0:
-                failed.push(pending_names[0])
-            pending = pending.slice(1)
-            pending_names = pending_names.slice(1)
-    var i = 0
-    while i < pending.len():
-        if process_wait(pending[i], 600000) != 0:
-            failed.push(pending_names[i])
-        i = i + 1
+            val (next_p, next_n, next_f) = _test_kind_c_reap_step(pending, pending_names, failed)
+            pending = next_p
+            pending_names = next_n
+            failed = next_f
+    while pending.len() > 0:
+        val (next_p, next_n, next_f) = _test_kind_c_reap_step(pending, pending_names, failed)
+        pending = next_p
+        pending_names = next_n
+        failed = next_f
     if failed.len() > 0:
         # Re-run the first failure in the foreground for its real diagnostic.
         val (cc_out, cc_err, cc_code) = process_run_bounded(cc, _test_kind_c_object_args(dir, failed[0]), 600000, 256 * 1024)
@@ -553,7 +553,7 @@ pub fn test_kind_c_self_gate(item: text, source: text, build_err: text) -> text:
         val colon = rest.index_of(":")
         if colon <= 0:
             return ""
-        val line_no = rest.substring(0, colon).to_int()
+        val line_no = rest.substring(0, colon).to_int() ?? 0
         val lines = source.split("\n")
         if line_no < 1 or line_no > lines.len():
             return ""
@@ -657,6 +657,7 @@ fn _test_kind_run_item(kind: text, item: text, core: TestKindCCore) -> text:
 
 pub fn test_kind_list_table() -> i64:
     print "test kinds (--kind=<k>):"
+    print "  selects one category; --whole keeps repository-wide discovery"
     print "  unit, integration, system  spec lane, level filter"
     print "  perf                       spec lane over {TEST_KIND_PERF_DIR}"
     print "  sdoctest                   markdown doctest lane"

@@ -285,6 +285,12 @@ pub struct HirModule {
     /// ordinary functions, matching the interpreter, which always hands
     /// externs tagged `Value`s.
     pub extern_param_types: HashMap<String, Vec<TypeId>>,
+    /// Declared parameter types (excluding `self`) of imported class/struct/
+    /// enum/impl methods, keyed by `Owner.method`. Mirrors `extern_param_types`
+    /// so cross-module `MirLowerer::function_param_types` sees erased `ANY` /
+    /// `T` and concrete scalar parameter slots identically to same-module
+    /// calls.
+    pub imported_method_param_types: HashMap<String, Vec<TypeId>>,
     /// Extern declarations tagged `@abi("system")` (Rust `extern "system"`
     /// semantics): name -> (declared param types, return type). The LLVM
     /// backend declares these with their real signature and `stdcall` only on
@@ -355,6 +361,7 @@ impl HirModule {
             impls: Vec::new(),
             extern_fn_names: HashSet::new(),
             extern_param_types: HashMap::new(),
+            imported_method_param_types: HashMap::new(),
             extern_system_abi: HashMap::new(),
             imported_function_names: HashSet::new(),
             type_bindings_log: Vec::new(),

@@ -6,6 +6,9 @@
 
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     EnvironmentDigest256V1, EnvironmentArenaRangeV1, EnvironmentFeatureSetV1,
+    TileCapabilityMaskV1, TileCapabilityKindV1, TileCapabilityRequirementLevelV1,
+    TileCapabilitySupportStatusV1, TileCapabilityAdmissionOutcomeV1,
+    tile_capability_kind_bit_v1,
     ENV_VARIANT_MAX_FEATURE_WORDS_V1, ENV_ARCH_X86_64_V1,
     ENV_ARCH_AARCH64_V1, ENV_ARCH_RISCV64_V1, ENV_ARCH_WASM32_V1
 }
@@ -451,3 +454,143 @@ pub fn target_codegen_receipt_finalize_v1(
     if not receipt.executed_identity_present:
         return Err(TargetCodegenProfileErrorV1.MissingExecutionIdentity)
     Ok(())
+
+pub struct TileCapabilityRowV1:
+    capability: TileCapabilityKindV1
+    requirement: TileCapabilityRequirementLevelV1
+    provenance: text
+
+pub struct TileCapabilityFactV1:
+    capability: TileCapabilityKindV1
+    support: TileCapabilitySupportStatusV1
+    provider_provenance: text
+
+pub struct TileCapabilityNegotiatedRowV1:
+    capability: TileCapabilityKindV1
+    requirement: TileCapabilityRequirementLevelV1
+    support: TileCapabilitySupportStatusV1
+    outcome: TileCapabilityAdmissionOutcomeV1
+    provenance: text
+
+pub fn tile_capability_kind_name_v1(kind: TileCapabilityKindV1) -> text:
+    match kind:
+        case TileCapabilityKindV1.TileF16Gemm: "tile.f16_gemm"
+        case TileCapabilityKindV1.CooperativeMatrix: "tile.cooperative_matrix"
+        case TileCapabilityKindV1.AsyncCopy: "tile.async_copy"
+
+pub fn tile_capability_mask_from_facts_v1(facts: [TileCapabilityFactV1]) -> TileCapabilityMaskV1:
+    var mask = 0u64
+    for fact in facts:
+        if fact.support != TileCapabilitySupportStatusV1.Unsupported:
+            mask = mask | tile_capability_kind_bit_v1(fact.capability).bits
+    TileCapabilityMaskV1(bits: mask)
+
+fn _find_tile_capability_fact_v1(
+    offered: [TileCapabilityFactV1], kind: TileCapabilityKindV1
+) -> TileCapabilityFactV1?:
+    for fact in offered:
+        if fact.capability == kind:
+            return Some(fact)
+    None
+
+pub fn tile_capability_rows_negotiate_v1(
+    requested: [TileCapabilityRowV1], offered: [TileCapabilityFactV1]
+) -> Result<[TileCapabilityNegotiatedRowV1], text>:
+    var seen_mask = 0u64
+    var negotiated: [TileCapabilityNegotiatedRowV1] = []
+    for row in requested:
+        val cap_name = tile_capability_kind_name_v1(row.capability)
+        if row.provenance.trim() == "":
+            return Err("tile-capability-missing-provenance: " + cap_name)
+        val bit = tile_capability_kind_bit_v1(row.capability).bits
+        if (seen_mask & bit) != 0u64:
+            return Err("tile-capability-duplicate-row: " + cap_name)
+        seen_mask = seen_mask | bit
+        match _find_tile_capability_fact_v1(offered, row.capability):
+            case Some(fact):
+                if fact.support == TileCapabilitySupportStatusV1.Unsupported:
+                    if row.requirement == TileCapabilityRequirementLevelV1.Required:
+                        return Err("tile-capability-required-missing: " + cap_name + " (source=" + row.provenance + ")")
+                    negotiated.push(TileCapabilityNegotiatedRowV1(
+                        capability: row.capability,
+                        requirement: row.requirement,
+                        support: TileCapabilitySupportStatusV1.Unsupported,
+                        outcome: TileCapabilityAdmissionOutcomeV1.DeclinedPreferredMissing,
+                        provenance: "requested=" + row.provenance + ";declined=unsupported-preferred(" + fact.provider_provenance + ")"
+                    ))
+                else:
+                    val outcome = if fact.support == TileCapabilitySupportStatusV1.Native:
+                        TileCapabilityAdmissionOutcomeV1.AdmittedNative
+                    else:
+                        TileCapabilityAdmissionOutcomeV1.AdmittedEmulated
+                    negotiated.push(TileCapabilityNegotiatedRowV1(
+                        capability: row.capability,
+                        requirement: row.requirement,
+                        support: fact.support,
+                        outcome: outcome,
+                        provenance: "requested=" + row.provenance + ";offered=" + fact.provider_provenance
+                    ))
+            case None:
+                if row.requirement == TileCapabilityRequirementLevelV1.Required:
+                    return Err("tile-capability-required-missing: " + cap_name + " (source=" + row.provenance + ")")
+                negotiated.push(TileCapabilityNegotiatedRowV1(
+                    capability: row.capability,
+                    requirement: row.requirement,
+                    support: TileCapabilitySupportStatusV1.Unsupported,
+                    outcome: TileCapabilityAdmissionOutcomeV1.DeclinedPreferredMissing,
+                    provenance: "requested=" + row.provenance + ";declined=missing-preferred"
+                ))
+    Ok(negotiated)
+
+pub struct TargetTileCapabilityProfileV1:
+    base: TargetCodegenProfileV1
+    rows: [TileCapabilityRowV1]
+
+pub struct TargetTileCapabilityAdmissionV1:
+    profile_identity: EnvironmentDigest256V1
+    target_identity: EnvironmentDigest256V1
+    required_mask: TileCapabilityMaskV1
+    preferred_mask: TileCapabilityMaskV1
+    admitted_mask: TileCapabilityMaskV1
+    negotiated_rows: [TileCapabilityNegotiatedRowV1]
+
+pub fn target_codegen_tile_capability_admit_v1(
+    profile: TargetTileCapabilityProfileV1,
+    feature_words: [u64],
+    offered: [TileCapabilityFactV1]
+) -> Result<TargetTileCapabilityAdmissionV1, text>:
+    if target_codegen_profile_validate_v1(profile.base, feature_words) != Ok(()):
+        return Err("tile-capability-invalid-target-profile")
+    val negotiated = tile_capability_rows_negotiate_v1(profile.rows, offered)?
+    var required_bits = 0u64
+    var preferred_bits = 0u64
+    var admitted_bits = 0u64
+    for item in negotiated:
+        val bit = tile_capability_kind_bit_v1(item.capability).bits
+        if item.requirement == TileCapabilityRequirementLevelV1.Required:
+            required_bits = required_bits | bit
+        else:
+            preferred_bits = preferred_bits | bit
+        if item.outcome == TileCapabilityAdmissionOutcomeV1.AdmittedNative or
+           item.outcome == TileCapabilityAdmissionOutcomeV1.AdmittedEmulated:
+            admitted_bits = admitted_bits | bit
+    Ok(TargetTileCapabilityAdmissionV1(
+        profile_identity: profile.base.profile_identity,
+        target_identity: profile.base.target_identity,
+        required_mask: TileCapabilityMaskV1(bits: required_bits),
+        preferred_mask: TileCapabilityMaskV1(bits: preferred_bits),
+        admitted_mask: TileCapabilityMaskV1(bits: admitted_bits),
+        negotiated_rows: negotiated
+    ))
+
+pub fn target_codegen_tile_capability_receipt_admit_v1(
+    profile: TargetTileCapabilityProfileV1,
+    receipt: TargetCodegenReceiptV1,
+    feature_words: [u64],
+    offered: [TileCapabilityFactV1]
+) -> Result<TargetTileCapabilityAdmissionV1, text>:
+    if target_codegen_receipt_validate_v1(profile.base, receipt, feature_words) != Ok(()):
+        return Err("tile-capability-invalid-codegen-receipt")
+    if not receipt.backend_accepted:
+        return Err("tile-capability-backend-not-accepted")
+    target_codegen_tile_capability_admit_v1(profile, feature_words, offered)

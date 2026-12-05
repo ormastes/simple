@@ -62,6 +62,9 @@ if [ -n "${_host_env_dir}" ]; then
 else
     _host_env_repo_root=""
 fi
+if ! command -v host_os >/dev/null 2>&1 && [ -n "${_host_env_repo_root}" ] && [ -r "${_host_env_repo_root}/scripts/lib/host.shs" ]; then
+    . "${_host_env_repo_root}/scripts/lib/host.shs"
+fi
 
 host_env_resolve_hostname() {
     _hen_h=$(hostname 2>/dev/null) || _hen_h=""
@@ -386,9 +389,9 @@ host_config_apply_cache_env() {
 host_config_detect_features() {
     _hcd_family="$1"
     _hcd_raw=""
-    case "$(uname -s 2>/dev/null)" in
-        Darwin) _hcd_raw=$(sysctl -n machdep.cpu.features machdep.cpu.leaf7_features 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr '\n' ' ') ;;
-        FreeBSD) _hcd_raw=$(grep -h 'Features' /var/run/dmesg.boot 2>/dev/null | tr '[:upper:]<>,' '[:lower:]   ' | tr '\n' ' ') ;;
+    case "$(host_os 2>/dev/null || :)" in
+        macos) _hcd_raw=$(sysctl -n machdep.cpu.features machdep.cpu.leaf7_features 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr '\n' ' ') ;;
+        freebsd) _hcd_raw=$(grep -h 'Features' /var/run/dmesg.boot 2>/dev/null | tr '[:upper:]<>,' '[:lower:]   ' | tr '\n' ' ') ;;
         *) if [ -r /proc/cpuinfo ]; then
                _hcd_raw=$(sed -n -E 's/^(flags|Features|isa)[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n1)
            fi ;;
@@ -428,7 +431,7 @@ host_config_detect_features() {
 host_config_detect_llvm() {
     if [ "${LLVM_FOUND:-0}" = 1 ] && [ -n "${LLVM_PREFIX:-}" ]; then
         _hcl_prefix="${LLVM_PREFIX}"
-        command -v cygpath >/dev/null 2>&1 && _hcl_prefix=$(cygpath -m "${_hcl_prefix}")
+        _hcl_prefix=$(host_path_native "${_hcl_prefix}" m 2>/dev/null || printf '%s' "${_hcl_prefix}")
         printf '%s|%s' "${_hcl_prefix}" "${LLVM_VERSION}"
         return 0
     fi
@@ -439,7 +442,7 @@ host_config_detect_llvm() {
         [ -n "${_hcl_cfg}" ] && [ -x "${_hcl_cfg}" ] || continue
         _hcl_ver=$("${_hcl_cfg}" --version 2>/dev/null) || continue
         _hcl_prefix=$("${_hcl_cfg}" --prefix 2>/dev/null) || continue
-        command -v cygpath >/dev/null 2>&1 && _hcl_prefix=$(cygpath -m "${_hcl_prefix}")
+        _hcl_prefix=$(host_path_native "${_hcl_prefix}" m 2>/dev/null || printf '%s' "${_hcl_prefix}")
         printf '%s|%s' "${_hcl_prefix}" "${_hcl_ver%%.*}"
         return 0
     done
@@ -465,14 +468,14 @@ host_config_init() {
         return 0
     fi
     . "$1/scripts/setup/platform-detect.shs" || return 1
-    _hci_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+    _hci_cpus=$(host_ncpu 2>/dev/null) || [ -n "${_hci_cpus}" ] || _hci_cpus=1
     host_config_valid max_threads "${_hci_cpus}" || {
         printf 'host-config: detected CPU count must be a positive integer\n' >&2
         return 1
     }
     _hci_llvm=$(host_config_detect_llvm) || _hci_llvm=""
     _hci_cache_base="${XDG_CACHE_HOME:-${HOME:-${USERPROFILE:-}}/.cache}/simple"
-    command -v cygpath >/dev/null 2>&1 && _hci_cache_base=$(cygpath -m "${_hci_cache_base}")
+    _hci_cache_base=$(host_path_native "${_hci_cache_base}" m 2>/dev/null || printf '%s' "${_hci_cache_base}")
     mkdir -p "$(dirname -- "${_hci_path}")" || return 1
     _hci_tmp="${_hci_path}.tmp.$$"
     {

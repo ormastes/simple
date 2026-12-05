@@ -38,7 +38,7 @@ fn var_group_dir(group: text) -> text:
     group.replace(".", "/")
 
 # Look up the active value for a group; falls back to the global default.
-fn var_selection_for(selections: [VarSelection], group: text, global_default: text) -> text:
+pub fn var_selection_for(selections: [VarSelection], group: text, global_default: text) -> text:
     for s in selections:
         if s.group == group:
             return s.value
@@ -62,7 +62,7 @@ pub fn var_candidate_roots(overlay_root: text, manifest: VarManifest, selections
         val value = var_selection_for(selections, gname, manifest.global_default)
         val gdir = var_group_dir(gname)
         if value != manifest.global_default and value != "auto":
-            selected.push("{overlay_root}/{gdir}/{value}")
+            selected.push(var_selected_overlay_root(overlay_root, VarSelection(group: gname, value: value)))
         defaults.push("{overlay_root}/{gdir}/{manifest.global_default}")
     var roots: [text] = []
     for r in selected:
@@ -71,6 +71,9 @@ pub fn var_candidate_roots(overlay_root: text, manifest: VarManifest, selections
         roots.push(r)
     roots.push("{overlay_root}/{manifest.global_default}")
     roots
+
+pub fn var_selected_overlay_root(overlay_root: text, selection: VarSelection) -> text:
+    "{overlay_root}/{var_group_dir(selection.group)}/{selection.value}"
 
 # The ordered list of absolute candidate file paths a module resolves to under
 # the variant roots — `<root>/<segs>.spl` then `<root>/<segs>/__init__.spl` for
@@ -194,9 +197,14 @@ fn var_parse_inline_pairs(line: text) -> [VarSelection]:
             out.push(VarSelection(group: kv[0].trim(), value: kv[1].trim()))
     out
 
-# Selections for the active profile from a config/var.sdn body. `profile_override`
-# (from CLI `--var-profile`) wins over the file's `profile:` line; "" = use the file.
-pub fn var_config_selections(source: text, profile_override: text) -> [VarSelection]:
+# Read the active SDN profile once. Keeping the match count distinct from its
+# selections lets an explicit request distinguish an empty profile from a typo.
+struct VarConfigProfileV1:
+    matches: i64
+    closed: bool
+    selections: [VarSelection]
+
+fn var_config_profile_v1(source: text, profile_override: text) -> VarConfigProfileV1:
     var active = profile_override
     if active.len() == 0:
         for raw in source.split("\n"):
@@ -204,13 +212,31 @@ pub fn var_config_selections(source: text, profile_override: text) -> [VarSelect
             if line.starts_with("profile:"):
                 active = var_line_scalar(line)
     var out: [VarSelection] = []
-    if active.len() == 0:
-        return out
-    for raw in source.split("\n"):
-        val line = raw.trim()
-        if line.starts_with("{active}:") and line.contains("{"):
-            out = var_parse_inline_pairs(line)
-    out
+    var matches = 0
+    var closed = false
+    if active.len() > 0:
+        for raw in source.split("\n"):
+            val line = raw.trim()
+            if line.starts_with("{active}:") and line.contains("{"):
+                matches = matches + 1
+                closed = line.contains("}")
+                out = var_parse_inline_pairs(line)
+    VarConfigProfileV1(matches: matches, closed: closed, selections: out)
+
+pub fn var_config_selections(source: text, profile_override: text) -> [VarSelection]:
+    var_config_profile_v1(source, profile_override).selections
+
+pub fn var_config_named_profile_v1(source: text, profile: text) -> Result<[VarSelection], text>:
+    if profile == "":
+        return Err("missing variant profile")
+    val selected = var_config_profile_v1(source, profile)
+    if selected.matches == 0:
+        return Err("unknown variant profile '{profile}'")
+    if selected.matches != 1:
+        return Err("ambiguous variant profile '{profile}'")
+    if not selected.closed:
+        return Err("malformed variant profile '{profile}'")
+    Ok(selected.selections)
 
 # ----------------------------------------------------------------------------
 # Active-selection precedence (spec §4)
@@ -252,7 +278,10 @@ fn var_detect_auto(group: text, sources: VarSources) -> text:
     ""
 
 # Resolve every group to a concrete value, applying full precedence.
-fn var_resolve_selections(manifest: VarManifest, sources: VarSources) -> [VarSelection]:
+# Public contract shared by the module resolver and native CLI profile planner.
+# Callers validate the manifest and explicit selections first; lookup and host
+# detection remain private implementation details of this pure resolver.
+pub fn var_resolve_selections(manifest: VarManifest, sources: VarSources) -> [VarSelection]:
     var out: [VarSelection] = []
     for g in manifest.groups:
         var value = match var_lookup_override(sources, g.name):

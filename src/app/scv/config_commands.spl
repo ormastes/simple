@@ -3,7 +3,20 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
 use std.scv.scv_config_v1.{scv_config_load_v1}
-use std.scv.scv_config_routes_v1.{scv_config_route_v1}
+use std.scv.scv_config_types_v1.{ScvAuthorityConstraintsV1, ScvConfigV1}
+use std.scv.scv_config_effective_v1.{scv_config_effective_v1}
+use std.scv.scv_config_routes_v1.{scv_config_route_v1, scv_config_route_transition_v1}
+use std.scv.scv_config_fields_v1.{scv_config_bool_v1, scv_config_int_v1, scv_config_texts_v1}
+use std.scv.solver_contract_v1.{
+    SolveBindingV1, SolverHostPolicyV1,
+    ParserProvider, DomainModelProvider, SolverProvider, Publisher
+}
+use std.scv.solver_provider_registry_v1.{
+    SolverProviderArtifactV1,
+    solver_provider_registry_load_budgeted_v1,
+    solver_provider_registry_resolve_v1,
+    solver_builtin_provider_ids_v1
+}
 
 struct ScvConfigCommandResultV1:
     exit_code: i64
@@ -23,9 +36,224 @@ fn scv_config_command_result_v1(code: i64, status: text, detail: text,
     ScvConfigCommandResultV1(exit_code: code,
         output: sdn_encode_canonical(SdnValue.Dict(fields)))
 
+fn _config_base_constraints_v1(config: ScvConfigV1, generation: text) -> Result<ScvAuthorityConstraintsV1, text>:
+    var secure_algs: [text] = ["sha256"]
+    var memory_limit: i64 = 67108864
+    var llm_allowed = false
+    if config.settings.contains_key("hashes"):
+        match config.settings["hashes"]:
+            case Dict(hashes):
+                if hashes.contains_key("secure_allowed"):
+                    secure_algs = scv_config_texts_v1(hashes["secure_allowed"], "secure_allowed", ["sha256", "blake3_256"])?
+            case _: ()
+    if config.settings.contains_key("solvers"):
+        match config.settings["solvers"]:
+            case Dict(solvers):
+                if solvers.contains_key("isolated_worker_memory_bytes"):
+                    memory_limit = scv_config_int_v1(solvers["isolated_worker_memory_bytes"], "isolated_worker_memory_bytes", 1, 1073741824)?
+                if solvers.contains_key("llm_proposals"):
+                    llm_allowed = scv_config_bool_v1(solvers["llm_proposals"], "llm_proposals")?
+            case _: ()
+    Ok(ScvAuthorityConstraintsV1(
+        network: false,
+        executable_providers: false,
+        llm_proposals: llm_allowed,
+        secure_algorithms: secure_algs,
+        provider_ids: [],
+        max_worker_memory_bytes: memory_limit,
+        generation: generation
+    ))
+
+fn _config_effective_command_v1(root: text, args: [text]) -> ScvConfigCommandResultV1:
+    var generation = "local-inspection-v1"
+    var cli_network = false
+    var cli_executable = false
+    var cli_llm = false
+    var has_cli_llm = false
+    var has_cli_mem = false
+    var cli_mem: i64 = 0
+    var cli_algs: [text] = []
+    var cli_providers: [text] = []
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--generation" and i + 1 < args.len():
+            generation = args[i + 1]
+            i = i + 2
+        elif arg == "--network":
+            cli_network = true
+            i = i + 1
+        elif arg == "--executable-providers":
+            cli_executable = true
+            i = i + 1
+        elif arg == "--llm-proposals":
+            cli_llm = true
+            has_cli_llm = true
+            i = i + 1
+        elif arg == "--max-memory" and i + 1 < args.len():
+            val parsed = args[i + 1].to_i64() ?? -1
+            if parsed < 1:
+                return scv_config_command_result_v1(1, "invalid_request", "Invalid --max-memory value")
+            cli_mem = parsed
+            has_cli_mem = true
+            i = i + 2
+        elif arg == "--alg" and i + 1 < args.len():
+            cli_algs.push(args[i + 1])
+            i = i + 2
+        elif arg == "--provider" and i + 1 < args.len():
+            cli_providers.push(args[i + 1])
+            i = i + 2
+        else:
+            return scv_config_command_result_v1(1, "invalid_request", "Unknown or incomplete config effective argument: {arg}")
+    val loaded = scv_config_load_v1(root, sdn_strict_limits_v1())
+    match loaded:
+        case Err(reason):
+            scv_config_command_result_v1(1, "configuration_unavailable", reason)
+        case Ok(config):
+            if not config.validated:
+                return scv_config_command_result_v1(1, "configuration_unavailable", "A legacy profile is not a schema-validated configuration")
+            val host = match _config_base_constraints_v1(config, generation):
+                case Ok(c): c
+                case Err(reason): return scv_config_command_result_v1(1, "configuration_unavailable", reason, config.source_sha256, config.routes_sha256)
+            var cli = host
+            cli.network = cli_network
+            cli.executable_providers = cli_executable
+            if has_cli_llm:
+                cli.llm_proposals = cli_llm
+            if has_cli_mem:
+                cli.max_worker_memory_bytes = cli_mem
+            if cli_algs.len() > 0:
+                cli.secure_algorithms = cli_algs
+            if cli_providers.len() > 0:
+                cli.provider_ids = cli_providers
+            match scv_config_effective_v1(config, host, host, host, cli):
+                case Err(reason):
+                    scv_config_command_result_v1(1, "effective_unavailable", reason, config.source_sha256, config.routes_sha256)
+                case Ok(eff):
+                    val detail = "canonical_sha256={eff.canonical_sha256} policy_generation={eff.policy_generation} secure_algorithms={eff.secure_algorithms.join(",")} max_worker_memory_bytes={eff.max_worker_memory_bytes} network={eff.network} executable_providers={eff.executable_providers} llm_proposals={eff.llm_proposals} provider_ids={eff.provider_ids.join(",")}"
+                    scv_config_command_result_v1(0, "effective_computed", detail, eff.source_sha256, eff.routes_sha256)
+
+fn _config_transition_command_v1(root: text, args: [text]) -> ScvConfigCommandResultV1:
+    var positional: [text] = []
+    var old_domain = ""
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--old-domain" and old_domain == "" and i + 1 < args.len():
+            old_domain = args[i + 1]
+            i = i + 2
+        elif not arg.starts_with("--"):
+            positional.push(arg)
+            i = i + 1
+        else:
+            return scv_config_command_result_v1(1, "invalid_request", "Unknown or duplicate config transition argument: {arg}")
+    if positional.len() != 2:
+        return scv_config_command_result_v1(1, "invalid_request", "Use scv config transition <old-path> <new-path> [--old-domain <domain>]")
+    val old_path = positional[0]
+    val new_path = positional[1]
+    val loaded = scv_config_load_v1(root, sdn_strict_limits_v1())
+    match loaded:
+        case Err(reason):
+            scv_config_command_result_v1(1, "configuration_unavailable", reason)
+        case Ok(config):
+            if not config.validated:
+                return scv_config_command_result_v1(1, "configuration_unavailable", "A legacy profile is not a schema-validated configuration")
+            var bound_domain = old_domain
+            if bound_domain == "":
+                match scv_config_route_v1(config, old_path):
+                    case Err(reason):
+                        return scv_config_command_result_v1(1, "route_transition_refused", reason, config.source_sha256, config.routes_sha256)
+                    case Ok(old_route):
+                        bound_domain = old_route.domain
+            match scv_config_route_transition_v1(config, old_path, new_path, bound_domain):
+                case Err(reason):
+                    scv_config_command_result_v1(1, "route_transition_refused", reason, config.source_sha256, config.routes_sha256)
+                case Ok(route):
+                    scv_config_command_result_v1(0, "route_transition_allowed", route.id + ":" + route.domain + ":" + route.profile, config.source_sha256, config.routes_sha256)
+
+fn _config_find_provider_digest_v1(providers: [SolverProviderArtifactV1], provider_id: text) -> text:
+    for p in providers:
+        if p.provider_id == provider_id:
+            return p.lock_digest
+    ""
+
+fn _config_providers_command_v1(root: text, args: [text]) -> ScvConfigCommandResultV1:
+    var lock_sha256 = ""
+    var domain = ""
+    var policy_rev = "policy-v1"
+    var mem_budget: i64 = 16777216
+    var work_budget: i64 = 67108864
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--lock-sha256" and i + 1 < args.len():
+            lock_sha256 = args[i + 1]
+            i = i + 2
+        elif arg == "--domain" and i + 1 < args.len():
+            domain = args[i + 1]
+            i = i + 2
+        elif arg == "--policy-revision" and i + 1 < args.len():
+            policy_rev = args[i + 1]
+            i = i + 2
+        elif arg == "--memory-budget" and i + 1 < args.len():
+            mem_budget = args[i + 1].to_i64() ?? -1
+            i = i + 2
+        elif arg == "--work-budget" and i + 1 < args.len():
+            work_budget = args[i + 1].to_i64() ?? -1
+            i = i + 2
+        else:
+            return scv_config_command_result_v1(1, "invalid_request", "Unknown or incomplete config providers argument: {arg}")
+    val loaded = solver_provider_registry_load_budgeted_v1(root, lock_sha256, sdn_strict_limits_v1(), mem_budget, work_budget)
+    match loaded:
+        case Err(reason):
+            val status = if reason.starts_with("resource_limited:"): "resource_limited" else: "providers_unavailable"
+            scv_config_command_result_v1(1, status, reason)
+        case Ok(registry):
+            var all_ids: [text] = []
+            for p in registry.providers:
+                all_ids.push(p.provider_id)
+            if domain == "":
+                val detail = "count={registry.providers.len()} read_bytes={registry.read_bytes} execution_status=unqualified-builtin-execution execution_attested=false providers={all_ids.join(",")}"
+                return scv_config_command_result_v1(0, "providers_loaded_unqualified", detail, registry.lock_sha256, "")
+            val builtin_ids = solver_builtin_provider_ids_v1(domain)
+            if builtin_ids.len() != 3:
+                return scv_config_command_result_v1(1, "unsupported_provider_domain", "Unsupported domain for provider resolution: {domain}", registry.lock_sha256, "")
+            val parser_digest = _config_find_provider_digest_v1(registry.providers, builtin_ids[0])
+            val model_digest = _config_find_provider_digest_v1(registry.providers, builtin_ids[1])
+            val solver_digest = _config_find_provider_digest_v1(registry.providers, builtin_ids[2])
+            val binding = SolveBindingV1(
+                repository: "local", namespace: "default", domain: domain,
+                base_revision: "base", left_revision: "left", right_revision: "right",
+                base_model_id: "bm", left_model_id: "lm", right_model_id: "rm",
+                expected_root: "bm", schema_revision: "scv-config-v1",
+                policy_revision: policy_rev, routing_revision: "route-v1",
+                identity_map_revision: "id-v1", parser_lock_digest: parser_digest,
+                solver_lock_digest: solver_digest, profile_digest: "profile-v1",
+                configuration_digest: registry.lock_sha256, operation_bundle_digest: "ops-v1",
+                authorization_scope: "providers-inspect"
+            )
+            val policy = SolverHostPolicyV1(
+                expected: binding,
+                parser: ParserProvider(provider_id: builtin_ids[0], lock_digest: parser_digest),
+                model: DomainModelProvider(provider_id: builtin_ids[1], lock_digest: model_digest),
+                solver: SolverProvider(provider_id: builtin_ids[2], lock_digest: solver_digest),
+                validators: [],
+                publisher: Publisher(provider_id: "unavailable", lock_digest: "")
+            )
+            val resolved = solver_provider_registry_resolve_v1(registry, lock_sha256, policy, domain)
+            val code = if resolved.status == "resolved-unqualified": 0 else: 1
+            val detail = "domain={domain} execution_status={resolved.execution_status} execution_attested={resolved.execution_attested} providers={resolved.provider_ids.join(",")} charged_work={resolved.charged_work} diagnostic={resolved.diagnostic}"
+            scv_config_command_result_v1(code, resolved.status, detail, resolved.lock_sha256, "")
+
 fn scv_config_command_v1(root: text, args: [text]) -> ScvConfigCommandResultV1:
     if args.len() == 0:
-        return scv_config_command_result_v1(1, "invalid_request", "Use scv config check or scv config route <repository-relative-path>")
+        return scv_config_command_result_v1(1, "invalid_request", "Use scv config <check|route|effective|transition|providers>")
+    if args[0] == "effective":
+        return _config_effective_command_v1(root, args)
+    if args[0] == "transition":
+        return _config_transition_command_v1(root, args)
+    if args[0] == "providers":
+        return _config_providers_command_v1(root, args)
     val is_check = args[0] == "check" and args.len() == 1
     val is_route = args[0] == "route" and args.len() == 2
     if not is_check and not is_route:

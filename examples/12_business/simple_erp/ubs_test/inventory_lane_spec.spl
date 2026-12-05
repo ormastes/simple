@@ -1,0 +1,106 @@
+# @cover src/lanes/inventory.spl 80%
+"""
+# Inventory Lane
+
+Multi-warehouse stock items, moving-average valuation, reservation holds,
+negative-stock guards, reorder alerts, and guarded stock moves.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.inventory.{
+    StockItem, StockMove, validate_stock_item, validate_stock_move,
+    available_qty, needs_reorder, receive_stock, reserve_stock,
+    release_reservation, issue_stock, stock_valuation, reorder_alert_count,
+    submit_stock_move_write
+}
+
+describe "Inventory lane — guarded writes":
+    it "accepts a valid stock move through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val mv = StockMove { id: 1, sku: "SKU-1", from_warehouse: "MAIN", to_warehouse: "RETAIL", qty: 5, unit_cost_minor: 1200, kind: "transfer" }
+        var used: [text] = []
+        val res = submit_stock_move_write(lanes, session, tenant, user, mv, "inv-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val mv = StockMove { id: 1, sku: "SKU-1", from_warehouse: "MAIN", to_warehouse: "RETAIL", qty: 5, unit_cost_minor: 1200, kind: "transfer" }
+        var used: [text] = []
+        val res = submit_stock_move_write(lanes, session, tenant, user, mv, "inv-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val mv = StockMove { id: 1, sku: "SKU-1", from_warehouse: "MAIN", to_warehouse: "RETAIL", qty: 5, unit_cost_minor: 1200, kind: "transfer" }
+        var used: [text] = []
+        val res = submit_stock_move_write(lanes, session, tenant, user, mv, "inv-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid stock move":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = StockMove { id: 0, sku: "", from_warehouse: "MAIN", to_warehouse: "RETAIL", qty: 0, unit_cost_minor: -1, kind: "transfer" }
+        var used: [text] = []
+        val res = submit_stock_move_write(lanes, session, tenant, user, bad, "inv-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val mv = StockMove { id: 1, sku: "SKU-1", from_warehouse: "MAIN", to_warehouse: "RETAIL", qty: 5, unit_cost_minor: 1200, kind: "transfer" }
+        var used: [text] = []
+        used.push("inv-1")
+        val res = submit_stock_move_write(lanes, session, tenant, user, mv, "inv-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Inventory lane — domain operations":
+    it "computes moving-average cost on receipt":
+        val item0 = StockItem { id: 1, sku: "BEANS-1", name: "Coffee Beans", warehouse: "MAIN", on_hand: 10, reserved: 0, reorder_point: 5, unit_cost_minor: 1000 }
+        assert_true(validate_stock_item(item0))
+        val item1 = receive_stock(item0, 10, 2000)
+        expect(item1.on_hand).to_equal(20)
+        expect(item1.unit_cost_minor).to_equal(1500)
+
+    it "guards reservations and prevents negative inventory on issue":
+        val item0 = StockItem { id: 2, sku: "CUP-1", name: "Paper Cup", warehouse: "MAIN", on_hand: 10, reserved: 2, reorder_point: 5, unit_cost_minor: 100 }
+        expect(available_qty(item0)).to_equal(8)
+        # Cannot reserve more than available
+        expect(reserve_stock(item0, 9).reserved).to_equal(2)
+        val item1 = reserve_stock(item0, 4)
+        expect(item1.reserved).to_equal(6)
+        expect(available_qty(item1)).to_equal(4)
+        assert_true(needs_reorder(item1))
+        # Cannot issue more than available
+        expect(issue_stock(item1, 5).on_hand).to_equal(10)
+        val item2 = issue_stock(item1, 4)
+        expect(item2.on_hand).to_equal(6)
+        expect(available_qty(item2)).to_equal(0)
+        val item3 = release_reservation(item2, 3)
+        expect(item3.reserved).to_equal(3)
+
+    it "computes total valuation and reorder alerts":
+        var items: [StockItem] = []
+        items.push(StockItem { id: 1, sku: "A", name: "A", warehouse: "MAIN", on_hand: 10, reserved: 0, reorder_point: 5, unit_cost_minor: 500 })
+        items.push(StockItem { id: 2, sku: "B", name: "B", warehouse: "MAIN", on_hand: 3, reserved: 1, reorder_point: 4, unit_cost_minor: 1000 })
+        expect(stock_valuation(items)).to_equal(8000)
+        expect(reorder_alert_count(items)).to_equal(1)

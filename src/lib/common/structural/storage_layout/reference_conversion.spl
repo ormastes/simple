@@ -5,11 +5,12 @@
 
 use std.common.structural.storage_layout.storage_layout_contracts.{
     StorageLayoutPlanV1,
+    storage_layout_kind_to_u8,
     storage_layout_plan_v1_well_formed
 }
 use std.common.structural.storage_layout.mapping.{
-    storage_layout_project,
-    storage_projection_request_v1
+    storage_checked_mul,
+    storage_checked_add
 }
 
 val STORAGE_REFERENCE_MAX_BYTES: i64 = 67108864
@@ -102,34 +103,83 @@ fn storage_reference_shape_well_formed(
         i = i + 1
     if shape.element_count == 0:
         return shape.physical_bytes == 0
-    var occupied: [bool] = []
-    var physical_index = 0
-    while physical_index < shape.physical_bytes:
-        occupied.push(false)
-        physical_index = physical_index + 1
-    i = 0
-    while i < shape.fields.len():
-        var element = 0
-        while element < shape.element_count:
-            val projected = storage_layout_project(plan,
-                storage_projection_request_v1(
-                    element, shape.element_count,
-                    shape.fields[i].logical_offset, shape.fields[i].field_size,
-                    shape.logical_stride, shape.fields[i].column_offset,
-                    shape.block_stride, shape.fields[i].field_block_offset))
-            if not projected.ok or projected.byte_offset < 0
-                or projected.byte_offset > shape.physical_bytes - shape.fields[i].field_size:
+    val layout = storage_layout_kind_to_u8(plan.layout)
+    if layout == 0 or layout == 7:
+        val total = storage_checked_mul(shape.element_count, shape.logical_stride)
+        if total < 0 or total > shape.physical_bytes:
+            return false
+        return true
+    if layout == 1:
+        var ends: [i64] = []
+        i = 0
+        while i < shape.fields.len():
+            val field = shape.fields[i]
+            if field.column_offset < 0:
                 return false
-            var byte_index = 0
-            while byte_index < shape.fields[i].field_size:
-                val address = projected.byte_offset + byte_index
-                if occupied[address]:
+            val col_span = storage_checked_mul(shape.element_count, field.field_size)
+            val col_end = storage_checked_add(field.column_offset, col_span)
+            if col_span < 0 or col_end < 0 or col_end > shape.physical_bytes:
+                return false
+            var j = 0
+            while j < i:
+                val other_start = shape.fields[j].column_offset
+                val other_end = ends[j]
+                if field.column_offset < other_end and other_start < col_end:
                     return false
-                occupied[address] = true
-                byte_index = byte_index + 1
-            element = element + 1
-        i = i + 1
-    true
+                j = j + 1
+            ends.push(col_end)
+            i = i + 1
+        return true
+    if layout == 2:
+        if shape.block_stride <= 0 or plan.block_width <= 0:
+            return false
+        val last_block = (shape.element_count - 1) / plan.block_width
+        val last_lane = (shape.element_count - 1) % plan.block_width
+        val last_block_base = storage_checked_mul(last_block, shape.block_stride)
+        if last_block_base < 0:
+            return false
+        var lane_ends: [i64] = []
+        i = 0
+        while i < shape.fields.len():
+            val field = shape.fields[i]
+            if field.field_block_offset < 0:
+                return false
+            val lane_span = storage_checked_mul(plan.block_width, field.field_size)
+            val lane_end = storage_checked_add(field.field_block_offset, lane_span)
+            if lane_span < 0 or lane_end < 0 or lane_end > shape.block_stride:
+                return false
+            val last_span = storage_checked_mul(last_lane + 1, field.field_size)
+            val last_end = storage_checked_add(last_block_base,
+                storage_checked_add(field.field_block_offset, last_span))
+            if last_span < 0 or last_end < 0 or last_end > shape.physical_bytes:
+                return false
+            var j = 0
+            while j < i:
+                val other_start = shape.fields[j].field_block_offset
+                val other_end = lane_ends[j]
+                if field.field_block_offset < other_end and other_start < lane_end:
+                    return false
+                j = j + 1
+            lane_ends.push(lane_end)
+            i = i + 1
+        return true
+    false
+
+fn storage_reference_field_offset_fast(
+    layout: i64,
+    block_width: i64,
+    element_index: i64,
+    element_stride: i64,
+    block_stride: i64,
+    field: StorageReferenceFieldV1
+) -> i64:
+    if layout == 0 or layout == 7:
+        return element_index * element_stride + field.logical_offset
+    if layout == 1:
+        return field.column_offset + element_index * field.field_size
+    val block = element_index / block_width
+    val lane = element_index % block_width
+    block * block_stride + field.field_block_offset + lane * field.field_size
 
 fn storage_reference_convert(
     source_plan: StorageLayoutPlanV1,
@@ -155,30 +205,24 @@ fn storage_reference_convert(
         destination.push(0u8)
         fill = fill + 1
 
+    val src_layout = storage_layout_kind_to_u8(source_plan.layout)
+    val dst_layout = storage_layout_kind_to_u8(destination_plan.layout)
+    val field_count = source_shape.fields.len()
     var element = 0
     while element < source_shape.element_count:
         var field_index = 0
-        while field_index < source_shape.fields.len():
+        while field_index < field_count:
             val source_field = source_shape.fields[field_index]
             val destination_field = destination_shape.fields[field_index]
-            val source_projection = storage_layout_project(source_plan,
-                storage_projection_request_v1(
-                    element, source_shape.element_count,
-                    source_field.logical_offset, source_field.field_size,
-                    source_shape.logical_stride, source_field.column_offset,
-                    source_shape.block_stride, source_field.field_block_offset))
-            val destination_projection = storage_layout_project(destination_plan,
-                storage_projection_request_v1(
-                    element, destination_shape.element_count,
-                    destination_field.logical_offset, destination_field.field_size,
-                    destination_shape.logical_stride, destination_field.column_offset,
-                    destination_shape.block_stride, destination_field.field_block_offset))
-            if not source_projection.ok or not destination_projection.ok:
-                return storage_reference_failure("projection-failed")
+            val src_off = storage_reference_field_offset_fast(
+                src_layout, source_plan.block_width, element,
+                source_shape.logical_stride, source_shape.block_stride, source_field)
+            val dst_off = storage_reference_field_offset_fast(
+                dst_layout, destination_plan.block_width, element,
+                destination_shape.logical_stride, destination_shape.block_stride, destination_field)
             var byte_index = 0
             while byte_index < source_field.field_size:
-                destination[destination_projection.byte_offset + byte_index] =
-                    source_bytes[source_projection.byte_offset + byte_index]
+                destination[dst_off + byte_index] = source_bytes[src_off + byte_index]
                 byte_index = byte_index + 1
             field_index = field_index + 1
         element = element + 1

@@ -564,28 +564,45 @@ bool rt_cocoa_layer_present(int64_t win, int64_t layer_id) {
                      samplesPerPixel:4
                             hasAlpha:YES
                             isPlanar:NO
-                      colorSpaceName:NSDeviceRGBColorSpace
+                      colorSpaceName:NSCalibratedRGBColorSpace
                         bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
                          bytesPerRow:(NSInteger)(pw * 4)
                         bitsPerPixel:32];
 
         if (!bmp || ![bmp bitmapData]) {
+#if !__has_feature(objc_arc)
+            [bmp release];
+#endif
             free(rgba);
             CFRelease((__bridge CFTypeRef)view);
             return false;
         }
         memcpy([bmp bitmapData], rgba, nbytes);
+        NSBitmapImageRep *present_rep = bmp;
+        if ([NSColorSpace respondsToSelector:@selector(sRGBColorSpace)]) {
+            NSBitmapImageRep *srgb_bmp = [bmp bitmapImageRepByRetaggingWithColorSpace:[NSColorSpace sRGBColorSpace]];
+            if (srgb_bmp) {
+                present_rep = srgb_bmp;
+            }
+        }
         CGFloat disp_w = logical_w > 0 ? (CGFloat)logical_w : (CGFloat)pw;
         CGFloat disp_h = logical_h > 0 ? (CGFloat)logical_h : (CGFloat)ph;
         NSImage *image = [[NSImage alloc]
             initWithSize:NSMakeSize(disp_w, disp_h)];
         if (!image) {
+#if !__has_feature(objc_arc)
+            [bmp release];
+#endif
             free(rgba);
             CFRelease((__bridge CFTypeRef)view);
             return false;
         }
-        [image addRepresentation:bmp];
+        [image addRepresentation:present_rep];
         [view setImage:image];
+#if !__has_feature(objc_arc)
+        [image release];
+        [bmp release];
+#endif
 
         free(rgba);
         CFRelease((__bridge CFTypeRef)view);

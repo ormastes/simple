@@ -1,15 +1,13 @@
 # Vulkan font-atlas composite companion. Pipeline ownership stays in
 # VulkanSession; this module owns only atlas upload, dispatch, and evidence.
 
-use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_atlas_subrect_pixels_preblended, font_destination_origin}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend, VulkanErrorKind, vulkan_classify_error,
     vulkan_counted_submit_and_wait_fence,
-    VulkanFontAtlasMirror, VULKAN_FONT_ATLAS_MIRROR_MAX,
+    VulkanFontAtlasMirror, VulkanFontAtlasUploadPixels,
     vulkan_timing_enabled, vulkan_timing_now_us, vulkan_timing_add,
-    vulkan_timing_note, VK_T_FONT_COMPOSITE, VK_T_FONT_ATLAS_BUILD,
-    VK_T_FONT_ATLAS_PACK, VK_T_FONT_ATLAS_UPLOAD, VK_T_FONT_ATLAS_DIGEST,
-    VK_T_FONT_PACKED_PARAMS, VK_T_FONT_QUAD_VALIDATE, VK_T_FONT_OWNER_IDENTITY,
+    vulkan_timing_note, vulkan_stat_note_host_mirror_refresh,
     vulkan_font_dirty_note, vulkan_font_pack_note,
     vulkan_font_selfcheck_enabled, vulkan_font_payload_digest_full,
     vulkan_font_overlap_enabled, vulkan_font_overlap_note,
@@ -22,9 +20,18 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_order_trace, vu
     VK_FONT_SLOT_WRITE_IN_PLACE, VK_FONT_SLOT_WRITE_FRESH,
     VK_FONT_SLOT_FLUSH_THEN_WRITE, vulkan_font_atlas_slot_sabotage,
     vulkan_font_upload_u32_requested, vulkan_font_upload_note}
-use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineEvidence, VulkanFontCompositeEvidence}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineEvidence, VulkanFontCompositeEvidence,
+    VULKAN_FONT_ATLAS_MIRROR_MAX,
+    VK_T_FONT_COMPOSITE, VK_T_FONT_ATLAS_BUILD, VK_T_FONT_ATLAS_PACK,
+    VK_T_FONT_ATLAS_UPLOAD, VK_T_FONT_ATLAS_DIGEST, VK_T_FONT_PACKED_PARAMS,
+    VK_T_FONT_QUAD_VALIDATE, VK_T_FONT_OWNER_IDENTITY,
+    VK_DISPATCH_COMPLETED_INELIGIBLE}
+# The two text-path provenance strings moved to backend_vulkan_font_types.spl
+# (this module and backend_vulkan.spl import each other; val imports cannot
+# cross that edge). Re-exported here because specs import them from this module.
+export use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VULKAN_TEXT_PATH_CPU_RASTER, VULKAN_TEXT_PATH_NOT_DRAWN}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_spirv.{FONT_ATLAS_COMPOSITE_VULKAN_SPIRV_SHA256}
-use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend, engine2d_gray_preblend_bucket_tables}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad, FontExecutionPolicy, font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity}
 use std.gpu.engine2d.helpers_text.{text_metrics}
@@ -39,7 +46,8 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_create_descriptor_set, vulkan_sffi_bind_buffer,
     vulkan_sffi_destroy_descriptor_set, vulkan_sffi_begin_compute,
     vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
-    vulkan_sffi_dispatch, vulkan_sffi_end_compute,
+    vulkan_sffi_dispatch, vulkan_sffi_dispatch_nobarrier,
+    vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
     vulkan_sffi_fence_submission_supported,
     vulkan_sffi_wait_fence, vulkan_sffi_destroy_fence,
     vulkan_sffi_last_error,
@@ -61,7 +69,11 @@ val VULKAN_FONT_PACKED_MAX_BYTES: i64 = (VULKAN_FONT_PACKED_HEADER_WORDS + VULKA
 val VULKAN_FONT_LCD_TABLE_WORDS: i64 = 768
 val VULKAN_FONT_LCD_MAX_COLORS: i64 = 32
 val VULKAN_FONT_LCD_NO_TABLE: i64 = 65535
-val VULKAN_FONT_PACKED_POOL_BYTES: i64 = VULKAN_FONT_PACKED_MAX_BYTES + (VULKAN_FONT_FRAME_GLYPH_CAP + VULKAN_FONT_LCD_MAX_COLORS * VULKAN_FONT_LCD_TABLE_WORDS) * 4
+# Gray preblend tables (opt-in, header word 7 bit 30): the 8 luminance-bucket
+# coverage tables of `engine2d_gray_preblend_bucket_tables`, after the glyph
+# records and the LCD per-glyph words, before the LCD colour tables.
+val VULKAN_FONT_GRAY_PREBLEND_WORDS: i64 = 2048
+val VULKAN_FONT_PACKED_POOL_BYTES: i64 = VULKAN_FONT_PACKED_MAX_BYTES + (VULKAN_FONT_FRAME_GLYPH_CAP + VULKAN_FONT_GRAY_PREBLEND_WORDS + VULKAN_FONT_LCD_MAX_COLORS * VULKAN_FONT_LCD_TABLE_WORDS) * 4
 val _VULKAN_STORAGE_BUFFER: i64 = 0x80
 
 fn vulkan_font_elapsed_ns(started_ns: i64, finished_ns: i64) -> i64:
@@ -129,11 +141,58 @@ fn vulkan_font_dispatch_groups(pixel_count: i64) -> i64:
     else:
         (pixel_count + 63) / 64
 
+# LCD s32 tables serialised to trailer bytes so far in this process; the
+# packed-params specs read it to prove an unchanged colour is not re-packed.
+var _vulkan_font_lcd_table_serializations: i64 = 0
+
+fn vulkan_font_lcd_table_serialization_count() -> i64:
+    _vulkan_font_lcd_table_serializations
+
+# Trailer bytes of one colour's s32 table, kept across batches and frames.
+# The table is a pure function of the colour (`engine2d_lcd_s32_tables` keys
+# its own cache on the colour alone, with fixed gamma and contrast), so an entry
+# never goes stale. Serialising it was 768 interpreted word packs per colour per
+# batch: 589 of 805 ms of `font_packed_params` over 4 frames of html.html at
+# 900x760. Appending the cached bytes is one native array extend. Bounded: past
+# VULKAN_FONT_LCD_TABLE_CACHE_COLORS distinct colours (3 KB each) it restarts.
+val VULKAN_FONT_LCD_TABLE_CACHE_COLORS: i64 = 256
+var _vulkan_font_lcd_table_bytes_cache: Dict<i64, [u8]> = {}
+
+fn _vulkan_font_lcd_table_bytes(key: i64) -> [u8]:
+    if val Some(hit) = _vulkan_font_lcd_table_bytes_cache.get(key):
+        return hit
+    val table = engine2d_lcd_s32_tables(key as u32)
+    if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
+    _vulkan_font_lcd_table_serializations = _vulkan_font_lcd_table_serializations + 1
+    var bytes: [u8] = [0u8; VULKAN_FONT_LCD_TABLE_WORDS * 4]
+    var off = 0
+    for entry in table:
+        off = _vulkan_font_pack_i32_le(bytes, off, entry as i32)
+    if _vulkan_font_lcd_table_bytes_cache.len() >= VULKAN_FONT_LCD_TABLE_CACHE_COLORS:
+        _vulkan_font_lcd_table_bytes_cache = {}
+    _vulkan_font_lcd_table_bytes_cache[key] = bytes
+    bytes
+
+# The 8 gray preblend tables, serialised once per process (they depend on no
+# colour or batch): every gray-preblended batch appends these same 8 KB.
+var _vulkan_font_gray_preblend_bytes_cache: [u8] = []
+
+fn _vulkan_font_gray_preblend_bytes() -> [u8]:
+    if _vulkan_font_gray_preblend_bytes_cache.len() == VULKAN_FONT_GRAY_PREBLEND_WORDS * 4:
+        return _vulkan_font_gray_preblend_bytes_cache
+    val tables = engine2d_gray_preblend_bucket_tables()
+    if tables.len() != VULKAN_FONT_GRAY_PREBLEND_WORDS: return []
+    var bytes: [u8] = [0u8; VULKAN_FONT_GRAY_PREBLEND_WORDS * 4]
+    var off = 0
+    for entry in tables:
+        off = _vulkan_font_pack_i32_le(bytes, off, entry as i32)
+    _vulkan_font_gray_preblend_bytes_cache = bytes
+    bytes
+
 fn vulkan_font_packed_params(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                              dst_width: i32, dst_height: i32) -> [u8]:
-    val no_veto: [text] = []
     val no_chains: [i64] = []
-    vulkan_font_packed_params_lcd(batch, origin_x, origin_y, dst_width, dst_height, false, no_veto, no_chains)
+    vulkan_font_packed_params_lcd(batch, origin_x, origin_y, dst_width, dst_height, false, no_chains)
 
 fn _vulkan_font_quad_has_lcd_cell(batch: FontRenderBatch, q: FontRenderQuad) -> bool:
     """Does this quad's atlas rect hold a cell the CPU LCD composite treats as
@@ -161,50 +220,7 @@ fn _vulkan_font_quad_has_lcd_cell(batch: FontRenderBatch, q: FontRenderQuad) -> 
         row = row + 1
     false
 
-# reason: stable identity string of a trimmed quad's destination and atlas rect
-# @allow(primitive_api)
-fn vulkan_font_quad_key(q: FontRenderQuad) -> text:
-    "{q.dst_x},{q.dst_y},{q.width},{q.height},{q.atlas_x},{q.atlas_y}"
-
-# reason: pixel coordinates and clip/surface extents of a quad batch, same units as the sibling clip helpers
-# @allow(primitive_api)
-fn vulkan_font_lcd_veto_keys(quads: [FontRenderQuad], kept: [FontRenderQuad], origin_x: i32,
-                             origin_y: i32, clip_x: i32, clip_y: i32, clip_w: i32,
-                             clip_h: i32, surface_w: i32, surface_h: i32) -> [text]:
-    """Keys of the trimmed quads (`kept`, from `vulkan_bitmap_text_clip_quads`
-    over `quads` with the same clip) whose UNTRIMMED destination rect reaches
-    outside the surface.
-
-    The CPU LCD composite reads the whole untrimmed quad back; pixels off the
-    surface read as 0, which is not opaque, so it declines LCD for that quad and
-    paints it gray. Trimming bakes only the on-surface part into the quad, so
-    the kernel's opacity gate could not see that; this list carries the verdict.
-    Mirrors the drop rule of `vulkan_bitmap_text_clip_quads` to stay aligned."""
-    var keys: [text] = []
-    val cl = clip_x.to_i64()
-    val ct = clip_y.to_i64()
-    val cr = cl + clip_w.to_i64()
-    val cb = ct + clip_h.to_i64()
-    var ki: i64 = 0
-    for q in quads:
-        val dl = origin_x.to_i64() + q.dst_x.to_i64()
-        val dt = origin_y.to_i64() + q.dst_y.to_i64()
-        val dr = dl + q.width.to_i64()
-        val db = dt + q.height.to_i64()
-        val nl = if dl > cl: dl else: cl
-        val nt = if dt > ct: dt else: ct
-        val nr = if dr < cr: dr else: cr
-        val nb = if db < cb: db else: cb
-        if nr <= nl or nb <= nt:
-            continue
-        if ki >= kept.len().to_i64():
-            return keys
-        if dl < 0 or dt < 0 or dr > surface_w.to_i64() or db > surface_h.to_i64():
-            keys.push(vulkan_font_quad_key(kept[ki]))
-        ki = ki + 1
-    keys
-
-fn vulkan_font_lcd_color_count(batch: FontRenderBatch, veto_keys: [text]) -> i64:
+fn vulkan_font_lcd_color_count(batch: FontRenderBatch) -> i64:
     """Distinct text colours among the quads `vulkan_font_packed_params_lcd`
     would give an LCD table (same quad test, no cap). 0 = no LCD trailer."""
     var colors: [i64] = []
@@ -212,7 +228,6 @@ fn vulkan_font_lcd_color_count(batch: FontRenderBatch, veto_keys: [text]) -> i64
         return 0
     for q in batch.quads:
         if (_vulkan_font_quad_has_lcd_cell(batch, q) and
-            not veto_keys.contains(vulkan_font_quad_key(q)) and
             not colors.contains(q.color.to_i64())):
             colors.push(q.color.to_i64())
     colors.len().to_i64()
@@ -226,16 +241,17 @@ fn vulkan_font_packed_has_lcd_trailer(packed: [u8]) -> bool:
 # @allow(primitive_api)
 fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                                  dst_width: i32, dst_height: i32, lcd: bool,
-                                 veto_keys: [text], chain_lens: [i64]) -> [u8]:
-    """Packed params for the font batch kernel. With `lcd`, quads that hold an
+                                 chain_lens: [i64], gray_preblend: bool = false) -> [u8]:
+    """Packed params for the font batch kernel. With `gray_preblend`, header
+    word 7 bit 30 is set and the 8 gray preblend tables follow the glyph
+    records (and the LCD per-glyph words), so gray cells take Skia's A8
+    preblend as on the CPU; without it the layout is unchanged. With `lcd`, quads that hold an
     LCD cell get a table index into a trailer of per-colour s32 tables (same
     tables as the CPU composite); no LCD quad means the legacy layout byte for
     byte. More than VULKAN_FONT_LCD_MAX_COLORS distinct LCD colours in one
-    batch is refused (empty result), not silently drawn gray. A quad whose
-    `vulkan_font_quad_key` is in `veto_keys` is drawn gray (see
-    `vulkan_font_lcd_veto_keys`). `chain_lens` (from `vulkan_font_chain_lens`,
-    parallel to the quads) goes into the high half of each trailer word; empty
-    means every quad is a chain of one."""
+    batch is refused (empty result), not silently drawn gray. `chain_lens`
+    (from `vulkan_font_chain_lens`, parallel to the quads) goes into the high
+    half of each trailer word; empty means every quad is a chain of one."""
     val glyph_count = batch.quads.len()
     val glyph_words = VULKAN_FONT_PACKED_HEADER_WORDS + glyph_count * VULKAN_FONT_PACKED_GLYPH_WORDS
     if glyph_count <= 0 or glyph_count > VULKAN_FONT_FRAME_GLYPH_CAP or glyph_words > 2147483647 / 4:
@@ -252,7 +268,7 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
     if lcd and batch.render_config_identity != VULKAN_BITMAP_FONT_CONFIG_IDENTITY:
         for q in batch.quads:
             var table_index: i64 = -1
-            if _vulkan_font_quad_has_lcd_cell(batch, q) and not veto_keys.contains(vulkan_font_quad_key(q)):
+            if _vulkan_font_quad_has_lcd_cell(batch, q):
                 val key = q.color.to_i64()
                 var k: i64 = 0
                 while k < lcd_colors.len().to_i64():
@@ -266,28 +282,39 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
                     lcd_colors.push(key)
             glyph_table.push(table_index)
     val trailer = lcd_colors.len() > 0
-    val word_count = if trailer:
-        glyph_words + glyph_count + lcd_colors.len() * VULKAN_FONT_LCD_TABLE_WORDS
-    else:
-        glyph_words
+    # The colour tables are appended below from their cached bytes, so only the
+    # header, glyph records and per-glyph trailer words are written here.
+    val word_count = if trailer: glyph_words + glyph_count else: glyph_words
     var packed: [u8] = [0u8; word_count * 4]
     var off = 0
     var max_pixels: i64 = 0
-    val header: [i32] = [batch.atlas_width, batch.atlas_height, atlas_count as i32,
-        dst_width, dst_height, dst_count as i32, glyph_count as i32, 0]
-    for value in header:
-        off = _vulkan_font_pack_i32_le(packed, off, value)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_width)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_height)
+    off = _vulkan_font_pack_i32_le(packed, off, atlas_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_width)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_height)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, glyph_count as i32)
+    off = off + 4  # word 7 (max pixels, LCD flag) is written after the glyphs
     for q in batch.quads:
         val pixels = q.width.to_i64() * q.height.to_i64()
         if pixels > max_pixels: max_pixels = pixels
         val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
         val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
         if dst_x.is_none() or dst_y.is_none(): return []
-        val values: [i32] = [q.atlas_x, q.atlas_y, q.width, q.height,
-            dst_x.?, dst_y.?, q.color as i32]
-        for value in values:
-            off = _vulkan_font_pack_i32_le(packed, off, value)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_x)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_y)
+        off = _vulkan_font_pack_i32_le(packed, off, q.width)
+        off = _vulkan_font_pack_i32_le(packed, off, q.height)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_x.?)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_y.?)
+        off = _vulkan_font_pack_i32_le(packed, off, q.color as i32)
     _vulkan_font_pack_i32_le(packed, 28, max_pixels as i32)
+    # The bitmap atlas is binary coverage (0 / 255), which every table keeps.
+    val gray = gray_preblend and batch.render_config_identity != VULKAN_BITMAP_FONT_CONFIG_IDENTITY
+    if gray:
+        if max_pixels >= 1073741824: return []
+        packed[31] = (packed[31].to_i64() | 64) as u8
     if trailer:
         packed[31] = (packed[31].to_i64() | 128) as u8
         val chained = chain_lens.len() == glyph_count
@@ -297,12 +324,103 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
             val index = if t < 0: VULKAN_FONT_LCD_NO_TABLE else: t
             off = _vulkan_font_pack_i32_le(packed, off, (chain_len * 65536 + index) as i32)
             slot = slot + 1
+    if gray:
+        val gray_bytes = _vulkan_font_gray_preblend_bytes()
+        if gray_bytes.len() != VULKAN_FONT_GRAY_PREBLEND_WORDS * 4: return []
+        packed.extend(gray_bytes)
+    if trailer:
         for key in lcd_colors:
-            val table = engine2d_lcd_s32_tables(key as u32)
-            if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
-            for entry in table:
-                off = _vulkan_font_pack_i32_le(packed, off, entry as i32)
+            val table_bytes = _vulkan_font_lcd_table_bytes(key)
+            if table_bytes.len() != VULKAN_FONT_LCD_TABLE_WORDS * 4: return []
+            packed.extend(table_bytes)
     packed
+
+# The oracle's coverage table for one quad of a packed batch: the gray
+# preblend when the kernel was told to apply it (word 7 bit 30), else bare.
+fn _vulkan_font_oracle_coverage_table(packed: [u8], color: u32) -> [i64]:
+    if packed.len() >= 32 and (packed[31].to_i64() & 64) != 0:
+        return engine2d_gray_preblend(color)
+    []
+
+fn _vulkan_font_oracle_draw_quad(oracle: SoftwareBackend, batch: FontRenderBatch, q: FontRenderQuad,
+                                 dst_x: i32, dst_y: i32, width: i32, height: i32, coverage_table: [i64]):
+    val x0 = dst_x.to_i64()
+    val y0 = dst_y.to_i64()
+    val x1 = x0 + q.width.to_i64()
+    val y1 = y0 + q.height.to_i64()
+    val cx0 = if x0 < 0: 0 else: x0
+    val cy0 = if y0 < 0: 0 else: y0
+    val cx1 = if x1 > width.to_i64(): width.to_i64() else: x1
+    val cy1 = if y1 > height.to_i64(): height.to_i64() else: y1
+    if cx1 > cx0 and cy1 > cy0 and batch.atlas_width > 0 and batch.atlas_height > 0:
+        val cw = (cx1 - cx0) as i32
+        val ch = (cy1 - cy0) as i32
+        val ax = q.atlas_x + ((cx0 - x0) as i32)
+        val ay = q.atlas_y + ((cy0 - y0) as i32)
+        val atlas_w = batch.atlas_width.to_i64()
+        var has_lcd = false
+        if (ax >= 0 and ay >= 0 and ax.to_i64() + cw.to_i64() <= atlas_w and
+                (ay.to_i64() + ch.to_i64()) * atlas_w <= batch.atlas_pixels.len()):
+            var row = 0
+            while row < ch and not has_lcd:
+                val start = (ay + row).to_i64() * atlas_w + ax.to_i64()
+                var col = 0
+                while col < cw:
+                    if (((batch.atlas_pixels[start + col.to_i64()] as i64) + 1) & 0xFFFFFF) > 1:
+                        has_lcd = true
+                        break
+                    col = col + 1
+                row = row + 1
+        if has_lcd:
+            val s_rgb = engine2d_lcd_s32_tables(q.color)
+            val src_r = ((q.color >> 16) & 0xFFu32).to_i64()
+            val src_g = ((q.color >> 8) & 0xFFu32).to_i64()
+            val src_b = (q.color & 0xFFu32).to_i64()
+            val solid_ok = s_rgb[255] == 32 and s_rgb[511] == 32 and s_rgb[767] == 32
+            val solid = 0xFF000000u32 | (q.color & 0x00FFFFFFu32)
+            var out: [u32] = [0u32; cw.to_i64() * ch.to_i64()]
+            var all_opaque = true
+            var row = 0
+            while row < ch and all_opaque:
+                var col = 0
+                val out_row = row.to_i64() * cw.to_i64()
+                val dst_row = (cy0 + row.to_i64()) * width.to_i64() + cx0
+                val atlas_row = (ay + row).to_i64() * atlas_w + ax.to_i64()
+                while col < cw:
+                    val i = out_row + col.to_i64()
+                    val d = oracle.buf[dst_row + col.to_i64()]
+                    if ((d >> 24) & 0xFFu32) != 0xFFu32:
+                        all_opaque = false
+                        break
+                    val cell = batch.atlas_pixels[atlas_row + col.to_i64()]
+                    if cell == 0u32 or cell == 0x00FFFFFFu32:
+                        out[i] = d
+                    elif cell == 0xFFFFFFFFu32 and solid_ok:
+                        out[i] = solid
+                    else:
+                        val a = ((cell >> 24) & 0xFFu32).to_i64()
+                        var cr = a
+                        var cg = a
+                        var cb = a
+                        if (cell & 0x00FFFFFFu32) != 0x00FFFFFFu32:
+                            cr = ((cell >> 16) & 0xFFu32).to_i64()
+                            cg = ((cell >> 8) & 0xFFu32).to_i64()
+                            cb = (cell & 0xFFu32).to_i64()
+                        val dr = ((d >> 16) & 0xFFu32).to_i64()
+                        val dg = ((d >> 8) & 0xFFu32).to_i64()
+                        val db = (d & 0xFFu32).to_i64()
+                        val r = dr + (((src_r - dr) * s_rgb[cr]) >> 5)
+                        val g = dg + (((src_g - dg) * s_rgb[256 + cg]) >> 5)
+                        val b = db + (((src_b - db) * s_rgb[512 + cb]) >> 5)
+                        out[i] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+                    col = col + 1
+                row = row + 1
+            if all_opaque:
+                oracle.draw_image(cx0 as i32, cy0 as i32, cw, ch, out)
+                return
+    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+        q.atlas_x, q.atlas_y, q.width, q.height, q.color, coverage_table)
+    oracle.draw_image_blend(dst_x, dst_y, q.width, q.height, glyph_pixels)
 
 fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fresh_freed: bool) -> text:
     if not old_present or old_freed:
@@ -400,6 +518,114 @@ fn vulkan_font_count_overlapping_quads(quads: [FontRenderQuad]) -> i64:
         i = i + 1
     pairs
 
+fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
+    """For each quad `i` in order: the number of EARLIER quads whose destination
+    rect intersects it, then their indices (in no particular order). Flat, so a
+    caller walks it with one cursor.
+
+    Both consumers below used to test every earlier quad, O(n^2): ~475 ms per 4
+    frames at 900x760 on html.html. Here each quad is filed in a uniform grid
+    under every cell its inclusive `[min(l, r), max(l, r)]` x `[min(t, b),
+    max(t, b)]` extent touches, and only quads met in those cells are tested.
+    Any intersecting pair shares a cell -- the point `(max(al, bl), max(at, bt))`
+    lies in both inclusive extents, zero-size and negative-size rects included
+    -- and the intersection test itself is the unchanged exact one, so the
+    neighbour SET is exactly what the all-pairs scan found.
+
+    A quad touching more than 16 cells is never filed: it tests every earlier
+    quad directly, and every later quad tests it from the `big` list. No quad
+    walks more than 16 cells: quads large next to the page (500 stacked
+    600 px quads) each walked ~100 crowded cells, ~10x the all-pairs scan.
+    """
+    val n = quads.len().to_i64()
+    var out: [i64] = []
+    if n == 0:
+        return out
+    var ql: [i64] = [0; n]
+    var qt: [i64] = [0; n]
+    var qr: [i64] = [0; n]
+    var qb: [i64] = [0; n]
+    var min_x: i64 = 9223372036854775807
+    var min_y: i64 = 9223372036854775807
+    var max_x: i64 = -9223372036854775807
+    var max_y: i64 = -9223372036854775807
+    var i: i64 = 0
+    while i < n:
+        val q = quads[i]
+        ql[i] = q.dst_x.to_i64()
+        qt[i] = q.dst_y.to_i64()
+        qr[i] = ql[i] + q.width.to_i64()
+        qb[i] = qt[i] + q.height.to_i64()
+        val lo_x = if ql[i] < qr[i]: ql[i] else: qr[i]
+        val hi_x = if ql[i] < qr[i]: qr[i] else: ql[i]
+        val lo_y = if qt[i] < qb[i]: qt[i] else: qb[i]
+        val hi_y = if qt[i] < qb[i]: qb[i] else: qt[i]
+        if lo_x < min_x: min_x = lo_x
+        if hi_x > max_x: max_x = hi_x
+        if lo_y < min_y: min_y = lo_y
+        if hi_y > max_y: max_y = hi_y
+        i = i + 1
+    # Glyph-sized cells, doubled until the grid holds at most ~4 cells per quad.
+    var cell: i64 = 32
+    while ((max_x - min_x) / cell + 1) * ((max_y - min_y) / cell + 1) > 4 * n + 64:
+        cell = cell * 2
+    val cols = (max_x - min_x) / cell + 1
+    val rows = (max_y - min_y) / cell + 1
+    # Per-cell singly linked lists of filed quads; 0 = empty, else entry + 1.
+    var head: [i64] = [0; cols * rows]
+    var entry_quad: [i64] = []
+    var entry_next: [i64] = []
+    # seen[j] == i + 1 once quad j has been tested against quad i.
+    var seen: [i64] = [0; n]
+    # Earlier quads spanning more than 16 cells, never filed in the grid.
+    var big: [i64] = []
+    i = 0
+    while i < n:
+        val al = ql[i]
+        val at = qt[i]
+        val ar = qr[i]
+        val ab = qb[i]
+        val c0 = ((if al < ar: al else: ar) - min_x) / cell
+        val c1 = ((if al < ar: ar else: al) - min_x) / cell
+        val r0 = ((if at < ab: at else: ab) - min_y) / cell
+        val r1 = ((if at < ab: ab else: at) - min_y) / cell
+        val count_at = out.len().to_i64()
+        out.push(0)
+        if (c1 - c0 + 1) * (r1 - r0 + 1) > 16:
+            var j: i64 = 0
+            while j < i:
+                if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                    out.push(j)
+                j = j + 1
+            big.push(i)
+            out[count_at] = out.len().to_i64() - count_at - 1
+            i = i + 1
+            continue
+        for j in big:
+            if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                out.push(j)
+        var r = r0
+        while r <= r1:
+            var c = c0
+            while c <= c1:
+                val slot = r * cols + c
+                var e = head[slot]
+                while e > 0:
+                    val j = entry_quad[e - 1]
+                    if seen[j] != i + 1:
+                        seen[j] = i + 1
+                        if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                            out.push(j)
+                    e = entry_next[e - 1]
+                entry_quad.push(i)
+                entry_next.push(head[slot])
+                head[slot] = entry_quad.len().to_i64()
+                c = c + 1
+            r = r + 1
+        out[count_at] = out.len().to_i64() - count_at - 1
+        i = i + 1
+    out
+
 fn vulkan_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
     """Sub-batch index per quad, such that no two quads in one index overlap.
 
@@ -424,26 +650,22 @@ fn vulkan_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
     is the common case: measured on `css-layout.html`, 900x760 has 19
     overlapping pairs across 496 quads and 300x253 has none.
     """
-    var buckets: [i64] = [0; quads.len().to_i64()]
+    _vulkan_font_partition_from_overlaps(quads.len().to_i64(), _vulkan_font_earlier_overlaps(quads))
+
+fn _vulkan_font_partition_from_overlaps(n: i64, overlaps: [i64]) -> [i64]:
+    var buckets: [i64] = [0; n]
+    var at: i64 = 0
     var i: i64 = 0
-    val n = quads.len().to_i64()
     while i < n:
-        val a = quads[i]
-        val al = a.dst_x.to_i64()
-        val at = a.dst_y.to_i64()
-        val ar = al + a.width.to_i64()
-        val ab = at + a.height.to_i64()
+        val count = overlaps[at]
         var want: i64 = 0
-        var j: i64 = 0
-        while j < i:
-            val b = quads[j]
-            val bl = b.dst_x.to_i64()
-            val bt = b.dst_y.to_i64()
-            if al < bl + b.width.to_i64() and bl < ar and at < bt + b.height.to_i64() and bt < ab:
-                if buckets[j] + 1 > want:
-                    want = buckets[j] + 1
-            j = j + 1
+        var k: i64 = at + 1
+        while k <= at + count:
+            if buckets[overlaps[k]] + 1 > want:
+                want = buckets[overlaps[k]] + 1
+            k = k + 1
         buckets[i] = want
+        at = at + count + 1
         i = i + 1
     buckets
 
@@ -457,30 +679,40 @@ fn vulkan_font_chain_ids(quads: [FontRenderQuad]) -> [i64]:
     glyphs of a word form one chain, and `vulkan_font_partition_quads` would
     cost one dispatch per glyph of the longest word.
     """
-    val n = quads.len().to_i64()
+    _vulkan_font_chain_ids_from_overlaps(quads.len().to_i64(), _vulkan_font_earlier_overlaps(quads))
+
+fn _vulkan_font_chain_ids_from_overlaps(n: i64, overlaps: [i64]) -> [i64]:
+    # Union-find over the overlap edges, always linking the larger root under
+    # the smaller, so `ids[x] <= x` holds throughout and every root is its
+    # chain's lowest index -- the label the old relabel-on-merge loop produced.
     var ids: [i64] = [0; n]
     var i: i64 = 0
     while i < n:
         ids[i] = i
-        val a = quads[i]
-        val al = a.dst_x.to_i64()
-        val at = a.dst_y.to_i64()
-        val ar = al + a.width.to_i64()
-        val ab = at + a.height.to_i64()
-        var j: i64 = 0
-        while j < i:
-            val b = quads[j]
-            val bl = b.dst_x.to_i64()
-            val bt = b.dst_y.to_i64()
-            if (ids[j] != ids[i] and al < bl + b.width.to_i64() and bl < ar and
-                at < bt + b.height.to_i64() and bt < ab):
-                val keep = if ids[j] < ids[i]: ids[j] else: ids[i]
-                val drop = if ids[j] < ids[i]: ids[i] else: ids[j]
-                var k: i64 = 0
-                while k <= i:
-                    if ids[k] == drop: ids[k] = keep
-                    k = k + 1
-            j = j + 1
+        i = i + 1
+    var at: i64 = 0
+    i = 0
+    while i < n:
+        val count = overlaps[at]
+        var k: i64 = at + 1
+        while k <= at + count:
+            var ra = i
+            while ids[ra] != ra:
+                ids[ra] = ids[ids[ra]]
+                ra = ids[ra]
+            var rb = overlaps[k]
+            while ids[rb] != rb:
+                ids[rb] = ids[ids[rb]]
+                rb = ids[rb]
+            if ra < rb: ids[rb] = ra
+            elif rb < ra: ids[ra] = rb
+            k = k + 1
+        at = at + count + 1
+        i = i + 1
+    # Ascending, each parent is already resolved to its root.
+    i = 0
+    while i < n:
+        ids[i] = ids[ids[i]]
         i = i + 1
     ids
 
@@ -565,6 +797,15 @@ fn _vulkan_font_sub_batch(batch: FontRenderBatch, buckets: [i64],
     _vulkan_font_batch_with_quads(batch, members,
         if want == 0: batch.dirty_rects else: no_dirty)
 
+fn _vulkan_font_quad_span(quads: [FontRenderQuad], start: i64, stop: i64) -> [FontRenderQuad]:
+    """Quads `start` up to `stop` (exclusive), in order."""
+    var members: [FontRenderQuad] = []
+    var i = start
+    while i < stop:
+        members.push(quads[i])
+        i = i + 1
+    members
+
 fn _vulkan_font_batch_with_quads(batch: FontRenderBatch, quads: [FontRenderQuad],
                                  dirty_rects: [FontRenderQuad]) -> FontRenderBatch:
     """`batch` with only `quads` and `dirty_rects` replaced. Keep the field list
@@ -609,7 +850,14 @@ fn vulkan_font_atlas_identity_digest(owner: text, generation: i64, width: i32,
     The owner text is folded with the same FNV constants and index mixing the
     payload digest uses, over its BYTES -- an identity string is tens of
     characters, not a million pixels, so this stays O(1) in the atlas.
+
+    A pure function of its five arguments; the last result is memoised,
+    because every text run that reuses an unchanged atlas slot restates the
+    same token (an interpreted SHA-256 per run, todo 800).
     """
+    val memo_key = "{generation},{width},{height},{count},{owner}"
+    if memo_key == _vulkan_font_identity_digest_key:
+        return _vulkan_font_identity_digest_value
     val mask32: i64 = 4294967295
     val prime: i64 = 16777619
     var l0: i64 = 2166136261
@@ -635,7 +883,21 @@ fn vulkan_font_atlas_identity_digest(owner: text, generation: i64, width: i32,
             pre[base + b] = ((w >> (b * 8)) & 255).to_u8()
             b = b + 1
         k = k + 1
-    sha256_u8_hex(pre)
+    _vulkan_font_identity_digests_computed = _vulkan_font_identity_digests_computed + 1
+    val digest = sha256_u8_hex(pre)
+    _vulkan_font_identity_digest_key = memo_key
+    _vulkan_font_identity_digest_value = digest
+    digest
+
+# Last `vulkan_font_atlas_identity_digest` input and output. One engine thread
+# renders a frame: single owner, like `_vulkan_font_evidence_pixels_walked`.
+var _vulkan_font_identity_digest_key: text = ""
+var _vulkan_font_identity_digest_value: text = ""
+var _vulkan_font_identity_digests_computed: i64 = 0
+
+fn vulkan_font_identity_digests_computed() -> i64:
+    """Identity digests actually hashed (memo misses), process-wide."""
+    _vulkan_font_identity_digests_computed
 
 fn _vulkan_font_atlas_payload_digest(pixels: [u32], width: i32, height: i32) -> text:
     val mask32: i64 = 4294967295
@@ -695,21 +957,26 @@ fn _vulkan_font_bytes_to_pixels(bytes: [u8], count: i64) -> [u32]:
 fn _vulkan_font_download(handle: i64, byte_count: i64) -> [u8]:
     if handle <= 0 or byte_count <= 0 or byte_count > 8589934588:
         return []
+    vulkan_stat_note_host_mirror_refresh()
     val bytes = vulkan_sffi_read_buffer_bytes(handle, byte_count, 0)
     if bytes.len() != byte_count:
         return []
     bytes
 
+# FNV-1a over the u32 words. `vulkan_font_promote_flushed_batch` runs it over
+# the whole read-back frame on every batched Vulkan text frame (684,000 words
+# at 900x760), so the loop shape matters on the interpreter: one `for` over the
+# array with the state in u64 is 2.2x faster than the indexed i64 walk it
+# replaced (674 ms -> ~290 ms per warm html.html frame) and gives the same
+# bits -- xor and the wrapping multiply act on the same 64-bit pattern.
 fn vulkan_font_pixels_checksum(pixels: [u32]) -> i64:
     if pixels.len() == 0:
         return 0
-    var checksum: i64 = -3750763034362895579
-    var i: i64 = 0
-    while i < pixels.len():
-        checksum = checksum xor (pixels[i] as i64)
-        checksum = ((checksum as u64) * (1099511628211 as u64)) as i64
-        i = i + 1
-    checksum
+    var h = (-3750763034362895579 as i64) as u64
+    val prime = 1099511628211 as u64
+    for px in pixels:
+        h = (h xor (px as u64)) * prime
+    h as i64
 
 fn vulkan_font_pixels_equal(actual: [u32], expected: [u32]) -> bool:
     if actual.len() != expected.len():
@@ -821,11 +1088,30 @@ fn _vulkan_font_completion(evidence: VulkanFontCompositeEvidence, fence_handle: 
         result.reason = "precompiled-spirv-required"
     result
 
+# Pixels the flushed-batch promotion has visited for its whole-frame evidence
+# (checksum and non-zero count), so a spec can pin "no frame walk" by count
+# instead of by wall time.
+var _vulkan_font_evidence_pixels_walked: i64 = 0
+
+fn vulkan_font_evidence_pixels_walked() -> i64:
+    _vulkan_font_evidence_pixels_walked
+
 fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_rc: i64,
                                     flushed_glyphs: i64, fence_handle: i64, waited: bool,
                                     fence_destroyed: bool, queue_ns: i64, sync_ns: i64,
                                     readback_source: text, readback_handle: i64,
                                     readback_pixels: [u32]) -> VulkanFontCompositeEvidence:
+    """`vulkan_font_promote_flushed_batch_for` with the whole-frame evidence
+    (checksum and non-zero count of the readback) computed."""
+    vulkan_font_promote_flushed_batch_for(queued, flush_rc, flushed_glyphs, fence_handle, waited,
+        fence_destroyed, queue_ns, sync_ns, readback_source, readback_handle, readback_pixels, true)
+
+fn vulkan_font_promote_flushed_batch_for(queued: VulkanFontCompositeEvidence, flush_rc: i64,
+                                    flushed_glyphs: i64, fence_handle: i64, waited: bool,
+                                    fence_destroyed: bool, queue_ns: i64, sync_ns: i64,
+                                    readback_source: text, readback_handle: i64,
+                                    readback_pixels: [u32],
+                                        frame_evidence: bool) -> VulkanFontCompositeEvidence:
     """Publish the completion of a frame-batched font dispatch.
 
     The batched path (`queued-packed-font-batch`) returns `recorded` evidence
@@ -836,6 +1122,14 @@ fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_
     (`set_font_oracle_mode`) the result stays `executed`, not `promoted`.
     Anything that is not a queued batch with glyphs is returned unchanged, so
     the empty-batch and rejected paths stay fail-closed.
+
+    `device_checksum` and `readback_nonblank_pixels` are properties of the
+    whole readback, so they cost one host pass over every pixel of the frame
+    (8 ms at 1280x720 when they were two passes). `frame_evidence` false is
+    for an owner that drops the font evidence of this frame (a pixels-only
+    entry): both stay 0, which no consumer accepts as device evidence, and
+    every other field is published as usual. The values for a caller that
+    asks are unchanged.
     """
     if queued.reason != "queued-packed-font-batch" or queued.quad_count <= 0 or flushed_glyphs <= 0:
         return queued
@@ -861,12 +1155,22 @@ fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_
     result.readback_source = if has_readback: "device_readback" else: "unavailable"
     result.readback_buffer_handle = if has_readback: readback_handle else: 0
     result.readback_byte_count = if has_readback: bytes else: 0
-    if has_readback:
-        result.device_checksum = vulkan_font_pixels_checksum(readback_pixels)
+    if has_readback and frame_evidence:
+        # One pass: the fold of `vulkan_font_pixels_checksum` and the non-zero
+        # count together (`has_readback` implies a non-empty readback).
+        val pixel_count: i64 = readback_pixels.len().to_i64()
+        var checksum: i64 = -3750763034362895579
         var nonblank: i64 = 0
-        for px in readback_pixels:
+        var i: i64 = 0
+        while i < pixel_count:
+            val px = readback_pixels[i]
+            checksum = checksum xor (px as i64)
+            checksum = ((checksum as u64) * (1099511628211 as u64)) as i64
             if px != 0u32: nonblank = nonblank + 1
+            i = i + 1
+        result.device_checksum = checksum
         result.readback_nonblank_pixels = nonblank
+        _vulkan_font_evidence_pixels_walked = _vulkan_font_evidence_pixels_walked + pixel_count
     _vulkan_font_completion(result, fence_handle, true, fence_destroyed)
 
 fn _vulkan_font_with_fallback(evidence: VulkanFontCompositeEvidence,
@@ -910,18 +1214,11 @@ val VULKAN_BITMAP_FONT_CELL_COUNT: i64 = 95
 val VULKAN_BITMAP_FONT_CELL_COLUMNS: i64 = 5
 val VULKAN_BITMAP_FONT_CONFIG_IDENTITY: text = "bitmap-coverage1;hint=none;subpixel=none"
 
-# Provenance values recorded on VulkanBackend.last_text_path. They sit beside
-# the readback-provenance vocabulary (`completion_unknown` / `readback_failed` /
-# `cpu_fallback` / `device_readback` / `host_cache_after_device_copy`,
-# backend_vulkan.spl:1446-1523) but describe a DIFFERENT axis — which lane a
-# text draw took — so they are deliberately distinct strings and never mix with
-# `readback_source`.
+# Provenance values recorded on VulkanBackend.last_text_path. The two lanes
+# below stay here; VULKAN_TEXT_PATH_CPU_RASTER / VULKAN_TEXT_PATH_NOT_DRAWN
+# moved to backend_vulkan_font_types.spl (shared with backend_vulkan.spl).
 val VULKAN_TEXT_PATH_FONT_ATLAS: text = "font-atlas-batch"
 val VULKAN_TEXT_PATH_FONT_ATLAS_ABANDONED: text = "font-atlas-batch-abandoned"
-pub val VULKAN_TEXT_PATH_CPU_RASTER: text = "cpu-raster-blit"
-# No lane ran at all: the surface was quarantined by `completion_unknown`, so the
-# draw was dropped exactly as every other primitive drops it.
-pub val VULKAN_TEXT_PATH_NOT_DRAWN: text = "not-drawn"
 
 fn vulkan_bitmap_font_atlas_width(scale: i32) -> i32:
     """Atlas width for one integer scale: every printable-ASCII cell, side by side."""
@@ -1193,7 +1490,7 @@ impl VulkanBackend:
         if self.font_atlas_host_identity == owner:
             return entry_valid
         # Park the outgoing owner, replacing any older slot of the same name.
-        # In the typed (`SIMPLE_VK_FONT_UPLOAD=u32`) lane no byte mirror is
+        # In the typed (default; `SIMPLE_VK_FONT_UPLOAD=bytes` opts out) lane no byte mirror is
         # ever built -- the device receives the atlas WORDS directly -- so a
         # slot legitimately carries an empty `bytes` and only the identity /
         # generation / sequence triple that the continuity verdict reads. The
@@ -1423,6 +1720,10 @@ impl VulkanBackend:
         # renderer. Tests and evidence collectors opt in explicitly.
         self.font_oracle_mode = enabled
 
+    me set_font_frame_evidence(enabled: bool):
+        # See `font_frame_evidence` (backend_vulkan.spl).
+        self.font_frame_evidence = enabled
+
     me _font_batch_guard_evidence(batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
         val pipeline = self.font_atlas_pipeline_evidence()
         if self.completion_unknown:
@@ -1438,7 +1739,10 @@ impl VulkanBackend:
             0, 0, 0, false)
 
     me composite_font_batch(origin_x: i32, origin_y: i32,
-                            batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
+                            batch: FontRenderBatch, gray_preblend: bool = true) -> VulkanFontCompositeEvidence:
+        # Gray glyphs through Skia's A8 preblend unless the caller turned it
+        # off (Engine2D.set_gray_preblend, a blurred shadow mask).
+        self.font_gray_preblend = gray_preblend
         if self.completion_unknown or self.cpu_fallback_host_surface:
             return self._font_batch_guard_evidence(batch)
         val clock = default_frame_clock()
@@ -1485,16 +1789,13 @@ impl VulkanBackend:
             return _vulkan_font_evidence(self.font_atlas_pipeline_evidence(), "clipped-out",
                 "font-quads-outside-clip", self.d_font_atlas, 0, 0, 0,
                 batch.quads.len(), 0, false, false, self.d_framebuffer, 0, 0, 0, false)
-        self.font_lcd_veto_keys = if trim:
-            vulkan_font_lcd_veto_keys(batch.quads, drawn_quads, origin_x, origin_y,
-                self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.width(), self.height())
-        else:
-            []
         val drawn = if not trim:
             batch
         else:
             _vulkan_font_batch_with_quads(batch, drawn_quads, batch.dirty_rects)
-        val buckets = vulkan_font_partition_quads(drawn.quads)
+        # One overlap list serves both the partition and, below, the chain ids.
+        val drawn_overlaps = _vulkan_font_earlier_overlaps(drawn.quads)
+        val buckets = _vulkan_font_partition_from_overlaps(drawn.quads.len().to_i64(), drawn_overlaps)
         val bucket_count = vulkan_font_partition_bucket_count(buckets)
         # An overlapping batch that will carry the LCD trailer stays ONE
         # dispatch: the pinned kernel blends each chain of overlapping quads in
@@ -1503,11 +1804,11 @@ impl VulkanBackend:
         self.font_lcd_chain_lens = []
         var chained = false
         if bucket_count > 1 and self.font_atlas_pipeline_evidence().artifact_mode == "precompiled-spirv":
-            val lcd_colors = vulkan_font_lcd_color_count(drawn, self.font_lcd_veto_keys)
+            val lcd_colors = vulkan_font_lcd_color_count(drawn)
             chained = lcd_colors > 0 and lcd_colors <= VULKAN_FONT_LCD_MAX_COLORS
         var chain_quads: [FontRenderQuad] = []
         if chained:
-            val ids = vulkan_font_chain_ids(drawn.quads)
+            val ids = _vulkan_font_chain_ids_from_overlaps(drawn.quads.len().to_i64(), drawn_overlaps)
             for source in vulkan_font_chain_order(ids):
                 chain_quads.push(drawn.quads[source])
             self.font_lcd_chain_lens = vulkan_font_chain_lens(ids)
@@ -1518,7 +1819,11 @@ impl VulkanBackend:
             self._composite_font_sub_batches(origin_x, origin_y, drawn, buckets,
                 bucket_count, clock)
         else:
-            self._composite_font_batch_impl(origin_x, origin_y, drawn, clock)
+            self._composite_font_batch_capped(origin_x, origin_y, drawn, clock)
+        # The font kernels bypass the dispatch funnel that accounts damage, so
+        # fold the glyphs' bounding box in here; without it a damage-scoped
+        # mirror refresh never re-reads the text.
+        self._note_font_quads_damage(origin_x, origin_y, drawn.quads)
         # Callers judge "did this batch draw every glyph" against the batch
         # they passed; glyphs the clip removed were drawn (as nothing).
         if evidence.quad_count == drawn.quads.len():
@@ -1533,6 +1838,25 @@ impl VulkanBackend:
         evidence.gpu_resource_high_water_bytes = self.font_gpu_resource_high_water_bytes
         evidence
 
+    me _note_font_quads_damage(origin_x: i32, origin_y: i32, quads: [FontRenderQuad]):
+        """Fold the destination bounding box of `quads` into the frame damage."""
+        # A frame already damaged in full (any clear) cannot grow: skip the walk.
+        if quads.len() == 0 or (self.frame_damage_valid and self.frame_damage_full):
+            return
+        var x0: i64 = 9223372036854775807
+        var y0: i64 = 9223372036854775807
+        var x1: i64 = -9223372036854775807
+        var y1: i64 = -9223372036854775807
+        for q in quads:
+            val qx = origin_x.to_i64() + q.dst_x.to_i64()
+            val qy = origin_y.to_i64() + q.dst_y.to_i64()
+            if qx < x0: x0 = qx
+            if qy < y0: y0 = qy
+            if qx + q.width.to_i64() > x1: x1 = qx + q.width.to_i64()
+            if qy + q.height.to_i64() > y1: y1 = qy + q.height.to_i64()
+        self.hint_damage(x0, y0, x1 - x0, y1 - y0)
+        self.consume_damage_hint()
+
     me _composite_font_sub_batches(origin_x: i32, origin_y: i32,
                                    batch: FontRenderBatch, buckets: [i64],
                                    bucket_count: i64,
@@ -1546,14 +1870,14 @@ impl VulkanBackend:
         continuing would paint later glyphs over a hole the caller was never
         told about.
         """
-        var evidence = self._composite_font_batch_impl(origin_x, origin_y,
+        var evidence = self._composite_font_batch_capped(origin_x, origin_y,
             _vulkan_font_sub_batch(batch, buckets, 0), clock)
         if _vulkan_font_status_is_failure(evidence.status):
             evidence.quad_count = batch.quads.len()
             return evidence
         var b: i64 = 1
         while b < bucket_count:
-            evidence = self._composite_font_batch_impl(origin_x, origin_y,
+            evidence = self._composite_font_batch_capped(origin_x, origin_y,
                 _vulkan_font_sub_batch(batch, buckets, b), clock)
             if _vulkan_font_status_is_failure(evidence.status):
                 evidence.quad_count = batch.quads.len()
@@ -1561,6 +1885,42 @@ impl VulkanBackend:
             b = b + 1
         evidence.quad_count = batch.quads.len()
         evidence.sub_batch_count = bucket_count
+        evidence
+
+    me _composite_font_batch_capped(origin_x: i32, origin_y: i32,
+                                    batch: FontRenderBatch, clock: FrameClock) -> VulkanFontCompositeEvidence:
+        """Composite one overlap-free batch as dispatches of at most
+        VULKAN_FONT_FRAME_GLYPH_CAP glyphs, in painter order.
+
+        The frame command holds at most that many glyphs, so a larger batch
+        used to be rejected and redrawn by the host composite, which reads the
+        destination back once per glyph (a whole-framebuffer download each on
+        this backend). Each chunk goes through the impl, whose cap flush
+        submits the pending frame command before the next chunk is recorded.
+        Consecutive slices keep the batch overlap-free and ordered. Only the
+        first chunk carries `dirty_rects` (see `_vulkan_font_sub_batch`), and
+        `quad_count` is restored to the whole batch's, as callers read it.
+        """
+        val total = batch.quads.len().to_i64()
+        if total <= VULKAN_FONT_FRAME_GLYPH_CAP:
+            return self._composite_font_batch_impl(origin_x, origin_y, batch, clock)
+        var no_dirty: [FontRenderQuad] = []
+        var evidence = self._composite_font_batch_impl(origin_x, origin_y,
+            _vulkan_font_batch_with_quads(batch,
+                _vulkan_font_quad_span(batch.quads, 0, VULKAN_FONT_FRAME_GLYPH_CAP),
+                batch.dirty_rects), clock)
+        var chunks: i64 = 1
+        var start: i64 = VULKAN_FONT_FRAME_GLYPH_CAP
+        while start < total and not _vulkan_font_status_is_failure(evidence.status):
+            val stop = if start + VULKAN_FONT_FRAME_GLYPH_CAP > total: total else: start + VULKAN_FONT_FRAME_GLYPH_CAP
+            evidence = self._composite_font_batch_impl(origin_x, origin_y,
+                _vulkan_font_batch_with_quads(batch,
+                    _vulkan_font_quad_span(batch.quads, start, stop), no_dirty), clock)
+            chunks = chunks + 1
+            start = stop
+        evidence.quad_count = batch.quads.len()
+        if not _vulkan_font_status_is_failure(evidence.status):
+            evidence.sub_batch_count = chunks
         evidence
 
     me _composite_font_batch_impl(origin_x: i32, origin_y: i32,
@@ -1600,11 +1960,28 @@ impl VulkanBackend:
             return _vulkan_font_evidence(pipeline, "unavailable", "font-pipeline-not-ready", 0, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
         if not font_atlas_composite_program_version_valid(batch.program_version) or not batch.valid or batch.quads.len() == 0:
             return _vulkan_font_evidence(pipeline, "rejected", "invalid-font-batch", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
-        val pending_glyph_count = self.pending_font_glyph_count
-        if (batch.quads.len() > VULKAN_FONT_FRAME_GLYPH_CAP or
-            (self.frame_batching_enabled and
-             pending_glyph_count > VULKAN_FONT_FRAME_GLYPH_CAP - batch.quads.len())):
+        if batch.quads.len() > VULKAN_FONT_FRAME_GLYPH_CAP:
             return _vulkan_font_evidence(pipeline, "rejected", "font-frame-glyph-cap-exceeded", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
+        # The cap bounds ONE pending frame command, not the page. A batch that
+        # fits the cap on its own but not behind the glyphs already recorded
+        # submits those first and is then recorded on the device like any
+        # other. Rejecting it instead sent every text run past the cap to the
+        # host composite, which reads the destination back once per glyph --
+        # on this backend a whole-framebuffer download each (+1.3 GB per frame
+        # at 1920x1440, killed at 12 GB at 3840x2160:
+        # doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md).
+        if (self.frame_batching_enabled and
+            self.pending_font_glyph_count > VULKAN_FONT_FRAME_GLYPH_CAP - batch.quads.len()):
+            val cap_flush = self._flush_pending_compute_at("font-frame-glyph-cap")
+            if cap_flush <= 0:
+                return _vulkan_font_evidence(pipeline, "failed",
+                    if cap_flush < 0: "font-frame-glyph-cap-flush-completion-unknown" else: "font-frame-glyph-cap-flush-submit-failed",
+                    self.d_font_atlas, self.d_font_params, 0, 0,
+                    batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
+            # Same provenance rule as every readback flush: work that completed
+            # but could not be cleaned up is no longer a pure device frame.
+            if cap_flush == VK_DISPATCH_COMPLETED_INELIGIBLE:
+                self.mark_cpu_fallback("font-frame-glyph-cap-flush-ineligible")
         val dst_count = width.to_i64() * height.to_i64()
         if framebuffer <= 0 or width <= 0 or height <= 0 or dst_count <= 0 or dst_count > 2147483647:
             return _vulkan_font_evidence(pipeline, "rejected", "invalid-destination", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
@@ -1813,7 +2190,7 @@ impl VulkanBackend:
             if slot_plan == VK_FONT_SLOT_WRITE_IN_PLACE:
                 self.font_atlas_slot_inplace_writes = self.font_atlas_slot_inplace_writes + 1
             val dirty_upload_started = clock.now_micros() * 1000
-            # TYPED ATLAS UPLOAD (`SIMPLE_VK_FONT_UPLOAD=u32`, default OFF).
+            # TYPED ATLAS UPLOAD (default ON; `SIMPLE_VK_FONT_UPLOAD=bytes` opts out).
             #
             # `batch.atlas_pixels` is already `[u32]`; the byte lane below only
             # exists because `vulkan_sffi_copy_to_buffer` truncates each element
@@ -1826,11 +2203,8 @@ impl VulkanBackend:
             # itself from this lane -- the device copy IS the atlas, so nothing
             # needs to be mirrored to decide what changed.
             #
-            # Default OFF because `rt_vulkan_copy_to_buffer_u32` is an extern a
-            # binary built before PR #534 has never heard of, and the
-            # interpreter aborts the whole process on an unknown extern before
-            # any guard can decline. Same opt-in shape as the rect and image
-            # flags. The byte path below stays the fallback, byte-identical on
+            # Default ON since 2026-11-30 (see `_VULKAN_FONT_UPLOAD_U32_REQUESTED`).
+            # The byte path below stays the `=bytes` control, byte-identical on
             # the wire, and also runs when the typed lane DECLINES.
             # Admission is decided HERE, before the words are parked: the copy
             # runs at the next submit, after this run's dispatch is recorded,
@@ -1864,7 +2238,7 @@ impl VulkanBackend:
                     self.font_atlas_drain_deferred_upload()
                 self.font_atlas_deferred_buffer = self.d_font_atlas
                 self.font_atlas_deferred_slot = target_slot
-                self.font_atlas_deferred_pixels = batch.atlas_pixels
+                self.font_atlas_deferred_pixels = VulkanFontAtlasUploadPixels(pixels: batch.atlas_pixels)
                 atlas_uploaded = self.d_font_atlas != 0
                 # The device now holds exactly this atlas, so the "mirror" (the
                 # atlas words themselves) is truth by construction.
@@ -1998,10 +2372,16 @@ impl VulkanBackend:
             # The `runtime-glsl` kernel is the common gray source (one 64-wide
             # group per glyph, no stride loop): it would draw 64 pixels per glyph.
             val lcd_kernel = pipeline.artifact_mode == "precompiled-spirv"
-            val packed = vulkan_font_packed_params_lcd(batch, origin_x, origin_y, width, height, lcd_kernel, self.font_lcd_veto_keys, self.font_lcd_chain_lens)
+            val packed = vulkan_font_packed_params_lcd(batch, origin_x, origin_y, width, height, lcd_kernel, self.font_lcd_chain_lens, lcd_kernel and self.font_gray_preblend)
             vulkan_timing_add(VK_T_FONT_PACKED_PARAMS, _t_packed)
             val pool_index = self.pending_font_params.len()
             val use_packed_pool = self.frame_batching_enabled and not self.font_oracle_mode
+            if not use_packed_pool and self.pending_compute_command > 0:
+                val pre_oracle_flush = self._flush_pending_compute_at("composite_font_batch.pre_oracle")
+                if pre_oracle_flush <= 0:
+                    return _vulkan_font_evidence(pipeline, "failed",
+                        if pre_oracle_flush < 0: "pre-oracle-completion-unknown" else: "pre-oracle-submit-failed",
+                        self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             if packed.len() == 0 or packed.len() > VULKAN_FONT_PACKED_POOL_BYTES:
                 return _vulkan_font_evidence(pipeline, "rejected", "invalid-packed-font-params", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             var packed_params: i64 = 0
@@ -2107,14 +2487,12 @@ impl VulkanBackend:
                     vulkan_sffi_quarantine_dependencies(packed_descriptor, packed_params, 0, 0)
                     return _vulkan_font_evidence(pipeline, "failed", "packed-font-oracle-seed-failed", self.d_font_atlas, packed_params, packed_descriptor, packed_command, batch.quads.len(), 1, false, false, framebuffer, 0, 0, 0, false)
                 oracle.init(width, height)
-                oracle.buf = oracle_before
+                oracle.adopt_framebuffer(oracle_before)
                 val oracle_started = clock.now_micros() * 1000
                 for q in batch.quads:
                     val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
                     val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
-                    val glyph_pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
-                        q.atlas_x, q.atlas_y, q.width, q.height, q.color)
-                    oracle.draw_image_blend(dst_x.?, dst_y.?, q.width, q.height, glyph_pixels)
+                    _vulkan_font_oracle_draw_quad(oracle, batch, q, dst_x.?, dst_y.?, width, height, _vulkan_font_oracle_coverage_table(packed, q.color))
                 packed_oracle_ns = vulkan_font_elapsed_ns(oracle_started, clock.now_micros() * 1000)
             val queue_started = clock.now_micros() * 1000
             val ended = vulkan_sffi_end_compute(packed_command)
@@ -2123,6 +2501,13 @@ impl VulkanBackend:
                 vulkan_sffi_quarantine_dependencies(packed_descriptor, packed_params, 0, 0)
                 self.completion_unknown = true
                 return _vulkan_font_evidence(pipeline, "failed", "packed-font-command-end-failed", self.d_font_atlas, packed_params, packed_descriptor, packed_command, batch.quads.len(), 1, false, false, framebuffer, 0, 0, 0, false)
+            # This submit reads the atlas and is not the frame flush, so the
+            # parked typed copy must land here first or the glyphs sample a
+            # buffer that was never written (oracle mode, unbatched backends).
+            if not self.font_atlas_drain_deferred_upload():
+                vulkan_sffi_quarantine_unsubmitted_command(packed_command, 0, 0)
+                vulkan_sffi_quarantine_dependencies(packed_descriptor, packed_params, 0, 0)
+                return _vulkan_font_evidence(pipeline, "failed", "atlas-deferred-upload-failed", self.d_font_atlas, packed_params, packed_descriptor, packed_command, batch.quads.len(), 1, false, false, framebuffer, 0, 0, 0, false)
             val fence = vulkan_counted_submit_and_wait_fence(packed_command)
             if fence < 0:
                 vulkan_sffi_quarantine_dependencies(packed_descriptor, packed_params, 0, 0)
@@ -2181,6 +2566,12 @@ impl VulkanBackend:
         var before_bytes: [u8] = []
         var before: [u32] = []
         var oracle = SoftwareBackend.create()
+        if self.font_oracle_mode and self.pending_compute_command > 0:
+            val pre_oracle_flush = self._flush_pending_compute_at("composite_font_batch.pre_oracle_legacy")
+            if pre_oracle_flush <= 0:
+                return _vulkan_font_evidence(pipeline, "failed",
+                    if pre_oracle_flush < 0: "pre-oracle-completion-unknown" else: "pre-oracle-submit-failed",
+                    self.d_font_atlas, self.d_font_params, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
         if self.font_oracle_mode:
             val initial_evidence_started = clock.now_micros() * 1000
             before_bytes = _vulkan_font_download(framebuffer, byte_count)
@@ -2188,7 +2579,7 @@ impl VulkanBackend:
             if before.len() != dst_count:
                 return _vulkan_font_evidence(pipeline, "failed", "initial-device-readback-failed", self.d_font_atlas, self.d_font_params, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             oracle.init(width, height)
-            oracle.buf = before
+            oracle.adopt_framebuffer(before)
             evidence_overhead_ns = evidence_overhead_ns + vulkan_font_elapsed_ns(initial_evidence_started, clock.now_micros() * 1000)
 
         var done: i64 = 0
@@ -2253,8 +2644,12 @@ impl VulkanBackend:
             if descriptor > 0: descriptors.push(descriptor)
             prepared = (prepared and descriptors_ready and
                 vulkan_sffi_bind_pipeline(command, pipeline.pipeline_handle) and
-                vulkan_sffi_bind_descriptors(command, descriptor) and
-                vulkan_sffi_dispatch(command, groups, 1, 1))
+                vulkan_sffi_bind_descriptors(command, descriptor))
+            if prepared:
+                prepared = if not self.frame_batching_enabled:
+                    vulkan_sffi_dispatch_nobarrier(command, groups, 1, 1)
+                else:
+                    vulkan_sffi_dispatch(command, groups, 1, 1)
             if not prepared: break
             if self.font_oracle_mode:
                 val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
@@ -2265,6 +2660,8 @@ impl VulkanBackend:
                 cpu_oracle_ns = cpu_oracle_ns + oracle_elapsed
                 evidence_overhead_ns = evidence_overhead_ns + oracle_elapsed
             done = done + 1
+        if prepared and not self.frame_batching_enabled and done > 0:
+            prepared = vulkan_sffi_cmd_compute_barrier(command)
 
         val live_params_count = params_handles.len() + (if self.frame_batching_enabled: self.pending_font_params.len() else: 0)
         val live_resource_bytes = vulkan_font_gpu_resource_bytes_for_params(
@@ -2303,7 +2700,10 @@ impl VulkanBackend:
             self.mark_device_content_changed()
             return recorded
 
-        prepared = prepared and done == batch.quads.len() and vulkan_sffi_end_compute(command)
+        # The direct submit below reads the atlas, so the parked typed copy
+        # must land before it (the flush that normally drains it never runs).
+        prepared = (prepared and done == batch.quads.len() and vulkan_sffi_end_compute(command) and
+            self.font_atlas_drain_deferred_upload())
         if not prepared:
             # Keep each handle under exactly one quarantine owner: the command
             # is retained separately from every descriptor and params buffer.
@@ -2409,19 +2809,20 @@ export vulkan_font_atlas_composite_params
 export vulkan_font_dispatch_groups, vulkan_font_atlas_replacement_status
 export vulkan_font_pixels_checksum, vulkan_font_pixels_equal, vulkan_font_runtime_classification
 export vulkan_font_promotion_ready, vulkan_font_promote_flushed_batch
+export vulkan_font_promote_flushed_batch_for
+export vulkan_font_evidence_pixels_walked
 export vulkan_font_changed_pixel_count, vulkan_font_stage_evidence_ready
 export vulkan_font_timed_ns
 export vulkan_font_frame_batch_contract
 export VULKAN_FONT_FRAME_GLYPH_CAP, vulkan_font_gpu_resource_bytes_for_params
 export VULKAN_FONT_PACKED_HEADER_WORDS, VULKAN_FONT_PACKED_GLYPH_WORDS
-export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_quad_key, vulkan_font_lcd_veto_keys, vulkan_font_packed_has_lcd_trailer
+export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer, vulkan_font_lcd_table_serialization_count
 export vulkan_font_atlas_identity_digest, vulkan_font_count_overlapping_quads
 export vulkan_font_partition_quads, vulkan_font_partition_bucket_count
 export VULKAN_BITMAP_FONT_FIRST_CODE, VULKAN_BITMAP_FONT_LAST_CODE
 export VULKAN_BITMAP_FONT_CELL_COUNT, VULKAN_BITMAP_FONT_CELL_COLUMNS
 export VULKAN_BITMAP_FONT_CONFIG_IDENTITY
 export VULKAN_TEXT_PATH_FONT_ATLAS, VULKAN_TEXT_PATH_FONT_ATLAS_ABANDONED
-export VULKAN_TEXT_PATH_CPU_RASTER, VULKAN_TEXT_PATH_NOT_DRAWN
 export vulkan_bitmap_font_atlas_width, vulkan_bitmap_font_atlas_height
 export vulkan_bitmap_font_identity, vulkan_bitmap_text_atlas_eligible
 export vulkan_bitmap_font_atlas_pixels, vulkan_bitmap_text_quads

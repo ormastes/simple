@@ -1,0 +1,987 @@
+#!/bin/sh
+# ==============================================================================
+# PROTECTED BOOTSTRAP SCRIPT — DO NOT MODIFY UNLESS EXPLICITLY REQUESTED BY USER
+# Guarded by: scripts/check/fast-verify-bootstrap-scripts.shs
+# ==============================================================================
+# Phase 4: Release compiler + simple_test_runner + in-CLI lint + backend dynlibs.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+#
+# Responsibilities:
+#   - Preserves //bootstrap:stage4 receipt validation & admission semantics
+#     (bootstrap_planner_v2_verify, produce-bootstrap-planner-admission-v2.shs)
+#   - Host-static CPU backend (src/compositions/backends_host_only, --mode one-binary)
+#     + Stage-5 simple_test_runner / tools + in-CLI lint (src/app/cli/lint_entry.spl)
+#   - Real backend dynlib builds (--needed-backends=auto|all|none|csv, excluding
+#     static host CPU backend)
+#   - P4a sanity gate (G-P4A-DYN-SPY-SANITY) + check-gpu-provider-dynload-registry.shs
+#   - --build-mode=file|phased (default file -> --compile-mode=file|shard)
+#   - Content-keyed debug build skip when NOT invoked from P3 and an up-to-date
+#     debug build matching source-tree content digest + compiler identity exists
+#   - --dry-run and --path-check matching bootstrap.shs / phase1.shs / phase2.shs
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/bootstrap/phase4.shs [options]
+
+Phase 4 builds the debug compiler/dynlibs (P4a + G-P4A-DYN-SPY-SANITY +
+gpu-provider-dynload-registry check) and the release compiler, backend
+dynlibs, simple_test_runner/Stage-5 tools, and in-CLI lint verification (P4b).
+
+Options:
+  --debug-only                     Run only P4a debug build + sanity gate
+  --release-only                   Skip debug build; run P4b release build
+  --build-mode=file|phased         Build mode (default: file; phased -> shard)
+  --backend=llvm|cranelift         Compiler backend (default: llvm)
+  --needed-backends=auto|all|none|csv
+                                   Backend dynlibs to build (default: auto)
+  --composition=default|core-host-slim
+                                   Phase 4 composition overlay (default: default)
+  --closure-budget=<N>             Fail if measured source_closure exceeds N (default: 0)
+  --with-slim-acceptance           Run check-slim-core-acceptance.shs after P4b
+  --no-slim-acceptance             Skip check-slim-core-acceptance.shs after P4b
+  --p4-stage5-tools=all|none       Build Stage-5 essential tools during P4b (default: all)
+  --linker=auto|internal|external  Native linker engine (default: auto)
+  --link-mode=one-binary           CLI link mode (fixed: one-binary)
+  --output=<dir>                   Output / build root
+  --build-root=<dir>               Explicit build root (overrides --output)
+  --source-root=<dir>              Repository source root
+  --runtime-path=<dir>             Runtime archive directory
+  --p2-bin=<file>                  Producer Phase 2 compiler binary
+  --p3b-bin=<file>                 Producer Phase 3b compiler binary
+  --jobs=<N> | --threads=<N>       Parallel build jobs
+  --mingw | /mingw | --msvc | /msvc | --win-config=mingw|msvc
+  --target=<triple>                Target triple
+  --bootstrap-receipt=<path>       Validate //bootstrap:stage4 admission receipt
+  --validate-bootstrap-receipt     Validate --bootstrap-receipt and exit 0
+  --produce-receipt=<reason>       Produce //bootstrap:stage4 receipt
+  --with-internal-linker-gate      Enable internal linker verification gate
+  --no-internal-linker-gate        Disable internal linker verification gate
+  --clean-release | --fresh-cache | --clean
+  --no-verify                      Skip post-build lint / dynload registry checks
+  --simulate-p4a-fail              Simulate P4a sanity gate failure (blocks P4b)
+  --dry-run                        Print resolved Phase 4 plan without building
+  --path-check                     Verify alive Phase 4 action path without building
+  --simulate-host=<plat-cpu>       Simulated host for --path-check / --dry-run
+  --help, -h                       Show this help message
+EOF
+}
+
+arg_error() { echo "error: $*" >&2; exit 2; }
+policy_error() { echo "bootstrap-policy-error: $*" >&2; exit 64; }
+deprecated() { echo "deprecated: $1 is an alias for $2; use $2" >&2; }
+
+abs_path() {
+  case "$1" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd -P)" "$1" ;;
+  esac
+}
+
+from_p3=0
+case "${SIMPLE_PHASE4_FROM_P3:-0}" in
+  1) from_p3=1 ;;
+esac
+
+debug_only=0
+release_only=0
+build_mode=file
+backend=llvm
+needed_backends="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
+composition="${SIMPLE_P4_COMPOSITION:-default}"
+closure_budget="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
+slim_acceptance="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
+p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+build_linker="${SIMPLE_BUILD_LINKER:-auto}"
+link_mode=one-binary
+output_arg=''
+build_root_arg=''
+source_root="$repo_root"
+runtime_path_arg=''
+cache_dir_arg=''
+p2_bin_arg=''
+p3b_bin_arg=''
+jobs=''
+target_arg=''
+arch_arg=''
+win_config=${SIMPLE_WIN_CONFIG:-}
+if [ -z "$win_config" ]; then
+  case "${SIMPLE_WINDOWS_ABI:-gnu}" in
+    msvc) win_config=msvc ;;
+    *) win_config=mingw ;;
+  esac
+fi
+bootstrap_receipt=''
+validate_bootstrap_receipt=0
+produce_receipt=''
+produce_receipt_seen=0
+internal_linker_gate=''
+backend_plugin="${SIMPLE_BACKEND_PLUGIN:-}"
+mem_guard="${SIMPLE_MEM_GUARD_SCRIPT:-}"
+fresh_cache=0
+clean_release=0
+invalidate_target=''
+no_verify=0
+simulate_p4a_fail="${SIMPLE_SIMULATE_P4A_FAIL:-0}"
+dry_run=0
+path_check=0
+simulate_host=''
+max_rss_kib=''
+rss_cap_mode=''
+timeout_seconds=''
+resume_admitted_dir=''
+
+# Normalize space-form `--opt val`
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg=$1; shift; argc=$((argc - 1))
+  case "$arg" in
+    --build-mode|--compile-mode|--backend|--needed-backends|--p4-needed-backends|\
+    --composition|--closure-budget|--p4-stage5-tools|--linker|\
+    --link-mode|--p4-link-mode|--output|--build-root|--source-root|--cache-dir|\
+    --seed-dir|--runtime-path|--p2-bin|--p3a-bin|--p3b-bin|--jobs|--threads|\
+    --target|--arch|--win-config|--profile|--bootstrap-receipt|--produce-receipt|\
+    --produce-managed-receipt|--backend-plugin|--mem-guard|--simulate-host|\
+    --diagnostic-root|--diagnostic-child-compiler|--invalidate|--invalidate-cache|\
+    --resume-stage3-from-admitted|--resume-stage4-from-admitted|\
+    --resume-managed-from-admitted|--strategy|--jobs-memory-policy|\
+    --progress-interval|--progress-log|--max-rss-kib|--rss-cap-mode|\
+    --timeout-seconds)
+      missing=1
+      if [ "$argc" -gt 0 ]; then
+        case "$1" in -*) ;; *) missing=0 ;; esac
+      fi
+      [ "$missing" -eq 0 ] || arg_error "$arg requires a value"
+      set -- "$@" "$arg=$1"
+      shift; argc=$((argc - 1))
+      ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --debug-only) debug_only=1 ;;
+    --release-only) release_only=1 ;;
+    --build-mode=*)
+      build_mode=${1#*=}
+      case "$build_mode" in
+        file|phased) ;;
+        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+      esac ;;
+    --compile-mode=*)
+      _cm=${1#*=}
+      case "$_cm" in
+        file) deprecated --compile-mode=file --build-mode=file; build_mode=file ;;
+        shard|phase) deprecated "--compile-mode=$_cm" --build-mode=phased; build_mode=phased ;;
+        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+      esac ;;
+    --backend=*)
+      backend=${1#*=}
+      case "$backend" in
+        llvm|cranelift) ;;
+        *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;;
+      esac ;;
+    --needed-backends=*|--p4-needed-backends=*)
+      needed_backends=${1#*=}
+      case "$needed_backends" in
+        ''|*[!A-Za-z0-9_,-]*)
+          arg_error "invalid --needed-backends='$needed_backends' (expected auto, all, none, or csv)" ;;
+      esac ;;
+    --composition=*)
+      composition=${1#*=}
+      case "$composition" in
+        default|core-host-slim) ;;
+        *) arg_error "invalid --composition='$composition' (expected default or core-host-slim)" ;;
+      esac ;;
+    --closure-budget=*)
+      closure_budget=${1#*=}
+      case "$closure_budget" in
+        ''|*[!0-9]*) arg_error "invalid --closure-budget='$closure_budget' (expected non-negative integer)" ;;
+      esac ;;
+    --with-slim-acceptance) slim_acceptance=1 ;;
+    --no-slim-acceptance) slim_acceptance=0 ;;
+    --p4-stage5-tools=*)
+      p4_stage5_tools=${1#*=}
+      case "$p4_stage5_tools" in
+        all|none) ;;
+        *) arg_error "invalid --p4-stage5-tools='$p4_stage5_tools' (expected all or none)" ;;
+      esac ;;
+    --linker=*)
+      build_linker=${1#*=}
+      case "$build_linker" in
+        auto|internal|external) ;;
+        *) arg_error "invalid --linker='$build_linker' (expected auto, internal, or external)" ;;
+      esac ;;
+    --link-mode=*|--p4-link-mode=*)
+      _lm=${1#*=}
+      case "$_lm" in
+        one-binary) link_mode=one-binary ;;
+        *) arg_error "phase4 CLI link mode is fixed to one-binary (got '$_lm')" ;;
+      esac ;;
+    --output=*) output_arg=${1#*=} ;;
+    --build-root=*) build_root_arg=${1#*=} ;;
+    --source-root=*) source_root=${1#*=} ;;
+    --cache-dir=*) cache_dir_arg=${1#*=} ;;
+    --seed-dir=*|--runtime-path=*) runtime_path_arg=${1#*=} ;;
+    --p2-bin=*) p2_bin_arg=${1#*=} ;;
+    --p3a-bin=*) : ;;
+    --p3b-bin=*) p3b_bin_arg=${1#*=} ;;
+    --jobs=*|--threads=*) jobs=${1#*=} ;;
+    --target=*) target_arg=${1#*=} ;;
+    --arch=*) arch_arg=${1#*=} ;;
+    --msvc|/msvc) win_config=msvc ;;
+    --mingw|/mingw) win_config=mingw ;;
+    --win-config=*)
+      win_config=${1#*=}
+      case "$win_config" in
+        mingw|gnu) win_config=mingw ;;
+        msvc) win_config=msvc ;;
+        *) arg_error "--win-config must be mingw or msvc (got '$win_config')" ;;
+      esac ;;
+    --bootstrap-receipt=*) bootstrap_receipt=${1#*=} ;;
+    --validate-bootstrap-receipt) validate_bootstrap_receipt=1 ;;
+    --produce-receipt=*|--produce-managed-receipt=*)
+      produce_receipt=${1#*=}
+      produce_receipt_seen=1 ;;
+    --with-internal-linker-gate) internal_linker_gate=1 ;;
+    --no-internal-linker-gate) internal_linker_gate=0 ;;
+    --backend-plugin=*) backend_plugin=${1#*=} ;;
+    --mem-guard=*) mem_guard=${1#*=} ;;
+    --fresh-cache|--clean|--no-cache|--clean-rebuild) fresh_cache=1 ;;
+    --clean-release) clean_release=1 ;;
+    --invalidate=*|--invalidate-cache=*) invalidate_target=${1#*=} ;;
+    --no-verify) no_verify=1 ;;
+    --simulate-p4a-fail) simulate_p4a_fail=1 ;;
+    --dry-run) dry_run=1 ;;
+    --path-check) path_check=1 ;;
+    --simulate-host=*) simulate_host=${1#*=} ;;
+    --max-rss-kib=*)
+      max_rss_kib=${1#*=}
+      case "$max_rss_kib" in
+        ''|*[!0-9]*|0) arg_error "--max-rss-kib must be a positive integer (got '$max_rss_kib')" ;;
+      esac ;;
+    --rss-cap-mode=*)
+      rss_cap_mode=${1#*=}
+      case "$rss_cap_mode" in
+        enforce|monitor) ;;
+        *) arg_error "--rss-cap-mode must be enforce or monitor (got '$rss_cap_mode')" ;;
+      esac ;;
+    --timeout-seconds=*)
+      timeout_seconds=${1#*=}
+      case "$timeout_seconds" in
+        ''|*[!0-9]*) arg_error "--timeout-seconds must be a non-negative integer (got '$timeout_seconds')" ;;
+      esac ;;
+    --resume-stage4-from-admitted=*|--resume-managed-from-admitted=*)
+      resume_admitted_dir=${1#*=} ;;
+    --resume-stage3-from-admitted=*|--profile=*|--diagnostics|--diagnostics=*|\
+    --diagnostic-root=*|--diagnostic-child-compiler=*|--diagnostic-sweep|\
+    --incremental-unlimited|--strategy=*|--jobs-memory-policy=*|--progress|\
+    --progress=*|--progress-interval=*|--progress-log=*|--verbose|--keep-going|\
+    --fail-fast|--keep-artifacts|--non-interactive|--yes)
+      : ;;
+    *) arg_error "unknown argument for phase4: '$1'" ;;
+  esac
+  shift
+done
+
+[ "$debug_only" -eq 1 ] && [ "$release_only" -eq 1 ] &&
+  arg_error "--debug-only and --release-only exclude each other"
+[ "$dry_run" -eq 1 ] && [ "$path_check" -eq 1 ] &&
+  arg_error "--dry-run and --path-check exclude each other"
+[ -n "$jobs" ] && case "$jobs" in ''|*[!0-9]*|0) arg_error "--jobs must be a positive integer (got '$jobs')" ;; esac
+
+case "$build_mode" in
+  file) compile_mode=file ;;
+  phased) compile_mode=shard ;;
+esac
+
+. "$repo_root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+
+if [ "$produce_receipt_seen" -eq 1 ]; then
+  [ -n "$produce_receipt" ] ||
+    policy_error "typed-reason-not-allowed-for-target: //bootstrap:stage4:"
+  bootstrap_planner_v2_reason_allowed //bootstrap:stage4 "$produce_receipt" ||
+    policy_error "typed-reason-not-allowed-for-target: //bootstrap:stage4:$produce_receipt"
+fi
+
+if [ "$validate_bootstrap_receipt" -eq 1 ] && [ -z "$bootstrap_receipt" ]; then
+  policy_error "reason-receipt-required: --validate-bootstrap-receipt requires --bootstrap-receipt=<path>"
+fi
+
+win_abi=gnu
+[ "$win_config" = "msvc" ] && win_abi=msvc
+
+resolve_p4_host() {
+  if [ -n "$simulate_host" ]; then
+    _rp4_plat=${simulate_host%-*}
+    _rp4_cpu=${simulate_host##*-}
+    case "$_rp4_plat" in
+      darwin|macos|Darwin) p4_os=macos; p4_plat=darwin ;;
+      windows|Windows|mingw|msvc) p4_os=windows; p4_plat=windows ;;
+      linux|Linux) p4_os=linux; p4_plat=linux ;;
+      freebsd|FreeBSD) p4_os=freebsd; p4_plat=freebsd ;;
+      openbsd|OpenBSD) p4_os=openbsd; p4_plat=openbsd ;;
+      netbsd|NetBSD) p4_os=netbsd; p4_plat=netbsd ;;
+      simpleos|SimpleOS) p4_os=simpleos; p4_plat=simpleos ;;
+      *) p4_os=$_rp4_plat; p4_plat=$_rp4_plat ;;
+    esac
+    case "$_rp4_cpu" in
+      arm64|aarch64|ARM64) p4_arch=aarch64 ;;
+      x86_64|amd64|AMD64) p4_arch=x86_64 ;;
+      riscv64*) p4_arch=riscv64 ;;
+      *) p4_arch=$_rp4_cpu ;;
+    esac
+  else
+    p4_os=$(host_os 2>/dev/null || printf unknown)
+    p4_arch=$(host_arch 2>/dev/null || printf unknown)
+    case "$p4_os" in
+      macos) p4_plat=darwin ;;
+      *) p4_plat=$p4_os ;;
+    esac
+  fi
+  if [ -n "$arch_arg" ] && [ -z "$target_arg" ]; then
+    case "$arch_arg" in
+      arm64|aarch64|ARM64) p4_arch=aarch64 ;;
+      x86_64|amd64|AMD64) p4_arch=x86_64 ;;
+      riscv64*) p4_arch=riscv64 ;;
+      *) p4_arch=$arch_arg ;;
+    esac
+  fi
+  p4_exe=''
+  p4_wcfg=n/a
+  case "$p4_os" in
+    windows)
+      p4_exe='.exe'
+      p4_wcfg=$win_config
+      p4_target="${p4_arch}-pc-windows-${win_abi}" ;;
+    macos) p4_target="${p4_arch}-apple-darwin" ;;
+    freebsd) p4_target="${p4_arch}-unknown-freebsd" ;;
+    openbsd) p4_target="${p4_arch}-unknown-openbsd" ;;
+    netbsd) p4_target="${p4_arch}-unknown-netbsd" ;;
+    simpleos)
+      case "$p4_arch" in
+        riscv64) p4_target="riscv64gc-unknown-simpleos" ;;
+        *) p4_target="${p4_arch}-unknown-simpleos" ;;
+      esac ;;
+    linux)
+      case "$p4_arch" in
+        riscv64) p4_target="riscv64gc-unknown-linux-gnu" ;;
+        *) p4_target="${p4_arch}-unknown-linux-gnu" ;;
+      esac ;;
+    *) p4_target="${p4_arch}-unknown-${p4_os}" ;;
+  esac
+  p4_xray=0
+  if [ "$backend" = "llvm" ]; then
+    case "${p4_plat}-${p4_arch}" in
+      darwin-aarch64|darwin-x86_64|linux-x86_64|linux-aarch64|windows-x86_64)
+        p4_xray=1 ;;
+    esac
+    case "${STAGE3_HOST_LIBC:-}:${STAGE3_RESOLVED_TARGET:-}:${target_arg:-}:${simulate_host:-}" in
+      *musl*) p4_xray=0 ;;
+    esac
+    if [ "$p4_xray" -eq 1 ] && [ -z "$simulate_host" ] && [ -z "${STAGE3_HOST_LIBC:-}" ] && [ "$p4_plat" = "linux" ]; then
+      if ldd --version 2>&1 | grep -qi musl; then
+        p4_xray=0
+      fi
+    fi
+  fi
+}
+
+resolve_needed_backends() {
+  case "$needed_backends" in
+    auto)
+      case "$p4_plat" in
+        darwin) printf 'c,wasm,vulkan,opencl,metal,lean,lua,vhdl\n' ;;
+        linux|windows) printf 'c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl\n' ;;
+        freebsd|openbsd|netbsd) printf 'c,wasm,vulkan,opencl,lean,lua,vhdl\n' ;;
+        *) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
+      esac ;;
+    all)
+      _rnb_all=''
+      for _rnb_pe in "$source_root"/src/plugins/backend_*/provider_entry.spl; do
+        [ -f "$_rnb_pe" ] || continue
+        _rnb_bdir=$(basename -- "$(dirname -- "$_rnb_pe")")
+        _rnb_short=${_rnb_bdir#backend_}
+        case "$_rnb_short" in
+          llvm|llvm_lib|native) continue ;;
+        esac
+        _rnb_all="${_rnb_all:+${_rnb_all},}${_rnb_short}"
+      done
+      if [ -z "$_rnb_all" ]; then
+        printf 'c,wasm,vulkan,cuda,hip,opencl,metal,lean,lua,vhdl\n'
+      else
+        printf '%s\n' "$_rnb_all"
+      fi ;;
+    none)
+      printf 'none\n' ;;
+    *)
+      _rnb_out=''
+      _rnb_old=$IFS
+      IFS=','
+      set -f
+      for _rnb_tok in $needed_backends; do
+        [ -n "$_rnb_tok" ] || continue
+        _rnb_short=${_rnb_tok#backend_}
+        case "$_rnb_short" in
+          llvm|llvm_lib|native)
+            echo "note: phase4 excludes static host CPU backend '$_rnb_tok' from dynlibs" >&2
+            continue ;;
+        esac
+        _rnb_out="${_rnb_out:+${_rnb_out},}${_rnb_tok}"
+      done
+      set +f
+      IFS=$_rnb_old
+      if [ -z "$_rnb_out" ]; then
+        printf 'none\n'
+      else
+        printf '%s\n' "$_rnb_out"
+      fi ;;
+  esac
+}
+
+if [ -z "$build_root_arg" ]; then
+  if [ -n "$output_arg" ]; then
+    build_root_arg=$output_arg
+  elif [ -n "$resume_admitted_dir" ]; then
+    build_root_arg=$resume_admitted_dir
+  else
+    build_root_arg="$source_root/build/phased-selfhost"
+  fi
+fi
+
+build_root=$(abs_path "$build_root_arg")
+source_root=$(abs_path "$source_root")
+case "$build_root" in */) [ "$build_root" != "/" ] && build_root=${build_root%/} ;; esac
+case "$source_root" in */) [ "$source_root" != "/" ] && source_root=${source_root%/} ;; esac
+
+resolve_p4_host
+resolved_needed_backends=$(resolve_needed_backends)
+p4_dir="$build_root/p4-from-p3b"
+p4_dbg_bin="$p4_dir/bin/simple-debug${p4_exe}"
+p4_rel_bin="$p4_dir/bin/simple${p4_exe}"
+p4_test_runner="$p4_dir/essentials/simple_test_runner${p4_exe}"
+p4_sanity_file="$p4_dir/p4a-sanity.status"
+p4_debug_stamp="$p4_dir/debug-build.cache-key"
+
+if [ -n "$runtime_path_arg" ]; then
+  runtime_path=$(abs_path "$runtime_path_arg")
+else
+  runtime_path="$build_root/seed/runtime"
+fi
+
+resolve_producer_bin() {
+  if [ -n "$p3b_bin_arg" ]; then
+    abs_path "$p3b_bin_arg"
+    return 0
+  fi
+  if [ -n "$p2_bin_arg" ]; then
+    abs_path "$p2_bin_arg"
+    return 0
+  fi
+  for _cand in \
+    "$build_root/phase3-b/simple${p4_exe}" \
+    "$build_root/stage2/simple${p4_exe}" \
+    "$source_root/bin/release/${p4_target}/simple${p4_exe}" \
+    "$source_root/bin/simple${p4_exe}"; do
+    if [ -x "$_cand" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  printf '%s\n' "$build_root/phase3-b/simple${p4_exe}"
+}
+
+producer_bin=$(resolve_producer_bin)
+
+validate_stage4_receipt() {
+  _vsr_path=$1
+  case "$_vsr_path" in
+    ./*) _vsr_path=${_vsr_path#./} ;;
+  esac
+  _vsr_path=$(abs_path "$_vsr_path")
+  if [ -n "$build_root" ] && [ -z "${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-}" ] && [ -d "$build_root" ]; then
+    _vsr_ext=$(CDPATH= cd -- "$build_root" 2>/dev/null && pwd -P) || _vsr_ext=''
+    if [ -n "$_vsr_ext" ] && [ "$_vsr_ext" != "/" ]; then
+      SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT=$_vsr_ext
+      export SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT
+    fi
+  fi
+  bootstrap_planner_v2_verify "$_vsr_path" "$repo_root" ||
+    policy_error "malformed-or-untrusted-planner-admission-v2"
+  _vsr_target=$(bootstrap_planner_v2_field target "$_vsr_path") || exit 64
+  _vsr_reason=$(bootstrap_planner_v2_field reason "$_vsr_path") || exit 64
+  bootstrap_planner_v2_reason_allowed "$_vsr_target" "$_vsr_reason" ||
+    policy_error "typed-reason-not-allowed-for-target: $_vsr_target:$_vsr_reason"
+  [ "$_vsr_target" = "//bootstrap:stage4" ] ||
+    policy_error "planner-admission-target-mismatch: expected //bootstrap:stage4, got $_vsr_target"
+  SIMPLE_BOOTSTRAP_REASON_RECEIPT=$_vsr_path
+  export SIMPLE_BOOTSTRAP_REASON_RECEIPT
+  validated_receipt_target=$_vsr_target
+  validated_receipt_reason=$_vsr_reason
+}
+
+if [ "$validate_bootstrap_receipt" -eq 1 ]; then
+  validate_stage4_receipt "$bootstrap_receipt"
+  echo "bootstrap-policy: receipt-valid target=$validated_receipt_target reason=$validated_receipt_reason execution=not-attempted"
+  exit 0
+fi
+
+build_delegate_args() {
+  _bda_phase=$1; shift
+  set -- "$@" "--phase=$_bda_phase" "--compile-mode=$compile_mode" "--p4-link-mode=one-binary" \
+    "--needed-backends=$resolved_needed_backends" "--backend=$backend" "--win-config=$win_config" \
+    "--composition=$composition" "--closure-budget=$closure_budget" \
+    "--p4-stage5-tools=$p4_stage5_tools" "--linker=$build_linker" "--non-interactive"
+  [ "$slim_acceptance" = "1" ] && set -- "$@" --with-slim-acceptance
+  [ "$slim_acceptance" = "0" ] && set -- "$@" --no-slim-acceptance
+  [ -n "$target_arg" ] && set -- "$@" "--target=$target_arg"
+  [ -n "$jobs" ] && set -- "$@" "--threads=$jobs"
+  set -- "$@" "--source-root=$source_root" "--build-root=$build_root" "--runtime-path=$runtime_path"
+  [ -n "$producer_bin" ] && set -- "$@" "--p3b-bin=$producer_bin"
+  [ -n "$backend_plugin" ] && set -- "$@" "--backend-plugin=$backend_plugin"
+  [ -n "$mem_guard" ] && set -- "$@" "--mem-guard=$mem_guard"
+  [ "$internal_linker_gate" = "1" ] && set -- "$@" --with-internal-linker-gate
+  [ "$internal_linker_gate" = "0" ] && set -- "$@" --no-internal-linker-gate
+  [ "$simulate_p4a_fail" -eq 1 ] && set -- "$@" --simulate-p4a-fail
+  [ -n "$simulate_host" ] && set -- "$@" "--simulate-host=$simulate_host"
+  "$@"
+}
+
+# --path-check: verify alive action traversal without building or hashing.
+if [ "$path_check" -eq 1 ]; then
+  _pc_phase_sel=p4
+  _pc_script=phase4.shs
+  _pc_phase=p4
+  if [ "$debug_only" -eq 1 ]; then
+    _pc_phase_sel=p4a
+  elif [ "$release_only" -eq 1 ]; then
+    _pc_phase_sel=p4b
+  fi
+  if [ "$from_p3" -eq 1 ]; then
+    _pc_script=phase3.shs
+    _pc_phase=p3
+  fi
+  _pc_out=''
+  _pc_rc=0
+  _pc_out=$(build_delegate_args "$_pc_phase_sel" sh "$script_dir/build-phase3-phase4.shs" --path-check 2>&1) || _pc_rc=$?
+  if [ "$_pc_rc" -ne 0 ]; then
+    [ -n "$_pc_out" ] && printf '%s\n' "$_pc_out"
+    exit "$_pc_rc"
+  fi
+  _pc_count=0
+  _pc_old=$IFS
+  IFS='
+'
+  for _pc_line in $_pc_out; do
+    case "$_pc_line" in
+      PATH_ACTION\|*)
+        _pc_rewritten=$(printf '%s\n' "$_pc_line" | sed "s/script=build-phase3-phase4\\.shs/script=$_pc_script/; s/|phase=p4|/|phase=$_pc_phase|/")
+        printf '%s\n' "$_pc_rewritten"
+        _pc_count=$((_pc_count + 1)) ;;
+    esac
+  done
+  IFS=$_pc_old
+  if [ "$release_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
+    printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=gpu-provider-dynload-registry|compile_mode=%s|link_mode=dynlib|xray=%s|release=0|status=ALIVE\n' \
+      "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode" "$p4_xray"
+    _pc_count=$((_pc_count + 1))
+  fi
+  if [ "$debug_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
+    printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=cli-lint-entry|compile_mode=%s|link_mode=one-binary|xray=0|release=1|status=ALIVE\n' \
+      "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode"
+    _pc_count=$((_pc_count + 1))
+  fi
+  printf 'PATH_SUMMARY|script=%s|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
+    "$_pc_script" "$p4_plat" "$p4_arch" "${target_arg:-$p4_target}" "$_pc_count"
+  exit 0
+fi
+
+# Compute content-keyed debug-skip key (source-tree content digest + compiler identity).
+compute_source_tree_digest() {
+  _cstd_tmp="${TMPDIR:-/tmp}/p4-src-manifest.$$"
+  : > "$_cstd_tmp" || return 1
+  if [ -e "$source_root/.git" ] && command -v git >/dev/null 2>&1 &&
+     git -C "$source_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$source_root" ls-files -s -- src > "$_cstd_tmp" 2>/dev/null || :
+    if [ -s "$_cstd_tmp" ]; then
+      _cstd_dirty="${TMPDIR:-/tmp}/p4-src-dirty.$$"
+      git -C "$source_root" -c core.quotePath=false status --porcelain --untracked-files=normal -- src > "$_cstd_dirty" 2>/dev/null || :
+      while IFS= read -r _cstd_line; do
+        [ -n "$_cstd_line" ] || continue
+        _cstd_rel=${_cstd_line#???}
+        case "$_cstd_rel" in
+          *' -> '*) _cstd_rel=${_cstd_rel##* -> } ;;
+        esac
+        _cstd_abs="$source_root/$_cstd_rel"
+        if [ -f "$_cstd_abs" ]; then
+          _cstd_fsha=$(host_sha256_file "$_cstd_abs" 2>/dev/null || printf unreadable)
+          printf 'DIRTY %s %s\n' "$_cstd_fsha" "$_cstd_rel" >> "$_cstd_tmp"
+        else
+          printf 'REMOVED %s\n' "$_cstd_rel" >> "$_cstd_tmp"
+        fi
+      done < "$_cstd_dirty"
+      rm -f "$_cstd_dirty"
+      _cstd_hex=$(host_sha256_file "$_cstd_tmp" 2>/dev/null) || { rm -f "$_cstd_tmp"; return 1; }
+      rm -f "$_cstd_tmp"
+      printf '%s\n' "$_cstd_hex"
+      return 0
+    fi
+  fi
+  if [ -d "$source_root/src" ]; then
+    _cstd_prefix="$source_root/"
+    find "$source_root/src" -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r _cstd_f; do
+      [ -n "$_cstd_f" ] || continue
+      _cstd_fsha=$(host_sha256_file "$_cstd_f" 2>/dev/null || printf unreadable)
+      printf '%s %s\n' "$_cstd_fsha" "${_cstd_f#"$_cstd_prefix"}"
+    done > "$_cstd_tmp"
+  else
+    printf 'no-src-tree\n' > "$_cstd_tmp"
+  fi
+  _cstd_hex=$(host_sha256_file "$_cstd_tmp" 2>/dev/null) || { rm -f "$_cstd_tmp"; return 1; }
+  rm -f "$_cstd_tmp"
+  printf '%s\n' "$_cstd_hex"
+}
+
+compute_debug_cache_key() {
+  _cdck_src=$(compute_source_tree_digest) || return 1
+  if [ -f "$producer_bin" ]; then
+    _cdck_comp=$(host_sha256_file "$producer_bin" 2>/dev/null || printf "unreadable:$producer_bin")
+  else
+    _cdck_comp="missing:$producer_bin"
+  fi
+  _cdck_rt="none"
+  for _cdck_rt_cand in "$runtime_path/libsimple_runtime.a" "$runtime_path/simple_runtime.lib"; do
+    if [ -f "$_cdck_rt_cand" ]; then
+      _cdck_rt=$(host_sha256_file "$_cdck_rt_cand" 2>/dev/null || printf "unreadable:$_cdck_rt_cand")
+      break
+    fi
+  done
+  _cdck_drv=$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)
+  _cdck_tmp="${TMPDIR:-/tmp}/p4-debug-key.$$"
+  {
+    printf 'schema=simple-phase4-debug-cache-v1\n'
+    printf 'source_digest=%s\n' "$_cdck_src"
+    printf 'compiler_sha256=%s\n' "$_cdck_comp"
+    printf 'runtime_sha256=%s\n' "$_cdck_rt"
+    printf 'target=%s\n' "${target_arg:-$p4_target}"
+    printf 'backend=%s\n' "$backend"
+    printf 'build_mode=%s\n' "$build_mode"
+    printf 'win_config=%s\n' "$win_config"
+    printf 'needed_backends=%s\n' "$resolved_needed_backends"
+    printf 'composition=%s\n' "$composition"
+    printf 'build_linker=%s\n' "$build_linker"
+    printf 'xray=%s\n' "$p4_xray"
+    printf 'backend_plugin=%s\n' "${backend_plugin:-none}"
+    printf 'p4_build_backend_dynlibs=%s\n' "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}"
+    printf 'p4_skip_plugin_builds=%s\n' "${SIMPLE_P4_SKIP_PLUGIN_BUILDS:-0}"
+    printf 'p4_dynlib_skip_builtins=%s\n' "${SIMPLE_P4_DYNLIB_SKIP_BUILTINS:-}"
+    printf 'stage4_include_plugins=%s\n' "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}"
+    printf 'driver_sha256=%s\n' "$_cdck_drv"
+  } > "$_cdck_tmp" || return 1
+  _cdck_key=$(host_sha256_file "$_cdck_tmp" 2>/dev/null) || { rm -f "$_cdck_tmp"; return 1; }
+  rm -f "$_cdck_tmp"
+  debug_source_digest=$_cdck_src
+  debug_compiler_sha256=$_cdck_comp
+  debug_cache_key=$_cdck_key
+}
+
+debug_cache_is_valid() {
+  [ "$from_p3" -eq 0 ] || return 1
+  [ "$debug_only" -eq 0 ] || return 1
+  [ "$release_only" -eq 0 ] || return 1
+  [ "$fresh_cache" -eq 0 ] || return 1
+  [ "$simulate_p4a_fail" -eq 0 ] || return 1
+  case "$invalidate_target" in 3|4|stage3|stage4|p3|p4|debug|all) return 1 ;; esac
+  [ -x "$p4_dbg_bin" ] || return 1
+  [ -f "$p4_sanity_file" ] || return 1
+  [ "$(cat "$p4_sanity_file" 2>/dev/null || true)" = "PASS" ] || return 1
+  [ -f "$p4_debug_stamp" ] || return 1
+  _dcv_recorded=$(sed -n 's/^cache_key=//p' "$p4_debug_stamp" | head -n 1)
+  [ -n "$_dcv_recorded" ] && [ "$_dcv_recorded" = "$debug_cache_key" ]
+}
+
+debug_source_digest=''
+debug_compiler_sha256=''
+debug_cache_key='not-computed'
+debug_cache_status='miss'
+if [ "$from_p3" -eq 1 ]; then
+  debug_cache_status='disabled-from-p3'
+elif [ "$debug_only" -eq 1 ] || [ "$release_only" -eq 1 ]; then
+  debug_cache_status='not-applicable'
+fi
+
+need_debug_cache_key=0
+if [ "$dry_run" -eq 1 ]; then
+  if [ "$from_p3" -eq 0 ] && [ "$debug_only" -eq 0 ] && [ "$release_only" -eq 0 ] &&
+     [ "$fresh_cache" -eq 0 ] && [ "$simulate_p4a_fail" -eq 0 ] &&
+     [ -x "$p4_dbg_bin" ] && [ -f "$p4_debug_stamp" ] &&
+     [ "$(cat "$p4_sanity_file" 2>/dev/null || true)" = "PASS" ]; then
+    case "$invalidate_target" in
+      3|4|stage3|stage4|p3|p4|debug|all) ;;
+      *) need_debug_cache_key=1 ;;
+    esac
+  fi
+elif [ "$release_only" -eq 0 ]; then
+  need_debug_cache_key=1
+fi
+
+if [ "$need_debug_cache_key" -eq 1 ]; then
+  compute_debug_cache_key || arg_error "cannot compute phase4 debug cache key (missing sha256 tool)"
+  if [ "$from_p3" -eq 0 ] && [ "$debug_only" -eq 0 ] && debug_cache_is_valid; then
+    debug_cache_status='hit'
+  fi
+fi
+
+if [ "$dry_run" -eq 1 ]; then
+  _dr_phase=p4
+  if [ "$debug_only" -eq 1 ]; then
+    _dr_phase=p4a
+  elif [ "$release_only" -eq 1 ] || [ "$debug_cache_status" = "hit" ]; then
+    _dr_phase=p4b
+  fi
+  _dr_rc=0
+  _dr_out=$(build_delegate_args "$_dr_phase" sh "$script_dir/build-phase3-phase4.shs" --dry-run 2>&1) || _dr_rc=$?
+  if [ "$_dr_rc" -ne 0 ]; then
+    printf '%s\n' "$_dr_out" >&2
+    exit "$_dr_rc"
+  fi
+  printf 'PHASE4_PLAN|from_p3=%s|debug_only=%s|release_only=%s|build_mode=%s|compile_mode=%s|backend=%s|link_mode=%s|needed_backends=%s|debug_cache_status=%s|debug_cache_key=%s|produce_receipt=%s|bootstrap_receipt=%s\n' \
+    "$from_p3" "$debug_only" "$release_only" "$build_mode" "$compile_mode" "$backend" \
+    "$link_mode" "$resolved_needed_backends" "$debug_cache_status" "$debug_cache_key" \
+    "${produce_receipt:-none}" "${bootstrap_receipt:-none}"
+  printf '%s\n' "$_dr_out"
+  print_p4_cmd() { printf 'PHASE4_CMD|%s\n' "$*"; }
+  build_delegate_args "$_dr_phase" print_p4_cmd sh "$script_dir/build-phase3-phase4.shs"
+  if [ "$release_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
+    printf 'PHASE4_CMD|sh %s/scripts/check/check-gpu-provider-dynload-registry.shs\n' "$repo_root"
+  fi
+  if [ "$debug_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
+    printf 'PHASE4_CMD|%s lint %s/src/app/cli/lint_entry.spl\n' "$p4_rel_bin" "$source_root"
+  fi
+  if [ -n "$produce_receipt" ]; then
+    printf 'PHASE4_CMD|sh %s/scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs --target=//bootstrap:stage4 --reason=%s --planner-backend=%s --parent-compiler=%s --bootstrap-output=%s --out=%s/managed-stage4-planner-admission-v2.env\n' \
+      "$repo_root" "$produce_receipt" "$backend" "$producer_bin" "$build_root" "$build_root"
+  fi
+  exit 0
+fi
+
+# Live execution environment setup
+if [ -r "$repo_root/scripts/setup/host-env.shs" ]; then
+  if . "$repo_root/scripts/setup/host-env.shs" 2>/dev/null; then
+    host_env_apply_path
+  fi
+fi
+
+live_os=$(host_os 2>/dev/null || printf unknown)
+if [ "$live_os" = "windows" ]; then
+  if [ -r "$script_dir/bootstrap-windows-cl-mode.shs" ]; then
+    . "$script_dir/bootstrap-windows-cl-mode.shs"
+    bootstrap_windows_preserve_cl_mode
+  fi
+  export SIMPLE_WINDOWS_ABI="$win_abi"
+  export SIMPLE_WIN_CONFIG="$win_config"
+fi
+
+[ -n "$max_rss_kib" ] && export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB="$max_rss_kib"
+[ -n "$rss_cap_mode" ] && export SIMPLE_BOOTSTRAP_RSS_CAP_MODE="$rss_cap_mode"
+if [ -n "$timeout_seconds" ]; then
+  export COMPILER_BUILD_TIMEOUT_SECONDS="$timeout_seconds"
+  export BOOTSTRAP_LOGGED_PROCESS_TIMEOUT_SECONDS="$timeout_seconds"
+fi
+[ -n "$cache_dir_arg" ] && export SIMPLE_NATIVE_BUILD_CACHE_DIR="$cache_dir_arg"
+
+# Receipt admission validation (when --bootstrap-receipt or ambient SIMPLE_BOOTSTRAP_REASON_RECEIPT is set).
+effective_receipt=${bootstrap_receipt:-${SIMPLE_BOOTSTRAP_REASON_RECEIPT:-}}
+if [ -n "$effective_receipt" ]; then
+  validate_stage4_receipt "$effective_receipt"
+fi
+
+if [ -n "$produce_receipt" ] && [ -z "$effective_receipt" ]; then
+  managed_receipt="$build_root/managed-stage4-planner-admission-v2.env"
+  mkdir -p "$build_root" || exit 1
+  if ! env "SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT=${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-$build_root}" \
+    sh "$repo_root/scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs" \
+    "--target=//bootstrap:stage4" \
+    "--reason=$produce_receipt" \
+    "--planner-backend=$backend" \
+    "--parent-compiler=$producer_bin" \
+    "--bootstrap-output=$build_root" \
+    "--out=$managed_receipt"; then
+    policy_error "could-not-produce-stage4-planner-admission"
+  fi
+  validate_stage4_receipt "$managed_receipt"
+fi
+
+# Cache clean / invalidation
+if [ "$fresh_cache" -eq 1 ]; then
+  rm -rf "$p4_dir/cli-debug" "$p4_dir/dynlibs-debug" "$p4_dir/cli-release" "$p4_dir/dynlibs-release"
+  rm -f "$p4_dbg_bin" "$p4_rel_bin" "$p4_sanity_file" "$p4_debug_stamp"
+elif [ "$clean_release" -eq 1 ]; then
+  rm -rf "$p4_dir/cli-release" "$p4_dir/dynlibs-release"
+  rm -f "$p4_rel_bin"
+fi
+case "$invalidate_target" in
+  3|4|stage3|stage4|p3|p4|debug|all) rm -f "$p4_debug_stamp" ;;
+esac
+
+run_p4a_gpu_dynload_check() {
+  [ "$no_verify" -eq 0 ] || return 0
+  [ "${SIMPLE_P4_SKIP_GPU_DYNLOAD_CHECK:-0}" != "1" ] || return 0
+  _gp_check="$repo_root/scripts/check/check-gpu-provider-dynload-registry.shs"
+  [ -f "$_gp_check" ] || return 0
+  _gp_run=0
+  if [ "${SIMPLE_P4_FORCE_GPU_DYNLOAD_CHECK:-0}" = "1" ]; then
+    _gp_run=1
+  elif [ "$live_os" = "linux" ] && command -v cc >/dev/null 2>&1 &&
+       [ -f "$source_root/src/runtime/runtime_native.c" ]; then
+    _gp_run=1
+  fi
+  if [ "$_gp_run" -eq 1 ]; then
+    echo "=== [P4a:gpu-provider-dynload-registry] Running check-gpu-provider-dynload-registry.shs ==="
+    if ! sh "$_gp_check"; then
+      mkdir -p "$p4_dir"
+      printf 'FAIL\n' > "$p4_sanity_file"
+      echo "ERROR: [G-P4A-DYN-SPY-SANITY] gpu provider dynload registry check failed; blocking Phase 4b" >&2
+      return 1
+    fi
+  else
+    echo "=== [P4a:gpu-provider-dynload-registry] SKIP (host=$live_os; ELF cc + src/runtime/runtime_native.c not present) ==="
+  fi
+  return 0
+}
+
+write_debug_cache_stamp() {
+  _wdcs_gpu_checked=0
+  if [ "$no_verify" -eq 0 ] && [ "${SIMPLE_P4_SKIP_GPU_DYNLOAD_CHECK:-0}" != "1" ]; then
+    _wdcs_gpu_checked=1
+  fi
+  mkdir -p "$p4_dir" || return 1
+  _wdcs_tmp="$p4_debug_stamp.tmp.$$"
+  {
+    printf 'schema=simple-phase4-debug-cache-v1\n'
+    printf 'cache_key=%s\n' "$debug_cache_key"
+    printf 'source_digest=%s\n' "$debug_source_digest"
+    printf 'compiler_bin=%s\n' "$producer_bin"
+    printf 'compiler_sha256=%s\n' "$debug_compiler_sha256"
+    printf 'target=%s\n' "${target_arg:-$p4_target}"
+    printf 'backend=%s\n' "$backend"
+    printf 'build_mode=%s\n' "$build_mode"
+    printf 'win_config=%s\n' "$win_config"
+    printf 'needed_backends=%s\n' "$resolved_needed_backends"
+    printf 'composition=%s\n' "$composition"
+    printf 'build_linker=%s\n' "$build_linker"
+    printf 'gpu_dynload_checked=%s\n' "$_wdcs_gpu_checked"
+  } > "$_wdcs_tmp" || { rm -f "$_wdcs_tmp"; return 1; }
+  mv -f "$_wdcs_tmp" "$p4_debug_stamp" || { rm -f "$_wdcs_tmp"; return 1; }
+}
+
+# Execute P4a (debug compiler + debug backend dynlibs + sanity gate + GPU dynload check)
+if [ "$release_only" -eq 0 ]; then
+  if [ "$debug_cache_status" = "hit" ]; then
+    echo "=== [P4a:cache-hit] Skipping debug build (content-keyed key=$debug_cache_key) ==="
+    if [ "$no_verify" -eq 0 ]; then
+      run_p4a_gpu_dynload_check || exit $?
+      _hit_gpu=$(sed -n 's/^gpu_dynload_checked=//p' "$p4_debug_stamp" 2>/dev/null | head -n 1)
+      if [ "$_hit_gpu" != "1" ]; then
+        write_debug_cache_stamp || exit 1
+      fi
+    fi
+  else
+    # Drop the old stamp first: a failed P4a must never leave a stamp that
+    # matches a different (partially rebuilt) simple-debug.
+    rm -f "$p4_debug_stamp"
+    build_delegate_args p4a sh "$script_dir/build-phase3-phase4.shs" || exit $?
+    run_p4a_gpu_dynload_check || exit $?
+    write_debug_cache_stamp || exit 1
+  fi
+fi
+
+# Stop here if --debug-only (e.g., invoked by phase3.shs)
+if [ "$debug_only" -eq 1 ]; then
+  exit 0
+fi
+
+# Execute P4b (release compiler + release backend dynlibs + simple_test_runner/Stage-5 tools)
+if [ "$simulate_p4a_fail" -eq 1 ]; then
+  echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity failure; blocking Phase 4b" >&2
+  exit 1
+fi
+if [ "$release_only" -eq 1 ]; then
+  _p4a_cur=''
+  [ -f "$p4_sanity_file" ] && _p4a_cur=$(cat "$p4_sanity_file" 2>/dev/null || true)
+  if [ "$_p4a_cur" = "FAIL" ]; then
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] prior Phase 4a sanity gate FAILED; blocking Phase 4b" >&2
+    exit 1
+  fi
+  if [ -z "${SIMPLE_P4B_REQUIRE_P4A_PASS+x}" ]; then
+    export SIMPLE_P4B_REQUIRE_P4A_PASS=0
+  fi
+fi
+
+build_delegate_args p4b sh "$script_dir/build-phase3-phase4.shs" || exit $?
+
+# Verify simple_test_runner built in P4b
+if [ "${SIMPLE_P4_SKIP_ESSENTIALS_CHECK:-0}" != "1" ]; then
+  [ -x "$p4_test_runner" ] || {
+    echo "ERROR: [P4b] missing executable simple_test_runner at $p4_test_runner" >&2
+    exit 1
+  }
+fi
+
+# Provenance next to the release CLI (consumed by phase5 / check-bootstrap-essential-apps.shs).
+write_release_provenance() {
+  _wrp_out="$p4_rel_bin.provenance.env"
+  _wrp_tmp="$_wrp_out.tmp.$$"
+  _wrp_bin_sha=$(host_sha256_file "$p4_rel_bin" 2>/dev/null || true)
+  if [ -z "$_wrp_bin_sha" ]; then
+    echo "ERROR: [P4b:provenance] cannot hash release binary $p4_rel_bin; refusing to write provenance.env" >&2
+    rm -f "$_wrp_out"
+    return 1
+  fi
+  # Record the inputs that built THIS release binary (P4b runs on every path,
+  # including --release-only where the debug cache key is never computed).
+  _wrp_src=$(compute_source_tree_digest) || { echo "ERROR: [P4b:provenance] cannot compute source digest" >&2; return 1; }
+  if [ -f "$producer_bin" ]; then
+    _wrp_prod=$(host_sha256_file "$producer_bin" 2>/dev/null || printf "unreadable:$producer_bin")
+  else
+    _wrp_prod="missing:$producer_bin"
+  fi
+  {
+    printf 'schema=simple-phase4-provenance-v1\n'
+    printf 'binary=%s\n' "$p4_rel_bin"
+    printf 'binary_sha256=%s\n' "$_wrp_bin_sha"
+    printf 'source_head=%s\n' "$(git -C "$source_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+    printf 'source_digest=%s\n' "$_wrp_src"
+    printf 'producer=%s\n' "$producer_bin"
+    printf 'producer_sha256=%s\n' "$_wrp_prod"
+    printf 'driver_sha256=%s\n' "$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)"
+    printf 'backend=%s\ntarget=%s\nbuild_mode=%s\nneeded_backends=%s\n' "$backend" "${target_arg:-$p4_target}" "$build_mode" "$resolved_needed_backends"
+  } > "$_wrp_tmp" && mv -f "$_wrp_tmp" "$_wrp_out" || { rm -f "$_wrp_tmp"; return 1; }
+}
+if [ -f "$p4_rel_bin" ]; then write_release_provenance || exit 1; fi
+
+# In-CLI lint gate (src/app/cli/lint_entry.spl)
+if [ "$no_verify" -eq 0 ] && [ "${SIMPLE_P4_SKIP_LINT:-0}" != "1" ] &&
+   [ -f "$source_root/src/app/cli/lint_entry.spl" ]; then
+  [ -x "$p4_rel_bin" ] || {
+    echo "ERROR: [P4b:lint] release CLI missing or not executable: $p4_rel_bin" >&2
+    exit 1
+  }
+  echo "=== [P4b:lint] Verifying in-CLI lint ($source_root/src/app/cli/lint_entry.spl) ==="
+  SIMPLE_LIB="$source_root/src" "$p4_rel_bin" lint --help >/dev/null || {
+    echo "ERROR: [P4b:lint] simple lint --help failed" >&2
+    exit 1
+  }
+  SIMPLE_LIB="$source_root/src" "$p4_rel_bin" lint "$source_root/src/app/cli/lint_entry.spl" || {
+    echo "ERROR: [P4b:lint] simple lint src/app/cli/lint_entry.spl failed" >&2
+    exit 1
+  }
+fi
+
+exit 0

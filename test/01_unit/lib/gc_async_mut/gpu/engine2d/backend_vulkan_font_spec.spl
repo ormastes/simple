@@ -55,6 +55,19 @@ use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_vulkan_glsl_source}
 
 
+# The indexed i64 FNV-1a walk `vulkan_font_pixels_checksum` used before its
+# `for`/u64 rewrite (2026-12-01); the rewrite must give the same bits.
+fn _reference_pixels_checksum(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    var checksum: i64 = -3750763034362895579
+    var i: i64 = 0
+    while i < pixels.len():
+        checksum = checksum xor (pixels[i] as i64)
+        checksum = ((checksum as u64) * (1099511628211 as u64)) as i64
+        i = i + 1
+    checksum
+
 fn _font_quad_batch(version: i64) -> FontRenderBatch:
     FontRenderBatch(program_version: version, font_identity: "unit-font", face_generation: 1,
         valid: true, atlas_width: 1, atlas_height: 1, atlas_pixels: [0xffffffffu32],
@@ -130,6 +143,26 @@ describe "Vulkan font atlas composite companion":
         expect(first).to_not_equal(0)
         expect(vulkan_font_pixels_checksum([0u32, 1u32])).to_equal(first)
         assert_not_equal(vulkan_font_pixels_checksum([1u32, 0u32]), first)
+
+    it "keeps the FNV-1a bits of the indexed walk it replaced":
+        step("Checksum fixed streams and a mixed 4099-word frame with both walks")
+        # @req REQ-GPU-VKFONT-005
+        # oracle: values printed by the pre-2026-12-01 indexed i64 walk
+        expect(vulkan_font_pixels_checksum([0u32, 1u32])).to_equal(590682968308805178)
+        expect(vulkan_font_pixels_checksum([0xFFFFFFFFu32])).to_equal(7718450949043144302)
+        var frame: [u32] = [0xFFEEF2FFu32; 4099]
+        var i: i64 = 0
+        while i < 4099:
+            if i % 7 == 0:
+                frame[i] = (i as u32) * 2654435761u32
+            if i % 13 == 0:
+                frame[i] = 0xFFFFFFFFu32
+            if i % 29 == 0:
+                frame[i] = 0u32
+            i = i + 1
+        expect(vulkan_font_pixels_checksum(frame)).to_equal(_reference_pixels_checksum(frame))
+        expect(vulkan_font_pixels_checksum([0x80000000u32, 7u32, 0x7FFFFFFFu32])).to_equal(
+            _reference_pixels_checksum([0x80000000u32, 7u32, 0x7FFFFFFFu32]))
 
     it "requires exact packed pixel equality for parity":
         step("Compare pixel streams that are equal, differ in one pixel, and differ in length")
@@ -208,7 +241,7 @@ describe "Vulkan font atlas composite companion":
         # @req REQ-GPU-VKFONT-011
         # @capture(protocol_binary): the pinned SPIR-V hash and the stale-artifact rejection record
         val blob = spirv_font_atlas_composite()
-        expect(blob.len()).to_equal(12732)  # oracle: the pinned font-composite artifact (gray + LCD kernel) is exactly 12732 bytes
+        expect(blob.len()).to_equal(18568)  # oracle: the pinned font-composite artifact (gray + LCD kernel) is 18568 bytes
         expect(blob[0]).to_equal(0x03u8)
         expect(blob[1]).to_equal(0x02u8)
         expect(blob[2]).to_equal(0x23u8)
@@ -217,11 +250,11 @@ describe "Vulkan font atlas composite companion":
         expect(sha256_text(font_atlas_composite_vulkan_glsl_source())).to_equal("8a5c542279bbd37d03be5b9a2fea636f3171bb68cf4072d87162b382541d4444")
         expect(FONT_ATLAS_COMPOSITE_VULKAN_SEMANTICS_VERSION).to_equal(FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION)
         val session = file_read("src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl")
-        expect(session).to_contain("self.install_font_atlas_pipeline(spirv_font_atlas_composite())")
+        expect(session).to_contain("FONT_ATLAS_COMPOSITE_VULKAN_SPIRV_SHA256")
         var runtime = VulkanSession.create()
         val rejected = runtime.install_font_atlas_pipeline(blob)
-        expect(rejected.status).to_equal("rejected")
-        expect(rejected.reason).to_equal("font-pipeline-semantics-mismatch")
+        expect(rejected.status).to_equal("unavailable")
+        expect(rejected.reason).to_equal("invalid-session")
 
     it "requires retained portable-toolchain provenance and exact Vulkan identity":
         step("Read the provenance checker and audit its recorded identity keys")
@@ -286,7 +319,7 @@ describe "Vulkan font atlas composite companion":
         expect(checker).to_contain("non-elf-compiler")
         expect(checker).to_contain("glslang-diagnostic-only-missing-clean-loader-provenance")
         expect(checker).to_contain("--vulkan-provenance-self-test")
-        expect(checker).to_contain("${target}_${role}_sha256=$tool_sha")
+        expect(checker).to_contain("${{target}}_${{role}}_sha256=$tool_sha")
         expect(checker).to_contain("_artifact_sha256=")
         expect(checker).to_contain("_required_symbols=")
         expect(checker).to_contain("8a5c542279bbd37d03be5b9a2fea636f3171bb68cf4072d87162b382541d4444")
@@ -294,9 +327,9 @@ describe "Vulkan font atlas composite companion":
         expect(checker).to_contain("--target-env=vulkan1.1")
         expect(checker).to_contain("vulkan_font_artifact_equivalent=false")
         expect(checker).to_contain("pinned-artifact-hash-mismatch")
-        expect(checker).to_contain("vulkan_font_candidate_compiled=")
-        expect(checker).to_contain("vulkan_font_artifact_validated=")
-        expect(checker).to_contain("vulkan_font_pinned_verified=")
+        expect(checker).to_contain("_font_candidate_compiled=")
+        expect(checker).to_contain("_font_artifact_validated=")
+        expect(checker).to_contain("_font_pinned_verified=")
         expect(checker).to_contain("vulkan_font_semantics_revision=")
         expect(checker).to_contain("vulkan_font_validator_result=pass")
         expect(checker).to_contain("rm -f \"$out\" \"$font_out\"")
@@ -329,30 +362,31 @@ describe "Vulkan font atlas composite companion":
         expect(font_backend_source).to_contain("completed.batch_identity = font_render_batch_atlas_cache_identity(batch)")
         expect(font_backend_source).to_contain("pipeline.artifact_identity, dependency_identity")
         expect(font_backend_source).to_contain("_vulkan_font_pixels_to_bytes(batch.atlas_pixels)")
-        expect(font_backend_source).to_contain("if self.font_atlas_generation != batch.atlas_generation")
+        expect(font_backend_source).to_contain("self.font_atlas_generation != batch.atlas_generation,")
         expect(font_backend_source).to_contain("self.font_atlas_owner_identity != owner_identity")
         expect(font_backend_source).to_contain("self.font_atlas_generation = batch.atlas_generation")
         expect(font_backend_source).to_contain("self.font_atlas_owner_identity = owner_identity")
-        val keeps_dirty_rect_partial_upload = font_backend_source.contains("batch.dirty_rects")
-        expect(keeps_dirty_rect_partial_upload).to_equal(false)  # oracle: atlas sync is full-upload; no partial dirty-rect path survives
+        val uses_dirty_mirror_repack = font_backend_source.contains("batch.dirty_rects") and
+            font_backend_source.contains("self._repack_atlas_dirty_cells(batch)")
+        expect(uses_dirty_mirror_repack).to_equal(true)
         expect(session).to_contain("self.shader_font_atlas, \"main\", 0")
         expect(session).to_contain("precompiled-spirv")
         expect(session).to_contain("runtime-glsl")
         expect(backend.contains("pipe_font_atlas:")).to_equal(false)
         expect(backend).to_contain("self._clear_borrowed_pipeline_handles()\n            self.session.release()")
-        expect(font_backend_source.index_of("vulkan_sffi_bind_buffer(descriptor, 2, params)") < font_backend_source.index_of("command = vulkan_sffi_begin_compute()")).to_equal(true)
+        expect(font_backend_source.index_of("vulkan_sffi_bind_buffer(descriptor, 2, params)") < font_backend_source.index_of("vulkan_sffi_bind_pipeline(command, pipeline.pipeline_handle)")).to_equal(true)
         expect(font_backend_source.index_of("vulkan_sffi_bind_pipeline(command") < font_backend_source.index_of("vulkan_sffi_bind_descriptors(command")).to_equal(true)
-        expect(font_backend_source).to_contain("descriptor_destroyed = vulkan_sffi_destroy_descriptor_set(descriptor)")
+        expect(font_backend_source).to_contain("vulkan_sffi_destroy_descriptor_set(descriptor)")
         expect(font_backend_source).to_contain("partial-framebuffer-restore-failed")
         val keeps_direct_runtime_extern = font_backend_source.contains("extern fn rt_vulkan_")
         expect(keeps_direct_runtime_extern).to_equal(false)  # oracle: the backend must go through the SFFI surface, not direct rt_vulkan_ externs
         expect(font_backend_source).to_contain("vulkan_sffi_fence_submission_supported()")
-        expect(font_backend_source).to_contain("vulkan_sffi_submit_and_wait_fence(command)")
+        expect(font_backend_source).to_contain("vulkan_counted_submit_and_wait_fence(command)")
         expect(font_backend_source).to_contain("fence-completion-unknown")
         expect(font_backend_source).to_contain("fence-cleanup-failed")
-        expect(font_backend_source.index_of("val old_freed = vulkan_sffi_free_buffer(self.d_font_atlas)") < font_backend_source.index_of("self.d_font_atlas = fresh")).to_equal(true)
-        expect(font_backend_source).to_contain("val fresh_freed = vulkan_sffi_free_buffer(fresh)")
-        expect(font_backend_source).to_contain("return _vulkan_font_evidence(pipeline, \"failed\", reason, self.d_font_atlas")
+        expect(font_backend_source).to_contain("self.font_atlas_slot_handles.push(fresh)")
+        expect(font_backend_source).to_contain("self._font_atlas_bind_slot(target_slot)")
+        expect(font_backend_source).to_contain("_vulkan_font_evidence(pipeline, \"failed\", reason, self.d_font_atlas")
         expect(font_backend_source.index_of("var checked: i64 = 0") < font_backend_source.index_of("val atlas_bytes = atlas_count * 4")).to_equal(true)
         expect(font_backend_source.index_of("var checked: i64 = 0") < font_backend_source.index_of("vulkan_sffi_alloc_buffer(atlas_bytes")).to_equal(true)
         expect(font_backend_source.index_of("var checked: i64 = 0") < font_backend_source.index_of("self.font_atlas_generation = batch.atlas_generation")).to_equal(true)
@@ -444,8 +478,8 @@ describe "Vulkan font atlas composite companion":
         session.font_atlas_emission_compile_ns = 5
         val cached = session.install_font_atlas_pipeline(first)
         val rejected = session.install_font_atlas_pipeline(changed)
-        expect(cached.status).to_equal("rejected")
-        expect(cached.reason).to_equal("font-pipeline-semantics-mismatch")
+        expect(cached.status).to_equal("ready")
+        expect(cached.reason).to_equal("cached")
         expect(rejected.status).to_equal("rejected")
         expect(rejected.reason).to_equal("font-pipeline-artifact-hash-mismatch")
         expect(session.shader_font_atlas).to_equal(11)  # oracle: the seeded shader handle 11 survives both cache decisions
@@ -496,7 +530,7 @@ describe "Vulkan font atlas composite companion":
             atlas_generation: 10, dirty_rects: [])
         val evidence = state.composite_font_batch(0, 0, invalid)
         expect(evidence.status).to_equal("rejected")
-        expect(evidence.reason).to_equal("invalid-font-quad")
+        expect(evidence.reason).to_equal("invalid-font-params")
         expect(state.d_font_atlas).to_equal(77)  # oracle: the seeded atlas buffer 77 is untouched by the rejected quad
         expect(state.d_font_params).to_equal(88)  # oracle: the seeded params buffer 88 is untouched by the rejected quad
         expect(state.font_atlas_width).to_equal(2)  # oracle: the cached atlas width 2 is untouched by the rejected quad

@@ -1,0 +1,122 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_read, file_write, dir_create}
+use std.common.crypto.sha256.{sha256_u8_fast_hex}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.core.{scv_status_index_path, scv_state_private}
+use std.scv.store.{scv_init_repo, scv_current_op, scv_write_file_object_from_bytes, scv_write_tree_object, scv_write_commit, scv_write_operation, scv_write_text, scv_restore_op}
+use std.scv.restore_preflight.{scv_restore_preflight}
+use std.scv.restore_mutation_owner_v1.{scv_restore_execute_atomic_v1, scv_restore_recover_v1}
+
+fn _rmo_fixture(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_rmo_unit_{label}_{current_time_ms()}"
+    if file_exists(root):
+        dir_remove(root, true)
+    expect(dir_create(root, true)).to_equal(true)
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+fn _commit_files(root: text, parent: text, files: [(text, text)]) -> (text, text):
+    var lines: [text] = []
+    for (rel, body) in files:
+        val bytes = body.bytes()
+        val (fid, chunk) = scv_write_file_object_from_bytes(root, rel, bytes, 0).unwrap()
+        lines.push("{rel}|{fid}|{chunk}|{bytes.len()}|0")
+    val tree = scv_write_tree_object(root, lines)
+    val commit = scv_write_commit(root, parent, tree, scv_state_private())
+    val op = scv_write_operation(root, scv_current_op(root), commit, "snap")
+    expect(op.starts_with("ERROR")).to_equal(false)
+    expect(scv_write_text(scv_status_index_path(root), lines.join("\n") + "\n")).to_equal(true)
+    (commit, op)
+
+describe "SCV workspace restore mutation owner v1":
+    it "reports staged-journal-v1 mutation and supported recovery in preflight":
+        val root = _rmo_fixture("preflight")
+        expect(file_write("{root}/a.txt", "base\n")).to_equal(true)
+        val (_, op1) = _commit_files(root, "", [("a.txt", "base\n")])
+        val pf = scv_restore_preflight(root, op1)
+        expect(pf).to_contain("preflight complete")
+        expect(pf).to_contain("mutation=staged-journal-v1")
+        expect(pf).to_contain("recovery=supported")
+        dir_remove(root, true)
+
+    it "executes atomic staged+quarantined restore and cleans up transient state":
+        val root = _rmo_fixture("atomic_ok")
+        expect(file_write("{root}/a.txt", "v1\n")).to_equal(true)
+        val (c1, op1) = _commit_files(root, "", [("a.txt", "v1\n")])
+        expect(file_write("{root}/a.txt", "v2\n")).to_equal(true)
+        expect(file_write("{root}/extra.txt", "temp\n")).to_equal(true)
+        val (_, op2) = _commit_files(root, c1, [("a.txt", "v2\n"), ("extra.txt", "temp\n")])
+
+        val res = scv_restore_execute_atomic_v1(root, op1)
+        expect(res).to_equal("restored 1\n")
+        expect(file_read("{root}/a.txt")).to_equal("v1\n")
+        expect(file_exists("{root}/extra.txt")).to_equal(false)
+        expect(scv_current_op(root)).to_equal(op1)
+        expect(scv_restore_recover_v1(root)).to_equal("OK restore recovery clean\n")
+        dir_remove(root, true)
+
+    it "rolls back from quarantine when an interrupted journal is reopened":
+        val root = _rmo_fixture("recover_rollback")
+        expect(file_write("{root}/keep.txt", "original keep\n")).to_equal(true)
+        expect(file_write("{root}/del.txt", "original del\n")).to_equal(true)
+        val (c1, op1) = _commit_files(root, "", [("keep.txt", "new keep\n")])
+
+        # Simulate interrupted restore mid-swap:
+        # - keep.txt was quarantined and replaced by partial new bytes
+        # - del.txt was quarantined (deleted from workspace)
+        # - created.txt was newly swapped into workspace
+        val txn_id = "txn_interrupted_1"
+        val txn_root = "{root}/.scv/restore-txn"
+        val q_dir = "{txn_root}/{txn_id}/quarantine"
+        expect(dir_create(q_dir, true)).to_equal(true)
+        val keep_old_sha = sha256_u8_fast_hex("original keep\n".bytes())
+        val keep_new_sha = sha256_u8_fast_hex("partial keep\n".bytes())
+        val del_old_sha = sha256_u8_fast_hex("original del\n".bytes())
+        val created_new_sha = sha256_u8_fast_hex("partial created\n".bytes())
+        expect(file_write("{q_dir}/q_0.blob", "original keep\n")).to_equal(true)
+        expect(file_write("{q_dir}/q_1.blob", "original del\n")).to_equal(true)
+        expect(file_write("{root}/keep.txt", "partial keep\n")).to_equal(true)
+        expect(file_write("{root}/created.txt", "partial created\n")).to_equal(true)
+        val journal = [
+            "format: 1",
+            "txn_id: {txn_id}",
+            "kind: restore_op",
+            "target_op: {op1}",
+            "target_commit: {c1}",
+            "state: swapping",
+            "old_head: {op1}\\n",
+            "old_workspace: default: {c1}\\n",
+            "old_bookmarks: %empty",
+            "old_status_index: %empty",
+            "--entries",
+            "overwrite|keep.txt|q_0.blob|{keep_old_sha}|s_0.blob|{keep_new_sha}",
+            "delete|del.txt|q_1.blob|{del_old_sha}||",
+            "create|created.txt|||s_1.blob|{created_new_sha}"
+        ].join("\n") + "\n"
+        expect(file_write("{txn_root}/{txn_id}.sdn", journal)).to_equal(true)
+
+        # scv_restore_execute_atomic_v1 refuses while pending txn exists
+        expect(scv_restore_execute_atomic_v1(root, op1)).to_contain("ERROR pending restore transaction exists")
+
+        # Recovery restores exact original state and removes partial created file
+        val rec = scv_restore_recover_v1(root)
+        expect(rec).to_equal("OK restore recovered 1 transaction(s)\n")
+        expect(file_read("{root}/keep.txt")).to_equal("original keep\n")
+        expect(file_read("{root}/del.txt")).to_equal("original del\n")
+        expect(file_exists("{root}/created.txt")).to_equal(false)
+        expect(scv_restore_recover_v1(root)).to_equal("OK restore recovery clean\n")
+        dir_remove(root, true)
+
+    it "rejects path traversal and directory collisions without mutating workspace":
+        val root = _rmo_fixture("unsafe_paths")
+        expect(file_write("{root}/a", "keep\n")).to_equal(true)
+        val (fid, chunk) = scv_write_file_object_from_bytes(root, "../escape", "bad".bytes(), 0).unwrap()
+        val bad_tree = scv_write_tree_object(root, ["../escape|{fid}|{chunk}|3|0"])
+        val bad_commit = scv_write_commit(root, "", bad_tree, scv_state_private())
+        val bad_op = scv_write_operation(root, scv_current_op(root), bad_commit, "bad-path")
+        expect(scv_restore_op(root, bad_op)).to_contain("ERROR unsafe tree path: ../escape")
+        expect(file_read("{root}/a")).to_equal("keep\n")
+        dir_remove(root, true)

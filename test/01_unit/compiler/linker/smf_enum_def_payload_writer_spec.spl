@@ -1,0 +1,79 @@
+"""SMF enum record v2 writer — payload metadata is serialized, not names only.
+
+Pins bug smf_enum_def_serializes_variant_names_only_2026-08-21 at the one SMF
+enum codec that still exists at tip (`serialize_enum_placeholder`). The reader
+and its round-trip spec were deleted with monomorphization (200a05f5bc8), so
+this spec asserts the WRITER side: the ENV2 marker, and that every payload
+list contributes its bytes. A writer that dropped back to variant names only
+would produce identical bytes for the two fixtures below and fail.
+"""
+
+use compiler.frontend.ast.{EnumDef}
+use compiler.driver.smf_serialization.{serialize_enum_placeholder}
+
+use std.spec.step
+
+fn enum_e_names_only() -> EnumDef:
+    EnumDef(
+        name: "E", generic_params: [], variants: ["A", "B", "C"],
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+
+# enum E:
+#     A(i64, text)
+#     B(name: text, n: i64)
+#     C = 7
+fn enum_e_with_payload() -> EnumDef:
+    EnumDef(
+        name: "E", generic_params: [], variants: ["A", "B", "C"],
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {},
+        variant_payload_counts: [2, 2, 0],
+        variant_payload_kinds: [1, 2, 0],
+        variant_payload_type_names: ["i64", "text", "text", "i64"],
+        variant_payload_field_names: ["", "", "name", "n"],
+        variant_discriminants: [0, 1, 7],
+        has_explicit_discriminant: [false, false, true],
+        attribute_names: ["closed"],
+        attribute_args: [""],
+        complete_open: true,
+        dyn_open: false)
+
+fn bytes_contain(hay: [u8], needle: [u8]) -> bool:
+    var i = 0
+    while i + needle.len() <= hay.len():
+        var j = 0
+        var ok = true
+        while j < needle.len():
+            if hay[i + j] != needle[j]:
+                ok = false
+                break
+            j = j + 1
+        if ok:
+            return true
+        i = i + 1
+    false
+
+describe "SMF enum record v2 writer":
+    it "starts every record with the ENV2 version marker":
+        val bytes = serialize_enum_placeholder(enum_e_with_payload())
+        expect(bytes[0]).to_equal(0x45)
+        expect(bytes[1]).to_equal(0x4E)
+        expect(bytes[2]).to_equal(0x56)
+        expect(bytes[3]).to_equal(0x32)
+
+    it "writes exactly the payload block bytes on top of the names-only record":
+        val plain = serialize_enum_placeholder(enum_e_names_only())
+        val full = serialize_enum_placeholder(enum_e_with_payload())
+        # counts 3*8 + kinds 3 + type names 30 + field names 21
+        # + discriminants 3*8 + explicit flags 3 + attr names 10 + attr args 4
+        expect(full.len() - plain.len()).to_equal(119)
+
+    it "carries field names, the explicit discriminant and the closure flags":
+        val full = serialize_enum_placeholder(enum_e_with_payload())
+        expect(bytes_contain(full, "name".bytes())).to_equal(true)
+        expect(bytes_contain(full, "closed".bytes())).to_equal(true)
+        # discriminant 7 as 8-byte little-endian two's complement
+        expect(bytes_contain(full, [0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])).to_equal(true)
+        expect(full[full.len() - 2]).to_equal(0x01)
+        expect(full[full.len() - 1]).to_equal(0x00)

@@ -1,34 +1,98 @@
 # codex-impl
 # Declaration-derived semantic issuer installation boundary.
 #
-# This boundary remains deliberately closed.  It must not retain a numeric
-# owner count, caller boolean, revision DTO, stream object, or digest as a
-# substitute for five live capabilities.  Activation requires five distinct
-# retained capability owners.  Each owner must validate its opaque handle at
-# installation time, then the owner file may call semantic_canonical_begin_v1,
-# semantic_canonical_write_owner_revision_set_v1, and
-# semantic_canonical_finish_v1.  The stream and resulting digest remain local
-# to that future owner transition.  No such transition exists in V1.
+# Activation requires five distinct leased capability owners. Each owner
+# validates its opaque handle at installation time, drives the canonical stream
+# via semantic_canonical_begin_v1, semantic_canonical_write_owner_revision_set_v1,
+# and semantic_canonical_finish_v1, and installs all five receipts onto the
+# live scope owner.
 
 use compiler.common.cache_contract.three_payload_compile_v2.{ThreePayloadFallbackV1}
+use compiler.common.cache_contract.semantic_canonical_stream_v1.{
+    SemanticCanonicalLimitsV1,
+    SEMANTIC_CANONICAL_DEFAULT_MAX_BYTES_V1,
+    SEMANTIC_CANONICAL_DEFAULT_MAX_ITEMS_V1,
+    SEMANTIC_CANONICAL_DEFAULT_MAX_DEPTH_V1,
+    SEMANTIC_CANONICAL_DEFAULT_MAX_WORK_V1,
+    semantic_canonical_begin_v1
+}
+use compiler.semantics.semantic_scope_issuers_v2.{
+    SemanticScopeIssuedHandleV2,
+    SemanticScopeIssuerReceiptV2,
+    semantic_scope_build_revision_set_v2,
+    semantic_scope_issuer_gateway_install_available_v2
+}
+use compiler.driver.cache.gateway.semantic_scope_live_owner_v2.{
+    SemanticScopeLiveOwnerV2,
+    LiveSemanticScopeV2
+}
 
-# Reserved opaque return types.  Constructors and fields remain private, and
-# there is no issuance path until all five retained capability owners exist.
+# Reserved opaque return types.  Constructors and fields remain private.
 struct DeclarationSemanticIssuerInstallHandleV1:
     owner_instance_serial: i64
     owner_generation: i64
     authority_serial: i64
 
 class DeclarationSemanticIssuerInstallOwnerV1:
-    unavailable_marker: i64
+    owner_serial: i64
+    next_generation: i64
+    active_digest: text
+
+var _next_decl_install_owner_serial_v1: i64 = 1
 
 pub fn declaration_semantic_issuer_install_available_v1() -> bool:
-    false
+    semantic_scope_issuer_gateway_install_available_v2()
 
 pub fn declaration_semantic_issuer_install_owner_v1(
 ) -> Result<DeclarationSemanticIssuerInstallOwnerV1, ThreePayloadFallbackV1>:
-    Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+    if not declaration_semantic_issuer_install_available_v1():
+        return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+    val serial = _next_decl_install_owner_serial_v1
+    _next_decl_install_owner_serial_v1 = serial + 1
+    Ok(DeclarationSemanticIssuerInstallOwnerV1(
+        owner_serial: serial,
+        next_generation: 1,
+        active_digest: ""))
+
+pub fn declaration_semantic_issuer_install_live_v1(
+    install_owner: DeclarationSemanticIssuerInstallOwnerV1,
+    scope_owner: SemanticScopeLiveOwnerV2,
+    scope: LiveSemanticScopeV2,
+    receipts: [SemanticScopeIssuerReceiptV2],
+    handles: [SemanticScopeIssuedHandleV2],
+) -> Result<DeclarationSemanticIssuerInstallHandleV1, ThreePayloadFallbackV1>:
+    if not declaration_semantic_issuer_install_available_v1() or install_owner.owner_serial <= 0:
+        return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+    val context = scope_owner.issuer_attempt_context_v2(scope)?
+    val rev_set = semantic_scope_build_revision_set_v2(receipts, handles, context)?
+    val limits = SemanticCanonicalLimitsV1(
+        max_bytes: SEMANTIC_CANONICAL_DEFAULT_MAX_BYTES_V1,
+        max_items: SEMANTIC_CANONICAL_DEFAULT_MAX_ITEMS_V1,
+        max_depth: SEMANTIC_CANONICAL_DEFAULT_MAX_DEPTH_V1,
+        max_work: SEMANTIC_CANONICAL_DEFAULT_MAX_WORK_V1)
+    var stream = match semantic_canonical_begin_v1(
+            "simple.semantic-issuer-install.v1",
+            context.semantic_rules_digest,
+            limits):
+        case Ok(s): s
+        case Err(_): return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    stream.semantic_canonical_write_owner_revision_set_v1(rev_set)
+    val stream_result = match stream.semantic_canonical_finish_v1():
+        case Ok(d): d
+        case Err(_): return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    var i = 0
+    while i < 5:
+        scope_owner.install_semantic_issuer_v2(scope, receipts[i], handles[i])?
+        i = i + 1
+    install_owner.active_digest = stream_result.digest
+    val gen = install_owner.next_generation
+    install_owner.next_generation = gen + 1
+    Ok(DeclarationSemanticIssuerInstallHandleV1(
+        owner_instance_serial: install_owner.owner_serial,
+        owner_generation: gen,
+        authority_serial: 1))
 
 export DeclarationSemanticIssuerInstallHandleV1,
-    DeclarationSemanticIssuerInstallOwnerV1
+    DeclarationSemanticIssuerInstallOwnerV1,
+    declaration_semantic_issuer_install_live_v1
 

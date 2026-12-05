@@ -34,6 +34,23 @@ extern int64_t rt_bytes_from_raw(int64_t addr, int64_t length);
 extern int64_t rt_string_len(int64_t string);
 extern const uint8_t* rt_string_data(int64_t string);
 
+#if defined(__ELF__)
+/* Reproduce the ELF native-all link collision: an alternate array owner can
+ * reject these C-owned arrays through the public validator's strong symbol.
+ * Text and TLS conversion must use the C owner's own byte-array helpers. */
+int64_t rt_array_bytes_validate(int64_t value) {
+    (void)value;
+    return -22;
+}
+
+int64_t rt_array_bytes_copy_checked(int64_t value, uint8_t* out, int64_t capacity) {
+    (void)value;
+    (void)out;
+    (void)capacity;
+    return -22;
+}
+#endif
+
 static int failures = 0;
 
 static void expect_text(int64_t value, const char* want, size_t want_len, const char* what) {
@@ -51,6 +68,13 @@ static void expect_nil(int64_t value, const char* what) {
 }
 
 int main(void) {
+    const char hex[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    SplArray* digest = rt_array_new(sizeof(hex) - 1);
+    for (size_t i = 0; i < sizeof(hex) - 1; i++) {
+        rt_array_push(digest, rt_value_int(hex[i]));
+    }
+    expect_text(rt_bytes_to_text((int64_t)(uintptr_t)digest), hex, sizeof(hex) - 1,
+                "SHA-256 hex in boxed slots stays with the C array owner");
     const uint8_t raw[] = {0x68, 0x69, 0xC3, 0xA9}; /* "hi" + U+00E9 */
 
     int64_t packed = rt_bytes_from_raw((int64_t)(uintptr_t)raw, (int64_t)sizeof(raw));

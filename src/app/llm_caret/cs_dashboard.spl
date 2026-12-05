@@ -15,33 +15,55 @@
 # read that reports `valid: false` renders as "-" / an explicit reason, never as
 # a plausible zero.
 
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.layout.text_metrics.{codepoint_cells}
 use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
     sosix_platform, sosix_host_os}
 use std.io_runtime.{env_get, file_exists, cwd}
-use app.io.mod.{file_remove, dir_remove_all}
+use app.io.mod.{file_remove, dir_remove_all, host_arch}
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_native_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_image_selected_v1,
-    macos_seatbelt_host_capable_v1, macos_seatbelt_canonical_path_v1}
+    macos_seatbelt_host_capable_v1}
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_request, cs_container_argv,
     cs_container_name, cs_container_owner, cs_container_reap, cs_container_real_path,
     cs_container_present, cs_container_reap_session, cs_container_instance,
     cs_container_mark_launched, cs_container_launched}
 use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
+    cs_host_canonical_path_v1,
     cs_worktree_extract_flag_v1, cs_strip_workspace_for_cli_harness_v1,
     cs_worktree_create_v1, cs_worktree_remove_owned_v1,
-    cs_container_record_save_v1, cs_container_write_runner_v1, cs_container_prepare_macos_seatbelt_v1,
+    cs_container_record_save_v1, cs_container_write_runner_for_os_v1, cs_container_write_runner_v1, cs_container_prepare_macos_seatbelt_v1,
+    cs_container_podman_record_v1,
     cs_container_records_load_v1, cs_container_reconcile_v1, cs_container_session_store_root_v1,
     cs_container_close_record_v1, cs_container_crashed_records_v1, cs_container_cleanup_old_v1,
     cs_container_prepare_relaunch_v1}
-use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1,
+    cs_orchestrator_binary_candidates_for_v1, cs_orchestrator_match_file_for_v1}
 use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
 use app.llm_caret.workbench.roster_order.{roster_order}
 use app.llm_caret.harness_spec.{parse_harness_spec, harness_spec_display}
 use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
 use app.llm_caret.pane_backend.{Pane, pane_backend_name,
-    pane_list, pane_select, pane_zoom, pane_spawn_at, pane_resize, pane_kill,
-    pane_send, pane_capture, pane_capture_styled, pane_send_key, pane_key_bytes}
+    pane_list, pane_select, pane_zoom, pane_spawn_at, pane_spawn_at_env,
+    pane_resize, pane_kill, pane_send, pane_capture, pane_capture_styled,
+    pane_send_key, pane_key_bytes}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    LoginEnvPlanV1,
+    subscription_provider_name_v1,
+    subscription_env_plan_v1,
+    login_env_plan_get_v1
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{
+    RemoteHostSubscriptionTableV1,
+    remote_smux_env_command_v1
+}
 
 fn _dash(d: CsDashboard, status: text, agents: [CsAgent], selected: i64,
         log: [text]) -> CsDashboard:
@@ -68,6 +90,9 @@ fn _roster_indices(d: CsDashboard) -> [i64]:
             i = i + 1
     out
 
+fn cs_roster_indices(d: CsDashboard) -> [i64]:
+    _roster_indices(d)
+
 # Display row of the selected agent within the roster, or -1.
 fn _selected_position(d: CsDashboard) -> i64:
     var pos = 0
@@ -76,6 +101,9 @@ fn _selected_position(d: CsDashboard) -> i64:
             return pos
         pos = pos + 1
     -1
+
+fn cs_selected_position(d: CsDashboard) -> i64:
+    _selected_position(d)
 
 fn _bump_mru(mru: [text], id: text) -> [text]:
     var out = [id]
@@ -139,13 +167,32 @@ fn _usage_text(a: CsAgent) -> text:
 # Pure command handling
 # ---------------------------------------------------------------------------
 
+fn cs_sub_help_text() -> text:
+    val lines = [
+        "/sub list [provider]                               list configured subscriptions",
+        "/sub add <sub_id> <provider> <config_dir> [opts]   add subscription (--label --mode browser|device|api-key|adc --backend system|isolated|relay|simple --browser-dir --region --email --api-key-env --adc-path --default --host --smux-session)",
+        "/sub login <sub_id> [--remote <ssh>] [--hook <p>] [--output <text>] [--spawn]  start or advance login handoff",
+        "/sub input <sub_id> <text>                         queue manual verification or device-code input",
+        "/sub confirm <sub_id> [--exit-code <n>]            confirm browser/device login completed and verify status",
+        "/sub status [sub_id] [--scope <scope>]             show subscription, challenge, tunnel, and A2UI status",
+        "/sub switch <sub_id> [--scope <scope>] [--host <h>]  switch active subscription (alias: /sub use)",
+        "/sub open <sub_id> [--session <s>] [--host <h>] [-- args...]  open dedicated smux or remote session",
+        "/sub logout <sub_id>                               cancel login session and clear authenticated status",
+        "/sub remove <sub_id>                               remove subscription profile from store",
+        "/sub a2ui [json|html|draft <t>|dispatch <a> <sub> [in]]  render or dispatch A2UI auth surface",
+        "/account ...                                       alias for /sub"
+    ]
+    lines.join("\n") + "\n"
+
 fn cs_help_text() -> text:
     val lines = [
-        "/launch <spec> [args...]   launch an agent (harness[:provider][/model], incl. agy)",
+        "/launch <spec> [args...]   launch an agent (harness[@sub][:provider][/model], incl. agy)",
         "    --container <image|macos-seatbelt>  run via the Simple container layer",
         "    --worktree             create an isolated git worktree (cleaned on close, kept on crash)",
         "    --container-mount <src>:<dst>[:ro|rw]  --container-network host|none|private",
         "    --container-env KEY=VALUE   (e.g. GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL)",
+        "    --smux-session <name>  --remote <ssh_target|host_id>  subscription session overrides",
+        "/sub <sub> [args...]       manage multi-subscriptions (list|add|login|input|confirm|status|switch|open|logout|remove; alias /account)",
         "/containers  (/crashed)    list tracked & crashed containers available for relaunch",
         "/relaunch <n|id|name> [args...]  relaunch a crashed container in its preserved worktree",
         "/close <n|id>              close an agent and clean its worktree & temp files",
@@ -159,6 +206,8 @@ fn cs_help_text() -> text:
         "/key <name>      press enter|esc|tab|space|up|down|left|right|ctrl-c in its pane",
         "/kill <n|id>     kill an agent's pane",
         "/agents          list agents",
+        "/a2ui [json|html|draft|select|refresh|compose|hotswap|auth]  interact with A2UI host",
+        "/capabilities    show Caret workbench capability probes",
         "/help            this text",
         "/quit            leave the dashboard",
         "<text>           send a chat message to the selected agent"
@@ -271,7 +320,8 @@ fn _with_status(d: CsDashboard, idx: i64, status: text) -> [CsAgent]:
         if i == idx:
             out = out + [CsAgent(agent_id: a.agent_id, spec: a.spec,
                 status: status, pid: a.pid, pane_id: a.pane_id,
-                cpu_pct: a.cpu_pct, rss_mb: a.rss_mb, detail: a.detail)]
+                cpu_pct: a.cpu_pct, rss_mb: a.rss_mb, detail: a.detail,
+                subscription_id: a.subscription_id)]
         else:
             out = out + [a]
         i = i + 1
@@ -323,11 +373,28 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         val agent_id = "a" + next_id.to_text()
         val fresh = CsAgent(agent_id: agent_id, spec: shown,
             status: "pending: not launched", pid: -1, pane_id: "",
-            cpu_pct: -1.0, rss_mb: -1, detail: "queued by /launch")
+            cpu_pct: -1.0, rss_mb: -1, detail: "queued by /launch",
+            subscription_id: spec.subscription)
         val agents = d.agents + [fresh]
         val next = _dash(d, d.manager_status, agents, agents.len() - 1,
             _logged(d, "launch " + display + " as " + agent_id))
         return (next, "launch:" + agent_id + " " + shown)
+
+    if cmd == "/sub" or cmd == "/account":
+        val sub_words = cs_shell_words(trimmed)
+        if sub_words.len() <= 1 or sub_words[1] == "help":
+            return (d, cs_sub_help_text())
+        val raw_sub = sub_words[1]
+        val norm_sub = if raw_sub == "use": "switch" else: raw_sub
+        val valid_subs = ["list", "add", "login", "input", "confirm", "status", "switch", "open", "logout", "remove", "a2ui"]
+        if not valid_subs.contains(norm_sub):
+            return (d, "unknown /sub subcommand '" + raw_sub + "': /sub help for usage")
+        var sub_tail = ""
+        var si = 2
+        while si < sub_words.len():
+            sub_tail = sub_tail + " " + cs_quote_word_if_needed(sub_words[si])
+            si = si + 1
+        return (d, "sub:" + norm_sub + sub_tail)
 
     if cmd == "/containers" or cmd == "/crashed":
         return (d, "container:list-" + (if cmd == "/crashed": "crashed" else: "all"))
@@ -390,6 +457,8 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
 
     if cmd == "/pin" or cmd == "/unpin":
         val key = if arg == "" and d.selected >= 0: d.agents[d.selected].agent_id else: arg
+        if key == "":
+            return (d, "usage: " + cmd + " <n|id> (or select an agent first)")
         val found = _resolve_fuzzy(d, key)
         if found.len() == 0:
             return (d, "no such agent: " + key)
@@ -453,6 +522,8 @@ fn _detail_lines(d: CsDashboard) -> [text]:
         "  status " + a.status,
         "  " + _usage_text(a),
         "  " + a.detail]
+    if a.subscription_id != "":
+        out = out + ["  subscription " + a.subscription_id]
     val err_path = cs_stderr_path(d.session, a.agent_id)
     if a.pane_id != "" and err_path != "":
         out = out + ["  stderr " + err_path]
@@ -481,84 +552,83 @@ const CS_LOG_SHOWN: i64 = 6
 const CS_HELP_BAR: text = "/launch <spec>  /switch <n>  /key <name>  /kill <n>  /quit  ·  Enter send"
 const CS_DIVIDER: text = "│"
 
-# `content` fitted to exactly `width` terminal cells: escape sequences and
-# control characters are dropped, then it is truncated or space-padded. Counts
-# characters, not bytes - text.len() is a byte count and would mis-size any
-# non-ASCII line.
-fn cs_fit(content: text, width: i64) -> text:
+# `content` fitted to exactly `width` terminal cells: escape sequences (CSI and
+# OSC terminated by BEL or ST `\x1b\\`) and control characters are dropped (or
+# SGR CSI ... m runs kept when `keep_sgr` is true), then it is truncated on a
+# codepoint boundary using terminal display cell width (wide CJK/emoji = 2,
+# combining/VS/ZWJ = 0, ASCII = 1) and space-padded.
+fn _cs_fit_impl(content: text, width: i64, keep_sgr: bool) -> text:
     if width <= 0:
         return ""
+    val cps = text_codepoints(content)
     var out = ""
+    var seq = ""
     var n = 0
-    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC
-    for ch in content.chars():
+    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC, 4 ESC inside OSC
+    var i = 0
+    while i < cps.len():
+        val cp = cps[i]
+        val ch = char_from_codepoint(cp)
         if mode == 1:
-            mode = 0
-            if ch == "[":
+            if cp == 27:
+                mode = 1
+            elif cp == 91:
                 mode = 2
-            if ch == "]":
+                seq = "\x1b["
+            elif cp == 93:
                 mode = 3
+            else:
+                mode = 0
         elif mode == 2:
-            if ch >= "@" and ch <= "~":
+            if keep_sgr:
+                seq = seq + ch
+            if cp >= 64 and cp <= 126:
                 mode = 0
+                if keep_sgr and cp == 109:
+                    out = out + seq
         elif mode == 3:
-            if ch == "\x07":
+            if cp == 7:
                 mode = 0
-        elif ch == "\x1b":
+            elif cp == 27:
+                mode = 4
+        elif mode == 4:
+            if cp == 92:
+                mode = 0
+            elif cp != 27:
+                mode = 3
+        elif cp == 27:
             mode = 1
-        elif ch == "\t":
-            if n < width:
-                out = out + " "
-                n = n + 1
-        elif ch >= " " and ch != "\x7f":
-            if n >= width:
+        elif cp == 9:
+            if n + 1 > width:
                 break
-            out = out + ch
+            out = out + " "
             n = n + 1
+        elif cp >= 32 and cp != 127 and not (cp >= 0x80 and cp <= 0x9F):
+            val w = codepoint_cells(cp)
+            if w == 0:
+                if n > 0:
+                    out = out + ch
+            else:
+                if n + w > width:
+                    break
+                out = out + ch
+                n = n + w
+        i = i + 1
+    if keep_sgr:
+        out = out + "\x1b[0m"
     while n < width:
         out = out + " "
         n = n + 1
     out
 
+fn cs_fit(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, false)
+
 # cs_fit for an agent's styled screen row: SGR colour runs (CSI ... m) are kept,
 # every other escape is dropped, and the row ends with a reset so its colours
 # never bleed into the divider or the next row.
 fn cs_fit_sgr(content: text, width: i64) -> text:
-    if width <= 0:
-        return ""
-    var out = ""
-    var seq = ""
-    var n = 0
-    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC
-    for ch in content.chars():
-        if mode == 1:
-            mode = 0
-            if ch == "[":
-                mode = 2
-                seq = "\x1b["
-            if ch == "]":
-                mode = 3
-        elif mode == 2:
-            seq = seq + ch
-            if ch >= "@" and ch <= "~":
-                mode = 0
-                if ch == "m":
-                    out = out + seq
-        elif mode == 3:
-            if ch == "\x07":
-                mode = 0
-        elif ch == "\x1b":
-            mode = 1
-        elif ch >= " " and ch != "\x7f":
-            if n >= width:
-                break
-            out = out + ch
-            n = n + 1
-    out = out + "\x1b[0m"
-    while n < width:
-        out = out + " "
-        n = n + 1
-    out
+    _cs_fit_impl(content, width, true)
 
 # Left-column width and the selected agent's screen size for a frame. The
 # agent screen is everything right of the divider below its title row, which
@@ -704,6 +774,33 @@ fn _dashboard_lines(d: CsDashboard) -> [text]:
 # I/O - re-poll, and execute one action line
 # ---------------------------------------------------------------------------
 
+var _cs_agent_smux_sessions: Dict<text, text> = {}
+
+fn cs_set_agent_smux_session(dash_session: text, agent_id: text, smux_session: text):
+    val key = dash_session + "::" + agent_id
+    if smux_session == "" or smux_session == dash_session:
+        var kept: Dict<text, text> = {}
+        for k in _cs_agent_smux_sessions.keys():
+            if k != key:
+                kept[k] = _cs_agent_smux_sessions[k]
+        _cs_agent_smux_sessions = kept
+    else:
+        _cs_agent_smux_sessions[key] = smux_session
+
+fn cs_agent_smux_session(dash_session: text, agent_id: text) -> text:
+    val key = dash_session + "::" + agent_id
+    if _cs_agent_smux_sessions.contains_key(key):
+        val mapped = _cs_agent_smux_sessions[key]
+        if mapped != "":
+            return mapped
+    dash_session
+
+fn _pane_session_for_pane_id(d: CsDashboard, pane_id: text) -> text:
+    for a in d.agents:
+        if a.pane_id == pane_id:
+            return cs_agent_smux_session(d.session, a.agent_id)
+    d.session
+
 fn _find_pane(panes: [Pane], pane_id: text, title: text) -> [Pane]:
     for pane in panes:
         if pane_id != "" and pane.pane_id == pane_id:
@@ -729,11 +826,13 @@ fn _measured(a: CsAgent, pane: Pane, probe_pid: bool) -> CsAgent:
     else:
         detail = detail + " (usage unavailable for pid " + pane.pid.to_text() + ")"
     CsAgent(agent_id: a.agent_id, spec: a.spec, status: status, pid: pane.pid,
-        pane_id: pane.pane_id, cpu_pct: cpu, rss_mb: rss, detail: detail)
+        pane_id: pane.pane_id, cpu_pct: cpu, rss_mb: rss, detail: detail,
+        subscription_id: a.subscription_id)
 
 fn _unmeasured(a: CsAgent, status: text, detail: text) -> CsAgent:
     CsAgent(agent_id: a.agent_id, spec: a.spec, status: status, pid: a.pid,
-        pane_id: a.pane_id, cpu_pct: -1.0, rss_mb: -1, detail: detail)
+        pane_id: a.pane_id, cpu_pct: -1.0, rss_mb: -1, detail: detail,
+        subscription_id: a.subscription_id)
 
 fn cs_refresh(d: CsDashboard) -> CsDashboard:
     val backend = pane_backend_name()
@@ -750,14 +849,17 @@ fn cs_refresh(d: CsDashboard) -> CsDashboard:
             " is no longer listed")
         if a.pane_id == "" and (a.status.starts_with("pending") or a.status.starts_with("gone")):
             next = _unmeasured(a, a.status, a.detail)
-        for pane in _find_pane(panes, a.pane_id, a.agent_id):
+        val agent_sess = cs_agent_smux_session(d.session, a.agent_id)
+        val agent_panes = if agent_sess == d.session: panes else: pane_list(agent_sess)
+        for pane in _find_pane(agent_panes, a.pane_id, a.agent_id):
             next = _measured(a, pane, probe_pid)
         for rec in records:
             if rec.agent_id == a.agent_id and rec.state == "crashed":
                 next = CsAgent(agent_id: a.agent_id, spec: a.spec,
                     status: "crashed: exit " + rec.exit_code.to_text(), pid: -1,
                     pane_id: "", cpu_pct: -1.0, rss_mb: -1,
-                    detail: "container " + rec.name + " worktree " + rec.worktree_path + " preserved for /relaunch")
+                    detail: "container " + rec.name + " worktree " + rec.worktree_path + " preserved for /relaunch",
+                    subscription_id: a.subscription_id)
             elif rec.agent_id == a.agent_id and rec.state == "exited-clean" and next.status.starts_with("gone"):
                 next = _unmeasured(a, "exited: clean (0)",
                     "container " + rec.name + " ready to /close")
@@ -767,9 +869,10 @@ fn cs_refresh(d: CsDashboard) -> CsDashboard:
             val status = if rec.state == "crashed": "crashed: exit " + rec.exit_code.to_text() else: rec.state
             val rec_pid = if rec.state == "running": rec.pid else: -1
             val rec_pane_id = if rec.state == "running": rec.pane_id else: ""
+            val rec_sub = parse_harness_spec(rec.spec.split(" ")[0]).subscription
             agents.push(CsAgent(agent_id: rec.agent_id, spec: rec.spec,
                 status: status, pid: rec_pid, pane_id: rec_pane_id, cpu_pct: -1.0,
-                rss_mb: -1, detail: rec.worktree_path))
+                rss_mb: -1, detail: rec.worktree_path, subscription_id: rec_sub))
     # The header derives agent and running counts from the roster itself.
     _with_screen(_dash(d, "connected: " + backend, agents, d.selected, d.log))
 
@@ -780,9 +883,11 @@ const CS_SCREEN_LINES: i64 = 200
 fn _with_screen(d: CsDashboard) -> CsDashboard:
     var screen: [text] = []
     if d.selected >= 0 and d.selected < d.agents.len():
-        val pane_id = d.agents[d.selected].pane_id
+        val sel = d.agents[d.selected]
+        val pane_id = sel.pane_id
         if pane_id != "":
-            screen = pane_capture_styled(d.session, pane_id, CS_SCREEN_LINES)
+            val sess = cs_agent_smux_session(d.session, sel.agent_id)
+            screen = pane_capture_styled(sess, pane_id, CS_SCREEN_LINES)
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
         screen: screen, pins: d.pins, mru: d.mru)
@@ -795,9 +900,11 @@ fn cs_poll_screens(d: CsDashboard) -> CsDashboard:
     if pane_backend_name() == "smux":
         var i = 0
         while i < d.agents.len():
-            val pane_id = d.agents[i].pane_id
+            val a = d.agents[i]
+            val pane_id = a.pane_id
             if i != d.selected and pane_id != "":
-                val _drained = pane_capture(d.session, pane_id, 1)
+                val sess = cs_agent_smux_session(d.session, a.agent_id)
+                val _drained = pane_capture(sess, pane_id, 1)
             i = i + 1
     _with_screen(d)
 
@@ -812,7 +919,8 @@ fn cs_resize_agents(d: CsDashboard, cols: i64, rows: i64):
     _cs_pane_rows = rows
     for a in d.agents:
         if a.pane_id != "":
-            val _r = pane_resize(d.session, a.pane_id, cols, rows)
+            val sess = cs_agent_smux_session(d.session, a.agent_id)
+            val _r = pane_resize(sess, a.pane_id, cols, rows)
 
 # Command line for a launch spec. Pure, so the spawned shape is testable
 # without tmux. Element 0 is the command; the rest are its arguments.
@@ -845,14 +953,17 @@ fn cs_launch_argv_with_extras(spec_text: text, extras: [text]) -> [text]:
 fn cs_resolve_exe(name: text) -> text:
     if name == "simple":
         val override = env_get("SIMPLE_BINARY") ?? ""
-        if override != "" and file_exists(override):
-            return override
+        if override != "":
+            val matched_override = cs_orchestrator_match_file_for_v1(override, sosix_host_os())
+            if matched_override != "":
+                return matched_override
         val found = _which(name)
         if found != "":
             return found
-        for local in ["bin/simple", "bin/simple.cmd"]:
-            if file_exists(local):
-                return local
+        val candidates = cs_orchestrator_binary_candidates_for_v1(sosix_host_os(), host_arch(), [cs_repo_root(), cwd(), "."])
+        for candidate in candidates:
+            if file_exists(candidate):
+                return candidate
         return ""
     _which(name)
 
@@ -884,13 +995,26 @@ fn _attach(d: CsDashboard, agent_id: text, pane: Pane) -> CsDashboard:
             agents = agents + [a]
     _dash(d, d.manager_status, agents, d.selected, d.log)
 
+fn _attach_with_sub(d: CsDashboard, agent_id: text, pane: Pane, sub_id: text) -> CsDashboard:
+    var agents: [CsAgent] = []
+    for a in d.agents:
+        if a.agent_id == agent_id:
+            var m = _measured(a, pane, pane_backend_name() == "tmux")
+            if sub_id != "":
+                m.subscription_id = sub_id
+            agents = agents + [m]
+        else:
+            agents = agents + [a]
+    _dash(d, d.manager_status, agents, d.selected, d.log)
+
 fn _detach(d: CsDashboard, agent_id: text) -> CsDashboard:
     var agents: [CsAgent] = []
     for a in d.agents:
         if a.agent_id == agent_id:
             agents = agents + [CsAgent(agent_id: a.agent_id, spec: a.spec,
                 status: "gone: killed", pid: a.pid, pane_id: "", cpu_pct: -1.0,
-                rss_mb: -1, detail: "pane " + a.pane_id + " killed")]
+                rss_mb: -1, detail: "pane " + a.pane_id + " killed",
+                subscription_id: a.subscription_id)]
         else:
             agents = agents + [a]
     _dash(d, d.manager_status, agents, d.selected, d.log)
@@ -941,6 +1065,13 @@ fn _cs_launch_macos_seatbelt(d: CsDashboard, agent_id: text, spec_shown: text,
     (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
         " inside container " + rec.name + " (macos-seatbelt)" + wt_note)
 
+fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, stderr_path: text) -> Pane:
+    if sosix_platform() == "windows":
+        val win_run = host_path_native_for(run_path, "windows")
+        return pane_spawn_at(session, agent_id, "cmd.exe", ["/d", "/c", "call", win_run],
+            _cs_pane_cols, _cs_pane_rows, stderr_path)
+    pane_spawn_at(session, agent_id, "/bin/sh", [run_path], _cs_pane_cols, _cs_pane_rows, stderr_path)
+
 fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         exe: text, args: [text], repo_root: text, worktree_path: text) -> (CsDashboard, text):
     val name = cs_container_name(d.session, agent_id)
@@ -957,8 +1088,7 @@ fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
         val _attempt = dir_remove_all(rec.attempt_dir)
         return (d, "cannot launch " + agent_id + ": could not prepare worktree session record")
-    val pane = pane_spawn_at(d.session, agent_id, "/bin/sh", [runner.unwrap()],
-        _cs_pane_cols, _cs_pane_rows, stderr_path)
+    val pane = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), stderr_path)
     if pane.pane_id == "":
         val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "pane backend could not spawn a pane for " + agent_id)
@@ -981,8 +1111,8 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         args: [text], worktree_path: text, worktree_owned: bool,
         container: CsContainerRequest) -> (CsDashboard, text):
     val base_repo = cs_repo_root()
-    val real_exe = macos_seatbelt_canonical_path_v1(exe)
-    val repo_root = macos_seatbelt_canonical_path_v1(base_repo)
+    val real_exe = cs_host_canonical_path_v1(exe)
+    val repo_root = cs_host_canonical_path_v1(base_repo)
     if real_exe == "" or repo_root == "":
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(base_repo, worktree_path)
@@ -1018,29 +1148,50 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
         return (d, "cannot launch " + agent_id + ": container state unknown: " + present)
-    var engine_args: [text] = []
+    var engine_cmd: [text] = [engine]
     var i = 1
     while i < engine_argv.len():
-        engine_args = engine_args + [engine_argv[i]]
+        engine_cmd = engine_cmd + [engine_argv[i]]
         i = i + 1
-    val pane = pane_spawn_at(d.session, agent_id, engine, engine_args, _cs_pane_cols,
-        _cs_pane_rows, cs_stderr_path(d.session, agent_id))
-    if pane.pane_id == "":
+    # The session record is what the orchestrator replies, /containers, crash
+    # listing and shutdown cleanup read; the pane runs the engine client through
+    # the record's runner so its exit status outlives the `--rm` container.
+    val stderr_path = cs_stderr_path(d.session, agent_id)
+    var rec = cs_container_podman_record_v1(d.session, agent_id, spec_shown, real_exe, args,
+        repo_root, worktree_path, stderr_path, cs_container_instance(), container)
+    rec.worktree_owned = worktree_owned
+    val runner = cs_container_write_runner_v1(rec, engine_cmd)
+    if runner.is_err() or not cs_container_record_save_v1(rec):
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
+        val _attempt = dir_remove_all(rec.attempt_dir)
+        return (d, "cannot launch " + agent_id + ": could not prepare container session record")
+    val pane = pane_spawn_at(d.session, agent_id, "/bin/sh", [runner.unwrap()], _cs_pane_cols,
+        _cs_pane_rows, stderr_path)
+    if pane.pane_id == "":
+        val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "pane backend could not spawn a pane for " + agent_id)
     cs_container_mark_launched(d.session, agent_id)
+    rec.pane_id = pane.pane_id
+    rec.pid = pane.pid
+    if not cs_container_record_save_v1(rec):
+        val _k = pane_kill(d.session, pane.pane_id)
+        val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
+        return (d, "cannot launch " + agent_id + ": could not save container pane")
     (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
-        " inside container " + cs_container_name(d.session, agent_id))
+        " inside container " + rec.name)
 
 # Removes every non-crashed container and its worktree/temp files when a cs
 # loop ends cleanly; crashed containers and their worktrees remain preserved
 # on disk for `/containers` and `/relaunch`.
 fn cs_reap_containers(d: CsDashboard) -> text:
     var note = ""
+    # A preserved crashed session keeps its stderr spool: it is the evidence.
+    var preserved: [text] = []
     val live_ids = _live_pane_ids_for(d.session)
     for rec in cs_container_reconcile_v1(d.session, live_ids):
         if rec.state == "crashed":
+            preserved.push(rec.agent_id)
             note = note + "preserved crashed container " + rec.name + " worktree " + rec.worktree_path + "\n"
         else:
             if rec.state == "running" and rec.pane_id != "" and live_ids.contains(rec.pane_id):
@@ -1052,11 +1203,14 @@ fn cs_reap_containers(d: CsDashboard) -> text:
             if msg != "" and not _ok:
                 note = note + msg + "\n"
     for a in d.agents:
+        val agent_sess = cs_agent_smux_session(d.session, a.agent_id)
+        if agent_sess != d.session and a.pane_id != "":
+            val _killed_sub = pane_kill(agent_sess, a.pane_id)
         if cs_container_launched(d.session, a.agent_id):
             val reap_error = cs_container_reap(d.session, a.agent_id)
             if reap_error != "":
                 note = note + "container " + cs_container_name(d.session, a.agent_id) + " NOT removed: " + reap_error + "\n"
-            else:
+            elif not preserved.contains(a.agent_id):
                 val _spool = file_remove(cs_stderr_path(d.session, a.agent_id))
         elif a.status != "crashed" and not a.status.starts_with("crashed:"):
             val _spool2 = file_remove(cs_stderr_path(d.session, a.agent_id))
@@ -1076,25 +1230,130 @@ fn _format_container_records(session: text, crashed_only: bool) -> text:
             "  spec=" + rec.spec + "\n"
     out
 
+fn cs_subscription_extract_flags_v1(extras: [text]) -> (text, text, [text]):
+    var smux_session = ""
+    var remote_host = ""
+    var rest: [text] = []
+    var i: i64 = 0
+    while i < extras.len():
+        val word = extras[i]
+        if word == "--smux-session" and i + 1 < extras.len():
+            smux_session = extras[i + 1]
+            i = i + 2
+            continue
+        if word.starts_with("--smux-session="):
+            smux_session = word.substring(15, word.byte_len())
+            i = i + 1
+            continue
+        if (word == "--remote" or word == "--host") and i + 1 < extras.len():
+            remote_host = extras[i + 1]
+            i = i + 2
+            continue
+        if word.starts_with("--remote="):
+            remote_host = word.substring(9, word.byte_len())
+            i = i + 1
+            continue
+        if word.starts_with("--host="):
+            remote_host = word.substring(7, word.byte_len())
+            i = i + 1
+            continue
+        rest.push(word)
+        i = i + 1
+    (smux_session, remote_host, rest)
+
+fn cs_subscription_env_pairs_v1(plan: LoginEnvPlanV1, smux_session: text) -> [text]:
+    var pairs: [text] = []
+    var has_sub_id = false
+    var has_sub_prov = false
+    var has_smux = false
+    for entry in plan.env_vars:
+        if entry.name == "CARET_SUB_ID":
+            has_sub_id = true
+        elif entry.name == "CARET_SUB_PROVIDER":
+            has_sub_prov = true
+        elif entry.name == "CARET_SMUX_SESSION":
+            has_smux = true
+        pairs.push(entry.name + "=" + entry.value)
+    if not has_sub_id:
+        pairs.push("CARET_SUB_ID=" + plan.sub_id)
+    if not has_sub_prov:
+        pairs.push("CARET_SUB_PROVIDER=" + plan.program)
+    val resolved_smux = if smux_session != "": smux_session else: "caret-" + plan.program + "-" + plan.sub_id
+    if not has_smux:
+        pairs.push("CARET_SMUX_SESSION=" + resolved_smux)
+    pairs
+
+fn _resolve_launch_subscription(
+    harness: text,
+    sub_name: text,
+    store_opt: CaretSubscriptionStoreV1?
+) -> Result<SubscriptionProfileV1?, text>:
+    var active_store_opt = store_opt
+    if active_store_opt.is_none() and sub_name != "":
+        val env_store = env_get("CARET_SUB_STORE_PATH") ?? ""
+        if env_store != "":
+            match CaretSubscriptionStoreV1.load_or_new(env_store):
+                case Ok(loaded):
+                    active_store_opt = Some(loaded)
+                case Err(e):
+                    return Err("subscription store load failed: " + e)
+    if sub_name != "":
+        val store = match active_store_opt:
+            case Some(s): s
+            case None: return Err("unknown subscription '" + sub_name + "' (no subscription store loaded)")
+        val profile = match store.find_profile(sub_name):
+            case Some(p): p
+            case None: return Err("unknown subscription '" + sub_name + "'")
+        if harness != "caret":
+            val expected_prov = subscription_provider_name_v1(profile.provider)
+            if expected_prov != harness:
+                return Err("subscription '" + sub_name + "' belongs to '" + expected_prov + "', not '" + harness + "'")
+        return Ok(Some(profile))
+    if active_store_opt.is_none() or harness == "caret":
+        return Ok(None)
+    val store = active_store_opt.unwrap()
+    match decode_provider_cli_provider_v1(harness):
+        case Ok(prov):
+            match store.active_subscription("local", prov):
+                case Some(p): return Ok(Some(p))
+                case None:
+                    match store.active_subscription("default", prov):
+                        case Some(p): return Ok(Some(p))
+                        case None: return Ok(None)
+        case Err(_):
+            return Ok(None)
+
 fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
+    cs_apply_action_with_subscriptions(d, action, None, None, None)
+
+fn cs_apply_action_with_subscriptions(
+    d: CsDashboard,
+    action: text,
+    store_opt: CaretSubscriptionStoreV1?,
+    login_agent_opt: CaretLoginAgentV1?,
+    remote_table_opt: RemoteHostSubscriptionTableV1?
+) -> (CsDashboard, text):
     val words = _words(action)
     if words.len() == 0:
         return (d, "")
     val head = words[0]
 
     if head == "pane:select":
-        if pane_select(d.session, words[1]):
+        val target_sess = _pane_session_for_pane_id(d, words[1])
+        if pane_select(target_sess, words[1]):
             return (d, "focused pane " + words[1])
         return (d, "pane backend refused to focus " + words[1])
     if head == "pane:zoom":
-        if pane_zoom(d.session, words[1]):
+        val target_sess = _pane_session_for_pane_id(d, words[1])
+        if pane_zoom(target_sess, words[1]):
             return (d, "maximized pane " + words[1])
         return (d, "pane backend refused to maximize " + words[1])
     if head.starts_with("key:"):
         # "key:<agent_id> <pane_id> <key>"
         if words.len() < 3:
             return (d, "malformed key action")
-        if pane_send_key(d.session, words[1], words[2]):
+        val target_sess = _pane_session_for_pane_id(d, words[1])
+        if pane_send_key(target_sess, words[1], words[2]):
             return (d, "pressed " + words[2] + " in pane " + words[1])
         return (d, "pane backend refused key " + words[2] + " for pane " + words[1])
     if head == "container:list-all":
@@ -1129,22 +1388,23 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
             case Err(reason): return (d, "cannot relaunch " + target_key + ": " + reason)
         var rec = prepared.0
         val run_path = prepared.1
-        val pane = pane_spawn_at(d.session, rec.agent_id, "/bin/sh", [run_path],
-            _cs_pane_cols, _cs_pane_rows, rec.stderr_path)
+        val pane = _cs_spawn_worktree_runner_v1(d.session, rec.agent_id, run_path, rec.stderr_path)
         if pane.pane_id == "":
             return (d, "pane backend could not spawn relaunch pane for " + rec.agent_id)
         rec.pane_id = pane.pane_id
         rec.pid = pane.pid
         val _saved = cs_container_record_save_v1(rec)
         var base_d = d
+        val rec_sub = parse_harness_spec(rec.spec.split(" ")[0]).subscription
         if _resolve(base_d, rec.agent_id) < 0:
             val restored = CsAgent(agent_id: rec.agent_id, spec: rec.spec,
                 status: "running", pid: pane.pid, pane_id: pane.pane_id,
-                cpu_pct: -1.0, rss_mb: -1, detail: "relaunched in " + rec.worktree_path)
+                cpu_pct: -1.0, rss_mb: -1, detail: "relaunched in " + rec.worktree_path,
+                subscription_id: rec_sub)
             val next_agents = base_d.agents + [restored]
             base_d = _dash(base_d, base_d.manager_status, next_agents, next_agents.len() - 1,
                 _logged(base_d, "relaunch " + rec.agent_id))
-        return (_attach(base_d, rec.agent_id, pane), "relaunched " + rec.agent_id +
+        return (_attach_with_sub(base_d, rec.agent_id, pane, rec_sub), "relaunched " + rec.agent_id +
             " in pane " + pane.pane_id + " inside container " + rec.name +
             (if rec.worktree_path != "": " worktree " + rec.worktree_path else: ""))
     if head == "session:close":
@@ -1163,9 +1423,10 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
                     already_crashed = true
                 if pane_id == "" and rec.pane_id != "" and live_before_close.contains(rec.pane_id):
                     pane_id = rec.pane_id
+        val target_sess = cs_agent_smux_session(d.session, rec_agent_id)
         if pane_id != "":
-            val killed = pane_kill(d.session, pane_id)
-            if not killed and _live_pane_ids_for(d.session).contains(pane_id):
+            val killed = pane_kill(target_sess, pane_id)
+            if not killed and _live_pane_ids_for(target_sess).contains(pane_id):
                 return (cs_refresh(d), "could not close pane " + pane_id)
         val (cleaned, note) = cs_container_close_record_v1(d.session, target_id,
             (if already_crashed: live_before_close else: []), not already_crashed)
@@ -1189,8 +1450,9 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
         for rec in cs_container_reconcile_v1(d.session, live_before_kill):
             if (rec.agent_id == words[1] or rec.name == words[1]) and rec.state == "crashed":
                 already_crashed = true
-        val killed = pane_kill(d.session, words[2])
-        val live_after_kill = _live_pane_ids_for(d.session)
+        val target_sess = cs_agent_smux_session(d.session, words[1])
+        val killed = pane_kill(target_sess, words[2])
+        val live_after_kill = _live_pane_ids_for(target_sess)
         val pane_still_live = not killed and live_after_kill.contains(words[2])
         # Closing the pane only ends the engine CLIENT; the container outlives
         # it. Reap whether or not the pane kill succeeded — but only a
@@ -1251,13 +1513,18 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
         while xi < launch_tokens.len():
             raw_extras = raw_extras + [launch_tokens[xi]]
             xi = xi + 1
-        val (wants_worktree, extras) = cs_worktree_extract_flag_v1(raw_extras)
+        val (smux_session_override, remote_host_override, sub_cleaned_raw) = cs_subscription_extract_flags_v1(raw_extras)
+        val (wants_worktree, extras) = cs_worktree_extract_flag_v1(sub_cleaned_raw)
         var container = cs_container_request(extras)
         if container.error != "":
             return (d, "cannot launch " + agent_id + ": " + container.error)
         val parsed_spec = parse_harness_spec(spec_text)
         if not parsed_spec.valid:
             return (d, "cannot launch " + spec_text + ": invalid spec")
+        val sub_profile_opt = match _resolve_launch_subscription(parsed_spec.harness, parsed_spec.subscription, store_opt):
+            case Ok(opt): opt
+            case Err(reason):
+                return (d, "cannot launch " + agent_id + ": " + reason)
         val cleaned_rest = cs_strip_workspace_for_cli_harness_v1(parsed_spec.harness, container.rest)
         val argv = cs_launch_argv_with_extras(spec_text, cleaned_rest)
         if argv.len() == 0:
@@ -1267,14 +1534,75 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
         while i < argv.len():
             args = args + [argv[i]]
             i = i + 1
-        val exe = cs_resolve_exe(argv[0])
+
+        var sub_id_resolved = ""
+        var sub_env_pairs: [text] = []
+        var sub_target_smux = d.session
+        var sub_is_remote = false
+        var sub_ssh_target = ""
+        var sub_remote_cmd = ""
+        match sub_profile_opt:
+            case Some(profile):
+                sub_id_resolved = profile.sub_id
+                match store_opt:
+                    case Some(st):
+                        val ensured = st.ensure_profile_dirs(profile.sub_id)
+                        if ensured.is_err():
+                            return (d, "cannot launch " + agent_id + ": " + ensured.unwrap_err())
+                    case None:
+                        var tmp_st = CaretSubscriptionStoreV1.new("")
+                        val _added = tmp_st.add_profile(profile)
+                        val ensured = tmp_st.ensure_profile_dirs(profile.sub_id)
+                        if ensured.is_err():
+                            return (d, "cannot launch " + agent_id + ": " + ensured.unwrap_err())
+                val sess_opt = match login_agent_opt:
+                    case Some(ag): ag.find_session(profile.sub_id)
+                    case None: None
+                sub_is_remote = remote_host_override != ""
+                if remote_host_override != "":
+                    sub_ssh_target = remote_host_override
+                if smux_session_override != "":
+                    sub_target_smux = smux_session_override
+                elif remote_host_override != "":
+                    var found_remote_smux = ""
+                    match remote_table_opt:
+                        case Some(rt):
+                            for b in rt.list_remote_subscriptions(remote_host_override, Some(profile.provider)):
+                                if b.sub_id == profile.sub_id:
+                                    found_remote_smux = b.remote_smux_session
+                                    break
+                        case None:
+                            ()
+                    sub_target_smux = if found_remote_smux != "":
+                        found_remote_smux
+                    else:
+                        "caret-" + subscription_provider_name_v1(profile.provider) + "-" + profile.sub_id
+                elif sess_opt.is_some() and sess_opt.unwrap().smux_session != "":
+                    sub_target_smux = sess_opt.unwrap().smux_session
+                val plan = match subscription_env_plan_v1(profile, sub_is_remote, ""):
+                    case Ok(p): p
+                    case Err(e): return (d, "cannot launch " + agent_id + ": " + e)
+                sub_env_pairs = cs_subscription_env_pairs_v1(plan, sub_target_smux)
+                if sub_is_remote and sub_ssh_target != "":
+                    sub_remote_cmd = match remote_smux_env_command_v1(profile, sub_target_smux, args):
+                        case Ok(rc): rc
+                        case Err(e): return (d, "cannot launch " + agent_id + ": " + e)
+            case None:
+                if smux_session_override != "":
+                    sub_target_smux = smux_session_override
+
+        val exe = if sub_remote_cmd != "":
+            cs_resolve_exe("ssh")
+        else:
+            cs_resolve_exe(argv[0])
         if exe == "":
-            return (d, "cannot launch " + agent_id + ": '" + argv[0] +
+            val missing_name = if sub_remote_cmd != "": "ssh" else: argv[0]
+            return (d, "cannot launch " + agent_id + ": '" + missing_name +
                 "' is not on PATH and no repo binary was found")
         var worktree_path = ""
         var worktree_owned = false
         if wants_worktree:
-            val repo_root = macos_seatbelt_canonical_path_v1(cs_repo_root())
+            val repo_root = cs_host_canonical_path_v1(cs_repo_root())
             match cs_worktree_create_v1(repo_root, d.session, agent_id):
                 case Ok(wt):
                     worktree_path = wt
@@ -1282,13 +1610,21 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
                     if container.workspace == "":
                         container = CsContainerRequest(image: container.image, network: container.network,
                             mounts: container.mounts, workspace: wt, rest: container.rest,
-                            error: "", env: container.env)
+                            error: "", env: container.env + sub_env_pairs)
                         if parsed_spec.harness == "caret":
                             args = args + ["--workspace", wt]
                 case Err(reason):
                     return (d, "cannot launch " + agent_id + ": " + reason)
         elif container.workspace != "":
-            worktree_path = macos_seatbelt_canonical_path_v1(container.workspace)
+            worktree_path = cs_host_canonical_path_v1(container.workspace)
+            if sub_env_pairs.len() > 0:
+                container = CsContainerRequest(image: container.image, network: container.network,
+                    mounts: container.mounts, workspace: container.workspace, rest: container.rest,
+                    error: "", env: container.env + sub_env_pairs)
+        elif sub_env_pairs.len() > 0 and container.image != "":
+            container = CsContainerRequest(image: container.image, network: container.network,
+                mounts: container.mounts, workspace: container.workspace, rest: container.rest,
+                error: "", env: container.env + sub_env_pairs)
         var spec_shown = spec_text
         for tok in raw_extras:
             spec_shown = spec_shown + " " + cs_quote_word_if_needed(tok)
@@ -1296,28 +1632,69 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
             return _cs_launch_in_container(d, agent_id, spec_shown, exe, args,
                 worktree_path, worktree_owned, container)
         if worktree_owned:
-            val launch_exe = if exe.starts_with("/"): exe else: macos_seatbelt_canonical_path_v1(exe)
+            val launch_exe = if host_path_is_absolute(exe): exe else: cs_host_canonical_path_v1(exe)
             return _cs_launch_owned_worktree(d, agent_id, spec_shown, launch_exe, args,
-                macos_seatbelt_canonical_path_v1(cs_repo_root()), worktree_path)
+                cs_host_canonical_path_v1(cs_repo_root()), worktree_path)
         if worktree_path != "":
-            val cd_cmd = "cd " + cs_quote_word_if_needed(worktree_path) + " && exec " + exe
+            if sosix_platform() == "windows":
+                val win_wt_dir = cs_container_session_store_root_v1(d.session) + "/launchers/" + agent_id
+                val win_rec = CsContainerSessionRecordV1(
+                    name: cs_container_name(d.session, agent_id), owner: cs_container_owner(d.session),
+                    session: d.session, agent_id: agent_id, spec: spec_shown, backend: "host-worktree",
+                    image: "", executable: exe, argv: args, repo_root: cs_repo_root(),
+                    worktree_path: worktree_path, worktree_owned: false, attempt_dir: win_wt_dir,
+                    stderr_path: cs_stderr_path(d.session, agent_id), pane_id: "", pid: -1,
+                    instance: cs_container_instance(), network: "", mounts: [], env: sub_env_pairs,
+                    state: "running", exit_code: -1)
+                val runner = cs_container_write_runner_for_os_v1(win_rec, [exe] + args, "windows")
+                if runner.is_err():
+                    val _rm_l = dir_remove_all(win_wt_dir)
+                    return (d, "cannot launch " + agent_id + ": " + runner.unwrap_err())
+                val pane_wt = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), win_rec.stderr_path)
+                if pane_wt.pane_id == "":
+                    val _rm_l = dir_remove_all(win_wt_dir)
+                    return (d, "pane backend could not spawn a pane for " + agent_id)
+                return (_attach_with_sub(d, agent_id, pane_wt, sub_id_resolved), "launched " + agent_id + " in pane " +
+                    pane_wt.pane_id + " worktree " + worktree_path)
             var sh_line = "cd '" + worktree_path.replace("'", "'\\''") + "' && exec '" + exe.replace("'", "'\\''") + "'"
             for a in args:
                 sh_line = sh_line + " '" + a.replace("'", "'\\''") + "'"
-            val _unused = cd_cmd
+            if sub_env_pairs.len() > 0:
+                if sub_target_smux != d.session:
+                    cs_set_agent_smux_session(d.session, agent_id, sub_target_smux)
+                match pane_spawn_at_env(sub_target_smux, agent_id, "/bin/sh", ["-c", sh_line],
+                        sub_env_pairs, _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id)):
+                    case Ok(pane_wt):
+                        return (_attach_with_sub(d, agent_id, pane_wt, sub_id_resolved), "launched " + agent_id + " in pane " +
+                            pane_wt.pane_id + " worktree " + worktree_path + " (sub=" + sub_id_resolved + ", smux=" + sub_target_smux + ")")
+                    case Err(err):
+                        return (d, "pane backend could not spawn a pane for " + agent_id + ": " + err)
             val pane_wt = pane_spawn_at(d.session, agent_id, "/bin/sh", ["-c", sh_line],
                 _cs_pane_cols, _cs_pane_rows, cs_stderr_path(d.session, agent_id))
             if pane_wt.pane_id == "":
-                if worktree_owned:
-                    val _rm = cs_worktree_remove_owned_v1(macos_seatbelt_canonical_path_v1(cs_repo_root()), worktree_path)
                 return (d, "pane backend could not spawn a pane for " + agent_id)
-            return (_attach(d, agent_id, pane_wt), "launched " + agent_id + " in pane " +
+            return (_attach_with_sub(d, agent_id, pane_wt, sub_id_resolved), "launched " + agent_id + " in pane " +
                 pane_wt.pane_id + " worktree " + worktree_path)
+
+        if sub_id_resolved != "" or sub_env_pairs.len() > 0 or sub_target_smux != d.session:
+            if sub_target_smux != d.session:
+                cs_set_agent_smux_session(d.session, agent_id, sub_target_smux)
+            val spawn_args = if sub_remote_cmd != "": ["-t", "--", sub_ssh_target, sub_remote_cmd] else: args
+            match pane_spawn_at_env(sub_target_smux, agent_id, exe, spawn_args, sub_env_pairs,
+                    _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id)):
+                case Ok(pane):
+                    val remote_note = if sub_remote_cmd != "": ", remote=" + sub_ssh_target else: ""
+                    val sub_note = if sub_id_resolved != "": " (sub=" + sub_id_resolved + remote_note + ", smux=" + sub_target_smux + ")" else: ""
+                    return (_attach_with_sub(d, agent_id, pane, sub_id_resolved), "launched " + agent_id + " in pane " +
+                        pane.pane_id + sub_note)
+                case Err(err):
+                    return (d, "pane backend could not spawn a pane for " + agent_id + ": " + err)
+
         val pane = pane_spawn_at(d.session, agent_id, exe, args, _cs_pane_cols,
             _cs_pane_rows, cs_stderr_path(d.session, agent_id))
         if pane.pane_id == "":
             return (d, "pane backend could not spawn a pane for " + agent_id)
-        return (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " +
+        return (_attach_with_sub(d, agent_id, pane, sub_id_resolved), "launched " + agent_id + " in pane " +
             pane.pane_id)
     if head.starts_with("chat:"):
         # "chat:<agent_id> <body>" - the body may contain spaces, so split off
@@ -1336,14 +1713,18 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
                 chat_pane = a.pane_id
         if chat_pane == "":
             return (d, "cannot deliver message: " + chat_id + " has no pane yet")
-        if not pane_send(d.session, chat_pane, body):
+        val target_sess = cs_agent_smux_session(d.session, chat_id)
+        if not pane_send(target_sess, chat_pane, body):
             return (d, "pane backend refused the message for " + chat_id)
         return (d, "sent to " + chat_id + " (pane " + chat_pane + ")")
     (d, action)
 
 export CsAgent, CsDashboard
-export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text
+export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text, cs_sub_help_text
 export cs_shell_words, cs_quote_word_if_needed
 export cs_frame_rows, cs_fit, cs_fit_sgr, cs_agent_area, cs_stderr_path, cs_poll_screens
+export cs_roster_indices, cs_selected_position
 export cs_resize_agents, cs_reap_containers
-export cs_launch_argv, cs_launch_argv_with_extras, cs_apply_action, cs_resolve_exe, windows_executable_names
+export cs_set_agent_smux_session, cs_agent_smux_session
+export cs_subscription_extract_flags_v1, cs_subscription_env_pairs_v1
+export cs_launch_argv, cs_launch_argv_with_extras, cs_apply_action, cs_apply_action_with_subscriptions, cs_resolve_exe, windows_executable_names

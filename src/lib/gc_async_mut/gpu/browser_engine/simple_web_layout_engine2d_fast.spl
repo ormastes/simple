@@ -17,8 +17,12 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_last_render_degraded,
     simple_web_layout_material_provenance_after_backend_execution,
     simple_web_layout_render_html_draw_ir_result_with_images,
-    simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images,
+    simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images,
+    simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images_with_element_scroll
 }
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     simple_web_layout_clear_render_degraded,
     simple_web_layout_render_budget_floor_ms,
@@ -40,6 +44,7 @@ use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.helpers_availability.{backend_canonical_name}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage,
     engine2d_draw_ir_adv_composition_with_images,
@@ -47,11 +52,12 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
 }
 use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_draw_census_line, vulkan_draw_census_reset, vulkan_readback_census_line, vulkan_readback_census_reset, vulkan_timing_table, vulkan_timing_reset}
 use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use common.ui.draw_ir.{DrawIrComposition}
 use common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, layout_device_scale_set}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, layout_device_scale_set, draw_ir_viewport_cull, draw_ir_viewport_cull_set}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 
 # Shared clock for the perf-instrumentation start/end pairs below (phase
@@ -147,6 +153,10 @@ class _WebDrawIrTimedRoute:
 
 # ponytail: process-local cache matches the current single-render-thread
 # contract; move it into BrowserRenderer before concurrent renderers are admitted.
+# True while an entry that returns only pixels or a readback is rendering. Its
+# caller cannot see the font evidence of the frame, so the Vulkan lane is told
+# not to fold the whole-frame part of it (Engine2D.set_vulkan_font_frame_evidence).
+var _web_font_frame_evidence_dropped: bool = false
 var _web_draw_ir_route_states: [_WebDrawIrRouteState] = []
 var _web_draw_ir_route_consults: i32 = 0
 var _web_draw_ir_route_canonical_submissions: i32 = 0
@@ -204,8 +214,22 @@ fn _web_fast_engine_healthy(
             return false
         if vulkan.completion_unknown:
             return false
+    if val Some(cv) = engine.cuda_vulkan_backend:
+        if (not cv.initialized or cv.frame_poisoned or
+            not cv.vk.initialized or cv.vk.completion_unknown or cv.vk.cpu_fallback_used or
+            not cv.cuda.initialized or cv.cuda.completion_unknown or
+            cv.cuda.cpu_fallback_used or cv.cuda.session.completion_unknown):
+            return false
+    if val Some(cuda) = engine.cuda_backend:
+        if not cuda.initialized or cuda.completion_unknown:
+            return false
     if val Some(metal) = engine.metal_backend:
         if not metal.initialized:
+            return false
+    if val Some(dx) = engine.directx_backend:
+        if (not dx.initialized or dx.cpu_fallback_used or
+            not dx.native_completion_known or
+            dx.d_framebuffer <= 0 or dx.device_identity <= 0):
             return false
     true
 
@@ -237,20 +261,49 @@ fn _web_fast_engine_cached_device_token(
             return "vulkan;owner=" + slot.owner_generation.to_text() +
                 ";surface=" + handle.to_text() + ";device=" + device.to_text()
         return ""
+    if canonical == "cuda_vulkan":
+        if val Some(cv) = slot.engine.cuda_vulkan_backend:
+            val handle = _web_fast_cuda_vulkan_owner_surface(cv)
+            val device = cv.vk.session.device
+            if handle > 0 and device > 0:
+                return "cuda_vulkan;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
+        return ""
+    if canonical == "cuda":
+        if val Some(cuda) = slot.engine.cuda_backend:
+            val handle = cuda.d_framebuffer
+            val device = cuda_device_identity(cuda.session.device)
+            if cuda.initialized and handle > 0 and device > 0:
+                return "cuda;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
+        return ""
     if canonical == "metal":
         if val Some(metal) = slot.engine.metal_backend:
             if metal.initialized and metal.d_framebuffer > 0 and metal.device_identity > 0:
                 return "metal;owner=" + slot.owner_generation.to_text() +
                     ";surface=" + metal.d_framebuffer.to_text() +
                     ";device=" + metal.device_identity.to_text()
+    if canonical == "directx":
+        if val Some(dx) = slot.engine.directx_backend:
+            if dx.initialized and dx.d_framebuffer > 0 and dx.device_identity > 0:
+                return "directx;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + dx.d_framebuffer.to_text() +
+                    ";device=" + dx.device_identity.to_text()
     ""
 
 fn _web_fast_engine_validated_device_token(
     readback: Engine2DReadback, width: i32, height: i32, backend_name: text
 ) -> text:
-    """Bind a proven readback to the exact currently parked cache owner."""
-    if readback.backend_handle <= 0 or readback.device_identity <= 0:
-        return ""
+    """Bind a proven readback to the exact currently parked cache owner.
+
+    Readback contract relied on (engine2d): a `device_readback` carries the
+    owner's surface as `backend_handle` and its device as `device_identity`
+    -- vulkan: `d_framebuffer` / `session.device`; cuda_vulkan: the exported
+    `vk_ext_fb` (borrowed as `vk.d_framebuffer`) / `vk.session.device`; cuda:
+    `d_framebuffer` / `cuda_device_identity`; metal: `d_framebuffer` /
+    `device_identity`. Every other source, or any mismatch, yields "" so the
+    retained frame is re-rendered instead of reused.
+    """
     val canonical = backend_canonical_name(backend_name)
     val found = _web_fast_engine_slot_index(canonical)
     if found < 0:
@@ -261,24 +314,63 @@ fn _web_fast_engine_validated_device_token(
         not _web_fast_engine_healthy(slot.engine, canonical, width, height)
     ):
         return ""
+    var owner_handle: i64 = 0
+    var owner_identity: i64 = 0
     if canonical == "vulkan":
-        if (
-            slot.engine.vulkan_framebuffer_handle() != readback.backend_handle or
-            slot.engine.vulkan_device_identity() != readback.device_identity
-        ):
-            return ""
+        owner_handle = slot.engine.vulkan_framebuffer_handle()
+        owner_identity = slot.engine.vulkan_device_identity()
+    elif canonical == "cuda_vulkan":
+        if val Some(cv) = slot.engine.cuda_vulkan_backend:
+            owner_handle = _web_fast_cuda_vulkan_owner_surface(cv)
+            owner_identity = cv.vk.session.device
+    elif canonical == "cuda":
+        if val Some(cuda) = slot.engine.cuda_backend:
+            owner_handle = cuda.d_framebuffer
+            owner_identity = cuda_device_identity(cuda.session.device)
     elif canonical == "metal":
         if val Some(metal) = slot.engine.metal_backend:
-            if (
-                metal.d_framebuffer != readback.backend_handle or
-                metal.device_identity != readback.device_identity
-            ):
-                return ""
-        else:
-            return ""
-    else:
+            owner_handle = metal.d_framebuffer
+            owner_identity = metal.device_identity
+    elif canonical == "directx":
+        if val Some(dx) = slot.engine.directx_backend:
+            owner_handle = dx.d_framebuffer
+            owner_identity = dx.device_identity
+    if not web_fast_device_token_binds_readback(
+        readback.source, readback.backend_handle, readback.device_identity,
+        owner_handle, owner_identity
+    ):
         return ""
     _web_fast_engine_cached_device_token(width, height, backend_name)
+
+fn _web_fast_cuda_vulkan_owner_surface(cv: CudaVulkanBackend) -> i64:
+    """The exported surface a cuda_vulkan readback names, or 0 when unvouched.
+
+    Zero unless the Vulkan and CUDA halves are both initialized, unpoisoned,
+    free of host fallback / unknown completion, and backed by `vk_ext_fb`.
+    """
+    if not cv.initialized or cv.frame_poisoned or not cv.vk.initialized or not cv.cuda.initialized:
+        return 0
+    if (cv.vk.cpu_fallback_used or cv.vk.completion_unknown or
+        cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or
+        cv.cuda.session.completion_unknown):
+        return 0
+    if cv.vk_ext_fb <= 0 or cv.vk.d_framebuffer != cv.vk_ext_fb:
+        return 0
+    cv.vk_ext_fb
+
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn web_fast_device_token_binds_readback(
+    readback_source: text, readback_handle: i64, readback_identity: i64,
+    owner_handle: i64, owner_identity: i64
+) -> bool:
+    """Pure contract seam: may this readback authorize a retained frame?
+
+    Only a `device_readback` whose surface handle and device identity are
+    both nonzero and equal to the parked owner's. Fail closed otherwise.
+    """
+    readback_source == "device_readback" and
+        readback_handle > 0 and readback_identity > 0 and
+        readback_handle == owner_handle and readback_identity == owner_identity
 
 fn _web_fast_engine_slot_index(canonical_backend: text) -> i32:
     var index = 0
@@ -305,7 +397,15 @@ fn _web_fast_engine_acquire(
             # batch: the handle any surviving batch names was already submitted
             # and freed, so binding a pipeline on it fails and demotes the
             # whole frame to the CPU fallback.
-            slot.engine.vulkan_discard_stale_pending_compute()
+            if canonical == "directx":
+                slot.engine.directx_discard_stale_pending_compute()
+            else:
+                slot.engine.vulkan_discard_stale_pending_compute()
+            # Nor any clip or mask its previous user left set: `clear` resets
+            # pixels only, so a stale clip would silently drop this frame's
+            # draws outside the old rect.
+            slot.engine.clear_clip()
+            slot.engine.clear_mask()
             return slot
         slot.engine.shutdown()
         _web_fast_engine_discards = _web_fast_engine_discards + 1
@@ -505,7 +605,7 @@ fn _simple_web_layout_execute_draw_ir_composition(
     # publish a partial frame as a complete one. Latch it.
     val lane_demoted = (
         backend_name != "software" and backend_name != "cpu" and
-        render.readback_source == "cpu_fallback")
+        (render.readback_source == "cpu_fallback" or render.readback_source == "cpu_mirror"))
     val material_fallback = simple_web_layout_material_provenance_after_backend_execution(
         material_witness,
         render.skipped_command_count,
@@ -526,8 +626,17 @@ fn _simple_web_layout_execute_draw_ir_composition(
         engine_backend
     else:
         backend_name
+    var render_out = render
+    if actual_backend == "vulkan" or actual_backend == "metal" or actual_backend == "directx":
+        if not lane_demoted and not render.fallback_required and render.readback_source == "device_readback":
+            render_out.selected_backend = actual_backend
+    elif lane_demoted:
+        render_out.selected_backend = "software"
+        render_out.fallback_required = true
+        if render_out.fallback_reason == "":
+            render_out.fallback_reason = "cpu-fallback-readback"
     SimpleWebLayoutEngine2DExecutionResult(
-        render: render, material_fallback: material_fallback,
+        render: render_out, material_fallback: material_fallback,
         # Captured AFTER the layout/style pass has run, so it reflects any
         # budget break in that pass; the vector_font_* fields below are only
         # trustworthy when this is false.
@@ -552,6 +661,8 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     backend_name: text, image_resources: [SimpleOsHostGpuImageResource]
 ) -> (Engine2dDrawIrAdvResult, text):
     var slot = _web_fast_engine_acquire(width, height, backend_name)
+    # Set on every frame: the engine is retained across entries.
+    slot.engine.set_vulkan_font_frame_evidence(not _web_font_frame_evidence_dropped)
     val engine_backend = slot.engine.backend_name()
     slot.engine.clear(0u32)
     var images: [Engine2dResolvedDrawIrImage] = []
@@ -742,6 +853,10 @@ fn _simple_web_layout_draw_ir_cached(
     _web_doc_cache_last_hit = false
     if eligible:
         _web_doc_cache_misses = _web_doc_cache_misses + 1
+    # Every caller rasterizes this result once and returns pixels, so the
+    # Draw IR may stop at the viewport (see draw_ir_viewport_cull_set).
+    val prev_cull = draw_ir_viewport_cull()
+    draw_ir_viewport_cull_set(true)
     val computed = if retry_degraded:
         _simple_web_layout_draw_ir_with_degraded_retry(
             html, width, height, animation_time_ms, animation_instances,
@@ -752,6 +867,7 @@ fn _simple_web_layout_draw_ir_cached(
             html, width, height, animation_time_ms, animation_instances,
             image_resources
         )
+    draw_ir_viewport_cull_set(prev_cull)
     # Never cache an exhausted render: its composition is a truncated document
     # that would then be republished as a complete one on every later frame.
     if eligible and not computed.render_degraded and not simple_web_layout_last_render_degraded():
@@ -932,13 +1048,14 @@ pub fn web_draw_ir_route_stage_line() -> text:
     " cached_reuses=" + _web_draw_ir_route_cached_reuses.to_text()
 
 fn _web_draw_ir_upload_route(
-    composition: DrawIrComposition, width: i32, height: i32, backend_name: text
+    composition: DrawIrComposition, width: i32, height: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     val start_us = _fast_clock.now_micros()
     _web_draw_ir_route_canonical_submissions = (
         _web_draw_ir_route_canonical_submissions + 1)
     val oracle = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, "software", [])
+        composition, width, height, "software", images)
     val oracle_end_us = _fast_clock.now_micros()
     val readback = present_layout_pixels_with_engine2d_readback(
         oracle.pixels, width, height, backend_name, 0u32)
@@ -962,12 +1079,13 @@ fn _web_draw_ir_upload_route(
 # is still a canonical route submission and still reports the oracle's skipped
 # command count, so both remain observable exactly as before.
 fn _web_draw_ir_oracle_route(
-    composition: DrawIrComposition, width: i32, height: i32
+    composition: DrawIrComposition, width: i32, height: i32,
+    images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     _web_draw_ir_route_canonical_submissions = _web_draw_ir_route_canonical_submissions + 1
     val oracle_start_us = _fast_clock.now_micros()
     val oracle = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, "software", [])
+        composition, width, height, "software", images)
     if _web_route_stages_enabled():
         _web_route_stage_oracle_us = _web_route_stage_oracle_us + (_fast_clock.now_micros() - oracle_start_us)
         _web_route_stage_oracle_n = _web_route_stage_oracle_n + 1
@@ -1001,13 +1119,13 @@ pub fn web_draw_ir_readback_absence(readback: Engine2DReadback) -> text:
 
 fn _web_draw_ir_gpu_route(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text
+    backend_name: text, images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     val start_us = _fast_clock.now_micros()
     _web_draw_ir_route_canonical_submissions = (
         _web_draw_ir_route_canonical_submissions + 1)
     val render = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, backend_name, [])
+        composition, width, height, backend_name, images)
     _web_draw_ir_last_comparison_receipt = (
         "backend=" + render.selected_backend +
         ";source=" + render.readback_source +
@@ -1077,11 +1195,25 @@ pub fn web_draw_ir_route_device_authorized(
     """Pure contract seam for the steady-frame GPU authorization test."""
     pixels_match and gpu_device_proven and commands_complete
 
+# Image pixels are not in the composition, so a frame with images keys its
+# route state on their uri + pixel checksum too: a redrawn <canvas> under the
+# same uri must not reuse the validated frame. No images: the key is unchanged.
+fn _web_draw_ir_images_key(images: [SimpleOsHostGpuImageResource]) -> text:
+    var out = ""
+    for img in images:
+        out = out + "|img=" + _web_draw_ir_key_text(img.image_uri) + ":" + img.pixel_checksum.to_text()
+    out
+
 fn _web_draw_ir_choose_route(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text
+    backend_name: text, images: [SimpleOsHostGpuImageResource]
 ) -> [u32]:
-    val key = _web_draw_ir_key(composition, width, height, backend_name)
+    val images_key = _web_draw_ir_images_key(images)
+    val document_identity = _web_draw_ir_document_identity(composition)
+    val entry_device_token = _web_fast_engine_cached_device_token(
+        width, height, backend_name)
+    val key = web_draw_ir_route_key(
+        document_identity, width, height, backend_name, entry_device_token) + images_key
     var state = _web_draw_ir_state(key, backend_name, composition.generation)
     val exact_pixel_count = width.to_i64() * height.to_i64()
     _web_draw_ir_route_consults = _web_draw_ir_route_consults + 1
@@ -1102,7 +1234,7 @@ fn _web_draw_ir_choose_route(
                 _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(state.evidence)
                 return state.validated_pixels
             val gpu = _web_draw_ir_gpu_route(
-                composition, width, height, backend_name)
+                composition, width, height, backend_name, images)
             val gpu_proven = _web_draw_ir_proven(
                 gpu.readback, exact_pixel_count, state.device_identity)
             # Two distinct steady cases, and neither renders a software oracle.
@@ -1167,7 +1299,7 @@ fn _web_draw_ir_choose_route(
             if gpu.skipped_command_count != 0:
                 return []
             val fallback = _web_draw_ir_upload_route(
-                composition, width, height, backend_name)
+                composition, width, height, backend_name, images)
             if fallback.skipped_command_count != 0:
                 return []
             return fallback.oracle_pixels
@@ -1191,7 +1323,7 @@ fn _web_draw_ir_choose_route(
         # no longer lands here — that diverted a proven, pixel-exact device
         # onto the software raster for every steady frame. The margin verdict
         # is published in `state.evidence.should_offload` as evidence only.
-        val oracle = _web_draw_ir_oracle_route(composition, width, height)
+        val oracle = _web_draw_ir_oracle_route(composition, width, height, images)
         if oracle.skipped_command_count != 0:
             return []
         _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(state.evidence)
@@ -1205,13 +1337,13 @@ fn _web_draw_ir_choose_route(
         readback: engine2d_readback([], "not_requested"),
         oracle_pixels: [], elapsed_us: 0, skipped_command_count: 0)
     if sample % 2 == 0:
-        upload = _web_draw_ir_upload_route(composition, width, height, backend_name)
+        upload = _web_draw_ir_upload_route(composition, width, height, backend_name, images)
         gpu = _web_draw_ir_gpu_route(
-            composition, width, height, backend_name)
+            composition, width, height, backend_name, images)
     else:
         gpu = _web_draw_ir_gpu_route(
-            composition, width, height, backend_name)
-        upload = _web_draw_ir_upload_route(composition, width, height, backend_name)
+            composition, width, height, backend_name, images)
+        upload = _web_draw_ir_upload_route(composition, width, height, backend_name, images)
 
     state.upload_samples.push(upload.elapsed_us)
     state.gpu_samples.push(gpu.elapsed_us)
@@ -1284,7 +1416,39 @@ fn _web_draw_ir_choose_route(
         else:
             state.validated_checksum = web_draw_ir_device_checksum(
                 upload.oracle_pixels)
-    val state_index = _web_draw_ir_state_index(key)
+    # A first frame on a device that is not parked yet is keyed with an EMPTY
+    # device token; this very frame parks the engine, so the next frame's key
+    # names the device and used to open a fresh state (samples 1,1,2,3 over
+    # four frames instead of 1,2,3,3). Carry the state over to the device key,
+    # but only when the device that just produced this sample's readback is
+    # the parked owner and the same device the state proved, and only a clean
+    # state: a latched failure (no device yet, mismatch, skipped commands) is
+    # left behind so the device key re-arms fresh. A token that changes from
+    # one device to another still re-arms.
+    var store_key = key
+    if (
+        entry_device_token == "" and state.device_identity > 0 and
+        gpu.readback.device_identity == state.device_identity and
+        state.pixels_match and state.upload_device_proven and
+        state.gpu_device_proven and state.commands_complete and
+        state.readback_absence == ""
+    ):
+        val bound_token = _web_fast_engine_validated_device_token(
+            gpu.readback, width, height, backend_name)
+        if bound_token != "":
+            val bound_key = web_draw_ir_route_key(
+                document_identity, width, height, backend_name, bound_token) + images_key
+            if bound_key != key:
+                val entry_index = _web_draw_ir_state_index(key)
+                if entry_index >= 0:
+                    _web_draw_ir_route_states.remove(entry_index)
+                val stale_index = _web_draw_ir_state_index(bound_key)
+                if stale_index >= 0:
+                    _web_draw_ir_route_states.remove(stale_index)
+                state.key = bound_key
+                _web_draw_ir_route_states.push(state)
+                store_key = bound_key
+    val state_index = _web_draw_ir_state_index(store_key)
     if state_index >= 0:
         _web_draw_ir_route_states[state_index] = state
     _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(evidence)
@@ -1301,7 +1465,7 @@ pub fn web_draw_ir_gpu_route_sample(
     backend_name: text
 ) -> [u32]:
     _web_draw_ir_choose_route(
-        composition, width, height, backend_name.trim().lower())
+        composition, width, height, backend_name.trim().lower(), [])
 
 # Render `html` to a flat ARGB [u32] framebuffer through the layout Draw IR on an
 # Engine2D in native-only fast mode. On Metal this is GPU-rendered with a
@@ -1324,6 +1488,25 @@ pub fn simple_web_layout_render_html_engine2d_result_with_images(
     _simple_web_layout_render_html_engine2d_execution(
         html, width, height, backend_name, -1, [], images, false
     ).render
+
+fn _simple_web_layout_execute_pixels_from_result(
+    layout_result: SimpleWebLayoutDrawIrResult, width: i32, height: i32, backend_name: text
+) -> [u32]:
+    if (
+        web_gpu_paint_enabled() and
+        web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
+    ):
+        return _web_draw_ir_choose_route(
+            layout_result.composition, width, height, backend_name, [])
+    val prior = _web_font_frame_evidence_dropped
+    _web_font_frame_evidence_dropped = true
+    val execution = _simple_web_layout_execute_draw_ir_composition(
+        layout_result.composition, layout_result.material_witness,
+        width, height, backend_name, [])
+    _web_font_frame_evidence_dropped = prior
+    if execution.render.skipped_command_count != 0:
+        return []
+    execution.render.pixels
 
 pub fn simple_web_layout_render_html_pixels_engine2d(html: text, width: i32, height: i32, backend_name: text) -> [u32]:
     if width <= 0 or height <= 0:
@@ -1348,18 +1531,21 @@ pub fn simple_web_layout_render_html_pixels_engine2d(html: text, width: i32, hei
     # would leave the steady frame recomposing the document every frame.
     val layout_result = _simple_web_layout_draw_ir_cached(
         html, width, height, -1, [], [], true)
-    if (
-        web_gpu_paint_enabled() and
-        web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
-    ):
-        return _web_draw_ir_choose_route(
-            layout_result.composition, width, height, backend_name)
-    val execution = _simple_web_layout_execute_draw_ir_composition(
-        layout_result.composition, layout_result.material_witness,
-        width, height, backend_name, [])
-    if execution.render.skipped_command_count != 0:
+    _simple_web_layout_execute_pixels_from_result(layout_result, width, height, backend_name)
+
+# reason: mirrors sibling simple_web_layout_render_html_pixels_engine2d(html, width, height, backend_name) scalar API
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_pixels_engine2d_at_scroll(
+    html: text, width: i32, height: i32, scroll_y: i32, backend_name: text
+) -> [u32]:
+    if width <= 0 or height <= 0:
         return []
-    execution.render.pixels
+    if scroll_y == 0:
+        return simple_web_layout_render_html_pixels_engine2d(html, width, height, backend_name)
+    val layout_result = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+        html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+    )
+    _simple_web_layout_execute_pixels_from_result(layout_result, width, height, backend_name)
 
 # Device-pixel-ratio twin of simple_web_layout_render_html_pixels_engine2d.
 # Layout (and the document cache key) stay in CSS px; the composed Draw IR is
@@ -1370,6 +1556,17 @@ pub fn simple_web_layout_render_html_pixels_engine2d(html: text, width: i32, hei
 pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
     html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text
 ) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(
+        html, css_width, css_height, device_scale, backend_name, [])
+
+# Same, with image resources (each sized at device px, e.g. a page <canvas>
+# bitmap from page_canvas_replay.spl). The SIMPLE_WEB_GPU_PAINT route gets them too.
+# reason: mirrors simple_web_layout_render_html_pixels_engine2d_at_device_scale (html, css size, scale, backend)
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
+) -> [u32]:
     if css_width <= 0 or css_height <= 0 or device_scale < 1:
         return []
     val _phase_on = (env_get("SIMPLE_WEB_PHASE_TRACE") ?? "") == "1"
@@ -1377,7 +1574,7 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
     # paint so nothing after this call, and no 1x render, runs at k.
     layout_device_scale_set(device_scale)
     val layout_result = _simple_web_layout_draw_ir_cached(
-        html, css_width, css_height, -1, [], [], true)
+        html, css_width, css_height, -1, [], images, true)
     layout_device_scale_set(1)
     if _phase_on:
         print "[web-phase] phase=document elapsed_ms={web_document_pipeline_ms()} cache_hit={web_document_cache_hit()}"
@@ -1392,11 +1589,11 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
         web_gpu_paint_enabled() and
         web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
     ):
-        return _web_draw_ir_choose_route(composition, width, height, backend_name)
+        return _web_draw_ir_choose_route(composition, width, height, backend_name, images)
     val _phase_paint_start_us = _fast_clock.now_micros()
     val execution = _simple_web_layout_execute_draw_ir_composition(
         composition, layout_result.material_witness,
-        width, height, backend_name, [])
+        width, height, backend_name, images)
     if _phase_on:
         print "[web-phase] phase=paint elapsed_ms={(_fast_clock.now_micros() - _phase_paint_start_us) / 1000}"
     if execution.render.skipped_command_count != 0:
@@ -1503,7 +1700,7 @@ pub fn simple_web_layout_render_html_presentable_engine2d(html: text, width: i32
         web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
     ):
         return SimpleWebLayoutEngine2DPresentableFrame(
-            pixels: _web_draw_ir_choose_route(layout_result.composition, width, height, backend_name),
+            pixels: _web_draw_ir_choose_route(layout_result.composition, width, height, backend_name, []),
             skipped_command_count: 0, occluded_command_count: 0, skip_reason: "")
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
@@ -1541,7 +1738,36 @@ pub fn simple_web_layout_render_html_presentable_engine2d_at_time_with_animation
     )
     _web_presentable_frame(execution.render, width, height)
 
+# reason: mirrors simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images with element scroll offset
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll(
+    html: text, width: i32, height: i32, backend_name: text,
+    animation_time_ms: i64,
+    animation_instances: [BrowserCssAnimationInstance],
+    images: [SimpleOsHostGpuImageResource],
+    element_id: text,
+    scroll_top: i32
+) -> SimpleWebLayoutEngine2DPresentableFrame:
+    if width <= 0 or height <= 0:
+        return SimpleWebLayoutEngine2DPresentableFrame(pixels: [], skipped_command_count: 0, occluded_command_count: 0, skip_reason: "empty-viewport")
+    val layout_result = simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images_with_element_scroll(
+        html, width, height, animation_time_ms, animation_instances, images, element_id, scroll_top
+    )
+    val execution = _simple_web_layout_execute_draw_ir_composition(
+        layout_result.composition, layout_result.material_witness,
+        width, height, backend_canonical_name(backend_name), images
+    )
+    _web_presentable_frame(execution.render, width, height)
+
 fn _simple_web_layout_render_html_readback_engine2d_result_at_time(html: text, width: i32, height: i32, backend_name: text, animation_time_ms: i64) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, animation_time_ms, [], true)
+
+fn _simple_web_layout_render_html_readback_engine2d_result_core(
+    html: text, width: i32, height: i32, backend_name: text,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource],
+    retry_degraded: bool
+) -> SimpleWebLayoutEngine2DReadbackResult:
     if width <= 0 or height <= 0:
         return SimpleWebLayoutEngine2DReadbackResult(
             readback: engine2d_readback([], "unavailable"),
@@ -1557,8 +1783,13 @@ fn _simple_web_layout_render_html_readback_engine2d_result_at_time(html: text, w
             vector_font_promotion_ready: false
         )
     val execution = _simple_web_layout_render_html_engine2d_execution(
-        html, width, height, backend_name, animation_time_ms, [], [], true
+        html, width, height, backend_name, animation_time_ms, [], images, retry_degraded
     )
+    _readback_result_from_execution(execution)
+
+# The readback record of one engine2d execution: an execution that skipped
+# commands publishes no pixels ("unavailable"), never a partial frame.
+fn _readback_result_from_execution(execution: SimpleWebLayoutEngine2DExecutionResult) -> SimpleWebLayoutEngine2DReadbackResult:
     if execution.render.skipped_command_count != 0:
         return SimpleWebLayoutEngine2DReadbackResult(
             readback: engine2d_readback([], "unavailable"),
@@ -1607,8 +1838,67 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_time(html: text
         html, width, height, backend_name, animation_time_ms
     )
 
+# Readback twins of the `_pixels_engine2d_with_images` /
+# `_pixels_engine2d_at_time_with_images` entry points: same execution route and
+# degraded-retry setting, but the result keeps `readback.source` (and handle /
+# device identity) so a caller such as the Chrome compare lane can reject a
+# silent host fallback instead of scoring CPU pixels as a GPU render.
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn simple_web_layout_render_html_readback_engine2d_result_with_images(
+    html: text, width: i32, height: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, -1, images, true)
+
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(
+    html: text, width: i32, height: i32, backend_name: text,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, animation_time_ms, images, false)
+
+# Readback twin of simple_web_layout_render_html_pixels_engine2d_at_device_scale
+# for the compare app's event and animation frames. Layout runs in CSS px with
+# device-px line metrics. The composition is scaled by k, and the frame is
+# painted into a (css_width*k)x(css_height*k) target, matching Chrome
+# --force-device-scale-factor=k. scroll_y (CSS px) selects the page-scroll Draw
+# IR. The result keeps the readback record, so a GPU lane frame is judged on
+# device provenance. The software backend through this same entry is its
+# oracle.
+# @allow(primitive_api): mirrors the sibling readback entries (bare int size / scale / time / scroll)
+pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    animation_time_ms: i64, scroll_y: i32, images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    if css_width <= 0 or css_height <= 0 or device_scale < 1:
+        return _simple_web_layout_render_html_readback_engine2d_result_core(
+            html, 0, 0, backend_name, animation_time_ms, images, false)
+    layout_device_scale_set(device_scale)
+    val layout_result = if scroll_y != 0:
+        simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images(
+            html, css_width, css_height, animation_time_ms, scroll_y,
+            browser_text_input_overlay_empty(), images)
+    else:
+        _simple_web_layout_draw_ir_cached(
+            html, css_width, css_height, animation_time_ms, [], images, true)
+    layout_device_scale_set(1)
+    val composition = if device_scale == 1:
+        layout_result.composition
+    else:
+        draw_ir_composition_at_device_scale(layout_result.composition, device_scale)
+    val execution = _simple_web_layout_execute_draw_ir_composition(
+        composition, layout_result.material_witness,
+        css_width * device_scale, css_height * device_scale, backend_name, images)
+    _readback_result_from_execution(execution)
+
 pub fn simple_web_layout_render_html_readback_engine2d(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
-    simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name).readback
+    val prior = _web_font_frame_evidence_dropped
+    _web_font_frame_evidence_dropped = true
+    val result = simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name)
+    _web_font_frame_evidence_dropped = prior
+    result.readback
 
 # True when the Metal native fast path is genuinely available, so callers (e.g.
 # the WM compositor at desktop resolution) can gate on it before routing a large
@@ -1618,11 +1908,18 @@ pub fn engine2d_fast_metal_available() -> bool:
     val probe = Engine2D.probe_backend(1, 1, "metal")
     probe.status == BackendStatus.Initialized
 
-export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_device_scale
+export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale, simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
+export simple_web_layout_render_html_pixels_engine2d_with_images, simple_web_layout_render_html_pixels_engine2d_at_time, simple_web_layout_render_html_pixels_engine2d_at_time_with_images
+export simple_web_layout_render_html_pixels_engine2d_at_time_with_animations, simple_web_layout_render_html_pixels_engine2d_at_time_with_animations_with_images
+export web_draw_ir_engine_cache_reuse_count
+export web_cuda_lane_census_line
 export simple_web_layout_render_html_readback_engine2d
-export simple_web_layout_render_html_readback_engine2d_result
+export simple_web_layout_render_html_readback_engine2d_result, simple_web_layout_render_html_readback_engine2d_result_at_time
+export simple_web_layout_render_html_readback_engine2d_result_with_images, simple_web_layout_render_html_readback_engine2d_result_at_time_with_images
+export simple_web_layout_render_html_readback_engine2d_result_at_device_scale
+export web_fast_device_token_binds_readback
 export simple_web_layout_render_html_engine2d_result
-export simple_web_layout_render_html_presentable_engine2d, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images, SimpleWebLayoutEngine2DPresentableFrame
+export simple_web_layout_render_html_presentable_engine2d, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll, SimpleWebLayoutEngine2DPresentableFrame
 export SimpleWebLayoutEngine2DReadbackResult
 export engine2d_fast_metal_available
 export web_draw_ir_gpu_route_policy_reset
@@ -1668,6 +1965,25 @@ pub fn web_vulkan_lane_census_line() -> text:
                 " image_scratch_fallbacks={vk.image_upload_scratch_fallback_count}")
         else:
             out = out + " vk=absent"
+        i = i + 1
+    out
+
+pub fn web_cuda_lane_census_line() -> text:
+    """One-line CUDA-lane census for the pooled engine: which ops ran on the host mirror."""
+    var out = "creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
+    var i = 0
+    while i < _web_fast_engine_slots.len():
+        val slot = _web_fast_engine_slots[i]
+        if val Some(cuda) = slot.engine.cuda_backend:
+            out = out + (
+                " | slot={slot.backend}@{slot.width}x{slot.height}" +
+                " cuda_init={cuda.initialized}" +
+                " cpu_fallback={cuda.cpu_fallback_used}" +
+                " cpu_fallback_ops=[{cuda.cpu_fallback_ops}]" +
+                " cpu_fallback_op_count={cuda.cpu_fallback_op_count}" +
+                " mirror_uploads={cuda.mirror_uploads}" +
+                " mirror_downloads={cuda.mirror_downloads}" +
+                " font_target={slot.engine.last_font_execution_target}")
         i = i + 1
     out
 

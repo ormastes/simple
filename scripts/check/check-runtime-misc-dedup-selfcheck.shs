@@ -16,6 +16,7 @@
 #   ERROR — nothing was checked (...)  exit 2
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd) || { echo "ERROR — nothing was checked (no repo root)"; exit 2; }
+. "$root/scripts/lib/host.shs"
 cd "$root" || { echo "ERROR — nothing was checked (cd failed)"; exit 2; }
 CC=${CC:-clang}
 case "$(basename "$CC")" in *gcc*|*g++*) echo "ERROR — nothing was checked (gcc is forbidden: $CC)"; exit 2;; esac
@@ -23,15 +24,15 @@ command -v "$CC" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no cl
 "$CC" --version 2>/dev/null | grep -qi clang || { echo "ERROR — nothing was checked ($CC is not clang)"; exit 2; }
 out="$root/build/runtime_misc_dedup_selfcheck"
 mkdir -p "$out" || { echo "ERROR — nothing was checked (mkdir $out)"; exit 2; }
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    os=windows; exe=.exe; libs=""
+case "$(host_os 2>/dev/null || printf unknown)" in
+  windows)
+    os=windows; exe=$(host_exe_suffix); libs=""
     resdir=$("$CC" -print-resource-dir 2>/dev/null)
     if [ -n "$resdir" ]; then
-      command -v cygpath >/dev/null 2>&1 && resdir=$(cygpath -u "$resdir")
+      resdir=$(host_path_posix "$resdir" 2>/dev/null || printf '%s' "$resdir")
       PATH="$resdir/lib/windows:$PATH" && export PATH
     fi ;;
-  Linux) os=linux; exe=; libs="-lm" ;;
+  linux) os=linux; exe=; libs="-lm" ;;
   *) os=posix; exe=; libs="-lm" ;;
 esac
 sans="none asan"
@@ -68,6 +69,31 @@ for san in $sans; do
   f=$(grep '^FAILROW' "$out/rows_$san.txt" | sed 's/^FAILROW //' | tr '\n' ' ')
   [ -z "$f" ] || fails="$fails $f"
 done
+
+# Packed-array layout regressions execute against the real native array owner.
+# The Linux link recipe discards unrelated runtime entry points.
+if [ "$os" = linux ]; then
+  native="$out/packed_array_runtime_native.o"
+  "$CC" -std=gnu11 -O0 -ffunction-sections -fdata-sections -I src/runtime \
+    -c src/runtime/runtime_native.c -o "$native" > "$native.build.txt" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fails="$fails packed-array-owner(compile rc=$rc)"
+  else
+    for t in rt_array_extend_packed_selfcheck rt_array_packed_reverse_index_enumerate_selfcheck; do
+      bin="$out/$t"
+      "$CC" -std=gnu11 -O0 -ffunction-sections -fdata-sections -I src/runtime \
+        "$native" "src/runtime/test/$t.c" -Wl,--gc-sections -ldl -lm -lpthread \
+        -o "$bin" > "$bin.build.txt" 2>&1
+      rc=$?
+      if [ "$rc" -ne 0 ]; then fails="$fails $t(compile rc=$rc)"; continue; fi
+      "$bin" > "$bin.txt" 2>&1
+      rc=$?
+      ran=$((ran + 1))
+      [ "$rc" -eq 0 ] || fails="$fails $t(run rc=$rc)"
+    done
+  fi
+fi
 
 # 2. Every includer, in every ownership configuration, still parses.
 syntax() { # <label> <file> [defines...]

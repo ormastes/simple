@@ -23,10 +23,12 @@ Configuration files for build, test, packaging, and tooling.
 | `mcp` | MCP server configurations |
 | `packaging` | Packaging configurations |
 | `perf` | Entry-point import-closure baselines (`entry_closure_baselines.sdn`) frozen by check-entry-closure-ratchet.shs |
-| `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy) |
+| `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy), `host_access_policy.sdn` (reviewed SoSIX/HAL host-access grants and safe replacements) |
 | `process.sdn` | Process configuration |
+| `providers` | STile and backend provider descriptors (`provider_descriptor_v1` SDN manifests) |
 | `README_DOCKER.md` | Docker readme |
 | `resources` | Resource files |
+| `script_compile.sdn` | Background script compilation and packed library cache configuration |
 | `sdoctest.sdn` | Documentation test configuration |
 | `simple.intensive.sdn` | Intensive test configuration |
 | `simple.test.sdn` | Test configuration |
@@ -34,4 +36,6 @@ Configuration files for build, test, packaging, and tooling.
 | `t32_stm_linux_hidden.t32` | TRACE32 STM configuration |
 | `themes` | Theme definitions |
 | `traceability.sdn` | Traceability configuration |
+| `tools` | Product/source/version/evidence inventory; see [tools/FILE.md](tools/FILE.md) |
+| `workspace` | Workspace lifecycle, protection profiles, and bounded exceptions; see [workspace/FILE.md](workspace/FILE.md) |
 | `FILE.md` | This manifest |

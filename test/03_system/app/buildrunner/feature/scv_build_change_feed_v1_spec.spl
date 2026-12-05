@@ -1,22 +1,131 @@
-"""Daemonless capture-to-feed publication. Authored; execution NOT_RUN pending runtime admission."""
+# @req REQ-009 REQ-010 SCV-CACHE-05 SCV-CACHE-06 SCV-CACHE-09
+# @cover src/lib/scv/build_change_feed_v1.spl 80%
+# @manual_section Daemonless SCV build change feed publication and subscriber cursor recovery
+
+"""
+# SCV Build Change Feed v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/simple_scv_compiler_tldr_build_cache_implementation_plan_2026-10-27.md
+**Design:** doc/05_design/scv_full_phase2_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`ScvBuildChangeFeedV1` publishes bounded, single-owner snapshot transitions over
+canonically frozen `BuildFrozenSnapshotV1` universes. Each published event is
+content-addressed by its before/after snapshot IDs and cursors
+(`scv_build_feed_event_id_v1`), ensuring that even after bounded retention
+expires an event, no cursor or event ID is ever reused or misclassified as an
+unchanged no-op.
+
+Subscribers track progress through explicit cursors (`ScvBuildCursorV1`). When
+a slow subscriber falls behind the retained history floor, polling returns
+`StaleCursor` rather than an empty diff; only an explicit resynchronization to
+the current snapshot (`scv_build_feed_acknowledge_v1`) restores `CompleteDelta`
+delivery. Foreign epochs and future sequences fail closed with `UnknownCursor`.
+
+## Examples
+
+```simple
+val initial = scv_build_snapshot_freeze_v1(universe, [], ScvBuildCursorV1("system-feed", 0)).unwrap()
+var feed = scv_build_feed_subscribe_v1(scv_build_feed_new_v1(initial, 1).unwrap(), "build", initial.cursor).unwrap()
+val next = scv_build_snapshot_freeze_v1(universe, [entry], ScvBuildCursorV1("system-feed", 1)).unwrap()
+feed = scv_build_feed_publish_v1(feed, initial.snapshot_id, scv_build_feed_event_id_v1(initial, next), next).unwrap()
+val delta = scv_build_feed_poll_subscription_v1(feed, "build")
+```
+
+- `scv_build_feed_new_v1(initial, retention)` validates retention bounds (`1..65536`)
+  and canonical snapshot integrity before accepting subscribers.
+- `scv_build_feed_publish_v1(feed, expected_root, event_id, after)` enforces
+  expected-root CAS, sequential cursor advancement, and canonical event IDs.
+- `scv_build_feed_poll_subscription_v1(feed, subscriber)` emits `CompleteDelta`
+  only when every intervening snapshot transition remains inside retention.
+- `scv_build_feed_acknowledge_v1(feed, subscriber, cursor)` resynchronizes a
+  stale subscriber directly to an authoritative current snapshot.
+
+## Recovery and troubleshooting
+
+- If `scv_build_feed_poll_subscription_v1` returns `StaleCursor`, read the latest
+  frozen snapshot from `feed.current`, rebuild affected downstream inputs from
+  that authoritative snapshot, and acknowledge `feed.current.cursor`.
+- If `scv_build_feed_poll_v1` returns `UnknownCursor`, verify that the caller's
+  cursor epoch matches the active capture epoch and sequence is within bounds.
+- If `scv_build_feed_publish_v1` rejects a transition, confirm the expected root
+  matches `feed.current.snapshot_id` and `after.cursor.sequence` advances by 1.
+- Persisting captured snapshot feeds under a clean temp directory allows replay
+  auditing of emitted delta fields without mutating frozen input bytes.
+"""
+
 use std.spec.{describe, it, expect, step}
-use std.scv.build_capture_v1.{BuildInputEntryV1, BuildInputUniverseV1, ScvBuildCursorV1, scv_build_snapshot_freeze_v1, scv_build_path_policy_digest_v1}
-use std.scv.build_change_feed_v1.{scv_build_feed_new_v1, scv_build_feed_event_id_v1, scv_build_feed_publish_v1, scv_build_feed_subscribe_v1, scv_build_feed_poll_subscription_v1, scv_build_feed_acknowledge_v1, scv_build_feed_poll_v1}
-use std.common.crypto.sha256.{sha256_text}
+use std.scv.build_capture_v1.{
+    BuildInputEntryV1, BuildInputUniverseV1, ScvBuildCursorV1,
+    scv_build_snapshot_freeze_v1, scv_build_path_policy_digest_v1
+}
+use std.scv.build_change_feed_v1.{
+    scv_build_feed_new_v1, scv_build_feed_event_id_v1, scv_build_feed_publish_v1,
+    scv_build_feed_subscribe_v1, scv_build_feed_poll_subscription_v1,
+    scv_build_feed_acknowledge_v1, scv_build_feed_poll_v1
+}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+
+fn feed_fixture_root_v1() -> text:
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "scv-change-feed-v1-")
+    expect(root.len()).to_be_greater_than(0)
+    root
 
 describe "SCV publishes complete changes to a bounded build subscriber":
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Verify feed retention bounds and cursor epoch before polling or resynchronizing a build subscriber.)
     it "retains exact frozen pairs and expires a slow reader explicitly":
-        step("setup: freeze a complete managed source universe and subscribe at its exact cursor")
+        # @req SCV-CACHE-05
+        # @req SCV-CACHE-06
+        # @req SCV-CACHE-09
+        step("Freeze an initial managed source universe and persist the staged source payload on disk")
+        val root = feed_fixture_root_v1()
+        val src_bytes: [u8] = [1u8, 2u8, 3u8]
+        val src_path = root + "/new.spl"
+        expect(file_write_bytes(src_path, src_bytes)).to_equal(true)
+        val file_cap = capture_file(src_path)
+        val file_ev = file_capture_to_evidence(file_cap, "scv.feed.source")
+        val file_oracle = oracle_spec(
+            "scv.feed.source",
+            [
+                check_exact("scv.feed.source.path", src_path),
+                check_exact("scv.feed.source.exists", "true"),
+                check_exact("scv.feed.source.size_bytes", "3"),
+                check_exact("scv.feed.source.sha256", sha256_u8_hex(src_bytes))
+            ]
+        )
+        expect(compare_evidence(file_ev, file_oracle).status).to_equal(EvidenceStatus.passed)
+
         val digest = sha256_text("system-feed-producer")
         val universe = BuildInputUniverseV1("managed-build-inputs-v1", scv_build_path_policy_digest_v1(),
             ["src"], digest, digest, digest, digest, digest, [])
         val initial = scv_build_snapshot_freeze_v1(universe, [], ScvBuildCursorV1("system-feed", 0)).unwrap()
         var feed = scv_build_feed_subscribe_v1(scv_build_feed_new_v1(initial, 1).unwrap(), "build", initial.cursor).unwrap()
-        step("publish: add a previously absent input through a validated expected-root transition")
-        val entry = BuildInputEntryV1("src/new.spl", "regular", 420, [1, 2, 3], "worktree", digest)
+
+        step("Publish a newly created file through a validated expected-root transition")
+        val entry = BuildInputEntryV1("src/new.spl", "regular", 420, src_bytes, "worktree", digest)
         val added = scv_build_snapshot_freeze_v1(universe, [entry], ScvBuildCursorV1("system-feed", 1)).unwrap()
         feed = scv_build_feed_publish_v1(feed, initial.snapshot_id, scv_build_feed_event_id_v1(initial, added), added).unwrap()
-        step("assert: subscriber sees the exact snapshot pair and negative membership invalidation")
+
+        step("Verify the subscriber receives CompleteDelta and negative membership invalidation via closed oracle")
         val delta = scv_build_feed_poll_subscription_v1(feed, "build")
         expect(delta.status).to_equal("CompleteDelta")
         expect(delta.from_snapshot_id).to_equal(initial.snapshot_id)
@@ -24,14 +133,102 @@ describe "SCV publishes complete changes to a bounded build subscriber":
         expect(delta.membership_changed).to_equal(true)
         expect(delta.changes[0].path).to_equal("src/new.spl")
         expect(delta.changes[0].after!.bytes).to_equal([1, 2, 3])
-        step("publish: remove the source while the subscriber remains at its old cursor")
+        val delta_raw = "FEED-DELTA SCV/1.0\r\n" +
+            "Status: {delta.status}\r\n" +
+            "Membership-Changed: {delta.membership_changed}\r\n" +
+            "From-Seq: {delta.from_cursor.sequence}\r\n" +
+            "To-Seq: {delta.to_cursor.sequence}\r\n" +
+            "\r\n" +
+            "path={delta.changes[0].path}\r\n"
+        val delta_trace = protocol_trace("scv-feed", "feed-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "feed-1", "d-1", delta_raw, "scv.feed.delta/1")])
+        val delta_ev = trace_to_evidence(delta_trace, "scv.feed.delta/1")
+        val delta_oracle = oracle_spec(
+            "scv.feed.delta/1",
+            [
+                check_exact("response.start_line", "FEED-DELTA SCV/1.0"),
+                check_exact("response.headers.status", "CompleteDelta"),
+                check_exact("response.headers.membership-changed", "true"),
+                check_exact("response.headers.from-seq", "0"),
+                check_exact("response.headers.to-seq", "1"),
+                check_exact("response.body.lines", "path=src/new.spl")
+            ]
+        )
+        expect(compare_evidence(delta_ev, delta_oracle).status).to_equal(EvidenceStatus.passed)
+
+        step("Publish a removal past the retention bound and verify StaleCursor and explicit resync")
         val removed = scv_build_snapshot_freeze_v1(universe, [], ScvBuildCursorV1("system-feed", 2)).unwrap()
         feed = scv_build_feed_publish_v1(feed, added.snapshot_id, scv_build_feed_event_id_v1(added, removed), removed).unwrap()
-        step("assert: expired history refuses completeness and explicit snapshot resync restores the cursor")
-        expect(scv_build_feed_poll_subscription_v1(feed, "build").status).to_equal("StaleCursor")
+        val stale_poll = scv_build_feed_poll_subscription_v1(feed, "build")
+        expect(stale_poll.status).to_equal("StaleCursor")
         feed = scv_build_feed_acknowledge_v1(feed, "build", removed.cursor).unwrap()
         val current = scv_build_feed_poll_subscription_v1(feed, "build")
         expect(current.status).to_equal("CompleteDelta")
         expect(current.from_snapshot_id).to_equal(removed.snapshot_id)
         expect(current.changes.len()).to_equal(0)
-        expect(scv_build_feed_poll_v1(feed, ScvBuildCursorV1("foreign", 2)).status).to_equal("UnknownCursor")
+        val foreign_poll = scv_build_feed_poll_v1(feed, ScvBuildCursorV1("foreign", 2))
+        expect(foreign_poll.status).to_equal("UnknownCursor")
+
+        val expiry_raw = "FEED-EXPIRY SCV/1.0\r\n" +
+            "Stale-Status: {stale_poll.status}\r\n" +
+            "Resync-Status: {current.status}\r\n" +
+            "Foreign-Status: {foreign_poll.status}\r\n" +
+            "\r\n" +
+            "resync_seq={current.to_cursor.sequence}\r\n"
+        val expiry_trace = protocol_trace("scv-feed", "feed-2",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "feed-2", "d-2", expiry_raw, "scv.feed.expiry/1")])
+        val expiry_ev = trace_to_evidence(expiry_trace, "scv.feed.expiry/1")
+        val expiry_oracle = oracle_spec(
+            "scv.feed.expiry/1",
+            [
+                check_exact("response.start_line", "FEED-EXPIRY SCV/1.0"),
+                check_exact("response.headers.stale-status", "StaleCursor"),
+                check_exact("response.headers.resync-status", "CompleteDelta"),
+                check_exact("response.headers.foreign-status", "UnknownCursor"),
+                check_exact("response.body.lines", "resync_seq=2")
+            ]
+        )
+        expect(compare_evidence(expiry_ev, expiry_oracle).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure expected_root equals feed.current.snapshot_id and after.cursor.sequence advances monotonically by 1.)
+    it "rejects stale expected roots, duplicate event IDs, and out-of-order cursor sequences":
+        # @req SCV-CACHE-06
+        step("Create an initial change feed at sequence 0")
+        val digest = sha256_text("system-feed-producer")
+        val universe = BuildInputUniverseV1("managed-build-inputs-v1", scv_build_path_policy_digest_v1(),
+            ["src"], digest, digest, digest, digest, digest, [])
+        val initial = scv_build_snapshot_freeze_v1(universe, [], ScvBuildCursorV1("system-feed", 0)).unwrap()
+        val feed = scv_build_feed_new_v1(initial, 2).unwrap()
+
+        step("Reject wrong expected root, forged event ID, and skipped cursor sequence")
+        val next = scv_build_snapshot_freeze_v1(universe, [BuildInputEntryV1("src/a.spl", "regular", 420, [97u8], "worktree", digest)], ScvBuildCursorV1("system-feed", 1)).unwrap()
+        val valid_event_id = scv_build_feed_event_id_v1(initial, next)
+        val wrong_root = scv_build_feed_publish_v1(feed, sha256_text("wrong-root"), valid_event_id, next)
+        val wrong_event = scv_build_feed_publish_v1(feed, initial.snapshot_id, "sha256_" + sha256_text("forged"), next)
+        val gap_snap = scv_build_snapshot_freeze_v1(universe, [], ScvBuildCursorV1("system-feed", 3)).unwrap()
+        val gap_res = scv_build_feed_publish_v1(feed, initial.snapshot_id, scv_build_feed_event_id_v1(initial, gap_snap), gap_snap)
+
+        step("Verify all three refusals fail closed via closed typed-evidence oracle")
+        val refusal_raw = "FEED-REFUSE SCV/1.0\r\n" +
+            "Wrong-Root-Err: {wrong_root.is_err()}\r\n" +
+            "Wrong-Event-Err: {wrong_event.is_err()}\r\n" +
+            "Gap-Seq-Err: {gap_res.is_err()}\r\n" +
+            "\r\n" +
+            "current_seq={feed.current.cursor.sequence}\r\n"
+        val trace = protocol_trace("scv-feed", "feed-refuse",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "feed-refuse", "r-1", refusal_raw, "scv.feed.refuse/1")])
+        val ev = trace_to_evidence(trace, "scv.feed.refuse/1")
+        val spec = oracle_spec(
+            "scv.feed.refuse/1",
+            [
+                check_exact("response.start_line", "FEED-REFUSE SCV/1.0"),
+                check_exact("response.headers.wrong-root-err", "true"),
+                check_exact("response.headers.wrong-event-err", "true"),
+                check_exact("response.headers.gap-seq-err", "true"),
+                check_exact("response.body.lines", "current_seq=0")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)

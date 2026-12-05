@@ -1,0 +1,360 @@
+"""
+## Purpose and audience
+Executable specification of the collection semantic contracts, operation
+identities, creation origins and the operation-accounting oracle in
+`perf_facts/collection_contracts.spl`, for the owners of adaptive-collection
+planning. These records describe meaning only; they never authorize a rewrite,
+so every unknown type, method, site or outcome must be refused rather than
+guessed.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/perf_facts_collection_contracts_spec.spl`.
+Scenarios are grouped by the four record families: contracts, operation ids,
+origins (identity and remap) and the counting oracle.
+
+## Compatibility and limitations
+Site ids are built with the real `collection_feedback` helpers, so the origin
+scenarios pin the binding between that module and this one. Type names are the
+canonical defining-module strings exported by the module.
+
+## Verification guidance and troubleshooting
+A contract failure means a documented ordering or key guarantee changed. An
+origin failure means identity stopped surviving whitespace or comment edits or
+started surviving a real change. A counting failure names the operation and
+outcome pair whose cardinality arithmetic moved.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: perf-facts-collection-contracts
+
+use std.spec.*
+use compiler.semantics.perf_facts.collection_contracts.*
+use compiler.frontend.core.collection_feedback.{parser_collection_site_stem, parser_collection_declaration_hash}
+
+fn cc_site(module_key: text, owner: text, name: text, field: bool, declaration: text) -> text:
+    parser_collection_site_stem(module_key, owner, name, field) + "#" + parser_collection_declaration_hash(declaration)
+
+fn cc_origin(module_key: text, owner: text, name: text, declaration: text, type_fp: text) -> CollectionOriginV1:
+    val site = cc_site(module_key, owner, name, false, declaration)
+    collection_origin_v1(site, module_key, owner, name, CollectionCreationKind.Local, declaration, type_fp).unwrap()
+
+fn cc_op_name(type_name: text, method: text) -> text:
+    match collection_semantic_op_v1(type_name, method):
+        case Some(op): collection_semantic_op_name(op)
+        case None: "unmapped"
+
+fn cc_err(result: Result<CollectionOperationCountsV1, text>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(message): message
+
+describe "collection semantic contracts":
+    it "pins order, key and outcome reporting for every known collection type":
+        # @req REQ-012
+        # @capture(statistics): family, order, key contract and outcome flags per type
+        step("Look up the contract of each of the six canonical type names")
+        val adaptive_map = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_MAP).unwrap()
+        expect(adaptive_map.family).to_equal(CollectionFamily.Map)
+        expect(adaptive_map.order).to_equal(CollectionIterationOrder.KeySortedElseInsertion)  # oracle: sorted while keys have native order, insertion otherwise
+        expect(adaptive_map.key_contract).to_equal(CollectionKeyContract.HashEqOrd)
+        val adaptive_set = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_SET).unwrap()
+        expect(adaptive_set.family).to_equal(CollectionFamily.Set)
+        expect(adaptive_set.order).to_equal(CollectionIterationOrder.KeySortedElseInsertion)
+        val text_map = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_MAP).unwrap()
+        expect(text_map.order).to_equal(CollectionIterationOrder.KeySorted)  # oracle: text keys always have a native order
+        expect(text_map.key_contract).to_equal(CollectionKeyContract.TextKey)
+        val text_set = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_SET).unwrap()
+        expect(text_set.family).to_equal(CollectionFamily.Set)
+        expect(text_set.order).to_equal(CollectionIterationOrder.KeySorted)
+        val generic = collection_semantic_contract_v1(COLLECTION_TYPE_GENERIC_MAP).unwrap()
+        expect(generic.order).to_equal(CollectionIterationOrder.Unspecified)  # oracle: bucket order may change after a resize
+        expect(generic.reports_insert_outcome).to_equal(false)  # oracle: Map.insert does not say whether the key was new
+        expect(generic.reports_erase_outcome).to_equal(true)
+        val builtin = collection_semantic_contract_v1(COLLECTION_TYPE_BUILTIN_DICT).unwrap()
+        expect(builtin.order).to_equal(CollectionIterationOrder.BackendDependent)  # oracle: interpreter sorts keys, native uses slot order
+        expect(builtin.key_contract).to_equal(CollectionKeyContract.RuntimeKey)
+        expect(builtin.reports_erase_outcome).to_equal(false)
+        step("Look up a name that is not a known collection")
+        expect(collection_semantic_contract_v1("user.Map").?).to_equal(false)  # oracle: a same-named user type must not match a stdlib contract
+
+describe "collection semantic operation identities":
+    it "maps methods of every type to their operation and leaves the rest unmapped":
+        # @req REQ-012
+        # @capture(statistics): operation name per (type, method)
+        step("Map the adaptive map and text map surface")
+        for type_name in [COLLECTION_TYPE_ADAPTIVE_MAP, COLLECTION_TYPE_ADAPTIVE_TEXT_MAP]:
+            expect(cc_op_name(type_name, "get")).to_equal("lookup")
+            expect(cc_op_name(type_name, "contains_key")).to_equal("contains")
+            expect(cc_op_name(type_name, "put")).to_equal("insert_or_replace")
+            expect(cc_op_name(type_name, "remove")).to_equal("erase")
+            expect(cc_op_name(type_name, "clear")).to_equal("clear")
+            expect(cc_op_name(type_name, "len")).to_equal("len")
+            expect(cc_op_name(type_name, "keys")).to_equal("iterate")
+            expect(cc_op_name(type_name, "entries")).to_equal("iterate")
+            expect(cc_op_name(type_name, "rehash")).to_equal("unmapped")  # oracle: maintenance is not a user operation
+        step("Map the set surface")
+        for type_name in [COLLECTION_TYPE_ADAPTIVE_SET, COLLECTION_TYPE_ADAPTIVE_TEXT_SET]:
+            expect(cc_op_name(type_name, "contains")).to_equal("contains")
+            expect(cc_op_name(type_name, "insert")).to_equal("insert_if_absent")
+            expect(cc_op_name(type_name, "remove")).to_equal("erase")
+            expect(cc_op_name(type_name, "clear")).to_equal("clear")
+            expect(cc_op_name(type_name, "len")).to_equal("len")
+            expect(cc_op_name(type_name, "snapshot_values")).to_equal("iterate")
+            expect(cc_op_name(type_name, "storage_get")).to_equal("unmapped")  # oracle: unmeasured internal readers stay unmapped
+        step("Map the generic map surface")
+        val generic = COLLECTION_TYPE_GENERIC_MAP
+        expect(cc_op_name(generic, "get")).to_equal("lookup")
+        expect(cc_op_name(generic, "get_or_default")).to_equal("lookup")
+        expect(cc_op_name(generic, "has")).to_equal("contains")
+        expect(cc_op_name(generic, "insert")).to_equal("insert_or_replace")
+        expect(cc_op_name(generic, "insert_if_absent")).to_equal("insert_if_absent")
+        expect(cc_op_name(generic, "remove")).to_equal("erase")
+        expect(cc_op_name(generic, "clear")).to_equal("clear")
+        expect(cc_op_name(generic, "len")).to_equal("len")
+        expect(cc_op_name(generic, "is_empty")).to_equal("len")
+        for method in ["keys", "values", "entries", "for_each"]:
+            expect(cc_op_name(generic, method)).to_equal("iterate")
+        expect(cc_op_name(generic, "rehash")).to_equal("unmapped")  # oracle: rehash is maintenance
+        step("Map the builtin dictionary surface")
+        val dict = COLLECTION_TYPE_BUILTIN_DICT
+        for method in ["get", "get_or", "index_get"]:
+            expect(cc_op_name(dict, method)).to_equal("lookup")
+        for method in ["has", "contains", "contains_key"]:
+            expect(cc_op_name(dict, method)).to_equal("contains")
+        for method in ["set", "insert", "index_set"]:
+            expect(cc_op_name(dict, method)).to_equal("insert_or_replace")
+        expect(cc_op_name(dict, "setdefault")).to_equal("insert_if_absent")
+        expect(cc_op_name(dict, "remove")).to_equal("erase")
+        expect(cc_op_name(dict, "delete")).to_equal("erase")
+        expect(cc_op_name(dict, "clear")).to_equal("clear")
+        for method in ["len", "length", "is_empty"]:
+            expect(cc_op_name(dict, method)).to_equal("len")
+        for method in ["keys", "values", "entries", "items", "for_each", "each"]:
+            expect(cc_op_name(dict, method)).to_equal("iterate")
+        expect(cc_op_name(dict, "merge")).to_equal("unmapped")  # oracle: compound bulk edits fail closed
+        step("Ask about a type that is not a collection")
+        expect(cc_op_name("user.Map", "get")).to_equal("unmapped")  # oracle: no contract, no operation identity
+
+describe "collection creation origins":
+    it "fingerprints declarations by token, not by spacing or line breaks":
+        # @req REQ-012
+        # @capture(statistics): equality of fingerprints for reformatted and edited declarations
+        step("Fingerprint one declaration written three ways")
+        val tight = collection_declaration_token_fingerprint("val m = {}")
+        val loose = collection_declaration_token_fingerprint("val   m   =   {}")
+        val edited = collection_declaration_token_fingerprint("val m = {1: 2}")
+        expect(tight).to_equal(loose)  # oracle: spacing does not change the token stream
+        expect(tight == edited).to_equal(false)  # oracle: a different initializer is a different declaration
+        expect(tight).to_start_with("tok-v1-fnv64:")
+        step("Fingerprint the empty declaration")
+        expect(collection_declaration_token_fingerprint("")).to_start_with("tok-v1-fnv64:")  # oracle: an empty stream still reaches end-of-file
+
+    it "ignores spaces in type arguments but not their identity":
+        # @req REQ-012
+        # @capture(statistics): type fingerprint equality
+        step("Fingerprint one specialization with and without whitespace")
+        val compact = collection_type_fingerprint_v1("Map", ["text", "i64"])
+        val spaced = collection_type_fingerprint_v1("Map", ["te xt", "i\t64"])
+        expect(compact).to_equal(spaced)  # oracle: spaces and tabs inside an argument are stripped
+        expect(compact == collection_type_fingerprint_v1("Map", ["i64", "text"])).to_equal(false)  # oracle: argument order is part of identity
+        expect(compact).to_start_with("ctype-fnv64:")
+
+    it "builds an origin from a site that matches its declaration and refuses any other":
+        # @req REQ-012
+        # @capture(statistics): origin id and refusal messages
+        step("Build an origin from the real collection_feedback site id")
+        val declaration = "val items = {}"
+        val site = cc_site("mod/a", "", "items", false, declaration)
+        val origin = collection_origin_v1(site, "mod/a", "", "items", CollectionCreationKind.Local, declaration, "ctype-x").unwrap()
+        expect(origin.origin_id).to_start_with("corigin-v1:")
+        expect(origin.legacy_site_id).to_equal(site)
+        step("Build the same origin from a reformatted declaration")
+        val reformatted = "val   items   =   {}"
+        val again = collection_origin_v1(cc_site("mod/a", "", "items", false, reformatted), "mod/a", "", "items",
+            CollectionCreationKind.Local, reformatted, "ctype-x").unwrap()
+        expect(again.origin_id).to_equal(origin.origin_id)  # oracle: spacing changes neither the site hash nor the token fingerprint
+        step("Refuse a missing binding, a missing type fingerprint, a foreign site and a foreign declaration")
+        expect(collection_origin_v1(site, "mod/a", "", "", CollectionCreationKind.Local, declaration, "ctype-x").is_err()).to_equal(true)  # oracle: an origin needs a binding name
+        expect(collection_origin_v1(site, "mod/a", "", "items", CollectionCreationKind.Local, declaration, "").is_err()).to_equal(true)  # oracle: an origin needs a type fingerprint
+        expect(collection_origin_v1(site, "mod/b", "", "items", CollectionCreationKind.Local, declaration, "ctype-x").is_err()).to_equal(true)  # oracle: a site from another module is not this binding's
+        expect(collection_origin_v1(site, "mod/a", "", "items", CollectionCreationKind.Local, "val items = {1: 1}", "ctype-x").is_err()).to_equal(true)  # oracle: the site hash was not computed from this declaration
+        step("Build a field origin whose site id carries a parse-order ordinal")
+        val field_site = cc_site("mod/a", "Owner", "table", true, declaration) + ":2"
+        val field = collection_origin_v1(field_site, "mod/a", "Owner", "table", CollectionCreationKind.Field, declaration, "ctype-x").unwrap()
+        expect(field.creation_kind).to_equal(CollectionCreationKind.Field)  # oracle: the ordinal suffix is dropped before comparing hashes
+
+    it "keys a labelled site by its label alone":
+        # @req REQ-012
+        # @capture(statistics): label origin id stability and refusal of a bad label
+        step("Build labelled origins from two different declarations")
+        val label_site = "ast://mod/a/label/hot-table"
+        val first = collection_origin_v1(label_site, "mod/a", "", "t", CollectionCreationKind.Local, "val t = {}", "ctype-x").unwrap()
+        val second = collection_origin_v1(label_site, "mod/a", "", "t", CollectionCreationKind.Local, "val t = {1: 2}", "ctype-x").unwrap()
+        expect(first.origin_id).to_equal(second.origin_id)  # oracle: a user label survives any edit of the declaration
+        expect(first.origin_id).to_start_with("corigin-v1:label:")
+        expect(first.token_fingerprint == second.token_fingerprint).to_equal(false)  # oracle: the token fingerprint still records the edit
+        step("Refuse a label with a space")
+        expect(collection_origin_v1("ast://mod/a/label/bad label", "mod/a", "", "t", CollectionCreationKind.Local, "val t = {}", "ctype-x").is_err()).to_equal(true)  # oracle: labels are word characters, dots and dashes only
+
+    it "numbers repeated origin ids in parse order":
+        # @req REQ-012
+        # @capture(statistics): origin ids after numbering
+        step("Number two identical origins and one distinct origin")
+        val a = cc_origin("mod/a", "", "items", "val items = {}", "ctype-x")
+        val b = cc_origin("mod/a", "", "other", "val other = {}", "ctype-x")
+        val numbered = collection_origins_v1_number([a, b, a])
+        expect(numbered.len()).to_equal(3)  # oracle: three origins in, three out
+        expect(numbered[0].origin_id).to_equal(a.origin_id)  # oracle: the first occurrence keeps the bare id
+        expect(numbered[1].origin_id).to_equal(b.origin_id)  # oracle: a distinct origin is untouched
+        expect(numbered[2].origin_id).to_equal(a.origin_id + ":1")  # oracle: the second occurrence of one id gets ordinal 1
+
+describe "collection origin remapping":
+    it "classifies a previous origin as exact, remapped, ambiguous or lost":
+        # @req REQ-012
+        # @capture(statistics): remap kind per scenario
+        step("Remap an origin that is still present unchanged")
+        val old = cc_origin("mod/a", "", "items", "val items = {}", "ctype-x")
+        val sibling = cc_origin("mod/a", "", "other", "val other = {}", "ctype-x")
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old, sibling], [old, sibling]))).to_equal("exact")
+        step("Remap an origin whose declaration text changed but whose binding and type did not")
+        val edited = cc_origin("mod/a", "", "items", "val items = {1: 2}", "ctype-x")
+        val remapped = collection_origin_remap_v1(old, [old, sibling], [edited, sibling])
+        expect(collection_origin_remap_kind(remapped)).to_equal("remapped")
+        match remapped:
+            case CollectionOriginRemapV1.Remapped(old_id, new_id):
+                expect(old_id).to_equal(old.origin_id)
+                expect(new_id).to_equal(edited.origin_id)
+            case _: expect(false).to_equal(true)
+        step("Remap when two current origins match equally well")
+        val twin = cc_origin("mod/a", "", "items", "val items = {3: 4}", "ctype-x")
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [edited, twin]))).to_equal("ambiguous")  # oracle: two edited candidates cannot be told apart
+        step("Remap when the current list holds the exact id twice")
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [old, old]))).to_equal("ambiguous")  # oracle: a duplicated exact id is ambiguous rather than exact
+        step("Remap when the declaration was deleted or retyped")
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [sibling]))).to_equal("lost")  # oracle: no current origin shares the binding
+        val retyped = cc_origin("mod/a", "", "items", "val items = {1: 2}", "ctype-y")
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [retyped]))).to_equal("lost")  # oracle: a different type fingerprint is a different collection
+        step("Check that a surviving sibling's exact id is never taken over")
+        val claimed = collection_origin_remap_v1(old, [old, edited], [edited])
+        expect(collection_origin_remap_kind(claimed)).to_equal("lost")  # oracle: the edited origin exactly keeps its own previous id, so it is not the successor of old
+        step("Check every remap constructor renders its own kind")
+        expect(collection_origin_remap_kind(CollectionOriginRemapV1.Ambiguous(old_id: "a", candidates: []))).to_equal("ambiguous")
+        expect(collection_origin_remap_kind(CollectionOriginRemapV1.Lost(old_id: "a"))).to_equal("lost")
+
+describe "collection operation accounting":
+    it "counts lookups and contains by hit and miss":
+        # @req REQ-012
+        # @capture(statistics): lookup_hit and lookup_miss after four calls
+        step("Record two hits and two misses across Lookup and Contains")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Lookup, CollectionOpOutcome.Hit).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Lookup, CollectionOpOutcome.Miss).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Contains, CollectionOpOutcome.Hit).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Contains, CollectionOpOutcome.Miss).unwrap()
+        expect(counts.lookup_hit).to_equal(2)  # oracle: one Lookup hit plus one Contains hit
+        expect(counts.lookup_miss).to_equal(2)  # oracle: one Lookup miss plus one Contains miss
+        expect(cc_err(collection_counts_record(counts, CollectionSemanticOp.Lookup, CollectionOpOutcome.NewKey))).to_contain("cannot produce outcome")  # oracle: a lookup cannot insert a key
+
+    it "moves cardinality only on committed insertions and erasures":
+        # @req REQ-012
+        # @capture(statistics): cardinality and counters through an insert-erase-clear sequence
+        step("Insert two new keys, replace one value, and attempt a duplicate insert-if-absent")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.Replaced).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.Present).unwrap()
+        expect(counts.insert_attempt).to_equal(4)  # oracle: four insert calls were made
+        expect(counts.insert_new_key).to_equal(2)  # oracle: two of them added keys
+        expect(counts.replace_value).to_equal(1)  # oracle: exactly one replaced a value
+        expect(counts.cardinality).to_equal(2)  # oracle: replace and present change nothing
+        step("Erase one existing key and one absent key")
+        counts = collection_counts_record(counts, CollectionSemanticOp.Erase, CollectionOpOutcome.Removed).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Erase, CollectionOpOutcome.Absent).unwrap()
+        expect(counts.erase_attempt).to_equal(2)  # oracle: one Removed plus one Absent attempt
+        expect(counts.erase_existing_key).to_equal(1)  # oracle: only the Removed attempt hit a key
+        expect(counts.cardinality).to_equal(1)  # oracle: two keys minus one removal
+        step("Observe len, iterate and clear")
+        counts = collection_counts_record(counts, CollectionSemanticOp.Len, CollectionOpOutcome.Done).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Iterate, CollectionOpOutcome.Done).unwrap()
+        expect(counts.scan_start).to_equal(1)  # oracle: only Iterate starts a scan, Len does not
+        expect(counts.cardinality).to_equal(1)  # oracle: two keys minus one removal
+        counts = collection_counts_record(counts, CollectionSemanticOp.Clear, CollectionOpOutcome.Done).unwrap()
+        expect(counts.clear_count).to_equal(1)  # oracle: one clear call
+        expect(counts.cardinality).to_equal(0)  # oracle: clear empties the collection
+
+    it "refuses outcomes that an operation cannot produce":
+        # @req REQ-012
+        # @capture(statistics): refusal message per impossible pair
+        step("Feed each operation an outcome it can never report")
+        val empty = collection_counts_new()
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.Removed))).to_contain("insert_or_replace")  # oracle: an insert cannot remove
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.Replaced))).to_contain("insert_if_absent")  # oracle: insert-if-absent never replaces
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.Erase, CollectionOpOutcome.Hit))).to_contain("erase")  # oracle: an erase reports removed or absent only
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.Clear, CollectionOpOutcome.Hit))).to_contain("clear")  # oracle: clear reports done only
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.Len, CollectionOpOutcome.Hit))).to_contain("len")  # oracle: len reports done only
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.Iterate, CollectionOpOutcome.Hit))).to_contain("iterate")  # oracle: iterate reports done only
+        step("Erase a key from an empty collection")
+        expect(cc_err(collection_counts_record(empty, CollectionSemanticOp.Erase, CollectionOpOutcome.Removed))).to_contain("empty collection")  # oracle: nothing can be removed from cardinality zero
+
+    it "counts maintenance separately and bounds reinsertions by cardinality":
+        # @req REQ-012
+        # @capture(statistics): maintenance counters and refusals
+        step("Insert three keys and record a rebuild that reinserts all three")
+        var counts = collection_counts_new()
+        var added = 0
+        while added < 3:
+            counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+            added = added + 1
+        val rebuilt = collection_counts_record_maintenance(counts, 3).unwrap()
+        expect(rebuilt.maintenance_events).to_equal(1)  # oracle: one rebuild recorded
+        expect(rebuilt.maintenance_reinserted).to_equal(3)  # oracle: the rebuild reinserted all three stored keys
+        expect(rebuilt.insert_attempt).to_equal(3)  # oracle: maintenance is not a user insertion
+        step("Record rebuilds that reinsert more than exist or a negative number")
+        expect(collection_counts_record_maintenance(counts, 4).?).to_equal(false)  # oracle: four reinsertions exceed the three stored keys
+        expect(collection_counts_record_maintenance(counts, -1).?).to_equal(false)  # oracle: a negative count is impossible
+
+describe "collection origin remapping across scopes":
+    it "never remaps an origin onto a different module, owner or creation kind":
+        # @req REQ-012
+        # @capture(statistics): remap kind for each foreign candidate
+        step("Remap against current origins that share binding and type but live elsewhere")
+        val old = cc_origin("mod/a", "", "items", "val items = {}", "ctype-x")
+        val other_module = cc_origin("mod/b", "", "items", "val items = {1: 2}", "ctype-x")
+        val other_owner = cc_origin("mod/a", "Owner", "items", "val items = {1: 2}", "ctype-x")
+        val field_declaration = "val items = {1: 2}"
+        val field_site = cc_site("mod/a", "", "items", true, field_declaration)
+        val other_kind = collection_origin_v1(field_site, "mod/a", "", "items", CollectionCreationKind.Field, field_declaration, "ctype-x").unwrap()
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [other_module]))).to_equal("lost")  # oracle: a different module is a different collection
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [other_owner]))).to_equal("lost")  # oracle: a different owner path is a different collection
+        expect(collection_origin_remap_kind(collection_origin_remap_v1(old, [old], [other_kind]))).to_equal("lost")  # oracle: a field is not the successor of a local
+
+    it "fingerprints a multi-line declaration by its tokens and ignores the line breaks":
+        # @req REQ-012
+        # @capture(statistics): fingerprint equality between one-line and multi-line forms
+        step("Fingerprint a declaration with a trailing line break and the same declaration without")
+        val split = collection_declaration_token_fingerprint("val m =\n    {}")
+        val joined = collection_declaration_token_fingerprint("val m = {}")
+        expect(split).to_equal(joined)  # oracle: a trailing line break is dropped from the token stream
+        expect(split).to_start_with("tok-v1-fnv64:")
+
+describe "token fingerprints and block structure":
+    it "separates block structure and leading indentation from spacing and line breaks":
+        # @req REQ-012
+        # @capture(statistics): fingerprint equality for block, inline and multi-statement forms
+        step("Fingerprint two statements on separate lines and on one line")
+        val two_lines = collection_declaration_token_fingerprint("val a = 1\nval b = 2")
+        val one_line = collection_declaration_token_fingerprint("val a = 1 val b = 2")
+        expect(two_lines).to_equal(one_line)  # oracle: Newline tokens are not recorded, so the line break between statements is not part of identity
+        step("Fingerprint a block-bodied declaration and an inline one")
+        val block = collection_declaration_token_fingerprint("fn f():\n    1")
+        val inline = collection_declaration_token_fingerprint("fn f(): 1")
+        expect(block == inline).to_equal(false)  # oracle: the block form emits Indent and Dedent tokens that the inline form lacks
+        step("Fingerprint the same block at two indent depths and with leading indentation")
+        val deeper = collection_declaration_token_fingerprint("fn f():\n        1")
+        expect(block).to_equal(deeper)  # oracle: indent depth does not count, only the structure
+        val leading = collection_declaration_token_fingerprint("    val a = 1")
+        expect(leading == collection_declaration_token_fingerprint("val a = 1")).to_equal(false)  # oracle: leading indentation counts

@@ -106,6 +106,28 @@ fn with_env(os: text, arch: text, triple: text, source: text, run_pp: bool) -> [
     [out, detected_os, detected_arch]
 
 describe "@when conformance corpus (pure-Simple preprocessor)":
+    it "selects the actual dynlib kernel import only for SimpleOS and baremetal":
+        step("Preprocess the production dynlib owner before import discovery for every corpus target")
+        val source = file_read("src/os/posix/dynlib.spl")
+        assert_true(source.contains("@when(baremetal or simpleos):"))
+        val explicit_os_source = source.replace("@when(baremetal or simpleos):", "@when(os=\"none\" or os=\"simpleos\"):")
+        for os in TARGET_OS:
+            for arch in TARGET_ARCH:
+                val result = _pp_preprocess_conditionals_target_receipted_v1(source, os, arch)
+                assert_true(result.is_ok())
+                val selected = result.unwrap().source
+                val explicit_result = _pp_preprocess_conditionals_target_receipted_v1(explicit_os_source, os, arch)
+                assert_true(explicit_result.is_ok())
+                assert_equal(selected, explicit_result.unwrap().source)
+                val kernel = os == "simpleos" or os == "none"
+                assert_equal(selected.contains("use os.posix.dylib_async.{"), kernel)
+                assert_equal(selected.contains("fn dylib_open(path:"), not kernel)
+                assert_equal(selected.contains("fn dylib_symbol(handle:"), not kernel)
+                assert_equal(selected.contains("fn dylib_symbol_is_process_callable(handle:"), not kernel)
+                assert_equal(selected.contains("fn dylib_close(handle:"), not kernel)
+                assert_true(selected.contains("use os.posix.host_dynlib_sffi.{"))
+                assert_equal(selected.split("\n").len(), source.split("\n").len())
+
     it "selects the expected branch per (os, arch) through the target-receipted preprocessor":
         step("receipted target mode over the shared corpus")
         assert_equal(malformed_rows("expectations.tsv", 5).join("\n"), "")
@@ -190,7 +212,7 @@ describe "@when conformance corpus (pure-Simple preprocessor)":
             val t = line.trim()
             if t != "" and not t.starts_with("#"):
                 files.push(t)
-        assert_equal(files.len(), 9)
+        assert_equal(files.len(), 10)
         for file in files:
             val source = file_read(file)
             if not source.contains("@when("):

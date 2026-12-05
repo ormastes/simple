@@ -266,14 +266,40 @@ pub(crate) fn flatten_owner_mangled_name(owner: &str, name: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     // A readable stem keeps the symbol diagnosable in a symbol table dump.
-    let stem: String = owner
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(owner)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("{FLATTEN_OWNER_SYMBOL_PREFIX}{stem}_{hash:016x}__{name}")
+    // Built in one allocation: the interpreter's import-bound call path
+    // mangles on every call.
+    let stem = owner.rsplit(['/', '\\']).next().unwrap_or(owner);
+    let mut mangled = String::with_capacity(FLATTEN_OWNER_SYMBOL_PREFIX.len() + stem.len() + 19 + name.len());
+    mangled.push_str(FLATTEN_OWNER_SYMBOL_PREFIX);
+    mangled.extend(stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    {
+        use std::fmt::Write as _;
+        let _ = write!(mangled, "_{hash:016x}__{name}");
+    }
+    mangled
+}
+
+/// Source-level name behind a [`flatten_owner_mangled_name`] symbol
+/// (`__spl_flat_<stem>_<16 hex>__<name>` -> `<name>`), or `name` itself when
+/// it is not such a symbol. Owner-keyed registries index a renamed class
+/// under the name its own module writes.
+pub(crate) fn flatten_owner_source_name(name: &str) -> &str {
+    let Some(rest) = name.strip_prefix(FLATTEN_OWNER_SYMBOL_PREFIX) else {
+        return name;
+    };
+    let bytes = rest.as_bytes();
+    // The hash is exactly 16 lowercase hex digits between `_` and `__`.
+    for start in 0..bytes.len() {
+        let end = start + 1 + 16;
+        if bytes[start] == b'_'
+            && bytes.len() > end + 2
+            && bytes[start + 1..end].iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && &bytes[end..end + 2] == b"__"
+        {
+            return &rest[end + 2..];
+        }
+    }
+    name
 }
 
 pub(crate) fn tag_function_module_owner(function: &mut FunctionDef, owner: &str) {
@@ -1299,6 +1325,16 @@ pub fn push_call_depth(function_name: &str) -> Result<RecursionGuard, crate::err
     })
 }
 
+/// Snapshot current recursion depth and limit when stack overflow detection is active.
+pub fn recursion_depth_budget() -> Option<(usize, usize)> {
+    if !is_stack_overflow_detection_enabled() || field_access_debug_enabled() {
+        return None;
+    }
+    let depth = RECURSION_DEPTH.load(std::sync::atomic::Ordering::Relaxed);
+    let limit = MAX_RECURSION_DEPTH.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    Some((depth, limit))
+}
+
 // Delegate to simple_common::fault_detection for cross-crate compatibility.
 pub use simple_common::fault_detection::set_stack_overflow_detection_enabled;
 pub use simple_common::fault_detection::is_stack_overflow_detection_enabled;
@@ -1426,6 +1462,7 @@ pub(crate) fn clear_moved_vars() {
 ///
 /// Note: Module cache is cleared separately via `clear_module_cache()`.
 pub fn clear_interpreter_state() {
+    crate::interpreter::clear_owner_qualified_classes();
     // Clear BDD registries (accumulate test definitions)
     BDD_REGISTRY_GROUPS.with(|cell| cell.borrow_mut().clear());
     BDD_REGISTRY_CONTEXTS.with(|cell| cell.borrow_mut().clear());
@@ -1436,6 +1473,7 @@ pub fn clear_interpreter_state() {
     // (`state`, `bridge`, ...) leak into the next test that reuses the same
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());
@@ -1768,15 +1806,21 @@ macro_rules! interpreter_thread_state {
         /// DI singletons, move tracking and BDD registries start empty.
         pub(crate) struct InterpreterThreadState {
             $( $field: $ty, )*
+            /// Pending `use lazy` imports, so a first use on the worker loads
+            /// the module there (interpreter_module/lazy_imports.rs).
+            lazy_imports: crate::interpreter::interpreter_module::LazyImportsSnapshot,
         }
 
         impl InterpreterThreadState {
             pub(crate) fn capture() -> Self {
-                Self { $( $field: $path.with(|cell| cell.borrow().clone()), )* }
+                Self { $( $field: $path.with(|cell| cell.borrow().clone()), )*
+                    lazy_imports: crate::interpreter::interpreter_module::capture_lazy_imports(),
+                }
             }
 
             pub(crate) fn install(self) {
                 $( $path.with(|cell| *cell.borrow_mut() = self.$field); )*
+                crate::interpreter::interpreter_module::install_lazy_imports(self.lazy_imports);
             }
         }
     };

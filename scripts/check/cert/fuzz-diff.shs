@@ -9,11 +9,10 @@ set -eu
 # backend on the SAME single binary:
 #     interpret : SIMPLE_EXECUTION_MODE=interpret  <bin> run PROG
 #     compiled  :                                   <bin> run PROG   (default)
-# Every generated program prints a fixed, deterministic value sequence, so ANY
-# stdout divergence is a codegen / optimization defect (a genuine finding). This
-# is a differential oracle: the expected value is never pinned — the interpreter
-# supplies ground truth. Only stdout is compared; stderr (JIT-fallback [INFO],
-# warnings) is discarded.
+# Every generated program prints a fixed, deterministic value sequence. A
+# successful interpreter with nonempty stdout supplies the reference. A failed
+# compiled execution or different compiled stdout is a finding. A missing
+# reference leaves the batch incomplete. Stderr is discarded.
 #
 # A divergent program is SHRUNK (greedy line-removal that preserves the
 # divergence) and the minimized repro is saved under test/cert/fuzz/repros/.
@@ -34,9 +33,8 @@ set -eu
 # Defaults: N=200, START_SEED=1 (deterministic: seed k always yields program k).
 #
 # Exit status:
-#   0  no divergence found over the batch (or self-test passed)
-#   1  at least one interpret-vs-compiled divergence found (a defect), or
-#      self-test failed
+#   0  all seeds yielded successful, agreeing executions (or self-test passed)
+#   1  an execution differed, evidence was incomplete, or self-test failed
 #
 # Env knobs:
 #   SIMPLE_BIN  compiler binary
@@ -49,32 +47,36 @@ SIMPLE_BIN="${SIMPLE_BIN:-/home/ormastes/dev/pub/simple/bin/release/x86_64-unkno
 GEN="$REPO_ROOT/test/cert/fuzz/fuzz_gen.spl"
 REPRO_DIR="$REPO_ROOT/test/cert/fuzz/repros"
 
-usage() { sed -n '3,49p' "$0"; exit 0; }
+usage() { sed -n '3,/^SCRIPT_DIR=/{ /^SCRIPT_DIR=/d; p; }' "$0"; exit 0; }
 
 # generate SEED OUTFILE -> write a random program (interpret mode renders it).
 generate() {
     SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BIN" run "$GEN" "$1" 2>/dev/null > "$2"
 }
 
-# run_mode MODE PROG -> prints program stdout (stderr discarded; crash => empty).
+# run_mode MODE PROG -> prints stdout and returns the program's exit status.
 run_mode() {
     if [ "$1" = interpret ]; then
-        SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BIN" run "$2" 2>/dev/null || true
+        SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BIN" run "$2" 2>/dev/null
     else
-        env -u SIMPLE_EXECUTION_MODE "$SIMPLE_BIN" run "$2" 2>/dev/null || true
+        env -u SIMPLE_EXECUTION_MODE "$SIMPLE_BIN" run "$2" 2>/dev/null
     fi
 }
 
-# diverges PROG -> 0 (true) iff interpret != compiled AND interpret produced
-# non-empty output (a program that fails in BOTH modes is NOT a divergence — it
-# is an invalid/empty case and must not be counted as a defect).
+# diverges PROG -> 0 for a finding, 1 for agreement, 2 for an invalid reference.
 INTERP_OUT=""
 COMPILED_OUT=""
+INTERP_STATUS=0
+COMPILED_STATUS=0
 diverges() {
-    INTERP_OUT=$(run_mode interpret "$1")
-    COMPILED_OUT=$(run_mode compiled "$1")
-    [ -n "$INTERP_OUT" ] || return 1
-    [ "$INTERP_OUT" != "$COMPILED_OUT" ]
+    INTERP_STATUS=0
+    COMPILED_STATUS=0
+    INTERP_OUT=$(run_mode interpret "$1") || INTERP_STATUS=$?
+    COMPILED_OUT=$(run_mode compiled "$1") || COMPILED_STATUS=$?
+    if [ "$INTERP_STATUS" -ne 0 ] || [ -z "$INTERP_OUT" ]; then
+        return 2
+    fi
+    [ "$COMPILED_STATUS" -ne 0 ] || [ "$INTERP_OUT" != "$COMPILED_OUT" ]
 }
 
 # shrink PROG_IN PROG_OUT -> greedy line-removal minimizer that keeps only
@@ -126,12 +128,23 @@ run_batch() {
         generate "$_seed" "$_prog"
         if [ ! -s "$_prog" ]; then
             _empty=$((_empty + 1))
+            printf 'INVALID   seed=%d (generator produced no program)\n' "$_seed"
             _seed=$((_seed + 1))
             continue
         fi
-        if diverges "$_prog"; then
+        _comparison=0
+        diverges "$_prog" || _comparison=$?
+        if [ "$_comparison" -eq 2 ]; then
+            _empty=$((_empty + 1))
+            printf 'INVALID   seed=%d (interpreter needs a successful exit and nonempty stdout)\n' "$_seed"
+            printf '  exits   : interpret=%d compiled=%d\n' "$INTERP_STATUS" "$COMPILED_STATUS"
+        else
+            _ran=$((_ran + 1))
+        fi
+        if [ "$_comparison" -eq 0 ]; then
             _found=$((_found + 1))
             printf 'DIVERGE   seed=%d\n' "$_seed"
+            printf '  exits   : interpret=%d compiled=%d\n' "$INTERP_STATUS" "$COMPILED_STATUS"
             printf '  interp  | %s\n' "$(printf '%s' "$INTERP_OUT" | tr '\n' ';')"
             printf '  compiled| %s\n' "$(printf '%s' "$COMPILED_OUT" | tr '\n' ';')"
             mkdir -p "$REPRO_DIR"
@@ -142,17 +155,20 @@ run_batch() {
             printf '  saved   : %s\n' "$_raw"
             printf '  shrunk  : %s (%d lines)\n' "$_min" "$(wc -l < "$_min")"
         fi
-        _ran=$((_ran + 1))
         _seed=$((_seed + 1))
     done
 
     printf '\n-- summary: %d generated, %d ran, %d empty/invalid, %d DIVERGENCE(S) --\n' \
         "$_n" "$_ran" "$_empty" "$_found"
     if [ "$_found" -ne 0 ]; then
-        printf 'RESULT: DIVERGENCE FOUND (codegen defect(s); repros in %s)\n' "$REPRO_DIR"
+        printf 'RESULT: DIVERGENCE FOUND (compiled execution differed; repros in %s)\n' "$REPRO_DIR"
         return 1
     fi
-    printf 'RESULT: no divergence over batch (interpret == compiled on all ran programs)\n'
+    if [ "$_empty" -ne 0 ] || [ "$_ran" -eq 0 ]; then
+        printf 'RESULT: INCOMPLETE (usable interpreter reference required for every seed)\n'
+        return 1
+    fi
+    printf 'RESULT: no divergence over batch (both modes exited successfully and matched stdout)\n'
     return 0
 }
 
@@ -171,8 +187,10 @@ self_test() {
     printf '== self-test 1: agreeing program (must NOT be flagged) ==\n'
     if diverges "$_ok"; then
         printf 'BAD  agreement wrongly flagged (interp=%s compiled=%s)\n\n' "$INTERP_OUT" "$COMPILED_OUT"; _fail=1
-    else
+    elif [ "$?" -eq 1 ]; then
         printf 'OK   not flagged (interp=%s compiled=%s)\n\n' "$INTERP_OUT" "$COMPILED_OUT"
+    else
+        printf 'BAD  agreeing program lacked a usable reference\n\n'; _fail=1
     fi
 
     # (2) KNOWN divergence: built-in Result.unwrap() is frozen-buggy in the
@@ -196,8 +214,10 @@ self_test() {
     printf '== self-test 3: both-modes-fail (must NOT be flagged) ==\n'
     if diverges "$_crash"; then
         printf 'BAD  mutual failure wrongly flagged as divergence\n\n'; _fail=1
+    elif [ "$?" -eq 2 ]; then
+        printf 'OK   mutual failure flagged as invalid reference\n\n'
     else
-        printf 'OK   mutual failure not flagged (interp empty => skipped)\n\n'
+        printf 'BAD  mutual failure wrongly counted as agreement\n\n'; _fail=1
     fi
 
     # (4) shrinker soundness: shrink the known-divergent case and confirm the
@@ -211,11 +231,28 @@ self_test() {
         printf 'BAD  shrinker destroyed the divergence\n\n'; _fail=1
     fi
 
+    printf '== self-test 5: matching stdout with failed compiled execution ==\n'
+    cat > "$_tmp/exit-probe" <<'EOF'
+#!/bin/sh
+printf '42\n'
+[ "${SIMPLE_EXECUTION_MODE:-}" = interpret ] || exit 7
+EOF
+    chmod +x "$_tmp/exit-probe"
+    _saved_bin="$SIMPLE_BIN"
+    SIMPLE_BIN="$_tmp/exit-probe"
+    if diverges "$_ok" && [ "$INTERP_STATUS" -eq 0 ] && [ "$COMPILED_STATUS" -eq 7 ] &&
+       [ "$INTERP_OUT" = 42 ] && [ "$COMPILED_OUT" = 42 ]; then
+        printf 'OK   failed compiled execution flagged with matching stdout\n\n'
+    else
+        printf 'BAD  failed compiled execution was missed\n\n'; _fail=1
+    fi
+    SIMPLE_BIN="$_saved_bin"
+
     if [ "$_fail" -ne 0 ]; then
         printf 'SELF-TEST: FAIL (oracle does not discriminate correctly)\n'
         return 1
     fi
-    printf 'SELF-TEST: PASS (flags known divergence, ignores agreement + mutual failure, shrinker sound)\n'
+    printf 'SELF-TEST: PASS (flags output and execution differences, distinguishes invalid references, shrinker sound)\n'
     return 0
 }
 

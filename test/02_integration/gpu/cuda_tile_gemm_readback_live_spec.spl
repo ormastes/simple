@@ -1,0 +1,88 @@
+"""Physical CUDA execution and CPU parity for the checked tile GEMM operation."""
+
+# @tag: integration, cuda, hardware, strict, processing-ir
+use std.common.processing.tile_ir.*
+use std.gc_async_mut.processing.cuda_tile_gemm.*
+use std.spec.*
+
+describe "native CUDA binary16 tile GEMM":
+    it "runs strided odd tiles and binary32 cancellation on a physical device":
+        # @req TILE-01
+        # @req TILE-03
+        # @req TILE-08
+        var executor = ProcessingCudaTileExecutor.create()
+        val left = ProcessingTileF16View(
+            values: [0x7c00u16, 0x6c00u16, 0x3c00u16, 0x6c00u16, 0x7c00u16,
+                0x3c00u16, 0x4000u16, 0x4200u16],
+            rows: 2, cols: 3, offset: 1, row_stride: 4
+        )
+        val right = ProcessingTileF16View(
+            values: [0x6c00u16, 0x3c00u16, 0x7c00u16,
+                0x3c00u16, 0u16, 0x7c00u16, 0xec00u16, 0x4000u16],
+            rows: 3, cols: 2, offset: 0, row_stride: 3
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 3, tile_cols: 1, inner_step: 2, relu: true
+        )
+        val reference = processing_tile_gemm_cpu_execute(ir)
+        val first = processing_tile_gemm_execute_cuda_with_executor(executor, ir)
+        val second = processing_tile_gemm_execute_cuda_with_executor(executor, ir)
+        val closed = executor.shutdown()
+        expect(reference.valid).to_equal(true)
+        expect(first.reason).to_equal("ok")
+        expect(first.completed).to_equal(true)
+        expect(first.submitted).to_equal(true)
+        expect(first.device_origin).to_equal(true)
+        expect(first.completion_unknown).to_equal(false)
+        expect(first.device_identity).to_be_greater_than(0)
+        expect(first.values).to_equal(reference.values)
+        expect(first.values[0]).to_equal(0.0 as f32)
+        expect(second.device_origin).to_equal(true)
+        expect(second.device_identity).to_equal(first.device_identity)
+        expect(second.values).to_equal(reference.values)
+        expect(closed).to_equal(true)
+
+    it "evaluates zero K on CUDA and leaves empty output unsubmitted":
+        # @req TILE-03
+        # @req TILE-08
+        var executor = ProcessingCudaTileExecutor.create()
+        val left = ProcessingTileF16View(values: [], rows: 2, cols: 0, offset: 0, row_stride: 0)
+        val right = ProcessingTileF16View(values: [], rows: 0, cols: 3, offset: 0, row_stride: 3)
+        val empty = ProcessingTileF16View(values: [], rows: 0, cols: 0, offset: 0, row_stride: 0)
+        val zero_k = processing_tile_gemm_execute_cuda_with_executor(executor, ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false
+        ))
+        val no_op = processing_tile_gemm_execute_cuda_with_executor(executor, ProcessingTileGemmIr(
+            left: left, right: empty, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false
+        ))
+        val closed = executor.shutdown()
+        val zeros: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        expect(zero_k.reason).to_equal("ok")
+        expect(zero_k.submitted).to_equal(true)
+        expect(zero_k.device_origin).to_equal(true)
+        expect(zero_k.values).to_equal(zeros)
+        expect(no_op.completed).to_equal(true)
+        expect(no_op.submitted).to_equal(false)
+        expect(no_op.device_origin).to_equal(false)
+        expect(no_op.values.len()).to_equal(0)
+        expect(closed).to_equal(true)
+
+    it "rejects invalid regions without submitting or opening a device":
+        # @req TILE-01
+        # @req TILE-08
+        var executor = ProcessingCudaTileExecutor.create()
+        val too_short = ProcessingTileF16View(
+            values: [0x3c00u16], rows: 2, cols: 1, offset: 0, row_stride: 1
+        )
+        val right = ProcessingTileF16View(
+            values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1
+        )
+        val result = processing_tile_gemm_execute_cuda_with_executor(executor, ProcessingTileGemmIr(
+            left: too_short, right: right, tile_rows: 2, tile_cols: 1, inner_step: 1, relu: false
+        ))
+        val closed = executor.shutdown()
+        expect(result.reason).to_equal("tile-gemm-invalid-left-view")
+        expect(result.completed).to_equal(false)
+        expect(result.submitted).to_equal(false)
+        expect(result.device_identity).to_equal(0)
+        expect(closed).to_equal(true)

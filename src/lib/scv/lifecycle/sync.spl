@@ -3,8 +3,8 @@
 
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.lifecycle.model.{RemoteBinding, SyncConflict}
-use std.scv.lifecycle.codec.{LifecycleRecord}
-use std.scv.lifecycle.store.{lifecycle_store_write}
+use std.scv.lifecycle.codec.{LifecycleRecord, lifecycle_record}
+use std.scv.lifecycle.store.{LifecycleStoreProbe, lifecycle_store_write, lifecycle_store_probe}
 use std.scv.lifecycle.entity_codec.{sync_conflict_record_typed}
 
 struct SyncFieldPlan:
@@ -74,4 +74,31 @@ fn lifecycle_persist_sync_conflict(root: text, plan: SyncFieldPlan) -> bool:
         return false
     lifecycle_store_write(root, lifecycle_sync_conflict_record(plan.conflict.?))
 
+fn _lifecycle_outbox_record(event: LifecycleOutboxEvent) -> LifecycleRecord:
+    lifecycle_record("outbox", event.event_id, [
+        "specversion=" + event.specversion,
+        "source=" + event.source,
+        "event_type=" + event.event_type,
+        "subject=" + event.subject,
+        "time=" + event.time,
+        "data_schema=" + event.data_schema,
+        "correlation_id=" + event.correlation_id,
+        "causation_id=" + event.causation_id,
+        "idempotency_key=" + event.idempotency_key,
+        "provider_delivery_id=" + event.provider_delivery_id,
+        "payload_digest=" + event.payload_digest
+    ])
+
+pub fn lifecycle_outbox_probe(root: text, event_id: text) -> LifecycleStoreProbe:
+    lifecycle_store_probe(root, "outbox", event_id)
+
+@allow(primitive_api)  # Outbox enqueue success flag
+pub fn lifecycle_outbox_enqueue(root: text, event: LifecycleOutboxEvent) -> bool:
+    val existing = lifecycle_outbox_probe(root, event.event_id)
+    val record = _lifecycle_outbox_record(event)
+    if existing.status == "found":
+        return existing.record.?.digest == record.digest
+    lifecycle_store_write(root, record)
+
 export SyncFieldPlan, LifecycleOutboxEvent, lifecycle_sync_field, lifecycle_outbox_id, lifecycle_outbox_event, lifecycle_outbox_event_at, lifecycle_sync_conflict_record, lifecycle_persist_sync_conflict
+export lifecycle_outbox_probe, lifecycle_outbox_enqueue

@@ -1,0 +1,436 @@
+#![allow(primitive_api)] # iOS keycode, multi-touch gesture, and IME mappers operate on integer HID usages and point coordinates
+# Pure iOS Hardware Keyboard (UIKey), Multi-Touch (UITouch) & UITextInput IME Translation
+#
+# Maps Apple UIKeyboardHIDUsage (USB HID Page 0x07) integers to canonical
+# key codes (CANON_*), recognizes single- and multi-touch gestures
+# (Tap, LongPress, Pan, Pinch, EdgeBackSwipe) from UITouch samples in logical
+# points emitting UIEvent values, and translates UITextInput IosImeEvent
+# variants to UIEvent composition / commit / delete actions.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.ios.types.{
+    IosImeEvent,
+    IosTouchPhase,
+    IosTouchPoint
+}
+use common.ui.key_code.{
+    CANON_UNKNOWN,
+    CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_SHIFT, CANON_CTRL,
+    CANON_ALT, CANON_CAPSLOCK, CANON_ESCAPE, CANON_SPACE,
+    CANON_PAGEUP, CANON_PAGEDOWN, CANON_END, CANON_HOME,
+    CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN,
+    CANON_INSERT, CANON_DELETE, CANON_META,
+    CANON_0, CANON_1, CANON_A, CANON_F1,
+    CANON_SEMICOLON, CANON_EQUALS, CANON_COMMA, CANON_MINUS,
+    CANON_PERIOD, CANON_SLASH, CANON_BACKTICK,
+    CANON_LEFT_BRACKET, CANON_BACKSLASH, CANON_RIGHT_BRACKET, CANON_QUOTE
+}
+use common.ui.widget.{UIEvent}
+
+# Touch recognition thresholds in UIKit logical points / milliseconds.
+pub val IOS_TOUCH_SLOP_PT: i64 = 10
+pub val IOS_LONG_PRESS_MS: i64 = 500
+pub val IOS_EDGE_BACK_PT: i64 = 28
+pub val IOS_EDGE_BACK_MIN_DX_PT: i64 = 60
+pub val IOS_EDGE_BACK_MAX_DY_PT: i64 = 40
+
+# ============================================================================
+# Hardware Keyboard UIKey (UIKeyboardHIDUsage, Page 0x07) -> Canonical Key Code
+# ============================================================================
+
+pub fn ios_uikey_to_canon(hid_usage: i64) -> i64:
+    """Map an Apple UIKey.keyCode (UIKeyboardHIDUsage, USB HID page 0x07) to a canonical CANON_* key code."""
+    if hid_usage >= 4 and hid_usage <= 29:
+        return CANON_A + (hid_usage - 4)                # keyboardA..keyboardZ (0x04..0x1D)
+    if hid_usage >= 30 and hid_usage <= 38:
+        return CANON_1 + (hid_usage - 30)               # keyboard1..keyboard9 (0x1E..0x26)
+    if hid_usage == 39: return CANON_0                  # keyboard0 (0x27)
+    if hid_usage == 40: return CANON_ENTER              # keyboardReturnOrEnter (0x28)
+    if hid_usage == 41: return CANON_ESCAPE             # keyboardEscape (0x29)
+    if hid_usage == 42: return CANON_BACKSPACE          # keyboardDeleteOrBackspace (0x2A)
+    if hid_usage == 43: return CANON_TAB                # keyboardTab (0x2B)
+    if hid_usage == 44: return CANON_SPACE              # keyboardSpacebar (0x2C)
+    if hid_usage == 45: return CANON_MINUS              # keyboardHyphen (0x2D)
+    if hid_usage == 46: return CANON_EQUALS             # keyboardEqualSign (0x2E)
+    if hid_usage == 47: return CANON_LEFT_BRACKET       # keyboardOpenBracket (0x2F)
+    if hid_usage == 48: return CANON_RIGHT_BRACKET      # keyboardCloseBracket (0x30)
+    if hid_usage == 49: return CANON_BACKSLASH          # keyboardBackslash (0x31)
+    if hid_usage == 51: return CANON_SEMICOLON          # keyboardSemicolon (0x33)
+    if hid_usage == 52: return CANON_QUOTE              # keyboardQuote (0x34)
+    if hid_usage == 53: return CANON_BACKTICK           # keyboardGraveAccentAndTilde (0x35)
+    if hid_usage == 54: return CANON_COMMA              # keyboardComma (0x36)
+    if hid_usage == 55: return CANON_PERIOD             # keyboardPeriod (0x37)
+    if hid_usage == 56: return CANON_SLASH              # keyboardSlash (0x38)
+    if hid_usage == 57: return CANON_CAPSLOCK           # keyboardCapsLock (0x39)
+    if hid_usage >= 58 and hid_usage <= 69:
+        return CANON_F1 + (hid_usage - 58)              # keyboardF1..keyboardF12 (0x3A..0x45)
+    if hid_usage == 73: return CANON_INSERT             # keyboardInsert (0x49)
+    if hid_usage == 74: return CANON_HOME               # keyboardHome (0x4A)
+    if hid_usage == 75: return CANON_PAGEUP             # keyboardPageUp (0x4B)
+    if hid_usage == 76: return CANON_DELETE             # keyboardDeleteForward (0x4C)
+    if hid_usage == 77: return CANON_END                # keyboardEnd (0x4D)
+    if hid_usage == 78: return CANON_PAGEDOWN           # keyboardPageDown (0x4E)
+    if hid_usage == 79: return CANON_RIGHT              # keyboardRightArrow (0x4F)
+    if hid_usage == 80: return CANON_LEFT               # keyboardLeftArrow (0x50)
+    if hid_usage == 81: return CANON_DOWN               # keyboardDownArrow (0x51)
+    if hid_usage == 82: return CANON_UP                 # keyboardUpArrow (0x52)
+    if hid_usage == 88: return CANON_ENTER              # keypadEnter (0x58)
+    if hid_usage == 224 or hid_usage == 228: return CANON_CTRL   # Left/Right Control (0xE0/0xE4)
+    if hid_usage == 225 or hid_usage == 229: return CANON_SHIFT  # Left/Right Shift (0xE1/0xE5)
+    if hid_usage == 226 or hid_usage == 230: return CANON_ALT    # Left/Right Option/Alt (0xE2/0xE6)
+    if hid_usage == 227 or hid_usage == 231: return CANON_META   # Left/Right Command/GUI (0xE3/0xE7)
+    CANON_UNKNOWN
+
+# ============================================================================
+# Gesture Kinds & Pure Point Geometry Helpers
+# ============================================================================
+
+pub enum IosGestureKind:
+    None
+    Tap
+    LongPress
+    Pan
+    Pinch
+    EdgeBackSwipe
+
+pub struct IosTouchResult:
+    events: [UIEvent]
+    gestures: [IosGestureKind]
+
+fn _isqrt_i64(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+pub fn touch_distance_pt(a: IosTouchPoint, b: IosTouchPoint) -> i64:
+    """Compute integer Euclidean distance in points between two UITouch samples."""
+    val dx = a.x_pt - b.x_pt
+    val dy = a.y_pt - b.y_pt
+    _isqrt_i64(dx * dx + dy * dy)
+
+pub fn compute_pinch_ratio_permille(prev_dist_pt: i64, curr_dist_pt: i64) -> i64:
+    """Compute pinch scale ratio in permille (1000 = 1.0x)."""
+    if prev_dist_pt <= 0:
+        return 1000
+    (curr_dist_pt * 1000) / prev_dist_pt
+
+pub fn is_tap_within_slop_pt(down_x_pt: i64, down_y_pt: i64, up_x_pt: i64, up_y_pt: i64) -> bool:
+    """True when pointer movement stayed strictly below IOS_TOUCH_SLOP_PT (10pt)."""
+    val dx = up_x_pt - down_x_pt
+    val dy = up_y_pt - down_y_pt
+    (dx * dx + dy * dy) < (IOS_TOUCH_SLOP_PT * IOS_TOUCH_SLOP_PT)
+
+pub fn is_long_press_duration(down_ms: i64, now_ms: i64) -> bool:
+    """True when elapsed press duration is at least IOS_LONG_PRESS_MS (500ms)."""
+    (now_ms - down_ms) >= IOS_LONG_PRESS_MS
+
+fn _upsert_touch(points: [IosTouchPoint], pt: IosTouchPoint) -> [IosTouchPoint]:
+    var out: [IosTouchPoint] = []
+    var replaced = false
+    for existing in points:
+        if existing.touch_id == pt.touch_id:
+            out.push(pt)
+            replaced = true
+        else:
+            out.push(existing)
+    if not replaced:
+        out.push(pt)
+    out
+
+fn _remove_touch(points: [IosTouchPoint], touch_id: i64) -> [IosTouchPoint]:
+    var out: [IosTouchPoint] = []
+    for existing in points:
+        if existing.touch_id != touch_id:
+            out.push(existing)
+    out
+
+# ============================================================================
+# UITouch Multi-Touch & Gesture Recognizer
+# ============================================================================
+
+pub class IosTouchRecognizer:
+    active_points: [IosTouchPoint]
+    down_x_pt: i64
+    down_y_pt: i64
+    down_time_ms: i64
+    prev_x_pt: i64
+    prev_y_pt: i64
+    prev_time_ms: i64
+    moved_beyond_slop: bool
+    long_press_emitted: bool
+    had_multi_touch: bool
+    last_pan_dx_pt: i64
+    last_pan_dy_pt: i64
+    prev_pinch_dist_pt: i64
+    curr_pinch_dist_pt: i64
+    pinch_ratio_permille: i64
+    last_gesture: IosGestureKind
+
+    me reset():
+        """Reset all active UITouch and gesture recognizer state."""
+        self.active_points = []
+        self.down_x_pt = 0
+        self.down_y_pt = 0
+        self.down_time_ms = 0
+        self.prev_x_pt = 0
+        self.prev_y_pt = 0
+        self.prev_time_ms = 0
+        self.moved_beyond_slop = false
+        self.long_press_emitted = false
+        self.had_multi_touch = false
+        self.last_pan_dx_pt = 0
+        self.last_pan_dy_pt = 0
+        self.prev_pinch_dist_pt = 0
+        self.curr_pinch_dist_pt = 0
+        self.pinch_ratio_permille = 1000
+        self.last_gesture = IosGestureKind.None
+
+    fn active_touch_count() -> i64:
+        """Return count of currently active UITouch contacts."""
+        self.active_points.len()
+
+    me handle_touches(points: [IosTouchPoint], timestamp_ms: i64) -> IosTouchResult:
+        """Process a batch of UITouch samples and emit semantic UIEvents and iOS gestures."""
+        var events: [UIEvent] = []
+        var gestures: [IosGestureKind] = []
+        if points.len() == 0:
+            return IosTouchResult(events: events, gestures: gestures)
+
+        var any_moved = false
+        var ended_points: [IosTouchPoint] = []
+        var cancelled_points: [IosTouchPoint] = []
+
+        # Pass 1: register Began, Moved, and Stationary touches into active_points.
+        for pt in points:
+            match pt.phase:
+                case IosTouchPhase.Began:
+                    val was_empty = self.active_points.len() == 0
+                    self.active_points = _upsert_touch(self.active_points, pt)
+                    if was_empty:
+                        self.down_x_pt = pt.x_pt
+                        self.down_y_pt = pt.y_pt
+                        self.down_time_ms = timestamp_ms
+                        self.prev_x_pt = pt.x_pt
+                        self.prev_y_pt = pt.y_pt
+                        self.prev_time_ms = timestamp_ms
+                        self.moved_beyond_slop = false
+                        self.long_press_emitted = false
+                        self.had_multi_touch = false
+                        self.last_pan_dx_pt = 0
+                        self.last_pan_dy_pt = 0
+                        self.pinch_ratio_permille = 1000
+                        self.prev_pinch_dist_pt = 0
+                        self.curr_pinch_dist_pt = 0
+                        self.last_gesture = IosGestureKind.None
+                    events.push(UIEvent.TouchPress(x: pt.x_pt as i32, y: pt.y_pt as i32))
+                    if self.active_points.len() >= 2:
+                        self.had_multi_touch = true
+                        val d = touch_distance_pt(self.active_points[0], self.active_points[1])
+                        self.prev_pinch_dist_pt = d
+                        self.curr_pinch_dist_pt = d
+                        self.pinch_ratio_permille = 1000
+                case IosTouchPhase.Moved:
+                    self.active_points = _upsert_touch(self.active_points, pt)
+                    any_moved = true
+                case IosTouchPhase.Stationary:
+                    self.active_points = _upsert_touch(self.active_points, pt)
+                case IosTouchPhase.Ended:
+                    ended_points.push(pt)
+                case IosTouchPhase.Cancelled:
+                    cancelled_points.push(pt)
+
+        # Pass 2: evaluate ongoing Pinch / Pan / LongPress when active touches remain.
+        if (any_moved or (ended_points.len() == 0 and cancelled_points.len() == 0)) and self.active_points.len() > 0:
+            if self.active_points.len() >= 2:
+                self.had_multi_touch = true
+                val p0 = self.active_points[0]
+                val p1 = self.active_points[1]
+                val curr_dist = touch_distance_pt(p0, p1)
+                if any_moved:
+                    events.push(UIEvent.TouchMove(x: p0.x_pt as i32, y: p0.y_pt as i32))
+                if self.prev_pinch_dist_pt > 0 and curr_dist > 0 and curr_dist != self.prev_pinch_dist_pt:
+                    self.curr_pinch_dist_pt = curr_dist
+                    self.pinch_ratio_permille = compute_pinch_ratio_permille(self.prev_pinch_dist_pt, curr_dist)
+                    self.prev_pinch_dist_pt = curr_dist
+                    gestures.push(IosGestureKind.Pinch)
+                    self.last_gesture = IosGestureKind.Pinch
+                elif self.prev_pinch_dist_pt == 0:
+                    self.prev_pinch_dist_pt = curr_dist
+                    self.curr_pinch_dist_pt = curr_dist
+                self.prev_x_pt = p0.x_pt
+                self.prev_y_pt = p0.y_pt
+                self.prev_time_ms = timestamp_ms
+            elif self.active_points.len() == 1 and not self.had_multi_touch:
+                val p0 = self.active_points[0]
+                val dx = p0.x_pt - self.prev_x_pt
+                val dy = p0.y_pt - self.prev_y_pt
+                if not is_tap_within_slop_pt(self.down_x_pt, self.down_y_pt, p0.x_pt, p0.y_pt):
+                    self.moved_beyond_slop = true
+                if any_moved:
+                    events.push(UIEvent.TouchMove(x: p0.x_pt as i32, y: p0.y_pt as i32))
+                if self.moved_beyond_slop:
+                    if dx != 0 or dy != 0:
+                        self.last_pan_dx_pt = dx
+                        self.last_pan_dy_pt = dy
+                        events.push(UIEvent.ScrollEvent(
+                            x: p0.x_pt.to_f64(),
+                            y: p0.y_pt.to_f64(),
+                            dx: dx.to_f64(),
+                            dy: dy.to_f64()
+                        ))
+                        gestures.push(IosGestureKind.Pan)
+                        self.last_gesture = IosGestureKind.Pan
+                elif not self.long_press_emitted and is_long_press_duration(self.down_time_ms, timestamp_ms):
+                    self.long_press_emitted = true
+                    gestures.push(IosGestureKind.LongPress)
+                    self.last_gesture = IosGestureKind.LongPress
+                self.prev_x_pt = p0.x_pt
+                self.prev_y_pt = p0.y_pt
+                self.prev_time_ms = timestamp_ms
+
+        # Pass 3: process Ended touches and finalize single-touch gestures when last contact lifts.
+        for pt in ended_points:
+            self.active_points = _remove_touch(self.active_points, pt.touch_id)
+            events.push(UIEvent.TouchRelease(x: pt.x_pt as i32, y: pt.y_pt as i32))
+            if self.active_points.len() < 2:
+                self.prev_pinch_dist_pt = 0
+                self.curr_pinch_dist_pt = 0
+            if self.active_points.len() == 0:
+                if not self.had_multi_touch:
+                    val total_dx = pt.x_pt - self.down_x_pt
+                    val total_dy = pt.y_pt - self.down_y_pt
+                    val is_edge_back = (self.down_x_pt <= IOS_EDGE_BACK_PT and
+                        total_dx >= IOS_EDGE_BACK_MIN_DX_PT and
+                        total_dy >= -IOS_EDGE_BACK_MAX_DY_PT and
+                        total_dy <= IOS_EDGE_BACK_MAX_DY_PT)
+                    if is_edge_back:
+                        gestures.push(IosGestureKind.EdgeBackSwipe)
+                        self.last_gesture = IosGestureKind.EdgeBackSwipe
+                    elif not self.moved_beyond_slop and is_tap_within_slop_pt(self.down_x_pt, self.down_y_pt, pt.x_pt, pt.y_pt):
+                        if is_long_press_duration(self.down_time_ms, timestamp_ms):
+                            if not self.long_press_emitted:
+                                self.long_press_emitted = true
+                                gestures.push(IosGestureKind.LongPress)
+                                self.last_gesture = IosGestureKind.LongPress
+                        else:
+                            gestures.push(IosGestureKind.Tap)
+                            self.last_gesture = IosGestureKind.Tap
+                    elif self.last_pan_dx_pt == 0 and self.last_pan_dy_pt == 0 and (total_dx != 0 or total_dy != 0):
+                        self.last_pan_dx_pt = total_dx
+                        self.last_pan_dy_pt = total_dy
+                        events.push(UIEvent.ScrollEvent(
+                            x: pt.x_pt.to_f64(),
+                            y: pt.y_pt.to_f64(),
+                            dx: total_dx.to_f64(),
+                            dy: total_dy.to_f64()
+                        ))
+                        gestures.push(IosGestureKind.Pan)
+                        self.last_gesture = IosGestureKind.Pan
+                self.had_multi_touch = false
+
+        # Pass 4: process Cancelled touches.
+        for pt in cancelled_points:
+            self.active_points = _remove_touch(self.active_points, pt.touch_id)
+            events.push(UIEvent.TouchRelease(x: pt.x_pt as i32, y: pt.y_pt as i32))
+            if self.active_points.len() < 2:
+                self.prev_pinch_dist_pt = 0
+                self.curr_pinch_dist_pt = 0
+            if self.active_points.len() == 0:
+                self.moved_beyond_slop = false
+                self.long_press_emitted = false
+                self.had_multi_touch = false
+                self.last_gesture = IosGestureKind.None
+
+        IosTouchResult(events: events, gestures: gestures)
+
+pub fn ios_touch_recognizer_new() -> IosTouchRecognizer:
+    """Create a fresh IosTouchRecognizer with no active UITouch contacts."""
+    IosTouchRecognizer(
+        active_points: [],
+        down_x_pt: 0,
+        down_y_pt: 0,
+        down_time_ms: 0,
+        prev_x_pt: 0,
+        prev_y_pt: 0,
+        prev_time_ms: 0,
+        moved_beyond_slop: false,
+        long_press_emitted: false,
+        had_multi_touch: false,
+        last_pan_dx_pt: 0,
+        last_pan_dy_pt: 0,
+        prev_pinch_dist_pt: 0,
+        curr_pinch_dist_pt: 0,
+        pinch_ratio_permille: 1000,
+        last_gesture: IosGestureKind.None
+    )
+
+# ============================================================================
+# UITextInput IME Event -> UIEvent Translation
+# ============================================================================
+
+pub fn ios_ime_to_ui_events(ev: IosImeEvent) -> [UIEvent]:
+    """Translate a stateless IosImeEvent (UITextInput) into semantic UIEvent items."""
+    var out: [UIEvent] = []
+    match ev:
+        case IosImeEvent.Show:
+            return out
+        case IosImeEvent.Hide:
+            return out
+        case IosImeEvent.InsertText(text_val):
+            out.push(UIEvent.CompositionCommit(text: text_val))
+        case IosImeEvent.SetMarkedText(text_val, selected_location, selected_length):
+            out.push(UIEvent.CompositionUpdate(text: text_val))
+        case IosImeEvent.UnmarkText:
+            out.push(UIEvent.CompositionCommit(text: ""))
+        case IosImeEvent.DeleteBackward:
+            out.push(UIEvent.KeyPress(key: "backspace"))
+    out
+
+pub class IosImeSession:
+    marked_text: text
+    selected_location: i64
+    selected_length: i64
+    keyboard_visible: bool
+
+    me apply_event(ev: IosImeEvent) -> [UIEvent]:
+        """Track active marked text across UITextInput calls and emit UIEvent items."""
+        var out: [UIEvent] = []
+        match ev:
+            case IosImeEvent.Show:
+                self.keyboard_visible = true
+            case IosImeEvent.Hide:
+                self.keyboard_visible = false
+            case IosImeEvent.SetMarkedText(text_val, sel_loc, sel_len):
+                self.marked_text = text_val
+                self.selected_location = sel_loc
+                self.selected_length = sel_len
+                out.push(UIEvent.CompositionUpdate(text: text_val))
+            case IosImeEvent.InsertText(text_val):
+                self.marked_text = ""
+                self.selected_location = 0
+                self.selected_length = 0
+                out.push(UIEvent.CompositionCommit(text: text_val))
+            case IosImeEvent.UnmarkText:
+                val committed = self.marked_text
+                self.marked_text = ""
+                self.selected_location = 0
+                self.selected_length = 0
+                out.push(UIEvent.CompositionCommit(text: committed))
+            case IosImeEvent.DeleteBackward:
+                out.push(UIEvent.KeyPress(key: "backspace"))
+        out
+
+pub fn ios_ime_session_new() -> IosImeSession:
+    """Create a fresh UITextInput IME session with empty marked text."""
+    IosImeSession(
+        marked_text: "",
+        selected_location: 0,
+        selected_length: 0,
+        keyboard_visible: false
+    )

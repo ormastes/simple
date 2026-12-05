@@ -29,9 +29,30 @@ rem native with SIMPLE_LSP_MCP_PREFER_NATIVE=1 once a real tools/call probe pass
 if not "%SIMPLE_LSP_MCP_PREFER_NATIVE%"=="1" goto :source
 
 set "EXE=%~dp0release\x86_64-pc-windows-msvc\simple_lsp_mcp_server.exe"
-if exist "%EXE%" (
-    "%EXE%" %*
-    goto :done
+if not "%SIMPLE_LSP_MCP_NATIVE%"=="" set "EXE=%SIMPLE_LSP_MCP_NATIVE%"
+if not exist "%EXE%" goto :no_native_exe
+if not exist "%EXE%.sha256" (
+    echo error: %EXE% has no .sha256 sidecar; refusing an unadmitted native server 1>&2
+    exit /b 2
+)
+set "EXPECTED="
+set /p EXPECTED=<"%EXE%.sha256"
+for /f "tokens=1" %%h in ("%EXPECTED%") do set "EXPECTED=%%h"
+set "ACTUAL="
+for /f "skip=1 tokens=1" %%h in ('certutil -hashfile "%EXE%" SHA256') do if not defined ACTUAL set "ACTUAL=%%h"
+if /i not "%ACTUAL%"=="%EXPECTED%" (
+    echo error: sha256 mismatch for %EXE% 1>&2
+    echo   expected %EXPECTED% 1>&2
+    echo   actual   %ACTUAL% 1>&2
+    exit /b 2
+)
+"%EXE%" %*
+exit /b %ERRORLEVEL%
+
+:no_native_exe
+if not "%SIMPLE_LSP_MCP_NATIVE%"=="" (
+    echo error: SIMPLE_LSP_MCP_NATIVE not found: %SIMPLE_LSP_MCP_NATIVE% 1>&2
+    exit /b 127
 )
 call "%~dp0release\x86_64-pc-windows-msvc\simple_lsp_mcp_server.cmd" %*
 goto :done

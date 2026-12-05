@@ -1,0 +1,74 @@
+# @cover src/lib/nogc_sync_mut/src/collections/sorted_array_map.spl 85%
+"""
+## Purpose and audience
+Unit tests for C6 `SortedArrayMap<K, V>`, covering sorted binary-search lookup,
+exact `contains_key` distinction between absent key and `Some(None)`, ordered
+iteration parity, removal compaction, and exact conversions with Linear, Map,
+and OrderedMap backends.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md (§21 C6).
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/collections/sorted_array_backend_spec.spl
+"""
+# @manual_section: C6 Sorted Entry Array backend
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.sorted_array_map.*
+use std.nogc_sync_mut.src.collections.ordered_map.{OrderedMap, OrderedMapEntry}
+use std.nogc_sync_mut.src.map.Map
+
+describe "SortedArrayMap backend (C6)":
+    it "maintains sorted keys, binary search lookups, and replaces existing keys in-place":
+        # @req REQ-COL-01
+        # @req REQ-COL-04
+        step("Insert keys out of order, overwrite one, and check sorted snapshot and lookup bounds")
+        var sam: SortedArrayMap<text, i64> = SortedArrayMap.new()
+        expect(sam.is_empty()).to_equal(true)
+        expect(sam.put("delta", 4)).to_equal(true)
+        expect(sam.put("alpha", 1)).to_equal(true)
+        expect(sam.put("charlie", 3)).to_equal(true)
+        expect(sam.put("bravo", 2)).to_equal(true)
+        expect(sam.put("charlie", 30)).to_equal(false)
+        expect(sam.len()).to_equal(4)
+        expect(sam.keys()).to_equal(["alpha", "bravo", "charlie", "delta"])
+        expect(sam.values()).to_equal([1, 2, 30, 4])
+        expect(sam.get("charlie")).to_equal(Some(30))
+        expect(sam.get("missing")).to_equal(None)
+
+    it "keeps an explicitly stored None distinct from an absent key":
+        # @req REQ-COL-03
+        step("Insert present None alongside present value and check contains_key and entries")
+        var sam: SortedArrayMap<text, i64?> = SortedArrayMap.new()
+        val none_val: i64? = None
+        sam.put("one", Some(1))
+        sam.put("none", none_val)
+        sam.put("two", Some(2))
+        expect(sam.contains_key("none")).to_equal(true)
+        expect(sam.contains_key("absent")).to_equal(false)
+        expect(sam.get("none").unwrap()).to_equal(None)
+        expect(sam.get("one").unwrap()).to_equal(Some(1))
+        expect(sam.remove("none").is_some()).to_equal(true)
+        expect(sam.contains_key("none")).to_equal(false)
+        expect(sam.keys()).to_equal(["one", "two"])
+
+    it "converts losslessly between SortedArrayMap, Linear, Map, and OrderedMap":
+        # @req REQ-COL-01
+        # @req REQ-COL-04
+        step("Round-trip through Linear -> SortedArray -> OrderedMap -> SortedArray -> Hash Map")
+        val linear = [
+            OrderedMapEntry(key: 30, value: "c"),
+            OrderedMapEntry(key: 10, value: "a"),
+            OrderedMapEntry(key: 20, value: "b")
+        ]
+        val sa1 = sorted_array_from_linear(linear)
+        expect(sa1.keys()).to_equal([10, 20, 30])
+        val ord = sorted_array_to_ordered_map(sa1)
+        val sa2 = sorted_array_from_ordered_map(ord)
+        expect(sa2.entries()).to_equal(sa1.entries())
+        val hmap = sorted_array_to_map(sa2)
+        val sa3 = sorted_array_from_map(hmap)
+        expect(sa3.entries()).to_equal(sa1.entries())
+        var cleared = sa3
+        cleared.clear()
+        expect(cleared.len()).to_equal(0)
+        expect(cleared.is_empty()).to_equal(true)

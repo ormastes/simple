@@ -1,11 +1,49 @@
 """
-REQ-001 typed-column acceptance subcases using the real synchronous API.
-These scenarios do not certify numeric join semantics, all engines, exact
-callback counts, or distinct dtype/index error variants. See the authored
-companion manual for remaining CP-001-A/B/C acceptance obligations.
+## Purpose and audience
+Typed-column acceptance subcases CP-001-A, CP-001-B and CP-001-C of the
+collection planner system test plan (requirement REQ-001, typed collections and
+DataFrame columns), written for the data-frame and collection-planner
+maintainers. Seven scenarios use the real synchronous `TypedSeries`, `Series`
+and `DataFrame` APIs: masked map callbacks never see a missing payload, signed
+wide integers and missingness survive a round trip through a DataFrame, an
+all-missing column invokes no predicate and keeps vacuous query results, and
+malformed columns, indexes, masks and dtypes are refused. They do not close the
+three parent acceptance cases.
+## Operator workflow
+Run: bin/simple test test/03_system/app/compiler/feature/collection_planner_columns_spec.spl
+Each scenario prepares typed collection fixtures, then compares results and
+operation counts. The trap callbacks are real functions that panic if invoked,
+so an accidental invocation is observable. The scenarios contain no fake
+execution receipts, mocked collection implementation or source-text oracle.
+## Compatibility and limitations
+Callback invocation counts are only established as zero for excluded rows and
+rejected malformed columns; the exact once-per-present-row count and callback
+order are not instrumented. NaN non-match, signed-zero equality, stable numeric
+join duplicate policies and cross-engine behaviour are not exercised. Current
+production APIs return `DfError.ShapeMismatch` for dtype, mask and index
+failures, so these scenarios require refusal without claiming distinct dtype or
+index diagnostics. Numeric joins, five-engine parity, CollectionPlan
+extraction and lowering, and performance acceptance are not inferred from them.
+## Verification guidance and troubleshooting
+The scenarios and fixtures: CP-001-A-map uses values -7, 777 and 12 with the
+middle value missing, and the callback panics on 777; CP-001-A-roundtrip checks
+9007199254740993 and its negation, which are lossy under f64 conversion, plus a
+zero and a missing row; CP-001-B-all-missing masks three rows; CP-001-C-index
+uses a two-row column; CP-001-C-constructor uses two values with masks of
+length one and three; CP-001-C-read-transform builds a malformed column
+directly so shape validation must precede every callback; CP-001-C-dtype
+swaps f64 and i64 views and forges the outer dtype. A panic message from a trap
+callback means shape validation ran too late or a missing row was not excluded.
+A failed value expectation after a round trip means integer storage went
+through a lossy conversion.
 """
 # @req REQ-001
 # @cover src/lib/nogc_sync_mut/df/typed_series.spl
+# Lifecycle: doc/01_research/domain/collection_planner.md ;
+# doc/03_plan/sys_test/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner.md
+# @manual_section: typed-column-acceptance
 
 use std.spec.*
 use std.ndarray.*
@@ -23,18 +61,20 @@ fn collection_column_predicate_trap(value: Int64) -> bool:
 
 describe "collection planner typed column acceptance subcases":
     it "CP-001-A-map excludes a poisoned missing payload from map callbacks":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build a masked column whose missing middle value is a poisoned 777")
         val column = TypedSeries<Int64>.from_masked(
             Symbol.from("masked_map"),
             [Int64.new(-7), Int64.new(777), Int64.new(12)],
-            [Bool.new(false), Bool.new(true), Bool.new(false)]).unwrap()
+            [BoolVal.new(false), BoolVal.new(true), BoolVal.new(false)]).unwrap()
+        step("Map the column with a callback that panics on 777 and triples every other value")
         val mapped = column.map_values(collection_column_map_trap).unwrap()
-        step("compare results and operation counts")
-        expect(mapped.len().value).to_equal(3)
+        step("Check the tripled values, the unchanged missing payload and mask, and the hidden masked row")
+        expect(mapped.len().value).to_equal(3)  # oracle: the column was built from three values
         expect(mapped.name.label()).to_equal("masked_map")
-        expect(mapped.values[0].value).to_equal(-21)
-        expect(mapped.values[1].value).to_equal(777)
-        expect(mapped.values[2].value).to_equal(36)
+        expect(mapped.values[0].value).to_equal(-21)  # oracle: -7 tripled by the map callback
+        expect(mapped.values[1].value).to_equal(777)  # oracle: the masked payload is not passed to the callback and stays 777
+        expect(mapped.values[2].value).to_equal(36)  # oracle: 12 tripled by the map callback
         expect(mapped.missing[0].value).to_equal(false)
         expect(mapped.missing[1].value).to_equal(true)
         expect(mapped.missing[2].value).to_equal(false)
@@ -42,20 +82,22 @@ describe "collection planner typed column acceptance subcases":
         expect(hidden.?).to_equal(false)
 
     it "CP-001-A-roundtrip keeps signed wide integers and missingness through DataFrame":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build a masked column of wide signed integers, a masked 777 and a zero")
         val name = Symbol.from("wide_signed")
         val column = TypedSeries<Int64>.from_masked(name,
             [Int64.new(9007199254740993), Int64.new(-9007199254740993), Int64.new(777), Int64.new(0)],
-            [Bool.new(false), Bool.new(false), Bool.new(true), Bool.new(false)]).unwrap()
+            [BoolVal.new(false), BoolVal.new(false), BoolVal.new(true), BoolVal.new(false)]).unwrap()
+        step("Convert the column to a dynamic series, store it in a DataFrame and read it back as a typed column")
         val dynamic = i64_typed_series_into_dynamic(column).unwrap()
         val frame = DataFrame.from_columns([SeriesErased.I64Series(dynamic)]).unwrap()
         val restored = i64_typed_series_from_dynamic(frame.col(name).unwrap()).unwrap()
-        step("compare results and operation counts")
+        step("Check the name, length, exact wide values and the mask survived the round trip")
         expect(restored.name.label()).to_equal("wide_signed")
-        expect(restored.len().value).to_equal(4)
-        expect(restored.values[0].value).to_equal(9007199254740993)
-        expect(restored.values[1].value).to_equal(-9007199254740993)
-        expect(restored.values[3].value).to_equal(0)
+        expect(restored.len().value).to_equal(4)  # oracle: the column was built from four values
+        expect(restored.values[0].value).to_equal(9007199254740993)  # oracle: 2^53 + 1, the smallest integer a lossy f64 conversion cannot hold
+        expect(restored.values[1].value).to_equal(-9007199254740993)  # oracle: -(2^53 + 1), the signed counterpart of the value above
+        expect(restored.values[3].value).to_equal(0)  # oracle: the zero stored in the fourth row
         expect(restored.missing[0].value).to_equal(false)
         expect(restored.missing[1].value).to_equal(false)
         expect(restored.missing[2].value).to_equal(true)
@@ -64,58 +106,70 @@ describe "collection planner typed column acceptance subcases":
         expect(missing_value.?).to_equal(false)
 
     it "CP-001-B-all-missing invokes no predicates and retains vacuous query results":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build a column whose three rows are all masked")
         val column = TypedSeries<Int64>.from_masked(Symbol.from("all_missing"),
             [Int64.new(4), Int64.new(-8), Int64.new(0)],
-            [Bool.new(true), Bool.new(true), Bool.new(true)]).unwrap()
+            [BoolVal.new(true), BoolVal.new(true), BoolVal.new(true)]).unwrap()
+        step("Run any, all and filter over the present rows with a predicate that panics when invoked")
         val any_result = column.any_present(collection_column_predicate_trap).unwrap()
         val all_result = column.all_present(collection_column_predicate_trap).unwrap()
         val filtered = column.filter_present(collection_column_predicate_trap).unwrap()
-        step("compare results and operation counts")
+        step("Check any is false, all is vacuously true and the filtered column is empty")
         expect(any_result).to_equal(false)
         expect(all_result).to_equal(true)
-        expect(filtered.len().value).to_equal(0)
-        expect(filtered.missing.len()).to_equal(0)
+        expect(filtered.len().value).to_equal(0)  # oracle: no row is present, so the filter keeps nothing
+        expect(filtered.missing.len()).to_equal(0)  # oracle: no row is kept, so the mask is empty too
 
     it "CP-001-C-index rejects both sides of the valid range while keeping endpoints":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build a two-row column")
         val column = TypedSeries<Int64>.from_values(Symbol.from("bounds"),
             [Int64.new(-5), Int64.new(8)])
+        step("Read one index below and one above the valid range and expect errors")
         expect(column.get(Index.new(-1)).is_err()).to_equal(true)
         expect(column.get(Index.new(2)).is_err()).to_equal(true)
+        step("Read both endpoints and check their values")
         val first = column.get(Index.new(0)).unwrap()
         val last = column.get(Index.new(1)).unwrap()
-        expect(first.unwrap().value).to_equal(-5)
-        expect(last.unwrap().value).to_equal(8)
+        expect(first.unwrap().value).to_equal(-5)  # oracle: the first value the column was built from
+        expect(last.unwrap().value).to_equal(8)  # oracle: the last value the column was built from
 
     it "CP-001-C-constructor rejects masks both shorter and longer than values":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build one mask shorter and one mask longer than the two values")
         val name = Symbol.from("mask_shape")
         val values = [Int64.new(777), Int64.new(777)]
-        val short_mask = TypedSeries<Int64>.from_masked(name, values, [Bool.new(false)])
+        val short_mask = TypedSeries<Int64>.from_masked(name, values, [BoolVal.new(false)])
         val long_mask = TypedSeries<Int64>.from_masked(name, values,
-            [Bool.new(false), Bool.new(false), Bool.new(false)])
+            [BoolVal.new(false), BoolVal.new(false), BoolVal.new(false)])
+        step("Check both constructions fail")
         expect(short_mask.is_err()).to_equal(true)
         expect(long_mask.is_err()).to_equal(true)
 
     it "CP-001-C-read-transform revalidates direct malformed construction before callbacks":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Construct a column directly with two values and one mask bit, bypassing the constructor check")
         val column = TypedSeries<Int64>(name: Symbol.from("malformed"),
-            values: [Int64.new(777), Int64.new(777)], missing: [Bool.new(false)])
+            values: [Int64.new(777), Int64.new(777)], missing: [BoolVal.new(false)])
+        step("Read, map, filter, query and convert it and check each operation reports an error before any callback runs")
         expect(column.get(Index.new(0)).is_err()).to_equal(true)
         expect(column.map_values(collection_column_map_trap).is_err()).to_equal(true)
-        expect(column.filter([Bool.new(true), Bool.new(true)]).is_err()).to_equal(true)
+        expect(column.filter([BoolVal.new(true), BoolVal.new(true)]).is_err()).to_equal(true)
         expect(column.filter_present(collection_column_predicate_trap).is_err()).to_equal(true)
         expect(column.any_present(collection_column_predicate_trap).is_err()).to_equal(true)
         expect(column.all_present(collection_column_predicate_trap).is_err()).to_equal(true)
         expect(i64_typed_series_into_dynamic(column).is_err()).to_equal(true)
 
     it "CP-001-C-dtype rejects both incompatible views and forged outer dtype metadata":
-        step("prepare typed collection fixtures")
+        # @req REQ-001
+        step("Build one f64 series and one i64 series")
         var floating = Series.from_f64_values(Symbol.from("float"), [Float64.new(1.25)])
         var integer = Series.from_i64_values(Symbol.from("integer"), [Int64.new(9007199254740993)])
+        step("View each series as the other element type and expect errors")
         expect(i64_typed_series_from_dynamic(floating).is_err()).to_equal(true)
         expect(f64_typed_series_from_dynamic(integer).is_err()).to_equal(true)
+        step("Forge the outer dtype of each series to the requested type and expect the backing storage to still refuse the view")
         floating.dtype = DType.I64
         integer.dtype = DType.F64
         expect(i64_typed_series_from_dynamic(floating).is_err()).to_equal(true)

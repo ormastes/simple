@@ -1,0 +1,87 @@
+use std.spec.*
+use std.env.platform.{get_temp_dir}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.file_ops.{file_remove, file_read_text}
+use std.nogc_async_mut.io.native_driver.{
+    native_driver_create, native_driver_destroy,
+    native_driver_submit_timeout, native_driver_flush,
+    native_driver_poll_batch, native_driver_poll_id_at, native_driver_poll_result_at
+}
+
+describe "IoDriver file ops and batched native driver":
+    it "supports _OP_OPEN, _OP_WRITE, _OP_READ, _OP_FSYNC, and _OP_CLOSE":
+        val path = get_temp_dir() + "/io_driver_file_rw_test.txt"
+        file_remove(path)
+        val driver = IoDriver.new()
+
+        val open_id = driver.submit_open(path, 66, 420)
+        expect(driver.flush()).to_equal(1)
+        expect(driver.poll_count(8, 0)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(open_id)
+        val fh = driver.poll_result(0)
+        expect(fh).to_be_greater_than(0)
+
+        val write_id = driver.submit_write(fh, "hello-driver-rw", 0)
+        val fsync_id = driver.submit_fsync(fh)
+        expect(driver.poll_count(8, 0)).to_equal(2)
+        expect(driver.poll_id(0)).to_equal(write_id)
+        expect(driver.poll_result(0)).to_equal(15)
+        expect(driver.poll_id(1)).to_equal(fsync_id)
+        expect(driver.poll_result(1)).to_equal(0)
+
+        val read_id = driver.submit_read(fh, 9, 6)
+        expect(driver.poll_count(8, 0)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(read_id)
+        expect(driver.poll_result(0)).to_equal(9)
+        expect(driver.poll_data(0)).to_equal("driver-rw")
+
+        val close_id = driver.submit_close(fh)
+        expect(driver.poll_count(8, 0)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(close_id)
+        expect(driver.poll_result(0)).to_equal(0)
+        expect(file_read_text(path)).to_equal("hello-driver-rw")
+
+        driver.close()
+        file_remove(path)
+
+    it "respects max completions and preserves remaining ops across poll_count calls":
+        val driver = IoDriver.new()
+        val t1 = driver.submit_timeout(0)
+        val t2 = driver.submit_timeout(0)
+        val t3 = driver.submit_timeout(0)
+
+        expect(driver.poll_count(2, 0)).to_equal(2)
+        expect(driver.poll_id(0)).to_equal(t1)
+        expect(driver.poll_id(1)).to_equal(t2)
+
+        expect(driver.poll_count(2, 0)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(t3)
+
+        expect(driver.poll_count(2, 0)).to_equal(0)
+        driver.close()
+
+    it "polls batched completions from native_driver_poll_batch":
+        val h = native_driver_create(32)
+        expect(h).to_be_greater_than(-1)
+        val op1 = native_driver_submit_timeout(h, 0)
+        val op2 = native_driver_submit_timeout(h, 0)
+        val op3 = native_driver_submit_timeout(h, 0)
+        expect(op1).to_be_greater_than(0)
+        expect(op2).to_be_greater_than(op1)
+        expect(op3).to_be_greater_than(op2)
+        val _flushed = native_driver_flush(h)
+
+        var collected = 0
+        var attempts = 0
+        while collected < 3 and attempts < 10:
+            val n = native_driver_poll_batch(h, 8, 50)
+            var idx = 0
+            while idx < n:
+                val cid = native_driver_poll_id_at(h, idx)
+                expect(cid).to_be_greater_than(0)
+                val _res = native_driver_poll_result_at(h, idx)
+                collected = collected + 1
+                idx = idx + 1
+            attempts = attempts + 1
+        expect(collected).to_equal(3)
+        native_driver_destroy(h)

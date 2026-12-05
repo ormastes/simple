@@ -1,0 +1,84 @@
+use app.pkg.archive.{package_buffered_archive_limits, package_online_archive_limits}
+use app.pkg.pack.{pack_package_archive}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+
+struct PackagePackArguments:
+    plan: text
+    root: text
+    output: text
+    target: text
+    release_sidecar: bool
+    streaming_stored: bool
+    streaming_fixed: bool
+
+fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, text>:
+    var plan = ""
+    var root = ""
+    var output = ""
+    var target = ""
+    var release_sidecar = false
+    var streaming_stored = false
+    var streaming_fixed = false
+    for arg in args:
+        if arg == "--streaming-fixed":
+            if streaming_fixed: return Err("Duplicate package pack option: --streaming-fixed")
+            streaming_fixed = true
+            continue
+        if arg == "--streaming-stored":
+            if streaming_stored: return Err("Duplicate package pack option: --streaming-stored")
+            streaming_stored = true
+            continue
+        if arg == "--release-sidecar":
+            if release_sidecar:
+                return Err("Duplicate package pack option: --release-sidecar")
+            release_sidecar = true
+            continue
+        val equals = arg.index_of("=")
+        if equals < 1 or equals + 1 >= arg.byte_len():
+            return Err("Package pack options require --name=value")
+        val option = arg.substring(0, equals)
+        val value = arg.substring(equals + 1)
+        if option == "--plan" and plan == "":
+            plan = value
+        elif option == "--payload-root" and root == "":
+            root = value
+        elif option == "--output" and output == "":
+            output = value
+        elif option == "--target" and target == "":
+            target = value
+        else:
+            return Err("Unknown or duplicate package pack option: {option}")
+    if streaming_stored and streaming_fixed: return Err("Select only one streaming gzip profile")
+    if plan == "" or root == "" or output == "":
+        return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
+    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target,
+        release_sidecar: release_sidecar, streaming_stored: streaming_stored, streaming_fixed: streaming_fixed))
+
+fn run_package_pack_command(args: [text], as_json: bool) -> i64:
+    val options = match parse_package_pack_arguments(args):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg pack: {reason}")
+            return 1
+    val limits = if options.streaming_stored or options.streaming_fixed: package_online_archive_limits() else: package_buffered_archive_limits()
+    if as_json and options.release_sidecar:
+        error("pkg", "pkg pack: --release-sidecar emits canonical SDN. Choose the default output mode.")
+        return 1
+    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits,
+            options.release_sidecar, options.streaming_stored, options.streaming_fixed):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg pack: {reason}")
+            return 1
+    if val sidecar = packed.release_sidecar:
+        print sidecar
+    elif as_json:
+        print json_value_serialize(json_value_object_from([("status", JsonValue.Str("packed")),
+            ("sha256", JsonValue.Str(packed.sha256)), ("length", JsonValue.Int(packed.length)), ("output", JsonValue.Str(packed.output))]))
+    else:
+        print sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("packed"), "sha256": SdnValue.String(packed.sha256),
+            "length": SdnValue.Int(packed.length), "output": SdnValue.String(packed.output)}))
+    0

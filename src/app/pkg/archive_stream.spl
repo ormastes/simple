@@ -1,0 +1,131 @@
+# Structural streaming only: all entry effects remain provisional until Finished.
+# A consumer must separately verify the trusted archive digest, package manifest,
+# payload integrity and host path policy before exposing any staged files.
+use app.pkg.archive.{PackageArchiveLimits}
+use std.common.archive.ustar_stream.{UstarStreamReader, UstarStreamEvent}
+use std.nogc_sync_mut.compression.gzip.package_stream_v1.{GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1}
+
+pub enum PackageArchiveStreamError:
+    InvalidLimits
+    CompressedLimit
+    Gzip(GzipStreamErrorV1)
+    Ustar(text)
+    AlreadyFinished
+
+@allow(primitive_api) # reason: exact bounded compressed/expanded bytes and member counts at archive stream boundary
+pub struct PackageArchiveStreamReceipt:
+    compressed_bytes: i64
+    expanded_bytes: i64
+    files: i64
+
+pub enum PackageArchiveStreamStep:
+    NeedInput
+    Events([UstarStreamEvent])
+    Finished(PackageArchiveStreamReceipt)
+
+pub class PackageArchiveStream:
+    gzip: GzipPackageStreamV1
+    var tar: UstarStreamReader
+    limits: PackageArchiveLimits
+    @allow(primitive_api) # reason: accepted compressed byte budget, never inferred from emitted data
+    var accepted_bytes: i64
+    @allow(primitive_api) # reason: tracks completed validation of both codec layers
+    var done: bool
+    var failure: PackageArchiveStreamError?
+
+    @allow(primitive_api) # reason: maximum single-entry wire size is an explicit byte budget
+    static fn create(limits: PackageArchiveLimits, max_entry_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        PackageArchiveStream.create_with_optional_headers(limits, max_entry_bytes, 10)
+
+    # Explicit structural interoperability only; trusted package profile selection
+    # stays with the admission/integrity caller, not optional gzip metadata.
+    @allow(primitive_api) # reason: entry and gzip header byte budgets at a binary stream boundary
+    static fn create_with_optional_headers(limits: PackageArchiveLimits, max_entry_bytes: i64, max_header_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        PackageArchiveStream._create(limits, max_entry_bytes, max_header_bytes, 0)
+
+    # Explicit structural inspection profile only, not package installation.
+    @allow(primitive_api) # reason: exact local metadata and binary stream byte budgets
+    static fn create_with_local_pax(limits: PackageArchiveLimits, max_entry_bytes: i64, max_pax_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        if max_pax_bytes <= 0 or max_pax_bytes > 4096:
+            return Err(PackageArchiveStreamError.InvalidLimits)
+        PackageArchiveStream._create(limits, max_entry_bytes, 10, max_pax_bytes)
+
+    @allow(primitive_api) # reason: internal binary stream budgets
+    static fn _create(limits: PackageArchiveLimits, max_entry_bytes: i64, max_header_bytes: i64, max_pax_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        if limits.compressed_bytes < 18 or limits.compressed_bytes > 1099511627776 or
+                limits.expanded_bytes < 1024 or limits.expanded_bytes > 1099511627776 or
+                limits.files < 0 or max_entry_bytes < 0 or max_entry_bytes > limits.expanded_bytes:
+            return Err(PackageArchiveStreamError.InvalidLimits)
+        val gzip = match GzipPackageStreamV1.create_with_optional_headers(limits.expanded_bytes, max_header_bytes):
+            case Ok(value): value
+            case Err(issue): return Err(PackageArchiveStreamError.Gzip(issue))
+        val quantum = if limits.expanded_bytes < 8192: limits.expanded_bytes else: 8192
+        val tar_result = if max_pax_bytes > 0:
+            UstarStreamReader.create_with_local_pax(limits.expanded_bytes, limits.files, max_entry_bytes, quantum, max_pax_bytes)
+        else:
+            UstarStreamReader.create(limits.expanded_bytes, limits.files, max_entry_bytes, quantum)
+        val tar = match tar_result:
+            case Ok(value): value
+            case Err(issue): return Err(PackageArchiveStreamError.Ustar(issue))
+        Ok(PackageArchiveStream(gzip: gzip, tar: tar, limits: limits,
+            accepted_bytes: 0, done: false, failure: None))
+
+    me feed(chunk: [u8]) -> Result<(), PackageArchiveStreamError>:
+        if val issue = self.failure: return Err(issue)
+        if self.done: return Err(PackageArchiveStreamError.AlreadyFinished)
+        if chunk.len() > self.limits.compressed_bytes - self.accepted_bytes:
+            self.failure = Some(PackageArchiveStreamError.CompressedLimit)
+            return Err(PackageArchiveStreamError.CompressedLimit)
+        match self.gzip.feed(chunk):
+            case Ok(_):
+                self.accepted_bytes = self.accepted_bytes + chunk.len()
+                Ok(())
+            case Err(issue):
+                # This sole retryable failure accepted no bytes; drain before retry.
+                if issue != GzipStreamErrorV1.InputBackpressure:
+                    self.failure = Some(PackageArchiveStreamError.Gzip(issue))
+                Err(PackageArchiveStreamError.Gzip(issue))
+
+    me finish_input() -> Result<(), PackageArchiveStreamError>:
+        if val issue = self.failure: return Err(issue)
+        if self.done: return Err(PackageArchiveStreamError.AlreadyFinished)
+        match self.gzip.finish_input():
+            case Ok(_): Ok(())
+            case Err(issue):
+                self.failure = Some(PackageArchiveStreamError.Gzip(issue))
+                Err(PackageArchiveStreamError.Gzip(issue))
+
+    me pull() -> Result<PackageArchiveStreamStep, PackageArchiveStreamError>:
+        if val issue = self.failure: return Err(issue)
+        if self.done: return Err(PackageArchiveStreamError.AlreadyFinished)
+        val quantum = if self.limits.expanded_bytes < 8192: self.limits.expanded_bytes else: 8192
+        while true:
+            match self.gzip.pull(quantum):
+                case Err(issue):
+                    val failure = PackageArchiveStreamError.Gzip(issue)
+                    self.failure = Some(failure)
+                    return Err(failure)
+                case Ok(step):
+                    match step:
+                        case GzipStreamStepV1.NeedInput:
+                            return Ok(PackageArchiveStreamStep.NeedInput)
+                        case GzipStreamStepV1.Output(bytes):
+                            match self.tar.feed(bytes):
+                                case Err(issue):
+                                    val failure = PackageArchiveStreamError.Ustar(issue)
+                                    self.failure = Some(failure)
+                                    return Err(failure)
+                                case Ok(events):
+                                    if events.len() > 0:
+                                        return Ok(PackageArchiveStreamStep.Events(events))
+                        case GzipStreamStepV1.Finished(receipt):
+                            match self.tar.finish():
+                                case Err(issue):
+                                    val failure = PackageArchiveStreamError.Ustar(issue)
+                                    self.failure = Some(failure)
+                                    return Err(failure)
+                                case Ok(_):
+                                    self.done = true
+                                    return Ok(PackageArchiveStreamStep.Finished(PackageArchiveStreamReceipt(
+                                        compressed_bytes: receipt.compressed_bytes,
+                                        expanded_bytes: receipt.expanded_bytes, files: self.tar.files)))

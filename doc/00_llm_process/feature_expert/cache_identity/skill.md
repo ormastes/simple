@@ -80,3 +80,14 @@ full) is the qualification gate. Callers: `native_build_main.spl`
 (`native_build_record_postbuild_v1`, after the worker publishes or fails) and
 `tldr_entry.spl` (`status` / `--receipt`). Spec:
 `test/01_unit/compiler/driver/postbuild_coordinator_v1_spec.spl`.
+
+## Dynlib compiler closure in the producer identity (2026-11-29)
+- A `--link-mode=dynlib` compiler is a thin exe plus `$ORIGIN` `libsimple-*.so`;
+  the exe hash alone does not name its code. `native_build_dynlib_closure_term_v1`
+  (`src/compiler/80.driver/driver_build/incremental.spl`) folds the sha256 of the
+  MAPPED `libsimple*` libraries (`/proc/self/maps`) into the composed producer and
+  frontend identity as `<exe>+dynlibs:<digest>`; empty closure = old string.
+- Landmine: raw `native_build_compiler_executable_hash()` is compared with external
+  receipts (ABI admission, runtime/std authority, parser-qualification parent);
+  never fold the closure into it. Audit table:
+  `doc/08_tracking/bug/dynlib_compiler_cache_identity_ignores_loaded_so_2026-11-29.md`.

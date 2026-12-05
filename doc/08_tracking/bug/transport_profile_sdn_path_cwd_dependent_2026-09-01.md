@@ -65,3 +65,18 @@ a profile. The defect is that the *reason* is invisible at the point of failure.
 Measured on the Rust bootstrap seed; the behaviour is a path-resolution property
 and is not seed-specific.
 
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Verified on Linux aarch64 across three distinct working directories:
+- From `examples/09_embedded/simpleos_nvme_fw/fw` (sub-directory cwd):
+  - `SIMPLE_LIB=/tmp/p3-app-vp-linux-scripts-20261129/src /tmp/p3-app-vp-linux-scripts-20261129/bin/simple run admin_transport_check.spl`: `ADMIN TRANSPORT OK` (exit 0)
+  - `nvme_registers_check.spl`: `NVME REGISTERS OK` (exit 0)
+  - `host_equiv_transport_check.spl`: `HOST EQUIV TRANSPORT OK` (exit 0)
+- From repo root `/tmp/p3-app-vp-linux-scripts-20261129` (with `SIMPLE_TIMEOUT_SECONDS=120` to avoid the 10s `examples/` default watchdog):
+  - `admin_transport_check.spl`: `ADMIN TRANSPORT OK` (exit 0)
+  - `nvme_registers_check.spl`: `NVME REGISTERS OK` (exit 0)
+  - `host_equiv_transport_check.spl`: `HOST EQUIV TRANSPORT OK` (exit 0)
+- From `/tmp` (outside the repository):
+  - `admin_transport_check.spl` prints explicit fail-closed path diagnostic `ERROR: NVMe transport profile could not be read: /tmp/examples/09_embedded/simpleos_nvme_fw/fw/nvme_transport_profiles.sdn`.
+- The prior `windows_redirected_process.spl` parse blocker is gone and all three checks pass from both repo root and `fw/`. Status: `closed`.
+

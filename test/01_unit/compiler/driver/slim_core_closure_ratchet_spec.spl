@@ -1,0 +1,98 @@
+# Purpose: ratchet the static source closure of the slim-core entries so it can only shrink (M8).
+# plan: doc/03_plan/compiler/frontend/dsl_frontend_backend_plugin_plan.md
+# method: doc/10_metrics/perf/slim_core_closure_baseline_2026-12-02.md (BFS over driver_closure_import_specs_v1 + driver_resolve_closure_import_v1)
+# Scope: default_composition, src/app/cli/main.spl (ceiling 1851, measured 2026-12-04) and
+# src/app/cli/bootstrap_main.spl (ceiling 1667, measured 2026-12-04). The two CLI entries
+# became walkable after the import/sibling scanners stopped scanning per byte (bug
+# doc/08_tracking/bug/closure_walk_too_slow_for_cli_main_ratchet_2026-12-03.md). Only the one known `type_infer_types` spelling may stay unresolved; nothing else.
+
+# @tag: unit, compiler, driver, slim_core, closure
+
+use std.spec
+use compiler.driver.driver_entry_closure_core.{driver_closure_import_specs_v1, driver_resolve_closure_import_v1, driver_closure_native_owner_v1, driver_closure_importer_module_v1, _driver_physical_source_key, _driver_entry_import_dirname}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+
+# Ceiling: the closure may shrink but must never grow past this (PR #13710).
+val DEFAULT_COMPOSITION_CLOSURE_CEILING = 26 # src/compiler/15.blocks/blocks/default_composition.spl
+
+val CLI_MAIN_CLOSURE_CEILING = 1851 # src/app/cli/main.spl (measured 2026-12-04 on release/1.0.0 854093300ce; was 2003 before rebase)
+val BOOTSTRAP_MAIN_CLOSURE_CEILING = 1667 # src/app/cli/bootstrap_main.spl (measured 2026-12-04 on release/1.0.0 854093300ce; was 1727 before rebase)
+
+val CLOSURE_ROOTS = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/cuda_disabled",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+val BOOTSTRAP_ROOTS = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+# Exactly the one unresolved spelling measured 2026-12-03 (30.types/type_infer/*.spl); nothing else.
+fn only_known_unresolved(unresolved: [text]) -> bool:
+    unresolved.len() == 1 and unresolved[0] == "type_infer_types"
+
+# Unique physical source files reachable from `entry` (entry included), plus the
+# number of import specs that did not resolve. Same walk as
+# test/01_unit/compiler/bootstrap/closure_walk_parity_spec.spl (native-owner redirect).
+fn slim_closure(entry: text) -> (i64, i64):
+    val (files, unresolved) = slim_closure_walk(entry, CLOSURE_ROOTS)
+    (files.len(), unresolved.len())
+
+fn slim_closure_walk(entry: text, roots: [text]) -> ([text], [text]):
+    var queue: [text] = [entry]
+    var queued: Dict<text, bool> = {}
+    queued[_driver_physical_source_key(entry)] = true
+    var seen: Dict<text, bool> = {}
+    var unresolved: [text] = []
+    var head: i64 = 0
+    while head < queue.len():
+        val current = queue[head]
+        head = head + 1
+        val dir = _driver_entry_import_dirname(current)
+        val module = driver_closure_importer_module_v1(current)
+        for spec in driver_closure_import_specs_v1(current):
+            val spelling = if spec.starts_with(".") and not spec.starts_with(".."): module + spec else: spec
+            if seen.contains_key(dir + "|" + spelling): continue
+            seen[dir + "|" + spelling] = true
+            match driver_resolve_closure_import_v1(spec, roots, dir):
+                case SourceRootResolutionV1.Found(path):
+                    val owner = driver_closure_native_owner_v1(path, spelling, dir)
+                    val key = _driver_physical_source_key(owner)
+                    if not queued.contains_key(key):
+                        queued[key] = true
+                        queue = queue.push(owner)
+                case _: unresolved = unresolved.push(spelling)
+    (queue, unresolved)
+
+describe "slim-core static closure ratchet":
+    it "default_composition closure resolves fully and stays within its ceiling":
+        val (count, unresolved) = slim_closure("src/compiler/15.blocks/blocks/default_composition.spl")
+        print("slim-closure default_composition=" + count.to_string() + " unresolved=" + unresolved.to_string())
+        # A non-resolving walk would count 1 and pass the ceiling vacuously.
+        expect(unresolved).to_equal(0)
+        expect(count > 1).to_equal(true)
+        expect(count <= DEFAULT_COMPOSITION_CLOSURE_CEILING).to_equal(true)
+
+    it "cli main.spl closure stays within its ceiling":
+        val (files, unresolved) = slim_closure_walk("src/app/cli/main.spl", CLOSURE_ROOTS)
+        print("slim-closure cli_main=" + files.len().to_string() + " unresolved=" + unresolved.len().to_string())
+        expect(only_known_unresolved(unresolved)).to_equal(true)
+        expect(files.len() > 1).to_equal(true)
+        expect(files.len() <= CLI_MAIN_CLOSURE_CEILING).to_equal(true)
+
+    it "cli bootstrap_main.spl closure stays within its ceiling":
+        val (files, unresolved) = slim_closure_walk("src/app/cli/bootstrap_main.spl", BOOTSTRAP_ROOTS)
+        print("slim-closure cli_bootstrap_main=" + files.len().to_string() + " unresolved=" + unresolved.len().to_string())
+        expect(only_known_unresolved(unresolved)).to_equal(true)
+        expect(files.len() > 1).to_equal(true)
+        expect(files.len() <= BOOTSTRAP_MAIN_CLOSURE_CEILING).to_equal(true)

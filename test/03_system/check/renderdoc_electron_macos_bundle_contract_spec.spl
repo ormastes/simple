@@ -1,0 +1,96 @@
+# @cover scripts/check/check-renderdoc-electron-html-gate.shs 80%
+# @cover scripts/lib/renderdoc-evidence-common.shs 80%
+# @req: REQ-CHECK-001
+"""
+## Purpose and audience
+Purpose: verifies the macOS RenderDoc bundle discovery, Electron.app binary suffix, and POSIX symlink rejection contracts.
+Audience: compiler and tooling engineers who maintain the RenderDoc Electron HTML gate on macOS.
+
+# RenderDoc Electron macOS Bundle Contract
+
+## Overview
+
+Validates the macOS-specific contracts in `scripts/lib/renderdoc-evidence-common.shs`
+and `scripts/check/check-renderdoc-electron-html-gate.shs`:
+- macOS `/Applications/RenderDoc.app` bundle discovery, `DYLD_LIBRARY_PATH`
+  injection, `HOMEBREW_NO_AUTO_UPDATE=1` probing, and `Darwin)` install guidance.
+- Acceptance of the macOS `Electron.app/Contents/MacOS/Electron` bundle binary
+  path in controlled passing gate evidence.
+- Fail-closed rejection of real POSIX symlinked `.rdc` and ARGB `.json`
+  artifacts on macOS.
+
+**Plan:** doc/03_plan/sys_test/html_css_spec_traceability.md
+**Requirements:** N/A
+**Research:** doc/08_tracking/bug/renderdoc_electron_html_gate_spec_daemon_timeout_2026-06-28.md
+**Design:** doc/07_guide/tooling/renderdoc_capture_infra.md
+
+## Acceptance
+
+- `scripts/lib/renderdoc-evidence-common.shs` contains `/Applications/RenderDoc.app`,
+  `HOMEBREW_NO_AUTO_UPDATE=1`, `DYLD_LIBRARY_PATH`, and `Darwin)` install guidance.
+- `scripts/check/check-renderdoc-electron-html-gate.shs` accepts
+  `tools/electron-shell/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron`
+  for controlled passing evidence.
+- `scripts/check/check-renderdoc-electron-html-gate.shs` rejects POSIX symlinked
+  `.rdc` and ARGB `.json` artifacts with `rdc-file-symlink` and
+  `electron-argb-symlink`.
+"""
+
+# @tag: system, gpu, renderdoc, html, electron, macos, contract
+
+use std.spec.step
+
+use std.spec
+use std.io_runtime.{file_read, process_run}
+
+fn _cleanup_dir(path: text):
+    val (_rm_out, _rm_err, _rm_code) = process_run("/bin/rm", ["-rf", path])
+
+describe "RenderDoc Electron macOS bundle contract":
+
+    it "declares macOS RenderDoc.app discovery, Homebrew probe, DYLD_LIBRARY_PATH, and Darwin guidance":
+        step("Verify macOS bundle and environment helpers in renderdoc-evidence-common.shs")
+        val renderdoc_common = file_read("scripts/lib/renderdoc-evidence-common.shs")
+        expect(renderdoc_common.len()).to_be_greater_than(0)
+        expect(renderdoc_common).to_contain("/Applications/RenderDoc.app")
+        expect(renderdoc_common).to_contain("HOMEBREW_NO_AUTO_UPDATE=1")
+        expect(renderdoc_common).to_contain("DYLD_LIBRARY_PATH")
+        expect(renderdoc_common).to_contain("Darwin)")
+        expect(renderdoc_common).to_contain("Homebrew installs Vulkan/MoltenVK but does not currently provide a RenderDoc formula or cask on this host.")
+
+    it "accepts macOS Electron.app bundle path and rejects real POSIX symlinked artifacts":
+        step("Verify gate accepts macOS Electron.app binary suffix on controlled passing evidence")
+        val pass_root = "build/test-renderdoc-macos-contract-pass"
+        val mac_electron = "tools/electron-shell/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+        val pass_command = "rm -rf " + pass_root + " && mkdir -p " + pass_root + "/source && " +
+            "printf 'RDOCsynthetic electron capture\\n' > " + pass_root + "/source/electron.rdc && " +
+            "printf '{{\"width\":2,\"height\":2,\"format\":\"argb-u32\",\"producer\":\"electron-chromium-capture\",\"nativeWidth\":2,\"nativeHeight\":2,\"pixels\":[4294967295,4278190335,4294967295,4294967295]}}\\n' > " + pass_root + "/source/electron_argb.json && " +
+            "printf 'rdoc_backend=electron\\nrdoc_scene=html-css-electron\\nrdoc_capture_status=pass\\nrdoc_capture_reason=pass\\nrdoc_capture_file=" + pass_root + "/source/electron.rdc\\nrdoc_capture_magic=RDOC\\nrdoc_html_path=test/fixtures/html_css/generated_gui_vulkan_renderdoc_fixture.html\\nrdoc_electron=" + mac_electron + "\\nrdoc_electron_capture_script=tools/electron-live-bitmap/capture_html_argb.js\\nrdoc_electron_argb=" + pass_root + "/source/electron_argb.json\\nrdoc_electron_width=2\\nrdoc_electron_height=2\\nrdoc_chromium_requested_api=vulkan\\nrdoc_chromium_requested_angle=vulkan\\nrdoc_chromium_requested_features=Vulkan\\nrdoc_chromium_launch_flags=--no-sandbox --disable-gpu-sandbox --enable-features=Vulkan --use-angle=vulkan\\nrdoc_electron_launch_exit_code=0\\nrdoc_electron_launch_timed_out=false\\n' > " + pass_root + "/source/evidence.env && " +
+            "RDOC_ELECTRON_HTML_EVIDENCE_ENV=" + pass_root + "/source/evidence.env BUILD_DIR=" + pass_root + "/out REPORT_PATH=" + pass_root + "/report.md sh scripts/check/check-renderdoc-electron-html-gate.shs"
+        val (_pass_stdout, _pass_stderr, pass_code) = process_run("/bin/sh", ["-c", pass_command])
+        expect(pass_code).to_equal(0)
+
+        val pass_evidence = file_read(pass_root + "/out/evidence.env")
+        _cleanup_dir(pass_root)
+        expect(pass_evidence).to_contain("rdoc_electron_html_gate_status=pass")
+        expect(pass_evidence).to_contain("rdoc_electron_html_gate_reason=pass")
+        expect(pass_evidence).to_contain("rdoc_electron_html_gate_electron=" + mac_electron)
+
+        step("Verify gate rejects real POSIX symlinked .rdc and ARGB .json artifacts on macOS")
+        val sym_root = "build/test-renderdoc-macos-contract"
+        val sym_command = "rm -rf " + sym_root + " && mkdir -p " + sym_root + "/source && " +
+            "printf 'RDOCsynthetic electron capture\\n' > " + sym_root + "/source/electron-real.rdc && ln -s electron-real.rdc " + sym_root + "/source/electron.rdc && " +
+            "printf '{{\"width\":2,\"height\":2,\"format\":\"argb-u32\",\"producer\":\"electron-chromium-capture\",\"nativeWidth\":2,\"nativeHeight\":2,\"pixels\":[4294967295,4278190335,4294967295,4294967295]}}\\n' > " + sym_root + "/source/electron_argb-real.json && ln -s electron_argb-real.json " + sym_root + "/source/electron_argb.json && " +
+            "printf 'rdoc_backend=electron\\nrdoc_scene=html-css-electron\\nrdoc_capture_status=pass\\nrdoc_capture_reason=pass\\nrdoc_capture_file=" + sym_root + "/source/electron.rdc\\nrdoc_capture_magic=RDOC\\nrdoc_html_path=test/fixtures/html_css/generated_gui_vulkan_renderdoc_fixture.html\\nrdoc_electron=" + mac_electron + "\\nrdoc_electron_capture_script=tools/electron-live-bitmap/capture_html_argb.js\\nrdoc_electron_argb=" + sym_root + "/source/electron_argb.json\\nrdoc_electron_width=2\\nrdoc_electron_height=2\\nrdoc_chromium_requested_api=vulkan\\nrdoc_chromium_requested_angle=vulkan\\nrdoc_chromium_requested_features=Vulkan\\nrdoc_chromium_launch_flags=--no-sandbox --disable-gpu-sandbox --enable-features=Vulkan --use-angle=vulkan\\nrdoc_electron_launch_exit_code=0\\nrdoc_electron_launch_timed_out=false\\n' > " + sym_root + "/source/evidence.env && " +
+            "RDOC_ELECTRON_HTML_EVIDENCE_ENV=" + sym_root + "/source/evidence.env BUILD_DIR=" + sym_root + "/out REPORT_PATH=" + sym_root + "/report.md sh scripts/check/check-renderdoc-electron-html-gate.shs || true"
+        val (_sym_stdout, _sym_stderr, sym_code) = process_run("/bin/sh", ["-c", sym_command])
+        expect(sym_code).to_equal(0)
+
+        val sym_evidence = file_read(sym_root + "/out/evidence.env")
+        _cleanup_dir(sym_root)
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_status=fail")
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_reason=rdc-file-symlink")
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_capture_file_status=symlink")
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_argb_file_status=symlink")
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_argb_status=fail")
+        expect(sym_evidence).to_contain("rdoc_electron_html_gate_argb_reason=electron-argb-symlink")

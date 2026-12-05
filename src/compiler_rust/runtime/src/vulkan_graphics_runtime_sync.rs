@@ -1,5 +1,5 @@
 #[cfg(feature = "vulkan")]
-use super::vulkan_graphics_runtime_core::{alloc_handle, Fence, STATE};
+use super::vulkan_graphics_runtime_core::{alloc_handle, Fence, Semaphore, STATE};
 
 // ============================================================================
 // Fences
@@ -128,5 +128,94 @@ pub extern "C" fn rt_vulkan_reset_fence(fence: i64) -> i64 {
 #[no_mangle]
 #[cfg(not(feature = "vulkan"))]
 pub extern "C" fn rt_vulkan_reset_fence(_fence: i64) -> i64 {
+    0
+}
+
+// ============================================================================
+// External Semaphores (OPAQUE_FD for CUDA/Vulkan zero-copy interop)
+// ============================================================================
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_create_external_semaphore() -> i64 {
+    #[cfg(unix)]
+    {
+        let mut state = STATE.lock();
+        let device = match state.require_device() {
+            Ok(d) => d,
+            Err(e) => {
+                state.set_error(e);
+                return 0;
+            }
+        };
+        match Semaphore::new_external_opaque_fd(device) {
+            Ok(sem) => {
+                let h = alloc_handle();
+                state.semaphores.insert(h, sem);
+                h
+            }
+            Err(e) => {
+                state.set_error(format!("create_external_semaphore: {e}"));
+                0
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_create_external_semaphore() -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_export_semaphore_fd(sem: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let mut state = STATE.lock();
+        let Some(s) = state.semaphores.get(&sem) else {
+            state.set_error(format!("export_semaphore_fd: unknown semaphore {sem}"));
+            return -1;
+        };
+        match s.export_opaque_fd() {
+            Ok(fd) => i64::from(fd),
+            Err(e) => {
+                state.set_error(format!("export_semaphore_fd: {e}"));
+                -1
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sem;
+        -1
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_export_semaphore_fd(_sem: i64) -> i64 {
+    -1
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_destroy_semaphore(sem: i64) -> i64 {
+    let mut state = STATE.lock();
+    if state.semaphores.remove(&sem).is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_destroy_semaphore(_sem: i64) -> i64 {
     0
 }

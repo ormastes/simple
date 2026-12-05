@@ -126,11 +126,11 @@ pub fn file_worker_pool_admission_usable_kb_v1(avail_kb: i64, declared_kb: i64, 
     return effective
 
 # Host-percent-aware admission usable memory: preserves the legacy 60% usable
-# cap when `host_pct <= 75`, and scales up to `min(effective, host_pct% * total)`
-# when `host_pct > 75` (up to 90% host RAM) so large hosts do not double-clamp.
+# cap when `host_pct <= 60`, and scales up to `min(effective, host_pct% * total)`
+# when `host_pct > 60` (up to 90% host RAM) so calibrated hosts do not double-clamp.
 pub fn file_worker_pool_admission_usable_kb_for_pct_v1(avail_kb: i64, declared_kb: i64, cgroup_kb: i64,
         rss_cap_kb: i64, headroom_kb: i64, host_pct: i64, total_kb: i64) -> i64:
-    if host_pct <= 75:
+    if host_pct <= 60:
         return file_worker_pool_admission_usable_kb_v1(avail_kb, declared_kb, cgroup_kb, rss_cap_kb, headroom_kb)
     val effective = shard_pool_effective_budget_for_v1(avail_kb, declared_kb, cgroup_kb, rss_cap_kb, headroom_kb)
     val ceiling = shard_host_ram_ceiling_kib_v1(total_kb, host_pct)
@@ -195,7 +195,7 @@ pub fn file_worker_pool_live_admission_usable_kb_v1() -> i64:
     val declared_kb = shard_mem_available_kb_from_field(env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
     val rss_cap_kb = shard_mem_available_kb_from_field(env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
     val host_pct = host_limit_i64("tree_rss_host_pct", 0)
-    val total_kb = if host_pct > 75: build_host_memory_total_kib() else: 0
+    val total_kb = if host_pct > 60: build_host_memory_total_kib() else: 0
     return file_worker_pool_admission_usable_kb_for_pct_v1(avail_kb, declared_kb,
         shard_cgroup_memory_max_kb(), rss_cap_kb, shard_tree_headroom_kib_v1(), host_pct, total_kb)
 
@@ -318,12 +318,20 @@ pub fn file_worker_pool_unit_admission_usable_kb_v1(avail_kb: i64, declared_kb: 
         return if standalone > 0: standalone else: 0
     return file_worker_pool_admission_usable_kb_v1(avail_kb, declared_kb, cgroup_kb, rss_cap_kb, headroom_kb)
 
+# Measured PM3 unit target for full closures (actual RSS 1.7-4.7 GiB): 4 GiB
+# preserves headroom margin at high concurrency without keeping the static 6 GiB
+# ceiling on >=18 GiB hosts.
+pub const FILE_WORKER_UNIT_LARGE_TARGET_KB_V1: i64 = 4194304
+
 fn _file_worker_pool_unit_scaled_budget_kb_v1(budget_kb: i64, usable_kb: i64, explicit: bool, modules: i64) -> i64:
     if explicit or budget_kb <= 0 or usable_kb <= 0: return budget_kb
-    if usable_kb / 2 >= SHARD_HIR_WORKER_KB_V1: return budget_kb
-    var target = file_worker_pool_unit_floor_kb_v1(modules)
+    val floor_kb = file_worker_pool_unit_floor_kb_v1(modules)
+    val cap_target = if modules >= 0 and modules <= 256: floor_kb else: FILE_WORKER_UNIT_LARGE_TARGET_KB_V1
+    var target = if cap_target < budget_kb: cap_target else: budget_kb
+    if usable_kb / 2 >= target:
+        return target
     val half = (usable_kb - FILE_WORKER_POOL_SCALED_DRIFT_KB_V1) / 2
-    if half > target: target = half
+    target = if half > floor_kb: half else: floor_kb
     if target < budget_kb: return target
     return budget_kb
 
@@ -339,7 +347,7 @@ fn _file_worker_pool_live_unit_usable_kb_v1() -> i64:
     val cgroup_kb = shard_cgroup_memory_max_kb()
     val headroom_kb = shard_tree_headroom_kib_v1()
     val host_pct = host_limit_i64("tree_rss_host_pct", 0)
-    if host_pct > 75:
+    if host_pct > 60:
         val total_kb = build_host_memory_total_kib()
         if declared_kb <= 0 and cgroup_kb <= 0 and rss_cap_kb <= 0 and headroom_kb > 0:
             val ceiling = shard_host_ram_ceiling_kib_v1(total_kb, host_pct)

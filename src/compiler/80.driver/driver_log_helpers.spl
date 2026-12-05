@@ -47,10 +47,14 @@ var _g_build_trace_file_set: bool = false
 # Per-process file: file_append is size+positioned write, not O_APPEND, so
 # processes sharing one path (parse shards inherit the env) would overwrite
 # each other.
-fn _build_trace_file_path() -> text:
+fn _build_trace_file_path(origin_ms: i64) -> text:
     if not _g_build_trace_file_set:
         val base = env_get("SIMPLE_BUILD_TRACE_FILE") ?? ""
-        _g_build_trace_file = if base == "": "" else: base + "." + "{getpid()}"
+        if base != "":
+            val pid = getpid()
+            _g_build_trace_file = base + "." + "{pid}"
+            val clock = "[build-trace-clock] pid={pid} origin_monotonic_ms={origin_ms}\n"
+            val _ = file_append(_g_build_trace_file, clock)
         _g_build_trace_file_set = true
     _g_build_trace_file
 
@@ -83,15 +87,32 @@ pub fn build_trace_detail(detail: text) -> text:
         first = first.substring(0, BUILD_TRACE_DETAIL_CAP) + "..."
     first
 
-pub fn log_build_trace(msg: text):
+# Use absolute monotonic timestamps so the runner can merge coordinator
+# and worker intervals without depending on their separate log origins.
+# reason: Internal monotonic millisecond timestamp boundary returns -1 when trace is disabled.
+@allow(primitive_api)
+pub fn native_build_coordinator_span_start_v1() -> i64:
+    if build_trace_enabled(): time_now_monotonic_ms() else: -1
+
+# reason: Internal monotonic millisecond timestamp boundary pairs directly with native_build_coordinator_span_start_v1.
+@allow(primitive_api)
+pub fn native_build_coordinator_span_end_v1(phase: text, start_ms: i64):
+    if start_ms >= 0:
+        val end_ms = time_now_monotonic_ms()
+        val pid = getpid()
+        log_build_trace("coordinator:span phase={phase} pid={pid} start_ms={start_ms} end_ms={end_ms}")
+
+# reason: Compiler trace text/channel boundary preserves per-invocation stderr routing and the native-worker stdout default.
+@allow(primitive_api)
+pub fn log_build_trace(msg: text, diagnostics_to_stderr: bool = false):
     if build_trace_enabled():
         val line = "[build-trace] +{_phase_elapsed_ms()}ms {msg}"
-        print line
+        log_compiler_message_v1(line, diagnostics_to_stderr)
         rt_stdout_flush()
         # Windows relays the worker's stdout only at exit, and drops it when the
         # timeout kills the worker. SIMPLE_BUILD_TRACE_FILE tees each line to a
         # per-process file (appended per line) so a stuck worker's phase is observable live.
-        val trace_file = _build_trace_file_path()
+        val trace_file = _build_trace_file_path(_g_phase_t0_ms)
         if trace_file != "":
             val _ = file_append(trace_file, line + "\n")
 
@@ -153,6 +174,11 @@ fn _phase_elapsed_ms() -> i64:
         _g_phase_t0_set = true
     now - _g_phase_t0_ms
 
+# reason: monotonic millisecond phase offset for compiler trace log lines, same shape as codegen_progress_line_v1
+@allow(primitive_api)
+pub fn phase_elapsed_ms_v1() -> i64:
+    _phase_elapsed_ms()
+
 pub fn log_debug(msg: text):
     val _ = msg
     ()
@@ -162,10 +188,24 @@ pub fn log_trace(msg: text):
 pub fn log_info(msg: text):
     val _ = msg
     ()
-pub fn log_warn(msg: text):
-    print "[WARN] {msg}"
-pub fn log_error(msg: text):
-    print "[ERROR] {msg}"
+# Policy belongs to the invocation, never ambient process state. Native workers
+# keep stdout as their relayed diagnostic stream through the default argument.
+# reason: Compiler CLI diagnostic text/channel boundary mirrors the invocation stderr bit; native workers retain stdout by default.
+@allow(primitive_api)
+pub fn log_compiler_message_v1(msg: text, diagnostics_to_stderr: bool = false):
+    if diagnostics_to_stderr:
+        eprint(msg)
+    else:
+        print msg
+
+# reason: WARN diagnostic text/channel boundary preserves the invocation stderr selection without changing warning policy.
+@allow(primitive_api)
+pub fn log_warn(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[WARN] {msg}", diagnostics_to_stderr)
+# reason: ERROR diagnostic text/channel boundary preserves the invocation stderr selection without changing error state.
+@allow(primitive_api)
+pub fn log_error(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[ERROR] {msg}", diagnostics_to_stderr)
 
 pub fn log_error_flushed(msg: text):
     # Native workers relay stdout. Flush before later work can be killed; a
@@ -218,7 +258,9 @@ pub fn phase_rss_set_retained_objects_v1(n: i64):
 pub fn phase_rss_retained_objects_v1() -> i64:
     _g_phase_retained_objects
 
-pub fn log_phase(msg: text):
+# reason: Bootstrap phase/RSS text serialization boundary preserves stderr selection and native-worker stdout relay compatibility.
+@allow(primitive_api)
+pub fn log_phase(msg: text, diagnostics_to_stderr: bool = false):
     val rss_on = phase_rss_enabled_v1(env_get("SIMPLE_PHASE_RSS"))
     if driver_phase_trace_enabled() or rss_on:
         val rss_part = if rss_on: phase_rss_suffix_v1(rt_process_rss_kib(), rt_process_hwm_kib(), _g_phase_retained_objects) else: ""
@@ -228,9 +270,10 @@ pub fn log_phase(msg: text):
         # capture/relay chain (see memory: native-build eprint lost), so the
         # eprint above never reaches the user on the native-build path. Emit a
         # stdout twin so phase profiling works there too (stdout IS relayed).
-        print line
+        if not diagnostics_to_stderr:
+            print line
         if build_trace_enabled():
-            val phase_trace_file = _build_trace_file_path()
+            val phase_trace_file = _build_trace_file_path(_g_phase_t0_ms)
             if phase_trace_file != "":
                 val _ = file_append(phase_trace_file, line + "\n")
         # The durable phase sink shares the descriptor-safe runtime writer,
@@ -401,6 +444,8 @@ fn _log_build_progress_event(path: text, phase: text, unit_kind: text, done: i64
     val line = "event=build_progress phase={_build_progress_token(phase)} unit_kind={_build_progress_token(unit_kind)} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} tasks_done={_build_progress_number(tasks_done)} tasks_total={_build_progress_number(tasks_total)} tasks_remaining={_build_progress_number(tasks_remaining)} failed={_build_progress_number(failed)} cached={_build_progress_number(cached)} elapsed_ms={_build_progress_number(now_ms)} dt_ms={_build_progress_number(dt_ms)} current={_build_progress_token(current)} terminal={_build_progress_token(terminal)}\n"
     val _ = file_append(path, line)
 
+# reason: Compiler progress text serialization boundary carries existing counters and the per-invocation output-channel bit.
+@allow(primitive_api)
 pub fn log_build_progress(
     phase: text,
     unit_kind: text,
@@ -411,7 +456,8 @@ pub fn log_build_progress(
     tasks_total: i64,
     failed: i64,
     cached: i64,
-    terminal: text
+    terminal: text,
+    diagnostics_to_stderr: bool = false
 ):
     _g_progress_scope_phase = phase
     _g_progress_scope_unit = unit_kind
@@ -434,7 +480,7 @@ pub fn log_build_progress(
     val succeeded = _build_progress_phase_succeeded_units(phase, done, cached, failed)
     val remaining = build_progress_remaining_units(done, total)
     _append_execution_metric(phase, unit_kind, done, total, current, failed, cached, terminal, now_ms, dt_ms)
-    print "[build] phase={phase} state={terminal} unit_kind={unit_kind} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} cached={_build_progress_number(cached)} failed={_build_progress_number(failed)} task_done={_build_progress_number(tasks_done)} task_total={_build_progress_number(tasks_total)} elapsed_ms={now_ms} dt_ms={dt_ms} current={current}"
+    log_compiler_message_v1("[build] phase={phase} state={terminal} unit_kind={unit_kind} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} cached={_build_progress_number(cached)} failed={_build_progress_number(failed)} task_done={_build_progress_number(tasks_done)} task_total={_build_progress_number(tasks_total)} elapsed_ms={now_ms} dt_ms={dt_ms} current={current}", diagnostics_to_stderr)
     rt_stdout_flush()
     # The events-file tail lives in its own function and the early-return is
     # expressed as a positive call guard (not `if path == "": return`):

@@ -4,7 +4,7 @@
 # FontRenderer instance sharing the same loaded face, not just the one that
 # first measured a given character. get_glyph_advance's per-instance
 # self.cache already caches full CachedGlyph entries (with pixels) inserted
-# by get_glyph, but only the SFFI-dylib-with-selected_outline_blob and
+# by get_glyph, but only the SFFI-dylib-with-selected_outline and
 # legacy-ttf-handle backends have a genuine metrics-only path; the SFFI
 # dylib-without-selected-blob backend (used by every browser_default_for_family
 # font, i.e. every plain #text node under vector_fonts) has none and falls
@@ -17,6 +17,7 @@
 # second concurrently-live face/size) uses a small bounded overflow list
 # (native Dict.get()/.len() are unreliable per doc/07_guide/language/
 # dict_native_pitfalls.md -- plain arrays + counters only).
+
 val _ADV_ASCII_LO: i32 = 32
 val _ADV_ASCII_HI: i32 = 126
 val _ADV_ASCII_SPAN: i32 = 95
@@ -34,12 +35,41 @@ val _ADV_ASCII_SPAN: i32 = 95
 # catalog page (13,084 ms vs 13,118 ms style), so 8 covers the sizes a real page
 # actually interleaves; the residual per-character cost is elsewhere.
 val _ADV_ASCII_SLOTS: i32 = 8
-var _adv_ascii_identity: [text] = [""; 8]
-var _adv_ascii_size: [i32] = [-1; 8]
-var _adv_ascii_vals: [[i32]] = [[-1; 95]; 8]
+# Initialized lazily from `[]` so native AOT does not re-evaluate `[val; count]`
+# module-var initializers on every access.
+var _adv_ascii_identity: [text] = []
+var _adv_ascii_size: [i32] = []
+var _adv_ascii_vals: [[i32]] = []
 var _adv_ascii_cursor: i32 = 0
+var _fr_tables_ready: bool = false
+
+fn _ensure_font_renderer_tables():
+    if _fr_tables_ready:
+        return
+    _fr_tables_ready = true
+    _adv_ascii_identity = ["", "", "", "", "", "", "", ""]
+    _adv_ascii_size = [-1, -1, -1, -1, -1, -1, -1, -1]
+    _adv_ascii_vals = [
+        [-1; 95], [-1; 95], [-1; 95], [-1; 95],
+        [-1; 95], [-1; 95], [-1; 95], [-1; 95]
+    ]
+    _gid_identity = ["", "", "", ""]
+    _gid_vals = [[0; 95], [0; 95], [0; 95], [0; 95]]
+    _gid_kern = [[0], [0], [0], [0]]
+    _advw_identity = ["", "", "", "", "", "", "", ""]
+    _advw_size = [0, 0, 0, 0, 0, 0, 0, 0]
+    _advw_vals = [
+        [0; 95], [0; 95], [0; 95], [0; 95],
+        [0; 95], [0; 95], [0; 95], [0; 95]
+    ]
+    _advw_px = [
+        [0; 95], [0; 95], [0; 95], [0; 95],
+        [0; 95], [0; 95], [0; 95], [0; 95]
+    ]
+    _kern_ascii_vals = [_KERN_EMPTY; 72200]
 
 fn _adv_ascii_slot(identity: text, font_size: i32) -> i32:
+    _ensure_font_renderer_tables()
     var i: i32 = 0
     while i < _ADV_ASCII_SLOTS:  # cpu-lane-loop-ok: scans the 8 fixed ASCII advance-cache buckets for a matching (face identity, size) pair
         if _adv_ascii_size[i] == font_size and _adv_ascii_identity[i] == identity:
@@ -66,14 +96,18 @@ var _adv_overflow_cursor: i32 = 0
 # `has_glyph`, once by the advance lookup). Warming the whole ASCII range from
 # a single parse via `sfnt_blob_glyph_ids_into` replaces 2N parses with one.
 val _GID_SLOTS: i32 = 4
-var _gid_identity: [text] = [""; 4]
-var _gid_vals: [[i64]] = [[0; 95]; 4]
+var _gid_identity: [text] = []
+var _gid_vals: [[i64]] = []
 # The face's parsed kern index (`sfnt_blob_kern_face_info`), warmed with the
 # glyph ids so a kern-cache miss no longer re-parses the table directory.
-var _gid_kern: [[i64]] = [[0]; 4]
+var _gid_kern: [[i64]] = []
 var _gid_cursor: i32 = 0
 
+fn _gid_ensure():
+    _ensure_font_renderer_tables()
+
 fn _gid_slot(identity: text) -> i32:
+    _gid_ensure()
     var i: i32 = 0
     while i < _GID_SLOTS:  # cpu-lane-loop-ok: scans the 4 fixed glyph-id buckets for a matching face identity
         if _gid_identity[i] == identity:
@@ -83,6 +117,7 @@ fn _gid_slot(identity: text) -> i32:
 
 # Warm one face's ASCII glyph ids from a single cmap parse. Returns the slot.
 fn _gid_warm(identity: text, blob: [u8]) -> i32:
+    _ensure_font_renderer_tables()
     if identity == "" or blob.len() == 0:
         return -1
     val existing = _gid_slot(identity)
@@ -115,16 +150,20 @@ fn _gid_warm(identity: text, blob: [u8]) -> i32:
 # exactly where the per-glyph call would also have failed) falls through to the
 # untouched per-glyph path, so no behaviour outside the hit is changed.
 val _ADVW_SLOTS: i32 = 8
-var _advw_identity: [text] = [""; 8]
-var _advw_size: [i32] = [0; 8]
-var _advw_vals: [[i64]] = [[0; 95]; 8]
+var _advw_identity: [text] = []
+var _advw_size: [i32] = []
+var _advw_vals: [[i64]] = []
 # The rounded pixel lane, kept alongside the milli lane because the two are
 # rounded INDEPENDENTLY from the unrounded scale (`meta[2]` and `meta[18]`) --
 # `milli / 1000` is not the same number and substituting it would move glyphs.
-var _advw_px: [[i64]] = [[0; 95]; 8]
+var _advw_px: [[i64]] = []
 var _advw_cursor: i32 = 0
 
+fn _advw_ensure():
+    _ensure_font_renderer_tables()
+
 fn _advw_slot(identity: text, size: i32) -> i32:
+    _advw_ensure()
     var i: i32 = 0
     while i < _ADVW_SLOTS:  # cpu-lane-loop-ok: scans the 8 fixed advance buckets
         if _advw_size[i] == size and _advw_identity[i] == identity:
@@ -136,6 +175,7 @@ fn _advw_slot(identity: text, size: i32) -> i32:
 # glyph ids come from the already-warmed `_gid_vals` slot, so no cmap work is
 # repeated here either. Returns the slot.
 fn _advw_warm(identity: text, size: i32, gid_slot: i32, blob: [u8]) -> i32:
+    _ensure_font_renderer_tables()
     if identity == "" or blob.len() == 0 or gid_slot < 0:
         return -1
     val existing = _advw_slot(identity, size)
@@ -158,6 +198,7 @@ fn _advw_warm(identity: text, size: i32, gid_slot: i32, blob: [u8]) -> i32:
 fn _advw_lookup(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return 0
+    _advw_ensure()
     _advw_vals[slot][codepoint - _ADV_ASCII_LO]
 
 # The rounded pixel advance for the same entry (`meta[2]`), used only for the
@@ -165,6 +206,7 @@ fn _advw_lookup(slot: i32, codepoint: i32) -> i64:
 fn _advw_lookup_px(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return 0
+    _advw_ensure()
     _advw_px[slot][codepoint - _ADV_ASCII_LO]
 
 # Glyph id for an ASCII codepoint on a warmed face. Returns -1 when this table
@@ -173,6 +215,7 @@ fn _advw_lookup_px(slot: i32, codepoint: i32) -> i64:
 fn _gid_lookup(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return -1
+    _gid_ensure()
     _gid_vals[slot][codepoint - _ADV_ASCII_LO]
 
 # ---------------------------------------------------------------------------
@@ -188,12 +231,17 @@ fn _gid_lookup(slot: i32, codepoint: i32) -> i64:
 # the representable range of a real kern value.
 val _KERN_EMPTY: i32 = 2147483647
 val _KERN_SQUARE: i32 = 9025          # 95 * 95
-var _kern_ascii_vals: [i32] = [_KERN_EMPTY; 72200]   # 8 slots * 9025
+var _kern_ascii_vals: [i32] = []
+
+fn _kern_ascii_ensure():
+    _ensure_font_renderer_tables()
 
 # Clear one slot's kern square. Called only when the advance cache evicts that
 # slot to a different (identity, size) pair, which is rare.
 fn _kern_cache_clear_slot(slot: i32):
     if slot < 0 or slot >= _ADV_ASCII_SLOTS:
+        return
+    if _kern_ascii_vals.len() == 0:
         return
     val base = slot * _KERN_SQUARE
     var i: i32 = 0
@@ -241,11 +289,14 @@ fn _run_memo_store(identity: text, font_size: i32, content: text, advances: [i32
 fn _adv_cache_lookup_slot(slot: i32, codepoint: i32) -> i32:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return -1
+    _ensure_font_renderer_tables()
     _adv_ascii_vals[slot][codepoint - _ADV_ASCII_LO]
 
 fn _kern_cache_lookup_slot(slot: i32, left: i32, right: i32) -> i32:
     if (slot < 0 or left < _ADV_ASCII_LO or left > _ADV_ASCII_HI or
         right < _ADV_ASCII_LO or right > _ADV_ASCII_HI):
+        return _KERN_EMPTY
+    if _kern_ascii_vals.len() == 0:
         return _KERN_EMPTY
     _kern_ascii_vals[slot * _KERN_SQUARE + (left - _ADV_ASCII_LO) * 95 + (right - _ADV_ASCII_LO)]
 
@@ -253,6 +304,7 @@ fn _kern_cache_store_slot(slot: i32, left: i32, right: i32, kern: i32):
     if (slot < 0 or left < _ADV_ASCII_LO or left > _ADV_ASCII_HI or
         right < _ADV_ASCII_LO or right > _ADV_ASCII_HI or kern == _KERN_EMPTY):
         return
+    _kern_ascii_ensure()
     _kern_ascii_vals[slot * _KERN_SQUARE + (left - _ADV_ASCII_LO) * 95 + (right - _ADV_ASCII_LO)] = kern
 
 # Milli-pixels -> whole pixels, half-up, matching `_round_glyf_metric`'s rule
@@ -265,6 +317,15 @@ fn _milli_px_to_px(milli: i32) -> i32:
 fn _milli_px_to_px_i64(milli: i64) -> i64:
     if milli <= 0: return 0
     (milli + 500) / 1000
+
+fn _fr_gcd(a: i64, b: i64) -> i64:
+    var x = if a < 0: 0 - a else: a
+    var y = if b < 0: 0 - b else: b
+    while y != 0:
+        val t = x % y
+        x = y
+        y = t
+    if x == 0: 1 else: x
 
 # round(value * num / den) for den > 0, half away from zero: the rescale
 # `resolve_font_metrics_with_language_milli` applies to a run's boundaries.
@@ -281,15 +342,36 @@ fn _fr_scale_round(value: i64, num: i64, den: i64) -> i64:
 # 18.7199993, x100 = 1871.9999 -> 18.71 px -> 1197/64 (not 1198/64); 20.72 x100
 # rounds to 2072.0 and keeps 1326/64 (font_cache_key_size_chrome159_spec).
 # units_per_em of the selected outline face (head.unitsPerEm), 0 when unknown.
-# One-entry memo keyed on the face identity: a run asks once per draw.
+# Memo keyed on the face identity, with the last face asked in front: a run
+# asks once per draw and once per measure, and a page alternates between its
+# faces (regular, bold, mono), so one entry alone parsed the table directory
+# again on almost every measured run.
 var _fr_upem_identity: text = ""
 var _fr_upem_value: i64 = 0
+var _fr_upem_memo: Dict<text, i64> = {}
+
+# The memoized units_per_em of face `identity`, -1 when not parsed yet. Lets a
+# caller skip reading the font blob (a whole-blob copy) for a known face.
+fn _fr_units_per_em_known(identity: text) -> i64:
+    if identity == "":
+        return -1
+    if identity == _fr_upem_identity:
+        return _fr_upem_value
+    if _fr_upem_memo.has(identity):
+        _fr_upem_identity = identity
+        _fr_upem_value = _fr_upem_memo[identity]
+        return _fr_upem_value
+    -1
 val _FR_TAG_HEAD: u32 = 1751474532u32
 
 fn _fr_units_per_em(identity: text, blob: [u8]) -> i64:
     if identity == "" or blob.len() < 12:
         return 0
     if identity == _fr_upem_identity:
+        return _fr_upem_value
+    if _fr_upem_memo.has(identity):
+        _fr_upem_identity = identity
+        _fr_upem_value = _fr_upem_memo[identity]
         return _fr_upem_value
     var upem: i64 = 0
     if val Some(font) = sfnt_glyf_parse_offset_table(blob):
@@ -299,7 +381,86 @@ fn _fr_units_per_em(identity: text, blob: [u8]) -> i64:
                 upem = sfnt_glyf_read_u16_be(blob, off + 18) as i64
     _fr_upem_identity = identity
     _fr_upem_value = upem
+    _fr_upem_memo[identity] = upem
     upem
+
+fn _fr_floor_f64(value: f64) -> i64:
+    val whole = value as i64
+    if (whole as f64) > value: whole - 1 else: whole
+
+fn _fr_ceil_f64(value: f64) -> i64:
+    val whole = value as i64
+    if (whole as f64) < value: whole + 1 else: whole
+
+fn _fr_embolden_cov_bitmap(pixels: [u8], w: i64, h: i64, extra_cols: i64) -> (i64, [u8]):
+    if w <= 0 or h <= 0 or extra_cols <= 0:
+        return (w, pixels)
+    val nw = w + extra_cols
+    var out: [u8] = [0u8; nw * h]
+    var r: i64 = 0
+    while r < h:
+        val src_off = r * w
+        val dst_off = r * nw
+        var c: i64 = 0
+        while c < nw:
+            var best: i64 = if c < w: pixels[src_off + c] as i64 else: 0
+            var k: i64 = 1
+            while k <= extra_cols:
+                val sc = c - k
+                if sc >= 0 and sc < w:
+                    val cand = pixels[src_off + sc] as i64
+                    if cand > best:
+                        best = cand
+                k = k + 1
+            out[dst_off + c] = best as u8
+            c = c + 1
+        r = r + 1
+    (nw, out)
+
+fn _fr_shear_cov_bitmap(pixels: [u8], w: i64, h: i64, draw_x: i64, draw_y: i64, baseline_y_i: i64, skew: f64) -> (i64, i64, [u8]):
+    if w <= 0 or h <= 0:
+        return (draw_x, w, pixels)
+    var min_dx: i64 = 0
+    var max_dx: i64 = w
+    var first = true
+    var r: i64 = 0
+    while r < h:
+        val y_rel = (draw_y + r - baseline_y_i) as f64
+        val shift = -y_rel * skew
+        val lo = _fr_floor_f64(shift)
+        val hi = _fr_ceil_f64((w as f64) + shift)
+        if first:
+            min_dx = lo
+            max_dx = hi
+            first = false
+        else:
+            if lo < min_dx: min_dx = lo
+            if hi > max_dx: max_dx = hi
+        r = r + 1
+    val nw = max_dx - min_dx
+    if nw <= 0 or nw > 4096:
+        return (draw_x, w, pixels)
+    var out: [u8] = [0u8; nw * h]
+    r = 0
+    while r < h:
+        val y_rel = (draw_y + r - baseline_y_i) as f64
+        val shift = -y_rel * skew
+        val src_off = r * w
+        val dst_off = r * nw
+        var dc: i64 = 0
+        while dc < nw:
+            val sx = ((min_dx + dc) as f64) - shift
+            val x0 = _fr_floor_f64(sx)
+            val tx = sx - (x0 as f64)
+            val v0 = if x0 >= 0 and x0 < w: pixels[src_off + x0] as f64 else: 0.0
+            val v1 = if x0 + 1 >= 0 and x0 + 1 < w: pixels[src_off + x0 + 1] as f64 else: 0.0
+            var interp = ((v0 * (1.0 - tx) + v1 * tx) + 0.5) as i64
+            if interp < 0: interp = 0
+            if interp > 255: interp = 255
+            out[dst_off + dc] = interp as u8
+            dc = dc + 1
+        r = r + 1
+    (draw_x + min_dx, nw, out)
 
 fn _adv_cache_lookup(identity: text, font_size: i32, codepoint: i32) -> i32:
     if codepoint >= _ADV_ASCII_LO and codepoint <= _ADV_ASCII_HI:
@@ -316,6 +477,7 @@ fn _adv_cache_lookup(identity: text, font_size: i32, codepoint: i32) -> i32:
     -1
 
 fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32):
+    _ensure_font_renderer_tables()
     if advance <= 0:
         return
     if codepoint >= _ADV_ASCII_LO and codepoint <= _ADV_ASCII_HI:
@@ -351,14 +513,14 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
     _adv_overflow_val[_adv_overflow_cursor] = advance
     _adv_overflow_cursor = (_adv_overflow_cursor + 1) % _ADV_OVERFLOW_CAP
 use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
-use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path}
+use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, sfnt_face_blob}
 use std.nogc_sync_mut.text_layout.font_provider.{
     browser_font_dylib_candidates,
     browser_serif_font_candidates,
     browser_font_candidates_for_family,
     browser_font_family_category,
     browser_font_family_for_style,
-    browser_host_has_measured_linux_face_set,
+    browser_host_has_measured_face_set,
     browser_family_has_host_face,
     browser_platform_hangul_faces,
     browser_bundled_font_path_for_family
@@ -373,9 +535,9 @@ use std.nogc_sync_mut.text_layout.font_rasterizer.{
     rt_font_glyph_advance
 }
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_width}
-use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances}
+use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances, font_batch_center_marks, font_text_has_cluster_extend}
 use std.nogc_sync_mut.io.font_sffi.{font_face_ascent, free_font, font_face_identity, font_face_is_live, load_font}
-use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists, file_size}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # Glyph iteration is by CODEPOINT. `text.len()` is a UTF-8 BYTE count while
@@ -383,12 +545,13 @@ use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # a 3-character string 6 times and read phantom zero codepoints past the end —
 # inflating every non-ASCII advance array, width, and rendered run.
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
-use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len}
+use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
-use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
-use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be}
-use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, register_selected_font_fixture, selected_font_asset_candidates, selected_font_asset_candidate_for_path, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_identity_for_path, selected_font_asset_local_path_for_identity, selected_font_asset_physical_path, selected_font_language_ranks, selected_font_simple_tuple_accepted, validate_selected_font_asset}
-use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_milli_px, sfnt_blob_line_metric_units, sfnt_line_metric_units_normal_line_height_px, sfnt_line_metric_units_ascent_descent_px, sfnt_line_metric_units_normal_line_height_milli_px, sfnt_line_metric_units_ascent_descent_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
+use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
+use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
+use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
+use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
+use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_milli_px, sfnt_kern_face_pair_size_milli_px, sfnt_blob_line_metric_units, sfnt_line_metric_units_normal_line_height_px, sfnt_line_metric_units_ascent_descent_px, sfnt_line_metric_units_normal_line_height_milli_px, sfnt_line_metric_units_ascent_descent_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
 use std.common.encoding.utf8.{text_codepoints}
 use std.common.ui.draw_ir.{DrawIrGlyphRunPayload, draw_ir_empty_glyph_run_payload, draw_ir_glyph_run_payload}
 use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new, mutex_lock_gate, mutex_unlock}
@@ -410,7 +573,7 @@ export use std.nogc_sync_mut.text_layout.font_types.{
     FontRenderConfig, FontExecutionPolicy, font_execution_plan, font_execution_plan_into, font_render_category_name,
     font_render_config_normalize, font_render_config_default_for_size,
     font_render_config_identity, font_render_config_identity_sizeless, font_render_config_valid,
-    font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity
+    font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity, FONT_RENDER_MAX_SIZE_PX
 }
 
 # Shared Font Renderer — unified buffer text for OS and browser.
@@ -438,6 +601,13 @@ class ResolvedFontMetrics:
     # A mid-line run's LCD pen phase is derived from it (Chrome 159 lays the
     # line out fractionally; see inline_run_pen_origin_chrome159_spec).
     width_milli: i64 = -1
+    # EXACT run width in 2^-20 px, taken from the run's font-unit sum (never
+    # from a milli value), or -1 when the run has no such sum (shaped,
+    # off-grid or spaced runs). Chrome rounds an inline item's width UP to a
+    # LayoutUnit (1/64 px); a milli-px width is not exact enough to do that:
+    # `button` (16 px DejaVu Sans Mono) is exactly 3699/64 px and reads 57.797
+    # or 57.798 in milli, one LayoutUnit up after a ceil.
+    width_q20: i64 = -1
     # A shaped run's exact glyph pens in 1/64 px, one per glyph; [] when the
     # run is not shaped. Paint derives the 1x quarter-px LCD phase and the
     # device pen floor(k x pen) from it without shaping again.
@@ -759,6 +929,147 @@ fn _browser_default_font_cache_key(family: text) -> text:
         return ""
     candidates[0]
 
+# The bytes of one selected face. A class, so a face switch moves a
+# REFERENCE: storing a `[u8]` into a field is a whole-array copy under the
+# seed JIT (410 KB per switch for Liberation Sans, never freed). Read the
+# bytes in argument position (`self.selected_outline.bytes`); binding them to
+# a `val` copies them too. The bytes are never written after construction,
+# so the unmanaged-face memo, the renderer and its rasterizer share them.
+# bug=web_font_face_switch_copies_blob_per_switch_2026-12-01
+class FontFaceBytes:
+    bytes: [u8]
+
+# Per-face memo of validated UNMANAGED face bytes, keyed by the `path#face`
+# spec and stamped with the file's size. A page that interleaves
+# platform faces (html.html: Liberation Sans Regular/Bold/Italic and DejaVu
+# Sans Mono) switches face 17 times per warm frame, and each switch used to
+# re-read the file, cut the face out and re-validate its tables in
+# `FontRasterizer.load_unmanaged` (~3.5 ms each in the interpreter). Only file
+# bytes are memoized: the install path (`_try_install_ttf`) still drops the
+# glyph cache and re-keys the atlas exactly as before, so LCD, size and render
+# config keys are untouched. Admission (`unmanaged_admissible`) runs on every
+# load, hit or miss. Gap: a rewrite that keeps the byte size is not seen. An
+# mtime stamp would close it, but `rt_file_modified_time` has no export in the
+# freestanding runtime (`runtime_native.c`) that also links this module, while
+# `rt_file_size` does.
+#
+# The memo holds each face's bytes in a `FontFaceBytes` holder and a hit hands
+# out that holder, which the renderer then keeps as its `selected_outline`:
+# one resident copy of the file per face. Returning the bytes themselves cost
+# the seed JIT a whole-file copy per switch (the `[[u8]]` element read handed
+# to a constructor), and the renderer's `[u8]` field store another.
+# bug=web_font_face_switch_copies_blob_per_switch_2026-12-01
+var _unmanaged_face_memo_specs: [text] = []
+var _unmanaged_face_memo_sizes: [i64] = []
+var _unmanaged_face_memo_faces: [FontFaceBytes] = []
+var _unmanaged_face_memo_miss_count: i64 = 0
+val UNMANAGED_FACE_MEMO_MAX: i64 = 8
+
+fn _unmanaged_face_memo_misses() -> i64:
+    _unmanaged_face_memo_miss_count
+
+# The validated bytes of an unmanaged face, or an empty holder when the face
+# is refused. The caller builds the rasterizer over `face.bytes`.
+fn _unmanaged_face_load(ttf_path: text) -> FontFaceBytes:
+    if not FontRasterizer.unmanaged_admissible(ttf_path):
+        return FontFaceBytes(bytes: [])
+    val size = file_size(font_face_spec_path(ttf_path))
+    val active_lock = _browser_default_font_lock_acquire()
+    var index: i64 = 0
+    while size > 0 and index < _unmanaged_face_memo_specs.len():
+        if _unmanaged_face_memo_specs[index] == ttf_path and _unmanaged_face_memo_sizes[index] == size:
+            val face = _unmanaged_face_memo_faces[index]
+            _browser_default_font_lock_release(active_lock)
+            return face
+        index = index + 1
+    _unmanaged_face_memo_miss_count = _unmanaged_face_memo_miss_count + 1
+    _browser_default_font_lock_release(active_lock)
+    val loaded = FontRasterizer.load_unmanaged(ttf_path)
+    if loaded.loaded_generation <= 0:
+        return FontFaceBytes(bytes: [])
+    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    if size <= 0:
+        return face
+    val store_lock = _browser_default_font_lock_acquire()
+    var specs: [text] = []
+    var sizes: [i64] = []
+    var faces: [FontFaceBytes] = []
+    # Keep the newest MAX - 1 other faces, then append this one.
+    var others: i64 = 0
+    for spec in _unmanaged_face_memo_specs:
+        if spec != ttf_path:
+            others = others + 1
+    var skip = others - UNMANAGED_FACE_MEMO_MAX + 1
+    var at: i64 = 0
+    while at < _unmanaged_face_memo_specs.len():
+        if _unmanaged_face_memo_specs[at] != ttf_path:
+            if skip > 0:
+                skip = skip - 1
+            else:
+                specs = specs.push(_unmanaged_face_memo_specs[at])
+                sizes = sizes.push(_unmanaged_face_memo_sizes[at])
+                faces = faces.push(_unmanaged_face_memo_faces[at])
+        at = at + 1
+    _unmanaged_face_memo_specs = specs.push(ttf_path)
+    _unmanaged_face_memo_sizes = sizes.push(size)
+    _unmanaged_face_memo_faces = faces.push(face)
+    _browser_default_font_lock_release(store_lock)
+    face
+
+# The same memo for MANAGED (registry-pinned) faces. A WM window title batch
+# switches from the bundled GUI face to a platform face and back on every
+# frame, and each switch back re-read the 1.7 MB asset, hashed it twice and
+# kept the copy: under the seed JIT the replaced copy is never freed, so the
+# hosted compositor grew by one face file per frame
+# (doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md).
+# A hit hands out the holder of bytes `FontRasterizer.load_selected` read and
+# validated against the pinned digest in this process; the registry admission
+# (`selected_font_asset_candidate_for_path`) still runs on every load. Keyed
+# by path, the registry identity it names, and the two environment inputs
+# that choose and validate the file.
+var _managed_face_memo_keys: [text] = []
+var _managed_face_memo_faces: [FontFaceBytes] = []
+var _managed_face_memo_miss_count: i64 = 0
+
+fn _managed_face_memo_misses() -> i64:
+    _managed_face_memo_miss_count
+
+fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
+    if selected_font_asset_candidate_for_path(ttf_path).is_none():
+        return FontFaceBytes(bytes: [])
+    val key = ttf_path + "|" + selected_font_asset_identity_for_path(ttf_path) + "|" + (env_get("SIMPLE_ASSET_ROOT") ?? "") + "|" + (env_get("SIMPLE_RUNTIME_MODE") ?? "")
+    val active_lock = _browser_default_font_lock_acquire()
+    var index: i64 = 0
+    while index < _managed_face_memo_keys.len():
+        if _managed_face_memo_keys[index] == key:
+            val face = _managed_face_memo_faces[index]
+            _browser_default_font_lock_release(active_lock)
+            return face
+        index = index + 1
+    _managed_face_memo_miss_count = _managed_face_memo_miss_count + 1
+    _browser_default_font_lock_release(active_lock)
+    val loaded = FontRasterizer.load_selected(ttf_path)
+    if loaded.loaded_generation <= 0:
+        return FontFaceBytes(bytes: [])
+    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val store_lock = _browser_default_font_lock_acquire()
+    var keys: [text] = []
+    var faces: [FontFaceBytes] = []
+    # Keep the newest MAX - 1 entries, then append this one.
+    var skip = _managed_face_memo_keys.len() - UNMANAGED_FACE_MEMO_MAX + 1
+    var at: i64 = 0
+    while at < _managed_face_memo_keys.len():
+        if skip > 0:
+            skip = skip - 1
+        else:
+            keys = keys.push(_managed_face_memo_keys[at])
+            faces = faces.push(_managed_face_memo_faces[at])
+        at = at + 1
+    _managed_face_memo_keys = keys.push(key)
+    _managed_face_memo_faces = faces.push(face)
+    _browser_default_font_lock_release(store_lock)
+    face
+
 fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
@@ -771,13 +1082,15 @@ fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
     _browser_default_font_lock_release(active_lock)
     ([], false)
 
-fn font_renderer_registered_selected_bytes_only() -> bool:
+# reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
+# @allow(primitive_api)
+pub fn font_renderer_registered_selected_bytes_only() -> bool:
     val active_lock = _browser_default_font_lock_acquire()
     val enabled = _registered_selected_fonts_only
     _browser_default_font_lock_release(active_lock)
     enabled
 
-fn font_renderer_use_registered_selected_bytes_only():
+pub fn font_renderer_use_registered_selected_bytes_only():
     """Keep freestanding consumers away from host-only file externs."""
     # Flip the flag BEFORE the first lock use: _font_mutex_acquire/_release
     # skip the real Mutex.lock()/unlock() once this is true (see their
@@ -795,6 +1108,14 @@ fn font_renderer_use_registered_selected_bytes_only():
     # The category memo is derived from the selected-asset candidate list, which
     # this reset invalidates, so it must go with it.
     _resolved_font_classifier_memo_reset()
+    # Registered-bytes-only consumers never read a host file, so the
+    # unmanaged-face memo goes too, and so does the managed one: those
+    # consumers load registered bytes, never the asset file.
+    _unmanaged_face_memo_specs = []
+    _unmanaged_face_memo_sizes = []
+    _unmanaged_face_memo_faces = []
+    _managed_face_memo_keys = []
+    _managed_face_memo_faces = []
     _browser_default_font_lock_release(browser_lock)
     val metric_lock = _resolved_font_metric_lock_acquire()
     _resolved_font_metric_keys = []
@@ -843,7 +1164,7 @@ fn font_renderer_register_selected_bytes(path: text, blob: [u8]) -> bool:
         # it HERE, on the refusal path only, to name which gate refused. When
         # validation itself says valid the refusal came from the later
         # `font_runtime_ttf_default_supported` probe instead.
-        val refusal = validate_selected_font_asset(path, blob)
+        val refusal = validate_selected_font_asset_host(path, blob)
         _last_selected_registration_reason = if refusal.valid: "runtime" else: refusal.reason
         return false
     val identity = renderer.current_font_identity()
@@ -993,6 +1314,22 @@ val _WM_TRACE: bool = (env_get("SIMPLE_WM_TRACE") ?? "") == "1"
 var _vec_atlas_probe_count: i32 = 0
 var _vec_glyph_probe_count: i32 = 0
 
+# Atlas word of a gray (non-LCD) cell pixel by coverage: `(v << 24) | 0x00FFFFFF`.
+# A table read per pixel replaces a conversion, a shift and an or on the
+# interpreter lane (gray cells above the LCD cutoff are ~1500 px each).
+var _gray_atlas_words: [u32] = []
+
+fn _gray_atlas_word_table() -> [u32]:
+    if _gray_atlas_words.len() == 256:
+        return _gray_atlas_words
+    var words: [u32] = [0u32; 256]
+    var v: i64 = 0
+    while v < 256:
+        words[v] = ((v as u32) << 24) | 0x00FFFFFFu32
+        v = v + 1
+    _gray_atlas_words = words
+    words
+
 # See doc/08_tracking/bug/font_render_batch_transform_identity_default_not_applied_2026-07-19.md:
 # FontRenderBatch.transform_identity's class-field default reads back empty
 # on freestanding native-build, which fails material_supported() and blocks
@@ -1061,7 +1398,9 @@ fn _font_render_config_candidate(config: FontRenderConfig) -> FontAssetCandidate
         return None
     candidate
 
-fn font_render_config_selection_supported(config: FontRenderConfig) -> bool:
+# reason: exposes FontRenderConfig support gate across text_layout facade.
+# @allow(primitive_api)
+pub fn font_render_config_selection_supported(config: FontRenderConfig) -> bool:
     # Sequential explicit gates with per-gate receipts, not one mixed and/or
     # chain. ROOT CAUSE (2026-08-11, rung-(d) blocker): on the freestanding
     # entry-closure lane this single expression returned false for a config
@@ -1266,9 +1605,71 @@ class GlyphCache:
 # producer still holds but the consumer has dropped repacks in full too.
 pub val FONT_ATLAS_PARK_MAX: i64 = 11
 
+# The resident pixel buffer of one atlas owner (the active one, or a parked
+# one inside its FontAtlasPark). A class, so a face switch moves a REFERENCE:
+# `self.atlas_pixels = park.pixels` was a field-to-field array store, which
+# the seed JIT lowers to a whole-array `rt_array_copy` (4 MB, 0.6-1.7 ms per
+# switch, and the replaced value was never released).
+# bug=font_atlas_restore_copies_atlas_per_face_switch_2026-12-01
+# A buffer belongs to exactly one owner at a time: parking hands the holder
+# to the park and the active owner then takes a new holder (`_reset_font_atlas`)
+# or the restored one; the restored park leaves the list.
+class FontAtlasPixels:
+    pixels: [u32]
+
+    # Writes one glyph's rows at (x, y). The rows are written into the buffer
+    # taken off `self.pixels` HERE: the same take-off through the renderer's
+    # nested place (`self.atlas_live.pixels`) copied the 4 MB atlas per glyph
+    # under the JIT. Each row is built in a local line and written as one
+    # span (an element store per pixel into the field was ~9 us a pixel on
+    # the interpreter lane: 0.8 s of the 4x css-layout text paint).
+    # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
+    # Returns the nonzero gray-sample count when `_VEC_ATLAS_PROBE` is set.
+    me write_glyph_rows(gray: [u8], subpixels: [u8], lcd: bool, gw: i64, gh: i64, x: i32, y: i32) -> i64:
+        var _probe_glyph_nz: i64 = 0
+        var atlas = self.pixels
+        self.pixels = []
+        var line: [u32] = [0u32; gw]
+        val gray_words = _gray_atlas_word_table()
+        var row: i64 = 0
+        while row < gh:
+            var col: i64 = 0
+            val base = row * gw
+            # The mode tests sit outside the pixel loop (a branch per pixel is
+            # a measurable share of a cold cell on the interpreter lane).
+            if lcd:
+                while col < gw:
+                    val sub = (base + col) * 3
+                    line[col] = (gray[base + col].to_u32() << 24) | (subpixels[sub].to_u32() << 16) |
+                        (subpixels[sub + 1].to_u32() << 8) | subpixels[sub + 2].to_u32()
+                    col = col + 1
+            else:
+                # Four pixels a step: the loop test and the increment were a
+                # third of this per-pixel table read on the interpreter lane.
+                val gw4 = gw - 3
+                while col < gw4:
+                    line[col] = gray_words[gray[base + col] as i64]
+                    line[col + 1] = gray_words[gray[base + col + 1] as i64]
+                    line[col + 2] = gray_words[gray[base + col + 2] as i64]
+                    line[col + 3] = gray_words[gray[base + col + 3] as i64]
+                    col = col + 4
+                while col < gw:
+                    line[col] = gray_words[gray[base + col] as i64]
+                    col = col + 1
+            if _VEC_ATLAS_PROBE:
+                var pc: i64 = 0
+                while pc < gw:
+                    if gray[base + pc] > 0u8:
+                        _probe_glyph_nz = _probe_glyph_nz + 1
+                    pc = pc + 1
+            atlas.write_span(line, (y.to_i64() + row) * FONT_ATLAS_WIDTH.to_i64() + x.to_i64(), 0, gw)
+            row = row + 1
+        self.pixels = atlas
+        _probe_glyph_nz
+
 class FontAtlasPark:
     key: text
-    pixels: [u32]
+    live: FontAtlasPixels
     codepoints: [i32]
     face_ids: [i64]
     face_generations: [i64]
@@ -1284,6 +1685,33 @@ class FontAtlasPark:
     owner_sequence: i64
     unpublished_mutation: bool = false
 
+# One run `stage_text_with_advances_configured` staged, kept so the same run
+# is not measured, laid out, staged and pen-phased again on the next frame:
+# a warm web frame reuses its layout, so every run arrives unchanged (79 runs
+# and 1.36 s of a 5.3 s warm 3840x2160 frame on the interpreter lane).
+# `quads` point into the atlas of `owner` (its park key), so an entry is
+# dropped when THAT atlas is wiped or its park evicted, and only then: a run
+# of a parked face stays good while another face's atlas resets.
+# Past FONT_STAGED_RUN_CACHE_LIMIT runs or FONT_STAGED_RUN_CACHE_COVERAGE the
+# least recently used half (by count) is evicted (`_evict_staged_runs`), never the whole
+# cache: dropping it whole made a page with more runs than the limit restage
+# every run on every frame.
+class FontStagedRun:
+    key: text
+    owner: text
+    # Screen coverage of the quads, in RGBA bytes: sum of width * height * 4.
+    # Not heap: no pixel is copied per run, and a cell drawn by many runs is
+    # counted once per run.
+    coverage: i64
+    advances: [i32]
+    quads: [FontRenderQuad]
+
+pub val FONT_STAGED_RUN_CACHE_LIMIT: i64 = 4096
+# Cap on the summed `FontStagedRun.coverage` of the kept runs: 64 MiB of RGBA
+# coverage is twice the area of a 3840x2160 frame. It bounds how much screen
+# the kept runs draw, not their heap (quads, advances and key text).
+pub val FONT_STAGED_RUN_CACHE_COVERAGE: i64 = 64 * 1024 * 1024
+
 fn font_atlas_park_key(font_identity: text, face_generation: i64) -> text:
     "font-atlas-park-v1|" + font_identity.len().to_string() + ":" + font_identity +
         "|face-generation=" + face_generation.to_string()
@@ -1298,8 +1726,8 @@ class FontRenderer:
     use_vector: bool     # enable vector font fallback
     use_bitmap: bool     # enable bitmap font fallback
     ttf_rasterizer: FontRasterizer?  # Phase 3b: SFFI spl_fonts TTF backend (nil = disabled)
-    selected_outline_blob: [u8]
-    atlas_pixels: [u32]
+    selected_outline: FontFaceBytes
+    atlas_live: FontAtlasPixels
     atlas_codepoints: [i32]
     atlas_face_ids: [i64]
     atlas_face_generations: [i64]
@@ -1351,6 +1779,15 @@ class FontRenderer:
     # LCD atlas cell is (avg << 24) | (r << 16) | (g << 8) | b; a grayscale
     # cell keeps rgb = 0xFFFFFF, so single-alpha consumers still see coverage.
     lcd_text: bool = false
+    # LCD glyphs light-hinted (Chrome at device scale 1) or unhinted (Chrome
+    # above it: `sfnt_lcd_glyph_outline_unhinted`). Set by `set_lcd_hinting`.
+    lcd_hinting: bool = true
+    # LCD-lane glyphs drawn as A8 (gray) coverage: the same outline and pens
+    # (hinted at device scale 1, unhinted above), rastered by
+    # `sfnt_gray_outline_raster` and stored with r = g = b = coverage. A
+    # `background-clip: text` mask run (Blink PaintPhase::kTextClip into a
+    # non-opaque DstIn layer, where Skia drops LCD). Set by `set_lcd_a8`.
+    lcd_a8: bool = false
     # Set by `stage_text_with_advances_configured` around its own staging pass:
     # `get_glyph` may then answer an unrastered phase-0 LCD cell with its
     # metrics alone (`CachedGlyph.lcd_frame_only`). Never set between calls.
@@ -1397,6 +1834,38 @@ class FontRenderer:
     # doc/08_tracking/bug/macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26.md).
     # "" means the staged payload is drawable.
     staged_reject_reason: text = ""
+    # True when the last `_stage_text_active` ran out of atlas even after a
+    # reset: a glyph (or the run) does not fit one 1024 x 1024 atlas. The
+    # caller draws the run again in atlas tiles (`set_atlas_tile`,
+    # Engine2D `_draw_text_atlas_tiles`) instead of dropping it.
+    # bug=web_render_glyph_run_over_512_device_px_not_painted_2026-11-28
+    staged_atlas_overflow: bool = false
+    # Atlas tile plan (`stage_atlas_tile_plan`): the run staged ONCE with no
+    # atlas pixels, so each glyph quad sits at its final pen; every tile pass
+    # (`stage_atlas_tile`) then crops one window of one plan glyph. Indexed by
+    # the staged quad, never by codepoint, so a layout entry that is not one
+    # codepoint (ligature, cluster) tiles its own glyph.
+    # bug=web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29
+    tile_plan_mode: bool = false
+    tile_plan_quads: [FontRenderQuad] = []
+    tile_plan_cps: [i32] = []
+    tile_plan_size: i32 = 0
+    tile_plan_config_list: [FontRenderConfig] = []
+    # The full glyph of plan entry `tile_full_entry`, kept across its tiles.
+    tile_full_entry: i64 = -1
+    tile_full_glyphs: [CachedGlyph] = []
+    # Runs kept for reuse (`FontStagedRun`) and their slot by `_staged_run_key`.
+    # Fields, not module state: the quads are only good for THIS renderer's
+    # atlas, and a copy of the renderer that is thrown away takes them along.
+    # Set by every constructor: a class-field default is not load-bearing on
+    # the freestanding lane (see the staged_* note above).
+    staged_runs: [FontStagedRun] = []
+    staged_run_index: Dict<text, i64> = {}
+    # `staged_run_clock` value at the last stage or reuse of each run (LRU
+    # age), parallel to `staged_runs`; and the summed coverage of the kept runs.
+    staged_run_used: [i64] = []
+    staged_run_clock: i64 = 0
+    staged_run_coverage: i64 = 0
     # Boolean-only native diagnostic receipts for the array-bearing batch
     # boundary. They distinguish local quad production, inbound aggregate
     # transport, and final staged-field storage without returning an aggregate
@@ -1428,11 +1897,12 @@ class FontRenderer:
             use_vector: true,
             use_bitmap: true,
             ttf_rasterizer: None,
-            selected_outline_blob: [],
-            atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
+            selected_outline: FontFaceBytes(bytes: []),
+            atlas_live: FontAtlasPixels(pixels: []), atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -1444,11 +1914,12 @@ class FontRenderer:
             use_vector: true,
             use_bitmap: true,
             ttf_rasterizer: None,
-            selected_outline_blob: [],
-            atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
+            selected_outline: FontFaceBytes(bytes: []),
+            atlas_live: FontAtlasPixels(pixels: []), atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -1468,11 +1939,12 @@ class FontRenderer:
             use_vector: false,
             use_bitmap: true,
             ttf_rasterizer: None,
-            selected_outline_blob: [],
-            atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
+            selected_outline: FontFaceBytes(bytes: []),
+            atlas_live: FontAtlasPixels(pixels: []), atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -1534,10 +2006,9 @@ class FontRenderer:
 
     me try_enable_ttf(dylib_path: text, ttf_path: text) -> bool:
         val rasterizer = FontRasterizer.load(dylib_path, ttf_path)
-        val selected_blob = rasterizer.selected_blob
         val installed = self._try_install_ttf(rasterizer)
         if installed:
-            self.selected_outline_blob = selected_blob
+            self.selected_outline = FontFaceBytes(bytes: rasterizer.selected_blob)
         installed
 
     me try_load_runtime_ttf(ttf_path: text) -> bool:
@@ -1547,11 +2018,11 @@ class FontRenderer:
         for dylib_path in dylib_candidates:
             if self.try_enable_ttf(dylib_path, ttf_path):
                 return true
-        val selected_rasterizer = FontRasterizer.load_selected(ttf_path)
-        val selected_blob = selected_rasterizer.selected_blob
-        val installed = self._try_install_ttf(selected_rasterizer)
-        if installed:
-            self.selected_outline_blob = selected_blob
+        # The memo's holder becomes `selected_outline` and the rasterizer is
+        # built over the same bytes, so a switch back copies no face byte.
+        val managed = _managed_face_load(ttf_path)
+        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed.bytes)):
+            self.selected_outline = managed
             return true
         # The managed lane above answers `invalid()` for every path the pinned
         # registry does not own, WITHOUT looking at the file — which is why a
@@ -1559,18 +2030,21 @@ class FontRenderer:
         # bundled asset. Fall through to the explicitly unmanaged lane, which
         # keeps the same structural validation and handles `path#N` collection
         # faces (Menlo.ttc, Helvetica.ttc).
-        val unmanaged = FontRasterizer.load_unmanaged(ttf_path)
-        val unmanaged_blob = unmanaged.selected_blob
-        val unmanaged_installed = self._try_install_ttf(unmanaged)
+        # The memo's holder becomes `selected_outline` and the rasterizer is
+        # built over the same bytes, so a switch copies no face byte.
+        val unmanaged = _unmanaged_face_load(ttf_path)
+        if unmanaged.bytes.len() == 0:
+            return false
+        val unmanaged_installed = self._try_install_ttf(FontRasterizer.unmanaged_face(ttf_path, unmanaged.bytes))
         if unmanaged_installed:
-            self.selected_outline_blob = unmanaged_blob
+            self.selected_outline = unmanaged
         unmanaged_installed
 
     me try_load_selected_bytes(ttf_path: text, blob: [u8]) -> bool:
         val rasterizer = FontRasterizer.load_selected_bytes(ttf_path, blob)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
-            self.selected_outline_blob = blob
+            self.selected_outline = FontFaceBytes(bytes: blob)
         installed
 
     me try_load_registered_identity(identity: text) -> bool:
@@ -1597,7 +2071,7 @@ class FontRenderer:
         if rast != nil:
             rast.close()
         self.ttf_rasterizer = nil
-        self.selected_outline_blob = []
+        self.selected_outline = FontFaceBytes(bytes: [])
         var cache = self.cache
         cache.sync_face_identity(0, "")
         self.cache = cache
@@ -1642,16 +2116,52 @@ class FontRenderer:
         var cache = self.cache
         cache.invalidate()
         self.cache = cache
+        # Every park goes, so every kept run with it.
+        self._retain_staged_runs("", "", -1, true)
         self.atlas_parks = []
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
 
+    me set_lcd_hinting(enabled: bool):
+        """Light-hint LCD glyphs (Chrome at device scale 1) or not (Chrome
+        above it turns subpixel positioning on and hinting off). A change
+        drops every cached glyph and atlas cell, as `set_lcd_text` does; the
+        shared caches key the mode apart (`_lcd_hint_tag`)."""
+        if enabled == self.lcd_hinting:
+            return
+        self.lcd_hinting = enabled
+        var cache = self.cache
+        cache.invalidate()
+        self.cache = cache
+        self._retain_staged_runs("", "", -1, true)
+        self.atlas_parks = []
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+
+    me set_lcd_a8(enabled: bool):
+        """Draw LCD-lane glyphs as A8 coverage (`lcd_a8`). A change drops
+        every cached glyph and atlas cell, as `set_lcd_hinting` does."""
+        if enabled == self.lcd_a8:
+            return
+        self.lcd_a8 = enabled
+        var cache = self.cache
+        cache.invalidate()
+        self.cache = cache
+        self._retain_staged_runs("", "", -1, true)
+        self.atlas_parks = []
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+
+    # Key suffix of an LCD glyph's hinting mode, for every cache shared
+    # across renderers (raster keys, phase cells, outlines).
+    fn _lcd_hint_tag() -> text:
+        val hint = if self.lcd_hinting: "" else: "|u"
+        if self.lcd_a8: hint + "|a8" else: hint
+
     fn _lcd_applies(font_size: i32) -> bool:
-        self.lcd_text and font_size <= FONT_LCD_MAX_SIZE_PX and self.selected_outline_blob.len() > 0
+        self.lcd_text and font_size <= FONT_LCD_MAX_SIZE_PX and self.selected_outline.bytes.len() > 0
 
     # A glyph above the LCD cutoff on the LCD-text lane: gray exact-area cells
     # at Skia quarter phases (`_gray_glyph`).
     fn _gray_applies(font_size: i32) -> bool:
-        self.lcd_text and font_size > FONT_LCD_MAX_SIZE_PX and font_size <= 512 and self.selected_outline_blob.len() > 0
+        self.lcd_text and font_size > FONT_LCD_MAX_SIZE_PX and font_size <= FONT_RENDER_MAX_SIZE_PX and self.selected_outline.bytes.len() > 0
 
     # Glyph id of `codepoint` in the selected outline face, read from the
     # per-face ASCII table (`_gid_warm`: one cmap parse per face). The cold
@@ -1662,16 +2172,18 @@ class FontRenderer:
     # provider answers `has_glyph`, or a non-ASCII codepoint), and the caller
     # keeps its by-codepoint path for both.
     fn _selected_outline_gid(codepoint: i32) -> i64:
-        if self.selected_outline_blob.len() == 0:
+        if self.selected_outline.bytes.len() == 0:
             return -1
         if val Some(rasterizer) = self.ttf_rasterizer:
             if rasterizer.has_glyph_reads_selected_blob():
-                return _gid_lookup(_gid_warm(rasterizer.cache_identity(), self.selected_outline_blob), codepoint)
+                return _gid_lookup(_gid_warm(rasterizer.cache_identity(), self.selected_outline.bytes), codepoint)
         -1
 
     # LCD variant of a selected-outline glyph; `fallback` is returned when the
     # outline cannot be rasterised.
     fn _lcd_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, face_generation: i64, font_size: i32, fallback: CachedGlyph, phase_q: i64 = 0, x_milli: i64 = 0) -> CachedGlyph:
+        if self.lcd_a8:
+            return self._lcd_a8_glyph(selector_kind, selector_value, codepoint, glyph_index, face_generation, font_size, fallback, phase_q, x_milli)
         if val Some(outline) = self._lcd_outline(selector_kind, selector_value, font_size, x_milli):
             if val Some(g) = sfnt_lcd_outline_raster(outline, phase_q):
                 val w = g.slg_width
@@ -1679,6 +2191,32 @@ class FontRenderer:
                 val gray = g.slg_gray
                 val rgb = g.slg_rgb
                 if w > 0 and h > 0 and gray.len() == w * h and rgb.len() == w * h * 3:
+                    return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: face_generation,
+                        glyph_index: glyph_index, font_size: font_size,
+                        width: w.to_i32(), height: h.to_i32(),
+                        advance: fallback.advance, bearing_x: g.slg_bearing_x.to_i32(),
+                        bearing_y: g.slg_bearing_y.to_i32(), pixels: gray, lcd_pixels: rgb)
+        fallback
+
+    # `lcd_a8` variant of `_lcd_glyph`: the LCD outline at `phase_q` rastered
+    # as A8 coverage (Skia's A8 mask; canvas fillText takes the same pair),
+    # its gray bytes repeated as the r, g and b subpixels, so the LCD
+    # composite blends every channel by the one coverage.
+    fn _lcd_a8_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, face_generation: i64, font_size: i32, fallback: CachedGlyph, phase_q: i64, x_milli: i64) -> CachedGlyph:
+        if val Some(outline) = self._lcd_outline(selector_kind, selector_value, font_size, x_milli):
+            if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
+                val w = g.slg_width
+                val h = g.slg_height
+                val gray = g.slg_gray
+                if w > 0 and h > 0 and gray.len() == w * h:
+                    var rgb: [u8] = [0u8; w * h * 3]
+                    var p: i64 = 0
+                    while p < w * h:
+                        val c = gray[p]
+                        rgb[p * 3] = c
+                        rgb[p * 3 + 1] = c
+                        rgb[p * 3 + 2] = c
+                        p = p + 1
                     return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: face_generation,
                         glyph_index: glyph_index, font_size: font_size,
                         width: w.to_i32(), height: h.to_i32(),
@@ -1704,16 +2242,18 @@ class FontRenderer:
     # The selected face's LCD outline, from `_lcd_outlines` when the rasterizer
     # identity names the selected blob (the `_selected_outline_gid` guard).
     # `gray`: the unhinted, gray-framed outline (`sfnt_gray_glyph_outline`) of
-    # a glyph above the LCD cutoff, cached beside the LCD ones.
+    # a glyph above the LCD cutoff, cached beside the LCD ones. An LCD glyph
+    # with `lcd_hinting` off takes the unhinted outline (`|u`).
     fn _lcd_outline(selector_kind: i64, selector_value: i64, font_size: i32, x_milli: i64, gray: bool = false) -> SfntLcdOutline?:
+        val unhinted = not gray and not self.lcd_hinting
         var key = ""
         if val Some(rasterizer) = self.ttf_rasterizer:
             if rasterizer.has_glyph_reads_selected_blob():
-                key = "{rasterizer.cache_identity()}|{selector_kind}|{selector_value}|{font_size}|{x_milli}" + (if gray: "|g" else: "")
+                key = "{rasterizer.cache_identity()}|{selector_kind}|{selector_value}|{font_size}|{x_milli}" + (if gray: "|g" else if unhinted: "|u" else: "")
         if key != "":
             if val Some(hit) = _lcd_outlines.get(key):
                 return Some(hit)
-        val built = if gray: sfnt_gray_glyph_outline(self.selected_outline_blob, selector_kind, selector_value, font_size.to_i64(), x_milli) else: sfnt_lcd_glyph_outline(self.selected_outline_blob, selector_kind, selector_value, font_size.to_i64(), x_milli)
+        val built = if gray: sfnt_gray_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli) else if unhinted: sfnt_lcd_glyph_outline_unhinted(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli) else: sfnt_lcd_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli)
         if key != "":
             if val Some(outline) = built:
                 if _lcd_outline_count >= LCD_OUTLINE_CACHE_LIMIT:
@@ -1783,7 +2323,7 @@ class FontRenderer:
         val gray = self._gray_applies(font_size)
         if not gray and not self._lcd_applies(font_size):
             return
-        val frac = size_milli > 0 and size_milli < 512000 and size_milli % 1000 != 0
+        val frac = size_milli > 0 and size_milli <= (FONT_RENDER_MAX_SIZE_PX as i64) * 1000 and size_milli % 1000 != 0
         # More than ~2 px off means the producer's model disagrees with this
         # layout, not a sub-pixel phase; keep the integer pens.
         val origin = if pen_origin_milli > -2000 and pen_origin_milli < 2000: pen_origin_milli else: 0
@@ -1801,6 +2341,19 @@ class FontRenderer:
         # boundaries are rescaled to `size_milli`.
         var pens: [i64] = []
         var whole: [i64] = [0; n + 1]
+        # Integer-size runs also keep each pen as an exact count of
+        # 1/steps_per_px px (0 = no exact grid, milli pens decide).
+        var steps_per_px: i64 = 0
+        var unit_steps: i64 = 0
+        var pen_steps: [i64] = []
+        # A gray integer-size run's pens as whole font units (size/upem px),
+        # [] when unknown. Its milli pens drop the sub-milli rest: at 64 px a
+        # unit is 31.25 milli, so `e` of ` values` at k=4 (exact 117.40625 px
+        # past the run start) reads 117.406, falls under its quarter tie with
+        # the 1/128 px origin and rounds DOWN where Chrome rounds up
+        # (gray_glyph_unit_pen_tie_k4_chrome159_spec).
+        var gray_units: [i64] = []
+        var gray_upem: i64 = 0
         if frac:
             var ref: i64 = ((size_milli + 500) / 1000) * 8
             if ref > 512:
@@ -1826,21 +2379,62 @@ class FontRenderer:
             # Snapped to the unit grid, the phase sees the exact pen
             # (lcd_quarter_phase_tie_chrome159_spec). `whole` keeps the
             # layout's pens.
-            val upem = _fr_units_per_em(run_identity, self.selected_outline_blob)
+            val upem = _fr_units_per_em(run_identity, self.selected_outline.bytes)
             val grid_den: i64 = (font_size as i64) * 1000
-            var k: i64 = 0
+            # Each STEP (advance + kern, off by at most 1 milli) is snapped,
+            # not the running sum: the sum of n milli-rounded advances drifts
+            # by up to n/2 milli, more than half a unit (3.9 milli at 16 px)
+            # after about ten glyphs, and a tie pen deep in a line then
+            # rounded down again (lcd_quarter_phase_long_run_chrome159_spec).
+            # A step that is not a whole number of this face's units (a
+            # fallback glyph from another font, the no-glyph estimate) would
+            # add its own rounding to every later pen: such a run keeps the
+            # sum snap and the milli quarter.
+            # Gray runs (above the LCD cutoff, all body text at k=4) keep it
+            # too: their origin carries items of other faces and sizes.
+            var on_grid = upem > 0 and not gray
+            var k: i64 = 1
+            while on_grid and k <= n:
+                val step = pens[k] - pens[k - 1]
+                val off = step - _fr_scale_round(_fr_scale_round(step, upem, grid_den), grid_den, upem)
+                if off > 1 or off < -1:
+                    on_grid = false
+                k = k + 1
+            k = 0
+            var units: i64 = 0
+            var prev_pen: i64 = 0
+            if on_grid:
+                # Exact phase grid: Chrome's pen is item start (LayoutUnit,
+                # 1/64 px) + unit advances (size/upem px), so it sits on
+                # gcd(1/64, size/upem) px = 1/steps_per_px.
+                val g = _fr_gcd((font_size as i64) * 64, upem)
+                steps_per_px = 64 * upem / g
+                unit_steps = (font_size as i64) * 64 / g
+                pen_steps = [0; n + 1]
             while k <= n:
                 whole[k] = _milli_px_to_px_i64(pens[k])
-                if upem > 0:
-                    val units = _fr_scale_round(pens[k], upem, grid_den)
+                if on_grid:
+                    units = units + _fr_scale_round(pens[k] - prev_pen, upem, grid_den)
+                    prev_pen = pens[k]
                     pens[k] = _fr_scale_round(units, grid_den, upem)
+                    pen_steps[k] = units * unit_steps
+                elif upem > 0:
+                    val sum_units = _fr_scale_round(pens[k], upem, grid_den)
+                    pens[k] = _fr_scale_round(sum_units, grid_den, upem)
+                    if gray:
+                        gray_units.push(sum_units)
+                        gray_upem = upem
                 k = k + 1
         if letter_milli != 0 or word_milli != 0:
+            # Spaced pens are milli sums again: no exact grid.
+            steps_per_px = 0
+            gray_units = []
             var extra: i64 = 0
             var placed: i64 = 0
             var k: i64 = 0
             while k <= n:
-                pens[k] = pens[k] + extra
+                val next_pen = pens[k] + extra
+                pens[k] = next_pen
                 whole[k] = placed
                 val gap = pens[k] - placed * 1000
                 if gap > 3000 or gap < -3000:
@@ -1851,6 +2445,15 @@ class FontRenderer:
                         extra = extra + word_milli
                     placed = placed + advance_widths[k].to_i64()
                 k = k + 1
+        # The origin (LayoutUnits plus unit advances, in milli-px) takes its
+        # nearest step on a grid of 4 milli or coarser (16 px at 2048 upem:
+        # 1/128 px). Measured, not derived: 1x html 0.29 with it, 0.32 without.
+        # Gray and fractional-size runs keep the same 1/128 px origin snap so
+        # a k-scaled LayoutUnit origin (e.g. k=4 * floor(42*1000/64) - 3000 =
+        # -376 for exact -3/8 px = -375) stays on its exact eighth-px tie and
+        # rounds up as in Chrome instead of dropping a quarter phase.
+        val origin_steps: i64 = if steps_per_px > 0: _fr_scale_round(origin, steps_per_px, 1000) else: 0
+        val origin_128: i64 = if origin != 0: _fr_scale_round(origin, 128, 1000) else: 0
         var byte_offsets: [i64] = [0; n]
         var shifts: [i32] = [0; n]
         var round_shifts: [i32] = [0; n]
@@ -1863,10 +2466,15 @@ class FontRenderer:
         var i: i64 = 0
         while i < n:
             val px = whole[i]
-            # A gray run's LAST advance moves no glyph: at k > 1 it absorbs the
+            # A run's LAST advance moves no glyph: at k > 1 it absorbs the
             # device-advance rounding (`_dir_anchor_device_advances`), so it
-            # must not decline the whole run.
-            if advance_widths[i].to_i64() != whole[i + 1] - px and not (gray and i == n - 1):
+            # must not decline the whole run. That holds for LCD runs too: when k x the whole-CSS-px
+            # width exceeds the rounded device sum, the last advance grows,
+            # and the declined run lost every phase
+            # (11 px serif `ri` at 2x,
+            # lcd_run_last_advance_device_anchor_chrome159_spec; 3x UA "Alpha Bxg"
+            # label, authored_font_size_float_dsf_chrome159_spec AC-3).
+            if advance_widths[i].to_i64() != whole[i + 1] - px and i != n - 1:
                 if not frac:
                     return
                 pens_known = false
@@ -1876,14 +2484,26 @@ class FontRenderer:
             # the whole-pixel pen, split into a whole-pixel shift and a phase
             # 0..3. The +16/-16 offsets keep both divisions on non-negative
             # operands (floor division) for |delta| < 3.6 px.
-            val delta = pens[i] - px * 1000 + origin
-            val q = (delta + 125 + 4000) / 250 - 16
+            val delta16 = (pens[i] - px * 1000) * 16 + origin_128 * 125
+            # Exact pen and origin in 1/steps_per_px px (or 1/16000 px when
+            # off-grid / fractional; 1/(128 upem) px for a gray unit pen): an
+            # exact quarter tie stays a tie
+            # and rounds up as in Chrome (SkFixed pen + 1/8, floor).
+            # A gray run's unit pen is exact in 1/(128 upem) px together with
+            # the 1/128 px origin.
+            val gray_den: i64 = gray_upem * 128
+            val q = if steps_per_px > 0 and steps_per_px <= 250:
+                (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
+            elif gray_upem > 0 and gray_units.len() == n + 1:
+                (8 * (gray_units[i] * (font_size as i64) * 128 - px * gray_den + origin_128 * gray_upem) + 33 * gray_den) / (2 * gray_den) - 16
+            else:
+                (delta16 + 2000 + 64000) / 4000 - 16
             val whole = (q + 16) / 4 - 4
             shifts[i] = whole.to_i32()
             phases[i] = q - whole * 4
             # Whole-pixel snap of the same pen for a glyph that gets no phase
             # cell: 0 whenever the origin is 0 (|delta| < 0.5 px).
-            round_shifts[i] = ((delta + 500 + 4000) / 1000 - 4).to_i32()
+            round_shifts[i] = ((delta16 + 8000 + 64000) / 16000 - 4).to_i32()
             if phases[i] != 0 or round_shifts[i] != 0:
                 any_phase = true
             i = i + 1
@@ -1920,7 +2540,12 @@ class FontRenderer:
                 val base = self.get_glyph(cp, font_size)
                 if base.lcd_pixels.len() > 0 or base.lcd_frame_only or (gray and base.width > 0):
                     val cell_index = (cell_first - phase - cell_base).to_i32()
-                    val key = "{self.atlas_font_identity}|{self.atlas_face_generation}|{cp}|{font_size}|{phase}|{x_milli}"
+                    # The cell index is in the key: two fractional sizes with
+                    # one 26.6 size (53332 and 53333 milli, an authored
+                    # 13.333px and the UA 40/3 px at 4x) share an outline but
+                    # not a cell, and a hit built for the other cell was never
+                    # placed (the run fell back to its whole-px glyphs).
+                    val key = "{self.atlas_font_identity}|{self.atlas_face_generation}|{cp}|{font_size}|{phase}|{x_milli}" + self._lcd_hint_tag() + "|{cell_index}"
                     var pg = base
                     var fresh = false
                     if val Some(hit) = _lcd_phase_glyphs.get(key):
@@ -2103,6 +2728,78 @@ class FontRenderer:
     me receipt_staged_quads_nonempty() -> bool: self.staged_quads.len() > 0
     me staged_reject_reason_text() -> text: self.staged_reject_reason
     me staged_is_drawable() -> bool: self.staged_reject_reason == ""
+
+    # Atlas tile plan of a run that does not fit one atlas: stage it once,
+    # exactly as `stage_text_with_advances_configured` would (same pens and
+    # advance shifts, phase-0 cells: a quarter-phase cell is a whole glyph),
+    # but keep every glyph quad without atlas pixels. Answers the number of
+    # plan entries; `stage_atlas_tile` then draws them window by window, so
+    # a run costs one staging plus one crop per tile instead of one whole-run
+    # staging per tile.
+    me stage_atlas_tile_plan(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64 = 0, size_milli: i64 = 0, letter_milli: i64 = 0, word_milli: i64 = 0) -> i64:
+        self.tile_plan_mode = true
+        self.tile_plan_cps = []
+        self.stage_text_with_advances_configured(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+        self.tile_plan_mode = false
+        self.tile_full_entry = -1
+        self.tile_full_glyphs = []
+        self.tile_plan_size = config.size
+        self.tile_plan_config_list = [config]
+        if not self.staged_valid or self.tile_plan_cps.len() != self.staged_quads.len():
+            self.tile_plan_quads = []
+            self.tile_plan_cps = []
+            return 0
+        self.tile_plan_quads = self.staged_quads
+        self.tile_plan_quads.len()
+
+    # Full-glyph width / height of plan entry `entry` (0 when out of range).
+    me atlas_tile_plan_width(entry: i64) -> i32:
+        if entry < 0 or entry >= self.tile_plan_quads.len(): 0 else: self.tile_plan_quads[entry].width
+    me atlas_tile_plan_height(entry: i64) -> i32:
+        if entry < 0 or entry >= self.tile_plan_quads.len(): 0 else: self.tile_plan_quads[entry].height
+
+    # Stage the (tx, ty, tw, th) window of plan entry `entry` alone on a fresh
+    # atlas, at the entry's pen plus the window offset. False when the window
+    # misses the glyph or the cell cannot be staged.
+    me stage_atlas_tile(entry: i64, tx: i32, ty: i32, tw: i32, th: i32) -> bool:
+        if entry < 0 or entry >= self.tile_plan_quads.len() or self.tile_plan_config_list.len() != 1:
+            return false
+        val q = self.tile_plan_quads[entry]
+        if self.tile_full_entry != entry:
+            self.tile_full_glyphs = [self.get_glyph(self.tile_plan_cps[entry], self.tile_plan_size)]
+            self.tile_full_entry = entry
+        val cell = _font_glyph_tile(self.tile_full_glyphs[0], tx, ty, tw, th)
+        if cell.width <= 0 or cell.height <= 0:
+            return false
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+        val atlas_index = self._insert_font_atlas_glyph(cell)
+        if atlas_index < 0:
+            return false
+        val generation = _next_font_atlas_dependency_generation()
+        if generation == 0:
+            self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+            return false
+        self.atlas_generation = generation
+        self.atlas_owner_sequence = self.atlas_owner_sequence + 1
+        self.atlas_unpublished_mutation = false
+        val quad = FontRenderQuad(
+            codepoint: q.codepoint, byte_offset: q.byte_offset,
+            dst_x: q.dst_x + tx, dst_y: q.dst_y + ty,
+            width: self.atlas_widths[atlas_index], height: self.atlas_heights[atlas_index],
+            atlas_x: self.atlas_xs[atlas_index], atlas_y: self.atlas_ys[atlas_index],
+            color: q.color)
+        self._stage_batch_with_config(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: self.atlas_font_identity, face_generation: self.atlas_face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [quad], atlas_generation: self.atlas_generation, dirty_rects: [quad]), self.tile_plan_config_list[0])
+        self.staged_quads.len() == 1
+
+    me clear_atlas_tile():
+        self.tile_plan_quads = []
+        self.tile_plan_cps = []
+        self.tile_plan_config_list = []
+        self.tile_full_entry = -1
+        self.tile_full_glyphs = []
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+
+    me staged_overflowed_atlas() -> bool: self.staged_atlas_overflow
     me receipt_quad_phase_local_nonempty(token: bool) -> bool:
         token and self.quad_phase_local_nonempty
     me receipt_quad_phase_inbound_nonempty(token: bool) -> bool:
@@ -2145,7 +2842,7 @@ class FontRenderer:
     me receipt_staged_atlas_nonempty() -> bool:
         if self.staged_atlas_empty:
             return false
-        self.atlas_pixels.len() > 0
+        self.atlas_live.pixels.len() > 0
 
     me receipt_staged_atlas_has_alpha() -> bool:
         if not self.staged_valid:
@@ -2172,8 +2869,8 @@ class FontRenderer:
                                     if px_y >= 0:
                                         if px_y < self.staged_atlas_height:
                                             val index = px_y * self.staged_atlas_width + px_x
-                                            if index.to_i64() < self.atlas_pixels.len():
-                                                val pixel = self.atlas_pixels[index]
+                                            if index.to_i64() < self.atlas_live.pixels.len():
+                                                val pixel = self.atlas_live.pixels[index]
                                                 if ((pixel >> 24) & 0xFFu32) > 0u32:
                                                     return true
                             col = col + 1
@@ -2198,7 +2895,7 @@ class FontRenderer:
             program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY,
             font_identity: stats.font_identity, face_generation: stats.generation, valid: false,
             atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT,
-            atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation,
+            atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation,
             dirty_rects: []
         ), config)
 
@@ -2209,7 +2906,7 @@ class FontRenderer:
     me staged_batch() -> FontRenderBatch:
         var atlas: [u32] = []
         if not self.staged_atlas_empty:
-            atlas = self.atlas_pixels
+            atlas = self.atlas_live.pixels
         FontRenderBatch(
             program_version: self.staged_program_version,
             transform_identity: self.staged_transform_identity,
@@ -2306,30 +3003,31 @@ class FontRenderer:
     # kern rounded a real sub-pixel pair away -- the same under-measure round 12
     # removed from advances, removed here from kerning.
     me horizontal_kern_milli(left_codepoint: i32, right_codepoint: i32, font_size: i32) -> i32:
-        val foreign = self.horizontal_kern(left_codepoint, right_codepoint, font_size)
+        if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
+            return 0
+        self.horizontal_kern_size_milli(left_codepoint, right_codepoint, font_size * 1000)
+
+    me horizontal_kern_size_milli(left_codepoint: i32, right_codepoint: i32, font_size_milli: i32) -> i32:
+        if font_size_milli <= 0 or font_size_milli > FONT_RENDER_MAX_SIZE_PX * 1000:
+            return 0
+        val whole_px = (font_size_milli + 500) / 1000
+        val foreign = self.horizontal_kern(left_codepoint, right_codepoint, whole_px)
         if foreign != 0:
             return foreign * 1000
-        if font_size <= 0 or font_size > 512:
+        if self.selected_outline.bytes.len() == 0:
             return 0
-        # Read the field in place: `val blob = self.selected_outline_blob`
-        # lowers to rt_array_copy under the JIT, one whole-font copy per call.
-        if self.selected_outline_blob.len() == 0:
-            return 0
-        # Same face-identity source the advance lane uses (`_adv_identity` in
-        # `get_glyph_advance_milli`): the glyph-id table is keyed on it, so a
-        # face swap cannot serve a stale glyph id to the kern lookup.
         val kern_rast = self.ttf_rasterizer
         val identity: text = if kern_rast != nil: kern_rast.?.cache_identity() else: ""
         if identity == "":
             return 0
-        val gid_slot = _gid_warm(identity, self.selected_outline_blob)
+        val gid_slot = _gid_warm(identity, self.selected_outline.bytes)
         if gid_slot < 0:
             return 0
         val left_gid = _gid_lookup(gid_slot, left_codepoint)
         val right_gid = _gid_lookup(gid_slot, right_codepoint)
         if left_gid <= 0 or right_gid <= 0:
             return 0
-        sfnt_kern_face_pair_milli_px(self.selected_outline_blob, _gid_kern[gid_slot], left_gid, right_gid, font_size.to_i64()) as i32
+        sfnt_kern_face_pair_size_milli_px(self.selected_outline.bytes, _gid_kern[gid_slot], left_gid, right_gid, font_size_milli.to_i64()) as i32
 
     me horizontal_line_metric(font_size: i32, field: i32) -> i32:
         val rast = self.ttf_rasterizer
@@ -2374,7 +3072,7 @@ class FontRenderer:
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] gwc-entry cp={codepoint} font_size={font_size} cache_entries={cache.entries.len()} cache_rcfg_id_len={cache.observed_render_config_identity.len()}")
-        if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > 512:
+        if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return CachedGlyph.empty(codepoint, font_size)
         val active_rasterizer = self.ttf_rasterizer
         if active_rasterizer != nil:
@@ -2427,7 +3125,7 @@ class FontRenderer:
             "fallback=bitmap"
         else:
             "fallback=none"
-        val raster_lcd = if self._lcd_applies(font_size): ";lcd" else if self._gray_applies(font_size): ";gray" else: ""
+        val raster_lcd = if self._lcd_applies(font_size): ";lcd" + self._lcd_hint_tag() else if self._gray_applies(font_size): ";gray" else: ""
         val raster_key = "{raster_identity};cp={codepoint};fs={font_size}{raster_lcd}"
         var raster_idx = 0
         var raster_hit: CachedGlyph? = None
@@ -2502,15 +3200,15 @@ class FontRenderer:
                 glyph = gray_filled
                 handled = true
         if rast_has_glyph and not handled:
-            if self.selected_outline_blob.len() > 0:
+            if self.selected_outline.bytes.len() > 0:
                 var direct_meta: [i64] = [0; 20]
                 # The selector only decides how the glyph id is found; slots
                 # [15]/[16] (the selector receipt) are re-pointed at the index
                 # below before the render reads them.
                 if known_gid > 0:
-                    sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX, known_gid, font_size.to_i64(), direct_meta)
+                    sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX, known_gid, font_size.to_i64(), direct_meta)
                 else:
-                    sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta)
+                    sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta)
                 var direct_count = direct_meta[5]
                 # LCD first (2026-11-18). An LCD-size glyph keeps nothing of the
                 # grayscale render below except its two receipts: the advance,
@@ -2523,7 +3221,7 @@ class FontRenderer:
                 if direct_meta[7] == 310031 and direct_count > 0 and direct_count <= 16777216 and direct_meta[6] > 0 and self._lcd_applies(font_size):
                     val lcd_width = direct_meta[0] as i32
                     val lcd_height = direct_meta[1] as i32
-                    if direct_count == lcd_width.to_i64() * lcd_height.to_i64() and sfnt_glyph_gray_row_has_ink(self.selected_outline_blob, direct_meta[6], font_size.to_i64()):
+                    if direct_count == lcd_width.to_i64() * lcd_height.to_i64() and sfnt_glyph_gray_row_has_ink(self.selected_outline.bytes, direct_meta[6], font_size.to_i64()):
                         val lcd_advance_raw = direct_meta[2] as i32
                         val lcd_advance = if lcd_advance_raw > 0: lcd_advance_raw else: lcd_width + 1
                         # Deferred cell (`lcd_defer_cells`): the staging pass
@@ -2615,15 +3313,15 @@ class FontRenderer:
                     elif direct_glyph_id > 0:
                         direct_meta[15] = SFNT_GLYPH_SELECTOR_INDEX
                         direct_meta[16] = direct_glyph_id
-                        sfnt_render_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX, direct_glyph_id, font_size.to_i64(), direct_meta, direct_pixels)
+                        sfnt_render_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX, direct_glyph_id, font_size.to_i64(), direct_meta, direct_pixels)
                     else:
-                        sfnt_render_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta, direct_pixels)
+                        sfnt_render_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta, direct_pixels)
                     if direct_meta[8] == 310032 and (direct_count == 0 or direct_meta[9] > 0):
                         val direct_width = direct_meta[0] as i32
                         val direct_height = direct_meta[1] as i32
                         val direct_advance_raw = direct_meta[2] as i32
                         val direct_advance = if direct_advance_raw > 0: direct_advance_raw else: direct_width + 1
-                        val direct_bearing_x = direct_meta[3] as i32
+                        val direct_bearing_x = if not gray_base and direct_meta[7] == 310031 and direct_width > 0: direct_meta[19] as i32 else: direct_meta[3] as i32
                         val direct_bearing_y = direct_meta[4] as i32
                         self.glyph_phase_bitmap_non_nil = true
                         if direct_width > 0 and direct_height > 0:
@@ -2786,7 +3484,7 @@ class FontRenderer:
     # in this file (`get_glyph_advance` above and `measure_text_advances` below)
     # and both were changed with it, so there is no unit mismatch to leak.
     me get_glyph_advance_milli(codepoint: i32, font_size: i32) -> i32:
-        if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > 512:
+        if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return 0
         val active_rasterizer = self.ttf_rasterizer
         val _id_t0 = _fr_probe_now()
@@ -2825,7 +3523,7 @@ class FontRenderer:
         # The selected-outline blob is read BEFORE the glyph-cache answer is
         # used: on that backend the cache may not answer at all (below).
         val _gb_t0 = _fr_probe_now()
-        val _blob_len = self.selected_outline_blob.len()
+        val _blob_len = self.selected_outline.bytes.len()
         _fr_probe_add_gadv_blob(_fr_probe_now() - _gb_t0)
         # Whole-pixel advance of an already rasterised glyph, x1000; -1 = none.
         var _cached_whole_milli: i32 = -1
@@ -2856,7 +3554,7 @@ class FontRenderer:
         # falls through to the original path untouched.
         if _blob_len > 0 and _adv_identity != "":
             val _gw_t0 = _fr_probe_now()
-            val _gid_s = _gid_warm(_adv_identity, self.selected_outline_blob)
+            val _gid_s = _gid_warm(_adv_identity, self.selected_outline.bytes)
             _fr_probe_add_gadv_warm(_fr_probe_now() - _gw_t0)
             val _gid = _gid_lookup(_gid_s, codepoint)
             # Only a POSITIVE id takes the fast lane. `0` (this face has no such
@@ -2874,7 +3572,7 @@ class FontRenderer:
                 # 0 means the batch could not answer and the per-glyph path
                 # runs unchanged.
                 val _aw_t0 = _fr_probe_now()
-                val _aw_slot = _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline_blob)
+                val _aw_slot = _advw_warm(_adv_identity, font_size, _gid_s, self.selected_outline.bytes)
                 val _aw_milli = _advw_lookup(_aw_slot, codepoint)
                 val _aw_px = _advw_lookup_px(_aw_slot, codepoint)
                 _fr_probe_add_gadv_batch(_fr_probe_now() - _aw_t0, _aw_px > 0)
@@ -2891,7 +3589,7 @@ class FontRenderer:
                     return _adv_batched
                 var index_meta: [i64] = [0; 20]
                 val _sa_t0 = _fr_probe_now()
-                sfnt_glyph_advance_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX, _gid, font_size.to_i64(), index_meta)
+                sfnt_glyph_advance_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX, _gid, font_size.to_i64(), index_meta)
                 _fr_probe_add_gadv_sfnt(_fr_probe_now() - _sa_t0)
                 if index_meta[7] == 310031 and index_meta[2] > 0:
                     # meta[18] is the unrounded `hmtx` advance in milli-pixels;
@@ -2907,9 +3605,9 @@ class FontRenderer:
                     return _adv_index
         val rast_has_glyph = active_rasterizer != nil and active_rasterizer.has_glyph(codepoint.to_i64())
         if rast_has_glyph:
-            if self.selected_outline_blob.len() > 0:
+            if self.selected_outline.bytes.len() > 0:
                 var direct_meta: [i64] = [0; 20]
-                sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta)
+                sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), direct_meta)
                 if direct_meta[7] == 310031:
                     val direct_width = direct_meta[0] as i32
                     val direct_advance_raw = direct_meta[2] as i32
@@ -2957,7 +3655,7 @@ class FontRenderer:
     # `glyph_index_with_cache(...) -> (CachedGlyph, GlyphCache)`).
     me get_glyph_index(face_id: i64, face_generation: i64, glyph_index: i32, font_size: i32) -> CachedGlyph:
         var cache = self.cache
-        if not font_face_is_live(face_id, face_generation) or glyph_index < 0 or font_size <= 0 or font_size > 512:
+        if not font_face_is_live(face_id, face_generation) or glyph_index < 0 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return CachedGlyph(codepoint: -1, face_id: face_id, face_generation: face_generation, glyph_index: glyph_index, font_size: font_size, width: 0, height: 0, advance: 0, bearing_x: 0, bearing_y: 0, pixels: [])
         val cached = cache.lookup_index(face_id, face_generation, glyph_index, font_size)
         if cached.glyph_index == glyph_index:
@@ -2996,6 +3694,7 @@ class FontRenderer:
         var boundaries: [i64] = [0; content_len + 1]
         var cumulative: i64 = 0
         var prev_cp = -1
+        var mark_start = -1
         var ci = 0
         # Slot resolved ONCE for the whole run. Every `self.<field>` read and
         # every `_adv_ascii_slot` identity comparison used to happen per
@@ -3007,6 +3706,16 @@ class FontRenderer:
         var slot = if _run_identity != "": _adv_ascii_slot(_run_identity, font_size) else: -1
         while ci < content_len:
             val cp = content_cps[ci] as i32
+            # A combining mark takes no advance and no kern (Chrome 159 /
+            # HarfBuzz zero a mark's advance and attach it over its base);
+            # `prev_cp` stays on the base so the base kerns with the next
+            # spacing glyph.
+            if cp >= 0x0300 and codepoint_is_cluster_extend(cp as i64):
+                boundaries[ci] = cumulative
+                if mark_start < 0:
+                    mark_start = ci
+                ci = ci + 1
+                continue
             # Kerning is a MILLI-pixel quantity as of round 13
             # (`horizontal_kern_milli`), so it enters the cumulative directly
             # rather than x1000. It is attributed to the PRECEDING glyph
@@ -3025,6 +3734,15 @@ class FontRenderer:
                     _kern_cache_store_slot(slot, prev_cp, cp, kern_live)
                     cumulative = cumulative + (kern_live as i64)
             boundaries[ci] = cumulative
+            # The base's kern with this glyph belongs to the base, not to the
+            # marks between them: their pens move with it, so each mark's step
+            # stays exactly 0 (a negative step fails `font_batch_apply_advances`).
+            if mark_start >= 0:
+                var mk = mark_start
+                while mk < ci:
+                    boundaries[mk] = cumulative
+                    mk = mk + 1
+                mark_start = -1
             # The slot cache stores MILLI-pixels (see `get_glyph_advance_milli`),
             # so this is still exactly one lookup per character.
             val adv_memo = _adv_cache_lookup_slot(slot, cp)
@@ -3046,6 +3764,36 @@ class FontRenderer:
             prev_cp = cp
             ci = ci + 1
         boundaries[content_len] = cumulative
+        # Snap to exact integer font-unit sums when every step lies on the face's
+        # unitsPerEm grid so long runs keep zero milli-rounding drift.
+        val upem = _fr_units_per_em(_run_identity, self.selected_outline.bytes)
+        if upem > 0 and content_len > 0:
+            val grid_den = (font_size as i64) * 1000
+            var on_grid = true
+            var gi = 0
+            while gi < content_len:
+                val step = boundaries[gi + 1] - boundaries[gi]
+                val u = _fr_scale_round(step, upem, grid_den)
+                val back = _fr_scale_round(u, grid_den, upem)
+                val off = step - back
+                if off < -1 or off > 1:
+                    on_grid = false
+                    break
+                gi = gi + 1
+            if on_grid:
+                var units: i64 = 0
+                # Steps are taken from the UNSNAPPED sums: `boundaries[gi]` is
+                # rewritten below, and a step against the snapped value would
+                # carry the whole drift up to here into one step
+                # (lcd_quarter_phase_long_run_chrome159_spec: a tie 24 glyphs in).
+                var raw_prev: i64 = boundaries[0]
+                gi = 0
+                while gi < content_len:
+                    val raw = boundaries[gi + 1]
+                    units = units + _fr_scale_round(raw - raw_prev, upem, grid_den)
+                    raw_prev = raw
+                    boundaries[gi + 1] = _fr_scale_round(units, grid_den, upem)
+                    gi = gi + 1
         boundaries
 
     me measure_text_advances(content: text, font_size: i32) -> [i32]:
@@ -3099,63 +3847,254 @@ class FontRenderer:
     # reason: mirrors measure_text_advances(content: text, font_size: i32).
     # @allow(primitive_api)
     me measure_text_width_milli(content: text, font_size: i32) -> i64:
+        self.measure_text_width_exact(content, font_size)[0]
+
+    # `[milli, q20]`: the exact pen end of `content` in milli-px (as
+    # `measure_text_width_milli`) and in 2^-20 px. The second is the run's
+    # font-unit sum scaled once, -1 when a step is not a whole number of this
+    # face's units (fallback glyph, no-glyph estimate) or the face has no
+    # units-per-em. Each STEP is snapped to units, as `_lcd_apply_pen_phases`
+    # does: the milli sum itself drifts by up to n/2 milli.
+    # reason: mirrors measure_text_width_milli(content: text, font_size: i32).
+    # @allow(primitive_api)
+    me measure_text_width_exact(content: text, font_size: i32) -> [i64]:
         val content_cps = text_codepoints(content)
-        if content_cps.len() == 0:
-            return 0
+        val n = content_cps.len()
+        if n == 0:
+            return [0, 0]
         var run_identity: text = ""
         if val run_rasterizer = self.ttf_rasterizer:
             run_identity = run_rasterizer.cache_identity()
         val boundaries = self._text_pen_milli(content_cps, font_size, run_identity)
-        boundaries[content_cps.len()]
+        var q20: i64 = -1
+        # The memoized upem first: reading `self.selected_outline.bytes`
+        # copies the whole font blob, once per measured run.
+        var upem: i64 = 0
+        if font_size > 0:
+            upem = _fr_units_per_em_known(run_identity)
+            if upem < 0:
+                upem = _fr_units_per_em(run_identity, self.selected_outline.bytes)
+        if upem > 0:
+            val grid_den: i64 = (font_size as i64) * 1000
+            var units: i64 = 0
+            var on_grid = true
+            var k = 1
+            while on_grid and k <= n:
+                val step = boundaries[k] - boundaries[k - 1]
+                # `_fr_scale_round` inlined for the usual positive step.
+                val step_units = if step >= 0: (step * upem + grid_den / 2) / grid_den else: _fr_scale_round(step, upem, grid_den)
+                val back = if step_units >= 0: (step_units * grid_den + upem / 2) / upem else: _fr_scale_round(step_units, grid_den, upem)
+                val off = step - back
+                if off > 1 or off < -1:
+                    on_grid = false
+                units = units + step_units
+                k = k + 1
+            if on_grid:
+                q20 = _fr_scale_round(units, (font_size as i64) * 1048576, upem)
+        [boundaries[n], q20]
 
     # -----------------------------------------------------------------------
     # Render text into a pixel buffer (ARGB u32)
     # -----------------------------------------------------------------------
+    me _render_baseline_offset(content_cps: [i64], font_size: i32) -> i32:
+        val content_len = content_cps.len()
+        if content_len == 0:
+            return 0
+        if self.selected_outline.bytes.len() > 0:
+            var ascent_meta: [i64] = [0; 20]
+            sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
+                content_cps[0], font_size.to_i64(), ascent_meta)
+            if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
+                return ascent_meta[17].to_i32()
+        var baseline: i32 = 0
+        var fi = 0
+        while fi < content_len:
+            val fg = self.get_glyph(content_cps[fi] as i32, font_size)
+            val ink_top = fg.bearing_y + fg.height
+            if ink_top > baseline:
+                baseline = ink_top
+            fi = fi + 1
+        baseline
+
     me render_text(buffer: [u32], buf_w: i32, buf_h: i32,
                    x: i32, y: i32, content: text,
                    color: u32, font_size: i32) -> [u32]:
-        """Render text string into an ARGB pixel buffer with anti-aliased glyphs."""
+        """Render text string into an ARGB pixel buffer with unified cumulative milli-px
+        pen stepping, kerning matching measure_text_advances, and baseline alignment."""
         var out = buffer
-        var cx = x
-        var prev_cp = -1
-        # indexed loop: for-in over text yields corrupted bindings (doc/08_tracking/bug/for_loop_over_text_char_code_at_zero_len_crash_2026-07-19.md)
-        var ci = 0
         val content_cps = text_codepoints(content)
         val content_len = content_cps.len()
+        if content_len == 0:
+            return out
+        var run_identity: text = ""
+        if val run_rasterizer = self.ttf_rasterizer:
+            run_identity = run_rasterizer.cache_identity()
+        val boundaries = self._text_pen_milli(content_cps, font_size, run_identity)
+        val baseline = self._render_baseline_offset(content_cps, font_size)
+        var ci = 0
         while ci < content_len:
             val cp = content_cps[ci] as i32
-            if prev_cp >= 0:
-                cx = cx + self.horizontal_kern(prev_cp, cp, font_size)
             val glyph = self.get_glyph(cp, font_size)
+            val pen_x = x + _milli_px_to_px(boundaries[ci])
+            val draw_x = if not self.use_bitmap: pen_x + glyph.bearing_x else: pen_x
+            val draw_y = y + baseline - glyph.bearing_y - glyph.height
             if glyph.width > 0 and glyph.height > 0:
-                out = blit_glyph(out, buf_w, buf_h, cx, y, glyph, color)
-            cx = cx + glyph.advance
-            prev_cp = cp
+                out = blit_glyph(out, buf_w, buf_h, draw_x, draw_y, glyph, color)
+            ci = ci + 1
+        out
+
+    me _text_pen_milli_styled_size(content_cps: [i64], size_milli: i64, bold: bool) -> [i64]:
+        val n = content_cps.len()
+        if n == 0:
+            return [0]
+        val eff_size_milli = sfnt_font_cache_key_milli_px(size_milli)
+        val eff_sz_px = (eff_size_milli as f64) / 1000.0
+        val bold_widen_milli: i64 = if bold: (if eff_sz_px >= 24.0: 1500 else: 750) else: 0
+        var run_identity: text = ""
+        if val run_rasterizer = self.ttf_rasterizer:
+            run_identity = run_rasterizer.cache_identity()
+        if eff_size_milli % 1000 == 0 and self.selected_outline.bytes.len() == 0:
+            val base = self._text_pen_milli(content_cps, (eff_size_milli / 1000) as i32, run_identity)
+            if bold_widen_milli == 0:
+                return base
+            var styled_b: [i64] = [0; n + 1]
+            var bi = 0
+            while bi <= n:
+                styled_b[bi] = base[bi] + (bi as i64) * bold_widen_milli
+                bi = bi + 1
+            return styled_b
+        if self.selected_outline.bytes.len() > 0:
+            val kerned_advs = sfnt_glyf_measure_codepoint_advances_kerned(self.selected_outline.bytes, content_cps, eff_sz_px, true)
+            if kerned_advs.len() == n:
+                var boundaries: [i64] = [0; n + 1]
+                var acc: f64 = 0.0
+                var ci = 0
+                while ci < n:
+                    boundaries[ci] = ((acc + (if acc >= 0.0: 0.5 else: -0.5)) as i64)
+                    acc = acc + kerned_advs[ci] * 1000.0 + (bold_widen_milli as f64)
+                    ci = ci + 1
+                boundaries[n] = ((acc + (if acc >= 0.0: 0.5 else: -0.5)) as i64)
+                return boundaries
+        val whole_sz = ((eff_size_milli + 500) / 1000) as i32
+        val base = self._text_pen_milli(content_cps, whole_sz, run_identity)
+        if bold_widen_milli == 0:
+            return base
+        var out_b: [i64] = [0; n + 1]
+        var bi = 0
+        while bi <= n:
+            out_b[bi] = base[bi] + (bi as i64) * bold_widen_milli
+            bi = bi + 1
+        out_b
+
+    me measure_text_width_size_milli(content: text, size_milli: i64, bold: bool = false) -> i64:
+        """Measure exact fractional-size run width in milli-px using SFNT kerning."""
+        val content_cps = text_codepoints(content)
+        if content_cps.len() == 0:
+            return 0
+        val boundaries = self._text_pen_milli_styled_size(content_cps, size_milli, bold)
+        boundaries[content_cps.len()]
+
+    me render_text_baseline_styled(buffer: [u32], buf_w: i32, buf_h: i32,
+                                   x_px: f64, baseline_y: f64, content: text,
+                                   color: u32, font_size_px: f64, bold: bool, italic: bool) -> [u32]:
+        """Render baseline-aligned text into ARGB buffer with fractional font sizes,
+        SFNT kerning, quarter-pixel phase snapping, and deterministic bold/italic styling."""
+        val cps = text_codepoints(content)
+        val n = cps.len()
+        if n == 0:
+            return buffer
+        val sz = if font_size_px > 0.0: font_size_px else: 12.0
+        val size_milli = (sz * 1000.0 + 0.5) as i64
+        val eff_size_milli = sfnt_font_cache_key_milli_px(size_milli)
+        val whole_px = (eff_size_milli + 500) / 1000
+        if self.selected_outline.bytes.len() == 0:
+            val top_y = (baseline_y - sz * 0.8 + 0.5) as i32
+            return self.render_text(buffer, buf_w, buf_h, (x_px + 0.5) as i32, top_y, content, color, whole_px as i32)
+        val x_milli_arg: i64 = if eff_size_milli % 1000 != 0: eff_size_milli else: 0
+        val boundaries = self._text_pen_milli_styled_size(cps, eff_size_milli, bold)
+        val origin_milli = (x_px * 1000.0 + (if x_px >= 0.0: 0.5 else: -0.5)) as i64
+        val baseline_y_i = (baseline_y + (if baseline_y >= 0.0: 0.5 else: -0.5)) as i64
+        val eff_sz_px = (eff_size_milli as f64) / 1000.0
+        val bold_extra: i64 = if bold: (if eff_sz_px >= 24.0: 2 else: 1) else: 0
+        var gid_slot: i64 = -1
+        if val Some(rast) = self.ttf_rasterizer:
+            if rast.has_glyph_reads_selected_blob():
+                gid_slot = _gid_warm(rast.cache_identity(), self.selected_outline.bytes)
+        var out = buffer
+        var ci = 0
+        while ci < n:
+            val cp = cps[ci] as i32
+            val pen_milli = origin_milli + boundaries[ci]
+            val split = sfnt_subpixel_pen_split_milli(pen_milli)
+            val pen_base = split[0]
+            val phase_q = split[1]
+            var sel_kind = SFNT_GLYPH_SELECTOR_CODEPOINT
+            var sel_val: i64 = cp as i64
+            if gid_slot >= 0:
+                val known_gid = _gid_lookup(gid_slot, cp)
+                if known_gid > 0:
+                    sel_kind = SFNT_GLYPH_SELECTOR_INDEX
+                    sel_val = known_gid
+            if val Some(outline) = sfnt_gray_glyph_outline(self.selected_outline.bytes, sel_kind, sel_val, whole_px, x_milli_arg):
+                if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
+                    var gw = g.slg_width
+                    val gh = g.slg_height
+                    var gp = g.slg_gray
+                    var draw_x = pen_base + g.slg_bearing_x
+                    val draw_y = baseline_y_i - g.slg_bearing_y - gh
+                    if gw > 0 and gh > 0 and gp.len() == gw * gh:
+                        if italic:
+                            val sheared = _fr_shear_cov_bitmap(gp, gw, gh, draw_x, draw_y, baseline_y_i, 0.21)
+                            draw_x = sheared.0
+                            gw = sheared.1
+                            gp = sheared.2
+                        if bold and bold_extra > 0:
+                            val emb = _fr_embolden_cov_bitmap(gp, gw, gh, bold_extra)
+                            gw = emb.0
+                            gp = emb.1
+                        val styled_glyph = CachedGlyph(
+                            codepoint: cp,
+                            face_id: 0,
+                            face_generation: 0,
+                            glyph_index: -1,
+                            font_size: whole_px as i32,
+                            width: gw as i32,
+                            height: gh as i32,
+                            advance: g.slg_advance as i32,
+                            bearing_x: (draw_x - pen_base) as i32,
+                            bearing_y: g.slg_bearing_y as i32,
+                            pixels: gp
+                        )
+                        out = blit_glyph(out, buf_w, buf_h, draw_x as i32, draw_y as i32, styled_glyph, color)
             ci = ci + 1
         out
 
     me render_text_payload(content: text, color: u32, font_size: i32) -> FontTextPayload:
-        if font_size <= 0 or font_size > 512:
+        if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return FontTextPayload(valid: false, width: 0, height: 0, offset_x: 0, offset_y: 0, pixels: [])
         if content == "":
             return FontTextPayload(valid: true, width: 0, height: 0, offset_x: 0, offset_y: 0, pixels: [])
         var layout = self.layout_text(content, font_size, 0)
         if layout.len() == 0 and (self.use_vector or self.use_bitmap):
-            var fallback_x: i64 = 0
+            val content_cps = text_codepoints(content)
+            val content_len = content_cps.len()
+            var run_identity: text = ""
+            if val run_rasterizer = self.ttf_rasterizer:
+                run_identity = run_rasterizer.cache_identity()
+            val boundaries = self._text_pen_milli(content_cps, font_size, run_identity)
             var fallback_byte_offset: i64 = 0
             # indexed loop: for-in over text yields corrupted bindings (doc/08_tracking/bug/for_loop_over_text_char_code_at_zero_len_crash_2026-07-19.md)
             var ci = 0
-            val content_cps = text_codepoints(content)
-            val content_len = content_cps.len()
             while ci < content_len:
                 val codepoint = content_cps[ci] as i32
                 val glyph = self.get_glyph(codepoint, font_size)
+                val pen_x = _milli_px_to_px(boundaries[ci]).to_i64()
+                val draw_x = if not self.use_bitmap: pen_x + glyph.bearing_x.to_i64() else: pen_x
                 layout = layout.push(LayoutGlyph(
-                    codepoint: codepoint.to_i64(), x: fallback_x, y: 0,
+                    codepoint: codepoint.to_i64(), x: draw_x, y: 0,
                     width: glyph.width.to_i64(), height: glyph.height.to_i64(),
                     byte_offset: fallback_byte_offset
                 ))
-                fallback_x = fallback_x + glyph.advance.to_i64()
                 fallback_byte_offset = fallback_byte_offset + utf8_codepoint_byte_len(codepoint.to_i64())
                 ci = ci + 1
         if layout.len() == 0:
@@ -3214,7 +4153,10 @@ class FontRenderer:
         FontTextPayload(valid: true, width: width, height: height, offset_x: min_x, offset_y: min_y, pixels: pixels)
 
     me _reset_font_atlas(face_generation: i64, font_identity: text):
-        self.atlas_pixels = [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT]
+        self.atlas_live = FontAtlasPixels(pixels: [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT])
+        # Only the runs of the atlas wiped here (and of the owner it now
+        # starts for); a parked owner's atlas, and so its runs, are intact.
+        self._retain_staged_runs(self.atlas_active_park_key, font_atlas_park_key(font_identity, face_generation), -1, false)
         self.atlas_codepoints = []
         self.atlas_face_ids = []
         self.atlas_face_generations = []
@@ -3250,13 +4192,15 @@ class FontRenderer:
             self._reset_font_atlas(face_generation, font_identity)
             return
         val outgoing_key = self.atlas_active_park_key
-        if outgoing_key != "" and self.atlas_pixels.len() > 0:
+        if outgoing_key != "" and self.atlas_live.pixels.len() > 0:
             var kept: [FontAtlasPark] = []
             for park in self.atlas_parks:
                 if park.key != outgoing_key:
                     kept = kept.push(park)
             # Index 0 is least recently used; drop from the front when full.
             while kept.len() >= FONT_ATLAS_PARK_MAX:
+                # The evicted owner's atlas is gone, and its runs with it.
+                self._retain_staged_runs(kept[0].key, kept[0].key, -1, false)
                 var tail: [FontAtlasPark] = []
                 var di: i64 = 1
                 while di < kept.len():
@@ -3264,7 +4208,7 @@ class FontRenderer:
                     di = di + 1
                 kept = tail
             self.atlas_parks = kept.push(FontAtlasPark(
-                key: outgoing_key, pixels: self.atlas_pixels,
+                key: outgoing_key, live: self.atlas_live,
                 codepoints: self.atlas_codepoints, face_ids: self.atlas_face_ids,
                 face_generations: self.atlas_face_generations,
                 glyph_indices: self.atlas_glyph_indices, font_sizes: self.atlas_font_sizes,
@@ -3274,6 +4218,9 @@ class FontRenderer:
                 row_height: self.atlas_row_height,
                 owner_sequence: self.atlas_owner_sequence,
                 unpublished_mutation: self.atlas_unpublished_mutation))
+            # Parked, not wiped: the `_reset_font_atlas` below must not drop
+            # its runs. Both branches below set the key again.
+            self.atlas_active_park_key = ""
         val incoming_key = font_atlas_park_key(font_identity, face_generation)
         var found = false
         var remaining: [FontAtlasPark] = []
@@ -3282,7 +4229,7 @@ class FontRenderer:
                 found = true
                 # Restore wholesale. The active owner then holds NO park slot,
                 # so no two live places ever alias the same atlas arrays.
-                self.atlas_pixels = park.pixels
+                self.atlas_live = park.live
                 self.atlas_codepoints = park.codepoints
                 self.atlas_face_ids = park.face_ids
                 self.atlas_face_generations = park.face_generations
@@ -3365,45 +4312,9 @@ class FontRenderer:
             row_height = 0
         if y + padded_height > FONT_ATLAS_HEIGHT:
             return -1
-        var _probe_glyph_nz = 0
         val lcd = glyph.lcd_pixels.len() == glyph.width.to_i64() * glyph.height.to_i64() * 3
-        # Each glyph row is built in a local line and written as one span into
-        # the atlas taken off the field (an element store per pixel into the
-        # `self.atlas_pixels` field was ~9 us a pixel on the interpreter lane:
-        # 0.8 s of the 4x css-layout text paint).
-        # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
-        val gw = glyph.width.to_i64()
-        val gh = glyph.height.to_i64()
-        val gray = glyph.pixels
-        val subpixels = glyph.lcd_pixels
-        var atlas = self.atlas_pixels
-        self.atlas_pixels = []
-        var line: [u32] = [0u32; gw]
-        var row: i64 = 0
-        while row < gh:
-            var col: i64 = 0
-            val base = row * gw
-            # The mode tests sit outside the pixel loop (a branch per pixel is
-            # a measurable share of a cold cell on the interpreter lane).
-            if lcd:
-                while col < gw:
-                    val sub = (base + col) * 3
-                    line[col] = (gray[base + col].to_u32() << 24) | (subpixels[sub].to_u32() << 16) |
-                        (subpixels[sub + 1].to_u32() << 8) | subpixels[sub + 2].to_u32()
-                    col = col + 1
-            else:
-                while col < gw:
-                    line[col] = (gray[base + col].to_u32() << 24) | 0x00FFFFFFu32
-                    col = col + 1
-            if _VEC_ATLAS_PROBE:
-                var pc: i64 = 0
-                while pc < gw:
-                    if gray[base + pc] > 0u8:
-                        _probe_glyph_nz = _probe_glyph_nz + 1
-                    pc = pc + 1
-            atlas.write_span(line, (y.to_i64() + row) * FONT_ATLAS_WIDTH.to_i64() + x.to_i64(), 0, gw)
-            row = row + 1
-        self.atlas_pixels = atlas
+        val _probe_glyph_nz = self.atlas_live.write_glyph_rows(glyph.pixels, glyph.lcd_pixels, lcd,
+            glyph.width.to_i64(), glyph.height.to_i64(), x, y)
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] insert cp={glyph.codepoint} w={glyph.width} h={glyph.height} src_pixels_len={glyph.pixels.len()} src_nz={_probe_glyph_nz} ax={x} ay={y}")
@@ -3458,6 +4369,7 @@ class FontRenderer:
         staged
 
     me _stage_text_active(content: text, color: u32, font_size: i32) -> i64:
+        self.staged_atlas_overflow = false
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 24:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] prepare-entry content_len={content.len()} font_size={font_size}")
@@ -3468,10 +4380,10 @@ class FontRenderer:
         if active_rasterizer != nil:
             face_generation = active_rasterizer.cache_identity_generation()
             font_identity = active_rasterizer.cache_identity()
-        if font_size <= 0 or font_size > 512:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if content == "":
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if self.atlas_face_generation != face_generation or self.atlas_font_identity != font_identity:
             self._switch_font_atlas(face_generation, font_identity)
         var layout = self.layout_text(content, font_size, 0)
@@ -3488,6 +4400,10 @@ class FontRenderer:
         var fallback_cps: [i32] = []
         var fallback_xs: [i64] = []
         var fallback_byte_offsets: [i64] = []
+        # One cache lookup per fallback glyph per draw: the baseline and quad
+        # loops below reuse these instead of calling get_glyph again (each
+        # re-call is a linear cache scan and counts as an extra hit).
+        var fallback_glyphs: [CachedGlyph] = []
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] active-after-layout_text layout_len={layout.len()} use_vector={self.use_vector} use_bitmap={self.use_bitmap} content_len={content.len()}")
@@ -3532,6 +4448,7 @@ class FontRenderer:
                     byte_offset: fallback_byte_offset
                 ))
                 fallback_cps = fallback_cps.push(codepoint)
+                fallback_glyphs = fallback_glyphs.push(glyph)
                 fallback_xs = fallback_xs.push(fallback_x)
                 fallback_byte_offsets = fallback_byte_offsets.push(fallback_byte_offset)
                 fallback_x = fallback_x + glyph.advance.to_i64()
@@ -3540,7 +4457,7 @@ class FontRenderer:
                 ci = ci + 1
         self.text_phase_layout_nonempty = layout.len() > 0
         if layout.len() == 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         # Baseline for the fallback layout. The fallback entries carry only a
         # pen x (y = 0), so placing every glyph bitmap at y = 0 TOP-aligned
         # each glyph: "o" hung from the cap line and "," / "." rose to
@@ -3556,12 +4473,12 @@ class FontRenderer:
         if fallback_cps.len() > 0:
             var fi = 0
             while fi < fallback_cps.len():
-                val fg = self.get_glyph(fallback_cps[fi], font_size)
+                val fg = fallback_glyphs[fi]
                 val ink_top = fg.bearing_y + fg.height
                 if ink_top > fallback_baseline:
                     fallback_baseline = ink_top
                 fi = fi + 1
-            if self.selected_outline_blob.len() > 0:
+            if self.selected_outline.bytes.len() > 0:
                 # Memoized per (rasterizer identity, codepoint, size); see
                 # `_fallback_ascent_keys`. Only a live rasterizer identity
                 # names the blob, so anything else measures every time.
@@ -3577,7 +4494,7 @@ class FontRenderer:
                 if face_ascent < 0:
                     face_ascent = 0
                     var ascent_meta: [i64] = [0; 20]
-                    sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_CODEPOINT,
+                    sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
                         fallback_cps[0].to_i64(), font_size.to_i64(), ascent_meta)
                     if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
                         face_ascent = ascent_meta[17].to_i32()
@@ -3608,10 +4525,23 @@ class FontRenderer:
                     quad_dst_x = fallback_xs[i]
                     quad_dst_y = 0
                     quad_byte_offset = fallback_byte_offsets[i]
-                val glyph = self.get_glyph(requad_cp, font_size)
+                val full_glyph = if i < fallback_glyphs.len(): fallback_glyphs[i] else: self.get_glyph(requad_cp, font_size)
                 if i < fallback_cps.len():
-                    quad_dst_x = quad_dst_x + glyph.bearing_x.to_i64()
-                    quad_dst_y = fallback_baseline.to_i64() - glyph.bearing_y.to_i64() - glyph.height.to_i64()
+                    quad_dst_x = quad_dst_x + full_glyph.bearing_x.to_i64()
+                    quad_dst_y = fallback_baseline.to_i64() - full_glyph.bearing_y.to_i64() - full_glyph.height.to_i64()
+                val glyph = full_glyph
+                # Atlas tile plan (`stage_atlas_tile_plan`): the quad at its
+                # pen, full glyph size, no atlas cell.
+                if self.tile_plan_mode:
+                    if glyph.width > 0 and glyph.height > 0:
+                        quads = quads.push(FontRenderQuad(
+                            codepoint: glyph.codepoint, byte_offset: quad_byte_offset,
+                            dst_x: quad_dst_x.to_i32(), dst_y: quad_dst_y.to_i32(),
+                            width: glyph.width, height: glyph.height,
+                            atlas_x: -1, atlas_y: -1, color: color))
+                        self.tile_plan_cps = self.tile_plan_cps.push(requad_cp)
+                    i = i + 1
+                    continue
                 if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
                     _vec_glyph_probe_count = _vec_glyph_probe_count + 1
                     print("[vec-glyph-probe] quadloop-after-reget i={i} cp={positioned.codepoint} w={glyph.width} h={glyph.height} face_id={glyph.face_id} face_gen={glyph.face_generation} glyph_index={glyph.glyph_index}")
@@ -3663,7 +4593,7 @@ class FontRenderer:
                     val generation = _next_font_atlas_dependency_generation()
                     if generation == 0:
                         self._reset_font_atlas(face_generation, font_identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
@@ -3704,20 +4634,21 @@ class FontRenderer:
                             var col = 0
                             while col < fq.width:
                                 val idx = (fq.atlas_y + row) * FONT_ATLAS_WIDTH + fq.atlas_x + col
-                                if idx.to_i64() >= 0 and idx.to_i64() < self.atlas_pixels.len():
-                                    val px = self.atlas_pixels[idx]
+                                if idx.to_i64() >= 0 and idx.to_i64() < self.atlas_live.pixels.len():
+                                    val px = self.atlas_live.pixels[idx]
                                     if ((px >> 24) & 0xFFu32) > 0u32:
                                         nz = nz + 1
                                 col = col + 1
                             row = row + 1
-                        print("[vec-atlas-probe] producer n_quads={quads.len()} atlas_len={self.atlas_pixels.len()} first_w={fq.width} first_h={fq.height} first_ax={fq.atlas_x} first_ay={fq.atlas_y} first_cov_nz={nz} color_a={(fq.color >> 24) & 0xFFu32}")
+                        print("[vec-atlas-probe] producer n_quads={quads.len()} atlas_len={self.atlas_live.pixels.len()} first_w={fq.width} first_h={fq.height} first_ax={fq.atlas_x} first_ay={fq.atlas_y} first_cov_nz={nz} color_a={(fq.color >> 24) & 0xFFu32}")
                     else:
                         print("[vec-atlas-probe] producer-empty n_quads=0 overflow={overflow} content_len={content.len()}")
                 self.quad_phase_local_nonempty = quads.len() > 0
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(face_generation, font_identity)
             attempt = attempt + 1
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self.staged_atlas_overflow = true
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
     me prepare_text_with_advances(content: text, advance_widths: [i32], color: u32, font_size: i32) -> FontRenderBatch:
         self.prepare_text_with_advances_configured(
@@ -3740,14 +4671,21 @@ class FontRenderer:
         out
 
     me stage_text_with_advances_configured(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64 = 0, size_milli: i64 = 0, letter_milli: i64 = 0, word_milli: i64 = 0) -> i64:
+        # Reset before any early return: the Engine2D tile fallback reads it.
+        self.staged_atlas_overflow = false
         if not font_render_config_selection_supported(config) or not self._ensure_render_config_face(config):
             return self._stage_invalid_config(config)
         self._activate_render_config(config)
+        val run_key = self._staged_run_key(content, color, pen_origin_milli, size_milli, letter_milli, word_milli)
+        if run_key != "" and self._restage_kept_run(run_key, advance_widths, config):
+            return self.staged_quads.len()
         # Phase-0 LCD cells are deferred for this pass: most glyphs of an LCD
         # run are drawn from a quarter-phase cell, and the phase-0 cell the
         # staging pass rastered for each of them first (about 13 ms per cold
         # glyph on the interpreter lane) was never drawn.
-        self.lcd_defer_cells = self._lcd_applies(config.size) or self._gray_applies(config.size)
+        # A tile plan (`stage_atlas_tile_plan`) defers nothing: it stages no cells.
+        # An A8 run (`lcd_a8`) defers nothing: its cells are not the LCD frame.
+        self.lcd_defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
         self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.lcd_defer_cells:
             self.lcd_defer_cells = false
@@ -3757,7 +4695,172 @@ class FontRenderer:
                 self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
                 self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._apply_staged_config(config)
+        if run_key != "":
+            self._keep_staged_run(run_key, advance_widths)
         self.staged_quads.len()
+
+    # Key of a run in `staged_runs`: everything but the advances that decides
+    # its staged quads. "" for a run that is never kept: a tile plan stages no
+    # atlas cell, and only a live rasterizer identity names the face (as for
+    # `_fallback_ascent_keys`). Call after `_activate_render_config`.
+    fn _staged_run_key(content: text, color: u32, pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64) -> text:
+        if self.tile_plan_mode or content == "":
+            return ""
+        if val rasterizer = self.ttf_rasterizer:
+            return "{rasterizer.cache_identity()}|{rasterizer.cache_identity_generation()}|{self.active_render_config_identity}|lcd={self.lcd_text}|{color}|{pen_origin_milli}|{size_milli}|{letter_milli}|{word_milli}|{content}"
+        ""
+
+    # Publish the kept run `key` as the staged payload, exactly as staging it
+    # again would: the same quads, the atlas as it is now, no dirty cell.
+    # False when the run is not kept (or was kept with other advances).
+    me _restage_kept_run(key: text, advance_widths: [i32], config: FontRenderConfig) -> bool:
+        if not self.staged_run_index.contains_key(key):
+            return false
+        var face_generation: i64 = self.atlas_face_generation
+        var font_identity = self.atlas_font_identity
+        if val rasterizer = self.ttf_rasterizer:
+            face_generation = rasterizer.cache_identity_generation()
+            font_identity = rasterizer.cache_identity()
+        # `_stage_text_active`'s owner switch. Restoring a parked atlas keeps
+        # the run; an owner with no park is wiped, and the run with it.
+        if self.atlas_face_generation != face_generation or self.atlas_font_identity != font_identity:
+            self._switch_font_atlas(face_generation, font_identity)
+        if val slot = self.staged_run_index.get(key):
+            val kept = self.staged_runs[slot]
+            # Quads of another owner's atlas never draw from this one.
+            if kept.owner != self.atlas_active_park_key or kept.advances.len() != advance_widths.len():
+                return false
+            var i: i64 = 0
+            while i < advance_widths.len():
+                if kept.advances[i] != advance_widths[i]:
+                    return false
+                i = i + 1
+            self.text_phase_layout_nonempty = true
+            self.quad_phase_local_nonempty = true
+            # A payload `_stage_batch` refuses is staged the long way instead.
+            if self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: kept.quads, atlas_generation: self.atlas_generation, dirty_rects: [])) == 0:
+                return false
+            self._apply_staged_config(config)
+            # Touch: taken off the field so the store does not copy the list
+            # (bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23).
+            self.staged_run_clock = self.staged_run_clock + 1
+            var used = self.staged_run_used
+            self.staged_run_used = []
+            used[slot] = self.staged_run_clock
+            self.staged_run_used = used
+            return true
+        false
+
+    # Keep the run just staged under `key`. A run that failed, overflowed the
+    # atlas or was refused is staged again next time.
+    me _keep_staged_run(key: text, advance_widths: [i32]):
+        if not self.staged_valid or self.staged_atlas_overflow or self.staged_reject_reason != "":
+            return
+        var coverage: i64 = 0
+        for q in self.staged_quads:
+            coverage = coverage + q.width.to_i64() * q.height.to_i64() * 4
+        if coverage > FONT_STAGED_RUN_CACHE_COVERAGE:
+            return
+        # A run kept with other advances is replaced in its slot.
+        if val slot = self.staged_run_index.get(key):
+            self.staged_run_clock = self.staged_run_clock + 1
+            # Taken off the fields so the stores do not copy the lists
+            # (bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23).
+            var runs = self.staged_runs
+            var used = self.staged_run_used
+            self.staged_runs = []
+            self.staged_run_used = []
+            val replaced = runs[slot].coverage
+            runs[slot] = FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads)
+            used[slot] = self.staged_run_clock
+            self.staged_runs = runs
+            self.staged_run_used = used
+            self.staged_run_coverage = self.staged_run_coverage - replaced + coverage
+            # It is now the newest run, so an eviction never takes it while
+            # another run is kept, and alone it fits the cap (checked above).
+            while self.staged_runs.len() > 1 and self.staged_run_coverage > FONT_STAGED_RUN_CACHE_COVERAGE:
+                self._evict_staged_runs()
+            return
+        while self.staged_runs.len() > 0 and (self.staged_runs.len() >= FONT_STAGED_RUN_CACHE_LIMIT or self.staged_run_coverage + coverage > FONT_STAGED_RUN_CACHE_COVERAGE):
+            self._evict_staged_runs()
+        self.staged_run_clock = self.staged_run_clock + 1
+        var runs = self.staged_runs
+        var used = self.staged_run_used
+        var index = self.staged_run_index
+        self.staged_runs = []
+        self.staged_run_used = []
+        self.staged_run_index = {}
+        index[key] = runs.len()
+        runs = runs.push(FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads))
+        used = used.push(self.staged_run_clock)
+        self.staged_runs = runs
+        self.staged_run_used = used
+        self.staged_run_index = index
+        self.staged_run_coverage = self.staged_run_coverage + coverage
+
+    # Evict the least recently used half of the kept runs by count: the
+    # oldest `n / 2` (at least one). Uses are distinct clock values, so the
+    # last use of the `n / 2`-th oldest run, found by bisecting the clock range
+    # (no sort), drops exactly that many. An age-range midpoint freed a single
+    # run when one ancient run sat among recent ones.
+    me _evict_staged_runs():
+        val used = self.staged_run_used
+        if used.len() == 0:
+            return
+        val want = if used.len() > 1: used.len() / 2 else: 1
+        var lo = used[0]
+        var hi = used[0]
+        for u in used:
+            if u < lo:
+                lo = u
+            if u > hi:
+                hi = u
+        while lo < hi:
+            val mid = lo + (hi - lo) / 2
+            var at_or_before: i64 = 0
+            for u in used:
+                if u <= mid:
+                    at_or_before = at_or_before + 1
+            if at_or_before >= want:
+                hi = mid
+            else:
+                lo = mid + 1
+        self._retain_staged_runs("", "", lo, false)
+
+    # Rebuild the kept runs without those whose owner is `drop_a` or `drop_b`,
+    # or last used at or before `used_max` (-1: none by age); all of them when
+    # `drop_all`. A `drop_a`/`drop_b` of "" matches nothing. Nothing is rebuilt
+    # when no run matches: every glyph-tile atlas reset (`stage_atlas_tile`)
+    # lands here with only other owners' runs kept.
+    me _retain_staged_runs(drop_a: text, drop_b: text, used_max: i64, drop_all: bool):
+        val runs = self.staged_runs
+        val used = self.staged_run_used
+        var i: i64 = 0
+        var any_dropped = drop_all
+        while i < runs.len() and not any_dropped:
+            val owner = runs[i].owner
+            any_dropped = (drop_a != "" and owner == drop_a) or (drop_b != "" and owner == drop_b) or used[i] <= used_max
+            i = i + 1
+        if not any_dropped:
+            return
+        var kept_runs: [FontStagedRun] = []
+        var kept_used: [i64] = []
+        var index: Dict<text, i64> = {}
+        var coverage: i64 = 0
+        i = 0
+        while i < runs.len() and not drop_all:
+            val run = runs[i]
+            val dropped = (drop_a != "" and run.owner == drop_a) or (drop_b != "" and run.owner == drop_b) or used[i] <= used_max
+            if not dropped:
+                index[run.key] = kept_runs.len()
+                kept_runs = kept_runs.push(run)
+                kept_used = kept_used.push(used[i])
+                coverage = coverage + run.coverage
+            i = i + 1
+        self.staged_runs = kept_runs
+        self.staged_run_used = kept_used
+        self.staged_run_index = index
+        self.staged_run_coverage = coverage
 
     me _stage_text_with_advances_active(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64):
         # `natural_advances` must describe the pen the quads were ACTUALLY
@@ -3782,8 +4885,24 @@ class FontRenderer:
         if not font_batch_apply_advances(content, natural_advances, advance_widths, quads):
             self.staged_valid = false
         self.staged_quads = quads
-        if self.staged_valid:
+        # A tile plan draws the phase-0 cell: a phase cell is a whole glyph.
+        if self.staged_valid and not self.tile_plan_mode:
             self._lcd_apply_pen_phases(content, advance_widths, config.size, pen_origin_milli, size_milli, letter_milli, word_milli)
+        if self.staged_valid and font_text_has_cluster_extend(content):
+            var mark_quads = self.staged_quads
+            val mark_cps = text_codepoints(content)
+            var glyphless: [bool] = [false; mark_cps.len()]
+            var gk: i64 = 0
+            while gk < mark_cps.len():
+                val gcp = mark_cps[gk]
+                # Default-ignorable ZWJ / variation selectors never draw (Chrome
+                # 159), even when the face maps them to a visible glyph.
+                val ignorable = gcp == 0x200D or (gcp >= 0xFE00 and gcp <= 0xFE0F)
+                if gcp >= 0x0300 and codepoint_is_cluster_extend(gcp) and (ignorable or not self.selected_face_has_glyph(gcp as i32)):
+                    glyphless[gk] = true
+                gk = gk + 1
+            font_batch_center_marks(content, advance_widths, glyphless, mark_quads)
+            self.staged_quads = mark_quads
 
     # Single-aggregate return (was `(CachedGlyph, GlyphCache)`); the cache half
     # now updates `self.cache` in place — see get_glyph above for the channel
@@ -3791,10 +4910,10 @@ class FontRenderer:
     # True when the selected face measures `glyph_index` cleanly and it has no
     # coverage at all (an outline-less glyph), as opposed to a failed measure.
     fn _selected_glyph_is_blank(glyph_index: i32, font_size: i32) -> bool:
-        if self.selected_outline_blob.len() == 0:
+        if self.selected_outline.bytes.len() == 0:
             return false
         var meta: [i64] = [0; 20]
-        sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX,
+        sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX,
             glyph_index.to_i64(), font_size.to_i64(), meta)
         meta[7] == 310031 and meta[5] == 0 and meta[0] == 0 and meta[1] == 0
 
@@ -3806,7 +4925,7 @@ class FontRenderer:
             return cached
         cache.record_rasterization()
         var meta: [i64] = [0; 20]
-        sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX,
+        sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX,
             glyph_index.to_i64(), font_size.to_i64(), meta)
         val count = meta[5]
         if meta[7] != 310031 or count < 0 or count > 16777216:
@@ -3815,17 +4934,18 @@ class FontRenderer:
                 glyph_index: glyph_index, font_size: font_size, width: 0, height: 0,
                 advance: 0, bearing_x: 0, bearing_y: 0, pixels: [])
         var pixels: [u8] = [0u8; count]
-        sfnt_render_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX,
+        sfnt_render_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX,
             glyph_index.to_i64(), font_size.to_i64(), meta, pixels)
         if meta[8] != 310032 or (count > 0 and meta[9] <= 0):
             self.cache = cache
             return CachedGlyph(codepoint: -1, face_id: 0, face_generation: generation,
                 glyph_index: glyph_index, font_size: font_size, width: 0, height: 0,
                 advance: 0, bearing_x: 0, bearing_y: 0, pixels: [])
+        val unphased_bearing_x = if meta[7] == 310031 and meta[0] > 0: meta[19].to_i32() else: meta[3].to_i32()
         var glyph = CachedGlyph(codepoint: -1, face_id: 0, face_generation: generation,
             glyph_index: glyph_index, font_size: font_size,
             width: meta[0].to_i32(), height: meta[1].to_i32(),
-            advance: meta[2].to_i32(), bearing_x: meta[3].to_i32(),
+            advance: meta[2].to_i32(), bearing_x: unphased_bearing_x,
             bearing_y: meta[4].to_i32(), pixels: pixels)
         if self._lcd_applies(font_size) and glyph.width > 0 and glyph.height > 0:
             glyph = self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_index.to_i64(), -1, glyph_index, generation, font_size, glyph)
@@ -3856,27 +4976,27 @@ class FontRenderer:
     me _stage_selected_glyph_run_active(payload: DrawIrGlyphRunPayload, color: u32, font_size: i32, pen_q4: [i32] = []) -> i64:
         val active = self.ttf_rasterizer
         if active == nil:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: "", face_generation: 0, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: "", face_generation: 0, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         val generation = active.cache_identity_generation()
         val identity = active.cache_identity()
         val lengths_match = payload.glyph_ids.len() == payload.xs.len() and payload.glyph_ids.len() == payload.ys.len() and payload.glyph_ids.len() == payload.clusters.len()
         if (not payload.valid or not lengths_match or payload.glyph_ids.len() == 0 or
-            generation <= 0 or identity == "" or font_size <= 0 or font_size > 512):
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            generation <= 0 or identity == "" or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX):
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         var cache = self.cache
         cache.sync_face_identity(generation, identity)
         self.cache = cache
         if self.atlas_face_generation != generation or self.atlas_font_identity != identity:
             self._switch_font_atlas(generation, identity)
         var ascent = self.horizontal_line_metric(font_size, 0)
-        if self.selected_outline_blob.len() > 0:
+        if self.selected_outline.bytes.len() > 0:
             var ascent_meta: [i64] = [0; 20]
-            sfnt_measure_glyph_into(self.selected_outline_blob, SFNT_GLYPH_SELECTOR_INDEX,
+            sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX,
                 payload.glyph_ids[0].to_i64(), font_size.to_i64(), ascent_meta)
             if ascent_meta[7] == 310031:
                 ascent = ascent_meta[17].to_i32()
         if ascent <= 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         val lcd_phases = pen_q4.len() == payload.glyph_ids.len() and self._lcd_applies(font_size)
         var attempt = 0
         while attempt < 2:
@@ -3887,7 +5007,7 @@ class FontRenderer:
             while i < payload.glyph_ids.len():
                 val raw_gid = payload.glyph_ids[i]
                 if raw_gid == 0u32 or raw_gid > 2147483647u32 or payload.clusters[i] < 0:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 val glyph_id = raw_gid.to_i32()
                 val glyph = self._selected_glyph_index_cached(generation, glyph_id, font_size)
                 # A glyph with no outline (the space of `مرحبا بالعالم`, the
@@ -3899,7 +5019,7 @@ class FontRenderer:
                     i = i + 1
                     continue
                 if glyph.width <= 0 or glyph.height <= 0:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 # LCD sizes: the glyph starts on its exact pen to the nearest
                 # quarter px (Skia subpixel positioning), as the plain lane's
                 # `_lcd_apply_pen_phases` does: a whole-px pen plus a phase
@@ -3916,7 +5036,7 @@ class FontRenderer:
                         val phase = q - whole * 4
                         if phase != 0 and glyph.lcd_pixels.len() > 0:
                             cell_cp = -2 - phase
-                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}"
+                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}" + self._lcd_hint_tag()
                             if val Some(hit) = _lcd_phase_glyphs.get(key):
                                 cell = hit
                             else:
@@ -3935,7 +5055,7 @@ class FontRenderer:
                 else:
                     val destination = _font_shaped_glyph_destination(pen_x, payload.ys[i], cell, ascent)
                     if not destination.0:
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                     val quad = FontRenderQuad(codepoint: -1, byte_offset: -1,
                         dst_x: destination.1, dst_y: destination.2,
                         width: self.atlas_widths[atlas_index], height: self.atlas_heights[atlas_index],
@@ -3949,7 +5069,7 @@ class FontRenderer:
                     val dependency_generation = _next_font_atlas_dependency_generation()
                     if dependency_generation == 0:
                         self._reset_font_atlas(generation, identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = dependency_generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
@@ -3958,10 +5078,10 @@ class FontRenderer:
                 if after_generation != generation or after_identity != identity:
                     self._reset_font_atlas(after_generation, after_identity)
                     return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: after_identity, face_generation: after_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: [], quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(generation, identity)
             attempt = attempt + 1
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
     me prepare_glyph_run(run: FontGlyphRun, color: u32, font_size: i32) -> FontRenderBatch:
         self.prepare_glyph_run_configured(run, color, font_render_config_default_for_size(font_size))
@@ -3988,13 +5108,13 @@ class FontRenderer:
         var cluster_index: i64 = 0
         while cluster_index < run.clusters.len():
             if run.clusters[cluster_index] < 0:
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
             cluster_index = cluster_index + 1
         if (not run.valid or font_identity == "" or not font_face_is_live(face_id, run.face_generation) or
-            font_size <= 0 or font_size > 512 or
+            font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX or
             run.glyph_ids.len() != run.xs.len() or run.glyph_ids.len() != run.ys.len() or
             run.glyph_ids.len() != run.clusters.len()):
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if self.atlas_face_generation != -2:
             # BYPASSES the park: a text->shaped transition wipes the shared
             # shaped atlas even though the text side parked one under
@@ -4013,7 +5133,7 @@ class FontRenderer:
                 self.atlas_font_identity = dependencies
         val ascent = font_face_ascent(face_id, run.face_generation, font_size)
         if ascent <= 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         var attempt = 0
         while attempt < 2:
             var quads: [FontRenderQuad] = []
@@ -4023,7 +5143,7 @@ class FontRenderer:
             while i < run.glyph_ids.len():
                 val raw_gid = run.glyph_ids[i]
                 if raw_gid > 2147483647u32:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 val glyph_id = raw_gid.to_i32()
                 val glyph = self.get_glyph_index(face_id, run.face_generation, glyph_id, font_size)
                 if glyph.width > 0 and glyph.height > 0:
@@ -4037,7 +5157,7 @@ class FontRenderer:
                     else:
                         val destination = _font_shaped_glyph_destination(run.xs[i], run.ys[i], glyph, ascent)
                         if not destination.0:
-                            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                         val quad = FontRenderQuad(
                             codepoint: -1, byte_offset: -1, cluster: run.clusters[i],
                             dst_x: destination.1, dst_y: destination.2,
@@ -4054,14 +5174,14 @@ class FontRenderer:
                     val generation = _next_font_atlas_dependency_generation()
                     if generation == 0:
                         self._reset_font_atlas(-2, font_identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(-2, font_identity)
             attempt = attempt + 1
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
 class _ResolvedShapedGlyphRun:
     valid: bool
@@ -4138,15 +5258,17 @@ fn _resolved_font_script_language(language: text, complex_script: i32) -> text:
 # and an element style used `9 * (font_size / 8)`: 9/18/27/36 at
 # 12/16/24/32px where Chrome's Liberation Sans is 14/18/28/37.
 #
-# SCOPE: only the host the numbers were measured on
-# (`browser_host_has_measured_linux_face_set`). Elsewhere this answers 0 and
-# every caller keeps the value it had. `ResolvedFontMetrics.line_height` is
-# deliberately NOT changed, so non-web consumers (common/ui/draw_ir.spl text
-# height, widget and window-scene text) are untouched on every host.
+# SCOPE: only hosts with measured system faces
+# (`browser_host_has_measured_face_set`: Linux Chrome-159 or macOS CoreText).
+# Elsewhere this answers 0 and every caller keeps the value it had.
+# `ResolvedFontMetrics.line_height` is deliberately NOT changed, so non-web
+# consumers (common/ui/draw_ir.spl text height, widget and window-scene text)
+# are untouched on every host.
 #
-# A candidate whose file is a TrueType COLLECTION (`path#N`, macOS .ttc) has a
-# `ttcf` header, not an offset table: its units row is empty and the walk moves
-# to the next candidate. No collection is in the measured Linux stacks.
+# A candidate whose file is a TrueType collection (`path#N`, macOS .ttc) extracts
+# face `N` via `sfnt_face_blob` before reading its SFNT line metric units, and
+# applies Blink/CoreText's +15% ascent adjustment for macOS Helvetica /
+# HelveticaNeue / Times / Courier when `lineGap == 0`.
 val BROWSER_NORMAL_LINE_MEMO_LIMIT: i32 = 2048
 var _browser_normal_line_px_memo: Dict<text, i32> = {}
 var _browser_normal_line_px_memo_count: i32 = 0
@@ -4155,6 +5277,12 @@ var _browser_face_line_units_memo_count: i32 = 0
 
 var _browser_face_ascent_descent_memo: Dict<text, [i32]> = {}
 
+fn _browser_face_file_path(spec_path: text) -> text:
+    font_face_spec_path(spec_path)
+
+fn _browser_face_ttc_index(spec_path: text) -> i64:
+    font_face_spec_index(spec_path)
+
 # [ascent, descent] in whole px of the face `line-height: normal` resolves to
 # (the same first-existing candidate walk as `browser_normal_line_height_px`),
 # or [] off the measured host / when no face answers, so callers keep their
@@ -4162,7 +5290,7 @@ var _browser_face_ascent_descent_memo: Dict<text, [i32]> = {}
 # reason: family name, style flags and px size are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_ascent_descent_px(family: text, bold: bool, italic: bool, font_size: i32) -> [i32]:
-    if font_size <= 0 or font_size > 512:
+    if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
         return []
     browser_face_ascent_descent_milli_px(family, bold, italic, font_size * 1000)
 
@@ -4181,9 +5309,9 @@ pub fn browser_face_ascent_descent_milli_px(family: text, bold: bool, italic: bo
 # reason: family name, style flags, milli-px size and integer device scale are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_ascent_descent_device_px(family: text, bold: bool, italic: bool, font_size_milli: i32, k: i32) -> [i32]:
-    if font_size_milli <= 0 or font_size_milli > 512000 or k < 1:
+    if font_size_milli <= 0 or font_size_milli > FONT_RENDER_MAX_SIZE_PX * 1000 or k < 1:
         return []
-    if not browser_host_has_measured_linux_face_set():
+    if not browser_host_has_measured_face_set():
         return []
     val style_key = if bold and italic: "|bi|" elif bold: "|b|" elif italic: "|i|" else: "|r|"
     val key = family + style_key + font_size_milli.to_string() + (if k > 1: "@" + k.to_string() else: "")
@@ -4194,9 +5322,9 @@ pub fn browser_face_ascent_descent_device_px(family: text, bold: bool, italic: b
     val candidates = browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic))
     for candidate in candidates:
         if out.len() == 0:
-            val path = font_face_spec_path(candidate)
-            if file_exists(path):
-                val ad = sfnt_line_metric_units_ascent_descent_device_px(_browser_face_line_units(path), font_size_milli.to_i64(), k.to_i64())
+            val clean_path = _browser_face_file_path(candidate)
+            if clean_path != "" and file_exists(clean_path):
+                val ad = sfnt_line_metric_units_ascent_descent_device_px(_browser_face_line_units(candidate), font_size_milli.to_i64(), k.to_i64())
                 if ad.len() == 2:
                     out = [ad[0] as i32, ad[1] as i32]
     if memoisable and out.len() == 2:
@@ -4212,12 +5340,14 @@ pub fn browser_face_ascent_descent_device_px(family: text, bold: bool, italic: b
 # reason: family name and style flags are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_line_units(family: text, bold: bool, italic: bool) -> [i64]:
-    if not browser_host_has_measured_linux_face_set():
+    if not browser_host_has_measured_face_set():
         return []
     for candidate in browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic)):
-        val path = font_face_spec_path(candidate)
-        if file_exists(path):
-            return _browser_face_line_units(path)
+        val clean_path = _browser_face_file_path(candidate)
+        if clean_path != "" and file_exists(clean_path):
+            val units = _browser_face_line_units(candidate)
+            if units.len() == 4:
+                return units
     []
 
 # [ascent, descent] in whole px at font_size_milli * k of a run's USED face
@@ -4240,22 +5370,132 @@ pub fn browser_used_face_line_ascent_descent_device_px(units: [i64], font_size_m
     val above = (line - ad[0] - ad[1]) / 2
     [(ad[0] + above) as i32, (line - ad[0] - above) as i32]
 
-fn _browser_face_line_units(path: text) -> [i64]:
-    if _browser_face_line_units_memo.has(path):
-        return _browser_face_line_units_memo[path]
-    val blob = file_read_bytes(path)
-    val units = sfnt_blob_line_metric_units(blob)
+fn _browser_face_line_units(spec_path: text) -> [i64]:
+    if _browser_face_line_units_memo.has(spec_path):
+        return _browser_face_line_units_memo[spec_path]
+    val clean_path = _browser_face_file_path(spec_path)
+    val face_idx = _browser_face_ttc_index(spec_path)
+    if clean_path == "" or face_idx < 0 or not file_exists(clean_path):
+        return []
+    val raw_blob = file_read_bytes(clean_path)
+    if raw_blob.len() == 0:
+        return []
+    val sfnt_blob = sfnt_face_blob(raw_blob, face_idx)
+    if sfnt_blob.len() == 0:
+        return []
+    var units = sfnt_blob_line_metric_units(sfnt_blob)
     if units.len() == 0:
         return units
+    if (clean_path.ends_with("/Helvetica.ttc") or clean_path.ends_with("/HelveticaNeue.ttc") or clean_path.ends_with("/Times.ttc") or clean_path.ends_with("/Courier.ttc")) and units.len() == 4 and units[2] == 0:
+        val extra = ((units[0] + units[1]) * 15 + 50) / 100
+        units = [units[0] + extra, units[1], units[2], units[3]]
     if _browser_face_line_units_memo_count >= 256:
         _browser_face_line_units_memo = {}
         _browser_face_line_units_memo_count = 0
-    _browser_face_line_units_memo[path] = units
+    _browser_face_line_units_memo[spec_path] = units
     _browser_face_line_units_memo_count = _browser_face_line_units_memo_count + 1
     units
 
+
+var _browser_skip_ink_blobs: Dict<text, [u8]> = {}
+var _browser_skip_ink_kerns: Dict<text, [i64]> = {}
+var _browser_skip_ink_blob_order: [text] = []
+val _BROWSER_SKIP_INK_BLOB_LIMIT: i64 = 8
+var _browser_skip_ink_runs: Dict<text, [i64]> = {}
+var _browser_skip_ink_covers: Dict<text, bool> = {}
+var _browser_skip_ink_run_count: i64 = 0
+val _BROWSER_SKIP_INK_RUN_LIMIT: i64 = 4096
+
+# The candidate path of the primary face of `family` whose blob (and `kern`
+# info) the skip-ink cache holds, loading it on a miss; "" when no face file
+# answers. Blobs are kept per candidate path (a regular/bold mix re-read the
+# font file on every switch with one slot); when full, the oldest one face is
+# evicted, never the whole cache. Only reached on a run/cover memo miss.
+fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
+    for candidate in browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic)):
+        val clean_path = _browser_face_file_path(candidate)
+        val face_idx = _browser_face_ttc_index(candidate)
+        if clean_path != "" and face_idx >= 0 and file_exists(clean_path):
+            if _browser_skip_ink_blobs.has(candidate):
+                return candidate
+            val raw_blob = file_read_bytes(clean_path)
+            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
+            if blob.len() == 0:
+                return ""
+            if _browser_skip_ink_blob_order.len() as i64 >= _BROWSER_SKIP_INK_BLOB_LIMIT:
+                val evicted = _browser_skip_ink_blob_order[0]
+                _browser_skip_ink_blob_order.remove(0)
+                _browser_skip_ink_blobs.remove(evicted)
+                _browser_skip_ink_kerns.remove(evicted)
+            _browser_skip_ink_blobs[candidate] = blob
+            _browser_skip_ink_kerns[candidate] = sfnt_blob_kern_face_info(blob)
+            _browser_skip_ink_blob_order.push(candidate)
+            return candidate
+    ""
+
+fn _browser_skip_ink_memo_room():
+    if _browser_skip_ink_run_count >= _BROWSER_SKIP_INK_RUN_LIMIT:
+        _browser_skip_ink_runs = {}
+        _browser_skip_ink_covers = {}
+        _browser_skip_ink_run_count = 0
+    _browser_skip_ink_run_count = _browser_skip_ink_run_count + 1
+
+# Underline skip-ink intercepts of `content` in the primary face of `family`:
+# two milli-px values per codepoint relative to the run origin, from
+# `sfnt_glyph_band_intercepts_milli` (left > right = no ink in the band), or []
+# when no face answers or the face does not cover the run. The band is milli px
+# below the baseline at `size_milli` (the device font size). Results are kept
+# per (family, style, size, band, content) and looked up BEFORE the face is
+# resolved, so a repainted frame touches no font file (the family value
+# selects the face deterministically; an `@font-face` source is part of it).
+# The memo is bounded and starts over when full.
+# reason: family name, style flags, milli-px size and band edges are the web-style domain.
+# @allow(primitive_api)
+pub fn browser_face_skip_ink_intercepts_milli(family: text, bold: bool, italic: bool, content: text, size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
+    if content == "" or size_milli <= 0 or not browser_host_has_measured_face_set():
+        return []
+    val run_key = "{family}|{bold}|{italic}|{size_milli}|{band_top_milli}|{band_bottom_milli}|{content}"
+    if val Some(hit) = _browser_skip_ink_runs.get(run_key):
+        return hit
+    var icepts: [i64] = []
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        var kern: [i64] = [0]
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        if val Some(k) = _browser_skip_ink_kerns.get(candidate):
+            kern = k
+        icepts = sfnt_glyph_band_intercepts_milli(blob, kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
+    _browser_skip_ink_memo_room()
+    _browser_skip_ink_runs[run_key] = icepts
+    icepts
+
+# Whether the primary face of `family` covers a `#text` node's whole text
+# (`sfnt_blob_covers_codepoints`: every codepoint has a glyph except collapsible
+# source whitespace, and no bidi control). Skip-ink asks it once per node
+# before cutting any of its lines. Memoized with the runs, looked up first.
+# reason: family name, style flags and text content are the web-style domain.
+# @allow(primitive_api)
+pub fn browser_face_covers_text(family: text, bold: bool, italic: bool, content: text) -> bool:
+    if not browser_host_has_measured_face_set():
+        return false
+    val key = "{family}|{bold}|{italic}|{content}"
+    if val Some(hit) = _browser_skip_ink_covers.get(key):
+        return hit
+    var covered = false
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        covered = sfnt_blob_covers_codepoints(blob, text_codepoints(content))
+    _browser_skip_ink_memo_room()
+    _browser_skip_ink_covers[key] = covered
+    covered
+
 pub fn browser_normal_line_height_px(family: text, bold: bool, italic: bool, font_size: i32) -> i32:
-    if font_size <= 0 or font_size > 512:
+    if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
         return 0
     browser_normal_line_height_milli_px(family, bold, italic, font_size * 1000)
 
@@ -4264,9 +5504,9 @@ pub fn browser_normal_line_height_px(family: text, bold: bool, italic: bool, fon
 # reason: family name, style flags and milli-px size are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_normal_line_height_milli_px(family: text, bold: bool, italic: bool, font_size_milli: i32) -> i32:
-    if font_size_milli <= 0 or font_size_milli > 512000:
+    if font_size_milli <= 0 or font_size_milli > FONT_RENDER_MAX_SIZE_PX * 1000:
         return 0
-    if not browser_host_has_measured_linux_face_set():
+    if not browser_host_has_measured_face_set():
         return 0
     val style_key = if bold and italic: "|bi|" elif bold: "|b|" elif italic: "|i|" else: "|r|"
     val key = family + style_key + font_size_milli.to_string()
@@ -4280,9 +5520,9 @@ pub fn browser_normal_line_height_milli_px(family: text, bold: bool, italic: boo
     val candidates = browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic))
     for candidate in candidates:
         if px == 0:
-            val path = font_face_spec_path(candidate)
-            if file_exists(path):
-                val units = _browser_face_line_units(path)
+            val clean_path = _browser_face_file_path(candidate)
+            if clean_path != "" and file_exists(clean_path):
+                val units = _browser_face_line_units(candidate)
                 px = sfnt_line_metric_units_normal_line_height_milli_px(units, font_size_milli.to_i64()) as i32
     # 0 is "no face answered" (a file that was not there yet, a collection):
     # never memoised, so a later call can still succeed.
@@ -4393,9 +5633,9 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
                 val pen_floor: i32 = if pen_scaled < 0.0 and (pen_trunc.to_f64() != pen_scaled): pen_trunc - 1 else: pen_trunc
                 pens_64 = pens_64.push(pen_floor)
             val cluster = material.clusters[i]
-            val before = total_advance.to_i32()
+            val before = (total_advance + 0.5).floor().to_i32()
             total_advance = total_advance + run.glyphs[i].x_advance
-            val after = total_advance.to_i32()
+            val after = (total_advance + 0.5).floor().to_i32()
             if cluster < 0 or cluster >= advances.len():
                 valid = false
             else:
@@ -4403,7 +5643,7 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
             i = i + 1
         if i != material.glyph_ids.len() or i != run.glyphs.len():
             valid = false
-    val width = total_advance.to_i32()
+    val width = (total_advance + 0.5).floor().to_i32()
     val payload = draw_ir_glyph_run_payload(glyph_ids, xs, ys, clusters, valid and width >= 0)
     _ResolvedShapedGlyphRun(valid: payload.valid, payload: payload, advances: if payload.valid: advances else: [], width: if payload.valid: width else: 0, pens_64: if payload.valid: pens_64 else: [], face_units: if payload.valid: sfnt_blob_line_metric_units(font_blob) else: [])
 
@@ -4724,7 +5964,10 @@ fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, code
     var missing = false
     var hangul = false
     for codepoint in codepoints:
-        if codepoint >= 0x2E80 and codepoint != 0x3000:
+        # A cluster-extend codepoint (U+FE00..FE0F, U+FE20..FE2F) is not a
+        # CJK character: a face without it must not send the run to Noto SC.
+        # The kana sound marks U+3099 / U+309A are: they ink, from a CJK face.
+        if codepoint >= 0x2E80 and codepoint != 0x3000 and (codepoint == 0x3099 or codepoint == 0x309A or not codepoint_is_cluster_extend(codepoint)):
             if ((codepoint >= 0xAC00 and codepoint <= 0xD7AF) or
                 (codepoint >= 0x1100 and codepoint <= 0x11FF) or
                 (codepoint >= 0x3130 and codepoint <= 0x318F)):
@@ -4743,7 +5986,7 @@ fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, code
 
 fn _resolve_font_metrics_with_language_config_uncached(family: text, content: text, font_size: i32,
                                               language: text, render_config_identity: text) -> ResolvedFontMetrics:
-    if family.trim() == "" or font_size <= 0 or font_size > 512:
+    if family.trim() == "" or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
         return ResolvedFontMetrics(valid: false, family: family, identity: "", advances: [], width: 0, line_height: 0, reason: "invalid-font-request", glyph_run: draw_ir_empty_glyph_run_payload(), shaping_required: false)
     val _fr_cls0 = _fr_probe_now()
     val codepoints = text_codepoints(content)
@@ -4842,7 +6085,8 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     if _WM_TRACE: print("[rfm] at=measure shaped_valid={shaped.valid}")
     val _fr_t0 = _fr_probe_now()
     val advances = if shaped.valid: shaped.advances else: renderer.measure_text_advances(content, font_size)
-    val width_milli: i64 = if shaped.valid: -1 else: renderer.measure_text_width_milli(content, font_size)
+    val width_exact: [i64] = if shaped.valid: [-1, -1] else: renderer.measure_text_width_exact(content, font_size)
+    val width_milli: i64 = width_exact[0]
     _fr_probe_add_measure(_fr_probe_now() - _fr_t0, (codepoints.len() as i64))
     if _WM_TRACE: print("[rfm] at=measured advances={advances.len()}")
     var width = 0
@@ -4881,7 +6125,8 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
         glyph_pens_64: if valid: shaped.pens_64 else: [],
         used_face_units: if valid and shaped.valid: shaped.face_units else: [],
         shaping_required: complex_script != 0,
-        width_milli: if valid: width_milli else: -1
+        width_milli: if valid: width_milli else: -1,
+        width_q20: if valid: width_exact[1] else: -1
     )
     if resolved.valid and cacheable:
         _resolved_font_metric_store(cache_key, resolved)
@@ -4940,7 +6185,7 @@ fn resolve_font_metrics(family: text, content: text, font_size: i32) -> Resolved
 # @allow(primitive_api)
 pub fn resolve_font_metrics_with_language_milli(family: text, content: text, font_size_milli: i32, language: text) -> ResolvedFontMetrics:
     val px = (font_size_milli + 500) / 1000
-    if font_size_milli % 1000 == 0 or font_size_milli <= 0 or font_size_milli > 512000:
+    if font_size_milli % 1000 == 0 or font_size_milli <= 0 or font_size_milli > FONT_RENDER_MAX_SIZE_PX * 1000:
         return resolve_font_metrics_with_language(family, content, px, language)
     var ref_px = px * 8
     if ref_px > 512:
@@ -4972,6 +6217,7 @@ pub fn resolve_font_metrics_with_language_milli(family: text, content: text, fon
     # `width_milli` is always kept. `_lcd_apply_pen_phases` anchors the same.
     var width_milli: i64 = -1
     var width = previous
+    var width_q20: i64 = -1
     if at_ref.width_milli >= 0 and n > 0:
         val exact = _fr_scale_round(at_ref.width_milli, s266, (ref_px as i64) * 64)
         val anchored = _milli_px_to_px_i64(exact)
@@ -4980,6 +6226,31 @@ pub fn resolve_font_metrics_with_language_milli(family: text, content: text, fon
             advances[n - 1] = last as i32
             width = anchored
             width_milli = exact
+            if at_ref.width_q20 >= 0:
+                width_q20 = _fr_scale_round(at_ref.width_q20, s266, (ref_px as i64) * 64)
     ResolvedFontMetrics(valid: true, family: at_ref.family, identity: at_ref.identity, advances: advances,
         width: width as i32, line_height: line_height as i32, reason: at_ref.reason,
-        glyph_run: at_ref.glyph_run, shaping_required: false, width_milli: width_milli)
+        glyph_run: at_ref.glyph_run, shaping_required: false, width_milli: width_milli, width_q20: width_q20)
+
+# Glyph index of an atlas tile cell. A tile pass resets the atlas first, so no
+# other cell can match it.
+val FONT_ATLAS_TILE_GLYPH_INDEX: i32 = -9
+
+# The (tx, ty, tw, th) window of a glyph's coverage bitmap, clamped to the
+# glyph; an empty glyph when the window misses it.
+fn _font_glyph_tile(g: CachedGlyph, tx: i32, ty: i32, tw: i32, th: i32) -> CachedGlyph:
+    val w = if g.width - tx < tw: g.width - tx else: tw
+    val h = if g.height - ty < th: g.height - ty else: th
+    val gw = g.width.to_i64()
+    if tx < 0 or ty < 0 or w <= 0 or h <= 0 or g.pixels.len() != gw * g.height.to_i64():
+        return CachedGlyph.empty(g.codepoint, g.font_size)
+    val tw64 = w.to_i64()
+    var px: [u8] = [0u8; tw64 * h.to_i64()]
+    var row: i64 = 0
+    while row < h.to_i64():
+        px.write_span(g.pixels, row * tw64, (ty.to_i64() + row) * gw + tx.to_i64(), tw64)
+        row = row + 1
+    CachedGlyph(codepoint: g.codepoint, face_id: g.face_id, face_generation: g.face_generation,
+        glyph_index: FONT_ATLAS_TILE_GLYPH_INDEX, font_size: g.font_size, width: w, height: h,
+        advance: g.advance, bearing_x: g.bearing_x, bearing_y: g.bearing_y, pixels: px,
+        render_config_identity: g.render_config_identity)

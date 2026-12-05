@@ -1,0 +1,200 @@
+# @cover src/lib/nogc_sync_mut/lsp/lsp_perf_presentation_v1.spl
+# @req REQ-PERF-LSP-001
+"""
+# LSP performance presentation: capability negotiation, kind mapping, hover and provenance
+
+## Purpose and audience
+
+The editor-facing half of the performance analysis. A client announces what it
+can do in `initialize`; the server must read that honestly, fall back to safe
+defaults when the announcement is missing or broken, and never promise a
+deferred `edit` the client cannot resolve. The same module maps PERF rule codes
+onto LSP code-action kinds, renders the symbolic cost hover as Markdown inside
+a Hover JSON object, and renders the caller-to-callee chain as
+`relatedInformation` with 0-based positions.
+
+Audience: LSP maintainers and anyone debugging why an editor shows (or hides)
+a performance quick fix. Each scenario states the input and the exact output.
+"""
+use std.spec.*
+use std.nogc_sync_mut.lsp.lsp_perf_presentation_v1.*
+
+fn caps_json(code_action: text, workspace: text) -> text:
+    "\{\"params\":\{\"capabilities\":\{\"textDocument\":\{\"codeAction\":" + code_action + "\},\"workspace\":" + workspace + "\}\}\}"
+
+fn caps_text(c: LspClientCodeActionCapsV1) -> text:
+    "resolve={c.resolve_support} disabled={c.disabled_support} docchanges={c.document_changes_support}"
+
+fn caps(resolve: bool, disabled: bool, doc_changes: bool) -> LspClientCodeActionCapsV1:
+    LspClientCodeActionCapsV1(resolve_support: resolve, disabled_support: disabled, document_changes_support: doc_changes)
+
+fn summary(function_id: text, expression: text, status: text) -> LspPerfCostHoverSummaryV1:
+    LspPerfCostHoverSummaryV1(function_id: function_id, resource: "", expression: expression, relation: "",
+        regime: "", model_id: "", status: status, origin: "", sizes: [], assumptions: [], contributions: [])
+
+val SAFE: text = "resolve=false disabled=true docchanges=true"
+
+describe "negotiating client codeAction capabilities":
+    it "falls back to safe defaults for an empty or unparsable initialize body":
+        # @req REQ-PERF-LSP-001
+        step("empty body, then a body that is not JSON")
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1("   "))).to_equal(SAFE)
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1("not json {"))).to_equal(SAFE)
+
+    it "reads resolveSupport given as a plain boolean":
+        val body = caps_json("\{\"resolveSupport\":true,\"disabledSupport\":false\}", "\{\"workspaceEdit\":\{\"documentChanges\":false\}\}")
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1(body))).to_equal("resolve=true disabled=false docchanges=false")
+
+    it "enables resolve only when the properties list names edit":
+        val with_edit = caps_json("\{\"resolveSupport\":\{\"properties\":[\"command\",\"edit\"]\}\}", "\{\}")
+        val without = caps_json("\{\"resolveSupport\":\{\"properties\":[\"command\"]\}\}", "\{\}")
+        expect(lsp_negotiate_client_code_action_caps_v1(with_edit).resolve_support).to_equal(true)
+        expect(lsp_negotiate_client_code_action_caps_v1(without).resolve_support).to_equal(false)
+
+    it "keeps defaults when the client states nothing about codeAction or workspace":
+        val no_ca = "\{\"params\":\{\"capabilities\":\{\"textDocument\":\{\"hover\":\{\}\}\}\}\}"
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1(no_ca))).to_equal(SAFE)
+        val no_flags = caps_json("\{\"codeActionLiteralSupport\":\{\}\}", "\{\"workspaceEdit\":\{\}\}")
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1(no_flags))).to_equal(SAFE)
+
+    it "accepts capabilities at the document root when there is no params wrapper":
+        val body = "\{\"capabilities\":\{\"textDocument\":\{\"codeAction\":\{\"resolveSupport\":true\}\}\}\}"
+        expect(lsp_negotiate_client_code_action_caps_v1(body).resolve_support).to_equal(true)
+
+describe "per-client capability store":
+    it "returns defaults for an unknown client and treats a blank id as the default client":
+        lsp_clear_client_code_action_caps_for_client_v1("ghost")
+        expect(caps_text(lsp_get_client_code_action_caps_for_client_v1("ghost"))).to_equal(SAFE)
+        step("a blank id and the id default are the same client")
+        lsp_set_client_code_action_caps_for_client_v1("   ", caps(true, false, false))
+        expect(caps_text(lsp_get_client_code_action_caps_for_client_v1("default"))).to_equal("resolve=true disabled=false docchanges=false")
+        lsp_clear_client_code_action_caps_for_client_v1("default")
+
+    it "replaces an entry for the same client and clears only that client":
+        lsp_set_client_code_action_caps_for_client_v1("a", caps(true, true, true))
+        lsp_set_client_code_action_caps_for_client_v1("b", caps(true, false, true))
+        lsp_set_client_code_action_caps_for_client_v1("a", caps(false, true, true))
+        expect(lsp_get_client_code_action_caps_for_client_v1("a").resolve_support).to_equal(false)
+        lsp_clear_client_code_action_caps_for_client_v1("a")
+        expect(lsp_get_client_code_action_caps_for_client_v1("b").disabled_support).to_equal(false)
+        lsp_clear_client_code_action_caps_for_client_v1("b")
+
+    it "evicts the oldest client once 64 are stored":
+        step("store 66 distinct clients; the first two are gone, the last remains")
+        for i in 0..66:
+            lsp_set_client_code_action_caps_for_client_v1("c{i}", caps(true, true, true))
+        expect(lsp_get_client_code_action_caps_for_client_v1("c0").resolve_support).to_equal(false)
+        expect(lsp_get_client_code_action_caps_for_client_v1("c1").resolve_support).to_equal(false)
+        expect(lsp_get_client_code_action_caps_for_client_v1("c65").resolve_support).to_equal(true)
+        for i in 0..66:
+            lsp_clear_client_code_action_caps_for_client_v1("c{i}")
+
+describe "code action kind mapping":
+    it "maps style-only, PERF-STYLE-001 and refactor.rewrite fixes to refactor.rewrite":
+        expect(lsp_perf_code_action_kind_v1("PERF-COST-001", "quickfix", true)).to_equal("refactor.rewrite")
+        expect(lsp_perf_code_action_kind_v1("PERF-STYLE-001", "quickfix", false)).to_equal("refactor.rewrite")
+        expect(lsp_perf_code_action_kind_v1("PERF-X", "refactor.rewrite", false)).to_equal("refactor.rewrite")
+
+    it "maps a PERF refactor to refactor.rewrite and any other refactor to refactor":
+        expect(lsp_perf_code_action_kind_v1("PERF-FIX-001", "Refactor", false)).to_equal("refactor.rewrite")
+        expect(lsp_perf_code_action_kind_v1("PERF-FIX-001", "refactor", false)).to_equal("refactor.rewrite")
+        expect(lsp_perf_code_action_kind_v1("COLL001", "refactor", false)).to_equal("refactor")
+
+    it "defaults to quickfix":
+        expect(lsp_perf_code_action_kind_v1("COLL001", "Edit", false)).to_equal("quickfix")
+
+describe "cost hover":
+    it "renders an anonymous function with unknown cost when status or expression is missing":
+        val md = lsp_format_perf_cost_hover_markdown_v1(summary("", "", ""))
+        expect(md).to_equal("### Performance Cost Summary: `<anonymous>`\n- **Modeled work:** unknown (status: Unknown, model: `default`)")
+
+    it "renders defaults for relation and regime when an expression is known":
+        val md = lsp_format_perf_cost_hover_markdown_v1(summary("scan", "n * m", "Known"))
+        expect(md).to_equal("### Performance Cost Summary: `scan`\n- **Modeled work:** `n * m` (UpperBound, WorstCase, status: Known, model: `default`)")
+
+    it "keeps every size, contribution and assumption in order":
+        var s = summary("scan", "n * m", "Known")
+        s.resource = "time"
+        s.relation = "Exact"
+        s.regime = "Average"
+        s.model_id = "unit-cost"
+        s.sizes = [LspPerfSizeBindingV1(symbol: "n", definition: "items.len()"), LspPerfSizeBindingV1(symbol: "m", definition: "keys.len()")]
+        s.contributions = ["loop A: n", "loop B: m"]
+        s.assumptions = ["no aliasing", "sorted input"]
+        val lines = lsp_format_perf_cost_hover_markdown_v1(s).split("\n")
+        expect(lines.len()).to_equal(5)
+        expect(lines[1]).to_equal("- **Sizes:** n = items.len(), m = keys.len()")
+        expect(lines[2]).to_equal("- **Modeled time:** `n * m` (Exact, Average, status: Known, model: `unit-cost`)")
+        expect(lines[3]).to_equal("- **Contributions:** loop A: n; loop B: m")
+        expect(lines[4]).to_equal("- **Assumptions:** no aliasing; sorted input")
+
+    it "wraps the Markdown in an LSP Hover object with escaped newlines":
+        val json = lsp_render_perf_cost_hover_json_v1(summary("f", "n", "Known"))
+        expect(json.starts_with("\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"### Performance Cost Summary: `f`\\n")).to_equal(true)
+        expect(json.ends_with("\"\}\}")).to_equal(true)
+
+describe "hover registry":
+    it "finds a registered summary only for the same client, uri and line":
+        lsp_perf_hover_register_for_client_v1("h", "file:///a.spl", 3, summary("f", "n", "Known"))
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///a.spl", 3).is_some()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///a.spl", 4).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///b.spl", 3).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("other", "file:///a.spl", 3).is_none()).to_equal(true)
+        lsp_perf_hover_clear_for_client_v1("h", "file:///a.spl")
+
+    it "replaces the entry on re-registration and clears per uri":
+        lsp_perf_hover_register_for_client_v1("h", "file:///a.spl", 1, summary("old", "n", "Known"))
+        lsp_perf_hover_register_for_client_v1("h", "file:///a.spl", 1, summary("new", "n", "Known"))
+        lsp_perf_hover_register_for_client_v1("h", "file:///b.spl", 1, summary("keep", "n", "Known"))
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///a.spl", 1).unwrap().function_id).to_equal("new")
+        lsp_perf_hover_clear_for_client_v1("h", "file:///a.spl")
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///a.spl", 1).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("h", "file:///b.spl", 1).is_some()).to_equal(true)
+        lsp_perf_hover_clear_for_client_v1("h", "file:///b.spl")
+
+    it "evicts the oldest entry once 128 are stored":
+        step("register 130 lines; lines 0 and 1 are evicted, line 129 remains")
+        for i in 0..130:
+            lsp_perf_hover_register_for_client_v1("big", "file:///z.spl", i, summary("f", "n", "Known"))
+        expect(lsp_perf_hover_lookup_for_client_v1("big", "file:///z.spl", 0).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("big", "file:///z.spl", 1).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("big", "file:///z.spl", 129).is_some()).to_equal(true)
+        lsp_perf_hover_clear_for_client_v1("big", "file:///z.spl")
+
+describe "provenance as relatedInformation":
+    it "converts 1-based spans to 0-based ranges and labels each step with its role":
+        val chain = [LspPerfProvenanceSpanV1(node_id: "n1", role: "caller", file: "src/a.spl", line: 10, col: 5,
+            end_line: 12, end_col: 9, summary_line: "calls scan")]
+        expect(lsp_render_perf_related_information_json_v1(chain)).to_equal(
+            "[\{\"location\":\{\"uri\":\"file:///src/a.spl\",\"range\":\{\"start\":\{\"line\":9,\"character\":4\},\"end\":\{\"line\":11,\"character\":8\}\}\},\"message\":\"[caller] calls scan\"\}]")
+
+    it "defaults a missing span to line 0 column 0 with a one-column range and keeps ready URIs":
+        step("line 0 / col 0 mean unknown; a file:// uri and a rooted path are not re-prefixed wrongly")
+        val chain = [LspPerfProvenanceSpanV1(node_id: "n", role: "", file: "file:///x.spl", line: 0, col: 0, end_line: 0, end_col: 0, summary_line: "s"),
+            LspPerfProvenanceSpanV1(node_id: "m", role: "callee", file: "/abs/y.spl", line: 2, col: 1, end_line: 0, end_col: 0, summary_line: "t")]
+        val json = lsp_render_perf_related_information_json_v1(chain)
+        expect(json).to_contain("\"uri\":\"file:///x.spl\",\"range\":\{\"start\":\{\"line\":0,\"character\":0\},\"end\":\{\"line\":0,\"character\":1\}\}\},\"message\":\"s\"")
+        expect(json).to_contain("\"uri\":\"file:///abs/y.spl\",\"range\":\{\"start\":\{\"line\":1,\"character\":0\},\"end\":\{\"line\":1,\"character\":1\}\}\},\"message\":\"[callee] t\"")
+
+    it "turns Windows backslashes into a URI path and renders an empty chain as []":
+        val chain = [LspPerfProvenanceSpanV1(node_id: "n", role: "r", file: "C:\\dev\\a.spl", line: 1, col: 1, end_line: 1, end_col: 2, summary_line: "w")]
+        expect(lsp_render_perf_related_information_json_v1(chain)).to_contain("\"uri\":\"file:///C:/dev/a.spl\"")
+        expect(lsp_render_perf_related_information_json_v1([])).to_equal("[]")
+
+describe "isolation and partial inputs":
+    it "reads workspace capabilities from a client that sends no textDocument section":
+        val body = "\{\"params\":\{\"capabilities\":\{\"workspace\":\{\"workspaceEdit\":\{\"documentChanges\":false\}\}\}\}\}"
+        expect(caps_text(lsp_negotiate_client_code_action_caps_v1(body))).to_equal("resolve=false disabled=true docchanges=false")
+
+    it "reports unknown cost for a known status when the expression is blank":
+        val md = lsp_format_perf_cost_hover_markdown_v1(summary("g", "  ", "Known"))
+        expect(md).to_contain("**Modeled work:** unknown (status: Known, model: `default`)")
+
+    it "keeps another client's hover for the same uri and line on register and on clear":
+        lsp_perf_hover_register_for_client_v1("p", "file:///s.spl", 7, summary("p-fn", "n", "Known"))
+        lsp_perf_hover_register_for_client_v1("q", "file:///s.spl", 7, summary("q-fn", "n", "Known"))
+        expect(lsp_perf_hover_lookup_for_client_v1("p", "file:///s.spl", 7).unwrap().function_id).to_equal("p-fn")
+        lsp_perf_hover_clear_for_client_v1("q", "file:///s.spl")
+        expect(lsp_perf_hover_lookup_for_client_v1("q", "file:///s.spl", 7).is_none()).to_equal(true)
+        expect(lsp_perf_hover_lookup_for_client_v1("p", "file:///s.spl", 7).is_some()).to_equal(true)
+        lsp_perf_hover_clear_for_client_v1("p", "file:///s.spl")

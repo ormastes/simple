@@ -1,0 +1,146 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 10%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend.spl 10%
+# @tag: perf, gui, engine2d, vulkan, gpu_offload, rss
+"""Retained GUI content frames on Vulkan keep host memory bounded.
+
+The hosted compositor renders a GUI-session window through
+`GuiContentEngineCache.render_selected` every frame. Under the seed JIT each
+1280x800 frame used to leave 3.25 frame-sized arrays allocated (26 MB of
+array capacity, RSS +18-26 MB per frame): the frame the caller is handed
+and two more made while the readback receipt summed the pixels
+(`engine2d_pixel_checksum` built a fresh row and block slices for every
+row, and the JIT never frees them). See
+doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md.
+
+The frame a caller is handed is the caller's (`frame.pixels` and
+`readback.pixels` name the same array). This spec is that caller: it keeps
+each frame for one more render, re-checks it against the software oracle
+after the next render (a released or shared buffer would have changed), and
+then releases it. It toggles a checkbox every frame so a wrongly reused
+buffer cannot pass as the same pixels.
+
+Over 30 steady frames it requires, on every frame, `device_readback`, no
+GPU fallback, 0 px against software, and the previous frame unchanged; and
+array capacity growth below `MAX_CAPACITY_KB_PER_FRAME`. RSS per frame is
+printed and bounded loosely (it varies by several MB per frame between runs
+of one binary; skipped under `SIMPLE_ARRAY_FREE_QUARANTINE=1`, which never
+returns freed memory).
+
+The interpreter owns arrays by value and never retained these frames, so
+the spec requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/gui_retained_vulkan_frame_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 1280
+val H: i32 = 800
+val WARM_FRAMES: i64 = 4
+val STEADY_FRAMES: i64 = 30
+# One JIT frame here is 8,000 KB. Before: 25,980 KB per frame.
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 1024
+val MAX_RSS_KB_PER_FRAME: i64 = 4000
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn scene_session(checked: bool) -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ])))
+    session.dispatch(UIEvent.Resize(W, H))
+    session
+
+describe "Retained GUI content frames on Vulkan":
+    it "keeps array capacity and RSS bounded over 30 frames at 1280x800":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val _theme = install_default_host_wm_theme()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[gui-frame-memory] vulkan: not exercised (probe not initialized)"
+        else:
+            step("Software oracles for both checkbox states")
+            var s_on = scene_session(true)
+            val oracle_on = gui_session_content_frame_on_backend(
+                s_on, "1", "", 0, 0, W, H, 1, 1, [], "software")
+            var s_off = scene_session(false)
+            val oracle_off = gui_session_content_frame_on_backend(
+                s_off, "1", "", 0, 0, W, H, 1, 1, [], "software")
+            expect(oracle_on.frame.pixels.len()).to_equal((W * H).to_i64())
+            expect(gpu_perf_count_mismatches(oracle_on.frame.pixels, oracle_off.frame.pixels) > 0).to_equal(true)
+            step("Vulkan: warm frames, then 30 steady frames, each released by its caller")
+            var cache = GuiContentEngineCache.empty()
+            var k: i64 = 0
+            while k < WARM_FRAMES:
+                var warm = scene_session((k % 2) == 0)
+                val wf = cache.render_selected(warm, "1", "", 0, 0, W, H, k + 1, k + 1, [], "vulkan")
+                expect(wf.gpu_fallback_reason).to_equal("")
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(wf.frame.pixels)
+                k = k + 1
+            val cap0 = heap_array_capacity_bytes()
+            val rss0 = _rss_kb()
+            var mismatches: i64 = 0
+            var kept_changed: i64 = 0
+            var non_device: i64 = 0
+            var fallbacks: i64 = 0
+            var prev = cache.render_selected(scene_session(true), "1", "", 0, 0, W, H, 100, 100, [], "vulkan")
+            var prev_on = true
+            var n: i64 = 1
+            while n <= STEADY_FRAMES:
+                val on = (n % 2) == 0
+                var s = scene_session(on)
+                val got = cache.render_selected(s, "1", "", 0, 0, W, H, 100 + n, 100 + n, [], "vulkan")
+                if got.gpu_fallback_reason != "":
+                    fallbacks = fallbacks + 1
+                if got.readback.source != "device_readback":
+                    non_device = non_device + 1
+                mismatches = mismatches + gpu_perf_count_mismatches(
+                    got.frame.pixels, if on: oracle_on.frame.pixels else: oracle_off.frame.pixels)
+                kept_changed = kept_changed + gpu_perf_count_mismatches(
+                    prev.frame.pixels, if prev_on: oracle_on.frame.pixels else: oracle_off.frame.pixels)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(prev.frame.pixels)
+                prev = got
+                prev_on = on
+                n = n + 1
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(prev.frame.pixels)
+            val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+            val rss_kb = (_rss_kb() - rss0) / STEADY_FRAMES
+            val frame_kb = (W.to_i64() * H.to_i64() * 8) / 1024
+            print "[gui-frame-memory] vulkan {W}x{H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} mismatches={mismatches} kept_changed={kept_changed} non_device={non_device} fallbacks={fallbacks} engines={cache.engines_created}"
+            expect(fallbacks).to_equal(0)
+            expect(non_device).to_equal(0)
+            expect(mismatches).to_equal(0)
+            expect(kept_changed).to_equal(0)
+            expect(cache.engines_created).to_equal(1)
+            expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+            if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") != "1":
+                expect(rss_kb < MAX_RSS_KB_PER_FRAME).to_equal(true)
+            cache.release_all()
+        reset_wm_chrome_theme()

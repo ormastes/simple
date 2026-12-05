@@ -9,11 +9,40 @@ use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_fro
 use compiler.common.driver_compile_options.{compileoptions_effective_mir_opt_level}
 use compiler.backend.backend_helpers.{get_effective_backend_name}
 use compiler.backend.mir_target_context_provider.{backend_mir_target_context}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1}
 
 fn driver_mir_target_context(options: CompileOptions) -> MirTargetContext:
     val effective_backend = get_effective_backend_name(options.backend, options.release)
     val host = backend_mir_target_context(effective_backend)
     driver_mir_target_context_from_host(options, host, effective_backend)
+
+fn _driver_mir_is_aot_llvm(options: CompileOptions) -> bool:
+    options.mode.to_text() == "aot" and get_effective_backend_name(options.backend, options.release) == "llvm"
+
+fn driver_mir_frees_param_struct_copies(options: CompileOptions) -> bool:
+    """Opt-in for MIR lowering's site-J free-on-exit (rt_free of a struct
+    parameter's entry copy). Only AOT LLVM: its struct Aggregate is an rt_alloc
+    block. CodegenPipeline (HIR-JIT/SMF) builds struct aggregates in stack
+    slots, so rt_free there would free a stack address; driver JIT mode runs
+    `cranelift_codegen_adapter`, which uses rt_alloc.
+    doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md"""
+    _driver_mir_is_aot_llvm(options)
+
+fn driver_mir_frees_returned_structs(options: CompileOptions) -> bool:
+    """Opt-in for MIR lowering's returned-struct free (#13447 twin). Only AOT
+    LLVM: its struct Aggregate is an rt_alloc pointer, whereas CodegenPipeline
+    (HIR-JIT/SMF) uses stack slots; driver JIT mode runs
+    `cranelift_codegen_adapter`, which uses rt_alloc.
+    doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md"""
+    _driver_mir_is_aot_llvm(options)
+
+fn driver_mir_frees_literal_object_locals(options: CompileOptions) -> bool:
+    """Opt-in for the literal-bound object release (todo 611, slice 1). Only
+    JIT mode with the Cranelift lane installed: cranelift_codegen_adapter
+    builds a struct Aggregate as an rt_alloc block, which nothing else frees.
+    A plugin JIT lane may lay aggregates out differently, so it stays off.
+    doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md"""
+    options.mode.to_text() == "jit" and installed_k1_jit_lane_name_v1() == "cranelift"
 
 fn driver_mir_target_context_from_host(options: CompileOptions, host: MirTargetContext, effective_backend: text) -> MirTargetContext:
     var target = mir_target_context_from(options.native_target, host.arch, host.os, effective_backend, host.version)
@@ -30,4 +59,4 @@ fn driver_collection_target_options(target: MirTargetContext, options: CompileOp
     configured.collection_trace_active = options.debug_trace_level != ""
     configured
 
-export driver_mir_target_context, driver_mir_target_context_from_host, driver_collection_target_options
+export driver_mir_target_context, driver_mir_target_context_from_host, driver_collection_target_options, driver_mir_frees_param_struct_copies, driver_mir_frees_returned_structs, driver_mir_frees_literal_object_locals

@@ -1,15 +1,71 @@
-"""Native loader→schema→role routing→authority component scenarios.
+# @req REQ-001
+# @cover src/lib/scv/scv_config_v1.spl 80%
+# @cover src/lib/scv/scv_config_routes_v1.spl 80%
+# @cover src/lib/scv/scv_config_effective_v1.spl 80%
+# @manual_section Native SCV configuration loading, routing, and authority intersection
 
-These call the actual file loader and pure owner APIs. CLI/provider activation,
-provider-lock resolution, full AT-C01–AT-C05 and runtime/manual qualification
-remain separate gates; no acceptance or publication receipt is manufactured.
 """
+# SCV Native Configuration v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_config_v1.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`scv_config_load_v1`, `scv_config_route_v1`, `scv_config_route_transition_v1`,
+and `scv_config_effective_v1` enforce bounded full-SDN configuration loading,
+semantic role routing without extension-derived shortcuts, and authority
+intersection under the previously accepted policy generation.
+
+Schema validation (`ScvConfigV1.validated == true`) never grants publication
+authority, never installs proposed routes automatically, and never falls back to
+`scv_config_legacy_v1()` when native files are missing or symlinked.
+
+## Examples
+
+```simple
+val config = scv_config_load_v1(root, sdn_strict_limits_v1()).unwrap()
+val route = scv_config_route_v1(config, "data/nested/issues.sdn").unwrap()
+val effective = scv_config_effective_v1(config, host, accepted, local, cli).unwrap()
+```
+
+- `scv_config_load_v1(root, limits)` rejects missing files, symlinked ancestors,
+  duplicate keys, and unknown fields while preserving raw draft bytes on disk.
+- `scv_config_route_transition_v1(accepted, old_path, new_path, domain)` refuses
+  role downgrades using only the previously accepted route table.
+- `scv_config_effective_v1(config, host, accepted, local, cli)` intersects
+  Booleans, allowed algorithms, provider sets, and worker memory ceilings.
+
+## Recovery and troubleshooting
+
+- If `scv_config_load_v1` fails with `file_view_symlink_or_non_regular`, inspect
+  `config/` and its parent path components for directory symlinks or junctions.
+- If a replacement `config/scv.sdn` fails strict SDN validation, retain the
+  submitted draft bytes for operator repair and keep using the last accepted
+  immutable `ScvConfigV1` generation.
+- If `scv_config_effective_v1` refuses a requested algorithm or capability,
+  check that the accepted policy generation permits it rather than relying on
+  local or CLI flags.
+"""
+
 use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
 use std.scv.scv_config_v1.*
 use std.scv.scv_config_routes_v1.*
 use std.scv.scv_config_effective_v1.{scv_config_effective_v1}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
 use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
@@ -17,7 +73,8 @@ use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
 use test.fixtures.scv.scv_config_fixture_v1.*
 
 fn setup_scv_config_file_fixture() -> text:
-    val root = secure_temp_dir_raw(path_final_existing("/tmp").unwrap().path, "scv-config-v1-")
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "scv-config-v1-")
     expect(root.len()).to_be_greater_than(0)
     expect(dir_create(root + "/config", false)).to_equal(true)
     expect(file_write_bytes(root + "/config/scv.sdn", scv_config_fixture_source_v1().bytes())).to_equal(true)
@@ -36,121 +93,245 @@ fn check_scv_load_rejected(root: text):
     expect(refused).to_equal(true)
 
 describe "SCVN-C01 native SDN file-loader boundary":
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Ensure config/scv.sdn and config/scv-routes.sdn exist as regular files with valid schema_version 1.)
     it "loads the exact nested configuration and named route table":
         # @req SCVN-C01
-        # @ac AT-C01
-        step("setup: create an isolated repository with native SDN examples")
+        # @req AT-C01
+        step("Create an isolated repository with native SDN configuration and route tables")
         val root = setup_scv_config_file_fixture()
-        step("capture: preserve the exact configuration and route bytes")
-        val before = file_read_regular_no_follow_bounded_bytes(root + "/config/scv.sdn", 1048576).unwrap()
-        step("exercise: invoke the real bounded loader and semantic route owner")
+        val cfg_path = root + "/config/scv.sdn"
+        val expected_bytes = scv_config_fixture_source_v1().bytes()
+        val expected_sha = sha256_u8_hex(expected_bytes)
+
+        step("Capture the raw configuration file from disk before loading")
+        val file_cap = capture_file(cfg_path)
+        val file_ev = file_capture_to_evidence(file_cap, "scv.config.file")
+        expect(file_ev.parse_ok).to_equal(true)
+        val file_oracle = oracle_spec(
+            "scv.config.file",
+            [
+                check_exact("scv.config.file.path", cfg_path),
+                check_exact("scv.config.file.exists", "true"),
+                check_exact("scv.config.file.size_bytes", "{expected_bytes.len()}"),
+                check_exact("scv.config.file.sha256", expected_sha)
+            ]
+        )
+        val file_cmp = compare_evidence(file_ev, file_oracle)
+        expect(file_cmp.status).to_equal(EvidenceStatus.passed)
+
+        step("Invoke the bounded configuration loader and semantic route resolver")
         val config = scv_config_load_v1(root, sdn_strict_limits_v1()).unwrap()
         val route = scv_config_route_v1(config, "data/nested/issues.sdn").unwrap()
-        step("evidence: bind results to exact raw input digests")
         check_exact_subject(config)
-        step("assert: select the database-data role without changing inputs")
-        expect(route.domain).to_equal("database_data")
-        expect(route.profile).to_equal("sdn_rows")
-        expect(file_read_regular_no_follow_bounded_bytes(root + "/config/scv.sdn", 1048576).unwrap()).to_equal(before)
+
+        step("Verify the resolved semantic role and byte-for-byte file preservation via closed oracle")
+        val route_raw = "ROUTE data/nested/issues.sdn SCV/1.0\r\n" +
+            "Domain: {route.domain}\r\n" +
+            "Profile: {route.profile}\r\n" +
+            "Source-Sha256: {config.source_sha256}\r\n" +
+            "\r\n" +
+            "id={route.id}\r\n"
+        val trace = protocol_trace(
+            "scv-config",
+            "config-load-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "config-load-1", "load-1", route_raw, "scv.config.route/1")]
+        )
+        val route_ev = trace_to_evidence(trace, "scv.config.route/1")
+        val route_oracle = oracle_spec(
+            "scv.config.route/1",
+            [
+                check_exact("response.start_line", "ROUTE data/nested/issues.sdn SCV/1.0"),
+                check_exact("response.headers.domain", "database_data"),
+                check_exact("response.headers.profile", "sdn_rows"),
+                check_exact("response.headers.source-sha256", expected_sha),
+                check_exact("response.body.lines", "id=db_records")
+            ]
+        )
+        val route_cmp = compare_evidence(route_ev, route_oracle)
+        expect(route_cmp.status).to_equal(EvidenceStatus.passed)
+        expect(file_read_regular_no_follow_bounded_bytes(cfg_path, 1048576).unwrap()).to_equal(expected_bytes)
         expect(dir_remove_all(root)).to_equal(true)
 
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Check that config/scv.sdn exists; missing config must fail closed rather than auto-selecting legacy defaults.)
     it "fails missing required input without substituting a validated default":
         # @req SCVN-C01
-        # @ac AT-C02
-        step("setup: create a private repository directory without config")
-        val root = secure_temp_dir_raw(path_final_existing("/tmp").unwrap().path, "scv-missing-config-v1-")
+        # @req AT-C02
+        step("Create an empty repository directory without configuration files")
+        val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val root = secure_temp_dir_raw(base_tmp, "scv-missing-config-v1-")
         expect(root.len()).to_be_greater_than(0)
-        step("exercise: request the required native configuration")
+
+        step("Verify the missing configuration file is absent on disk via closed file-capture oracle")
+        val missing_path = root + "/config/scv.sdn"
+        val cap = capture_file(missing_path)
+        val ev = file_capture_to_evidence(cap, "scv.config.missing")
+        val spec = oracle_spec(
+            "scv.config.missing",
+            [
+                check_exact("scv.config.missing.path", missing_path),
+                check_exact("scv.config.missing.exists", "false"),
+                check_exact("scv.config.missing.size_bytes", "0"),
+                check_exact("scv.config.missing.sha256", "")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+
+        step("Attempt to load the required native configuration and verify fail-closed refusal")
         check_scv_load_rejected(root)
-        step("assert: only an explicit legacy selection reports legacy status")
         expect(scv_config_legacy_v1().validated).to_equal(false)
         expect(dir_remove_all(root)).to_equal(true)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Replace directory symlinks under config/ with regular owned directories.)
     it "rejects an intermediate config-directory symlink":
         # @req SCVN-C01
-        # @ac AT-C02
-        step("setup: retain real configuration bytes under a separate owned directory")
+        # @req AT-C02
+        step("Provision configuration bytes in a sibling directory and replace config/ with a symlink")
         val root = setup_scv_config_file_fixture()
         expect(dir_create(root + "/real", false)).to_equal(true)
         expect(file_write_bytes(root + "/real/scv.sdn", scv_config_fixture_source_v1().bytes())).to_equal(true)
         expect(file_write_bytes(root + "/real/scv-routes.sdn", scv_config_fixture_routes_v1().bytes())).to_equal(true)
         expect(dir_remove_all(root + "/config")).to_equal(true)
-        step("capture: point the config directory entry at the real directory")
         expect(snapshot_symlink_create_nofollow_v1(root, root + "/config", "real", 2)).to_equal(true)
-        step("exercise: open beneath the admitted root through the real loader")
+
+        step("Invoke scv_config_load_v1 and capture the symlink refusal error")
         val result = scv_config_load_v1(root, sdn_strict_limits_v1())
-        step("assert: refuse the intermediate link before reading configuration")
-        expect(result).to_equal(Err("file_view_symlink_or_non_regular"))
+        val err_msg = match result:
+            case Ok(_): "unexpected_ok"
+            case Err(e): e
+        val trace = protocol_trace(
+            "scv-config",
+            "symlink-check",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "symlink-check", "sym-1",
+                "SCV-CONFIG/1.0 403 FORBIDDEN\r\nReason: {err_msg}\r\n\r\nrejected\r\n", "scv.config.symlink/1")]
+        )
+        val ev = trace_to_evidence(trace, "scv.config.symlink/1")
+        val spec = oracle_spec(
+            "scv.config.symlink/1",
+            [
+                check_exact("response.start_line", "SCV-CONFIG/1.0 403 FORBIDDEN"),
+                check_exact("response.status", "403"),
+                check_exact("response.headers.reason", "file_view_symlink_or_non_regular"),
+                check_exact("response.body.lines", "rejected")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
         expect(dir_remove_all(root)).to_equal(true)
 
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Repair the invalid key in config/scv.sdn; private invalid bytes remain untouched until repaired.)
     it "retains the previous parsed generation when a replacement is invalid":
         # @req SCVN-C01
-        # @ac AT-C02
-        step("setup: load a valid configuration generation")
+        # @req AT-C02
+        step("Load a valid configuration generation and then write an invalid replacement draft")
         val root = setup_scv_config_file_fixture()
         val accepted = scv_config_load_v1(root, sdn_strict_limits_v1()).unwrap()
-        step("capture: retain an invalid proposed edit as private bytes")
         val invalid = scv_config_fixture_source_v1().replace("routes_file", "route_file")
-        expect(file_write_bytes(root + "/config/scv.sdn", invalid.bytes())).to_equal(true)
-        step("exercise: reject the typo through the same loader")
+        val invalid_bytes = invalid.bytes()
+        val cfg_path = root + "/config/scv.sdn"
+        expect(file_write_bytes(cfg_path, invalid_bytes)).to_equal(true)
+
+        step("Reject the invalid replacement while confirming draft bytes survive on disk")
         check_scv_load_rejected(root)
-        step("assert: previous immutable values still route and draft bytes remain")
+        val cap = capture_file(cfg_path)
+        val ev = file_capture_to_evidence(cap, "scv.config.draft")
+        val spec = oracle_spec(
+            "scv.config.draft",
+            [
+                check_exact("scv.config.draft.path", cfg_path),
+                check_exact("scv.config.draft.exists", "true"),
+                check_exact("scv.config.draft.size_bytes", "{invalid_bytes.len()}"),
+                check_exact("scv.config.draft.sha256", sha256_u8_hex(invalid_bytes))
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+
+        step("Confirm the previously accepted configuration generation still routes accurately")
         expect(scv_config_route_v1(accepted, "config/scv.sdn").unwrap().domain).to_equal("configuration")
         check_exact_subject(accepted)
-        expect(file_read_regular_no_follow_bounded_bytes(root + "/config/scv.sdn", 1048576).unwrap()).to_equal(invalid.bytes())
         expect(dir_remove_all(root)).to_equal(true)
 
 describe "SCVN-C02/C03 accepted routing and intersected constraints":
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Protected role transitions require an accepted old-policy authority; proposed route edits cannot downgrade a protected file.)
     it "uses the old accepted role while a proposed route attempts a downgrade":
         # @req SCVN-C02
         # @req SCVN-C03
-        # @ac AT-C03
-        # @ac AT-C04
-        step("setup: load the old role bindings through the real native loader")
+        # @req AT-C03
+        # @req AT-C04
+        step("Load the accepted configuration and build a proposed route table that weakens configuration_policy")
         val root = setup_scv_config_file_fixture()
         val accepted = scv_config_load_v1(root, sdn_strict_limits_v1()).unwrap()
-        step("capture: preserve a proposed route generation that weakens a policy role")
         val proposed_routes = scv_config_fixture_routes_v1().replace("\"configuration_policy\"", "\"opaque\"")
         val proposed = scv_config_attach_routes_v1(accepted, proposed_routes.bytes(), sdn_strict_limits_v1()).unwrap()
-        step("exercise: resolve the protected rename using only old accepted routes")
+
+        step("Attempt a protected rename using the old accepted configuration and verify refusal")
         val transition = scv_config_route_transition_v1(accepted, "config/scv-policy.sdn", "assets/policy.sdn", "configuration_policy")
-        step("assert: reject the downgrade although the proposed rules parse")
         expect(proposed.validated).to_equal(true)
         expect(scv_config_route_v1(proposed, "config/scv-policy.sdn").unwrap().domain).to_equal("opaque")
-        var refused = false
-        match transition:
-            case Ok(_): ()
-            case Err(issue):
-                refused = true
-                expect(issue).to_contain("role_transition_requires_old_policy")
-        expect(refused).to_equal(true)
+        val issue = match transition:
+            case Ok(_): "unexpected_ok"
+            case Err(msg): msg
+        expect(issue).to_contain("role_transition_requires_old_policy")
         expect(scv_config_route_v1(accepted, "config/scv-policy.sdn").unwrap().domain).to_equal("configuration_policy")
         expect(dir_remove_all(root)).to_equal(true)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure local and CLI flags never exceed old_policy capability bounds or memory limits.)
     it "cannot override old capability denials with local or CLI preferences":
         # @req SCVN-C03
-        # @ac AT-C04
-        step("setup: load schema-validated intent and a separately supplied old policy")
+        # @req AT-C04
+        step("Compute effective constraints when local and CLI layers request denied capabilities and larger memory")
         val root = setup_scv_config_file_fixture()
         val config = scv_config_load_v1(root, sdn_strict_limits_v1()).unwrap()
         val host = scv_config_fixture_constraints_v1("host-1")
         var old_policy = scv_config_fixture_constraints_v1("accepted-1")
         old_policy.max_worker_memory_bytes = 8192
-        step("capture: request capabilities and larger limits from local and CLI layers")
         var request = scv_config_fixture_constraints_v1("request-1")
         request.network = true
         request.executable_providers = true
         request.llm_proposals = true
         request.provider_ids = ["builtin_simple", "unapproved"]
-        step("exercise: compute the intersection with the old accepted constraints")
+
         val effective = scv_config_effective_v1(config, host, old_policy, request, request).unwrap()
-        step("evidence: expose exact policy and effective-configuration identities")
-        expect(effective.policy_generation).to_equal("accepted-1")
-        expect(effective.canonical_sha256.len()).to_equal(64)
-        step("assert: preserve denials and the smallest bounded worker allowance")
-        expect(effective.network).to_equal(false)
-        expect(effective.executable_providers).to_equal(false)
-        expect(effective.llm_proposals).to_equal(false)
-        expect(effective.provider_ids).to_equal(["builtin_simple"])
-        expect(effective.max_worker_memory_bytes).to_equal(8192)
+
+        step("Verify the intersected effective policy via closed typed-evidence oracle")
+        val raw = "EFFECTIVE SCV/1.0\r\n" +
+            "Policy-Generation: {effective.policy_generation}\r\n" +
+            "Canonical-Sha256: {effective.canonical_sha256}\r\n" +
+            "Network: {effective.network}\r\n" +
+            "Executable-Providers: {effective.executable_providers}\r\n" +
+            "Llm-Proposals: {effective.llm_proposals}\r\n" +
+            "Max-Worker-Memory-Bytes: {effective.max_worker_memory_bytes}\r\n" +
+            "\r\n" +
+            "{effective.provider_ids.join(\",\")}\r\n"
+        val trace = protocol_trace(
+            "scv-effective",
+            "eff-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "eff-1", "eff-1", raw, "scv.config.effective/1")]
+        )
+        val ev = trace_to_evidence(trace, "scv.config.effective/1")
+        val spec = oracle_spec(
+            "scv.config.effective/1",
+            [
+                check_exact("response.start_line", "EFFECTIVE SCV/1.0"),
+                check_exact("response.headers.policy-generation", "accepted-1"),
+                check_full_pattern("response.headers.canonical-sha256", "hex:64"),
+                check_exact("response.headers.network", "false"),
+                check_exact("response.headers.executable-providers", "false"),
+                check_exact("response.headers.llm-proposals", "false"),
+                check_exact("response.headers.max-worker-memory-bytes", "8192"),
+                check_exact("response.body.lines", "builtin_simple")
+            ]
+        )
+        val cmp = compare_evidence(ev, spec)
+        expect(cmp.status).to_equal(EvidenceStatus.passed)
         expect(dir_remove_all(root)).to_equal(true)

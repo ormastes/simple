@@ -1,0 +1,87 @@
+# JS engine call depth, checked against Chromium as the oracle: runaway
+# recursion throws a catchable RangeError ("Maximum call stack size
+# exceeded") instead of reaching the host interpreter's recursion limit,
+# which aborts the whole process. After the throw the engine keeps working.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    run_js_tier(source, true)
+
+# Run `source` with the bytecode tier on or off and return global `r` as text.
+fn run_js_tier(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-call-depth-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            var cache = interpreter.bytecode
+            cache.enabled = bytecode
+            interpreter.bytecode = cache
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS call depth limit":
+    it "throws a catchable RangeError for unbounded recursion":
+        expect(run_js("function f() { return f(); } var r; try { f(); r = 'no'; } catch (e) { r = String(e); } function g(n) { return n <= 0 ? 0 : 1 + g(n - 1); } r = r + '|' + g(30);")).to_equal("RangeError: Maximum call stack size exceeded|30")
+
+    it "throws RangeError for a self-referential toString":
+        expect(run_js("var a = [1]; a.toString = function() { return '' + this; }; var r; try { r = '' + a; } catch (e) { r = String(e); }")).to_equal("RangeError: Maximum call stack size exceeded")
+
+    it "throws RangeError, not a host abort, for deeply nested expressions per call":
+        val heavy = "function f(n) { return n <= 0 ? 0 : (1 + (1 + (1 + (1 + (1 + (1 + f(n - 1))))))); } "
+        # On the tree-walker each JS call is several host frames deep, so 60
+        # calls of this body must end in a RangeError. On the bytecode tier
+        # the same call fits and gives Chromium's answer.
+        expect(run_js_tier(heavy + "var r; try { r = String(f(60)); } catch (e) { r = String(e); }", false)).to_equal("RangeError: Maximum call stack size exceeded")
+        expect(run_js_tier(heavy + "var r; try { r = String(f(60)); } catch (e) { r = String(e); }", true)).to_equal("360")
+        expect(run_js(heavy + "var r = String(f(20));")).to_equal("120")
+
+    it "keeps 100-deep recursion working":
+        expect(run_js("function f(n) { return n <= 0 ? 0 : 1 + f(n - 1); } var r = String(f(100));")).to_equal("100")
+        expect(run_js("function build(n) {{ return n <= 0 ? null : {{v: n, next: build(n - 1)}}; }} function len(l) {{ return l ? 1 + len(l.next) : 0; }} var r = String(len(build(100)));")).to_equal("100")
+
+    it "runs finally blocks and keeps counters intact after a caught RangeError":
+        val tail = r" var r; try { f(0); } catch (e) { r = (typeof c) + (typeof k) + (c === k) + (c > 0); }"
+        expect(run_js(r"var c = 0; var k = 0; function f(n) { c = c + 1; try { return f(n + 1); } finally { k = k + 1; } }" + tail)).to_equal("numbernumbertruetrue")
+        expect(run_js(r"var c = 0; var k = 0; function f(n) { c++; try { return f(n + 1); } finally { k++; } }" + tail)).to_equal("numbernumbertruetrue")
+
+    it "runs every finally statement after a return":
+        expect(run_js(r"var k = 0; function f() { try { return 5; } finally { k = k + 1; k = k + 1; } } var v = f(); var r = v + '/' + k;")).to_equal("5/2")
+
+    it "starts a new script at depth zero after one ended in an error":
+        val first = "function a(n) { return n <= 0 ? JSON.parse('{bad') : a(n - 1); } a(40);"
+        val second = "function g(n) { return n <= 0 ? 0 : 1 + g(n - 1); } var r = String(g(30));"
+        expect(run_two(first, second)).to_equal("first-err|30")
+
+# Run two scripts on one interpreter; the first is expected to end in Err.
+fn run_two(first: text, second: text) -> text:
+    val logger = JsLogger.new("js-call-depth-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    var out = ""
+    match JsParser.new(first, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): out = "first-ok"
+                Err(_): out = "first-err"
+        Err(error): return "PARSE-ERR: {error.message}"
+    match JsParser.new(second, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): out + "|" + js_to_string(v)
+                        None: out + "|<no r>"
+                Err(error): out + "|ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"

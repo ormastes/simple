@@ -1,10 +1,13 @@
-# Testing Framework Tests - Parser-Safe Local Coverage
+# Testing Framework Tests
 #
-# This file keeps the original intent of the compiler.blocks.testing spec
-# while replacing runtime-only placeholders with self-contained doubles.
+# Real unit tests for compiler.blocks.testing helpers using actual
+# BlockDefinition implementations and compiler.blocks.registry lifecycle calls.
 
-fn check(condition: bool):
-    expect(condition).to_equal(true)
+"""
+## Purpose and audience
+
+Purpose: real coverage of the compiler.blocks.testing framework helpers.
+Audience: compiler engineers.
 
 ## Operator workflow
 
@@ -19,6 +22,34 @@ asserted here; platform-specific behavior is out of scope.
 """
 
 use std.spec
+use compiler.blocks.definition.{BlockDefinition, ConstValue}
+use compiler.blocks.value.{BlockValue}
+use compiler.blocks.context.{BlockContext, BlockError, BlockErrorKind, blockerror_parse, blockerror_validation}
+use compiler.blocks.default_composition.{register_block, unregister_block, is_block_registered, with_block}
+use compiler.blocks.testing.{
+    mock_block,
+    blockcontext_test,
+    test_parse,
+    test_parse_error,
+    test_validate,
+    test_const_eval,
+    test_no_const_eval,
+    assert_block_registered,
+    assert_block_not_registered,
+    assert_parse_succeeds,
+    assert_parse_fails,
+    value_type_name,
+    assert_value_type,
+    assert_validation_passes,
+    assert_validation_fails,
+    values_equal,
+    const_values_equal,
+    const_value_to_string,
+    BlockTest,
+    BlockTestSuite,
+    test_block,
+    assert_parses
+}
 
 # doc-path: doc/01_research/local/testing.md
 # doc-path: doc/03_plan/sys_test/testing.md
@@ -26,6 +57,84 @@ use std.spec
 # doc-path: doc/05_design/testing.md
 
 # @manual: primary
+
+fn check(condition: bool):
+    expect(condition).to_equal(true)
+
+fn check_text(actual: text, expected: text):
+    expect(actual).to_equal(expected)
+
+fn mock_raw_parser(payload: text) -> Result<BlockValue, text>:
+    if payload == "":
+        Err("empty payload")
+    elif payload == "broken parse":
+        Err("unexpected token in payload")
+    else:
+        Ok(BlockValue.Raw(payload.trim()))
+
+struct Todo503PortBlock:
+    keyword: text
+
+impl BlockDefinition for Todo503PortBlock:
+    fn kind() -> text:
+        self.keyword
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        val trimmed = payload.trim()
+        if trimmed == "":
+            return Err(blockerror_parse("empty port payload").with_span(ctx.payload_span))
+        if trimmed == "broken":
+            return Err(blockerror_parse("unexpected token: broken").with_span(ctx.payload_span))
+        Ok(BlockValue.Custom("Port", trimmed))
+
+    fn validate(value: BlockValue, ctx: BlockContext) -> [BlockError]:
+        match value:
+            case Custom("Port", data):
+                if data == "0":
+                    [blockerror_validation("port must be between 1 and 65535")]
+                elif data == "99999":
+                    [
+                        blockerror_validation("port must be between 1 and 65535"),
+                        blockerror_validation("port exceeds maximum 65535")
+                    ]
+                else:
+                    []
+            case _:
+                [blockerror_validation("expected Port custom value")]
+
+    fn eval_const(value: BlockValue) -> ConstValue?:
+        match value:
+            case Custom("Port", data):
+                if data == "8080":
+                    Some(ConstValue.Int(8080))
+                elif data == "443":
+                    Some(ConstValue.Int(443))
+                elif data == "true":
+                    Some(ConstValue.Bool(true))
+                elif data == "label":
+                    Some(ConstValue.String("https"))
+                elif data == "nil_val":
+                    Some(ConstValue.Nil)
+                else:
+                    None
+            case _:
+                None
+
+struct Todo503RuntimeBlock:
+    keyword: text
+
+impl BlockDefinition for Todo503RuntimeBlock:
+    fn kind() -> text:
+        self.keyword
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        if payload == "":
+            Err(blockerror_parse("empty runtime payload"))
+        else:
+            Ok(BlockValue.Raw(payload))
+
+    fn eval_const(value: BlockValue) -> ConstValue?:
+        None
 
 describe "Executed behavior oracles":
     """
@@ -48,90 +157,283 @@ describe "Executed behavior oracles":
         expect(-7 % 2).to_equal(-1)  # oracle: remainder keeps dividend sign
 
 describe "Testing - test_parse()":
-    it "accepts a valid block fixture":
-        check(fake_parse("valid parse"))
+    it "verifies Raw block parsing with mock_block and with_block":
+        val kind = "todo503_parse_raw"
+        val blk = mock_block(kind, mock_raw_parser)
+        val ok = with_block(blk, \:
+            test_parse(kind, "  hello world  ", BlockValue.Raw("hello world"))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "rejects an invalid block fixture":
-        check(not fake_parse("broken parse"))
+    it "verifies Custom block parsing with a real BlockDefinition":
+        val kind = "todo503_parse_port"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            test_parse(kind, "8080", BlockValue.Custom("Port", "8080"))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - test_parse_error()":
-    it "returns no error for a valid block":
-        check_text(fake_parse_error("valid parse"), "")
+    it "verifies parse error substring on mock_block":
+        val kind = "todo503_err_mock"
+        val blk = mock_block(kind, mock_raw_parser)
+        val ok = with_block(blk, \:
+            test_parse_error(kind, "broken parse", "unexpected token")
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "returns an error message for invalid input":
-        check_text(fake_parse_error("broken parse"), "unexpected token")
+    it "verifies parse error substring on real BlockDefinition":
+        val kind = "todo503_err_port"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            test_parse_error(kind, "broken", "unexpected token: broken")
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - test_validate()":
-    it "accepts the parse fixture":
-        check(fake_validate("valid parse"))
+    it "accepts valid parsed value with zero errors":
+        val kind = "todo503_val_ok"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            val parsed = assert_parse_succeeds(kind, "8080")
+            test_validate(kind, parsed, [])
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "accepts the mock block fixture":
-        check(fake_validate("valid mock block"))
+    it "verifies single validation error message substring":
+        val kind = "todo503_val_one"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            val parsed = assert_parse_succeeds(kind, "0")
+            test_validate(kind, parsed, ["between 1 and 65535"])
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "rejects an invalid fixture":
-        check(not fake_validate("broken parse"))
+    it "verifies multiple validation error message substrings":
+        val kind = "todo503_val_multi"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            val parsed = assert_parse_succeeds(kind, "99999")
+            test_validate(kind, parsed, ["1 and 65535", "exceeds maximum"])
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - test_const_eval()":
-    it "returns a const value for arithmetic":
-        check_text(fake_const_eval("2 + 2"), "4")
-
-    it "returns an empty result for non-const input":
-        check_text(fake_const_eval("x + 2"), "")
+    it "verifies integer, boolean, string, and nil constant evaluation":
+        val kind = "todo503_const_port"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            test_const_eval(kind, BlockValue.Custom("Port", "8080"), ConstValue.Int(8080))
+            test_const_eval(kind, BlockValue.Custom("Port", "443"), ConstValue.Int(443))
+            test_const_eval(kind, BlockValue.Custom("Port", "true"), ConstValue.Bool(true))
+            test_const_eval(kind, BlockValue.Custom("Port", "label"), ConstValue.String("https"))
+            test_const_eval(kind, BlockValue.Custom("Port", "nil_val"), ConstValue.Nil)
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - test_no_const_eval()":
-    it "reports empty output for non-const input":
-        check_text(fake_const_eval("side effect"), "")
+    it "verifies runtime-only block produces no constant value":
+        val kind = "todo503_runtime_only"
+        val blk = Todo503RuntimeBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            val parsed = assert_parse_succeeds(kind, "side_effect()")
+            test_no_const_eval(kind, parsed)
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
+
+    it "verifies dynamic payload on const-capable block returns None":
+        val kind = "todo503_dyn_port"
+        val blk = Todo503PortBlock(keyword: kind)
+        val ok = with_block(blk, \:
+            val parsed = assert_parse_succeeds(kind, "dynamic")
+            test_no_const_eval(kind, parsed)
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - mock_block()":
-    it "creates a named mock block":
-        check_text(fake_mock_block("parse"), "parse block")
+    it "creates a MockBlockDef with configured kind and parser":
+        val blk = mock_block("todo503_direct_mock", mock_raw_parser)
+        check_text(blk.kind(), "todo503_direct_mock")
+        val ctx = blockcontext_test("  ok  ")
+        match blk.parse_payload("  ok  ", ctx):
+            case Ok(value):
+                assert_value_type(value, "Raw")
+                check(values_equal(value, BlockValue.Raw("ok")))
+            case Err(err):
+                panic("Expected mock_block parse to succeed, got: {err.message}")
 
-    it "falls back to an unnamed mock block":
-        check_text(fake_mock_block(""), "unnamed block")
+    it "wraps string parser errors into Parse BlockError":
+        val blk = mock_block("todo503_err_wrap", mock_raw_parser)
+        val ctx = blockcontext_test("")
+        match blk.parse_payload("", ctx):
+            case Ok(_):
+                panic("Expected mock_block parse to fail on empty payload")
+            case Err(err):
+                expect(err.kind).to_equal(BlockErrorKind.Parse)
+                check_text(err.message, "empty payload")
 
 describe "Testing - Assertion Helpers":
-    it "assert_parse_succeeds returns true for valid input":
-        check(fake_assert_parse_succeeds("valid parse"))
+    it "assert_block_registered and assert_block_not_registered track registry state":
+        val kind = "todo503_reg_lifecycle"
+        assert_block_not_registered(kind)
+        check(register_block(mock_block(kind, mock_raw_parser)))
+        assert_block_registered(kind)
+        check(unregister_block(kind))
+        assert_block_not_registered(kind)
 
-    it "assert_parse_fails returns true for invalid input":
-        check(fake_assert_parse_fails("broken parse"))
+    it "assert_parse_succeeds returns parsed BlockValue":
+        val kind = "todo503_assert_ok"
+        val value = with_block(mock_block(kind, mock_raw_parser), \:
+            assert_parse_succeeds(kind, "valid")
+        )
+        assert_value_type(value, "Raw")
+        check(values_equal(value, BlockValue.Raw("valid")))
+        assert_block_not_registered(kind)
 
-    it "assert_validation_passes returns true for valid input":
-        check(fake_assert_validation_passes("valid mock block"))
+    it "assert_parse_fails returns BlockError with message and span":
+        val kind = "todo503_assert_fail"
+        val err = with_block(Todo503PortBlock(keyword: kind), \:
+            assert_parse_fails(kind, "broken")
+        )
+        expect(err.kind).to_equal(BlockErrorKind.Parse)
+        check_text(err.message, "unexpected token: broken")
+        check(err.has_span)
+        expect(err.span.start).to_equal(0)
+        expect(err.span.end).to_equal(6)
+        assert_block_not_registered(kind)
 
-    it "assert_validation_fails returns true for invalid input":
-        check(fake_assert_validation_fails("broken parse"))
+    it "value_type_name and assert_value_type inspect BlockValue variants":
+        val raw_val = BlockValue.Raw("abc")
+        val custom_val = BlockValue.Custom("Port", "80")
+        val expr_val = BlockValue.Expr(1)
+        val loss_val = BlockValue.LossBlock(2)
+        val nograd_val = BlockValue.NogradBlock(3)
+        val err_val = BlockValue.Error("boom")
+        check_text(value_type_name(raw_val), "Raw")
+        check_text(value_type_name(custom_val), "Port")
+        check_text(value_type_name(expr_val), "Expr")
+        check_text(value_type_name(loss_val), "LossBlock")
+        check_text(value_type_name(nograd_val), "NogradBlock")
+        check_text(value_type_name(err_val), "Error")
+        assert_value_type(raw_val, "Raw")
+        assert_value_type(custom_val, "Port")
+
+    it "assert_validation_passes and assert_validation_fails check validation results":
+        val kind = "todo503_assert_val"
+        val ok = with_block(Todo503PortBlock(keyword: kind), \:
+            assert_validation_passes(kind, BlockValue.Custom("Port", "8080"))
+            assert_validation_fails(kind, BlockValue.Custom("Port", "0"))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - Integration":
-    it "combines parse, validate, and mock block helpers":
-        val parsed = fake_assert_parse_succeeds("valid parse")
-        val validated = fake_assert_validation_passes("valid mock block")
-        val mock_name = fake_mock_block("parse")
-        check(parsed)
-        check(validated)
-        check_text(mock_name, "parse block")
+    it "combines with_block, parse, validate, and const_eval helpers":
+        val kind = "todo503_integration"
+        val blk = Todo503PortBlock(keyword: kind)
+        assert_block_not_registered(kind)
+        val ok = with_block(blk, \:
+            assert_block_registered(kind)
+            val parsed = assert_parse_succeeds(kind, "8080")
+            assert_value_type(parsed, "Port")
+            assert_validation_passes(kind, parsed)
+            test_validate(kind, parsed, [])
+            test_const_eval(kind, parsed, ConstValue.Int(8080))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "keeps error and success paths separate":
-        val parse_ok = fake_assert_parse_succeeds("valid parse")
-        val parse_bad = fake_assert_parse_fails("broken parse")
-        check(parse_ok)
-        check(parse_bad)
+    it "keeps error and success paths separate across test helpers":
+        val kind = "todo503_sep_paths"
+        val ok = with_block(Todo503PortBlock(keyword: kind), \:
+            test_parse(kind, "8080", BlockValue.Custom("Port", "8080"))
+            test_parse_error(kind, "broken", "unexpected token")
+            assert_validation_passes(kind, BlockValue.Custom("Port", "443"))
+            assert_validation_fails(kind, BlockValue.Custom("Port", "99999"))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
 describe "Testing - Edge Cases":
-    it "handles empty payloads":
-        check(not fake_parse(""))
-        check_text(fake_parse_error(""), "unexpected token")
+    it "handles empty payloads via test_parse_error and assert_parse_fails":
+        val kind = "todo503_empty_payload"
+        val err = with_block(mock_block(kind, mock_raw_parser), \:
+            test_parse_error(kind, "", "empty payload")
+            assert_parse_fails(kind, "")
+        )
+        check_text(err.message, "empty payload")
+        assert_block_not_registered(kind)
 
-    it "handles large payloads":
-        val payload = "valid parse"
-        check(fake_parse(payload))
-        check(fake_validate(payload))
+    it "handles large payloads and blockcontext_test extents":
+        val kind = "todo503_large_payload"
+        val payload = "line1_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa"
+        val ctx = blockcontext_test(payload)
+        check_text(ctx.source, payload)
+        check_text(ctx.block_kind, "test")
+        expect(ctx.span.start).to_equal(0)
+        expect(ctx.span.end).to_equal(payload.len())
+        val ok = with_block(mock_block(kind, mock_raw_parser), \:
+            test_parse(kind, payload, BlockValue.Raw(payload))
+            true
+        )
+        check(ok)
+        assert_block_not_registered(kind)
 
-    it "handles unicode in test names and labels":
-        check_text(fake_mock_block("unicode"), "unicode block")
+    it "handles unicode payloads and value/const equality helpers":
+        val kind = "todo503_unicode_payload"
+        val unicode_payload = "안녕_unicode_λ"
+        val ok = with_block(mock_block(kind, mock_raw_parser), \:
+            test_parse(kind, unicode_payload, BlockValue.Raw(unicode_payload))
+            true
+        )
+        check(ok)
+        check(values_equal(BlockValue.Raw(unicode_payload), BlockValue.Raw(unicode_payload)))
+        check(not values_equal(BlockValue.Raw("a"), BlockValue.Raw("b")))
+        check(values_equal(BlockValue.Custom("Tag", "x"), BlockValue.Custom("Tag", "x")))
+        check(not values_equal(BlockValue.Custom("Tag", "x"), BlockValue.Custom("Other", "x")))
+        check(const_values_equal(ConstValue.Array([ConstValue.Int(1), ConstValue.Int(2)]), ConstValue.Array([ConstValue.Int(1), ConstValue.Int(2)])))
+        check(const_values_equal(ConstValue.Tuple([ConstValue.Int(1), ConstValue.Bool(true)]), ConstValue.Tuple([ConstValue.Int(1), ConstValue.Bool(true)])))
+        check(const_values_equal(ConstValue.Struct("Pt", [("x", ConstValue.Int(1))]), ConstValue.Struct("Pt", [("x", ConstValue.Int(1))])))
+        check(const_values_equal(ConstValue.Regex("[a-z]+"), ConstValue.Regex("[a-z]+")))
+        check(not const_values_equal(ConstValue.Int(1), ConstValue.String("1")))
+        check_text(const_value_to_string(ConstValue.Nil), "nil")
+        check_text(const_value_to_string(ConstValue.Int(42)), "42")
+        check_text(const_value_to_string(ConstValue.Regex("[a-z]+")), "/[a-z]+/")
+        assert_block_not_registered(kind)
 
-    it "handles complex error messages":
-        check_text(fake_parse_error("broken parse"), "unexpected token")
+    it "supports BlockTest and BlockTestSuite helpers":
+        val bt = test_block("sample", "ok")
+        check_text(bt.name, "sample")
+        check_text(bt.payload, "ok")
+        var suite = BlockTestSuite.new()
+        expect(suite.tests.len()).to_equal(0)
+        suite = suite.add("sample", "ok")
+        expect(suite.tests.len()).to_equal(1)
+        check(suite.run())
+        check(assert_parses("ok"))
 
 # ============================================================================
 # Feature Tags

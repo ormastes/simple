@@ -1,0 +1,172 @@
+# JS engine execution-step watchdog, checked against Chromium as the oracle:
+# a long but finite script runs to completion (Chromium has no step cap), and
+# a script that exhausts the watchdog budget fails with a visible RangeError
+# instead of returning Ok with its later statements silently skipped.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn run_js_budget_bc(source: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            var cache = interpreter.bytecode
+            cache.enabled = true
+            interpreter.bytecode = cache
+            if budget > 0:
+                interpreter.execution_step_budget = budget
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `source` with the default budget (`budget` <= 0) or a small one, and
+# return global `r` as text.
+fn run_js_budget(source: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            if budget > 0:
+                interpreter.execution_step_budget = budget
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Exhaust a small budget, then run a second script on the same interpreter.
+fn run_js_after_exhaustion() -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    interpreter.execution_step_budget = 2000
+    var first = "<first ok>"
+    match JsParser.new("var n = 0; while (true) { n = n + 1; }", logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): first = "<first ok>"
+                Err(error): first = "ERR"
+        Err(error): first = "PARSE-ERR"
+    match JsParser.new("var r = 'second:' + (1 + 2);", logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): first + " " + js_to_string(v)
+                        None: first + " <no r>"
+                Err(error): first + " ERR2: {error.message}"
+        Err(error): first + " PARSE-ERR2"
+
+# Run `source` on `interpreter`: "ok" or the error text.
+fn exec_js(interpreter: JsInterpreter, logger: JsLogger, source: text) -> text:
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): "ok"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn global_text(interpreter: JsInterpreter, name: text) -> text:
+    match interpreter.lookup_global_value(name):
+        Some(v): js_to_string(v)
+        None: "<unset>"
+
+# Run `first` under `budget`, then `second` on the same interpreter; returns
+# "ERR" or "OK" for the first script and global `r` after the second.
+fn run_js_two(first: text, second: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    interpreter.execution_step_budget = budget
+    val head = if exec_js(interpreter, logger, first) == "ok": "OK" else: "ERR"
+    val tail = exec_js(interpreter, logger, second)
+    head + " " + global_text(interpreter, "r")
+
+describe "JS execution step watchdog":
+    it "runs a 20,000-iteration for loop to completion and sets later globals":
+        expect(run_js_budget("var s = 0; for (var i = 0; i < 20000; i++) { s = s + i; } var r = String(s);", 0)).to_equal("199990000")
+
+    it "runs more than 100,000 iterations of one for loop":
+        expect(run_js_budget("var n = 0; for (var i = 0; i < 120000; i++) { n = i; } var r = String(n) + ':' + String(i);", 0)).to_equal("119999:120000")
+
+    it "runs more than 100,000 iterations of one while loop":
+        expect(run_js_budget("var i = 0; while (i < 120000) { i = i + 1; } var r = String(i);", 0)).to_equal("120000")
+
+    it "reports an exhausted budget as a RangeError, not as a successful script":
+        expect(run_js_budget("var r = 'before'; while (true) { } r = 'after';", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "does not let try/catch swallow an exhausted budget":
+        expect(run_js_budget("var r = 'before'; try { for (;;) { } } catch (e) { r = 'caught'; } r = 'after';", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "reports exhaustion inside a called function":
+        expect(run_js_budget("function spin() { var k = 0; while (true) { k = k + 1; } return k; } var r = 'before'; r = String(spin());", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "starts the next script with a fresh budget":
+        expect(run_js_after_exhaustion()).to_equal("ERR second:3")
+
+    it "stores nothing computed after the budget ran out":
+        # Consecutive budgets stop the loop at every point of `n = n + 1`.
+        var bad = ""
+        var budget = 2000
+        while budget < 2012:
+            val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+            val interpreter = JsInterpreter.new(logger)
+            interpreter.execution_step_budget = budget
+            match JsParser.new("var n = 0; while (true) { n = n + 1; }", logger).parse_program():
+                Ok(statements):
+                    val stopped = interpreter.execute(statements)
+                    if stopped.is_ok():
+                        bad = bad + " ok@{budget}"
+                Err(error): bad = bad + " parse@{budget}"
+            match JsParser.new("var r = '' + (n === n && n > 0);", logger).parse_program():
+                Ok(statements):
+                    val checked = interpreter.execute(statements)
+                    match interpreter.lookup_global_value("r"):
+                        Some(v):
+                            if js_to_string(v) != "true":
+                                bad = bad + " n@{budget}"
+                        None: bad = bad + " no-r@{budget}"
+                Err(error): bad = bad + " parse2@{budget}"
+            budget = budget + 1
+        expect(bad).to_equal("")
+
+    it "stops unbounded empty call loops at the execution step limit without charging released scopes":
+        expect(run_js_two("function f() { } var n = 0; while (true) { f(); n = n + 1; }", "var r = '' + (n > 5000);", 100000)).to_equal("ERR true")
+        # At 20 steps per retained scope, 2,000,000 steps would stop well below 100,000 calls;
+        # released frames do not pay JS_SCOPE_STEP_COST, so 180,000 calls complete cleanly.
+        expect(run_js_budget_bc("function f() { } var n = 0; while (n < 180000) { f(); n = n + 1; } var r = String(n);", 2000000)).to_equal("180000")
+
+    it "charges each retained scope so calls cannot outgrow the budget":
+        # Each call returns a closure, so its frame stays: 100,000 steps at 20
+        # steps per scope is under 5,000 calls.
+        expect(run_js_two("function f() { return function() { }; } var n = 0; while (true) { f(); n = n + 1; }", "var r = '' + (n > 1000 && n < 5000);", 100000)).to_equal("ERR true")
+
+    it "gives each timer callback its own budget":
+        val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+        val interpreter = JsInterpreter.new(logger)
+        interpreter.execution_step_budget = 5000
+        expect(exec_js(interpreter, logger, "var a = 0; var b = 0; setTimeout(function() { while (true) { a = a + 1; } }, 0); setTimeout(function() { b = 7; }, 0);")).to_equal("ok")
+        expect(interpreter.drain_due_timers(1000)).to_equal(2)
+        expect(exec_js(interpreter, logger, "var r = '' + (a > 0) + ':' + b;")).to_equal("ok")
+        expect(global_text(interpreter, "r")).to_equal("true:7")
+
+    it "keeps running after a promise callback exhausts the budget":
+        val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+        val interpreter = JsInterpreter.new(logger)
+        interpreter.execution_step_budget = 5000
+        expect(exec_js(interpreter, logger, "var p = 0; var t = 0; Promise.resolve(1).then(function() { while (true) { p = p + 1; } }); setTimeout(function() { t = 3; }, 0);")).to_equal("ok")
+        val drained = interpreter.drain_pending_microtasks()
+        expect(interpreter.drain_due_timers(1000)).to_equal(1)
+        expect(exec_js(interpreter, logger, "function g(k) { return k <= 0 ? 0 : 1 + g(k - 1); } var r = '' + (p > 0) + ':' + t + ':' + g(50);")).to_equal("ok")
+        expect(global_text(interpreter, "r")).to_equal("true:3:50")

@@ -1,8 +1,8 @@
 # Windows Docker process lifecycle and recovery
 
-Status: NOT_RUN. Authored manual mirror of
-`test/03_system/app/orchestrator/feature/windows_docker_process_runtime_spec.spl`.
-No admitted SPipe/docgen/sspec-maintain or Windows execution occurred.
+Status: **PASS (30/30, Rust bootstrap seed interpreter)**. Executed mirror of
+`test/03_system/app/orchestrator/feature/windows_docker_process_runtime_spec.spl`
+on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; admitted SPipe/docgen/sspec-maintain and live native Windows execution remain pending. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 Requirements: REQ-WDP-001, REQ-WDP-002, REQ-WDP-004, REQ-WDP-005, REQ-WDP-006.
 All observations below are scripted fixtures matched by operation, executable and

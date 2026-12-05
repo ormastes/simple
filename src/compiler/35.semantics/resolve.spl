@@ -24,7 +24,11 @@ use compiler.semantics.resolve_strategies.*
 # callers import this leaf directly (the bootstrap driver does), which leaves
 # the extension calls as unresolved linker symbols.
 use compiler.semantics.resolve_lookup_helpers.*
+use compiler.semantics.perf_facts.column_field_identity.{bind_column_field_path}
+use compiler.semantics.perf_facts.u32_range_field_identity.{bind_local_u32_range_predicate, range_rebound_expression}
+use compiler.hir.hir_definitions.{HirStruct}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
+use compiler.hir.function_cold_attrs_v1.{cold_verification_contract_v1, cold_with_verification_contract_v1}
 
 # ============================================================================
 # Type Compatibility
@@ -163,6 +167,8 @@ class MethodResolver:
     # type recorded at its Let (declared, or inferred from the init).
     # Consulted by infer_symbol_value_type ahead of the symbol table.
     local_value_types: Dict<i64, HirType>
+    # Module-owned declarations used to bind eligible row-field identities.
+    module_structs: Dict<SymbolId, HirStruct>
 
     static fn new(symbols: SymbolTable) -> MethodResolver:
         MethodResolver(
@@ -174,7 +180,8 @@ class MethodResolver:
             current_fn_sym: None,
             module_functions: {},
             quiet: false,
-            local_value_types: {}
+            local_value_types: {},
+            module_structs: {}
         )
 
     static fn with_trait_solver(symbols: SymbolTable, solver: TraitSolver) -> MethodResolver:
@@ -188,7 +195,8 @@ class MethodResolver:
             current_fn_sym: None,
             module_functions: {},
             quiet: false,
-            local_value_types: {}
+            local_value_types: {},
+            module_structs: {}
         )
 
 fn create_trait_solver_for_resolution() -> TraitSolver:
@@ -218,7 +226,8 @@ fn create_method_resolver(symbols: SymbolTable) -> MethodResolver:
         current_fn_sym: None,
         module_functions: {},
         quiet: false,
-        local_value_types: {}
+        local_value_types: {},
+        module_structs: {}
     )
 
 impl MethodResolver:
@@ -231,6 +240,7 @@ impl MethodResolver:
         # Record the module's function registry so call-site default-argument fill
         # can read callee signatures (params + defaults) during expression resolution.
         self.module_functions = module.functions
+        self.module_structs = module.structs
         # Build trait implementation map from impls
         self.build_trait_impls(module.impls)
 
@@ -313,40 +323,38 @@ impl MethodResolver:
     me build_trait_impls(impls: [HirImpl]):
         """Build a map of type -> implemented traits."""
         for impl_ in impls:
-            match impl_.trait_:
-                case Some(trait_type):
-                    match TypeChecker.get_type_symbol(impl_.type_):
-                        case Some(type_symbol):
-                            if type_symbol == nil:
-                                pass
-                            else:
-                                val type_id = type_symbol.id
-                                match TypeChecker.get_type_symbol(trait_type):
-                                    case Some(trait_symbol):
-                                        if trait_symbol == nil:
-                                            pass
-                                        else:
-                                            if not self.trait_impls[type_id].?:
-                                                self.trait_impls[type_id] = []
-                                            self.trait_impls[type_id] = self.trait_impls[type_id].push(trait_symbol)
-                                    case None:
+            if impl_.has_trait_:
+                val trait_type = impl_.trait_
+                match TypeChecker.get_type_symbol(impl_.type_):
+                    case Some(type_symbol):
+                        if type_symbol == nil:
+                            pass
+                        else:
+                            val type_id = type_symbol.id
+                            match TypeChecker.get_type_symbol(trait_type):
+                                case Some(trait_symbol):
+                                    if trait_symbol == nil:
                                         pass
-                        case None:
-                            # Self type carries no SymbolId — a primitive
-                            # (i64, f32, bool, ...). Register under the
-                            # synthetic primitive key instead of dropping the
-                            # impl (Defect B).
-                            if val prim_key = TypeChecker.primitive_type_key(impl_.type_.kind):
-                                match TypeChecker.get_type_symbol(trait_type):
-                                    case Some(trait_symbol):
-                                        if trait_symbol != nil:
-                                            if not self.trait_impls[prim_key].?:
-                                                self.trait_impls[prim_key] = []
-                                            self.trait_impls[prim_key] = self.trait_impls[prim_key].push(trait_symbol)
-                                    case None:
-                                        pass
-                case None:
-                    pass
+                                    else:
+                                        if not self.trait_impls[type_id].?:
+                                            self.trait_impls[type_id] = []
+                                        self.trait_impls[type_id] = self.trait_impls[type_id].push(trait_symbol)
+                                case None:
+                                    pass
+                    case None:
+                        # Self type carries no SymbolId — a primitive
+                        # (i64, f32, bool, ...). Register under the
+                        # synthetic primitive key instead of dropping the
+                        # impl (Defect B).
+                        if val prim_key = TypeChecker.primitive_type_key(impl_.type_.kind):
+                            match TypeChecker.get_type_symbol(trait_type):
+                                case Some(trait_symbol):
+                                    if trait_symbol != nil:
+                                        if not self.trait_impls[prim_key].?:
+                                            self.trait_impls[prim_key] = []
+                                        self.trait_impls[prim_key] = self.trait_impls[prim_key].push(trait_symbol)
+                                case None:
+                                    pass
 
     # ========================================================================
     # Function Resolution
@@ -359,7 +367,7 @@ impl MethodResolver:
             # Per-function binding scope: drop the previous function's Let
             # backfill so a same-named local in another function never leaks.
             self.local_value_types = {}
-        HirFunction(
+        var resolved_fn = HirFunction(
             symbol: func.symbol,
             name: func.name,
             type_params: func.type_params,
@@ -376,18 +384,19 @@ impl MethodResolver:
             is_const: func.is_const,
             is_extern: func.is_extern,
             func_attr: func.func_attr,
-            export_attr: func.export_attr,
-            driver_manifest_attr: func.driver_manifest_attr,
             has_suspension: func.has_suspension,
-            vhdl_metadata: func.vhdl_metadata,
             doc_comment: func.doc_comment,
             span: func.span,
             is_gpu_kernel: func.is_gpu_kernel,
             gpu_target: func.gpu_target,
             gpu_backend_order: func.gpu_backend_order,
-            verification_contract: self.resolve_verification_contract(func.verification_contract),
             extern_runtime_value_abi: func.extern_runtime_value_abi
         )
+        # Assigned after construction (trailing defaulted field; the seed fills
+        # partial named constructions positionally).
+        resolved_fn.cold = cold_with_verification_contract_v1(func.cold,
+            self.resolve_verification_contract(cold_verification_contract_v1(func.cold)))
+        resolved_fn
 
     # ========================================================================
     # Block and Statement Resolution
@@ -399,11 +408,7 @@ impl MethodResolver:
         for stmt in block.stmts:
             resolved_stmts = resolved_stmts.push(self.resolve_stmt(stmt))
 
-        val resolved_value = match block.value:
-            case Some(value):
-                Some(self.resolve_expr(value))
-            case None:
-                nil
+        val resolved_value = if block.has: self.resolve_expr(block.value) else: block.value
 
         # `has` must survive the rebuild: eval_block gates the trailing
         # expression on it (interpreter.spl:438), and an omitted bool field
@@ -477,6 +482,46 @@ impl MethodResolver:
             resolved_constraints = resolved_constraints.push(resolved_constraint)
         out.constraints = resolved_constraints
         out
+
+    fn bind_builtin_row_fields(receiver: HirExpr, args: [HirCallArg], operation: CollectionBuiltinOperation) -> [HirCallArg]:
+        if not receiver.has_type_ or args.len() != 1 or args[0].has_name:
+            return args
+        val row_type: HirType = match receiver.type_.kind:
+            case HirTypeKind.Array(element, _): element
+            case _: return args
+        val owner_id: SymbolId = match row_type.kind:
+            case HirTypeKind.Named(symbol, type_args):
+                if type_args.len() != 0: return args
+                symbol
+            case _: return args
+        if not self.module_structs.has(owner_id):
+            return args
+        val record: HirStruct = self.module_structs[owner_id]
+        if record.symbol.id != owner_id.id or record.type_params.len() != 0 or record.has_specialization_of:
+            return args
+        val original_arg: HirCallArg = args[0]
+        val lambda: HirExpr = original_arg.value
+        match lambda.kind:
+            case HirExprKind.Lambda(params, body, captures):
+                if params.len() != 1 or captures.len() != 0 or params[0].is_mutable:
+                    return args
+                val row: HirParam = params[0]
+                match row.type_.kind:
+                    case HirTypeKind.Named(parameter_owner, type_args):
+                        if parameter_owner.id != owner_id.id or type_args.len() != 0:
+                            return args
+                    case _: return args
+                val use_body: HirExpr = body
+                val bound_body = match operation:
+                    case CollectionBuiltinOperation.ArrayFilter: bind_local_u32_range_predicate(use_body, row.symbol, record.fields)
+                    case CollectionBuiltinOperation.ArrayMap: bind_column_field_path(use_body, row, self.module_structs)
+                if val selected_body = bound_body:
+                    val bound_lambda = range_rebound_expression(lambda,
+                        HirExprKind.Lambda(params, selected_body, captures))
+                    return [HirCallArg(has_name: original_arg.has_name, name: original_arg.name,
+                        value: bound_lambda, span: original_arg.span)]
+            case _: ()
+        args
 
     me resolve_expr(expr: HirExpr) -> HirExpr:
         """Resolve method calls in an expression."""
@@ -630,7 +675,23 @@ impl MethodResolver:
                             resolved_has_type = false
                     case None:
                         resolved_has_type = false
-                HirExprKind.MethodCall(resolved_receiver, method, self.fill_resolved_method_defaults(new_resolution, resolved_args, expr.span), new_resolution)
+                # A builtin filter on a dynamic array preserves its exact element type.
+                # Leave a supplied result annotation for the declaration checker.
+                if not resolved_has_type and not expr.has_type_ and resolved_receiver.has_type_:
+                    match new_resolution:
+                        case BuiltinCollection(operation):
+                            if operation == CollectionBuiltinOperation.ArrayFilter and method == "filter":
+                                match resolved_receiver.type_.kind:
+                                    case HirTypeKind.Array(element, None):
+                                        resolved_type = resolved_receiver.type_
+                                        resolved_has_type = true
+                                    case _: ()
+                        case _: ()
+                val bound_args = match new_resolution:
+                    case BuiltinCollection(operation):
+                        self.bind_builtin_row_fields(resolved_receiver, resolved_args, operation)
+                    case _: resolved_args
+                HirExprKind.MethodCall(resolved_receiver, method, self.fill_resolved_method_defaults(new_resolution, bound_args, expr.span), new_resolution)
 
             # Regular function calls - resolve arguments, then fill omitted
             # trailing default arguments from the callee signature (G50 / M12-3b).
@@ -816,11 +877,9 @@ impl MethodResolver:
 
             # Control transfer
             case Return(value):
-                val resolved_value = match value:
-                    case Some(expr_):
-                        Some(self.resolve_expr(expr_))
-                    case None:
-                        None
+                var resolved_value: HirExpr? = None
+                if val returned = value:
+                    resolved_value = self.resolve_expr(returned)
                 HirExprKind.Return(resolved_value)
 
             case Break(label, value):

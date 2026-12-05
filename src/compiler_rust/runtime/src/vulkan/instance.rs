@@ -21,7 +21,7 @@ const VULKAN_LIB_CANDIDATES: &[&str] = &[
     "/usr/local/lib/libvulkan.dylib",
 ];
 
-pub use crate::vulkan_graphics_runtime::ensure_macos_moltenvk_icd_env;
+pub use crate::vulkan_graphics_runtime::{ensure_linux_nvidia_icd_env, ensure_macos_moltenvk_icd_env};
 #[cfg(all(unix, not(target_os = "macos")))]
 const VULKAN_LIB_CANDIDATES: &[&str] = &["libvulkan.so.1", "libvulkan.so"];
 #[cfg(windows)]
@@ -31,10 +31,15 @@ const VULKAN_LIB_CANDIDATES: &[&str] = &["vulkan-1.dll"];
 pub struct VulkanInstance {
     entry: ash::Entry,
     instance: ash::Instance,
+    api_version: u32,
     #[cfg(feature = "vulkan")]
     surface_loader: ash::khr::surface::Instance,
     #[cfg(feature = "vulkan")]
     headless_surface_enabled: bool,
+    /// Every extension this instance was created with. Ash's generated
+    /// loaders abort when asked to load an entry point of an extension that
+    /// was not enabled, so surface constructors check this first.
+    enabled_extensions: Vec<CString>,
     debug_utils: Option<ash::ext::debug_utils::Instance>,
     debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
 }
@@ -56,6 +61,7 @@ impl VulkanInstance {
     /// Check if Vulkan is available on this system
     pub fn is_available() -> bool {
         ensure_macos_moltenvk_icd_env();
+        ensure_linux_nvidia_icd_env();
         if unsafe { ash::Entry::load() }.is_ok() {
             return true;
         }
@@ -72,6 +78,7 @@ impl VulkanInstance {
     /// Homebrew installs to /opt/homebrew/lib, which `ash::Entry::load` misses).
     fn load_entry() -> VulkanResult<ash::Entry> {
         ensure_macos_moltenvk_icd_env();
+        ensure_linux_nvidia_icd_env();
 
         if let Ok(entry) = unsafe { ash::Entry::load() } {
             return Ok(entry);
@@ -103,6 +110,10 @@ impl VulkanInstance {
     fn create() -> VulkanResult<Self> {
         // Load Vulkan library
         let entry = Self::load_entry()?;
+        let api_version = match unsafe { entry.try_enumerate_instance_version() } {
+            Ok(Some(version)) if version >= vk::API_VERSION_1_2 => vk::API_VERSION_1_2,
+            _ => vk::API_VERSION_1_1,
+        };
 
         // Application info
         let app_name = CString::new("Simple Language").unwrap();
@@ -112,7 +123,7 @@ impl VulkanInstance {
             .application_version(vk::make_api_version(0, 1, 0, 0))
             .engine_name(&engine_name)
             .engine_version(vk::make_api_version(0, 1, 0, 0))
-            .api_version(vk::API_VERSION_1_1); // Vulkan 1.1
+            .api_version(api_version);
 
         // Enable validation layers in debug builds
         let layer_names_raw: Vec<CString>;
@@ -167,6 +178,18 @@ impl VulkanInstance {
                 .unwrap_or_default()
         };
         let has_ext = |name: &CStr| available_exts.iter().any(|e| e.as_c_str() == name);
+
+        for ext_bytes in [
+            b"VK_KHR_get_physical_device_properties2\0" as &[u8],
+            b"VK_KHR_external_memory_capabilities\0",
+            b"VK_KHR_external_semaphore_capabilities\0",
+        ] {
+            if let Ok(ext_name) = CStr::from_bytes_with_nul(ext_bytes) {
+                if has_ext(ext_name) {
+                    extension_names_raw.push(ext_name.to_owned());
+                }
+            }
+        }
 
         // Surface extensions for windowing
         #[cfg(feature = "vulkan")]
@@ -273,10 +296,12 @@ impl VulkanInstance {
         Ok(Self {
             entry,
             instance,
+            api_version,
             #[cfg(feature = "vulkan")]
             surface_loader,
             #[cfg(feature = "vulkan")]
             headless_surface_enabled,
+            enabled_extensions: extension_names_raw,
             debug_utils,
             debug_messenger,
         })
@@ -301,6 +326,10 @@ impl VulkanInstance {
         &self.instance
     }
 
+    pub(crate) fn api_version(&self) -> u32 {
+        self.api_version
+    }
+
     /// Get the Vulkan entry
     pub fn entry(&self) -> &ash::Entry {
         &self.entry
@@ -312,6 +341,16 @@ impl VulkanInstance {
     #[cfg(feature = "vulkan")]
     pub fn has_headless_surface(&self) -> bool {
         self.headless_surface_enabled
+    }
+
+    /// True only when this instance was created with extension `name`.
+    pub fn has_enabled_extension(&self, name: &CStr) -> bool {
+        has_enabled_extension(&self.enabled_extensions, name)
+    }
+
+    /// `Err` naming the first of `required` this instance did not enable.
+    pub fn require_enabled_extensions(&self, required: &[&CStr]) -> VulkanResult<()> {
+        require_enabled_extensions(&self.enabled_extensions, required)
     }
 
     /// Get the surface loader
@@ -396,6 +435,23 @@ impl VulkanPhysicalDevice {
         let name_bytes = &self.properties.device_name;
         let len = name_bytes.iter().position(|&c| c == 0).unwrap_or(name_bytes.len());
         String::from_utf8_lossy(&name_bytes[..len].iter().map(|&c| c as u8).collect::<Vec<_>>()).to_string()
+    }
+
+    /// Query the physical device's 16-byte Vulkan UUID (`VkPhysicalDeviceIDProperties`).
+    pub fn device_uuid(&self, instance: &ash::Instance) -> Option<[u8; 16]> {
+        if self.properties.api_version < vk::API_VERSION_1_1 {
+            return None;
+        }
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+        unsafe {
+            instance.get_physical_device_properties2(self.handle, &mut props2);
+        }
+        if ids.device_uuid.iter().all(|b| *b == 0) {
+            None
+        } else {
+            Some(ids.device_uuid)
+        }
     }
 
     /// Score device for compute workloads (higher is better)
@@ -498,5 +554,49 @@ impl VulkanPhysicalDevice {
                 }
             })
             .sum()
+    }
+}
+
+fn has_enabled_extension(enabled: &[CString], name: &CStr) -> bool {
+    enabled.iter().any(|e| e.as_c_str() == name)
+}
+
+fn require_enabled_extensions(enabled: &[CString], required: &[&CStr]) -> VulkanResult<()> {
+    for name in required {
+        if !has_enabled_extension(enabled, name) {
+            return Err(VulkanError::NotSupported(format!(
+                "{} was not enabled by this Vulkan instance",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod enabled_extension_tests {
+    use super::*;
+
+    #[test]
+    fn missing_window_surface_extension_is_an_error_not_an_abort() {
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::ext::headless_surface::NAME.to_owned(),
+        ];
+        let err = require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME])
+            .expect_err("xlib surface was not enabled");
+        assert!(err
+            .to_string()
+            .contains("VK_KHR_xlib_surface was not enabled by this Vulkan instance"));
+    }
+
+    #[test]
+    fn enabled_extensions_pass() {
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::khr::xlib_surface::NAME.to_owned(),
+        ];
+        assert!(require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME]).is_ok());
+        assert!(require_enabled_extensions(&enabled, &[]).is_ok());
     }
 }

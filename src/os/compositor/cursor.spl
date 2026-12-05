@@ -1,11 +1,10 @@
-# Compositor Cursor Model — shape/hotspot pipeline + arrow bitmap
+# Compositor Cursor Model — shape/hotspot pipeline + per-shape bitmaps
 #
 # Grows the former CursorState stub into a real cursor model without adding a
 # rendering backend. Provides:
 #   * CursorShape enum + per-shape hotspot offset table
 #   * CursorState.shape + set_shape/with_shape transitions
-#   * cursor_bitmap(shape) -> [u32] per-pixel coverage (Arrow + IBeam real,
-#     others fall back to Arrow — see ponytail ceiling below)
+#   * cursor_bitmap(shape) -> [u32] per-pixel coverage for all 8 cursor shapes
 #   * cursor_rect(state) -> damage rect for the WM damage path to invalidate
 #   * legacy 12x19 arrow row-encoding (get_cursor_bitmap/get_cursor_mask) kept
 #     for the PS/2 mouse driver + compositor consumers.
@@ -24,6 +23,8 @@ val CURSOR_HEIGHT: i32 = 19
 val SHAPE_ARROW: i32 = 0
 val SHAPE_IBEAM: i32 = 1
 val SHAPE_HAND: i32 = 2
+val SHAPE_RESIZE_EW: i32 = 3
+val SHAPE_RESIZE_NS: i32 = 4
 val SHAPE_RESIZE_H: i32 = 3
 val SHAPE_RESIZE_V: i32 = 4
 val SHAPE_RESIZE_NWSE: i32 = 5
@@ -35,8 +36,8 @@ enum CursorShape:
     Arrow
     IBeam
     Hand
-    ResizeH
-    ResizeV
+    ResizeEW
+    ResizeNS
     ResizeNWSE
     ResizeNESW
     Wait
@@ -46,8 +47,8 @@ fn cursor_shape_code(shape: CursorShape) -> i32:
         CursorShape.Arrow: SHAPE_ARROW
         CursorShape.IBeam: SHAPE_IBEAM
         CursorShape.Hand: SHAPE_HAND
-        CursorShape.ResizeH: SHAPE_RESIZE_H
-        CursorShape.ResizeV: SHAPE_RESIZE_V
+        CursorShape.ResizeEW: SHAPE_RESIZE_EW
+        CursorShape.ResizeNS: SHAPE_RESIZE_NS
         CursorShape.ResizeNWSE: SHAPE_RESIZE_NWSE
         CursorShape.ResizeNESW: SHAPE_RESIZE_NESW
         CursorShape.Wait: SHAPE_WAIT
@@ -57,10 +58,10 @@ fn cursor_shape_from_code(code: i32) -> CursorShape:
         return CursorShape.IBeam
     if code == SHAPE_HAND:
         return CursorShape.Hand
-    if code == SHAPE_RESIZE_H:
-        return CursorShape.ResizeH
-    if code == SHAPE_RESIZE_V:
-        return CursorShape.ResizeV
+    if code == SHAPE_RESIZE_EW:
+        return CursorShape.ResizeEW
+    if code == SHAPE_RESIZE_NS:
+        return CursorShape.ResizeNS
     if code == SHAPE_RESIZE_NWSE:
         return CursorShape.ResizeNWSE
     if code == SHAPE_RESIZE_NESW:
@@ -77,14 +78,14 @@ struct CursorHotspot:
 
 fn cursor_hotspot(shape: CursorShape) -> CursorHotspot:
     """Per-shape hotspot offset (the pixel within the bitmap that tracks the
-    pointer position). Arrow points from its top-left tip; the resize/IBeam
-    shapes point from their centers."""
+    pointer position). Arrow points from its top-left tip; Hand points from its
+    fingertip; IBeam/resize/Wait shapes point from their centers."""
     match shape:
         CursorShape.Arrow: CursorHotspot(x: 0, y: 0)
         CursorShape.IBeam: CursorHotspot(x: 5, y: 9)
         CursorShape.Hand: CursorHotspot(x: 5, y: 0)
-        CursorShape.ResizeH: CursorHotspot(x: 5, y: 9)
-        CursorShape.ResizeV: CursorHotspot(x: 5, y: 9)
+        CursorShape.ResizeEW: CursorHotspot(x: 5, y: 9)
+        CursorShape.ResizeNS: CursorHotspot(x: 5, y: 9)
         CursorShape.ResizeNWSE: CursorHotspot(x: 5, y: 9)
         CursorShape.ResizeNESW: CursorHotspot(x: 5, y: 9)
         CursorShape.Wait: CursorHotspot(x: 5, y: 9)
@@ -195,14 +196,154 @@ fn _ibeam_rows() -> [text]:
         "....XXXX...."
     ]
 
+fn _hand_rows() -> [text]:
+    [
+        "....XX......",
+        "....XX......",
+        "....XX......",
+        "....XX......",
+        "....XX......",
+        "....XXXXX...",
+        "....XXXXXXX.",
+        "..XXXXXXXXX.",
+        ".XXXXXXXXXX.",
+        ".XXXXXXXXXX.",
+        "..XXXXXXXXX.",
+        "..XXXXXXXXX.",
+        "...XXXXXXXX.",
+        "...XXXXXXXX.",
+        "....XXXXXXX.",
+        "....XXXXXXX.",
+        "............",
+        "............",
+        "............"
+    ]
+
+fn _resize_ew_rows() -> [text]:
+    [
+        "............",
+        "............",
+        "............",
+        "............",
+        "............",
+        "...X....X...",
+        "..XX....XX..",
+        ".XXX....XXX.",
+        "XXXXXXXXXXXX",
+        "XXXXXXXXXXXX",
+        "XXXXXXXXXXXX",
+        ".XXX....XXX.",
+        "..XX....XX..",
+        "...X....X...",
+        "............",
+        "............",
+        "............",
+        "............",
+        "............"
+    ]
+
+fn _resize_ns_rows() -> [text]:
+    [
+        "............",
+        ".....XX.....",
+        "....XXXX....",
+        "...XXXXXX...",
+        "..XXXXXXXX..",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        "..XXXXXXXX..",
+        "...XXXXXX...",
+        "....XXXX....",
+        ".....XX.....",
+        "............"
+    ]
+
+fn _resize_nwse_rows() -> [text]:
+    [
+        "............",
+        "............",
+        "............",
+        "............",
+        ".XXXXX......",
+        ".XXXX.......",
+        ".XXXX.......",
+        ".XX.XX......",
+        ".X...XX.....",
+        "....XXX.....",
+        ".....XX...X.",
+        "......XX.XX.",
+        ".......XXXX.",
+        ".......XXXX.",
+        "......XXXXX.",
+        "............",
+        "............",
+        "............",
+        "............"
+    ]
+
+fn _resize_nesw_rows() -> [text]:
+    [
+        "............",
+        "............",
+        "............",
+        "............",
+        "......XXXXX.",
+        ".......XXXX.",
+        ".......XXXX.",
+        "......XX.XX.",
+        ".....XX...X.",
+        ".....XXX....",
+        ".X...XX.....",
+        ".XX.XX......",
+        ".XXXX.......",
+        ".XXXX.......",
+        ".XXXXX......",
+        "............",
+        "............",
+        "............",
+        "............"
+    ]
+
+fn _wait_rows() -> [text]:
+    [
+        "............",
+        "............",
+        ".XXXXXXXXXX.",
+        ".XXXXXXXXXX.",
+        "..XXXXXXXX..",
+        "..XXXXXXXX..",
+        "...XXXXXX...",
+        "....XXXX....",
+        ".....XX.....",
+        ".....XX.....",
+        ".....XX.....",
+        "....XXXX....",
+        "...XXXXXX...",
+        "..XXXXXXXX..",
+        "..XXXXXXXX..",
+        ".XXXXXXXXXX.",
+        ".XXXXXXXXXX.",
+        "............",
+        "............"
+    ]
+
 fn _shape_rows(shape: CursorShape) -> [text]:
     match shape:
         CursorShape.Arrow: _arrow_rows()
         CursorShape.IBeam: _ibeam_rows()
-        # ponytail: only Arrow + IBeam have real bitmaps today; Hand / the
-        # four Resize shapes / Wait fall back to the Arrow glyph. Add real
-        # bitmaps here when a shape actually needs to render distinctly.
-        _: _arrow_rows()
+        CursorShape.Hand: _hand_rows()
+        CursorShape.ResizeEW: _resize_ew_rows()
+        CursorShape.ResizeNS: _resize_ns_rows()
+        CursorShape.ResizeNWSE: _resize_nwse_rows()
+        CursorShape.ResizeNESW: _resize_nesw_rows()
+        CursorShape.Wait: _wait_rows()
 
 fn _row_bits(s: text) -> u32:
     """Encode a 12-char 'X'/'.' row into a 12-bit int (MSB = leftmost).
@@ -255,7 +396,7 @@ fn get_cursor_mask() -> [u32]:
 fn cursor_bitmap(shape: CursorShape) -> [u32]:
     """Per-pixel ARGB coverage for `shape`: CURSOR_WIDTH*CURSOR_HEIGHT entries,
     0xFFFFFFFF where filled and 0 elsewhere, so the compositor can composite
-    it directly. Arrow + IBeam are real; other shapes reuse Arrow."""
+    it directly across all CursorShape variants."""
     var out: [u32] = []
     for row in _shape_rows(shape):
         var p: i32 = 0

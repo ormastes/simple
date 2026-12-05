@@ -18,6 +18,8 @@ use std::thread;
 use serde::Deserialize;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod embedded_runtime;
+
 include!(concat!(env!("OUT_DIR"), "/mobile_runtime_assets.rs"));
 
 static MDI_OPEN_WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -153,6 +155,8 @@ type StdinHandle = Arc<Mutex<Option<std::process::ChildStdin>>>;
 struct SimpleProcess {
     stdin: StdinHandle,
     child: Mutex<Option<Child>>,
+    embedded: Mutex<Option<embedded_runtime::EmbeddedRuntimeBridge>>,
+    app_handle: Mutex<Option<AppHandle>>,
 }
 
 struct BundledRuntimeAsset {
@@ -161,7 +165,79 @@ struct BundledRuntimeAsset {
 }
 
 impl SimpleProcess {
+    fn set_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(app);
+        }
+    }
+
     fn send(&self, msg: &ShellMessage) {
+        let embedded_envelope = if let Ok(mut guard) = self.embedded.lock() {
+            if let Some(ref mut bridge) = *guard {
+                let result = match msg {
+                    ShellMessage::Input {
+                        surface_id,
+                        event_type,
+                        target_id,
+                        key,
+                        value,
+                        x,
+                        y,
+                        ..
+                    } => {
+                        let target = if target_id.is_empty() {
+                            surface_id.as_str()
+                        } else {
+                            target_id.as_str()
+                        };
+                        let payload = if value.is_empty() {
+                            key.as_str()
+                        } else {
+                            value.as_str()
+                        };
+                        Some(bridge.dispatch_event(event_type, target, payload, *x, *y))
+                    }
+                    ShellMessage::Keypress { key, window_id } => Some(bridge.dispatch_event(
+                        "keypress",
+                        window_id.as_deref().unwrap_or("main"),
+                        key,
+                        0.0,
+                        0.0,
+                    )),
+                    ShellMessage::Action { name, window_id } => Some(bridge.dispatch_event(
+                        "action",
+                        window_id.as_deref().unwrap_or("main"),
+                        name,
+                        0.0,
+                        0.0,
+                    )),
+                    ShellMessage::Quit => {
+                        bridge.shutdown();
+                        None
+                    }
+                };
+                Some(result.and_then(|ev_res| ev_res.patch_envelope))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(maybe_envelope) = embedded_envelope {
+            if let Some(ref envelope) = maybe_envelope {
+                if let Ok(app_guard) = self.app_handle.lock() {
+                    if let Some(ref app) = *app_guard {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let js = embedded_runtime::EmbeddedRuntimeBridge::dom_patch_eval_script(envelope);
+                            let _ = win.eval(&js);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         if let Ok(mut guard) = self.stdin.lock() {
             if let Some(ref mut stdin) = *guard {
                 if let Ok(json) = serde_json::to_string(msg) {
@@ -1177,6 +1253,39 @@ fn report_mdi_proof(proof: MdiProof, app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn embedded_runtime_lifecycle(
+    action: String,
+    state: tauri::State<'_, Arc<SimpleProcess>>,
+) -> String {
+    let Ok(mut guard) = state.embedded.lock() else {
+        return r#"{"ok":false,"error":"lock_failed"}"#.to_string();
+    };
+    let Some(ref mut bridge) = *guard else {
+        return r#"{"ok":false,"error":"subprocess_mode_active"}"#.to_string();
+    };
+    match action.as_str() {
+        "suspend" => {
+            let token = bridge.suspend();
+            serde_json::json!({ "ok": !token.is_empty(), "snapshot_token": token }).to_string()
+        }
+        "resume" => {
+            let resumed = bridge.resume();
+            serde_json::json!({ "ok": resumed }).to_string()
+        }
+        "save_state" => serde_json::to_string(&bridge.save_state())
+            .unwrap_or_else(|_| r#"{"ok":false}"#.to_string()),
+        "abi_version" => serde_json::json!({
+            "ok": true,
+            "abi_version": bridge.abi_version(),
+            "session_id": bridge.session_id(),
+            "revision": bridge.revision(),
+        })
+        .to_string(),
+        _ => r#"{"ok":false,"error":"unknown_action"}"#.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Binary / entry resolution
 // ---------------------------------------------------------------------------
@@ -1546,7 +1655,10 @@ pub fn run() {
     // Check for external URL mode (e.g. --url http://localhost:3000)
     let external_url = resolve_external_url();
     let shared_wm_requested = shared_wm_requested();
-    let (simple_bin, mut startup_error): (Option<String>, Option<String>) =
+    let use_in_process = embedded_runtime::should_use_in_process_runtime();
+    let (simple_bin, mut startup_error): (Option<String>, Option<String>) = if use_in_process {
+        (None, None)
+    } else {
         match resolve_simple_binary() {
             Some(path) => (Some(path), None),
             None => match prepare_bundled_mobile_runtime() {
@@ -1565,7 +1677,8 @@ pub fn run() {
                     )
                 }
             },
-        };
+        }
+    };
     let mut entry_file = resolve_entry_file();
     // Path passed to `simple run` before the `tauri` subcommand. Defaults to the
     // repo-relative desktop path; the embedded source bundle overrides it with an
@@ -1606,6 +1719,7 @@ pub fn run() {
         }
     }
 
+    eprintln!("[tauri-shell] in_process_mode: {}", use_in_process);
     eprintln!("[tauri-shell] binary: {:?}", simple_bin);
     eprintln!("[tauri-shell] entry: {:?}", entry_file);
     eprintln!("[tauri-shell] external_url: {:?}", external_url);
@@ -1616,20 +1730,40 @@ pub fn run() {
     let mut child_stderr = None;
     let mut child_stdin = None;
     let mut child_slot = None;
+    let mut embedded_bridge: Option<embedded_runtime::EmbeddedRuntimeBridge> = None;
     let mut initial_url: Option<String> = None;
     let mut initial_inline_html: Option<String> = None;
     let mut startup_error_page_rendered = false;
 
-    // In URL mode, skip subprocess spawning entirely. Shared-WM mode must still
-    // spawn the Simple process; otherwise the user only sees a static Rust
-    // mockup with no live MDI drag/input bridge.
+    // In URL mode, skip both in-process runtime initialization and subprocess
+    // spawning. On mobile (or when SIMPLE_TAURI_RUNTIME_MODE=in_process), route
+    // through EmbeddedRuntimeBridge without spawning Command::new(simple_bin).
+    // Explicit subprocess mode remains available on desktop / simulator dev.
     if external_url.is_none() {
         let ui_entry = entry_file
             .as_ref()
             .map(|entry| entry.ends_with(".ui.sdn"))
             .unwrap_or(false);
 
-        if let Some(simple_bin) = simple_bin.as_ref() {
+        if use_in_process {
+            let mut bridge = embedded_runtime::EmbeddedRuntimeBridge::from_entry(
+                "com.simple.ui",
+                entry_file.as_deref(),
+                None,
+            );
+            let initial_html = bridge.initial_render_html(mdi_shell_html());
+            eprintln!(
+                "[tauri-shell] in-process embedded runtime active (abi_version={}, session_id={})",
+                bridge.abi_version(),
+                bridge.session_id()
+            );
+            if cfg!(mobile) {
+                initial_inline_html = Some(initial_html);
+            } else {
+                initial_url = Some(html_data_url(&initial_html));
+            }
+            embedded_bridge = Some(bridge);
+        } else if let Some(simple_bin) = simple_bin.as_ref() {
             if ui_entry || shared_wm_requested {
                 if cfg!(mobile) {
                     initial_inline_html = Some(mdi_shell_html().to_string());
@@ -1715,9 +1849,12 @@ pub fn run() {
     let process = Arc::new(SimpleProcess {
         stdin: Arc::new(Mutex::new(child_stdin)),
         child: Mutex::new(child_slot),
+        embedded: Mutex::new(embedded_bridge),
+        app_handle: Mutex::new(None),
     });
 
     let process_for_tauri = Arc::clone(&process);
+    let process_for_setup = Arc::clone(&process);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1732,8 +1869,10 @@ pub fn run() {
             send_window_mouse,
             send_resize,
             report_mdi_proof,
+            embedded_runtime_lifecycle,
         ])
         .setup(move |app| {
+            process_for_setup.set_app_handle(app.handle().clone());
             let url = if let Some(ref ext_url) = external_url {
                 eprintln!(
                     "[tauri-shell] creating window with external URL: {}",
@@ -1768,6 +1907,9 @@ pub fn run() {
                     Ok(_) => eprintln!("[tauri-shell] inline shell eval OK"),
                     Err(e) => eprintln!("[tauri-shell] inline shell eval FAIL: {}", e),
                 }
+                if use_in_process {
+                    let _ = _win.eval(tauri_mdi_init_script());
+                }
                 let delayed_handle = app.handle().clone();
                 let delayed_html = html.clone();
                 thread::spawn(move || {
@@ -1777,6 +1919,9 @@ pub fn run() {
                         match win.eval(&js) {
                             Ok(_) => eprintln!("[tauri-shell] delayed inline shell eval OK"),
                             Err(e) => eprintln!("[tauri-shell] delayed inline shell eval FAIL: {}", e),
+                        }
+                        if use_in_process {
+                            let _ = win.eval(tauri_mdi_init_script());
                         }
                     }
                 });

@@ -1,0 +1,316 @@
+# @cover src/lib/editor/a2ui/native_code_swap_port.spl 80%
+# @req REQ-A2UI-011
+"""
+## Purpose and audience
+Purpose: Unit verification for the compiler-agnostic IDE A2UI native code swap
+port (`NativeCodeSwapBackend`, `IdeA2uiNativeCodeSwapBridge`), covering view-to-module
+binding, successful swap + reclaim, atomic backend rollback when `IdeA2uiHost`
+handler swap fails, and guaranteed reader pin release across both Ok and Err
+action dispatches.
+Audience: IDE A2UI runtime and loader verification engineers.
+"""
+
+use std.spipe.*
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, a2ui_obj_get, a2ui_value_as_text, A2uiArgPresence}
+use std.common.app_interface.contracts.{
+    AppOpKind,
+    ReleaseAudience,
+    AppFieldSchema,
+    CommandDescriptor,
+    DraftContract,
+    AppInterfaceRegistry
+}
+use std.common.app_interface.authority.{
+    AuthorityPolicy,
+    AuthorityGate,
+    OperationPolicyRule,
+    authority_parse_regions_sdn
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.a2ui.native_code_swap_port.{
+    NativeCodeSwapImage,
+    NativeCodeSwapPin,
+    NativeCodeSwapBackend,
+    IdeA2uiNativeCodeSwapBridge
+}
+
+fn _port_test_regions_sdn() -> text:
+    "policy:\n" +
+    "    id: port_test_policy\n" +
+    "    schema_version: 1\n" +
+    "    revision: 1\n" +
+    "    default: deny\n" +
+    "    publisher: port_test_owner\n" +
+    "regions:\n" +
+    "    workspace:\n" +
+    "        parent: null\n" +
+    "        ceiling: [discover, read, subscribe, invoke, compose]\n" +
+    "    panel:\n" +
+    "        parent: workspace\n" +
+    "        ceiling: [read, subscribe, invoke]\n"
+
+fn _port_test_authority_policy() -> Result<AuthorityPolicy, text>:
+    val regions = authority_parse_regions_sdn(_port_test_regions_sdn())?
+    Ok(AuthorityPolicy(
+        id: "port_test_policy",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "port_test_owner",
+        regions: regions,
+        resource_rules: [],
+        operation_rules: [
+            OperationPolicyRule(
+                operation_id: "demo.action",
+                operations: [AppOpKind.Invoke],
+                regions: ["panel"],
+                requires_activation: false,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            )
+        ],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    ))
+
+fn _port_test_registry() -> AppInterfaceRegistry:
+    var reg = AppInterfaceRegistry.new(
+        "demo.ui",
+        "demo.ext",
+        DraftContract(
+            owner: "authenticated_surface",
+            writable_paths: ["/draft/query"],
+            protected_paths: ["/draft/id"],
+            max_bytes_per_field: 4096
+        )
+    )
+    val _reg_ok = reg.register_command(CommandDescriptor(
+        id: "demo.action",
+        op_kind: AppOpKind.Invoke,
+        region: "panel",
+        arg_fields: [AppFieldSchema(name: "arg", type_name: "text", required: false, max_bytes: 256)],
+        requires_user_activation: false
+    ))
+    reg
+
+fn _port_test_screen() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"Port Panel\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\"\n" +
+    "btn, root, children, 2, panel, null, null, \"Button(action=Event(\\\"demo.action\\\", context={arg: $/draft/query}))\"\n" +
+    "btn_lbl, btn, child, 0, panel, null, null, \"Text(text=\\\"Run\\\")\""
+
+fn _handler_v1(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("v1:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _handler_v2(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("v2:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _handler_err(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    Err("handler_boom:" + action_name)
+
+class MockSwapState:
+    module_id: text
+    generation: i64
+    next_pin_id: i64
+    active_pins: i64
+    try_swap_calls: i64
+    rollback_calls: i64
+    last_rollback_gen: i64
+    read_begin_calls: i64
+    read_end_calls: i64
+    reclaim_calls: i64
+    fail_try_swap: bool
+    fail_read_begin: bool
+
+    static fn create(module_id: text) -> MockSwapState:
+        MockSwapState(
+            module_id: module_id,
+            generation: 0,
+            next_pin_id: 1,
+            active_pins: 0,
+            try_swap_calls: 0,
+            rollback_calls: 0,
+            last_rollback_gen: -1,
+            read_begin_calls: 0,
+            read_end_calls: 0,
+            reclaim_calls: 0,
+            fail_try_swap: false,
+            fail_read_begin: false
+        )
+
+fn _make_mock_backend(st: MockSwapState) -> NativeCodeSwapBackend:
+    val try_swap_fn = fn(mod_id: text, observed: i64, image: NativeCodeSwapImage) -> Result<i64, text>:
+        st.try_swap_calls = st.try_swap_calls + 1
+        if mod_id != st.module_id:
+            return Err("unknown_module:" + mod_id)
+        if st.fail_try_swap:
+            return Err("mock_try_swap_refused")
+        if st.generation != observed:
+            return Err("stale_observed_gen")
+        st.generation = observed + 1
+        Ok(st.generation)
+
+    val rollback_fn = fn(mod_id: text, committed: i64) -> Result<i64, text>:
+        st.rollback_calls = st.rollback_calls + 1
+        st.last_rollback_gen = committed
+        if mod_id != st.module_id or committed != st.generation or committed <= 0:
+            return Err("rollback_stale")
+        st.generation = committed - 1
+        Ok(st.generation)
+
+    val read_begin_fn = fn(mod_id: text) -> Result<NativeCodeSwapPin, text>:
+        st.read_begin_calls = st.read_begin_calls + 1
+        if mod_id != st.module_id:
+            return Err("unknown_module:" + mod_id)
+        if st.fail_read_begin:
+            return Err("mock_read_begin_refused")
+        val pid = st.next_pin_id
+        st.next_pin_id = pid + 1
+        st.active_pins = st.active_pins + 1
+        Ok(NativeCodeSwapPin(
+            pin_id: pid,
+            module_id: mod_id,
+            generation: st.generation,
+            image_bytes: [0x90]
+        ))
+
+    val read_end_fn = fn(pin: NativeCodeSwapPin):
+        st.read_end_calls = st.read_end_calls + 1
+        if st.active_pins > 0:
+            st.active_pins = st.active_pins - 1
+
+    val reclaim_fn = fn(mod_id: text) -> i64:
+        st.reclaim_calls = st.reclaim_calls + 1
+        if st.active_pins == 0: 1 else: 0
+
+    val current_gen_fn = fn(mod_id: text) -> i64:
+        if mod_id != st.module_id:
+            return -1
+        st.generation
+
+    NativeCodeSwapBackend(
+        try_swap: try_swap_fn,
+        rollback: rollback_fn,
+        read_begin: read_begin_fn,
+        read_end: read_end_fn,
+        reclaim: reclaim_fn,
+        current_generation: current_gen_fn
+    )
+
+fn _mount_demo_host() -> IdeA2uiHost:
+    var host = IdeA2uiHost.create()
+    val policy = _port_test_authority_policy().unwrap()
+    var gate = AuthorityGate.new(policy, "port_test_secret_2026").unwrap()
+    val grant = gate.mint_grant(
+        "alice", "demo.panel", "demo.ext",
+        [AppOpKind.Compose], ["workspace"],
+        false, "n_port_1", 999999
+    ).unwrap()
+    val reg = _port_test_registry()
+    val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "ide_abi_v1", handler: _handler_v1)
+    val v2 = IdeA2uiHandlerVariant(variant_label: "v2", abi_tag: "ide_abi_v1", handler: _handler_v2)
+    val verr = IdeA2uiHandlerVariant(variant_label: "verr", abi_tag: "ide_abi_v1", handler: _handler_err)
+    val _m = host.mount_surface(
+        "demo.ext", "demo.panel", "alice", gate, grant, reg,
+        _port_test_screen(), "ide_abi_v1", v1, 1000
+    ).unwrap()
+    val _r2 = host.register_handler_variant("demo.panel", v2).unwrap()
+    val _r3 = host.register_handler_variant("demo.panel", verr).unwrap()
+    host
+
+describe "IDE A2UI Native Code Swap Port":
+    it "REQ-A2UI-011: enforces binding lifecycle and fails closed on unbound or missing surfaces":
+        step("Create bridge and validate empty identity rejection")
+        var bridge = IdeA2uiNativeCodeSwapBridge.create()
+        expect bridge.bind_module("", "mod.a").is_err() to_equal true
+        expect bridge.bind_module("demo.panel", "").is_err() to_equal true
+        expect bridge.has_view_binding("demo.panel") to_equal false
+
+        val host = _mount_demo_host()
+        val st = MockSwapState.create("mod.a")
+        val backend = _make_mock_backend(st)
+
+        step("Unbound surface fails dispatch and swap without calling backend")
+        val img = NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: [0x91])
+        expect bridge.swap_surface_code(host, backend, "demo.panel", img).is_err() to_equal true
+        expect bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", [], 1001).is_err() to_equal true
+        expect st.try_swap_calls to_equal 0
+        expect st.read_begin_calls to_equal 0
+
+        step("Bind and unbind round-trip")
+        expect bridge.bind_module("demo.panel", "mod.a").is_ok() to_equal true
+        expect bridge.has_view_binding("demo.panel") to_equal true
+        expect bridge.module_for_view("demo.panel") to_equal "mod.a"
+        expect bridge.unbind_view("demo.panel") to_equal true
+        expect bridge.unbind_view("demo.panel") to_equal false
+        expect bridge.has_view_binding("demo.panel") to_equal false
+
+    it "REQ-A2UI-011: swaps surface code with reclaim and rolls back backend atomically on host ABI failure":
+        val host = _mount_demo_host()
+        var bridge = IdeA2uiNativeCodeSwapBridge.create()
+        expect bridge.bind_module("demo.panel", "mod.a").is_ok() to_equal true
+        val st = MockSwapState.create("mod.a")
+        val backend = _make_mock_backend(st)
+
+        step("Swap to v2 succeeds, reclaims old generation, and switches active handler")
+        val img_v2 = NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: [0x92])
+        val swap_ok = bridge.swap_surface_code(host, backend, "demo.panel", img_v2)
+        expect swap_ok.is_ok() to_equal true
+        expect swap_ok.unwrap() to_equal 1
+        expect st.generation to_equal 1
+        expect st.reclaim_calls to_equal 1
+        expect host.surface_active_variant("demo.panel") to_equal "v2"
+
+        step("Host ABI mismatch rolls backend generation back to 1 without reclaiming")
+        val img_bad_abi = NativeCodeSwapImage(variant_label: "v1", abi_tag: "wrong_abi_v9", image_bytes: [0x93])
+        val swap_err = bridge.swap_surface_code(host, backend, "demo.panel", img_bad_abi)
+        expect swap_err.is_err() to_equal true
+        expect st.try_swap_calls to_equal 2
+        expect st.rollback_calls to_equal 1
+        expect st.last_rollback_gen to_equal 2
+        expect st.generation to_equal 1
+        expect st.reclaim_calls to_equal 1
+        expect host.surface_active_variant("demo.panel") to_equal "v2"
+
+        step("Dispatch still invokes v2 and releases its reader pin")
+        val args = [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "ok"))]
+        val res = bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args, 2000)
+        expect res.is_ok() to_equal true
+        expect res.unwrap() to_equal "v2:demo.action:ok@2000"
+        expect st.read_begin_calls to_equal 1
+        expect st.read_end_calls to_equal 1
+        expect st.active_pins to_equal 0
+
+    it "REQ-A2UI-011: always releases reader pin even when the dispatched handler returns Err":
+        val host = _mount_demo_host()
+        var bridge = IdeA2uiNativeCodeSwapBridge.create()
+        expect bridge.bind_module("demo.panel", "mod.a").is_ok() to_equal true
+        val st = MockSwapState.create("mod.a")
+        val backend = _make_mock_backend(st)
+
+        val img_err = NativeCodeSwapImage(variant_label: "verr", abi_tag: "ide_abi_v1", image_bytes: [0x94])
+        expect bridge.swap_surface_code(host, backend, "demo.panel", img_err).is_ok() to_equal true
+
+        step("Failing handler returns Err while reader pin is still released")
+        val res = bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", [], 3000)
+        expect res.is_err() to_equal true
+        expect res.unwrap_err() to_contain "handler_boom"
+        expect st.read_begin_calls to_equal 1
+        expect st.read_end_calls to_equal 1
+        expect st.active_pins to_equal 0
+
+        step("Refused read_begin fails closed without calling read_end")
+        st.fail_read_begin = true
+        val refused = bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", [], 3001)
+        expect refused.is_err() to_equal true
+        expect st.read_begin_calls to_equal 2
+        expect st.read_end_calls to_equal 1

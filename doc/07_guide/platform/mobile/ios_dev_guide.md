@@ -6,8 +6,8 @@ Guide for building and running Simple apps — specifically the LLM Dashboard �
 
 | Requirement | Minimum version | Notes |
 |-------------|----------------|-------|
-| macOS | Ventura (13) or later | Required by Xcode 15 |
-| Xcode | 14.0 | Install from Mac App Store |
+| macOS | Sequoia (15.6) or later | Required by Xcode 26+ |
+| Xcode | 26.0+ | Required for App Store Connect submissions |
 | Xcode Command Line Tools | matching Xcode | `xcode-select --install` |
 | Rust toolchain | stable | `rustup default stable` |
 | Tauri CLI | 2.x | installed by `ios-setup.shs` |
@@ -25,7 +25,7 @@ sh tools/tauri-shell/scripts/ios-setup.shs
 
 The script:
 1. Confirms you are on macOS.
-2. Verifies Xcode >= 14 via `xcodebuild -version`.
+2. Verifies Xcode >= 26 via `xcodebuild -version`.
 3. Adds three Rust cross-compilation targets:
    - `aarch64-apple-ios` — physical device (arm64)
    - `aarch64-apple-ios-sim` — Apple Silicon simulator

@@ -9,36 +9,27 @@
 #
 # Usage: simple pkg <subcommand> [options]
 
-use app.pkg.install.{do_install, do_add, do_remove}
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple getpid collision in this unit, tracked as todo_db ids 600-606; drop when renamed
+use app.pkg.install.{do_install, do_add, do_remove, PackageInstallLayout, install_package_layout}
+use app.pkg.inspect_cli.{run_inspect_command}
+use app.pkg.git_update_cli.{run_workspace_git_recovery_command}
 use app.pkg.manifest.{generate_manifest}
+use app.pkg.publish_cli.{run_package_publish_command}
+use app.pkg.review_submission_cli.{run_review_submission_command}
+use app.pkg.pack_cli.{run_package_pack_command}
+use app.pkg.register_cli.{run_register_command}
+use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
+use app.pkg.registry_search_cli.{run_registry_search_command}
+use app.pkg.workspace_inspect.{run_workspace_inspect_command}
+use app.pkg.registry_verify_cli.{is_managed_package_verify_request, run_managed_package_verify_command}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
-use app.io.mod.{env_get, process_run, file_write}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.sffi.system.{args_get}
 
-use std.io_runtime.{file_exists, read_file_text_result}
-
-@unsafe(reason: "raw CLI argument array ownership and encoding are provider-defined", capabilities: [ffi])
-extern fn rt_cli_get_args() -> [text]
-
-@always_inline
-fn _pkg_cli_args_raw() -> [text]:
-    unsafe(capabilities: [ffi]):
-        rt_cli_get_args()
-
-# Get current working directory
-fn pkg_cwd() -> text:
-    val os = env_get("OS")
-    var is_windows = false
-    if os != nil and os != "":
-        is_windows = os.lower().contains("windows")
-    var cmd = "pwd"
-    if is_windows:
-        cmd = "cd"
-    val (out, _, _) = if is_windows:
-        process_run("cmd.exe", ["/c", cmd])
-    else:
-        process_run("/bin/sh", ["-c", cmd])
-    out.trim()
+use std.io_runtime.{file_exists}
 
 fn print_help():
     print "Simple Package Manager"
@@ -48,16 +39,39 @@ fn print_help():
     print "Commands:"
     print "  init                  Create a new package.sdn"
     print "  install               Install all dependencies"
+    print "  install @namespace/package@version --registry=ID --registry-binding=FILE --toolchain-version=FILE"
+    print "    --registry-snapshot-dir=DIR installs from a signed local snapshot"
+    print "    --registry-lock=FILE records or replays an exact registry graph"
+    print "    --registry-preference-lock=OLD uses prior choices with a new --registry-lock=NEW"
+    print "    --frozen requires an existing matching registry lock"
     print "  add <package>         Add a dependency"
     print "  remove <package>      Remove a dependency"
+    print "  recover [--json]     Recover a pending local Git update from its exact lock witness"
+    print "  list [--dev] [--json]  Observe declared workspace dependencies without network"
+    print "  search QUERY         Search an explicitly selected signed offline snapshot"
+    print "  verify @scope/name --registry=ID --generation-parent=DIR  Check managed member bytes"
+    print "  verify [NAME] [--dev] [--json]  Check workspace lock and view identity"
+    print "  register              Submit registration to an explicit development registry"
+    print "    --repository <url> --registry-path <absolute-path>"
+    print "    --github-cli=<absolute-file> prepares a GitHub submission for review"
+    print "  publish --dry-run --archive=FILE --sidecar=FILE --registry=ID --package=@scope/name --version=VERSION --kind=KIND"
+    print "  publish --prepare-submission  Prepare a release request for registry review; see pkg publish --help"
+    print "  review-submission      Read-only validation against an operator-reviewed namespace and GitHub observation"
+    print "    Validates local exact bytes only; does not submit or admit a release."
+    print "  inspect --archive <file.spk>  List archive contents without installing"
+    print "  pack --plan=FILE --payload-root=DIR --output=FILE [--target=TRIPLE] [--release-sidecar] [--streaming-stored | --streaming-fixed]"
     print ""
     print "Install options:"
     print "  --json               Output as JSON"
     print "  --frozen              Only install from lock file"
     print "  --dry-run             Show what would be installed"
     print "  --dev                 Include dev dependencies"
-    for line in log_options_help():
+    val log_help: [text] = log_options_help()
+    var help_index = 0
+    while help_index < log_help.len():
+        val line = log_help[help_index]
         print "  {line}"
+        help_index = help_index + 1
     print ""
     print "Add options:"
     print "  --git=<url>           Add as git dependency"
@@ -81,6 +95,18 @@ fn _is_log_option(arg: text) -> bool:
         arg == "--no-progress" or arg == "--log-mode" or arg == "--surface" or
         arg == "--progress" or arg.starts_with("--log-mode=") or
         arg.starts_with("--surface=") or arg.starts_with("--progress=")
+
+fn _pkg_command_arguments(args: [text]) -> [text]:
+    var command_args: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+            index = index + 1
+        elif not _is_log_option(arg):
+            command_args.push(arg)
+        index = index + 1
+    command_args
 
 fn _project_name(project_dir: text, name: text) -> text:
     if name != "":
@@ -119,31 +145,18 @@ fn _do_init_human(project_dir: text, name: text) -> i64:
     print "Created package.sdn for '{project_name}'"
     0
 
-fn _count_manifest_section(source: text, section: text) -> i64:
-    val lines = source.split("\n")
-    var in_section = false
-    var count: i64 = 0
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed == "{section}:":
-            in_section = true
-        elif in_section and trimmed.ends_with(":") and not line.starts_with(" ") and not line.starts_with("\t"):
-            in_section = false
-        elif in_section and trimmed != "" and line.starts_with("    ") and trimmed.contains(":"):
-            count = count + 1
-    count
-
-fn _print_install_dry_run_json(project_dir: text, include_dev: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    val source = match read_file_text_result(manifest_path):
-        case Ok(content): content
-        case Err(read_error):
-            error("pkg", "pkg install: {read_error}")
+fn _print_install_json(project_dir: text, include_dev: bool, frozen: bool, dry_run: bool) -> i64:
+    val layout = PackageInstallLayout(manifest_path: "{project_dir}/package.sdn",
+        lock_path: "{project_dir}/package.lock.sdn", view_path: "{project_dir}/packages")
+    val summary = match install_package_layout(layout, frozen, dry_run, include_dev, true):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg install: {message}")
             return 1
-    val dep_count = _count_manifest_section(source, "dependencies")
-    val dev_count = if include_dev: _count_manifest_section(source, "dev_dependencies") else: 0
-    val total = dep_count + dev_count
-    print "{\"command\":\"pkg install\",\"status\":\"ok\",\"dry_run\":true,\"dependencies\":{dep_count},\"dev_dependencies\":{dev_count},\"total\":{total}}"
+    print json_value_serialize(json_value_object_from([
+        ("command", JsonValue.Str("pkg install")), ("status", JsonValue.Str("ok")),
+        ("dry_run", JsonValue.Bool(dry_run)), ("dependencies", JsonValue.Int(summary.dependencies)),
+        ("dev_dependencies", JsonValue.Int(summary.dev_dependencies)), ("total", JsonValue.Int(summary.names.len()))]))
     0
 
 fn main() -> i64:
@@ -153,7 +166,7 @@ fn main() -> i64:
     # cli_run_file gives us [pkg, subcommand, ...] in filtered_args
     # We need to extract subcommand from what we receive.
 
-    val all_args = _pkg_cli_args_raw()
+    val all_args = args_get()
 
     # Find "pkg" in args and get everything after it
     var args: [text] = []
@@ -192,13 +205,38 @@ fn main() -> i64:
     val sub_args = if args.len() > 1: args[1:] else: []
     var as_json = log_opts.log_mode == "json"
 
-    val project_dir = pkg_cwd()
+    if subcommand == "inspect":
+        return run_inspect_command(_pkg_command_arguments(sub_args), as_json)
+    if subcommand == "search":
+        return run_registry_search_command(_pkg_command_arguments(sub_args), as_json)
+    if subcommand == "verify":
+        val verify_args = _pkg_command_arguments(sub_args)
+        if is_managed_package_verify_request(verify_args):
+            return run_managed_package_verify_command(verify_args, as_json)
+    if subcommand == "publish":
+        return run_package_publish_command(_pkg_command_arguments(sub_args), as_json)
+    if subcommand == "review-submission":
+        return run_review_submission_command(_pkg_command_arguments(sub_args), as_json)
+    if subcommand == "pack":
+        return run_package_pack_command(_pkg_command_arguments(sub_args), as_json)
+    if subcommand == "install" or subcommand == "i":
+        val command_args = _pkg_command_arguments(sub_args)
+        if is_registry_install_request(command_args):
+            return run_registry_install_command(command_args, as_json)
+    if subcommand == "help" or subcommand == "-h" or subcommand == "--help":
+        print_help()
+        return 0
+    val project_dir = cwd()
+    if project_dir == nil or project_dir == "":
+        error("pkg", "Cannot determine the current working directory")
+        return 1
+
+    if subcommand == "list" or subcommand == "verify":
+        return run_workspace_inspect_command(project_dir, subcommand, _pkg_command_arguments(sub_args), as_json)
+    if subcommand == "recover":
+        return run_workspace_git_recovery_command(project_dir, _pkg_command_arguments(sub_args), as_json)
 
     match subcommand:
-        case "help" | "-h" | "--help":
-            print_help()
-            return 0
-
         case "init":
             var name = ""
             var ai = 0
@@ -241,18 +279,21 @@ fn main() -> i64:
                 elif _is_log_option(arg):
                     pass
                 ai = ai + 1
-            if as_json and dry_run:
-                return _print_install_dry_run_json(project_dir, include_dev)
+            if as_json:
+                return _print_install_json(project_dir, include_dev, frozen, dry_run)
             if log_opts.progress != "summary":
                 val progress_line = render_progress(log_opts.progress, 1, 1, "pkg install")
                 if progress_line != "":
                     print progress_line
             return do_install(project_dir, frozen, dry_run, include_dev)
 
+        case "register":
+            return run_register_command(project_dir, sub_args, as_json)
+
         case "add" | "a":
             var package_spec = ""
             var git_url = ""
-            var git_branch = "main"
+            var git_branch = ""
             var git_tag = ""
             var path_dep = ""
             var is_dev = false
@@ -263,19 +304,40 @@ fn main() -> i64:
                 if arg == "--dev":
                     is_dev = true
                 elif arg.starts_with("--git="):
-                    git_url = arg[6:]
+                    if git_url != "" or arg.byte_len() == 6:
+                        print "pkg add: empty or repeated source option"
+                        return 1
+                    git_url = arg.substring(6)
                 elif arg.starts_with("--branch="):
-                    git_branch = arg[9:]
+                    if git_branch != "" or arg.byte_len() == 9:
+                        print "pkg add: empty or repeated source option"
+                        return 1
+                    git_branch = arg.substring(9)
                 elif arg.starts_with("--tag="):
-                    git_tag = arg[6:]
+                    if git_tag != "" or arg.byte_len() == 6:
+                        print "pkg add: empty or repeated source option"
+                        return 1
+                    git_tag = arg.substring(6)
                 elif arg.starts_with("--path="):
-                    path_dep = arg[7:]
+                    if path_dep != "" or arg.byte_len() == 7:
+                        print "pkg add: empty or repeated source option"
+                        return 1
+                    path_dep = arg.substring(7)
                 elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+                    if ai + 1 >= sub_args.len():
+                        print "pkg add: missing log option value"
+                        return 1
                     ai = ai + 1
                 elif _is_log_option(arg):
                     pass
                 elif not arg.starts_with("-"):
+                    if package_spec != "":
+                        print "pkg add: more than one package alias"
+                        return 1
                     package_spec = arg
+                else:
+                    print "pkg add: unsupported argument {arg}"
+                    return 1
                 ai = ai + 1
 
             if package_spec == "":

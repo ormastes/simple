@@ -483,9 +483,11 @@ fn managed_phase_cli_locked_v1(owner: ManagedPhaseAdmissionV1,
     while not builder_work_deadline_expired_v1(current_time_ms(), deadline):
         if managed_phase_stop_requested_v1(owner.root):
             return Err("managed phase owner stop requested")
+        var progressed = false
         for i in 0..owner.tasks.len():
             if owner.states[i] == "RUNNING":
                 if val result = owner.collect(i)?:
+                    progressed = true
                     val classification = builder_failure_class_v1(result.status, result.exit_code, true)
                     if classification == "infrastructure-abort":
                         return Err("managed phase infrastructure failure")
@@ -507,15 +509,21 @@ fn managed_phase_cli_locked_v1(owner: ManagedPhaseAdmissionV1,
                 if managed_phase_stop_requested_v1(owner.root):
                     return Err("managed phase owner stop requested")
                 val decision = owner.try_start(i)?
-                if decision == "DEPENDENCY_BLOCKED": failed = true
-                elif decision != "STARTED": pending = true
+                if decision == "STARTED":
+                    progressed = true
+                elif decision == "DEPENDENCY_BLOCKED":
+                    failed = true
+                    progressed = true
+                else:
+                    pending = true
             if owner.states[i] == "RUNNING": running = true
         if not running:
             if not pending: return Ok(if failed: 1 else: 0)
             # Keep the live parent and its ownership lock while external host
             # pressure clears. Do not turn transient admission into failure or
             # repeatedly reopen its durable ownership ledger.
-        sleep_ms(poll_ms)
+        if not progressed:
+            sleep_ms(poll_ms)
     Err("managed phase bounded lifetime reached")
 
 fn managed_phase_stop_requested_v1(root: text) -> bool:

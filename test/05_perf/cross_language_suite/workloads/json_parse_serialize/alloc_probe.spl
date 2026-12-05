@@ -1,0 +1,113 @@
+# Native allocation ratchet for the JSON hot path (not a suite workload:
+# run_suite.shs only builds bench.*).
+#
+# On the C runtime every tuple, string, array and dict is a registered heap
+# object, and the time of json_parse_serialize follows their count, so the
+# count is the deterministic number to pin. Wall time on this host is not:
+# the same binary runs 17 or 28 ms depending on the core it lands on.
+#
+# Heap objects for the 100-object bench payload (rt_heap_alloc_count deltas):
+#                 2026-12-01 before    after     limit
+#   json_tokenize        3004          1393      1500
+#   json_parse           4501          2899      3100
+#   json_serialize       2097           697       800
+#   tokenize "[1]"          4             2         2
+#   tokenize one object    31            14        16
+# It also checks, in native code, the outputs the allocation cuts must not
+# change: the round-trip bytes, both string error messages and the bounded
+# tokenizer's tokens.
+#
+# Build + run (from the repo root; prints PASS or one FAIL line per miss):
+#   SIMPLE_LIB=$PWD/src <simple> compile \
+#       test/05_perf/cross_language_suite/workloads/json_parse_serialize/alloc_probe.spl \
+#       -o /tmp/json_alloc_probe --native && /tmp/json_alloc_probe
+
+use std.common.string_builder.{StringBuilder}
+use std.common.json.parser.{json_parse, json_parse_with_error}
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded}
+use std.common.json.serializer.{json_serialize}
+
+extern fn rt_heap_alloc_count() -> i64
+extern fn rt_exit(code: i64)
+
+fn build_payload(count: i64) -> text:
+    var sb = StringBuilder.new()
+    sb.push("[")
+    var i = 0
+    while i < count:
+        if i > 0:
+            sb.push(",")
+        val v = (i * 37 + 13) % 1000
+        val ok_str = if i % 2 == 0: "true" else: "false"
+        sb.push("{{\"id\":{i},\"name\":\"item_{i}\",\"val\":{v},\"ok\":{ok_str}}}")
+        i = i + 1
+    sb.push("]")
+    sb.to_text()
+
+fn tokenize_allocs(src: text) -> i64:
+    val before = rt_heap_alloc_count()
+    val toks = json_tokenize(src)
+    val after = rt_heap_alloc_count()
+    if toks.len() == 0:
+        return -1
+    after - before
+
+fn over(name: text, got: i64, limit: i64) -> i64:
+    if got < 0 or got > limit:
+        print "FAIL {name}: {got} heap objects, limit {limit}"
+        return 1
+    0
+
+fn differs(name: text, got: text, want: text) -> i64:
+    if got != want:
+        print "FAIL {name}: got '{got}', want '{want}'"
+        return 1
+    0
+
+fn main():
+    val payload = build_payload(100)
+    val one_object = build_payload(1)
+    val a0 = rt_heap_alloc_count()
+    val toks = json_tokenize(payload)
+    val a1 = rt_heap_alloc_count()
+    val parsed = json_parse(payload)
+    val a2 = rt_heap_alloc_count()
+    val out = json_serialize(parsed)
+    val a3 = rt_heap_alloc_count()
+    val small_number = tokenize_allocs("[1]")
+    val small_object = tokenize_allocs(one_object)
+    print "json_alloc tokens={toks.len()} tokenize={a1 - a0} parse={a2 - a1} serialize={a3 - a2} tokenize_one_number={small_number} tokenize_one_object={small_object}"
+
+    var failed = 0
+    failed = failed + over("json_tokenize", a1 - a0, 1500)
+    failed = failed + over("json_parse", a2 - a1, 3100)
+    failed = failed + over("json_serialize", a3 - a2, 800)
+    failed = failed + over("json_tokenize [1]", small_number, 2)
+    failed = failed + over("json_tokenize one object", small_object, 16)
+
+    failed = failed + differs("round trip", out, payload)
+    val nested = "{{\"a\":[true,false,null],\"b\":{{}},\"c\":\"x\\ny\"}}"
+    failed = failed + differs("nested round trip", json_serialize(json_parse(nested)), nested)
+    val unterminated = json_tokenize("[1, \"open")
+    val unterminated_last = unterminated[unterminated.len() - 1]
+    failed = failed + differs("unterminated type", unterminated_last.0, "INVALID")
+    failed = failed + differs("unterminated message", unterminated_last.1, "Unterminated string")
+    val bad_escape = json_tokenize("\"bad\\qescape\"")
+    val bad_escape_last = bad_escape[bad_escape.len() - 1]
+    failed = failed + differs("invalid escape message", bad_escape_last.1, "Invalid string escape")
+    val parse_error = json_parse_with_error("[\"a\\qb\"]")
+    failed = failed + differs("parse error", parse_error.1, "Unexpected token: Invalid string escape")
+    val bounded = json_tokenize_bounded("[true,false,null,{{}}]", 64, 20)
+    val bounded_true = bounded.1[1]
+    val bounded_false = bounded.1[3]
+    val bounded_brace = bounded.1[7]
+    failed = failed + differs("bounded TRUE", bounded_true.0, "TRUE")
+    failed = failed + differs("bounded false value", bounded_false.1, "false")
+    failed = failed + differs("bounded LBRACE", bounded_brace.0, "LBRACE")
+    val bounded_open = json_tokenize_bounded("\"abc", 64, 10)
+    failed = failed + differs("bounded unterminated", bounded_open.2, "Unterminated string")
+
+    if failed > 0:
+        print "json_alloc_probe: {failed} check(s) FAILED"
+        rt_exit(1)
+    print "json_alloc_probe: PASS"

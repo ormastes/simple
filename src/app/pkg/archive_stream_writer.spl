@@ -1,0 +1,195 @@
+# Bounded canonical USTAR and stored gzip for already planned package members.
+# The caller supplies the verified metadata bytes and owns a private output
+# sink. A receipt describes produced bytes before any filesystem publication.
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_integrity.{require_package_writer_member_layout_v1}
+use app.pkg.archive_paths.{PackageArchivePathSetV1}
+use std.common.archive.ustar.{UstarEntryHeader}
+use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{GzipFixedEncoderV1, GzipFixedEncodeLimitsV1}
+use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{GzipStoredEncoderV1, GzipStoredEncodeLimitsV1}
+
+pub struct PackageStoredArchiveReceiptV1:
+    sha256: text
+    @allow(primitive_api) # reason: exact compressed wire length bound to the release record
+    length: i64
+
+pub struct PackageStoredArchiveEndV1:
+    before_footer: [u8]
+    final_chunk: [u8]
+    receipt: PackageStoredArchiveReceiptV1
+
+enum PackageStoredWritePhaseV1:
+    Initial
+    Writing
+    Finished
+    Failed
+
+pub class PackageStoredArchiveWriterV1:
+    var tar: UstarStreamWriter
+    var gzip: GzipStoredEncoderV1
+    var fixed: GzipFixedEncoderV1?
+    var digest: Sha256StreamV1
+    var paths: PackageArchivePathSetV1
+    var phase: PackageStoredWritePhaseV1
+    # The first two members have distinct canonical positions.
+    @allow(primitive_api) # reason: bounded USTAR wire member ordinal reserves the two canonical metadata positions
+    var members: i64
+    var previous_payload: text
+
+    static fn create(limits: PackageArchiveLimits) -> Result<PackageStoredArchiveWriterV1, text>:
+        if limits.files < 2: return Err("Package archive requires two metadata members")
+        val tar = UstarStreamWriter.create(limits.expanded_bytes, limits.files, 8192)?
+        val gzip = match GzipStoredEncoderV1.create(GzipStoredEncodeLimitsV1(max_input_bytes: limits.expanded_bytes,
+                max_output_bytes: limits.compressed_bytes, max_chunk_bytes: 8192)):
+            case Ok(value): value
+            case Err(_): return Err("Invalid stored package archive limits")
+        Ok(PackageStoredArchiveWriterV1(tar: tar, gzip: gzip, fixed: None, digest: sha256_stream_v1_new(),
+            paths: PackageArchivePathSetV1.create(), phase: PackageStoredWritePhaseV1.Initial,
+            members: 0, previous_payload: ""))
+
+    static fn create_fixed(limits: PackageArchiveLimits) -> Result<PackageStoredArchiveWriterV1, text>:
+        var writer = PackageStoredArchiveWriterV1.create(limits)?
+        val fixed = match GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(max_input_bytes: limits.expanded_bytes,
+                max_output_bytes: limits.compressed_bytes, max_chunk_bytes: 8192)):
+            case Ok(value): value
+            case Err(_): return Err("Invalid fixed package archive limits")
+        writer.fixed = Some(fixed)
+        Ok(writer)
+
+    me gzip_start() -> Result<[u8], text>:
+        if val selected = self.fixed:
+            var codec: GzipFixedEncoderV1 = selected
+            val result = codec.start()
+            self.fixed = Some(codec)
+            match result:
+                case Ok(value): return Ok(value)
+                case Err(_): return Err("Cannot start fixed package gzip stream")
+        var codec: GzipStoredEncoderV1 = self.gzip
+        val result = codec.start()
+        self.gzip = codec
+        match result:
+            case Ok(value): Ok(value)
+            case Err(_): Err("Cannot start stored package gzip stream")
+
+    me gzip_update(bytes: [u8]) -> Result<[u8], text>:
+        if val selected = self.fixed:
+            var codec: GzipFixedEncoderV1 = selected
+            val result = codec.update(bytes)
+            self.fixed = Some(codec)
+            match result:
+                case Ok(value): return Ok(value)
+                case Err(_): return Err("Fixed package gzip stream refused USTAR chunk")
+        var codec: GzipStoredEncoderV1 = self.gzip
+        val result = codec.update(bytes)
+        self.gzip = codec
+        match result:
+            case Ok(value): Ok(value)
+            case Err(_): Err("Stored package gzip stream refused USTAR chunk")
+
+    me gzip_finish() -> Result<[u8], text>:
+        if val selected = self.fixed:
+            var codec: GzipFixedEncoderV1 = selected
+            val result = codec.finish()
+            self.fixed = Some(codec)
+            match result:
+                case Ok(value): return Ok(value)
+                case Err(_): return Err("Cannot finish fixed package gzip stream")
+        var codec: GzipStoredEncoderV1 = self.gzip
+        val result = codec.finish()
+        self.gzip = codec
+        match result:
+            case Ok(value): Ok(value)
+            case Err(_): Err("Cannot finish stored package gzip stream")
+
+    @allow(primitive_api) # reason: exact emitted compressed byte count comes from the completed codec wire receipt
+    fn gzip_length() -> Result<i64, text>:
+        if val codec = self.fixed:
+            match codec.receipt():
+                case Ok(value): return Ok(value.output_bytes)
+                case Err(_): return Err("Fixed package gzip receipt is incomplete")
+        match self.gzip.receipt():
+            case Ok(value): Ok(value.output_bytes)
+            case Err(_): Err("Stored package gzip receipt is incomplete")
+
+    me start() -> Result<[u8], text>:
+        if self.phase != PackageStoredWritePhaseV1.Initial: return Err("Package archive writer is already started")
+        self.phase = PackageStoredWritePhaseV1.Failed
+        val started = self.gzip_start()
+        val wire = match started:
+            case Ok(value): self.record(value)?
+            case Err(_): return Err("Cannot start package gzip stream")
+        self.phase = PackageStoredWritePhaseV1.Writing
+        Ok(wire)
+
+    me begin_entry(entry: UstarEntryHeader) -> Result<[u8], text>:
+        self.begin_write()?
+        require_package_writer_member_layout_v1(entry, self.members, self.previous_payload)?
+        var paths: PackageArchivePathSetV1 = self.paths
+        paths.accept(entry.path)?
+        self.paths = paths
+        var tar: UstarStreamWriter = self.tar
+        val header = tar.begin_entry(entry)
+        self.tar = tar
+        val wire = self.emit_tar(header?)?
+        if self.members >= 2: self.previous_payload = entry.path
+        self.members = 1 + self.members
+        self.phase = PackageStoredWritePhaseV1.Writing
+        Ok(wire)
+
+    me append(bytes: [u8]) -> Result<[u8], text>:
+        self.begin_write()?
+        var tar: UstarStreamWriter = self.tar
+        val accepted = tar.append(bytes)
+        self.tar = tar
+        val wire = self.emit_tar(accepted?)?
+        self.phase = PackageStoredWritePhaseV1.Writing
+        Ok(wire)
+
+    me end_entry() -> Result<[u8], text>:
+        self.begin_write()?
+        var tar: UstarStreamWriter = self.tar
+        val padding = tar.end_entry()
+        self.tar = tar
+        val wire = self.emit_tar(padding?)?
+        self.phase = PackageStoredWritePhaseV1.Writing
+        Ok(wire)
+
+    me finish() -> Result<PackageStoredArchiveEndV1, text>:
+        self.begin_write()?
+        if self.members < 2: return Err("Package archive is missing required metadata")
+        var tar: UstarStreamWriter = self.tar
+        val terminator = tar.finish()
+        self.tar = tar
+        val prior = self.emit_tar(terminator?)?
+        val finished = self.gzip_finish()
+        val tail = match finished:
+            case Ok(value): self.record(value)?
+            case Err(_): return Err("Cannot finish package gzip stream")
+        val length = self.gzip_length()?
+        var digest: Sha256StreamV1 = self.digest
+        val sha256 = match digest.finish_hex():
+            case Some(value): value
+            case None: return Err("Cannot finalize package archive SHA-256")
+        self.digest = digest
+        self.phase = PackageStoredWritePhaseV1.Finished
+        Ok(PackageStoredArchiveEndV1(before_footer: prior, final_chunk: tail,
+            receipt: PackageStoredArchiveReceiptV1(sha256: sha256, length: length)))
+
+    me begin_write() -> Result<(), text>:
+        if self.phase != PackageStoredWritePhaseV1.Writing: return Err("Package archive writer is unavailable")
+        self.phase = PackageStoredWritePhaseV1.Failed
+        Ok(())
+
+    me emit_tar(bytes: [u8]) -> Result<[u8], text>:
+        val encoded = self.gzip_update(bytes)
+        match encoded:
+            case Ok(wire): self.record(wire)
+            case Err(_): Err("Package gzip stream refused the next USTAR chunk")
+
+    me record(bytes: [u8]) -> Result<[u8], text>:
+        var digest: Sha256StreamV1 = self.digest
+        if not digest.update(bytes): return Err("Cannot hash the stored package output")
+        self.digest = digest
+        Ok(bytes)

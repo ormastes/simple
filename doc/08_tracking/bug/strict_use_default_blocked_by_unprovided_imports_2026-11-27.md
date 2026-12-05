@@ -1,6 +1,6 @@
 # Strict braced-`use` default is blocked by unprovided imports (2026-11-27)
 
-**Status:** open (7 rows left after batch 4)
+**Status:** open (6 rows left after batch 4)
 **Area:** stdlib and specs; seed loader `SIMPLE_STRICT_USE`
 
 ## Symptom
@@ -41,7 +41,6 @@ Batch 4 (work/strict-use-census-4-20261127) fixed 11 of the 18 rows plus `SYM_OS
 
 Rows left (all re-checked, symbol exists nowhere, spec is the only caller):
 ```
-1	DescriptorTable	std.nogc_async_mut.gpu.object_vm.{...}	undefined: class folded into the object_vm oracle fns (descriptor_table.spl:29); object_vm_descriptor_spec is the superseded class-based spec, its 6 claims are only partly ported by descriptor_table_spec (resolve handles, miss coalescing, forged handle faults not ported)
 1	GpuCasStore	std.nogc_async_mut.gpu.store.{...}	undefined: only CasStore exists, create/open API differs; spec stale
 1	NVFS_STREAM_INGEST_PROVIDER_V1	std.fs_driver.nvfs_driver.{...}	whole streaming-ingest adapter (stream_ingest_begin/append/finish/abort_v1, evidence) missing; 3 specs name it
 1	PropertyTrees	std.cc.entity.property_tree.{...}	cc module has no PropertyTrees/property_trees_new/ScrollNode; only an unrelated render_opt.PropertyTrees class exists
@@ -56,3 +55,12 @@ For each site, import from the defining module, or add an explicit `export` when
 **Batch 3 follow-up (pre-existing failures, not a regression):** `test/01_unit/lib/hardware/fpga_linux/synthesis_wrapper_vexriscv_spec.spl` gives 11 pass / 5 fail. The 5 failures are AC-3 TCL assertions: `add_files` for `.v`, the VexRiscv filename, `.v` extension, `S_AXI_HP0` enable, `PSU__USE__S_AXI_GP`/HP config. The base commit before batch 3 gives the identical verdict without strict. The `describe` titles name `SynthesisProject add_verilog_sources` / `enable_axi_hp_port`, which exist nowhere. Either implement those generator features or rewrite the spec against `generate_vivado_tcl_rv64`.
 
 **Batch 4 follow-up:** unmasked pre-existing failures are filed in `strict_census_batch4_unmasked_failures_2026-11-27.md`.
+
+## Batch 5 triage (2026-11-28): all 6 rows stay open
+Re-checked at `origin/release/1.0.0` (`32285585673`); no strict-use fix landed since batch 4. The only importers of each missing name are specs, and each spec asserts a feature that does not exist, so neither a minimal provider nor an import removal is honest:
+- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class; the old spec's entity-handle, read_byte, metadata-size, no-pending-miss and eviction_count claims went with the class, since the fn API has no such surface (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
+- `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
+- `NVFS_STREAM_INGEST_PROVIDER_V1`: three specs (`nvfs_streaming_ingest_adapter_{source_,}spec`, `nvfs_staged_tree_materializer_v1_contract_spec`) need the whole streaming-ingest adapter.
+- `PropertyTrees`: `std.cc.entity.property_tree` provides only the Transform/Clip/Effect trees; `PropertyTrees`, `property_trees_new` and `ScrollNode` are missing. Sole importer is `test/01_unit/lib/cc/property_tree_spec.spl`; see `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`.
+- `TextBlitCache`, `build_gcm_explicit_nonce_hex`, `generate_k26_soc_top_vexriscv`: each a whole missing feature with a single spec caller.
+The default stays non-strict; the census is not empty, so it was not re-run.

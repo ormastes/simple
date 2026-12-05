@@ -10,7 +10,10 @@
 #           runtime symbol classes yet.
 # The CLI flag `native-build --runtime-owner=<owner>` sets SIMPLE_RUNTIME_OWNER.
 
-use compiler.backend.linker.coff.coff_runtime_owner.{runtime_owner_select_v1, runtime_owner_object_definitions_v1, runtime_owner_cede_archive_file_v1, runtime_owner_cede_archive_file_for_machine_v1, runtime_owner_write_bytes_v1, runtime_owner_object_machine_v1}
+@when(os = "windows" or feature = "coff"):
+use compiler.backend.linker.coff.coff_runtime_owner.{runtime_owner_object_definitions_v1, runtime_owner_cede_archive_file_v1, runtime_owner_cede_archive_file_for_machine_v1, runtime_owner_write_bytes_v1, runtime_owner_object_machine_v1}
+@end
+use compiler.backend.linker.coff_feature.{COFF_NOT_BUILT_ERROR}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_hash_sha256_or_empty, file_read_bytes, file_read, file_write, file_size_raw, dir_create_all, process_run}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
@@ -18,7 +21,13 @@ use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_absolute_v1}
 
 pub fn llvm_runtime_owner_v1() -> Result<text, text>:
-    runtime_owner_select_v1("", env_get("SIMPLE_RUNTIME_OWNER") ?? "")
+    val requested = env_get("SIMPLE_RUNTIME_OWNER") ?? ""
+    val owner = if requested == "": "c" else: requested.lower()
+    if owner == "c" or owner == "rust":
+        return Ok(owner)
+    if owner == "simple":
+        return Err("unsupported runtime owner 'simple': no pure-Simple owner set exists for the hosted rt_* symbol classes (runtime_native/thread/process/memory); use --runtime-owner=c or --runtime-owner=rust")
+    Err("unknown runtime owner '{requested}' (expected c, rust or simple)")
 
 pub fn llvm_runtime_owner_coff_flavor_v1(hosted_os: text, target: text, mingw: bool) -> text:
     """Explicit target ABI wins over the host; empty/host retains native routing."""
@@ -79,13 +88,13 @@ pub fn llvm_runtime_owner_c_archive_v1(native_all: text, c_objects: [text],
     val native_all_digest = file_hash_sha256_or_empty(native_all)
     if not _runtime_owner_digest_valid_v1(native_all_digest):
         return Err("runtime owner c: cannot hash native archive {native_all}")
-    var identity = "runtime-owner-c-v1;{native_all_digest}"
+    var identity_parts: [text] = ["runtime-owner-c-v1", native_all_digest]
     for object in c_objects:
         val object_digest = file_hash_sha256_or_empty(object)
         if not _runtime_owner_digest_valid_v1(object_digest):
             return Err("runtime owner c: cannot hash C object {object}")
-        identity = identity + ";{object_digest}"
-    val key = sha256_text(identity).substring(0, 24)
+        identity_parts.push(object_digest)
+    val key = sha256_text(identity_parts.join(";")).substring(0, 24)
     val dir = cache_root + "/runtime_owner_c/" + key
     val derived = dir + "/simple_native_all.lib"
     val sealed = dir + "/LLVM-C.lib"
@@ -93,6 +102,7 @@ pub fn llvm_runtime_owner_c_archive_v1(native_all: text, c_objects: [text],
     if file_exists(derived) and file_exists(sealed) and
             file_size_raw(derived) == file_size_raw(native_all):
         return Ok(derived)
+    @when(os = "windows" or feature = "coff"):
     var objects: [[u8]] = []
     for object in c_objects:
         val bytes = file_read_bytes(object)
@@ -118,6 +128,9 @@ pub fn llvm_runtime_owner_c_archive_v1(native_all: text, c_objects: [text],
         return Err("runtime owner c: cannot seal LLVM-C.lib into {dir}")
     print "[runtime-owner] c: ceded {ceded.undefined} Rust definitions in {ceded.members} members ({ceded.demoted} COMDATs demoted) -> {derived}"
     Ok(derived)
+    @else:
+    Err(COFF_NOT_BUILT_ERROR)
+    @end
 
 fn _runtime_owner_digest_valid_v1(digest: text) -> bool:
     if digest.byte_len() != 64: return false
@@ -142,9 +155,12 @@ pub fn llvm_runtime_owner_c_gnu_archive_v1(native_all: text, c_objects: [text],
     val source_digest = file_hash_sha256_or_empty(native_all)
     if not _runtime_owner_digest_valid_v1(source_digest):
         return Err("runtime owner c: cannot hash GNU archive {native_all}")
+    @when(os = "windows" or feature = "coff"):
     # Content compatibility excludes invocation-local paths (simple_rt_<PID>).
     # Those actual paths are still read, machine-checked and content-bound below.
-    var identity = "runtime-owner-gnu-c-v2;abi-v1;index=rDs;{target};{machine};{source_digest}"
+    var identity_parts: [text] = [
+        "runtime-owner-gnu-c-v2", "abi-v1", "index=rDs", target, "{machine}", source_digest
+    ]
     var objects: [[u8]] = []
     for object in c_objects:
         val digest = file_hash_sha256_or_empty(object)
@@ -153,8 +169,9 @@ pub fn llvm_runtime_owner_c_gnu_archive_v1(native_all: text, c_objects: [text],
             return Err("runtime owner c: cannot bind C object {object}")
         if runtime_owner_object_machine_v1(bytes) != machine:
             return Err("runtime owner c: C object machine differs from GNU target: {object}")
-        identity = identity + ";{digest}"
+        identity_parts.push(digest)
         objects.push(bytes)
+    val identity = identity_parts.join(";")
     val owned = runtime_owner_object_definitions_v1(objects)
     val ceded = match runtime_owner_cede_archive_file_for_machine_v1(native_all, owned, machine):
         case Ok(result): result
@@ -211,6 +228,9 @@ pub fn llvm_runtime_owner_c_gnu_archive_v1(native_all: text, c_objects: [text],
     file_delete(staged)
     dir_remove(staging, false)
     return Ok(derived)
+    @else:
+    return Err(COFF_NOT_BUILT_ERROR)
+    @end
 
 export llvm_runtime_owner_v1, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
 export llvm_runtime_owner_c_archive_v1

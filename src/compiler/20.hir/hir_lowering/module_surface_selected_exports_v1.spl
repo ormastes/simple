@@ -4,6 +4,8 @@ use compiler.hir.hir_lowering.module_surface_types.*
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
 use compiler.common.module_path_naming.{module_source_relative_path}
 
+extern fn rt_array_free<T>(array: [T])
+
 pub fn module_surface_export_category_name_v1(category: ModuleSurfaceExportCategoryV1) -> text:
     match category:
         ModuleSurfaceExportCategoryV1.Function: "function"
@@ -110,17 +112,21 @@ class SelectedExportCandidatesV1:
     export_items: [i64] = []
     export_routes: [i64] = []
 
+fn selected_candidates_reset_v1(candidates: SelectedExportCandidatesV1):
+    candidates.tier = -1
+    candidates.kinds.clear()
+    candidates.targets.clear()
+    candidates.import_rows.clear()
+    candidates.import_items.clear()
+    candidates.export_rows.clear()
+    candidates.export_items.clear()
+    candidates.export_routes.clear()
+
 fn selected_candidate_add_v1(candidates: SelectedExportCandidatesV1, tier: i64, kind: i64, target: i64, import_row: i64, import_item: i64, export_row: i64, export_item: i64, export_route: i64):
     if candidates.tier >= 0 and tier > candidates.tier: return
     if candidates.tier < 0 or tier < candidates.tier:
+        selected_candidates_reset_v1(candidates)
         candidates.tier = tier
-        candidates.kinds = []
-        candidates.targets = []
-        candidates.import_rows = []
-        candidates.import_items = []
-        candidates.export_rows = []
-        candidates.export_items = []
-        candidates.export_routes = []
     candidates.kinds = candidates.kinds.push(kind)
     candidates.targets = candidates.targets.push(target)
     candidates.import_rows = candidates.import_rows.push(import_row)
@@ -145,15 +151,15 @@ fn selected_hops_publish_v1(index: ModuleSurfaceSelectedExportIndexV1, row: i64,
         index.hop_export_routes = index.hop_export_routes.push(candidates.export_routes[offset])
         offset = offset + 1
 
-fn selected_candidates_v1(registry: ModuleSurfacesByName, index: ModuleSurfaceSelectedExportIndexV1, keys: SelectedExportBuildKeysV1, row: i64) -> SelectedExportCandidatesV1:
-    val candidates = SelectedExportCandidatesV1()
+fn selected_candidates_into_v1(candidates: SelectedExportCandidatesV1, registry: ModuleSurfacesByName, index: ModuleSurfaceSelectedExportIndexV1, keys: SelectedExportBuildKeysV1, row: i64):
+    selected_candidates_reset_v1(candidates)
     val source = index.source_surfaces[row]
     val surface = registry.surfaces[source]
     val category = index.categories[row]
     val local_name = index.names[row]
     if index.roles[row] == 0:
         selected_candidate_add_v1(candidates, 0, 0, row, -1, -1, -1, -1, -1)
-        return candidates
+        return
     var route = 0
     var export_row = 0
     while export_row < surface.exports.len():
@@ -196,12 +202,12 @@ fn selected_candidates_v1(registry: ModuleSurfacesByName, index: ModuleSurfaceSe
             route = route + 1
             export_item = export_item + 1
         export_row = export_row + 1
-    candidates
 
 # Stable O(n log n) ordering for immutable binary-search lookup. The temporary
 # construction dictionary is not a retained read authority.
 fn selected_keys_sorted_v1(rows: [text]) -> [text]:
     var result = rows
+    var owns_result = false
     var width = 1
     while width < rows.len():
         var next: [text] = []
@@ -219,7 +225,10 @@ fn selected_keys_sorted_v1(rows: [text]) -> [text]:
                     next.push(result[right])
                     right = right + 1
             start = end
+        if owns_result:
+            rt_array_free(result)
         result = next
+        owns_result = true
         if width > rows.len() / 2: break
         width = width * 2
     result
@@ -277,7 +286,17 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
     var glob_head_by_surface: [i64] = []
     var glob_tail_by_surface: [i64] = []
     var glob_next_row: [i64] = []
+    # The target buckets append only at the beginning of a round. Each glob
+    # already added every row through its previous tail; inserting the same
+    # (source, role, category, name) again cannot change the binding table.
+    # Keep independent cursors so new rows are visited in the original
+    # per-round, per-route order (including chains, diamonds and cycles).
+    var glob_consumed_tail: [i64] = []
     if changed:
+        var glob_init = 0
+        while glob_init < glob_sources.len():
+            glob_consumed_tail = glob_consumed_tail.push(-1)
+            glob_init = glob_init + 1
         var glob_fill = 0
         while glob_fill < surf_count:
             glob_head_by_surface = glob_head_by_surface.push(-1)
@@ -303,15 +322,20 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
             val glob_src = glob_sources[glob_idx]
             val target = glob_targets[glob_idx]
             if target >= 0 and target < surf_count:
-                var row = glob_head_by_surface[target]
-                while row >= 0:
-                    selected_binding_add_v1(index, keys, glob_src, 1, index.categories[row], index.names[row])
-                    row = glob_next_row[row]
+                val consumed = glob_consumed_tail[glob_idx]
+                val tail = glob_tail_by_surface[target]
+                if consumed != tail:
+                    var row = if consumed < 0: glob_head_by_surface[target] else: glob_next_row[consumed]
+                    while row >= 0:
+                        selected_binding_add_v1(index, keys, glob_src, 1, index.categories[row], index.names[row])
+                        row = glob_next_row[row]
+                    glob_consumed_tail[glob_idx] = tail
             glob_idx = glob_idx + 1
         changed = index.names.len() != prior_count
+    val candidates = SelectedExportCandidatesV1()
     var row = 0
     while row < index.names.len():
-        val candidates = selected_candidates_v1(registry, index, keys, row)
+        selected_candidates_into_v1(candidates, registry, index, keys, row)
         selected_hops_publish_v1(index, row, candidates)
         # A bare export may require implicit sibling lookup. Selected closure
         # membership does not prove the complete same-folder declaration set.
@@ -379,6 +403,17 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
     index.lookup_keys = selected_keys_sorted_v1(keys.names)
     for lookup_key in index.lookup_keys:
         index.lookup_rows = index.lookup_rows.push(selected_key_position_v1(keys, lookup_key))
+    if keys.names.len() > 1:
+        rt_array_free(keys.names)
+    rt_array_free(keys.rows)
+    rt_array_free(keys.buckets)
+    rt_array_free(keys.next)
+    rt_array_free(glob_sources)
+    rt_array_free(glob_targets)
+    rt_array_free(glob_head_by_surface)
+    rt_array_free(glob_tail_by_surface)
+    rt_array_free(glob_next_row)
+    rt_array_free(glob_consumed_tail)
     Ok(())
 
 fn selected_arrays_aligned_v1(index: ModuleSurfaceSelectedExportIndexV1) -> bool:
@@ -527,6 +562,22 @@ pub fn module_surface_selected_export_hop_v1(registry: ModuleSurfacesByName, sel
 
 # Called before freeze. The legacy projection is conservative: only one typed
 # selected category may occupy a name. It never supplies the new access proof.
+fn selected_bool_text_v1(value: bool) -> text:
+    if value: "true" else: "false"
+
+fn selected_small_i64_text_v1(value: i64) -> text:
+    match value:
+        case -1: "-1"
+        case 0: "0"
+        case 1: "1"
+        case 2: "2"
+        case 3: "3"
+        case 4: "4"
+        case 5: "5"
+        case 6: "6"
+        case 7: "7"
+        case _: value.to_string()
+
 pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfacesByName) -> Result<(), text>:
     val index = registry.selected_exports_v1
     if not selected_arrays_aligned_v1(index): return Err("selected export backing arrays are misaligned")
@@ -576,7 +627,7 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
             digest = module_surface_semantic_mix(digest, "raw-export-source", surface.export_route_sources[raw_route])
             digest = module_surface_semantic_mix(digest, "raw-export-local", surface.export_route_locals[raw_route])
             digest = module_surface_semantic_mix(digest, "raw-export-target", surface.export_route_target_names[raw_route])
-            digest = module_surface_semantic_mix(digest, "raw-export-glob", "{surface.export_route_is_glob[raw_route]}")
+            digest = module_surface_semantic_mix(digest, "raw-export-glob", selected_bool_text_v1(surface.export_route_is_glob[raw_route]))
             raw_route = raw_route + 1
         raw_route = 0
         while raw_route < surface.imports.len():
@@ -586,7 +637,7 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
             while raw_item < surface.import_item_offsets[raw_route + 1]:
                 digest = module_surface_semantic_mix(digest, "raw-import-item", surface.import_item_names[raw_item])
                 digest = module_surface_semantic_mix(digest, "raw-import-alias", surface.import_item_aliases[raw_item])
-                digest = module_surface_semantic_mix(digest, "raw-import-has-alias", "{surface.import_item_has_alias[raw_item]}")
+                digest = module_surface_semantic_mix(digest, "raw-import-has-alias", selected_bool_text_v1(surface.import_item_has_alias[raw_item]))
                 raw_item = raw_item + 1
             raw_route = raw_route + 1
         # Sorted keys make declaration ordering irrelevant. Edge order preserves
@@ -597,11 +648,11 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
             lookup_cursor = proj_next_pos[lookup_cursor]
             if not selected_window_valid_v1(index, row): return Err("selected export edge window is invalid")
             # Emit the same decimal field bytes without interpolation temporaries.
-            digest = module_surface_semantic_mix(digest, "role", index.roles[row].to_string())
+            digest = module_surface_semantic_mix(digest, "role", selected_small_i64_text_v1(index.roles[row]))
             digest = module_surface_semantic_mix(digest, "category", index.categories[row])
             digest = module_surface_semantic_mix(digest, "local", index.names[row])
-            digest = module_surface_semantic_mix(digest, "state", index.states[row].to_string())
-            digest = module_surface_semantic_mix(digest, "tier", index.tiers[row].to_string())
+            digest = module_surface_semantic_mix(digest, "state", selected_small_i64_text_v1(index.states[row]))
+            digest = module_surface_semantic_mix(digest, "tier", selected_small_i64_text_v1(index.tiers[row]))
             if index.states[row] == 0 or index.states[row] == 3 or index.states[row] == 4:
                 complete = false
                 if index.roles[row] == 1: incompatible_names[index.names[row]] = true
@@ -619,15 +670,15 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
                 val edge = index.hop_starts[row] + offset
                 val target = index.hop_targets[edge]
                 if index.hop_sources[edge] != row or target < 0 or target >= index.names.len() or index.states[target] != 1: return Err("selected export has invalid predecessor")
-                digest = module_surface_semantic_mix(digest, "hop-kind", index.hop_kinds[edge].to_string())
+                digest = module_surface_semantic_mix(digest, "hop-kind", selected_small_i64_text_v1(index.hop_kinds[edge]))
                 digest = module_surface_semantic_mix(digest, "hop-target-path", module_source_relative_path(registry.surfaces[index.source_surfaces[target]].canonical_path))
-                digest = module_surface_semantic_mix(digest, "hop-target-role", index.roles[target].to_string())
+                digest = module_surface_semantic_mix(digest, "hop-target-role", selected_small_i64_text_v1(index.roles[target]))
                 digest = module_surface_semantic_mix(digest, "hop-target-category", index.categories[target])
                 digest = module_surface_semantic_mix(digest, "hop-target-name", index.names[target])
-                digest = module_surface_semantic_mix(digest, "hop-import-row", index.hop_import_rows[edge].to_string())
-                digest = module_surface_semantic_mix(digest, "hop-import-item", index.hop_import_items[edge].to_string())
-                digest = module_surface_semantic_mix(digest, "hop-export-row", index.hop_export_rows[edge].to_string())
-                digest = module_surface_semantic_mix(digest, "hop-export-item", index.hop_export_items[edge].to_string())
+                digest = module_surface_semantic_mix(digest, "hop-import-row", selected_small_i64_text_v1(index.hop_import_rows[edge]))
+                digest = module_surface_semantic_mix(digest, "hop-import-item", selected_small_i64_text_v1(index.hop_import_items[edge]))
+                digest = module_surface_semantic_mix(digest, "hop-export-row", selected_small_i64_text_v1(index.hop_export_rows[edge]))
+                digest = module_surface_semantic_mix(digest, "hop-export-item", selected_small_i64_text_v1(index.hop_export_items[edge]))
                 offset = offset + 1
             if index.roles[row] == 1:
                 val name = index.names[row]
@@ -685,7 +736,8 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
         snapshot_rows.push("{path.byte_len()}:{path}:{index.surface_digests[source]}")
         source = source + 1
     var snapshot = module_surface_semantic_state()
-    for item in selected_keys_sorted_v1(snapshot_rows):
+    val sorted_snapshot_rows = selected_keys_sorted_v1(snapshot_rows)
+    for item in sorted_snapshot_rows:
         snapshot = module_surface_semantic_mix(snapshot, "selected-surface", item)
     val snapshot_digest = module_surface_semantic_finish(snapshot)
     index.snapshot_digest = snapshot_digest
@@ -699,4 +751,11 @@ pub(package) fn module_surface_selected_exports_project_v1(registry: ModuleSurfa
         else:
             index.surface_digests[source] = ""
         source = source + 1
+    if snapshot_rows.len() > 1:
+        rt_array_free(sorted_snapshot_rows)
+    rt_array_free(snapshot_rows)
+    rt_array_free(proj_head_by_surface)
+    rt_array_free(proj_tail_by_surface)
+    rt_array_free(proj_next_pos)
+    rt_array_free(surface_complete)
     Ok(())

@@ -7,6 +7,8 @@
 # Consumers: blink/css_parser/selector.spl, blink/style/cascade.spl,
 # dom_node_spec, css_selector_spec, html_tree_builder_spec.
 
+use std.common.web.attribute_types.{AttrStore}
+
 enum NodeType:
     """W3C DOM node type discriminants (Chromium kDocumentNode et al.)."""
     Element
@@ -24,11 +26,12 @@ struct Attribute:
     value: text
 
 struct DomNode:
-    """A single node in the DOM tree (Chromium-style linked pointers)."""
+    """A single node in the DOM tree (Chromium-style linked pointers + 3-tier attributes)."""
     id: i64
     node_type: NodeType
     tag_name: text
     attributes: [Attribute]
+    _attr_store: AttrStore
     parent: i64
     first_child: i64
     last_child: i64
@@ -37,9 +40,12 @@ struct DomNode:
     text_content: text
 
 struct DomTree:
-    """An arena-allocated DOM tree; node ids index into `nodes`."""
+    """An arena-allocated DOM tree; node ids index into `nodes`, with O(1) id/tag/class indexes."""
     nodes: [DomNode]
     root_id: i64
+    _id_index: Dict<text, i64>
+    _tag_index: Dict<text, [i64]>
+    _class_index: Dict<text, [i64]>
 
 fn attribute_new(name: text, value: text) -> Attribute:
     """Construct a single attribute key-value pair."""
@@ -53,6 +59,7 @@ fn dom_node_new(id: i64, node_type: NodeType) -> DomNode:
         node_type: node_type,
         tag_name: "",
         attributes: empty_attrs,
+        _attr_store: AttrStore.empty(),
         parent: -1,
         first_child: -1,
         last_child: -1,
@@ -64,7 +71,19 @@ fn dom_node_new(id: i64, node_type: NodeType) -> DomNode:
 fn dom_tree_new() -> DomTree:
     """Return a DomTree whose root DocumentNode lives at id 0."""
     val root = dom_node_new(0, NodeType.DocumentNode)
-    DomTree(nodes: [root], root_id: 0)
+    DomTree(nodes: [root], root_id: 0, _id_index: {}, _tag_index: {}, _class_index: {})
+
+fn _blink_has_class(raw: text, cls: text) -> bool:
+    if raw == "" or cls == "":
+        return false
+    if raw == cls:
+        return true
+    if not raw.contains(cls):
+        return false
+    for tok in raw.split(" "):
+        if tok == cls:
+            return true
+    false
 
 impl DomTree:
     fn get_node(id: i64) -> DomNode?:
@@ -79,6 +98,13 @@ impl DomTree:
         var node = dom_node_new(id, NodeType.Element)
         node.tag_name = tag_name
         self.nodes.push(node)
+        if tag_name != "":
+            if self._tag_index.contains_key(tag_name):
+                var bucket = self._tag_index[tag_name]
+                bucket.push(id)
+                self._tag_index[tag_name] = bucket
+            else:
+                self._tag_index[tag_name] = [id]
         id
 
     me create_text(content: text) -> i64:
@@ -98,9 +124,11 @@ impl DomTree:
         var parent = self.nodes[parent_id as i32]
         var child = self.nodes[child_id as i32]
         child.parent = parent_id
+        child.next_sibling = -1
         val old_last = parent.last_child
         if old_last == -1:
             parent.first_child = child_id
+            child.prev_sibling = -1
         else:
             var prev = self.nodes[old_last as i32]
             prev.next_sibling = child_id
@@ -110,29 +138,255 @@ impl DomTree:
         self.nodes[parent_id as i32] = parent
         self.nodes[child_id as i32] = child
 
+    me remove_child(parent_id: i64, child_id: i64):
+        """Unlink child from parent's doubly-linked child list in O(1)."""
+        if parent_id < 0 or parent_id >= self.nodes.len():
+            return
+        if child_id < 0 or child_id >= self.nodes.len():
+            return
+        var child = self.nodes[child_id as i32]
+        if child.parent != parent_id:
+            return
+        var parent = self.nodes[parent_id as i32]
+        val prev_id = child.prev_sibling
+        val next_id = child.next_sibling
+        if prev_id >= 0:
+            var prev = self.nodes[prev_id as i32]
+            prev.next_sibling = next_id
+            self.nodes[prev_id as i32] = prev
+        else:
+            parent.first_child = next_id
+        if next_id >= 0:
+            var nxt = self.nodes[next_id as i32]
+            nxt.prev_sibling = prev_id
+            self.nodes[next_id as i32] = nxt
+        else:
+            parent.last_child = prev_id
+        child.parent = -1
+        child.prev_sibling = -1
+        child.next_sibling = -1
+        self.nodes[parent_id as i32] = parent
+        self.nodes[child_id as i32] = child
+
+    me insert_before(parent_id: i64, child_id: i64, ref_id: i64):
+        """Insert child immediately before ref_id in parent's linked list in O(1)."""
+        if ref_id < 0:
+            self.append_child(parent_id, child_id)
+            return
+        if parent_id < 0 or parent_id >= self.nodes.len():
+            return
+        if child_id < 0 or child_id >= self.nodes.len() or ref_id >= self.nodes.len():
+            return
+        var ref_node = self.nodes[ref_id as i32]
+        if ref_node.parent != parent_id:
+            self.append_child(parent_id, child_id)
+            return
+        var parent = self.nodes[parent_id as i32]
+        var child = self.nodes[child_id as i32]
+        val prev_id = ref_node.prev_sibling
+        child.parent = parent_id
+        child.prev_sibling = prev_id
+        child.next_sibling = ref_id
+        ref_node.prev_sibling = child_id
+        if prev_id >= 0:
+            var prev = self.nodes[prev_id as i32]
+            prev.next_sibling = child_id
+            self.nodes[prev_id as i32] = prev
+        else:
+            parent.first_child = child_id
+        self.nodes[parent_id as i32] = parent
+        self.nodes[ref_id as i32] = ref_node
+        self.nodes[child_id as i32] = child
+
     me set_attribute(id: i64, name: text, value: text):
-        """Set or replace an attribute on the node with the given id."""
+        """Set or replace an attribute using 3-tier AttrStore while keeping attributes synced."""
         if id < 0 or id >= self.nodes.len():
             return
         var node = self.nodes[id as i32]
-        var i = 0
-        while i < node.attributes.len():
-            if node.attributes[i].name == name:
-                node.attributes[i] = attribute_new(name, value)
-                self.nodes[id as i32] = node
-                return
-            i = i + 1
-        node.attributes.push(attribute_new(name, value))
+        val prev_opt = node._attr_store.get_opt(name)
+        node._attr_store.set(name, value)
+        if prev_opt.is_none():
+            var updated_in_list = false
+            if node.attributes.len() > 0:
+                var i = 0
+                while i < node.attributes.len():
+                    if node.attributes[i].name == name:
+                        node.attributes[i] = attribute_new(name, value)
+                        updated_in_list = true
+                        break
+                    i = i + 1
+            if not updated_in_list:
+                node.attributes.push(attribute_new(name, value))
+        else:
+            var i = 0
+            while i < node.attributes.len():
+                if node.attributes[i].name == name:
+                    node.attributes[i] = attribute_new(name, value)
+                    break
+                i = i + 1
         self.nodes[id as i32] = node
+        if name == "id":
+            if val Some(old_id) = prev_opt:
+                if old_id != "" and self._id_index.contains_key(old_id) and self._id_index[old_id] == id:
+                    self._id_index.remove(old_id)
+            if value != "":
+                self._id_index[value] = id
+        elif name == "class" and value != "":
+            val prev_cls = prev_opt ?? ""
+            if not value.contains(" "):
+                if not _blink_has_class(prev_cls, value):
+                    if self._class_index.contains_key(value):
+                        var b = self._class_index[value]
+                        b.push(id)
+                        self._class_index[value] = b
+                    else:
+                        self._class_index[value] = [id]
+            else:
+                for tok in value.split(" "):
+                    if tok != "" and not _blink_has_class(prev_cls, tok):
+                        if self._class_index.contains_key(tok):
+                            var b = self._class_index[tok]
+                            b.push(id)
+                            self._class_index[tok] = b
+                        else:
+                            self._class_index[tok] = [id]
 
     fn get_attribute(id: i64, name: text) -> text?:
-        """Read an attribute value; nil when the node or attribute is absent."""
+        """Read an attribute value in O(1) via 3-tier AttrStore; nil when absent."""
         if id < 0 or id >= self.nodes.len():
             return nil
-        val node = self.nodes[id as i32]
+        val v = self.nodes[id as i32]._attr_store.get_opt(name)
+        if v.?:
+            return v
+        if self.nodes[id as i32].attributes.len() > 0 and self.nodes[id as i32]._attr_store.len() == 0:
+            val node = self.nodes[id as i32]
+            var i = 0
+            while i < node.attributes.len():
+                if node.attributes[i].name == name:
+                    return Some(node.attributes[i].value)
+                i = i + 1
+        nil
+
+    # reason: Blink DomTree attribute presence probe matches DOM API
+    # @allow(primitive_api)
+    fn has_attribute(id: i64, name: text) -> bool:
+        """Return true if attribute exists on node id."""
+        if id < 0 or id >= self.nodes.len():
+            return false
+        if self.nodes[id as i32]._attr_store.has(name):
+            return true
+        if self.nodes[id as i32].attributes.len() > 0 and self.nodes[id as i32]._attr_store.len() == 0:
+            val node = self.nodes[id as i32]
+            var i = 0
+            while i < node.attributes.len():
+                if node.attributes[i].name == name:
+                    return true
+                i = i + 1
+        false
+
+    me remove_attribute(id: i64, name: text):
+        """Remove attribute from 3-tier AttrStore, synced list, and id index."""
+        if id < 0 or id >= self.nodes.len():
+            return
+        var node = self.nodes[id as i32]
+        val prev_opt = node._attr_store.get_opt(name)
+        node._attr_store.remove(name)
+        var rem_idx = -1
         var i = 0
         while i < node.attributes.len():
             if node.attributes[i].name == name:
-                return Some(node.attributes[i].value)
+                rem_idx = i
+                break
             i = i + 1
-        nil
+        if rem_idx >= 0:
+            var k = rem_idx
+            while k + 1 < node.attributes.len():
+                node.attributes[k] = node.attributes[k + 1]
+                k = k + 1
+            val _ = node.attributes.pop()
+        self.nodes[id as i32] = node
+        if name == "id":
+            if val Some(old_id) = prev_opt:
+                if old_id != "" and self._id_index.contains_key(old_id) and self._id_index[old_id] == id:
+                    self._id_index.remove(old_id)
+
+    # reason: Blink element lookup returns -1 sentinel matching parent/first_child convention
+    # @allow(primitive_api)
+    fn get_element_by_id(author_id: text) -> i64:
+        """O(1) lookup of element node id by HTML id attribute, or -1 if absent."""
+        if author_id == "" or not self._id_index.contains_key(author_id):
+            return -1
+        val id = self._id_index[author_id]
+        if id < 0 or id >= self.nodes.len():
+            return -1
+        id
+
+    # reason: Blink selector lookup returns -1 sentinel matching node id convention
+    # @allow(primitive_api)
+    fn query_selector(selector: text) -> i64:
+        """Resolve #id, .class, tag, or [attr] using O(1) indexes and AttrStore bitmask."""
+        val s = selector.trim()
+        if s == "":
+            return -1
+        if s.starts_with("#"):
+            return self.get_element_by_id(s.substring(1, s.byte_len()))
+        if s.starts_with("."):
+            val cls = s.substring(1, s.byte_len())
+            if self._class_index.contains_key(cls):
+                val bucket = self._class_index[cls]
+                var i = 0
+                while i < bucket.len():
+                    val nid = bucket[i]
+                    if nid >= 0 and nid < self.nodes.len():
+                        if _blink_has_class(self.nodes[nid as i32]._attr_store.get("class"), cls):
+                            return nid
+                    i = i + 1
+            return -1
+        if s.starts_with("[") and s.ends_with("]") and s.byte_len() > 2:
+            val attr_name = s.substring(1, s.byte_len() - 1).trim()
+            var i = 0
+            while i < self.nodes.len():
+                if self.nodes[i]._attr_store.has(attr_name):
+                    return self.nodes[i].id
+                i = i + 1
+            return -1
+        if self._tag_index.contains_key(s):
+            val bucket = self._tag_index[s]
+            if bucket.len() > 0:
+                return bucket[0]
+        -1
+
+    fn query_selector_all(selector: text) -> [i64]:
+        """Collect all matching node ids for #id, .class, tag, or [attr]."""
+        val s = selector.trim()
+        if s == "":
+            return []
+        if s.starts_with("#"):
+            val id = self.get_element_by_id(s.substring(1, s.byte_len()))
+            return if id >= 0: [id] else: []
+        if s.starts_with("."):
+            val cls = s.substring(1, s.byte_len())
+            if not self._class_index.contains_key(cls):
+                return []
+            val bucket = self._class_index[cls]
+            var out: [i64] = []
+            var i = 0
+            while i < bucket.len():
+                val nid = bucket[i]
+                if nid >= 0 and nid < self.nodes.len():
+                    if _blink_has_class(self.nodes[nid as i32]._attr_store.get("class"), cls):
+                        out.push(nid)
+                i = i + 1
+            return out
+        if s.starts_with("[") and s.ends_with("]") and s.byte_len() > 2:
+            val attr_name = s.substring(1, s.byte_len() - 1).trim()
+            var out: [i64] = []
+            var i = 0
+            while i < self.nodes.len():
+                if self.nodes[i]._attr_store.has(attr_name):
+                    out.push(self.nodes[i].id)
+                i = i + 1
+            return out
+        if self._tag_index.contains_key(s):
+            return self._tag_index[s]
+        []

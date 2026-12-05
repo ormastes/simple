@@ -16,8 +16,11 @@ use std.nogc_sync_mut.io_runtime.{shell, shell_output, shell_bool, process_run, 
 use std.nogc_sync_mut.io_runtime.{process_run_bounded}
 use std.string_builder.{StringBuilder}
 
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
 use compiler.backend.linker.obj_taker (SymbolType)
 use compiler.backend.linker.link.{LinkConfig}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
 
 extern fn rt_env_get(key: text) -> text?
 extern fn rt_getpid() -> i64
@@ -25,6 +28,38 @@ extern fn rt_getpid() -> i64
 # ============================================================================
 # Linker Detection (Pure Simple)
 # ============================================================================
+
+fn _find_tool_on_path_v1(names: [text]) -> text?:
+    """Scan PATH (and standard LLVM prefixes on Windows) without spawning `which`."""
+    val is_win = host_os() == "windows"
+    if is_win:
+        val llvm_prefix = (env_get("LLVM_SYS_231_PREFIX") ?? "").trim()
+        if llvm_prefix != "":
+            val norm_prefix = llvm_prefix.replace("\\", "/")
+            for name in names:
+                val candidate = norm_prefix + "/bin/" + name
+                if file_exists(candidate):
+                    return Some(candidate)
+    val raw_path = env_get("PATH") ?? ""
+    val sep = if is_win: ";" else: ":"
+    if raw_path != "":
+        for raw_dir in raw_path.split(sep):
+            val trimmed = raw_dir.trim()
+            if trimmed == "":
+                continue
+            val dir = trimmed.replace("\\", "/")
+            val base = if dir.ends_with("/"): dir else: dir + "/"
+            for name in names:
+                val candidate = base + name
+                if file_exists(candidate):
+                    return Some(candidate)
+    if is_win:
+        val pf = (env_get("ProgramFiles") ?? "C:/Program Files").replace("\\", "/")
+        for name in names:
+            val candidate = pf + "/LLVM/bin/" + name
+            if file_exists(candidate):
+                return Some(candidate)
+    None
 
 fn find_mold_path() -> text?:
     """Find mold executable. Checks local bundled names first, then PATH."""
@@ -42,12 +77,8 @@ fn find_mold_path() -> text?:
         if file_exists(candidate):
             return Some(candidate)
 
-    # Check PATH
-    val which_result = shell_output("which mold 2>/dev/null")
-    if which_result.len() > 0:
-        Some(which_result)
-    else:
-        None
+    val path_names = if host_os() == "windows": ["mold.exe", "mold"] else: ["mold"]
+    _find_tool_on_path_v1(path_names)
 
 fn mold_platform_binary_name() -> text:
     """Return the bundled mold filename used by the Rust SFFI path."""
@@ -73,24 +104,41 @@ fn mold_platform_binary_name() -> text:
     "mold"
 
 fn find_lld_path() -> text?:
-    """Find LLD executable in PATH, preferring the GNU-compatible ld.lld frontend."""
-    val ld_lld_result = shell_output("which ld.lld 2>/dev/null")
-    if ld_lld_result.len() > 0:
-        return Some(ld_lld_result)
-
-    val lld_result = shell_output("which lld 2>/dev/null")
-    if lld_result.len() > 0:
-        Some(lld_result)
+    """Find LLD executable in PATH across POSIX (`ld.lld`/`lld`) and Windows (`lld-link.exe`/`ld.lld.exe`)."""
+    val names = if host_os() == "windows":
+        ["ld.lld.exe", "lld-link.exe", "lld.exe", "ld.lld", "lld-link", "lld"]
     else:
-        None
+        ["ld.lld", "lld"]
+    _find_tool_on_path_v1(names)
 
 fn find_ld_path() -> text?:
     """Find system ld executable in PATH."""
-    val which_result = shell_output("which ld 2>/dev/null")
-    if which_result.len() > 0:
-        Some(which_result)
-    else:
-        None
+    val names = if host_os() == "windows": ["ld.exe", "ld"] else: ["ld"]
+    _find_tool_on_path_v1(names)
+
+var _build_mode_cap_memo_v1: Dict<text, text> = {}
+
+pub fn probe_build_mode_capability_v1(target_triple: text) -> BuildModeCapabilityV1:
+    """Probe available external native linkers for unified build-mode resolution."""
+    val h_os = host_os()
+    val h_arch = host_arch()
+    val p_env = env_get("PATH") ?? ""
+    val llvm_pfx = env_get("LLVM_SYS_231_PREFIX") ?? ""
+    val pf = env_get("ProgramFiles") ?? ""
+    val pf86 = env_get("ProgramFiles(x86)") ?? ""
+    val here = cwd()
+    val memo_key = "{target_triple}\n{h_os}\n{h_arch}\n{p_env}\n{llvm_pfx}\n{pf}\n{pf86}\n{here}"
+    if _build_mode_cap_memo_v1.contains_key(memo_key):
+        val cached = _build_mode_cap_memo_v1[memo_key]
+        val parts = cached.split("|")
+        if parts.len() == 3:
+            return BuildModeCapabilityV1.from_probes(target_triple, h_os, parts[0], parts[1], parts[2])
+    val mold_flag = if find_mold_path().?: "true" else: "false"
+    val lld_flag = if find_lld_path().?: "true" else: "false"
+    val ld_flag = if find_ld_path().?: "true" else: "false"
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _build_mode_cap_memo_v1[memo_key] = "{mold_flag}|{lld_flag}|{ld_flag}"
+    BuildModeCapabilityV1.from_probes(target_triple, h_os, mold_flag, lld_flag, ld_flag)
 
 fn linker_type_for_path(linker_path: text) -> LinkerType:
     """Classify a resolved linker executable from its path.
@@ -122,10 +170,23 @@ fn find_requested_linker(name: text) -> Result<text, text>:
             return Ok(mold_path.unwrap())
         return Err("SIMPLE_LINKER=mold requested but mold was not found")
 
-    if requested == "lld" or requested == "ld.lld" or requested == "lld-link":
+    if requested == "lld-link":
+        val lld_link_names = if host_os() == "windows":
+            ["lld-link.exe", "lld-link"]
+        else:
+            ["lld-link", "lld"]
+        val lld_link_path = _find_tool_on_path_v1(lld_link_names)
+        if val found_lld_link = lld_link_path:
+            return Ok(found_lld_link)
+        val lld_fallback = find_lld_path()
+        if val found_fallback = lld_fallback:
+            return Ok(found_fallback)
+        return Err("SIMPLE_LINKER={name} requested but LLD was not found")
+
+    if requested == "lld" or requested == "ld.lld":
         val lld_path = find_lld_path()
-        if lld_path.?:
-            return Ok(lld_path.unwrap())
+        if val found_lld = lld_path:
+            return Ok(found_lld)
         return Err("SIMPLE_LINKER={name} requested but LLD was not found")
 
     if requested == "ld" or requested == "gnu" or requested == "bfd":
@@ -169,7 +230,7 @@ fn execute_linker(linker_path: text, args: [text]) -> Result<i64, text>:
         return Err(msg)
     Ok(code)
 
-fn write_elf_object(code: [i64], name: text, output_path: text) -> Result<(), text>:
+fn write_elf_object(code: [u8], name: text, output_path: text) -> Result<(), text>:
     """Write code bytes as ELF object file using GNU assembler.
 
     Generates a .s assembly file with .byte directives for the code bytes,
@@ -202,8 +263,7 @@ fn write_elf_object(code: [i64], name: text, output_path: text) -> Result<(), te
             sb.push("    .byte ")
         else:
             sb.push(", ")
-        # Mask to 0-255 range (code values are i64 representing bytes)
-        val byte_val = code[i] % 256
+        val byte_val = code[i] as i64
         sb.push("{byte_val}")
         i = i + 1
 
@@ -245,7 +305,7 @@ fn linker_file_size(path: text) -> i64:
 struct ResolvedObject:
     """An object ready for linking."""
     name: text
-    code: [i64]
+    code: [u8]
     symbol_type: SymbolType
 
 # ============================================================================
@@ -287,7 +347,7 @@ fn mold_find_crt_files(pie: bool, verbose: bool) -> MoldCrtFiles:
     if crt1.contains("/"):
         val dir = mold_path_dirname(crt1)
         if dir != "":
-            lib_dirs = lib_dirs.push(dir)
+            lib_dirs.push(dir)
     if crtbegin.contains("/"):
         val dir = mold_path_dirname(crtbegin)
         if dir != "":
@@ -296,7 +356,7 @@ fn mold_find_crt_files(pie: bool, verbose: bool) -> MoldCrtFiles:
                 if d == dir:
                     already = true
             if not already:
-                lib_dirs = lib_dirs.push(dir)
+                lib_dirs.push(dir)
 
     MoldCrtFiles(
         crt1: crt1, crti: crti, crtn: crtn,
@@ -306,13 +366,19 @@ fn mold_find_crt_files(pie: bool, verbose: bool) -> MoldCrtFiles:
         found: all_found
     )
 
+var _MOLD_CC_FILE_CACHE: Dict<text, text> = {}
+
 fn mold_cc_print_file(name: text) -> text:
+    val cache_key = "{name}|{env_get(\"PATH\") ?? \"\"}"
+    if _MOLD_CC_FILE_CACHE.contains_key(cache_key):
+        val cached = _MOLD_CC_FILE_CACHE[cache_key]
+        if cached == name or file_exists(cached):
+            return cached
     val result = shell_output("cc -print-file-name={name} 2>/dev/null")
     val trimmed = result.trim()
-    if trimmed.len() > 0:
-        trimmed
-    else:
-        name
+    val out = if trimmed.len() > 0: trimmed else: name
+    _MOLD_CC_FILE_CACHE[cache_key] = out
+    out
 
 fn mold_find_dynamic_linker() -> text:
     val os = host_os()
@@ -457,7 +523,7 @@ fn parse_linker_diagnostics(stderr: text) -> [MoldDiagnostic]:
                 file = prefix
                 message = after_colon1.trim()
 
-        results = results.push(MoldDiagnostic(
+        results.push(MoldDiagnostic(
             level: level,
             message: message,
             file: file,
@@ -581,14 +647,14 @@ impl MoldBackend:
             if write_res.is_err():
                 cleanup_temp_dir(temp_dir)
                 return Err(write_res.unwrap_err())
-            obj_paths = obj_paths.push(obj_path)
+            obj_paths.push(obj_path)
 
         # Build linker arguments in correct order
         var args: [text] = []
 
         # Output file
-        args = args.push("-o")
-        args = args.push(output)
+        args.push("-o")
+        args.push(output)
 
         # Emulation mode and dynamic linker (if CRT found)
         val os = host_os()
@@ -596,91 +662,91 @@ impl MoldBackend:
         if crt.found:
             if os == "linux":
                 if arch == "x86_64":
-                    args = args.push("-m")
-                    args = args.push("elf_x86_64")
+                    args.push("-m")
+                    args.push("elf_x86_64")
                 elif arch == "aarch64":
-                    args = args.push("-m")
-                    args = args.push("aarch64linux")
+                    args.push("-m")
+                    args.push("aarch64linux")
                 elif arch == "i686" or arch == "i386":
-                    args = args.push("-m")
-                    args = args.push("elf_i386")
+                    args.push("-m")
+                    args.push("elf_i386")
                 elif arch == "armv7" or arch == "arm":
-                    args = args.push("-m")
-                    args = args.push("armelf_linux_eabi")
+                    args.push("-m")
+                    args.push("armelf_linux_eabi")
                 elif arch == "riscv64":
-                    args = args.push("-m")
-                    args = args.push("elf64lriscv")
+                    args.push("-m")
+                    args.push("elf64lriscv")
                 elif arch == "riscv32":
-                    args = args.push("-m")
-                    args = args.push("elf32lriscv")
+                    args.push("-m")
+                    args.push("elf32lriscv")
 
             if crt.dynamic_linker != "":
-                args = args.push("-dynamic-linker")
-                args = args.push(crt.dynamic_linker)
+                args.push("-dynamic-linker")
+                args.push(crt.dynamic_linker)
 
             # Hardening flags
-            args = args.push("--eh-frame-hdr")
-            args = args.push("--build-id")
-            args = args.push("--hash-style=gnu")
-            args = args.push("-z")
-            args = args.push("relro")
-            args = args.push("-z")
-            args = args.push("now")
+            args.push("--eh-frame-hdr")
+            args.push("--build-id")
+            args.push("--hash-style=gnu")
+            args.push("-z")
+            args.push("relro")
+            args.push("-z")
+            args.push("now")
 
         # PIE
         if self.config.pie:
-            args = args.push("-pie")
+            args.push("-pie")
 
         # CRT prologue (before user objects)
         if crt.found:
-            args = args.push(crt.crt1)
-            args = args.push(crt.crti)
-            args = args.push(crt.crtbegin)
+            args.push(crt.crt1)
+            args.push(crt.crti)
+            args.push(crt.crtbegin)
 
         # User object files
         for path in obj_paths:
-            args = args.push(path)
+            args.push(path)
 
         # Library search paths from CRT discovery
         if crt.found:
             for dir in crt.lib_dirs:
-                args = args.push("-L")
-                args = args.push(dir)
+                args.push("-L")
+                args.push(dir)
 
         # Library paths from config
         for path in self.config.library_paths:
-            args = args.push("-L")
-            args = args.push(path)
+            args.push("-L")
+            args.push(path)
 
         # Libraries
         for lib in self.config.libraries:
-            args = args.push("-l")
-            args = args.push(lib)
+            args.push("-l")
+            args.push(lib)
 
         # Standard libraries (when CRT found, we need these)
         # No -lgcc/-lgcc_s — clang provides compiler-rt builtins
         if crt.found and os == "linux":
-            args = args.push("-lc")
-            args = args.push("-lpthread")
-            args = args.push("-ldl")
-            args = args.push("-lm")
+            args.push("-lc")
+            args.push("-lpthread")
+            args.push("-ldl")
+            args.push("-lm")
 
         # Debug info
         if self.config.debug:
-            args = args.push("-g")
+            args.push("-g")
 
         # Extra args (use -rpath instead of -Wl,-rpath)
         for arg in self.config.extra_args:
             if arg.starts_with("-Wl,-rpath,"):
-                args = args.push("-rpath")
-                args = args.push(arg[11:])
+                args.push("-rpath")
+                args.push(arg[11:])
             else:
-                args = args.push(arg)
+                args.push(arg)
 
         # CRT epilogue (after libs)
         if crt.found:
-            args = args.push(crt.crtend)
-            args = args.push(crt.crtn)
+            args.push(crt.crtend)
+            args.push(crt.crtn)
 
         # Execute linker
         val link_res = execute_linker(self.linker_path, args)
@@ -714,6 +780,32 @@ impl MoldBackend:
 # ============================================================================
 # Helper Functions
 # ============================================================================
+
+var _LINKER_PATH_CACHE: Dict<text, text> = {}
+var _LINKER_ERR_CACHE: Dict<text, text> = {}
+
+fn _find_linker_path_uncached(requested_linker: text) -> Result<text, text>:
+    if requested_linker != "":
+        return find_requested_linker(requested_linker)
+
+    val mold_path = find_mold_path()
+    val lld_path = find_lld_path()
+    val engine = link_engine_policy("", false, mold_path.?, lld_path.?)
+    if engine == "mold":
+        return Ok(mold_path.unwrap())
+    if engine == "lld":
+        return Ok(lld_path.unwrap())
+
+    # Clang-only toolchain (CLAUDE.md: Never use GCC): GNU ld.bfd is never a
+    # silent fallback on ELF hosts. Only Mach-O may fall through to the system
+    # ld (ld64); an explicit SIMPLE_LINKER=ld still resolves via find_requested_linker.
+    val os = host_os()
+    if os == "macos" or os == "darwin":
+        val ld_path = find_ld_path()
+        if ld_path.?:
+            return Ok(ld_path.unwrap())
+
+    Err("No linker found: install lld or mold (clang-only toolchain; GNU ld is not used as a fallback). Fix: `. scripts/setup/llvm-toolchain-env.shs` puts ld.lld/mold on PATH.")
 
 fn find_linker_path() -> Result<text, text>:
     """Find an available linker in order of preference; returns its PATH.
@@ -753,27 +845,20 @@ fn find_linker_path() -> Result<text, text>:
     val requested_linker = requested_linker_override()
     if requested_linker.lower() == "internal":
         return Err("internal engine is not a linker path: SIMPLE_LINKER=internal runs in link_engine_external as internal:elf")
-    if requested_linker != "":
-        return find_requested_linker(requested_linker)
-
-    val mold_path = find_mold_path()
-    val lld_path = find_lld_path()
-    val engine = link_engine_policy("", false, mold_path.?, lld_path.?)
-    if engine == "mold":
-        return Ok(mold_path.unwrap())
-    if engine == "lld":
-        return Ok(lld_path.unwrap())
-
-    # Clang-only toolchain (CLAUDE.md: Never use GCC): GNU ld.bfd is never a
-    # silent fallback on ELF hosts. Only Mach-O may fall through to the system
-    # ld (ld64); an explicit SIMPLE_LINKER=ld still resolves via find_requested_linker.
-    val os = host_os()
-    if os == "macos" or os == "darwin":
-        val ld_path = find_ld_path()
-        if ld_path.?:
-            return Ok(ld_path.unwrap())
-
-    Err("No linker found: install lld or mold (clang-only toolchain; GNU ld is not used as a fallback). Fix: `. scripts/setup/llvm-toolchain-env.shs` puts ld.lld/mold on PATH.")
+    val cache_key = "{requested_linker}|{cwd()}|{env_get(\"PATH\") ?? \"\"}"
+    if _LINKER_PATH_CACHE.contains_key(cache_key):
+        val cached = _LINKER_PATH_CACHE[cache_key]
+        if file_exists(cached):
+            return Ok(cached)
+    if _LINKER_ERR_CACHE.contains_key(cache_key):
+        return Err(_LINKER_ERR_CACHE[cache_key])
+    val resolved = _find_linker_path_uncached(requested_linker)
+    match resolved:
+        case Ok(path):
+            _LINKER_PATH_CACHE[cache_key] = path
+        case Err(msg):
+            _LINKER_ERR_CACHE[cache_key] = msg
+    resolved
 
 fn link_engine_policy(requested: text, simpleos: bool, has_mold: bool, has_lld: bool) -> text:
     """The one linker-selection policy (doc/03_plan/os/simpleos/
@@ -829,7 +914,7 @@ fn create_temp_dir() -> Result<text, text>:
             return Ok(dir_path)
         return Err("Failed to create temporary directory on Windows")
 
-    val result = shell_output("mktemp -d /tmp/simple_link_XXXXXX")
+    val result = shell_output("mktemp -d \"${TMPDIR:-/tmp}/simple_link_XXXXXX\"").trim()
     if result.len() > 0:
         Ok(result)
     else:
@@ -851,6 +936,10 @@ fn cleanup_temp_dir(path: text):
 export LinkerError
 export linker_error_to_text
 export find_requested_linker
+export find_mold_path
+export find_lld_path
+export find_ld_path
+export probe_build_mode_capability_v1
 export find_size_linker_path
 export linker_type_for_path
 export requested_linker_override

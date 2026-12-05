@@ -167,15 +167,8 @@ pub fn data_observation_valid_v1(o: DataObservationV1) -> bool:
     # Node lifecycle and representation transitions are per schema, not per field.
     o.schema_index > 0 and o.attr_ordinal == 0 and op == 0
 
-fn data_append_le_v1(bytes: [u8], value: u64, width: i64) -> [u8]:
-    var output = bytes
-    var index = 0
-    while index < width:
-        output.push(((value >> (index * 8)) & 255) as u8)
-        index = index + 1
-    output
-
-# Caller checks the full fixed record length before any indexed read.
+# Callers validate the header or complete record length before indexed reads;
+# fixed field widths are at most eight bytes, keeping every shift below 64.
 fn data_read_le_v1(bytes: [u8], offset: i64, width: i64) -> u64:
     var value: u64 = 0
     var index = 0
@@ -199,23 +192,34 @@ pub fn data_observation_encode_v1(o: DataObservationV1) -> Result<[u8], text>:
     if not data_metric_canonical_v1(o.count) or not data_metric_canonical_v1(o.aux):
         return Err("non-measured metric carries a value")
     var b: [u8] = []
-    b = data_append_le_v1(b, DATA_RECORD_FRAME_MAGIC_V1 as u64, 2)
-    b = data_append_le_v1(b, DATA_OBSERVATION_RECORD_BYTES_V1 as u64, 2)
-    b = data_append_le_v1(b, DATA_RECORD_TAG_OBSERVATION_V1 as u64, 2)
-    b = data_append_le_v1(b, DATA_OBSERVATION_SCHEMA_V1 as u64, 2)
-    b = data_append_le_v1(b, o.generation, 8)
-    b = data_append_le_v1(b, o.module_instance, 8)
-    b = data_append_le_v1(b, o.site_id as u64, 4)
-    b = data_append_le_v1(b, o.attr_ordinal as u64, 4)
-    b = data_append_le_v1(b, o.schema_index as u64, 4)
-    b = data_append_le_v1(b, data_observation_kind_code_v1(o.kind) as u64, 2)
-    b = data_append_le_v1(b, data_collection_op_code_v1(o.op) as u64, 2)
-    b = data_append_le_v1(b, data_metric_state_code_v1(o.count.state) as u64, 1)
-    b = data_append_le_v1(b, data_metric_state_code_v1(o.aux.state) as u64, 1)
-    b = data_append_le_v1(b, 0, 2)
-    b = data_append_le_v1(b, o.representation_epoch as u64, 4)
-    b = data_append_le_v1(b, o.count.value, 8)
-    Ok(data_append_le_v1(b, o.aux.value, 8))
+    val fields: [u64] = [
+        DATA_RECORD_FRAME_MAGIC_V1 as u64,
+        DATA_OBSERVATION_RECORD_BYTES_V1 as u64,
+        DATA_RECORD_TAG_OBSERVATION_V1 as u64,
+        DATA_OBSERVATION_SCHEMA_V1 as u64,
+        o.generation,
+        o.module_instance,
+        o.site_id as u64,
+        o.attr_ordinal as u64,
+        o.schema_index as u64,
+        data_observation_kind_code_v1(o.kind) as u64,
+        data_collection_op_code_v1(o.op) as u64,
+        data_metric_state_code_v1(o.count.state) as u64,
+        data_metric_state_code_v1(o.aux.state) as u64,
+        0u64,
+        o.representation_epoch as u64,
+        o.count.value,
+        o.aux.value
+    ]
+    val widths: [i64] = [2, 2, 2, 2, 8, 8, 4, 4, 4, 2, 2, 1, 1, 2, 4, 8, 8]
+    for fi in 0..fields.len():
+        val v = fields[fi]
+        val w = widths[fi]
+        var bi = 0
+        while bi < w:
+            b.push(((v >> (bi * 8)) & 255) as u8)
+            bi = bi + 1
+    Ok(b)
 
 fn data_metric_decode_v1(state_code: u64, value: u64) -> Result<DataMetricV1, text>:
     val state = data_metric_state_from_code_v1(state_code as i64)?

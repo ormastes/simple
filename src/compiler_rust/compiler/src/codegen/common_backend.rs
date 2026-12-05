@@ -167,6 +167,37 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
+                        // The JIT's inlined `a[i]` read reports an out-of-range
+                        // index through this cold-branch symbol.
+                        if matches!(
+                            base,
+                            "rt_array_get"
+                                | "rt_array_get_text"
+                                | "rt_typed_bytes_u8_at"
+                                | "rt_typed_words_u32_at"
+                                | "rt_typed_words_i64_at"
+                                | "rt_typed_words_u64_at"
+                        ) {
+                            names.insert("rt_trap_index_oob".to_string());
+                        }
+                        // Every inlined `[u32]`/`[u64]` typed-word writer traps
+                        // on a packed `[f64]` array through this cold-branch
+                        // symbol (`trap_typed_word_store_into_packed_f64`), which
+                        // is never named in MIR.
+                        if matches!(
+                            base,
+                            "rt_typed_words_u32_set"
+                                | "rt_typed_words_u32_push"
+                                | "rt_typed_words_u64_push"
+                                | "rt_typed_words_u32_push_known_at"
+                                | "rt_typed_words_u64_push_known_at"
+                                | "rt_typed_words_u32_push_known_data_at"
+                                | "rt_typed_words_u64_push_known_data_at"
+                                | "rt_typed_words_u32_store_known_data_at"
+                                | "rt_typed_words_u64_store_known_data_at"
+                        ) {
+                            names.insert("rt_typed_f64_store_type_trap".to_string());
+                        }
                     }
                     MirInst::InterpCall { func_name, .. } => {
                         names.insert(func_name.clone());
@@ -198,6 +229,13 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                     }
                     MirInst::IndexGet { .. } => {
                         names.insert("rt_index_get".to_string());
+                    }
+                    MirInst::BinOp {
+                        op: crate::hir::BinOp::Div | crate::hir::BinOp::Mod,
+                        ..
+                    } => {
+                        // The JIT's zero-divisor check, a cold-branch symbol.
+                        names.insert("rt_trap_div_zero".to_string());
                     }
                     MirInst::IndexSet { .. } => {
                         names.insert("rt_index_set".to_string());
@@ -482,6 +520,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                             // pre-declared or the emit fails to resolve them.
                             "rt_string_to_int",
                             "rt_any_to_int",
+                            "rt_any_to_int_opt",
                             "rt_value_as_float",
                             "rt_value_eq",
                             "rt_value_is_bool",
@@ -679,6 +718,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // `rt_any_cast_int` is the MIR call for `any as <int>`.
             | "rt_to_int_dynamic"
             | "rt_any_to_int"
+            | "rt_any_to_int_opt"
             | "rt_any_cast_int"
             | "rt_string_to_float"
             | "rt_string_to_int"
@@ -722,6 +762,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_tuple_get"
             | "rt_tuple_set"
             | "rt_enum_new"
+            | "rt_enum_new_none"
             | "rt_enum_register_name"
             | "rt_enum_discriminant"
             | "rt_enum_id"
@@ -760,6 +801,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_is_none"
             | "rt_try_is_absent"
             | "rt_enum_check_variant"
+            | "rt_value_u64"
             | "rt_value_as_u64"
             | "rt_string_eq"
             // P0 fix (2026-07-22): rt_text_cmp_any backs the codegen/instr/core.rs
@@ -778,6 +820,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_opt_i64_to_string"
             | "rt_i64_to_hex"
             | "rt_opt_value_to_string"
+            | "rt_opt_f64_value_to_string"
             | "rt_opt_bool_to_string"
             | "rt_opt_f64_to_string"
             | "rt_hash_text"
@@ -831,6 +874,14 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_closure_set_capture"
             | "rt_closure_get_capture"
             | "rt_closure_func_ptr"
+            // P2 fix (2026-11-28): `compile_indirect_call` emits this refusal
+            // when `rt_closure_func_ptr` answers NULL for a would-be callee,
+            // so compiled code declines to jump through a non-callable value
+            // (SIGSEGV, exit 139) and prints the shared "value is not
+            // callable" diagnostic instead. Emitted straight from codegen,
+            // never a MIR call node.
+            // doc/08_tracking/bug/seed_jit_call_to_function_named_pass_segfaults_2026-11-28.md
+            | "rt_value_not_callable"
             // Closure-taking collection helpers. These are emitted by the
             // `MethodCallStatic`/builtin-method dispatch table in
             // codegen/instr/closures_structs.rs straight from a method NAME
@@ -915,12 +966,20 @@ pub struct CodegenBackend<M: Module> {
     /// Vtable data object IDs by TypeId (HIR TypeId -> DataId).
     /// Used by MirInst::StructInit dispatch which has type_id, not struct_name.
     pub vtable_type_ids: BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    /// Trait-qualified vtable redirects: trait name -> [(header table, this
+    /// trait's table)] for every struct whose header (FIRST impl) table is not
+    /// its table for that trait. Read by compile_method_call_virtual.
+    pub vtable_trait_redirects: std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     /// Worker threads for Cranelift codegen in `compile_all_functions` (0/1 =
     /// serial). MIR->CLIF translation stays on the calling thread (it needs
     /// `&mut module`); each translated `Context` is compiled on a worker and
     /// defined back on the calling thread in submission order, so code layout is
     /// identical to the serial path. Requires `codegen_isa`.
     pub codegen_workers: usize,
+    /// True for the in-process JIT backend (`JitCompiler` sets it). Carried
+    /// into every `InstrContext`, on the calling thread and on translation
+    /// workers, as the lane marker for the JIT's runtime error reports.
+    pub jit_runtime_errors: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -929,6 +988,9 @@ pub struct CodegenBackend<M: Module> {
     /// machine code) in define order. Tests use it to compare the serial and
     /// parallel paths byte for byte.
     pub capture_code: Option<Vec<CapturedFunction>>,
+    /// Address of the `jit_sandbox::SandboxState` when this backend compiles a
+    /// sandboxed module; every function is then marked for sandbox lowering.
+    pub sandbox_state_addr: Option<i64>,
 }
 
 /// Body-loop counters for the most recent `compile_all_functions`.
@@ -1007,12 +1069,14 @@ struct XlateInputs<'a> {
     data_exports: &'a Arc<HashSet<String>>,
     vtable_data_ids: &'a BTreeMap<String, cranelift_module::DataId>,
     vtable_type_ids: &'a BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     fn_arities: &'a Arc<HashMap<String, usize>>,
     function_return_types: &'a HashMap<String, TypeId>,
     enum_defs: &'a Arc<HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
     tag_runtime_pool_join_result: bool,
     baremetal: bool,
     fam_arrays: bool,
+    jit_runtime_errors: bool,
 }
 
 /// Why a translation failed. The caller prints it ([`XlateFailure::report`]):
@@ -1083,12 +1147,14 @@ fn translate_body<M: Module>(
             inputs.data_exports,
             inputs.vtable_data_ids,
             inputs.vtable_type_ids,
+            inputs.vtable_trait_redirects,
             inputs.fn_arities,
             inputs.function_return_types,
             inputs.enum_defs,
             inputs.tag_runtime_pool_join_result,
             inputs.baremetal,
             inputs.fam_arrays,
+            inputs.jit_runtime_errors,
             live_ins,
         )
     }));
@@ -1808,10 +1874,13 @@ impl<M: Module> CodegenBackend<M> {
             tag_runtime_pool_join_result: false,
             vtable_data_ids: BTreeMap::new(),
             vtable_type_ids: BTreeMap::new(),
+            vtable_trait_redirects: BTreeMap::new(),
             codegen_workers: 0,
+            jit_runtime_errors: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
+            sandbox_state_addr: None,
         })
     }
 
@@ -2529,11 +2598,13 @@ impl<M: Module> CodegenBackend<M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             fn_arities,
             function_return_types,
             enum_defs,
             tag_runtime_pool_join_result,
             target,
+            jit_runtime_errors,
             body_loop_stats: stats,
             capture_code,
             ..
@@ -2547,12 +2618,14 @@ impl<M: Module> CodegenBackend<M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             fn_arities,
             function_return_types,
             enum_defs,
             tag_runtime_pool_join_result: *tag_runtime_pool_join_result,
             baremetal: target.is_baremetal(),
             fam_arrays: target.uses_fam_array_abi(),
+            jit_runtime_errors: *jit_runtime_errors,
         };
         let inputs = &inputs;
         std::thread::scope(|scope| {
@@ -2811,12 +2884,14 @@ impl<M: Module> CodegenBackend<M> {
             data_exports: &self.data_exports,
             vtable_data_ids: &self.vtable_data_ids,
             vtable_type_ids: &self.vtable_type_ids,
+            vtable_trait_redirects: &self.vtable_trait_redirects,
             fn_arities: &self.fn_arities,
             function_return_types: &self.function_return_types,
             enum_defs: &self.enum_defs,
             tag_runtime_pool_join_result: self.tag_runtime_pool_join_result,
             baremetal: self.target.is_baremetal(),
             fam_arrays: self.target.uses_fam_array_abi(),
+            jit_runtime_errors: self.jit_runtime_errors,
         };
         let func_id = match translate_body(
             &mut self.module,
@@ -2876,6 +2951,7 @@ impl<M: Module> CodegenBackend<M> {
         vtable_impls: &[(crate::hir::TypeId, String, String, Vec<Option<String>>, bool)],
         selfless_slots: &std::collections::HashSet<String>,
     ) -> BackendResult<()> {
+        let mut per_trait_tables: Vec<(String, String, cranelift_module::DataId)> = Vec::new();
         for (struct_type_id, struct_name, vtable_sym, method_fns, export_symbol) in vtable_impls {
             // `method_fns` is INDEXED BY CANONICAL TRAIT VTABLE SLOT (index i ==
             // slot i, see MirModule::vtable_impls doc comment) — NOT compacted to
@@ -2986,6 +3062,20 @@ impl<M: Module> CodegenBackend<M> {
             // Symptom B.
             self.vtable_data_ids.entry(struct_name.clone()).or_insert(data_id);
             self.vtable_type_ids.entry(*struct_type_id).or_insert(data_id);
+            if let Some((_, trait_name)) = vtable_sym.rsplit_once("__for__") {
+                per_trait_tables.push((struct_name.clone(), trait_name.to_string(), data_id));
+            }
+        }
+        // The header keeps the FIRST impl's table (above). A call through any
+        // other trait the struct implements must index THAT trait's table, so
+        // record header -> table per trait; compile_method_call_virtual swaps
+        // the loaded header for the right table. Bug
+        // seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.
+        for (struct_name, trait_name, table) in per_trait_tables {
+            let Some(&header) = self.vtable_data_ids.get(&struct_name) else { continue };
+            if header != table {
+                self.vtable_trait_redirects.entry(trait_name).or_default().push((header, table));
+            }
         }
         Ok(())
     }
@@ -3029,6 +3119,22 @@ impl<M: Module> CodegenBackend<M> {
             );
         }
         let functions = inline_small_pure_functions(mir, unique_functions);
+        if native_trace {
+            eprintln!("[rust-jit] compile_all cold_outline start functions={}", functions.len());
+        }
+        // Outline call-heavy conditional arms that return early, so the
+        // Cranelift frame their calls would force is set up only when the
+        // arm is actually taken (Cranelift has no shrink-wrapping; see
+        // doc/08_tracking/bug/seed_jit_never_taken_branch_calls_cost_frame_on_every_entry_2026-11-27.md).
+        // Runs after inlining so helper bodies are never re-inlined, and
+        // before referenced_call_names so helper callees are declared.
+        let mut functions =
+            super::cold_outline::outline_cold_branch_calls(functions, &self.function_return_types);
+        // Mark after inlining and outlining, so generated helper bodies are
+        // sandboxed too.
+        if let Some(state_addr) = self.sandbox_state_addr {
+            super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+        }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }
@@ -4062,6 +4168,8 @@ mod tests {
         assert!(runtime_symbol_is_codegen_root("rt_to_int_dynamic"));
         assert!(runtime_symbol_is_codegen_root("rt_enum_discriminant"));
         assert!(runtime_symbol_is_codegen_root("rt_enum_id"));
+        assert!(runtime_symbol_is_codegen_root("rt_value_u64"));
+        assert!(runtime_symbol_is_codegen_root("rt_value_as_u64"));
     }
 
     /// jit_is_some_is_none_method_dispatch_gap_2026-08-17, hard-stop shape.
@@ -4762,5 +4870,35 @@ mod tests {
             .expect("initializer definition");
         assert!(initializer.is_definition());
         assert!(!initializer.is_weak(), "weak COFF init can resolve to the empty /ALTERNATENAME stub");
+    }
+
+    #[test]
+    fn typed_word_writers_root_f64_store_trap() {
+        for writer in [
+            "rt_typed_words_u32_set",
+            "rt_typed_words_u32_push",
+            "rt_typed_words_u64_push",
+            "rt_typed_words_u32_push_known_at",
+            "rt_typed_words_u64_push_known_at",
+            "rt_typed_words_u32_push_known_data_at",
+            "rt_typed_words_u64_push_known_data_at",
+            "rt_typed_words_u32_store_known_data_at",
+            "rt_typed_words_u64_store_known_data_at",
+        ] {
+            let mut func = main_returning_zero();
+            func.block_mut(BlockId(0)).unwrap().instructions.insert(
+                0,
+                MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name(writer),
+                    args: vec![],
+                },
+            );
+            let names = referenced_call_names(&[func]);
+            assert!(
+                names.contains("rt_typed_f64_store_type_trap"),
+                "{writer} must declare rt_typed_f64_store_type_trap so trap_typed_word_store_into_packed_f64 stays armed"
+            );
+        }
     }
 }

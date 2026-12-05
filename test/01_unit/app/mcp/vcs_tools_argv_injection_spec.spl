@@ -1,0 +1,151 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+# bug: doc/08_tracking/bug/mcp_app_vcs_tools_shell_injection_2026-12-01.md
+
+# @cover src/app/mcp/main_lazy_vcs_tools.spl
+"""
+# MCP app VCS tools — client fields are literal argv
+
+The copy of the VCS handlers that the MCP server loads
+(`src/app/mcp/main_lazy_vcs_tools.spl`, dispatched from `main_dispatch.spl`)
+used to concatenate `revision`, `paths`, `revsets`, `destination` and
+`bookmark` unquoted into a shell string and single-quote `message` without
+escaping. These examples pin the argv shapes for hostile values and drive the
+real handlers: a shell would run the payload and create the sentinel file;
+a literal-argv spawn never does (whether or not `jj` is installed).
+"""
+use std.spec.step
+use std.io_runtime.{file_exists, file_delete, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use app.mcp.main_lazy_json.{escape_json_text, mcp_is_safe_operand}
+use app.mcp.main_lazy_vcs_tools.{_vcs_diff_argv, _vcs_log_argv, _vcs_squash_argv, _vcs_new_argv, _vcs_commit_argv, _vcs_rebase_argv, _vcs_push_set_argv, _vcs_push_argv, _vcs_push_operand_ok, _vcs_read_result, _vcs_mut_result, _vcs_step1_failed, _vcs_step2_result, handle_simple_diff, handle_simple_log, handle_simple_squash, handle_simple_new, handle_simple_commit, handle_simple_rebase, handle_simple_push}
+
+fn _sandbox_dir() -> text:
+    val d = get_temp_dir() + "/simple_mcp_app_vcs_test_" + str(getpid())
+    val _mk = dir_create_all(d)
+    d
+
+fn _sentinel(dir: text) -> text:
+    dir + "/PWNED"
+
+# Hostile values; none starts with '-' so they reach the spawn path.
+fn _hostile(s: text) -> [text]:
+    [
+        "@'; touch " + s + "; '",
+        "@; touch " + s,
+        "@ $(touch " + s + ")",
+        "@`touch " + s + "`",
+        "@\ntouch " + s + "\n"
+    ]
+
+# JSON-encode strings cleanly (including Windows paths containing '\').
+fn _body(key: text, value: text) -> text:
+    "{\"" + key + "\":\"" + escape_json_text(value) + "\"}"
+
+fn _body2(k1: text, v1: text, k2: text, v2: text) -> text:
+    "{\"" + k1 + "\":\"" + escape_json_text(v1) + "\",\"" + k2 + "\":\"" + escape_json_text(v2) + "\"}"
+
+# Spawns grep with the built argv as file operands: a real process receives
+# every element literally; a shell would have run the payload instead.
+fn _spawn_as_operands(args: [text]) -> i64:
+    var grep_args: [text] = ["-c", "zz_never_matches_zz", "--"]
+    for a in args:
+        grep_args.push(a)
+    val (_out, _err, code) = process_run_bounded("grep", grep_args, 15000, 262144)
+    code
+
+describe "MCP app VCS tools argv contract":
+    it "keeps hostile values as single attached-form argv elements":
+        # @req REQ-SSPEC-APP
+        step("keeps hostile values as single attached-form argv elements")
+        val d = _sandbox_dir()
+        val s = _sentinel(d)
+        val _del = file_delete(s)
+        for h in _hostile(s):
+            expect(_vcs_diff_argv(h, h)).to_equal(["diff", "--revisions=" + h, "--", h.trim()])
+            expect(_vcs_log_argv(10, h)).to_equal(["log", "--limit", "10", "--revisions=" + h])
+            expect(_vcs_squash_argv(h, h)).to_equal(["squash", "--revision=" + h, "--message=" + h])
+            expect(_vcs_new_argv(h, h)).to_equal(["new", "--message=" + h, "--", h])
+            expect(_vcs_commit_argv(h)).to_equal(["commit", "--message=" + h])
+            expect(_vcs_rebase_argv(h, h)).to_equal(["rebase", "--revisions=" + h, "--destination=" + h])
+            expect(_vcs_push_set_argv(h, h)).to_equal(["sj", "bookmark", "set", "--revision=" + h, "--", h])
+            expect(_vcs_push_argv(h)).to_equal(["sj", "git", "push", "--bookmark", h])
+            expect(_spawn_as_operands(_vcs_commit_argv(h))).to_equal(2)
+        val exists_after = file_exists(s)
+        val _rm = dir_remove_all(d)
+        expect(exists_after).to_equal(false)
+
+    it "never runs a payload when the real handlers spawn":
+        # @req REQ-SSPEC-APP
+        step("never runs a payload when the real handlers spawn")
+        val d = _sandbox_dir()
+        val s = _sentinel(d)
+        val _del = file_delete(s)
+        for h in _hostile(s):
+            val _r1 = handle_simple_log("1", _body("revsets", h))
+            val _r2 = handle_simple_diff("2", _body2("revision", h, "paths", h))
+            val _r3 = handle_simple_squash("3", _body2("revision", h, "message", h))
+            val _r4 = handle_simple_new("4", _body2("revision", h, "message", h))
+            # Note: handle_simple_commit has no revision guard so running it in a jj checkout
+            # would mutate @; its literal argv & error paths are covered via _vcs_commit_argv,
+            # _spawn_as_operands, NUL rejection, and _vcs_mut_result.
+            val _r6 = handle_simple_rebase("6", _body2("revision", h, "destination", h))
+            val _r7 = handle_simple_push("7", _body2("bookmark", h, "revision", "@-"))
+        # Whitespace-free hostile payload passes _vcs_push_operand_ok and reaches spawn
+        val push_target = if not s.contains(" "): s else: "nonexistent_parent_xyz/PWNED"
+        val push_hostile = "no_such_bm;touch_" + push_target
+        val push_res = handle_simple_push("8", _body2("bookmark", push_hostile, "revision", "nonexistent_rev_zzzz_99999"))
+        val injected = file_exists(s)
+        val _rm = dir_remove_all(d)
+        expect(injected).to_equal(false)
+        expect(push_res).to_contain("\"isError\":true")
+
+    it "rejects leading '-' option smuggling and NUL bytes including JSON escapes":
+        # @req REQ-SSPEC-APP
+        step("rejects leading '-' option smuggling and NUL bytes including JSON escapes")
+        expect(handle_simple_diff("1", _body("revision", "--config-file=/etc/passwd"))).to_contain("ERROR -32602")
+        expect(handle_simple_log("2", _body("revsets", "-r"))).to_contain("ERROR -32602")
+        expect(handle_simple_squash("3", _body("revision", "--config-file=x.toml"))).to_contain("ERROR -32602")
+        expect(handle_simple_new("4", _body("revision", "--config-file=x.toml"))).to_contain("ERROR -32602")
+        expect(handle_simple_rebase("5", _body("destination", "--config-file=x.toml"))).to_contain("ERROR -32602")
+        expect(handle_simple_push("6", _body("bookmark", "-f"))).to_contain("ERROR -32602")
+        expect(handle_simple_push("7", _body("revision", "@ --config=x"))).to_contain("ERROR -32602")
+        expect(handle_simple_diff("8", "{\"revision\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_log("9", "{\"revsets\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_squash("10", "{\"message\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_new("11", "{\"message\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_commit("12", "{\"message\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_rebase("13", "{\"destination\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(handle_simple_push("14", "{\"bookmark\":\"ok\\u0000bad\"}")).to_contain("ERROR -32602")
+        expect(mcp_is_safe_operand("ok\u{0}bad")).to_equal(false)
+        expect(mcp_is_safe_operand(" -x")).to_equal(false)
+        expect(mcp_is_safe_operand("main@origin")).to_equal(true)
+        expect(_vcs_push_operand_ok("main")).to_equal(true)
+        expect(_vcs_push_operand_ok("a b")).to_equal(false)
+
+    it "surfaces non-zero exit codes as MCP tool errors":
+        # @req REQ-SSPEC-APP
+        step("surfaces non-zero exit codes as MCP tool errors")
+        expect(handle_simple_diff("1", _body("revision", "nonexistent_rev_zzzz_99999"))).to_contain("\"isError\":true")
+        expect(handle_simple_log("2", _body("revsets", "nonexistent_rev_zzzz_99999"))).to_contain("\"isError\":true")
+        expect(handle_simple_rebase("3", _body2("revision", "nonexistent_rev_zzzz_99999", "destination", "main@origin"))).to_contain("\"isError\":true")
+        expect(_vcs_read_result("4", "-- simple_diff -r @ --", "simple_diff", "", -1)).to_contain("ERROR -32602")
+        expect(_vcs_read_result("5", "-- simple_log --", "simple_log", "jj error", 1)).to_contain("\"isError\":true")
+        expect(_vcs_read_result("6", "-- simple_log --", "simple_log", "ok", 0)).to_contain("\"isError\":false")
+        expect(_vcs_mut_result("7", "-- simple_commit --", "err", 1, "Commit created successfully.", "Commit failed")).to_contain("\"isError\":true")
+        expect(_vcs_mut_result("8", "-- simple_commit --", "ok", 0, "Commit created successfully.", "Commit failed")).to_contain("\"isError\":false")
+        expect(_vcs_step1_failed("9", "-- simple_pull --", "fetch", "network down", 1, "Fetch failed")).to_contain("\"isError\":true")
+        expect(_vcs_step2_result("10", "-- simple_pull --", "fetch", "ok", "rebase", "conflict", 1, "Pull completed successfully.", "Rebase failed")).to_contain("\"isError\":true")
+        expect(_vcs_step2_result("11", "-- simple_pull --", "fetch", "ok", "rebase", "done", 0, "Pull completed successfully.", "Rebase failed")).to_contain("\"isError\":false")
+
+    it "keeps the normal-input argv shape":
+        # @req REQ-SSPEC-APP
+        step("keeps the normal-input argv shape")
+        expect(_vcs_diff_argv("@", "a.spl, b.spl,")).to_equal(["diff", "--revisions=@", "--", "a.spl", "b.spl"])
+        expect(_vcs_diff_argv("@", "")).to_equal(["diff", "--revisions=@"])
+        expect(_vcs_log_argv(5, "")).to_equal(["log", "--limit", "5"])
+        expect(_vcs_new_argv("", "")).to_equal(["new"])
+        expect(_vcs_commit_argv("")).to_equal(["commit"])
+        expect(_vcs_rebase_argv("", "")).to_equal(["rebase", "--destination=main@origin"])
+        expect(_vcs_push_set_argv("main", "@-")).to_equal(["sj", "bookmark", "set", "--revision=@-", "--", "main"])

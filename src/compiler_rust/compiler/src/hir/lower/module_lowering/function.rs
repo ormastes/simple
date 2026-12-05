@@ -4,10 +4,10 @@ use simple_parser::ast::ReferenceCapability;
 use crate::hir::lifetime::{ReferenceOrigin, ScopeKind};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
-use crate::hir::lower::lowerer::Lowerer;
+use crate::hir::lower::lowerer::{Lowerer, WordArraySlot};
 use crate::hir::types::{
-    ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirFunction, HirStmt, HirType, LayoutAnchor, LayoutPhase,
-    LocalVar, PointerKind, TypeId,
+    ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirExprKind, HirFunction, HirStmt, HirType,
+    LayoutAnchor, LayoutPhase, LocalVar, PointerKind, TypeId,
 };
 
 pub(crate) enum AstFnAbiOverride {
@@ -156,6 +156,21 @@ pub(crate) fn is_float_into_int(expected: TypeId, found: TypeId) -> bool {
     matches!(found, TypeId::F32 | TypeId::F64) && is_numeric_type(expected) && !matches!(expected, TypeId::F32 | TypeId::F64)
 }
 
+fn numeric_type_name(t: TypeId) -> &'static str {
+    match t {
+        TypeId::I8 => "i8",
+        TypeId::I16 => "i16",
+        TypeId::I32 => "i32",
+        TypeId::I64 => "i64",
+        TypeId::U8 => "u8",
+        TypeId::U16 => "u16",
+        TypeId::U32 => "u32",
+        TypeId::U64 => "u64",
+        TypeId::F32 => "f32",
+        _ => "f64",
+    }
+}
+
 fn is_numeric_type(ty: TypeId) -> bool {
     matches!(
         ty,
@@ -252,6 +267,20 @@ impl Lowerer {
                 {
                     if self.type_ids_compatible(expected, *inner) {
                         return true;
+                    }
+                }
+                // `T?` is pointer-form while `Some(x)` of a typed array/dict is an
+                // `Option` enum with payload `T`: same optional, admit either way.
+                if let (HirType::Pointer { inner, .. }, HirType::Enum { name, .. })
+                | (HirType::Enum { name, .. }, HirType::Pointer { inner, .. }) = (expected_ty, found_ty)
+                {
+                    if name == "Option" {
+                        let option_ty = if matches!(expected_ty, HirType::Enum { .. }) { expected } else { found };
+                        if let Some(payload) = self.option_enum_payload(option_ty) {
+                            if self.type_ids_compatible(*inner, payload) {
+                                return true;
+                            }
+                        }
                     }
                 }
                 // An array literal `[a, b, c]` coerces to a declared
@@ -467,26 +496,220 @@ impl Lowerer {
     /// `is_float_into_int`). Called beside `reject_callable_for_enum_slot` at
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if !is_float_into_int(expected, value.ty) {
+        self.reject_array_element_mismatch(expected, value, slot)?;
+        if !is_float_into_int(expected, value.ty) || self.guessed_float_in_function.get() {
             return Ok(());
         }
-        let name = |t: TypeId| match t {
-            TypeId::I8 => "i8",
-            TypeId::I16 => "i16",
-            TypeId::I32 => "i32",
-            TypeId::I64 => "i64",
-            TypeId::U8 => "u8",
-            TypeId::U16 => "u16",
-            TypeId::U32 => "u32",
-            TypeId::U64 => "u64",
-            TypeId::F32 => "f32",
-            _ => "f64",
-        };
+        let name = numeric_type_name;
         let int = name(expected);
         Err(LowerError::Unsupported(format!(
             "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{int}` but receives `{}`; convert explicitly with `as {int}` or `.to_{int}()`",
             name(value.ty)
         )))
+    }
+
+    /// A `[u8]` array bound to a slot of another numeric element type (`[i64]`,
+    /// `[u32]`, ...). A `[u8]` is byte-packed, so a word-typed slot does not
+    /// hold its elements: reads used to return 0 for a 255 byte on the JIT,
+    /// and word writes into it are refused. The language has no array element
+    /// coercion. Only the byte-packed source is rejected: a word array into a
+    /// `[u8]` slot narrows like scalar `i64` -> `u8`, which is accepted today
+    /// (separate owner question). An array literal is exempt: its elements take
+    /// the slot's type. An optional slot (`[i64]?`) and an optional value
+    /// (`[u8]?`, either spelling) are checked as their payloads, and a nested
+    /// one (`[[i64]]`) by its leaf element. A parameter spelled `Option<[T]>`
+    /// rows like `[T]?`; a builtin `push`/`append` element and a trait method
+    /// on a field receiver (`self.store.put(b)`) are checked like any other
+    /// word-array slot. An untyped `list` relay still erases the element type
+    /// and is NOT covered (u8_array_into_word_array_residual_shapes_2026-11-28,
+    /// residual (5)).
+    /// doc: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27,
+    /// u8_array_into_word_array_unchecked_slots_2026-11-28
+    pub(crate) fn reject_array_element_mismatch(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        let result = self.reject_array_element_mismatch_unlocated(expected, value, slot);
+        self.locate_in_function(result)
+    }
+
+    /// Append the defining module and the enclosing function's line to an
+    /// `Unsupported` diagnostic raised without a statement span (`HirExpr`
+    /// carries none), so the error names source rather than only the spec.
+    pub(crate) fn locate_in_function(&self, result: LowerResult<()>) -> LowerResult<()> {
+        result.map_err(|error| match (error, self.current_function_line) {
+            (LowerError::Unsupported(message), Some(line)) => LowerError::Unsupported(format!(
+                "{message} ({}, in function at line {line})",
+                self.body_diagnostic_file()
+            )),
+            (other, _) => other,
+        })
+    }
+
+    fn reject_array_element_mismatch_unlocated(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        // Same type, a scalar, or a flat literal: nothing to reject. Checked
+        // before any other lookup, since this runs on every typed slot. A
+        // literal is looked into even when it took the slot's type, since
+        // its rows may be `[u8]` values.
+        let literal = matches!(value.kind, HirExprKind::Array(_));
+        if (expected == value.ty && !literal) || !self.is_u8_array_value(value) {
+            return Ok(());
+        }
+        let expected = self.option_payload(expected).unwrap_or(expected);
+        let (depth, leaf) = self.array_shape(expected);
+        self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, slot)
+    }
+
+    /// `reject_array_element_mismatch` for a statement slot: the diagnostic
+    /// names the defining module and the statement's line.
+    pub(crate) fn reject_array_element_mismatch_at(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        line: usize,
+    ) -> LowerResult<()> {
+        self.reject_array_element_mismatch_unlocated(expected, value, slot).map_err(|error| match error {
+            LowerError::Unsupported(message) => {
+                LowerError::Unsupported(format!("{message} ({}, line {line})", self.body_diagnostic_file()))
+            }
+            other => other,
+        })
+    }
+
+    /// Array nesting depth and leaf element type: `[[u8]]` is `(2, u8)`, a
+    /// non-array is depth 0.
+    fn array_shape(&self, mut ty: TypeId) -> (usize, TypeId) {
+        let mut depth = 0;
+        while let Some(HirType::Array { element, .. }) = self.module.types.get(ty) {
+            ty = *element;
+            depth += 1;
+        }
+        (depth, ty)
+    }
+
+    /// `value` is a `[u8]` array (at any nesting depth), or a nested array
+    /// literal holding one. An optional value (`[u8]?` in either spelling)
+    /// is looked at through its payload. A flat literal is not: its
+    /// elements take the slot's type.
+    pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
+        if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
+            return false;
+        }
+        let probe = self.option_payload(value.ty).unwrap_or(value.ty);
+        let (depth, leaf) = self.array_shape(probe);
+        match &value.kind {
+            HirExprKind::Array(items) => depth > 1 && items.iter().any(|item| self.is_u8_array_value(item)),
+            _ => depth > 0 && leaf == TypeId::U8,
+        }
+    }
+
+    /// The array check against a declared word-array shape. Used directly for
+    /// a slot known only from its AST spelling (a callee declared later in the
+    /// file, a method or trait row).
+    pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        if want.depth == 0 || want.leaf == TypeId::U8 || !is_numeric_type(want.leaf) {
+            return Ok(());
+        }
+        if let HirExprKind::Array(items) = &value.kind {
+            // A literal's scalar elements take the slot's type; its rows do not.
+            if want.depth > 1 {
+                let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
+                for item in items {
+                    self.reject_u8_array_into(&row, item, slot)?;
+                }
+            }
+            return Ok(());
+        }
+        let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
+        if self.array_shape(value_ty) != (want.depth, TypeId::U8) {
+            return Ok(());
+        }
+        let name = numeric_type_name;
+        let (open, close) = ("[".repeat(want.depth), "]".repeat(want.depth));
+        Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{open}{}{close}` but receives `{open}u8{close}`; arrays do not convert element types, build a new array with `.map(\\x: x as {})`",
+            name(want.leaf),
+            name(want.leaf)
+        )))
+    }
+
+    /// The word-array shape of a parameter spelled `[T]` or `List<T>` with a
+    /// primitive `T` (`int`/`float` included), nested (`[[T]]`) or optional
+    /// (`[T]?`); `None` for every other shape (aliases, generics).
+    pub(crate) fn numeric_array_param_element(&self, param: &simple_parser::ast::Parameter) -> Option<WordArraySlot> {
+        use simple_parser::ast::Type;
+        let mut ty = match param.ty.as_ref()? {
+            Type::Optional(inner) => inner.as_ref(),
+            // The `Option<[T]>` spelling parses as a Generic, not Optional.
+            Type::Generic { name, args } if name == "Option" && args.len() == 1 => &args[0],
+            other => other,
+        };
+        let mut depth = 0;
+        loop {
+            ty = match ty {
+                Type::Array { element, .. } => element.as_ref(),
+                Type::Generic { name, args } if (name == "List" || name == "list") && args.len() == 1 => &args[0],
+                Type::Simple(name) if depth > 0 => {
+                    let leaf = self.module.types.lookup(name).filter(|t| is_numeric_type(*t))?;
+                    return Some(WordArraySlot { name: param.name.clone(), depth, leaf });
+                }
+                _ => return None,
+            };
+            depth += 1;
+        }
+    }
+
+    /// `numeric_array_param_element` for each parameter, or an empty row for a
+    /// variadic parameter list (same keying rule as `fn_param_type_names`).
+    pub(crate) fn numeric_array_param_row(&self, params: &[simple_parser::ast::Parameter]) -> Vec<Option<WordArraySlot>> {
+        if params.iter().any(|p| p.variadic) {
+            return Vec::new();
+        }
+        params.iter().map(|p| self.numeric_array_param_element(p)).collect()
+    }
+
+    /// Run `reject_u8_array_into` over call arguments against a row of
+    /// declared word-array parameters. `ast_args` carries the argument names
+    /// when the call is still in source order (a named argument is matched to
+    /// its parameter by name); `None` when `args` is already in slot order.
+    pub(crate) fn reject_u8_arrays_in_row(
+        &self,
+        row: &[Option<WordArraySlot>],
+        ast_args: Option<&[simple_parser::ast::Argument]>,
+        args: &[HirExpr],
+        callee: &str,
+    ) -> LowerResult<()> {
+        for (i, arg) in args.iter().enumerate() {
+            let named = ast_args.and_then(|a| a.get(i)).and_then(|a| a.name.as_deref());
+            let (index, want) = match named {
+                Some(name) => match row.iter().position(|p| p.as_ref().is_some_and(|p| p.name == name)) {
+                    Some(index) => (index, row[index].as_ref()),
+                    None => continue,
+                },
+                None => (i, row.get(i).and_then(|p| p.as_ref())),
+            };
+            if let Some(want) = want {
+                self.locate_in_function(self.reject_u8_array_into(want, arg, &format!("argument {} of `{callee}`", index + 1)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The builtin `push`/`append` element slot: the receiver is an array
+    /// whose ELEMENT type is itself a word array (`[[i64]].push(b)`), and
+    /// the pushed value is a `[u8]` array of that nesting. An untyped empty
+    /// receiver is not checked here: its element type was just refined from
+    /// the pushed value (the caller runs this after that refinement).
+    pub(crate) fn reject_u8_array_push_element(
+        &self,
+        receiver_element: TypeId,
+        value: &HirExpr,
+        method: &str,
+    ) -> LowerResult<()> {
+        let (depth, leaf) = self.array_shape(receiver_element);
+        if depth == 0 || leaf == TypeId::U8 || !is_numeric_type(leaf) {
+            return Ok(());
+        }
+        let slot = format!("element type of the receiver of `{method}`");
+        self.locate_in_function(self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, &slot))
     }
 
     /// `T?` returned where a concrete scalar is declared. The seed's Option
@@ -602,7 +825,10 @@ impl Lowerer {
 
     fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId) -> LowerResult<()> {
         match body.last() {
-            Some(HirStmt::Expr(expr)) => self.validate_declared_return_type(expected, expr.ty),
+            Some(HirStmt::Expr(expr)) => {
+                self.reject_array_element_mismatch(expected, expr, "the return value")?;
+                self.validate_declared_return_type(expected, expr.ty)
+            }
             Some(HirStmt::If {
                 then_block,
                 else_block: Some(else_block),
@@ -753,95 +979,139 @@ fn append_gpu_attribute_metadata(attrs: &mut Vec<String>, attr: &ast::Attribute)
     }
 }
 
-pub(crate) fn block_uses_self(body: &ast::Block) -> bool {
-    body.statements.iter().any(node_uses_self)
+/// Predicates for the AST walk below: `block_any` is true when either
+/// predicate holds for any statement or sub-expression it reaches.
+pub(crate) struct AstProbe<'a> {
+    pub(crate) expr: &'a dyn Fn(&ast::Expr) -> bool,
+    pub(crate) node: &'a dyn Fn(&ast::Node) -> bool,
 }
 
-fn node_uses_self(node: &ast::Node) -> bool {
+fn is_self_identifier(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Identifier(name) if name == "self")
+}
+
+const SELF_PROBE: AstProbe<'static> = AstProbe { expr: &is_self_identifier, node: &|_| false };
+
+pub(crate) fn block_uses_self(body: &ast::Block) -> bool {
+    block_any(body, &SELF_PROBE)
+}
+
+#[cfg(test)]
+fn expr_uses_self(expr: &ast::Expr) -> bool {
+    expr_any(expr, &SELF_PROBE)
+}
+
+fn block_any(body: &ast::Block, p: &AstProbe) -> bool {
+    body.statements.iter().any(|n| node_any(n, p))
+}
+
+pub(crate) fn node_any(node: &ast::Node, p: &AstProbe) -> bool {
+    if (p.node)(node) {
+        return true;
+    }
     match node {
-        ast::Node::Let(stmt) => stmt.value.as_ref().map(expr_uses_self).unwrap_or(false),
-        ast::Node::Assignment(stmt) => expr_uses_self(&stmt.target) || expr_uses_self(&stmt.value),
-        ast::Node::Return(stmt) => stmt.value.as_ref().map(expr_uses_self).unwrap_or(false),
+        ast::Node::Let(stmt) => stmt.value.as_ref().map(|e| expr_any(e, p)).unwrap_or(false),
+        ast::Node::Assignment(stmt) => expr_any(&stmt.target, p) || expr_any(&stmt.value, p),
+        ast::Node::Return(stmt) => stmt.value.as_ref().map(|e| expr_any(e, p)).unwrap_or(false),
         ast::Node::If(stmt) => {
-            expr_uses_self(&stmt.condition)
-                || block_uses_self(&stmt.then_block)
+            expr_any(&stmt.condition, p)
+                || block_any(&stmt.then_block, p)
                 || stmt
                     .elif_branches
                     .iter()
-                    .any(|(_, condition, block)| expr_uses_self(condition) || block_uses_self(block))
-                || stmt.else_block.as_ref().map(block_uses_self).unwrap_or(false)
+                    .any(|(_, condition, block)| expr_any(condition, p) || block_any(block, p))
+                || stmt.else_block.as_ref().map(|b| block_any(b, p)).unwrap_or(false)
         }
         ast::Node::Match(stmt) => {
-            expr_uses_self(&stmt.subject)
+            expr_any(&stmt.subject, p)
                 || stmt
                     .arms
                     .iter()
-                    .any(|arm| arm.guard.as_ref().map(expr_uses_self).unwrap_or(false) || block_uses_self(&arm.body))
+                    .any(|arm| arm.guard.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || block_any(&arm.body, p))
         }
-        ast::Node::For(stmt) => expr_uses_self(&stmt.iterable) || block_uses_self(&stmt.body),
-        ast::Node::While(stmt) => expr_uses_self(&stmt.condition) || block_uses_self(&stmt.body),
-        ast::Node::Loop(stmt) => block_uses_self(&stmt.body),
-        ast::Node::Expression(expr) => expr_uses_self(expr),
+        ast::Node::For(stmt) => expr_any(&stmt.iterable, p) || block_any(&stmt.body, p),
+        ast::Node::While(stmt) => expr_any(&stmt.condition, p) || block_any(&stmt.body, p),
+        ast::Node::Loop(stmt) => block_any(&stmt.body, p),
+        ast::Node::Expression(expr) => expr_any(expr, p),
+        ast::Node::Const(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Static(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Defer(ast::DeferStmt { body, .. }) | ast::Node::ErrDefer(ast::ErrDeferStmt { body, .. }) => {
+            match body {
+                ast::DeferBody::Expr(expr) => expr_any(expr, p),
+                ast::DeferBody::Block(block) => block_any(block, p),
+            }
+        }
+        ast::Node::Guard(stmt) => {
+            stmt.condition.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || expr_any(&stmt.result, p)
+        }
+        ast::Node::Assert(ast::AssertStmt { condition, .. })
+        | ast::Node::Assume(ast::AssumeStmt { condition, .. })
+        | ast::Node::Admit(ast::AdmitStmt { condition, .. }) => expr_any(condition, p),
+        ast::Node::Calc(stmt) => stmt.steps.iter().any(|step| expr_any(&step.expr, p)),
+        ast::Node::Context(stmt) => expr_any(&stmt.context, p) || block_any(&stmt.body, p),
+        ast::Node::With(stmt) => expr_any(&stmt.resource, p) || block_any(&stmt.body, p),
         _ => false,
     }
 }
 
-fn args_use_self(args: &[ast::Argument]) -> bool {
-    args.iter().any(|arg| expr_uses_self(&arg.value))
+fn args_any(args: &[ast::Argument], p: &AstProbe) -> bool {
+    args.iter().any(|arg| expr_any(&arg.value, p))
 }
 
-fn expr_uses_self(expr: &ast::Expr) -> bool {
+fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
+    if (p.expr)(expr) {
+        return true;
+    }
     match expr {
-        ast::Expr::Identifier(name) => name == "self",
-        ast::Expr::FString { parts, .. } => fstring_parts_use_self(parts),
+        ast::Expr::FString { parts, .. } => fstring_parts_any(parts, p),
         ast::Expr::I18nTemplate { parts, args, .. } => {
-            fstring_parts_use_self(parts) || args.iter().any(|(_, expr)| expr_uses_self(expr))
+            fstring_parts_any(parts, p) || args.iter().any(|(_, expr)| expr_any(expr, p))
         }
-        ast::Expr::Binary { left, right, .. } => expr_uses_self(left) || expr_uses_self(right),
-        ast::Expr::Unary { operand, .. } => expr_uses_self(operand),
-        ast::Expr::Cast { expr, .. } => expr_uses_self(expr),
-        ast::Expr::Call { callee, args } => expr_uses_self(callee) || args_use_self(args),
-        ast::Expr::MethodCall { receiver, args, .. } => expr_uses_self(receiver) || args_use_self(args),
-        ast::Expr::FieldAccess { receiver, .. } => expr_uses_self(receiver),
-        ast::Expr::Index { receiver, index } => expr_uses_self(receiver) || expr_uses_self(index),
-        ast::Expr::TupleIndex { receiver, .. } => expr_uses_self(receiver),
+        ast::Expr::Binary { left, right, .. } => expr_any(left, p) || expr_any(right, p),
+        ast::Expr::Unary { operand, .. } => expr_any(operand, p),
+        ast::Expr::Cast { expr, .. } => expr_any(expr, p),
+        ast::Expr::Call { callee, args } => expr_any(callee, p) || args_any(args, p),
+        ast::Expr::MethodCall { receiver, args, .. } => expr_any(receiver, p) || args_any(args, p),
+        ast::Expr::FieldAccess { receiver, .. } => expr_any(receiver, p),
+        ast::Expr::Index { receiver, index } => expr_any(receiver, p) || expr_any(index, p),
+        ast::Expr::TupleIndex { receiver, .. } => expr_any(receiver, p),
         ast::Expr::If {
             condition,
             then_branch,
             else_branch,
             ..
         } => {
-            expr_uses_self(condition)
-                || expr_uses_self(then_branch)
-                || else_branch.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(condition, p)
+                || expr_any(then_branch, p)
+                || else_branch.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
         ast::Expr::Match { subject, arms } => {
-            expr_uses_self(subject)
+            expr_any(subject, p)
                 || arms
                     .iter()
-                    .any(|arm| arm.guard.as_ref().map(expr_uses_self).unwrap_or(false) || block_uses_self(&arm.body))
+                    .any(|arm| arm.guard.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || block_any(&arm.body, p))
         }
         ast::Expr::Tuple(exprs) | ast::Expr::Array(exprs) | ast::Expr::VecLiteral(exprs) => {
-            exprs.iter().any(expr_uses_self)
+            exprs.iter().any(|e| expr_any(e, p))
         }
         ast::Expr::Dict(pairs) => pairs
             .iter()
-            .any(|(key, value)| expr_uses_self(key) || expr_uses_self(value)),
-        ast::Expr::ArrayRepeat { value, count } => expr_uses_self(value) || expr_uses_self(count),
-        ast::Expr::GenericInst { expr, .. } => expr_uses_self(expr),
+            .any(|(key, value)| expr_any(key, p) || expr_any(value, p)),
+        ast::Expr::ArrayRepeat { value, count } => expr_any(value, p) || expr_any(count, p),
+        ast::Expr::GenericInst { expr, .. } => expr_any(expr, p),
         ast::Expr::StructInit { fields, spread, .. } => {
-            fields.iter().any(|(_, value)| expr_uses_self(value))
-                || spread.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            fields.iter().any(|(_, value)| expr_any(value, p))
+                || spread.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::Yield(value) => value.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false),
+        ast::Expr::Yield(value) => value.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false),
         ast::Expr::Try(expr)
         | ast::Expr::ForceUnwrap(expr)
         | ast::Expr::ExistsCheck(expr)
         | ast::Expr::Await(expr)
         | ast::Expr::Spawn(expr)
-        | ast::Expr::ContractOld(expr) => expr_uses_self(expr),
-        ast::Expr::UnwrapOrReturn { expr, default } => expr_uses_self(expr) || expr_uses_self(default),
-        ast::Expr::DoBlock(nodes) | ast::Expr::UnsafeBlock(nodes, _) => nodes.iter().any(node_uses_self),
+        | ast::Expr::ContractOld(expr) => expr_any(expr, p),
+        ast::Expr::UnwrapOrReturn { expr, default } => expr_any(expr, p) || expr_any(default, p),
+        ast::Expr::DoBlock(nodes) | ast::Expr::UnsafeBlock(nodes, _) => nodes.iter().any(|n| node_any(n, p)),
         // Every remaining variant that can hold a sub-expression. A `fn`
         // method whose ONLY self use sat inside one of these (e.g. the whole
         // body `self.buckets.get(k) ?? []`) was classified static, so `self`
@@ -850,43 +1120,43 @@ fn expr_uses_self(expr: &ast::Expr) -> bool {
         // 2026-10-05).
         ast::Expr::Coalesce { expr, default }
         | ast::Expr::UnwrapOr { expr, default }
-        | ast::Expr::CastOr { expr, default, .. } => expr_uses_self(expr) || expr_uses_self(default),
+        | ast::Expr::CastOr { expr, default, .. } => expr_any(expr, p) || expr_any(default, p),
         ast::Expr::UnwrapElse { expr, fallback_fn } | ast::Expr::CastElse { expr, fallback_fn, .. } => {
-            expr_uses_self(expr) || expr_uses_self(fallback_fn)
+            expr_any(expr, p) || expr_any(fallback_fn, p)
         }
         ast::Expr::CastOrReturn { expr, .. }
         | ast::Expr::OptionalChain { expr, .. }
         | ast::Expr::New { expr, .. }
         | ast::Expr::Spread(expr)
         | ast::Expr::DictSpread(expr)
-        | ast::Expr::StructSpread(expr) => expr_uses_self(expr),
-        ast::Expr::OptionalMethodCall { receiver, args, .. } => expr_uses_self(receiver) || args_use_self(args),
-        ast::Expr::FunctionalUpdate { target, args, .. } => expr_uses_self(target) || args_use_self(args),
+        | ast::Expr::StructSpread(expr) => expr_any(expr, p),
+        ast::Expr::OptionalMethodCall { receiver, args, .. } => expr_any(receiver, p) || args_any(args, p),
+        ast::Expr::FunctionalUpdate { target, args, .. } => expr_any(target, p) || args_any(args, p),
         ast::Expr::Slice {
             receiver,
             start,
             end,
             step,
         } => {
-            expr_uses_self(receiver)
+            expr_any(receiver, p)
                 || [start, end, step]
                     .iter()
-                    .any(|part| part.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false))
+                    .any(|part| part.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false))
         }
         ast::Expr::Range { start, end, .. } => {
-            start.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
-                || end.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            start.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
+                || end.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::Lambda { body, .. } => expr_uses_self(body),
+        ast::Expr::Lambda { body, .. } => expr_any(body, p),
         ast::Expr::ListComprehension {
             expr,
             iterable,
             condition,
             ..
         } => {
-            expr_uses_self(expr)
-                || expr_uses_self(iterable)
-                || condition.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(expr, p)
+                || expr_any(iterable, p)
+                || condition.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
         ast::Expr::DictComprehension {
             key,
@@ -895,31 +1165,31 @@ fn expr_uses_self(expr: &ast::Expr) -> bool {
             condition,
             ..
         } => {
-            expr_uses_self(key)
-                || expr_uses_self(value)
-                || expr_uses_self(iterable)
-                || condition.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(key, p)
+                || expr_any(value, p)
+                || expr_any(iterable, p)
+                || condition.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::LabeledTuple(fields) => fields.iter().any(|field| expr_uses_self(&field.value)),
-        ast::Expr::Go { args, body, .. } => args.iter().any(expr_uses_self) || expr_uses_self(body),
+        ast::Expr::LabeledTuple(fields) => fields.iter().any(|field| expr_any(&field.value, p)),
+        ast::Expr::Go { args, body, .. } => args.iter().any(|e| expr_any(e, p)) || expr_any(body, p),
         ast::Expr::Forall { range, predicate, .. } | ast::Expr::Exists { range, predicate, .. } => {
-            expr_uses_self(range) || expr_uses_self(predicate)
+            expr_any(range, p) || expr_any(predicate, p)
         }
         ast::Expr::KernelLaunch {
             kernel,
             grid,
             block,
             args,
-        } => expr_uses_self(kernel) || expr_uses_self(grid) || expr_uses_self(block) || args_use_self(args),
+        } => expr_any(kernel, p) || expr_any(grid, p) || expr_any(block, p) || args_any(args, p),
         _ => false,
     }
 }
 
-fn fstring_parts_use_self(parts: &[ast::FStringPart]) -> bool {
+fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
-        ast::FStringPart::Expr(expr) => expr_uses_self(expr),
-        ast::FStringPart::ExprWithFormat(expr, _) => expr_uses_self(expr),
+        ast::FStringPart::Expr(expr) => expr_any(expr, p),
+        ast::FStringPart::ExprWithFormat(expr, _) => expr_any(expr, p),
     })
 }
 
@@ -1274,6 +1544,55 @@ impl Lowerer {
         f: &ast::FunctionDef,
         owner_type: Option<&str>,
     ) -> LowerResult<HirFunction> {
+        // The body saves and restores these fields on its SUCCESS path only;
+        // every error return used to skip the restore because the module pass
+        // aborted at the first error. The pass now continues past E1003-class
+        // verdicts to collect independent type errors across functions
+        // (seed_lowering_reports_only_first_type_error_2026-11-26), so an
+        // error must leave the lowerer exactly as it found it or the next
+        // function would lower against the failed one's context.
+        let previous_class_type = self.current_class_type;
+        let previous_function_name = self.current_function_name.clone();
+        let previous_function_line = self.current_function_line;
+        let previous_function_owner = self.current_function_owner.clone();
+        // Same owner computation the body uses; the flatten struct-name
+        // overlay is selected per owner, so it must be installed before the
+        // overlay enter below.
+        self.current_function_owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
+        let previous_type_scope = self.enter_flatten_struct_scope();
+        // Local indices restart per function: an untyped `var xs = []` that is
+        // never pushed to must not mark the same index of the next function,
+        // or a declared `var z: [u8] = []` there is retyped by its first push.
+        let previous_untyped_empty_arrays = std::mem::take(&mut self.untyped_empty_array_locals);
+        let result = self.lower_function_body(f, owner_type);
+        self.untyped_empty_array_locals = previous_untyped_empty_arrays;
+        // Restore unconditionally: the body only restores on its success path,
+        // and the module pass may continue with the next function after an
+        // E1003-class verdict.
+        self.module.types.replace_scope_aliases(previous_type_scope);
+        match result {
+            Ok(hir_function) => Ok(hir_function),
+            Err(error) => {
+                self.current_class_type = previous_class_type;
+                self.current_function_name = previous_function_name;
+                self.current_function_line = previous_function_line;
+                self.current_function_owner = previous_function_owner;
+                // `lower_function_body` enters the function lifetime scope
+                // before any fallible step and exits it only on success;
+                // every error path below leaves exactly that one scope open.
+                self.lifetime_context.exit_scope();
+                Err(error)
+            }
+        }
+    }
+
+    /// Body of [`Lowerer::lower_function`]; see the wrapper for why the
+    /// context restores live there and not on this function's error paths.
+    fn lower_function_body(
+        &mut self,
+        f: &ast::FunctionDef,
+        owner_type: Option<&str>,
+    ) -> LowerResult<HirFunction> {
         // Local IDs restart for every function. Capabilities retained from the
         // previous function would therefore alias unrelated locals that happen
         // to reuse the same numeric ID. Reuse the table allocation but begin a
@@ -1295,8 +1614,8 @@ impl Lowerer {
         let previous_function_name = self.current_function_name.clone();
         let previous_function_line = self.current_function_line;
         let fn_flatten_owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
-        let previous_function_owner = std::mem::replace(&mut self.current_function_owner, fn_flatten_owner.clone());
-        let previous_type_scope = self.enter_flatten_struct_scope();
+        // `current_function_owner` is set (and restored) by `lower_function`,
+        // the wrapper; the body only reads it.
         let mut active_generics = self.active_impl_generic_params.clone();
         for gp in &f.generic_params {
             if !active_generics.contains(gp) {
@@ -1311,6 +1630,7 @@ impl Lowerer {
         // `Expr::Identifier` has no span, so the enclosing function's
         // declaration line is the tightest source location available.
         self.current_function_line = Some(f.span.line);
+        let previous_guessed_float = self.guessed_float_in_function.replace(false);
         self.lifetime_context.set_function(&func_name);
 
         // Enter function scope for lifetime tracking
@@ -1423,6 +1743,10 @@ impl Lowerer {
                 param.inject,
             );
             self.record_optional_trait_payload(param.ty.as_ref(), param_index, &mut ctx);
+            if param.ty.is_none() && ty == TypeId::ANY {
+                let origin = format!("unannotated parameter `{}` of `{}`", param.name, f.name);
+                ctx.uninferred_locals.insert(param_index, (origin, None));
+            }
             if let Some(n) = param.ty.as_ref().and_then(Self::simple_type_name) {
                 match self.unit_kind_of_type_name(&n) {
                     Some(kind) => {
@@ -1471,6 +1795,19 @@ impl Lowerer {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
         }
+        // A plain (`"""..."""`) string statement is dropped as a docstring,
+        // but as the implicit tail of a `-> text` function it IS the return
+        // value (the interpreter returns it). Dropping it left the body with no
+        // return and the JIT trapped (SIGILL) on the first call, e.g.
+        // `cuda_font_atlas_composite_ptx()`. Bug:
+        // doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
+        if declared_return_type == Some(TypeId::STRING) {
+            if let Some(tail @ ast::Node::Expression(ast::Expr::String(_) | ast::Expr::TypedString(_, _))) =
+                effective_body.statements.last()
+            {
+                self.value_tail_match = Some(tail as *const ast::Node as usize);
+            }
+        }
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         self.value_tail_match = saved_value_tail_match;
         let mut body = match lowered_body {
@@ -1495,6 +1832,9 @@ impl Lowerer {
         };
         ctx.return_type = return_type;
         self.method_return_types.insert(func_name.clone(), return_type);
+        if let Some(verdict) = self.unannotated_return_fns.get_mut(&func_name) {
+            *verdict = Some(return_type != TypeId::VOID && !Self::body_ends_in_unit(&body));
+        }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in
         // stmt_lowering: a function declared `-> bool` whose trailing
@@ -1523,10 +1863,14 @@ impl Lowerer {
         if declared_return_type.is_some() {
             if let Err(error) = self.validate_implicit_return_type(&body, return_type) {
                 // The HIR tail carries no span: point at the function instead.
+                // Name the DEFINING module, not the entry file, when the
+                // function reached this unit through import flattening.
                 let error = match error {
-                    LowerError::Unsupported(message) => {
-                        LowerError::Unsupported(format!("{message} (function at line {})", f.span.line))
-                    }
+                    LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                        "{message} ({}, function at line {})",
+                        self.body_diagnostic_file(),
+                        f.span.line
+                    )),
                     other => other,
                 };
                 // Unconditional: the error variant carries only two TypeIds, so
@@ -1534,7 +1878,7 @@ impl Lowerer {
                 eprintln!(
                     "error: declared return type mismatch in function `{}` ({}): {error:?}",
                     func_name,
-                    self.current_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                    self.body_diagnostic_file()
                 );
                 return Err(error);
             }
@@ -1670,8 +2014,7 @@ impl Lowerer {
         self.current_class_type = previous_class_type;
         self.current_function_name = previous_function_name;
         self.current_function_line = previous_function_line;
-        self.current_function_owner = previous_function_owner;
-        self.module.types.replace_scope_aliases(previous_type_scope);
+        self.guessed_float_in_function.set(previous_guessed_float);
         self.active_fn_generic_params = previous_fn_generics;
         self.active_fn_generic_bounds = previous_fn_bounds;
 

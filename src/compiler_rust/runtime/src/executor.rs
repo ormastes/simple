@@ -723,7 +723,67 @@ unsafe fn native_address_is_code(addr: usize) -> bool {
     probe.found
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe fn native_address_is_code(addr: usize) -> bool {
+    const VM_REGION_SUBMAP_SHORT_INFO_COUNT_64: libc::mach_msg_type_number_t = 12;
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_region_recurse(
+            target_task: libc::vm_map_t,
+            address: *mut u64,
+            size: *mut u64,
+            nesting_depth: *mut libc::natural_t,
+            info: *mut libc::c_int,
+            info_cnt: *mut libc::mach_msg_type_number_t,
+        ) -> libc::kern_return_t;
+    }
+
+    let target = (addr as u64) & !NATIVE_PTR_TAG_BITS;
+    if target < 4096 {
+        return false;
+    }
+    let mut depth: libc::natural_t = 0;
+    for _ in 0..16 {
+        let mut region_addr: u64 = target;
+        let mut region_size: u64 = 0;
+        let mut info = [0 as libc::c_int; 12];
+        let mut count: libc::mach_msg_type_number_t = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        let kr = mach_vm_region_recurse(
+            mach_task_self_,
+            &mut region_addr,
+            &mut region_size,
+            &mut depth,
+            info.as_mut_ptr(),
+            &mut count,
+        );
+        if kr != 0 || region_size == 0 {
+            return false;
+        }
+        if target < region_addr || (target - region_addr) >= region_size {
+            return false;
+        }
+        // vm_region_submap_short_info_data_64_t (#pragma pack(4), 48 bytes):
+        // int offset 0 (byte 0) = protection; int offset 8 (byte 32) = is_submap.
+        if info[8] != 0 {
+            depth = depth.saturating_add(1);
+            continue;
+        }
+        return (info[0] & libc::VM_PROT_EXECUTE) != 0;
+    }
+    false
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
 unsafe fn native_address_is_code(addr: usize) -> bool {
     let mut info: libc::Dl_info = std::mem::zeroed();
     libc::dladdr(addr as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null()

@@ -11,26 +11,15 @@
 # Dialog state tracked via t32_dialog_manager module (pure snapshots + diff).
 
 use .dap_bridge.{dap_find_session}
-use .main_lazy_json.{LB, RB, SB_L, SB_R, extract_field, jo3, jp, js, make_tool_error, make_tool_result}
+use .main_lazy_json.{LB, RB, SB_L, SB_R, extract_field, jo3, jp, js, make_tool_error, make_tool_result, mcp_parse_int_or}
 
-use std.io_runtime.{process_run}
+use std.io_runtime.{process_run_bounded}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
+
+const _DIALOG_REMOTE_TIMEOUT_MS: i64 = 10000
+const _DIALOG_REMOTE_MAX_OUTPUT_BYTES: i64 = 1048576
 
 val _DIALOG_NL = "\n"
-
-fn _dialog_to_int_or(s: text, default_val: i64) -> i64:
-    val t = s.trim()
-    if t == "" or t == "-":
-        return default_val
-    var i = 0
-    for ch in t:
-        if ch >= "0" and ch <= "9":
-            i = i + 1
-            continue
-        if i == 0 and ch == "-":
-            i = i + 1
-            continue
-        return default_val
-    int(t)
 
 # ---------------------------------------------------------------------------
 # Inlined from std.nogc_sync_mut.debug.remote.protocol.t32_dialog_manager
@@ -77,7 +66,7 @@ fn dialog_snapshot_get(session_id: text) -> Option<T32DialogSnapshot>:
     for s in _snapshots:
         if s.session_id == session_id:
             return Some(s)
-    nil
+    None
 
 fn dialog_empty_snapshot(session_id: text, practice_state: text) -> T32DialogSnapshot:
     T32DialogSnapshot(
@@ -201,7 +190,9 @@ fn _parse_t32_connection(program: text) -> (text, text):
 # Execute a T32 remote command via t32rem.
 # Returns (stdout, exit_code).
 fn _t32_remote(host: text, port: text, command: text) -> (text, i64):
-    val (stdout, stderr, rc) = process_run("t32rem", [host, "port=" + port, command])
+    val (stdout, stderr, rc) = process_run_bounded(
+        "t32rem", [host, "port=" + port, command],
+        _DIALOG_REMOTE_TIMEOUT_MS, _DIALOG_REMOTE_MAX_OUTPUT_BYTES)
     if rc != 0:
         if stderr.len() > 0:
             return (stderr, rc)
@@ -293,10 +284,11 @@ fn _require_t32_dialog(id: text, body: text) -> (text, text, text, text):
 fn _sleep_ms(ms: i64):
     val secs = ms / 1000
     val frac = ms % 1000
+    val bound_ms = ms + 5000
     if secs > 0:
-        process_run("sleep", [str(secs) + "." + str(frac)])
+        process_run_bounded("sleep", [str(secs) + "." + str(frac)], bound_ms, 4096)
     else:
-        process_run("sleep", ["0." + str(frac)])
+        process_run_bounded("sleep", ["0." + str(frac)], bound_ms, 4096)
 
 # ============================================================================
 # Tool: debug_dialog_list — List open T32 windows and active dialogs
@@ -506,7 +498,7 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
     var timeout_ms: i64 = 3000
     val timeout_str = extract_field(body, "timeout_ms")
     if timeout_str != "":
-        timeout_ms = _dialog_to_int_or(timeout_str, 3000)
+        timeout_ms = mcp_parse_int_or(timeout_str, 3000)
         if timeout_ms < 500:
             timeout_ms = 3000
 
@@ -606,3 +598,6 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
     r = r + "," + jp("current_items", items_arr)
     r = r + RB()
     make_tool_result(id, r)
+
+pub fn dialog_snapshots_promote():
+    val _p = transient_promote(_snapshots)

@@ -1,0 +1,74 @@
+"""Prepared CPU summary of projected optional U32 values."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_FREE, sosix_operation_slot_new}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding, processing_bindings_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Ir, processing_db_reduce_u32_cpu}
+use std.common.processing.prepared_cpu.{
+    ProcessingCpuOperation, ProcessingCpuOutput, processing_prepare_cpu, processing_submit_cpu
+}
+
+fn main() -> i64:
+    val binding = ProcessingBinding(session: SosixCapabilityRef(slot: 29u32, generation: 1u32),
+        provider_generation: 2u64)
+    val slot_index = 5u32
+    val slot = sosix_operation_slot_new()
+    val maximum = 0xffffffffu32
+    val malformed = ProcessingDbJoinU32Column(values: [0u32], present: [])
+    match processing_prepare_cpu(binding, ProcessingCpuOperation.ReduceU32(ProcessingDbReduceU32Ir(column: malformed))):
+        case Err(reason):
+            if reason != "db-reduce-validity-length-mismatch": return 1
+        case Ok(_): return 2
+
+    val projected = ProcessingDbJoinU32Column(values: [maximum, 0u32, maximum - 1u32, 0u32],
+        present: [false, true, true, true])
+    val mixed = ProcessingDbReduceU32Ir(column: projected)
+    val plan = match processing_prepare_cpu(binding, ProcessingCpuOperation.ReduceU32(mixed)):
+        case Ok(value): value
+        case Err(_): return 3
+    val result = match processing_submit_cpu(plan, binding, slot_index, slot):
+        case Ok(value): value
+        case Err(_): return 4
+    val ticket = result.completion.ticket
+    if not processing_bindings_match(ticket.binding, binding): return 5
+    if ticket.api_id != SOSIX_ID_PROCESSING_EXECUTE or ticket.operation.slot != slot_index: return 6
+    if ticket.operation.generation != 1u32 or result.completion.completion.transferred != 32u64: return 7
+    if result.slot.state != SOSIX_OPERATION_FREE or result.slot.generation != 2u32: return 8
+    match result.output:
+        case ProcessingCpuOutput.ReduceU32(summary):
+            if summary.row_count != 4 or summary.present_count != 3: return 9
+            if summary.sum.unwrap() != 4294967294u64: return 10
+            if summary.minimum.unwrap() != 0u32 or summary.maximum.unwrap() != 4294967294u32: return 11
+        case _: return 12
+
+    val all_missing = ProcessingDbJoinU32Column(values: [maximum, 0u32], present: [false, false])
+    val absent = ProcessingDbReduceU32Ir(column: all_missing)
+    val absent_plan = match processing_prepare_cpu(binding, ProcessingCpuOperation.ReduceU32(absent)):
+        case Ok(value): value
+        case Err(_): return 13
+    val absent_result = match processing_submit_cpu(absent_plan, binding, slot_index, result.slot):
+        case Ok(value): value
+        case Err(_): return 14
+    if absent_result.completion.ticket.operation.generation != 2u32 or
+            absent_result.completion.completion.transferred != 32u64: return 15
+    match absent_result.output:
+        case ProcessingCpuOutput.ReduceU32(summary):
+            if summary.row_count != 2 or summary.present_count != 0: return 16
+            if summary.sum.? or summary.minimum.? or summary.maximum.?: return 17
+        case _: return 18
+
+    val maximums = ProcessingDbJoinU32Column(values: [maximum, maximum], present: [true, true])
+    val wide = processing_db_reduce_u32_cpu(ProcessingDbReduceU32Ir(column: maximums)).unwrap()
+    if wide.sum.unwrap() != 8589934590u64 or wide.minimum.unwrap() != maximum or
+            wide.maximum.unwrap() != maximum: return 19
+    val zero = ProcessingDbJoinU32Column(values: [0u32], present: [true])
+    val observed_zero = processing_db_reduce_u32_cpu(ProcessingDbReduceU32Ir(column: zero)).unwrap()
+    if observed_zero.sum.unwrap() != 0u64 or observed_zero.present_count != 1: return 20
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val no_rows = processing_db_reduce_u32_cpu(ProcessingDbReduceU32Ir(column: empty)).unwrap()
+    if no_rows.row_count != 0 or no_rows.present_count != 0 or no_rows.sum.? or
+            no_rows.minimum.? or no_rows.maximum.?: return 21
+    print("PASS prepared optional U32 reduction, exact aggregates, and SOSIX accounting")
+    0

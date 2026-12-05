@@ -5,8 +5,38 @@
 # public store API directly.
 
 use std.spec.{describe, it, expect}
-use common.ui.access.{UiAccessStore, UiAccessNode, UiAccessSurface, UiAccessEvent, UiAccessSnapshot, ui_access_canonical_id}
+use common.ui.access.{UiAccessNode, UiAccessProp, UiAccessSurface, UiAccessEvent, UiAccessSnapshot, ui_access_canonical_id}
+use nogc_sync_mut.ui.access_store.{UiAccessStore}
+use std.database.sql.connection.{Database}
 use app.io.mod.{file_exists, file_delete}
+use std.io_runtime.{env_get}
+
+fn _temp_db_path(name: text) -> text:
+    val tmp = env_get("TEMP") ?? env_get("TMPDIR") ?? "/tmp"
+    "{tmp}/{name}"
+
+fn _node_with_prop(
+    surface_id: text,
+    widget_id: text,
+    kind: text,
+    name: text,
+    key: text,
+    value: text
+) -> UiAccessNode:
+    UiAccessNode(
+        canonical_id: ui_access_canonical_id(surface_id, widget_id),
+        surface_id: surface_id,
+        widget_id: widget_id,
+        kind: kind,
+        visible: true,
+        focused: false,
+        enabled: true,
+        selected: false,
+        text_value: name,
+        props: [UiAccessProp(key: key, value: value)],
+        child_ids: [],
+        action_names: [],
+    )
 
 fn _surface(surface_id: text, title: text, active: bool, root_widget_id: text) -> UiAccessSurface:
     UiAccessSurface(
@@ -23,7 +53,7 @@ fn _node(
     widget_id: text,
     kind: text,
     name: text,
-    text: text,
+    text_val: text,
     visible: bool,
     focused: bool,
     enabled: bool,
@@ -40,7 +70,7 @@ fn _node(
         focused: focused,
         enabled: enabled,
         selected: selected,
-        text: text,
+        text_value: text_val,
         props: [],
         child_ids: child_ids,
         action_names: action_names,
@@ -49,6 +79,7 @@ fn _node(
 fn _snapshot(active_surface: text, surfaces: [UiAccessSurface], nodes: [UiAccessNode]) -> UiAccessSnapshot:
     UiAccessSnapshot(
         protocol_version: 1,
+        snapshot_revision: 0,
         mode: "NORMAL",
         active_surface: active_surface,
         surfaces: surfaces,
@@ -68,8 +99,13 @@ fn _event(sequence: i64, surface_id: text, widget_id: text, event_kind: text, pa
 
 describe "UiAccessStore":
     it "opens and closes a file-backed store":
-        val store = UiAccessStore.open("/tmp/ui_access_store_test.sqlite")?
+        val db_path = _temp_db_path("ui_access_store_test.sqlite")
+        if file_exists(db_path):
+            file_delete(db_path)
+        val store = UiAccessStore.open(db_path)?
         store.close()?
+        if file_exists(db_path):
+            file_delete(db_path)
 
     it "opens an in-memory store and allows schema re-initialization":
         var store = UiAccessStore.memory()?
@@ -109,7 +145,7 @@ describe "UiAccessStore":
         val initial_nodes = store.query_nodes("main", "button", "submit", 10)?
         expect(initial_nodes.len()).to_equal(1)
         expect(initial_nodes[0].canonical_id).to_equal("main#submit_btn")
-        expect(initial_nodes[0].text).to_equal("Submit")
+        expect(initial_nodes[0].text_value).to_equal("Submit")
         expect(initial_nodes[0].action_names.len()).to_equal(2)
 
         val updated_snapshot = _snapshot(
@@ -132,7 +168,7 @@ describe "UiAccessStore":
         expect(surfaces[1].surface_id).to_equal("popup")
         val nodes = store.query_nodes("main", "button", "", 10)?
         expect(nodes.len()).to_equal(1)
-        expect(nodes[0].text).to_equal("Save")
+        expect(nodes[0].text_value).to_equal("Save")
         expect(nodes[0].action_names.len()).to_equal(2)
 
     it "filters persisted nodes by surface, kind, text, and limit":
@@ -178,7 +214,7 @@ describe "UiAccessStore":
         expect(nodes[0].props[0].value).to_equal("123:|=")
 
     it "reads pre-property-schema stores without requiring a write migration":
-        val db_path = "/tmp/ui_access_store_legacy_props.sqlite"
+        val db_path = _temp_db_path("ui_access_store_legacy_props.sqlite")
         if file_exists(db_path):
             file_delete(db_path)
         var db = Database.open(db_path)?
@@ -193,7 +229,7 @@ describe "UiAccessStore":
         file_delete(db_path)
 
     it "reopens a file-backed store and preserves current nodes and events":
-        val db_path = "/tmp/ui_access_store_reopen.sqlite"
+        val db_path = _temp_db_path("ui_access_store_reopen.sqlite")
         if file_exists(db_path):
             file_delete(db_path)
         var first = UiAccessStore.open(db_path)?

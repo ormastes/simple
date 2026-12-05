@@ -1,6 +1,50 @@
 # @tag: unit, collection, profile
 # @req REQ-PSC-003
-# UNRUN: requires the admitted Simple source runner; this lane only adds source assertions.
+"""
+## Purpose and audience
+Executable contract of `adaptive_set_for_each_observed`, the caller-owned loop
+over an `AdaptiveTextSet` that visits a validated snapshot in sorted unique
+order, counts the callback entries as trips and returns a completed loop
+observation. It is written for the adaptive-collection maintainers who own
+`src/lib/nogc_sync_mut/src/collections/adaptive_set_loop.spl` and for the
+profile-capture authors who read the `loop_trip_count` metric.
+Requirement: REQ-PSC-003 (measured load recorded per stable collection site).
+Scenario narrative (formerly the hand-written manual):
+1. Visit a set inserted in unsorted order under linear, hash and ordered
+   representations; Continue visits a, b, c once and reports three trips.
+2. Return Break on b; the trace ends at b and reports two trips.
+3. Return an error on b; the two callback effects stay and the error is
+   returned without a completed observation.
+4. Visit an empty set; the callback is not invoked and zero trips are known.
+5. Refuse a missing site or target identity before invoking callbacks.
+6. Refuse a stored size that disagrees with the snapshot cardinality.
+7. Refuse duplicate snapshot keys before callbacks.
+8. Capture a completed break and a failed invocation at distinct stable sites;
+   the break metric is two and the failed invocation has no loop metric.
+9. Capture an empty loop and require a zero metric, distinct from absence.
+10. Make capture refuse an invalid site; the completed loop and callback trace
+    stay successful and the capture finish reports failure.
+## Operator workflow
+Run: bin/simple test test/01_unit/lib/collections/adaptive_set_loop_spec.spl
+The capture scenarios open a collection capture session for the target
+`native-test`, run the loop and parse the finished capture body for the
+`loop_trip_count` line of each site.
+## Compatibility and limitations
+The API uses a validated snapshot and copies identities before callbacks.
+Counts represent actual callback entries. They do not substitute for general
+compiler loop instrumentation, join metrics, or cross-backend acceptance.
+The capture scenarios need the collection capture externs of the runner.
+## Verification guidance and troubleshooting
+A wrong trip count means the loop counted a skipped key or dropped the break
+entry. A completed observation after an error means failure leaked as success.
+A missing or non-zero metric for the empty loop means absence and zero were
+conflated. A refused capture site must never change the loop result.
+"""
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: adaptive-set-loop
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.sffi.collection_capture.{collection_capture_begin, collection_capture_finish}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetAttribute, adaptive_set_default_profile}
@@ -37,6 +81,7 @@ fn captured_loop_trip_count(body: text, site: text) -> i64:
 
 describe "caller-owned completed adaptive set loop observations":
     it "counts each continued body entry in sorted snapshot order":
+        # @req REQ-PSC-003
         step("Normalize each backing representation to its sorted unique snapshot")
         for attribute in [AdaptiveSetAttribute.Linear, AdaptiveSetAttribute.Hash, AdaptiveSetAttribute.Ordered]:
             var source = AdaptiveTextSet.with_attribute(adaptive_set_default_profile(), "ast-loop-source", "native-test", attribute)
@@ -49,10 +94,11 @@ describe "caller-owned completed adaptive set loop observations":
             expect(loop_test_trace).to_equal(["a", "b", "c"])
             expect(completed.site_id).to_equal("ast-loop-source")
             expect(completed.target_profile_id).to_equal("native-test")
-            expect(completed.trips).to_equal(3)
+            expect(completed.trips).to_equal(3)  # oracle: three unique keys a, b, c were visited once each
             expect(source.snapshot_values()).to_equal(["a", "b", "c"])
 
     it "counts the break entry and does not visit later keys":
+        # @req REQ-PSC-003
         step("Count the callback entry that returns Break")
         var source = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop-break", "native-test")
         source.insert("a")
@@ -61,9 +107,10 @@ describe "caller-owned completed adaptive set loop observations":
         loop_test_trace = []
         val completed = adaptive_set_for_each_observed(source, loop_break_on_b).unwrap()
         expect(loop_test_trace).to_equal(["a", "b"])
-        expect(completed.trips).to_equal(2)
+        expect(completed.trips).to_equal(2)  # oracle: the callback was entered for a and b, and b returned Break
 
     it "returns no completed observation after callback failure":
+        # @req REQ-PSC-003
         step("Propagate callback error without reporting completion")
         var source = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop-error", "native-test")
         source.insert("a")
@@ -78,6 +125,7 @@ describe "caller-owned completed adaptive set loop observations":
             case Ok(_): assert(false)
 
     it "returns a known zero-trip observation for empty input":
+        # @req REQ-PSC-003
         step("Return a measured zero without invoking the callback")
         val source = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop-empty", "native-test")
         loop_test_trace = []
@@ -85,9 +133,10 @@ describe "caller-owned completed adaptive set loop observations":
         expect(loop_test_trace).to_equal([])
         expect(completed.site_id).to_equal("ast-loop-empty")
         expect(completed.target_profile_id).to_equal("native-test")
-        expect(completed.trips).to_equal(0)
+        expect(completed.trips).to_equal(0)  # oracle: an empty set enters the callback zero times
 
     it "requires source site and target identities before invoking the body":
+        # @req REQ-PSC-003
         step("Reject missing identity before any callback entry")
         val no_site = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "", "native-test")
         val no_target = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop", "")
@@ -97,6 +146,7 @@ describe "caller-owned completed adaptive set loop observations":
         expect(loop_test_trace).to_equal([])
 
     it "rejects incomplete snapshots before invoking the body":
+        # @req REQ-PSC-003
         step("Reject size and snapshot disagreement before callbacks")
         var source = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop-incomplete", "native-test")
         source.insert("a")
@@ -106,6 +156,7 @@ describe "caller-owned completed adaptive set loop observations":
         expect(loop_test_trace).to_equal([])
 
     it "rejects duplicate snapshots before invoking the body":
+        # @req REQ-PSC-003
         step("Reject duplicate physical keys before callbacks")
         var duplicate = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast-loop-duplicate", "native-test")
         duplicate.linear_values = ["a", "a"]
@@ -115,6 +166,7 @@ describe "caller-owned completed adaptive set loop observations":
         expect(loop_test_trace).to_equal([])
 
     it "captures a completed two-trip break and omits a callback error":
+        # @req REQ-PSC-003
         step("Serialize a completed break and keep failed invocation absent")
         val target = "native-test"
         val break_site = "ast://unit/adaptive-set-loop/break#stable"
@@ -127,7 +179,7 @@ describe "caller-owned completed adaptive set loop observations":
         breaking.insert("c")
         loop_test_trace = []
         val completed = adaptive_set_for_each_observed(breaking, loop_break_on_b).unwrap()
-        expect(completed.trips).to_equal(2)
+        expect(completed.trips).to_equal(2)  # oracle: the callback was entered for a and b, and b returned Break
 
         var failing = AdaptiveTextSet.with_site_and_target(
             adaptive_set_default_profile(), error_site, target)
@@ -137,10 +189,11 @@ describe "caller-owned completed adaptive set loop observations":
         expect(adaptive_set_for_each_observed(failing, loop_fail_on_b).is_err()).to_be(true)
 
         val body = collection_capture_finish() ?? ""
-        expect(captured_loop_trip_count(body, break_site)).to_equal(2)
-        expect(captured_loop_trip_count(body, error_site)).to_equal(-1)
+        expect(captured_loop_trip_count(body, break_site)).to_equal(2)  # oracle: the captured loop_trip_count of the break site equals its two entries
+        expect(captured_loop_trip_count(body, error_site)).to_equal(-1)  # oracle: -1 is the helper's sentinel for a site with no loop_trip_count line (failed loop)
 
     it "captures an empty loop as a known zero-trip observation":
+        # @req REQ-PSC-003
         step("Distinguish completed zero from an absent loop measurement")
         val target = "native-test"
         val site = "ast://unit/adaptive-set-loop/empty#stable"
@@ -149,12 +202,13 @@ describe "caller-owned completed adaptive set loop observations":
             adaptive_set_default_profile(), site, target)
         loop_test_trace = []
         val completed = adaptive_set_for_each_observed(source, loop_fail_if_called).unwrap()
-        expect(completed.trips).to_equal(0)
+        expect(completed.trips).to_equal(0)  # oracle: an empty set enters the callback zero times
         expect(loop_test_trace).to_equal([])
         val body = collection_capture_finish() ?? ""
-        expect(captured_loop_trip_count(body, site)).to_equal(0)
+        expect(captured_loop_trip_count(body, site)).to_equal(0)  # oracle: a completed empty loop captures a known zero, distinct from the -1 absent sentinel
 
     it "keeps the completed loop result when capture rejects its site":
+        # @req REQ-PSC-003
         step("Report capture failure at finish without changing loop semantics")
         val target = "native-test"
         expect(collection_capture_begin(target)).to_be(true)
@@ -163,6 +217,6 @@ describe "caller-owned completed adaptive set loop observations":
         source.insert("a")
         loop_test_trace = []
         val completed = adaptive_set_for_each_observed(source, loop_continue).unwrap()
-        expect(completed.trips).to_equal(1)
+        expect(completed.trips).to_equal(1)  # oracle: the single inserted key a entered the callback once
         expect(loop_test_trace).to_equal(["a"])
         expect(collection_capture_finish()).to_be_nil()

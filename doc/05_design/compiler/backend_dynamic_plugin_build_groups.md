@@ -41,6 +41,40 @@ no slowdown, no effect on a running phase-3/stage3. Toolchain clang+lld only
   projection is deleted. Admission (`admission.spl:12`) then checks provider `mir_abi_digest`
   and `targets_wire` against the request — closing the "until v2" gap without bumping the C ABI.
 
+#### Compiler input for a functional provider
+
+The current Windows bridge loads the provider DLL and validates its actual
+role bits, capability bits, and MIR digest before opening a session.
+`provider_entry_v1.c` is useful for testing export resolution and rejection
+because its descriptor advertises zero compiler roles. Build admission for a
+real provider requires both that native descriptor check and a successful
+compile through the DLL.
+
+The bridge currently passes the output of `serialize_mir_module` to the DLL.
+That representation covers functions, collection explanations, and enum
+declarations. A provider reconstructing MIR also needs statics, constants,
+type definitions, and every codegen-relevant instruction field. Callable
+origin distinguishes source, runtime, and foreign symbols. Debug/XRay builds
+also need source positions and the module's ring configuration. The cold
+runtime MIR artifact shows how to bound payload sizes and order symbol
+records. It provides validation and fingerprints for an existing module.
+
+Keep the existing ABI entry point and bind the portable MIR schema to a
+distinct MIR digest. Implement and verify the encoder and decoder together
+before the compiler advertises that digest. A provider must reject malformed,
+unsupported, or trailing records before running codegen and reconstruct
+symbol references within the same admitted module. Keep the existing
+transport working for its current callers while a provider explicitly opts
+into the portable schema.
+
+The C provider is the first end-to-end acceptance case. Round-trip a module
+that reads a static initialized from a constant, uses a declared type, and
+calls a runtime function. Compile the decoded module through the C provider
+DLL, link the emitted C, and verify stdout and exit status. Exercise debug
+source positions and XRay configuration in the round-trip case. The same
+builder and loader must then verify each requested Windows backend in both
+P4 variants.
+
 ### 2.2 Build groups via Simple's build config (targets.sdn)
 - Add two parser directives to `build_targets.spl` (fail-closed, new error codes
   `include-missing`, `include-cycle`, `unknown-group-member`, `duplicate-group`) — **as landed in PR1**:
@@ -274,3 +308,190 @@ Reconciliation with the Phase-3-first master plan (`doc/03_plan/compiler/phase3_
    - `StaticBackendCodegenV1` projects normalized optimization (`o0..o3`) and `target_cpu` from `CompileOptions` into `CodegenParamsV1` (replacing hardcoded `"configured"`) and aligns `supports_target` normalized architecture/triple checks with `BackendSession` (`session.spl`).
 
 Status (2026-11-18): `C1` source and unit specs (`test/01_unit/compiler/backend/host_only_composition_static_parity_spec.spl`, `test/01_unit/compiler/backend/backend_port_negotiate_spec.spl`) are `in-progress / unit-verified`; native `G-STATIC-HOST`, `G-P3-HOST`, and `G-DYN-ONE` execution gates remain pending.
+
+## 9. Unified .shs Bootstrap, P3 Host-Static Spy-Debug, and P4 Debug-Spy-First -> Release Per-Platform Implementation Plan (2026-11-29)
+
+This section updates §§1–8 with the authoritative phased execution sequence, a unified POSIX `#!/bin/sh` `.shs` bootstrap script (`scripts/bootstrap/build-phase3-phase4.shs`), and the complete per-platform missing-implementation matrix across Common, Windows, macOS, Linux, BSD, and SimpleOS.
+
+### 9.1 Target Phased Order & Unified `.shs` Script (`scripts/bootstrap/build-phase3-phase4.shs`)
+
+1. **Unified portable `.shs` script (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - Replace the bash-coupled `scripts/bootstrap/build-phase3-phase4.sh` (`#!/usr/bin/env bash`, GNU `cp -a --reflink=auto`, `realpath -m`) and Windows batch driver `scripts/bootstrap/build-phase3-phase4.bat` with one POSIX `#!/bin/sh` (`set -eu`) `.shs` entrypoint runnable across Windows (Git-Bash / MSYS2 / `shs` runner), macOS, Linux, FreeBSD/OpenBSD/NetBSD, and SimpleOS.
+   - Retain thin forwarding wrappers at `scripts/bootstrap/build-phase3-phase4.sh` (POSIX `exec sh "$(dirname "$0")/build-phase3-phase4.shs" "$@"`) and `scripts/bootstrap/build-phase3-phase4.bat` (locates Git-Bash/MSYS2 `sh.exe`/`bash.exe` and forwards to `build-phase3-phase4.shs --win-config=%WIN_CFG% %*`), and reseal all entries in `config/check/bootstrap_protected_scripts.sdn` (`syntax_shell: sh` for `.shs`/`.sh`, `bat` for `.bat`).
+   - Source `scripts/bootstrap/stage3-native-host-link-policy.shs` (removing its `${BASH_SOURCE:-}` preference branch once unified, relying strictly on `STAGE3_POLICY_SDN` / `STAGE3_POLICY_ROOT` / `$0`).
+
+2. **Phase 3 (`P3a` -> `P3b`): Host Main Static-Lib CPU Backend + Spy Debug Mode ONLY (`G-P3-HOST-SPY`):**
+   - **Invariant:** Phase 3 compiles and links **only** the host's main CPU backend statically into a single binary (`native_host_match = true`, `--mode one-binary`, `libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only` before `src/plugins`, zero optional `src/plugins/backend_*` static link, zero extra non-host `dynlib`s).
+   - **Spy Debug ONLY:** Every `P3a` and `P3b` compiler build passes `--profile=dev --debug --no-strip --xray` (host-routed through `XraySpyV1` / `BmSpyDrainV1`), replacing the current `build-phase3-phase4.sh` behavior that omits `--profile=dev --debug --no-strip --xray` and defaults `LINK_MODE` to `dynlib` (`dynload`).
+   - **Gate `G-P3-HOST-SPY`:** Self-hosted `P3a` -> `P3b` equivalence + bounded `Hello` execution (`test/04_smoke/bootstrap_hello_world.spl`) + non-empty `XraySpyV1` / `BmSpyDrainV1` edge smoke (`entry`/`exit` count > 0 on a 3-fn fixture).
+
+3. **Phase 4a (`P4a`, FIRST in Phase 4): Debug `simple-debug` + Debug Spy Backend `dynlib`s + Sanity (`G-P4A-DYN-SPY-SANITY`):**
+   - **Step 4a.1 (CLI + core `dynlib`s):** Build `simple-debug` CLI and core runtime/compiler `dynlib`s with `--profile=dev --debug --no-strip --xray --mode dynload --source src/compositions/backends_host_only` (removing `--source src/plugins` so optional backends are never statically linked).
+   - **Step 4a.2 (All supported non-host CPU & optional backend debug spy `dynlib`s):** Build every host-supported optional and cross-CPU backend (`backends_c`, `backends_wasm`, `backends_vhdl`, `backends_vulkan`, `backends_cuda`, `backends_rocm`, and cross CPU targets in `config/build/cross_targets.sdn` / `backend_llvm_cross`) via `--emit-shared --profile=dev --debug --no-strip --xray`, emitting `libbackend_<name>-<host_triple>-v1-debug.<dll|dylib|so>` plus `<artifact>.provider.sdn` and `<artifact>.lib.sdn`.
+   - **Gate `G-P4A-DYN-SPY-SANITY`:** For every host-supported debug backend `dynlib`, `simple-debug` must:
+     1. Load the plugin via `--backend-plugin=<path>` (`load_backend` -> `load_dynamic_backend_v1`), verifying the `SBP1` foreign descriptor wire + `SPL-PROVIDER-ABI-001` admission (`provider_gate.spl`);
+     2. Compile a minimal 3-fn fixture and validate emitted target artifacts (C source/object, WAT/Wasm, VHDL RTL, SPIR-V/PTX/HIP kernel, or cross-ISA ELF/Mach-O/PE object);
+     3. Drain `XraySpyV1` (or `BmSpyDrainV1` on SimpleOS) across the loaded plugin's DSO/DLL image and assert non-empty `Entry`/`Exit` trace events.
+   - **Hard Stop Rule:** Any mandatory platform/backend failure in `P4a` **blocks `P4b` immediately**. Currently `build-phase3-phase4.sh:634-755` builds Release *before* Debug and passes `--source src/plugins`; reversing to `P4a` -> `P4b` and removing `--source src/plugins` is mandatory.
+
+4. **Phase 4b (`P4b`, SECOND in Phase 4, gated on `G-P4A-DYN-SPY-SANITY` PASS): Release CLI + Release Core/Backend `dynlib`s + Stage-5 Tools (`G-P4B-RELEASE-DYN`):**
+   - **Step 4b.1 (Release CLI + Stage-5 essentials):** Build `simple` Release CLI (`--profile=prod --release --strip --mode dynload --source src/compositions/backends_host_only`, zero `--xray` sleds, zero `src/plugins`) and Stage-5 essential tools (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`).
+   - **Step 4b.2 (Release backend `dynlib`s):** Build every host-supported non-host CPU & optional backend with `--emit-shared --profile=prod --release --strip`, emitting `libbackend_<name>-<host_triple>-v1.<dll|dylib|so>` plus `<artifact>.provider.sdn` and `<artifact>.lib.sdn`.
+   - **Gate `G-P4B-RELEASE-DYN`:** Release `--backend-plugin` parity check across the 3-fn fixture, zero `--xray` symbols/sections in release artifacts, and `SPL-PROVIDER-ABI-001` + `libver_admit` acceptance.
+
+### 9.2 Per-Platform Missing Implementation Table
+
+All file paths and symbols below are verified against the active tree in this worktree.
+
+| Platform | P3 Host Static + Spy Debug Missing | P4a Debug Spy Backend Dynlibs & Sanity Missing | P4b Release Binary & Dynlibs Missing | Unified `.shs` & Policy Missing | Exact Owner Files |
+|---|---|---|---|---|---|
+| **Common (All)** | `src/compiler/70.backend/backend/native/mod.spl` imports all ISAs (`x86_64`, `aarch64`, `riscv64`, `riscv32`) unconditionally without `@when(arch = ...)` gating. | `driver_xray_llvm_link.spl:33-42` hard-blocks `shared == true` (`XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only`); `provider_entry_v1.c` returns `SBP_STATUS_UNSUPPORTED`; `provider_shim.spl:17-22` runs `clang` only without Simple `--no-mangle` `spl_provider_*_v1` forwarding; `loader.spl:53-75` builds synthetic descriptors (no `SBP1` foreign wire `spl_backend_plugin_descriptor_v1`); per-backend `provider_entry.spl` & `plugin_search.spl` missing. | `config/build/backends_*.sdn` (`backends_{c,cuda,rocm,vhdl,vulkan}.sdn`) hardcode `build/backends/host/backend_<n>-v1.so`, lack `wasm`/cross targets, and lack `-debug` vs release output naming; `simple.sdn` still lacks `placement: dynamic` + `backends_dynamic` composition fallback. | `build-phase3-phase4.sh` P3 omits `--profile=dev --debug --no-strip --xray` and defaults to `dynlib` (`dynload`); P4 runs Release before Debug and passes `--source src/plugins`; uses `BASH_SOURCE`, `cp -a --reflink=auto`, `realpath -m`. | `src/compiler/70.backend/backend/native/mod.spl`, `src/compiler/80.driver/driver_xray_llvm_link.spl`, `src/compiler/70.backend/backend_plugin/abi/provider_entry_v1.c`, `src/app/build/targets/provider_shim.spl`, `src/compiler/70.backend/backend_plugin/loader.spl`, `src/runtime/runtime_backend_plugin.c`, `src/plugins/backend_*/provider_entry.spl`, `config/build/backends_*.sdn`, `scripts/bootstrap/build-phase3-phase4.shs`, `config/check/bootstrap_protected_scripts.sdn` |
+| **Windows (`x86_64` / `aarch64`, MinGW / MSVC)** | `observer_build_route_v1.spl:30` rejects `aarch64-pc-windows-{gnu,msvc}`; `xray_win_calibrate_tick_hz_v1` (`xray_win_flag_leaf_v1.spl:57,69-78`) calls `rt_perf_rdtsc()` directly (no ARM64 `cntvct_el0` / `QueryPerformanceCounter`); `native/` lacks `pe_coff_writer.spl` (P3 host static must stay `llvm`). | `XrayWinEdgeSourceV1` / `xray_win_flag_leaf_v1.spl` drains a single DLL image ring (`XrayWinDynlibPortV1`), lacking multi-DLL registration for dynamically loaded backend `.dll`s; `provider_gate.spl` & `.provider.sdn` lack `windows_abi: gnu\|msvc` CRT isolation; `backends_*.sdn` hardcodes `.so` instead of `.dll`. | Missing separate `x86_64-pc-windows-gnu` (llvm-mingw UCRT) and `x86_64-pc-windows-msvc` release `.dll` outputs and `.lib` import/PDB rules; missing `aarch64-pc-windows-*` cross/host targets. | `build-phase3-phase4.sh:480` skips `verify_stage3_dynlibs` on `windows`; `build-phase3-phase4.bat` forwards to bash-only `.sh` instead of unified `.shs` + `shs` runner. | `src/lib/common/trace/observer_build_route_v1.spl`, `src/lib/nogc_sync_mut/trace/xray_win_flag_leaf_v1.spl`, `src/lib/nogc_sync_mut/trace/xray_spy_v1.spl`, `src/app/build/targets/provider_gate.spl`, `src/app/build/targets/provider_entry.spl`, `scripts/bootstrap/build-phase3-phase4.bat`, `scripts/bootstrap/build-phase3-phase4.shs` |
+| **macOS (`arm64` / `x86_64`)** | `xray_llvm_runtime_darwin.c` exists, **but** `observer_build_route_v1.spl:36` rejects `*-apple-darwin` and `XrayBackendV1` (`xray_spy_v1.spl:71-79`) has `.linux(...)` and `.windows(...)` only (lacks `.darwin(...)`); `native/mod.spl` compiles ELF ISAs unconditionally alongside `@when(os = "macos")` Mach-O. | `driver_xray_llvm_link.spl:33` blocks `shared` `.dylib`s; `xray_llvm_runtime_darwin.c` discovers Mach-O `(__DATA,__xray_fn_slots)` at init, needing `_dyld_register_func_for_add_image` hook for `dlopen`ed backend `.dylib`s; `dynamic_loader.spl:72` stages as `provider.dll`; `backends_*.sdn` hardcodes `.so`; debug `.dylib`s need `codesign -s - --force`. | Missing `.dylib` suffix (`libbackend_<name>-<triple>-v1.dylib`) and `codesign -s - --force` post-link in `target_executor.spl` / `provider_shim.spl` for release `.dylib`s. | `build-phase3-phase4.sh:472` signs binaries (`sign_stage_outputs`), while backend plugin target executor has no Mach-O ad-hoc signing step; `.sh` uses non-POSIX bashisms. | `src/lib/common/trace/observer_build_route_v1.spl`, `src/lib/nogc_sync_mut/trace/xray_spy_v1.spl`, `src/compiler/80.driver/driver_xray_llvm_link.spl`, `src/runtime/xray/xray_llvm_runtime_darwin.c`, `src/compiler/70.backend/backend_plugin/dynamic_loader.spl`, `src/app/build/targets/target_executor.spl` |
+| **Linux (`x86_64` / `aarch64` / `riscv64`, `gnu` / `musl`)** | `observer_build_route_v1.spl:36`, `driver_xray_link.spl:24-28,52`, `driver_xray_llvm_link.spl:39-40,112-116`, and `driver_xray_policy.spl:35-36` exclude `riscv64gc-unknown-linux-gnu` and `*-linux-musl`; `native/mod.spl` imports all `emit_elf_*` ISAs without `@when(arch = ...)`. | `driver_xray_llvm_link.spl:41-42` blocks `shared == true` `.so` plugins; `XrayLinuxEdgeSourceV1` lacks DSO registration for `dlopen`ed debug `.so` spy maps (`xray_llvm_image_linux.c`); `provider_entry_v1.c` / `provider_shim.spl` incomplete. | `backends_*.sdn` lacks `-<triple>-v1.so` target-qualified release outputs and `riscv64` / `musl` cross/host entries in `cross_targets.sdn` / `lib_versioning.sdn`. | `build-phase3-phase4.sh` builds P3 as `dynload` without `--xray`, P4 Release before Debug, and passes `--source src/plugins`; bashisms (`BASH_SOURCE`, `--reflink=auto`, `realpath -m`). | `src/lib/common/trace/observer_build_route_v1.spl`, `src/compiler/80.driver/driver_xray_llvm_link.spl`, `src/compiler/80.driver/driver_xray_link.spl`, `src/compiler/80.driver/driver_xray_policy.spl`, `src/runtime/xray/xray_llvm_image_linux.c`, `src/compiler/70.backend/backend/native/mod.spl` |
+| **BSD (`FreeBSD` / `OpenBSD` / `NetBSD`)** | No BSD spy debug route: `observer_build_route_v1.spl:36` rejects `*-freebsd`, `*-openbsd`, `*-netbsd`; no `xray_llvm_runtime_bsd.c` writable ELF data-slot runtime compliant with OpenBSD W^X (`wxallowed`); `XrayBackendV1` lacks `.bsd(...)`; `dynamic.spl:618-634` & `dynamic_versioned.spl:368,406` omit `openbsd`/`netbsd`. | `driver_xray_llvm_link.spl:37` returns `Ok(false)` for non-Linux ELF (`freebsd`/`openbsd`/`netbsd`), and `xray_llvm_link_libraries_v1:56` requests Linux-only `-ldl` (BSD `dlopen` lives in `libc`, no `-ldl`); no BSD DSO spy registration. | `stage3-native-host-link-policy.sdn` and `.shs` include `freebsd-{x86_64,aarch64}` only, omitting `openbsd-{x86_64,aarch64}` and `netbsd-{x86_64,aarch64}`; `backends_*.sdn` lacks BSD triples. | `stage3-native-host-link-policy.{sdn,shs}` missing OpenBSD/NetBSD host detection (`uname -s` OpenBSD/NetBSD) and profile records; `build-phase3-phase4.sh` `detect_default_threads` omits OpenBSD/NetBSD `sysctl -n hw.ncpu`. | `scripts/bootstrap/stage3-native-host-link-policy.sdn`, `scripts/bootstrap/stage3-native-host-link-policy.shs`, `src/lib/nogc_sync_mut/sffi/dynamic.spl`, `src/lib/nogc_sync_mut/sffi/dynamic_versioned.spl`, `src/lib/common/trace/observer_build_route_v1.spl`, `src/compiler/80.driver/driver_xray_llvm_link.spl`, `src/runtime/xray/xray_llvm_runtime_bsd.c` (new) |
+| **SimpleOS (`x86_64` / `aarch64` / `riscv64`)** | `observer_build_route_v1.spl:22-37` explicitly rejects `*-simpleos`; `driver_xray_policy.spl` does not lower `--xray` on SimpleOS to `std.spy.bm_spy_emitter` + `BmSpyDrainV1` -> `XraySpyV1.ingest()`. | `dynamic.spl:618-634` and `dynamic_versioned.spl:368-425` have no `"simpleos"` platform branch and are not wired to `guest_dlopen.spl` (`guest_dlopen`) for in-guest `.so` loading; cross-hosted `.so`/`.dylib`/`.dll` plugins targeting `*-unknown-simpleos` are conflated with in-guest self-hosted `.so` loading. | Missing `*-unknown-simpleos` cross-provider entries (`backend_<name>-<host_triple>-v1` emitting SimpleOS ELF vs guest-native `backend_<name>-<arch>-unknown-simpleos-v1.so`). | `stage3-native-host-link-policy.sdn:163-209` lists `simpleos-{x86_64,aarch64,riscv64}`, while `build-phase3-phase4.sh:196-215` `detect_default_threads` has no `simpleos)` case and `run_stage3_hello` lacks QEMU/SimpleOS guest execution branch. | `src/lib/common/trace/observer_build_route_v1.spl`, `src/compiler/80.driver/driver_xray_policy.spl`, `src/lib/nogc_sync_mut/trace/bm_spy_drain_v1.spl`, `src/lib/nogc_async_mut_noalloc/spy/bm_spy_emitter.spl`, `src/lib/nogc_sync_mut/sffi/dynamic.spl`, `src/lib/nogc_sync_mut/sffi/dynamic_versioned.spl`, `src/lib/nogc_sync_mut/sffi/guest_dlopen.spl` |
+
+### 9.3 Common Implementation Spec (ABI, Provider Shim, Unified `.shs`, Native ISA Gating)
+
+1. **C ABI & Simple Provider Forwarding (`provider_entry_v1.c` + `provider_shim.spl`):**
+   - Extend `src/compiler/70.backend/backend_plugin/abi/provider_entry_v1.c` so its vtable forwards to six `--no-mangle` Simple entry symbols linked into each backend shared library:
+     - `spl_provider_open_session_v1(const uint8_t *req_ptr, uint64_t req_len, uint64_t *out_session) -> int32_t`
+     - `spl_provider_compile_module_v1(uint64_t session, const uint8_t *mir_ptr, uint64_t mir_len, simple_backend_compile_result_v1 *out) -> int32_t`
+     - `spl_provider_finalize_object_v1(uint64_t session, simple_backend_compile_result_v1 *out) -> int32_t`
+     - `spl_provider_diagnostics_v1(uint64_t session, simple_backend_owned_buffer_v1 *out) -> int32_t`
+     - `spl_provider_close_session_v1(uint64_t session) -> int32_t`
+     - `spl_provider_release_buffer_v1(uint64_t session, simple_backend_owned_buffer_v1 buf) -> int32_t`
+   - Update `src/app/build/targets/provider_shim.spl` (`provider_shim_build`) to compile the target backend's `src/plugins/backend_<name>/provider_entry.spl` with `--emit-shared` (in both `-debug` `--profile=dev --debug --no-strip --xray` and release `--profile=prod --release --strip` modes), link `provider_entry_v1.c`, and emit both `<artifact>.provider.sdn` (`emit_provider_sidecar`) and `<artifact>.lib.sdn`.
+   - Implement `spl_backend_plugin_descriptor_v1(handle) -> [u8]` in `src/runtime/runtime_backend_plugin.c` returning the `SBP1` foreign descriptor envelope, and delete the synthetic `BackendPluginDescriptorV1` projection in `src/compiler/70.backend/backend_plugin/loader.spl:66-75`.
+   - Create `src/plugins/backend_<name>/provider_entry.spl` for `c`, `wasm`, `vhdl`, `vulkan`, `cuda`, `hip` (rocm), `opencl`, `lua`, `lean`, `native`, and `llvm_lib/cross` targets, plus `src/compiler/70.backend/backend_plugin/plugin_search.spl` (`resolve_backend_plugin_path`) and `src/compositions/backends_dynamic/` (`simple.sdn` `placement: dynamic`).
+2. **Lift Shared DSO/DLL XRay Observer Block (`driver_xray_llvm_link.spl`):**
+   - Remove the unconditional `if shared: return Err("XRAY-E-LLVM-IMAGE: ...")` restriction at `src/compiler/80.driver/driver_xray_llvm_link.spl:33-35,41-42` when building debug spy backend `dynlib`s; emit pic-compatible flag-guard slots or ELF/Mach-O/PE DSO XRay maps and register loaded DSO/DLL ranges into `XraySpyV1` at `LoadLibraryW`/`dlopen` admission time (`dynamic_loader.spl`).
+3. **Native ISA Compile-Time Gating (`src/compiler/70.backend/backend/native/mod.spl`):**
+   - Gate `isel_{x86_64,aarch64,riscv64,riscv32}`, `encode_{x86_64,aarch64,riscv64,riscv32}`, and `emit_elf_{x86_64,aarch64,riscv64}` imports and dispatch arms behind `@when(arch = "...")` (keeping cross-ISA compilation available through `backend_llvm_cross` `dynlib`s or explicit feature flag `feature = "native_all_arches"`).
+4. **Unified `.shs` Script (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - Enforce POSIX `#!/bin/sh` (`set -eu`), replace `cp -a --reflink=auto` with POSIX `cp -R -p`, replace `realpath -m` with `CDPATH= cd -- ... && pwd -P` plus lexical parent resolution, and execute strictly in order:
+     - `P3a` -> `P3b`: `--mode one-binary --source src/compositions/backends_host_only --profile=dev --debug --no-strip --xray`, gate `G-P3-HOST-SPY`;
+     - `P4a`: `simple-debug` (`--mode dynload --profile=dev --debug --no-strip --xray --source src/compositions/backends_host_only`) + debug spy backend `dynlib`s (`libbackend_<name>-<host_triple>-v1-debug.<ext>`) + gate `G-P4A-DYN-SPY-SANITY` (fail-closed before `P4b`);
+     - `P4b`: `simple` Release + Stage-5 essentials (`--mode dynload --profile=prod --release --strip --source src/compositions/backends_host_only`) + release backend `dynlib`s (`libbackend_<name>-<host_triple>-v1.<ext>`) + gate `G-P4B-RELEASE-DYN`.
+
+### 9.4 Windows (`x86_64` / `aarch64`, MinGW UCRT & MSVC)
+
+- **P3 Host Static + Spy Debug:**
+  - Extend `src/lib/common/trace/observer_build_route_v1.spl:30` to admit `aarch64-pc-windows-gnu` and `aarch64-pc-windows-msvc` under `TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate`.
+  - Replace direct `rt_perf_rdtsc()` in `src/lib/nogc_sync_mut/trace/xray_win_flag_leaf_v1.spl:57,69-78` with an ISA-neutral monotonic counter helper (`rt_perf_cycle_counter()` matching `xray_channel_producer_v1.h:84-92` `cntvct_el0` on `aarch64` / `__builtin_ia32_rdtsc()` on `x86_64`, calibrated against `QueryPerformanceCounter`/`QueryPerformanceFrequency`).
+  - Keep host static backend on `llvm` (`src/compiler/70.backend/backend/native/` still lacks `pe_coff_writer.spl`).
+- **P4a Debug Spy DLLs & CRT Isolation:**
+  - Extend `XrayWinFlagLeafV1` / `XrayWinEdgeSourceV1` (`xray_win_flag_leaf_v1.spl`, `xray_spy_v1.spl`) to register multiple loaded DLL images (`XrayWinDynlibPortV1` per `LoadLibraryW` handle) and drain each DLL's `__simple_xray_ring_v2` into `XraySpyV1`.
+  - Add `windows_abi: gnu|msvc` to `.provider.sdn` (`provider_entry.spl`, `provider_gate.spl`) and reject MinGW-host loading an MSVC DLL or vice versa (`SPL-PROVIDER-ABI-001: crt-abi-mismatch`), preventing cross-CRT heap/allocator corruption (`__declspec(dllexport)` in `provider_entry_v1.c` exports `simple_backend_plugin_v1` cleanly on both `lld-link` and `llvm-mingw`).
+  - Update `dynamic_loader.spl:72` staging suffix and `backends_*.sdn` output patterns for `.dll` (`libbackend_<name>-<host_triple>-v1-debug.dll` / `-v1.dll`), and enable `verify_stage3_dynlibs` on `windows` in `build-phase3-phase4.shs` (replacing the skip at `build-phase3-phase4.sh:480`).
+
+### 9.5 macOS (`arm64` / `x86_64`)
+
+- **P3 Host Static + Spy Debug:**
+  - Admit `aarch64-apple-darwin` / `arm64-apple-darwin` / `x86_64-apple-darwin` (and `-apple-macosx`) in `src/lib/common/trace/observer_build_route_v1.spl:36` via new `TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate` backed by existing `src/runtime/xray/xray_llvm_runtime_darwin.c` (`(__DATA,__xray_fn_slots)` writable 32-byte slots, zero `__TEXT` self-modification).
+  - Add `XrayBackendV1.darwin(...)` and `XrayDarwinEdgeSourceV1` to `src/lib/nogc_sync_mut/trace/xray_spy_v1.spl:71-79`.
+- **P4a/P4b `.dylib` Plugins & `codesign`:**
+  - Lift `driver_xray_llvm_link.spl:33` (`if shared:`) for Darwin debug spy `.dylib`s and register `_dyld_register_func_for_add_image` in `xray_llvm_runtime_darwin.c` so dynamically `dlopen`ed backend `.dylib`s publish their `(__DATA,__xray_fn_slots)` sections into the host `XraySpyV1` index.
+  - Preserve native Mach-O `.dylib` suffix in `dynamic_loader.spl:72` (avoiding `.dll` staging name confusion in diagnostics) and invoke `codesign -s - --force <artifact>` in `provider_shim.spl` / `target_executor.spl` after `--emit-shared` for both `-debug.dylib` (`P4a`) and `.dylib` (`P4b`).
+
+### 9.6 Linux (`x86_64` / `aarch64` / `riscv64`, `gnu` vs `musl`)
+
+- **`linux-gnu` (`{x86_64,aarch64,riscv64gc}-unknown-linux-gnu`):**
+  - *P3 Host Static + Spy Debug:* Stage-3 policy records already exist (`stage3-native-host-link-policy.sdn:52-85`) and `x86_64`/`aarch64` main-exe XRay works via `libclang_rt.xray-{x86_64,aarch64}.a`. Extend `observer_build_route_v1.spl:36`, `driver_xray_link.spl`, `driver_xray_llvm_link.spl`, and `driver_xray_policy.spl` for `riscv64gc-unknown-linux-gnu` (using the writable ELF `.data.xray_fn_slots` flag-guard runtime where `libclang_rt.xray` is absent), and gate `emit_elf_{x86_64,aarch64,riscv64}` inside `native/mod.spl` with `@when(arch = ...)`.
+  - *P4a/P4b `.so` Plugins & DSO Registration:* Lift `driver_xray_llvm_link.spl:41` (`if shared:`) for Linux debug spy `.so` plugins (`-fPIC`, `--build-id=sha1`, `-z start-stop-gc`), and extend `src/runtime/xray/xray_llvm_image_linux.c` (`dl_iterate_phdr`) / `XrayLinuxEdgeSourceV1` to register loaded backend `.so` maps. Emit target-qualified `libbackend_<name>-<host_triple>-v1-debug.so` (`P4a`) and `-v1.so` (`P4b`).
+- **`linux-musl` (`{x86_64,aarch64,riscv64gc}-unknown-linux-musl`):**
+  - *Never `-static` for `dlopen` / `dynload`:* Static musl `libc.a` stubs `dlopen()` to fail unconditionally (`"Dynamic loading not supported"`). `P4a` (`simple-debug`), `P4b` (`simple`), and `--backend-plugin` hosts on musl MUST link dynamically against `ld-musl-<arch>.so.1` (`libc.so`), never `-static` (`P3` links `libsimple-primitive-linux-<cpu>.a` statically into a dynamic-musl binary).
+  - *Libc Auto-Detection & `gnu <-> musl` `.so` ABI Isolation:* Replace hardcoded `-unknown-linux-gnu` in `stage3-native-host-link-policy.shs:88-89` and `provider_gate.spl:110` (`provider_host_triple`) with libc detection (`cc -dumpmachine` / `/lib/ld-musl-*.so.1`), add `linux-musl-{x86_64,aarch64,riscv64}` policy records to `stage3-native-host-link-policy.sdn`, and fail closed (`SPL-PROVIDER-ABI-001`) if a `gnu` host attempts to load a `musl` `.so` or vice versa.
+  - *Musl Spy Runtime:* Because Alpine/musl toolchains commonly omit `libclang_rt.xray-<arch>.a`, route `*-linux-musl` through the writable ELF `.data.xray_fn_slots` flag-guard runtime (shared with BSD/RISC-V ELF); `dl_iterate_phdr` + `NT_GNU_BUILD_ID` (`--build-id=sha1`) in `xray_llvm_image_linux.c` works on both `glibc` and dynamic `musl`.
+
+### 9.7 BSD (`FreeBSD` / `OpenBSD` / `NetBSD`)
+
+- **Policy & SFFI Platform Recognition:**
+  - Add `openbsd-x86_64`, `openbsd-aarch64`, `netbsd-x86_64`, and `netbsd-aarch64` to `scripts/bootstrap/stage3-native-host-link-policy.sdn` and `.shs` (`uname -s` `OpenBSD`/`NetBSD` cases + `sysctl -n hw.ncpu` in `build-phase3-phase4.shs`).
+  - Extend `src/lib/nogc_sync_mut/sffi/dynamic.spl:618-634` (`platform_name`) and `src/lib/nogc_sync_mut/sffi/dynamic_versioned.spl:368,406` to recognize `"openbsd"` and `"netbsd"` alongside `"freebsd"` (using `.so` extension and `LD_LIBRARY_PATH`).
+- **P3/P4a BSD Spy Debug & W^X Compliance:**
+  - Add `TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate` in `observer_build_route_v1.spl` and `XrayBackendV1.bsd(...)` in `xray_spy_v1.spl`.
+  - Implement `src/runtime/xray/xray_llvm_runtime_bsd.c` using writable ELF data-section activation slots (`.section .data.xray_fn_slots,"aw"`) — strictly avoiding `.text` code patching so OpenBSD mandatory W^X (`wxallowed`) and FreeBSD/NetBSD W^X policies remain satisfied without `mprotect(PROT_WRITE|PROT_EXEC)`.
+  - Update `driver_xray_llvm_link.spl:51-65` (`xray_llvm_link_libraries_for_target_v1`) so BSD targets link `["pthread", "m"]` through `libc` (`dlopen` is in `libc` on FreeBSD/OpenBSD/NetBSD; never emit `-ldl` or `-lrt`).
+
+### 9.8 SimpleOS (`x86_64` / `aarch64` / `riscv64`)
+
+- **P3 Host Static + Bare-Metal Spy Debug (`BmSpyDrainV1`):**
+  - Admit `*-unknown-simpleos` (`x86_64`, `aarch64`, `riscv64gc`) in `observer_build_route_v1.spl` under `TraceBuildRouteKindV1.SimpleOsBmSpyCandidate`.
+  - Wire `driver_xray_policy.spl` so `--xray` on SimpleOS emits calls into `std.spy.bm_spy_emitter` (`src/lib/nogc_async_mut_noalloc/spy/bm_spy_emitter.spl`), drained at host/test boundary by `BmSpyDrainV1` (`src/lib/nogc_sync_mut/trace/bm_spy_drain_v1.spl`) into `XraySpyV1.ingest()`.
+  - Add `simpleos)` `detect_default_threads` and QEMU-backed `run_stage3_hello` gate support in `build-phase3-phase4.shs`.
+- **P4a/P4b Cross-Hosted vs In-Guest Dynamic Loading:**
+  - Keep **two explicitly distinct artifacts**:
+    1. *Cross-hosted compiler plugin* built on Linux/macOS/Windows emitting SimpleOS code: `libbackend_<name>-<host_triple>-v1[-debug].<so|dylib|dll>` with `targets_wire: ["*-unknown-simpleos"]`.
+    2. *In-guest self-hosted plugin* running inside SimpleOS: `libbackend_<name>-<arch>-unknown-simpleos-v1[-debug].so`.
+  - Add `"simpleos"` handling to `src/lib/nogc_sync_mut/sffi/dynamic.spl` and `dynamic_versioned.spl`, and wire compiled SimpleOS mode in `src/lib/nogc_sync_mut/sffi/guest_dlopen.spl` (`guest_dlopen` / `guest_dlsym` / `guest_dlclose`) to the SOSIX/guest ELF loader rather than host POSIX `dlopen`.
+
+### 9.9 Ordered Implementation PR Sequence & SSpec Verification Matrix
+
+- **PR sequence (one concern per PR, landing via `work/<topic>`):**
+  1. `PR-A`: Unified `scripts/bootstrap/build-phase3-phase4.shs` + thin `.sh`/`.bat` wrappers + `bootstrap_protected_scripts.sdn` reseal + `P3` spy-debug-only & `P4a` -> `P4b` phase ordering.
+  2. `PR-B`: `provider_entry_v1.c` `spl_provider_*_v1` forwarding + `provider_shim.spl` + `SBP1` `spl_backend_plugin_descriptor_v1` (`runtime_backend_plugin.c`, `loader.spl`) + `plugin_search.spl` + `provider_entry.spl` entries + `@when(arch = ...)` gating in `native/mod.spl`.
+  3. `PR-C`: Lift `shared` restriction in `driver_xray_llvm_link.spl` + multi-image DSO/DLL spy registration (`xray_llvm_image_linux.c`, `xray_llvm_runtime_darwin.c`, `xray_win_flag_leaf_v1.spl`).
+  4. `PR-D`: Windows `aarch64` route + `rt_perf_cycle_counter` + `windows_abi` CRT isolation + `.dll` targets + `verify_stage3_dynlibs` re-enable.
+  5. `PR-E`: macOS `DarwinLlvmFlagGuardCandidate` + `XrayBackendV1.darwin` + `codesign` in `target_executor.spl`/`provider_shim.spl`.
+  6. `PR-F`: Linux `riscv64`/`musl` XRay routes + `backends_*.sdn` target-qualified `-debug.so` / release `.so` groups + `backends_dynamic` composition (`simple.sdn` `placement: dynamic`).
+  7. `PR-G`: BSD (`FreeBSD`/`OpenBSD`/`NetBSD`) policy + `xray_llvm_runtime_bsd.c` (W^X safe, no `-ldl`) + `dynamic*.spl` BSD recognition.
+  8. `PR-H`: SimpleOS `SimpleOsBmSpyCandidate` (`BmSpyDrainV1` -> `XraySpyV1.ingest()`) + `guest_dlopen.spl` wiring + QEMU `P3`/`P4a`/`P4b` sanity gates.
+
+- **SSpec Verification Matrix** (see `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md` and `doc/03_plan/agent_tasks/backend_host_static_and_dynlib_per_platform.md`):
+
+| Platform Scope | Executable Spec (Baseline Shipped) (`test/03_system/app/compiler/feature/`) | Mirrored Manual (Shipped) (`doc/06_spec/03_system/app/compiler/feature/`) | Requirements Covered |
+|---|---|---|---|
+| Common | `backend_host_static_dynlib_common_spec.spl` | `backend_host_static_dynlib_common_spec.md` | `REQ-HOST-DYN-COMMON-001..004` |
+| Linux | `backend_host_static_dynlib_linux_spec.spl` | `backend_host_static_dynlib_linux_spec.md` | `REQ-HOST-DYN-LINUX-001..004` |
+| Windows | `backend_host_static_dynlib_windows_spec.spl` | `backend_host_static_dynlib_windows_spec.md` | `REQ-HOST-DYN-WIN-001..004` |
+| macOS | `backend_host_static_dynlib_macos_spec.spl` | `backend_host_static_dynlib_macos_spec.md` | `REQ-HOST-DYN-MACOS-001..004` |
+| BSD | `backend_host_static_dynlib_bsd_spec.spl` | `backend_host_static_dynlib_bsd_spec.md` | `REQ-HOST-DYN-BSD-001..004` |
+| SimpleOS | `backend_host_static_dynlib_simpleos_spec.spl` | `backend_host_static_dynlib_simpleos_spec.md` | `REQ-HOST-DYN-SIMPLEOS-001..004` |
+
+## 10. 2026-11-29 Reconciliation: Unified `.shs` + CI Permission Guard, Shipped macOS Spy+Dylib, Plain-Debug Fallback, Priority Tiers & SimpleOS SMF `dynload`
+
+This section reconciles §§0–9 (kept intact above as the baseline architectural design) with the 2026-11-29 execution decisions landed on branch `work/macos-spy-dynlib-unified-shs-ci-20261129`.
+
+### 10.1 Unified `.shs` Script & CI Protected-Bootstrap User-Permission Guard (Landed)
+
+1. **Canonical `.shs` Entrypoint & Forwarding Shims:**
+   - `scripts/bootstrap/build-phase3-phase4.shs` (`#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner) is now the single canonical cross-platform entrypoint across Linux, macOS, Windows (Git-Bash / MSYS2 / `shs`), BSD, and SimpleOS.
+   - `scripts/bootstrap/build-phase3-phase4.sh` and `scripts/bootstrap/build-phase3-phase4.bat` are thin forwarding wrappers delegating to `build-phase3-phase4.shs`.
+   - `build-phase3-phase4.shs`, `.sh`, `.bat`, and `scripts/bootstrap/stage3-native-host-link-policy.shs` are all sealed in `config/check/bootstrap_protected_scripts.sdn` (`fast-verify-bootstrap-scripts.shs`).
+2. **CI User-Permission Guard (`scripts/check/check-protected-bootstrap-user-permission.shs`):**
+   - Wired into `.github/workflows/required-gates.yml` and `.github/workflows/bootstrap-scripts-contract.yml`.
+   - **Fail-closed PR block:** Any PR modifying `scripts/bootstrap/build-phase3-phase4.shs`, its `.sh`/`.bat` wrappers, or `scripts/bootstrap/stage3-native-host-link-policy.*` is **blocked** unless explicit user permission is present via the `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`.
+
+### 10.2 Spy-vs-Plain-Debug Policy & Enforced `P3 -> P4a -> P4b` Execution Order
+
+- **Phase 3 (`G-P3-HOST-SPY` / `P3`):** `LINK_MODE` defaults to `one-binary` (host main static-lib CPU backend ONLY + `libsimple-primitive-<os>-<cpu>.a` + `src/compositions/backends_host_only`, zero `src/plugins`).
+  - **Spy-capable hosts** (`darwin-aarch64`, `darwin-x86_64`, `linux-x86_64-gnu`, `linux-aarch64-gnu`, `windows-x86_64`): build in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`).
+  - **Platforms without spy yet** (`windows-aarch64`, `linux-riscv64`, `linux-*-musl`, `freebsd`/`openbsd`/`netbsd`, `simpleos-*`): build in **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) — *"for platform not yet spy just impl debug"*.
+- **Phase 4a (FIRST in Phase 4, blocks `P4b`):** Builds **static-linked (`--p4-link-mode=one-binary` default)** `simple-debug` (`backends_host_only` static host backend) + **needed debug backend `dynlib`s** (`--needed-backends=auto` default, excluding already-static `llvm_lib`/`native` and non-providers; `darwin`: `c,wasm,vulkan,opencl,metal,lean,lua,vhdl`, `linux|windows`: `c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl`, `bsd`: `c,wasm,vulkan,opencl,lean,lua,vhdl`, `simpleos`: `c,wasm,vulkan,lean,lua,vhdl`) in order `cli-debug-xray` -> `dynlib-backends-debug` -> `dynlib-backends-sanity`, passing `--xray` (`xray=1`) on spy-capable hosts and plain debug (`--profile=dev --debug --no-strip`, `xray=0`) elsewhere. Any mandatory `P4a` failure blocks `P4b`.
+- **Phase 4b (SECOND in Phase 4, gated on `P4a` PASS):** Builds **static-linked (`one-binary`)** `simple` Release + **needed release backend `dynlib`s** + Stage-5 essential tools (`cli-release` -> `dynlib-backends-release` -> `stage5-simple_{test_runner,build_runner,mcp_server,lsp_mcp_server}`, `--profile=prod --release --strip`, zero `--xray`, `xray=0`).
+- **Path-check step counts (`--path-check --phase=all`):** Non-Darwin emits `actions=17` (`14 + 3` for `dynlib-backends-debug`, `dynlib-backends-sanity`, `dynlib-backends-release`); Darwin emits `actions=19` (`16 + 3` including `internal-linker-gate` and `cli-internal-linker`).
+
+### 10.3 Shipped Full macOS Spy + `.dylib` Implementation (`work/macos-spy-dynlib-unified-shs-ci-20261129`)
+
+Full macOS spy-debug and shared `.dylib` support is implemented on `work/macos-spy-dynlib-unified-shs-ci-20261129`:
+- **Observer route & policy:** `TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate` (`src/lib/common/trace/observer_build_route_v1.spl`) and `driver_target_trace_capability_v1` / `xray_policy_resolve` admission (`src/compiler/80.driver/driver_xray_policy.spl`).
+- **Shared `.dylib` `--xray` linking:** `src/compiler/80.driver/driver_xray_llvm_link.spl` + `src/compiler/80.driver/driver_aot_native_output.spl` permit Darwin shared `.dylib` `--xray` linking (replacing the earlier unconditional `shared == true` refusal on Darwin).
+- **Mach-O multi-image runtime & forwarding:** `src/runtime/xray/xray_llvm_runtime_darwin.c` implements an append-only segmented slot table, `_dyld_register_func_for_add_image` dynamic image discovery for `dlopen`ed `.dylib`s, and host/dylib forwarding (`__simple_darwin_xray_host_edge_v1`).
+- **Simple leaf & wrapper:** `XrayDarwinFlagLeafV1` and `XrayBackendV1.darwin*` in `src/lib/nogc_sync_mut/trace/xray_spy_v1.spl`.
+
+### 10.4 Already-Started Bootstrap Continuity Rule
+
+- **Live bootstrap preservation:** Any already-running bootstrap (for example, an active `mac_rc` Stage-4 build) finishes undisturbed first without mid-flight script/config replacement.
+- **Activation boundary:** The Tier 1 platform changes below apply when each platform begins its **next new bootstrap**.
+
+### 10.5 Explicit Priority Tiers & SimpleOS SMF `dynload`
+
+| Tier | Platforms / Scope | Required Implementation (When Platform Starts Its Next New Bootstrap) | Debug Mode Until Platform Spy Lands |
+|---|---|---|---|
+| **Shipped (2026-11-29)** | **Unified `.shs` + CI Guard + macOS (`arm64`, `x86_64`)** | `build-phase3-phase4.shs` + thin `.sh`/`.bat` shims + `check-protected-bootstrap-user-permission.shs`; full macOS `DarwinLlvmFlagGuardCandidate` + `.dylib` `--xray` + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1` + `XrayDarwinFlagLeafV1` + `XrayBackendV1.darwin*`. | **Spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) |
+| **Priority Tier 1 (Next New Bootstrap)** | **1. Linux `x86_64` & `aarch64` (`gnu`)** | Complete `dynlib` backend plugins (`provider_entry_v1.c` `spl_provider_*_v1` + `SBP1` foreign descriptor `spl_backend_plugin_descriptor_v1` + per-backend `provider_entry.spl` + `plugin_search.spl` + lift Linux `shared == true` block in `driver_xray_llvm_link.spl` + `dl_iterate_phdr` DSO spy in `xray_llvm_image_linux.c`) across `P3 -> P4a -> P4b`. | **Spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) |
+| **Priority Tier 1 (Next New Bootstrap)** | **2. Windows `aarch64` (`gnu` / `llvm-mingw` UCRT) + `x86_64` (`gnu`)** | Complete `aarch64-pc-windows-gnu` primitive archive (`libsimple-primitive-windows-aarch64.a`) + `.dll` backend `dynlib` (`windows_abi: gnu` CRT isolation gate in `provider_gate.spl` / `.provider.sdn`). | `windows-x86_64`: **Spy debug** (`xray=1`); `windows-aarch64`: **Plain debug** (`--profile=dev --debug --no-strip`, `xray=0`) until ARM64 spy lands |
+| **Priority Tier 1 (Next New Bootstrap)** | **3. SimpleOS Complete + SMF `dynload` (`x86_64`, `aarch64`, `riscv64`)** | Complete SimpleOS `P3 -> P4` using **SMF (`Simple Module Format`, role-2 library envelope) dynamic loading** (`src/app/gui_perf/simpleos_smf_dynload.spl`: `GuiSimpleOsSmfDynloadEvidence`, `gui_simpleos_smf_dynload_probe`; `src/os/kernel/loader/loader_api.spl`: `loader_dynopen_smf_library_bytes_for_arch`, `loader_dynsym`, `loader_dynsym_is_process_callable`, `loader_dynclose`; `src/os/smf/dynsmf_session.spl`: `DynSmfSession`, `dynsmf_default_manifest`; `src/app/startup/dynsmf_component_bridge.spl`: `dynsmf_component_catalog`, `dynsmf_component_startup_plan`; `src/compiler/70.backend/linker/smf_enums.spl`: `Platform`, `Arch`). | **Plain debug** (`--profile=dev --debug --no-strip`, `xray=0`) until `bm_spy_emitter` compiler lowering lands |
+| **Priority Tier 2 (Deferred After Tier 1)** | **4. Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD`), `linux-riscv64`** | Deferred until Tier 1 lands on each platform's next new bootstrap (including musl dynamic `ld-musl`, `xray_llvm_runtime_bsd.c` W^X, `openbsd`/`netbsd` policy records, and RISC-V ELF XRay slots). | **Plain debug** (`--profile=dev --debug --no-strip`, `xray=0`) |

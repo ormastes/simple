@@ -564,61 +564,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Like `peek_through_newlines_and_indents`, but only reports the next
-    /// meaningful token when it is on a *more deeply indented* line, i.e. at
-    /// least one `Indent` token was crossed to reach it.
-    ///
-    /// Used for leading-operator line continuation of `+`/`-`, where those two
-    /// tokens are also valid *statement* starts (a `-1` sentinel line). A
-    /// same-indent `-1` after `return 15` must stay a separate statement rather
-    /// than becoming `return (15 - 1)`.
-    /// See `doc/08_tracking/bug/if_chain_last_arm_returns_previous_value_2026-07-28.md`.
-    /// Note the `binary_indent_count` seed: the lexer emits `Indent` only ONCE,
-    /// when the continuation first steps to the deeper level. The 2nd and later
-    /// lines of a multi-line chain (`x\n    + a\n    + b\n    + c`) sit at that
-    /// same deeper indent and emit a bare `Newline`, so requiring a fresh
-    /// `Indent` per operator would accept `+ a` and then reject `+ b`.
-    /// `binary_indent_count` is reset per expression (`expressions/core.rs:61`)
-    /// and counts the `Indent`s already crossed inside THIS expression, so a
-    /// non-zero value means we are already inside a deeper-indented
-    /// continuation and the chain may keep going at that indent.
-    pub(crate) fn peek_indented_operator_continuation(&mut self) -> Option<TokenKind> {
-        let mut lookahead_pos = 0;
-        let mut saw_indent = self.binary_indent_count > 0;
-
-        loop {
-            let token = if lookahead_pos == 0 {
-                &self.current
-            } else if lookahead_pos <= self.pending_tokens.len() {
-                &self.pending_tokens[lookahead_pos - 1]
-            } else {
-                let tok = self.lexer.next_token();
-                self.pending_tokens.push_back(tok);
-                self.pending_tokens.back().unwrap()
-            };
-
-            match &token.kind {
-                TokenKind::Indent => {
-                    saw_indent = true;
-                    lookahead_pos += 1;
-                }
-                TokenKind::Newline => {
-                    lookahead_pos += 1;
-                }
-                TokenKind::Dedent | TokenKind::Eof => {
-                    return None;
-                }
-                _ => {
-                    return if saw_indent { Some(token.kind.clone()) } else { None };
-                }
-            }
-
-            if lookahead_pos > 100 {
-                return None;
-            }
-        }
-    }
-
     /// Skip through newlines and indents when we've confirmed a dot follows.
     /// Used for multi-line method chaining and binary operator line continuation.
     /// Call this AFTER peek_through_newlines_and_indents_is returns true.
@@ -1142,6 +1087,20 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Returns true when `lexeme` is a valid digit-led module/path segment
+    /// (`[0-9][A-Za-z0-9_]*`), e.g. `03_system`, `01_unit`, `00`, `2d_math`.
+    pub(crate) fn is_digit_led_path_segment_lexeme(lexeme: &str) -> bool {
+        !lexeme.is_empty()
+            && lexeme.as_bytes()[0].is_ascii_digit()
+            && lexeme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// Returns true when `lexeme` can continue an immediately adjacent digit-led
+    /// path segment (zero whitespace gap), e.g. the `d_math` tail of `2d_math`.
+    pub(crate) fn is_adjacent_path_segment_continuation(lexeme: &str) -> bool {
+        !lexeme.is_empty() && lexeme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
     /// Expect an identifier or a keyword that can be used as a path segment.
     /// This allows using reserved words like 'unit', 'test', etc. in module paths.
     pub(crate) fn expect_path_segment(&mut self) -> Result<String, ParseError> {
@@ -1159,10 +1118,40 @@ impl<'a> Parser<'a> {
             return Ok(name);
         }
 
-        // Allow integer literals as path segments (for numbered directories like 70.backend)
-        if let TokenKind::Integer(n) = &self.current.kind {
-            let name = n.to_string();
+        // Allow numeric-led path segments (for numbered directories like `70.backend`,
+        // `00.common`, `03_system`, `01_unit`, `02_integration`, `2d_math`).
+        // The lexer turns `03_system` into `TypedInteger(3, Unit("system"))` and
+        // `03i64` into `TypedInteger(3, I64)` (and `0b_bin` / `0o_oct` / `1e_exp`
+        // into `Error(...)`), while preserving the exact source spelling — including
+        // leading zeros — in `self.current.lexeme`.
+        let digit_led_start = match &self.current.kind {
+            TokenKind::Integer(n) => {
+                if !self.current.lexeme.is_empty() {
+                    Some(self.current.lexeme.clone())
+                } else {
+                    Some(n.to_string())
+                }
+            }
+            TokenKind::TypedInteger(..) | TokenKind::TypedFloat(..) | TokenKind::Error(_)
+                if Self::is_digit_led_path_segment_lexeme(&self.current.lexeme) =>
+            {
+                Some(self.current.lexeme.clone())
+            }
+            _ => None,
+        };
+        if let Some(mut name) = digit_led_start {
+            let mut last_end = self.current.span.end;
             self.advance();
+            // Re-join any immediately adjacent alphanumeric/_ token (no whitespace)
+            // so segments like `2d_math` (`Integer(2)` + `Identifier("d_math")`) or
+            // `0x_foo` (`Integer(15)` + `Identifier("oo")`) stay a single segment.
+            while self.current.span.start == last_end
+                && Self::is_adjacent_path_segment_continuation(&self.current.lexeme)
+            {
+                name.push_str(&self.current.lexeme);
+                last_end = self.current.span.end;
+                self.advance();
+            }
             return Ok(name);
         }
 

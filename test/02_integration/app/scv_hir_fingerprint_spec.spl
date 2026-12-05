@@ -5,18 +5,18 @@ Purpose: This spec proves SCV's interface / HIR fingerprints
 canonical `simple/compile-interface/v1` digest (compiler.semantics.interface
 .compile_interface — reused, not reinvented) computed over the public
 declaration surface the `simple` query pack extracts; `normalized_impl_hash`
-is the compiler's comment/format-insensitive implementation digest; and the
-fingerprint record STATES ITS GUARANTEE — a typed-HIR hash is reported as
-unavailable rather than faked, because the compiler frontend has no typed-HIR
-extractor yet. Discriminating properties: a body-only change keeps the
-interface id and changes the impl hash; a comment-only change keeps both; a
-signature change changes the interface id.
+is the compiler's comment/format-insensitive implementation digest; and
+`typed_hir_hash` (`thir1:<sha256>`) is computed from frontend parsing,
+HIR lowering, and HM type inference (`scv_typed_hir_hash`). Discriminating
+properties: a body-only change keeps the interface id and changes the impl
+hash; a comment-only change keeps both; a signature change changes the
+interface id.
 Audience: Maintainers of the SCV gates / build-invalidation layer.
 """
 # @req: REQ-SCV-HIR-FINGERPRINT-001
 use std.spec.{describe, it, expect, step}
 use std.scv.hir_fingerprint.{scv_hir_fingerprint_version, scv_hir_fingerprint, scv_syntactic_interface_id, scv_normalized_impl_hash, scv_typed_hir_hash, scv_fingerprint_field}
-use compiler.tools.api_surface.{ApiSurface, FunctionSignature, ParamSignature}
+use compiler.common.api_surface_contract.{ApiSurface, FunctionSignature, ParamSignature}
 use compiler.semantics.interface.compile_interface.{compile_interface_digest}
 
 val SRC: text = "# header\nuse std.a\n\nfn alpha(x: i64) -> i64:\n    x + 1\n\nfn beta(x: text) -> bool:\n    x.len() > 0\n"
@@ -56,16 +56,22 @@ describe "scv interface and HIR fingerprints":
         assert_not_equal(scv_syntactic_interface_id("m", s1), scv_syntactic_interface_id("m", s2))
         assert_not_equal(scv_syntactic_interface_id("m", s1), scv_syntactic_interface_id("m", s3))
 
-    it "states its guarantee: no typed-HIR hash is claimed while the frontend has no extractor":
+    it "computes real thir1 typed-HIR hash via frontend parse, HIR lowering, and HM typecheck":
         val rec = scv_hir_fingerprint("m", SRC)
         step "the record carries version, syntactic interface id and normalized impl hash"
         expect(rec).to_contain("fingerprint: scv/hir-fingerprint/v1")
         expect(scv_fingerprint_field(rec, "syntactic_interface_id")).to_start_with("siface1:")
         expect(scv_fingerprint_field(rec, "normalized_impl_hash")).to_start_with("nimpl1:")
-        step "the guarantee line says what the id proves — declared surface as text, not types"
+        step "the guarantee line says what syntactic_interface_id and typed_hir_hash prove"
         expect(scv_fingerprint_field(rec, "guarantee")).to_contain("declared public surface")
         expect(scv_fingerprint_field(rec, "guarantee")).to_contain("not type-checked")
-        step "typed_hir_hash is reported unavailable, never fabricated"
-        expect(scv_typed_hir_hash("m", SRC)).to_start_with("unavailable:")
-        expect(scv_fingerprint_field(rec, "typed_hir_hash")).to_start_with("unavailable:")
+        expect(scv_fingerprint_field(rec, "guarantee")).to_contain("thir1:")
+        step "typed_hir_hash produces a real thir1:<sha256> digest and reflects HIR/type changes"
+        val thir = scv_typed_hir_hash("m", SRC)
+        expect(thir).to_start_with("thir1:")
+        expect(thir.len()).to_equal(70)
+        expect(scv_fingerprint_field(rec, "typed_hir_hash")).to_equal(thir)
+        expect(scv_typed_hir_hash("m", SRC_COMMENT)).to_equal(thir)
+        expect(scv_typed_hir_hash("m", SRC_BODY) == thir).to_equal(false)
+        expect(scv_typed_hir_hash("m", SRC_SIG) == thir).to_equal(false)
         expect(rec.contains("semantic_hash")).to_equal(false)

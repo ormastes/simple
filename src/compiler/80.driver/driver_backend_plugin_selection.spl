@@ -4,11 +4,20 @@
 # does not read environment state and does not perform provider substitution.
 
 use compiler.common.backend_plugin.model.{
-    BackendRole, BackendCapability, BackendPluginRequestV1
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1
 }
 use compiler.common.backend_plugin.receipt.{BackendPluginError}
+use compiler.common.backend_plugin.pairing.{
+    FrontendOutputRole, FrontendOutputContractV1, BackendDomainIrCapabilityV1,
+    PairAdmissionError,
+    frontend_output_contract_normal_mir_v1,
+    frontend_output_contract_retained_domain_ir_v1,
+    analyze_lightweight_target_pair_v1
+}
 use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
-use compiler.common.cuda_backend_policy.{installed_cuda_backend_mode_v1,
+use compiler.backend.backend_plugin.loader.{admit_builtin_gpu_backend_v1, admit_builtin_non_table_backend_v1}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
+use compiler.backend.cuda_backend_policy.{installed_cuda_backend_mode_v1,
     cuda_backend_request_error_v1}
 
 fn driver_default_backend_name(role: BackendRole) -> text:
@@ -44,19 +53,36 @@ pub fn driver_backend_plugin_request_v1(
         plugin_path != ""
     )
 
+# Single backend alias table: (alias, portable canonical name or "",
+# output extension of the canonical name, established legacy lane).
+fn driver_backend_alias_rows() -> [(text, text, text, bool)]:
+    [("llvm-lib", "", "", true), ("llvmlib", "", "", true), ("native", "", "", true),
+     ("c", "c", ".cpp", true), ("cpp", "c", "", true), ("ccodegen", "c", "", true),
+     ("cuda", "cuda", ".ptx", true), ("ptx", "cuda", "", true),
+     ("hip", "hip", ".hip", true), ("hip-cpp", "hip", "", true), ("hsaco", "", "", true),
+     ("rocm", "hip", "", true),
+     ("opencl", "opencl", ".cl", true), ("opencl-c", "opencl", "", true),
+     ("opencl-spirv", "", "", true), ("cl", "opencl", "", true),
+     ("vulkan", "vulkan", ".spvasm", true), ("spirv", "vulkan", "", true),
+     ("metal", "metal", ".metal", false), ("msl", "metal", "", false),
+     ("metal-shading-language", "metal", "", false),
+     ("vhdl", "", "", true), ("byl", "", "", true),
+     ("irtc", "", "", true), ("mllvm-qemu", "", "", true), ("lua", "lua", ".lua", true),
+     ("wasm", "wasm", ".wat", true), ("wasm32", "wasm", "", true), ("wasm64", "", "", true),
+     ("lean", "lean", ".lean", false)]
+
+fn driver_backend_alias_row(name: text) -> (text, text, text, bool):
+    for row in driver_backend_alias_rows():
+        if row.0 == name:
+            return row
+    ("", "", "", false)
+
 fn driver_aot_uses_versioned_backend(configured_backend: text) -> bool:
     # Keep established non-plugin providers on their existing lanes. Everything
     # else, including an unknown explicit name, must reach admission and fail
     # closed instead of falling through the legacy helper's LLVM default.
-    match configured_backend:
-        case "llvm-lib" | "llvmlib" | "native": false
-        case "c" | "cpp" | "ccodegen": false
-        case "cuda" | "ptx" | "hip" | "hip-cpp" | "hsaco" | "rocm": false
-        case "opencl" | "opencl-c" | "opencl-spirv" | "cl": false
-        case "vulkan" | "spirv" | "vhdl" | "byl": false
-        case "irtc" | "mllvm-qemu" | "lua": false
-        case "wasm" | "wasm32" | "wasm64": false
-        case _: true
+    val row = driver_backend_alias_row(configured_backend)
+    not (row.0 != "" and row.3)
 
 # reason: backend name and explicit plugin path strings select versioned dynamic backend loading on --backend-plugin
 @allow(primitive_api)
@@ -68,8 +94,196 @@ pub fn driver_aot_uses_versioned_backend_with_plugin_v1(
         return true
     driver_aot_uses_versioned_backend(configured_backend)
 
+# CUDA/PTX no longer bypasses admission: the request below goes through the same
+# registry descriptor + admit_backend_plugin contract as the object providers.
+pub fn driver_cuda_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "cuda", "cuda-ptx", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
 pub fn driver_cuda_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
-    cuda_backend_request_error_v1(installed_cuda_backend_mode_v1(), configured_backend, plugin_path)
+    val policy_error = cuda_backend_request_error_v1(installed_cuda_backend_mode_v1(), configured_backend, plugin_path)
+    if policy_error != "" or (configured_backend != "cuda" and configured_backend != "ptx"):
+        return policy_error
+    match admit_builtin_gpu_backend_v1(driver_cuda_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# Vulkan/SPIR-V no longer bypasses admission: built-in requests go through
+# the same registry descriptor + admit_backend_plugin contract as the other
+# providers, while explicit --backend-plugin requests still use the portable-MIR
+# dynamic provider lane.
+pub fn driver_vulkan_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "vulkan", "vulkan-spirv", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_vulkan_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if configured_backend != "vulkan" and configured_backend != "spirv":
+        return ""
+    if plugin_path.trim() != "":
+        val req = driver_portable_mir_backend_request_v1("vulkan", "", 0, plugin_path)
+        if req.backend_name != "vulkan" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable Vulkan plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(driver_vulkan_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# OpenCL no longer bypasses admission: built-in requests go through
+# the same registry descriptor + admit_backend_plugin contract as the other
+# providers, while explicit --backend-plugin requests use the portable-MIR
+# dynamic provider lane (opencl-spirv has no portable MIR lane).
+pub fn driver_opencl_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "opencl", "opencl-c", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+fn _driver_opencl_admission_request_for_v1(configured_backend: text) -> BackendPluginRequestV1:
+    val target = if configured_backend == "opencl-spirv": "opencl-spirv" else: "opencl-c"
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "opencl", target, "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_opencl_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "opencl" and configured_backend != "opencl-c" and
+            configured_backend != "opencl-spirv" and configured_backend != "cl"):
+        return ""
+    if plugin_path.trim() != "":
+        if driver_portable_mir_backend_v1(configured_backend) == "":
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: opencl-spirv does not support dynamic portable MIR --backend-plugin loading"
+        val req = driver_portable_mir_backend_request_v1("opencl", "", 0, plugin_path)
+        if req.backend_name != "opencl" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable OpenCL plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(_driver_opencl_admission_request_for_v1(configured_backend)):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# HIP/ROCm no longer bypasses admission: built-in requests go through
+# the same registry descriptor + admit_backend_plugin contract as the other
+# providers, while explicit --backend-plugin requests use the portable-MIR
+# dynamic provider lane (hsaco has no portable MIR lane).
+pub fn driver_hip_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "hip", "hip-hsaco", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_hip_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "hip" and configured_backend != "hip-cpp" and
+            configured_backend != "hsaco" and configured_backend != "rocm"):
+        return ""
+    if plugin_path.trim() != "":
+        if driver_portable_mir_backend_v1(configured_backend) == "":
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: hsaco does not support dynamic portable MIR --backend-plugin loading"
+        val req = driver_portable_mir_backend_request_v1("hip", "", 0, plugin_path)
+        if req.backend_name != "hip" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable HIP plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(driver_hip_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# Metal has no built-in compiler backend: built-in requests fail closed
+# through admission with BACKEND_PLUGIN_NOT_FOUND, while explicit
+# --backend-plugin requests project a portable-MIR GpuEmit request.
+pub fn driver_metal_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "metal", "metal", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_metal_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "metal" and configured_backend != "msl" and
+            configured_backend != "metal-shading-language"):
+        return ""
+    if plugin_path.trim() != "":
+        val req = driver_portable_mir_backend_request_v1("metal", "", 0, plugin_path)
+        if req.backend_name != "metal" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable Metal plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(driver_metal_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+pub fn driver_non_table_canonical_backend_v1(configured_backend: text) -> text:
+    match configured_backend:
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "c" | "cpp" | "ccodegen": "c"
+        case "lua": "lua"
+        case "irtc" | "mllvm-qemu": "irtc"
+        case "vhdl": "vhdl"
+        case "lean": "lean"
+        case "byl": "byl"
+        case "llvm-lib" | "llvmlib": "llvm-lib"
+        case "native": "native"
+        case _: ""
+
+# Non-table backends route through the same registry descriptor + admit_backend_plugin
+# boundary instead of bypassing admission.
+# reason: normalizes the existing numeric CLI optimization level into a typed BackendPluginRequestV1
+@allow(primitive_api)
+pub fn driver_non_table_admission_request_v1(
+    configured_backend: text,
+    configured_target: text = "",
+    opt_level: i64 = 0,
+    plugin_path: text = ""
+) -> BackendPluginRequestV1:
+    val canonical = driver_non_table_canonical_backend_v1(configured_backend)
+    val effective_name = if canonical != "": canonical else: configured_backend
+    if effective_name == "irtc" or effective_name == "llvm-lib" or effective_name == "native":
+        val obj_target = if effective_name == "irtc" and (configured_target == "" or configured_target == "host"):
+            "avr"
+        else:
+            driver_backend_plugin_target(configured_target)
+        return driver_backend_plugin_request_v1(
+            BackendRole.CompilerAot,
+            effective_name,
+            obj_target,
+            "generic",
+            [],
+            driver_backend_plugin_optimization(opt_level),
+            BUILTIN_MIR_ABI_DIGEST_V1,
+            [BackendCapability.ObjectEmit],
+            plugin_path)
+    val source_target = if effective_name == "wasm":
+        if configured_target == "" or configured_target == "host":
+            "wasm32"
+        else:
+            driver_backend_plugin_target(configured_target)
+    else:
+        driver_backend_plugin_target(configured_target)
+    driver_backend_plugin_request_v1(
+        BackendRole.CompilerAot,
+        effective_name,
+        source_target,
+        "generic",
+        [],
+        driver_backend_plugin_optimization(opt_level),
+        PORTABLE_MIR_ABI_DIGEST_V1,
+        [BackendCapability.SourceEmit],
+        plugin_path)
+
+fn _driver_non_table_supports_dynamic_plugin_v1(configured_backend: text, canonical: text) -> bool:
+    if driver_portable_mir_backend_v1(configured_backend) != "":
+        return true
+    canonical == "vhdl" or canonical == "irtc" or canonical == "llvm-lib" or canonical == "native"
+
+# reason: projects numeric CLI optimization level to verify non-table backend admission before codegen
+@allow(primitive_api)
+pub fn driver_non_table_plugin_request_error_v1(
+    configured_backend: text,
+    configured_target: text = "",
+    opt_level: i64 = 0,
+    plugin_path: text = ""
+) -> text:
+    val canonical = driver_non_table_canonical_backend_v1(configured_backend)
+    if canonical == "":
+        return ""
+    val trimmed_plugin = plugin_path.trim()
+    if trimmed_plugin != "":
+        if not _driver_non_table_supports_dynamic_plugin_v1(configured_backend, canonical):
+            return driver_backend_plugin_error_text(BackendPluginError.ProviderRejected(
+                "non-table backend '{canonical}' does not support dynamic --backend-plugin loading: {trimmed_plugin}"))
+        return ""
+    val request = driver_non_table_admission_request_v1(
+        configured_backend, configured_target, opt_level, "")
+    match admit_builtin_non_table_backend_v1(request):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
 
 fn driver_backend_plugin_target(configured_target: text) -> text:
     if configured_target == "":
@@ -85,6 +299,11 @@ fn driver_backend_plugin_target(configured_target: text) -> text:
     # ARM triples carry the ISA profile too (armv7a, armv7r, armv8r, armv5te, thumbv7a).
     if arch.starts_with("armv") or arch.starts_with("thumbv"):
         return "arm"
+    # WASM triples carry OS/env suffixes (wasm32-wasi, wasm32-unknown-unknown, wasm64-wasi).
+    if arch == "wasm32" or arch == "wasm":
+        return "wasm32"
+    if arch == "wasm64":
+        return "wasm64"
     match arch:
         case "amd64": "x86_64"
         case "x64": "x86_64"
@@ -124,11 +343,124 @@ fn driver_aot_backend_plugin_request_v1(
         plugin_path
     )
 
+pub fn driver_portable_mir_backend_v1(configured: text) -> text:
+    driver_backend_alias_row(configured).1
+
+pub fn driver_aot_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
+    match backend_name:
+        case "c" | "cpp" | "ccodegen": "c"
+        case "cuda" | "ptx": "cuda"
+        case "hip" | "hip-cpp" | "hsaco" | "rocm": "hip"
+        case "opencl" | "opencl-c" | "cl": "opencl"
+        case "vulkan" | "spirv": "vulkan"
+        case "vhdl": "vhdl"
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "lua": "lua"
+        case "lean": "lean"
+        case "metal" | "msl" | "metal-shading-language": "metal"
+        case "tla": "tla"
+        case _: ""
+
+pub fn driver_portable_mir_output_extension_v1(backend: text) -> text:
+    driver_backend_alias_row(backend).2
+
+# reason: Normalize the existing numeric CLI optimization flag into the admitted provider request.
+@allow(primitive_api)
+pub fn driver_portable_mir_backend_request_v1(backend: text, native_target: text,
+        opt_level: i64, plugin_path: text) -> BackendPluginRequestV1:
+    val gpu_source = (backend == "cuda" or backend == "hip" or backend == "opencl" or
+        backend == "vulkan" or backend == "metal")
+    val target = match backend:
+        case "cuda": "cuda-ptx"
+        case "hip": "hip-hsaco"
+        case "opencl": "opencl-c"
+        case "vulkan": "vulkan"
+        case "metal": "metal"
+        case "wasm":
+            if native_target == "" or native_target == "host":
+                "wasm32"
+            else:
+                driver_backend_plugin_target(native_target)
+        case _: driver_backend_plugin_target(native_target)
+    val capability = if gpu_source: BackendCapability.GpuEmit else: BackendCapability.SourceEmit
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, backend, target, "generic", [],
+        driver_backend_plugin_optimization(opt_level), PORTABLE_MIR_ABI_DIGEST_V1,
+        [capability], plugin_path)
+
 fn driver_backend_plugin_error_text(error: BackendPluginError) -> text:
     error.code() + ": " + error.diagnostic()
+
+@allow(primitive_api)  # reason: profile_id and mir_abi_digest are canonical metadata strings projecting normal-MIR pairing contracts without heavy backend dependencies
+pub fn driver_normal_mir_frontend_contract_v1(
+    role: BackendRole,
+    mir_abi_digest: text,
+    required_capabilities: [BackendCapability],
+    profile_id: text = "simple.lang.core"
+) -> FrontendOutputContractV1:
+    val output_role = match role:
+        case BackendRole.InterpreterJit: FrontendOutputRole.JitExecute
+        case BackendRole.CompilerAot:
+            if required_capabilities.contains(BackendCapability.GpuEmit):
+                FrontendOutputRole.GpuKernelEmit
+            elif required_capabilities.contains(BackendCapability.SourceEmit):
+                FrontendOutputRole.SourceEmit
+            else:
+                FrontendOutputRole.CodegenObject
+    frontend_output_contract_normal_mir_v1(
+        "simple.core",
+        "1.0.0",
+        profile_id,
+        output_role,
+        mir_abi_digest,
+        required_capabilities)
+
+@allow(primitive_api)  # reason: domain IR contract projection uses canonical schema/version/digest metadata without loading backend emission modules
+@allow(bare_bool)  # reason: requires_environment_probe flag directly configures contract probe policy
+@allow(too_many_arguments)  # reason: flat contract helper avoids extra intermediate builder struct across driver boundary
+pub fn driver_retained_domain_ir_frontend_contract_v1(
+    frontend_provider_id: text,
+    frontend_provider_version: text,
+    profile_id: text,
+    output_role: FrontendOutputRole,
+    ir_schema_id: text,
+    ir_schema_version: i64,
+    ir_schema_digest: text,
+    required_capabilities: [BackendCapability],
+    required_domain_ops: [text],
+    requires_environment_probe: bool = false
+) -> FrontendOutputContractV1:
+    frontend_output_contract_retained_domain_ir_v1(
+        frontend_provider_id,
+        frontend_provider_version,
+        profile_id,
+        output_role,
+        ir_schema_id,
+        ir_schema_version,
+        ir_schema_digest,
+        required_capabilities,
+        required_domain_ops,
+        requires_environment_probe)
+
+@allow(primitive_api)  # reason: delegates to analyze_lightweight_target_pair_v1 returning Result<bool, PairAdmissionError>
+pub fn driver_lightweight_target_pair_check_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1
+) -> Result<bool, PairAdmissionError>:
+    analyze_lightweight_target_pair_v1(frontend, request, descriptor, backend_caps)
 
 export driver_default_backend_name, driver_backend_plugin_request_v1
 export driver_aot_uses_versioned_backend, driver_backend_plugin_target
 export driver_backend_plugin_optimization, driver_aot_backend_plugin_request_v1
 export driver_backend_plugin_error_text
-export driver_cuda_plugin_request_error_v1
+export driver_cuda_plugin_request_error_v1, driver_cuda_admission_request_v1
+export driver_vulkan_plugin_request_error_v1, driver_vulkan_admission_request_v1
+export driver_opencl_plugin_request_error_v1, driver_opencl_admission_request_v1
+export driver_hip_plugin_request_error_v1, driver_hip_admission_request_v1
+export driver_metal_plugin_request_error_v1, driver_metal_admission_request_v1
+export driver_non_table_canonical_backend_v1, driver_non_table_admission_request_v1, driver_non_table_plugin_request_error_v1
+export driver_aot_non_host_canonical_plugin_name_v1
+export driver_normal_mir_frontend_contract_v1
+export driver_retained_domain_ir_frontend_contract_v1
+export driver_lightweight_target_pair_check_v1

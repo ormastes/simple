@@ -146,7 +146,23 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
 /// (follow-up of 2026-10-30_seed_uint_scrutinee_never_matches_int_patterns.md),
 /// and `val x: i32 = 3000000000` kept the i64
 /// (follow-up of seed_i32_overflow_interp_vs_jit_divergence_2026-11-05.md).
+/// An f64/f32 initializer honours the declared integer annotation exactly like
+/// the explicit `as iN` cast (and the JIT path): truncate toward zero, then
+/// narrow. Without this the RHS type won, so `var i: i64 = 0.0` stayed f64 and
+/// `arr[i]` failed with "cannot index array with type 'f64'"
+/// (engine_specs_spec_runner_interpreter_divergence_2026-09-16, shape 4).
 pub(crate) fn coerce_to_declared_signed(value: Value, type_name: &str) -> Value {
+    if let Some(f) = match &value {
+        Value::Float(f) => Some(*f),
+        Value::Float32(f) => Some(*f as f64),
+        _ => None,
+    } {
+        let target = crate::semantics::NumericType::from_name(type_name).unwrap_or(crate::semantics::NumericType::I64);
+        return match crate::semantics::cast_float_to_numeric(f, target) {
+            crate::semantics::CastNumericResult::Int(v) => Value::Int(v),
+            crate::semantics::CastNumericResult::Float(v) => Value::Float(v),
+        };
+    }
     let raw: i64 = match value {
         Value::Int(i) => i,
         Value::UInt { value, .. } => value as i64,
@@ -181,10 +197,31 @@ pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Va
             };
             Value::UInt { value: masked, width }
         }
+        // f64/f32 initialisers honour the declared width exactly like the
+        // explicit `as uN` cast (and the JIT path); see the note on
+        // [`coerce_to_declared_signed`].
+        Value::Float(f) => float_to_declared_unsigned(f, width),
+        Value::Float32(f) => float_to_declared_unsigned(f as f64, width),
         // Already-typed UInt (literal-suffix path) and non-integers (e.g.
         // object newtypes around u32) pass through.
         other => other,
     }
+}
+
+/// f64 half of the float arms of [`coerce_to_declared_unsigned`]: truncate
+/// toward zero and mask to the declared width through the unified cast rules,
+/// so an annotated binding converts identically to an explicit `as uN` cast.
+fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
+    let target = match width {
+        8 => crate::semantics::NumericType::U8,
+        16 => crate::semantics::NumericType::U16,
+        32 => crate::semantics::NumericType::U32,
+        _ => crate::semantics::NumericType::U64,
+    };
+    let crate::semantics::CastNumericResult::Int(v) = crate::semantics::cast_float_to_numeric(f, target) else {
+        unreachable!("integer cast target never yields a float result")
+    };
+    Value::UInt { value: v as u64, width }
 }
 
 /// Field half of [`coerce_to_declared_unsigned`]: a value stored into a class
@@ -303,11 +340,25 @@ fn coerce_store_at_place(
 
 /// True for place expressions whose evaluation has no side effects, so
 /// resolving them an extra time (only to read a declared type) is harmless.
+/// An index must be a bound name or a literal: a nested index (`x[o[1]]`)
+/// can dispatch a user `__getitem__`, which an extra resolution would run
+/// again. (Today the receiver-first route guarded by `index_may_have_effects`
+/// takes every such place first, so this keeps the predicate honest rather
+/// than closing a live double run.) `resolve_place` only evaluates index
+/// expressions and never reads through a receiver, so the receiver side
+/// needs no further check.
+/// Bug: doc/08_tracking/bug/seed_place_expr_nested_index_runs_getitem_twice_2026-12-01.md
 fn is_pure_place_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Identifier(_) | Expr::Integer(_) => true,
         Expr::FieldAccess { receiver, .. } => is_pure_place_expr(receiver),
-        Expr::Index { receiver, index } => is_pure_place_expr(receiver) && is_pure_place_expr(index),
+        Expr::Index { receiver, index } => {
+            is_pure_place_expr(receiver)
+                && matches!(
+                    index.as_ref(),
+                    Expr::Identifier(_) | Expr::Integer(_) | Expr::TypedInteger(..) | Expr::String(_) | Expr::Bool(_)
+                )
+        }
         _ => false,
     }
 }
@@ -1352,6 +1403,21 @@ fn write_rebound_place(
     Err(CompileError::semantic_with_context("invalid assignment: invalid index assignment", ctx))
 }
 
+/// A target rooted at a name of a pending `use lazy` of this module
+/// (`counter = 5`, `counter += 1`, `items[0] = 9`) loads it first, so the
+/// write reaches the owner instead of creating an importer-local copy.
+pub(crate) fn lazy_assign_target(
+    target: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    match crate::interpreter::expr::receiver_root_identifier(target) {
+        Some(name) => crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn exec_assignment(
     assign: &simple_parser::ast::AssignmentStmt,
     env: &mut Env,
@@ -1360,6 +1426,7 @@ pub(crate) fn exec_assignment(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
+    lazy_assign_target(&assign.target, env, functions, classes)?;
     if let Expr::Identifier(name) = &assign.target {
         // Check if this is a first-time assignment (implicit declaration)
         let is_first_assignment = !env.contains_key(name);
@@ -1554,7 +1621,7 @@ pub(crate) fn exec_assignment(
                 // silently reverted (interpreter only; JIT was correct).
                 super::interpreter_helpers::sync_flat_global(name, &value);
             } else {
-                env.insert(name.clone(), value);
+                env.insert_str(name, value);
 
                 // If this is a first-time assignment (implicit declaration),
                 // track its mutability based on naming pattern
@@ -3060,6 +3127,7 @@ pub(crate) fn exec_augmented_assignment(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
+    lazy_assign_target(&assign.target, env, functions, classes)?;
     // Check if this is a suspension assignment that needs await
     let is_suspend = matches!(
         assign.op,
@@ -4490,5 +4558,59 @@ mod declared_signed_binding_tests {
         assert_eq!(run(local), -1294967);
         let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(3000000000)\n";
         assert_eq!(run(param), -1294967);
+    }
+}
+
+#[cfg(test)]
+mod pure_place_expr_tests {
+    use super::is_pure_place_expr;
+    use simple_parser::ast::Expr;
+
+    fn ident(name: &str) -> Box<Expr> {
+        Box::new(Expr::Identifier(name.to_string()))
+    }
+
+    fn index(receiver: Box<Expr>, index: Box<Expr>) -> Box<Expr> {
+        Box::new(Expr::Index { receiver, index })
+    }
+
+    fn field(receiver: Box<Expr>, name: &str) -> Box<Expr> {
+        Box::new(Expr::FieldAccess {
+            receiver,
+            field: name.to_string(),
+        })
+    }
+
+    // Bug: doc/08_tracking/bug/seed_place_expr_nested_index_runs_getitem_twice_2026-12-01.md
+    #[test]
+    fn is_pure_place_expr_rejects_nested_index() {
+        // `x[o[1]].f`: `o[1]` may dispatch a user `__getitem__`.
+        let nested = field(index(ident("x"), index(ident("o"), Box::new(Expr::Integer(1)))), "f");
+        assert!(!is_pure_place_expr(&nested));
+        // `x[i + 1].f`: an operator may dispatch a user `__add__`.
+        let operator = field(
+            index(
+                ident("x"),
+                Box::new(Expr::Binary {
+                    op: simple_parser::ast::BinOp::Add,
+                    left: ident("i"),
+                    right: Box::new(Expr::Integer(1)),
+                }),
+            ),
+            "f",
+        );
+        assert!(!is_pure_place_expr(&operator));
+    }
+
+    #[test]
+    fn is_pure_place_expr_keeps_name_and_literal_indices() {
+        // `a.f`, `a[i].f`, `a[0].f`, `a["k"].f` keep the u64 coercion route.
+        assert!(is_pure_place_expr(&field(ident("a"), "f")));
+        assert!(is_pure_place_expr(&field(index(ident("a"), ident("i")), "f")));
+        assert!(is_pure_place_expr(&field(index(ident("a"), Box::new(Expr::Integer(0))), "f")));
+        assert!(is_pure_place_expr(&field(
+            index(ident("a"), Box::new(Expr::String("k".to_string()))),
+            "f"
+        )));
     }
 }

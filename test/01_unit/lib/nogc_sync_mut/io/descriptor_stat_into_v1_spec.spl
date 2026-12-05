@@ -1,0 +1,38 @@
+# Interpreter-runnable guard parity only: the seed interpreter has no
+# rt_fd_stat_snapshot_v1 extern, so filled-buffer behaviour (file, directory,
+# symlink, missing, permission denied) is checked natively by
+# test/05_perf/io/stat_walk_rss_probe.spl mode=11.
+use std.spec
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1, descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.io_runtime.{cwd_process}
+
+fn stat_buffer() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+
+fn stat_buffer_free(buffer: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_free(buffer)
+
+describe "descriptor stat into a caller-owned buffer":
+    it "rejects a negative descriptor and a null buffer like the boxed snapshot":
+        val buffer = stat_buffer()
+        expect(unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_snapshot_into_v1(-1, buffer)).to_equal(-9)
+        val snapshot = descriptor_stat_snapshot_v1(-1)
+        expect(snapshot.is_err()).to_equal(true)
+        expect(snapshot.unwrap_err()).to_equal(-9)
+        val fd = file_open(cwd_process() + "/CLAUDE.md", 0)
+        expect(fd >= 0).to_equal(true)
+        expect(unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_snapshot_into_v1(fd as i64, 0)).to_equal(-12)
+        file_close(fd)
+        stat_buffer_free(buffer)
+
+    it "reads nothing outside the fixed stat layout":
+        val buffer = stat_buffer()
+        expect(unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, -1)).to_equal(0u64)
+        expect(unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 10)).to_equal(0u64)
+        expect(unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(0, 3)).to_equal(0u64)
+        stat_buffer_free(buffer)

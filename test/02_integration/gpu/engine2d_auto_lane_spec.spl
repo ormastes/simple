@@ -1,0 +1,225 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: integration, gpu, engine2d, web, vulkan, gpu_offload
+"""Unpinned ("auto") Engine2D lane — integration spec.
+
+An unpinned request follows `engine2d_auto_lane`:
+
+- at a small size the CPU pick touches no GPU: no auto GPU create attempt is
+  counted and the process still has no Vulkan device;
+- at a large 2D size the engine is `vulkan` when the host can run it, with
+  `device_readback` and 0 px against software;
+- an unpinned web page stays on `software` at every size (owner decision
+  2026-12-04, todo 860); a pinned `vulkan` page renders with
+  `device_readback` and 0 px, and `SIMPLE_2D_BACKEND=vulkan` pins it too;
+- `SIMPLE_2D_BACKEND=auto` is unpinned too (the rule decides, never cuda);
+- a GPU create failure falls back to software with the reason in the receipt,
+  and is not retried by the next unpinned create; an explicit `vulkan`
+  request is still honored after that refusal.
+
+The examples run in this order on purpose: the first four must see a process
+that has not touched a GPU yet. A host without Vulkan prints `not exercised`;
+with SIMPLE_GPU_REQUIRED=1 that is a failure.
+
+Run: `bin/simple test test/02_integration/gpu/engine2d_auto_lane_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{
+    Engine2D, Engine2DAutoLane, engine2d_auto_gpu_create_attempts,
+    engine2d_auto_lane_state_reset
+}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_WORKLOAD_DRAW2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_resolved_engine2d_backend_name_with_reason,
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.nogc_sync_mut.io.vulkan_sffi.{vulkan_get_device}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.env.variables.{env_set, env_unset}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+fn draw_scene(eng: Engine2D, w: i32, h: i32):
+    var e = eng
+    e.clear(0xFF101824u32)
+    e.draw_rect_filled(w / 20, h / 20, w * 2 / 5, h / 4, 0xFF3B82F6u32)
+    e.draw_rect_filled(w / 4, h / 6, w / 2, h / 3, 0x80EF4444u32)
+    e.draw_rounded_rect(w / 12, h / 2, w * 2 / 5, h / 5, 12, 0xFF10B981u32)
+    e.draw_circle_filled(w * 3 / 4, h / 3, h / 9, 0xFF22D3EEu32)
+    e.draw_gradient_rect(w * 7 / 10, h * 2 / 3, w / 4, h / 4, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.submit_batch()
+
+describe "Engine2D unpinned lane":
+    it "creates no GPU engine for a small 2D target":
+        step("320x200 2D: software, no GPU create attempt, no Vulkan device")
+        env_unset("SIMPLE_2D_BACKEND")
+        val before = engine2d_auto_gpu_create_attempts()
+        val auto = Engine2D.create_auto_lane(320, 200, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+        var eng = auto.engine
+        expect(auto.picked_lane).to_equal("software")
+        expect(auto.resolved_backend).to_equal("software")
+        expect(auto.fallback_reason).to_equal("")
+        expect(eng.backend_name()).to_equal("software")
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(0)
+        expect(vulkan_get_device()).to_equal(0)
+        eng.shutdown()
+
+    it "resolves a small web page to software without probing":
+        step("320x200 page, unset and auto: software, no reason, no GPU touched")
+        val before = engine2d_auto_gpu_create_attempts()
+        val (unset_name, unset_reason) = simple_web_resolved_engine2d_backend_name_with_reason(320, 200, "")
+        val (auto_name, auto_reason) = simple_web_resolved_engine2d_backend_name_with_reason(320, 200, "auto")
+        expect(unset_name).to_equal("software")
+        expect(auto_name).to_equal("software")
+        expect(unset_reason + auto_reason).to_equal("")
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(0)
+        expect(vulkan_get_device()).to_equal(0)
+
+    it "keeps an unpinned web page on software at every size without probing":
+        step("Owner decision 2026-12-04 (todo 860): 1280x720, 1920x1080 and 4K pages, unset and auto, stay on CPU")
+        val before = engine2d_auto_gpu_create_attempts()
+        var names = ""
+        var reasons = ""
+        for size in [(1280, 720), (1920, 1080), (3840, 2160)]:
+            val (w, h) = size
+            for request in ["", "auto"]:
+                val (name, reason) = simple_web_resolved_engine2d_backend_name_with_reason(w, h, request)
+                names = names + name + ";"
+                reasons = reasons + reason
+        expect(names).to_equal("software;software;software;software;software;software;")
+        expect(reasons).to_equal("")
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(0)
+        expect(vulkan_get_device()).to_equal(0)
+
+    it "treats SIMPLE_2D_BACKEND=auto as unpinned":
+        step("An auto override leaves the rule in charge: software, no GPU touched, never cuda")
+        for value in ["auto", " AUTO "]:
+            env_set("SIMPLE_2D_BACKEND", value)
+            val before = engine2d_auto_gpu_create_attempts()
+            val auto = Engine2D.create_auto_lane(320, 200, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+            var eng = auto.engine
+            expect(auto.picked_lane).to_equal("software")
+            expect(auto.resolved_backend).to_equal("software")
+            val (web_name, _web_reason) = simple_web_resolved_engine2d_backend_name_with_reason(320, 200, "auto")
+            expect(web_name).to_equal("software")
+            expect(engine2d_auto_gpu_create_attempts() - before).to_equal(0)
+            expect(vulkan_get_device()).to_equal(0)
+            eng.shutdown()
+        env_unset("SIMPLE_2D_BACKEND")
+
+    it "uses vulkan for a large 2D target when the host can run it":
+        var exercised: i64 = 0
+        val vk_gate = Engine2D.probe_backend_viable("vulkan")
+        if not backend_probe_initialized_or_note(vk_gate):
+            print "[auto-lane] 2d 1280x720: not exercised (vulkan probe not initialized: {vk_gate.reason})"
+        else:
+            step("1280x720 2D: vulkan, device_readback, 0 px vs software")
+            var sw = Engine2D.create_with_backend(1280, 720, "software")
+            draw_scene(sw, 1280, 720)
+            val oracle = sw.read_pixels_with_source().pixels
+            sw.shutdown()
+            val before = engine2d_auto_gpu_create_attempts()
+            val auto = Engine2D.create_auto_lane(1280, 720, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+            var eng = auto.engine
+            expect(auto.picked_lane).to_equal("vulkan")
+            expect(auto.resolved_backend).to_equal("vulkan")
+            expect(auto.fallback_reason).to_equal("")
+            expect(engine2d_auto_gpu_create_attempts() - before).to_equal(1)
+            draw_scene(eng, 1280, 720)
+            val rb = eng.read_pixels_with_source()
+            expect(rb.source).to_equal("device_readback")
+            expect(gpu_perf_count_mismatches(rb.pixels, oracle)).to_equal(0)
+            eng.shutdown()
+            step("1280x720 page: auto stays on software, a pinned vulkan request renders on vulkan, 0 px")
+            val html = "<html><body style=\"margin:8px;background:#f4f6fb\"><h1>Auto lane</h1><p>Unpinned page.</p><div style=\"background:#10b981;width:120px;height:24px\"></div></body></html>"
+            val web_oracle = simple_web_render_html_to_readback_with_engine2d_backend(html, 1280, 720, "software")
+            val (web_name, web_reason) = simple_web_resolved_engine2d_backend_name_with_reason(1280, 720, "auto")
+            expect(web_name).to_equal("software")
+            expect(web_reason).to_equal("")
+            val auto_frame = simple_web_render_html_to_readback_with_engine2d_backend(html, 1280, 720, "auto")
+            expect(auto_frame.source == "device_readback").to_equal(false)
+            expect(gpu_perf_count_mismatches(auto_frame.pixels, web_oracle.pixels)).to_equal(0)
+            val _warm = simple_web_render_html_to_readback_with_engine2d_backend(html, 1280, 720, "vulkan")
+            val web_frame = simple_web_render_html_to_readback_with_engine2d_backend(html, 1280, 720, "vulkan")
+            expect(web_frame.source).to_equal("device_readback")
+            expect(web_frame.pixels.len()).to_equal(921600)
+            expect(gpu_perf_count_mismatches(web_frame.pixels, web_oracle.pixels)).to_equal(0)
+            expect(engine2d_auto_gpu_create_attempts() - before).to_equal(1)
+            step("SIMPLE_2D_BACKEND=auto: still the rule, a web page stays on software")
+            env_set("SIMPLE_2D_BACKEND", "auto")
+            val (env_name, _env_reason) = simple_web_resolved_engine2d_backend_name_with_reason(1920, 1080, "auto")
+            env_unset("SIMPLE_2D_BACKEND")
+            expect(env_name).to_equal("software")
+            step("SIMPLE_2D_BACKEND=vulkan pins the page: an unpinned request resolves to vulkan")
+            env_set("SIMPLE_2D_BACKEND", "vulkan")
+            val (pinned_env_name, _pinned_env_reason) = simple_web_resolved_engine2d_backend_name_with_reason(1920, 1080, "auto")
+            env_unset("SIMPLE_2D_BACKEND")
+            expect(pinned_env_name).to_equal("vulkan")
+            step("3840x2160: a web page stays on software")
+            val (uhd_web, _uhd_web_reason) = simple_web_resolved_engine2d_backend_name_with_reason(3840, 2160, "auto")
+            expect(uhd_web).to_equal("software")
+            exercised = 1
+            print "[auto-lane] 2d 1280x720: exercised backend=vulkan"
+        # A GPU host sets SIMPLE_GPU_REQUIRED=1 so a "not exercised" run fails.
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised).to_equal(1)
+
+    it "never overrides an explicit backend":
+        step("Pinned software at a size the rule would give to vulkan")
+        val before = engine2d_auto_gpu_create_attempts()
+        val (name, reason) = simple_web_resolved_engine2d_backend_name_with_reason(1280, 720, "software")
+        expect(name).to_equal("software")
+        expect(reason).to_equal("")
+        var eng = Engine2D.create_with_backend(1280, 720, "software")
+        expect(eng.backend_name()).to_equal("software")
+        eng.shutdown()
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(0)
+
+    it "falls back to software with the reason, once per process":
+        step("Vulkan create forced to fail: software engine, reason in the receipt")
+        env_set("SIMPLE_2D_CREATE_FAULT", "vulkan")
+        val before = engine2d_auto_gpu_create_attempts()
+        val first = Engine2D.create_auto_lane(1280, 720, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+        var first_eng = first.engine
+        expect(first.picked_lane).to_equal("vulkan")
+        expect(first.resolved_backend).to_equal("software")
+        expect(first.fallback_reason).to_contain("vulkan")
+        expect(first_eng.backend_name()).to_equal("software")
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(1)
+        first_eng.shutdown()
+        env_unset("SIMPLE_2D_CREATE_FAULT")
+        step("The refusal is remembered: no second GPU create attempt")
+        val second = Engine2D.create_auto_lane(1280, 720, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+        var second_eng = second.engine
+        expect(second.resolved_backend).to_equal("software")
+        expect(second.fallback_reason).to_contain("vulkan")
+        expect(engine2d_auto_gpu_create_attempts() - before).to_equal(1)
+        second_eng.shutdown()
+        if backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            step("The auto refusal does not touch an explicit vulkan request")
+            val (pinned_name, pinned_reason) = simple_web_resolved_engine2d_backend_name_with_reason(1280, 720, "vulkan")
+            expect(pinned_name).to_equal("vulkan")
+            expect(pinned_reason).to_equal("")
+            val pinned = Engine2D.create_requested_backend(1280, 720, "vulkan")
+            expect(pinned.is_ok()).to_equal(true)
+            if val Ok(live) = pinned:
+                var pinned_eng = live
+                expect(pinned_eng.backend_name()).to_equal("vulkan")
+                pinned_eng.shutdown()
+            step("An explicit SIMPLE_2D_BACKEND that cannot be created is named in the receipt")
+            env_set("SIMPLE_2D_BACKEND", "vulkan")
+            env_set("SIMPLE_2D_CREATE_FAULT", "vulkan")
+            val overridden = Engine2D.create_auto_lane(1280, 720, ENGINE2D_AUTO_WORKLOAD_DRAW2D)
+            var overridden_eng = overridden.engine
+            env_unset("SIMPLE_2D_CREATE_FAULT")
+            env_unset("SIMPLE_2D_BACKEND")
+            expect(overridden.picked_lane).to_equal("vulkan")
+            expect(overridden.fallback_reason).to_contain("vulkan")
+            expect(overridden_eng.backend_name() == "vulkan").to_equal(false)
+            overridden_eng.shutdown()
+        step("Reset the process-local refusal so nothing after this file inherits it")
+        engine2d_auto_lane_state_reset()
+        val (after_name, after_reason) = simple_web_resolved_engine2d_backend_name_with_reason(320, 200, "auto")
+        expect(after_name).to_equal("software")
+        expect(after_reason).to_equal("")

@@ -849,9 +849,10 @@ fn fn_visibility_outcome(name: &str, owner: &Arc<str>, current: &str) -> FnVisib
     if !in_private && !in_friend {
         return FnVisibilityOutcome::Allowed;
     }
-    if clean_parent_dir(owner) == clean_parent_dir(current) {
-        return FnVisibilityOutcome::Allowed;
-    }
+    // NOTE: the same-directory sibling exemption is applied by the callers
+    // (`is_fn_visible_to`, `check_private_call_visibility`, and per-name in
+    // `check_private_use_names`, where `_`-prefixed names are exempted from
+    // the exemption). This evaluator is dir-agnostic on purpose.
     let owner_clean = clean_visibility_path(owner);
     if private_import_is_baselined(Path::new(&owner_clean), name) {
         return FnVisibilityOutcome::Allowed;
@@ -871,6 +872,12 @@ fn fn_visibility_outcome(name: &str, owner: &Arc<str>, current: &str) -> FnVisib
 }
 
 pub(crate) fn is_fn_visible_to(name: &str, owner: &Arc<str>, current: &Arc<str>) -> bool {
+    // Call rule: the same-directory sibling exemption applies to every name
+    // here (the import rule in `check_private_use_names` narrows it for
+    // `_`-prefixed names; calls intentionally keep the broader exemption).
+    if clean_parent_dir(owner) == clean_parent_dir(current) {
+        return true;
+    }
     matches!(fn_visibility_outcome(name, owner, current), FnVisibilityOutcome::Allowed)
 }
 
@@ -1034,8 +1041,10 @@ pub const FRIEND_SYMBOL_VISIBILITY_HINT: &str =
 /// a braced `use m.{name}` that names a private `fn` of `m` (not re-exported by
 /// an `export`) from a file outside `m`'s directory is a hard error unless the pair is frozen in
 /// `scripts/check/private_import_baseline.txt` (legacy: warn only). Same-directory
-/// siblings stay in compatibility mode (bare `fn` is private to its file; sibling
-/// access is the documented compatibility exception).
+/// siblings stay in compatibility mode for plain private names only; a
+/// `_`-prefixed top-level fn is module-internal by naming convention and is
+/// rejected even from a same-directory sibling (gap 4, export visibility;
+/// doc/08_tracking/bug/compiler_interpreter_integration_real_gaps_found_2026-09-06.md).
 /// Test importers are exempt (owner decision 2026-11-13: "test is special, can
 /// access"), using the same `is_test_caller` definition as
 /// `check_private_call_visibility` so the import and call rules agree.
@@ -1053,9 +1062,7 @@ fn check_private_use_names(
         return Ok(());
     }
     let dir_of = |p: &Path| p.parent().map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    if dir_of(importer) == dir_of(module_path) {
-        return Ok(());
-    }
+    let same_dir = dir_of(importer) == dir_of(module_path);
     let Some(requested) = requested_group_import_names(use_stmt) else {
         return Ok(());
     };
@@ -1063,7 +1070,12 @@ fn check_private_use_names(
     let has_policy = lookup_owner_policy(&owner_key).is_some();
     let importer_str = importer.to_string_lossy();
     for name in requested {
-        let outcome = if has_policy {
+        let outcome = if same_dir && !name.starts_with('_') {
+            // Directory siblings share a namespace, but only for plain private
+            // names; `_`-prefixed top-level fns stay module-internal even for
+            // a zero-length directory boundary (gap 4, export visibility).
+            FnVisibilityOutcome::Allowed
+        } else if has_policy {
             fn_visibility_outcome(&name, &owner_key, &importer_str)
         } else if provided.private_fns.contains(&name) {
             if private_import_is_baselined(module_path, &name) {
@@ -1155,6 +1167,35 @@ fn private_import_is_baselined(module_path: &Path, name: &str) -> bool {
 /// Message tail of every unprovided-use rejection; nested-load error arms key on it
 /// so the rejection propagates instead of degrading to an empty module dict.
 pub(crate) const UNPROVIDED_USE_MARKER: &str = "does not provide it (imported from";
+
+/// Message head of every circular-import rejection; nested-load error arms key
+/// on it so the rejection propagates instead of degrading to an empty dict.
+pub(crate) const CIRCULAR_IMPORT_MARKER: &str = "circular import: module";
+
+pub(crate) fn is_circular_import_error(e: &CompileError) -> bool {
+    e.to_string().contains(CIRCULAR_IMPORT_MARKER)
+}
+
+/// True when the (possibly in-flight) module's parsed AST binds `name` as a
+/// top-level value (`val`/`const`/`static`). Function names are deliberately
+/// excluded: cyclic fn imports resolve at call time once the owner finishes
+/// loading, so only value bindings are init-order hazards across a cycle.
+fn in_flight_module_defines_value_binding(module_path: &Path, name: &str) -> bool {
+    let super::module_cache::SharedSource::Parsed { ast: Ok(ast), .. } = super::module_cache::shared_source(module_path)
+    else {
+        return false;
+    };
+    ast.items.iter().any(|item| match item {
+        Node::Const(c) => c.name == name,
+        Node::Static(s) => s.name == name,
+        Node::Let(stmt) => {
+            let mut names = Vec::new();
+            pattern_bound_names(&stmt.pattern, &mut names);
+            names.iter().any(|n| n == name)
+        }
+        _ => false,
+    })
+}
 
 pub(crate) fn is_unprovided_use_error(e: &CompileError) -> bool {
     e.to_string().contains(UNPROVIDED_USE_MARKER)
@@ -1248,7 +1289,9 @@ pub(crate) fn check_unprovided_use_in_resolved_module(
     // differently (e.g. `std.sffi.dynamic` from a nogc_sync_mut importer is a
     // different file on each lane). Check only when both lanes agree on the file;
     // otherwise this lane's surface is not the one the program actually uses.
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Memoized canonicalization: a raw `fs::canonicalize` opens a handle per
+    // call on Windows, and this check runs once per braced import.
+    let canon = |p: &Path| super::module_cache::normalize_path_key(p);
     match super::path_resolution::resolve_module_path(&use_stmt.path.segments, importer.parent().unwrap_or(Path::new("."))) {
         Ok(p) if canon(&p) == canon(resolved) => {}
         _ => return Ok(()),
@@ -1579,6 +1622,35 @@ pub fn load_and_merge_module(
     // even during circular imports.
     if is_module_loading(&module_path) {
         loader_trace!("circular", "{} (returning partial)", module_path.display());
+        // A braced import naming a top-level VALUE the in-flight module has not
+        // produced yet is a genuine circular VALUE dependency. Type names are
+        // published by `register_definitions` before any import runs, and
+        // functions stay resolvable through the call-time registry once the
+        // owner finishes loading (the stdlib deliberately uses cyclic fn
+        // imports, e.g. std.io_runtime <-> io.process_governor) — both keep
+        // working through the partial dict below. A `val`/`const`/`static`
+        // bound through a cycle is captured before it exists, and returning
+        // the partial dict here used to bind nothing so the program ran on
+        // silently (gap 5, circular-import detection;
+        // doc/08_tracking/bug/compiler_interpreter_integration_real_gaps_found_2026-09-06.md).
+        if let Some(requested) = requested_group_import_names(use_stmt) {
+            let partial = get_partial_module_exports(&module_path);
+            for name in requested {
+                let available = matches!(&partial, Some(Value::Dict(dict)) if module_dict_get(dict, &name).is_some());
+                if available || !in_flight_module_defines_value_binding(&module_path, &name) {
+                    continue;
+                }
+                decrement_load_depth();
+                let importer = current_file
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                return Err(CompileError::semantic(format!(
+                    "circular import: module `{module_label}` ({}) is still being loaded and cannot provide `{name}` (imported from {importer}); break the import cycle or move the shared value out of it",
+                    module_path.display(),
+                    module_label = parts.join("."),
+                )));
+            }
+        }
         // Try to get partial exports (type definitions from register_definitions)
         if let Some(partial_exports) = get_partial_module_exports(&module_path) {
             debug!(path = ?module_path, "Circular import detected, returning partial exports (type definitions)");
@@ -1864,6 +1936,7 @@ pub fn load_and_merge_module(
                                     let mut preload_functions = HashMap::new();
                                     let mut preload_classes = HashMap::new();
                                     let mut preload_enums = HashMap::new();
+                                    let _not_lazy_init = crate::interpreter::interpreter_module::LazyInitSuspend::enter();
                                     if let Ok((_env, sib_exports, _funcs, _classes, _enums)) = evaluate_module_exports(
                                         &sib_module.items,
                                         Some(sibling_path),
@@ -1953,6 +2026,30 @@ pub fn load_and_merge_module(
         source_is_host_gated(&raw),
     );
     record_provided_names(&module_path, provided_names.clone());
+
+    // Cache the full module exports for future use
+    cache_module_export_table(&module_path, Arc::clone(&exports));
+
+    // Also cache the module definitions (classes, functions, enums) for future imports.
+    // module_functions is already HashMap<String, Arc<FunctionDef>> -- cache stores Arc clones (cheap).
+    let declared_classes: std::collections::HashSet<&str> = filtered_items
+        .iter()
+        .filter_map(|item| match item {
+            Node::Class(c) => Some(c.name.as_str()),
+            Node::Struct(s) => Some(s.name.as_str()),
+            Node::Unit(u) if u.base_types.len() == 1 => Some(u.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    cache_module_definitions(&module_path, &module_classes, &module_functions, &module_enums, |name| {
+        declared_classes.contains(name)
+    });
+    reservation.commit();
+    // The use-list checks run AFTER the module is cached: they judge this
+    // importer's braced names, not the module. A module that evaluated
+    // successfully stays loaded, so another importer (or a lazy first use of
+    // a different name) never re-runs its initialization; a cache hit runs
+    // the same checks for its own importer.
     if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names) {
         // Release the loading mark exactly like the evaluation-error arm above.
         // Leaking it made an in-process retry (the driver's JIT -> interpreter
@@ -1971,14 +2068,6 @@ pub fn load_and_merge_module(
         return Err(e);
     }
 
-    // Cache the full module exports for future use
-    cache_module_export_table(&module_path, Arc::clone(&exports));
-
-    // Also cache the module definitions (classes, functions, enums) for future imports.
-    // module_functions is already HashMap<String, Arc<FunctionDef>> -- cache stores Arc clones (cheap).
-    cache_module_definitions(&module_path, &module_classes, &module_functions, &module_enums);
-    reservation.commit();
-
     // Merge freshly loaded definitions into caller's scope (same as cache case above).
     // This ensures static method calls work on imported classes.
     // A braced import must not let a same-named class it did not ask for
@@ -1988,7 +2077,7 @@ pub fn load_and_merge_module(
     let explicit_names = group_import_names(&use_stmt.target);
     let preserved = unimported_def_collisions(explicit_names.as_deref(), &module_classes, classes);
     for (name, class_def) in &module_classes {
-        classes.insert(name.clone(), class_def.clone());
+        classes.insert(crate::interpreter::class_slot_key(name, class_def), class_def.clone());
     }
     classes.extend(preserved);
     for (name, func_def) in &module_functions {
@@ -2105,6 +2194,73 @@ mod tests {
         assert_eq!(total_modules_loaded(), 1);
         load_and_merge_module(&use_stmt, Some(&entry), &mut functions, &mut classes, &mut enums).unwrap();
         assert_eq!(total_modules_loaded(), 1);
+        clear_module_cache();
+    }
+
+    /// A `unit Name: T` declared in a lazily loaded module exports a constructor
+    /// and its record class, so `Name(value: x)` resolves in a transitively
+    /// loaded importer. Bug: seed_dotted_use_transitive_unit_ctor_capacity_not_found_2026-11-28.
+    #[test]
+    fn lazily_loaded_module_exports_unit_constructor() {
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("entry.spl");
+        let units = temp.path().join("units_mod.spl");
+        fs::write(&entry, "").unwrap();
+        fs::write(&units, "unit Cap: i64\n").unwrap();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+
+        let value = load_and_merge_module(
+            &use_stmt_with_path(&["units_mod"], ImportTarget::Glob),
+            Some(&entry),
+            &mut functions,
+            &mut classes,
+            &mut enums,
+        )
+        .unwrap();
+        let exports = match value {
+            Value::Dict(exports) => exports,
+            other => panic!("expected module exports dict, got {:?}", other),
+        };
+        assert!(matches!(exports.get("Cap"), Some(Value::Constructor { .. })));
+        assert!(classes.contains_key("Cap"), "unit record class must merge into the importer");
+        clear_module_cache();
+    }
+
+    #[test]
+    fn lazily_loaded_unit_does_not_clobber_same_named_struct() {
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("entry.spl");
+        fs::write(&entry, "").unwrap();
+        fs::write(temp.path().join("struct_mod.spl"), "struct Dup:
+    value: f64
+    tag: text
+").unwrap();
+        fs::write(temp.path().join("unit_mod.spl"), "unit Dup: i64
+").unwrap();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+        for module in ["struct_mod", "unit_mod"] {
+            load_and_merge_module(
+                &use_stmt_with_path(&[module], ImportTarget::Glob),
+                Some(&entry),
+                &mut functions,
+                &mut classes,
+                &mut enums,
+            )
+            .unwrap();
+        }
+        let unit_identity = classes
+            .values()
+            .find(|c| c.fields.len() == 1 && c.name != "Dup")
+            .map(|c| c.name.clone())
+            .expect("second Dup owner must get an owner-exact identity");
+        assert!(crate::interpreter_unit::is_record_unit_class(&unit_identity));
+        assert!(!crate::interpreter_unit::is_record_unit_class("Dup"), "struct Dup must not auto-unwrap");
         clear_module_cache();
     }
 
@@ -3427,6 +3583,12 @@ pub(crate) fn check_private_call_visibility(
     owner: &Arc<str>,
     current: &Arc<str>,
 ) -> Result<(), CompileError> {
+    // Call rule: the same-directory sibling exemption applies to every name
+    // here (see `is_fn_visible_to`; the import rule narrows it for
+    // `_`-prefixed names, calls intentionally do not).
+    if clean_parent_dir(owner) == clean_parent_dir(current) {
+        return Ok(());
+    }
     match fn_visibility_outcome(name, owner, current) {
         FnVisibilityOutcome::Allowed => Ok(()),
         FnVisibilityOutcome::FriendOnly => Err(CompileError::semantic(format!(

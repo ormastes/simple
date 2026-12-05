@@ -1,0 +1,197 @@
+# Scoped Verification Receipts & Trusted Admission (M1/M4, TRUST-01..04, CACHE-03, LEAN-04)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §7.6, §12.3, §18
+# Preserves frozen FormalStatus and Phase-9 EvidenceReceipt/ReceiptReason while
+# adding trusted producer/checker digest validation and scoped model/trace/monitor outcomes.
+
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.evidence_receipt.{
+    EvidenceReceipt, ReceiptReason, receipt_failure_reason_at
+}
+
+enum ScopedProviderOutcomeV1:
+    PassedWithinScope
+    Violated
+    InvalidModel
+    Unsupported
+    Unavailable
+    Timeout
+    ResourceExhausted
+    Cancelled
+    ToolError
+    Inconclusive
+    NotRun
+
+impl ScopedProviderOutcomeV1:
+    fn name() -> text:
+        match self:
+            case ScopedProviderOutcomeV1.PassedWithinScope: "passed_within_scope"
+            case ScopedProviderOutcomeV1.Violated: "violated"
+            case ScopedProviderOutcomeV1.InvalidModel: "invalid_model"
+            case ScopedProviderOutcomeV1.Unsupported: "unsupported"
+            case ScopedProviderOutcomeV1.Unavailable: "unavailable"
+            case ScopedProviderOutcomeV1.Timeout: "timeout"
+            case ScopedProviderOutcomeV1.ResourceExhausted: "resource_exhausted"
+            case ScopedProviderOutcomeV1.Cancelled: "cancelled"
+            case ScopedProviderOutcomeV1.ToolError: "tool_error"
+            case ScopedProviderOutcomeV1.Inconclusive: "inconclusive"
+            case ScopedProviderOutcomeV1.NotRun: "not_run"
+
+enum TraceAvailabilityV1:
+    Complete
+    Incomplete
+    Unavailable
+    NeedsMapping
+
+impl TraceAvailabilityV1:
+    fn name() -> text:
+        match self:
+            case TraceAvailabilityV1.Complete: "complete"
+            case TraceAvailabilityV1.Incomplete: "incomplete"
+            case TraceAvailabilityV1.Unavailable: "unavailable"
+            case TraceAvailabilityV1.NeedsMapping: "needs_mapping"
+
+enum TrustedReceiptReason:
+    Legacy(ReceiptReason)
+    UntrustedProducer
+    CheckerMismatch
+    CandidateBaseMismatch
+    IncompleteScope
+    ZeroSelectedProperties
+
+impl TrustedReceiptReason:
+    fn name() -> text:
+        match self:
+            case TrustedReceiptReason.Legacy(r): "legacy"
+            case TrustedReceiptReason.UntrustedProducer: "untrusted-producer"
+            case TrustedReceiptReason.CheckerMismatch: "checker-mismatch"
+            case TrustedReceiptReason.CandidateBaseMismatch: "candidate-base-mismatch"
+            case TrustedReceiptReason.IncompleteScope: "incomplete-scope"
+            case TrustedReceiptReason.ZeroSelectedProperties: "zero-selected-properties"
+
+struct TrustedAdmissionPolicyV1:
+    approved_producers: [text]
+    expected_checker_sha256: text
+    expected_policy_sha256: text
+    expected_base_sha: text
+    require_complete_scope: bool
+
+struct ScopedVerificationReceiptV1:
+    subject_hash: text
+    obligation_id: text
+    provider_id: text
+    tool_digest: text
+    checker_sha256: text
+    producer_identity: text
+    base_sha: text
+    policy_sha256: text
+    original_run_id: text
+    input_closure_digest: text
+    negative_deps_digest: text
+    selected_properties_count: i64
+    outcome: ScopedProviderOutcomeV1
+    trace_status: TraceAvailabilityV1
+    completion_exhaustive: bool
+    promotes_to_artifact_verified: bool
+    counterexample_summary: text
+
+struct ScopedQualificationDecisionV1:
+    admitted: bool
+    retained_violation: bool
+    resulting_status: FormalStatus
+    reused_original_run_id: text
+    reasons: [text]
+
+fn _contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn receipt_failure_reason_trusted_at(
+    r: EvidenceReceipt,
+    artifact_sha256: text,
+    seal_hash: text,
+    max_age: i64,
+    now: i64,
+    policy: TrustedAdmissionPolicyV1,
+    actual_checker_sha256: text
+) -> TrustedReceiptReason?:
+    """Validate frozen receipt/v1 binding PLUS trusted producer and checker digest."""
+    if not _contains_text(policy.approved_producers, r.producer_identity):
+        return Some(TrustedReceiptReason.UntrustedProducer)
+    if policy.expected_checker_sha256 != "" and actual_checker_sha256 != policy.expected_checker_sha256:
+        return Some(TrustedReceiptReason.CheckerMismatch)
+    val base_reason = receipt_failure_reason_at(r, artifact_sha256, seal_hash, max_age, now)
+    if base_reason.?:
+        return Some(TrustedReceiptReason.Legacy(base_reason!))
+    None
+
+@allow(primitive_api)  # existing internal API exposed for the verify --exec-tlc runner
+pub fn qualify_scoped_receipt(
+    receipt: ScopedVerificationReceiptV1,
+    candidate_subject_hash: text,
+    expected_input_closure_digest: text,
+    expected_negative_deps_digest: text,
+    policy: TrustedAdmissionPolicyV1
+) -> ScopedQualificationDecisionV1:
+    """Qualify a scoped formal/runtime receipt without conflating bounded checks with full proof."""
+    var reasons: [text] = []
+    var retained_violation = false
+
+    if receipt.outcome == ScopedProviderOutcomeV1.Violated:
+        retained_violation = true
+        reasons.push("violated: " + receipt.counterexample_summary)
+        if receipt.trace_status != TraceAvailabilityV1.Complete:
+            reasons.push("trace_incomplete:" + receipt.trace_status.name())
+        return ScopedQualificationDecisionV1(
+            admitted: false,
+            retained_violation: true,
+            resulting_status: FormalStatus.Failed,
+            reused_original_run_id: receipt.original_run_id,
+            reasons: reasons
+        )
+
+    if not _contains_text(policy.approved_producers, receipt.producer_identity):
+        reasons.push("untrusted_producer")
+    if policy.expected_checker_sha256 != "" and receipt.checker_sha256 != policy.expected_checker_sha256:
+        reasons.push("checker_mismatch")
+    if policy.expected_base_sha != "" and receipt.base_sha != policy.expected_base_sha:
+        reasons.push("candidate_base_mismatch")
+    if policy.expected_policy_sha256 != "" and receipt.policy_sha256 != policy.expected_policy_sha256:
+        reasons.push("policy_mismatch")
+    if receipt.subject_hash != candidate_subject_hash:
+        reasons.push("subject_mismatch")
+    if receipt.input_closure_digest != expected_input_closure_digest:
+        reasons.push("input_closure_mismatch")
+    if receipt.negative_deps_digest != expected_negative_deps_digest:
+        reasons.push("negative_deps_mismatch")
+    if receipt.selected_properties_count <= 0:
+        reasons.push("zero_selected_properties")
+    if policy.require_complete_scope and not receipt.completion_exhaustive:
+        reasons.push("incomplete_scope")
+
+    match receipt.outcome:
+        case ScopedProviderOutcomeV1.PassedWithinScope:
+            if not reasons.is_empty():
+                return ScopedQualificationDecisionV1(
+                    admitted: false,
+                    retained_violation: false,
+                    resulting_status: FormalStatus.Stale,
+                    reused_original_run_id: receipt.original_run_id,
+                    reasons: reasons
+                )
+            # LEAN-04: A finite scoped pass never auto-promotes to ModelProven or ArtifactVerified.
+            return ScopedQualificationDecisionV1(
+                admitted: true,
+                retained_violation: false,
+                resulting_status: FormalStatus.Specified,
+                reused_original_run_id: receipt.original_run_id,
+                reasons: []
+            )
+        case ScopedProviderOutcomeV1.Unsupported:
+            reasons.push("unsupported")
+            return ScopedQualificationDecisionV1(false, false, FormalStatus.Unsupported, receipt.original_run_id, reasons)
+        case ScopedProviderOutcomeV1.Unavailable | ScopedProviderOutcomeV1.Timeout | ScopedProviderOutcomeV1.ResourceExhausted | ScopedProviderOutcomeV1.Cancelled | ScopedProviderOutcomeV1.ToolError | ScopedProviderOutcomeV1.Inconclusive | ScopedProviderOutcomeV1.NotRun | ScopedProviderOutcomeV1.InvalidModel | ScopedProviderOutcomeV1.Violated:
+            reasons.push("outcome:" + receipt.outcome.name())
+            return ScopedQualificationDecisionV1(false, false, FormalStatus.Failed, receipt.original_run_id, reasons)

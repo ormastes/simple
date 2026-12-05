@@ -152,7 +152,20 @@ pub(crate) fn instantiate_class(
     // same-named overload whose fields do. Only rescues constructions that would
     // otherwise fail, so it cannot change the result of an already-valid literal.
     let class_def = pick_fitting_class_def(class_name, class_def, args);
-    if std::env::var("SIMPLE_DBG_COLLISION").is_ok() {
+    // A class renamed to its owner-exact symbol (same-named classes of several
+    // flattened modules) names its instances by that symbol, so method dispatch
+    // on the instance reaches this owner's bodies from any module.
+    let owner_exact_name;
+    let class_name: &str = if class_def.name != class_name
+        && class_def.name.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX)
+    {
+        owner_exact_name = class_def.name.clone();
+        &owner_exact_name
+    } else {
+        class_name
+    };
+    static DBG_COLLISION_INST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DBG_COLLISION_INST.get_or_init(|| std::env::var("SIMPLE_DBG_COLLISION").is_ok()) {
         eprintln!(
             "[DBG INST] call_name={} picked_def={} def_fields=[{}] args=[{}]",
             class_name,
@@ -298,7 +311,7 @@ pub(crate) fn instantiate_class(
                     .get("self")
                     .cloned()
                     .unwrap_or_else(|| Value::aggregate(class_name.to_string(), fields, class_def.is_value_type))),
-                Err(CompileError::TryError(val)) => Ok(*val),
+                Err(CompileError::TryError(val) | CompileError::ArmReturn(val)) => Ok(*val),
                 Err(e) => Err(e),
             };
 
@@ -343,7 +356,7 @@ pub(crate) fn instantiate_class(
             enums,
             impl_methods,
         ) {
-            Ok(_) | Err(CompileError::TryError(_)) => {}
+            Ok(_) | Err(CompileError::TryError(_) | CompileError::ArmReturn(_)) => {}
             Err(e) => return Err(e),
         }
 
@@ -453,7 +466,8 @@ pub(crate) fn instantiate_class(
                     ctx = ctx.with_note(format!("available fields: {}", fields_list));
                 }
 
-                if std::env::var("SIMPLE_DBG_COLLISION").is_ok() {
+                static DBG_COLLISION_INST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DBG_COLLISION_INST.get_or_init(|| std::env::var("SIMPLE_DBG_COLLISION").is_ok()) {
                     eprintln!(
                         "[DBG CONSTRUCT-ERR] call_name={} picked_def={} missing_field={} def_fields=[{}]",
                         class_name,
@@ -468,7 +482,11 @@ pub(crate) fn instantiate_class(
                     );
                 }
                 return Err(CompileError::semantic_with_context(
-                    format!("class `{}` has no field named `{}`", class_name, name),
+                    format!(
+                        "class `{}` has no field named `{}`",
+                        crate::interpreter::flatten_owner_source_name(&class_name),
+                        name
+                    ),
                     ctx,
                 ));
             }
@@ -609,7 +627,12 @@ fn noinit_named_type_default_depth(
         Type::Generic { name, .. } => name.as_str(),
         _ => return None,
     };
-    if let Some(enum_def) = enums.get(name) {
+    let enum_def_opt = enums
+        .get(name)
+        .cloned()
+        .or_else(|| crate::interpreter::owner_module_enum(name))
+        .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().get(name).cloned()));
+    if let Some(enum_def) = enum_def_opt {
         let first = enum_def.variants.first()?;
         if first.fields.as_ref().is_some_and(|f| !f.is_empty()) {
             return None;

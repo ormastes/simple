@@ -222,17 +222,22 @@ describe "capitalized type dialect lowers via alias arms":
         else:
             expect(false).to_equal(true)
 
-    it "does NOT shadow a user-declared type of the same name":
-        # THE ordering gate, the same rule the Map/HashMap/Set arms rely on.
-        # The alias arms sit AFTER the symbol lookup, not beside the primitive
-        # arms at the top of the match, precisely so a declared `Bool` still
-        # wins. Such a type really exists in the tree: `struct Bool: value:
-        # bool` in src/lib/*/ndarray/mod.spl (all three tiers), returned by
-        # `flat_bool(..) -> Bool` and `get_bool_at(..) -> Bool`. A top-level
-        # `case "Bool"` arm would silently retype those returns from the boxed
-        # struct to a primitive bool. This example fails if the arms are ever
-        # hoisted.
-        val source = "struct Bool:\n    value: bool\n\nfn flat_bool(linear: i64) -> Bool:\n    Bool(value: true)\n"
+    it "rejects shadowing a built-in type name like Bool while allowing non-builtin BoolVal":
+        # Owner decision 2026-11-29 (builtin_type_name_shadowing_is_an_undecided_language_question_2026-08-22):
+        # declaring `struct Bool:` is a compile error, while a distinct user
+        # name (`struct BoolVal:`, used by `std.ndarray`) lowers as Named.
+        val bad_source = "struct Bool:\n    value: bool\n\nfn flat_bool(linear: i64) -> Bool:\n    Bool(value: true)\n"
+        val bad_parsed = parse_full_frontend(bad_source, "nd_bad.spl", "nd_bad", Logger(level: 0))
+        var bad_lowering = HirLowering.with_filename("nd_bad.spl")
+        val _bad_hir = bad_lowering.lower_module(bad_parsed)
+
+        var saw_shadow_error = false
+        for e in bad_lowering.errors:
+            if e.message.contains("cannot declare struct `Bool`") and e.message.contains("built-in type name"):
+                saw_shadow_error = true
+        expect(saw_shadow_error).to_equal(true)
+
+        val source = "struct BoolVal:\n    value: bool\n\nfn flat_bool(linear: i64) -> BoolVal:\n    BoolVal(value: true)\n"
         val parsed = parse_full_frontend(source, "nd.spl", "nd", Logger(level: 0))
         var lowering = HirLowering.with_filename("nd.spl")
         val hir = lowering.lower_module(parsed)
@@ -241,7 +246,6 @@ describe "capitalized type dialect lowers via alias arms":
 
         if val fn_id = hir.symbols.lookup("flat_bool"):
             val fn_ = hir.functions[fn_id]
-            # Must be the declared struct (Named), NOT HirTypeKind.Bool.
             match fn_.return_type.kind:
                 case Named(_, _):
                     expect(true).to_equal(true)

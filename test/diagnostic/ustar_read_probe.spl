@@ -1,0 +1,58 @@
+use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+
+fn main() -> i64:
+    val path = "metadata/large-prefix-for-package-members-that-require-the-ustar-prefix-field-and-cannot-fit-in-the-name-field/tool"
+    val encoded = match ustar_write([UstarFile(path: path, mode: 493, data: [0u8, 128u8, 255u8])], 2048):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL writer: {reason}"
+            return 1
+    print "USTAR writer returned prefix fixture"
+    val entries = match ustar_read(encoded, 2048, 1):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL reader: {reason}"
+            return 1
+    print "USTAR reader returned entries"
+    if entries.len() != 1:
+        print "FAIL member count"
+        return 1
+    val member = entries[0]
+    if member.path != path or member.mode != 493 or member.data.len() != 3:
+        print "FAIL member identity or mode"
+        return 1
+    val payload: [u8] = member.data
+    if payload[0] != 0u8 or payload[1] != 128u8 or payload[2] != 255u8:
+        print "FAIL member binary bytes"
+        return 1
+    print "USTAR roundtrip preserved member data"
+    match ustar_read(encoded, 2048, 0):
+        case Err(_): pass
+        case Ok(_):
+            print "FAIL member limit bypassed"
+            return 1
+    var corrupt: [u8] = [120u8]
+    var index = 1
+    while index < 2048:
+        corrupt.push(encoded[index])
+        index = index + 1
+    match ustar_read(corrupt, 2048, 1):
+        case Err(reason):
+            if reason != "USTAR header checksum mismatch":
+                print "FAIL unexpected corruption result: {reason}"
+                return 1
+        case Ok(_):
+            print "FAIL corrupted header accepted"
+            return 1
+    var truncated: [u8] = []
+    index = 0
+    while index < 1536:
+        truncated.push(encoded[index])
+        index = index + 1
+    match ustar_read(truncated, 2048, 1):
+        case Err(_): pass
+        case Ok(_):
+            print "FAIL truncated terminator accepted"
+            return 1
+    print "PASS USTAR prefix, mode, binary payload, bounds, and checksum"
+    0

@@ -1,0 +1,214 @@
+# AUTHORED_UNRUN: focused real codec composition fixtures, no native qualification claim.
+"""
+Bounded package archive streaming and canonical member layout.
+
+## Overview
+
+The fixture verifies the same packed bytes through buffered and incremental
+integrity readers. No registry authority or filesystem activation is implied.
+
+## Examples
+
+Run the focused scenario file with an admitted FullCLI and `--mode=interpreter --assert-ran`.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_stream_integrity_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use app.pkg.archive.{PackageArchiveLimits, encode_package_archive, decode_verified_package_archive}
+use app.pkg.archive_integrity.{package_bytes_sha256, package_members_with_integrity, validate_package_archive_integrity, INTEGRITY_SCHEMA}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep, PackageArchiveStreamError}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveWriterV1}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_write}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.compress.gzip.{gzip_compress}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+fn _stream_test_limits() -> PackageArchiveLimits:
+    PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 4096, files: 2)
+
+fn _consume_archive(wire: [u8]) -> Result<[u8], PackageArchiveStreamError>:
+    var stream = PackageArchiveStream.create(_stream_test_limits(), 1024)?
+    var offset = 0
+    var eof = false
+    var starts = 0
+    var ends = 0
+    var payload: [u8] = []
+    while true:
+        match stream.pull()?:
+            case PackageArchiveStreamStep.NeedInput:
+                if offset < wire.len():
+                    stream.feed([wire[offset]])?
+                    offset = offset + 1
+                elif not eof:
+                    stream.finish_input()?
+                    eof = true
+                else:
+                    panic("Archive requested input after EOF")
+            case PackageArchiveStreamStep.Events(events):
+                for event in events:
+                    match event:
+                        case UstarStreamEvent.Start(header):
+                            expect(header.path).to_equal("lib/binary")
+                            expect(header.size).to_equal(4)
+                            starts = starts + 1
+                        case UstarStreamEvent.Data(bytes):
+                            for byte in bytes: payload.push(byte)
+                        case UstarStreamEvent.End:
+                            ends = ends + 1
+            case PackageArchiveStreamStep.Finished(receipt):
+                expect(eof).to_be(true)
+                expect(starts).to_equal(1)
+                expect(ends).to_equal(1)
+                expect(receipt.files).to_equal(1)
+                expect(receipt.compressed_bytes).to_equal(wire.len())
+                expect(receipt.expanded_bytes).to_equal(2048)
+                expect(stream.pull().is_err()).to_be(true)
+                return Ok(payload)
+
+describe "bounded gzip to USTAR composition":
+    it "preserves binary payload under one-byte compressed splits and completes only at EOF":
+        val tar = ustar_write([UstarFile(path: "lib/binary", mode: 420,
+            data: [0u8,255u8,128u8,1u8])], 4096).unwrap()
+        expect(_consume_archive(gzip_compress(tar)).unwrap()).to_equal([0u8,255u8,128u8,1u8])
+
+    it "refuses a valid gzip whose tar terminator is corrupt after provisional events":
+        var tar = ustar_write([UstarFile(path: "lib/binary", mode: 420,
+            data: [0u8,255u8,128u8,1u8])], 4096).unwrap()
+        tar[1536] = 1u8
+        expect(_consume_archive(gzip_compress(tar)).is_err()).to_be(true)
+
+    it "enforces accepted compressed bytes and preserves the first terminal failure":
+        val limits = PackageArchiveLimits(compressed_bytes: 18, expanded_bytes: 1024, files: 0)
+        var stream = PackageArchiveStream.create(limits, 0).unwrap()
+        var oversized: [u8] = []
+        for index in 0..19: oversized.push(0u8)
+        expect(stream.feed(oversized).unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
+        expect(stream.feed([]).unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
+        expect(stream.finish_input().unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
+        expect(stream.pull().unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
+
+fn _stream_descriptor() -> text:
+    val package = {"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.fixture"),
+        "name": SdnValue.String("@test/stream"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}
+    sdn_encode_canonical(SdnValue.Dict({"package": SdnValue.Dict(package),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"),
+            "compression": SdnValue.String("gzip")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})}))
+
+@allow(primitive_api) # reason: exact fixture compressed byte count in the selected archive receipt
+fn _stream_selection(digest: text, length: i64) -> PackageArchiveSelection:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/stream", version: "1.0.0", kind: "library")
+    val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)
+    val candidate = PackageArchiveCandidate(sha256: digest, length: length, variant: variant)
+    PackageArchiveSelection(identity: identity, sidecar_sha256: "b".repeat(64), artifact: candidate)
+
+fn _stream_descriptor_with_suffix(suffix: text) -> Result<(), text>:
+    val selection = _stream_selection("a".repeat(64), 4096)
+    var verifier: PackageIntegrityStreamV1 = PackageIntegrityStreamV1.create(selection, selection)?
+    val bytes = text_to_bytes_linear(_stream_descriptor() + suffix)
+    verifier.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "metadata/package.sdn", mode: 420, size: bytes.len())))?
+    verifier.accept(UstarStreamEvent.Data(bytes))?
+    verifier.accept(UstarStreamEvent.End)
+
+describe "streamed package descriptor canonical bytes":
+    it "accepts the exact descriptor with and without the packer's terminal LF":
+        expect(_stream_descriptor_with_suffix("").is_ok()).to_be(true)
+        expect(_stream_descriptor_with_suffix("\n").is_ok()).to_be(true)
+
+    it "refuses any additional descriptor whitespace":
+        for suffix in ["\n\n", "\r\n", " "]:
+            expect(_stream_descriptor_with_suffix(suffix).is_err()).to_be(true)
+
+fn _member_layout_limits() -> PackageArchiveLimits:
+    PackageArchiveLimits(compressed_bytes: 16384, expanded_bytes: 8192, files: 4)
+
+fn _member_layout_input() -> [UstarFile]:
+    [UstarFile(path: "metadata/package.sdn", mode: 420, data: text_to_bytes_linear(_stream_descriptor())),
+        UstarFile(path: "lib/z.bin", mode: 420, data: [0u8,255u8]),
+        UstarFile(path: "lib/a.bin", mode: 493, data: [128u8,1u8])]
+
+fn _verify_buffered_member_layout(wire: [u8]) -> Result<(), text>:
+    val decoded = decode_verified_package_archive(wire, package_bytes_sha256(wire)?, _member_layout_limits())?
+    validate_package_archive_integrity(decoded)
+
+fn _verify_streamed_member_layout(wire: [u8]) -> Result<(), text>:
+    val selection = _stream_selection(package_bytes_sha256(wire)?, wire.len())
+    var integrity = PackageIntegrityStreamV1.create(selection, selection)?
+    var decoder = PackageArchiveStream.create(_member_layout_limits(), 8192).unwrap()
+    var offset = 0
+    var eof = false
+    while true:
+        match decoder.pull():
+            case Err(_): return Err("Package stream decode refused")
+            case Ok(PackageArchiveStreamStep.NeedInput):
+                if offset < wire.len():
+                    # Exercise split byte delivery through the real gzip/USTAR decoder.
+                    if decoder.feed([wire[offset]]).is_err(): return Err("Package input refused")
+                    offset = offset + 1
+                elif not eof:
+                    if decoder.finish_input().is_err(): return Err("Package EOF refused")
+                    eof = true
+                else: return Err("Package requested bytes after EOF")
+            case Ok(PackageArchiveStreamStep.Events(events)):
+                for event in events: integrity.accept(event)?
+            case Ok(PackageArchiveStreamStep.Finished(receipt)):
+                integrity.finish(receipt)?
+                return Ok(())
+
+describe "canonical package writers and compatible bounded v1 readers":
+    it "validates a packed archive with sorted regular payload in both readers":
+        step("Pack reverse-ordered input using the production encoder")
+        val wire = encode_package_archive(_member_layout_input(), _member_layout_limits()).unwrap()
+        step("Verify its exact digest and integrity with the buffered reader")
+        expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+        step("Verify the same compressed bytes through the incremental reader")
+        expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
+
+    it "reads established v1 noncanonical payload order consistently":
+        val files = package_members_with_integrity(_member_layout_input()).unwrap()
+        step("Encode regular USTAR members in reverse payload order with the original integrity table")
+        val wire = gzip_compress(ustar_write([files[0], files[1], files[3], files[2]], 8192).unwrap())
+        step("Verify the historical layout without weakening exact payload hashes")
+        expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+        expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
+
+    it "reads historical descriptor permissions while requiring canonical mode for new writes":
+        val files = package_members_with_integrity(_member_layout_input()).unwrap()
+        step("Encode an established v1 descriptor with a historical regular-file permission mode")
+        val other = UstarFile(path: files[0].path, mode: 493, data: files[0].data)
+        val wire = gzip_compress(ustar_write([other, files[1], files[2], files[3]], 8192).unwrap())
+        step("Verify historical bytes in both readers")
+        expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+        expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
+        step("Refuse to create new archives with that descriptor mode")
+        expect(encode_package_archive([other, files[2], files[3]], _member_layout_limits()).unwrap_err()).to_contain("mode 0644")
+        var writer = PackageStoredArchiveWriterV1.create(_member_layout_limits()).unwrap()
+        writer.start().unwrap()
+        expect(writer.begin_entry(UstarEntryHeader(path: other.path, mode: other.mode,
+            size: other.data.len())).unwrap_err()).to_contain("mode 0644")
+
+    it "reads historical ordinary metadata payload but reserves metadata for new packing":
+        val input = _member_layout_input()
+        val notes = UstarFile(path: "metadata/notes.txt", mode: 420, data: [1u8])
+        step("Construct the historical regular-file archive with the exact ordinary payload hash")
+        val entries = SdnValue.Dict({"metadata/notes.txt": SdnValue.String(package_bytes_sha256(notes.data).unwrap())})
+        val table = SdnValue.Dict({"schema": SdnValue.String(INTEGRITY_SCHEMA), "files": entries})
+        val integrity = UstarFile(path: "metadata/integrity.sdn", mode: 420,
+            data: text_to_bytes_linear(sdn_encode_canonical(table)))
+        val wire = gzip_compress(ustar_write([input[0], integrity, notes], 8192).unwrap())
+        step("Confirm that both readers preserve established v1 compatibility")
+        expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+        expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
+        step("Request a package whose ordinary payload occupies the reserved metadata namespace")
+        expect(encode_package_archive([input[0], notes], _member_layout_limits()).unwrap_err()).to_contain("reserved metadata directory")

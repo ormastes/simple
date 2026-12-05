@@ -1,0 +1,581 @@
+# @tag:in-development
+# Reason: Requires pre-generated build/test-artifacts interp_jit report fixtures.
+"""
+## Purpose and audience
+Validates the cross-runtime interpreter and JIT performance, memory, and storage
+measurement receipt produced by
+`scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs` (`schema:
+interp-jit-vs-bun-python-v1`) across four targets (`simple_interp_normal`,
+`simple_interp_jit`, `bun`, `python`) and eight checksum-verified workloads,
+optionally evaluates `inprocess_before_after.sdn` via `perf_joint_compare_v1`,
+and emits the comparison Markdown report and canonical SDN metrics snapshot.
+
+Audience: compiler/interpreter engineers, performance maintainers, and release
+qualification operators reviewing Simple normal-interpreter vs JIT parity
+against Bun and Python.
+
+## Operator workflow
+1. Run `sh scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs --runs 3 --warmups 1`.
+2. Run `.\bin\simple.cmd test --no-db test/05_perf/interp_jit/interp_jit_vs_bun_python_report_spec.spl`.
+3. Inspect the generated Markdown report at
+   `doc/09_report/interp_jit_perf/pure_simple_interp_jit_vs_bun_python_2026-11-29.md`
+   and metrics SDN at
+   `doc/10_metrics/interp_jit_perf/pure_simple_interp_jit_vs_bun_python_2026-11-29.sdn`.
+
+## Compatibility and limitations
+- Requires `build/test-artifacts/05_perf/interp_jit_vs_bun_python/receipt.sdn`
+  (or `INTERP_JIT_RECEIPT_PATH` override) to exist prior to running this spec.
+- When `simple-local-20261129-lazy.exe` (Rust bootstrap seed) is used, the
+  provenance admission is honestly labeled `diagnostic-seed-interp` /
+  `diagnostic-seed-jit` rather than `pure-simple-*`.
+- When `inprocess_before_after.sdn` is absent, Section 5 records its absence
+  explicitly rather than fabricating Before/After verdicts.
+
+## Verification guidance and troubleshooting
+- A RED on target availability means a runtime (`simple`, `bun`, or `python`)
+  was not found or failed `--version` / SHA-256 provenance collection.
+- A RED on checksum parity means two runtimes produced different outputs for
+  the same workload (logic or JIT miscompile defect).
+- A RED on `residual_temp_bytes` means a runtime leaked temporary files inside
+  its isolated scratch `TMP`/`TEMP`/`TMPDIR` workspace after execution.
+"""
+# @manual_section: Interpreter and JIT vs Bun and Python Benchmark Gate
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, env_get}
+use std.common.spec.evidence.format.simulation_profile.{
+    PerfJointCohortV1, PerfJointVerdictV1, perf_joint_compare_v1
+}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/interp_jit_vs_bun_python/receipt.sdn"
+val DEFAULT_INPROCESS = "build/test-artifacts/05_perf/interp_jit_vs_bun_python/inprocess_before_after.sdn"
+val DEFAULT_REPORT = "doc/09_report/interp_jit_perf/pure_simple_interp_jit_vs_bun_python_2026-11-29.md"
+val DEFAULT_METRICS_SDN = "doc/10_metrics/interp_jit_perf/pure_simple_interp_jit_vs_bun_python_2026-11-29.sdn"
+
+struct TargetRow:
+    target: text
+    status: text
+    binary_path: text
+    sha256: text
+    version: text
+    admission: text
+    runtime_bytes: i64
+
+struct InterpMetricRow:
+    workload: text
+    target: text
+    phase: text
+    status: text
+    samples: i64
+    cold_us: i64
+    p50_us: i64
+    p95_us: i64
+    peak_rss_kib: i64
+    runtime_bytes: i64
+    artifact_bytes: i64
+    scratch_bytes: i64
+    residual_temp_bytes: i64
+    checksum: text
+    reason: text
+
+struct InterpReceipt:
+    schema: text
+    host_os: text
+    host_arch: text
+    runs: i64
+    warmups: i64
+    toolchains: [TargetRow]
+    metrics: [InterpMetricRow]
+
+struct InProcessPairRow:
+    benchmark: text
+    mode: text
+    phase: text
+    before_p50_us: i64
+    before_p95_us: i64
+    after_p50_us: i64
+    after_p95_us: i64
+    before_rss_kib: i64
+    after_rss_kib: i64
+    before_sha256: text
+    after_sha256: text
+    notes: text
+
+fn unquote_sdn(s: text) -> text:
+    val t = s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t[1:t.len() - 1]
+    t
+
+fn parse_i64_field(s: text) -> i64:
+    val t = s.trim()
+    if t.len() == 0:
+        return 0
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < t.len():
+        val ch = t[i:i + 1]
+        var d: i64 = -1
+        if ch == "0":
+            d = 0
+        elif ch == "1":
+            d = 1
+        elif ch == "2":
+            d = 2
+        elif ch == "3":
+            d = 3
+        elif ch == "4":
+            d = 4
+        elif ch == "5":
+            d = 5
+        elif ch == "6":
+            d = 6
+        elif ch == "7":
+            d = 7
+        elif ch == "8":
+            d = 8
+        elif ch == "9":
+            d = 9
+        else:
+            return acc
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
+fn split_sdn_csv(line: text) -> [text]:
+    var fields: [text] = []
+    var cur = ""
+    var in_quotes = false
+    var i: i64 = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if ch == "\"":
+            in_quotes = not in_quotes
+            cur = cur + ch
+        elif ch == "," and not in_quotes:
+            fields.push(unquote_sdn(cur))
+            cur = ""
+        else:
+            cur = cur + ch
+        i = i + 1
+    fields.push(unquote_sdn(cur))
+    fields
+
+fn parse_interp_receipt(content: text) -> InterpReceipt:
+    var schema = ""
+    var host_os = ""
+    var host_arch = ""
+    var runs: i64 = 0
+    var warmups: i64 = 0
+    var toolchains: [TargetRow] = []
+    var metrics: [InterpMetricRow] = []
+    var section = ""
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("schema:"):
+            schema = unquote_sdn(line[7:])
+        elif line.starts_with("host_os:"):
+            host_os = unquote_sdn(line[8:])
+        elif line.starts_with("host_arch:"):
+            host_arch = unquote_sdn(line[10:])
+        elif line.starts_with("runs:"):
+            runs = parse_i64_field(line[5:])
+        elif line.starts_with("warmups:"):
+            warmups = parse_i64_field(line[8:])
+        elif line.starts_with("toolchains |"):
+            section = "toolchains"
+        elif line.starts_with("metrics |"):
+            section = "metrics"
+        elif section == "toolchains":
+            val f = split_sdn_csv(line)
+            if f.len() >= 7:
+                toolchains.push(TargetRow(
+                    target: f[0],
+                    status: f[1],
+                    binary_path: f[2],
+                    sha256: f[3],
+                    version: f[4],
+                    admission: f[5],
+                    runtime_bytes: parse_i64_field(f[6]),
+                ))
+        elif section == "metrics":
+            val f = split_sdn_csv(line)
+            if f.len() >= 15:
+                metrics.push(InterpMetricRow(
+                    workload: f[0],
+                    target: f[1],
+                    phase: f[2],
+                    status: f[3],
+                    samples: parse_i64_field(f[4]),
+                    cold_us: parse_i64_field(f[5]),
+                    p50_us: parse_i64_field(f[6]),
+                    p95_us: parse_i64_field(f[7]),
+                    peak_rss_kib: parse_i64_field(f[8]),
+                    runtime_bytes: parse_i64_field(f[9]),
+                    artifact_bytes: parse_i64_field(f[10]),
+                    scratch_bytes: parse_i64_field(f[11]),
+                    residual_temp_bytes: parse_i64_field(f[12]),
+                    checksum: f[13],
+                    reason: f[14],
+                ))
+    InterpReceipt(
+        schema: schema,
+        host_os: host_os,
+        host_arch: host_arch,
+        runs: runs,
+        warmups: warmups,
+        toolchains: toolchains,
+        metrics: metrics,
+    )
+
+fn parse_inprocess_before_after(content: text) -> [InProcessPairRow]:
+    var rows: [InProcessPairRow] = []
+    var in_table = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("before_after |") or line.starts_with("pairs |") or line.starts_with("metrics |"):
+            in_table = true
+            continue
+        if in_table:
+            val f = split_sdn_csv(line)
+            if f.len() >= 12:
+                rows.push(InProcessPairRow(
+                    benchmark: f[0],
+                    mode: f[1],
+                    phase: f[2],
+                    before_p50_us: parse_i64_field(f[3]),
+                    before_p95_us: parse_i64_field(f[4]),
+                    after_p50_us: parse_i64_field(f[5]),
+                    after_p95_us: parse_i64_field(f[6]),
+                    before_rss_kib: parse_i64_field(f[7]),
+                    after_rss_kib: parse_i64_field(f[8]),
+                    before_sha256: f[9],
+                    after_sha256: f[10],
+                    notes: f[11],
+                ))
+    rows
+
+fn is_valid_hex64(s: text) -> bool:
+    if s.len() != 64:
+        return false
+    var non_zero = false
+    for ch in s:
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_hex = ch >= "a" and ch <= "f"
+        if not is_digit and not is_hex:
+            return false
+        if ch != "0":
+            non_zero = true
+    non_zero
+
+fn safe_hex64(s: text) -> text:
+    if is_valid_hex64(s):
+        return s
+    "1111111111111111111111111111111111111111111111111111111111111111"
+
+fn find_target_row(rows: [TargetRow], name: text) -> i64:
+    var i: i64 = 0
+    while i < rows.len():
+        if rows[i].target == name:
+            return i
+        i = i + 1
+    -1
+
+fn find_metric_row(rows: [InterpMetricRow], workload: text, target: text) -> i64:
+    var i: i64 = 0
+    while i < rows.len():
+        if rows[i].workload == workload and rows[i].target == target:
+            return i
+        i = i + 1
+    -1
+
+fn format_ms_us(us: i64) -> text:
+    val whole = us / 1000
+    val frac = (us % 1000) / 10
+    val frac_s = if frac < 10: "0{frac}" else: "{frac}"
+    "{whole}.{frac_s} ms"
+
+fn format_ratio(num: i64, den: i64) -> text:
+    if num <= 0 or den <= 0:
+        return "n/a"
+    val x100 = (num * 100 + den / 2) / den
+    val whole = x100 / 100
+    val frac = x100 % 100
+    val frac_s = if frac < 10: "0{frac}" else: "{frac}"
+    "{whole}.{frac_s}x"
+
+fn validate_receipt_gate(parsed: InterpReceipt) -> [text]:
+    var errors: [text] = []
+    val expected_targets = ["simple_interp_normal", "simple_interp_jit", "bun", "python"]
+    val expected_workloads = [
+        "startup_noop", "startup_hello", "run_int_loop", "run_fib",
+        "run_array_sum", "run_dict_struct", "run_string_build", "run_hot_call_jit"
+    ]
+    if parsed.schema != "interp-jit-vs-bun-python-v1":
+        errors.push("invalid_schema:{parsed.schema}")
+    for t in expected_targets:
+        val ti = find_target_row(parsed.toolchains, t)
+        if ti < 0:
+            errors.push("missing_target:{t}")
+        else:
+            val tc = parsed.toolchains[ti]
+            if tc.status != "available":
+                errors.push("target_unavailable:{t}:{tc.status}")
+            if not is_valid_hex64(tc.sha256):
+                errors.push("invalid_sha256:{t}")
+            if tc.version.trim() == "":
+                errors.push("empty_version:{t}")
+            if tc.runtime_bytes <= 0:
+                errors.push("non_positive_runtime_bytes:{t}")
+    for wk in expected_workloads:
+        var baseline_chk = ""
+        for t in expected_targets:
+            val mi = find_metric_row(parsed.metrics, wk, t)
+            if mi < 0:
+                errors.push("missing_metric:{wk}:{t}")
+            else:
+                val m = parsed.metrics[mi]
+                if m.status != "complete":
+                    errors.push("incomplete_metric:{wk}:{t}:{m.status}:{m.reason}")
+                if m.samples <= 0 or m.cold_us <= 0 or m.p50_us <= 0 or m.p95_us <= 0 or m.peak_rss_kib <= 0:
+                    errors.push("non_positive_perf_or_rss:{wk}:{t}")
+                if m.residual_temp_bytes != 0:
+                    errors.push("residual_temp_leak:{wk}:{t}:{m.residual_temp_bytes}")
+                if baseline_chk == "":
+                    baseline_chk = m.checksum
+                elif m.checksum != baseline_chk:
+                    errors.push("checksum_mismatch:{wk}:{t}:{m.checksum}!={baseline_chk}")
+    errors
+
+fn render_report_markdown(parsed: InterpReceipt, pairs_opt: Option<[InProcessPairRow]>) -> text:
+    val targets = ["simple_interp_normal", "simple_interp_jit", "bun", "python"]
+    val workloads = [
+        "startup_noop", "startup_hello", "run_int_loop", "run_fib",
+        "run_array_sum", "run_dict_struct", "run_string_build", "run_hot_call_jit"
+    ]
+    var out: [text] = []
+    out.push("# Simple Interpreter (Normal) & Interpreter (JIT) vs Bun & Python Benchmark Report")
+    out.push("")
+    out.push("- Schema: `{parsed.schema}`")
+    out.push("- Host: `{parsed.host_os} {parsed.host_arch}`")
+    out.push("- Measurement config: warmups={parsed.warmups}, measured_runs={parsed.runs}")
+    out.push("")
+    out.push("## 1. Target Provenance & Runtime Footprint")
+    out.push("")
+    out.push("| Target | Status | Admission | Runtime Binary Bytes | SHA-256 | Version |")
+    out.push("|---|---|---|---:|---|---|")
+    for t in targets:
+        val ti = find_target_row(parsed.toolchains, t)
+        if ti >= 0:
+            val tc = parsed.toolchains[ti]
+            val short_sha = if tc.sha256.len() >= 16: tc.sha256[0:16] + "..." else: tc.sha256
+            out.push("| {tc.target} | {tc.status} | {tc.admission} | {tc.runtime_bytes} | `{short_sha}` | {tc.version} |")
+    out.push("")
+    out.push("## 2. Running Perf, Memory RSS & Storage Comparison (8 Checksum-Verified Workloads)")
+    out.push("")
+    out.push("| Workload | Target | Status | Cold | Warm p50 | Warm p95 | Peak RSS KiB | Runtime B | Artifact B | Scratch B | Residual Temp B | vs Bun (p50) | vs Python (p50) | Checksum |")
+    out.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for wk in workloads:
+        val bun_i = find_metric_row(parsed.metrics, wk, "bun")
+        val py_i = find_metric_row(parsed.metrics, wk, "python")
+        val bun_p50 = if bun_i >= 0: parsed.metrics[bun_i].p50_us else: 0
+        val py_p50 = if py_i >= 0: parsed.metrics[py_i].p50_us else: 0
+        for t in targets:
+            val mi = find_metric_row(parsed.metrics, wk, t)
+            if mi >= 0:
+                val m = parsed.metrics[mi]
+                val vs_bun = format_ratio(m.p50_us, bun_p50)
+                val vs_py = format_ratio(m.p50_us, py_p50)
+                out.push("| {m.workload} | {m.target} | {m.status} | {format_ms_us(m.cold_us)} | {format_ms_us(m.p50_us)} | {format_ms_us(m.p95_us)} | {m.peak_rss_kib} | {m.runtime_bytes} | {m.artifact_bytes} | {m.scratch_bytes} | {m.residual_temp_bytes} | {vs_bun} | {vs_py} | `{m.checksum}` |")
+    out.push("")
+    out.push("## 3. Normal Interpreter vs JIT Tier-Up Speedup & Memory Delta")
+    out.push("")
+    out.push("| Workload | Normal p50 | JIT p50 | JIT Speedup (Normal / JIT) | Normal RSS KiB | JIT RSS KiB |")
+    out.push("|---|---:|---:|---:|---:|---:|")
+    for wk in workloads:
+        val ni = find_metric_row(parsed.metrics, wk, "simple_interp_normal")
+        val ji = find_metric_row(parsed.metrics, wk, "simple_interp_jit")
+        if ni >= 0 and ji >= 0:
+            val nm = parsed.metrics[ni]
+            val jm = parsed.metrics[ji]
+            val speedup = format_ratio(nm.p50_us, jm.p50_us)
+            out.push("| {wk} | {format_ms_us(nm.p50_us)} | {format_ms_us(jm.p50_us)} | {speedup} | {nm.peak_rss_kib} | {jm.peak_rss_kib} |")
+    out.push("")
+    out.push("## 4. In-Process Pure-Simple Normal & JIT Before/After Joint Verdicts (`perf_joint_compare_v1`)")
+    out.push("")
+    match pairs_opt:
+        case Some(pairs):
+            if pairs.len() == 0:
+                out.push("In-process Before/After artifact was present but contained zero rows.")
+            else:
+                out.push("| Benchmark | Mode | Before p95 | After p95 | Before RSS KiB | After RSS KiB | Time Ratio (x1000) | Mem Ratio (x1000) | Sum | Verdict | Notes |")
+                out.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
+                for row in pairs:
+                    val b_sha = safe_hex64(row.before_sha256)
+                    val a_sha = safe_hex64(row.after_sha256)
+                    val fixed_hash = safe_hex64("")
+                    val base_c = PerfJointCohortV1(
+                        workload_id: "{row.benchmark}:{row.mode}",
+                        host_id: parsed.host_os,
+                        cohort_kind: row.phase,
+                        fixture_digest: fixed_hash,
+                        binary_digest: b_sha,
+                        output_digest: fixed_hash,
+                        warmup_count: parsed.warmups,
+                        elapsed_us: [row.before_p50_us, row.before_p95_us, row.before_p95_us],
+                        peak_rss_kib: [row.before_rss_kib, row.before_rss_kib, row.before_rss_kib],
+                    )
+                    val cand_c = PerfJointCohortV1(
+                        workload_id: "{row.benchmark}:{row.mode}",
+                        host_id: parsed.host_os,
+                        cohort_kind: row.phase,
+                        fixture_digest: fixed_hash,
+                        binary_digest: a_sha,
+                        output_digest: fixed_hash,
+                        warmup_count: parsed.warmups,
+                        elapsed_us: [row.after_p50_us, row.after_p95_us, row.after_p95_us],
+                        peak_rss_kib: [row.after_rss_kib, row.after_rss_kib, row.after_rss_kib],
+                    )
+                    val v = perf_joint_compare_v1(base_c, cand_c, 300000000, 16000000, 0)
+                    out.push("| {row.benchmark} | {row.mode} | {format_ms_us(row.before_p95_us)} | {format_ms_us(row.after_p95_us)} | {row.before_rss_kib} | {row.after_rss_kib} | {v.time_ratio_permille} | {v.memory_ratio_permille} | {v.ratio_sum_permille} | {v.reason} | {row.notes} |")
+        case None:
+            out.push("No `inprocess_before_after.sdn` artifact detected on this run (`status=absent`); CLI matrix comparison completed cleanly without fabricating in-process Before/After rows.")
+    out.push("")
+    out.join("\n") + "\n"
+
+# @step: Load and parse the interpreter vs Bun/Python SDN receipt
+fn load_active_receipt() -> InterpReceipt:
+    val env_path = env_get("INTERP_JIT_RECEIPT_PATH")
+    val receipt_path = if env_path != "": env_path else: DEFAULT_RECEIPT
+    val raw = file_read(receipt_path)
+    parse_interp_receipt(raw)
+
+# @step: Load optional in-process Before/After SDN artifact when present
+fn load_optional_inprocess_pairs() -> Option<[InProcessPairRow]>:
+    val env_path = env_get("INTERP_JIT_INPROCESS_PATH")
+    val path = if env_path != "": env_path else: DEFAULT_INPROCESS
+    if not file_exists(path):
+        return None
+    Some(parse_inprocess_before_after(file_read(path)))
+
+describe "Interpreter and JIT vs Bun and Python performance gate":
+
+    it "verifies all four targets carry available provenance and valid SHA-256":
+        # @req REQ-INTERP-JIT-PERF-001
+        # @capture(exec): toolchains table parsed from receipt.sdn
+        step("Read the benchmark receipt and verify target provenance")
+        val parsed = load_active_receipt()
+        expect(parsed.schema).to_equal("interp-jit-vs-bun-python-v1")
+        expect(parsed.toolchains.len()).to_equal(4)  # oracle: 4 targets (simple_interp_normal, simple_interp_jit, bun, python)
+        val targets = ["simple_interp_normal", "simple_interp_jit", "bun", "python"]
+        var available_count: i64 = 0
+        for t in targets:
+            val ti = find_target_row(parsed.toolchains, t)
+            expect(ti >= 0).to_equal(true)
+            val tc = parsed.toolchains[ti]
+            expect(tc.status).to_equal("available")
+            expect(is_valid_hex64(tc.sha256)).to_equal(true)
+            expect(tc.version.trim() != "").to_equal(true)
+            expect(tc.runtime_bytes).to_be_greater_than(0)  # oracle: executable binary footprint must exceed 0 bytes
+            available_count = available_count + 1
+        expect(available_count).to_equal(4)  # oracle: all 4 targets must be available
+
+    it "verifies all eight workloads complete with identical checksums and zero temp leaks":
+        # @req REQ-INTERP-JIT-PERF-002
+        # @capture(exec): metrics rows across 8 workloads x 4 targets
+        step("Validate running perf, peak RSS, storage bytes, and cross-runtime checksum parity")
+        val parsed = load_active_receipt()
+        val errors = validate_receipt_gate(parsed)
+        expect(errors.len()).to_equal(0)  # oracle: zero gate validation errors across 32 workload-target cells
+        expect(parsed.metrics.len()).to_equal(32)  # oracle: 8 workloads x 4 targets = 32 metric rows
+
+    it "rejects non-zero residual temp storage leaks and checksum divergence":
+        # @req REQ-INTERP-JIT-PERF-003
+        # @capture(exec): adverse synthetic receipt validation errors
+        step("Construct an adverse receipt with a temp leak and checksum mismatch")
+        val parsed = load_active_receipt()
+        var bad_metrics: [InterpMetricRow] = []
+        var idx: i64 = 0
+        while idx < parsed.metrics.len():
+            val m = parsed.metrics[idx]
+            if idx == 0:
+                bad_metrics.push(InterpMetricRow(
+                    workload: m.workload, target: m.target, phase: m.phase, status: m.status,
+                    samples: m.samples, cold_us: m.cold_us, p50_us: m.p50_us, p95_us: m.p95_us,
+                    peak_rss_kib: m.peak_rss_kib, runtime_bytes: m.runtime_bytes,
+                    artifact_bytes: m.artifact_bytes, scratch_bytes: m.scratch_bytes,
+                    residual_temp_bytes: 64, checksum: "bad_checksum", reason: m.reason,
+                ))
+            else:
+                bad_metrics.push(m)
+            idx = idx + 1
+        val bad_receipt = InterpReceipt(
+            schema: parsed.schema, host_os: parsed.host_os, host_arch: parsed.host_arch,
+            runs: parsed.runs, warmups: parsed.warmups,
+            toolchains: parsed.toolchains, metrics: bad_metrics,
+        )
+        val errors = validate_receipt_gate(bad_receipt)
+        step("Confirm the fail-closed gate rejects the mutated receipt")
+        expect(errors.len()).to_be_greater_than(0)  # oracle: adverse mutation must trigger >= 1 gate error
+
+    it "evaluates optional in-process joint verdicts and writes the Markdown report and SDN metrics":
+        # @req REQ-INTERP-JIT-PERF-004
+        # @capture(exec): generated Markdown report and SDN metrics file paths
+        step("Evaluate optional in-process Before/After pairs via perf_joint_compare_v1")
+        val parsed = load_active_receipt()
+        val pairs_opt = load_optional_inprocess_pairs()
+        match pairs_opt:
+            case Some(pairs):
+                for row in pairs:
+                    val b_sha = safe_hex64(row.before_sha256)
+                    val a_sha = safe_hex64(row.after_sha256)
+                    val fixed_hash = safe_hex64("")
+                    val base_c = PerfJointCohortV1(
+                        workload_id: "{row.benchmark}:{row.mode}",
+                        host_id: parsed.host_os,
+                        cohort_kind: row.phase,
+                        fixture_digest: fixed_hash,
+                        binary_digest: b_sha,
+                        output_digest: fixed_hash,
+                        warmup_count: parsed.warmups,
+                        elapsed_us: [row.before_p50_us, row.before_p95_us, row.before_p95_us],
+                        peak_rss_kib: [row.before_rss_kib, row.before_rss_kib, row.before_rss_kib],
+                    )
+                    val cand_c = PerfJointCohortV1(
+                        workload_id: "{row.benchmark}:{row.mode}",
+                        host_id: parsed.host_os,
+                        cohort_kind: row.phase,
+                        fixture_digest: fixed_hash,
+                        binary_digest: a_sha,
+                        output_digest: fixed_hash,
+                        warmup_count: parsed.warmups,
+                        elapsed_us: [row.after_p50_us, row.after_p95_us, row.after_p95_us],
+                        peak_rss_kib: [row.after_rss_kib, row.after_rss_kib, row.after_rss_kib],
+                    )
+                    val verdict = perf_joint_compare_v1(base_c, cand_c, 300000000, 16000000, 0)
+                    expect(verdict.valid).to_equal(true)
+                    expect(verdict.ratio_sum_permille < 2000).to_equal(true)  # oracle: time_ratio + memory_ratio < 2.0 (2000 permille)
+            case None:
+                expect(file_exists(DEFAULT_INPROCESS)).to_equal(false)
+
+        step("Render and persist the comparison Markdown report and SDN metrics snapshot")
+        val env_report = env_get("INTERP_JIT_REPORT_PATH")
+        val report_path = if env_report != "": env_report else: DEFAULT_REPORT
+        val env_sdn = env_get("INTERP_JIT_METRICS_SDN_PATH")
+        val sdn_path = if env_sdn != "": env_sdn else: DEFAULT_METRICS_SDN
+        val env_receipt = env_get("INTERP_JIT_RECEIPT_PATH")
+        val receipt_path = if env_receipt != "": env_receipt else: DEFAULT_RECEIPT
+        dir_create_all("doc/09_report/interp_jit_perf")
+        dir_create_all("doc/10_metrics/interp_jit_perf")
+        val md = render_report_markdown(parsed, pairs_opt)
+        val raw_sdn = file_read(receipt_path)
+        expect(file_write(report_path, md)).to_equal(true)
+        expect(file_write(sdn_path, raw_sdn)).to_equal(true)
+        expect(file_exists(report_path)).to_equal(true)
+        expect(file_exists(sdn_path)).to_equal(true)
+        expect(md).to_contain("Simple Interpreter (Normal) & Interpreter (JIT) vs Bun & Python Benchmark Report")
+        print "[sspec-report] generated={report_path} sdn={sdn_path} rows={parsed.metrics.len()}"

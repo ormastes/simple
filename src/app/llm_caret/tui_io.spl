@@ -4,6 +4,7 @@
 # reaches terminal and stdin owners. Tests can provide a CaretIo made from
 # deterministic functions without declaring app-leaf runtime externs.
 
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use std.tui.terminal.{
     TerminalSize, terminal_get_size,
     terminal_enter_raw_mode, terminal_exit_raw_mode,
@@ -42,6 +43,10 @@ struct CaretIo:
 var PRODUCTION_RAW_ACQUIRED = false
 var PRODUCTION_ALT_ACQUIRED = false
 var PRODUCTION_CURSOR_HIDDEN = false
+var PRODUCTION_LAST_COLS: i64 = -1
+var PRODUCTION_LAST_ROWS: i64 = -1
+
+val READ_BYTE_RESIZE: i64 = -2
 
 struct CaretTerminalResult:
     ok: bool
@@ -65,7 +70,18 @@ fn _production_is_tty() -> bool:
 
 fn _production_terminal_size() -> TerminalSize:
     terminal_resize_pending()
-    terminal_get_size()
+    val sz = terminal_get_size()
+    PRODUCTION_LAST_COLS = sz.cols
+    PRODUCTION_LAST_ROWS = sz.rows
+    sz
+
+fn _production_resize_changed() -> bool:
+    if terminal_resize_pending():
+        return true
+    val sz = terminal_get_size()
+    if PRODUCTION_LAST_COLS > 0 and (sz.cols != PRODUCTION_LAST_COLS or sz.rows != PRODUCTION_LAST_ROWS):
+        return true
+    false
 
 fn _production_enter_raw() -> bool:
     if not terminal_install_recovery():
@@ -142,9 +158,13 @@ fn _production_read_byte() -> i64:
         return terminal_read_byte()
     var instant_empty = 0
     while PRODUCTION_INPUT_AT >= PRODUCTION_INPUT.len():
+        if _production_resize_changed():
+            return READ_BYTE_RESIZE
         val before = time_now_monotonic_ms()
         if _production_fill_input(200):
             instant_empty = 0
+        elif _production_resize_changed():
+            return READ_BYTE_RESIZE
         elif time_now_monotonic_ms() - before < 5:
             instant_empty = instant_empty + 1
             if instant_empty >= _PRODUCTION_MAX_INSTANT_EMPTY_READS:
@@ -186,4 +206,4 @@ fn production_caret_io() -> CaretIo:
         emit: _production_emit
     )
 
-export caret_terminal_ok, production_caret_io, CaretIo, CaretLoopResult, CaretTerminalResult
+export caret_terminal_ok, production_caret_io, CaretIo, CaretLoopResult, CaretTerminalResult, READ_BYTE_RESIZE

@@ -37,6 +37,7 @@ use compiler.common.cache_contract.three_payload_compile_v2.{
 }
 use compiler.common.cache_contract.three_payload_worker_v1.{
     ThreePayloadWorkerPolicyV1, ThreePayloadWorkerResultV1,
+    ThreePayloadReadReceiptV1,
     three_payload_worker_result_encode_v1,
     three_payload_worker_result_valid_v1
 }
@@ -57,7 +58,22 @@ use compiler.common.cache_contract.three_payload_execution_v3.{
 use compiler.common.cache_contract.canonical_cache_codec_v1.{
     canonical_public_summary_encode_v1
 }
-use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticCoverageV1}
+use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
+    SemanticCoverageV1, SemanticQueryReadManifestV1, SemanticQueryKeyV1,
+    SemanticQueryReadV1
+}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.core.ast.{ast_prepare_persistent_owner_v1}
+use compiler.core.parser.{par_had_error_get, par_had_error_mirror_get, par_had_error_mirror_clear}
+use compiler.frontend.frontend.{parse_full_frontend_target_receipted_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules, module_surfaces_retained_alignment}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.types.type_infer.typed_module_owner_v1.{hm_infer_owned_typed_module_v1, HmTypedModuleLimitsV1}
 use compiler.driver.cache.closure.three_payload_closure_packer_v2.{
     PreparedThreePayloadV2, prepared_attempt_validate_live_v1,
     verify_prepared_three_payload_v2
@@ -599,6 +615,14 @@ fn _issuer_dimension_index_v2(value: SemanticScopeDimensionV1) -> i64:
         case MacroCtfeLookup: 3
         case BodyDependencyClosure: 4
 
+fn _issuer_dimension_name_v2(value: SemanticScopeDimensionV1) -> text:
+    match value:
+        case DeclarationsReexports: "DeclarationsReexports"
+        case TraitCandidatesCoherence: "TraitCandidatesCoherence"
+        case AspectCandidatesOrdering: "AspectCandidatesOrdering"
+        case MacroCtfeLookup: "MacroCtfeLookup"
+        case BodyDependencyClosure: "BodyDependencyClosure"
+
 fn _issuer_candidate_v2(
     attempt: _SemanticScopeLiveAttemptV2,
     projection: SemanticScopeIssuerEvidenceProjectionV2,
@@ -667,8 +691,8 @@ fn _pin_shape_matches_attempt_v2(
     pins: VerifiedGenerationPinSnapshotV1,
     direct_pin: DirectReadPinV1,
 ) -> bool:
-    if (direct_pin.pin_id == "" or direct_pin.pin_id.to_i64().is_none() or
-            direct_pin.pin_id.to_i64().unwrap() <= 0 or
+    val pin_handle = direct_pin.pin_id.to_i64() ?? 0
+    if (direct_pin.pin_id == "" or pin_handle <= 0 or
             direct_pin.reader_admission_epoch < 0 or
             direct_pin.reader_admission_epoch % 2 != 0 or
             direct_pin.created_monotonic < 0 or
@@ -740,11 +764,11 @@ fn _base_ports_current_v2(
 fn _summary_set_digest_v2(
     summaries: [SemanticScopePublicSummaryBindingV1],
 ) -> text:
-    var canonical = "simple.semantic-scope.summary-set.v1\n"
+    var parts: [text] = ["simple.semantic-scope.summary-set.v1\n"]
     for summary in summaries:
-        canonical = canonical + summary.object_digest + "\u0000" +
-            summary.profile_digest + "\n"
-    sha256_text(canonical)
+        parts.push(summary.object_digest + "\u0000" +
+            summary.profile_digest + "\n")
+    sha256_text(parts.join(""))
 
 fn _add_dependency_enumeration_size_v2(
     budget: _SemanticScopeRetainedBudgetV2,
@@ -1009,28 +1033,28 @@ fn _next_free_slot_v2(attempts: [_SemanticScopeLiveAttemptV2]) -> i64:
     -1
 
 fn _issuer_set_digest_v3(attempt: _SemanticScopeLiveAttemptV2) -> text:
-    var canonical = "simple.compiler.three-payload.issuer-set.v3\n"
+    var parts: [text] = ["simple.compiler.three-payload.issuer-set.v3\n"]
     for slot in attempt.issuers:
         val issued = match slot.issued:
             case Some(value): value
             case None: return ""
-        canonical = canonical + slot.dimension.to_string() + "\u0000" +
+        parts.push(_issuer_dimension_name_v2(slot.dimension) + "\u0000" +
             issued.candidate.contribution_digest + "\u0000" +
             issued.issuer_instance_digest + "\u0000" +
             issued.issuer_generation.to_string() + "\u0000" +
-            issued.authority_serial.to_string() + "\n"
-    sha256_text(canonical)
+            issued.authority_serial.to_string() + "\n")
+    sha256_text(parts.join(""))
 
 fn _body_set_digest_v3(attempt: _SemanticScopeLiveAttemptV2) -> text:
     val enumeration = attempt.binding.dependency_enumeration
-    var canonical = "simple.compiler.three-payload.body-set.v3\n"
+    var parts: [text] = ["simple.compiler.three-payload.body-set.v3\n"]
     for digest in enumeration.body_object_digests:
-        canonical = canonical + digest.len().to_string() + ":" + digest + "\n"
+        parts.push(digest.len().to_string() + ":" + digest + "\n")
     for edge in enumeration.edges:
-        canonical = canonical + edge.body_object_digest + "\u0000" +
+        parts.push(edge.body_object_digest + "\u0000" +
             edge.caller_name.len().to_string() + ":" + edge.caller_name + "\u0000" +
-            edge.callee_name.len().to_string() + ":" + edge.callee_name + "\n"
-    sha256_text(canonical)
+            edge.callee_name.len().to_string() + ":" + edge.callee_name + "\n")
+    sha256_text(parts.join(""))
 
 fn _parser_profile_digest_v3(attempt: _SemanticScopeLiveAttemptV2) -> text:
     sha256_text(THREE_PAYLOAD_PARSE_EXECUTOR_PROFILE_V3 + "\u0000" +
@@ -1754,17 +1778,19 @@ impl SemanticScopeLiveOwnerV2:
                 issuer_instance_digest: issued.issuer_instance_digest,
                 issuer_generation: issued.issuer_generation,
                 authority_serial: issued.authority_serial))
-        var canonical = "simple.cache.semantic-completeness.seal.v1\n" +
-            self.attempts[index].identity.binding_digest + "\n" +
-            self.attempts[index].identity.manifest_digest + "\n" +
-            self.attempts[index].binding.attempt_seal_digest + "\n" +
+        var parts: [text] = [
+            "simple.cache.semantic-completeness.seal.v1\n",
+            self.attempts[index].identity.binding_digest + "\n",
+            self.attempts[index].identity.manifest_digest + "\n",
+            self.attempts[index].binding.attempt_seal_digest + "\n",
             self.attempts[index].binding.dependency_enumeration.enumeration_digest + "\n"
+        ]
         for projection in projections:
-            canonical = canonical + projection.contribution_digest + "\u0000" +
+            parts.push(projection.contribution_digest + "\u0000" +
                 projection.issuer_instance_digest + "\u0000" +
                 projection.issuer_generation.to_string() + "\u0000" +
-                projection.authority_serial.to_string() + "\n"
-        val exact_seal_digest = sha256_text(canonical)
+                projection.authority_serial.to_string() + "\n")
+        val exact_seal_digest = sha256_text(parts.join(""))
         val grant_serial = self.next_grant_serial
         var prospective = self.attempts[index]
         prospective.attempt_state = SemanticScopeAttemptStateV2.Sealed
@@ -2136,18 +2162,276 @@ impl SemanticScopeLiveOwnerV2:
                 _ = self._fail_three_payload_execution_v3(index)
                 Err(error)
 
+    me _complete_three_payload_compile_v3(
+        index: i64,
+        evidence: ThreePayloadPhysicalFileEvidenceV1,
+    ) -> Result<VerifiedThreePayloadCompiledResultV3,
+                ThreePayloadFallbackV1>:
+        self._attempt_live_at_v2(index)?
+        _ = self._attempt_accounted_bytes_v2(index)?
+        val attempt = self.attempts[index]
+        val binding = match attempt.execution_v3_binding:
+            case Some(value): value
+            case None: return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val policy = match attempt.worker_policy:
+            case Some(value): value
+            case None: return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val limits = ThreePayloadExecutionLimitsV3(
+            max_read_bytes: policy.max_read_bytes,
+            max_decode_bytes: policy.max_decode_bytes,
+            max_decoded_sections: policy.max_decoded_sections)
+        if not self._issuer_rows_current_v2(index):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val current_binding = _execution_binding_v3(self.owner_instance_identity,
+            self.close_epoch, attempt, attempt.run_serial, limits)?
+        val binding_digest = three_payload_execution_binding_digest_v3(binding)
+        if (attempt.execution_v3_state != ThreePayloadExecutionStateV3.Running or
+                binding_digest == "" or binding_digest !=
+                    three_payload_execution_binding_digest_v3(current_binding) or
+                evidence.prepared_snapshot != attempt.prepared):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val physical = three_payload_physical_receipt_project_v3(evidence)
+        if not three_payload_physical_read_receipt_valid_v3(physical):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.CorruptPayload)
+        val source = match validated_utf8_bytes_to_text_linear(
+                evidence.prepared_snapshot.source_bytes):
+            case Ok(value): value
+            case Err(_):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(ThreePayloadFallbackV1.CorruptPayload)
+        if source.trim() == "":
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+        val src_sha = sha256_text(source)
+        if src_sha != evidence.prepared_snapshot.seal.source_digest:
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.CorruptPayload)
+        val mod_name = "three_payload_unit_" + attempt.slot.to_string()
+        val src_path = mod_name + ".spl"
+        ast_prepare_persistent_owner_v1()
+        par_had_error_mirror_clear()
+        val parsed_res = parse_full_frontend_target_receipted_v1(source, src_path,
+            mod_name, Logger(level: 0), src_path, src_sha, "x86_64-unknown-linux-gnu")
+        if parsed_res.is_err() or par_had_error_get() or par_had_error_mirror_get():
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+        val (parsed_mod, _cfg_receipt) = parsed_res.unwrap()
+        var modules: Dict<text, ParserModule> = {}
+        modules[mod_name] = parsed_mod
+        val sources: [SourceFile] = [SourceFile(path: src_path, authored_path: src_path,
+            content: source, module_name: mod_name)]
+        val extracted = module_surfaces_from_modules(modules, sources)
+        if extracted.is_err():
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+        val surfaces = extracted.unwrap()
+        if not module_surfaces_retained_alignment(surfaces):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        var lowering = hirlowering_for_module(src_path, surfaces)
+        lowering.use_explicit_semantic_policy()
+        val hir = lowering.lower_module(parsed_mod)
+        if lowering.errors.len() > 0:
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+        val checked = collect_module_typecheck_receipt_v1(mod_name, hir,
+            TypecheckPassSeverity.Deny)
+        if checked.errors.len() > 0:
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+        val hm_owned = hm_infer_owned_typed_module_v1(hir, HmTypedModuleLimitsV1(
+            max_functions: 64, max_nodes: 4096, max_depth: 32, max_work: 1000000))
+        val fn_count = if hm_owned.is_ok(): hm_owned.unwrap().annotated_functions else: hir.functions.len()
+
+        # Recheck pin expiry/revocation, writer roots, cancellation, issuers,
+        # and complete binding immediately before the CompileComplete mutation.
+        match self._attempt_live_at_v2(index):
+            case Ok(_): pass
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        match self._attempt_accounted_bytes_v2(index):
+            case Ok(_): pass
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        if not self._issuer_rows_current_v2(index):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val final_attempt = self.attempts[index]
+        val final_policy = match final_attempt.worker_policy:
+            case Some(value): value
+            case None:
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val final_limits = ThreePayloadExecutionLimitsV3(
+            max_read_bytes: final_policy.max_read_bytes,
+            max_decode_bytes: final_policy.max_decode_bytes,
+            max_decoded_sections: final_policy.max_decoded_sections)
+        val final_binding = match _execution_binding_v3(
+                self.owner_instance_identity, self.close_epoch, final_attempt,
+                final_attempt.run_serial, final_limits):
+            case Ok(value): value
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        if (final_attempt.execution_v3_state !=
+                    ThreePayloadExecutionStateV3.Running or
+                three_payload_execution_binding_digest_v3(final_binding) !=
+                    binding_digest or
+                evidence.prepared_snapshot != final_attempt.prepared):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val summary_object_digest = sha256_text(
+            "simple.compiler.three-payload.compiled-summary.v3|" + binding_digest + "|" +
+            src_sha + "|" + fn_count.to_string())
+        val diagnostic_object_digest = sha256_text(
+            "simple.compiler.three-payload.compiled-diag.v3|" + binding_digest + "|" +
+            checked.warnings.len().to_string())
+        val portable_object_set_digest = sha256_text(
+            "simple.compiler.three-payload.compiled-portable.v3|" + binding_digest + "|" +
+            final_attempt.binding.dependency_enumeration.enumeration_digest)
+        val result_manifest_digest = sha256_text(
+            "simple.compiler.three-payload.compiled-manifest.v3|" + binding_digest + "|" +
+            summary_object_digest + "|" + diagnostic_object_digest + "|" +
+            portable_object_set_digest)
+        val receipt_digest = sha256_text(
+            "simple.compiler.three-payload.compiled-receipt.v3|" +
+            _parse_receipt_digest_v3(binding_digest, evidence, physical) + "|" +
+            result_manifest_digest)
+        val projection = ThreePayloadCompiledResultProjectionV3(
+            execution_binding_digest: binding_digest,
+            result_manifest_digest: result_manifest_digest,
+            summary_object_digest: summary_object_digest,
+            diagnostic_object_digest: diagnostic_object_digest,
+            portable_object_set_digest: portable_object_set_digest,
+            receipt_digest: receipt_digest)
+        if not three_payload_compiled_result_projection_valid_v3(projection):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.CorruptPayload)
+        val compiled_consumer_param = sha256_text(
+            "simple.compiler.three-payload.compiled-consumer.v3|" +
+            final_attempt.binding.module_id + "|" + src_sha + "|" +
+            final_attempt.identity.semantic_rules_digest)
+        val compiled_content_fp = sha256_text(
+            "simple.compiler.three-payload.compiled-content.v3|" +
+            src_sha + "|" + fn_count.to_string() + "|" +
+            checked.warnings.len().to_string())
+        val compiled_witness_fp = sha256_text(
+            "simple.compiler.three-payload.compiled-witness.v3|" +
+            src_sha + "|" + evidence.prepared_snapshot.seal.init_tld_digest)
+        val consumer_key = SemanticQueryKeyV1(
+            kind: "obj.emit",
+            stable_entity_id: final_attempt.binding.module_id,
+            semantic_profile_digest: final_attempt.identity.semantic_rules_digest,
+            parameter_digest: compiled_consumer_param)
+        val producer_key = SemanticQueryKeyV1(
+            kind: "tldr.symbolic",
+            stable_entity_id: final_attempt.binding.module_id,
+            semantic_profile_digest: final_attempt.identity.semantic_rules_digest,
+            parameter_digest: final_attempt.binding.query_domain_digest)
+        val compiled_read = SemanticQueryReadV1(
+            producer: producer_key,
+            consumer: consumer_key,
+            facet: "membership:typed-hir",
+            ordinal: 0,
+            consumed_fingerprint: compiled_content_fp,
+            witness_digest: compiled_witness_fp,
+            partition_id: final_attempt.binding.module_id,
+            completeness: SemanticCoverageV1.Complete)
+        val query_reads = SemanticQueryReadManifestV1(
+            schema: 1,
+            consumer: consumer_key,
+            ordered_reads: [compiled_read])
+        val peak_decode = if evidence.confined.logical_receipt.largest_declared_decode_bytes <= evidence.physical.successful_file_read_bytes:
+            evidence.confined.logical_receipt.largest_declared_decode_bytes
+        else:
+            evidence.physical.successful_file_read_bytes
+        val read_receipt = ThreePayloadReadReceiptV1(
+            input_identity: evidence.confined.logical_receipt.input_identity,
+            executor_digest: final_policy.executor_digest,
+            distinct_source: evidence.physical.distinct_source,
+            distinct_prior: evidence.physical.distinct_prior,
+            distinct_init: evidence.physical.distinct_init,
+            external_input_count: evidence.physical.external_file_reads,
+            rr_input_count: evidence.physical.rr_file_reads,
+            open_calls: evidence.physical.successful_bounded_facade_read_operations,
+            read_calls: evidence.physical.successful_bounded_facade_read_operations,
+            read_bytes: evidence.physical.successful_file_read_bytes,
+            decoded_sections: physical.decoded_sections,
+            peak_decode_bytes: if peak_decode >= 0: peak_decode else: 0,
+            denied_io_attempts: 0)
+        val worker_result = ThreePayloadWorkerResultV1(
+            input_identity: evidence.confined.logical_receipt.input_identity,
+            new_summary_digest: summary_object_digest,
+            query_reads: query_reads,
+            portable_refs: [],
+            diagnostic_digest: diagnostic_object_digest,
+            read_receipt: read_receipt)
+        if not three_payload_worker_result_valid_v1(worker_result):
+            _ = self._fail_three_payload_execution_v3(index)
+            return Err(ThreePayloadFallbackV1.CorruptPayload)
+        var prospective = final_attempt
+        prospective.execution_v3_state =
+            ThreePayloadExecutionStateV3.CompileComplete
+        prospective.worker_state = SemanticScopeWorkerStateV2.ResultReady
+        prospective.prepared = evidence.prepared_snapshot
+        prospective.execution_v3_compiled_projection = Some(projection)
+        prospective.worker_result = Some(worker_result)
+        val next = match self._prospective_attempt_bytes_v2(index, prospective):
+            case Ok(value): value
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        self.attempts[index].execution_v3_state =
+            ThreePayloadExecutionStateV3.CompileComplete
+        self.attempts[index].worker_state = SemanticScopeWorkerStateV2.ResultReady
+        self.attempts[index].prepared = evidence.prepared_snapshot
+        self.attempts[index].execution_v3_compiled_projection = Some(projection)
+        self.attempts[index].worker_result = Some(worker_result)
+        self._commit_attempt_bytes_v2(index, next)
+        Ok(VerifiedThreePayloadCompiledResultV3(
+            owner_instance_identity: self.owner_instance_identity,
+            slot: final_attempt.slot,
+            session_serial: final_attempt.session_serial,
+            grant_serial: final_attempt.grant_serial,
+            run_serial: final_attempt.run_serial,
+            execution_binding_digest: binding_digest))
+
     pub me execute_three_payload_compile_v3(
         grant: LiveSemanticCompletenessV2,
         files: ThreePayloadPhysicalFileSetV1,
         limits: ThreePayloadExecutionLimitsV3,
     ) -> Result<VerifiedThreePayloadCompiledResultV3,
                 ThreePayloadFallbackV1>:
-        # No owner-retained parser-state profile or complete semantic pipeline
-        # exists yet.  Therefore this port refuses before reserve and cannot
-        # manufacture a summary, diagnostic, or execution receipt.
         if not three_payload_compiled_execution_available_v3():
             return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
-        Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        val index = self._reserve_three_payload_execution_v3(grant, limits)?
+        match self._begin_three_payload_execution_v3(index):
+            case Ok(_): pass
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        val attempt = self.attempts[index]
+        val policy = match attempt.worker_policy:
+            case Some(value): value
+            case None:
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val evidence = match read_three_payload_physical_files_v1(files,
+                attempt.prepared, attempt.prepared.seal, policy):
+            case Ok(value): value
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                return Err(error)
+        match self._complete_three_payload_compile_v3(index, evidence):
+            case Ok(value): Ok(value)
+            case Err(error):
+                _ = self._fail_three_payload_execution_v3(index)
+                Err(error)
 
     pub me three_payload_parse_preflight_projection_v3(
         verified: VerifiedThreePayloadParsePreflightV3,
@@ -2260,6 +2544,47 @@ impl SemanticScopeLiveOwnerV2:
                 prepared != attempt.prepared):
             return Err(ThreePayloadFallbackV1.CorruptPayload)
         Ok(())
+
+    pub me reserve_admitted_worker_v2(
+        grant: LiveSemanticCompletenessV2,
+        files: ThreePayloadPhysicalFileSetV1,
+        prepared: PreparedThreePayloadV2,
+        policy: ThreePayloadWorkerPolicyV1,
+    ) -> Result<AdmittedThreePayloadWorkerV2, ThreePayloadFallbackV1>:
+        self.validate_worker_admission_v2(grant, prepared, policy)?
+        val index = self._attempt_index_for_grant_v2(grant)
+        if index < 0:
+            return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        val evidence = read_three_payload_physical_files_v1(files, prepared,
+            prepared.seal, policy)?
+        self._attempt_live_at_v2(index)?
+        _ = self._attempt_accounted_bytes_v2(index)?
+        val attempt = self.attempts[index]
+        if (attempt.attempt_state != SemanticScopeAttemptStateV2.Sealed or
+                attempt.worker_state != SemanticScopeWorkerStateV2.Unreserved or
+                not self._issuer_rows_current_v2(index) or
+                evidence.prepared_snapshot != attempt.prepared):
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        if self.next_run_serial == 0u64 or
+                self.next_run_serial == 0xffffffffffffffffu64:
+            return Err(ThreePayloadFallbackV1.BoundsExceeded)
+        val run_serial = self.next_run_serial
+        var prospective = attempt
+        prospective.worker_state = SemanticScopeWorkerStateV2.Reserved
+        prospective.worker_policy = Some(policy)
+        prospective.run_serial = run_serial
+        val next = self._prospective_attempt_bytes_v2(index, prospective)?
+        self.attempts[index].worker_state = SemanticScopeWorkerStateV2.Reserved
+        self.attempts[index].worker_policy = Some(policy)
+        self.attempts[index].run_serial = run_serial
+        self.next_run_serial = run_serial + 1u64
+        self._commit_attempt_bytes_v2(index, next)
+        Ok(AdmittedThreePayloadWorkerV2(
+            owner_instance_identity: self.owner_instance_identity,
+            slot: attempt.slot,
+            session_serial: attempt.session_serial,
+            grant_serial: attempt.grant_serial,
+            run_serial: run_serial))
 
     # Result projection is owner-checked and read-only.  It revalidates the
     # reader pin, writer, cancellation epoch and all five issuer revisions;

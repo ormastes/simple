@@ -15,20 +15,26 @@ use compiler.mir_opt.mod.{OptLevel}
 use compiler.interp.interpreter.llvm.tools.*
 use compiler.backend.io_compat.{backend_shell_tuple}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
-    file_is_regular_no_follow, file_size_raw, file_read_text}
-use std.nogc_sync_mut.io_runtime.{file_write_bytes}
+    file_is_regular_no_follow, file_size_raw, file_read_text, secure_temp_dir_raw}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_write_bytes}
+use std.nogc_sync_mut.sffi.io.{file_write as llvm_native_write_text}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.path.{dirname}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.nogc_sync_mut.io_runtime.{process_run}
+use std.nogc_sync_mut.io_runtime.{host_os, process_run}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 
 # SFFI for reading files (object code + optimized IR)
 extern fn rt_file_read_bytes(path: text) -> [u8]?
+@unsafe(
+    reason: "runtime owns both packed arrays and copies the statically registered provider's object before release",
+    capabilities: [ffi],
+)
+extern fn spl_static_llvm_coff_baseline_object_v1(ir: [u8]) -> [u8]
 extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `?? ""` because unset == empty is the intended semantics
-extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 extern fn rt_secure_temp_dir(parent: text, prefix: text) -> text
 extern fn rt_file_publish_noreplace(staged_path: text, destination: text) -> i64
 
@@ -71,6 +77,29 @@ pub fn llvm_debug_artifact_paths() -> (text, text, text):
     """Current process's textual IR, bitcode, and object artifact paths."""
     val prefix = "{_get_temp_dir()}/simple_llvm_{getpid()}"
     ("{prefix}.ll", "{prefix}.bc", "{prefix}.o")
+
+## Publish complete LLVM IR through one synchronous native file owner.
+##
+## Paths use the host spelling; success requires both the writer's true return
+## and the expected UTF-8 file extent. This is not an atomic or durable write.
+## The empty-path example exercises the error contract without creating a file.
+##
+## ```simple
+## val result = llvm_write_ir_file_v1("", "; doctest\n")
+## assert result.is_err()
+## ```
+pub fn llvm_write_ir_file_v1(path: text, llvm_ir: text) -> Result<(), text>:
+    # LLVM IR can exceed the ordinary file text-session limit. This existing
+    # SFFI owner writes the full UTF-8 extent once, truncates, and closes. It
+    # does not retain write_at's path-keyed descriptor across module cleanup.
+    # Canonicalize at the same host boundary used by file_size_raw/file_delete.
+    val native_path = host_path_native(path)
+    val expected_bytes = llvm_ir.byte_len()
+    val wrote = llvm_native_write_text(native_path, llvm_ir)
+    val actual_bytes = file_size_raw(native_path)
+    if not wrote or actual_bytes != expected_bytes:
+        return Err("Failed to write LLVM IR to {native_path} (write_ok={wrote}, expected_utf8_bytes={expected_bytes}, actual_file_bytes={actual_bytes})")
+    Ok(())
 
 # ============================================================================
 # LLVM IR → Object Code Compilation (via llc CLI)
@@ -148,18 +177,39 @@ pub fn llvm_llc_object_argv_v1(config: LlvmTargetConfig, opt_level: Optimization
 
 pub fn llvm_clang_object_args(triple: text, cpu: text, has_features: bool,
         features: text, opt_flag: text, target_args: bool, obj_path: text,
-        input_path: text, abi: text = "") -> [text]:
+        input_path: text, abi: text = "", ir_level: OptimizationLevel = OptimizationLevel.None_) -> [text]:
     """clang equivalent of compile_ir_to_object_path's llc argv.
 
     Same CPU/feature/ABI arguments as llc. The opt level and --target are
     always passed: llc defaults to -O2 and the module's triple, clang to -O0
     and its own default target. -fPIC is dropped for Windows (COFF) targets.
     """
-    # -disable-llvm-passes keeps llc parity: codegen at opt_flag, no IR pipeline
-    # (llc -O2 never ran it; it would add per-module time/RSS the pool budgets
-    # were tuned without).
-    var args = ["-c", "-x", "ir", "-ffunction-sections", "-fdata-sections", opt_flag,
-        "-Xclang", "-disable-llvm-passes", "--target={triple}"]
+    # Hosted speed profiles need the IR pipeline for scalar promotion and
+    # constant propagation. Keep codegen-only behavior for bootstrap, debug,
+    # and other targets that have not opted into the hosted speed profile.
+    val hosted = triple.contains("windows") or triple.contains("linux") or triple.contains("darwin")
+    val optimize_ir = ir_level == OptimizationLevel.Speed or ir_level == OptimizationLevel.Standard or
+        ir_level == OptimizationLevel.Aggressive
+    var args = ["-c", "-x", "ir", "-ffunction-sections", "-fdata-sections", opt_flag]
+    val lto_env = (rt_env_get("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    if lto_env == "thin":
+        args.push("-flto=thin")
+    elif lto_env == "full":
+        args.push("-flto=full")
+    val dbg_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? "").trim().to_lower()
+    if dbg_env == "line-tables":
+        args.push("-gline-tables-only")
+    elif dbg_env == "minimal":
+        args.push("-g1")
+    elif dbg_env == "full":
+        args.push("-g")
+    val dbg_storage_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? "").trim().to_lower()
+    if dbg_storage_env == "split-dwarf" and not triple.contains("windows") and not triple.contains("darwin"):
+        args.push("-gsplit-dwarf")
+    if not hosted or not optimize_ir:
+        args.push("-Xclang")
+        args.push("-disable-llvm-passes")
+    args.push("--target={triple}")
     if not triple.contains("windows"):
         args.push("-fPIC")
     if triple.contains("windows-msvc"):
@@ -204,25 +254,61 @@ pub fn llvm_llc_not_found_message_v1(base_msg: text, probe_diag: text) -> text:
         return base_msg
     "{base_msg}\nTool probe detail: {detail}"
 
+pub fn llvm_combine_tool_probe_diagnostics_v1(llc_diag: text, clang_diag: text) -> text:
+    """Combine per-tool probe diagnostics without duplicating identical messages."""
+    val l = llc_diag.trim()
+    val c = clang_diag.trim()
+    if l != "" and c != "" and l != c:
+        return "{l}; {c}"
+    if l != "":
+        return l
+    c
+
+fn _llvm_is_gnu_clang_driver_v1(clang_path: text) -> bool:
+    if clang_path == "":
+        return false
+    val norm = clang_path.trim().replace("\\", "/").to_lower()
+    not norm.ends_with("/clang-cl") and not norm.ends_with("/clang-cl.exe") and norm != "clang-cl" and norm != "clang-cl.exe"
+
+fn _llvm_clang_needed_for_build_mode_v1() -> bool:
+    val lto_env = (rt_env_get("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    val dbg_storage_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? "").trim().to_lower()
+    val dbg_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? "").trim().to_lower()
+    lto_env == "thin" or lto_env == "full" or dbg_storage_env == "split-dwarf" or (dbg_env != "" and dbg_env != "none")
+
 fn _llvm_resolve_object_tools_v1() -> (text, text, text):
-    # Capture llc probe diagnostic before find_clang() clears or overwrites it.
-    val llc = llvm_object_llc_v1()
+    # Resolve clang once in non-strict mode (avoiding the prior double find_clang()
+    # probe per unit that doubled transient/absent miss counts on failure). In strict
+    # mode, keep admitted llc for plain builds unless LTO/split-dwarf/debug-info
+    # specifically requires a non-clang-cl clang driver.
+    val clang_needed = _llvm_clang_needed_for_build_mode_v1()
+    if not native_tool_strict_requested_v1() or clang_needed:
+        val clang = find_clang()
+        if clang != "" and (not native_tool_strict_requested_v1() or _llvm_is_gnu_clang_driver_v1(clang)):
+            return ("", clang, "")
+        if not native_tool_strict_requested_v1():
+            val clang_cached_diag = tool_probe_diagnostic_for_candidates(clang_probe_candidates())
+            val clang_probe_diag = if clang_cached_diag != "": clang_cached_diag else: last_tool_probe_diagnostic()
+            val llc = find_llc()
+            val llc_probe_diag = if llc == "": last_tool_probe_diagnostic() else: ""
+            if llc != "":
+                return (llc, "", "")
+            val llc_cached_diag = tool_probe_diagnostic_for_candidates(llc_probe_candidates())
+            val effective_llc_diag = if llc_cached_diag != "": llc_cached_diag else: llc_probe_diag
+            return ("", "", llvm_combine_tool_probe_diagnostics_v1(effective_llc_diag, clang_probe_diag))
+    val llc = find_llc()
     val llc_probe_diag = if llc == "": last_tool_probe_diagnostic() else: ""
-    val clang = if llc == "": find_clang() else: ""
-    var probe_diag = ""
-    if llc == "" and clang == "":
-        if llc_probe_diag != "":
-            probe_diag = llc_probe_diag
-        else:
-            probe_diag = last_tool_probe_diagnostic()
-    (llc, clang, probe_diag)
+    (llc, "", llc_probe_diag)
 
 pub fn llvm_object_llc_v1() -> text:
     """llc for IR -> object, or "" when clang is the tool (the default)."""
-    # Strict admission keeps its admitted llc: the strict `cc` role is the
-    # link driver and may be clang-cl, which does not take this argv.
-    if not native_tool_strict_requested_v1() and find_clang() != "":
-        return ""
+    # Strict admission keeps its admitted llc unless LTO/split-dwarf/debug-info
+    # needs a GNU-driver clang (non-clang-cl).
+    val clang_needed = _llvm_clang_needed_for_build_mode_v1()
+    if not native_tool_strict_requested_v1() or clang_needed:
+        val clang = find_clang()
+        if clang != "" and (not native_tool_strict_requested_v1() or _llvm_is_gnu_clang_driver_v1(clang)):
+            return ""
     find_llc()
 
 pub fn llvm_object_tool_for_v1(llc: text) -> text:
@@ -259,7 +345,8 @@ pub fn llvm_object_argv_v1(llc: text, config: LlvmTargetConfig,
     llvm_clang_object_args(config.triple.to_text(), cpu,
         config.features.len() > 0, config.to_feature_string(),
         llvm_llc_opt_flag(opt_level), direct_argv or not bootstrap_io,
-        obj_path, input_path, abi)
+        obj_path, input_path, abi,
+        if bootstrap_io: OptimizationLevel.None_ else: opt_level)
 
 fn extract_symbols_nm(obj_path: text) -> [CompiledSymbol]:
     """Extract defined symbols from an object file using nm.
@@ -388,9 +475,42 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
 
     Tries llc-18, llc-17, llc-16, llc in order (newer versions preferred).
     """
+    if llvm_ir.byte_len() == 0:
+        return Err("Cannot compile empty LLVM IR")
     val codegen_error = llvm_codegen_error_from_ir(llvm_ir)
     if codegen_error != "":
         return Err(codegen_error)
+    val bootstrap_io = env_get("SIMPLE_BOOTSTRAP") == "1"
+    if bootstrap_io and host_os() == "windows":
+        val last_obj = llvm_bootstrap_last_object_path()
+        if file_exists(last_obj):
+            if not file_delete(last_obj) and file_exists(last_obj):
+                return Err("Failed to clear previous bootstrap LLVM object at {last_obj}")
+        val stage = secure_temp_dir_raw(_get_temp_dir(), "simple-llvm-bootstrap")
+        if stage.len() <= 0:
+            return Err("Could not create private bootstrap LLVM staging directory")
+        val result = llvm_compile_ir_at_paths_v1(llvm_ir, config, opt_level, retain_target_arguments,
+            stage + "/module.ll", stage + "/module.bc", stage + "/module.o", true, true)
+        if result.is_ok():
+            if not file_copy(stage + "/module.o", last_obj):
+                return Err("Failed to retain bootstrap LLVM object at {last_obj}")
+            val keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") == "1"
+            val keep_ir = env_get("SIMPLE_KEEP_LLVM_IR") == "1"
+            val bitcode_debug = env_get("SIMPLE_LLVM_BITCODE_DEBUG") == "1"
+            if (keep_intermediates or keep_ir) and file_exists(stage + "/module.ll"):
+                val (ll_path, _bc_path, _obj_path) = llvm_debug_artifact_paths()
+                val _copied_ir = file_copy(stage + "/module.ll", ll_path)
+            if not keep_intermediates and not keep_ir and not bitcode_debug:
+                if not dir_remove(stage, true):
+                    print "[llvm-tools] Could not remove bootstrap temporary directory {stage}"
+        return result
+    val (ir_path, bitcode_path, obj_path) = llvm_debug_artifact_paths()
+    llvm_compile_ir_at_paths_v1(llvm_ir, config, opt_level, retain_target_arguments,
+        ir_path, bitcode_path, obj_path, bootstrap_io, false)
+
+fn llvm_compile_ir_at_paths_v1(llvm_ir: text, config: LlvmTargetConfig, opt_level: OptimizationLevel,
+        retain_target_arguments: bool, ir_path: text, bitcode_path: text, obj_path: text,
+        bootstrap_io: bool, fresh_stage: bool) -> Result<LlvmObjectCode, text>:
     # clang compiles the IR by default; llc only when no clang resolves.
     val (llc, clang, probe_diag) = _llvm_resolve_object_tools_v1()
     if llc == "" and clang == "":
@@ -407,27 +527,24 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
             probed,
             probe_diag
         ))
-    val (ir_path, bitcode_path, obj_path) = llvm_debug_artifact_paths()
-    if (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1":
+    if bootstrap_io:
         print "[llvm-tools] ir {ir_path}"
         print "[llvm-tools] obj {obj_path}"
 
     # Write IR to temp file
-    val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    var wrote_ir = false
     if bootstrap_io:
-        if file_exists(ir_path):
-            val _deleted_stale_ir = file_delete(ir_path)
-        print "[llvm-tools] write-at:start"
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
-        print "[llvm-tools] write-at:done"
-        wrote_ir = file_exists(ir_path)
-    else:
-        wrote_ir = file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
-        if bootstrap_io:
-            print "[llvm-tools] write-failed"
-        return Err("Failed to write LLVM IR to {ir_path}")
+        if not fresh_stage and file_exists(ir_path):
+            if not file_delete(ir_path) and file_exists(ir_path):
+                return Err("Failed to clear previous bootstrap LLVM IR at {ir_path}")
+        print "[llvm-tools] write-ir:start"
+    match llvm_write_ir_file_v1(ir_path, llvm_ir):
+        case Err(error):
+            if bootstrap_io:
+                print "[llvm-tools] write-failed"
+            return Err(error)
+        case Ok(_): ()
+    if bootstrap_io:
+        print "[llvm-tools] write-ir:done"
 
     # Optional pure-Simple diagnostic pipeline:
     # MIR -> textual .ll -> llvm-as .bc -> opt verify -> llc object.
@@ -470,6 +587,11 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
     var llc_out = ""
     var llc_err = ""
     var llc_code = 0
+    # A previous successful bootstrap attempt retains its object for diagnostics.
+    # Clear it before an invocation so a missing child cannot satisfy the gate.
+    if bootstrap_io and not fresh_stage and file_exists(obj_path):
+        if not file_delete(obj_path) and file_exists(obj_path):
+            return Err("Failed to clear previous bootstrap LLVM object at {obj_path}")
     val (direct_out, direct_err, direct_code) = process_run(tool, llc_args)
     llc_out = direct_out
     llc_err = direct_err
@@ -521,8 +643,25 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
             print "[llvm-tools] llc-no-object"
         return Err("llc produced no object file after retries: {obj_path}\nCommand: {cmd}")
 
+    # Read bytes before symbol extraction so LLVM bitcode LTO objects don't fail strict binutils nm checks.
+    val bytes = rt_file_read_bytes(obj_path)
+    val lto_env_obj = (rt_env_get("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    var is_bitcode_obj = false
+    if lto_env_obj == "thin" or lto_env_obj == "full":
+        if val peek_arr = bytes:
+            if peek_arr.len() >= 4:
+                val b0 = peek_arr[0]
+                val b1 = peek_arr[1]
+                val b2 = peek_arr[2]
+                val b3 = peek_arr[3]
+                is_bitcode_obj = (
+                    (b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
+                    (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
+
     # Extract symbols before deleting the object file; clean intermediates if nm fails.
-    val symbols = if native_tool_strict_requested_v1():
+    val symbols = if is_bitcode_obj:
+        []
+    elif native_tool_strict_requested_v1():
         match extract_symbols_nm_checked_v1(obj_path):
             case Ok(found_syms): found_syms
             case Err(nm_err):
@@ -530,8 +669,6 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
                 return Err(nm_err)
     else: extract_symbols_nm(obj_path)
 
-    # Read object bytes, then apply success intermediate cleanup policy.
-    val bytes = rt_file_read_bytes(obj_path)
     if (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1":
         print "[llvm-tools] read-bytes"
     _llvm_apply_temp_cleanup_v1(ok_cleanup)
@@ -557,8 +694,10 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
 
 fn llvm_object_stage_fail(
     stage_dir: text, diagnostic_path: text,
-    message: text, status: i64
+    message: text, status: i64, ir_on_failure: text = ""
 ) -> i64:
+    if ir_on_failure.byte_len() > 0:
+        llvm_write_ir_file_v1(stage_dir + "/module.ll", ir_on_failure)
     var final_message = message
     # Preserve the IR the diagnostic NAMES, unconditionally, beside the
     # caller-owned diagnostic file -- BEFORE the staging directory is removed
@@ -591,11 +730,23 @@ fn llvm_object_stage_fail(
     backend_aot_write_diagnostic(diagnostic_path, final_message)
     if status == 0: 1 else: status
 
+enum LlvmObjectPathProviderV1:
+    Toolchain
+    StaticCoffBaseline
+
 pub fn compile_ir_to_object_path(
     llvm_ir: text, config: LlvmTargetConfig, opt_level: OptimizationLevel,
-    obj_path: text, diagnostic_path: text, retain_target_arguments: bool = false
+    obj_path: text, diagnostic_path: text, retain_target_arguments: bool = false,
+    object_provider: LlvmObjectPathProviderV1 = LlvmObjectPathProviderV1.Toolchain
 ) -> i64:
-    """Compile directly into caller-owned storage and return scalar status."""
+    """Compile directly into caller-owned storage and return scalar status.
+
+    StaticCoffBaseline selects trusted compiler-generated IR in a composed
+    Windows x64 host. It requires a fresh destination and performs no cache lookup.
+    """
+    if llvm_ir.byte_len() == 0:
+        backend_aot_write_diagnostic(diagnostic_path, "Cannot compile empty LLVM IR")
+        return 1
     val codegen_error = llvm_codegen_error_from_ir(llvm_ir)
     if codegen_error != "":
         backend_aot_write_diagnostic(diagnostic_path, codegen_error)
@@ -623,9 +774,42 @@ pub fn compile_ir_to_object_path(
         backend_aot_write_diagnostic(
             diagnostic_path, "secure temporary directory creation failed")
         return 1
+    val obj_norm = obj_path.replace("\\", "/")
+    val obj_slash = obj_norm.rfind("/")
+    val obj_base = if obj_slash >= 0 and obj_slash + 1 < obj_norm.len():
+        obj_norm.substring(obj_slash + 1)
+    else:
+        "module.o"
+    val obj_stem = if obj_base.ends_with(".o"):
+        obj_base.substring(0, obj_base.len() - 2)
+    else:
+        obj_base
     val ir_path = stage_dir + "/module.ll"
     val bitcode_path = stage_dir + "/module.bc"
-    val staged_obj_path = stage_dir + "/module.o"
+    val staged_obj_path = stage_dir + "/" + obj_base
+    if object_provider == LlvmObjectPathProviderV1.StaticCoffBaseline:
+        # This route emits from memory into a fresh, uncached destination.
+        if (frozen_target_triple != "x86_64-pc-windows-msvc" or config.cpu != "x86-64"
+            or config.features.len() != 0 or config.abi.is_some() or opt_level != OptimizationLevel.None_):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "unsupported static LLVM COFF target or optimization", 1, llvm_ir)
+        if env_get("SIMPLE_BOOTSTRAP") == "1" or env_get("SIMPLE_LLVM_BITCODE_DEBUG") == "1":
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "unsupported static LLVM COFF bootstrap or bitcode mode", 1, llvm_ir)
+        val ir_bytes = text_to_bytes(llvm_ir)
+        val object_bytes = unsafe(capabilities: [ffi]):
+            spl_static_llvm_coff_baseline_object_v1(ir_bytes)
+        if object_bytes.len() == 1 and object_bytes[0] == 4:
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF provider is unavailable in this compiler", 1, llvm_ir)
+        if object_bytes.len() < 20 or object_bytes[0] != 0x64 or object_bytes[1] != 0x86:
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF object emission failed", 1, llvm_ir)
+        if not file_write_bytes(staged_obj_path, object_bytes):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF staged object write failed", 1, llvm_ir)
+        return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path,
+            diagnostic_path, false, llvm_ir)
     # clang compiles the IR by default; llc only when no clang resolves.
     val (llc, clang, probe_diag) = _llvm_resolve_object_tools_v1()
     if llc == "" and clang == "":
@@ -633,20 +817,10 @@ pub fn compile_ir_to_object_path(
             stage_dir, diagnostic_path,
             llvm_llc_not_found_message_v1("llc not found", probe_diag),
             1)
-    val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    # file_write admits only FILE_TEXT_DEFAULT_LIMIT (16 MiB) of UTF-8; a large
-    # module's LLVM IR (e.g. compiler.mir._MirLoweringExpr.expr_dispatch under
-    # the stage2 compiler-test matrix, which does not export SIMPLE_BOOTSTRAP=1)
-    # exceeds it and the session encode refuses, surfacing as "Failed to write
-    # LLVM IR to private staging". The bytes writer has no text-session cap.
-    val wrote_ir = if bootstrap_io:
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
-        file_exists(ir_path)
-    else:
-        file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
-        return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "Failed to write LLVM IR to private staging", 1)
+    match llvm_write_ir_file_v1(ir_path, llvm_ir):
+        case Err(error):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path, error, 1)
+        case Ok(_): ()
     var compile_input_path = ir_path
     val bitcode_debug = (rt_env_get("SIMPLE_LLVM_BITCODE_DEBUG") ?? "") == "1"
     if bitcode_debug:
@@ -671,6 +845,7 @@ pub fn compile_ir_to_object_path(
                 "LLVM bitcode verify failed (exit {verify_code}):\n{verify_out}{verify_err}",
                 1)
         compile_input_path = bitcode_path
+    val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
     val opt_flag = llvm_llc_opt_flag(opt_level)
     var cpu = config.to_cpu_string()
     if cpu == "x86-64-v1":
@@ -689,33 +864,46 @@ pub fn compile_ir_to_object_path(
     args.push("-o")
     args.push(staged_obj_path)
     args.push(compile_input_path)
-    val tool = if llc != "": llc else: clang
-    if llc == "":
+    val lto_env = (rt_env_get("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    val dbg_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? "").trim().to_lower()
+    val dbg_storage_env = (rt_env_get("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? "").trim().to_lower()
+    val needs_clang_driver = lto_env == "thin" or lto_env == "full" or dbg_storage_env == "split-dwarf" or dbg_env != ""
+    if (lto_env == "thin" or lto_env == "full") and clang == "":
+        return llvm_object_stage_fail(stage_dir, diagnostic_path,
+            "LTO mode '{lto_env}' requires clang to emit LLVM bitcode, but clang was not found", 1)
+    val use_clang = (llc == "") or (needs_clang_driver and clang != "")
+    val tool = if use_clang: clang else: llc
+    if use_clang:
         val clang_abi: text = match config.abi:
             case Some(target_abi): target_abi
             case None: ""
         args = llvm_clang_object_args(frozen_target_triple, cpu,
             config.features.len() > 0, config.to_feature_string(), opt_flag,
             retain_target_arguments or not bootstrap_io, staged_obj_path,
-            compile_input_path, clang_abi)
+            compile_input_path, clang_abi,
+            if bootstrap_io: OptimizationLevel.None_ else: opt_level)
     val (llc_out, llc_err, llc_code) = process_run(tool, args)
     if llvm_llc_error_diagnostic(llc_code, llc_out, llc_err, tool, compile_input_path) != "":
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
             "llc failed (exit {llc_code}):\n{llc_out}{llc_err}",
             1)
+    return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path, diagnostic_path)
+
+fn llvm_publish_staged_object_v1(stage_dir: text, staged_obj_path: text, obj_path: text,
+    diagnostic_path: text, replace_existing: bool = true, ir_on_failure: text = "") -> i64:
     if (not file_exists(staged_obj_path)
         or not file_is_regular_no_follow(staged_obj_path)
         or file_size_raw(staged_obj_path) <= 0):
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced invalid private staged object", 1)
+            "llc produced invalid private staged object", 1, ir_on_failure)
     val produced_opt = rt_file_read_bytes(staged_obj_path)
     if produced_opt == nil:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "cannot read private staged object", 1)
+            "cannot read private staged object", 1, ir_on_failure)
     val produced_bytes = produced_opt.unwrap()
     if produced_bytes.len() < 4:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced object without recognized magic", 1)
+            "llc produced object without recognized magic", 1, ir_on_failure)
     val b0 = produced_bytes[0].to_i64()
     val b1 = produced_bytes[1].to_i64()
     val b2 = produced_bytes[2].to_i64()
@@ -729,9 +917,14 @@ pub fn compile_ir_to_object_path(
     val coff_magic = (
         (b0 == 0x64 and b1 == 0x86) or (b0 == 0x4C and b1 == 0x01) or
         (b0 == 0x64 and b1 == 0xAA))
-    if not elf_magic and not macho_magic and not coff_magic:
+    val bc_magic = (
+        (b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
+        (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
+    val lto_env = (rt_env_get("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    val lto_bitcode_allowed = (lto_env == "thin" or lto_env == "full") and bc_magic
+    if not elf_magic and not macho_magic and not coff_magic and not lto_bitcode_allowed:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced object without recognized magic", 1)
+            "llc produced object without recognized magic", 1, ir_on_failure)
     # Clear a destination left behind by an EARLIER build in this cache scope.
     #
     # `obj_path` is `"{output_base}.{module}.o"` -- keyed by cache scope and
@@ -753,10 +946,25 @@ pub fn compile_ir_to_object_path(
     # The publish itself stays no-replace on purpose. Clearing first is not the
     # same as clobbering: a publisher that wins the window between these two
     # calls still makes this one fail closed rather than being overwritten.
-    if file_exists(obj_path):
+    val staged_dwo_path = if staged_obj_path.ends_with(".o"):
+        staged_obj_path.substring(0, staged_obj_path.len() - 2) + ".dwo"
+    else:
+        staged_obj_path + ".dwo"
+    val dwo_dest_path = if obj_path.ends_with(".o"):
+        obj_path.substring(0, obj_path.len() - 2) + ".dwo"
+    else:
+        obj_path + ".dwo"
+    if replace_existing and file_exists(obj_path):
         file_delete(obj_path)
     val publish_status = rt_file_publish_noreplace(staged_obj_path, obj_path)
     if publish_status == 1:
+        if file_exists(staged_dwo_path):
+            if file_exists(dwo_dest_path):
+                file_delete(dwo_dest_path)
+            val dwo_status = rt_file_publish_noreplace(staged_dwo_path, dwo_dest_path)
+            if dwo_status != 1:
+                return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                    "AOT split-dwarf .dwo publication failed", 1, ir_on_failure)
         # Publication is the commit point. Once the canonical destination is
         # visible and valid, cleanup cannot turn success into failure.
         if not dir_remove(stage_dir, true):
@@ -765,9 +973,9 @@ pub fn compile_ir_to_object_path(
         return 0
     if publish_status == 0:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "AOT object destination already exists", 1)
+            "AOT object destination already exists", 1, ir_on_failure)
     llvm_object_stage_fail(stage_dir, diagnostic_path,
-        "AOT object publication failed", 1)
+        "AOT object publication failed", 1, ir_on_failure)
 
 fn llvm_target_flags(config: LlvmTargetConfig) -> text:
     var flags = ""
@@ -817,6 +1025,10 @@ fn generate_wasm_runtime_declarations(target: CodegenTarget) -> text:
     decls = decls + "declare i64 @rt_typed_words_u32_at(ptr, i64)\n"
     decls = decls + "declare i64 @rt_typed_words_u64_at(ptr, i64)\n"
     decls = decls + "declare i8 @rt_typed_words_u64_push(ptr, i64)\n"
+    decls = decls + "declare ptr @rt_array_new_with_cap_f64(i64)\n"
+    decls = decls + "declare double @rt_typed_f64_at(ptr, i64)\n"
+    decls = decls + "declare i8 @rt_typed_f64_set(ptr, i64, double)\n"
+    decls = decls + "declare i8 @rt_typed_f64_push(ptr, double)\n"
     decls = decls + "declare void @rt_array_set(ptr, {size_ty}, ptr)\n"
     decls = decls + "declare ptr @rt_array_push(ptr, ptr)\n"
     decls = decls + "declare ptr @rt_array_pop(ptr)\n"
@@ -877,9 +1089,11 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     # Find required tools
     val llc = find_llc()
     if llc == "":
+        val wasm_llc_cached = tool_probe_diagnostic_for_candidates(llc_probe_candidates())
+        val wasm_llc_diag = if wasm_llc_cached != "": wasm_llc_cached else: last_tool_probe_diagnostic()
         return Err(llvm_llc_not_found_message_v1(
             "llc not found. Install LLVM for WASM compilation.",
-            last_tool_probe_diagnostic()))
+            wasm_llc_diag))
 
     val wasm_ld_cmd = find_wasm_ld()
     if wasm_ld_cmd == "":
@@ -975,8 +1189,8 @@ export llvm_bootstrap_last_object_path, extract_symbols_nm
 export llvm_target_flags, generate_wasm_runtime_declarations
 export compile_ir_to_wasm, to_mir_opt_level
 export compile_ir_to_object
-export compile_ir_to_object_path, llvm_llc_object_argv_v1
-export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1
+export LlvmObjectPathProviderV1, compile_ir_to_object_path, llvm_llc_object_argv_v1
+export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1, llvm_combine_tool_probe_diagnostics_v1
 export find_llc, find_opt, opt_available, llc_available
 export find_wasm_ld, find_wasm_opt, find_wasi_sysroot
 # ============================================================================

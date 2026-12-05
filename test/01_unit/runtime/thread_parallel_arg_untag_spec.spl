@@ -1,0 +1,40 @@
+# @tag:in-development
+# rt_thread_* parallel arg untagging fails in interpreter
+# Regression test for thread_spawn_with_i64_args_id and runtime_thread.c worker arg untagging.
+# Verifies par_sum == 4168202685 in both interpreter mode and compiled C runtime worker dispatch
+# without breaking Cranelift TAG_HEAP boxed closures.
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_i64_args_id, thread_join_by_id}
+use std.io_runtime.{process_run, getpid, file_delete}
+
+fn lcg_worker_interp(seed: i64, iters: i64) -> i64:
+    var s = seed + 1
+    var i: i64 = 0
+    while i < iters:
+        s = (s * 48271) % 2147483647
+        i = i + 1
+    s
+
+describe "run_parallel worker arg untagging":
+    it "produces exact par_sum=4168202685 via thread_spawn_with_i64_args_id in interpreter mode":
+        step("Spawn 4 parallel LCG workers using thread_spawn_with_i64_args_id")
+        val h0 = thread_spawn_with_i64_args_id(100, 500000, \a, b: lcg_worker_interp(a, b))
+        val h1 = thread_spawn_with_i64_args_id(101, 500000, \a, b: lcg_worker_interp(a, b))
+        val h2 = thread_spawn_with_i64_args_id(102, 500000, \a, b: lcg_worker_interp(a, b))
+        val h3 = thread_spawn_with_i64_args_id(103, 500000, \a, b: lcg_worker_interp(a, b))
+        val acc = (thread_join_by_id(h0) ?? 0) + (thread_join_by_id(h1) ?? 0) + (thread_join_by_id(h2) ?? 0) + (thread_join_by_id(h3) ?? 0)
+        expect(acc).to_equal(4168202685)
+
+    it "untags TAG_INT args for native bare-code workers while preserving TAG_HEAP boxed closures":
+        step("Compile and run rt_thread_code_arg_untag_selfcheck.c against runtime_thread.c")
+        val bin = "/tmp/rt_thread_code_arg_untag_selfcheck_" + getpid().to_text()
+        val cmd = "clang -O2 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Isrc/runtime -Isrc/runtime/platform test/01_unit/runtime/rt_thread_code_arg_untag_selfcheck.c src/runtime/runtime_memtrack.c -lpthread -ldl -lm -o " + bin
+        val (b_out, b_err, b_rc) = process_run("/bin/sh", ["-c", cmd])
+        expect(b_rc).to_equal(0)
+
+        val (r_out, r_err, r_rc) = process_run(bin, [])
+        val _ = file_delete(bin)
+        expect(r_rc).to_equal(0)
+        expect(r_out).to_contain("PASS rt_thread_code_arg_untag_selfcheck par_sum=4168202685")

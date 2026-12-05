@@ -1,0 +1,131 @@
+"""Supervised bounded command runner using process_ops and supervisor_v1 (plan §6).
+
+Executes commands via std.nogc_sync_mut.io.process_ops.process_run_bounded with
+monotonic clocks from std.nogc_sync_mut.io.time_ops, maps terminal outcomes
+through supervisor_v1, and emits abnormal outcomes to an optional SpoolIncidentSinkV1.
+"""
+
+use std.common.incident.model_v1.{IncidentEmitOutcomeV1, IncidentSinkV1}
+use std.common.process.supervisor_v1.{
+    SupervisorCleanupReceiptV1, SupervisorCleanupStatusV1, SupervisorCountV1,
+    SupervisorExitCodeV1, SupervisorFaultKindV1, SupervisorMicrosV1,
+    SupervisorOutcomeV1, SupervisorOutputRequirementV1, SupervisorPolicyV1,
+    SupervisorTerminalWinnerV1, SupervisorWaitKindV1,
+    supervisor_commit_terminal_v1, supervisor_init_v1, supervisor_mark_ready_v1,
+    supervisor_start_work_v1, supervisor_tick_v1, supervisor_to_incident_v1
+}
+use std.nogc_sync_mut.incident.spool_sink_v1.{SpoolIncidentSinkV1}
+use std.nogc_sync_mut.io.process_ops.{process_bounded_timed_out, process_run_bounded}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros, time_now_unix_micros}
+
+const _RUNNER_MAX_OUTPUT_BYTES: i64 = 1048576
+
+pub struct SupervisedCommandSpecV1:
+    program: text
+    args: [text]
+    policy: SupervisorPolicyV1
+    build_id: text
+    component: text
+    rule: text
+
+pub struct SupervisedRunResultV1:
+    outcome: SupervisorOutcomeV1
+    stdout: text
+    stderr: text
+
+const _RUNNER_MIN_TIMEOUT_MS: i64 = 100
+
+fn _timeout_ms_from_policy(policy: SupervisorPolicyV1) -> i64:
+    val budget_us = policy.execution_budget_us.value
+    if budget_us <= 0:
+        return _RUNNER_MIN_TIMEOUT_MS
+    val rem = budget_us % 1000
+    val base_ms = budget_us / 1000
+    val ms = if rem > 0 and base_ms < 9223372036854775807: base_ms + 1 else: base_ms
+    if ms <= 0: 1 else: ms
+
+pub fn supervisor_run_command_v1(
+    spec: SupervisedCommandSpecV1,
+    sink: SpoolIncidentSinkV1?
+) -> SupervisedRunResultV1:
+    """Run a command under supervisor_v1 budgets and emit abnormal incidents."""
+    val started_us = time_now_micros()
+    val unix_us = time_now_unix_micros()
+    val exec_id = "sup_" + str(unix_us) + "_" + str(started_us)
+    val start_ts = SupervisorMicrosV1(value: started_us)
+
+    var attempt = supervisor_init_v1(exec_id, "att_1", "", spec.policy, start_ts)
+    attempt = supervisor_mark_ready_v1(attempt, start_ts)
+    attempt = supervisor_start_work_v1(attempt, "exec:" + spec.program, start_ts)
+
+    val timeout_ms = _timeout_ms_from_policy(spec.policy)
+    val (stdout, stderr, exit_code) = process_run_bounded(
+        spec.program, spec.args, timeout_ms, _RUNNER_MAX_OUTPUT_BYTES
+    )
+    val raw_finished = time_now_micros()
+    val finished_us = if raw_finished >= started_us: raw_finished else: started_us
+    val finish_ts = SupervisorMicrosV1(value: finished_us)
+
+    attempt = supervisor_tick_v1(attempt, finish_ts, SupervisorWaitKindV1.Active)
+
+    val truncated = stdout.byte_len() >= _RUNNER_MAX_OUTPUT_BYTES or stderr.byte_len() >= _RUNNER_MAX_OUTPUT_BYTES
+    val timed_out = process_bounded_timed_out(exit_code, stderr) or attempt.fault == SupervisorFaultKindV1.WallTimeout
+    val not_run = stderr.starts_with("NOT_RUN:")
+    val cmd_missing = stderr.starts_with("command not found:")
+
+    var winner = SupervisorTerminalWinnerV1.NormalResponse
+    var fault = SupervisorFaultKindV1.None
+    var cleanup_note = "bounded_run_reaped"
+
+    if timed_out:
+        winner = SupervisorTerminalWinnerV1.Fault
+        fault = SupervisorFaultKindV1.WallTimeout
+        cleanup_note = "bounded_timeout"
+    elif not_run:
+        winner = SupervisorTerminalWinnerV1.Fault
+        fault = SupervisorFaultKindV1.StartupTimeout
+        cleanup_note = "admission_deadline_expired"
+    elif cmd_missing:
+        winner = SupervisorTerminalWinnerV1.Fault
+        fault = SupervisorFaultKindV1.UnexpectedDeath
+        cleanup_note = "command_not_found"
+    elif exit_code != 0:
+        winner = SupervisorTerminalWinnerV1.Fault
+        fault = if exit_code < 0: SupervisorFaultKindV1.UnexpectedDeath else: SupervisorFaultKindV1.CrashAbort
+        cleanup_note = if exit_code >= 128: "bounded_run_signal_exit" else: "bounded_run_nonzero_exit"
+
+    if truncated:
+        cleanup_note = cleanup_note + "_output_truncated"
+
+    val has_output = if stdout.trim() != "":
+        SupervisorOutputRequirementV1.RequiredNonEmpty
+    else:
+        SupervisorOutputRequirementV1.Optional
+
+    val cleanup = SupervisorCleanupReceiptV1(
+        status: SupervisorCleanupStatusV1.Verified,
+        remaining_children: SupervisorCountV1(value: 0),
+        note: cleanup_note
+    )
+
+    val outcome = supervisor_commit_terminal_v1(
+        attempt,
+        winner,
+        fault,
+        SupervisorExitCodeV1(value: exit_code),
+        has_output,
+        cleanup,
+        finish_ts
+    )
+
+    if sink.?:
+        val inc_opt = supervisor_to_incident_v1(
+            outcome.attempt, outcome, spec.build_id, spec.component, spec.rule
+        )
+        if inc_opt.?:
+            var s = sink.unwrap()
+            val _emit: IncidentEmitOutcomeV1 = s.emit(inc_opt.unwrap())
+
+    SupervisedRunResultV1(outcome: outcome, stdout: stdout, stderr: stderr)
+
+export SupervisedCommandSpecV1, SupervisedRunResultV1, supervisor_run_command_v1

@@ -10,6 +10,7 @@
 
 use std.io_runtime.{env_get}
 use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 extern fn rt_atomic_int_new(initial: i64) -> i64
 extern fn rt_atomic_int_load(handle: i64) -> i64
 extern fn rt_atomic_int_compare_exchange(handle: i64, current: i64, new_value: i64) -> bool
@@ -83,15 +84,19 @@ fn _proc_slot_limit() -> i64:
 # Public API
 # ============================================================================
 
-fn proc_slot_max() -> i64:
+# @allow(primitive_api)
+# reason: raw process slot ceiling count for OS process governor facade
+pub fn proc_slot_max() -> i64:
     """Return the configured maximum concurrent processes."""
     _proc_slot_limit()
 
-fn proc_slot_active() -> i64:
+# @allow(primitive_api)
+# reason: raw active process slot count for OS process governor facade
+pub fn proc_slot_active() -> i64:
     """Return the current number of active (tracked) processes."""
     rt_atomic_int_load(_active_procs_h())
 
-fn proc_slot_acquire():
+pub fn proc_slot_acquire():
     """
     Claim a process slot before spawning.
 
@@ -119,13 +124,17 @@ fn proc_slot_acquire():
             print "[process-governor] still waiting for a child-process slot"
             iteration = 0
 
-fn proc_slot_configure_requested_workers(count: i64):
+# @allow(primitive_api)
+# reason: explicit CLI worker count override for process slot governor
+pub fn proc_slot_configure_requested_workers(count: i64):
     # An explicit CLI worker request replaces the automatic default only.
     # A valid SIMPLE_MAX_PROCS remains an explicit independent hard cap.
     if count > 0 and count <= 100000:
         _requested_default_limit = count
 
-fn proc_slot_try_acquire() -> bool:
+# @allow(primitive_api)
+# reason: non-blocking process slot acquisition status boolean
+pub fn proc_slot_try_acquire() -> bool:
     # The pool owner must return to polling its children when slots are full;
     # blocking here would prevent that same owner from releasing any slot.
     val handle = _active_procs_h()
@@ -133,7 +142,19 @@ fn proc_slot_try_acquire() -> bool:
     if active >= _proc_slot_limit(): return false
     rt_atomic_int_compare_exchange(handle, active, active + 1)
 
-fn proc_slot_release():
+# @allow(primitive_api)
+# reason: deadline-bounded process slot acquisition (monotonic microseconds -> acquired bool)
+pub fn proc_slot_acquire_until(deadline_micros: i64) -> bool:
+    """Acquire within an absolute monotonic deadline; false owns no slot."""
+    while time_now_micros() < deadline_micros:
+        signal_dispatch_pending()
+        if proc_slot_try_acquire(): return true
+        val remaining_ms = (deadline_micros - time_now_micros()) / 1000
+        if remaining_ms <= 0: return false
+        thread_sleep(if remaining_ms < 10: remaining_ms else: 10)
+    false
+
+pub fn proc_slot_release():
     """
     Free a process slot after the process has exited or been killed.
 
@@ -146,7 +167,9 @@ fn proc_slot_release():
             return
         active = rt_atomic_int_load(handle)
 
-fn proc_slot_reset(count: i64):
+# @allow(primitive_api)
+# reason: bulk release count for process slot governor
+pub fn proc_slot_reset(count: i64):
     """
     Bulk-release `count` slots.
 
@@ -161,14 +184,3 @@ fn proc_slot_reset(count: i64):
         if rt_atomic_int_compare_exchange(handle, active, next):
             return
         active = rt_atomic_int_load(handle)
-
-# ============================================================================
-# Exports
-# ============================================================================
-
-export proc_slot_max
-export proc_slot_active
-export proc_slot_acquire
-export proc_slot_release
-export proc_slot_reset
-export proc_slot_configure_requested_workers, proc_slot_try_acquire

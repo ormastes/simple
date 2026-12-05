@@ -10,27 +10,103 @@ use kernel.event_log.{EventLog, append}
 use kernel.projection.{JournalLine, JournalEntry, line, balances}
 use units.money.{money}
 
-# Chart-of-accounts ids. Cash is a debit-normal asset; revenue is credit-normal.
-fn cash_account() -> i64:
+# Chart-of-accounts ids.
+# Assets (100-199, debit-normal)
+pub fn cash_account() -> i64:
     return 100
 
-fn revenue_account() -> i64:
+pub fn ar_account() -> i64:
+    return 110
+
+pub fn inventory_account() -> i64:
+    return 120
+
+# Liabilities (200-299, credit-normal)
+pub fn ap_account() -> i64:
+    return 200
+
+pub fn tax_payable_account() -> i64:
+    return 210
+
+# Equity (300-399, credit-normal)
+pub fn equity_account() -> i64:
+    return 300
+
+# Revenue (400-499, credit-normal)
+pub fn revenue_account() -> i64:
     return 400
+
+# Expenses / COGS (500-599, debit-normal)
+pub fn cogs_account() -> i64:
+    return 500
+
+pub fn expense_account() -> i64:
+    return 510
+
+pub fn payroll_expense_account() -> i64:
+    return 520
 
 # The balanced journal entry for an accepted write: debit cash (+amount),
 # credit revenue (-amount). Signed lines sum to zero, so balances() holds.
-fn journal_for_accepted(entry_id: i64, currency: text, amount_minor: i64) -> JournalEntry:
+pub fn journal_for_accepted(entry_id: i64, currency: text, amount_minor: i64) -> JournalEntry:
     var lines: [JournalLine] = []
     lines.push(line(cash_account(), money(currency, amount_minor)))
     lines.push(line(revenue_account(), money(currency, 0 - amount_minor)))
     return JournalEntry { id: entry_id, lines: lines }
 
+# AR invoice: debit AR (subtotal + tax), credit Revenue (-subtotal) and Tax Payable (-tax).
+pub fn journal_for_invoice(entry_id: i64, currency: text, subtotal_minor: i64, tax_minor: i64) -> JournalEntry:
+    var lines: [JournalLine] = []
+    lines.push(line(ar_account(), money(currency, subtotal_minor + tax_minor)))
+    lines.push(line(revenue_account(), money(currency, 0 - subtotal_minor)))
+    if tax_minor != 0:
+        lines.push(line(tax_payable_account(), money(currency, 0 - tax_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
+# Customer payment received against AR: debit Cash (+amount), credit AR (-amount).
+pub fn journal_for_payment_received(entry_id: i64, currency: text, amount_minor: i64) -> JournalEntry:
+    var lines: [JournalLine] = []
+    lines.push(line(cash_account(), money(currency, amount_minor)))
+    lines.push(line(ar_account(), money(currency, 0 - amount_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
+# Vendor bill: debit Inventory or Expense (+amount), credit AP (-amount).
+pub fn journal_for_vendor_bill(entry_id: i64, currency: text, amount_minor: i64, is_inventory: bool) -> JournalEntry:
+    var lines: [JournalLine] = []
+    val debit_acct = if is_inventory: inventory_account() else: expense_account()
+    lines.push(line(debit_acct, money(currency, amount_minor)))
+    lines.push(line(ap_account(), money(currency, 0 - amount_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
+# Vendor payment: debit AP (+amount), credit Cash (-amount).
+pub fn journal_for_vendor_payment(entry_id: i64, currency: text, amount_minor: i64) -> JournalEntry:
+    var lines: [JournalLine] = []
+    lines.push(line(ap_account(), money(currency, amount_minor)))
+    lines.push(line(cash_account(), money(currency, 0 - amount_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
+# Cost of goods sold: debit COGS (+cost), credit Inventory (-cost).
+pub fn journal_for_cogs(entry_id: i64, currency: text, cost_minor: i64) -> JournalEntry:
+    var lines: [JournalLine] = []
+    lines.push(line(cogs_account(), money(currency, cost_minor)))
+    lines.push(line(inventory_account(), money(currency, 0 - cost_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
+# Payroll posting: debit Payroll Expense (+gross), credit Cash (-(gross-tax)), credit Tax Payable (-tax).
+pub fn journal_for_payroll(entry_id: i64, currency: text, gross_minor: i64, tax_withheld_minor: i64) -> JournalEntry:
+    var lines: [JournalLine] = []
+    lines.push(line(payroll_expense_account(), money(currency, gross_minor)))
+    lines.push(line(cash_account(), money(currency, 0 - (gross_minor - tax_withheld_minor))))
+    if tax_withheld_minor != 0:
+        lines.push(line(tax_payable_account(), money(currency, 0 - tax_withheld_minor)))
+    return JournalEntry { id: entry_id, lines: lines }
+
 # Append one accounting event for an accepted write; returns the new log so the
 # caller cannot mutate history in place.
-fn post_accepted_write(log: EventLog, action: text, entity: i64, amount_minor: i64) -> EventLog:
+pub fn post_accepted_write(log: EventLog, action: text, entity: i64, amount_minor: i64) -> EventLog:
     return append(log, action, entity, "amount={amount_minor}")
 
 # Re-export of the balanced-ledger invariant so posting callers need not reach
 # into the projection layer directly.
-fn posting_balanced(entry: JournalEntry) -> bool:
+pub fn posting_balanced(entry: JournalEntry) -> bool:
     return balances(entry)

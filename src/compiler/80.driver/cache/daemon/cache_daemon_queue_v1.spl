@@ -20,6 +20,16 @@
 #   (branch, source, version): the ledger feeds both tiers of the plan)
 #   op: evict                                     -> evicted <paths, comma>
 #
+#
+# Wake-on-publish (design pseudo_immutable_cache_async_build_design.md section
+# 19, S1-5): a parked requester never polls, so a reply the loop cannot write
+# is kept on the host and written again on every later pass until it succeeds
+# or the flight timeout has elapsed since it was first owed; a waiter whose
+# bytes never became writable is then told `blob-write-failed`. A join that
+# reuses the id of a still-parked waiter, or of a waiter whose reply is still
+# kept, is refused (`duplicate-id`): parking it would replace the first
+# waiter's reply path (or let the new request be handed the old, stale reply)
+# and leave that waiter unwoken.
 # Hash agility: every digest is algorithm-tagged `<algo>:<hex>` and the algo
 # namespaces the key; an untagged digest or an unknown algo is refused (a miss
 # for the client), never guessed.
@@ -28,7 +38,7 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_bytes}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, file_read_bytes, dir_create_all, env_get_opt}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
-use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost}
+use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost, CacheDaemonReplyV1}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{hash_algorithm_by_name_v1, digest_admits_identity_v1}
 use compiler.driver.cache.gc.cache_eviction_plan_v1.{CacheEntryUseV1}
 use compiler.driver.cache.metadata.cache_limits.{cache_retention_limits_load_v1}
@@ -61,19 +71,60 @@ fn _error_v1(reason: text) -> text:
 fn _publish_v1(path: text, content: text) -> bool:
     file_atomic_write(path, content)
 
+# Write one owed reply (bytes first, then the response that names them).
+fn _deliver_reply_v1(reply: CacheDaemonReplyV1) -> bool:
+    match reply.blob:
+        case Some(bytes):
+            if not file_atomic_write_bytes(reply.reply_to + ".blob", bytes):
+                return false
+        case None:
+            pass_do_nothing
+    _publish_v1(reply.reply_to + ".resp", reply.response)
+
+# Deliver a reply now, or keep it on the host for the next pass.
+fn _send_or_keep_reply_v1(host: CacheDaemonHost, reply: CacheDaemonReplyV1):
+    if not _deliver_reply_v1(reply):
+        host.undelivered_replies.push(reply)
+
+# Last word for a reply that is being given up. When it was the bytes that
+# could not be written, the requester may still be reachable through its
+# response file: tell it once that the bytes failed, so it produces them itself
+# instead of waiting. A reply with no bytes has nothing else to try.
+fn _give_up_reply_v1(reply: CacheDaemonReplyV1):
+    match reply.blob:
+        case Some(_):
+            val _told = _publish_v1(reply.reply_to + ".resp", _error_v1("blob-write-failed"))
+        case None:
+            pass_do_nothing
+
+# True while a reply owed to the waiter `request_id` is still kept.
+fn _reply_kept_for_v1(host: CacheDaemonHost, request_id: text) -> bool:
+    for reply in host.undelivered_replies:
+        if reply.request_id == request_id:
+            return true
+    false
+
+# Retry every kept reply; one that has stayed unwritable for `timeout_ms`
+# since it was first owed is given up (its requester is gone).
+fn _retry_undelivered_replies_v1(host: CacheDaemonHost, now_ms: i64, timeout_ms: i64):
+    var kept: [CacheDaemonReplyV1] = []
+    for reply in host.undelivered_replies:
+        if not _deliver_reply_v1(reply):
+            if now_ms - reply.queued_ms < timeout_ms:
+                kept.push(reply)
+            else:
+                _give_up_reply_v1(reply)
+    host.undelivered_replies = kept
+
 # Answer every parked waiter of a completed flight exactly once.
-fn _wake_waiters_v1(host: CacheDaemonHost, flight: i64):
+fn _wake_waiters_v1(host: CacheDaemonHost, flight: i64, now_ms: i64):
     val (replies, blob) = host.take_woken_replies(flight)
-    for reply_to in replies:
-        match blob:
-            case Some(bytes):
-                if file_atomic_write_bytes(reply_to + ".blob", bytes):
-                    val _r = _publish_v1(reply_to + ".resp",
-                        _response_v1(["status: ready", "blob_path: " + reply_to + ".blob"]))
-                else:
-                    val _e = _publish_v1(reply_to + ".resp", _error_v1("blob-write-failed"))
-            case None:
-                val _f = _publish_v1(reply_to + ".resp", _response_v1(["status: failed"]))
+    for waiter in replies:
+        val response = match blob:
+            case Some(_): _response_v1(["status: ready", "blob_path: " + waiter.reply_to + ".blob"])
+            case None: _response_v1(["status: failed"])
+        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(request_id: waiter.request_id,
+            reply_to: waiter.reply_to, response: response, blob: blob, queued_ms: now_ms))
 
 # Eviction never unlinks in place: rename into `<dir>/.trash/` first (atomic,
 # and on Windows a rename of a file open with share-delete succeeds), then
@@ -120,6 +171,8 @@ pub fn cache_daemon_handle_request_v1(host: CacheDaemonHost, request: text,
         val kind = cache_queue_field_v1(request, "kind")
         val digest = cache_queue_field_v1(request, "digest")
         val request_id = cache_queue_field_v1(request, "id")
+        if host.parked_waiters.contains_key(request_id) or _reply_kept_for_v1(host, request_id):
+            return _error_v1("duplicate-id")
         val branch = cache_queue_field_v1(request, "branch")
         var role: i64 = -1
         var flight: i64 = 0
@@ -157,7 +210,7 @@ pub fn cache_daemon_handle_request_v1(host: CacheDaemonHost, request: text,
             cache_queue_field_v1(request, "digest"), cache_queue_field_v1(request, "id"), blob, now_ms)
         if flight < 0:
             return _error_v1("not-leader")
-        _wake_waiters_v1(host, flight)
+        _wake_waiters_v1(host, flight, now_ms)
         match blob:
             case Some(bytes):
                 host.note_artifact_use(CacheEntryUseV1(branch: cache_queue_field_v1(request, "branch"),
@@ -196,6 +249,8 @@ pub fn cache_daemon_handle_request_v1(host: CacheDaemonHost, request: text,
 # request. Returns how many requests were served.
 pub fn cache_daemon_serve_queue_once_v1(host: CacheDaemonHost, queue_dir: text, now_ms: i64) -> i64:
     var served = 0
+    val flight_timeout_ms = _flight_timeout_ms_v1()
+    _retry_undelivered_replies_v1(host, now_ms, flight_timeout_ms)
     for name in dir_list_or_empty(queue_dir):
         if not name.ends_with(".req"):
             continue
@@ -207,10 +262,11 @@ pub fn cache_daemon_serve_queue_once_v1(host: CacheDaemonHost, queue_dir: text, 
         if response == "" or _publish_v1(reply_to + ".resp", response):
             val _consumed = file_delete(request_path)
             served = served + 1
-    for promoted in host.redrive_artifacts(now_ms, _flight_timeout_ms_v1()):
-        val sep = promoted.index_of("\u0000")
-        val _p = _publish_v1(promoted.substring(sep + 1) + ".resp",
-            _response_v1(["status: ok", "role: 1", "flight: " + promoted.substring(0, sep)]))
+    for promoted in host.redrive_artifacts(now_ms, flight_timeout_ms):
+        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(request_id: promoted.request_id,
+            reply_to: promoted.reply_to,
+            response: _response_v1(["status: ok", "role: 1", "flight: " + promoted.flight]),
+            blob: None, queued_ms: now_ms))
     served
 
 # The daemon loop: serve the queue until the lifecycle says the idle window
@@ -220,7 +276,8 @@ pub fn cache_daemon_run_queue_v1(host: CacheDaemonHost, queue_dir: text, poll_ms
     while true:
         val now = time_now_monotonic_ms()
         served = served + cache_daemon_serve_queue_once_v1(host, queue_dir, now)
-        if host.lifecycle.should_begin_shutdown(time_now_monotonic_ms()):
+        # A kept reply is wake work still owed: it is delivered or given up first.
+        if host.undelivered_replies.len() == 0 and host.lifecycle.should_begin_shutdown(time_now_monotonic_ms()):
             break
         thread_sleep_ms(poll_ms)
     served

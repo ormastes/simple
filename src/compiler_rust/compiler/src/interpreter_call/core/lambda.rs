@@ -23,6 +23,42 @@ pub(crate) fn exec_lambda(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    exec_lambda_impl(params, body, args, None, call_env, captured_env, functions, classes, enums, impl_methods)
+}
+
+/// `exec_lambda` for arguments the caller has ALREADY evaluated (one value per
+/// `args` entry, in order). `args` still supplies names and write-back places;
+/// no argument expression is evaluated again.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+#[allow(clippy::too_many_arguments)] // reason: mirrors exec_lambda with pre-evaluated values
+pub(crate) fn exec_lambda_with_values(
+    params: &[String],
+    body: &simple_parser::ast::Expr,
+    args: &[Argument],
+    values: &[Value],
+    call_env: &mut Env,
+    captured_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    exec_lambda_impl(params, body, args, Some(values), call_env, captured_env, functions, classes, enums, impl_methods)
+}
+
+#[allow(clippy::too_many_arguments)] // reason: shared core of exec_lambda and exec_lambda_with_values
+fn exec_lambda_impl(
+    params: &[String],
+    body: &simple_parser::ast::Expr,
+    args: &[Argument],
+    values: Option<&[Value]>,
+    call_env: &mut Env,
+    captured_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
     use super::super::block_execution::exec_block_closure_into;
     use super::function_exec::{
         mark_nodes_locals, publish_and_repoint, refresh_live_bound_globals, sync_live_bound_globals,
@@ -47,10 +83,13 @@ pub(crate) fn exec_lambda(
         local_env.mark_local(param.clone());
     }
 
-    for arg in args {
-        let val = {
-            let _arg_expected_guard = crate::interpreter::push_expected_target_type(None);
-            evaluate_expr(&arg.value, call_env, functions, classes, enums, impl_methods)?
+    for (arg_idx, arg) in args.iter().enumerate() {
+        let val = match values.and_then(|v| v.get(arg_idx)) {
+            Some(pre) => pre.clone(),
+            None => {
+                let _arg_expected_guard = crate::interpreter::push_expected_target_type(None);
+                evaluate_expr(&arg.value, call_env, functions, classes, enums, impl_methods)?
+            }
         };
         // Automatically await Promise arguments
         let val = await_value(val)?;

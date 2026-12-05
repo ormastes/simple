@@ -1,7 +1,7 @@
 # SSH is authenticated carriage. Installed local controller policy selects the
 # domain; no wire field selects a filesystem root, executable or peer identity.
 use std.nogc_sync_mut.sosix.host.{file_read_regular_no_follow_bounded, file_is_regular_no_follow}
-use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
 use app.orchestrator.local_controller.orchestrator_local_input_command_v1
 use app.orchestrator.execution.orchestrator_execution_input_command_v2
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
@@ -107,22 +107,22 @@ fn gateway_pane_refusal_v1(request: ControllerGatewayRequestV1, response: text) 
 
 # A pinned remote gateway's nonzero pane frames still need schema and subject
 # validation before any detail reaches the terminal-facing caller.
-# reason: exit_code is the gateway process exit status, stored as-is in OrchestratorValidationReplyV1.exit_code
+# reason: exit_code is the gateway process exit status, stored as-is in OrchestratorOwnedReplyV1.exit_code
 @allow(primitive_api)
 pub fn controller_gateway_nonzero_reply_v1(request_source: text, exit_code: i64,
-        response: text) -> OrchestratorValidationReplyV1:
+        response: text) -> OrchestratorOwnedReplyV1:
     val request = controller_gateway_request_decode_v1(request_source)
     if request.is_ok():
         val exact = request.unwrap()
         if not HOST_AGENT_PANE_SUBS_V6.contains(exact.action) and exact.action != HOST_AGENT_PANE_TARGET_SUB_V6:
-            return OrchestratorValidationReplyV1(exit_code: exit_code, output: response)
+            return OrchestratorOwnedReplyV1(exit_code: exit_code, output: response)
         if exit_code == 1 and HOST_AGENT_PANE_SUBS_V6.contains(exact.action):
             val checked = gateway_pane_refusal_v1(exact, response)
             if checked.is_ok():
-                return OrchestratorValidationReplyV1(exit_code: 1, output: checked.unwrap())
+                return OrchestratorOwnedReplyV1(exit_code: 1, output: checked.unwrap())
     val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String("server-command-error"),
         "code": SdnValue.String("server-pane-outcome-unconfirmed"), "reconciliationRequired": SdnValue.Bool(true)}
-    OrchestratorValidationReplyV1(exit_code: 2, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+    OrchestratorOwnedReplyV1(exit_code: 2, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
 
 fn gateway_attachment_sub_v1(request: ControllerGatewayRequestV1) -> Result<HostControlSubRequestV6, text>:
     if request.ns != "" or request.name != "" or request.source_digest != "":
@@ -344,7 +344,7 @@ pub fn controller_gateway_authorize_v1(config: ControllerGatewayConfigV1,
     Ok(request)
 
 pub fn controller_gateway_dispatch_v1(config: ControllerGatewayConfigV1,
-        header: LocalGatewayHeaderV1, source: text) -> Result<OrchestratorValidationReplyV1, text>:
+        header: LocalGatewayHeaderV1, source: text) -> Result<OrchestratorOwnedReplyV1, text>:
     val request = controller_gateway_authorize_v1(config, header, source)?
     if request.action == "identity-register" or request.action == "identity-server":
         if request.name != config.server_name: return Err("controller-gateway-server-name-mismatch")
@@ -380,6 +380,9 @@ fn gateway_agent_response_v1(request: ControllerGatewayRequestV1, response: text
 
 # Fixed paths satisfy the existing decode-only API's local request shape;
 # these calls never execute a process or access those paths.
+fn gateway_synthetic_path_v1(leaf: text) -> text:
+    if host_path_is_absolute("/" + leaf): "/" + leaf else: "C:/" + leaf
+
 pub fn controller_gateway_response_v1(request_source: text, response: text) -> Result<text, text>:
     val request = controller_gateway_request_decode_v1(request_source)?
     if request.action == "agent-attachment": return gateway_attachment_response_v1(request, response)
@@ -397,9 +400,9 @@ pub fn controller_gateway_response_v1(request_source: text, response: text) -> R
         # complete validated pending-grant receipt and durability fields.
         return Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
     if ["dispatch", "resume-execution", "inspect-execution"].contains(request.action):
-        val packet_path = if request.action == "inspect-execution": "" else: "/transport-packet"
-        val shape = CaretExecutionRequestV2(executable: "/transport-decoder", action: request.action,
-            state_root: "/transport-state", controller_id: request.controller_id,
+        val packet_path = if request.action == "inspect-execution": "" else: gateway_synthetic_path_v1("transport-packet")
+        val shape = CaretExecutionRequestV2(executable: gateway_synthetic_path_v1("transport-decoder"), action: request.action,
+            state_root: gateway_synthetic_path_v1("transport-state"), controller_id: request.controller_id,
             request_uid: request.request_uid, packet_path: packet_path)
         val checked = caret_execution_decode_v2(shape, response, "", 0)
         if not checked.confirmed: return Err(checked.code)
@@ -414,9 +417,9 @@ pub fn controller_gateway_response_v1(request_source: text, response: text) -> R
         if sdn_encode_canonical(SdnValue.Dict(actual)) != sdn_encode_canonical(SdnValue.Dict(fields)):
             return Err("controller-cancellation-reply-mismatch")
         return Ok(sdn_encode_canonical(SdnValue.Dict(actual)))
-    val source_path = if request.action == "submit": "/transport-source" else: ""
-    val shape = CaretOrchestratorRequestV1(executable: "/transport-decoder", action: request.action,
-        state_root: "/transport-state", controller_id: request.controller_id, request_uid: request.request_uid,
+    val source_path = if request.action == "submit": gateway_synthetic_path_v1("transport-source") else: ""
+    val shape = CaretOrchestratorRequestV1(executable: gateway_synthetic_path_v1("transport-decoder"), action: request.action,
+        state_root: gateway_synthetic_path_v1("transport-state"), controller_id: request.controller_id, request_uid: request.request_uid,
         source_path: source_path, ns: request.ns, name: request.name)
     val checked = caret_orchestrator_decode_reply_v1(shape, response, "", 0)
     if not checked.confirmed: return Err(checked.code)

@@ -121,3 +121,16 @@ Verdict: SUPERSEDED — fault boundary implemented and verified on the
 refreshed seed. (The residual "Related, still uncovered" lexer note above is
 hardened, not censused; the boundary now contains it if it ever triggers.)
 
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: `fix-implemented-verification-pending` -> **`closed`**.
+- Linux verification reproduced a failure (`0/1`) in `test/01_unit/app/test_runner_new/preprocess_fault_boundary_spec.spl`:
+  - `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl` set `SIMPLE_TEST_CHILD_ENV_SCRUB_ENV=1` before calling `preprocess_boundary_failure`, and `preprocess_boundary_failure` called `process_run_bounded`, which scrubbed `SIMPLE_EXECUTION_MODE=interpret`. As a result `preprocess_probe.spl` ran on JIT instead of the interpreter, returned `PREPROCESS_PROBE_OK`, and let the 200k-newline hostile spec fall through into `preprocess_infix_matchers_only` (54s O(N^2) string concat) and fail with `TERMINATED: Memory limit exceeded (16GB)`.
+- Fixed:
+  - Switched `preprocess_boundary_failure` in `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl` to `process_run_bounded_spec_child` so `preprocess_probe.spl` keeps `SIMPLE_EXECUTION_MODE=interpret` and catches `scan_token` stack overflow in the isolated child.
+  - Added fast-path (`not content.contains("expect ")`) and O(N) `[text].join("\n")` assembly to `preprocess_infix_matchers_only` in `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl` and `src/lib/nogc_sync_mut/test_runner/test_result_wrapper.spl`.
+- Re-verified on Linux:
+  - `test/01_unit/app/test_runner_new/preprocess_fault_boundary_spec.spl`: `1 total, 1 passed, 0 failed` (`4045ms`).
+  - `test/01_unit/app/test_runner_new/preprocess_fault_boundary_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`384ms`).

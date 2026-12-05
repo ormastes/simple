@@ -419,3 +419,28 @@ parity-checked refactor. Per lane policy and this document's own section 6
 rule: nothing was absorbed into the baseline, the gate was not weakened, and
 no refactor was attempted. Paydown of the residue remains owner-reserved
 (renderer/compositor lanes). No code change.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) prose-scoring fix:**
+  - Running `sh scripts/check/check-cpu-hotloop-idiom.shs` on the live tree surfaced 3 false-positive `LOOP` violations in `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl` lines 27, 30, 34 (`for any other element...`, `for a disabled field...`, `for width:40px...`), all inside a triple-quoted `"""..."""` docstring.
+  - Updated `scripts/check/check-cpu-hotloop-idiom.shs` to index lines inside `"""..."""` docstrings per designated file and drop hits on those lines before `code_only` filtering (without adding any `|| true`/`|| echo` fail-open patterns).
+  - Added regression fixtures under `test/03_system/app/ui/feature/fixture/cpu_hotloop_docstring/` (`docstring_prose.spl` -> `new=0`, `ok=true`, exit 0; `docstring_prose_and_loop.spl` -> `new=1`, exit 1) and `REQ-CPU-HOTLOOP-019` in `test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` (`19 total, 18 passed, 1 failed`, where the 1 failure is the intentionally-red full-tree ratchet `REQ-CPU-HOTLOOP-018`).
+  - Live full-tree count after fix: `baselined=155`, `current=189` (down from 192), `new=48` (down from 51), `stale=9`, `ok=false` (exit 1).
+  - Status remains `open` for genuine renderer/compositor loop paydown.
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`)
+
+- Reproduced on Windows at release/1.0.0 `c307391b76f`:
+  `sh scripts/check/check-cpu-hotloop-idiom.shs` -> `baselined=155 current=190 new=49 stale=9 ok=false`, exit 1.
+- Re-checked the 49 `new` hits for prose: every one is a code line (46 LOOP headers,
+  3 `substring(i, i + 1)` SUBSTR); no comment / string / docstring hits remain after
+  the 2026-11-29 docstring fix.
+- **Pruned the 9 stale baseline keys only** (`scripts/check/cpu_lane_hotloop_baseline.txt`,
+  9 deletions, 0 keys added, 0 counts raised — a strict ratchet-down). Re-run:
+  `baselined=141 current=190 new=49 stale=0 ok=false`, exit 1.
+- Several remaining `new` keys are churn of the pruned ones (e.g. `while i0 < iters:`
+  -> `while i0 < iters and clock0 - t0 < KERNEL_PROBE_WINDOW_US:` in `backend_software.spl`),
+  but absorbing them would bless real loops too; not done. REQ-CPU-HOTLOOP-018 stays red
+  by design. Status stays `open` for renderer/compositor paydown.

@@ -10,12 +10,17 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+QEMU_LINEAGE_LIB_ONLY=1
+. "$ROOT_DIR/scripts/qemu/simple-qemu-lineage.shs"
+
 ELF="${ELF:-build/os/simpleos_riscv64.elf}"
 IMAGE="${IMAGE:-build/os/fat32-riscv64-pid1.img}"
 SERIAL_LOG="${SERIAL_LOG:-build/os/qemu-rv64-pid1-catalog.serial.log}"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-60}"
 ALLOW_PREBUILT_ARTIFACT=false
 TEST_NET_FAULT_AFTER_READY=false
+RUN_NONCE="${SIMPLEOS_QEMU_NONCE:-}"
+REQUIRE_CLEAN_SOURCE="${REQUIRE_CLEAN_SOURCE:-false}"
 
 # These are evidence markers, not implementation claims.  A live service
 # lifecycle gate is enabled only after trusted runtime owners emit every one
@@ -32,7 +37,7 @@ MARKER_NET_RESTART='[pid1] service-restart service=net'
 MARKER_NET_REVOKED='[kernel] job-teardown service=net revoked-cspaces='
 
 usage() {
-    echo "Usage: sh scripts/qemu/qemu_rv64_pid1_catalog_test.shs [--elf <kernel>] [--image <fat32>] [--serial-log <path>] [--boot-timeout <seconds>] [--test-net-fault-after-ready] [--allow-prebuilt-artifact]" >&2
+    echo "Usage: sh scripts/qemu/qemu_rv64_pid1_catalog_test.shs [--elf <kernel>] [--image <fat32>] [--serial-log <path>] [--boot-timeout <seconds>] [--nonce <nonce>] [--require-clean-source] [--test-net-fault-after-ready] [--allow-prebuilt-artifact]"
 }
 
 runtime_marker_is_emitted() {
@@ -78,21 +83,28 @@ serial_has_required_lifecycle_evidence() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --elf) shift; [ "$#" -gt 0 ] || { usage; exit 2; }; ELF="$1" ;;
+        --elf) shift; [ "$#" -gt 0 ] || { usage >&2; exit 2; }; ELF="$1" ;;
         --elf=*) ELF="${1#*=}" ;;
-        --image) shift; [ "$#" -gt 0 ] || { usage; exit 2; }; IMAGE="$1" ;;
+        --image) shift; [ "$#" -gt 0 ] || { usage >&2; exit 2; }; IMAGE="$1" ;;
         --image=*) IMAGE="${1#*=}" ;;
-        --serial-log) shift; [ "$#" -gt 0 ] || { usage; exit 2; }; SERIAL_LOG="$1" ;;
+        --serial-log) shift; [ "$#" -gt 0 ] || { usage >&2; exit 2; }; SERIAL_LOG="$1" ;;
         --serial-log=*) SERIAL_LOG="${1#*=}" ;;
-        --boot-timeout) shift; [ "$#" -gt 0 ] || { usage; exit 2; }; BOOT_TIMEOUT="$1" ;;
+        --boot-timeout) shift; [ "$#" -gt 0 ] || { usage >&2; exit 2; }; BOOT_TIMEOUT="$1" ;;
         --boot-timeout=*) BOOT_TIMEOUT="${1#*=}" ;;
+        --nonce) shift; [ "$#" -gt 0 ] || { usage >&2; exit 2; }; [ -n "$1" ] || { usage >&2; exit 2; }; RUN_NONCE="$1" ;;
+        --nonce=*) RUN_NONCE="${1#*=}"; [ -n "$RUN_NONCE" ] || { usage >&2; exit 2; } ;;
+        --require-clean-source) REQUIRE_CLEAN_SOURCE=true ;;
         --test-net-fault-after-ready) TEST_NET_FAULT_AFTER_READY=true ;;
         --allow-prebuilt-artifact) ALLOW_PREBUILT_ARTIFACT=true ;;
         --help|-h) usage; exit 0 ;;
-        *) echo "error: unknown option: $1" >&2; usage; exit 2 ;;
+        *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ -n "$RUN_NONCE" ]; then
+    qemu_lineage_validate_nonce "$RUN_NONCE" || exit 2
+fi
 
 # A handoff proves only that kernel control reached PID1.  It cannot stand in
 # for real userspace launch/readiness/crash/restart/revocation evidence.  Do
@@ -115,16 +127,10 @@ command -v qemu-system-riscv64 >/dev/null 2>&1 || { echo "error: qemu-system-ris
 
 if [ "$ALLOW_PREBUILT_ARTIFACT" = false ]; then
     STAMP="${ELF}.build_stamp"
-    [ -f "$STAMP" ] || { echo "error: current-source RV64 build stamp missing: $STAMP" >&2; exit 1; }
-    grep -qx 'entry=src/os/kernel/arch/riscv64/boot.spl' "$STAMP" || {
-        echo "error: kernel stamp is not the os_main/PID1 RV64 boot entry: $STAMP" >&2
-        exit 1
-    }
-    grep -qx 'target=riscv64-unknown-none' "$STAMP" || {
-        echo "error: kernel stamp is not a freestanding RV64 target: $STAMP" >&2
-        exit 1
-    }
-    [ "$STAMP" -nt "$ELF" ] || { echo "error: stale kernel build stamp: $STAMP" >&2; exit 1; }
+    set -- --arch riscv64 --elf "$ELF" --stamp "$STAMP"
+    [ "$REQUIRE_CLEAN_SOURCE" = true ] && set -- "$@" --require-clean
+    [ -n "$RUN_NONCE" ] && set -- "$@" --nonce "$RUN_NONCE"
+    qemu_lineage_validate_build_stamp "$@" || exit 1
 fi
 
 # The aliases are physical FAT names, intentionally independent of VFAT LFN.
@@ -174,6 +180,9 @@ while [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
        grep -Fq '[os_main] PID1 prepared pid=' "$SERIAL_LOG" && \
        grep -Fq '[pid1] userspace handoff pid=' "$SERIAL_LOG" && \
        serial_has_required_lifecycle_evidence; then
+        if [ -n "$RUN_NONCE" ]; then
+            qemu_lineage_validate_serial_nonce --serial "$SERIAL_LOG" --nonce "$RUN_NONCE" || exit 1
+        fi
         echo "PID1 SERVICE LIFECYCLE PASSED"
         exit 0
     fi

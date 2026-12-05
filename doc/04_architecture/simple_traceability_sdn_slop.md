@@ -94,3 +94,14 @@ is mandatory. Parallel implementation is file-owned and parent-reviewed.
 Release destination is `release/1.0` unless the user selects another line;
 release policy and exact target evidence must be satisfied before integration.
 No tag or package publication is implied.
+
+
+---
+
+## Scenario Matrix Join, Attempt Observations & Reverse Impact Queries
+
+Extended in `src/lib/common/traceability/case_events.spl`, `src/lib/nogc_sync_mut/spec/trace_events.spl`, and `src/app/traceability/query_scenario_matrix_v1.spl`:
+
+- **Opt-in Attempt Observations**: Case attempts optionally carry `attempt_id`, `parameter_digest`, deduplicated `module_hits`, ordered `TraceTransitionEventV1` records, and `TraceCaptureCompletenessV1` (`Complete`, `Partial`, `UnsupportedBoundary`, `NotCollected`). Legacy event streams remain backward-compatible and default to `NotCollected`.
+- **Bounded Feature × Layer Matrix Join**: `query_scenario_matrix_v1` joins scenario observations with MDSOC+ `ModuleArchitectureMembershipV1` cells bounded by `page_limit`, preserves distinct status flags (`declared`, `changed`, `executed`, `arch_violation`, `failed_check`), routes unannotated executed hits to `"unmapped"` with `TRACE-UNMAPPED-MODULE`, and flags revision mismatches (`TRACE-JOIN-REVISION-MISMATCH`), dropped events, and outliving tasks.
+- **Canonical Deduplication & Reverse Impact**: Modules shared across multiple feature memberships are deduplicated across scenario executed counts (`unique_executed_ids`), while `query_reverse_module_impact_v1` maps any module back to all scenario attempts and cells exercising it.

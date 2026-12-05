@@ -1,5 +1,5 @@
 use std.nogc_sync_mut.text_layout.font_types.{FontRenderQuad}
-use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.utf8.{text_codepoints, codepoint_is_cluster_extend}
 
 # Apply the producer-resolved per-character advances to an already rasterized
 # font batch. Atlas ownership stays in FontRenderer; only destination positions
@@ -102,6 +102,114 @@ fn font_batch_apply_advances(content: text, natural_advances: [i32], advance_wid
         )
         index = index + 1
     true
+
+# True when `content` carries a combining mark: the caller skips copying the
+# staged quads for the (usual) run without one. Every mark is non-ASCII, so
+# an all-ASCII run answers without decoding.
+fn font_text_has_cluster_extend(content: text) -> bool:
+    val bytes = content.bytes()
+    var any_wide = false
+    var bi: i64 = 0
+    while bi < bytes.len() and not any_wide:
+        if bytes[bi] >= 0xCC:
+            any_wide = true
+        bi = bi + 1
+    if not any_wide:
+        return false
+    for cp in text_codepoints(content):
+        if codepoint_is_cluster_extend(cp):
+            return true
+    false
+
+# Centres each combining mark's staged quads on its base's advance box, IN
+# PLACE. A mark takes no advance (`_text_pen_milli`), so it is staged at the
+# pen after its base with the font's own bearing; Chrome 159 (HarfBuzz GPOS
+# mark-to-base) puts it over the base instead. Measured at 64 px (default
+# sans, Liberation metrics), the mark's ink centre sits ~2.5 px right of the
+# base's advance centre for e, l and m; that centre is the target (< 1 px
+# off at 16 px). Limits, stated: no vertical
+# anchor (a mark keeps the font's design height: Chrome lowers it over an
+# x-height base and raises it over a tall one), and a
+# second mark overlaps the first (no mark-to-mark stacking). `advance_widths`
+# are the run's per-codepoint pens from origin 0, as `font_batch_apply_advances`
+# uses them. `glyphless[k]` (one per codepoint) marks a cluster-extend
+# codepoint the face has no glyph for: its quads are emptied, not moved.
+# A kana sound mark (U+3099 / U+309A) a composition did not absorb (`x`
+# + U+3099) is NOT moved: CJK faces draw it left of its own origin, over the
+# upper right of the char before, and Chrome 159 keeps that design placement.
+fn font_batch_center_marks(content: text, advance_widths: [i32], glyphless: [bool], mut quads: [FontRenderQuad]):
+    val codepoints = text_codepoints(content)
+    val n = codepoints.len()
+    if n == 0 or quads.len() == 0:
+        return
+    var has_mark = false
+    var ci: i64 = 0
+    while ci < n:
+        if codepoint_is_cluster_extend(codepoints[ci]):
+            has_mark = true
+        ci = ci + 1
+    if not has_mark:
+        return
+    val widths = font_advances_codepoint_arity(codepoints, advance_widths)
+    if widths.len() != n:
+        return
+    # Doubled coordinates keep the half-advance centre exact.
+    var byte_offsets: [i64] = [0; n]
+    var centre2: [i64] = [0; n]
+    var byte_offset: i64 = 0
+    var pen: i64 = 0
+    var base_centre2: i64 = 0
+    ci = 0
+    while ci < n:
+        byte_offsets[ci] = byte_offset
+        byte_offset = byte_offset + font_codepoint_utf8_len(codepoints[ci])
+        if codepoint_is_cluster_extend(codepoints[ci]):
+            centre2[ci] = base_centre2
+        else:
+            base_centre2 = pen * 2 + widths[ci].to_i64()
+        pen = pen + widths[ci].to_i64()
+        ci = ci + 1
+    var codepoint_space = true
+    var qi: i64 = 0
+    while qi < quads.len():
+        if quads[qi].byte_offset < 0 or quads[qi].byte_offset >= n:
+            codepoint_space = false
+        qi = qi + 1
+    var lo: [i64] = [2147483647; n]
+    var hi: [i64] = [-2147483648; n]
+    var cps_of: [i64] = [-1; quads.len()]
+    qi = 0
+    while qi < quads.len():
+        val q = quads[qi]
+        val k = if codepoint_space: q.byte_offset else: _font_character_index(byte_offsets, q.byte_offset)
+        if k >= 0 and k < n and codepoint_is_cluster_extend(codepoints[k]) and q.width > 0:
+            cps_of[qi] = k
+            if q.dst_x.to_i64() < lo[k]:
+                lo[k] = q.dst_x.to_i64()
+            if q.dst_x.to_i64() + q.width.to_i64() > hi[k]:
+                hi[k] = q.dst_x.to_i64() + q.width.to_i64()
+        qi = qi + 1
+    qi = 0
+    while qi < quads.len():
+        val k = cps_of[qi]
+        if k >= 0:
+            val q = quads[qi]
+            # A glyphless mark (ZWJ, a variation selector, a mark the face
+            # does not cover) draws nothing, as in the gray lane and Chrome
+            # 159 (`a&#xFE0F;c` inks as `ac`): its missing-glyph box would
+            # otherwise be centred onto its base.
+            val drop = glyphless.len() == n and glyphless[k]
+            val d2 = centre2[k] - (lo[k] + hi[k])
+            val kana_mark = codepoints[k] == 0x3099 or codepoints[k] == 0x309A
+            val shift = if drop or kana_mark: 0 else if d2 >= 0: (d2 + 1) / 2 else: 0 - ((1 - d2) / 2)
+            quads[qi] = FontRenderQuad(
+                codepoint: q.codepoint, byte_offset: q.byte_offset,
+                dst_x: (q.dst_x.to_i64() + shift).to_i32(), dst_y: q.dst_y,
+                width: if drop: 0 else: q.width, height: if drop: 0 else: q.height,
+                atlas_x: q.atlas_x, atlas_y: q.atlas_y,
+                color: q.color, cluster: q.cluster
+            )
+        qi = qi + 1
 
 # ---------------------------------------------------------------------------
 # Index-space helpers (2026-09-12).

@@ -1,0 +1,88 @@
+"""Decode the byte boundary of the hosted Arrow C fixed-width bridge."""
+
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.processing.arrow_primitive_slice.{ProcessingArrowPrimitiveSlice, ProcessingArrowValidity}
+use std.common.processing.arrow_record_batch.{
+    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch, processing_arrow_record_schema_indices
+}
+
+class _ArrowPacketReader:
+    bytes: [u8]
+    var position: i64
+
+    me word() -> Result<i64, text>:
+        if self.bytes.len().to_i64() - self.position < 4:
+            return Err("arrow-snapshot-truncated")
+        val word = bytes_read_le_at(self.bytes, self.position, 4).to_i64()
+        self.position = self.position + 4
+        Ok(word)
+
+    me take(length: i64) -> Result<[u8], text>:
+        if length < 0 or length > self.bytes.len().to_i64() - self.position:
+            return Err("arrow-snapshot-truncated")
+        val end = self.position + length
+        var data: [u8] = []
+        for i in self.position..end:
+            data.push(self.bytes[i])
+        self.position = end
+        Ok(data)
+
+    me validity(length: i64) -> Result<ProcessingArrowValidity, text>:
+        val count_word = self.word()?
+        val count = if count_word == 4294967295: -1 else: count_word
+        val bit = self.word()?
+        val size = self.word()?
+        if count > length or bit > 7:
+            return Err("arrow-snapshot-validity")
+        if size == 0:
+            if bit != 0 or (length > 0 and count != 0):
+                return Err("arrow-snapshot-validity")
+            return Ok(ProcessingArrowValidity(offset: 0, null_count: count, bitmap: None))
+        if length == 0 or size != (length + bit + 7) / 8:
+            return Err("arrow-snapshot-validity")
+        val data = self.take(size)?
+        Ok(ProcessingArrowValidity(offset: bit, null_count: count, bitmap: Some(data)))
+
+    me name() -> Result<text, text>:
+        val size = self.word()?
+        if size == 0 or size > 1024: return Err("arrow-snapshot-name-length")
+        val data = self.take(size)?
+        for byte in data:
+            if byte == 0u8: return Err("arrow-snapshot-name-nul")
+        match validated_utf8_bytes_to_text_linear(data):
+            case Ok(value): Ok(value)
+            case Err(_): Err("arrow-snapshot-name-utf8")
+
+pub fn processing_arrow_decode_snapshot(bytes: [u8]) -> Result<ProcessingArrowRecordBatch, text>:
+    """Return owned metadata and columns from a Version 1 fixed-width snapshot."""
+    if bytes.len() > 16777216: return Err("arrow-snapshot-size-limit")
+    var reader = _ArrowPacketReader(bytes: bytes, position: 0)
+    if reader.take(4)? != [65u8, 83u8, 67u8, 49u8]: return Err("arrow-snapshot-version")
+    val root_flags = reader.word()?
+    val length = reader.word()?
+    val field_count = reader.word()?
+    if length > 16777216 or field_count > 4096: return Err("arrow-snapshot-shape")
+    val validity = reader.validity(length)?
+    var fields: [ProcessingArrowFieldSchema] = []
+    var columns: [ProcessingArrowPrimitiveSlice] = []
+    for i in 0..field_count:
+        val name = reader.name()?
+        val width = reader.word()?
+        val flags = reader.word()?
+        if width != 2 and width != 4 and width != 8: return Err("arrow-snapshot-width")
+        if flags != 0 and flags != 2: return Err("arrow-snapshot-field-flags")
+        val size = reader.word()?
+        if size != length * width: return Err("arrow-snapshot-column-length")
+        val values = reader.take(size)?
+        val mask = reader.validity(length)?
+        val format = if width == 8: "g" elif width == 4: "I" else: "e"
+        fields.push(ProcessingArrowFieldSchema(name: name, format: format, flags: flags,
+            child_count: 0, has_dictionary: false, has_extension: false))
+        columns.push(ProcessingArrowPrimitiveSlice(data: values, offset: 0, length: length,
+            validity: mask, ancestors: []))
+    if reader.position != bytes.len().to_i64(): return Err("arrow-snapshot-trailing-bytes")
+    val root = ProcessingArrowFieldSchema(name: "", format: "+s", flags: root_flags,
+        child_count: field_count, has_dictionary: false, has_extension: false)
+    processing_arrow_record_schema_indices(root, fields)?
+    Ok(ProcessingArrowRecordBatch(schema: root, fields: fields, columns: columns, length: length, validity: validity))

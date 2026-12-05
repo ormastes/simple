@@ -311,6 +311,17 @@ pub(super) fn eval_literal_expr(
             if crate::value::strict_mem_enabled() && env.is_uninit(name) {
                 return Err(CompileError::semantic(format!("strict-mem: read of uninitialized {name}")));
             }
+            // A class renamed to its owner-exact symbol (same-named classes of
+            // several flattened modules) is named here by the local name its
+            // module sees -- its own declaration, or an import / alias of it.
+            if crate::interpreter::owner_qualified_classes_enabled() && !env.is_local(name) {
+                if let Some(class_name) = crate::interpreter::owner_qualified_class_symbol(name) {
+                    return Ok(Some(Value::Constructor { class_name }));
+                }
+            }
+            // A pending `use lazy` of THIS module that binds `name` loads now,
+            // before any same-named definition can answer (lazy_imports.rs).
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -447,6 +458,11 @@ pub(super) fn eval_literal_expr(
             let global_val = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
             if let Some(val) = global_val {
                 return Ok(Some(val));
+            }
+            // First use of a name bound by a pending `use lazy`: load that
+            // module now and resolve again (interpreter_module/lazy_imports.rs).
+            if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
+                return eval_literal_expr(expr, env, functions, classes, enums, impl_methods);
             }
             // Last-chance unit lookup: a bare lowercase identifier like
             // `kmph` may refer to a registered unit symbol used as a type
@@ -687,6 +703,17 @@ fn format_value_with_spec_interp(v: &Value, spec: &str) -> String {
             };
             let prec = precision.unwrap_or(6);
             format!("{:.prec$}%", f * 100.0, prec = prec)
+        }
+        // A float with a precision and no type code is fixed point (`.2` ==
+        // `.2f`); truncating its display text printed `3.` for 3.14159. Same
+        // rule as the runtimes' `rt_value_format_string`.
+        '\0' if precision.is_some() && matches!(v, Value::Float(_) | Value::Float32(_)) => {
+            let f = match v {
+                Value::Float32(f) => *f as f64,
+                Value::Float(f) => *f,
+                _ => 0.0,
+            };
+            format!("{:.prec$}", f, prec = precision.unwrap_or(6))
         }
         _ => {
             // Default: string representation, with precision as max length

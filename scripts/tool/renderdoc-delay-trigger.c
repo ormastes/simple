@@ -78,7 +78,12 @@ static void log_ptr_value(const char *key, const void *value) {
 
 static void *real_dlsym_lookup(void *handle, const char *symbol) {
     if (!real_dlsym_fn) {
-        real_dlsym_fn = (real_dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        /* dlsym's glibc symbol version is per-arch: GLIBC_2.2.5 is x86_64 only,
+           aarch64 has GLIBC_2.17, and glibc >= 2.34 adds GLIBC_2.34 everywhere. */
+        static const char *const dlsym_versions[] = {"GLIBC_2.34", "GLIBC_2.17", "GLIBC_2.2.5"};
+        for (size_t v = 0; !real_dlsym_fn && v < sizeof(dlsym_versions) / sizeof(dlsym_versions[0]); v++) {
+            real_dlsym_fn = (real_dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", dlsym_versions[v]);
+        }
     }
     return real_dlsym_fn ? real_dlsym_fn(handle, symbol) : NULL;
 }

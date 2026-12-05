@@ -1,0 +1,75 @@
+"""
+Native regression: `Concrete?` local assigned to a NON-optional trait field.
+
+The defect lives only in native MIR lowering
+(src/compiler/50.mir/_MirLowering/native_trait_conversion.spl): an
+`Optional(Named)` source searched trait implementations with an EMPTY
+concrete owner and failed with
+`missing native trait implementation: Backend for `.
+`use std.spec` runs this file on the interpreter, which never reaches that
+code, so the fixtures are compiled with `native-build` in a child process
+and the produced binary is executed here.
+
+Binary under test: `SIMPLE_SPEC_COMPILER` (default `bin/release/simple`).
+The Rust seed needs `SIMPLE_BOOTSTRAP=1` in the environment for
+`native-build`; the child inherits it.
+
+Bug: doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+"""
+
+use std.spec
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn rt_env_get(key: text) -> text?
+
+val FIXTURE_DIR = "test/01_unit/compiler/codegen/fixtures"
+val OUT_DIR = "build/test/option_narrow_trait_field"
+
+fn compiler_bin() -> text:
+    val override = rt_env_get("SIMPLE_SPEC_COMPILER") ?? ""
+    if override != "":
+        return override
+    return "bin/release/simple"
+
+fn build_fixture(name: text) -> (text, text, i64):
+    val _mk = rt_process_run("mkdir", ["-p", OUT_DIR])
+    rt_process_run(compiler_bin(), ["native-build", "{FIXTURE_DIR}/option_narrow_var_trait_field_{name}.spl", "-o", "{OUT_DIR}/{name}"])
+
+fn build_and_run(name: text) -> (text, text, i64):
+    """native-build fixture `name`, then run it. A build failure is returned
+    with exit code -1000 so no runtime assertion can pass on it."""
+    val built = build_fixture(name)
+    if built.2 != 0:
+        return (built.0, built.1, -1000)
+    rt_process_run("{OUT_DIR}/{name}", [])
+
+describe "native: Option local into a trait-typed field (assignment statements)":
+    it "var binding after an is_none() early return converts the payload":
+        val result = build_and_run("var")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=7"))
+
+    it "val binding after an is_none() early return converts the payload":
+        val result = build_and_run("val")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=7"))
+
+    it "Trait? place source is the trait object":
+        val result = build_and_run("trait_opt")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=8"))
+
+    it "Trait? non-place (call result) source is bitcast to the trait object":
+        val result = build_and_run("trait_opt_call")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=9"))
+
+    it "an unguarded None builds, then traps with the unwrap message":
+        val result = build_and_run("none_traps")
+        assert_true(result.2 != -1000)
+        assert_true(result.1.contains(".unwrap() called on None"))
+        assert_false(result.0.contains("r="))
+
+    it "a call argument does NOT implicitly unwrap (scope stays assignment-only)":
+        val built = build_fixture("call_arg_rejected")
+        assert_true(built.2 != 0)

@@ -1,0 +1,235 @@
+# Purpose and audience: Phase 4 & 5 executable specification covering BSD/SimpleOS HAL providers,
+# SDN policy compiler & workspace tightening-only rules, Caret shared security service,
+# hash-chained redacted audit pipeline, bounded verification cache, and scoped connection pool.
+# @req REQ-SEC-PHASE4-5-PLATFORMS-POLICY-CARET-CACHE
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.contracts.security.authority_v1.{AuditDurabilityObligation}
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderErrorCode,
+    ProviderRequirementV1
+}
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.nogc_sync_mut.security.providers.freebsd_provider_v1.{
+    FreeBsdPeerCredentialsV1,
+    freebsd_capsicum_capabilities,
+    verify_freebsd_ipc_caller,
+    verify_freebsd_retained_fd
+}
+use std.nogc_sync_mut.security.providers.openbsd_provider_v1.{
+    OpenBsdPeerCredentialsV1,
+    OpenBsdPledgeUnveilPolicyV1,
+    openbsd_pledged_capabilities,
+    verify_openbsd_pledge_and_caller
+}
+use std.nogc_sync_mut.security.providers.netbsd_provider_v1.{
+    NetBsdPeerCredentialsV1,
+    netbsd_independent_capabilities,
+    verify_netbsd_independent_qualification
+}
+use std.nogc_sync_mut.security.providers.simpleos_provider_v1.{
+    SimpleOsHalCapabilitiesV1,
+    simpleos_provider_capabilities,
+    verify_simpleos_key_operation
+}
+use std.nogc_sync_mut.security.providers.registry_v1.{
+    ProviderRegistryV1,
+    register_bsd_and_simpleos_providers
+}
+use std.nogc_sync_mut.security.providers.linux_provider_v1.{linux_software_vault_capabilities}
+use std.common.security.policy_compiler_v1.{
+    SecurityPolicyConfigV1,
+    compile_security_policy,
+    merge_workspace_policy,
+    parse_sdn_security_policy
+}
+use std.common.security.verification_cache_v1.{
+    CacheLookupOutcomeV1,
+    ScopedConnectionPoolV1,
+    VerificationCacheKeyV1,
+    VerificationCacheV1
+}
+use std.nogc_sync_mut.security.audit_pipeline_v1.{
+    AuditRecordV1,
+    SecurityAuditPipelineV1,
+    redact_audit_secrets,
+    verify_audit_checkpoint
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use app.llm_caret.auth.security_service_v1.{
+    CaretSecurityServiceV1,
+    CaretSurfaceKind
+}
+
+fn _p4_seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 7) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Phase 4 FreeBSD, OpenBSD, NetBSD, and SimpleOS HAL providers":
+    it "enforces independent BSD checks and fails closed on missing SimpleOS HAL contracts":
+        step("Verify FreeBSD Capsicum, OpenBSD pledge/unveil, and NetBSD anti-inheritance checks")
+        val f_bad = FreeBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 42, capsicum_entered: false, retained_dirfd_count: 1)
+        expect(verify_freebsd_ipc_caller(1000, true, f_bad).is_err()).to_equal(true)
+        val f_ok = FreeBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 42, capsicum_entered: true, retained_dirfd_count: 2)
+        expect(verify_freebsd_ipc_caller(1000, true, f_ok).is_ok()).to_equal(true)
+        expect(verify_freebsd_retained_fd(3, "../etc/passwd").is_err()).to_equal(true)
+        expect(verify_freebsd_retained_fd(3, "vault.dat").is_ok()).to_equal(true)
+
+        val o_pol = OpenBsdPledgeUnveilPolicyV1(pledges: ["stdio", "unix"], unveil_paths: ["/var/ssecd"], unveil_locked: false)
+        val o_peer = OpenBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 88, policy: o_pol)
+        expect(verify_openbsd_pledge_and_caller(1000, "rpath", false, o_peer).is_err()).to_equal(true)
+        expect(verify_openbsd_pledge_and_caller(1000, "unix", true, o_peer).is_err()).to_equal(true)
+        val o_pol_ok = OpenBsdPledgeUnveilPolicyV1(pledges: ["stdio", "unix"], unveil_paths: ["/var/ssecd"], unveil_locked: true)
+        expect(verify_openbsd_pledge_and_caller(1000, "unix", true, OpenBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 88, policy: o_pol_ok)).is_ok()).to_equal(true)
+
+        val n_peer = NetBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 99, unpriv_verified: true, qualification_stamp: "netbsd-v1:pass")
+        expect(verify_netbsd_independent_qualification(1000, n_peer, true).is_err()).to_equal(true)
+        expect(verify_netbsd_independent_qualification(1000, n_peer, false).is_ok()).to_equal(true)
+
+        step("Verify SimpleOS 8 HAL contracts fail closed on missing primitives and incarnation bump")
+        var incomplete = SimpleOsHalCapabilitiesV1.full(4, true)
+        incomplete.entropy_ready = false
+        val miss_res = simpleos_provider_capabilities(incomplete)
+        expect(miss_res.is_err()).to_equal(true)
+        val miss_is_unsupported = match miss_res:
+            Err(e):
+                match e.code:
+                    ProviderErrorCode.UnsupportedRequirement: true
+                    _: false
+            Ok(_): false
+        expect(miss_is_unsupported).to_equal(true)
+
+        val hal_ok = SimpleOsHalCapabilitiesV1.full(4, true)
+        expect(simpleos_provider_capabilities(hal_ok).is_ok()).to_equal(true)
+        expect(verify_simpleos_key_operation(hal_ok, 3, false, false).is_err()).to_equal(true)
+        expect(verify_simpleos_key_operation(hal_ok, 4, true, false).is_err()).to_equal(true)
+        expect(verify_simpleos_key_operation(hal_ok, 4, false, false).is_ok()).to_equal(true)
+
+        var reg = ProviderRegistryV1.new(4)
+        expect(register_bsd_and_simpleos_providers(reg, false, hal_ok).is_ok()).to_equal(true)
+        expect(reg.list_providers().len()).to_equal(4)
+
+describe "Phase 4 SDN policy compiler, Caret shared service, and audit pipeline":
+    it "compiles SDN policy, rejects workspace weakening, and runs Caret live inspections":
+        step("Compile host + tightening workspace SDN policy and reject weakening attempts")
+        val host_sdn = "security:\n  version: 1\n  realm: corp.local\n  min_assurance: software_protected\n  approved_algorithms: ed25519,chacha20-poly1305,sha-256,argon2id\n  required_gates: authority_admission,audit_intent\n  trusted_issuers: https://sso.corp.local\n  offline_max_age_sec: 86400\n  max_lease_sec: 900\n  require_durable_audit: true\n  allow_hardware_fallback: false"
+        val tighten_ws_sdn = "security:\n  realm: corp.local\n  min_assurance: hardware_key_custody\n  required_gates: authority_admission,audit_intent,workspace_strict\n  offline_max_age_sec: 3600\n  max_lease_sec: 300"
+
+        val candidates = [
+            linux_software_vault_capabilities(false),
+            freebsd_capsicum_capabilities(true),
+            openbsd_pledged_capabilities()
+        ]
+        val req = ProviderRequirementV1.software_identity(KeyPurpose.DeviceEnrollment)
+        val compiled = compile_security_policy(host_sdn, tighten_ws_sdn, candidates, req, 7).unwrap()
+        val snap = compiled.0
+        val diag = compiled.1
+        expect(snap.selected_provider_id).to_equal("freebsd.capsicum_vault")
+        expect(snap.config.max_lease_sec).to_equal(300)
+        expect(diag.rejected_providers.len()).to_equal(2)
+
+        val base = SecurityPolicyConfigV1.default_host("corp.local")
+        val host_cfg = parse_sdn_security_policy(host_sdn, base).unwrap()
+        val bad_issuer_ws = parse_sdn_security_policy("security:\n  realm: corp.local\n  trusted_issuers: https://evil.example", host_cfg).unwrap()
+        expect(merge_workspace_policy(host_cfg, bad_issuer_ws).is_err()).to_equal(true)
+        val bad_gate_ws = parse_sdn_security_policy("security:\n  realm: corp.local\n  required_gates: authority_admission", host_cfg).unwrap()
+        expect(merge_workspace_policy(host_cfg, bad_gate_ws).is_err()).to_equal(true)
+        val bad_audit_ws = parse_sdn_security_policy("security:\n  realm: corp.local\n  require_durable_audit: false", host_cfg).unwrap()
+        expect(merge_workspace_policy(host_cfg, bad_audit_ws).is_err()).to_equal(true)
+
+        step("Verify Caret shared GUI/TUI/CLI/A2UI service redacts secrets and never mints permits")
+        var store = AuthorityStoreV1.new("corp.local")
+        var caret = CaretSecurityServiceV1.new()
+        val proj = caret.login(store, "alice", "dev-1", "ed25519", CaretSurfaceKind.Gui, 1000, 60000).unwrap()
+        expect(proj.session_active).to_equal(true)
+        expect(proj.redacted_session_fingerprint.starts_with("sess-")).to_equal(true)
+
+        val prompt = caret.build_approval_prompt("act-1", "host://ws-1", "caret.run", "/ws/proj", "workspace.exec").unwrap()
+        expect(prompt.can_mint_grant_locally).to_equal(false)
+        expect(caret.approve_intent(store, proj.session_id, 1, prompt, false, 1100).is_err()).to_equal(true)
+        val intent = caret.approve_intent(store, proj.session_id, 1, prompt, true, 1100).unwrap()
+        val permit = caret.connect(store, proj.session_id, 1, intent, "op-caret-1", "host://ws-1", ["caret.run"], 1200).unwrap()
+        expect(permit.principal.value).to_equal("alice")
+
+        # After revocation, live inspect detects inactive session despite any cached UI label
+        expect(caret.revoke(store, proj.session_id)).to_equal(true)
+        val after_rev = caret.inspect(store, proj.session_id, 1, CaretSurfaceKind.A2ui, 1300)
+        expect(after_rev.session_active).to_equal(false)
+        expect(after_rev.required_action).to_equal("reauthenticate")
+        expect(caret.unlock(store, proj.session_id, 1, 1300).is_err()).to_equal(true)
+
+    it "redacts audit secrets, verifies SHA-256 chain & checkpoints, and caches safely":
+        step("Verify hash-chained redacted audit pipeline & Ed25519 checkpoints")
+        var pipe = SecurityAuditPipelineV1.new(8)
+        expect(pipe.append_event("auth", "alice", "session", "deny", AuditDurabilityObligation.DurableIntentBeforeEffect, "access_token=topsecret123", 1000, false).is_err()).to_equal(true)
+
+        val rec1 = pipe.append_event("auth", "alice", "session", "allow", AuditDurabilityObligation.DurableIntentBeforeEffect, "access_token=secretABC scope=read", 1000, true).unwrap()
+        expect(rec1.details_redacted.contains("secretABC")).to_equal(false)
+        expect(rec1.details_redacted.contains("[REDACTED]")).to_equal(true)
+        val _rec2 = pipe.append_event("grant", "alice", "/ws", "allow", AuditDurabilityObligation.DurableReceiptRequired, "op=build.run", 1010, true).unwrap()
+        expect(pipe.verify_chain()).to_equal(true)
+
+        val cp = pipe.sign_checkpoint(_p4_seed(9u8), 1020).unwrap()
+        expect(verify_audit_checkpoint(cp)).to_equal(true)
+
+        # Tamper record & detect chain break
+        val orig = pipe.records[0]
+        pipe.records[0] = AuditRecordV1(
+            seq: orig.seq,
+            timestamp_ms: orig.timestamp_ms,
+            kind: orig.kind,
+            actor_id: "mallory",
+            resource: orig.resource,
+            outcome: orig.outcome,
+            obligation: orig.obligation,
+            details_redacted: orig.details_redacted,
+            prev_hash_hex: orig.prev_hash_hex,
+            record_hash_hex: orig.record_hash_hex,
+            durably_flushed: orig.durably_flushed
+        )
+        expect(pipe.verify_chain()).to_equal(false)
+
+        step("Verify bounded VerificationCacheV1 and ScopedConnectionPoolV1")
+        var vcache = VerificationCacheV1.new(2, 4)
+        val k1 = VerificationCacheKeyV1(artifact_digest: "d1", issuer_realm: "corp.local", key_revision: 1, alg: "ed25519", signed_purpose: "oidc", rule_version: 1, claim_context: "alice")
+        vcache.put_positive(k1, "alice", 5000, 1, 1)
+        val hit1 = match vcache.lookup(k1, 1, 1, 2000):
+            CacheLookupOutcomeV1.HitPositive(p): p == "alice"
+            _: false
+        expect(hit1).to_equal(true)
+        # Bumped revocation generation must miss immediately!
+        val stale_rev = match vcache.lookup(k1, 2, 1, 2000):
+            CacheLookupOutcomeV1.MissOrStale(r): r == "revocation_generation_changed"
+            _: false
+        expect(stale_rev).to_equal(true)
+
+        # Single-flight & negative caching
+        expect(vcache.try_begin_single_flight("k-unknown-1")).to_equal(true)
+        expect(vcache.try_begin_single_flight("k-unknown-1")).to_equal(false)
+        vcache.end_single_flight("k-unknown-1")
+        val k_neg = VerificationCacheKeyV1(artifact_digest: "d-bad", issuer_realm: "corp.local", key_revision: 9, alg: "ed25519", signed_purpose: "oidc", rule_version: 1, claim_context: "")
+        vcache.put_negative(k_neg, 500, 1, 1, 2000)
+        val neg_hit = match vcache.lookup(k_neg, 1, 1, 2200):
+            CacheLookupOutcomeV1.HitNegativeCached: true
+            _: false
+        expect(neg_hit).to_equal(true)
+
+        # Scoped connection pool: never reuses human connection across principal or generation
+        var pool = ScopedConnectionPoolV1.new(4)
+        val acq1 = pool.acquire("host://ws-1", "alice", 1, "tls-d1", 1000, 60000).unwrap()
+        pool.release(acq1.0.conn_id, 1050)
+        val acq2 = pool.acquire("host://ws-1", "alice", 1, "tls-d1", 1100, 60000).unwrap()
+        expect(acq2.1).to_equal(true)
+        pool.release(acq2.0.conn_id, 1110)
+        val acq_agent = pool.acquire("host://ws-1", "alice-agent", 1, "tls-d1", 1120, 60000).unwrap()
+        expect(acq_agent.1).to_equal(false)
+        expect(pool.evict_revoked_principal("alice", 1)).to_equal(1)

@@ -1,0 +1,79 @@
+# Data preparation only. URL shape is not ownership, remote existence or signed
+# registry evidence. The publisher must independently freeze the supplied tag.
+use app.pkg.publish_preflight.{PackagePublishPreflight}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.register.{validate_registration_repository, registration_component}
+use app.pkg.release_sidecar.{PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{github_release_origin_target_v1}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+
+pub struct PreparedPackageSubmission:
+    request_id: text
+    output: text
+    @allow(primitive_api) # reason: idempotent output receipt distinguishes an existing exact file from exclusive creation
+    reused: bool
+
+pub fn validate_publication_github_location(repository: text, tag: text, asset_url: text) -> Result<(), text>:
+    validate_registration_repository(repository)?
+    if repository.ends_with("/.") or repository.ends_with("/.."):
+        return Err("Invalid canonical publisher repository")
+    if not registration_component(tag, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-", 128) or
+            tag.starts_with(".") or tag.starts_with("-") or tag.contains(".."):
+        return Err("Provide an explicit immutable release tag without path or encoding ambiguity")
+    # The address is syntactic only: this validator performs no DNS or IO.
+    val origin = github_release_origin_target_v1(asset_url, "1.1.1.1")?
+    val expected = repository.substring("https://github.com".byte_len()) + "/releases/download/" + tag + "/"
+    if not origin.request_target.starts_with(expected):
+        return Err("Artifact URL must use the exact publisher owner/repository and release tag")
+    Ok(())
+
+pub fn package_submission_proposal(report: PackagePublishPreflight, sidecar: [u8],
+        repository: text, tag: text, asset_url: text) -> Result<SdnValue, text>:
+    validate_publication_github_location(repository, tag, asset_url)?
+    if sidecar.len() != report.sidecar_length or package_bytes_sha256(sidecar)? != report.selection.sidecar_sha256:
+        return Err("Sidecar changed after local preflight")
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_RELEASE_SIDECAR_MAX_BYTES,
+        max_depth: 16, max_nodes: 32768, max_rows: 0, max_cells: 0, max_columns: 0)
+    val release = match sdn_parse_strict_bytes_v1(sidecar, limits):
+        case Ok(document): document.value
+        case Err(_): return Err("Invalid preflight sidecar")
+    val selected = report.selection.artifact
+    Ok(SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-proposal/1"),
+        "status": SdnValue.String("prepared"), "authority": SdnValue.String("local_unverified"),
+        "identity_verified": SdnValue.Bool(false), "repository": SdnValue.String(repository),
+        "tag": SdnValue.String(tag), "release": release,
+        "sidecar": SdnValue.Dict({"sha256": SdnValue.String(report.selection.sidecar_sha256),
+            "length": SdnValue.Int(report.sidecar_length)}),
+        "archive": SdnValue.Dict({"sha256": SdnValue.String(selected.sha256),
+            "length": SdnValue.Int(selected.length), "https": SdnValue.String(asset_url)})}))
+
+pub fn write_package_submission_proposal(proposal: SdnValue, output: text) -> Result<PreparedPackageSubmission, text>:
+    val normalized = output.replace("\\", "/")
+    if not is_absolute_path(normalized) or normalized.starts_with("//") or normalized.contains("//") or normalized.ends_with("/"):
+        return Err("Proposal output must be an explicit canonical absolute file path")
+    val parts = normalized.split("/")
+    for part in parts:
+        if part == "." or part == "..": return Err("Proposal output cannot traverse directories")
+    val leaf = parts[parts.len() - 1]
+    if not registration_component(leaf, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-", 128) or leaf.starts_with("."):
+        return Err("Invalid proposal output filename")
+    val parent = normalized.substring(0, normalized.byte_len() - leaf.byte_len() - 1)
+    if parent == "" or (parent.byte_len() == 2 and parent.byte_at(1) == 58):
+        return Err("Proposal output requires an owned non-root parent")
+    if not dir_is_real_no_follow(parent): return Err("Proposal parent must be an existing stable owned real directory")
+    val canonical = sdn_encode_canonical(proposal)
+    val request_id = package_bytes_sha256(text_to_bytes_linear(canonical))?
+    val content = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-request/1"),
+        "request_id": SdnValue.String(request_id), "proposal": proposal}))
+    if content.byte_len() > 2097152: return Err("Publication proposal exceeds the bounded record profile")
+    val created = file_create_exclusive(normalized, content)
+    val observed = file_read_regular_no_follow_bounded(normalized, 2097152)?
+    if observed != content: return Err("Conflicting publication proposal output; no replacement performed")
+    Ok(PreparedPackageSubmission(request_id: request_id, output: normalized, reused: not created))

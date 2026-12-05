@@ -1,0 +1,457 @@
+# Real domain validator executors for SCV solver candidates (SCVN-P04).
+#
+# Executes real structural, byte-reconstruction, parse, schema-identity,
+# causal-dependency closure, and policy-invariant checks and returns typed
+# ValidatorReceiptV1 records bound to the candidate's exact SHA-256 digest.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.text_bytes.{utf8_bytes_valid}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_located_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.value.{SdnValue}
+use std.scv.scv_config_v1.{scv_config_parse_v1}
+use std.scv.scv_config_routes_v1.{scv_config_routes_parse_v1}
+use std.scv.region_merge.{scv_region_line_balance_ok}
+use std.scv.db_snapshot.{db_snapshot_decode}
+use std.scv.solver_contract_v1.*
+
+@allow(primitive_api)  # Validator receipt boolean result
+pub struct ValidatorReceiptV1:
+    check_id: text
+    domain: text
+    passed: bool
+    status: text
+    subject_digest: text
+    producer_id: text
+    producer_lock: text
+    detail: text
+
+fn _validator_producer_v1(domain: text, name: text, policy: SolverHostPolicyV1) -> (text, text):
+    val expected_full = "scv.validator.{domain}.{name}"
+    val expected_short = "scv.validator.{name}"
+    if policy.validators.len() <= 64:
+        for validator in policy.validators:
+            if validator.provider_id == expected_full or validator.provider_id == expected_short:
+                return (validator.provider_id, validator.lock_digest)
+    ("scv.validator.builtin.{domain}.{name}", policy.solver.lock_digest)
+
+fn _validator_receipt_v1(domain: text, name: text, passed: bool, subject_digest: text,
+        policy: SolverHostPolicyV1, detail: text) -> ValidatorReceiptV1:
+    val (producer_id, producer_lock) = _validator_producer_v1(domain, name, policy)
+    ValidatorReceiptV1(
+        check_id: "{domain}:{name}",
+        domain: domain,
+        passed: passed,
+        status: if passed: "passed" else: "failed",
+        subject_digest: subject_digest,
+        producer_id: producer_id,
+        producer_lock: producer_lock,
+        detail: detail
+    )
+
+fn _check_exact_byte_reconstruction_v1(candidate_text: text) -> (bool, text):
+    if candidate_text.byte_len() == 0:
+        return (false, "empty_candidate_bytes")
+    val raw = candidate_text.bytes()
+    if raw.len() == 0:
+        return (false, "empty_candidate_bytes")
+    for b in raw:
+        if b == 0u8:
+            return (false, "nul_byte_in_candidate")
+    if not utf8_bytes_valid(raw):
+        return (false, "invalid_utf8_bytes")
+    match validated_utf8_bytes_to_text_located_v1(raw):
+        case Err(issue):
+            return (false, "utf8_roundtrip_error:" + issue.message)
+        case Ok(roundtrip):
+            if roundtrip != candidate_text or roundtrip.bytes() != raw:
+                return (false, "byte_roundtrip_mismatch")
+    for line in candidate_text.split("\n"):
+        if line.starts_with("<<<<<<<") or line.starts_with("=======") or line.starts_with(">>>>>>>"):
+            return (false, "conflict_markers_present")
+    (true, "ok")
+
+fn _simple_quotes_balanced_v1(content: text) -> bool:
+    for line in content.split("\n"):
+        var in_quote = false
+        var escaped = false
+        for code in line.bytes():
+            if escaped:
+                escaped = false
+                continue
+            if not in_quote and code == 35u8:
+                break
+            if in_quote and code == 92u8:
+                escaped = true
+                continue
+            if code == 34u8:
+                in_quote = not in_quote
+        if in_quote:
+            return false
+    true
+
+fn _check_language_parse_v1(domain: text, candidate_text: text) -> (bool, text):
+    val (bytes_ok, bytes_err) = _check_exact_byte_reconstruction_v1(candidate_text)
+    if not bytes_ok:
+        return (false, bytes_err)
+    if domain == "source.bytes":
+        return (true, "ok")
+    if domain == "source.simple" or domain == "source":
+        if not scv_region_line_balance_ok(candidate_text):
+            return (false, "unbalanced_delimiters")
+        if not _simple_quotes_balanced_v1(candidate_text):
+            return (false, "unterminated_string_literal")
+        return (true, "ok")
+    if domain == "db.rows" or domain == "database_data":
+        if candidate_text.starts_with("SCVDB-SNAPSHOT-v2\n"):
+            match db_snapshot_decode(candidate_text):
+                case Ok(_): return (true, "ok")
+                case Err(reason): return (false, "db_snapshot_decode:" + reason)
+    val limits = sdn_strict_limits_v1()
+    val doc = match sdn_parse_strict_bytes_v1(candidate_text.bytes(), limits):
+        case Ok(value): value
+        case Err(issue): return (false, "sdn_parse:" + issue.code + ":" + issue.message)
+    if domain == "config.sdn" or domain == "configuration" or domain == "configuration_policy":
+        match doc.value:
+            case Dict(root):
+                if root.contains_key("scv"):
+                    match scv_config_parse_v1(candidate_text.bytes(), limits):
+                        case Ok(_): return (true, "ok")
+                        case Err(reason): return (false, "config_schema:" + reason)
+                if root.contains_key("routes"):
+                    match scv_config_routes_parse_v1(candidate_text.bytes(), limits):
+                        case Ok(_): return (true, "ok")
+                        case Err(reason): return (false, "routes_schema:" + reason)
+            case _: ()
+    (true, "ok")
+
+fn _simple_duplicate_decls_v1(content: text) -> text:
+    var seen: [text] = []
+    for raw_line in content.split("\n"):
+        if raw_line.starts_with(" ") or raw_line.starts_with("\t"):
+            continue
+        val line = raw_line.trim()
+        var name = ""
+        for prefix in ["fn ", "pub fn ", "me ", "struct ", "pub struct ", "class ", "pub class ", "enum ", "pub enum "]:
+            if line.starts_with(prefix):
+                val rest = line[prefix.len():].trim()
+                val paren = rest.find("(")
+                val colon = rest.find(":")
+                var cut = rest.len()
+                if paren >= 0 and paren < cut: cut = paren
+                if colon >= 0 and colon < cut: cut = colon
+                val ident = rest[0:cut].trim()
+                if ident != "":
+                    name = ident
+                break
+        if name != "":
+            if seen.contains(name):
+                return name
+            seen.push(name)
+    ""
+
+fn _sdn_table_unique_id_v1(headers: [text], rows: [[SdnValue]]) -> text:
+    var id_cols: [i64] = []
+    for i in 0..headers.len():
+        val h = headers[i]
+        if h == "id" or h == "uid" or h == "column_uid" or h == "entity" or h == "provider_id":
+            id_cols.push(i)
+    for col in id_cols:
+        var seen: [text] = []
+        for row in rows:
+            if col < row.len():
+                match row[col]:
+                    case String(v):
+                        if v == "":
+                            return "empty_identity_cell"
+                        if seen.contains(v):
+                            return "duplicate_identity:" + headers[col] + "=" + v
+                        seen.push(v)
+                    case _: ()
+    ""
+
+fn _sdn_check_uniqueness_value_v1(value: SdnValue, depth: i64) -> text:
+    if depth > 16:
+        return "max_depth_exceeded"
+    match value:
+        case Table(headers, rows):
+            return _sdn_table_unique_id_v1(headers, rows)
+        case Dict(fields):
+            # Check named columns/rows lists if present.
+            if fields.contains_key("columns"):
+                match fields["columns"]:
+                    case Array(cols):
+                        var uids: [text] = []
+                        var names: [text] = []
+                        for col in cols:
+                            match col:
+                                case Dict(cf):
+                                    if cf.contains_key("column_uid"):
+                                        match cf["column_uid"]:
+                                            case String(uid):
+                                                if uid == "" or uids.contains(uid):
+                                                    return "duplicate_or_empty_column_uid:" + uid
+                                                uids.push(uid)
+                                            case _: ()
+                                    if cf.contains_key("name"):
+                                        var tombstoned = false
+                                        if cf.contains_key("tombstone"):
+                                            match cf["tombstone"]:
+                                                case Bool(t): tombstoned = t
+                                                case _: ()
+                                        if not tombstoned:
+                                            match cf["name"]:
+                                                case String(cname):
+                                                    if cname == "" or names.contains(cname):
+                                                        return "duplicate_or_empty_column_name:" + cname
+                                                    names.push(cname)
+                                                case _: ()
+                                case _: ()
+                    case _: ()
+            for key in fields.keys():
+                val err = _sdn_check_uniqueness_value_v1(fields[key], depth + 1)
+                if err != "":
+                    return err
+        case Array(items):
+            for item in items:
+                val err = _sdn_check_uniqueness_value_v1(item, depth + 1)
+                if err != "":
+                    return err
+        case _: ()
+    ""
+
+fn _check_schema_identity_uniqueness_v1(domain: text, candidate_text: text) -> (bool, text):
+    if domain == "source.simple" or domain == "source" or domain == "source.bytes":
+        val dup_decl = _simple_duplicate_decls_v1(candidate_text)
+        if dup_decl != "":
+            return (false, "duplicate_entity:" + dup_decl)
+        return (true, "ok")
+    if (domain == "db.rows" or domain == "database_data") and candidate_text.starts_with("SCVDB-SNAPSHOT-v2\n"):
+        val state = match db_snapshot_decode(candidate_text):
+            case Ok(s): s
+            case Err(reason): return (false, "db_snapshot_decode:" + reason)
+        var entities: [text] = []
+        for row in state.rows:
+            if row.entity == "" or entities.contains(row.entity):
+                return (false, "duplicate_or_empty_entity:" + row.entity)
+            entities.push(row.entity)
+            var field_names: [text] = []
+            for field in row.fields:
+                if field.name == "" or field_names.contains(field.name):
+                    return (false, "duplicate_or_empty_field:" + field.name)
+                field_names.push(field.name)
+        return (true, "ok")
+    val doc = match sdn_parse_strict_bytes_v1(candidate_text.bytes(), sdn_strict_limits_v1()):
+        case Ok(value): value
+        case Err(issue): return (false, "sdn_parse:" + issue.code + ":" + issue.message)
+    val err = _sdn_check_uniqueness_value_v1(doc.value, 0)
+    if err != "":
+        return (false, err)
+    (true, "ok")
+
+fn _extract_self_ids_v1(fields: Dict<text, SdnValue>) -> [text]:
+    var ids: [text] = []
+    for k in ["id", "uid", "revision", "batch_id", "operation_uid"]:
+        if fields.contains_key(k):
+            match fields[k]:
+                case String(s):
+                    if s != "":
+                        ids.push(s)
+                case _: ()
+    ids
+
+fn _collect_known_ids_v1(fields: Dict<text, SdnValue>, base_text: text) -> [text]:
+    var known: [text] = []
+    for k in ["known_ids", "applied_operations", "accepted", "parents"]:
+        if fields.contains_key(k):
+            match fields[k]:
+                case Array(items):
+                    for item in items:
+                        match item:
+                            case String(s):
+                                if s != "":
+                                    known.push(s)
+                            case Dict(df):
+                                for id in _extract_self_ids_v1(df):
+                                    known.push(id)
+                            case _: ()
+                case _: ()
+    if base_text != "":
+        match sdn_parse_strict_bytes_v1(base_text.bytes(), sdn_strict_limits_v1()):
+            case Ok(base_doc):
+                match base_doc.value:
+                    case Dict(bf):
+                        for id in _extract_self_ids_v1(bf):
+                            known.push(id)
+                        for k in ["known_ids", "applied_operations", "accepted"]:
+                            if bf.contains_key(k):
+                                match bf[k]:
+                                    case Array(items):
+                                        for item in items:
+                                            match item:
+                                                case String(s):
+                                                    if s != "":
+                                                        known.push(s)
+                                                case _: ()
+                                    case _: ()
+                    case _: ()
+            case Err(_): ()
+    known
+
+fn _check_causal_dependency_closure_v1(domain: text, candidate_text: text, base_text: text, policy: SolverHostPolicyV1) -> (bool, text):
+    if (domain == "db.rows" or domain == "database_data") and candidate_text.starts_with("SCVDB-SNAPSHOT-v2\n"):
+        val state = match db_snapshot_decode(candidate_text):
+            case Ok(s): s
+            case Err(reason): return (false, "db_snapshot_decode:" + reason)
+        var batch_ids: [text] = []
+        for batch in state.accepted:
+            if batch.batch_id == "" or batch.canonical_digest == "":
+                return (false, "incomplete_accepted_batch")
+            if batch.prior_revision == batch.batch_id:
+                return (false, "causal_self_loop:" + batch.batch_id)
+            if batch_ids.contains(batch.batch_id):
+                return (false, "duplicate_batch:" + batch.batch_id)
+            batch_ids.push(batch.batch_id)
+        return (true, "ok")
+    match sdn_parse_strict_bytes_v1(candidate_text.bytes(), sdn_strict_limits_v1()):
+        case Err(issue):
+            if domain == "db.schema" or domain == "db.rows" or domain == "database_schema" or domain == "database_data":
+                return (false, "sdn_parse:" + issue.code)
+        case Ok(doc):
+            match doc.value:
+                case Dict(fields):
+                    val self_ids = _extract_self_ids_v1(fields)
+                    val known_ids = _collect_known_ids_v1(fields, base_text)
+                    val enforce_known = fields.contains_key("known_ids") or fields.contains_key("applied_operations")
+                    for dep_key in ["dependencies", "causal_dependencies", "parents"]:
+                        if fields.contains_key(dep_key):
+                            match fields[dep_key]:
+                                case Array(items):
+                                    for item in items:
+                                        match item:
+                                            case String(dep):
+                                                if dep == "":
+                                                    return (false, "empty_dependency_ref")
+                                                if dep.starts_with("missing:") or dep.starts_with("unresolved:") or dep.starts_with("dangling:"):
+                                                    return (false, "dangling_dependency:" + dep)
+                                                if self_ids.contains(dep):
+                                                    return (false, "causal_self_dependency:" + dep)
+                                                if enforce_known and not known_ids.contains(dep):
+                                                    return (false, "unresolved_dependency:" + dep)
+                                            case _:
+                                                return (false, "invalid_dependency_entry")
+                                case _:
+                                    return (false, "invalid_dependency_list")
+                    if base_text != "" and fields.contains_key("parent_revision"):
+                        match fields["parent_revision"]:
+                            case String(p):
+                                if p == "":
+                                    return (false, "missing_parent_revision")
+                            case _:
+                                return (false, "invalid_parent_revision")
+                case _: ()
+    if base_text != "" and policy.expected.base_revision == "":
+        return (false, "missing_expected_base_revision")
+    (true, "ok")
+
+fn _sdn_protected_invariant_err_v1(value: SdnValue, depth: i64) -> text:
+    if depth > 16:
+        return "max_depth_exceeded"
+    match value:
+        case Dict(fields):
+            for key in fields.keys():
+                val entry = fields[key]
+                if (key == "allow_secure_downgrade" or key == "record_private_transcripts" or
+                    key == "llm_proposals" or key == "mandatory_grammar_download" or
+                    key == "nested_thread_pools" or key == "scalar_timestamp_winner"):
+                    match entry:
+                        case Bool(flag):
+                            if flag:
+                                return "policy_invariant_violated:" + key + "=true"
+                        case _:
+                            return "policy_invariant_type:" + key
+                if (key == "verify_fast_matches" or key == "retain_raw_copy" or
+                    key == "deterministic_default" or key == "keep_unpublished_roots" or
+                    key == "budget_required" or key == "lazy_constant_defaults"):
+                    match entry:
+                        case Bool(flag):
+                            if not flag:
+                                return "policy_invariant_violated:" + key + "=false"
+                        case _:
+                            return "policy_invariant_type:" + key
+                if key == "structural_delta_depth":
+                    match entry:
+                        case Int(d):
+                            if d != 0:
+                                return "policy_invariant_violated:structural_delta_depth"
+                        case _:
+                            return "policy_invariant_type:structural_delta_depth"
+                if key == "durable_default":
+                    match entry:
+                        case String(alg):
+                            if alg != "blake3_256" and alg != "sha256":
+                                return "policy_invariant_violated:durable_default=" + alg
+                        case _: ()
+                val nested = _sdn_protected_invariant_err_v1(entry, depth + 1)
+                if nested != "":
+                    return nested
+        case Array(items):
+            for item in items:
+                val nested = _sdn_protected_invariant_err_v1(item, depth + 1)
+                if nested != "":
+                    return nested
+        case _: ()
+    ""
+
+fn _check_policy_invariants_v1(domain: text, candidate_text: text, policy: SolverHostPolicyV1) -> (bool, text):
+    val b = policy.expected
+    if (b.policy_revision == "" or b.routing_revision == "" or b.authorization_scope == "" or
+        b.configuration_digest == "" or b.profile_digest == "" or b.identity_map_revision == ""):
+        return (false, "incomplete_policy_binding")
+    if policy.parser.lock_digest == "" or policy.model.lock_digest == "" or policy.solver.lock_digest == "":
+        return (false, "missing_provider_lock_digest")
+    if (domain == "config.sdn" or domain == "configuration" or domain == "configuration_policy" or
+        domain == "db.schema" or domain == "database_schema" or domain == "db.rows" or domain == "database_data"):
+        match sdn_parse_strict_bytes_v1(candidate_text.bytes(), sdn_strict_limits_v1()):
+            case Ok(doc):
+                val err = _sdn_protected_invariant_err_v1(doc.value, 0)
+                if err != "":
+                    return (false, err)
+            case Err(_): ()
+    (true, "ok")
+
+pub fn solver_execute_validators_v1(domain: text, candidate_text: text, base_text: text,
+        policy: SolverHostPolicyV1) -> [ValidatorReceiptV1]:
+    val subject_digest = sha256_u8_hex(candidate_text.bytes())
+    val supported = [
+        "source.bytes", "source.simple", "source",
+        "config.sdn", "configuration", "configuration_policy",
+        "db.schema", "database_schema",
+        "db.rows", "database_data"
+    ]
+    if not supported.contains(domain):
+        return [_validator_receipt_v1(domain, "unsupported-domain", false, subject_digest, policy, "unsupported validator domain: " + domain)]
+
+    var receipts: [ValidatorReceiptV1] = []
+
+    val (bytes_ok, bytes_detail) = _check_exact_byte_reconstruction_v1(candidate_text)
+    receipts.push(_validator_receipt_v1(domain, "exact-byte-reconstruction", bytes_ok, subject_digest, policy, bytes_detail))
+
+    val (parse_ok, parse_detail) = _check_language_parse_v1(domain, candidate_text)
+    receipts.push(_validator_receipt_v1(domain, "language-parse", parse_ok, subject_digest, policy, parse_detail))
+
+    if domain != "source.bytes":
+        val (uniq_ok, uniq_detail) = _check_schema_identity_uniqueness_v1(domain, candidate_text)
+        receipts.push(_validator_receipt_v1(domain, "schema-identity-uniqueness", uniq_ok, subject_digest, policy, uniq_detail))
+
+    if domain == "db.schema" or domain == "database_schema" or domain == "db.rows" or domain == "database_data":
+        val (causal_ok, causal_detail) = _check_causal_dependency_closure_v1(domain, candidate_text, base_text, policy)
+        receipts.push(_validator_receipt_v1(domain, "causal-dependency-closure", causal_ok, subject_digest, policy, causal_detail))
+
+    val (policy_ok, policy_detail) = _check_policy_invariants_v1(domain, candidate_text, policy)
+    receipts.push(_validator_receipt_v1(domain, "policy-invariants", policy_ok, subject_digest, policy, policy_detail))
+
+    receipts
+
+export ValidatorReceiptV1, solver_execute_validators_v1

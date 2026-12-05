@@ -1,4 +1,4 @@
-# Narrow hosted heap-counter ABI. Both symbols are defined by the core-C
+# Narrow hosted heap-counter ABI. Every symbol here is defined by the core-C
 # runtime, so the compiler closure can import them without linking the
 # `sffi.host` hub and its hosted-only externs.
 @unsafe(reason: "raw runtime ABI for rt_heap_alloc_count", capabilities: [ffi])
@@ -19,4 +19,48 @@ fn heap_array_capacity_bytes() -> i64:
     unsafe(capabilities: [ffi]):
         rt_heap_array_capacity_bytes()
 
-export heap_alloc_count, heap_array_capacity_bytes, rt_heap_alloc_count, rt_heap_array_capacity_bytes
+@unsafe(reason: "raw runtime ABI for rt_array_free; frees the array's buffer", capabilities: [ffi])
+extern fn rt_array_free<T>(array: [T])
+
+@unsafe(reason: "frees the array buffer now; the caller must be its only holder or every other holder dangles", capabilities: [ffi])
+fn heap_release_sole_u32_array(pixels: [u32]):
+    """Give back a `[u32]` the caller holds as its ONLY holder.
+
+    Compiled lanes free the buffer now; the seed JIT otherwise never frees an
+    array that was passed to a call or stored in a struct
+    (doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md). The
+    interpreter owns its arrays by value and ignores the call.
+
+    The caller proves sole ownership AT THE CALL SITE: the array is a fresh
+    local that no callee kept, or a frame this caller received as its owner
+    and never stored. Any later read of the array, or of another holder of
+    it, is a use after free (`SIMPLE_ARRAY_FREE_QUARANTINE=1` turns such a
+    read into a crash). Empty arrays are left alone.
+
+    Never call it inside an open transient scope: `rt_array_free` does not
+    remove the array from that scope, so the scope exit would free it again.
+    """
+    if pixels.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(pixels)
+
+@unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_arrays_owned_by_value", capabilities: ["ffi"])
+fn heap_arrays_owned_by_value() -> bool:
+    """True on the interpreter, which owns every array by value: a bind is
+    already a private copy and nothing needs releasing. False on compiled
+    lanes, where arrays are shared heap objects."""
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in is_interpreter_runtime", capabilities: ["ffi"])
+@always_inline
+fn is_interpreter_runtime() -> bool:
+    """True on the tree-walking interpreter, false on compiled native/JIT lanes."""
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+export heap_alloc_count, heap_array_capacity_bytes, heap_arrays_owned_by_value, heap_release_sole_u32_array, is_interpreter_runtime, rt_heap_alloc_count, rt_heap_array_capacity_bytes

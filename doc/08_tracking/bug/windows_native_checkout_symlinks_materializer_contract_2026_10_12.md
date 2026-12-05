@@ -25,3 +25,65 @@ native job of `rust-bootstrap-multiplatform.yml` and confirm the materializer
 step passes; or run the test above on a host with symlink privilege (Developer
 Mode or Linux) and expect `PASS: real Git checkout true fails ...`. The full
 Windows native materialization/bootstrap remains a separate open item.
+
+## 2026-11-29 Windows placeholder checkout and native materialization
+
+The fixed checkout policy was replayed on the original Windows incident source
+`67698a03ae2d3fdbe82a575a91504956b9d8d660`. GitHub Actions job
+`141350415058` within run `46264208448` used workflow head
+`d3cc2e88c2b8ad28e593364b4d613599d117261c` and published diagnostic
+artifact `15311099157`. Its effective repository and user Git configuration
+both set `core.symlinks=false`. The checkout receipt showed that
+`.claude/commands/arch.md` was a regular 17-byte file whose bytes exactly
+matched the tracked mode-120000 blob. Checkout receipt SHA-256
+`bfc6b6e3aa0ab3a5a605150a2720cc0e2d027a468006c6e5fa732017278bc005`.
+
+The frozen strict script processed past that path and exited 1 on the unrelated
+pending `doc/00_llm_process/domain_expert` alias. The current pending policy
+includes the exact link and target pair. Historical strict log SHA-256
+`b45e0c1ad1c9632a96b9eb6443322c0f84d0ae8878b60903f58e8b7eb37f4640`.
+
+The current Windows materializer, host environment helper and pending policy
+have identical Git blobs at the diagnostic workflow head and at
+`a734afbfc0c773e68fda125a27d67a3564449f97`. That source revision ran the
+materializer on three actual hosted Windows T32 producer jobs in run
+`46262604489`. All three materializer steps passed. The x86_64 artifact
+`15311031894` contains the v2 receipt showing 66 tracked aliases, 62
+materialized, four approved pending aliases and zero failures. That T32
+workflow uses the standard materializer invocation without strict mode.
+Receipt SHA-256
+`6908d2a1b3d2b772be04b37b76867028bdb844105d9af3a7e18be8c18d8d3be2`.
+
+- [Hosted frozen-incident Windows checkout and strict materializer replay](https://github.com/ormastes/simple/actions/runs/46264208448/job/141350415058)
+- [Hosted current-source Windows materializer receipt](https://github.com/ormastes/simple/actions/runs/46262604489/job/141345523198)
+
+### Current native strict run
+
+The isolated Windows 11 worktree pinned
+`d3cc2e88c2b8ad28e593364b4d613599d117261c` and checked out 894 files.
+The sparse projection included all 66 tracked symlink entries, all 56
+directly tracked targets, and all 11 directly referenced directory trees.
+Git used a process-scoped `core.symlinks=false`. The exact production
+materializer ran `--undo`, followed by `--strict-missing --receipt`.
+
+The incident path started as a regular 17-byte Git placeholder. During
+materialization, that path and its target both measured 2,649 bytes, had the
+same NTFS file ID, and matched SHA-256
+`d7c471fd77c25e04f480210948298cf4a75a2291d8b7cc2421577bd79e6579ab`.
+
+The strict run exited zero with `strict_missing=1`. The complete v2 receipt
+contains 66 unique records, 56 created links, ten approved pending aliases,
+zero skipped tracked targets and zero failures. All ten pending path-target
+pairs matched the policy and the receipt's record digest was independently
+verified. This matches the Rust Windows workflow's plain checkout without
+submodule initialization. The T32 workflow recursively initializes
+submodules, making six additional targets available.
+
+Receipt SHA-256
+`fa05aa6211334b3a248acbdb62d268bdb4ed65a2dfe3066998a76accb2f41007`.
+Strict transcript SHA-256
+`89bc2d0e71aaa468d781d7a70cf8dfb59c57ff1a18e98b6e3e0699c9fc1975de`.
+
+The native materializer prerequisite has direct execution evidence. Formal
+BugDB verification, the bootstrap receipt consumer, and a complete native
+bootstrap remain pending.

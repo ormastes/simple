@@ -2,7 +2,7 @@
 //!
 //! Functions for controlling process execution (exit, panic, etc.).
 
-use crate::error::{codes, CompileError, ErrorContext};
+use crate::error::CompileError;
 use crate::value::Value;
 
 /// Exit the process with a status code
@@ -34,11 +34,7 @@ pub fn panic(args: &[Value]) -> Result<Value, CompileError> {
         .map(|v| v.to_display_string())
         .unwrap_or_else(|| "panic".to_string());
 
-    let ctx = ErrorContext::new()
-        .with_code(codes::ASSERTION_FAILED)
-        .with_help("this panic was triggered by application code");
-
-    Err(CompileError::semantic_with_context(format!("panic: {}", msg), ctx))
+    Err(CompileError::panic_raised(&msg))
 }
 
 #[cfg(test)]

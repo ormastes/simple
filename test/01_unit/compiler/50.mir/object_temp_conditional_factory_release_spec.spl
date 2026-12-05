@@ -1,0 +1,216 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# Unbound object temporaries and conditional/static/method factories are released (todo 611, slice 4)
+
+Pure-Simple MIR twin of the seed's Fix 4 (unbound temporaries) and the
+conditional, static-method and instance-method factory summaries of Fix 3/Fix 5,
+`doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`:
+
+- **Unbound temporaries.** A struct/class literal (`Pt(..)` / `Sv(..)`) or a
+  fresh-factory call (`make(..)`, `Pt.origin()`, `q.twin()`) that no `Let` binds
+  is released right after its direct consumer:
+  - field read (`Pt(..).x`, `make(..).y`, `"{Pt(..).x}"`, outer block of `Box(held: make(..)).held.x`)
+  - borrowing receiver (`Pt(..).sum()`, `Pt(..).bump_sum()`, `make(..).sum()`)
+  - borrowing call/method argument (`take(Pt(..))`, `q.add(Pt(..))`, `Pt(..).add(Pt(..))`)
+  - discarded factory call statement (`make(i)`, `Pt.origin()`, `q.twin()`).
+- **Conditional, static and method factories.**
+  - `If` / `IfChain` / `Block` return leaves (`cond_make`, `cond_chain_make`, `cond_ret_make`)
+  - static methods (`Pt.origin()`, `Pt.make_at(x, y)`)
+  - instance methods (`q.twin()`, `q.me_twin()`).
+
+Everything that can escape keeps the instance: `keep()` / `same()` chains,
+storing/parking callees, global/field stores, array elements, whole-object
+interpolation, `&Pt(..).x`, trait/generic/`mut`/named/defaulted parameters,
+returned values, and non-fresh conditional/static/method factories.
+
+This spec checks MIR shape only. The executed twin is
+`test/01_unit/compiler/backend/k1_jit_object_temp_conditional_factory_release_exec_spec.spl`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val TEMP_FACTORY_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump_sum() -> i64:\n        self.x = self.x + 1\n        self.x + self.y\n\n    fn add(o: Pt) -> i64:\n        self.x + o.x\n\n    fn twin() -> Pt:\n        Pt(x: self.x + 1, y: self.y)\n\n    me me_twin() -> Pt:\n        self.x = self.x + 1\n        Pt(x: self.x, y: self.y + 1)\n\n    static fn origin() -> Pt:\n        Pt(x: 0, y: 0)\n\n    static fn make_at(vx: i64, vy: i64) -> Pt:\n        Pt(x: vx, y: vy)\n\nstruct Sv:\n    a: i64\n    b: i64\n\nclass Box:\n    var held: Pt\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn cond_make(v: i64) -> Pt:\n    if v > 1:\n        Pt(x: v, y: 1)\n    else:\n        Pt(x: 0, y: 1)\n\nfn cond_chain_make(v: i64) -> Pt:\n    if v < 0:\n        Pt(x: 0, y: 1)\n    elif v == 0:\n        make(1)\n    else:\n        Pt.make_at(v, 3)\n\nfn cond_ret_make(v: i64) -> Pt:\n    if v > 2:\n        return Pt(x: v, y: 4)\n    return Pt.origin()\n\nfn cond_local_make(v: i64) -> Pt:\n    val p = make(v)\n    if v > 3:\n        return p\n    Pt(x: 1, y: 1)\n\nfn t_lit_field(i: i64) -> i64:\n    Pt(x: i, y: 1).x\n\nfn t_sv_field(i: i64) -> i64:\n    Sv(a: i, b: 2).a\n\nfn t_interp_field(i: i64) -> i64:\n    val s = \"{{Pt(x: i, y: 1).x}}\"\n    s.len()\n\nfn t_lit_recv(i: i64) -> i64:\n    Pt(x: i, y: 1).sum()\n\nfn t_lit_me_recv(i: i64) -> i64:\n    Pt(x: i, y: 1).bump_sum()\n\nfn t_lit_arg(i: i64) -> i64:\n    take(Pt(x: i, y: 1))\n\nfn t_lit_recv_and_arg(i: i64) -> i64:\n    Pt(x: i, y: 1).add(Pt(x: 1, y: i))\n\nfn t_box_outer(i: i64) -> i64:\n    Box(held: make(i)).held.x\n\nfn t_fac_field(i: i64) -> i64:\n    make(i).y\n\nfn t_fac_recv(i: i64) -> i64:\n    make(i).sum()\n\nfn t_fac_arg(i: i64) -> i64:\n    take(make(i))\n\nfn t_static_temp(i: i64) -> i64:\n    Pt.make_at(i, 2).sum()\n\nfn t_method_temp(i: i64) -> i64:\n    Pt(x: i, y: 1).twin().sum()\n\nfn t_cond_temp(i: i64) -> i64:\n    cond_make(i).x\n\nfn t_discarded_fac(i: i64) -> i64:\n    make(i)\n    Pt.origin()\n    val q = Pt(x: i, y: 1)\n    q.twin()\n    i\n\nfn t_bound_factories(i: i64) -> i64:\n    val a = cond_make(i)\n    val b = cond_chain_make(i)\n    val c = cond_ret_make(i)\n    val d = cond_local_make(i)\n    val e = Pt.origin()\n    val f = a.twin()\n    val g = a.me_twin()\n    a.x + b.x + c.x + d.x + e.x + f.x + g.x\n\nfn main() -> i64:\n    t_lit_field(1) + t_sv_field(1) + t_interp_field(1) + t_lit_recv(1) + t_lit_me_recv(1) + t_lit_arg(1) + t_lit_recv_and_arg(1) + t_box_outer(1) + t_fac_field(1) + t_fac_recv(1) + t_fac_arg(1) + t_static_temp(1) + t_method_temp(1) + t_cond_temp(1) + t_discarded_fac(1) + t_bound_factories(1)\n"
+
+val TEMP_ADVERSARIAL_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    fn keep() -> Pt:\n        self\n\n    fn park() -> i64:\n        G_PT = self\n        1\n\n    fn store_arg(o: Pt) -> i64:\n        G_PT = o\n        self.x\n\n    fn dflt(o: Pt, k: i64 = 3) -> i64:\n        self.x + o.x + k\n\n    static fn bad_static() -> Pt:\n        G_PT\n\nstruct Sv:\n    a: i64\n    b: i64\n\n    me me_twin() -> Sv:\n        self.a = self.a + 1\n        Sv(a: self.a, b: self.b)\n\ntrait Area:\n    fn area() -> i64\n\nimpl Area for Pt:\n    fn area() -> i64:\n        self.x * self.y\n\nvar G_PT = Pt(x: 1, y: 1)\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn take_park(p: Pt) -> i64:\n    G_PT = p\n    p.x\n\nfn same(p: Pt) -> Pt:\n    p\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn area_of(a: Area) -> i64:\n    a.area()\n\nfn gid<T>(p: T) -> i64:\n    1\n\nfn mutp(mut p: Pt) -> i64:\n    p.x = 3\n    p.x\n\nfn bad_cond(v: i64) -> Pt:\n    if v > 1: Pt(x: v, y: 1) else: G_PT\n\nfn bad_no_else(v: i64) -> Pt:\n    if v > 1:\n        return Pt(x: v, y: 1)\n    G_PT\n\nfn k_keep_recv(i: i64) -> i64:\n    Pt(x: i, y: 1).keep().sum()\n\nfn k_same_arg(i: i64) -> i64:\n    same(Pt(x: i, y: 1)).x\n\nfn k_park_arg(i: i64) -> i64:\n    take_park(Pt(x: i, y: 1))\n\nfn k_park_recv(i: i64) -> i64:\n    Pt(x: i, y: 1).park()\n\nfn k_store_method_arg(i: i64) -> i64:\n    val q = Pt(x: 1, y: 1)\n    q.store_arg(Pt(x: i, y: 2))\n\nfn k_global_assign(i: i64) -> i64:\n    G_PT = Pt(x: i, y: 1)\n    1\n\nfn k_ret_lit(i: i64) -> Pt:\n    Pt(x: i, y: 1)\n\nfn k_ret_fac(i: i64) -> Pt:\n    make(i)\n\nfn k_ret_early_fac(i: i64) -> Pt:\n    if i > 0:\n        return make(i)\n    make(0)\n\nfn k_whole_interp(i: i64) -> i64:\n    val s = \"{{Pt(x: i, y: 1)}}\"\n    s.len()\n\nfn k_ref_field(i: i64) -> i64:\n    val r = &Pt(x: i, y: 1).x\n    1\n\nfn k_array_lit(i: i64) -> i64:\n    val items = [Pt(x: i, y: 1)]\n    items.len()\n\nfn k_trait_param(i: i64) -> i64:\n    area_of(Pt(x: i, y: 1))\n\nfn k_generic_param(i: i64) -> i64:\n    gid(Pt(x: i, y: 1))\n\nfn k_mut_param(i: i64) -> i64:\n    mutp(Pt(x: i, y: 1))\n\nfn k_named_arg(i: i64) -> i64:\n    take(p: Pt(x: i, y: 1))\n\nfn k_dflt_method(i: i64) -> i64:\n    Pt(x: i, y: 1).dflt(Pt(x: 1, y: i))\n\nfn k_bad_cond(i: i64) -> i64:\n    val p = bad_cond(i)\n    p.x\n\nfn k_bad_no_else(i: i64) -> i64:\n    val p = bad_no_else(i)\n    p.x\n\nfn k_bad_static(i: i64) -> i64:\n    val p = Pt.bad_static()\n    p.x\n\nfn k_bad_method_keep(i: i64) -> i64:\n    val q = Pt(x: i, y: 1)\n    val p = q.keep()\n    p.x\n\nfn k_bad_cond_temp(i: i64) -> i64:\n    bad_cond(i).x\n\nfn k_bad_static_temp(i: i64) -> i64:\n    Pt.bad_static().x\n\nfn k_sv_me_twin(i: i64) -> i64:\n    val s = Sv(a: i, b: 2)\n    val s2 = s.me_twin()\n    s.a + s2.a\n\nfn main() -> i64:\n    k_keep_recv(1) + k_same_arg(1) + k_park_arg(1) + k_park_recv(1) + k_store_method_arg(1) + k_global_assign(1) + k_ret_lit(1).x + k_ret_fac(1).x + k_ret_early_fac(1).x + k_whole_interp(1) + k_ref_field(1) + k_array_lit(1) + k_trait_param(1) + k_generic_param(1) + k_mut_param(1) + k_named_arg(1) + k_dflt_method(1) + k_bad_cond(1) + k_bad_no_else(1) + k_bad_static(1) + k_bad_method_keep(1) + k_bad_cond_temp(1) + k_bad_static_temp(1) + k_sv_me_twin(1)\n"
+
+var _TEMP_FATALS = ""
+var _TEMP_PROOF_FATALS = ""
+
+fn temp_lower(src: text, enabled: bool, strict: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            if strict:
+                _TEMP_FATALS = _TEMP_FATALS + lowering_error.message + "; "
+            if lowering_error.message.contains("todo 611"):
+                _TEMP_PROOF_FATALS = _TEMP_PROOF_FATALS + lowering_error.message + "; "
+    lowered
+
+var _TEMP_MIR_ON: MirModule? = None
+var _TEMP_MIR_OFF: MirModule? = None
+var _TEMP_ADVERSARIAL_MIR: MirModule? = None
+
+fn temp_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _TEMP_MIR_ON.?:
+            _TEMP_MIR_ON = Some(temp_lower(TEMP_FACTORY_SOURCE, true, true))
+        return _TEMP_MIR_ON.unwrap()
+    if not _TEMP_MIR_OFF.?:
+        _TEMP_MIR_OFF = Some(temp_lower(TEMP_FACTORY_SOURCE, false, true))
+    _TEMP_MIR_OFF.unwrap()
+
+fn temp_adversarial_mir() -> MirModule:
+    if not _TEMP_ADVERSARIAL_MIR.?:
+        _TEMP_ADVERSARIAL_MIR = Some(temp_lower(TEMP_ADVERSARIAL_SOURCE, true, false))
+    _TEMP_ADVERSARIAL_MIR.unwrap()
+
+fn temp_function_matches(function_name: text, wanted: text) -> bool:
+    function_name == wanted or function_name.ends_with(".{wanted}") or function_name.ends_with("__{wanted}")
+
+fn temp_frees(mir: MirModule, wanted: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if temp_function_matches(function.name, wanted):
+            if count < 0:
+                count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn temp_total_frees(mir: MirModule) -> i64:
+    var total = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name == "rt_free":
+                                    total = total + 1
+                            case _: ()
+                    case _: ()
+    total
+
+describe "unbound object temporaries and conditional/static/method factories are released":
+    it "frees literal temporaries on field read, interpolation, borrowing receiver and borrowing arguments":
+        val mir = temp_mir(true)
+        expect(temp_frees(mir, "t_lit_field")).to_equal(1)
+        expect(temp_frees(mir, "t_sv_field")).to_equal(1)
+        expect(temp_frees(mir, "t_interp_field")).to_equal(1)
+        expect(temp_frees(mir, "t_lit_recv")).to_equal(1)
+        expect(temp_frees(mir, "t_lit_me_recv")).to_equal(1)
+        expect(temp_frees(mir, "t_lit_arg")).to_equal(1)
+        expect(temp_frees(mir, "t_lit_recv_and_arg")).to_equal(2)
+        # Box(held: make(i)).held.x frees only the outer Box block, never make(i).
+        expect(temp_frees(mir, "t_box_outer")).to_equal(1)
+
+    it "frees factory temporaries (free, static, method, conditional) and discarded factory calls":
+        val mir = temp_mir(true)
+        expect(temp_frees(mir, "t_fac_field")).to_equal(1)
+        expect(temp_frees(mir, "t_fac_recv")).to_equal(1)
+        expect(temp_frees(mir, "t_fac_arg")).to_equal(1)
+        expect(temp_frees(mir, "t_static_temp")).to_equal(1)
+        expect(temp_frees(mir, "t_method_temp")).to_equal(2)
+        expect(temp_frees(mir, "t_cond_temp")).to_equal(1)
+        expect(temp_frees(mir, "t_discarded_fac")).to_equal(4)
+
+    it "frees locals bound to conditional, static and method factories":
+        val mir = temp_mir(true)
+        expect(temp_frees(mir, "t_bound_factories")).to_equal(7)
+
+    it "never frees inside factories or borrowing callees, and emits none with opt-in off":
+        val mir = temp_mir(true)
+        expect(temp_frees(mir, "Pt.sum")).to_equal(0)
+        expect(temp_frees(mir, "Pt.bump_sum")).to_equal(0)
+        expect(temp_frees(mir, "Pt.add")).to_equal(0)
+        expect(temp_frees(mir, "Pt.twin")).to_equal(0)
+        expect(temp_frees(mir, "Pt.me_twin")).to_equal(0)
+        expect(temp_frees(mir, "Pt.origin")).to_equal(0)
+        expect(temp_frees(mir, "Pt.make_at")).to_equal(0)
+        expect(temp_frees(mir, "make")).to_equal(0)
+        expect(temp_frees(mir, "cond_make")).to_equal(0)
+        expect(temp_frees(mir, "cond_chain_make")).to_equal(0)
+        expect(temp_frees(mir, "cond_ret_make")).to_equal(0)
+        expect(temp_frees(mir, "cond_local_make")).to_equal(0)
+        expect(temp_total_frees(mir)).to_equal(27)
+        expect(temp_total_frees(temp_mir(false))).to_equal(0)
+
+describe "escaping temporaries and non-fresh factories are never released":
+    it "keeps temporaries passed through identity or storing/parking callees":
+        val mir = temp_adversarial_mir()
+        expect(temp_frees(mir, "k_keep_recv")).to_equal(0)
+        expect(temp_frees(mir, "k_same_arg")).to_equal(0)
+        expect(temp_frees(mir, "k_park_arg")).to_equal(0)
+        expect(temp_frees(mir, "k_park_recv")).to_equal(0)
+        # Only the receiver local `q` is freed; the stored argument is kept.
+        expect(temp_frees(mir, "k_store_method_arg")).to_equal(1)
+
+    it "keeps temporaries stored to globals, returned, interpolated whole, ref-taken or listed":
+        val mir = temp_adversarial_mir()
+        expect(temp_frees(mir, "k_global_assign")).to_equal(0)
+        expect(temp_frees(mir, "k_ret_lit")).to_equal(0)
+        expect(temp_frees(mir, "k_ret_fac")).to_equal(0)
+        expect(temp_frees(mir, "k_ret_early_fac")).to_equal(0)
+        expect(temp_frees(mir, "k_whole_interp")).to_equal(0)
+        expect(temp_frees(mir, "k_ref_field")).to_equal(0)
+        expect(temp_frees(mir, "k_array_lit")).to_equal(0)
+
+    it "keeps temporaries passed to trait, generic, mut, named or defaulted parameters":
+        val mir = temp_adversarial_mir()
+        expect(temp_frees(mir, "k_trait_param")).to_equal(0)
+        expect(temp_frees(mir, "k_generic_param")).to_equal(0)
+        expect(temp_frees(mir, "k_mut_param")).to_equal(0)
+        expect(temp_frees(mir, "k_named_arg")).to_equal(0)
+        expect(temp_frees(mir, "k_dflt_method")).to_equal(0)
+
+    it "keeps non-fresh conditional, static and method factories and value-struct me self":
+        val mir = temp_adversarial_mir()
+        expect(temp_frees(mir, "k_bad_cond")).to_equal(0)
+        expect(temp_frees(mir, "k_bad_no_else")).to_equal(0)
+        expect(temp_frees(mir, "k_bad_static")).to_equal(0)
+        expect(temp_frees(mir, "k_bad_method_keep")).to_equal(0)
+        expect(temp_frees(mir, "k_bad_cond_temp")).to_equal(0)
+        expect(temp_frees(mir, "k_bad_static_temp")).to_equal(0)
+        # Value-struct `me_twin` returns a fresh Sv (s2 freed) without borrowing `self` (s kept).
+        expect(temp_frees(mir, "k_sv_me_twin")).to_equal(1)
+        expect(_TEMP_FATALS).to_equal("")
+        expect(_TEMP_PROOF_FATALS).to_equal("")

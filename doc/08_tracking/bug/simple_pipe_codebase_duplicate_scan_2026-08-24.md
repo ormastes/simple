@@ -85,3 +85,30 @@ prefixes. This reduces parent allocation traffic but does not close this bug.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 compatibility design complete, implementation blocked per in-file status; owner: simple_pipe lane.
+
+
+## Update 2026-11-29
+
+Inspected `handle_simple_pipe_codebase` in `src/app/mcp/main_lazy_query_tools.spl` and `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl`: both still execute `_simple_pipe_search_text` (`rg`) plus `_simple_pipe_workspace_symbols` (spawning `bin/simple run src/app/cli/query.spl lsp-workspace-symbols-json`). Implementing the target architecture remains BIG and blocked on the shared filesystem watcher/change-journal freshness contract and MCP declaration index with parity across `src/app/mcp` and `src/lib/nogc_async_mut/mcp`.
+
+Existing spec runs on Linux (Rust seed `f43f68c218e`, `--mode=interpreter`):
+- `test/02_integration/app/mcp_simple_pipe_codebase_spec.spl`: `1/2` passed, `1` failed
+- `test/01_unit/app/mcp/pipe_surfaces_spec.spl`: `4/6` passed, `2` failed
+
+Status remains `open` in `doc/08_tracking/bug/db/simple_pipe_codebase_duplicate_scan_2026-08-24.sdn`.
+
+## Update 2026-11-30 — p3-w3 lane (base `3c31accdba0`)
+
+**Still live, kept open (blocked).** Both handlers still pay the duplicate cost:
+`src/app/mcp/main_lazy_query_tools.spl:510` (`rg` via `mcp_run_argv`) plus
+`:517` (child `simple run src/app/cli/query.spl lsp-workspace-symbols-json`);
+`src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl:425-458` (`rg`) plus
+`:464` (same child). No contained fix exists: dropping the second walk and the
+child needs the MCP declaration index above, and that needs an authoritative
+watcher/change-journal freshness contract. `src/lib` has watchers (`nogc_async_mut/file_system/watch.spl`, `event_watch.spl`, `editor/services/file_watcher.spl`), but none provides the overflow/loss-aware freshness receipts this design requires, and none is wired to the MCP providers. Specs were
+not re-run on this host; the 2026-11-29 Linux results above are the latest.
+
+Separate finding (not fixed, out of scope): the `nogc_async_mut` copy builds
+its `rg` and child commands with `shell_cmd` string concatenation of the raw
+`query`, `file` and `requester` (`:440-464`). That is a shell-injection surface.
+The `src/app/mcp` copy avoids it by passing argv. The `nogc_async_mut` copy is live: `src/lib/nogc_async_mut/mcp/main_lazy.spl:67` imports it (`use lazy`).

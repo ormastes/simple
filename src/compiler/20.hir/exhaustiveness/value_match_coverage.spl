@@ -152,6 +152,25 @@ pub fn vm_has_unguarded_catch_all(arms: [HirMatchArm]) -> bool:
         i = i + 1
     false
 
+fn vm_missing_names(variants: [text], covered: [text]) -> [text]:
+    # Many large enum matches list arms in declaration order. A matching
+    # next covered name proves membership without a scan; any mismatch still
+    # uses the original exact membership check (including repeated names,
+    # out-of-order coverage and unrelated names). No auxiliary allocation.
+    var missing: [text] = []
+    if variants.len() >= 32 and covered.len() >= 32:
+        var next = 0
+        for name in variants:
+            if next < covered.len() and covered[next] == name:
+                next = next + 1
+            elif not vm_contains(covered, name):
+                missing = missing.push(name)
+        return missing
+    for name in variants:
+        if not vm_contains(covered, name):
+            missing = missing.push(name)
+    missing
+
 pub fn vm_check_arms(arms: [HirMatchArm], symbols: SymbolTable, kind: text, variants: [text]) -> VmVerdict:
     """`kind`: "bool" | "option" | "result" | "enum" (variants resolved from
     the owner-qualified registry) | "unresolved" (owner not provable) |
@@ -171,12 +190,7 @@ pub fn vm_check_arms(arms: [HirMatchArm], symbols: SymbolTable, kind: text, vari
         return VmVerdict(exhaustive: false, missing: "non-literal values")
     if kind == "unresolved" or variants.len() == 0:
         return VmVerdict(exhaustive: false, missing: "could not resolve enum owner")
-    var missing: [text] = []
-    var j = 0
-    while j < variants.len():
-        if not vm_contains(covered, variants[j]):
-            missing = missing.push(variants[j])
-        j = j + 1
+    val missing = vm_missing_names(variants, covered)
     VmVerdict(exhaustive: missing.len() == 0, missing: missing.join(", "))
 
 pub fn vm_message(type_name: text, missing: text) -> text:
@@ -286,15 +300,39 @@ pub fn vm_desugar_verdict(arms: [HirMatchArm], symbols: SymbolTable, scrut_type:
 # is identical whether or not an entry exists.
 
 var VM_DESUGAR_VERDICTS: Dict<text, text> = {}
+var VM_DESUGAR_VERDICTS_DIRTY: bool = false
 
 pub fn vm_desugar_verdicts_reset():
     VM_DESUGAR_VERDICTS = {}
+    # Mark dirty so a reset inside an active transient scope still promotes
+    # the freshly allocated Dict handle before scope end.
+    VM_DESUGAR_VERDICTS_DIRTY = true
+
+pub fn vm_desugar_verdicts_dirty() -> bool:
+    VM_DESUGAR_VERDICTS_DIRTY
+
+pub fn vm_desugar_verdicts_table() -> Dict<text, text>:
+    VM_DESUGAR_VERDICTS
+
+pub fn vm_desugar_verdicts_mark_promoted():
+    VM_DESUGAR_VERDICTS_DIRTY = false
+
+pub fn vm_desugar_verdicts_discard_if_dirty():
+    # Called only after a doomed transient scope has ended so the replacement
+    # Dict is allocated outside the ended scope and no freed entries remain.
+    if VM_DESUGAR_VERDICTS_DIRTY:
+        VM_DESUGAR_VERDICTS = {}
+        VM_DESUGAR_VERDICTS_DIRTY = false
 
 pub fn vm_verdict_key(sp: Span) -> text:
     "{sp.file}:{sp.line}:{sp.col}"
 
 pub fn vm_record_desugar_verdict(sp: Span, verdict: text):
-    VM_DESUGAR_VERDICTS[vm_verdict_key(sp)] = verdict
+    val key = vm_verdict_key(sp)
+    if verdict == "" and not VM_DESUGAR_VERDICTS.has(key):
+        return
+    VM_DESUGAR_VERDICTS[key] = verdict
+    VM_DESUGAR_VERDICTS_DIRTY = true
 
 pub fn vm_desugar_verdict_at(sp: Span) -> text:
     val key = vm_verdict_key(sp)

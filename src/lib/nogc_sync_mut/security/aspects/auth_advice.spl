@@ -5,16 +5,54 @@
 
 use std.security.types.{SecurityContext, SecurityEvent, AuditEntry, AuditConfig}
 use std.security.audit_log.{log_security_event}
+use std.security.auth.context_propagation.{
+    TaskContextToken, current_security_context, resolve_owned_task_context
+}
+use std.security.enforcement.gate.{enforce_permission}
+use std.common.contracts.security.authority_v1.{GateDescriptorV1, AuditDurabilityObligation}
 use compiler.mdsoc.weaving.join_point.{JoinPointContext}
 
-## Before advice that checks SecurityContext for authentication.
+## Extract static gate requirement metadata from join point attributes.
+## Never extracts authenticated identity or grants from attributes.
+pub fn extract_gate_requirements(ctx: JoinPointContext) -> GateDescriptorV1:
+    var required_cap = ""
+    var resource_scope = ""
+    var requires_auth = false
+
+    for attr in ctx.attributes:
+        if attr.starts_with("cap="):
+            required_cap = attr.slice(4, attr.byte_len())
+        else if attr.starts_with("resource="):
+            resource_scope = attr.slice(9, attr.byte_len())
+        else if attr == "@requires_auth" or attr == "requires_auth=true":
+            requires_auth = true
+
+    if required_cap != "":
+        requires_auth = true
+
+    GateDescriptorV1(
+        module_path: ctx.module_path,
+        function_name: ctx.function_name,
+        required_capability: required_cap,
+        resource_scope: resource_scope,
+        requires_auth: requires_auth,
+        durability: AuditDurabilityObligation.Buffered
+    )
+
+## Before advice that checks verified runtime SecurityContext for authentication.
 ##
 ## If the current context is not authenticated, logs an AccessDenied event
 ## and returns an error to deny access. Otherwise proceeds normally.
 ## Woven at: execution(*.handle_request) & within(std.http.**) & annotation(@requires_auth)
-fn check_auth_before(ctx: JoinPointContext) -> Result<(), text>:
+pub fn check_auth_before(ctx: JoinPointContext) -> Result<(), text>:
     val sec_ctx = resolve_security_context(ctx)
+    _enforce_auth_on_context(ctx, sec_ctx)
 
+pub fn check_auth_before_owned(ctx: JoinPointContext, token: TaskContextToken) -> Result<(), text>:
+    val sec_ctx = resolve_owned_task_context(token)
+    _enforce_auth_on_context(ctx, sec_ctx)
+
+fn _enforce_auth_on_context(ctx: JoinPointContext, sec_ctx: SecurityContext) -> Result<(), text>:
     if not sec_ctx.is_authenticated():
         val config = AuditConfig.default()
 
@@ -35,68 +73,66 @@ fn check_auth_before(ctx: JoinPointContext) -> Result<(), text>:
 
     Ok(())
 
-## Before advice checking a specific capability on the SecurityContext.
+## Before advice checking a specific capability on the verified SecurityContext.
 ##
 ## Inspects the @requires_capability annotation to determine which capability
-## is needed, then checks whether the current session holds it.
+## is needed, then checks whether the current verified session covers it.
 ## Woven at: execution(*.handle_request) & within(std.http.**) & annotation(@requires_capability)
-fn check_capability_before(ctx: JoinPointContext, required_cap: text) -> Result<(), text>:
+pub fn check_capability_before(ctx: JoinPointContext, required_cap: text) -> Result<(), text>:
     val sec_ctx = resolve_security_context(ctx)
+    _enforce_capability_on_context(ctx, sec_ctx, required_cap)
 
-    if not sec_ctx.has_capability(required_cap):
-        val config = AuditConfig.default()
+pub fn check_capability_before_owned(ctx: JoinPointContext, token: TaskContextToken, required_cap: text) -> Result<(), text>:
+    val sec_ctx = resolve_owned_task_context(token)
+    _enforce_capability_on_context(ctx, sec_ctx, required_cap)
 
-        val event = SecurityEvent.CapabilityDenied(
-            capability: required_cap,
-            window_id: ctx.function_name
-        )
+fn _enforce_capability_on_context(ctx: JoinPointContext, sec_ctx: SecurityContext, required_cap: text) -> Result<(), text>:
+    val check_result = enforce_permission(sec_ctx, required_cap)
+    match check_result:
+        Ok(_):
+            Ok(())
+        Err(reason):
+            val config = AuditConfig.default()
 
-        val entry = AuditEntry.new(
-            event: event,
-            correlation_id: sec_ctx.correlation_id,
-            module_path: ctx.module_path
-        )
+            val event = SecurityEvent.CapabilityDenied(
+                capability: required_cap,
+                window_id: ctx.function_name
+            )
 
-        log_security_event(entry, config)
-        return Err("capability '{required_cap}' required for {ctx.function_name}")
+            val entry = AuditEntry.new(
+                event: event,
+                correlation_id: sec_ctx.correlation_id,
+                module_path: ctx.module_path
+            )
 
-    Ok(())
+            log_security_event(entry, config)
+            Err("capability '{required_cap}' required for {ctx.function_name}: {reason}")
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-## Resolve SecurityContext from join point attributes.
-## Falls back to an anonymous context if no session information is available.
-fn resolve_security_context(ctx: JoinPointContext) -> SecurityContext:
-    var peer_addr = "unknown"
-    var session_id = ""
-    var user_id = ""
-    var capabilities: List<text> = []
+## Resolve SecurityContext ONLY from verified runtime context storage.
+## Join-point attributes (`user=`, `session=`, `cap=`) are untrusted metadata
+## and NEVER establish identity or authority.
+## Falls back to an anonymous context carrying only non-authoritative peer metadata.
+pub fn resolve_security_context(ctx: JoinPointContext) -> SecurityContext:
+    resolve_verified_security_context(ctx)
 
+pub fn resolve_verified_security_context(ctx: JoinPointContext) -> SecurityContext:
+    val runtime_ctx = current_security_context()
+    if runtime_ctx.is_authenticated():
+        return runtime_ctx
+
+    var peer_addr = "unknown"
     for attr in ctx.attributes:
         if attr.starts_with("peer="):
             peer_addr = attr.slice(5, attr.byte_len())
-        else if attr.starts_with("session="):
-            session_id = attr.slice(8, attr.byte_len())
-        else if attr.starts_with("user="):
-            user_id = attr.slice(5, attr.byte_len())
-        else if attr.starts_with("cap="):
-            capabilities = capabilities.push(attr.slice(4, attr.byte_len()))
 
-    if user_id == "":
-        return SecurityContext.anonymous(peer_addr)
-
-    SecurityContext(
-        peer_addr: peer_addr,
-        session_id: session_id,
-        user_id: user_id,
-        correlation_id: generate_correlation_id(ctx),
-        capabilities: capabilities
-    )
+    SecurityContext.anonymous(peer_addr)
 
 ## Generate a correlation ID for the current request context.
-fn generate_correlation_id(ctx: JoinPointContext) -> text:
+pub fn generate_correlation_id(ctx: JoinPointContext) -> text:
     use std.nogc_sync_mut.io.time_ops.{current_time_ms}
     val ts = current_time_ms()
     "{ts}-{ctx.module_path}"

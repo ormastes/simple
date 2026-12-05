@@ -3,7 +3,7 @@
 # snapshot. Issuer and approver seeds are OpenSSH Ed25519 private files in the protected identity store (dir 0700,
 # file 0600, owner uid, no links: host_identity_store_linux_v1); each signature reads its file, signs through the
 # domain-pinned sign-only entry point and wipes the bytes. No seed, key file, path or signer error detail is logged.
-use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.owned_reply_v1.{OrchestratorOwnedReplyV1, orchestrator_owned_host_identity_reply_v1}
 use app.orchestrator.host_identity_command_v1.{host_identity_failure_v1, host_identity_finish_v1,
     host_identity_open_failure_v1, host_identity_store_error_v1}
 use std.common.build_manager.contracts.builder_identifier_valid_v1
@@ -15,7 +15,7 @@ use std.common.build_manager.contracts.builder_digest_valid_v1
 use std.common.contracts.orchestration.host_control_operation_v6.{HostControlSubRequestV6, host_control_sub_encode_v6}
 use std.common.contracts.orchestration.host_execute_associated_v3.host_execute_associated_decode_v3
 use std.common.contracts.orchestration.host_execution_association_v3.host_execution_association_encode_v3
-use std.common.task_runner.distributed_operation_journal_v2.{distributed_operation_journal_read_v3,
+use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{distributed_operation_journal_read_v3,
     distributed_operation_journal_read_required_v3, distributed_operation_journal_publish_v3}
 use std.nogc_sync_mut.io.local_authority_policy_v1.host_local_context_v1
 use std.nogc_sync_mut.orchestration.controller_local_root_v3.{ControllerLocalRootV3,
@@ -240,68 +240,68 @@ pub fn controller_linux_enrollment_issue_v3(context: ControllerDispatchContextV1
 
 # Local administrative command. The immutable leaf is assigned by controller
 # identity and operation ID, never by a caller-supplied file name.
-pub fn controller_linux_enrollment_command_v3(args: [text]) -> OrchestratorValidationReplyV1:
+pub fn controller_linux_enrollment_command_v3(args: [text]) -> OrchestratorOwnedReplyV1:
     if args.len() != 10 or args[0] != "host-linux-enrollment-issue":
-        return host_identity_failure_v1("host-linux-enrollment-issue-usage", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-linux-enrollment-issue-usage", 2))
     for index in 1..args.len():
-        if args[index] == "": return host_identity_failure_v1("host-linux-enrollment-issue-argument-required", 2)
+        if args[index] == "": return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-linux-enrollment-issue-argument-required", 2))
     if not builder_identifier_valid_v1(args[7]) or not builder_identifier_valid_v1(args[8]):
-        return host_identity_failure_v1("host-linux-enrollment-issue-identity", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-linux-enrollment-issue-identity", 2))
     val ttl = args[9].to_i64() ?? 0
     if ttl <= 0 or ttl > CONTROLLER_HOST_ACTION_MAX_TTL_MS_V1 or str(ttl) != args[9]:
-        return host_identity_failure_v1("controller-linux-enrollment-ttl", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-linux-enrollment-ttl", 2))
     val binding_bytes = file_read_regular_no_follow_bounded(args[6], 16384)
-    if binding_bytes.is_err(): return host_identity_failure_v1("host-linux-enrollment-binding-unreadable", 1)
+    if binding_bytes.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-linux-enrollment-binding-unreadable", 1))
     val decoded = host_linux_service_enrollment_decode_v3(binding_bytes.unwrap())
-    if decoded.is_err(): return host_identity_failure_v1(decoded.unwrap_err(), 1)
+    if decoded.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(decoded.unwrap_err(), 1))
     val binding = decoded.unwrap()
     val context = controller_dispatch_context_load_v1(args[1], args[2])
-    if context.is_err(): return host_identity_failure_v1(context.unwrap_err(), 1)
+    if context.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(context.unwrap_err(), 1))
     val opened = host_identity_store_open_v1(args[4])
     if not opened.ready or opened.owner.is_none() or opened.error != "" or opened.cleanup_pending:
-        return host_identity_open_failure_v1(opened)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_open_failure_v1(opened))
     val leaf = sha256_text("simple-linux-enrollment-credential-v3\n" + args[2] + "\n" + args[7]) + ".profile"
     val prior = host_identity_store_read_v1(opened.owner.unwrap(), leaf, 65536)
     if prior.cleanup_pending or prior.error != "":
-        return host_identity_store_error_v1("host-linux-enrollment-output-read", prior.owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-linux-enrollment-output-read", prior.owner))
     if not prior.absent or prior.bytes.is_some():
-        return host_identity_finish_v1({"status": SdnValue.String("existing-enrollment-credential"),
-            "credentialLeaf": SdnValue.String(leaf)}, 1, prior.owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_finish_v1({"status": SdnValue.String("existing-enrollment-credential"),
+            "credentialLeaf": SdnValue.String(leaf)}, 1, prior.owner))
     val now = controller_dispatch_grant_clock_v1()
-    if now.is_err(): return host_identity_store_error_v1(now.unwrap_err(), prior.owner)
+    if now.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(now.unwrap_err(), prior.owner))
     val signed = controller_linux_enrollment_issue_v3(context.unwrap(), controller_authority_store_reader_v1(args[3]),
         args[5], binding, args[7], args[8], ttl, now.unwrap())
-    if signed.is_err(): return host_identity_store_error_v1(signed.unwrap_err(), prior.owner)
+    if signed.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(signed.unwrap_err(), prior.owner))
     val credential = signed.unwrap()
     val encoded = host_enrollment_credential_encode_v1(credential)
-    if encoded.is_err(): return host_identity_store_error_v1(encoded.unwrap_err(), prior.owner)
+    if encoded.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(encoded.unwrap_err(), prior.owner))
     val current = controller_dispatch_context_load_v1(args[1], args[2])
     if current.is_err() or current.unwrap().config != context.unwrap().config or
             current.unwrap().policy.source_digest != context.unwrap().policy.source_digest:
-        return host_identity_store_error_v1("host-linux-enrollment-issuer-context-changed", prior.owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-linux-enrollment-issuer-context-changed", prior.owner))
     val publish_time = controller_dispatch_grant_clock_v1()
-    if publish_time.is_err(): return host_identity_store_error_v1(publish_time.unwrap_err(), prior.owner)
+    if publish_time.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(publish_time.unwrap_err(), prior.owner))
     if publish_time.unwrap() < now.unwrap():
-        return host_identity_store_error_v1("host-linux-enrollment-issuer-clock-regressed", prior.owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-linux-enrollment-issuer-clock-regressed", prior.owner))
     val policy = current.unwrap().policy
     val snapshot = policy.snapshot
     val rechecked = distributed_verify_grant_approval_from_snapshot_v2(snapshot, credential.signed, credential.approval,
         credential.operation, publish_time.unwrap(), snapshot.generation, snapshot.policy_revision,
         snapshot.revocation_epoch, policy.session_generation)
-    if rechecked.is_err(): return host_identity_store_error_v1(rechecked.unwrap_err(), prior.owner)
+    if rechecked.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(rechecked.unwrap_err(), prior.owner))
     val bytes = encoded.unwrap().bytes()
     val published = host_identity_store_publish_v1(prior.owner, leaf, bytes)
     if published.publication != HostIdentityStorePublicationV1.Published or not published.file_synced or
             published.error != "" or published.cleanup_pending:
-        return host_identity_finish_v1({"status": SdnValue.String("enrollment-credential-publication-unconfirmed"),
-            "credentialLeaf": SdnValue.String(leaf)}, 1, published.owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_finish_v1({"status": SdnValue.String("enrollment-credential-publication-unconfirmed"),
+            "credentialLeaf": SdnValue.String(leaf)}, 1, published.owner))
     val saved = host_identity_store_read_v1(published.owner, leaf, 65536)
     if saved.error != "" or saved.cleanup_pending or saved.absent or saved.bytes.is_none() or saved.bytes.unwrap() != bytes:
-        return host_identity_store_error_v1("host-linux-enrollment-output-readback", saved.owner)
-    host_identity_finish_v1({"status": SdnValue.String("enrollment-credential-published"),
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-linux-enrollment-output-readback", saved.owner))
+    orchestrator_owned_host_identity_reply_v1(host_identity_finish_v1({"status": SdnValue.String("enrollment-credential-published"),
         "credentialLeaf": SdnValue.String(leaf), "credentialDigest": SdnValue.String(sha256_text(encoded.unwrap())),
         "fileSynced": SdnValue.Bool(published.file_synced), "namespaceSynced": SdnValue.Bool(published.namespace_synced),
-        "bindingDigest": SdnValue.String(credential.operation.payload_digest)}, 0, saved.owner)
+        "bindingDigest": SdnValue.String(credential.operation.payload_digest)}, 0, saved.owner))
 
 val CONTROLLER_AGENT_PANE_BUNDLE_LIMIT_V4: i64 = 2097152
 
@@ -344,7 +344,7 @@ fn controller_agent_pane_wait_v4(first: ControllerDispatchOwnedTurnV3) -> Contro
 fn controller_agent_pane_exchange_ready_v4(turn: ControllerDispatchOwnedTurnV3) -> bool:
     turn.phase == "ready" and turn.outcome == "authenticated-reply" and turn.owner.is_some() and turn.root_cleanup.is_none() and turn.error == ""
 
-fn controller_agent_pane_close_dispatch_v4(original: ControllerDispatchOwnedTurnV3) -> OrchestratorValidationReplyV1:
+fn controller_agent_pane_close_dispatch_v4(original: ControllerDispatchOwnedTurnV3) -> OrchestratorOwnedReplyV1:
     var turn = original
     var root = turn.root_cleanup
     var steps = 0
@@ -354,17 +354,17 @@ fn controller_agent_pane_close_dispatch_v4(original: ControllerDispatchOwnedTurn
         if turn.root_cleanup.is_some(): root = turn.root_cleanup
         if turn.error != "": clean = false
         steps = steps + 1
-    var reply = host_identity_failure_v1("controller-agent-pane-host-evidence-unconfirmed", 2)
+    var reply = orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-host-evidence-unconfirmed", 2))
     if controller_agent_pane_exchange_ready_v4(original) and clean and turn.owner.is_none() and root.is_none():
-        return OrchestratorValidationReplyV1(exit_code: 0, output: "")
+        return OrchestratorOwnedReplyV1(exit_code: 0, output: "")
     reply.controller_dispatch_cleanup = turn.owner
     reply.controller_root_cleanup = root
     reply
 
-fn controller_agent_pane_close_root_v4(root: ControllerLocalRootV3, original: OrchestratorValidationReplyV1) -> OrchestratorValidationReplyV1:
+fn controller_agent_pane_close_root_v4(root: ControllerLocalRootV3, original: OrchestratorOwnedReplyV1) -> OrchestratorOwnedReplyV1:
     val closed = controller_local_root_close_v3(root)
     if closed.closed and closed.error == "" and closed.owner.is_none(): return original
-    var reply = host_identity_failure_v1("controller-agent-pane-root-cleanup-unconfirmed", 2)
+    var reply = orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-root-cleanup-unconfirmed", 2))
     if original.exit_code == 0:
         reply.output = sdn_encode_canonical(SdnValue.Dict({"version": SdnValue.Int(1),
             "kind": SdnValue.String("controller-agent-pane-author-recovery"),
@@ -451,28 +451,28 @@ fn controller_agent_pane_publish_v4(root: ControllerLocalRootV3, args: [text], i
         "bundleDigest": SdnValue.String(sha256_text(bundle)), "attachDigest": SdnValue.String(attach_digest),
         "detachDigest": SdnValue.String(sha256_text(detach_source))})) + "\n")
 
-pub fn controller_agent_pane_author_command_v4(args: [text]) -> OrchestratorValidationReplyV1:
+pub fn controller_agent_pane_author_command_v4(args: [text]) -> OrchestratorOwnedReplyV1:
     if args.len() != 9 or args[0] != "controller-agent-pane-author":
-        return host_identity_failure_v1("controller-agent-pane-author-usage", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-author-usage", 2))
     if not builder_digest_valid_v1(args[2]) or not builder_identifier_valid_v1(args[4]) or
             not builder_identifier_valid_v1(args[5]) or not builder_identifier_valid_v1(args[6]) or args[5] == args[6]:
-        return host_identity_failure_v1("controller-agent-pane-author-argument", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-author-argument", 2))
     val ttl = args[7].to_int() ?? 0
-    if ttl <= 0 or ttl > 86400000 or ttl.to_text() != args[7]: return host_identity_failure_v1("controller-agent-pane-author-ttl", 2)
+    if ttl <= 0 or ttl > 86400000 or ttl.to_text() != args[7]: return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-author-ttl", 2))
     val source = file_read_regular_no_follow_bounded(args[8], 4194304)
-    if source.is_err(): return host_identity_failure_v1("controller-agent-pane-author-input", 2)
+    if source.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-author-input", 2))
     val decoded = controller_agent_pane_input_v4(source.unwrap())
-    if decoded.is_err(): return host_identity_failure_v1(decoded.unwrap_err(), 2)
+    if decoded.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(decoded.unwrap_err(), 2))
     val input = decoded.unwrap()
     val invoke = host_agent_invoke_request_decode_v4(input["invoke"])
-    if invoke.is_err(): return host_identity_failure_v1(invoke.unwrap_err(), 2)
+    if invoke.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(invoke.unwrap_err(), 2))
     val operation = invoke.unwrap().operation_id
     val target_frame = host_control_sub_encode_v6(HostControlSubRequestV6("agent-pane-target", input["invoke"]))
     val observation_frame = host_control_sub_encode_v6(HostControlSubRequestV6("agent-runtime-inspect", input["invoke"]))
-    if target_frame.is_err() or observation_frame.is_err(): return host_identity_failure_v1("controller-agent-pane-host-evidence-frame", 2)
+    if target_frame.is_err() or observation_frame.is_err(): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-host-evidence-frame", 2))
     val opened = controller_local_root_open_v3(args[1], args[2])
     if not opened.ready or opened.owner.is_none() or opened.error != "":
-        var reply = host_identity_failure_v1("controller-agent-pane-root-unavailable", 2)
+        var reply = orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-root-unavailable", 2))
         reply.controller_root_cleanup = opened.owner
         return reply
     val ready = controller_agent_pane_wait_v4(controller_dispatch_host_action_begin_v3(opened.owner.unwrap(), operation))
@@ -484,13 +484,13 @@ pub fn controller_agent_pane_author_command_v4(args: [text]) -> OrchestratorVali
     if clean.exit_code != 0: return clean
     val retained = controller_local_root_open_v3(args[1], args[2])
     if not retained.ready or retained.owner.is_none() or retained.error != "":
-        var reply = host_identity_failure_v1("controller-agent-pane-root-unavailable", 2)
+        var reply = orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("controller-agent-pane-root-unavailable", 2))
         reply.controller_root_cleanup = retained.owner
         return reply
     val root = retained.owner.unwrap()
     val issued = controller_agent_pane_publish_v4(root, args, input, operation, target.response, observation.response, ttl)
-    val reply = if issued.is_ok(): OrchestratorValidationReplyV1(exit_code: 0, output: issued.unwrap()) else:
-        host_identity_failure_v1(issued.unwrap_err(), 2)
+    val reply = if issued.is_ok(): OrchestratorOwnedReplyV1(exit_code: 0, output: issued.unwrap()) else:
+        orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(issued.unwrap_err(), 2))
     controller_agent_pane_close_root_v4(root, reply)
 
 export ControllerIssuedAuthorityV1, controller_authority_key_leaf_v1, controller_authority_store_reader_v1

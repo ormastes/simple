@@ -26,6 +26,10 @@
 #   --jobs N          parallel C compiles (default 8).
 #   --resolve-only    print the resolved llvm-nm and exit (exit 2 + message if none).
 #   --keep DIR        object/work directory (default: mktemp under build/).
+#   --windows-file-fixtures  run native Windows file fixtures with the compiled objects.
+#   --windows-process-fixtures  run native Windows process fixtures with the compiled objects.
+#   --windows-http-fixture  run the native Windows WinHTTP loopback fixture.
+#   --piped-observer-fixtures   run the C and Rust observer with the compiled objects.
 # Closure-strict check (on by default; --no-closure-strict disables):
 #   --closure-root F  a module linked into EVERY native closure (repeatable).
 #                     Default: src/lib/nogc_sync_mut/sffi/host.spl,
@@ -48,6 +52,8 @@ set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT_DIR"
+# shellcheck source=/dev/null
+. "$ROOT_DIR/scripts/lib/host.shs"
 
 DECL_ROOTS=""
 OBJECT_DIRS=""
@@ -58,6 +64,10 @@ WORK_DIR=""
 RESOLVE_ONLY=0
 CLOSURE_STRICT=1
 CLOSURE_ROOTS=""
+WINDOWS_FILE_FIXTURES=0
+WINDOWS_PROCESS_FIXTURES=0
+WINDOWS_HTTP_FIXTURE=0
+PIPED_OBSERVER_FIXTURES=0
 
 die() { printf 'runtime-link-completeness: %s\n' "$1" >&2; exit 2; }
 
@@ -76,6 +86,10 @@ $2"; shift 2 ;;
         --closure-root) [ $# -ge 2 ] || die "missing value for --closure-root"; CLOSURE_ROOTS="$CLOSURE_ROOTS
 $2"; shift 2 ;;
         --no-closure-strict) CLOSURE_STRICT=0; shift ;;
+        --windows-file-fixtures) WINDOWS_FILE_FIXTURES=1; shift ;;
+        --windows-process-fixtures) WINDOWS_PROCESS_FIXTURES=1; shift ;;
+        --windows-http-fixture) WINDOWS_HTTP_FIXTURE=1; shift ;;
+        --piped-observer-fixtures) PIPED_OBSERVER_FIXTURES=1; shift ;;
         -h|--help) sed -n "2,50p" "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -97,21 +111,37 @@ fi
 CC=${CC:-}
 NM=${NM:-}
 HOST_OS=linux; HOST_FAM=unix
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+_rlc_os=$(host_os 2>/dev/null || printf unknown)
+_rlc_exe=$(host_exe_suffix 2>/dev/null || printf '')
+case "$_rlc_os" in
+    windows)
         IS_WINDOWS=1; HOST_OS=windows; HOST_FAM=windows
         for d in "$HOME"/.simple/toolchains/llvm-mingw-*-ucrt-x86_64/bin; do
-            [ -x "$d/clang.exe" ] || continue
-            [ -n "$CC" ] || CC="$d/clang.exe"
-            [ -n "$NM" ] || NM="$d/llvm-nm.exe"
+            [ -x "$d/clang$_rlc_exe" ] || continue
+            [ -n "$CC" ] || CC="$d/clang$_rlc_exe"
+            [ -n "$NM" ] || NM="$d/llvm-nm$_rlc_exe"
         done ;;
-    Darwin) IS_WINDOWS=0; HOST_OS=macos ;;
+    macos) IS_WINDOWS=0; HOST_OS=macos ;;
     *) IS_WINDOWS=0 ;;
 esac
+if [ "$WINDOWS_FILE_FIXTURES" = 1 ] || [ "$WINDOWS_PROCESS_FIXTURES" = 1 ] ||
+   [ "$WINDOWS_HTTP_FIXTURE" = 1 ]; then
+    [ "$IS_WINDOWS" = 1 ] && [ -z "$RUNTIME_LIB" ] ||
+        die "Windows fixtures require a native Windows build of the core-C objects"
+fi
 [ -n "$CC" ] || CC=clang
 . "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs"
 NM=$(resolve_llvm_nm) || die "llvm-nm not found (tried: NM env, llvm-nm, llvm-nm-NN, host-config llvm_root, llvm-mingw); install llvm (e.g. apt-get install llvm) or set NM=<path>"
 [ "$RESOLVE_ONLY" = 0 ] || { echo "llvm-nm: $NM"; exit 0; }
+if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+    [ -z "$RUNTIME_LIB" ] || die "piped observer fixtures require configured runtime objects"
+    c_target=$("$CC" -dumpmachine) || die "could not resolve the observer C target"
+    case "$HOST_OS:$c_target" in
+        linux:x86_64-*-linux-gnu) observer_target=x86_64-unknown-linux-gnu ;;
+        windows:x86_64-*-windows-gnu|windows:x86_64-*-mingw32) observer_target=x86_64-pc-windows-gnu ;;
+        *) die "unsupported native piped observer target: $HOST_OS:$c_target" ;;
+    esac
+fi
 case "$("$CC" --version 2>&1 | head -1)" in
     *clang*) ;;
     *) die "C compiler must be clang (got: $CC)" ;;
@@ -160,7 +190,7 @@ else
             grep -oE '"[^"]+"' | tr -d '"')
         SOURCES="$SOURCES
 $PLATFORM"
-    elif [ "$(uname -s)" = Linux ]; then
+    elif [ "$HOST_OS" = linux ]; then
         PLATFORM=$(awk '/^pub fn runtime_core_c_platform_sources_v1/{f=1} f&&/target_os == "linux"/{getline; print; exit}' "$RC" |
             grep -oE '"[^"]+"' | tr -d '"')
         [ -n "$PLATFORM" ] || die "could not read the Linux runtime_core_c_platform_sources_v1 list from $RC"
@@ -199,7 +229,9 @@ hosted_win32"
                 if [ "$HOST_OS" = linux ]; then
                     case "$(basename "$obj" .o)" in
                         hosted_cocoa|hosted_win32) : >"$obj.undef" ;;
-                        *) "$NM" -u "$obj" 2>/dev/null | awk '{print $NF}' >"$obj.undef" ;;
+                        # ELF undefined weak functions and objects may remain without an owner.
+                        *) "$NM" -u "$obj" 2>/dev/null |
+                           awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' >"$obj.undef" ;;
                     esac
                 fi
             else
@@ -215,6 +247,71 @@ hosted_win32"
             sed -n '1,5p' "$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o.log" >&2
         done <"$WORK_DIR/compile.failed"
         die "runtime compile failed"
+    fi
+    if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+        sh scripts/check/check-piped-observer-fixtures.shs "$WORK_DIR" "$CC" "$NM" "$observer_target" "$FLAGS" ||
+            die "native piped observer fixtures failed"
+    fi
+    if [ "$WINDOWS_FILE_FIXTURES" = 1 ]; then
+        _rlc_abs_work=$(host_readlink_f "$WORK_DIR") || die "could not resolve the Windows fixture temp path"
+        fixture_tmp=$(host_path_native "$_rlc_abs_work" w) || die "could not resolve the Windows fixture temp path"
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_file_hash_long_path_windows_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/file-hash.exe" || die "Windows file hash fixture failed to link"
+        TMP="$fixture_tmp" TEMP="$fixture_tmp" "$WORK_DIR/file-hash.exe" ||
+            die "Windows file hash fixture failed"
+        "$CC" -std=c11 -Wall -Wextra -Werror src/runtime/test/rt_win_share_delete_replace_selfcheck.c \
+            -o "$WORK_DIR/file-replace.exe" || die "Windows file replace fixture failed to compile"
+        TMP="$fixture_tmp" TEMP="$fixture_tmp" "$WORK_DIR/file-replace.exe" ||
+            die "Windows file replace fixture failed"
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_file_atomic_write_failure_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/atomic-write-failure.exe" || die "Windows atomic write failure fixture failed to link"
+        atomic_fixture=$(mktemp -d "$WORK_DIR/atomic-write-failure.XXXXXX") ||
+            die "Windows atomic write fixture scratch creation failed"
+        atomic_fixture_native=$(host_path_native "$(host_readlink_f "$atomic_fixture")" w) ||
+            die "Windows atomic write fixture scratch path failed"
+        mkdir "$atomic_fixture/trace" "$atomic_fixture/quiet" ||
+            die "Windows atomic write fixture scratch creation failed"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=1 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/trace" \
+            >"$atomic_fixture/trace.stdout" 2>"$atomic_fixture/trace.stderr" ||
+            die "Windows atomic write failure fixture failed"
+        grep -q '^\[atomic-write\] stage=rename domain=win32 code=[1-9][0-9]*' "$atomic_fixture/trace.stderr" &&
+            grep -Eq '^\[atomic-write\] stage=(parent-create domain=provider code=0|temp-open domain=crt code=[1-9][0-9]*)' "$atomic_fixture/trace.stderr" &&
+            [ "$(grep -c '^\[atomic-write\]' "$atomic_fixture/trace.stderr")" = 2 ] ||
+            die "Windows atomic write failure trace missing or duplicated"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=0 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/quiet" \
+            >"$atomic_fixture/quiet.stdout" 2>"$atomic_fixture/quiet.stderr" ||
+            die "Windows quiet atomic write failure fixture failed"
+        if grep -q '^\[atomic-write\]' "$atomic_fixture/quiet.stderr"; then
+            die "Windows atomic write emitted trace without opt-in"
+        fi
+    fi
+    if [ "$WINDOWS_PROCESS_FIXTURES" = 1 ]; then
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_process_async_stdio_windows_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/windows-async-stdio.exe" || die "Windows async stdio fixture failed to link"
+        "$WORK_DIR/windows-async-stdio.exe" || die "Windows async stdio fixture failed"
+    fi
+    if [ "$WINDOWS_HTTP_FIXTURE" = 1 ]; then
+        # The production async owner must retain request buffers/parents until
+        # HANDLE_CLOSING on successful and cancelled real WinHTTP operations.
+        "$CC" -std=c11 -Wall -Wextra -Werror src/runtime/test/rt_win_http_async_lifetime_selfcheck.c \
+            -lwinhttp -lws2_32 -o "$WORK_DIR/windows-winhttp-async-lifetime.exe" ||
+            die "Windows WinHTTP asynchronous lifetime fixture failed to compile"
+        "$WORK_DIR/windows-winhttp-async-lifetime.exe" ||
+            die "Windows WinHTTP asynchronous lifetime fixture failed"
+        # The fixture includes runtime_native.c to reach its private WinHTTP helper.
+        "$CC" $FLAGS src/runtime/test/rt_http_winhttp_loopback_selfcheck.c \
+            -o "$WORK_DIR/windows-winhttp-loopback.o" || die "Windows WinHTTP fixture failed to compile"
+        set --
+        for obj in "$WORK_DIR"/obj/*.o; do
+            [ "$obj" = "$WORK_DIR/obj/runtime_native.o" ] || set -- "$@" "$obj"
+        done
+        "$CC" "$WORK_DIR/windows-winhttp-loopback.o" "$@" -Wl,--gc-sections \
+            -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp -o "$WORK_DIR/windows-winhttp-loopback.exe" ||
+            die "Windows WinHTTP fixture failed to link"
+        "$WORK_DIR/windows-winhttp-loopback.exe" || die "Windows WinHTTP fixture failed"
     fi
     cat "$WORK_DIR"/obj/*.o.def 2>/dev/null | sed -E 's/^_//' >"$WORK_DIR/defined.txt"
 fi

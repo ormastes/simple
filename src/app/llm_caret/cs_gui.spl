@@ -6,16 +6,23 @@
 
 use app.llm_caret.workbench.session_contract.{
     SessionId, SessionView, ComposerDraft, Delivery, InputMode, ProcessLifecycle,
-    AgentTurn, Transport, CapabilityEvidence, new_session_id}
+    AgentTurn, Transport, CapabilityEvidence, SessionExecutionBindingV2,
+    SessionControlLeaseKindV2, SessionControlLeaseV2, new_draft, new_session_id}
+use app.llm_caret.workbench.pane_binding.{PaneBinding, PaneBindingResult}
 use app.llm_caret.workbench.gui_layout.{
     WorkbenchMode, SessionUiState, workbench_mode_for_width}
 use app.llm_caret.workbench.gui_page.{render_workbench_page_with_output}
 use app.llm_caret.a2ui.cs_live_host.{
+    CaretA2uiHost,
     cs_gui_roster_indices,
     cs_agent_to_session_view,
     cs_dashboard_session_views,
     cs_resolve_ui_mode
 }
+use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
+use app.llm_caret.a2ui.cs_commands.{CaretTransportDelivery, CaretSendContext}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.common.crypto.sha256.{sha256_text}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_sfnt_resolve_path}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
 
@@ -338,4 +345,255 @@ fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text) -
         selected_agent: sel_agent_name
     )
 
-export CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views
+fn cs_render_gui_a2ui_html(host: CaretA2uiHost, d: CsDashboard, width: i64, height: i64) -> Result<text, text>:
+    val w = if width <= 0: 960 else: width
+    val h_px = if height <= 0: 600 else: height
+    val owner = "caret_app:" + host.session_name
+    var need_sync = true
+    match host.surface_registry.get_surface(owner, host.surface_id):
+        case Some(surf):
+            if surf.components.len() > 0:
+                need_sync = false
+        case None:
+            ()
+    var render_host = host
+    if need_sync:
+        val views = cs_dashboard_session_views(d)
+        val _tree = render_host.sync_dashboard(d, views, d.selected >= 0, 0)?
+    val html = render_host.render_live_html()?
+    val meta = " data-viewport=\"" + w.to_text() + "x" + h_px.to_text() + "\"" +
+        " data-code-gen=\"" + render_host.code_generation().to_text() + "\"" +
+        " data-comp-rev=\"" + render_host.runtime.revisions.composition_revision.to_text() + "\"" +
+        " data-variant=\"" + render_host.handler_variant_label + "\""
+    Ok(html.replace("<main class=\"a2ui-surface\"", "<main class=\"a2ui-surface\"" + meta))
+
+fn _cs_gui_select_dashboard_agent(d: CsDashboard, agent_id: text) -> CsDashboard:
+    if agent_id == "":
+        return d
+    var sel_idx: i64 = d.selected
+    var i: i64 = 0
+    while i < d.agents.len():
+        if d.agents[i].agent_id == agent_id:
+            sel_idx = i
+            break
+        i = i + 1
+    var next_mru: [text] = [agent_id]
+    for m in d.mru:
+        if m != agent_id:
+            next_mru.push(m)
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: d.agents,
+        selected: sel_idx,
+        input: d.input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: next_mru
+    )
+
+fn _cs_gui_parse_action_event(d: CsDashboard, event_data: text) -> (text, text):
+    val p1 = event_data.index_of("|") ?? -1
+    if p1 < 0:
+        return (event_data.trim(), "")
+    val first = event_data.slice(0, p1).trim()
+    val rest1 = event_data.slice(p1 + 1, event_data.byte_len())
+    if first == "main" or first == d.session or first == "caret.agent_roster":
+        val p2 = rest1.index_of("|") ?? -1
+        if p2 < 0:
+            return (rest1.trim(), "")
+        return (rest1.slice(0, p2).trim(), rest1.slice(p2 + 1, rest1.byte_len()))
+    (first, rest1)
+
+fn _cs_gui_extract_arg(payload: text, key: text) -> text:
+    val prefix = key + "="
+    if payload.starts_with(prefix):
+        return payload.slice(prefix.byte_len(), payload.byte_len())
+    payload
+
+fn _cs_gui_build_send_context(d: CsDashboard, host: CaretA2uiHost, now_ms: i64) -> CaretSendContext?:
+    var target_agent: CsAgent? = None
+    val sel_id = host.selected_agent_id()
+    if sel_id != "":
+        for a in d.agents:
+            if a.agent_id == sel_id:
+                target_agent = Some(a)
+                break
+    if target_agent.is_none() and d.selected >= 0 and d.selected < d.agents.len():
+        target_agent = Some(d.agents[d.selected])
+    match target_agent:
+        case None:
+            None
+        case Some(agent):
+            val live_sid = SessionId(value: agent.agent_id, generation: 1)
+            val safe_pid = if agent.pid > 0: agent.pid else: 1
+            val now_ns = if now_ms > 0: now_ms * 1000000 else: 1000000
+            val binding = SessionExecutionBindingV2(
+                session: live_sid,
+                host_id: "caret_gui_host",
+                host_boot_digest: sha256_text("caret_boot"),
+                service_instance_digest: sha256_text("caret_svc:" + d.session),
+                request_id_high: 1,
+                request_id_low: 1,
+                ticket_high: 2,
+                ticket_low: 2,
+                pid: safe_pid,
+                process_started_ns: 1000
+            )
+            val nonce = sha256_text("caret_gui_nonce:" + now_ms.to_text())
+            val lease = SessionControlLeaseV2(
+                binding: binding,
+                kind: SessionControlLeaseKindV2.Input,
+                holder_id: "caret_owner",
+                client_id: host.principal_id,
+                nonce_digest: nonce,
+                revision: 1,
+                expires_monotonic_ns: now_ns + 60000000000
+            )
+            val pane_res = if agent.pane_id != "":
+                PaneBindingResult.Bound(binding: PaneBinding(session: live_sid, pane_id: agent.pane_id, pane_generation: 1))
+            else:
+                PaneBindingResult.Unbound(reason: "unbound_pane")
+            Some(CaretSendContext(
+                captured_draft: new_draft(live_sid, InputMode.Message),
+                live_session: live_sid,
+                pane_binding: pane_res,
+                lease: lease,
+                observed_binding: binding,
+                holder_id: "caret_owner",
+                client_id: host.principal_id,
+                current_nonce: nonce,
+                current_lease_revision: 1,
+                now_monotonic_ns: now_ns,
+                native_conditional_clear: true,
+                submitted_edit_seq: host.runtime.draft.local_edit_seq
+            ))
+
+fn cs_handle_gui_a2ui_event(
+    store: CaretA2uiSessionStore,
+    d: CsDashboard,
+    event_kind: text,
+    event_data: text,
+    now_ms: i64
+) -> Result<(CsDashboard, text), text>:
+    val idx = store.ensure_session(d.session, now_ms)?
+    var host = store.sessions[idx]
+    val views = cs_dashboard_session_views(d)
+
+    if event_kind == "a2ui-draft" or event_kind == "draft":
+        val p1 = event_data.index_of("|") ?? -1
+        var path = "/draft/body"
+        var body_val = event_data
+        if p1 > 0:
+            val first = event_data.slice(0, p1).trim()
+            if first.starts_with("/"):
+                path = first
+                body_val = event_data.slice(p1 + 1, event_data.byte_len())
+        val seq = host.edit_draft_text(host.principal_id, host.surface_id, path, body_val)?
+        store.sessions[idx] = host
+        return Ok((d, "cs-a2ui draft_seq=" + seq.to_string()))
+
+    if event_kind != "a2ui-action" and event_kind != "click" and event_kind != "action":
+        return Err("unsupported_gui_a2ui_event:" + event_kind)
+
+    val parsed = _cs_gui_parse_action_event(d, event_data)
+    val action_name = parsed.0
+    val payload = parsed.1
+    if action_name == "":
+        return Err("missing_gui_a2ui_action")
+
+    if action_name == "caret.refresh":
+        val search_val = if payload == "": host.draft_text("/draft/search") else: _cs_gui_extract_arg(payload, "search")
+        val out = host.dispatch_action(
+            "caret.refresh",
+            [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: search_val))],
+            true,
+            None,
+            CaretTransportDelivery.Sent,
+            "gui_refresh_" + now_ms.to_string(),
+            now_ms
+        )?
+        val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        store.sessions[idx] = host
+        return Ok((d, out.summary))
+
+    if action_name == "caret.select":
+        if host.key_bindings.len() == 0:
+            val _t0 = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        val raw_wanted = _cs_gui_extract_arg(payload, "key").trim()
+        var target_key = ""
+        if raw_wanted == "":
+            target_key = host.first_opaque_key()
+        else:
+            var bi = 0
+            while bi < host.key_bindings.len():
+                val kb = host.key_bindings[bi]
+                if kb.opaque_key == raw_wanted or kb.session.value == raw_wanted:
+                    target_key = kb.opaque_key
+                    break
+                bi = bi + 1
+            if target_key == "":
+                target_key = raw_wanted
+        val out = host.dispatch_action(
+            "caret.select",
+            [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: target_key))],
+            true,
+            None,
+            CaretTransportDelivery.Sent,
+            "gui_select_" + now_ms.to_string(),
+            now_ms
+        )?
+        val sel_id = host.selected_agent_id()
+        val next_d = _cs_gui_select_dashboard_agent(d, sel_id)
+        val _tree = host.sync_dashboard(next_d, cs_dashboard_session_views(next_d), next_d.selected >= 0, now_ms)?
+        if sel_id != "":
+            var ki = 0
+            while ki < host.key_bindings.len():
+                if host.key_bindings[ki].session.value == sel_id:
+                    host.selected_key = host.key_bindings[ki].opaque_key
+                    break
+                ki = ki + 1
+        store.sessions[idx] = host
+        return Ok((next_d, out.summary))
+
+    if action_name == "caret.send":
+        if host.key_bindings.len() == 0:
+            val _t0 = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        val body = if payload != "": _cs_gui_extract_arg(payload, "body") else: host.draft_text("/draft/body")
+        val send_ctx = _cs_gui_build_send_context(d, host, now_ms)
+        val send_args: [A2uiObjectEntry] = [
+            A2uiObjectEntry(key: "draftId", value: A2uiValue.Text(value: host.runtime.draft.draft_id)),
+            A2uiObjectEntry(key: "draftRevision", value: A2uiValue.Int(value: host.runtime.draft.draft_revision)),
+            A2uiObjectEntry(key: "body", value: A2uiValue.Text(value: body))
+        ]
+        val out = host.dispatch_action(
+            "caret.send",
+            send_args,
+            true,
+            send_ctx,
+            CaretTransportDelivery.Sent,
+            "gui_send_" + now_ms.to_string(),
+            now_ms
+        )?
+        val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        store.sessions[idx] = host
+        return Ok((d, out.summary))
+
+    var custom_args: [A2uiObjectEntry] = []
+    if payload != "":
+        custom_args.push(A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: _cs_gui_extract_arg(payload, "search"))))
+    val out = host.dispatch_action(
+        action_name,
+        custom_args,
+        true,
+        None,
+        CaretTransportDelivery.Sent,
+        "gui_act_" + now_ms.to_string(),
+        now_ms
+    )?
+    val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+    store.sessions[idx] = host
+    Ok((d, out.summary))
+
+export CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event

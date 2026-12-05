@@ -520,6 +520,272 @@ pub(crate) fn resolve_runtime_func<M: Module>(ctx: &InstrContext<'_, M>, func_na
         .unwrap_or_else(|| panic!("missing runtime fn '{}' in {}", func_name, ctx.func.name))
 }
 
+/// True when this function is compiled by the in-process JIT for an ordinary
+/// (unsandboxed) run: the lane whose runtime errors must match the
+/// interpreter's report and exit code. The JIT backend says so through
+/// `InstrContext::jit_runtime_errors` (calling thread and translation workers
+/// alike). AOT objects and sandboxed modules keep their own conventions (a
+/// sandbox leaves through its trap codes), and so does the freestanding FAM
+/// array ABI, which the hosted JIT never selects.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+pub(crate) fn jit_reports_runtime_errors<M: Module>(ctx: &InstrContext<'_, M>) -> bool {
+    ctx.jit_runtime_errors
+        && !ctx.fam_arrays
+        && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_none()
+}
+
+/// Call a diverging runtime error reporter (`rt_trap_*`, which prints and
+/// exits 1) in the current (cold) block. Returns false, having terminated the
+/// block with a bare trap, when the module did not declare the reporter:
+/// still a stop, never a value. On true the caller terminates the block.
+pub(crate) fn emit_runtime_error_report<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    func_name: &str,
+    args: &[cranelift_codegen::ir::Value],
+) -> bool {
+    let func_id = ctx
+        .func_ids
+        .get(func_name)
+        .copied()
+        .or_else(|| ctx.runtime_funcs.get(func_name).copied());
+    let Some(func_id) = func_id else {
+        builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(15));
+        return false;
+    };
+    let func_ref = ctx.module.declare_func_in_func(func_id, builder.func);
+    adapted_call(builder, func_ref, args);
+    true
+}
+
+/// Encode a boolean `0/1` value (i8 or i64) as a tagged RuntimeValue bool word
+/// without calling `rt_value_bool`: `true -> (1<<3)|3 = 11`, `false -> (2<<3)|3 = 19`.
+pub(crate) fn box_bool_inline_val(
+    builder: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    let is_true = builder.ins().icmp_imm(IntCC::NotEqual, val, 0);
+    let tagged_true = builder.ins().iconst(types::I64, 11);
+    let tagged_false = builder.ins().iconst(types::I64, 19);
+    builder.ins().select(is_true, tagged_true, tagged_false)
+}
+
+/// Encode a raw i64 into a tagged `RuntimeValue`: inline `val << 3` when `val` fits in 61 bits
+/// (`(val << 3) >> 3 == val`), falling back on a cold block to `box_int_ref` (`rt_value_int`).
+pub(crate) fn box_i64_inline_with_ref(
+    builder: &mut FunctionBuilder,
+    box_int_ref: Option<cranelift_codegen::ir::FuncRef>,
+    raw_i64: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    let shifted = builder.ins().ishl_imm(raw_i64, 3);
+    let Some(box_ref) = box_int_ref else {
+        return shifted;
+    };
+    let round_trip = builder.ins().sshr_imm(shifted, 3);
+    let fits = builder.ins().icmp(IntCC::Equal, round_trip, raw_i64);
+
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+    builder.set_cold_block(slow_block);
+    builder.ins().brif(fits, done_block, &[shifted], slow_block, &[]);
+
+    builder.switch_to_block(slow_block);
+    builder.seal_block(slow_block);
+    let call = adapted_call(builder, box_ref, &[raw_i64]);
+    let boxed_slow = builder.inst_results(call)[0];
+    builder.ins().jump(done_block, &[boxed_slow]);
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+/// Encode a raw i64 via `rt_value_int` cold fallback using `InstrContext`.
+pub(crate) fn box_i64_inline_ctx<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    raw_i64: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    let box_ref = ctx
+        .func_ids
+        .get("rt_value_int")
+        .copied()
+        .or_else(|| ctx.runtime_funcs.get("rt_value_int").copied())
+        .map(|id| ctx.module.declare_func_in_func(id, builder.func));
+    box_i64_inline_with_ref(builder, box_ref, raw_i64)
+}
+
+/// Decode a tagged `RuntimeValue` into a raw `i64`: inline `tagged >> 3` when low 3 bits == 0
+/// (`TAG_INT`), falling back on a cold block to `unbox_int_ref` (`rt_value_unbox_int`) for heap
+/// ints, bools, floats, or passthrough values.
+pub(crate) fn unbox_i64_inline_with_ref(
+    builder: &mut FunctionBuilder,
+    unbox_int_ref: Option<cranelift_codegen::ir::FuncRef>,
+    tagged_val: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    let tag = builder.ins().band_imm(tagged_val, 7);
+    let is_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+    builder.set_cold_block(slow_block);
+    builder.ins().brif(is_int, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    builder.seal_block(fast_block);
+    let fast_unboxed = builder.ins().sshr_imm(tagged_val, 3);
+    builder.ins().jump(done_block, &[fast_unboxed]);
+
+    builder.switch_to_block(slow_block);
+    builder.seal_block(slow_block);
+    let slow_unboxed = match unbox_int_ref {
+        Some(unbox_ref) => {
+            let call = adapted_call(builder, unbox_ref, &[tagged_val]);
+            builder.inst_results(call)[0]
+        }
+        None => tagged_val,
+    };
+    builder.ins().jump(done_block, &[slow_unboxed]);
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+/// Decode a tagged `RuntimeValue` via `rt_value_unbox_int` cold fallback using `InstrContext`.
+pub(crate) fn unbox_i64_inline_ctx<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    tagged_val: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    let unbox_ref = ctx
+        .func_ids
+        .get("rt_value_unbox_int")
+        .copied()
+        .or_else(|| ctx.runtime_funcs.get("rt_value_unbox_int").copied())
+        .map(|id| ctx.module.declare_func_in_func(id, builder.func));
+    unbox_i64_inline_with_ref(builder, unbox_ref, tagged_val)
+}
+
+/// Inline fast path for `rt_array_push` and `rt_typed_words_i64_push` on hosted unpacked arrays:
+/// writes `elem_val` (or `elem_val << 3` when `box_inline_i64`) directly into `data[len]` and increments
+/// `len` when `(array & 7) == 1 && ptr >= 4096 && object_type == Array && (gc_flags & 0x98) == 0 && len < capacity`.
+/// Falls back to `runtime_fn_name` on a cold block when boxing, growth, or validation is needed.
+pub(crate) fn emit_inline_array_push_impl<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    runtime_fn_name: &str,
+    array_val: cranelift_codegen::ir::Value,
+    elem_val: cranelift_codegen::ir::Value,
+    box_inline_i64: bool,
+    wants_result: bool,
+) -> Option<cranelift_codegen::ir::Value> {
+    if ctx.fam_arrays || ctx.baremetal {
+        return None;
+    }
+    let push_id = ctx
+        .runtime_funcs
+        .get(runtime_fn_name)
+        .copied()
+        .or_else(|| ctx.func_ids.get(runtime_fn_name).copied())?;
+    let push_ref = ctx.module.declare_func_in_func(push_id, builder.func);
+
+    let ptr_block = builder.create_block();
+    let hdr_block = builder.create_block();
+    let cap_block = builder.create_block();
+    let store_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    if wants_result {
+        builder.append_block_param(done_block, types::I64);
+    }
+
+    let tag = builder.ins().band_imm(array_val, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    builder.ins().brif(is_heap, ptr_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(ptr_block);
+    builder.seal_block(ptr_block);
+    let ptr_bits = builder.ins().band_imm(array_val, !7i64);
+    let non_null = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ptr_bits, 4096);
+    builder.ins().brif(non_null, hdr_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(hdr_block);
+    builder.seal_block(hdr_block);
+    let obj_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let obj_type64 = builder.ins().uextend(types::I64, obj_type);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, obj_type64, 2);
+    let flags = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 1);
+    let flags64 = builder.ins().uextend(types::I64, flags);
+    let packed = builder.ins().band_imm(flags64, 0x98);
+    let unpacked = builder.ins().icmp_imm(IntCC::Equal, packed, 0);
+    let mut ok_hdr = builder.ins().band(is_array, unpacked);
+    let store_val = if box_inline_i64 {
+        let shifted = builder.ins().ishl_imm(elem_val, 3);
+        let round_trip = builder.ins().sshr_imm(shifted, 3);
+        let fits = builder.ins().icmp(IntCC::Equal, round_trip, elem_val);
+        ok_hdr = builder.ins().band(ok_hdr, fits);
+        shifted
+    } else {
+        elem_val
+    };
+    builder.ins().brif(ok_hdr, cap_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(cap_block);
+    builder.seal_block(cap_block);
+    let len = array_len_i64(builder, ptr_bits, false);
+    let cap = array_cap_i64(builder, ptr_bits, false);
+    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    builder.ins().brif(has_cap, store_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(store_block);
+    builder.seal_block(store_block);
+    let data_ptr = array_items_base(builder, ptr_bits, false);
+    let slot_off = builder.ins().ishl_imm(len, 3);
+    let slot_ptr = builder.ins().iadd(data_ptr, slot_off);
+    builder.ins().store(MemFlags::new(), store_val, slot_ptr, 0);
+    let next_len = builder.ins().iadd_imm(len, 1);
+    store_array_len(builder, ptr_bits, next_len, false);
+    if wants_result {
+        let ok_val = builder.ins().iconst(types::I64, 1);
+        builder.ins().jump(done_block, &[ok_val]);
+    } else {
+        builder.ins().jump(done_block, &[]);
+    }
+
+    builder.switch_to_block(slow_block);
+    builder.seal_block(slow_block);
+    let slow_call = adapted_call(builder, push_ref, &[array_val, elem_val]);
+    if wants_result {
+        let raw_res = builder.inst_results(slow_call)[0];
+        let ext_res = safe_extend_to_i64(builder, raw_res);
+        builder.ins().jump(done_block, &[ext_res]);
+    } else {
+        builder.ins().jump(done_block, &[]);
+    }
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
+    if wants_result {
+        Some(builder.block_params(done_block)[0])
+    } else {
+        Some(builder.ins().iconst(types::I64, 1))
+    }
+}
+
+pub(crate) fn emit_inline_array_push<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    array_val: cranelift_codegen::ir::Value,
+    elem_val: cranelift_codegen::ir::Value,
+    wants_result: bool,
+) -> Option<cranelift_codegen::ir::Value> {
+    emit_inline_array_push_impl(ctx, builder, "rt_array_push", array_val, elem_val, false, wants_result)
+}
+
 /// Call a runtime function with no arguments (arity-0, void return).
 /// The function may be a pre-declared runtime import or a local definition.
 #[inline]

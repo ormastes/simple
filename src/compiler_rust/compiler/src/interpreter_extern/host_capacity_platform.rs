@@ -92,7 +92,26 @@ pub fn memory_headroom() -> i64 {
 pub fn commit_headroom() -> i64 {
     0
 }
-#[cfg(not(windows))]
+/// Bytes available to the caller on the volume holding `path`; 0 when it
+/// cannot be measured. Same statvfs measurement as the runtime twin
+/// (`rt_host_disk_headroom_bytes_v1` in runtime file_ops.rs): a stub 0 here
+/// made `simple test` (interpreter dispatch) disagree with `simple run`.
+#[cfg(unix)]
+pub fn disk_headroom(path: &str) -> i64 {
+    if path.is_empty() || path.len() >= 4096 {
+        return 0;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        return 0;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return 0;
+    }
+    let available = (stat.f_bavail as u128) * (stat.f_frsize as u128);
+    i64::try_from(available).unwrap_or(i64::MAX)
+}
+#[cfg(not(any(windows, unix)))]
 pub fn disk_headroom(_path: &str) -> i64 {
     0
 }
@@ -107,6 +126,13 @@ mod tests {
             assert_eq!(disk_headroom(path), 0, "path: {path:?}");
         }
         assert_eq!(disk_headroom(&"x".repeat(4096)), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_disk_headroom_reports_real_capacity() {
+        assert!(disk_headroom(".") > 0);
+        assert_eq!(disk_headroom("/missing-capacity-dir-849fae/x"), 0);
     }
 
     #[cfg(windows)]
@@ -133,6 +159,7 @@ mod tests {
     fn unsupported_platform_returns_unavailable() {
         assert_eq!(memory_headroom(), 0);
         assert_eq!(commit_headroom(), 0);
+        #[cfg(not(unix))]
         assert_eq!(disk_headroom("."), 0);
     }
 }

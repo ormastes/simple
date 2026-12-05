@@ -60,7 +60,7 @@ use compiler.common.cache_contract.hash_algorithm_compute_v1.{hash_algorithm_nam
 use std.nogc_async_mut.sosix.packed_blob_view.{PackedBlobView, packed_blob_map, packed_blob_unmap,
     packed_blob_view_ok, packed_blob_u8, packed_blob_u16, packed_blob_u32, packed_blob_u64}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_size}
-use std.nogc_sync_mut.io.{file_modified_time}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
 use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
 
 extern fn rt_string_new(bytes: i64, len: i64) -> text
@@ -130,7 +130,7 @@ fn _family_base(family: i64) -> i64:
     if family == 5: return 1152
     if family == 6: return 1184
     if family == 7: return 1216
-    -1
+    return -1
 
 fn _family_limit(family: i64) -> i64:
     if family == 1: return 255
@@ -140,7 +140,7 @@ fn _family_limit(family: i64) -> i64:
     if family == 5: return 1183
     if family == 6: return 1215
     if family == 7: return 1279
-    -1
+    return -1
 
 fn _is_pool_section(id: i64) -> bool:
     (id >= 1 and id <= 255) or (id >= 512 and id <= 1279)
@@ -150,7 +150,7 @@ fn _elem_kind(shape: i64) -> i64:
     if shape == 2 or shape == 8: return KIND_U8
     if shape == 3 or shape == 9: return KIND_STR
     if shape >= 4 and shape <= 6: return KIND_PAIR
-    -1
+    return -1
 
 fn _kind_width(kind: i64) -> i64:
     if kind == KIND_XREF: return SPAB_XREF_ROW_BYTES
@@ -652,19 +652,34 @@ pub fn flat_packed_encode_refs_v1(lines_blob: text, trace: [i64], refs: [SpabImp
             bit = bit + 8
         set_once = _pad_to(set_once, 8)
     sections.push(_Section(id: SPAB_SECTION_SET_ONCE, encoding: KIND_BYTES, data: set_once))
-    # Sections are written sorted by id (§2.2).
+    # Sections are written sorted by id (§2.2) via O(S log S) bottom-up merge sort.
+    var order: [i64] = []
+    var si = 0
+    while si < sections.len():
+        order.push(si)
+        si = si + 1
+    var width = 1
+    while width < order.len():
+        var dst: [i64] = []
+        var lo = 0
+        while lo < order.len():
+            val mid = if lo + width < order.len(): lo + width else: order.len()
+            val hi = if lo + 2 * width < order.len(): lo + 2 * width else: order.len()
+            var li = lo
+            var ri = mid
+            while li < mid or ri < hi:
+                if ri >= hi or (li < mid and sections[order[li]].id <= sections[order[ri]].id):
+                    dst.push(order[li])
+                    li = li + 1
+                else:
+                    dst.push(order[ri])
+                    ri = ri + 1
+            lo = hi
+        order = dst
+        width = width * 2
     var sorted: [_Section] = []
-    for sec in sections:
-        var next: [_Section] = []
-        var placed = false
-        for have in sorted:
-            if not placed and sec.id < have.id:
-                next.push(sec)
-                placed = true
-            next.push(have)
-        if not placed:
-            next.push(sec)
-        sorted = next
+    for idx in order:
+        sorted.push(sections[idx])
     sections = sorted
     # Body digest (subject 3) covers [end of the 0x0000 section, blob end): a
     # digest table cannot hash itself. Written as zeros, patched after layout.

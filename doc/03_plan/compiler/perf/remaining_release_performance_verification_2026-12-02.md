@@ -1,0 +1,316 @@
+# Remaining release performance verification — execution and acceptance
+
+Status: **in progress / not qualified**. The user resumed remaining work and directed accepted changes to release/1.0.0. The earlier rebuild deferral is lifted for the current host lane. Implement remaining source and differentiating tests in parallel now; the host rebuild is independent. Admit the actual host before integrated verification and benchmark claims; do not run competing full builds or assume cross-target qualification. This plan supplements [the top-20 outcome report](compile_hot_file_wave_results_2026-12-02.md), not a replacement for its evidence. See also the 2026-12-04 decision document and implementation/qualification plan in [Simple build and web JavaScript performance](build_and_web_js_performance_2026-12-04.md).
+
+## Execution ownership and dependencies
+
+| Lane | TODO | Owner / dependency | Current evidence and required execution |
+|---|---|---|---|
+| Host compiler | 725, 739 | host bootstrap; admitted producer first | Pin current release tree, producer bytes and toolchain; private caches; real compiler-produced Hello native executable with exact output and complete CLI/test runner. Source-matched Windows first; Linux independently when available. Restore normal gates, run compiler/lib/MCP/LSP smoke. Historical Phase 1/RC73 artifacts do not qualify current source. |
+| C/Go build speed | 738 | build-speed; admitted host | Existing compiler harness; exact Hello output, cold project with shared prepared toolchain/runtime caches, warm exact hit and edited-input lane separately. Interleave comparable target/profile; report raw p50/p95, peak metric, artifact bytes, tool versions and compiler SHA. Missing Go/toolchain is unavailable, not a win. |
+| Top-20 attribution | 755–758 | build-speed/owner coordination; admitted host | #13666 merged positive source proof; singleton diagnostic phase profile and one MIR ledger. Re-rank actual files, never assign shared group span to each file. Preserve default batched build measurement. Twelve source fixes merged; eight historical groups not admitted for change, no cumulative speedup claim. |
+| M00–M30 minimal artifacts | 726–728 | startup/memory; admitted actual target compiler | Independent builds in exact default/release-small profiles, validated bytes/argv/exit/error semantics; direct no-shell monotonic launch, startup milestones, section/import closure and app-owned deployment bytes. OS-specific peak working set/commit or post-exec image HWM, invalid/unavailable explicit. Do not compare held diagnostic footprint to untouched short-process lifetime peak. |
+| Safe array codegen | 759 | safe-array source owner now; integrated native emission after admitted host | Retain Rust-like bounds, exact bad-index diagnostics, zero-trip, alias/mutation and lifetime behavior. Run real checked array codegen/output controls, not unchecked C-style substitution. Inspect emitted code and paired p95/peak metrics; user owns separate unfinished codegen lane, no overwriting its dirty files. |
+| Native JIT | 730, 742–746, 661–664 | native provider source now; integrated strict execution after admitted host | Positive strict real generated-code execution witness with exact checksum, typed ABI/calls/lifetime, refusal for unavailable provider, explicit actual-mode fallback for non-strict requests. No fake native flag or seed relabel. First supported native lane before optimized/wider target claims. |
+| Interpreter index | 760 | interpreter source now; admitted host for integration | Verify exact candidate function-index replacement, failed frontend recompilation retaining previous mapping, valid negative return values, missing function error, handle isolation/cleanup, native refusal. Historical candidate and baseline both failed prior to assertions; #14007 landed a call-setup lookup reduction, integrated owner/index acceptance still pending. |
+| ELF optional math DSO | 761 | ELF source now; admitted Linux-capable runner for integration | Exact emitted DT_NEEDED for unused/needed math, constructor-only explicit DSO preserved, dead/weak references do not force optional admission, ordering and static unsupported behavior. Real runtime output and import/section receipts; no external-link fallback relabel. Historical optional-DSO candidate unqualified; #14001 covers emitted ELF entry-root retention, not optional DSO execution. |
+| A01–A16 algorithms | 729, 795 | missing fixture source now; admitted actual mode for measurement | Common fixture manifest/independent full oracle, same representation/overflow/Unicode semantics and input size; separate matched kernel, complete task, warm process and JIT first-use. Compare C/Rust/Go/Bun only where supported; include code/deployment size and named memory metrics. A01/A02/A04/A07/A08/A11 component data are partial, not release parity. |
+| Integrated performance SSpec | 762, 740 | test lane; admitted host | Inventory exact executable specs of merged fixes, run canonical runner with native artifact proof where required and actual assertion counts. Test new owner fixtures first; distinguish test harness defects, failures, unsupported and not run. Compiler/lib/MCP/LSP smoke under TODO725, JIT/loader six acceptance specs under TODO740. |
+| Cross-target | 731–735, 746 | platform lane; admitted host first | Reuse existing target registry and CI/VM owners; test actual target build/link, execute fixture on real target/declared guest, preserve target ABI/CPU layout and security. Separate cross-link/emulated/native evidence; unsupported or unmeasured targets explicit. UI/SMF provider gates remain open independently. |
+| Final performance gate | 736 | root integration | Current-source admitted compiler and exact deployed artifact comparisons; Simple build faster than Go, startup faster and runtime at least comparable to C/Rust only when equivalent workloads and statistical controls prove it. Otherwise report ratios and measured blockers, keep gate open. |
+
+## TDD and review gate for each lane
+
+1. Reuse the existing production owner, harness and modern SSpec scenario; add a failing or differentiating test first when making a source change. Assert exact output/status, real typed values or required failure, no placeholder success. Preserve prior accepted semantics, safe bounds, cache identity, ABI and security.
+2. Apply the smallest justified change. Use admitted runtime for focused production tests; a provisional component control is labelled diagnostic and cannot certify an integrated release runner. Record actual case/assertion counts, executable hash, source tree, target/mode, flags, stdout/stderr, fallback status and raw receipts.
+3. Time identical work in separate clean timing and memory runs, record cache state and p50/p95 plus precisely named memory metric. Investigate material regression; retain rejected evidence. Never sum component wins or convert missing metrics to zero.
+4. Independent GPT-6.2 Astra review of exact staged candidate, resolve P0/P1 and review changed scope. Real SSpec/acceptance execution is required before marking integration PASS. Do not re-run unchanged green gates or retry unchanged failure indefinitely.
+5. Commit only owned files, normal managed push gates, exact-head PR against release/1.0.0, review comments and checks, merge only approved qualifying changes. No release tag/publication authorization. Record merge commit, exact blobs and any remaining qualification dependency in tracker. No direct protected-branch push.
+
+## Status discipline
+
+All rows remain open or blocked until their own acceptance evidence exists. Starting work or lifting the rebuild deferral is not PASS. Full integrated SSpec, cross-target execution and comparative end-to-end performance remain unqualified. A native host rebuild is now requested, but must establish admitted lineage and actual compile/run before dependent integrated benchmark or acceptance rows execute. Source implementation and focused diagnostic controls proceed independently and must not wait for that rebuild. Do not overlap benchmark timing with a heavy build or other comparison workload; prepare other lanes in parallel and sequence resource-conflicting measurement windows.
+
+## Source-first implementation and separate integrated verification
+
+The user directs remaining source implementation before integrated verification and Astra-reviewed landing on release/1.0.0. For each lane, keep the source change, differentiating tests, focused component results, review/merge receipt, and full integrated execution status separately attributable. A merged source correction or authored SSpec is not proof that the new current-source executable has exercised it.
+
+| Source lane | Implement and review now | Integrated gate after admission |
+|---|---|---|
+| Checked array codegen (759) | Reuse actual checked lowering/backend owner; preserve language bounds, bad-index diagnostics, alias/mutation/lifetime, zero-trip, signed/width and target ABI. #13722 added native checked-array loop contract fixtures; any production optimization still needs proof, and the other session's dirty backend worktree is excluded. | Run the exact checked-loop SSpec and actual emitted target artifact; quantify equivalent execution and memory against checked references. |
+| Interpreter index (760) | Complete staged canonical function-index replacement in its owner. Differentiating tests must cover successful replacement, parser/HIR failure retaining the previous function, negative results distinct from lookup failure, isolation and cleanup. No unreviewed source merge or dummy FFI pass. | Run the exact integrated interpreter owner/handle tests using admitted full CLI; historical controls that failed before assertions remain unqualified. |
+| Optional ELF math DSO (761) | Complete demand-selected optional library production path, retaining explicit dependencies, constructors, ordering, dead/weak/strong roots and static refusal; add real DSO acceptance fixture. Do not hide a foreign linker fallback. | On admitted Linux-capable compiler, inspect actual emitted needed-library table and execute exact outputs with and without math; verify real constructor behavior and startup/closure. |
+| Strict native JIT (742, 661–664) | #13716 restricts native entry ABI admission; that is not a provider. Reuse existing JIR, typed call, publication lease and cache owners; implement actual supported provider route with strict refusal for absent provider and checked typed ABI/recursion tests. Do not invent a native availability flag or treat interpreter execution as generated native witness. | Require positive actual generated-code execution checksum/witness, provider and engine ID, code-cache generation/leases and safe deopt on admitted runtime. Honest unavailable native lane remains blocked. |
+| A10/A12/A16 fixtures (795; scheduled matrix 729) | Matched fixture and SSpec source is present in the current release; qualify the exact oracles: A10 same JSON bytes/schema and extracted fields/errors, A12 fixed record/node allocation-traverse-release with declared live set/object count/value digest, A16 fixed total reduction at 1/2/4 workers where actually supported, deterministic combined result and real scheduling evidence. Do not claim sequential reduction as parallel or SDN as JSON. | Compare equivalent task/kernel timings, code/deployment bytes and named peak memory on admitted actual engines; A16 optional until correctness/worker semantics demonstrated, unsupported comparator and worker modes explicit. |
+
+### Merged source and fixture ledger
+
+These PRs were merged to release/1.0.0; their own source/component evidence is retained. None establishes whole-compiler or release-wide timing parity.
+
+| PR | Landed scope | Remaining gate |
+|---|---|---|
+| [13714](https://github.com/ormastes/simple/pull/13714) | Verification TODOs 759–762 and lane plan | Actual lane work |
+| [13716](https://github.com/ormastes/simple/pull/13716) | Native entry ABI admission restriction | Actual positive native provider/entry witness |
+| [13717](https://github.com/ormastes/simple/pull/13717) | Typed host lifecycle memory counters | Admitted actual M00–M30 measurement |
+| [13719](https://github.com/ormastes/simple/pull/13719) | Matched byte sieve and checked search | Integrated comparator execution |
+| [13721](https://github.com/ormastes/simple/pull/13721) | [Target qualification](minimal_application_target_qualification_2026-12-02.md) and [integrated acceptance](performance_integrated_sspec_verification_2026-12-02.md) | Execute admitted target and integrated gates |
+| [13722](https://github.com/ormastes/simple/pull/13722) | Native checked-array loop contract spec and fixture | Production safe optimization/admitted artifact timing |
+| [13727](https://github.com/ormastes/simple/pull/13727) | Windows file-typed directory alias materialization test | Actual admitted producer and host build qualification |
+| [13730](https://github.com/ormastes/simple/pull/13730) | Strict FP64 dot and runtime recursion fixtures | Integrated comparator execution |
+| [13731](https://github.com/ormastes/simple/pull/13731) | Matched map and byte checksum fixtures | Integrated comparator execution |
+| [13733](https://github.com/ormastes/simple/pull/13733) | Matched blocked FP64 matrix fixture | Integrated comparator execution |
+| [13734](https://github.com/ormastes/simple/pull/13734) | Useful-output startup milestones and write-failure records | Actual admitted startup and exact output/error measurements |
+
+Tracker rows 729, 730, 742 and 759–762 retain their integrated verification obligations; TODO795 now tracks qualification of the matched-fixture source present in the release, separately from the full scheduled timing matrix. Keep all unqualified rows open or blocked. Independently reviewed and verified source fixes can land without implying that subsequent integrated gates are completed.
+
+## Compile-speed implementation and acceptance, 2026-12-03
+
+Historical Linux Hello measurements were 38.429 s cold and 1.111 s warm for Simple, versus 9.269 s and 0.380 s for Go. The Windows RC68 serial closure observation was approximately 80 minutes. A bounded HIR run reached 403 of 1,759 modules. These observations cover different hosts and workloads. The partial run supplies a progress count only. Current release timing and completion remain open under [TODO738 and TODO755–758](../../../08_tracking/todo/todo_db.sdn).
+
+Each owner first adds a modern executable SSpec scenario with a real fixture, a named step and a built-in assertion on observable output. Record the failing behavior or excess work on the baseline before changing production code. For optimizations whose semantics already pass, exercise a deterministic work counter that distinguishes the implementation. Use elapsed time in matched benchmarks only.
+
+| Owner and dependency | Design | Differentiating acceptance |
+|---|---|---|
+| Closure discovery, independent | Index resolved imports once per compilation and traverse reachable modules with a visited set. Retain existing resolution precedence, cycle handling and deterministic order. | A diamond with a cycle visits each reachable module once. Compare resolved identities and emitted program output to the baseline. A missing reachable import retains its diagnostic. |
+| Cache resume, agrees artifact identity with closure and demand owners | Reuse completed stages only after validating source, dependency fingerprints, producer, target and flags. Publish completed artifacts atomically. | Interrupt a fixture between stages and resume it. Assert exact output and reuse of completed unaffected stages. Edit a dependency, change flags and corrupt an artifact in separate cases and assert the affected work runs again. |
+| Demanded modules, integrates after closure identities stabilize | Schedule lowering from reachable roots, including initialization, re-exports and implicit runtime dependencies. Preserve eager behavior when reachability cannot be established. | A fixture with an unrelated module lowers fewer modules. Its re-exported call and side-effecting initializer preserve exact output and order. Compare reachable error diagnostics. |
+| Parser and HIR, independent fixture first | Profile representative modules, then remove measured repeated work at the parser/HIR boundary. Preserve source spans and per-module state. | Compare accepted HIR and error locations for nested syntax, malformed input and two inputs with identical module-local names. Assert a reduced count for the identified repeated operation. |
+| Runtime and link, after cache-key agreement | Key reusable runtime objects by ABI, target, compiler, flags and runtime inputs. Relink when entry or link inputs change. | Build and run native Hello twice and after changing the entry. Assert expected stdout, exit status and link work. Change ABI settings and assert incompatible objects are excluded. |
+| Phase profiling and optimizer, instrumentation first | Capture closure, cache, parse, HIR, optimization and link boundaries. Distinguish nested or overlapping spans. Select optimizer changes only from attributed work. | Compare normal and instrumented executable output and diagnostics. Exercise a known pass with optimization enabled and disabled. Assert phase presence, expected pass counts and correct output. |
+
+Source owners can develop fixtures in parallel. The profiling owner supplies shared measurement definitions before interpreting lane results. Each owner submits a focused release PR with baseline and candidate evidence. An independent reviewer checks the exact candidate diff, public semantics and assertions before the merge owner lands it on release/1.0.0. Reconcile overlapping dependencies on the integrated revision before recording whole-build results.
+
+The benchmark owner pins host, revision, producer digest, toolchain versions, target, profile, thread count and workload. Run without competing builds. Alternate baseline and candidate order, retain every sample, record repetitions, wall time, peak RSS or working set and artifact size. Separate fresh project caches with identical prepared toolchains, exact warm hits and a specified dependency edit. Verify executable output and exit status for every sample. Record limits, last completed stage and module count on timeout. Publish per-host medians and p95 with sample counts and keep [host admission and matched comparison gates](hello_build_cache_lanes_2026-12-02.md) open until actual runs complete.
+
+### Cold Hello application with warm library cache
+
+The release target is **at most 0.500 seconds** wall time to compile and link a cold Hello application against an admitted, warm library cache. Prepare the cache with the pinned producer, target, flags and dependency revisions, record its digest and mount it read-only. For each timed sample use a fresh application workspace and output directory. Supply the Hello source and confirm all application objects, intermediate representations and executables are absent. Disable application output reuse and record which dependency artifacts actually hit.
+
+Start the monotonic timer immediately before launching the compiler directly. Stop it after successful compile and link to the new executable. Include compiler startup and linker execution. Run that exact executable separately and assert its expected stdout bytes and exit status. Retain raw per-run timings and flag every sample exceeding 500 ms. Report fully cold and unchanged-application cache-hit measurements separately. The target remains unverified pending an admitted run.
+
+**Windows cache-resume TODO.** Record actual dependency hits, misses and invalidations and paired cold-application timings on Windows after the resume change. Preserve the producer and dependency cache identities with the evidence. [Windows cache-resume PR #13900](https://github.com/ormastes/simple/pull/13900)
+## A11 CSR BFS checked reads
+
+The retained Linux x86-64 P1 LLVM object `83b6ad4bb6d3b470e1469c3521c9a928233fe5f56cd5f275550abe2ed631cc17` contains six `rt_array_get` and two `rt_array_set` call sites in `main.matched_csr_bfs`. Three inner reads each call `rt_array_len`, `__simple_intrinsic_bounds_check`, and `rt_array_get`. GNU linker wrappers counted calls between entry to and return from the original Simple BFS. Input preparation, oracle construction and vector validation ran outside the counters. All four complete distance vectors matched the C reference.
+
+| Vertices | Degree | Length calls | Bounds checks | Gets | Sets |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4 | 12,251 | 11,374 | 10,499 | 875 |
+| 10,000 | 8 | 192,501 | 183,749 | 174,999 | 8,750 |
+| 100,000 | 4 | 1,225,001 | 1,137,499 | 1,049,999 | 87,500 |
+| 100,000 | 16 | 3,325,001 | 3,237,499 | 3,149,999 | 87,500 |
+
+Separate uninstrumented retained push-path measurements put Simple at 2.9093 ms versus C at 0.3134 ms for 10,000 vertices of degree 8, and 87.6077 ms versus 12.2942 ms for 100,000 of degree 16. These diagnostic measurements establish a target for investigation. The time attributable to bounds checks and the effect of a combined getter remain unmeasured.
+
+**Implementation TODO.** Prototype a provider operation returning the same runtime word as `rt_array_get` after validating a generic read. Preserve the source-level trap for a negative index or an index at or beyond the current length, including the diagnostic and exit status. Validate the receiver once and retain representation-specific decoding and boxing. Test empty arrays, endpoints, alias growth, receiver replacement, packed doubles, tagged words and invalid receivers. Typed byte reads preserve their negative-index and sentinel behavior. Typed raw-word accessors retain their current result contracts.
+
+Enable the operation only for a proven runtime array where MIR would emit `rt_array_len`, the generic bounds check and `rt_array_get`. Confirm the ABI in the selected C or PureCore runtime bundle and backend import path. Use the existing checked sequence for older bundles, unknown providers and unsupported backends. Validate dynamic negative and positive out-of-bounds cases in `compiler_checked_array_loop_spec.spl`. Before making a speed claim, inspect the newly compiled BFS object and rerun the four matched workloads against independent distance vectors, with counting and timing in separate processes.
+
+
+## Reconciled source and qualification checkpoint — 2026-12-03
+
+Source inventory pinned to release/1.0.0 commit `ac9ff6646ad46599ad87714af467f11c07350484`, with later independently observed #14029 target advertisement. The following merged PRs establish source changes, focused evidence or authored regressions within their own scope. They do not establish an admitted current FullCLI or measured end-to-end performance.
+
+| Lane | Merged work since the source-first plan | Next actual verification |
+|---|---|---|
+| Strict native source JIT | [#13768](https://github.com/ormastes/simple/pull/13768): explicit backend-strict single-module zero-argument i64 entry via installed static Cranelift lane, returned-entry receipt, unsupported/compile-failure refusal | Provider-present and absent integrated execution, typed/capture/argument refusals and actual native witness. This narrow foreign-backed lane is not native parity for every provider; TODO730/742–746. |
+| Frontend/MIR regressions | [#13796](https://github.com/ormastes/simple/pull/13796) nested conditional-arm iteration; [#13797](https://github.com/ormastes/simple/pull/13797) argument types through module-access lowering; [#14013](https://github.com/ormastes/simple/pull/14013) re-exported-enum global arrays | Current producer and integrated exact regression assertions; old producer failure remains historical, not cleared merely by merged source/tests. TODO725/762. |
+| Startup and output | [#13798](https://github.com/ormastes/simple/pull/13798) startup argv snapshot reuse; [#13905](https://github.com/ormastes/simple/pull/13905) narrow checked descriptor output owner | Exact independent M00–M30/default-text outputs, argv errors, startup/closure and memory receipt on admitted emitted binaries. TODO726–728. |
+| Compile speed / closure and publication | [#13802](https://github.com/ormastes/simple/pull/13802) skip empty-admission collection queries; [#13926](https://github.com/ormastes/simple/pull/13926) bounded runtime-object publication; [#13927](https://github.com/ormastes/simple/pull/13927) alias cardinality without dictionary copy; [#13937](https://github.com/ormastes/simple/pull/13937) requested inventory closure; [#13938](https://github.com/ormastes/simple/pull/13938) hosted discovery banner reuse; [#13982](https://github.com/ormastes/simple/pull/13982) skip disabled shared parser payload scan; [#13983](https://github.com/ormastes/simple/pull/13983) skip redundant closure scan; [#13986](https://github.com/ormastes/simple/pull/13986) unique resolver inventory keys; [#13999](https://github.com/ormastes/simple/pull/13999) cache fallback MIR entry search | Normal admitted compile/link, exact invalidation, source receipts and measured cold/warm/edit cohorts. No cumulative source speed claim. TODO738/755–758. |
+| Stage3 cache continuation | [#13900](https://github.com/ormastes/simple/pull/13900) verified Windows parser-HIR resume, [#13988](https://github.com/ormastes/simple/pull/13988) refuse poisoned previous MIR ledger, [#14000](https://github.com/ormastes/simple/pull/14000) cross-revision HIR identity/registry contract | Actual current producer completion and cache-hit/miss/invalidation receipts; cross-revision source policy alone is not hit or timing evidence. TODO725/739/738. |
+| Fresh Hello 500ms gate | [#13976](https://github.com/ormastes/simple/pull/13976): fresh executable acceptance with immutable preexisting runtime/library cache and trace; harness 38 controls and separate C run, no admitted Simple latency result | Every timed fresh application real compile-and-link sample <=500ms with distinct input/output identity, dependency cache hits and exact run output. Preserve cold full/warm exact/edit lanes and C/Go comparison. TODO738/736. |
+| Checked array access | [#13799](https://github.com/ormastes/simple/pull/13799) require final symbol bindings for length-hoist admission; [#13998](https://github.com/ormastes/simple/pull/13998) preserve immediate wide-int encoding (runtime execution unverified); [#14014](https://github.com/ormastes/simple/pull/14014) A11 counted reads/negative generic index coverage; [#14017](https://github.com/ormastes/simple/pull/14017) LLVM signed branch fast-path for discarded guard, existing provider on failure, native extracted probe three valid/zero provider calls and six invalid exact diagnostic/exit controls | Real full compiler MIR-to-LLVM SSpec and newly compiled A11 object/run, checked negative/end/extremes, alias/mutation/lifetime and zero-trip. No bounds bypass. Emitted-code speed, paired p95 and memory unmeasured; TODO759/729. |
+| ELF entry/optional DSO | [#14001](https://github.com/ormastes/simple/pull/14001): authored ELF64 emitted-object entry-section regression across x86-64/AArch64/RV64 | Actual SSpec unexecuted; per-function collection/executable-level closure and demand-selected libm/constructor/dead/weak/strong tests remain open. TODO761/732/731, no optional DSO production acceptance claim. |
+| Target advertisement | [#14029](https://github.com/ormastes/simple/pull/14029): restrict static llvm-lib advertised targets to supported CPU object targets through the existing target matcher | Source audit covered all 20 CodegenTarget cases; authored SSpec still requires admitted runner. No GPU/Wasm/AVR/8086 false support, no target execution or performance claim; TODO732/735. |
+| Interpreter | [#14007](https://github.com/ormastes/simple/pull/14007): iterate cached function index values during fresh call setup, no per-function redundant dictionary lookup; separate environments preserved | Integrated handle alternation/recompile/error/cleanup tests and timing pending; no claim of full historical index candidate acceptance. TODO760/730. |
+| Matched algorithms | Exact release tree contains `test/05_perf/cross_language_suite/matched_json_records_spec.spl` (A10), `matched_alloc_u32_owned_spec.spl` (A12), `matched_parallel_reduce_pool_spec.spl` (A16), and their workload sources under `workloads/{json_records,alloc_u32_owned,parallel_reduce_pool}`. | Source presence is not execution or comparator/worker parity. TODO795 open: admit real fixture execution and verify exact JSON/errors, allocation lifetime/object oracle, deterministic actual worker scheduling. TODO729 scheduled matrix remains open. |
+
+### Current host producer evidence and resource boundary
+
+- **Windows RC68 historical continuation:** `host-stage3-cache-continuation-v1` pinned source `8dd47263f9d8f225c9de440cca2463bf1376f40e`, historical bootstrap-only producer SHA-256 `35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`. Retained `actual-hir-cache-hit-evidence/receipt.sdn` proves 382 actual adopted hits from 382 admitted HIR entries, 1,377 lowered of 1,759 modules, 1,310 stores and 61 refusals; 1,692 verified cache entries (382 + 1,310). The subsequent MIR worker timed out at 7,200s with 224 claims/seals, zero PASS/objects/run key; failed old producer and no reusable completed MIR rows. Prior source error regressions and poisoned-ledger protections merged, but the old producer run remains failed. No transfer of RC68 HIR to RC75 identity.
+- **Windows RC75 alternate bootstrap-only producer:** historical source `c6a67125d50e955a2d8b9a46ebb64eaf06b487c9`, exact producer SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`, provenance SHA-256 `4f41c600760c80a7b87d2d62da40535bd630620567d819e3c7c2a78bbd2c46c0`, MSVC LLVM. Official historical Hello native object+link+run passed. Four focused object controls passed: IfChain 678 B, friend/internal export 730 B, enum re-export 2,058 B, typed pairing 2,256 B. The latter two initially refused memory and each passed one bounded resource-recovered retry; no semantic verdict from resource refusal. These are object controls, not current full CLI admission.
+- **Current Windows preparation:** `msvc-rc75-cf0e00d6/prepared.sdn` pins source `cf0e00d6fc5b79b28a0ec46e73f6876b6d5f35c5` and fresh RC75 cache, canonical Stage3 dynload via dynlib, dry-run PASS. Actual compiler had not launched at preparation receipt. Sustained authoritative >=60 GiB free commit and physical headroom, no overlapping compiler/prewarm, required before launch. Independent 2026-12-03 16:31:42+09:00 sample observed 64.61 GiB free commit and 71.2 GiB free physical; a single recovered sample is not sustained clearance. Later release commits are excluded from that pinned source unless a new admitted projection is established. Local evidence owner: `C:/dev/wt-perf/remaining-host-bootstrap-20261202`, files `producer-rc75-msvc/selection.sdn`, `rc75-focused-controls/{receipt.json,resource-recovery-receipt.json}` and `msvc-rc75-cf0e00d6/prepared.sdn`.
+- **RC75 warm-library Hello diagnostic, not current release:** private `C:/dev/wt-perf/rc75-hello-diagnostic-dcca2a55` initial attempt produced no Simple executable. First compile failed runtime source resolution; private prewarm `prime.sdn` records exit 3 under 696 MiB RAM/commit headroom versus 24,576 MiB reserve. C and Go outputs from that diagnostic cannot be paired with a missing Simple result or used to qualify 500ms. Retain that initial no-executable/resource-refusal outcome; the later successful historical diagnostic is recorded below, not current compiler admission or a 500ms qualification.
+- **Linux hosted run [47010349769](https://github.com/ormastes/simple/actions/runs/47010349769):** head `e043093fca2537eaa867471b2de0805d80c67a24`. At the independently checked 2026-12-03 checkpoint, rung1 job 143926292202 SUCCESS, rung2 job 143944888215 FAILURE, rung3 job 144087281503 in progress. The rung2 owner investigation identified timeout in repeated semantic-inventory work under tiny batches; retain the failed rung and actual traces for focused correction. Rung3 in-progress is not a successor admission. Neither this historical head nor rung1 result qualifies the current release tree.
+- **Windows hosted selected run [47032328107](https://github.com/ormastes/simple/actions/runs/47032328107):** exact head `95d9df62c3d8ac0f7646e20adf4da53c2c3e21b2`. Later independent checkpoint on 2026-12-03: MSVC selected rung1 job 144005083638 has actual Climb in progress. MSVC slow-rung1 through slow-rung4 jobs 144005083742, 144043859036, 144050757047 and 144058664759 each reported SUCCESS but their Climb step was SKIPPED. Neither skipped Climb nor in-progress selected Climb admits a producer.
+
+All performance and integrated acceptance TODOs remain open or blocked at this checkpoint. Rebase only owned source work against current release, rebuild with a qualifying current-source producer, and measure real artifacts; do not wait on integrated runs to implement independent source corrections, nor mark authored regressions as executed tests.
+
+
+## Subsequent Windows source and historical Hello evidence — 2026-12-03
+
+Source inventory verified through release/1.0.0 commit `2ecae3342a0a62d772b16609346450160e94c2af`; these later landed changes strengthen the intended paths, not current host admission.
+
+| Lane | Merged source | Required actual verification |
+|---|---|---|
+| LLVM COFF static host | [#14069](https://github.com/ormastes/simple/pull/14069) typed Windows object provider registration; [#14078](https://github.com/ormastes/simple/pull/14078) checked uncached LLVM COFF library route | Admit actual current compiler provider and executable, preserve ABI/target selection and exact normal link outputs. TODO725/732/762. |
+| Hosted argv | [#14070](https://github.com/ormastes/simple/pull/14070) empty argv view when startup has no vector | Normal emitted M00/M10 plus actual argument-consuming fixtures, no fabricated arguments or unintended normalization. TODO726–728/762. |
+| Compile/link control work | [#14074](https://github.com/ormastes/simple/pull/14074) skip host probes when shard floor cannot raise admission; [#14075](https://github.com/ormastes/simple/pull/14075) discover MSVC target CRT paths once | Retain exact admission/CRT selection and measure current cold application with warm runtime, cold full/warm exact/edit and attributed file/work-unit timings. TODO738/755–758. |
+| PE attribution | [#14080](https://github.com/ormastes/simple/pull/14080) capture Windows LLD link maps with native reproduction receipts | Use emitted current maps to explain retained code/imports/initializers and audit loader compatibility, not extrapolate from experimental relinks. TODO727/732/762. |
+
+**Historical RC75 fresh application / warm runtime diagnostic:** local receipt root
+`C:/dev/wt-perf/rc75-hello-diagnostic-dcca2a55`. Subsequent `fresh-closure.sdn` records successful
+compile and execution, elapsed **127.5075432 s**, source SHA-256
+`0a54fa4984fbf8560d38bbb9cfd6671c41d17e49af0c16a0f0f8188376ea1181`,
+artifact SHA-256 `a6098b2ca317724ed229f916a4928074d1010c31b5dd0e3e09b2e74c9307791e`,
+stdout hex `77696e646f7773206e61746976652068656c6c6f0a`, empty stderr, exit 0.
+`fresh-cache-witness.sdn` records 45 distinct used runtime object digests, zero object or key
+modifications after launch: cache witness, not absence of application compilation. The historical
+127.508 s observation exceeds the 0.500 s target; that target still requires admitted current
+compiler and repeated valid fresh-app trials. Earlier resource refusal remains historical, not erased.
+
+| Historical Windows Hello | Build seconds | Executable bytes | Direct-launch samples | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|
+| Simple RC75 (fresh app, warm runtime) | 127.508 | 15,360 | 30 | 1543.104 | 5367.658 |
+| C / Clang | 11.958 | 114,688 | 30 | 1553.531 | 8973.104 |
+| Go | 19.600 | 2,502,656 | 30 | 1656.639 | 7200.142 |
+
+Raw controller receipts `interleaved-launches.csv` and `interleaved-launches.sdn`, build receipts
+`c-receipt.txt` and `go-receipt.txt` own these observations. Host variability is extreme: Simple
+27.871–7772.201 ms, C 131.536–9768.665 ms, Go 170.260–7206.382 ms. These are descriptive
+direct-launch observations, not a reliable matched-speed ranking or startup-to-main measurement.
+C produced CRLF while Simple and Go produced LF, so C is a separate default-text-API case.
+File lengths are not fresh-install closure or RAM. Simple imports KERNEL32/VCRUNTIME140
+and UCRT API sets; the raw PE map lists 7,680 B text, 4,608 B rdata, and 512 B each
+data, pdata, tls and reloc. Go includes symbol/debug sections; stripping/build composition
+was not matched. No memory, current release compiler or M00–M30 qualification follows.
+
+**Strict startup composition prototype, not shipped compiler:** untimed external LLD replay under
+`C:/dev/wt-perf/msvc-strict-startup-component-atii2pnx` with archived RC75 input, original archived
+entry versus independent proposed C entry and guard. `standard.exe` 15,360 B versus
+`strict.exe` 13,824 B (10% file reduction); both Hello exit 0. Strict mode refused environment
+and split/joined forbidden flag forms with 125, accepted post-delimiter/hyphen application data.
+Maps `standard.map`, `strict.map`, `link/response.txt`, source `entry.c`, `guard.c` and replay
+script `C:/dev/wt-perf/hosted-strict-archived-component.py` preserve provenance. This is a
+controlled archived component experiment; no current production CLI, performance, or general
+argument-compatibility qualification. Verify actual integrated startup route and exact fixtures
+before accepting size savings as shipped behavior.
+
+TODO726–728, 732, 736, 738, 755–758 and 762 remain open. None of these source changes or
+historical diagnostic results substitutes for current full host/compiler admission, matched
+benchmark correctness or named memory measurements.
+
+
+## Corrected ladder and bounded checkpoint diagnostics — 2026-12-04
+
+The following source and documentation changes are verified in release/1.0.0 at
+`c1d2707de5ec886535657c506e19cfd60b9ba488`. Earlier live-job observations above are historical
+checkpoints, not current admission. These merged changes are independent of subsequent diagnostics.
+
+| Lane | Merged work | Required acceptance |
+|---|---|---|
+| Stage3 cache transport | [#14086](https://github.com/ormastes/simple/pull/14086) restore fresh ladder cache from exact preceding rung | Prove retained objects, actual adopted hits, earlier reuse before provider HIR/MIR work, full native compiler completion. TODO725/739. |
+| Hosted strict startup | [#14087](https://github.com/ormastes/simple/pull/14087) explicit extension-free startup for qualified Windows x64 applications; [#14095](https://github.com/ormastes/simple/pull/14095) argv publication checked against demanded initializer | Actual integrated strict and standard profiles, exact argv/initializer behavior and emitted PE closure; no broad OS/CPU support or speed claim. TODO726–728/762. |
+| Hot file selection | [#14101](https://github.com/ormastes/simple/pull/14101) historical Linux per-file ranking in `compile_hot_file_optimization_2026-12-02.md`; [#14103](https://github.com/ormastes/simple/pull/14103) HIR call arity rows built in one parameter traversal | Historical seed-native lane has 1,716 unique complete file timings, but is not admitted pure-Simple attribution; use top20 as a hypothesis and measure actual admitted cold/warm/edit before/after. TODO738/755–758. |
+| Publication diagnosis | [#14110](https://github.com/ormastes/simple/pull/14110) identify failed atomic file publication stage | Verify actual failure stage and success path without relaxing publication or authority identity. TODO725/762. |
+
+**Corrected Linux ladder:** [run 47112955590](https://github.com/ormastes/simple/actions/runs/47112955590),
+source `0420ce10fabb92ca4660f73a8b7b8132feb39ee1`, target linux-x86_64. Receipt
+`C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202/linux-corrected-ladder-r2-r4-comparison.sdn`
+corrects the physical-object interpretation:
+
+| Rung / diagnostic artifact ID | Exit | PASS receipts/terminals | Paired current queue objects | Retained physical objects | Actual late native hits |
+|---|---:|---:|---:|---:|---:|
+| R2 / 15768776129 | 124 | 866/866 | 785 | 785 | not supplied |
+| R3 / 15792371564 | 124 | 682/682 | 612 | 785 | 612 |
+| R4 / 15817317399 | 124 | 771/771 | 696 | 785 | 696 |
+
+All 785 retained object names and SHA-256 digests match across R2/R3/R4. There are **zero new
+retained physical objects** in R3 or R4 versus R2. R4 has 84 more current queue pairs than R3,
+not 84 newly retained objects. Transfer identity is correct, but native cache hits are discovered
+after repeated full provider HIR/MIR work. All three attempts timed out; no successor compiler is
+admitted. The partial checkpoint draft remains unmerged, and its prospective acceleration is not
+a source or performance result.
+
+**Six bounded historical checkpoint harness attempts, not six integrated acceptance specs:**
+Windows RC75 root `C:/dev/wt-perf/rc75-checkpoint-45ef5860`: initial `build.log/result.sdn`
+and materialized `closure-build.log/closure-result.sdn` failed with exit 1. The initial source
+selection reported PRECLOSED_ALIAS_IMPORT_MISSING. Independent audited selection then found all 79
+fixture files (`independent-closure-audit.txt`), but `audited-build.log/audited-result.sdn`
+recorded MIR worker access violation 0xC0000005 before a module claim, no executable, 0 of 36
+checkpoint assertions run. These are three failed Windows diagnostic attempts, not evidence that
+the partial checkpoint implementation is correct.
+
+Linux historical P1 root `C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202`,
+`linux-checkpoint-0420-{build.log,result.sdn}` diagnostic timed out (124). Two further attempts
+in `C:/dev/wt-perf/linux-checkpoint-0420-durable-20261204` retained evidence; producer SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b` from `provenance.txt`,
+source `0420ce10fabb92ca4660f73a8b7b8132feb39ee1`, 79 fixture files. Durable initial
+`result.sdn` exit 124; resume `result-resume.sdn` exit143 (canonical-resume-refused),
+no canonical admission. In total these three Linux and three Windows attempts exhaust the
+bounded diagnostic allowance. No additional retry is inferred or authorized from this checkpoint.
+
+**Resolved harness identity mismatch, not a cache validation defect:** exact
+`semantic-environment-drift-evidence.sdn` in the durable Linux root compares
+`closure-request-643-275546/request.v1` versus `closure-request-715-164738/request.v1`.
+Selected records are byte-equal and immutable snapshot/source identity equal; changed fields are
+source_inventory_digest, inventory_generation and selection_path. Both invocations explicitly
+requested cold inventory initialization; generation advanced **+1**. Environment was the first
+run-key mismatch, all other components equal, eight prior verified native capsule rows and zero
+canonical adopted rows. Canonical rejection is correct. Future authorized warm continuation must
+omit explicit cold-init on retained valid inventory, use canonical authority refresh and keep
+all identity validation. No source change proven necessary by this mismatch, no seventh
+validation attempt, no environment-key relaxation.
+
+TODO725, 726–728, 738–740, 755–758 and 762 remain open or blocked per their existing statuses.
+Historical diagnostics are neither current host admission, six executed modern acceptance specs,
+nor algorithm/JIT/loader or runtime performance qualification.
+
+
+## Native COFF component fidelity and performance — 2026-12-05
+
+Source verified in release/1.0.0 at `f9447d56d30e2caa85fe61725c04468eebe090b0`.
+The following source and native component evidence is separate from current full compiler admission.
+All these native components used retained historical Linux P1 SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`,
+`SIMPLE_FEATURES=coff`, fixed runtime composition and the same controlled input where compared.
+The integrated release SSpec runner was unavailable; component fixture bodies/controls are not
+integrated SSpec execution.
+
+| Merged change | Actual component evidence | Next acceptance |
+|---|---|---|
+| [#14321](https://github.com/ormastes/simple/pull/14321) preserve instrumented COFF load configuration flags | 18 helper/control cases (six each x64/i686/ARM64), LLD comparison; earlier full replay unavailable at that checkpoint | Actual full emitted-image flags, ABI/security semantics; subsequent replay below does not certify all architectures. |
+| [#14332](https://github.com/ormastes/simple/pull/14332) retain resolved weak fallback sections during COFF GC | Sealed RC75 47 objects + 18 libraries replay produced Windows Hello with exit 0. Pure PE 17,408 B vs LLD 15,360 B; 64 imports, 9 DLLs, 41 unwind rows and GuardFlags match; TLS alignment still differed. Diagnostic pure-link time 1,298 ms plus 950 ms prep. | Integrated normal output path and weak fallback/GC, exact emitted diagnostics, not general size/speed claim. |
+| [#14337](https://github.com/ormastes/simple/pull/14337) align TLS members relative to template and record PE alignment | 17 real COFF object controls matched LLD across x64/i686/ARM64 on directory size, alignment/other flags and template extent. Final pure Windows Hello 17,408 B/exit0; one byte changed (offset 9550), TLS now 8-byte alignment, GuardFlags 0x100. | Actual integrated layout and selected target semantics; no claim that other geometry changed. |
+| [#14341](https://github.com/ormastes/simple/pull/14341) reuse request-local COFF archive indexes across closure solves | Twelve interleaved fresh native component processes, identical 17,408 B PE, median pure link 1,407.99→1,029.91 ms and process peak RSS 212,370→168,408 KiB. Exact 29,933 distinct indexed names, 47 objects/18 libraries; inputs staged before timing; Windows Hello exit0. | Actual current compiler link closure, archive precedence/retry/unindexed-library SSpecs and cold/warm/end-to-end timing. |
+| [#14351](https://github.com/ormastes/simple/pull/14351) reuse decoded COFF section header names during parsing | 20 alternating fresh native component processes, 47 root objects/13,910 headers/23,162 symbols, median parse 257.700→198.643 ms, process peak RSS 48,418→39,920 KiB. Separate 18-run whole-link trial 956.838→934.434 ms (overlap, not a whole-link win claim; discarded scan 958.135 ms). Exact output bytes; Windows Hello exit0. | Strict UTF-8/error/standard and bigobj name/string-table behavior through integrated SSpec and current pure native link. |
+
+Local reproducible evidence roots (all under `C:/dev/wt-perf`):
+
+- Guard controls: `coff-guard-closure-proof/component/main.spl`, `component.o`,
+  `component-compile.log`, `component-link.log`, `link-component.py`; LLD references
+  `coff-loadconfig-guard-controls-crzxz96l/`.
+- Sealed replay: `rc75-map-only-5pp3h747/link.tar`, extracted
+  `lld-sealed-inputs-_cpcud59/link/response.txt`;
+  `coff-guard-closure-proof/{replay-final.py,sealed-final.log,default-pe.txt,sealed-final-pe.txt,pe-compare.py}`.
+  Historical pure PE SHA-256
+  `64dd2b035edc7557080cce17eeba8e4158c1a5bfe17e1a9e0f231ec51146f0e6`.
+- TLS: `coff-tls-alignment-controls/{verified.txt,oracle.log,sealed-final.log,sealed-final.exe}`.
+- Archive index reuse: `coff-pure-owner-profile/{retained-run.log,retained.exe,interleaved.log,bench.py}`;
+  bench verifies every SHA; peak RSS is component process memory, not application running memory.
+- Section name decode reuse: `coff-index-owner-round2/{interleaved.log,root-bench.log,names.exe}`;
+  exact output parity and parse vs full-link boundaries retained.
+
+The diagnostic pure linker improvements are real bounded component results, not current release
+application build timing or the 500ms fresh-Hello gate. In particular the full replay used
+archived inputs, not a fresh application compiling against an admitted warm runtime.
+
+**Rejected runtime variants:** `coff-tls-alignment-controls/hist.txt` recorded 396 CPU samples,
+including immortal-pointer registration (68), membership (61), raw persistent insert (48)
+and core dictionary put (34). The controlled native Windows runtime registry experiments
+`runtime-immortal-member-evidence-20261205/runtime-registry-optimization-results.sdn` used
+nine randomized/interleaved independent direct processes per lane and exact outputs.
+Direct-map, associative two-entry, single-entry hash reorder and persistent raw changes were
+rejected because gains did not generalize to wider positive/miss/rehash workloads; baseline
+and direct-map lock-free native controls recorded zero false negatives, not proof of broad
+performance improvement. Accepted runtime source changes: zero. Do not trade lifetime or
+thread-safety guarantees for a microbenchmark.
+
+**Windows host checkpoint:** named run [47244177852](https://github.com/ormastes/simple/actions/runs/47244177852)
+R4 was canceled (GNU evidence +18 HIR and +27 SPAB objects); automatic run
+[47258768011](https://github.com/ormastes/simple/actions/runs/47258768011) R4 still active at this
+checkpoint. Partial progress and cancellation are not successor compiler admission.
+
+TODO725, 727, 732, 736, 738 and 762 retain existing open statuses. The current self-hosted
+compiler, fresh 500ms compile target, independent M00–M30 output/closure/startup/memory,
+matched algorithm suite and JIT/interpreter acceptance remain unqualified.

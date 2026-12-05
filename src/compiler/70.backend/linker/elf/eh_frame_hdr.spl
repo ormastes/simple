@@ -104,24 +104,45 @@ fn elf_eh_frame_fde_count(b: [u8]) -> Result<i64, text>:
         return Err("trailing bytes in .eh_frame")
     Ok(count)
 
-fn _eh_insert_sorted(entries: [ElfEhFrameEntry], value: ElfEhFrameEntry) -> [ElfEhFrameEntry]:
-    # Out-of-order insert; the in-order append is done by the caller in place.
-    var pos = entries.len()
-    while pos > 0 and entries[pos - 1].pc > value.pc:
-        pos = pos - 1
-    var out: [ElfEhFrameEntry] = []
-    var i: i64 = 0
-    while i < entries.len():
-        if i == pos:
-            out = out.push(value)
-        out = out.push(entries[i])
-        i = i + 1
-    if pos == entries.len():
-        out = out.push(value)
-    out
+fn _eh_sort_entries(entries: [ElfEhFrameEntry]) -> [ElfEhFrameEntry]:
+    val n = entries.len()
+    if n <= 1:
+        return entries
+    var cur = entries
+    var width: i64 = 1
+    while width < n:
+        var next: [ElfEhFrameEntry] = []
+        var lo: i64 = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = lo + width + width
+            if hi > n:
+                hi = n
+            var i = lo
+            var j = mid
+            while i < mid and j < hi:
+                if cur[j].pc < cur[i].pc:
+                    next.push(cur[j])
+                    j = j + 1
+                else:
+                    next.push(cur[i])
+                    i = i + 1
+            while i < mid:
+                next.push(cur[i])
+                i = i + 1
+            while j < hi:
+                next.push(cur[j])
+                j = j + 1
+            lo = hi
+        cur = next
+        width = width + width
+    cur
 
 fn elf_build_eh_frame_hdr(b: [u8], eh_addr: i64, hdr_addr: i64) -> Result<[i64], text>:
     var entries: [ElfEhFrameEntry] = []
+    var needs_sort = false
     var checked_cies: {i64: bool} = {}
     var off: i64 = 0
     while off + 4 <= b.len():
@@ -141,12 +162,13 @@ fn elf_build_eh_frame_hdr(b: [u8], eh_addr: i64, hdr_addr: i64) -> Result<[i64],
             val pc = eh_addr + field + _eh_s32(_eh_u32(b, field)?)
             val entry = ElfEhFrameEntry(pc: pc, fde: eh_addr + off)
             # FDEs follow output order, so they almost always arrive sorted:
-            # append in place and only rebuild for an out-of-order entry.
-            if entries.len() == 0 or entries[entries.len() - 1].pc <= pc:
-                entries.push(entry)
-            else:
-                entries = _eh_insert_sorted(entries, entry)
+            # append in place and sort once at the end in O(F log F) only if out-of-order.
+            if entries.len() > 0 and entries[entries.len() - 1].pc > pc:
+                needs_sort = true
+            entries.push(entry)
         off = off + 4 + length
+    if needs_sort:
+        entries = _eh_sort_entries(entries)
     var out: [i64] = [1, 0x1b, 0x03, 0x3b]
     val eh_delta = eh_addr - (hdr_addr + 4)
     if not _eh_s32_fits(eh_delta):

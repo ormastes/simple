@@ -18,3 +18,11 @@ descriptor examples report an explicit unavailable-skip when the tools are absen
 Open (Fable review of #11202): the regeneration example passes vacuously through
 `assert_contains(detail, "unavailable")` when the tools are absent. It should record
 a real skip (explicit `SKIPPED:` line) instead of counting as a pass.
+
+## Windows SDK path repair, 2026-11-30
+
+The glslang boundary now selects tools under `VULKAN_SDK/Bin` on Windows
+and uses `/usr/bin` on other hosts. The glslang manifest hashes the same
+executable path that its registry adapter launches. An incomplete SDK gives
+the live regeneration example a failure with the tool availability detail.
+Full SSpec execution remains pending an admitted runner.

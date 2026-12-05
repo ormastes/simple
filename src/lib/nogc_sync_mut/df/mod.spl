@@ -1,5 +1,7 @@
 use std.ndarray.*
 use std.nogc_sync_mut.df.numeric_index.{NumericJoinIndex, numeric_f64_key}
+use std.nogc_sync_mut.df.df_transform.{merge, groupby_sum, groupby_mean, melt_numeric, pivot_sum}
+use std.nogc_sync_mut.df.df_io.{dataframe_to_csv_text}
 
 extern fn rt_intern_symbol(value: text) -> i64
 
@@ -45,7 +47,7 @@ enum JoinHow:
 enum DfValue:
     F64(Float64)
     I64(Int64)
-    B(Bool)
+    B(BoolVal)
     Txt(text)
     Na
 
@@ -60,7 +62,7 @@ struct Series:
     name: Symbol
     values: NDArray
     dtype: DType
-    missing: [Bool]
+    missing: [BoolVal]
 
     static fn from_values(name: Symbol, values: [Float64]) -> Series:
         match infer_series_dtype(values):
@@ -78,12 +80,12 @@ struct Series:
         Series(name: name, values: array_i64(values), dtype: DType.I64,
             missing: no_missing_values(values.len()))
 
-    static fn from_f64_masked(name: Symbol, values: [Float64], missing: [Bool]) -> Result<Series, DfError>:
+    static fn from_f64_masked(name: Symbol, values: [Float64], missing: [BoolVal]) -> Result<Series, DfError>:
         if values.len() != missing.len():
             return Err(DfError.ShapeMismatch)
         Ok(Series(name: name, values: array(values), dtype: DType.F64, missing: missing))
 
-    static fn from_i64_masked(name: Symbol, values: [Int64], missing: [Bool]) -> Result<Series, DfError>:
+    static fn from_i64_masked(name: Symbol, values: [Int64], missing: [BoolVal]) -> Result<Series, DfError>:
         if values.len() != missing.len():
             return Err(DfError.ShapeMismatch)
         Ok(Series(name: name, values: array_i64(values), dtype: DType.I64, missing: missing))
@@ -190,7 +192,7 @@ struct Series:
         Ok(Series(name: self.name, values: array(out), dtype: DType.F64, missing: self.missing))
 
     fn is_na(self) -> Series:
-        var out: [Bool] = []
+        var out: [BoolVal] = []
         var i = 0
         while i < self.missing.len():
             out.push(self.missing[i])
@@ -198,10 +200,10 @@ struct Series:
         Series(name: self.name, values: array_bool(out), dtype: DType.Bool, missing: no_missing_values(out.len()))
 
     fn fill_na(self, value: Float64) -> Series:
-        var new_missing: [Bool] = []
+        var new_missing: [BoolVal] = []
         var i = 0
         while i < self.missing.len():
-            new_missing.push(Bool.new(false))
+            new_missing.push(BoolVal.new(false))
             i = i + 1
         if self.dtype == DType.I64:
             var out: [Int64] = []
@@ -226,15 +228,15 @@ struct Series:
     fn unique_f64(self) -> Series:
         var seen: [Float64] = []
         var seen_missing = false
-        var out_missing: [Bool] = []
-        val index = NumericJoinIndex.with_rows(self.values.len().value)
+        var out_missing: [BoolVal] = []
+        val index = NumericJoinIndex.with_first_rows(self.values.len().value)
         var i = 0
         while i < self.values.len().value:
             if self.missing[i].value:
                 if not seen_missing:
                     seen_missing = true
                     seen.push(Float64.new(0.0))
-                    out_missing.push(Bool.new(true))
+                    out_missing.push(BoolVal.new(true))
             else:
                 val v = self.values.flat_f64(Index.new(i))
                 val key = numeric_f64_key(v.value)
@@ -245,41 +247,52 @@ struct Series:
                     if key.?:
                         index.insert(key.unwrap(), seen.len())
                     seen.push(v)
-                    out_missing.push(Bool.new(false))
+                    out_missing.push(BoolVal.new(false))
             i = i + 1
         Series(name: self.name, values: array(seen), dtype: DType.F64, missing: out_missing)
 
     fn unique_i64(self) -> Series:
         var seen: [Int64] = []
         var seen_missing = false
-        var out_missing: [Bool] = []
-        val index = NumericJoinIndex.with_rows(self.values.len().value)
+        var out_missing: [BoolVal] = []
+        val index = NumericJoinIndex.with_first_rows(self.values.len().value)
         var i = 0
         while i < self.values.len().value:
             if self.missing[i].value:
                 if not seen_missing:
                     seen_missing = true
                     seen.push(Int64.new(0))
-                    out_missing.push(Bool.new(true))
+                    out_missing.push(BoolVal.new(true))
             else:
                 val v = self.values.flat_i64(Index.new(i))
                 val found = index.first(v.value) >= 0
                 if not found:
                     index.insert(v.value, seen.len())
                     seen.push(v)
-                    out_missing.push(Bool.new(false))
+                    out_missing.push(BoolVal.new(false))
             i = i + 1
         Series(name: self.name, values: array_i64(seen), dtype: DType.I64, missing: out_missing)
 
     fn nunique(self) -> Index:
-        var unique_count = 0
+        val rows = self.values.len().value
+        val index = NumericJoinIndex.with_first_rows(rows)
+        var unique_count: i64 = 0
         if self.dtype == DType.I64:
-            unique_count = self.unique_i64().len().value
-        else:
-            unique_count = self.unique_f64().len().value
-        for missing in self.missing:
-            if missing.value:
-                return Index.new(unique_count - 1)
+            for row in 0..rows:
+                if self.missing[row].value: continue
+                val key = self.values.flat_i64(Index.new(row)).value
+                if index.first(key) >= 0: continue
+                index.insert(key, row)
+                unique_count = unique_count + 1
+            return Index.new(unique_count)
+        for row in 0..rows:
+            if self.missing[row].value: continue
+            val key = numeric_f64_key(self.values.flat_f64(Index.new(row)).value)
+            if val present_key = key:
+                if index.first(present_key) >= 0: continue
+                index.insert(present_key, row)
+            # A present NaN has no comparable key and is counted for every row.
+            unique_count = unique_count + 1
         Index.new(unique_count)
 
 struct CategoricalEncoding:
@@ -378,7 +391,7 @@ struct DataFrame:
             row = row + 1
         var cols_f64: {text: [Float64]} = {}
         var cols_i64: {text: [Int64]} = {}
-        var masks: {text: [Bool]} = {}
+        var masks: {text: [BoolVal]} = {}
         for key in order:
             if not kinds.contains_key(key.text):
                 return Err(DfError.ShapeMismatch)
@@ -390,18 +403,18 @@ struct DataFrame:
         for current_row in rows:
             for entry in current_row:
                 val key = entry.key
-                var mask: [Bool] = masks[key.text]
+                var mask: [BoolVal] = masks[key.text]
                 match entry.value:
                     case DfValue.F64(v):
                         var column: [Float64] = cols_f64[key.text]
                         column.push(v)
                         cols_f64[key.text] = column
-                        mask.push(Bool.new(false))
+                        mask.push(BoolVal.new(false))
                     case DfValue.I64(v):
                         var column: [Int64] = cols_i64[key.text]
                         column.push(v)
                         cols_i64[key.text] = column
-                        mask.push(Bool.new(false))
+                        mask.push(BoolVal.new(false))
                     case DfValue.Na:
                         if kinds[key.text] == DType.F64:
                             var column: [Float64] = cols_f64[key.text]
@@ -411,7 +424,7 @@ struct DataFrame:
                             var column: [Int64] = cols_i64[key.text]
                             column.push(Int64.new(0))
                             cols_i64[key.text] = column
-                        mask.push(Bool.new(true))
+                        mask.push(BoolVal.new(true))
                     case _:
                         return Err(DfError.ShapeMismatch)
                 masks[key.text] = mask
@@ -588,7 +601,7 @@ struct DataFrame:
 
     fn drop_na(self, how: NaHow) -> DataFrame:
         val rows = self.num_rows().value
-        var keep: [Bool] = []
+        var keep: [BoolVal] = []
         var row = 0
         while row < rows:
             var any_na = false
@@ -604,9 +617,9 @@ struct DataFrame:
                 all_na = false
             match how:
                 case NaHow.Any:
-                    keep.push(Bool.new(not any_na))
+                    keep.push(BoolVal.new(not any_na))
                 case NaHow.All:
-                    keep.push(Bool.new(not all_na))
+                    keep.push(BoolVal.new(not all_na))
             row = row + 1
         val mask = array_bool(keep)
         match self.filter(mask):
@@ -617,10 +630,10 @@ struct DataFrame:
         merge(self, other, on, how)
 
     fn groupby_sum(self, by: Symbol, value: Symbol) -> Result<DataFrame, DfError>:
-        groupby_numeric(self, by, value, false)
+        groupby_sum(self, by, value)
 
     fn groupby_mean(self, by: Symbol, value: Symbol) -> Result<DataFrame, DfError>:
-        groupby_numeric(self, by, value, true)
+        groupby_mean(self, by, value)
 
     fn melt_numeric(self, id: Symbol, value_vars: [Symbol], variable_name: Symbol, value_name: Symbol) -> Result<DataFrame, DfError>:
         melt_numeric(self, id, value_vars, variable_name, value_name)
@@ -659,26 +672,26 @@ fn coerce_i64_values(values: [Float64]) -> [Int64]:
         i = i + 1
     out
 
-fn no_missing_values(count: i64) -> [Bool]:
-    var out: [Bool] = []
+fn no_missing_values(count: i64) -> [BoolVal]:
+    var out: [BoolVal] = []
     var i = 0
     while i < count:
-        out.push(Bool.new(false))
+        out.push(BoolVal.new(false))
         i = i + 1
     out
 
-fn combine_missing(left: [Bool], right: [Bool]) -> [Bool]:
-    var out: [Bool] = []
+fn combine_missing(left: [BoolVal], right: [BoolVal]) -> [BoolVal]:
+    var out: [BoolVal] = []
     var i = 0
     while i < left.len():
-        out.push(Bool.new(left[i].value or right[i].value))
+        out.push(BoolVal.new(left[i].value or right[i].value))
         i = i + 1
     out
 
-fn filter_missing(missing: [Bool], mask: NDArray) -> Result<[Bool], DfError>:
+fn filter_missing(missing: [BoolVal], mask: NDArray) -> Result<[BoolVal], DfError>:
     if mask.dtype != DType.Bool or mask.len().value != missing.len():
         return Err(DfError.ShapeMismatch)
-    var out: [Bool] = []
+    var out: [BoolVal] = []
     var i = 0
     while i < missing.len():
         if mask.flat_bool(Index.new(i)).value:
@@ -686,10 +699,10 @@ fn filter_missing(missing: [Bool], mask: NDArray) -> Result<[Bool], DfError>:
         i = i + 1
     Ok(out)
 
-fn gather_missing(missing: [Bool], idx: NDArray) -> Result<[Bool], DfError>:
+fn gather_missing(missing: [BoolVal], idx: NDArray) -> Result<[BoolVal], DfError>:
     if idx.dtype != DType.I64:
         return Err(DfError.ShapeMismatch)
-    var out: [Bool] = []
+    var out: [BoolVal] = []
     var i = 0
     while i < idx.len().value:
         val row = idx.flat_i64(Index.new(i)).value
@@ -796,7 +809,7 @@ fn value_counts(series: Series) -> DataFrame:
     if series.dtype == DType.I64:
         var keys: [Int64] = []
         var counts: [Int64] = []
-        val index = NumericJoinIndex.with_rows(series.values.len().value)
+        val index = NumericJoinIndex.with_first_rows(series.values.len().value)
         var i = 0
         while i < series.values.len().value:
             if not series.missing[i].value:
@@ -815,7 +828,7 @@ fn value_counts(series: Series) -> DataFrame:
     else:
         var keys: [Float64] = []
         var counts: [Int64] = []
-        val index = NumericJoinIndex.with_rows(series.values.len().value)
+        val index = NumericJoinIndex.with_first_rows(series.values.len().value)
         var i = 0
         while i < series.values.len().value:
             if not series.missing[i].value:

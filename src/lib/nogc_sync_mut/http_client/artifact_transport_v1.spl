@@ -1,0 +1,82 @@
+# Actual chunk-delivery transport seam shared by future TLS/native providers.
+# Callback-seam callers own connection close; all callers own private sink
+# cleanup on EVERY failed outcome.
+# No collected body is returned. A successful EOF receipt still requires the
+# caller's incremental SHA-256 and current install-policy check before commit.
+# The callback seam does not provision a socket. The HTTPS adapter below owns
+# one existing TLS-stream connection and always attempts its close. Neither
+# path follows redirects or changes the existing metadata GET implementation.
+use std.nogc_sync_mut.http_client.artifact_response_v1.{ArtifactHttpReadV1, ArtifactHttpBodyReceiptV1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_http_remaining_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{_bounded_http_artifact_bounds_v1}
+use std.nogc_sync_mut.io.tls_stream_client.{tls_stream_connect_address, tls_stream_write_timeout,
+    tls_stream_read_bytes_timeout, tls_stream_close}
+
+@allow(primitive_api) # reason: exact artifact byte lengths, absolute monotonic deadline and partial socket read/write byte counts are transport boundary values
+pub fn stream_http_artifact_exchange_v1(request: text, expected_length: i64, max_artifact: i64, deadline: i64,
+        write: fn(text, i64) -> Result<i64, text>, read: fn(i64, i64) -> Result<[u8], text>,
+        sink: fn([u8]) -> Result<(), text>) -> Result<ArtifactHttpBodyReceiptV1, text>:
+    var response = ArtifactHttpReadV1.create(expected_length, max_artifact)?
+    if request.byte_len() == 0 or request.byte_len() > 16384:
+        return Err("http_artifact_request_limit")
+    # This seam sends one headers-only GET; partial byte writes therefore never
+    # split a non-ASCII text code point or send a second pipelined request.
+    for index in 0..request.byte_len():
+        val byte = request.byte_at(index)
+        if byte != 9 and byte != 10 and byte != 13 and (byte < 32 or byte > 126):
+            return Err("http_artifact_request_invalid")
+    if (not request.starts_with("GET ") or not request.ends_with("\r\n\r\n") or
+            request.index_of("\r\n\r\n") != request.byte_len() - 4):
+        return Err("http_artifact_request_invalid")
+    var offset = 0
+    while offset < request.byte_len():
+        val remaining = bounded_http_remaining_v1(deadline)?
+        val written = write(request.substring(offset), remaining)?
+        if written <= 0 or written > request.byte_len() - offset:
+            return Err("http_write_failed")
+        offset = offset + written
+    while true:
+        val remaining = bounded_http_remaining_v1(deadline)?
+        val count = response.read_limit()
+        if count < 1:
+            return Err("http_wire_limit")
+        val chunk = read(count, remaining)?
+        bounded_http_remaining_v1(deadline)?
+        if chunk.len() > count:
+            return Err("http_read_contract")
+        if chunk.len() == 0:
+            return response.finish()
+        val body = response.feed(chunk)?
+        if body.len() > 0:
+            sink(body)?
+
+# Use only a target chosen by the caller's registry/location authority. DNS,
+# credentials, redirect approval, spool ownership and final hash verification
+# are not inferred here. An unavailable streaming TLS provider fails closed;
+# there is no fallback to the whole-body Windows HTTP provider.
+@allow(primitive_api) # reason: authenticated artifact byte lengths, explicit operator byte ceiling and absolute monotonic deadline are transport boundary inputs
+pub fn stream_https_artifact_v1(target: BoundedHttpTargetV1, expected_length: i64, max_artifact: i64,
+        deadline: i64, sink: fn([u8]) -> Result<(), text>) -> Result<ArtifactHttpBodyReceiptV1, text>:
+    if not target.tls: return Err("http_scheme_refused")
+    bounded_http_target_validate_v1(target)?
+    _bounded_http_artifact_bounds_v1(expected_length, max_artifact)?
+    val remaining = bounded_http_remaining_v1(deadline)?
+    val handle = match tls_stream_connect_address(target.address, target.port, target.host, remaining):
+        case Ok(value): value
+        case Err(_): return Err("http_tls_connect_failed")
+    val request = "GET {target.path} HTTP/1.1\r\nHost: {target.host}:{target.port}\r\nAccept: application/octet-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    val outcome = stream_http_artifact_exchange_v1(request, expected_length, max_artifact, deadline,
+        \data, ms: tls_stream_write_timeout(handle, data, ms),
+        \count, ms: tls_stream_read_bytes_timeout(handle, count, ms), sink)
+    val closed = tls_stream_close(handle)
+    match outcome:
+        case Err(reason): Err(reason)
+        case Ok(receipt):
+            match closed:
+                case Err(_): Err("http_tls_close_failed")
+                case Ok(_):
+                    bounded_http_remaining_v1(deadline)?
+                    Ok(receipt)
+
+export stream_http_artifact_exchange_v1, stream_https_artifact_v1

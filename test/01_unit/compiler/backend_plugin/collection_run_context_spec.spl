@@ -1,3 +1,37 @@
+"""
+## Purpose and audience
+Executable contract for the per-interpreter run context that owns program
+arguments and the measurement ABI used by collection profiling. Maintainers of
+the interpreter backend (`src/compiler/70.backend/backend/interpreter*`) and of
+the collection capture channel read it to learn which extern calls the
+interpreter answers itself, which it must leave to user code, and how advice
+hooks wrap an owned extern.
+## Operator workflow
+Run `bin/simple test test/01_unit/compiler/backend_plugin/collection_run_context_spec.spl`.
+Each scenario builds one or two `InterpreterBackendImpl` values with explicit
+program arguments, calls `try_owned_run_abi` (or `call_hir_function` for the
+advice scenario) and reads the result back; no file or network access is used.
+## Compatibility and limitations
+Only the interpreter backend is covered. The scenarios use the `rt_get_args`
+extern owned by `lib.nogc_sync_mut.sffi.system` and the
+`spl_collection_capture_*` externs owned by
+`lib.nogc_sync_mut.sffi.collection_capture`; other externs and the native
+backends are out of scope. The capture channel is process-scoped, so the
+measurement scenario opens and finishes its own capture.
+## Verification guidance and troubleshooting
+A failure in the argument scenarios means one interpreter's program arguments
+leaked into or replaced another's, or an empty or Unicode argument was dropped.
+A failure in the ownership scenarios means a same-name user function or a
+non-owner extern was answered by the interpreter. A failure in the advice
+scenario means before, success or error hooks ran in the wrong combination.
+"""
+# Lifecycle: doc/01_research/local/collection_capture_remaining_metrics_2026-10-03.md ;
+# doc/03_plan/agent_tasks/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner.md
+# Requirements: doc/02_requirements/feature/profile_switchable_container_algorithms.md
+# @manual_section: collection-run-context
+
 use std.spec.*
 use compiler.backend.backend.interpreter.{InterpreterBackendImpl}
 use compiler.backend.backend.interpreter_calls.*
@@ -19,45 +53,53 @@ fn run_abi_advice_function(id: SymbolId, name: text, increment: i64) -> HirFunct
         body: HirBlock(stmts: [statement], has: false, value: value, span: span), effects: [],
         visibility: Visibility.Public, is_async: false, is_static: false, is_public: true,
         is_method: false, is_mutable: false, is_const: false, is_extern: false,
-        func_attr: FunctionAttr.default(), has_export_attr: false, export_attr: nil,
-        has_driver_manifest_attr: false, driver_manifest_attr: nil, has_suspension: false,
-        has_vhdl_metadata: false, vhdl_metadata: nil, has_doc_comment: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
         doc_comment: "", span: span)
 
 describe "interpreter collection run context":
     it "isolates empty and Unicode application arguments between interpreters":
+        step("Create an outer interpreter and an inner one whose arguments hold an empty string, Hangul text and a collection-target flag")
         val outer = InterpreterBackendImpl.with_program_args(["outer.spl", "unchanged"])
         val inner = InterpreterBackendImpl.with_program_args(["inner.spl", "", "한글", "--", "--collection-target=application"])
+        step("Read the inner interpreter's arguments through the owned rt_get_args ABI")
         val result = inner.try_owned_run_abi("rt_get_args", "lib.nogc_sync_mut.sffi.system", true, []).unwrap()
         match result:
             case Ok(Value.Array(args)):
-                expect(args.len()).to_equal(5)
+                expect(args.len()).to_equal(5)  # oracle: the inner interpreter was built with five program arguments
                 expect(args[1]).to_equal(Value.String(""))
                 expect(args[2]).to_equal(Value.String("한글"))
                 expect(args[4]).to_equal(Value.String("--collection-target=application"))
             case _: fail("application arguments were not returned")
+        step("Read the outer interpreter's arguments and confirm the inner arguments did not leak into them")
         match outer.try_owned_run_abi("rt_get_args", "lib.nogc_sync_mut.sffi.system", true, []).unwrap():
-            case Ok(Value.Array(args)): expect(args.len()).to_equal(2)
+            case Ok(Value.Array(args)): expect(args.len()).to_equal(2)  # oracle: the outer interpreter was built with two program arguments
             case _: fail("outer arguments changed")
 
     it "dispatches interpreted measurement calls into the shared capture channel":
+        # @req REQ-PSC-003
+        step("Open a capture for one target on a fresh interpreter")
         val interpreter = InterpreterBackendImpl.new()
         expect(collection_capture_begin("test-target")).to_be(true)
         val site = Value.String("ast://interpreter/site#1")
         val target = Value.String("test-target")
+        step("Report one collection size through the interpreted measurement ABI, then finish the capture and read its snapshot")
         match interpreter.try_owned_run_abi("spl_collection_capture_note_size", "lib.nogc_sync_mut.sffi.collection_capture", true, [site, target, Value.Int(3)]).unwrap():
-            case Ok(Value.Int(result)): expect(result).to_equal(1)
+            case Ok(Value.Int(result)): expect(result).to_equal(1)  # oracle: the capture ABI returns 1 when the measurement was recorded
             case _: fail("measurement ABI was not called")
         val snapshot = collection_capture_finish() ?? ""
         expect(snapshot).to_contain("size_p95=3")
         expect(snapshot).to_contain("target=test-target")
 
     it "does not replace same-name user functions or non-owner externs":
+        step("Ask for rt_get_args as a same-name user function and as a non-owner extern")
         val interpreter = InterpreterBackendImpl.with_program_args(["app.spl"])
         expect(interpreter.try_owned_run_abi("rt_get_args", "app.user", true, [])).to_be_nil()
         expect(interpreter.try_owned_run_abi("rt_get_args", "lib.nogc_sync_mut.sffi.system", false, [])).to_be_nil()
 
     it "rejects malformed ABI arguments without changing outer arguments":
+        step("Pass a numeric target to the lookup measurement ABI, then read the interpreter arguments back")
         val interpreter = InterpreterBackendImpl.with_program_args(["app.spl", "outer"])
         match interpreter.try_owned_run_abi("spl_collection_capture_note_lookup", "lib.nogc_sync_mut.sffi.collection_capture", true, [Value.String("ast://a/b#1"), Value.Int(1), Value.Int(1)]).unwrap():
             case Err(_): ()
@@ -67,6 +109,7 @@ describe "interpreter collection run context":
             case _: fail("context changed after failure")
 
     it "runs before and success advice but preserves execution-error hook semantics":
+        step("Define three advice functions that add 1, 10 and 100 to an events counter and attach them as before, after-success and after-error hooks")
         val span = Span.empty()
         var symbols = SymbolTable.new()
         val id = symbols.define("rt_get_args", SymbolKind.Function, nil, span, Visibility.Public, false, Some("lib.nogc_sync_mut.sffi.system"))
@@ -92,10 +135,12 @@ describe "interpreter collection run context":
         var env = Environment.new()
         env.define("events", Value.Int(0))
         val ctx = EvalContext(env: env, module: module, backend: interpreter, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        step("Call the owned extern with valid arguments so before and success advice run")
         match interpreter.call_hir_function(target, [], ctx):
             case Ok(_): ()
             case _: fail("owned extern did not succeed")
         expect(env.lookup("events").unwrap()).to_equal(Value.Int(11))
+        step("Call it again with an invalid argument so only before advice runs")
         match interpreter.call_hir_function(target, [Value.Int(1)], ctx):
             case Err(_): ()
             case _: fail("invalid extern arguments did not fail")

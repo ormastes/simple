@@ -1,22 +1,29 @@
 use std.spec.*
 use app.compiler_entrypoint.source_authority.{
-    CompilerSourceAuthorityV1, compiler_source_authority_binding_reason_v1,
+    CompilerSourceAuthorityV1, compiler_source_authority_bound_rows_v1,
     compiler_source_authority_acquire_v1, compiler_source_authority_validate_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
+    compiler_source_authority_preseed_published_inventory_v1,
     compiler_source_authority_invalid_v1, compiler_source_authority_inventory_roots_v1,
     compiler_source_authority_selected_scope_v1}
 use app.io.env_ops.{env_get, env_set}
 use app.cli.native_build_warm_receipt.{_warm_scv_prepare}
 use app.io.file_ops.{path_absolute}
 use app.io.time_ops.{time_now_unix_micros}
-use std.io_runtime.{dir_create_all, file_write, file_read}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_rename}
 use std.nogc_async_mut.sosix.host_facade.{sosix_run}
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_begin_v1, transient_session_heap_end_v1,
+    transient_scope_begin, transient_scope_pause, transient_scope_end}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use std.scv.compile_source_inventory.{CompileSourceInventoryV1,
     CompileSourceInventoryEntryV1, CompileSourceInventoryReadV1,
     compile_source_inventory_digest_v1, compile_source_inventory_read_current_v1,
+    compile_source_inventory_read_admitted_digest_v1,
+    compile_source_inventory_admitted_bytes_match_v1,
+    compile_source_inventory_full_read_count_v1,
     compile_source_inventory_apply_and_publish_v1, compile_source_inventory_git_event_v1,
     compile_source_inventory_plain_checkout_v1}
 
@@ -32,12 +39,60 @@ fn authority_fixture(root_path: text, roots: [text]) -> text:
     if not compiler_source_authority_clear_v1(): return "fixture-env-cleanup:" + reason
     reason
 
+fn authority_fixture_preseed_lifetime(root: text, cache: text, pinned_digest: text,
+        other_digest: text, generation: i64) -> text:
+    # Replace the one-entry process memo with the newly published generation.
+    # The inherited authority must still explicitly pin the older digest.
+    val switched = compile_source_inventory_read_admitted_digest_v1(cache, other_digest)
+    if not switched.valid or switched.digest != other_digest: return "preseed-other-generation"
+    val before = compile_source_inventory_full_read_count_v1()
+    if not compiler_source_authority_preseed_published_inventory_v1(root):
+        return "preseed-published-refused"
+    val seeded_reads = compile_source_inventory_full_read_count_v1()
+    if seeded_reads - before != 1: return "preseed-full-read-count"
+    if not transient_scope_begin(): return "preseed-scope-open"
+    val refused_active = not compiler_source_authority_preseed_published_inventory_v1(root)
+    val paused = transient_scope_pause()
+    val refused_paused = if paused:
+        not compiler_source_authority_preseed_published_inventory_v1(root)
+    else:
+        false
+    # Both active and paused scopes belong to this fixture. End only the
+    # scope opened above; do not retire or replace a foreign owner.
+    val scope_ended = transient_scope_end()
+    if not paused or not scope_ended or transient_array_scope_state_v1() != 0:
+        return "preseed-scope-retirement"
+    if not refused_active or not refused_paused or
+            compile_source_inventory_full_read_count_v1() != seeded_reads:
+        return "preseed-borrowed-scope-read"
+    val session = transient_session_heap_begin_v1()
+    if session == 0u32: return "preseed-session-open"
+    val refused_inside = not compiler_source_authority_preseed_published_inventory_v1(root)
+    val first = compile_source_inventory_read_admitted_digest_v1(cache, pinned_digest)
+    val second = compile_source_inventory_read_admitted_digest_v1(cache, pinned_digest)
+    val live_reads = compile_source_inventory_full_read_count_v1()
+    val live_valid = first.valid and second.valid and first.digest == pinned_digest and
+        second.digest == pinned_digest and second.inventory!.generation == generation
+    val ended = transient_session_heap_end_v1(session)
+    # Only scalars read before retirement survive here; the cached graph was
+    # allocated before this session and is checked again after retirement.
+    if not ended: return "preseed-session-end"
+    if not refused_inside: return "preseed-borrowed-session-accepted"
+    if not live_valid or live_reads != seeded_reads: return "preseed-session-cache-miss"
+    val after = compile_source_inventory_read_admitted_digest_v1(cache, pinned_digest)
+    if not after.valid or after.inventory!.generation != generation or
+            compile_source_inventory_full_read_count_v1() != seeded_reads:
+        return "preseed-persistent-cache-miss"
+    ""
+
 fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val root = compile_source_inventory_plain_checkout_v1(path_absolute(root_path))
     if not dir_create_all(root + "/src/app/cli"): return "mkdir"
     val code = "fn main() -> i64:\n    print \"phase2-hello-ok\"\n    0\n"
     if not file_write(root + "/src/app/cli/bootstrap_main.spl", code): return "write"
     if not file_write(root + "/src/app/cli/next.spl", "fn next() -> i64: 1\n"): return "write-next"
+    val manifest = "pub mod cli\n"
+    if not file_write(root + "/src/app/__init__.spl", manifest): return "write-ancestor"
     if not authority_fixture_git(root, ["init", "-q"]): return "git-init"
     if not authority_fixture_git(root, ["add", "src"]): return "git-add"
     if not authority_fixture_git(root, ["-c", "user.name=Authority fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"]): return "git-commit"
@@ -45,17 +100,26 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val cache = root + "/build/scv"
     val admitted = compiler_source_authority_acquire_v1(root, cache, roots, true)
     if not admitted.valid: return "acquire:" + admitted.reason
-    if admitted.snapshot.inventory_count != 2: return "count"
+    if admitted.snapshot.inventory_count != 3: return "count"
+    if not compile_source_inventory_admitted_bytes_match_v1(cache, admitted.source_inventory_digest):
+        return "pinned-inventory-bytes"
+    val wrong_bytes = sha256_text("expected generation bytes")
+    val wrong_path = "{cache}/source-inventory/generations/{wrong_bytes}.inventory"
+    if not file_write(wrong_path, "modified generation bytes"): return "write-untrusted-inventory"
+    if compile_source_inventory_admitted_bytes_match_v1(cache, wrong_bytes): return "accepted-untrusted-inventory"
     val broad_scope = compiler_source_authority_selected_scope_v1(root, admitted)
     if broad_scope.is_err(): return "selected-scope:" + broad_scope.unwrap_err()
     val (broad_paths, broad_digests, broad_digest, broad_inventory_digest) = broad_scope.unwrap()
-    if broad_paths != [admitted.snapshot.snapshot_root + "/src/app/cli/bootstrap_main.spl",
+    if broad_paths != [admitted.snapshot.snapshot_root + "/src/app/__init__.spl",
+            admitted.snapshot.snapshot_root + "/src/app/cli/bootstrap_main.spl",
             admitted.snapshot.snapshot_root + "/src/app/cli/next.spl"]:
         return "selected-scope-paths"
     if not broad_digests.contains_key(broad_paths[0]) or
-            not broad_digests.contains_key(broad_paths[1]): return "selected-source-digests"
-    if broad_digests[broad_paths[0]] != sha256_text(code) or
-            broad_digests[broad_paths[1]] != sha256_text("fn next() -> i64: 1\n"):
+            not broad_digests.contains_key(broad_paths[1]) or
+            not broad_digests.contains_key(broad_paths[2]): return "selected-source-digests"
+    if broad_digests[broad_paths[0]] != sha256_text(manifest) or
+            broad_digests[broad_paths[1]] != sha256_text(code) or
+            broad_digests[broad_paths[2]] != sha256_text("fn next() -> i64: 1\n"):
         return "selected-source-digest-values"
     if broad_digest != admitted.snapshot.inventory_digest or
             broad_inventory_digest != admitted.source_inventory_digest:
@@ -63,13 +127,49 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val narrow = compiler_source_authority_acquire_v1(root, cache,
         ["src/app/cli/bootstrap_main.spl"], false)
     if not narrow.valid: return "narrow-acquire:" + narrow.reason
+    val narrow_selectors = ["src/app/cli/bootstrap_main.spl"]
+    val reads_before = compile_source_inventory_full_read_count_v1()
+    val unchanged = compiler_source_authority_acquire_v1(root, cache, narrow_selectors, false)
+    if not unchanged.valid: return "unchanged-acquire:" + unchanged.reason
+    if unchanged.snapshot.revision_id != narrow.snapshot.revision_id: return "unchanged-revision"
+    if compile_source_inventory_full_read_count_v1() - reads_before > 1:
+        return "unchanged-duplicate-generation-decode"
+
+    # The snapshot reader must check the generation on disk even if this
+    # process has already memoized the decoded rows.
+    val digest = unchanged.source_inventory_digest
+    val memoized = compile_source_inventory_read_admitted_digest_v1(cache, digest)
+    if not memoized.valid: return "fixture-generation-unavailable"
+    val generation_path = "{cache}/source-inventory/generations/{digest}.inventory"
+    val moved_path = generation_path + ".test-hidden"
+    if not file_rename(generation_path, moved_path): return "hide-fixture-generation"
+    val missing_generation = compile_source_inventory_read_admitted_digest_v1(cache, digest, true)
+    if not file_rename(moved_path, generation_path): return "restore-fixture-generation"
+    if missing_generation.valid: return "fresh-accepted-missing-generation"
+
+    # CURRENT can be otherwise canonical while naming the right byte digest
+    # with the wrong generation. The deferred path must reject that binding
+    # before allowing its snapshot to become compiler authority.
+    val pointer = cache + "/source-inventory/CURRENT"
+    val captured = file_read(pointer)
+    val generation = narrow.inventory_generation
+    val wrong = captured.replace(
+        "\ninventory_generation={generation}\n",
+        "\ninventory_generation={generation + 1}\n")
+    if wrong == captured or not file_write(pointer, wrong): return "write-wrong-generation"
+    val refused = compiler_source_authority_acquire_v1(root, cache, narrow_selectors, false)
+    if not file_write(pointer, captured): return "restore-current-pointer"
+    if refused.valid: return "snapshot-admitted-wrong-generation"
     val narrow_scope = compiler_source_authority_selected_scope_v1(root, narrow)
     if narrow_scope.is_err(): return "narrow-scope:" + narrow_scope.unwrap_err()
     val (narrow_paths, narrow_digests, narrow_digest, narrow_inventory_digest) = narrow_scope.unwrap()
-    if narrow_paths != [narrow.snapshot.snapshot_root + "/src/app/cli/bootstrap_main.spl"]:
+    if narrow_paths != [narrow.snapshot.snapshot_root + "/src/app/__init__.spl",
+            narrow.snapshot.snapshot_root + "/src/app/cli/bootstrap_main.spl"]:
         return "narrow-scope-paths"
-    if not narrow_digests.contains_key(narrow_paths[0]): return "narrow-source-digest"
-    if narrow_digests[narrow_paths[0]] != broad_digests[broad_paths[0]]:
+    if not narrow_digests.contains_key(narrow_paths[0]) or
+            not narrow_digests.contains_key(narrow_paths[1]): return "narrow-source-digest"
+    if narrow_digests[narrow_paths[0]] != broad_digests[broad_paths[0]] or
+            narrow_digests[narrow_paths[1]] != broad_digests[broad_paths[1]]:
         return "narrow-source-digest-value"
     if narrow_inventory_digest != broad_inventory_digest: return "wider-inventory-changed"
     if narrow_digest == broad_digest: return "selected-scope-digest-collapsed"
@@ -84,6 +184,9 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
         [compile_source_inventory_git_event_v1("create", "src/app/next.spl", "fn next() -> i64: 1\n")])
     if not advanced.valid: return "advance"
     if compile_source_inventory_read_current_v1(cache).digest == current.digest: return "current-did-not-advance"
+    val preseed_reason = authority_fixture_preseed_lifetime(root, cache, current.digest,
+        advanced.digest, admitted.inventory_generation)
+    if preseed_reason != "": return preseed_reason
     # Deterministic interleaving: lane B published after lane A acquired its
     # snapshot, but before A's fresh (not inherited) validation. The same
     # original inventory must remain authoritative in both paths.
@@ -110,6 +213,11 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     if reopened.inventory_generation != admitted.inventory_generation: return "warm-rebound-generation"
     if reopened.snapshot.revision_id != admitted.snapshot.revision_id: return "warm-rebound-snapshot"
     if not env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", ""): return "partial-fixture"
+    val invalid_preseed_reads = compile_source_inventory_full_read_count_v1()
+    if compiler_source_authority_preseed_published_inventory_v1(root):
+        return "preseed-accepted-partial-authority"
+    if compile_source_inventory_full_read_count_v1() != invalid_preseed_reads:
+        return "preseed-read-partial-authority"
     if _warm_scv_prepare(warm_args, root): return "warm-accepted-partial-authority"
     if not compiler_source_authority_publish_v1(admitted): return "restore-authority"
     if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") != "0": return "publish-retained-stale-drift"
@@ -128,8 +236,10 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
         "", admitted.inventory_generation, true)
     if absent_digest.valid: return "partial-binding-accepted"
     # Validate corrupted metadata as input; never mutate a sealed snapshot.
-    val corrupt_reason = compiler_source_authority_binding_reason_v1(admitted.snapshot,
+    val corrupt_rows = compiler_source_authority_bound_rows_v1(admitted.snapshot,
         admitted.source_inventory_digest, admitted.inventory_generation, current, "corrupt")
+    if corrupt_rows.is_ok(): return "corrupt-manifest-accepted"
+    val corrupt_reason = corrupt_rows.unwrap_err()
     if corrupt_reason != "snapshot-source-manifest-mismatch": return "corrupt-manifest-accepted"
     val corrupt = compiler_source_authority_invalid_v1(corrupt_reason)
     if compiler_source_authority_publish_v1(corrupt): return "invalid-published"
@@ -149,6 +259,7 @@ describe "native-build canonical source authority":
 
     it "publishes distinct digests for a fresh positional source selection and preserves inherited authority":
         step("admit the actual one-file Hello fixture from a Git event refresh")
+        step("preseed exact inherited inventory before a build session, admit one full read and zero repeated session reads")
         val root = "build/tests/source-authority-positional-{time_now_unix_micros()}"
         expect(authority_fixture(root, ["src/app", "src/app/cli", "src/app/cli/bootstrap_main.spl"])).to_equal("")
 
@@ -186,5 +297,6 @@ describe "native-build canonical source authority":
         val read = CompileSourceInventoryReadV1(true, "ok", digest, Some(inventory))
         val snapshot = ScvCompileSnapshotV1(true, "ok", "revision", "commit", "tree",
             sha256_text(row), 1, "root", "provenance", "receipt", false)
-        expect(compiler_source_authority_binding_reason_v1(snapshot, digest, 7, read, row)).to_equal(
-            "snapshot-source-membership-mismatch")
+        val rows = compiler_source_authority_bound_rows_v1(snapshot, digest, 7, read, row)
+        expect(rows.is_err()).to_equal(true)
+        expect(rows.unwrap_err()).to_equal("snapshot-source-membership-mismatch")

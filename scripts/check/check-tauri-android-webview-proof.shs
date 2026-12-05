@@ -2,6 +2,35 @@
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
+
+provenance_self_check() (
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/tauri-oracle-provenance.XXXXXX")
+    fixture=$(CDPATH= cd -- "$fixture" && pwd -P)
+    evidence="$fixture/tauri_webview_proof.validation.env"
+    trap 'rm -f "$fixture/fake-simple" "$fixture/output" "$evidence" "$fixture/launch"; rmdir "$fixture"' EXIT
+    cat >"$fixture/fake-simple" <<'FAKE'
+#!/bin/sh
+printf 'called\n' >"$BUILD_DIR/launch"
+exit 0
+FAKE
+    chmod +x "$fixture/fake-simple"
+    printf 'prior evidence\n' >"$evidence"
+
+    code=0
+    SIMPLE_BIN="$fixture/fake-simple" BUILD_DIR="$fixture" sh "$0" >"$fixture/output" 2>&1 || code=$?
+    [ "$code" -eq 2 ]
+    grep -Fqx "reason=unprovenanced-simple-bin:$fixture/fake-simple" "$fixture/output"
+    grep -Fqx 'prior evidence' "$evidence"
+    [ ! -e "$fixture/launch" ]
+    echo "Tauri WebView oracle provenance self-check: PASS"
+)
+
+case "${1:-}" in
+    --self-check) provenance_self_check; exit 0 ;;
+    "") ;;
+    *) echo "usage: $0 [--self-check]" >&2; exit 2 ;;
+esac
+
 TAURI_DIR="$ROOT_DIR/tools/tauri-shell"
 BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/build/tauri-android-proof}"
 case "$BUILD_DIR" in
@@ -22,7 +51,7 @@ fail() {
     echo "status=fail"
     echo "reason=$1"
     case "$1" in
-        *"not found"*|missing-*|*-missing|*unavailable*)
+        *"not found"*|missing-*|*-missing|*unavailable*|unprovenanced-simple-bin:*)
             echo "ERROR — nothing was checked ($1)"
             exit 2
             ;;
@@ -65,16 +94,27 @@ artifact_file_status() {
     fi
 }
 
-mkdir -p "$BUILD_DIR"
-
 # Verify prerequisites
-test -f "$SIMPLE_BIN" || fail "simple binary not found: $SIMPLE_BIN"
+test -f "$SIMPLE_BIN" && test -x "$SIMPLE_BIN" || fail "simple executable not found: $SIMPLE_BIN"
+BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$STAGE4_PROVENANCE_HELPER_PATH"
+canonical_simple_bin=$(bootstrap_stage3_canonical_native_command "$SIMPLE_BIN") || \
+    fail "unprovenanced-simple-bin:$SIMPLE_BIN"
+SIMPLE_BIN="$canonical_simple_bin"
+[ -f "$SIMPLE_BIN.provenance.env" ] && \
+    stage4_verify_candidate_provenance "$SIMPLE_BIN.provenance.env" "$SIMPLE_BIN" "$ROOT_DIR" || \
+    fail "unprovenanced-simple-bin:$SIMPLE_BIN"
 test -f "$HTML_SOURCE" || fail "Tauri HTML source not found: $HTML_SOURCE"
 command -v "$CHROME" >/dev/null 2>&1 || fail "Chrome not found"
 command -v node >/dev/null 2>&1 || fail "node not found"
 command -v convert >/dev/null 2>&1 || fail "ImageMagick convert not found"
 ORACLE="$ROOT_DIR/src/app/test/gui_readability_oracle.spl"
 test -f "$ORACLE" || fail "readability oracle not found: $ORACLE"
+
+mkdir -p "$BUILD_DIR"
 
 # Prepare Tauri dist if needed
 cd "$TAURI_DIR"

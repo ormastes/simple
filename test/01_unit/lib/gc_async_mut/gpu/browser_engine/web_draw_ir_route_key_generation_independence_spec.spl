@@ -39,7 +39,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
     web_draw_ir_gpu_route_policy_reset,
     web_draw_ir_gpu_route_policy_consult_count,
     web_draw_ir_pixels_equal_call_count,
-    web_draw_ir_composition_route_key
+    web_draw_ir_composition_route_key,
+    web_draw_ir_gpu_route_last_evidence
 }
 
 val FIXTURE_HTML: text =
@@ -115,3 +116,27 @@ describe "Draw IR route key generation independence":
 
             step("Every frame still consulted the route")
             expect(web_draw_ir_gpu_route_policy_consult_count()).to_equal(6)
+
+    context "the first frame on a device that is not parked yet":
+        it "keeps one route state from frame 1, so samples run 1,2,3 then stay decided":
+            # Frame 1 is keyed before the engine is parked (empty device token);
+            # that frame parks it. The state must follow the device, not reset:
+            # measured 1,1,2,3 on the vulkan seed before the fix
+            # (pre-#13953 base and release tip alike). With no device the token
+            # stays empty and the same 1,2,3,3 holds trivially.
+            step("Render five frames of one page on the vulkan backend")
+            web_draw_ir_gpu_route_policy_reset()
+            val composition = simple_web_layout_render_html_draw_ir(
+                FIXTURE_HTML, FIXTURE_EXTENT, FIXTURE_EXTENT)
+            var seen = ""
+            var frame = 0
+            while frame < 5:
+                val pixels = web_draw_ir_gpu_route_sample(
+                    composition, FIXTURE_EXTENT, FIXTURE_EXTENT, "vulkan")
+                expect(pixels.len()).to_equal(256)
+                expect(pixels[2 * FIXTURE_EXTENT + 2]).to_equal(FIXTURE_RED)
+                expect(pixels[12 * FIXTURE_EXTENT + 12]).to_equal(FIXTURE_WHITE)
+                seen = seen + web_draw_ir_gpu_route_last_evidence().sample_count.to_text() + ","
+                frame = frame + 1
+            print "route_frame_samples={seen}"
+            expect(seen).to_equal("1,2,3,3,3,")

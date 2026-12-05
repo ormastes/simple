@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Partially resolved 2026-09-16 — named IPC live; endpoint generations and
+**Status:** fix-implemented-verification-pending (2026-12-03: gate wired by 414c8f11e76, all six IPC confinement specs pass; only the live SimpleOS QEMU boot is outstanding). History: partially resolved 2026-09-16 — named IPC live; endpoint generations and
 exact-endpoint shims landed and statically verified 2026-11-11 (lane ne4);
 confinement-spec execution BLOCKED on VirtMemManager tri-def (see addendum)
 
@@ -104,3 +104,38 @@ lane: an OS-owner decision renaming/merging two of the three
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **PARTIAL/BLOCKED (confirmed)** — Mechanism fixed + statically verified (ne4): exact-endpoint shims landed, specs pinned. Live confinement execution BLOCKED on the VirtMemManager tri-def (OS-owner decision 2026-11-09); grant names the three specs to re-run.
+## Update 2026-11-29 (vp-stale-closures) — RE-VERIFIED ON LINUX (fix-implemented-verification-pending)
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- All 5 IPC specs now load and pass (the earlier `VirtMemManager` load blocker is gone):
+  - `test/01_unit/os/kernel/ipc/catalog_net_listen_capability_alignment_spec.spl`: 7/7 PASS
+  - `test/01_unit/os/kernel/ipc/syscall_number_consistency_spec.spl`: 38/38 PASS
+  - `test/01_unit/os/kernel/ipc/capability_mint_spec.spl`: 4/4 PASS
+  - `test/01_unit/os/kernel/ipc/portable_net_shim_capability_spec.spl`: 3/3 PASS
+  - `test/01_unit/os/kernel/ipc/net_listen_broker_spec.spl`: 3/3 PASS
+- Remaining gap: `owned_net_listen_broker_allows` in `src/os/kernel/ipc/syscall_ipc.spl:172` still has 0 callers in `src/` (not yet wired into `_handle_ipc_send_state` / `send_owned_from_scheduler`). Kept `fix-implemented-verification-pending`.
+
+## Verification 2026-12-03 (p3-fix-pending-verify) — gate wired
+
+The "0 callers" note from 2026-11-29 is stale. `_owned_net_listen_send_allowed`
+calls `owned_net_listen_broker_allows` plus a live `cap_check`. It is wired into
+both owned-send paths in `src/os/kernel/ipc/syscall_ipc.spl`:
+- line 120: `_handle_ipc_send_owned_v1_state` (syscall 132);
+- line 294: `_handle_ipc_send_state`.
+
+It landed in `414c8f11e76`. No source change was needed in this lane.
+
+On seed `simple-local-20261203-lazyjit.exe`, sha256 `cf0d2f04421ae6088d54378551e643f22d52d13f455df31e9601652521557c03` (seed-rev `ba442333446`), release/1.0.0 `db894161b67`, Windows x86_64, with `SIMPLE_LIB=src <seed> test <spec>`, every spec below reports `outcome=OK` and 0 failed:
+
+| spec | result |
+|---|---|
+| `net_listen_broker_spec.spl` (end-to-end NetListen(80) allow; 8080/missing/truncated deny) | 7/7 |
+| `catalog_net_listen_capability_alignment_spec.spl` | 7/7 |
+| `syscall_number_consistency_spec.spl` | 38/38 |
+| `capability_mint_spec.spl` | 4/4 |
+| `portable_net_shim_capability_spec.spl` | 3/3 |
+| `ipc_syscall_handoff_spec.spl` | 4/4 |
+
+The status stays `fix-implemented-verification-pending`. The only outstanding
+item is a live SimpleOS QEMU guest boot on the real-firmware lane, covering
+`http_service_main` plus the netstack end to end. That boot was not run here.

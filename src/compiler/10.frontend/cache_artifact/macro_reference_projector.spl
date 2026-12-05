@@ -144,6 +144,7 @@ class _KeyCtxV1:
     names: [text]
     keys: [text]
     guard_root: ActiveGuardRootV1
+    scope_root: text
     evals: [GuardEvalV1]
     visiting: [text]
     cyclic: [text]
@@ -243,7 +244,7 @@ fn _key_of_local(ctx: _KeyCtxV1, idx: i64) -> text:
             if cands.len() == 1:
                 reads.push("key:" + cands[0].key)
             else:
-                reads.push("absent:" + macro_absence_witness_v1(n, _scope_root(ctx.src, ctx.imported, ctx.bindings)))
+                reads.push("absent:" + macro_absence_witness_v1(n, ctx.scope_root))
     val root = macro_hash_v1("macro-nested-read/v1", _sorted_unique(reads))
     val key = macro_def_key_v1(_entry_without_keys(ctx.src, ctx.imported, d, ctx.bindings), root)
     ctx.visiting.pop()
@@ -253,18 +254,21 @@ fn _key_of_local(ctx: _KeyCtxV1, idx: i64) -> text:
 
 pub fn package_macro_name_index_v1(package: text,
         projections: [MacroModuleProjectionV1]) -> PackageMacroNameIndexV1:
+    # Group canonical origins during the one definition-table traversal. The
+    # old per-name scan revisited every imported entry for each distinct name.
     var names: [text] = []
+    var by_name: Dict<text, [text]> = {}
     for p in projections:
         for e in p.def_table.entries:
-            if e.is_public: names.push(e.macro_name)
+            if not e.is_public: continue
+            val n = e.macro_name
+            if not by_name.has(n): names.push(n)
+            var ids: [text] = if by_name.has(n): by_name[n] else: []
+            ids = ids.push(macro_def_id_canonical_v1(e.def_id))
+            by_name[n] = ids
     var entries: [MacroNameMembershipV1] = []
     for n in _sorted_unique(names):
-        var ids: [text] = []
-        for p in projections:
-            for e in p.def_table.entries:
-                if e.is_public and e.macro_name == n:
-                    ids.push(macro_def_id_canonical_v1(e.def_id))
-        entries.push(MacroNameMembershipV1(scoped_name: n, def_ids: _sorted_unique(ids)))
+        entries.push(MacroNameMembershipV1(scoped_name: n, def_ids: _sorted_unique(by_name[n])))
     package_macro_name_index_build_v1(package, entries)
 
 # Default profile: no guard evaluations (complete, admissible empty root).
@@ -276,8 +280,11 @@ pub fn project_macro_module_v1(src: MacroModuleSourceV1,
 fn _project_active_v1(src: MacroModuleSourceV1,
         imported: [MacroModuleProjectionV1], profile_digest: text,
         evals: [GuardEvalV1], bindings: [MacroImportBindingV2]? = None) -> MacroModuleProjectionV1:
+    # Definitions, imports and bindings are fixed for this guarded projection.
+    # Missing nested reads and invocation witnesses share the same scope root.
+    val scope_root = _scope_root(src, imported, bindings)
     var ctx = _KeyCtxV1(src: src, imported: imported, names: [], keys: [], visiting: [],
-        cyclic: [], guard_root: active_guard_root_v1(profile_digest, evals), evals: evals, bindings: bindings)
+        cyclic: [], guard_root: active_guard_root_v1(profile_digest, evals), scope_root: scope_root, evals: evals, bindings: bindings)
     # Definitions, sorted by canonical scoped id.
     var ids: [text] = []
     for d in src.defs:
@@ -296,7 +303,6 @@ fn _project_active_v1(src: MacroModuleSourceV1,
     for n in uncacheable:
         uncacheable_ids.push(macro_def_id_canonical_v1(_local_def_id(src, src.defs[_local_index(src, n)])))
     # Uses, sorted by (source, region).
-    val scope_root = _scope_root(src, imported, bindings)
     var use_ids: [text] = []
     var uses: [MacroUseV1] = []
     var generated: [text] = []

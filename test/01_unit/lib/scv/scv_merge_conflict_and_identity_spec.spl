@@ -1,0 +1,99 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_read, file_write, dir_create}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.core.{scv_chunk_path, scv_object_path, scv_state_private}
+use std.scv.store.{scv_init_repo, scv_content_id_for_u8, scv_hash_text, scv_write_text, scv_write_tree_object, scv_write_commit, scv_commit_tree, scv_object_field}
+use std.scv.merge.{scv_merge_commits, scv_tree_content, scv_tree_line_for_path, scv_tree_line_chunk_id}
+use std.scv.identity_merge.{scv_identity_merge_groups}
+use std.scv.preprocessor_regions.{scv_pp_divergence, scv_pp_guard_rewritten, scv_pp_kind}
+
+fn _merge_fixture(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_merge_unit_{label}_{current_time_ms()}"
+    if file_exists(root):
+        dir_remove(root, true)
+    expect(dir_create(root, true)).to_equal(true)
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+fn _tree_entry(root: text, rel: text, content: text) -> text:
+    val bytes = content.bytes()
+    val chunk = scv_content_id_for_u8(bytes)
+    expect(file_write(scv_chunk_path(root, chunk), content)).to_equal(true)
+    val payload = "path: {rel}\nchunk: {chunk}\nsize: {bytes.len()}\nmtime: 0\n"
+    val fid = scv_hash_text("file", payload)
+    expect(scv_write_text(scv_object_path(root, "files", fid), payload)).to_equal(true)
+    "{rel}|{fid}|{chunk}|{bytes.len()}|0"
+
+describe "SCV structural merge conflict preservation, identity wiring, and preprocessor regions":
+    it "preserves BOTH left and right edits completely when conflict-data fallback runs":
+        val root = _merge_fixture("conflict_preserve")
+        val base_line = _tree_entry(root, "code.spl", "fn work():\n    a = 1\n")
+        val left_line = _tree_entry(root, "code.spl", "fn work():\n    a = 100\n")
+        val right_line = _tree_entry(root, "code.spl", "fn work():\n    a = 200\n")
+        val bt = scv_write_tree_object(root, [base_line])
+        val lt = scv_write_tree_object(root, [left_line])
+        val rt = scv_write_tree_object(root, [right_line])
+        val bc = scv_write_commit(root, "", bt, scv_state_private())
+        val lc = scv_write_commit(root, bc, lt, scv_state_private())
+        val rc = scv_write_commit(root, bc, rt, scv_state_private())
+
+        val out = scv_merge_commits(root, bc, lc, rc)
+        expect(out).to_contain("conflicts=1")
+        expect(out).to_contain("code.spl: conflict-data")
+        val merged_commit = out.split("\n")[0].split(" ")[1]
+        val merged_tree = scv_tree_content(root, merged_commit)
+        val merged_line = scv_tree_line_for_path(merged_tree, "code.spl")
+        val merged_text = file_read(scv_chunk_path(root, scv_tree_line_chunk_id(merged_line)))
+        expect(merged_text).to_contain("<<<<<<< left")
+        expect(merged_text).to_contain("a = 100")
+        expect(merged_text).to_contain("a = 200")
+        expect(merged_text).to_contain(">>>>>>> right")
+        dir_remove(root, true)
+
+    it "rejects malformed base commit ids before merging":
+        val root = _merge_fixture("bad_base")
+        val line = _tree_entry(root, "a.txt", "base\n")
+        val t = scv_write_tree_object(root, [line])
+        val c = scv_write_commit(root, "", t, scv_state_private())
+        expect(scv_merge_commits(root, "commit_bad\nline", c, c)).to_equal("ERROR malformed merge base commit id\n")
+        dir_remove(root, true)
+
+    it "consumes refactoring_relations accepted moves in identity_merge_groups":
+        val root = _merge_fixture("id_refactor")
+        val shared_body = "    val s1 = x + 1\n    val s2 = s1 + 2\n    val s3 = s2 + 3\n    val s4 = s3 + 4\n    val s5 = s4 + 5\n    val s6 = s5 + 6\n    val s7 = s6 + 7\n    val s8 = s7 + 8\n    val s9 = s8 + 9\n    val s10 = s9 + 10\n    val s11 = s10 + 11\n"
+        val base_src = "fn compute_total(x: i64) -> i64:\n{shared_body}    s11\n"
+        val left_src = "fn compute_total(x: i64, y: i64) -> i64:\n{shared_body}    s11 + y\n"
+        val right_src = "fn compute_total(x: i64) -> i64:\n{shared_body}    s11 + 10\n"
+        val bt = scv_write_tree_object(root, [_tree_entry(root, "old.spl", base_src)])
+        val lt = scv_write_tree_object(root, [_tree_entry(root, "moved.spl", left_src)])
+        val rt = scv_write_tree_object(root, [_tree_entry(root, "old.spl", right_src)])
+        val bc = scv_write_commit(root, "", bt, scv_state_private())
+        val lc = scv_write_commit(root, bc, lt, scv_state_private())
+        val rc = scv_write_commit(root, bc, rt, scv_state_private())
+
+        val groups = scv_identity_merge_groups(root, bc, lc, rc)
+        expect(groups.len()).to_equal(1)
+        expect(groups[0]).to_start_with("rename_edit\trefactor:old.spl\tmoved.spl\told.spl,moved.spl\t")
+        dir_remove(root, true)
+
+    it "detects preprocessor region conflicts for corpus cases 22, 24, 26 and spaced directives":
+        val b22 = file_read("test/fixtures/scv_merge_corpus/22_cpp_ifdef_condition_vs_body/base/m.c")
+        val l22 = file_read("test/fixtures/scv_merge_corpus/22_cpp_ifdef_condition_vs_body/left/m.c")
+        val r22 = file_read("test/fixtures/scv_merge_corpus/22_cpp_ifdef_condition_vs_body/right/m.c")
+        expect(scv_pp_divergence(b22, l22, r22) != "").to_equal(true)
+
+        val b24 = file_read("test/fixtures/scv_merge_corpus/24_cpp_ifdef_else_split/base/p.c")
+        val l24 = file_read("test/fixtures/scv_merge_corpus/24_cpp_ifdef_else_split/left/p.c")
+        val r24 = file_read("test/fixtures/scv_merge_corpus/24_cpp_ifdef_else_split/right/p.c")
+        expect(scv_pp_divergence(b24, l24, r24) != "").to_equal(true)
+
+        val b26 = file_read("test/fixtures/scv_merge_corpus/26_cpp_rename_edit_preprocessor/base/feat.c")
+        val r26 = file_read("test/fixtures/scv_merge_corpus/26_cpp_rename_edit_preprocessor/right/feat.c")
+        expect(scv_pp_guard_rewritten(b26, r26)).to_equal(true)
+
+        expect(scv_pp_kind("#  ifdef FOO")).to_equal("open")
+        expect(scv_pp_kind("#  elifdef BAR")).to_equal("alt")
+        expect(scv_pp_kind("#  endif")).to_equal("close")

@@ -125,16 +125,26 @@ impl MirLowering:
                     val symbol: HirSymbol = present_symbol
                     if symbol.kind == SymbolKind.Class or symbol.kind == SymbolKind.Struct:
                         concrete_owner = native_trait_qualified_owner(symbol)
+        var pair_candidates: [i64] = []
+        if self.native_trait_impl_indexed_len == self.native_trait_implementations.len():
+            val pair_key = "{owner}::{concrete_owner}"
+            pair_candidates = self.native_trait_impl_pair_indices.get(pair_key) ?? []
+        else:
+            var scan_index = 0
+            while scan_index < self.native_trait_implementations.len():
+                val scan_candidate = self.native_trait_implementations[scan_index]
+                if scan_candidate.trait_owner == owner and scan_candidate.concrete_owner == concrete_owner:
+                    pair_candidates = pair_candidates.push(scan_index)
+                scan_index = scan_index + 1
         var selected = -1
-        var index = 0
-        while index < self.native_trait_implementations.len():
+        for raw_index in pair_candidates:
+            val index: i64 = raw_index
             val candidate = self.native_trait_implementations[index]
             if candidate.trait_owner == owner and candidate.concrete_owner == concrete_owner:
                 if selected >= 0:
                     self.error_fatal("ambiguous native trait implementation: {owner} for {concrete_owner}", Some(value.span))
                     return local
                 selected = index
-            index = index + 1
         if selected < 0:
             self.error_fatal("missing native trait implementation: {owner} for {concrete_owner}", Some(value.span))
             return local
@@ -229,6 +239,64 @@ impl MirLowering:
         self.mark_runtime_value_local(result.id)
         self.remember_local_hir_type(result.id, expected, 2, 0)
         result
+
+    me coerce_native_trait_assignment_statement(local: LocalId, kind: HirExprKind,
+            expected: HirType, span: Span) -> LocalId:
+        """`slot = value` statement form of coerce_native_trait_assignment.
+
+        Only here may a `Concrete?` / `Trait?` source reach a NON-optional
+        trait slot: `if x.is_none(): return` then `self.backend = x`. The
+        checker does not narrow, so the binding's HIR type stays Optional and
+        the impl search used an EMPTY concrete owner ("missing native trait
+        implementation: T for "). Unwrap fail-closed first, then convert the
+        payload as usual. Call args, return tails, let-inits, ctor fields and
+        consts keep the plain conversion (no implicit unwrap).
+        WORKAROUND-LEVEL: static rejection of an unguarded `T?` -> `T` needs
+        `.is_none()` narrowing in 35.semantics/narrowing.spl; see
+        doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md."""
+        val owner = self.native_trait_owner_for_type(expected)
+        if owner == "":
+            return self.coerce_native_trait_assignment(local, kind, expected, span)
+        val source_type = self.find_local_hir_type(local.id)
+        val value = HirExpr(kind: kind, has_type_: source_type != None,
+            type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)
+        if val existing = self.native_trait_declared_source_type(local, value):
+            match existing.kind:
+                case HirTypeKind.Optional(inner):
+                    val inner_is_trait = self.native_trait_owner_for_type(inner) == owner
+                    if inner_is_trait or self.native_trait_concrete_record_type(inner):
+                        val payload = self.native_trait_unwrap_option_payload(local, inner, inner_is_trait, span)
+                        return self.coerce_native_trait_assignment(payload, kind, expected, span)
+                case _: ()
+        self.coerce_native_trait_assignment(local, kind, expected, span)
+
+    me native_trait_unwrap_option_payload(option: LocalId, inner: HirType,
+            inner_is_trait: bool, span: Span) -> LocalId:
+        """Payload of an `Inner?` word, typed `Inner`. rt_unwrap_or_trap fails
+        closed: a None aborts (".unwrap() called on None") instead of building
+        a trait object over a None word; a bare present word passes through.
+        A `Trait?` payload is the trait object: bitcast it to the object ABI
+        (as the cast thunk / optional copy paths do)."""
+        var builder = self.builder
+        val enum_signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_trap"), MirType(kind: MirTypeKind.FuncPtr(enum_signature))), call_origin: MirCallOrigin.Runtime)
+        val payload_res = builder.emit_call(payload_fn, [mir_operand_copy(option)], MirType.i64())
+        self.builder = builder
+        if payload_res == None:
+            self.error_fatal("native narrowed optional trait conversion lacks payload", Some(span))
+            return option
+        var payload = payload_res ?? LocalId(id: -1)
+        if inner_is_trait:
+            var cast_builder = self.builder
+            payload = cast_builder.emit_bitcast(mir_operand_copy(payload), native_trait_object_type())
+            self.builder = cast_builder
+        self.remember_local_hir_type(payload.id, inner,
+            self.local_hir_type_isolation_state(option.id), self.local_hir_type_resource_state(option.id))
+        val provenance = self.struct_value_syms.get(option.id) ?? ""
+        if provenance != "":
+            self.struct_value_syms[payload.id] = provenance
+        payload
 
     me native_trait_concrete_record_type(type_: HirType) -> bool:
         """True for a class/struct type -- the only payloads the concrete->
@@ -446,11 +514,19 @@ impl MirLowering:
                 case LocalKind.Arg(0): data = local.id
                 case LocalKind.Arg(1): target_id = local.id
                 case _: ()
+        var candidate_indices: [i64] = []
+        if self.native_trait_impl_indexed_len == self.native_trait_implementations.len():
+            candidate_indices = self.native_trait_impl_concrete_indices.get(concrete_owner) ?? []
+        else:
+            var index = 0
+            while index < self.native_trait_implementations.len():
+                if self.native_trait_implementations[index].concrete_owner == concrete_owner:
+                    candidate_indices = candidate_indices.push(index)
+                index = index + 1
         var seen_ids: Dict<i64, text> = {}
-        var index = 0
-        while index < self.native_trait_implementations.len():
+        for raw_index in candidate_indices:
+            val index: i64 = raw_index
             val implementation = self.native_trait_implementations[index]
-            index = index + 1
             if implementation.concrete_owner != concrete_owner: continue
             val layout_index = self.native_trait_layout_index(implementation.trait_owner)
             if layout_index < 0: continue
@@ -484,6 +560,20 @@ impl MirLowering:
         self.native_trait_thunks.push(builder.end_function())
         self.builder = outer_builder
         name
+
+    me ensure_native_trait_cast_id_index_v1():
+        if self.native_trait_cast_id_built_len > self.native_trait_layouts.len():
+            self.native_trait_cast_id_built_len = 0
+            self.native_trait_cast_id_first = {}
+            self.native_trait_cast_id_second = {}
+        while self.native_trait_cast_id_built_len < self.native_trait_layouts.len():
+            val layout = self.native_trait_layouts[self.native_trait_cast_id_built_len]
+            val cid = native_trait_cast_id(layout.owner)
+            if not self.native_trait_cast_id_first.contains(cid):
+                self.native_trait_cast_id_first[cid] = layout.owner
+            elif self.native_trait_cast_id_first[cid] != layout.owner and not self.native_trait_cast_id_second.contains(cid):
+                self.native_trait_cast_id_second[cid] = layout.owner
+            self.native_trait_cast_id_built_len = self.native_trait_cast_id_built_len + 1
 
     me lower_native_trait_as(local: LocalId, operand: HirExpr, target: HirType, span: Span, optional_context: bool) -> LocalId:
         """`e as T` for a native trait `T`. A trait-typed `e` is a checked
@@ -527,10 +617,17 @@ impl MirLowering:
         # target whose id another visible trait shares, or the thunk could
         # hand back that trait's vtable.
         val target_id = native_trait_cast_id(target_owner)
-        for other in self.native_trait_layouts:
-            if other.owner != target_owner and native_trait_cast_id(other.owner) == target_id:
-                self.error_fatal("native trait cast id collision: {other.owner} and {target_owner}", Some(span))
+        self.ensure_native_trait_cast_id_index_v1()
+        if self.native_trait_cast_id_first.contains(target_id):
+            val owner1 = self.native_trait_cast_id_first[target_id]
+            if owner1 != target_owner:
+                self.error_fatal("native trait cast id collision: {owner1} and {target_owner}", Some(span))
                 return local
+            if self.native_trait_cast_id_second.contains(target_id):
+                val owner2 = self.native_trait_cast_id_second[target_id]
+                if owner2 != target_owner:
+                    self.error_fatal("native trait cast id collision: {owner2} and {target_owner}", Some(span))
+                    return local
         val cast_slot = self.native_trait_layouts[source_index].methods.len() + 2
         val signature = native_trait_cast_signature()
         var builder = self.builder

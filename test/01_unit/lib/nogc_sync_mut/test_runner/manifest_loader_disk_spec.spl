@@ -1,0 +1,155 @@
+"""
+# Manifest loader disk compatibility
+
+## Purpose and audience
+
+Runner maintainers verify REQ-MANIFEST-LOAD-001: local accumulation preserves
+the actual disk loader's metadata, ordering, duplicate and fallback contracts.
+
+## Preconditions and operator workflow
+
+Run from the repair checkout with .simple/test writable and the admitted
+SIMPLE_BINARY/SIMPLE_LIB. Execute this focused spec once, then generate its
+manual. Each scenario owns an isolated directory and real index files.
+
+## Verification and evidence
+
+Actual manifest_load calls cover missing/empty files; CRLF, comments,
+repeated roots and duplicate ordered records; legacy14/new15 fields; every
+flag, tag and duration; invalid numeric defaults and short-record rejection;
+source-documentation metadata; missing-root fail-closed coverage; and an
+actual manifest_save/load roundtrip. No split-string stand-ins are used.
+
+## Limitations and troubleshooting
+
+These are parser-compatibility checks. Separate bounded diagnostics measure
+500/1000/2000 and a copied large index under the unchanged resource guard.
+No assertion claims the frozen cold campaign's RSS cause was repaired.
+Do not modify frozen source/cache/journals, renew timestamps, relax TTL,
+raise memory limits, or replay whole tests. Inspect actual loaded fields
+when a scenario fails; do not weaken metadata or root coverage assertions.
+
+## Traceability and history
+
+Authored2026-11-30 for manifest_loader_struct_array_copy_growth_2026_11_30.
+The loader adopts the scanner's established local-array ownership pattern.
+Native runtime and MC/DC qualification remain outside this spec.
+"""
+# @req REQ-MANIFEST-LOAD-001
+use std.spec.*
+use std.nogc_sync_mut.test_runner.test_manifest.{manifest_load, manifest_save, manifest_covers}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+
+fn manifest_disk_fixture() -> text:
+    "# test-manifest v1\r\nscan_timestamp=123456\r\nroots= test/01_unit ,test/03_system,test/01_unit\r\nroots=extras\r\nentry_count=99\r\nsdoctest_count=99\r\n\r\n# entries\r\n" +
+    "test/01_unit/a_spec.spl|123|456|1|1|0|1|alpha,beta|windows|1|0|1|0|1\r\n" +
+    "bad|data\r\n" +
+    "test/01_unit/a_spec.spl|456|789|2|0|1|0|gamma|linux|0|1|0|1|0|999\r\n" +
+    "test/01_unit/bad_spec.spl|oops|oops|oops|0|0|0|||0|0|0|0|0|oops\r\n" +
+    "# sdoctest\r\ndoc/example.md|88|99|3\r\nbad|data\r\ndoc/example.md|89|100|4\r\n"
+
+describe "manifest loader disk compatibility":
+    it "loads missing and empty indexes as uncovered empty manifests":
+        # @req REQ-MANIFEST-LOAD-001
+        step("Load nonexistent and genuinely empty disk paths")
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val root = secure_temp_dir(".simple/test", "manifest-empty-").unwrap()
+        val missing = manifest_load(root + "/missing.idx")
+        expect(missing.entries.len()).to_equal(0)
+        expect(missing.sdoctest_entries.len()).to_equal(0)
+        expect(missing.roots.len()).to_equal(0)
+        expect(manifest_covers(missing, "test/01_unit")).to_equal(false)
+        expect(file_write(root + "/empty.idx", "")).to_equal(true)
+        val empty = manifest_load(root + "/empty.idx")
+        expect(empty.scan_timestamp).to_equal(0)
+        expect(empty.entries.len()).to_equal(0)
+        expect(empty.roots.len()).to_equal(0)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "preserves real mixed-format flags roots order duplicates and source-doc rows":
+        # @req REQ-MANIFEST-LOAD-001
+        step("Load a CRLF index with authoritative varied metadata and malformed rows")
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val root = secure_temp_dir(".simple/test", "manifest-mixed-").unwrap()
+        expect(file_write(root + "/mixed.idx", manifest_disk_fixture())).to_equal(true)
+        val loaded = manifest_load(root + "/mixed.idx")
+        expect(loaded.scan_timestamp).to_equal(123456)
+        expect(loaded.roots).to_equal(["test/01_unit", "test/03_system", "test/01_unit", "extras"])
+        expect(loaded.entries.len()).to_equal(3)
+        val first = loaded.entries[0]
+        expect(first.path).to_equal("test/01_unit/a_spec.spl")
+        expect(first.file_size).to_equal(123)
+        expect(first.file_mtime).to_equal(456)
+        expect(first.test_level).to_equal(1)
+        expect(first.slow_tag).to_equal(true)
+        expect(first.skip_tag).to_equal(false)
+        expect(first.pending_tag).to_equal(true)
+        expect(first.tags).to_equal("alpha,beta")
+        expect(first.platform_tags).to_equal("windows")
+        expect(first.is_fuzz).to_equal(true)
+        expect(first.is_chaos).to_equal(false)
+        expect(first.is_deploy).to_equal(true)
+        expect(first.is_security).to_equal(false)
+        expect(first.is_baremetal).to_equal(true)
+        expect(first.last_duration_ms).to_equal(0)
+        val second = loaded.entries[1]
+        expect(second.path).to_equal(first.path)
+        expect(second.file_size).to_equal(456)
+        expect(second.file_mtime).to_equal(789)
+        expect(second.test_level).to_equal(2)
+        expect(second.slow_tag).to_equal(false)
+        expect(second.skip_tag).to_equal(true)
+        expect(second.pending_tag).to_equal(false)
+        expect(second.tags).to_equal("gamma")
+        expect(second.platform_tags).to_equal("linux")
+        expect(second.is_fuzz).to_equal(false)
+        expect(second.is_chaos).to_equal(true)
+        expect(second.is_deploy).to_equal(false)
+        expect(second.is_security).to_equal(true)
+        expect(second.is_baremetal).to_equal(false)
+        expect(second.last_duration_ms).to_equal(999)
+        val invalid = loaded.entries[2]
+        expect(invalid.path).to_equal("test/01_unit/bad_spec.spl")
+        expect(invalid.file_size).to_equal(0)
+        expect(invalid.file_mtime).to_equal(0)
+        expect(invalid.test_level).to_equal(0)
+        expect(invalid.last_duration_ms).to_equal(0)
+        expect(loaded.sdoctest_entries.len()).to_equal(2)
+        expect(loaded.sdoctest_entries[0].path).to_equal("doc/example.md")
+        expect(loaded.sdoctest_entries[0].file_size).to_equal(88)
+        expect(loaded.sdoctest_entries[0].file_mtime).to_equal(99)
+        expect(loaded.sdoctest_entries[0].block_count).to_equal(3)
+        expect(loaded.sdoctest_entries[1].path).to_equal("doc/example.md")
+        expect(loaded.sdoctest_entries[1].file_size).to_equal(89)
+        expect(loaded.sdoctest_entries[1].file_mtime).to_equal(100)
+        expect(loaded.sdoctest_entries[1].block_count).to_equal(4)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "keeps old indexes without roots uncovered despite valid entries":
+        # @req REQ-MANIFEST-LOAD-001
+        step("Load legacy metadata without inventing complete-root provenance")
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val root = secure_temp_dir(".simple/test", "manifest-roots-").unwrap()
+        val body = "scan_timestamp=123456\n# entries\ntest/01_unit/a_spec.spl|1|2|1|0|0|0|||0|0|0|0|0\n"
+        expect(file_write(root + "/legacy.idx", body)).to_equal(true)
+        val loaded = manifest_load(root + "/legacy.idx")
+        expect(loaded.entries.len()).to_equal(1)
+        expect(loaded.roots.len()).to_equal(0)
+        expect(manifest_covers(loaded, "test/01_unit")).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "roundtrips loaded metadata through the real manifest writer and loader":
+        # @req REQ-MANIFEST-LOAD-001
+        step("Save and reload actual mixed disk metadata without dropping fields")
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val root = secure_temp_dir(".simple/test", "manifest-roundtrip-").unwrap()
+        expect(file_write(root + "/input.idx", manifest_disk_fixture())).to_equal(true)
+        val original = manifest_load(root + "/input.idx")
+        expect(manifest_save(original, root + "/roundtrip.idx")).to_equal(true)
+        val actual = manifest_load(root + "/roundtrip.idx")
+        expect(actual.scan_timestamp).to_equal(original.scan_timestamp)
+        expect(actual.roots).to_equal(original.roots)
+        expect(actual.entries).to_equal(original.entries)
+        expect(dir_remove_all(root)).to_equal(true)
+        expect(actual.sdoctest_entries).to_equal(original.sdoctest_entries)

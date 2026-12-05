@@ -1,0 +1,201 @@
+# Purpose and audience: executable contract verification for Pure-Simple 2D, DirectX, and Metal rendering plans.
+# @req REQ-UI-ENGINE2D-PLAN-001
+# @req REQ-UI-ENGINE2D-PLAN-002
+# @req REQ-UI-ENGINE2D-PLAN-003
+# @req REQ-UI-ENGINE2D-PLAN-004
+# architecture: doc/04_architecture/ui/engine2d_metal_pure_simple_directx_architecture.md ; design: doc/05_design/ui/pure_simple_2d_and_directx_backends.md ; plan: doc/03_plan/ui/pure_simple_2d_directx_metal_roadmap.md ; tasks: doc/03_plan/agent_tasks/pure_simple_2d_directx_metal_backends.md
+
+use std.spec.*
+use std.io_runtime.{read_file, file_exists}
+use std.common.gpu.engine2d.directx_submission_receipt.{
+    DIRECTX_SUBMISSION_PHASE_REJECTED,
+    DIRECTX_SUBMISSION_PHASE_SUBMITTED,
+    DIRECTX_SUBMISSION_PHASE_GPU_FINISHED,
+    DIRECTX_SUBMISSION_PHASE_COMPLETED,
+    DIRECTX_SUBMISSION_PHASE_RETIRED,
+    directx_submission_receipt_submitted,
+    directx_submission_receipt_poll,
+    directx_submission_receipt_complete,
+    directx_submission_receipt_retire,
+    directx_submission_receipt_native_failure,
+    directx_submission_receipt_reconcile_native_phase
+}
+use std.nogc_sync_mut.gpu.engine2d.metal_session.{
+    MetalPipelineCache,
+    MetalComputeSession
+}
+use std.nogc_sync_mut.gpu.engine2d.backend_session.{
+    ComputeSessionKind,
+    compute_session_kind_name
+}
+use common.ui.ui_scene_counts.{UiSceneRange}
+use common.ui.ui_scene_prepared2d.{
+    UI_SCENE_PREPARED2D_FLAG_NONE,
+    UI_SCENE_PREPARED2D_FLAG_NEEDS_OFFSCREEN,
+    Prepared2DBatch,
+    Prepared2DPlan,
+    ui_scene_prepared2d_cache_key,
+    ui_scene_prepared2d_cache_key_equal,
+    ui_scene_prepared2d_batch_needs_offscreen
+}
+
+describe "Engine2D Metal, Pure-Simple 2D, and DirectX Architecture & Plan Contract":
+
+    it "verifies DirectX submission receipt lifecycle transitions fail closed":
+        # @req REQ-UI-ENGINE2D-PLAN-001
+        step("verify directx submission receipt lifecycle transitions")
+
+        val rejected = directx_submission_receipt_submitted(0)
+        expect(rejected.phase).to_equal(DIRECTX_SUBMISSION_PHASE_REJECTED)
+        expect(rejected.terminal).to_equal(true)
+        expect(rejected.gpu_finished_observed).to_equal(false)
+
+        val submitted = directx_submission_receipt_submitted(42)
+        expect(submitted.submission_id).to_equal(42)
+        expect(submitted.phase).to_equal(DIRECTX_SUBMISSION_PHASE_SUBMITTED)
+        expect(submitted.terminal).to_equal(false)
+        expect(submitted.gpu_finished_observed).to_equal(false)
+
+        val not_ready = directx_submission_receipt_poll(submitted, false)
+        expect(not_ready.phase).to_equal(DIRECTX_SUBMISSION_PHASE_SUBMITTED)
+        expect(not_ready.gpu_finished_observed).to_equal(false)
+
+        val early_complete = directx_submission_receipt_complete(submitted, true)
+        expect(early_complete.phase).to_equal(DIRECTX_SUBMISSION_PHASE_SUBMITTED)
+
+        val finished = directx_submission_receipt_poll(submitted, true)
+        expect(finished.phase).to_equal(DIRECTX_SUBMISSION_PHASE_GPU_FINISHED)
+        expect(finished.gpu_finished_observed).to_equal(true)
+        expect(finished.terminal).to_equal(false)
+
+        val completed = directx_submission_receipt_complete(finished, true)
+        expect(completed.phase).to_equal(DIRECTX_SUBMISSION_PHASE_COMPLETED)
+        expect(completed.terminal).to_equal(false)
+
+        val retired = directx_submission_receipt_retire(completed, true)
+        expect(retired.phase).to_equal(DIRECTX_SUBMISSION_PHASE_RETIRED)
+        expect(retired.terminal).to_equal(true)
+
+        val reconciled_retired = directx_submission_receipt_reconcile_native_phase(submitted, 4)
+        expect(reconciled_retired.phase).to_equal(DIRECTX_SUBMISSION_PHASE_RETIRED)
+        expect(reconciled_retired.terminal).to_equal(true)
+
+        val reconciled_failed = directx_submission_receipt_reconcile_native_phase(submitted, -1)
+        expect(reconciled_failed.phase).to_equal(DIRECTX_SUBMISSION_PHASE_REJECTED)
+        expect(reconciled_failed.terminal).to_equal(true)
+
+        val direct_fail = directx_submission_receipt_native_failure(submitted)
+        expect(direct_fail.phase).to_equal(DIRECTX_SUBMISSION_PHASE_REJECTED)
+        expect(direct_fail.terminal).to_equal(true)
+
+    it "verifies MetalPipelineCache 4-slot cap and ComputeSessionKind baselines":
+        # @req REQ-UI-ENGINE2D-PLAN-002
+        step("verify metal pipeline cache bounded slots")
+
+        var cache = MetalPipelineCache.create()
+        expect(cache.cache_pipeline("clear", 101)).to_equal("")
+        expect(cache.cache_pipeline("rect", 102)).to_equal("")
+        expect(cache.cache_pipeline("rounded", 103)).to_equal("")
+        expect(cache.cache_pipeline("glass", 104)).to_equal("")
+        expect(cache.cache_pipeline("overflow", 105)).to_equal("pipeline cache full (max 4)")
+        expect(cache.count).to_equal(4)
+        expect(cache.find_pipeline("clear")).to_equal(101)
+        expect(cache.find_pipeline("glass")).to_equal(104)
+        expect(cache.find_pipeline("overflow")).to_equal(0)
+
+        var session = MetalComputeSession.create("compute")
+        session.record_pipeline("p0", 11)
+        session.record_pipeline("p1", 12)
+        session.record_pipeline("p2", 13)
+        session.record_pipeline("p3", 14)
+        session.record_pipeline("p4", 15)
+        expect(session.cache_reject_count_get()).to_equal(1)
+        expect(session.last_cache_rejection_get()).to_equal("pipeline:p4")
+
+        expect(compute_session_kind_name(ComputeSessionKind.cpu())).to_equal("cpu")
+        expect(compute_session_kind_name(ComputeSessionKind.cpu_simd())).to_equal("cpu_simd")
+        expect(compute_session_kind_name(ComputeSessionKind.metal())).to_equal("metal")
+        expect(compute_session_kind_name(ComputeSessionKind.vulkan())).to_equal("vulkan")
+        expect(compute_session_kind_name(ComputeSessionKind.webgpu())).to_equal("webgpu")
+
+    it "verifies Pure-Simple Prepared2D cache keys and offscreen batch flags":
+        # @req REQ-UI-ENGINE2D-PLAN-003
+        step("verify pure-simple prepared2d cache key and offscreen flags")
+
+        val inline_batch = Prepared2DBatch(
+            first_command: 0u32,
+            command_count: 8u32,
+            target_surface_id: 1u32,
+            pipeline_id: 2u32,
+            resource_set_id: 3u32,
+            resolved_clip_id: 0u32,
+            resolved_transform_id: 0u32,
+            flags: UI_SCENE_PREPARED2D_FLAG_NONE
+        )
+        val offscreen_batch = Prepared2DBatch(
+            first_command: 8u32,
+            command_count: 4u32,
+            target_surface_id: 2u32,
+            pipeline_id: 5u32,
+            resource_set_id: 6u32,
+            resolved_clip_id: 1u32,
+            resolved_transform_id: 1u32,
+            flags: UI_SCENE_PREPARED2D_FLAG_NEEDS_OFFSCREEN
+        )
+        expect(ui_scene_prepared2d_batch_needs_offscreen(inline_batch)).to_equal(false)
+        expect(ui_scene_prepared2d_batch_needs_offscreen(offscreen_batch)).to_equal(true)
+
+        val plan = Prepared2DPlan(
+            batches: UiSceneRange(start: 0u32, count: 2u32),
+            dirty_upload: UiSceneRange(start: 0u32, count: 64u32),
+            damage_rect_count: 1u32,
+            capability_key: 0x10203040u64,
+            scene_generation: 7u32
+        )
+        val k1 = ui_scene_prepared2d_cache_key(plan, 3u32)
+        val k2 = ui_scene_prepared2d_cache_key(plan, 3u32)
+        val k_resized = ui_scene_prepared2d_cache_key(plan, 4u32)
+        expect(ui_scene_prepared2d_cache_key_equal(k1, k2)).to_equal(true)
+        expect(ui_scene_prepared2d_cache_key_equal(k1, k_resized)).to_equal(false)
+
+    it "verifies architecture, detail design, roadmap, and Carbon task artifacts cross-reference cleanly":
+        # @req REQ-UI-ENGINE2D-PLAN-004
+        step("verify architecture design and roadmap artifacts")
+
+        val arch_path = "doc/04_architecture/ui/engine2d_metal_pure_simple_directx_architecture.md"
+        val design_path = "doc/05_design/ui/pure_simple_2d_and_directx_backends.md"
+        val roadmap_path = "doc/03_plan/ui/pure_simple_2d_directx_metal_roadmap.md"
+        val tasks_path = "doc/03_plan/agent_tasks/pure_simple_2d_directx_metal_backends.md"
+
+        expect(file_exists(arch_path)).to_equal(true)
+        expect(file_exists(design_path)).to_equal(true)
+        expect(file_exists(roadmap_path)).to_equal(true)
+        expect(file_exists(tasks_path)).to_equal(true)
+
+        val arch_text = read_file(arch_path)
+        expect(arch_text).to_contain("DrawIrRenderTarget")
+        expect(arch_text).to_contain("scalar_oracle")
+        expect(arch_text).to_contain("CAMetalLayer")
+        expect(arch_text).to_contain("spl_directx.dll")
+        expect(arch_text).to_contain("P4a")
+
+        val design_text = read_file(design_path)
+        expect(design_text).to_contain("DirectXSession")
+        expect(design_text).to_contain("DirectXDrawIrRenderTarget")
+        expect(design_text).to_contain("SoftwareDrawIrRenderTarget")
+        expect(design_text).to_contain("FONT_ATLAS_COMPOSITE_HLSL")
+        expect(design_text).to_contain("rt_engine2d_simd_mask_src_over_u32")
+
+        val roadmap_text = read_file(roadmap_path)
+        expect(roadmap_text).to_contain("Phase 0")
+        expect(roadmap_text).to_contain("Phase 3")
+        expect(roadmap_text).to_contain("Carbon-PS2D-Core")
+        expect(roadmap_text).to_contain("Carbon-DX-SFFI-HLSL")
+
+        val tasks_text = read_file(tasks_path)
+        expect(tasks_text).to_contain("Carbon-PS2D-Core")
+        expect(tasks_text).to_contain("Carbon-PS2D-Glass-Text")
+        expect(tasks_text).to_contain("Carbon-DX-SFFI-HLSL")
+        expect(tasks_text).to_contain("Carbon-DX-DrawIR-Swapchain")
+        expect(tasks_text).to_contain("Carbon-GUI-Web-Showcase-Parity")
+        expect(tasks_text).to_contain("ComputeSessionKind.directx()")

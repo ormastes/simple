@@ -5,14 +5,8 @@
 # compiler.* modules.
 
 use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jo3, escape_json, find_simple_binary, clean_command_output, strip_ansi, make_tool_result, make_tool_error, jsonrpc_result, _char_at, _char_len, _slice_text, _is_ws}
-use app.io.minimal_runtime_ops.{env_get, file_exists, process_run_bounded, time_now_unix_micros}
+use app.io.minimal_runtime_ops.{env_get, file_exists, file_read_text, is_interpreter_runtime, process_run_bounded, time_now_unix_micros}
 use .lsp_command_metrics.{lsp_note_command_start}
-
-@unsafe(reason: "read source and admitted batch cache without importing heavy std.io_runtime graph", capabilities: [ffi])
-extern fn rt_file_read_text(path: text) -> text?
-
-@unsafe(reason: "detect interpreted source-wrapper execution so diagnostics avoids nested CLI check deadlock", capabilities: [ffi])
-extern fn rt_is_interpreter_runtime() -> bool
 
 pub struct LspPerfCostPayloadV1:
     expression: text = ""
@@ -138,15 +132,13 @@ fn _lsp_diag_timeout_ms() -> i64:
 fn _lsp_diag_capture_bytes() -> i64:
     1024 * 1024
 
-@unsafe(reason: "bounded text read via runtime file primitive after file_exists check", capabilities: [ffi])
 fn _lsp_read_file_safe(path: text) -> text:
     if path == "" or not file_exists(path):
         return ""
-    rt_file_read_text(path) ?? ""
+    file_read_text(path)
 
-@unsafe(reason: "query runtime mode flag to avoid nested CLI check delegate deadlock in source mode", capabilities: [ffi])
 fn _lsp_is_interpreter_mode() -> bool:
-    rt_is_interpreter_runtime()
+    is_interpreter_runtime()
 
 fn _hex_nibble(n: i64) -> text:
     val v = n & 15
@@ -334,7 +326,7 @@ fn _digit_val_local(ch: text) -> i64:
     if ch == "7": return 7
     if ch == "8": return 8
     if ch == "9": return 9
-    -1
+    return -1
 
 fn _parse_int_or_default(raw: text, fallback: i64) -> i64:
     val t = raw.trim()
@@ -1938,18 +1930,25 @@ pub fn lsp_collect_structured_diagnostics_v1(
     val binary = if check_binary == "": find_simple_binary() else: check_binary
     val source_mode = check_binary == "" and _lsp_detect_source_mode(binary)
     val plan = lsp_build_diagnostics_command_v1(binary, file, source_mode)
+    val start_micros = time_now_unix_micros()
     lsp_note_command_start()
     var (stdout, stderr, code) = process_run_bounded(
         plan.binary, plan.args, plan.timeout_ms, _lsp_diag_capture_bytes()
     )
     if not source_mode and (code == 1 or code == 2) and (stdout.contains("unknown option") or stderr.contains("unknown option")):
-        lsp_note_command_start()
-        val retry = process_run_bounded(
-            plan.binary, ["check", "--format=json", file], plan.timeout_ms, _lsp_diag_capture_bytes()
-        )
-        stdout = retry.0
-        stderr = retry.1
-        code = retry.2
+        val elapsed_ms = (time_now_unix_micros() - start_micros) / 1000
+        val remaining_ms = if elapsed_ms > 0: plan.timeout_ms - elapsed_ms else: plan.timeout_ms
+        if remaining_ms > 0:
+            lsp_note_command_start()
+            val retry = process_run_bounded(
+                plan.binary, ["check", "--format=json", file], remaining_ms, _lsp_diag_capture_bytes()
+            )
+            stdout = retry.0
+            stderr = retry.1
+            code = retry.2
+        else:
+            code = -1
+            stderr = "[TIMEOUT: Process killed after " + str(plan.timeout_ms) + "ms]"
     val source_content = _lsp_read_file_safe(file)
     lsp_envelope_from_command_output_v1(
         file, source_content, snapshot_hash, policy_digest,

@@ -22,3 +22,49 @@
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially fixed / stage-4 qualification pending per in-file status; owner: lint lane.
+
+## 2026-11-29 p3we lane — BLOCKED
+
+Remaining work (route wildcard-import/export leaves through the parsed adapter) requires a fresh
+Stage 4 binary qualification, which is unavailable on this host. Status unchanged: open.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **VERIFIED PARTIALLY FIXED / KEPT OPEN**.
+- **Source check (`src/compiler/90.tools/lint/_LintMain/entry_and_fixes.spl`):**
+  - `lint_cli_append_parsed_results` already wires `check_argument_count` (`ARG001`/`ARG002`), `check_collection_patterns` (`COLL001-008`), `check_stub_impl` (`STUB001`/`STUB002`), `check_required_comment` (`REQC00x`), `check_star_export_file` (`W0407`), `check_wide_public_file` (`W0404`), `check_semantic_api_decls_for_package` (`primitive_api`), and `check_option_me_call_source`.
+  - Per `test/01_unit/compiler/lint/lint_cli_star_export_contract_check.spl`, `W0406` (`star_import`) stays owned by the EasyFix rule (`lint_star_import.spl`) rather than adding a duplicate parsed `W0406`.
+- **Blocker:** No Stage 4 `bin/release/` binary is available in this seed-only worktree (`bin/simple` is interim seed `f43f68c218e`; direct `SIMPLE_LIB=src bin/simple test/01_unit/compiler/lint/lint_cli_star_export_contract_check.spl` aborted with `error: called unwrap on None` / exit 134 under seed aggregate typing).
+- **Status:** `open` -> `open` (shard `doc/08_tracking/bug/db/simple_lint_ast_rules_unwired_2026-07-19.sdn` created and sealed; pending Stage 4 binary qualification).
+
+## 2026-11-30 lane p3-y2: rules fire end to end; status is verification pending
+
+Binary: a seed freshly built from `work/p3-y2-20261130`
+(`cargo build --release --bin simple`, copied to `C:/dev/lanes/p3-y2-simple.exe`).
+It reports `[engine-demotion] reason=lint-jit-parity-unproven` and runs
+`src/app/cli/lint_entry.spl` interpreted. It is **not** a Stage 4 pure-Simple
+binary.
+
+Fixture: `C:/dev/lanes/p3-y2-scratch/lint_probe.spl`. It contains a star import,
+a star export, a zero-parameter function returning `0`, and an
+`out = out + [x]` loop. Command: `simple lint <fixture>`, which took 8m21s on
+this host.
+
+```
+1:0  warning[W0406]  wildcard import 'use std.common.text.*'
+2:0  warning[W0407]  wildcard export — prefer explicit named exports
+4:0  error[STUB002]  trivial default integer (0) return (possible stub)
+16:0 warning[COLL001] array concat in loop (O(n^2))
+2:0  error[export_outside_init]
+Found 2 error(s), 3 warning(s)
+```
+
+So the production CLI path does run the parsed semantic leaves this record
+named: STUB002, COLL001, and the wildcard import/export pair. The "remaining
+fix" (wildcard leaves through the CLI) shows up at runtime. W0406 comes from the
+EasyFix owner and W0407 from `check_star_export_file`.
+
+Not exercised: ARG001/ARG002 (parameter-count threshold). The fixture had a
+call-arity mismatch, which is not what ARG001 checks, so it gives no evidence
+either way. Kept as **fix-implemented-verification-pending**, because Stage 4
+qualification is still the unmet acceptance bar.

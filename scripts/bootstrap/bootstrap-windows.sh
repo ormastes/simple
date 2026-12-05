@@ -15,10 +15,10 @@ repo_root="$(cd "${script_dir}/../.." && pwd)"
 if [ "$#" -eq 0 ] && [ -t 0 ] && [ "${CI:-}" != "true" ] && [ "${SIMPLE_NONINTERACTIVE:-0}" != "1" ]; then
   cat >&2 <<'EOF_DEPRECATED'
 DEPRECATED: Do not use scripts/bootstrap/bootstrap-windows.sh interactively without arguments for Phase 3/4 builds.
-Use 'scripts/bootstrap/build-phase3-phase4.sh' (or 'scripts/bootstrap/build-phase3-phase4.bat' on Windows; default --win-config=mingw):
-  Default / phased shard build: sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=shard
-  File-based parallel build:    sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file
-  Phase 4 (release + xray):     sh scripts/bootstrap/build-phase3-phase4.sh --phase=p4
+Use 'scripts/bootstrap/build-phase3-phase4.shs' (or 'scripts/bootstrap/build-phase3-phase4.bat' on Windows; default --win-config=mingw):
+  Default / phased shard build: sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=shard
+  File-based parallel build:    sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=file
+  Phase 4 (release + xray):     sh scripts/bootstrap/build-phase3-phase4.shs --phase=p4
   Windows (mingw default):      scripts\bootstrap\build-phase3-phase4.bat --win-config=mingw --phase=p3
 EOF_DEPRECATED
   printf 'Press Enter to return...' >&2
@@ -81,7 +81,7 @@ if [ "${win_path_check}" -eq 1 ]; then
   fi
   printf 'PATH_ACTION|script=bootstrap-windows.sh|platform=windows|cpu=%s|win_config=%s|phase=init|step=windows-toolchain-select|compile_mode=%s|link_mode=dynlib|xray=0|release=0|status=ALIVE\n' \
     "${win_cpu}" "${resolved_win_cfg}" "${win_cmode}"
-  win_sub_out=$(sh "${script_dir}/build-phase3-phase4.sh" --path-check --win-config="${resolved_win_cfg}" --compile-mode="${win_cmode}" --simulate-host="windows-${win_cpu}")
+  win_sub_out=$(sh "${script_dir}/build-phase3-phase4.shs" --path-check --win-config="${resolved_win_cfg}" --compile-mode="${win_cmode}" --simulate-host="windows-${win_cpu}")
   printf '%s\n' "${win_sub_out}"
   win_sub_cnt=$(printf '%s\n' "${win_sub_out}" | awk '/^PATH_ACTION\|/ { n++ } END { print n + 0 }')
   win_total_cnt=$((win_sub_cnt + 1))

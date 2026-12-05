@@ -1,0 +1,58 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_write, dir_create}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.alloc_bounds.{ScvAllocTracker, scv_alloc_tracker_new, scv_alloc_tracker_charge, SCV_MAX_OBJECT_BYTES}
+use std.scv.store.{scv_init_repo, scv_current_op, scv_write_tree_object, scv_write_commit, scv_write_operation, scv_write_text, scv_new_change, scv_checkpoint_alloc_charge, scv_new_change_alloc_charge}
+use std.scv.core.{scv_workspace_path, scv_state_private}
+use std.scv.stabilize.{scv_checkpoint}
+
+fn _alloc_fixture(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_alloc_unit_{label}_{current_time_ms()}"
+    if file_exists(root):
+        dir_remove(root, true)
+    expect(dir_create(root, true)).to_equal(true)
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+describe "SCV cumulative alloc bounds tracker":
+    it "tracks cumulative charges and fails closed when budget is exceeded":
+        val tracker = scv_alloc_tracker_new("op", 1000)
+        expect(scv_alloc_tracker_charge(tracker, "part1", 400)).to_equal("")
+        expect(tracker.used).to_equal(400)
+        expect(tracker.charge_count).to_equal(1)
+
+        expect(scv_alloc_tracker_charge(tracker, "part2", 600)).to_equal("")
+        expect(tracker.used).to_equal(1000)
+        expect(tracker.charge_count).to_equal(2)
+
+        val over = scv_alloc_tracker_charge(tracker, "part3", 1)
+        expect(over).to_contain("ERROR scv allocation bound exceeded: op/part3")
+        expect(tracker.used).to_equal(1000)
+        expect(tracker.charge_count).to_equal(2)
+
+        val neg = scv_alloc_tracker_charge(tracker, "bad", -5)
+        expect(neg).to_contain("ERROR scv allocation bound: op/bad negative request")
+        expect(tracker.used).to_equal(1000)
+
+    it "rejects oversized cumulative checkpoint and new-change charges":
+        val half = SCV_MAX_OBJECT_BYTES / 2
+        expect(scv_checkpoint_alloc_charge([half, half], 0)).to_equal("")
+        expect(scv_checkpoint_alloc_charge([half, half], 1)).to_contain("ERROR scv allocation bound exceeded")
+        expect(scv_new_change_alloc_charge(half, half, 1)).to_contain("ERROR scv allocation bound exceeded")
+        expect(scv_new_change_alloc_charge(128, 64, 128)).to_equal("")
+
+    it "routes scv_new_change and scv_checkpoint through alloc bounds on a real repo":
+        val root = _alloc_fixture("hooks")
+        val tree = scv_write_tree_object(root, [])
+        val c1 = scv_write_commit(root, "", tree, scv_state_private())
+        val op1 = scv_write_operation(root, scv_current_op(root), c1, "base")
+        expect(op1.starts_with("ERROR")).to_equal(false)
+
+        val nc = scv_new_change(root)
+        expect(nc).to_start_with("new-change change_")
+        val ck = scv_checkpoint(root)
+        expect(ck).to_start_with("checkpoint checkpoint_")
+        dir_remove(root, true)

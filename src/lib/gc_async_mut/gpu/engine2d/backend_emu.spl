@@ -32,7 +32,7 @@ export use std.gc_async_mut.gpu.engine2d.backend_emu_math.{
     _emu_overlay_ch, _emu_sin_approx, _emu_cos_approx, _emu_sort_i32
 }
 export use std.gc_async_mut.gpu.engine2d.backend_emu_adv.{
-    emu_draw_image_scaled, emu_draw_image_scaled_blend, emu_draw_image_blend, emu_draw_blur_rect, emu_draw_shadow_rect, _emu_shadow_profile,
+    emu_draw_image_scaled, emu_draw_image_scaled_blend, emu_draw_image_blend, emu_draw_blur_rect, emu_draw_shadow_rect,
     emu_draw_image_transform, emu_draw_rect_blend_mode
 }
 
@@ -101,19 +101,59 @@ fn _emu_stamp_run(mut core: RenderBackend, x0: i32, y0: i32, x1: i32, y1: i32, c
     core.draw_rect_filled(left.to_i32(), top.to_i32(),
                          (right - left).to_i32(), (bottom - top).to_i32(), color)
 
-# Flush one constant-x segment of the 8-way symmetric midpoint circle: the
-# four (cx +- x, cy +- y) points form VERTICAL runs at a constant column and
-# the four (cx +- y, cy +- x) points form HORIZONTAL runs at a constant row.
-fn _emu_circle_flush(mut core: RenderBackend, cx: i32, cy: i32, x: i32, y0: i32, y1: i32, color: u32):
-    val n = y1 - y0 + 1
-    core.draw_rect_filled(cx + x, cy + y0, 1, n, color)
-    core.draw_rect_filled(cx - x, cy + y0, 1, n, color)
-    core.draw_rect_filled(cx + x, cy - y1, 1, n, color)
-    core.draw_rect_filled(cx - x, cy - y1, 1, n, color)
-    core.draw_rect_filled(cx + y0, cy + x, n, 1, color)
-    core.draw_rect_filled(cx - y1, cy + x, n, 1, color)
-    core.draw_rect_filled(cx + y0, cy - x, n, 1, color)
-    core.draw_rect_filled(cx - y1, cy - x, n, 1, color)
+# reason: pixel coordinates in the same i32 surface space as every draw_* call on RenderBackend
+@allow(primitive_api)
+pub fn emu_circle_outline_spans(cx: i32, cy: i32, r: i32) -> [i32]:
+    """The midpoint circle outline (r > 0) as packed runs, in painter order.
+
+    `out[4k..4k+4]` is x, y, w, h of run k. y advances by exactly 1 every
+    iteration while x holds constant across a run of them, so each
+    constant-x segment gives 8 runs: the four (cx +- x, cy +- y) points form
+    VERTICAL runs at a constant column and the four (cx +- y, cy +- x) points
+    form HORIZONTAL runs at a constant row. `emu_draw_circle` paints these one
+    rect at a time; the Vulkan backend paints them as one rect list.
+    """
+    var segs: [i32] = []
+    var x: i32 = r
+    var y: i32 = 0
+    var d: i32 = 1 - r
+    var y0: i32 = 0
+    var y_last: i32 = -1
+    while x >= y:
+        y_last = y
+        val x_cur = x
+        y = y + 1
+        if d < 0:
+            d = d + 2 * y + 1
+        else:
+            x = x - 1
+            d = d + 2 * (y - x) + 1
+        if x != x_cur:
+            segs.push(x_cur)
+            segs.push(y0)
+            segs.push(y_last)
+            y0 = y
+    if y_last >= y0:
+        segs.push(x)
+        segs.push(y0)
+        segs.push(y_last)
+    var out: [i32] = []
+    var s: i64 = 0
+    while s + 2 < segs.len().to_i64():
+        val sx = segs[s]
+        val sy0 = segs[s + 1]
+        val sy1 = segs[s + 2]
+        val n = sy1 - sy0 + 1
+        out.push(cx + sx); out.push(cy + sy0); out.push(1); out.push(n)
+        out.push(cx - sx); out.push(cy + sy0); out.push(1); out.push(n)
+        out.push(cx + sx); out.push(cy - sy1); out.push(1); out.push(n)
+        out.push(cx - sx); out.push(cy - sy1); out.push(1); out.push(n)
+        out.push(cx + sy0); out.push(cy + sx); out.push(n); out.push(1)
+        out.push(cx - sy1); out.push(cy + sx); out.push(n); out.push(1)
+        out.push(cx + sy0); out.push(cy - sx); out.push(n); out.push(1)
+        out.push(cx - sy1); out.push(cy - sx); out.push(n); out.push(1)
+        s = s + 3
+    out
 
 # Flush one constant-y segment of the midpoint ellipse (region 1: x advances
 # every iteration) as four horizontal runs.
@@ -264,32 +304,14 @@ fn emu_draw_circle(mut core: RenderBackend, cx: i32, cy: i32, r: i32, color: u32
         core.draw_rect_filled(cx, cy, 1, 1, color)
         return
 
-    # Identical midpoint recurrence; only the OUTPUT is batched. y advances by
-    # exactly 1 every iteration while x holds constant across a run of them, so
-    # each constant-x segment contributes one vertical run per (cx +- x, cy +- y)
-    # family and one horizontal run per (cx +- y, cy +- x) family — 8 rects per
-    # segment instead of 8 dispatches per iteration. Pixel set is unchanged.
-    var x: i32 = r
-    var y: i32 = 0
-    var d: i32 = 1 - r
-    var y0: i32 = 0
-    var y_last: i32 = -1
-
-    while x >= y:
-        y_last = y
-        val x_cur = x
-        y = y + 1
-        if d < 0:
-            d = d + 2 * y + 1
-        else:
-            x = x - 1
-            d = d + 2 * (y - x) + 1
-        if x != x_cur:
-            _emu_circle_flush(core, cx, cy, x_cur, y0, y_last, color)
-            y0 = y
-
-    if y_last >= y0:
-        _emu_circle_flush(core, cx, cy, x, y0, y_last, color)
+    # Identical midpoint recurrence; only the OUTPUT is batched: 8 rects per
+    # constant-x segment instead of 8 dispatches per iteration. Pixel set is
+    # unchanged.
+    val spans = emu_circle_outline_spans(cx, cy, r)
+    var k: i64 = 0
+    while k + 3 < spans.len().to_i64():
+        core.draw_rect_filled(spans[k], spans[k + 1], spans[k + 2], spans[k + 3], color)
+        k = k + 4
 
 # ============================================================================
 # Circle Filled — Per-row exact distance test (Metal-exact)
@@ -1234,12 +1256,117 @@ fn _emu_lgs_threshold(t: i64, len_q16: i64) -> i64:
             lo = mid
     hi
 
+# One gradient blit carries at most this many pixels: few enough calls that a
+# backend paying per call (a Vulkan image composite is an upload and a
+# dispatch) is not charged once per row, bounded so a huge box never holds
+# more than one block of rows.
+val EMU_GRADIENT_BLIT_PX: i64 = 262144
+
+fn emu_linear_gradient_blit_rows(w: i32) -> i32:
+    """Rows of a `w` px wide gradient per blit (at least one)."""
+    if w <= 0:
+        return 1
+    val rows = EMU_GRADIENT_BLIT_PX / (w as i64)
+    if rows < 1: 1 else: rows as i32
+
+fn emu_linear_gradient_visible_rows(y: i32, h: i32, fb_h: i32) -> [i32]:
+    """[first, end) box rows of a box at `y`, `h` rows tall, that land on a
+    surface `fb_h` rows tall; [0, 0] when none does. The rest would be
+    clipped by the blit, so they are not evaluated."""
+    val first = if y < 0: 0 - y else: 0
+    val end = if fb_h - y < h: fb_h - y else: h
+    if end <= first:
+        return [0, 0]
+    [first, end]
+
+# Warm-frame memo of the runs size class (2026-12-01). A page repaints the
+# same gradient box every frame: html.html's 810 x 97 120deg header cost
+# ~170 ms of each warm interpreter frame (54 ms LUT + thresholds, 116 ms row
+# runs) for pixels that never change. The finished row blocks depend only on
+# the box size, its visible row window, the angle and the stops -- not on
+# x / y -- so a box with the same key replays its stored blocks. Entries are
+# immutable once stored (a block is never written after it is handed to the
+# backend) and the list is replaced in one assignment, so no lock is needed:
+# a racing writer can only drop an entry. Bounded by entry count and pixels.
+class EmuLinearGradientMemoEntry:
+    w: i32
+    h: i32
+    row0: i32
+    row1: i32
+    angle_deg: i32
+    colors: [u32]
+    positions: [i32]
+    blend: bool
+    block_ys: [i32]
+    block_rows: [i32]
+    blocks: [[u32]]
+
+val EMU_LGS_MEMO_MAX_ENTRIES: i64 = 4
+val EMU_LGS_MEMO_MAX_PX: i64 = 4194304
+var _emu_lgs_memo: [EmuLinearGradientMemoEntry] = []
+var _emu_lgs_memo_miss_count: i64 = 0
+
+fn _emu_linear_gradient_memo_misses() -> i64:
+    _emu_lgs_memo_miss_count
+
+fn _emu_lgs_memo_entry_px(entry: EmuLinearGradientMemoEntry) -> i64:
+    (entry.w as i64) * ((entry.row1 - entry.row0) as i64)
+
+# Replays a stored box at (x, y); false when no entry has this key.
+fn _emu_lgs_memo_replay(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, row0: i32, row1: i32, angle_deg: i32, colors: [u32], positions: [i32]) -> bool:
+    val memo = _emu_lgs_memo
+    for entry in memo:
+        if (entry.w == w and entry.h == h and entry.row0 == row0 and entry.row1 == row1 and
+            entry.angle_deg == angle_deg and entry.colors == colors and entry.positions == positions):
+            var i: i64 = 0
+            # cpu-lane-loop-ok: one blit per stored row block
+            while i < entry.blocks.len():
+                if entry.blend:
+                    core.draw_image_blend(x, y + entry.block_ys[i], w, entry.block_rows[i], entry.blocks[i])
+                else:
+                    core.draw_image(x, y + entry.block_ys[i], w, entry.block_rows[i], entry.blocks[i])
+                i = i + 1
+            return true
+    false
+
+fn _emu_lgs_memo_store(entry: EmuLinearGradientMemoEntry):
+    var total = _emu_lgs_memo_entry_px(entry)
+    if total > EMU_LGS_MEMO_MAX_PX:
+        return
+    val memo = _emu_lgs_memo
+    # Keep the newest entries that fit beside this one.
+    var keep_from: i64 = memo.len()
+    # cpu-lane-loop-ok: walks the bounded memo list, newest first
+    while keep_from > 0 and memo.len() - keep_from + 1 < EMU_LGS_MEMO_MAX_ENTRIES and total + _emu_lgs_memo_entry_px(memo[keep_from - 1]) <= EMU_LGS_MEMO_MAX_PX:
+        total = total + _emu_lgs_memo_entry_px(memo[keep_from - 1])
+        keep_from = keep_from - 1
+    var kept: [EmuLinearGradientMemoEntry] = []
+    var at = keep_from
+    # cpu-lane-loop-ok: copies the kept tail of the bounded memo list
+    while at < memo.len():
+        kept.push(memo[at])
+        at = at + 1
+    kept.push(entry)
+    _emu_lgs_memo = kept
+
 fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, colors: [u32], positions_permille: [i32], angle_deg: i32):
     if w <= 0 or h <= 0 or colors.len() == 0:
         return
     if colors.len() == 1 or positions_permille.len() != colors.len():
         core.draw_rect_filled(x, y, w, h, colors[0])
         return
+    val visible = emu_linear_gradient_visible_rows(y, h, core.height())
+    if visible[1] <= visible[0]:
+        return
+    # The runs size class (`use_runs` below) replays a memoized box.
+    val memo_class = (w as i64) * (h as i64) >= 65536
+    if memo_class:
+        if _emu_lgs_memo_replay(core, x, y, w, h, visible[0], visible[1], angle_deg, colors, positions_permille):
+            return
+        _emu_lgs_memo_miss_count = _emu_lgs_memo_miss_count + 1
+    var memo_ys: [i32] = []
+    var memo_rows: [i32] = []
+    var memo_blocks: [[u32]] = []
     val sc = if angle_deg >= 1000: gradient_corner_dir_q16(angle_deg, w, h) else: _emu_gradient_sin_cos_q16(angle_deg)
     val s = sc[0]
     val c = sc[1]
@@ -1293,12 +1420,20 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
     var pat_slot: [i32] = [-1; if use_runs: nth + 1 else: 0]
     var pats: [[u32]] = []
     val two_s = 2 * s
-    var py: i32 = 0
-    # cpu-lane-loop-ok: N-stop linear gradient scanline walk: one iteration per row of the rect
-    while py < h:
+    val blit_rows = emu_linear_gradient_blit_rows(w)
+    var block: [u32] = []
+    var block_y: i32 = visible[0]
+    var block_rows: i32 = 0
+    var py: i32 = visible[0]
+    # cpu-lane-loop-ok: N-stop linear gradient scanline walk: one iteration per in-surface row of the rect
+    while py < visible[1]:
+        if block_rows == 0:
+            # A fresh block each time: a batching backend may keep the array.
+            block_y = py
+            block_rows = if visible[1] - py < blit_rows: visible[1] - py else: blit_rows
+            block = [0u32; (w as i64) * (block_rows as i64)]
         val dy2 = (2 * py + 1 - h) as i64
         val row_t = 0 - dy2 * c
-        # A fresh row each time: a batching backend may keep the array.
         var row: [u32] = [0u32; w]
         var px: i32 = 0
         if use_runs:
@@ -1354,7 +1489,7 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
                 if px >= w:
                     break
                 j = if s > 0: j + 1 else: j - 1
-        # cpu-lane-loop-ok: N-stop linear gradient per-pixel column walk; the row is emitted as ONE image blit
+        # cpu-lane-loop-ok: N-stop linear gradient per-pixel column walk; the row joins its block's ONE image blit
         while px < w:
             val dx2 = (2 * px + 1 - w) as i64
             var t16 = 32768 + (dx2 * s + row_t) * 32768 / len_q16
@@ -1364,11 +1499,23 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
                 t16 = 65536
             row[px] = if use_lut: lut[(t16 / 64) as i32] else: _emu_gradient_color_at_q16(colors, positions_permille, (t16 / 64) * 64)
             px = px + 1
-        if any_alpha:
-            core.draw_image_blend(x, y + py, w, 1, row)
-        else:
-            core.draw_image(x, y + py, w, 1, row)
+        block.write_span(row, ((py - block_y) as i64) * (w as i64), 0, w as i64)
         py = py + 1
+        if py - block_y == block_rows:
+            if memo_class:
+                memo_ys.push(block_y)
+                memo_rows.push(block_rows)
+                memo_blocks.push(block)
+            if any_alpha:
+                core.draw_image_blend(x, y + block_y, w, block_rows, block)
+            else:
+                core.draw_image(x, y + block_y, w, block_rows, block)
+            block_rows = 0
+    if memo_class:
+        _emu_lgs_memo_store(EmuLinearGradientMemoEntry(
+            w: w, h: h, row0: visible[0], row1: visible[1], angle_deg: angle_deg,
+            colors: colors, positions: positions_permille, blend: any_alpha,
+            block_ys: memo_ys, block_rows: memo_rows, blocks: memo_blocks))
 
 fn emu_draw_radial_gradient_stops(mut core: RenderBackend, cx: i32, cy: i32, r: i32, colors: [u32], positions_permille: [i32]):
     if colors.len() == 0:

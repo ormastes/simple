@@ -22,14 +22,16 @@
 # ON for the bootstrap path (`SIMPLE_BOOTSTRAP=1`), OFF for ordinary
 # interactive runs. Either flag overrides the default in both directions.
 
-use std.test_runner.test_runner_types.{TestExecutionMode, TestLevel, TestOptions}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestLevel, TestOptions}
+use std.nogc_sync_mut.test_runner.test_config.{TestConfig}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use compiler.common.assurance.policy_names.{normalize_profile_name, valid_profile_names_help}
 
 use std.io_runtime.{file_exists}
 use std.common.convert.{try_parse_in_range}
 use std.nogc_sync_mut.test_runner.resource_policy.{test_default_max_procs, test_max_procs_value_valid}
-use std.test_runner.native_compile_contract.{native_test_source_roots_error}
-use std.test_runner.native_compile_contract.{native_test_library_mode_error, native_test_library_lanes_error, native_test_library_resume_error}
+use std.nogc_sync_mut.test_runner.native_compile_contract.{native_test_source_roots_error}
+use std.nogc_sync_mut.test_runner.native_compile_contract.{native_test_library_mode_error, native_test_library_lanes_error, native_test_library_resume_error}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1}
 use std.common.float_class_pure.{is_inf_f64}
 
@@ -125,8 +127,21 @@ fn _test_arg_has_empty_equals_value(arg: text) -> bool:
         arg == "--sdoctest-env=" or arg == "--mode=" or
         arg == "--native-backend=" or arg == "--native-source=" or
         arg == "--timeout=" or arg == "--seed=" or arg == "--format=" or
-        arg == "--compiler="
+        arg == "--compiler=" or arg == "--arch="
     )
+
+fn _is_valid_test_arch(value: text) -> bool:
+    if value == "x86_64" or value == "x86_32" or value == "i686":
+        return true
+    if value == "arm64" or value == "aarch64" or value == "arm32" or value == "armv7":
+        return true
+    if value == "riscv64" or value == "riscv64gc" or value == "riscv32" or value == "riscv32imac":
+        return true
+    if value == "all":
+        return true
+    if value.starts_with("simpleos-") or value.ends_with("-simpleos") or value.ends_with("-unknown-simpleos"):
+        return true
+    false
 
 pub fn test_args_validation_error(args: [text]) -> text:
     val library_policy = library_mode_parse_args_v1(args)
@@ -148,7 +163,7 @@ pub fn test_args_validation_error(args: [text]) -> text:
             arg == "--sdoctest-env" or arg == "--tag" or arg == "--format" or
             arg == "--mode" or arg == "--native-backend" or arg == "--native-source" or arg == "--library-mode" or
             arg == "--timeout" or arg == "--seed" or
-            arg == "--profile" or arg == "--compiler"
+            arg == "--profile" or arg == "--compiler" or arg == "--arch"
         )
         if needs_value:
             if i + 1 >= args.len():
@@ -175,9 +190,18 @@ pub fn test_args_validation_error(args: [text]) -> text:
                 return "invalid value for --profile: {value} (valid: {valid_profile_names_help()})"
             if arg == "--native-backend" and value != "llvm" and value != "cranelift":
                 return "invalid value for --native-backend: {value} (expected llvm or cranelift)"
+            if arg == "--arch" and not _is_valid_test_arch(value):
+                return "invalid value for --arch: {value}"
             if arg == "--native-source":
                 native_source_roots.push(value)
             i = i + 2
+            continue
+
+        if arg.starts_with("--arch=") and arg != "--arch=":
+            val arch_value = arg.substring(7)
+            if not _is_valid_test_arch(arch_value):
+                return "invalid value for --arch: {arch_value}"
+            i = i + 1
             continue
 
         if library_mode != "" and arg.starts_with("--mode=") and arg != "--mode=native" and arg != "--mode=binary":
@@ -263,7 +287,7 @@ pub fn test_args_validation_error(args: [text]) -> text:
             arg == "--assert-ran" or arg == "--container-sequential" or
             arg == "--container-seq" or arg == "--self-protect" or
             arg == "--no-self-protect" or arg == "--resume" or
-            arg == "--parallel" or arg == "-p" or arg == "--sequential" or arg == "-s" or
+            arg == "--parallel" or arg == "-p" or arg == "--sequential" or arg == "-s" or arg == "--no-parallel" or
             arg == "--closure-warnings" or arg == "--ci" or arg == "--fuzz" or
             arg == "--fuzz-differential" or arg == "--no-shrink" or arg == "--chaos" or
             arg == "--deploy" or arg == "--deploy-upgrade" or arg == "--security" or
@@ -289,7 +313,8 @@ pub fn test_args_validation_error(args: [text]) -> text:
             arg.starts_with("--session-kind=") or arg.starts_with("--max-sessions=") or
             arg.starts_with("--session-reset=") or arg.starts_with("--sdoctest-env=") or
             arg.starts_with("--mode=") or arg.starts_with("--timeout=") or
-            arg.starts_with("--seed=") or arg.starts_with("--format=")
+            arg.starts_with("--seed=") or arg.starts_with("--format=") or
+            arg.starts_with("--arch=")
         )
         if not known and arg.starts_with("-"):
             return "unknown option: {arg}"
@@ -371,6 +396,8 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
     var mem_threshold = 75.0  # Stop at 75% RAM usage (= less than 25% free)
     var parallel = false
     var sequential = true
+    var sequential_explicit = false
+    var parallel_explicit = false
     var max_workers = 0
     var parallel_timeout = 300
     var closure_warnings = false
@@ -417,6 +444,7 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
     var batch_manifest = ""
     var batch_result = ""
     var profile = ""
+    var arch = ""
 
     var i = 0
     while i < args.len():
@@ -531,9 +559,13 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
         elif arg == "--parallel" or arg == "-p":
             parallel = true
             sequential = false
-        elif arg == "--sequential" or arg == "-s":
+            parallel_explicit = true
+            sequential_explicit = false
+        elif arg == "--sequential" or arg == "-s" or arg == "--no-parallel":
             sequential = true
             parallel = false
+            sequential_explicit = true
+            parallel_explicit = false
         elif arg == "--resource-limit":
             i = i + 1
             if i < args.len():
@@ -544,14 +576,50 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
             i = i + 1
             if i < args.len():
                 max_workers = args[i].to_int() ?? 0
+                if max_workers == 1:
+                    sequential = true
+                    parallel = false
+                    sequential_explicit = true
+                    parallel_explicit = false
+                elif max_workers > 1 and not sequential_explicit:
+                    parallel = true
+                    sequential = false
+                    parallel_explicit = true
         elif arg.starts_with("--max-workers="):
             max_workers = arg[14:].to_int() ?? 0
+            if max_workers == 1:
+                sequential = true
+                parallel = false
+                sequential_explicit = true
+                parallel_explicit = false
+            elif max_workers > 1 and not sequential_explicit:
+                parallel = true
+                sequential = false
+                parallel_explicit = true
         elif arg == "--threads" or arg == "-j":
             i = i + 1
             if i < args.len():
                 max_workers = args[i].to_int() ?? 0
+                if max_workers == 1:
+                    sequential = true
+                    parallel = false
+                    sequential_explicit = true
+                    parallel_explicit = false
+                elif max_workers > 1 and not sequential_explicit:
+                    parallel = true
+                    sequential = false
+                    parallel_explicit = true
         elif arg.starts_with("--threads="):
             max_workers = arg[10:].to_int() ?? 0
+            if max_workers == 1:
+                sequential = true
+                parallel = false
+                sequential_explicit = true
+                parallel_explicit = false
+            elif max_workers > 1 and not sequential_explicit:
+                parallel = true
+                sequential = false
+                parallel_explicit = true
         elif arg == "--parallel-timeout":
             i = i + 1
             if i < args.len():
@@ -754,6 +822,12 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
                 profile = normalize_profile_name(args[i])
         elif arg.starts_with("--profile="):
             profile = normalize_profile_name(arg.substring(10))
+        elif arg == "--arch":
+            i = i + 1
+            if i < args.len():
+                arch = args[i]
+        elif arg.starts_with("--arch="):
+            arch = arg.substring(7)
         elif not arg.starts_with("-"):
             # Accumulate every positional target. Previously this arm was
             # guarded by `and not path_explicit`, so the second and later
@@ -836,6 +910,8 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
         parallel: parallel,
         sequential: sequential,
         max_workers: max_workers,
+        sequential_explicit: sequential_explicit,
+        parallel_explicit: parallel_explicit,
         parallel_timeout: parallel_timeout,
         closure_warnings: closure_warnings,
         ci_mode: ci_mode,
@@ -876,7 +952,8 @@ pub fn parse_test_args(args: [text]) -> TestOptions:
         batch_size: batch_size,
         batch_manifest: batch_manifest,
         batch_result: batch_result,
-        profile: profile
+        profile: profile,
+        arch: arch
     )
 
 # =========================================================================
@@ -908,10 +985,69 @@ pub fn parse_f64(s: text) -> f64:
 
     if negative: -result else: result
 
+# reason: file count integer selects direct single-file vs multi-file parallel execution
+@allow(primitive_api)
+pub fn resolve_parallel_execution_options(options: TestOptions, file_count: i64) -> TestOptions:
+    """Resolve effective parallel vs serial execution mode for a test invocation.
+
+    Multi-file runs execute in parallel by default unless explicitly serialized via
+    --sequential, -s, --no-parallel, --container-sequential, or 1-worker limits.
+    Single-file runs (file_count <= 1) execute directly without pool spawn overhead.
+    """
+    var resolved = options
+    val explicit_serial = options.sequential_explicit or
+        options.container_sequential or options.max_workers == 1
+    if explicit_serial:
+        resolved.parallel = false
+        resolved.sequential = true
+        resolved.max_workers = 1
+        return resolved
+    if file_count <= 1:
+        resolved.parallel = false
+        resolved.sequential = true
+        return resolved
+    resolved.parallel = true
+    resolved.sequential = false
+    resolved
+
 pub fn _is_fork_available() -> bool:
     """Auto-detect fork availability. fork() is Linux-only.
     Uses /proc/stat existence check instead of spawning uname subprocess."""
     file_exists("/proc/stat")
+
+fn _args_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name or arg.starts_with(name + "="):
+            return true
+    false
+
+# Merge config/simple.test.sdn thresholds and env worker hints onto parsed
+# TestOptions without overriding explicit CLI flags or breaking parse_test_args([]) defaults.
+pub fn apply_test_host_config_defaults(options: TestOptions, config: TestConfig, args: [text]) -> TestOptions:
+    var updated = options
+    if not _args_has_flag(args, "--cpu-threshold") and config.cpu_threshold > 0.0:
+        updated.cpu_threshold = config.cpu_threshold
+    if not _args_has_flag(args, "--mem-threshold") and config.memory_threshold > 0.0:
+        updated.mem_threshold = config.memory_threshold
+    if not _args_has_flag(args, "--max-workers") and not _args_has_flag(args, "--threads") and not _args_has_flag(args, "-j"):
+        val env_w = (env_get("SIMPLE_TEST_MAX_WORKERS") ?? "").to_i64() ?? 0
+        if env_w > 0:
+            updated.max_workers = env_w
+            if env_w == 1:
+                updated.sequential = true
+                updated.parallel = false
+                updated.sequential_explicit = true
+                updated.parallel_explicit = false
+    if not _args_has_flag(args, "--resource-limit"):
+        val env_pct = (env_get("SIMPLE_TEST_RESOURCE_LIMIT_PCT") ?? "").to_i64() ?? 0
+        if env_pct > 0 and env_pct <= 100:
+            updated.resource_limit_pct = env_pct
+    if not updated.sequential_explicit and not _args_has_flag(args, "--sequential") and not _args_has_flag(args, "-s") and not _args_has_flag(args, "--no-parallel") and not _args_has_flag(args, "--parallel") and not _args_has_flag(args, "-p"):
+        if (env_get("SIMPLE_TEST_PARALLEL") ?? "") == "1":
+            updated.parallel = true
+            updated.sequential = false
+            updated.parallel_explicit = true
+    updated
 
 # =========================================================================
 # Exports

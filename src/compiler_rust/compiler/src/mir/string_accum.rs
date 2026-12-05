@@ -294,6 +294,9 @@ struct Plan {
     preheader: BlockId,
     /// Exit edges as (block inside loop, successor outside loop).
     exit_edges: Vec<(BlockId, BlockId)>,
+    /// Overwrite-drop `(old_load_idx, drop_idx)` inside `site_block`, emitted when
+    /// ownership lowering frees the previous accumulator string around the store.
+    overwrite_drop: Option<(usize, usize)>,
 }
 
 fn is_concat_call(inst: &MirInst) -> Option<(VReg, VReg, VReg)> {
@@ -364,7 +367,7 @@ fn match_loop(
     }
 
     // Scan the loop for the site and for every disqualifier.
-    let mut site: Option<(BlockId, usize, usize, usize, usize, TypeId, VReg, VReg, VReg)> = None;
+    let mut site: Option<(BlockId, usize, usize, usize, usize, TypeId, VReg, VReg, VReg, Option<(usize, usize, VReg)>)> = None;
     let mut loads_of: HashMap<usize, usize> = HashMap::new();
     let mut stores_of: HashMap<usize, usize> = HashMap::new();
 
@@ -394,7 +397,8 @@ fn match_loop(
                         // Try to match the triple starting here.
                         if site.is_none() {
                             if let Some(found) = match_site(block, i, *dest, *addr, *ty, l, &addr_of) {
-                                site = Some((bid, i, found.0, found.1, l, *ty, *dest, found.2, found.3));
+                                let overwrite = find_overwrite_drop(block, found.0, found.1, l, &addr_of);
+                                site = Some((bid, i, found.0, found.1, l, *ty, *dest, found.2, found.3, overwrite));
                             }
                         }
                     }
@@ -422,16 +426,22 @@ fn match_loop(
         }
     }
 
-    let (site_block, site_load, site_call, site_store, accum_local, accum_ty, v, c, piece) = site?;
+    let (site_block, site_load, site_call, site_store, accum_local, accum_ty, v, c, piece, overwrite) = site?;
 
-    // Rule 3: exactly one read and one write of the accumulator in the loop.
-    if loads_of.get(&accum_local) != Some(&1) || stores_of.get(&accum_local) != Some(&1) {
+    // Exclude the paired overwrite-drop Load (which reads the old string solely
+    // to pass it to `Drop` after `Store`) from the single-read count.
+    let expected_loads = if overwrite.is_some() { 2 } else { 1 };
+    // Rule 3: exactly one semantic read and one write of the accumulator in the loop.
+    if loads_of.get(&accum_local) != Some(&expected_loads) || stores_of.get(&accum_local) != Some(&1) {
         return None;
     }
 
-    // Rule 5: v and c are single-use, and neither is dropped.
+    // Rule 5: v, c, and (when present) overwrite's old value are single-use, and
+    // neither v nor c is dropped.
     let mut v_uses = 0usize;
     let mut c_uses = 0usize;
+    let mut old_uses = 0usize;
+    let old_v = overwrite.map(|(_, _, vreg)| vreg);
     for &bid in body.iter() {
         let block = &func.blocks[*idx.get(&bid)?];
         for inst in &block.instructions {
@@ -447,15 +457,18 @@ fn match_loop(
                 if used == c {
                     c_uses += 1;
                 }
+                if Some(used) == old_v {
+                    old_uses += 1;
+                }
             }
         }
         for used in block.terminator.uses() {
-            if used == v || used == c {
+            if used == v || used == c || Some(used) == old_v {
                 return None;
             }
         }
     }
-    if v_uses != 1 || c_uses != 1 {
+    if v_uses != 1 || c_uses != 1 || (old_v.is_some() && old_uses != 1) {
         return None;
     }
 
@@ -485,7 +498,39 @@ fn match_loop(
         piece,
         preheader,
         exit_edges,
+        overwrite_drop: overwrite.map(|(load_i, drop_i, _)| (load_i, drop_i)),
     })
+}
+
+/// Detect the ownership-lowering overwrite-drop pair (`Load old -> Store -> Drop old`)
+/// around a matched concat assignment on `local`.
+fn find_overwrite_drop(
+    block: &super::blocks::MirBlock,
+    call_i: usize,
+    store_i: usize,
+    local: usize,
+    addr_of: &HashMap<VReg, usize>,
+) -> Option<(usize, usize, VReg)> {
+    let mut found_load: Option<(usize, VReg)> = None;
+    for i in (call_i + 1)..store_i {
+        if let MirInst::Load { dest, addr, .. } = &block.instructions[i] {
+            if addr_of.get(addr) == Some(&local) {
+                if found_load.is_some() {
+                    return None;
+                }
+                found_load = Some((i, *dest));
+            }
+        }
+    }
+    let (load_i, old_v) = found_load?;
+    for i in (store_i + 1)..block.instructions.len() {
+        if let MirInst::Drop { value, .. } = &block.instructions[i] {
+            if *value == old_v {
+                return Some((load_i, i, old_v));
+            }
+        }
+    }
+    None
 }
 
 /// From a `Load` at `load_i`, find the concat `Call` and the `Store` back into
@@ -636,6 +681,14 @@ fn apply_plan(func: &mut MirFunction, plan: Plan) -> StringAccumStats {
         block
             .instructions
             .push(call_builder("rt_string_builder_push", vec![h0, s0], Some(seed_dest)));
+        if plan.overwrite_drop.is_some() {
+            // Ownership lowering dropped the overwritten seed on iteration 0;
+            // match that lifetime now that every loop exit overwrites `accum_local`.
+            block.instructions.push(MirInst::Drop {
+                value: s0,
+                ty: plan.accum_ty,
+            });
+        }
     }
     stats.pushes_emitted += 1;
 
@@ -655,8 +708,14 @@ fn apply_plan(func: &mut MirFunction, plan: Plan) -> StringAccumStats {
             .collect();
         // Remove high index first so the lower indices stay valid.
         let mut kill = vec![plan.site_load, plan.site_call, plan.site_store];
+        if let Some((old_load_i, drop_i)) = plan.overwrite_drop {
+            kill.push(old_load_i);
+            kill.push(drop_i);
+        }
         kill.extend(piece_drops.iter().copied());
         kill.sort_unstable();
+        kill.dedup();
+        let removed_before_store = kill.iter().filter(|&&k| k < plan.site_store).count();
         let mut moved_drops = Vec::new();
         for i in kill.iter().rev() {
             let removed = block.instructions.remove(*i);
@@ -671,9 +730,7 @@ fn apply_plan(func: &mut MirFunction, plan: Plan) -> StringAccumStats {
         // before its own argument was defined -- the JIT then read a stale
         // `vreg_values` entry carried over from the previous iteration and the
         // accumulation came out exactly one push short on every input.
-        // The store has the highest original index; every other removed
-        // instruction sat below it, so it lands at `store - (kill.len() - 1)`.
-        let at = plan.site_store - (kill.len() - 1);
+        let at = plan.site_store - removed_before_store;
         let mut replacement = vec![
             MirInst::LocalAddr {
                 dest: site_h_addr,
@@ -769,10 +826,22 @@ fn redirect_successor(func: &mut MirFunction, from: BlockId, old: BlockId, new: 
 mod tests {
     use super::*;
     use crate::test_helpers::parse_and_lower;
+    use std::sync::{Mutex, MutexGuard};
 
-    /// Lower real source through HIR to MIR (which runs this pass at the end of
-    /// `lower_module`) and count the builder calls in one function.
-    fn counts(source: &str, func_name: &str) -> (usize, usize, usize, usize) {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct KillSwitchGuard;
+    impl Drop for KillSwitchGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("SIMPLE_NO_STRING_BUILDER");
+        }
+    }
+
+    fn counts_unlocked(source: &str, func_name: &str) -> (usize, usize, usize, usize) {
         let hir = parse_and_lower(source);
         let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
         let func = mir
@@ -800,6 +869,13 @@ mod tests {
         (new_, push, finish, concat)
     }
 
+    /// Lower real source through HIR to MIR (which runs this pass at the end of
+    /// `lower_module`) and count the builder calls in one function.
+    fn counts(source: &str, func_name: &str) -> (usize, usize, usize, usize) {
+        let _guard = lock_env();
+        counts_unlocked(source, func_name)
+    }
+
     const ACCUM: &str = r#"
 fn build(n: i32) -> str:
     var s = ""
@@ -825,12 +901,10 @@ fn build(n: i32) -> str:
     /// The kill switch really disables it.
     #[test]
     fn env_kill_switch_leaves_the_concat_alone() {
-        // Serialised with the other env-reading tests by running in-process
-        // set/reset around a single lowering.
+        let _lock = lock_env();
         std::env::set_var("SIMPLE_NO_STRING_BUILDER", "1");
-        let got = std::panic::catch_unwind(|| counts(ACCUM, "build"));
-        std::env::remove_var("SIMPLE_NO_STRING_BUILDER");
-        let (new_, push, finish, concat) = got.expect("lowering must not panic");
+        let _env_reset = KillSwitchGuard;
+        let (new_, push, finish, concat) = counts_unlocked(ACCUM, "build");
         assert_eq!((new_, push, finish), (0, 0, 0));
         assert_eq!(concat, 1, "concat is left in place when disabled");
     }
@@ -898,6 +972,7 @@ fn build(a: str, b: str) -> str:
     ///   string-typed local after the rewrite.
     #[test]
     fn push_is_ordered_after_its_argument_and_slots_do_not_shift() {
+        let _lock = lock_env();
         let hir = parse_and_lower(ACCUM);
         let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
         let func = mir.functions.iter().find(|f| f.name.ends_with("build")).expect("build");
@@ -957,6 +1032,7 @@ fn build(n: i32, t: str) -> str:
         assert_eq!((new_, push, finish), (1, 2, 1), "the accumulation is still rewritten");
         assert_eq!(concat, 1, "only the piece's own concat remains");
 
+        let _lock = lock_env();
         let hir = parse_and_lower(src);
         let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
         let func = mir.functions.iter().find(|f| f.name.ends_with("build")).expect("build");
@@ -988,5 +1064,79 @@ fn build(n: i32, t: str) -> str:
             }
         }
         assert_eq!(checked, 1, "the fresh piece is dropped exactly once, after the push");
+    }
+
+    #[test]
+    fn overwrite_drop_loop_emits_builder_calls() {
+        let _lock = lock_env();
+        let mut func = MirFunction::new("build_owned".into(), TypeId::STRING, crate::mir::Visibility::Public);
+        func.locals.push(MirLocal {
+            name: "s".into(),
+            ty: TypeId::STRING,
+            kind: LocalKind::Local,
+            is_ghost: false,
+        });
+        func.locals.push(MirLocal {
+            name: "i".into(),
+            ty: TypeId::I64,
+            kind: LocalKind::Local,
+            is_ghost: false,
+        });
+        let b0 = func.entry_block;
+        let b1 = func.new_block();
+        let b2 = func.new_block();
+        let b3 = func.new_block();
+        let v0 = func.new_vreg();
+        let v1 = func.new_vreg();
+        let v2 = func.new_vreg();
+        let v3 = func.new_vreg();
+        let v4 = func.new_vreg();
+        let v5 = func.new_vreg();
+        let v6 = func.new_vreg();
+        let v7 = func.new_vreg();
+        let v8 = func.new_vreg();
+        let v9 = func.new_vreg();
+        let v10 = func.new_vreg();
+        // Preheader
+        func.block_mut(b0).unwrap().instructions = vec![
+            MirInst::ConstString { dest: v0, value: String::new() },
+            MirInst::LocalAddr { dest: v1, local_index: 0 },
+            MirInst::Store { addr: v1, value: v0, ty: TypeId::STRING },
+        ];
+        func.block_mut(b0).unwrap().terminator = Terminator::Jump(b1);
+        // Header
+        func.block_mut(b1).unwrap().instructions = vec![
+            MirInst::ConstBool { dest: v2, value: true },
+        ];
+        func.block_mut(b1).unwrap().terminator = Terminator::Branch { cond: v2, then_block: b2, else_block: b3 };
+        // Body with Load-old + Store-new + Drop-old
+        func.block_mut(b2).unwrap().instructions = vec![
+            MirInst::LocalAddr { dest: v3, local_index: 0 },
+            MirInst::Load { dest: v4, addr: v3, ty: TypeId::STRING },
+            MirInst::ConstString { dest: v5, value: "a".into() },
+            call_builder("rt_string_concat", vec![v4, v5], Some(v6)),
+            MirInst::LocalAddr { dest: v7, local_index: 0 },
+            MirInst::Load { dest: v8, addr: v7, ty: TypeId::STRING },
+            MirInst::Store { addr: v7, value: v6, ty: TypeId::STRING },
+            MirInst::Drop { value: v8, ty: TypeId::STRING },
+        ];
+        func.block_mut(b2).unwrap().terminator = Terminator::Jump(b1);
+        // Exit
+        func.block_mut(b3).unwrap().instructions = vec![
+            MirInst::LocalAddr { dest: v9, local_index: 0 },
+            MirInst::Load { dest: v10, addr: v9, ty: TypeId::STRING },
+        ];
+        func.block_mut(b3).unwrap().terminator = Terminator::Return(Some(v10));
+
+        let stats = apply_string_accumulation(&mut func);
+        assert_eq!(stats.loops_rewritten, 1);
+        assert_eq!(stats.pushes_emitted, 2);
+        let concat_left = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+            matches!(i, MirInst::Call { target, .. } if target.name() == "rt_string_concat")
+        });
+        assert!(!concat_left);
+        // Body must no longer contain Drop of the old overwritten value
+        let body_drops = func.block_mut(b2).unwrap().instructions.iter().filter(|i| matches!(i, MirInst::Drop { .. })).count();
+        assert_eq!(body_drops, 0);
     }
 }

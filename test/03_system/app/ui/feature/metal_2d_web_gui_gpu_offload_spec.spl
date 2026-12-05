@@ -1,0 +1,567 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/metal_resident_2d.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/gui_metal_scene_offload.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/layout/metal_execution_port.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/text/metal_line_break.spl 80%
+# @tag: system, ui, gpu, metal, resident, web, gui
+"""
+## Purpose and audience
+System specification for unified Apple Metal 2D, Web & GUI GPU offload.
+Verifies Engine2D resident-2D zero-rebuild/zero-framebuffer-readback arena,
+Web Metal layout/line-break admission & manager routing, GUI Column Arena V2
+zero-copy dirty-span extraction (`commit_copy_bytes == 0`), and live Apple M4
+Metal hardware execution when `SIMPLE_GPU_TEST=1` and Metal is ready.
+"""
+
+use std.spec.*
+use std.spec.decorators.*
+use std.spec.step
+use std.common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_GPU_FINISHED,
+    ENGINE2D_GPU_PHASE_QUEUED,
+    ENGINE2D_GPU_PHASE_REJECTED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL
+}
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_OFFLOAD_TICKET_MISMATCH_REASON,
+    MetalOffloadProfile,
+    MetalPlacementOrigin,
+    metal_offload_artifact,
+    metal_offload_default_binding,
+    metal_offload_receipt_strict_ok
+}
+use std.common.structural.layout.{
+    LayoutBoxConstraints,
+    LayoutExecutionRequest,
+    LayoutNodeSemantics,
+    LayoutWave,
+    layout_box,
+    layout_discover_islands,
+    layout_execution_profile,
+    layout_execution_request,
+    layout_fragment,
+    layout_length_px,
+    layout_line_box,
+    layout_node_semantics_default,
+    layout_overflow
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.*
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.adapter.{web_layout_framework_input}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.manager.{
+    web_layout_manager_should_use_metal,
+    web_layout_run_full_metal,
+    web_layout_run_incremental_metal
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.metal_execution_port.{
+    MetalLayoutExecutionPort,
+    web_metal_layout_default_artifact,
+    web_metal_layout_execute_with_provider,
+    web_metal_layout_execute_with_receipt,
+    web_metal_layout_execution_port,
+    web_metal_layout_execution_port_with_profile
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.text.metal_line_break.{
+    web_metal_line_break,
+    web_metal_line_break_default_artifact,
+    web_metal_line_break_for_profile,
+    web_metal_line_break_for_provider,
+    web_metal_line_break_with_receipt
+}
+use std.gc_async_mut.gpu.engine2d.gui_metal_scene_offload.{
+    gui_metal_collect_dirty_spans,
+    gui_metal_scene_default_artifact,
+    gui_metal_scene_offload_create,
+    gui_metal_words_checksum
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    ENGINE2D_METAL_CORE_CAPABILITIES,
+    ENGINE2D_METAL_RESIDENT_GATE_REASON,
+    engine2d_metal_resident_arena,
+    engine2d_metal_resident_device_ready,
+    engine2d_metal_resident_request,
+    engine2d_metal_resident_scene_identity,
+    engine2d_metal_resident_scene_payload,
+    engine2d_metal_resident_scene_proof_checksum,
+    engine2d_metal_resident_slice_run
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.ui.draw_ir_v3_direct_writer_v2.{
+    ui_scene_v2_commit,
+    ui_scene_v2_update_word,
+    ui_scene_v2_write_row
+}
+use std.nogc_sync_mut.ui.ui_scene_column_arena_v2.{
+    UI_SCENE_V2_OK,
+    UiSceneColumnArenaV2
+}
+
+fn metal_device_absent() -> bool:
+    if env_get("SIMPLE_GPU_TEST") != "1":
+        return true
+    not engine2d_metal_resident_device_ready()
+
+fn make_web_text_snapshot(generation: i64, text_val: text, exec_mode: text, advances: [i64]) -> WebLayoutSnapshot:
+    val fp = web_layout_style_fingerprint("i", "p", "c", "m", "l", "s", "f", "g")
+    val exec = layout_execution_profile(exec_mode, 1000, 1, 1, 24, 40, 1, 1, 1)
+    val d = layout_node_semantics_default("block")
+    val div_sem = LayoutNodeSemantics(
+        first_child_id: 2, next_sibling_id: 0, child_count: 1,
+        node_kind: "normal", display: "block",
+        box: LayoutBoxConstraints(
+            width: layout_length_px(48), height: layout_length_px(80),
+            min_width_px: d.box.min_width_px, max_width_px: d.box.max_width_px,
+            min_height_px: d.box.min_height_px, max_height_px: d.box.max_height_px,
+            border_box: d.box.border_box, padding: d.box.padding, border: d.box.border,
+            margin_left: d.box.margin_left, margin_top: d.box.margin_top,
+            margin_right: d.box.margin_right, margin_bottom: d.box.margin_bottom,
+            margin_auto_bits: d.box.margin_auto_bits,
+            gap_px: d.box.gap_px, row_gap_px: d.box.row_gap_px, column_gap_px: d.box.column_gap_px
+        ),
+        flex: d.flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+    )
+    val txt_sem = LayoutNodeSemantics(
+        first_child_id: 0, next_sibling_id: 0, child_count: 0,
+        node_kind: "normal", display: "block",
+        box: LayoutBoxConstraints(
+            width: layout_length_px(48), height: layout_length_px(64),
+            min_width_px: d.box.min_width_px, max_width_px: d.box.max_width_px,
+            min_height_px: d.box.min_height_px, max_height_px: d.box.max_height_px,
+            border_box: d.box.border_box, padding: d.box.padding, border: d.box.border,
+            margin_left: d.box.margin_left, margin_top: d.box.margin_top,
+            margin_right: d.box.margin_right, margin_bottom: d.box.margin_bottom,
+            margin_auto_bits: d.box.margin_auto_bits,
+            gap_px: d.box.gap_px, row_gap_px: d.box.row_gap_px, column_gap_px: d.box.column_gap_px
+        ),
+        flex: d.flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+    )
+    val nodes = [
+        WebLayoutNodeSnapshot(
+            id: 1, arena_index: 0, dom_route_id: 0, parent_id: 0,
+            tag: "div", profile_id: "block", formatting_boundary: true, layout_contained: false,
+            style: fp, text_content: "", font_family: "sans", font_size: 16, language: "",
+            text_metrics: WebLayoutResolvedTextMetrics(available: true, font_identity: "sans-16", advances: [], width: 0, line_height: 16),
+            semantics: div_sem, estimated_work: 1, text_measure_required: false
+        ),
+        WebLayoutNodeSnapshot(
+            id: 2, arena_index: 1, dom_route_id: 1, parent_id: 1,
+            tag: "#text", profile_id: "block", formatting_boundary: false, layout_contained: false,
+            style: fp, text_content: text_val, font_family: "sans", font_size: 16, language: "",
+            text_metrics: WebLayoutResolvedTextMetrics(available: true, font_identity: "sans-16", advances: advances, width: 176, line_height: 16),
+            semantics: txt_sem, estimated_work: 1, text_measure_required: false
+        )
+    ]
+    val boxes = [layout_box(1, 0, 0, 48, 80), layout_box(2, 0, 0, 48, 64)]
+    val frags = [
+        layout_fragment(1, 1, layout_box(1, 0, 0, 48, 80), "principal", 0),
+        layout_fragment(2, 2, layout_box(2, 0, 0, 48, 64), "principal", 0)
+    ]
+    val ovfs = [
+        layout_overflow(1, layout_box(1, 0, 0, 48, 80), 48, 80),
+        layout_overflow(2, layout_box(2, 0, 0, 48, 64), 48, 64)
+    ]
+    val lines = [
+        layout_line_box(2, 0, layout_box(2, 0, 0, 40, 16), 0, 5),
+        layout_line_box(2, 1, layout_box(2, 0, 16, 32, 16), 6, 10),
+        layout_line_box(2, 2, layout_box(2, 0, 32, 40, 16), 11, 16),
+        layout_line_box(2, 3, layout_box(2, 0, 48, 40, 16), 17, 22)
+    ]
+    WebLayoutSnapshot(
+        contract_version: WEB_LAYOUT_CONTRACT_VERSION,
+        generation: generation,
+        viewport_fingerprint: "320x240",
+        nodes: nodes,
+        text_requests: [],
+        text_results: [],
+        viewport_width: 320,
+        viewport_height: 240,
+        grid_tracks: [],
+        retained_boxes: [],
+        retained_fragments: [],
+        retained_line_boxes: [],
+        retained_overflows: [],
+        oracle_boxes: boxes,
+        oracle_fragments: frags,
+        oracle_line_boxes: lines,
+        oracle_overflows: ovfs,
+        dependencies: [],
+        execution: exec,
+        fixed_point_cap: 4
+    )
+
+describe "Unified Apple Metal 2D, Web & GUI GPU Offload":
+    # @manual: show
+    it "runs Engine2D Metal resident-2D arena with zero semantic rebuilds on unchanged frames":
+        # @req REQ-MTL-2D-001
+        step("Validate SOSIX binding, MetalMsl artifact, and PX-07 profile admission")
+        val rows = [11u64, 22u64, 33u64, 44u64]
+        val payload = engine2d_metal_resident_scene_payload([0x0102030405060708u64])
+        expect(payload.len()).to_equal(8)
+        expect(payload[0]).to_equal(0x08u8)
+        expect(payload[7]).to_equal(0x01u8)
+
+        val proof = engine2d_metal_resident_scene_proof_checksum(rows)
+        expect(proof.len()).to_equal(4)
+        expect(proof[0]).to_equal(0xE5u8)
+        expect(proof[1]).to_equal(0x46u8)
+        expect(proof[2]).to_equal(0x5Du8)
+        expect(proof[3]).to_equal(0x87u8)
+
+        step("Run Engine2D resident Metal arena with zero rebuild and zero framebuffer readback")
+        val default_binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+        var arena = engine2d_metal_resident_arena(7u64, 2u32, 8u32, 2u32)
+        var i = 0
+        while i < 4:
+            val outcome = arena.frame_with_profile(
+                rows,
+                engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, 4),
+                true,
+                ENGINE2D_METAL_CORE_CAPABILITIES,
+                MetalOffloadProfile.MetalStrict,
+                default_binding
+            )
+            expect(outcome.admitted).to_be(true)
+            expect(outcome.slot_acquired).to_be(true)
+            expect(outcome.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_QUEUED)
+            expect(outcome.offload_receipt.framebuffer_readback_bytes).to_equal(0)
+            expect(outcome.offload_receipt.upload_bytes).to_equal(0)
+            i = i + 1
+        expect(arena.frames_submitted).to_equal(4)
+        expect(arena.semantic_rebuilds).to_equal(0)
+
+        step("Verify negative controls for stale generations, invalid artifacts, and quarantine")
+        val strict_nodev = arena.frame_with_profile(
+            rows,
+            engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, 4),
+            false,
+            ENGINE2D_METAL_CORE_CAPABILITIES,
+            MetalOffloadProfile.MetalStrict,
+            default_binding
+        )
+        expect(strict_nodev.admitted).to_be(false)
+        expect(strict_nodev.slot_acquired).to_be(false)
+
+        val stale_gen = arena.frame_with_profile(
+            rows,
+            engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation + 3u64, 1u64, 4),
+            true,
+            ENGINE2D_METAL_CORE_CAPABILITIES,
+            MetalOffloadProfile.MetalStrict,
+            default_binding
+        )
+        expect(stale_gen.admitted).to_be(false)
+        expect(stale_gen.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_REJECTED)
+
+        val wrong_binding = metal_offload_default_binding(1u32, 1u32, 99u64)
+        val px07 = arena.frame_with_profile(
+            rows,
+            engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, 4),
+            true,
+            ENGINE2D_METAL_CORE_CAPABILITIES,
+            MetalOffloadProfile.MetalStrict,
+            wrong_binding
+        )
+        expect(px07.admitted).to_be(false)
+        expect(px07.receipt.diagnostic).to_equal(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+        expect(px07.offload_receipt.binding.provider_generation).to_equal(arena.binding.provider_generation)
+        expect(px07.offload_receipt.ticket.binding.provider_generation).to_equal(wrong_binding.provider_generation)
+        expect(px07.offload_receipt.origin).to_equal(MetalPlacementOrigin.NoDevice)
+
+        # Hash-collision safety: [11, 22] and [10, 150] collide on rotate-xor fold.
+        expect(engine2d_metal_resident_scene_identity([11u64, 22u64])).to_equal(
+            engine2d_metal_resident_scene_identity([10u64, 150u64])
+        )
+        arena.device_scene_buffer = 99
+        arena.device_scene_identity = engine2d_metal_resident_scene_identity([11u64, 22u64])
+        arena.device_scene_rows = [11u64, 22u64]
+        expect(arena.device_scene_matches([11u64, 22u64])).to_be(true)
+        expect(arena.device_scene_matches([10u64, 150u64])).to_be(false)
+
+    it "extracts GUI Column Arena V2 dirty spans with zero commit copy and zero clean-frame upload":
+        # @req REQ-MTL-GUI-001
+        step("Run GUI Column Arena V2 dirty-span and clean-frame Metal offload")
+        val a = UiSceneColumnArenaV2.create([4, 2], [8, 4])
+        val p = a.lease_partition(1u32, 0, 4)
+        expect(ui_scene_v2_write_row(a, p, 0, [10u32, 20u32, 30u32, 40u32])).to_equal(UI_SCENE_V2_OK)
+        val dirty_batch = gui_metal_collect_dirty_spans(a)
+        expect(dirty_batch.span_count).to_equal(1)
+        expect(dirty_batch.dirty_word_count).to_equal(4)
+        expect(dirty_batch.meta_words[0]).to_equal(0u32)
+        expect(dirty_batch.meta_words[2]).to_equal(4u32)
+        expect(ui_scene_v2_commit(a)).to_equal(UI_SCENE_V2_OK)
+        expect(a.commit_copy_bytes).to_equal(0u32)
+        expect(a.dirty_len).to_equal(0)
+
+        val clean_batch = gui_metal_collect_dirty_spans(a)
+        expect(clean_batch.span_count).to_equal(0)
+        expect(clean_batch.dirty_word_count).to_equal(0)
+
+        val offload = gui_metal_scene_offload_create(a)
+        expect(offload.shadow_words[0]).to_equal(10u32)
+        expect(offload.shadow_words[3]).to_equal(40u32)
+        val hybrid_clean = offload.commit_and_offload(
+            MetalSession.create("metal"),
+            a,
+            MetalOffloadProfile.MetalHybrid
+        )
+        expect(hybrid_clean.ok).to_be(true)
+        expect(hybrid_clean.upload_bytes).to_equal(0)
+        expect(hybrid_clean.commit_copy_bytes).to_equal(0)
+        expect(hybrid_clean.receipt.framebuffer_readback_bytes).to_equal(0)
+
+        val artifact = gui_metal_scene_default_artifact()
+        expect(artifact.format).to_equal("msl")
+
+    it "enforces Web Metal layout and line-break admission gates":
+        # @req REQ-MTL-WEB-001
+        step("Run Web Metal layout and Latin line break with oracle verification")
+        val ar_text = "مرحبا بالعالم"
+        var ar_advances: [i64] = []
+        while ar_advances.len() < ar_text.len():
+            ar_advances.push(8)
+        val ar_snap = make_web_text_snapshot(5, ar_text, "serial_cpu", ar_advances)
+        val lb = web_metal_line_break(ar_snap)
+        expect(lb.attempted).to_be(true)
+        expect(lb.admitted).to_be(false)
+        expect(lb.reason).to_equal("metal-line-break-complex-script")
+
+        val stale = web_layout_run_full_metal(
+            web_layout_manager(99), ar_snap, web_layout_dirty_frontier([])
+        )
+        expect(stale.result.stale).to_be(true)
+        expect(stale.result.fault).to_equal("stale-dom-generation")
+
+        val box_snap = WebLayoutSnapshot(
+            contract_version: WEB_LAYOUT_CONTRACT_VERSION,
+            generation: 6,
+            viewport_fingerprint: "320x240",
+            nodes: [
+                WebLayoutNodeSnapshot(
+                    id: 1, arena_index: 0, dom_route_id: 0, parent_id: 0,
+                    tag: "div", profile_id: "block", formatting_boundary: true, layout_contained: false,
+                    style: ar_snap.nodes[0].style, text_content: "", font_family: "sans", font_size: 16, language: "",
+                    text_metrics: ar_snap.nodes[0].text_metrics,
+                    semantics: ar_snap.nodes[0].semantics, estimated_work: 1, text_measure_required: false
+                ),
+                WebLayoutNodeSnapshot(
+                    id: 2, arena_index: 1, dom_route_id: 1, parent_id: 1,
+                    tag: "div", profile_id: "block", formatting_boundary: false, layout_contained: false,
+                    style: ar_snap.nodes[0].style, text_content: "", font_family: "sans", font_size: 16, language: "",
+                    text_metrics: ar_snap.nodes[0].text_metrics,
+                    semantics: ar_snap.nodes[1].semantics, estimated_work: 1, text_measure_required: false
+                )
+            ],
+            text_requests: [],
+            text_results: [],
+            viewport_width: 320,
+            viewport_height: 240,
+            grid_tracks: [],
+            retained_boxes: [],
+            retained_fragments: [],
+            retained_line_boxes: [],
+            retained_overflows: [],
+            oracle_boxes: ar_snap.oracle_boxes,
+            oracle_fragments: ar_snap.oracle_fragments,
+            oracle_line_boxes: [],
+            oracle_overflows: ar_snap.oracle_overflows,
+            dependencies: [],
+            execution: layout_execution_profile("metal", 1000, 1, 1, 24, 40, 1, 1, 1),
+            fixed_point_cap: 4
+        )
+        expect(web_layout_manager_should_use_metal(box_snap)).to_be(true)
+        val req_input = web_layout_framework_input(box_snap, web_layout_dirty_frontier([]))
+        val req_disc = layout_discover_islands(req_input)
+        val req = layout_execution_request(
+            req_input,
+            req_disc.islands,
+            [LayoutWave(island_ids: [1])],
+            [1],
+            [],
+            [],
+            "metal",
+            0
+        )
+        val strict_ar_snap = WebLayoutSnapshot(
+            contract_version: ar_snap.contract_version,
+            generation: ar_snap.generation,
+            viewport_fingerprint: ar_snap.viewport_fingerprint,
+            nodes: ar_snap.nodes,
+            text_requests: ar_snap.text_requests,
+            text_results: ar_snap.text_results,
+            viewport_width: ar_snap.viewport_width,
+            viewport_height: ar_snap.viewport_height,
+            grid_tracks: ar_snap.grid_tracks,
+            retained_boxes: ar_snap.retained_boxes,
+            retained_fragments: ar_snap.retained_fragments,
+            retained_line_boxes: ar_snap.retained_line_boxes,
+            retained_overflows: ar_snap.retained_overflows,
+            oracle_boxes: ar_snap.oracle_boxes,
+            oracle_fragments: ar_snap.oracle_fragments,
+            oracle_line_boxes: ar_snap.oracle_line_boxes,
+            oracle_overflows: ar_snap.oracle_overflows,
+            dependencies: ar_snap.dependencies,
+            execution: layout_execution_profile("metal", 1000, 1, 1, 24, 40, 1, 1, 1),
+            fixed_point_cap: ar_snap.fixed_point_cap
+        )
+        val strict_ar_step = web_layout_run_full_metal(
+            web_layout_manager(5), strict_ar_snap, web_layout_dirty_frontier([])
+        )
+        expect(strict_ar_step.result.fault).to_equal("metal-line-break-complex-script")
+        val stale_provider = metal_offload_default_binding(1u32, 1u32, 77u64)
+        val port_bad_art = web_metal_layout_execution_port_with_profile(
+            box_snap.oracle_boxes,
+            MetalOffloadProfile.MetalStrict,
+            metal_offload_default_binding(1u32, 1u32, 1u64),
+            metal_offload_artifact("web_layout_boxes", "kernel void x(){}", "bad-semantic-key")
+        )
+        val bad_art_out = web_metal_layout_execute_with_receipt(port_bad_art, req)
+        expect(bad_art_out.result.fault).to_equal("artifact-semantic-key-mismatch")
+        expect(bad_art_out.result.proof.executed_backend).to_equal("serial_cpu")
+        expect(bad_art_out.receipt.origin).to_equal(MetalPlacementOrigin.NoDevice)
+
+        val port_good = web_metal_layout_execution_port(box_snap.oracle_boxes)
+        val px07_layout = web_metal_layout_execute_with_provider(port_good, req, stale_provider)
+        expect(px07_layout.result.fault).to_equal(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+        expect(px07_layout.result.proof.executed_backend).to_equal("serial_cpu")
+        expect(px07_layout.receipt.origin).to_equal(MetalPlacementOrigin.NoDevice)
+        expect(px07_layout.receipt.binding).to_equal(stale_provider)
+
+        val px07_lb = web_metal_line_break_for_provider(
+            ar_snap,
+            MetalOffloadProfile.MetalStrict,
+            metal_offload_default_binding(1u32, 1u32, 1u64),
+            stale_provider,
+            web_metal_line_break_default_artifact()
+        )
+        expect(px07_lb.proof.reason).to_equal(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+        expect(px07_lb.receipt.origin).to_equal(MetalPlacementOrigin.NoDevice)
+        expect(px07_lb.receipt.binding.provider_generation).to_equal(stale_provider.provider_generation)
+
+    skip_if(fn(): metal_device_absent(), ENGINE2D_METAL_RESIDENT_GATE_REASON)(
+        "executes Engine2D resident-2D, Web layout/line-break, and GUI Column Arena V2 on live Apple M4 Metal",
+        fn():
+            # @req REQ-MTL-2D-001
+            # @req REQ-MTL-GUI-001
+            # @req REQ-MTL-WEB-001
+            step("Run Engine2D resident Metal slice on live Apple M4 Metal")
+            val report = engine2d_metal_resident_slice_run(
+                8, [11u64, 22u64, 33u64, 44u64], ENGINE2D_METAL_CORE_CAPABILITIES
+            )
+            expect(report.session_initialised).to_be(true)
+            expect(report.frames_submitted).to_equal(8)
+            expect(report.semantic_rebuilds).to_equal(0)
+            expect(report.device_scene_uploads).to_equal(1)
+            expect(report.device_scene_upload_bytes).to_equal(32)
+            expect(report.device_scene_reuses).to_equal(7)
+            expect(report.device_scene_dispatches).to_equal(8)
+            expect(report.device_scene_proof_readbacks).to_equal(1)
+            expect(report.device_scene_proof_readback_bytes).to_equal(4)
+            expect(report.device_scene_shader_consumed).to_be(true)
+            expect(report.negative_control_passed).to_be(true)
+            expect(report.px07_mismatch_passed).to_be(true)
+            expect(report.artifact_gate_passed).to_be(true)
+            expect(report.quarantine_gate_passed).to_be(true)
+            expect(report.last_phase).to_equal(ENGINE2D_GPU_PHASE_GPU_FINISHED)
+
+            step("Run Web Metal structural box layout and Latin line break on live Apple M4 Metal")
+            val latin_adv = [8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8]
+            val latin_snap = make_web_text_snapshot(9, "alpha beta gamma delta", "hybrid_vector_gpu", latin_adv)
+            val lb_run = web_layout_run_full_metal(
+                web_layout_manager(9), latin_snap, web_layout_dirty_frontier([])
+            )
+            expect(lb_run.result.fault).to_equal("")
+            expect(lb_run.result.gpu_line_break.oracle_verified).to_be(true)
+            expect(lb_run.result.gpu_line_break.device_readback).to_be(true)
+
+            val box_snap = WebLayoutSnapshot(
+                contract_version: WEB_LAYOUT_CONTRACT_VERSION,
+                generation: 10,
+                viewport_fingerprint: "320x240",
+                nodes: [
+                    WebLayoutNodeSnapshot(
+                        id: 1, arena_index: 0, dom_route_id: 0, parent_id: 0,
+                        tag: "div", profile_id: "block", formatting_boundary: true, layout_contained: false,
+                        style: latin_snap.nodes[0].style, text_content: "", font_family: "sans", font_size: 16, language: "",
+                        text_metrics: latin_snap.nodes[0].text_metrics,
+                        semantics: latin_snap.nodes[0].semantics, estimated_work: 1, text_measure_required: false
+                    ),
+                    WebLayoutNodeSnapshot(
+                        id: 2, arena_index: 1, dom_route_id: 1, parent_id: 1,
+                        tag: "div", profile_id: "block", formatting_boundary: false, layout_contained: false,
+                        style: latin_snap.nodes[0].style, text_content: "", font_family: "sans", font_size: 16, language: "",
+                        text_metrics: latin_snap.nodes[0].text_metrics,
+                        semantics: latin_snap.nodes[1].semantics, estimated_work: 1, text_measure_required: false
+                    )
+                ],
+                text_requests: [],
+                text_results: [],
+                viewport_width: 320,
+                viewport_height: 240,
+                grid_tracks: [],
+                retained_boxes: [],
+                retained_fragments: [],
+                retained_line_boxes: [],
+                retained_overflows: [],
+                oracle_boxes: latin_snap.oracle_boxes,
+                oracle_fragments: latin_snap.oracle_fragments,
+                oracle_line_boxes: [],
+                oracle_overflows: latin_snap.oracle_overflows,
+                dependencies: [],
+                execution: layout_execution_profile("metal", 1000, 1, 1, 24, 40, 1, 1, 1),
+                fixed_point_cap: 4
+            )
+            val box_run = web_layout_run_full_metal(
+                web_layout_manager(10), box_snap, web_layout_dirty_frontier([])
+            )
+            expect(box_run.result.fault).to_equal("")
+            expect(box_run.result.layout.backend).to_equal("hybrid_vector_gpu")
+            expect(box_run.result.layout.execution_proof.executed_backend).to_equal("hybrid_vector_gpu")
+            expect(box_run.result.layout.execution_proof.oracle_verified).to_be(true)
+            expect(box_run.result.layout.boxes.len()).to_equal(2)
+
+            val direct_port = web_metal_layout_execution_port_with_profile(
+                box_snap.oracle_boxes,
+                MetalOffloadProfile.MetalStrict,
+                metal_offload_default_binding(1u32, 1u32, 1u64),
+                web_metal_layout_default_artifact()
+            )
+            val direct_input = web_layout_framework_input(box_snap, web_layout_dirty_frontier([]))
+            val direct_disc = layout_discover_islands(direct_input)
+            val direct_req = layout_execution_request(
+                direct_input,
+                direct_disc.islands,
+                [LayoutWave(island_ids: [1])],
+                [1],
+                [],
+                [],
+                "metal",
+                0
+            )
+            val direct_out = web_metal_layout_execute_with_receipt(direct_port, direct_req)
+            expect(direct_out.result.fault).to_equal("")
+            expect(direct_out.result.proof.executed).to_be(true)
+            expect(direct_out.result.boxes.len()).to_equal(2)
+            expect(direct_out.result.overflows.len()).to_equal(2)
+            expect(metal_offload_receipt_strict_ok(direct_out.receipt)).to_be(true)
+
+            step("Run GUI Column Arena V2 dirty-span + clean-frame offload on live Apple M4 Metal")
+            val session = MetalSession.create("metal")
+            expect(session.init()).to_be(true)
+            val a = UiSceneColumnArenaV2.create([4, 2], [4, 2])
+            val p = a.lease_partition(1u32, 0, 2)
+            expect(ui_scene_v2_write_row(a, p, 0, [1u32, 2u32, 3u32, 4u32])).to_equal(UI_SCENE_V2_OK)
+            val offload = gui_metal_scene_offload_create(a)
+            val dirty_res = offload.commit_and_offload(session, a, MetalOffloadProfile.MetalStrict)
+            expect(dirty_res.ok).to_be(true)
+            expect(dirty_res.oracle_match).to_be(true)
+            expect(dirty_res.commit_copy_bytes).to_equal(0)
+            expect(dirty_res.upload_bytes).to_be_greater_than(0)
+
+            val clean_res = offload.commit_and_offload(session, a, MetalOffloadProfile.MetalStrict)
+            expect(clean_res.ok).to_be(true)
+            expect(clean_res.oracle_match).to_be(true)
+            expect(clean_res.upload_bytes).to_equal(0)
+            expect(clean_res.commit_copy_bytes).to_equal(0)
+            expect(clean_res.receipt.framebuffer_readback_bytes).to_equal(0)
+            expect(offload.release()).to_be(true)
+            session.release()
+    )

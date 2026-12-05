@@ -1,0 +1,440 @@
+#![allow(primitive_api)] # mobile package planner and dependency closure resolver
+# Mobile Package Planner
+#
+# Builds a MobilePackagePlan for all supported target/GUI/GPU/release combinations:
+#   --target android|ios
+#   --gui tauri|native
+#   --gpu auto|vulkan|metal|software
+#   --release
+
+use common.ui.embedded_runtime.{
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind,
+    embedded_execution_allowed_for_store,
+    embedded_execution_mode_label,
+    mobile_platform_target_label,
+    mobile_gui_backend_label
+}
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.package.mobile.manifest.{MobilePackageManifest}
+
+enum MobileGuiChoice:
+    Tauri
+    Native
+
+enum MobileGpuChoice:
+    Auto
+    Vulkan
+    Metal
+    Software
+
+struct MobileBuildRequest:
+    target: MobilePlatformTarget
+    gui: MobileGuiChoice
+    gpu: MobileGpuChoice
+    gui_explicit: bool
+    gpu_explicit: bool
+    release: bool
+    dry_run: bool
+    manifest_path: text
+    out_dir: text
+    allow_unsigned_dev: bool
+    project_root: text
+
+struct MobileDependencyClosure:
+    entry_module: text
+    entry_exists_on_disk: bool
+    modules: [text]
+    backend_modules: [text]
+    asset_files: [text]
+    unresolved: [text]
+
+struct MobilePackagePlan:
+    request: MobileBuildRequest
+    manifest: MobilePackageManifest
+    platform: MobilePlatformTarget
+    gui_choice: MobileGuiChoice
+    gpu_choice: MobileGpuChoice
+    gui_backend: MobileGuiBackendKind
+    execution_mode: EmbeddedExecutionMode
+    linkage: text
+    jit_enabled: bool
+    subprocess_fallback: bool
+    store_policy_allowed: bool
+    closure: MobileDependencyClosure
+    output_artifact: text
+    build_steps: [text]
+
+pub fn default_mobile_build_request(target: MobilePlatformTarget) -> MobileBuildRequest:
+    """Construct a default MobileBuildRequest for a given mobile platform target."""
+    MobileBuildRequest(
+        target: target,
+        gui: MobileGuiChoice.Native,
+        gpu: MobileGpuChoice.Auto,
+        gui_explicit: false,
+        gpu_explicit: false,
+        release: false,
+        dry_run: false,
+        manifest_path: "mobile.sdn",
+        out_dir: "build/mobile",
+        allow_unsigned_dev: false,
+        project_root: "."
+    )
+
+pub fn mobile_gui_choice_label(gui: MobileGuiChoice) -> text:
+    """Return lowercase label for MobileGuiChoice."""
+    match gui:
+        case MobileGuiChoice.Tauri: "tauri"
+        case MobileGuiChoice.Native: "native"
+
+pub fn mobile_gpu_choice_label(gpu: MobileGpuChoice) -> text:
+    """Return lowercase label for MobileGpuChoice."""
+    match gpu:
+        case MobileGpuChoice.Auto: "auto"
+        case MobileGpuChoice.Vulkan: "vulkan"
+        case MobileGpuChoice.Metal: "metal"
+        case MobileGpuChoice.Software: "software"
+
+pub fn parse_gui_choice(raw: text) -> Result<MobileGuiChoice, text>:
+    """Parse --gui flag or manifest gui.renderer string."""
+    val v = raw.trim().lower()
+    if v == "tauri":
+        return Ok(MobileGuiChoice.Tauri)
+    if v == "native":
+        return Ok(MobileGuiChoice.Native)
+    Err("Unsupported GUI renderer '{raw}'; expected 'tauri' or 'native'")
+
+pub fn parse_gpu_choice(raw: text) -> Result<MobileGpuChoice, text>:
+    """Parse --gpu flag or manifest gui.gpu string."""
+    val v = raw.trim().lower()
+    if v == "auto":
+        return Ok(MobileGpuChoice.Auto)
+    if v == "vulkan":
+        return Ok(MobileGpuChoice.Vulkan)
+    if v == "metal":
+        return Ok(MobileGpuChoice.Metal)
+    if v == "software" or v == "cpu":
+        return Ok(MobileGpuChoice.Software)
+    Err("Unsupported GPU backend '{raw}'; expected 'auto', 'vulkan', 'metal', or 'software'")
+
+pub fn resolve_gui_backend(
+    target: MobilePlatformTarget,
+    gui: MobileGuiChoice,
+    gpu: MobileGpuChoice
+) -> Result<MobileGuiBackendKind, text>:
+    """Resolve the concrete MobileGuiBackendKind from target, GUI, and GPU choices."""
+    match target:
+        case MobilePlatformTarget.Android:
+            pass
+        case MobilePlatformTarget.Ios:
+            pass
+        case _:
+            return Err("Mobile packager only supports 'android' or 'ios' targets")
+
+    match gui:
+        case MobileGuiChoice.Tauri:
+            match gpu:
+                case MobileGpuChoice.Auto:
+                    return Ok(MobileGuiBackendKind.TauriWebView)
+                case _:
+                    return Err("Tauri GUI uses system WebView and cannot be combined with explicit --gpu '{mobile_gpu_choice_label(gpu)}'")
+        case MobileGuiChoice.Native:
+            match target:
+                case MobilePlatformTarget.Android:
+                    match gpu:
+                        case MobileGpuChoice.Auto:
+                            return Ok(MobileGuiBackendKind.PureSimpleVulkan)
+                        case MobileGpuChoice.Vulkan:
+                            return Ok(MobileGuiBackendKind.PureSimpleVulkan)
+                        case MobileGpuChoice.Software:
+                            return Ok(MobileGuiBackendKind.SoftwareCpu)
+                        case MobileGpuChoice.Metal:
+                            return Err("Metal GPU backend is not supported on Android; use 'auto' or 'vulkan'")
+                case MobilePlatformTarget.Ios:
+                    match gpu:
+                        case MobileGpuChoice.Auto:
+                            return Ok(MobileGuiBackendKind.PureSimpleMetal)
+                        case MobileGpuChoice.Metal:
+                            return Ok(MobileGuiBackendKind.PureSimpleMetal)
+                        case MobileGpuChoice.Vulkan:
+                            return Ok(MobileGuiBackendKind.PureSimpleVulkan)
+                        case MobileGpuChoice.Software:
+                            return Ok(MobileGuiBackendKind.SoftwareCpu)
+                case _:
+                    return Err("Unsupported target platform")
+
+pub fn resolve_execution_mode(raw_mode: text) -> Result<EmbeddedExecutionMode, text>:
+    """Map manifest runtime.execution string to EmbeddedExecutionMode."""
+    val v = raw_mode.trim().lower()
+    if v == "aot" or v == "aot-compiled":
+        return Ok(EmbeddedExecutionMode.AotCompiled)
+    if v == "in-process-interpreter" or v == "in-process" or v == "interpreter":
+        return Ok(EmbeddedExecutionMode.InProcessInterpreter)
+    if v == "subprocess-interpreter" or v == "subprocess":
+        return Ok(EmbeddedExecutionMode.SubprocessInterpreter)
+    if v == "wasm" or v == "wasm-interpreter":
+        return Ok(EmbeddedExecutionMode.WasmInterpreter)
+    Err("Unsupported runtime.execution mode '{raw_mode}'; expected 'aot', 'in-process-interpreter', 'subprocess-interpreter', or 'wasm'")
+
+pub fn resolve_dependency_closure(
+    project_root: text,
+    entry_module: text,
+    platform: MobilePlatformTarget,
+    gui_backend: MobileGuiBackendKind,
+    extra_assets: [text]
+) -> MobileDependencyClosure:
+    """Compute application module dependency closure, backend slice, and assets."""
+    val clean_root = if project_root.trim() == "" then "." else project_root.trim()
+    val entry_path = _join_path(clean_root, entry_module)
+    val entry_exists = file_exists(entry_path)
+
+    var visited: [text] = []
+    var unresolved: [text] = []
+    var queue: [text] = [entry_module]
+
+    while not queue.is_empty():
+        val current = queue[0]
+        queue = queue[1:]
+        if _list_contains(visited, current):
+            continue
+        visited.push(current)
+
+        val current_disk = _join_path(clean_root, current)
+        if not file_exists(current_disk):
+            if current != entry_module:
+                unresolved.push(current)
+            continue
+
+        val content = file_read(current_disk)
+        val imports = _extract_local_imports(content)
+        for mod_name in imports:
+            val resolved = _resolve_module_path(clean_root, mod_name)
+            if resolved == "":
+                continue
+            if not _list_contains(visited, resolved) and not _list_contains(queue, resolved):
+                queue.push(resolved)
+
+    val backend_mods = _selected_backend_modules(platform, gui_backend)
+    var assets: [text] = []
+    for asset in extra_assets:
+        if not _list_contains(assets, asset):
+            assets.push(asset)
+    val shader_assets = _selected_shader_assets(gui_backend)
+    for shader in shader_assets:
+        if not _list_contains(assets, shader):
+            assets.push(shader)
+
+    MobileDependencyClosure(
+        entry_module: entry_module,
+        entry_exists_on_disk: entry_exists,
+        modules: visited,
+        backend_modules: backend_mods,
+        asset_files: assets,
+        unresolved: unresolved
+    )
+
+pub fn build_mobile_package_plan(
+    request: MobileBuildRequest,
+    manifest: MobilePackageManifest
+) -> Result<MobilePackagePlan, text>:
+    """Build a complete MobilePackagePlan combining CLI overrides and SDN manifest."""
+    var effective_gui = request.gui
+    if not request.gui_explicit:
+        if request.gpu_explicit and (request.gpu == MobileGpuChoice.Vulkan or request.gpu == MobileGpuChoice.Metal or request.gpu == MobileGpuChoice.Software):
+            effective_gui = MobileGuiChoice.Native
+        else:
+            val gui_res = parse_gui_choice(manifest.gui.renderer)
+            if gui_res.is_err():
+                match gui_res:
+                    Ok(_): return Err("invalid gui")
+                    Err(e): return Err(e)
+            effective_gui = match gui_res:
+                Ok(v): v
+                Err(e): return Err(e)
+
+    var effective_gpu = request.gpu
+    if not request.gpu_explicit:
+        val gpu_res = parse_gpu_choice(manifest.gui.gpu)
+        if gpu_res.is_err():
+            match gpu_res:
+                Ok(_): return Err("invalid gpu")
+                Err(e): return Err(e)
+        effective_gpu = match gpu_res:
+            Ok(v): v
+            Err(e): return Err(e)
+
+    val backend_res = resolve_gui_backend(request.target, effective_gui, effective_gpu)
+    if backend_res.is_err():
+        match backend_res:
+            Ok(_): return Err("invalid gui/gpu combination")
+            Err(e): return Err(e)
+    val gui_backend = match backend_res:
+        Ok(v): v
+        Err(e): return Err(e)
+
+    val exec_res = resolve_execution_mode(manifest.runtime.execution)
+    if exec_res.is_err():
+        match exec_res:
+            Ok(_): return Err("invalid execution mode")
+            Err(e): return Err(e)
+    val exec_mode = match exec_res:
+        Ok(v): v
+        Err(e): return Err(e)
+
+    val store_allowed = embedded_execution_allowed_for_store(request.target, exec_mode)
+    val closure = resolve_dependency_closure(
+        request.project_root,
+        manifest.application.entry,
+        request.target,
+        gui_backend,
+        manifest.assets
+    )
+
+    val artifact = _compute_output_artifact(request, manifest)
+    val target_label = mobile_platform_target_label(request.target)
+    val backend_label = mobile_gui_backend_label(gui_backend)
+    val exec_label = embedded_execution_mode_label(exec_mode)
+    val profile_label = if request.release then "release" else "debug"
+
+    var steps: [text] = []
+    steps.push("resolve-closure entry={manifest.application.entry} modules={closure.modules.len()} backend={backend_label}")
+    steps.push("compile-runtime target={target_label} execution={exec_label} linkage={manifest.runtime.linkage} profile={profile_label}")
+    steps.push("stage-assets count={closure.asset_files.len()}")
+    steps.push("generate-platform-project target={target_label} gui={mobile_gui_choice_label(effective_gui)}")
+    steps.push("link-and-package output={artifact}")
+
+    Ok(MobilePackagePlan(
+        request: request,
+        manifest: manifest,
+        platform: request.target,
+        gui_choice: effective_gui,
+        gpu_choice: effective_gpu,
+        gui_backend: gui_backend,
+        execution_mode: exec_mode,
+        linkage: manifest.runtime.linkage,
+        jit_enabled: manifest.runtime.jit_enabled,
+        subprocess_fallback: manifest.runtime.subprocess_fallback,
+        store_policy_allowed: store_allowed,
+        closure: closure,
+        output_artifact: artifact,
+        build_steps: steps
+    ))
+
+fn _compute_output_artifact(request: MobileBuildRequest, manifest: MobilePackageManifest) -> text:
+    val base_dir = if request.out_dir.trim() == "" then "build/mobile" else request.out_dir.trim()
+    val safe_id = manifest.application.id
+    val ver = manifest.application.version
+    val profile = if request.release then "release" else "debug"
+    match request.target:
+        case MobilePlatformTarget.Android:
+            val ext = if manifest.android.package_format == "apk" then "apk" else "aab"
+            "{base_dir}/android/{safe_id}-{ver}-{profile}.{ext}"
+        case MobilePlatformTarget.Ios:
+            var ext = "app"
+            if request.release:
+                ext = if manifest.ios.package_format == "xcarchive" then "xcarchive" else "ipa"
+            "{base_dir}/ios/{safe_id}-{ver}-{profile}.{ext}"
+        case _:
+            "{base_dir}/unknown/{safe_id}-{ver}.pkg"
+
+fn _selected_backend_modules(platform: MobilePlatformTarget, gui_backend: MobileGuiBackendKind) -> [text]:
+    match gui_backend:
+        case MobileGuiBackendKind.TauriWebView:
+            [
+                "src/lib/common/ui/embedded_runtime.spl",
+                "src/lib/nogc_sync_mut/ui/embedded_host.spl",
+                "src/app/ui.tauri/mod.spl"
+            ]
+        case MobileGuiBackendKind.PureSimpleVulkan:
+            match platform:
+                case MobilePlatformTarget.Android:
+                    [
+                        "src/lib/common/ui/embedded_runtime.spl",
+                        "src/lib/common/ui/android/types.spl",
+                        "src/lib/nogc_sync_mut/gpu/vulkan_android/mod.spl",
+                        "src/lib/gc_async_mut/ui/android_vulkan_host/mod.spl"
+                    ]
+                case _:
+                    [
+                        "src/lib/common/ui/embedded_runtime.spl",
+                        "src/lib/common/ui/ios/types.spl",
+                        "src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl"
+                    ]
+        case MobileGuiBackendKind.PureSimpleMetal:
+            [
+                "src/lib/common/ui/embedded_runtime.spl",
+                "src/lib/common/ui/ios/types.spl",
+                "src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl",
+                "src/lib/gc_async_mut/ui/ios_metal_host/mod.spl"
+            ]
+        case MobileGuiBackendKind.PureSimpleWasm:
+            [
+                "src/lib/common/ui/embedded_runtime.spl",
+                "src/lib/gc_async_mut/ui/wasm_mobile_host/mod.spl"
+            ]
+        case MobileGuiBackendKind.SoftwareCpu:
+            [
+                "src/lib/common/ui/embedded_runtime.spl",
+                "src/lib/gc_async_mut/gpu/engine2d/backend_software.spl"
+            ]
+
+fn _selected_shader_assets(gui_backend: MobileGuiBackendKind) -> [text]:
+    match gui_backend:
+        case MobileGuiBackendKind.PureSimpleVulkan:
+            ["shaders/vulkan/ui_quad.vert.spv", "shaders/vulkan/ui_quad.frag.spv"]
+        case MobileGuiBackendKind.PureSimpleMetal:
+            ["shaders/metal/ui_quad.metallib"]
+        case _:
+            []
+
+fn _extract_local_imports(content: text) -> [text]:
+    var out: [text] = []
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if not line.starts_with("use "):
+            continue
+        var rest = line[4:].trim()
+        val brace = rest.find(".{")
+        if brace >= 0:
+            rest = rest[0:brace]
+        val paren = rest.find(" (")
+        if paren >= 0:
+            rest = rest[0:paren]
+        val space = rest.find(" ")
+        if space >= 0:
+            rest = rest[0:space]
+        if rest != "":
+            out.push(rest)
+    out
+
+fn _resolve_module_path(project_root: text, mod_name: text) -> text:
+    val rel = mod_name.replace(".", "/")
+    val direct = "src/{rel}.spl"
+    if file_exists(_join_path(project_root, direct)):
+        return direct
+    if rel.starts_with("std/"):
+        val sub = rel[4:]
+        val std_rel = "src/lib/{sub}.spl"
+        if file_exists(_join_path(project_root, std_rel)):
+            return std_rel
+    if rel.starts_with("app/"):
+        val app_rel = "src/{rel}.spl"
+        if file_exists(_join_path(project_root, app_rel)):
+            return app_rel
+    ""
+
+fn _join_path(root: text, rel: text) -> text:
+    if rel.starts_with("/"):
+        return rel
+    if root == "." or root == "":
+        return rel
+    if root.ends_with("/"):
+        return "{root}{rel}"
+    "{root}/{rel}"
+
+fn _list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false

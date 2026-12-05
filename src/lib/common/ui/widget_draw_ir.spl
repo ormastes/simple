@@ -58,7 +58,6 @@ use common.ui.draw_ir.{
 use common.ui.glyph_bitmap_5x7.{glyph_index_for_char}
 use std.common.encoding.utf8.{text_codepoints, text_from_codepoints}
 use std.common.encoding.font_registry.{simpleos_default_font_asset_candidate}
-use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language}
 
 # =========================================================================
 # Semantic widget roles
@@ -324,13 +323,55 @@ fn _shift_glyph_run_y(run: DrawIrGlyphRunPayload, delta: i32) -> DrawIrGlyphRunP
         i = i + 1
     draw_ir_glyph_run_payload(run.glyph_ids, run.xs, ys, run.clusters, true)
 
-fn _default_text(node: WidgetNode, component_id: text, x: i32, y: i32, value: text, color: u32) -> DrawIrCommand:
+struct WidgetTextMetrics:
+    valid: bool
+    family: text
+    identity: text
+    advances: [i32]
+    width: i32
+    line_height: i32
+    shaping_required: bool
+    glyph_run: DrawIrGlyphRunPayload
+
+fn _core_bitmap_text_metrics(family: text, content: text, font_size: i32, _language: text) -> WidgetTextMetrics:
+    """Pure core-tier 5x7 bitmap fallback metrics when no host font resolver is injected."""
+    if content == "" or font_size <= 0:
+        return WidgetTextMetrics(
+            valid: false,
+            family: "",
+            identity: "",
+            advances: [],
+            width: 0,
+            line_height: 0,
+            shaping_required: false,
+            glyph_run: draw_ir_empty_glyph_run_payload()
+        )
+    val cps = text_codepoints(content)
+    var advances: [i32] = []
+    var i = 0
+    while i < cps.len():
+        advances.push(GLYPH_ADVANCE)
+        i = i + 1
+    val width = (cps.len() as i32) * GLYPH_ADVANCE
+    val resolved_family = if family != "": family else: "bitmap-5x7"
+    WidgetTextMetrics(
+        valid: true,
+        family: resolved_family,
+        identity: "bitmap-5x7",
+        advances: advances,
+        width: width,
+        line_height: font_size,
+        shaping_required: false,
+        glyph_run: draw_ir_empty_glyph_run_payload()
+    )
+
+fn _default_text(node: WidgetNode, component_id: text, x: i32, y: i32, value: text, color: u32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
     val candidate = simpleos_default_font_asset_candidate()
     val language = node.get_prop("lang")
     val normalized_language = language.trim().lower()
     val requested_family = node.get_prop("font-family")
     val family = if requested_family != "": requested_family else if normalized_language != "" and normalized_language != "und": "sans" else: candidate.family
-    val metrics = resolve_font_metrics_with_language(family, value, 12, language)
+    val metrics = resolve_fn(family, value, 12, language)
     if not metrics.valid:
         return draw_ir_text(component_id, x, y, value, color)
     if metrics.shaping_required:
@@ -352,8 +393,8 @@ fn _default_text(node: WidgetNode, component_id: text, x: i32, y: i32, value: te
         return command
     draw_ir_text_resolved_font(component_id, x, y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, 12)
 
-fn _default_text_centered(node: WidgetNode, component_id: text, x: i32, legacy_y: i32, box_y: i32, box_h: i32, value: text, color: u32) -> DrawIrCommand:
-    var command = _default_text(node, component_id, x, legacy_y, value, color)
+fn _default_text_centered(node: WidgetNode, component_id: text, x: i32, legacy_y: i32, box_y: i32, box_h: i32, value: text, color: u32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
+    var command = _default_text(node, component_id, x, legacy_y, value, color, resolve_fn)
     if command.height > 0:
         val centered_y = box_y + (box_h - command.height) / 2
         # Move the glyphs with the box. Without this the run keeps the
@@ -368,7 +409,7 @@ fn _default_text_centered(node: WidgetNode, component_id: text, x: i32, legacy_y
 # (ox=scroll.x, oy=scroll.y+offset) whose embedding re-adds the origin.
 # =========================================================================
 
-fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme):
+fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     val rect = rects[rect_index]
     if rect.w <= 0 or rect.h <= 0:
         return
@@ -381,7 +422,7 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
         result.push(draw_ir_rect(rect.id, x, y, rect.w, rect.h, _button_color(node, theme)))
         val lbl = _label_text(node)
         if lbl != "":
-            result.push(_default_text_centered(node, "{rect.id}-label", x + 6, mid_y, y, rect.h, lbl, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-label", x + 6, mid_y, y, rect.h, lbl, theme.text_primary, resolve_fn))
     elif kind == "checkbox":
         val box = 18
         val box_y = y + (rect.h - box) / 2
@@ -390,7 +431,7 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
         result.push(draw_ir_rect("{rect.id}-mark", x + 2, box_y + 2, box - 4, box - 4, inner_color))
         val lbl = _label_text(node)
         if lbl != "":
-            result.push(_default_text_centered(node, "{rect.id}-label", x + box + 6, mid_y, y, rect.h, lbl, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-label", x + box + 6, mid_y, y, rect.h, lbl, theme.text_primary, resolve_fn))
     elif kind == "input" or kind == "textfield":
         val focused = node.get_prop("ui_focus") == "true"
         val border_color = if focused: theme.accent else: theme.border
@@ -400,18 +441,18 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
         result.push(draw_ir_rect("{rect.id}-field", x + 2, y + 2, rect.w - 4, rect.h - 4, theme.field))
         val value = node.get_prop("value")
         if value != "":
-            result.push(_default_text_centered(node, "{rect.id}-value", x + 5, mid_y, y, rect.h, value, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-value", x + 5, mid_y, y, rect.h, value, theme.text_primary, resolve_fn))
         else:
             # Empty field: show the placeholder so the widget's purpose is
             # visible before first input (previously nothing was emitted and
             # the field read as a bare box).
             val placeholder = node.get_prop("placeholder")
             if placeholder != "":
-                result.push(_default_text_centered(node, "{rect.id}-placeholder", x + 5, mid_y, y, rect.h, placeholder, theme.text_secondary))
+                result.push(_default_text_centered(node, "{rect.id}-placeholder", x + 5, mid_y, y, rect.h, placeholder, theme.text_secondary, resolve_fn))
         if focused:
             val caret = _prop_int(node, "caret")
             val prefix = _text_caret_prefix(value, caret)
-            val prefix_command = _default_text(node, "{rect.id}-caret-metrics", 0, 0, prefix, theme.text_primary)
+            val prefix_command = _default_text(node, "{rect.id}-caret-metrics", 0, 0, prefix, theme.text_primary, resolve_fn)
             val caret_x = x + 5 + (if prefix_command.computed_style.len() > 0: prefix_command.width else: caret * GLYPH_ADVANCE)
             result.push(draw_ir_rect("{rect.id}-caret", caret_x, y + 3, 2, rect.h - 6, theme.accent))
     elif kind == "progress":
@@ -432,12 +473,12 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
     elif kind == "text" or kind == "label" or kind == "heading":
         val lbl = _label_text(node)
         if lbl != "":
-            result.push(_default_text_centered(node, rect.id, x + 2, mid_y, y, rect.h, lbl, theme.text_primary))
+            result.push(_default_text_centered(node, rect.id, x + 2, mid_y, y, rect.h, lbl, theme.text_primary, resolve_fn))
     elif kind == "status_chip" or kind == "toast":
         result.push(draw_ir_rect(rect.id, x, y, rect.w, rect.h, _status_color(node, theme)))
         val text = _status_text(node)
         if text != "":
-            result.push(_default_text_centered(node, "{rect.id}-label", x + 6, mid_y, y, rect.h, text, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-label", x + 6, mid_y, y, rect.h, text, theme.text_primary, resolve_fn))
     elif kind == "scroll":
         result.push(draw_ir_rect("{rect.id}-track", x, y, rect.w, rect.h, theme.track))
         val bar_w = if rect.w >= 12: 8 else: rect.w
@@ -473,12 +514,12 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
         result.push(draw_ir_rect(rect.id, x, y, rect.w, rect.h, theme.track))
         val left_text = node.get_prop("left")
         if left_text != "":
-            result.push(_default_text_centered(node, "{rect.id}-left", x + 6, mid_y, y, rect.h, left_text, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-left", x + 6, mid_y, y, rect.h, left_text, theme.text_primary, resolve_fn))
         val right_text = node.get_prop("right")
         if right_text != "":
-            val probe = _default_text(node, "{rect.id}-right-metrics", 0, 0, right_text, theme.text_primary)
+            val probe = _default_text(node, "{rect.id}-right-metrics", 0, 0, right_text, theme.text_primary, resolve_fn)
             val right_w = if probe.computed_style.len() > 0: probe.width else: right_text.len() * GLYPH_ADVANCE
-            result.push(_default_text_centered(node, "{rect.id}-right", x + rect.w - right_w - 6, mid_y, y, rect.h, right_text, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-right", x + rect.w - right_w - 6, mid_y, y, rect.h, right_text, theme.text_primary, resolve_fn))
     elif kind == "switch":
         # Track + thumb. ON = accent track with the thumb parked right.
         val track_w = 36
@@ -497,7 +538,7 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             result.push(draw_ir_rect("{rect.id}-dot", x + 4, box_y + 4, box - 8, box - 8, theme.accent))
         val lbl = _label_text(node)
         if lbl != "":
-            result.push(_default_text_centered(node, "{rect.id}-label", x + box + 6, mid_y, y, rect.h, lbl, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-label", x + box + 6, mid_y, y, rect.h, lbl, theme.text_primary, resolve_fn))
     elif kind == "dropdown":
         # Closed control: field box, current value (value prop, else first
         # item), and a "v" affordance at the right edge.
@@ -509,8 +550,8 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             if items.len() > 0:
                 current = items[0].get_prop("label")
         if current != "":
-            result.push(_default_text_centered(node, "{rect.id}-value", x + 6, mid_y, y, rect.h, current, theme.text_primary))
-        result.push(_default_text_centered(node, "{rect.id}-chevron", x + rect.w - 16, mid_y, y, rect.h, "v", theme.text_secondary))
+            result.push(_default_text_centered(node, "{rect.id}-value", x + 6, mid_y, y, rect.h, current, theme.text_primary, resolve_fn))
+        result.push(_default_text_centered(node, "{rect.id}-chevron", x + rect.w - 16, mid_y, y, rect.h, "v", theme.text_secondary, resolve_fn))
     elif kind == "tabs":
         # Bar fill; the selected tab (prop "selected", default first) gets an
         # accent underline. Children text is emitted by the walk.
@@ -558,14 +599,14 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             else:
                 20
             result.push(draw_ir_rect("{rect.id}-header", x, y, rect.w, first_row, theme.track))
-            result.push(_default_text_centered(node, "{rect.id}-header-text", x + 4, y + first_row / 2, y, first_row, headers, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-header-text", x + 4, y + first_row / 2, y, first_row, headers, theme.text_primary, resolve_fn))
     elif kind == "tree" or kind == "treenode":
         # Expansion marker + label text, top-anchored so nested children
         # (laid out over the node's remaining area) do not overlap the label.
         val label_text = _label_text(node)
         if label_text != "":
-            result.push(_default_text(node, "{rect.id}-mark", x + 2, y + 2, ">", theme.text_secondary))
-            result.push(_default_text(node, rect.id, x + 14, y + 2, label_text, theme.text_primary))
+            result.push(_default_text(node, "{rect.id}-mark", x + 2, y + 2, ">", theme.text_secondary, resolve_fn))
+            result.push(_default_text(node, rect.id, x + 14, y + 2, label_text, theme.text_primary, resolve_fn))
     elif kind == "divider":
         val line_y = y + rect.h / 2
         result.push(draw_ir_rect(rect.id, x, line_y, rect.w, 1, theme.border))
@@ -583,7 +624,7 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             result.push(draw_ir_rect("{rect.id}-dot-max", x + 32, y + 7, 8, 8, 0xFF27C93Fu32))
         val title_text = node.get_prop("title")
         if title_text != "" and title_h >= 10:
-            result.push(_default_text_centered(node, "{rect.id}-title", x + 48, y + 1 + title_h / 2, y + 1, title_h, title_text, theme.text_primary))
+            result.push(_default_text_centered(node, "{rect.id}-title", x + 48, y + 1 + title_h / 2, y + 1, title_h, title_text, theme.text_primary, resolve_fn))
     else:
         # container / panel / unknown -> background surface
         result.push(draw_ir_rect(rect.id, x, y, rect.w, rect.h, theme.surface))
@@ -591,7 +632,8 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             result.push(_default_text_centered(
                 node, "{rect.id}-title", x + 4,
                 y + 1 + PIXEL_PANEL_TITLE_HEIGHT / 2, y + 1,
-                PIXEL_PANEL_TITLE_HEIGHT, node.get_prop("title"), theme.text_primary
+                PIXEL_PANEL_TITLE_HEIGHT, node.get_prop("title"), theme.text_primary,
+                resolve_fn
             ))
 
 # =========================================================================
@@ -608,7 +650,7 @@ fn _is_layered_floating_node(node: WidgetNode) -> bool:
         return true
     false
 
-fn _walk_main(node: WidgetNode, rects: [WidgetRect], mut result: [DrawIrCommand], theme: WidgetDrawIrTheme):
+fn _walk_main(node: WidgetNode, rects: [WidgetRect], mut result: [DrawIrCommand], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     if _is_layered_floating_node(node):
@@ -618,7 +660,7 @@ fn _walk_main(node: WidgetNode, rects: [WidgetRect], mut result: [DrawIrCommand]
     val rect_index = find_rect_index(rects, node.id)
     if rect_index < 0:
         return
-    _emit_widget(node, rects, rect_index, 0, 0, result, theme)
+    _emit_widget(node, rects, rect_index, 0, 0, result, theme, resolve_fn)
     if node.kind_name() == "scroll":
         return
     if node.kind_name() == "dropdown":
@@ -627,7 +669,7 @@ fn _walk_main(node: WidgetNode, rects: [WidgetRect], mut result: [DrawIrCommand]
         # screen in an overlay batch when `"open" == "true"`.
         return
     for child in node.children():
-        _walk_main(child, rects, result, theme)
+        _walk_main(child, rects, result, theme, resolve_fn)
 
 # =========================================================================
 # Scroll batches: each scroll node becomes a clipped batch whose descendants
@@ -636,54 +678,54 @@ fn _walk_main(node: WidgetNode, rects: [WidgetRect], mut result: [DrawIrCommand]
 # depth-aware split if a real app needs it.
 # =========================================================================
 
-fn _walk_scroll_children(node: WidgetNode, rects: [WidgetRect], ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme):
+fn _walk_scroll_children(node: WidgetNode, rects: [WidgetRect], ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     val rect_index = find_rect_index(rects, node.id)
     if rect_index >= 0:
-        _emit_widget(node, rects, rect_index, ox, oy, result, theme)
+        _emit_widget(node, rects, rect_index, ox, oy, result, theme, resolve_fn)
     for child in node.children():
-        _walk_scroll_children(child, rects, ox, oy, result, theme)
+        _walk_scroll_children(child, rects, ox, oy, result, theme, resolve_fn)
 
-fn _build_scroll_batch(scroll_node: WidgetNode, rects: [WidgetRect], rect_index: i64, backend: text, theme: WidgetDrawIrTheme) -> DrawIrBatch:
+fn _build_scroll_batch(scroll_node: WidgetNode, rects: [WidgetRect], rect_index: i64, backend: text, theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
     val srect = rects[rect_index]
     val offset = _prop_int(scroll_node, "scroll_offset")
     var cmds: [DrawIrCommand] = []
     for child in scroll_node.children():
-        _walk_scroll_children(child, rects, srect.x, srect.y + offset, cmds, theme)
+        _walk_scroll_children(child, rects, srect.x, srect.y + offset, cmds, theme, resolve_fn)
     val embedding = draw_ir_embedding_config("scroll-{scroll_node.id}", scroll_node.id, srect.x, srect.y, srect.w, srect.h, 5, 1000, true)
     val source = draw_ir_source_gui_ast(scroll_node.id, "widget-scroll", "1")
     draw_ir_batch_with_source("scroll-{scroll_node.id}", backend, embedding, cmds, source)
 
-fn _collect_scroll_batches(node: WidgetNode, rects: [WidgetRect], backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme):
+fn _collect_scroll_batches(node: WidgetNode, rects: [WidgetRect], backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     if node.kind_name() == "scroll":
         val rect_index = find_rect_index(rects, node.id)
         if rect_index >= 0:
             result.push(_build_scroll_batch(
-                node, rects, rect_index, backend, theme
+                node, rects, rect_index, backend, theme, resolve_fn
             ))
     for child in node.children():
-        _collect_scroll_batches(child, rects, backend, result, theme)
+        _collect_scroll_batches(child, rects, backend, result, theme, resolve_fn)
 
 # =========================================================================
 # Layered overlay batches: internal windows, draggable cards, open dropdown
 # popups, and open context menus (emitted in ascending layer order).
 # =========================================================================
 
-fn _walk_floating_children(node: WidgetNode, rects: [WidgetRect], ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme):
+fn _walk_floating_children(node: WidgetNode, rects: [WidgetRect], ox: i32, oy: i32, mut result: [DrawIrCommand], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     if _is_layered_floating_node(node) or node.kind_name() == "context_menu":
         return
     val rect_index = find_rect_index(rects, node.id)
     if rect_index >= 0:
-        _emit_widget(node, rects, rect_index, ox, oy, result, theme)
+        _emit_widget(node, rects, rect_index, ox, oy, result, theme, resolve_fn)
     if node.kind_name() == "scroll" or node.kind_name() == "dropdown":
         return
     for child in node.children():
-        _walk_floating_children(child, rects, ox, oy, result, theme)
+        _walk_floating_children(child, rects, ox, oy, result, theme, resolve_fn)
 
 fn _collect_floating_nodes(node: WidgetNode, mut out: [WidgetNode]):
     if not node.is_visible():
@@ -706,7 +748,7 @@ fn _sort_nodes_by_z(mut nodes: [WidgetNode]):
         nodes[j + 1] = key
         i = i + 1
 
-fn _build_floating_node_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme) -> DrawIrBatch:
+fn _build_floating_node_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
     val rect_index = find_rect_index(rects, node.id)
     val base_w = if rect_index >= 0: rects[rect_index].w else: 220
     val base_h = if rect_index >= 0: rects[rect_index].h else: 140
@@ -735,21 +777,21 @@ fn _build_floating_node_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i
             cmds.push(draw_ir_rect("{node.id}-dot-max", 34, 9, 8, 8, 0xFF27C93Fu32))
         val title_text = node.get_prop("title")
         if title_text != "" and title_h >= 10:
-            cmds.push(_default_text_centered(node, "{node.id}-title", 50, 2 + title_h / 2, 2, title_h, title_text, theme.text_primary))
+            cmds.push(_default_text_centered(node, "{node.id}-title", 50, 2 + title_h / 2, 2, title_h, title_text, theme.text_primary, resolve_fn))
     else:
         val title_text = node.get_prop("title")
         if title_text != "" and fh >= 24:
-            cmds.push(_default_text_centered(node, "{node.id}-title", 10, 14, 2, 24, title_text, theme.text_primary))
+            cmds.push(_default_text_centered(node, "{node.id}-title", 10, 14, 2, 24, title_text, theme.text_primary, resolve_fn))
     if rect_index >= 0:
         val oy_shift = if is_win: base_y - (title_h + 4) else: base_y
         for child in node.children():
-            _walk_floating_children(child, rects, base_x, oy_shift, cmds, theme)
+            _walk_floating_children(child, rects, base_x, oy_shift, cmds, theme, resolve_fn)
     val batch_id = "layer-{node.id}"
     val embedding = draw_ir_embedding_config(batch_id, node.id, fx, fy, fw, fh, z_order, opacity_milli, false)
     val source = draw_ir_source_gui_ast(node.id, "widget-floating", "1")
     draw_ir_batch_with_source(batch_id, backend, embedding, cmds, source)
 
-fn _build_dropdown_popup_batch(node: WidgetNode, rects: [WidgetRect], ox_delta: i32, oy_delta: i32, canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme) -> DrawIrBatch:
+fn _build_dropdown_popup_batch(node: WidgetNode, rects: [WidgetRect], ox_delta: i32, oy_delta: i32, canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
     val rect_index = find_rect_index(rects, node.id)
     val trig_x = if rect_index >= 0: rects[rect_index].x + ox_delta else: _prop_int(node, "x")
     val trig_y = if rect_index >= 0: rects[rect_index].y + oy_delta else: _prop_int(node, "y")
@@ -780,14 +822,14 @@ fn _build_dropdown_popup_batch(node: WidgetNode, rects: [WidgetRect], ox_delta: 
             cmds.push(draw_ir_rect("{node.id}-opt-{i}-bg", 3, row_y, pop_w - 6, row_h - 2, row_bg))
             val lbl = _label_text(item)
             if lbl != "":
-                cmds.push(_default_text_centered(item, "{node.id}-opt-{i}-label", 8, row_y + row_h / 2, row_y, row_h, lbl, theme.text_primary))
+                cmds.push(_default_text_centered(item, "{node.id}-opt-{i}-label", 8, row_y + row_h / 2, row_y, row_h, lbl, theme.text_primary, resolve_fn))
         i = i + 1
     val batch_id = "dropdown-popup-{node.id}"
     val embedding = draw_ir_embedding_config(batch_id, node.id, pop_x, pop_y, pop_w, pop_h, z_layer, opacity_milli, false)
     val source = draw_ir_source_gui_ast(node.id, "widget-dropdown-popup", "1")
     draw_ir_batch_with_source(batch_id, backend, embedding, cmds, source)
 
-fn _build_context_menu_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme) -> DrawIrBatch:
+fn _build_context_menu_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrBatch:
     val rect_index = find_rect_index(rects, node.id)
     val raw_x = if node.get_prop("anchor_x") != "": _prop_int(node, "anchor_x") elif rect_index >= 0: rects[rect_index].x else: 0
     val raw_y = if node.get_prop("anchor_y") != "": _prop_int(node, "anchor_y") elif rect_index >= 0: rects[rect_index].y else: 0
@@ -815,14 +857,14 @@ fn _build_context_menu_batch(node: WidgetNode, rects: [WidgetRect], canvas_w: i3
             cmds.push(draw_ir_rect("{node.id}-item-{i}-bg", 3, row_y, menu_w - 6, row_h - 2, row_bg))
             val lbl = _label_text(item)
             if lbl != "":
-                cmds.push(_default_text_centered(item, "{node.id}-item-{i}-label", 10, row_y + row_h / 2, row_y, row_h, lbl, theme.text_primary))
+                cmds.push(_default_text_centered(item, "{node.id}-item-{i}-label", 10, row_y + row_h / 2, row_y, row_h, lbl, theme.text_primary, resolve_fn))
         i = i + 1
     val batch_id = "context-menu-{node.id}"
     val embedding = draw_ir_embedding_config(batch_id, node.id, menu_x, menu_y, menu_w, menu_h, z_layer, opacity_milli, false)
     val source = draw_ir_source_gui_ast(node.id, "widget-context-menu", "1")
     draw_ir_batch_with_source(batch_id, backend, embedding, cmds, source)
 
-fn _collect_dropdown_popups(node: WidgetNode, rects: [WidgetRect], ox_delta: i32, oy_delta: i32, canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme):
+fn _collect_dropdown_popups(node: WidgetNode, rects: [WidgetRect], ox_delta: i32, oy_delta: i32, canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     var cur_ox = ox_delta
@@ -839,30 +881,30 @@ fn _collect_dropdown_popups(node: WidgetNode, rects: [WidgetRect], ox_delta: i32
             cur_ox = fx - base_x
             cur_oy = fy - base_y + title_shift
     if node.kind_name() == "dropdown" and node.get_prop("open") == "true":
-        result.push(_build_dropdown_popup_batch(node, rects, cur_ox, cur_oy, canvas_w, canvas_h, backend, theme))
+        result.push(_build_dropdown_popup_batch(node, rects, cur_ox, cur_oy, canvas_w, canvas_h, backend, theme, resolve_fn))
         return
     for child in node.children():
-        _collect_dropdown_popups(child, rects, cur_ox, cur_oy, canvas_w, canvas_h, backend, result, theme)
+        _collect_dropdown_popups(child, rects, cur_ox, cur_oy, canvas_w, canvas_h, backend, result, theme, resolve_fn)
 
-fn _collect_context_menus(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme):
+fn _collect_context_menus(node: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if not node.is_visible():
         return
     if node.kind_name() == "context_menu" and node.get_prop("open") == "true":
-        result.push(_build_context_menu_batch(node, rects, canvas_w, canvas_h, backend, theme))
+        result.push(_build_context_menu_batch(node, rects, canvas_w, canvas_h, backend, theme, resolve_fn))
         return
     for child in node.children():
-        _collect_context_menus(child, rects, canvas_w, canvas_h, backend, result, theme)
+        _collect_context_menus(child, rects, canvas_w, canvas_h, backend, result, theme, resolve_fn)
 
-fn _collect_overlay_batches(root: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme):
+fn _collect_overlay_batches(root: WidgetNode, rects: [WidgetRect], canvas_w: i32, canvas_h: i32, backend: text, mut result: [DrawIrBatch], theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if canvas_w <= 0 or canvas_h <= 0:
         return
     var floating: [WidgetNode] = []
     _collect_floating_nodes(root, floating)
     _sort_nodes_by_z(floating)
     for fnode in floating:
-        result.push(_build_floating_node_batch(fnode, rects, canvas_w, canvas_h, backend, theme))
-    _collect_dropdown_popups(root, rects, 0, 0, canvas_w, canvas_h, backend, result, theme)
-    _collect_context_menus(root, rects, canvas_w, canvas_h, backend, result, theme)
+        result.push(_build_floating_node_batch(fnode, rects, canvas_w, canvas_h, backend, theme, resolve_fn))
+    _collect_dropdown_popups(root, rects, 0, 0, canvas_w, canvas_h, backend, result, theme, resolve_fn)
+    _collect_context_menus(root, rects, canvas_w, canvas_h, backend, result, theme, resolve_fn)
 
 # =========================================================================
 # Root surface projection
@@ -924,8 +966,13 @@ fn _widget_draw_ir_root_surface_commands(root: WidgetNode, width: i32, height: i
 # Public API
 # =========================================================================
 
-fn widget_tree_to_draw_ir_with_theme(root: WidgetNode, w: i32, h: i32, backend: text, snapshot: ThemeRenderSnapshot) -> DrawIrComposition:
-    """Lay out `root` at (w, h) and project it to a Draw-IR composition.
+fn core_widget_text_metrics(family: text, content: text, font_size: i32, language: text) -> WidgetTextMetrics:
+    """Pure core-tier 5x7 bitmap fallback resolver for widget Draw-IR text."""
+    _core_bitmap_text_metrics(family, content, font_size, language)
+
+fn widget_tree_to_draw_ir_with_theme_and_metrics(root: WidgetNode, w: i32, h: i32, backend: text, snapshot: ThemeRenderSnapshot, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrComposition:
+    """Lay out `root` at (w, h) and project it to a Draw-IR composition
+    using the injected text metrics resolver.
 
     Batch 0 is the whole tree in absolute coordinates (unclipped). Each scroll
     area contributes an additional clipped batch whose content is shifted by
@@ -935,7 +982,7 @@ fn widget_tree_to_draw_ir_with_theme(root: WidgetNode, w: i32, h: i32, backend: 
     val theme = widget_draw_ir_theme_from_snapshot(snapshot)
     val rects = compute_pixel_layout(root, 0, 0, w, h)
     var main_cmds: [DrawIrCommand] = []
-    _walk_main(root, rects, main_cmds, theme)
+    _walk_main(root, rects, main_cmds, theme, resolve_fn)
     main_cmds = _widget_draw_ir_root_surface_commands(
         root, w, h, backend, snapshot, main_cmds
     )
@@ -943,25 +990,39 @@ fn widget_tree_to_draw_ir_with_theme(root: WidgetNode, w: i32, h: i32, backend: 
     val source = draw_ir_source_gui_ast(root.id, "widget-tree", "1")
     val main_batch = draw_ir_batch_with_source("widget-main", backend, embedding, main_cmds, source)
     var batches: [DrawIrBatch] = [main_batch]
-    _collect_scroll_batches(root, rects, backend, batches, theme)
-    _collect_overlay_batches(root, rects, w, h, backend, batches, theme)
+    _collect_scroll_batches(root, rects, backend, batches, theme, resolve_fn)
+    _collect_overlay_batches(root, rects, w, h, backend, batches, theme, resolve_fn)
     draw_ir_composition("widget-composition", "widget:{w}x{h}", backend, batches)
 
-fn widget_tree_to_draw_ir(root: WidgetNode, w: i32, h: i32, backend: text) -> DrawIrComposition:
+fn widget_tree_to_draw_ir_with_theme(root: WidgetNode, w: i32, h: i32, backend: text, snapshot: ThemeRenderSnapshot) -> DrawIrComposition:
+    """Lay out `root` at (w, h) and project it to a Draw-IR composition."""
+    widget_tree_to_draw_ir_with_theme_and_metrics(root, w, h, backend, snapshot, core_widget_text_metrics)
+
+fn widget_tree_to_draw_ir_with_metrics(root: WidgetNode, w: i32, h: i32, backend: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrComposition:
+    """Lay out `root` at (w, h) and project it to a Draw-IR composition
+    using the injected text metrics resolver."""
     val theme = _widget_draw_ir_theme_for_root(root)
     val rects = compute_pixel_layout(root, 0, 0, w, h)
     var main_cmds: [DrawIrCommand] = []
-    _walk_main(root, rects, main_cmds, theme)
+    _walk_main(root, rects, main_cmds, theme, resolve_fn)
     val embedding = draw_ir_embedding_config("widget-root", root.id, 0, 0, w, h, 0, 1000, false)
     val source = draw_ir_source_gui_ast(root.id, "widget-tree", "1")
     val main_batch = draw_ir_batch_with_source("widget-main", backend, embedding, main_cmds, source)
     var batches: [DrawIrBatch] = [main_batch]
-    _collect_scroll_batches(root, rects, backend, batches, theme)
-    _collect_overlay_batches(root, rects, w, h, backend, batches, theme)
+    _collect_scroll_batches(root, rects, backend, batches, theme, resolve_fn)
+    _collect_overlay_batches(root, rects, w, h, backend, batches, theme, resolve_fn)
     draw_ir_composition("widget-composition", "widget:{w}x{h}", backend, batches)
+
+fn widget_tree_to_draw_ir(root: WidgetNode, w: i32, h: i32, backend: text) -> DrawIrComposition:
+    widget_tree_to_draw_ir_with_metrics(root, w, h, backend, core_widget_text_metrics)
+
+fn widget_tree_to_draw_ir_cpu_with_metrics(root: WidgetNode, w: i32, h: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrComposition:
+    widget_tree_to_draw_ir_with_metrics(root, w, h, DRAW_IR_BACKEND_CPU, resolve_fn)
 
 fn widget_tree_to_draw_ir_cpu(root: WidgetNode, w: i32, h: i32) -> DrawIrComposition:
     widget_tree_to_draw_ir(root, w, h, DRAW_IR_BACKEND_CPU)
 
 export WidgetDrawIrTheme, widget_draw_ir_theme_from_snapshot
+export WidgetTextMetrics, core_widget_text_metrics
 export widget_tree_to_draw_ir, widget_tree_to_draw_ir_with_theme, widget_tree_to_draw_ir_cpu
+export widget_tree_to_draw_ir_with_metrics, widget_tree_to_draw_ir_with_theme_and_metrics, widget_tree_to_draw_ir_cpu_with_metrics

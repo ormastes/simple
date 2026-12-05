@@ -1,11 +1,13 @@
 #!/bin/sh
-# Runner for src/runtime/test/rt_bounded_read_allocation_selfcheck.c.
+# Run the allocation, FIFO and shared parse-cell bounded-read contracts.
 #
 # Compiles the core-C runtime composition (source list read from
 # runtime_compiler.spl, same defines as check-rt-thread-owner-contract.shs),
 # links the selfcheck with GNU ld --wrap for the allocation/I/O edges it
 # injects, then runs the 42-case logic contract plus two bounded-allocation
-# benches (4 KiB and 4 MiB files under a 1 GiB limit).
+# benches (4 KiB and 4 MiB files under a 1 GiB limit). The FIFO probe links
+# the same objects without --wrap and exercises the text and bytes ABI.
+# The shared parse-cell probe uses the actual core-C text owner.
 #
 #   sh scripts/check/check-rt-bounded-read-allocation.shs [work-dir]
 #
@@ -14,8 +16,10 @@
 # ERROR — nothing was checked (exit 2). Non-Linux hosts print SKIP (exit 0).
 # Bug: doc/08_tracking/bug/bounded_read_limit_allocation_2026-10-12.md
 set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
-if [ "$(uname -s)" != Linux ]; then
+if [ "$(host_os)" != linux ]; then
     echo "SKIP — rt_bounded_read_allocation_selfcheck needs Linux + GNU ld --wrap"
     exit 0
 fi
@@ -49,6 +53,7 @@ compile() {
 
 for name in $sources; do compile "$name" "$rt/$name.c" ""; done
 for name in hosted_cocoa hosted_win32; do compile "$name" "$rt/$name.c" ""; done
+runtime_objs=$objs
 compile selfcheck "$rt/test/rt_bounded_read_allocation_selfcheck.c" "-Wall -Wextra -Werror"
 
 exe="$work/rt_bounded_read_allocation_selfcheck"
@@ -74,4 +79,31 @@ for spec in "4096 8 4097" "4194304 3 4194305"; do
     printf '%s\n' "$bench" | grep -q "\"max_malloc_request\":$3," ||
         { echo "FAIL — bench $1 allocated more than size+1 (expected max_malloc_request $3)"; exit 1; }
 done
-echo "PASS — 42-case bounded read contract + 2 allocation benches (size+1, not limit)"
+objs=$runtime_objs
+compile fifo_selfcheck "$rt/test/rt_bounded_read_fifo_selfcheck.c" "-Wall -Wextra -Werror"
+fifo_exe="$work/rt_bounded_read_fifo_selfcheck"
+# shellcheck disable=SC2086
+"${CC:-cc}" $objs -o "$fifo_exe" -lpthread -ldl -lm > "$work/fifo-link.log" 2>&1 ||
+    { echo "FAIL — FIFO selfcheck did not link (see $work/fifo-link.log)"; exit 1; }
+
+fifo=$(timeout --kill-after=2s 60 "$fifo_exe" "$work/files" 2>&1)
+status=$?
+printf '%s\n' "$fifo"
+[ "$status" -eq 0 ] || { echo "FAIL — FIFO contract exited $status"; exit 1; }
+printf '%s\n' "$fifo" | grep -Fxq 'PASS bounded FIFO provider contract: 14/14 cases' ||
+    { echo "FAIL — FIFO contract did not report 14/14 cases"; exit 1; }
+
+objs=$runtime_objs
+compile shared_parse_cell_selfcheck "$rt/test/rt_shared_parse_cell_read_v1_selfcheck.c" \
+    "-Wall -Wextra -Werror -DSIMPLE_TEST_CORE_RUNTIME=1"
+parse_cell_exe="$work/rt_shared_parse_cell_read_v1_selfcheck"
+# shellcheck disable=SC2086
+"${CC:-cc}" $objs -o "$parse_cell_exe" -lpthread -ldl -lm > "$work/parse-cell-link.log" 2>&1 ||
+    { echo "FAIL — shared parse-cell selfcheck did not link (see $work/parse-cell-link.log)"; exit 1; }
+
+timeout --kill-after=2s 30 "$parse_cell_exe" "$work/files/shared-parse-cell"
+status=$?
+[ "$status" -eq 0 ] || { echo "FAIL — shared parse-cell contract exited $status"; exit 1; }
+echo "PASS shared parse-cell contract: real core-C text owner"
+
+echo "PASS — 42-case bounded read contract + 2 allocation benches (size+1, not limit) + 14 FIFO cases + shared parse-cell contract"

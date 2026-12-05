@@ -1,0 +1,283 @@
+#!/bin/sh
+# Unit & contract tests for:
+#   - cross-compile-platform-rc.shs (release/debug/both + Linux cross policy)
+#   - native-platform-rc.shs (darwin-arm64, darwin-x86_64, windows-x86_64-msvc)
+#   - platform-wide-rc-manifest.shs (all 11 GH-available platforms, release+debug)
+#   - package-phase1-spk.shs (release + debug SPK & dynlib packaging)
+#   - cross-compile-platform-tools.shs (all 11 platforms x 11 Simple tools/MCP)
+#   - platform-wide-tools-manifest.shs (tools & MCP RC qualification)
+#   - workflow YAML contracts (platform-wide-rc.yml + platform-wide-tools-rc.yml)
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+TMP=$(mktemp -d /tmp/simple-platform-wide-rc-test.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+fail() {
+  echo "platform_wide_rc_test: FAIL: $*" >&2
+  exit 1
+}
+
+# 1. POSIX syntax & selftests
+for s in \
+  scripts/release/cross-compile-platform-rc.shs \
+  scripts/release/native-platform-rc.shs \
+  scripts/release/platform-wide-rc-manifest.shs \
+  scripts/release/package-phase1-spk.shs \
+  scripts/release/cross-compile-platform-tools.shs \
+  scripts/release/platform-wide-tools-manifest.shs; do
+  sh -n "$ROOT/$s" || fail "syntax error in $s"
+done
+
+sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --selftest >/dev/null || fail "cross-compile-platform-rc --selftest failed"
+sh "$ROOT/scripts/release/native-platform-rc.shs" --selftest >/dev/null || fail "native-platform-rc --selftest failed"
+sh "$ROOT/scripts/release/cross-compile-platform-tools.shs" --selftest >/dev/null || fail "cross-compile-platform-tools --selftest failed"
+
+# 2. Manifest qualification (all-platform release + debug + experimental SimpleOS + tiers)
+SOURCE=1234567890abcdef1234567890abcdef12345678
+mkdir -p \
+  "$TMP/in/platform-rc-linux-x86_64-release" \
+  "$TMP/in/platform-rc-linux-x86_64-debug" \
+  "$TMP/in/platform-rc-darwin-arm64-release" \
+  "$TMP/in/platform-rc-darwin-arm64-debug" \
+  "$TMP/in/platform-rc-windows-x86_64-msvc-release" \
+  "$TMP/in/platform-rc-windows-x86_64-msvc-debug" \
+  "$TMP/in/platform-rc-darwin-x86_64-release" \
+  "$TMP/in/platform-rc-darwin-x86_64-debug" \
+  "$TMP/in/platform-rc-simpleos-x86_64-release" \
+  "$TMP/pkgs"
+
+write_receipt() {
+  _dir=$1 _plat=$2 _triple=$3 _var=$4 _bstat=$5 _dstat=$6 _dok=$7 _dtot=$8
+  cat > "$_dir/receipt.sdn" <<EOF
+schema: simple-cross-platform-rc-receipt-v1
+source_revision: $SOURCE
+platform: $_plat
+target_triple: $_triple
+phase: 4
+variant: $_var
+overall_status: ok
+bin_status: $_bstat
+bin_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+debug_bin_status: $_dstat
+debug_bin_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+dynlib_ok_count: $_dok
+dynlib_total_count: $_dtot
+EOF
+}
+
+write_receipt "$TMP/in/platform-rc-linux-x86_64-release" linux-x86_64 x86_64-unknown-linux-gnu release ok skipped 2 2
+write_receipt "$TMP/in/platform-rc-linux-x86_64-debug" linux-x86_64 x86_64-unknown-linux-gnu debug skipped ok 0 0
+write_receipt "$TMP/in/platform-rc-darwin-arm64-release" darwin-arm64 aarch64-apple-darwin release ok skipped 2 2
+write_receipt "$TMP/in/platform-rc-darwin-arm64-debug" darwin-arm64 aarch64-apple-darwin debug skipped ok 0 0
+write_receipt "$TMP/in/platform-rc-windows-x86_64-msvc-release" windows-x86_64-msvc x86_64-pc-windows-msvc release ok skipped 1 2
+write_receipt "$TMP/in/platform-rc-windows-x86_64-msvc-debug" windows-x86_64-msvc x86_64-pc-windows-msvc debug skipped ok 0 0
+write_receipt "$TMP/in/platform-rc-darwin-x86_64-release" darwin-x86_64 x86_64-apple-darwin release ok skipped 2 2
+write_receipt "$TMP/in/platform-rc-darwin-x86_64-debug" darwin-x86_64 x86_64-apple-darwin debug skipped ok 0 0
+cat > "$TMP/in/platform-rc-simpleos-x86_64-release/receipt.sdn" <<EOF
+schema: simple-simpleos-rc-receipt-v1
+source_revision: $SOURCE
+platform: simpleos-x86_64
+target_triple: x86_64-unknown-simpleos
+tier: experimental
+overall_status: ok
+kernel_artifact: simpleos_x86_64.elf
+kernel_sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+image_count: 1
+EOF
+
+for p in linux-x86_64 darwin-arm64 windows-x86_64-msvc darwin-x86_64; do
+  printf 'rel %s\n' "$p" > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-$p.spk"
+  printf 'dbg %s\n' "$p" > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-$p-debug.spk"
+  printf 'dyn %s\n' "$p" > "$TMP/pkgs/simple-backends-1.0.0-rc.80-$p.tar.gz"
+  (cd "$TMP/pkgs" && \
+    sha256sum "simple-bootstrap-1.0.0-rc.80-$p.spk" > "simple-bootstrap-1.0.0-rc.80-$p.spk.sha256" && \
+    sha256sum "simple-bootstrap-1.0.0-rc.80-$p-debug.spk" > "simple-bootstrap-1.0.0-rc.80-$p-debug.spk.sha256" && \
+    sha256sum "simple-backends-1.0.0-rc.80-$p.tar.gz" > "simple-backends-1.0.0-rc.80-$p.tar.gz.sha256")
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-bootstrap-1.0.0-rc.80-$p.spk" >/dev/null || fail "release SPK failed schema for $p"
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-bootstrap-1.0.0-rc.80-$p-debug.spk" >/dev/null || fail "debug SPK failed schema for $p"
+done
+printf 'simpleos image\n' > "$TMP/pkgs/simple-os-1.0.0-rc.80-simpleos-x86_64.tar.gz"
+(cd "$TMP/pkgs" && sha256sum "simple-os-1.0.0-rc.80-simpleos-x86_64.tar.gz" > "simple-os-1.0.0-rc.80-simpleos-x86_64.tar.gz.sha256")
+sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-os-1.0.0-rc.80-simpleos-x86_64.tar.gz" >/dev/null || fail "SimpleOS archive failed schema"
+
+sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64,windows-x86_64-msvc,darwin-x86_64,simpleos-x86_64" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest.sdn" "release,debug" >/dev/null || fail "manifest failed on valid 5-platform stable+experimental fixture"
+grep -Fx 'qualified_platform_count: 5' "$TMP/manifest.sdn" >/dev/null || fail "expected 5 qualified platforms"
+grep -Fx 'stable_qualified_count: 3' "$TMP/manifest.sdn" >/dev/null || fail "expected 3 stable qualified platforms"
+grep -Fx 'experimental_qualified_count: 2' "$TMP/manifest.sdn" >/dev/null || fail "expected 2 experimental qualified platforms"
+grep -Fx 'qualified_release_count: 5' "$TMP/manifest.sdn" >/dev/null || fail "expected 5 qualified release packages"
+grep -Fx 'qualified_debug_count: 4' "$TMP/manifest.sdn" >/dev/null || fail "expected 4 qualified debug packages"
+grep -Fx '    os_archive: simple-os-1.0.0-rc.80-simpleos-x86_64.tar.gz' "$TMP/manifest.sdn" >/dev/null || fail "expected SimpleOS os_archive in manifest"
+grep -Fx 'release_status: ready' "$TMP/manifest.sdn" >/dev/null || fail "expected release_status ready"
+
+# Negative: wrong commit SHA on debug receipt must block publication
+sed -i 's/^source_revision: .*/source_revision: ffffffffffffffffffffffffffffffffffffffff/' "$TMP/in/platform-rc-darwin-arm64-debug/receipt.sdn"
+if sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64,windows-x86_64-msvc" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest-bad-sha.sdn" "release,debug" >/dev/null 2>&1; then
+  fail "manifest accepted mismatched debug source_revision"
+fi
+grep -Fx 'release_status: blocked' "$TMP/manifest-bad-sha.sdn" >/dev/null || fail "mismatched commit did not block"
+
+# 3. package-phase1-spk.shs packages release + debug SPKs and dynlibs
+mkdir -p "$TMP/repo/scripts/release" "$TMP/repo/scripts/lib" "$TMP/repo/assets/fonts" "$TMP/dynlibs"
+cp "$ROOT/scripts/release/package-phase1-spk.shs" "$TMP/repo/scripts/release/"
+cp "$ROOT/scripts/lib/host.shs" "$TMP/repo/scripts/lib/"
+cat > "$TMP/repo/scripts/check_release_payload.shs" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+printf 'license\n' > "$TMP/repo/LICENSE"
+printf 'notices\n' > "$TMP/repo/THIRD_PARTY_NOTICES.md"
+printf 'fake-simple\n' > "$TMP/fake-simple"
+printf 'fake-simple-debug\n' > "$TMP/fake-simple-debug"
+printf 'fake-c-so\n' > "$TMP/dynlibs/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+printf 'backend_c=ok\n' > "$TMP/dynlibs/STATUS"
+
+(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple" 4 "" "$TMP/dynlibs" release >/dev/null)
+tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk" > "$TMP/spk-rel.list"
+grep -Fq 'bin/simple-runtime' "$TMP/spk-rel.list" || fail "release binary missing from SPK"
+grep -Fq 'lib/backends/libbackend_c-x86_64-unknown-linux-gnu-v1.so' "$TMP/spk-rel.list" || fail "dynlib missing from release SPK"
+
+(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple-debug" 4 "" "" debug >/dev/null)
+tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64-debug.spk" > "$TMP/spk-dbg.list"
+grep -Fq 'bin/simple-debug' "$TMP/spk-dbg.list" || fail "debug binary missing from debug SPK"
+grep -Fq 'BUILD_VARIANT' "$TMP/spk-dbg.list" || fail "BUILD_VARIANT missing from debug SPK"
+
+# 4. Tools & MCP RC manifest qualification (positive + tier counts + tampered checksum negative)
+mkdir -p "$TMP/tools-in/platform-tools-linux-x86_64" "$TMP/tools-in/platform-tools-darwin-arm64" "$TMP/tools-in/platform-tools-freebsd-x86_64" "$TMP/tools-pkgs"
+for p in linux-x86_64 darwin-arm64 freebsd-x86_64; do
+  cat > "$TMP/tools-in/platform-tools-$p/receipt.sdn" <<EOF
+schema: simple-platform-tools-rc-receipt-v1
+source_revision: $SOURCE
+simple_rc_tag: rc-1.0.0-rc.80
+platform: $p
+variant: release
+overall_status: ok
+tool_ok_count: 5
+tool_fail_count: 0
+tool_total_count: 5
+EOF
+  printf 'tools %s\n' "$p" > "$TMP/tools-pkgs/simple-tools-1.0.0-rc.80-$p.tar.gz"
+  printf 'mcp %s\n' "$p" > "$TMP/tools-pkgs/simple-mcp-1.0.0-rc.80-$p.tar.gz"
+  (cd "$TMP/tools-pkgs" && \
+    sha256sum "simple-tools-1.0.0-rc.80-$p.tar.gz" > "simple-tools-1.0.0-rc.80-$p.tar.gz.sha256" && \
+    sha256sum "simple-mcp-1.0.0-rc.80-$p.tar.gz" > "simple-mcp-1.0.0-rc.80-$p.tar.gz.sha256")
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-tools-1.0.0-rc.80-$p.tar.gz" >/dev/null || fail "tools archive failed schema for $p"
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-mcp-1.0.0-rc.80-$p.tar.gz" >/dev/null || fail "mcp archive failed schema for $p"
+done
+
+sh "$ROOT/scripts/release/platform-wide-tools-manifest.shs" \
+  tools-1.0.0-rc.80 rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64,freebsd-x86_64" \
+  "$TMP/tools-in" "$TMP/tools-pkgs" "$TMP/tools-manifest.sdn" release >/dev/null || fail "tools manifest failed on valid fixture"
+grep -Fx 'qualified_platform_count: 3' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected 3 qualified tools platforms"
+grep -Fx 'stable_qualified_count: 2' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected 2 stable tools platforms"
+grep -Fx 'experimental_qualified_count: 1' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected 1 experimental tools platform"
+grep -Fx 'release_status: ready' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected tools release_status ready"
+
+printf 'corrupted\n' > "$TMP/tools-pkgs/simple-mcp-1.0.0-rc.80-darwin-arm64.tar.gz"
+if sh "$ROOT/scripts/release/platform-wide-tools-manifest.shs" \
+  tools-1.0.0-rc.80 rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64" \
+  "$TMP/tools-in" "$TMP/tools-pkgs" "$TMP/tools-manifest-bad.sdn" release >/dev/null 2>&1; then
+  fail "tools manifest accepted tampered mcp archive checksum"
+fi
+grep -Fx 'release_status: blocked' "$TMP/tools-manifest-bad.sdn" >/dev/null || fail "tampered mcp checksum did not block"
+
+# 5. Platform tier policy (config/ci_platform_tiers.sdn) & workflow YAML contracts
+[ -f "$ROOT/config/ci_platform_tiers.sdn" ] || fail "missing config/ci_platform_tiers.sdn"
+python3 - \
+  "$ROOT/config/ci_platform_tiers.sdn" \
+  "$ROOT/.github/workflows/platform-wide-rc.yml" \
+  "$ROOT/.github/workflows/platform-wide-tools-rc.yml" \
+  "$ROOT/.github/workflows/release.yml" \
+  "$ROOT/.github/workflows/phase-ladder-rung.yml" <<'PY'
+import sys, yaml
+
+tiers_path, rc_path, tools_path, rel_path, rung_path = sys.argv[1:6]
+with open(tiers_path, 'r', encoding='utf-8') as f:
+    tiers = yaml.safe_load(f)
+assert tiers.get('schema') == 'simple-ci-platform-tiers/1', 'bad tiers schema'
+stable = {r['platform'] for r in tiers['stable_platforms']}
+experimental = {r['platform'] for r in tiers['experimental_platforms']}
+assert stable == {'linux-x86_64', 'linux-aarch64', 'darwin-arm64', 'windows-x86_64', 'windows-x86_64-msvc'}, stable
+assert experimental == {'darwin-x86_64', 'windows-aarch64', 'linux-riscv64', 'freebsd-x86_64', 'freebsd-aarch64', 'freebsd-riscv64', 'simpleos-x86_64'}, experimental
+assert not (stable & experimental), 'overlap between stable and experimental'
+
+with open(rc_path, 'r', encoding='utf-8') as f:
+    rc = yaml.safe_load(f)
+assert isinstance(rc, dict) and 'jobs' in rc
+rc_on = rc.get('on') or rc.get(True) or {}
+assert 'schedule' in rc_on, 'platform-wide-rc missing nightly schedule trigger'
+assert 'simpleos-build' in rc['jobs'], 'platform-wide-rc missing simpleos-build'
+assert rc['jobs']['simpleos-build'].get('continue-on-error') is True, 'simpleos-build must be experimental (continue-on-error: true)'
+assert 'continue-on-error' in rc['jobs']['cross-build'], 'cross-build missing experimental continue-on-error'
+assert 'continue-on-error' in rc['jobs']['darwin-build'], 'darwin-build missing experimental continue-on-error'
+assert rc['jobs']['windows-msvc-build'].get('continue-on-error') is not True, 'windows-msvc-build must remain stable/blocking'
+
+with open(tools_path, 'r', encoding='utf-8') as f:
+    tools = yaml.safe_load(f)
+assert isinstance(tools, dict) and 'jobs' in tools
+assert 'continue-on-error' in tools['jobs']['tools-cross'], 'tools-cross missing experimental continue-on-error'
+assert 'continue-on-error' in tools['jobs']['tools-darwin'], 'tools-darwin missing experimental continue-on-error'
+assert tools['jobs']['tools-windows-msvc'].get('continue-on-error') is not True, 'tools-windows-msvc must remain stable/blocking'
+
+with open(rel_path, 'r', encoding='utf-8') as f:
+    rel = yaml.safe_load(f)
+assert isinstance(rel, dict) and 'jobs' in rel
+bb = rel['jobs']['build-bootstrap']
+by_plat = {row['platform']: row for row in bb['strategy']['matrix']['include']}
+for sp in ('linux-x86_64', 'linux-aarch64', 'darwin-arm64', 'windows-x86_64'):
+    assert not by_plat[sp].get('experimental'), f'release.yml {sp} must be stable'
+    assert not by_plat[sp].get('cross_compile'), f'release.yml {sp} must not be cross_compile'
+for ep in ('darwin-x86_64', 'windows-aarch64', 'freebsd-x86'):
+    assert by_plat[ep].get('experimental') is True, f'release.yml {ep} must be experimental'
+assert 'startsWith(matrix.os' not in str(bb.get('continue-on-error', '')), 'release.yml must not mark darwin-arm64 non-blocking'
+assert rel['jobs']['simpleos-build'].get('continue-on-error') is True, 'release.yml simpleos-build must be experimental'
+assert 'simpleos-build.result' not in str(rel['jobs']['create-release'].get('if', '')), 'release.yml create-release must not block on experimental simpleos-build'
+
+with open(rung_path, 'r', encoding='utf-8') as f:
+    rung = yaml.safe_load(f)
+assert isinstance(rung, dict) and 'jobs' in rung
+assert 'continue-on-error' in rung['jobs']['native'], 'phase-ladder-rung native missing experimental continue-on-error'
+assert rung['jobs']['freebsd'].get('continue-on-error') is True, 'phase-ladder-rung freebsd must be experimental (continue-on-error: true)'
+PY
+grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder.yml" || fail "phase-ladder.yml missing commit checkout pin"
+grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder-rung.yml" || fail "phase-ladder-rung.yml missing commit checkout pin"
+grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing target_commit pin"
+grep -Fq '.peak_kib' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing stale peak_kib prune"
+grep -Fq 'gh workflow run platform-wide-tools-rc.yml' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing tools RC auto-dispatch"
+grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing target_commit pin"
+grep -Fq -- '--target "$TARGET_COMMIT"' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing gh release --target pin"
+
+# 11. Verify core-host-slim composition and closure-budget dry-run contracts on both RC scripts
+_dry_cross_main=$(sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --platform linux-x86_64 --compiler /bin/true --out "$TMP/slim-c1" --entry src/app/cli/main.spl --closure-budget 1200 --dry-run)
+printf '%s\n' "$_dry_cross_main" | grep -Fq 'COMPOSITION=core-host-slim' || fail "cross-rc main.spl missing COMPOSITION=core-host-slim"
+printf '%s\n' "$_dry_cross_main" | grep -Fq 'CLOSURE_BUDGET=1200' || fail "cross-rc main.spl missing CLOSURE_BUDGET=1200"
+printf '%s\n' "$_dry_cross_main" | grep -Fq -- '--source src/compositions/core_host_slim' || fail "cross-rc main.spl missing core_host_slim root"
+if printf '%s\n' "$_dry_cross_main" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os'; then
+  fail "cross-rc core-host-slim main.spl must omit --source src/os"
+fi
+_dry_cross_boot=$(sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --platform linux-x86_64 --compiler /bin/true --out "$TMP/slim-c2" --entry src/app/cli/bootstrap_main.spl --dry-run)
+printf '%s\n' "$_dry_cross_boot" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os' || fail "cross-rc bootstrap_main.spl must keep --source src/os"
+_dry_native_main=$(sh "$ROOT/scripts/release/native-platform-rc.shs" --platform darwin-arm64 --compiler /bin/true --out "$TMP/slim-n1" --entry src/app/cli/main.spl --closure-budget 1000 --dry-run)
+printf '%s\n' "$_dry_native_main" | grep -Fq 'COMPOSITION=core-host-slim' || fail "native-rc main.spl missing COMPOSITION=core-host-slim"
+printf '%s\n' "$_dry_native_main" | grep -Fq 'CLOSURE_BUDGET=1000' || fail "native-rc main.spl missing CLOSURE_BUDGET=1000"
+printf '%s\n' "$_dry_native_main" | grep -Fq -- '--source src/compositions/core_host_slim' || fail "native-rc main.spl missing core_host_slim root"
+if printf '%s\n' "$_dry_native_main" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os'; then
+  fail "native-rc core-host-slim main.spl must omit --source src/os"
+fi
+_dry_native_def=$(sh "$ROOT/scripts/release/native-platform-rc.shs" --platform darwin-arm64 --compiler /bin/true --out "$TMP/slim-n2" --composition default --entry src/app/cli/main.spl --dry-run)
+printf '%s\n' "$_dry_native_def" | grep -Fq 'COMPOSITION=default' || fail "native-rc default composition failed"
+printf '%s\n' "$_dry_native_def" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os' || fail "native-rc default composition must keep --source src/os"
+
+# 12. Verify Windows MSVC disables POSIX-only wait4 HIR sharding while keeping MIR sharding,
+#     and host-compiler disables HIR sharding only for the pre-fix rc.74 producer bootstrap.
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-0}"' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}"' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must keep macOS SIMPLE_HIR_SHARDING default 1"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-0}"' "$ROOT/scripts/release/cross-compile-platform-tools.shs" || fail "cross-compile-platform-tools.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}"' "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "cross-compile-platform-rc.shs must forward SIMPLE_HIR_SHARDING with default 1"
+grep -Fq 'SIMPLE_HIR_SHARDING: "0"' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml must set SIMPLE_HIR_SHARDING=0 for host-compiler rc.74 bootstrap"
+
+echo "PASS — platform_wide_rc_test (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64 + tools/MCP + release.yml tier contracts)"

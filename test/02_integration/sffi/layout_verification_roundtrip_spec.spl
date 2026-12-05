@@ -1,3 +1,5 @@
+# @tag:in-development
+# Reason: Uses before_all: / after_all: hook block syntax which is not supported in std.spec / current parser
 # @cover src/compiler/30.types/type_layout.spl 80%
 # @cover src/compiler/90.tools/header_gen/c_header.spl 60%
 """
@@ -14,15 +16,15 @@ Tests ABI/layout verification across the SFFI boundary:
 1. **Layout computation** -- `verify_c_layout` computes field offsets and sizes
    using C alignment rules for `@repr("C")` structs.
 2. **Static assert generation** -- `generate_c_static_asserts` emits
-   `_Static_assert` statements that gcc can compile to verify layout agreement.
+   `_Static_assert` statements that clang can compile to verify layout agreement.
 3. **Positive test** -- Well-aligned struct produces `_Static_assert` that
-   compiles cleanly with `gcc -c`.
+   compiles cleanly with `clang -c`.
 4. **Negative test** -- Deliberately wrong `_Static_assert` causes compilation
    failure, proving the assertions are meaningful.
 5. **Cross-architecture** -- Layout computation for different target
    architectures produces consistent results.
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec
@@ -36,12 +38,15 @@ use compiler.types.type_layout.{
     compute_struct_layout, compute_c_layout,
     align_up, is_aligned, is_power_of_two
 }
-from hir_definitions import {HirField, HirExpr, HirExprKind}
-from hir_types import {SymbolId, HirType, HirTypeKind}
-from lexer import {Span}
+use compiler.hir.hir_definitions.{HirField, HirExpr, HirExprKind}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+
+use std.platform.{temp_dir}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_layout_roundtrip"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_layout_roundtrip"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -54,36 +59,30 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
-
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
-
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
 
 fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 fn write_source(path: text, content: text) -> bool:
     val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    val (_out, _err, code) = shell_run(cmd)
     code == 0
 
 fn empty_span() -> Span:
-    Span(start: 0, end_pos: 0, line: 1, col: 1)
+    Span.new(0, 0, 1, 1)
 
 fn make_hir_type(kind: HirTypeKind) -> HirType:
     HirType(kind: kind, span: empty_span())
@@ -322,8 +321,8 @@ describe "SFFI Layout Verification Round-Trip":
             expect(is_power_of_two(6)).to_equal(false)
             expect(is_power_of_two(0)).to_equal(false)
 
-    describe "gcc compilation of static asserts (positive)":
-        it "compiles correct _Static_assert with gcc successfully":
+    describe "clang compilation of static asserts (positive)":
+        it "compiles correct _Static_assert with clang successfully":
             if not has_c_compiler():
                 return "skip: no C compiler available"
 
@@ -363,8 +362,8 @@ describe "SFFI Layout Verification Round-Trip":
             ])
 
             if code != 0:
-                print("gcc stdout: " + out)
-                print("gcc stderr: " + err)
+                print("clang stdout: " + out)
+                print("clang stderr: " + err)
             expect(code).to_equal(0)
 
         it "compiles layout check for struct with padding":
@@ -404,8 +403,8 @@ describe "SFFI Layout Verification Round-Trip":
             ])
 
             if code != 0:
-                print("gcc stdout: " + out)
-                print("gcc stderr: " + err)
+                print("clang stdout: " + out)
+                print("clang stderr: " + err)
             expect(code).to_equal(0)
 
         it "compiles layout check for struct with f64 alignment":
@@ -444,11 +443,11 @@ describe "SFFI Layout Verification Round-Trip":
             ])
 
             if code != 0:
-                print("gcc stdout: " + out)
-                print("gcc stderr: " + err)
+                print("clang stdout: " + out)
+                print("clang stderr: " + err)
             expect(code).to_equal(0)
 
-    describe "gcc compilation of static asserts (negative)":
+    describe "clang compilation of static asserts (negative)":
         it "fails when _Static_assert has deliberately wrong size":
             if not has_c_compiler():
                 return "skip: no C compiler available"

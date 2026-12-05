@@ -16,6 +16,112 @@ use super::lowerer::Lowerer;
 /// this must move with it.
 const OPTION_ENUM_ID: i64 = 1;
 
+/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` guard
+/// with no `elif`/`else` whose body ends by leaving the block.
+fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
+    let Node::If(if_stmt) = node else { return None };
+    if if_stmt.let_pattern.is_some() || !if_stmt.elif_branches.is_empty() || if_stmt.else_block.is_some() {
+        return None;
+    }
+    if !matches!(
+        if_stmt.then_block.statements.last(),
+        Some(Node::Return(_) | Node::Break(_) | Node::Continue(_))
+    ) {
+        return None;
+    }
+    let subject = match &if_stmt.condition {
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
+            Expr::ExistsCheck(inner) => inner.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match subject {
+        Expr::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// True when any later statement still uses `name` -- or a bare alias of it
+/// (`val a = name`, transitively), which inherits the narrowed type -- as an
+/// Option or assigns it, so narrowing to the payload would change that
+/// statement's meaning.
+fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
+    let names = std::cell::RefCell::new(vec![name.to_string()]);
+    loop {
+        let before = names.borrow().len();
+        let alias_probe = |node: &Node| {
+            if let Node::Let(stmt) = node {
+                if let (Pattern::Identifier(alias) | Pattern::MutIdentifier(alias), Some(Expr::Identifier(source))) =
+                    (&stmt.pattern, &stmt.value)
+                {
+                    let mut names = names.borrow_mut();
+                    if names.contains(source) && !names.contains(alias) {
+                        names.push(alias.clone());
+                    }
+                }
+            }
+            false
+        };
+        let probe = super::module_lowering::AstProbe { expr: &|_| false, node: &alias_probe };
+        tail.iter().for_each(|node| {
+            super::module_lowering::node_any(node, &probe);
+        });
+        if names.borrow().len() == before {
+            break;
+        }
+    }
+    let names = names.into_inner();
+    let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if names.iter().any(|known| known == n));
+    let expr_probe = |expr: &Expr| match expr {
+        Expr::MethodCall { receiver, method, .. } => {
+            is_name(receiver)
+                && matches!(
+                    method.as_str(),
+                    "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+                        | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "take" | "replace"
+                        | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
+                )
+        }
+        Expr::OptionalMethodCall { receiver, .. } => is_name(receiver),
+        Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => is_name(inner),
+        Expr::OptionalChain { expr, .. }
+        | Expr::Coalesce { expr, .. }
+        | Expr::UnwrapOr { expr, .. }
+        | Expr::UnwrapElse { expr, .. }
+        | Expr::UnwrapOrReturn { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::CastOr { expr, .. }
+        | Expr::CastElse { expr, .. }
+        | Expr::CastOrReturn { expr, .. } => is_name(expr),
+        Expr::Match { subject, .. } => is_name(subject),
+        Expr::Binary { op, left, right } => {
+            matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Is) && (is_name(left) || is_name(right))
+        }
+        _ => false,
+    };
+    let pattern_on_name = |condition: &Expr| match condition {
+        Expr::ExistsCheck(inner) => is_name(inner),
+        other => is_name(other),
+    };
+    let node_probe = |node: &Node| match node {
+        Node::Assignment(stmt) => is_name(&stmt.target),
+        Node::If(stmt) => {
+            (stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition))
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(pattern, condition, _)| pattern.is_some() && pattern_on_name(condition))
+        }
+        Node::While(stmt) => stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition),
+        Node::Match(stmt) => is_name(&stmt.subject),
+        _ => false,
+    };
+    let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
+    tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
+}
+
 /// Map an augmented-assignment operator to the binary operator it desugars to.
 ///
 /// Returns `None` for a plain `=` and for `~=` — neither carries an arithmetic
@@ -492,8 +598,10 @@ impl Lowerer {
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
         let mut stmts = Vec::new();
-        for node in &block.statements {
+        for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
+            let narrowed = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx);
+            stmts.extend(narrowed);
         }
 
         // Exit block scope
@@ -501,6 +609,55 @@ impl Lowerer {
         ctx.local_map = saved_local_map;
 
         Ok(stmts)
+    }
+
+    /// `if x.is_none(): return` (or `if not x.?:`) with no `elif`/`else` and
+    /// a then-block that ends in `return`/`break`/`continue` proves `x`
+    /// present for the rest of the enclosing block. Rebind `x` there to its
+    /// unwrapped struct/class payload so a struct- or trait-typed slot (call
+    /// argument, field init, field store, `val p = x`) receives the object and
+    /// not the Option word: the JIT read the `Some` box (`b.id` gave 1 for 42)
+    /// and trait dispatch missed the vtable (exit 70). The rebinding is
+    /// skipped when the tail still treats `x` as an Option (Option methods,
+    /// `??`, `.?`, `if val`/`match`/comparison on it) or reassigns it.
+    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
+        let Some(name) = diverging_absence_guard_subject(node) else {
+            return Vec::new();
+        };
+        let Some(subject_idx) = ctx.lookup(name) else {
+            return Vec::new();
+        };
+        let Some((subject_ty, mutability)) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))
+        else {
+            return Vec::new();
+        };
+        let Some(payload_ty) = self
+            .optional_reference_payload_inner(subject_ty)
+            .or_else(|| self.optional_enum_payload_inner(subject_ty))
+        else {
+            return Vec::new();
+        };
+        if !matches!(self.module.types.get(payload_ty), Some(HirType::Struct { .. })) {
+            return Vec::new();
+        }
+        if tail_keeps_optional_view(name, tail) {
+            return Vec::new();
+        }
+        let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
+        vec![HirStmt::Let {
+            local_index: narrowed_idx,
+            ty: payload_ty,
+            value: Some(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: payload_ty,
+            }),
+        }]
     }
 
     fn lower_elif_chain(
@@ -581,13 +738,13 @@ impl Lowerer {
                 if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
                     return Err(LowerError::Unsupported(message));
                 }
-                // Check for tuple pattern destructuring: val (a, b) = expr
-                // Also handle Pattern::Typed wrapping a tuple pattern
+                // Check for tuple/array pattern destructuring: val (a, b) = expr / val [p, q] = expr
+                // Also handle Pattern::Typed wrapping a sequence pattern
                 let inner_pattern = match &let_stmt.pattern {
                     Pattern::Typed { pattern, .. } => pattern.as_ref(),
                     p => p,
                 };
-                if let Pattern::Tuple(patterns) = inner_pattern {
+                if let Pattern::Tuple(patterns) | Pattern::Array(patterns) = inner_pattern {
                     return self.lower_tuple_destructuring(patterns, let_stmt, ctx);
                 }
 
@@ -645,6 +802,8 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
+                        self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                     }
                 }
 
@@ -820,6 +979,9 @@ impl Lowerer {
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if let_stmt.ty.is_none() && pattern_type.is_none() {
+                    self.bind_uninferred_local(local_index, value.as_ref(), ctx);
+                }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
                 if let Some(HirExprKind::Lambda { params, body, .. }) = value.as_ref().map(|v| &v.kind) {
                     let fn_ty = self.module.types.register(HirType::Function {
@@ -834,6 +996,31 @@ impl Lowerer {
                 }
                 if is_untyped_empty_array_binding {
                     self.untyped_empty_array_locals.insert(local_index);
+                }
+
+                // An explicitly annotated numeric binding whose initializer
+                // lowers to a DIFFERENT numeric type used to reach the backend
+                // as a bare store of the initializer's value: the JIT slot then
+                // read back 0 (`val m: i64 = 7.9` printed 0, and the
+                // renderer's `var ix0: i64 = min_x` rasterized with a zeroed
+                // origin), while the interpreter coerced at the binding. Reuse
+                // the explicit `as` cast so both engines honour the annotation
+                // identically: truncate toward zero and narrow to the declared
+                // width, exactly like `x as T` in both engines.
+                // Bug: engine_specs_spec_runner_interpreter_divergence_2026-09-16 (shape 4).
+                if has_explicit_type
+                    && value
+                        .as_ref()
+                        .is_some_and(|v| v.ty != ty && Self::is_numeric_type_id(v.ty) && Self::is_numeric_type_id(ty))
+                {
+                    let init = value.take().expect("checked above");
+                    value = Some(HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(init),
+                            target: ty,
+                        },
+                        ty,
+                    });
                 }
 
                 Ok(vec![HirStmt::Let { local_index, ty, value }])
@@ -955,6 +1142,13 @@ impl Lowerer {
 
                 let target = self.lower_expr(assign_target, ctx)?;
                 let value = self.lower_expr(&assign.value, ctx)?;
+                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                // An untyped `var w = []` has no declared element type yet:
+                // its default element is not a word-array declaration.
+                let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
+                if !untyped_empty {
+                    self.reject_array_element_mismatch_at(target.ty, &value, "the assignment target", assign.span.line)?;
+                }
 
                 // E1052: Check for self mutation in immutable fn method
                 self.check_self_mutation_in_fn_method(&target, ctx)?;
@@ -1093,13 +1287,19 @@ impl Lowerer {
                     let expr = self.lower_bool_return_expr(v, ctx);
                     self.expected_target_type = prev_expected;
                     let expr = expr?;
-                    // The verdict names the function but not where it is:
-                    // imported modules lower under the entry file's path.
-                    self.validate_declared_return_type(ctx.return_type, expr.ty)
+                    // The verdict names the function; name the DEFINING module
+                    // too (`body_diagnostic_file`): imported modules lower
+                    // under the entry file's path, so a bare line number
+                    // pointed at the wrong file.
+                    // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
+                    self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
+                        .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
                         .map_err(|error| match error {
-                            LowerError::Unsupported(message) => {
-                                LowerError::Unsupported(format!("{message} (return at line {})", ret.span.line))
-                            }
+                            LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                                "{message} ({}, return at line {})",
+                                self.body_diagnostic_file(),
+                                ret.span.line
+                            )),
                             other => other,
                         })?;
 
@@ -1392,9 +1592,9 @@ impl Lowerer {
                     crate::hir::TypeId::ANY
                 });
 
-                // Check if this is a tuple pattern for destructuring
-                if let Pattern::Tuple(patterns) = &for_stmt.pattern {
-                    // Tuple destructuring in for loop: for (x, y) in items:
+                // Check if this is a tuple/array pattern for destructuring
+                if let Pattern::Tuple(patterns) | Pattern::Array(patterns) = &for_stmt.pattern {
+                    // Sequence destructuring in for loop: for (x, y) in items: / for [x, y] in items:
                     // Lower to: for __tuple_temp in items: { val x = __tuple_temp[0]; val y = __tuple_temp[1]; ... }
                     let temp_name = "__for_tuple_temp".to_string();
                     let temp_shadowed = ctx.lookup(&temp_name);
@@ -1405,20 +1605,10 @@ impl Lowerer {
                     // why the temp itself is saved too.
                     let mut destructured_shadowed: Vec<(String, Option<usize>)> = Vec::new();
 
-                    // Get tuple element types if available
-                    let element_types = if let Some(HirType::Tuple(types)) = self.module.types.get(element_ty) {
-                        Some(types.clone())
-                    } else {
-                        None
-                    };
-
-                    // Create let bindings for each tuple element
+                    // Create let bindings for each sequence element
                     let mut destructure_stmts = Vec::new();
                     for (i, pattern) in patterns.iter().enumerate() {
-                        let elem_ty = element_types
-                            .as_ref()
-                            .and_then(|types| types.get(i).copied())
-                            .unwrap_or(TypeId::ANY);
+                        let elem_ty = self.sequence_destructure_element_ty(element_ty, i);
 
                         // Create an index expression: __for_tuple_temp[i]
                         let index_expr = HirExpr {
@@ -1612,7 +1802,11 @@ impl Lowerer {
                         }]);
                     }
                 }
-                if matches!(expr, Expr::String(_) | Expr::TypedString(_, _)) {
+                // A docstring is dropped, unless it is the value tail of a
+                // `-> text` function (marked in `lower_function`).
+                if matches!(expr, Expr::String(_) | Expr::TypedString(_, _))
+                    && self.value_tail_match != Some(node as *const Node as usize)
+                {
                     return Ok(vec![]);
                 }
                 if let Some(stmts) = self.try_lower_host_gpu_lane_statement(expr, ctx)? {
@@ -2074,6 +2268,7 @@ impl Lowerer {
     ) -> LowerResult<Vec<HirStmt>> {
         // Lower the subject expression once
         let subject_hir = self.lower_subject_for_patterns(&match_stmt.subject, match_stmt.arms.iter().map(|a| &a.pattern), false, ctx)?;
+        self.reject_uninferred(&subject_hir, "a match subject", ctx)?;
         let subject_ty = subject_hir.ty;
 
         // Create a temporary local to hold the subject value
@@ -2488,19 +2683,7 @@ impl Lowerer {
             // path; a subject KNOWN to be a struct keeps the positional-struct
             // path; an unknown/ANY subject falls back to the variant-name test
             // so closure type degradation cannot re-trigger the miscompile.
-            let subject_is_known_enum = matches!(self.module.types.get(subject_ty), Some(HirType::Enum { .. }));
-            let subject_is_known_struct = matches!(self.module.types.get(subject_ty), Some(HirType::Struct { .. }));
-            let variant_of_some_enum = || {
-                self.global_enum_defs.as_ref().is_some_and(|defs| {
-                    defs.values()
-                        .any(|vs| vs.iter().any(|(v, _)| v == enum_variant.as_str()))
-                }) || self.module.types.iter().any(|(_, ty)| {
-                    matches!(ty, HirType::Enum { variants, .. }
-                        if variants.iter().any(|(v, _)| v == enum_variant.as_str()))
-                })
-            };
-            let struct_reinterpret_ok =
-                enum_name == "_" && !subject_is_known_enum && (subject_is_known_struct || !variant_of_some_enum());
+            let struct_reinterpret_ok = !self.is_enum_variant_for_pattern(enum_name, enum_variant, subject_ty);
             let class_struct_fields: Option<Vec<(String, TypeId)>> = if struct_reinterpret_ok {
                 self.module.types.lookup(enum_variant.as_str()).and_then(|tid| {
                     if let Some(HirType::Struct { fields, .. }) = self.module.types.get(tid) {
@@ -2681,6 +2864,25 @@ impl Lowerer {
                                     ty: subject_ty,
                                 };
                                 self.erased_some_arm_binding(&subject, payload_expr_ty, ctx)
+                            } else if enum_variant == "Some"
+                                && payload_patterns.len() == 1
+                                && subject_is_optional
+                                && matches!(payload_expr_ty, TypeId::F32 | TypeId::F64)
+                            {
+                                // A float Option payload is raw bits OR a boxed
+                                // float (generic/untyped producers); MIR's
+                                // float `rt_unwrap_or_self` reader tells them
+                                // apart. seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
+                                HirExpr {
+                                    kind: HirExprKind::BuiltinCall {
+                                        name: "rt_unwrap_or_self".to_string(),
+                                        args: vec![HirExpr {
+                                            kind: HirExprKind::Local(subject_idx),
+                                            ty: subject_ty,
+                                        }],
+                                    },
+                                    ty: payload_expr_ty,
+                                }
                             } else if enum_variant == "Some" && payload_patterns.len() == 1 && subject_is_optional {
                                 HirExpr {
                                     kind: HirExprKind::If {
@@ -2810,7 +3012,14 @@ impl Lowerer {
                     // was already on the stack — the arm was selected
                     // correctly but bound `x = 0, y = 0`. See
                     // doc/08_tracking/bug/seed_interp_nested_struct_pattern_in_enum_payload_binds_zeros_2026-07-16.md.
-                    let struct_info = (nested_enum_name == "_")
+                    let nested_slot_ty = self
+                        .get_enum_variant_field_types_with_hint(enum_name, enum_variant, subject_ty)
+                        .and_then(|types| types.get(i).copied())
+                        .unwrap_or(TypeId::ANY);
+                    let nested_is_enum_variant =
+                        self.is_enum_variant_for_pattern(nested_enum_name, nested_variant_name, nested_slot_ty);
+                    let struct_info = (!nested_is_enum_variant
+                        && (nested_enum_name.is_empty() || nested_enum_name == "_"))
                         .then(|| self.module.types.lookup(nested_variant_name))
                         .flatten()
                         .and_then(|tid| match self.module.types.get(tid) {
@@ -2928,7 +3137,7 @@ impl Lowerer {
                                 value: Some(value),
                             });
                         }
-                    } else if self.is_real_enum_variant_name(nested_variant_name)
+                    } else if nested_is_enum_variant
                         || self.is_builtin_optional_variant_name(nested_variant_name)
                     {
                         // Nested ENUM-variant pattern inside an enum payload:
@@ -2949,14 +3158,18 @@ impl Lowerer {
                             kind: HirExprKind::Local(subject_idx),
                             ty: subject_ty,
                         };
-                        let slot_expr =
+                        let mut slot_expr =
                             Self::payload_slot_expr(enum_variant, &outer_subject_ref, i, payload_patterns.len());
+                        if nested_slot_ty != TypeId::ANY {
+                            slot_expr.ty = nested_slot_ty;
+                        }
                         // Walk the inner variant's own payload. Recursive, so a
                         // binder at depth 3+ (`C(L2.S(L3.X(n)), tag)`) is
                         // emitted too; the previous non-recursive loop bound
                         // only `Identifier` sub-patterns exactly one level in,
                         // leaving `n` at its stack zero.
                         self.bind_nested_payload(
+                            nested_enum_name,
                             nested_variant_name,
                             &slot_expr,
                             nested_patterns,
@@ -3006,6 +3219,7 @@ impl Lowerer {
     /// from another.
     pub(crate) fn bind_nested_payload(
         &mut self,
+        enum_name: &str,
         variant: &str,
         enum_expr: &HirExpr,
         payload_patterns: &[Pattern],
@@ -3020,20 +3234,17 @@ impl Lowerer {
         let arity = payload_patterns.len();
         for (j, sub) in payload_patterns.iter().enumerate() {
             let slot = Self::payload_slot_expr(variant, enum_expr, j, arity);
-            let slot = if enum_expr.ty == TypeId::ANY {
-                slot
-            } else {
-                self.or_pattern_payload_slot(slot, "_", variant, enum_expr.ty, j, sub)
-            };
+            let slot = self.or_pattern_payload_slot(slot, enum_name, variant, enum_expr.ty, j, sub);
             self.bind_subpattern(&slot, sub, binding_type_map, ctx, out);
         }
     }
 
-    /// #6953: a payload slot expression is ANY-typed. An or-pattern sitting in
-    /// it types its per-alternative binding guards by `slot.ty`, so give the
-    /// slot the variant's DECLARED field type -- the type
-    /// `nested_payload_condition` tests the same slot with. Other sub-pattern
-    /// kinds keep the ANY slot they always had.
+    /// #6953: a payload slot expression is ANY-typed. Sub-patterns that need
+    /// the declared field type for per-alternative guards, enum-vs-struct
+    /// disambiguation, or sequence element typing receive the variant's
+    /// DECLARED field type -- the type `nested_payload_condition` tests the
+    /// same slot with. Other sub-pattern kinds keep the ANY slot they always
+    /// had.
     fn or_pattern_payload_slot(
         &self,
         slot: HirExpr,
@@ -3043,7 +3254,14 @@ impl Lowerer {
         index: usize,
         sub: &Pattern,
     ) -> HirExpr {
-        if !matches!(sub, Pattern::Or(_)) {
+        if !matches!(
+            sub,
+            Pattern::Or(_)
+                | Pattern::Enum { .. }
+                | Pattern::Typed { .. }
+                | Pattern::Tuple(_)
+                | Pattern::Array(_)
+        ) {
             return slot;
         }
         let ty = self
@@ -3119,22 +3337,25 @@ impl Lowerer {
                 self.bind_subpattern(slot, pattern, binding_type_map, ctx, out);
             }
             Pattern::Enum {
+                name,
                 variant,
                 payload: Some(inner_patterns),
-                ..
-            } if self.is_real_enum_variant_name(variant) || self.is_builtin_optional_variant_name(variant) => {
-                self.bind_nested_payload(variant, slot, inner_patterns, binding_type_map, ctx, out);
+            } if self.is_enum_variant_for_pattern(name, variant, slot.ty)
+                || self.is_builtin_optional_variant_name(variant)
+                || ((variant == "Some" || variant == "None") && self.slot_is_builtin_option(slot.ty)) =>
+            {
+                self.bind_nested_payload(name, variant, slot, inner_patterns, binding_type_map, ctx, out);
             }
             // Positional struct spelling `Point(x, y)`. The parser cannot tell
             // it from an enum-variant pattern, so it also arrives as
-            // `Pattern::Enum`; the arm above claimed the real variant names, so
-            // anything reaching here is a struct/class name (or unresolvable,
-            // in which case `bind_struct_fields` bails and nothing is emitted).
+            // `Pattern::Enum { name: "_" | "", .. }`; qualified enum patterns
+            // (`name != "_" && !name.is_empty()`) are always enum variants and
+            // never fall here.
             Pattern::Enum {
+                name,
                 variant,
                 payload: Some(fields),
-                ..
-            } => {
+            } if name.is_empty() || name == "_" => {
                 let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
                 self.bind_struct_fields(slot, &variant.clone(), &positional, binding_type_map, ctx, out);
             }
@@ -3329,10 +3550,39 @@ impl Lowerer {
         ctx: &mut FunctionContext,
         out: &mut Vec<HirStmt>,
     ) {
-        let Some(slots) = Self::sequence_element_slots(slot, patterns, is_array) else {
+        let opt_inner = self.optional_enum_payload_inner(slot.ty);
+        let is_optional = self.slot_type_is_optional(slot.ty) || opt_inner.is_some();
+        let resolved_seq_ty = opt_inner
+            .map(|t| self.unwrap_slot_type_id(t))
+            .unwrap_or_else(|| self.unwrap_slot_type_id(slot.ty));
+        let effective_slot = if is_optional || resolved_seq_ty == TypeId::ANY {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![slot.clone()],
+                },
+                ty: resolved_seq_ty,
+            }
+        } else {
+            slot.clone()
+        };
+        let Some(slots) = Self::sequence_element_slots(&effective_slot, patterns, is_array) else {
             return;
         };
-        for (elem_expr, sub) in slots {
+        let slot_types: Vec<TypeId> = (0..slots.len())
+            .map(|i| match self.module.types.get(resolved_seq_ty) {
+                Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
+                Some(HirType::LabeledTuple(fields)) if !is_array => {
+                    fields.get(i).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY)
+                }
+                Some(HirType::Array { element, .. }) if is_array => *element,
+                _ => TypeId::ANY,
+            })
+            .collect();
+        for ((mut elem_expr, sub), ty) in slots.into_iter().zip(slot_types) {
+            if ty != TypeId::ANY {
+                elem_expr.ty = ty;
+            }
             self.bind_subpattern(&elem_expr, sub, binding_type_map, ctx, out);
         }
     }
@@ -3597,6 +3847,33 @@ impl Lowerer {
                 //
                 // See doc/08_tracking/bug/array_at_returns_nil_for_every_index_2026-08-01.md.
                 if matches!(**lit_expr, Expr::Nil) {
+                    if subject_ty == TypeId::ANY {
+                        return Ok(self.erased_none_arm_condition(&subject_ref));
+                    }
+                    // A typed `Q?` holding a user `Q.None`: `case nil:` is read
+                    // by the payload variant's name, exactly like `case None:`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
+                    }
+                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                        None,
+                        "nil",
+                        self.module.types.get(subject_ty),
+                        "statement form",
+                        crate::hir::lower::option_pattern_shape_diag::DiagLocation {
+                            file: self.current_file.as_deref(),
+                            function: self.current_function_name.as_deref(),
+                            line: self.current_pattern_span.map(|(line, _)| line),
+                            column: self.current_pattern_span.map(|(_, column)| column),
+                        },
+                    )?;
                     return Ok(HirExpr {
                         kind: HirExprKind::BuiltinCall {
                             name: "rt_is_none".to_string(),
@@ -3728,12 +4005,13 @@ impl Lowerer {
                 Ok(self.named_struct_pattern_condition(&subject_ref, &name, &fields, ctx))
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
-                // Warn-only, DEFAULT OFF. This is the statement-form half of the
-                // JIT's pattern decision -- proved by instrumentation to be the
-                // only site reached for `match x: case Some(v)` and for
-                // `if val Some(v) = x`. See
+                // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
+                // This is the statement-form half of the JIT's pattern decision --
+                // proved by instrumentation to be the only site reached for
+                // `match x: case Some(v)` and for `if val Some(v) = x`. See
                 // hir/lower/option_pattern_shape_diag.rs.
-                crate::hir::lower::option_pattern_shape_diag::report_if_never_option(
+                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                    Some(pattern_enum.as_str()),
                     variant,
                     self.module.types.get(subject_ty),
                     "statement form",
@@ -3781,6 +4059,24 @@ impl Lowerer {
 
                 // Special handling for None - check both nil and enum None
                 if variant == "None" && !subject_enum_owns_variant {
+                    // An untyped subject can hold a user enum's own `None`.
+                    if subject_ty == TypeId::ANY && matches!(pattern_enum.as_str(), "_" | "Option") {
+                        return Ok(self.erased_none_arm_condition(&subject_ref));
+                    }
+                    // A typed `Q?` holding a user `Q.None`: the interpreter's
+                    // bare `None` arm matches the payload variant by NAME, so
+                    // the arm needs the stamp-aware `rt_is_none_variant`, not
+                    // the nil-sentinel-only `rt_is_none`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
+                    }
                     return Ok(HirExpr {
                         kind: HirExprKind::BuiltinCall {
                             name: "rt_is_none".to_string(),
@@ -3817,18 +4113,7 @@ impl Lowerer {
                 // Unknown/ANY subjects fall back to the variant-name test
                 // (enum wins on collision), mirroring the .spl lowering's
                 // `not enum_variant_names.has(variant)` guard.
-                let subject_is_known_enum = matches!(self.module.types.get(subject_ty), Some(HirType::Enum { .. }));
-                let subject_is_known_struct = matches!(self.module.types.get(subject_ty), Some(HirType::Struct { .. }));
-                let variant_of_some_enum = self
-                    .global_enum_defs
-                    .as_ref()
-                    .is_some_and(|defs| defs.values().any(|vs| vs.iter().any(|(v, _)| v == variant.as_str())))
-                    || self.module.types.iter().any(|(_, ty)| {
-                        matches!(ty, HirType::Enum { variants, .. }
-                        if variants.iter().any(|(v, _)| v == variant.as_str()))
-                    });
-                let is_class_pattern = !subject_is_known_enum
-                    && (subject_is_known_struct || !variant_of_some_enum)
+                let is_class_pattern = !self.is_enum_variant_for_pattern(pattern_enum, variant, subject_ty)
                     && self.module.types.lookup(variant.as_str()).map_or(false, |tid| {
                         matches!(self.module.types.get(tid), Some(HirType::Struct { .. }))
                     });
@@ -3910,8 +4195,19 @@ impl Lowerer {
     /// Lower a tuple destructuring let binding: val (a, b) = expr
     ///
     /// This is lowered to:
-    /// 1. Evaluate the tuple expression and store in a temp
-    /// 2. For each pattern element, create a let binding that indexes into the tuple
+    /// Element type at `index` when destructuring a sequence of static type
+    /// `seq_ty` (Tuple, LabeledTuple, or homogeneous Array).
+    fn sequence_destructure_element_ty(&self, seq_ty: TypeId, index: usize) -> TypeId {
+        match self.module.types.get(seq_ty) {
+            Some(HirType::Tuple(types)) => types.get(index).copied().unwrap_or(TypeId::ANY),
+            Some(HirType::LabeledTuple(fields)) => fields.get(index).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY),
+            Some(HirType::Array { element, .. }) => *element,
+            _ => TypeId::ANY,
+        }
+    }
+
+    /// 1. Evaluate the sequence expression and store in a temp
+    /// 2. For each pattern element, create a let binding that indexes into the sequence
     fn lower_tuple_destructuring(
         &mut self,
         patterns: &[Pattern],
@@ -3927,7 +4223,7 @@ impl Lowerer {
 
         let tuple_ty = value.ty;
 
-        // Create a temp variable to hold the tuple value
+        // Create a temp variable to hold the sequence value
         let temp_idx = ctx.add_local("__tuple_temp".to_string(), tuple_ty, Mutability::Immutable);
 
         let mut stmts = vec![HirStmt::Let {
@@ -3936,20 +4232,10 @@ impl Lowerer {
             value: Some(value),
         }];
 
-        // Get tuple element types if available
-        let element_types = if let Some(HirType::Tuple(types)) = self.module.types.get(tuple_ty) {
-            Some(types.clone())
-        } else {
-            None
-        };
-
         // For each pattern element, create a let binding
         for (i, pattern) in patterns.iter().enumerate() {
-            // Get the element type (if known) or use ANY
-            let elem_ty = element_types
-                .as_ref()
-                .and_then(|types| types.get(i).copied())
-                .unwrap_or(TypeId::ANY);
+            // Get the element type (Tuple, LabeledTuple, Array) or fall back to ANY
+            let elem_ty = self.sequence_destructure_element_ty(tuple_ty, i);
 
             // Create an index expression: __tuple_temp[i]
             let index_expr = HirExpr {
@@ -4295,6 +4581,25 @@ impl Lowerer {
             }
             _ => return Ok(None),
         };
+
+        // A DSL name the module being lowered declares itself (`fn context(v)`
+        // in a spec) is that module's function: lower it as an ordinary call,
+        // the interpreter twin of `evaluate_call`'s caller-shadowing gate.
+        // Bug: seed_same_name_fn_binding_2026-11-27 (form 2).
+        // Flattened units know each definition's owner; the non-flattened
+        // (native/AOT) lane only knows this file's own declarations.
+        let framework_owner = self
+            .current_function_owner
+            .as_deref()
+            .is_some_and(crate::interpreter::interpreter_call::bdd::is_spec_framework_owner);
+        let declared_here = !framework_owner && if self.flatten_fn_owners.is_empty() {
+            self.own_declared_function_names.contains(name)
+        } else {
+            self.flatten_owner_defines(self.current_function_owner.as_deref(), name)
+        };
+        if declared_here {
+            return Ok(None);
+        }
 
         match name {
             "describe" | "context" | "feature" | "scenario" => {

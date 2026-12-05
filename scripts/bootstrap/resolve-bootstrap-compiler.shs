@@ -92,6 +92,34 @@ case $platform in windows-*|*-windows-*) exe=.exe ;; esac
 
 mkdir -p "$work_dir" || exit 2
 
+# Keep each resolver invocation's operational failures separate from Hello
+# evidence. Raw stderr is temporary; only bounded, redacted diagnostics survive.
+diagnostic_dir=$(mktemp -d "$work_dir/diagnostics.XXXXXX") || exit 2
+diagnostic_index=0
+record_operation() {
+  diagnostic_index=$((diagnostic_index + 1))
+  diagnostic_prefix="$diagnostic_dir/$diagnostic_index-$1"
+  printf 'operation: %s\nexit_status: %s\nclassification: %s\n' "$1" "$3" "$4" > "$diagnostic_prefix.sdn"
+  # Identifiers can themselves contain URL credentials. Sanitize them by the
+  # same path as stderr rather than trusting externally supplied candidates.
+  printf '%s\n' "$2" > "$diagnostic_dir/identity.raw"
+  for diagnostic_input in "$diagnostic_dir/identity.raw" "$5"; do
+    sed -E \
+      -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1[REDACTED]@#g' \
+      -e 's#(https?://[^?[:space:]]*)\?[^[:space:]]*#\1?[REDACTED]#g' \
+      -e 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/[REDACTED]/g' \
+      -e 's/[Aa]uthorization:.*/Authorization: [REDACTED]/g' \
+      -e 's/([Bb]earer|[Tt]oken[=:]?)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/g' \
+      -e 's/([Tt]oken[=:])[^[:space:]]+/\1[REDACTED]/g' \
+      "$diagnostic_input" | tail -5 | cut -c 1-512
+  done > "$diagnostic_prefix.stderr"
+  rm -f "$diagnostic_dir/identity.raw" "$5"
+  if [ "$3" -ne 0 ]; then
+    printf 'resolve-bootstrap-compiler: operation=%s exit=%s classification=%s evidence=%s\n' "$1" "$3" "$4" "$diagnostic_prefix" >&2
+    cat "$diagnostic_prefix.stderr" >&2
+  fi
+}
+
 # A candidate qualifies when it compiles and runs a hello world.
 qualifies() {
   cand=$1
@@ -105,7 +133,12 @@ qualifies() {
   # SCV takes the compiler's CWD as its admission root, not its Git ancestor.
   # Preserve the caller-facing candidate spelling but execute absolute paths
   # from the actual checkout root, including subdirectory invocations.
-  (CDPATH= cd -- "$checkout_root" && "$candidate_path" --version) >/dev/null 2>&1 || return 1
+  version_status=0
+  (CDPATH= cd -- "$checkout_root" && "$candidate_path" --version) >/dev/null 2>"$diagnostic_dir/version.raw" || version_status=$?
+  version_class=success
+  [ "$version_status" -eq 0 ] || version_class=candidate_version_failed
+  record_operation candidate-version "$candidate_path" "$version_status" "$version_class" "$diagnostic_dir/version.raw"
+  [ "$version_status" -eq 0 ] || return 1
   source_parent=$checkout_root/build/bootstrap/compiler-probes
   mkdir -p "$source_parent" || return 1
   source_parent=$(CDPATH= cd -- "$source_parent" && pwd -P) || return 1
@@ -118,8 +151,30 @@ qualifies() {
   probe=$(CDPATH= cd -- "$probe" && pwd -P) || return 1
   printf '%s\n' "$probe_source/hello.spl" > "$probe/source-path"
   printf 'fn main():\n    print "bootstrap-compiler-probe"\n' > "$probe_source/hello.spl"
+  # Match the phase-ladder Hello check. The one-file probe exercises codegen
+  # and linking without depending on the candidate's multi-file worker pool.
+  # Default the memory reserve to 256 MiB for this 2-line probe when unset by
+  # the caller so 7 GB hosted runners do not reject a qualified RC and fall
+  # back to a cold Rust seed build.
   (CDPATH= cd -- "$checkout_root" &&
+    case $platform in
+      x86_64-pc-windows-msvc|windows-msvc|windows-x86_64-msvc)
+        export SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc
+        export SIMPLE_LINKER_FLAVOR=msvc
+        export SIMPLE_WINDOWS_ABI=msvc
+        export SIMPLE_NATIVE_RUNTIME_BUNDLE="${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}"
+        export SIMPLE_SCV_INVENTORY_COLD_INIT=1
+        export SIMPLE_SCV_FREEZE_FALLBACK=1
+        case ";${MSYS2_ENV_CONV_EXCL:-};" in
+          *';CL=;'*) : ;;
+          *) MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+${MSYS2_ENV_CONV_EXCL};}CL="
+             export MSYS2_ENV_CONV_EXCL ;;
+        esac
+        ;;
+    esac
     SIMPLE_CACHE_SCOPE="bootstrap-compiler-${probe_source##*/}" \
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+    SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
     "$candidate_path" native-build "$probe_source/hello.spl" -o "$probe/hello$exe") >"$probe/build.log" 2>&1 || {
     printf 'resolve-bootstrap-compiler: %s failed the hello build:\n' "$cand" >&2
     tail -5 "$probe/build.log" >&2
@@ -151,16 +206,38 @@ try_local() {
 try_release() {
   command -v gh >/dev/null 2>&1 || { printf 'resolve-bootstrap-compiler: gh not found; no release binary\n' >&2; return 1; }
   if [ "$release" = latest ]; then
-    tags=$(gh release list --limit 30 --json tagName --jq '.[].tagName' 2>/dev/null | grep -E '^(rc-|v)')
+    list_status=0
+    release_list=$(gh release list --limit 30 --json tagName --jq '.[].tagName' 2>"$diagnostic_dir/list.raw") || list_status=$?
+    list_class=success
+    [ "$list_status" -eq 0 ] || list_class=release_list_failed
+    record_operation release-list latest "$list_status" "$list_class" "$diagnostic_dir/list.raw"
+    tags=$(printf '%s\n' "$release_list" | grep -E '^(rc-|v)')
   else
     tags=$release
   fi
   for tag in $tags; do
     dl=$work_dir/release-$tag
     rm -rf "$dl" && mkdir -p "$dl" || return 1
-    gh release download "$tag" --pattern "simple-bootstrap-*-$platform.spk" -D "$dl" >/dev/null 2>&1 || continue
-    spk=$(ls "$dl"/*.spk 2>/dev/null | head -1)
-    [ -n "$spk" ] && tar -xzf "$spk" -C "$dl" || continue
+    download_status=0
+    set -- --pattern "simple-bootstrap-*-$platform.spk"
+    case $platform in
+      windows-x86_64-msvc|windows-msvc)
+        # Published MSVC packages can spell the same ABI as a target triple.
+        set -- "$@" --pattern 'simple-bootstrap-*-x86_64-pc-windows-msvc.spk' ;;
+      x86_64-pc-windows-msvc)
+        set -- "$@" --pattern 'simple-bootstrap-*-windows-x86_64-msvc.spk' ;;
+    esac
+    gh release download "$tag" "$@" -D "$dl" >/dev/null 2>"$diagnostic_dir/download.raw" || download_status=$?
+    download_class=success
+    [ "$download_status" -eq 0 ] || download_class=release_download_failed
+    record_operation release-download "$tag" "$download_status" "$download_class" "$diagnostic_dir/download.raw"
+    [ "$download_status" -eq 0 ] || continue
+    set -- "$dl"/*.spk
+    if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+      printf 'resolve-bootstrap-compiler: expected one SPK from release %s for %s\n' "$tag" "$platform" >&2
+      continue
+    fi
+    (CDPATH= cd -- "$dl" && tar -xzf "${1##*/}") || continue
     cand=$(find "$dl" -path '*/bin/simple-runtime' -o -path '*/bin/simple.exe' | head -1)
     [ -n "$cand" ] || continue
     chmod +x "$cand"

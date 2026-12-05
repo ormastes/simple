@@ -1,0 +1,257 @@
+# @cover src/lib/nogc_sync_mut/container/view_commit_probe_v1.spl 85%
+# @cover src/lib/nogc_sync_mut/container/view_share_v1.spl 80%
+# @cover src/lib/common/contracts/container/pure_backend_v1.spl 90%
+# codex-system-test
+# @manual: primary
+# Two-container shared-base vs private-copy memory measurement and capability
+# report diff for the pure-Simple Windows container backend (Increment 4).
+use std.spec.{describe, it, expect, step}
+use std.platform.{is_windows}
+use std.nogc_sync_mut.storage.storage_view_v1.{ViewBytesV1, storage_view_v1_create,
+    storage_view_v1_write, storage_view_v1_save, storage_view_v1_base_entries}
+use std.nogc_sync_mut.storage.immutable_store_v1.{immutable_store_v1_init, StoreGenerationV1}
+use std.nogc_sync_mut.container.view_share_v1.{container_view_create_v1,
+    container_view_remove_v1, container_view_verify_share_v1, container_view_residue_v1,
+    container_file_id_v1}
+use std.nogc_sync_mut.container.view_commit_probe_v1.{TwoContainerMemoryCompareRequestV1,
+    container_compare_two_containers_memory_v1}
+use std.nogc_sync_mut.sosix.containment_v1.{sosix_contain_support_v1}
+use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1,
+    ContainerCapabilityReportV1, ContainerCapabilityRequirementV1,
+    container_capability_requirement_v1_empty, container_capability_v1_admission_reason,
+    CONTAINER_CLIENT_AUTHORITY_USER_V1, CONTAINER_ISOLATION_KIND_NATIVE_V1,
+    CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1, CONTAINER_MEMORY_ACCOUNTING_JOB_COMMIT_V1}
+use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1,
+    PURE_CONTAINER_ENGINE_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+    pure_container_capability_report_v1}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_list, is_dir}
+use app.io.file_ops.{path_absolute}
+
+fn _temp_root(tag: text) -> text:
+    dir_create_all("build/test-artifacts")
+    val owned = secure_temp_dir_raw("build/test-artifacts", "pcsm-" + tag + "-")
+    expect(owned == "").to_equal(false)
+    path_absolute(owned).replace("\\", "/")
+
+fn _cleanup_root(root: text):
+    val parent = path_absolute("build/test-artifacts").replace("\\", "/") + "/"
+    expect(root.starts_with(parent)).to_equal(true)
+    expect(dir_remove_all(root)).to_equal(true)
+    expect(is_dir(root)).to_equal(false)
+
+fn _find_entry_key(paths: [text], keys: [text], target: text) -> text:
+    var i: i64 = 0
+    while i < paths.len() and i < keys.len():
+        if paths[i] == target:
+            return keys[i]
+        i = i + 1
+    ""
+
+describe "pure container two-container shared memory and capability diff":
+    it "shares an 8 MiB base across two views and cuts concurrent commit charge vs private copies":
+        if not is_windows():
+            return
+
+        step("Seed immutable store with an 8 MiB base payload and create ctr-a and ctr-b")
+        val base = _temp_root("two")
+        val store = base + "/store"
+        val views_dir = base + "/views"
+        val priv_dir = base + "/private"
+        val sync_dir = base + "/sync"
+        expect(immutable_store_v1_init(store)).to_equal("")
+        expect(dir_create_all(priv_dir)).to_equal(true)
+        expect(dir_create_all(sync_dir)).to_equal(true)
+
+        val big_bytes = "abcdefgh".repeat(1048576).bytes()
+        expect(big_bytes.len()).to_equal(8388608)
+
+        val seed = storage_view_v1_create(store, base + "/seedviews", "seed", "",
+            StoreGenerationV1(0), ViewBytesV1(100000000))
+        expect(seed.status).to_equal("ok")
+        expect(storage_view_v1_write(seed.view, "bin/tool.txt", "tool-bytes".bytes()).status).to_equal("ok")
+        expect(storage_view_v1_write(seed.view, "etc.txt", "etc-bytes".bytes()).status).to_equal("ok")
+        expect(storage_view_v1_write(seed.view, "big.bin", big_bytes).status).to_equal("ok")
+        expect(storage_view_v1_save(seed.view, "main", StoreGenerationV1(0)).status).to_equal("ok")
+
+        val ctr_a = container_view_create_v1(store, views_dir, "ctr-a", "main", ViewBytesV1(100000000))
+        val ctr_b = container_view_create_v1(store, views_dir, "ctr-b", "main", ViewBytesV1(100000000))
+        expect(ctr_a.reason).to_equal("")
+        expect(ctr_b.reason).to_equal("")
+        expect(ctr_a.status).to_equal("ok")
+        expect(ctr_b.status).to_equal("ok")
+        expect(ctr_a.linked.value).to_equal(3)
+        expect(ctr_a.copied.value).to_equal(0)
+        expect(ctr_b.linked.value).to_equal(3)
+        expect(ctr_b.copied.value).to_equal(0)
+
+        step("Prove identical NTFS file id across store object, ctr-a/lower/big.bin, and ctr-b/lower/big.bin")
+        val proof_a = container_view_verify_share_v1(ctr_a.view)
+        val proof_b = container_view_verify_share_v1(ctr_b.view)
+        expect(proof_a.status).to_equal("ok")
+        expect(proof_b.status).to_equal("ok")
+        expect(proof_a.entries.value).to_equal(3)
+        expect(proof_a.same_file_id.value).to_equal(3)
+        expect(proof_a.read_only.value).to_equal(3)
+        expect(proof_a.write_refused.value).to_equal(3)
+        expect(proof_b.entries.value).to_equal(3)
+        expect(proof_b.same_file_id.value).to_equal(3)
+        expect(proof_b.read_only.value).to_equal(3)
+        expect(proof_b.write_refused.value).to_equal(3)
+
+        val entries = storage_view_v1_base_entries(ctr_a.view)
+        expect(entries.status).to_equal("ok")
+        val big_key = _find_entry_key(entries.paths, entries.keys, "big.bin")
+        expect(big_key == "").to_equal(false)
+        val obj_big = store + "/objects/" + big_key.substring(0, 2) + "/" + big_key + ".obj"
+        val lower_a_big = views_dir + "/ctr-a/lower/big.bin"
+        val lower_b_big = views_dir + "/ctr-b/lower/big.bin"
+        val fid_obj = container_file_id_v1(obj_big)
+        val fid_a = container_file_id_v1(lower_a_big)
+        val fid_b = container_file_id_v1(lower_b_big)
+        expect(fid_obj == "").to_equal(false)
+        expect(fid_a).to_equal(fid_obj)
+        expect(fid_b).to_equal(fid_obj)
+
+        step("Create two separate 8 MiB private unshared files for the unshared baseline")
+        val priv_a = priv_dir + "/priv_a.bin"
+        val priv_b = priv_dir + "/priv_b.bin"
+        expect(file_write_bytes(priv_a, big_bytes)).to_equal(true)
+        expect(file_write_bytes(priv_b, big_bytes)).to_equal(true)
+        expect(file_exists(priv_a)).to_equal(true)
+        expect(file_exists(priv_b)).to_equal(true)
+        val fid_pa = container_file_id_v1(priv_a)
+        val fid_pb = container_file_id_v1(priv_b)
+        expect(fid_pa == "").to_equal(false)
+        expect(fid_pb == "").to_equal(false)
+        expect(fid_pa == fid_pb).to_equal(false)
+
+        step("Compare concurrent two-process commit charge: shared base vs private unshared copies")
+        val cmp = container_compare_two_containers_memory_v1(TwoContainerMemoryCompareRequestV1(
+            shared_a: lower_a_big,
+            shared_b: lower_b_big,
+            private_a: priv_a,
+            private_b: priv_b,
+            sync_dir: sync_dir
+        ))
+        val s_a_cd = cmp.shared_base.proc_a_commit_delta.value
+        val s_b_cd = cmp.shared_base.proc_b_commit_delta.value
+        val s_a_ws = cmp.shared_base.proc_a_working_set_delta.value
+        val s_b_ws = cmp.shared_base.proc_b_working_set_delta.value
+        val s_tot = cmp.shared_base.total_commit_delta.value
+        val p_a_cd = cmp.private_unshared.proc_a_commit_delta.value
+        val p_b_cd = cmp.private_unshared.proc_b_commit_delta.value
+        val p_a_ws = cmp.private_unshared.proc_a_working_set_delta.value
+        val p_b_ws = cmp.private_unshared.proc_b_working_set_delta.value
+        val p_tot = cmp.private_unshared.total_commit_delta.value
+        val saved_commit = p_tot - s_tot
+        step("Measured shared_base(a_commit={s_a_cd}, b_commit={s_b_cd}, total_commit={s_tot}, a_ws={s_a_ws}, b_ws={s_b_ws}) vs private_unshared(a_commit={p_a_cd}, b_commit={p_b_cd}, total_commit={p_tot}, a_ws={p_a_ws}, b_ws={p_b_ws}) saved_commit={saved_commit}")
+        print "MEASURE two_container_shared_base status={cmp.shared_base.status} reason={cmp.shared_base.reason} proc_a_commit={s_a_cd} proc_b_commit={s_b_cd} total_commit={s_tot} proc_a_ws={s_a_ws} proc_b_ws={s_b_ws}"
+        print "MEASURE two_container_private_unshared status={cmp.private_unshared.status} reason={cmp.private_unshared.reason} proc_a_commit={p_a_cd} proc_b_commit={p_b_cd} total_commit={p_tot} proc_a_ws={p_a_ws} proc_b_ws={p_b_ws}"
+        print "MEASURE two_container_commit_saved bytes={saved_commit}"
+
+        expect(cmp.reason).to_equal("")
+        expect(cmp.status).to_equal("ok")
+        expect(cmp.shared_base.status).to_equal("ok")
+        expect(cmp.private_unshared.status).to_equal("ok")
+        expect(s_tot < 4194304).to_equal(true)
+        expect(p_tot > 12582912).to_equal(true)
+        expect(saved_commit > 8388608).to_equal(true)
+        expect(dir_list(sync_dir).len()).to_equal(0)
+
+        step("Remove both views and clean temp directories with zero residue")
+        val rem_a = container_view_remove_v1(ctr_a.view)
+        val rem_b = container_view_remove_v1(ctr_b.view)
+        expect(rem_a.reason).to_equal("")
+        expect(rem_a.status).to_equal("ok")
+        expect(rem_b.reason).to_equal("")
+        expect(rem_b.status).to_equal("ok")
+        expect(container_view_residue_v1(ctr_a.view).value).to_equal(0)
+        expect(container_view_residue_v1(ctr_b.view).value).to_equal(0)
+        expect(dir_list(views_dir).len()).to_equal(0)
+        _cleanup_root(base)
+
+    it "builds ContainerCapabilityReportV1 from measured flags and diffs every capability field":
+        if not is_windows():
+            return
+
+        step("Inspect SosixContainSupportV1 for windows-job+restricted-token")
+        val support = sosix_contain_support_v1()
+        expect(support.mechanism).to_equal("windows-job+restricted-token")
+        expect(support.memory_accounting).to_equal(CONTAINER_MEMORY_ACCOUNTING_JOB_COMMIT_V1)
+        expect(support.memory_hard_limit.value).to_equal(true)
+        expect(support.write_confinement.value).to_equal(true)
+        expect(support.read_confinement.value).to_equal(false)
+        expect(support.network_isolation.value).to_equal(false)
+        expect(support.pid_isolation.value).to_equal(false)
+        expect(support.root_remap.value).to_equal(false)
+        expect(support.unprivileged.value).to_equal(true)
+
+        step("Build ContainerCapabilityReportV1 with measured evidence flags and diff all 20 fields")
+        val measured_ev = PureContainerEvidenceV1(
+            host_os: "windows",
+            host_arch: "x86_64",
+            guest_abi: "windows",
+            root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+            memory_cap_enforced: ContainerCapabilityFlagV1(true),
+            write_confinement_observed: ContainerCapabilityFlagV1(true),
+            base_fully_linked: ContainerCapabilityFlagV1(true),
+            launch_observed: ContainerCapabilityFlagV1(true),
+            cleanup_observed: ContainerCapabilityFlagV1(true),
+            roots_digest: "measured-roots-digest",
+            evidence_revision: "pure:measured-two-container-v1"
+        )
+        val report = pure_container_capability_report_v1(support, measured_ev)
+
+        expect(report.host_os).to_equal("windows")
+        expect(report.host_arch).to_equal("x86_64")
+        expect(report.guest_abi).to_equal("windows")
+        expect(report.isolation_kind).to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+        expect(report.client_authority).to_equal(CONTAINER_CLIENT_AUTHORITY_USER_V1)
+        expect(report.launch_qualified.value).to_equal(measured_ev.launch_observed.value)
+        expect(report.filesystem_confinement.value).to_equal(false)
+        expect(report.root_view_kind).to_equal(PURE_CONTAINER_ROOT_VIEW_SPLIT_V1)
+        expect(report.ephemeral_cleanup.value).to_equal(measured_ev.cleanup_observed.value)
+        expect(report.durable_recovery.value).to_equal(false)
+        expect(report.memory_accounting).to_equal(CONTAINER_MEMORY_ACCOUNTING_JOB_COMMIT_V1)
+        expect(report.memory_hard_limit.value).to_equal(measured_ev.memory_cap_enforced.value)
+        expect(report.memory_limit_update.value).to_equal(false)
+        expect(report.memory_reclaim.value).to_equal(false)
+        expect(report.readonly_file_backing_reuse.value).to_equal(measured_ev.base_fully_linked.value)
+        expect(report.explicit_shared_memory.value).to_equal(false)
+        expect(report.filesystem_save_load.value).to_equal(true)
+        expect(report.process_checkpoint.value).to_equal(false)
+        expect(report.provider_version).to_equal(PURE_CONTAINER_ENGINE_V1)
+        expect(report.evidence_revision).to_equal(measured_ev.evidence_revision)
+
+        step("Verify capability flag flips when measured memory_cap_enforced or base_fully_linked is false")
+        var unmeasured_ev = measured_ev
+        unmeasured_ev.memory_cap_enforced = ContainerCapabilityFlagV1(false)
+        unmeasured_ev.base_fully_linked = ContainerCapabilityFlagV1(false)
+        val unmeasured_report = pure_container_capability_report_v1(support, unmeasured_ev)
+        expect(unmeasured_report.memory_hard_limit.value).to_equal(false)
+        expect(unmeasured_report.readonly_file_backing_reuse.value).to_equal(false)
+
+        step("Verify fail-closed admission accepts sandbox+reuse+memory and refuses unmeasured confinement")
+        var ok_req = container_capability_requirement_v1_empty()
+        ok_req.required_host_os = "windows"
+        ok_req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+        ok_req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+        ok_req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+        ok_req.required_memory_hard_limit = ContainerCapabilityFlagV1(true)
+        ok_req.required_readonly_file_backing_reuse = ContainerCapabilityFlagV1(true)
+        ok_req.required_filesystem_save_load = ContainerCapabilityFlagV1(true)
+        ok_req.required_root_view_kind = PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
+        expect(container_capability_v1_admission_reason(report, ok_req)).to_equal("")
+
+        var fs_req = ok_req
+        fs_req.required_filesystem_confinement = ContainerCapabilityFlagV1(true)
+        expect(container_capability_v1_admission_reason(report, fs_req)).to_equal("filesystem-confinement-missing")
+
+        var native_req = ok_req
+        native_req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_V1
+        expect(container_capability_v1_admission_reason(report, native_req)).to_equal("isolation-kind-mismatch")
+
+        var shm_req = ok_req
+        shm_req.required_explicit_shared_memory = ContainerCapabilityFlagV1(true)
+        expect(container_capability_v1_admission_reason(report, shm_req)).to_equal("explicit-shared-memory-missing")

@@ -1,79 +1,113 @@
 #!/bin/sh
-# Gate: rt_process_wait() must retry an interrupted wait and must report a
-# signal-terminated child distinguishably from a failed wait; and the Simple
-# wrapper must never tear down a session whose child is still alive.
-#
-# Pins doc/08_tracking/bug/native_build_wrapper_wait_eintr_misreported_as_abnormal_2026-08-23.md
-#
-# Verdict is the LAST line of stdout:
-#   PASS  — <n> check(s) executed, 0 failures            exit 0
-#   FAIL  — ...                                           exit 1
-#   ERROR — nothing was checked (<reason>)                exit 2
-# A run that executed 0 checks is ERROR, never a pass. Absence of a compiler is
-# ERROR, never a pass.
 set -u
-ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+# The native C wait must retry EINTR and preserve signal exit status.
+# The default gate also checks the Simple live-session preservation contract.
+# See native_build_wrapper_wait_eintr_misreported_as_abnormal_2026-08-23.md.
+
+case "$#:${1:-}" in
+    0:|1:--native-only) ;;
+    *) echo "usage: $0 [--native-only]" >&2; exit 2 ;;
+esac
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 SELF="$ROOT_DIR/src/runtime/test/rt_process_wait_eintr_selfcheck.c"
 SRC="$ROOT_DIR/src/runtime/runtime_process.c"
 LIVE="$ROOT_DIR/src/lib/nogc_sync_mut/io/process_ops.spl"
 TMP=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
 trap 'rm -rf "$TMP"' EXIT
-CHECKED=0
-FAILED=""
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+case "$(host_os)" in
+    macos) strip_flag=-Wl,-dead_strip ;;
+    linux|freebsd) strip_flag=-Wl,--gc-sections ;;
+    *) echo "ERROR — nothing was checked (POSIX wait fixture unavailable on this host)"; exit 2 ;;
+esac
 
 CC_BIN=""
 for c in "${CC:-}" clang cc gcc; do
     [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { CC_BIN=$c; break; }
 done
-[ -n "$CC_BIN" ] || { echo "ERROR — nothing was checked (no C compiler: absence of a compiler is not evidence)"; exit 2; }
+[ -n "$CC_BIN" ] || { echo "ERROR — nothing was checked (no C compiler)"; exit 2; }
+TIMEOUT_BIN=""
+for candidate in timeout gtimeout; do
+    command -v "$candidate" >/dev/null 2>&1 && { TIMEOUT_BIN=$candidate; break; }
+done
+[ -n "$TIMEOUT_BIN" ] || { echo "ERROR — nothing was checked (no timeout or gtimeout)"; exit 2; }
 
-selftest() {
-    # A deliberately broken copy of the runtime (no EINTR retry, signal death
-    # collapsed onto -1) MUST make the executable self-check fail. If it does
-    # not, the self-check is not discriminating and this gate is worthless.
-    mkdir -p "$TMP/st"
-    # Patterns target rt_process_wait()'s two retry sites only: the old
-    # 's/if (errno == EINTR) continue;.*$/;/' also hit unrelated one-line
-    # blocks elsewhere in runtime_process.c and made the fixture uncompilable.
-    sed -e 's/} while (waited < 0 \&\& errno == EINTR);/} while (0);/' \
-        -e 's/if (r < 0 \&\& errno == EINTR) continue;//' \
-        -e 's/if (WIFSIGNALED(status)) return (int64_t)(-(128 + WTERMSIG(status)));//' \
-        "$SRC" > "$TMP/st/broken.c"
-    "$CC_BIN" -O1 -I "$ROOT_DIR/src/runtime" -o "$TMP/st/bin" "$SELF" "$TMP/st/broken.c" >"$TMP/st/cc.log" 2>&1
-    if [ $? -ne 0 ]; then
-        echo "selftest: ERROR — could not build the broken fixture; see $TMP/st/cc.log"
-        return 1
-    fi
-    "$TMP/st/bin" >/dev/null 2>&1
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-        echo "selftest: FAIL — a runtime with no EINTR retry and no signal reporting still passed the self-check"
-        return 1
-    fi
-    return 0
+build_fixture() {
+    # Collect unrelated process entry points instead of satisfying their ABI
+    # imports with fixtures. A missing dependency of wait itself still fails.
+    "$CC_BIN" -O1 -ffunction-sections -fdata-sections -I "$ROOT_DIR/src/runtime" \
+        "$strip_flag" -o "$2" "$SELF" "$1"
 }
 
-if ! selftest; then
+selftest() {
+    name=$1; needle=$2; replacement=$3; diagnostic=$4
+    source="$TMP/$name.c"
+    binary="$TMP/$name"
+    log="$TMP/$name.log"
+    if ! awk -v needle="$needle" -v replacement="$replacement" '
+        /^static pid_t posix_wait_record_peak\(/ { posix=1 }
+        posix && /^int64_t rt_process_wait\(/ { in_wait=1 }
+        in_wait && $0 == needle { $0=replacement; matched++ }
+        in_wait && /^}$/ { in_wait=0 }
+        { print }
+        END { if (matched != 1) exit 1 }
+    ' "$SRC" >"$source"; then
+        echo "selftest: FAIL — expected exactly one $name mutation in POSIX rt_process_wait"
+        return 1
+    fi
+    if ! build_fixture "$source" "$binary" >"$log" 2>&1; then
+        cat "$log"
+        echo "selftest: FAIL — could not link $name control"
+        return 1
+    fi
+    rc=0
+    "$TIMEOUT_BIN" 15 "$binary" >"$log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -Fq "FAIL: $diagnostic" "$log"; then
+        cat "$log"
+        echo "selftest: FAIL — $name control did not report the intended assertion (exit $rc)"
+        return 1
+    fi
+    echo "selftest: PASS — $name control fails the intended assertion"
+}
+
+if ! selftest no-blocking-eintr-retry \
+        '        } while (waited < 0 && errno == EINTR);' \
+        '        } while (0);' \
+        "interrupted blocking wait retries and returns the child's exit code" ||
+   ! selftest no-timed-signal-status \
+        '            if (WIFSIGNALED(status)) return (int64_t)(-(128 + WTERMSIG(status)));' \
+        '            if (WIFSIGNALED(status)) return -1;' \
+        "SIGKILLed child reports -(128+signo)"; then
     echo "FAIL — selftest failed; gate cannot be trusted"
     exit 1
 fi
 
-# 1. The real runtime, really executed.
-"$CC_BIN" -O1 -I "$ROOT_DIR/src/runtime" -o "$TMP/bin" "$SELF" "$SRC" >"$TMP/cc.log" 2>&1
-CC_RC=$?
-if [ "$CC_RC" -ne 0 ]; then
-    echo "FAIL — self-check did not compile against the real runtime; see $TMP/cc.log"
+if ! build_fixture "$SRC" "$TMP/bin" >"$TMP/cc.log" 2>&1; then
+    cat "$TMP/cc.log"
+    echo "FAIL — self-check did not compile against the real runtime"
     exit 1
 fi
-"$TMP/bin" > "$TMP/run.log" 2>&1
-RUN_RC=$?
-CHECKED=$((CHECKED + 1))
+
+RUN_RC=0
+"$TIMEOUT_BIN" 15 "$TMP/bin" >"$TMP/run.log" 2>&1 || RUN_RC=$?
+cat "$TMP/run.log"
+CHECKED=1
+FAILED=""
 if [ "$RUN_RC" -ne 0 ]; then
-    sed 's/^/    /' "$TMP/run.log"
     FAILED="$FAILED rt_process_wait_eintr_selfcheck"
 fi
 
-# 2. The Simple wrapper must not kill a live session on an indeterminate wait.
+if [ "${1:-}" = --native-only ]; then
+    if [ -n "$FAILED" ]; then
+        echo "FAIL — native POSIX wait check exited $RUN_RC"
+        exit 1
+    fi
+    echo "PASS — native POSIX wait EINTR and signal-status contract"
+    exit 0
+fi
+
+# The Simple wrapper must not kill a live session on an indeterminate wait.
 CHECKED=$((CHECKED + 1))
 if ! grep -q '_process_group_alive' "$LIVE"; then
     FAILED="$FAILED process_run_timeout_live:no_liveness_probe"
@@ -83,13 +117,8 @@ if ! grep -q 'if exit_code != 0 and (timed_out or not _process_group_alive(pgid_
     FAILED="$FAILED process_run_timeout_live:kills_live_group"
 fi
 
-if [ "$CHECKED" -eq 0 ]; then
-    echo "ERROR — nothing was checked (no checks executed)"
-    exit 2
-fi
 if [ -n "$FAILED" ]; then
     echo "FAIL — $CHECKED check(s) executed, offenders:$FAILED"
     exit 1
 fi
 echo "PASS — $CHECKED check(s) executed, 0 failures"
-exit 0

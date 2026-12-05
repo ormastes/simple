@@ -23,6 +23,19 @@ use super::types_util::type_to_cranelift;
 mod function_alignment;
 pub use function_alignment::{compile_aligned, define_compiled, define_function_aligned, MIN_FUNCTION_ALIGNMENT};
 
+/// Runtime constructor of an enum value. A variant NAMED `None` of a user enum
+/// is built by `rt_enum_new_none`, which stamps the object so a bare `None` /
+/// `nil` arm over an untyped subject (`rt_is_none_variant`) matches it by name,
+/// as the interpreter does. The builtin Option/Result ids keep `rt_enum_new`.
+/// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+pub(crate) fn enum_constructor_symbol(enum_name: &str, variant_name: &str) -> &'static str {
+    if variant_name == "None" && enum_runtime_type_id(enum_name) >= 2 {
+        "rt_enum_new_none"
+    } else {
+        "rt_enum_new"
+    }
+}
+
 /// Stable runtime type ID shared by native enum constructors and match checks.
 /// IDs 0 and 1 are reserved for the built-in Result and Option types.
 pub(crate) fn enum_runtime_type_id(runtime_name: &str) -> u32 {
@@ -565,18 +578,8 @@ fn create_outlined_function(
         // and disagree again with the `IndirectCall` signature built from
         // `return_type` at the call site — the two halves of the same lie that
         // forced the previous closure-ABI attempt to be reverted.
-        BodyKind::Lambda if crate::codegen::jit_closure_abi_supports(lambda_return_type) => lambda_return_type,
-        // An `ANY`-typed lambda result is ALREADY a tagged `RuntimeValue`
-        // word: MIR lowering boxes a raw scalar into the `any` return slot
-        // (`BoxInt`/`BoxFloat` before the `Return`). Declaring the outlined
-        // function I64 made the boxed entry (`closure_boxed_entry.rs`
-        // `box_result`) tag that word a SECOND time, so every runtime-facing
-        // caller read a shifted value: `xs.map(\x: any_fn(x))` over
-        // `[1, 2, 3]` answered `[8, 16, 24]`, and a tagged float/text came
-        // back as a garbage integer. Declaring `ANY` keeps the same Cranelift
-        // i64 signature and lets the boxed entry pass the word through.
-        BodyKind::Lambda if lambda_return_type == crate::hir::TypeId::ANY => crate::hir::TypeId::ANY,
-        BodyKind::Lambda => crate::hir::TypeId::I64,
+        // One rule, shared with MIR lowering of a `return` inside the body.
+        BodyKind::Lambda => crate::codegen::lambda_outlined_return_type(lambda_return_type),
         BodyKind::Actor => crate::hir::TypeId::VOID,
     };
     outlined.outlined_bodies.clear();

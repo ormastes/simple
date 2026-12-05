@@ -1,0 +1,65 @@
+use app.pkg.register.{validate_registration_registry_id}
+use app.pkg.registry_search.{RegistryOfflineSearchResult, search_offline_registry_packages}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+
+fn _offline_search_arguments(args: [text]) -> Result<[RegistryOfflineSearchResult], text>:
+    var query = ""
+    var registry = ""
+    var binding = ""
+    var snapshot = ""
+    var kind = ""
+    for arg in args:
+        if arg.starts_with("--registry=") and registry == "" and arg.byte_len() > 11:
+            registry = arg.substring(11)
+        elif arg.starts_with("--registry-binding=") and binding == "" and arg.byte_len() > 19:
+            binding = arg.substring(19)
+        elif arg.starts_with("--registry-snapshot-dir=") and snapshot == "" and arg.byte_len() > 24:
+            snapshot = arg.substring(24)
+        elif arg.starts_with("--kind=") and kind == "" and arg.byte_len() > 7:
+            kind = arg.substring(7)
+        elif query == "" and not arg.starts_with("-"):
+            query = arg
+        else:
+            return Err("Unknown, empty or duplicate search argument: {arg}")
+    if query == "" or registry == "" or binding == "" or snapshot == "":
+        return Err("Search requires QUERY, --registry, --registry-binding and --registry-snapshot-dir")
+    validate_registration_registry_id(registry)?
+    search_offline_registry_packages(binding, snapshot, registry, query, kind)
+
+fn _search_result_fields(result: RegistryOfflineSearchResult) -> [(text, text)]:
+    [("registry", result.registry), ("name", result.name), ("version", result.version),
+        ("kind", result.kind), ("publisher_id", result.publisher_id), ("sidecar_sha256", result.sidecar_sha256)]
+
+fn run_registry_search_command(args: [text], as_json: bool) -> i64:
+    if args.len() == 1 and (args[0] == "--help" or args[0] == "-h"):
+        print "simple pkg search QUERY --registry=ID --registry-binding=FILE --registry-snapshot-dir=DIR [--kind=KIND]"
+        return 0
+    val result = _offline_search_arguments(args)
+    match result:
+        case Err(reason):
+            if as_json:
+                print json_value_serialize(json_value_object_from([("status", JsonValue.Str("rejected")), ("reason", JsonValue.Str(reason))]))
+            else:
+                error("pkg search", reason)
+            1
+        case Ok(rows):
+            if as_json:
+                var records: [JsonValue] = []
+                for row in rows:
+                    var fields: [(text, JsonValue)] = []
+                    for (key, value) in _search_result_fields(row):
+                        fields.push((key, JsonValue.Str(value)))
+                    records.push(json_value_object_from(fields))
+                print json_value_serialize(json_value_object_from([("status", JsonValue.Str("ok")), ("results", JsonValue.Array(records))]))
+            else:
+                var records: [SdnValue] = []
+                for row in rows:
+                    var fields: Dict<text, SdnValue> = {}
+                    for (key, value) in _search_result_fields(row):
+                        fields[key] = SdnValue.String(value)
+                    records.push(SdnValue.Dict(fields))
+                print sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("ok"), "results": SdnValue.Array(records)}))
+            0

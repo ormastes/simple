@@ -1,10 +1,49 @@
 # @tag:in-development
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+"""
+## Purpose and audience
+Executable contract of the per-container algorithm selection of
+`AdaptiveTextSet`, the text-keyed adaptive set: automatic promotion from linear
+to hash storage by lookup count or size, demotion after removals, a live
+collision window that moves a hash set to ordered storage, normalization of
+invalid thresholds, admission of a matching prior workload profile, reuse of a
+measured sample only for the same site and target, and source attributes that
+pin one container's storage without touching others. It is written for the
+adaptive-collection maintainers who own
+`src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl`.
+Requirements: REQ-PSC-001, REQ-PSC-002, REQ-PSC-003, REQ-PSC-004, REQ-PSC-005.
+## Operator workflow
+Run: bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_text_set_spec.spl
+Scenarios build sets from an `AdaptiveSetProfile` with small thresholds, drive
+inserts, lookups and removals, optionally apply an `AdaptiveSetWorkloadProfile`
+or a source attribute, and read `selected_algorithm()`, `observation()` and the
+workload sample back.
+## Compatibility and limitations
+The spec carries the in-development tag: it tracks the merge fallout recorded in
+doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md and is
+skipped in whole-suite runs. The collision scenario relies on FNV-1a hashing
+alpha and beta to the same slot of the four-slot table. Text keys only; generic
+integer keys are covered by the generic collection specs.
+## Verification guidance and troubleshooting
+A wrong selected algorithm means a promotion threshold, collision window, prior
+profile or attribute override changed behaviour. Inflated live observations after
+applying a prior mean sample data leaked into live counters. A prior accepted
+for the wrong site or target means admission no longer binds samples to their
+declaration.
+"""
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: adaptive-text-set
+
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile, AdaptiveTextSet, adaptive_set_attribute_supported}
 
 describe "AdaptiveTextSet per-container algorithm selection":
     it "moves an auto hash set to ordered after a live collision window":
+        # @req REQ-PSC-005
+        step("Insert alpha into a set that promotes straight to hash and look it up four times")
         val policy = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 4, allow_hash: true)
         var set = AdaptiveTextSet.with_profile(policy)
         expect(set.insert("alpha")).to_be(true)
@@ -12,6 +51,7 @@ describe "AdaptiveTextSet per-container algorithm selection":
         for _ in 0..4:
             expect(set.contains("alpha")).to_be(true)
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        step("Look up beta, which collides with alpha in the four-slot table, until the collision window closes")
         # FNV-1a hashes alpha and beta to the same slot in this four-slot table.
         for _ in 0..4:
             expect(set.contains("beta")).to_be(false)
@@ -19,6 +59,7 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.contains("alpha")).to_be(true)
         set.clear()
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        step("Pin hash storage on a second set and verify collisions never move it")
         var forced = AdaptiveTextSet.with_attribute(
             policy, "", "", AdaptiveSetAttribute.Hash)
         forced.insert("alpha")
@@ -27,6 +68,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(forced.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
 
     it "uses ordered storage for a hot no-hash profile and retains membership":
+        # @req REQ-PSC-005
+        step("Insert alpha, apply a hot sample under a no-hash profile and verify ordered storage keeps membership")
         val policy = AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 32, allow_hash: false)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://set/no-hash#stable", target_profile_id: "x86_64-v3",
@@ -42,6 +85,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "uses admitted collision pressure for ordered auto storage and keeps values":
+        # @req REQ-PSC-005
+        step("Apply an admitted collision sample to a set holding alpha and verify ordered storage keeps its members")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://set/collision#stable", target_profile_id: "x86_64-v3",
@@ -57,6 +102,7 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.remove("alpha")).to_be(true)
         set.clear()
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        step("Verify a forced hash attribute and a malformed sample are both refused")
         var forced = AdaptiveTextSet.with_attribute(
             policy, prior.site_id, prior.target_profile_id, AdaptiveSetAttribute.Hash)
         expect(forced.apply_workload_profile(prior)).to_be(false)
@@ -68,6 +114,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "rejects impossible single-sample workload feedback":
+        # @req REQ-PSC-004
+        step("Apply a single-sample profile whose hits and misses cannot add up to its lookups")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         var set = AdaptiveTextSet.with_site_and_target(policy, "ast://set/invalid#stable", "x86_64-v3")
         val invalid = AdaptiveSetWorkloadProfile(
@@ -79,6 +127,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "starts linear and promotes only the busy instance":
+        # @req REQ-PSC-003
+        step("Create a busy sited set and a quiet one and look keys up until only the busy one reaches the promotion count")
         var busy = AdaptiveTextSet.with_site(AdaptiveSetProfile(linear_size_limit: 4, lookup_promotion_count: 3, allow_hash: true), "ast://example/main/lookup#stable")
         var quiet = AdaptiveTextSet.with_profile(AdaptiveSetProfile(linear_size_limit: 4, lookup_promotion_count: 3, allow_hash: true))
         busy.insert("alpha")
@@ -88,14 +138,16 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(busy.contains("missing")).to_be(false)
         expect(busy.contains("alpha")).to_be(true)
         expect(busy.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
-        expect(busy.observation().lookups).to_equal(3)
+        expect(busy.observation().lookups).to_equal(3)  # oracle: three lookups were made (alpha, missing, alpha)
         expect(busy.observation().site_id).to_equal("ast://example/main/lookup#stable")
-        expect(busy.observation().hits).to_equal(2)
-        expect(busy.observation().misses).to_equal(1)
+        expect(busy.observation().hits).to_equal(2)  # oracle: alpha was found twice
+        expect(busy.observation().misses).to_equal(1)  # oracle: missing was absent once
         expect(quiet.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
-        expect(busy.len()).to_equal(1)
+        expect(busy.len()).to_equal(1)  # oracle: only alpha was inserted
 
     it "promotes by size then demotes after removals":
+        # @req REQ-PSC-005
+        step("Insert three keys past the size limit and remove two to watch promotion and demotion")
         var set = AdaptiveTextSet.with_profile(AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 100, allow_hash: true))
         expect(set.insert("a")).to_be(true)
         expect(set.insert("b")).to_be(true)
@@ -107,9 +159,11 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         expect(set.contains("a")).to_be(true)
         expect(set.contains("b")).to_be(false)
-        expect(set.len()).to_equal(1)
+        expect(set.len()).to_equal(1)  # oracle: removing b and c leaves only a
 
     it "honors a per-instance no-hash profile even under pressure":
+        # @req REQ-PSC-005
+        step("Apply pressure under a no-hash profile and switch profiles back and forth")
         var set = AdaptiveTextSet.with_profile(AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: false))
         set.insert("a")
         set.insert("b")
@@ -124,22 +178,28 @@ describe "AdaptiveTextSet per-container algorithm selection":
         set.set_profile(AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true))
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         set.clear()
-        expect(set.len()).to_equal(0)
+        expect(set.len()).to_equal(0)  # oracle: clear removes every key
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "does not allocate a hash table for an empty lookup workload":
+        # @req REQ-PSC-005
+        step("Look up an absent key in a hash-eligible set that is still empty")
         var set = AdaptiveTextSet.with_profile(AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true))
         expect(set.contains("absent")).to_be(false)
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "normalizes invalid thresholds before selecting storage":
+        # @req REQ-PSC-005
+        step("Build a set from a profile with negative and zero thresholds and read the normalized limits")
         var set = AdaptiveTextSet.with_profile(AdaptiveSetProfile(linear_size_limit: -4, lookup_promotion_count: 0, allow_hash: true))
-        expect(set.profile.linear_size_limit).to_equal(0)
-        expect(set.profile.lookup_promotion_count).to_equal(1)
+        expect(set.profile.linear_size_limit).to_equal(0)  # oracle: a negative size limit is clamped to the minimum of zero
+        expect(set.profile.lookup_promotion_count).to_equal(1)  # oracle: a zero promotion count is clamped to the minimum of one
         expect(set.insert("a")).to_be(true)
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
 
     it "uses a matching prior profile without inflating live observations":
+        # @req REQ-PSC-003
+        step("Offer a prior for a wrong site, a wrong target and finally the matching site and target")
         var set = AdaptiveTextSet.with_site_and_target(AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true), "ast://module/lookup#stable", "x86_64-v3")
         val wrong = AdaptiveSetWorkloadProfile(site_id: "ast://other/lookup#stable", target_profile_id: "x86_64-v3", sample_count: 12, size_p95: 100, lookup_count_p95: 500, hit_count_p95: 250, miss_count_p95: 250)
         expect(set.apply_workload_profile(wrong)).to_be(false)
@@ -150,29 +210,32 @@ describe "AdaptiveTextSet per-container algorithm selection":
         val matched = AdaptiveSetWorkloadProfile(site_id: "ast://module/lookup#stable", target_profile_id: "x86_64-v3", sample_count: 12, size_p95: 100, lookup_count_p95: 500, hit_count_p95: 250, miss_count_p95: 250)
         expect(set.apply_workload_profile(matched)).to_be(true)
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
-        expect(set.observation().lookups).to_equal(0)
+        expect(set.observation().lookups).to_equal(0)  # oracle: applying a prior records no live lookup
         expect(set.observation().target_profile_id).to_equal("x86_64-v3")
         expect(set.contains("alpha")).to_be(true)
-        expect(set.observation().hits).to_equal(1)
+        expect(set.observation().hits).to_equal(1)  # oracle: the one contains(alpha) call after the prior is a live hit
 
     it "reuses a measured instance only for the same site and target":
+        # @req REQ-PSC-003
+        step("Measure one instance by two lookups and take its workload sample")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 2, allow_hash: true)
         var measured = AdaptiveTextSet.with_site_and_target(policy, "ast://module/contains#stable", "x86_64-v3")
         measured.insert("alpha")
         expect(measured.contains("alpha")).to_be(true)
         expect(measured.contains("absent")).to_be(false)
         val sample = measured.workload_profile_sample()
-        expect(sample.sample_count).to_equal(1)
-        expect(sample.size_p95).to_equal(1)
-        expect(sample.lookup_count_p95).to_equal(2)
-        expect(sample.hit_count_p95).to_equal(1)
-        expect(sample.miss_count_p95).to_equal(1)
+        expect(sample.sample_count).to_equal(1)  # oracle: one instance produced one sample
+        expect(sample.size_p95).to_equal(1)  # oracle: one key (alpha) was inserted
+        expect(sample.lookup_count_p95).to_equal(2)  # oracle: two lookups were made (alpha, absent)
+        expect(sample.hit_count_p95).to_equal(1)  # oracle: alpha was found
+        expect(sample.miss_count_p95).to_equal(1)  # oracle: absent was not found
+        step("Replay the sample on a matching instance and then on an instance with a different target")
         var replay = AdaptiveTextSet.with_site_and_target(policy, "ast://module/contains#stable", "x86_64-v3")
         expect(replay.apply_workload_profile(sample)).to_be(true)
         expect(replay.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
         replay.insert("alpha")
         expect(replay.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
-        expect(replay.observation().lookups).to_equal(0)
+        expect(replay.observation().lookups).to_equal(0)  # oracle: replaying a sample records no live lookup
         var other_target = AdaptiveTextSet.with_site_and_target(policy, "ast://module/contains#stable", "aarch64-neon")
         expect(other_target.apply_workload_profile(sample)).to_be(false)
         expect(other_target.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
@@ -180,6 +243,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(replay.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
 
     it "changes only the attributed container's physical algorithm":
+        # @req REQ-PSC-001
+        step("Switch one attributed set between linear, hash and auto while a second set stays unchanged")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         var selected = AdaptiveTextSet.with_attribute(policy, "ast://module/selected#stable", "x86_64-v3", AdaptiveSetAttribute.Linear)
         var other = AdaptiveTextSet.with_attribute(policy, "ast://module/other#stable", "x86_64-v3", AdaptiveSetAttribute.Auto)
@@ -193,13 +258,15 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         selected.set_attribute(AdaptiveSetAttribute.Linear)
         expect(selected.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
-        expect(selected.len()).to_equal(2)
+        expect(selected.len()).to_equal(2)  # oracle: alpha and beta were inserted and every switch keeps both
         expect(selected.contains("beta")).to_be(true)
         selected.set_attribute(AdaptiveSetAttribute.Auto)
         expect(selected.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Auto)
         expect(selected.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "applies a source attribute to one initialized set and preserves profile identity":
+        # @req REQ-PSC-001
+        step("Apply a source attribute string to one initialized set and compare it with an unattributed set")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         var selected = AdaptiveTextSet.attributed(AdaptiveTextSet.with_site_and_target(policy, "ast://module/chosen#stable", "x86_64-v3"), "ordered")
         var other = AdaptiveTextSet.with_site_and_target(policy, "ast://module/other#stable", "x86_64-v3")
@@ -211,6 +278,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "uses a generated site only when the constructor left the site empty":
+        # @req REQ-PSC-001
+        step("Apply a generated site to a set with no site and to a set that already has one")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         val generated = AdaptiveTextSet.attributed_at_site(AdaptiveTextSet.with_profile(policy), "ordered", "ast://module/generated#stable")
         expect(generated.observation().site_id).to_equal("ast://module/generated#stable")
@@ -220,6 +289,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(explicit.observation().target_profile_id).to_equal("x86_64-v3")
 
     it "keeps explicit linear storage when a prior workload is hot":
+        # @req REQ-PSC-005
+        step("Pin linear storage on a set and offer it a hot prior")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 2, allow_hash: true)
         var set = AdaptiveTextSet.with_attribute(policy, "ast://module/linear#stable", "x86_64-v3", AdaptiveSetAttribute.Linear)
         set.insert("alpha")
@@ -230,6 +301,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "guards a forced hash attribute with the container's hash policy":
+        # @req REQ-PSC-001
+        step("Check hash support against a no-hash and a hash-ready profile and pin hash on the ready one")
         val no_hash = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: false)
         expect(adaptive_set_attribute_supported(no_hash, AdaptiveSetAttribute.Hash)).to_be(false)
         expect(adaptive_set_attribute_supported(no_hash, AdaptiveSetAttribute.Ordered)).to_be(true)
@@ -246,6 +319,8 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "uses hash storage from construction when its attribute forces hash":
+        # @req REQ-PSC-001
+        step("Pin hash storage at construction and exercise lookups and inserts")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         var set = AdaptiveTextSet.with_attribute(policy, "ast://module/forced#stable", "x86_64-v3", AdaptiveSetAttribute.Hash)
         expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
@@ -254,27 +329,33 @@ describe "AdaptiveTextSet per-container algorithm selection":
         expect(set.contains("alpha")).to_be(true)
 
     it "captures peak cardinality after the set shrinks":
+        # @req REQ-PSC-003
+        step("Insert two keys, remove one and read the peak cardinality")
         var set = AdaptiveTextSet.with_site_and_target(AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true), "ast://module/peak#stable", "x86_64-v3")
         set.insert("alpha")
         set.insert("beta")
         expect(set.remove("beta")).to_be(true)
-        expect(set.len()).to_equal(1)
-        expect(set.observation().peak_size).to_equal(2)
-        expect(set.workload_profile_sample().size_p95).to_equal(2)
+        expect(set.len()).to_equal(1)  # oracle: beta was removed, leaving alpha
+        expect(set.observation().peak_size).to_equal(2)  # oracle: alpha and beta were present at the peak
+        expect(set.workload_profile_sample().size_p95).to_equal(2)  # oracle: the sample size comes from the peak of two keys
 
     it "retains lifetime workload measurements after clear":
+        # @req REQ-PSC-003
+        step("Insert a key, look up a hit and a miss, clear the set and read the lifetime sample")
         var set = AdaptiveTextSet.with_site_and_target(AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true), "ast://module/clear#stable", "x86_64-v3")
         set.insert("alpha")
         expect(set.contains("alpha")).to_be(true)
         expect(set.contains("missing")).to_be(false)
         set.clear()
-        expect(set.len()).to_equal(0)
-        expect(set.workload_profile_sample().size_p95).to_equal(1)
-        expect(set.workload_profile_sample().lookup_count_p95).to_equal(2)
-        expect(set.workload_profile_sample().hit_count_p95).to_equal(1)
-        expect(set.workload_profile_sample().miss_count_p95).to_equal(1)
+        expect(set.len()).to_equal(0)  # oracle: clear removes every key
+        expect(set.workload_profile_sample().size_p95).to_equal(1)  # oracle: the single insert raised the peak to one key
+        expect(set.workload_profile_sample().lookup_count_p95).to_equal(2)  # oracle: two lookups were made (alpha, missing)
+        expect(set.workload_profile_sample().hit_count_p95).to_equal(1)  # oracle: alpha was found
+        expect(set.workload_profile_sample().miss_count_p95).to_equal(1)  # oracle: missing was not found
 
     it "keeps membership and ordered snapshots across three algorithms":
+        # @req REQ-PSC-002
+        step("Fill a linear set and switch it through ordered, hash and linear storage")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: false)
         var set = AdaptiveTextSet.with_attribute(policy, "ast://module/ordered#stable", "x86_64-v3", AdaptiveSetAttribute.Linear)
         set.insert("zeta")

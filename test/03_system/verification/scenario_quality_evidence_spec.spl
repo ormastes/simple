@@ -1,0 +1,351 @@
+# Cross-feature system verification for comment review, FV2/TLC bindings,
+# Slop scenario matrix & defect lifecycle (Examples A-C, S3, P1).
+# @req REQ-SQE-SYS-001
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.diagnostics.fix_transaction.{DocumentSnapshot}
+use std.common.diagnostics.comment_finding_history_v1.{FindingDispositionV1}
+use compiler.semantics.lint.implementation_comment.{
+    ChangedLineRange, check_implementation_comments_v1
+}
+use std.nogc_sync_mut.lsp.lsp_comment_extract.{
+    CommentExtractStatus, analyze_extract_private_predicate_v1, apply_comment_extract_v1
+}
+use app.llm_caret.finish_review_v1.{
+    CaretSlopSelectionV1, CaretFinishSessionV1, format_finish_selection_summary_v1
+}
+use std.common.traceability.model.*
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.case_events.{
+    TraceAttemptObservationBundleV1, TraceCaptureCompletenessV1, TraceTransitionEventV1
+}
+use app.traceability.query_scenario_matrix_v1.{
+    ModuleArchitectureMembershipV1, query_scenario_matrix_v1, query_reverse_module_impact_v1
+}
+use app.slop.session.{SlopSession}
+use app.slop.matrix.{
+    SlopPropertySummaryV1, slop_render_matrix_table_v1, slop_render_matrix_tui_v1
+}
+use app.slop.defect_lifecycle_v1.{
+    DefectClassV1, DefectLifecycleLedgerV1, build_slop_defect_summary_v1
+}
+use compiler.common.assurance.scenario_property_v1.{
+    PropertyKindV1, ClaimClassV1, FormalOutcomeV1, ScenarioPropertySpecV1
+}
+use std.nogc_sync_mut.spec.property_link.{ScenarioPropertyRegistryV1}
+use compiler.mir.scenario_property_binding_v1.{
+    StateProjectionDescriptorV1, SourceBindingEvidenceV1,
+    evaluate_property_binding_v1, run_spipe_property_gate_v1
+}
+use compiler.tools.verify.tlc_runner.{
+    TlcCheckStatusV1, TlcModelConfigV1, parse_tlc_output_v1
+}
+use compiler.tools.verify.tlc_trace_replay.{
+    TlaActionMappingRuleV1, TlaActionMappingV1, TlcReplayStatusV1,
+    replay_trace_against_publication_model_v1
+}
+use compiler.tools.verify.verification_freshness_v1.{
+    VerificationFreshnessInputsV1, compute_freshness_digest_v1,
+    evaluate_receipt_freshness_v1, PublicationCoordinatorV1
+}
+
+fn _sys_graph() -> TraceGraph:
+    val subj = SnapshotSubject(
+        repository_id: "repo", snapshot_id: "snap-sys-1", kind: "committed",
+        revision_id: "r1", tree_id: "tree-sys-1", object_format: "sha1"
+    )
+    TraceGraph(
+        subject: subj, input_manifest_id: "inputs-sys-1",
+        nodes: [
+            TraceNode(id: "publication", kind: TraceNodeKind.Feature, title: "Evidence publication"),
+            TraceNode(id: "review", kind: TraceNodeKind.Feature, title: "Task review"),
+            TraceNode(id: "result_store", kind: TraceNodeKind.SourceFile, title: "Result Store"),
+            TraceNode(id: "caret_inspector", kind: TraceNodeKind.SourceFile, title: "Caret Inspector")
+        ],
+        test_definitions: [], claims: [],
+        edges: [
+            TraceEdge(id: "e1", from_id: "publication", relation: TraceRelation.Contains, to_id: "result_store"),
+            TraceEdge(id: "e2", from_id: "review", relation: TraceRelation.Contains, to_id: "result_store")
+        ],
+        edge_origins: [], origins: [],
+        locators: [
+            TraceLocator(entity_id: "result_store", path: "src/result_store.spl", locator_kind: TraceLocatorKind.Line, locator: "1", blob_id: "b1")
+        ],
+        diagnostics: [], generation_id: "gen-sys-1", complete: TraceCompletenessV1.Complete
+    )
+
+fn _sys_memberships() -> [ModuleArchitectureMembershipV1]:
+    [
+        ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "publication", layer_id: "traceability", source_locator: "src/result_store.spl:12"),
+        ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "review", layer_id: "traceability", source_locator: "src/result_store.spl:12"),
+        ModuleArchitectureMembershipV1(module_id: "caret_inspector", title: "Caret Inspector", feature_id: "review", layer_id: "presentation", source_locator: "src/caret.spl:4")
+    ]
+
+describe "Scenario quality, formal verification, and Slop integration (Examples A-C, S3, P1)":
+    it "Example A: flags implementation comments, extracts private predicate safely, and distinguishes SSpec bodies":
+        step("verify SSpec body exemption vs adjacent helper and public function rules")
+        val spec_src = "\n".join([
+            "fn _rev_helper(head_rev: i64, result_rev: i64) -> bool:",
+            "    # pub tag inside private helper cannot exempt",
+            "    return result_rev == head_rev",
+            "",
+            "describe \"revision check\":",
+            "    it \"keeps scenario inline comment\":",
+            "        # Scenario step context comment is permitted",
+            "        expect(_rev_helper(2, 2)).to_equal(true)"
+        ])
+        val spec_findings = check_implementation_comments_v1("test/01_unit/rev_spec.spl", spec_src, [], true)
+        expect(spec_findings.len()).to_equal(1)
+        expect(spec_findings[0].owner).to_equal("_rev_helper")
+
+        step("extract private predicate over unsaved buffer without changing public API")
+        val prod_src = "\n".join([
+            "pub fn accept_result(head_rev: i64, result_rev: i64, valid: bool) -> bool:",
+            "    # Accept only evidence from this revision",
+            "    return valid and result_rev == head_rev"
+        ])
+        val snap = DocumentSnapshot.new("/ws/src/revision_filter.spl", 1, sha256_text(prod_src), prod_src)
+        val prod_findings = check_implementation_comments_v1(snap.file, snap.body, [], true)
+        expect(prod_findings.len()).to_equal(1)
+        val preview = analyze_extract_private_predicate_v1(snap, prod_findings[0], "matches_revision", "/ws")
+        expect(preview.status == CommentExtractStatus.Ready).to_equal(true)
+        expect(preview.helper_visibility).to_equal("private")
+        expect(preview.preview_body).to_contain("fn matches_revision(")
+        expect(preview.preview_body.contains("@inline")).to_equal(false)
+        val applied = apply_comment_extract_v1(snap, preview, "/ws")
+        expect(applied.applied()).to_equal(true)
+
+        step("verify Caret finish awards structural credit only for real code refactoring")
+        val prose_before = "\n".join([
+            "pub fn format_tag(v: i64) -> i64:",
+            "    # trivial prose note",
+            "    return v"
+        ])
+        val prose_finding = check_implementation_comments_v1("src/prose.spl", prose_before, [], true)[0]
+        var caret = CaretFinishSessionV1.new()
+        caret = caret.apply_disposition(
+            snap.file, prod_findings[0], FindingDispositionV1.Refactor,
+            sha256_text(preview.preview_body), "", sha256_text("diff-refactor"), "att-a1"
+        )
+        caret = caret.classify_comment_only_deletion(
+            "src/prose.spl", prose_finding, prose_before,
+            "pub fn format_tag(v: i64) -> i64:\n    return v",
+            sha256_text("prose-only")
+        )
+        expect(caret.history.structural_fix_count()).to_equal(1)
+        expect(caret.history.prose_cleanup_count()).to_equal(1)
+
+    it "Example B: keeps scenario pass independent from unbound retry writer, TLC fixtures, and freshness invalidation":
+        step("run guarded late worker scenario pass and expose missing retry writer in SPipe gate")
+        var coord = PublicationCoordinatorV1.new("r1", true)
+        coord.start_worker("w1")
+        coord.change_revision("r2")
+        expect(coord.finish_worker("w1")).to_equal("superseded")
+
+        val spec = ScenarioPropertySpecV1(
+            property_id: "Publication.Fresh",
+            owner: "publication",
+            kind: PropertyKindV1.Safety,
+            claim_class: ClaimClassV1.ImplementationAssurance,
+            statement: "shown == None or shown == head",
+            semantic_digest: sha256_text("shown==None||shown==head"),
+            eligible_evidence: ["lean", "guard"],
+            required_callers: ["start_worker"],
+            required_writers: ["publish_guarded", "retry_publish"],
+            initializer_symbol: "init_publication_state",
+            target_profile: "linux-verified",
+            monitor_required: false,
+            monitor_enabled: true,
+            waiver_authority: ""
+        )
+        val reg = ScenarioPropertyRegistryV1.new().bind_case("late_result", "w1:r1->r2", spec, "test/fixtures/verification/publication/fresh.sdn")
+        expect(reg.properties_for_scenario("late_result").len()).to_equal(1)
+
+        val prop_hash = sha256_text("Publication.Fresh:v1")
+        val ev_unbound = SourceBindingEvidenceV1(
+            property_id: "Publication.Fresh",
+            owner_symbol_id: "sym:publication",
+            feature_cell: "publication",
+            layer_cell: "traceability",
+            source_locator: "src/result_store.spl:42",
+            expected_proposition_hash: prop_hash,
+            actual_proposition_hash: prop_hash,
+            theorem_name: "finish_preserves_fresh",
+            theorem_present: true,
+            axiom_report: "'finish_preserves_fresh' depends on axioms: [propext]",
+            state_projection: Some(StateProjectionDescriptorV1(
+                predicate_symbol_id: "sym:fresh_invariant_scan",
+                predicate_name: "fresh_invariant_scan",
+                param_count: 0, return_type_name: "bool",
+                read_only: true, reads_explicit_state: true,
+                owner_state_type: "PublicationState", predicate_state_type: "PublicationState"
+            )),
+            bound_callers: ["start_worker"],
+            restates_premise_internally: false,
+            initializer_bound: true,
+            bound_writers: ["publish_guarded"],
+            observed_writers: ["publish_guarded", "retry_publish"],
+            monitor_receipt_active: true,
+            comment_waiver_attempted: false,
+            tlc_only_evidence: false
+        )
+        val res_unbound = evaluate_property_binding_v1(spec, ev_unbound)
+        expect(res_unbound.formal_outcome == FormalOutcomeV1.Unbound).to_equal(true)
+        expect(res_unbound.diagnostics[0].message).to_contain("Publication.Fresh · no current-revision guard or source proof for the retry writer.")
+
+        val gate = run_spipe_property_gate_v1("late_result", "passed", [(spec, ev_unbound)])
+        expect(gate.scenario_outcome).to_equal("passed")
+        expect(gate.formal_outcome("Publication.Fresh")).to_equal("unbound")
+        expect(gate.uncovered_writers("Publication.Fresh")).to_equal(["retry_publish"])
+        expect(gate.gate_outcome).to_equal("failed")
+
+        step("verify TLC Appendix A guarded/mutant fixtures, replay, and receipt freshness invalidation")
+        val tlc_cfg = TlcModelConfigV1(workers: 1, exploration_mode: "bfs", bounds: "Workers={1,2},None=2", fairness: "none", reductions: "none", timeout_ms: 30000, state_limit: 10000)
+        val guarded_tlc = parse_tlc_output_v1("Publication.tla", "guarded.cfg", "m1", [], "c1", "Fresh", "p1", "j1", tlc_cfg, 0, file_read("test/fixtures/verification/publication/expected_guarded_tlc.txt"))
+        val mutant_tlc = parse_tlc_output_v1("Publication.tla", "mutant.cfg", "m1", [], "c2", "Fresh", "p1", "j1", tlc_cfg, 12, file_read("test/fixtures/verification/publication/expected_mutant_tlc.txt"))
+        expect(guarded_tlc.status == TlcCheckStatusV1.Passed).to_equal(true)
+        expect(mutant_tlc.status == TlcCheckStatusV1.InvariantViolated).to_equal(true)
+
+        val mapping = TlaActionMappingV1(
+            version: "v1",
+            rules: [
+                TlaActionMappingRuleV1(impl_action: "start_worker", tla_action: "Start", is_commit_point: true, is_stuttering: false, is_error_path: false),
+                TlaActionMappingRuleV1(impl_action: "edit_revision", tla_action: "Edit", is_commit_point: true, is_stuttering: false, is_error_path: false),
+                TlaActionMappingRuleV1(impl_action: "reject_publish", tla_action: "Finish", is_commit_point: true, is_stuttering: false, is_error_path: true)
+            ],
+            known_writers: ["result_store"]
+        )
+        val bundle = TraceAttemptObservationBundleV1(
+            run_id: "run-b", attempt_id: "att-b1", attempt_number: 1,
+            case_name: "late_result", parameter_digest: "p1", revision_id: "r2",
+            backend: "interpreter", target: "windows", test_outcome: "passed",
+            capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0,
+            module_hits: ["result_store"],
+            transitions: [
+                TraceTransitionEventV1(step: 1, worker_id: "w1", sequence: 1, causal_parent: 0, action: "start_worker", module_id: "result_store", source_locator: "src/result_store.spl:10", before_state: "rev=r1", after_state: "rev=r1", state_delta: "worker=r1"),
+                TraceTransitionEventV1(step: 2, worker_id: "w1", sequence: 2, causal_parent: 1, action: "edit_revision", module_id: "result_store", source_locator: "src/result_store.spl:20", before_state: "rev=r1", after_state: "rev=r2", state_delta: "head=r2"),
+                TraceTransitionEventV1(step: 3, worker_id: "w1", sequence: 3, causal_parent: 2, action: "reject_publish", module_id: "result_store", source_locator: "src/result_store.spl:35", before_state: "shown=None", after_state: "shown=None", state_delta: "superseded")
+            ]
+        )
+        val replay = replay_trace_against_publication_model_v1(bundle, mapping, "in-1", "in-1", true)
+        expect(replay.status == TlcReplayStatusV1.Matched).to_equal(true)
+        expect(replay.projected_actions).to_equal(["Start", "Edit", "Finish"])
+
+        val fresh_in = VerificationFreshnessInputsV1(
+            property_digest: "p1", implementation_digest: "i1", target_profile: "windows",
+            model_digest: "m1", config_digest: "c1", import_digests: [],
+            tool_version: "tlc-2.18", trust_and_mapping_digest: "t1"
+        )
+        val rec_digest = compute_freshness_digest_v1(fresh_in)
+        val stale_in = VerificationFreshnessInputsV1(
+            property_digest: "p1", implementation_digest: "i2-edited", target_profile: "windows",
+            model_digest: "m1", config_digest: "c1", import_digests: [],
+            tool_version: "tlc-2.18", trust_and_mapping_digest: "t1"
+        )
+        val (fresh_outcome, _) = evaluate_receipt_freshness_v1(rec_digest, stale_in)
+        expect(fresh_outcome == FormalOutcomeV1.Stale).to_equal(true)
+
+    it "Example C & S3: unifies Slop GUI/TUI/SPipe surfaces, tracks defect lifecycle without prose-only credit, and meets P1 budget":
+        step("measure incremental lint and bounded matrix query timings (P1)")
+        val t0_lint = time_now_unix_micros()
+        val lint_src = "\n".join([
+            "pub fn check_rev(a: i64, b: i64) -> bool:",
+            "    # Verify revision match",
+            "    return a == b"
+        ])
+        val inc_findings = check_implementation_comments_v1("src/rev.spl", lint_src, [ChangedLineRange(start_line: 1, end_line: 3)], false)
+        val t1_lint = time_now_unix_micros()
+        val lint_ms = (t1_lint - t0_lint) / 1000
+        expect(inc_findings.len()).to_equal(1)
+
+        val graph = _sys_graph()
+        val memberships = _sys_memberships()
+        val att = TraceAttemptObservationBundleV1(
+            run_id: "run-sys", attempt_id: "attempt-sys-2", attempt_number: 2,
+            case_name: "late_result", parameter_digest: "p-sys", revision_id: "r1",
+            backend: "interpreter", target: "windows", test_outcome: "passed",
+            capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0,
+            module_hits: ["result_store", "result_store"], transitions: []
+        )
+        val t0_mat = time_now_unix_micros()
+        val proj = query_scenario_matrix_v1(graph, att, memberships, ["result_store"], [], [], "model_proven")
+        var session = SlopSession.new(graph, "sys")
+        val props = [
+            SlopPropertySummaryV1(
+                property_id: "Publication.Fresh", formal_status: "model_proven",
+                attempt_id: "attempt-sys-2", receipt_summary: "Lean propext + TLC guarded",
+                counterexample_summary: "", assumptions_summary: "Workers={1,2},None=2",
+                tlc_bounds_summary: "Workers={1,2},None=2", trace_replay_summary: "passed_within_finite_bounds",
+                stale_reason: ""
+            )
+        ]
+        session.attach_matrix([proj], props)
+        val t1_mat = time_now_unix_micros()
+        val matrix_ms = (t1_mat - t0_mat) / 1000
+        print "P1_LINT_MS={lint_ms} P1_MATRIX_MS={matrix_ms}"
+        expect(lint_ms < 5000).to_equal(true)
+        expect(matrix_ms < 5000).to_equal(true)
+
+        step("verify shared result_store agreement across GUI session, TUI, SPipe, and Caret link")
+        expect(session.unique_executed_ids()).to_equal(["result_store"])
+        expect(session.cell("publication", "traceability").executed_ids()).to_equal(["result_store"])
+        expect(session.cell("review", "traceability").executed_ids()).to_equal(["result_store"])
+        val spipe_tbl = slop_render_matrix_table_v1(proj)
+        val tui_out = slop_render_matrix_tui_v1(proj, 120, 1, props)
+        expect(spipe_tbl).to_contain("attempt-sys-2")
+        expect(spipe_tbl).to_contain("result_store")
+        expect(tui_out).to_contain("Workers={1,2},None=2")
+        expect(tui_out).to_contain("passed_within_finite_bounds")
+
+        step("run S3 defect lifecycle: reverse impact, behavior fix vs prose-only zero credit, regression & recurrence")
+        var ledger = DefectLifecycleLedgerV1.new()
+        ledger = ledger.record_finding(
+            "DEF-HOLLOW-01", "HOLLOW001", DefectClassV1.WeakOrHollowTest,
+            "result_store", "test_late_result", "test/result_store_spec.spl:14",
+            "Test verified comment instead of superseded guard", [proj]
+        )
+        ledger = ledger.record_finding(
+            "DEF-IMPC-02", "IMPC001", DefectClassV1.ImplementationComment,
+            "result_store", "publish_result", "src/result_store.spl:42",
+            "Stale inline comment deleted without refactoring", [proj]
+        )
+        ledger = ledger.resolve_with_disposition(
+            "DEF-HOLLOW-01", FindingDispositionV1.BehaviorCorrection,
+            sha256_text("guard-diff"), "attempt-sys-2", "pass", "reg-pub-fresh-01", true, true
+        )
+        ledger = ledger.resolve_with_disposition(
+            "DEF-IMPC-02", FindingDispositionV1.ProseCleanup,
+            sha256_text("deleted-comment-only"), "attempt-sys-2", "pass", "", false, false
+        )
+        expect(ledger.structural_fixes_count()).to_equal(1)
+        expect(ledger.behavior_fixes_count()).to_equal(1)
+        expect(ledger.prose_cleanups_count()).to_equal(1)
+        expect(ledger.inspect_module("result_store")[0].affected_scenarios).to_contain("late_result@attempt-sys-2")
+
+        # Re-inject mutant regression to confirm recurrence tracking
+        ledger = ledger.record_finding(
+            "DEF-HOLLOW-01", "HOLLOW001", DefectClassV1.WeakOrHollowTest,
+            "result_store", "test_late_result", "test/result_store_spec.spl:14",
+            "Mutant regression detected by reg-pub-fresh-01", [proj]
+        )
+        expect(ledger.reopened_count()).to_equal(1)
+        expect(ledger.recurrence_by_class("weak_or_hollow_test")).to_equal(1)
+        ledger = ledger.mark_reverted("DEF-HOLLOW-01")
+        expect(ledger.reverted_quick_fixes_count()).to_equal(1)
+
+        val defect_sum = build_slop_defect_summary_v1(ledger, "result_store")
+        session.attach_defect_summary(defect_sum)
+        expect(session.defect_summary).to_contain("reopened=1")
+        expect(ledger.encode_sdn()).to_contain("simple.slop.defect-lifecycle/v1")
+
+        val caret_link = CaretSlopSelectionV1(
+            snapshot_id: "snap-sys-1", revision_id: "r1",
+            scenario_id: "late_result", attempt_id: "attempt-sys-2", finding_id: "DEF-HOLLOW-01"
+        )
+        expect(format_finish_selection_summary_v1(caret_link, defect_sum)).to_contain("scenario=late_result")

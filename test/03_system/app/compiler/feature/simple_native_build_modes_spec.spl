@@ -1,0 +1,317 @@
+"""
+## Purpose and audience
+Purpose: System-level SPipe verification for `# Simple native build modes` (`--profile=dev|debug|release`, unified resolver, `simple.sdn` `profiles:`, `--explain-profile`, `--lto`, `--spy`, `--debug-info`, `--debug-storage`, `--linker`, positional/coordinator parity, and internal linker policy).
+Audience: compiler, build-runner, and release engineers.
+## Operator workflow
+Run with `simple test test/03_system/app/compiler/feature/simple_native_build_modes_spec.spl --mode=interpreter`.
+## Compatibility and limitations
+Covers in-process resolver, CLI option validation/parsing, project SDN loading, XRay/Spy policy, cache hashing, which-free linker probing, --explain-profile fast-exit foundation (REQ-012 partial; full dev optimization + benchmark follow in PR 3), and source-contract wiring for REQ-001..REQ-012.
+# @manual: primary
+REQ-001
+REQ-002
+REQ-003
+REQ-004
+REQ-005
+REQ-006
+REQ-007
+REQ-008
+REQ-009
+REQ-010
+REQ-011
+REQ-012
+doc/02_requirements/feature/simple_native_build_modes.md
+doc/04_architecture/simple_native_build_modes.md
+doc/05_design/simple_native_build_modes.md
+"""
+# @req: REQ-001
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_delete, file_exists}
+use app.io.env_ops.{env_get, env_set}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirSignature, MirType}
+use compiler.mir.mir_instruction_graph.{MirFunction, MirModule}
+use compiler.backend.compiler_types.{OptimizationLevel}
+use compiler.backend.llvm_backend_tools.{llvm_clang_object_args}
+use compiler.backend.linker.mold.{find_lld_path, probe_build_mode_capability_v1}
+use compiler.backend.linker.linker_wrapper.{direct_linker_translate_extra_flags_v1}
+use compiler.backend.linker.msvc.{msvc_strip_unix_rpath_args}
+use compiler.backend.llvm_native_link.{NativeLinkOptions}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_link_options_text_v1}
+use compiler.driver.cache.native_build_environment_identity.{NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1}
+use compiler.common.build_mode_resolver.*
+use compiler.common.driver_compile_options.*
+use compiler.driver.project.{ProjectContext}
+use compiler.driver.driver_xray_policy.{spy_mode_resolve_v1, xray_policy_apply, XrayBuildPolicy, XRAY_MODE_NONE, XRAY_MODE_ENTRY_EXIT_TAIL}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_compute}
+use app.cli.bootstrap_native_output_args.{native_build_flag_needs_value}
+use app.cli.bootstrap_focused_native_build_args.{
+    focused_native_build_target_profile_v1,
+    focused_native_build_profile_cache_dir_v1
+}
+use app.io._CliCompile.compile_targets.{
+    cli_native_build,
+    cli_native_build_option_error,
+    cli_native_build_parse_options_v1
+}
+
+fn _sys_must_ok_mode(res: Result<ResolvedNativeBuildModeV1, text>) -> ResolvedNativeBuildModeV1:
+    match res:
+        case Ok(v): v
+        case Err(e):
+            fail("Expected Ok(ResolvedNativeBuildModeV1), got Err: " + e)
+            var fallback = BuildModeCliRequestV1.empty()
+            fallback.profile_arg = "dev"
+            ResolvedNativeBuildModeV1(
+                preset: BuildProfilePresetV1.Dev,
+                profile_name: "invalid",
+                legacy_profile: "invalid",
+                release_mode: "false",
+                backend: "",
+                opt_level: "",
+                opt_level_num: "0",
+                linker_requested: "",
+                linker_effective: "",
+                lto: "off",
+                spy: "off",
+                debug_info: "none",
+                debug_storage: "auto",
+                symbol_retention: "",
+                recorder: "",
+                fallback_reason: e,
+                fields: []
+            )
+
+describe "Simple native build modes system specification":
+    it "resolves canonical dev, debug, and release presets with packaging --mode orthogonal":
+        # @req: REQ-001
+        step("Verify dev, debug, release, legacy prod presets and packaging mode orthogonality")
+        val cap_linux = BuildModeCapabilityV1(
+            target_triple: "x86_64-unknown-linux-gnu",
+            host_os_name: "linux",
+            cranelift_qualified: "true",
+            internal_elf_qualified: "true",
+            internal_coff_qualified: "false",
+            internal_macho_qualified: "false",
+            mold_available: "true",
+            mold_lto_plugin: "false",
+            lld_available: "true",
+            ld_available: "true",
+            ld_lto_plugin: "false"
+        )
+        var req_dev = BuildModeCliRequestV1.empty()
+        req_dev.profile_arg = "dev"
+        val dev = _sys_must_ok_mode(build_mode_resolve_v1(
+            req_dev, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_linux
+        ))
+        expect(dev.profile_name).to_equal("dev")
+        expect(dev.backend).to_equal("cranelift")
+        expect(dev.opt_level).to_equal("standard")
+        expect(dev.spy).to_equal("balanced")
+        expect(dev.lto).to_equal("off")
+
+        var req_dbg = BuildModeCliRequestV1.empty()
+        req_dbg.profile_arg = "debug"
+        val dbg = _sys_must_ok_mode(build_mode_resolve_v1(
+            req_dbg, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_linux
+        ))
+        expect(dbg.profile_name).to_equal("debug")
+        expect(dbg.backend).to_equal("llvm")
+        expect(dbg.opt_level).to_equal("none")
+        expect(dbg.debug_info).to_equal("full")
+        expect(dbg.spy).to_equal("full_functions")
+
+        var req_rel = BuildModeCliRequestV1.empty()
+        req_rel.profile_arg = "release"
+        val rel = _sys_must_ok_mode(build_mode_resolve_v1(
+            req_rel, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_linux
+        ))
+        expect(rel.profile_name).to_equal("release")
+        expect(rel.release_mode).to_equal("true")
+        expect(rel.opt_level).to_equal("aggressive")
+        expect(rel.lto).to_equal("thin")
+        expect(rel.spy).to_equal("off")
+
+        val parsed_pkg = cli_native_build_parse_options_v1([
+            "native-build", "--profile=debug", "--mode=one-binary", "main.spl"
+        ])
+        expect(parsed_pkg.ok).to_equal(true)
+        expect(parsed_pkg.profile).to_equal("debug")
+        expect(parsed_pkg.build_mode).to_equal("one-binary")
+
+    it "enforces preset -> project -> target -> env -> cli precedence and renders --explain-profile SDN":
+        # @req: REQ-003
+        # @req: REQ-004
+        # @req: REQ-005
+        step("Verify simple.sdn profiles: inheritance, SIMPLE_LINKER override, CLI precedence, and --explain-profile SDN")
+        val sdn_path = "build/.tmp_simple_native_build_modes.sdn"
+        val sdn_body = "project:\n  name: modes_test\nprofiles:\n  dev:\n    opt_level: basic\n    linker: mold\n    spy: off\n"
+        expect(file_write(sdn_path, sdn_body)).to_equal(true)
+        val pctx = ProjectContext.load_from_sdn("build", sdn_path)
+        expect(pctx.get_profile("dev").?).to_equal(true)
+        if val dprof = pctx.get_profile("dev"):
+            expect(dprof.opt_level).to_equal("basic")
+            expect(dprof.linker).to_equal("mold")
+            expect(dprof.spy).to_equal("off")
+        val _del = file_delete(sdn_path)
+
+        val proj_ov = build_mode_parse_sdn_profile_v1(sdn_body, "dev")
+        val cap = BuildModeCapabilityV1.for_target("x86_64-pc-windows-gnu", "windows")
+        var req_pre = BuildModeCliRequestV1.empty()
+        req_pre.profile_arg = "dev"
+        req_pre.linker_env = "mold"
+        req_pre.linker_cli = "lld"
+        val resolved = _sys_must_ok_mode(build_mode_resolve_v1(
+            req_pre, proj_ov, ProjectProfileOverrideV1.empty(), cap
+        ))
+        expect(resolved.opt_level).to_equal("size")
+        expect(resolved.linker_effective).to_equal("lld")
+        val sdn_out = build_mode_explain_sdn_v1(resolved)
+        expect(sdn_out).to_contain("profile: dev")
+        expect(sdn_out).to_contain("opt_level: size (O1)")
+        expect(sdn_out).to_contain("linker: lld (cli)")
+        expect(cli_native_build(["native-build", "--profile=release", "--explain-profile"])).to_equal(0)
+
+    it "enforces positional and coordinator validation parity and fails closed on contradictions":
+        # @req: REQ-002
+        # @req: REQ-003
+        # @req: REQ-006
+        step("Verify flag-value skipping, parser wiring parity, contradiction rejection, and --explain-profile")
+        expect(native_build_flag_needs_value("--lto")).to_equal(1)
+        expect(native_build_flag_needs_value("--spy")).to_equal(1)
+        expect(native_build_flag_needs_value("--debug-info")).to_equal(1)
+        expect(native_build_flag_needs_value("--debug-storage")).to_equal(1)
+        expect(native_build_flag_needs_value("--linker")).to_equal(1)
+
+        val parsed_dev = cli_native_build_parse_options_v1(["native-build", "app.spl"])
+        expect(parsed_dev.ok).to_equal(true)
+        expect(parsed_dev.profile).to_equal("dev")
+        expect(parsed_dev.opt_level).to_equal(2)
+
+        val parsed_rel_g = cli_native_build_parse_options_v1([
+            "native-build", "--profile=release", "--debug-info=full", "--release", "app.spl"
+        ])
+        expect(parsed_rel_g.ok).to_equal(true)
+        expect(parsed_rel_g.release).to_equal(true)
+        expect(parsed_rel_g.opt_level).to_equal(3)
+        expect(parsed_rel_g.debug_info_level).to_equal("full")
+        expect(parsed_rel_g.debug_info).to_equal(true)
+
+        val parsed_rel_only = cli_native_build_parse_options_v1([
+            "native-build", "--release", "app.spl"
+        ])
+        expect(parsed_rel_only.ok).to_equal(true)
+        expect(parsed_rel_only.release).to_equal(true)
+        expect(parsed_rel_only.opt_level).to_equal(3)
+        expect(parsed_rel_only.debug_info_level).to_equal("none")
+        expect(parsed_rel_only.debug_info).to_equal(false)
+
+        val probed_cap = probe_build_mode_capability_v1("")
+        expect(probed_cap.lld_available == "true" or probed_cap.ld_available == "true").to_equal(true)
+        if find_lld_path().?:
+            expect(probed_cap.lld_available).to_equal("true")
+
+        val parsed_g = cli_native_build_parse_options_v1(["native-build", "-g", "app.spl"])
+        expect(parsed_g.ok).to_equal(true)
+        expect(parsed_g.debug_info).to_equal(true)
+        expect(parsed_g.debug_info_level).to_equal("full")
+
+        expect(cli_native_build_option_error(["native-build", "--lto=invalid", "app.spl"]) != "").to_equal(true)
+        expect(cli_native_build_option_error(["native-build", "--profile=release", "--spy=balanced", "app.spl"]) != "").to_equal(true)
+        expect(cli_native_build_option_error(["native-build", "--lto=thin", "--backend=cranelift", "app.spl"]) != "").to_equal(true)
+        expect(cli_native_build_option_error(["native-build", "--lto=thin", "--linker=internal", "app.spl"]) != "").to_equal(true)
+        expect(cli_native_build_option_error([
+            "native-build", "--profile=dev", "--debug-storage=pdb", "--target=x86_64-unknown-linux-gnu", "app.spl"
+        ]) != "").to_equal(true)
+        expect(cli_native_build([
+            "native-build", "--profile=release", "--debug-info=full", "--debug-storage=external", "--explain-profile"
+        ])).to_equal(0)
+
+    it "connects LTO, Spy, debug-info/storage, internal linker policy, and cache identity":
+        # @req: REQ-007
+        # @req: REQ-008
+        # @req: REQ-009
+        # @req: REQ-010
+        # @req: REQ-011
+        # @req: REQ-012
+        step("Verify Spy policy, LLVM LTO/split-dwarf flags, linker flag translation, env/receipt identity, and Windows XRay")
+        var pol_bal = XrayBuildPolicy.off()
+        match spy_mode_resolve_v1("balanced", "aot", "llvm", TargetBuildProfileV1.Development, "native"):
+            case Ok(pol):
+                pol_bal = pol
+                expect(pol.enabled).to_equal(true)
+                expect(pol.balanced).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+        var pol_full = XrayBuildPolicy.off()
+        match spy_mode_resolve_v1("full_functions", "aot", "llvm", TargetBuildProfileV1.Development, "native"):
+            case Ok(pol):
+                pol_full = pol
+                expect(pol.enabled).to_equal(true)
+                expect(pol.balanced).to_equal(false)
+            case Err(e): expect(e).to_equal("")
+
+        var builder = MirBuilder.new()
+        builder.begin_function(SymbolId(id: 1), "tiny_leaf",
+            MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), Span.empty())
+        builder.terminate_return(nil)
+        val leaf_fn = builder.end_function()
+        var fns: Dict<SymbolId, MirFunction> = {}
+        fns[leaf_fn.symbol] = leaf_fn
+        val mod_in = MirModule(name: "app.main", functions: fns, statics: {}, constants: {}, types: {})
+        val mod_bal = xray_policy_apply(mod_in, pol_bal)
+        val mod_full = xray_policy_apply(mod_in, pol_full)
+        expect(mod_bal.functions[SymbolId(id: 1)].xray_mode).to_equal(XRAY_MODE_NONE)
+        expect(mod_full.functions[SymbolId(id: 1)].xray_mode).to_equal(XRAY_MODE_ENTRY_EXIT_TAIL)
+
+        val old_lto = env_get("SIMPLE_NATIVE_BUILD_LTO") ?? ""
+        val old_dbg_s = env_get("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? ""
+        val old_dbg_i = env_get("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_LTO", "thin")
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", "split-dwarf")
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", "line-tables")
+        val clang_args = llvm_clang_object_args("x86_64-unknown-linux-gnu", "", false, "", "-O2", false, "out.o", "in.ll", "", OptimizationLevel.Speed)
+        env_set("SIMPLE_NATIVE_BUILD_LTO", old_lto)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", old_dbg_s)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", old_dbg_i)
+        expect(clang_args.contains("-flto=thin")).to_equal(true)
+        expect(clang_args.contains("-gsplit-dwarf")).to_equal(true)
+        expect(clang_args.contains("-gline-tables-only")).to_equal(true)
+
+        val raw_unix = direct_linker_translate_extra_flags_v1(["-flto=thin", "-gsplit-dwarf", "-Wl,--export-dynamic"], "linux")
+        expect(raw_unix.contains("-flto=thin")).to_equal(false)
+        expect(raw_unix.contains("-gsplit-dwarf")).to_equal(false)
+        expect(raw_unix.contains("--export-dynamic")).to_equal(true)
+        val msvc_args = msvc_strip_unix_rpath_args(["-flto=thin", "-gsplit-dwarf", "/DEBUG"])
+        expect(msvc_args.contains("-flto=thin")).to_equal(false)
+        expect(msvc_args.contains("-gsplit-dwarf")).to_equal(false)
+        expect(msvc_args.contains("/DEBUG")).to_equal(true)
+
+        var dbg_cache = ""
+        match focused_native_build_target_profile_v1(["--profile=debug"]):
+            case Ok(dbg_prof):
+                dbg_cache = focused_native_build_profile_cache_dir_v1([], "build/cache", dbg_prof)
+            case Err(e): expect(e).to_equal("")
+        var rel_cache = ""
+        match focused_native_build_target_profile_v1(["--profile=release"]):
+            case Ok(rel_prof):
+                rel_cache = focused_native_build_profile_cache_dir_v1([], "build/cache", rel_prof)
+            case Err(e): expect(e).to_equal("")
+        expect(dbg_cache == "").to_equal(false)
+        expect(dbg_cache == rel_cache).to_equal(false)
+
+        val h_off = compile_options_hash_compute("llvm", 3, true, false, false, "release", []).hash
+        val h_thin = compile_options_hash_compute("llvm", 3, true, false, false, "release", [], [], [], [], "moderate", -1, "", "", "", false, "", "off", "thin", "off", "none", "external", "lld").hash
+        expect(h_off == h_thin).to_equal(false)
+        expect(NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1.contains("SIMPLE_NATIVE_BUILD_LTO")).to_equal(true)
+        expect(NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1.contains("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE")).to_equal(true)
+        var link_opts = NativeLinkOptions.default()
+        link_opts.lto_mode = "thin"
+        link_opts.debug_info_level = "full"
+        link_opts.debug_storage = "split-dwarf"
+        val link_opt_text = native_link_options_text_v1(link_opts)
+        expect(link_opt_text).to_contain("lto=thin")
+        expect(link_opt_text).to_contain("debug-info=full")
+        expect(link_opt_text).to_contain("debug-storage=split-dwarf")

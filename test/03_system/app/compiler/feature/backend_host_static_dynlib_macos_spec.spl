@@ -1,0 +1,392 @@
+# @req REQ-HOST-DYN-MACOS-001 REQ-HOST-DYN-MACOS-002 REQ-HOST-DYN-MACOS-003 REQ-HOST-DYN-MACOS-004
+"""# macOS Host-Match Static-Primitives + Dynlib Backend Policy & Gate
+
+Verifies macOS host-only build, Stage 3 static-primitive + dynlib policy
+(aarch64-apple-darwin & x86_64-apple-darwin), unified Phase 3/4 `.shs`
+path-check (`P3 one-binary xray=1`, `P4a -> P4b` ordering) & ad-hoc codesign
+contract, live Darwin Mach-O `.dylib` provider compile/sign/nm/gate admission,
+and Mach-O `@when` + full Darwin spy-debug (host + `.dylib`) contracts.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, process_run}
+use app.build.targets.build_targets.{parse_targets_text, find_target, BACKEND_PROVIDER_ABI_VERSION}
+use app.build.targets.provider_entry.{render_provider_descriptor, emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate, provider_sidecar_path, parse_provider_descriptor}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request, backend_plugin_receipt}
+use compiler.backend.static_backend_registry.{resolve_backend_composition_mode_v1, backend_composition_receipt_v1, format_backend_composition_receipt_v1}
+use compiler.driver.driver_xray_policy.{xray_observer_request_admit}
+use compiler.driver.driver_xray_llvm_link.{xray_llvm_link_needed_v1}
+use std.common.plugin.aspect_params.{AspectParamsV1, ASPECT_TRACE_OBSERVER_EXT_V1}
+use std.common.plugin.iface_id.{ParamExt}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1, TraceConfigV1, TraceConsistencyV1, TracePatchModeV1, TraceSelectionV1, TraceSiteV1}
+use std.common.trace.observer_config_v1.{trace_config_defaults_v1, trace_config_format_sdn_v1, TRACE_CONFIG_SCHEMA_HASH_V1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+use std.nogc_sync_mut.trace.xray_darwin_flag_leaf_v1.{XrayDarwinLibHandleV1}
+use std.nogc_sync_mut.trace.xray_spy_v1.{XrayBackendV1, XraySpyV1}
+
+@unsafe(reason: "opens compiled test dylib on Darwin host", capabilities: [ffi])
+extern fn rt_host_dynlib_open(path: text, mode: i64) -> i64
+@unsafe(reason: "resolves fixture function symbol from test dylib", capabilities: [ffi])
+extern fn rt_host_dynlib_symbol(handle: i64, name: text) -> i64
+@unsafe(reason: "closes compiled test dylib handle", capabilities: [ffi])
+extern fn rt_host_dynlib_close(handle: i64) -> i64
+@unsafe(reason: "invokes 1-arg i64 fixture function in loaded test dylib", capabilities: [ffi])
+extern fn rt_call_ptr_1(addr: i64, a1: i64) -> i64
+
+fn _run_sh(cmd_line: text) -> (text, text, i64):
+    process_run("sh", ["-c", cmd_line])
+
+fn _make_temp_dir(name: text) -> text:
+    val base = "build/tmp/" + name
+    val (_rm_out, _rm_err, rm_code) = process_run("rm", ["-rf", base])
+    expect(rm_code).to_equal(0)
+    expect(dir_create_all(base)).to_equal(true)
+    base
+
+fn _remove_temp_dir(path: text):
+    val (_out, _err, code) = process_run("rm", ["-rf", path])
+    expect(code).to_equal(0)
+
+fn _make_macos_target_set(declared_output: text) -> text:
+    "group backends_c:\n    default: false\n    members: //backend:c\n\ntarget //backend:c:\n    kind: shared\n    entry: src/plugins/backend_c/c_backend.spl\n    output: " + declared_output + "\n"
+
+fn _darwin_observer_params(backend: TraceBackendV1) -> AspectParamsV1:
+    var config = trace_config_defaults_v1()
+    config.instrumentation = TraceInstrumentationV1.Dynamic
+    config.backend = backend
+    config.abi_profile = "darwin-flag-guard-v1"
+    var params = AspectParamsV1.defaults()
+    params.ext.push(ParamExt(ASPECT_TRACE_OBSERVER_EXT_V1, 1,
+        text_to_bytes(trace_config_format_sdn_v1(config).unwrap()), TRACE_CONFIG_SCHEMA_HASH_V1))
+    params
+
+fn _darwin_spy_fixture_c() -> text:
+    """
+#include <stdint.h>
+
+typedef struct SimpleDarwinXraySlotV1 {
+    uint64_t magic;
+    const void *func_addr;
+    const char *func_name;
+    int32_t func_id;
+    int32_t enabled;
+} SimpleDarwinXraySlotV1;
+
+extern void __simple_darwin_xray_edge_v1(SimpleDarwinXraySlotV1 *slot, int32_t raw_kind);
+
+int64_t sys_darwin_spy_probe(int64_t x);
+
+__attribute__((section("__DATA,__xray_fn_slots"), aligned(8), used))
+static SimpleDarwinXraySlotV1 slot_probe = {
+    0x5358525944534c31ULL,
+    (const void *)&sys_darwin_spy_probe,
+    "sys_darwin_spy_probe",
+    0,
+    0
+};
+
+__attribute__((noinline)) int64_t sys_darwin_spy_probe(int64_t x) {
+    if (__atomic_load_n(&slot_probe.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_probe, 0);
+    }
+    int64_t res = x + 7;
+    if (__atomic_load_n(&slot_probe.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_probe, 1);
+    }
+    return res;
+}
+"""
+
+describe "REQ-HOST-DYN-MACOS-001 Stage 3 macOS host-match static-primitive + dynlib policy":
+    it "resolves macos-aarch64 and macos-x86_64 policies and refuses cross-arch targets":
+        step("Check macos-aarch64 static-primitive + dynlib policy")
+        val (chk_arm, _chk_arm_err, code_arm) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=macos-aarch64 --check"
+        )
+        expect(code_arm).to_equal(0)
+        expect(chk_arm).to_contain("PASS: native_host_match=true host=darwin-aarch64 target=aarch64-apple-darwin archive=libsimple-primitive-darwin-aarch64.a")
+
+        val (env_arm, _env_arm_err, env_code_arm) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=macos-aarch64 --print-env"
+        )
+        expect(env_code_arm).to_equal(0)
+        expect(env_arm).to_contain("SIMPLE_STAGE3_HOST_TAG=\"darwin-aarch64\"")
+        expect(env_arm).to_contain("STAGE3_RESOLVED_TARGET=\"aarch64-apple-darwin\"")
+        expect(env_arm).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-darwin-aarch64.a\"")
+        expect(env_arm).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+
+        step("Check macos-x86_64 static-primitive + dynlib policy")
+        val (chk_x64, _chk_x64_err, code_x64) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=macos-x86_64 --check"
+        )
+        expect(code_x64).to_equal(0)
+        expect(chk_x64).to_contain("PASS: native_host_match=true host=darwin-x86_64 target=x86_64-apple-darwin archive=libsimple-primitive-darwin-x86_64.a")
+
+        step("Refuse cross-arch x86_64-apple-darwin target on macos-aarch64 host")
+        val (mis_out, mis_err, mis_code) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=macos-aarch64 --target=x86_64-apple-darwin --check"
+        )
+        expect(mis_code).to_be_greater_than(0)
+        expect(mis_out + "\n" + mis_err).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+        step("Refuse cross-arch aarch64-apple-darwin target on macos-x86_64 host")
+        val (mis_out2, mis_err2, mis_code2) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=macos-x86_64 --target=aarch64-apple-darwin --check"
+        )
+        expect(mis_code2).to_be_greater_than(0)
+        expect(mis_out2 + "\n" + mis_err2).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+        step("Verify Stage 3 host-only backend composition receipt contract")
+        expect(resolve_backend_composition_mode_v1("", "1")).to_equal("host-only")
+        val receipt = backend_composition_receipt_v1("host-only", "llvm-cranelift", false)
+        val formatted = format_backend_composition_receipt_v1(receipt)
+        expect(formatted).to_contain("composition_mode: host-only")
+
+describe "REQ-HOST-DYN-MACOS-002 Phase 3/4 macOS path-check and ad-hoc codesign contract":
+    it "traverses unified Phase 3/4 actions (P3 xray=1, P4a -> P4b) for macos-aarch64 and macos-x86_64 and verifies sign_stage_outputs":
+        step("Run --path-check --phase=all for macos-aarch64 on unified build-phase3-phase4.shs")
+        val (pc_arm, _pc_arm_err, code_arm) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=macos-aarch64"
+        )
+        expect(code_arm).to_equal(0)
+        expect(pc_arm).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=darwin|cpu=aarch64|target=aarch64-apple-darwin|actions=19|status=PASS")
+        expect(pc_arm).to_contain("link_mode=one-binary")
+        expect(pc_arm).to_contain("xray=1")
+        expect(pc_arm).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(pc_arm).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_arm).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_arm).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(pc_arm).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+        val arm_dbg_idx = pc_arm.index_of("step=cli-debug-xray") ?? -1
+        val arm_sanity_idx = pc_arm.index_of("step=dynlib-backends-sanity") ?? -1
+        val arm_rel_idx = pc_arm.index_of("step=cli-release") ?? -1
+        val arm_rel_dyn_idx = pc_arm.index_of("step=dynlib-backends-release") ?? -1
+        expect(arm_dbg_idx).to_be_greater_than(-1)
+        expect(arm_sanity_idx).to_be_greater_than(-1)
+        expect(arm_rel_idx).to_be_greater_than(arm_dbg_idx)
+        expect(arm_rel_dyn_idx).to_be_greater_than(arm_sanity_idx)
+
+        step("Run --path-check --phase=all for macos-x86_64 on unified build-phase3-phase4.shs")
+        val (pc_x64, _pc_x64_err, code_x64) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=macos-x86_64"
+        )
+        expect(code_x64).to_equal(0)
+        expect(pc_x64).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=darwin|cpu=x86_64|target=x86_64-apple-darwin|actions=19|status=PASS")
+        expect(pc_x64).to_contain("link_mode=one-binary")
+        expect(pc_x64).to_contain("xray=1")
+        expect(pc_x64).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(pc_x64).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(pc_x64).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+        val x64_dbg_idx = pc_x64.index_of("step=cli-debug-xray") ?? -1
+        val x64_sanity_idx = pc_x64.index_of("step=dynlib-backends-sanity") ?? -1
+        val x64_rel_idx = pc_x64.index_of("step=cli-release") ?? -1
+        val x64_rel_dyn_idx = pc_x64.index_of("step=dynlib-backends-release") ?? -1
+        expect(x64_dbg_idx).to_be_greater_than(-1)
+        expect(x64_sanity_idx).to_be_greater_than(-1)
+        expect(x64_rel_idx).to_be_greater_than(x64_dbg_idx)
+        expect(x64_rel_dyn_idx).to_be_greater_than(x64_sanity_idx)
+
+        step("Verify codesign -s - --force and --dry-run needed-backends contract")
+        val (dr_mac, _dr_mac_err, dr_mac_code) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=macos-aarch64"
+        )
+        expect(dr_mac_code).to_equal(0)
+        expect(dr_mac).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_mac).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,metal,lean,lua,vhdl")
+        val build_shs = file_read("scripts/bootstrap/build-phase3-phase4.shs")
+        expect(build_shs).to_contain("sign_stage_outputs()")
+        expect(build_shs).to_contain("codesign -s - --force")
+        expect(build_shs).to_contain("verify_stage3_dynlibs()")
+
+describe "REQ-HOST-DYN-MACOS-003 Live Darwin Mach-O .dylib build, codesign, nm symbol, and provider_gate":
+    it "builds and ad-hoc signs provider_entry_v1.c as a Mach-O .dylib on Darwin and enforces triple-isolated provider_gate":
+        val tmp_root = _make_temp_dir("macos_provider_dylib_spec")
+        val dylib_path = tmp_root + "/libprovider_c-v1.dylib"
+        val (uname_out, _uname_err, uname_code) = process_run("uname", ["-s"])
+        expect(uname_code).to_equal(0)
+        val host_uname = uname_out.trim()
+
+        if host_uname == "Darwin":
+            step("Compile provider_entry_v1.c as a hidden-visibility Mach-O .dylib with clang")
+            val (_cc_out, _cc_err, cc_code) = process_run("clang", [
+                "-dynamiclib",
+                "-fvisibility=hidden",
+                "-I", "src/compiler/70.backend/backend_plugin/abi",
+                "src/compiler/70.backend/backend_plugin/abi/provider_entry_v1.c",
+                "-o", dylib_path
+            ])
+            expect(cc_code).to_equal(0)
+            expect(file_exists(dylib_path)).to_equal(true)
+
+            step("Ad-hoc codesign the Mach-O .dylib and verify signature")
+            val (_cs_out, _cs_err, cs_code) = process_run("codesign", ["-s", "-", "--force", dylib_path])
+            expect(cs_code).to_equal(0)
+            val (_cv_out, _cv_err, cv_code) = process_run("codesign", ["-v", dylib_path])
+            expect(cv_code).to_equal(0)
+
+            step("Verify exported _simple_backend_plugin_v1 entry symbol with nm -gU")
+            val (nm_out, _nm_err, nm_code) = process_run("nm", ["-gU", dylib_path])
+            expect(nm_code).to_equal(0)
+            expect(nm_out).to_contain("_simple_backend_plugin_v1")
+        else:
+            step("Portable non-Darwin fallback: verify provider_entry_v1 ABI symbol contract and create fixture bytes")
+            val entry_c = file_read("src/compiler/70.backend/backend_plugin/abi/provider_entry_v1.c")
+            val abi_h = file_read("src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h")
+            expect(entry_c).to_contain("simple_backend_plugin_v1")
+            expect(abi_h).to_contain("visibility(\"default\")")
+            expect(file_write(dylib_path, "macho-dylib-portable-fixture")).to_equal(true)
+
+        step("Emit aarch64-apple-darwin sidecar and verify provider_gate admits arm64 while refusing x86_64")
+        val ts = parse_targets_text(_make_macos_target_set(dylib_path))
+        expect(ts.errors.len()).to_equal(0)
+        val idx = find_target(ts, "//backend:c")
+        expect(idx).to_be_greater_than(-1)
+        val target = ts.targets[idx]
+
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(BACKEND_PLUGIN_ABI_VERSION_V1)
+        expect(emit_provider_sidecar("backends_c", dylib_path, "aarch64-apple-darwin")).to_equal("")
+        val sidecar = provider_sidecar_path(dylib_path)
+        expect(file_exists(sidecar)).to_equal(true)
+        expect(parse_provider_descriptor(file_read(sidecar)).is_ok()).to_equal(true)
+
+        val admit_arm = provider_gate(
+            ts, target, dylib_path, dylib_path, "aarch64-apple-darwin", tmp_root + "/receipts_arm64"
+        )
+        expect(admit_arm).to_equal("")
+
+        val refuse_x64 = provider_gate(
+            ts, target, dylib_path, dylib_path, "x86_64-apple-darwin", tmp_root + "/receipts_x86_64"
+        )
+        expect(refuse_x64).to_contain("SPL-PROVIDER-ABI-001")
+        expect(refuse_x64).to_contain("triple-mismatch")
+
+        step("Validate BackendPluginRequestV1 acceptance for macOS arm64 provider")
+        val req = BackendPluginRequestV1(
+            role: BackendRole.CompilerAot,
+            backend_name: "c",
+            target: "aarch64-apple-darwin",
+            cpu: "apple-m1",
+            features: [],
+            optimization: "O2",
+            mir_abi_digest: "v1-digest",
+            required_capabilities: [BackendCapability.ObjectEmit],
+            plugin_path: dylib_path,
+            has_plugin_path: true
+        )
+        expect(validate_backend_plugin_request(req).is_ok()).to_equal(true)
+
+        _remove_temp_dir(tmp_root)
+
+describe "REQ-HOST-DYN-MACOS-004 Mach-O @when gating and full Darwin spy-debug (host + dylib)":
+    it "admits Darwin flag-guard routes, policy, shared dylib link, and live Mach-O .dylib spy execution":
+        step("Inspect native/mod.spl for @when(os = \"macos\" or feature = \"macho\") gating")
+        val native_mod_src = file_read("src/compiler/70.backend/backend/native/mod.spl")
+        expect(native_mod_src).to_contain("@when(os = \"macos\" or feature = \"macho\"):")
+        expect(native_mod_src).to_contain("compile_native_macho_aarch64")
+        expect(native_mod_src).to_contain("compile_native_macho_x86_64")
+        expect(native_mod_src).to_contain("MACHO_NOT_BUILT_ERROR")
+
+        step("Inspect xray_llvm_runtime_darwin.c and driver_xray_llvm_link.spl for segmented dual-mode Mach-O support")
+        val darwin_xray_c = file_read("src/runtime/xray/xray_llvm_runtime_darwin.c")
+        expect(darwin_xray_c).to_contain("(__DATA,__xray_fn_slots)")
+        expect(darwin_xray_c).to_contain("\"__DATA\", \"__xray_fn_slots\"")
+        expect(darwin_xray_c).to_contain("SIMPLE_XRAY_DARWIN_LLVM_SUPPORTED")
+        expect(darwin_xray_c).to_contain("__simple_darwin_xray_edge_v1")
+        expect(darwin_xray_c).to_contain("__simple_darwin_xray_host_edge_v1")
+        expect(darwin_xray_c).to_contain("SIMPLE_XRAY_DARWIN_SHARED_LIB")
+        expect(darwin_xray_c).to_contain("DARWIN_XRAY_CHUNK_SIZE")
+        expect(darwin_xray_c).to_contain("simple_xray_darwin_rescan_v1")
+
+        val darwin_link_spl = file_read("src/compiler/80.driver/driver_xray_llvm_link.spl")
+        expect(darwin_link_spl).to_contain("xray_llvm_target_is_darwin_v1")
+        expect(darwin_link_spl).to_contain("aarch64-apple-darwin")
+        expect(darwin_link_spl).to_contain("x86_64-apple-darwin")
+        expect(darwin_link_spl).to_contain("xray_llvm_runtime_darwin.c")
+        expect(darwin_link_spl).to_contain("darwin_xray_runtime_shared.o")
+
+        val xray_spy_src = file_read("src/lib/nogc_sync_mut/trace/xray_spy_v1.spl")
+        expect(xray_spy_src).to_contain("XrayDarwinEdgeSourceV1")
+        expect(xray_spy_src).to_contain("darwin_host()")
+        expect(xray_spy_src).to_contain("darwin_dynlib(")
+
+        step("Verify trace_build_route_v1 admits Darwin Dynamic LLVM flag-guard candidate and refuses Simple/AlwaysOn/None")
+        for target in ["aarch64-apple-darwin", "arm64-apple-darwin", "x86_64-apple-darwin", "aarch64-apple-macosx", "x86_64-apple-macosx"]:
+            for req_backend in [TraceBackendV1.Auto, TraceBackendV1.Llvm]:
+                val route = trace_build_route_v1(target, TraceInstrumentationV1.Dynamic, req_backend).unwrap()
+                expect(route.kind).to_equal(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate)
+                expect(route.backend).to_equal(TraceBackendV1.Llvm)
+            expect(trace_build_route_v1(target, TraceInstrumentationV1.Dynamic, TraceBackendV1.Simple)).to_equal(Err(TraceFailureV1.UnsupportedTarget))
+            expect(trace_build_route_v1(target, TraceInstrumentationV1.AlwaysOn, TraceBackendV1.Llvm)).to_equal(Err(TraceFailureV1.UnsupportedTarget))
+            expect(trace_build_route_v1(target, TraceInstrumentationV1.Dynamic, TraceBackendV1.None)).to_equal(Err(TraceFailureV1.UnsupportedTarget))
+
+        step("Verify xray_observer_request_admit and xray_llvm_link_needed_v1 admit Darwin main exe and .dylib")
+        for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"]:
+            val params = _darwin_observer_params(TraceBackendV1.Llvm)
+            expect(xray_observer_request_admit(params, target, true, "llvm")).to_equal(Ok(true))
+            expect(xray_observer_request_admit(params, target, true, "llvm-lib")).to_equal(Ok(true))
+            expect(xray_observer_request_admit(params, target, false, "llvm")).to_equal(Err(TraceFailureV1.InstrumentationAbsent))
+            expect(xray_observer_request_admit(params, target, true, "native")).to_equal(Err(TraceFailureV1.UnsupportedTarget))
+            expect(xray_llvm_link_needed_v1(true, "llvm", target, false).unwrap()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm", target, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-unknown-linux-gnu", true).is_err()).to_equal(true)
+
+        step("Execute live Mach-O .dylib XraySpyV1 smoke check on Darwin hosts")
+        val (uname_out, _uerr, ucode) = process_run("uname", ["-s"])
+        expect(ucode).to_equal(0)
+        if uname_out.trim() == "Darwin":
+            val tmp_root = _make_temp_dir("macos_darwin_spy_sys_spec")
+            val c_path = tmp_root + "/probe.c"
+            val dylib_path = tmp_root + "/libprobe_spy.dylib"
+            expect(file_write(c_path, _darwin_spy_fixture_c())).to_equal(true)
+            val (arch_out, _aerr, acode) = process_run("uname", ["-m"])
+            expect(acode).to_equal(0)
+            var cc_args = [
+                "-dynamiclib", "-O2", "-fPIC", "-mgeneral-regs-only",
+                "-DSIMPLE_XRAY_DARWIN_SHARED_LIB=1",
+                "-I", "src/runtime/xray"
+            ]
+            if arch_out.trim() == "arm64":
+                cc_args.push("-mno-outline-atomics")
+            for item in [c_path, "src/runtime/xray/xray_llvm_runtime_darwin.c", "-o", dylib_path]:
+                cc_args.push(item)
+            val (_cc_o, cc_e, cc_c) = process_run("clang", cc_args)
+            if cc_c != 0:
+                print "clang probe err: {cc_e}"
+            expect(cc_c).to_equal(0)
+            val (_cs_o, _cs_e, cs_c) = process_run("codesign", ["-s", "-", "--force", dylib_path])
+            expect(cs_c).to_equal(0)
+
+            val dl_handle = unsafe(capabilities: [ffi]): rt_host_dynlib_open(dylib_path, 2)
+            expect(dl_handle).to_be_greater_than(0)
+            val probe_ptr = unsafe(capabilities: [ffi]): rt_host_dynlib_symbol(dl_handle, "sys_darwin_spy_probe")
+            expect(probe_ptr).to_be_greater_than(0)
+
+            var spy = XraySpyV1.create(XrayBackendV1.darwin_dynlib(XrayDarwinLibHandleV1(raw: dl_handle)), 1u64, 32)
+            expect(unsafe(capabilities: [ffi]): rt_call_ptr_1(probe_ptr, 5)).to_equal(12)
+            expect(spy.collect()).to_equal(0)
+
+            val cfg = TraceConfigV1(
+                instrumentation: TraceInstrumentationV1.Dynamic,
+                backend: TraceBackendV1.Llvm,
+                consistency: TraceConsistencyV1.RawEdges,
+                patch_mode: TracePatchModeV1.Quiescent,
+                abi_profile: "darwin-flag-guard-v1",
+                event_mask: 7,
+                buffer_bytes: 98304,
+                max_contexts: 1,
+                max_depth: 128,
+                max_resident_generations: 8
+            )
+            val sel = TraceSelectionV1(manifest_incarnation: 1u64, sites: [TraceSiteV1(module_instance: 1u64, site_id: 1u32)])
+            expect(spy.enable(cfg, sel).is_ok()).to_equal(true)
+            expect(unsafe(capabilities: [ffi]): rt_call_ptr_1(probe_ptr, 5)).to_equal(12)
+            expect(spy.disable().is_ok()).to_equal(true)
+            expect(spy.log_lines()).to_equal(["enter sys_darwin_spy_probe", "exit sys_darwin_spy_probe"])
+
+            expect(unsafe(capabilities: [ffi]): rt_host_dynlib_close(dl_handle)).to_equal(0)
+            _remove_temp_dir(tmp_root)

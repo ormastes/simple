@@ -29,14 +29,55 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+QEMU_LINEAGE_LIB_ONLY=1
+. "$ROOT_DIR/scripts/qemu/simple-qemu-lineage.shs"
+
 ELF="${ELF:-build/os/simpleos_riscv64.elf}"
 OUT_DIR="${OUT_DIR:-build/simpleos_riscv_telnet_serial_$(date +%Y%m%d_%H%M%S)}"
 BRIDGE_PORT="${BRIDGE_PORT:-2341}"
 MARKER="${MARKER:-TEST PASSED}"
 CAPTURE_MS="${CAPTURE_MS:-30000}"
-# Seed binary streams stdout immediately; stage4 bin/simple buffers until exit
-# so live BRIDGE_LISTENING / PROBE markers would never appear.
-SIMPLE="${SIMPLE:-bin/release/x86_64-unknown-linux-gnu/simple_seed}"
+RUN_NONCE="${SIMPLEOS_QEMU_NONCE:-}"
+REQUIRE_LINEAGE="${REQUIRE_LINEAGE:-false}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --nonce)
+            shift
+            [ "$#" -gt 0 ] || { printf 'FAIL missing_nonce_arg\n' >&2; exit 2; }
+            [ -n "$1" ] || { printf 'FAIL empty_nonce_arg\n' >&2; exit 2; }
+            RUN_NONCE="$1"
+            ;;
+        --nonce=*)
+            RUN_NONCE="${1#*=}"
+            [ -n "$RUN_NONCE" ] || { printf 'FAIL empty_nonce_arg\n' >&2; exit 2; }
+            ;;
+        --require-lineage)
+            REQUIRE_LINEAGE=true
+            ;;
+        --help|-h)
+            echo "Usage: sh scripts/qemu/check_simpleos_riscv_telnet_serial.shs [--nonce <nonce>] [--require-lineage]"
+            exit 0
+            ;;
+        *)
+            printf 'FAIL unknown_arg=%s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+if [ -n "$RUN_NONCE" ]; then
+    qemu_lineage_validate_nonce "$RUN_NONCE" || { printf 'FAIL invalid_run_nonce\n' >&2; exit 2; }
+fi
+# Resolve pure-Simple host binary via shared capability probe unless caller
+# explicitly overrides SIMPLE (telnet_serial_bridge flushes BRIDGE_LISTENING).
+if [ -z "${SIMPLE:-}" ]; then
+    . "$ROOT_DIR/scripts/lib/simple-compiler-select.shs"
+    SIMPLE="$(simple_compiler_select --root "$ROOT_DIR")" || {
+        printf 'FAIL no_usable_simple_compiler\n'
+        exit 1
+    }
+fi
 
 mkdir -p "$OUT_DIR"
 
@@ -56,7 +97,14 @@ safe_kill() {
 
 command -v qemu-system-riscv64 >/dev/null 2>&1 || fail "qemu_riscv64_missing"
 [ -f "$ELF" ] || fail "simpleos_rv64_elf_missing path=$ELF"
-[ -x "$SIMPLE" ] || fail "simple_seed_missing path=$SIMPLE"
+[ -x "$SIMPLE" ] || fail "simple_compiler_missing path=$SIMPLE"
+qemu_lineage_validate_compiler_bin "$SIMPLE" || fail "simple_compiler_bootstrap_seed_rejected path=$SIMPLE"
+if [ "$REQUIRE_LINEAGE" = "true" ] || [ -f "${ELF}.build_stamp" ]; then
+    set -- --arch riscv64 --elf "$ELF" --stamp "${ELF}.build_stamp" --entry-any "src/os/kernel/arch/riscv64/boot.spl,examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl"
+    [ "$REQUIRE_LINEAGE" = "true" ] && set -- "$@" --require-clean
+    [ -n "$RUN_NONCE" ] && set -- "$@" --nonce "$RUN_NONCE"
+    qemu_lineage_validate_build_stamp "$@" || fail "simpleos_rv64_build_stamp_lineage_invalid"
+fi
 pass "prerequisites"
 
 rx_file="$OUT_DIR/qemu_serial.log"
@@ -140,6 +188,12 @@ do
     grep -q "$required_marker" "$probe_log" || fail "simpleos_riscv_required_marker marker=$required_marker"
 done
 pass "simpleos_riscv_required_markers"
+
+if [ -n "$RUN_NONCE" ]; then
+    qemu_lineage_validate_serial_nonce --serial "$probe_log" --nonce "$RUN_NONCE" \
+        || fail "simpleos_riscv_run_nonce_missing nonce=$RUN_NONCE"
+    pass "simpleos_riscv_run_nonce"
+fi
 
 safe_kill "$bridge_pid" "$qemu_pid"
 bridge_pid=""; qemu_pid=""

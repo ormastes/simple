@@ -1,0 +1,36 @@
+#!/bin/sh
+# Compile real Simple source through the Phase 4 Lean DLL and check the result in Lean.
+set -eu
+
+if [ "$#" -ne 3 ]; then
+  echo "usage: $0 P4_CLI LEAN_PROVIDER_DLL NEW_OUTPUT_DIR" >&2
+  exit 2
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cli=$1
+provider=$2
+out=$3
+[ -f "$cli" ] && [ -f "$provider" ] || exit 2
+lean=${LEAN:-lean}
+command -v "$lean" >/dev/null
+mkdir "$out"
+out=$(CDPATH= cd -- "$out" && pwd -P)
+export SIMPLE_LIB="$root/src"
+
+printf 'pub fn provider_answer() -> i64:\n    37\n' > "$out/provider_smoke.spl"
+"$cli" compile --backend=lean --backend-plugin "$provider" \
+  "$out/provider_smoke.spl" -o "$out/ProviderSmoke.lean" > "$out/compile.log" 2>&1
+[ -s "$out/ProviderSmoke.lean" ]
+namespace=$(tr -d '\r' < "$out/ProviderSmoke.lean" | awk '
+    /^namespace / { scope = $2 }
+    /^def provider_answer[[:space:]]/ { print scope }
+    /^end / { scope = "" }
+')
+case "$namespace" in ''|*[!a-zA-Z0-9_.]*) exit 1 ;; esac
+{
+  cat "$out/ProviderSmoke.lean"
+  printf '\nexample : %s.provider_answer = 37 := by native_decide\n' "$namespace"
+} > "$out/ProviderAnswer.lean"
+"$lean" -DwarningAsError=true "$out/ProviderAnswer.lean" > "$out/lean.log" 2>&1
+printf '%s\n' 'PASS Windows Lean provider source and checked result'

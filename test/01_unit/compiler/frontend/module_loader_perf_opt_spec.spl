@@ -1,0 +1,537 @@
+"""
+# Module Loader Performance Optimization Specification
+
+**Feature IDs:** #P-LOADER-OPT
+**Category:** Compiler / Frontend / Interpreter
+**Status:** Active
+
+## Overview
+
+Verifies O(1) indexed behavior, injective keys, slot-arena release/reuse,
+single-pass CRLF/EOF/docstring/attribute outline scanning, epoch-tombstone
+invalidation, unified SIMPLE_LIB reset, and unload-then-reload parity across:
+- `module_loader_core.spl`
+- `module_loader_resolve.spl`
+- `module_loader_lazy.spl`
+- `load_session_cache.spl`
+- `compiled_module_adapter.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt, env_remove_process, env_set, file_write}
+use compiler.core.ast.{ast_reset, decl_fn}
+use compiler.core.interpreter.env.{env_init}
+use compiler.core.interpreter.eval_tables.{
+    func_import_binding_reset,
+    func_resolve_for_caller,
+    func_table_register,
+    func_table_register_owned,
+    func_table_reset,
+    struct_table_reset
+}
+use compiler.core.interpreter.interp_resource_tracker.{irt_begin_module, irt_track_func_owned}
+use compiler.core.interpreter.module_loader_core.{
+    force_deferred_module,
+    interp_unload_module,
+    is_deferred_module,
+    module_find_by_file_path,
+    module_get_file_path,
+    module_is_loaded,
+    module_loader_init,
+    module_mark_loaded,
+    module_registry_scan_steps,
+    register_deferred_module,
+    try_force_any_deferred_for
+}
+use compiler.core.interpreter.module_loader_resolve.{
+    module_resolve_cache_reset,
+    module_resolve_uncached_count,
+    resolve_module_path,
+    resolve_simple_lib_cached
+}
+use compiler.core.interpreter.module_loader_lazy.{
+    lazy_fn_slice,
+    lazy_fn_span_end,
+    lazy_fn_span_start,
+    lazy_loader_reset,
+    lazy_module_count,
+    lazy_module_fn_count,
+    lazy_module_known,
+    lazy_release_module,
+    lazy_scan_probe,
+    load_module_lazy
+}
+use compiler.frontend.core.interpreter.load_session_cache.{
+    lsc_cache_freshness,
+    lsc_cache_target,
+    lsc_get_cached_freshness,
+    lsc_get_cached_target_kind,
+    lsc_get_cached_target_path,
+    lsc_get_regen_failure_reason,
+    lsc_has_regen_failure,
+    lsc_has_template_metadata,
+    lsc_init,
+    lsc_invalidate_module,
+    lsc_is_compiled_loaded,
+    lsc_mark_compiled_loaded,
+    lsc_mark_template_metadata,
+    lsc_record_regen_failure
+}
+use compiler.frontend.core.interpreter.compiled_module_adapter.{
+    cmr_count,
+    cmr_get_module_exports,
+    cmr_has_module,
+    cmr_init,
+    cmr_lookup,
+    cmr_register,
+    cmr_unload_module,
+    compiled_callable_from_ast
+}
+
+fn spec_file_path() -> text:
+    "test/01_unit/compiler/frontend/module_loader_perf_opt_spec.spl"
+
+fn check_deferred_indexed_hit_and_wildcard() -> text:
+    env_init()
+    struct_table_reset()
+    module_loader_init()
+    ast_reset()
+    func_table_reset()
+    func_import_binding_reset()
+
+    val alpha_file = "spec/fixture/pl_alpha.spl"
+    val beta_file = "spec/fixture/pl_beta.spl"
+    val gamma_file = "spec/fixture/pl_gamma.spl"
+    val caller_a = "spec/fixture/pl_caller_a.spl"
+    val caller_b = "spec/fixture/pl_caller_b.spl"
+
+    val fn_alpha = decl_fn("pl_fn_alpha", [], [], 0, [], 0, [], 0)
+    val fn_beta = decl_fn("pl_fn_beta", [], [], 0, [], 0, [], 0)
+    val fn_gamma = decl_fn("pl_fn_gamma", [], [], 0, [], 0, [], 0)
+
+    func_table_register_owned(alpha_file, "pl_fn_alpha", fn_alpha)
+    func_table_register_owned(beta_file, "pl_fn_beta", fn_beta)
+    func_table_register_owned(gamma_file, "pl_fn_gamma", fn_gamma)
+
+    module_mark_loaded("pl_spec.alpha", alpha_file, ["pl_fn_alpha"])
+    module_mark_loaded("pl_spec.beta", beta_file, ["pl_fn_beta"])
+    module_mark_loaded("pl_spec.gamma", gamma_file, ["pl_fn_gamma"])
+
+    register_deferred_module("pl_spec.alpha", caller_a, ["pl_fn_alpha"])
+    register_deferred_module("pl_spec.beta", caller_b, ["pl_fn_beta"])
+    register_deferred_module("pl_spec.gamma", caller_a, [])
+
+    if try_force_any_deferred_for("pl_fn_alpha", caller_b) != 0:
+        return "caller_b unexpectedly forced pl_spec.alpha"
+    if try_force_any_deferred_for("pl_fn_beta", caller_a) != 0:
+        return "caller_a unexpectedly forced pl_spec.beta"
+    if try_force_any_deferred_for("pl_fn_alpha", caller_a) != 1:
+        return "caller_a failed indexed force for pl_fn_alpha"
+    if is_deferred_module("pl_spec.alpha") != 0:
+        return "pl_spec.alpha remained deferred after force"
+    if func_resolve_for_caller(caller_a, "pl_fn_alpha") != fn_alpha:
+        return "pl_fn_alpha not resolved to alpha owner for caller_a"
+    if force_deferred_module("pl_spec.alpha", caller_a) != 0:
+        return "re-forcing already-forced entry must return 0"
+
+    if try_force_any_deferred_for("pl_fn_gamma", caller_a) != 1:
+        return "caller_a failed wildcard force for pl_fn_gamma"
+    if func_resolve_for_caller(caller_a, "pl_fn_gamma") != fn_gamma:
+        return "pl_fn_gamma not bound via wildcard force"
+    if try_force_any_deferred_for("pl_missing_sym", caller_a) != 0:
+        return "missing symbol forced an entry unexpectedly"
+    ""
+
+fn check_deferred_key_collisions_and_reload_cycle() -> text:
+    env_init()
+    struct_table_reset()
+    module_loader_init()
+    ast_reset()
+    func_table_reset()
+    func_import_binding_reset()
+
+    # 1. Collision safety for deferred_module_key ("m|a" vs "m", "a|c" vs "c")
+    val f_ma = "spec/fixture/pl_col_ma.spl"
+    val f_m = "spec/fixture/pl_col_m.spl"
+    val fn_s1 = decl_fn("pl_col_s1", [], [], 0, [], 0, [], 0)
+    val fn_s2 = decl_fn("pl_col_s2", [], [], 0, [], 0, [], 0)
+    func_table_register_owned(f_ma, "pl_col_s1", fn_s1)
+    func_table_register_owned(f_m, "pl_col_s2", fn_s2)
+    module_mark_loaded("m|a", f_ma, ["pl_col_s1"])
+    module_mark_loaded("m", f_m, ["pl_col_s2"])
+    register_deferred_module("m|a", "c", ["pl_col_s1"])
+    register_deferred_module("m", "a|c", ["pl_col_s2"])
+
+    if try_force_any_deferred_for("pl_col_s2", "c") != 0:
+        return "deferred_module_key collision forced (m, a|c) from caller c"
+    if try_force_any_deferred_for("pl_col_s1", "c") != 1:
+        return "failed to force (m|a, c)"
+    if func_resolve_for_caller("c", "pl_col_s1") != fn_s1:
+        return "pl_col_s1 owner mismatch"
+    if is_deferred_module("m") != 1:
+        return "forcing m|a deactivated distinct module m"
+    if try_force_any_deferred_for("pl_col_s2", "a|c") != 1:
+        return "failed to force (m, a|c)"
+
+    # 2. Collision safety for deferred_caller_sym_key ("caller|p" + "q" vs "caller" + "p|q")
+    val f_cx = "spec/fixture/pl_col_cx.spl"
+    val f_cy = "spec/fixture/pl_col_cy.spl"
+    val fn_q = decl_fn("q", [], [], 0, [], 0, [], 0)
+    val fn_pq = decl_fn("p|q", [], [], 0, [], 0, [], 0)
+    func_table_register_owned(f_cx, "q", fn_q)
+    func_table_register_owned(f_cy, "p|q", fn_pq)
+    module_mark_loaded("pl.cx", f_cx, ["q"])
+    module_mark_loaded("pl.cy", f_cy, ["p|q"])
+    register_deferred_module("pl.cx", "caller|p", ["q"])
+    register_deferred_module("pl.cy", "caller", ["p|q"])
+
+    if try_force_any_deferred_for("q", "caller") != 0:
+        return "deferred_caller_sym_key collision leaked across caller|p and caller"
+    if try_force_any_deferred_for("q", "caller|p") != 1:
+        return "failed to force (caller|p, q)"
+    if try_force_any_deferred_for("p|q", "caller") != 1:
+        return "failed to force (caller, p|q)"
+
+    # 3. Unload -> re-defer -> force reload cycle with a different decl_id + multi-alias unload
+    module_loader_init()
+    func_table_reset()
+    func_import_binding_reset()
+    val shared_file = "spec/fixture/pl_cycle_shared.spl"
+    val caller_cycle = "spec/fixture/pl_cycle_caller.spl"
+    val fn_v1 = decl_fn("cycle_sym", [], [], 0, [], 0, [], 0)
+    irt_begin_module("pl.cycle.primary")
+    func_table_register("cycle_sym", fn_v1)
+    func_table_register_owned(shared_file, "cycle_sym", fn_v1)
+    irt_track_func_owned("pl.cycle.primary", "cycle_sym", fn_v1)
+    module_mark_loaded("pl.cycle.primary", shared_file, ["cycle_sym"])
+    module_mark_loaded("pl.cycle.alias", shared_file, ["cycle_sym"])
+
+    register_deferred_module("pl.cycle.primary", caller_cycle, ["cycle_sym"])
+    if try_force_any_deferred_for("cycle_sym", caller_cycle) != 1:
+        return "first cycle force failed"
+    if func_resolve_for_caller(caller_cycle, "cycle_sym") != fn_v1:
+        return "first cycle did not resolve to fn_v1"
+
+    # Unload primary -> must also unload alias sharing shared_file
+    val _u = interp_unload_module("pl.cycle.primary")
+    if module_is_loaded("pl.cycle.primary") != 0 or module_is_loaded("pl.cycle.alias") != 0:
+        return "multi-alias interp_unload_module left alias loaded"
+    if module_find_by_file_path(shared_file) != -1 or module_registry_scan_steps() != 0:
+        return "multi-alias unload left stale file index or fell back to scan"
+
+    # Reload with a new decl_id, re-defer, and force again (dead slot must be pruned cleanly)
+    val fn_v2 = decl_fn("cycle_sym", [], [], 0, [], 0, [], 0)
+    irt_begin_module("pl.cycle.primary")
+    func_table_register("cycle_sym", fn_v2)
+    func_table_register_owned(shared_file, "cycle_sym", fn_v2)
+    irt_track_func_owned("pl.cycle.primary", "cycle_sym", fn_v2)
+    module_mark_loaded("pl.cycle.primary", shared_file, ["cycle_sym"])
+    register_deferred_module("pl.cycle.primary", caller_cycle, ["cycle_sym"])
+    if try_force_any_deferred_for("cycle_sym", caller_cycle) != 1:
+        return "re-deferred cycle force failed after unload"
+    if func_resolve_for_caller(caller_cycle, "cycle_sym") != fn_v2:
+        return "re-deferred cycle resolved to stale fn_v1 instead of fn_v2"
+    ""
+
+fn check_lsc_injective_target_keys() -> text:
+    lsc_init()
+    lsc_cache_target("a|b", "c", "source", "/tmp/first_ab_c.spl")
+    lsc_cache_target("a", "b|c", "smf", "/tmp/second_a_bc.smf")
+
+    val k1 = lsc_get_cached_target_kind("a|b", "c")
+    val p1 = lsc_get_cached_target_path("a|b", "c")
+    val k2 = lsc_get_cached_target_kind("a", "b|c")
+    val p2 = lsc_get_cached_target_path("a", "b|c")
+    if k1 != "source" or p1 != "/tmp/first_ab_c.spl":
+        return "first entry collided: " + k1 + "|" + p1
+    if k2 != "smf" or p2 != "/tmp/second_a_bc.smf":
+        return "second entry collided: " + k2 + "|" + p2
+
+    lsc_invalidate_module("a|b")
+    if lsc_get_cached_target_kind("a|b", "c") != "":
+        return "invalidated a|b still present"
+    if lsc_get_cached_target_kind("a", "b|c") != "smf" or lsc_get_cached_target_path("a", "b|c") != "/tmp/second_a_bc.smf":
+        return "invalidating a|b evicted distinct entry (a, b|c)"
+    ""
+
+fn check_lsc_epoch_invalidation_and_compaction() -> text:
+    lsc_init()
+    lsc_cache_target("mod.ep1", "/c.spl", "source", "/src/ep1.spl")
+    lsc_cache_freshness("/src/ep1.spl", true)
+    lsc_mark_compiled_loaded("mod.ep1")
+    lsc_mark_template_metadata("mod.ep1", true)
+    lsc_record_regen_failure("mod.ep1", "bad-ir")
+
+    lsc_cache_target("mod.ep2", "/c.spl", "smf", "/cache/ep2.smf")
+    lsc_cache_freshness("/cache/ep2.smf", true)
+    lsc_mark_compiled_loaded("mod.ep2")
+
+    lsc_invalidate_module("mod.ep1")
+    if lsc_get_cached_target_kind("mod.ep1", "/c.spl") != "":
+        return "mod.ep1 target kind survived invalidation"
+    if lsc_get_cached_freshness("/src/ep1.spl") != -1:
+        return "mod.ep1 freshness survived invalidation"
+    if lsc_is_compiled_loaded("mod.ep1") or lsc_has_template_metadata("mod.ep1") or lsc_has_regen_failure("mod.ep1"):
+        return "mod.ep1 flags survived invalidation"
+    if lsc_get_regen_failure_reason("mod.ep1") != "":
+        return "mod.ep1 regen reason survived invalidation"
+
+    # Re-populate mod.ep1 after invalidation
+    lsc_cache_target("mod.ep1", "/c.spl", "smf", "/cache/ep1.smf")
+    lsc_cache_freshness("/cache/ep1.smf", false)
+    if lsc_get_cached_target_kind("mod.ep1", "/c.spl") != "smf":
+        return "re-cached mod.ep1 target kind lost"
+    if lsc_get_cached_freshness("/cache/ep1.smf") != 0:
+        return "re-cached mod.ep1 freshness lost"
+
+    # Trigger dead-entry compaction (> 512 dead entries, >= 50%)
+    var i: i64 = 0
+    while i < 530:
+        lsc_cache_target("mod.churn", "/c" + i.to_text() + ".spl", "source", "/tmp/ch" + i.to_text() + ".spl")
+        lsc_invalidate_module("mod.churn")
+        i = i + 1
+
+    if lsc_get_cached_target_kind("mod.ep2", "/c.spl") != "smf" or lsc_get_cached_target_path("mod.ep2", "/c.spl") != "/cache/ep2.smf":
+        return "live mod.ep2 target lost after compaction"
+    if lsc_get_cached_freshness("/cache/ep2.smf") != 1 or not lsc_is_compiled_loaded("mod.ep2"):
+        return "live mod.ep2 freshness/compiled lost after compaction"
+    ""
+
+fn check_unload_reload_parity_all_modules() -> text:
+    # 1. Core loader O(1) unload & reload on same file path
+    module_loader_init()
+    func_table_reset()
+    irt_begin_module("pl.core.v1")
+    func_table_register("pl_core_fn", 201)
+    irt_track_func_owned("pl.core.v1", "pl_core_fn", 201)
+    module_mark_loaded("pl.core.v1", "/tmp/pl_core_shared.spl", ["pl_core_fn"])
+    if module_find_by_file_path("/tmp/pl_core_shared.spl") != 0:
+        return "core initial file lookup mismatch"
+    val unloaded = interp_unload_module("pl.core.v1")
+    if unloaded <= 0:
+        return "interp_unload_module removed 0 entries"
+    if module_is_loaded("pl.core.v1") != 0:
+        return "pl.core.v1 still loaded after unload"
+    if module_find_by_file_path("/tmp/pl_core_shared.spl") != -1:
+        return "stale file index survived unload"
+    if module_get_file_path("pl.core.v1") != "":
+        return "stale name->file survived unload"
+    module_mark_loaded("pl.core.v2", "/tmp/pl_core_shared.spl", ["pl_core_fn"])
+    if module_find_by_file_path("/tmp/pl_core_shared.spl") != 1:
+        return "reload on same file path did not update file index"
+    if module_registry_scan_steps() != 0:
+        return "core unload/reload triggered linear scan fallback"
+
+    # 2. Resolver cache + multi-segment std.*.* + dir cache + SIMPLE_LIB reset parity
+    module_resolve_cache_reset()
+    val hit1 = resolve_module_path("std.encoding.utf8", spec_file_path())
+    val miss1 = resolve_module_path("std.nonexistent_pkg_ploader.submod", spec_file_path())
+    val comp1 = resolve_module_path("compiler.frontend.core.interpreter.module_loader_core", spec_file_path())
+    if not hit1.ends_with("src/lib/common/encoding/utf8.spl"):
+        return "multi-segment std.encoding.utf8 resolved unexpectedly: " + hit1
+    if miss1 == "":
+        return "resolver returned empty path on miss"
+    if not comp1.ends_with("src/compiler/10.frontend/core/interpreter/module_loader_core.spl"):
+        return "numbered-dir compiler import resolved unexpectedly: " + comp1
+    if module_resolve_uncached_count() != 3:
+        return "expected 3 uncached resolutions"
+    val hit2 = resolve_module_path("std.encoding.utf8", spec_file_path())
+    val miss2 = resolve_module_path("std.nonexistent_pkg_ploader.submod", spec_file_path())
+    val comp2 = resolve_module_path("compiler.frontend.core.interpreter.module_loader_core", spec_file_path())
+    if hit2 != hit1 or miss2 != miss1 or comp2 != comp1:
+        return "cached resolver mismatch"
+    if module_resolve_uncached_count() != 3:
+        return "cached resolver incremented uncached count"
+    module_resolve_cache_reset()
+    val hit3 = resolve_module_path("std.encoding.utf8", spec_file_path())
+    if hit3 != hit1 or module_resolve_uncached_count() != 1:
+        return "post-reset resolver parity failed"
+
+    # 3. SIMPLE_LIB memoization & reset parity (shared by module_loader_resolve & module_loader_lazy)
+    val saved_simple_lib = env_get_opt("SIMPLE_LIB")
+    val lib_dir_1 = "/tmp/ploader_lib_reset_1"
+    val lib_dir_2 = "/tmp/ploader_lib_reset_2"
+    val _d1 = dir_create_all(lib_dir_1)
+    val _d2 = dir_create_all(lib_dir_2)
+    val _w1 = file_write(lib_dir_1 + "/pl_custom_lib_mod.spl", "fn from_lib1() -> i64: 1\n")
+    val _w2 = file_write(lib_dir_2 + "/pl_custom_lib_mod.spl", "fn from_lib2() -> i64: 2\n")
+    val _e1 = env_set("SIMPLE_LIB", lib_dir_1)
+    module_loader_init()
+    if resolve_simple_lib_cached() != lib_dir_1:
+        val _r1 = dir_remove_all(lib_dir_1)
+        val _r2 = dir_remove_all(lib_dir_2)
+        return "SIMPLE_LIB cache did not pick up lib_dir_1"
+    val r_lib1 = resolve_module_path("pl_custom_lib_mod", "/tmp/ploader_unrelated/caller.spl")
+    val _e2 = env_set("SIMPLE_LIB", lib_dir_2)
+    val cached_before_reset = resolve_simple_lib_cached()
+    module_loader_init()
+    val cached_after_reset = resolve_simple_lib_cached()
+    val r_lib2 = resolve_module_path("pl_custom_lib_mod", "/tmp/ploader_unrelated/caller.spl")
+    match saved_simple_lib:
+        case Some(prev_val):
+            val _er = env_set("SIMPLE_LIB", prev_val)
+        case None:
+            val _eu = env_remove_process("SIMPLE_LIB")
+    module_loader_init()
+    val _r1b = dir_remove_all(lib_dir_1)
+    val _r2b = dir_remove_all(lib_dir_2)
+    if r_lib1 != lib_dir_1 + "/pl_custom_lib_mod.spl":
+        return "SIMPLE_LIB resolution 1 mismatch: " + r_lib1
+    if cached_before_reset != lib_dir_1:
+        return "SIMPLE_LIB was not memoized before reset"
+    if cached_after_reset != lib_dir_2 or r_lib2 != lib_dir_2 + "/pl_custom_lib_mod.spl":
+        return "module_loader_init failed to reset SIMPLE_LIB cache: " + cached_after_reset + " / " + r_lib2
+
+    # 4. CompiledModuleAdapter free-list + cross-module overwrite + unload/reload parity
+    cmr_init()
+    cmr_register(compiled_callable_from_ast("cmr_a1", 10, "cmr_mod_a", 1))
+    cmr_register(compiled_callable_from_ast("cmr_a2", 11, "cmr_mod_a", 2))
+    cmr_register(compiled_callable_from_ast("cmr_b1", 20, "cmr_mod_b", 0))
+    if cmr_count() != 3:
+        return "expected cmr_count 3"
+    val exps_a = cmr_get_module_exports("cmr_mod_a")
+    if not exps_a.contains("cmr_a1") or not exps_a.contains("cmr_a2"):
+        return "cmr_get_module_exports missing entries: " + exps_a
+    # Cross-module overwrite moves ownership of cmr_a1 to cmr_mod_c
+    cmr_register(compiled_callable_from_ast("cmr_a1", 99, "cmr_mod_c", 4))
+    if cmr_count() != 3 or not cmr_has_module("cmr_mod_c"):
+        return "cross-module overwrite broke count or mod_c membership"
+    cmr_unload_module("cmr_mod_a")
+    if cmr_count() != 2 or cmr_has_module("cmr_mod_a"):
+        return "cmr_unload_module left cmr_mod_a active"
+    if cmr_get_module_exports("cmr_mod_a") != "":
+        return "cmr_unload_module left exports"
+    if not cmr_lookup("cmr_a2").is_none():
+        return "cmr_lookup found unloaded cmr_a2"
+    val moved = cmr_lookup("cmr_a1")
+    match moved:
+        case Some(c):
+            if c.module_name != "cmr_mod_c" or c.decl_id != 99:
+                return "cross-module overwrite lost new owner"
+        case None:
+            return "unloading old owner deleted overwritten entry on cmr_mod_c"
+    # Re-register reuses free slot cleanly
+    cmr_register(compiled_callable_from_ast("cmr_a1_new", 30, "cmr_mod_a", 3))
+    if cmr_count() != 3 or not cmr_has_module("cmr_mod_a"):
+        return "cmr re-register failed"
+    if cmr_lookup("cmr_a1_new").is_none() or not cmr_has_module("cmr_mod_b") or cmr_lookup("cmr_b1").is_none():
+        return "cmr re-register or sibling state broken"
+    ""
+
+fn check_lazy_release_and_reregister_parity() -> text:
+    module_loader_init()
+    lazy_loader_reset()
+    val caller = spec_file_path()
+    val mod_a = "std.ctype"
+    val mod_b = "test.fixtures.module_loader_lazy.stable_surface"
+
+    if load_module_lazy(mod_a, caller) != 1:
+        return "load_module_lazy(std.ctype) failed"
+    if load_module_lazy(mod_b, caller) != 1:
+        return "load_module_lazy(stable_surface) failed"
+    if lazy_module_count() != 2:
+        return "expected 2 lazy modules"
+    if lazy_module_fn_count(mod_a) != 16:
+        return "std.ctype fn count changed"
+
+    val s1 = lazy_fn_slice(mod_a, "to_upper")
+    if not s1.starts_with("fn to_upper(ch: i64) -> i64:"):
+        return "unexpected slice before release: " + s1
+
+    # Release mod_a; mod_b must remain untouched
+    lazy_release_module(mod_a)
+    if lazy_module_known(mod_a) != 0 or lazy_module_count() != 1:
+        return "mod_a still known after lazy_release_module"
+    if lazy_fn_slice(mod_a, "to_upper") != "" or lazy_fn_span_start(mod_a, "to_upper") != -1 or lazy_fn_span_end(mod_a, "to_upper") != -1:
+        return "mod_a spans/slice retained after release"
+    if lazy_module_known(mod_b) != 1 or not lazy_fn_slice(mod_b, "stable_escape").starts_with("fn stable_escape"):
+        return "releasing mod_a broke mod_b"
+
+    # Unload mod_a and re-register into reused slot
+    module_mark_loaded(mod_a, "src/lib/common/ctype.spl", ["to_upper"])
+    val _unloaded = interp_unload_module(mod_a)
+    if load_module_lazy(mod_a, caller) != 1:
+        return "re-register load_module_lazy(std.ctype) failed after unload"
+    if lazy_module_known(mod_a) != 1 or lazy_module_count() != 2:
+        return "mod_a not active after re-register"
+    if lazy_fn_span_start(mod_a, "to_upper") <= 0:
+        return "re-registered mod_a span start invalid"
+    val s2 = lazy_fn_slice(mod_a, "to_upper")
+    if s2 != s1:
+        return "re-registered slice parity mismatch"
+    ""
+
+fn check_lazy_scanner_crlf_eof_docstrings_attrs_nested() -> text:
+    module_loader_init()
+    lazy_loader_reset()
+    val tmp_dir = "/tmp/ploader_lazy_scan_spec"
+    val _mk = dir_create_all(tmp_dir)
+    val fixture_path = tmp_dir + "/crlf_surface_mod.spl"
+    val caller_path = tmp_dir + "/caller_main.spl"
+    val crlf = "\r\n"
+    val tq = "\"\"\""
+    val src = tq + "Top-level" + crlf + "docstring" + crlf + tq + crlf +
+        "@inline" + crlf +
+        "fn crlf_attr_fn(x: i64) -> i64:" + crlf +
+        "    " + tq + "Indented" + crlf + "    docstring" + tq + crlf +
+        "    fn inner_helper(y: i64) -> i64:" + crlf +
+        "        y + 1" + crlf +
+        "    inner_helper(x)" + crlf +
+        "impl Foo:" + crlf +
+        "    me inner_method():" + crlf +
+        "        pass" + crlf +
+        "fn crlf_eof_fn() -> i64:" + crlf +
+        "    42"
+    val _wf = file_write(fixture_path, src)
+    val probe = lazy_scan_probe(fixture_path)
+    val loaded_ok = load_module_lazy("crlf_surface_mod", caller_path)
+    val fn_count = lazy_module_fn_count("crlf_surface_mod")
+    val attr_start = lazy_fn_span_start("crlf_surface_mod", "crlf_attr_fn")
+    val attr_end = lazy_fn_span_end("crlf_surface_mod", "crlf_attr_fn")
+    val slice_attr = lazy_fn_slice("crlf_surface_mod", "crlf_attr_fn")
+    val slice_eof = lazy_fn_slice("crlf_surface_mod", "crlf_eof_fn")
+    lazy_release_module("crlf_surface_mod")
+    val _rm = dir_remove_all(tmp_dir)
+
+    if probe != "ok: crlf_attr_fn crlf_eof_fn":
+        return "lazy_scan_probe mismatch: " + probe
+    if loaded_ok != 1 or fn_count != 2:
+        return "crlf_surface_mod load/count mismatch: " + fn_count.to_text()
+    if attr_start != 3 or attr_end <= attr_start:
+        return "attribute span start/end mismatch: " + attr_start.to_text() + ".." + attr_end.to_text()
+    if not slice_attr.starts_with("@inline") or not slice_attr.contains("inner_helper"):
+        return "crlf_attr_fn slice missing @inline or inner_helper: " + slice_attr
+    if slice_attr.contains("impl Foo") or slice_attr.contains("crlf_eof_fn"):
+        return "crlf_attr_fn slice leaked impl or crlf_eof_fn"
+    if not slice_eof.starts_with("fn crlf_eof_fn") or not slice_eof.contains("42") or not slice_eof.ends_with("\n"):
+        return "crlf_eof_fn slice without trailing newline failed: " + slice_eof
+    ""
+
+describe "module loader performance optimizations":
+    it "forces deferred modules in O(1) via caller+symbol and wildcard indices":
+        val err = check_deferred_indexed_hit_and_wildcard()
+        expect(err).to_equal("")
+
+    it "prevents deferred key collisions and preserves unload-redefer-force cycles":
+        val err = check_deferred_key_collisions_and_reload_cycle()
+        expect(err).to_equal("")
+
+    it "prevents _lsc_target_key pipe-separator collisions":
+        val err = check_lsc_injective_target_keys()
+        expect(err).to_equal("")
+
+    it "invalidates load_session_cache by epoch and compacts dead tombstones":
+        val err = check_lsc_epoch_invalidation_and_compaction()
+        expect(err).to_equal("")
+
+    it "preserves unload-then-reload parity across core, resolver, and adapter":
+        val err = check_unload_reload_parity_all_modules()
+        expect(err).to_equal("")
+
+    it "releases and re-registers lazy module slots without disturbing siblings":
+        val err = check_lazy_release_and_reregister_parity()
+        expect(err).to_equal("")
+
+    it "scans CRLF, EOF without newline, docstrings, attributes, and nested fns":
+        val err = check_lazy_scanner_crlf_eof_docstrings_attrs_nested()
+        expect(err).to_equal("")

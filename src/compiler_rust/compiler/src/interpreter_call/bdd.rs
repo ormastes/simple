@@ -838,7 +838,7 @@ pub(crate) fn exec_block_value(
             env: captured,
         } => {
             let mut captured_clone = Env::clone(&captured);
-            exec_lambda(
+            localize_bdd_return(exec_lambda(
                 &params,
                 &body,
                 &[],
@@ -848,13 +848,20 @@ pub(crate) fn exec_block_value(
                 classes,
                 enums,
                 impl_methods,
-            )
+            ))
         }
         Value::BlockClosure { nodes, env: captured } => {
             let captured_clone = Env::clone(&captured);
             let _closure_origin =
                 crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-            exec_block_closure(&nodes, &captured_clone, functions, classes, enums, impl_methods)
+            localize_bdd_return(exec_block_closure(
+                &nodes,
+                &captured_clone,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            ))
         }
         // A pending example (`it "x"` with no body) legitimately has a Nil body.
         Value::Nil => Ok(Value::Nil),
@@ -869,6 +876,10 @@ pub(crate) fn exec_block_value(
 fn localize_bdd_return(result: Result<Value, CompileError>) -> Result<Value, CompileError> {
     match result {
         Err(CompileError::BlockReturn(value)) => Ok(value),
+        // A `return` inside a match/if-expression arm of a BDD body travels as ArmReturn
+        // (interp_return_in_match_expr_swallowed_2026-06-30); it ends
+        // this example only and must not surface as "try: early return".
+        Err(CompileError::ArmReturn(value)) => Ok(*value),
         other => other,
     }
 }
@@ -1130,6 +1141,38 @@ fn eval_ordered_cmp_on_values(
     env.remove(&lhs_temp);
     env.remove(&rhs_temp);
     result
+}
+
+/// Every name `eval_bdd_builtin` intercepts. Kept beside the match so the
+/// caller-shadowing gate in `evaluate_call` (a module's own same-named
+/// function beats the DSL) stays a cheap set probe on the call hot path;
+/// `bdd_dsl_names_cover_builtin_arms` pins the two together.
+const BDD_DSL_NAMES: &[&str] = &[
+    "describe", "context", "feature", "scenario", "it", "slow_it", "limited_it", "step", "planned",
+    "pending", "pending_it", "skip", "skip_it", "skip_context", "expect", "shared_examples",
+    "it_behaves_like", "include_examples", "after_all", "before_each", "after_each", "context_def",
+    "given_lazy", "given", "let_lazy", "get_let", "has_let", "resource", "get_resource", "has_resource",
+    "cleanup_resource", "cleanup_all_resources", "be_true", "be_false", "contain", "include", "eq",
+    "to_equal", "to_be", "to_contain", "to_include", "be_close_to", "assert_true", "assert_false",
+    "assert_nil", "assert_not_nil", "assert_equal", "assert_eq", "assert_not_equal", "assert_ne",
+    "assert_contains", "fail", "fail_assertion", "fail_test", "__bdd_register_group",
+    "__bdd_get_all_groups", "spec_catch_panic",
+];
+
+pub(crate) fn is_bdd_dsl_name(name: &str) -> bool {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| BDD_DSL_NAMES.iter().copied().collect()).contains(name)
+}
+
+/// True for a module of the spec framework itself (`std.spec`: a
+/// `src/lib/**/spec.spl` facade or anything under `src/lib/**/spec/`). Its
+/// wrappers (`test`, `example`, `specify`, `skip_on_*`) declare DSL words AND
+/// call `it`/`describe` expecting the DSL, so the caller-shadowing gate must
+/// not apply to it.
+pub(crate) fn is_spec_framework_owner(owner: &str) -> bool {
+    let owner = format!("/{}", owner.replace('\\', "/"));
+    is_std_spec_owner(&owner)
+        || (owner.contains("/lib/") && (owner.ends_with("/spec.spl") || owner.contains("/spec/")))
 }
 
 pub(super) fn eval_bdd_builtin(
@@ -1429,7 +1472,13 @@ pub(super) fn eval_bdd_builtin(
                 Err(ref e) => {
                     // Test failed due to execution error
                     println!("{}\x1b[31m✗ {}\x1b[0m", indent_str, name_str);
-                    println!("{}  \x1b[31m{}\x1b[0m", indent_str, e);
+                    let recorded = if BDD_EXPECT_FAILED.with(|cell| *cell.borrow()) {
+                        BDD_FAILURE_MSG.with(|cell| cell.borrow().summary())
+                    } else {
+                        None
+                    };
+                    let shown = err_report_message(e.to_string(), recorded);
+                    println!("{}  \x1b[31m{}\x1b[0m", indent_str, shown);
                     BDD_COUNTS.with(|cell| cell.borrow_mut().1 += 1);
                     if !BDD_FAILED_RECORDED_IN_IT.with(|cell| *cell.borrow()) {
                         BDD_TOTALS.with(|cell| cell.borrow_mut().1 += 1);
@@ -2650,7 +2699,70 @@ pub(super) fn eval_bdd_builtin(
             });
             Ok(Some(Value::Nil))
         }
+        // Panic capture boundary behind `std.spec.expect_panic`. The block is
+        // called exactly like `block()` in the Simple fallback body; only a
+        // panic is caught (its message, without the `panic: ` prefix, is the
+        // result), so a typo or a failing builtin inside the block still fails
+        // the example. No panic evaluates to `None`.
+        "spec_catch_panic" => {
+            let block = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            let result = call_spec_panic_block(block, env, functions, classes, enums, impl_methods);
+            match spec_panic_outcome(result)? {
+                Some(msg) => Ok(Some(Value::some(Value::text(msg)))),
+                None => Ok(Some(Value::none())),
+            }
+        }
         _ => Ok(None),
+    }
+}
+
+/// Call `block` with no arguments through the ordinary call path, so the
+/// boundary sees the same semantics as the fallback body's `block()`.
+fn call_spec_panic_block(
+    block: Value,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    let temp = "\u{0}spec_catch_panic_block".to_string();
+    let saved = env.get(&temp).cloned();
+    env.insert(temp.clone(), block);
+    let call = Expr::Call {
+        callee: Box::new(Expr::Identifier(temp.clone())),
+        args: Vec::new(),
+    };
+    let result = evaluate_expr(&call, env, functions, classes, enums, impl_methods);
+    match saved {
+        Some(prev) => {
+            env.insert(temp, prev);
+        }
+        None => {
+            env.remove(&temp);
+        }
+    }
+    result
+}
+
+/// Message of a `panic(...)` / `panic!(...)` error, or None for any other error.
+/// Both seed panic paths build `CompileError::panic_raised`, so this matches on
+/// the `codes::PANIC` code and reads the preserved original message; a wrapper
+/// that prefixed the text (`name_callee` on an argument-binding panic) cannot
+/// hide it.
+fn spec_panic_message(err: &CompileError) -> Option<String> {
+    err.panic_payload().map(|m| m.to_string())
+}
+
+/// Ok(Some(msg)) when the block panicked, Ok(None) when it completed, and the
+/// original error for every non-panic failure (it must not be swallowed).
+fn spec_panic_outcome(result: Result<Value, CompileError>) -> Result<Option<String>, CompileError> {
+    match localize_bdd_return(result) {
+        Ok(_) => Ok(None),
+        Err(e) => match spec_panic_message(&e) {
+            Some(msg) => Ok(Some(msg)),
+            None => Err(e),
+        },
     }
 }
 
@@ -2905,5 +3017,72 @@ mod totals_tests {
         assert!(matches!(rt_bdd_failed_total(&[]).unwrap(), Value::Int(1)));
         clear_bdd_state();
         assert!(matches!(rt_bdd_executed_total(&[]).unwrap(), Value::Int(0)));
+    }
+}
+
+#[cfg(test)]
+mod dsl_name_tests {
+    /// `BDD_DSL_NAMES` gates the caller-shadowing rule; every quoted arm name
+    /// of `eval_bdd_builtin` must be listed, or a spec's own same-named
+    /// function would be intercepted again (seed_same_name_fn_binding_2026-11-27).
+    #[test]
+    fn bdd_dsl_names_cover_builtin_arms() {
+        let src = include_str!("bdd.rs");
+        let start = src.find("pub(super) fn eval_bdd_builtin(").unwrap();
+        let body = &src[start..];
+        let body = &body[..body.find("        _ => Ok(None),").unwrap()];
+        for line in body.lines() {
+            let t = line.trim_start();
+            if line.starts_with("        \"") && t.contains("=>") {
+                let arms = &t[..t.find("=>").unwrap()];
+                for name in arms.split('|').map(|s| s.trim().trim_matches('"')) {
+                    assert!(super::is_bdd_dsl_name(name), "BDD arm `{name}` missing from BDD_DSL_NAMES");
+                }
+            }
+        }
+    }
+}
+
+/// Message to print for an example whose body errored. A failing assertion
+/// (`fail("msg")`, which records the failure and evaluates to nil) can make a
+/// `-> T` helper trip the non-optional nil-return contract; that contract error
+/// is a consequence of the recorded failure, so the recorded message is the one
+/// worth reporting.
+fn err_report_message(err_text: String, recorded: Option<String>) -> String {
+    match recorded {
+        Some(msg) if err_text.contains("nil is forbidden by the non-optional return contract") => msg,
+        _ => err_text,
+    }
+}
+
+#[cfg(test)]
+mod fail_nil_mask_tests {
+    use super::*;
+
+    const NIL_ERR: &str = "nil is forbidden by the non-optional return contract of 'freeze_compile_snapshot'";
+
+    #[test]
+    fn recorded_fail_message_replaces_nil_contract_error() {
+        clear_bdd_state();
+        BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
+        record_assertion_failure("unimplemented oracle".to_string()).unwrap();
+        let recorded = if BDD_EXPECT_FAILED.with(|c| *c.borrow()) {
+            BDD_FAILURE_MSG.with(|c| c.borrow().summary())
+        } else {
+            None
+        };
+        clear_bdd_state();
+        assert_eq!(err_report_message(NIL_ERR.to_string(), recorded), "unimplemented oracle");
+    }
+
+    #[test]
+    fn nil_contract_error_kept_without_recorded_failure() {
+        assert_eq!(err_report_message(NIL_ERR.to_string(), None), NIL_ERR);
+    }
+
+    #[test]
+    fn unrelated_error_never_replaced() {
+        let other = "undefined variable x".to_string();
+        assert_eq!(err_report_message(other.clone(), Some("unimplemented oracle".to_string())), other);
     }
 }

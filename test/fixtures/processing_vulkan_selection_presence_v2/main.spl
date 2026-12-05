@@ -1,0 +1,183 @@
+"""Qualify nullable Arrow selection and K=1 Tile for one expected Vulkan placement."""
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_presence_ir_v2}
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTileOutput, ProcessingSelectionTilePresenceIrV2}
+use std.common.processing.selection_tile_word_abi.{processing_selection_tile_pack_presence_operands_v2}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingDeviceEvidence, ProcessingVulkanPhysicalDevice
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use test.helpers.processing_arrow_masked_presence_fixture.{processing_fixture_masked_arrow_packet}
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket,
+        expected: ProcessingVulkanPhysicalDevice, logical: u64, physical: u64,
+        expected_intermediate_readback: u64? = None) -> ProcessingSelectionTileOutput:
+    for attempt in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(ticket, receipt.ticket))
+                val result = ready.take_result(ticket).unwrap()
+                assert(result.origin == ProcessingBackendOrigin.Vulkan)
+                assert(result.completion.completion.transferred == logical)
+                assert(result.device_readback_bytes.unwrap() == physical)
+                val transfers = result.selection_tile_transfers.unwrap()
+                assert(transfers.intermediate_readback_bytes + transfers.final_scan_readback_bytes +
+                    transfers.final_tile_readback_bytes == physical)
+                if val intermediate = expected_intermediate_readback:
+                    assert(transfers.intermediate_readback_bytes == intermediate)
+                    val uploaded = if intermediate == 0u64: 0u64 else: 4u64
+                    assert(transfers.intermediate_upload_bytes == uploaded)
+                match result.device:
+                    case ProcessingDeviceEvidence.Vulkan(device):
+                        assert(device.device_uuid == expected.device_uuid and device.driver_uuid == expected.driver_uuid)
+                    case _: panic("presence scan did not report physical Vulkan")
+                assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+                match result.output:
+                    case ProcessingCpuOutput.SelectionTilePresenceV2(output): return output
+                    case _: panic("wrong SelectionTile V2 output")
+            case _: panic("unknown native SelectionTile V2 completion")
+    panic("native SelectionTile V2 completion timed out")
+
+fn raw_mask_refusal(device: i64):
+    val program = ProcessingVulkanProgramKey.ScanPresenceV2
+    var ring = ProcessingVulkanRingDispatch.open(program)
+    assert(ring.prepare(device, program).unwrap())
+    var keys: [u32] = []
+    for row in 0..33:
+        keys.push(0u32)
+    val bad_tail = ring.submit(program, keys, [1u32, 2u32], [2u32, 33u32, 0u32, 0u32], 34, false)
+    match bad_tail:
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason): assert(reason == "selection-tile-presence-word-tail")
+        case _: panic("malformed presence word accepted")
+    val wrong_version = ring.submit(program, keys, [1u32, 0u32], [1u32, 33u32, 0u32, 0u32], 34, false)
+    match wrong_version:
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason): assert(reason == "vulkan-ring-scan-presence-v2-invalid-layout")
+        case _: panic("V1 version accepted by the nullable scan program")
+    assert(ring.token == 0 and ring.shutdown())
+
+fn check_placement(owner: ConfiguredSosixProcessingExecutor, operation: ProcessingCpuOperation, expected: bool):
+    match owner.prepare(operation).unwrap():
+        case PreparedSosixPlan.VulkanSelectionPresenceV2(placed):
+            assert(placed.resident == expected)
+        case _: panic("expected strict Vulkan SelectionTile V2 placement")
+
+fn check_resident_transfers(device: i64, ir: ProcessingSelectionTilePresenceIrV2):
+    val program = ProcessingVulkanProgramKey.SelectionTilePresenceV2
+    var ring = ProcessingVulkanRingDispatch.open(program)
+    var packet = processing_selection_tile_pack_presence_operands_v2(ir).unwrap()
+    assert(ring.prepare_selection_presence_resident_v2(device, packet.operands.layout).unwrap())
+    val good_version = packet.abi_version
+    packet.abi_version = 1u32
+    match ring.submit_selection_presence_resident_v2(packet):
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason): assert(reason == "selection-tile-presence-abi-version")
+        case _: panic("resident packet accepted a V1 tag")
+    packet.abi_version = good_version
+    val valid_mask = packet.presence_words
+    packet.presence_words = [0xffffffffu32]
+    match ring.submit_selection_presence_resident_v2(packet):
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason): assert(reason == "selection-tile-presence-word-tail")
+        case _: panic("resident packet accepted invalid tail bits")
+    assert(ring.token == 0)
+    packet.presence_words = valid_mask
+    val token = match ring.submit_selection_presence_resident_v2(packet):
+        case ProcessingVulkanRingDispatchOutcome.Pending(value): value
+        case _: panic("resident Vulkan dispatch did not start")
+    for attempt in 0..200000:
+        match ring.observe(token):
+            case ProcessingVulkanRingDispatchOutcome.Pending(_): pass
+            case ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(result):
+                assert(result.selection.row_ids == [0, 2] and result.selection.values == [4.0f32, -2.0f32, 6.0f32, -3.0f32])
+                val transfers = result.transfers
+                assert(transfers.scan_upload_bytes == 16u64 and transfers.tile_operand_upload_bytes == 12u64)
+                assert(transfers.intermediate_readback_bytes == 0u64 and transfers.intermediate_upload_bytes == 0u64)
+                assert(transfers.final_scan_readback_bytes == 12u64 and transfers.final_tile_readback_bytes == 16u64)
+                assert(ring.token == 0 and ring.shutdown())
+                return
+            case _: panic("resident Vulkan dispatch did not retire")
+    panic("resident Vulkan dispatch timed out")
+
+fn main() -> i64:
+    val expect_resident = cli_get_args().contains("--expect-resident")
+    assert(vulkan_init())
+    val device = vulkan_get_device()
+    val physical = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(device).unwrap()
+    val expected = ProcessingVulkanPhysicalDevice(device_uuid: physical.device_uuid, driver_uuid: physical.driver_uuid)
+    val session = SosixCapabilityRef(slot: 12u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanStrict, 6u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val source = processing_arrow_decode_snapshot(processing_fixture_masked_arrow_packet()).unwrap()
+    var ir = processing_arrow_selection_tile_presence_ir_v2(
+        source, "key", "weight", 0u32, 1u32, [0x4000u16, 0xbc00u16], false).unwrap()
+    assert(ir.keys.values == [1u32, 0u32, 1u32] and ir.keys.present == [true, false, true])
+    val arrow = ProcessingCpuOperation.SelectionTilePresenceV2(ir)
+    check_placement(owner, arrow, expect_resident)
+    if expect_resident:
+        check_resident_transfers(device, ir)
+    val plan = ready.prepare(arrow).unwrap()
+    ir.keys.present[1] = true
+    ir.keys.present[2] = false
+    ir.left[0] = 0x7e44u16
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.generation == 1u32 and ready.take_result(ticket).is_err())
+    val intermediate = if expect_resident: 0u64 else: 12u64
+    val output = finish(ready, ticket, expected, 32u64, 28u64, Some(intermediate))
+    assert(output.row_ids == [0, 2] and output.cols == 2)
+    assert(output.values == [4.0f32, -2.0f32, 6.0f32, -3.0f32])
+
+    var keys: [u32] = []
+    var present: [bool] = []
+    var left: [u16] = []
+    for row in 0..130:
+        keys.push(0u32)
+        present.push(row == 0 or row == 31 or row == 32 or row == 129)
+        val weight: u16 = match row:
+            case 0: 0x3c00u16
+            case 31: 0x4000u16
+            case 32: 0x4200u16
+            case 129: 0x4400u16
+            case _: 0x7e44u16
+        left.push(weight)
+    val wide = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: keys, present: present), minimum: 0u32, maximum: 0u32,
+        left: left, right: [0x4000u16, 0xbc00u16], relu: false))
+    check_placement(owner, wide, expect_resident)
+    val next = ready.submit(ready.prepare(wide).unwrap()).unwrap()
+    assert(next.operation.generation == 2u32)
+    val boundary = finish(ready, next, expected, 64u64, 52u64)
+    assert(boundary.row_ids == [0, 31, 32, 129])
+    assert(boundary.values == [2.0f32, -1.0f32, 4.0f32, -2.0f32, 6.0f32, -3.0f32, 8.0f32, -4.0f32])
+
+    val missing = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [0u32, 0u32], present: [false, false]),
+        minimum: 0u32, maximum: 0u32, left: [0x7e44u16, 0x7e44u16], right: [0x3c00u16], relu: false))
+    val missing_ticket = ready.submit(ready.prepare(missing).unwrap()).unwrap()
+    val none = finish(ready, missing_ticket, expected, 0u64, 4u64)
+    assert(none.row_ids == [] and none.cols == 1 and none.values == [])
+    val rows_only = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [0u32, 0u32], present: [false, true]),
+        minimum: 0u32, maximum: 0u32, left: [0u16, 0x3c00u16], right: [], relu: false))
+    check_placement(owner, rows_only, false)
+    val rows_ticket = ready.submit(ready.prepare(rows_only).unwrap()).unwrap()
+    val ordinals = finish(ready, rows_ticket, expected, 8u64, 8u64)
+    assert(ordinals.row_ids == [1] and ordinals.cols == 0 and ordinals.values == [])
+    assert(control.revoke() and owner.shutdown())
+    raw_mask_refusal(device)
+    assert(vulkan_shutdown())
+    val placement = if expect_resident: "resident" else: "buffered-copy"
+    print("PASS Vulkan SelectionTile V2 {placement}, stable Arrow ordinals and one Ready ticket")
+    0

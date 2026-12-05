@@ -1,0 +1,248 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Owned nested class-literal fields of a literal-bound local are released with it (todo 611, slice 5)
+
+Pure-Simple MIR twin of the nested-literal half of the seed's Fix 5
+(`doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`,
+"Fix 5"). Slices 1 to 4 free the outer block only. A field initialised with a
+class literal, `Outer(inner: Pt(x: i, y: 1), n: 2)`, was a second `rt_alloc`
+block that nothing freed.
+
+A released literal-bound local also frees such a field when:
+- the local is never mentioned whole (no lend, no method call, no alias);
+- the field is named in the literal and its initializer is a literal of the
+  field's declared class type;
+- every chain through the field is `o.f.g` with `g` a scalar field (read or
+  written); anything else (`o.f` bound, passed, stored, returned, used as a
+  receiver, replaced, or a longer chain) keeps the field;
+- lowering stored the nested literal's own `Aggregate(Struct)` dest raw.
+
+This spec checks MIR shape. It is run by the seed executing the pure-Simple
+lowering source; it does not execute the generated code
+(`k1_jit_literal_object_owned_field_release_exec_spec.spl` does).
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val OWNED_FIELD_LINES = [
+    "class Pt:",
+    "    var x: i64",
+    "    var y: i64",
+    "",
+    "    fn sum() -> i64:",
+    "        self.x + self.y",
+    "",
+    "class Outer:",
+    "    var inner: Pt",
+    "    var n: i64",
+    "",
+    "    fn total() -> i64:",
+    "        self.inner.x + self.n",
+    "",
+    "class Deep:",
+    "    var mid: Outer",
+    "    var k: i64",
+    "",
+    "struct SvIn:",
+    "    a: i64",
+    "    b: i64",
+    "",
+    "class HoldSv:",
+    "    var s: SvIn",
+    "    var n: i64",
+    "",
+    "var G_KEEP = Pt(x: 0, y: 0)",
+    "",
+    "fn store_pt(p: Pt) -> i64:",
+    "    G_KEEP = p",
+    "    p.x",
+    "",
+    "fn own_read(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.inner.x + o.inner.y + o.n",
+    "",
+    "fn own_write(n: i64) -> i64:",
+    "    var o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.inner.x = 7",
+    "    o.n = 3",
+    "    o.inner.x + o.n",
+    "",
+    "fn own_early(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    if n > 3:",
+    "        return o.inner.x",
+    "    o.n",
+    "",
+    "fn own_deep(n: i64) -> i64:",
+    "    val d = Deep(mid: Outer(inner: Pt(x: n, y: 1), n: 2), k: 1)",
+    "    d.mid.n + d.k",
+    "",
+    "fn keep_alias(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    val q = o.inner",
+    "    q.x + o.n",
+    "",
+    "fn keep_pass(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    store_pt(o.inner) + o.n",
+    "",
+    "fn keep_global(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    G_KEEP = o.inner",
+    "    o.n",
+    "",
+    "fn keep_return(n: i64) -> Pt:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.inner",
+    "",
+    "fn keep_receiver(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.inner.sum() + o.n",
+    "",
+    "fn keep_replace(n: i64) -> i64:",
+    "    var o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.inner = Pt(x: 9, y: 9)",
+    "    o.inner.x + o.n",
+    "",
+    "fn keep_local_src(n: i64) -> i64:",
+    "    val q = Pt(x: n, y: 1)",
+    "    val o = Outer(inner: q, n: 2)",
+    "    o.inner.x + q.y",
+    "",
+    "fn keep_lent_outer(n: i64) -> i64:",
+    "    val o = Outer(inner: Pt(x: n, y: 1), n: 2)",
+    "    o.total()",
+    "",
+    "fn keep_positional(n: i64) -> i64:",
+    "    val o = Outer(Pt(x: n, y: 1), 2)",
+    "    o.inner.x + o.n",
+    "",
+    "fn keep_value_struct(n: i64) -> i64:",
+    "    val h = HoldSv(s: SvIn(a: n, b: 1), n: 2)",
+    "    h.s.a + h.n",
+    "",
+    "fn keep_long_chain(n: i64) -> i64:",
+    "    val d = Deep(mid: Outer(inner: Pt(x: n, y: 1), n: 2), k: 1)",
+    "    d.mid.inner.x + d.k",
+    "",
+    "fn main() -> i64:",
+    "    own_read(1) + own_write(1) + own_early(1) + own_deep(1) + keep_alias(1) + keep_pass(1) + keep_global(1) + keep_return(1).x + keep_receiver(1) + keep_replace(1) + keep_local_src(1) + keep_lent_outer(1) + keep_positional(1) + keep_value_struct(1) + keep_long_chain(1)",
+    ""
+]
+
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty).
+var _OWN_FATALS = ""
+
+fn lower_owned_source(enabled: bool) -> MirModule:
+    val src = OWNED_FIELD_LINES.join("\n")
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _OWN_FATALS = _OWN_FATALS + lowering_error.message + "; "
+    lowered
+
+var _OWN_MIR_ON: MirModule? = None
+var _OWN_MIR_OFF: MirModule? = None
+
+fn owned_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _OWN_MIR_ON.?:
+            _OWN_MIR_ON = Some(lower_owned_source(true))
+        return _OWN_MIR_ON.unwrap()
+    if not _OWN_MIR_OFF.?:
+        _OWN_MIR_OFF = Some(lower_owned_source(false))
+    _OWN_MIR_OFF.unwrap()
+
+fn own_function_matches(function_name: text, wanted: text) -> bool:
+    function_name == wanted or function_name.ends_with(".{wanted}") or function_name.ends_with("__{wanted}")
+
+fn own_rt_free_calls(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if own_function_matches(function.name, wanted):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "owned nested class-literal fields are released with their literal-bound local":
+    it "frees the nested literal and the outer block when the field is only read through scalars":
+        expect(own_rt_free_calls(owned_mir(true), "own_read")).to_equal(2)
+
+    it "keeps the nested release when scalars of both blocks are written":
+        expect(own_rt_free_calls(owned_mir(true), "own_write")).to_equal(2)
+
+    it "frees both blocks on the early return edge and on fall-through":
+        expect(own_rt_free_calls(owned_mir(true), "own_early")).to_equal(4)
+
+    it "frees one level of nesting only (the inner Pt of `mid` is kept)":
+        expect(own_rt_free_calls(owned_mir(true), "own_deep")).to_equal(2)
+
+    it "keeps a field that is bound, passed, stored, returned or used as a receiver":
+        val mir = owned_mir(true)
+        expect(own_rt_free_calls(mir, "keep_alias")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_pass")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_global")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_return")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_receiver")).to_equal(1)
+
+    it "keeps a replaced field and a field built from a local":
+        val mir = owned_mir(true)
+        expect(own_rt_free_calls(mir, "keep_replace")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_local_src")).to_equal(1)
+
+    it "keeps the fields of an outer lent to its own method":
+        expect(own_rt_free_calls(owned_mir(true), "keep_lent_outer")).to_equal(1)
+
+    it "keeps positional, value-struct and longer-chain fields":
+        val mir = owned_mir(true)
+        expect(own_rt_free_calls(mir, "keep_positional")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_value_struct")).to_equal(1)
+        expect(own_rt_free_calls(mir, "keep_long_chain")).to_equal(1)
+
+    it "emits no release when the opt-in is off":
+        val mir = owned_mir(false)
+        expect(own_rt_free_calls(mir, "own_read")).to_equal(0)
+        expect(own_rt_free_calls(mir, "own_early")).to_equal(0)
+        expect(own_rt_free_calls(mir, "own_deep")).to_equal(0)
+
+    it "raises no fatal lowering error with the release on or off":
+        val on = owned_mir(true)
+        val off = owned_mir(false)
+        expect(_OWN_FATALS).to_equal("")

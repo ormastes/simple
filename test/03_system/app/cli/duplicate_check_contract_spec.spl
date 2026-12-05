@@ -1,85 +1,69 @@
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-SYSTEM
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+"""
+Verify the duplicate-check command through the admitted full CLI.
 
-# System contract spec for the duplicate-check CLI (dispatched via
-# src/app/cli/dispatch/table.spl "duplicate-check" -> app_path
-# src/compiler/90.tools/duplicate_check/main.spl). Runnable form established
-# for this task: `simple run src/compiler/90.tools/duplicate_check/main.spl --
-# <path> [options]` (the seed binary does not recognize "duplicate-check" as
-# a native subcommand; the dispatch table only wires it up on the
-# self-hosted binary).
-#
-# Note: default_config()'s exclude_patterns include "test/", which makes the
-# CLI report 0 files for ANY path under a test/ directory (see
-# doc/08_tracking/bug/duplicate_check_cli_cannot_scan_under_test_dir_2026-07-17.md).
-# So this spec copies the fixtures to a scratch directory outside test/
-# before invoking the CLI, mirroring the existing pattern in
-# test/03_system/infrastructure/app_io_mod_source_run_spec.spl.
+## Overview
 
-use std.nogc_sync_mut.io.process_ops.{shell, ProcessResult}
+Evidence class: host-fixture. Run with SIMPLE_BINARY set to the independently
+admitted source-matched full CLI. A source-script invocation or the Rust seed
+would exercise a different boundary and must not substitute for this check.
 
-fn simple_binary() -> text:
-    val result = shell("test -x src/compiler_rust/target/release/simple && echo src/compiler_rust/target/release/simple || echo bin/simple")
-    result.stdout.trim()
+## Examples
 
-fn stage_fixture(scratch_dir: text, fixture_dir: text) -> i64:
-    val result = shell("rm -rf {scratch_dir} && mkdir -p {scratch_dir} && cp {fixture_dir}/*.spl {scratch_dir}/")
-    result.exit_code
+The checker receives explicit fixture paths and disables default exclusions
+so the checked-in files under test/ are actually scanned. Child invocation is
+bounded and preserves the real exit status.
 
-fn run_duplicate_check_args(simple: text, scratch_dir: text, args: text) -> ProcessResult:
-    val cmd = "timeout 60 {simple} run src/compiler/90.tools/duplicate_check/main.spl -- {scratch_dir} {args}"
-    shell(cmd)
+**Requirements:** N/A
+**Plan:** doc/03_plan/sys_test/package_qualification_fullcli.md
+**Design:** doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+**Research:** doc/01_research/domain/sspec_documentization_maintenance.md
+"""
 
-fn run_duplicate_check(simple: text, scratch_dir: text) -> ProcessResult:
-    run_duplicate_check_args(simple, scratch_dir, "--mode token --min-tokens 10 --min-lines 5 --max-allowed 0")
+use std.spec.*
+use std.spec.step
+use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 
-describe "duplicate-check CLI contract":
-    it "detects the duplicated pair in a scratch copy of dup_pair (nonzero exit)":
-        val simple = simple_binary()
-        val scratch_dir = "/tmp/duplicate_check_contract_dup_pair"
-        expect(stage_fixture(scratch_dir, "test/fixtures/duplication/dup_pair")).to_equal(0)
+fn run_duplicate_check(fixture: text, args: [text]) -> (text, text, i64):
+    val binary = env_get("SIMPLE_BINARY")
+    if binary == "":
+        panic("duplicate-check full CLI acceptance requires admitted SIMPLE_BINARY")
+    var argv = ["duplicate-check", fixture, "--no-default-excludes"]
+    for arg in args:
+        argv.push(arg)
+    process_run_bounded(binary, argv, 60000, 1048576)
 
-        val result = run_duplicate_check(simple, scratch_dir)
+describe "duplicate-check full CLI contract":
+    it "detects the duplicated pair in the checked-in fixture":
+        step("Invoke the admitted CLI duplicate-check command with the duplicated pair")
+        val (out, _, code) = run_duplicate_check("test/fixtures/duplication/dup_pair",
+            ["--mode", "token", "--min-tokens", "10", "--min-lines", "5", "--max-allowed", "0"])
+        step("Require a duplicate finding and the actual nonzero duplicate result")
+        expect(code).to_equal(1)
+        expect(out).to_contain("duplicate groups")
+        expect(out.contains("Found 0 duplicate groups")).to_equal(false)
 
-        # Bounded-time: `timeout 60` kills a runaway process with exit code
-        # 124. On these two tiny fixture files, the token-mode scan must
-        # finish well inside that budget.
-        assert_not_equal(result.exit_code, 124)
-
-        expect(result.exit_code).to_equal(1)
-        expect(result.stdout).to_contain("duplicate groups")
-        expect(result.stdout.contains("Found 0 duplicate groups")).to_equal(false)
-
-    it "reports silence for a scratch copy of clean_pair (exit 0)":
-        # @req REQ-SSPEC-SYSTEM
-        step("reports silence for a scratch copy of clean_pair (exit 0)")
-        val simple = simple_binary()
-        val scratch_dir = "/tmp/duplicate_check_contract_clean_pair"
-        expect(stage_fixture(scratch_dir, "test/fixtures/duplication/clean_pair")).to_equal(0)
-
-        val result = run_duplicate_check(simple, scratch_dir)
-
-        assert_not_equal(result.exit_code, 124)
-
-        expect(result.exit_code).to_equal(0)
-        expect(result.stdout).to_contain("Found 0 duplicate groups")
+    it "reports no duplicate groups for the clean pair":
+        step("Invoke the same CLI route and options with the clean pair")
+        val (out, _, code) = run_duplicate_check("test/fixtures/duplication/clean_pair",
+            ["--mode", "token", "--min-tokens", "10", "--min-lines", "5", "--max-allowed", "0"])
+        step("Require successful execution and zero duplicate groups")
+        expect(code).to_equal(0)
+        expect(out).to_contain("Found 0 duplicate groups")
 
     it "rejects invalid mode and format values before scanning":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects invalid mode and format values before scanning")
-        val simple = simple_binary()
-        val scratch_dir = "/tmp/duplicate_check_contract_invalid_enum"
-        expect(stage_fixture(scratch_dir, "test/fixtures/duplication/clean_pair")).to_equal(0)
-
+        step("Send invalid enum values in separate and equals option spellings")
         val invalid_args = [
-            "--mode tokne --format json",
-            "--mode=tokne --format=json",
-            "--mode token --format yaml",
-            "--mode=token --format=yaml"
+            ["--mode", "tokne", "--format", "json"],
+            ["--mode=tokne", "--format=json"],
+            ["--mode", "token", "--format", "yaml"],
+            ["--mode=token", "--format=yaml"]
         ]
         for args in invalid_args:
-            val result = run_duplicate_check_args(simple, scratch_dir, args)
-            assert_not_equal(result.exit_code, 124)
-            expect(result.exit_code).to_equal(2)
-            expect(result.stdout).to_contain("Usage: simple duplicate-check")
+            val (out, err, code) = run_duplicate_check("test/fixtures/duplication/clean_pair", args)
+            expect(code).to_equal(2)
+            expect(out).to_contain("Usage: simple duplicate-check")
+            expect((out + err).contains("CORE-E-OPTIONAL-TOOL")).to_equal(false)

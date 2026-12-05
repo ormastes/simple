@@ -1,53 +1,111 @@
-"""Canonical Simple-facing names for the soft JIT execution manager."""
+"""Soft execution manager admission and function-index lifecycle (issue #13454)."""
 
 use std.spec.*
 use app.io.jit_sffi.{
-    soft_jit_set_backend,
-    soft_jit_get_backend,
-    soft_exec_manager_create,
-    soft_exec_manager_cleanup,
-    soft_exec_manager_compile_source,
-    soft_exec_manager_compile,
-    soft_exec_manager_compile_mir,
-    soft_exec_manager_compile_file,
-    soft_exec_manager_execute,
-    soft_exec_manager_execute_string,
-    soft_exec_manager_execute_void,
-    soft_exec_manager_has_function,
-    soft_exec_manager_list_functions,
-    soft_exec_manager_backend_name,
-    soft_exec_manager_is_valid,
-    soft_exec_manager_set_opt_level,
-    soft_exec_manager_get_opt_level,
-    soft_exec_manager_get_last_error,
-    soft_exec_manager_clear_error,
+    jit_available, jit_native_available, rt_set_jit_backend, rt_get_jit_backend,
+    rt_exec_manager_create, rt_exec_manager_cleanup, rt_exec_manager_compile_source,
+    rt_exec_manager_compile_mir, rt_exec_manager_execute_checked,
+    rt_exec_manager_has_function, rt_exec_manager_list_functions,
+    rt_exec_manager_backend_name, rt_exec_manager_is_valid,
+    rt_exec_manager_set_opt_level, rt_exec_manager_get_opt_level
 }
 
-describe "soft JIT manager canonical facade":
-    it "uses canonical backend control names":
-        expect(soft_jit_set_backend("auto")).to_be(true)
-        expect(soft_jit_get_backend()).to_equal("native")
-
-    it "compiles through the canonical file-write facade and manages state":
-        val handle = soft_exec_manager_create("auto")
+describe "soft JIT execution manager":
+    it "admits the interpreter without claiming native execution":
+        step("Select the available soft execution provider")
+        expect(jit_available()).to_equal(true)
+        expect(jit_native_available()).to_equal(false)
+        expect(rt_set_jit_backend("auto")).to_equal(true)
+        expect(rt_get_jit_backend()).to_equal("interpreter")
+        expect(rt_set_jit_backend("llvm")).to_equal(false)
+        expect(rt_set_jit_backend("cranelift")).to_equal(false)
+        expect(rt_get_jit_backend()).to_equal("interpreter")
+        expect(rt_exec_manager_create("llvm")).to_equal(0)
+        expect(rt_exec_manager_create("cranelift")).to_equal(0)
+        val handle = rt_exec_manager_create("auto")
         expect(handle).to_be_greater_than(0)
-        expect(soft_exec_manager_compile_source(handle, "fn add(x: i64, y: i64) -> i64: x + y")).to_equal("")
-        expect(soft_exec_manager_compile(handle, "fn sub(x: i64, y: i64) -> i64: x - y")).to_equal("")
-        expect(soft_exec_manager_compile_mir(handle, "fn mul(x: i64, y: i64) -> i64: x * y")).to_equal("")
-        expect(soft_exec_manager_has_function(handle, "mul")).to_be(true)
-        expect(soft_exec_manager_list_functions(handle)).to_contain("mul")
-        expect(soft_exec_manager_backend_name(handle)).to_equal("native")
-        expect(soft_exec_manager_is_valid(handle)).to_be(true)
-        expect(soft_exec_manager_set_opt_level(handle, 3)).to_be(true)
-        expect(soft_exec_manager_get_opt_level(handle)).to_equal(2)
-        expect(soft_exec_manager_get_last_error(handle)).to_equal("")
-        expect(soft_exec_manager_clear_error(handle)).to_equal(0)
-        expect(soft_exec_manager_compile_file(handle, "test/01_unit/app/io/jit_soft_manager_facade_spec.spl")).to_equal("")
-        expect(soft_exec_manager_cleanup(handle)).to_equal(0)
-        expect(soft_exec_manager_is_valid(handle)).to_be(false)
+        expect(rt_exec_manager_backend_name(handle)).to_equal("interpreter")
+        expect(rt_exec_manager_set_opt_level(handle, 3)).to_equal(false)
+        expect(rt_exec_manager_set_opt_level(handle, 0)).to_equal(true)
+        expect(rt_exec_manager_get_opt_level(handle)).to_equal(0)
+        expect(rt_exec_manager_cleanup(handle)).to_equal(0)
 
-    it "fails closed through canonical execution names for a missing handle":
-        val missing_handle = -987654321
-        expect(soft_exec_manager_execute(missing_handle, "missing", [])).to_equal(-1)
-        expect(soft_exec_manager_execute_string(missing_handle, "missing", [])).to_equal("")
-        expect(soft_exec_manager_execute_void(missing_handle, "missing")).to_be(false)
+    it "executes checked integer results through the interpreter index":
+        step("Compile an integer function and a valid negative result")
+        val handle = rt_exec_manager_create("interpreter")
+        expect(rt_exec_manager_has_function(handle, "add")).to_equal(false)
+        expect(rt_exec_manager_compile_source(handle,
+            "fn add(x: i64, y: i64) -> i64: x + y\nfn negative() -> i64: -1")).to_equal("")
+        expect(rt_exec_manager_has_function(handle, "add")).to_equal(true)
+        expect(rt_exec_manager_list_functions(handle)).to_contain("negative")
+        val (ok, value, message) = rt_exec_manager_execute_checked(handle, "add", [19, 23])
+        expect(ok).to_equal(true)
+        expect(value).to_equal(42)
+        expect(message).to_equal("")
+        val (negative_ok, negative_value, negative_message) = rt_exec_manager_execute_checked(handle, "negative", [])
+        expect(negative_ok).to_equal(true)
+        expect(negative_value).to_equal(-1)
+        expect(negative_message).to_equal("")
+        val (missing_ok, _, missing_message) = rt_exec_manager_execute_checked(handle, "missing", [])
+        expect(missing_ok).to_equal(false)
+        expect(missing_message).to_contain("not found")
+        expect(rt_exec_manager_cleanup(handle)).to_equal(0)
+
+    it "replaces function membership without invalidating another handle":
+        step("Compile distinct modules with an overlapping function name")
+        val first = rt_exec_manager_create("auto")
+        val second = rt_exec_manager_create("auto")
+        expect(rt_exec_manager_compile_source(first, "fn shared() -> i64: 11")).to_equal("")
+        expect(rt_exec_manager_compile_source(second, "fn shared() -> i64: 22")).to_equal("")
+        step("Recompile only the first handle and reject a raw MIR request")
+        expect(rt_exec_manager_compile_source(first, "fn replacement() -> i64: 33")).to_equal("")
+        expect(rt_exec_manager_has_function(first, "shared")).to_equal(false)
+        expect(rt_exec_manager_has_function(first, "replacement")).to_equal(true)
+        expect(rt_exec_manager_list_functions(first)).to_equal(["replacement"])
+        expect(rt_exec_manager_compile_mir(first, "mir invalid")).to_contain("cannot compile")
+        step("Reject failed source replacement without destroying the last valid module")
+        val malformed = rt_exec_manager_compile_source(first, "fn broken(")
+        expect(malformed == "").to_equal(false)
+        expect(rt_exec_manager_has_function(first, "broken")).to_equal(false)
+        expect(rt_exec_manager_has_function(first, "replacement")).to_equal(true)
+        val unresolved = rt_exec_manager_compile_source(first,
+            "fn rejected() -> i64: unknown_function_for_soft_jit_test()")
+        expect(unresolved == "").to_equal(false)
+        expect(rt_exec_manager_has_function(first, "rejected")).to_equal(false)
+        expect(rt_exec_manager_list_functions(first)).to_equal(["replacement"])
+        expect(rt_exec_manager_has_function(first, "replacement")).to_equal(true)
+        expect(rt_exec_manager_has_function(second, "shared")).to_equal(true)
+        val (first_ok, first_value, _) = rt_exec_manager_execute_checked(first, "replacement", [])
+        expect(first_ok).to_equal(true)
+        expect(first_value).to_equal(33)
+        step("Release one handle and verify the other remains executable")
+        expect(rt_exec_manager_cleanup(first)).to_equal(0)
+        expect(rt_exec_manager_is_valid(first)).to_equal(false)
+        expect(rt_exec_manager_has_function(first, "replacement")).to_equal(false)
+        expect(rt_exec_manager_list_functions(first)).to_equal([])
+        val (released_ok, _, released_message) = rt_exec_manager_execute_checked(first, "replacement", [])
+        expect(released_ok).to_equal(false)
+        expect(released_message).to_contain("Invalid execution manager handle")
+        val (second_ok, second_value, _) = rt_exec_manager_execute_checked(second, "shared", [])
+        expect(second_ok).to_equal(true)
+        expect(second_value).to_equal(22)
+        expect(rt_exec_manager_cleanup(second)).to_equal(0)
+
+    it "resolves module helpers on repeated calls across interpreter handles":
+        step("Compile two modules with different definitions of the same helper")
+        val first = rt_exec_manager_create("interpreter")
+        val second = rt_exec_manager_create("interpreter")
+        expect(rt_exec_manager_compile_source(first, "fn helper(x: i64) -> i64: x + 1\nfn invoke(x: i64) -> i64: helper(x)")).to_equal("")
+        expect(rt_exec_manager_compile_source(second, "fn helper(x: i64) -> i64: x + 10\nfn invoke(x: i64) -> i64: helper(x)")).to_equal("")
+        step("Alternate calls and verify that each module resolves its own helper")
+        val (first_ok, first_result, _) = rt_exec_manager_execute_checked(first, "invoke", [4])
+        expect(first_ok).to_equal(true)
+        expect(first_result).to_equal(5)
+        val (second_ok, second_result, _) = rt_exec_manager_execute_checked(second, "invoke", [4])
+        expect(second_ok).to_equal(true)
+        expect(second_result).to_equal(14)
+        val (again_ok, again_result, _) = rt_exec_manager_execute_checked(first, "invoke", [8])
+        expect(again_ok).to_equal(true)
+        expect(again_result).to_equal(9)
+        expect(rt_exec_manager_cleanup(first)).to_equal(0)
+        expect(rt_exec_manager_cleanup(second)).to_equal(0)

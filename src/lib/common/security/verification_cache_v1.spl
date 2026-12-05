@@ -1,0 +1,285 @@
+# Bounded Verification Cache & Scoped Connection Pool (Phase 5)
+#
+# Implements Plan Section 12.1 & 12.2:
+#   - Verification cache keyed by:
+#       (artifact_digest, issuer_realm, key_revision, alg, signed_purpose, rule_version, claim_context)
+#     Rechecks expiry, revocation generation, and trust epoch on EVERY hit.
+#   - Short-TTL negative cache + single-flight unknown-key coalescing guard.
+#   - Scoped connection pool keyed by:
+#       (host_audience, principal_id, credential_generation, tls_policy_digest)
+#     with strict bounds and immediate eviction on credential/generation revocation.
+
+use std.common.crypto.sha256.{sha256_text}
+
+pub struct VerificationCacheKeyV1:
+    artifact_digest: text
+    issuer_realm: text
+    key_revision: i64
+    alg: text
+    signed_purpose: text
+    rule_version: i64
+    claim_context: text
+
+impl VerificationCacheKeyV1:
+    pub fn canonical_key() -> text:
+        sha256_text(
+            "vck|d={self.artifact_digest}|r={self.issuer_realm}|kr={self.key_revision}|a={self.alg}|p={self.signed_purpose}|rv={self.rule_version}|c={self.claim_context}"
+        )
+
+pub struct VerificationCacheEntryV1:
+    key_hash: text
+    issuer_realm: text
+    positive: bool
+    principal_id: text
+    expires_at_ms: i64
+    revocation_gen: i64
+    trust_epoch: i64
+    negative_until_ms: i64
+
+pub enum CacheLookupOutcomeV1:
+    HitPositive(principal_id: text)
+    HitNegativeCached
+    MissOrStale(reason: text)
+
+pub class VerificationCacheV1:
+    max_entries: i64
+    max_in_flight: i64
+    entries: Dict<text, VerificationCacheEntryV1>
+    order: [text]
+    in_flight: Dict<text, bool>
+    hits: i64
+    misses: i64
+    evictions: i64
+    negative_blocks: i64
+
+    pub static fn new(max_entries: i64, max_in_flight: i64) -> VerificationCacheV1:
+        VerificationCacheV1(
+            max_entries: if max_entries > 0: max_entries else: 1,
+            max_in_flight: if max_in_flight > 0: max_in_flight else: 1,
+            entries: {},
+            order: [],
+            in_flight: {},
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            negative_blocks: 0
+        )
+
+    me _evict_oldest_if_full():
+        if self.order.len() < self.max_entries:
+            return
+        val victim = self.order[0]
+        var new_order: [text] = []
+        var i = 1
+        while i < self.order.len():
+            new_order = new_order.push(self.order[i])
+            i = i + 1
+        self.order = new_order
+        var rebuilt: Dict<text, VerificationCacheEntryV1> = {}
+        for k in self.entries.keys():
+            if k != victim:
+                rebuilt[k] = self.entries[k]
+        self.entries = rebuilt
+        self.evictions = self.evictions + 1
+
+    pub me put_positive(
+        key: VerificationCacheKeyV1,
+        principal_id: text,
+        expires_at_ms: i64,
+        revocation_gen: i64,
+        trust_epoch: i64
+    ):
+        val kh = key.canonical_key()
+        if not self.entries.contains_key(kh):
+            self._evict_oldest_if_full()
+            self.order = self.order.push(kh)
+        self.entries[kh] = VerificationCacheEntryV1(
+            key_hash: kh,
+            issuer_realm: key.issuer_realm,
+            positive: true,
+            principal_id: principal_id,
+            expires_at_ms: expires_at_ms,
+            revocation_gen: revocation_gen,
+            trust_epoch: trust_epoch,
+            negative_until_ms: 0
+        )
+
+    pub me put_negative(
+        key: VerificationCacheKeyV1,
+        negative_ttl_ms: i64,
+        revocation_gen: i64,
+        trust_epoch: i64,
+        now_ms: i64
+    ):
+        val kh = key.canonical_key()
+        if not self.entries.contains_key(kh):
+            self._evict_oldest_if_full()
+            self.order = self.order.push(kh)
+        self.entries[kh] = VerificationCacheEntryV1(
+            key_hash: kh,
+            issuer_realm: key.issuer_realm,
+            positive: false,
+            principal_id: "",
+            expires_at_ms: now_ms + negative_ttl_ms,
+            revocation_gen: revocation_gen,
+            trust_epoch: trust_epoch,
+            negative_until_ms: now_ms + negative_ttl_ms
+        )
+
+    pub me lookup(
+        key: VerificationCacheKeyV1,
+        current_revocation_gen: i64,
+        current_trust_epoch: i64,
+        now_ms: i64
+    ) -> CacheLookupOutcomeV1:
+        val kh = key.canonical_key()
+        if not self.entries.contains_key(kh):
+            self.misses = self.misses + 1
+            return CacheLookupOutcomeV1.MissOrStale("not_cached")
+        val entry = self.entries[kh]
+        if not entry.positive:
+            if now_ms < entry.negative_until_ms:
+                self.negative_blocks = self.negative_blocks + 1
+                return CacheLookupOutcomeV1.HitNegativeCached
+            self.misses = self.misses + 1
+            return CacheLookupOutcomeV1.MissOrStale("negative_ttl_expired")
+        if now_ms >= entry.expires_at_ms:
+            self.misses = self.misses + 1
+            return CacheLookupOutcomeV1.MissOrStale("expired")
+        if entry.revocation_gen != current_revocation_gen:
+            self.misses = self.misses + 1
+            return CacheLookupOutcomeV1.MissOrStale("revocation_generation_changed")
+        if entry.trust_epoch != current_trust_epoch:
+            self.misses = self.misses + 1
+            return CacheLookupOutcomeV1.MissOrStale("trust_epoch_changed")
+        self.hits = self.hits + 1
+        CacheLookupOutcomeV1.HitPositive(entry.principal_id)
+
+    pub me invalidate_realm(realm: text):
+        var rebuilt: Dict<text, VerificationCacheEntryV1> = {}
+        var new_order: [text] = []
+        for k in self.order:
+            if self.entries.contains_key(k):
+                val e = self.entries[k]
+                if e.issuer_realm != realm:
+                    rebuilt[k] = e
+                    new_order = new_order.push(k)
+        self.entries = rebuilt
+        self.order = new_order
+
+    pub me try_begin_single_flight(flight_key: text) -> bool:
+        if self.in_flight.contains_key(flight_key) and self.in_flight[flight_key]:
+            return false
+        if self.in_flight.keys().len() >= self.max_in_flight:
+            return false
+        self.in_flight[flight_key] = true
+        true
+
+    pub me end_single_flight(flight_key: text):
+        var rebuilt: Dict<text, bool> = {}
+        for k in self.in_flight.keys():
+            if k != flight_key:
+                rebuilt[k] = self.in_flight[k]
+        self.in_flight = rebuilt
+
+pub struct PooledConnectionV1:
+    conn_id: text
+    host_audience: text
+    principal_id: text
+    credential_generation: i64
+    tls_policy_digest: text
+    created_at_ms: i64
+    last_used_at_ms: i64
+    in_use: bool
+
+pub class ScopedConnectionPoolV1:
+    max_total: i64
+    connections: [PooledConnectionV1]
+    next_id: i64
+
+    pub static fn new(max_total: i64) -> ScopedConnectionPoolV1:
+        ScopedConnectionPoolV1(
+            max_total: if max_total > 0: max_total else: 1,
+            connections: [],
+            next_id: 1
+        )
+
+    pub me acquire(
+        host_audience: text,
+        principal_id: text,
+        credential_generation: i64,
+        tls_policy_digest: text,
+        now_ms: i64,
+        idle_ttl_ms: i64
+    ) -> Result<(PooledConnectionV1, bool), text>:
+        # Exact tuple match only: never reuse across principal, generation, host, or TLS policy.
+        var updated: [PooledConnectionV1] = []
+        var reused: PooledConnectionV1? = nil
+        for c in self.connections:
+            if reused.is_none() and (not c.in_use) and c.host_audience == host_audience and c.principal_id == principal_id and c.credential_generation == credential_generation and c.tls_policy_digest == tls_policy_digest and (now_ms - c.last_used_at_ms) < idle_ttl_ms:
+                val claimed = PooledConnectionV1(
+                    conn_id: c.conn_id,
+                    host_audience: c.host_audience,
+                    principal_id: c.principal_id,
+                    credential_generation: c.credential_generation,
+                    tls_policy_digest: c.tls_policy_digest,
+                    created_at_ms: c.created_at_ms,
+                    last_used_at_ms: now_ms,
+                    in_use: true
+                )
+                updated = updated.push(claimed)
+                reused = Some(claimed)
+            else:
+                updated = updated.push(c)
+        match reused:
+            Some(c):
+                self.connections = updated
+                return Ok((c, true))
+            nil:
+                pass_do_nothing
+
+        if self.connections.len() >= self.max_total:
+            return Err("scoped connection pool saturated (max_total={self.max_total})")
+
+        val fresh = PooledConnectionV1(
+            conn_id: "pool-conn-{self.next_id}",
+            host_audience: host_audience,
+            principal_id: principal_id,
+            credential_generation: credential_generation,
+            tls_policy_digest: tls_policy_digest,
+            created_at_ms: now_ms,
+            last_used_at_ms: now_ms,
+            in_use: true
+        )
+        self.next_id = self.next_id + 1
+        self.connections = self.connections.push(fresh)
+        Ok((fresh, false))
+
+    pub me release(conn_id: text, now_ms: i64):
+        var updated: [PooledConnectionV1] = []
+        for c in self.connections:
+            if c.conn_id == conn_id:
+                updated = updated.push(PooledConnectionV1(
+                    conn_id: c.conn_id,
+                    host_audience: c.host_audience,
+                    principal_id: c.principal_id,
+                    credential_generation: c.credential_generation,
+                    tls_policy_digest: c.tls_policy_digest,
+                    created_at_ms: c.created_at_ms,
+                    last_used_at_ms: now_ms,
+                    in_use: false
+                ))
+            else:
+                updated = updated.push(c)
+        self.connections = updated
+
+    pub me evict_revoked_principal(principal_id: text, stale_max_gen: i64) -> i64:
+        var kept: [PooledConnectionV1] = []
+        var removed: i64 = 0
+        for c in self.connections:
+            if c.principal_id == principal_id and c.credential_generation <= stale_max_gen:
+                removed = removed + 1
+            else:
+                kept = kept.push(c)
+        self.connections = kept
+        removed

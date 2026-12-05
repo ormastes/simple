@@ -1,0 +1,190 @@
+# AUTHORED_UNRUN: Linux filesystem qualification requires an admitted runtime.
+"""
+Git transaction recovery from the durable package lock.
+
+## Overview
+
+Linux filesystem qualification is pending an admitted runtime. This scenario inventory is not an execution receipt.
+
+## Examples
+
+Run the focused scenario file with the admitted Linux FullCLI and `--mode=interpreter --assert-ran`.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_git_update_transaction_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.git_update_transaction.{GitUpdateJournal, GitUpdateRecoveryResult,
+    _git_update_encode_journal, _git_update_decode_journal, _git_update_recovery_decision, _git_update_require_sync,
+    recover_workspace_git_update}
+use app.pkg.git_update_cli.{run_workspace_git_recovery_command}
+use app.pkg.install.{create_package_link, package_link_matches}
+use app.pkg.lock.{GIT_UPDATE_JOURNAL, LockEntry, generate_lock_content}
+use app.pkg.resolver.{git_commit_at}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes,
+    secure_temp_dir, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+
+fn _txn_vector() -> GitUpdateJournal:
+    GitUpdateJournal(alias: "demo", source: "/owned/publisher",
+        old_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", new_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        old_target: "/owned/cache/old", new_target: "/owned/cache/new",
+        old_lock_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        new_lock_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+describe "Git workspace update journal":
+    it "selects old or new exclusively from the exact durable lock digest":
+        step("Encode and decode the canonical Git update journal")
+        val fixture = _txn_vector()
+        val journal = _git_update_decode_journal(_git_update_encode_journal(fixture)).unwrap()
+        step("Select recovery using the exact old or new lock digest")
+        expect(_git_update_recovery_decision(journal, fixture.old_lock_sha256).unwrap()).to_equal(GitUpdateRecoveryResult.RestoredOldView)
+        expect(_git_update_recovery_decision(journal, fixture.new_lock_sha256).unwrap()).to_equal(GitUpdateRecoveryResult.CompletedNewView)
+        expect(_git_update_recovery_decision(journal, fixture.old_commit).is_err()).to_be(true)
+
+    it "rejects traversal aliases, equal digests and non-canonical content":
+        step("Reject a traversal alias, an ambiguous digest pair, and changed journal bytes")
+        var fixture = _txn_vector()
+        fixture.alias = "../demo"
+        expect(_git_update_decode_journal(_git_update_encode_journal(fixture)).is_err()).to_be(true)
+        fixture = _txn_vector()
+        fixture.new_lock_sha256 = fixture.old_lock_sha256
+        expect(_git_update_decode_journal(_git_update_encode_journal(fixture)).is_err()).to_be(true)
+        var bytes = _git_update_encode_journal(_txn_vector())
+        bytes.push(10u8)
+        expect(_git_update_decode_journal(bytes).is_err()).to_be(true)
+
+fn _txn_git(args: [text]) -> Result<(), text>:
+    val (_, stderr, code) = process_run_bounded("git", args, 30000, 1048576)
+    if code != 0: return Err("Git fixture failed: " + stderr)
+    Ok(())
+
+fn _txn_git_commit(source: text, payload: text) -> Result<text, text>:
+    if not file_write_bytes_under_root(source, "payload", text_to_bytes_linear(payload)):
+        return Err("Cannot write isolated Git fixture")
+    _txn_git(["-C", source, "add", "--", "payload"])?
+    _txn_git(["-C", source, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", payload])?
+    git_commit_at(source, "HEAD")
+
+fn _txn_lock(source: text, commit: text, version: text) -> [u8]:
+    val selected = LockEntry(name: "demo", version: version, source_type: "git", git_url: source,
+        git_commit: commit, path: "")
+    val other = LockEntry(name: "unrelated", version: "3.0.0", source_type: "path", git_url: "",
+        git_commit: "", path: "/owned/unrelated")
+    text_to_bytes_linear(generate_lock_content([selected, other], "include_dev=true\nfixture"))
+
+fn _txn_exercise_interrupted_swap() -> Result<(), text>:
+    val raw = secure_temp_dir("/tmp", ".simple-git-transaction-test-")?
+    val project = file_canonicalize(raw) ?? ""
+    if project == "": return Err("Cannot canonicalize fixture root")
+    val source = project + "/publisher"
+    val old_target = project + "/old"
+    val new_target = project + "/new"
+    val packages = project + "/packages"
+    if not dir_create_all(source) or not dir_create_all(packages): return Err("Cannot create fixture roots")
+    _txn_git(["-C", source, "init", "-q"])?
+    val first = _txn_git_commit(source, "old")?
+    _txn_git(["clone", "--no-hardlinks", "--quiet", "--", source, old_target])?
+    val next = _txn_git_commit(source, "new")?
+    _txn_git(["clone", "--no-hardlinks", "--quiet", "--", source, new_target])?
+    val old_lock = _txn_lock(source, first, "1.0.0")
+    val new_lock = _txn_lock(source, next, "2.0.0")
+    val journal = GitUpdateJournal(alias: "demo", source: source, old_commit: first, new_commit: next,
+        old_target: old_target, new_target: new_target, old_lock_sha256: package_bytes_sha256(old_lock)?,
+        new_lock_sha256: package_bytes_sha256(new_lock)?)
+    val envelope = _git_update_encode_journal(journal)
+    _txn_exercise_recovery(project, journal, envelope, old_lock, new_lock)
+
+fn _txn_exercise_recovery(project: text, journal: GitUpdateJournal, envelope: [u8],
+        old_lock: [u8], new_lock: [u8]) -> Result<(), text>:
+    val packages = project + "/packages"
+    val view = packages + "/" + journal.alias
+    val lock_path = project + "/package.lock.sdn"
+    if not file_write_bytes_under_root(project, "package.lock.sdn", old_lock) or
+            not publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope)? or
+            not create_package_link(packages, journal.alias, journal.new_target):
+        return Err("Cannot stage interrupted old-lock fixture")
+    expect(recover_workspace_git_update(project + "/.").is_err()).to_be(true)
+    expect(path_entry_present(project + "/package.lock.sdn.view-writer")?).to_be(false)
+    expect(file_read_regular_no_follow_bounded_bytes(project + "/" + GIT_UPDATE_JOURNAL, 65536)?).to_equal(envelope)
+    expect(package_link_matches(view, journal.new_target)).to_be(true)
+    expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(old_lock)
+    expect(recover_workspace_git_update(project)?).to_equal(GitUpdateRecoveryResult.RestoredOldView)
+    expect(package_link_matches(view, journal.old_target)).to_be(true)
+    expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(old_lock)
+    if not publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope)? or
+            not file_write_bytes_under_root(project, "package.lock.sdn", new_lock):
+        return Err("Cannot stage interrupted committed-lock fixture")
+    expect(run_workspace_git_recovery_command(project, [], true)).to_equal(0)
+    expect(package_link_matches(view, journal.new_target)).to_be(true)
+    expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(new_lock)
+    expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?).to_be(false)
+    expect(recover_workspace_git_update(project)?).to_equal(GitUpdateRecoveryResult.NoPendingUpdate)
+    val unexpected = text_to_bytes_linear("unknown lock bytes")
+    if not publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope)? or
+            not file_write_bytes_under_root(project, "package.lock.sdn", unexpected):
+        return Err("Cannot stage conflicting lock fixture")
+    expect(run_workspace_git_recovery_command(project, [], false)).to_equal(1)
+    expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?).to_be(true)
+    expect(package_link_matches(view, journal.new_target)).to_be(true)
+    expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(unexpected)
+    Ok(())
+
+fn _txn_exercise_recovery_noop_and_malformed() -> Result<(), text>:
+    val raw = secure_temp_dir("/tmp", ".simple-git-recovery-noop-")?
+    val project = file_canonicalize(raw) ?? ""
+    if project == "": return Err("Cannot canonicalize empty recovery fixture")
+    val writer = project + "/package.lock.sdn.view-writer"
+    expect(run_workspace_git_recovery_command(project, [], false)).to_equal(0)
+    expect(path_entry_present(writer)?).to_equal(false)
+    expect(run_workspace_git_recovery_command(project, ["--unknown"], false)).to_equal(1)
+    expect(path_entry_present(writer)?).to_equal(false)
+    if not dir_create_all(project + "/packages"): return Err("Cannot prepare recovery fixture")
+    val journal = text_to_bytes_linear("malformed journal")
+    val lock = text_to_bytes_linear("lock witness must remain untouched")
+    if not file_write_bytes_under_root(project, GIT_UPDATE_JOURNAL, journal) or
+            not file_write_bytes_under_root(project, "package.lock.sdn", lock):
+        return Err("Cannot prepare malformed journal fixture")
+    expect(run_workspace_git_recovery_command(project, [], true)).to_equal(1)
+    expect(file_read_regular_no_follow_bounded_bytes(project + "/" + GIT_UPDATE_JOURNAL, 65536)?).to_equal(journal)
+    expect(file_read_regular_no_follow_bounded_bytes(project + "/package.lock.sdn", 4194304)?).to_equal(lock)
+    expect(path_entry_present(project + "/packages/demo")?).to_equal(false)
+    Ok(())
+
+@when(os="linux"):
+describe "Git workspace update interrupted on disk":
+    it "requires exact real workspace and package directory spelling before synchronization":
+        step("Prepare an isolated real workspace and package directory")
+        val raw = secure_temp_dir("/tmp", ".simple-git-sync-fixture-").unwrap()
+        val project = file_canonicalize(raw) ?? ""
+        expect(project == "").to_be(false)
+        expect(dir_create_all(project + "/packages")).to_be(true)
+        step("Accept the exact physical workspace and refuse alternate path spelling")
+        expect(_git_update_require_sync(project).is_ok()).to_be(true)
+        expect(_git_update_require_sync(project + "/").is_err()).to_be(true)
+        expect(_git_update_require_sync(project + "/.").is_err()).to_be(true)
+        expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_be(false)
+    it "restores old or committed views against real Git clones without rewriting lock bytes":
+        step("Create real Git clones for interrupted workspace recovery")
+        step("Refuse alternate workspace spelling and retain both view and journal before recovery")
+        step("Recover an interrupted view using the exact old lock or committed new lock")
+        step("Refuse conflicting witness bytes and preserve the physical journal")
+        match _txn_exercise_interrupted_swap():
+            case Ok(_): ()
+            case Err(reason): panic(reason)
+    it "makes empty recovery a no-op and refuses malformed journals without changing witnesses":
+        step("Invoke the recovery command on an empty workspace and with an unknown option")
+        step("Attempt recovery of a malformed journal and preserve exact bytes and view absence")
+        match _txn_exercise_recovery_noop_and_malformed():
+            case Ok(_): ()
+            case Err(reason): panic(reason)
+@end

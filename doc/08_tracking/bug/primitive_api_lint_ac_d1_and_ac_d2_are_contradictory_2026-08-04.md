@@ -164,3 +164,10 @@ Re-executed both primitive-API lint system specs on `origin/release/1.0.0`
 - `test/system/code_quality/primitive_api_lint_spec.spl`: 13 examples, 0 failures
 - `test/03_system/quality/code_quality/primitive_api_lint_spec.spl`: 9 examples, 0 failures
 Disposition: `ALREADY-FIXED-VERIFIED`.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`), verified under interim seed `f43f68c218e`.
+- **Source check:** `src/compiler/90.tools/fix/rules/impl_/lint_primitive_api.spl` still implements `_extern_passthrough_body` (line 414, applied at lines 61 and 187).
+- **Live test:** `SIMPLE_LIB=src bin/simple test test/03_system/quality/code_quality/primitive_api_lint_spec.spl --mode=interpreter --timeout 60` -> `13 total, 13 passed, 0 failed` (`test/system/code_quality/primitive_api_lint_spec.spl` no longer exists at that legacy path; the canonical spec is under `test/03_system/quality/code_quality/`).
+- **Status:** `fixing` -> `closed` (shard `doc/08_tracking/bug/db/primitive_api_lint_ac_d1_and_ac_d2_are_contradictory_2026-08-04.sdn` updated and resealed).

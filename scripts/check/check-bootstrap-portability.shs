@@ -3,6 +3,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "${root}"
+. "${root}/scripts/lib/host.shs"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -33,18 +34,16 @@ for script in \
 done
 bash -n scripts/setup/materialize-symlinks-windows.shs ||
   fail "shell syntax: scripts/setup/materialize-symlinks-windows.shs"
-case "$(uname -s 2>/dev/null || echo unknown)" in
-  MINGW*|MSYS*|CYGWIN*) : ;;
-  *)
-    materializer_noop=$(bash scripts/setup/materialize-symlinks-windows.shs 2>&1) ||
-      fail "Windows symlink materializer is not a portable non-Windows no-op"
-    printf '%s\n' "${materializer_noop}" | grep -Fq 'this script is Windows-only' ||
-      fail "Windows symlink materializer did not report its non-Windows no-op"
-    # The self-test builds symlink fixtures, so it runs only where ln -s is real.
-    sh scripts/check/check-portable-compute-toolchains.shs --vulkan-provenance-self-test ||
-      fail "portable-compute Vulkan provenance self-test"
-    ;;
-esac
+_cbp_os=$(host_os 2>/dev/null) || _cbp_os=unknown
+if [ "${_cbp_os}" != windows ]; then
+  materializer_noop=$(bash scripts/setup/materialize-symlinks-windows.shs 2>&1) ||
+    fail "Windows symlink materializer is not a portable non-Windows no-op"
+  printf '%s\n' "${materializer_noop}" | grep -Fq 'this script is Windows-only' ||
+    fail "Windows symlink materializer did not report its non-Windows no-op"
+  # The self-test builds symlink fixtures, so it runs only where ln -s is real.
+  sh scripts/check/check-portable-compute-toolchains.shs --vulkan-provenance-self-test ||
+    fail "portable-compute Vulkan provenance self-test"
+fi
 perl -c scripts/check/lib/portable-hardlink-lock.pl >/dev/null ||
   fail "Perl syntax: portable-hardlink-lock.pl"
 perl -c scripts/check/lib/portable-session-exec.pl >/dev/null ||
@@ -243,7 +242,8 @@ done
   fail "not all four Rust authority builds select the detected platform"
 grep -Fq 'rust_authority_profile_dir="${rust_authority_target}/${PLATFORM_RUST_TRIPLE}/bootstrap"' scripts/bootstrap/bootstrap-from-scratch.sh ||
   fail "Rust authority artifacts do not come from the target profile directory"
-grep -Fq '"${backend}" "${llvm_features}" "${PATH}" "${PLATFORM}"' scripts/bootstrap/bootstrap-from-scratch.sh ||
+# Fingerprinting prefers the admitted LLVM bin directory over ambient PATH.
+grep -Fq '"${backend}" "${llvm_features}" "${seed_fingerprint_search_path}" "${PLATFORM}"' scripts/bootstrap/bootstrap-from-scratch.sh ||
   fail "Rust authority fingerprint does not bind the selected platform"
 [ "$(grep -Fc -- '--target <selected-platform>' scripts/check/lib/bootstrap-stage3/authority.shs)" -eq 4 ] ||
   fail "Rust authority fingerprint recipes do not bind all Cargo targets"
@@ -261,7 +261,7 @@ grep -Fq '"$bootstrap_stage3_platform"' scripts/check/lib/bootstrap-stage3/manif
   fail "manifest verification does not replay the recorded Rust target"
 grep -Fq 'x86_64-pc-windows-msvc' scripts/check/lib/bootstrap-stage3/self-test.shs ||
   fail "MSVC authority fingerprint self-test missing"
-if grep -Eq 'choco install llvm|LLVM_SYS_180_PREFIX|--backend=llvm' "${windows_workflow}"; then
+if grep -Eq -- "choco install llvm|LLVM_SYS_180_PREFIX|--backend(=|[[:blank:]]+)[\"']?llvm([^[:alnum:]_-]|$)" "${windows_workflow}"; then
   fail "Windows workflow still provisions or selects unsupported LLVM"
 fi
 release_windows_steps="$(
@@ -498,11 +498,47 @@ fi
 [ "$(grep -Fc "'.github/workflows/simple-llvm-cross.yml'" "${multiplatform}")" -eq 2 ] || fail "retired LLVM cross workflow restoration trigger missing"
 [ "$(grep -Fc "'.github/workflows/baremetal-tests.yml'" "${multiplatform}")" -eq 2 ] || fail "Cortex-M33 workflow contract trigger missing"
 [ "$(grep -Fc "'.github/workflows/freebsd-build.yml'" "${multiplatform}")" -eq 2 ] || fail "FreeBSD workflow trigger missing"
-if grep -Fq 'simple-llvm-cross.yml' .github/workflows/release.yml README.md; then
-  fail "release surfaces still reference retired LLVM cross workflow"
+if grep -Eq 'simple-llvm-cross\.yml|llvm-toolchain-diagnostics\.yml' .github/workflows/release.yml README.md; then
+  fail "release surfaces reference LLVM toolchain diagnostics"
 fi
+runtime_smoke=.github/workflows/linux-selfhosted-runtime-smoke.yml
+for path in 'src/compiler_rust/**' 'src/runtime/**' 'bin/release/**' 'test/ci/normalize_path.spl' 'test/ci/shell_exec.spl'; do
+  [ "$(grep -Fxc "      - '${path}'" "${runtime_smoke}")" -eq 2 ] || fail "Linux self-hosted smoke event triggers missing: ${path}"
+done
+for required in \
+  'sh scripts/ci/provision-cache-writer-runtime.shs' \
+  'test -x bin/simple' \
+  'actual=$(bin/simple run test/ci/normalize_path.spl)' \
+  "test \"\$actual\" = '/usr/bin/local'" \
+  'actual=$(bin/simple run test/ci/shell_exec.spl)' \
+  "test \"\$actual\" = 'test'"; do
+  grep -Fq -- "${required}" "${runtime_smoke}" || fail "Linux self-hosted smoke wiring missing: ${required}"
+done
+if grep -Eq 'continue-on-error:|\|\|[[:space:]]*true|bin/release/simple|target/bootstrap/simple' "${runtime_smoke}"; then
+  fail "Linux self-hosted smoke is optional or uses fallback tooling"
+fi
+llvm_diagnostics=.github/workflows/llvm-toolchain-diagnostics.yml
+for workflow in "${runtime_smoke}" "${llvm_diagnostics}"; do
+  [ "$(grep -Fc "'${workflow}'" "${multiplatform}")" -eq 2 ] || fail "portability contract event triggers missing: ${workflow}"
+done
+[ -f "${llvm_diagnostics}" ] || fail "LLVM toolchain diagnostics workflow missing"
+if grep -Eq 'bin/(release/)?simple|target/bootstrap/simple|name: simple-linux-llvm|continue-on-error:' "${llvm_diagnostics}"; then
+  fail "LLVM toolchain diagnostics use Simple release artifacts or suppress failures"
+fi
+sh scripts/check/check-llvm-cross-preflight-order.shs || fail "LLVM diagnostic preflight wiring"
 baremetal_workflow=.github/workflows/baremetal-tests.yml
-grep -Fq 'run: timeout 30s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --smoke' "${baremetal_workflow}" || fail "Cortex-M33 strict smoke wiring missing"
+for required in \
+  'run: sh test/01_unit/scripts/cortex_m33_runner_phase_test.shs' \
+  'run: sh scripts/ci/install-selfhost-linux-llvm.shs' \
+  'sh scripts/bootstrap/bootstrap-from-scratch.sh' \
+  '--stop-after-stage2' \
+  'SIMPLE_NO_STUB_FALLBACK: "1"' \
+  'timeout 180s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --build-only --smoke' \
+  'timeout 30s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --no-build --smoke' \
+  'set -euo pipefail' \
+  '[qemu-smoke] selftest=pass'; do
+  grep -Fq -- "${required}" "${baremetal_workflow}" || fail "Cortex-M33 strict smoke wiring missing: ${required}"
+done
 if grep -Eq 'continue-on-error:|\|\|[[:space:]]*true|^  (verify-qemu|x86-baremetal|x86_64-baremetal|arm64-baremetal|riscv32-baremetal|riscv64-baremetal|gdb-integration|summary):' "${baremetal_workflow}"; then
   fail "Cortex-M33 workflow contains legacy optional jobs"
 fi
@@ -1130,7 +1166,7 @@ for required in \
   'val bytes_left = CrossAnyArrayPolicy.Values(packed_bytes_left)' \
   'val bytes_right = CrossAnyArrayPolicy.Values(packed_bytes_right)' \
   'bytes_left == bytes_right' \
-  'extern fn rt_enum_id(value: Any) -> i64' \
+  'extern fn rt_enum_id<T>(value: T) -> i64' \
   'val left_value = CrossIdentityLeft.Same' \
   'val right_value = CrossIdentityRight.Same' \
   'val left = CrossIdentityBox.Wrapped(left_value)' \
@@ -1228,7 +1264,7 @@ grep -Fq 'int64_t  __simple_rt_string_char_code_at(int64_t string, int64_t index
 grep -Fq 'rejects a source definition of the compiler-reserved alias' test/01_unit/compiler/mir/text_builtin_rfind_lowering_spec.spl || fail "char_code_at reserved-alias regression missing"
 enum_eq_mir=src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
 for required in \
-  'fn local_enum_type_id(local: LocalId) -> i64:' \
+  'me local_enum_type_id(local: LocalId) -> i64:' \
   'bin_is_enum_eq = left_enum_type >= 0 and left_enum_type == right_enum_type' \
   'MirConstValue.Str("rt_native_eq")'; do
   grep -Fq -- "${required}" "${enum_eq_mir}" || fail "native enum equality lowering missing: ${required}"

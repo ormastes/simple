@@ -1,0 +1,129 @@
+"""Processing profiles and open route descriptors for STile / SOSIX execution.
+
+Each profile maps to a route descriptor (provider group + required capability
+strings + strict flag). Executor selection admits that route descriptor through
+`std.common.processing.backend_provider_admission` and dispatches on the
+admitted provider receipt identity instead of switching on the profile enum.
+"""
+
+enum ProcessingBackendProfile:
+    CpuReference
+    CudaHybrid
+    CudaStrict
+    VulkanHybrid
+    VulkanStrict
+
+enum ProcessingTileProducer:
+    Native
+    CutlassAot
+    TileLang
+
+# Provider groups / identities. Capability strings are checked against
+# `all_backend_provider_capability_names()` in `backend_provider_admission`.
+val PROCESSING_GROUP_CPU_REFERENCE = "tile-cpu-reference"
+val PROCESSING_GROUP_CUDA_NATIVE = "tile-cuda-native"
+val PROCESSING_GROUP_VULKAN_RING = "tile-vulkan-ring"
+
+# @allow(primitive_api) reason: `strict` records whether host fallback is forbidden for this route.
+struct ProcessingProfileRoute:
+    group: text
+    required_caps: [text]
+    strict: bool
+
+fn processing_backend_profile_parse(name: text) -> Result<ProcessingBackendProfile, text>:
+    val normalized = name.trim()
+    if normalized == "" or normalized == "default" or normalized == "cpu_reference":
+        return Ok(ProcessingBackendProfile.CpuReference)
+    if normalized == "cuda_hybrid":
+        return Ok(ProcessingBackendProfile.CudaHybrid)
+    if normalized == "cuda_strict":
+        return Ok(ProcessingBackendProfile.CudaStrict)
+    if normalized == "vulkan_hybrid":
+        return Ok(ProcessingBackendProfile.VulkanHybrid)
+    if normalized == "vulkan_strict":
+        return Ok(ProcessingBackendProfile.VulkanStrict)
+    Err("SPL-PROVIDER-ABI-001: backend-admission: unknown-backend-profile: " + normalized)
+
+fn processing_tile_producer_parse(name: text) -> Result<ProcessingTileProducer, text>:
+    val normalized = name.trim()
+    if normalized == "" or normalized == "default" or normalized == "native":
+        return Ok(ProcessingTileProducer.Native)
+    if normalized == "cutlass_aot":
+        return Ok(ProcessingTileProducer.CutlassAot)
+    if normalized == "tilelang":
+        return Ok(ProcessingTileProducer.TileLang)
+    Err("SPL-PROVIDER-ABI-001: backend-admission: unknown-producer: " + normalized)
+
+fn processing_tile_producer_name(producer: ProcessingTileProducer) -> text:
+    match producer:
+        case ProcessingTileProducer.Native: "native"
+        case ProcessingTileProducer.CutlassAot: "cutlass_aot"
+        case ProcessingTileProducer.TileLang: "tilelang"
+
+fn processing_tile_producer_required_capability(producer: ProcessingTileProducer) -> text:
+    match producer:
+        case ProcessingTileProducer.Native: "tile.route.portable"
+        case ProcessingTileProducer.CutlassAot: "tile.route.cutlass_aot"
+        case ProcessingTileProducer.TileLang: "tile.route.tilelang"
+
+fn processing_backend_profile_route(profile: ProcessingBackendProfile) -> ProcessingProfileRoute:
+    match profile:
+        case ProcessingBackendProfile.CpuReference:
+            ProcessingProfileRoute(group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false)
+        case ProcessingBackendProfile.CudaHybrid:
+            ProcessingProfileRoute(group: PROCESSING_GROUP_CUDA_NATIVE, required_caps: ["jit_execute", "cross_target"], strict: false)
+        case ProcessingBackendProfile.CudaStrict:
+            ProcessingProfileRoute(group: PROCESSING_GROUP_CUDA_NATIVE, required_caps: ["jit_execute", "cross_target"], strict: true)
+        case ProcessingBackendProfile.VulkanHybrid:
+            ProcessingProfileRoute(group: PROCESSING_GROUP_VULKAN_RING, required_caps: ["jit_execute", "cross_target"], strict: false)
+        case ProcessingBackendProfile.VulkanStrict:
+            ProcessingProfileRoute(group: PROCESSING_GROUP_VULKAN_RING, required_caps: ["jit_execute", "cross_target"], strict: true)
+
+fn processing_tile_producer_route(profile: ProcessingBackendProfile,
+        producer: ProcessingTileProducer, toolchain_lock: text) -> Result<ProcessingProfileRoute, text>:
+    val base = processing_backend_profile_route(profile)
+    match producer:
+        case ProcessingTileProducer.Native:
+            Ok(base)
+        case ProcessingTileProducer.CutlassAot:
+            if profile == ProcessingBackendProfile.CpuReference or processing_backend_uses_vulkan_ring(profile):
+                return Err("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile-cutlass-aot: tile.route.cutlass_aot (requires CUDA profile)")
+            if toolchain_lock.trim() == "":
+                return Err("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile-cutlass-aot: tile.route.cutlass_aot (toolchain_lock absent)")
+            Ok(ProcessingProfileRoute(
+                group: PROCESSING_GROUP_CUDA_NATIVE,
+                required_caps: ["jit_execute", "cross_target", "tile.route.cutlass_aot"],
+                strict: true
+            ))
+        case ProcessingTileProducer.TileLang:
+            if profile == ProcessingBackendProfile.CpuReference:
+                return Err("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile-tilelang: tile.route.tilelang (requires GPU profile)")
+            if toolchain_lock.trim() == "":
+                return Err("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile-tilelang: tile.route.tilelang (toolchain_lock absent)")
+            Ok(ProcessingProfileRoute(
+                group: base.group,
+                required_caps: ["jit_execute", "cross_target", "tile.route.tilelang"],
+                strict: true
+            ))
+
+# @allow(primitive_api) reason: Routes with strict=true, tile.hw.*, or non-portable tile.route.* must fail closed.
+fn processing_route_is_strict_or_hw_specific(route: ProcessingProfileRoute) -> bool:
+    if route.strict:
+        return true
+    for cap in route.required_caps:
+        if cap.starts_with("tile.hw."):
+            return true
+        if cap.starts_with("tile.route.") and cap != "tile.route.portable":
+            return true
+    false
+
+# @allow(primitive_api) reason: Compatibility helper delegating through route group rather than enum branching.
+fn processing_backend_uses_vulkan_ring(profile: ProcessingBackendProfile) -> bool:
+    processing_backend_profile_route(profile).group == PROCESSING_GROUP_VULKAN_RING
+
+export ProcessingBackendProfile, ProcessingTileProducer, ProcessingProfileRoute,
+    processing_backend_profile_parse, processing_tile_producer_parse,
+    processing_tile_producer_name, processing_tile_producer_required_capability,
+    processing_backend_profile_route, processing_tile_producer_route,
+    processing_route_is_strict_or_hw_specific, processing_backend_uses_vulkan_ring,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING

@@ -2,10 +2,12 @@ name: Runtime File Copy Mode
 
 on:
   pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
     branches: [main, master, develop, 'release/**']
     paths:
       - '.github/workflows/runtime-file-copy-mode.yml'
       - 'scripts/check/check-runtime-file-copy-mode.shs'
+      - 'scripts/check/check-bootstrap-owner-fixtures.shs'
       - 'scripts/check/check-baremetal-runtime-bool.shs'
       - 'examples/09_embedded/simple_os/arch/**'
       - 'test/01_unit/os/libc/simpleos_baremetal_runtime_bool_test.c'
@@ -16,6 +18,7 @@ on:
     paths:
       - '.github/workflows/runtime-file-copy-mode.yml'
       - 'scripts/check/check-runtime-file-copy-mode.shs'
+      - 'scripts/check/check-bootstrap-owner-fixtures.shs'
       - 'scripts/check/check-baremetal-runtime-bool.shs'
       - 'examples/09_embedded/simple_os/arch/**'
       - 'test/01_unit/os/libc/simpleos_baremetal_runtime_bool_test.c'
@@ -32,6 +35,7 @@ concurrency:
 
 jobs:
   runtime-file-copy-mode:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -40,13 +44,40 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/check
+            scripts/lib
             src/runtime
           sparse-checkout-cone-mode: true
+      - name: Execute the bare-metal atomic slot owner on the Linux host
+        shell: sh
+        run: |
+          output="$RUNNER_TEMP/atomic-slot-owner-selfcheck"
+          cc -std=c11 -O2 src/runtime/test/rt_atomic_slot_owner_selfcheck.c -o "$output"
+          "$output"
+
+      - name: Execute the snapshot-link owner on the Linux host
+        shell: sh
+        run: |
+          set -eu
+          output="$RUNNER_TEMP/snapshot-links-selfcheck"
+          cc -std=gnu11 -O2 -ffunction-sections -fdata-sections \
+            -I src/runtime -I src/runtime/platform -Wl,--gc-sections \
+            src/runtime/test/runtime_snapshot_links_selfcheck.c -o "$output"
+          TMPDIR="$RUNNER_TEMP" timeout --kill-after=2s 30s "$output"
+          printf '%s\n' 'PASS: snapshot-link selfcheck'
+
       - name: Copy, publish, and execute through both C runtime providers
         shell: sh
         run: sh scripts/check/check-runtime-file-copy-mode.shs
 
+      - name: Bootstrap SDL core pixel adapters
+        shell: sh
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq --no-install-recommends libsdl2-2.0-0
+          sh scripts/check/check-bootstrap-owner-fixtures.shs --sdl-core
+
   baremetal-runtime-bool:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -55,6 +86,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/check
+            scripts/lib
             examples/09_embedded/simple_os/arch
             test/01_unit/os/libc
             test/fixtures/runtime/baremetal_tagged_bool_repro

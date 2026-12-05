@@ -1,0 +1,216 @@
+#!/bin/sh
+# Optional SM121 CUTLASS images. The default runtime build does not invoke this recipe.
+set -eu
+
+fail() { printf 'build_simple_cutlass_aot: %s\n' "$*" >&2; exit 1; }
+
+export_mode=standalone
+case "${1:-}" in
+    --sffi-provider) export_mode=sffi-provider; shift ;;
+    --sffi-provider-relu) export_mode=sffi-provider-relu; shift ;;
+esac
+[ "$#" -eq 3 ] || fail "usage: $0 [--sffi-provider|--sffi-provider-relu] CUTLASS_CHECKOUT CUDA_TOOLKIT NEW_OUTPUT_DIRECTORY"
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+[ "$(host_os):$(host_arch)" = "linux:aarch64" ] || fail "the qualified producer requires Linux AArch64"
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+source_dir="$repo/src/runtime/sffi/cutlass_aot"
+cutlass=$1
+cuda=$2
+case "$cuda" in /*) ;; *) cuda="$(pwd)/$cuda" ;; esac
+output=$3
+nvcc="$cuda/bin/nvcc"
+cuobjdump="$cuda/bin/cuobjdump"
+cxx=/usr/bin/g++
+artifact=libsimple_cutlass_sm121_aot_v1.so
+source_file=simple_cutlass_aot_v1.cu
+map_file=symbols.map
+inspect_symbol=simple_cutlass_gemm_inspect_v1
+submit_symbol=simple_cutlass_gemm_submit_v1
+symbol_version=SIMPLE_CUTLASS_AOT_1.0
+cutlass_commit=4faf1a1568cf1e4ad8ff71846a13e16f2a6a6f6b
+cutlass_include_tree=47e73f686caf947b8a7fba00f65809728695c574
+source_sha=a3677c9fe47b8bbd8251807f80f900afefe4182e8f9f4e68f0bb4abc7656f16f
+header_sha=f590cb752e5d52a45ebe190f27de842147b111c1f47a2e3dcd2e08bbfa016e17
+exports_sha=75ce7e98e751783a6012c0a1198d4a5c0c94229d5a7932e4b8564267a387e971
+nvcc_sha=fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1
+cxx_sha=fc02363794280f404c6ca6f5da1c8fe469be902e9de140d35d8573bb3393f53b
+cuobjdump_sha=b73eed3404e7a2f73f4c5dc30b895876ca42d26be58011b7a1029a4542f011c2
+artifact_sha=a9aeb69982b5573cb1b882db0c514c8700eceb1a5afd224fc31a8fa9bdec72d0
+random_seed=simple-cutlass-aot-v1-sm121
+staging_path=/tmp/simple-cutlass-sm121-aot-v1-build
+
+set --
+if [ "$export_mode" = sffi-provider ]; then
+    artifact=libsimple_cutlass_sm121_sffi_v1.so
+    artifact_sha=032cadac60ec7bbf25b4c0f83bbf46d636bc2c7aadc1fe1d58aa48d6942a4d06
+    random_seed=simple-cutlass-sffi-v1-sm121
+    staging_path=/tmp/simple-cutlass-sm121-sffi-v1-build
+    map_file=sffi_symbols.map
+    exports_sha=26ac424a7bdc0febd09bd047eab3502b2e891ebb9e9946d9dd93d5284934ca65
+    inspect_symbol=rt_tile_aot_gemm_inspect_v1
+    submit_symbol=rt_tile_aot_gemm_submit_v1
+    symbol_version=SIMPLE_TILE_AOT_1.0
+    # Rename the C-linkage declarations and definitions from the same ABI source.
+    set -- "-Dsimple_cutlass_gemm_inspect_v1=$inspect_symbol" \
+        "-Dsimple_cutlass_gemm_submit_v1=$submit_symbol"
+elif [ "$export_mode" = sffi-provider-relu ]; then
+    artifact=libsimple_cutlass_sm121_sffi_relu_v1.so
+    artifact_sha=f0041259b8c4c108e8b60f6cefbeec148b65ac749533d1c1f5e3e6edb08d2d26
+    source_file=simple_cutlass_aot_relu_v1.cu
+    source_sha=797260981d8f2c080c7878c5b2a65fce7d6cd37dbda396cffee43da439cbfcf6
+    relu_header_sha=672c104645f5ca4168fc17d937f903075dcacba2d40820e821328cfd296e973d
+    random_seed=simple-cutlass-sffi-relu-v1-sm121
+    staging_path=/tmp/simple-cutlass-sm121-sffi-relu-v1-build
+    map_file=sffi_relu_symbols.map
+    exports_sha=c5c67856b83483cba80ca7a497b693dd4e5f04fe2708b34b901f176949fc1905
+    inspect_symbol=rt_tile_aot_gemm_inspect_v1
+    submit_symbol=rt_tile_aot_gemm_submit_v1
+    relu_inspect_symbol=rt_tile_aot_gemm_relu_inspect_v1
+    relu_submit_symbol=rt_tile_aot_gemm_relu_submit_v1
+    symbol_version=SIMPLE_TILE_AOT_1.0
+fi
+
+check_digest() {
+    [ -f "$1" ] || fail "missing $1"
+    digest=$(host_sha256_file "$1" 2>/dev/null) || fail "cannot hash $1"
+    [ "${digest%% *}" = "$2" ] || fail "unqualified SHA-256 for $1"
+}
+
+check_digest "$source_dir/$source_file" "$source_sha"
+check_digest "$source_dir/simple_cutlass_aot_v1.h" "$header_sha"
+if [ "$export_mode" = sffi-provider-relu ]; then
+    check_digest "$source_dir/simple_cutlass_aot_relu_v1.h" "$relu_header_sha"
+fi
+check_digest "$source_dir/$map_file" "$exports_sha"
+check_digest "$nvcc" "$nvcc_sha"
+check_digest "$cxx" "$cxx_sha"
+check_digest "$cuobjdump" "$cuobjdump_sha"
+
+# Archive the local commit rather than using the mutable checkout headers.
+export GIT_NO_LAZY_FETCH=1
+tree=$(git --no-replace-objects -C "$cutlass" rev-parse "$cutlass_commit:include") ||
+    fail "the pinned CUTLASS commit is unavailable locally"
+[ "$tree" = "$cutlass_include_tree" ] || fail "incorrect CUTLASS include tree"
+[ ! -e "$output" ] && [ ! -L "$output" ] || fail "output directory already exists"
+parent=$(dirname -- "$output")
+mkdir -p -- "$parent"
+scratch=$(mktemp -d "$parent/.cutlass-aot.XXXXXX")
+build_root=
+cleanup() {
+    if [ -n "$build_root" ]; then rm -r -- "$build_root"; fi
+    rm -r -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# NVCC records the staging path in internal symbols. A fresh, exclusive
+# directory at a fixed path and stable intermediate names reproduce the image.
+mkdir -m 700 -- "$staging_path" || fail "the fixed NVCC staging path is occupied"
+build_root=$staging_path
+mkdir -- "$build_root/source" "$build_root/cutlass" "$build_root/intermediates" "$scratch/bundle"
+cp -- "$source_dir/$source_file" "$source_dir/simple_cutlass_aot_v1.h" \
+    "$source_dir/$map_file" "$build_root/source/"
+if [ "$export_mode" = sffi-provider-relu ]; then
+    cp -- "$source_dir/simple_cutlass_aot_relu_v1.h" "$build_root/source/"
+fi
+git --no-replace-objects -C "$cutlass" -c protocol.allow=never archive "$cutlass_commit" include > "$scratch/include.tar"
+tar -xf "$scratch/include.tar" -C "$build_root/cutlass"
+
+unset NVCC_APPEND_FLAGS NVCC_PREPEND_FLAGS
+(
+    cd "$build_root"
+    "$nvcc" --compiler-bindir "$cxx" --threads 1 --split-compile 1 --std=c++17 -O2 \
+        --frandom-seed "$random_seed" --keep --keep-dir intermediates \
+        --generate-code arch=compute_121,code=sm_121 --cudart=shared --shared \
+        -Xcompiler -fPIC,-fvisibility=hidden -Xlinker "--version-script=source/$map_file" "$@" \
+        --include-path cutlass/include -lcuda -o "$artifact" "source/$source_file"
+)
+image="$build_root/$artifact"
+check_digest "$image" "$artifact_sha"
+
+LC_ALL=C readelf -h "$image" > "$scratch/host"
+grep -Eq 'Type:[[:space:]]+DYN' "$scratch/host" || fail "expected an ELF shared object"
+grep -Eq 'Machine:[[:space:]]+AArch64' "$scratch/host" || fail "expected an AArch64 artifact"
+LC_ALL=C nm -D --defined-only "$image" > "$scratch/exports"
+exports=$(awk '$2 == "T" {print $3}' "$scratch/exports" | sort)
+expected_exports="$inspect_symbol@@$symbol_version
+$submit_symbol@@$symbol_version"
+if [ "$export_mode" = sffi-provider-relu ]; then
+    expected_exports="$inspect_symbol@@$symbol_version
+$relu_inspect_symbol@@$symbol_version
+$relu_submit_symbol@@$symbol_version
+$submit_symbol@@$symbol_version"
+fi
+[ "$exports" = "$expected_exports" ] || fail "unexpected public ABI exports"
+if [ "$export_mode" != standalone ]; then
+    LC_ALL=C readelf -d "$image" > "$scratch/dynamic"
+    if grep -Eq '\((RPATH|RUNPATH)\)' "$scratch/dynamic"; then
+        fail "unexpected runtime library search path"
+    fi
+    dependencies=$(awk -F'[][]' '/\(NEEDED\)/ {print $2}' "$scratch/dynamic" | LC_ALL=C sort)
+    [ "$dependencies" = "ld-linux-aarch64.so.1
+libc.so.6
+libcuda.so.1
+libcudart.so.13
+libgcc_s.so.1
+libstdc++.so.6" ] || fail "unexpected SFFI image dependencies"
+fi
+"$cuobjdump" --list-elf "$image" > "$scratch/targets"
+awk '/^ELF file/ { count++; if ($0 !~ /\.sm_121\.cubin$/) exit 1 } END { if (count != 2) exit 1 }' \
+    "$scratch/targets" || fail "expected exactly two SM121 cubins"
+"$cuobjdump" --dump-sass "$image" > "$scratch/sass"
+if [ "$export_mode" = sffi-provider-relu ]; then
+    grep -q 'FFMA ' "$scratch/sass" || fail "missing FP32 multiply-accumulate instruction"
+    grep -q 'FMNMX\.NAN ' "$scratch/sass" || fail "missing ReLU maximum instruction"
+else
+    grep -q 'HMMA\.16816\.F32' "$scratch/sass" || fail "missing qualified tensor instruction"
+fi
+"$cuobjdump" --all-fatbin --list-ptx "$image" > "$scratch/ptx" 2>&1 || true
+grep -Fq 'No PTX file found' "$scratch/ptx" || fail "expected no PTX payload"
+
+cp -- "$image" "$scratch/bundle/$artifact"
+cat > "$scratch/bundle/production.sdn" <<RECEIPT
+schema: 1
+scope: "Offline compilation and artifact inspection"
+cutlass_commit: "$cutlass_commit"
+cutlass_include_tree: "$cutlass_include_tree"
+nvcc: "13.0.88"
+nvcc_sha256: "$nvcc_sha"
+host_cxx_sha256: "$cxx_sha"
+cuobjdump_sha256: "$cuobjdump_sha"
+source_sha256: "$source_sha"
+header_sha256: "$header_sha"
+exports_sha256: "$exports_sha"
+host: "Linux AArch64"
+nvcc_random_seed: "$random_seed"
+nvcc_staging_path: "$staging_path"
+device_target: "sm_121"
+embedded_ptx: false
+artifact: "$artifact"
+artifact_sha256: "$artifact_sha"
+RECEIPT
+if [ "$export_mode" = sffi-provider ]; then
+    cat >> "$scratch/bundle/production.sdn" <<RECEIPT
+export_mode: "$export_mode"
+symbol_version: "$symbol_version"
+exports: ["$inspect_symbol", "$submit_symbol"]
+elf_needed: ["ld-linux-aarch64.so.1", "libc.so.6", "libcuda.so.1", "libcudart.so.13", "libgcc_s.so.1", "libstdc++.so.6"]
+RECEIPT
+elif [ "$export_mode" = sffi-provider-relu ]; then
+    cat >> "$scratch/bundle/production.sdn" <<RECEIPT
+export_mode: "$export_mode"
+symbol_version: "$symbol_version"
+exports: ["$inspect_symbol", "$relu_inspect_symbol", "$relu_submit_symbol", "$submit_symbol"]
+relu_header_sha256: "$relu_header_sha"
+threadblock_shape: [64, 64, 32]
+warp_shape: [8, 64, 32]
+operand_alignment_elements: 1
+elf_needed: ["ld-linux-aarch64.so.1", "libc.so.6", "libcuda.so.1", "libcudart.so.13", "libgcc_s.so.1", "libstdc++.so.6"]
+RECEIPT
+fi
+
+mv -nT -- "$scratch/bundle" "$output"
+[ ! -e "$scratch/bundle" ] || fail "output directory appeared during build"
+printf 'Built the pinned CUTLASS image at %s/%s\n' "$output" "$artifact"

@@ -1,0 +1,117 @@
+"""CuTe AOT & cuBLAS Tile AOT adapter descriptors (PL5, host-neutral).
+
+Matches fixed-shape 5x3x1 CuTe AOT (`src/runtime/sffi/cute_aot/simple_cute_aot_v1.cpp`)
+and cuBLASLt Tile AOT (`src/runtime/sffi/cublas_tile_aot/simple_cublas_tile_aot_v1.h`)
+contracts through PL0 capability admission without invoking CUDA or hardware.
+"""
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, processing_tile_gemm_validate
+}
+
+pub val CUTE_AOT_PROVIDER_GROUP: text = "tile_cute_aot"
+pub val CUBLAS_TILE_AOT_PROVIDER_GROUP: text = "tile_cublas_tile_aot"
+
+# @allow(primitive_api) reason: Fixed qualified geometry from simple_cute_aot_v1.cpp.
+pub val CUTE_FIXED_ROWS: i64 = 5
+# @allow(primitive_api) reason: Fixed qualified geometry from simple_cute_aot_v1.cpp.
+pub val CUTE_FIXED_COLS: i64 = 3
+# @allow(primitive_api) reason: Fixed qualified geometry from simple_cute_aot_v1.cpp.
+pub val CUTE_FIXED_INNER: i64 = 1
+# @allow(primitive_api) reason: Matches SIMPLE_CUBLAS_TILE_PRIVATE_PLAIN_WORKSPACE_BYTES_V1.
+pub val CUBLAS_TILE_PLAIN_PRIVATE_WORKSPACE_BYTES: i64 = 33554432
+
+# @allow(primitive_api) reason: Plain AOT binding summary matching signed Tile AOT ABI.
+pub struct CuteAotMatch:
+    provider_group: text
+    inspect_symbol: text
+    submit_symbol: text
+    relu: bool
+    m: i64
+    n: i64
+    k: i64
+    threads_per_block: i64
+    workspace_bytes: i64
+    required_capabilities: [text]
+
+pub fn cute_aot_required_capabilities() -> [text]:
+    [
+        "tile.op.gemm",
+        "tile.dtype.f16f32",
+        "tile.layout.row_major",
+        "tile.route.cute_aot",
+        "tile.hw.sm121"
+    ]
+
+pub fn cublas_tile_aot_required_capabilities() -> [text]:
+    [
+        "tile.op.gemm",
+        "tile.dtype.f16f32",
+        "tile.layout.row_major",
+        "tile.route.cublas_tile_aot",
+        "tile.hw.sm121"
+    ]
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cute_aot_admit_descriptor(d: BackendProviderDescriptor, expected_abi: i64, host_triple: text) -> text:
+    if d.group != CUTE_AOT_PROVIDER_GROUP:
+        return "SPL-PROVIDER-ABI-001: provider-not-selected: " + CUTE_AOT_PROVIDER_GROUP + ": descriptor group " + d.group
+    admit_backend_provider_abi(d, expected_abi, host_triple, cute_aot_required_capabilities())
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cublas_tile_aot_admit_descriptor(d: BackendProviderDescriptor, expected_abi: i64, host_triple: text) -> text:
+    if d.group != CUBLAS_TILE_AOT_PROVIDER_GROUP:
+        return "SPL-PROVIDER-ABI-001: provider-not-selected: " + CUBLAS_TILE_AOT_PROVIDER_GROUP + ": descriptor group " + d.group
+    admit_backend_provider_abi(d, expected_abi, host_triple, cublas_tile_aot_required_capabilities())
+
+fn _is_compact_row_major(ir: ProcessingTileGemmIr) -> bool:
+    if ir.left.offset != 0 or ir.right.offset != 0:
+        return false
+    if ir.left.column_stride != 1 or ir.right.column_stride != 1:
+        return false
+    if ir.left.row_stride != ir.left.cols or ir.right.row_stride != ir.right.cols:
+        return false
+    true
+
+pub fn cute_aot_match_gemm(ir: ProcessingTileGemmIr, input_dtype: text, output_dtype: text) -> Result<CuteAotMatch, text>:
+    """Match the fixed 5x3x1 f16->f32 CuTe AOT producer; reject all other shapes/dtypes."""
+    val checked = processing_tile_gemm_validate(ir)
+    if not checked.valid:
+        return Err("cute-aot: " + checked.reason)
+    if input_dtype != "f16" or output_dtype != "f32":
+        return Err("cute-aot: unsupported-dtype: " + input_dtype + "->" + output_dtype)
+    if not _is_compact_row_major(ir):
+        return Err("cute-aot: unsupported-noncompact-layout")
+    if ir.left.rows != CUTE_FIXED_ROWS or ir.right.cols != CUTE_FIXED_COLS or ir.left.cols != CUTE_FIXED_INNER:
+        return Err("cute-aot: unsupported-fixed-shape: expected 5x3x1")
+    val inspect_sym = if ir.relu: "rt_tile_aot_gemm_relu_inspect_v1" else: "rt_tile_aot_gemm_inspect_v1"
+    val submit_sym = if ir.relu: "rt_tile_aot_gemm_relu_submit_v1" else: "rt_tile_aot_gemm_submit_v1"
+    Ok(CuteAotMatch(
+        provider_group: CUTE_AOT_PROVIDER_GROUP,
+        inspect_symbol: inspect_sym,
+        submit_symbol: submit_sym,
+        relu: ir.relu,
+        m: CUTE_FIXED_ROWS,
+        n: CUTE_FIXED_COLS,
+        k: CUTE_FIXED_INNER,
+        threads_per_block: 128,
+        workspace_bytes: 0,
+        required_capabilities: cute_aot_required_capabilities()
+    ))
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cute_aot_match_admitted(
+    ir: ProcessingTileGemmIr,
+    input_dtype: text,
+    output_dtype: text,
+    d: BackendProviderDescriptor,
+    expected_abi: i64,
+    host_triple: text
+) -> Result<CuteAotMatch, text>:
+    val refusal = cute_aot_admit_descriptor(d, expected_abi, host_triple)
+    if refusal != "":
+        return Err(refusal)
+    cute_aot_match_gemm(ir, input_dtype, output_dtype)

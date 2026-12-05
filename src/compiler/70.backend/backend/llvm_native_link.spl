@@ -7,12 +7,13 @@ use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, hosted_
 use compiler.backend.llvm_native_link_orchestrator.{link_llvm_native_with_receipt_v2 as orchestrator_link_with_receipt_v2}
 use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols}
-use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
 use compiler.backend.llvm_capability.{find_nm_portable}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_WEAK_EXTERNAL}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
-use std.platform.{is_macos}
-use std.nogc_sync_mut.io_runtime.{process_run, file_exists}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_result}
 
 # ---------------------------------------------------------------------------
 # Hosted-lane extern-fabrication fence
@@ -44,7 +45,7 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists}
 # Platform blindness, measured 2026-09-18 on macOS: Mach-O `nm -S` reports
 # EVERY size as zero ("warning: sizes with --print-size for Mach-O files are
 # always zero"), so on Darwin a zero size does not distinguish fabricated from
-# real. `sizes_meaningful = not is_macos()` encodes exactly that: on Darwin
+# real. `sizes_meaningful = not (host_os() == "macos")` encodes exactly that: on Darwin
 # only a genuinely ABSENT size column accuses (the seed's `!has_size`
 # predicate), which makes the Darwin guard inert-but-harmless, mirroring the
 # seed guard's behavior on a platform whose nm cannot answer the question.
@@ -120,19 +121,46 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
     val cc = find_c_compiler()
     if cc != "" and _is_msvc_cc(cc):
         return Ok(true)
-    val nm = find_nm_portable()
-    if nm == "":
-        return Ok(true)
-    val sizes_meaningful = not is_macos()
+    val sizes_meaningful = not (host_os() == "macos")
+    var nm = ""
+    var nm_probed = false
     var fabricated: [text] = []
     for obj in user_objects:
         if obj == "" or not file_exists(obj):
             continue
-        val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
-        if nm_code != 0 or nm_out.trim() == "":
-            continue
-        for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
-            fabricated.push("{name} (weak empty definition in {obj})")
+        match simpleos_elf_weak_empty_names_v1(obj):
+            case Some(weak_names):
+                for weak_name in weak_names:
+                    fabricated.push("{weak_name} (weak empty definition in {obj})")
+            case None:
+                var coff_clean = false
+                match file_read_bytes_result(obj):
+                    case Ok(obj_bytes):
+                        match coff_scan_symbols_only(obj_bytes):
+                            case Ok(coff_syms):
+                                var has_weak = false
+                                for csym in coff_syms:
+                                    if csym.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+                                        has_weak = true
+                                        break
+                                if not has_weak:
+                                    coff_clean = true
+                            case Err(_):
+                                ()
+                    case Err(_):
+                        ()
+                if coff_clean:
+                    continue
+                if not nm_probed:
+                    nm = find_nm_portable()
+                    nm_probed = true
+                if nm == "":
+                    continue
+                val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
+                if nm_code != 0 or nm_out.trim() == "":
+                    continue
+                for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
+                    fabricated.push("{name} (weak empty definition in {obj})")
     if fabricated.len() == 0:
         return Ok(true)
     fabricated.sort()

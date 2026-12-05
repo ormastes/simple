@@ -1,0 +1,216 @@
+# Cross-language peer-ratio receipt reader.
+#
+# Reads the pipe-table SDN receipts written by the perf harnesses
+#   cross-language-suite-v1        test/05_perf/cross_language_suite/run_suite.shs
+#   cross-language-full-matrix-v1  scripts/check/profile-cross-language-full-matrix.shs
+#   interp-jit-vs-bun-python-v1    scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs
+# and answers ratio questions in integer per-mille. Every reason a ratio cannot
+# be trusted is a named error string; a ratio is never silently 0.
+#
+# Sibling of perf_joint_compare_v1 (simulation_profile.spl): that compares one
+# binary against itself over time; this compares Simple against peer languages
+# inside one receipt.
+
+@allow(primitive_api)  # receipt wire values: p50 in microseconds, peak RSS in KiB, as the harnesses write them
+pub struct PeerRow:
+    workload: text
+    lang: text
+    phase: text
+    status: text
+    p50_us: i64
+    peak_rss_kib: i64
+    checksum: text
+
+pub struct PeerHeader:
+    key: text
+    value: text
+
+pub struct PeerReceipt:
+    schema: text
+    error: text
+    headers: [PeerHeader]
+    rows: [PeerRow]
+
+@allow(primitive_api)  # integer per-mille ratio and the two raw receipt values it was computed from
+pub struct PeerRatio:
+    error: text
+    peer: text
+    permille: i64
+    simple_value: i64
+    peer_value: i64
+
+fn peer_unquote(s: text) -> text:
+    val t = s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t[1:t.len() - 1]
+    t
+
+# Non-negative decimal; -1 for anything that is not all digits.
+@allow(primitive_api)  # decimal receipt field to count; -1 marks a non-numeric field
+pub fn peer_parse_i64(s: text) -> i64:
+    val t = s.trim()
+    if t.len() == 0:
+        return -1
+    var acc: i64 = 0
+    for ch in t:
+        val d = "0123456789".index_of(ch)
+        if d < 0:
+            return -1
+        acc = acc * 10 + d
+    acc
+
+pub fn peer_split_row(line: text) -> [text]:
+    var fields: [text] = []
+    var cur = ""
+    var in_quotes = false
+    for ch in line:
+        if ch == "\"":
+            in_quotes = not in_quotes
+            cur = cur + ch
+        elif ch == "#" and not in_quotes:
+            break
+        elif ch == "," and not in_quotes:
+            fields.push(peer_unquote(cur))
+            cur = ""
+        else:
+            cur = cur + ch
+    fields.push(peer_unquote(cur))
+    fields
+
+# Rows of the table `<name> |col, ...|`, each split into unquoted fields.
+pub fn peer_table_rows(content: text, name: text) -> [[text]]:
+    var out: [[text]] = []
+    var inside = false
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.ends_with("|") and line.contains(" |"):
+            inside = line.starts_with(name + " |")
+            continue
+        if not raw.starts_with(" "):
+            inside = false
+            continue
+        if inside:
+            out.push(peer_split_row(line))
+    out
+
+fn peer_schema_known(schema: text) -> bool:
+    schema == "cross-language-suite-v1" or schema == "cross-language-full-matrix-v1" or schema == "interp-jit-vs-bun-python-v1"
+
+pub fn peer_receipt_parse(content: text) -> PeerReceipt:
+    var headers: [PeerHeader] = []
+    var schema = ""
+    for raw in content.split("\n"):
+        if raw.starts_with(" ") or raw.starts_with("#"):
+            continue
+        val line = raw.trim()
+        val colon = line.index_of(":")
+        if colon <= 0 or line.ends_with("|"):
+            continue
+        val key = line[0:colon].trim()
+        val value = peer_unquote(line[colon + 1:])
+        if key == "schema":
+            schema = value
+        headers.push(PeerHeader(key: key, value: value))
+    var rows: [PeerRow] = []
+    if schema == "":
+        return PeerReceipt(schema: "", error: "missing-schema", headers: headers, rows: rows)
+    if not peer_schema_known(schema):
+        return PeerReceipt(schema: schema, error: "unknown-schema:" + schema, headers: headers, rows: rows)
+    for f in peer_table_rows(content, "metrics"):
+        if schema == "cross-language-suite-v1":
+            if f.len() < 10:
+                return PeerReceipt(schema: schema, error: "short-row:" + f.len().to_string(), headers: headers, rows: rows)
+            rows.push(PeerRow(workload: f[0], lang: f[1], phase: "", status: f[2],
+                p50_us: peer_parse_i64(f[4]), peak_rss_kib: peer_parse_i64(f[6]),
+                checksum: f[8]))
+        elif schema == "cross-language-full-matrix-v1":
+            if f.len() < 13:
+                return PeerReceipt(schema: schema, error: "short-row:" + f.len().to_string(), headers: headers, rows: rows)
+            rows.push(PeerRow(workload: f[0], lang: f[1], phase: f[2], status: f[3],
+                p50_us: peer_parse_i64(f[6]), peak_rss_kib: peer_parse_i64(f[8]),
+                checksum: f[11]))
+        else:
+            if f.len() < 15:
+                return PeerReceipt(schema: schema, error: "short-row:" + f.len().to_string(), headers: headers, rows: rows)
+            rows.push(PeerRow(workload: f[0], lang: f[1], phase: f[2], status: f[3],
+                p50_us: peer_parse_i64(f[6]), peak_rss_kib: peer_parse_i64(f[8]),
+                checksum: f[13]))
+    if rows.len() == 0:
+        return PeerReceipt(schema: schema, error: "no-metric-rows", headers: headers, rows: rows)
+    PeerReceipt(schema: schema, error: "", headers: headers, rows: rows)
+
+pub fn peer_receipt_header(r: PeerReceipt, key: text) -> text:
+    for h in r.headers:
+        if h.key == key:
+            return h.value
+    ""
+
+# "" when the receipt names the Simple binary and a clang C compiler.
+pub fn peer_provenance_error(r: PeerReceipt) -> text:
+    for key in ["cc_path", "cc_kind", "simple_sha256", "simple_admission"]:
+        if peer_receipt_header(r, key) == "":
+            return "missing-provenance:" + key
+    val kind = peer_receipt_header(r, "cc_kind")
+    if kind == "gcc":
+        return "gcc-c-peer"
+    if kind != "clang":
+        return "unknown-c-peer-kind:" + kind
+    ""
+
+pub fn peer_rows_for(r: PeerReceipt, workload: text, lang: text, phase: text) -> [PeerRow]:
+    var out: [PeerRow] = []
+    for row in r.rows:
+        if row.workload == workload and row.lang == lang and (phase == "" or row.phase == phase):
+            out.push(row)
+    out
+
+fn peer_ratio_error(error: text, peer: text) -> PeerRatio:
+    PeerRatio(error: error, peer: peer, permille: -1, simple_value: -1, peer_value: -1)
+
+fn peer_ratio_metric(r: PeerReceipt, workload: text, lang: text, peer: text, phase: text, rss: bool) -> PeerRatio:
+    if r.error != "":
+        return peer_ratio_error("bad-receipt:" + r.error, peer)
+    val mine = peer_rows_for(r, workload, lang, phase)
+    if mine.len() == 0:
+        return peer_ratio_error("missing-row:" + workload + "/" + lang, peer)
+    val theirs = peer_rows_for(r, workload, peer, phase)
+    if theirs.len() == 0:
+        return peer_ratio_error("missing-row:" + workload + "/" + peer, peer)
+    val a = mine[0]
+    val b = theirs[0]
+    if a.status != "complete":
+        return peer_ratio_error("row-not-complete:" + workload + "/" + lang + "=" + a.status, peer)
+    if b.status != "complete":
+        return peer_ratio_error("row-not-complete:" + workload + "/" + peer + "=" + b.status, peer)
+    if a.checksum != b.checksum:
+        return peer_ratio_error("checksum-mismatch:" + workload + "/" + peer, peer)
+    var av = a.p50_us
+    var bv = b.p50_us
+    if rss:
+        av = a.peak_rss_kib
+        bv = b.peak_rss_kib
+    if av <= 0:
+        return peer_ratio_error("invalid-sample:" + workload + "/" + lang, peer)
+    if bv <= 0:
+        return peer_ratio_error("invalid-sample:" + workload + "/" + peer, peer)
+    PeerRatio(error: "", peer: peer, permille: (av * 1000) / bv, simple_value: av, peer_value: bv)
+
+pub fn peer_ratio_p50(r: PeerReceipt, workload: text, lang: text, peer: text, phase: text) -> PeerRatio:
+    peer_ratio_metric(r, workload, lang, peer, phase, false)
+
+pub fn peer_ratio_rss(r: PeerReceipt, workload: text, lang: text, peer: text, phase: text) -> PeerRatio:
+    peer_ratio_metric(r, workload, lang, peer, phase, true)
+
+# Ratio against the fastest peer of `peers` that has a usable row. A checksum
+# mismatch on any listed peer is reported, never skipped.
+pub fn peer_best_ratio(r: PeerReceipt, workload: text, lang: text, peers: [text], phase: text) -> PeerRatio:
+    var best = peer_ratio_error("no-peer-available:" + workload, "")
+    for peer in peers:
+        val ratio = peer_ratio_p50(r, workload, lang, peer, phase)
+        if ratio.error.starts_with("checksum-mismatch") or ratio.error.starts_with("invalid-sample:" + workload + "/" + lang):
+            return ratio
+        if ratio.error == "" and (best.error != "" or ratio.peer_value < best.peer_value):
+            best = ratio
+    best

@@ -1,0 +1,791 @@
+#![allow(primitive_api)] # Pure SOSIX mobile capability contracts use scalar IDs, timestamps, counts, and budgets
+# Pure Mobile SOSIX Capability Contracts
+#
+# Platform-independent capability, storage, clipboard, file-picker, haptic,
+# accessibility, back-stack, and performance-budget contracts for Android, iOS,
+# and SimpleOS mobile UI shells.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+# ============================================================================
+# Permissions Contract
+# ============================================================================
+
+pub enum MobilePermissionKind:
+    Camera
+    Microphone
+    LocationWhenInUse
+    LocationAlways
+    Photos
+    Files
+    Notifications
+    Biometrics
+    Bluetooth
+    Contacts
+    Clipboard
+
+pub enum MobilePermissionStatus:
+    NotDetermined
+    Granted
+    Denied
+    PermanentlyDenied
+    Restricted
+
+pub struct MobilePermissionEntry:
+    kind: MobilePermissionKind
+    status: MobilePermissionStatus
+    rationale: text
+    updated_at_ms: i64
+
+pub fn mobile_permission_kind_label(kind: MobilePermissionKind) -> text:
+    """Return stable lowercase identifier for MobilePermissionKind."""
+    match kind:
+        case MobilePermissionKind.Camera:
+            "camera"
+        case MobilePermissionKind.Microphone:
+            "microphone"
+        case MobilePermissionKind.LocationWhenInUse:
+            "location-when-in-use"
+        case MobilePermissionKind.LocationAlways:
+            "location-always"
+        case MobilePermissionKind.Photos:
+            "photos"
+        case MobilePermissionKind.Files:
+            "files"
+        case MobilePermissionKind.Notifications:
+            "notifications"
+        case MobilePermissionKind.Biometrics:
+            "biometrics"
+        case MobilePermissionKind.Bluetooth:
+            "bluetooth"
+        case MobilePermissionKind.Contacts:
+            "contacts"
+        case MobilePermissionKind.Clipboard:
+            "clipboard"
+
+pub fn mobile_permission_status_label(status: MobilePermissionStatus) -> text:
+    """Return stable lowercase identifier for MobilePermissionStatus."""
+    match status:
+        case MobilePermissionStatus.NotDetermined:
+            "not-determined"
+        case MobilePermissionStatus.Granted:
+            "granted"
+        case MobilePermissionStatus.Denied:
+            "denied"
+        case MobilePermissionStatus.PermanentlyDenied:
+            "permanently-denied"
+        case MobilePermissionStatus.Restricted:
+            "restricted"
+
+pub fn mobile_permission_is_granted(status: MobilePermissionStatus) -> bool:
+    """Return true only when the permission is explicitly granted."""
+    match status:
+        case MobilePermissionStatus.Granted:
+            true
+        case MobilePermissionStatus.NotDetermined:
+            false
+        case MobilePermissionStatus.Denied:
+            false
+        case MobilePermissionStatus.PermanentlyDenied:
+            false
+        case MobilePermissionStatus.Restricted:
+            false
+
+pub fn mobile_permission_can_prompt(status: MobilePermissionStatus) -> bool:
+    """Return true when the OS permits prompting the user for this capability."""
+    match status:
+        case MobilePermissionStatus.NotDetermined:
+            true
+        case MobilePermissionStatus.Denied:
+            true
+        case MobilePermissionStatus.Granted:
+            false
+        case MobilePermissionStatus.PermanentlyDenied:
+            false
+        case MobilePermissionStatus.Restricted:
+            false
+
+pub class MobilePermissionRegistry:
+    entries: [MobilePermissionEntry]
+
+    static fn new() -> MobilePermissionRegistry:
+        """Create an empty SOSIX mobile permission registry."""
+        MobilePermissionRegistry(entries: [])
+
+    fn _find_index(kind: MobilePermissionKind) -> i64:
+        val target = mobile_permission_kind_label(kind)
+        var i = 0
+        while i < self.entries.len():
+            if mobile_permission_kind_label(self.entries[i].kind) == target:
+                return i
+            i = i + 1
+        -1
+
+    fn status_of(kind: MobilePermissionKind) -> MobilePermissionStatus:
+        """Look up the permission status, defaulting to NotDetermined."""
+        val idx = self._find_index(kind)
+        if idx < 0:
+            return MobilePermissionStatus.NotDetermined
+        self.entries[idx].status
+
+    fn is_granted(kind: MobilePermissionKind) -> bool:
+        """Return true if the permission is currently Granted."""
+        mobile_permission_is_granted(self.status_of(kind))
+
+    fn can_prompt(kind: MobilePermissionKind) -> bool:
+        """Return true if the app may request or re-prompt for this permission."""
+        mobile_permission_can_prompt(self.status_of(kind))
+
+    fn rationale_for(kind: MobilePermissionKind) -> text:
+        """Return the recorded rationale string for the given permission."""
+        val idx = self._find_index(kind)
+        if idx < 0:
+            return ""
+        self.entries[idx].rationale
+
+    me set_status(kind: MobilePermissionKind, status: MobilePermissionStatus, rationale: text, timestamp_ms: i64):
+        """Upsert the permission status and rationale."""
+        val entry = MobilePermissionEntry(
+            kind: kind,
+            status: status,
+            rationale: rationale,
+            updated_at_ms: timestamp_ms
+        )
+        val idx = self._find_index(kind)
+        if idx >= 0:
+            self.entries[idx] = entry
+        else:
+            self.entries.push(entry)
+
+    me record_decision(kind: MobilePermissionKind, granted: bool, permanent: bool, rationale: text, timestamp_ms: i64) -> MobilePermissionStatus:
+        """Transition a permission status from a platform prompt outcome."""
+        val current = self.status_of(kind)
+        match current:
+            case MobilePermissionStatus.Restricted:
+                return MobilePermissionStatus.Restricted
+            case _:
+                ()
+        val next_status = if granted:
+            MobilePermissionStatus.Granted
+        elif permanent:
+            MobilePermissionStatus.PermanentlyDenied
+        else:
+            MobilePermissionStatus.Denied
+        self.set_status(kind, next_status, rationale, timestamp_ms)
+        next_status
+
+    fn granted_count() -> i64:
+        """Count how many registered permissions are currently Granted."""
+        var total: i64 = 0
+        var i = 0
+        while i < self.entries.len():
+            if mobile_permission_is_granted(self.entries[i].status):
+                total = total + 1
+            i = i + 1
+        total
+
+    fn count() -> i64:
+        """Return total number of tracked permission entries."""
+        self.entries.len() as i64
+
+# ============================================================================
+# Secure Storage Contract
+# ============================================================================
+
+pub struct MobileSecureStorageEntry:
+    namespace: text
+    key: text
+    opaque_value: text
+    requires_biometric: bool
+    when_unlocked_only: bool
+    revision: i64
+
+pub fn mobile_secure_storage_entry_new(
+    namespace: text,
+    key: text,
+    opaque_value: text,
+    requires_biometric: bool,
+    when_unlocked_only: bool,
+    revision: i64
+) -> MobileSecureStorageEntry:
+    """Construct a pure secure storage entry descriptor."""
+    MobileSecureStorageEntry(
+        namespace: namespace,
+        key: key,
+        opaque_value: opaque_value,
+        requires_biometric: requires_biometric,
+        when_unlocked_only: when_unlocked_only,
+        revision: revision
+    )
+
+pub fn mobile_secure_storage_can_access(
+    entry: MobileSecureStorageEntry,
+    device_unlocked: bool,
+    biometric_verified: bool
+) -> bool:
+    """Check whether lock-state and biometric requirements allow reading this entry."""
+    if entry.when_unlocked_only and not device_unlocked:
+        return false
+    if entry.requires_biometric and not biometric_verified:
+        return false
+    true
+
+pub class MobileSecureStorageStore:
+    entries: [MobileSecureStorageEntry]
+    next_revision: i64
+
+    static fn new() -> MobileSecureStorageStore:
+        """Create an empty pure secure-storage contract store."""
+        MobileSecureStorageStore(entries: [], next_revision: 1)
+
+    fn _find_index(namespace: text, key: text) -> i64:
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].namespace == namespace and self.entries[i].key == key:
+                return i
+            i = i + 1
+        -1
+
+    me put(
+        namespace: text,
+        key: text,
+        opaque_value: text,
+        requires_biometric: bool,
+        when_unlocked_only: bool
+    ) -> MobileSecureStorageEntry:
+        """Insert or update a secure storage entry with a monotonic revision."""
+        val rev = self.next_revision
+        self.next_revision = self.next_revision + 1
+        val entry = mobile_secure_storage_entry_new(
+            namespace: namespace,
+            key: key,
+            opaque_value: opaque_value,
+            requires_biometric: requires_biometric,
+            when_unlocked_only: when_unlocked_only,
+            revision: rev
+        )
+        val idx = self._find_index(namespace, key)
+        if idx >= 0:
+            self.entries[idx] = entry
+        else:
+            self.entries.push(entry)
+        entry
+
+    fn get(
+        namespace: text,
+        key: text,
+        device_unlocked: bool,
+        biometric_verified: bool
+    ) -> Result<MobileSecureStorageEntry, text>:
+        """Read a secure entry only when lock-state and biometric policy pass."""
+        val idx = self._find_index(namespace, key)
+        if idx < 0:
+            return Err("secure_entry_not_found:" + namespace + "/" + key)
+        val entry = self.entries[idx]
+        if entry.when_unlocked_only and not device_unlocked:
+            return Err("device_locked")
+        if entry.requires_biometric and not biometric_verified:
+            return Err("biometric_required")
+        Ok(entry)
+
+    me remove(namespace: text, key: text) -> bool:
+        """Delete a secure entry by namespace and key."""
+        val idx = self._find_index(namespace, key)
+        if idx < 0:
+            return false
+        var kept: [MobileSecureStorageEntry] = []
+        var i = 0
+        while i < self.entries.len():
+            if i != idx:
+                kept.push(self.entries[i])
+            i = i + 1
+        self.entries = kept
+        true
+
+    fn count() -> i64:
+        """Return number of stored entries."""
+        self.entries.len() as i64
+
+# ============================================================================
+# Clipboard Payload Contract
+# ============================================================================
+
+pub struct MobileClipboardPayload:
+    mime_type: text
+    text_data: text
+    byte_len: i64
+    sensitive: bool
+    ttl_ms: i64
+    created_at_ms: i64
+    source_app_id: text
+
+pub fn mobile_clipboard_payload_new(
+    mime_type: text,
+    text_data: text,
+    sensitive: bool,
+    ttl_ms: i64,
+    created_at_ms: i64,
+    source_app_id: text
+) -> MobileClipboardPayload:
+    """Construct a typed mobile clipboard payload with explicit sensitivity and TTL."""
+    MobileClipboardPayload(
+        mime_type: mime_type,
+        text_data: text_data,
+        byte_len: text_data.byte_len() as i64,
+        sensitive: sensitive,
+        ttl_ms: ttl_ms,
+        created_at_ms: created_at_ms,
+        source_app_id: source_app_id
+    )
+
+pub fn mobile_clipboard_payload_text(
+    text_data: text,
+    sensitive: bool,
+    ttl_ms: i64,
+    created_at_ms: i64,
+    source_app_id: text
+) -> MobileClipboardPayload:
+    """Construct a plain-text mobile clipboard payload."""
+    mobile_clipboard_payload_new("text/plain", text_data, sensitive, ttl_ms, created_at_ms, source_app_id)
+
+pub fn mobile_clipboard_is_expired(payload: MobileClipboardPayload, now_ms: i64) -> bool:
+    """Return true when a positive TTL has elapsed since created_at_ms."""
+    if payload.ttl_ms <= 0:
+        return false
+    (now_ms - payload.created_at_ms) >= payload.ttl_ms
+
+pub fn mobile_clipboard_is_valid(payload: MobileClipboardPayload) -> bool:
+    """Validate that mime_type is non-empty and byte_len matches non-negative bounds."""
+    payload.mime_type != "" and payload.byte_len >= 0
+
+# ============================================================================
+# File Picker Contract
+# ============================================================================
+
+pub enum MobileFilePickerMode:
+    OpenSingle
+    OpenMultiple
+    SaveDocument
+    PickDirectory
+
+pub struct MobileFilePickerRequest:
+    request_id: text
+    mode: MobileFilePickerMode
+    allowed_mime_types: [text]
+    allow_multiple: bool
+    suggested_name: text
+    initial_hint: text
+
+pub struct MobileFilePickerSelection:
+    uri: text
+    display_name: text
+    mime_type: text
+    size_bytes: i64
+
+pub fn mobile_file_picker_request_new(
+    request_id: text,
+    mode: MobileFilePickerMode,
+    allowed_mime_types: [text],
+    suggested_name: text,
+    initial_hint: text
+) -> MobileFilePickerRequest:
+    """Construct a mobile document/file picker request."""
+    val multi = match mode:
+        case MobileFilePickerMode.OpenMultiple: true
+        case _: false
+    MobileFilePickerRequest(
+        request_id: request_id,
+        mode: mode,
+        allowed_mime_types: allowed_mime_types,
+        allow_multiple: multi,
+        suggested_name: suggested_name,
+        initial_hint: initial_hint
+    )
+
+pub fn mobile_file_picker_selection_new(
+    uri: text,
+    display_name: text,
+    mime_type: text,
+    size_bytes: i64
+) -> MobileFilePickerSelection:
+    """Construct a mobile file-picker result selection descriptor."""
+    val safe_bytes = if size_bytes >= 0: size_bytes else: 0
+    MobileFilePickerSelection(
+        uri: uri,
+        display_name: display_name,
+        mime_type: mime_type,
+        size_bytes: safe_bytes
+    )
+
+fn _mime_matches_pattern(pattern: text, candidate: text) -> bool:
+    if pattern == "" or pattern == "*/*":
+        return true
+    if pattern == candidate:
+        return true
+    if pattern.ends_with("/*"):
+        val prefix = pattern.substring(0, pattern.byte_len() - 1)
+        return candidate.starts_with(prefix)
+    false
+
+pub fn mobile_file_picker_matches_mime(req: MobileFilePickerRequest, mime_type: text) -> bool:
+    """Return true when candidate mime_type matches the request's MIME filter list."""
+    if req.allowed_mime_types.len() == 0:
+        return true
+    var i = 0
+    while i < req.allowed_mime_types.len():
+        if _mime_matches_pattern(pattern: req.allowed_mime_types[i], candidate: mime_type):
+            return true
+        i = i + 1
+    false
+
+# ============================================================================
+# Haptic Feedback Contract
+# ============================================================================
+
+pub enum MobileHapticPattern:
+    LightImpact
+    MediumImpact
+    HeavyImpact
+    SelectionChanged
+    NotificationSuccess
+    NotificationWarning
+    NotificationError
+    Custom(duration_ms: i64, intensity_permille: i64)
+
+pub fn mobile_haptic_label(pattern: MobileHapticPattern) -> text:
+    """Return stable lowercase label for MobileHapticPattern."""
+    match pattern:
+        case MobileHapticPattern.LightImpact:
+            "light-impact"
+        case MobileHapticPattern.MediumImpact:
+            "medium-impact"
+        case MobileHapticPattern.HeavyImpact:
+            "heavy-impact"
+        case MobileHapticPattern.SelectionChanged:
+            "selection-changed"
+        case MobileHapticPattern.NotificationSuccess:
+            "notification-success"
+        case MobileHapticPattern.NotificationWarning:
+            "notification-warning"
+        case MobileHapticPattern.NotificationError:
+            "notification-error"
+        case MobileHapticPattern.Custom(_, _):
+            "custom"
+
+pub fn mobile_haptic_duration_ms(pattern: MobileHapticPattern) -> i64:
+    """Return canonical duration in milliseconds for MobileHapticPattern."""
+    match pattern:
+        case MobileHapticPattern.SelectionChanged: 5
+        case MobileHapticPattern.LightImpact: 10
+        case MobileHapticPattern.MediumImpact: 18
+        case MobileHapticPattern.HeavyImpact: 28
+        case MobileHapticPattern.NotificationSuccess: 22
+        case MobileHapticPattern.NotificationWarning: 32
+        case MobileHapticPattern.NotificationError: 45
+        case MobileHapticPattern.Custom(duration_ms, _):
+            if duration_ms > 0: duration_ms else: 1
+
+pub fn mobile_haptic_intensity_permille(pattern: MobileHapticPattern) -> i64:
+    """Return clamped haptic intensity in 0..1000 permille."""
+    match pattern:
+        case MobileHapticPattern.SelectionChanged: 300
+        case MobileHapticPattern.LightImpact: 450
+        case MobileHapticPattern.MediumImpact: 700
+        case MobileHapticPattern.HeavyImpact: 950
+        case MobileHapticPattern.NotificationSuccess: 650
+        case MobileHapticPattern.NotificationWarning: 800
+        case MobileHapticPattern.NotificationError: 1000
+        case MobileHapticPattern.Custom(_, intensity_permille):
+            if intensity_permille < 0: 0
+            elif intensity_permille > 1000: 1000
+            else: intensity_permille
+
+# ============================================================================
+# Accessibility Node Contract
+# ============================================================================
+
+pub struct MobileAccessibilityNode:
+    node_id: text
+    role: text
+    label: text
+    hint: text
+    value: text
+    enabled: bool
+    focused: bool
+    checked: bool
+    bounds_x: i64
+    bounds_y: i64
+    bounds_w: i64
+    bounds_h: i64
+    min_touch_target_px: i64
+    children_ids: [text]
+
+pub fn mobile_a11y_node_new(
+    node_id: text,
+    role: text,
+    label: text,
+    bounds_w: i64,
+    bounds_h: i64,
+    min_touch_target_px: i64
+) -> MobileAccessibilityNode:
+    """Construct a mobile accessibility semantic tree node."""
+    val safe_min = if min_touch_target_px > 0: min_touch_target_px else: 44
+    MobileAccessibilityNode(
+        node_id: node_id,
+        role: role,
+        label: label,
+        hint: "",
+        value: "",
+        enabled: true,
+        focused: false,
+        checked: false,
+        bounds_x: 0,
+        bounds_y: 0,
+        bounds_w: bounds_w,
+        bounds_h: bounds_h,
+        min_touch_target_px: safe_min,
+        children_ids: []
+    )
+
+pub fn mobile_a11y_meets_touch_target(node: MobileAccessibilityNode) -> bool:
+    """Return true when the node bounds satisfy its platform minimum touch target."""
+    node.bounds_w >= node.min_touch_target_px and node.bounds_h >= node.min_touch_target_px
+
+pub fn mobile_a11y_is_focusable(node: MobileAccessibilityNode) -> bool:
+    """Return true when an enabled accessibility node exposes a semantic target or label."""
+    if not node.enabled:
+        return false
+    node.label != "" or node.role == "button" or node.role == "textfield" or node.role == "checkbox"
+
+pub fn mobile_a11y_announcement(node: MobileAccessibilityNode) -> text:
+    """Format a deterministic screen-reader announcement string."""
+    val base = if node.label != "": node.label else: node.node_id
+    val state = if not node.enabled: ", disabled"
+    elif node.checked: ", checked"
+    else: ""
+    val val_part = if node.value != "": ": " + node.value else: ""
+    node.role + " " + base + val_part + state
+
+# ============================================================================
+# Navigation Back Stack Contract
+# ============================================================================
+
+pub struct MobileBackEntry:
+    route_id: text
+    title: text
+    state_token: text
+    intercept_back: bool
+
+pub struct MobileBackPopResult:
+    popped: bool
+    intercepted: bool
+    can_exit_app: bool
+    active_route_id: text
+    popped_route_id: text
+
+pub class MobileBackStack:
+    entries: [MobileBackEntry]
+    max_depth: i64
+    intercepted_count: i64
+
+    static fn new() -> MobileBackStack:
+        """Create a mobile back stack with a default depth cap of 64 entries."""
+        MobileBackStack(entries: [], max_depth: 64, intercepted_count: 0)
+
+    static fn with_max_depth(max_depth: i64) -> MobileBackStack:
+        """Create a mobile back stack with an explicit positive depth cap."""
+        val safe_max = if max_depth > 0: max_depth else: 1
+        MobileBackStack(entries: [], max_depth: safe_max, intercepted_count: 0)
+
+    me push(route_id: text, title: text, state_token: text, intercept_back: bool) -> bool:
+        """Push a navigation route onto the back stack if non-empty and under max_depth."""
+        if route_id == "" or (self.entries.len() as i64) >= self.max_depth:
+            return false
+        self.entries.push(MobileBackEntry(
+            route_id: route_id,
+            title: title,
+            state_token: state_token,
+            intercept_back: intercept_back
+        ))
+        true
+
+    fn current() -> MobileBackEntry?:
+        """Return the active top entry on the back stack, if non-empty."""
+        if self.entries.len() == 0:
+            return None
+        Some(self.entries[self.entries.len() - 1])
+
+    fn can_go_back() -> bool:
+        """Return true when popping would navigate to a previous in-app route."""
+        self.entries.len() > 1
+
+    fn depth() -> i64:
+        """Return the number of entries currently on the back stack."""
+        self.entries.len() as i64
+
+    me _pop_top_unconditional() -> MobileBackPopResult:
+        val n = self.entries.len()
+        if n == 0:
+            return MobileBackPopResult(
+                popped: false,
+                intercepted: false,
+                can_exit_app: true,
+                active_route_id: "",
+                popped_route_id: ""
+            )
+        if n == 1:
+            return MobileBackPopResult(
+                popped: false,
+                intercepted: false,
+                can_exit_app: true,
+                active_route_id: self.entries[0].route_id,
+                popped_route_id: ""
+            )
+        val popped_route = self.entries[n - 1].route_id
+        var kept: [MobileBackEntry] = []
+        var i = 0
+        while i < n - 1:
+            kept.push(self.entries[i])
+            i = i + 1
+        self.entries = kept
+        val active_route = self.entries[self.entries.len() - 1].route_id
+        MobileBackPopResult(
+            popped: true,
+            intercepted: false,
+            can_exit_app: false,
+            active_route_id: active_route,
+            popped_route_id: popped_route
+        )
+
+    me pop() -> MobileBackPopResult:
+        """Handle a platform back gesture, respecting top-entry back interception."""
+        if self.entries.len() == 0:
+            return MobileBackPopResult(
+                popped: false,
+                intercepted: false,
+                can_exit_app: true,
+                active_route_id: "",
+                popped_route_id: ""
+            )
+        val top = self.entries[self.entries.len() - 1]
+        if top.intercept_back:
+            self.intercepted_count = self.intercepted_count + 1
+            return MobileBackPopResult(
+                popped: false,
+                intercepted: true,
+                can_exit_app: false,
+                active_route_id: top.route_id,
+                popped_route_id: ""
+            )
+        self._pop_top_unconditional()
+
+    me force_pop() -> MobileBackPopResult:
+        """Pop the top non-root route even if intercept_back was set."""
+        self._pop_top_unconditional()
+
+    me pop_to_root() -> i64:
+        """Collapse the back stack down to the root route and return popped count."""
+        val n = self.entries.len()
+        if n <= 1:
+            return 0
+        val popped_count = (n - 1) as i64
+        self.entries = [self.entries[0]]
+        popped_count
+
+    me clear():
+        """Clear all entries and reset interception counters."""
+        self.entries = []
+        self.intercepted_count = 0
+
+# ============================================================================
+# Performance Budget Contract
+# ============================================================================
+
+pub val MOBILE_FRAME_BUDGET_60HZ_US: i64 = 16670
+pub val MOBILE_FRAME_BUDGET_120HZ_US: i64 = 8330
+pub val MOBILE_BASELINE_MEMORY_CEILING_MB: i64 = 50
+pub val MOBILE_COLD_START_BUDGET_MS: i64 = 1000
+
+pub struct MobilePerformanceBudget:
+    target_fps: i64
+    frame_budget_us: i64
+    zero_normal_cpu_readback: bool
+    idle_frame_suspension: bool
+    idle_suspend_after_frames: i64
+    max_memory_mb: i64
+    max_cold_start_ms: i64
+
+pub struct MobileFrameTelemetry:
+    frame_time_us: i64
+    cpu_readback_bytes: i64
+    memory_mb: i64
+    dirty_rects: i64
+    consecutive_idle_frames: i64
+
+pub struct MobileBudgetEvaluation:
+    within_frame_budget: bool
+    zero_readback_ok: bool
+    within_memory_target: bool
+    should_suspend_idle: bool
+    all_ok: bool
+    violation_reason: text
+
+pub fn mobile_performance_budget_60hz() -> MobilePerformanceBudget:
+    """Return the 60 Hz mobile performance budget (16.67 ms/frame, 0 CPU readback, idle suspend, <50 MB)."""
+    MobilePerformanceBudget(
+        target_fps: 60,
+        frame_budget_us: MOBILE_FRAME_BUDGET_60HZ_US,
+        zero_normal_cpu_readback: true,
+        idle_frame_suspension: true,
+        idle_suspend_after_frames: 2,
+        max_memory_mb: MOBILE_BASELINE_MEMORY_CEILING_MB,
+        max_cold_start_ms: MOBILE_COLD_START_BUDGET_MS
+    )
+
+pub fn mobile_performance_budget_120hz() -> MobilePerformanceBudget:
+    """Return the 120 Hz mobile performance budget (8.33 ms/frame, 0 CPU readback, idle suspend, <50 MB)."""
+    MobilePerformanceBudget(
+        target_fps: 120,
+        frame_budget_us: MOBILE_FRAME_BUDGET_120HZ_US,
+        zero_normal_cpu_readback: true,
+        idle_frame_suspension: true,
+        idle_suspend_after_frames: 2,
+        max_memory_mb: MOBILE_BASELINE_MEMORY_CEILING_MB,
+        max_cold_start_ms: MOBILE_COLD_START_BUDGET_MS
+    )
+
+pub fn mobile_performance_budget_for_hz(hz: i64) -> MobilePerformanceBudget:
+    """Select 120 Hz budget when hz >= 120, otherwise 60 Hz budget."""
+    if hz >= 120:
+        return mobile_performance_budget_120hz()
+    mobile_performance_budget_60hz()
+
+pub fn mobile_evaluate_performance_budget(
+    budget: MobilePerformanceBudget,
+    telemetry: MobileFrameTelemetry
+) -> MobileBudgetEvaluation:
+    """Evaluate a frame sample against frame-time, zero-readback, memory, and idle suspension rules."""
+    val frame_ok = telemetry.frame_time_us <= budget.frame_budget_us
+    val readback_ok = if budget.zero_normal_cpu_readback:
+        telemetry.cpu_readback_bytes == 0
+    else:
+        true
+    val mem_ok = telemetry.memory_mb < budget.max_memory_mb
+    val suspend_idle = budget.idle_frame_suspension and telemetry.dirty_rects == 0 and telemetry.consecutive_idle_frames >= budget.idle_suspend_after_frames
+
+    var reasons: [text] = []
+    if not frame_ok:
+        reasons.push("frame_budget_exceeded")
+    if not readback_ok:
+        reasons.push("unexpected_cpu_readback")
+    if not mem_ok:
+        reasons.push("memory_ceiling_exceeded")
+
+    MobileBudgetEvaluation(
+        within_frame_budget: frame_ok,
+        zero_readback_ok: readback_ok,
+        within_memory_target: mem_ok,
+        should_suspend_idle: suspend_idle,
+        all_ok: frame_ok and readback_ok and mem_ok,
+        violation_reason: reasons.join(",")
+    )

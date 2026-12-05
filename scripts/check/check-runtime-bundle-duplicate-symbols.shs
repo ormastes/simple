@@ -65,6 +65,9 @@
 # only for pairs that are genuinely different implementations (e.g. a weak
 # stub vs the real thing) and say so in a comment.
 #
+# A dynload-owner or memory-owner marker proves compiler flag wiring and a
+# guarded fallback for pairs that are exclusive in the selected profile.
+#
 # Caveat: pure regex over "identifier(...) {" lines starting at column 0.
 # Does not understand #ifdef/#ifndef platform guards, so a symbol guarded to
 # be mutually exclusive across two files can still show up as a candidate
@@ -85,8 +88,117 @@
 # that were green under this gate. Run both.
 #
 # Run manually:
-#   sh scripts/check/check-runtime-bundle-duplicate-symbols.shs
+#   sh scripts/check/check-runtime-bundle-duplicate-symbols.shs [--selftest]
 set -eu
+
+selftest() (
+    root=$(mktemp -d)
+    trap 'rm -rf "$root"' EXIT INT TERM
+    there="$root/scripts/check"
+    mkdir -p "$there" "$root/src/runtime" "$root/src/compiler/70.backend/backend"
+    cp "$1" "$there/check-runtime-bundle-duplicate-symbols.shs"
+    compile="$root/src/compiler/70.backend/backend/runtime_compiler.spl"
+    native="$root/src/runtime/runtime_native.c"
+    ordinary="$root/src/runtime/runtime.c"
+    cat >"$compile" <<'SPL'
+pub fn compile_runtime_objects():
+    var sources: [text] = [
+        "runtime",
+        "runtime_native",
+    ]
+    if include_dynload:
+        sources = sources.push("runtime_dynload")
+    if use_msvc:
+        comp_args.push("/DSIMPLE_RUNTIME_MEMORY_OWNER=1")
+        if include_dynload:
+            comp_args.push("/DSIMPLE_RUNTIME_DYNLOAD_OWNER=1")
+    else:
+        comp_args.push("-DSIMPLE_RUNTIME_MEMORY_OWNER=1")
+        if include_dynload:
+            comp_args.push("-DSIMPLE_RUNTIME_DYNLOAD_OWNER=1")
+SPL
+    cat >"$ordinary" <<'C'
+int literal_twin(void) {
+    return 7;
+}
+#if (!defined(_WIN32) || !defined(SIMPLE_CORE_C_STANDALONE)) && \
+    !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+int memory_twin(void) { return 1; }
+#endif
+C
+    cat >"$native" <<'C'
+int literal_twin(void) {
+    return 7;
+}
+int memory_twin(void) { return 2; }
+#if !defined(SIMPLE_RUNTIME_DYNLOAD_OWNER)
+int dynload_twin(void) { return 3; }
+#endif
+C
+    printf '%s\n' 'int dynload_twin(void) { return 4; }' >"$root/src/runtime/runtime_dynload.c"
+    printf '%s\t%s\t%s\n' \
+        literal_twin runtime.c,runtime_native.c same \
+        memory_twin runtime.c,runtime_native.c memory-owner \
+        dynload_twin runtime_dynload.c,runtime_native.c dynload-owner \
+        >"$there/runtime_bundle_duplicate_symbols_baseline.txt"
+
+    expect_check() {
+        label=$1
+        expected=$2
+        needle=$3
+        code=0
+        verdict=$(sh "$there/check-runtime-bundle-duplicate-symbols.shs" 2>&1) || code=$?
+        if [ "$code" -ne "$expected" ] || ! printf '%s\n' "$verdict" | grep -qF "$needle"; then
+            printf 'selftest FAIL — %s (exit %s):\n%s\n' "$label" "$code" "$verdict"
+            return 1
+        fi
+        printf 'selftest PASS — %s\n' "$label"
+    }
+
+    expect_check 'multiline typed roster and both profile owners' 0 'runtime_bundle_duplicate_symbols_current=3'
+    cp "$compile" "$root/compiler-original"
+    cp "$native" "$root/native-original"
+    cp "$ordinary" "$root/ordinary-original"
+    sed 's/-DSIMPLE_RUNTIME_DYNLOAD_OWNER=1/-DSIMPLE_UNUSED_OWNER=1/' "$root/compiler-original" >"$compile"
+    expect_check 'missing GNU dynload-owner flag' 1 'runtime_bundle_duplicate_symbol_owner_unproven=dynload_twin'
+    sed 's@/DSIMPLE_RUNTIME_MEMORY_OWNER=1@/DSIMPLE_UNUSED_OWNER=1@' "$root/compiler-original" >"$compile"
+    expect_check 'missing MSVC memory-owner flag' 1 'runtime_bundle_duplicate_symbol_owner_unproven=memory_twin'
+    cp "$root/compiler-original" "$compile"
+    sed 's/^#if !defined(SIMPLE_RUNTIME_DYNLOAD_OWNER)/#if 1/' "$root/native-original" >"$native"
+    expect_check 'unguarded dynload fallback' 1 'runtime_bundle_duplicate_symbol_owner_unproven=dynload_twin'
+    cp "$root/native-original" "$native"
+    sed 's/return 7;/return 8;/' "$root/ordinary-original" >"$ordinary"
+    expect_check 'literal body drift' 1 'runtime_bundle_duplicate_symbol_divergent=literal_twin'
+    cp "$root/ordinary-original" "$ordinary"
+    printf '%s\n' 'int new_twin(void) { return 5; }' >>"$native"
+    printf '%s\n' 'int new_twin(void) { return 5; }' >>"$ordinary"
+    expect_check 'new literal collision' 1 'runtime_bundle_duplicate_symbol_new=new_twin'
+    cp "$root/native-original" "$native"
+    cp "$root/ordinary-original" "$ordinary"
+    cat >>"$ordinary" <<'C'
+#define SPL_ATOMIC_INT_FETCH_OP(name, op) int name(int x) { return op(x); }
+SPL_ATOMIC_INT_FETCH_OP(rt_atomic_int_fetch_add, increment)
+int rt_atomic_int_swap(int x) { return x; }
+C
+    cat >>"$native" <<'C'
+#define RT_ATOMIC_INT_RMW(name, op, arg) int name(int arg) { return op(arg); }
+RT_ATOMIC_INT_RMW(rt_atomic_int_fetch_add, increment, value)
+RT_ATOMIC_INT_RMW(rt_atomic_int_swap, exchange, value)
+C
+    expect_check 'new atomic macro collisions' 1 'runtime_bundle_duplicate_symbols_new=2'
+    printf '%s\t%s\n' \
+        rt_atomic_int_fetch_add runtime.c,runtime_native.c \
+        rt_atomic_int_swap runtime.c,runtime_native.c \
+        >>"$there/runtime_bundle_duplicate_symbols_baseline.txt"
+    expect_check 'baselined atomic macro collisions' 0 'runtime_bundle_duplicate_symbols_current=5'
+    sed 's/var sources:/var missing_sources:/' "$root/compiler-original" >"$compile"
+    expect_check 'missing roster while optional pushes remain' 1 'could not parse the ordinary sources array'
+)
+
+if [ "${1:-}" = "--selftest" ]; then
+    selftest "$0"
+    exit $?
+fi
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT_DIR"
@@ -100,20 +212,57 @@ BASELINE="scripts/check/runtime_bundle_duplicate_symbols_baseline.txt"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-# --- Source of truth: parse the `sources` array + its conditional pushes
-# directly out of runtime_compiler.spl's compile_runtime_objects(). ---
+# The ordinary runtime roster is declared in compile_runtime_objects. Parse
+# its typed or untyped literal, including continuations, and optional pushes.
+BASE_NAMES="$TMP_DIR/base-names.txt"
 NAMES_FILE="$TMP_DIR/names.txt"
-grep -m1 'var sources = \[' "$COMPILER_SPL" | grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' >"$NAMES_FILE"
-grep -oE 'sources\.push\("[A-Za-z0-9_]+"\)' "$COMPILER_SPL" | grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' >>"$NAMES_FILE"
+if ! awk -v base_names="$BASE_NAMES" '
+    function emit_names(text, is_base,   count, name) {
+        count = 0
+        while (match(text, /"[A-Za-z0-9_]+"/)) {
+            name = substr(text, RSTART + 1, RLENGTH - 2)
+            print name
+            if (is_base) print name >> base_names
+            count++
+            text = substr(text, RSTART + RLENGTH)
+        }
+        return count
+    }
+    { sub(/#.*/, ""); sub(/\r$/, "") }
+    /^(pub )?fn / {
+        active = ($0 ~ /fn compile_runtime_objects\(/)
+        array = 0
+    }
+    active && /^[[:space:]]*var sources[[:space:]]*(:[[:space:]]*\[text\][[:space:]]*)?=[[:space:]]*\[/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        array = 1
+    }
+    active && array {
+        base_count += emit_names($0, 1)
+        if (index($0, "]")) array = 0
+        next
+    }
+    active && /^[[:space:]]*sources([[:space:]]*=[[:space:]]*sources)?\.push\("/ { emit_names($0, 0) }
+    END { if (!base_count) exit 1 }
+' "$COMPILER_SPL" >"$NAMES_FILE"; then
+    echo "error: could not parse the ordinary sources array from $COMPILER_SPL" >&2
+    exit 1
+fi
 sort -u -o "$NAMES_FILE" "$NAMES_FILE"
-
-[ -s "$NAMES_FILE" ] || { echo "error: could not parse sources array from $COMPILER_SPL" >&2; exit 1; }
 
 # Trigger: a top-level (column 0) line of the form `<decl>(<args>) {...`.
 # Matching ") {" rather than requiring "{" at end-of-line also catches
 # one-line stub bodies like `bool rt_simd_has_avx(void) { return false; }`
 # -- the exact shape of the regression this gate exists to catch.
 AWK_EXTRACT='
+    # These runtime macros use their first argument as the exported function name.
+    /^(SPL_ATOMIC_INT_FETCH_OP|RT_ATOMIC_INT_RMW)\([[:space:]]*rt_atomic_int_[A-Za-z0-9_]+[[:space:]]*,/ {
+        name = $0
+        sub(/^[A-Z_]+\([[:space:]]*/, "", name)
+        sub(/[[:space:]]*,.*/, "", name)
+        print name
+        next
+    }
     /^[A-Za-z_]/ && /\)[[:space:]]*\{/ {
         if ($0 ~ /^static[[:space:]]/) next
         if ($0 ~ /^(typedef|struct|enum|union)([[:space:]]|\{)/) next
@@ -209,11 +358,130 @@ AWK_BODY='
         if ($0 ~ /^\}/) { inb = 0 }
     }
 '
+# Profile allowances still check the selecting compiler branch and the
+# fallback definition. This avoids treating guarded copies as coexisting.
+OWNER_WIRING="$TMP_DIR/owner-wiring.txt"
+awk '
+    function has_scope(expected, i) {
+        for (i = 1; i <= depth; i++)
+            if (blocks[i] == expected) return 1
+        return 0
+    }
+    /^(pub )?fn / {
+        in_compile = ($0 ~ /fn compile_runtime_objects\(/)
+        in_core = ($0 ~ /fn runtime_core_c_(platform_)?sources_v1\(/)
+        depth = 0
+    }
+    in_core && /"runtime_dynload"/ && !/^[[:space:]]*#/ { eager_dynload = 1 }
+    !in_compile || /^[[:space:]]*(#|$)/ { next }
+    {
+        code = $0
+        sub(/^[[:space:]]*/, "", code)
+        sub(/[[:space:]]*$/, "", code)
+        current_indent = length($0) - length(code)
+        while (depth && indents[depth] >= current_indent) depth--
+        parent = blocks[depth]
+        if (code ~ /^sources([[:space:]]*=[[:space:]]*sources)?\.push\("runtime_dynload"\)$/) {
+            dynload_push++
+            if (parent != "if include_dynload:") dynload_bad = 1
+        }
+        if (code == "comp_args.push(\"/DSIMPLE_RUNTIME_DYNLOAD_OWNER=1\")" ||
+            code == "comp_args.push(\"-DSIMPLE_RUNTIME_DYNLOAD_OWNER=1\")") {
+            if (parent != "if include_dynload:") dynload_bad = 1
+            if (code ~ /"\/D/) {
+                if (!has_scope("if use_msvc:")) dynload_bad = 1
+                dynload_msvc++
+            } else {
+                if (!has_scope("else of if use_msvc:")) dynload_bad = 1
+                dynload_gnu++
+            }
+        }
+        if (code == "comp_args.push(\"/DSIMPLE_RUNTIME_MEMORY_OWNER=1\")") {
+            if (parent != "if use_msvc:") memory_bad = 1
+            memory_msvc++
+        }
+        if (code == "comp_args.push(\"-DSIMPLE_RUNTIME_MEMORY_OWNER=1\")") {
+            if (parent != "else of if use_msvc:") memory_bad = 1
+            memory_gnu++
+        }
+        if (code ~ /^if .*:$/) sibling_if[current_indent] = code
+        if (code ~ /:$/) {
+            depth++
+            indents[depth] = current_indent
+            blocks[depth] = code == "else:" ? "else of " sibling_if[current_indent] : code
+        }
+    }
+    END {
+        if (!dynload_bad && !eager_dynload && dynload_push == 1 && dynload_msvc == 1 && dynload_gnu == 1)
+            print "dynload-owner"
+        if (!memory_bad && memory_msvc == 1 && memory_gnu == 1)
+            print "memory-owner"
+    }
+' "$COMPILER_SPL" >"$OWNER_WIRING"
+
+fallback_is_guarded() {
+    awk -v sym="$1" -v expect_guard="$3" '
+        /^[[:space:]]*#[[:space:]]*if/ {
+            control = $0
+            while (control ~ /\\[[:space:]]*$/ && getline continuation > 0)
+                control = control continuation
+            gsub(/[[:space:]\\]/, "", control)
+            guards[++depth] = (control == expect_guard)
+            next
+        }
+        /^[[:space:]]*#[[:space:]]*(elif|else)/ { guards[depth] = 0; next }
+        /^[[:space:]]*#[[:space:]]*endif/ { delete guards[depth]; depth--; next }
+        /^[A-Za-z_]/ && /\)[[:space:]]*\{/ && $0 !~ /^static[[:space:]]/ &&
+            $0 ~ ("[^A-Za-z0-9_]" sym "[[:space:]]*\\(") {
+            found++
+            guarded = 0
+            for (i = 1; i <= depth; i++)
+                if (guards[i]) guarded = 1
+            if (!guarded) bad = 1
+        }
+        END { exit (bad || depth != 0 || found != 1) }
+    ' "$2"
+}
+
+profile_is_valid() {
+    sym=$1; files=$2; marker=$3
+    grep -qxF "$marker" "$OWNER_WIRING" || return 1
+    case "$marker" in
+        dynload-owner)
+            [ "$files" = "runtime_dynload.c,runtime_native.c" ] || return 1
+            ! grep -qxF runtime_dynload "$BASE_NAMES" || return 1
+            fallback_is_guarded "$sym" "$RUNTIME_DIR/runtime_native.c" '#if!defined(SIMPLE_RUNTIME_DYNLOAD_OWNER)'
+            ;;
+        memory-owner)
+            [ "$files" = "runtime.c,runtime_native.c" ] || return 1
+            fallback_is_guarded "$sym" "$RUNTIME_DIR/runtime.c" '#if(!defined(_WIN32)||!defined(SIMPLE_CORE_C_STANDALONE))&&!defined(SIMPLE_RUNTIME_MEMORY_OWNER)'
+            ;;
+    esac
+}
+
 divergent_count=0
 same_checked=0
+profile_checked=0
+profile_errors=0
 while IFS="$(printf '\t')" read -r bsym bfiles bmark; do
     case "$bsym" in \#*|"") continue ;; esac
-    [ "${bmark:-}" = "same" ] || continue
+    case "${bmark:-}" in
+        dynload-owner|memory-owner)
+            profile_checked=$((profile_checked + 1))
+            if ! profile_is_valid "$bsym" "$bfiles" "$bmark"; then
+                echo "runtime_bundle_duplicate_symbol_owner_unproven=$bsym $bfiles $bmark"
+                profile_errors=$((profile_errors + 1))
+            fi
+            continue
+            ;;
+        same) ;;
+        "") continue ;;
+        *)
+            echo "runtime_bundle_duplicate_symbol_invalid_marker=$bsym $bmark"
+            profile_errors=$((profile_errors + 1))
+            continue
+            ;;
+    esac
     same_checked=$((same_checked + 1))
     ref=""
     first=1
@@ -243,6 +511,8 @@ while IFS="$(printf '\t')" read -r bsym bfiles bmark; do
 done <"$BASELINE"
 echo "runtime_bundle_duplicate_symbols_same_checked=$same_checked"
 echo "runtime_bundle_duplicate_symbols_divergent=$divergent_count"
+echo "runtime_bundle_duplicate_symbols_profile_checked=$profile_checked"
+echo "runtime_bundle_duplicate_symbols_profile_errors=$profile_errors"
 
 baseline_total=$(grep -cv '^#' "$BASELINE" 2>/dev/null || echo 0)
 echo "runtime_bundle_duplicate_symbols_baselined=$baseline_total"
@@ -259,6 +529,12 @@ while IFS= read -r b; do
         echo "runtime_bundle_duplicate_symbols_stale_baseline=$key"
     fi
 done <"$BASELINE"
+
+if [ "$profile_errors" -gt 0 ]; then
+    echo "runtime_bundle_duplicate_symbols_ok=false"
+    echo "A profile allowance lacks verified source selection or a guarded fallback." >&2
+    exit 1
+fi
 
 if [ "$divergent_count" -gt 0 ]; then
     echo "runtime_bundle_duplicate_symbols_ok=false"

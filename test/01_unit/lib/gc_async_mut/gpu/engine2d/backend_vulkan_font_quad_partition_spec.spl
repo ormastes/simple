@@ -52,8 +52,9 @@ goes red with C in bucket 0; every other example stays green.
 
 use std.spec.*
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_partition_quads,
-    vulkan_font_partition_bucket_count, vulkan_font_count_overlapping_quads}
+    vulkan_font_partition_bucket_count, vulkan_font_count_overlapping_quads, vulkan_font_chain_ids}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderQuad}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 
 fn quad(x: i32, y: i32, w: i32, h: i32) -> FontRenderQuad:
     FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: x, dst_y: y,
@@ -136,3 +137,171 @@ describe "Quads are partitioned so no dispatch blends two overlapping glyphs":
         # BOUNDARY. A batch with no quads must imply no sub-batches, not one
         # empty dispatch.
         expect(vulkan_font_partition_bucket_count(vulkan_font_partition_quads([]))).to_equal(0)
+
+# The all-pairs reference both product functions were before the grid: kept
+# here verbatim as the oracle, so the grid is pinned to IDENTICAL output (a
+# changed bucket or chain id is a changed dispatch order, i.e. changed pixels).
+fn oracle_overlaps(a: FontRenderQuad, b: FontRenderQuad) -> bool:
+    val al = a.dst_x.to_i64()
+    val at = a.dst_y.to_i64()
+    val bl = b.dst_x.to_i64()
+    val bt = b.dst_y.to_i64()
+    al < bl + b.width.to_i64() and bl < al + a.width.to_i64() and at < bt + b.height.to_i64() and bt < at + a.height.to_i64()
+
+fn oracle_partition(quads: [FontRenderQuad]) -> [i64]:
+    val n = quads.len().to_i64()
+    var buckets: [i64] = [0; n]
+    var i: i64 = 0
+    while i < n:
+        var want: i64 = 0
+        var j: i64 = 0
+        while j < i:
+            if oracle_overlaps(quads[i], quads[j]) and buckets[j] + 1 > want:
+                want = buckets[j] + 1
+            j = j + 1
+        buckets[i] = want
+        i = i + 1
+    buckets
+
+fn oracle_chain_ids(quads: [FontRenderQuad]) -> [i64]:
+    val n = quads.len().to_i64()
+    var ids: [i64] = [0; n]
+    var i: i64 = 0
+    while i < n:
+        ids[i] = i
+        var j: i64 = 0
+        while j < i:
+            if ids[j] != ids[i] and oracle_overlaps(quads[i], quads[j]):
+                val keep = if ids[j] < ids[i]: ids[j] else: ids[i]
+                val drop = if ids[j] < ids[i]: ids[i] else: ids[j]
+                var k: i64 = 0
+                while k <= i:
+                    if ids[k] == drop: ids[k] = keep
+                    k = k + 1
+            j = j + 1
+        i = i + 1
+    ids
+
+# Text-like fixture: rows of glyphs advancing by less than their width (LCD
+# padding chains a word), an occasional zero-size or wide quad, and a second
+# pass that re-paints over the first rows (out-of-order overlap across rows).
+fn text_fixture(count: i64) -> [FontRenderQuad]:
+    var quads: [FontRenderQuad] = []
+    var seed: i64 = 12345
+    var i: i64 = 0
+    while i < count:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        val col = i % 90
+        val row = (i / 90) % 40
+        var w: i64 = 9 + seed % 4
+        var h: i64 = 14 + (seed / 7) % 3
+        if seed % 53 == 0: w = 0
+        if seed % 97 == 0: w = 120
+        val x = col * 10 + (seed / 13) % 3
+        val y = row * 19 + (seed / 31) % 2
+        quads.push(quad(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()))
+        i = i + 1
+    quads
+
+fn same_ids(a: [i64], b: [i64]) -> bool:
+    if a.len() != b.len(): return false
+    var i: i64 = 0
+    while i < a.len().to_i64():
+        if a[i] != b[i]: return false
+        i = i + 1
+    true
+
+describe "The near-linear partition matches the all-pairs reference exactly":
+
+    it "matches buckets and chain ids on the hand-built overlap fixtures":
+        val fixtures = [
+            [quad(0i32, 0i32, 10i32, 10i32), quad(8i32, 0i32, 10i32, 10i32),
+                quad(16i32, 0i32, 10i32, 10i32), quad(2i32, 0i32, 4i32, 4i32)],
+            [quad(0i32, 0i32, 10i32, 10i32), quad(5i32, 2i32, 10i32, 10i32),
+                quad(9i32, 4i32, 10i32, 10i32), quad(40i32, 40i32, 6i32, 6i32),
+                quad(43i32, 42i32, 6i32, 6i32)],
+            [quad(0i32, 0i32, 10i32, 10i32), quad(20i32, 0i32, 10i32, 10i32),
+                quad(5i32, 5i32, 0i32, 0i32), quad(-5i32, -5i32, 300i32, 3i32)]]
+        var ok = true
+        for qs in fixtures:
+            if not same_ids(vulkan_font_partition_quads(qs), oracle_partition(qs)): ok = false
+            if not same_ids(vulkan_font_chain_ids(qs), oracle_chain_ids(qs)): ok = false
+        expect(ok).to_equal(true)
+
+    it "matches buckets and chain ids on a 600-quad text-like page":
+        val qs = text_fixture(600)
+        expect(same_ids(vulkan_font_partition_quads(qs), oracle_partition(qs))).to_equal(true)
+        expect(same_ids(vulkan_font_chain_ids(qs), oracle_chain_ids(qs))).to_equal(true)
+        # Non-vacuity: the page really carries stacked buckets and multi-quad
+        # chains, so equality above is not two all-zero arrays agreeing.
+        expect(vulkan_font_partition_bucket_count(oracle_partition(qs)) > 2).to_equal(true)
+        val ids = oracle_chain_ids(qs)
+        var chained: i64 = 0
+        var i: i64 = 0
+        while i < ids.len().to_i64():
+            if ids[i] != i: chained = chained + 1
+            i = i + 1
+        expect(chained > 100).to_equal(true)
+
+    it "matches buckets and chain ids with page-spanning quads among glyphs":
+        # Quads over 16 grid cells are tested directly, not filed; glyphs test
+        # them from the `big` list. Mixed big/small pairs, both orders.
+        var qs: [FontRenderQuad] = [quad(-5i32, -5i32, 900i32, 40i32)]
+        for q in text_fixture(600):
+            qs.push(q)
+            if qs.len().to_i64() == 300:
+                qs.push(quad(0i32, 0i32, 600i32, 600i32))
+        qs.push(quad(10i32, 100i32, 880i32, 300i32))
+        expect(same_ids(vulkan_font_partition_quads(qs), oracle_partition(qs))).to_equal(true)
+        expect(same_ids(vulkan_font_chain_ids(qs), oracle_chain_ids(qs))).to_equal(true)
+        # Non-vacuity: glyphs after the first big quad join its chain, and the
+        # later big quads each overlap earlier glyphs.
+        val ids = oracle_chain_ids(qs)
+        var joined: i64 = 0
+        var i: i64 = 1
+        while i < ids.len().to_i64():
+            if ids[i] == 0: joined = joined + 1
+            i = i + 1
+        expect(joined > 10).to_equal(true)
+        val buckets = oracle_partition(qs)
+        expect(buckets[300] > 0 and buckets[qs.len().to_i64() - 1] > 0).to_equal(true)
+
+    it "partitions and chains a 2000-quad page in near-linear time":
+        # The perf pin. The all-pairs scan was ~2M rect tests here (~475 ms per
+        # 4 frames on html.html at only ~500 quads per frame); the grid tests
+        # only quads sharing a cell. Generous bound, judged on one call each.
+        val qs = text_fixture(2000)
+        val t0 = time_now_unix_micros()
+        val buckets = vulkan_font_partition_quads(qs)
+        val ids = vulkan_font_chain_ids(qs)
+        val spent_ms = (time_now_unix_micros() - t0) / 1000
+        print "partition+chain 2000 quads: {spent_ms} ms"
+        expect(buckets.len().to_i64() + ids.len().to_i64()).to_equal(4000)
+        expect(spent_ms < 2000).to_equal(true)
+
+    it "partitions and chains 500 stacked large quads no slower than all-pairs":
+        # The worst case of a fixed glyph-sized grid: quads large next to the
+        # page each land in ~100 cells, so every quad re-walked ~100 crowded
+        # lists -- many times the n^2/2 rect tests of the all-pairs scan (18 s
+        # here). A quad spanning more than 16 cells is now tested against the
+        # earlier quads directly, so nothing walks more than 16 cells.
+        var qs: [FontRenderQuad] = []
+        var i: i64 = 0
+        while i < 500:
+            qs.push(quad((i * 2).to_i32(), (i * 2).to_i32(), 600i32, 600i32))
+            i = i + 1
+        val t0 = time_now_unix_micros()
+        val buckets = vulkan_font_partition_quads(qs)
+        val ids = vulkan_font_chain_ids(qs)
+        val spent_ms = (time_now_unix_micros() - t0) / 1000
+        val t1 = time_now_unix_micros()
+        val oracle_buckets = oracle_partition(qs)
+        val oracle_ids = oracle_chain_ids(qs)
+        val oracle_ms = (time_now_unix_micros() - t1) / 1000
+        print "partition+chain 500 stacked large quads: {spent_ms} ms (all-pairs oracle {oracle_ms} ms)"
+        expect(same_ids(buckets, oracle_buckets)).to_equal(true)
+        expect(same_ids(ids, oracle_ids)).to_equal(true)
+        expect(vulkan_font_partition_bucket_count(buckets) > 100).to_equal(true)
+        # Relative to the all-pairs scan timed here; the cell walk was ~10x it
+        # (15,375 vs 1,596 ms).
+        expect(spent_ms < 2 * oracle_ms + 500).to_equal(true)

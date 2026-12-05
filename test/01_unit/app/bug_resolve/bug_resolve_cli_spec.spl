@@ -19,6 +19,10 @@ use std.nogc_sync_mut.io.process_ops.{shell}
 use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
 use std.common.spec.evidence.model.{EvidenceStatus, oracle_spec, check_exact}
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use std.nogc_sync_mut.test_runner.test_db_compat.{RunnerTestDb}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBackendName}
 
 extern fn rt_getpid() -> i64
 extern fn rt_file_read_text(path: text) -> text?
@@ -32,6 +36,29 @@ fn bug_resolve_cli_fixture_root() -> text:
 fn _closure_index_command() -> text:
     "mkdir -p .simple && printf 'workaround_index |schema, revision, complete|\n    1, \"abcdef0123456789abcdef0123456789abcdef01\", true\nworkarounds |bug_id, path, line, recover, reason|\n' > .simple/workarounds.sdn"
 
+fn _setup_observed_testdb(root: text, repro_path: text, prevent_path: text) -> text:
+    val test_db_path = "{root}/test_db.sdn"
+    var owner = RunnerTestDb(db: TestDatabaseExtended.create(test_db_path), current_run_id: "")
+    val pre_run = owner.start_run(Some(TestSourceRevision(value: "1234567890abcdef1234567890abcdef12345678")))
+    val start_facts = TraceCaseFacts(backend: Some(TestBackendName(value: "interpreter")))
+    val _r1 = owner.db.record_trace_case_events(pre_run, repro_path, [
+        TraceCaseEvent(case_name: "reproduces", phase: "started", outcome: "not_finished", facts: Some(start_facts)),
+        TraceCaseEvent(case_name: "reproduces", phase: "finished", outcome: "failed")
+    ])
+    var post_run = owner.start_run(Some(TestSourceRevision(value: "abcdef0123456789abcdef0123456789abcdef01")))
+    while post_run == pre_run:
+        post_run = owner.start_run(Some(TestSourceRevision(value: "abcdef0123456789abcdef0123456789abcdef01")))
+    val _r2 = owner.db.record_trace_case_events(post_run, repro_path, [
+        TraceCaseEvent(case_name: "reproduces", phase: "started", outcome: "not_finished", facts: Some(start_facts)),
+        TraceCaseEvent(case_name: "reproduces", phase: "finished", outcome: "passed")
+    ])
+    val _r3 = owner.db.record_trace_case_events(post_run, prevent_path, [
+        TraceCaseEvent(case_name: "prevents", phase: "started", outcome: "not_finished", facts: Some(start_facts)),
+        TraceCaseEvent(case_name: "prevents", phase: "finished", outcome: "passed")
+    ])
+    val _saved = owner.save()
+    "--pre-fix-run={pre_run} --post-fix-run={post_run} --required-backend=interpreter --test-db=test_db.sdn"
+
 fn bug_resolve_cli_fixture_db_path(root: text) -> text:
     "{root}/doc/08_tracking/bug/bug_db.sdn"
 
@@ -42,7 +69,8 @@ fn bug_resolve_cli_add_bug(root: text, id: text, file: text) -> i64:
 
 fn bug_resolve_cli_resolve(root: text, id: text, tokens: text, knowledge: text) -> i64:
     val simple_bin = "$repo/bin/simple"
-    val r = shell("repo=$PWD; cd {root} && SIMPLE_LIB=$repo/src {simple_bin} run $repo/src/app/bug_resolve/main.spl --id={id} --date=2026-11-14 {tokens} --token-provider=test-provider --token-source=test-session --knowledge={knowledge} --reproducer=r_spec.spl --prevention=p_spec.spl --source-head=abcdef0123456789abcdef0123456789abcdef01")
+    val obs_flags = _setup_observed_testdb(root, "r_spec.spl", "p_spec.spl")
+    val r = shell("repo=$PWD; cd {root} && SIMPLE_LIB=$repo/src {simple_bin} run $repo/src/app/bug_resolve/main.spl --id={id} --date=2026-11-14 {tokens} --token-provider=test-provider --token-source=test-session --knowledge={knowledge} --reproducer=r_spec.spl --prevention=p_spec.spl {obs_flags} --source-head=abcdef0123456789abcdef0123456789abcdef01")
     r.exit_code
 
 describe "bug-resolve CLI":
@@ -62,7 +90,9 @@ describe "bug-resolve CLI":
         val added = shell("repo=$PWD; cd {root} && SIMPLE_LIB={simple_src} {simple_bin} run {bug_add_main} --id=bug_resolve_cli_fix_001 --severity=p2 --title='CLI bug resolve fix' --file=src/app/dashboard/assistant_collectors.spl --repro='bin/simple dashboard assistant'")
         expect(added.exit_code).to_equal(0)
 
-        val resolved = shell("repo=$PWD; cd {root} && mkdir -p t && {_closure_index_command()} && : > t/r_spec.spl && : > t/p_spec.spl && SIMPLE_LIB={simple_src} {simple_bin} run {bug_resolve_main} --id=bug_resolve_cli_fix_001 --date=2026-04-15 --input-tokens=100 --output-tokens=50 --cache-read-tokens=25 --cache-create-tokens=5 --token-provider=test-provider --token-source=test-session --knowledge=none --reproducer=t/r_spec.spl --prevention=t/p_spec.spl --source-head=abcdef0123456789abcdef0123456789abcdef01")
+        shell("mkdir -p '{root}/t'")
+        val obs_flags_t = _setup_observed_testdb(root, "t/r_spec.spl", "t/p_spec.spl")
+        val resolved = shell("repo=$PWD; cd {root} && {_closure_index_command()} && : > t/r_spec.spl && : > t/p_spec.spl && SIMPLE_LIB={simple_src} {simple_bin} run {bug_resolve_main} --id=bug_resolve_cli_fix_001 --date=2026-04-15 --input-tokens=100 --output-tokens=50 --cache-read-tokens=25 --cache-create-tokens=5 --token-provider=test-provider --token-source=test-session --knowledge=none --reproducer=t/r_spec.spl --prevention=t/p_spec.spl {obs_flags_t} --source-head=abcdef0123456789abcdef0123456789abcdef01")
         expect(resolved.exit_code).to_equal(0)
 
         val content = _spec_file_read(db_path)

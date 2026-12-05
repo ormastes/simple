@@ -1,0 +1,283 @@
+# @cover src/app/llm_caret/auth/subscription_store_v1.spl 80%
+# @cover src/app/llm_caret/auth/login_agent_v1.spl 80%
+# @cover src/app/llm_caret/auth/auth_a2ui_surface_v1.spl 80%
+"""
+## Purpose and audience
+Purpose: Unit verification for Caret multi-subscription SDN store, login handoff
+state machine agent (`agy`, `kimi`, `codex`, `claude`), and A2UI auth surface
+(`IdeA2uiHost` mount, sync, `sendDataModel: false`, and action dispatch).
+Audience: Caret authentication and workbench engineers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    SubscriptionProfileV1,
+    subscription_profile_new,
+    login_env_plan_get_v1,
+    subscription_registry_decode_sdn_v1
+}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.login_agent_v1.{CaretLoginAgentV1}
+use app.llm_caret.auth.auth_a2ui_surface_v1.{
+    caret_auth_a2ui_screen_sdn_v1,
+    caret_auth_a2ui_mount_into_ide_host,
+    caret_auth_a2ui_sync
+}
+
+fn _make_profile(
+    sub_id: text,
+    provider: ProviderCliProviderV1,
+    label: text,
+    root_dir: text,
+    mode: SubscriptionAuthModeV1
+) -> SubscriptionProfileV1:
+    var p = subscription_profile_new(
+        sub_id,
+        provider,
+        label,
+        root_dir + "/iso/" + sub_id,
+        mode
+    ).unwrap()
+    p.browser_profile_dir = root_dir + "/browser/" + sub_id
+    p
+
+describe "CaretSubscriptionStoreV1 SDN persistence and scope switching":
+    it "adds, lists, removes, creates isolation dirs, saves/reloads SDN, and switches active subscription by scope":
+        val base = "/tmp/caret_sub_l2_store_test_1"
+        val _clean0 = dir_remove_all(base)
+        val store_path = base + "/subs.sdn"
+
+        step("Create store, add profiles for claude, codex, kimi, agy, and ensure dirs")
+        var store = CaretSubscriptionStoreV1.load_or_new(store_path).unwrap()
+        var claude_work = _make_profile("claude-work", ProviderCliProviderV1.Claude, "Claude Work", base, SubscriptionAuthModeV1.BrowserOAuth)
+        claude_work.is_default = true
+        val claude_pers = _make_profile("claude-pers", ProviderCliProviderV1.Claude, "Claude Personal", base, SubscriptionAuthModeV1.BrowserOAuth)
+        val codex_main = _make_profile("codex-main", ProviderCliProviderV1.Codex, "Codex Main", base, SubscriptionAuthModeV1.DeviceCode)
+        val kimi_cn = _make_profile("kimi-cn", ProviderCliProviderV1.Kimi, "Kimi CN", base, SubscriptionAuthModeV1.DeviceCode)
+        val agy_corp = _make_profile("agy-corp", ProviderCliProviderV1.Agy, "Agy Corp", base, SubscriptionAuthModeV1.BrowserOAuth)
+
+        expect(store.add_profile(claude_work).is_ok()).to_equal(true)
+        expect(store.add_profile(claude_pers).is_ok()).to_equal(true)
+        expect(store.add_profile(codex_main).is_ok()).to_equal(true)
+        expect(store.add_profile(kimi_cn).is_ok()).to_equal(true)
+        expect(store.add_profile(agy_corp).is_ok()).to_equal(true)
+        expect(store.add_profile(claude_work).is_err()).to_equal(true)
+
+        expect(store.list_profiles(None).len()).to_equal(5)
+        expect(store.list_profiles(Some(ProviderCliProviderV1.Claude)).len()).to_equal(2)
+        expect(store.find_profile("agy-corp").is_some()).to_equal(true)
+
+        val dirs = store.ensure_profile_dirs("agy-corp").unwrap()
+        expect(is_dir(dirs.isolation_dir)).to_equal(true)
+        expect(is_dir(dirs.browser_profile_dir)).to_equal(true)
+
+        step("Set scope-specific active subscriptions and update status")
+        expect(store.set_active_subscription("local", ProviderCliProviderV1.Claude, "claude-work").is_ok()).to_equal(true)
+        expect(store.set_active_subscription("gpu-host", ProviderCliProviderV1.Claude, "claude-pers").is_ok()).to_equal(true)
+        expect(store.set_active_subscription("local", ProviderCliProviderV1.Claude, "codex-main").is_err()).to_equal(true)
+        expect(store.update_profile_status("claude-work", LoginHandoffStateV1.Authenticated, 1700001000000).is_ok()).to_equal(true)
+
+        step("Save and reload from SDN; verify primary file decodes cleanly with zero secrets")
+        expect(store.save().is_ok()).to_equal(true)
+        expect(file_exists(store_path)).to_equal(true)
+        val raw_sdn = file_read_text(store_path)
+        expect(raw_sdn.contains("access_token")).to_equal(false)
+        expect(raw_sdn.contains("refresh_token")).to_equal(false)
+        val decoded_snap = subscription_registry_decode_sdn_v1(raw_sdn).unwrap()
+        expect(decoded_snap.profiles.len()).to_equal(5)
+
+        var reloaded = CaretSubscriptionStoreV1.load_or_new(store_path).unwrap()
+        expect(reloaded.list_profiles(None).len()).to_equal(5)
+        expect(reloaded.active_subscription("local", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-work")
+        expect(reloaded.active_subscription("gpu-host", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-pers")
+        expect(reloaded.profile_status("claude-work")).to_equal(LoginHandoffStateV1.Authenticated)
+        expect(reloaded.find_profile("claude-work").unwrap().last_verified_at_ms).to_equal(1700001000000)
+
+        step("Remove profile and confirm scope cleanup")
+        expect(reloaded.remove_profile("claude-pers").is_ok()).to_equal(true)
+        expect(reloaded.find_profile("claude-pers").is_none()).to_equal(true)
+        expect(reloaded.active_subscription("gpu-host", ProviderCliProviderV1.Claude).is_none()).to_equal(true)
+
+        val _clean1 = dir_remove_all(base)
+
+describe "CaretLoginAgentV1 handoff state machine across agy, kimi, codex, claude":
+    it "drives agy Google OAuth + HW-key flow, remote tunnel suggestion, status check, and auto_open_session_plan":
+        val base = "/tmp/caret_sub_l2_agent_agy"
+        val _clean0 = dir_remove_all(base)
+        var store = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        val agy = _make_profile("agy-corp", ProviderCliProviderV1.Agy, "Agy Corp", base, SubscriptionAuthModeV1.BrowserOAuth)
+        expect(store.add_profile(agy).is_ok()).to_equal(true)
+
+        var agent = CaretLoginAgentV1.new(store)
+
+        step("Reject auto_open_session_plan before authentication")
+        expect(agent.auto_open_session_plan(store, "agy-corp", []).is_err()).to_equal(true)
+
+        step("Begin remote agy login -> LaunchingCli -> CapturingChallenge")
+        val s0 = agent.begin_login(agy, true, "dev@gpu-box-1", "/tmp/caret_browser_hook.sh", 1000).unwrap()
+        expect(s0.state).to_equal(LoginHandoffStateV1.CapturingChallenge)
+        expect(s0.state_history).to_equal([LoginHandoffStateV1.LaunchingCli, LoginHandoffStateV1.CapturingChallenge])
+        expect(login_env_plan_get_v1(s0.env_plan, "HOME")).to_equal(base + "/iso/agy-corp")
+        expect(login_env_plan_get_v1(s0.env_plan, "BROWSER")).to_equal("/tmp/caret_browser_hook.sh")
+
+        step("Ingest Google OAuth + FIDO2 HW-key challenge without bypassing gate")
+        val chunk = "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback\nTap your FIDO2 security key (WebAuthn) to authenticate."
+        val s1 = agent.ingest_cli_output("agy-corp", chunk, 1005).unwrap()
+        expect(s1.state).to_equal(LoginHandoffStateV1.AwaitingUserBrowser)
+        expect(s1.challenge.is_google_oauth).to_equal(true)
+        expect(s1.challenge.hw_key_hint).to_equal(true)
+        expect(s1.challenge.callback_port).to_equal(43210)
+        expect(s1.tunnel_suggestion).to_equal("ssh -N -L 127.0.0.1:43210:127.0.0.1:43210 dev@gpu-box-1")
+
+        step("Confirm browser complete -> VerifyingStatus -> Authenticated -> auto_open_session_plan")
+        val s2 = agent.confirm_browser_complete("agy-corp", 1010).unwrap()
+        expect(s2.state).to_equal(LoginHandoffStateV1.VerifyingStatus)
+        val s3 = agent.complete_status_check("agy-corp", 0, "ok", 1020).unwrap()
+        expect(s3.state).to_equal(LoginHandoffStateV1.Authenticated)
+        expect(store.profile_status("agy-corp")).to_equal(LoginHandoffStateV1.Authenticated)
+        expect(store.find_profile("agy-corp").unwrap().last_verified_at_ms).to_equal(1020)
+
+        val open_plan = agent.auto_open_session_plan(store, "agy-corp", ["--model", "gemini-2.5-pro"]).unwrap()
+        expect(open_plan.program).to_equal("agy")
+        expect(open_plan.login_argv).to_equal(["--model", "gemini-2.5-pro"])
+        expect(login_env_plan_get_v1(open_plan, "HOME")).to_equal(base + "/iso/agy-corp")
+        expect(login_env_plan_get_v1(open_plan, "CARET_SMUX_SESSION")).to_equal("caret-agy-agy-corp")
+        expect(login_env_plan_get_v1(open_plan, "CARET_SUB_ID")).to_equal("agy-corp")
+
+        val _clean1 = dir_remove_all(base)
+
+    it "drives kimi device-code input, codex login failure/retry, claude callback tunnel, and cancel":
+        val base = "/tmp/caret_sub_l2_agent_multi"
+        val _clean0 = dir_remove_all(base)
+        var store = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        var kimi = _make_profile("kimi-main", ProviderCliProviderV1.Kimi, "Kimi Main", base, SubscriptionAuthModeV1.DeviceCode)
+        kimi.region = "global"
+        val codex = _make_profile("codex-work", ProviderCliProviderV1.Codex, "Codex Work", base, SubscriptionAuthModeV1.DeviceCode)
+        val claude = _make_profile("claude-pro", ProviderCliProviderV1.Claude, "Claude Pro", base, SubscriptionAuthModeV1.BrowserOAuth)
+        expect(store.add_profile(kimi).is_ok()).to_equal(true)
+        expect(store.add_profile(codex).is_ok()).to_equal(true)
+        expect(store.add_profile(claude).is_ok()).to_equal(true)
+
+        var agent = CaretLoginAgentV1.new(store)
+
+        step("Kimi device-code capture -> submit_user_input -> confirm -> Authenticated")
+        val _k0 = agent.begin_login(kimi, false, "", "", 2000).unwrap()
+        val k1 = agent.ingest_cli_output("kimi-main", "Enter device code K1M2-8B4C in browser", 2001).unwrap()
+        expect(k1.state).to_equal(LoginHandoffStateV1.AwaitingUserInput)
+        expect(k1.challenge.device_code).to_equal("K1M2-8B4C")
+        expect(agent.submit_user_input("kimi-main", "", 2002).is_err()).to_equal(true)
+        val k2 = agent.submit_user_input("kimi-main", "confirm", 2003).unwrap()
+        expect(k2.queued_inputs).to_equal(["confirm"])
+        val _k3 = agent.confirm_browser_complete("kimi-main", 2004).unwrap()
+        val k4 = agent.complete_status_check("kimi-main", 0, "doctor ok", 2005).unwrap()
+        expect(k4.state).to_equal(LoginHandoffStateV1.Authenticated)
+        val k_open = agent.auto_open_session_plan(store, "kimi-main", []).unwrap()
+        expect(k_open.program).to_equal("kimi")
+        expect(login_env_plan_get_v1(k_open, "KIMI_CODE_HOME")).to_equal(base + "/iso/kimi-main")
+
+        step("Codex login failure transitions to Failed and allows fresh retry")
+        val _c0 = agent.begin_login(codex, false, "", "", 3000).unwrap()
+        val _c1 = agent.ingest_cli_output("codex-work", "Visit https://auth.openai.com/codex/device code WXYZ-9876", 3001).unwrap()
+        val _c2 = agent.confirm_browser_complete("codex-work", 3002).unwrap()
+        val c_fail = agent.complete_status_check("codex-work", 1, "not logged in", 3003).unwrap()
+        expect(c_fail.state).to_equal(LoginHandoffStateV1.Failed)
+        expect(store.profile_status("codex-work")).to_equal(LoginHandoffStateV1.Failed)
+        expect(agent.auto_open_session_plan(store, "codex-work", []).is_err()).to_equal(true)
+
+        val _c_retry = agent.begin_login(codex, false, "", "", 3010).unwrap()
+        val _c_conf = agent.confirm_browser_complete("codex-work", 3011).unwrap()
+        val c_ok = agent.complete_status_check("codex-work", 0, "Logged in", 3012).unwrap()
+        expect(c_ok.state).to_equal(LoginHandoffStateV1.Authenticated)
+        val c_open = agent.auto_open_session_plan(store, "codex-work", ["--model", "gpt-5"]).unwrap()
+        expect(c_open.program).to_equal("codex")
+        expect(login_env_plan_get_v1(c_open, "CODEX_HOME")).to_equal(base + "/iso/codex-work")
+
+        step("Claude remote localhost callback tunnel + cancel")
+        expect(agent.begin_login(claude, true, "bad;target", "", 4000).is_err()).to_equal(true)
+        val _cl0 = agent.begin_login(claude, true, "ops@ml-node", "/tmp/hook.sh", 4001).unwrap()
+        val cl1 = agent.ingest_cli_output("claude-pro", "Listening on http://localhost:1455/auth/callback", 4002).unwrap()
+        expect(cl1.tunnel_suggestion).to_equal("ssh -N -L 127.0.0.1:1455:127.0.0.1:1455 ops@ml-node")
+        val cl_cancel = agent.cancel("claude-pro").unwrap()
+        expect(cl_cancel.state).to_equal(LoginHandoffStateV1.Cancelled)
+        expect(store.profile_status("claude-pro")).to_equal(LoginHandoffStateV1.Cancelled)
+
+        val _clean1 = dir_remove_all(base)
+
+describe "Caret Auth A2UI Surface on IdeA2uiHost":
+    it "mounts strict 8-col A2UI screen, enforces sendDataModel=false, syncs non-secret state, and dispatches auth.* actions":
+        val base = "/tmp/caret_sub_l2_a2ui"
+        val _clean0 = dir_remove_all(base)
+        var store = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        val agy = _make_profile("agy-a2ui", ProviderCliProviderV1.Agy, "Agy A2UI", base, SubscriptionAuthModeV1.BrowserOAuth)
+        val kimi = _make_profile("kimi-a2ui", ProviderCliProviderV1.Kimi, "Kimi A2UI", base, SubscriptionAuthModeV1.DeviceCode)
+        expect(store.add_profile(agy).is_ok()).to_equal(true)
+        expect(store.add_profile(kimi).is_ok()).to_equal(true)
+        expect(store.set_active_subscription("local", ProviderCliProviderV1.Agy, "agy-a2ui").is_ok()).to_equal(true)
+
+        var agent = CaretLoginAgentV1.new(store)
+        val _s0 = agent.begin_login(agy, true, "dev@box", "/tmp/hook.sh", 5000).unwrap()
+        val _s1 = agent.ingest_cli_output(
+            "agy-a2ui",
+            "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcb\nUse FIDO2 security key.",
+            5001
+        ).unwrap()
+
+        step("Verify screen SDN has strict 8-col header and interactive controls")
+        val sdn = caret_auth_a2ui_screen_sdn_v1()
+        expect(sdn.contains("|id, parent, slot, order, region, repeat, key, expression|")).to_equal(true)
+        expect(sdn.contains("$/draft/auth_input")).to_equal(true)
+        expect(sdn.contains("auth.login")).to_equal(true)
+        expect(sdn.contains("auth.submit_input")).to_equal(true)
+        expect(sdn.contains("auth.confirm")).to_equal(true)
+        expect(sdn.contains("auth.switch")).to_equal(true)
+        expect(sdn.contains("auth.open_session")).to_equal(true)
+        expect(sdn.contains("auth.cancel")).to_equal(true)
+
+        step("Mount into IdeA2uiHost and sync store + login_agent")
+        var ide_host = IdeA2uiHost.create()
+        val mount_res = caret_auth_a2ui_mount_into_ide_host(
+            ide_host, "caret.auth_panel", "alice", "auth_surface_secret_2026", 5002
+        )
+        expect(mount_res.is_ok()).to_equal(true)
+        expect(ide_host.has_surface("caret.auth_panel")).to_equal(true)
+
+        val tree_res = caret_auth_a2ui_sync(ide_host, "caret.auth_panel", store, agent, "local")
+        expect(tree_res.is_ok()).to_equal(true)
+
+        val wire_msgs = ide_host.export_surface_wire_json("caret.auth_panel").unwrap()
+        expect(wire_msgs.len()).to_equal(2)
+        expect(wire_msgs[0].contains("\"sendDataModel\":false")).to_equal(true)
+
+        val html = ide_host.render_surface_html("caret.auth_panel").unwrap()
+        expect(html.contains("Caret Multi-Subscription Auth")).to_equal(true)
+        expect(html.contains("agy-a2ui")).to_equal(true)
+        expect(html.contains("accounts.google.com")).to_equal(true)
+        expect(html.contains("ssh -N -L 127.0.0.1:43210:127.0.0.1:43210 dev@box")).to_equal(true)
+
+        step("Verify /draft/auth_input writable vs protected draft path rejection and auth.* dispatch")
+        expect(ide_host.edit_surface_draft("caret.auth_panel", "alice", "/draft/auth_input", "WXYZ-9876").is_ok()).to_equal(true)
+        expect(ide_host.surface_draft_text("caret.auth_panel", "/draft/auth_input")).to_equal("WXYZ-9876")
+        expect(ide_host.edit_surface_draft("caret.auth_panel", "alice", "/draft/selected_sub_id", "hijack").is_err()).to_equal(true)
+
+        val sub_arg = [A2uiObjectEntry(key: "sub_id", value: A2uiValue.Text(value: "agy-a2ui"))]
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.login", sub_arg, 5010).unwrap()).to_equal("auth.login:agy-a2ui")
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.confirm", sub_arg, 5011).unwrap()).to_equal("auth.confirm:agy-a2ui")
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.switch", sub_arg, 5012).unwrap()).to_equal("auth.switch:agy-a2ui")
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.open_session", sub_arg, 5013).unwrap()).to_equal("auth.open_session:agy-a2ui")
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.cancel", sub_arg, 5014).unwrap()).to_equal("auth.cancel:agy-a2ui")
+
+        val submit_args = [
+            A2uiObjectEntry(key: "sub_id", value: A2uiValue.Text(value: "kimi-a2ui")),
+            A2uiObjectEntry(key: "input", value: A2uiValue.Text(value: "WXYZ-9876"))
+        ]
+        expect(ide_host.dispatch_surface_action("caret.auth_panel", "auth.submit_input", submit_args, 5015).unwrap()).to_equal("auth.submit_input:kimi-a2ui:WXYZ-9876")
+
+        val _clean1 = dir_remove_all(base)

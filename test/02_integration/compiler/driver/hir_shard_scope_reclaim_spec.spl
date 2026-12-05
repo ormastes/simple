@@ -40,7 +40,7 @@ fn scope_fixture_build(root: text, object_lane: text, output: text) -> (text, i6
     (out + "\n" + err, code)
 
 describe "HIR shard transient lifetime":
-    slow_it "executes reclaimed cold/warm cache bodies and rejects an atomic entry publication failure":
+    slow_it "executes reclaimed cold/warm cache bodies and survives an atomic entry publication failure as UNCACHED":
         val producer = rt_env_get("SIMPLE_BINARY") ?? ""
         expect(producer != "").to_equal(true)
         expect(file_exists(producer)).to_equal(true)
@@ -80,8 +80,21 @@ describe "HIR shard transient lifetime":
         val blocked_entry = root + "/hir/" + victim
         expect(rt_file_delete(blocked_entry)).to_equal(true)
         expect(dir_create_all(blocked_entry)).to_equal(true)
-        val rejected_output = root + "/must-not-exist.exe"
-        val (failure_log, failure_code) = scope_fixture_build(root, "fault-objects", rejected_output)
-        expect(failure_code != 0).to_equal(true)
-        expect(failure_log).to_contain("HIR shard cache publication failed")
-        expect(file_exists(rejected_output)).to_equal(false)
+        # Since 2026-12-04 a failed publication is retried once and then the
+        # module finishes PASS+UNCACHED: the main build lowers it and the build
+        # succeeds (a cache that cannot store is a slow build, not a wrong one).
+        # Before, one refusal cancelled the whole HIR pool
+        # (doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md).
+        val fault_output = root + "/fault.exe"
+        val (fault_log, fault_code) = scope_fixture_build(root, "fault-objects", fault_output)
+        expect(fault_code).to_equal(0)
+        # The worker's own note goes to its stderr, which is not transported
+        # on every host; the main build re-stores the same key, fails the same
+        # way, and its summary names the refusing half.
+        expect(fault_log).not_to_contain("HIR shard cache publication failed")
+        expect(fault_log).to_contain("io_class=native")
+        expect(file_exists(fault_output)).to_equal(true)
+        val (fault_stdout, fault_stderr, fault_run) = rt_process_run(fault_output, [])
+        expect(fault_run).to_equal(0)
+        expect(fault_stdout).to_equal(cold_stdout)
+        expect(fault_stderr).to_equal("")

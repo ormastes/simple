@@ -99,3 +99,8 @@ Verdict: **parse failure FIXED at tip; one residual RED example found and fixed 
   operator on float operands" diagnostic.
 - After: **75/75 PASS** on the tracked seed; canary
   `test/02_integration/app/context_log_modes_spec.spl` 4/4.
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED on Linux
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/svmg_lowering_spec.spl --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- `test/01_unit/compiler/backend/svmg_lowering_spec.spl`: 75/75 PASS, 0 failures.
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

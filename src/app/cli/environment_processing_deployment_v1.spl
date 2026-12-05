@@ -1,0 +1,61 @@
+"""File-backed signed processing deployment entry for the serialized environment composition owner."""
+
+use app.io.mod.{file_read_regular_no_follow_bounded_bytes}
+use app.cli.environment_processing_activation_v1.{app_issue_static_processing_cpu_generation_v1}
+use compiler.driver.environment_composite_publication_owner_v1.{EnvironmentCompositePublicationOwnerV1,
+    EnvironmentCompositePublicationOwnerTokenV1, environment_processing_cpu_publication_project_v1,
+    environment_processing_cpu_publication_verify_build_v1, environment_processing_vulkan_strict_publication_project_v1,
+    environment_processing_vulkan_strict_publication_verify_build_v1, environment_processing_issue_static_vulkan_strict_generation_v1}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.composition.provider_generation.{ProviderGenerationManagerV1}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1, SFFI_ADMISSION_MAX_TEXT}
+
+# The token is the output of environment_processing_cpu_publication_admit_v1.
+# The deployer supplies its expected target and trust roots independently of
+# these files. After issuance it stages the existing switch with this same
+# token and handle, retaining both on a retryable switch/rollback error.
+# @allow(primitive_api) Passes the native CPU provider handle and returns its generation.
+pub fn app_issue_static_processing_cpu_files_v1(manager: ProviderGenerationManagerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        handle: u64, target: text, trust_roots: [SffiAdmissionTrustRootV1],
+        evidence_path: text, signature_path: text) -> Result<u64, text>:
+    val evidence = _read_processing_evidence_v1(evidence_path, signature_path)?
+    environment_processing_cpu_publication_verify_build_v1(publications, token, target, evidence.content, evidence.signature, trust_roots)?
+    app_issue_static_processing_cpu_generation_v1(manager, publications, token, handle)
+
+struct _ProcessingEvidenceFilesV1:
+    content: text
+    signature: [u8]
+
+fn _read_processing_evidence_v1(evidence_path: text, signature_path: text) -> Result<_ProcessingEvidenceFilesV1, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(evidence_path, SFFI_ADMISSION_MAX_TEXT)?
+    val signature = file_read_regular_no_follow_bounded_bytes(signature_path, 64)?
+    if signature.len() != 64: return Err("processing-static-deployment-signature-size")
+    val content = match io_legacy_utf8(bytes):
+        case Ok(value): value
+        case Err(_): return Err("processing-static-deployment-evidence-encoding")
+    Ok(_ProcessingEvidenceFilesV1(content: content, signature: signature))
+
+pub enum AppIssuedStaticProcessingV1:
+    CpuReference(u64)
+    VulkanStrict(u64)
+
+# The publication owner selects the service. A failure after selection is final
+# for this call, including signature, measurement and compiled-route failures.
+# @allow(primitive_api) Passes the native provider handle unchanged to signed generation admission.
+pub fn app_issue_static_processing_files_v1(manager: ProviderGenerationManagerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        handle: u64, target: text, trust_roots: [SffiAdmissionTrustRootV1],
+        evidence_path: text, signature_path: text) -> Result<AppIssuedStaticProcessingV1, text>:
+    val cpu = environment_processing_cpu_publication_project_v1(publications, token).is_ok()
+    val vulkan = environment_processing_vulkan_strict_publication_project_v1(publications, token).is_ok()
+    if cpu == vulkan: return Err("processing-static-deployment-route-unadmitted")
+    if cpu:
+        val generation = app_issue_static_processing_cpu_files_v1(manager, publications, token, handle,
+            target, trust_roots, evidence_path, signature_path)?
+        return Ok(AppIssuedStaticProcessingV1.CpuReference(generation))
+    val evidence = _read_processing_evidence_v1(evidence_path, signature_path)?
+    environment_processing_vulkan_strict_publication_verify_build_v1(publications, token, target,
+        evidence.content, evidence.signature, trust_roots)?
+    val generation = environment_processing_issue_static_vulkan_strict_generation_v1(manager, publications, token, handle)?
+    Ok(AppIssuedStaticProcessingV1.VulkanStrict(generation))

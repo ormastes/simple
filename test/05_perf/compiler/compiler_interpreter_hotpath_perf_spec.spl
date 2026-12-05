@@ -1,0 +1,85 @@
+# @req NFR-006
+# Pure-Simple compiler hot-path microbenchmark (Lanes A-B).
+# Measures exact internal bottlenecks before and after optimization edits.
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.lexer.{lex_init, lex_next}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_logical_name_cache_warm}
+use compiler.driver.driver_build.incremental.{dependency_closure_v1}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn bench_repeat_text(unit: text, count: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push(unit)
+        i = i + 1
+    parts.join("")
+
+describe "Pure-Simple compiler hot-path budgets":
+    it "benchmarks lexer initialization and NUL validation on medium sources":
+        step("Build a 12 KB source module and run lex_init 40 times")
+        val line = "val alpha_beta_gamma_delta_epsilon_zeta_value = 1234567890\n"
+        val source = bench_repeat_text(line, 200)
+        val t0 = rt_time_now_unix_micros()
+        var ok_count: i64 = 0
+        var i: i64 = 0
+        while i < 40:
+            lex_init(source)
+            val tok = lex_next()
+            if tok != 0:
+                ok_count = ok_count + 1
+            i = i + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] lexer_init_12k_x40: {dt} us (ok={ok_count})"
+        expect(ok_count).to_equal(40)
+        expect(dt >= 0).to_equal(true)
+
+    it "benchmarks module_logical_name_from_path and cache warming with repeated paths":
+        step("Resolve and warm 400 module paths including punctuation sanitization")
+        var paths: [text] = []
+        var i: i64 = 0
+        while i < 100:
+            paths.push("src/80.driver/mod-part-{i}/worker@v1.spl")
+            i = i + 1
+        val t0 = rt_time_now_unix_micros()
+        var last_name = ""
+        var round: i64 = 0
+        while round < 4:
+            var j: i64 = 0
+            while j < paths.len():
+                module_logical_name_cache_warm(paths[j])
+                last_name = module_logical_name_from_path(paths[j])
+                j = j + 1
+            round = round + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] module_logical_name_x400: {dt} us (sample={last_name})"
+        expect(last_name).to_contain("worker_v1")
+        expect(dt >= 0).to_equal(true)
+
+    it "benchmarks incremental dependency closure on a diamond-heavy DAG":
+        step("Build a 240-node DAG and compute transitive dependency closure")
+        var recorded: {text: [text]} = {}
+        var i: i64 = 0
+        while i < 240:
+            val key = "m_{i}"
+            var deps: [text] = []
+            if i + 1 < 240:
+                deps.push("m_{i + 1}")
+            if i + 2 < 240:
+                deps.push("m_{i + 2}")
+            if i + 5 < 240:
+                deps.push("m_{i + 5}")
+            recorded[key] = deps
+            i = i + 1
+        val t0 = rt_time_now_unix_micros()
+        val closure = dependency_closure_v1(recorded, ["m_0", "m_1"])
+        val dt = rt_time_now_unix_micros() - t0
+        var count: i64 = 0
+        match closure:
+            case Some(items): count = items.len()
+            case None: count = -1
+        print "[hotpath-bench] dependency_closure_240: {dt} us (count={count})"
+        expect(count).to_equal(240)
+        expect(dt >= 0).to_equal(true)

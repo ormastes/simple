@@ -50,6 +50,8 @@ enum JoinPointKind:
     Decision
     Condition
     Error
+    FieldGet
+    FieldSet
 
 # ============================================================================
 # Helper Structs (replacing tuples for Core compatibility)
@@ -380,7 +382,48 @@ fn aop_pointcut_skip_balanced(tokens: [text], open_idx: i64) -> i64:
         i = i + 1
     i
 
-fn aop_pointcut_eval_selector(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
+struct AopTargetContext:
+    fn_name: text
+    module_path: text
+    attributes: [text]
+    access_kind: text
+    field_target: text
+    is_semantic_artifact: bool
+
+fn aop_is_semantic_artifact_attr(attributes: [text]) -> bool:
+    for a in attributes:
+        if a == "semantic_artifact" or a.starts_with("semantic_artifact"):
+            return true
+    false
+
+fn _aop_join_inner_tokens(tokens: [text], open_idx: i64, close_idx: i64) -> text:
+    var out = ""
+    var idx = open_idx + 1
+    val end_idx = close_idx - 1
+    while idx < end_idx:
+        out = out + tokens[idx]
+        idx = idx + 1
+    out
+
+fn _aop_field_tail(field_target: text) -> text:
+    if field_target == "":
+        return ""
+    val parts = field_target.split(".")
+    if parts.len() == 0:
+        return field_target
+    parts[parts.len() - 1]
+
+fn _aop_match_field_pattern(pattern: text, field_target: text) -> bool:
+    if field_target == "":
+        return false
+    if aop_pointcut_glob(pattern, field_target):
+        return true
+    val tail = _aop_field_tail(field_target)
+    if tail != "" and aop_pointcut_glob(pattern, tail):
+        return true
+    false
+
+fn aop_pointcut_eval_selector_target(tokens: [text], pos: i64, ctx: AopTargetContext) -> AopPointcutBool:
     val name = tokens[pos]
     val p = pos + 1
     if p >= tokens.len() or tokens[p] != "(":
@@ -388,69 +431,95 @@ fn aop_pointcut_eval_selector(tokens: [text], pos: i64, fn_name: text) -> AopPoi
     val open_idx = p
     val close_idx = aop_pointcut_skip_balanced(tokens, open_idx)
     if name == "execution":
-        # inner tokens: [RET, QNAME, "(", ...args..., ")"] — only QNAME (the
-        # function-name glob) is matched; return type and arg patterns are
-        # accepted but not filtered (core scope).
+        if ctx.access_kind != "" or ctx.is_semantic_artifact or aop_is_semantic_artifact_attr(ctx.attributes):
+            return AopPointcutBool(pos: close_idx, matched: false)
         if open_idx + 2 < close_idx:
             var qname = ""
             var name_idx = open_idx + 2
             while name_idx < close_idx and tokens[name_idx] != "(":
                 qname = qname + tokens[name_idx]
                 name_idx = name_idx + 1
-            return AopPointcutBool(pos: close_idx, matched: aop_pointcut_glob(qname, fn_name))
+            return AopPointcutBool(pos: close_idx, matched: aop_pointcut_glob(qname, ctx.fn_name))
         return AopPointcutBool(pos: close_idx, matched: false)
-    # attr(...) / within(...) / other selectors: parsed (so combinators still
-    # work) but never match — same as the interp side.
+    if name == "within":
+        if ctx.module_path == "":
+            return AopPointcutBool(pos: close_idx, matched: false)
+        val pat = _aop_join_inner_tokens(tokens, open_idx, close_idx)
+        return AopPointcutBool(pos: close_idx, matched: aop_pointcut_glob(pat, ctx.module_path))
+    if name == "attr":
+        val attr_name = _aop_join_inner_tokens(tokens, open_idx, close_idx)
+        var has_attr = false
+        for a in ctx.attributes:
+            if a == attr_name:
+                has_attr = true
+        return AopPointcutBool(pos: close_idx, matched: has_attr)
+    if name == "get":
+        val pat = _aop_join_inner_tokens(tokens, open_idx, close_idx)
+        val is_get = ctx.access_kind == "read" or ctx.access_kind == "read_modify_write"
+        return AopPointcutBool(pos: close_idx, matched: is_get and _aop_match_field_pattern(pat, ctx.field_target))
+    if name == "set":
+        val pat = _aop_join_inner_tokens(tokens, open_idx, close_idx)
+        val is_set = ctx.access_kind == "write" or ctx.access_kind == "read_modify_write"
+        return AopPointcutBool(pos: close_idx, matched: is_set and _aop_match_field_pattern(pat, ctx.field_target))
     AopPointcutBool(pos: close_idx, matched: false)
 
-fn aop_pointcut_eval_or(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
-    var r = aop_pointcut_eval_and(tokens, pos, fn_name)
+fn aop_pointcut_eval_or_target(tokens: [text], pos: i64, ctx: AopTargetContext) -> AopPointcutBool:
+    var r = aop_pointcut_eval_and_target(tokens, pos, ctx)
     var result = r.matched
     var p = r.pos
     while p < tokens.len() and tokens[p] == "|":
-        val r2 = aop_pointcut_eval_and(tokens, p + 1, fn_name)
+        val r2 = aop_pointcut_eval_and_target(tokens, p + 1, ctx)
         result = result or r2.matched
         p = r2.pos
     AopPointcutBool(pos: p, matched: result)
 
-fn aop_pointcut_eval_and(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
-    var r = aop_pointcut_eval_not(tokens, pos, fn_name)
+fn aop_pointcut_eval_and_target(tokens: [text], pos: i64, ctx: AopTargetContext) -> AopPointcutBool:
+    var r = aop_pointcut_eval_not_target(tokens, pos, ctx)
     var result = r.matched
     var p = r.pos
     while p < tokens.len() and tokens[p] == "&":
-        val r2 = aop_pointcut_eval_not(tokens, p + 1, fn_name)
+        val r2 = aop_pointcut_eval_not_target(tokens, p + 1, ctx)
         result = result and r2.matched
         p = r2.pos
     AopPointcutBool(pos: p, matched: result)
 
-fn aop_pointcut_eval_not(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
+fn aop_pointcut_eval_not_target(tokens: [text], pos: i64, ctx: AopTargetContext) -> AopPointcutBool:
     if pos < tokens.len() and tokens[pos] == "!":
-        val r = aop_pointcut_eval_not(tokens, pos + 1, fn_name)
+        val r = aop_pointcut_eval_not_target(tokens, pos + 1, ctx)
         return AopPointcutBool(pos: r.pos, matched: not r.matched)
-    aop_pointcut_eval_primary(tokens, pos, fn_name)
+    aop_pointcut_eval_primary_target(tokens, pos, ctx)
 
-fn aop_pointcut_eval_primary(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
+fn aop_pointcut_eval_primary_target(tokens: [text], pos: i64, ctx: AopTargetContext) -> AopPointcutBool:
     if pos >= tokens.len():
         return AopPointcutBool(pos: pos, matched: false)
     if tokens[pos] == "(":
-        val r = aop_pointcut_eval_or(tokens, pos + 1, fn_name)
+        val r = aop_pointcut_eval_or_target(tokens, pos + 1, ctx)
         var p = r.pos
         if p < tokens.len() and tokens[p] == ")":
             p = p + 1
         return AopPointcutBool(pos: p, matched: r.matched)
-    aop_pointcut_eval_selector(tokens, pos, fn_name)
+    aop_pointcut_eval_selector_target(tokens, pos, ctx)
 
-pub fn aop_pointcut_matches(predicate_text: text, fn_name: text) -> bool:
-    """Match a parser-tokenized pointcut predicate (execution selectors
-    with &,|,!,() combinators) against a function name. Shares lexing with
-    interpreter_aop_weave.interp_aop_predicate_matches — see the parity spec."""
+fn aop_pointcut_matches_target(predicate_text: text, target: AopTargetContext) -> bool:
     val tokens = aop_pointcut_tokenize(predicate_text)
     if validate_predicate_tokens(tokens) != "":
         return false
     if tokens.len() == 0:
         return false
-    val r = aop_pointcut_eval_or(tokens, 0, fn_name)
+    val r = aop_pointcut_eval_or_target(tokens, 0, target)
     r.matched
+
+fn aop_pointcut_eval_selector(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
+    aop_pointcut_eval_selector_target(tokens, pos, AopTargetContext(fn_name: fn_name, module_path: "", attributes: [], access_kind: "", field_target: "", is_semantic_artifact: false))
+
+fn aop_pointcut_eval_or(tokens: [text], pos: i64, fn_name: text) -> AopPointcutBool:
+    aop_pointcut_eval_or_target(tokens, pos, AopTargetContext(fn_name: fn_name, module_path: "", attributes: [], access_kind: "", field_target: "", is_semantic_artifact: false))
+
+pub fn aop_pointcut_matches(predicate_text: text, fn_name: text) -> bool:
+    """Match a parser-tokenized pointcut predicate (execution selectors
+    with &,|,!,() combinators) against a function name. Shares lexing with
+    interpreter_aop_weave.interp_aop_predicate_matches — see the parity spec."""
+    aop_pointcut_matches_target(predicate_text, AopTargetContext(fn_name: fn_name, module_path: "", attributes: [], access_kind: "", field_target: "", is_semantic_artifact: false))
 
 fn matches_predicate(predicate_text: text, ctx: JoinPointContext) -> bool:
     val pred = predicate_text.trim()
@@ -470,7 +539,9 @@ fn matches_predicate(predicate_text: text, ctx: JoinPointContext) -> bool:
     # to the tokenized matcher so the MIR-weave path matches what the interp path
     # already matches.
     if pred.contains("("):
-        return aop_pointcut_matches(pred, ctx.function_name)
+        return aop_pointcut_matches_target(pred, AopTargetContext(fn_name: ctx.function_name, module_path: ctx.module_path, attributes: ctx.attributes, access_kind: "", field_target: "", is_semantic_artifact: aop_is_semantic_artifact_attr(ctx.attributes)))
+    if aop_is_semantic_artifact_attr(ctx.attributes):
+        return false
     glob_match(pred, ctx.function_name)
 
 fn matches_join_point_predicate(predicate_text: text, join_point: JoinPoint) -> bool:
@@ -481,6 +552,10 @@ fn matches_join_point_predicate(predicate_text: text, join_point: JoinPoint) -> 
         return join_point.kind == JoinPointKind.VariableAssignment
     if pred == "join:execution":
         return join_point.kind == JoinPointKind.Execution
+    if pred == "join:field_get":
+        return join_point.kind == JoinPointKind.FieldGet
+    if pred == "join:field_set":
+        return join_point.kind == JoinPointKind.FieldSet
     false
 
 fn predicate_specificity(predicate_text: text) -> i64:
@@ -584,11 +659,14 @@ pub fn match_advice_for_join_point(config: WeavingConfig, join_point: JoinPoint)
     if not config.enabled:
         return AdviceMatchResult(matched: [], diagnostics: [])
 
+    match_advice_for_rules(weavingconfig_all_rules(config), join_point)
+
+# The caller can reuse the flattened rules for a whole function.
+fn match_advice_for_rules(rules: [WeavingRule], join_point: JoinPoint) -> AdviceMatchResult:
     var matched: [MatchedAdvice] = []
     var diagnostics: [WeavingDiagnostic] = []
 
-    val all_rules = weavingconfig_all_rules(config)
-    for rule in all_rules:
+    for rule in rules:
         # Function-execution predicates describe the function boundary, not
         # each instruction in that function. Explicit join:* rules still own
         # instruction selection.
@@ -625,8 +703,23 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
     if not config.enabled:
         return WeavingResult.empty()
 
-    val join_points = detect_join_points(
-        config, func_name, module_path, attributes, effects, blocks)
+    # Context rules only match execution. Keep the full form-grouped order
+    # for the entry and unused-rule diagnostics, but don't repeatedly copy
+    # and test those rules at instruction join points.
+    val all_rules = weavingconfig_all_rules(config)
+    if all_rules.len() == 0:
+        return WeavingResult.empty()
+
+    var instruction_rules: [WeavingRule] = []
+    for rule in all_rules:
+        if rule.predicate_text.trim().starts_with("join:"):
+            instruction_rules.push(rule)
+    # No explicit join selectors means no instruction advice can match.
+    # Public detect_join_points still returns its full inventory.
+    val join_points = if instruction_rules.len() == 0:
+        detect_join_points(config, func_name, module_path, attributes, effects, [])
+    else:
+        detect_join_points(config, func_name, module_path, attributes, effects, blocks)
 
     var all_calls: [AdviceCallInfo] = []
     var all_diags: [WeavingDiagnostic] = []
@@ -635,7 +728,8 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
     var used_rules: [text] = []
 
     for jp in join_points:
-        val match_result = match_advice_for_join_point(config, jp)
+        val rules = if jp.kind == JoinPointKind.Execution: all_rules else: instruction_rules
+        val match_result = match_advice_for_rules(rules, jp)
         val advices = match_result.matched
         val diags = match_result.diagnostics
 
@@ -659,7 +753,6 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
                 used_rules.push(a.advice_function)
 
     # Warn about unused advice rules
-    val all_rules = weavingconfig_all_rules(config)
     for rule in all_rules:
         if not used_rules.contains(rule.advice_function):
             var diag = WeavingDiagnostic.warning("Advice '{rule.advice_function}' was never applied")
@@ -682,3 +775,5 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
 # ============================================================================
 # Exports
 # ============================================================================
+
+export AopTargetContext, aop_is_semantic_artifact_attr, aop_pointcut_matches_target

@@ -1,0 +1,257 @@
+"""Capture and independently revalidate CUDA identity and allocation evidence."""
+
+use compiler.driver.host_environment_snapshot_v1.{
+    CompilerHostEnvironmentSnapshotV1, COMPILER_HOST_SNAPSHOT_ADAPTER_SCHEMA_V1
+}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.composition.environment_variants.admission.{
+    EnvironmentSelectedGpuDeviceFactsV1, variant_selected_gpu_device_match_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
+    ENV_GPU_API_CUDA_V1, EnvironmentArenaRangeV1, EnvironmentDigest256V1, EnvironmentGpuDeviceV1,
+    EnvironmentSnapshotV1, VariantDescriptorV1, environment_snapshot_validate_v1
+}
+use std.nogc_sync_mut.cuda.buffer_probe_v1.{CudaProcessingBufferProbeV1, cuda_processing_buffer_probe_v1}
+use std.nogc_sync_mut.cuda.device_snapshot_v1.{
+    CudaProcessingDeviceSnapshotV1, cuda_processing_device_snapshot_v1
+}
+
+# The physical identity commits the actual CUDA UUID. The identity certificate
+# also binds the driver's observed API version and device capacity facts.
+# It does not attest that a processing buffer can be allocated.
+pub struct CompilerHostCudaIdentityCertificateV1:
+    host_snapshot_identity: EnvironmentDigest256V1
+    # @allow(primitive_api) Retains the host generation word included in the identity digest.
+    host_snapshot_generation: u64
+    # @allow(primitive_api) Retains the selected snapshot generation word included in the identity digest.
+    snapshot_generation: u64
+    device_identity: EnvironmentDigest256V1
+    certificate_identity: EnvironmentDigest256V1
+    selected: CudaProcessingDeviceSnapshotV1
+
+pub struct CompilerHostSelectedCudaSnapshotV1:
+    snapshot: EnvironmentSnapshotV1
+    feature_words: [u64]
+    gpu_devices: [EnvironmentGpuDeviceV1]
+    certificate: CompilerHostCudaIdentityCertificateV1
+    # @allow(primitive_api) Carries the exact byte count accepted by the native CUDA allocation probe.
+    tested_buffer_bytes: u64
+
+pub enum CompilerHostSelectedCudaErrorV1:
+    Rejected(text)
+    PendingCleanup(CudaProcessingBufferProbeV1)
+
+fn digest_word(bytes: [u8], offset: i64) -> u64:
+    var value = 0u64
+    for byte in 0..8:
+        value = value | ((bytes[offset + byte] as u64) << ((byte as u64) * 8u64))
+    value
+
+fn hash_environment(material: [u8]) -> EnvironmentDigest256V1:
+    val raw = sha256_bytes(material)
+    EnvironmentDigest256V1(w0: digest_word(raw, 0), w1: digest_word(raw, 8),
+        w2: digest_word(raw, 16), w3: digest_word(raw, 24))
+
+fn append_word(material: [u8], value: u64):
+    for byte in 0..8:
+        material.push(((value >> ((byte as u64) * 8u64)) & 255u64) as u8)
+
+fn append_digest(material: [u8], digest: EnvironmentDigest256V1):
+    append_word(material, digest.w0)
+    append_word(material, digest.w1)
+    append_word(material, digest.w2)
+    append_word(material, digest.w3)
+
+fn selected_device_digest(device: CudaProcessingDeviceSnapshotV1) -> Result<EnvironmentDigest256V1, text>:
+    if device.uuid.len() != 16: return Err("compiler-cuda-uuid-invalid")
+    val material = text_to_utf8_bytes("simple.environment.gpu-device.cuda.v1|")
+    var nonzero = false
+    for byte in device.uuid:
+        material.push(byte)
+        if byte != 0u8: nonzero = true
+    if not nonzero: return Err("compiler-cuda-uuid-invalid")
+    Ok(hash_environment(material))
+
+fn certificate_digest(host: CompilerHostEnvironmentSnapshotV1, generation: u64,
+        device_digest: EnvironmentDigest256V1, device: CudaProcessingDeviceSnapshotV1) -> EnvironmentDigest256V1:
+    val snapshot = host.snapshot
+    val material = text_to_utf8_bytes("simple.environment.selected-cuda-identity.v1|")
+    append_digest(material, snapshot.snapshot_identity)
+    append_word(material, snapshot.snapshot_generation)
+    append_word(material, generation)
+    append_digest(material, snapshot.execution_domain_identity)
+    append_digest(material, snapshot.resource_layout_digest)
+    append_word(material, snapshot.execution_architecture as u64)
+    append_word(material, snapshot.os_id as u64)
+    append_word(material, snapshot.abi_id as u64)
+    append_word(material, snapshot.object_format_id as u64)
+    append_word(material, snapshot.endian_id as u64)
+    append_word(material, snapshot.pointer_width_bits as u64)
+    append_word(material, snapshot.loader_permission_bits)
+    append_word(material, snapshot.allowed_effect_bits)
+    append_word(material, snapshot.numerical_contract_id as u64)
+    append_word(material, snapshot.hardware_features.architecture as u64)
+    append_word(material, snapshot.hardware_features.words.offset as u64)
+    append_word(material, snapshot.hardware_features.words.count as u64)
+    append_word(material, snapshot.os_usable_features.architecture as u64)
+    append_word(material, snapshot.os_usable_features.words.offset as u64)
+    append_word(material, snapshot.os_usable_features.words.count as u64)
+    append_word(material, snapshot.policy_allowed_features.architecture as u64)
+    append_word(material, snapshot.policy_allowed_features.words.offset as u64)
+    append_word(material, snapshot.policy_allowed_features.words.count as u64)
+    append_word(material, snapshot.vector_state_mode as u64)
+    append_word(material, snapshot.vector_length_bits as u64)
+    append_word(material, host.feature_words.len() as u64)
+    for word in host.feature_words: append_word(material, word)
+    append_digest(material, device_digest)
+    append_word(material, device.identity as u64)
+    append_word(material, device.driver_api_version as u64)
+    append_word(material, device.compute_capability as u64)
+    append_word(material, device.max_threads_per_block as u64)
+    append_word(material, device.visible_devices as u64)
+    append_word(material, device.total_memory_bytes)
+    hash_environment(material)
+
+# The synchronous Tile provider selects ordinal zero and permits precisely one
+# visible device. The expected token is its current admitted device binding.
+# @allow(primitive_api) Consumes the snapshot generation and expected native CUDA identity words.
+pub fn compiler_host_cuda_capture_identity_v1(host: CompilerHostEnvironmentSnapshotV1,
+        generation: u64, expected_identity: i64) -> Result<CompilerHostCudaIdentityCertificateV1, text>:
+    val base = host.snapshot
+    if host.schema_version != COMPILER_HOST_SNAPSHOT_ADAPTER_SCHEMA_V1 or
+       generation <= base.snapshot_generation or expected_identity <= 0 or
+       base.gpu_devices.count != 0u32 or environment_snapshot_validate_v1(base, host.feature_words, []) != Ok(()):
+        return Err("compiler-cuda-host-snapshot-invalid")
+    val device = cuda_processing_device_snapshot_v1(0u32)?
+    if device.visible_devices != 1u32 or device.identity != expected_identity:
+        return Err("compiler-cuda-device-selection-mismatch")
+    val identity = selected_device_digest(device)?
+    Ok(CompilerHostCudaIdentityCertificateV1(host_snapshot_identity: base.snapshot_identity,
+        host_snapshot_generation: base.snapshot_generation, snapshot_generation: generation,
+        device_identity: identity, certificate_identity: certificate_digest(host, generation, identity, device),
+        selected: device))
+
+# @allow(primitive_api) Takes the exact numeric fingerprint supplied by the native CUDA identity query.
+pub fn compiler_host_cuda_revalidate_identity_v1(host: CompilerHostEnvironmentSnapshotV1,
+        expected_identity: i64, retained: CompilerHostCudaIdentityCertificateV1) -> Result<CompilerHostCudaIdentityCertificateV1, text>:
+    if retained.host_snapshot_identity != host.snapshot.snapshot_identity or
+       retained.host_snapshot_generation != host.snapshot.snapshot_generation or
+       retained.selected.identity != expected_identity:
+        return Err("compiler-cuda-certificate-host-mismatch")
+    val observed = compiler_host_cuda_capture_identity_v1(host, retained.snapshot_generation, expected_identity)?
+    val retained_device = selected_device_digest(retained.selected)?
+    if retained_device != retained.device_identity or observed.device_identity != retained_device or
+       retained.certificate_identity != certificate_digest(host, retained.snapshot_generation, retained_device, retained.selected) or
+       observed.certificate_identity != retained.certificate_identity:
+        return Err("compiler-cuda-certificate-changed")
+    Ok(observed)
+
+# One logical queue family denotes the single admitted legacy CUDA stream route.
+# The selected row exposes no feature words or additional memory-domain bits.
+fn cuda_descriptor_fits(device: CudaProcessingDeviceSnapshotV1, descriptor: VariantDescriptorV1) -> bool:
+    descriptor.required_device_api == ENV_GPU_API_CUDA_V1 and
+    descriptor.minimum_device_api_version > 0u32 and
+    descriptor.minimum_device_api_version <= device.driver_api_version and
+    descriptor.required_device_features.count == 0u32 and descriptor.required_memory_domain_bits == 0u64 and
+    descriptor.minimum_device_buffer_bytes > 0u64 and
+    descriptor.minimum_device_buffer_bytes <= device.total_memory_bytes and
+    descriptor.minimum_workgroup_invocations > 0u32 and
+    descriptor.minimum_workgroup_invocations <= device.max_threads_per_block and
+    descriptor.minimum_queue_family_count == 1u32
+
+fn selected_snapshot_digest(certificate: CompilerHostCudaIdentityCertificateV1,
+        row: EnvironmentGpuDeviceV1) -> EnvironmentDigest256V1:
+    val material = text_to_utf8_bytes("simple.environment.selected-cuda-allocation.v1|")
+    append_digest(material, certificate.certificate_identity)
+    append_digest(material, row.device_identity)
+    append_word(material, row.api_id as u64)
+    append_word(material, row.api_version as u64)
+    append_word(material, row.enabled_feature_words.offset as u64)
+    append_word(material, row.enabled_feature_words.count as u64)
+    append_word(material, row.memory_domain_bits)
+    append_word(material, row.max_buffer_bytes)
+    append_word(material, row.max_workgroup_invocations as u64)
+    append_word(material, row.queue_family_count as u64)
+    hash_environment(material)
+
+@unsafe(reason: "runs a bounded allocation in an owned provisional CUDA context and transfers any cleanup obligation", capabilities: [ffi, raw_ptr])
+fn capture_with_allocation(host: CompilerHostEnvironmentSnapshotV1,
+        certificate: CompilerHostCudaIdentityCertificateV1, descriptor: VariantDescriptorV1
+) -> Result<CompilerHostSelectedCudaSnapshotV1, CompilerHostSelectedCudaErrorV1>:
+    val device = certificate.selected
+    if not cuda_descriptor_fits(device, descriptor):
+        return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-descriptor-ineligible"))
+    val probe = unsafe(capabilities: [ffi, raw_ptr]):
+        cuda_processing_buffer_probe_v1(0u32, device, descriptor.minimum_device_buffer_bytes)
+    if probe.has_pending_cleanup():
+        return Err(CompilerHostSelectedCudaErrorV1.PendingCleanup(probe))
+    val tested = probe.verified_bytes
+    if probe.status != 0 or tested != descriptor.minimum_device_buffer_bytes:
+        return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-allocation-unverified"))
+    val row = EnvironmentGpuDeviceV1(device_identity: certificate.device_identity,
+        api_id: ENV_GPU_API_CUDA_V1, api_version: device.driver_api_version,
+        enabled_feature_words: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32),
+        memory_domain_bits: 0u64, max_buffer_bytes: tested,
+        max_workgroup_invocations: device.max_threads_per_block, queue_family_count: 1u32)
+    var words: [u64] = []
+    for word in host.feature_words: words.push(word)
+    val base = host.snapshot
+    val snapshot = EnvironmentSnapshotV1(
+        descriptor_size: base.descriptor_size, schema_version: base.schema_version,
+        execution_architecture: base.execution_architecture, os_id: base.os_id, abi_id: base.abi_id,
+        object_format_id: base.object_format_id, endian_id: base.endian_id, pointer_width_bits: base.pointer_width_bits,
+        snapshot_identity: selected_snapshot_digest(certificate, row), snapshot_generation: certificate.snapshot_generation,
+        execution_domain_identity: base.execution_domain_identity, hardware_features: base.hardware_features,
+        os_usable_features: base.os_usable_features, policy_allowed_features: base.policy_allowed_features,
+        vector_state_mode: base.vector_state_mode, vector_length_bits: base.vector_length_bits,
+        loader_permission_bits: base.loader_permission_bits, allowed_effect_bits: base.allowed_effect_bits,
+        numerical_contract_id: base.numerical_contract_id, resource_layout_digest: base.resource_layout_digest,
+        gpu_devices: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32))
+    val devices = [row]
+    val facts = EnvironmentSelectedGpuDeviceFactsV1(device_identity: row.device_identity, api_id: row.api_id,
+        usable_api_version: row.api_version, max_workgroup_invocations: row.max_workgroup_invocations,
+        compute_queue_family_index: 0u32, queue_family_count: Some(1u32), max_buffer_bytes: Some(tested),
+        enabled_feature_words: None, usable_memory_domain_bits: None)
+    match variant_selected_gpu_device_match_v1(snapshot, descriptor, words, devices, facts):
+        case Ok(_): ()
+        case Err(_): return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-snapshot-ineligible"))
+    Ok(CompilerHostSelectedCudaSnapshotV1(snapshot: snapshot, feature_words: words, gpu_devices: devices,
+        certificate: certificate, tested_buffer_bytes: tested))
+
+@unsafe(reason: "requires a trusted descriptor and exclusive ownership of any provisional CUDA cleanup on this host thread", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) Forwards snapshot generation and CUDA identity words to the selected-device probe.
+pub fn compiler_host_environment_snapshot_selected_cuda_v1(host: CompilerHostEnvironmentSnapshotV1,
+        generation: u64, expected_identity: i64, descriptor: VariantDescriptorV1
+) -> Result<CompilerHostSelectedCudaSnapshotV1, CompilerHostSelectedCudaErrorV1>:
+    val certificate = match compiler_host_cuda_capture_identity_v1(host, generation, expected_identity):
+        case Ok(observed): observed
+        case Err(reason): return Err(CompilerHostSelectedCudaErrorV1.Rejected(reason))
+    unsafe(capabilities: [ffi, raw_ptr]):
+        capture_with_allocation(host, certificate, descriptor)
+
+@unsafe(reason: "repeats the exact descriptor-sized CUDA probe and transfers any provisional cleanup to the caller", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) Revalidates using the same native CUDA fingerprint as identity capture.
+pub fn compiler_host_environment_snapshot_validate_selected_cuda_v1(host: CompilerHostEnvironmentSnapshotV1,
+        expected_identity: i64, retained: CompilerHostSelectedCudaSnapshotV1, descriptor: VariantDescriptorV1
+) -> Result<CompilerHostSelectedCudaSnapshotV1, CompilerHostSelectedCudaErrorV1>:
+    if retained.tested_buffer_bytes == 0u64 or
+       retained.tested_buffer_bytes != descriptor.minimum_device_buffer_bytes or
+       retained.snapshot.snapshot_generation != retained.certificate.snapshot_generation or retained.gpu_devices.len() != 1:
+        return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-allocation-envelope-changed"))
+    val old_row: EnvironmentGpuDeviceV1 = retained.gpu_devices[0]
+    if old_row.max_buffer_bytes != retained.tested_buffer_bytes or
+       retained.snapshot.snapshot_identity != selected_snapshot_digest(retained.certificate, old_row):
+        return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-allocation-envelope-changed"))
+    val certificate = match compiler_host_cuda_revalidate_identity_v1(host, expected_identity, retained.certificate):
+        case Ok(current): current
+        case Err(reason): return Err(CompilerHostSelectedCudaErrorV1.Rejected(reason))
+    val fresh_result = unsafe(capabilities: [ffi, raw_ptr]):
+        capture_with_allocation(host, certificate, descriptor)
+    val fresh = match fresh_result:
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    val new_row: EnvironmentGpuDeviceV1 = fresh.gpu_devices[0]
+    if fresh.snapshot != retained.snapshot or fresh.feature_words != retained.feature_words or new_row != old_row:
+        return Err(CompilerHostSelectedCudaErrorV1.Rejected("compiler-cuda-allocation-envelope-changed"))
+    Ok(fresh)

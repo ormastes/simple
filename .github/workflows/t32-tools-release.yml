@@ -29,12 +29,16 @@ jobs:
     steps:
       - name: Determine version
         id: ver
+        env:
+          REQUESTED_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/t32-v* ]]; then
             VER="${GITHUB_REF#refs/tags/t32-v}"
           else
-            VER="${{ github.event.inputs.version }}"
+            VER="$REQUESTED_VERSION"
           fi
+          # Keep caller data out of shell source and multiline output records.
+          [[ "$VER" =~ ^[0-9][A-Za-z0-9.+-]*$ ]] || { echo 'unsafe tool version' >&2; exit 1; }
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=t32-v${VER}" >> "$GITHUB_OUTPUT"
           echo "Release version: ${VER}"
@@ -300,19 +304,20 @@ jobs:
 
       - name: Validate CMM LSP plugin bundle
         run: |
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.claude-plugin/plugin.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.lsp.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/README.md
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.claude-plugin/plugin.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.lsp.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/README.md
           sh tools/claude-plugin/package_release_plugins.shs --plugin cmm-lsp --version 0.1.2 --output-dir build/release-plugins
-          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q '"command": \["cmm-lsp"\]'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'examples/'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'src/'
+          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json > build/release-plugins/cmm-lsp.config.json
+          grep -Fq '"command": ["cmm-lsp", "--lsp"]' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
 
   # ── Create GitHub Release ──────────────────────────────────────────────
   release:
     needs: [version, smoke-test, build-tools]
     runs-on: ubuntu-latest
-    name: Create Release
+    name: Stage Verified Draft
     permissions:
       contents: write
 
@@ -355,19 +360,6 @@ jobs:
           ls -lh
           echo ""
           cat SHA256SUMS.txt
-
-      - name: Create or update tag
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          TAG="${{ needs.version.outputs.tag }}"
-          git tag -f "$TAG"
-          git push origin "$TAG" --force
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build bootstrap Simple runtime
-        run: cargo build --manifest-path src/compiler_rust/Cargo.toml --profile bootstrap -p simple-driver
 
       - name: Write release notes
         run: |
@@ -440,13 +432,12 @@ jobs:
           Built from [`examples/10_tooling/trace32_tools/`](https://github.com/ormastes/simple/tree/main/examples/10_tooling/trace32_tools/) in the [Simple](https://github.com/ormastes/simple) compiler project.
           EOF
 
-      - name: Create GitHub Release
-        run: |
-          src/compiler_rust/target/bootstrap/simple src/app/release/main.spl github \
-            --repo="${{ github.repository }}" \
-            --tag="${{ needs.version.outputs.tag }}" \
-            --name="T32 Tools ${{ needs.version.outputs.version }}" \
-            --body-file=release-notes.md \
-            --files-dir=release
+      - name: Stage and verify immutable draft assets
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sh scripts/release/stage-immutable-draft-assets.shs \
+            "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$GITHUB_SHA" release \
+            "T32 Tools $RELEASE_VERSION (unadmitted draft)" release-notes.md

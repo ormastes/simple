@@ -32,6 +32,13 @@ this layer resolves toward recomputation.
 - Formal model: `src/verification/cache_protocol/` (imports the frozen
   `cache_identity` v1 project; does not re-declare it)
 
+- Aspect TLDR sections (aspect plan AW-1/AW-2): `aspect-decl|` codec
+  `src/compiler/00.common/cache_contract/aspect_decl_section_v1.spl`, `join-point|` codec and
+  `JoinPointFactV2` in `cache_contract/join_point_section_v2.spl`, writers in
+  `src/compiler/80.driver/cache/aspect_tldr_section_writer_v1.spl`. Sections are byte-framed and
+  sealed; a decode is `ok`, `miss` or `reject`, never partial. The writers are not yet called by
+  TLDR publication (it runs before typed HIR).
+
 Feature wikis: [cache_identity](../../feature_expert/cache_identity/skill.md),
 [cache_tiering](../../feature_expert/cache_tiering/skill.md),
 [interface_compat](../../feature_expert/interface_compat/skill.md).
@@ -62,6 +69,20 @@ Feature wikis: [cache_identity](../../feature_expert/cache_identity/skill.md),
    they diverge. Do not add a field and defer the proof.
 6. **Developer machines never write remote-main.** There is deliberately no flag
    or env var that can flip it; keep it that way.
+7. **A cache that cannot store is a slow build, never a failed one (2026-12-04).**
+   An HIR publication is retried once at the write; a persistent refusal stays
+   `io-write` with `io_class=codec|native`, and a shard worker finishes the
+   module PASS+UNCACHED (`hir_shard_store_refusal_note_v1`). Do not reintroduce
+   a fatal branch on `hir_cache_last_refusal_is_io_v1()`: one refusal cancelled
+   the whole P4 HIR pool (1705 BLOCKED). The refusal reason is per store
+   (`_hir_cache_store_reason`, reset at every store entry); never classify a
+   store by `_hir_cache_last_reason`. **Trap:** `strace -f` cannot run HIR
+   sharding — workers `PTRACE_TRACEME` and exit 127 when already traced.
+   A native refusal now carries the writer step and errno
+   (`file_atomic_write_last_error_code()` read straight after the refusal and
+   kept as an i64; decode with `file_atomic_write_error_text` only when
+   printing, never store the text across the store scratch scope).
+   See `doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md`.
 
 ## Verification for this layer
 
@@ -99,3 +120,8 @@ exist but have no consumers.
 - Superseded 2026-10-25; default updated 2026-10-26: `.spab` is the DEFAULT parse-cache store (#4582, #4589 zero-copy hit); `SIMPLE_FRONTEND_SPAB=0` opts out (`src/compiler/10.frontend/frontend_spab_cache_v1.spl:11,40`). The true per-file `--file-worker` pipeline (#4576 #4584 #4585 #4588 #4594 #4575 #4580 #4597 #4598 #4603) is selected by default when `SIMPLE_FILE_WORKERS` is unset (`NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"`); `SIMPLE_FILE_WORKERS=0` opts out. `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` keeps the whole-program route. No native overlap receipt exists yet, so the shared default is not qualification evidence. Contract: `doc/05_design/compiler/incremental_build/true_per_file_pipeline_v1.md`.
 
 - Latest user override, 2026-10-26: the earlier PR #4865 enablement above is historical. Source default `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "0"` leaves the true file-worker pool off when unset; `SIMPLE_FILE_WORKERS=1` explicitly opts in. `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` retains precedence. Land this default adjustment without new runtime verification as requested; native overlap and full Phase 3 qualification remain pending.
+
+- 2026-11-28: generic instance provider contract (plan S3-F1) landed as data only: `generic-template-section/v3` (template entries plus their open needs) in `src/compiler/00.common/cache_contract/`. Nothing in `80.driver` reads or writes it yet. See `../../feature_expert/generic_instance_tldr/skill.md`.
+
+- 2026-11-29: producer/frontend identity binds the loaded `libsimple*.so` closure of a dynlib compiler (`<exe>+dynlibs:<digest>`; fail closed on unreadable/deleted mappings). See `../../feature_expert/cache_identity/skill.md`.
+- 2026-11-28: generic instance consumer contract (plan S3-F2) landed as data only: the `needed-instance|` companion section in `src/compiler/00.common/cache_contract/needed_instance_v1.spl` and its producer in `src/compiler/30.types/generic_subst/generic_concrete_view_v1.spl`. Nothing in `80.driver` reads or writes it yet; rows carry template module, symbol and roots so a cache hit can replay its requests (S3-F3).

@@ -1,0 +1,150 @@
+# Explicit canonical streaming stage path; no activation or buffered fallback.
+# Callers supply the authenticated plan and a stable package-owned private
+# parent. Raw public models are not proof of admission or filesystem authority.
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_spool.{PackageArchiveSpoolV1}
+use app.pkg.archive_stage.{StagedPackageArchive}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
+use app.pkg.archive_stream_stage_sink.{PackageProvisionalStreamStageV1}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_spool.{download_verified_registry_archive_spool_v1, load_verified_offline_registry_archive_spool_v1, _require_registry_spool_policy}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.io_runtime.{time_now_monotonic_ms}
+
+# Direct canonical HTTPS artifact transfer uses one deadline for the whole
+# network read. The caller supplies the independent extraction limits.
+const PACKAGE_ARTIFACT_TRANSFER_MS: i64 = 60000
+
+pub fn download_stage_registry_archive_v1(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits,
+        owned_parent: text) -> Result<StagedPackageArchive, text>:
+    require_package_variant_host(plan.selection.artifact.variant, host)?
+    _require_registry_spool_policy(plan)?
+    val now = time_now_monotonic_ms()
+    if now < 0 or now > 9223372036854775807 - PACKAGE_ARTIFACT_TRANSFER_MS:
+        return Err("Cannot establish a monotonic package transfer deadline")
+    val deadline = now + PACKAGE_ARTIFACT_TRANSFER_MS
+    val spool = download_verified_registry_archive_spool_v1(plan, limits.compressed_bytes, deadline)?
+    stage_registry_archive_spool_v1(plan, spool, host, limits, limits.expanded_bytes, owned_parent)
+
+# Same verified spool and staging transaction as HTTPS, with only the input
+# provider changed. No URL resolver or network primitive is invoked here.
+pub fn load_stage_offline_registry_archive_v1(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, snapshot_directory: text,
+        owned_parent: text) -> Result<StagedPackageArchive, text>:
+    require_package_variant_host(plan.selection.artifact.variant, host)?
+    _require_registry_spool_policy(plan)?
+    val spool = load_verified_offline_registry_archive_spool_v1(plan, snapshot_directory, limits.compressed_bytes)?
+    stage_registry_archive_spool_v1(plan, spool, host, limits, limits.expanded_bytes, owned_parent)
+
+@allow(primitive_api) # reason: exact uncompressed member byte budget passed to the bounded archive decoder
+pub fn stage_registry_archive_spool_v1(plan: PackageRegistryInstallPlan, spool: PackageArchiveSpoolV1,
+        host: PackageArchiveHost, limits: PackageArchiveLimits, maximum_entry: i64,
+        owned_parent: text) -> Result<StagedPackageArchive, text>:
+    var owner = PackageStreamStageOwnerV1(spool: spool, sink: None)
+    val result = owner.stage(plan, host, limits, maximum_entry, owned_parent)
+    val cleanup = owner.close()
+    match cleanup:
+        case Err(reason):
+            match result:
+                case Err(failure): Err(failure + "; " + reason)
+                case Ok(_): Err(reason)
+        case Ok(_): result
+
+class PackageStreamStageOwnerV1:
+    var spool: PackageArchiveSpoolV1
+    var sink: PackageProvisionalStreamStageV1?
+
+    me close() -> Result<(), text>:
+        var failure = ""
+        match self.sink:
+            case Some(value):
+                var sink = value
+                match sink.close_handles():
+                    case Err(reason): failure = reason
+                    case Ok(_): ()
+                self.sink = Some(sink)
+            case None: ()
+        var spool = self.spool
+        match spool.close():
+            case Err(reason): failure = failure + "; " + reason
+            case Ok(_): ()
+        self.spool = spool
+        if failure != "": return Err(self.retained_reason(failure))
+        Ok(())
+
+    fn retained_reason(reason: text) -> text:
+        match self.sink:
+            case Some(sink): reason + "; retained provisional stage: " + sink.root
+            case None: reason
+
+    @allow(primitive_api) # reason: exact uncompressed member byte budget passed to decoder and retained file owner
+    me stage(plan: PackageRegistryInstallPlan, host: PackageArchiveHost, limits: PackageArchiveLimits,
+            maximum_entry: i64, owned_parent: text) -> Result<StagedPackageArchive, text>:
+        match self.run(plan, host, limits, maximum_entry, owned_parent):
+            case Ok(value): Ok(value)
+            case Err(reason): Err(self.retained_reason(reason))
+
+    @allow(primitive_api) # reason: exact uncompressed member byte budget passed to decoder and retained file owner
+    me run(plan: PackageRegistryInstallPlan, host: PackageArchiveHost, limits: PackageArchiveLimits,
+            maximum_entry: i64, owned_parent: text) -> Result<StagedPackageArchive, text>:
+        require_package_variant_host(plan.selection.artifact.variant, host)?
+        _require_registry_spool_policy(plan)?
+        var integrity = PackageIntegrityStreamV1.create(plan.selection, self.spool.selection)?
+        var decoder = match PackageArchiveStream.create(limits, maximum_entry):
+            case Ok(value): value
+            case Err(_): return Err("Invalid package streaming stage limits")
+        self.sink = Some(PackageProvisionalStreamStageV1.create(owned_parent)?)
+        var hash = sha256_stream_v1_new()
+        var offset = 0
+        var ended = false
+        while true:
+            val step = match decoder.pull():
+                case Ok(value): value
+                case Err(_): return Err("Invalid staged gzip/USTAR stream")
+            match step:
+                case PackageArchiveStreamStep.NeedInput:
+                    if ended: return Err("Staged package requested input after EOF")
+                    if offset == plan.selection.artifact.length:
+                        match decoder.finish_input():
+                            case Ok(_): ended = true
+                            case Err(_): return Err("Invalid staged package compressed EOF")
+                    else:
+                        val remaining = plan.selection.artifact.length - offset
+                        val count = if remaining < 8192: remaining else: 8192
+                        var spool = self.spool
+                        val read = spool.read_at(offset, count)
+                        self.spool = spool
+                        val bytes = read?
+                        if bytes.len() != count or not hash.update(bytes): return Err("Cannot read/hash staged package spool")
+                        match decoder.feed(bytes):
+                            case Ok(_): offset = offset + count
+                            case Err(_): return Err("Staged package stream input refused")
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        integrity.accept(event)?
+                        var sink = match self.sink:
+                            case Some(value): value
+                            case None: return Err("Provisional package stage missing")
+                        val accepted = sink.accept(event)
+                        self.sink = Some(sink)
+                        accepted?
+                case PackageArchiveStreamStep.Finished(receipt):
+                    if not ended or offset != plan.selection.artifact.length: return Err("Premature staged package completion")
+                    match hash.finish_hex():
+                        case Some(digest):
+                            if digest != plan.selection.artifact.sha256: return Err("Staged package compressed SHA-256 mismatch")
+                        case None: return Err("Cannot finalize staged package compressed hash")
+                    integrity.finish(receipt)?
+                    _require_registry_spool_policy(plan)?
+                    var sink = match self.sink:
+                        case Some(value): value
+                        case None: return Err("Provisional package stage missing")
+                    val staged = sink.finish(plan.selection.artifact.sha256)
+                    self.sink = Some(sink)
+                    val result = staged?
+                    # Permissions may require many bounded host operations.
+                    _require_registry_spool_policy(plan)?
+                    return Ok(result)

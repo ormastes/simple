@@ -1,0 +1,54 @@
+"""
+## Purpose and audience
+Verifies transactional two-phase representation migration (stage, validate,
+commit), OOM/cancel preservation of old roots, incompatible exclusive lease
+blocking, delayed reclamation until reader lease release, and post-commit
+blind rollback refusal.
+Category: Compiler / Data Migration.
+"""
+# @cover src/compiler/00.common/data/representation_migration.spl
+# @req REQ-MIG-01 REQ-MIG-02 REQ-MIG-03 REQ-MIG-04 REQ-MIG-05 REQ-MIG-06 REQ-MIG-07 REQ-MIG-08 REQ-MIG-09
+
+use std.spec.*
+use compiler.common.data.representation_migration.*
+
+describe "transactional representation migration":
+    it "commits validated migration atomically and retires old epoch only after reader lease release":
+        # @req REQ-MIG-02 REQ-MIG-03 REQ-MIG-04 REQ-MIG-09
+        step("Acquire shared reader lease on epoch 1, commit migration to epoch 2, then release lease")
+        val coord = migration_coordinator_new_v1("aos", 128, 9001)
+        val lease = migration_acquire_lease_v1(coord, false)
+        expect(migration_stage_v1(coord, 1, "soa", 128, 9001, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        val new_root = migration_commit_v1(coord).unwrap()
+        expect(new_root.epoch).to_equal(2)
+        expect(new_root.representation).to_equal("soa")
+        expect(coord.retired_epochs.len()).to_equal(0)
+        expect(coord.pending_retirement_epochs).to_equal([1])
+        expect(migration_release_lease_v1(coord, lease.lease_id)).to_equal(true)
+        expect(coord.retired_epochs).to_equal([1])
+        expect(coord.pending_retirement_epochs.len()).to_equal(0)
+
+    it "preserves old authoritative root on OOM, cancel, transfer mismatch, and blocks exclusive leases":
+        # @req REQ-MIG-01 REQ-MIG-05 REQ-MIG-06 REQ-MIG-07 REQ-MIG-08
+        step("Verify OOM, cancel, element mismatch, stale epoch, exclusive lease, and post-commit rollback")
+        val coord = migration_coordinator_new_v1("linear", 64, 777)
+        expect(migration_stage_v1(coord, 1, "hash", 64, 777, true, false).is_err()).to_equal(true)
+        expect(coord.root.representation).to_equal("linear")
+        expect(migration_stage_v1(coord, 1, "hash", 64, 777, false, true).is_err()).to_equal(true)
+        expect(coord.root.epoch).to_equal(1)
+
+        expect(migration_stage_v1(coord, 99, "hash", 64, 777, false, false).is_err()).to_equal(true)
+
+        val excl = migration_acquire_lease_v1(coord, true)
+        expect(migration_stage_v1(coord, 1, "hash", 64, 777, false, false).is_err()).to_equal(true)
+        expect(migration_release_lease_v1(coord, excl.lease_id)).to_equal(true)
+
+        expect(migration_stage_v1(coord, 1, "hash", 63, 777, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_err()).to_equal(true)
+        expect(coord.root.representation).to_equal("linear")
+
+        expect(migration_stage_v1(coord, 1, "hash", 64, 777, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        expect(migration_commit_v1(coord).is_ok()).to_equal(true)
+        expect(migration_rollback_v1(coord).is_err()).to_equal(true)

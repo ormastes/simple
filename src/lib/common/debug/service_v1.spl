@@ -50,9 +50,15 @@ pub fn debug_service_default_limits_v1() -> DebugServiceLimitsV1:
 
 pub class DebugServiceV1:
     sessions: [DebugSessionRecordV1]
+    session_index_by_id: Dict<text, i64>
     receipts: [DebugReceiptV1]
+    _receipt_head: i64
     probes: [DebugProbeV1]
     action_stamps: [DebugActionStampV1]
+    _action_stamp_head: i64
+    session_active_stamps: Dict<text, i64>
+    _last_action_stamp_ns: i64
+    _action_stamps_monotonic: bool
     next_session: i64
     next_receipt: i64
     next_probe: i64
@@ -64,7 +70,9 @@ pub class DebugServiceV1:
 
     static fn create_with_limits(limits: DebugServiceLimitsV1) -> DebugServiceV1:
         DebugServiceV1(
-            sessions: [], receipts: [], probes: [], action_stamps: [],
+            sessions: [], session_index_by_id: {}, receipts: [], _receipt_head: 0,
+            probes: [], action_stamps: [], _action_stamp_head: 0,
+            session_active_stamps: {}, _last_action_stamp_ns: -1, _action_stamps_monotonic: true,
             next_session: 1, next_receipt: 1, next_probe: 1, limits: limits,
             metrics: DebugServiceResourceMetricsV1(0, 0, 0, 0, 0, 0, 0, 0),
         )
@@ -73,15 +81,21 @@ pub class DebugServiceV1:
         self.metrics
 
     fn session_count() -> i64:
-        self.sessions.filter(_.open).len()
+        var count: i64 = 0
+        var i = 0
+        while i < self.sessions.len():
+            if self.sessions[i].open:
+                count = count + 1
+            i = i + 1
+        count
 
     fn receipt_count() -> i64:
-        self.receipts.len()
+        self.receipts.len() - self._receipt_head
 
     fn session(session_id: DebugSessionId) -> Option<DebugSessionRecordV1>:
-        for record in self.sessions:
-            if record.session_id.value == session_id.value:
-                return Some(record)
+        val idx = self._session_index(session_id)
+        if idx >= 0:
+            return Some(self.sessions[idx])
         None
 
     fn graph(session_id: DebugSessionId) -> Option<DebugTargetGraphV1>:
@@ -102,7 +116,7 @@ pub class DebugServiceV1:
     # Restore the `.filter` forms once the owner fix lands.
     fn receipts_for(session_id: DebugSessionId) -> [DebugReceiptV1]:
         var out: [DebugReceiptV1] = []
-        var i = 0
+        var i = self._receipt_head
         while i < self.receipts.len():
             if self.receipts[i].session_id == session_id.value:
                 out.push(self.receipts[i])
@@ -135,6 +149,7 @@ pub class DebugServiceV1:
             return Err("debug session capacity reached")
         val session_id = DebugSessionId(value: "debug-{self.next_session}")
         self.next_session = self.next_session + 1
+        val new_idx = self.sessions.len()
         self.sessions.push(DebugSessionRecordV1(
             session_id: session_id,
             build_id: build_id,
@@ -146,7 +161,8 @@ pub class DebugServiceV1:
             action_count: 0,
             open: true,
         ))
-        self.record_receipt(session_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "session.open", true, false, "")
+        self.session_index_by_id[session_id.value] = new_idx
+        self._push_receipt_with_build(session_id, build_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "session.open", true, true, false, "accepted", "", -1)
         Ok(session_id)
 
     me open_observe_session(build_id: text) -> Result<DebugSessionId, text>:
@@ -275,12 +291,14 @@ pub class DebugServiceV1:
         if allowed and self._policy_expired(record.opened_at_ns, policy.ttl_ms, context.now_ns):
             allowed = false
             reason = "debug session policy expired"
+        if allowed and context.now_ns >= 0:
+            self._prune_action_stamps(context.now_ns)
         if allowed and context.now_ns >= 0 and policy.rate_limit_per_minute >= 0 and self._recent_action_count(session_id, context.now_ns) >= policy.rate_limit_per_minute:
             allowed = false
             reason = "debug session rate limit exceeded"
         if allowed and context.now_ns >= 0:
-            self._prune_action_stamps(context.now_ns)
-            if self.limits.max_action_stamps <= 0 or self.action_stamps.len() >= self.limits.max_action_stamps:
+            val active_stamps = self.action_stamps.len() - self._action_stamp_head
+            if self.limits.max_action_stamps <= 0 or active_stamps >= self.limits.max_action_stamps:
                 allowed = false
                 reason = "debug action stamp capacity reached"
                 self.metrics.action_stamp_rejections = self.metrics.action_stamp_rejections + 1
@@ -289,8 +307,14 @@ pub class DebugServiceV1:
             updated.action_count = updated.action_count + 1
             self.sessions[idx] = updated
             if context.now_ns >= 0:
+                if self._last_action_stamp_ns >= 0 and context.now_ns < self._last_action_stamp_ns:
+                    self._action_stamps_monotonic = false
+                else:
+                    self._last_action_stamp_ns = context.now_ns
                 self.action_stamps.push(DebugActionStampV1(session_id: session_id, timestamp_ns: context.now_ns))
-        self.record_authorization_at(session_id, operation, perturbation, action, allowed, reason, context.now_ns)
+                val cur_count = if self.session_active_stamps.contains_key(session_id.value): self.session_active_stamps[session_id.value] else: 0
+                self.session_active_stamps[session_id.value] = cur_count + 1
+        self._push_receipt_with_build(session_id, record.build_id, operation, perturbation, action, allowed, false, false, if allowed: "accepted" else: "denied", reason, context.now_ns)
 
     me apply_probe(session_id: DebugSessionId, kind: DebugProbeKindV1, target_id: text, source_anchor: text, perturbation: DebugPerturbationV1, expires_at_ns: i64) -> Result<DebugProbeV1, text>:
         val idx = self._session_index(session_id)
@@ -411,19 +435,19 @@ pub class DebugServiceV1:
         Ok(nil)
 
     fn _session_index(session_id: DebugSessionId) -> i64:
-        # Indexed loop: same native-lane enumerate typing gap as _reclaim_terminal_probe.
-        var idx = 0
-        while idx < self.sessions.len():
-            if self.sessions[idx].session_id.value == session_id.value:
-                return idx
-            idx = idx + 1
-        -1
+        self.session_index_by_id.get(session_id.value) ?? -1
 
     me _reclaim_closed_session():
         var idx = 0
         while idx < self.sessions.len():
             if not self.sessions[idx].open:
                 self.sessions.remove(idx)
+                var rebuilt: Dict<text, i64> = {}
+                var k = 0
+                while k < self.sessions.len():
+                    rebuilt[self.sessions[k].session_id.value] = k
+                    k = k + 1
+                self.session_index_by_id = rebuilt
                 self.metrics.session_evictions = self.metrics.session_evictions + 1
                 return
             idx = idx + 1
@@ -458,20 +482,51 @@ pub class DebugServiceV1:
         (now_ns - captured_at_ns) / 1000000 > retention_ms
 
     fn _recent_action_count(session_id: DebugSessionId, now_ns: i64) -> i64:
+        if self._action_stamps_monotonic and (self._last_action_stamp_ns < 0 or now_ns >= self._last_action_stamp_ns):
+            if self.session_active_stamps.contains_key(session_id.value):
+                return self.session_active_stamps[session_id.value]
+            return 0
         var count: i64 = 0
-        for stamp in self.action_stamps:
+        var idx = self._action_stamp_head
+        while idx < self.action_stamps.len():
+            val stamp = self.action_stamps[idx]
             if stamp.session_id.value == session_id.value and stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns < 60000000000:
                 count = count + 1
+            idx = idx + 1
         count
 
     me _prune_action_stamps(now_ns: i64):
-        var idx = 0
-        while idx < self.action_stamps.len():
-            val stamp = self.action_stamps[idx]
+        while self._action_stamp_head < self.action_stamps.len():
+            val stamp = self.action_stamps[self._action_stamp_head]
             if stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns >= 60000000000:
-                self.action_stamps.remove(idx)
+                val sid = stamp.session_id.value
+                if self.session_active_stamps.contains_key(sid):
+                    val next_count = self.session_active_stamps[sid] - 1
+                    self.session_active_stamps[sid] = if next_count > 0: next_count else: 0
+                self._action_stamp_head = self._action_stamp_head + 1
             else:
+                break
+        if self._action_stamp_head > 0 and self._action_stamp_head >= self.action_stamps.len():
+            self.action_stamps = []
+            self._action_stamp_head = 0
+            self.session_active_stamps = {}
+            self._last_action_stamp_ns = -1
+            self._action_stamps_monotonic = true
+        elif self._action_stamp_head > 1024 and self._action_stamp_head * 2 >= self.action_stamps.len():
+            var kept: [DebugActionStampV1] = []
+            var next_counts: Dict<text, i64> = {}
+            var idx = self._action_stamp_head
+            while idx < self.action_stamps.len():
+                val stamp = self.action_stamps[idx]
+                if not (stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns >= 60000000000):
+                    kept.push(stamp)
+                    val sid = stamp.session_id.value
+                    val prev = if next_counts.contains_key(sid): next_counts[sid] else: 0
+                    next_counts[sid] = prev + 1
                 idx = idx + 1
+            self.action_stamps = kept
+            self._action_stamp_head = 0
+            self.session_active_stamps = next_counts
 
     me _expire_probes(session_id: DebugSessionId, now_ns: i64):
         if now_ns < 0:
@@ -510,6 +565,9 @@ pub class DebugServiceV1:
         val idx = self._session_index(session_id)
         if idx >= 0:
             build_id = self.sessions[idx].build_id
+        self._push_receipt_with_build(session_id, build_id, operation, perturbation, action, allowed, succeeded, execution_changed, outcome, reason, timestamp_ns)
+
+    me _push_receipt_with_build(session_id: DebugSessionId, build_id: text, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, succeeded: bool, execution_changed: bool, outcome: text, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
         val receipt = DebugReceiptV1(
             receipt_id: "receipt-{session_id.value}-{self.next_receipt}",
             session_id: session_id.value,
@@ -529,9 +587,17 @@ pub class DebugServiceV1:
         if self.limits.max_receipts <= 0:
             self.metrics.receipt_drops = self.metrics.receipt_drops + 1
             return receipt
-        if self.receipts.len() >= self.limits.max_receipts:
-            self.receipts.remove(0)
+        if self.receipts.len() - self._receipt_head >= self.limits.max_receipts:
+            self._receipt_head = self._receipt_head + 1
             self.metrics.receipt_evictions = self.metrics.receipt_evictions + 1
+            if self._receipt_head >= self.limits.max_receipts:
+                var compacted: [DebugReceiptV1] = []
+                var ci = self._receipt_head
+                while ci < self.receipts.len():
+                    compacted.push(self.receipts[ci])
+                    ci = ci + 1
+                self.receipts = compacted
+                self._receipt_head = 0
         self.receipts.push(receipt)
         receipt
 

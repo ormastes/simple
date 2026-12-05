@@ -1,0 +1,58 @@
+# Build each source provider ABI object for the target and toolchain of its DLL.
+use compiler.backend.runtime_compiler.{find_c_compiler_for_target, hosted_clang_target_triple}
+use compiler.driver.driver_xray_llvm_link.{xray_llvm_target_is_windows_v1}
+use std.nogc_sync_mut.io_runtime.{is_file, process_run_timeout}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.path.{dirname}
+
+val SOURCE_PROVIDER_ABI_SOURCE_V1 = "src/compiler/70.backend/backend_plugin/abi/provider_portable_source_entry_v1.c"
+
+pub fn driver_source_provider_link_cleanup_v1(directory: text):
+    if directory != "":
+        val _ = dir_remove(directory, true)
+
+pub fn driver_source_provider_backend_v1(entry: text) -> text:
+    val identity = entry.replace("\\", "/")
+    for backend in ["c", "lua", "vhdl", "lean", "wasm", "cuda", "hip", "opencl", "vulkan"]:
+        val path = "src/plugins/backend_" + backend + "/provider_entry.spl"
+        if identity == path or identity.ends_with("/" + path):
+            return backend
+    ""
+
+pub fn driver_source_provider_shared_object_v1(entry: text, target: text, output: text) -> Result<(text, text), text>:
+    val backend = driver_source_provider_backend_v1(entry)
+    if backend == "":
+        return Ok(("", ""))
+    if not is_file(SOURCE_PROVIDER_ABI_SOURCE_V1):
+        return Err("source provider ABI source is missing: " + SOURCE_PROVIDER_ABI_SOURCE_V1)
+    val compiler = find_c_compiler_for_target(target)
+    if compiler == "":
+        return Err("source provider ABI requires the selected target's C compiler")
+    val parent = dirname(output)
+    val output_dir = if parent == "": "." else: parent
+    if not dir_create_all(output_dir):
+        return Err("cannot create source provider shared output directory")
+    val directory = secure_temp_dir_raw(output_dir, "simple-source-provider-abi")
+    if directory.byte_len() <= 0:
+        return Err("cannot create private source provider ABI object directory")
+    val object = directory + "/provider_abi.o"
+    val clang_triple = hosted_clang_target_triple(target)
+    var args: [text] = []
+    if clang_triple != "":
+        args.push("--target=" + clang_triple)
+        if clang_triple.starts_with("riscv64-"):
+            args.push("-march=rv64gc")
+            args.push("-mabi=lp64d")
+    args = args + ["-std=c11", "-O2",
+        "-DSIMPLE_PORTABLE_PROVIDER_BACKEND=\"" + backend + "\""]
+    if backend == "cuda" or backend == "hip" or backend == "opencl" or backend == "vulkan":
+        args.push("-DSIMPLE_PORTABLE_PROVIDER_GPU_SOURCE=1")
+    if not xray_llvm_target_is_windows_v1(target):
+        args.push("-fPIC")
+    args = args + ["-c", SOURCE_PROVIDER_ABI_SOURCE_V1, "-o", object]
+    val (_, diagnostic, code) = process_run_timeout(compiler, args, 120000)
+    if code != 0 or not is_file(object):
+        driver_source_provider_link_cleanup_v1(directory)
+        return Err("source provider ABI object compile failed (" + code.to_string() + "): " + diagnostic)
+    Ok((directory, object))

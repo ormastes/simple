@@ -1,0 +1,193 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use app.io.file_ops.{path_absolute}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use std.scv.compile_source_inventory.{
+    CompileSourceInventoryEntryV1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_plain_checkout_v1
+}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_content_changes_v1}
+use app.compiler_entrypoint.source_authority.{
+    CompilerSourceAuthorityV1,
+    CompilerSourceAuthorityCacheStatsV1,
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1,
+    compiler_source_authority_selected_scope_v1,
+    compiler_source_authority_inventory_v1,
+    compiler_source_authority_visibility_maps_v1,
+    compiler_source_authority_cache_reset_v1,
+    compiler_source_authority_cache_stats_v1
+}
+
+describe "compile inventory byte recheck":
+    it "emits a same-size change missing from the observed Git batch":
+        val root = secure_temp_dir_raw(".", ".inventory-content-test-")
+        if root == "":
+            fail("could not create inventory test directory")
+            return
+        val directory = root + "/src"
+        val path = "src/probe.spl"
+        val original = "val value = 1\n"
+        val edited = "val value = 2\n"
+        val original_event = compile_source_inventory_git_event_v1("modify", path, original)
+        val entry = CompileSourceInventoryEntryV1(
+            source_identity: path, content_digest: original_event.content_digest,
+            semantic_digest: original_event.semantic_digest, export_digest: original_event.export_digest,
+            initializer_digest: original_event.initializer_digest, provider_digest: original_event.provider_digest,
+            byte_count: original_event.byte_count)
+        if not dir_create(directory, true) or not file_write(root + "/" + path, edited):
+            dir_remove_all(root)
+            fail("could not write inventory test source")
+            return
+        expect(edited.len()).to_equal(original.len())
+        match compiler_inventory_content_changes_v1(root, ["src"], [entry], []):
+            case Ok(events):
+                expect(events.len()).to_equal(1)
+                if events.len() == 1:
+                    expect(events[0].source_identity).to_equal(path)
+                    expect(events[0].content_digest).to_equal(sha256_text(edited))
+                    match compiler_inventory_content_changes_v1(root, ["src"], [entry], events):
+                        case Ok(repeated): expect(repeated.len()).to_equal(0)
+                        case Err(reason): fail(reason)
+            case Err(reason): fail(reason)
+        dir_remove_all(root)
+
+fn authority_cache_git(root: text, args: [text]) -> bool:
+    val result = sosix_run("git", ["-C", root] + args)
+    result.exit_code == 0
+
+describe "source authority generation-scoped read cache":
+    """
+    User-visible source authority read-cache behavior:
+    1. Repeated identical authority reads reuse the in-process generation
+       cache without incrementing disk_reads.
+    2. Advancing the inventory generation or source inventory digest
+       invalidates the stale generation and triggers an authoritative disk read.
+    3. Tampered generation/digest bindings fail closed and never poison the
+       cache, and compiler_source_authority_cache_reset_v1 resets all state.
+    """
+
+    it "serves repeated identical generation reads from cache and invalidates on digest or generation change":
+        val raw_root = secure_temp_dir_raw(".", ".authority-cache-test-")
+        if raw_root == "":
+            fail("could not create source authority cache test directory")
+            return
+        val root = compile_source_inventory_plain_checkout_v1(path_absolute(raw_root))
+        if not dir_create_all(root + "/src/app/cli"):
+            dir_remove_all(root)
+            fail("could not create fixture source tree")
+            return
+        val main_v1 = "fn main() -> i64:\n    0\n"
+        val manifest = "pub mod cli\n"
+        if (not file_write(root + "/src/app/__init__.spl", manifest) or
+                not file_write(root + "/src/app/cli/main.spl", main_v1) or
+                not authority_cache_git(root, ["init", "-q"]) or
+                not authority_cache_git(root, ["add", "src"]) or
+                not authority_cache_git(root, [
+                    "-c", "user.name=Cache fixture",
+                    "-c", "user.email=cache-fixture@example.invalid",
+                    "commit", "-qm", "v1"])):
+            dir_remove_all(root)
+            fail("could not initialize git fixture")
+            return
+        if not compiler_source_authority_clear_v1():
+            dir_remove_all(root)
+            fail("could not clear process authority env")
+            return
+
+        val cache_root = root + "/build/scv"
+        val gen1 = compiler_source_authority_acquire_v1(root, cache_root, ["src"], true)
+        expect(gen1.valid).to_equal(true)
+        if not gen1.valid:
+            val _ = compiler_source_authority_clear_v1()
+            dir_remove_all(root)
+            return
+
+        compiler_source_authority_cache_reset_v1()
+        val initial = compiler_source_authority_cache_stats_v1()
+        expect(initial.hits).to_equal(0)
+        expect(initial.misses).to_equal(0)
+        expect(initial.invalidations).to_equal(0)
+        expect(initial.disk_reads).to_equal(0)
+
+        val scope1 = compiler_source_authority_selected_scope_v1(root, gen1)
+        expect(scope1.is_ok()).to_equal(true)
+        val after_first = compiler_source_authority_cache_stats_v1()
+        expect(after_first.hits).to_equal(0)
+        expect(after_first.misses).to_equal(1)
+        expect(after_first.invalidations).to_equal(0)
+        expect(after_first.disk_reads).to_equal(1)
+
+        val scope1_again = compiler_source_authority_selected_scope_v1(root, gen1)
+        val inv1_again = compiler_source_authority_inventory_v1(root, gen1)
+        val vis1_again = compiler_source_authority_visibility_maps_v1(root, gen1)
+        expect(scope1_again.is_ok()).to_equal(true)
+        expect(inv1_again.is_ok()).to_equal(true)
+        expect(vis1_again.is_ok()).to_equal(true)
+
+        val after_warm = compiler_source_authority_cache_stats_v1()
+        expect(after_warm.hits).to_equal(3)
+        expect(after_warm.misses).to_equal(1)
+        expect(after_warm.invalidations).to_equal(0)
+        expect(after_warm.disk_reads).to_equal(1)
+
+        # Advance source generation and digest on disk
+        val main_v2 = "fn main() -> i64:\n    42\n"
+        if (not file_write(root + "/src/app/cli/main.spl", main_v2) or
+                not authority_cache_git(root, ["add", "src"]) or
+                not authority_cache_git(root, [
+                    "-c", "user.name=Cache fixture",
+                    "-c", "user.email=cache-fixture@example.invalid",
+                    "commit", "-qm", "v2"])):
+            val _ = compiler_source_authority_clear_v1()
+            dir_remove_all(root)
+            fail("could not commit v2 source change")
+            return
+
+        val gen2 = compiler_source_authority_acquire_v1(root, cache_root, ["src"], false)
+        expect(gen2.valid).to_equal(true)
+        if not gen2.valid:
+            val _ = compiler_source_authority_clear_v1()
+            dir_remove_all(root)
+            return
+        expect(gen2.source_inventory_digest == gen1.source_inventory_digest).to_equal(false)
+
+        val scope2 = compiler_source_authority_selected_scope_v1(root, gen2)
+        expect(scope2.is_ok()).to_equal(true)
+        val after_gen2 = compiler_source_authority_cache_stats_v1()
+        expect(after_gen2.hits).to_equal(3)
+        expect(after_gen2.misses).to_equal(2)
+        expect(after_gen2.invalidations).to_equal(1)
+        expect(after_gen2.disk_reads).to_equal(2)
+
+        val scope2_warm = compiler_source_authority_selected_scope_v1(root, gen2)
+        expect(scope2_warm.is_ok()).to_equal(true)
+        val after_gen2_warm = compiler_source_authority_cache_stats_v1()
+        expect(after_gen2_warm.hits).to_equal(4)
+        expect(after_gen2_warm.disk_reads).to_equal(2)
+
+        # Tampered generation must fail closed and invalidate/bypass cache
+        val tampered_gen = CompilerSourceAuthorityV1(
+            true, "ok", gen2.snapshot, gen2.source_inventory_digest,
+            gen2.inventory_generation + 1)
+        val tampered_res = compiler_source_authority_selected_scope_v1(root, tampered_gen)
+        expect(tampered_res.is_err()).to_equal(true)
+        val after_tampered = compiler_source_authority_cache_stats_v1()
+        expect(after_tampered.misses).to_equal(3)
+        expect(after_tampered.invalidations).to_equal(2)
+        expect(after_tampered.disk_reads).to_equal(3)
+
+        # Reset clears all entries and counters
+        compiler_source_authority_cache_reset_v1()
+        val after_reset = compiler_source_authority_cache_stats_v1()
+        expect(after_reset.hits).to_equal(0)
+        expect(after_reset.misses).to_equal(0)
+        expect(after_reset.invalidations).to_equal(0)
+        expect(after_reset.disk_reads).to_equal(0)
+
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove_all(root)

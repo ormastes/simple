@@ -123,3 +123,10 @@ only T15. This report is the full deliverable for this session.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Already an honest BLOCKED record (dead target pass, no HIR-lowering site exists to wire into); scoped down to a characterization spec already. No change made.
+
+## Update 2026-11-29
+
+Re-verified on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- `src/app/desugar/mod.spl` (`desugar_forwarding`) still has zero callers in `src/compiler/**` (only `src/app/cli/_CliMain/main_and_help.spl` `simple desugar`).
+- Zero production `.spl` files outside `src/app/desugar`, `forward_hop_scan.spl`, `hir_forward_decl.spl`, `hir_forward_lowering.spl`, and specs use `alias fn`/`alias me` or `fn name = target`.
+- `HirForwardDecl` is actively tested by `test/01_unit/compiler/hir/hir_forward_decl_spec.spl` (4/4 PASS) and `test/01_unit/compiler/hir/hir_forward_lowering_spec.spl` (14/14 PASS) under `SIMPLE_LIB=src bin/simple test ... --mode=interpreter`, so deleting `HirForwardDecl` would break the C2 staged lowering slice. Meanwhile T15 ("wire `HirForwardDecl` into the HIR-lowering site for `fn name = target`") remains `blocked` because no live HIR-lowering pass/syntax exists for that form. Shard status aligned to `blocked`.

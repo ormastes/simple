@@ -1,0 +1,188 @@
+# Cycle-free bidi/text-transform leaf helpers shared across browser_engine
+# style/layout core, paint text-control, Draw-IR lowering, and raster paint.
+
+use std.common.encoding.utf8.{text_codepoints, codepoint_is_cluster_extend}
+
+# Strong right-to-left codepoints (UAX #9 bidi class R / AL): Hebrew, Arabic,
+# Syriac, Thaana, NKo, Samaritan, Mandaic, their presentation forms, and the
+# supplementary RTL blocks.
+# reason: single Unicode codepoint classification predicate, no domain unit
+# @allow(primitive_api)
+pub fn bidi_cp_is_rtl(cp: i64) -> bool:
+    (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or
+        (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or
+        (cp >= 0x1E800 and cp <= 0x1EFFF)
+
+# No strong direction: ASCII spaces and punctuation, Latin-1 punctuation and
+# signs, General Punctuation (incl. U+2022). Letters and digits are strong.
+# reason: single Unicode codepoint classification predicate, no domain unit
+# @allow(primitive_api)
+pub fn bidi_cp_is_neutral(cp: i64) -> bool:
+    if cp < 0x80:
+        val alnum = (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+        return not alnum
+    (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or (cp >= 0x2000 and cp <= 0x206F)
+
+# reason: CSS text-transform string mapping over arbitrary UTF-8 text, no domain unit
+# @allow(primitive_api)
+pub fn apply_text_transform_for_paint(value: text, transform: text) -> text:
+    if transform == "uppercase":
+        return value.upper()
+    if transform == "lowercase":
+        return value.lower()
+    if transform == "capitalize":
+        var out = ""
+        var new_word = true
+        for ch in value.chars():
+            if ch == " " or ch == "\n" or ch == "\t":
+                out = out + ch
+                new_word = true
+            else:
+                out = out + if new_word: ch.upper() else: ch
+                new_word = false
+        return out
+    value
+
+# Reverse by CODEPOINT. `value.len()` is a BYTE count while `char_at` is
+# CODEPOINT-indexed, so counting down from the byte length read past the end of
+# any non-ASCII string and dropped its real characters. Walk forward over the
+# bytes, prepending one whole codepoint at a time — which also guarantees no
+# multi-byte sequence is emitted back-to-front.
+# A combining mark (and ZWJ / a variation selector) stays AFTER its base:
+# the unit reversed is the base plus the marks that follow it, a simple
+# approximation of a grapheme cluster (Chrome 159 paints
+# `<bdo dir=rtl>he&#x301;llo</bdo>` as `olle&#x301;h`). Limit, stated: no
+# full UAX #29 segmentation (Hangul jamo, emoji ZWJ sequences beyond the
+# joiner itself, prepended concatenation marks).
+# reason: text in, text out — reverses arbitrary UTF-8 text by grapheme cluster
+# @allow(primitive_api)
+pub fn reverse_text_for_paint(value: text) -> text:
+    val vb = value.bytes()
+    val n = value.byte_len()
+    var out = ""
+    var i = 0
+    while i < n:
+        var j = i + 1
+        while j < n and vb[j] >= 128 and vb[j] < 192:
+            j = j + 1
+        while j < n and codepoint_is_cluster_extend(_utf8_cp_at(vb, j, n)):
+            j = j + 1
+            while j < n and vb[j] >= 128 and vb[j] < 192:
+                j = j + 1
+        out = value.substring(i, j) + out
+        i = j
+    out
+
+# Codepoint whose UTF-8 sequence starts at byte `i` (bytes [i, n)).
+fn _utf8_cp_at(vb: [u8], i: i64, n: i64) -> i64:
+    val b0 = vb[i] as i64
+    if b0 < 128 or i + 1 >= n:
+        return b0
+    val b1 = (vb[i + 1] as i64) & 63
+    if b0 < 224:
+        return ((b0 & 31) << 6) | b1
+    if i + 2 >= n:
+        return b0
+    val b2 = (vb[i + 2] as i64) & 63
+    if b0 < 240:
+        return ((b0 & 15) << 12) | (b1 << 6) | b2
+    if i + 3 >= n:
+        return b0
+    ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | ((vb[i + 3] as i64) & 63)
+
+# reason: plain text in, bool out — a predicate over arbitrary UTF-8 text, no domain unit
+# @allow(primitive_api)
+pub fn text_has_rtl_strong(value: text) -> bool:
+    for cp in text_codepoints(value):
+        if bidi_cp_is_rtl(cp):
+            return true
+    false
+
+# Visual order of a text run for paint and its advance table. Under
+# `direction:rtl` with `unicode-bidi: bidi-override` / `isolate-override`
+# (the `<bdo>` UA default) every codepoint is laid out right to left (Chrome
+# 159: `<bdo dir=rtl>abc</bdo>` paints `cba`); otherwise the reduced UAX #9
+# below applies. Limit, stated: the reversal is whole-run, so a run that
+# wraps onto several lines keeps the logical wrap ranges (single-line runs
+# are exact).
+# reason: text + two computed-style scalars in, text out — no domain unit
+# @allow(primitive_api)
+pub fn bidi_visual_text_for_style(value: text, direction_rtl: bool, unicode_bidi: text) -> text:
+    if not direction_rtl:
+        return value
+    if unicode_bidi == "bidi-override" or unicode_bidi == "isolate-override":
+        return reverse_text_for_paint(value)
+    bidi_visual_text_for_rtl(value)
+
+# Visual order of `value` in a `direction:rtl` paragraph — a reduced UAX #9:
+# one embedding level, no explicit controls, no mirroring. A left-to-right
+# run (letters and digits, plus the neutrals BETWEEN two of them) keeps its
+# logical order. Runs, right-to-left characters and neutrals at a run edge
+# are laid out right to left. Chrome 159: `ABC` under direction:rtl paints
+# A, B, C left to right (the same ink as `ABC`, end-aligned), not `CBA`.
+# reason: text in, text out — a visual reordering of arbitrary UTF-8 text, no domain unit
+# @allow(primitive_api)
+pub fn bidi_visual_text_for_rtl(value: text) -> text:
+    val cps = text_codepoints(value)
+    val n = cps.len()
+    if n == 0:
+        return value
+    if not text_has_rtl_strong(value) and not bidi_cp_is_neutral(cps[0]) and
+            not bidi_cp_is_neutral(cps[n - 1]):
+        return value
+    # Byte span of each codepoint, as in reverse_text_for_paint.
+    val vb = value.bytes()
+    val nb = value.byte_len()
+    var starts: [i64] = []
+    var ends: [i64] = []
+    var span_count: i64 = 0
+    var i: i64 = 0
+    while i < nb:
+        var j = i + 1
+        while j < nb and vb[j] >= 128 and vb[j] < 192:
+            j = j + 1
+        starts.push(i)
+        ends.push(j)
+        span_count = span_count + 1
+        i = j
+    if span_count != n:
+        return reverse_text_for_paint(value)
+    # prev_l[k] / next_l[k]: the nearest strong class before / after k is L.
+    var prev_l: [bool] = []
+    var last_strong_l = false
+    var k: i64 = 0
+    while k < n:
+        prev_l.push(last_strong_l)
+        if not bidi_cp_is_neutral(cps[k]):
+            last_strong_l = not bidi_cp_is_rtl(cps[k])
+        k = k + 1
+    var next_l: [bool] = [false; n]
+    var following_l = false
+    k = n - 1
+    while k >= 0:
+        next_l[k] = following_l
+        if not bidi_cp_is_neutral(cps[k]):
+            following_l = not bidi_cp_is_rtl(cps[k])
+        k = k - 1
+    var ltr: [bool] = []
+    k = 0
+    while k < n:
+        val cp = cps[k]
+        if bidi_cp_is_neutral(cp):
+            ltr.push(prev_l[k] and next_l[k])
+        else:
+            ltr.push(not bidi_cp_is_rtl(cp))
+        k = k + 1
+    var out = ""
+    k = n - 1
+    while k >= 0:
+        if ltr[k]:
+            var s = k
+            while s > 0 and ltr[s - 1]:
+                s = s - 1
+            out = out + value.substring(starts[s], ends[k])
+            k = s - 1
+        else:
+            out = out + value.substring(starts[k], ends[k])
+            k = k - 1
+    out

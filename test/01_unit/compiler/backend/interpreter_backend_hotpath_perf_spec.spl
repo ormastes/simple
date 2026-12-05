@@ -112,6 +112,62 @@ fn hp_run_stepped_range_hits(a: i64, b: i64, inclusive: bool, step_by: i64) -> i
         case Err(_): -999997
 
 describe "HIR backend interpreter hot-path optimizations (Wave B3)":
+    it "named compound assignment updates the correct binding":
+        val hir = hp_lower(
+            "fn main() -> i64:\n    var total = 4\n    for value in 0..4:\n        total += value\n    total\n",
+            "hp_compound_add.spl",
+            "hp_compound_add"
+        )
+        expect(hp_run_int(hir)).to_equal(10)
+
+    it "compound assignment accepts a float target with an integer operand":
+        val hir = hp_lower(
+            "fn main() -> i64:\n    var ratio = 1.5\n    ratio += 2\n    if ratio == 3.5:\n        return 1\n    0\n",
+            "hp_compound_mixed.spl",
+            "hp_compound_mixed"
+        )
+        expect(hp_run_int(hir)).to_equal(1)
+
+    it "named compound assignment preserves the other arithmetic operators":
+        val hir = hp_lower(
+            "fn main() -> i64:\n    var total = 10\n    total -= 3\n    total *= 6\n    total /= 3\n    total %= 5\n    total\n",
+            "hp_compound_arithmetic.spl",
+            "hp_compound_arithmetic"
+        )
+        expect(hp_run_int(hir)).to_equal(4)
+
+    it "resolves the visible local binding before globals":
+        var env = Environment.new()
+        env.define_global("total", backend_value_int_v1(30))
+        env.push_scope()
+        env.define("total", backend_value_int_v1(5))
+        env.push_scope()
+        env.define("total", Value.String("shadow"))
+        val binding = env.resolve_binding("total")
+        match binding.value:
+            case Some(Value.String(v)): expect(v).to_equal("shadow")
+            case _: expect(false).to_equal(true)
+        env.define("total", Value.Nil)
+        val nil_binding = env.resolve_binding("total")
+        match nil_binding.value:
+            case Some(Value.Nil): expect(nil_binding.scope_index).to_equal(binding.scope_index)
+            case _: expect(false).to_equal(true)
+        env.store_binding(nil_binding.scope_index, "total", backend_value_int_v1(-3))
+        match env.lookup("total"):
+            case Some(Value.Int(v)): expect(v).to_equal(-3)
+            case _: expect(false).to_equal(true)
+        env.pop_scope()
+        match env.lookup("total"):
+            case Some(Value.Int(v)): expect(v).to_equal(5)
+            case _: expect(false).to_equal(true)
+        env.pop_scope()
+        val global = env.resolve_binding("total")
+        env.store_binding(global.scope_index, "total", backend_value_int_v1(44))
+        match env.lookup("total"):
+            case Some(Value.Int(v)): expect(v).to_equal(44)
+            case _: expect(false).to_equal(true)
+        expect(env.resolve_binding("missing").value.is_none()).to_equal(true)
+
     it "memoizes SIMPLE_INTERP_TRACE across calls and refreshes on module entry":
         val hir = hp_lower("fn main() -> i64:\n    7\n", "hp_trace.spl", "hp_trace")
         var backend = InterpreterBackendImpl.new()

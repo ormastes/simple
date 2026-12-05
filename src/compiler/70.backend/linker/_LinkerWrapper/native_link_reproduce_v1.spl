@@ -1,27 +1,45 @@
-# Opt-in exact input capture for a Linux LLD native link. The LLD archive
+# Opt-in exact input capture for an external LLD native link. The LLD archive
 # contains the response file and the bytes of every input opened by the link.
 # Keep this outside the normal native-link path unless evidence is requested.
 
 use std.io_runtime.{file_exists, file_hash_sha256_or_shell}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.sffi.io.{path_absolute}
 
 pub fn native_link_reproduce_reason_v1(
     archive_path: text, output_path: text, os_name: text, linker_name: text
 ) -> text:
     if archive_path == "":
         return ""
-    if os_name != "linux" or linker_name != "lld":
+    val coff = os_name == "windows-msvc"
+    if coff and linker_name != "lld-link":
+        return "native-link-reproduce-requires-windows-lld-link"
+    if not coff and (os_name != "linux" or linker_name != "lld"):
         return "native-link-reproduce-requires-linux-lld"
-    if not archive_path.starts_with("/") or
-            not archive_path.ends_with(".tar") or
-            archive_path == output_path:
+    if not archive_path.ends_with(".tar") or archive_path == output_path:
+        return "native-link-reproduce-path-invalid"
+    if coff:
+        val normalized = archive_path.replace("\\", "/")
+        val parts = normalized.split(":/")
+        val drive_path = parts.len() == 2 and parts[0].byte_len() == 1 and
+            "abcdefghijklmnopqrstuvwxyz".contains(parts[0].lower())
+        if not drive_path and not normalized.starts_with("//"):
+            return "native-link-reproduce-path-invalid"
+        val output_name = path_absolute(output_path.replace("\\", "/")).lower()
+        val archive_name = path_absolute(normalized).lower()
+        if output_name == archive_name or output_name == archive_name + ".map" or
+                output_name == archive_name + ".receipt":
+            return "native-link-reproduce-path-invalid"
+        if file_exists(archive_path + ".map"):
+            return "native-link-reproduce-path-exists"
+    elif not archive_path.starts_with("/"):
         return "native-link-reproduce-path-invalid"
     if file_exists(archive_path) or file_exists(archive_path + ".receipt"):
         return "native-link-reproduce-path-exists"
     ""
 
 pub fn native_link_reproduce_finish_v1(
-    archive_path: text, output_path: text, linker_path: text
+    archive_path: text, output_path: text, linker_path: text, map_path: text = ""
 ) -> text:
     if archive_path == "":
         return ""
@@ -34,10 +52,15 @@ pub fn native_link_reproduce_finish_v1(
     if archive_digest.len() != 64 or output_digest.len() != 64 or
             linker_digest.len() != 64:
         return "native-link-reproduce-hash-failed"
-    val receipt = "simple-native-link-reproduce-v1\n" +
+    var receipt = "simple-native-link-reproduce-v1\n" +
         "archive_sha256={archive_digest}\n" +
         "output_sha256={output_digest}\n" +
         "linker_sha256={linker_digest}\n"
+    if map_path != "":
+        if not file_exists(map_path): return "native-link-reproduce-map-missing"
+        val map_digest = file_hash_sha256_or_shell(map_path)
+        if map_digest.len() != 64: return "native-link-reproduce-hash-failed"
+        receipt = receipt + "map_sha256={map_digest}\n"
     if not file_atomic_write(archive_path + ".receipt", receipt):
         return "native-link-reproduce-receipt-write-failed"
     ""

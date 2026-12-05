@@ -471,3 +471,44 @@ only file existence). This is an audit/census document, not a single
 localized bug; each named gap would need its own fix. Out of this
 lane's per-item budget. Leaving OPEN.
 
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux verification & fix:**
+  - Verified `sh scripts/check/check-jit-unresolved-symbol-guard.shs` on Linux now passes: `PASS — 6 lane-cases checked: unresolved symbols diagnose on both interpreter and JIT lanes` (exit 0).
+  - Hardened `scripts/check/check-rt-free-abi.shs`: removed `rg ... || true` fail-open laundering, fixed regex false-positive matching `_insert_free` / trailing commas after `)`, added direct `rg` exit-code checking (`ERROR — nothing was checked` exit 2) and em-dash `PASS —` / `FAIL —` verdicts. Verified clean-PASS (`PASS — 6 rt_free ABI checks passed`, exit 0), sabotage-FAIL (exit 1), missing-root-ERROR (exit 2), and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` (1/1 PASS).
+  - Remaining non-conforming wired backlog in `config/check/must_check_gates.sdn`: 57 of 278 scripts plus Tier-3 census items. Status remains `open`.
+
+## Update 2026-11-30 — lane p3-w2 (base `3c31accdba0`)
+
+**Refreshed census (registry-wide, one `xargs grep -L` pass):** 64 of the
+282 scripts wired in `config/check/must_check_gates.sdn` lack the em-dash
+`PASS —` / `FAIL —`|`ERROR —` verdict convention.
+
+**Full reads of 10 of the 64** (smallest first):
+`check-linux-cgroup-events-parser`, `check-stage2-publication-commit`,
+`check-clang-policy-native-dependency`, `check-rust-llvm23-binding`,
+`check-native-imported-bool-return`, `check-cache-identity-formal-proofs`,
+`check-bootstrap-stage2-worker-pool`, `check-bootstrap-native-command-alias`,
+`check-simpleos-multiplatform-atomic-provider`,
+`check-simpleos-static-tool-selector`. Nine already verify real content (log
+greps, retained-IR greps, required-theorem greps, receipt fields, asm
+instruction greps) and only print a non-standard `STATUS: PASS` / `PASS:`
+line. That is verdict-format debt, not an exit-code-only oracle. The
+grep-only "exit-code-only" bucket keeps overstating the soundness problem.
+
+**Fixed: one genuine exit-code-only oracle.**
+`scripts/check/check-linux-cgroup-events-parser.shs` compiled and ran the
+selfcheck and trusted its exit code alone, defaulting to `cc` (GCC on many
+hosts). It now defaults to `clang`, parses the selfcheck's own
+`cgroup.events parser: N checks, M failures` line, and reports:
+
+| case | verdict | rc |
+|---|---|---|
+| clean (llvm-mingw clang 2026-09-22) | `PASS — 27 cgroup.events parser fixture(s) checked, 0 failures` | 0 |
+| sabotage: wrong fixture value plus forced `return 0` | `FAIL — cgroup.events parser: 20 of 27 fixture(s) failed (rc=0)` (the old gate passed this) | 1 |
+| sabotage: fixture counter removed | `ERROR — nothing was checked (selfcheck ran 0 fixtures)` | 2 |
+| `CC=nonexistent-cc` | `ERROR — nothing was checked (C compiler ... not found)` | 2 |
+
+Still OPEN: 63 verdict-format scripts and the Tier-3 items above.

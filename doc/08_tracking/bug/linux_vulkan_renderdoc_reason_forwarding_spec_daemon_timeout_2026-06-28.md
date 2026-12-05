@@ -87,3 +87,21 @@ Verified on `origin/release/1.0.0` (Linux x86_64):
   pending (the available `stage2` binary is `simple-bootstrap` without `test`,
   and full bootstrap / Stage 3 CLI + Vulkan GUI capture are unavailable here).
   Status remains `fix-implemented-verification-pending`.
+
+## Verification note (2026-11-29, Linux x86_64)
+
+Re-verified on Linux x86_64 (`yoonnewxeon`):
+
+- `sh test/01_unit/scripts/linux_vulkan_renderdoc_reason_precedence_contract_test.shs`: `PASS: Linux Vulkan RenderDoc reason precedence` (rc=0)
+- `P3B_BIN compile test/03_system/check/linux_vulkan_renderdoc_reason_forwarding_spec.spl --format=smf`: exit 0 (`simple-bootstrap 1.0.0-rc.1`)
+
+Pure-Simple Stage 3 test daemon verification (`--timeout` + `SIMPLE_TIMEOUT_SECONDS`) and live Vulkan/RenderDoc GUI `.rdc` capture remain pending (only `simple-bootstrap` without `test` daemon subcommand is available here). Status stays `fix-implemented-verification-pending`.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`NVIDIA GB10`) in both daemon and direct modes:
+- `sh test/01_unit/scripts/linux_vulkan_renderdoc_reason_precedence_contract_test.shs`: `PASS: Linux Vulkan RenderDoc reason precedence` (exit 0).
+- Daemon mode (`SIMPLE_LIB=src bin/simple test test/03_system/check/linux_vulkan_renderdoc_reason_forwarding_spec.spl --mode=interpreter --clean --fail-fast` via `.build/test_daemon_light`): `1 total, 1 passed, 0 failed` (`outcome=OK`, no daemon timeout).
+- Daemon mode with `--timeout 30` and `SIMPLE_TIMEOUT_SECONDS=60`: `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- Direct mode (`SIMPLE_BINARY=.../bin/simple` bypassing test daemon): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- Remaining blocker: `bin/simple` in this worktree is the Rust bootstrap seed (`f43f68c218e`), not an admitted pure-Simple Stage 2/Stage 3 CLI binary, and `renderdoccmd`/GUI `.rdc` capture is unavailable here. Status stays `fix-implemented-verification-pending`.

@@ -1,0 +1,117 @@
+# Required nominal providers of one per-file unit. These facts come only from
+# source/digest-verified TLDR rows, never an unbound spelling or pub workaround.
+use compiler.hir.hir_types.{HirModule, HirClass, HirStruct, SymbolTable, SymbolKind}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path}
+
+fn _unit_tldr_nominal_header_v1(header: text) -> text:
+    var value = header.trim()
+    if value.starts_with("pub "): value = value.substring(4).trim()
+    var kind = ""
+    if value.starts_with("class "): kind = "class"
+    elif value.starts_with("struct "): kind = "struct"
+    if kind == "": return ""
+    val rest = value.substring(kind.byte_len() + 1).trim()
+    var end = rest.byte_len()
+    for delimiter in [" ", "<", ":", "\n", "\r"]:
+        val at = rest.index_of(delimiter)
+        if at >= 0 and at < end: end = at
+    if end <= 0: return ""
+    kind + " " + rest.substring(0, end)
+
+pub fn unit_tldr_required_nominals_v1(rows: [text]) -> [text]:
+    """Deduplicate nominal requirements from verified TLDR declaration rows.
+
+    Example:
+        use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+        val rows = tldr_summary_entries_v1("pkg.owner", "class Lease:\n    slot: i64\nexport Lease\n")
+        assert(unit_tldr_required_nominals_v1(rows).contains("class Lease"))
+    """
+    # Inspect scalar declaration evidence as well as the parsed surface's
+    # aggregate footprint. Class method count and declaration visibility do
+    # not decide whether imported constructor/layout metadata is needed.
+    var required: [text] = []
+    for row in rows:
+        var header = ""
+        if row.starts_with("layout|"):
+            header = row.substring(7)
+        elif row.starts_with("decl|type "):
+            val at = row.index_of(" sig=")
+            if at >= 0: header = row.substring(at + 5)
+        val nominal = _unit_tldr_nominal_header_v1(header)
+        if nominal != "" and not required.contains(nominal): required.push(nominal)
+    required
+
+# reason: aggregate HIR requirement predicate checks integer section counts and returns bool
+@allow(primitive_api)
+pub fn unit_tldr_nominal_hir_required_v1(required: [text], composite_count: i64, impl_count: i64) -> bool:
+    """Keep scalar declaration evidence authoritative when aggregate rows are empty.
+
+    Example:
+        assert(unit_tldr_nominal_hir_required_v1(["class Lease"], 0, 0))
+        assert(not unit_tldr_nominal_hir_required_v1([], 0, 0))
+    """
+    required.len() > 0 or composite_count > 0 or impl_count > 0
+
+fn _unit_tldr_declaration_symbol_valid_v1(symbols: SymbolTable, raw: i64,
+        name: text, kind: SymbolKind, owner: text) -> bool:
+    # The same guarded direct-Dict path used by HIR's scalar declaration
+    # readers: never transport HirSymbol? across a native call boundary.
+    if not symbols.symbols.has(raw): return false
+    if symbols.symbols[raw].id.id != raw or symbols.symbols[raw].kind != kind:
+        return false
+    if symbols.symbol_name_scalar_raw(raw) != name: return false
+    val defining_owner = hir_symbol_owner_module(symbols.symbol_defining_module_scalar_raw(raw))
+    owner != "" and defining_owner == owner
+
+pub fn unit_tldr_provider_metadata_error_v1(path: text, required: [text], provider: HirModule) -> text:
+    """Validate real provider declarations and their nominal symbol identities.
+
+    An empty requirement list imposes no provider condition. For a nonempty
+    list, `provider` must be actual lowered or cache-decoded HIR. The regression
+    spec (`test/01_unit/compiler/driver/unit_tldr_metadata_admission_spec.spl`)
+    obtains `provider` via `lower_hir_checked` from `test.helpers.lowering_harness`
+    and the native interface cache; a fabricated empty HirModule is not a
+    declaration proof.
+    """
+    if required.len() == 0: return ""
+    if module_surface_canonical_path(provider.path) != module_surface_canonical_path(path):
+        return "E-UNIT-TLDR-PROVIDER-METADATA: source identity mismatch path='{path}' provider='{provider.path}'"
+    var available: Dict<text, bool> = {}
+    val owner = hir_symbol_owner_module(provider.path)
+    for key in provider.classes.keys():
+        val declaration: HirClass = provider.classes[key]
+        if _unit_tldr_declaration_symbol_valid_v1(provider.symbols,
+                declaration.symbol.id, declaration.name, SymbolKind.Class, owner):
+            available["class " + declaration.name] = true
+    for key in provider.structs.keys():
+        val declaration: HirStruct = provider.structs[key]
+        if _unit_tldr_declaration_symbol_valid_v1(provider.symbols,
+                declaration.symbol.id, declaration.name, SymbolKind.Struct, owner):
+            available["struct " + declaration.name] = true
+    for nominal in required:
+        if not available.has(nominal):
+            return "E-UNIT-TLDR-PROVIDER-METADATA: required declaration '{nominal}' unavailable path='{path}'"
+    ""
+
+pub fn unit_tldr_required_hir_error_v1(required_by_path: Dict<text, [text]>, modules: Dict<text, HirModule>) -> text:
+    """Reject missing/incomplete required provider HIR before MIR starts.
+
+    Example:
+        assert(unit_tldr_required_hir_error_v1({}, {}) == "")
+    """
+    if required_by_path.len() == 0: return ""
+    # One unit-local in-memory index, not a filesystem/DB scan or repeated
+    # all-provider search for every constructor.
+    var by_path: Dict<text, text> = {}
+    for key in modules.keys():
+        val provider: HirModule = modules[key]
+        by_path[module_surface_canonical_path(provider.path)] = key
+    for path in required_by_path.keys():
+        val physical = module_surface_canonical_path(path)
+        if not by_path.has(physical):
+            return "E-UNIT-TLDR-PROVIDER-METADATA: required provider HIR unavailable path='{path}' (missing, unreadable or invalid interface key/cache entry)"
+        val provider: HirModule = modules[by_path[physical]]
+        val error = unit_tldr_provider_metadata_error_v1(path, required_by_path[path], provider)
+        if error != "": return error
+    ""

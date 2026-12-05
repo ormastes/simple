@@ -1,0 +1,103 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_set_loop.spl 95%
+"""
+## Purpose and audience
+adaptive_set_for_each_observed visits a sorted text-set snapshot and reports how
+many callback entries completed. Readers are authors of loop-trip profiling who
+need to know when a trip count is reported and when the call is refused.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_set_loop_mcdc_spec.spl
+## Compatibility and limitations
+The trip-count overflow guard is unreachable in practice (it needs 2^63 entries).
+## Verification guidance and troubleshooting
+A RED trip-count scenario usually means the Break entry stopped being counted.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Observed set loop
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, adaptive_set_default_profile}
+use std.nogc_sync_mut.src.collections.adaptive_set_loop.{AdaptiveSetLoopStep, adaptive_set_for_each_observed}
+
+fn sited(keys: [text]) -> AdaptiveTextSet:
+    var set = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast://loop#1", "x86_64-v3")
+    for key in keys:
+        set.insert(key)
+    set
+
+fn always_continue(key: text) -> Result<AdaptiveSetLoopStep, text>:
+    Ok(AdaptiveSetLoopStep.Continue)
+
+fn break_at_b(key: text) -> Result<AdaptiveSetLoopStep, text>:
+    if key == "b":
+        return Ok(AdaptiveSetLoopStep.Break)
+    Ok(AdaptiveSetLoopStep.Continue)
+
+fn fail_at_b(key: text) -> Result<AdaptiveSetLoopStep, text>:
+    if key == "b":
+        return Err("body refused b")
+    Ok(AdaptiveSetLoopStep.Continue)
+
+describe "Observed set loop":
+    it "counts every completed callback entry":
+        # @req REQ-PSC-003
+        step("Visit a three-key set whose body always continues")
+        val seen = adaptive_set_for_each_observed(sited(["c", "a", "b"]), always_continue).unwrap()
+        # @capture(exec): the trip count equals the cardinality and identity is copied
+        step("Verify the trip count equals the cardinality and identity is copied")
+        expect(seen.trips).to_equal(3)  # oracle: one entry per key
+        expect(seen.site_id).to_equal("ast://loop#1")
+        expect(seen.target_profile_id).to_equal("x86_64-v3")
+
+    it "counts the entry that breaks":
+        # @req REQ-PSC-003
+        step("Visit a, b, c with a body that breaks at b")
+        val seen = adaptive_set_for_each_observed(sited(["a", "b", "c"]), break_at_b).unwrap()
+        # @capture(exec): a and the breaking b are counted but c is not
+        step("Verify a and the breaking b are counted but c is not")
+        expect(seen.trips).to_equal(2)  # oracle: a continues, b breaks, c never entered
+
+    it "completes an empty source with zero trips":
+        # @req REQ-PSC-003
+        step("Visit an empty set")
+        val seen = adaptive_set_for_each_observed(sited([]), always_continue).unwrap()
+        # @capture(exec): a measured zero
+        step("Verify a measured zero")
+        expect(seen.trips).to_equal(0)  # oracle: nothing to visit
+
+    it "returns no observation when the body fails":
+        # @req REQ-PSC-003
+        step("Visit a, b, c with a body that fails at b")
+        val outcome = adaptive_set_for_each_observed(sited(["a", "b", "c"]), fail_at_b)
+        # @capture(exec): the reason from the body is returned
+        step("Verify the reason from the body is returned")
+        expect(outcome.unwrap_err()).to_equal("body refused b")
+
+    it "refuses a source without site or target identity":
+        # @req REQ-PSC-003
+        step("Use a set with no site, then one with a site and no target")
+        var no_site = AdaptiveTextSet.new()
+        no_site.insert("a")
+        var no_target = AdaptiveTextSet.with_site(adaptive_set_default_profile(), "ast://loop#2")
+        no_target.insert("a")
+        # @capture(exec): both are refused
+        step("Verify both are refused")
+        expect(adaptive_set_for_each_observed(no_site, always_continue).unwrap_err()).to_contain("site and target identities")
+        expect(adaptive_set_for_each_observed(no_target, always_continue).is_err()).to_be(true)
+
+    it "refuses an incomplete or duplicated snapshot":
+        # @req REQ-PSC-003
+        step("Corrupt size negative, size larger, and duplicate the stored key")
+        var negative = sited(["a"])
+        negative.size = -1
+        var larger = sited(["a"])
+        larger.size = 2
+        var dup = sited([])
+        dup.linear_values = ["a", "a"]
+        dup.size = 2
+        # @capture(exec): the three refusals
+        step("Verify the three refusals")
+        expect(adaptive_set_for_each_observed(negative, always_continue).unwrap_err()).to_contain("incomplete")
+        expect(adaptive_set_for_each_observed(larger, always_continue).unwrap_err()).to_contain("incomplete")
+        expect(adaptive_set_for_each_observed(dup, always_continue).unwrap_err()).to_contain("not a sorted set")

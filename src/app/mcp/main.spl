@@ -16,20 +16,15 @@
 #   - main_dispatch.spl        — dispatch_tool / dispatch_tool_content
 #   - main_static_tools.spl    — _mcp_static_tools_result (tools/list cache)
 
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use std.io_runtime.{env_get, file_exists, exit, get_args}
-use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload, frame_content_length_of, FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES}
 use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use .mcp_log_options
-
-# Linear stdio framing primitives in src/runtime/runtime_native.c (matching
-# src/app/md_lsp/md_lsp_main.spl). Note: C-runtime-only ABI — not registered in
-# the Rust seed interpreter (src/compiler_rust/.../interpreter_extern/mod.rs);
-# when running under the seed interpreter or JIT, route through
-# .main_stdio_fallback so both native and interpreter lanes stay functional.
-extern fn rt_stdin_read_line_text() -> text
-extern fn rt_stdin_read_chars_text(n: i64) -> text
-use .main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_line, mcp_fallback_read_chars}
+use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text}
+use .main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_line, mcp_fallback_read_chars, mcp_fallback_line_too_long}
 use app.protocol.wire_stdout.{wire_stdout_write as print_raw}
 use std.nogc_sync_mut.sffi.diag.{stdout_flush as sosix_stdout_flush}
 
@@ -67,7 +62,9 @@ use app.mcp.main_lazy_dispatch.{
     mcp_lazy_handle_prompts_list,
     mcp_lazy_handle_prompts_get,
     mcp_lazy_handle_completion_req,
-    mcp_lazy_get_cwd
+    mcp_lazy_get_cwd,
+    mcp_lazy_promote_static_caches,
+    mcp_lazy_promote_tool_state
 }
 
 val SERVER_NAME = "simple-mcp-full"
@@ -90,6 +87,122 @@ var _MCP_LIST_UPGRADED = 0
 # One-shot flag: 1 after the first auto-mode tools/list is sent.
 # Cleared by _mcp_take_emit_list_changed() so only one notification is emitted.
 var _MCP_EMIT_LIST_CHANGED = 0
+
+# Lifecycle, framing, DAP cleanup, and cancellation state (i64 0/1 flags for native builds).
+var _MCP_SHUTDOWN_REQUESTED: i64 = 0
+var _MCP_EXIT_REQUESTED: i64 = 0
+var _MCP_FRAMING_ERROR: i64 = 0
+var _MCP_DAP_TOUCHED: i64 = 0
+var _MCP_CANCELLED_IDS: [text] = []
+const _MCP_MAX_CANCELLED_IDS: i64 = 256
+
+fn _mcp_shutdown_flag() -> i64:
+    _MCP_SHUTDOWN_REQUESTED
+
+fn _mcp_set_shutdown_flag(v: i64):
+    _MCP_SHUTDOWN_REQUESTED = v
+
+fn _mcp_exit_flag() -> i64:
+    _MCP_EXIT_REQUESTED
+
+fn _mcp_set_exit_flag(v: i64):
+    _MCP_EXIT_REQUESTED = v
+
+fn _mcp_framing_error_flag() -> i64:
+    _MCP_FRAMING_ERROR
+
+fn _mcp_set_framing_error_flag(v: i64):
+    _MCP_FRAMING_ERROR = v
+
+fn _mcp_dap_touched_flag() -> i64:
+    _MCP_DAP_TOUCHED
+
+fn _mcp_set_dap_touched_flag(v: i64):
+    _MCP_DAP_TOUCHED = v
+
+fn _mcp_log_level_get() -> text:
+    MCP_LOG_LEVEL
+
+fn _mcp_log_level_set(level: text):
+    MCP_LOG_LEVEL = level
+
+fn _mcp_cancelled_ids_get() -> [text]:
+    _MCP_CANCELLED_IDS
+
+fn _mcp_cancelled_ids_set(ids: [text]):
+    _MCP_CANCELLED_IDS = ids
+
+fn _mcp_record_cancelled_id(cancel_id: text):
+    if cancel_id == "" or cancel_id == "null":
+        return
+    val cur = _mcp_cancelled_ids_get()
+    var next: [text] = []
+    var start = 0
+    if cur.len() >= _MCP_MAX_CANCELLED_IDS:
+        start = cur.len() - _MCP_MAX_CANCELLED_IDS + 1
+    var i = start
+    while i < cur.len():
+        if cur[i] != cancel_id:
+            next.push(cur[i])
+        i = i + 1
+    next.push(cancel_id)
+    _mcp_cancelled_ids_set(next)
+
+fn _mcp_consume_cancelled_id(id: text) -> bool:
+    if id == "" or id == "null":
+        return false
+    val cur = _mcp_cancelled_ids_get()
+    if cur.len() == 0:
+        return false
+    var next: [text] = []
+    var found = false
+    var i = 0
+    while i < cur.len():
+        if cur[i] == id:
+            found = true
+        else:
+            next.push(cur[i])
+        i = i + 1
+    if found:
+        _mcp_cancelled_ids_set(next)
+    found
+
+pub fn mcp_reset_lifecycle_state():
+    _mcp_set_shutdown_flag(0)
+    _mcp_set_exit_flag(0)
+    _mcp_set_framing_error_flag(0)
+    _mcp_set_dap_touched_flag(0)
+    _mcp_cancelled_ids_set([])
+
+# reason: JSON-RPC shutdown lifecycle predicate exposed for unit lifecycle specs
+@allow(primitive_api)
+pub fn mcp_shutdown_requested() -> bool:
+    _mcp_shutdown_flag() == 1
+
+# reason: JSON-RPC exit lifecycle predicate exposed for unit lifecycle specs
+@allow(primitive_api)
+pub fn mcp_exit_requested() -> bool:
+    _mcp_exit_flag() == 1
+
+# reason: process exit code (0/1) required by MCP shutdown-exit and framing error semantics
+@allow(primitive_api)
+pub fn mcp_exit_code() -> i64:
+    if _mcp_framing_error_flag() == 1:
+        return 1
+    if _mcp_exit_flag() == 1 and _mcp_shutdown_flag() == 0:
+        return 1
+    0
+
+# reason: cancellation registry predicate exposed for unit lifecycle specs
+@allow(primitive_api)
+pub fn mcp_is_request_cancelled(id: text) -> bool:
+    val cur = _mcp_cancelled_ids_get()
+    var i = 0
+    while i < cur.len():
+        if cur[i] == id:
+            return true
+        i = i + 1
+    false
 
 # --- Server loop ---
 
@@ -283,12 +396,12 @@ fn _mcp_initialize_result() -> text:
 fn _mcp_read_line() -> text:
     if mcp_needs_stdin_fallback():
         return mcp_fallback_read_line()
-    rt_stdin_read_line_text()
+    stdin_read_line_text()
 
 fn _mcp_read_chars(count: i64) -> text:
     if mcp_needs_stdin_fallback():
         return mcp_fallback_read_chars(count)
-    rt_stdin_read_chars_text(count)
+    stdin_read_chars_text(count)
 
 # Delegates to the canonical framing primitives in app.protocol.framing.
 # Behaviour is fixed by test/01_unit/app/protocol/jsonrpc_framing_spec.spl.
@@ -299,35 +412,52 @@ fn _mcp_parse_decimal_raw(s: text) -> i64:
     frame_parse_decimal(s)
 
 # Hard cap on a single Content-Length frame (64 MiB, matching _CTX_CAPTURE_HARD_MAX_BYTES)
-# so a corrupt header cannot ask rt_stdin_read_chars_text to malloc gigabytes upfront.
-const _MCP_MAX_CONTENT_LENGTH: i64 = 67108864
+# so a corrupt header cannot ask stdin_read_chars_text to malloc gigabytes upfront.
+const _MCP_MAX_CONTENT_LENGTH: i64 = FRAME_MAX_CONTENT_LENGTH
+
+fn _mcp_fail_framing(msg: text) -> text:
+    _mcp_set_framing_error_flag(1)
+    _mcp_error("framing", msg)
+    ""
 
 fn _mcp_read_message() -> text:
-    var content_length = 0
+    _mcp_set_framing_error_flag(0)
+    var content_length: i64 = 0
+    var saw_content_length: i64 = 0
+    var header_lines: i64 = 0
     while true:
-        var line = _mcp_read_line()
-        if line == "":
-            if content_length > 0:
-                break
+        val raw_line = _mcp_read_line()
+        if mcp_fallback_line_too_long():
+            return _mcp_fail_framing("stdin line exceeded 64 MiB limit")
+        if raw_line == "":
+            if header_lines > 0 or saw_content_length == 1:
+                return _mcp_fail_framing("unexpected EOF while reading headers")
             return ""
-        if line == "\r\n" or line == "\r" or line == "\n":
-            if content_length > 0:
+        if raw_line == "\r\n" or raw_line == "\r" or raw_line == "\n":
+            if saw_content_length == 1:
                 break
+            if header_lines > 0:
+                return _mcp_fail_framing("header block missing Content-Length")
             continue
-        line = _mcp_strip_line_end(line)
+        val line = _mcp_strip_line_end(raw_line)
+        if line.byte_len() > _MCP_MAX_CONTENT_LENGTH:
+            return _mcp_fail_framing("JSONL line exceeded 64 MiB limit")
         if frame_line_is_jsonl_payload(line):
             _MCP_TRANSPORT_MODE = "jsonl"
             return line
-        if line.starts_with("Content-Length:"):
-            var len_str = line.replace("Content-Length:", "")
-            len_str = len_str.trim()
-            content_length = _mcp_parse_decimal_raw(len_str)
+        header_lines = header_lines + 1
+        if header_lines > FRAME_MAX_HEADER_LINES:
+            return _mcp_fail_framing("header line count exceeded 64")
+        val cl = frame_content_length_of(line)
+        if cl >= 0:
+            content_length = cl
+            saw_content_length = 1
     if content_length <= 0 or content_length > _MCP_MAX_CONTENT_LENGTH:
-        return ""
+        return _mcp_fail_framing("invalid or oversized Content-Length")
     _MCP_TRANSPORT_MODE = "framed"
     val body = _mcp_read_chars(content_length)
     if body.byte_len() < content_length:
-        return ""
+        return _mcp_fail_framing("truncated frame body on EOF")
     body
 
 fn _mcp_write_message(body: text):
@@ -385,96 +515,139 @@ fn main() -> i64:
 
 
     # Serve loop — uses direct stdio framing to avoid native Optional transport
-    # issues that can stop after the first framed request.
-    while true:
-        val msg = _mcp_read_message()
-        if msg == "":
-            exit(0)
-            return 0
+    # issues that can stop after the first framed request. Each request runs
+    # inside a transient heap scope (opt-out via SIMPLE_MCP_REQUEST_SCOPE=0)
+    # with persistent cross-request globals promoted before teardown.
+    mcp_reset_lifecycle_state()
+    val request_scope_enabled = (env_get("SIMPLE_MCP_REQUEST_SCOPE") ?? "") != "0"
+    var running = true
+    while running:
+        running = _mcp_serve_one_iteration(request_scope_enabled)
+    if _mcp_dap_touched_flag() == 1:
+        mcp_cleanup_dap_sessions()
+    val code = mcp_exit_code()
+    exit(code)
+    code
 
-        val envelope = mcp_parse_request_envelope_v1(msg)
-        if not envelope.valid:
-            val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
-            _mcp_write_message(make_error(envelope.request_id_raw, envelope.error_code, reason))
-            continue
-        val method = envelope.method
+fn _mcp_end_request_scope(scoped: bool, touched_log_level: bool, touched_static_tools: bool, touched_tool_name: text, touched_cancelled: bool):
+    if not scoped:
+        return
+    val _paused = transient_scope_pause()
+    val _p_mode = transient_promote(_MCP_TRANSPORT_MODE)
+    if touched_log_level:
+        val _p_log = transient_promote(MCP_LOG_LEVEL)
+    if touched_cancelled:
+        val _p_cancel = transient_promote(_MCP_CANCELLED_IDS)
+    if touched_static_tools:
+        mcp_lazy_promote_static_caches()
+    if touched_tool_name != "":
+        mcp_lazy_promote_tool_state(touched_tool_name)
+    val _ended = transient_scope_end()
 
-        # Core methods: delegate to the McpServer facade.
-        # tools/list is handled locally so we return the full static-table tool list
-        # without registry pagination (smoke check requires all tools in one response).
-        var response = ""
-        if method == "initialize":
-            val id = envelope.request_id_raw
-            response = make_json_result(id, _mcp_initialize_result())
-        elif method == "tools/call":
-            val id = envelope.request_id_raw
-            val params = if envelope.params_raw.starts_with(LB()): envelope.params_raw else: ""
-            var tool_name = ""
-            var args_raw = "{}"
-            if params != "":
-                tool_name = extract_field(json: params, key: "name")
-                val extracted_args = _mcp_request_obj(params, "arguments")
-                if extracted_args != "":
-                    args_raw = extracted_args
-            response = _mcp_dispatch_tool_lazy(id, tool_name, args_raw)
-        elif method == "tools/list":
-            val id = envelope.request_id_raw
-            response = make_json_result(id, _mcp_tools_list_payload())
-        elif method == "notifications/initialized" or (
-            method == "notifications/cancelled") or (
-            method == "notifications/roots/list_changed") or (
-            method == "initialized"):
-            response = ""
-        elif method == "shutdown":
-            val id = envelope.request_id_raw
-            response = make_json_result(id, "null")
-        elif method == "resources/list":
-            val id = envelope.request_id_raw
-            response = mcp_lazy_handle_resources_list(id)
-        elif method == "resources/templates/list":
-            val id = envelope.request_id_raw
-            response = mcp_lazy_handle_resource_templates_list(id)
-        elif method == "resources/read":
-            val id = envelope.request_id_raw
-            val uri = extract_nested(msg, "uri")
-            response = mcp_lazy_handle_resources_read(id, uri)
-        elif method == "prompts/list":
-            val id = envelope.request_id_raw
-            response = mcp_lazy_handle_prompts_list(id)
-        elif method == "prompts/get":
-            val id = envelope.request_id_raw
-            val prompt_name = extract_nested(msg, "name")
-            response = mcp_lazy_handle_prompts_get(id, prompt_name, msg)
-        elif method == "completion/complete" or method == "completions/complete":
-            val id = envelope.request_id_raw
-            response = mcp_lazy_handle_completion_req(id, msg)
-        elif method == "logging/setLevel":
-            val id = envelope.request_id_raw
-            val level = extract_nested(msg, "level")
-            if level != "":
-                MCP_LOG_LEVEL = level
-            response = make_json_result(id, jo1(jp("level", js(MCP_LOG_LEVEL))))
-        elif method == "roots/list":
-            val id = envelope.request_id_raw
-            val cwd = mcp_lazy_get_cwd()
-            var root = LB()
-            root = root + jp("uri", js("file://" + cwd))
-            root = root + "," + jp("name", js("workspace"))
-            root = root + RB()
-            response = make_json_result(id, jo1(jp("roots", "[" + root + "]")))
-        elif method == "ping":
-            val id = envelope.request_id_raw
-            response = make_json_result(id, LB() + RB())
-        else:
-            val id = envelope.request_id_raw
-            if id != "" and id != "null":
-                response = make_error(id, -32601, "Method not found")
-        if response != "" and envelope.has_id:
-            _mcp_write_message(response)
-            if _mcp_take_emit_list_changed():
-                val notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
-                _mcp_write_message(notif)
-    0
+# reason: JSON-RPC message dispatcher exposed for unit lifecycle/cancellation specs
+@allow(primitive_api)
+pub fn mcp_handle_message(msg: text) -> text:
+    val envelope = mcp_parse_request_envelope_v1(msg)
+    if not envelope.valid:
+        val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
+        return make_error(envelope.request_id_raw, envelope.error_code, reason)
+    val method = envelope.method
+    if method == "exit":
+        _mcp_set_exit_flag(1)
+        if not envelope.has_id:
+            return ""
+        return make_json_result(envelope.request_id_raw, "null")
+    if method == "notifications/cancelled":
+        if envelope.params_raw.starts_with(LB()):
+            val cancel_id = extract_field_raw(json: envelope.params_raw, key: "requestId")
+            _mcp_record_cancelled_id(cancel_id)
+        if not envelope.has_id:
+            return ""
+    # Notifications have no ID and must never trigger side-effecting request methods.
+    if not envelope.has_id:
+        return ""
+    val id = envelope.request_id_raw
+    if _mcp_consume_cancelled_id(id):
+        return make_error(id, -32800, "Request cancelled")
+    if _mcp_shutdown_flag() == 1:
+        return make_error(id, -32600, "Server is shutting down")
+    if method == "shutdown":
+        _mcp_set_shutdown_flag(1)
+        return make_json_result(id, "null")
+    if method == "initialize":
+        return make_json_result(id, _mcp_initialize_result())
+    if method == "tools/call":
+        val params = if envelope.params_raw.starts_with(LB()): envelope.params_raw else: ""
+        var tool_name = ""
+        var args_raw = "{}"
+        if params != "":
+            tool_name = extract_field(json: params, key: "name")
+            val extracted_args = _mcp_request_obj(params, "arguments")
+            if extracted_args != "":
+                args_raw = extracted_args
+        if tool_name.starts_with("debug_"):
+            _mcp_set_dap_touched_flag(1)
+        return _mcp_dispatch_tool_lazy(id, tool_name, args_raw)
+    if method == "tools/list":
+        return make_json_result(id, _mcp_tools_list_payload())
+    if method == "resources/list":
+        return mcp_lazy_handle_resources_list(id)
+    if method == "resources/templates/list":
+        return mcp_lazy_handle_resource_templates_list(id)
+    if method == "resources/read":
+        val uri = extract_nested(msg, "uri")
+        return mcp_lazy_handle_resources_read(id, uri)
+    if method == "prompts/list":
+        return mcp_lazy_handle_prompts_list(id)
+    if method == "prompts/get":
+        val prompt_name = extract_nested(msg, "name")
+        return mcp_lazy_handle_prompts_get(id, prompt_name, msg)
+    if method == "completion/complete" or method == "completions/complete":
+        return mcp_lazy_handle_completion_req(id, msg)
+    if method == "logging/setLevel":
+        val level = extract_nested(msg, "level")
+        if level != "":
+            _mcp_log_level_set(level)
+        return make_json_result(id, jo1(jp("level", js(_mcp_log_level_get()))))
+    if method == "roots/list":
+        val cwd = mcp_lazy_get_cwd()
+        var root = LB()
+        root = root + jp("uri", js("file://" + cwd))
+        root = root + "," + jp("name", js("workspace"))
+        root = root + RB()
+        return make_json_result(id, jo1(jp("roots", "[" + root + "]")))
+    if method == "ping":
+        return make_json_result(id, LB() + RB())
+    if id != "" and id != "null":
+        return make_error(id, -32601, "Method not found")
+    ""
+
+fn _mcp_serve_one_iteration(request_scope_enabled: bool) -> bool:
+    val scoped = request_scope_enabled and transient_scope_begin()
+    val msg = _mcp_read_message()
+    if msg == "":
+        _mcp_end_request_scope(scoped, false, false, "", false)
+        return false
+
+    val envelope = mcp_parse_request_envelope_v1(msg)
+    val method = if envelope.valid: envelope.method else: ""
+    val touched_log_level = envelope.valid and envelope.has_id and method == "logging/setLevel"
+    val touched_static_tools = envelope.valid and envelope.has_id and method == "tools/list"
+    val touched_cancelled = envelope.valid and (method == "notifications/cancelled" or envelope.has_id)
+    var touched_tool_name = ""
+    if envelope.valid and envelope.has_id and method == "tools/call":
+        val params = if envelope.params_raw.starts_with(LB()): envelope.params_raw else: ""
+        if params != "":
+            touched_tool_name = extract_field(json: params, key: "name")
+
+    val response = mcp_handle_message(msg)
+    if response != "":
+        _mcp_write_message(response)
+        if envelope.valid and envelope.has_id and _mcp_take_emit_list_changed():
+            val notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
+            _mcp_write_message(notif)
+    _mcp_end_request_scope(scoped, touched_log_level, touched_static_tools, touched_tool_name, touched_cancelled)
+    _mcp_exit_flag() == 0
 
 # Module-level lazy bridge call on purpose (no function-local `use` in this
 # entry module, preserving seed JIT safety while deferring app.mcp.main_dispatch
@@ -485,3 +658,11 @@ fn _mcp_dispatch_tool_lazy(id: text, tool_name: text, args_raw: text) -> text:
 export _mcp_get_tool_set
 export _mcp_init_tool_set
 export mcp_strip_tool_set_args
+export mcp_clean_log_args
+export mcp_cli_option_error
+export mcp_reset_lifecycle_state
+export mcp_shutdown_requested
+export mcp_exit_requested
+export mcp_exit_code
+export mcp_is_request_cancelled
+export mcp_handle_message

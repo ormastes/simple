@@ -1,15 +1,19 @@
 # Pure MIR content identity shared by driver capsules and native qualification.
 # Keep input bytes and SymbolId key object identity unchanged.
+use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_driver_manifest_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1}
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind, DimExpr,
     DimExprKind, DeviceType, Effect, EffectKind}
 use compiler.mir.mir_types.{MirTypeDef, MirTypeDefKind, LayoutPhase}
 use compiler.mir.mir_instruction_graph.{MirModule, MirFunction}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.common._Attributes.decl_attrs.{DriverManifestAttrKind,
     VhdlResetPolarity, VhdlResetSynchrony}
 use compiler.mir.mir_json.{serialize_mir_function, serialize_mir_type,
     serialize_const_value}
-use std.common.crypto.sha256.{sha256_text, Sha256StreamV1, sha256_stream_v1_new}
+use std.common.crypto.sha256.{sha256_text, sha256_text_native_or_empty,
+    Sha256StreamV1, sha256_stream_v1_new}
+use std.common.encoding.utf8.{text_byte_len}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin,
     transient_scope_pause, transient_scope_end, transient_promote}
@@ -217,17 +221,7 @@ pub fn native_capsule_function_metadata_identity_v1(function: MirFunction) -> te
     var specialization = "none"
     if val specialization_name = function.specialization_of:
         specialization = storage_identity_text_v1(specialization_name)
-    var binding_keys = function.type_bindings.keys()
-    var i = 0
-    while i < binding_keys.len():
-        var j = i + 1
-        while j < binding_keys.len():
-            if binding_keys[j] < binding_keys[i]:
-                val temporary = binding_keys[i]
-                binding_keys[i] = binding_keys[j]
-                binding_keys[j] = temporary
-            j = j + 1
-        i = i + 1
+    val binding_keys = canonical_identity_sort_texts(function.type_bindings.keys())
     var binding_rows: [text] = []
     for key in binding_keys:
         binding_rows.push("{storage_identity_text_v1(key)}:{storage_identity_text_v1(native_capsule_hir_type_identity_v1(function.type_bindings[key]))}")
@@ -250,33 +244,33 @@ pub fn native_capsule_function_metadata_identity_v1(function: MirFunction) -> te
     var manifest_version = ""
     var manifest_abi = ""
     var device_rows: [text] = []
-    if function.has_driver_manifest_attr:
-        manifest_kind = match function.driver_manifest_attr.kind:
+    if cold_has_driver_manifest_attr_v1(function.cold):
+        manifest_kind = match cold_driver_manifest_attr_v1(function.cold).kind:
             case Driver: "driver"
             case NativeLib: "native-lib"
-        manifest_driver_class = function.driver_manifest_attr.driver_class
-        manifest_vendor = function.driver_manifest_attr.vendor
-        manifest_version = function.driver_manifest_attr.version
-        manifest_abi = function.driver_manifest_attr.abi
-        for device_id in function.driver_manifest_attr.device_ids:
+        manifest_driver_class = cold_driver_manifest_attr_v1(function.cold).driver_class
+        manifest_vendor = cold_driver_manifest_attr_v1(function.cold).vendor
+        manifest_version = cold_driver_manifest_attr_v1(function.cold).version
+        manifest_abi = cold_driver_manifest_attr_v1(function.cold).abi
+        for device_id in cold_driver_manifest_attr_v1(function.cold).device_ids:
             device_rows.push(device_id.to_text())
     var vhdl_generic_rows: [text] = []
-    for generic in function.vhdl_metadata.generics:
+    for generic in cold_vhdl_metadata_v1(function.cold).generics:
         vhdl_generic_rows.push("{storage_identity_text_v1(generic.name)}:{storage_identity_text_v1(generic.type_text)}:{storage_identity_text_v1(generic.default_text)}")
     var validation_rows: [text] = []
-    for error in function.vhdl_metadata.clocked.validation_errors:
+    for error in cold_vhdl_metadata_v1(function.cold).clocked.validation_errors:
         validation_rows.push(storage_identity_text_v1(error))
     var return_rows: [text] = []
-    for field in function.vhdl_metadata.return_fields:
+    for field in cold_vhdl_metadata_v1(function.cold).return_fields:
         return_rows.push("{storage_identity_text_v1(field.label)}:{storage_identity_text_v1(field.type_text)}")
-    val reset_polarity = match function.vhdl_metadata.clocked.reset_polarity:
+    val reset_polarity = match cold_vhdl_metadata_v1(function.cold).clocked.reset_polarity:
         case ActiveLow: "active-low"
         case ActiveHigh: "active-high"
-    val reset_synchrony = match function.vhdl_metadata.clocked.reset_synchrony:
+    val reset_synchrony = match cold_vhdl_metadata_v1(function.cold).clocked.reset_synchrony:
         case Async: "async"
         case Sync: "sync"
         case None_: "none"
-    val identity = "generic={storage_identity_text_v1(generic_rows.join(";"))}|template={function.is_generic_template}|specialization={specialization}|bindings={storage_identity_text_v1(binding_rows.join(";"))}|layout={layout_identity}|kernel={function.is_kernel}:{storage_identity_text_v1(function.gpu_target)}:{storage_identity_text_v1(function.gpu_backend_order)}|export={function.is_export_c}:{storage_identity_text_v1(function.export_name)}|manifest={function.has_driver_manifest_attr}:{manifest_kind}:{manifest_driver_class}:{manifest_vendor}:{storage_identity_text_v1(device_rows.join(";"))}:{storage_identity_text_v1(manifest_version)}:{storage_identity_text_v1(manifest_abi)}|vhdl={function.has_vhdl_metadata}:{function.vhdl_metadata.is_hardware}:{storage_identity_text_v1(vhdl_generic_rows.join(";"))}:{function.vhdl_metadata.has_clocked}:{storage_identity_text_v1(function.vhdl_metadata.clocked.clock_signal)}:{storage_identity_text_v1(function.vhdl_metadata.clocked.reset_signal)}:{function.vhdl_metadata.clocked.has_reset}:{reset_polarity}:{reset_synchrony}:{storage_identity_text_v1(function.vhdl_metadata.clocked.domain)}:{function.vhdl_metadata.clocked.is_valid}:{storage_identity_text_v1(validation_rows.join(";"))}:{storage_identity_text_v1(return_rows.join(";"))}:{function.vhdl_metadata.flatten_struct_output}|fast-math={function.has_fast_math}|fpga={function.unroll_factor}:{function.pipeline_ii}:{function.memory_banks}"
+    val identity = "generic={storage_identity_text_v1(generic_rows.join(";"))}|template={function.is_generic_template}|specialization={specialization}|bindings={storage_identity_text_v1(binding_rows.join(";"))}|layout={layout_identity}|kernel={function.is_kernel}:{storage_identity_text_v1(function.gpu_target)}:{storage_identity_text_v1(function.gpu_backend_order)}|export={function.is_export_c}:{storage_identity_text_v1(function.export_name)}|manifest={cold_has_driver_manifest_attr_v1(function.cold)}:{manifest_kind}:{manifest_driver_class}:{manifest_vendor}:{storage_identity_text_v1(device_rows.join(";"))}:{storage_identity_text_v1(manifest_version)}:{storage_identity_text_v1(manifest_abi)}|vhdl={cold_has_vhdl_metadata_v1(function.cold)}:{cold_vhdl_metadata_v1(function.cold).is_hardware}:{storage_identity_text_v1(vhdl_generic_rows.join(";"))}:{cold_vhdl_metadata_v1(function.cold).has_clocked}:{storage_identity_text_v1(cold_vhdl_metadata_v1(function.cold).clocked.clock_signal)}:{storage_identity_text_v1(cold_vhdl_metadata_v1(function.cold).clocked.reset_signal)}:{cold_vhdl_metadata_v1(function.cold).clocked.has_reset}:{reset_polarity}:{reset_synchrony}:{storage_identity_text_v1(cold_vhdl_metadata_v1(function.cold).clocked.domain)}:{cold_vhdl_metadata_v1(function.cold).clocked.is_valid}:{storage_identity_text_v1(validation_rows.join(";"))}:{storage_identity_text_v1(return_rows.join(";"))}:{cold_vhdl_metadata_v1(function.cold).flatten_struct_output}|fast-math={function.has_fast_math}|fpga={function.unroll_factor}:{function.pipeline_ii}:{function.memory_banks}"
     # XRay sled intent changes emitted code; appended only when set so every
     # static-off identity is unchanged.
     val emission = native_capsule_function_emission_identity_v1(function)
@@ -295,17 +289,7 @@ pub fn native_capsule_function_emission_identity_v1(function: MirFunction) -> te
     they must be in the consumer's MIR identity. "" when every one is at its
     default, so identities of ordinary functions are unchanged.
     """
-    var contract_keys = function.short_call_contracts.keys()
-    var i = 0
-    while i < contract_keys.len():
-        var j = i + 1
-        while j < contract_keys.len():
-            if contract_keys[j] < contract_keys[i]:
-                val temporary = contract_keys[i]
-                contract_keys[i] = contract_keys[j]
-                contract_keys[j] = temporary
-            j = j + 1
-        i = i + 1
+    val contract_keys = canonical_identity_sort_texts(function.short_call_contracts.keys())
     var contract_rows: [text] = []
     for key in contract_keys:
         var value_rows: [text] = []
@@ -351,14 +335,20 @@ pub fn compute_native_capsule_mir_identity_v1(module: MirModule) -> text:
     digest
 
 class _MirIdentityStreamHasherV1:
-    """Bounded chunked incremental SHA-256 hasher avoiding giant row-join buffers."""
+    """Hash small identities in one native call and stream larger inputs."""
     stream: Sha256StreamV1
+    buffered_rows: [text]
+    buffered_bytes: i64
+    buffering: bool
     has_row: bool
     failed: bool
 
     static fn create() -> _MirIdentityStreamHasherV1:
         _MirIdentityStreamHasherV1(
             stream: sha256_stream_v1_new(),
+            buffered_rows: [],
+            buffered_bytes: 0,
+            buffering: true,
             has_row: false,
             failed: false
         )
@@ -387,6 +377,23 @@ class _MirIdentityStreamHasherV1:
             off = off + take
 
     me feed_row(row: text):
+        if self.buffering:
+            val separator = if self.buffered_rows.len() == 0: 0 else: 1
+            val row_bytes = text_byte_len(row)
+            if row_bytes >= 0 and row_bytes <= 262144 - self.buffered_bytes - separator:
+                self.buffered_rows.push(row)
+                self.buffered_bytes = self.buffered_bytes + separator + row_bytes
+                return
+            self.flush_buffered_rows()
+        self.feed_streamed_row(row)
+
+    me flush_buffered_rows():
+        self.buffering = false
+        for row in self.buffered_rows:
+            self.feed_streamed_row(row)
+        self.buffered_rows = []
+
+    me feed_streamed_row(row: text):
         if self.failed:
             return
         if self.has_row:
@@ -398,6 +405,11 @@ class _MirIdentityStreamHasherV1:
         self.feed_chunked(row)
 
     me finish_digest() -> text:
+        if self.buffering:
+            val digest = sha256_text_native_or_empty(self.buffered_rows.join("\n"))
+            if digest != "":
+                return digest
+            self.flush_buffered_rows()
         if self.failed:
             return ""
         self.stream.finish_hex() ?? ""

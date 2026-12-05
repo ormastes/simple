@@ -1,0 +1,68 @@
+# Purpose and audience: executable regression spec for
+# doc/08_tracking/bug/builtin_type_name_shadowing_is_an_undecided_language_question_2026-08-22.md
+# Drives the pure-Simple HIR lowering pipeline (`HirLowering`) to verify that
+# declaring a user type (`struct`, `class`, `enum`, `trait`, `type` alias)
+# whose name is a built-in type name is rejected with a clear diagnostic, while
+# canonical stdlib definitions (`core/option.spl`, `core/result.spl`,
+# `core/string_core.spl`) remain exempt.
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn expect_shadow_error(lowering: HirLowering, kind: text, name: text):
+    var saw = false
+    for e in lowering.errors:
+        if e.message.contains("cannot declare " + kind + " `" + name + "`") and e.message.contains("built-in type name"):
+            saw = true
+    expect(saw).to_equal(true)
+
+describe "built-in type name shadowing rejection (owner decision 2026-11-29)":
+    it "rejects struct, class, enum, trait, and type alias shadowing built-in names":
+        step("Lower declarations with built-in type names in a user module")
+        val bad_src = [
+            "struct text:\n    data: i64\n",
+            "struct String:\n    data: i64\n",
+            "class i64:\n    v: i64\n",
+            "enum Option:\n    Some(i64)\n    None\n",
+            "enum Result:\n    Ok(i64)\n    Err(text)\n",
+            "trait Float:\n    fn zero() -> f64\n",
+            "type Bool = bool\n",
+            "struct Dict:\n    n: i64\n"
+        ].join("\n")
+        val parsed = parse_full_frontend(bad_src, "shadow_test.spl", "shadow_test", Logger(level: 0))
+        var lowering = HirLowering.with_filename("shadow_test.spl")
+        val _hir = lowering.lower_module(parsed)
+        expect_shadow_error(lowering, "struct", "text")
+        expect_shadow_error(lowering, "struct", "String")
+        expect_shadow_error(lowering, "class", "i64")
+        expect_shadow_error(lowering, "enum", "Option")
+        expect_shadow_error(lowering, "enum", "Result")
+        expect_shadow_error(lowering, "trait", "Float")
+        expect_shadow_error(lowering, "type", "Bool")
+        expect_shadow_error(lowering, "struct", "Dict")
+
+    it "exempts canonical stdlib definitions for Option, Result, and text":
+        step("Verify core/option.spl, core/result.spl, and core/string_core.spl still lower cleanly")
+        val option_src = "enum Option<T>:\n    Some(T)\n    None\n"
+        var l_opt = HirLowering.with_filename("src/compiler_rust/lib/std/src/core/option.spl")
+        val _h_opt = l_opt.lower_module(parse_full_frontend(option_src, "src/compiler_rust/lib/std/src/core/option.spl", "core.option", Logger(level: 0)))
+        expect(l_opt.errors.len()).to_equal(0)
+
+        val result_src = "enum Result<T, E>:\n    Ok(T)\n    Err(E)\n"
+        var l_res = HirLowering.with_filename("src/compiler_rust/lib/std/src/core/result.spl")
+        val _h_res = l_res.lower_module(parse_full_frontend(result_src, "src/compiler_rust/lib/std/src/core/result.spl", "core.result", Logger(level: 0)))
+        expect(l_res.errors.len()).to_equal(0)
+
+        val text_src = "struct text:\n    len: i64\n"
+        var l_txt = HirLowering.with_filename("src/compiler_rust/lib/std/src/core/string_core.spl")
+        val _h_txt = l_txt.lower_module(parse_full_frontend(text_src, "src/compiler_rust/lib/std/src/core/string_core.spl", "core.string_core", Logger(level: 0)))
+        expect(l_txt.errors.len()).to_equal(0)
+
+    it "allows non-builtin user type names":
+        step("Verify normal user struct/enum/type declarations succeed")
+        val ok_src = "struct CustomPoint:\n    x: i64\nenum CustomOutcome:\n    Done\ntype UserId = i64\n"
+        var lowering = HirLowering.with_filename("ok_user_types.spl")
+        val _hir = lowering.lower_module(parse_full_frontend(ok_src, "ok_user_types.spl", "ok_user_types", Logger(level: 0)))
+        expect(lowering.errors.len()).to_equal(0)

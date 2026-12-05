@@ -120,3 +120,9 @@ one `corrected_events` event, so RBER can move off exactly-0 ppm and the FCR
 Residual owner item: the shadow-word seam (prereq 1b) for a true bit-rate
 RBER remains as the record's architecture note describes. No open code debt
 from this lane beyond the spec-strengthening recommendation above.
+## Update 2026-11-29 (vp-stale-closures) — RE-VERIFIED ON LINUX (fix-implemented-verification-pending)
+
+Re-verified on Linux (seed `f43f68c218e`):
+- `SIMPLE_LIB=src bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/rel_health_check.spl`: prints `REL HEALTH OK` (exit 0).
+- `SIMPLE_LIB=src bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/nvme_emu_recovery_check.spl`: hits `error: example timed out after 10s` under `bin/simple run`, and section A still lacks a `corrected_events` delta >= 1 assertion on a recovered read.
+- Kept `fix-implemented-verification-pending`.

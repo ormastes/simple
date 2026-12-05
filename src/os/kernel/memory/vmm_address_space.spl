@@ -9,24 +9,18 @@ use os.kernel.types.vmspace_types.{VmArea, ProcessVmSpace}
 use os.kernel.boot.mmio.{mmio_read8, mmio_write8, mmio_read64, mmio_write64}
 use os.kernel.memory.pmm.{PhysMemManager, pmm_alloc_page, pmm_free_page, pmm_alloc_page_raw, pmm_free_page_raw, pmm_ref_page, pmm_unref_page}
 use os.kernel.log.klog_api.{log_raw_println}
-use os.kernel.memory.vmm.{
+use os.kernel.memory.vmm_core.{
     PAGE_SIZE, ENTRIES_PER_TABLE,
     PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_HUGE_PAGE, PTE_ADDR_MASK, PTE_NO_EXECUTE,
-    g_vmm, g_next_as_id, vmm_kernel_pml4_phys, vmm_manager_snapshot,
+    g_next_as_id, vmm_kernel_pml4_phys, vmm_manager_snapshot,
     _phys_to_virt, _alloc_table_page, _read_pte, _write_pte,
     _pte_is_present, _pte_phys_addr, _ensure_table_entry,
     _pml4_index, _pdpt_index, _pd_index, _pt_index,
     _flags_to_pte_bits, _load_cr3, _read_cr3, vmm_map_page, _vmm_invalidate_tlb,
-    VirtMemManager
+    VmmCoreVirtMemManager
 }
 use os.kernel.arch_adapt.x86_64.paging.{paging_switch_address_space}
 
-extern fn pmm_alloc_page() -> PageFrame?
-extern fn pmm_free_page(frame: PageFrame)
-extern fn pmm_alloc_page_raw() -> u64
-extern fn pmm_free_page_raw(pa: u64)
-extern fn pmm_ref_page(pa: u64)
-extern fn pmm_unref_page(pa: u64) -> u16
 extern fn rt_memcpy(dest: i64, src: i64, len: i64) -> i64
 extern fn rt_memset(dest: i64, value: i64, len: i64) -> i64
 extern fn unsafe_addr_of(ref: any) -> u64
@@ -60,7 +54,7 @@ fn vmm_create_address_space() -> u64:
         return 0
 
     val new_pml4_virt = _phys_to_virt(new_pml4_phys)
-    val kernel_pml4_virt = _phys_to_virt(g_vmm.pml4_phys)
+    val kernel_pml4_virt = _phys_to_virt(vmm_kernel_pml4_phys())
 
     # Copy kernel-space entries (upper half: indices 256..511)
     # This ensures kernel is mapped in every address space
@@ -89,7 +83,7 @@ pub fn create_user_address_space() -> AddressSpace:
     `phys_root = 1` (the legacy sentinel) and log a single line so the
     kernel keeps booting instead of panicking.
     """
-    if g_vmm.pml4_phys == 0:
+    if vmm_kernel_pml4_phys() == 0:
         log_raw_println("[VMM] create_user_address_space: VMM not initialized — legacy AS=1")
         return AddressSpace(phys_root: 1, id: 0)
 
@@ -419,9 +413,9 @@ fn vmm_map_nvme_bar_high():
 # VMM Query Interface
 # ============================================================================
 
-fn vmm_get_manager() -> VirtMemManager:
+fn vmm_get_manager() -> VmmCoreVirtMemManager:
     """Get reference to the global VMM."""
-    g_vmm
+    vmm_manager_snapshot()
 
 # ============================================================================
 # Phase-2 VMM APIs

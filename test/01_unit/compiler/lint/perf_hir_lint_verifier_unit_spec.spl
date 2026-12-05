@@ -1,0 +1,833 @@
+"""
+## Purpose and audience
+Executable spec of the typed-HIR verifier behind the perf lint rule
+(`perf_hir_lint_verifier_v1.spl`), for maintainers of the lint rule and of the
+loop-refactoring safety checks. The text scan in `perf_analysis_rule.spl` finds
+a candidate `var out: [T] = []` / `for x in xs:` / `out.push(...)` site by
+spelling. This verifier decides, from the lowered HIR of the same function,
+whether that candidate really is a fresh array builder filled once from a
+linear sequence, and which purity facts hold for the pushed value. The rule
+turns every fact it cannot prove into a blocked safety obligation, so a
+`VerifiedSafe` rewrite only comes from a site this verifier accepted. The same
+module answers whether a receiver name is bound to an array or slice, which
+keeps `PERF-COST-001` off lookalike receivers.
+## Operator workflow
+Run: <seed> run test/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.spl
+Each scenario feeds real Simple source text through `parse_and_build_module`
+and `HirLowering`, builds the per-function context with
+`build_hir_fn_perf_context_v1`, and asks `verify_hir_builder_in_block_v1` about
+one builder, loop variable, iteration source and `for` line, exactly as the lint rule does.
+The `vf_*_src` helpers hold that source. Shapes the lint-time lowering never
+produces (a plain `If`, a `Loop`, a labelled `for`, a block statement, control
+transfer inside a push argument, a filled capture list) are built by hand with
+the symbol ids of a lowered function and passed to the same public functions.
+## Compatibility and limitations
+The verifier reads only the statement right after the builder declaration and
+only the outer function block plus nested block statements; it does not look
+inside `if` arms or loop bodies for the declaration. The lint-time lowering
+gives `if` as `IfChain`, which the context walk and the post-loop scan do not
+enter, and it leaves lambda capture lists empty, so a builder captured by a
+lambda or changed inside an `if` arm after the loop is not reported as a later
+mutation. An index store `out[0] = v` and an assignment `other = out` after the
+loop are not reported either. `return`, `break`, `continue`, `throw`, `await`
+and `yield` inside a pushed value are reachable only through hand-built HIR
+here. The methods `len`, `is_empty` and `iter` count as reads of the builder;
+every other method on it counts as a mutation or escape.
+## Verification guidance and troubleshooting
+A builder reported as not fresh means its declared type is not an array or its
+initializer is not an empty array literal. A source reported as not linear
+means the iterator is not a plain variable whose resolved type is an array or a
+slice (through `&` or `isolated`), or its name differs from the candidate text.
+`None` from the verifier means no declaration with that name is directly
+followed by a matching unlabelled `for` on the given source line. A purity flag set without a reason
+usually means a new expression kind reached the default arm, which counts as an
+unknown call effect on purpose.
+"""
+# Lifecycle: doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/05_design/compiler/lint_source_bound_autofix.md
+# @cover src/compiler/90.tools/lint/rules/perf_hir_lint_verifier_v1.spl
+# @manual_section: perf-hir-lint-verifier
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.hir.hir_definitions.{
+    HirBlock, HirCallArg, HirExpr, HirExprKind, HirFunction, HirStmt, HirStmtKind
+}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.common.diagnostics.span.{Span}
+use compiler.tools.lint.rules.perf_hir_lint_verifier_v1.{
+    HirBuilderSiteCheckV1, HirExprPurityScanV1, HirFnPerfContextV1,
+    PERF_LINT_ARRAY_APPEND_SYM, build_hir_fn_perf_context_v1,
+    default_perf_lint_registry_v1, fn_ctx_has_linear_seq_binding_v1,
+    hir_type_is_linear_seq_v1, verify_hir_builder_in_block_v1
+}
+
+# ---------------------------------------------------------------------------
+# Real source fixtures. Every function declares `out`, loops `x` over `items`
+# unless its name says otherwise.
+# ---------------------------------------------------------------------------
+
+fn vf_map_fn(name: text, params: text, body_lines: [text], after_lines: [text]) -> [text]:
+    var lines: [text] = ["fn " + name + "(" + params + ") -> [i64]:", "    var out: [i64] = []", "    for x in items:"]
+    for b in body_lines:
+        lines.push("        " + b)
+    for a in after_lines:
+        lines.push("    " + a)
+    lines.push("    out")
+    lines.push("")
+    lines
+
+fn vf_join(groups: [[text]]) -> text:
+    var all: [text] = []
+    for g in groups:
+        for l in g:
+            all.push(l)
+    all.join("\n")
+
+fn vf_map_src() -> text:
+    vf_join([vf_map_fn("map_one", "items: [i64]", ["out.push(x * 2)"], [])])
+
+fn vf_fresh_src() -> text:
+    vf_join([
+        [
+            "struct Bag:",
+            "    items: [i64]",
+            "",
+            "impl Bag:",
+            "    me push(v: i64):",
+            "        self.items = self.items + [v]",
+            "",
+            "fn f_bag(items: [i64]) -> Bag:",
+            "    var out = Bag(items: [])",
+            "    for x in items:",
+            "        out.push(x)",
+            "    out",
+            "",
+            "fn f_no_loop(items: [i64]):",
+            "    var out: [i64] = []",
+            ""
+        ],
+        vf_map_fn("f_fresh", "items: [i64]", ["out.push(x)"], []),
+        [
+            "fn f_seeded(items: [i64]) -> [i64]:",
+            "    var out: [i64] = [0]",
+            "    for x in items:",
+            "        out.push(x)",
+            "    out",
+            "",
+            "fn f_iter_self(items: [i64]) -> [i64]:",
+            "    var out: [i64] = []",
+            "    for x in out:",
+            "        out.push(x)",
+            "    out",
+            ""
+        ]
+    ])
+
+fn vf_iter_src() -> text:
+    vf_join([
+        [
+            "val ITEMS: [i64] = [1, 2]",
+            "",
+            "fn i_text(s: text) -> [i64]:",
+            "    var out: [i64] = []",
+            "    for c in s:",
+            "        out.push(1)",
+            "    out",
+            "",
+            "fn i_global() -> [i64]:",
+            "    var out: [i64] = []",
+            "    for x in ITEMS:",
+            "        out.push(x)",
+            "    out",
+            "",
+            "fn i_literal() -> [i64]:",
+            "    var out: [i64] = []",
+            "    for x in [1, 2, 3]:",
+            "        out.push(x)",
+            "    out",
+            ""
+        ],
+        vf_map_fn("i_param", "items: [i64]", ["out.push(x)"], [])
+    ])
+
+fn vf_body_src() -> text:
+    vf_join([
+        vf_map_fn("b_other", "items: [i64], other: [i64]", ["other.push(x)"], []),
+        vf_map_fn("b_append", "items: [i64]", ["out.append(x)"], []),
+        vf_map_fn("b_add", "items: [i64]", ["out.add(x)"], []),
+        vf_map_fn("b_two_args", "items: [i64]", ["out.push(x, 1)"], []),
+        vf_map_fn("b_named", "items: [i64]", ["out.push(value: x)"], []),
+        vf_map_fn("b_two_stmts", "items: [i64]", ["out.push(x)", "out.push(x)"], []),
+        vf_map_fn("b_let", "items: [i64]", ["val n = x"], []),
+        vf_map_fn("b_lets", "items: [i64]", ["val n = x", "val m = n"], [])
+    ])
+
+fn vf_purity_src() -> text:
+    vf_join([
+        vf_map_fn("p_scalar", "items: [i64], k: i64", ["out.push(x + k)"], []),
+        [
+            "fn p_mutable(items: [i64]) -> [i64]:",
+            "    var n = 1",
+            "    var out: [i64] = []",
+            "    for x in items:",
+            "        out.push(x + n)",
+            "    out",
+            "",
+            "fn p_text(items: [i64]) -> [text]:",
+            "    var out: [text] = []",
+            "    for x in items:",
+            "        out.push(\"" + r"v={x}" + "\")",
+            "    out",
+            "",
+            "fn p_text_mutable(items: [i64]) -> [text]:",
+            "    var n = 0",
+            "    var out: [text] = []",
+            "    for x in items:",
+            "        out.push(\"" + r"v={n}" + "\")",
+            "    out",
+            ""
+        ],
+        vf_map_fn("p_ref", "items: [i64], r: &i64", ["out.push(x + r)"], []),
+        vf_map_fn("p_mut_ref", "items: [i64], m: &mut i64", ["out.push(x + m)"], []),
+        vf_map_fn("p_ref_array", "items: [i64], ra: &[i64]", ["out.push(x + ra)"], []),
+        vf_map_fn("p_neg", "items: [i64]", ["out.push(-x)"], []),
+        vf_map_fn("p_builder", "items: [i64]", ["out.push(out.len())"], []),
+        vf_map_fn("p_call", "items: [i64]", ["out.push(score(x))"], []),
+        vf_map_fn("p_method", "items: [i64]", ["out.push(x.abs())"], []),
+        vf_map_fn("p_index", "items: [i64], rows: [i64]", ["out.push(rows[x])"], []),
+        vf_map_fn("p_try", "items: [i64]", ["out.push(parse(x)?)"], []),
+        vf_map_fn("p_unwrap", "items: [i64]", ["out.push(x!)"], [])
+    ])
+
+fn vf_post_params() -> text:
+    "items: [i64], log: [[i64]], flag: bool"
+
+fn vf_post_src() -> text:
+    vf_join([
+        vf_map_fn("q_reads", vf_post_params(), ["out.push(x)"], [
+            "val a = out.len()", "val b = out.is_empty()", "val c = out.iter()",
+            "keep(1)", "log.push([1])"
+        ]),
+        vf_map_fn("q_pop", vf_post_params(), ["out.push(x)"], ["out.pop()"]),
+        vf_map_fn("q_clone_len", vf_post_params(), ["out.push(x)"], ["val c = out.clone().len()"]),
+        vf_map_fn("q_log_arg", vf_post_params(), ["out.push(x)"], ["log.push(out)"]),
+        vf_map_fn("q_log_clone", vf_post_params(), ["out.push(x)"], ["log.push(out.clone())"]),
+        vf_map_fn("q_keep", vf_post_params(), ["out.push(x)"], ["keep(out)"]),
+        vf_map_fn("q_keep_wrap", vf_post_params(), ["out.push(x)"], ["keep(wrap(out))"]),
+        vf_map_fn("q_left", vf_post_params(), ["out.push(x)"], ["val t = out.pop() + 1"]),
+        vf_map_fn("q_right", vf_post_params(), ["out.push(x)"], ["val t = 1 + out.pop()"]),
+        vf_map_fn("q_neg", vf_post_params(), ["out.push(x)"], ["val t = -out.pop()"]),
+        vf_map_fn("q_alias", vf_post_params(), ["out.push(x)"], ["val alias = out"]),
+        vf_map_fn("q_assign_self", vf_post_params(), ["out.push(x)"], ["out = [1]"]),
+        vf_map_fn("q_assign_rhs", vf_post_params(), ["out.push(x)"], ["var n = 0", "n = out.pop()"]),
+        vf_map_fn("q_assign_plain", vf_post_params(), ["out.push(x)"], ["var n = 0", "n = n + 1"]),
+        vf_map_fn("q_for_iter", vf_post_params(), ["out.push(x)"], ["var n = 0", "for y in out.clone():", "    n = n + y"]),
+        vf_map_fn("q_for_body", vf_post_params(), ["out.push(x)"], ["for y in items:", "    out.push(y)"]),
+        vf_map_fn("q_for_plain", vf_post_params(), ["out.push(x)"], ["var n = 0", "for y in items:", "    n = n + y"]),
+        vf_map_fn("q_while_cond", vf_post_params(), ["out.push(x)"], ["var n = 0", "while out.pop() > 0:", "    n = n + 1"]),
+        vf_map_fn("q_while_body", vf_post_params(), ["out.push(x)"], ["while out.len() > 0:", "    out.pop()"]),
+        vf_map_fn("q_while_plain", vf_post_params(), ["out.push(x)"], ["var n = 0", "while flag:", "    n = n + 1"]),
+        [
+            "fn q_tail_clone(items: [i64]) -> [i64]:",
+            "    var out: [i64] = []",
+            "    for x in items:",
+            "        out.push(x)",
+            "    out.clone()",
+            "",
+            "fn q_unit(items: [i64]):",
+            "    var out: [i64] = []",
+            "    for x in items:",
+            "        out.push(x)",
+            ""
+        ]
+    ])
+
+fn vf_dup_src() -> text:
+    [
+        "fn d_dup(items: [i64], label: text):",
+        "    for x in items:",
+        "        val tmp = x",
+        "    for x in items:",
+        "        val tmp = x",
+        "    while label != \"\":",
+        "        val w = 1",
+        ""
+    ].join("\n")
+
+# ---------------------------------------------------------------------------
+# Lowering and lookup helpers.
+# ---------------------------------------------------------------------------
+
+# The source most recently lowered by `vf_module`; `vf_site` reads the line of
+# the loop it asks about from it, the way the lint rule reads it from the file.
+var VF_SRC = ""
+
+fn vf_module(src: text) -> HirModule:
+    VF_SRC = src
+    val parsed = parse_and_build_module(src, "vf_module.spl")
+    var lowering = HirLowering.with_filename("vf_module.spl")
+    lowering.lower_module(parsed)
+
+fn vf_function(m: HirModule, name: text) -> HirFunction:
+    var found: [HirFunction] = []
+    for f in m.functions.values():
+        if f.name == name:
+            found.push(f)
+    found[0]
+
+fn vf_ctx(m: HirModule, name: text) -> HirFnPerfContextV1:
+    build_hir_fn_perf_context_v1(m, vf_function(m, name), false)
+
+# 1-based line of the first `for <loop_var> in` inside function `name` of
+# `VF_SRC`, or -1 when that function has no such loop.
+fn vf_for_line(name: text, loop_var: text) -> i64:
+    val lines = VF_SRC.split("\n")
+    var i = 0
+    var inside = false
+    while i < lines.len():
+        val l = lines[i]
+        if l.starts_with("fn "):
+            inside = l.starts_with("fn " + name + "(")
+        elif inside and l.trim().starts_with("for " + loop_var + " in "):
+            return i + 1
+        i = i + 1
+    -1
+
+fn vf_site(m: HirModule, name: text, builder: text, loop_var: text, iter_src: text) -> Option<HirBuilderSiteCheckV1>:
+    val ctx = vf_ctx(m, name)
+    verify_hir_builder_in_block_v1(ctx.function.body, ctx, builder, loop_var, iter_src, vf_for_line(name, loop_var))
+
+fn vf_default_site(m: HirModule, name: text) -> HirBuilderSiteCheckV1:
+    vf_site(m, name, "out", "x", "items").unwrap()
+
+fn vf_post_mut(m: HirModule, name: text) -> bool:
+    vf_default_site(m, name).post_or_other_mutation
+
+fn vf_sym(ctx: HirFnPerfContextV1, name: text) -> i64:
+    var hit = -1
+    for id in ctx.sym_names.keys():
+        if ctx.sym_names[id] == name:
+            hit = id
+    hit
+
+fn vf_clean(p: HirExprPurityScanV1) -> bool:
+    not (p.refs_builder or p.reads_mutable_or_unknown_var or p.has_unknown_call_effect or
+        p.has_try_or_throw or p.has_await_or_yield or p.has_inner_return or p.has_break_or_continue)
+
+# ---------------------------------------------------------------------------
+# Hand-built HIR, for shapes the lint-time lowering never produces. Symbol ids
+# come from the lowered `map_one` function; 9990..9999 are ids no symbol has.
+# ---------------------------------------------------------------------------
+
+fn vf_span() -> Span:
+    Span.new(0, 0, 1, 1)
+
+fn vf_ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: vf_span())
+
+fn vf_int_ty() -> HirType:
+    vf_ty(HirTypeKind.Int(64, true))
+
+fn vf_arr_ty() -> HirType:
+    vf_ty(HirTypeKind.Array(vf_int_ty(), None))
+
+fn vf_node(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: vf_int_ty(), span: vf_span())
+
+fn vf_var(id: i64) -> HirExpr:
+    vf_node(HirExprKind.NamedVar(SymbolId(id: id), "v" + id.to_text()))
+
+fn vf_int(value: i64) -> HirExpr:
+    vf_node(HirExprKind.IntLit(value, None))
+
+fn vf_arg(value: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: value, span: vf_span())
+
+fn vf_method(recv: HirExpr, name: text, args: [HirExpr]) -> HirExpr:
+    var call_args: [HirCallArg] = []
+    for a in args:
+        call_args.push(vf_arg(a))
+    vf_node(HirExprKind.MethodCall(recv, name, call_args, MethodResolution.Unresolved))
+
+fn vf_pop(id: i64) -> HirExpr:
+    vf_method(vf_var(id), "pop", [])
+
+fn vf_stmt(e: HirExpr) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Expr(e), span: vf_span())
+
+fn vf_let(id: i64, ty: HirType, init: HirExpr) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Let(SymbolId(id: id), ty, init), span: vf_span())
+
+fn vf_block(stmts: [HirStmt], tail: Option<HirExpr>) -> HirBlock:
+    match tail:
+        case Some(t): HirBlock(stmts: stmts, has: true, value: t, span: vf_span())
+        case None: HirBlock(stmts: stmts, has: false, value: vf_node(HirExprKind.UnitLit), span: vf_span())
+
+fn vf_block_stmt(block: HirBlock) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Block(block), span: vf_span())
+
+fn vf_for(ind: i64, iter: HirExpr, body: HirBlock, label: text?) -> HirExpr:
+    vf_node(HirExprKind.For(SymbolId(id: ind), iter, body, label))
+
+fn vf_empty_lit() -> HirExpr:
+    vf_node(HirExprKind.ArrayLit([], None))
+
+# `var out: [i64] = []` then `for x in items: out.push(<arg>)` with optional
+# label, followed by `after`, ending in `out`.
+fn vf_map_block(ctx: HirFnPerfContextV1, push_arg: HirExpr, label: text?, after: [HirStmt]) -> HirBlock:
+    val out_id = vf_sym(ctx, "out")
+    val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [push_arg])))
+    var stmts: [HirStmt] = [
+        vf_let(out_id, vf_arr_ty(), vf_empty_lit()),
+        vf_stmt(vf_for(vf_sym(ctx, "x"), vf_var(vf_sym(ctx, "items")), loop_b, label))
+    ]
+    for s in after:
+        stmts.push(s)
+    vf_block(stmts, Some(vf_var(out_id)))
+
+fn vf_hand_site(ctx: HirFnPerfContextV1, block: HirBlock) -> Option<HirBuilderSiteCheckV1>:
+    # Hand-built statements carry `Span.new(0, 0, 1, 1)`, so their loop is on line 1.
+    verify_hir_builder_in_block_v1(block, ctx, "out", "x", "items", 1)
+
+fn vf_hand_purity(ctx: HirFnPerfContextV1, push_arg: HirExpr) -> HirExprPurityScanV1:
+    vf_hand_site(ctx, vf_map_block(ctx, push_arg, None, [])).unwrap().purity
+
+fn vf_hand_post(ctx: HirFnPerfContextV1, after: [HirStmt]) -> bool:
+    vf_hand_site(ctx, vf_map_block(ctx, vf_var(vf_sym(ctx, "x")), None, after)).unwrap().post_or_other_mutation
+
+describe "what makes a builder fresh":
+    it "accepts an empty typed array that is filled by the loop":
+        # @req REQ-PA-S01
+        # @capture(statistics): the six site facts of f_fresh
+        step("Verify the out/x/items site of a function that builds a fresh array")
+        val site = vf_default_site(vf_module(vf_fresh_src()), "f_fresh")
+        expect(site.matched_hir_pair).to_equal(true)
+        expect(site.builder_is_fresh_array).to_equal(true)
+        expect(site.iter_is_linear_seq).to_equal(true)
+        expect(site.aliases_input).to_equal(false)
+        expect(site.post_or_other_mutation).to_equal(false)
+        expect(vf_clean(site.purity)).to_equal(true)
+
+    it "rejects an array that starts with an element":
+        # @req REQ-PA-S01
+        # @capture(statistics): matched and fresh facts of the seeded builder
+        step("Verify a builder declared as [0] instead of []")
+        val site = vf_default_site(vf_module(vf_fresh_src()), "f_seeded")
+        expect(site.matched_hir_pair).to_equal(true)
+        expect(site.builder_is_fresh_array).to_equal(false)
+
+    it "finds no site when the declaration is missing or has no loop after it":
+        # @req REQ-PA-S01
+        # @capture(statistics): presence of a site for each query
+        val m = vf_module(vf_fresh_src())
+        step("Ask for a builder name the function never declares")
+        expect(vf_site(m, "f_fresh", "missing", "x", "items").?).to_equal(false)
+        step("Ask for a builder that is the last statement of its function")
+        expect(vf_site(m, "f_no_loop", "out", "x", "items").?).to_equal(false)
+
+    it "answers only for the loop on the given source line":
+        # @req REQ-PA-S01
+        # @capture(statistics): presence of a site for the loop line and for other lines
+        val m = vf_module(vf_map_src())
+        val ctx = vf_ctx(m, "map_one")
+        step("Ask about map_one with the line of its `for` (line 3)")
+        expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 3).?).to_equal(true)
+        step("Ask about the same names on the declaration line and on a line after the loop")
+        expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 2).?).to_equal(false)
+        expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 5).?).to_equal(false)
+        step("Ask about a builder that ends its block with the loop on another line")
+        val out_id = vf_sym(ctx, "out")
+        val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [vf_var(vf_sym(ctx, "x"))])))
+        val tail_for = vf_block(
+            [vf_let(out_id, vf_arr_ty(), vf_empty_lit())],
+            Some(vf_for(vf_sym(ctx, "x"), vf_var(vf_sym(ctx, "items")), loop_b, None)))
+        expect(verify_hir_builder_in_block_v1(tail_for, ctx, "out", "x", "items", 2).?).to_equal(false)
+
+    it "finds a builder declared inside a nested block statement or with the loop as the block value":
+        # @req REQ-PA-S01
+        # @capture(statistics): presence of a site for each hand-built block
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val inner = vf_map_block(ctx, vf_var(vf_sym(ctx, "x")), None, [])
+        step("Wrap the builder and its loop in a block statement after an unrelated block statement")
+        val nested = vf_block([vf_block_stmt(vf_block([], None)), vf_block_stmt(inner)], None)
+        expect(vf_hand_site(ctx, nested).?).to_equal(true)
+        step("Make the loop the value of the block that declares the builder")
+        val out_id = vf_sym(ctx, "out")
+        val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [vf_var(vf_sym(ctx, "x"))])))
+        val tail_for = vf_block(
+            [vf_let(out_id, vf_arr_ty(), vf_empty_lit())],
+            Some(vf_for(vf_sym(ctx, "x"), vf_var(vf_sym(ctx, "items")), loop_b, None)))
+        val tail_site = vf_hand_site(ctx, tail_for).unwrap()
+        expect(tail_site.matched_hir_pair).to_equal(true)
+        expect(tail_site.post_or_other_mutation).to_equal(false)
+        step("Declare the builder under a symbol id the context does not know")
+        val unknown_let = vf_block([vf_let(9999, vf_arr_ty(), vf_empty_lit()), vf_stmt(vf_int(1))], None)
+        expect(vf_hand_site(ctx, unknown_let).?).to_equal(false)
+
+describe "a user method that only looks like push":
+    it "matches the push call by name but never calls the struct builder fresh":
+        # @req REQ-PA-S13
+        # @capture(statistics): matched and fresh facts for the Bag builder
+        step("Verify a loop that calls Bag.push, a user method")
+        val site = vf_default_site(vf_module(vf_fresh_src()), "f_bag")
+        expect(site.matched_hir_pair).to_equal(true)
+        expect(site.builder_is_fresh_array).to_equal(false)
+
+    it "names the stdlib Array.push row by its registered symbol id":
+        # @req REQ-PA-S13
+        # @capture(statistics): the registry row for the append symbol
+        step("Look up the append symbol in the default perf lint registry")
+        val reg = default_perf_lint_registry_v1()
+        expect(reg.contains(PERF_LINT_ARRAY_APPEND_SYM)).to_equal(true)
+        val row = reg.lookup(PERF_LINT_ARRAY_APPEND_SYM).unwrap()
+        expect(row.stable_name).to_equal("Array.push")
+        expect(row.explicit_argument_count).to_equal(1)  # oracle: Array<T>.push(T) takes one explicit argument
+        expect(reg.is_structurally_valid()).to_equal(true)
+
+describe "which loop bodies count as a single push":
+    it "accepts push and append on the builder and nothing else":
+        # @req REQ-PA-S01
+        # @capture(statistics): matched_hir_pair and the unknown-effect flag per body
+        val m = vf_module(vf_body_src())
+        step("Verify a body that calls append on the builder")
+        expect(vf_default_site(m, "b_append").matched_hir_pair).to_equal(true)
+        step("Verify a body that pushes into a different array")
+        val other = vf_default_site(m, "b_other")
+        expect(other.matched_hir_pair).to_equal(false)
+        expect(other.purity.has_unknown_call_effect).to_equal(true)
+        step("Verify a body that calls another method name on the builder")
+        expect(vf_default_site(m, "b_add").matched_hir_pair).to_equal(false)
+        step("Verify a push with two arguments and a push with a named argument")
+        expect(vf_default_site(m, "b_two_args").matched_hir_pair).to_equal(false)
+        expect(vf_default_site(m, "b_named").matched_hir_pair).to_equal(false)
+
+    it "rejects bodies with more than one statement or no expression":
+        # @req REQ-PA-S01
+        # @capture(statistics): matched_hir_pair per body shape
+        val m = vf_module(vf_body_src())
+        step("Verify a body with two pushes")
+        expect(vf_default_site(m, "b_two_stmts").matched_hir_pair).to_equal(false)
+        step("Verify a body that only declares a local")
+        expect(vf_default_site(m, "b_let").matched_hir_pair).to_equal(false)
+        step("Verify a body that declares two locals")
+        expect(vf_default_site(m, "b_lets").matched_hir_pair).to_equal(false)
+        step("Verify a hand-built body whose only push is a statement, not the block value")
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val out_id = vf_sym(ctx, "out")
+        val stmt_body = vf_block([vf_stmt(vf_method(vf_var(out_id), "push", [vf_var(vf_sym(ctx, "x"))]))], None)
+        val block = vf_block([
+            vf_let(out_id, vf_arr_ty(), vf_empty_lit()),
+            vf_stmt(vf_for(vf_sym(ctx, "x"), vf_var(vf_sym(ctx, "items")), stmt_body, None))
+        ], Some(vf_var(out_id)))
+        expect(vf_hand_site(ctx, block).unwrap().matched_hir_pair).to_equal(true)
+
+    it "declines a loop with another variable, a label or an unknown induction symbol":
+        # @req REQ-PA-S01
+        # @capture(statistics): presence of a site for each loop header
+        val m = vf_module(vf_map_src())
+        step("Ask for loop variable y while the loop binds x")
+        expect(vf_site(m, "map_one", "out", "y", "items").?).to_equal(false)
+        val ctx = vf_ctx(m, "map_one")
+        step("Give the same loop the label outer")
+        expect(vf_hand_site(ctx, vf_map_block(ctx, vf_int(1), Some("outer"), [])).?).to_equal(false)
+        step("Bind the loop to an induction symbol the context does not know")
+        val out_id = vf_sym(ctx, "out")
+        val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [vf_int(1)])))
+        val block = vf_block([
+            vf_let(out_id, vf_arr_ty(), vf_empty_lit()),
+            vf_stmt(vf_for(9998, vf_var(vf_sym(ctx, "items")), loop_b, None))
+        ], None)
+        expect(vf_hand_site(ctx, block).?).to_equal(false)
+
+describe "what makes an iteration source a linear sequence":
+    it "accepts an array parameter and refuses text, globals, literals and other names":
+        # @req REQ-PA-S17
+        # @capture(statistics): iter_is_linear_seq per iteration source
+        val m = vf_module(vf_iter_src())
+        step("Verify a loop over an [i64] parameter")
+        expect(vf_default_site(m, "i_param").iter_is_linear_seq).to_equal(true)
+        step("Verify a loop over a text parameter")
+        expect(vf_site(m, "i_text", "out", "c", "s").unwrap().iter_is_linear_seq).to_equal(false)
+        step("Verify a loop over a module-level array, whose type the function context does not hold")
+        expect(vf_site(m, "i_global", "out", "x", "ITEMS").unwrap().iter_is_linear_seq).to_equal(false)
+        step("Verify a loop over an array literal")
+        expect(vf_site(m, "i_literal", "out", "x", "[1, 2, 3]").unwrap().iter_is_linear_seq).to_equal(false)
+        step("Verify the array-parameter loop against a different source text")
+        expect(vf_site(m, "i_param", "out", "x", "rows").unwrap().iter_is_linear_seq).to_equal(false)
+        step("Verify a hand-built loop over a symbol the context does not know")
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val out_id = vf_sym(ctx, "out")
+        val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [vf_int(1)])))
+        val block = vf_block([
+            vf_let(out_id, vf_arr_ty(), vf_empty_lit()),
+            vf_stmt(vf_for(vf_sym(ctx, "x"), vf_var(9997), loop_b, None))
+        ], None)
+        expect(vf_hand_site(ctx, block).unwrap().iter_is_linear_seq).to_equal(false)
+
+    it "classifies resolved sequence types through references and isolation":
+        # @req REQ-PA-S17
+        # @capture(statistics): the classification of six HIR types
+        step("Classify array, slice, &array, isolated slice, &i64 and text")
+        expect(hir_type_is_linear_seq_v1(vf_arr_ty())).to_equal(true)
+        expect(hir_type_is_linear_seq_v1(vf_ty(HirTypeKind.Slice(vf_int_ty())))).to_equal(true)
+        expect(hir_type_is_linear_seq_v1(vf_ty(HirTypeKind.Ref(vf_arr_ty(), false)))).to_equal(true)
+        expect(hir_type_is_linear_seq_v1(vf_ty(HirTypeKind.Isolated(vf_ty(HirTypeKind.Slice(vf_int_ty())))))).to_equal(true)
+        expect(hir_type_is_linear_seq_v1(vf_ty(HirTypeKind.Ref(vf_int_ty(), false)))).to_equal(false)
+        expect(hir_type_is_linear_seq_v1(vf_ty(HirTypeKind.Str))).to_equal(false)
+
+describe "input aliasing":
+    it "reports a loop that reads the builder it fills":
+        # @req REQ-PA-S03
+        # @capture(statistics): aliases_input for the self loop and for a matching name
+        val m = vf_module(vf_fresh_src())
+        step("Verify a loop over out that pushes into out")
+        expect(vf_site(m, "f_iter_self", "out", "x", "out").unwrap().aliases_input).to_equal(true)
+        step("Verify the fresh loop when the candidate text names the builder as its source")
+        expect(vf_site(m, "f_fresh", "out", "x", "out").unwrap().aliases_input).to_equal(true)
+
+describe "purity facts of the pushed value":
+    it "leaves every fact clear for the loop variable, literals and immutable scalars":
+        # @req REQ-PA-S01
+        # @capture(statistics): the purity facts of each pushed value
+        val m = vf_module(vf_purity_src())
+        step("Push x plus an immutable i64 parameter")
+        expect(vf_clean(vf_default_site(m, "p_scalar").purity)).to_equal(true)
+        step("Push x plus an immutable &i64 parameter")
+        expect(vf_clean(vf_default_site(m, "p_ref").purity)).to_equal(true)
+        step("Push the negated loop variable")
+        expect(vf_clean(vf_default_site(m, "p_neg").purity)).to_equal(true)
+        step("Push a text interpolating only the loop variable")
+        expect(vf_clean(vf_default_site(m, "p_text").purity)).to_equal(true)
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        step("Push a plain symbol reference to x and an uninterpolated text")
+        expect(vf_clean(vf_hand_purity(ctx, vf_node(HirExprKind.Var(SymbolId(id: vf_sym(ctx, "x"))))))).to_equal(true)
+        expect(vf_clean(vf_hand_purity(ctx, vf_node(HirExprKind.StringLit("a", None))))).to_equal(true)
+
+    it "flags a read of a mutable or unknown variable as a mutable capture":
+        # @req REQ-PA-S01
+        # @capture(statistics): reads_mutable_or_unknown_var per pushed value
+        val m = vf_module(vf_purity_src())
+        step("Push x plus a var local declared before the builder")
+        expect(vf_default_site(m, "p_mutable").purity.reads_mutable_or_unknown_var).to_equal(true)
+        step("Push a text that interpolates that var local")
+        expect(vf_default_site(m, "p_text_mutable").purity.reads_mutable_or_unknown_var).to_equal(true)
+        step("Push x plus a &mut i64 parameter and x plus a &[i64] parameter")
+        expect(vf_default_site(m, "p_mut_ref").purity.reads_mutable_or_unknown_var).to_equal(true)
+        expect(vf_default_site(m, "p_ref_array").purity.reads_mutable_or_unknown_var).to_equal(true)
+        step("Push a hand-built reference to a symbol the context does not know")
+        val map_m = vf_module(vf_map_src())
+        val ctx = vf_ctx(map_m, "map_one")
+        expect(vf_hand_purity(ctx, vf_var(9996)).reads_mutable_or_unknown_var).to_equal(true)
+        step("Add an immutable parameter of type &mut i64 and push it")
+        var f = vf_function(map_m, "map_one")
+        var cell = f.params[0]
+        cell.name = "cell"
+        cell.symbol = SymbolId(id: 9989)
+        cell.is_mutable = false
+        cell.type_ = vf_ty(HirTypeKind.Ref(vf_int_ty(), true))
+        f.params = [f.params[0], cell]
+        val cell_ctx = build_hir_fn_perf_context_v1(map_m, f, false)
+        expect(vf_hand_purity(cell_ctx, vf_var(9989)).reads_mutable_or_unknown_var).to_equal(true)
+
+    it "flags a value that reads the builder itself":
+        # @req REQ-PA-S04
+        # @capture(statistics): refs_builder for the real and the hand-built value
+        step("Push out.len() into out")
+        expect(vf_default_site(vf_module(vf_purity_src()), "p_builder").purity.refs_builder).to_equal(true)
+        step("Push a plain symbol reference to out")
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Var(SymbolId(id: vf_sym(ctx, "out"))))).refs_builder).to_equal(true)
+
+    it "flags calls, method calls and unmodelled expressions as unknown effects":
+        # @req REQ-PA-S11
+        # @capture(statistics): has_unknown_call_effect per pushed value
+        val m = vf_module(vf_purity_src())
+        step("Push the result of a free function call")
+        expect(vf_default_site(m, "p_call").purity.has_unknown_call_effect).to_equal(true)
+        step("Push the result of a method call on x")
+        expect(vf_default_site(m, "p_method").purity.has_unknown_call_effect).to_equal(true)
+        step("Push an index read, which the purity scan does not model")
+        expect(vf_default_site(m, "p_index").purity.has_unknown_call_effect).to_equal(true)
+
+    it "flags try, unwrap and throw as a possible failure":
+        # @req REQ-PA-S05
+        # @capture(statistics): has_try_or_throw per pushed value
+        val m = vf_module(vf_purity_src())
+        step("Push parse(x)? and x!")
+        expect(vf_default_site(m, "p_try").purity.has_try_or_throw).to_equal(true)
+        expect(vf_default_site(m, "p_unwrap").purity.has_try_or_throw).to_equal(true)
+        step("Push a hand-built throw of x")
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Throw(vf_var(vf_sym(ctx, "x"))))).has_try_or_throw).to_equal(true)
+
+    it "flags await and yield as suspension":
+        # @req REQ-PA-S11
+        # @capture(statistics): has_await_or_yield per hand-built value
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val x = vf_var(vf_sym(ctx, "x"))
+        step("Push an await of x, a yield of x and a bare yield")
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Await(x))).has_await_or_yield).to_equal(true)
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Yield(Some(x)))).has_await_or_yield).to_equal(true)
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Yield(None))).has_await_or_yield).to_equal(true)
+
+    it "flags return, break and continue as an early exit":
+        # @req REQ-PA-S12
+        # @capture(statistics): inner-return and break/continue facts per hand-built value
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val x = vf_var(vf_sym(ctx, "x"))
+        step("Push a return of x and a bare return")
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Return(Some(x)))).has_inner_return).to_equal(true)
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Return(None))).has_inner_return).to_equal(true)
+        step("Push a break and a continue")
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Break("", None))).has_break_or_continue).to_equal(true)
+        expect(vf_hand_purity(ctx, vf_node(HirExprKind.Continue(None))).has_break_or_continue).to_equal(true)
+
+describe "mutation of the builder after the loop":
+    it "treats len, is_empty, iter and unrelated statements as reads":
+        # @req REQ-PA-S06
+        # @capture(statistics): post_or_other_mutation of the read-only and unit functions
+        val m = vf_module(vf_post_src())
+        step("Verify a function that reads out three ways and calls unrelated code")
+        expect(vf_post_mut(m, "q_reads")).to_equal(false)
+        step("Verify a function that ends with the loop and returns nothing")
+        expect(vf_post_mut(m, "q_unit")).to_equal(false)
+        step("Verify a function that assigns, loops and waits without touching out")
+        expect(vf_post_mut(m, "q_assign_plain")).to_equal(false)
+        expect(vf_post_mut(m, "q_for_plain")).to_equal(false)
+        expect(vf_post_mut(m, "q_while_plain")).to_equal(false)
+
+    it "reports method calls, escapes and aliases of the builder":
+        # @req REQ-PA-S06
+        # @capture(statistics): post_or_other_mutation of each mutating function
+        val m = vf_module(vf_post_src())
+        step("Verify out.pop() and out.clone().len() after the loop")
+        expect(vf_post_mut(m, "q_pop")).to_equal(true)
+        expect(vf_post_mut(m, "q_clone_len")).to_equal(true)
+        step("Verify out passed to a method and to a function, directly and wrapped")
+        expect(vf_post_mut(m, "q_log_arg")).to_equal(true)
+        expect(vf_post_mut(m, "q_log_clone")).to_equal(true)
+        expect(vf_post_mut(m, "q_keep")).to_equal(true)
+        expect(vf_post_mut(m, "q_keep_wrap")).to_equal(true)
+        step("Verify out.pop() on either side of an operator and under a negation")
+        expect(vf_post_mut(m, "q_left")).to_equal(true)
+        expect(vf_post_mut(m, "q_right")).to_equal(true)
+        expect(vf_post_mut(m, "q_neg")).to_equal(true)
+        step("Verify val alias = out, out = [1] and n = out.pop()")
+        expect(vf_post_mut(m, "q_alias")).to_equal(true)
+        expect(vf_post_mut(m, "q_assign_self")).to_equal(true)
+        expect(vf_post_mut(m, "q_assign_rhs")).to_equal(true)
+        step("Verify out used as a later loop source, loop body and while condition or body")
+        expect(vf_post_mut(m, "q_for_iter")).to_equal(true)
+        expect(vf_post_mut(m, "q_for_body")).to_equal(true)
+        expect(vf_post_mut(m, "q_while_cond")).to_equal(true)
+        expect(vf_post_mut(m, "q_while_body")).to_equal(true)
+        step("Verify a function that returns out.clone()")
+        expect(vf_post_mut(m, "q_tail_clone")).to_equal(true)
+
+    it "looks into if branches, lambdas, blocks and computed callees":
+        # @req REQ-PA-S06
+        # @capture(statistics): post_or_other_mutation per hand-built statement
+        val ctx = vf_ctx(vf_module(vf_map_src()), "map_one")
+        val out_id = vf_sym(ctx, "out")
+        val pop_block = vf_block([vf_stmt(vf_pop(out_id))], None)
+        val flag = vf_var(vf_sym(ctx, "items"))
+        step("Add an if whose condition, then branch or else branch pops out")
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.If(vf_pop(out_id), vf_block([], None), None)))])).to_equal(true)
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.If(flag, pop_block, None)))])).to_equal(true)
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.If(flag, vf_block([], None), Some(pop_block))))])).to_equal(true)
+        step("Add an if that leaves out alone, with and without an else branch")
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.If(flag, vf_block([], None), Some(vf_block([], None)))))])).to_equal(false)
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.If(flag, vf_block([], None), None)))])).to_equal(false)
+        step("Add a lambda that captures out and one that captures items")
+        val lam_body = vf_int(1)
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.Lambda([], lam_body, [SymbolId(id: out_id)])))])).to_equal(true)
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.Lambda([], lam_body, [SymbolId(id: vf_sym(ctx, "items"))])))])).to_equal(false)
+        step("Add a block expression and a block statement that pop out, and an empty block statement")
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.Block(pop_block)))])).to_equal(true)
+        expect(vf_hand_post(ctx, [vf_block_stmt(pop_block)])).to_equal(true)
+        expect(vf_hand_post(ctx, [vf_block_stmt(vf_block([], None))])).to_equal(false)
+        step("Add a call whose callee expression pops out")
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.Call(vf_pop(out_id), [], [])))])).to_equal(true)
+        step("Add an assignment whose target expression pops out")
+        val assign = HirStmt(kind: HirStmtKind.Assign(vf_pop(out_id), None, vf_int(1)), span: vf_span())
+        expect(vf_hand_post(ctx, [assign])).to_equal(true)
+        step("Add a sum of two literals")
+        expect(vf_hand_post(ctx, [vf_stmt(vf_node(HirExprKind.Binary(HirBinOp.Add, vf_int(1), vf_int(2))))])).to_equal(false)
+
+describe "the function context":
+    it "marks a function nogc from its effect region or from its source header":
+        # @req REQ-PA-S18
+        # @capture(statistics): is_nogc for the three inputs
+        val m = vf_module(vf_map_src())
+        val f = vf_function(m, "map_one")
+        step("Build the context of an ordinary function with no source header flag")
+        expect(build_hir_fn_perf_context_v1(m, f, false).is_nogc).to_equal(false)
+        step("Build it with the @nogc header flag from the source text")
+        expect(build_hir_fn_perf_context_v1(m, f, true).is_nogc).to_equal(true)
+        step("Build it for the same function placed in the nogc effect region")
+        var region_fn = f
+        region_fn.effect_region = "nogc"
+        expect(build_hir_fn_perf_context_v1(m, region_fn, false).is_nogc).to_equal(true)
+
+    it "collects local types through every nested block kind":
+        # @req REQ-PA-D02
+        # @capture(statistics): symbol types recorded for locals in each nested block kind
+        val m = vf_module(vf_map_src())
+        var f = vf_function(m, "map_one")
+        val flag = vf_int(1)
+        step("Place locals inside a loop, an if with an else, an if without one, a block expression and a block statement")
+        val in_loop = vf_block([vf_let(9991, vf_int_ty(), vf_int(1))], None)
+        val in_then = vf_block([vf_let(9992, vf_int_ty(), vf_int(1))], None)
+        val in_else = vf_block([vf_let(9993, vf_int_ty(), vf_int(1))], None)
+        val in_block = vf_block([vf_let(9994, vf_int_ty(), vf_int(1))], Some(vf_int(1)))
+        val in_stmt = vf_block([vf_let(9995, vf_int_ty(), vf_int(1))], None)
+        f.body = vf_block([
+            vf_stmt(vf_node(HirExprKind.Loop(in_loop, None))),
+            vf_stmt(vf_node(HirExprKind.If(flag, in_then, Some(in_else)))),
+            vf_stmt(vf_node(HirExprKind.If(flag, vf_block([], None), None))),
+            vf_stmt(vf_node(HirExprKind.Block(in_block))),
+            vf_block_stmt(in_stmt)
+        ], None)
+        val ctx = build_hir_fn_perf_context_v1(m, f, false)
+        for id in [9991, 9992, 9993, 9994, 9995]:
+            expect(ctx.sym_types.contains_key(id)).to_equal(true)
+        step("Check that those unnamed locals add no named binding")
+        expect(ctx.binding_types.contains_key("")).to_equal(false)
+
+    it "keeps an unnamed parameter's binding when a local reuses its symbol":
+        # @req REQ-PA-D02
+        # @capture(statistics): the binding kept for the empty name
+        val m = vf_module(vf_map_src())
+        var f = vf_function(m, "map_one")
+        step("Rename the items parameter to the empty name and declare an i64 local with its symbol")
+        var p = f.params[0]
+        p.name = ""
+        f.params = [p]
+        f.body = vf_block([vf_let(p.symbol.id, vf_int_ty(), vf_int(1))], None)
+        val ctx = build_hir_fn_perf_context_v1(m, f, false)
+        expect(ctx.ambiguous_names.contains_key("")).to_equal(false)
+        expect(hir_type_is_linear_seq_v1(ctx.binding_types[""])).to_equal(true)
+
+describe "receiver bindings for the repeated-scan cost rule":
+    it "answers only for a name bound once to an array or slice":
+        # @req REQ-PA-D02
+        # @req REQ-PA-S13
+        # @capture(statistics): the binding answer for each receiver name
+        val ctx = vf_ctx(vf_module(vf_dup_src()), "d_dup")
+        step("Ask about the [i64] parameter")
+        expect(fn_ctx_has_linear_seq_binding_v1(Some(ctx), "items")).to_equal(true)
+        step("Ask about the text parameter")
+        expect(fn_ctx_has_linear_seq_binding_v1(Some(ctx), "label")).to_equal(false)
+        step("Ask about tmp, declared in two separate loops")
+        expect(ctx.ambiguous_names.contains_key("tmp")).to_equal(true)
+        expect(fn_ctx_has_linear_seq_binding_v1(Some(ctx), "tmp")).to_equal(false)
+        step("Ask about a name the function never binds")
+        expect(fn_ctx_has_linear_seq_binding_v1(Some(ctx), "nope")).to_equal(false)
+        step("Ask without a function context")
+        expect(fn_ctx_has_linear_seq_binding_v1(None, "items")).to_equal(false)

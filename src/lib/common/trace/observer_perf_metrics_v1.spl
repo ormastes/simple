@@ -1,0 +1,147 @@
+# MDSOC: feature dimension
+# Performance-aspect metric record V1 (OBS plan D17), folded on top of
+# TraceProfileV1.
+#
+# D17 asks for wall / on-CPU / self / inclusive / count as SEPARATE metrics
+# and for finalization to be a status, not a bool. This module builds that
+# record from the raw-edge fold (observer_profile_v1) without a second
+# instrumentation path:
+#
+# - count, inclusive and self come from the fold of Entry/Exit/TailExit
+#   edges; wall span is the distance between the first and last edge;
+# - every time value is in the producer's clock TICKS (TraceEventV1.timestamp
+#   carries no unit; converting to ns needs the generation's tick rate);
+# - on-CPU time cannot be derived from edges, which carry one wall timestamp
+#   each. It stays explicitly absent until a sampler supplies it through
+#   trace_perf_with_on_cpu_v1; it is never a copy of wall time;
+# - finalization is TracePerfFinalizationV1, derived from disclosed loss,
+#   unmatched exits and frames still open at collection time.
+#
+# Activation dependency: this is the pure fold only. Turning the performance
+# aspect on for a site goes through aspect `aspect-decl|` facts woven by the
+# sibling aspect lanes (AW stages); until that weave lands nothing activates
+# this record automatically, and callers fold an already-recorded stream.
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_profile_v1.{TraceProfileV1, trace_profile_fold_v1}
+
+# How far a metric record can be trusted. Ordered by severity: a record
+# with disclosed loss is Lossy even when it also has open frames.
+pub enum TracePerfFinalizationV1:
+    # No edge events and no loss: nothing was measured.
+    Empty
+    # Every entry was matched by an exit and the producer disclosed no loss.
+    Final
+    # Some entries had not exited at collection time; their callers'
+    # inclusive time is a lower bound.
+    Open
+    # Exits arrived without an entry (the window opened mid-call).
+    Unmatched
+    # The producer disclosed lost events; every count is a lower bound.
+    Lossy
+
+# reason: tick counts and call counts in the same u64 unit as TraceProfileV1
+@allow(primitive_api)
+pub struct TracePerfFunctionMetricsV1:
+    function_id: u32
+    count: u64
+    inclusive_ticks: u64
+    self_ticks: u64
+    on_cpu_ticks: u64?
+    max_depth: u64
+
+# reason: tick counts and event counts in the same u64 unit as TraceProfileV1
+@allow(primitive_api)
+pub struct TracePerfMetricsV1:
+    functions: [TracePerfFunctionMetricsV1]
+    wall_span_ticks: u64
+    lost_events: u64
+    unmatched_exits: u64
+    open_entries: u64
+    events: u64
+    status: TracePerfFinalizationV1
+
+# One sampler observation: on-CPU ticks attributed to a function.
+# reason: tick count in the same u64 unit as TraceProfileV1
+@allow(primitive_api)
+pub struct TracePerfOnCpuSampleV1:
+    function_id: u32
+    on_cpu_ticks: u64
+
+# The stream facts a TraceProfileV1 does not keep: disclosed loss and the
+# first/last edge timestamps.
+# reason: tick and event counts in the same u64 unit as TraceProfileV1
+@allow(primitive_api)
+pub struct TracePerfWindowV1:
+    lost_events: u64
+    first_edge_tick: u64
+    last_edge_tick: u64
+
+fn _trace_perf_is_edge_v1(kind: TraceEventKindV1) -> bool:
+    kind == TraceEventKindV1.Entry or kind == TraceEventKindV1.Exit or kind == TraceEventKindV1.TailExit
+
+# Scan a stream for the window facts: Loss payload0 totals and the edge span.
+pub fn trace_perf_window_v1(events: [TraceEventV1]) -> TracePerfWindowV1:
+    var window = TracePerfWindowV1(lost_events: 0, first_edge_tick: 0, last_edge_tick: 0)
+    var seen_edge = false
+    for event in events:
+        if event.kind == TraceEventKindV1.Loss:
+            window.lost_events = _sat_add_u64(window.lost_events, event.payload0)
+        elif _trace_perf_is_edge_v1(event.kind):
+            if not seen_edge:
+                window.first_edge_tick = event.timestamp
+                seen_edge = true
+            window.last_edge_tick = event.timestamp
+    window
+
+fn _trace_perf_status_v1(profile: TraceProfileV1, lost: u64) -> TracePerfFinalizationV1:
+    if lost > 0u64: return TracePerfFinalizationV1.Lossy
+    if profile.unmatched_exits > 0u64: return TracePerfFinalizationV1.Unmatched
+    if profile.open_entries > 0u64: return TracePerfFinalizationV1.Open
+    if profile.functions.len() == 0: return TracePerfFinalizationV1.Empty
+    TracePerfFinalizationV1.Final
+
+# Build the D17 record from a fold plus the window facts it does not carry.
+pub fn trace_perf_from_profile_v1(profile: TraceProfileV1, window: TracePerfWindowV1) -> TracePerfMetricsV1:
+    var functions: [TracePerfFunctionMetricsV1] = []
+    for fn_profile in profile.functions:
+        functions.push(TracePerfFunctionMetricsV1(function_id: fn_profile.function_id,
+            count: fn_profile.calls, inclusive_ticks: fn_profile.inclusive_ns,
+            self_ticks: fn_profile.exclusive_ns, on_cpu_ticks: None,
+            max_depth: fn_profile.max_depth))
+    val span: u64 = if window.last_edge_tick >= window.first_edge_tick: window.last_edge_tick - window.first_edge_tick else: 0
+    TracePerfMetricsV1(functions: functions, wall_span_ticks: span,
+        lost_events: window.lost_events, unmatched_exits: profile.unmatched_exits,
+        open_entries: profile.open_entries, events: profile.events,
+        status: _trace_perf_status_v1(profile, window.lost_events))
+
+# Fold a recorded raw-edge stream straight into the D17 record.
+pub fn trace_perf_fold_v1(events: [TraceEventV1]) -> TracePerfMetricsV1:
+    trace_perf_from_profile_v1(trace_profile_fold_v1(events), trace_perf_window_v1(events))
+
+# Attach sampler on-CPU totals. Samples for the same function add up; a
+# function with no sample keeps on-CPU absent; a sample for a function the
+# edges never saw is ignored (it has no count/self/inclusive to sit beside).
+pub fn trace_perf_with_on_cpu_v1(metrics: TracePerfMetricsV1, samples: [TracePerfOnCpuSampleV1]) -> TracePerfMetricsV1:
+    var out = metrics
+    for index in 0..out.functions.len():
+        var total: u64 = 0
+        var sampled = false
+        for sample in samples:
+            if sample.function_id == out.functions[index].function_id:
+                total = _sat_add_u64(total, sample.on_cpu_ticks)
+                sampled = true
+        if sampled:
+            out.functions[index].on_cpu_ticks = Some(total)
+    out
+
+pub fn trace_perf_finalization_name_v1(status: TracePerfFinalizationV1) -> text:
+    match status:
+        case TracePerfFinalizationV1.Empty: "empty"
+        case TracePerfFinalizationV1.Final: "final"
+        case TracePerfFinalizationV1.Open: "open"
+        case TracePerfFinalizationV1.Unmatched: "unmatched"
+        case TracePerfFinalizationV1.Lossy: "lossy"
+
+# Saturating u64 add: a crafted Loss payload near u64::MAX must clamp, not wrap.
+fn _sat_add_u64(left: u64, right: u64) -> u64:
+    if left > 18446744073709551615u64 - right: 18446744073709551615u64 else: left + right

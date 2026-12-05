@@ -1,0 +1,213 @@
+# Private disk spool mechanism, not artifact admission or installation. The
+# parent MUST be the caller's package-owned stable directory: ancestors cannot
+# be renamed/replaced by an untrusted actor while this owner is live. A path or
+# storage receipt alone does not prove that contract. No recursive cleanup.
+# RetainedFile supports Linux/Windows; unsupported host owners fail closed.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.storage.{PackageStorageSelection}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_at, retained_file_read_exact_at, retained_file_sync}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.io_runtime.{file_exists, file_delete, dir_exists}
+
+pub enum PackageArchiveSpoolPhaseV1:
+    Writing
+    Verifying
+    Verified
+    Failed
+    Closed
+
+# This single-owner, synchronous resource is never adopted from serialized
+# data. Do not copy it or read its private stage through another path API.
+pub class PackageArchiveSpoolV1:
+    selection: PackageArchiveSelection
+    storage: PackageStorageSelection
+    stage_root: text
+    path: text
+    var writer: RetainedFile?
+    var reader: RetainedFile?
+    var hash: Sha256StreamV1
+    @allow(primitive_api) # reason: exact compressed wire byte count accepted by the retained spool
+    var received: i64
+    var phase: PackageArchiveSpoolPhaseV1
+    var failure: text
+
+    me append(bytes: [u8]) -> Result<(), text>:
+        if self.phase != PackageArchiveSpoolPhaseV1.Writing:
+            return Err("package-spool-not-writing")
+        if bytes.len() > 1048576 or bytes.len() > self.selection.artifact.length - self.received:
+            return Err(self.reject_reason("package-spool-byte-limit"))
+        var writer = match self.writer:
+            case Some(value): value
+            case None: return Err(self.reject_reason("package-spool-writer-unavailable"))
+        val written = writer.write(bytes)
+        self.writer = Some(writer)
+        match written:
+            case Err(reason): return Err(self.reject_reason("package-spool-write: " + reason))
+            case Ok(accepted):
+                if not accepted: return Err(self.reject_reason("package-spool-write-refused"))
+        var hash = self.hash
+        val accepted = hash.update(bytes)
+        self.hash = hash
+        if not accepted: return Err(self.reject_reason("package-spool-hash-update"))
+        self.received = self.received + bytes.len()
+        Ok(())
+
+    me verify_finish() -> Result<(), text>:
+        if self.phase != PackageArchiveSpoolPhaseV1.Writing:
+            return Err("package-spool-not-writing")
+        self.phase = PackageArchiveSpoolPhaseV1.Verifying
+        if self.received != self.selection.artifact.length:
+            return Err(self.reject_reason("package-spool-length-mismatch"))
+        var hash = self.hash
+        val digest = hash.finish_hex()
+        self.hash = hash
+        match digest:
+            case Some(value):
+                if value != self.selection.artifact.sha256:
+                    return Err(self.reject_reason("package-spool-sha256-mismatch"))
+            case None: return Err(self.reject_reason("package-spool-hash-finalize"))
+        var writer = match self.writer:
+            case Some(value): value
+            case None: return Err(self.reject_reason("package-spool-writer-unavailable"))
+        if not retained_file_sync(writer):
+            return Err(self.reject_reason("package-spool-sync"))
+        # close consumes the retained owner even on an OS error. Never retry a
+        # copied raw handle or leave a live writable handle in a verified spool.
+        self.writer = None
+        if not writer.close(): return Err(self.reject_reason("package-spool-writer-close"))
+        val opened = retained_file_open(self.path, self.selection.artifact.length as u64)
+        val reader = match opened:
+            case Ok(value): value
+            case Err(reason): return Err(self.reject_reason("package-spool-read-open: " + reason))
+        self.reader = Some(reader)
+        # Re-read the actual disk bytes, rather than treating a successful write
+        # or the network hash as a verified stored object. No complete array.
+        var disk_hash = sha256_stream_v1_new()
+        var offset = 0
+        while offset < self.selection.artifact.length:
+            val left = self.selection.artifact.length - offset
+            val count = if left < 65536: left else: 65536
+            val chunk = match retained_file_read_at(reader, offset as u64, count):
+                case Ok(value): value
+                case Err(reason): return Err(self.reject_reason("package-spool-readback: " + reason))
+            if chunk.len() == 0 or chunk.len() > count:
+                return Err(self.reject_reason("package-spool-readback-length"))
+            if not disk_hash.update(chunk): return Err(self.reject_reason("package-spool-readback-hash"))
+            offset = offset + chunk.len()
+        match disk_hash.finish_hex():
+            case Some(value):
+                if value != self.selection.artifact.sha256:
+                    return Err(self.reject_reason("package-spool-disk-sha256-mismatch"))
+            case None: return Err(self.reject_reason("package-spool-readback-finalize"))
+        self.phase = PackageArchiveSpoolPhaseV1.Verified
+        Ok(())
+
+    @allow(primitive_api) # reason: byte offset and maximum read length address the exact verified compressed archive
+    me read_at(offset: i64, count: i64) -> Result<[u8], text>:
+        if self.phase != PackageArchiveSpoolPhaseV1.Verified: return Err("package-spool-not-verified")
+        if offset < 0 or count < 1 or count > 1048576 or offset > self.selection.artifact.length:
+            return Err("package-spool-read-range")
+        if count > self.selection.artifact.length - offset: return Err("package-spool-read-range")
+        val reader = match self.reader:
+            case Some(value): value
+            case None: return Err(self.reject_reason("package-spool-reader-unavailable"))
+        match retained_file_read_exact_at(reader, offset as u64, count):
+            case Ok(bytes): Ok(bytes)
+            case Err(reason): Err(self.reject_reason("package-spool-read: " + reason))
+
+    # Exposes an owned diagnostic/cleanup location, not a verified-store entry.
+    fn diagnostic_stage_root() -> text:
+        self.stage_root
+
+    me close() -> Result<(), text>:
+        if self.phase == PackageArchiveSpoolPhaseV1.Closed: return Ok(())
+        var problem = ""
+        match self.writer:
+            case Some(value):
+                var writer = value
+                self.writer = None
+                if not writer.close(): problem = "package-spool-writer-close"
+            case None: ()
+        match self.reader:
+            case Some(value):
+                var reader = value
+                self.reader = None
+                if not reader.close(): problem = problem + ";package-spool-reader-close"
+            case None: ()
+        match _cleanup_package_spool_paths(self.storage.path.value, self.stage_root):
+            case Ok(_): ()
+            case Err(reason): problem = problem + ";" + reason
+        if problem != "":
+            self.phase = PackageArchiveSpoolPhaseV1.Failed
+            return Err(problem + "; retained stage: " + self.stage_root)
+        self.phase = PackageArchiveSpoolPhaseV1.Closed
+        Ok(())
+
+    me reject_reason(reason: text) -> text:
+        self.failure = reason
+        match self.close():
+            case Ok(_): reason
+            case Err(cleanup): reason + "; " + cleanup
+
+@allow(primitive_api) # reason: maximum is the explicit compressed-archive byte budget; exact signed length comes from selection
+pub fn create_package_archive_spool_v1(selection: PackageArchiveSelection, storage: PackageStorageSelection,
+        maximum: i64) -> Result<PackageArchiveSpoolV1, text>:
+    _require_package_spool_budget(selection, maximum)?
+    val parent = storage.path.value.replace("\\", "/")
+    if not is_absolute_path(parent) or parent.starts_with("//") or parent == "/" or parent.byte_len() <= 3:
+        return Err("package-spool-requires-stable-package-parent")
+    if parent.contains("/../") or parent.ends_with("/..") or parent.contains("/./") or parent.ends_with("/."):
+        return Err("package-spool-parent-traversal")
+    if not dir_is_real_no_follow(parent): return Err("package-spool-parent-not-real")
+    val stage = secure_temp_dir(parent, ".simple-package-spool-")?
+    match _validate_package_spool_stage(parent, stage):
+        case Ok(_): ()
+        case Err(reason): return Err(reason + "; unexpected retained temporary path: " + stage)
+    if not dir_is_real_no_follow(stage): return Err("package-spool-stage-not-real; retained path: " + stage)
+    val path = stage + "/archive.part"
+    val opened = retained_file_open(path, selection.artifact.length as u64, true)
+    match opened:
+        case Ok(writer):
+            Ok(PackageArchiveSpoolV1(selection: selection, storage: storage, stage_root: stage, path: path,
+                writer: Some(writer), reader: None, hash: sha256_stream_v1_new(), received: 0,
+                phase: PackageArchiveSpoolPhaseV1.Writing, failure: ""))
+        case Err(reason):
+            match _cleanup_package_spool_paths(parent, stage):
+                case Ok(_): Err("package-spool-create: " + reason)
+                case Err(cleanup): Err("package-spool-create: " + reason + "; " + cleanup + "; retained stage: " + stage)
+
+fn _require_package_spool_budget(selection: PackageArchiveSelection, maximum: i64) -> Result<(), text>:
+    if maximum < 18 or maximum > 1099511627776 or selection.artifact.length < 18 or selection.artifact.length > maximum:
+        return Err("package-spool-invalid-byte-budget")
+    if not sha256_lower_hex_valid(selection.artifact.sha256): return Err("package-spool-requires-expected-sha256")
+    Ok(())
+
+fn _validate_package_spool_stage(parent: text, stage: text) -> Result<(), text>:
+    val root = parent.replace("\\", "/")
+    val path = stage.replace("\\", "/")
+    val prefix = if root.ends_with("/"): root else: root + "/"
+    if not path.starts_with(prefix): return Err("package-spool-stage-outside-parent")
+    val leaf = path.substring(prefix.byte_len())
+    if not leaf.starts_with(".simple-package-spool-") or leaf.contains("/") or leaf.contains("\\"):
+        return Err("package-spool-stage-not-owned-child")
+    if leaf.byte_len() > 128 or leaf.byte_len() <= ".simple-package-spool-".byte_len():
+        return Err("package-spool-stage-name")
+    Ok(())
+
+fn _cleanup_package_spool_paths(parent: text, stage: text) -> Result<(), text>:
+    _validate_package_spool_stage(parent, stage)?
+    if dir_is_real_no_follow(stage):
+        val path = stage + "/archive.part"
+        if file_exists(path) and not file_delete(path): return Err("package-spool-file-cleanup")
+        # Remove only our fixed file and then the empty private directory.
+        # Extra/unrecognized files retain the stage; never recurse into them.
+        if not dir_remove(stage, false): return Err("package-spool-directory-cleanup")
+    elif dir_exists(stage) or file_exists(stage):
+        return Err("package-spool-cleanup-path-changed")
+    Ok(())
+
+export PackageArchiveSpoolV1, PackageArchiveSpoolPhaseV1, create_package_archive_spool_v1

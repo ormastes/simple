@@ -1,3 +1,5 @@
+# @tag:in-development
+# Reason: Uses before_all: / after_all: hook block syntax which is not supported in std.spec / current parser
 # @cover src/compiler/99.loader/sffi_loader.spl 70%
 # @cover src/lib/ffi/mod.spl 60%
 """
@@ -11,18 +13,21 @@
 
 Full pipeline verification for Direction B (C -> Simple):
 1. Create a minimal C shared library with known functions
-2. Compile it to a .so
+2. Compile it to a shared library
 3. Write a manifest.sdn pointing to the library
 4. Simple code uses `extern fn` to call the C functions via SFFI
 5. Verify correct results through the interpreter / compiled path
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec
 
+use std.platform.{temp_dir, is_windows, lib_ext}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_b_roundtrip"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_b_roundtrip"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -35,32 +40,38 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
+
+fn pic_flag() -> text:
+    if is_windows():
+        "-fvisibility=default"
+    else:
+        "-fPIC"
+
+fn lib_path_env() -> text:
+    if is_windows():
+        "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
-
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
-
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
 
 fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 fn write_source(path: text, content: text) -> bool:
     val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    val (_out, _err, code) = shell_run(cmd)
     code == 0
 
 
@@ -99,10 +110,10 @@ describe "Direction B: C -> Simple import round-trip":
 
             val cc = c_compiler()
             val c_source = TEST_DIR + "/mathlib.c"
-            val so_path = TEST_DIR + "/libmathlib.so"
+            val so_path = TEST_DIR + "/libmathlib" + lib_ext()
 
             val (out, err, code) = rt_process_run(cc, [
-                "-shared", "-fPIC",
+                "-shared", pic_flag(),
                 "-o", so_path,
                 c_source
             ])
@@ -112,7 +123,7 @@ describe "Direction B: C -> Simple import round-trip":
                 print("compile stderr: " + err)
             expect(code).to_equal(0)
             assert_ok(rt_file_exists(so_path), "shared object missing")
-            expect(so_path).to_end_with(".so")
+            expect(so_path).to_end_with(lib_ext())
 
     describe "Simple extern fn import":
         it "creates Simple source that imports the C functions via extern fn":
@@ -139,13 +150,13 @@ describe "Direction B: C -> Simple import round-trip":
             if not has_c_compiler():
                 return "skip: no C compiler available"
 
-            val so_path = TEST_DIR + "/libmathlib.so"
+            val so_path = TEST_DIR + "/libmathlib" + lib_ext()
             if not rt_file_exists(so_path):
                 return "skip: C library not built"
 
             val spl_source = TEST_DIR + "/test_import.spl"
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + so_path
-            val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val env_cmd = lib_path_env() + "bin/simple run " + spl_source + " --link " + so_path
+            val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
                 print("simple stdout: " + out)
@@ -158,7 +169,7 @@ describe "Direction B: C -> Simple import round-trip":
             val manifest_path = TEST_DIR + "/mathlib.sdn"
             val manifest = "library {" + NL +
                 "  name: \"mathlib\"" + NL +
-                "  path: \"" + TEST_DIR + "/libmathlib.so\"" + NL +
+                "  path: \"" + TEST_DIR + "/libmathlib" + lib_ext() + "\"" + NL +
                 "  language: \"C\"" + NL +
                 "  functions {" + NL +
                 "    mathlib_add { params: [\"i64\", \"i64\"], return: \"i64\" }" + NL +
@@ -195,8 +206,8 @@ describe "Direction B: C -> Simple import round-trip":
 
             val cc = c_compiler()
             val (out, err, code) = rt_process_run(cc, [
-                "-shared", "-fPIC",
-                "-o", TEST_DIR + "/libpartial.so",
+                "-shared", pic_flag(),
+                "-o", TEST_DIR + "/libpartial" + lib_ext(),
                 c_source
             ])
             expect(code).to_equal(0)
@@ -205,7 +216,7 @@ describe "Direction B: C -> Simple import round-trip":
             if not has_c_compiler():
                 return "skip: no C compiler available"
 
-            val so_path = TEST_DIR + "/libpartial.so"
+            val so_path = TEST_DIR + "/libpartial" + lib_ext()
             if not rt_file_exists(so_path):
                 return "skip: partial library not built"
 
@@ -216,8 +227,8 @@ describe "Direction B: C -> Simple import round-trip":
             assert_ok(write_source(spl_source, spl_code), "failed to write missing-symbol fixture")
 
             # Attempting to link against library missing the symbol should fail
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + so_path + " 2>&1"
-            val (out, _err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val env_cmd = lib_path_env() + "bin/simple run " + spl_source + " --link " + so_path + " 2>&1"
+            val (out, _err, code) = shell_run(env_cmd)
 
             # Should fail -- symbol not found
             if code == 0:

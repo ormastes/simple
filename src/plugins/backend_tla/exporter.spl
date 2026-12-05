@@ -1,0 +1,148 @@
+# Deterministic Transition IR -> TLA+ Exporter (M5, §7.5, TLA-06)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §7.5
+# Lowers TransitionModelIr to deterministic .tla/.cfg + source map:
+#   - Simultaneous updates via primed equalities reading pre-state
+#   - Explicit UNCHANGED frame conditions on omitted fields
+#   - Terminal /\ UNCHANGED vars while keeping CHECK_DEADLOCK TRUE
+#   - Fairness applied to Work, never to Terminal loop
+
+use std.common.verification.transition_ir.{
+    TransitionModelIr, validate_transition_model_ir
+}
+
+struct TlaExportBundle:
+    module_name: text
+    tla_text: text
+    cfg_text: text
+    source_map: [text]
+    model_digest: text
+
+fn _translate_expr_to_tla(expr: text) -> text:
+    expr.replace("==", "=").replace("!=", "#").replace("&&", "/\\").replace("||", "\\/")
+
+fn _mangle_name(raw: text) -> text:
+    raw.replace("-", "_").replace(".", "_")
+
+fn export_transition_model_to_tla(
+    model: TransitionModelIr,
+    const_bindings: Dict<text, text>,
+    check_deadlock: bool
+) -> Result<TlaExportBundle, text>:
+    """Export validated TransitionModelIr into deterministic .tla and .cfg."""
+    val sem_errors = validate_transition_model_ir(model)
+    if not sem_errors.is_empty():
+        return Err("InvalidModel: " + sem_errors.join("; "))
+
+    val mod_name = _mangle_name(model.name)
+    var tla_lines: [text] = []
+    var cfg_lines: [text] = []
+    var src_map: [text] = []
+
+    tla_lines.push("---- MODULE " + mod_name + " ----")
+    tla_lines.push("EXTENDS Naturals, FiniteSets")
+
+    if not model.constants.is_empty():
+        var c_names: [text] = []
+        for c in model.constants:
+            c_names.push(c.name)
+        tla_lines.push("CONSTANTS " + c_names.join(", "))
+
+    for a in model.assumptions:
+        tla_lines.push("ASSUME " + _translate_expr_to_tla(a.expr))
+        src_map.push("ASSUME:" + a.name + "<-assume." + a.name)
+
+    var s_names: [text] = []
+    for s in model.states:
+        s_names.push(s.name)
+    tla_lines.push("VARIABLES " + s_names.join(", "))
+    tla_lines.push("vars == <<" + s_names.join(", ") + ">>")
+
+    # Init
+    var init_preds: [text] = []
+    for s in model.states:
+        init_preds.push(s.name + " = " + _translate_expr_to_tla(s.init_expr))
+    tla_lines.push("Init == /\\ " + init_preds.join("\n        /\\ "))
+
+    # Actions with simultaneous updates and explicit UNCHANGED
+    for act in model.actions:
+        val p_sig = if act.params.is_empty(): "" else: "(" + act.params.join(", ") + ")"
+        var body: [text] = []
+        for g in act.guards:
+            body.push("/\\ " + _translate_expr_to_tla(g))
+        for u in act.updates:
+            body.push("/\\ " + u.field_name + "' = " + _translate_expr_to_tla(u.rhs_prestate_expr))
+        if not act.unchanged_fields.is_empty():
+            body.push("/\\ UNCHANGED <<" + act.unchanged_fields.join(", ") + ">>")
+        tla_lines.push(act.name + p_sig + " ==\n    " + body.join("\n    "))
+        src_map.push("ACTION:" + act.name + "<-action." + act.name)
+
+    # Work relation
+    if model.step_choice.?:
+        val sc = model.step_choice!
+        tla_lines.push("Work == \\E " + sc.bound_var + " \\in " + sc.finite_domain_const + " : " + sc.alternative_calls.join(" \\/ "))
+    else:
+        var act_refs: [text] = []
+        for act in model.actions:
+            act_refs.push(act.name)
+        tla_lines.push("Work == " + act_refs.join(" \\/ "))
+
+    # Terminal declarations (explicit terminal unchanged loop; deadlock checks remain enabled).
+    if not model.terminals.is_empty():
+        var term_preds: [text] = []
+        for t in model.terminals:
+            term_preds.push("(" + _translate_expr_to_tla(t.predicate_expr) + ")")
+        tla_lines.push("Terminal == " + term_preds.join(" \\/ "))
+        tla_lines.push("Next == Work \\/ (Terminal /\\ UNCHANGED vars)")
+    else:
+        tla_lines.push("Next == Work")
+
+    # Fairness applies strictly to Work (or named action), never to Terminal loop.
+    var fair_clauses: [text] = []
+    for f in model.fairness:
+        val target = if model.step_choice.?: "Work" else: f.action_name
+        fair_clauses.push(f.kind.name() + "_vars(" + target + ")")
+
+    var spec_line = "Spec == Init /\\ [][Next]_vars"
+    if not fair_clauses.is_empty():
+        spec_line = spec_line + " /\\ " + fair_clauses.join(" /\\ ")
+    tla_lines.push(spec_line)
+
+    var inv_names: [text] = []
+    for inv in model.invariants:
+        tla_lines.push(inv.name + " == " + _translate_expr_to_tla(inv.expr))
+        inv_names.push(inv.name)
+        src_map.push("INVARIANT:" + inv.name + "<-invariant." + inv.name)
+
+    var prop_names: [text] = []
+    for tmp in model.temporals:
+        val t_expr = tmp.expr.replace("eventually ", "<>(")
+        val closed_expr = if tmp.expr.starts_with("eventually "): t_expr + ")" else: _translate_expr_to_tla(tmp.expr)
+        tla_lines.push(tmp.name + " == " + closed_expr)
+        prop_names.push(tmp.name)
+        src_map.push("PROPERTY:" + tmp.name + "<-temporal." + tmp.name)
+
+    tla_lines.push("====")
+
+    # Config
+    cfg_lines.push("SPECIFICATION Spec")
+    if not model.constants.is_empty():
+        cfg_lines.push("CONSTANTS")
+        for c in model.constants:
+            val v = if const_bindings.contains_key(c.name): const_bindings[c.name] else: c.name
+            cfg_lines.push("  " + c.name + " = " + v)
+    if not inv_names.is_empty():
+        cfg_lines.push("INVARIANTS " + inv_names.join(" "))
+    for p in prop_names:
+        cfg_lines.push("PROPERTY " + p)
+    cfg_lines.push(if check_deadlock: "CHECK_DEADLOCK TRUE" else: "CHECK_DEADLOCK FALSE")
+
+    val tla_text = tla_lines.join("\n") + "\n"
+    val cfg_text = cfg_lines.join("\n") + "\n"
+    Ok(TlaExportBundle(
+        module_name: mod_name,
+        tla_text: tla_text,
+        cfg_text: cfg_text,
+        source_map: src_map,
+        model_digest: mod_name + ":" + "{tla_text.len()}" + ":" + "{cfg_text.len()}"
+    ))

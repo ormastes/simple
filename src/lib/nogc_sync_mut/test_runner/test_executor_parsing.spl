@@ -5,12 +5,10 @@
 #
 # Split from test_runner_execute.spl for maintainability.
 
-use std.test_runner.test_runner_types.{
+use std.nogc_sync_mut.test_runner.test_runner_types.{
     TestFileResult, TestOptions, TestOmissionEvidence, TestOmissionStatus
 }
-use std.mcdc.dynamic_probe.{mcdc_dynamic_probe_controller_load_builtin_current_owner}
-use std.test_runner.test_runner_mcdc_report.{test_runner_result_with_mcdc_evidence}
-use std.test_runner.test_runner_files.{strip_ansi, read_file_content}
+use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi, read_file_content}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_size, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
 use nogc_sync_mut.io.crypto_sffi.{random_hex as coverage_wrapper_random_hex}
@@ -55,11 +53,17 @@ val MCDC_EVIDENCE_OUTPUT_END = "__SIMPLE_MCDC_EVIDENCE_END__"
 # link failed with undefined _extract_compiler_coverage_manifest_sdn /
 # _strip_compiler_coverage_manifest_blocks. This was a dangling reference, NOT
 # the mangler bare-extern defect it was first mistaken for.
+# Linear block builders (bug native_text_concat_reassign_leak_2026-12-01): push
+# lines and join once. The old `result = result + "\n"` / `result = result +
+# line` form kept every intermediate prefix resident in native code (quadratic
+# memory in manifest size, e.g. the ~1 MB MC/DC obligation manifest).
+# Byte-identical rule: blank lines before the first kept line are dropped,
+# every later line is kept.
 fn extract_compiler_coverage_manifest_sdn(output: text) -> (text, bool):
     """Extract exactly one complete compiler-owned coverage manifest block."""
     var in_block = false
     var complete_blocks = 0
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COMPILER_COVERAGE_BEGIN:
@@ -72,9 +76,9 @@ fn extract_compiler_coverage_manifest_sdn(output: text) -> (text, bool):
             in_block = false
             complete_blocks = complete_blocks + 1
         elif in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    val result = lines.join("\n")
     (result, complete_blocks == 1 and not in_block and result.trim() != "")
 
 fn strip_compiler_coverage_manifest_blocks(output: text) -> text:
@@ -94,7 +98,7 @@ fn extract_compiler_mcdc_obligation_manifest(output: text) -> (text, bool):
     """Extract exactly one compiler-owned obligations-only MC/DC manifest."""
     var in_block = false
     var complete_blocks = 0
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == MCDC_OBLIGATION_BEGIN:
@@ -105,8 +109,9 @@ fn extract_compiler_mcdc_obligation_manifest(output: text) -> (text, bool):
             in_block = false
             complete_blocks = complete_blocks + 1
         elif in_block:
-            if result != "": result = result + "\n"
-            result = result + raw_line
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    val result = lines.join("\n")
     (result, complete_blocks == 1 and not in_block and result.trim() != "")
 
 fn mcdc_obligation_manifest_absent(output: text) -> bool:
@@ -606,6 +611,80 @@ fn parse_test_output(output: text) -> (i64, i64, i64, i64):
         return (summary_passed, summary_failed, skipped, pending)
     (total_passed, total_failed, total_skipped, total_pending)
 
+fn count_lines_containing(output: text, marker: text) -> i64:
+    var count = 0
+    for line in output.split("\n"):
+        if line.contains(marker):
+            count = count + 1
+    count
+
+fn count_spec_suffix_examples(output: text, anchored: bool) -> (i64, i64):
+    """Count executed `it` blocks from std.spec's textual per-example rows.
+
+    std.spec._execute_it (src/lib/nogc_sync_mut/spec.spl) and std.mcdc print
+    `it <name> ... ok` for a pass and `it <name> ... FAILED[...]` for a
+    failure. With `anchored`, a pass row must be a whole line (trimmed, starts
+    with `it `, ends with ` ... ok`) so prose such as `connecting ... ok` is
+    never an example; that is the only form allowed to make a file green when
+    NO summary line exists. Without it, any line containing `... ok` counts
+    (the single-file runner's historical cross-check, where a row printed
+    mid-line after unterminated body output must still count).
+    FAILED is always a substring match: it carries suffixes (`FAILED: <err>`,
+    `FAILED (skip rejected ...)`) and over-counting a failure only reddens.
+    `... pending` / `... skipped` rows are never counted as executed."""
+    var passed = 0
+    if anchored:
+        for raw_line in output.split("\n"):
+            val trimmed = strip_ansi(raw_line).trim()
+            if trimmed.starts_with("it ") and trimmed.ends_with(" ... ok"):
+                passed = passed + 1
+    else:
+        passed = count_lines_containing(output, "... ok")
+    (passed, count_lines_containing(output, "... FAILED"))
+
+fn count_real_examples(output: text) -> (i64, i64):
+    """Count REAL executed `it` blocks from the runner's own per-example
+    markers instead of the aggregate "N examples, M failures" summary line.
+    Interpreter-mode intrinsic BDD reporting marks each real execution with a
+    glyph (✓ pass / ✗ fail); pending()/skip() use a different marker (○ ...
+    (skipped) / ... skipped / ... pending) and are never counted here.
+    Compiled-mode and self-hosted reporting (std.spec._execute_it) use the
+    textual "it ... ok" / "it ... FAILED" suffixes instead
+    (count_spec_suffix_examples, unanchored here), so both are recognized.
+    This is fail-closed against the summary line, which miscounts a
+    pending()-only spec as "1 example, 0 failures" (zero-executed greenwash:
+    doc/08_tracking/bug/test_runner_zero_executed_single_file_greenwash_2026-07-17.md)."""
+    val (suffix_passed, suffix_failed) = count_spec_suffix_examples(output, false)
+    (count_lines_containing(output, "✓") + suffix_passed, count_lines_containing(output, "✗") + suffix_failed)
+
+fn output_has_summary_line(output: text) -> bool:
+    """True when the output carries ANY line shaped like a pass/fail summary
+    that parse_test_output reads (Results:/test result:/Passed:/Failed:/
+    "N examples, M failures") or the seed's SPEC FILE VERDICT record.
+    Deliberately broader than the parser's acceptance: a malformed or zero
+    summary must keep its own verdict and never be overridden by markers."""
+    for raw_line in output.split("\n"):
+        val clean = strip_ansi(raw_line)
+        val trimmed = clean.trim()
+        if trimmed.starts_with("Results:") or trimmed.starts_with("test result:") or trimmed.starts_with("Passed:") or trimmed.starts_with("Failed:") or trimmed.starts_with("SPEC FILE VERDICT:"):
+            return true
+        if clean.contains("example") and clean.contains("failure"):
+            return true
+    false
+
+fn summary_or_spec_marker_counts(output: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
+    """parse_test_output's pass/fail pair, or -- ONLY when the output has no
+    summary-shaped line at all -- std.spec's anchored per-example
+    `it ... ok/FAILED` rows. The third value is true when the rows were used.
+    The pure-Simple interpreter prints no summary line, so without this
+    every self-hosted green spec was refused as "no parseable summary".
+    Zero counted rows still leave (0, 0), which the caller refuses.
+    Bug: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md"""
+    if summary_passed != 0 or summary_failed != 0 or output_has_summary_line(output):
+        return (summary_passed, summary_failed, false)
+    val (marker_passed, marker_failed) = count_spec_suffix_examples(output, true)
+    (marker_passed, marker_failed, true)
+
 # The whole value must be digits equal to 0 ("0", "00"); "0x" or "0 of 3" is
 # not an explicit zero result.
 fn _summary_value_is_zero(value: text) -> bool:
@@ -625,6 +704,86 @@ fn output_has_zero_pass_summary(output: text) -> bool:
         elif clean.starts_with("Failed:") and _summary_value_is_zero(clean[7:]):
             saw_failed_zero = true
     saw_passed_zero and saw_failed_zero
+
+# A body-skipped BDD file has zero counted examples in the display summary.
+# Its positive skip count is admissible only when events and the terminal
+# same-file verdict corroborate it. This is not a general verdict scraper.
+fn _bdd_skip_decimal(value: text) -> i64:
+    if value == "": return -1
+    var count: i64 = 0
+    for ch in value:
+        val digit = char_code(ch) - 48
+        if digit < 0 or digit > 9: return -1
+        if count > 922337203685477580 or (count == 922337203685477580 and digit > 7):
+            return -1
+        count = count * 10 + digit
+    count
+
+fn _bdd_summary_counts(clean: text) -> (i64, i64):
+    val parts = clean.split(",")
+    if parts.len() != 2: return (-1, -1)
+    val examples = parts[0].trim().split(" ")
+    val failures = parts[1].trim().split(" ")
+    if examples.len() != 2 or failures.len() != 2: return (-1, -1)
+    if examples[1] != "example" and examples[1] != "examples": return (-1, -1)
+    if failures[1] != "failure" and failures[1] != "failures": return (-1, -1)
+    (_bdd_skip_decimal(examples[0]), _bdd_skip_decimal(failures[0]))
+
+fn _bdd_all_skipped_count(file_path: text, output: text) -> i64:
+    # Activate only for a claimed all-skipped verdict, not mixed BDD files.
+    # Existing summary families still own their established precedence.
+    var candidate = false
+    for raw in output.split("\n"):
+        val clean = strip_ansi(raw).trim()
+        if clean.starts_with("Results:") or clean.starts_with("test result:") or clean.starts_with("Passed:") or clean.starts_with("Failed:"):
+            return 0
+        if clean.starts_with("SPEC FILE VERDICT:") and clean.contains(" passed=0 ") and clean.contains(" failed=0 ") and clean.contains(" skipped="):
+            candidate = true
+    if not candidate: return 0
+    val prefix = "SPEC FILE VERDICT: " + file_path.replace("\\", "/") + " "
+    var events: i64 = 0
+    var summaries = 0
+    var verdicts = 0
+    var fields: Dict<text, text> = {}
+    for raw in output.split("\n"):
+        val clean = strip_ansi(raw).trim()
+        val summary_counts = _bdd_summary_counts(clean)
+        # Canonical/direct summaries retain their existing precedence.
+        if clean.starts_with("Results:") or clean.starts_with("test result:") or clean.starts_with("Passed:") or clean.starts_with("Failed:"):
+            return 0
+        if clean.starts_with("○ ") and clean.ends_with("(skip in body)"):
+            if summaries != 0 or verdicts != 0: return -1
+            events = events + 1
+        elif summary_counts.0 >= 0 and summary_counts.1 >= 0:
+            if summary_counts.0 != 0 or summary_counts.1 != 0 or summaries != 0 or verdicts != 0:
+                return -1
+            summaries = summaries + 1
+        elif clean.starts_with("SPEC FILE VERDICT:"):
+            verdicts = verdicts + 1
+            val normalized = clean.replace("\\", "/")
+            if verdicts != 1 or summaries != 1 or not normalized.starts_with(prefix):
+                return -1
+            for token in normalized.substring(prefix.byte_len()).split(" "):
+                if token == "": continue
+                val pair = token.split("=")
+                if pair.len() != 2: return -1
+                val key = pair[0]
+                if fields.has(key): return -1
+                if key != "outcome" and key != "declared>" and key != "executed" and key != "passed" and key != "failed" and key != "skipped" and key != "blocked" and key != "dropped" and key != "pending" and key != "in_development" and key != "unsupported":
+                    return -1
+                fields[key] = pair[1]
+    if summaries != 1 or verdicts != 1 or events <= 0: return 0
+    for required in ["outcome", "declared>", "executed", "passed", "failed", "skipped", "blocked", "dropped"]:
+        if not fields.has(required): return -1
+    if fields["outcome"] != "OK": return -1
+    for key in fields.keys():
+        if key != "outcome" and _bdd_skip_decimal(fields[key]) < 0: return -1
+    val declared = _bdd_skip_decimal(fields["declared>"])
+    if declared <= 0 or declared > events or _bdd_skip_decimal(fields["executed"]) != events or _bdd_skip_decimal(fields["skipped"]) != events:
+        return -1
+    for key in ["passed", "failed", "blocked", "dropped", "pending", "in_development", "unsupported"]:
+        if fields.has(key) and _bdd_skip_decimal(fields[key]) != 0: return -1
+    events
 
 fn output_has_canonical_skip_summary(output: text) -> bool:
     for raw_line in output.split("\n"):
@@ -918,7 +1077,10 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
     if combined.contains("[output truncated:"):
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "child output was truncated by the bounded capture; example counts are unverifiable (see runtime_fork.c FORK_CAPTURE_LIMIT)", timed_out: false, cached: false)
 
-    val (passed, failed, skipped, pending) = parse_test_output(combined)
+    val (summary_passed, summary_failed, parsed_skipped, pending) = parse_test_output(combined)
+    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(combined, summary_passed, summary_failed)
+    val bdd_skipped = if exit_code == 0: _bdd_all_skipped_count(file_path, combined) else: 0
+    val skipped = if bdd_skipped > 0: bdd_skipped else: parsed_skipped
     val (omissions, omission_problem) = parse_test_omission_evidence(combined)
     if omission_problem != "":
         return TestFileResult(
@@ -959,12 +1121,15 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
             error: "BLOCKED: {blocked_reason}", timed_out: false, cached: false,
             blocked: blocked_pending + blocked_failed)
 
+    if bdd_skipped < 0:
+        return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: "ERROR: invalid all-skipped BDD verdict or corroborating events", timed_out: false, cached: false)
+
     if passed == 0 and failed == 0:
         if exit_code == 0:
             # Combined stdout/stderr has passed truncation, omission and
             # count checks. Accept a real skipped-only summary
             # without allowing a hosted reason to rewrite failure counts.
-            if skipped > 0 and output_has_canonical_skip_summary(combined):
+            if skipped > 0 and (output_has_canonical_skip_summary(combined) or bdd_skipped > 0):
                 val lane_reason = hosted_lane_child_error(stdout)
                 for raw_line in combined.split("\n"):
                     val clean = strip_ansi(raw_line).trim()
@@ -993,6 +1158,15 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
             else:
                 "Process exited with code {exit_code}"
             return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: error_msg, timed_out: false, cached: false)
+
+    # Per-example rows are weaker evidence than a summary: they cannot prove
+    # the run reached its end. Like the skipped-only branch above, refuse a
+    # marker-derived green when the stream carries an error or crash line.
+    if counted_from_markers and failed == 0:
+        for raw_line in combined.split("\n"):
+            val clean = strip_ansi(raw_line).trim()
+            if _is_test_error_line(clean) or _is_crash_evidence_line(clean) or clean.starts_with("Runtime error"):
+                return TestFileResult(path: file_path, passed: passed, failed: 1, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: "ERROR: {clean}", timed_out: false, cached: false)
 
     # A child process failure always makes the file fail, even when it printed
     # a green summary before crashing or hitting an internal error.
@@ -1302,7 +1476,7 @@ fn build_coverage_wrapper_checked(file_path: text, options: TestOptions, source_
     if mcdc_enabled:
         lines.push("use std.nogc_sync_mut.io.env_ops.{{env_get}}")
         lines.push("use std.nogc_sync_mut.io.file_ops.{{file_is_regular_no_follow, file_read_regular_no_follow_bounded}}")
-        lines.push("use std.sffi.cli.{{cli_get_args}}")
+        lines.push("use std.sffi.cli_args.{{cli_get_args}}")
         lines.push("use std.common.convert.{{try_parse_int}}")
         lines.push("use std.common.crypto.sha256.{{sha256_text}}")
         lines.push("use std.common.mcdc.model.{{McdcMode, mcdc_default_policy}}")
@@ -1373,7 +1547,8 @@ fn build_coverage_wrapper(file_path: text, options: TestOptions, source_override
 
 fn extract_coverage_sdn(output: text) -> text:
     var in_block = false
-    var result = ""
+    # Linear push+join builder; see the note above extract_compiler_coverage_manifest_sdn.
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COVERAGE_BEGIN:
@@ -1381,14 +1556,13 @@ fn extract_coverage_sdn(output: text) -> text:
         elif clean == COVERAGE_END:
             in_block = false
         elif in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
-    result
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    lines.join("\n")
 
 fn strip_coverage_blocks(output: text) -> text:
     var in_block = false
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COVERAGE_BEGIN:
@@ -1396,10 +1570,9 @@ fn strip_coverage_blocks(output: text) -> text:
         elif clean == COVERAGE_END:
             in_block = false
         elif not in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
-    result
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    lines.join("\n")
 
 # =========================================================================
 # G3: Static test listing (parse source without execution)
@@ -1443,6 +1616,81 @@ fn extract_static_test_name(line: text) -> text:
             return "[pending] " + line[12:end]
     ""
 
+val _TE_MCDC_EVIDENCE_BYTE_CAP: i64 = 67108864
+val _TE_MCDC_EVIDENCE_ROW_CAP: i64 = 1000000
+val _TE_MCDC_EVIDENCE_HEADER: text = "MCDC-EVIDENCE-v1"
+val _TE_MCDC_EVIDENCE_INVALID: text = "MCDC-EVIDENCE-invalid"
+
+fn _te_mcdc_transport_row(line: text) -> bool:
+    line.starts_with("counters|") or line.starts_with("condition|") or
+        line.starts_with("exclusion|") or line.starts_with("obligation|") or
+        line.starts_with("evaluation|") or line.starts_with("formal-context|") or
+        line.starts_with("context-evidence|")
+
+fn _te_extract_mcdc_evidence_v1(output: text) -> text:
+    if output.len() > _TE_MCDC_EVIDENCE_BYTE_CAP: return _TE_MCDC_EVIDENCE_INVALID
+    var rows: [text] = []
+    var found = 0
+    var in_block = false
+    var explicit_block = false
+    var counter_rows = 0
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line == MCDC_EVIDENCE_OUTPUT_BEGIN:
+            if in_block or found > 0: return _TE_MCDC_EVIDENCE_INVALID
+            in_block = true
+            explicit_block = true
+            continue
+        if line == MCDC_EVIDENCE_OUTPUT_END:
+            if not in_block or not explicit_block: return _TE_MCDC_EVIDENCE_INVALID
+            in_block = false
+            found = found + 1
+            continue
+        if line == _TE_MCDC_EVIDENCE_HEADER:
+            if in_block and rows.len() > 0: return _TE_MCDC_EVIDENCE_INVALID
+            if not in_block:
+                if found > 0: return _TE_MCDC_EVIDENCE_INVALID
+                in_block = true
+                explicit_block = false
+            rows.push(line)
+            continue
+        if in_block:
+            if _te_mcdc_transport_row(line):
+                if rows.len() >= _TE_MCDC_EVIDENCE_ROW_CAP + 1:
+                    return _TE_MCDC_EVIDENCE_INVALID
+                if line.starts_with("counters|"):
+                    counter_rows = counter_rows + 1
+                rows.push(line)
+            elif explicit_block and line != "":
+                return _TE_MCDC_EVIDENCE_INVALID
+            elif not explicit_block:
+                in_block = false
+                found = found + 1
+    if explicit_block and in_block: return _TE_MCDC_EVIDENCE_INVALID
+    if not explicit_block and in_block: found = found + 1
+    if found == 0: return ""
+    if (found != 1 or rows.len() == 0 or rows[0] != _TE_MCDC_EVIDENCE_HEADER or
+            counter_rows != 1):
+        return _TE_MCDC_EVIDENCE_INVALID
+    rows.join("\n")
+
+pub fn test_runner_result_with_mcdc_evidence(
+    result: TestFileResult, combined_output: text
+) -> TestFileResult:
+    if (not combined_output.contains(_TE_MCDC_EVIDENCE_HEADER) and
+            not combined_output.contains(MCDC_EVIDENCE_OUTPUT_BEGIN)):
+        return result
+    val evidence = _te_extract_mcdc_evidence_v1(combined_output)
+    TestFileResult(
+        path: result.path, passed: result.passed, failed: result.failed,
+        skipped: result.skipped, pending: result.pending,
+        duration_ms: result.duration_ms, peak_rss_kib: result.peak_rss_kib, setup_ms: result.setup_ms,
+        error: result.error, timed_out: result.timed_out, cached: result.cached,
+        in_development: result.in_development, mcdc_evidence_v1: evidence,
+        blocked: result.blocked, unsupported: result.unsupported,
+        omission_evidence: result.omission_evidence
+    )
+
 # =========================================================================
 # Exports
 # =========================================================================
@@ -1455,6 +1703,7 @@ export extract_compiler_mcdc_obligation_manifest, mcdc_obligation_manifest_absen
 export find_simple_new_binary, find_runtime_lib_dir, find_simple_binary
 export explicit_simple_binary_from_env, argv0_simple_binary, explicit_binary_before_argv0
 export extract_error_message, parse_test_output, parse_test_omission_evidence, parse_blocked_examples
+export count_lines_containing, count_real_examples, count_spec_suffix_examples, output_has_summary_line
 export extract_number_before, extract_number_after_colon
 export build_child_args, make_result_from_output, read_structured_test_evidence, make_result_from_structured_evidence
 export read_structured_test_expectations, vacuous_result_error, vacuous_spec_baselined, spec_source_has_raw_assert
@@ -1463,3 +1712,4 @@ export coverage_wrapper_suffix, build_coverage_wrapper
 export build_coverage_wrapper_checked
 export extract_coverage_sdn, strip_coverage_blocks
 export list_tests_static, extract_static_test_name
+export test_runner_result_with_mcdc_evidence

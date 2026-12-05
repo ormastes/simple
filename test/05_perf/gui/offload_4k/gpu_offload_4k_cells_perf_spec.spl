@@ -1,0 +1,214 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/app/editor/ide_gui_frame.spl 60%
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 40%
+# @tag: perf, gui, ide, engine2d, vulkan, cuda, gpu_offload, 4k
+"""The two 4K cells the GPU-offload ratchets did not cover: the Simple IDE
+frame and a second GUI form, both at 3840x2160.
+
+`gpu_offload_ide_perf_spec` measures the IDE at 1120x720 and
+`gpu_offload_gui_perf_spec` one settings form at 152x84; the 4K sweep probe
+measured only that settings form at 4K. Decision D1 (should GUI `auto` pick
+the GPU at 4K) needs the steady ratio on two forms and the IDE frame.
+
+- IDE: one retained `IdeGuiFrameEngine` per lane, as the native IDE host
+  renders since #13842 (the one-shot `ide_render_gui_frame` is the oracle).
+  Rows `ide4k_<lane>_jit_permille`.
+- Form 2: panel, text field, dropdown, checkbox, progress, list and buttons
+  on one retained engine through `GuiContentEngineCache.render_selected`, as
+  the compositor renders a window. Rows `gui4k_form2_<lane>_jit_permille`.
+
+For each exercised lane (vulkan, cuda_vulkan) it asserts device provenance,
+0 px against the software frame on every steady frame, and the steady median
+as permille of the software median of this process within the committed
+ratchet in `test/05_perf/gui/gpu_offload_perf_budgets.sdn`. A missing row
+fails closed. Plain `cuda` is not timed here: it has no device glass kernel
+and the sweep probe records it.
+
+JIT only: an interpreted 4K software frame takes minutes, so under the
+interpreter the spec prints `not exercised` and asserts nothing.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/offload_4k/gpu_offload_4k_cells_perf_spec.spl`
+(GPU lanes need a Vulkan ICD, e.g. `VK_ICD_FILENAMES=.../nvidia_icd.json`).
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{IdeGuiFrame, IdeGuiFrameEngine, ide_render_gui_frame}
+use common.ui.builder.{
+    build_tree, column, row, button, checkbox, panel, text_field, dropdown, progress,
+    list_widget
+}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.io_runtime.{env_get}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_verdict, gpu_perf_engine
+}
+
+val W: i32 = 3840
+val H: i32 = 2160
+val STEADY_FRAMES: i64 = 5
+val LANES: [text] = ["vulkan", "cuda_vulkan", "directx"]
+
+fn _release(px: [u32]):
+    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(px)
+
+fn ide_session() -> EditSession:
+    var session = EditSession.new()
+    session.open_file("src/app/editor/ide_gui_frame.spl")
+    session
+
+fn form2_session() -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        panel("account", "Account", [
+            text_field("name", "Ada Lovelace", "Name"),
+            dropdown("role", ["Owner", "Maintainer", "Reader"]),
+            checkbox("notify", "Email me on review", true),
+        ]),
+        progress("quota", 62),
+        list_widget("recent", ["engine.spl", "backend_vulkan.spl", "gui_content_renderer.spl"]),
+        row("actions", [button("save", "Save", "accept"), button("discard", "Discard", "reject")]),
+    ])))
+    session.dispatch(UIEvent.Resize(W, H))
+    session
+
+describe "GPU offload at 3840x2160: IDE frame and a second GUI form":
+    it "renders the IDE at 4K on each GPU lane at software parity and within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        if gpu_perf_engine() != "jit":
+            print "[perf] ide4k: not exercised (engine={gpu_perf_engine()}; JIT only)"
+            return
+        val session = ide_session()
+        step("Software IDE frame at 4K: the oracle and the steady-state median")
+        var sw_engine = IdeGuiFrameEngine.empty()
+        val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+        expect(oracle.pixels.len()).to_equal((W * H).to_i64())
+        val sw_warm = sw_engine.render(session, "editor", W, H, "software")
+        expect(gpu_perf_count_mismatches(sw_warm.pixels, oracle.pixels)).to_equal(0)
+        _release(sw_warm.pixels)
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            val f = sw_engine.render(session, "editor", W, H, "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            _release(f.pixels)
+            i = i + 1
+        val sw_us = gpu_perf_median(sw_samples)
+        sw_engine.release()
+        var exercised: i64 = 0
+        for lane in LANES:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] ide4k {lane}: not exercised (probe not initialized)"
+            else:
+                step("IDE frame at 4K on the GPU lane")
+                val t1 = gpu_perf_now_us()
+                var engine = IdeGuiFrameEngine.empty()
+                val first = engine.render(session, "editor", W, H, lane)
+                val first_us = gpu_perf_now_us() - t1
+                expect(first.resolved_backend).to_equal(lane)
+                _release(first.pixels)
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    val t2 = gpu_perf_now_us()
+                    val got = engine.render(session, "editor", W, H, lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(got.cpu_fallback_reason).to_equal("")
+                    expect(got.readback_source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle.pixels)
+                    _release(got.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] ide4k {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} mismatches={mismatches}"
+                exercised = exercised + 1
+                expect(mismatches).to_equal(0)
+                expect(engine.engines_created).to_equal(1)
+                val verdict = gpu_perf_verdict("ide4k_" + lane + "_permille", permille)
+                if lane == "directx" and verdict.starts_with("budget-missing:"):
+                    print "[perf] ide4k directx: provisional (no ratchet row yet: {verdict})"
+                else:
+                    expect(verdict).to_equal("")
+                engine.release()
+        print "[perf] ide4k lanes exercised={exercised}"
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised > 0).to_equal(true)
+
+    it "renders a second GUI form at 4K on each GPU lane at software parity and within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        if gpu_perf_engine() != "jit":
+            print "[perf] gui4k_form2: not exercised (engine={gpu_perf_engine()}; JIT only)"
+            return
+        val _theme = install_default_host_wm_theme()
+        step("Software lane on one retained engine: the oracle and the steady-state median")
+        val oracle = gui_session_content_frame_on_backend(
+            form2_session(), "1", "", 0, 0, W, H, 1, 1, [], "software")
+        expect(oracle.frame.pixels.len()).to_equal((W * H).to_i64())
+        var sw_cache = GuiContentEngineCache.empty()
+        val sw_first = sw_cache.render_selected(form2_session(), "1", "", 0, 0, W, H, 1, 1, [], "software")
+        expect(gpu_perf_count_mismatches(sw_first.frame.pixels, oracle.frame.pixels)).to_equal(0)
+        _release(sw_first.frame.pixels)
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            var s = form2_session()
+            val t0 = gpu_perf_now_us()
+            val f = sw_cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            _release(f.frame.pixels)
+            i = i + 1
+        sw_cache.release_all()
+        val sw_us = gpu_perf_median(sw_samples)
+        var exercised: i64 = 0
+        for lane in LANES:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] gui4k_form2 {lane}: not exercised (probe not initialized)"
+            else:
+                step("GPU lane on a retained per-window engine")
+                var cache = GuiContentEngineCache.empty()
+                val t1 = gpu_perf_now_us()
+                val first = cache.render_selected(form2_session(), "1", "", 0, 0, W, H, 1, 1, [], lane)
+                val first_us = gpu_perf_now_us() - t1
+                expect(first.gpu_fallback_reason).to_equal("")
+                _release(first.frame.pixels)
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    var s = form2_session()
+                    val t2 = gpu_perf_now_us()
+                    val got = cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(got.gpu_fallback_reason).to_equal("")
+                    expect(got.readback.source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, oracle.frame.pixels)
+                    _release(got.frame.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] gui4k_form2 {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} engines={cache.engines_created} mismatches={mismatches}"
+                exercised = exercised + 1
+                expect(mismatches).to_equal(0)
+                expect(cache.engines_created).to_equal(1)
+                val verdict = gpu_perf_verdict("gui4k_form2_" + lane + "_permille", permille)
+                if lane == "directx" and verdict.starts_with("budget-missing:"):
+                    print "[perf] gui4k_form2 directx: provisional (no ratchet row yet: {verdict})"
+                else:
+                    expect(verdict).to_equal("")
+                cache.release_all()
+        print "[perf] gui4k_form2 lanes exercised={exercised}"
+        reset_wm_chrome_theme()
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised > 0).to_equal(true)

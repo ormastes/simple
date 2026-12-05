@@ -24,9 +24,13 @@
 # file_entity / identity_relation. Import, not replacement — the pipe files
 # stay the write path for identity.spl this wave.
 
-use app.io.mod (file_exists, file_read, dir_create)
+use app.io.mod (file_exists, file_read, file_delete, dir_create, is_dir)
+use std.convert.{try_parse_int}
+use std.io_runtime.{getpid, process_is_running}
+use std.nogc_sync_mut.database.atomic.{atomic_write}
+use std.nogc_sync_mut.sosix.fs_v1.{file_create_excl}
 use std.database.core (SdnDatabase, SdnTable, SdnRow, new_sdn_database, load_sdn_database)
-use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, row_to_wal_payload)
+use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, row_to_wal_payload, wal_entry_from_line)
 use std.scv.core.{scv_meta_dir}
 use std.scv.identity.{scv_identity_rows_path, scv_identity_edges_path}
 
@@ -38,6 +42,160 @@ struct ScvMetaInsert:
 
 fn scv_metadb_path(root: text) -> text:
     "{scv_meta_dir(root)}/metadata.sdn"
+
+pub fn scv_metadb_header_path(root: text) -> text:
+    "{scv_meta_dir(root)}/metadata.header.sdn"
+
+pub fn scv_metadb_lock_path(root: text) -> text:
+    "{scv_meta_dir(root)}/metadata.owner.lock"
+
+fn _metadb_read_header(root: text) -> Result<(i64, i64), text>:
+    val hpath = scv_metadb_header_path(root)
+    if not file_exists(hpath):
+        return Ok((0, 0))
+    val content = file_read(hpath)
+    var schema_ok = false
+    var last_seq: i64 = -1
+    var cp_seq: i64 = -1
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        if trimmed.starts_with("schema_version:"):
+            val ver = trimmed[15:].trim()
+            if ver != SCV_METADB_SCHEMA_VERSION:
+                return Err("metadata header schema mismatch: {ver}")
+            schema_ok = true
+        elif trimmed.starts_with("last_seq:"):
+            val parsed = try_parse_int(trimmed[9:].trim())
+            if parsed.is_none():
+                return Err("corrupt metadata header last_seq")
+            last_seq = parsed ?? -1
+        elif trimmed.starts_with("checkpoint_seq:"):
+            val parsed = try_parse_int(trimmed[15:].trim())
+            if parsed.is_none():
+                return Err("corrupt metadata header checkpoint_seq")
+            cp_seq = parsed ?? -1
+        else:
+            return Err("unexpected metadata header field: {trimmed}")
+    if not schema_ok or last_seq < 0 or cp_seq < 0 or cp_seq > last_seq:
+        return Err("incomplete or non-monotonic metadata header")
+    Ok((last_seq, cp_seq))
+
+fn _metadb_write_header(root: text, last_seq: i64, cp_seq: i64) -> bool:
+    if last_seq < 0 or cp_seq < 0 or cp_seq > last_seq:
+        return false
+    val body = "schema_version: {SCV_METADB_SCHEMA_VERSION}\nlast_seq: {last_seq}\ncheckpoint_seq: {cp_seq}\n"
+    atomic_write(scv_metadb_header_path(root), body)
+
+# Strict WAL validation: refuses corrupt prefixes, missing #wal-version:2,
+# torn suffixes without trailing newline, v1/CRC-less lines, CRC mismatches,
+# and non-monotonic sequence numbers. Returns (pending_entries, max_seq, max_cp_seq).
+@allow(primitive_api)  # WAL minimum sequence floor parameter
+pub fn scv_metadb_validate_wal_strict(wal_path: text, min_seq: i64) -> Result<([WalEntry], i64, i64), text>:
+    if not file_exists(wal_path):
+        return Ok(([], 0, 0))
+    if is_dir(wal_path):
+        return Err("WAL path is a directory")
+    val content = file_read(wal_path)
+    if content == "":
+        return Err("corrupt WAL prefix: empty file missing #wal-version:2 header")
+    if not content.ends_with("\n"):
+        return Err("corrupt WAL suffix: unterminated trailing line")
+    val lines = content.split("\n")
+    var saw_header = false
+    var prev_seq: i64 = 0
+    var max_cp_seq: i64 = 0
+    var entries: [WalEntry] = []
+    var idx = 0
+    # Last split element after trailing "\n" is "".
+    while idx < lines.len() - 1:
+        val raw = lines[idx]
+        val trimmed = raw.trim()
+        if not saw_header:
+            if trimmed == "#wal-version:2":
+                saw_header = true
+                idx = idx + 1
+                continue
+            return Err("corrupt WAL prefix: expected #wal-version:2 header")
+        if trimmed == "":
+            return Err("corrupt WAL: unexpected blank line inside WAL body")
+        if trimmed.starts_with("#"):
+            return Err("corrupt WAL: unexpected comment line inside WAL body")
+        val parts = trimmed.split("|")
+        if parts.len() < 7:
+            return Err("corrupt WAL entry: missing CRC32 trailer")
+        val parsed_opt = wal_entry_from_line(trimmed)
+        match parsed_opt:
+            Some(entry):
+                if entry.sequence <= 0 or entry.sequence <= prev_seq:
+                    return Err("non-monotonic WAL sequence {entry.sequence} after {prev_seq}")
+                prev_seq = entry.sequence
+                if entry.entry_type == WalEntryType.Checkpoint:
+                    max_cp_seq = entry.sequence
+                else:
+                    if entry.sequence <= min_seq:
+                        return Err("stale WAL entry sequence {entry.sequence} <= checkpoint {min_seq}")
+                    entries.push(entry)
+            None:
+                return Err("corrupt WAL entry: invalid CRC or fields")
+        idx = idx + 1
+    if not saw_header:
+        return Err("corrupt WAL prefix: missing #wal-version:2 header")
+    Ok((entries, prev_seq, max_cp_seq))
+
+fn _metadb_parse_lock(content: text) -> (text, i64):
+    var owner = ""
+    var pid: i64 = 0
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("owner="):
+            owner = trimmed[6:].trim()
+        elif trimmed.starts_with("pid="):
+            pid = try_parse_int(trimmed[4:].trim()) ?? 0
+    (owner, pid)
+
+fn _metadb_pid_alive(pid: i64) -> bool:
+    if pid <= 0:
+        return false
+    if pid == getpid():
+        return true
+    process_is_running(pid)
+
+@allow(primitive_api)  # Exclusive metadata DB lock acquisition result
+pub fn scv_metadb_acquire_lock(root: text, owner: text) -> bool:
+    if owner == "" or owner.contains("\n") or owner.contains("\r"):
+        return false
+    dir_create(scv_meta_dir(root), true)
+    val lpath = scv_metadb_lock_path(root)
+    val content = "owner={owner}\npid={getpid()}\n"
+    if file_create_excl(lpath, content):
+        return true
+    if not file_exists(lpath):
+        return false
+    val (existing_owner, existing_pid) = _metadb_parse_lock(file_read(lpath))
+    if existing_owner == owner and existing_pid == getpid():
+        return true
+    if existing_pid > 0 and not _metadb_pid_alive(existing_pid):
+        file_delete(lpath)
+        return file_create_excl(lpath, content)
+    false
+
+@allow(primitive_api)  # Metadata DB lock verification predicate
+pub fn scv_metadb_verify_lock(root: text, owner: text) -> bool:
+    if owner == "":
+        return false
+    val lpath = scv_metadb_lock_path(root)
+    if not file_exists(lpath):
+        return false
+    val (existing_owner, existing_pid) = _metadb_parse_lock(file_read(lpath))
+    existing_owner == owner and existing_pid == getpid()
+
+@allow(primitive_api)  # Metadata DB lock release status
+pub fn scv_metadb_release_lock(root: text, owner: text) -> bool:
+    if not scv_metadb_verify_lock(root, owner):
+        return false
+    file_delete(scv_metadb_lock_path(root))
 
 # Table name -> ordered column list. First column is the unique key.
 fn scv_metadb_tables() -> [text]:
@@ -76,6 +234,44 @@ class ScvMetaDb:
     db: SdnDatabase
     wal: WriteAheadLog
     seq: i64
+    checkpoint_seq: i64
+    lock_owner: text
+    open_error: text
+
+    fn is_valid() -> bool:
+        self.open_error == ""
+
+    fn _write_permitted() -> bool:
+        if self.open_error != "":
+            return false
+        val lpath = scv_metadb_lock_path(self.root)
+        if file_exists(lpath):
+            val (existing_owner, existing_pid) = _metadb_parse_lock(file_read(lpath))
+            if existing_pid > 0 and _metadb_pid_alive(existing_pid):
+                if self.lock_owner == "" or existing_owner != self.lock_owner or existing_pid != getpid():
+                    return false
+            elif self.lock_owner != "":
+                return false
+        elif self.lock_owner != "":
+            return false
+        true
+
+    me acquire_lock(owner: text) -> bool:
+        if self.open_error != "":
+            return false
+        if scv_metadb_acquire_lock(self.root, owner):
+            self.lock_owner = owner
+            return true
+        false
+
+    fn verify_lock() -> bool:
+        scv_metadb_verify_lock(self.root, self.lock_owner)
+
+    me release_lock() -> bool:
+        if scv_metadb_release_lock(self.root, self.lock_owner):
+            self.lock_owner = ""
+            return true
+        false
 
     # Number of live (non-deleted) rows in `table`.
     fn count(table: text) -> i64:
@@ -83,24 +279,24 @@ class ScvMetaDb:
         match t:
             Some(tv):
                 tv.valid_rows().len()
-            nil:
+            None:
                 0
 
-    # Row by unique first-column key, nil when absent.
+    # Row by unique first-column key, None when absent.
     fn row(table: text, key: text) -> SdnRow?:
         val t = self.db.get_table(table)
         match t:
             Some(tv):
                 tv.get_row(key)
-            nil:
-                nil
+            None:
+                None
 
     fn rows(table: text) -> [SdnRow]:
         val t = self.db.get_table(table)
         match t:
             Some(tv):
                 tv.valid_rows()
-            nil:
+            None:
                 []
 
     # Insert one row given as ordered values matching scv_metadb_columns.
@@ -108,10 +304,19 @@ class ScvMetaDb:
     # write survives a crash between insert and save once a schema snapshot
     # exists on disk (SdnDatabase.load replays the WAL).
     me insert(table: text, values: [text]) -> bool:
+        if not self._write_permitted():
+            return false
         val cols = scv_metadb_columns(table)
         if cols.len() == 0 or values.len() != cols.len():
             return false
         if not self.db.get_table(table).?:
+            return false
+        # Admission boundary (bug scv_distributed_textual_db_missing_production_
+        # boundaries_2026-09-13): the first column is a permanent primary key.
+        # SdnTable.add_row always appends and re-points the index, so a key that
+        # is already settled — even tombstoned — would be silently clobbered.
+        # Fail closed before the WAL append: a refused write leaves no trace.
+        if self.row(table, values[0]).?:
             return false
         var row = SdnRow.empty()
         var i = 0
@@ -133,6 +338,7 @@ class ScvMetaDb:
         d.add_row_to_table(table, row)
         self.db = d
         self.seq = w.sequence_counter
+        val _hdr = _metadb_write_header(self.root, self.seq, self.checkpoint_seq)
         true
 
     me insert_batch(batch: [ScvMetaInsert]) -> bool:
@@ -142,12 +348,15 @@ class ScvMetaDb:
         This retains schema v1 and its canonical codec; it grants no source
         revision or freshness receipt. Schema v2 migration remains required.
         """
+        if not self._write_permitted():
+            return false
         if batch.len() == 0:
             return true
         if batch.len() > 4096:
             return false
         var rows: [SdnRow] = []
         var entries: [WalEntry] = []
+        var admitted: [text] = []
         var remaining = 1048576
         for item in batch:
             val columns = scv_metadb_columns(item.table)
@@ -165,6 +374,15 @@ class ScvMetaDb:
                 index = index + 1
             if item.values[0] == "" or item.values[0].contains("|"):
                 return false
+            # Same admission boundary as insert: refuse keys already settled in
+            # the table and duplicates within this batch, before any WAL append.
+            # values[0] cannot contain "|" here, so the composite is unambiguous.
+            if self.row(item.table, item.values[0]).?:
+                return false
+            val seen_key = "{item.table}|{item.values[0]}"
+            if admitted.contains(seen_key):
+                return false
+            admitted.push(seen_key)
             rows.push(row)
             entries.push(WalEntry(
                 sequence: 0, entry_type: WalEntryType.Insert,
@@ -183,55 +401,117 @@ class ScvMetaDb:
             index = index + 1
         self.db = d
         self.seq = w.sequence_counter
+        val _hdr = _metadb_write_header(self.root, self.seq, self.checkpoint_seq)
         true
 
     # Next synthetic key for a table, "<prefix>_<n>" over current row count.
+    # Never allocates a settled alias: row count alone is unsafe for permanent
+    # shared allocation (a non-sequential key may already occupy the candidate),
+    # so the scan advances past any settled key. Bug
+    # scv_distributed_textual_db_missing_production_boundaries_2026-09-13.
     fn next_key(table: text, prefix: text) -> text:
         val t = self.db.get_table(table)
         var n = 0
         match t:
             Some(tv):
                 n = tv.rows.len()
-            nil:
+            None:
                 n = 0
-        "{prefix}_{n + 1}"
+        var candidate = "{prefix}_{n + 1}"
+        while self.row(table, candidate).?:
+            n = n + 1
+            candidate = "{prefix}_{n + 1}"
+        candidate
 
     # Atomic CRC-checked snapshot + WAL checkpoint.
-    me save() -> bool:
+    me checkpoint() -> bool:
+        if not self._write_permitted():
+            return false
+        if is_dir(self.wal.path):
+            return false
+        if self.wal.sequence_counter < 0 or self.wal.sequence_counter == 9223372036854775807:
+            return false
         var d = self.db
+        d.wal = None
         val ok = d.save()
         self.db = d
-        # Checkpoint OUR wal handle too: on a fresh (never-loaded) database
-        # SdnDatabase.wal is nil, so db.save() checkpoints nothing and the
-        # entries this module appended would be replayed AGAIN on the next
-        # load, doubling every row.
-        if ok:
-            var w = self.wal
-            val checkpoint_ok = w.checkpoint()
-            self.wal = w
-            return checkpoint_ok
-        ok
+        if not ok:
+            return false
+        var w = self.wal
+        val checkpoint_ok = w.checkpoint()
+        if not checkpoint_ok:
+            return false
+        self.wal = w
+        self.seq = w.sequence_counter
+        self.checkpoint_seq = w.sequence_counter
+        _metadb_write_header(self.root, self.seq, self.checkpoint_seq)
 
-# Open (or create) the metadata DB at .scv/meta/metadata.sdn, ensuring every
-# schema table exists. WAL entries pending from a crash are replayed by
-# SdnDatabase.load before the handle is returned.
-fn scv_metadb_open(root: text) -> ScvMetaDb:
+    me save() -> bool:
+        self.checkpoint()
+
+@allow(primitive_api)  # Metadata DB checkpoint success status
+pub fn scv_metadb_checkpoint(meta: ScvMetaDb) -> (ScvMetaDb, bool):
+    var next = meta
+    val ok = next.checkpoint()
+    (next, ok)
+
+# Open (or create) the metadata DB at .scv/meta/metadata.sdn, enforcing strict
+# WAL prefix/CRC/monotonic-sequence validation and lockfile ownership.
+pub fn scv_metadb_open_checked(root: text) -> Result<ScvMetaDb, text>:
     dir_create(scv_meta_dir(root), true)
+    val lpath = scv_metadb_lock_path(root)
+    if file_exists(lpath):
+        val (owner, pid) = _metadb_parse_lock(file_read(lpath))
+        if pid > 0 and _metadb_pid_alive(pid) and owner != "":
+            # Allow open as read-inspecting handle, or fail closed if locked by foreign pid
+            if pid != getpid():
+                return Err("metadata db locked by owner={owner} pid={pid}")
+    val (hdr_last_seq, hdr_cp_seq) = _metadb_read_header(root)?
     val path = scv_metadb_path(root)
+    val wal_path = path + ".wal"
+    val (wal_entries, max_wal_seq, max_wal_cp) = scv_metadb_validate_wal_strict(wal_path, hdr_cp_seq)?
+    if file_exists(wal_path) and max_wal_seq < hdr_last_seq:
+        return Err("non-monotonic WAL sequence on reopen: wal={max_wal_seq} < header={hdr_last_seq}")
     var db = new_sdn_database(path)
     if file_exists(path):
         val loaded = load_sdn_database(path)
         match loaded:
             Some(l):
                 db = l
-            nil:
-                pass
+            None:
+                return Err("corrupt metadata snapshot at {path}")
     for name in scv_metadb_tables():
         val existing = db.get_table(name)
         if not existing.?:
             db.set_table(name, SdnTable.new(name, scv_metadb_columns(name)))
-    val wal = WriteAheadLog.open(path)
-    ScvMetaDb(root: root, db: db, wal: wal, seq: 0)
+    var wal = WriteAheadLog.open(path)
+    val restored_seq = if max_wal_seq > hdr_last_seq: max_wal_seq else: hdr_last_seq
+    val restored_cp = if max_wal_cp > hdr_cp_seq: max_wal_cp else: hdr_cp_seq
+    wal.sequence_counter = restored_seq
+    wal.flushed_up_to = restored_cp
+    wal.entries = wal_entries
+    if restored_seq > hdr_last_seq:
+        val _hdr = _metadb_write_header(root, restored_seq, restored_cp)
+    Ok(ScvMetaDb(
+        root: root, db: db, wal: wal, seq: restored_seq,
+        checkpoint_seq: restored_cp, lock_owner: "", open_error: ""
+    ))
+
+# Open (or create) the metadata DB at .scv/meta/metadata.sdn, ensuring every
+# schema table exists. Corrupt WAL prefixes or non-monotonic sequences yield
+# a fail-closed handle whose writes return false.
+fn scv_metadb_open(root: text) -> ScvMetaDb:
+    match scv_metadb_open_checked(root):
+        Ok(m): m
+        Err(err):
+            val path = scv_metadb_path(root)
+            var db = new_sdn_database(path)
+            for name in scv_metadb_tables():
+                db.set_table(name, SdnTable.new(name, scv_metadb_columns(name)))
+            ScvMetaDb(
+                root: root, db: db, wal: WriteAheadLog.open(path), seq: 0,
+                checkpoint_seq: 0, lock_owner: "", open_error: err
+            )
 
 # Migrate the pipe-delimited identity indexes into relational rows.
 # Returns "files=<n>,edges=<m>". Idempotent by key: a file_id or edge key
@@ -275,5 +555,8 @@ fn scv_metadb_migrate_identity(root: text, meta: ScvMetaDb) -> text:
 export SCV_METADB_SCHEMA_VERSION
 export ScvMetaDb
 export ScvMetaInsert
-export scv_metadb_path, scv_metadb_tables, scv_metadb_columns
-export scv_metadb_open, scv_metadb_migrate_identity
+export scv_metadb_path, scv_metadb_header_path, scv_metadb_lock_path
+export scv_metadb_tables, scv_metadb_columns
+export scv_metadb_open, scv_metadb_open_checked, scv_metadb_migrate_identity
+export scv_metadb_checkpoint, scv_metadb_validate_wal_strict
+export scv_metadb_acquire_lock, scv_metadb_verify_lock, scv_metadb_release_lock

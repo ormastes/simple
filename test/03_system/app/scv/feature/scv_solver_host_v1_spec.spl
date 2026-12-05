@@ -1,25 +1,131 @@
-# SCVN-P01/P03/P04/P05 and SCVN-S02 local source draft proposal slice.
-# Authored executable specification; NOT executed: admitted runtime unavailable.
+# @req REQ-002
+# @cover src/lib/scv/solver_host_v1.spl 80%
+# @cover src/lib/scv/solver_registered_host_v1.spl 80%
+# @cover src/lib/scv/solver_validator_v1.spl 80%
+# @manual_section Shared solver host, unqualified built-ins, and attested registered validation
+
+"""
+# SCV Solver Host v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_solver_host_v1_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+The shared SCV solver host (`solver_host_v1`, `solver_registered_host_v1`, and
+`solver_validator_v1`) enforces fail-closed provider isolation, exact input
+binding, bounded work/memory accounting, and separation between proposal
+synthesis and independent validation.
+
+Direct calls to `solve_source_v1` stay explicitly unqualified
+(`status: needs_inputs`, `execution_status: unqualified-builtin-execution`,
+`deterministic_result_key: ""`). Registered validated execution through
+`solve_registered_validated_v1` issues `status: proposed` and a 64-hex
+`deterministic_result_key` only when the accepted provider lockfile and all
+real domain validators pass.
+
+## Examples
+
+```simple
+val solved = solve_source_v1(request, policy, input)
+expect(solved.result.execution_status).to_equal("unqualified-builtin-execution")
+
+val validated = solve_registered_validated_v1(
+    root, lock_sha256, reg_request, reg_policy, base_text, cand_text, [], limits
+)
+expect(validated.status).to_equal("proposed")
+expect(validated.complete_proposal).to_equal(true)
+```
+
+- Direct `solve_source_v1` preserves raw/invalid bytes and move evidence while refusing candidate self-approval.
+- `solve_registered_validated_v1` executes `exact-byte-reconstruction` and `policy-invariants` under a pinned `scv-providers.lock.sdn`.
+- `solver_compose_disjoint_v1` composes disjoint plans in accepted order and rejects overlapping byte ranges.
+
+## Recovery and troubleshooting
+
+- If `solve_registered_validated_v1` returns `needs_inputs`, verify `--lock-sha256` matches `config/scv-providers.lock.sdn` and all plugin manifest/artifact digests match.
+- If `solve_registered_validated_v1` returns `conflicted`, inspect `conflicts[i].code` (such as `VALIDATOR_FAILED:source.bytes:exact-byte-reconstruction`) and `conflicts[i].subject`.
+- If `solve_source_v1` returns `resource_limited`, verify `logical_work_budget` and `memory_budget` cover input metadata and payload sizes.
+"""
+
 use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
 use std.scv.solver_contract_v1.*
 use std.scv.solver_source_v1.*
 use std.scv.solver_host_v1.*
+use std.scv.solver_registered_host_v1.{
+    solve_registered_source_v1, solve_registered_validated_v1
+}
 use std.scv.solver_budget_v1.*
 use test.fixtures.scv.solver_host_v1_fixture.*
 use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+
+fn setup_registered_source_lock_v1(policy_rev: text) -> (text, text, text, text, text):
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "scv-solver-host-reg-")
+    expect(root.len()).to_be_greater_than(0)
+    expect(dir_create_all(root + "/config")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/src/parser")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/src/model")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/src/solver")).to_equal(true)
+    val p_bytes = "src-parser-v1".bytes()
+    val m_bytes = "src-model-v1".bytes()
+    val s_bytes = "src-solver-v1".bytes()
+    val p_sha = sha256_u8_hex(p_bytes)
+    val m_sha = sha256_u8_hex(m_bytes)
+    val s_sha = sha256_u8_hex(s_bytes)
+    val p_man = "schema_version: 1\nprovider_id: \"scv.parser.raw-bytes.v1\"\ndomain: \"source.bytes\"\nrole: \"parser\"\nartifact_path: \"plugins/src/parser/p.bin\"\nartifact_sha256: \"{p_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"raw-bytes-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val m_man = "schema_version: 1\nprovider_id: \"scv.model.source-file.v1\"\ndomain: \"source.bytes\"\nrole: \"model\"\nartifact_path: \"plugins/src/model/m.bin\"\nartifact_sha256: \"{m_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"raw-bytes-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val s_man = "schema_version: 1\nprovider_id: \"scv.solver.source-bytes.v1\"\ndomain: \"source.bytes\"\nrole: \"solver\"\nartifact_path: \"plugins/src/solver/s.bin\"\nartifact_sha256: \"{s_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"raw-bytes-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val lock = [
+        "schema_version: 1",
+        "providers |provider_id, domain, role, plugin_manifest, manifest_sha256, artifact_path, artifact_sha256, lock_digest, build_identity, abi_version, provider_schema, policy_revision, host_capability|",
+        "    \"scv.parser.raw-bytes.v1\", \"source.bytes\", \"parser\", \"plugins/src/parser/plugin.sdn\", \"{sha256_u8_hex(p_man.bytes())}\", \"plugins/src/parser/p.bin\", \"{p_sha}\", \"{p_sha}\", \"b1\", \"scv-provider-abi-v1\", \"raw-bytes-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.model.source-file.v1\", \"source.bytes\", \"model\", \"plugins/src/model/plugin.sdn\", \"{sha256_u8_hex(m_man.bytes())}\", \"plugins/src/model/m.bin\", \"{m_sha}\", \"{m_sha}\", \"b1\", \"scv-provider-abi-v1\", \"raw-bytes-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.solver.source-bytes.v1\", \"source.bytes\", \"solver\", \"plugins/src/solver/plugin.sdn\", \"{sha256_u8_hex(s_man.bytes())}\", \"plugins/src/solver/s.bin\", \"{s_sha}\", \"{s_sha}\", \"b1\", \"scv-provider-abi-v1\", \"raw-bytes-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\""
+    ].join("\n") + "\n"
+    expect(file_write_bytes(root + "/plugins/src/parser/plugin.sdn", p_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/src/model/plugin.sdn", m_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/src/solver/plugin.sdn", s_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/src/parser/p.bin", p_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/src/model/m.bin", m_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/src/solver/s.bin", s_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/config/scv-providers.lock.sdn", lock.bytes())).to_equal(true)
+    (root, sha256_u8_hex(lock.bytes()), p_sha, m_sha, s_sha)
 
 describe "Reviewed source built-in through the shared solver host":
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure moves carry matching base/side byte digests and file UIDs; direct built-in results remain unqualified until validated.)
     it "combines an exact evidenced move with an independent body edit as a draft":
-        step("setup")
+        # @req SCVN-S02
+        # @req SCVN-P01
+        # @req AT-S01
+        step("Setup source merge fixture and freeze candidate request under accepted policy")
         val input = setup_scv_fixture()
-        step("capture")
         val request = freeze_scv_candidate(input)
         val policy = setup_scv_policy(request.binding)
-        step("exercise")
+
+        step("Exercise solve_source_v1 and collect typed host evidence")
         val solved = exercise_scv_operation(request, policy, input)
-        step("evidence")
         val evidence = collect_scv_evidence(solved)
-        step("assert")
+
+        step("Verify unqualified draft proposal, exact subject binding, byte preservation, and cold/warm equivalence")
         expect(evidence.status).to_equal("needs_inputs")
         expect(evidence.execution_status).to_equal("unqualified-builtin-execution")
         expect(evidence.complete_proposal).to_equal(false)
@@ -30,28 +136,60 @@ describe "Reviewed source built-in through the shared solver host":
         check_expected_conflicts(evidence, [])
         check_cold_warm_equivalence(request, policy, input)
 
+        val trace = protocol_trace(
+            "scv-solver",
+            "host-direct-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "host-direct-1", "dir-1",
+                "SOLVE/1.0 {evidence.status}\r\nExecution-Status: {evidence.execution_status}\r\nValidation-Status: {evidence.validation_status}\r\nComplete-Proposal: {evidence.complete_proposal}\r\n\r\n{solved.candidate.unwrap().path}\r\n",
+                "scv.solver.host.direct/1")]
+        )
+        val ev = trace_to_evidence(trace, "scv.solver.host.direct/1")
+        val spec = oracle_spec(
+            "scv.solver.host.direct/1",
+            [
+                check_exact("response.start_line", "SOLVE/1.0 needs_inputs"),
+                check_exact("response.headers.execution-status", "unqualified-builtin-execution"),
+                check_exact("response.headers.validation-status", "external-validation-required"),
+                check_exact("response.headers.complete-proposal", "false"),
+                check_exact("response.body.lines", "src/new.spl")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Resolve SOURCE_BYTE_CONFLICT manually before invoking validated promotion.)
     it "preserves both incompatible byte edits as a typed source conflict":
-        step("setup")
+        # @req SCVN-P05
+        # @req AT-S02
+        step("Create incompatible byte edits on left and right branches")
         var input = setup_scv_fixture()
         input.left.bytes = [108u8]
         input.moves[0].expected_side_bytes_digest = sha256_u8_hex(input.left.bytes)
         val request = freeze_scv_candidate(input)
+
+        step("Solve and verify SOURCE_BYTE_CONFLICT preserves both inputs")
         val solved = solve_source_v1(request, setup_scv_policy(request.binding), input)
-        step("assert")
         check_expected_conflicts(solved.result, ["SOURCE_BYTE_CONFLICT"])
         expect(solved.inputs.left.bytes).to_equal([108u8])
         expect(solved.inputs.right.bytes).to_equal(input.right.bytes)
         expect(solved.result.conflicts[0].input_key).to_equal(solved.result.input_binding_key)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Empty or non-UTF8 payloads remain valid raw bytes under source.bytes without making a language-parse claim.)
     it "retains empty and invalid byte sequences without making an AST claim":
-        step("setup")
+        # @req SCVN-O01
+        # @req AT-S06
+        step("Run source.bytes solver on empty and non-UTF8 byte payloads")
         var input = setup_scv_fixture()
         input.right.bytes = []
         var request = freeze_scv_candidate(input)
         var solved = solve_source_v1(request, setup_scv_policy(request.binding), input)
-        step("assert")
         check_byte_preservation(solved, input, [])
         expect(solved.result.status).to_equal("needs_inputs")
+
+        step("Verify non-UTF8 bytes survive verbatim and language-parse check stays unavailable")
         input.right.bytes = [0u8, 255u8, 254u8]
         request = freeze_scv_candidate(input)
         solved = solve_source_v1(request, setup_scv_policy(request.binding), input)
@@ -59,62 +197,90 @@ describe "Reviewed source built-in through the shared solver host":
         expect(solved.result.required_checks[6].check_id).to_equal("source.bytes:language-parse")
         expect(solved.result.required_checks[6].required_producer_id).to_equal("unavailable:source.bytes:language-parse")
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Re-freeze input model digests whenever input bytes change.)
     it "binds actual bytes before giving an outcome a reusable cache key":
-        step("setup")
+        # @req SCVN-P03
+        # @req AT-P05
+        step("Mutate input bytes after freezing the candidate request")
         var input = setup_scv_fixture()
         val request = freeze_scv_candidate(input)
         val policy = setup_scv_policy(request.binding)
         input.right.bytes = [0u8]
+
+        step("Verify the host fails the mismatched byte binding with no deterministic key")
         val solved = solve_source_v1(request, policy, input)
-        step("assert")
         expect(solved.result.status).to_equal("failed")
         expect(solved.result.deterministic_result_key).to_equal("")
         expect(solved.candidate).to_be_nil()
         expect(solved.inputs.right.bytes).to_equal([0u8])
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Policy revision edits must be approved by the parent Publisher under the previous accepted policy.)
     it "cannot approve a candidate policy or provider edit through the request":
-        step("setup")
+        # @req SCVN-C03
+        # @req AT-C04
+        step("Submit a request claiming a candidate self-approved policy revision")
         val input = setup_scv_fixture()
         var request = freeze_scv_candidate(input)
         val accepted = setup_scv_policy(request.binding)
         request.binding.policy_revision = "candidate-self-approved-policy"
+
+        step("Verify the host rejects the unauthorized policy edit")
         val solved = solve_source_v1(request, accepted, input)
-        step("assert")
         expect(solved.result.status).to_equal("failed")
         expect(solved.candidate).to_be_nil()
         expect(solved.result.required_checks.len()).to_equal(10)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Supply matching accepted parser/solver lock digests from scv-providers.lock.sdn.)
     it "retains the old accepted provider pins when a request substitutes an artifact":
-        step("Freeze a source proposal under the accepted policy")
+        # @req SCVN-C04
+        # @req AT-C04
+        step("Freeze a source proposal under the accepted policy and substitute parser_lock_digest")
         val input = setup_scv_fixture()
         val request = freeze_scv_candidate(input)
         val accepted = setup_scv_policy(request.binding)
-        step("Replace the request parser artifact pin")
         var substituted = request
         substituted.binding.parser_lock_digest = "replaced-artifact-pin"
+
+        step("Verify the host refuses candidate generation and requests trusted inputs")
         val solved = solve_source_v1(substituted, accepted, input)
-        step("Check that the host requests trusted provider inputs")
         expect(solved.result.status).to_equal("needs_inputs")
         expect(solved.result.execution_status).to_equal("unqualified-builtin-execution")
         expect(solved.result.deterministic_result_key).to_equal("")
         expect(solved.result.complete_proposal).to_equal(false)
         expect(solved.candidate).to_be_nil()
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Execute solve_registered_validated_v1 to obtain real validator receipts.)
     it "keeps host validators separate from solver output and incomplete until validation runs":
-        step("Build a source proposal with an old-policy validator pin")
+        # @req SCVN-P04
+        # @req AT-P06
+        step("Build a source proposal with an unattested validator declaration in policy")
         val input = setup_scv_fixture()
         val request = freeze_scv_candidate(input)
         var policy = setup_scv_policy(request.binding)
         policy.validators = [ValidatorProvider(provider_id: "scv.validator.source.bytes.language-parse", lock_digest: "unattested-validator-pin")]
+
+        step("Verify solver output stays incomplete and requires external validation")
         val solved = solve_source_v1(request, policy, input)
-        step("Check that a validator declaration does not complete validation")
         expect(solved.result.status).to_equal("needs_inputs")
         expect(solved.result.validation_status).to_equal("external-validation-required")
         expect(solved.result.complete_proposal).to_equal(false)
         expect(solved.result.deterministic_result_key).to_equal("")
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Non-cryptographic or malformed lock digests never qualify execution.)
     it "does not treat matching arbitrary malformed or nonsecure pins as an executing artifact":
-        step("setup")
+        # @req SCVN-H01
+        # @req AT-P06
+        step("Test arbitrary, malformed, and md5 lock strings in direct host execution")
         val input = setup_scv_fixture()
         for pin in ["arbitrary-label", "sha256:malformed", "md5:00000000000000000000000000000000"]:
             var request = freeze_scv_candidate(input)
@@ -122,27 +288,37 @@ describe "Reviewed source built-in through the shared solver host":
             request.binding.solver_lock_digest = pin
             val policy = setup_scv_policy(request.binding)
             val solved = solve_source_v1(request, policy, input)
-            step("assert")
             expect(solved.result.status).to_equal("needs_inputs")
             expect(solved.result.execution_status).to_equal("unqualified-builtin-execution")
             expect(solved.result.deterministic_result_key).to_equal("")
             expect(solved.result.complete_proposal).to_equal(false)
             check_byte_preservation(solved, input, input.right.bytes)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Only registered built-in or attested sandboxed providers are permitted.)
     it "refuses unsupported third-party providers without implying isolation":
-        step("setup")
+        # @req SCVN-P01
+        # @req AT-P01
+        step("Request an unsupported third-party native solver provider")
         val input = setup_scv_fixture()
         val request = freeze_scv_candidate(input)
         var policy = setup_scv_policy(request.binding)
         policy.solver.provider_id = "thirdparty.native.solver"
+
+        step("Verify unsupported status and intact base bytes")
         val solved = solve_source_v1(request, policy, input)
-        step("assert")
         expect(solved.result.status).to_equal("unsupported")
         expect(solved.candidate).to_be_nil()
         expect(solved.inputs.base.bytes).to_equal(input.base.bytes)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Re-capture move evidence with matching base/side SHA-256, path, file UID, and revision.)
     it "rejects moves with stale byte, path, identity or revision preconditions":
-        step("setup")
+        # @req SCVN-S02
+        # @req AT-S01
+        step("Invalidate each move precondition field in turn and verify SOURCE_MOVE_EVIDENCE_REQUIRED")
         for field in ["byte", "path", "identity", "revision"]:
             var input = setup_scv_fixture()
             if field == "byte": input.moves[0].expected_base_bytes_digest = "stale"
@@ -151,11 +327,15 @@ describe "Reviewed source built-in through the shared solver host":
             else: input.moves[0].base_revision = "stale-revision"
             val request = freeze_scv_candidate(input)
             val solved = solve_source_v1(request, setup_scv_policy(request.binding), input)
-            step("assert")
             check_expected_conflicts(solved.result, ["SOURCE_MOVE_EVIDENCE_REQUIRED"])
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(File copies must allocate distinct file_uid identities and never emit move evidence.)
     it "gives copies distinct identity and never aligns them as an evidenced move":
-        step("setup")
+        # @req SCVN-S02
+        # @req AT-S02
+        step("Create a distinct copy proposal and verify SOURCE_IDENTITY_MISMATCH on merge")
         var input = setup_scv_fixture()
         val copied = source_copy_proposal_v1(input.base, "copy-B", "src/copy.spl").unwrap()
         expect(copied.file_uid).to_equal("copy-B")
@@ -164,11 +344,15 @@ describe "Reviewed source built-in through the shared solver host":
         input.left = copied
         val request = freeze_scv_candidate(input)
         val solved = solve_source_v1(request, setup_scv_policy(request.binding), input)
-        step("assert")
         check_expected_conflicts(solved.result, ["SOURCE_IDENTITY_MISMATCH"])
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Cancelled and resource-limited runs retain inputs without emitting reusable cache keys.)
     it "preserves inputs on cancellation and logical or payload resource refusal":
-        step("setup")
+        # @req SCVN-P02
+        # @req AT-P03
+        step("Drive cancelled, zero work budget, and zero memory budget refusals")
         val input = setup_scv_fixture()
         var request = freeze_scv_candidate(input)
         val policy = setup_scv_policy(request.binding)
@@ -180,15 +364,21 @@ describe "Reviewed source built-in through the shared solver host":
         request.logical_work_budget = 1000000
         request.memory_budget = 0
         val memory = solve_source_v1(request, policy, input)
-        step("assert")
+
+        step("Verify explicit non-success statuses and retained input bytes")
         expect(cancelled.result.status).to_equal("cancelled")
         expect(limited.result.status).to_equal("resource_limited")
         expect(memory.result.status).to_equal("resource_limited")
         expect(cancelled.inputs.right.bytes).to_equal(input.right.bytes)
         expect(limited.result.deterministic_result_key).to_equal("")
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Every binding field change must produce a distinct solver_result_key_v1.)
     it "changes cache keys for accepted routing schema policy and producer pins":
-        step("setup")
+        # @req SCVN-P03
+        # @req AT-C05
+        step("Perturb each binding dimension and verify solver_result_key_v1 changes")
         val request = freeze_scv_candidate(setup_scv_fixture())
         val policy = setup_scv_policy(request.binding)
         val key = solver_result_key_v1(request, policy)
@@ -203,11 +393,15 @@ describe "Reviewed source built-in through the shared solver host":
             elif field == "profile": changed.binding.profile_digest = "profile-B"
             elif field == "config": changed.binding.configuration_digest = "config-B"
             else: changed.binding.authorization_scope = "scope-B"
-            step("assert")
             expect(solver_result_key_v1(changed, pinned) == key).to_equal(false)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Bound request and path metadata before hashing large strings.)
     it "refuses oversized metadata before hashing even when raw contents are empty":
-        step("setup")
+        # @req SCVN-P02
+        # @req AT-P03
+        step("Submit oversized path and routing_revision strings with empty byte payloads")
         var input = setup_scv_fixture()
         val request = freeze_scv_candidate(input)
         val policy = setup_scv_policy(request.binding)
@@ -215,8 +409,9 @@ describe "Reviewed source built-in through the shared solver host":
         input.left.bytes = []
         input.right.bytes = []
         input.base.path = "p".repeat(20000)
+
+        step("Verify pre-hash resource_limited refusal")
         val solved = solve_source_v1(request, policy, input)
-        step("assert")
         expect(solved.result.status).to_equal("resource_limited")
         expect(solved.result.deterministic_result_key).to_equal("")
         expect(solved.candidate).to_be_nil()
@@ -225,23 +420,107 @@ describe "Reviewed source built-in through the shared solver host":
         malicious.binding.routing_revision = "r".repeat(20000)
         expect(solve_source_v1(malicious, policy, setup_scv_fixture()).result.status).to_equal("resource_limited")
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Budget charging must saturate/fail closed without i64 wraparound.)
     it "charges aggregate metadata without arithmetic overflow":
-        step("setup")
+        # @req SCVN-P02
+        # @req AT-P03
+        step("Charge budget near i64 max and verify overflow fails closed")
         val budget = SolverBudgetV1(limit: 9223372036854775807, spent: 9223372036854775800, limited: false)
-        step("assert")
         val refused = solver_budget_charge_v1(budget, 100)
         expect(refused.limited).to_equal(true)
         expect(refused.spent).to_equal(budget.spent)
         expect(solver_budget_charge_v1(SolverBudgetV1(limit: 100, spent: 0, limited: false), 9223372036854775807).limited).to_equal(true)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Split overlapping read/write byte intervals before composing solver plans.)
     it "composes disjoint plans in accepted order and rejects overlapping effects":
-        step("setup")
+        # @req SCVN-P03
+        # @req AT-P04
+        step("Compose two disjoint plans and reject a third plan whose read range overlaps")
         val first = SolverAccessV1(domain: "source.bytes", object_id: "file-A", start_byte: 0, end_byte: 2, whole_object: false)
         val disjoint = SolverAccessV1(domain: "source.bytes", object_id: "file-A", start_byte: 3, end_byte: 4, whole_object: false)
         val overlap = SolverAccessV1(domain: "source.bytes", object_id: "file-A", start_byte: 1, end_byte: 3, whole_object: false)
         val one = SolverPlanAccessV1(plan_id: "first", reads: [], writes: [first])
         val two = SolverPlanAccessV1(plan_id: "second", reads: [], writes: [disjoint])
         val bad = SolverPlanAccessV1(plan_id: "overlap", reads: [overlap], writes: [])
-        step("assert")
         expect(solver_compose_disjoint_v1([one, two]).unwrap()).to_equal(["first", "second"])
         expect(solver_compose_disjoint_v1([one, bad]).is_err()).to_equal(true)
+
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Verify config/scv-providers.lock.sdn SHA-256 and artifact digests match before running solve_registered_validated_v1.)
+    it "executes registered source proposal and attested domain validators through solve_registered_validated_v1":
+        # @req SCVN-P04
+        # @req AT-P06
+        step("Provision a pinned source.bytes provider lockfile and manifests on disk")
+        val (root, lock_sha, p_sha, m_sha, s_sha) = setup_registered_source_lock_v1("policy-reg-1")
+        val lock_path = root + "/config/scv-providers.lock.sdn"
+        val lock_cap = capture_file(lock_path)
+        val lock_ev = file_capture_to_evidence(lock_cap, "scv.solver.lock")
+        expect(lock_ev.parse_ok).to_equal(true)
+
+        step("Run solve_registered_source_v1 and verify candidate synthesis stays unqualified")
+        val input = setup_scv_fixture()
+        var req = freeze_scv_candidate(input)
+        req.binding.policy_revision = "policy-reg-1"
+        req.binding.parser_lock_digest = p_sha
+        req.binding.solver_lock_digest = s_sha
+        req.binding.configuration_digest = lock_sha
+        var pol = setup_scv_policy(req.binding)
+        pol.model.lock_digest = m_sha
+        val limits = sdn_strict_limits_v1()
+
+        val reg_solved = solve_registered_source_v1(root, lock_sha, req, pol, input, limits)
+        expect(reg_solved.result.status).to_equal("needs_inputs")
+        expect(reg_solved.result.complete_proposal).to_equal(false)
+        expect(reg_solved.candidate.is_some()).to_equal(true)
+
+        step("Execute solve_registered_validated_v1 on the valid candidate and capture closed protocol evidence")
+        val cand_bytes = reg_solved.candidate.unwrap().bytes
+        var cand_text = ""
+        for b in cand_bytes:
+            cand_text = cand_text + char_from_code(b as i64)
+        val validated = solve_registered_validated_v1(root, lock_sha, req, pol, "fn\n", cand_text, [], limits)
+        expect(validated.status).to_equal("proposed")
+        expect(validated.complete_proposal).to_equal(true)
+        expect(validated.validation_status).to_equal("validated")
+        expect(validated.execution_status).to_equal("registered-validated-v1")
+        expect(validated.deterministic_result_key.len()).to_equal(64)
+        expect(validated.required_checks.len()).to_equal(3)
+
+        step("Verify wrong lock SHA-256 and empty candidate fail closed without deterministic_result_key")
+        val bad_lock = solve_registered_validated_v1(root, "0".repeat(64), req, pol, "fn\n", cand_text, [], limits)
+        expect(bad_lock.status).to_equal("needs_inputs")
+        expect(bad_lock.complete_proposal).to_equal(false)
+        expect(bad_lock.deterministic_result_key).to_equal("")
+
+        val conflict_cand = solve_registered_validated_v1(root, lock_sha, req, pol, "fn\n", "<<<<<<< left\n", [], limits)
+        expect(conflict_cand.status).to_equal("conflicted")
+        expect(conflict_cand.complete_proposal).to_equal(false)
+        expect(conflict_cand.deterministic_result_key).to_equal("")
+        expect(conflict_cand.conflicts[0].code).to_equal("VALIDATOR_FAILED:source.bytes:exact-byte-reconstruction")
+
+        val trace = protocol_trace(
+            "scv-solver",
+            "validated-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "validated-1", "val-1",
+                "VALIDATE/1.0 {validated.status}\r\nValidation-Status: {validated.validation_status}\r\nExecution-Status: {validated.execution_status}\r\nComplete-Proposal: {validated.complete_proposal}\r\nDet-Key: {validated.deterministic_result_key}\r\n\r\n{validated.required_checks.len()}\r\n",
+                "scv.solver.validated/1")]
+        )
+        val ev = trace_to_evidence(trace, "scv.solver.validated/1")
+        val spec = oracle_spec(
+            "scv.solver.validated/1",
+            [
+                check_exact("response.start_line", "VALIDATE/1.0 proposed"),
+                check_exact("response.headers.validation-status", "validated"),
+                check_exact("response.headers.execution-status", "registered-validated-v1"),
+                check_exact("response.headers.complete-proposal", "true"),
+                check_full_pattern("response.headers.det-key", "hex:64"),
+                check_exact("response.body.lines", "3")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)

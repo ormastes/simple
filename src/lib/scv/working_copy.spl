@@ -1,12 +1,15 @@
 # SCV working-copy scan, status, log, and snapshot.
 
-use app.io.mod (file_exists, file_read, file_size, file_modified_time, dir_walk)
+use app.io.mod (file_exists, file_read, file_size, file_modified_time, dir_walk, is_dir)
 use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
 use std.scv.core.{scv_rel_path, scv_is_repo_path, scv_status_index_path, scv_object_path, scv_state_private, scv_line_set_contains, scv_worktree_path_safe}
 use std.scv.core.{scv_bookmarks_path}
 use std.scv.store.{scv_repo_exists, scv_current_op, scv_read_workspace_commit, scv_workspace_parent_error, scv_write_tree_object, scv_write_commit, scv_write_commit_carry, scv_fault_exit, scv_write_operation, scv_write_text, scv_content_id_for_file, scv_commit_tree, scv_commit_state, scv_commit_change, scv_object_field}
 use std.scv.journal.{scv_wal_recover, scv_wal_begin, scv_wal_commit, scv_journal_record_event}
 use std.scv.file_buffer.{scv_file_buffer_read, scv_file_buffer_write_objects}
+use std.scv.worktree_index.{ScvWtEntry, ScvWtIndex, scv_wtindex_new, scv_wtindex_upsert, scv_wtindex_get, scv_wtindex_save, scv_wtindex_path, scv_wtindex_load_checked}
+use std.scv.warm_status.{scv_warm_status_reconcile}
+use std.scv.bulk_update.{scv_bulk_read_state, scv_bulk_generation_matches}
 
 fn scv_should_skip(root: text, path: text) -> bool:
     val rel = scv_rel_path(root, path)
@@ -102,6 +105,25 @@ fn scv_snapshot(root: text) -> text:
         return "ERROR cannot commit snapshot WAL\n"
     if not scv_journal_record_event(root, op, "snapshot", commit, tree):
         return "ERROR cannot record snapshot event\n"
+    val (bulk_gen, bulk_active) = scv_bulk_read_state(root)
+    val sync_gen = if not bulk_active and bulk_gen >= 0: bulk_gen else: 0
+    var wt_idx = ScvWtIndex(dirty_generation: sync_gen, ignore_generation: 0, entries: [])
+    var clock: i64 = 1
+    for line in sorted:
+        val parts = line.split("|")
+        if parts.len() >= 5:
+            val r = parts[0]
+            val fid = parts[1]
+            val chk = parts[2]
+            val sz = parts[3].to_i64() ?? 0
+            val mt_ms = (parts[4].to_i64() ?? 0) * 1000
+            wt_idx = scv_wtindex_upsert(wt_idx, ScvWtEntry(
+                path: r, mode: 420, size: sz, mtime_ms: mt_ms, ctime_ms: mt_ms,
+                worktree_content_id: chk, repository_content_id: chk, file_id: fid,
+                clock: clock, dirty_gen: sync_gen, ignore_gen: 0
+            ))
+            clock = clock + 1
+    val _wt_saved = scv_wtindex_save(scv_wtindex_path(root), wt_idx)
     "snapshot {commit} {op}\n"
 
 fn scv_auto_snapshot(root: text) -> text:
@@ -134,27 +156,57 @@ fn scv_watch(root: text, iterations: i64, poll_ms: i64) -> text:
                 thread_sleep_ms(poll_ms)
     rows.join("")
 
-fn scv_status(root: text) -> text:
-    if not scv_repo_exists(root):
-        return "ERROR repository not initialized\n"
-    val old_index = if file_exists(scv_status_index_path(root)): file_read(scv_status_index_path(root)) else: ""
+fn _scv_warm_index_matches_status_index(root: text, idx: ScvWtIndex, old_index: text) -> bool:
+    for e in idx.entries:
+        val old_line = scv_line_for_path(old_index, e.path)
+        if old_line == "":
+            if e.repository_content_id != "":
+                return false
+        else:
+            if e.repository_content_id != scv_line_chunk(old_line):
+                return false
+    for line in old_index.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() == 0:
+            continue
+        val rel = parts[0]
+        val e = scv_wtindex_get(idx, rel)
+        if e.path == "" and file_exists("{root}/{rel}"):
+            return false
+    true
+
+fn _scv_status_full_walk_and_refresh(root: text, old_index: text) -> text:
     var out = ""
     var seen = ""
+    val (bulk_gen, bulk_active) = scv_bulk_read_state(root)
+    val sync_gen = if not bulk_active and bulk_gen >= 0: bulk_gen else: 0
+    var wt_idx = ScvWtIndex(dirty_generation: sync_gen, ignore_generation: 0, entries: [])
+    var clock: i64 = 1
     for path in dir_walk(root):
-        if scv_should_skip(root, path):
+        if is_dir(path) or scv_should_skip(root, path):
             continue
         val rel = scv_rel_path(root, path)
         seen = seen + rel + "\n"
         val old_line = scv_line_for_path(old_index, rel)
+        val old_chunk = if old_line == "": "" else: scv_line_chunk(old_line)
+        val new_chunk = match scv_content_id_for_file(path):
+            Ok(id): id
+            Err(error): return error
         if old_line == "":
             out = out + "A {rel}\n"
-        else:
-            val old_chunk = scv_line_chunk(old_line)
-            val new_chunk = match scv_content_id_for_file(path):
-                Ok(id): id
-                Err(error): return error
-            if old_chunk != new_chunk:
-                out = out + "M {rel}\n"
+        elif old_chunk != new_chunk:
+            out = out + "M {rel}\n"
+        val sz = file_size(path)
+        val mt_ms = file_modified_time(path) * 1000
+        wt_idx = scv_wtindex_upsert(wt_idx, ScvWtEntry(
+            path: rel, mode: 420, size: sz, mtime_ms: mt_ms, ctime_ms: mt_ms,
+            worktree_content_id: new_chunk, repository_content_id: old_chunk, file_id: "",
+            clock: clock, dirty_gen: sync_gen, ignore_gen: 0
+        ))
+        clock = clock + 1
     for line in old_index.split("\n"):
         val trimmed = line.trim()
         if trimmed == "":
@@ -163,10 +215,45 @@ fn scv_status(root: text) -> text:
         val rel = parts[0]
         if not scv_line_set_contains(seen, rel):
             out = out + "D {rel}\n"
+    if not bulk_active and bulk_gen >= 0:
+        val _saved = scv_wtindex_save(scv_wtindex_path(root), wt_idx)
     if out == "":
         "clean\n"
     else:
         out
+
+pub fn scv_status_fast(root: text) -> text:
+    if not scv_repo_exists(root):
+        return "ERROR repository not initialized\n"
+    val old_index = if file_exists(scv_status_index_path(root)): file_read(scv_status_index_path(root)) else: ""
+    val (idx_ok, idx) = scv_wtindex_load_checked(scv_wtindex_path(root))
+    if not idx_ok or not scv_bulk_generation_matches(root, idx) or not _scv_warm_index_matches_status_index(root, idx, old_index):
+        return _scv_status_full_walk_and_refresh(root, old_index)
+    val res = scv_warm_status_reconcile(root, idx)
+    if res.io.content_reads > 0 or res.lines.len() > 0:
+        val _saved = scv_wtindex_save(scv_wtindex_path(root), res.index)
+    var out = ""
+    for e in res.index.entries:
+        val old_line = scv_line_for_path(old_index, e.path)
+        if old_line == "":
+            out = out + "A {e.path}\n"
+        elif e.worktree_content_id != scv_line_chunk(old_line):
+            out = out + "M {e.path}\n"
+    for line in old_index.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        val rel = parts[0]
+        if scv_wtindex_get(res.index, rel).path == "":
+            out = out + "D {rel}\n"
+    if out == "":
+        "clean\n"
+    else:
+        out
+
+fn scv_status(root: text) -> text:
+    scv_status_fast(root)
 
 fn scv_log(root: text) -> text:
     val commit = scv_read_workspace_commit(root)

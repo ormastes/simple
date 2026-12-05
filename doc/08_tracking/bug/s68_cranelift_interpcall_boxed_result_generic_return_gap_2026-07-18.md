@@ -137,3 +137,13 @@ correct handle. JIT probe (Dict-, struct- and Option-returning fns with
 (`len=3 has=true b=2 / px=20 / o=5`). The remaining lane is seed
 `--native --backend=cranelift` hybrid AOT, which is not a bootstrap lane.
 Re-scoped to P3 non-bootstrap; close when that lane is retired.
+
+## Tip Re-verification & Closure (2026-11-29, p3-sweep2o)
+
+- Confirmed stale/resolved at tip (`ded8ea49b58`):
+  - `src/compiler_rust/compiler/src/compilability.rs::return_type_keeps_boxed` covers `Tuple`, `Array`, `text`/`str`/`string`/`String`/`Str`, `Dict`, `Map`, `Set`, `List`, `Option`, `Result`, `Optional`, and `Capability`.
+  - `src/compiler_rust/compiler/src/runtime_bridge.rs::value_to_runtime` marshals `Dict`/`FrozenDict`, `Enum` (`Option`/`Result`/user enums), `Object` (structs via `object_bridge`), `ClassInstance` (classes via `object_bridge`), `Tuple`, `Array`, and `Str`.
+  - `cargo test --release -p simple-compiler -j 2 --lib runtime_bridge::tests`: `32 passed; 0 failed`.
+  - `cargo test --release -p simple-compiler -j 2 --lib dict_returning_function_with_try_operator_still_routes_through_interp_call`: `1 passed; 0 failed`.
+  - Differential probe (`@id_dec`-forced `InterpCall` returning `Dict`, `Pair`, `Box<i64>`, `i64?`, and `MaybeNum`) under `SIMPLE_JIT_STRICT=1` vs `SIMPLE_EXECUTION_MODE=interpret` (`p3-wb-target/release/simple.exe`): identical output (`dict_len=2 a=11`, `pair=15,25`, `box=105`, `opt=10`, `enum=10`).
+  - Standalone `--native --backend=cranelift` has no embedded interpreter and now rejects non-compilable functions loudly (`pipeline/execution.rs:1167-1220`). Closed as stale.

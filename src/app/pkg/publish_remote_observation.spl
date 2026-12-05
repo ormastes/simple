@@ -1,0 +1,114 @@
+# Pure comparisons of independently collected, authenticated provider responses.
+# Public values are not provenance. Collector must bind each response to the
+# requested GitHub endpoint, apply bounded strict JSON parsing and freshness.
+use app.pkg.publish_request_review.{ReviewedPackageReleaseProposalV1, TrustedGithubPublisherEvidenceV1}
+use app.pkg.publish_submission.{validate_publication_github_location}
+use std.common.json.value.{JsonValue, json_value_field, json_value_as_text, json_value_as_bool}
+use app.pkg.register.{registration_component}
+
+pub struct MatchedGithubReleaseObservationV1:
+    request_id: text
+    approved_source_commit: text
+    @allow(primitive_api) # reason: stable GitHub provider resource identifiers, not package identity
+    release_id: i64
+    @allow(primitive_api) # reason: stable GitHub provider asset identifier, not package identity
+    asset_id: i64
+    evidence_needed: [text]
+
+fn _remote_text(value: JsonValue, key: text) -> Result<text, text>:
+    val field = json_value_as_text(json_value_field(value, key)) ?? ""
+    if field == "" or field.byte_len() > 2048: return Err("Missing or oversized GitHub observation field: " + key)
+    Ok(field)
+
+@allow(primitive_api) # reason: exact REST resource IDs and asset byte lengths
+fn _remote_positive(value: JsonValue, key: text) -> Result<i64, text>:
+    match json_value_field(value, key):
+        case JsonValue.Int(field):
+            if field > 0: return Ok(field)
+        case _: ()
+    Err("Missing exact positive GitHub observation integer: " + key)
+
+fn _remote_git_sha(sha: text) -> Result<(), text>:
+    if (sha.byte_len() != 40 and sha.byte_len() != 64) or not registration_component(sha, "0123456789abcdef", 64):
+        return Err("Invalid exact Git object ID")
+    Ok(())
+
+# Supports a lightweight ref or up to eight explicitly observed annotated-tag
+# objects. Every link must match its requested SHA and same repository API URL.
+fn _remote_tag_commit(api: text, tag: text, reference: JsonValue, tags: [JsonValue]) -> Result<text, text>:
+    if tags.len() > 8: return Err("Annotated tag observation depth exceeded")
+    if _remote_text(reference, "ref")? != "refs/tags/" + tag or
+            _remote_text(reference, "url")? != api + "/git/refs/tags/" + tag:
+        return Err("Git reference differs from exact requested repository/tag")
+    var object = json_value_field(reference, "object")
+    var index = 0
+    while true:
+        val sha = _remote_text(object, "sha")?
+        _remote_git_sha(sha)?
+        val kind = _remote_text(object, "type")?
+        if kind == "commit":
+            if index != tags.len() or _remote_text(object, "url")? != api + "/git/commits/" + sha:
+                return Err("Unexpected tag observations or foreign commit URL")
+            return Ok(sha)
+        if kind != "tag" or index >= tags.len() or _remote_text(object, "url")? != api + "/git/tags/" + sha:
+            return Err("Missing or unsupported exact tag observation")
+        val observed = tags[index]
+        if _remote_text(observed, "sha")? != sha or _remote_text(observed, "url")? != api + "/git/tags/" + sha:
+            return Err("Annotated tag object differs from reference")
+        if index == 0 and _remote_text(observed, "tag")? != tag:
+            return Err("Annotated tag name differs from requested tag")
+        object = json_value_field(observed, "object")
+        index = index + 1
+
+pub fn validate_github_release_observations_v1(reviewed: ReviewedPackageReleaseProposalV1,
+        binding: TrustedGithubPublisherEvidenceV1, approved_source_commit: text,
+        repository: JsonValue, release: JsonValue, reference: JsonValue,
+        annotated_tags: [JsonValue]) -> Result<MatchedGithubReleaseObservationV1, text>:
+    _remote_git_sha(approved_source_commit)?
+    validate_publication_github_location(reviewed.repository, reviewed.tag, reviewed.asset_url)?
+    if binding.repository != reviewed.repository or binding.owner_id < 1 or binding.repository_id < 1:
+        return Err("Independent reviewed repository binding required")
+    if _remote_positive(repository, "id")? != binding.repository_id or
+            _remote_positive(json_value_field(repository, "owner"), "id")? != binding.owner_id or
+            _remote_text(repository, "html_url")? != binding.repository or _remote_text(repository, "visibility")? != "public":
+        return Err("Observed repository differs from stable reviewed binding")
+    val api = "https://api.github.com/repos/" + reviewed.repository.substring("https://github.com/".byte_len())
+    if _remote_text(repository, "url")? != api: return Err("Foreign repository API observation")
+    val release_id = _remote_positive(release, "id")?
+    if _remote_text(release, "url")? != api + "/releases/{release_id}" or
+            _remote_text(release, "tag_name")? != reviewed.tag or
+            _remote_text(release, "html_url")? != reviewed.repository + "/releases/tag/" + reviewed.tag:
+        return Err("Release differs from exact requested repository/tag")
+    match json_value_as_bool(json_value_field(release, "draft")):
+        case Some(false): ()
+        case _: return Err("A published release observation is required")
+    match json_value_as_bool(json_value_field(release, "immutable")):
+        case Some(true): ()
+        case _: return Err("Provider must explicitly report an immutable release")
+    _remote_text(release, "published_at")?
+    if _remote_tag_commit(api, reviewed.tag, reference, annotated_tags)? != approved_source_commit:
+        return Err("Exact tag commit differs from independently approved source")
+    val assets = match json_value_field(release, "assets"):
+        case JsonValue.Array(values): values
+        case _: return Err("Release requires an explicit asset list")
+    if assets.len() == 0 or assets.len() > 1000: return Err("Release asset observation limit exceeded")
+    var selected_id = 0
+    for asset in assets:
+        if _remote_text(asset, "browser_download_url")? == reviewed.asset_url:
+            if selected_id != 0: return Err("Duplicate requested asset observation")
+            val asset_id = _remote_positive(asset, "id")?
+            if _remote_text(asset, "url")? != api + "/releases/assets/{asset_id}":
+                return Err("Foreign release asset API observation")
+            val name = _remote_text(asset, "name")?
+            val url_parts = reviewed.asset_url.split("/")
+            if name != url_parts[url_parts.len() - 1] or _remote_text(asset, "state")? != "uploaded":
+                return Err("Release asset name or upload state differs")
+            if _remote_positive(asset, "size")? != reviewed.selection.artifact.length or
+                    _remote_text(asset, "digest")? != "sha256:" + reviewed.selection.artifact.sha256:
+                return Err("Provider asset size or SHA-256 differs from selected archive")
+            selected_id = asset_id
+    if selected_id == 0: return Err("Requested exact release asset is missing")
+    Ok(MatchedGithubReleaseObservationV1(request_id: reviewed.request_id, approved_source_commit: approved_source_commit,
+        release_id: release_id, asset_id: selected_id,
+        evidence_needed: ["downloaded_archive_and_sidecar_exact_bytes", "package_manifest_integrity_and_runtime_qualification",
+            "current_moderation_and_admission", "trusted_snapshot_signing_and_publication"]))

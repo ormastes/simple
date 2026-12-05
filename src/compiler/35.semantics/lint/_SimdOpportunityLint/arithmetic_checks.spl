@@ -1,6 +1,6 @@
 # SIMD opportunity lint - arithmetic and memcpy loop checks (L-SIMD-001..006).
 use compiler.semantics.lint.simd_opportunity_lint.*
-use compiler.semantics.lint._SimdOpportunityLint.loop_analysis.{_find_substr}
+use compiler.semantics.lint._SimdOpportunityLint.loop_analysis.{_find_substr, _SimdLoopSite, _collect_simd_loop_sites}
 # SIMD Opportunity Lint
 #
 # Source-level lint checks that detect scalar loops which could be
@@ -73,53 +73,47 @@ pub fn lint_simd_elementwise_add(source: text, path: text) -> [SimdOpportunityWa
     """Detect scalar element-wise add loops that could use FixedVec.add or ScalableVec.add."""
     var warnings: [SimdOpportunityWarning] = []
     val code_lines = iter_code_lines(source)
+    val sites = _collect_simd_loop_sites(code_lines, true)
 
-    var li = 0
-    while li < code_lines.len():
-        # WA-MIR-UNRESOLVED-slice: typed binding keeps CodeLine field types (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-        val cl: CodeLine = code_lines[li]
-        val t = cl.trimmed
+    var si = 0
+    while si < sites.len():
+        val site: _SimdLoopSite = sites[si]
+        val li = site.li
+        val lvar = site.lvar
+        val n = site.n
+        val indent = site.indent
+        val body = site.body
+        val add_pattern = (
+            _find_substr(body, "[{lvar}] = ") >= 0 and
+            _find_substr(body, "[{lvar}] + ") >= 0 and
+            not body.contains("- ") and
+            not body.contains("* ") and
+            not body.contains("/ ")
+        )
+        if add_pattern and _loop_body_is_safe(code_lines, li, indent):
+            # Extract array names from pattern: out[i] = a[i] + b[i]
+            val eq_idx = _find_substr(body, "[{lvar}] = ")
+            val out_arr = if eq_idx > 0: body.slice(0, eq_idx).trim() else: "out"
+            val use_scalable_hint = not _is_literal_lane_bound(n)
+            val hint = if use_scalable_hint:
+                "use FixedVec.add for fixed-width chunks, or ScalableVec.add when the loop bound is runtime-sized"
+            else:
+                "use FixedVec.add for this fixed-width lane count"
+            val fix = if use_scalable_hint:
+                "val {out_arr} = fixedvec_from_slice(a).add(fixedvec_from_slice(b)).to_array()  # ScalableVec variant fits runtime-sized bounds"
+            else:
+                "val {out_arr} = fixedvec_from_slice(a).add(fixedvec_from_slice(b)).to_array()"
+            warnings.push(SimdOpportunityWarning(
+                code: "L-SIMD-001",
+                severity: "info",
+                message: "scalar element-wise add loop over {n} elements can be SIMDified",
+                hint: hint,
+                fix: fix,
+                line_num: site.line_num,
+                file_path: path
+            ))
 
-        if not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t)):
-            val lvar = _extract_loop_var_generic(t)
-            val n = _extract_range_n_generic(t)
-            val indent = _loop_indent(cl.raw)
-
-            # Look for body line: out[i] = a[i] + b[i]
-            if li + 1 < code_lines.len():
-                # WA-MIR-UNRESOLVED-slice: typed binding (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-                val body: text = code_lines[li + 1].trimmed
-                val add_pattern = (
-                    _find_substr(body, "[{lvar}] = ") >= 0 and
-                    _find_substr(body, "[{lvar}] + ") >= 0 and
-                    not body.contains("- ") and
-                    not body.contains("* ") and
-                    not body.contains("/ ")
-                )
-                if add_pattern and _loop_body_is_safe(code_lines, li, indent):
-                    # Extract array names from pattern: out[i] = a[i] + b[i]
-                    val eq_idx = _find_substr(body, "[{lvar}] = ")
-                    val out_arr = if eq_idx > 0: body.slice(0, eq_idx).trim() else: "out"
-                    val use_scalable_hint = not _is_literal_lane_bound(n)
-                    val hint = if use_scalable_hint:
-                        "use FixedVec.add for fixed-width chunks, or ScalableVec.add when the loop bound is runtime-sized"
-                    else:
-                        "use FixedVec.add for this fixed-width lane count"
-                    val fix = if use_scalable_hint:
-                        "val {out_arr} = fixedvec_from_slice(a).add(fixedvec_from_slice(b)).to_array()  # ScalableVec variant fits runtime-sized bounds"
-                    else:
-                        "val {out_arr} = fixedvec_from_slice(a).add(fixedvec_from_slice(b)).to_array()"
-                    warnings.push(SimdOpportunityWarning(
-                        code: "L-SIMD-001",
-                        severity: "info",
-                        message: "scalar element-wise add loop over {n} elements can be SIMDified",
-                        hint: hint,
-                        fix: fix,
-                        line_num: cl.line_num,
-                        file_path: path
-                    ))
-
-        li = li + 1
+        si = si + 1
 
     warnings
 
@@ -143,7 +137,6 @@ pub fn lint_simd_reduce_sum(source: text, path: text) -> [SimdOpportunityWarning
 
     # Track last seen `var <name> = 0` declarations
     var last_accum_var = ""
-    var last_accum_line = 0
 
     var li = 0
     while li < code_lines.len():
@@ -153,16 +146,14 @@ pub fn lint_simd_reduce_sum(source: text, path: text) -> [SimdOpportunityWarning
 
         if not t.starts_with("#"):
             # Detect `var s = 0` accumulator pattern
-            if t.starts_with("var ") and (t.contains("= 0") or t.contains("= 0.0")):
+            if t.starts_with("var ") and t.contains("= 0"):
                 val rest = t.slice(4)
                 var name_end = 0
-                while name_end < rest.len():
-                    val ch = rest.slice(name_end, name_end + 1)
+                for ch in rest:
                     if ch == " " or ch == ":":
                         break
                     name_end = name_end + 1
                 last_accum_var = rest.slice(0, name_end)
-                last_accum_line = cl.line_num
 
             # Detect for-range or while-range loop following an accumulator var
             if (_is_for_range_loop(t) or _is_while_range_loop(t)) and last_accum_var.len() > 0:
@@ -228,49 +219,43 @@ pub fn lint_simd_xor_loop(source: text, path: text) -> [SimdOpportunityWarning]:
     """Detect byte-array XOR loops that could use FixedVec<u8>.xor."""
     var warnings: [SimdOpportunityWarning] = []
     val code_lines = iter_code_lines(source)
+    val sites = _collect_simd_loop_sites(code_lines, true)
 
-    var li = 0
-    while li < code_lines.len():
-        # WA-MIR-UNRESOLVED-slice: typed binding keeps CodeLine field types (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-        val cl: CodeLine = code_lines[li]
-        val t = cl.trimmed
+    var si = 0
+    while si < sites.len():
+        val site: _SimdLoopSite = sites[si]
+        val li = site.li
+        val lvar = site.lvar
+        val n = site.n
+        val indent = site.indent
+        val body = site.body
+        # Pattern: out[i] = a[i] ^ b[i]
+        val xor_pattern = (
+            _find_substr(body, "[{lvar}] = ") >= 0 and
+            _find_substr(body, "[{lvar}] ^ ") >= 0
+        )
+        # Also catch: out[i] = a[i] ^ key  (scalar XOR with constant)
+        val xor_scalar_pattern = (
+            _find_substr(body, "[{lvar}] = ") >= 0 and
+            body.contains(" ^ ")
+        )
 
-        if not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t)):
-            val lvar = _extract_loop_var_generic(t)
-            val n = _extract_range_n_generic(t)
-            val indent = _loop_indent(cl.raw)
+        if (xor_pattern or xor_scalar_pattern) and _loop_body_is_safe(code_lines, li, indent):
+            val fix_snippet = if xor_pattern:
+                "val out = fixedvec_from_slice(a).xor(fixedvec_from_slice(b)).to_array()  # use FixedVec<u8>(elements:a, lanes:16) for exactly 16 bytes"
+            else:
+                "val key_vec = FixedVec<u8>(elements: [key] * {n}, lanes: {n})\nval out = fixedvec_from_slice(a).xor(key_vec).to_array()"
+            warnings.push(SimdOpportunityWarning(
+                code: "L-SIMD-003",
+                severity: "warning",
+                message: "byte-array XOR loop over {n} elements is a hot SIMD opportunity",
+                hint: "XOR-cipher and hash kernels are canonical SIMD use cases — FixedVec<u8>.xor processes 16 bytes per vector op on SSE2+",
+                fix: fix_snippet,
+                line_num: site.line_num,
+                file_path: path
+            ))
 
-            if li + 1 < code_lines.len():
-                # WA-MIR-UNRESOLVED-slice: typed binding (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-                val body: text = code_lines[li + 1].trimmed
-                # Pattern: out[i] = a[i] ^ b[i]
-                val xor_pattern = (
-                    _find_substr(body, "[{lvar}] = ") >= 0 and
-                    _find_substr(body, "[{lvar}] ^ ") >= 0
-                )
-                # Also catch: out[i] = a[i] ^ key  (scalar XOR with constant)
-                val xor_scalar_pattern = (
-                    _find_substr(body, "[{lvar}] = ") >= 0 and
-                    body.contains(" ^ ") and
-                    not _find_substr(body, "[{lvar}] ^ ") >= 0
-                )
-
-                if (xor_pattern or xor_scalar_pattern) and _loop_body_is_safe(code_lines, li, indent):
-                    val fix_snippet = if xor_pattern:
-                        "val out = fixedvec_from_slice(a).xor(fixedvec_from_slice(b)).to_array()  # use FixedVec<u8>(elements:a, lanes:16) for exactly 16 bytes"
-                    else:
-                        "val key_vec = FixedVec<u8>(elements: [key] * {n}, lanes: {n})\nval out = fixedvec_from_slice(a).xor(key_vec).to_array()"
-                    warnings.push(SimdOpportunityWarning(
-                        code: "L-SIMD-003",
-                        severity: "warning",
-                        message: "byte-array XOR loop over {n} elements is a hot SIMD opportunity",
-                        hint: "XOR-cipher and hash kernels are canonical SIMD use cases — FixedVec<u8>.xor processes 16 bytes per vector op on SSE2+",
-                        fix: fix_snippet,
-                        line_num: cl.line_num,
-                        file_path: path
-                    ))
-
-        li = li + 1
+        si = si + 1
 
     warnings
 
@@ -291,46 +276,41 @@ pub fn lint_simd_elementwise_max(source: text, path: text) -> [SimdOpportunityWa
     """Detect scalar element-wise max loops that could use FixedVec.max."""
     var warnings: [SimdOpportunityWarning] = []
     val code_lines = iter_code_lines(source)
+    val sites = _collect_simd_loop_sites(code_lines, true)
 
-    var li = 0
-    while li < code_lines.len():
-        # WA-MIR-UNRESOLVED-slice: typed binding keeps CodeLine field types (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-        val cl: CodeLine = code_lines[li]
-        val t = cl.trimmed
+    var si = 0
+    while si < sites.len():
+        val site: _SimdLoopSite = sites[si]
+        val li = site.li
+        val lvar = site.lvar
+        val n = site.n
+        val indent = site.indent
+        val body = site.body
+        # Pattern 1: out[i] = max(a[i], b[i])  — using a global max() fn
+        # We specifically DO NOT flag this when max( has nested calls,
+        # but simple array-index args are fine.
+        val max_call_pattern = (
+            _find_substr(body, "[{lvar}] = max(") >= 0 and
+            body.ends_with(")")
+        )
+        # Pattern 2: out[i] = if a[i] > b[i]: a[i] else: b[i]
+        val max_ternary_pattern = (
+            _find_substr(body, "[{lvar}] = if ") >= 0 and
+            body.contains("[{lvar}] >")
+        )
 
-        if not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t)):
-            val lvar = _extract_loop_var_generic(t)
-            val n = _extract_range_n_generic(t)
-            val indent = _loop_indent(cl.raw)
+        if (max_call_pattern or max_ternary_pattern) and _loop_body_is_safe(code_lines, li, indent):
+            warnings.push(SimdOpportunityWarning(
+                code: "L-SIMD-004",
+                severity: "info",
+                message: "scalar element-wise max loop over {n} elements can be SIMDified",
+                hint: "FixedVec.max(other) computes element-wise maximum in one vector op",
+                fix: "val out = fixedvec_from_slice(a).max(fixedvec_from_slice(b)).to_array()",
+                line_num: site.line_num,
+                file_path: path
+            ))
 
-            if li + 1 < code_lines.len():
-                # WA-MIR-UNRESOLVED-slice: typed binding (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-                val body: text = code_lines[li + 1].trimmed
-                # Pattern 1: out[i] = max(a[i], b[i])  — using a global max() fn
-                # We specifically DO NOT flag this when max( has nested calls,
-                # but simple array-index args are fine.
-                val max_call_pattern = (
-                    _find_substr(body, "[{lvar}] = max(") >= 0 and
-                    body.ends_with(")")
-                )
-                # Pattern 2: out[i] = if a[i] > b[i]: a[i] else: b[i]
-                val max_ternary_pattern = (
-                    _find_substr(body, "[{lvar}] = if ") >= 0 and
-                    (body.contains("[{lvar}] >") or body.contains("[{lvar}] >="))
-                )
-
-                if (max_call_pattern or max_ternary_pattern) and _loop_body_is_safe(code_lines, li, indent):
-                    warnings.push(SimdOpportunityWarning(
-                        code: "L-SIMD-004",
-                        severity: "info",
-                        message: "scalar element-wise max loop over {n} elements can be SIMDified",
-                        hint: "FixedVec.max(other) computes element-wise maximum in one vector op",
-                        fix: "val out = fixedvec_from_slice(a).max(fixedvec_from_slice(b)).to_array()",
-                        line_num: cl.line_num,
-                        file_path: path
-                    ))
-
-        li = li + 1
+        si = si + 1
 
     warnings
 
@@ -350,52 +330,44 @@ pub fn lint_simd_const_shr_loop(source: text, path: text) -> [SimdOpportunityWar
     """Detect constant right-shift loops that could use FixedVec.shr_logical."""
     var warnings: [SimdOpportunityWarning] = []
     val code_lines = iter_code_lines(source)
+    val sites = _collect_simd_loop_sites(code_lines, true)
 
-    var li = 0
-    while li < code_lines.len():
-        # WA-MIR-UNRESOLVED-slice: typed binding keeps CodeLine field types (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-        val cl: CodeLine = code_lines[li]
-        val t = cl.trimmed
+    var si = 0
+    while si < sites.len():
+        val site: _SimdLoopSite = sites[si]
+        val li = site.li
+        val lvar = site.lvar
+        val n = site.n
+        val indent = site.indent
+        val body = site.body
+        # Pattern: out[i] = a[i] >> K
+        val shr_pattern = (
+            _find_substr(body, "[{lvar}] = ") >= 0 and
+            _find_substr(body, "[{lvar}] >> ") >= 0
+        )
 
-        if not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t)):
-            val lvar = _extract_loop_var_generic(t)
-            val n = _extract_range_n_generic(t)
-            val indent = _loop_indent(cl.raw)
+        if shr_pattern and _loop_body_is_safe(code_lines, li, indent):
+            # Extract shift amount
+            val shr_idx = _find_substr(body, " >> ")
+            val shift_rest = body.slice(shr_idx + 4)
+            var shift_end = 0
+            while shift_end < shift_rest.len():
+                val ch = shift_rest.slice(shift_end, shift_end + 1)
+                if ch == " " or ch == ")":
+                    break
+                shift_end = shift_end + 1
+            val shift_amount = shift_rest.slice(0, shift_end)
+            warnings.push(SimdOpportunityWarning(
+                code: "L-SIMD-005",
+                severity: "note",
+                message: "constant right-shift by {shift_amount} over {n} elements can use FixedVec.shr_logical",
+                hint: "FixedVec.shr_logical(count) does logical (zero-fill) right shift on all lanes simultaneously",
+                fix: "val out = fixedvec_from_slice(a).shr_logical({shift_amount}).to_array()",
+                line_num: site.line_num,
+                file_path: path
+            ))
 
-            if li + 1 < code_lines.len():
-                # WA-MIR-UNRESOLVED-slice: typed binding (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-                val body: text = code_lines[li + 1].trimmed
-                # Pattern: out[i] = a[i] >> K
-                val shr_pattern = (
-                    _find_substr(body, "[{lvar}] = ") >= 0 and
-                    _find_substr(body, "[{lvar}] >> ") >= 0
-                )
-
-                if shr_pattern and _loop_body_is_safe(code_lines, li, indent):
-                    # Extract shift amount
-                    val shr_idx = _find_substr(body, " >> ")
-                    val shift_amount = if shr_idx >= 0:
-                        val rest = body.slice(shr_idx + 4)
-                        var end = 0
-                        while end < rest.len():
-                            val ch = rest.slice(end, end + 1)
-                            if ch == " " or ch == ")" or ch == "\n":
-                                break
-                            end = end + 1
-                        rest.slice(0, end)
-                    else:
-                        "K"
-                    warnings.push(SimdOpportunityWarning(
-                        code: "L-SIMD-005",
-                        severity: "note",
-                        message: "constant right-shift by {shift_amount} over {n} elements can use FixedVec.shr_logical",
-                        hint: "FixedVec.shr_logical(count) does logical (zero-fill) right shift on all lanes simultaneously",
-                        fix: "val out = fixedvec_from_slice(a).shr_logical({shift_amount}).to_array()",
-                        line_num: cl.line_num,
-                        file_path: path
-                    ))
-
-        li = li + 1
+        si = si + 1
 
     warnings
 
@@ -416,56 +388,51 @@ pub fn lint_simd_memcpy_loop(source: text, path: text) -> [SimdOpportunityWarnin
     """Detect scalar element-copy loops (memcpy pattern) that could use FixedVec bulk copy."""
     var warnings: [SimdOpportunityWarning] = []
     val code_lines = iter_code_lines(source)
+    val sites = _collect_simd_loop_sites(code_lines, true)
 
-    var li = 0
-    while li < code_lines.len():
-        # WA-MIR-UNRESOLVED-slice: typed binding keeps CodeLine field types (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-        val cl: CodeLine = code_lines[li]
-        val t = cl.trimmed
+    var si = 0
+    while si < sites.len():
+        val site: _SimdLoopSite = sites[si]
+        val li = site.li
+        val lvar = site.lvar
+        val n = site.n
+        val indent = site.indent
+        val body = site.body
+        # Pattern: out[i] = src[i]  — no operator, pure copy
+        # Must have [lvar] on both sides and no arithmetic operators.
+        # has_src: search for a second [lvar] occurrence on the RHS of " = "
+        # to distinguish out[i] = src[i] (copy) from out[i] = literal (not copy).
+        val has_dest = _find_substr(body, "[{lvar}] = ") >= 0
+        val eq_pos   = _find_substr(body, "[{lvar}] = ")
+        # RHS starts after "[lvar] = "  (len("[i] = ") = lvar.len() + 5)
+        val rhs_start = if eq_pos >= 0: eq_pos + lvar.len() + 5 else: body.len()
+        val rhs      = if rhs_start < body.len(): body.slice(rhs_start) else: ""
+        val has_src  = _find_substr(rhs, "[{lvar}]") >= 0
+        val no_arith = (
+            not body.contains(" + ") and
+            not body.contains(" - ") and
+            not body.contains(" * ") and
+            not body.contains(" / ") and
+            not body.contains(" ^ ") and
+            not body.contains(" >> ") and
+            not body.contains(" << ")
+        )
+        if has_dest and has_src and no_arith and _loop_body_is_safe(code_lines, li, indent):
+            # Extract array names — reuse eq_pos computed above
+            val dest_arr = if eq_pos > 0: body.slice(0, eq_pos).trim() else: "out"
+            val src_bracket = _find_substr(rhs, "[{lvar}]")
+            val src_arr = if src_bracket > 0: rhs.slice(0, src_bracket).trim() else: "src"
+            warnings.push(SimdOpportunityWarning(
+                code: "L-SIMD-006",
+                severity: "warning",
+                message: "scalar element-copy loop over {n} elements is a memcpy SIMD opportunity",
+                hint: "FixedVec bulk copy avoids per-element overhead; use to_slice_into for in-place",
+                fix: "# fixed-width copy:\nval {dest_arr} = fixedvec_from_slice({src_arr}).to_array()\n# in-place into existing buffer:\nfixedvec_from_slice({src_arr}).to_slice_into({dest_arr})",
+                line_num: site.line_num,
+                file_path: path
+            ))
 
-        if not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t)):
-            val lvar = _extract_loop_var_generic(t)
-            val n = _extract_range_n_generic(t)
-            val indent = _loop_indent(cl.raw)
-
-            if li + 1 < code_lines.len():
-                # WA-MIR-UNRESOLVED-slice: typed binding (see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md)
-                val body: text = code_lines[li + 1].trimmed
-                # Pattern: out[i] = src[i]  — no operator, pure copy
-                # Must have [lvar] on both sides and no arithmetic operators.
-                # has_src: search for a second [lvar] occurrence on the RHS of " = "
-                # to distinguish out[i] = src[i] (copy) from out[i] = literal (not copy).
-                val has_dest = _find_substr(body, "[{lvar}] = ") >= 0
-                val eq_pos   = _find_substr(body, "[{lvar}] = ")
-                # RHS starts after "[lvar] = "  (len("[i] = ") = lvar.len() + 5)
-                val rhs_start = if eq_pos >= 0: eq_pos + lvar.len() + 5 else: body.len()
-                val rhs      = if rhs_start < body.len(): body.slice(rhs_start) else: ""
-                val has_src  = _find_substr(rhs, "[{lvar}]") >= 0
-                val no_arith = (
-                    not body.contains(" + ") and
-                    not body.contains(" - ") and
-                    not body.contains(" * ") and
-                    not body.contains(" / ") and
-                    not body.contains(" ^ ") and
-                    not body.contains(" >> ") and
-                    not body.contains(" << ")
-                )
-                if has_dest and has_src and no_arith and _loop_body_is_safe(code_lines, li, indent):
-                    # Extract array names — reuse eq_pos computed above
-                    val dest_arr = if eq_pos > 0: body.slice(0, eq_pos).trim() else: "out"
-                    val src_bracket = _find_substr(rhs, "[{lvar}]")
-                    val src_arr = if src_bracket > 0: rhs.slice(0, src_bracket).trim() else: "src"
-                    warnings.push(SimdOpportunityWarning(
-                        code: "L-SIMD-006",
-                        severity: "warning",
-                        message: "scalar element-copy loop over {n} elements is a memcpy SIMD opportunity",
-                        hint: "FixedVec bulk copy avoids per-element overhead; use to_slice_into for in-place",
-                        fix: "# fixed-width copy:\nval {dest_arr} = fixedvec_from_slice({src_arr}).to_array()\n# in-place into existing buffer:\nfixedvec_from_slice({src_arr}).to_slice_into({dest_arr})",
-                        line_num: cl.line_num,
-                        file_path: path
-                    ))
-
-        li = li + 1
+        si = si + 1
 
     warnings
 

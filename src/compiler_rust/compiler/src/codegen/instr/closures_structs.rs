@@ -321,6 +321,46 @@ fn qualified_method_owner_matches(owner: &str, candidate: &str, method: &str) ->
 // same builtin-collision name set for its own defense-in-depth guard (bug
 // simpleos_native_build_bare_len_dynamic_dispatch_symbol_collision) instead
 // of maintaining a second, potentially-drifting list.
+/// A bare (erased-receiver) method call naming a builtin that exists ONLY on
+/// `text`: `x.byte_len()` / `x.char_count()`.
+///
+/// Name-based resolution below is receiver-type-blind and unit-wide: a bare
+/// `byte_len` binds to the one `<module>__byte_len` declared anywhere in the
+/// unit, or to the bare project import-map entry, whether or not the calling
+/// module imported it. A free `fn byte_len(data: [u8])` in an unrelated module
+/// therefore captured `fn f(x): x.byte_len()` for a text `x`
+/// (seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28;
+/// the LLVM lane's half of this is `is_text_builtin_method_call` in
+/// pipeline/native_project/mangle.rs).
+pub(crate) fn is_bare_text_only_builtin_method(method: &str, arg_count: usize) -> bool {
+    arg_count == 0 && matches!(method, "byte_len" | "char_count")
+}
+
+/// True when the calling module's use map carries `method` itself, or a type
+/// that owns a method of that name (`ByteBuf.byte_len`).
+pub(crate) fn use_map_brings_method_into_scope(
+    use_map: &std::collections::HashMap<String, String>,
+    method: &str,
+) -> bool {
+    use_map
+        .keys()
+        .any(|raw| raw == method || raw.strip_suffix(method).is_some_and(|owner| owner.ends_with('.')))
+}
+
+/// True when the calling module defines `method` (a free function or a type's
+/// method) or its use map brings it into scope. A function that merely exists
+/// elsewhere in the unit is not in scope for an erased receiver.
+fn bare_method_is_in_scope<M: Module>(ctx: &InstrContext<'_, M>, method: &str) -> bool {
+    if use_map_brings_method_into_scope(ctx.use_map, method) {
+        return true;
+    }
+    let defined_here =
+        |id: FuncId| crate::codegen::xlate_view::func_decl_linkage_params(&*ctx.module, id).0 != Linkage::Import;
+    ctx.func_ids.get(method).is_some_and(|id| defined_here(*id))
+        || resolve_unique_module_qualified_func(ctx, method).is_some_and(defined_here)
+        || ctx.func_ids.iter_method_suffix(method).any(|(_, id)| defined_here(*id))
+}
+
 pub(crate) fn is_bare_builtin_collection_method(method: &str, arg_count: usize) -> bool {
     matches!(
         (method, arg_count),
@@ -608,6 +648,35 @@ pub(crate) fn compile_indirect_call<M: Module>(
     let closure_ptr = get_vreg_or_default(ctx, builder, &callee);
     let fn_ptr = call_runtime_1(ctx, builder, "rt_closure_func_ptr", closure_ptr);
 
+    // A NULL func pointer means the callee value is not a function or closure
+    // at all. Calling through it jumps to address zero and SIGSEGVs the
+    // process (exit 139): a non-callable scalar/text value can reach an
+    // indirect call even though the interpreter rejects the same program with
+    // a diagnostic — e.g. `pass(4)` parses as `()(4)` and `val n = 5; n(4)`
+    // keeps an i64 callee all the way down. Branch to a runtime refusal that
+    // prints the shared "value is not callable" diagnostic and exits
+    // EX_SOFTWARE, mirroring rt_function_not_found, instead of jumping.
+    // Bug: seed_jit_call_to_function_named_pass_segfaults_2026-11-28.
+    let call_block = builder.create_block();
+    let refuse_block = builder.create_block();
+    let merge_block = builder.create_block();
+    let fn_ptr_is_null =
+        builder
+            .ins()
+            .icmp_imm(cranelift_codegen::ir::condcodes::IntCC::Equal, fn_ptr, 0);
+    builder.ins().brif(fn_ptr_is_null, refuse_block, &[], call_block, &[]);
+
+    // Refuse path: loud runtime diagnostic, never returns.
+    builder.switch_to_block(refuse_block);
+    builder.seal_block(refuse_block);
+    call_runtime_1(ctx, builder, "rt_value_not_callable", closure_ptr);
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
+    builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(14));
+
+    // Call path: the existing boxed-entry indirect call.
+    builder.switch_to_block(call_block);
+    builder.seal_block(call_block);
+
     let mut sig = Signature::new(ctx.module.isa().default_call_conv());
     sig.params.push(AbiParam::new(types::I64));
     for _ in param_types {
@@ -625,14 +694,29 @@ pub(crate) fn compile_indirect_call<M: Module>(
     }
 
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
-    if let Some(d) = dest {
+    let result = if dest.is_some() {
         let tagged = builder.inst_results(call)[0];
-        let raw = if return_type == TypeId::VOID {
+        if return_type == TypeId::VOID {
             tagged
         } else {
             unbox_from_closure_boundary(ctx, builder, tagged, return_type)
-        };
-        ctx.vreg_values.insert(*d, raw);
+        }
+    } else {
+        builder.inst_results(call)[0]
+    };
+    if dest.is_some() {
+        // The merge param takes the call result's ACTUAL type (e.g. f64 for a
+        // float-returning callee), not a fixed I64.
+        builder.append_block_param(merge_block, builder.func.dfg.value_type(result));
+        builder.ins().jump(merge_block, &[result]);
+    } else {
+        builder.ins().jump(merge_block, &[]);
+    }
+
+    builder.switch_to_block(merge_block);
+    builder.seal_block(merge_block);
+    if let Some(d) = dest {
+        ctx.vreg_values.insert(*d, builder.block_params(merge_block)[0]);
     }
 }
 
@@ -656,15 +740,7 @@ fn box_for_closure_boundary<M: Module>(
             };
             call_runtime_1(ctx, builder, "rt_value_float", f)
         }
-        TypeId::BOOL => {
-            // Full-width 0/1, never a bare i8 in a 64-bit RuntimeValue slot.
-            let widened = if vt == types::I64 {
-                val
-            } else {
-                builder.ins().uextend(types::I64, val)
-            };
-            call_runtime_1(ctx, builder, "rt_value_bool", widened)
-        }
+        TypeId::BOOL => super::helpers::box_bool_inline_val(builder, val),
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => {
             let widened = match vt {
                 types::I8 | types::I16 | types::I32 => builder.ins().sextend(types::I64, val),
@@ -675,7 +751,7 @@ fn box_for_closure_boundary<M: Module>(
                 }
                 _ => val,
             };
-            call_runtime_1(ctx, builder, "rt_value_int", widened)
+            super::helpers::box_i64_inline_ctx(ctx, builder, widened)
         }
         // An unknown static type is usually already a tagged word, but the
         // Cranelift value type is authoritative when lowering left a concrete
@@ -709,14 +785,14 @@ fn unbox_from_closure_boundary<M: Module>(
         }
         TypeId::F64 => call_runtime_1(ctx, builder, "rt_value_as_float", tagged),
         TypeId::BOOL => {
-            let raw = call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged);
+            let raw = super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged);
             builder.ins().icmp_imm(IntCC::NotEqual, raw, 0)
         }
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32 => {
-            let raw = call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged);
+            let raw = super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged);
             builder.ins().ireduce(type_id_to_cranelift(ty), raw)
         }
-        TypeId::I64 | TypeId::U64 => call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged),
+        TypeId::I64 | TypeId::U64 => super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged),
         _ => tagged,
     }
 }
@@ -1089,6 +1165,18 @@ pub(crate) fn compile_method_call_static<M: Module>(
                 if let Some(rt) = builtin_method_result_type(lookup_name, recv_ty) {
                     ctx.vreg_types.insert(*d, rt);
                 }
+            }
+            return Ok(());
+        }
+    }
+    // Text-only builtins on an erased receiver: the builtin wins unless the
+    // calling module itself defines or imports a same-named function/method.
+    if is_bare_text_only_builtin_method(erasure_stripped, args.len()) && !bare_method_is_in_scope(ctx, erasure_stripped)
+    {
+        if let Some(result) = try_compile_builtin_method_call(ctx, builder, receiver, erasure_stripped, args)? {
+            if let Some(d) = dest {
+                ctx.vreg_values.insert(*d, result);
+                ctx.vreg_types.insert(*d, TypeId::I64);
             }
             return Ok(());
         }
@@ -1738,6 +1826,38 @@ pub(crate) fn compile_method_call_static<M: Module>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28
+    /// (Cranelift half): a bare erased-receiver `.byte_len()` / `.char_count()`
+    /// takes the text builtin unless the calling module brought a same-named
+    /// function or an owning type into scope.
+    #[test]
+    fn bare_text_only_builtin_method_needs_an_in_scope_user_definition() {
+        assert!(is_bare_text_only_builtin_method("byte_len", 0));
+        assert!(is_bare_text_only_builtin_method("char_count", 0));
+        // A call with arguments is not the text builtin.
+        assert!(!is_bare_text_only_builtin_method("byte_len", 1));
+        // Qualified names carry receiver-type evidence and take other paths.
+        assert!(!is_bare_text_only_builtin_method("str.byte_len", 0));
+        assert!(!is_bare_text_only_builtin_method("ByteBuf.byte_len", 0));
+        // `len` is shared with collections and has its own routing.
+        assert!(!is_bare_text_only_builtin_method("len", 0));
+
+        let mut use_map: HashMap<String, String> = HashMap::new();
+        // Importing something else from the defining module is not scope.
+        use_map.insert("lb_read_u8".to_string(), "os__kernel__loader__byte_utils__lb_read_u8".to_string());
+        use_map.insert("sub_byte_len".to_string(), "lib__x__sub_byte_len".to_string());
+        assert!(!use_map_brings_method_into_scope(&use_map, "byte_len"));
+
+        let mut free_fn = use_map.clone();
+        free_fn.insert("byte_len".to_string(), "os__kernel__loader__byte_utils__byte_len".to_string());
+        assert!(use_map_brings_method_into_scope(&free_fn, "byte_len"));
+        assert!(!use_map_brings_method_into_scope(&free_fn, "char_count"));
+
+        let mut owned = use_map.clone();
+        owned.insert("ByteBuf.byte_len".to_string(), "lib__common__buf__ByteBuf.byte_len".to_string());
+        assert!(use_map_brings_method_into_scope(&owned, "byte_len"));
+    }
 
     #[test]
     fn qualified_receiver_matches_complete_owner_not_trait_substring() {
@@ -3243,6 +3363,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // `parse_i64` intentionally omitted: parse_* returns an Option in the
         // interpreter but a raw i64 here. See the note in calls.rs.
         "to_int" | "to_i64" => "rt_string_to_int",
+        "to_int_any_opt" => "rt_any_to_int_opt",
         "parse_int" | "parse_i32" | "parse_i64" => "rt_string_parse_int",
         "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => "rt_string_to_float",
         // Receiver-polymorphic: see rt_index_of.
@@ -3434,6 +3555,12 @@ fn try_compile_builtin_method_call<M: Module>(
         call_args.push(val);
     }
 
+    if runtime_func == "rt_array_push" && call_args.len() == 2 {
+        if let Some(inlined) = super::helpers::emit_inline_array_push(ctx, builder, call_args[0], call_args[1], true) {
+            return Ok(Some(inlined));
+        }
+    }
+
     let call = adapted_call(builder, func_ref, &call_args);
     let results = builder.inst_results(call);
 
@@ -3495,6 +3622,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
     dest: &Option<VReg>,
     receiver: VReg,
     vtable_slot: usize,
+    trait_name: Option<&str>,
     param_types: &[TypeId],
     return_type: TypeId,
     args: &[VReg],
@@ -3512,6 +3640,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
         ) {
             call_runtime_2_void(ctx, builder, "rt_eprintln_str", msg_ptr, msg_len);
         }
+        crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
         builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
         // Unreachable continuation: satisfy the SSA builder with a fresh block.
         let cont = builder.create_block();
@@ -3537,6 +3666,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
         emit_jit_vtable_receiver_guard(ctx, builder, recv_obj, vtable_slot);
     }
     let vtable_ptr = builder.ins().load(types::I64, MemFlags::new(), recv_obj, 0);
+    let vtable_ptr = redirect_to_trait_vtable(ctx, builder, vtable_ptr, trait_name);
     let slot_offset = (vtable_slot as i32) * 8;
     let method_ptr = builder.ins().load(types::I64, MemFlags::new(), vtable_ptr, slot_offset);
 
@@ -3621,6 +3751,7 @@ fn emit_jit_vtable_receiver_guard<M: Module>(
     }
     // rt_method_not_found exits; without it, a trap is still a clean stop
     // compared with jumping through field data.
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
 
     builder.switch_to_block(ok);
@@ -3802,4 +3933,41 @@ fn try_emit_vtable_type_switch<M: Module>(
         );
     }
     Ok(true)
+}
+
+/// An object's header word holds its FIRST trait impl's vtable. When the call
+/// goes through another trait, the struct's table for THAT trait is a
+/// different data object; swap the loaded header for it so `vtable_slot`
+/// indexes the right table. Traits that are every implementor's header table
+/// emit nothing here. Bug seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.
+fn redirect_to_trait_vtable<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header: cranelift_codegen::ir::Value,
+    trait_name: Option<&str>,
+) -> cranelift_codegen::ir::Value {
+    let Some(pairs) = trait_name.and_then(|t| ctx.vtable_trait_redirects.get(t)) else {
+        return header;
+    };
+    if pairs.is_empty() {
+        return header;
+    }
+    let pairs = pairs.clone();
+    let merge = builder.create_block();
+    builder.append_block_param(merge, types::I64);
+    for (header_table, trait_table) in pairs {
+        let header_global = ctx.module.declare_data_in_func(header_table, builder.func);
+        let expected = builder.ins().global_value(types::I64, header_global);
+        let table_global = ctx.module.declare_data_in_func(trait_table, builder.func);
+        let table = builder.ins().global_value(types::I64, table_global);
+        let hit = builder.ins().icmp(IntCC::Equal, header, expected);
+        let next = builder.create_block();
+        builder.ins().brif(hit, merge, &[table], next, &[]);
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+    builder.ins().jump(merge, &[header]);
+    builder.switch_to_block(merge);
+    builder.seal_block(merge);
+    builder.block_params(merge)[0]
 }

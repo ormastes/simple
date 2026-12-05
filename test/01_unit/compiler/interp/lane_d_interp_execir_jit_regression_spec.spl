@@ -1,0 +1,361 @@
+# @req REQ-PERF-INTERP-JIT-D
+# @tag: unit, compiler, interp, execir, jit
+"""
+Regression tests for Lane D interpreter, ExecIR, and JIT optimizations:
+1. Core interpreter `eval_calls.spl` (`byte_at(0)` check + per-`eid` inline resolution cache + reset)
+2. Core interpreter `eval.spl` cached `rt_coverage_enabled()` across branches/loops
+3. `MirInterpreter` Carbon DOD dense flat locals/blocks arrays + sparse/negative fallback
+4. `ExecIR` recursive `fib(28)`, `CallTerminator`, `CheckedBinOp`, `Cast`, depth cap, arg limits, void/negative returns
+5. `JitInterpreterBackend` structural cache key, O(1) call counters, deferred EM on cold single-shot, `ordered_jit_mir_modules_v1`
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{ast_reset}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error, eval_reset, interp_coverage_enabled, interp_refresh_coverage_cache}
+use compiler.core.interpreter.eval_calls.{eval_call_resolution_count, eval_call_cache_reset}
+use compiler.core.interpreter.eval_decls.{eval_init}
+use compiler.core.interpreter.value.{val_get_int}
+use compiler.interp.mir_interpreter.{MirInterpreter, InterpError}
+use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_run_module_with_args, execir_run_module_arena_with_args, execir_depth_cap}
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+use compiler.hir.hir_types.{SymbolId, HirModule}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.backend.jit_interpreter.{JitMode, JitInterpreterConfig, JitInterpreterBackend, _jit_module_cache_key}
+use compiler.driver.driver_pipeline_execution.{ordered_jit_mir_modules_v1}
+
+fn ld_run_int(source: text, path: text) -> i64:
+    val result = core_interpret(source, path)
+    if eval_has_error() or result < 0:
+        print "core_interpret error ({path}): {eval_get_error()}"
+        return -9999991
+    val_get_int(result)
+
+fn ld_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn ld_fn(name: text, locals: [MirLocal], blocks: [MirBlock], entry_id: i64) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(-1),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId.new(entry_id),
+        span: nil,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn ld_inst(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: nil)
+
+fn ld_blk(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: nil, instructions: insts, terminator: term)
+
+fn ld_lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn ld_callee(name: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name), MirType.i64()))
+
+# Recursive fib(n) -> i64: if n <= 1: n else: fib(n - 1) + fib(n - 2)
+fn ld_fib_fn() -> MirFunction:
+    val locals = [
+        ld_local(0, LocalKind.Arg(0)),
+        ld_local(1, LocalKind.Temp),
+        ld_local(2, LocalKind.Temp),
+        ld_local(3, LocalKind.Temp),
+        ld_local(4, LocalKind.Temp),
+        ld_local(5, LocalKind.Temp),
+        ld_local(6, LocalKind.Temp)
+    ]
+    val b0 = ld_blk(0, [
+        ld_inst(MirInstKind.BinOp(ld_lid(1), MirBinOp.Le, mir_operand_copy(ld_lid(0)), mir_operand_const_int(1)))
+    ], MirTerminator.If(mir_operand_copy(ld_lid(1)), BlockId.new(1), BlockId.new(2)))
+    val b1 = ld_blk(1, [], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(0)))))
+    val b2 = ld_blk(2, [
+        ld_inst(MirInstKind.BinOp(ld_lid(2), MirBinOp.Sub, mir_operand_copy(ld_lid(0)), mir_operand_const_int(1))),
+        ld_inst(MirInstKind.Call(Some(ld_lid(3)), ld_callee("fib"), [mir_operand_copy(ld_lid(2))])),
+        ld_inst(MirInstKind.BinOp(ld_lid(4), MirBinOp.Sub, mir_operand_copy(ld_lid(0)), mir_operand_const_int(2))),
+        ld_inst(MirInstKind.Call(Some(ld_lid(5)), ld_callee("fib"), [mir_operand_copy(ld_lid(4))])),
+        ld_inst(MirInstKind.BinOp(ld_lid(6), MirBinOp.Add, mir_operand_copy(ld_lid(3)), mir_operand_copy(ld_lid(5))))
+    ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(6)))))
+    ld_fn("fib", locals, [b0, b1, b2], 0)
+
+fn ld_fib_entry_fn(n: i64) -> MirFunction:
+    val locals = [ld_local(0, LocalKind.Var)]
+    val b0 = ld_blk(0, [
+        ld_inst(MirInstKind.Call(Some(ld_lid(0)), ld_callee("fib"), [mir_operand_const_int(n)]))
+    ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(0)))))
+    ld_fn("fib_entry", locals, [b0], 0)
+
+# Self-recursive depth countdown for max-depth boundary testing
+fn ld_depth_fn() -> MirFunction:
+    val locals = [
+        ld_local(0, LocalKind.Arg(0)),
+        ld_local(1, LocalKind.Temp),
+        ld_local(2, LocalKind.Temp),
+        ld_local(3, LocalKind.Temp)
+    ]
+    val b0 = ld_blk(0, [
+        ld_inst(MirInstKind.BinOp(ld_lid(1), MirBinOp.Le, mir_operand_copy(ld_lid(0)), mir_operand_const_int(0)))
+    ], MirTerminator.If(mir_operand_copy(ld_lid(1)), BlockId.new(1), BlockId.new(2)))
+    val b1 = ld_blk(1, [], MirTerminator.Ret(Some(mir_operand_const_int(0))))
+    val b2 = ld_blk(2, [
+        ld_inst(MirInstKind.BinOp(ld_lid(2), MirBinOp.Sub, mir_operand_copy(ld_lid(0)), mir_operand_const_int(1))),
+        ld_inst(MirInstKind.Call(Some(ld_lid(3)), ld_callee("depth_rec"), [mir_operand_copy(ld_lid(2))])),
+        ld_inst(MirInstKind.BinOp(ld_lid(3), MirBinOp.Add, mir_operand_copy(ld_lid(3)), mir_operand_const_int(1)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(3)))))
+    ld_fn("depth_rec", locals, [b0, b1, b2], 0)
+
+# 8-arg sum function
+fn ld_sum8_fn() -> MirFunction:
+    var locals: [MirLocal] = []
+    var i: i64 = 0
+    while i < 8:
+        locals.push(ld_local(i, LocalKind.Arg(i)))
+        i = i + 1
+    locals.push(ld_local(8, LocalKind.Temp))
+    var insts: [MirInst] = [
+        ld_inst(MirInstKind.Copy(ld_lid(8), ld_lid(0)))
+    ]
+    i = 1
+    while i < 8:
+        insts.push(ld_inst(MirInstKind.BinOp(ld_lid(8), MirBinOp.Add, mir_operand_copy(ld_lid(8)), mir_operand_copy(ld_lid(i)))))
+        i = i + 1
+    val b0 = ld_blk(0, insts, MirTerminator.Ret(Some(mir_operand_copy(ld_lid(8)))))
+    ld_fn("sum8", locals, [b0], 0)
+
+fn ld_dummy_module() -> ExecIrModule:
+    ExecIrModule(code: [], entry_pc: 0, entry_frame: 0, total_arena_slots: 0, max_frame: 0, recursion_possible: false)
+
+fn ld_lower_hir(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+describe "Lane D interpreter, ExecIR, and JIT regressions":
+    describe "1. core interpreter eval_calls inline cache & byte_at":
+        it "caches direct function resolution per eid in loops and resets on eval_reset":
+            val src = """
+struct Pair:
+    a: i64
+    b: i64
+
+fn step_add(x: i64) -> i64:
+    x + 2
+
+fn main() -> i64:
+    val p = Pair(a: 1, b: 3)
+    var acc = p.a + p.b
+    var i = 0
+    while i < 150:
+        acc = step_add(acc)
+        i = i + 1
+    acc
+"""
+            val out = ld_run_int(src, "ld_call_ic.spl")
+            expect(out).to_equal(304)
+            # Only cold calls (main + step_add) resolve via func_resolve_for_caller;
+            # 149 subsequent loop iterations hit the per-eid inline cache.
+            expect(eval_call_resolution_count()).to_be_less_than(5)
+            eval_reset()
+            expect(eval_call_resolution_count()).to_equal(0)
+
+    describe "2. core interpreter cached rt_coverage_enabled":
+        it "evaluates branches, while loops, and matches consistently with cached coverage flag":
+            eval_init()
+            val cov0 = interp_refresh_coverage_cache()
+            expect(interp_coverage_enabled()).to_equal(cov0)
+            val src = """
+fn classify(x: i64) -> i64:
+    match x % 3:
+        case 0: 10
+        case 1 if x > 5: 20
+        case _: 1
+
+fn main() -> i64:
+    var sum = 0
+    var i = 0
+    while i < 30:
+        if i % 2 == 0:
+            sum = sum + classify(i)
+        else:
+            sum = sum + 1
+        i = i + 1
+    sum
+"""
+            expect(ld_run_int(src, "ld_cov_cache.spl")).to_equal(151)
+
+    describe "3. MirInterpreter dense flat locals/blocks + sparse/negative fallback":
+        it "executes dense, sparse (>=4096), and negative (<0) local/block ids identically":
+            var interp = MirInterpreter.create()
+            val locals = [
+                ld_local(0, LocalKind.Var),
+                ld_local(5000, LocalKind.Var),
+                ld_local(-3, LocalKind.Var),
+                ld_local(1, LocalKind.Temp)
+            ]
+            val b0 = ld_blk(0, [
+                ld_inst(MirInstKind.Const(ld_lid(0), MirConstValue.Int(10), MirType.i64())),
+                ld_inst(MirInstKind.Const(ld_lid(5000), MirConstValue.Int(25), MirType.i64())),
+                ld_inst(MirInstKind.Const(ld_lid(-3), MirConstValue.Int(-7), MirType.i64()))
+            ], MirTerminator.Goto(BlockId.new(5001)))
+            val b5001 = ld_blk(5001, [
+                ld_inst(MirInstKind.BinOp(ld_lid(1), MirBinOp.Add, mir_operand_copy(ld_lid(0)), mir_operand_copy(ld_lid(5000)))),
+                ld_inst(MirInstKind.BinOp(ld_lid(1), MirBinOp.Add, mir_operand_copy(ld_lid(1)), mir_operand_copy(ld_lid(-3))))
+            ], MirTerminator.Goto(BlockId.new(-2)))
+            val bneg2 = ld_blk(-2, [], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(1)))))
+            val f = ld_fn("sparse_and_dense", locals, [b0, b5001, bneg2], 0)
+            val res = interp.execute_function(f)
+            expect(res[1]).to_be_nil()
+            expect(res[0] ?? -1).to_equal(28)
+
+        it "reuses dense frame pool across nested calls without leaking unset locals":
+            var interp = MirInterpreter.create()
+            val writer = ld_fn("writer", [ld_local(4, LocalKind.Var)], [
+                ld_blk(0, [ld_inst(MirInstKind.Const(ld_lid(4), MirConstValue.Int(777), MirType.i64()))],
+                       MirTerminator.Ret(Some(mir_operand_const_int(1))))
+            ], 0)
+            val reader = ld_fn("reader", [ld_local(0, LocalKind.Temp)], [
+                ld_blk(0, [], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(4)))))
+            ], 0)
+            val entry = ld_fn("entry", [ld_local(0, LocalKind.Var), ld_local(1, LocalKind.Var)], [
+                ld_blk(0, [
+                    ld_inst(MirInstKind.Call(Some(ld_lid(0)), ld_callee("writer"), [])),
+                    ld_inst(MirInstKind.Call(Some(ld_lid(1)), ld_callee("reader"), []))
+                ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(1)))))
+            ], 0)
+            interp.set_function_table({"writer": writer, "reader": reader})
+            val res = interp.execute_function(entry)
+            expect(res[1]).to_be_nil()
+            expect(res[0] ?? -999).to_equal(-1)
+
+    describe "4. ExecIR recursion, CallTerminator, CheckedBinOp, Cast, and edge cases":
+        it "executes recursive fib(20) == 6765 inside flat-array ExecIR and matches MirInterpreter on fib(15)":
+            val fib = ld_fib_fn()
+            val m0 = execir_encode_call(fib, {"fib": fib})
+            expect(m0.is_some()).to_equal(true)
+            val m = m0 ?? ld_dummy_module()
+            expect(m.recursion_possible).to_equal(true)
+            var ctx = ExecIrArenaCtx.create(m)
+            val r20 = ctx.run_with_args(m, [20])
+            expect(r20[1]).to_be_nil()
+            expect(r20[0] ?? -1).to_equal(6765)
+
+            # Differential parity vs MirInterpreter on fib(15) == 610
+            val entry15 = ld_fib_entry_fn(15)
+            var interp_off = MirInterpreter.create()
+            interp_off.execir_enabled = false
+            interp_off.set_function_table({"fib": fib})
+            val ir15 = interp_off.execute_function(entry15)
+            val r15 = ctx.run_with_args(m, [15])
+            expect(r15[0] ?? -1).to_equal(610)
+            expect(r15[0] ?? -1).to_equal(ir15[0] ?? -2)
+
+        it "supports CallTerminator, CheckedBinOp, Cast, negative returns, and void calls":
+            val helper = ld_fn("neg_helper", [ld_local(0, LocalKind.Arg(0)), ld_local(1, LocalKind.Temp), ld_local(2, LocalKind.Temp)], [
+                ld_blk(0, [
+                    ld_inst(MirInstKind.CheckedBinOp(ld_lid(1), MirBinOp.Sub, mir_operand_const_int(0), mir_operand_copy(ld_lid(0)))),
+                    ld_inst(MirInstKind.Cast(ld_lid(2), mir_operand_copy(ld_lid(1)), MirType.i64()))
+                ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(2)))))
+            ], 0)
+            val void_fn = ld_fn("noop", [], [ld_blk(0, [], MirTerminator.Ret(nil))], 0)
+            val caller = ld_fn("caller", [ld_local(0, LocalKind.Var), ld_local(1, LocalKind.Var)], [
+                ld_blk(0, [
+                    ld_inst(MirInstKind.Call(nil, ld_callee("noop"), []))
+                ], MirTerminator.CallTerminator(
+                    Some(ld_lid(0)), ld_callee("neg_helper"), [mir_operand_const_int(42)],
+                    BlockId.new(1), nil, nil, nil
+                )),
+                ld_blk(1, [
+                    ld_inst(MirInstKind.CheckedBinOp(ld_lid(1), MirBinOp.Add, mir_operand_copy(ld_lid(0)), mir_operand_const_int(2)))
+                ], MirTerminator.Ret(Some(mir_operand_copy(ld_lid(1)))))
+            ], 0)
+            val m0 = execir_encode_call(caller, {"neg_helper": helper, "noop": void_fn})
+            expect(m0.is_some()).to_equal(true)
+            val res = execir_run_module_arena_with_args(m0 ?? ld_dummy_module(), [])
+            expect(res[1]).to_be_nil()
+            expect(res[0] ?? 0).to_equal(-40)
+
+        it "enforces depth cap (200 ok, 201 error), 8-arg limit, and >8 arg fallback":
+            val drec = ld_depth_fn()
+            val dm = (execir_encode_call(drec, {"depth_rec": drec})) ?? ld_dummy_module()
+            var ctx = ExecIrArenaCtx.create(dm)
+            val ok_200 = ctx.run_with_args(dm, [execir_depth_cap()])
+            expect(ok_200[1]).to_be_nil()
+            expect(ok_200[0] ?? -1).to_equal(200)
+            val err_201 = ctx.run_with_args(dm, [execir_depth_cap() + 1])
+            expect(err_201[0]).to_be_nil()
+            expect(err_201[1].unwrap().message()).to_contain("call depth exceeded")
+
+            val s8 = ld_sum8_fn()
+            val sm = (execir_encode_call(s8, {"sum8": s8})) ?? ld_dummy_module()
+            val r8 = execir_run_module_with_args(sm, [1, 2, 3, 4, 5, 6, 7, 8])
+            expect(r8[1]).to_be_nil()
+            expect(r8[0] ?? -1).to_equal(36)
+            val r9 = execir_run_module_arena_with_args(sm, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+            expect(r9[0]).to_be_nil()
+            expect(r9[1].unwrap().message()).to_contain("too many entry arguments")
+
+            val over_arg_fn = ld_fn("too_many", [ld_local(0, LocalKind.Arg(8))], [
+                ld_blk(0, [], MirTerminator.Ret(Some(mir_operand_const_int(1))))
+            ], 0)
+            expect(execir_encode_call(over_arg_fn, {}).is_none()).to_equal(true)
+
+    describe "5. JitInterpreterBackend structural key, O(1) counters, and driver module order":
+        it "produces distinct compact structural keys without stringification/sorting":
+            val m1 = ld_lower_hir("enum Kind:\n    A = 1\n    B(i64)\n\nfn work(x: i64) -> i64:\n    x + 1\n", "mod_a")
+            val m2 = ld_lower_hir("enum Kind:\n    A = 2\n    B(f64)\n\nfn work(x: f64) -> f64:\n    x + 1.0\n", "mod_a")
+            val k1 = _jit_module_cache_key(m1, "auto")
+            val k1_again = _jit_module_cache_key(m1, "auto")
+            val k2 = _jit_module_cache_key(m2, "auto")
+            expect(k1).to_equal(k1_again)
+            expect(k1 != k2).to_equal(true)
+            expect(k1.len()).to_be_less_than(128)
+
+        it "keeps record_call O(1) and defers Cranelift EM on cold single-shot scripts":
+            var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+            var i: i64 = 0
+            while i < 100:
+                backend.record_call("hot_fn")
+                i = i + 1
+            expect(backend.call_counts["hot_fn"] ?? 0).to_equal(100)
+            expect(backend.exec_manager.is_none()).to_equal(true)
+
+        it "handles single-module fast path and multi-module entry-last ordering":
+            val single = MirModule(name: "entry", functions: {}, statics: {}, constants: {}, types: {})
+            val dep = MirModule(name: "dep", functions: {}, statics: {}, constants: {}, types: {})
+            val one = ordered_jit_mir_modules_v1({"entry": single}, ["entry"])
+            expect(one.len()).to_equal(1)
+            expect(one[0].name).to_equal("entry")
+            val two = ordered_jit_mir_modules_v1({"entry": single, "dep": dep}, ["entry", "dep"])
+            expect(two.len()).to_equal(2)
+            expect(two[0].name).to_equal("dep")
+            expect(two[1].name).to_equal("entry")

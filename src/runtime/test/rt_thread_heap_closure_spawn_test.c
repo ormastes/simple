@@ -14,6 +14,10 @@
 #ifdef NDEBUG
 #error Assertions must remain enabled
 #endif
+/* Select GNU/Linux declarations before <assert.h> loads libc feature macros. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include "../runtime_thread.c"
 

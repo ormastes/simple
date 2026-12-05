@@ -1,0 +1,356 @@
+#!/bin/sh
+# Section 11 Verification & Performance Gate Suite for Simple Workspace,
+# Directory, and Release Architecture.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ws-arch-test.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+PASS=0
+FAIL=0
+
+ok() {
+    PASS=$((PASS + 1))
+    printf '  [PASS] %s\n' "$1"
+}
+
+fail_case() {
+    FAIL=$((FAIL + 1))
+    printf '  [FAIL] %s: %s\n' "$1" "$2" >&2
+}
+
+make_fixture_repo() {
+    _dir="$1"
+    mkdir -p "$_dir/src/app" "$_dir/config/workspace" "$_dir/plugins" "$_dir/scripts/setup" "$_dir/scripts/hooks" "$_dir/scripts/check" "$_dir/scripts/lib" "$_dir/tools/workspace_confinement"
+    cat > "$_dir/FILE.md" <<'EOF'
+# Fixture Root Manifest
+
+## Root Files
+
+| File/Directory | Description |
+|---|---|
+| `FILE.md` | This manifest — mentions `prose_root_fake.txt` and **bold_fake** |
+| `README.md` | Readme |
+| `.gitignore` | Ignore rules |
+| `.simple` | Storage root |
+| `.scv` | Quarantine |
+| `.spipe` | SPipe bounded exception |
+| `src` | Source |
+| `config` | Config |
+| `plugins` | Plugins |
+| `scripts` | Scripts |
+| `tools` | Tools |
+
+**No other files at root.**
+
+## Child Manifests
+
+| Path | Enforces |
+|---|---|
+| `src/FILE.md` | `src/` |
+| `config/FILE.md` | `config/` |
+| `plugins/FILE.md` | `plugins/` |
+EOF
+    cat > "$_dir/src/FILE.md" <<'EOF'
+# src/ Manifest
+
+## Allowed Entries
+
+| Entry | Description |
+|---|---|
+| `app` | Apps — mentions `prose_child_fake` |
+| `FILE.md` | This manifest |
+EOF
+    cat > "$_dir/config/FILE.md" <<'EOF'
+# config/ Manifest
+
+## Allowed Entries
+
+| Entry | Description |
+|---|---|
+| `workspace` | Workspace policy |
+| `FILE.md` | This manifest |
+EOF
+    cat > "$_dir/plugins/FILE.md" <<'EOF'
+# plugins/ Manifest
+
+## Allowed Entries
+
+| Entry | Description |
+|---|---|
+| `spipe` | SPipe plugin |
+| `FILE.md` | This manifest |
+EOF
+    cp "$ROOT_DIR/config/workspace/policy.sdn" "$_dir/config/workspace/policy.sdn"
+    cp "$ROOT_DIR/scripts/check-workspace-root-guard.shs" "$_dir/scripts/check-workspace-root-guard.shs"
+    cp "$ROOT_DIR/scripts/lib/host.shs" "$_dir/scripts/lib/host.shs"
+    cp "$ROOT_DIR/scripts/setup/workspace.shs" "$_dir/scripts/setup/workspace.shs"
+    cp "$ROOT_DIR/scripts/setup/install-must-check-hooks.shs" "$_dir/scripts/setup/install-must-check-hooks.shs"
+    cp "$ROOT_DIR/scripts/hooks/pre-push" "$_dir/scripts/hooks/pre-push"
+    cp "$ROOT_DIR/scripts/hooks/pre-push-worktree-launcher" "$_dir/scripts/hooks/pre-push-worktree-launcher"
+    cp "$ROOT_DIR/scripts/hooks/post-checkout" "$_dir/scripts/hooks/post-checkout"
+    cp "$ROOT_DIR/scripts/check/check-hook-installation.shs" "$_dir/scripts/check/check-hook-installation.shs"
+    cp "$ROOT_DIR/scripts/lib/storage-roots.shs" "$_dir/scripts/lib/storage-roots.shs"
+    cp "$ROOT_DIR/tools/workspace_confinement/simple_landlock_exec.c" "$_dir/tools/workspace_confinement/simple_landlock_exec.c"
+    for stub in pre-push-conflict-tree-guard.shs check-push-must-pass.shs check-core-bare-sanity.shs check-tree-size-push.shs check-no-conflict-tree-push.shs check-no-conflict-markers-push.shs check-no-revert-push.shs; do
+        printf '#!/bin/sh\nexit 0\n' > "$_dir/scripts/check/$stub"
+        chmod +x "$_dir/scripts/check/$stub"
+    done
+    : > "$_dir/README.md"
+    : > "$_dir/.gitignore"
+    : > "$_dir/src/app/main.spl"
+    (
+        cd "$_dir"
+        git init -q
+        git config user.email test@example.com
+        git config user.name test
+        git add -A
+        git commit -qm init
+    )
+}
+
+echo "=== 1. Policy & Guard Defects (G01-G09) ==="
+R1="$WORK/repo1"
+make_fixture_repo "$R1"
+
+# Cycle detection (G04)
+mkdir -p "$R1/src/cyca" "$R1/src/cycb"
+cat > "$R1/src/cyca/FILE.md" <<'EOF'
+# cyca
+## Allowed Entries
+| Entry | Description |
+|---|---|
+| `FILE.md` | Self |
+## Child Manifests
+| Path | Enforces |
+|---|---|
+| `../cycb/FILE.md` | Escape/cycle |
+EOF
+cp "$R1/FILE.md" "$WORK/root_bak.md"
+printf '| `src/cyca/FILE.md` | cycle |\n' >> "$R1/FILE.md"
+rc=0; WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit >/dev/null 2>&1 || rc=$?
+cp "$WORK/root_bak.md" "$R1/FILE.md"
+rm -rf "$R1/src/cyca" "$R1/src/cycb"
+[ "$rc" -eq 2 ] && ok "G04 escaping/cyclic manifest link returns exit 2" || fail_case "G04 escape/cycle" "got rc=$rc"
+
+# Duplicate entry in manifest (G04)
+cp "$R1/src/FILE.md" "$WORK/src_bak.md"
+printf '| `app` | Duplicate |\n' >> "$R1/src/FILE.md"
+rc=0; WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit >/dev/null 2>&1 || rc=$?
+cp "$WORK/src_bak.md" "$R1/src/FILE.md"
+[ "$rc" -eq 2 ] && ok "G04 duplicate entry in manifest returns exit 2" || fail_case "G04 duplicate" "got rc=$rc"
+
+# SPipe bounded exception: .spipe/state allowed, plugins/unrelated denied (G05)
+printf '.spipe/session1/state.md\n' > "$WORK/spipe_ok.txt"
+WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit --path-file "$WORK/spipe_ok.txt" >/dev/null && ok "G05 SPipe declared scope allowed" || fail_case "G05 SPipe ok" "rejected"
+printf 'plugins/unrelated_plugin/x.spl\n' > "$WORK/spipe_bad.txt"
+rc=0; WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit --path-file "$WORK/spipe_bad.txt" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && ok "G05 unrelated plugins/ entry denied despite SPipe exception" || fail_case "G05 unrelated plugins" "got rc=$rc"
+
+# NUL-delimited path with embedded newline and whitespace (G08)
+python3 - "$WORK/nul_paths.bin" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as fh:
+    fh.write(b"bad root\nwith newline.txt\0")
+PY
+rc=0; WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit --path-file "$WORK/nul_paths.bin" --nul > "$WORK/nul.out" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && grep -q "WRG001" "$WORK/nul.out" && ok "G08 NUL-delimited path with embedded newline detected" || fail_case "G08 newline path" "rc=$rc"
+
+# Staged manifest removing allowlist entry expands check to existing staged entries (G08)
+(
+    cd "$R1"
+    cp src/FILE.md "$WORK/src_idx_bak.md"
+    sed '/| `app` |/d' src/FILE.md > src/FILE.md.new && mv src/FILE.md.new src/FILE.md
+    git add src/FILE.md
+    rc=0; WRG_ROOT_DIR="$R1" sh "$ROOT_DIR/scripts/check-workspace-root-guard.shs" audit --staged > "$WORK/idx_exp.out" 2>&1 || rc=$?
+    mv "$WORK/src_idx_bak.md" src/FILE.md
+    git reset -q HEAD src/FILE.md
+    [ "$rc" -eq 1 ] && grep -q "WRG003.*src/app" "$WORK/idx_exp.out"
+) && ok "G08 staged manifest removal expands validation to affected staged entries" || fail_case "G08 staged manifest expansion" "did not catch src/app"
+
+echo "=== 2. Dry-Run Zero Mutation on Fresh Clone ==="
+R2="$WORK/repo_fresh"
+make_fixture_repo "$R2"
+WORKSPACE_ROOT_DIR="$R2" sh "$R2/scripts/setup/workspace.shs" clean --dry-run >/dev/null
+WORKSPACE_ROOT_DIR="$R2" sh "$R2/scripts/setup/workspace.shs" doctor >/dev/null
+if [ ! -e "$R2/.simple" ] && [ ! -e "$R2/.scv" ]; then
+    ok "clean --dry-run and doctor make zero mutations on fresh uninitialized clone"
+else
+    fail_case "fresh clone dry-run" "created .simple or .scv"
+fi
+
+echo "=== 3. Clone Setup, Foreign Hook Preservation, and Linked Worktree Isolation ==="
+R3="$WORK/repo_wt"
+make_fixture_repo "$R3"
+USER_STORE="$WORK/user_store"
+mkdir -p "$R3/.git/hooks"
+printf '#!/bin/sh\n# foreign hook\nexit 0\n' > "$R3/.git/hooks/pre-push"
+chmod +x "$R3/.git/hooks/pre-push"
+
+SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" sh "$R3/scripts/setup/workspace.shs" setup >/dev/null
+[ -f "$R3/.git/hooks/pre-push.local" ] && ok "workspace setup preserved foreign pre-push as pre-push.local" || fail_case "foreign hook" "pre-push.local missing"
+[ -f "$R3/.simple/storage/workspace/setup-receipt.sdn" ] && ok "workspace setup wrote setup receipt in W/workspace/" || fail_case "setup receipt" "missing"
+
+# Create linked worktree
+WT2="$WORK/repo_wt_linked"
+( cd "$R3" && git worktree add -q -b wt-branch "$WT2" )
+SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$WT2" sh "$WT2/scripts/setup/workspace.shs" ensure --quiet
+[ -f "$WT2/.simple/storage/workspace/worktree-receipt.sdn" ] && ok "linked worktree initialized isolated W/workspace/ receipt" || fail_case "linked worktree" "receipt missing"
+
+# Inherited SIMPLE_WORKTREE_STORAGE_ROOT from R3 must be REFUSED in WT2
+rc=0
+SIMPLE_USER_STORAGE_ROOT="$USER_STORE" SIMPLE_WORKTREE_STORAGE_ROOT="$R3/.simple/storage" \
+    WORKSPACE_ROOT_DIR="$WT2" sh "$WT2/scripts/setup/workspace.shs" doctor >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "inherited wrong-worktree SIMPLE_WORKTREE_STORAGE_ROOT refused in linked worktree" || fail_case "cross-worktree root" "not refused"
+
+echo "=== 4. Storage Segment Validation & Safe Cleanup ==="
+# Invalid tool segment rejected
+rc=0
+sh -c '. "$1"; simple_tool_storage_init "$2" "../escape"' sh "$ROOT_DIR/scripts/tool/storage-roots.shs" "$R3" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && ok "storage-roots.shs rejects escaping tool_id segment" || fail_case "invalid tool_id" "rc=$rc"
+rc=0
+sh -c '. "$1"; simple_tool_storage_init "$2" "CON"' sh "$ROOT_DIR/scripts/tool/storage-roots.shs" "$R3" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && ok "storage-roots.shs rejects portable reserved segment CON" || fail_case "reserved segment" "rc=$rc"
+
+# Cleanup skips live lease & preserves W/workspace/ and W/evidence/
+mkdir -p "$R3/.simple/storage/tmp/op1/sess_dead" "$R3/.simple/storage/tmp/op1/sess_live" "$R3/.simple/storage/evidence/rel1"
+: > "$R3/.simple/storage/tmp/op1/sess_dead/junk.txt"
+: > "$R3/.simple/storage/tmp/op1/sess_live/.simple-live-lease.worker"
+: > "$R3/.simple/storage/evidence/rel1/keep.json"
+SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" sh "$R3/scripts/setup/workspace.shs" clean --apply >/dev/null
+if [ ! -e "$R3/.simple/storage/tmp/op1/sess_dead" ] && \
+   [ -d "$R3/.simple/storage/tmp/op1/sess_live" ] && \
+   [ -f "$R3/.simple/storage/evidence/rel1/keep.json" ] && \
+   [ -f "$R3/.simple/storage/workspace/setup-receipt.sdn" ]; then
+    ok "clean --apply removed dead scratch, preserved live lease, W/evidence/, and W/workspace/"
+else
+    fail_case "safe cleanup" "unexpected cleanup state"
+fi
+
+echo "=== 5. Native Linux Landlock Worker Confinement ==="
+if [ "$(uname -s)" = "Linux" ] && [ -x "$R3/.simple/storage/workspace/bin/simple_landlock_exec" ]; then
+    # Build profile: can write to TMPDIR, cannot create/modify/unlink in source tree
+    SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" \
+        sh "$R3/scripts/setup/workspace.shs" run --profile build -- sh -c 'echo ok > "$TMPDIR/out.txt" && test "$SIMPLE_WORKSPACE_PROTECTION_STATUS" = confined' \
+        && ok "workspace run --profile build allows writes to owned TMPDIR with status=confined" \
+        || fail_case "landlock build allow" "failed"
+
+    rc=0
+    SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" \
+        sh "$R3/scripts/setup/workspace.shs" run --profile build -- sh -c 'echo bad > "$1/src/pwned.spl"' sh "$R3" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] && [ ! -e "$R3/src/pwned.spl" ] && ok "Landlock denied source-tree file creation in build profile" || fail_case "landlock create deny" "rc=$rc"
+
+    rc=0
+    SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" \
+        sh "$R3/scripts/setup/workspace.shs" run --profile build -- truncate -s 0 "$R3/README.md" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] && ok "Landlock denied source-tree truncate in build profile" || fail_case "landlock truncate deny" "rc=$rc"
+
+    # Release profile must fail closed when immutable backend is unavailable
+    rc=0
+    SIMPLE_USER_STORAGE_ROOT="$USER_STORE" WORKSPACE_ROOT_DIR="$R3" \
+        sh "$R3/scripts/setup/workspace.shs" run --profile release -- true >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && ok "workspace run --profile release refuses non-immutable backend fail-closed" || fail_case "release profile strict" "rc=$rc"
+else
+    printf '  [SKIP] Linux Landlock native test unsupported on this host (%s)\n' "$(uname -s)"
+fi
+
+echo "=== 6. Release Phase Schema & Metadata Gates ==="
+sh "$ROOT_DIR/scripts/release/phase-schema.shs" --self-test >/dev/null && ok "phase-schema.shs --self-test" || fail_case "phase-schema selftest" "failed"
+sh "$ROOT_DIR/scripts/release/phase-schema.shs" check-repo --root "$ROOT_DIR" >/dev/null && ok "phase-schema.shs check-repo (version/channel/Apache-2.0)" || fail_case "phase-schema check-repo" "failed"
+
+echo "=== 7. Performance Benchmark (Section 11.2: 200 boundaries, 10,000 decls, 1,000 changed paths + 20k unrelated subtree) ==="
+PERF_DIR="$WORK/perf_fixture"
+python3 - "$PERF_DIR" "$ROOT_DIR" <<'PY'
+import os, resource, statistics, subprocess, sys, time
+
+perf_dir, root_dir = sys.argv[1:3]
+os.makedirs(os.path.join(perf_dir, "config", "workspace"), exist_ok=True)
+with open(os.path.join(root_dir, "config", "workspace", "policy.sdn"), "r") as src:
+    with open(os.path.join(perf_dir, "config", "workspace", "policy.sdn"), "w") as dst:
+        dst.write(src.read())
+
+# 200 manifest boundaries, 50 immediate declarations each = 10,000 declarations
+root_rows = [
+    "| `FILE.md` | root |",
+    "| `config` | config |",
+    "| `unrelated_huge` | unrelated subtree |",
+]
+child_links = []
+for b in range(200):
+    bname = f"b{b:03d}"
+    root_rows.append(f"| `{bname}` | boundary {b} |")
+    child_links.append(f"| `{bname}/FILE.md` | boundary {b} |")
+    bdir = os.path.join(perf_dir, bname)
+    os.makedirs(bdir, exist_ok=True)
+    with open(os.path.join(bdir, "FILE.md"), "w") as fh:
+        fh.write(f"# {bname}\n\n## Allowed Entries\n\n| Entry | Description |\n|---|---|\n| `FILE.md` | self |\n")
+        for e in range(50):
+            fh.write(f"| `e{e:02d}` | entry {e} |\n")
+
+with open(os.path.join(perf_dir, "FILE.md"), "w") as fh:
+    fh.write("# Perf Root\n\n## Root Files\n\n| File/Directory | Description |\n|---|---|\n")
+    fh.write("\n".join(root_rows))
+    fh.write("\n\n**No other files at root.**\n\n## Child Manifests\n\n| Path | Enforces |\n|---|---|\n")
+    fh.write("\n".join(child_links) + "\n")
+
+changed_file = os.path.join(perf_dir, "changed_1000.txt")
+with open(changed_file, "w") as fh:
+    for i in range(1000):
+        b = i % 200
+        e = (i // 200) % 50
+        fh.write(f"b{b:03d}/e{e:02d}/leaf_{i}.spl\n")
+
+# Create a 20,000-file unrelated subtree to test G10 subtree independence
+huge_dir = os.path.join(perf_dir, "unrelated_huge", "sub")
+os.makedirs(huge_dir, exist_ok=True)
+for i in range(20000):
+    open(os.path.join(huge_dir, f"u{i}.txt"), "w").close()
+
+subprocess.run(["git", "init", "-q"], cwd=perf_dir, check=True)
+
+env = os.environ.copy()
+env["WRG_ROOT_DIR"] = perf_dir
+guard = os.path.join(root_dir, "scripts", "check-workspace-root-guard.shs")
+
+# Warm-up + 7 timed samples for 1,000 changed paths across 200 boundaries / 10k declarations
+samples_ms = []
+for run in range(8):
+    t0 = time.perf_counter()
+    p = subprocess.run(["sh", guard, "audit", "--path-file", changed_file], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    if p.returncode != 0:
+        sys.stderr.write(f"Perf fixture failed rc={p.returncode}: {p.stdout.decode()} {p.stderr.decode()}\n")
+        sys.exit(1)
+    if run > 0:
+        samples_ms.append(dt_ms)
+
+# Small 5-path check despite 20,000-file unrelated subtree
+small_file = os.path.join(perf_dir, "changed_5.txt")
+with open(small_file, "w") as fh:
+    for i in range(5):
+        fh.write(f"b00{i}/e00/small.spl\n")
+small_ms = []
+for run in range(6):
+    t0 = time.perf_counter()
+    p = subprocess.run(["sh", guard, "audit", "--path-file", small_file], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert p.returncode == 0
+    if run > 0:
+        small_ms.append(dt_ms)
+
+rss_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+p50 = statistics.median(samples_ms)
+p95 = sorted(samples_ms)[max(0, int(len(samples_ms) * 0.95) - 1)]
+small_p50 = statistics.median(small_ms)
+
+print(f"  [PERF] 200 boundaries / 10,000 decls / 1,000 changed paths (20k unrelated files): p50={p50:.1f}ms p95={p95:.1f}ms max_child_rss={rss_kb/1024:.2f}MiB")
+print(f"  [PERF] 5 changed paths (20k unrelated files): p50={small_p50:.1f}ms")
+if rss_kb / 1024.0 > 64.0:
+    sys.stderr.write(f"PERF RSS budget exceeded: {rss_kb/1024.0:.2f} MiB\n")
+    sys.exit(1)
+PY
+ok "Performance benchmark completed and reported"
+
+printf '\nworkspace_architecture_test: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

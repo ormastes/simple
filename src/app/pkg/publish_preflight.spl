@@ -1,0 +1,93 @@
+# Local byte/metadata consistency only. Locally calculated digests provide no
+# publisher authentication, namespace authorization or registry admission.
+use app.pkg.archive.{PackageArchiveLimits, decode_verified_package_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, validate_package_archive_descriptor}
+use app.pkg.archive_integrity.{package_bytes_sha256, validate_package_archive_integrity}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection}
+use app.pkg.archive_stage.{_package_stage_bytes_equal}
+use app.pkg.release_sidecar.{PackageReleaseSidecar, _decode_package_release_sidecar_fields, PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use app.pkg.registry_dependency.{decode_registry_dependencies, encode_registry_dependencies}
+use app.pkg.registry_version.{parse_registry_version}
+use app.pkg.register.{validate_registration_registry_id, validate_registration_package, registration_component}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub enum PackagePublicationReadiness:
+    LocalValidatedOnly
+
+pub struct PackagePublishPreflight:
+    readiness: PackagePublicationReadiness
+    selection: PackageArchiveSelection
+    @allow(primitive_api) # reason: exact locally inspected sidecar wire length
+    sidecar_length: i64
+    @allow(primitive_api) # reason: exact verified archive member count
+    members: i64
+    @allow(primitive_api) # reason: explicit declarative dependency count
+    dependencies: i64
+
+fn _publish_parse(bytes: [u8], maximum: i64) -> Result<SdnValue, text>:
+    val depth = if maximum == PACKAGE_RELEASE_SIDECAR_MAX_BYTES: 12 else: 16
+    val limits = SdnStrictLimitsV1(max_source_bytes: maximum, max_depth: depth, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid publish metadata ({issue.code})")
+
+pub fn validate_package_publish_preflight(archive: [u8], sidecar_bytes: [u8],
+        expected: PackageDescriptorIdentity, limits: PackageArchiveLimits) -> Result<PackagePublishPreflight, text>:
+    if archive.len() > limits.compressed_bytes:
+        return Err("Publish archive exceeds compressed-size limit")
+    val sidecar = _decode_publish_sidecar(sidecar_bytes, expected)?
+    val archive_digest = package_bytes_sha256(archive)?
+    val selection = _select_publish_archive(sidecar, archive_digest, archive.len())?
+    val candidate = selection.artifact
+    val files = decode_verified_package_archive(archive, candidate.sha256, limits)?
+    validate_package_archive_descriptor(files, expected, candidate.variant)?
+    validate_package_archive_integrity(files)?
+    val descriptor = _publish_parse(files[0].data, 65536)?
+    _require_publish_dependencies(descriptor, sidecar)?
+    Ok(PackagePublishPreflight(readiness: PackagePublicationReadiness.LocalValidatedOnly,
+        selection: selection,
+        sidecar_length: sidecar_bytes.len(), members: files.len(), dependencies: sidecar.dependencies.len()))
+
+# Both local paths consume one immutable sidecar byte snapshot. This uses the
+# release owner's exact strict limits and field binder, with no second parse.
+fn _decode_publish_sidecar(sidecar_bytes: [u8], expected: PackageDescriptorIdentity) -> Result<PackageReleaseSidecar, text>:
+    validate_registration_registry_id(expected.registry)?
+    validate_registration_package(expected.name)?
+    parse_registry_version(expected.version)?
+    if not registration_component(expected.kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64):
+        return Err("Publish preflight requires an explicit package kind")
+    val sidecar_record = _publish_parse(sidecar_bytes, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+    val canonical = sdn_encode_canonical(sidecar_record)
+    if not _package_stage_bytes_equal(sidecar_bytes, text_to_bytes_linear(canonical)) and
+            not _package_stage_bytes_equal(sidecar_bytes, text_to_bytes_linear(canonical + "\n")):
+        return Err("Publish preflight requires a canonical SDN release sidecar")
+    val sidecar_digest = package_bytes_sha256(sidecar_bytes)?
+    _decode_package_release_sidecar_fields(sidecar_record, expected, sidecar_digest)
+
+# reason: length is the exact bounded retained/buffered compressed wire count.
+@allow(primitive_api)
+fn _select_publish_archive(sidecar: PackageReleaseSidecar, archive_digest: text,
+        length: i64) -> Result<PackageArchiveSelection, text>:
+    var selected: PackageArchiveCandidate? = None
+    for candidate in sidecar.artifacts.candidates:
+        if candidate.sha256 == archive_digest and candidate.length == length:
+            if selected.?:
+                return Err("Publish sidecar ambiguously binds the same archive more than once")
+            selected = Some(candidate)
+    val candidate = match selected:
+        case Some(value): value
+        case None: return Err("Publish archive digest or length differs from the release sidecar")
+    Ok(PackageArchiveSelection(identity: sidecar.artifacts.identity,
+        sidecar_sha256: sidecar.artifacts.sidecar_sha256, artifact: candidate))
+
+fn _require_publish_dependencies(descriptor: SdnValue, sidecar: PackageReleaseSidecar) -> Result<(), text>:
+    val embedded_dependencies = encode_registry_dependencies(decode_registry_dependencies(descriptor)?)?
+    val declared_dependencies = encode_registry_dependencies(sidecar.dependencies)?
+    if sdn_encode_canonical(embedded_dependencies) != sdn_encode_canonical(declared_dependencies):
+        return Err("Publish sidecar dependencies differ from the embedded descriptor")
+    Ok(())

@@ -8,7 +8,11 @@ the lane's own domain operations (advance, pipeline value, open count).
 """
 
 use std.spec
-use lanes.crm.{Lead, validate_lead, advance_lead, pipeline_value, open_lead_count, submit_lead_write}
+use lanes.crm.{
+    Lead, Contact, Activity, validate_lead, advance_lead, pipeline_value,
+    open_lead_count, stage_probability_bps, weighted_pipeline_value,
+    active_open_lead_count, submit_lead_write
+}
 use framework.guarded.{Tenant, Actor, Session}
 
 describe "CRM lane — guarded writes":
@@ -95,3 +99,20 @@ describe "CRM lane — domain operations":
         leads.push(c)
         expect(pipeline_value(leads)).to_equal(300)
         expect(open_lead_count(leads)).to_equal(2)
+
+    it "computes weighted pipeline value, contacts, activities, and excludes lost leads from active open count":
+        val c = Contact { id: 1, account: "Acme", name: "Mina", email: "mina@acme.test" }
+        val act = Activity { id: 1, lead_id: 1, kind: "call", note: "Discovery", done: true }
+        expect(c.email).to_equal("mina@acme.test")
+        assert_true(act.done)
+        expect(stage_probability_bps("qualified")).to_equal(3000)
+        expect(stage_probability_bps("negotiation")).to_equal(8000)
+        expect(stage_probability_bps("lost")).to_equal(0)
+
+        var leads: [Lead] = []
+        leads.push(Lead { id: 1, name: "L1", account: "Acme", contact: "Mina", stage: "qualified", value: 10000, next_action: "demo" })
+        leads.push(Lead { id: 2, name: "L2", account: "North", contact: "Jun", stage: "negotiation", value: 20000, next_action: "close" })
+        leads.push(Lead { id: 3, name: "L3", account: "Old", contact: "Ara", stage: "lost", value: 50000, next_action: "none" })
+        # 10000*30% + 20000*80% + 50000*0% = 3000 + 16000 = 19000
+        expect(weighted_pipeline_value(leads)).to_equal(19000)
+        expect(active_open_lead_count(leads)).to_equal(2)

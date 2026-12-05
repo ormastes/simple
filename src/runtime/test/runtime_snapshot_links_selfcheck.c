@@ -1,5 +1,9 @@
 /* Focused hosted snapshot-link boundary. Build with function-section GC so
  * the unrelated core-host services are not pulled into this small executable. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,8 +114,11 @@ int main(void) {
     RemoveDirectoryA(root);
     return ok ? 0 : 1;
 #else
-    char root[] = "/tmp/simple-snapshot-links-XXXXXX";
-    if (!mkdtemp(root)) return 2;
+    const char* scratch = getenv("TMPDIR");
+    if (!scratch || !*scratch) scratch = "/tmp";
+    char root[4096 - sizeof("/dirlink/nested")];
+    int root_length = snprintf(root, sizeof(root), "%s/simple-snapshot-links-XXXXXX", scratch);
+    if (root_length < 0 || (size_t)root_length >= sizeof(root) || !mkdtemp(root)) return 2;
     char target[4096], other[4096], link[4096], directory[4096], dir_link[4096];
     char nested_link[4096], escaped[4096];
     snprintf(target, sizeof(target), "%s/target.txt", root);

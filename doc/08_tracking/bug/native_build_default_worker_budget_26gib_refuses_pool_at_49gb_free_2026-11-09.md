@@ -39,3 +39,17 @@ Specs: `test/01_unit/app/cli/file_worker_pool_per_file_price_spec.spl` (4/4 GREE
 `test/01_unit/app/cli/native_build_49gb_pool_admission_spec.spl` (4/4 GREEN, pins `49251808` kB
 free commit through `shard_mem_clamp` + `file_worker_pool_refusal` admitting 3–4 workers).
 Waiting for live native verification (`native-build src/app/mcp/main.spl`) on a < 91 GB host without the `SIMPLE_*_SHARD_WORKER_KB` workaround.
+
+
+## Update 2026-11-29
+
+Re-verified all unit specs on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter`):
+- `test/01_unit/app/cli/file_worker_pool_per_file_price_spec.spl`: `4/4` passed
+- `test/01_unit/app/cli/file_worker_pool_host_key_price_spec.spl`: `4/4` passed
+- `test/01_unit/app/cli/native_build_49gb_pool_admission_spec.spl`: `4/4` passed
+- `test/01_unit/app/cli/shard_mem_clamp_spec.spl`: `40/40` passed
+- `test/01_unit/app/cli/shard_budget_clamp_fallback_spec.spl`: `7/7` passed
+- `test/01_unit/app/cli/p3_shard_admission_diag_spec.spl`: `4/4` passed
+- `test/01_unit/app/cli/mir_shard_budget_admission_spec.spl`: `2/2` passed
+
+Live `native-build src/app/mcp/main.spl` CLI verification still requires a compiled self-hosted binary (interpreted `src/app/cli/native_build_main.spl` timed out at 90s during inventory decode under the Rust seed). Status remains `fix-implemented-verification-pending` in `doc/08_tracking/bug/db/native_build_default_worker_budget_26gib_refuses_pool_at_49gb_free_2026-11-09.sdn`.

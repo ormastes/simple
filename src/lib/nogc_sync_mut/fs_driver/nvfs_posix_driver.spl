@@ -323,14 +323,26 @@ impl NvfsPosixDriver:
         self._with_owned_operation(\: self.inner.pwrite_handle(handle, patch, offset))
 
     fn pwrite(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
-        self._with_owned_operation(\:
-            val length = buf.len() as i64
-            if not _nvfs_posix_range_valid(offset, length): return Err(FsError.InvalidArg)
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val length = buf.len() as i64
+        val result: Result<i64, FsError> = if not _nvfs_posix_range_valid(offset, length):
+            Err(FsError.InvalidArg)
+        else:
             val write_r = self.inner.pwrite_bytes_handle(handle, offset, buf)
-            if write_r.is_err(): return Err(write_r.unwrap_err())
-            val written = write_r.unwrap()
-            if written < 0 or written > length: return Err(FsError.IoError(code: 0))
-            Ok(written))
+            if write_r.is_err():
+                Err(write_r.unwrap_err())
+            else:
+                val written = write_r.unwrap()
+                if written < 0 or written > length:
+                    Err(FsError.IoError(code: 0u32))
+                else:
+                    Ok(written)
+        if nvfs_operation_end_v1(lease).is_err():
+            return Err(FsError.IoError(code: 0u32))
+        result
 
     fn pread_handle(handle: FileHandle, offset: i64, length: i64) -> Result<text, FsError>:
         self._with_owned_operation(\: self.inner.pread_handle(handle, offset, length))
@@ -391,7 +403,7 @@ impl NvfsPosixDriver:
     fn fstat(handle: FileHandle) -> Result<FileStat, FsError>:
         self._with_owned_operation(\: self.inner.fstat(handle))
 
-    fn _with_owned_operation<T>(action: fn() -> Result<T, FsError>) -> Result<T, FsError>:
+    fn _begin_owned_operation() -> Result<NvfsOperationLeaseV1, FsError>:
         if self.device_binding.is_some() and self.device_region.is_none():
             return Err(FsError.StaleHandle)
         val lease_r = if self.device_binding.is_none():
@@ -405,6 +417,12 @@ impl NvfsPosixDriver:
             if err == NvfsOperationLeaseErrorV1.Busy:
                 return Err(FsError.Transient(code: 0u32))
             return Err(FsError.StaleHandle)
+        Ok(lease_r.unwrap())
+
+    fn _with_owned_operation<T>(action: fn() -> Result<T, FsError>) -> Result<T, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
         val lease = lease_r.unwrap()
         val result = action()
         if nvfs_operation_end_v1(lease).is_err():

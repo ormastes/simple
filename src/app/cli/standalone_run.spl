@@ -1,0 +1,94 @@
+# Ordinary non-Git script execution has no SCV admission or reusable index
+# authority. Immutable build/bootstrap paths must never enter this route.
+use app.io.env_ops.{env_get, env_unset, env_vars, cwd}
+use app.io.file_ops.{path_absolute, file_exists, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.path.{dirname}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1}
+use compiler.driver.driver_api_interpret.{interpret_file_as_command}
+use app.io.strict_jit_run.{cli_backend_jit_required_v1, cli_strict_jit_run_v1}
+use app.io.cli_commands.{cli_report_interpret_result}
+use app.io.cli_ops.{_cli_eprint, cli_execution_intent_rejected_v1}
+
+fn _standalone_requires_git_admission(path: text) -> bool:
+    var parent = path_absolute(path).replace("\\", "/")
+    for component in parent.split("/"):
+        if component == "." or component == "..": return true
+    # Refuse ambiguous/unbounded ancestry and link ancestors rather than infer
+    # that a path through a redirected directory is outside a Git source root.
+    for depth in 0..256:
+        if not dir_is_real_no_follow(parent): return true
+        if file_exists(parent + "/.git"): return true
+        if parent == "/" or (parent.byte_len() == 3 and parent.ends_with(":/")): return false
+        val next = dirname(parent)
+        if next == parent or next == "": return false
+        parent = next
+    true
+
+fn _standalone_strict_key(name: text) -> bool:
+    val key = name.upper()
+    key.starts_with("SIMPLE_BOOTSTRAP") or key.starts_with("SIMPLE_NATIVE_") or
+        key.starts_with("SIMPLE_RELEASE_") or key.starts_with("SIMPLE_PHASE") or
+        key.starts_with("SIMPLE_STAGE") or
+        key.starts_with("SIMPLE_SCV_STRICT") or
+        (key.starts_with("SIMPLE_") and (key.contains("_WORKER") or key.contains("_SHARD")))
+
+# reason: predicate classifies an argv route; it does not confer artifact or source admission
+@allow(primitive_api)
+pub fn ordinary_standalone_run(args: [text]) -> bool:
+    if args.len() < 2 or args[0] != "run" or not args[1].ends_with(".spl"):
+        return false
+    # Tail options belong to cli_handle_run. Only its explicit program argv
+    # separator is accepted here, preserving capture/profile semantics there.
+    if args.len() > 2 and args[2] != "--": return false
+    if not file_is_regular_no_follow(path_absolute(args[1])) or
+            driver_admitted_epoch_active_v1(): return false
+    val environment = match env_vars():
+        case Some(rows): rows
+        case None: return false
+    for (name, value) in environment:
+        if value != "" and _standalone_strict_key(name): return false
+    not _standalone_requires_git_admission(cwd()) and
+        not _standalone_requires_git_admission(dirname(path_absolute(args[1])))
+
+pub fn clear_standalone_source_authority() -> Result<(), text>:
+    if driver_admitted_epoch_active_v1(): return Err("Standalone run cannot replace an admitted source epoch")
+    val environment = match env_vars():
+        case Some(rows): rows
+        case None: return Err("Cannot enumerate inherited source authority")
+    # Refuse strict state before clearing anything. An inherited stale snapshot
+    # is removable; a worker/strict request is not a request for local execution.
+    for (name, value) in environment:
+        if value != "" and _standalone_strict_key(name):
+            return Err("Standalone run refuses strict or worker source authority")
+    for (name, _) in environment:
+        val key = name.upper()
+        if key.starts_with("SIMPLE_SCV_") or key.starts_with("SIMPLE_PACKAGE_INDEX_"):
+            if not env_unset(name) or (env_get(name) ?? "") != "":
+                return Err("Cannot clear inherited standalone source authority: " + name)
+    Ok(())
+
+# reason: GC request and process exit status preserve the ordinary CLI execution contract
+@allow(primitive_api)
+pub fn run_ordinary_standalone(args: [text], gc_off: bool, gc_log: bool = false) -> i64:
+    val strict_jit = cli_backend_jit_required_v1()
+    if not strict_jit and cli_execution_intent_rejected_v1(): return 1
+    if not ordinary_standalone_run(args):
+        _cli_eprint("SCV-E-ADMISSION: standalone route no longer eligible")
+        return 1
+    match clear_standalone_source_authority():
+        case Err(reason):
+            _cli_eprint("SCV-E-ADMISSION: " + reason)
+            return 1
+        case Ok(_): ()
+    if strict_jit: return cli_strict_jit_run_v1(args[1:], gc_log, gc_off)
+    var program: [text] = []
+    if args.len() > 3:
+        for index in 3..args.len(): program.push(args[index])
+    # Argument-aware interpretation deliberately skips try_load_smf_cached and
+    # executable delegation. Cleared index compatibility markers select the
+    # existing cold source route; no snapshot/index generation is fabricated.
+    match interpret_file_as_command(args[1], program, gc_off):
+        case Ok(code): cli_report_interpret_result(args[1], CompileResult.Success(None), code)
+        case Err(result): cli_report_interpret_result(args[1], result)

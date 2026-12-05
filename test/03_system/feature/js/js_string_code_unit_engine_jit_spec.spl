@@ -1,0 +1,68 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter.spl
+#
+# JS string `.length` and indexing in UTF-16 code units, on the JIT lane.
+# The spec runner executes specs on the interpreter, and the two lanes have
+# differed on array value semantics
+# (doc/08_tracking/bug/jit_if_expression_array_aliases_source_2026-12-01.md),
+# so the engine is also driven from a child `simple run --mode=jit`. The
+# runner exports SIMPLE_EXECUTION_MODE=interpret to children and that
+# overrides --mode=jit, so the child is started through env -u.
+#
+# POSIX only: the child is launched through /usr/bin/env. On a host without
+# it the example fails; it does not skip.
+#
+# Expected values are node v22.14.0 results.
+# @tag:unix
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, getpid, time_now_unix_micros}
+
+fn _simple_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "":
+        return from_env
+    "bin/simple"
+
+fn _write_probe() -> text:
+    val directory = "build/test/js_string_code_unit_engine_{getpid()}_{time_now_unix_micros()}"
+    val _made = dir_create_all(directory)
+    val path = directory + "/probe.spl"
+    val _wrote = file_write(path,
+        "use std.js.engine.js_error.{{JsLogger, LogLevel}}\n" +
+        "use std.js.engine.parser.{{JsParser}}\n" +
+        "use std.nogc_sync_mut.js.engine.interpreter.{{JsInterpreter}}\n" +
+        "use std.js.types.js_types.{{JsValue}}\n" +
+        "fn show(v: JsValue) -> text:\n" +
+        "    match v:\n" +
+        "        JsValue.Number(n): \"{{n}}\"\n" +
+        "        JsValue.String(s): s\n" +
+        "        _: \"[value]\"\n" +
+        "fn run_js(source: text) -> text:\n" +
+        "    val logger = JsLogger.new(\"probe\", LogLevel.Error)\n" +
+        "    val parser = JsParser.new(source, logger)\n" +
+        "    match parser.parse_program():\n" +
+        "        Ok(stmts):\n" +
+        "            val interp = JsInterpreter.new(logger)\n" +
+        "            match interp.execute(stmts):\n" +
+        "                Ok(value):\n" +
+        "                    return show(value)\n" +
+        "                Err(e):\n" +
+        "                    return \"Error\"\n" +
+        "        Err(e):\n" +
+        "            return \"SyntaxError\"\n" +
+        "fn main():\n" +
+        "    print \"PROBE walk=\" + run_js(\"var s = 'a😀é€😀z'; var t = 0; for (var i = 0; i < s.length; i++) t += s.charCodeAt(i); s.length + ':' + t\")\n" +
+        "    print \"PROBE ring=\" + run_js(\"var a = ['é1', '€2', '😀3', 'é4€', '😀😀5', 'ñ6', 'ü7', 'ö8', 'ä9', 'ß10']; var n = 0; for (var r = 0; r < 2; r++) for (var i = 0; i < a.length; i++) n += a[i].length * (i + 1) + a[i].charCodeAt(a[i].length - 1); '' + n\")\n" +
+        "    print \"PROBE index=\" + run_js(\"'a😀b'[3] + 'a😀b'.charAt(0) + 'a😀b'.at(-1) + 'abc'[1]\")\n" +
+        "    print \"PROBE slice=\" + run_js(\"'a😀b'.slice(0, 'a😀b'.length - 1) + ':' + 'a😀b'.slice('a😀b'.length - 1) + ':' + 'a😀b'.substring('a😀b'.length - 1) + ':' + 'a😀b'.substr(1, 2)\")\n" +
+        "    print \"PROBE find=\" + run_js(\"'a😀b'.indexOf('b') + ':' + ('x😀😀y'.lastIndexOf('y') === 'x😀😀y'.length - 1 ? 1 : 0) + ':' + ('a😀b'.includes('b', 3) ? 1 : 0) + ':' + ('a😀b'.startsWith('b', 3) ? 1 : 0) + ':' + ('a😀b'.endsWith('😀', 3) ? 1 : 0)\")\n" +
+        "    print \"PROBE methods=\" + run_js(\"'a😀b'.codePointAt(1) + ':' + 'a😀b'.codePointAt(2) + ':' + 'a😀b'.padStart(6, '-') + ':' + ('a😀b'.split('').length === 4 ? 1 : 0) + ':' + '😀ab'.match(/b/).index + ':' + /b/.exec('😀ab').index + ':' + '😀ab'.search(/b/) + ':' + '😀ab'.replace(/b/, function(m, off){ return off; })\")\n" +
+        "    print \"PROBE long=\" + run_js(\"var s = '😀'; for (var i = 0; i < 12; i++) s += s; s.length + ':' + s.charCodeAt(8191) + ':' + s.charCodeAt(8190)\")\n")
+    path
+
+describe "JS string code units on the JIT lane":
+    it "matches node for length and indexing":
+        val (out, err, rc) = process_run_timeout("/usr/bin/env", ["-u", "SIMPLE_EXECUTION_MODE", "-u", "SIMPLE_RUNTIME_MODE", _simple_bin(), "run", _write_probe(), "--mode=jit"], 300000)
+        val clean = rc == 0 and out.contains("PROBE walk=8:233194") and out.contains("PROBE ring=17958") and out.contains("PROBE index=babb") and out.contains("PROBE slice=a😀:b:b:😀") and out.contains("PROBE find=3:1:1:1:1") and out.contains("PROBE methods=128512:56832:--a😀b:1:3:3:3:😀a3") and out.contains("PROBE long=8192:56832:55357")
+        if not clean:
+            print "probe FAILED rc={rc}\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+        expect(clean).to_equal(true)

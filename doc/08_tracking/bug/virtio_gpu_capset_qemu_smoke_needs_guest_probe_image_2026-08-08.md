@@ -114,3 +114,14 @@ resolved.
   - `test/01_unit/os/wm_bf10/bf10_virtio_capset_and_gpu_probe_spec.spl`: `3 passed, 0 failed` (`outcome=OK`)
   - `test/01_unit/os/drivers/virtio/virtio_gpu_capset_spec.spl`: `46 passed, 0 failed` (`outcome=OK`)
 - **Pending QEMU verification:** Package an OVMF-bootable guest disk image invoking `gpu_capset_probe_main()` (`build/os/simpleos_x86_64_virtio_gpu_capset_probe.img`) and run `sh scripts/check/check-virtio-gpu-capset-qemu.shs` with `-device virtio-gpu-pci` on Linux/OVMF QEMU.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code & packaging fixes (2026-11-29):**
+  - `examples/09_embedded/simple_os/arch/x86_64/virtio_gpu_capset_probe_entry.spl`: OVMF multiboot entry calling `gpu_capset_probe_main(8u32)`.
+  - `scripts/os/build_virtio_gpu_capset_probe_image.shs`: OVMF/GRUB-EFI ESP disk image builder targeting `build/os/simpleos_x86_64_virtio_gpu_capset_probe.img` via `simple_compiler_select`.
+  - `scripts/check/check-virtio-gpu-capset-qemu.shs`: added `--self-test` mode validating probe entry, packaging `--plan`, and capset log accept/reject boundaries.
+- **Host verification:** `sh scripts/check/check-virtio-gpu-capset-qemu.shs --self-test` PASS.
+- **Pending:** build disk image with full cross-compiler + boot under OVMF `qemu-system-x86_64 -device virtio-gpu-pci`.

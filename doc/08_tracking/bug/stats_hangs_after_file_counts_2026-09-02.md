@@ -65,3 +65,16 @@ seed of this vintage.
 2. Re-run after `doc-coverage` is repaired; if the hang disappears, this record
    closes as a duplicate of that one.
 
+
+
+## Update 2026-11-29
+
+Verified end-to-end completion on Linux:
+- `SIMPLE_LIB=src timeout 90 bin/simple run src/app/stats/dynamic.spl --no-report`: exited `0` in ~36s, completing all sections (Files, Counting lines / SLOC, Tests, Test Files by Tier, SDoctest, Markdown, Features, Bugs, Documentation, Coverage, Per-Scope Breakdown).
+- `SIMPLE_LIB=src bin/simple run src/app/stats/dynamic.spl --quick --no-report`: exited `0` in `3.547s`.
+- `test/02_integration/stats_command_spec.spl`: `11/11` passed (`outcome=OK`)
+- `test/02_integration/app/stats_log_modes_spec.spl`: `5/5` passed (`outcome=OK`)
+- `test/02_integration/app/stats_markdown_report_spec.spl`: `1/1` passed (`outcome=OK`)
+- `test/01_unit/compiler/stats_dynamic_numeric_guard_spec.spl`: `1/1` passed (`outcome=OK`)
+
+Status updated to `closed` in `doc/08_tracking/bug/db/stats_hangs_after_file_counts_2026-09-02.sdn`.

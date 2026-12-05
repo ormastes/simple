@@ -1,0 +1,15 @@
+# Rejected TLDR summaries impose inactive nominal requirements
+
+Status: fixing; generated conditional regression and native bootstrap execution UNRUN. Exclusive claim: root-llvm-repair/rejected-tldr-20261130.
+
+The pure-Simple Linux P1 producer from run 46310056183 failed building P2 in [run 46312459270, job 141501763005](https://github.com/ormastes/simple/actions/runs/46312459270/job/141501763005). The first visible semantic error was `E-UNIT-TLDR-PROVIDER-METADATA: required declaration struct WindowsRedirectedImage unavailable` from the SCV snapshot of `src/lib/nogc_sync_mut/io/windows_redirected_process.spl`. Workers exited 1; the later parser_expr ICE was attribution, not proof of a parser crash. The 1639 BLOCKED rows are a cascade. Full child stderr and ICE frames were not retained, so the visible stream cannot prove an exhaustive independent-failure inventory.
+
+`windows_redirected_process.spl:8` places the Image declaration under `@when(os="windows"):`. TLDR summaries deliberately preserve target-neutral declarations and record conditional blocks as fallback rows. The summary surface builder rejects such rows, requiring real source parsing. However, `driver_unit_tldr_imports_v1.spl` persisted all nominal requirements before surface acceptance, then validated those requirements against configured provider HIR. Inactive Windows declarations could consequently become mandatory on Linux. This is a source-backed cause consistent with the actual diagnostic; the exact failed provider HIR was not retained to distinguish omission from symbol-identity corruption independently.
+
+The repair persists requirements only inside successful summary surface admission. An accepted summary whose interface HIR is unavailable still records the same requirements before taking its existing source fallback. Missing, swapped, or wrongly owned declarations remain errors. Conditional declarations themselves and the provider metadata validator remain unchanged.
+
+The added regression generates real TLDR rows for Windows and Linux conditional providers, proves that nominal evidence is present but the surface is rejected, then calls the actual filesystem-backed planner and requires source fallback without unadmitted nominal requirements. Existing accepted-summary missing-interface-HIR and provider identity negative controls remain intact. No fabricated HirModule or source-text-only assertion substitutes for execution.
+
+Acceptance pending: execute the focused spec with a qualified pure-Simple runtime; rebuild P1 through the legitimate Rust bootstrap boundary because the retained P1 embeds the old planner; run actual P1-to-P2 bootstrap and natural link/Hello. The Rust seed is not a normal-test runtime. Root owns source freeze, diagnostic continuation, and independent Windows sibling preservation.
+
+Canonical claim receipt: host `C:/dev/phase4-checker-evidence/rejected-tldr-nominal-claim/claim.stdout`, acquired 2026-11-29T22:07:03Z; global lease wrapper exited 0 with canonical cleanup. Supporting diagnostic retention work is coordinated under this claim and independently reviewed.

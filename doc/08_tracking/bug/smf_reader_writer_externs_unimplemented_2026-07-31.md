@@ -43,3 +43,12 @@ exercised.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 open scaffolding blocking the LINK byte-identical oracle; owner: SMF extern lane.
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED on Linux
+
+- Confirmed zero `rt_smf_reader_*` / `rt_smf_write` extern declarations remain in `src/` (only historical comments). `SmfReaderFfi.open()` in `src/compiler/70.backend/linker/smf_reader.spl` reads via pure-Simple `SmfReaderMemory`, and `SmfWriter.write()` in `src/compiler/70.backend/linker/smf_writer.spl` serializes SMF v1.3 bytes with a 96-byte header trailer.
+- Updated `test/01_unit/compiler/linker/gpu_smf/smf_reader_adapter_spec.spl` from the stale 257-byte (128-byte v1.1 header) expectation to 225 bytes (96-byte v1.3 header trailer introduced in `44f67fbb610`).
+- Verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+  - `test/01_unit/compiler/linker/gpu_smf/smf_reader_adapter_spec.spl`: 7/7 PASS
+  - `test/01_unit/compiler/linker/smf_reader_open_fails_closed_spec.spl`: 2/2 PASS
+  - `test/01_unit/compiler/linker/smf_writer_write_spec.spl`: 8/8 PASS
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

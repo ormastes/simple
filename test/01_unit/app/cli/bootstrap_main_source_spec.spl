@@ -11,6 +11,7 @@ use std.spec.step
 
 use compiler.driver.driver_source_loading.{_driver_resolve_entry_import, _driver_collect_entry_import_source}
 use compiler.frontend.core.parser.{parse_module, parser_has_errors}
+use app.cli.bootstrap_main.{bootstrap_capsule_prepass_worker_args_v1}
 extern fn rt_file_read_text(path: text) -> text?
 fn bootstrap_main_source() -> text:
     rt_file_read_text("src/app/cli/bootstrap_main.spl") ?? ""
@@ -51,7 +52,7 @@ describe "bootstrap main source":
         expect(os_source.contains("use app.cli._CliMain")).to_equal(false)
         expect(focused_source.contains("rt_native_build")).to_equal(false)
         expect(focused_source.contains("native_all")).to_equal(false)
-        expect(focused_source).to_contain("if sources.len() > 6:")
+        expect(focused_source).to_contain("if sources.len() > 10:")
         expect(focused_source).to_contain("val old_target = native_build_env_saved_v1(\"SIMPLE_NATIVE_BUILD_TARGET\")")
         expect(focused_source).to_contain("env_set(\"SIMPLE_NATIVE_BUILD_TARGET\", target)")
         expect(focused_source).to_contain("native_build_env_restore_v1(\"SIMPLE_NATIVE_BUILD_TARGET\", old_target)")
@@ -64,8 +65,8 @@ describe "bootstrap main source":
         expect(focused_source).to_contain("native_build_env_restore_v1(\"SIMPLE_NATIVE_BUILD_CACHE_DIR\", old_cache_dir_saved)")
         expect(focused_source).to_contain("env_set(\"SIMPLE_NATIVE_RUNTIME_BUNDLE\", runtime_bundle)")
         expect(focused_source).to_contain("native_build_env_restore_v1(\"SIMPLE_NATIVE_RUNTIME_BUNDLE\", old_runtime_bundle)")
-        expect(native_link_source).to_contain("stage4_entry == \"src/app/os/main.spl\"")
-        expect(native_link_source).to_contain("not stage4_entry_allowed")
+        expect(native_link_source).to_contain("for allowed in [\"src/app/cli/main.spl\", \"src/app/os/main.spl\"]:")
+        expect(native_link_source).to_contain("val stage4_entry_error = llvm_stage4_entry_authority_error_v1(")
         expect(native_link_source).to_contain("Stage4 strict profile rejects libsimple_native_all.a")
     it "routes authorized Stage4 entries and modes through the pure Simple driver":
         # @req REQ-SSPEC-APP
@@ -317,3 +318,42 @@ describe "bootstrap main source":
         expect(desugar.contains("Dict.new()")).to_equal(false)
         expect(desugar.contains("= Map()")).to_equal(false)
         expect(desugar.contains("= Dict()")).to_equal(false)
+
+    it "strips --source for Stage4 capsule shard prepass while preserving Stage3 and coordinator --source":
+        # @req REQ-SSPEC-APP
+        step("verify Stage4 prepass worker args strip --source to match prepublished closure authority")
+        val raw = [
+            "simple", "native-build", "--entry", "src/app/cli/main.spl",
+            "--source", "src/compiler", "--source=src/lib",
+            "--mode", "dynload", "-o", "build/simple"
+        ]
+        val stage4_prepass = bootstrap_capsule_prepass_worker_args_v1(raw, "1")
+        expect(stage4_prepass).to_equal([
+            "--entry", "src/app/cli/main.spl", "--mode", "dynload", "-o", "build/simple"
+        ])
+        val stage3_prepass = bootstrap_capsule_prepass_worker_args_v1(raw, "")
+        expect(stage3_prepass.contains("--source")).to_equal(true)
+        expect(stage3_prepass.contains("--source=src/lib")).to_equal(true)
+        val coord_no_entry = bootstrap_capsule_prepass_worker_args_v1([
+            "simple", "native-build", "src/app/cli/main.spl", "--source", "src/compiler", "-o", "build/simple"
+        ], "1")
+        expect(coord_no_entry.contains("--source")).to_equal(true)
+
+        # A K1 composition root shadows the fail-closed stub
+        # compiler.driver.bootstrap_k1_selected; stripping it linked the stub and
+        # every Phase 4 command died with PLUG-E-K1-POLICY (takeover10/11, 2026-12-04).
+        val k1_raw = [
+            "simple", "native-build", "--entry", "src/app/cli/main.spl",
+            "--source", "src/compositions/kernel_llvm_cranelift",
+            "--source", "src/compositions/cuda_disabled",
+            "--source", "src/compiler", "--source=src/lib",
+            "--mode", "dynload", "-o", "build/simple"
+        ]
+        val k1_prepass = bootstrap_capsule_prepass_worker_args_v1(k1_raw, "1")
+        expect(k1_prepass).to_equal(bootstrap_capsule_prepass_worker_args_v1(k1_raw, ""))
+        expect(k1_prepass.contains("src/compositions/kernel_llvm_cranelift")).to_equal(true)
+        expect(k1_prepass.contains("--source=src/lib")).to_equal(true)
+
+        val source = bootstrap_main_source()
+        expect(source).to_contain("bootstrap_capsule_prepass_worker_args_v1(args, env_get(\"SIMPLE_BOOTSTRAP_STAGE4\") ?? \"\")")
+        expect(source).to_contain("val stage4_closure_args = bootstrap_stage4_closure_worker_args_v1(bootstrap_native_build_worker_args(args))")

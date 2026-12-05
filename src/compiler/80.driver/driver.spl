@@ -26,7 +26,7 @@ use compiler.hir.hir_types.{HirModule}
 use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_with_live_providers_v1}
 use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
 use compiler.backend.sdn.{SdnBackendImpl}
-use lazy compiler.backend.backend_types.{BackendResult}
+use lazy compiler.backend.backend_types.{BackendResult, Value}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 pub use compiler.driver.driver_compiler_type.{CompilerDriver}
@@ -140,12 +140,26 @@ impl CompilerDriver:
         val hir_module = self.ctx.hir_modules[name]
         if hir_module == nil:
             return CompileResult.RuntimeError("Interpret error: entry module {name} has no HIR")
-        match interp.interpret_hir_module_with_live_providers(hir_module, providers.modules, self.ctx.hir_modules):
-            case Ok(_): pass
+        match interp.interpret_verified_hir_module_with_live_providers(hir_module, self.ctx.hir_modules):
+            case Ok(execution):
+                if self.ctx.options.capture_interpreter_command_status:
+                    return _interpret_command_completion(execution)
             case Err(e):
-                return CompileResult.RuntimeError("Interpret error in {name}: {e.message}")
+                var at = ""
+                if val s = e.span: at = " at {s.file}:{s.line}:{s.col}"
+                return CompileResult.RuntimeError("Interpret error in {name}: {e.message}{at}")
 
         CompileResult.Success(None)
+
+# Only the argument-aware command entry uses the success payload as an exit
+# status. Ordinary interpretation and compile output keep their existing ABI.
+fn _interpret_command_completion(execution: BackendResult) -> CompileResult:
+    match execution:
+        case BackendResult.Value(Value.Int(status)):
+            if status >= 0 and status <= 255:
+                return CompileResult.Success(Some(status.to_text()))
+        case _: ()
+    CompileResult.RuntimeError("Command main must return an integer exit status from 0 through 255")
 
 pub fn compiler_driver_create(options: CompileOptions) -> CompilerDriver:
     val ctx = CompileContext.create(options)

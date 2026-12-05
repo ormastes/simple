@@ -1,0 +1,94 @@
+"""Production cache admission contracts. Requires a qualified Simple test CLI."""
+use std.spec.{describe, it, expect, step}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_absolute_at_v1, native_build_cache_admit_at_v1,
+    native_build_cache_admission_apply_v1, native_build_cache_admission_restore_v1}
+use app.cli.bootstrap_focused_native_build_args.{focused_native_build_cache_dir}
+use app.io.native_build_cache.{native_build_cache_bind}
+use app.cli.native_build_main.{native_build_cache_dir_base_for_v1, native_build_cache_flag_positions_v1}
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_env_set, sosix_env_remove}
+
+describe "native build cache admission":
+    it "normalizes split and equals operands without reordering duplicate selections":
+        step("Admit two distinct cache roots with spaces against one captured host cwd")
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val first = native_build_cache_absolute_at_v1("build/cache first", invocation).unwrap()
+        val last = native_build_cache_absolute_at_v1("build/cache last", invocation).unwrap()
+        val args = ["native-build", "--cache-dir", "build/cache first", "--source", "src/app", "--cache-dir=build/cache last"]
+        val plan = native_build_cache_admit_at_v1(args, native_build_cache_flag_positions_v1(args), invocation).unwrap()
+        expect(plan.args).to_equal(["native-build", "--cache-dir", first, "--source", "src/app", "--cache-dir=" + last])
+        expect(focused_native_build_cache_dir(plan.args)).to_equal(first)
+        expect(native_build_cache_dir_base_for_v1(plan.args, "ambient")).to_equal(first)
+        expect(plan.invocation_cwd).to_equal(invocation)
+
+    it "preserves empty operands and the existing differing first-match readers":
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val last = native_build_cache_absolute_at_v1("build/last", invocation).unwrap()
+        val plan = native_build_cache_admit_at_v1(["--cache-dir=", "--cache-dir=build/last"],
+            [0, 1], invocation).unwrap()
+        expect(plan.args).to_equal(["--cache-dir=", "--cache-dir=" + last])
+        expect(focused_native_build_cache_dir(plan.args)).to_equal("")
+        expect(native_build_cache_dir_base_for_v1(plan.args, "ambient")).to_equal(last)
+
+    it "does not reinterpret other options' operands as cache flags":
+        step("Preserve flag-shaped source and output operands byte for byte")
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val args = ["--output", "--cache-dir", "--source", "--cache-dir=source name", "--cache-dir", "build/actual cache"]
+        val positions = native_build_cache_flag_positions_v1(args)
+        expect(positions).to_equal([4])
+        val plan = native_build_cache_admit_at_v1(args, positions, invocation).unwrap()
+        val actual = native_build_cache_absolute_at_v1("build/actual cache", invocation).unwrap()
+        expect(plan.args).to_equal(["--output", "--cache-dir", "--source", "--cache-dir=source name", "--cache-dir", actual])
+        # The legacy bootstrap reader itself scans every token. Admission does
+        # not silently repair that separate parsing contract or rewrite its
+        # unrelated source operand to imitate an actual --cache-dir option.
+        expect(focused_native_build_cache_dir(plan.args)).to_equal("--source")
+
+    it "is idempotent for admitted absolute cache paths":
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val absolute = native_build_cache_absolute_at_v1("build/cache", invocation).unwrap()
+        expect(native_build_cache_absolute_at_v1(absolute, invocation).unwrap()).to_equal(absolute)
+
+    it "rejects invalid cwd without changing any environment value":
+        val native_before = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")
+        val frontend_before = sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")
+        val hir_before = sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR")
+        val result = native_build_cache_admit_at_v1(["--cache-dir=build/cache"], [0], "")
+        expect(result.is_err()).to_equal(true)
+        expect(sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_equal(native_before)
+        expect(sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")).to_equal(frontend_before)
+        expect(sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR")).to_equal(hir_before)
+
+    it "restores absent empty and relative ambient values exactly":
+        step("Apply an immutable plan then restore all three nullable snapshots")
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val original = native_build_cache_admit_at_v1([], [], invocation).unwrap()
+        expect(sosix_env_remove("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_equal(true)
+        expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", "")).to_equal(true)
+        expect(sosix_env_set("SIMPLE_HIR_CACHE_DIR", "build/ambient hir")).to_equal(true)
+        val plan = native_build_cache_admit_at_v1([], [], invocation).unwrap()
+        expect(plan.previous_native).to_be_nil()
+        expect(plan.native_root).to_be_nil()
+        expect(plan.frontend_root).to_equal("")
+        expect(plan.previous_frontend).to_equal("")
+        expect(plan.previous_hir).to_equal("build/ambient hir")
+        expect(native_build_cache_admission_apply_v1(plan)).to_equal(true)
+        expect(sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_equal(plan.native_root)
+        expect(sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR")).to_equal(native_build_cache_absolute_at_v1("build/ambient hir", invocation).unwrap())
+        expect(native_build_cache_admission_restore_v1(plan)).to_equal(true)
+        expect(sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_be_nil()
+        expect(sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")).to_equal("")
+        expect(sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR")).to_equal("build/ambient hir")
+        expect(native_build_cache_admission_restore_v1(original)).to_equal(true)
+
+    it "retains explicit CLI precedence through the existing cache binder":
+        val invocation = native_build_cache_invocation_cwd_v1().unwrap()
+        val original = native_build_cache_admit_at_v1([], [], invocation).unwrap()
+        expect(sosix_env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", "build/ambient native")).to_equal(true)
+        val plan = native_build_cache_admit_at_v1(["--cache-dir=build/cli native"], [0], invocation).unwrap()
+        expect(native_build_cache_admission_apply_v1(plan)).to_equal(true)
+        expect(native_build_cache_bind(focused_native_build_cache_dir(plan.args))).to_equal(true)
+        expect(sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_equal(native_build_cache_absolute_at_v1("build/cli native", invocation).unwrap())
+        expect(native_build_cache_admission_restore_v1(plan)).to_equal(true)
+        expect(sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")).to_equal("build/ambient native")
+        expect(native_build_cache_admission_restore_v1(original)).to_equal(true)

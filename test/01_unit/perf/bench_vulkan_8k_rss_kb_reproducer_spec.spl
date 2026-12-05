@@ -1,0 +1,128 @@
+# @cover test/05_perf/graphics_2d/bench_vulkan_8k_retained_damage.spl 80%
+"""
+## Purpose and audience
+Regression and reproducer spec for `bench_vulkan_8k_rss_kb_reports_zero_strict_jit_2026-11-28`:
+`rss_kb()` in `test/05_perf/graphics_2d/bench_vulkan_8k_retained_damage.spl` previously
+printed `rss_kb=0` under `SIMPLE_JIT_STRICT=1` (and on macOS Darwin) because:
+1. Single-quoted `'\\t'` in Simple is a raw two-character literal, so `status[i] == '\\t'`
+   never matched the horizontal tab after `"VmRSS:"` in `/proc/self/status`, leaving
+   the parser stuck before the digits and returning `0`.
+2. It used `status.find(...)`, `status[i]`, `'0' as i64`, and raw `rt_file_read_text`.
+3. It had no POSIX `/bin/ps` fallback for macOS Darwin where `/proc/self/status` does
+   not exist.
+## Operator workflow
+Run `bin/simple test test/01_unit/perf/bench_vulkan_8k_rss_kb_reproducer_spec.spl`.
+## Compatibility and limitations
+Unit spec; runs on both Linux and macOS without Vulkan hardware.
+"""
+
+use std.spipe.*
+use std.io_runtime.{file_exists, file_read}
+
+fn digit_value(ch: text) -> i64:
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    -1
+
+fn _is_rss_ws(ch: text, skip_newlines: bool) -> bool:
+    if ch == " " or ch == "\t":
+        return true
+    if skip_newlines and (ch == "\r" or ch == "\n"):
+        return true
+    false
+
+fn _parse_decimal_after(s: text, start_idx: i64, skip_newlines: bool) -> i64:
+    var i = start_idx
+    val n = s.len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if not _is_rss_ws(ch, skip_newlines):
+            break
+        i = i + 1
+    var value: i64 = 0
+    while i < n:
+        val d = digit_value(s.substring(i, i + 1))
+        if d < 0:
+            break
+        value = value * 10 + d
+        i = i + 1
+    value
+
+fn parse_proc_status_vmrss_kb(status: text) -> i64:
+    val marker = "VmRSS:"
+    val start = status.index_of(marker)
+    if start < 0:
+        return 0
+    _parse_decimal_after(status, start + marker.len(), false)
+
+fn parse_ps_rss_kb(raw: text) -> i64:
+    _parse_decimal_after(raw, 0, true)
+
+describe "bench_vulkan_8k rss_kb strict-JIT reproducer and contract":
+    context "proc status VmRSS parsing":
+        it "reproduces why raw single-quoted tab fails and parses tab-delimited VmRSS correctly":
+            # @req REQ-BENCH-VULKAN-8K-RSS-001
+            step("Verify raw single-quoted backslash-t is length 2 and does not equal tab")
+            val raw_single_quoted_tab = '\t'
+            expect(raw_single_quoted_tab.len()).to_equal(2)
+            expect(raw_single_quoted_tab == "\t").to_equal(false)
+
+            step("Parse Linux /proc/self/status fixtures with tab and spaces after VmRSS:")
+            val linux_status = "Name:\tsimple\nVmPeak:\t1500000 kB\nVmRSS:\t 1205296 kB\nRssAnon:\t1200000 kB\n"
+            expect(parse_proc_status_vmrss_kb(linux_status)).to_equal(1205296)
+            expect(parse_proc_status_vmrss_kb("VmRSS:\t1125568 kB\n")).to_equal(1125568)
+            expect(parse_proc_status_vmrss_kb("VmRSS:   42 kB\n")).to_equal(42)
+
+        it "returns 0 when VmRSS is missing or empty on its line without bleeding across newline":
+            # @req REQ-BENCH-VULKAN-8K-RSS-002
+            step("Verify absent VmRSS and newline-terminated VmRSS return 0")
+            expect(parse_proc_status_vmrss_kb("")).to_equal(0)
+            expect(parse_proc_status_vmrss_kb("VmPeak:\t100 kB\n")).to_equal(0)
+            expect(parse_proc_status_vmrss_kb("VmRSS:\n1234 kB\n")).to_equal(0)
+
+    context "ps -o rss= parsing":
+        it "parses leading spaces, tabs, and trailing newlines from ps output":
+            # @req REQ-BENCH-VULKAN-8K-RSS-003
+            step("Parse representative macOS and POSIX ps RSS outputs")
+            expect(parse_ps_rss_kb("  2528\n")).to_equal(2528)
+            expect(parse_ps_rss_kb("\t 98304 \r\n")).to_equal(98304)
+            expect(parse_ps_rss_kb("1205296")).to_equal(1205296)
+            expect(parse_ps_rss_kb("")).to_equal(0)
+            expect(parse_ps_rss_kb("   \n")).to_equal(0)
+            expect(parse_ps_rss_kb("ps: invalid pid\n")).to_equal(0)
+
+    context "bench_vulkan_8k_retained_damage.spl source contract":
+        it "uses std.io_runtime, safe substring/index_of parsing, and Darwin /bin/ps fallback":
+            # @req REQ-BENCH-VULKAN-8K-RSS-004
+            step("Read bench_vulkan_8k_retained_damage.spl from the workspace")
+            val bench_path = "test/05_perf/graphics_2d/bench_vulkan_8k_retained_damage.spl"
+            expect(file_exists(bench_path)).to_equal(true)
+            val src = file_read(bench_path)
+            expect(src.len()).to_be_greater_than(100)
+
+            step("Assert required stdlib facade and parser helpers are present")
+            expect(src).to_contain("use std.io_runtime.{{file_exists, file_read, process_run, getpid}}")
+            expect(src).to_contain("fn parse_proc_status_vmrss_kb(status: text) -> i64:")
+            expect(src).to_contain("fn parse_ps_rss_kb(raw: text) -> i64:")
+            expect(src).to_contain("fn digit_value(ch: text) -> i64:")
+            expect(src).to_contain("status.index_of(marker)")
+            expect(src).to_contain("s.substring(i, i + 1)")
+            expect(src).to_contain("file_exists(\"/proc/self/status\")")
+            expect(src).to_contain("process_run(\"/bin/ps\", [\"-o\", \"rss=\", \"-p\", \"{{pid}}\"])")
+
+            step("Assert removed strict-JIT bug patterns are absent")
+            expect(src.contains("rt_file_read_text")).to_equal(false)
+            expect(src.contains("status.find(")).to_equal(false)
+            expect(src.contains("status[i]")).to_equal(false)
+            expect(src.contains("'0'")).to_equal(false)
+            expect(src.contains("'9'")).to_equal(false)
+            expect(src.contains("' '")).to_equal(false)
+            expect(src.contains("'\\t'")).to_equal(false)

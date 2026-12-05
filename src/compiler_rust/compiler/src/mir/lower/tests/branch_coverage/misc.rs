@@ -243,8 +243,7 @@ fn for_in_with_array_literal() {
 
 #[test]
 fn return_err_value() {
-    let src =
-        "enum Result:\n    Ok(i64)\n    Err(i64)\n\nfn test() -> i64:\n    var r = Result.Err(42)\n    return 0\n";
+    let src = "fn test() -> i64:\n    var r: Result<i64, i64> = Err(42)\n    return 0\n";
     let _ = try_compile_to_mir(src);
 }
 
@@ -333,7 +332,7 @@ fn bootstrap_parity_trait_lookup_filters_same_named_methods_by_explicit_arity() 
     let infos = HashMap::from([(zero_arg.name.clone(), zero_arg), (one_arg.name.clone(), one_arg)]);
     let lowerer = MirLowerer::new().with_trait_infos(&infos);
 
-    let (_, params, _) = lowerer
+    let (_, params, _, _) = lowerer
         .find_trait_for_method_on_receiver("run", None, 1)
         .expect("one-argument trait method should match");
     assert_eq!(params, vec![hir::TypeId::I64]);

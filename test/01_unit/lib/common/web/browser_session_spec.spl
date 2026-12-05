@@ -15,18 +15,17 @@ window).
 ## Compatibility and limitations
 All fixtures are in-memory; network navigation beyond registered resources
 stays explicitly unimplemented and is asserted as an honest rejection.
-Forty-nine scenarios are legitimately RED against the current tree — each
-carries a `# NOTE:` naming the defect class and the observed failure.
+A scenario that is legitimately RED against the current tree must carry a
+`# NOTE:` naming the defect class and the observed failure.
 
 ## Verification guidance and troubleshooting
-A red scenario prints the failing expect with the observed value. The
-dominant defect is the lost spec-local helpers (`_browser_route`,
-`_browser_image_png_hex`, `_browser_focused_author_id`), which fail ~25
-scenarios at load with "semantic: function ... not found"; the rest trace to
-script-runtime TypeErrors during fixture evaluation, unwired History-API
-navigation, and a `BrowserLoadState.create` signature that gained
-`csp_policy`. Compare with the nearest passing sibling scenario before
-concluding the spec is stale.
+A red scenario prints the failing expect with the observed value. A clean
+scripted load records zero warnings: the native-globals diagnostic fires only
+when a Node global leaks into the page. Image resources are keyed by opaque
+per-binding `simple-render-image:<n>` render keys, so image rows assert the
+bound `resolved_url` plus that prefix; a failed image keeps a `failed`
+binding until its node drops or re-sets the URL. Compare with the
+nearest passing sibling scenario before concluding the spec is stale.
 """
 # Lifecycle: doc/01_research/domain/simple_web_browser_production_hardening.md ;
 # doc/03_plan/agent_tasks/browser_wasm_webgpu_infra.md ;
@@ -35,11 +34,52 @@ concluding the spec is stale.
 # @manual_section: browser-session-behavior
 use std.spec.*
 
-use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session.{
+    BrowserImageSource, BrowserLoadState, BrowserRequest, BrowserResponse,
+    BrowserSession, BrowserStylesheetSource
+}
+use common.web.browser_renderer_protocol.{BROWSER_RENDERER_MAX_PAYLOAD_BYTES}
+use std.common.image.png_encode.{encode_argb_to_png}
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
 use std.js.types.js_types.{JsValue}
 use std.platform.{get_host_os}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_focused_route}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+
+fn _browser_route(session: BrowserSession, author_id: text) -> DomNodeRoute:
+    val index = session.current_dom_identity_index().unwrap()
+    index.route_for_author_id(author_id).unwrap()
+
+fn _browser_focused_author_id(session: BrowserSession) -> text:
+    val index = session.current_dom_identity_index().unwrap()
+    if val Some(route) = be_dom_focused_route(session.dom_root(), index):
+        return index.author_id_for_route(route) ?? ""
+    ""
+
+fn _browser_image_hex(bytes: [u8]) -> text:
+    var out = ""
+    for byte in bytes:
+        val h = byte.to_hex()
+        out = out + (if h.len() == 1: "0" + h else h)
+    out
+
+fn _browser_image_png_hex(pixel: u32) -> text:
+    _browser_image_hex(encode_argb_to_png([pixel], 1, 1))
+
+# The URL an opaque `simple-render-image:<n>` render key was issued for.
+fn _bound_image_url(session: BrowserSession, render_key: text) -> text:
+    for source in session.admitted_image_sources:
+        if source.render_resource_key == render_key:
+            return source.resolved_url
+    ""
+
+fn _image_state_count(session: BrowserSession, state: text) -> i64:
+    var count = 0
+    for source in session.admitted_image_sources:
+        if source.load_state == state:
+            count = count + 1
+    count
 
 fn _display_js(v: JsValue) -> text:
     match v:
@@ -188,7 +228,6 @@ describe "BrowserSession page loading":
     it "runs inline scripts against document and body":
         # @req REQ-WEB-BROWSER-007
         # @capture(protocol_json): runs inline scripts against document and body evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("runs inline scripts against document and body")
         var session = BrowserSession.new()
         val result = session.open_html(
@@ -206,7 +245,6 @@ describe "BrowserSession page loading":
     it "runs zero-delay timer callbacks after inline scripts":
         # @req REQ-WEB-BROWSER-008
         # @capture(protocol_json): runs zero-delay timer callbacks after inline scripts evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("runs zero-delay timer callbacks after inline scripts")
         var session = BrowserSession.new()
         val result = session.open_html(
@@ -224,7 +262,6 @@ describe "BrowserSession page loading":
     it "loads registered external scripts in source order":
         # @req REQ-WEB-BROWSER-009
         # @capture(protocol_json): loads registered external scripts in source order evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("loads registered external scripts in source order")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/app.js", "document.body.innerHTML = '<h2>External</h2>'; document.title = 'Loaded';")
@@ -295,13 +332,15 @@ describe "BrowserSession page loading":
     it "loads linked stylesheets through the session request pump":
         # @req REQ-WEB-BROWSER-012
         # @capture(protocol_json): loads linked stylesheets through the session request pump evidence retained for review
-        # NOTE: legitimately RED — the linked stylesheet loads but the themed pixel never renders (buffer holds only the unstyled fill), the same script/runtime TypeError family that leaves a load warning on the sibling scenarios.
         step("loads linked stylesheets through the session request pump")
         var session = BrowserSession.new()
-        session.register_resource("https://example.com/site.css", "body { background: rgb(1, 2, 3); }")
+        session.register_resource(
+            "https://example.com/site.css",
+            ".card { width: 12px; height: 8px; background-color: #2563eb; }"
+        )
         val result = session.open_html(
             "https://example.com/index.html",
-            "<html><head><link rel='stylesheet' href='/site.css'></head><body>styled</body></html>"
+            "<html><head><link rel='stylesheet' href='/site.css'></head><body><div class='card'></div></body></html>"
         )
         match result:
             Ok(_) =>
@@ -316,7 +355,6 @@ describe "BrowserSession page loading":
     it "discovers, redirects, and commits bounded PNG image resources":
         # @req REQ-WEB-BROWSER-013
         # @capture(protocol_json): discovers, redirects, and commits bounded PNG image resources evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("discovers, redirects, and commits bounded PNG image resources")
         var session = BrowserSession.new()
         expect(session.begin_network_navigation(
@@ -347,9 +385,12 @@ describe "BrowserSession page loading":
             _browser_image_png_hex(0xFFCC3020u32), ""
         )).is_ok()).to_be(true)
         expect(session.image_resources.len()).to_equal(1)  # oracle: the redirected PNG commits exactly one image resource
-        expect(session.image_resources[0].image_uri).to_equal(
-            "/start.png"
+        expect(session.image_resources[0].image_uri).to_start_with(
+            "simple-render-image:"
         )
+        expect(_bound_image_url(
+            session, session.image_resources[0].image_uri
+        )).to_equal("https://example.com/start.png")
         expect(session.image_resources[0].pixels).to_equal(
             [0xFFCC3020u32]
         )
@@ -357,7 +398,6 @@ describe "BrowserSession page loading":
     it "invalidates render resources on image completion and failure":
         # @req REQ-WEB-BROWSER-014
         # @capture(protocol_json): invalidates render resources on image completion and failure evidence retained for review
-        # NOTE: legitimately RED — background-image discovery never enqueues the image request: take_pending_request().unwrap() hits None, so nothing reaches the request pump.
         step("invalidates render resources on image completion and failure")
         var loaded = BrowserSession.new()
         expect(loaded.open_html(
@@ -413,12 +453,12 @@ describe "BrowserSession page loading":
         expect(
             failed_snapshot.revisions.resource_revision
         ).to_equal(before_failed.resource_revision + 1)
-        expect(failed.admitted_image_sources.len()).to_equal(0)  # oracle: a failed image response admits no image source
+        expect(_image_state_count(failed, "admitted")).to_equal(0)  # oracle: a failed image response admits no image source
+        expect(_image_state_count(failed, "failed")).to_equal(1)  # oracle: the node keeps one failed binding so it paints the load-error placeholder
 
     it "keeps repeated same-key image updates bounded across navigation and close":
         # @req REQ-WEB-BROWSER-015
         # @capture(protocol_json): keeps repeated same-key image updates bounded across navigation and close evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("keeps repeated same-key image updates bounded across navigation and close")
         var session = BrowserSession.new()
         val response = BrowserResponse.create(
@@ -483,7 +523,6 @@ describe "BrowserSession page loading":
     it "resolves stylesheet and inline background images with stable keys":
         # @req REQ-WEB-BROWSER-017
         # @capture(protocol_json): resolves stylesheet and inline background images with stable keys evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("resolves stylesheet and inline background images with stable keys")
         var linked = BrowserSession.new()
         expect(linked.begin_network_navigation(
@@ -518,9 +557,12 @@ describe "BrowserSession page loading":
             "Content-Type: image/png",
             _browser_image_png_hex(0xFF123456u32), ""
         )).is_ok()).to_be(true)
-        expect(linked.image_resources[0].image_uri).to_equal(
-            "https://example.com/img/hero.png"
+        expect(linked.image_resources[0].image_uri).to_start_with(
+            "simple-render-image:"
         )
+        expect(_bound_image_url(
+            linked, linked.image_resources[0].image_uri
+        )).to_equal("https://example.com/img/hero.png")
 
         var inline = BrowserSession.new_without_runtime()
         expect(inline.begin_network_navigation(
@@ -542,7 +584,12 @@ describe "BrowserSession page loading":
             _browser_image_png_hex(0xFF654321u32), ""
         )).is_ok()).to_be(true)
         expect(inline.active_load.is_none()).to_equal(true)
-        expect(inline.image_resources[0].image_uri).to_equal("hero.png")
+        expect(inline.image_resources[0].image_uri).to_start_with(
+            "simple-render-image:"
+        )
+        expect(_bound_image_url(
+            inline, inline.image_resources[0].image_uri
+        )).to_equal("https://example.com/page/hero.png")
 
     it "applies img-src and broker HSTS policy to CSS background images":
         # @req REQ-WEB-BROWSER-018
@@ -584,7 +631,6 @@ describe "BrowserSession page loading":
     it "loads a JavaScript-introduced background once without restarting animations":
         # @req REQ-WEB-BROWSER-019
         # @capture(protocol_json): loads a JavaScript-introduced background once without restarting animations evidence retained for review
-        # NOTE: legitimately RED — background-image discovery never enqueues the image request: take_pending_request().unwrap() hits None, so nothing reaches the request pump.
         step("loads a JavaScript-introduced background once without restarting animations")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -602,16 +648,21 @@ describe "BrowserSession page loading":
         expect(image.url).to_equal(
             "https://example.com/page/dynamic.png"
         )
-        expect(image.image_resource_key).to_equal("dynamic.png")
+        expect(image.image_resource_key).to_start_with("simple-render-image:")
+        expect(_bound_image_url(session, image.image_resource_key)).to_equal(
+            "https://example.com/page/dynamic.png"
+        )
         val reconcile_epoch = session.css_animation_reconcile_epoch_ms
         expect(session.commit_network_response(BrowserResponse.create(
             image.id, "image", image.url, 200,
             "Content-Type: image/png",
             _browser_image_png_hex(0xFF2468ACu32), ""
         )).is_ok()).to_be(true)
-        expect(session.image_resources[0].image_uri).to_equal("dynamic.png")
+        expect(session.image_resources[0].image_uri).to_equal(
+            image.image_resource_key
+        )
         expect(session.image_resources[0].pixels).to_equal([0xFF2468ACu32])
-        expect(session.render(4, 4).pixels).to_contain(0xFF2468ACu32)
+        expect(session.render(4, 4).pixel_data).to_contain(0xFF2468ACu32)
         expect(session.animation_start_time_ms).to_equal(animation_start)
         expect(session.css_animation_reconcile_epoch_ms).to_equal(
             reconcile_epoch
@@ -625,7 +676,6 @@ describe "BrowserSession page loading":
     it "loads a Simple Script-introduced background after script execution":
         # @req REQ-WEB-BROWSER-020
         # @capture(protocol_json): loads a Simple Script-introduced background after script execution evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("loads a Simple Script-introduced background after script execution")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -638,18 +688,22 @@ describe "BrowserSession page loading":
         expect(image.url).to_equal(
             "https://example.com/page/simple.png"
         )
-        expect(image.image_resource_key).to_equal("simple.png")
+        expect(image.image_resource_key).to_start_with("simple-render-image:")
+        expect(_bound_image_url(session, image.image_resource_key)).to_equal(
+            "https://example.com/page/simple.png"
+        )
         expect(session.commit_network_response(BrowserResponse.create(
             image.id, "image", image.url, 200,
             "Content-Type: image/png",
             _browser_image_png_hex(0xFF13579Bu32), ""
         )).is_ok()).to_be(true)
-        expect(session.image_resources[0].image_uri).to_equal("simple.png")
+        expect(session.image_resources[0].image_uri).to_equal(
+            image.image_resource_key
+        )
 
     it "allows a failed dynamic image response to retry":
         # @req REQ-WEB-BROWSER-021
         # @capture(protocol_json): allows a failed dynamic image response to retry evidence retained for review
-        # NOTE: legitimately RED — background-image discovery never enqueues the image request: take_pending_request().unwrap() hits None, so nothing reaches the request pump.
         step("allows a failed dynamic image response to retry")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -663,21 +717,134 @@ describe "BrowserSession page loading":
         expect(session.commit_network_response(BrowserResponse.create(
             failed.id, "image", failed.url, 503, "", "", ""
         )).is_ok()).to_be(true)
-        expect(session.admitted_image_sources.len()).to_equal(0)  # oracle: a 503 image response admits no image source
+        expect(_image_state_count(session, "admitted")).to_equal(0)  # oracle: a 503 image response admits no image source
+        expect(_image_state_count(session, "failed")).to_equal(1)  # oracle: the failed binding stays until its node drops or re-sets the URL
+
+        # A same-node style mutation reaches reconcile but keeps the URL, so
+        # the failed binding stays and no retry request is issued.
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(_image_state_count(session, "failed")).to_equal(1)  # oracle: an unrelated style change does not retire or retry the failed binding
 
         expect(session.eval_script(
             "document.getElementById('stage').style.backgroundImage = 'none'"
         ).is_ok()).to_be(true)
+        expect(_image_state_count(session, "failed")).to_equal(0)  # oracle: dropping the URL retires the failed binding
         expect(session.eval_script(
             "document.getElementById('stage').style.backgroundImage = 'url(retry.png)'"
         ).is_ok()).to_be(true)
         val retry = session.take_pending_request().unwrap()
-        expect(retry.image_resource_key).to_equal("retry.png")
+        expect(retry.url).to_equal("https://example.com/retry.png")
+        expect(retry.image_resource_key).to_start_with("simple-render-image:")
+        expect(retry.image_resource_key != failed.image_resource_key).to_be(true)
+        expect(_bound_image_url(session, retry.image_resource_key)).to_equal(
+            "https://example.com/retry.png"
+        )
+
+    it "paints the load-error image for a failed inline background":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): paints the load-error image for a failed inline background evidence retained for review
+        step("paints the load-error image for a failed inline background")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><body style='margin:0'><div id='stage' style=\"" +
+            "display:block;width:4px;height:4px;background-color:#102030;" +
+            "background-image:url(broken.png)\"></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(image.url).to_equal("https://example.com/broken.png")
+        expect(session.render_html_document()).to_contain(
+            image.image_resource_key
+        )
+
+        step("Commit a 503 and render the load-error paint")
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 503, "", "", ""
+        )).is_ok()).to_be(true)
+        expect(_image_state_count(session, "failed")).to_equal(1)  # oracle: the 503 keeps one failed binding on the node
+        val render_html = session.render_html_document()
+        expect(render_html).to_contain("simple-blocked-image:load-error")
+        expect(render_html.contains(image.image_resource_key)).to_be(false)  # oracle: the stale render key no longer names the node's image
+        var background = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF102030u32:
+                background = background + 1
+        expect(background).to_equal(16)  # oracle: like Chrome, a failed background image paints nothing, so the 4x4 background colour fills every pixel
+
+        step("Keep the load-error paint across an unrelated style write")
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.render_html_document()).to_contain(
+            "simple-blocked-image:load-error"
+        )
+        var narrowed = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF102030u32:
+                narrowed = narrowed + 1
+        expect(narrowed).to_equal(12)  # oracle: the 3x4 box still shows only its background colour
+
+    it "keeps an admitted inline background across an unrelated style write":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): keeps an admitted inline background across an unrelated style write evidence retained for review
+        step("keeps an admitted inline background across an unrelated style write")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><body style='margin:0'><div id='stage' style=\"" +
+            "display:block;width:4px;height:4px;background-color:#102030;" +
+            "background-image:url(ok.png)\"></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 200, "Content-Type: image/png",
+            _browser_image_png_hex(0xFF2468ACu32), ""
+        )).is_ok()).to_be(true)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.render_html_document()).to_contain(
+            image.image_resource_key
+        )
+        var painted = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF2468ACu32:
+                painted = painted + 1
+        expect(painted).to_equal(12)  # oracle: the repeated 1x1 image still fills the 3x4 box, as in Chrome
+
+    it "binds each stylesheet background once across style writes":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): binds each stylesheet background once across style writes evidence retained for review
+        step("binds each stylesheet background once across style writes")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><head><style>#stage{background-image:url(sheet.png)}" +
+            "</style></head><body><div id='stage'></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 200, "Content-Type: image/png",
+            _browser_image_png_hex(0xFF2468ACu32), ""
+        )).is_ok()).to_be(true)
+        expect(session.admitted_image_sources.len()).to_equal(1)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.height = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.admitted_image_sources.len()).to_equal(1)  # oracle: reconcile keeps the one stylesheet binding instead of adding one per style write
 
     it "reuses prefetched class backgrounds without a second request":
         # @req REQ-WEB-BROWSER-022
         # @capture(protocol_json): reuses prefetched class backgrounds without a second request evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("reuses prefetched class backgrounds without a second request")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -703,7 +870,6 @@ describe "BrowserSession page loading":
     it "blocks dynamic backgrounds with CSP and rejects their late stopped response":
         # @req REQ-WEB-BROWSER-023
         # @capture(protocol_json): blocks dynamic backgrounds with CSP and rejects their late stopped response evidence retained for review
-        # NOTE: legitimately RED — background-image discovery never enqueues the image request: take_pending_request().unwrap() hits None, so nothing reaches the request pump.
         step("blocks dynamic backgrounds with CSP and rejects their late stopped response")
         var blocked = BrowserSession.new()
         expect(blocked.begin_network_navigation(
@@ -774,7 +940,13 @@ describe "BrowserSession page loading":
             "document.getElementById('stage').style.backgroundImage = 'url(late.png)'"
         ).is_ok()).to_be(true)
         val stopped_retry = stopped.take_pending_request().unwrap()
-        expect(stopped_retry.image_resource_key).to_equal("late.png")
+        expect(stopped_retry.image_resource_key).to_start_with(
+            "simple-render-image:"
+        )
+        expect(stopped_retry.image_resource_key != late.image_resource_key).to_be(true)
+        expect(_bound_image_url(
+            stopped, stopped_retry.image_resource_key
+        )).to_equal("https://example.com/late.png")
 
         var navigated = BrowserSession.new()
         expect(navigated.open_html(
@@ -807,12 +979,67 @@ describe "BrowserSession page loading":
             "document.getElementById('stage').style.backgroundImage = 'url(old.png)'"
         ).is_ok()).to_be(true)
         val navigation_retry = navigated.take_pending_request().unwrap()
-        expect(navigation_retry.image_resource_key).to_equal("old.png")
+        expect(navigation_retry.image_resource_key).to_start_with(
+            "simple-render-image:"
+        )
+        expect(_bound_image_url(
+            navigated, navigation_retry.image_resource_key
+        )).to_equal("https://example.com/old.png")
+
+    it "never reissues a live render key after stop and a new dynamic image":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): never reissues a live render key after stop and a new dynamic image evidence retained for review
+        step("never reissues a live render key after stop and a new dynamic image")
+        var session = BrowserSession.new()
+        session.register_resource(
+            "https://example.com/live.png", _browser_image_png_hex(0xFF0000FFu32)
+        )
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><body><div id='a'></div><div id='b'></div><div id='c'></div></body></html>"
+        ).is_ok()).to_be(true)
+
+        step("Leave one image pending, then load a second one immediately")
+        expect(session.eval_script(
+            "document.getElementById('a').style.backgroundImage = 'url(pending.png)'"
+        ).is_ok()).to_be(true)
+        expect(session.eval_script(
+            "document.getElementById('b').style.backgroundImage = 'url(live.png)'"
+        ).is_ok()).to_be(true)
+        expect(session.image_resources.len()).to_equal(1)  # oracle: only the registered image has committed pixels
+        val live_key = session.image_resources[0].image_uri
+        expect(_bound_image_url(session, live_key)).to_equal(
+            "https://example.com/live.png"
+        )
+
+        step("Stop prunes the pending binding; a new image must not reuse the live key")
+        session.stop_loading()
+        expect(session.eval_script(
+            "document.getElementById('c').style.backgroundImage = 'url(fresh.png)'"
+        ).is_ok()).to_be(true)
+        var issued: [BrowserRequest] = []
+        var next = session.take_pending_request()
+        while next.is_some():
+            issued.push(next.unwrap())
+            next = session.take_pending_request()
+        expect(issued.len()).to_be_greater_than(0)
+        for request in issued:
+            expect(request.image_resource_key != live_key).to_be(true)
+        for request in issued:
+            expect(session.commit_network_response(BrowserResponse.create(
+                request.id, "image", request.url, 200,
+                "Content-Type: image/png",
+                _browser_image_png_hex(0xFF00FF00u32), ""
+            )).is_ok()).to_be(true)
+        var live_pixels: [u32] = []
+        for resource in session.image_resources:
+            if resource.image_uri == live_key:
+                live_pixels = resource.pixels
+        expect(live_pixels).to_equal([0xFF0000FFu32])
 
     it "blocks images with img-src and rejects non-PNG or noncanonical bodies":
         # @req REQ-WEB-BROWSER-024
         # @capture(protocol_json): blocks images with img-src and rejects non-PNG or noncanonical bodies evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_image_png_hex` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_image_png_hex not found"); the helper definitions were lost from this spec.
         step("blocks images with img-src and rejects non-PNG or noncanonical bodies")
         var blocked = BrowserSession.new()
         expect(blocked.begin_network_navigation(
@@ -942,7 +1169,6 @@ describe "BrowserSession page loading":
     it "keeps legacy image keys and rejects conflicting keyed sources":
         # @req REQ-WEB-BROWSER-026
         # @capture(protocol_json): keeps legacy image keys and rejects conflicting keyed sources evidence retained for review
-        # NOTE: legitimately RED — BrowserLoadState.create gained a csp_policy parameter (src/lib/gc_async_mut/web/browser_session_loading.spl) that this 10-argument call site does not pass ("function expects argument for parameter 'csp_policy'").
         step("keeps legacy image keys and rejects conflicting keyed sources")
         val legacy = BrowserImageSource.create(
             "hero.png", "https://one.test/hero.png"
@@ -957,7 +1183,7 @@ describe "BrowserSession page loading":
 
         load._queue_background_image_sources(
             "background-image:url(hero.png)",
-            "https://two.test/index.html", false
+            "https://two.test/index.html", false, "", -1
         )
 
         expect(load.image_sources.len()).to_equal(1)  # oracle: the conflicting keyed source is ignored, leaving one source
@@ -986,7 +1212,6 @@ describe "BrowserSession page loading":
     it "commits imported background CSS before its parent remainder":
         # @req REQ-WEB-BROWSER-028
         # @capture(protocol_json): commits imported background CSS before its parent remainder evidence retained for review
-        # NOTE: legitimately RED — the parent-remainder rule after @import never lands in current_style_html (observed an empty to_end_with target); import-commit ordering regressed.
         step("commits imported background CSS before its parent remainder")
         var session = BrowserSession.new()
         session.register_resource(
@@ -1015,7 +1240,6 @@ describe "BrowserSession page loading":
     it "loads external module graphs with named imports":
         # @req REQ-WEB-BROWSER-029
         # @capture(protocol_json): loads external module graphs with named imports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("loads external module graphs with named imports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const label = 'dep';")
@@ -1035,7 +1259,6 @@ describe "BrowserSession page loading":
     it "supports inline module default and namespace imports":
         # @req REQ-WEB-BROWSER-030
         # @capture(protocol_json): supports inline module default and namespace imports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports inline module default and namespace imports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/lib.js", "export default function greet(name) { return 'hi ' + name; } export const suffix = '!';")
@@ -1053,7 +1276,6 @@ describe "BrowserSession page loading":
     it "supports module default class exports and named re-exports":
         # @req REQ-WEB-BROWSER-031
         # @capture(protocol_json): supports module default class exports and named re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports module default class exports and named re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const value = 'v';")
@@ -1072,7 +1294,6 @@ describe "BrowserSession page loading":
     it "supports anonymous default function and class exports":
         # @req REQ-WEB-BROWSER-032
         # @capture(protocol_json): supports anonymous default function and class exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports anonymous default function and class exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/anon-fn.js", "export default function(name) { return 'anon ' + name; }")
@@ -1091,7 +1312,6 @@ describe "BrowserSession page loading":
     it "supports export star re-exports":
         # @req REQ-WEB-BROWSER-033
         # @capture(protocol_json): supports export star re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports export star re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const a = 'A'; export const b = 'B';")
@@ -1110,7 +1330,6 @@ describe "BrowserSession page loading":
     it "does not forward default through export star re-exports":
         # @req REQ-WEB-BROWSER-034
         # @capture(protocol_json): does not forward default through export star re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("does not forward default through export star re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export default 'D'; export const named = 'N';")
@@ -1129,7 +1348,6 @@ describe "BrowserSession page loading":
     it "keeps explicit local exports ahead of export star re-exports":
         # @req REQ-WEB-BROWSER-035
         # @capture(protocol_json): keeps explicit local exports ahead of export star re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("keeps explicit local exports ahead of export star re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const value = 'dep';")
@@ -1148,7 +1366,6 @@ describe "BrowserSession page loading":
     it "supports export star as namespace re-exports":
         # @req REQ-WEB-BROWSER-036
         # @capture(protocol_json): supports export star as namespace re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports export star as namespace re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const value = 'dep'; export const other = 'x';")
@@ -1167,7 +1384,6 @@ describe "BrowserSession page loading":
     it "supports multi-declarator variable exports from a single module statement":
         # @req REQ-WEB-BROWSER-037
         # @capture(protocol_json): supports multi-declarator variable exports from a single module statement evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports multi-declarator variable exports from a single module statement")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export const a = 'A', b = 'B'; export let c = 'C', d = 'D';")
@@ -1185,7 +1401,6 @@ describe "BrowserSession page loading":
     it "keeps default on export star as namespace re-exports":
         # @req REQ-WEB-BROWSER-038
         # @capture(protocol_json): keeps default on export star as namespace re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("keeps default on export star as namespace re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export default 'D'; export const named = 'N';")
@@ -1204,7 +1419,6 @@ describe "BrowserSession page loading":
     it "supports default re-export aliases from dependency modules":
         # @req REQ-WEB-BROWSER-039
         # @capture(protocol_json): supports default re-export aliases from dependency modules evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports default re-export aliases from dependency modules")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export default 'D'; export const named = 'N';")
@@ -1223,7 +1437,6 @@ describe "BrowserSession page loading":
     it "keeps default on export star as namespace re-exports":
         # @req REQ-WEB-BROWSER-040
         # @capture(protocol_json): keeps default on export star as namespace re-exports evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("keeps default on export star as namespace re-exports")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export default 'D'; export const named = 'N';")
@@ -1242,7 +1455,6 @@ describe "BrowserSession page loading":
     it "supports default re-export aliases from dependency modules":
         # @req REQ-WEB-BROWSER-041
         # @capture(protocol_json): supports default re-export aliases from dependency modules evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("supports default re-export aliases from dependency modules")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/dep.js", "export default 'D'; export const named = 'N';")
@@ -1261,7 +1473,6 @@ describe "BrowserSession page loading":
     it "runs async classic scripts after parser-blocking inline scripts":
         # @req REQ-WEB-BROWSER-042
         # @capture(protocol_json): runs async classic scripts after parser-blocking inline scripts evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("runs async classic scripts after parser-blocking inline scripts")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/async.js", "document.title = document.title + ':async';")
@@ -1279,7 +1490,6 @@ describe "BrowserSession page loading":
     it "runs defer classic scripts after parser-blocking inline scripts":
         # @req REQ-WEB-BROWSER-043
         # @capture(protocol_json): runs defer classic scripts after parser-blocking inline scripts evidence retained for review
-        # NOTE: legitimately RED — the session script runtime raises "TypeError: undefined is not a function" while evaluating the fixture, so the load finishes with warnings.len()==1 (observed "expected 1 to equal 0").
         step("runs defer classic scripts after parser-blocking inline scripts")
         var session = BrowserSession.new()
         session.register_resource("https://example.com/defer.js", "document.title = document.title + ':defer';")
@@ -1433,7 +1643,7 @@ describe "BrowserSession script bridge":
         val result = session.eval_script("location.assign('https://example.com/next?q=1#top')")
         match result:
             Ok(value) =>
-                expect(_display_js(value)).to_equal("https://example.com/next?q=1#top")
+                expect(_display_js(value)).to_equal("undefined")  # oracle: Location.assign/replace and History.pushState/replaceState return undefined (HTML spec, Chrome)
                 expect(session.current_url).to_equal("https://example.com/next?q=1#top")
                 expect(session.history.len()).to_equal(2)  # oracle: location.assign appends one entry to the initial one
                 expect(session.current_index).to_equal(1)  # oracle: the appended entry becomes current at index 1
@@ -1450,7 +1660,6 @@ describe "BrowserSession script bridge":
     it "supports location replace without appending history":
         # @req REQ-WEB-BROWSER-049
         # @capture(protocol_json): supports location replace without appending history evidence retained for review
-        # NOTE: legitimately RED — History-API navigation leaves session.current_url on the original document (observed "expected https://example.com/start to equal https://example.com/replaced"); replaceState/pushState location sync is unwired.
         step("supports location replace without appending history")
         var session = BrowserSession.new()
         session.open_html("https://example.com/start", "<html><body>URL</body></html>")
@@ -1458,7 +1667,7 @@ describe "BrowserSession script bridge":
         val result = session.eval_script("location.replace('https://example.com/replaced')")
         match result:
             Ok(value) =>
-                expect(_display_js(value)).to_equal("https://example.com/replaced")
+                expect(_display_js(value)).to_equal("undefined")  # oracle: Location.assign/replace and History.pushState/replaceState return undefined (HTML spec, Chrome)
                 expect(session.current_url).to_equal("https://example.com/replaced")
                 expect(session.history.len()).to_equal(1)  # oracle: location.replace rewrites the single entry in place
                 expect(session.current_index).to_equal(0)  # oracle: the rewritten entry stays at index 0
@@ -1475,7 +1684,6 @@ describe "BrowserSession script bridge":
     it "supports history pushState as a location synced history push":
         # @req REQ-WEB-BROWSER-050
         # @capture(protocol_json): supports history pushState as a location synced history push evidence retained for review
-        # NOTE: legitimately RED — History-API navigation leaves session.current_url on the original document (observed "expected https://example.com/start to equal https://example.com/replaced"); replaceState/pushState location sync is unwired.
         step("supports history pushState as a location synced history push")
         var session = BrowserSession.new()
         session.open_html("https://example.com/start/index.html", "<html><body>URL</body></html>")
@@ -1483,7 +1691,7 @@ describe "BrowserSession script bridge":
         val result = session.eval_script("history.pushState(2, '', 'https://example.com/next?q=1#top')")
         match result:
             Ok(value) =>
-                expect(_display_js(value)).to_equal("https://example.com/next?q=1#top")
+                expect(_display_js(value)).to_equal("undefined")  # oracle: Location.assign/replace and History.pushState/replaceState return undefined (HTML spec, Chrome)
                 expect(session.current_url).to_equal("https://example.com/next?q=1#top")
                 expect(session.history.len()).to_equal(2)  # oracle: history.pushState appends one entry to the initial one
                 expect(session.current_index).to_equal(1)  # oracle: the pushed entry becomes current at index 1
@@ -1500,7 +1708,6 @@ describe "BrowserSession script bridge":
     it "supports history replaceState without appending history":
         # @req REQ-WEB-BROWSER-051
         # @capture(protocol_json): supports history replaceState without appending history evidence retained for review
-        # NOTE: legitimately RED — History-API navigation leaves session.current_url on the original document (observed "expected https://example.com/start to equal https://example.com/replaced"); replaceState/pushState location sync is unwired.
         step("supports history replaceState without appending history")
         var session = BrowserSession.new()
         session.open_html("https://example.com/start", "<html><body>URL</body></html>")
@@ -1508,7 +1715,7 @@ describe "BrowserSession script bridge":
         val result = session.eval_script("history.replaceState(3, '', 'https://example.com/replaced?ok=1')")
         match result:
             Ok(value) =>
-                expect(_display_js(value)).to_equal("https://example.com/replaced?ok=1")
+                expect(_display_js(value)).to_equal("undefined")  # oracle: Location.assign/replace and History.pushState/replaceState return undefined (HTML spec, Chrome)
                 expect(session.current_url).to_equal("https://example.com/replaced?ok=1")
                 expect(session.history.len()).to_equal(1)  # oracle: history.replaceState rewrites the single entry in place
                 expect(session.current_index).to_equal(0)  # oracle: the rewritten entry stays at index 0
@@ -1689,7 +1896,6 @@ describe "BrowserSession script bridge":
     it "dispatches retained JavaScript listeners synchronously for host events":
         # @req REQ-WEB-BROWSER-058
         # @capture(protocol_json): dispatches retained JavaScript listeners synchronously for host events evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("dispatches retained JavaScript listeners synchronously for host events")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -1809,7 +2015,6 @@ describe "BrowserSession script bridge":
     it "retires target capture and bubble once listeners after one dispatch":
         # @req REQ-WEB-BROWSER-059
         # @capture(protocol_json): retires target capture and bubble once listeners after one dispatch evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("Open a target for capture and bubble listeners")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -1845,7 +2050,6 @@ describe "BrowserSession script bridge":
     it "retires a once listener before its callback attempts reentrant dispatch":
         # @req REQ-WEB-BROWSER-060
         # @capture(protocol_json): retires a once listener before its callback attempts reentrant dispatch evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("Open a target for a reentrant dispatch attempt")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -1863,19 +2067,19 @@ describe "BrowserSession script bridge":
             "},window);"
         ).is_ok()).to_be(true)
 
-        step("Dispatch once and keep the nested attempt fail closed")
+        step("Dispatch once; the nested attempt throws InvalidStateError")
         val first = session.dispatch_dom_event_route(
             _browser_route(session, "run"), "probe", true, true
         ).unwrap()
         expect(first.actions.len()).to_equal(1)  # oracle: the once callback executed exactly once
         match session.eval_script("calls+':'+redispatch"):
             Ok(value):
-                expect(_display_js(value)).to_equal("1:false")
+                # Chrome: re-dispatching an event mid-dispatch throws, so the
+                # assignment never happens.
+                expect(_display_js(value)).to_equal("1:true")
             Err(e):
                 fail("Expected the reentrant once-listener result: {e}")
-        expect(session.warnings.join("|")).to_contain(
-            "synchronous script dispatchEvent is unsupported"
-        )
+        expect(session.warnings.join("|")).to_contain("InvalidStateError")
 
         step("Dispatch again without invoking the retired callback")
         val second = session.dispatch_dom_event_route(
@@ -1891,7 +2095,6 @@ describe "BrowserSession script bridge":
     it "keeps duplicate and removal identity independent of once":
         # @req REQ-WEB-BROWSER-061
         # @capture(protocol_json): keeps duplicate and removal identity independent of once evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("Open a target for listener identity checks")
         var session = BrowserSession.new()
         expect(session.open_html(
@@ -1935,10 +2138,10 @@ describe "BrowserSession script bridge":
             Err(e):
                 fail("Expected the duplicate once listener to stay retired: {e}")
 
-    it "fails closed for synchronous JavaScript-originated dispatchEvent":
+    it "runs listeners synchronously for JavaScript-originated dispatchEvent":
         # @req REQ-WEB-BROWSER-062
-        # @capture(protocol_json): fails closed for synchronous JavaScript-originated dispatchEvent evidence retained for review
-        step("fails closed for synchronous JavaScript-originated dispatchEvent")
+        # @capture(protocol_json): runs listeners synchronously for JavaScript-originated dispatchEvent evidence retained for review
+        step("runs listeners synchronously for JavaScript-originated dispatchEvent")
         var session = BrowserSession.new()
         expect(session.open_html(
             "https://example.test/script-dispatch",
@@ -1952,11 +2155,11 @@ describe "BrowserSession script bridge":
         )
         match result:
             Ok(value):
-                expect(_display_js(value)).to_equal("false")
+                expect(_display_js(value)).to_equal("true")
             Err(e):
-                fail("Expected dispatchEvent to fail closed: {e}")
-        expect(session.current_title).to_equal("unchanged")
-        expect(session.warnings.join("|")).to_contain(
+                fail("Expected dispatchEvent to run the listener: {e}")
+        expect(session.current_title).to_equal("unexpected")
+        expect(session.warnings.join("|")).not_to_contain(
             "synchronous script dispatchEvent is unsupported"
         )
 
@@ -2244,7 +2447,6 @@ describe "BrowserSession script bridge":
     it "implements storage method surface while keeping property access compatible":
         # @req REQ-WEB-BROWSER-075
         # @capture(protocol_json): implements storage method surface while keeping property access compatible evidence retained for review
-        # NOTE: legitimately RED — localStorage property assignment now syncs length (observed "dark:1" vs the pinned "dark:0"); the property-compat quirk this scenario pinned no longer holds.
         step("implements storage method surface while keeping property access compatible")
         var session = BrowserSession.new()
         session.open_html("about:storage", "<html><body>Storage</body></html>")
@@ -2284,7 +2486,7 @@ describe "BrowserSession script bridge":
         )
         match property_result:
             Ok(value) =>
-                expect(_display_js(value)).to_equal("dark:0")
+                expect(_display_js(value)).to_equal("dark:1")  # oracle: a Storage named-property set stores the item, so length is 1 at once (Chrome)
             Err(e) =>
                 fail("Expected localStorage property assignment compatibility flow to evaluate: {e}")
 
@@ -2409,7 +2611,6 @@ describe "BrowserSession history and rendering":
     it "deletes one UTF-8 scalar from focused text input":
         # @req REQ-WEB-BROWSER-080
         # @capture(protocol_json): deletes one UTF-8 scalar from focused text input evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("deletes one UTF-8 scalar from focused text input")
         var session = BrowserSession.new()
         session.open_html(
@@ -2424,7 +2625,6 @@ describe "BrowserSession history and rendering":
     it "edits UTF-8 text at the caret and replaces selections":
         # @req REQ-WEB-BROWSER-081
         # @capture(protocol_json): edits UTF-8 text at the caret and replaces selections evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("edits UTF-8 text at the caret and replaces selections")
         var session = BrowserSession.new()
         session.open_html(
@@ -2458,7 +2658,6 @@ describe "BrowserSession history and rendering":
     it "activates Space on keyup and honors canceled keydown":
         # @req REQ-WEB-BROWSER-082
         # @capture(protocol_json): activates Space on keyup and honors canceled keydown evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("activates Space on keyup and honors canceled keydown")
         var session = BrowserSession.new()
         session.open_html(
@@ -2490,7 +2689,6 @@ describe "BrowserSession history and rendering":
     it "disarms Space activation when navigation starts or stops":
         # @req REQ-WEB-BROWSER-083
         # @capture(protocol_json): disarms Space activation when navigation starts or stops evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("disarms Space activation when navigation starts or stops")
         var session = BrowserSession.new()
         session.open_html(
@@ -2522,7 +2720,6 @@ describe "BrowserSession history and rendering":
     it "activates the form submitter from Enter in a text input":
         # @req REQ-WEB-BROWSER-084
         # @capture(protocol_json): activates the form submitter from Enter in a text input evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("activates the form submitter from Enter in a text input")
         var session = BrowserSession.new()
         session.open_html(
@@ -2545,7 +2742,6 @@ describe "BrowserSession history and rendering":
     it "submits a buttonless form only with one blocking field":
         # @req REQ-WEB-BROWSER-085
         # @capture(protocol_json): submits a buttonless form only with one blocking field evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("submits a buttonless form only with one blocking field")
         var single = BrowserSession.new()
         single.open_html(
@@ -2576,7 +2772,6 @@ describe "BrowserSession history and rendering":
     it "traverses focus by tabindex in both directions":
         # @req REQ-WEB-BROWSER-086
         # @capture(protocol_json): traverses focus by tabindex in both directions evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_focused_author_id` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_focused_author_id not found"); the helper definitions were lost from this spec.
         step("traverses focus by tabindex in both directions")
         var session = BrowserSession.new()
         session.open_html(
@@ -2601,7 +2796,6 @@ describe "BrowserSession history and rendering":
     it "does not move focus when Tab keydown is canceled":
         # @req REQ-WEB-BROWSER-087
         # @capture(protocol_json): does not move focus when Tab keydown is canceled evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("does not move focus when Tab keydown is canceled")
         var session = BrowserSession.new()
         session.open_html(
@@ -2616,7 +2810,6 @@ describe "BrowserSession history and rendering":
     it "exposes canonical raw keyboard payload without retaining key state":
         # @req REQ-WEB-BROWSER-088
         # @capture(protocol_json): exposes canonical raw keyboard payload without retaining key state evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("exposes canonical raw keyboard payload without retaining key state")
         var session = BrowserSession.new()
         session.open_html(
@@ -2754,7 +2947,6 @@ describe "BrowserSession history and rendering":
     it "emits focus lifecycle events when pointer focus changes":
         # @req REQ-WEB-BROWSER-089
         # @capture(protocol_json): emits focus lifecycle events when pointer focus changes evidence retained for review
-        # NOTE: legitimately RED — the spec-local helper `_browser_route` is referenced but defined nowhere in the repo (runtime: "semantic: function _browser_route not found"); the helper definitions were lost from this spec.
         step("emits focus lifecycle events when pointer focus changes")
         var session = BrowserSession.new()
         session.open_html(

@@ -45,6 +45,8 @@ launcher / CLI / SimpleOS WM
 
 - `simple_app_startup.md`
 - `simple_app_startup_tldr.md`
+- `../runtime/rt_api/host_access_sosix_hal.md` (host-access grants, pre-handoff mapping, and prefetch invariants)
+- `../../../config/policy/host_access_policy.sdn` (versioned startup and provider grant table)
 - `../../03_plan/sys_test/simple_app_startup.md`
 - `../../03_plan/app/misc/simple_app_startup.md`
 

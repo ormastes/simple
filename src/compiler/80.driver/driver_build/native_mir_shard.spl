@@ -360,6 +360,69 @@ pub fn native_mir_shard_publish_pass_v1(queue: text, module_name: text,
     hir_shard_recovery_terminal(queue, native_mir_shard_owner_v1(), module_name,
         "PASS", object_path != "")
 
+# Modules of ONE staged batch whose PASS can be published as soon as the batch
+# has emitted its objects: claimed by this worker, not excluded by go-to-end,
+# and passing native_mir_shard_module_passed_v1. `batch_clean` is false for a
+# failed or withheld batch, which publishes nothing (its claims seal at the
+# end, as before). "No outcome, no object" counts as a facade only for a name
+# of the batch just flushed, never for a claim still waiting for its batch.
+# reason: the shard ledger and go-to-end records key modules by canonical text name
+@allow(primitive_api)
+pub fn native_mir_shard_batch_publishable_v1(batch_names: [text], claimed: [text],
+        outcome_labels: Dict<text, text>, objects: Dict<text, text>,
+        excluded: [text], batch_clean: bool) -> [text]:
+    var names: [text] = []
+    if not batch_clean:
+        return names
+    # One pass over the claims against a set of the batch: O(claimed + batch),
+    # with the allocation bounded by the batch size.
+    var in_batch: Dict<text, bool> = {}
+    for batch_name in batch_names:
+        in_batch[batch_name] = true
+    for name in claimed:
+        if not in_batch.contains_key(name) or excluded.contains(name):
+            continue
+        val label = if outcome_labels.contains_key(name): outcome_labels[name] else: ""
+        val has_object = objects.contains_key(name)
+        if native_mir_shard_module_passed_v1(label, has_object, false):
+            names = names.push(name)
+    names
+
+# Whether a staged batch publishes its PASS terminals at flush time: a MIR
+# shard worker, a batch that neither failed nor withheld a module, and not
+# both-output (the SMF parts reach the ledger only at the end of the run, and
+# a PASS must have its link inputs).
+# reason: ledger queue path and a per-batch withheld module count
+@allow(primitive_api)
+pub fn native_mir_shard_batch_publish_due_v1(shard_queue: text, batch_failed: bool,
+        withheld_in_batch: i64, both_output: bool) -> bool:
+    shard_queue != "" and not batch_failed and withheld_in_batch == 0 and not both_output
+
+# Publish the PASS terminals of one flushed staged batch. Without this a
+# worker published every PASS only after its LAST batch, so a worker killed
+# mid-run left all its claims bare and the coordinator sealed finished modules
+# CRASH (Phase 4 run7: 352 CRASH rows, 320 of them finished). Returns the
+# number published, or -1 when the ledger refuses a row. Idempotent: the
+# end-of-run publication repeats the same records.
+# reason: ledger queue path, canonical text module names and a published-row count
+@allow(primitive_api)
+pub fn native_mir_shard_publish_batch_v1(queue: text, batch_names: [text], claimed: [text],
+        outcome_labels: Dict<text, text>, objects: Dict<text, text>,
+        functions: Dict<text, i64>, statics: Dict<text, i64>, capsules: Dict<text, text>,
+        excluded: [text], batch_clean: bool) -> i64:
+    var published: i64 = 0
+    for name in native_mir_shard_batch_publishable_v1(batch_names, claimed, outcome_labels,
+            objects, excluded, batch_clean):
+        val object_path = if objects.contains_key(name): objects[name] else: ""
+        val function_count = if functions.contains_key(name): functions[name] else: 0
+        val static_count = if statics.contains_key(name): statics[name] else: 0
+        val capsule_identity = if capsules.contains_key(name): capsules[name] else: ""
+        if not native_mir_shard_publish_pass_v1(queue, name, object_path, function_count,
+                static_count, capsule_identity):
+            return -1
+        published = published + 1
+    published
+
 pub class NativeMirShardLinkInputsV1:
     modules: [text]
     # Index-aligned: the module that emitted each object.
@@ -539,6 +602,8 @@ fn native_mir_shard_resume_row_reason_v1(prior: text, name: text, identity: text
 # (never a coordinator "<i>/<n>@<g>" owner, so no seal touches it). Every
 # other row stays unclaimed and is lowered again by this launch's workers.
 pub fn native_mir_shard_resume_adopt_v1(prior: text, queue: text) -> NativeMirShardResumeV1:
+    if native_mir_shard_hir_compile_errors_recorded_v1(prior):
+        return NativeMirShardResumeV1(adopted: 0, requeued: 0, reason: "prior HIR compile errors")
     val inventory = file_read("{prior}/inventory").split("\n")
     if inventory.len() < 2 or inventory[0] == "":
         return NativeMirShardResumeV1(adopted: 0, requeued: 0, reason: "prior inventory unreadable")

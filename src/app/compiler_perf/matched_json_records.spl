@@ -1,0 +1,149 @@
+# A10 matched fixed-record JSON subset, not a general JSON library comparison.
+# Array records have exactly ordered id,name,val,ok keys; integer grammar is
+# canonical unsigned decimal <= i32 max, raw names [a-z0-9_]* <= 1024 bytes,
+# booleans JSON true/false. JSON whitespace accepted between tokens; other
+# valid JSON forms (escape sequences, Unicode, reordered keys) are out of scope.
+# Result [row_count, id,val,ok,name_len,name_bytes..., ...]; [] means invalid.
+fn matched_json_ws(bytes: [u8], pos: i64) -> i64:
+    var p = pos
+    while p < bytes.len():
+        val b = bytes[p].to_i64()
+        if b != 32 and b != 9 and b != 10 and b != 13:
+            break
+        p = p + 1
+    p
+
+fn matched_json_token(bytes: [u8], pos: i64, token: text) -> i64:
+    if pos < 0:
+        return -1
+    val p = matched_json_ws(bytes, pos)
+    if token.byte_len() > bytes.len() - p:
+        return -1
+    var i: i64 = 0
+    while i < token.byte_len():
+        if bytes[p + i].to_i64() != token.byte_at(i):
+            return -1
+        i = i + 1
+    p + token.byte_len()
+
+fn matched_json_number(bytes: [u8], pos: i64) -> (i64, i64):
+    if pos < 0:
+        return (-1, -1)
+    var p = matched_json_ws(bytes, pos)
+    if p >= bytes.len() or bytes[p].to_i64() < 48 or bytes[p].to_i64() > 57:
+        return (-1, -1)
+    val first = p
+    var num: i64 = 0
+    while p < bytes.len():
+        val b = bytes[p].to_i64()
+        if b < 48 or b > 57:
+            break
+        if p > first and bytes[first].to_i64() == 48:
+            return (-1, -1)
+        num = num * 10 + b - 48
+        if num > 2147483647:
+            return (-1, -1)
+        p = p + 1
+    (p, num)
+
+# Actual fixed-schema parse; bounded reads before all array indexing.
+@allow(primitive_api)
+pub fn matched_json_records_parse(bytes: [u8]) -> [i64]:
+    if bytes.len() > 16777216:
+        return []
+    var p = matched_json_token(bytes, 0, "[")
+    if p < 0:
+        return []
+    var rows: [i64] = [0]
+    val empty_end = matched_json_token(bytes, p, "]")
+    if empty_end >= 0:
+        if matched_json_ws(bytes, empty_end) == bytes.len():
+            return rows
+        return []
+    while true:
+        if rows[0] >= 100000:
+            return []
+        p = matched_json_token(bytes, p, "{{")
+        p = matched_json_token(bytes, p, "\"id\"")
+        p = matched_json_token(bytes, p, ":")
+        val (after_id, id) = matched_json_number(bytes, p)
+        p = matched_json_token(bytes, after_id, ",")
+        p = matched_json_token(bytes, p, "\"name\"")
+        p = matched_json_token(bytes, p, ":")
+        p = matched_json_token(bytes, p, "\"")
+        if p < 0:
+            return []
+        val head = rows.len()
+        rows.push(id)
+        rows.push(0)
+        rows.push(0)
+        rows.push(0)
+        var name_len: i64 = 0
+        while p < bytes.len() and bytes[p].to_i64() != 34:
+            val b = bytes[p].to_i64()
+            if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95):
+                return []
+            if name_len >= 1024:
+                return []
+            rows.push(b)
+            p = p + 1
+            name_len = name_len + 1
+        if p >= bytes.len():
+            return []
+        p = matched_json_token(bytes, p + 1, ",")
+        p = matched_json_token(bytes, p, "\"val\"")
+        p = matched_json_token(bytes, p, ":")
+        val (after_val, number) = matched_json_number(bytes, p)
+        p = matched_json_token(bytes, after_val, ",")
+        p = matched_json_token(bytes, p, "\"ok\"")
+        p = matched_json_token(bytes, p, ":")
+        val after_true = matched_json_token(bytes, p, "true")
+        var flag: i64 = 0
+        if after_true >= 0:
+            p = after_true
+            flag = 1
+        else:
+            p = matched_json_token(bytes, p, "false")
+        p = matched_json_token(bytes, p, "}}")
+        if p < 0:
+            return []
+        rows[head + 1] = number
+        rows[head + 2] = flag
+        rows[head + 3] = name_len
+        rows[0] = rows[0] + 1
+        val end = matched_json_token(bytes, p, "]")
+        if end >= 0:
+            if matched_json_ws(bytes, end) == bytes.len():
+                return rows
+            return []
+        p = matched_json_token(bytes, p, ",")
+        if p < 0:
+            return []
+    []
+
+@allow(primitive_api)
+pub fn matched_json_records_input(count: i64) -> [u8]:
+    var result: [u8] = [91u8]
+    var i: i64 = 0
+    while i < count:
+        if i > 0:
+            result.push(44u8)
+        val v = (i * 37 + 13) % 1000
+        val flag = if i % 2 == 0: "true" else: "false"
+        val row = "{{\"id\":{i},\"name\":\"item_{i}\",\"val\":{v},\"ok\":{flag}}}".bytes()
+        var j: i64 = 0
+        while j < row.len():
+            result.push(row[j])
+            j = j + 1
+        i = i + 1
+    result.push(93u8)
+    result
+
+@allow(primitive_api)
+pub fn matched_json_records_digest(rows: [i64]) -> i64:
+    var digest: i64 = 0
+    var i: i64 = 0
+    while i < rows.len():
+        digest = (digest * 131 + rows[i] + 1) % 1000000007
+        i = i + 1
+    digest

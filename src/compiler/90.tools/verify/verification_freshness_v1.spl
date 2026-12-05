@@ -1,0 +1,100 @@
+# Freshness invalidation & atomic revision-checked publication (REQ-FV2-FRESH-001).
+# Any mutation to property, implementation, target, model config, model imports,
+# tool, trust, or action mapping invalidates cached verification receipts.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.assurance.scenario_property_v1.{FormalOutcomeV1}
+
+struct VerificationFreshnessInputsV1:
+    property_digest: text
+    implementation_digest: text
+    target_profile: text
+    model_digest: text
+    config_digest: text
+    import_digests: [text]
+    tool_version: text
+    trust_and_mapping_digest: text
+
+fn compute_freshness_digest_v1(inputs: VerificationFreshnessInputsV1) -> text:
+    val imports_joined = inputs.import_digests.join(",")
+    sha256_text(
+        "FV2Freshness-v1"
+        + "|prop=" + inputs.property_digest
+        + "|impl=" + inputs.implementation_digest
+        + "|target=" + inputs.target_profile
+        + "|model=" + inputs.model_digest
+        + "|cfg=" + inputs.config_digest
+        + "|imports=" + imports_joined
+        + "|tool=" + inputs.tool_version
+        + "|trust_map=" + inputs.trust_and_mapping_digest
+    )
+
+fn evaluate_receipt_freshness_v1(recorded_digest: text, current: VerificationFreshnessInputsV1) -> (FormalOutcomeV1, text):
+    val expected = compute_freshness_digest_v1(current)
+    if recorded_digest == "" or recorded_digest != expected:
+        return (FormalOutcomeV1.Stale, "stale receipt: input digest mismatch")
+    (FormalOutcomeV1.Verified, "")
+
+struct WorkerAttemptStateV1:
+    worker_id: text
+    captured_revision: text
+    status: text   # "pending", "published", "superseded"
+
+struct PublicationCoordinatorV1:
+    head_revision: text
+    shown_revision: text
+    guard_enabled: bool
+    workers: [WorkerAttemptStateV1]
+
+impl PublicationCoordinatorV1:
+    static fn new(initial_revision: text, guard_enabled: bool = true) -> PublicationCoordinatorV1:
+        PublicationCoordinatorV1(
+            head_revision: initial_revision,
+            shown_revision: "",
+            guard_enabled: guard_enabled,
+            workers: []
+        )
+
+    me start_worker(worker_id: text) -> text:
+        self.workers.push(WorkerAttemptStateV1(
+            worker_id: worker_id,
+            captured_revision: self.head_revision,
+            status: "pending"
+        ))
+        self.head_revision
+
+    me change_revision(next_revision: text):
+        self.head_revision = next_revision
+        self.shown_revision = ""
+
+    me finish_worker(worker_id: text) -> text:
+        var captured = ""
+        for w in self.workers:
+            if w.worker_id == worker_id:
+                captured = w.captured_revision
+        if captured == "":
+            return "unknown_worker"
+        val accepted = not self.guard_enabled or captured == self.head_revision
+        val next_status = if accepted: "published" else: "superseded"
+        if accepted:
+            self.shown_revision = captured
+        var updated: [WorkerAttemptStateV1] = []
+        for w in self.workers:
+            if w.worker_id == worker_id:
+                updated.push(WorkerAttemptStateV1(worker_id: w.worker_id, captured_revision: w.captured_revision, status: next_status))
+            else:
+                updated.push(w)
+        self.workers = updated
+        next_status
+
+    fn attempt_status(worker_id: text) -> text:
+        for w in self.workers:
+            if w.worker_id == worker_id:
+                return w.status
+        "missing"
+
+    fn current_receipt_revision() -> text:
+        self.shown_revision
+
+export VerificationFreshnessInputsV1, compute_freshness_digest_v1, evaluate_receipt_freshness_v1
+export WorkerAttemptStateV1, PublicationCoordinatorV1

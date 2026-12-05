@@ -1,0 +1,171 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_cli_tools.spl
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_vcs_tools.spl
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_power_tools.spl
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_diag_tools.spl
+"""
+# MCP lazy CLI/diag/VCS/power/query tools — client fields are literal argv
+
+Every MCP tool that forwards a client field (`path`, `file`, `line`, `rev`,
+`message`, `query`, `args`, ...) to a child process must pass it as one
+literal argv element. These examples build each tool's argv from hostile
+input and spawn it for real (as `grep` file operands, so nothing is
+executed even if a payload were mis-split); no sentinel file may appear.
+"""
+use std.spec.step
+use std.nogc_async_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.env.variables.{env_get}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.mcp.main_lazy_json.{mcp_is_safe_operand}
+use std.nogc_async_mut.mcp.main_lazy_cli_tools.{_cli_test_argv, _cli_build_argv, _cli_format_argv, _cli_lint_argv, _cli_fix_argv, _cli_doc_coverage_argv}
+use std.nogc_async_mut.mcp.main_lazy_vcs_tools.{_vcs_diff_argv, _vcs_log_argv, _vcs_squash_argv, _vcs_new_argv, handle_simple_diff, handle_simple_log, handle_simple_squash, handle_simple_new}
+use std.nogc_async_mut.mcp.main_lazy_power_tools.{_relay_argv, handle_relay_execute}
+use std.nogc_async_mut.mcp.main_lazy_diag_tools.{_diag_run_argv, _diag_spl_files, _diag_api_module_files, _diag_api_grep_argv, _diag_first_lines, _diag_timed_out, _diag_output_timed_out, handle_simple_run}
+
+fn _spec_dir() -> text:
+    val tmp = env_get("TEMP") ?? ""
+    val base = if tmp == "": "/tmp" else: tmp.replace("\\", "/")
+    val sub = base + "/simple_mcpt_" + str(time_now_unix_micros())
+    val _mk = dir_create_all(sub)
+    sub
+
+fn _sentinel(dir: text) -> text:
+    dir + "/simple_mcpt_PWNED"
+
+fn _hostile(dir: text) -> [text]:
+    [
+        "a.spl'; touch " + _sentinel(dir) + "; '",
+        "a.spl; touch " + _sentinel(dir),
+        "a.spl $(touch " + _sentinel(dir) + ")",
+        "a.spl`touch " + _sentinel(dir) + "`",
+        "a.spl & echo x > " + _sentinel(dir),
+        "a.spl\ntouch " + _sentinel(dir) + "\n"
+    ]
+
+# Spawns grep with the built argv as file operands: a real process receives
+# every element literally; a shell would have run the payload instead.
+fn _spawn_as_operands(args: [text]) -> i64:
+    var grep_args: [text] = ["-c", "zz_never_matches_zz", "--"]
+    for a in args:
+        grep_args.push(a)
+    val (_out, _err, code) = process_run_bounded("grep", grep_args, 15000, 262144)
+    code
+
+describe "MCP lazy CLI tools argv contract":
+    it "keeps hostile path/filter/target/format values as single argv elements":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile path/filter/target/format values as single argv elements")
+        val dir = _spec_dir()
+        val _d = file_delete(_sentinel(dir))
+        for h in _hostile(dir):
+            expect(_cli_test_argv(h, h, "true", "")).to_equal(["test", h, "--filter", h, "--only-slow"])
+            expect(_cli_build_argv("true", h, "")).to_equal(["build", "--release", "--target", h])
+            expect(_cli_format_argv(h, "true")).to_equal(["fmt", "--check", h])
+            expect(_cli_lint_argv(h)).to_equal(["lint", h])
+            expect(_cli_fix_argv(h, "true")).to_equal(["fix", h, "--dry-run"])
+            expect(_cli_doc_coverage_argv(h, "")).to_equal(["doc-coverage", "--format=" + h])
+            val code = _spawn_as_operands(_cli_fix_argv(h, ""))
+            expect(code).to_equal(2)
+        expect(file_exists(_sentinel(dir))).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+    it "keeps the normal-input argv shape":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the normal-input argv shape")
+        expect(_cli_test_argv("test/x_spec.spl", "", "", "")).to_equal(["test", "test/x_spec.spl"])
+        expect(_cli_test_argv("p", "", "", "true")).to_equal(["test", "--list"])
+        expect(_cli_lint_argv("")).to_equal(["lint"])
+
+describe "MCP lazy VCS tools argv contract":
+    it "keeps hostile revision/paths/revsets/message values as single argv elements":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile revision/paths/revsets/message values as single argv elements")
+        val dir = _spec_dir()
+        val _d = file_delete(_sentinel(dir))
+        for h in _hostile(dir):
+            expect(_vcs_diff_argv(h, "")).to_equal(["diff", "--revisions=" + h])
+            expect(_vcs_log_argv(10, h)).to_equal(["log", "--limit", "10", "--revisions=" + h])
+            expect(_vcs_squash_argv(h, h)).to_equal(["squash", "--revision=" + h, "--message=" + h])
+            expect(_vcs_new_argv(h, h)).to_equal(["new", "--message=" + h, "--", h])
+            val code = _spawn_as_operands(_vcs_new_argv(h, h))
+            expect(code).to_equal(2)
+        expect(file_exists(_sentinel(dir))).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+    it "rejects jj flag/config-file smuggling and NUL bytes in VCS handlers":
+        # @req REQ-SSPEC-UNIT
+        step("rejects jj flag/config-file smuggling and NUL bytes in VCS handlers")
+        val r_diff = handle_simple_diff("1", "{\"revision\":\"--config-file=/etc/passwd\"}")
+        expect(r_diff).to_contain("ERROR -32602")
+        val r_log = handle_simple_log("2", "{\"revsets\":\"-r\"}")
+        expect(r_log).to_contain("ERROR -32602")
+        val r_sq = handle_simple_squash("3", "{\"revision\":\"--config-file=/tmp/evil.toml\"}")
+        expect(r_sq).to_contain("ERROR -32602")
+        val r_new = handle_simple_new("4", "{\"revision\":\"--config-file=/tmp/evil.toml\"}")
+        expect(r_new).to_contain("ERROR -32602")
+        expect(mcp_is_safe_operand("ok\u{0}bad")).to_equal(false)
+        expect(mcp_is_safe_operand("--apply")).to_equal(false)
+        expect(mcp_is_safe_operand("src/main.spl")).to_equal(true)
+
+    it "splits comma paths after -- like the old command":
+        # @req REQ-SSPEC-UNIT
+        step("splits comma paths after -- like the old command")
+        expect(_vcs_diff_argv("@", "a.spl, b.spl,")).to_equal(["diff", "--revisions=@", "--", "a.spl", "b.spl"])
+        expect(_vcs_new_argv("", "")).to_equal(["new"])
+
+describe "MCP lazy power tools argv contract":
+    it "passes relay command words literally, never through a shell":
+        # @req REQ-SSPEC-UNIT
+        step("passes relay command words literally, never through a shell")
+        val dir = _spec_dir()
+        val _d = file_delete(_sentinel(dir))
+        expect(_relay_argv("on  2\toff")).to_equal(["on", "2", "off"])
+        expect(_relay_argv("x;touch " + _sentinel(dir))).to_equal(["x;touch", _sentinel(dir)])
+        for h in _hostile(dir):
+            val code = _spawn_as_operands(_relay_argv(h))
+            expect(code).to_equal(2)
+        expect(file_exists(_sentinel(dir))).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+describe "MCP lazy diag tools argv contract":
+    it "keeps hostile run path/args and api module values literal":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile run path/args and api module values literal")
+        val dir = _spec_dir()
+        val _d = file_delete(_sentinel(dir))
+        expect(_diag_run_argv("app.spl", " --x  y ")).to_equal(["run", "app.spl", "--x", "y"])
+        for h in _hostile(dir):
+            expect(_diag_run_argv(h, "")).to_equal(["run", h])
+            expect(_diag_api_module_files(["src/lib/a.spl"], h, 5)).to_equal([])
+            expect(_diag_api_grep_argv([h])[3]).to_equal(h)
+            val code = _spawn_as_operands(_diag_run_argv(h, h))
+            expect(code).to_equal(2)
+            val (g_out, _ge, g_code) = process_run_bounded("grep", _diag_api_grep_argv([h]), 15000, 262144)
+            expect(g_out).to_equal("")
+            expect(g_code).to_equal(2)
+        expect(file_exists(_sentinel(dir))).to_equal(false)
+        val _rm = dir_remove_all(dir)
+        val r_run_flag = handle_simple_run("5", "{\"path\":\"-c\"}")
+        expect(r_run_flag).to_contain("ERROR -32602")
+        val r_relay_flag = handle_relay_execute("6", "{\"script_path\":\"-bad\"}")
+        expect(r_relay_flag).to_contain("ERROR -32602")
+
+    it "lists sorted .spl files in Simple instead of find|sort|head":
+        # @req REQ-SSPEC-UNIT
+        step("lists sorted .spl files in Simple instead of find|sort|head")
+        val files = _diag_spl_files("test/01_unit/lib/nogc_async_mut/mcp", 2)
+        expect(files.len()).to_equal(2)
+        expect(files[0]).to_end_with(".spl")
+        expect(files[0]).to_contain("test/01_unit/lib/nogc_async_mut/mcp/")
+        expect(_diag_api_module_files(["src/a/x.spl", "src/b/y.spl", "src/a/z.spl"], "src/a", 5)).to_equal(["src/a/x.spl", "src/a/z.spl"])
+        expect(_diag_first_lines("a\nb\nc\n", 2)).to_equal("a\nb\n")
+        expect(_diag_timed_out(124)).to_equal(true)
+        expect(_diag_timed_out(-1)).to_equal(false)
+        expect(_diag_timed_out(1)).to_equal(false)
+        expect(_diag_output_timed_out(-1, "[TIMEOUT: Process killed after 1000ms]")).to_equal(true)
+        expect(_diag_output_timed_out(-1, "exec failed")).to_equal(false)

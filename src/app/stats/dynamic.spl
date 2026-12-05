@@ -11,6 +11,7 @@ use app.stats.quality_evidence (collect_quality_evidence)
 use app.stats.types.{StatsInventoryV2, StatsQualityEvidenceV2}
 use app.stats.json_v2 (stats_json_v2)
 use app.stats.test_status.{read_test_status_counts}
+use app.stats.db_aggregator.{collect_bug_table_rows}
 
 # Helper to run shell command and get output
 fn run_cmd(cmd: text) -> text:
@@ -108,7 +109,7 @@ fn count_compiler_files() -> i64:
 # Count total lines of code (excluding release/build dirs)
 fn count_lines(pattern: text) -> i64:
     val excludes = owned_source_excludes()
-    val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} -exec cat {{}} \\; 2>/dev/null | wc -l"
+    val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} -exec cat {{}} + 2>/dev/null | wc -l"
     val output = run_cmd(cmd)
     parse_count(output)
 
@@ -145,14 +146,14 @@ fn count_blank_lines(pattern: text) -> i64:
 
 # Count lines inside ```simple/spl/sdoctest fenced blocks in all doc/ .md files
 fn count_md_code_block_lines() -> i64:
-    val cmd = "find doc -type f -name '*.md' -not -name '*_tldr.md' -exec awk '/^```(simple|spl|sdoctest|sspec)/{{f=1;next}} /^```/{{f=0;next}} f{{c++}} END{{print c+0}}' {{}} \\; | awk '{{s+=$1}} END{{print s+0}}'"
+    val cmd = "find doc -type f -name '*.md' -not -name '*_tldr.md' -exec awk 'FNR==1{{f=0}} /^```(simple|spl|sdoctest|sspec)/{{f=1;next}} /^```/{{f=0;next}} f{{c++}} END{{print c+0}}' {{}} + | awk '{{s+=$1}} END{{print s+0}}'"
     parse_count(run_cmd(cmd))
 
 fn count_md_files() -> i64:
     parse_count(run_cmd("find doc -type f -name '*.md' -not -name '*_tldr.md' 2>/dev/null | wc -l"))
 
 fn count_md_test_files() -> i64:
-    parse_count(run_cmd("find doc -type f -name '*.md' -not -name '*_tldr.md' -exec grep -El '^```(simple|spl|sdoctest|sspec)' {{}} \\; 2>/dev/null | wc -l"))
+    parse_count(run_cmd("find doc -type f -name '*.md' -not -name '*_tldr.md' -exec grep -El '^```(simple|spl|sdoctest|sspec)' {{}} + 2>/dev/null | wc -l"))
 
 # Count >>> input lines in .spl files (sdoctest executable examples)
 fn count_sdoctest_lines_in_spl() -> i64:
@@ -162,12 +163,12 @@ fn count_sdoctest_lines_in_spl() -> i64:
 
 fn count_comment_test_files() -> i64:
     val excludes = owned_source_excludes()
-    val cmd = "find src test -name '*.spl' -not -path '*/build/*' {excludes} -exec grep -l '^[[:space:]]*>>>' {{}} \\; 2>/dev/null | wc -l"
+    val cmd = "find src test -name '*.spl' -not -path '*/build/*' {excludes} -exec grep -l '^[[:space:]]*>>>' {{}} + 2>/dev/null | wc -l"
     parse_count(run_cmd(cmd))
 
 fn count_comment_test_lines() -> i64:
     val excludes = owned_source_excludes()
-    val cmd = "find src test -name '*.spl' -not -path '*/build/*' {excludes} -exec grep -h '^[[:space:]]*>>>' {{}} \\; 2>/dev/null | wc -l"
+    val cmd = "find src test -name '*.spl' -not -path '*/build/*' {excludes} -exec grep -h '^[[:space:]]*>>>' {{}} + 2>/dev/null | wc -l"
     parse_count(run_cmd(cmd))
 
 # Count Rust source files (excluding target/ and external code)
@@ -259,33 +260,8 @@ fn get_bug_total() -> i64:
     parse_count(run_cmd(cmd))
 
 fn bug_row_count(mode: text) -> i64:
-    if not file_exists("doc/08_tracking/bug/bug_db.sdn"):
-        return 0
-
-    val content = file_read("doc/08_tracking/bug/bug_db.sdn")
-    val lines = content.split("\n")
     var count = 0
-    var in_bug_table = false
-
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed.starts_with("bugs_active |") or trimmed.starts_with("bugs |"):
-            in_bug_table = true
-            continue
-        if trimmed.len() == 0 or trimmed.starts_with("#"):
-            if in_bug_table and trimmed == "":
-                in_bug_table = false
-            continue
-        if trimmed.contains("|"):
-            in_bug_table = false
-            continue
-        if not in_bug_table:
-            continue
-
-        val fields = parse_csv_fields(trimmed)
-        if fields.len() < 8:
-            continue
-
+    for fields in collect_bug_table_rows():
         val severity = fields[1].upper()
         val status = fields[2].lower()
 
@@ -425,7 +401,10 @@ fn run_stats(args: [text]):
         print "  Tests:      {test_files} test files"
         print ""
 
-    # Line counts (skip if --quick)
+    # Line counts (skip if --quick); each section is slow on large trees, so announce it
+    if not is_json and not is_quick and not is_brief:
+        print "Counting lines (use --quick to skip)..."
+        print ""
     var total_lines = 0
     var code_lines = 0
     var comment_lines = 0

@@ -1,0 +1,83 @@
+"""
+## Purpose and audience
+Unit regression spec for `primitive_api` AC-D1 vs AC-D2 (`primitive_api_lint_ac_d1_and_ac_d2_are_contradictory_2026-08-04`).
+Verifies through the single-owner `Linter` / `primitive_api_findings` / `check_primitive_api` / `primitive_api_audit_source` paths that:
+- Pure-math all-same-primitive `pub fn` declarations keep the D-1 exemption.
+- Pass-through `pub fn` wrappers forwarding all params to an `extern fn`, `pub extern fn`, or `rt_*` runtime function are flagged (AC-D2).
+- Transformed args and local non-extern forwarding keep the D-1 exemption.
+"""
+# @req: REQ-COMPILER-LINT-AC-D1-D2
+# @cover src/compiler/90.tools/fix/rules/impl_/lint_primitive_api.spl
+
+use std.spec.*
+use compiler.tools.fix.rules.impl_.lint_primitive_api.{
+    primitive_api_findings,
+    primitive_api_audit_source,
+    check_primitive_api
+}
+use compiler.tools.lint.main.{Linter}
+
+fn _count_linter_primitive_api(source: text) -> i64:
+    var linter = Linter.new()
+    val results = linter.lint_source("sample.spl", source)
+    var count = 0
+    for r in results:
+        if r.lint.code == "primitive_api":
+            count = count + 1
+    count
+
+describe "primitive_api AC-D1 vs AC-D2 body discriminator":
+    it "AC-D1: exempts pure-math single-arg and multi-arg all-same-primitive pub fns":
+        step("Verify negate, add, and lerp are exempt across Linter, findings, compat check, and audit")
+        val source =
+            "pub fn negate(x: i64) -> i64:\n" +
+            "    return 0 - x\n" +
+            "pub fn add(a: i64, b: i64) -> i64:\n" +
+            "    return a + b\n" +
+            "pub fn lerp(a: f64, b: f64, t: f64) -> f64:\n" +
+            "    return a + (b - a) * t\n"
+        expect(_count_linter_primitive_api(source)).to_equal(0)
+        expect(primitive_api_findings("sample.spl", source.split("\n")).len()).to_equal(0)
+        expect(check_primitive_api(source, "sample.spl").len()).to_equal(0)
+        expect(primitive_api_audit_source(source, "sample.spl").len()).to_equal(0)
+
+    it "AC-D2: flags single-arg pub fn pass-through to rt_ extern function":
+        step("Verify wrap_alloc forwarding size to rt_alloc is flagged by Linter, findings, compat, and audit")
+        val source =
+            "pub fn wrap_alloc(size: i64) -> i64:\n" +
+            "    return rt_alloc(size)\n"
+        expect(_count_linter_primitive_api(source)).to_equal(2)
+        expect(primitive_api_findings("sample.spl", source.split("\n")).len()).to_equal(2)
+        expect(check_primitive_api(source, "sample.spl").len()).to_equal(2)
+        expect(primitive_api_audit_source(source, "sample.spl").len()).to_equal(2)
+
+    it "AC-D2: flags multi-arg pub fn pass-through to declared extern fn and pub extern fn":
+        step("Verify pass-through wrappers to extern fn and pub extern fn (with or without return) are flagged")
+        val source_extern =
+            "extern fn os_send(buf: i64, len: i64) -> i64\n" +
+            "pub fn forward_send(buf: i64, len: i64) -> i64:\n" +
+            "    return os_send(buf, len)\n"
+        expect(_count_linter_primitive_api(source_extern)).to_equal(3)
+        expect(primitive_api_findings("sample.spl", source_extern.split("\n")).len()).to_equal(3)
+        expect(primitive_api_audit_source(source_extern, "sample.spl").len()).to_equal(3)
+
+        val source_pub_extern =
+            "pub extern fn os_recv(fd: i64, len: i64) -> i64\n" +
+            "pub fn forward_recv(fd: i64, len: i64) -> i64:\n" +
+            "    os_recv(fd, len)\n"
+        expect(_count_linter_primitive_api(source_pub_extern)).to_equal(3)
+        expect(primitive_api_findings("sample.spl", source_pub_extern.split("\n")).len()).to_equal(3)
+        expect(primitive_api_audit_source(source_pub_extern, "sample.spl").len()).to_equal(3)
+
+    it "AC-D1: preserves exemption when transforming args or forwarding to non-extern local fn":
+        step("Verify transformed arg and local non-extern forwarding are not treated as extern pass-through")
+        val source =
+            "pub fn alloc_padded(size: i64) -> i64:\n" +
+            "    return rt_alloc(size + 1)\n" +
+            "pub fn double(x: i64) -> i64:\n" +
+            "    return x + x\n" +
+            "pub fn quadruple(x: i64) -> i64:\n" +
+            "    return double(double(x))\n"
+        expect(_count_linter_primitive_api(source)).to_equal(0)
+        expect(primitive_api_findings("sample.spl", source.split("\n")).len()).to_equal(0)
+        expect(primitive_api_audit_source(source, "sample.spl").len()).to_equal(0)

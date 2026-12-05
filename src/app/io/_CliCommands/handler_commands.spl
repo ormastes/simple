@@ -1,28 +1,26 @@
 #![allow(REQC004)]
 # CLI commands — web/compile/replay/check handler dispatch
 use app.io._CliCommands.run_commands.{cli_run_file, cli_not_implemented}
+use app.io.strict_jit_run.{cli_backend_jit_required_v1, cli_strict_jit_run_v1}
 use app.io.collection_profile_run.{collection_run_options, collection_run_file}
 # CLI Command Handlers - Command dispatch functions
 # Extracted from cli_ops.spl for modularity
 # Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
 
-use compiler.common.assurance.policy_names.{normalize_profile_name, valid_profile_names_help}
-use compiler.driver.driver_api_core.{interpret_file, check_file}
+use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name, _run_valid_profile_names_help}
+export use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name, _run_valid_profile_names_help}
+use app.io._CliCommands.sdn_config_reader.{run_read_sdn_run_config, run_read_sdn_lints_profile, run_read_sdn_value_match_mode, _run_normalize_value_match_mode}
+export use app.io._CliCommands.sdn_config_reader.{run_read_sdn_run_config, run_read_sdn_lints_profile, run_read_sdn_value_match_mode}
+use compiler.driver.driver_api_compile_single.{check_file}
 use compiler.driver.driver_types.{CompileResult}
 use app.io.cli_compile.{cli_compile}
-use lazy compiler.tools.formatter.main.{Formatter, make_formatter, check_formatting, format_file_inplace, print_diff}
-use lazy compiler.tools.fix.main.{collect_fixes_from_source, FixToolApplicator}
-use lazy compiler.tools.fix.rules.impl_.lint_simd.{check_simd_opportunities}
-use compiler.tools.lint.main.{LintConfig, LintLevel, Linter}
-use std.tooling.easy_fix.{FixConfidence}
 use compiler.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_next_token, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
 use compiler.core.tokens.{TOK_EOF, TOK_ERROR}
 use app.io.cli_ops.{_cli_shell, _cli_eprint, _cli_process_run, _cli_driver_binary, _cli_result_stdout, _cli_result_exit_code}
-use app.io.process_ops.{process_exists, process_kill_unchecked}
-use app.watch.runner.{WatchConfig, watch_config_default, watch_loop}
 
 use std.io_runtime.{file_exists}
 use std.io_runtime.{read_file_text}
+use std.io_runtime.{cwd}
 use std.io_runtime.{platform_name}
 use std.io_runtime.{env_get}
 use std.io_runtime.{env_set}
@@ -84,27 +82,11 @@ pub fn cli_handle_diagram(args: [text]) -> i64:
 # REQ-MC-012 profile-aware execution: `--profile=<name>` for `bin/simple run`.
 #
 # WP-3 (2026-08-07): the alias table that used to be re-typed here now lives
-# in compiler.common.assurance.policy_names, which 00.common owns. These two
-# wrappers keep their names so the `run` call sites are untouched, but they no
-# longer carry a copy of the table -- adding a profile name in 00.common now
-# reaches `run` automatically.
-#
-# Still does NOT import compiler.tools.lint.main / config_and_model.spl's
-# parse_lint_profile (even though this file imports LintConfig above for the
-# unrelated `lint` command): *executing* parse_lint_profile in the same
-# interpreter session that later drives frontend parsing (the in-process
-# interpret_file fallback inside cli_run_file) was reported to corrupt that
-# later frontend call with "semantic: type mismatch: cannot convert dict to
-# int" -- doc/08_tracking/bug/interp_lint_main_then_frontend_dict_to_int_2026-07-28.md.
-# policy_names.spl is safe where lint-main was not: zero `use` lines and zero
-# module-level state (the bug record names module-level Dict state as the
-# likely trigger), covered by
-# test/01_unit/compiler/assurance/policy_graph_contamination_probe_spec.spl.
-fn _run_normalize_profile_name(raw: text) -> text:
-    normalize_profile_name(raw)
-
-fn _run_valid_profile_names_help() -> text:
-    valid_profile_names_help()
+# in compiler.common.assurance.policy_names, which 00.common owns. The `run`
+# wrappers `_run_normalize_profile_name` and `_run_valid_profile_names_help`
+# live in `app.io._CliCommands.profile_policy_helpers` (and are re-exported
+# above) so light callers and unit specs do not load `handler_commands.spl`'s
+# full CLI/tool import closure.
 
 # Minimal, self-contained reader for the CANONICAL simple.sdn form
 #
@@ -129,30 +111,11 @@ fn _run_valid_profile_names_help() -> text:
 # "simple.sdn", which is not testable, and `bin/simple run` cannot exercise this
 # file at all today because the deployed binary is the Rust seed (aerospace
 # hardening plan premise #0.2).
-pub fn run_read_sdn_lints_profile(sdn_path: text) -> text:
-    if not file_exists(sdn_path):
-        return ""
-    val content = read_file_text(sdn_path)
-    if content == "":
-        return ""
-    var in_lints = false
-    for line in content.split("\n"):
-        val trimmed = line.trim()
-        if trimmed == "" or trimmed.starts_with("#"):
-            continue
-        val indented = line.starts_with(" ") or line.starts_with("\t")
-        if not indented:
-            in_lints = trimmed == "lints:"
-            continue
-        if in_lints and trimmed.starts_with("profile") and trimmed.contains(":"):
-            val sep = trimmed.index_of(":") ?? -1
-            if sep > 0 and trimmed.substring(0, sep).trim() == "profile":
-                var val_str = trimmed.substring(sep + 1).trim()
-                val_str = val_str.replace("\"", "")
-                val_str = val_str.replace("'", "")
-                val_str = val_str.trim()
-                return _run_normalize_profile_name(val_str)
-    ""
+var _sdn_cache_loaded: bool = false
+var _sdn_cache_key: text = ""
+# ============================================================================
+# Run Command Helpers
+# ============================================================================
 
 # Resolution order (highest first): explicit --profile= CLI flag (already
 # normalized by the caller) > simple.sdn lints.profile in the cwd >
@@ -163,41 +126,14 @@ fn _run_resolve_profile(cli_value: text) -> text:
         return cli_value
     run_read_sdn_lints_profile("simple.sdn")
 
-# E-MATCH-NONEXHAUSTIVE-VALUE mode transport (doc/05_design/exhaustive_value_match.md).
-# Precedence CLI > env > SDN > default is resolved HERE and handed to lowering
-# through SIMPLE_VALUE_MATCH_EXHAUSTIVENESS, so the compiler reads one source.
-# Deliberately self-contained (no compiler.semantics import): src/app/io must
-# not pull the compiler graph into the `run` path (see the notes above).
 fn _run_normalize_value_match_mode(raw: text) -> text:
     val v = raw.trim().lower()
     if v == "warn" or v == "error":
         return v
     ""
 
-# Reads `compiler:` / `  value_match_exhaustiveness: "warn"` from simple.sdn.
-pub fn run_read_sdn_value_match_mode(sdn_path: text) -> text:
-    if not file_exists(sdn_path):
-        return ""
-    val content = read_file_text(sdn_path)
-    var in_compiler = false
-    for line in content.split("\n"):
-        val trimmed = line.trim()
-        if trimmed == "" or trimmed.starts_with("#"):
-            continue
-        val indented = line.starts_with(" ") or line.starts_with("\t")
-        if not indented:
-            in_compiler = trimmed == "compiler:"
-            continue
-        if in_compiler and trimmed.starts_with("value_match_exhaustiveness") and trimmed.contains(":"):
-            val sep = trimmed.index_of(":") ?? -1
-            if sep > 0 and trimmed.substring(0, sep).trim() == "value_match_exhaustiveness":
-                var mode_raw = trimmed.substring(sep + 1).trim()
-                mode_raw = mode_raw.replace("\"", "")
-                mode_raw = mode_raw.replace("'", "")
-                return _run_normalize_value_match_mode(mode_raw)
-    ""
-
 pub fn cli_handle_run(args: [text], gc_log: bool, gc_off: bool) -> i64:
+    if cli_backend_jit_required_v1(): return cli_strict_jit_run_v1(args, gc_log, gc_off)
     val capture = collection_run_options(args)
     if capture.error != "":
         _cli_eprint("Error: {capture.error}")
@@ -399,155 +335,4 @@ pub fn cli_info(args: [text]) -> i64:
         print "  Run Config:  {run_config}"
     print ""
     print "  Manifest:    {sdn_path}"
-    0
-
-# ============================================================================
-# Test Daemon
-# ============================================================================
-
-pub fn cli_test_daemon(args: [text]) -> i64:
-    if args.len() == 0:
-        print "Usage:"
-        print "  simple test-daemon start       Start test daemon (foreground)"
-        print "  simple test-daemon stop        Stop test daemon"
-        print "  simple test-daemon status      Show daemon status"
-        print "  simple test-daemon run <path>  Run test via daemon (auto-starts)"
-        print "  simple test-daemon clean <path> Force-run bypassing cache"
-        return 1
-
-    val subcmd = args[0]
-    if subcmd == "start":
-        return cli_test_daemon_start()
-    elif subcmd == "stop":
-        return cli_test_daemon_stop()
-    elif subcmd == "status":
-        return cli_test_daemon_status()
-    elif subcmd == "run":
-        if args.len() < 2:
-            print "Usage: simple test-daemon run <path> [--filter F]"
-            return 1
-        return cli_test_daemon_run(args[1:], false)
-    elif subcmd == "clean":
-        if args.len() < 2:
-            print "Usage: simple test-daemon clean <path>"
-            return 1
-        return cli_test_daemon_run(args[1:], true)
-    else:
-        print "Unknown test-daemon subcommand: {subcmd}"
-        return 1
-
-fn cli_test_daemon_start() -> i64:
-    print "test-daemon start is unavailable in this compiler CLI build"
-    1
-
-fn cli_test_daemon_stop() -> i64:
-    print "test-daemon stop is unavailable in this compiler CLI build"
-    1
-
-fn cli_test_daemon_status() -> i64:
-    val lock_path = ".build/test_daemon/test_daemon.lock"
-    if not file_exists(lock_path):
-        print "Test daemon: not running"
-        return 0
-
-    val content = read_file_text(lock_path)
-    if content == "":
-        print "Test daemon: not running (empty lock)"
-        return 0
-
-    val lines = content.split("\n")
-    val pid_str = lines[0].trim()
-
-    val pid = pid_str.to_i64() ?? 0
-    if pid > 0 and process_exists(pid):
-        print "Test daemon: running (pid: {pid_str})"
-    else:
-        print "Test daemon: not running (stale lock, pid: {pid_str})"
-    0
-
-fn cli_test_daemon_run(args: [text], clean: bool) -> i64:
-    print "test-daemon run is unavailable in this compiler CLI build"
-    1
-
-# ============================================================================
-# Watch Daemon Commands
-# ============================================================================
-
-fn cli_watch_daemon(args: [text]) -> i64:
-    if args.len() == 0:
-        print "Usage:"
-        print "  simple watch-daemon start [options]"
-        print "                                  Start watch daemon (foreground, SHB+SMF)"
-        print "  simple watch-daemon stop        Stop watch daemon"
-        print "  simple watch-daemon status      Show daemon status"
-        print ""
-        print "Start Options:"
-        print "  --backend=<name>        Default SMF backend: auto, cranelift, llvm"
-        print "  --opt-level=<level>     Default SMF optimization: none, basic, standard, aggressive"
-        print "  --release               Default SMF release mode"
-        print "  --debug-info            Keep debug info enabled (default)"
-        print "  --no-debug-info         Disable debug info for watcher builds"
-        print "  --gc-off                Disable GC for watcher builds"
-        print "  --profile=<name>        Default watcher compile profile: dev, test, prod"
-        print "  --allow-family=<name>   Allow one runtime family; repeat or comma-separate"
-        return 1
-
-    val subcmd = args[0]
-    if subcmd == "start":
-        return cli_watch_daemon_start(args[1:])
-    elif subcmd == "stop":
-        return cli_watch_daemon_stop()
-    elif subcmd == "status":
-        return cli_watch_daemon_status()
-    else:
-        print "Unknown watch-daemon subcommand: {subcmd}"
-        return 1
-
-fn cli_watch_daemon_start(args: [text]) -> i64:
-    print "watch-daemon start is unavailable in this compiler CLI build"
-    1
-
-fn cli_watch_daemon_stop() -> i64:
-    val lock_path = ".build/watcher/watcher.lock"
-    if not file_exists(lock_path):
-        print "Watch daemon: not running"
-        return 1
-
-    val content = read_file_text(lock_path)
-    if content == "":
-        print "Watch daemon: not running (empty lock)"
-        return 1
-
-    val lines = content.split("\n")
-    val pid_str = lines[0].trim()
-    val pid = pid_str.to_i64() ?? 0
-    if pid > 0:
-        if process_kill_unchecked(pid):
-            print "Watch daemon stopped (pid: {pid_str})"
-            return 0
-        else:
-            print "Failed to stop watch daemon (pid: {pid_str})"
-            return 1
-    print "Watch daemon: not running (invalid pid)"
-    1
-
-fn cli_watch_daemon_status() -> i64:
-    val lock_path = ".build/watcher/watcher.lock"
-    if not file_exists(lock_path):
-        print "Watch daemon: not running"
-        return 0
-
-    val content = read_file_text(lock_path)
-    if content == "":
-        print "Watch daemon: not running (empty lock)"
-        return 0
-
-    val lines = content.split("\n")
-    val pid_str = lines[0].trim()
-
-    val pid = pid_str.to_i64() ?? 0
-    if pid > 0 and process_exists(pid):
-        print "Watch daemon: running (pid: {pid_str})"
-    else:
-        print "Watch daemon: not running (stale lock, pid: {pid_str})"
     0

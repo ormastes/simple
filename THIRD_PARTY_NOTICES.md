@@ -17,11 +17,15 @@ components that are intended to ship with Simple distributions.
 | liburing subset | `src/runtime/vendor/liburing/` | https://github.com/axboe/liburing | MIT for dual-licensed liburing files; `io_uring.h` keeps its upstream SPDX identifier `(GPL-2.0 WITH Linux-syscall-note) OR MIT` |
 | musl sqrt adaptation | `src/os/libc/simpleos_math.c`, `src/os/libc/MUSL_SQRT_LICENSE` | https://musl.libc.org/ | MIT; incorporated notice is in `src/os/libc/MUSL_SQRT_LICENSE` |
 | musl fma/scalbn adaptation | `src/os/libc/simpleos_math_ext.c` | https://git.musl-libc.org/cgit/musl | MIT; exact notice retained in `src/os/libc/MUSL_FMA_LICENSE` |
+| Google Fonts | `assets/fonts/google-fonts/` | https://github.com/google/fonts (`ec0464b`) | OFL-1.1 (15 fonts), Apache-2.0 (Roboto Slab); `METADATA.pb` & licenses |
+| Unicode CLDR 48.2 | `assets/fonts/cldr/release-48-2/` | https://github.com/unicode-org/cldr (`release-48-2`) | Unicode-3.0 (`LICENSE` bundled) |
+| CPython HTML5 entities | `src/lib/gc_async_mut/gpu/browser_engine/html_named_character_references.spl` | https://github.com/python/cpython/blob/v3.12.3/Lib/html/entities.py | PSF-2.0 (`.LICENSE.txt`) |
 
 ## Distribution Notes
 
 - Keep this file together with [LICENSE](LICENSE) when redistributing source or packaged builds.
 - Keep the embedded headers and SPDX notices intact in vendored files.
+- Keep `assets/fonts/google-fonts/**` `METADATA.pb`/licenses (`OFL.txt`, `LICENSE.txt`, `COPYRIGHT.txt`; RFNs `Source`, `UnifrakturCook`), CLDR `LICENSE`, and `html_named_character_references.LICENSE.txt`.
 - `src/runtime/vendor/liburing/include/liburing/io_uring.h` is carried with its original upstream SPDX identifier because it mirrors kernel interface definitions. The vendored copy remains dual-licensed exactly as marked in the file.
 - Release bundles should exclude development-only caches and downloaded runtimes such as `src/app/vscode_extension/node_modules/`, `src/app/vscode_extension/.vscode-test/`, and `src/compiler_rust/target/`.
 

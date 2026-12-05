@@ -57,10 +57,99 @@ fn _tldr_member_header_v1(line: text) -> bool:
     val t = line.trim()
     val d = _tldr_strip_pub_v1(t)
     d.starts_with("fn ") or d.starts_with("me ") or d.starts_with("static fn ")
+
+# Net `(` minus `)` on one line, outside `"` literals and `#` comments. A
+# member header whose parameter list spans lines has a positive delta.
+# reason: a signed paren count over raw source text has no domain type
+@allow(primitive_api)
+pub fn module_tldr_paren_delta_v1(line: text) -> i64:
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val b = line.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        elif b == 34:
+            in_str = true
+        elif b == 35:
+            return depth
+        elif b == 40:
+            depth = depth + 1
+        elif b == 41:
+            depth = depth - 1
+        i = i + 1
+    depth
+
+# Shared lexical state for section collection and scalar summary scanning.
+# reason: single-line triple-quote state transition over raw source text has no domain type
+@allow(primitive_api)
+pub fn module_tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> bool:
+    var in_block = start_in_block
+    var in_dq = false
+    var in_sq = false
+    var escaped = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val b = line.byte_at(i)
+        if in_block:
+            if b == 34 and i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
+                in_block = false
+                i = i + 3
+                continue
+            i = i + 1
+            continue
+        if in_dq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_dq = false
+            i = i + 1
+            continue
+        if in_sq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 39:
+                in_sq = false
+            i = i + 1
+            continue
+        if b == 35:
+            break
+        if b == 39:
+            in_sq = true
+            i = i + 1
+            continue
+        if b == 34:
+            if i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
+                in_block = true
+                i = i + 3
+                continue
+            in_dq = true
+            i = i + 1
+            continue
+        i = i + 1
+    in_block
+
 fn _tldr_block_end_v1(lines: [text], start: i64) -> i64:
     var end = start + 1
-    while end < lines.len() and (lines[end] == "" or lines[end].starts_with(" ") or
-            lines[end].starts_with("\t")):
+    var in_triple = module_tldr_scan_triple_state_v1(lines[start], false)
+    while end < lines.len():
+        val line = lines[end]
+        if not in_triple and line != "" and not line.starts_with(" ") and not line.starts_with("\t"):
+            break
+        in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
         end = end + 1
     end
 
@@ -82,9 +171,23 @@ pub fn module_tldr_block_at_v1(lines: [text], index: i64, kind: text) -> text:
         last = last - 1
     var block: [text] = [head]
     var j = start + 1
+    var in_triple = module_tldr_scan_triple_state_v1(head, false)
     while j <= last:
-        if kind != "impl" or _tldr_member_header_v1(lines[j]):
+        val was_in_triple = in_triple
+        in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
+        if kind != "impl":
             block.push(lines[j])
+        elif not was_in_triple and _tldr_member_header_v1(lines[j]):
+            # Keep the continuation lines of a multi-line parameter list, or
+            # the stub reads `me f(` followed by the next member and fails
+            # to parse (the summary surface then falls back to a full parse).
+            block.push(lines[j])
+            var depth = module_tldr_paren_delta_v1(lines[j])
+            while depth > 0 and j + 1 <= last:
+                j = j + 1
+                in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
+                block.push(lines[j])
+                depth = depth + module_tldr_paren_delta_v1(lines[j])
         j = j + 1
     block.join("\n")
 
@@ -93,13 +196,17 @@ pub fn module_tldr_sections_of_source_v1(source: text) -> [text]:
     val lines = source.replace("\r\n", "\n").split("\n")
     var out: [text] = []
     var i = 0
+    var in_triple = false
     while i < lines.len():
-        val kind = module_tldr_section_kind_v1(lines[i])
-        if kind == "":
-            i = i + 1
-            continue
-        out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
-        i = _tldr_block_end_v1(lines, i)
+        val was_in_triple = in_triple
+        in_triple = module_tldr_scan_triple_state_v1(lines[i], in_triple)
+        if not was_in_triple:
+            val kind = module_tldr_section_kind_v1(lines[i])
+            if kind != "":
+                out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
+        # Visit body lines too: a literal may contain unindented declaration
+        # text. Skipping by indentation loses its lexical opening delimiter.
+        i = i + 1
     out
 
 pub fn module_tldr_sections_render_v1(entries: [text]) -> text:
@@ -110,7 +217,7 @@ pub fn module_tldr_sections_render_v1(entries: [text]) -> text:
             continue
         val body = entry.substring(bar + 1)
         parts.push(TLDR_SECTION_PREFIX_V1 + entry.substring(0, bar) + " " +
-            "{body.len()}" + "\n" + body + "\n")
+            "{body.byte_len()}" + "\n" + body + "\n")
     parts.join("")
 
 fn _tldr_kind_valid_v1(kind: text) -> bool:
@@ -120,10 +227,12 @@ fn _tldr_kind_valid_v1(kind: text) -> bool:
         kind == "generic-template" or kind == "generic-spec" or kind == "generic-spec-ctx" or
         kind == "surface" or
         kind == "surface-digest" or
-        kind == "export" or kind == "decl" or kind == "fallback" or kind == "use"
+        kind == "export" or kind == "decl" or kind == "fallback" or kind == "use" or
+        kind == "aspect-decl" or kind == "join-point"
 
 # Parses the section records at the start of `text`. Returns (entries,
-# consumed chars); consumed is -1 when any record is malformed.
+# consumed bytes); consumed is -1 when any record is malformed. A record
+# count is the body's BYTE width (substring slices by byte offset).
 pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
     var entries: [text] = []
     var pos = 0
@@ -132,7 +241,7 @@ pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
         val nl = rest.index_of("\n")
         if nl < 0:
             return ([], -1)
-        val head = rest.substring(TLDR_SECTION_PREFIX_V1.len(), nl)
+        val head = rest.substring(TLDR_SECTION_PREFIX_V1.byte_len(), nl)
         val sp = head.index_of(" ")
         if sp <= 0:
             return ([], -1)
@@ -141,7 +250,7 @@ pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
         if not _tldr_kind_valid_v1(kind) or count < 0:
             return ([], -1)
         val body_start = nl + 1
-        if body_start + count + 1 > rest.len():
+        if body_start + count + 1 > rest.byte_len():
             return ([], -1)
         if rest.substring(body_start + count, body_start + count + 1) != "\n":
             return ([], -1)
@@ -150,4 +259,5 @@ pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
     (entries, pos)
 
 export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_block_at_v1
+export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1

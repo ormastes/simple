@@ -1,0 +1,195 @@
+#!/bin/sh
+# check-scv-cutover-gates.shs — SCV 1.0.0 release cutover gate (B-07).
+#
+# Runs the end-to-end SCV cutover gates fail-closed:
+#   1. Direct env/process runtime guard (`scripts/audit/direct-env-runtime-guard.shs`)
+#   2. Lifecycle reachability ratchet (`scripts/check/check-lifecycle-reachability.shs`)
+#   3. Allocation bounds + G-04 profile gate (`scripts/check/check-scv-mission-critical.shs`)
+#   4. Merge corpus gate (`scripts/check/check-scv-merge-corpus.shs`)
+#   5. Identity precision gate (`scripts/check/check-scv-identity-precision.shs`)
+#   6. Tag immutability & restore mutation owner specs
+#   7. Config, solver, multi-hash, gateway & main CLI dispatch specs
+#   8. Modern SSpec acceptance specs
+#
+# Verdict is ALWAYS the last stdout line:
+#   PASS — <n> cutover gate(s) passed, 0 failed      exit 0
+#   FAIL — <k>/<n> cutover gate(s) failed: <names>   exit 1
+#   ERROR — nothing was checked (<reason>)           exit 2
+#
+# Usage:
+#   sh scripts/check/check-scv-cutover-gates.shs [--binary PATH] [--quick|--full|--selftest]
+
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
+cd "$ROOT" || { printf 'ERROR — nothing was checked (cannot cd to repo root)\n'; exit 2; }
+
+BINARY="${SIMPLE_BINARY:-}"
+MODE="default"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --binary)
+            [ "$#" -ge 2 ] || { printf 'ERROR — nothing was checked (--binary needs a path)\n'; exit 2; }
+            BINARY=$2
+            shift 2
+            ;;
+        --quick) MODE="quick"; shift ;;
+        --full) MODE="full"; shift ;;
+        --selftest) MODE="selftest"; shift ;;
+        -h|--help)
+            printf 'Usage: sh scripts/check/check-scv-cutover-gates.shs [--binary PATH] [--quick|--full|--selftest]\n'
+            exit 0
+            ;;
+        *)
+            printf 'ERROR — nothing was checked (unknown argument: %s)\n' "$1"
+            exit 2
+            ;;
+    esac
+done
+
+resolve_binary() {
+    if [ -n "$BINARY" ]; then
+        printf '%s\n' "$BINARY"
+        return 0
+    fi
+    for cand in \
+        "$ROOT/bin/simple" \
+        "$ROOT/src/compiler_rust/target/release/simple.exe" \
+        "$ROOT/src/compiler_rust/target/release/simple"
+    do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "$MODE" = "selftest" ]; then
+    for req in \
+        scripts/audit/direct-env-runtime-guard.shs \
+        scripts/check/check-lifecycle-reachability.shs \
+        scripts/check/check-scv-mission-critical.shs \
+        scripts/check/check-scv-merge-corpus.shs \
+        scripts/check/check-scv-identity-precision.shs
+    do
+        if [ ! -f "$ROOT/$req" ]; then
+            printf 'ERROR — nothing was checked (missing gate script: %s)\n' "$req"
+            exit 2
+        fi
+    done
+    # Verify non-zero exit when an impossible binary path is passed.
+    bad_rc=0
+    bad_out=$(sh "$0" --binary "$ROOT/.nonexistent-simple-bin" 2>&1) || bad_rc=$?
+    if [ "$bad_rc" -ne 2 ]; then
+        printf 'FAIL — selftest: missing binary did not exit 2 (got %s: %s)\n' "$bad_rc" "$bad_out"
+        exit 1
+    fi
+    printf 'PASS — selftest: 5 prerequisite gate script(s) present and missing-binary fails closed (exit 2)\n'
+    exit 0
+fi
+
+BINARY=$(resolve_binary) || {
+    printf 'ERROR — nothing was checked (no simple binary found; pass --binary PATH or set SIMPLE_BINARY)\n'
+    exit 2
+}
+[ -x "$BINARY" ] || {
+    printf 'ERROR — nothing was checked (not executable: %s)\n' "$BINARY"
+    exit 2
+}
+
+export SIMPLE_BINARY="$BINARY"
+export SIMPLE_LIB="$ROOT/src"
+
+GATES_RUN=0
+GATES_PASS=0
+GATES_FAIL=0
+FAILURES=""
+
+run_gate() {
+    gate_name=$1
+    shift
+    GATES_RUN=$((GATES_RUN + 1))
+    printf '=== [cutover-gate] %s ===\n' "$gate_name"
+    "$@"
+    gate_rc=$?
+    if [ "$gate_rc" -eq 0 ]; then
+        GATES_PASS=$((GATES_PASS + 1))
+        printf 'GATE PASS: %s\n' "$gate_name"
+    else
+        GATES_FAIL=$((GATES_FAIL + 1))
+        FAILURES="$FAILURES $gate_name(rc=$gate_rc)"
+        printf 'GATE FAIL: %s (rc=%s)\n' "$gate_name" "$gate_rc"
+    fi
+}
+
+run_spec() {
+    spec_path=$1
+    if [ ! -f "$ROOT/$spec_path" ]; then
+        GATES_RUN=$((GATES_RUN + 1))
+        GATES_FAIL=$((GATES_FAIL + 1))
+        FAILURES="$FAILURES missing:$spec_path"
+        printf 'GATE FAIL: missing spec %s\n' "$spec_path"
+        return 1
+    fi
+    run_gate "spec:$spec_path" "$BINARY" test "$spec_path"
+}
+
+# 1. Direct env/process runtime guard
+run_gate "direct_env_runtime_guard_working" sh scripts/audit/direct-env-runtime-guard.shs --working
+run_gate "direct_env_runtime_guard_staged" sh scripts/audit/direct-env-runtime-guard.shs --staged
+
+# 2. Lifecycle reachability ratchet
+run_gate "lifecycle_reachability" sh scripts/check/check-lifecycle-reachability.shs
+
+# 3. Allocation bounds + G-04 profile gate
+run_gate "allocation_bounds_and_profiles" sh scripts/check/check-scv-mission-critical.shs --binary "$BINARY"
+
+# 4. Merge corpus gate (selftest always; full corpus in --full mode)
+if [ "$MODE" = "full" ]; then
+    run_gate "merge_corpus_full" sh scripts/check/check-scv-merge-corpus.shs
+    run_gate "identity_precision_full" sh scripts/check/check-scv-identity-precision.shs
+else
+    run_gate "merge_corpus_selftest" sh scripts/check/check-scv-merge-corpus.shs --selftest
+    run_gate "identity_precision_selftest" sh scripts/check/check-scv-identity-precision.shs --selftest
+fi
+
+# 5. Tag immutability & restore mutation owner
+run_spec "test/01_unit/lib/scv/scv_tags_immutability_spec.spl"
+run_spec "test/01_unit/lib/scv/scv_restore_mutation_owner_v1_spec.spl"
+
+# 6. Allocation bounds, identity, solver, multi-hash, config & CLI dispatch
+run_spec "test/01_unit/lib/scv/scv_alloc_bounds_tracker_spec.spl"
+run_spec "test/01_unit/lib/scv/scv_merge_conflict_and_identity_spec.spl"
+run_spec "test/01_unit/lib/scv/hash_v1_spec.spl"
+run_spec "test/01_unit/lib/scv/solver_config_v1_spec.spl"
+run_spec "test/01_unit/lib/scv/solver_conflict_store_v1_spec.spl"
+run_spec "test/01_unit/lib/scv/solver_validator_v1_spec.spl"
+run_spec "test/01_unit/lib/scv/scv_w1c_completion_spec.spl"
+run_spec "test/01_unit/app/scv/config_commands_spec.spl"
+run_spec "test/01_unit/app/scv/solver_commands_v1_spec.spl"
+run_spec "test/01_unit/app/scv/gateway_service_v1_spec.spl"
+run_spec "test/01_unit/app/scv/gateway_publish_client_v2_spec.spl"
+run_spec "test/01_unit/app/scv/scv_main_dispatch_spec.spl"
+
+if [ "$MODE" != "quick" ]; then
+    # 7. Integration & modern SSpec acceptance specs
+    run_spec "test/02_integration/app/scv_cli_dispatch_spec.spl"
+    run_spec "test/02_integration/app/scv_allocation_bounds_spec.spl"
+    run_spec "test/02_integration/app/scv_merge_corpus_spec.spl"
+    run_spec "test/03_system/app/scv/feature/scv_config_command_spec.spl"
+    run_spec "test/03_system/app/scv/feature/scv_gateway_publish_cli_v2_spec.spl"
+    run_spec "test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl"
+    run_spec "test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl"
+fi
+
+if [ "$GATES_RUN" -eq 0 ]; then
+    printf 'ERROR — nothing was checked (0 cutover gates ran)\n'
+    exit 2
+fi
+if [ "$GATES_FAIL" -gt 0 ]; then
+    printf 'FAIL — %s/%s cutover gate(s) failed:%s\n' "$GATES_FAIL" "$GATES_RUN" "$FAILURES"
+    exit 1
+fi
+printf 'PASS — %s cutover gate(s) passed, 0 failed\n' "$GATES_PASS"
+exit 0

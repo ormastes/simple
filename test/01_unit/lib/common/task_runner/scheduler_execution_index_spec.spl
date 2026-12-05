@@ -13,7 +13,8 @@ use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1,
     BuildResultV1, BuildInputV1, builder_task_identity_v1}
 use std.common.task_runner.scheduler.{task_runner_start, task_runner_dispatch,
     task_runner_reap, task_runner_accept, task_runner_resume,
-    task_runner_encode_v1, task_runner_decode_v1, task_runner_host_slots}
+    task_runner_encode_v1, task_runner_decode_v1, task_runner_host_slots,
+    task_runner_journal_manifest_digest_v1, task_runner_encode_bound_journal_v1}
 
 fn task_fixture() -> BuildTaskV1:
     BuildTaskV1(id: "compile", attempt: 1, phase: "unit",
@@ -23,11 +24,11 @@ fn task_fixture() -> BuildTaskV1:
         cache_key: sha256_text("cache"), timeout_ms: 1000,
         memory_limit_bytes: 1, links: [])
 
-fn run_fixture() -> BuildRunV1:
+fn run_fixture(max_attempts: i64 = 1) -> BuildRunV1:
     BuildRunV1(tasks: [task_fixture()], hosts: [BuildHostV1(id: "local",
         transport: "local", endpoint: "", workspace: ".", worker_program: "worker",
         worker_digest: sha256_text("worker"), slots: 1)], keep_going: true,
-        max_attempts: 1)
+        max_attempts: max_attempts)
 
 fn success_result() -> BuildResultV1:
     val task = task_fixture()
@@ -73,3 +74,38 @@ describe "shared build scheduler execution index":
         expect(restored.execution_next_pending).to_equal(1)
         expect(restored.execution_host_active["local"]).to_equal(1)
         expect(task_runner_host_slots(restored, "local")).to_equal(0)
+
+    it "writes the same journal from a bound manifest before and after dispatch":
+        val run = run_fixture()
+        val digest = task_runner_journal_manifest_digest_v1(run)
+        val initial = task_runner_start(run)
+        val running = task_runner_dispatch(initial, 0, "local")
+        expect(task_runner_encode_bound_journal_v1(initial, digest)).to_equal(task_runner_encode_v1(initial))
+        val journal = task_runner_encode_bound_journal_v1(running, digest)
+        expect(journal).to_equal(task_runner_encode_v1(running))
+        expect(task_runner_decode_v1(run, journal).unwrap().statuses).to_equal(["RUNNING"])
+        expect(task_runner_encode_bound_journal_v1(running, "")).to_equal("")
+
+    it "keeps the original manifest binding through retry and repeated recovery":
+        val run = run_fixture(2)
+        val digest = task_runner_journal_manifest_digest_v1(run)
+        var state = task_runner_dispatch(task_runner_start(run), 0, "local")
+        state = task_runner_reap(state, "compile", 1)
+        var crash = success_result()
+        crash.status = "CRASHED"
+        crash.exit_code = 1
+        crash.outputs = []
+        state = task_runner_accept(state, crash, [])
+        expect(state.error).to_equal("")
+        expect(state.statuses).to_equal(["PENDING"])
+        expect(state.tasks[0].attempt).to_equal(2)
+
+        val fresh_run = run_fixture(2)
+        val fresh_digest = task_runner_journal_manifest_digest_v1(fresh_run)
+        val journal = task_runner_encode_bound_journal_v1(state, digest)
+        val restored = task_runner_decode_v1(fresh_run, journal).unwrap()
+        val second_journal = task_runner_encode_bound_journal_v1(restored, fresh_digest)
+        expect(second_journal).to_equal(journal)
+        val restarted = task_runner_decode_v1(run_fixture(2), second_journal).unwrap()
+        expect(restarted.tasks[0].attempt).to_equal(2)
+        expect(task_runner_decode_v1(run_fixture(3), second_journal).is_err()).to_equal(true)

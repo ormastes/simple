@@ -37,7 +37,10 @@ use verification.models.contracts.{FunctionContract, ContractClause, ContractExp
 use verification.proofs.obligations.{ProofObligation, ProofStatus, extract_from_contract}
 use verification.proofs.checker.{ProofChecker, LeanResult}
 use verification.regenerate.{regenerate_all, write_regenerated_files, validate_regeneration}
-use std.nogc_sync_mut.io.{shell}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+
+fn lean_workflow_private_root(label: text) -> text:
+    ".simple/test/lean-workflow-{label}-{getpid()}-{time_now_unix_micros()}"
 
 # @manual_section: lean-verification-workflow-core
 describe "Lean Verification Workflow Core":
@@ -172,28 +175,19 @@ describe "Lean Verification Workflow Core":
             # @req REQ-LEAN-WORKFLOW-006
             # @capture(protocol_json): written regeneration paths plus the on-disk bytes they carry
             step("Write one regenerated file into a private temp root")
-            val temp_root = "/tmp/simple-lean-workflow-unit"
-            # Hermetic: the fixture content carries no generated-marker header, so a
-            # leftover file from a previous run makes the writer refuse to overwrite.
-            # Both cleanups: shell rm covers the POSIX view; on a Windows host the
-            # file facade resolves the same path under the drive root, so the
-            # facade removal cleans that view too.
-            shell("rm -rf {temp_root}")
-            dir_remove_all(temp_root)
-            # Pre-create the native-view directory: on a Windows host the file
-            # facade resolves /tmp under the drive root while a shell mkdir
-            # inside the writer lands in the Git userland tmp, so the writer's
-            # own directory creation and its file write can disagree about the
-            # directory that must exist. Creating it through the facade first
-            # keeps the write on a directory that exists in the facade's view.
-            dir_create_all(temp_root + "/src/verification/demo/src")
+            val temp_root = lean_workflow_private_root("unit")
+            # A fresh owned root preserves the writer's unmarked-file guard.
+            expect(dir_create_all(temp_root + "/src/verification/demo/src")).to_equal(true)
             val sample = {"src/verification/demo/src/Demo.lean": "theorem demo : True := by rfl"}
             val written = write_regenerated_files(sample, temp_root)
 
             expect(written.len()).to_equal(1)  # oracle: the sample map holds exactly one file
+            if written.len() != 1:
+                fail("regeneration did not produce the one requested fixture")
             expect(written[0]).to_start_with(temp_root)
             expect(file_exists(written[0])).to_equal(true)
             expect(file_read_text(written[0])).to_equal("theorem demo : True := by rfl")
+            expect(dir_remove_all(temp_root)).to_equal(true)
 
     context "Proof status":
         it "renders admitted and pending states distinctly":
@@ -209,17 +203,16 @@ describe "Lean Verification Workflow Core":
             # @req REQ-LEAN-WORKFLOW-008
             # @capture(protocol_json): strict ProofChecker verdict and sorry count for a sorry-bearing theorem
             step("Run the strict checker over a sorry-bearing theorem file")
-            val temp_root = "/tmp/simple-lean-workflow-strict"
-            shell("rm -rf {temp_root}")
-            dir_remove_all(temp_root)
-            # Same native-view pre-creation as the writer scenario above.
-            dir_create_all(temp_root + "/src/verification/demo/src")
+            val temp_root = lean_workflow_private_root("strict")
+            expect(dir_create_all(temp_root + "/src/verification/demo/src")).to_equal(true)
             val written = write_regenerated_files(
                 {"src/verification/demo/src/Demo.lean": "theorem demo : True := by sorry"},
                 temp_root
             )
 
             expect(written.len()).to_equal(1)  # oracle: the fixture map holds exactly one file
+            if written.len() != 1:
+                fail("regeneration did not produce the one requested strict fixture")
 
             val proof_checker = ProofChecker.create()
             val result = proof_checker.check_file(written[0])
@@ -228,6 +221,7 @@ describe "Lean Verification Workflow Core":
             expect(status_str).to_contain("proof error")
             expect(result.sorry_count()).to_equal(1)  # oracle: the fixture theorem carries exactly one sorry
             expect(result.error_message()).to_contain("sorry")
+            expect(dir_remove_all(temp_root)).to_equal(true)
 
         it "flags missing validation targets as mismatches":
             # @req REQ-LEAN-WORKFLOW-009

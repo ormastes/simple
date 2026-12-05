@@ -1,0 +1,122 @@
+# Artifact-only GitHub Releases URL profile. Does not modify the general HTTP
+# target validator and never performs DNS or a network exchange. Request target
+# may contain sensitive CDN query data: never log/serialize/error-format it.
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_ipv4_v1}
+
+pub enum GithubArtifactEndpointRoleV1:
+    SignedReleaseOrigin
+    RedirectAssetCdn
+
+pub struct GithubArtifactHttpTargetV1:
+    role: GithubArtifactEndpointRoleV1
+    host: text
+    address: text
+    request_target: text
+
+pub fn github_release_origin_target_v1(endpoint: text, address: text) -> Result<GithubArtifactHttpTargetV1, text>:
+    if endpoint.byte_len() > 2048 or not endpoint.starts_with("https://github.com/"):
+        return Err("github_release_origin_refused")
+    github_public_provider_address_v1(address)?
+    val path = endpoint.substring("https://github.com".byte_len())
+    if path.contains("?") or path.contains("#"): return Err("github_release_origin_refused")
+    val components = path.split("/")
+    if components.len() != 7 or components[0] != "" or components[3] != "releases" or components[4] != "download":
+        return Err("github_release_origin_refused")
+    _github_repository_component_v1(components[1], 39)?
+    _github_repository_component_v1(components[2], 100)?
+    if components[5] == "" or components[6] == "": return Err("github_release_origin_refused")
+    _github_artifact_path_v1(path)?
+    Ok(GithubArtifactHttpTargetV1(role: GithubArtifactEndpointRoleV1.SignedReleaseOrigin,
+        host: "github.com", address: address, request_target: path))
+
+# The caller must have obtained Location from an authenticated TLS response to
+# the signed origin request. A public target value alone is not that evidence.
+# One hop is permitted by the provider state machine; no further CDN redirect.
+pub fn github_release_redirect_target_v1(location: text, address: text) -> Result<GithubArtifactHttpTargetV1, text>:
+    val prefix = "https://release-assets.githubusercontent.com"
+    if location.byte_len() > 8192 or not location.starts_with(prefix + "/"):
+        return Err("github_artifact_redirect_authority_refused")
+    github_public_provider_address_v1(address)?
+    val target = location.substring(prefix.byte_len())
+    if target.contains("#"): return Err("github_artifact_redirect_target_refused")
+    val question = target.index_of("?")
+    val path = if question < 0: target else: target.substring(0, question)
+    _github_artifact_path_v1(path)?
+    if question >= 0:
+        val query = target.substring(question + 1)
+        if query == "": return Err("github_artifact_redirect_target_refused")
+        _github_artifact_query_v1(query)?
+    Ok(GithubArtifactHttpTargetV1(role: GithubArtifactEndpointRoleV1.RedirectAssetCdn,
+        host: "release-assets.githubusercontent.com", address: address, request_target: target))
+
+@allow(primitive_api) # reason: bounded provider repository-name component byte limit, never package identity
+fn _github_repository_component_v1(value: text, maximum: i64) -> Result<(), text>:
+    if value == "" or value == "." or value == ".." or value.byte_len() > maximum:
+        return Err("github_release_repository_refused")
+    for index in 0..value.byte_len():
+        val byte = value.byte_at(index)
+        if not ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or
+                (byte >= 48 and byte <= 57) or byte == 45 or byte == 46 or byte == 95):
+            return Err("github_release_repository_refused")
+    Ok(())
+
+fn _github_artifact_path_v1(path: text) -> Result<(), text>:
+    if not path.starts_with("/") or path == "/" or path.contains("//"):
+        return Err("github_artifact_path_refused")
+    val dotted = path.replace("%2e", ".").replace("%2E", ".")
+    for segment in dotted.split("/"):
+        if segment == "." or segment == "..": return Err("github_artifact_path_refused")
+    _github_artifact_uri_bytes_v1(path, false)
+
+fn _github_artifact_query_v1(query: text) -> Result<(), text>:
+    _github_artifact_uri_bytes_v1(query, true)
+
+# reason: query is a wire grammar selector; numeric values are exact ASCII bytes/hex nibbles
+@allow(primitive_api)
+fn _github_artifact_uri_bytes_v1(value: text, query: bool) -> Result<(), text>:
+    var index = 0
+    while index < value.byte_len():
+        val byte = value.byte_at(index)
+        if byte == 37:
+            if index + 2 >= value.byte_len(): return Err("github_artifact_uri_escape_refused")
+            val high = _github_artifact_hex_v1(value.byte_at(index + 1) as i64)
+            val low = _github_artifact_hex_v1(value.byte_at(index + 2) as i64)
+            if high < 0 or low < 0: return Err("github_artifact_uri_escape_refused")
+            val decoded = high * 16 + low
+            if decoded < 32 or decoded == 127 or decoded == 92 or
+                    (not query and (decoded == 47 or decoded == 37 or decoded == 35 or decoded == 63)):
+                return Err("github_artifact_uri_escape_refused")
+            index = index + 3
+        else:
+            val unreserved = (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or
+                (byte >= 48 and byte <= 57) or byte == 45 or byte == 46 or byte == 95 or byte == 126
+            val punctuation = byte == 33 or byte == 36 or byte == 38 or byte == 39 or byte == 40 or byte == 41 or
+                byte == 42 or byte == 43 or byte == 44 or byte == 59 or byte == 61 or byte == 58 or byte == 64 or byte == 47
+            if not unreserved and not punctuation and not (query and byte == 63):
+                return Err("github_artifact_uri_byte_refused")
+            index = index + 1
+    Ok(())
+
+@allow(primitive_api) # reason: exact ASCII hex byte is converted to a nibble for URI syntax validation only
+fn _github_artifact_hex_v1(byte: i64) -> i64:
+    if byte >= 48 and byte <= 57: return byte as i64 - 48
+    if byte >= 65 and byte <= 70: return byte as i64 - 55
+    if byte >= 97 and byte <= 102: return byte as i64 - 87
+    -1
+
+# Only public IPv4 is dialable by this public GitHub provider. This does not
+# replace mandatory certificate/hostname validation in the TLS owner.
+pub fn github_public_provider_address_v1(address: text) -> Result<(), text>:
+    if not bounded_http_ipv4_v1(address): return Err("github_artifact_address_refused")
+    val parts = address.split(".")
+    val first = parts[0].to_int() ?? -1
+    val second = parts[1].to_int() ?? -1
+    val third = parts[2].to_int() ?? -1
+    if first <= 0 or first == 10 or first == 127 or first >= 224 or
+            (first == 100 and second >= 64 and second <= 127) or
+            (first == 169 and second == 254) or (first == 172 and second >= 16 and second <= 31) or
+            (first == 192 and (second == 168 or second == 0 or (second == 88 and third == 99))) or
+            (first == 198 and (second == 18 or second == 19 or (second == 51 and third == 100))) or
+            (first == 203 and second == 0 and third == 113):
+        return Err("github_artifact_address_refused")
+    Ok(())

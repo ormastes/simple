@@ -7,6 +7,52 @@
 - **Fixed so far:** `scripts/check/check-f64-call-abi.shs` and
   `scripts/check/check-stage4-selfhost-parse-memory-multifile.shs`
 
+## Cross-app glyph check hardened on 2026-11-29
+
+`check-cross-app-glyph-consistency.shs` now verifies a source-matched Stage 4
+provenance receipt before launching capture or replacing prior evidence. The
+wrapper uses both the driver exit and its single capture verdict, then writes
+its own authoritative result. `--self-check` covers an unprovenanced executable
+that would print success markers and exit 1. The prior release wrapper returned
+0 even though it also recorded an overall failure. Other checks in this
+inventory still need their own evidence.
+
+## RV32 NVMe compiler identity on 2026-11-30
+
+`check-nvme-rv32-minimal-live.shs` checks the compiler with the shared
+self-hosted guard before writing generated files or invoking `native-build`.
+Its `--self-check` exercises seed refusal and preservation of prior build
+evidence in a private checkout. The live firmware run still requires the
+RV32 toolchain and emulator.
+
+## Native smoke matrix input checks on 2026-11-29
+
+`native-smoke-matrix.shs` rejects Rust seed identity and unresolved case IDs
+before replacing `results.tsv` or launching a smoke compile. The previous
+wrapper returned success for a selection containing one valid case and one
+misspelled case, even with a seed-banner fixture as its compiler. The
+`--self-check` covers both refusals and verifies that prior results survive.
+The staged native language-feature matrix still needs its normal build inputs.
+
+## Single-file parser memory check hardened on 2026-11-29
+
+`check-stage4-selfhost-parse-memory.shs` now requires a source-matched
+Stage 4 provenance receipt before replacing prior measurements or running
+the native build. It also requires a nonempty native artifact before
+reporting a pass. The previous check accepted an executable that did
+nothing and exited successfully. `--self-check` exercises missing and
+invalid provenance and verifies that prior evidence survives both cases.
+The live parser memory measurement still requires an admitted compiler.
+
+## Engine2D no-mirror fast render check hardened on 2026-11-29
+
+`check-engine2d-nomirror-fast-render-evidence.shs` now admits a source-matched
+Stage 4 producer before launching Metal capture or replacing prior evidence.
+The wrapper requires a zero harness exit, one pass summary, and positive
+matching render and routing measurements. Missing Metal is unavailable.
+The prior wrapper accepted a pass summary from a child that exited 1. The
+normal `--self-check` rejects that executable before launch.
+
 ## The pattern
 
 ```sh

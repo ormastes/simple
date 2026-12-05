@@ -134,3 +134,15 @@ bin/simple test test/01_unit/<some>/<real>_spec.spl   # expect a nonzero peak RS
 
 Note when measuring: `rc=143`/`144` is UNVERIFIED, never a failure — earlyoom is
 actively SIGTERMing multi-GB processes on this host. Re-run, do not record.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: `fix-implemented-verification-pending` -> **`closed`**.
+- Verified `rt_process_last_child_peak_rss_kib()` is live in `bin/simple` (`199572` KiB for a 200 MB allocating `awk` child).
+- Found and fixed two remaining defects on Linux:
+  1. `test/01_unit/lib/nogc_sync_mut/io/process_child_peak_rss_spec.spl`: initial run failed `1/2` (`GNU Awk 5.2.1` shares `s = sprintf(...)` by reference across `a[i] = s`, resulting in ~4.68 MB RSS). Updated to `a[i] = sprintf("%1000000s", i)` so each slot allocates a distinct 1 MB string.
+  2. `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl`: `run_test_file_interpreter` / `_attach_scope_evidence` run children via `process_run_observed_bounded` (`scoped_child.usage`), leaving `process_last_child_peak_rss_kib()` at `-1`. Added `_resolved_peak_rss_kib(recorded_kib, usage)` falling back to `peak_tree_charge_bytes / 1024` or `peak_direct_child_rss_bytes / 1024`.
+- Re-verified on Linux:
+  - `bin/simple test test/01_unit/lib/nogc_sync_mut/io/process_child_peak_rss_spec.spl --no-db --no-session-daemon`: `2 total, 2 passed, 0 failed` (`588ms`).
+  - Directory-mode run (`tiny_spec.spl`): `PASS ... (1 passed, 230ms, peak_rss=127648KiB)`.

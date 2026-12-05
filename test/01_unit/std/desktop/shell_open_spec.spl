@@ -1,6 +1,6 @@
 # Desktop shell integration API specification
 
-use std.nogc_sync_mut.desktop.shell_open.{open_url, open_path, show_in_folder, move_to_trash, beep}
+use std.nogc_sync_mut.desktop.shell_open.{is_safe_open_url, open_url_command_for_platform, open_url, open_path, show_in_folder, move_to_trash, beep}
 
 extern fn rt_file_read_text(path: text) -> text?
 
@@ -16,3 +16,26 @@ describe "Desktop Shell Integration":
 
     it "exposes move_to_trash function":
         expect(shell_open_source()).to_contain("fn move_to_trash(path: text)")
+
+    it "uses direct argv without /bin/sh -c and validates OAuth URLs":
+        expect(shell_open_source().contains("/bin/sh")).to_equal(false)
+        val oauth = "https://accounts.google.com/o/oauth2/auth?client_id=1&state=a=b&scope=email"
+        expect(is_safe_open_url(oauth)).to_equal(true)
+        expect(is_safe_open_url("javascript:alert(1)")).to_equal(false)
+        expect(is_safe_open_url("https://example.com/a\nb")).to_equal(false)
+        expect(is_safe_open_url("https://example.com/a b")).to_equal(false)
+        expect(is_safe_open_url("https://example.com/\x7f")).to_equal(false)
+
+        val linux_cmd = open_url_command_for_platform("linux", oauth).unwrap()
+        expect(linux_cmd.0).to_equal("xdg-open")
+        expect(linux_cmd.1).to_equal([oauth])
+
+        val mac_cmd = open_url_command_for_platform("macos", oauth).unwrap()
+        expect(mac_cmd.0).to_equal("open")
+        expect(mac_cmd.1).to_equal([oauth])
+
+        val win_cmd = open_url_command_for_platform("windows", oauth).unwrap()
+        expect(win_cmd.0).to_equal("cmd")
+        expect(win_cmd.1).to_equal(["/c", "start", "", oauth])
+
+        expect(open_url("https://example.com/bad url").is_err()).to_equal(true)

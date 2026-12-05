@@ -1,0 +1,92 @@
+# Regression pin (2026-11-29): cross-module visibility of functions used by
+# --spl-doctest blocks in async, compiler.blocks, and http_server modules.
+# See doc/08_tracking/bug/spl_doctest_variable_not_found_class_2026-08-24.md.
+
+use std.spec.*
+use std.async.future.{Future}
+use std.async.runtime.{block_on}
+use compiler.blocks.context.{blockerror_parse_at}
+use compiler.common.diagnostics.span.{Span}
+use std.http_server.types.{HttpRequestData, ServerConfig, PhaseResult}
+use std.http_server.cors.{CorsConfig, cors_handler}
+use std.http_server.csrf.{CsrfConfig, csrf_handler}
+use std.http_server.access_log.{access_log_handler}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler}
+use std.http_server.request_validation.{request_validation_handler}
+use std.http_server.security_headers.{SecurityHeadersConfig, security_headers_handler, apply_security_headers}
+
+fn _pin_server_config() -> ServerConfig:
+    ServerConfig(
+        listen_addr: "127.0.0.1:8080",
+        worker_count: 1,
+        max_connections: 10,
+        keepalive_timeout_ms: 1000,
+        read_timeout_ms: 1000,
+        write_timeout_ms: 1000,
+        idle_timeout_ms: 1000,
+        client_max_body_size: 1024,
+        server_name: "PinServer",
+        locations: [],
+        upstreams: [],
+        access_log: "",
+        error_log: ""
+    )
+
+fn _pin_request(method: text, path: text) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        version: "HTTP/1.1",
+        headers: [],
+        body: "",
+        query: "",
+        peer_addr: "127.0.0.1"
+    )
+
+describe "SPL doctest cross-module visibility":
+    it "resolves std.async.runtime.block_on":
+        val v = block_on(Future.from_value(42))
+        expect("{v}").to_equal("42")
+
+    it "resolves compiler.blocks.context.blockerror_parse_at":
+        val err = blockerror_parse_at("bad", Span.empty())
+        expect(err.message).to_equal("bad")
+
+    it "resolves http_server middleware handlers and helpers":
+        val srv = _pin_server_config()
+        val req = _pin_request("GET", "/ok")
+        match cors_handler(req, srv, CorsConfig.default()):
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)
+        match csrf_handler(req, srv, CsrfConfig.default()):
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)
+        match rate_limit_handler(req, srv, RateLimitConfig.default(), RateLimitStore.new()):
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)
+        match request_validation_handler(req, srv):
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)
+        match security_headers_handler(req, srv, SecurityHeadersConfig.default()):
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)
+        val headers = apply_security_headers([], SecurityHeadersConfig.default())
+        expect(headers.len()).to_be_greater_than(0)
+        val logged = access_log_handler(_pin_request("GET", "/health"), ServerConfig(
+            listen_addr: srv.listen_addr,
+            worker_count: srv.worker_count,
+            max_connections: srv.max_connections,
+            keepalive_timeout_ms: srv.keepalive_timeout_ms,
+            read_timeout_ms: srv.read_timeout_ms,
+            write_timeout_ms: srv.write_timeout_ms,
+            idle_timeout_ms: srv.idle_timeout_ms,
+            client_max_body_size: srv.client_max_body_size,
+            server_name: srv.server_name,
+            locations: srv.locations,
+            upstreams: srv.upstreams,
+            access_log: "",
+            error_log: ""
+        ))
+        match logged:
+            case PhaseResult.Continue: pass
+            case _: expect(false).to_equal(true)

@@ -1,0 +1,60 @@
+"""Protect authoritative SOSIX metadata from edits to published records."""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    sosix_operation_slot_new, sosix_operation_begin, sosix_operation_complete
+}
+use std.common.contracts.sosix.processing_execution_v1.*
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+
+describe "Processing metadata snapshots":
+    it "publishes independent bindings tickets receipts and next-slot state":
+        # @req PX-04 PX-05 PX-07
+        step("Create a protected owner binding and valid terminal receipt")
+        var session = SosixCapabilityRef(slot: 2, generation: 1)
+        val binding = processing_binding_snapshot(ProcessingBinding(session: session, provider_generation: 9))
+        session.generation = 8
+        expect(binding.session.generation).to_equal(1u32)
+        val begun = sosix_operation_begin(7, sosix_operation_slot_new(), 15)
+        val finished = sosix_operation_complete(begun.slot, begun.operation, 0, 24u64, 24u64)
+        var issued = ProcessingTicket(binding: binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+        val retained = processing_ticket_snapshot(issued)
+        var slot = processing_slot_snapshot(finished.slot)
+        slot.generation = 5
+        expect(finished.slot.generation).to_equal(1u32)
+
+        step("Edit a published receipt and ticket before reading again")
+        match processing_observe_owned_slot(issued, binding, 7, finished.slot, true).unwrap():
+            case ProcessingObservation.Terminal(result):
+                var receipt_ticket = result.ticket.operation
+                receipt_ticket.generation = 6
+                var receipt_body = result.completion
+                receipt_body.transferred = 0
+                expect(issued.operation.generation).to_equal(1u32)
+            case _: fail("the fixture has no terminal observation")
+        var issued_binding = issued.binding
+        issued_binding.provider_generation = 11
+        expect(retained.binding.provider_generation).to_equal(9u64)
+
+        step("Observe the independent retained receipt")
+        match processing_observe_owned_slot(retained, retained.binding, 7, finished.slot, true).unwrap():
+            case ProcessingObservation.Terminal(result):
+                expect(result.completion.transferred).to_equal(24u64)
+                expect(result.ticket.operation.generation).to_equal(1u32)
+            case _: fail("the protected terminal receipt was lost")
+
+    it "distinguishes retained tickets from consumed failures with the same public error":
+        step("Preserve ticket disposition before adapting the provider result")
+        val retained: ProcessingTakeDisposition<i64> = ProcessingTakeDisposition.Retained("provider-error")
+        val failed: ProcessingTakeDisposition<i64> = ProcessingTakeDisposition.Consumed(Err("provider-error"))
+        val completed: ProcessingTakeDisposition<i64> = ProcessingTakeDisposition.Consumed(Ok(17))
+        match retained:
+            case ProcessingTakeDisposition.Retained(reason): expect(reason).to_equal("provider-error")
+            case _: fail("retained ticket was consumed")
+        match failed:
+            case ProcessingTakeDisposition.Consumed(result): expect(result.unwrap_err()).to_equal("provider-error")
+            case _: fail("terminal failure retained a spent ticket")
+        expect(processing_take_as_result(retained).unwrap_err()).to_equal("provider-error")
+        expect(processing_take_as_result(failed).unwrap_err()).to_equal("provider-error")
+        expect(processing_take_as_result(completed).unwrap()).to_equal(17)

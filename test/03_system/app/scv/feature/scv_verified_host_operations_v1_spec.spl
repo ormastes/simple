@@ -1,51 +1,119 @@
-"""Read-only SCV host capture and fail-closed mutation scenarios.
+# @cover src/lib/scv/verified_host_operations_v1.spl 80%
+"""# SCV Verified Host Operations V1 Specification
 
-Each scenario inspects the actual source and content-addressed object. No
-receipt claims a copy, move, delete, or durable journal event.
+## Overview
+
+SCV host operations V1 (`verified_host_operations_v1.spl`) verify source path
+containment, regular no-follow file admission, SHA-256 content identity, and
+atomic staged publication. `scv_host_capture_read_v1` admits source bytes into
+the immutable SCV chunk store, while `scv_host_copy_v1`, `scv_host_move_v1`,
+and `scv_host_delete_v1` perform staged, SHA-256-verified mutations with
+no-clobber refusal by default, explicit `--overwrite` opt-in, and pre-delete
+quarantine archiving.
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_release_1_0_0_completion_master_plan_2026-11-29.md
+**Design:** doc/05_design/scv_workspace_restore_mutation_owner.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val cap = scv_host_capture_read_v1(root, "source.bin")
+val cp = scv_host_copy_v1(root, "op-1", "source.bin", "dest.bin")
+val mv = scv_host_move_v1(root, "op-2", "dest.bin", "moved.bin")
+val del = scv_host_delete_v1(root, "op-3", "moved.bin")
+```
+
+## Verification and Troubleshooting
+
+- All scenarios isolate workspaces via `secure_temp_dir(get_temp_dir(), ...)` and
+  verify content-addressed chunk files and mutated destinations with `capture_file`
+  and closed `oracle_spec` assertions.
+- If `scv_host_capture_read_v1` fails on Windows for a fresh chunk, ensure
+  `_host_entry_exists_v1` handles `PATH_ENTRY_INDETERMINATE` properly.
 """
+
 use std.spec.{describe, it, expect, step}
-use std.scv.verified_host_operations_v1.*
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus,
+    canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.scv.verified_host_operations_v1.{
+    scv_host_capture_read_v1, scv_host_copy_v1, scv_host_copy_with_options_v1,
+    scv_host_move_v1, scv_host_move_with_options_v1, scv_host_delete_v1,
+    scv_host_receipt_to_sdn_v1
+}
 use app.scv.host_capture_commands_v1.{scv_host_capture_command_v1}
-use app.io.mod.{dir_create, dir_remove_all, file_exists, file_read_bytes, file_write, file_write_bytes, secure_temp_dir}
+use app.io.mod.{
+    dir_create, dir_remove_all, file_exists, file_read_bytes, file_write,
+    file_write_bytes, secure_temp_dir
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.scv.core.{scv_chunk_path}
 use std.scv.store.{scv_content_id_for_u8}
 
 fn host_ops_test_root_v1() -> text:
-    val root = secure_temp_dir("/tmp", "scv-host-ops-v1").unwrap()
+    val root = secure_temp_dir(get_temp_dir(), "scv-host-ops-v1-").unwrap()
     dir_create("{root}/.scv/objects/chunks", true)
     file_write("{root}/.scv/HEAD_OP", "test-operation\n")
     root
 
+# @manual_section: Host Capture and Verified Mutations
 describe "SCV verified host operations V1":
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-01
+    # @capture(binary)
+    # @troubleshooting(symptom: "host capture fails on Windows when chunk does not yet exist", fix: "check _host_entry_exists_v1 usage in scv_host_capture_read_v1")
     it "captures exact source bytes into an immutable SCV chunk":
-        # @req REQ-SCV-HOST-CAPTURE-01
+        step("Write binary source bytes and run scv_host_capture_read_v1")
         val root = host_ops_test_root_v1()
-        val bytes: [u8] = [0, 255, 10, 128]
+        val bytes: [u8] = [0u8, 255u8, 10u8, 128u8]
         file_write_bytes("{root}/source.bin", bytes)
-        step("capture: read one explicit workspace-relative regular file")
         val receipt = scv_host_capture_read_v1(root, "source.bin")
-        step("assert: source is unchanged and the SCV object stores the exact bytes")
-        expect(receipt.status).to_equal("captured_not_durable")
-        expect(receipt.byte_count).to_equal(4)
+
+        step("Verify receipt status, chunk path readback, and non-durability disclosure")
+        val ev = canonical_evidence("scv_host_capture", "scv.host.capture", [
+            evidence_node_at("scv.host.capture.status", receipt.status, 0),
+            evidence_node_at("scv.host.capture.byte_count", "{receipt.byte_count}", 1),
+            evidence_node_at("scv.host.capture.sha_match", if receipt.before_sha256 == receipt.after_sha256: "true" else: "false", 2),
+            evidence_node_at("scv.host.capture.detail_honest", if receipt.detail.contains("durability_not_claimed"): "true" else: "false", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.host.capture", [
+            check_exact("scv.host.capture.status", "captured_not_durable"),
+            check_exact("scv.host.capture.byte_count", "4"),
+            check_exact("scv.host.capture.sha_match", "true"),
+            check_exact("scv.host.capture.detail_honest", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
         expect(file_read_bytes("{root}/source.bin")).to_equal(bytes)
         expect(file_read_bytes(scv_chunk_path(root, receipt.object_id))).to_equal(bytes)
-        expect(receipt.detail.contains("durability_not_claimed")).to_equal(true)
         dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-01
+    # @capture(text)
+    # @troubleshooting(symptom: "host-capture CLI adapter omits status or journal_claim", fix: "check scv_host_capture_command_v1 SDN formatting")
     it "formats the bounded capture result through the command adapter":
-        # @req REQ-SCV-HOST-CAPTURE-01
+        step("Invoke scv_host_capture_command_v1 and inspect SDN receipt fields")
         val root = host_ops_test_root_v1()
-        file_write_bytes("{root}/source.bin", [70, 71])
+        file_write_bytes("{root}/source.bin", [70u8, 71u8])
         val output = scv_host_capture_command_v1(root, ["host-capture", "source.bin"])
         expect(output.contains("status: \"captured_not_durable\"")).to_equal(true)
         expect(output.contains("bytes: 2")).to_equal(true)
         expect(output.contains("journal_claim: false")).to_equal(true)
         dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-02
+    # @capture(text)
+    # @troubleshooting(symptom: "repeated capture produces distinct object ids", fix: "check scv_content_id_for_u8 determinism")
     it "returns the same content identity when the capture is repeated":
-        # @req REQ-SCV-HOST-CAPTURE-02
+        step("Capture the same binary file twice and confirm identical object_id")
         val root = host_ops_test_root_v1()
-        val bytes: [u8] = [65, 0, 66]
+        val bytes: [u8] = [65u8, 0u8, 66u8]
         file_write_bytes("{root}/source.bin", bytes)
         val first = scv_host_capture_read_v1(root, "source.bin")
         val second = scv_host_capture_read_v1(root, "source.bin")
@@ -55,12 +123,16 @@ describe "SCV verified host operations V1":
         expect(file_read_bytes(scv_chunk_path(root, second.object_id))).to_equal(bytes)
         dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-06
+    # @capture(text)
+    # @troubleshooting(symptom: "capture succeeds when objects/chunks dir is missing", fix: "check _host_store_dirs_valid_v1 guard")
     it "fails closed when the content store path has not been prepared":
-        # @req REQ-SCV-HOST-CAPTURE-06
-        val root = secure_temp_dir("/tmp", "scv-host-store-absent-v1").unwrap()
+        step("Invoke scv_host_capture_read_v1 without objects/chunks directory")
+        val root = secure_temp_dir(get_temp_dir(), "scv-host-store-absent-v1-").unwrap()
         dir_create("{root}/.scv", true)
         file_write("{root}/.scv/HEAD_OP", "test-operation\n")
-        val bytes: [u8] = [4, 5, 6]
+        val bytes: [u8] = [4u8, 5u8, 6u8]
         file_write_bytes("{root}/source.bin", bytes)
         val receipt = scv_host_capture_read_v1(root, "source.bin")
         expect(receipt.status).to_equal("failed")
@@ -68,11 +140,15 @@ describe "SCV verified host operations V1":
         expect(file_exists("{root}/.scv/objects/chunks")).to_equal(false)
         dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-07
+    # @capture(text)
+    # @troubleshooting(symptom: "corrupt preexisting chunk is silently accepted or overwritten", fix: "check scv_write_chunk_u8 integrity refusal")
     it "rejects a corrupt preexisting content-addressed chunk":
-        # @req REQ-SCV-HOST-CAPTURE-07
+        step("Pre-seed target chunk path with mismatched bytes and verify capture refuses")
         val root = host_ops_test_root_v1()
-        val source: [u8] = [20, 21, 22]
-        val wrong: [u8] = [23, 24, 25]
+        val source: [u8] = [20u8, 21u8, 22u8]
+        val wrong: [u8] = [23u8, 24u8, 25u8]
         file_write_bytes("{root}/source.bin", source)
         val id = scv_content_id_for_u8(source)
         file_write_bytes(scv_chunk_path(root, id), wrong)
@@ -82,40 +158,81 @@ describe "SCV verified host operations V1":
         expect(file_read_bytes(scv_chunk_path(root, id))).to_equal(wrong)
         dir_remove_all(root)
 
-    it "refuses copy and leaves both user paths unchanged":
-        # @req REQ-SCV-HOST-CAPTURE-03
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-03
+    # @capture(binary)
+    # @troubleshooting(symptom: "copy overwrites existing file without --overwrite or skips SHA verification", fix: "check scv_host_copy_v1 and scv_host_copy_with_options_v1")
+    it "executes verified copy, refuses clobber by default, and allows explicit overwrite":
+        step("Copy source.bin to fresh sub/copy.bin and verify SHA-256 parity")
         val root = host_ops_test_root_v1()
-        val source: [u8] = [1, 2, 3]
-        val destination: [u8] = [9, 8, 7]
+        val source: [u8] = [1u8, 2u8, 3u8]
+        val existing: [u8] = [9u8, 8u8, 7u8]
         file_write_bytes("{root}/source.bin", source)
-        file_write_bytes("{root}/destination.bin", destination)
-        val receipt = scv_host_copy_v1(root, "copy-1", "source.bin", "destination.bin")
-        expect(receipt.status).to_equal("unsupported")
-        expect(file_read_bytes("{root}/source.bin")).to_equal(source)
-        expect(file_read_bytes("{root}/destination.bin")).to_equal(destination)
-        expect(file_exists("{root}/.scv/journal/events.log")).to_equal(false)
+        file_write_bytes("{root}/destination.bin", existing)
+
+        val ok_cp = scv_host_copy_v1(root, "copy-ok", "source.bin", "sub/copy.bin")
+        expect(ok_cp.status).to_equal("completed")
+        expect(ok_cp.after_sha256).to_equal(ok_cp.before_sha256)
+        expect(file_read_bytes("{root}/sub/copy.bin")).to_equal(source)
+
+        step("Refuse clobber on existing destination.bin, then allow explicit overwrite")
+        val clobber = scv_host_copy_v1(root, "copy-clobber", "source.bin", "destination.bin")
+        expect(clobber.status).to_equal("refused_clobber")
+        expect(file_read_bytes("{root}/destination.bin")).to_equal(existing)
+
+        val overwrite_cp = scv_host_copy_with_options_v1(root, "copy-ow", "source.bin", "destination.bin", true)
+        expect(overwrite_cp.status).to_equal("completed")
+        expect(file_read_bytes("{root}/destination.bin")).to_equal(source)
         dir_remove_all(root)
 
-    it "refuses move and delete without changing the source or creating success events":
-        # @req REQ-SCV-HOST-CAPTURE-04
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-04
+    # @capture(binary)
+    # @troubleshooting(symptom: "move leaves source behind or delete omits quarantine archive", fix: "check scv_host_move_v1 and scv_host_delete_v1")
+    it "executes verified move with clobber refusal and archives bytes before delete":
+        step("Move source.bin to moved.bin, refuse clobber on existing file, and quarantine-delete moved.bin")
         val root = host_ops_test_root_v1()
-        val bytes: [u8] = [0, 13, 255, 42]
+        val bytes: [u8] = [0u8, 13u8, 255u8, 42u8]
+        val blocker: [u8] = [55u8]
         file_write_bytes("{root}/source.bin", bytes)
+        file_write_bytes("{root}/blocker.bin", blocker)
+
+        val clobber_mv = scv_host_move_v1(root, "move-clobber", "source.bin", "blocker.bin")
+        expect(clobber_mv.status).to_equal("refused_clobber")
+        expect(file_read_bytes("{root}/blocker.bin")).to_equal(blocker)
+
         val moved = scv_host_move_v1(root, "move-1", "source.bin", "moved.bin")
-        val deleted = scv_host_delete_v1(root, "delete-1", "source.bin")
-        expect(moved.status).to_equal("unsupported")
-        expect(deleted.status).to_equal("unsupported")
-        expect(file_exists("{root}/source.bin")).to_equal(true)
-        expect(file_read_bytes("{root}/source.bin")).to_equal(bytes)
-        expect(file_exists("{root}/moved.bin")).to_equal(false)
-        expect(file_exists("{root}/.scv/journal/events.log")).to_equal(false)
+        expect(moved.status).to_equal("completed")
+        expect(file_exists("{root}/source.bin")).to_equal(false)
+        expect(file_read_bytes("{root}/moved.bin")).to_equal(bytes)
+
+        val deleted = scv_host_delete_v1(root, "delete-1", "moved.bin")
+        val ev = canonical_evidence("scv_host_del", "scv.host.delete", [
+            evidence_node_at("scv.host.delete.status", deleted.status, 0),
+            evidence_node_at("scv.host.delete.target_removed", if not file_exists("{root}/moved.bin"): "true" else: "false", 1),
+            evidence_node_at("scv.host.delete.archive_exists", if deleted.archive_path != "" and file_exists(deleted.archive_path): "true" else: "false", 2),
+            evidence_node_at("scv.host.delete.sdn_has_kind", if scv_host_receipt_to_sdn_v1(deleted).contains("kind: \"delete\""): "true" else: "false", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.host.delete", [
+            check_exact("scv.host.delete.status", "completed"),
+            check_exact("scv.host.delete.target_removed", "true"),
+            check_exact("scv.host.delete.archive_exists", "true"),
+            check_exact("scv.host.delete.sdn_has_kind", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(file_read_bytes(deleted.archive_path)).to_equal(bytes)
         dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCV-HOST-CAPTURE-05
+    # @capture(text)
+    # @troubleshooting(symptom: "relative path escape is accepted", fix: "check _host_relative_valid_v1 parent traversal guard")
     it "rejects path escape before reading or writing any external path":
-        # @req REQ-SCV-HOST-CAPTURE-05
+        step("Attempt capture and copy with parent traversal path and verify immediate refusal")
         val root = host_ops_test_root_v1()
-        val receipt = scv_host_capture_read_v1(root, "../outside")
-        expect(receipt.status).to_equal("failed")
-        expect(receipt.object_id).to_equal("")
+        val cap_esc = scv_host_capture_read_v1(root, "../outside")
+        val cp_esc = scv_host_copy_v1(root, "op-esc", "../outside", "dest.bin")
+        expect(cap_esc.status).to_equal("failed")
+        expect(cap_esc.object_id).to_equal("")
+        expect(cp_esc.status).to_equal("failed")
         expect(file_exists("{root}/.scv/journal/events.log")).to_equal(false)
         dir_remove_all(root)

@@ -206,3 +206,26 @@ Concurs with the recorded status: OPEN — the second, independent .unwrap() bin
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-comp1 (same-day addendum): OPEN — the second, independent `.unwrap()` bind site in `lower_and_check_impl` is isolated by measurement (4 surviving `Poll_dot_unwrap` sites, zero `rt_unwrap_or_trap` gains) but the mechanism is not located; the 2026-08-31 mangle.rs `resolve_method_call_static` hypothesis (guard in the `else` branch only) remains the strongest lead but is not instrumented. Any fix also requires a Stage-2 rebuild + replayed bootstrap argv (~10 min per iteration) to verify, plus the recorded warning not to hoist the enum-helper list (tried and reverted 2026-07-25). Not convergable inside a per-bug P3 timebox. No in-lane change. Owner: Stage-2/seed compiler lane with the bootstrap replay harness.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Not attempted: seed-codegen mechanism, reproducible only by a Stage-2 self-host compile plus disassembly.
+
+---
+
+## Resolution 2026-11-29 (p3-wk, `work/p3-seed-rebuild-20261129`) — STALE-CLOSED (7s reproducers pass; guards landed; Stage-2 ELF gate unrun on Windows)
+
+**Verdict:** `stale-closed` (`closed` in bug ledger). Both 7-second reproducers from the 2026-08-31 addendum now pass with exit 0 and zero stolen `.unwrap()` calls at tip (`3a5451c3463`):
+
+1. **Seed/source guards landed since 2026-08-31:**
+   - `src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs`: `mangle_mir` (`!is_enum_helper_method(&name)`, `!is_enum_helper_method(func_name.as_str())`), `resolve_call_target` (`is_enum_helper_method` + `enum_helper_owner_matches`), and `resolve_method_call_static` (`is_enum_helper_method` + `enum_helper_owner_matches`) all refuse to rebind enum helpers (`unwrap`, `unwrap_or`, `unwrap_err`, `expect`, `is_some`, `is_none`, `is_ok`, `is_err`) except on an exact owner-segment match.
+   - `src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs:1618` and `codegen/llvm/functions.rs:3074` carry matching Cranelift and LLVM guards.
+   - `cargo test --release -p simple-compiler --lib mangle`: **48 passed, 0 failed** (including `qualified_enum_helpers_never_rebind_in_resolve_call_target`, `qualified_enum_helpers_never_substring_match_in_method_call_static`, `cranelift_enum_helper_guard_is_keyed_on_the_method_segment`, `bare_enum_helper_scans_are_guarded_in_mangle_mir`).
+   - `src/lib/nogc_async_mut/async/poll.spl:19-35` removed `Poll.unwrap` (replaced by free `fn poll_unwrap`).
+   - `src/compiler/80.driver/driver_hir_pipeline_lowering.spl:1948-1960` (`lower_and_check_retained_owner_impl`, called by `lower_and_check_impl`) replaced `self.ctx.module_surfaces.unwrap()` with `??`.
+2. **Direct native-build verification (`SIMPLE_NATIVE_BUILD_RUST=1 ... native-build --backend cranelift --entry-closure`):**
+   - `Poll` 7s reproducer (504 compiled modules, 14,416 KB): ran `ok len=-1` (rc=0, was rc=139); `llvm-objdump -d` of `drive` shows `rt_is_some`, `rt_is_none`, `rt_unwrap_or_self`, `rt_enum_new`, `rt_unwrap_or_trap` and **0** `*_dot_unwrap` references across the binary.
+   - `FailSafeResult` 7s reproducer (`use std.nogc_sync_mut.failsafe.core.*`, with `nogc_sync_mut__failsafe__core__FailSafeResult_dot_unwrap` linked at `0x14004ece0`): ran `failsafe-repro x=42` (rc=0, was rc=139); `llvm-objdump -d` shows **0** external references to `FailSafeResult_dot_unwrap`.
+3. **Caveat:** `scripts/check/check-stage2-option-unwrap-not-stolen.shs --stage2 <path>` requires a full Linux/macOS ELF Stage-2 bootstrap binary (`nm`/`objdump` on ELF) and remains unrun on Windows.

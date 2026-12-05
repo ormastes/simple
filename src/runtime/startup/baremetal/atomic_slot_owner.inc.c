@@ -8,6 +8,13 @@
 #ifndef SIMPLEOS_ATOMIC_SLOT_OWNER_INC_C
 #define SIMPLEOS_ATOMIC_SLOT_OWNER_INC_C
 
+#if defined(__INCLUDE_LEVEL__) && __INCLUDE_LEVEL__ == 0
+/* Standalone syntax check only: the documented prerequisites every real
+ * includer supplies. Dead whenever this fragment is included. */
+typedef long long spl_i64;
+typedef unsigned long long spl_u64;
+#endif
+
 #define SIMPLEOS_ATOMIC_SLOT_BITS 12ULL
 #define SIMPLEOS_ATOMIC_SLOT_CAPACITY (1ULL << SIMPLEOS_ATOMIC_SLOT_BITS)
 #define SIMPLEOS_ATOMIC_SLOT_MASK (SIMPLEOS_ATOMIC_SLOT_CAPACITY - 1ULL)

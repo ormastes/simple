@@ -1,0 +1,239 @@
+# SimpleScript VM: constructs it cannot run stop the script with an error
+# instead of running wrongly, and a runaway loop reports the shared budget stop.
+use std.common.script_host.execution_budget.{SCRIPT_BUDGET_STOP_STEPS}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm, simple_script_security_check}
+
+fn _fc_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='out'>0</div></body></html>"), true)
+    vm
+
+describe "SimpleScript VM fail-closed":
+    it "runs only the matching arm of match instead of every arm":
+        var vm = _fc_vm()
+        val ok = vm.execute("val x = 1\nmatch x:\n    1:\n        print(\"one\")\n    2:\n        print(\"two\")\nprint(\"after\")\n")
+        expect(ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["one", "after"])
+
+    it "executes break inside a loop instead of ignoring it":
+        var vm = _fc_vm()
+        val ok = vm.execute("var i = 0\nwhile i < 10:\n    i = i + 1\n    if i == 3:\n        break\nprint(i)\n")
+        expect(ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["3"])
+
+    it "stops at class, struct, use and top-level continue while supporting loop continue":
+        for word in ["class", "struct", "use"]:
+            var vm = _fc_vm()
+            var src = "{word} Foo:\n    print(\"body\")\n"
+            if word == "use":
+                src = "use std.text\nprint(\"body\")\n"
+            expect(vm.execute(src)).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: {word}")
+            expect(vm.logs).to_equal([])
+        var vm_cont = _fc_vm()
+        expect(vm_cont.execute("continue\nprint(\"body\")\n")).to_equal(false)
+        expect(vm_cont.error).to_start_with("SimpleScript: parse:")
+        expect(vm_cont.logs).to_equal([])
+        var vm_loop_cont = _fc_vm()
+        val ok_loop_cont = vm_loop_cont.execute("var s = 0\nfor i in [1, 2, 3]:\n    if i == 2:\n        continue\n    s = s + i\nprint(s)\n")
+        expect(ok_loop_cont).to_equal(true)
+        expect(vm_loop_cont.error).to_equal("")
+        expect(vm_loop_cont.logs).to_equal(["4"])
+
+    it "still treats a name that only starts with a keyword as a name":
+        var vm = _fc_vm()
+        val ok = vm.execute("val matches = 2\nval user = 3\nprint(matches + user)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["5"])
+
+    it "runs a loop past the old 4096 cap to completion":
+        var vm = _fc_vm()
+        val ok = vm.execute("var i = 0\nwhile i < 5000:\n    i = i + 1\nprint(i)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["5000"])
+
+    it "stops a runaway while loop with the shared budget reason":
+        var vm = _fc_vm()
+        vm.budget.step_limit = 300
+        val ok = vm.execute("var i = 0\nwhile true:\n    i = i + 1\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: {SCRIPT_BUDGET_STOP_STEPS}")
+        expect(vm.logs).to_equal([])
+
+    it "stops a for loop that exceeds the budget and gives each task a full budget":
+        var vm = _fc_vm()
+        vm.budget.step_limit = 4
+        val bad = vm.execute("var s = 0\nfor x in [1, 2, 3, 4, 5, 6]:\n    s = s + x\nprint(s)\n")
+        expect(bad).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: {SCRIPT_BUDGET_STOP_STEPS}")
+        val good = vm.execute("var t = 0\nfor x in [1, 2, 3]:\n    t = t + x\nprint(t)\n")
+        expect(good).to_equal(true)
+        expect(vm.logs).to_equal(["6"])
+
+    it "evaluates match across parenthesized and boolean subject headers":
+        for case in [["match x == 1:", ["after"]], ["match x >= 1:", ["after"]], ["match x != 2:", ["after"]], ["match(x):", ["one", "after"]]]:
+            var vm = _fc_vm()
+            val ok = vm.execute("val x = 1\n{case[0]}\n    1:\n        print(\"one\")\n    2:\n        print(\"two\")\nprint(\"after\")\n")
+            expect(ok).to_equal(true)
+            expect(vm.error).to_equal("")
+            expect(vm.logs).to_equal(case[1])
+
+    it "stops at a pub declaration instead of running its body":
+        for header in ["pub class Foo:", "pub struct Foo:", "pub fn helper():"]:
+            var vm = _fc_vm()
+            val ok = vm.execute("{header}\n    print(\"body\")\nprint(\"after\")\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: pub")
+            expect(vm.logs).to_equal([])
+
+    it "stops at loop, try and catch block headers":
+        var vm = _fc_vm()
+        expect(vm.execute("loop:\n    print(\"body\")\n")).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: unsupported construct: loop")
+        expect(vm.logs).to_equal([])
+        var vm2 = _fc_vm()
+        expect(vm2.execute("try:\n    print(\"body\")\ncatch e:\n    print(\"handler\")\n")).to_equal(false)
+        expect(vm2.error).to_equal("SimpleScript: unsupported construct: try")
+        expect(vm2.logs).to_equal([])
+        var vm3 = _fc_vm()
+        expect(vm3.execute("catch:\n    print(\"handler\")\n")).to_equal(false)
+        expect(vm3.error).to_equal("SimpleScript: unsupported construct: catch")
+
+    it "stops when a keyword is used as an assignment target":
+        var vm = _fc_vm()
+        expect(vm.execute("match = 3\nprint(\"after\")\n")).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: unsupported construct: match")
+        expect(vm.logs).to_equal([])
+
+    it "keeps names that only contain a keyword":
+        var vm = _fc_vm()
+        val ok = vm.execute("val loops = 1\nval tryout = 2\nval publish = 3\nval matcher = 4\nvar total = 0\ntotal = loops + tryout + publish + matcher\nprint(total)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["10"])
+
+    it "evaluates match on the right of a declaration or assignment":
+        var vm = _fc_vm()
+        expect(vm.execute("val x = 1\nval y = match x:\n    1:\n        print(\"one\")\n    2:\n        print(\"two\")\nprint(\"after\")\n")).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["one", "after"])
+        var vm2 = _fc_vm()
+        expect(vm2.execute("val x = 1\nvar y = 0\ny = match x:\n    1: 10\n    2: 20\nprint(y)\nprint(\"after\")\n")).to_equal(true)
+        expect(vm2.error).to_equal("")
+        expect(vm2.logs).to_equal(["10", "after"])
+
+    it "evaluates match as a return operand and fails closed on invalid match in call argument":
+        var vm = _fc_vm()
+        expect(vm.execute("fn f(x):\n    return match x:\n        1: 10\n        2: 20\nprint(f(1))\n")).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["10"])
+        var vm2 = _fc_vm()
+        expect(vm2.execute("val x = 1\nprint(match x)\n")).to_equal(false)
+        expect(vm2.error).to_start_with("SimpleScript: parse:")
+        expect(vm2.logs).to_equal([])
+
+    it "executes inline if, while and for bodies instead of dropping them":
+        var vm = _fc_vm()
+        expect(vm.execute("if true: print(\"x\")\nprint(\"after\")\n")).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["x", "after"])
+        var vm2 = _fc_vm()
+        expect(vm2.execute("var i = 0\nwhile i < 3: i = i + 1\nprint(i)\n")).to_equal(true)
+        expect(vm2.error).to_equal("")
+        expect(vm2.logs).to_equal(["3"])
+        var vm3 = _fc_vm()
+        expect(vm3.execute("for i in [1, 2]: print(i)\nprint(\"after\")\n")).to_equal(true)
+        expect(vm3.error).to_equal("")
+        expect(vm3.logs).to_equal(["1", "2", "after"])
+
+    it "still runs block if, while and for and an inline lambda":
+        var vm = _fc_vm()
+        val ok = vm.execute("var s = 0\nfor i in [1, 2, 3]:\n    if i > 1:\n        s = s + i\nvar k = 0\nwhile k < 2:\n    k = k + 1\nval add = fn(a, b): a + b\nprint(add(s, k))\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["7"])
+
+    it "stops at unsafe, with and defer block headers":
+        for case in [["unsafe:", "unsafe"], ["unsafe(capabilities: [ffi]):", "unsafe"], ["with open_thing() as t:", "with"], ["defer:", "defer"]]:
+            var vm = _fc_vm()
+            val ok = vm.execute("{case[0]}\n    print(\"body\")\nprint(\"after\")\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: {case[1]}")
+            expect(vm.logs).to_equal([])
+
+    it "keeps names that only start with unsafe, with or defer":
+        var vm = _fc_vm()
+        val ok = vm.execute("val width = 2\nval deferred = 3\nval unsafely = 4\nprint(width + deferred + unsafely)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["9"])
+
+    it "evaluates an if used as an expression":
+        for src in ["val y = if true: 1 else: 2\nprint(y)\nprint(\"after\")\n", "fn g():\n    return if true: 1 else: 2\nprint(g())\nprint(\"after\")\n", "print(if true: 1 else: 2)\nprint(\"after\")\n"]:
+            var vm = _fc_vm()
+            val ok = vm.execute(src)
+            expect(ok).to_equal(true)
+            expect(vm.error).to_equal("")
+            expect(vm.logs).to_equal(["1", "after"])
+
+    it "stops at while, for, elif and else used as an expression":
+        for case in [["val y = while true", "while"], ["val y = for x in [1]", "for"], ["val y = elif true: 1", "elif"], ["val y = else: 2", "else"]]:
+            var vm = _fc_vm()
+            val ok = vm.execute("{case[0]}\nprint(\"after\")\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: {case[1]} expression")
+            expect(vm.logs).to_equal([])
+
+    it "keeps names that only start with if, for or while":
+        var vm = _fc_vm()
+        val ok = vm.execute("val iffy = 1\nval format = 2\nval whiled = 3\nval elsewhere = 4\nprint(iffy + format + whiled + elsewhere)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["10"])
+
+    it "stops at malformed expressions instead of running on":
+        for src in ["val y = foo bar baz\nprint(\"after\")\n", "val y = 1 +\nprint(\"after\")\n"]:
+            var vm = _fc_vm()
+            val ok = vm.execute(src)
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: malformed expression")
+            expect(vm.logs).to_equal([])
+
+    it "fails closed on all lexer errors instead of returning empty pass":
+        val bad_lex_samples = [
+            "// js comment\nrt_process_run(\"id\")\n",
+            "val s = \"unterminated\nprint(\"after\")\n",
+            "val n = 0b9\nprint(\"after\")\n"
+        ]
+        for bad_src in bad_lex_samples:
+            val sec = simple_script_security_check(bad_src)
+            expect(sec).to_start_with("SimpleScript: ")
+            expect(sec != "").to_equal(true)
+            var vm = _fc_vm()
+            expect(vm.execute(bad_src)).to_equal(false)
+            expect(vm.error).to_start_with("SimpleScript: ")
+            expect(vm.logs).to_equal([])
+
+    it "rejects P1 fail-closed cases in simple_script_security_check and loop-less control keywords":
+        val p1_samples = [
+            "match = 3\nprint(\"after\")\n",
+            "val y = while true\nprint(\"after\")\n",
+            "val y = for x in [1]\nprint(\"after\")\n",
+            "val y = foo bar baz\nprint(\"after\")\n",
+            "val y = 1 +\nprint(\"after\")\n",
+            "val y = 1 +\n",
+            "val y = match\nprint(\"after\")\n",
+            "match += 1\nprint(\"after\")\n",
+            "val match = 3\nprint(\"after\")\n"
+        ]
+        for bad_src in p1_samples:
+            val sec = simple_script_security_check(bad_src)
+            expect(sec).to_start_with("SimpleScript: ")
+            var vm = _fc_vm()
+            expect(vm.execute(bad_src)).to_equal(false)
+            expect(vm.logs).to_equal([])
+        for stray in ["break\nprint(\"after\")\n", "fn f():\n    continue\nprint(\"after\")\n", "fn g():\n    break\nprint(\"after\")\n"]:
+            var vm_ctrl = _fc_vm()
+            expect(vm_ctrl.execute(stray)).to_equal(false)
+            expect(vm_ctrl.error != "").to_equal(true)
+            expect(vm_ctrl.logs).to_equal([])

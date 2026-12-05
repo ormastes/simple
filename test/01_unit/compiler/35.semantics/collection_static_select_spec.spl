@@ -1,13 +1,37 @@
 # @cover src/compiler/35.semantics/perf/collection_static_select_v1.spl
-# @req REQ-PROF-01
+# @req REQ-PSC-001
 """
-# Static container selection from SDN `data_policy.rules` (B1)
+## Purpose and audience
+Executable spec of static container selection from SDN `data_policy.rules` (B1).
+Owners are the semantic-analysis maintainers of
+`src/compiler/35.semantics/perf/collection_static_select_v1.spl`; readers are
+compiler authors who pin a container representation per creation site without
+editing source. One entry point composes the existing W1 pieces (the SDN rule
+loader, `resolved_collection_policy_for_site_v1`, `collection_policy_decide_v1`
+and `collection_policy_apply_*_v1`) at a container creation site. The feature
+is off by default: an empty SDN source returns the container untouched.
+## Operator workflow
+Run: bin/simple test test/01_unit/compiler/35.semantics/collection_static_select_spec.spl
+Each scenario builds the origin of the `symbols` map in `compiler.resolve`,
+writes an SDN rule text with `sdn_for`, and applies it to a fresh `AdaptiveMap`
+or `AdaptiveSet`, then reads the algorithm attribute back.
+## Compatibility and limitations
+Only maps and sets are covered, and only the `site` and `algorithm` keys with
+`pin: true`. Populated containers need runtime hooks the seed interpreter lacks
+and are covered by the populated companion spec.
+## Verification guidance and troubleshooting
+A failure in the first two scenarios means selection is no longer off by
+default or a rule leaks to another site. A failure in the third means a pinned
+representation was not applied to one of the container kinds. A failure in the
+last means a malformed rule or unknown algorithm was accepted instead of
+returning an error.
+"""
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: collection-static-select
 
-One entry point composes the existing W1 pieces (SDN rule loader ->
-`resolved_collection_policy_for_site_v1` -> `collection_policy_decide_v1` ->
-`collection_policy_apply_*_v1`) at a container creation site. Default OFF: an
-empty SDN source returns the container untouched.
-"""
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAlgorithm, AdaptiveSetAttribute}
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
@@ -32,15 +56,19 @@ fn attr_name(attribute: AdaptiveSetAttribute) -> text:
 
 describe "static container selection from SDN rules":
     it "is off by default: an empty SDN source leaves the container untouched":
+        # @req REQ-PSC-001
+        step("Apply an empty SDN source to a fresh map at the symbols site and read its algorithm attribute")
         val map: AdaptiveMap<text, i64> = AdaptiveMap.new()
         val out = collection_static_select_map_v1(map, site_origin(), "", "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
         expect(attr_name(out.algorithm_attribute())).to_equal("auto")
     it "a rule for another site changes nothing":
+        step("Apply a hash pin written for a different site and read the algorithm attribute")
         val map: AdaptiveMap<text, i64> = AdaptiveMap.new()
         val sdn = sdn_for("ast://compiler/other#x#9", "hash")
         val out = collection_static_select_map_v1(map, site_origin(), sdn, "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
         expect(attr_name(out.algorithm_attribute())).to_equal("auto")
     it "an SDN site pin flips an AdaptiveMap and an AdaptiveSet to the pinned representation":
+        step("Pin each of linear, hash and ordered for the symbols site and apply it to a map and a set")
         for algorithm in ["linear", "hash", "ordered"]:
             val sdn = sdn_for("ast://compiler/resolve#symbols#1", algorithm)
             val map: AdaptiveMap<text, i64> = AdaptiveMap.new()
@@ -50,6 +78,7 @@ describe "static container selection from SDN rules":
             expect(attr_name(m.algorithm_attribute())).to_equal(algorithm)
             expect(attr_name(s.algorithm_attribute())).to_equal(algorithm)
     it "fails closed with a message on a malformed rule or an unknown algorithm":
+        step("Apply a rule naming the unknown algorithm btree and a rule with an unsupported attribute key, and require errors")
         val map: AdaptiveMap<text, i64> = AdaptiveMap.new()
         val bad = "data_policy:\n    rules:\n        symbols:\n            site: \"ast://compiler/resolve#symbols#1\"\n            algorithm: \"btree\"\n            pin: true\n"
         expect(collection_static_select_map_v1(map, site_origin(), bad, "config/data_policy.sdn", "compiler.resolve", "next_instance").is_err()).to_equal(true)

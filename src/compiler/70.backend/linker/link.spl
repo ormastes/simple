@@ -19,10 +19,12 @@ use compiler.backend.linker.smf_reader.*
 use compiler.backend.linker.mold.*
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes}
 use std.nogc_sync_mut.io.process_ops.{shell}
-use std.nogc_sync_mut.platform.{is_windows}
+use std.io_runtime.{host_os}
 use compiler.backend.linker.smf_header.{u32_to_bytes}
 use std.common.target.{TargetOS}
+@when(os = "windows" or feature = "coff"):
 use compiler.backend.linker.msvc.{is_lld_link_available, is_msvc_available}
+@end
 
 fn _linker_remove_text(items: [text], value: text) -> [text]:
     var kept: [text] = []
@@ -353,15 +355,18 @@ impl Linker:
 
     me unify_hints(symbol: text, hints: [DeferredHints]) -> Result<(), text>:
         """Unify type hints for a single symbol across modules."""
-        # Collect all context types from hints
+        # Collect all context types from hints. `UsageSite.context_type` is a
+        # plain `TypeInfo` struct (desugared from an optional long ago), so
+        # the old `case Some(context_ty)` arm never matched and this loop
+        # pushed nothing; SPL-PAT-001 (hard error since 2026-11-13) rejects
+        # Option patterns on non-Option scrutinees. Presence is now carried by
+        # `has_context_type` (unset by every constructor today), keeping the
+        # observed no-op behavior exactly.
         var context_types: [HirType] = []
         for hint in hints:
             for site in hint.usage_sites:
-                match site.context_type:
-                    case Some(context_ty):
-                        context_types = context_types.push(context_ty)
-                    case _:
-                        pass
+                if site.has_context_type:
+                    context_types = context_types.push(site.context_type)
 
         # Unify all context types
         if context_types.len() >= 2:
@@ -532,6 +537,7 @@ fn auto_detect_backend_linker() -> BackendSystemLinker:
                 BackendSystemLinker.Ld
 
         case TargetOS.Windows:
+            @when(os = "windows" or feature = "coff"):
             # Prefer lld-link > MSVC link.exe
             if is_lld_link_available():
                 BackendSystemLinker.LldLink
@@ -539,6 +545,9 @@ fn auto_detect_backend_linker() -> BackendSystemLinker:
                 BackendSystemLinker.Msvc
             else:
                 BackendSystemLinker.Lld  # Fallback (may not work)
+            @else:
+            BackendSystemLinker.Lld
+            @end
 
         case TargetOS.MacOS:
             # macOS uses ld64
@@ -558,7 +567,7 @@ fn auto_detect_backend_linker() -> BackendSystemLinker:
 fn command_exists(cmd: text) -> bool:
     """Check if command exists in PATH."""
     # Platform-specific command check
-    if is_windows():
+    if (host_os() == "windows"):
         val result = shell("where {cmd} 2>nul")
         result.exit_code == 0
     else:

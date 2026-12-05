@@ -1,0 +1,77 @@
+"""
+Run the commands configured for Claude Code's ponytail hooks without a model
+turn. The fixture checks the sourcing contract, CRLF startup, and prompt state
+changes even when the hook cannot launch programs from PATH.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_field, json_value_items, json_value_text_or}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv, process_run_bounded}
+
+fn configured_ponytail_hook(settings: JsonValue, event: text, label: text) -> JsonValue:
+    val groups = json_value_field(json_value_field(settings, "hooks"), event)
+    for group in json_value_items(groups):
+        for hook in json_value_items(json_value_field(group, "hooks")):
+            if json_value_text_or(json_value_field(hook, "statusMessage"), "") == label:
+                return hook
+    JsonValue.Null
+
+fn configured_hook_timeout(hook: JsonValue) -> i64:
+    match json_value_field(hook, "timeout"):
+        case JsonValue.Int(seconds): seconds
+        case _: -1
+
+fn configured_dispatch_fixture() -> text:
+    val lines: [text] = [
+        "set -eu",
+        "root=$(mktemp -d)",
+        "trap 'rm -rf \"$root\"' EXIT",
+        "mkdir \"$root/empty-path\"",
+        "launcher=$(command -v sh)",
+        "CLAUDE_PROJECT_DIR=$(pwd -P)",
+        "PONYTAIL_LEVEL_FILE=\"$root/level\"",
+        "export CLAUDE_PROJECT_DIR PONYTAIL_LEVEL_FILE",
+        "printf 'ultra\\r\\n' > \"$PONYTAIL_LEVEL_FILE\"",
+        "PATH=\"$root/empty-path\" \"$launcher\" -c \"$1\"",
+        "printf 'ultra\\n' > \"$PONYTAIL_LEVEL_FILE\"",
+        "printf '\\173\"prompt\":\"do not stop ponytail yet\"\\175\\n' | PATH=\"$root/empty-path\" \"$launcher\" -c \"$2\" > \"$root/embedded.stdout\"",
+        "test ! -s \"$root/embedded.stdout\"",
+        "IFS= read -r level < \"$PONYTAIL_LEVEL_FILE\"",
+        "printf 'embedded-level=%s\\n' \"$level\"",
+        "printf '\\173\"prompt\":\"stop ponytail\"\\175\\n' | PATH=\"$root/empty-path\" \"$launcher\" -c \"$2\"",
+        "IFS= read -r level < \"$PONYTAIL_LEVEL_FILE\"",
+        "printf 'stopped-level=%s\\n' \"$level\""
+    ]
+    lines.join("\n")
+
+describe "configured ponytail hook dispatch":
+    it "sources both configured commands with the release timeout and preserves prompt boundaries":
+        step("Read the SessionStart and UserPromptSubmit commands from the release settings")
+        val settings = json_parse_value_strict(file_read_text(".claude/settings.json")).unwrap()
+        val startup = configured_ponytail_hook(settings, "SessionStart", "Loading ponytail mode...")
+        val prompt = configured_ponytail_hook(settings, "UserPromptSubmit", "Tracking ponytail mode...")
+        val startup_command = json_value_text_or(json_value_field(startup, "command"), "")
+        val prompt_command = json_value_text_or(json_value_field(prompt, "command"), "")
+        expect(startup_command).to_equal(". \"$CLAUDE_PROJECT_DIR/.claude/hooks/ponytail-session-start.shs\"")
+        expect(prompt_command).to_equal(". \"$CLAUDE_PROJECT_DIR/.claude/hooks/ponytail-prompt.shs\"")
+        expect(configured_hook_timeout(startup)).to_equal(30)
+        expect(configured_hook_timeout(prompt)).to_equal(30)
+
+        step("Dispatch startup and both prompts through the configured commands with an empty PATH")
+        val (shell_bin, resolved_args) = resolve_shell_argv(configured_dispatch_fixture())
+        if not is_posix_shell_argv(shell_bin):
+            fail("A POSIX shell is required for the ponytail hook fixture")
+        else:
+            var args = resolved_args
+            args.push("ponytail-fixture")
+            args.push(startup_command)
+            args.push(prompt_command)
+            val (out, err, code) = process_run_bounded(shell_bin, args, 60000, 65536)
+            expect(code).to_equal(0)
+            expect(err).to_equal("")
+            expect(out).to_contain("PONYTAIL MODE ACTIVE — level: ultra")
+            expect(out).to_contain("embedded-level=ultra")
+            expect(out).to_contain("PONYTAIL MODE OFF")
+            expect(out).to_contain("stopped-level=off")

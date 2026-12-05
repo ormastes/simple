@@ -66,6 +66,71 @@ evidence. If `renderdoccmd` is unavailable, the setup scripts expose
 `rdoc_status_reason`, `gui_web_2d_vulkan_renderdoc_reason`, package/support
 status, and install hints; do not treat missing RenderDoc as a skipped pass.
 
+## GPU-selected GUI content and perf ratchets (2026-11-30)
+
+- The hosted compositor renders GUI-session windows on its selected Engine2D
+  backend through `HostCompositor.gui_content_engines`
+  (`GuiContentEngineCache`, `src/lib/gc_async_mut/ui/gui_content_renderer.spl`).
+  It holds one retained engine per GPU window, keyed by (window, size,
+  backend). The engine is released on close or detach, resize, backend
+  change, a failed frame, and `close_gpu_surface`. CPU lanes retain nothing.
+  Spec: `test/03_system/gui/gui_content_retained_engine_spec.spl`.
+- Perf SSpecs measure software vs GPU per frame on fixed scenes. They check
+  0 px parity and `device_readback`, and they ratchet the GPU/software permille
+  ratio against `test/05_perf/gui/gpu_offload_perf_budgets.sdn` (shared helper
+  `test/helpers/gpu_offload_perf_ratchet.spl`):
+  - `test/05_perf/gui/gpu_offload_gui_perf_spec.spl` (GUI)
+  - `test/05_perf/graphics_2d/gpu_offload_2d_perf_spec.spl` (2D)
+  - `test/05_perf/browser/gpu_offload_web_perf_spec.spl` (web)
+- How to run:
+  - From the CLI: `bin/simple test <spec>`, with `VK_ICD_FILENAMES` set for
+    the GPU lanes.
+  - From the IDE: the VS Code extension's "Simple Tests" explorer, or the
+    "Run Simple Test File" command. Both run `simple test <file>` with cwd set
+    to the workspace folder, so open the repo root as the workspace.
+  - A GPU lane that VS Code's environment cannot reach prints `not exercised`.
+  - On the JIT: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <spec>`. Plain
+    `simple test` is the interpreter, where `cuda_vulkan` cannot initialise.
+    Ratios differ about 100x between the two engines, so budgets are keyed
+    `<lane>_permille` (interpreter) and `<lane>_jit_permille` (JIT), selected
+    by `rt_is_jit_runtime()`.
+  - A file tagged `@tag:in-development` is neutralised only in a whole-suite
+    run. The seed runner treats each file under a directory target as
+    explicit, so `simple test <dir>` still reports it as failed.
+- Traps:
+  - After `present()`, a Vulkan readback is `host_cache_after_device_copy`,
+    not `device_readback`.
+  - The cuda and cuda_vulkan GUI lanes are 7764 px off the software oracle (web on those lanes is 0 px)
+    (`doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`).
+
+## Re-baselining the GPU-offload ratchets (2026-12-03)
+
+Table and method: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+- The ratchets are **ratios against software**, never absolute time. A row
+  goes over budget when software gets faster and the GPU lane does not move.
+  Before calling a regression, put both absolute times next to the committed
+  ones; re-baseline only with both recorded.
+- A cell that names a GPU lane and renders on the CPU is **not exercised**,
+  not a slow GPU result. `gpu_perf_lane_verdict`
+  (`test/helpers/gpu_offload_perf_ratchet.spl`, spec
+  `test/05_perf/gui/offload_4k/gpu_offload_lane_verdict_spec.spl`) classifies a cell;
+  `gpu_4k_sweep_probe.spl` prints it as `verdict=`.
+- Measure from a pinned copy of the seed with its sha in every cell header,
+  in a worktree, one process per cell under the GPU perf lock, run order
+  alternated. `bin/simple` is redeployed by other sessions.
+- On the shared GB10, other sessions create Vulkan devices outside the lock.
+  `vkCreateDevice` then fails after its retries in about 1 cell in 6 and the
+  lane's first frame takes seconds or the lane falls back. Record load and
+  count the failures; do not rank 3-frame medians taken under load above 15.
+- 4K cells: `test/05_perf/gui/offload_4k/gpu_offload_4k_cells_perf_spec.spl` (IDE frame
+  on a retained `IdeGuiFrameEngine`, and a second GUI form). JIT only; under
+  the interpreter it prints `not exercised`. `simple test` runs a
+  `@jit_spec_entry` spec under the JIT.
+- The probe's `ide` scene is the retained engine (the native IDE host since
+  #13842); `ide_oneshot` is `ide_render_gui_frame`, which still retains a
+  whole frame per frame.
+
 ## Update Rule
 
 After research, requirements, architecture, design, implementation, verification, or release work changes this feature area, add or refresh links here so the next agent can start from the current project state.

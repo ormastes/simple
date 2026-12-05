@@ -1,0 +1,474 @@
+//! Free a `Result<Struct, E>` / `Option<Struct>` a call returned, when the
+//! caller provably drops it: the wrapper box (through the fail-closed
+//! `rt_enum_release_fresh`) and the OUTER block of its `Ok`/`Some` payload
+//! (behind the heap-tag check). Inline-literal / entry-copied value-struct inner
+//! blocks of the payload are freed with it when solely owned (see
+//! `returned_struct_nested_free.rs`); other inner blocks are never freed.
+//!
+//! Callee side: every result leaf is `Ok(<fresh struct>)` / `Some(<fresh
+//! struct>)` (the #13447 freshness rule for the payload), `Err(<scalar>)` or
+//! `None`. A scalar `Err`/`None` payload is never heap-tagged, so the payload
+//! free can only fire on the `Ok`/`Some` struct. A `Result` whose declared
+//! `Err` type may be a heap handle (`Result<S, text>`) is admitted with any
+//! `Err(..)` leaf: the caller reads the variant while the box is alive and
+//! frees the payload only in the `Ok` branch (`*_err_gated_*` tests); the
+//! `Err` payload itself is never read as a struct and never freed.
+//!
+//! Caller side: the call is a dropped statement, or `val r = f(..)` where
+//! every other mention of `r` is `r.is_ok()`/`is_err()`/`is_some()`/
+//! `is_none()` or `r.unwrap()` as the root of a field chain (optionally under a
+//! cast). Anything else (`?`, `match`, `unwrap_err`, a bare `unwrap()`, a
+//! store, a return, a capture) keeps everything.
+//!
+//! SABOTAGE CHECK: admitting every wrapped return makes the `*_not_freed`
+//! tests fail; admitting none makes the `*_is_freed` tests fail.
+//!
+//! Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+//! ("Result/Option wrappers (2026-12-02, Lane W)").
+
+mod common;
+
+use common::{lower_to_mir, parse_and_lower};
+use simple_compiler::mir::MirInst;
+
+const SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+class Cell:
+    n: i64
+
+val G_MEMO = Memo(content: "g", length: 1, inner: Inner(v: 1))
+val G_RES: Result<Memo, i64> = Ok(Memo(content: "gr", length: 2, inner: Inner(v: 2)))
+
+var STASH: [Memo] = []
+var STASH_RES: [Result<Memo, i64>] = []
+
+fn make_ok(n: i64) -> Result<Memo, i64>:
+    if n < 0:
+        return Err(-9)
+    Ok(Memo(content: "m", length: n, inner: Inner(v: n)))
+
+fn make_ok_local(n: i64) -> Result<Memo, i64>:
+    if n < 0:
+        return Err(n)
+    val m = Memo(content: "m", length: n, inner: Inner(v: n))
+    Ok(m)
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return None
+    Some(Memo(content: "s", length: n, inner: Inner(v: n)))
+
+fn ok_global(n: i64) -> Result<Memo, i64>:
+    if n < 0:
+        return Err(-1)
+    Ok(G_MEMO)
+
+fn res_global() -> Result<Memo, i64>:
+    G_RES
+
+fn ok_stashed(n: i64) -> Result<Memo, i64>:
+    val m = Memo(content: "m", length: n, inner: Inner(v: n))
+    STASH.push(m)
+    Ok(m)
+
+fn ok_text_err(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Err("neg")
+    Ok(Memo(content: "t", length: n, inner: Inner(v: n)))
+
+fn ok_struct_err(n: i64) -> Result<Memo, Memo>:
+    if n < 0:
+        return Err(G_MEMO)
+    Ok(Memo(content: "s", length: n, inner: Inner(v: n)))
+
+# Heap Err type, but the Ok payload is an alias: nothing may be freed.
+fn global_text_err(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Err("neg")
+    Ok(G_MEMO)
+
+val G_NUM_TEXT: Result<i64, text> = Err("shared")
+val G_NUM_I64: Result<i64, i64> = Err(0 - 7)
+
+fn fallible_text(n: i64) -> Result<i64, text>:
+    G_NUM_TEXT
+
+fn fallible_i64(n: i64) -> Result<i64, i64>:
+    G_NUM_I64
+
+# A `?` exit hands back whatever the inner call returned.
+fn via_try_text(n: i64) -> Result<Memo, text>:
+    val k = fallible_text(n)?
+    Ok(Memo(content: "v", length: k, inner: Inner(v: k)))
+
+fn via_try_i64(n: i64) -> Result<Memo, i64>:
+    val k = fallible_i64(n)?
+    Ok(Memo(content: "v", length: k, inner: Inner(v: k)))
+
+fn ok_via_call(n: i64) -> Result<Memo, i64>:
+    make_ok(n)
+
+fn some_cell(n: i64) -> Option<Cell>:
+    Some(Cell(n: n))
+
+fn nested(n: i64) -> Option<Result<Memo, i64>>:
+    Some(Ok(Memo(content: "n", length: n, inner: Inner(v: n))))
+
+fn generic_ok<T>(x: T) -> Result<T, i64>:
+    Ok(x)
+
+# ---- callers: dropped -----------------------------------------------------
+
+fn drop_ok() -> i64:
+    make_ok(1)
+    make_ok_local(2)
+    make_some(3)
+    0
+
+fn drop_aliases() -> i64:
+    ok_global(1)
+    res_global()
+    ok_stashed(1)
+    global_text_err(1)
+    ok_via_call(1)
+    some_cell(1)
+    nested(1)
+    0
+
+fn drop_via_try_text() -> i64:
+    via_try_text(1)
+    0
+
+fn drop_via_try_i64() -> i64:
+    via_try_i64(1)
+    0
+
+fn drop_text_err() -> i64:
+    ok_text_err(1)
+    0
+
+fn drop_struct_err() -> i64:
+    ok_struct_err(1)
+    0
+
+fn read_text_err(n: i64) -> i64:
+    val r = ok_text_err(n)
+    if r.is_err():
+        return 0
+    r.unwrap().length
+
+# ---- callers: only is_*/unwrap().field reads ------------------------------
+
+fn read_ok(n: i64) -> i64:
+    val r = make_ok(n)
+    if r.is_ok():
+        return r.unwrap().length + r.unwrap().inner.v
+    -1
+
+fn read_ok_cast(n: i64) -> i64:
+    val r = make_ok(n)
+    if r.is_err():
+        return -1
+    r.unwrap().length as i64
+
+fn read_some(n: i64) -> i64:
+    val r = make_some(n)
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn read_in_loop() -> i64:
+    var acc = 0
+    var i = 0
+    while i < 3:
+        val r = make_ok(i)
+        if r.is_ok():
+            acc = acc + r.unwrap().length
+        i = i + 1
+    acc
+
+# ---- callers that let the wrapper or the payload escape -------------------
+
+fn wrapper_returned() -> Result<Memo, i64>:
+    val r = make_ok(1)
+    r
+
+fn payload_returned() -> Memo:
+    val r = make_ok(1)
+    r.unwrap()
+
+fn payload_bound() -> i64:
+    val r = make_ok(1)
+    val m = r.unwrap()
+    m.length
+
+fn payload_pushed() -> i64:
+    val r = make_ok(1)
+    STASH.push(r.unwrap())
+    0
+
+fn wrapper_captured() -> i64:
+    val r = make_ok(1)
+    val f = \x: x + r.unwrap().length
+    f(1)
+
+fn wrapper_matched() -> i64:
+    val r = make_ok(1)
+    match r:
+        Ok(m): m.length
+        Err(_): 0
+
+fn err_payload_reused() -> i64:
+    val r = make_ok(-1)
+    r.unwrap_err()
+
+fn err_text_reused() -> i64:
+    val r = ok_text_err(-1)
+    r.unwrap_err().len()
+
+fn wrapper_stored() -> i64:
+    val r = make_ok(1)
+    STASH_RES.push(r)
+    0
+
+fn wrapper_passed() -> bool:
+    val r = make_ok(1)
+    takes(r)
+
+fn takes(r: Result<Memo, i64>) -> bool:
+    r.is_ok()
+
+fn try_propagated() -> Result<i64, i64>:
+    val m = make_ok(1)?
+    Ok(m.length)
+
+fn read_aliases() -> i64:
+    val a = ok_global(1)
+    val b = global_text_err(1)
+    val c = some_cell(1)
+    val d = nested(1)
+    val e = generic_ok(G_MEMO)
+    var acc = 0
+    if a.is_ok():
+        acc = acc + a.unwrap().length
+    if b.is_ok():
+        acc = acc + b.unwrap().length
+    if c.is_some():
+        acc = acc + c.unwrap().n
+    if d.is_some():
+        acc = acc + 1
+    if e.is_ok():
+        acc = acc + e.unwrap().length
+    acc
+"#;
+
+fn lowered() -> simple_compiler::mir::MirModule {
+    let hir = parse_and_lower(SOURCE);
+    lower_to_mir(&hir, None).expect("MIR lowering failed")
+}
+
+fn calls_in(mir: &simple_compiler::mir::MirModule, func_name: &str, callee: &str) -> usize {
+    let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
+    assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
+    funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == callee))
+        .count()
+}
+
+fn releases(mir: &simple_compiler::mir::MirModule, func_name: &str) -> (usize, usize) {
+    (
+        calls_in(mir, func_name, "rt_enum_release_fresh"),
+        calls_in(mir, func_name, "rt_free"),
+    )
+}
+
+#[test]
+fn dropped_fresh_wrapped_results_are_freed() {
+    let mir = lowered();
+    // three dropped calls: wrapper + outer payload block each, plus the
+    // inline inner block of the two literal-payload callees
+    assert_eq!(releases(&mir, "drop_ok"), (3, 5));
+}
+
+#[test]
+fn dropped_alias_wrapped_results_not_freed() {
+    // a global payload, a global wrapper, a stored payload, a global payload
+    // beside a text Err, a call leaf, a class payload, a nested wrapper.
+    let mir = lowered();
+    assert_eq!(releases(&mir, "drop_aliases"), (0, 0));
+}
+
+#[test]
+fn field_read_wrapped_result_is_freed_on_every_exit() {
+    let mir = lowered();
+    // `return` inside the `if` plus the fall-through tail.
+    assert_eq!(releases(&mir, "read_ok"), (2, 4));
+    assert_eq!(releases(&mir, "read_ok_cast"), (2, 4));
+    assert_eq!(releases(&mir, "read_some"), (2, 4));
+}
+
+#[test]
+fn field_read_wrapped_result_in_loop_body_is_freed() {
+    let mir = lowered();
+    assert_eq!(releases(&mir, "read_in_loop"), (1, 2));
+}
+
+#[test]
+fn escaping_wrapped_results_not_freed() {
+    let mir = lowered();
+    for name in [
+        "wrapper_returned",
+        "payload_returned",
+        "payload_bound",
+        "payload_pushed",
+        "wrapper_captured",
+        "wrapper_matched",
+        "err_payload_reused",
+        "err_text_reused",
+        "wrapper_stored",
+        "wrapper_passed",
+        "try_propagated",
+        "read_aliases",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free the wrapped call result");
+    }
+}
+
+#[test]
+fn plain_struct_returns_keep_the_13447_release() {
+    // The wrapped-result pass must not disturb the plain-struct release.
+    let src = r#"
+struct Memo:
+    length: i64
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn read() -> i64:
+    val r = make(2)
+    r.length
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    assert_eq!(calls_in(&mir, "read", "rt_free"), 1);
+    assert_eq!(calls_in(&mir, "read", "rt_enum_release_fresh"), 0);
+}
+
+
+// ---- heap `Err` payload: the payload free is gated on the variant ------------
+
+fn func<'m>(mir: &'m simple_compiler::mir::MirModule, name: &str) -> &'m simple_compiler::mir::MirFunction {
+    let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == name).collect();
+    assert_eq!(funcs.len(), 1, "fixture must lower exactly one {name}");
+    funcs[0]
+}
+
+fn is_call(i: &MirInst, callee: &str) -> bool {
+    matches!(i, MirInst::Call { target, .. } if target.name() == callee)
+}
+
+/// Blocks reachable from `start` (inclusive) that contain an `rt_free`.
+fn free_blocks_reachable(f: &simple_compiler::mir::MirFunction, start: simple_compiler::mir::BlockId) -> usize {
+    let mut seen = vec![start];
+    let mut work = vec![start];
+    let mut n = 0;
+    while let Some(id) = work.pop() {
+        let block = f.blocks.iter().find(|b| b.id == id).expect("block");
+        if block.instructions.iter().any(|i| is_call(i, "rt_free")) {
+            n += 1;
+        }
+        for succ in block.terminator.successors() {
+            if !seen.contains(&succ) {
+                seen.push(succ);
+                work.push(succ);
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn dropped_err_gated_results_are_freed() {
+    let mir = lowered();
+    // wrapper + outer payload block + its inline inner block
+    assert_eq!(releases(&mir, "drop_text_err"), (1, 2));
+    assert_eq!(releases(&mir, "drop_struct_err"), (1, 2));
+    // `return` inside the `if` plus the fall-through tail.
+    assert_eq!(releases(&mir, "read_text_err"), (2, 4));
+}
+
+/// The safety property the counts cannot see: with a heap `Err` type the
+/// payload word of an `Err` may be heap-tagged, so every payload `rt_free`
+/// must sit behind `rt_enum_check_variant(r, 0, Ok)`, evaluated BEFORE
+/// `rt_enum_release_fresh` can free the box.
+#[test]
+fn err_gated_payload_free_is_reachable_only_through_the_ok_branch() {
+    let mir = lowered();
+    for name in ["drop_text_err", "drop_struct_err"] {
+        let f = func(&mir, name);
+        let block = f
+            .blocks
+            .iter()
+            .find(|b| b.instructions.iter().any(|i| is_call(i, "rt_enum_release_fresh")))
+            .expect("release block");
+        let pos = |callee: &str| block.instructions.iter().position(|i| is_call(i, callee));
+        let (check, payload, release) = (
+            pos("rt_enum_check_variant").expect("variant test in the release block"),
+            pos("rt_enum_payload").expect("payload read in the release block"),
+            pos("rt_enum_release_fresh").unwrap(),
+        );
+        assert!(check < release && payload < release, "{name}: the box is read after it may be freed");
+        assert!(!block.instructions.iter().any(|i| is_call(i, "rt_free")));
+        let MirInst::Call { dest: Some(is_ok), args, .. } = &block.instructions[check] else {
+            panic!("variant test has no result");
+        };
+        let ok_disc = simple_runtime::value::hash_variant_discriminant("Ok") as i64;
+        assert!(
+            block
+                .instructions
+                .iter()
+                .any(|i| matches!(i, MirInst::ConstInt { dest, value } if *dest == args[2] && *value == ok_disc)),
+            "{name}: the gate must test the Ok variant"
+        );
+        let simple_compiler::mir::Terminator::Branch { cond, then_block, else_block } = &block.terminator else {
+            panic!("{name}: release block must branch on the variant");
+        };
+        assert_eq!(cond, is_ok);
+        assert_eq!(free_blocks_reachable(f, *then_block), 2, "{name}: Ok branch frees outer + inner");
+        assert_eq!(free_blocks_reachable(f, *else_block), 0, "{name}: Err branch must free nothing");
+    }
+}
+
+#[test]
+fn scalar_err_results_keep_the_ungated_release() {
+    let mir = lowered();
+    for name in ["drop_ok", "read_ok", "read_some"] {
+        let n = func(&mir, name)
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| is_call(i, "rt_enum_release_fresh"))
+            .count();
+        assert!(n > 0);
+    }
+    assert_eq!(calls_in(&mir, "drop_ok", "rt_enum_check_variant"), 0);
+}
+
+/// A callee with a `?` exit returns the inner call's own `Result` on that
+/// path, which is not a wrapper this callee built.
+#[test]
+fn callee_with_a_try_exit_is_not_released() {
+    let mir = lowered();
+    assert_eq!(releases(&mir, "drop_via_try_text"), (0, 0));
+    assert_eq!(releases(&mir, "drop_via_try_i64"), (0, 0));
+}

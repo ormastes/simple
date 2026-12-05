@@ -56,7 +56,7 @@ fn get_rtc_year() -> u64: bcd_to_dec(rtc_read(9))
 fn digit_tens(n: u64) -> u64: 48 + (n / 10)
 fn digit_ones(n: u64) -> u64: 48 + (n % 10)
 
-extern fn rt_gui_fill4(xy: u64, wh: u64, color: u64, unused: u64)
+extern fn rt_gui_fill4(xy: u64, wh: u64, color: u64, unused: u64) -> u64
 
 # Glass rendering primitives (from glass_render.c)
 extern fn rt_gui_begin_frame(width: u64, height: u64, unused1: u64, unused2: u64)
@@ -3002,19 +3002,19 @@ fn draw_animated_window(
 # ===========================================================================
 
 fn draw_win0_normal(boff: u64, is_active: u64, theme: u64):
-    val by = WIN0_Y - boff
+    val by = if WIN0_Y >= boff: WIN0_Y - boff else: 0
     draw_glass_window(WIN0_X, by, WIN0_W, WIN0_H, is_active, theme)
     draw_terminal_content(WIN0_X, by, WIN0_W, WIN0_H, theme)
     draw_window_title(WIN0_X, by, WIN0_W, pack8(84, 101, 114, 109, 105, 110, 97, 108), 8, theme)
 
 fn draw_win1_normal(boff: u64, is_active: u64, theme: u64):
-    val by = WIN1_Y - boff
+    val by = if WIN1_Y >= boff: WIN1_Y - boff else: 0
     draw_glass_window(WIN1_X, by, WIN1_W, WIN1_H, is_active, theme)
     draw_hello_content(WIN1_X, by, WIN1_W, WIN1_H, theme)
     draw_window_title(WIN1_X, by, WIN1_W, pack8(69, 100, 105, 116, 111, 114, 0, 0), 6, theme)
 
 fn draw_win2_normal(boff: u64, is_active: u64, theme: u64):
-    val by = WIN2_Y - boff
+    val by = if WIN2_Y >= boff: WIN2_Y - boff else: 0
     draw_glass_window(WIN2_X, by, WIN2_W, WIN2_H, is_active, theme)
     draw_browser_content(WIN2_X, by, WIN2_W, WIN2_H, theme)
     draw_window_title(WIN2_X, by, WIN2_W, pack8(66, 114, 111, 119, 115, 101, 114, 0), 7, theme)
@@ -3081,21 +3081,30 @@ fn draw_desktop(active: u64, theme: u64):
 
     val boff = bounce_offset(g_anim_progress)
 
-    # Lightweight window shells keep the WM usable on x86 while richer
-    # content views are validated separately.
+    # 2. Top system bar
+    draw_glass_system_bar(theme, active)
+
+    # 3. Windows back-to-front (respecting minimize/close state + full app content)
     if active == 0:
-        draw_window_card(WIN2_X, WIN2_Y, WIN2_W, WIN2_H, 0, theme, pack8(66, 114, 111, 119, 115, 101, 114, 0), 7)
-        draw_window_card(WIN1_X, WIN1_Y, WIN1_W, WIN1_H, 0, theme, pack8(69, 100, 105, 116, 111, 114, 0, 0), 6)
-        draw_window_card(WIN0_X, WIN0_Y - boff, WIN0_W, WIN0_H, 1, theme, pack8(84, 101, 114, 109, 105, 110, 97, 108), 8)
+        draw_single_window(2, 0, 0, theme)
+        draw_single_window(1, 0, 0, theme)
+        draw_single_window(0, boff, 1, theme)
     else:
         if active == 1:
-            draw_window_card(WIN2_X, WIN2_Y, WIN2_W, WIN2_H, 0, theme, pack8(66, 114, 111, 119, 115, 101, 114, 0), 7)
-            draw_window_card(WIN0_X, WIN0_Y, WIN0_W, WIN0_H, 0, theme, pack8(84, 101, 114, 109, 105, 110, 97, 108), 8)
-            draw_window_card(WIN1_X, WIN1_Y - boff, WIN1_W, WIN1_H, 1, theme, pack8(69, 100, 105, 116, 111, 114, 0, 0), 6)
+            draw_single_window(2, 0, 0, theme)
+            draw_single_window(0, 0, 0, theme)
+            draw_single_window(1, boff, 1, theme)
         else:
-            draw_window_card(WIN0_X, WIN0_Y, WIN0_W, WIN0_H, 0, theme, pack8(84, 101, 114, 109, 105, 110, 97, 108), 8)
-            draw_window_card(WIN1_X, WIN1_Y, WIN1_W, WIN1_H, 0, theme, pack8(69, 100, 105, 116, 111, 114, 0, 0), 6)
-            draw_window_card(WIN2_X, WIN2_Y - boff, WIN2_W, WIN2_H, 1, theme, pack8(66, 114, 111, 119, 115, 101, 114, 0), 7)
+            draw_single_window(0, 0, 0, theme)
+            draw_single_window(1, 0, 0, theme)
+            draw_single_window(2, boff, 1, theme)
+
+    # 4. Bottom dock
+    draw_glass_dock(theme, active)
+
+    # 5. Live mouse cursor
+    if g_mouse_initialized == 1:
+        draw_mouse_cursor(g_mouse_x, g_mouse_y, theme)
 
     # Present — bulk-copy shadow buffer to MMIO framebuffer
     rt_gui_present(0, 0, 0, 0)
@@ -3175,7 +3184,7 @@ fn spl_start():
     # Animation state
     var anim_frame: u64 = 0       # Frame counter
     var anim_start: u64 = 0       # Frame when animation started
-    var anim_duration: u64 = 12   # Animation length in frames
+    var anim_duration: u64 = 3    # Animation length in frames
     var animating: u64 = 0        # 1 if currently animating
     var needs_redraw: u64 = 1     # Redraw on next frame
     var idle_count: u64 = 0       # Frames since last activity
@@ -3208,9 +3217,10 @@ fn spl_start():
         else:
             g_term_input_active = 0
 
-        # Poll keyboard — drain all pending PS/2 data
+        # Poll keyboard — drain pending keyboard-only PS/2 data (never steal
+        # AUX mouse bytes, which have status bit 5 = 0x20 set).
         var kb_poll_count: u64 = 0
-        while (io_inb(0x64) & 1) != 0 and kb_poll_count < 16:
+        while (io_inb(0x64) & 0x21) == 0x01 and kb_poll_count < 16:
             val scancode = io_inb(0x60)
             kb_poll_count = kb_poll_count + 1
             if (scancode & 0x80) == 0:
@@ -3366,158 +3376,188 @@ fn spl_start():
                                 key_handled = 1
                                 needs_redraw = 1
 
-        # Poll mouse (PS/2 auxiliary device)
+        # Poll mouse (PS/2 auxiliary device) — drain burst up to 32 packets,
+        # stopping immediately on button edge so press/release are never merged.
         if g_mouse_initialized == 1:
-            val m_status = io_inb(0x64)
-            if (m_status & 0x21) == 0x21:  # Bit 0=data ready, bit 5=mouse data
-                val byte1 = io_inb(0x60)
-                if (byte1 & 0x08) != 0:
-                    # Valid packet header — read bytes 2+3
-                    mouse_wait_read()
-                    val byte2 = io_inb(0x60)
-                    mouse_wait_read()
-                    val byte3 = io_inb(0x60)
+            var mouse_pkt_count: u64 = 0
+            var mouse_drain_more: u64 = 1
+            while mouse_drain_more == 1 and mouse_pkt_count < 32:
+                val m_status = io_inb(0x64)
+                if (m_status & 0x21) != 0x21:
+                    mouse_drain_more = 0
+                else:
+                    mouse_pkt_count = mouse_pkt_count + 1
+                    val byte1 = io_inb(0x60)
+                    if (byte1 & 0x08) != 0:
+                        # Valid packet header — read bytes 2+3
+                        mouse_wait_read()
+                        val byte2 = io_inb(0x60)
+                        mouse_wait_read()
+                        val byte3 = io_inb(0x60)
 
-                    # Process mouse packet
-                    g_mouse_prev_buttons = g_mouse_buttons
-                    g_mouse_buttons = byte1 & 0x07  # Button bits
+                        # Process mouse packet
+                        g_mouse_prev_buttons = g_mouse_buttons
+                        g_mouse_buttons = byte1 & 0x07  # Button bits
 
-                    # X delta
-                    var dx: u64 = byte2
-                    if (byte1 & 0x10) != 0:
-                        # Negative X: subtract from position
-                        val neg_dx = 256 - dx
-                        if g_mouse_x > neg_dx:
-                            g_mouse_x = g_mouse_x - neg_dx
+                        # X delta
+                        var dx: u64 = byte2
+                        if (byte1 & 0x10) != 0:
+                            val neg_dx = 256 - dx
+                            if g_mouse_x > neg_dx:
+                                g_mouse_x = g_mouse_x - neg_dx
+                            else:
+                                g_mouse_x = 0
                         else:
-                            g_mouse_x = 0
-                    else:
-                        g_mouse_x = g_mouse_x + dx
-                        if g_mouse_x >= SCREEN_W:
-                            g_mouse_x = SCREEN_W - 1
+                            g_mouse_x = g_mouse_x + dx
+                            if g_mouse_x >= SCREEN_W:
+                                g_mouse_x = SCREEN_W - 1
 
-                    # Y delta (inverted for screen coordinates)
-                    var dy: u64 = byte3
-                    if (byte1 & 0x20) != 0:
-                        # Negative Y (inverted = move down on screen)
-                        val neg_dy = 256 - dy
-                        g_mouse_y = g_mouse_y + neg_dy
-                        if g_mouse_y >= SCREEN_H:
-                            g_mouse_y = SCREEN_H - 1
-                    else:
-                        # Positive Y (inverted = move up on screen)
-                        if g_mouse_y > dy:
-                            g_mouse_y = g_mouse_y - dy
+                        # Y delta (inverted for screen coordinates)
+                        var dy: u64 = byte3
+                        if (byte1 & 0x20) != 0:
+                            val neg_dy = 256 - dy
+                            g_mouse_y = g_mouse_y + neg_dy
+                            if g_mouse_y >= SCREEN_H:
+                                g_mouse_y = SCREEN_H - 1
                         else:
-                            g_mouse_y = 0
+                            if g_mouse_y > dy:
+                                g_mouse_y = g_mouse_y - dy
+                            else:
+                                g_mouse_y = 0
 
-                    # Left click detection
-                    val left_pressed = g_mouse_buttons & 1
-                    val left_was = g_mouse_prev_buttons & 1
+                        # Left click detection
+                        val left_pressed = g_mouse_buttons & 1
+                        val left_was = g_mouse_prev_buttons & 1
+                        var btn_action_taken: u64 = 0
 
-                    # Button just pressed — hit test for focus + start drag
-                    if left_pressed == 1:
-                        if left_was == 0:
-                            serial_println("[WM] Mouse click")
-                            # Hit test windows back-to-front (win2, win1, win0)
-                            # Window 2 (Browser)
-                            if g_mouse_x >= WIN2_X:
-                                if g_mouse_x < WIN2_X + WIN2_W:
-                                    if g_mouse_y >= WIN2_Y:
-                                        if g_mouse_y < WIN2_Y + WIN2_H:
-                                            if active_win != 2:
-                                                active_win = 2
-                                                animating = 1
-                                                anim_start = anim_frame
-                                                g_anim_progress = 0
-                                            # Start drag if in title bar
-                                            if g_mouse_y < WIN2_Y + TITLE_BAR_H:
-                                                g_dragging = 3
-                                                g_drag_offset_x = g_mouse_x - WIN2_X
-                                                g_drag_offset_y = g_mouse_y - WIN2_Y
-                            # Window 1 (Editor)
-                            if g_dragging == 0:
-                                if g_mouse_x >= WIN1_X:
-                                    if g_mouse_x < WIN1_X + WIN1_W:
-                                        if g_mouse_y >= WIN1_Y:
-                                            if g_mouse_y < WIN1_Y + WIN1_H:
-                                                if active_win != 1:
-                                                    active_win = 1
-                                                    animating = 1
-                                                    anim_start = anim_frame
-                                                    g_anim_progress = 0
-                                                if g_mouse_y < WIN1_Y + TITLE_BAR_H:
-                                                    g_dragging = 2
-                                                    g_drag_offset_x = g_mouse_x - WIN1_X
-                                                    g_drag_offset_y = g_mouse_y - WIN1_Y
-                            # Window 0 (Terminal)
-                            if g_dragging == 0:
-                                if g_mouse_x >= WIN0_X:
-                                    if g_mouse_x < WIN0_X + WIN0_W:
-                                        if g_mouse_y >= WIN0_Y:
-                                            if g_mouse_y < WIN0_Y + WIN0_H:
-                                                if active_win != 0:
-                                                    active_win = 0
-                                                    animating = 1
-                                                    anim_start = anim_frame
-                                                    g_anim_progress = 0
-                                                if g_mouse_y < WIN0_Y + TITLE_BAR_H:
-                                                    g_dragging = 1
-                                                    g_drag_offset_x = g_mouse_x - WIN0_X
-                                                    g_drag_offset_y = g_mouse_y - WIN0_Y
+                        # Button just pressed — hit test in exact front-to-back order
+                        # matching reverse of draw_desktop():
+                        #   active==0 -> 0, 1, 2
+                        #   active==1 -> 1, 0, 2
+                        #   active==2 -> 2, 1, 0
+                        if left_pressed == 1 and left_was == 0:
+                            serial_println("[WM] Mouse click x={g_mouse_x} y={g_mouse_y}")
+                            var hit_win: u64 = 99
+                            var hit_wx: u64 = 0
+                            var hit_wy: u64 = 0
+                            var hit_ww: u64 = 0
+                            var hit_wh: u64 = 0
+                            var z_step: u64 = 0
+                            while z_step < 3 and hit_win == 99:
+                                var cand: u64 = 0
+                                if active_win == 0:
+                                    if z_step == 0: cand = 0
+                                    else:
+                                        if z_step == 1: cand = 1
+                                        else: cand = 2
+                                else:
+                                    if active_win == 1:
+                                        if z_step == 0: cand = 1
+                                        else:
+                                            if z_step == 1: cand = 0
+                                            else: cand = 2
+                                    else:
+                                        if z_step == 0: cand = 2
+                                        else:
+                                            if z_step == 1: cand = 1
+                                            else: cand = 0
+                                if ((g_minimize_states >> cand) & 1) == 0:
+                                    if cand == 0 and g_mouse_x >= WIN0_X and g_mouse_x < WIN0_X + WIN0_W and g_mouse_y >= WIN0_Y and g_mouse_y < WIN0_Y + WIN0_H:
+                                        hit_win = 0
+                                        hit_wx = WIN0_X
+                                        hit_wy = WIN0_Y
+                                        hit_ww = WIN0_W
+                                        hit_wh = WIN0_H
+                                    if cand == 1 and g_mouse_x >= WIN1_X and g_mouse_x < WIN1_X + WIN1_W and g_mouse_y >= WIN1_Y and g_mouse_y < WIN1_Y + WIN1_H:
+                                        hit_win = 1
+                                        hit_wx = WIN1_X
+                                        hit_wy = WIN1_Y
+                                        hit_ww = WIN1_W
+                                        hit_wh = WIN1_H
+                                    if cand == 2 and g_mouse_x >= WIN2_X and g_mouse_x < WIN2_X + WIN2_W and g_mouse_y >= WIN2_Y and g_mouse_y < WIN2_Y + WIN2_H:
+                                        hit_win = 2
+                                        hit_wx = WIN2_X
+                                        hit_wy = WIN2_Y
+                                        hit_ww = WIN2_W
+                                        hit_wh = WIN2_H
+                                z_step = z_step + 1
 
-                    # Dragging — update window position
-                    if g_dragging != 0:
-                        if left_pressed == 1:
-                            if g_dragging == 1:
-                                if g_mouse_x >= g_drag_offset_x:
-                                    WIN0_X = g_mouse_x - g_drag_offset_x
-                                if g_mouse_y >= g_drag_offset_y:
-                                    WIN0_Y = g_mouse_y - g_drag_offset_y
-                            if g_dragging == 2:
-                                if g_mouse_x >= g_drag_offset_x:
-                                    WIN1_X = g_mouse_x - g_drag_offset_x
-                                if g_mouse_y >= g_drag_offset_y:
-                                    WIN1_Y = g_mouse_y - g_drag_offset_y
-                            if g_dragging == 3:
-                                if g_mouse_x >= g_drag_offset_x:
-                                    WIN2_X = g_mouse_x - g_drag_offset_x
-                                if g_mouse_y >= g_drag_offset_y:
-                                    WIN2_Y = g_mouse_y - g_drag_offset_y
+                            if hit_win != 99:
+                                if active_win != hit_win:
+                                    active_win = hit_win
+                                    animating = 1
+                                    anim_start = anim_frame
+                                    g_anim_progress = 0
+                                # Check traffic-light buttons in title bar BEFORE starting drag
+                                if g_mouse_y < hit_wy + TITLE_BAR_H:
+                                    val close_x0 = hit_wx + BTN_MARGIN_X
+                                    val close_x1 = close_x0 + BTN_DIAMETER + 4
+                                    val min_x0 = hit_wx + BTN_MARGIN_X + BTN_DIAMETER + BTN_GAP
+                                    val min_x1 = min_x0 + BTN_DIAMETER + 4
+                                    val btn_y0 = hit_wy + BTN_MARGIN_Y
+                                    val btn_y1 = btn_y0 + BTN_DIAMETER + 4
+                                    if g_mouse_x + 4 >= close_x0 and g_mouse_x <= close_x1 and g_mouse_y + 4 >= btn_y0 and g_mouse_y <= btn_y1:
+                                        if g_close_active == 0:
+                                            g_close_active = 1
+                                            g_close_progress = 0
+                                            g_close_win = hit_win
+                                            serial_println("[WM] Mouse close button clicked win={hit_win}")
+                                        btn_action_taken = 1
+                                    else:
+                                        if g_mouse_x + 4 >= min_x0 and g_mouse_x <= min_x1 and g_mouse_y + 4 >= btn_y0 and g_mouse_y <= btn_y1:
+                                            if g_minimize_active == 0:
+                                                g_minimize_active = 1
+                                                g_minimize_progress = 0
+                                                g_minimize_win = hit_win
+                                                serial_println("[WM] Mouse minimize button clicked win={hit_win}")
+                                            btn_action_taken = 1
+                                        else:
+                                            g_dragging = hit_win + 1
+                                            g_drag_offset_x = g_mouse_x - hit_wx
+                                            g_drag_offset_y = g_mouse_y - hit_wy
+                                            serial_println("[WM] Mouse drag start win={hit_win} x={hit_wx} y={hit_wy}")
 
-                    # Propagate click to active window's content area
-                    if g_dragging == 0:
-                        if left_pressed == 1:
-                            if left_was == 0:
-                                # Compute local coordinates within the active window
+                        # Dragging — update window position
+                        if g_dragging != 0:
+                            if left_pressed == 1:
+                                if g_dragging == 1:
+                                    if g_mouse_x >= g_drag_offset_x:
+                                        WIN0_X = g_mouse_x - g_drag_offset_x
+                                    if g_mouse_y >= g_drag_offset_y:
+                                        WIN0_Y = g_mouse_y - g_drag_offset_y
+                                if g_dragging == 2:
+                                    if g_mouse_x >= g_drag_offset_x:
+                                        WIN1_X = g_mouse_x - g_drag_offset_x
+                                    if g_mouse_y >= g_drag_offset_y:
+                                        WIN1_Y = g_mouse_y - g_drag_offset_y
+                                if g_dragging == 3:
+                                    if g_mouse_x >= g_drag_offset_x:
+                                        WIN2_X = g_mouse_x - g_drag_offset_x
+                                    if g_mouse_y >= g_drag_offset_y:
+                                        WIN2_Y = g_mouse_y - g_drag_offset_y
+
+                        # Propagate click to active window's content area
+                        if g_dragging == 0 and btn_action_taken == 0:
+                            if left_pressed == 1 and left_was == 0:
                                 var local_x: u64 = 0
                                 var local_y: u64 = 0
                                 var in_content: u64 = 0
 
-                                if active_win == 0:
-                                    if g_mouse_x >= WIN0_X:
-                                        if g_mouse_x < WIN0_X + WIN0_W:
-                                            if g_mouse_y >= WIN0_Y + TITLE_BAR_H:
-                                                if g_mouse_y < WIN0_Y + WIN0_H:
-                                                    local_x = g_mouse_x - WIN0_X
-                                                    local_y = g_mouse_y - (WIN0_Y + TITLE_BAR_H)
-                                                    in_content = 1
-                                if active_win == 1:
-                                    if g_mouse_x >= WIN1_X:
-                                        if g_mouse_x < WIN1_X + WIN1_W:
-                                            if g_mouse_y >= WIN1_Y + TITLE_BAR_H:
-                                                if g_mouse_y < WIN1_Y + WIN1_H:
-                                                    local_x = g_mouse_x - WIN1_X
-                                                    local_y = g_mouse_y - (WIN1_Y + TITLE_BAR_H)
-                                                    in_content = 1
-                                if active_win == 2:
-                                    if g_mouse_x >= WIN2_X:
-                                        if g_mouse_x < WIN2_X + WIN2_W:
-                                            if g_mouse_y >= WIN2_Y + TITLE_BAR_H:
-                                                if g_mouse_y < WIN2_Y + WIN2_H:
-                                                    local_x = g_mouse_x - WIN2_X
-                                                    local_y = g_mouse_y - (WIN2_Y + TITLE_BAR_H)
-                                                    in_content = 1
+                                if active_win == 0 and ((g_minimize_states >> 0) & 1) == 0:
+                                    if g_mouse_x >= WIN0_X and g_mouse_x < WIN0_X + WIN0_W and g_mouse_y >= WIN0_Y + TITLE_BAR_H and g_mouse_y < WIN0_Y + WIN0_H:
+                                        local_x = g_mouse_x - WIN0_X
+                                        local_y = g_mouse_y - (WIN0_Y + TITLE_BAR_H)
+                                        in_content = 1
+                                if active_win == 1 and ((g_minimize_states >> 1) & 1) == 0:
+                                    if g_mouse_x >= WIN1_X and g_mouse_x < WIN1_X + WIN1_W and g_mouse_y >= WIN1_Y + TITLE_BAR_H and g_mouse_y < WIN1_Y + WIN1_H:
+                                        local_x = g_mouse_x - WIN1_X
+                                        local_y = g_mouse_y - (WIN1_Y + TITLE_BAR_H)
+                                        in_content = 1
+                                if active_win == 2 and ((g_minimize_states >> 2) & 1) == 0:
+                                    if g_mouse_x >= WIN2_X and g_mouse_x < WIN2_X + WIN2_W and g_mouse_y >= WIN2_Y + TITLE_BAR_H and g_mouse_y < WIN2_Y + WIN2_H:
+                                        local_x = g_mouse_x - WIN2_X
+                                        local_y = g_mouse_y - (WIN2_Y + TITLE_BAR_H)
+                                        in_content = 1
 
                                 if in_content == 1:
                                     if active_win == 0:
@@ -3528,12 +3568,23 @@ fn spl_start():
                                         handle_browser_click(local_x, local_y)
                                     needs_redraw = 1
 
-                    # Button released — stop dragging
-                    if left_pressed == 0:
-                        if g_dragging != 0:
-                            g_dragging = 0
+                        # Button released — stop dragging
+                        if left_pressed == 0 and left_was == 1:
+                            if g_dragging != 0:
+                                val released_win = g_dragging - 1
+                                g_dragging = 0
+                                if released_win == 0:
+                                    serial_println("[WM] Mouse drag end win=0 x={WIN0_X} y={WIN0_Y}")
+                                if released_win == 1:
+                                    serial_println("[WM] Mouse drag end win=1 x={WIN1_X} y={WIN1_Y}")
+                                if released_win == 2:
+                                    serial_println("[WM] Mouse drag end win=2 x={WIN2_X} y={WIN2_Y}")
+                            else:
+                                serial_println("[WM] Mouse release x={g_mouse_x} y={g_mouse_y}")
 
-                    needs_redraw = 1
+                        needs_redraw = 1
+                        if left_pressed != left_was:
+                            mouse_drain_more = 0
 
         # Update cursor shape based on mouse position
         if g_mouse_initialized == 1:
@@ -3571,15 +3622,26 @@ fn spl_start():
                 serial_println("[WM] Window minimized to dock")
             needs_redraw = 1
 
-        # Close animation tick (6 frames = ~100ms)
+        # Close animation tick
         if g_close_active == 1:
-            g_close_progress = g_close_progress + 16
+            g_close_progress = g_close_progress + 34
             if g_close_progress >= 100:
                 g_close_progress = 100
                 g_close_active = 0
-                # Mark window as minimized (same as minimize for now)
-                g_minimize_states = g_minimize_states | (1 << g_close_win)
-                active_win = (active_win + 1) % 3
+                val closed_win = g_close_win
+                # Mark window as hidden/closed
+                g_minimize_states = g_minimize_states | (1 << closed_win)
+                # Cycle to next visible window
+                var next_w: u64 = (closed_win + 1) % 3
+                var csearch: u64 = 0
+                while csearch < 3:
+                    if ((g_minimize_states >> next_w) & 1) == 0:
+                        csearch = 3
+                    else:
+                        next_w = (next_w + 1) % 3
+                    csearch = csearch + 1
+                active_win = next_w
+                serial_println("[WM] Window closed win={closed_win}")
             needs_redraw = 1
 
         # Redraw if needed
@@ -3587,6 +3649,8 @@ fn spl_start():
             draw_desktop(active_win, theme)
             needs_redraw = 0
             idle_count = 0
+            if animating == 0 and g_minimize_active == 0 and g_close_active == 0:
+                serial_println("[WM] Frame settled active={active_win} mx={g_mouse_x} my={g_mouse_y}")
 
         anim_frame = anim_frame + 1
         g_frame_count = g_frame_count + 1

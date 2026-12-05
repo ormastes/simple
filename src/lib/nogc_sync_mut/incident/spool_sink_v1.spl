@@ -1,0 +1,58 @@
+"""Spool-backed IncidentSinkV1 (plan §9).
+
+Delegates emission to OccurrenceStoreV1 without ever blocking or crashing the
+observed target on IO or quota errors; records explicit drop/error counters.
+"""
+
+use std.common.incident.model_v1.{
+    IncidentCountV1, IncidentEmitOutcomeV1, IncidentRecordV1, IncidentSinkV1
+}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{
+    OccurrenceStoreConfigV1, OccurrenceStoreV1, SpoolStatsV1
+}
+
+pub class SpoolIncidentSinkV1:
+    store: OccurrenceStoreV1
+    recorded_count: IncidentCountV1
+    last_error_text: text
+
+    static fn open(config: OccurrenceStoreConfigV1) -> SpoolIncidentSinkV1:
+        SpoolIncidentSinkV1(
+            store: OccurrenceStoreV1.open(config),
+            recorded_count: IncidentCountV1(value: 0),
+            last_error_text: ""
+        )
+
+    static fn default_at(spool_dir: text) -> SpoolIncidentSinkV1:
+        SpoolIncidentSinkV1(
+            store: OccurrenceStoreV1.default_at(spool_dir),
+            recorded_count: IncidentCountV1(value: 0),
+            last_error_text: ""
+        )
+
+    fn recorded() -> IncidentCountV1:
+        self.recorded_count
+
+    fn dropped_count() -> IncidentCountV1:
+        self.store.dropped_count
+
+    fn write_errors() -> IncidentCountV1:
+        self.store.write_errors
+
+    fn last_error() -> text:
+        self.last_error_text
+
+    fn stats() -> SpoolStatsV1:
+        self.store.spool_stats_readonly()
+
+impl IncidentSinkV1 for SpoolIncidentSinkV1:
+    me emit(record: IncidentRecordV1) -> IncidentEmitOutcomeV1:
+        match self.store.write_occurrence(record):
+            case Ok(_outcome):
+                self.recorded_count = IncidentCountV1(value: self.recorded_count.value + 1)
+                IncidentEmitOutcomeV1.Recorded
+            case Err(reason):
+                self.last_error_text = reason
+                IncidentEmitOutcomeV1.Dropped(reason: reason)
+
+export SpoolIncidentSinkV1

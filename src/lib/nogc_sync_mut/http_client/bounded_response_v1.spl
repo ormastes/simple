@@ -1,66 +1,106 @@
-# Strict finite HTTP/1.1 response framing for a single native SDN RPC.
+# Strict finite HTTP/1.1 response framing for a single response.
 # No chunked/compressed bodies, redirects, duplicate headers or pipelining.
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.string_core.{char_from_code_inline, str_to_lower}
 
 pub val BOUNDED_HTTP_HEADER_LIMIT_V1: i64 = 16384
 pub val BOUNDED_HTTP_BODY_LIMIT_V1: i64 = 3 * 1024 * 1024
+pub val BOUNDED_HTTP_ARTIFACT_LENGTH_LIMIT_V1: i64 = 1099511627776
 
 pub fn bounded_http_response_length_v1(header: text, max_body: i64) -> Result<i64, text>:
+    bounded_http_response_length_for_media_v1(header, max_body, "application/sdn")
+
+fn bounded_http_response_length_for_media_v1(header: text, max_body: i64, required_media_type: text) -> Result<i64, text>:
     if max_body < 0 or max_body > BOUNDED_HTTP_BODY_LIMIT_V1: return Err("http_body_limit")
-    if header.len() > BOUNDED_HTTP_HEADER_LIMIT_V1 or not header.ends_with("\r\n\r\n"):
+    _bounded_http_response_length_for_media_limit_v1(header, max_body, required_media_type)
+
+# Artifact-only framing admits large declared lengths without buffering bodies.
+# The caller supplies the exact length from authenticated artifact metadata.
+# This does not alter the existing metadata/body-buffering cap above.
+@allow(primitive_api) # reason: exact authenticated artifact length, operator byte ceiling and parsed Content-Length are HTTP wire byte counts
+pub fn bounded_http_artifact_response_length_v1(header: text, expected_length: i64, max_artifact: i64) -> Result<i64, text>:
+    _bounded_http_artifact_bounds_v1(expected_length, max_artifact)?
+    val declared = _bounded_http_response_length_for_media_limit_v1(header, max_artifact, "application/octet-stream")?
+    if declared != expected_length: return Err("http_artifact_length_mismatch")
+    Ok(declared)
+
+fn _bounded_http_artifact_bounds_v1(expected_length: i64, max_artifact: i64) -> Result<(), text>:
+    if expected_length < 0 or max_artifact < 0 or max_artifact > BOUNDED_HTTP_ARTIFACT_LENGTH_LIMIT_V1 or expected_length > max_artifact:
+        return Err("http_artifact_length_limit")
+    Ok(())
+
+fn _bounded_http_response_length_for_media_limit_v1(header: text, max_body: i64, required_media_type: text) -> Result<i64, text>:
+    if max_body < 0: return Err("http_body_limit")
+    if header.byte_len() > BOUNDED_HTTP_HEADER_LIMIT_V1 or not header.ends_with("\r\n\r\n"):
         return Err("http_header_invalid")
-    for byte in header.bytes():
+    for offset in 0..header.byte_len():
+        val byte = header.byte_at(offset)
         if byte != 9 and byte != 10 and byte != 13 and (byte < 32 or byte > 126):
             return Err("http_header_invalid")
     val lines = header.substring(0, header.byte_len() - 4).split("\r\n")
     if lines.len() < 2 or lines.len() > 65: return Err("http_header_invalid")
     for line in lines:
-        for byte in line.bytes():
+        for offset in 0..line.byte_len():
+            val byte = line.byte_at(offset)
             if byte == 10 or byte == 13: return Err("http_header_invalid")
     if not lines[0].starts_with("HTTP/1.1 200 "): return Err("http_status_refused")
     var seen: Dict<text, bool> = {}
     var length: i64 = -1
     var close = false
-    var sdn = false
+    var media_matches = false
     var index = 1
     while index < lines.len():
         val line = lines[index]
         val colon = line.index_of(":")
         if colon <= 0 or colon > 64: return Err("http_header_invalid")
-        val name = line.substring(0, colon).lower()
-        for ch in name.bytes():
+        val name = str_to_lower(line.substring(0, colon))
+        for offset in 0..name.byte_len():
+            val ch = name.byte_at(offset)
             if not ((ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 45):
                 return Err("http_header_invalid")
         if seen.contains_key(name): return Err("http_duplicate_header")
         seen[name] = true
         val value = line.substring(colon + 1).trim()
         if name == "content-length":
-            if value == "" or (value.len() > 1 and value.starts_with("0")):
+            if value == "" or (value.byte_len() > 1 and value.starts_with("0")):
                 return Err("http_content_length_invalid")
             length = 0
-            for ch in value.bytes():
+            for offset in 0..value.byte_len():
+                val ch = value.byte_at(offset)
                 if ch < 48 or ch > 57: return Err("http_content_length_invalid")
                 val digit = (ch as i64) - 48
                 if digit > max_body or length > (max_body - digit) / 10:
                     return Err("http_body_limit")
                 length = length * 10 + digit
-        elif name == "connection": close = value.lower() == "close"
-        elif name == "content-type": sdn = value.lower() == "application/sdn"
+        elif name == "connection": close = str_to_lower(value) == "close"
+        elif name == "content-type":
+            val media = str_to_lower(value)
+            media_matches = media == required_media_type
+            # GitHub REST metadata explicitly opts into its JSON representation.
+            # Do not relax media matching for SDN or arbitrary package bytes.
+            if required_media_type == "application/vnd.github+json":
+                media_matches = media_matches or media == "application/vnd.github+json; charset=utf-8" or
+                    media == "application/json" or media == "application/json; charset=utf-8"
         elif name == "transfer-encoding" or name == "content-encoding" or name == "location":
             return Err("http_framing_refused")
         index = index + 1
-    if length < 0 or not close or not sdn: return Err("http_framing_required")
+    if length < 0 or not close or not media_matches: return Err("http_framing_required")
     Ok(length)
 
 pub class BoundedHttpReadV1:
     max_body: i64
+    required_media_type: text
     bytes: [u8]
     scan_at: i64
     header_length: i64
     expected_length: i64
 
     static fn create(max_body: i64) -> BoundedHttpReadV1:
-        BoundedHttpReadV1(max_body: max_body, bytes: [], scan_at: 0,
+        BoundedHttpReadV1.create_for_media(max_body, "application/sdn")
+
+    # @allow(primitive_api) reason: The response parser consumes its wire body limit in bytes from the transport.
+    static fn create_for_media(max_body: i64, media_type: text) -> BoundedHttpReadV1:
+        BoundedHttpReadV1(max_body: max_body, required_media_type: media_type, bytes: [], scan_at: 0,
             header_length: -1, expected_length: -1)
 
     fn read_limit() -> i64:
@@ -77,7 +117,9 @@ pub class BoundedHttpReadV1:
             return Err("http_body_limit")
         val limit = BOUNDED_HTTP_HEADER_LIMIT_V1 + self.max_body + 1
         if chunk.len() > limit - self.bytes.len(): return Err("http_wire_limit")
-        for byte in chunk: self.bytes.push(byte)
+        var buffered = self.bytes
+        for byte in chunk: buffered.push(byte)
+        self.bytes = buffered
         if self.header_length < 0:
             while self.scan_at + 3 < self.bytes.len():
                 val at = self.scan_at
@@ -86,10 +128,9 @@ pub class BoundedHttpReadV1:
                         self.bytes[at + 2] == 13u8 and self.bytes[at + 3] == 10u8):
                     self.header_length = at + 4
                     if self.header_length > BOUNDED_HTTP_HEADER_LIMIT_V1: return Err("http_header_limit")
-                    var head: [u8] = []
-                    for index in 0..self.header_length: head.push(self.bytes[index])
-                    val header = validated_utf8_bytes_to_text_linear(head)?
-                    self.expected_length = self.header_length + bounded_http_response_length_v1(header, self.max_body)?
+                    val header = _bounded_http_ascii_header(self.bytes, self.header_length)?
+                    val body_length = bounded_http_response_length_for_media_v1(header, self.max_body, self.required_media_type)?
+                    self.expected_length = self.header_length + body_length
                     break
             if self.header_length < 0 and self.bytes.len() >= BOUNDED_HTTP_HEADER_LIMIT_V1:
                 return Err("http_header_limit")
@@ -98,11 +139,25 @@ pub class BoundedHttpReadV1:
         Ok(())
 
     fn finish() -> Result<text, text>:
+        val payload = self.finish_bytes()?
+        validated_utf8_bytes_to_text_linear(payload)
+
+    fn finish_bytes() -> Result<[u8], text>:
         if self.header_length < 0 or self.bytes.len() != self.expected_length:
             return Err("http_truncated_response")
         var payload: [u8] = []
         for index in self.header_length..self.expected_length: payload.push(self.bytes[index])
-        validated_utf8_bytes_to_text_linear(payload)
+        Ok(payload)
+
+fn _bounded_http_ascii_header(bytes: [u8], length: i64) -> Result<text, text>:
+    var characters: [text] = []
+    for offset in 0..length:
+        val byte = bytes[offset] as i64
+        if byte != 9 and byte != 10 and byte != 13 and (byte < 32 or byte > 126):
+            return Err("http_header_invalid")
+        characters.push(char_from_code_inline(byte))
+    Ok(characters.join(""))
 
 export BOUNDED_HTTP_HEADER_LIMIT_V1, BOUNDED_HTTP_BODY_LIMIT_V1
+export BOUNDED_HTTP_ARTIFACT_LENGTH_LIMIT_V1, bounded_http_artifact_response_length_v1
 export bounded_http_response_length_v1, BoundedHttpReadV1

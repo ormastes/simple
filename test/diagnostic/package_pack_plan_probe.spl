@@ -1,0 +1,120 @@
+use app.pkg.pack.{_bind_package_pack_plan}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.manifest.{_bind_package_manifest}
+use app.pkg.pack_cli.{parse_package_pack_arguments, run_package_pack_command}
+use app.pkg.release_sidecar.{encode_packed_release_sidecar}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.sffi.system.{args_get}
+
+fn main() -> i64:
+    val args: [text] = args_get()
+    var index = 0
+    while index < args.len():
+        if args[index] == "--native-pack-fixture":
+            return run_package_pack_command(args[index + 1:], false)
+        index = index + 1
+    val target = "x86_64-pc-windows-msvc"
+    val fixture = _probe_pack_record(target, [_probe_pack_entry("lib/greeting/greeting.spl", 420)])
+    match _bind_package_pack_plan(fixture, 3, target):
+        case Ok(plan):
+            if plan.identity.name != "@ormastes/greeting" or plan.variant.host != target or plan.inputs.len() != 1:
+                print "FAIL pack plan did not bind the example package and target"
+                return 1
+            if plan.inputs[0].path != "lib/greeting/greeting.spl" or plan.inputs[0].mode != 420:
+                print "FAIL pack plan changed the declared payload or mode"
+                return 1
+            if not _probe_release_sidecar(plan.identity, plan.descriptor_record, target):
+                return 1
+        case Err(reason):
+            print "FAIL valid pack plan: {reason}"
+            return 1
+    val rejected = [_bind_package_pack_plan(fixture, 2, target), _bind_package_pack_plan(fixture, 3, "aarch64-apple-darwin"),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("Metadata/integrity.sdn", 420)]), 3, target),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("../greeting.spl", 420)]), 3, target),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("bin/greeting", 2048)]), 3, target)]
+    for verdict in rejected:
+        match verdict:
+            case Ok(_):
+                print "FAIL pack plan accepted an invalid target, count, path or mode"
+                return 1
+            case Err(_): ()
+    match parse_package_pack_arguments(["--plan=D:/fixture/pack.sdn", "--payload-root=D:/fixture/payload",
+            "--output=D:/fixture/greeting.spk", "--target=" + target, "--release-sidecar"]):
+        case Ok(options):
+            if options.target != target or options.output != "D:/fixture/greeting.spk" or not options.release_sidecar:
+                print "FAIL pack CLI changed the target or output filename"
+                return 1
+        case Err(reason):
+            print "FAIL valid pack CLI arguments: {reason}"
+            return 1
+    print "PASS package pack plans bind descriptor, target, payload, mode and output while refusing dangerous entries"
+    if not _probe_package_manifest_metadata():
+        return 1
+    0
+
+fn _probe_pack_record(target: text, entries: [SdnValue]) -> SdnValue:
+    val package = SdnValue.Dict({"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.official"),
+        "name": SdnValue.String("@ormastes/greeting"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")})
+    val archive = SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"),
+        "compression": SdnValue.String("gzip")})
+    val descriptor = SdnValue.Dict({"package": package, "archive": archive,
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String(target), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)}), "dependencies": SdnValue.Array([])})
+    SdnValue.Dict({"schema": SdnValue.String("simple-package-pack-plan/1"), "descriptor": descriptor, "entries": SdnValue.Array(entries)})
+
+fn _probe_pack_entry(path: text, mode: i64) -> SdnValue:
+    SdnValue.Dict({"path": SdnValue.String(path), "mode": SdnValue.Int(mode)})
+
+fn _probe_package_manifest_metadata() -> bool:
+    val name = SdnValue.String("@ormastes/greeting")
+    val version = SdnValue.String("1.0.0")
+    val flat = SdnValue.Dict({"name": name, "version": version})
+    val nested = SdnValue.Dict({"package": flat})
+    val both = SdnValue.Dict({"name": name, "version": version, "package": flat})
+    for source in [flat, nested, both]:
+        match _bind_package_manifest(source):
+            case Ok(manifest):
+                if manifest.name != "@ormastes/greeting" or manifest.version != "1.0.0":
+                    print "FAIL package manifest changed the registered publisher identity"
+                    return false
+            case Err(reason):
+                print "FAIL valid package manifest: {reason}"
+                return false
+    val conflicting = SdnValue.Dict({"name": name, "package": SdnValue.Dict({"name": SdnValue.String("@other/greeting")})})
+    match _bind_package_manifest(conflicting):
+        case Ok(_):
+            print "FAIL package manifest accepted conflicting scoped names"
+            return false
+        case Err(error):
+            if not error.contains("Conflicting package.sdn"):
+                print "FAIL conflicting manifest produced an unrelated error: {error}"
+                return false
+    print "PASS package manifest accepts flat and nested metadata and refuses conflicting publisher names"
+    true
+
+fn _probe_release_sidecar(identity: PackageDescriptorIdentity, descriptor: SdnValue, target: text) -> bool:
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val expected = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
+        "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String("@ormastes/greeting"),
+            "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}),
+        "artifacts": SdnValue.Array([SdnValue.Dict({"sha256": SdnValue.String(digest), "length": SdnValue.Int(125),
+            "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+            "platform": SdnValue.Dict({"host": SdnValue.String(target), "profile": SdnValue.String("release")}),
+            "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})]), "dependencies": SdnValue.Array([])})
+    match encode_packed_release_sidecar(identity, descriptor, digest, 125):
+        case Ok(source):
+            if source != sdn_encode_canonical(expected):
+                print "FAIL sidecar differs from the release identity, variant and exact archive binding"
+                return false
+        case Err(reason):
+            print "FAIL sidecar generation: {reason}"
+            return false
+    match encode_packed_release_sidecar(identity, SdnValue.Dict({}), digest, 125):
+        case Ok(_):
+            print "FAIL a missing dependency declaration was treated as dependency-free"
+            return false
+        case Err(_): ()
+    print "PASS release sidecar binds exact archive length, digest, variant and explicit dependencies"
+    true

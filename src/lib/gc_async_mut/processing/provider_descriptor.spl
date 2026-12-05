@@ -1,0 +1,81 @@
+"""Shared `provider_descriptor_v1` SDN parser and host-triple matching helpers.
+
+Pure data/logic over `std.common.processing.backend_provider_admission` and
+`std.gc_async_mut.processing.profile_dispatch`; never imports `src/app/**`.
+"""
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use std.gc_async_mut.processing.profile_dispatch.{PROCESSING_PROVIDER_ABI_VERSION}
+use std.nogc_sync_mut.platform.{host_os, host_arch}
+
+pub fn processing_provider_refuse(group: text, kind: text, detail: text) -> text:
+    "SPL-PROVIDER-ABI-001: " + kind + ": " + group + ": " + detail
+
+pub fn processing_provider_host_triple() -> text:
+    val arch = host_arch()
+    val os = host_os()
+    if os == "linux": return arch + "-unknown-linux-gnu"
+    if os == "macos": return arch + "-apple-darwin"
+    if os == "windows": return arch + "-pc-windows-gnu"
+    ""
+
+pub fn processing_provider_descriptor_path(stem: text, host_triple: text) -> text:
+    if host_triple == "x86_64-unknown-linux-gnu":
+        return "config/providers/" + stem + ".sdn"
+    "config/providers/" + stem + "." + host_triple + ".sdn"
+
+pub fn processing_parse_provider_descriptor_v1(source: text) -> Result<BackendProviderDescriptor, text>:
+    """Fail closed: any missing or mistyped field is an error."""
+    val parsed = parse(source)
+    if parsed.is_err(): return Err(parsed.unwrap_err())
+    val v = parsed.unwrap()
+    val schema = v.get("schema")
+    if not schema.? or schema.unwrap().as_str() != Some("provider_descriptor_v1"):
+        return Err("unknown schema")
+    val group = v.get("group")
+    val triple = v.get("host_triple")
+    val abi = v.get("abi_version")
+    val caps = v.get("capabilities")
+    if not group.is_some() or not triple.is_some() or not abi.is_some() or not caps.is_some():
+        return Err("missing field")
+    val g = group.unwrap().as_str()
+    val t = triple.unwrap().as_str()
+    val a = abi.unwrap().as_i64()
+    val arr = caps.unwrap().as_array()
+    if not g.is_some() or not t.is_some() or not a.is_some() or not arr.is_some():
+        return Err("mistyped field")
+    val items: [SdnValue] = arr.unwrap()
+    var out: [text] = []
+    var i = 0
+    while i < items.len():
+        val item: SdnValue = items[i]
+        val s: text? = item.as_str()
+        if val sv = s:
+            out.push(sv)
+        else:
+            return Err("mistyped capability")
+        i = i + 1
+    Ok(BackendProviderDescriptor(
+        group: g.unwrap(), abi_version: a.unwrap(),
+        host_triple: t.unwrap(), capabilities: out
+    ))
+
+pub fn processing_admit_provider_descriptor_v1(expected_group: text, source: text,
+        host_triple: text, required_caps: [text]) -> Result<BackendProviderDescriptor, text>:
+    val parsed = processing_parse_provider_descriptor_v1(source)
+    if parsed.is_err():
+        return Err(processing_provider_refuse(expected_group, "provider-invalid", parsed.unwrap_err()))
+    val d = parsed.unwrap()
+    if d.group != expected_group:
+        return Err(processing_provider_refuse(expected_group, "provider-not-selected", "descriptor group " + d.group))
+    val refusal = admit_backend_provider_abi(d, PROCESSING_PROVIDER_ABI_VERSION, host_triple, required_caps)
+    if refusal != "":
+        return Err(refusal)
+    Ok(d)
+
+export processing_provider_refuse, processing_provider_host_triple, processing_provider_descriptor_path
+export processing_parse_provider_descriptor_v1, processing_admit_provider_descriptor_v1

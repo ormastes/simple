@@ -1,0 +1,93 @@
+"""Typed U32 scan on the shared, leased Vulkan ring dispatcher."""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, ProcessingDbFilterU32Validation, processing_db_filter_u32_validate_plan
+}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, VULKAN_STRICT_SCAN_MAX_ROWS
+}
+
+struct ProcessingVulkanScanOutput:
+    device_uuid: text
+    driver_uuid: text
+    row_ids: [i64]
+    readback_bytes: u64
+    strict: bool
+
+enum ProcessingVulkanRingScanOutcome:
+    Rejected(text)
+    Pending(i64)
+    Unknown(i64)
+    Failed(text)
+    Completed(ProcessingVulkanScanOutput)
+
+fn processing_vulkan_scan_validate_plan(ir: ProcessingDbFilterU32Ir,
+        strict: bool) -> ProcessingDbFilterU32Validation:
+    val validation = processing_db_filter_u32_validate_plan(ir)
+    if validation.valid and strict and ir.values.len().to_i64() > VULKAN_STRICT_SCAN_MAX_ROWS:
+        return ProcessingDbFilterU32Validation(valid: false, reason: "vulkan-strict-scan-capacity")
+    validation
+
+fn _scan_key(strict: bool) -> ProcessingVulkanProgramKey:
+    if strict: ProcessingVulkanProgramKey.ScanStrict else: ProcessingVulkanProgramKey.Scan
+
+fn _scan_outcome(outcome: ProcessingVulkanRingDispatchOutcome) -> ProcessingVulkanRingScanOutcome:
+    match outcome:
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason):
+            ProcessingVulkanRingScanOutcome.Rejected(reason)
+        case ProcessingVulkanRingDispatchOutcome.Pending(token):
+            ProcessingVulkanRingScanOutcome.Pending(token)
+        case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+            ProcessingVulkanRingScanOutcome.Unknown(token)
+        case ProcessingVulkanRingDispatchOutcome.Failed(reason):
+            ProcessingVulkanRingScanOutcome.Failed(reason)
+        case ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(_):
+            ProcessingVulkanRingScanOutcome.Failed("vulkan-ring-scan-unexpected-program")
+        case ProcessingVulkanRingDispatchOutcome.Completed(output):
+            if output.operation == ProcessingVulkanProgramKey.Tile:
+                return ProcessingVulkanRingScanOutcome.Failed("vulkan-ring-scan-unexpected-program")
+            val strict = output.operation == ProcessingVulkanProgramKey.ScanStrict
+            var rows: [i64] = []
+            if strict:
+                for word in output.words:
+                    rows.push(word.to_i64())
+            else:
+                var index: i64 = 0
+                for word in output.words:
+                    if word > 1u32:
+                        return ProcessingVulkanRingScanOutcome.Failed("vulkan-ring-scan-invalid-mask")
+                    if word == 1u32:
+                        rows.push(index)
+                    index = index + 1
+            ProcessingVulkanRingScanOutcome.Completed(ProcessingVulkanScanOutput(
+                device_uuid: output.device_uuid, driver_uuid: output.driver_uuid, row_ids: rows,
+                readback_bytes: output.readback_bytes, strict: strict))
+
+class ProcessingVulkanRingScan:
+    dispatch: ProcessingVulkanRingDispatch
+
+    static fn open(strict: bool = false) -> ProcessingVulkanRingScan:
+        ProcessingVulkanRingScan(dispatch: ProcessingVulkanRingDispatch.open(_scan_key(strict)))
+
+    me prepare(expected_device_token: i64, strict: bool = false) -> Result<bool, text>:
+        self.dispatch.prepare(expected_device_token, _scan_key(strict))
+
+    me submit(ir: ProcessingDbFilterU32Ir, strict: bool = false) -> ProcessingVulkanRingScanOutcome:
+        val validation = processing_vulkan_scan_validate_plan(ir, strict)
+        if not validation.valid:
+            return ProcessingVulkanRingScanOutcome.Rejected(validation.reason)
+        val count = ir.values.len().to_i64()
+        if count == 0:
+            return ProcessingVulkanRingScanOutcome.Rejected("db-filter-input-empty")
+        val push = [count.to_u32(), ir.minimum, ir.maximum]
+        val capacity = if strict: count + 1 else: count
+        _scan_outcome(self.dispatch.submit(_scan_key(strict), ir.values, [], push, capacity, not strict))
+
+    me observe(token: i64) -> ProcessingVulkanRingScanOutcome:
+        _scan_outcome(self.dispatch.observe(token))
+
+    me shutdown() -> bool:
+        self.dispatch.shutdown()
+
+export ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
+export processing_vulkan_scan_validate_plan

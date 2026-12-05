@@ -1,0 +1,371 @@
+# Bounded 3-way SDN configuration solver (SCVN-C05).
+#
+# Merges disjoint preferences using scv_config_parse_v1 and strict SDN AST
+# inspection, enforces protected-policy monotonicity (flags and security
+# parameters cannot be weakened), and emits typed SolverConflictV1 records on
+# incompatible same-key edits or policy violations.
+#
+# Pure proposal adapter: host preflight and validation remain separate.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1, sdn_strict_limits_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.scv.scv_config_v1.{scv_config_parse_v1}
+use std.scv.scv_config_types_v1.{ScvConfigV1}
+use std.scv.solver_contract_v1.*
+use std.scv.solver_budget_v1.{solver_budget_host_v1, solver_budget_texts_v1}
+use std.scv.solver_host_v1.{solver_host_preflight_v1, solver_host_result_v1}
+
+pub struct ConfigSolveV1:
+    result: SolveResultV1
+    base: ScvConfigV1?
+    left: ScvConfigV1?
+    right: ScvConfigV1?
+    candidate: ScvConfigV1?
+    candidate_sdn: text
+    base_sdn: text
+    left_sdn: text
+    right_sdn: text
+
+fn _config_domain_supported_v1(domain: text) -> bool:
+    domain == "config.sdn" or domain == "configuration" or domain == "configuration_policy"
+
+fn _config_text_lt_v1(a: text, b: text) -> bool:
+    var i = 0
+    while i < a.byte_len() and i < b.byte_len():
+        if a.byte_at(i) != b.byte_at(i):
+            return a.byte_at(i) < b.byte_at(i)
+        i = i + 1
+    a.byte_len() < b.byte_len()
+
+fn _config_sorted_keys_v1(keys: [text]) -> [text]:
+    var out: [text] = []
+    for key in keys:
+        out.push(key)
+        var i = out.len() - 1
+        while i > 0 and _config_text_lt_v1(out[i], out[i - 1]):
+            val prev = out[i - 1]
+            out[i - 1] = out[i]
+            out[i] = prev
+            i = i - 1
+    out
+
+fn _sdn_value_equal_v1(a: SdnValue, b: SdnValue) -> bool:
+    sdn_encode_canonical(a) == sdn_encode_canonical(b)
+
+fn _sdn_array_contains_text_v1(items: [SdnValue], target: text) -> bool:
+    for item in items:
+        match item:
+            case String(s):
+                if s == target:
+                    return true
+            case _: ()
+    false
+
+fn _config_protected_false_flag_v1(key: text) -> bool:
+    (key == "allow_secure_downgrade" or
+        key == "record_private_transcripts" or
+        key == "llm_proposals" or
+        key == "mandatory_grammar_download" or
+        key == "nested_thread_pools" or
+        key == "scalar_timestamp_winner")
+
+fn _config_protected_true_flag_v1(key: text) -> bool:
+    (key == "verify_fast_matches" or
+        key == "retain_raw_copy" or
+        key == "deterministic_default" or
+        key == "keep_unpublished_roots" or
+        key == "budget_required" or
+        key == "lazy_constant_defaults")
+
+fn _config_protected_immutable_key_v1(key: text) -> bool:
+    (key == "providers_lock" or
+        key == "routes_file" or
+        key == "default_on_unknown_domain" or
+        key == "missing_required_provider" or
+        key == "ambiguous_route")
+
+fn _config_check_protected_v1(section: text, key: text, base_val: SdnValue, side_val: SdnValue) -> text:
+    if _config_protected_false_flag_v1(key):
+        match side_val:
+            case Bool(flag):
+                if flag:
+                    return "protected_policy_weakened:scv.{section}.{key}"
+            case _:
+                return "protected_policy_invalid_type:scv.{section}.{key}"
+    if _config_protected_true_flag_v1(key):
+        match side_val:
+            case Bool(flag):
+                if not flag:
+                    return "protected_policy_weakened:scv.{section}.{key}"
+            case _:
+                return "protected_policy_invalid_type:scv.{section}.{key}"
+    if key == "structural_delta_depth":
+        match side_val:
+            case Int(depth):
+                if depth != 0:
+                    return "protected_policy_weakened:scv.{section}.{key}"
+            case _:
+                return "protected_policy_invalid_type:scv.{section}.{key}"
+    if key == "durable_default":
+        match base_val:
+            case String(base_alg):
+                match side_val:
+                    case String(side_alg):
+                        if base_alg == "blake3_256" and side_alg != "blake3_256":
+                            return "protected_policy_weakened:scv.hashes.durable_default"
+                        if side_alg != "blake3_256" and side_alg != "sha256":
+                            return "protected_policy_weakened:scv.hashes.durable_default"
+                    case _:
+                        return "protected_policy_invalid_type:scv.hashes.durable_default"
+            case _: ()
+    if key == "secure_allowed":
+        match side_val:
+            case Array(items):
+                if items.len() == 0:
+                    return "protected_policy_weakened:scv.hashes.secure_allowed"
+                for item in items:
+                    match item:
+                        case String(alg):
+                            if alg != "blake3_256" and alg != "sha256":
+                                return "protected_policy_weakened:scv.hashes.secure_allowed"
+                        case _:
+                            return "protected_policy_invalid_type:scv.hashes.secure_allowed"
+                match base_val:
+                    case Array(base_items):
+                        if _sdn_array_contains_text_v1(base_items, "blake3_256") and not _sdn_array_contains_text_v1(items, "blake3_256"):
+                            return "protected_policy_weakened:scv.hashes.secure_allowed"
+                    case _: ()
+            case _:
+                return "protected_policy_invalid_type:scv.hashes.secure_allowed"
+    if key == "isolated_worker_memory_bytes":
+        match base_val:
+            case Int(base_mem):
+                match side_val:
+                    case Int(side_mem):
+                        if side_mem > base_mem or side_mem < 1:
+                            return "protected_policy_weakened:scv.solvers.isolated_worker_memory_bytes"
+                    case _:
+                        return "protected_policy_invalid_type:scv.solvers.isolated_worker_memory_bytes"
+            case _: ()
+    if _config_protected_immutable_key_v1(key):
+        if not _sdn_value_equal_v1(base_val, side_val):
+            return "protected_policy_weakened:scv.{section}.{key}"
+    ""
+
+fn _extract_scv_sections_v1(sdn_text: text, limits: SdnStrictLimitsV1) -> Result<Dict<text, SdnValue>, text>:
+    val doc = match sdn_parse_strict_bytes_v1(sdn_text.bytes(), limits):
+        case Ok(d): d
+        case Err(issue): return Err(issue.code + ": line " + issue.line.to_text() + ": " + issue.message)
+    match doc.value:
+        case Dict(root):
+            if not root.contains_key("schema_version") or not root.contains_key("scv"):
+                return Err("missing_field: require schema_version and scv")
+            for k in root.keys():
+                if k != "schema_version" and k != "scv":
+                    return Err("unknown_field: root." + k)
+            match root["schema_version"]:
+                case Int(v):
+                    if v != 1:
+                        return Err("unsupported_schema_version: " + v.to_text())
+                case _:
+                    return Err("wrong_type: schema_version")
+            match root["scv"]:
+                case Dict(sections):
+                    Ok(sections)
+                case _:
+                    Err("wrong_type: scv")
+        case _:
+            Err("wrong_type: root")
+
+fn _encode_config_block_sdn_v1(sections: Dict<text, SdnValue>) -> text:
+    val order = ["topology", "hashes", "storage", "capture", "solvers", "database", "retention", "execution"]
+    var lines: [text] = ["schema_version: 1", "scv:"]
+    for section_name in order:
+        if sections.contains_key(section_name):
+            lines.push("    " + section_name + ":")
+            match sections[section_name]:
+                case Dict(fields):
+                    for key in _config_sorted_keys_v1(fields.keys()):
+                        val value = fields[key]
+                        match value:
+                            case Array(_):
+                                lines.push("        " + key + " = " + sdn_encode_canonical(value))
+                            case _:
+                                lines.push("        " + key + ": " + sdn_encode_canonical(value))
+                case _: ()
+    lines.join("\n") + "\n"
+
+fn _config_refusal_v1(request: SolveRequestV1, policy: SolverHostPolicyV1, status: text,
+        conflicts: [SolverConflictV1], work: i64, retained: i64,
+        base_cfg: ScvConfigV1?, left_cfg: ScvConfigV1?, right_cfg: ScvConfigV1?,
+        base_sdn: text, left_sdn: text, right_sdn: text) -> ConfigSolveV1:
+    ConfigSolveV1(
+        result: solver_host_result_v1(request, policy, status, None, conflicts, work, retained),
+        base: base_cfg,
+        left: left_cfg,
+        right: right_cfg,
+        candidate: None,
+        candidate_sdn: "",
+        base_sdn: base_sdn,
+        left_sdn: left_sdn,
+        right_sdn: right_sdn
+    )
+
+pub fn solve_config_v1(request: SolveRequestV1, policy: SolverHostPolicyV1,
+        base_sdn: text, left_sdn: text, right_sdn: text) -> ConfigSolveV1:
+    var budget = solver_budget_host_v1(request, policy)
+    budget = solver_budget_texts_v1(budget, [base_sdn, left_sdn, right_sdn])
+    val retained = budget.spent
+    val work = budget.spent
+    val domain = request.binding.domain
+    var refusal = "resource_limited"
+    if not _config_domain_supported_v1(domain):
+        refusal = "unsupported"
+    elif not budget.limited:
+        refusal = solver_host_preflight_v1(request, policy, domain, work, retained)
+    if request.cancelled:
+        refusal = "cancelled"
+    if refusal != "":
+        return _config_refusal_v1(request, policy, refusal, [], work, retained,
+            None, None, None, base_sdn, left_sdn, right_sdn)
+
+    val base_digest = sha256_u8_hex(base_sdn.bytes())
+    val left_digest = sha256_u8_hex(left_sdn.bytes())
+    val right_digest = sha256_u8_hex(right_sdn.bytes())
+    val binding = request.binding
+    if (binding.base_model_id != base_digest or
+        binding.left_model_id != left_digest or
+        binding.right_model_id != right_digest or
+        binding.expected_root != base_digest):
+        return _config_refusal_v1(request, policy, "failed", [], work, retained,
+            None, None, None, base_sdn, left_sdn, right_sdn)
+
+    val limits = sdn_strict_limits_v1()
+    val input_key = solver_result_key_v1(request, policy)
+
+    val base_cfg = match scv_config_parse_v1(base_sdn.bytes(), limits):
+        case Ok(cfg): cfg
+        case Err(reason):
+            val c = SolverConflictV1(domain: domain, code: "CONFIG_BASE_INVALID", subject: reason, input_key: input_key)
+            return _config_refusal_v1(request, policy, "failed", [c], work, retained,
+                None, None, None, base_sdn, left_sdn, right_sdn)
+
+    val base_sections = base_cfg.settings
+    val left_cfg_opt: ScvConfigV1? = if left_digest == base_digest: Some(base_cfg) else: None
+    val right_cfg_opt: ScvConfigV1? = if right_digest == base_digest: Some(base_cfg) else: None
+
+    var conflicts: [SolverConflictV1] = []
+    var left_sections: Dict<text, SdnValue> = {}
+    var right_sections: Dict<text, SdnValue> = {}
+    if left_digest == base_digest:
+        left_sections = base_sections
+    else:
+        match _extract_scv_sections_v1(left_sdn, limits):
+            case Ok(sec): left_sections = sec
+            case Err(reason):
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_PARSE_ERROR", subject: "left:" + reason, input_key: input_key))
+    if right_digest == base_digest:
+        right_sections = base_sections
+    elif right_digest == left_digest and conflicts.len() == 0:
+        right_sections = left_sections
+    else:
+        match _extract_scv_sections_v1(right_sdn, limits):
+            case Ok(sec): right_sections = sec
+            case Err(reason):
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_PARSE_ERROR", subject: "right:" + reason, input_key: input_key))
+
+    if conflicts.len() > 0:
+        return _config_refusal_v1(request, policy, "conflicted", conflicts, work, retained,
+            Some(base_cfg), left_cfg_opt, right_cfg_opt, base_sdn, left_sdn, right_sdn)
+
+    # Check structural section parity and perform bounded 3-way field merge.
+    for s_key in left_sections.keys():
+        if not base_sections.contains_key(s_key):
+            conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_UNKNOWN_SECTION", subject: "scv." + s_key, input_key: input_key))
+    for s_key in right_sections.keys():
+        if not base_sections.contains_key(s_key):
+            conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_UNKNOWN_SECTION", subject: "scv." + s_key, input_key: input_key))
+
+    var merged_sections: Dict<text, SdnValue> = {}
+    val section_names = _config_sorted_keys_v1(base_sections.keys())
+    for section_name in section_names:
+        if not left_sections.contains_key(section_name) or not right_sections.contains_key(section_name):
+            conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_MISSING_SECTION", subject: "scv." + section_name, input_key: input_key))
+            continue
+        var base_fields: Dict<text, SdnValue> = {}
+        var left_fields: Dict<text, SdnValue> = {}
+        var right_fields: Dict<text, SdnValue> = {}
+        var section_valid = true
+        match base_sections[section_name]:
+            case Dict(d): base_fields = d
+            case _: section_valid = false
+        match left_sections[section_name]:
+            case Dict(d): left_fields = d
+            case _: section_valid = false
+        match right_sections[section_name]:
+            case Dict(d): right_fields = d
+            case _: section_valid = false
+        if not section_valid:
+            conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_SCHEMA_CONFLICT", subject: "scv." + section_name, input_key: input_key))
+            continue
+
+        for lk in left_fields.keys():
+            if not base_fields.contains_key(lk):
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_UNKNOWN_KEY", subject: "scv." + section_name + "." + lk, input_key: input_key))
+        for rk in right_fields.keys():
+            if not base_fields.contains_key(rk):
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_UNKNOWN_KEY", subject: "scv." + section_name + "." + rk, input_key: input_key))
+
+        var merged_fields: Dict<text, SdnValue> = {}
+        for key in _config_sorted_keys_v1(base_fields.keys()):
+            val base_val = base_fields[key]
+            if not left_fields.contains_key(key) or not right_fields.contains_key(key):
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_MISSING_KEY", subject: "scv." + section_name + "." + key, input_key: input_key))
+                continue
+            val left_val = left_fields[key]
+            val right_val = right_fields[key]
+
+            val left_violation = _config_check_protected_v1(section_name, key, base_val, left_val)
+            if left_violation != "":
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_POLICY_DOWNGRADE", subject: left_violation, input_key: input_key))
+            val right_violation = _config_check_protected_v1(section_name, key, base_val, right_val)
+            if right_violation != "":
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_POLICY_DOWNGRADE", subject: right_violation, input_key: input_key))
+
+            if _sdn_value_equal_v1(left_val, right_val):
+                merged_fields[key] = left_val
+            elif _sdn_value_equal_v1(left_val, base_val):
+                merged_fields[key] = right_val
+            elif _sdn_value_equal_v1(right_val, base_val):
+                merged_fields[key] = left_val
+            else:
+                conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_KEY_CONFLICT", subject: "scv." + section_name + "." + key, input_key: input_key))
+        merged_sections[section_name] = SdnValue.Dict(merged_fields)
+
+    if conflicts.len() > 0:
+        return _config_refusal_v1(request, policy, "conflicted", conflicts, work, retained,
+            Some(base_cfg), left_cfg_opt, right_cfg_opt, base_sdn, left_sdn, right_sdn)
+
+    val candidate_sdn = _encode_config_block_sdn_v1(merged_sections)
+    match scv_config_parse_v1(candidate_sdn.bytes(), limits):
+        case Err(reason):
+            conflicts.push(SolverConflictV1(domain: domain, code: "CONFIG_SCHEMA_CONFLICT", subject: reason, input_key: input_key))
+            _config_refusal_v1(request, policy, "conflicted", conflicts, work, retained,
+                Some(base_cfg), left_cfg_opt, right_cfg_opt, base_sdn, left_sdn, right_sdn)
+        case Ok(candidate_cfg):
+            ConfigSolveV1(
+                result: solver_host_result_v1(request, policy, "proposed", Some(candidate_cfg.source_sha256), [], work, retained),
+                base: Some(base_cfg),
+                left: left_cfg_opt,
+                right: right_cfg_opt,
+                candidate: Some(candidate_cfg),
+                candidate_sdn: candidate_sdn,
+                base_sdn: base_sdn,
+                left_sdn: left_sdn,
+                right_sdn: right_sdn
+            )
+
+export ConfigSolveV1, solve_config_v1

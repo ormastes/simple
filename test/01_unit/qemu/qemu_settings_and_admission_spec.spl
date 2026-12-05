@@ -1,0 +1,95 @@
+# QEMU Settings, Storage Root, Host Admission, and Harness Contracts
+#
+# Host-runnable unit spec covering `scripts/qemu/` wrappers without invoking
+# real QEMU guests or downloading VM media.
+#
+# @cover scripts/qemu/simple-big-storage-root.shs 80%
+# @cover scripts/qemu/simple-qemu-settings.shs 80%
+# @cover scripts/qemu/simple-qemu-host-admission.shs 70%
+# @cover scripts/qemu/check_simpleos_rv64_db_server.shs 80%
+# @cover scripts/qemu/check_simpleos_arm64_clang_compile.shs 20%
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_read, file_write, dir_create_all, dir_remove_all, env_get_opt}
+
+fn _is_windows() -> bool:
+    val os_val = env_get_opt("OS") ?? ""
+    os_val.lower().contains("windows")
+
+fn _run_shell(cmd: text) -> (text, text, i64):
+    if _is_windows():
+        return process_run("C:\\Program Files\\Git\\bin\\bash.exe", ["-c", cmd])
+    process_run("sh", ["-c", cmd])
+
+describe "QEMU settings and storage root":
+    it "passes simple-qemu-settings.shs --self-test and supports Windows drive storage roots":
+        val script = (
+            "set -e\n"
+            + "bash scripts/qemu/simple-qemu-settings.shs --self-test\n"
+            + "SIMPLE_BIG_STORAGE_ROOT='D:/simple-big-store' bash scripts/qemu/simple-big-storage-root.shs --print | grep -qx 'simple_big_storage_root=D:/simple-big-store'\n"
+            + "if SIMPLE_BIG_STORAGE_ROOT='relative/bad' bash scripts/qemu/simple-big-storage-root.shs --print 2>/dev/null; then exit 91; fi\n"
+            + "if SIMPLE_BIG_STORAGE_ROOT='Z:/definitely_missing_drive_root/foo' bash scripts/qemu/simple-big-storage-root.shs --check 2>/dev/null; then exit 92; fi\n"
+            + "echo SETTINGS_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        expect(code).to_equal(0)
+        expect(out).to_contain("simple_qemu_settings_self_test=pass")
+        expect(out).to_contain("SETTINGS_OK")
+
+describe "QEMU host admission and harness gates":
+    it "rejects directory passed as --qemu-binary and admits valid fake QMP binary":
+        val tmp = "build/test_qemu_admission_unit"
+        dir_remove_all(tmp)
+        dir_create_all(tmp + "/fake_dir")
+        val fake_bin = tmp + "/fake-qemu.sh"
+        val fake_src = (
+            "#!/bin/sh\n"
+            + "if [ \"$1\" = --version ]; then echo 'QEMU emulator version 9.0.0 (unit)'; exit 0; fi\n"
+            + "if [ \"$1\" = -accel ] && [ \"$2\" = help ]; then printf 'Accelerators supported in QEMU binary:\\ntcg\\n'; exit 0; fi\n"
+            + "sed -n '1,2p' >/dev/null\n"
+            + "printf '{{\"QMP\":{{}}}}\\n{{\"return\":{{}}}}\\n{{\"return\":{{}}}}\\n'\n"
+        )
+        file_write(fake_bin, fake_src)
+
+        val script = (
+            "set -e\n"
+            + "chmod +x " + fake_bin + "\n"
+            + "host=$(bash scripts/qemu/simple-qemu-host-admission.shs --qemu-binary /no/such/qemu 2>/dev/null | sed -n 's/^detected_host=//p' || true)\n"
+            + "if bash scripts/qemu/simple-qemu-host-admission.shs --host \"$host\" --accelerator tcg --qemu-binary " + tmp + "/fake_dir >/dev/null 2>&1; then exit 92; fi\n"
+            + "out=$(bash scripts/qemu/simple-qemu-host-admission.shs --host \"$host\" --accelerator tcg --qemu-binary " + fake_bin + " --probe-seconds 2)\n"
+            + "echo \"$out\" | grep -qx 'accelerator_probe_status=pass'\n"
+            + "echo ADMISSION_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("ADMISSION_OK")
+
+    it "validates RV64 DB server artifact contract and rejects negative Content-Length":
+        val tmp = "build/test_qemu_rv64_db_unit"
+        dir_remove_all(tmp)
+        dir_create_all(tmp)
+        file_write(tmp + "/serial.log", "SimpleOS RV64\nNetwork service ready\n[http_baremetal] Listening on 0.0.0.0:8080\n")
+        file_write(tmp + "/db_query.log", "HTTP/1.1 200 OK\nContent-Length: 9\n\nOK CREATE\nHTTP/1.1 200 OK\nContent-Length: 9\n\nOK INSERT\nHTTP/1.1 200 OK\nContent-Length: 8\n\ncodex-41\n")
+
+        val bad_dir = tmp + "/bad"
+        dir_create_all(bad_dir)
+        file_write(bad_dir + "/serial.log", "SimpleOS RV64\nNetwork service ready\n[http_baremetal] Listening on 0.0.0.0:8080\n")
+        file_write(bad_dir + "/db_query.log", "HTTP/1.1 200 OK\nContent-Length: -1\nOK CREATE\nHTTP/1.1 200 OK\nOK INSERT\nHTTP/1.1 200 OK\ncodex-41\n")
+
+        val script = (
+            "set -e\n"
+            + "bash scripts/qemu/check_simpleos_rv64_db_server.shs --artifacts " + tmp + "\n"
+            + "if bash scripts/qemu/check_simpleos_rv64_db_server.shs --artifacts " + bad_dir + " >/dev/null 2>&1; then exit 93; fi\n"
+            + "echo DB_SERVER_GATE_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("DB_SERVER_GATE_OK")
+
+    it "enforces silent-build trace gate and failure-path zero-byte warning in arm64 clang script":
+        val body = file_read("scripts/qemu/check_simpleos_arm64_clang_compile.shs")
+        expect(body).to_contain("SIMPLE_COMPILER_PHASE_PROFILE")
+        expect(body).to_contain("WARNING: kernel build produced zero-byte log")
+        expect(body).to_contain("qemu_lineage_validate_compiler_bin")

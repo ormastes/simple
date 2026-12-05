@@ -17,6 +17,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.return_type_interface_v1.{ReturnTypeInterfaceTable}
 use compiler.common.diagnostics.span.{Span}
+use compiler.common.gpu_target_metadata.{GpuKernelLoweringCaps}
 use compiler.common.mir_target_context.{MirTargetContext}
 use compiler.common.native_layout_trace.{MirExternalLayoutTraceV1}
 use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitImplementation}
@@ -93,6 +94,9 @@ struct MirLowering:
     # rt_enum_payload on a payload-less variant), so a result local of such
     # a call must never be treated as a provably non-nil scalar.
     extern_fn_symbols: Dict<i64, bool>
+    # Handle of the config-selected alternative map (collection_site_alt_v1);
+    # -1 = not selected, extern_fn_symbols is the store. Default off.
+    extern_fn_symbols_alt: i64 = -1
     # Locals holding (a copy of) an extern call's result. Consulted by the
     # `== nil` scalar fold and by ensure_option_handle's static-Some path;
     # propagated through let/var copies like nil_locals.
@@ -119,7 +123,14 @@ struct MirLowering:
     errors: [MirError]
     current_module_id: text
     native_trait_layouts: [NativeTraitLayout]
+    native_trait_layout_indices: Dict<text, i64> = {}
     native_trait_implementations: [NativeTraitImplementation]
+    native_trait_impl_pair_indices: Dict<text, [i64]> = {}
+    native_trait_impl_concrete_indices: Dict<text, [i64]> = {}
+    native_trait_impl_indexed_len: i64 = 0
+    native_trait_cast_id_built_len: i64 = 0
+    native_trait_cast_id_first: Dict<i64, text> = {}
+    native_trait_cast_id_second: Dict<i64, text> = {}
     native_trait_thunks: [MirFunction]
     composite_layout_digests: Dict<text, text>
     composite_layout_owner_counts: Dict<text, i64>
@@ -346,6 +357,7 @@ struct MirLowering:
     # trait's canonical "{owner module}.{Trait}" identity: the implementing
     # type identities visible in this lowering (local module + providers).
     trait_impl_owners: Dict<text, [text]>
+    trait_impl_owner_seen: Dict<text, bool> = {}
     # "{trait identity}::{owner identity}::{method}" -> the impl method's
     # SymbolId in the ACTIVE module table (providers relocated). Module-local
     # SymbolIds: reset per module exactly like struct_method_syms.
@@ -460,6 +472,10 @@ struct MirLowering:
     # handle; this marker prevents later text lowering from treating that handle
     # as an ordinary numeric scalar and rendering its address again.
     tagged_text_locals: Dict<i64, bool>
+    # Compiler-created fresh strings (concat results, scalar renders,
+    # interpolation segments) that a consuming concat may free
+    # (emit_text_temp_free). bug=pure_simple_twin_string_temporaries_never_dropped_2026-12-01
+    fresh_text_temps: Dict<i64, bool>
     # bug=native_dict_get_text_if_val_double_decode_2026-11-06: locals holding
     # a `d.get(k)` text result that lower_dict_runtime_read ALREADY decoded
     # (rt_interp_cstr on a hit, flat nil 3 on a miss). HIR still says
@@ -587,6 +603,8 @@ struct MirLowering:
     current_has_vhdl_metadata: bool
     # Normalized @gpu target while lowering one function body.
     current_gpu_kernel_target: text
+    # Target-agnostic capability flags cached once per function body.
+    current_gpu_lowering_caps: GpuKernelLoweringCaps
     # True while lowering the body of a function declared `-> bool`.
     # lower_return_expr needs the DECLARED return type to put a bare `.?`
     # in bool position, and resolved_call_hir_return_type only answers for
@@ -747,6 +765,156 @@ struct MirLowering:
     # SIMPLE_MIR_VERIFY_LEVELS resolved once per lowering (id -> level).
     mir_advisory_levels: Dict<text, text> = {}
     mir_advisory_levels_loaded: bool = false
+    # Site-J free-on-exit (native_struct_arg_per_call_leak_2026-12-01): free a
+    # non-escaping struct parameter's entry copy before every Ret. Opt-in:
+    # only a backend whose struct Aggregate is an rt_alloc block (LLVM) may
+    # set it; CodegenPipeline (HIR-JIT/SMF) builds struct aggregates in stack
+    # slots (driver JIT mode's cranelift_codegen_adapter uses rt_alloc).
+    free_param_struct_copies: bool = false
+    # Returned-struct free (native_struct_arg_per_call_leak_2026-12-01, #13447):
+    # free the outer rt_alloc block of a provably fresh struct return when the
+    # caller drops the call statement or only field-reads a `val` binding.
+    # Opt-in: only AOT LLVM (struct Aggregate is an rt_alloc pointer;
+    # CodegenPipeline (HIR-JIT/SMF) uses stack slots; driver JIT mode's
+    # cranelift_codegen_adapter uses rt_alloc).
+    free_returned_structs: bool = false
+    fresh_struct_returns: Dict<text, text> = {}
+    # `fresh_struct_returns` members whose literal result holds inline value-struct
+    # literals only it owns: link name -> inner-free tree of field indices (rsf_tree_node_v1 words,
+    # every level; see compute_fresh_inner_fields_v1).
+    fresh_inner_fields: Dict<text, [i64]> = {}
+    # Functions whose every result is a fresh Result/Option around a fresh struct block:
+    # link name -> payload layout, and link name -> "Result" / "Option".
+    fresh_wrapped_returns: Dict<text, text> = {}
+    fresh_wrapped_enum: Dict<text, text> = {}
+    # wrapped link -> inline inner field indices solely held by the Ok/Some payload block
+    fresh_wrapped_inner: Dict<text, [i64]> = {}
+    # By-value struct parameters whose incoming block the callee never keeps (compute_entry_copy_params_v1):
+    # link name -> per-position param layout key ("" = not admitted). A fresh struct passed there
+    # (`f(g(x))`) is freed by the caller after the call.
+    entry_copy_params: Dict<text, [text]> = {}
+    # Literal-bound value-struct locals (`val p = Memo(.., inner: Inner(..))`, seed #14093 twin):
+    # set per module by compute_literal_lend_params_v1. `literal_lend_params` is `entry_copy_params`
+    # plus read-only-leaf borrows (link name -> per-position layout key, "" = not a lend position).
+    literal_struct_releases: bool = false
+    literal_lend_params: Dict<text, [text]> = {}
+    # Per function (scan_literal_struct_let_v1): admitted literal local sym -> layout key, and its
+    # planned lend count (confirmed at lowering through param_copy_lend_* like an entry copy).
+    literal_struct_release_syms: Dict<i64, text> = {}
+    literal_struct_lend_count: Dict<i64, i64> = {}
+    # Set per function (compute_struct_return_releases_v1): fresh call-argument temporaries may be freed.
+    arg_temp_enabled: bool = false
+    # Site-J entry copies lent bare to a copying parameter (#13963 twin, rsf_param_copy_exit_plan_v1):
+    # param symbol id -> planned lend count / lends confirmed by the plain call arm / layout key;
+    # a lend that lowered any other way marks the param bad and keeps its copy.
+    param_copy_lend_planned: Dict<i64, i64> = {}
+    param_copy_lend_confirmed: Dict<i64, i64> = {}
+    param_copy_lend_layout: Dict<i64, text> = {}
+    param_copy_lend_bad: Dict<i64, bool> = {}
+    last_plain_struct_call_name: text = ""
+    last_plain_struct_call_local: i64 = -1
+    # Parameter bound to a local (`val x = m`, seed #14205 / #14228 twin), per function:
+    # `param_copy_bind_lets` = planned bind Let sym -> entry-copy param sym (each confirmed at lowering
+    # into `param_copy_lend_confirmed[param]`); `literal_bind_params` = admitted bound local `x` -> param
+    # sym (released like a literal local once its Let is confirmed to have copied);
+    # `last_struct_value_copy_local` = the local `maybe_copy_struct_value` last materialised.
+    param_copy_bind_lets: Dict<i64, i64> = {}
+    literal_bind_params: Dict<i64, i64> = {}
+    # By-value struct parameters whose entry copy the returned array literal MOVES (seed `array_param_moves`).
+    array_literal_move_syms: Dict<i64, bool> = {}
+    # Fresh arrays of structs released when they die (seed #14275 twin): `fresh_array_returns` link -> element
+    # layout (every result is a literal of owned value-struct elements); per function `array_release_syms`
+    # sid -> 0 buffer only (class elements) / 1 literal of value structs (elements freed only when lowering
+    # confirms every element is owned, `array_lit_owned`) / 2 plain fresh-array call; `array_release_owned`
+    # = registered sid -> elements freed with the buffer.
+    fresh_array_returns: Dict<text, text> = {}
+    array_release_syms: Dict<i64, i64> = {}
+    array_release_owned: Dict<i64, bool> = {}
+    array_lit_owned: Dict<i64, bool> = {}
+    # fresh-array literal sym -> inner-free tree every element holds alone (freed under each element block)
+    array_release_inner_syms: Dict<i64, [i64]> = {}
+    last_struct_value_copy_local: i64 = -1
+    returned_struct_release_syms: Dict<i64, bool> = {}
+    returned_struct_bound_locals: Dict<i64, i64> = {}
+    # release syms whose callee has fresh_inner_fields (or whose literal has inline inner literals) and
+    # whose every mention is a scalar field chain: sym id -> inner-free tree (rsf_tree_node_v1 words)
+    # freed with the outer block. The fresh_inner_fields / fresh_wrapped_inner plans use the same tree.
+    returned_struct_inner_syms: Dict<i64, [i64]> = {}
+    # release syms holding a wrapped call result: sym -> "Result" / "Option"
+    returned_struct_wrapped_syms: Dict<i64, text> = {}
+    returned_struct_release_frames: [[i64]] = []
+    # Literal-bound object release (todo 611, slice 1): free the outer rt_alloc
+    # block of `val p = Pt(..)` / `val s = Sv(..)` when every other mention of
+    # the local is a field chain. Opt-in: only the Cranelift JIT lane
+    # (cranelift_codegen_adapter builds a struct Aggregate with rt_alloc).
+    # doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md
+    free_literal_object_locals: bool = false
+    # set per module by compute_fresh_struct_returns_v1 (verification capture,
+    # AOP advice or mocks present): no literal-object release in that module.
+    literal_object_release_blocked: bool = false
+    literal_object_release_syms: Dict<i64, bool> = {}
+    # dest local of the Aggregate(Struct) most recently emitted by
+    # lower_struct_construct_core; -1 when the last construction was not one.
+    last_literal_object_local: i64 = -1
+    # Slice 5 (todo 611): release sym -> field names whose class literal it
+    # owns (scan), and the fields of the last construction that stored a
+    # nested literal's own Aggregate(Struct) dest raw (lowering confirmation).
+    literal_object_owned_field_plan: Dict<i64, [text]> = {}
+    last_literal_object_owned_indices: [i64] = []
+    last_literal_object_owned_names: [text] = []
+    # Slice 2 (todo 611): factory results and lends to borrowing callees.
+    # link name -> struct/class symbol id of every result (a fresh literal).
+    fresh_object_returns: Dict<text, i64> = {}
+    # link name -> per parameter: the struct/class symbol id when every mention
+    # of the parameter in the body is a field chain, else -1.
+    object_borrow_params: Dict<text, [i64]> = {}
+    # release syms bound to a factory call: sym -> factory link name
+    factory_object_release_syms: Dict<i64, text> = {}
+    # release syms with lends: sym -> number of lend sites the HIR scan counted,
+    # and the number the lowering confirmed through the plain direct call arm.
+    object_lend_expected: Dict<i64, i64> = {}
+    object_lend_confirmed: Dict<i64, i64> = {}
+    # release syms whose free was emitted on some edge / revoked before any.
+    object_release_emitted_syms: Dict<i64, bool> = {}
+    object_release_revoked_syms: Dict<i64, bool> = {}
+    # Aggregate(Struct) dests of the function being lowered, and the result
+    # symbol id when that function is in fresh_object_returns (else -1).
+    literal_object_dest_locals: Dict<i64, bool> = {}
+    current_fresh_object_symbol: i64 = -1
+    # loop_stack.len() when each release frame was pushed (break/continue).
+    returned_struct_release_frame_loops: [i64] = []
+    # Slice 3 (todo 611): method lends, transitive lends, forwarding factories.
+    # The direct call the InstanceMethod arm emitted last: callee link name,
+    # operand count (receiver included) and the receiver's symbol id when the
+    # receiver is a bare local (else -1). Consumed by the MethodCall dispatch.
+    last_plain_method_call_name: text = ""
+    last_plain_method_call_argc: i64 = -1
+    last_plain_method_call_receiver: i64 = -1
+    # link name -> flattened (symbol id, lend count) pairs: parameters and
+    # factory result locals whose summary entry relies on lends in that body.
+    object_borrow_proof_lends: Dict<text, [i64]> = {}
+    # those symbols for the function being lowered: an unconfirmed lend is a
+    # hard error, because callers already rely on the summary.
+    object_borrow_proof_syms: Dict<i64, bool> = {}
+    # object symbol of each locally released sym with counted lends, and the
+    # lends of that sym inside unreachable statement suffixes lower_block
+    # dropped (never lowered, so never confirmed; tolerated per symbol only).
+    object_lend_symbol: Dict<i64, i64> = {}
+    object_lend_skipped: Dict<i64, i64> = {}
+    # Slice 4 (todo 611): unbound temporaries and conditional/static/method factories.
+    # Unbound-temporary release enabled for the current function.
+    object_temp_enabled: bool = false
+    # Suppress temporary release for the immediate operand of `&` / `&mut`.
+    object_temp_suppress: bool = false
+    # LocalId.id -> struct/class symbol id for literal constructions in this fn.
+    plain_literal_object_symbols: Dict<i64, i64> = {}
+    # LocalId.id -> normalized link name for plain fresh-object factory calls.
+    plain_object_factory_locals: Dict<i64, text> = {}
+    # Normalized link name -> true for static/instance methods in fresh_object_returns.
+    fresh_object_method_links: Dict<text, bool> = {}
+    # Last plain direct call emitted by InstanceMethod or StaticMethod.
+    last_plain_method_factory_name: text = ""
+    last_plain_method_factory_local: i64 = -1
     # E-MATCH-NONEXHAUSTIVE-VALUE (35.semantics/value_match_exhaustiveness):
     # mode ("" = not yet resolved), statement-position match keys (scrutinee
     # span) and already-reported keys. Accumulated per lowering; keys carry
@@ -781,6 +949,14 @@ struct MirLowering:
     # transport. Assigned once per module before the loop; NOT cleared after
     # (the next module's assignment is the reset -- sequential lowering only).
     lower_emit_fn_values: [HirFunction] = []
+    # Generic free fn per value-struct T (generic_struct_spec_v1.spl): armed per whole-module emission,
+    # `fn symbol|struct layout` -> spec number (-1 = refused), the clones and their link names.
+    generic_spec_active: bool = false
+    generic_spec_keys: Dict<text, i64> = {}
+    generic_spec_fns: [HirFunction] = []
+    generic_spec_call_names: [text] = []
+    # Clones may join fresh_struct_returns / fresh_array_returns (set once the fresh-return analysis ran in full).
+    generic_spec_fresh_ok: bool = false
     # Provider session index (provider_metadata.spl). A pure function of
     # the provider HIR list, built ONCE per lowering session (the first
     # lower_module call with that list) and then read-only until the list
@@ -797,6 +973,8 @@ struct MirLowering:
     # about to lower. An empty requested key never authorizes reuse.
     provider_session_content_key: text = ""
     provider_session_requested_key: text = ""
+    # Rebuilding invalidates the promotion proof for the read-only indexes.
+    provider_session_needs_promotion: bool = true
     # Index-aligned with provider_session_names: `mir_provider_function_name`
     # link table per provider, valid only where provider_session_links_ready.
     provider_session_links: [Dict<i64, text>] = []
@@ -1325,10 +1503,12 @@ impl MirLowering:
         -1
 
     fn symbol_is_reassignable(symbol_id: i64) -> bool:
-        """A `var` binding. Its presence bit would be copied once, at the
-        binding, but a test lowered before a reassignment in a loop body runs
-        again after it, so a `var` never carries one (closures capture by
-        value and cannot assign it)."""
+        """A `var` binding. A `var` bound through the Let copy path gets its
+        own bool presence slot that lower_assign_var rewrites on every
+        assignment. A `var` aliased straight to its initializer's local
+        (bind_local) has no such slot, so it must not keep that local's bit:
+        a test lowered before a reassignment in a loop body runs again after
+        it (closures capture by value and cannot assign it)."""
         if val info = self.symbols.get_symbol_raw(symbol_id):
             return info.is_mutable
         false

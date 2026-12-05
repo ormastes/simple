@@ -53,7 +53,9 @@ use common.ui.draw_ir.{
     draw_ir_text_styled_clipped
 }
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    Engine2dResolvedDrawIrImage,
     engine2d_draw_ir_adv_batch,
+    engine2d_draw_ir_adv_batch_owner_with_images,
     engine2d_draw_ir_adv_batch_with_images,
     engine2d_resolved_draw_ir_image
 }
@@ -152,6 +154,34 @@ describe "draw_ir_adv text decision outcomes":
         ])
         expect(outcome.2).to_equal((W as i64) * (H as i64))
         expect(outcome.0 + outcome.1).to_be_greater_than(0)
+
+    it "culls text wholly below or above the surface without a skip and still paints edge-straddling text":
+        val base = _run([draw_ir_text("t-in", 2, 2, "Ab", 0xffffffffu32)])
+        val culled = _run([
+            draw_ir_text("t-in", 2, 2, "Ab", 0xffffffffu32),
+            draw_ir_text("t-far-below", 2, H + 400, "Cd", 0xffffffffu32),
+            draw_ir_text("t-far-above", 2, -400, "Ef", 0xffffffffu32)
+        ])
+        # Off-surface runs count as rendered (no skip, so web consumers keep
+        # the frame) and leave every pixel unchanged.
+        expect(culled.0).to_equal(base.0 + 2)
+        expect(culled.1).to_equal(base.1)
+        expect(culled.3).to_equal(base.3)
+        # A culled clipped run leaves no clip behind for the next command.
+        val after = _run([
+            draw_ir_text_styled_clipped(
+                "t-far-clipped", 2, H + 400, "Gh", 0xffffffffu32, [],
+                draw_ir_rect_bounds(0, 0, 4, 4)),
+            draw_ir_rect("r-after", 20, 20, 8, 8, 0xffcc3344u32)
+        ])
+        expect(after.3[(24 * W + 24) as i64]).to_equal(0xffcc3344u32)
+        # A run whose box starts above the top edge keeps its visible ink.
+        val straddle = _run([draw_ir_text("t-straddle", 2, -6, "Ab", 0xffffffffu32)])
+        var ink: i64 = 0
+        for px in straddle.3:
+            if px != 0xff101010u32:
+                ink = ink + 1
+        expect(ink).to_be_greater_than(0)
 
 describe "draw_ir_adv styled-box decision outcomes":
     it "renders borders per side, radius, gradients, and background-image fallbacks":
@@ -1031,3 +1061,81 @@ describe "draw_ir_adv structural and non-rect command outcomes":
         val empty = _run([])
         expect(empty.0).to_equal(0)
         expect(empty.2).to_equal((W as i64) * (H as i64))
+
+describe "draw_ir_adv plain-text face isolation":
+    it "restores default face on empty font_identity across select_font_identity, same batch, frames, and vulkan":
+        var direct = Engine2D.create_with_backend(W, H, "cpu")
+        expect(direct.select_font_identity(MONO_IDENTITY)).to_equal(true)
+        expect(direct.selected_font_identity()).to_equal(MONO_IDENTITY)
+        expect(direct.select_font_identity("")).to_equal(false)
+        expect(direct.selected_font_identity()).to_equal("")
+        direct.shutdown()
+
+        val plain_cmd = draw_ir_text("t-plain-isolated", 4, 24, "Plain", 0xffffffffu32)
+        val custom_cmd = draw_ir_text_resolved_font(
+            "t-custom-mono", 4, 4, "Mono", 0xffffffffu32,
+            "mono", MONO_IDENTITY, [7, 7, 7, 7], 28, 12, 12)
+        val no_images: [Engine2dResolvedDrawIrImage] = []
+        val cfg = draw_ir_embedding_config("surface", "iso", 0, 0, W, H, 0, 1000, false)
+
+        val baseline = _run([plain_cmd])
+        val same_batch = _run([custom_cmd, plain_cmd])
+        expect(same_batch.0).to_equal(2)
+        expect(same_batch.2).to_equal((W as i64) * (H as i64))
+        var same_batch_diffs: i64 = 0
+        var y: i32 = 24
+        while y < H:
+            var x: i32 = 0
+            while x < W:
+                val idx = (y * W + x) as i64
+                if same_batch.3[idx] != baseline.3[idx]:
+                    same_batch_diffs = same_batch_diffs + 1
+                x = x + 1
+            y = y + 1
+        expect(same_batch_diffs).to_equal(0)
+
+        var frame_eng = Engine2D.create_with_backend(W, H, "cpu")
+        frame_eng.clear(0xff101010u32)
+        val frame1_batch = draw_ir_batch("iso-f1", DRAW_IR_BACKEND_CPU, cfg, [custom_cmd])
+        val frame1_owned = engine2d_draw_ir_adv_batch_owner_with_images(
+            frame_eng, frame1_batch, false, no_images)
+        var frame1_eng = frame1_owned.engine
+        expect(frame1_eng.selected_font_identity()).to_equal(MONO_IDENTITY)
+        frame1_eng.clear(0xff101010u32)
+        val frame2_batch = draw_ir_batch("iso-f2", DRAW_IR_BACKEND_CPU, cfg, [plain_cmd])
+        val frame2_owned = engine2d_draw_ir_adv_batch_owner_with_images(
+            frame1_eng, frame2_batch, false, no_images)
+        var frame2_eng = frame2_owned.engine
+        expect(frame2_eng.selected_font_identity()).to_equal("")
+        expect(frame2_owned.result.pixels.len()).to_equal(baseline.3.len())
+        var cross_frame_diffs: i64 = 0
+        var idx: i64 = 0
+        while idx < baseline.3.len():
+            if frame2_owned.result.pixels[idx] != baseline.3[idx]:
+                cross_frame_diffs = cross_frame_diffs + 1
+            idx = idx + 1
+        expect(cross_frame_diffs).to_equal(0)
+        frame2_eng.shutdown()
+
+        var vk_eng = Engine2D.create_with_backend(W, H, "vulkan")
+        if vk_eng.backend_name() == "vulkan":
+            vk_eng.clear(0xff101010u32)
+            val vk_f1 = engine2d_draw_ir_adv_batch_owner_with_images(
+                vk_eng, frame1_batch, true, no_images)
+            var vk_eng2 = vk_f1.engine
+            vk_eng2.clear(0xff101010u32)
+            val vk_f2 = engine2d_draw_ir_adv_batch_owner_with_images(
+                vk_eng2, frame2_batch, true, no_images)
+            var vk_eng_done = vk_f2.engine
+            expect(vk_eng_done.selected_font_identity()).to_equal("")
+            expect(vk_f2.result.pixels.len()).to_equal(baseline.3.len())
+            var vk_diffs: i64 = 0
+            var v_idx: i64 = 0
+            while v_idx < baseline.3.len():
+                if vk_f2.result.pixels[v_idx] != baseline.3[v_idx]:
+                    vk_diffs = vk_diffs + 1
+                v_idx = v_idx + 1
+            expect(vk_diffs).to_equal(0)
+            vk_eng_done.shutdown()
+        else:
+            vk_eng.shutdown()

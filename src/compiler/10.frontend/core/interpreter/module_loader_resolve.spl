@@ -69,10 +69,111 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 # scoped, since the whole premise of a caller-independent fast path is wrong.
 var _interp_module_cache: {text: text} = {}
 var _interp_module_uncached_count: i64 = 0
+var _simple_lib_cached_ready: bool = false
+var _simple_lib_cached: text = ""
+var _dir_list_cache: Dict<text, [text]> = {}
+var _dir_exists_cache: Dict<text, bool> = {}
+var _numbered_dir_cache: Dict<text, text> = {}
+var _segment_dirs_cache: Dict<text, [text]> = {}
+var _lib_seg_to_families: Dict<text, [text]> = {}
+var _lib_family_index_ready: bool = false
+var _lib_family_index_nonempty: bool = false
 
+val _LIB_FAMILIES: [text] = [
+    "nogc_async_mut",
+    "nogc_async_immut",
+    "nogc_sync_immut",
+    "nogc_sync_mut",
+    "common",
+    "gc_async_mut",
+    "gc_async_immut",
+    "gc_sync_mut",
+    "gc_sync_immut",
+    "nogc_async_mut_noalloc"
+]
+
+# Invalidation contract: `_interp_module_cache`, `_simple_lib_cached`, directory
+# listing caches, and `_lib_seg_to_families` live for one cache epoch. Code
+# that mutates `SIMPLE_LIB` or creates new `std.*`/`lib.*` files mid-process
+# MUST call `module_resolve_cache_reset()` (or `module_loader_init()`).
 pub fn module_resolve_cache_reset():
     _interp_module_cache = {}
     _interp_module_uncached_count = 0
+    _simple_lib_cached_ready = false
+    _simple_lib_cached = ""
+    _dir_list_cache = {}
+    _dir_exists_cache = {}
+    _numbered_dir_cache = {}
+    _segment_dirs_cache = {}
+    _lib_seg_to_families = {}
+    _lib_family_index_ready = false
+    _lib_family_index_nonempty = false
+
+fn _get_simple_lib_cached() -> text:
+    if not _simple_lib_cached_ready:
+        _simple_lib_cached = env_get_opt("SIMPLE_LIB") ?? ""
+        _simple_lib_cached_ready = true
+    _simple_lib_cached
+
+pub fn resolve_simple_lib_cached() -> text:
+    _get_simple_lib_cached()
+
+fn _dir_exists_cached(dir: text) -> bool:
+    if dir == "":
+        return false
+    if _dir_exists_cache.has(dir):
+        return _dir_exists_cache[dir]
+    val ok = dir_exists(dir)
+    _dir_exists_cache[dir] = ok
+    ok
+
+fn _dir_list_cached(dir: text) -> [text]:
+    if dir == "":
+        return []
+    if _dir_list_cache.has(dir):
+        return _dir_list_cache[dir]
+    if not _dir_exists_cached(dir):
+        val empty: [text] = []
+        _dir_list_cache[dir] = empty
+        return empty
+    val entries = dir_list_or_empty(dir)
+    _dir_list_cache[dir] = entries
+    entries
+
+fn _ensure_lib_family_index(lib_dir: text):
+    if _lib_family_index_ready:
+        return
+    _lib_family_index_ready = true
+    _lib_family_index_nonempty = false
+    if not _dir_exists_cached(lib_dir):
+        return
+    for fam in _LIB_FAMILIES:
+        val fam_dir = _sffi_path_join(lib_dir, fam)
+        val entries = _dir_list_cached(fam_dir)
+        for entry in entries:
+            var fams = if _lib_seg_to_families.has(entry): _lib_seg_to_families[entry] else: []
+            fams.push(fam)
+            _lib_seg_to_families[entry] = fams
+            _lib_family_index_nonempty = true
+
+fn _resolve_lib_families(lib_dir: text, lib_subpath: text) -> text:
+    if lib_dir == "src/lib":
+        _ensure_lib_family_index(lib_dir)
+        if _lib_family_index_nonempty:
+            val slash_pos = lib_subpath.index_of("/")
+            val top_seg = if slash_pos >= 0: lib_subpath.substring(0, slash_pos) else: lib_subpath
+            if not _lib_seg_to_families.has(top_seg):
+                return ""
+            for fam in _lib_seg_to_families[top_seg]:
+                val cand = _sffi_path_join(lib_dir, _sffi_path_join(fam, lib_subpath))
+                if file_exists(cand):
+                    return cand
+            return ""
+    for fam in _LIB_FAMILIES:
+        val cand = _sffi_path_join(lib_dir, _sffi_path_join(fam, lib_subpath))
+        if file_exists(cand):
+            return cand
+    ""
 
 fn module_resolve_uncached_count() -> i64:
     _interp_module_uncached_count
@@ -85,7 +186,7 @@ fn resolve_module_path(module_name: text, current_file: text) -> text:
     # entry (interp_module_resolve_cache_key_collision_2026-09-20). Prefixing
     # with module_name's length pins the split point unambiguously, so no
     # separator choice can be smuggled across the boundary by either operand.
-    val cache_key = module_name.len().to_text() + ":" + module_name + "|" + current_file
+    val cache_key = module_name.byte_len().to_text() + ":" + module_name + "|" + current_file
     if _interp_module_cache.has(cache_key):
         return _interp_module_cache[cache_key] ?? ""
     _interp_module_uncached_count = _interp_module_uncached_count + 1
@@ -166,7 +267,7 @@ pub fn unit_library_root_from_simple_lib(simple_lib: text) -> text:
 fn _unit_library_root_auto() -> text:
     if file_exists("src/unit"):
         return "src/unit"
-    unit_library_root_from_simple_lib(env_get_opt("SIMPLE_LIB") ?? "")
+    unit_library_root_from_simple_lib(_get_simple_lib_cached())
 
 pub fn unit_library_root_get() -> text:
     """Existing unit library root, or "" when it cannot be found."""
@@ -306,8 +407,8 @@ fn _resolve_module_path_uncached(module_name: text, current_file: text) -> text:
     if file_exists(local_path):
         return local_path
 
-    # 2. SIMPLE_LIB environment variable
-    val simple_lib = env_get_opt("SIMPLE_LIB") ?? ""
+    # 2. SIMPLE_LIB environment variable (memoized per cache epoch)
+    val simple_lib = _get_simple_lib_cached()
     if simple_lib != "":
         val lib_path = _sffi_path_join(simple_lib, relative_path)
         if file_exists(lib_path):
@@ -328,44 +429,14 @@ fn _resolve_module_path_uncached(module_name: text, current_file: text) -> text:
             return bare_lib_path
 
     # 4. Try lib subdirectory search (lib/*/X for use std.X / use lib.X)
-    #    Default app mode is nogc_async_mut. Search order:
-    #    nogc_async_mut (default) > nogc_async_immut > nogc_sync_immut
-    #    > nogc_sync_mut (sync fallback) > common > gc_async_mut
-    #    > gc_async_immut > gc_sync_mut > gc_sync_immut
-    #    > nogc_async_mut_noalloc
+    #    Uses pre-indexed top-level segment -> family mapping when available
+    #    to avoid probing all 10 families on misses.
     if relative_path.starts_with("lib/"):
         val lib_subpath = relative_path.substring(4)
         val lib_dir = _sffi_path_join("src", "lib")
-        val nam = _sffi_path_join(lib_dir, _sffi_path_join("nogc_async_mut", lib_subpath))
-        if file_exists(nam):
-            return nam
-        val naim = _sffi_path_join(lib_dir, _sffi_path_join("nogc_async_immut", lib_subpath))
-        if file_exists(naim):
-            return naim
-        val nsim = _sffi_path_join(lib_dir, _sffi_path_join("nogc_sync_immut", lib_subpath))
-        if file_exists(nsim):
-            return nsim
-        val nsm = _sffi_path_join(lib_dir, _sffi_path_join("nogc_sync_mut", lib_subpath))
-        if file_exists(nsm):
-            return nsm
-        val cm = _sffi_path_join(lib_dir, _sffi_path_join("common", lib_subpath))
-        if file_exists(cm):
-            return cm
-        val gam = _sffi_path_join(lib_dir, _sffi_path_join("gc_async_mut", lib_subpath))
-        if file_exists(gam):
-            return gam
-        val gaim = _sffi_path_join(lib_dir, _sffi_path_join("gc_async_immut", lib_subpath))
-        if file_exists(gaim):
-            return gaim
-        val gsm = _sffi_path_join(lib_dir, _sffi_path_join("gc_sync_mut", lib_subpath))
-        if file_exists(gsm):
-            return gsm
-        val gsim = _sffi_path_join(lib_dir, _sffi_path_join("gc_sync_immut", lib_subpath))
-        if file_exists(gsim):
-            return gsim
-        val nanm = _sffi_path_join(lib_dir, _sffi_path_join("nogc_async_mut_noalloc", lib_subpath))
-        if file_exists(nanm):
-            return nanm
+        val family_hit = _resolve_lib_families(lib_dir, lib_subpath)
+        if family_hit != "":
+            return family_hit
 
     # 5. Try numbered directory resolution (NN.name pattern)
     val numbered_path = resolve_with_numbered_dirs("src", path_parts)
@@ -406,8 +477,7 @@ fn _resolve_module_path_uncached(module_name: text, current_file: text) -> text:
                 if si >= 1:
                     sub.push(sp)
                 si = si + 1
-            val fams: [text] = ["nogc_async_mut", "nogc_async_immut", "nogc_sync_immut", "nogc_sync_mut", "common", "gc_async_mut", "gc_async_immut", "gc_sync_mut", "gc_sync_immut", "nogc_async_mut_noalloc"]
-            for fam in fams:
+            for fam in _LIB_FAMILIES:
                 var famparts: [text] = ["lib", fam]
                 for sp2 in sub:
                     famparts.push(sp2)
@@ -450,13 +520,17 @@ fn _segment_dirs_in_numbered_layers(parent: text, segment: text) -> [text]:
 
     A package can live inside a numbered layer without being a layer itself:
     `core` is `src/compiler/10.frontend/core`, not `src/compiler/NN.core`."""
+    val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
+    if _segment_dirs_cache.has(cache_key):
+        return _segment_dirs_cache[cache_key]
     var found: [text] = []
-    if not dir_exists(parent):
+    if not _dir_exists_cached(parent):
+        _segment_dirs_cache[cache_key] = found
         return found
-    for entry in dir_list_or_empty(parent):
+    for entry in _dir_list_cached(parent):
         if _numbered_dir_prefix_len(entry) > 0:
             val nested = _sffi_path_join(_sffi_path_join(parent, entry), segment)
-            if dir_exists(nested):
+            if _dir_exists_cached(nested):
                 # Insert in sorted position: directory listing order is not
                 # guaranteed, and the first layer must win deterministically.
                 var sorted: [text] = []
@@ -469,6 +543,7 @@ fn _segment_dirs_in_numbered_layers(parent: text, segment: text) -> [text]:
                 if not placed:
                     sorted.push(nested)
                 found = sorted
+    _segment_dirs_cache[cache_key] = found
     found
 
 fn _resolve_dir_chain_leaf(current: text, parts: [text], depth: i64, dir_count: i64, name: text, transparent: bool) -> text:
@@ -486,7 +561,7 @@ fn _resolve_dir_chain_leaf(current: text, parts: [text], depth: i64, dir_count: 
         return ""
     val part = parts[depth]
     val direct = _sffi_path_join(current, part)
-    if dir_exists(direct):
+    if _dir_exists_cached(direct):
         val via_direct = _resolve_dir_chain_leaf(direct, parts, depth + 1, dir_count, name, transparent)
         if via_direct != "":
             return via_direct
@@ -503,29 +578,35 @@ fn _resolve_dir_chain_leaf(current: text, parts: [text], depth: i64, dir_count: 
 
 fn find_numbered_dir_interp(parent: text, segment: text) -> text:
     """Find NN.segment directory in parent. Returns path or empty string."""
-    if not dir_exists(parent):
+    val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
+    if _numbered_dir_cache.has(cache_key):
+        return _numbered_dir_cache[cache_key]
+    if not _dir_exists_cached(parent):
+        _numbered_dir_cache[cache_key] = ""
         return ""
 
-    val entries = dir_list_or_empty(parent)
+    val entries = _dir_list_cached(parent)
     for entry in entries:
         val dot_pos = _numbered_dir_prefix_len(entry)
         if dot_pos > 0 and entry.substring(dot_pos + 1) == segment:
             val full_path = _sffi_path_join(parent, entry)
-            if dir_exists(full_path):
+            if _dir_exists_cached(full_path):
+                _numbered_dir_cache[cache_key] = full_path
                 return full_path
+    _numbered_dir_cache[cache_key] = ""
     ""
 
 fn _find_transparent_file(dir: text, name: text) -> text:
     """Search `dir`'s `_`-prefixed descendant folders (recursively) for
     `name`.spl. A `_`-prefixed folder is a transparent package: its files
     resolve as if they sat directly in `dir`. Returns path or ""."""
-    if not dir_exists(dir):
+    if not _dir_exists_cached(dir):
         return ""
-    val entries = dir_list_or_empty(dir)
+    val entries = _dir_list_cached(dir)
     for entry in entries:
         if entry.starts_with("_"):
             val tdir = _sffi_path_join(dir, entry)
-            if dir_exists(tdir):
+            if _dir_exists_cached(tdir):
                 val cand = _sffi_path_join(tdir, name + ".spl")
                 if file_exists(cand):
                     return cand

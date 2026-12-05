@@ -37,10 +37,30 @@
 
 SELF=materialize-symlinks-windows
 
-case "$(uname -s 2>/dev/null || echo unknown)" in
-    MINGW*|MSYS*|CYGWIN*) : ;;
+_msw_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || _msw_self_dir=""
+if ! command -v host_os >/dev/null 2>&1; then
+    for _msw_cand in \
+        "${SIMPLE_HOST_SHS_PATH:-}" \
+        "${_msw_self_dir:+${_msw_self_dir}/../lib/host.shs}"; do
+        if [ -n "${_msw_cand}" ] && [ -r "${_msw_cand}" ]; then
+            . "${_msw_cand}"
+            break
+        fi
+    done
+    unset _msw_cand
+fi
+
+if command -v host_os >/dev/null 2>&1; then
+    _msw_host_os=$(host_os 2>/dev/null || echo unknown)
+elif [ "${OS:-}" = Windows_NT ]; then
+    _msw_host_os=windows
+else
+    _msw_host_os=unknown
+fi
+case "${_msw_host_os}" in
+    windows) : ;;
     *)
-        echo "$SELF: this script is Windows-only (git-bash/MSYS); nothing to do on $(uname -s 2>/dev/null)" >&2
+        echo "$SELF: this script is Windows-only (git-bash/MSYS); nothing to do on ${_msw_host_os}" >&2
         exit 0
         ;;
 esac
@@ -91,10 +111,10 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$selftest_mode" -eq 1 ]; then
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MINGW*|MSYS*|CYGWIN*) : ;;
-        *) echo "$SELF: --selftest is Windows-only (nothing to test elsewhere)"; exit 0 ;;
-    esac
+    if [ "${_msw_host_os}" != windows ]; then
+        echo "$SELF: --selftest is Windows-only (nothing to test elsewhere)"
+        exit 0
+    fi
     st_fail=0
     st_root=$(mktemp -d "${TMPDIR:-/tmp}/materializer-selftest.XXXXXX") || exit 2
     trap 'rm -rf "$st_root"' EXIT HUP INT TERM
@@ -133,8 +153,8 @@ if [ "$selftest_mode" -eq 1 ]; then
     printf 'precious directory content\n' >"$st_repo/targetdir/inside.txt"
     printf 'precious file content\n' >"$st_repo/targetfile.txt"
     rm -f "$st_repo/linkdir" "$st_repo/linkfile.txt"
-    (cd "$st_repo" && cmd //c "mklink /J linkdir $(cygpath -w "$st_repo/targetdir")" >/dev/null 2>&1)
-    (cd "$st_repo" && cmd //c "mklink /H linkfile.txt $(cygpath -w "$st_repo/targetfile.txt")" >/dev/null 2>&1)
+    (cd "$st_repo" && cmd //c "mklink /J linkdir $(host_path_native "$st_repo/targetdir" w)" >/dev/null 2>&1)
+    (cd "$st_repo" && cmd //c "mklink /H linkfile.txt $(host_path_native "$st_repo/targetfile.txt" w)" >/dev/null 2>&1)
     mkdir -p "$st_repo/plainuntouched"
     printf 'plain dir, not a junction -- must survive untouched\n' >"$st_repo/plainuntouched/note.txt"
 
@@ -142,7 +162,7 @@ if [ "$selftest_mode" -eq 1 ]; then
     # the shape that broke `git checkout -f` for the coordinator's report.
     mkdir -p "$st_repo/goneparent/gonedir"
     rm -f "$st_repo/brokenlink"
-    (cd "$st_repo" && cmd //c "mklink /J brokenlink $(cygpath -w "$st_repo/goneparent/gonedir")" >/dev/null 2>&1)
+    (cd "$st_repo" && cmd //c "mklink /J brokenlink $(host_path_native "$st_repo/goneparent/gonedir" w)" >/dev/null 2>&1)
     rm -rf "$st_repo/goneparent"
 
     [ -L "$st_repo/linkdir" ] || { echo "selftest FAIL: fixture setup: linkdir is not a junction"; st_fail=1; }
@@ -223,15 +243,25 @@ git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "$SELF: '$repo_root' is 
 git_root=$(git rev-parse --show-toplevel) || exit 1
 case "$git_root" in
     /*) ;;
-    *) command -v cygpath >/dev/null 2>&1 || exit 1
-       git_root=$(cygpath -u "$git_root") || exit 1 ;;
+    *)
+        if command -v host_path_posix >/dev/null 2>&1; then
+            git_root=$(host_path_posix "$git_root") || exit 1
+        elif command -v cygpath >/dev/null 2>&1; then
+            git_root=$(cygpath -u "$git_root") || exit 1
+        else
+            exit 1
+        fi
+        ;;
 esac
 # Hosts can mount the temp area under a POSIX alias (e.g. MSYS2 mapping
 # /tmp to %LOCALAPPDATA%\Temp): `pwd` then spells the same directory
 # differently from `cygpath -u` of git's toplevel. Compare through the
 # native spelling so both sides normalize identically. repo_root itself
 # keeps the caller's lexical spelling: receipt paths must stay cygpath-free.
-if command -v cygpath >/dev/null 2>&1; then
+if command -v host_path_posix >/dev/null 2>&1 && command -v host_path_native >/dev/null 2>&1; then
+    repo_root_cmp=$(host_path_posix "$(host_path_native "$repo_root" w)") || exit 1
+    git_root_cmp=$(host_path_posix "$(host_path_native "$git_root" w)") || exit 1
+elif command -v cygpath >/dev/null 2>&1; then
     repo_root_cmp=$(cygpath -u "$(cygpath -w "$repo_root")") || exit 1
     git_root_cmp=$(cygpath -u "$(cygpath -w "$git_root")") || exit 1
 else
@@ -264,7 +294,9 @@ case "$materializer_git_dir" in
     /*|[A-Za-z]:*) ;;
     *) materializer_git_dir="$repo_root/$materializer_git_dir" ;;
 esac
-if command -v cygpath >/dev/null 2>&1; then
+if command -v host_path_posix >/dev/null 2>&1; then
+    materializer_git_dir=$(host_path_posix "$materializer_git_dir" 2>/dev/null) || :
+elif command -v cygpath >/dev/null 2>&1; then
     materializer_git_dir=$(cygpath -u "$materializer_git_dir" 2>/dev/null) || :
 fi
 materializer_manifest_path="$materializer_git_dir/simple-materializer-manifest.tsv"
@@ -391,17 +423,24 @@ if [ "$undo_mode" -eq 1 ]; then
     exit 0
 fi
 
+sha256_hex() {
+    if command -v host_sha256_file >/dev/null 2>&1; then
+        host_sha256_file "$1"
+    else
+        _msw_hash_line=$(sha256sum -- "$1") || return 1
+        printf '%s\n' "${_msw_hash_line%% *}"
+    fi
+}
+
 head_sha=$(git rev-parse --verify HEAD) || {
     echo "$SELF: cannot bind Git HEAD" >&2
     exit 1
 }
 producer_path=$self_dir_abs/$(basename -- "$0")
-producer_hash_line=$(sha256sum -- "$producer_path") || exit 1
-producer_sha256=${producer_hash_line%% *}
+producer_sha256=$(sha256_hex "$producer_path") || exit 1
 producer_dir=$(dirname -- "$producer_path")
 policy_path="$producer_dir/windows-materialized-pending-policy.tsv"
-policy_hash_line=$(sha256sum -- "$policy_path") || exit 1
-policy_sha256=${policy_hash_line%% *}
+policy_sha256=$(sha256_hex "$policy_path") || exit 1
 case "$producer_sha256:$policy_sha256" in *[!0-9A-Fa-f:]*|*:*:*|:*) exit 1 ;; esac
 [ "${#producer_sha256}" -eq 64 ] && [ "${#policy_sha256}" -eq 64 ] || exit 1
 case "$repo_root" in *[[:cntrl:]]*) echo "$SELF: invalid repository root" >&2; exit 1 ;; esac
@@ -1430,8 +1469,28 @@ validate_materialized_directory() {
 
 to_win_path() {
     # POSIX path -> native Windows path, for PowerShell
-    if command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$1"
+    if command -v host_path_native >/dev/null 2>&1; then
+        twp_try=1
+        while :; do
+            twp_out=$(host_path_native "$1" w 2>/dev/null) && [ -n "$twp_out" ] && { printf '%s\n' "$twp_out"; return 0; }
+            [ "$twp_try" -ge 3 ] && return 1
+            sleep "${MATERIALIZER_SPAWN_RETRY_SLEEP:-$twp_try}"
+            twp_try=$((twp_try + 1))
+        done
+    elif command -v cygpath >/dev/null 2>&1; then
+        # WORKAROUND(host-spawn-starvation, bug msys_child_spawn_starvation_bootstrap_2026-12-01):
+        # a starved host makes the MSYS cygpath child fail to spawn (Win32 299 /
+        # fork ENOMEM) with empty stdout, which reached ProbeTarget as an illegal
+        # path. Ceiling: 3 attempts, backoff 1s then 2s; still failing => rc 1,
+        # unchanged fail-closed behaviour. Remove once the bug is closed (spawn
+        # starvation fixed at the host/bootstrap-concurrency level).
+        twp_try=1
+        while :; do
+            twp_out=$(cygpath -w "$1") && [ -n "$twp_out" ] && { printf '%s\n' "$twp_out"; return 0; }
+            [ "$twp_try" -ge 3 ] && return 1
+            sleep "${MATERIALIZER_SPAWN_RETRY_SLEEP:-$twp_try}"
+            twp_try=$((twp_try + 1))
+        done
     else
         printf '%s' "$1" | sed -E 's#^/([A-Za-z])/#\1:/#' | sed 's#/#\\#g'
     fi
@@ -1734,9 +1793,8 @@ if [ -n "$receipt_path" ]; then
         materializer_fail "Git HEAD changed during materialization"
     [ "$record_count" -eq "$tracked_count" ] ||
         materializer_fail "materialization record count mismatch"
-    records_hash_line=$(sha256sum "$records_file" 2>/dev/null) ||
+    records_sha256=$(sha256_hex "$records_file" 2>/dev/null) ||
         materializer_fail "cannot hash materialization records"
-    records_sha256=${records_hash_line%% *}
     [ "${#records_sha256}" -eq 64 ] || materializer_fail "invalid materialization record digest length"
     case "$records_sha256" in
         *[!0-9A-Fa-f]*) materializer_fail "invalid materialization record digest character" ;;
@@ -1765,8 +1823,8 @@ if [ -n "$receipt_path" ]; then
     chmod 600 "$receipt_tmp" || materializer_fail "cannot protect receipt"
     head_before_publish=$(git rev-parse --verify HEAD) || materializer_fail "cannot bind HEAD before receipt publish"
     [ "$head_before_publish" = "$head_sha" ] || materializer_fail "Git HEAD changed before receipt publish"
-    [ "$(sha256sum -- "$producer_path" | awk '{print $1}')" = "$producer_sha256" ] || materializer_fail "producer digest changed before receipt publish"
-    [ "$(sha256sum -- "$policy_path" | awk '{print $1}')" = "$policy_sha256" ] || materializer_fail "policy digest changed before receipt publish"
+    [ "$(sha256_hex "$producer_path")" = "$producer_sha256" ] || materializer_fail "producer digest changed before receipt publish"
+    [ "$(sha256_hex "$policy_path")" = "$policy_sha256" ] || materializer_fail "policy digest changed before receipt publish"
     native_action publish "$(to_win_path "$receipt_tmp")" "$receipt_path_win" ||
         materializer_fail "receipt publication predicate"
 fi

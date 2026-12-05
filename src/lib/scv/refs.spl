@@ -1,8 +1,8 @@
 # SCV bookmark refs.
 
-use app.io.mod (file_exists, file_read, dir_create)
-use std.scv.core.{scv_bookmarks_path, scv_meta_dir, scv_object_ref_safe}
-use std.scv.store.{scv_repo_exists, scv_current_op, scv_read_workspace_commit, scv_write_operation, scv_write_text, scv_object_path, scv_tag_name_valid}
+use app.io.mod (file_exists, file_read, file_delete, dir_create)
+use std.scv.core.{scv_bookmarks_path, scv_meta_dir, scv_object_ref_safe, scv_line_set_contains, scv_split_parent_ids}
+use std.scv.store.{scv_repo_exists, scv_current_op, scv_read_workspace_commit, scv_write_operation, scv_write_text, scv_object_path, scv_tag_name_valid, scv_object_field}
 
 fn scv_bookmark_name_valid(name: text) -> bool:
     name != "" and not name.contains("|") and not name.contains("\n") and not name.contains("\r") and not name.contains(" ")
@@ -70,13 +70,35 @@ fn scv_bookmark_set(root: text, name: text, commit: text) -> text:
         return op
     "bookmark {name} {target} {op}\n"
 
-fn scv_tags_path(root: text) -> text:
+pub fn scv_tags_path(root: text) -> text:
     "{scv_meta_dir(root)}/tags"
+
+pub fn scv_legacy_tags_path(root: text) -> text:
+    "{scv_meta_dir(root)}/tags.sdn"
+
+fn scv_read_tags_content(root: text) -> text:
+    val path = scv_tags_path(root)
+    if file_exists(path):
+        return file_read(path)
+    val legacy = scv_legacy_tags_path(root)
+    if file_exists(legacy):
+        return file_read(legacy)
+    ""
+
+fn scv_tags_has_name(content: text, name: text) -> bool:
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() >= 1 and parts[0].trim() == name:
+            return true
+    false
 
 fn scv_tag_commit_valid(root: text, commit: text) -> bool:
     commit.starts_with("commit_") and not commit.contains("|") and not commit.contains("/") and not commit.contains("\\") and file_exists(scv_object_path(root, "commits", commit))
 
-fn scv_tag_set(root: text, name: text, target_commit: text) -> text:
+pub fn scv_tag_set(root: text, name: text, target_commit: text) -> text:
     if not scv_repo_exists(root):
         return "ERROR repository not initialized\n"
     if not scv_tag_name_valid(name):
@@ -84,30 +106,37 @@ fn scv_tag_set(root: text, name: text, target_commit: text) -> text:
     if not scv_tag_commit_valid(root, target_commit):
         return "ERROR invalid tag commit\n"
     val path = scv_tags_path(root)
-    val current = if file_exists(path): file_read(path) else: ""
+    val had_file = file_exists(path)
+    val current = if had_file: file_read(path) else: ""
+    if scv_tags_has_name(current, name):
+        return "ERROR tag already exists: {name}\n"
+    val legacy_path = scv_legacy_tags_path(root)
+    if file_exists(legacy_path) and scv_tags_has_name(file_read(legacy_path), name):
+        return "ERROR tag already exists: {name}\n"
     var next = ""
-    var replaced = false
     for line in current.split("\n"):
         val trimmed = line.trim()
         if trimmed == "":
             continue
-        val parts = trimmed.split("|")
-        if parts.len() >= 1 and parts[0] == name:
-            next = next + "{name}|{target_commit}\n"
-            replaced = true
-        else:
-            next = next + trimmed + "\n"
-    if not replaced:
-        next = next + "{name}|{target_commit}\n"
+        next = next + trimmed + "\n"
+    next = next + "{name}|{target_commit}\n"
     if not scv_write_text(path, next):
         return "ERROR cannot publish tag reference\n"
-    "tag {name} {target_commit}\n"
+    val op = scv_write_operation(root, scv_current_op(root), target_commit, "tag-set {name}")
+    if op.starts_with("ERROR"):
+        if had_file:
+            if not scv_write_text(path, current):
+                return "ERROR cannot restore tag reference after operation failure\n"
+        else:
+            file_delete(path)
+        return op
+    "tag {name} {target_commit} {op}\n"
 
-fn scv_tag_get(root: text, name: text) -> text:
-    val path = scv_tags_path(root)
-    if not file_exists(path):
+pub fn scv_tag_get(root: text, name: text) -> text:
+    val content = scv_read_tags_content(root)
+    if content == "":
         return ""
-    for line in file_read(path).split("\n"):
+    for line in content.split("\n"):
         val trimmed = line.trim()
         if trimmed == "":
             continue
@@ -116,13 +145,10 @@ fn scv_tag_get(root: text, name: text) -> text:
             return parts[1]
     ""
 
-fn scv_tag_list(root: text) -> text:
+pub fn scv_tag_list(root: text) -> text:
     if not scv_repo_exists(root):
         return "ERROR repository not initialized\n"
-    val path = scv_tags_path(root)
-    if not file_exists(path):
-        return "empty\n"
-    val content = file_read(path)
+    val content = scv_read_tags_content(root)
     if content == "":
         "empty\n"
     else:
@@ -131,7 +157,7 @@ fn scv_tag_list(root: text) -> text:
 fn scv_tag_annotated_id_path(root: text, name: text) -> text:
     "{scv_meta_dir(root)}/tag_objects/{name}"
 
-fn scv_tag_annotated_set(root: text, name: text, object_id: text) -> text:
+pub fn scv_tag_annotated_set(root: text, name: text, object_id: text) -> text:
     if not scv_tag_name_valid(name):
         return "ERROR invalid tag name\n"
     if not scv_object_ref_safe(object_id, "tag_") or not file_exists(scv_object_path(root, "tags", object_id)):
@@ -143,22 +169,22 @@ fn scv_tag_annotated_set(root: text, name: text, object_id: text) -> text:
         return "ERROR cannot publish annotated tag reference\n"
     "tag-annotated {name} {object_id}\n"
 
-fn scv_tag_annotated_get(root: text, name: text) -> text:
+pub fn scv_tag_annotated_get(root: text, name: text) -> text:
     val path = scv_tag_annotated_id_path(root, name)
     if file_exists(path):
         file_read(path).trim()
     else:
         ""
 
-fn scv_tag_annotated_list(root: text) -> text:
+pub fn scv_tag_annotated_list(root: text) -> text:
     val dir = "{scv_meta_dir(root)}/tag_objects"
     if not file_exists(dir):
         return ""
-    val tags_path = scv_tags_path(root)
-    if not file_exists(tags_path):
+    val content = scv_read_tags_content(root)
+    if content == "":
         return ""
     var out = ""
-    for line in file_read(tags_path).split("\n"):
+    for line in content.split("\n"):
         val trimmed = line.trim()
         if trimmed == "":
             continue
@@ -168,3 +194,88 @@ fn scv_tag_annotated_list(root: text) -> text:
             if annotated_id != "":
                 out = out + "{parts[0]}|{annotated_id}\n"
     out
+
+pub fn scv_tag_verify_immutable(root: text, name: text) -> text:
+    if not scv_repo_exists(root):
+        return "ERROR repository not initialized\n"
+    if not scv_tag_name_valid(name):
+        return "ERROR invalid tag name\n"
+    val primary_path = scv_tags_path(root)
+    val legacy_path = scv_legacy_tags_path(root)
+    var contents: [text] = []
+    if file_exists(primary_path):
+        contents.push(file_read(primary_path))
+    if file_exists(legacy_path):
+        contents.push(file_read(legacy_path))
+    if contents.len() == 0:
+        return "ERROR missing tag: {name}\n"
+    var matches = 0
+    var target_commit = ""
+    for content in contents:
+        for line in content.split("\n"):
+            val trimmed = line.trim()
+            if trimmed == "":
+                continue
+            val parts = trimmed.split("|")
+            if parts.len() != 2:
+                return "ERROR bad tag row: {trimmed}\n"
+            val row_name = parts[0].trim()
+            val row_commit = parts[1].trim()
+            if not scv_tag_name_valid(row_name):
+                return "ERROR invalid tag row name: {row_name}\n"
+            if row_name == name:
+                matches = matches + 1
+                target_commit = row_commit
+    if matches == 0:
+        return "ERROR missing tag: {name}\n"
+    if matches > 1:
+        return "ERROR duplicate tag: {name}\n"
+    if not scv_tag_commit_valid(root, target_commit):
+        return "ERROR invalid tag commit: {target_commit}\n"
+    val head_op = scv_current_op(root)
+    if head_op == "":
+        return "ERROR missing operation head\n"
+    var queue: [text] = [head_op]
+    var seen = ""
+    var op_matches = 0
+    var matched_op = ""
+    val expected_meta = "tag-set {name}"
+    while queue.len() > 0:
+        val cur = queue[0]
+        queue = queue[1:]
+        if cur == "" or scv_line_set_contains(seen, cur):
+            continue
+        seen = seen + cur + "\n"
+        if not scv_object_ref_safe(cur, "op_"):
+            continue
+        val op_path = scv_object_path(root, "operations", cur)
+        if not file_exists(op_path):
+            continue
+        val op_content = file_read(op_path)
+        val meta = scv_object_field(op_content, "metadata")
+        if meta == expected_meta:
+            val view_id = scv_object_field(op_content, "view")
+            if not scv_object_ref_safe(view_id, "view_"):
+                return "ERROR invalid tag op view: {cur}\n"
+            val view_path = scv_object_path(root, "operations", view_id)
+            if not file_exists(view_path):
+                return "ERROR missing tag op view: {view_id}\n"
+            val view_commit = scv_object_field(file_read(view_path), "default")
+            if view_commit != target_commit:
+                return "ERROR tag op-log commit mismatch: {name}\n"
+            op_matches = op_matches + 1
+            matched_op = cur
+        val parents = scv_object_field(op_content, "parents")
+        for p in scv_split_parent_ids(parents):
+            if p != "" and not scv_line_set_contains(seen, p):
+                queue.push(p)
+    if op_matches == 0:
+        return "ERROR missing tag op-log record: {name}\n"
+    if op_matches > 1:
+        return "ERROR duplicate tag op-log record: {name}\n"
+    "OK tag {name} {target_commit} op={matched_op}\n"
+
+export scv_bookmarks, scv_bookmark_set
+export scv_tags_path, scv_legacy_tags_path, scv_tag_set, scv_tag_get, scv_tag_list
+export scv_tag_annotated_set, scv_tag_annotated_get, scv_tag_annotated_list
+export scv_tag_verify_immutable

@@ -1,7 +1,61 @@
-# Shared host integration, not execution evidence or schema/row admission.
+# @req REQ-005
+# @cover src/lib/scv/solver_db_adapters_v1.spl 80%
+# @cover src/lib/scv/solver_registered_host_v1.spl 80%
+# @manual_section DB schema solver host integration, ColumnUid preservation, and schema validation
+
+"""
+# SCV DB Schema Solver Host v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_solver_host_v1_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+The DB schema solver (`solve_db_schema_v1`, `solve_registered_db_schema_v1`)
+combines compatible independent column additions by stable `ColumnUid`,
+preserves historical v1 edit adapters across column renames, refuses
+same-name independent column collisions (`SCVDB_SCHEMA_NAME_COLLISION`),
+rejects cross-domain raw source providers, and bounds schema metadata/nesting
+before encoding.
+
+## Examples
+
+```simple
+val solved = exercise_scv_operation(request, policy, base, left, right)
+val candidate = solved.proposal.unwrap().candidate.unwrap()
+expect(candidate.columns.len()).to_equal(3)
+```
+
+- Independent column additions merge into a single schema candidate while preserving original `ColumnUid` identities.
+- Independent same-name column additions emit `SCVDB_SCHEMA_NAME_COLLISION` under `db.schema`.
+- Registered schema validation (`solve_registered_validated_v1`) checks `schema-identity-uniqueness` and `causal-dependency-closure`.
+
+## Recovery and troubleshooting
+
+- If `SCVDB_SCHEMA_NAME_COLLISION` occurs, either coalesce the two `ColumnUid`s through an explicit migration rule or rename one column before retrying.
+- If `unsupported` occurs, verify `policy.solver.provider_id` is the `db.schema` solver rather than `scv.solver.source-bytes.v1`.
+- If `resource_limited` occurs, check table metadata length and `DbDefaultRuleV2` nesting depth.
+"""
+
 use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.scv.solver_contract_v1.*
 use std.scv.solver_db_adapters_v1.*
+use std.scv.solver_registered_host_v1.{solve_registered_validated_v1}
 use std.scv.db_schema_identity_v2.*
 use std.scv.db_schema_codec_v2.*
 use std.scv.db_schema_merge_v2.*
@@ -12,9 +66,49 @@ use test.fixtures.scv.db_schema_v2_fixture.{exercise_scv_schema_add, exercise_sc
 use test.fixtures.scv.solver_host_v1_fixture.{setup_scv_policy}
 use test.fixtures.scv.solver_db_schema_host_v1_fixture.*
 
+fn setup_registered_db_schema_lock_v1(policy_rev: text) -> (text, text, text, text, text):
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "scv-db-schema-reg-")
+    expect(root.len()).to_be_greater_than(0)
+    expect(dir_create_all(root + "/config")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/db/parser")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/db/model")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/db/solver")).to_equal(true)
+    val p_bytes = "db-parser-v1".bytes()
+    val m_bytes = "db-model-v1".bytes()
+    val s_bytes = "db-solver-v1".bytes()
+    val p_sha = sha256_u8_hex(p_bytes)
+    val m_sha = sha256_u8_hex(m_bytes)
+    val s_sha = sha256_u8_hex(s_bytes)
+    val p_man = "schema_version: 1\nprovider_id: \"scv.parser.db-schema-v2.v1\"\ndomain: \"db.schema\"\nrole: \"parser\"\nartifact_path: \"plugins/db/parser/p.bin\"\nartifact_sha256: \"{p_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"db-schema-v2.v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val m_man = "schema_version: 1\nprovider_id: \"scv.model.db-schema-v2.v1\"\ndomain: \"db.schema\"\nrole: \"model\"\nartifact_path: \"plugins/db/model/m.bin\"\nartifact_sha256: \"{m_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"db-schema-v2.v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val s_man = "schema_version: 1\nprovider_id: \"scv.solver.db-schema-v2.v1\"\ndomain: \"db.schema\"\nrole: \"solver\"\nartifact_path: \"plugins/db/solver/s.bin\"\nartifact_sha256: \"{s_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"db-schema-v2.v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val lock = [
+        "schema_version: 1",
+        "providers |provider_id, domain, role, plugin_manifest, manifest_sha256, artifact_path, artifact_sha256, lock_digest, build_identity, abi_version, provider_schema, policy_revision, host_capability|",
+        "    \"scv.parser.db-schema-v2.v1\", \"db.schema\", \"parser\", \"plugins/db/parser/plugin.sdn\", \"{sha256_u8_hex(p_man.bytes())}\", \"plugins/db/parser/p.bin\", \"{p_sha}\", \"{p_sha}\", \"b1\", \"scv-provider-abi-v1\", \"db-schema-v2.v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.model.db-schema-v2.v1\", \"db.schema\", \"model\", \"plugins/db/model/plugin.sdn\", \"{sha256_u8_hex(m_man.bytes())}\", \"plugins/db/model/m.bin\", \"{m_sha}\", \"{m_sha}\", \"b1\", \"scv-provider-abi-v1\", \"db-schema-v2.v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.solver.db-schema-v2.v1\", \"db.schema\", \"solver\", \"plugins/db/solver/plugin.sdn\", \"{sha256_u8_hex(s_man.bytes())}\", \"plugins/db/solver/s.bin\", \"{s_sha}\", \"{s_sha}\", \"b1\", \"scv-provider-abi-v1\", \"db-schema-v2.v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\""
+    ].join("\n") + "\n"
+    expect(file_write_bytes(root + "/plugins/db/parser/plugin.sdn", p_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/db/model/plugin.sdn", m_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/db/solver/plugin.sdn", s_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/db/parser/p.bin", p_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/db/model/m.bin", m_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/db/solver/s.bin", s_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/config/scv-providers.lock.sdn", lock.bytes())).to_equal(true)
+    (root, sha256_u8_hex(lock.bytes()), p_sha, m_sha, s_sha)
+
 describe "Real schema solver through the shared host":
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure historical v1 schema bindings retain the original column_uid across renames.)
     it "combines independent columns then preserves the original UID for an old-schema update after rename":
-        step("setup")
+        # @req SCVN-D02
+        # @req AT-D01
+        # @req AT-D04
+        # @req AT-D05
+        step("Setup base schema, legacy v1 patch, and two independent column additions")
         val base = setup_scv_fixture()
         val legacy = setup_scv_legacy_patch("old-v1-schema")
         val original_patch = db_patch_bytes(legacy).unwrap()
@@ -22,10 +116,10 @@ describe "Real schema solver through the shared host":
         val historical_binding = DbV1SchemaBindingV2(v1_schema_revision: legacy.schema_revision, original_schema_revision: base.revision, binding_digest: db_schema_v1_binding_digest_v2(legacy.schema_revision, base).unwrap())
         val left = exercise_scv_schema_add(base, 2u64, "labels", false, DbDefaultRuleV2.NoDefault)
         val right = exercise_scv_schema_add(base, 2u64, "priority", true, DbDefaultRuleV2.Constant(DbValue.Text("normal")))
-        step("capture")
         val request = freeze_scv_candidate(base, left, right)
         val policy = setup_scv_policy(request.binding)
-        step("exercise")
+
+        step("Exercise solve_db_schema_v1, apply a rename, and adapt an offline v1 edit")
         val solved = exercise_scv_operation(request, policy, base, left, right)
         val candidate = solved.proposal.unwrap().candidate.unwrap()
         val title_uid = base.columns[0].column_uid
@@ -33,9 +127,9 @@ describe "Real schema solver through the shared host":
         val renamed = db_schema_apply_v2(candidate, rename).unwrap()
         val row = entity_ref_provisional(setup_scv_schema_uid("task", 1u64, false))
         val edit = db_schema_adapt_v1_edit_v2(historical_binding, base, renamed, legacy, row, FieldEdit(field: "title", before: DbValue.Text("draft"), after: DbValue.Text("edited offline"))).unwrap()
-        step("evidence")
+
+        step("Collect evidence and verify column count, UID preservation, and closed protocol oracle")
         val evidence = collect_scv_evidence(solved)
-        step("assert")
         expect(evidence.status).to_equal("needs_inputs")
         expect(evidence.execution_status).to_equal("unqualified-builtin-execution")
         expect(evidence.deterministic_result_key).to_equal("")
@@ -51,46 +145,82 @@ describe "Real schema solver through the shared host":
         check_expected_conflicts(evidence, [])
         check_cold_warm_equivalence(request, policy, base, left, right)
 
+        val trace = protocol_trace(
+            "scv-db-schema",
+            "schema-merge-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "schema-merge-1", "db-1",
+                "DB-SCHEMA/1.0 {evidence.status}\r\nColumns: {candidate.columns.len()}\r\nRenamed-Col: {renamed.columns[db_schema_column_index_v2(renamed, edit.address.column_uid)].name}\r\n\r\n{evidence.execution_status}\r\n",
+                "scv.db.schema/1")]
+        )
+        val ev = trace_to_evidence(trace, "scv.db.schema/1")
+        val spec = oracle_spec(
+            "scv.db.schema/1",
+            [
+                check_exact("response.start_line", "DB-SCHEMA/1.0 needs_inputs"),
+                check_exact("response.headers.columns", "3"),
+                check_exact("response.headers.renamed-col", "summary"),
+                check_exact("response.body.lines", "unqualified-builtin-execution")
+            ]
+        )
+        expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Coalesce or rename independently added same-name columns explicitly.)
     it "retains independently created same-name columns as schema conflicts":
-        step("setup")
+        # @req SCVN-D02
+        # @req AT-D02
+        step("Add a column named status independently on both branches")
         val base = setup_scv_fixture()
         val left = exercise_scv_schema_add(base, 2u64, "status", false, DbDefaultRuleV2.NoDefault)
         val right = exercise_scv_schema_add(base, 2u64, "status", true, DbDefaultRuleV2.NoDefault)
         val request = freeze_scv_candidate(base, left, right)
-        step("exercise")
+
+        step("Verify SCVDB_SCHEMA_NAME_COLLISION and input preservation")
         val solved = exercise_scv_operation(request, setup_scv_policy(request.binding), base, left, right)
-        step("assert")
         check_expected_conflicts(solved.result, ["SCVDB_SCHEMA_NAME_COLLISION"])
         check_byte_preservation(solved, base, left, right)
         expect(solved.proposal.unwrap().candidate).to_be_nil()
         expect(solved.result.conflicts[0].domain).to_equal("db.schema")
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure db.schema requests bind only db.schema solver providers.)
     it "refuses a raw source provider on a schema-bound object":
-        step("setup")
+        # @req SCVN-P01
+        # @req AT-P01
+        step("Bind scv.solver.source-bytes.v1 to a db.schema request and verify unsupported refusal")
         val base = setup_scv_fixture()
         val request = freeze_scv_candidate(base, base, base)
         var policy = setup_scv_policy(request.binding)
         policy.solver.provider_id = "scv.solver.source-bytes.v1"
-        step("exercise")
         val solved = exercise_scv_operation(request, policy, base, base, base)
-        step("assert")
         expect(solved.result.status).to_equal("unsupported")
         expect(solved.proposal).to_be_nil()
         check_byte_preservation(solved, base, base, base)
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Re-freeze schema model IDs before calling the solver.)
     it "rejects a valid different schema whose bytes disagree with the frozen model ID":
-        step("setup")
+        # @req SCVN-P03
+        # @req AT-P05
+        step("Pass an un-frozen schema variant and verify failed status")
         val base = setup_scv_fixture()
         val request = freeze_scv_candidate(base, base, base)
         val extra = exercise_scv_schema_add(base, 2u64, "surprise", true, DbDefaultRuleV2.NoDefault)
         val solved = exercise_scv_operation(request, setup_scv_policy(request.binding), base, base, extra)
-        step("assert")
         expect(solved.result.status).to_equal("failed")
         expect(solved.result.deterministic_result_key).to_equal("")
         expect(solved.proposal).to_be_nil()
 
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Keep schema table names and nested default values within bounded limits.)
     it "bounds schema metadata and deep default values before encoding them":
-        step("setup")
+        # @req SCVN-P02
+        # @req AT-P03
+        step("Test oversized table name and deeply nested default value against memory_budget")
         val base = setup_scv_fixture()
         var request = freeze_scv_candidate(base, base, base)
         request.memory_budget = 1000000
@@ -103,8 +233,37 @@ describe "Real schema solver through the shared host":
         var deep = base
         deep.columns[0].default_rule = DbDefaultRuleV2.Constant(nested)
         val nesting = exercise_scv_operation(request, policy, base, deep, base)
-        step("assert")
         expect(metadata.result.status).to_equal("resource_limited")
         expect(metadata.result.deterministic_result_key).to_equal("")
         expect(nesting.result.status).to_equal("resource_limited")
         expect(nesting.proposal).to_be_nil()
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Verify unique column_uid values and causal dependencies before submitting db.schema candidates.)
+    it "validates db.schema candidates and rejects duplicate column_uid via solve_registered_validated_v1":
+        # @req SCVN-P04
+        # @req AT-P06
+        step("Provision a pinned db.schema lockfile and run registered validation on valid and duplicate-UID schemas")
+        val (root, lock_sha, p_sha, m_sha, s_sha) = setup_registered_db_schema_lock_v1("policy-db-1")
+        val base = setup_scv_fixture()
+        var req = freeze_scv_candidate(base, base, base)
+        req.binding.policy_revision = "policy-db-1"
+        req.binding.parser_lock_digest = p_sha
+        req.binding.solver_lock_digest = s_sha
+        req.binding.configuration_digest = lock_sha
+        var pol = setup_scv_policy(req.binding)
+        pol.model.lock_digest = m_sha
+        val limits = sdn_strict_limits_v1()
+
+        val valid_schema = "schema_version: 1\ncolumns |column_uid, name|\n    \"col-1\", \"title\"\n    \"col-2\", \"priority\"\n"
+        val ok_val = solve_registered_validated_v1(root, lock_sha, req, pol, "schema_version: 1\n", valid_schema, [], limits)
+        expect(ok_val.status).to_equal("proposed")
+        expect(ok_val.complete_proposal).to_equal(true)
+        expect(ok_val.deterministic_result_key.len()).to_equal(64)
+
+        val dup_schema = "schema_version: 1\ncolumns |column_uid, name|\n    \"col-1\", \"a\"\n    \"col-1\", \"b\"\n"
+        val bad_val = solve_registered_validated_v1(root, lock_sha, req, pol, "schema_version: 1\n", dup_schema, [], limits)
+        expect(bad_val.status).to_equal("conflicted")
+        expect(bad_val.conflicts[0].code).to_equal("VALIDATOR_FAILED:db.schema:schema-identity-uniqueness")
+        expect(dir_remove_all(root)).to_equal(true)

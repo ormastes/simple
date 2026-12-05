@@ -2,7 +2,8 @@
 # Uses parallel SoA arrays (`node_keys`, `node_values`, and bit-packed `node_meta`
 # encoding `(height << 56) | ((right + 1) << 28) | (left + 1)`), eliminating
 # heap-boxed `OrderedMapNode` structs per entry.
-# The free list reuses removed slots so allocated slots are bounded by peak size.
+# Removed slots are swap-compacted immediately so dead K/V values drop and
+# allocated slots equal live entry count.
 
 use std.nogc_sync_mut.sffi.ordered_key_cmp.{ordered_key_native_cmp, ordered_key_native_usable}
 
@@ -45,6 +46,7 @@ struct OrderedMap<K, V> where K: Ord + Eq:
     root: i64
     count: i64
     last_update_comparisons: i64
+    last_freed_slot: i64 = -1
 
     static fn new() -> OrderedMap<K, V>:
         OrderedMap(
@@ -54,7 +56,8 @@ struct OrderedMap<K, V> where K: Ord + Eq:
             free_nodes: [],
             root: -1,
             count: 0,
-            last_update_comparisons: 0
+            last_update_comparisons: 0,
+            last_freed_slot: -1
         )
 
     fn len() -> i64:
@@ -253,7 +256,7 @@ struct OrderedMap<K, V> where K: Ord + Eq:
             return self.rebalance(idx)
         if l < 0 or r < 0:
             val child = if l >= 0: l else: r
-            self.free_nodes.push(idx)
+            self.last_freed_slot = idx
             return child
         val succ_idx = self.min_index_at(r)
         val succ_key = self.node_keys[succ_idx]
@@ -264,6 +267,41 @@ struct OrderedMap<K, V> where K: Ord + Eq:
         val cur_m = self.node_meta[idx]
         self.node_meta[idx] = ord_pack_meta(ord_meta_left(cur_m), new_r, ord_meta_height(cur_m))
         self.rebalance(idx)
+
+    me compact_freed_slot(freed: i64):
+        """Swap-compact the last live slot into `freed` so removed K/V drop immediately and allocated_slots == len."""
+        if freed < 0 or self.node_meta.len() == 0:
+            self.last_freed_slot = -1
+            return
+        val last = self.node_meta.len() - 1
+        if freed != last:
+            val moved_key = self.node_keys[last]
+            val moved_val = self.node_values[last]
+            val moved_meta = self.node_meta[last]
+            if self.root == last:
+                self.root = freed
+            else:
+                var cur = self.root
+                while cur >= 0:
+                    val m = self.node_meta[cur]
+                    val cl = ord_meta_left(m)
+                    val cr = ord_meta_right(m)
+                    if cl == last:
+                        self.node_meta[cur] = ord_pack_meta(freed, cr, ord_meta_height(m))
+                        break
+                    if cr == last:
+                        self.node_meta[cur] = ord_pack_meta(cl, freed, ord_meta_height(m))
+                        break
+                    val cur_k = self.node_keys[cur]
+                    val cmp = ordered_key_native_cmp(moved_key, cur_k)
+                    cur = if cmp < 0: cl else: cr
+            self.node_keys[freed] = moved_key
+            self.node_values[freed] = moved_val
+            self.node_meta[freed] = moved_meta
+        self.node_keys.pop()
+        self.node_values.pop()
+        self.node_meta.pop()
+        self.last_freed_slot = -1
 
     me remove(key: K) -> V?:
         if not ordered_key_native_usable(key):
@@ -277,8 +315,18 @@ struct OrderedMap<K, V> where K: Ord + Eq:
             val order = ordered_map_checked_relation(key == cur_key, ordered_key_native_cmp(key, cur_key))
             if order == 0:
                 val previous_value = self.node_values[idx]
+                self.last_freed_slot = -1
                 self.root = self.remove_at(self.root, key)
                 self.count = self.count - 1
+                if self.count == 0:
+                    self.node_keys = []
+                    self.node_values = []
+                    self.node_meta = []
+                    self.free_nodes = []
+                    self.root = -1
+                    self.last_freed_slot = -1
+                else:
+                    self.compact_freed_slot(self.last_freed_slot)
                 return Some(previous_value)
             idx = if order < 0: ord_meta_left(meta) else: ord_meta_right(meta)
         None
@@ -291,6 +339,7 @@ struct OrderedMap<K, V> where K: Ord + Eq:
         self.root = -1
         self.count = 0
         self.last_update_comparisons = 0
+        self.last_freed_slot = -1
 
     fn keys() -> [K]:
         var result: [K] = []

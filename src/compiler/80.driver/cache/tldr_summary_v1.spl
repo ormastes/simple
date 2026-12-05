@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.1\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.4\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -25,12 +25,16 @@ use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_
     digest_v1_text, digest_v1_parse, digest_admits_identity_v1}
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
-    module_tldr_sections_render_v1, module_tldr_sections_parse_v1}
+    module_tldr_sections_render_v1, module_tldr_sections_parse_v1,
+    module_tldr_scan_triple_state_v1 as _tldr_scan_triple_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.1"
+# v1.4: companion sections exclude multiline-string contents. Reject prior
+# same-source summaries whose verified bodies may contain doc-only layouts;
+# the existing publisher regenerates them without deleting unrelated caches.
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.4"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -165,58 +169,18 @@ fn _tldr_reexport_names_v1(spec: text) -> [text]?:
     if names.len() == 0: return None
     Some(names)
 
-# Advance `"""` block state across one line; outside `"""` blocks, respect
-# `#` comments and single/double-quoted literals so embedded quotes do not desync.
-fn _tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> bool:
-    var in_block = start_in_block
-    var in_dq = false
-    var in_sq = false
-    var escaped = false
-    var i = 0
-    val n = line.byte_len()
-    while i < n:
-        val b = line.byte_at(i)
-        if in_block:
-            if b == 34 and i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
-                in_block = false
-                i = i + 3
-                continue
-            i = i + 1
-            continue
-        if in_dq:
-            if escaped:
-                escaped = false
-            elif b == 92:
-                escaped = true
-            elif b == 34:
-                in_dq = false
-            i = i + 1
-            continue
-        if in_sq:
-            if escaped:
-                escaped = false
-            elif b == 92:
-                escaped = true
-            elif b == 39:
-                in_sq = false
-            i = i + 1
-            continue
-        if b == 35:
-            break
-        if b == 39:
-            in_sq = true
-            i = i + 1
-            continue
-        if b == 34:
-            if i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
-                in_block = true
-                i = i + 3
-                continue
-            in_dq = true
-            i = i + 1
-            continue
-        i = i + 1
-    in_block
+fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
+    if word == "impl" or word == "extend":
+        return true
+    if word == "struct" or word == "class" or word == "enum" or word == "bitfield" or word == "type":
+        return true
+    if word == "trait" or word == "val" or word == "const" or word == "var":
+        return true
+    if word == "fn":
+        val lt = decl.index_of("<")
+        val paren = decl.index_of("(")
+        return lt > 0 and (paren < 0 or lt < paren)
+    false
 
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
 pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
@@ -228,6 +192,9 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     var attrs: [text] = []
     var in_docstring = false
     var in_triple_str = false
+    var in_section_block = false
+    var triple_in_section = false
+    var triple_fallback_noted = false
     var li = 0
     while li < lines.len():
         val line = lines[li]
@@ -236,7 +203,16 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_docstring = _tldr_scan_triple_state_v1(line, true)
             continue
         if in_triple_str:
+            # Keep the conservative scalar-surface fallback for column-0
+            # literal contents even though section boundaries now preserve them.
+            if triple_in_section and not triple_fallback_noted and line != "" and
+                    not line.starts_with(" ") and not line.starts_with("\t"):
+                out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_fallback_noted = true
             in_triple_str = _tldr_scan_triple_state_v1(line, true)
+            if not in_triple_str:
+                triple_in_section = false
+                triple_fallback_noted = false
             continue
         if line == "" or line.starts_with("#"):
             continue
@@ -246,12 +222,16 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         if line.starts_with(" ") or line.starts_with("\t"):
             in_triple_str = _tldr_scan_triple_state_v1(line, false)
             if in_triple_str:
-                out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_in_section = in_section_block
+                triple_fallback_noted = false
             continue
         in_triple_str = _tldr_scan_triple_state_v1(line, false)
         if in_triple_str:
             out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+            triple_in_section = false
+            triple_fallback_noted = true
         if line.starts_with("@"):
+            in_section_block = false
             val attr_trimmed = line.trim()
             if attr_trimmed == "@end" or attr_trimmed == "@else" or attr_trimmed == "@else:" or
                     (attr_trimmed.starts_with("@when(") and attr_trimmed.ends_with(":")) or
@@ -270,6 +250,7 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         val sp = decl.index_of(" ")
         val word = if sp > 0: decl.substring(0, sp) else: decl
         val rest = if sp > 0: decl.substring(sp + 1).trim() else: ""
+        in_section_block = _tldr_line_starts_section_v1(word, decl)
         if word == "import" or word == "use" or word == "export":
             # Source-ordered statement text: strip `#` comments outside string
             # literals on each line BEFORE counting `{` / `}` so comment braces
@@ -280,6 +261,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                 in_triple_str = _tldr_scan_triple_state_v1(cont_raw, in_triple_str)
                 if in_triple_str:
                     out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                    triple_in_section = false
+                    triple_fallback_noted = true
                 val next_line = _tldr_strip_line_comment_v1(cont_raw)
                 stmt = stmt + "\n" + next_line
                 li = li + 1
@@ -340,6 +323,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_triple_str = _tldr_scan_triple_state_v1(cont_line, in_triple_str)
             if in_triple_str:
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_in_section = false
+                triple_fallback_noted = true
             header = header + " " + cont_line.trim()
             header_scan = header_scan + "\n" + cont_line.trim()
             li = li + 1
@@ -352,6 +337,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         attrs = []
     if in_docstring:
         out = _tldr_note_fallback_v1(module_id, "unclosed-docstring", out)
+    if in_triple_str and not triple_fallback_noted:
+        out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
     for name in exported:
         out.push("export|" + name)
     if use_stmts.len() > 0:
@@ -389,7 +376,7 @@ pub fn tldr_summary_parse_v1(content: text) -> [text]?:
     val body = content.substring(body_at)
     if _tldr_sha256_v1(body) != recorded: return None
     val (entries, consumed) = module_tldr_sections_parse_v1(body)
-    if consumed != body.len(): return None
+    if consumed != body.byte_len(): return None
     Some(entries)
 
 # readTldr: the verified section set of `module_id`'s published summary.

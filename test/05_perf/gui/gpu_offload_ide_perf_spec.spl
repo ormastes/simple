@@ -1,0 +1,172 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/app/editor/ide_gui_frame.spl 60%
+# @tag: perf, gui, ide, engine2d, vulkan, cuda, gpu_offload
+"""Simple IDE frame on the GPU lanes: parity with software, ratcheted perf.
+
+Renders the IDE shell (`ide_render_gui_frame`: activity bar, explorer, tabs,
+editor with real source, status bar) at 1120x720 on software and on every GPU
+lane the host can run. For each exercised lane it asserts
+
+- no CPU fallback and device provenance (`device_readback`);
+- 0 px against the software frame on every steady-state frame;
+- perf: the steady-state median as permille of the software median, measured
+  in this process, within the committed ratchet `ide_<lane>_permille` in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn` (`_jit_` rows under the JIT).
+
+A lane the host cannot run prints `not exercised`; with SIMPLE_GPU_REQUIRED=1
+zero exercised lanes fails. A missing budget row fails closed.
+
+Run: `bin/simple test test/05_perf/gui/gpu_offload_ide_perf_spec.spl`
+(GPU lanes need a Vulkan ICD, e.g. `VK_ICD_FILENAMES=.../nvidia_icd.json`).
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{IdeGuiFrame, ide_render_gui_frame}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.io_runtime.{env_get}
+use std.gc_async_mut.env.platform.{is_windows}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_image_source_upload_total}
+use std.gc_async_mut.gpu.engine2d.directx_session.{directx_image_source_upload_total}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_engine
+}
+
+val W: i32 = 1120
+val H: i32 = 720
+val STEADY_FRAMES: i64 = 3
+
+fn ide_session() -> EditSession:
+    var session = EditSession.new()
+    session.open_file("src/app/editor/ide_gui_frame.spl")
+    session
+
+describe "Simple IDE frame on GPU lanes":
+    it "renders the IDE on each GPU lane at software parity and within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        val session = ide_session()
+        step("Software IDE frame: the oracle and the steady-state median")
+        val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+        expect(oracle.pixels.len()).to_equal((W * H).to_i64())
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            val _f = ide_render_gui_frame(session, "editor", W, H, "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            i = i + 1
+        val sw_us = gpu_perf_median(sw_samples)
+        var exercised: i64 = 0
+        for lane in ["vulkan", "cuda", "cuda_vulkan", "directx"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] ide {lane}: not exercised (probe not initialized)"
+            else:
+                step("IDE frame on the GPU lane")
+                val t1 = gpu_perf_now_us()
+                val first = ide_render_gui_frame(session, "editor", W, H, lane)
+                val first_us = gpu_perf_now_us() - t1
+                expect(first.resolved_backend).to_equal(lane)
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    val t2 = gpu_perf_now_us()
+                    val got = ide_render_gui_frame(session, "editor", W, H, lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(got.cpu_fallback_reason).to_equal("")
+                    expect(got.cpu_fallback_used).to_equal(false)
+                    expect(got.readback_source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] ide {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} mismatches={mismatches} source={first.readback_source} fallback={first.cpu_fallback_reason}"
+                exercised = exercised + 1
+                expect(mismatches).to_equal(0)
+                val verdict = gpu_perf_judge(gpu_perf_budget_mode(), "ide_" + lane + "_permille", permille, gpu_us)
+                if lane == "directx" and verdict.starts_with("budget-missing:"):
+                    print "[perf] ide directx: provisional (no ratchet row yet: {verdict})"
+                else:
+                    expect(verdict).to_equal("")
+        print "[perf] ide lanes exercised={exercised}"
+        # A GPU host sets SIMPLE_GPU_REQUIRED=1 so an all-"not exercised" run fails.
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised > 0).to_equal(true)
+
+    it "uploads no image on a one-shot vulkan IDE frame that an earlier one-shot frame already uploaded":
+        # @req REQ-2D-OFFLOAD-002
+        # todo 800: every `ide_render_gui_frame` builds a fresh engine, and the
+        # fresh vulkan backend re-uploaded all 57 keyed text images per frame
+        # (3.0 ms of an 8.4 ms frame at 1120x720) that the previous engine had
+        # already uploaded. A key names the same pixels process-wide, so a later
+        # one-shot frame must reuse them: 0 uploads and 0 px against software.
+        # A frame with different text must still upload (no stale reuse).
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] ide vulkan carry-over: not exercised (probe not initialized)"
+            if env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("vulkan lane").to_equal("exercised")
+        else:
+            val session = ide_session()
+            val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+            step("One-shot vulkan IDE frame, then two more of the same frame")
+            val first = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            expect(first.resolved_backend).to_equal("vulkan")
+            val before_later = vulkan_image_source_upload_total()
+            val second = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            val third = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            val later_uploads = vulkan_image_source_upload_total() - before_later
+            expect(later_uploads).to_equal(0)
+            expect(second.resolved_backend).to_equal("vulkan")
+            expect(third.resolved_backend).to_equal("vulkan")
+            expect(second.cpu_fallback_used).to_equal(false)
+            expect(third.cpu_fallback_used).to_equal(false)
+            expect(gpu_perf_count_mismatches(first.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(second.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(third.pixels, oracle.pixels)).to_equal(0)
+            step("A frame with other text uploads its own images, at parity")
+            var other = EditSession.new()
+            other.open_file("src/app/editor/commands.spl")
+            val other_oracle = ide_render_gui_frame(other, "editor", W, H, "software")
+            val before_other = vulkan_image_source_upload_total()
+            val other_frame = ide_render_gui_frame(other, "editor", W, H, "vulkan")
+            val other_uploads = vulkan_image_source_upload_total() - before_other
+            print "[perf] ide vulkan carry-over: later_uploads={later_uploads} other_text_uploads={other_uploads}"
+            expect(other_uploads > 0).to_equal(true)
+            expect(gpu_perf_count_mismatches(other_frame.pixels, other_oracle.pixels)).to_equal(0)
+
+    it "uploads no image on a one-shot directx IDE frame that an earlier one-shot frame already uploaded":
+        # @req REQ-2D-OFFLOAD-002
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("directx")):
+            print "[perf] ide directx carry-over: not exercised (probe not initialized)"
+            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("directx lane").to_equal("exercised")
+        else:
+            val session = ide_session()
+            val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+            step("One-shot directx IDE frame, then two more of the same frame")
+            val first = ide_render_gui_frame(session, "editor", W, H, "directx")
+            expect(first.resolved_backend).to_equal("directx")
+            val before_later = directx_image_source_upload_total()
+            val second = ide_render_gui_frame(session, "editor", W, H, "directx")
+            val third = ide_render_gui_frame(session, "editor", W, H, "directx")
+            val later_uploads = directx_image_source_upload_total() - before_later
+            expect(later_uploads).to_equal(0)
+            expect(second.resolved_backend).to_equal("directx")
+            expect(third.resolved_backend).to_equal("directx")
+            expect(second.cpu_fallback_used).to_equal(false)
+            expect(third.cpu_fallback_used).to_equal(false)
+            expect(gpu_perf_count_mismatches(first.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(second.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(third.pixels, oracle.pixels)).to_equal(0)
+            step("A frame with other text uploads its own images, at parity")
+            var other = EditSession.new()
+            other.open_file("src/app/editor/commands.spl")
+            val other_oracle = ide_render_gui_frame(other, "editor", W, H, "software")
+            val before_other = directx_image_source_upload_total()
+            val other_frame = ide_render_gui_frame(other, "editor", W, H, "directx")
+            val other_uploads = directx_image_source_upload_total() - before_other
+            print "[perf] ide directx carry-over: later_uploads={later_uploads} other_text_uploads={other_uploads}"
+            expect(other_uploads > 0).to_equal(true)
+            expect(gpu_perf_count_mismatches(other_frame.pixels, other_oracle.pixels)).to_equal(0)

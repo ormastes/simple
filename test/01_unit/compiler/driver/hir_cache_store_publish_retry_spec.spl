@@ -1,0 +1,140 @@
+# A failed HIR cache publication (`io-write`) must be retried once, must name
+# which half of the atomic writer refused (the UTF-8 payload codec before any
+# syscall, or the native temp-write/fsync/rename), and must not leak its
+# refusal reason into a later store that refused for a different reason.
+# A shard worker treats the failure as UNCACHED (the main build lowers the
+# module), never as a fatal infrastructure error -- the store's own contract
+# is "a cache that cannot store is a slow build, not a wrong one".
+#
+# Incident: P4 cli-debug-xray failed every run (cold included) with
+# `HIR shard cache publication failed` -> pool cancel -> 1705 modules BLOCKED,
+# link skipped (doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md).
+#
+# Failure injection reuses the existing fixture shape: a real non-empty
+# directory at the final cache path blocks the rename on every platform.
+
+use std.spec.*
+use app.io.env_ops.{env_get, env_set}
+use test.fixtures.compiler.completeness95.hir_cases_v1.{fixture_hir_module_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load,
+    hir_cache_store_failures, hir_cache_summary, hir_cache_enabled, hir_cache_path,
+    hir_cache_last_refusal_is_io_v1, hir_cache_store_write_retries_v1,
+    hir_cache_last_write_failure_class_v1, hir_shard_store_refusal_note_v1}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_file_read_text(path: text) -> text
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_dir_create_all(path: text) -> bool
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+fn read_source(path: text) -> text:
+    rt_file_read_text(path)
+
+describe "HIR cache publication failure":
+    it "retries a failed native publish once, counts one failure and names the native class":
+        val dir = "build/hir_cache_publish_retry_{rt_getpid()}"
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val saved_cache = env_get("SIMPLE_HIR_CACHE") ?? ""
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "publish-retry-spec")).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_be(true)
+        expect(hir_cache_enabled()).to_equal(true)
+
+        val final_path = hir_cache_path("retry")
+        expect(rt_dir_create_all(final_path)).to_equal(true)
+        expect(rt_file_write_text(final_path + "/keep.txt", "block the rename\n")).to_equal(true)
+        val before_failures = hir_cache_store_failures()
+        val before_retries = hir_cache_store_write_retries_v1()
+
+        val stored = hir_cache_store("retry", fixture_hir_module_v1(false), [])
+
+        expect(stored).to_equal(false)
+        expect(hir_cache_last_refusal_is_io_v1()).to_equal(true)
+        # Retried exactly once, and the retry is not a second counted failure.
+        expect(hir_cache_store_write_retries_v1()).to_equal(before_retries + 1)
+        expect(hir_cache_store_failures()).to_equal(before_failures + 1)
+        # The cause is no longer collapsed into a bare bool.
+        expect(hir_cache_last_write_failure_class_v1()).to_equal("native")
+        expect(hir_cache_summary()).to_contain("reason=io-write ")
+        expect(hir_cache_summary()).to_contain("io_class=native")
+        # The shard worker's note carries the class and the retry, and says
+        # the module is lowered by the main build (UNCACHED, not fatal).
+        val note = hir_shard_store_refusal_note_v1("src/x.spl")
+        expect(note).to_contain("io-write")
+        expect(note).to_contain("native")
+        expect(note).to_contain("retried once")
+        # ...and the native writer's failing step and errno: the final path is a
+        # non-empty directory, so the temp write succeeds and rename(2) refuses.
+        expect(note).to_contain("native writer step=rename errno=")
+        expect(note).to_contain("lowered by the main build")
+
+        val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        val _dir = env_set("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        val _cache = env_set("SIMPLE_HIR_CACHE", saved_cache)
+        val _gone = rt_dir_remove_all(dir)
+
+    it "resets the per-store refusal reason so a later non-I/O refusal is not read as io-write":
+        val dir = "build/hir_cache_publish_reset_{rt_getpid()}"
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val saved_cache = env_get("SIMPLE_HIR_CACHE") ?? ""
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "publish-reset-spec")).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_be(true)
+
+        val final_path = hir_cache_path("reset-io")
+        expect(rt_dir_create_all(final_path)).to_equal(true)
+        expect(rt_file_write_text(final_path + "/keep.txt", "block the rename\n")).to_equal(true)
+        expect(hir_cache_store("reset-io", fixture_hir_module_v1(false), [])).to_equal(false)
+        expect(hir_cache_last_refusal_is_io_v1()).to_equal(true)
+
+        # An invalid parser record refuses before any write and sets no
+        # reason of its own; it must not inherit the previous io-write.
+        expect(hir_cache_store("reset-parser", fixture_hir_module_v1(false), [], "bogus-record")).to_equal(false)
+        expect(hir_cache_last_refusal_is_io_v1()).to_equal(false)
+
+        # A successful store also clears it.
+        expect(hir_cache_store("reset-io", fixture_hir_module_v1(false), [])).to_equal(false)
+        expect(hir_cache_last_refusal_is_io_v1()).to_equal(true)
+        expect(hir_cache_store("reset-ok", fixture_hir_module_v1(false), [])).to_equal(true)
+        expect(hir_cache_last_refusal_is_io_v1()).to_equal(false)
+        # The end-of-build summary still names the last failure.
+        expect(hir_cache_summary()).to_contain("reason=io-write ")
+
+        val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        val _dir = env_set("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        val _cache = env_set("SIMPLE_HIR_CACHE", saved_cache)
+        val _gone = rt_dir_remove_all(dir)
+
+    it "still rejects a corrupted cache entry after a successful publish":
+        val dir = "build/hir_cache_publish_corrupt_{rt_getpid()}"
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val saved_cache = env_get("SIMPLE_HIR_CACHE") ?? ""
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "publish-corrupt-spec")).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_be(true)
+
+        expect(hir_cache_store("corrupt", fixture_hir_module_v1(false), [])).to_equal(true)
+        val path = hir_cache_path("corrupt")
+        expect(hir_cache_load("corrupt").is_some()).to_equal(true)
+        val original = rt_file_read_text(path)
+        # Keep the header, flip the body: the checksum must refuse it.
+        expect(rt_file_write_text(path, original + "tampered")).to_equal(true)
+        expect(hir_cache_load("corrupt").is_none()).to_equal(true)
+
+        val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        val _dir = env_set("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        val _cache = env_set("SIMPLE_HIR_CACHE", saved_cache)
+        val _gone = rt_dir_remove_all(dir)
+
+    it "makes a shard publication refusal UNCACHED, never a fatal infrastructure error":
+        val src = read_source("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(src).not_to_contain("HIR shard cache publication failed for")
+        expect(src).not_to_contain("HIR shard archive publication: ")
+        expect(src).to_contain("hir_shard_store_refusal_note_v1(source.path)")

@@ -11,7 +11,7 @@
 
 use std.nogc_sync_mut.io.process_ops.{process_kill, process_is_running, process_run_bounded}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
 
 # ============================================================================
 # Module State - Active Tracking
@@ -31,6 +31,17 @@ var _last_heartbeat_ms = 0
 # PID Tracking
 # ============================================================================
 
+# P1 Array.contains loses highword i64 identity; see
+# array_contains_highword_i64_identity_2026_11_30. Keep opaque owner tokens exact.
+fn _same_pid(left: i64, right: i64) -> bool:
+    left == right
+
+fn tracker_has_pid(pid: i64) -> bool:
+    for tracked_pid in _tracked_pids:
+        if _same_pid(tracked_pid, pid):
+            return true
+    false
+
 fn tracker_register_pid(pid: i64):
     """
     Register a child process PID for tracking.
@@ -45,7 +56,13 @@ fn tracker_register_pid(pid: i64):
         tracker_register_pid(pid)
     """
     if pid > 0:
-        _tracked_pids.push(pid)
+        # Module-global receiver mutation can be lost by the P1 interpreter.
+        # Keep ownership explicit; the real tagged-Windows-token regression
+        # verifies registration survives and a reaped child releases once.
+        var registered = _tracked_pids
+        if not tracker_has_pid(pid):
+            registered.push(pid)
+            _tracked_pids = registered
 
 fn tracker_get_pids() -> [i64]:
     """Get list of all tracked PIDs"""
@@ -55,7 +72,7 @@ fn tracker_unregister_pid(pid: i64):
     """Remove PID from tracking (after successful wait)"""
     var filtered: [i64] = []
     for p in _tracked_pids:
-        if p != pid:
+        if not _same_pid(p, pid):
             filtered.push(p)
     _tracked_pids = filtered
 

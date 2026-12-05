@@ -1,0 +1,87 @@
+name: Linux Self-Hosted Runtime Smoke
+
+on:
+  push:
+    branches: [main, master, develop, 'release/**']
+    paths:
+      - 'src/lib/**'
+      - 'src/compiler_rust/**'
+      - 'src/runtime/**'
+      - 'bin/release/**'
+      - 'test/ci/normalize_path.spl'
+      - 'test/ci/shell_exec.spl'
+      - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
+  pull_request:
+    branches: [main, master, develop, 'release/**']
+    types: [labeled]
+    paths:
+      - 'src/lib/**'
+      - 'src/compiler_rust/**'
+      - 'src/runtime/**'
+      - 'bin/release/**'
+      - 'test/ci/normalize_path.spl'
+      - 'test/ci/shell_exec.spl'
+      - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
+  schedule:
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  path-and-process:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install bootstrap Rust toolchain
+      uses: dtolnay/rust-toolchain@nightly
+      with:
+        toolchain: nightly-2026-09-15
+        components: rustfmt, clippy
+
+    - name: Install pinned bootstrap LLVM
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: sh scripts/ci/install-selfhost-linux-llvm.shs
+
+    - name: Cache bootstrap toolchain objects
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/compiler_rust/target
+        key: path-normalization-bootstrap-${{ runner.os }}-${{ hashFiles('src/compiler_rust/Cargo.lock', 'src/compiler_rust/**/*.toml', 'src/compiler_rust/**/*.rs', 'src/runtime/**') }}
+        restore-keys: |
+          path-normalization-bootstrap-${{ runner.os }}-
+
+    - name: Provision self-hosted bin/simple
+      run: |
+        set -eu
+        sh scripts/ci/provision-cache-writer-runtime.shs
+        test -x bin/simple
+        bin/simple --version
+
+    - name: Test path normalization
+      run: |
+        set -eu
+        actual=$(bin/simple run test/ci/normalize_path.spl)
+        test "$actual" = '/usr/bin/local'
+
+    - name: Test process execution
+      run: |
+        set -eu
+        actual=$(bin/simple run test/ci/shell_exec.spl)
+        test "$actual" = 'test'

@@ -67,11 +67,11 @@ fn list_rules() -> [text]:
         names = names + [rule.name]
     names
 
-fn lookup_rule(name: text):
+fn lookup_rule(name: text) -> DesugarRule?:
     for rule in _rules:
         if rule.name == name:
-            return rule
-    nil
+            return Some(rule)
+    None
 
 fn unregister_desugar_rule(name: text) -> bool:
     var remaining: [DesugarRule] = []
@@ -207,8 +207,8 @@ describe "Sugar Plugin AC-3b: PERF-SUGAR-002 gemm_add hook":
         expect(found.?).to_equal(true)
         # Verify the ast_rewrite_fn sentinel is preserved through the registry round-trip.
         var ast_fn: i64 = -1
-        if found.?:
-            ast_fn = found.ast_rewrite_fn
+        if val Some(r) = found:
+            ast_fn = r.ast_rewrite_fn
         expect(ast_fn).to_equal(0)
 
     it "[STATIC-NEXT] markers required at three named sites (Phase 5 contract)":
@@ -237,13 +237,13 @@ describe "Sugar Plugin AC-3b: PERF-SUGAR-002 gemm_add hook":
         expect(backend).to_contain("__simple_runtime_matmul")
 
     it "FR-PLUG-0004 resolved: Cranelift matrix ops lower to runtime imports":
-        # Previously MatMul/Broadcast shared the generic integer-add fallback.
-        # The adapter now emits dedicated runtime-import calls for each of them;
-        # only Pow and future unsupported ops keep the scalar fallback.
+        # MatMul/Broadcast ops each lower to a dedicated runtime import.
+        # Only a corrupted operator value reaches the codegen-error arm.
         val cranelift = rt_file_read_text("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl") ?? ""
 
-        expect(cranelift).to_contain("fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, a: i64, b: i64, left_operand: MirOperand, right_operand: MirOperand, func: MirFunction) -> i64")
+        expect(cranelift).to_contain("fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, right_value: i64, left_operand: MirOperand, right_operand: MirOperand, func: MirFunction, result_type: MirType) -> i64")
         expect(cranelift).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"__simple_runtime_matmul\", [a, b])")
         expect(cranelift).to_contain("translate_runtime_import_call_i64(ctx, cl_module, \"__simple_runtime_broadcast_add\", [a, b])")
-        expect(cranelift).to_contain("# Pow and unsupported future ops still use the scalar fallback.")
+        expect(cranelift).to_contain("\"__simple_runtime_broadcast_pow\", [a, b])")
+        expect(cranelift).to_contain("E-BACKEND-CRANELIFT-BINOP")
         expect(cranelift).to_contain("cranelift_iadd(ctx, a, b)")

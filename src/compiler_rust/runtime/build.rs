@@ -6,6 +6,8 @@ use std::process::Command;
 
 #[path = "src/runtime_export_scan.rs"]
 mod runtime_export_scan;
+#[path = "src/runtime_manifest_scan.rs"]
+mod runtime_manifest_scan;
 #[path = "src/runtime_signature_scan.rs"]
 mod runtime_signature_scan;
 
@@ -14,6 +16,7 @@ fn main() {
     emit_cdylib_soname();
     println!("cargo:rerun-if-changed=../common/src/runtime_symbols.rs");
     println!("cargo:rerun-if-changed=src/runtime_export_scan.rs");
+    println!("cargo:rerun-if-changed=src/runtime_manifest_scan.rs");
     println!("cargo:rerun-if-changed=src/runtime_signature_scan.rs");
     println!("cargo:rerun-if-changed=../compiler/src/codegen/runtime_sffi.rs");
     println!("cargo:rerun-if-changed=src");
@@ -106,31 +109,7 @@ fn main() {
     let driver_hooks = env::var_os("CARGO_FEATURE_DRIVER_HOOKS").is_some();
     const DRIVER_HOOK_SYMBOLS: &[&str] = &["rt_cli_run_file"];
 
-    let mut seen = HashSet::new();
-    let mut symbols = Vec::new();
-    let mut in_list = false;
-
-    for line in content.lines() {
-        if line.contains("pub const RUNTIME_SYMBOL_NAMES") {
-            in_list = true;
-            continue;
-        }
-        if !in_list {
-            continue;
-        }
-        if line.contains("];") {
-            break;
-        }
-        if let Some(start) = line.find('"') {
-            let rest = &line[start + 1..];
-            if let Some(end) = rest.find('"') {
-                let symbol = rest[..end].to_string();
-                if seen.insert(symbol.clone()) {
-                    symbols.push(symbol);
-                }
-            }
-        }
-    }
+    let symbols = runtime_manifest_scan::runtime_manifest_symbols(&content);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut generated = String::new();
@@ -329,6 +308,7 @@ fn canonical_runtime_symbol_declaration(
 fn rust_abi_type(ty: &str) -> &'static str {
     match ty {
         "I8" => "i8",
+        "I16" => "i16",
         "I32" => "i32",
         "I64" => "i64",
         "F64" => "f64",
@@ -337,6 +317,7 @@ fn rust_abi_type(ty: &str) -> &'static str {
 }
 
 fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target_os: &str, linux_uring: bool) {
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     build.define("SIMPLE_RUNTIME_RUST_COLLECTION_CAPTURE_PROVIDER", None);
     build.opt_level(2).warnings(false).cargo_metadata(false);
     if linux_uring {
@@ -361,6 +342,12 @@ fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target
     // Bootstrap-only compatibility: the seed cannot link the canonical Pure
     // Simple timestamp module. Stage4 never enables this provider.
     build.define("SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT", None);
+    if target_os == "windows"
+        && target_env == "gnu"
+        && env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default().is_empty()
+    {
+        build.define("SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT_STRONG", None);
+    }
     // This crate is also a dlopen'ed GPU provider DSO: no initial-exec TLS,
     // or the DSO is DF_STATIC_TLS and dlopen fails (runtime_timestamp.c).
     build.define("SIMPLE_RUNTIME_DYNAMIC_TLS", None);
@@ -374,7 +361,7 @@ fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target
         build.define("SIMPLE_RUNTIME_RUST_PROVIDES_HEAP_COUNTERS", None);
         build.define("SIMPLE_RUNTIME_RUST_PROVIDES_AES_ROUND_U8X16", None);
     }
-    if env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "msvc" {
+    if target_env != "msvc" {
         build.flag_if_supported("-std=gnu11");
     } else {
         build.flag_if_supported("/std:c11");

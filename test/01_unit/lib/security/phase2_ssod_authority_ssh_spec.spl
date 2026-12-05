@@ -1,0 +1,199 @@
+# Purpose and audience: Phase 2 executable specification for ssod private authority,
+# device enrollment, SSH user/host CA & KRL, V2 broker/constrained-agent SSH, and workload binding.
+# @req REQ-SEC-PHASE2-SSOD-SSH
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId}
+use std.common.contracts.security.authority_descriptor_v1.{AuthorityDescriptorV1, EnrollmentStatusV1}
+use std.common.contracts.security.provider_v1.{KeyPurpose}
+use std.common.contracts.security.ssh_cert_v1.{SshTransportModeV2}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.nogc_sync_mut.security.providers.registry_v1.{domain_separated_payload}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{
+    approve_pending_enrollment,
+    begin_device_enrollment,
+    complete_device_enrollment,
+    enrollment_challenge_bytes
+}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{
+    CaKeyPairV1,
+    SshCaServiceV1,
+    verify_ssh_certificate
+}
+use std.nogc_sync_mut.security.ssod.ssh_broker_v2.{
+    BrokerOwnedSshParamsV2,
+    ConstrainedAgentParamsV2,
+    SshTargetV2,
+    build_broker_owned_ssh_plan_v2,
+    build_constrained_agent_ssh_plan_v2
+}
+use std.nogc_sync_mut.security.workload.admission_v1.{
+    GatewayCallerProofV1,
+    WorkloadExecutionIntentV1,
+    admit_workload_execution
+}
+
+fn _seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 5) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Phase 2 private authority, enrollment proof, and external identity linking":
+    it "rejects replay, swapped pubkey, expired challenge, and self-approval during enrollment":
+        step("Verify 7-step enrollment protocol negative and positive cases")
+        val uca = CaKeyPairV1.from_seed("uca-1", "user-ca", _seed(1u8)).unwrap()
+        val hca = CaKeyPairV1.from_seed("hca-1", "host-ca", _seed(2u8)).unwrap()
+        val tmk = CaKeyPairV1.from_seed("tmk-1", "trust-mgmt", _seed(3u8)).unwrap()
+        val oidc = CaKeyPairV1.from_seed("oidc-1", "oidc", _seed(4u8)).unwrap()
+        val pmk = CaKeyPairV1.from_seed("pmk-1", "policy-verify", _seed(5u8)).unwrap()
+
+        val auth_desc = AuthorityDescriptorV1(
+            realm: RealmId(value: "corp.local"),
+            issuer_url: "https://sso.corp.local",
+            tls_ca_pem: "PEM",
+            policy_verify_pubkey_hex: pmk.pubkey_hex,
+            ssh_user_ca_pubkey_hex: uca.pubkey_hex,
+            ssh_host_ca_pubkey_hex: hca.pubkey_hex,
+            oidc_verify_pubkey_hex: oidc.pubkey_hex,
+            trust_mgmt_pubkey_hex: tmk.pubkey_hex,
+            version: 1,
+            valid_from_sec: 100,
+            valid_until_sec: 999999
+        )
+        expect(auth_desc.is_valid_at(1000)).to_equal(true)
+
+        var store = AuthorityStoreV1.new("corp.local")
+        store.register_principal("alice")
+        store.register_principal("admin-approver")
+        val sess = store.create_session("alice", "dev-0", "ed25519", 1000 * 1000, 3600000).unwrap()
+
+        # Explicit external OIDC identity linking keyed by (issuer, subject)
+        expect(store.link_external_identity("https://idp.example", "sub-999", "alice", 1000).is_ok()).to_equal(true)
+        expect(store.resolve_external_identity("https://idp.example", "sub-999").unwrap().value).to_equal("alice")
+        expect(store.link_external_identity("https://idp.example", "sub-999", "admin-approver", 1000).is_err()).to_equal(true)
+
+        val dev_seed = _seed(50u8)
+        val dev_pub = ed25519_pubkey(dev_seed)
+        val other_pub = ed25519_pubkey(_seed(51u8))
+
+        val ch = begin_device_enrollment(store, auth_desc, sess, 1, dev_pub, "developer", 1000, 120).unwrap()
+        val msg = domain_separated_payload(KeyPurpose.DeviceEnrollment, enrollment_challenge_bytes(ch))
+        val sig = pure_ed25519_sign(dev_seed, dev_pub, msg)
+
+        # Swapped public key fails
+        expect(complete_device_enrollment(store, auth_desc, ch.tx_id, other_pub, sig, false, 1010).is_err()).to_equal(true)
+        # Expired challenge fails
+        expect(complete_device_enrollment(store, auth_desc, ch.tx_id, dev_pub, sig, false, 1200).is_err()).to_equal(true)
+
+        # Valid completion yields PendingApproval (never auto-approved)
+        val pending = complete_device_enrollment(store, auth_desc, ch.tx_id, dev_pub, sig, false, 1010).unwrap()
+        val is_pending = match pending.status:
+            EnrollmentStatusV1.PendingApproval: true
+            _: false
+        expect(is_pending).to_equal(true)
+
+        # Replay of same challenge fails
+        expect(complete_device_enrollment(store, auth_desc, ch.tx_id, dev_pub, sig, false, 1015).is_err()).to_equal(true)
+
+        # Self-approval fails; separate approver succeeds
+        expect(approve_pending_enrollment(store, pending, PrincipalId(value: "alice"), 1020).is_err()).to_equal(true)
+        val approved = approve_pending_enrollment(store, pending, PrincipalId(value: "admin-approver"), 1020).unwrap()
+        val is_approved = match approved.status:
+            EnrollmentStatusV1.Approved: true
+            _: false
+        expect(is_approved).to_equal(true)
+
+describe "Phase 2 SSH CA issuance, KRL revocation, V2 transport modes, and workload admission":
+    it "issues signed SSH certificates, enforces KRL revocation, and blocks wrong CA/principal":
+        step("Verify User CA vs Host CA separation, KRL revocation, and V2 SSH plans")
+        val uca = CaKeyPairV1.from_seed("uca-1", "user-ca", _seed(11u8)).unwrap()
+        val hca = CaKeyPairV1.from_seed("hca-1", "host-ca", _seed(12u8)).unwrap()
+        val tmk = CaKeyPairV1.from_seed("tmk-1", "trust-mgmt", _seed(13u8)).unwrap()
+        val ca = SshCaServiceV1.new("corp.local", uca, hca, tmk).unwrap()
+
+        var store = AuthorityStoreV1.new("corp.local")
+        store.register_principal("bob")
+        val sess = store.create_session("bob", "dev-1", "ed25519", 1000 * 1000, 7200000).unwrap()
+        val user_pub = ed25519_pubkey(_seed(61u8))
+        val host_pub = ed25519_pubkey(_seed(62u8))
+
+        # Template violation rejected
+        expect(ca.issue_user_certificate(store, sess, 1, user_pub, ["root"], "bob", true, 1000, 3600).is_err()).to_equal(true)
+
+        val ucert = ca.issue_user_certificate(store, sess, 1, user_pub, ["bob"], "bob", true, 1000, 3600).unwrap()
+        val hcert = ca.issue_host_certificate(store, host_pub, ["build-1.corp.local"], 1000, 86400).unwrap()
+        val empty_krl = ca.revoke_certificate_and_publish_krl(store, 999999, 1000)
+
+        expect(verify_ssh_certificate(ucert, uca.pubkey, "bob", empty_krl, 1, 1500).is_ok()).to_equal(true)
+        expect(verify_ssh_certificate(ucert, hca.pubkey, "bob", empty_krl, 1, 1500).is_err()).to_equal(true)
+        expect(verify_ssh_certificate(ucert, uca.pubkey, "mallory", empty_krl, 1, 1500).is_err()).to_equal(true)
+        expect(verify_ssh_certificate(hcert, hca.pubkey, "build-1.corp.local", empty_krl, 1, 1500).is_ok()).to_equal(true)
+
+        # Revoke user cert serial and publish KRL
+        val krl2 = ca.revoke_certificate_and_publish_krl(store, ucert.serial, 1600)
+        expect(verify_ssh_certificate(ucert, uca.pubkey, "bob", krl2, 2, 1650).is_err()).to_equal(true)
+        expect(verify_ssh_certificate(ucert, uca.pubkey, "bob", empty_krl, 3, 1650).is_err()).to_equal(true)
+
+        # V2 SSH transport modes
+        val target = SshTargetV2(
+            host: "10.0.0.5",
+            port: 22,
+            user: "bob",
+            host_alias: "build-1.corp.local",
+            known_hosts_path: "/var/simple/known_hosts",
+            remote_executable: "/usr/local/bin/simple"
+        )
+        val broker_plan = build_broker_owned_ssh_plan_v2(target, BrokerOwnedSshParamsV2(
+            identity_path: "/var/simple/id_ed25519",
+            certificate_path: "/var/simple/id_ed25519-cert.pub",
+            verified_host_ca_hex: hca.pubkey_hex
+        ))
+        expect(broker_plan.is_ok()).to_equal(true)
+        expect(broker_plan.unwrap().forwarding_disabled).to_equal(true)
+
+        # ConstrainedAgentV2 fails closed without cryptographic session binding
+        expect(build_constrained_agent_ssh_plan_v2(target, ConstrainedAgentParamsV2(
+            explicit_agent_socket: "/run/user/1000/ssecd.sock",
+            exact_key_fingerprint: "fp-1",
+            session_binding_supported: false,
+            verified_host_ca_hex: hca.pubkey_hex
+        )).is_err()).to_equal(true)
+        val agent_plan = build_constrained_agent_ssh_plan_v2(target, ConstrainedAgentParamsV2(
+            explicit_agent_socket: "/run/user/1000/ssecd.sock",
+            exact_key_fingerprint: "fp-1",
+            session_binding_supported: true,
+            verified_host_ca_hex: hca.pubkey_hex
+        ))
+        expect(agent_plan.is_ok()).to_equal(true)
+
+    it "rejects untrusted user headers, wrong audience/env, and agent escalation on workload admission":
+        step("Verify admit_workload_execution bindings and idempotent operation replay")
+        var store = AuthorityStoreV1.new("corp.local")
+        val intent = WorkloadExecutionIntentV1(
+            operation_id: "op-100",
+            host_audience: "host://build-1",
+            workspace_root: "/srv/ws/proj1",
+            environment_digest: "sha256:env1",
+            operation: "build.compile",
+            is_agent_workload: true,
+            may_outlive_session: false,
+            max_lease_ms: 3600000
+        )
+        # Raw forwarded header fails
+        expect(admit_workload_execution(store, GatewayCallerProofV1.UntrustedHeaderOnly("alice"), intent, "host://build-1", "sha256:env1", ["build.compile"], 1000).is_err()).to_equal(true)
+        # Wrong host audience fails
+        expect(admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "s1", 1), intent, "host://other", "sha256:env1", ["build.compile"], 1000).is_err()).to_equal(true)
+        # Wrong env digest fails
+        expect(admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "s1", 1), intent, "host://build-1", "sha256:other", ["build.compile"], 1000).is_err()).to_equal(true)
+
+        # Agent workload clamps lease to 15 min (900000 ms) and admits idempotently
+        val p1 = admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "s1", 1), intent, "host://build-1", "sha256:env1", ["build.compile"], 1000).unwrap()
+        expect(p1.expires_at_ms).to_equal(1000 + 900000)
+        val p2 = admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "s1", 1), intent, "host://build-1", "sha256:env1", ["build.compile"], 2000).unwrap()
+        expect(p2.permit_id).to_equal(p1.permit_id)

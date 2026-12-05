@@ -1,5 +1,7 @@
 # 2D Engine backend traits.
 
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+
 class Engine2DReadback:
     pixels: [u32]
     source: text
@@ -7,6 +9,22 @@ class Engine2DReadback:
     device_identity: i64
     pixel_count: i64
     checksum: i64
+
+# reason: predicate over the canonical backend key every Engine2D owner already carries as text
+@allow(primitive_api)
+pub fn engine2d_readback_pixels_are_callers(backend_name: text) -> bool:
+    """True when a readback from this backend hands its caller a fresh array.
+
+    Only then may a caller release a frame it is done with. Listed are the
+    backends whose release has been run under
+    `SIMPLE_ARRAY_FREE_QUARANTINE=1`: software and cpu snapshot their buffer
+    on a full readback (`read_pixels` / `read_pixels_with_source`; their
+    `read_pixels_damaged` returns the mirror itself, so a damaged-readback
+    frame must never be released),
+    Vulkan never hands out its host mirror (`_mirror_pixels_for_caller`), and
+    DirectX downloads into a fresh caller-owned `[u32]` via `dx_sffi_download_u32s`.
+    """
+    backend_name == "software" or backend_name == "cpu" or backend_name == "vulkan" or backend_name == "directx"
 
 fn engine2d_readback(pixels: [u32], source: text) -> Engine2DReadback:
     engine2d_readback_with_handle(pixels, source, 0)
@@ -35,10 +53,29 @@ pub fn engine2d_pixel_checksum(pixels: [u32], row_len: i64) -> i64:
     and surfaces repeat themselves: a row equal to the row above reuses that
     row's sum, a block equal to the block above reuses that block's sum,
     and a flat block is value * count. 3600x3040 catalog frame: 3.5 s ->
-    ~0.7 s with the width, ~1.3 s without. Pinned by
-    readback_checksum_frame_rows_spec.spl.
+    ~0.7 s with the width, ~1.3 s without.
+
+    Compiled lanes sum the pixels in one pass instead: the row and block
+    route copies every row into a fresh array and slices every block, and
+    the seed JIT frees none of them -- 2.2 frames of array capacity per
+    readback (17.7 MB at 1280x800, every frame of a retained GUI window).
+    doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md
     """
     val total = pixels.len()
+    if not heap_arrays_owned_by_value():
+        var flat: i64 = 0
+        var i: i64 = 0
+        # Eight pixels per iteration: the same sum (i64 addition of values
+        # below 2^32 is exact in any order), 1.85x faster under the seed JIT
+        # (921,600 pixels: 1340 -> 725 us), which pays per loop iteration.
+        val unrolled_end = total - (total % 8)
+        while i < unrolled_end:  # cpu-lane-loop-ok: compiled one-pass sum, no allocation
+            flat = flat + (pixels[i] as i64) + (pixels[i + 1] as i64) + (pixels[i + 2] as i64) + (pixels[i + 3] as i64) + (pixels[i + 4] as i64) + (pixels[i + 5] as i64) + (pixels[i + 6] as i64) + (pixels[i + 7] as i64)
+            i = i + 8
+        while i < total:  # cpu-lane-loop-ok: the last total % 8 pixels
+            flat = flat + (pixels[i] as i64)
+            i = i + 1
+        return flat % 2147483647
     val w = if row_len > 0: row_len else: 256
     val blk: i64 = 256
     var bs: [i64] = [0; (w + blk - 1) / blk]

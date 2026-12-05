@@ -43,3 +43,10 @@ fexecve path, the helper candidate e98275fca0 remains unintegrated (not
 evidence), and truthful helper-build provenance plus pre-spawn supervision
 are still missing. Resume conditions are recorded in this doc; the work is
 the SimpleOS/WM evidence lane's, not a P3 tools patch.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Duplicate verification:** Exact TLDR summary of canonical bug `wm_glass_qemu_evidence_contract_p1_2026-07-27` (identical `/dev/fd/7` stop, helper candidate `e98275fca0`, BRR2 commits `a2e949d838`/`2edbe367ed`/`c10eff40a9`, and QEMU evidence gaps).
+- **Parent status:** Canonical shard `doc/08_tracking/bug/db/wm_glass_qemu_evidence_contract_p1_2026-07-27.sdn` is active with status `fix-implemented-verification-pending` (`updated_at = 2026-11-26`; live QEMU runs pending).
+- **Status:** `resolved-duplicate` (canonical parent: `wm_glass_qemu_evidence_contract_p1_2026-07-27`).

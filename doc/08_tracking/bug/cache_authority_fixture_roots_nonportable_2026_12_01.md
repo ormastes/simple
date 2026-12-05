@@ -1,0 +1,56 @@
+# Cache authority fixtures use nonportable roots
+
+Status: **fixing; test portability patch UNVERIFIED**. This is fixture debt,
+not a declaration that the compiler/cache product is in development.
+
+Frozen source8c/P1 diagnostic receipts22,28,42,44 reach unavailable cache root
+authority. The selected binary SHA256 is
+`6a34e043d409575d97018a1909764863936f291dba75a9c1ebcaf518b7024c5b`;
+its recorded seed revision is `156d68b87ed07d900f0ee4b354a390bd026bf5f0`.
+At that revision `interpreter_extern/cache_host.rs:151` calls the Rust host
+owner, whose `cfg(windows)` implementation at
+`runtime/src/cache_host_authority_v1.rs:1581-1627` returns unsupported `-1`.
+This patch cannot enable that provider. Native C Windows implementation exists,
+but its presence is not RC71 qualification.
+
+## Independent fixture defects and repair
+
+The real root authority requires an absolute existing directory. The coherent
+CAS fixture instead supplies relative, removed roots without creating them.
+The gateway, reader-pin and RR fixtures hardcode POSIX `/tmp` roots, which are
+not drive-absolute Windows paths. Each now uses canonical temp/path resolution
+and a private fixture factory, following the existing bootstrap Hello runtime
+fixture pattern. A PID/case-specific sibling claim is created exclusively;
+preexisting roots are refused; the new directory must be real and no-follow.
+No startup cleanup deletes an unowned root. Only successfully claimed roots
+are cleaned after their scenario, followed by claim removal. Failure leaves the
+owned fixture available for diagnosis rather than deleting unrelated paths.
+
+| Fixture | Retained real oracle | Setup correction |
+|---|---|---|
+| coherent_snapshot_cas_spec | Content identity across roots; corruption quarantine; final-component symlink refusal | Absolute claimed parent and explicitly created worktree-a/worktree-b |
+| gateway_reader_pin_spec | Manifest/catalog match; forged/expired pin and corruption refusal | Absolute claimed reader roots; native-object address-only negative remains unprovisioned |
+| reader_pin_gc_guard_spec | Pin identity/generation/lifetime and unavailable GC authority refusal | Absolute claimed roots; missing-root negative uses a never-created child of an owned parent |
+| reverse_reference_coordinator_p5_spec | Persist/read exact RR shard; typed miss; corrupt object rejection | Absolute claimed roots; fail with existing persistence error and return before empty-digest use |
+
+The deliberate absent-root and invalid-epoch expected errors remain unchanged.
+The RR positive persistence/digest/readback/corruption expectations remain after
+the new fail-fast guard. No production CAS permissions, path guard, hash,
+schema, visibility, runtime implementation or public API changes were made.
+
+## Remaining diagnostic and qualification limits
+
+The RR production facade currently discards the underlying typed CAS Err and
+returns `rr_shard_persist_rejected`. The fixture now retains this FIRST visible
+error instead of creating a secondary empty-digest address error. Enriching the
+production error remains a separate held proposal, requiring error-value
+compatibility review; this patch does not claim to recover discarded data.
+
+No test, native compiler or manual-generation command has run for this patch.
+Known unsupported P1 Windows CAS cases must not be replayed as verification.
+Supported provider admission and serial execution authorization are required
+before real positive/negative storage checks. Original cap closures remain.
+Current patch and manuals are not release qualification or verifyPASS.
+
+Metadata review: all four manuals are current. Every scan retains one SSDOC-TRC-003 blocker for declared requirements without scenario bindings (effective score 49). Their process exits were zero, but this is not verification PASS. Functional qualification remains pending on a supported native provider; no P1 unsupported-authority cases were retried.
+

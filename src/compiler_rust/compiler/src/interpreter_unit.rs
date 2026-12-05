@@ -109,6 +109,26 @@ pub(crate) fn unit_suffix_declared_in_file(suffix: &str) -> bool {
 /// Check if a type name is a registered unit family or compound unit
 /// Returns true if the type name refers to a unit type that can be used for type checking
 pub(crate) fn is_unit_type(type_name: &str) -> bool {
+    if matches!(
+        type_name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "isize"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "text"
+            | "char"
+            | "nil"
+    ) {
+        return false;
+    }
     // Check if it's a unit family (like "length", "time")
     let is_family = UNIT_FAMILY_CONVERSIONS.with(|cell| cell.borrow().contains_key(type_name));
     if is_family {

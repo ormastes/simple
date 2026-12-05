@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn result_map_field_placeholder_emits_runtime_closure_and_rt_map() {
         let ir = compile_source_to_llvm_ir(
-            "struct StorageRootResolution:\n    roots: text\n\nenum Result<T, E>:\n    Ok(T)\n    Err(E)\n\nfn inspect() -> Result<StorageRootResolution, text>:\n    Result.Ok(StorageRootResolution(roots: \"ok\"))\n\nfn resolve_roots():\n    inspect().map(_.roots)\n",
+            "struct StorageRootResolution:\n    roots: text\n\nfn inspect() -> Result<StorageRootResolution, text>:\n    Ok(StorageRootResolution(roots: \"ok\"))\n\nfn resolve_roots():\n    inspect().map(_.roots)\n",
         );
         assert!(ir.contains("@rt_closure_new("), "expected rt_closure_new:\n{ir}");
         assert!(ir.contains("$boxed\""), "expected $boxed lambda thunk:\n{ir}");

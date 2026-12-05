@@ -62,3 +62,25 @@ is pending; the earlier six-effect PASS does not cover these added cases.
 Keep issue
 #2980 open until the compiler repair passes its original direct-field-call
 regression and affected runner modules.
+
+## Windows native fixture verification (2026-11-30)
+
+The caller workarounds were removed in [#11439](https://github.com/ormastes/simple/pull/11439).
+The Windows Phase 1 compiler from protected source
+`c6dd83aa8ec413e250a3e25a34630229d1216245` built both the tracked
+`original_form.spl` fixture and a copy changing only its five callable-field
+sites from `(port.callback)(...)` to `port.callback(...)`.
+[Producer job](https://github.com/ormastes/simple/actions/runs/46366212013/job/141676781903)
+
+Both executables exited zero and printed `callback-field-explicit-call-original: pass`.
+That exit verifies the selected ports, both boolean returns, integer and record
+fields, text slicing, arena joins and ten callback effects. Both native builds
+used `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`, `SIMPLE_NO_STUB_FALLBACK=1`,
+LLVM-MinGW 20260922 UCRT, and a process-local 14 GiB memory reserve.
+
+- Producer SHA-256 `c4f1979ff2f2a9527c4897645b39601bf5976de449a4642194b85c907fc54e4d`
+- Original fixture executable SHA-256 `66cc544e0dc5560c400c02c85a1409d34dbe215425aa1da0b7c83d04761a230c`
+- Direct-call executable SHA-256 `11ce3980bc36636ee317be60cdc043380799a40fc3835b26779a991215930ac8`
+
+Verification of the affected runner modules and the expanded fixture on ARM
+and RISC-V remains open.

@@ -59,28 +59,75 @@ fn _set_cell(grid: Grid, x: i64, y: i64, ch: text):
 # cells (the second holds "" so a joined row keeps the right display width), a
 # combining mark joins the previous cell, and a wide character that would
 # straddle the region edge becomes a space instead of being half-written.
+# ANSI escape sequences and C0/DEL/C1 control characters are stripped (`\t`
+# becomes a single space) so raw escapes never corrupt panel layout.
 fn _put_str(grid: Grid, x: i64, y: i64, max_w: i64, s: text):
+    if max_w <= 0:
+        return
     val cps = text_codepoints(s)
     var col = 0
     var last = -1
     var i = 0
     while i < cps.len():
-        val w = codepoint_cells(cps[i])
+        val cp = cps[i]
+        if cp == 0x1B:
+            while i < cps.len() and cps[i] == 0x1B:
+                i = i + 1
+            if i < cps.len():
+                if cps[i] == 91:
+                    i = i + 1
+                    while i < cps.len() and not (cps[i] >= 64 and cps[i] <= 126):
+                        i = i + 1
+                    if i < cps.len():
+                        i = i + 1
+                elif cps[i] == 93:
+                    i = i + 1
+                    while i < cps.len():
+                        if cps[i] == 7:
+                            i = i + 1
+                            break
+                        if cps[i] == 27 and i + 1 < cps.len() and cps[i + 1] == 92:
+                            i = i + 2
+                            break
+                        i = i + 1
+                else:
+                    i = i + 1
+            continue
+        if cp == 9:
+            if col + 1 > max_w:
+                break
+            _set_cell(grid, x + col, y, " ")
+            last = col
+            col = col + 1
+            i = i + 1
+            continue
+        if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+            i = i + 1
+            continue
+        val w = codepoint_cells(cp)
         if w == 0:
             if last >= 0 and y >= 0 and y < grid.height and x + last >= 0 and x + last < grid.width:
                 val at = y * grid.width + x + last
-                grid.cells[at] = grid.cells[at] + char_from_codepoint(cps[i])
+                grid.cells[at] = grid.cells[at] + char_from_codepoint(cp)
         else:
             if col + w > max_w:
                 if col < max_w:
                     _set_cell(grid, x + col, y, " ")
                 break
-            _set_cell(grid, x + col, y, char_from_codepoint(cps[i]))
+            _set_cell(grid, x + col, y, char_from_codepoint(cp))
             if w == 2:
                 _set_cell(grid, x + col + 1, y, "")
             last = col
             col = col + w
         i = i + 1
+
+fn _put_box_line(grid: Grid, r: Rect, row_offset: i64, s: text):
+    if r.w < 3 or r.h < 3 or row_offset < 1:
+        return
+    val row = r.y + row_offset
+    if row >= r.y + r.h - 1:
+        return
+    _put_str(grid, r.x + 1, row, r.w - 2, s)
 
 fn _draw_box(grid: Grid, r: Rect):
     if r.w <= 1 or r.h <= 1:
@@ -233,7 +280,7 @@ fn _pending_count(sessions: [SessionView]) -> i64:
 
 fn _render_roster(grid: Grid, r: Rect, input: WorkbenchRenderInput):
     _draw_box(grid, r)
-    _put_str(grid, r.x + 1, r.y + 1, r.w - 2, "Agents")
+    _put_box_line(grid, r, 1, "Agents")
     var row = r.y + 2
     var i = 0
     # Fleet hosts (id, transport kind, state -- never command args) take the
@@ -257,43 +304,43 @@ fn _render_roster(grid: Grid, r: Rect, input: WorkbenchRenderInput):
 
 fn _render_details(grid: Grid, r: Rect, input: WorkbenchRenderInput):
     _draw_box(grid, r)
-    _put_str(grid, r.x + 1, r.y + 1, r.w - 2, "Selected")
+    _put_box_line(grid, r, 1, "Selected")
     val idx = _find_index(input.sessions, input.selected)
     if idx < 0:
-        _put_str(grid, r.x + 1, r.y + 2, r.w - 2, "No selection")
+        _put_box_line(grid, r, 2, "No selection")
         return
     val s = input.sessions[idx]
     # Doc §5.1: the compact summary is identity/turn/transport; lifecycle
     # and capability evidence are secondary metadata behind an expanded
     # inspector, not squeezed into this always-visible 5-8 row region.
-    _put_str(grid, r.x + 1, r.y + 2, r.w - 2, s.label + " / " + s.provider)
-    _put_str(grid, r.x + 1, r.y + 3, r.w - 2, "Turn: " + turn_text(s.turn))
-    _put_str(grid, r.x + 1, r.y + 4, r.w - 2, "Transport: " + transport_text(s.transport))
+    _put_box_line(grid, r, 2, s.label + " / " + s.provider)
+    _put_box_line(grid, r, 3, "Turn: " + turn_text(s.turn))
+    _put_box_line(grid, r, 4, "Transport: " + transport_text(s.transport))
 
 fn _render_composer(grid: Grid, r: Rect, input: WorkbenchRenderInput):
     _draw_box(grid, r)
     # Visible `To <agent>` indicator bound to the draft's OWN captured
     # target -- never the currently selected row. That is what stops a
     # focus change from silently redirecting an in-flight draft.
-    _put_str(grid, r.x + 1, r.y + 1, r.w - 2, "To " + _label_for(input.sessions, input.draft.target) + "  [" + input_mode_text(input.draft.mode) + "]")
-    _put_str(grid, r.x + 1, r.y + 2, r.w - 2, input.draft.body)
+    _put_box_line(grid, r, 1, "To " + _label_for(input.sessions, input.draft.target) + "  [" + input_mode_text(input.draft.mode) + "]")
+    _put_box_line(grid, r, 2, input.draft.body)
 
 fn _render_active(grid: Grid, r: Rect, input: WorkbenchRenderInput):
     _draw_box(grid, r)
     val idx = _find_index(input.sessions, input.selected)
     if idx < 0:
-        _put_str(grid, r.x + 1, r.y + 1, r.w - 2, "No session selected")
+        _put_box_line(grid, r, 1, "No session selected")
         return
     val s = input.sessions[idx]
-    _put_str(grid, r.x + 1, r.y + 1, r.w - 2, s.label + " / " + s.provider + " / " + turn_text(s.turn))
-    _put_str(grid, r.x + 1, r.y + 2, r.w - 2, "ACTIVE SESSION")
-    _put_str(grid, r.x + 1, r.y + 3, r.w - 2, "Transport: " + transport_text(s.transport))
+    _put_box_line(grid, r, 1, s.label + " / " + s.provider + " / " + turn_text(s.turn))
+    _put_box_line(grid, r, 2, "ACTIVE SESSION")
+    _put_box_line(grid, r, 3, "Transport: " + transport_text(s.transport))
     # Live terminal output. No pane attached says so rather than filling the
     # region with invented conversation text.
     if input.active_pane_id == "":
-        _put_str(grid, r.x + 1, r.y + 4, r.w - 2, "Pane: none attached")
+        _put_box_line(grid, r, 4, "Pane: none attached")
         return
-    _put_str(grid, r.x + 1, r.y + 4, r.w - 2,
+    _put_box_line(grid, r, 4,
         pane_binding_label(resolve_pane_binding(input.bindings, s.id, input.pane_generation)))
     var row = r.y + 5
     var i = 0
@@ -310,8 +357,8 @@ fn _render_previews(grid: Grid, previews: [Rect], input: WorkbenchRenderInput):
         if not same_session(s.id, input.selected):
             val r = previews[shown]
             _draw_box(grid, r)
-            _put_str(grid, r.x + 1, r.y + 1, r.w - 2, s.label + " / " + turn_text(s.turn))
-            _put_str(grid, r.x + 1, r.y + 2, r.w - 2, "[read-only]")
+            _put_box_line(grid, r, 1, s.label + " / " + turn_text(s.turn))
+            _put_box_line(grid, r, 2, "[read-only]")
             shown = shown + 1
         i = i + 1
 

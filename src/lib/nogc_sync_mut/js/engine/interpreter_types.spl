@@ -7,31 +7,256 @@ use std.nogc_sync_mut.js.engine.js_error.{js_nan}
 
 pub val RETURN_SIGNAL = "__return__"
 
+# Default watchdog budgets for one task (script, host callback, microtask drain
+# or timer callback); past either one the task ends with a RangeError.
+# Chromium has no such cap, so these only bound a runaway script.
+# MAX_SCRIPT_EXECUTION_STEPS counts eval_expression steps: 20,000,000 is
+# about 2,500,000 iterations of `s = s + i`, or 5 s of `while (true) {}`
+# (seed f43f68c218e). The old value, 100,000, stopped a 20,000-iteration
+# loop, and execute() still returned Ok.
+# JS_SCOPE_STEP_COST is what creating one scope costs in steps. Environment
+# frames are never released, so plain steps do not bound memory: at
+# 20,000,000 plain steps, 6,670,000 calls of an empty function took 14 GB
+# and 10,000,000 iterations of a `let` body 6.6 GB. At 20 steps per scope
+# one task creates under 1,000,000 scopes, about 2 GB at worst.
+# These live here (not in interpreter.spl) because js/engine/runtime.spl
+# imports interpreter.spl back: class/fn imports tolerate that cycle, a val
+# import from a still-loading module does not.
+pub val MAX_SCRIPT_EXECUTION_STEPS: i64 = 20000000
+pub val JS_SCOPE_STEP_COST: i64 = 20
+
+# Text up to this many bytes is answered by a direct walk, without the ring.
+pub val JS_UNIT_DIRECT_BYTES: i64 = 256
+
+# JS nesting bound. js_nesting approximates host frames, because the seed
+# interpreter aborts the whole host at 1000 Simple frames. eval_expression and
+# exec_statement count 2 per level (the frame plus the eval_*/exec_* helper it
+# calls), _js_to_primitive counts 1, and _invoke_function_with_this counts
+# JS_REENTRY_WEIGHT to cover the uncounted native helper chain of a callback.
+# A RangeError is thrown only at function entry (JS_MAX_CALL_NESTING), as in
+# Chromium, so catch/finally code and the caller's pending assignments still run.
+# JS_MAX_NESTING is a backstop for deep expressions with no call in between.
+# Measured 2026-11-30 under bin/simple test (seed f43f68c218e): with the call
+# limit raised to 950 and the backstop to 1050, none of the 57 review probes
+# (callbacks, ToPrimitive, call/apply/bind, deep expressions) aborted the
+# host. At 900 plain `f(n-1)` recursion reaches f(111); f(112) throws.
+pub val JS_MAX_CALL_NESTING: i64 = 650
+pub val JS_MAX_NESTING: i64 = 750
+pub val JS_REENTRY_WEIGHT: i64 = 5
+
+# Host-DOM mutation retention ceilings, enforced where scripted DOM mutations
+# are staged into the host document. Same cycle-breaking move as above:
+# interpreter_eval_member.spl imports interpreter.spl back (impl JsInterpreter).
+pub val JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS: i64 = 32768
+pub val JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES: i64 = 64 * 1024 * 1024
+
+# Text up to this many bytes is answered by a direct walk, without the ring.
+# Lives here so interpreter_eval_member.spl and interpreter_string_methods.spl
+# can import it without triggering a circular `val` import on interpreter.spl.
+pub val JS_UNIT_DIRECT_BYTES: i64 = 256
+
 class Environment:
     bindings: Dict<text, JsValue>
     is_strict: bool
     parent: i64
+    # Argument values of the call that owns this frame, until the script reads
+    # `arguments` and the object is created from them (has_pending_args).
+    pending_args: [JsValue]
+    has_pending_args: bool
+
+    fn clone() -> Environment:
+        Environment(bindings: self.bindings, is_strict: self.is_strict, parent: self.parent, pending_args: self.pending_args, has_pending_args: self.has_pending_args)
 
 fn env_new() -> Environment:
-    Environment(bindings: {}, is_strict: false, parent: -1)
+    Environment(bindings: {}, is_strict: false, parent: -1, pending_args: [], has_pending_args: false)
 
 class EnvironmentStack:
     frames: [Environment]
+    # Flat parent view of the same chain the frames walk uses: env_parent_ids[i]
+    # is the parent of env i (or -1 for a root). Maintained in lockstep with
+    # frames by create_env so owners can inspect or reject forged links without
+    # a hop-bound walk. next_id mirrors frames.len() and is the rejection
+    # oracle: a parent at or beyond it is a future/self alias.
+    env_parent_ids: [i64]
+    # env_is_block[i] is true for a block, loop, catch or case scope: a `var`
+    # there belongs to the nearest enclosing frame that is not a block (the
+    # function, module or global frame). Lockstep with frames.
+    env_is_block: [bool]
+    # env_captured[i] is true when a closure, bound function, or coroutine
+    # references env i or one of its descendants. Lockstep with frames.
+    env_captured: [bool]
+    next_id: i64
+    free_frames: [Environment]
+    # Parameter names of a sloppy-mode call with simple parameters, keyed by
+    # its frame, for a mapped `arguments` object. Written by create_call_env
+    # whenever it keeps pending args; read only while has_pending_args.
+    mapped_params: Dict<i64, [text]>
+    # Top-level script lexical bindings (`let`, `const`, `class`) live outside
+    # frame 0 so they shadow `window` / `var` without becoming `window` properties.
+    global_lexical: Dict<text, JsValue>
+    global_const: Dict<text, bool>
 
 fn env_stack_new() -> EnvironmentStack:
-    EnvironmentStack(frames: [env_new()])
+    # Interpreter entry: frame 0 is the pre-created global the JsInterpreter
+    # addresses as env 0 from birth.
+    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], next_id: 1, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
 
 impl EnvironmentStack:
     static fn new() -> EnvironmentStack:
-        env_stack_new()
+        # Standalone entry (specs, fixtures): an empty stack; the first
+        # create_env(-1) allocates the root env as id 0.
+        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], next_id: 0, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
+
+    fn clone() -> EnvironmentStack:
+        var cloned_frames: [Environment] = []
+        var i = 0
+        while i < self.frames.len():
+            cloned_frames.push(self.frames[i].clone())
+            i = i + 1
+        var cloned_parents: [i64] = []
+        var j = 0
+        while j < self.env_parent_ids.len():
+            cloned_parents.push(self.env_parent_ids[j])
+            j = j + 1
+        var cloned_blocks: [bool] = []
+        var k = 0
+        while k < self.env_is_block.len():
+            cloned_blocks.push(self.env_is_block[k])
+            k = k + 1
+        var cloned_captured: [bool] = []
+        var c = 0
+        while c < self.env_captured.len():
+            cloned_captured.push(self.env_captured[c])
+            c = c + 1
+        var cloned_lex: Dict<text, JsValue> = {}
+        for lk in self.global_lexical.keys():
+            cloned_lex[lk] = self.global_lexical[lk]
+        var cloned_const: Dict<text, bool> = {}
+        for ck in self.global_const.keys():
+            cloned_const[ck] = self.global_const[ck]
+        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, next_id: self.next_id, free_frames: [], mapped_params: self.mapped_params, global_lexical: cloned_lex, global_const: cloned_const)
+
+    me _take_frame() -> Environment:
+        if self.free_frames.len() > 0:
+            val last_idx = self.free_frames.len() - 1
+            val reused = self.free_frames[last_idx]
+            self.free_frames.pop()
+            return reused
+        env_new()
 
     me create_env(parent: i64) -> i64:
-        var frame = env_new()
-        val new_id = self.frames.len()
-        if parent >= 0 and parent < new_id:
+        # Reject future/self aliases (parent at or beyond the next id, or below
+        # the root sentinel) without creating anything; a stale or forged id
+        # must not occupy a slot. Valid parents create the frame and record the
+        # parent in both views.
+        if parent < -1 or parent >= self.next_id:
+            return -1
+        var frame = self._take_frame()
+        if parent >= 0:
             frame.parent = parent
+        else:
+            frame.parent = -1
+        val new_id = self.next_id
         self.frames.push(frame)
+        self.env_parent_ids.push(parent)
+        self.env_is_block.push(false)
+        self.env_captured.push(false)
+        self.next_id = self.next_id + 1
         new_id
+
+    # Allocate a function call frame with bindings and optional pending `arguments`
+    # populated before pushing, avoiding per-parameter struct round-trips.
+    # `map_args`: the function is sloppy-mode, so `arguments` aliases the
+    # parameters unless one of them is non-simple (a lowered `__simple_` name).
+    me create_call_env(parent: i64, param_names: [text], arg_vals: [JsValue], this_val: JsValue, keep_pending_args: bool, map_args: bool, super_fn: i64, fn_id: i64) -> i64:
+        if parent < -1 or parent >= self.next_id:
+            return -1
+        var frame = self._take_frame()
+        var bindings = frame.bindings
+        var pi = 0
+        val plen = param_names.len()
+        while pi < plen:
+            var pv = JsValue.Undefined
+            if pi < arg_vals.len():
+                pv = arg_vals[pi]
+            bindings[param_names[pi]] = pv
+            pi = pi + 1
+        bindings["this"] = this_val
+        if super_fn >= 0:
+            bindings["__simple_super"] = JsValue.Function(id: super_fn)
+            bindings["__simple_class"] = JsValue.Function(id: fn_id)
+        frame.bindings = bindings
+        frame.is_strict = false
+        frame.parent = if parent >= 0: parent else: -1
+        if keep_pending_args:
+            var pa = frame.pending_args
+            if pa.len() > 0:
+                pa.clear()
+            var ai = 0
+            while ai < arg_vals.len():
+                pa.push(arg_vals[ai])
+                ai = ai + 1
+            frame.pending_args = pa
+        frame.has_pending_args = keep_pending_args
+        val new_id = self.next_id
+        if keep_pending_args:
+            var mapped = map_args and plen > 0
+            var mi = 0
+            while mapped and mi < plen:
+                if param_names[mi].starts_with("__simple_"):
+                    mapped = false
+                mi = mi + 1
+            if mapped:
+                self.mapped_params[new_id] = param_names
+            elif self.mapped_params.has(new_id):
+                self.mapped_params[new_id] = []
+        self.frames.push(frame)
+        self.env_parent_ids.push(parent)
+        self.env_is_block.push(false)
+        self.env_captured.push(false)
+        self.next_id = self.next_id + 1
+        new_id
+
+    # Mark `env` and its non-global ancestor chain captured so trailing pops
+    # never reclaim frames still reachable via a closure, bound fn, or coroutine.
+    me mark_captured(env: i64):
+        var current = env
+        var hops = 0
+        val max_hops = self.env_captured.len()
+        while current > 0 and current < self.env_captured.len() and hops <= max_hops:
+            if self.env_captured[current]:
+                return
+            self.env_captured[current] = true
+            current = self.env_parent_ids[current]
+            hops = hops + 1
+
+    # A block, loop, catch or case scope inside `parent`; see env_is_block.
+    me create_block_env(parent: i64) -> i64:
+        val id = self.create_env(parent)
+        if id >= 0:
+            self.env_is_block[id] = true
+        id
+
+    # The frame a `var` in `env` declares into: `env` itself unless it is a
+    # block scope, else its nearest enclosing non-block frame.
+    fn var_scope(env: i64) -> i64:
+        var current = env
+        var hops = 0
+        val max_hops = self.env_is_block.len()
+        while current >= 0 and current < self.env_is_block.len() and self.env_is_block[current] and hops <= max_hops:
+            current = self.env_parent_ids[current]
+            hops = hops + 1
+        current
+
+    # Bind each of `names` that frame `env` does not bind yet to undefined.
+    me declare_absent(env: i64, names: [text]):
+        if env < 0 or env >= self.frames.len():
+            return
+        var frame = self.frames[env]
+        for name in names:
+            if not frame.bindings.has(name):
+                frame.bindings[name] = JsValue.Undefined
+        self.frames[env] = frame
 
     me define_var(env: i64, name: text, value: JsValue):
         if env < 0 or env >= self.frames.len():
@@ -39,6 +264,75 @@ impl EnvironmentStack:
         var frame = self.frames[env]
         frame.bindings[name] = value
         self.frames[env] = frame
+
+    # Record the argument values of the call that owns `env`.
+    me set_pending_args(env: i64, values: [JsValue]):
+        if env < 0 or env >= self.frames.len():
+            return
+        var frame = self.frames[env]
+        if frame.pending_args.len() > 0:
+            frame.pending_args.clear()
+        var i = 0
+        val n = values.len()
+        while i < n:
+            frame.pending_args.push(values[i])
+            i = i + 1
+        frame.has_pending_args = true
+        self.frames[env] = frame
+
+    # The nearest frame from `env` outward whose call has not yet had its
+    # `arguments` object created; -1 when a nearer frame binds `arguments`
+    # or no call owns the chain.
+    me pending_args_env(env: i64) -> i64:
+        var current = env
+        var hops = 0
+        val max_hops = self.frames.len()
+        while current >= 0 and current < self.frames.len() and hops <= max_hops:
+            val frame = self.frames[current]
+            if frame.bindings.has("arguments"):
+                return -1
+            if frame.has_pending_args:
+                return current
+            current = frame.parent
+            hops = hops + 1
+        -1
+
+    # Bind the created `arguments` object in `env` and drop the pending values.
+    me bind_arguments(env: i64, value: JsValue):
+        var frame = self.frames[env]
+        frame.bindings["arguments"] = value
+        if frame.pending_args.len() > 16:
+            frame.pending_args = []
+        elif frame.pending_args.len() > 0:
+            frame.pending_args.clear()
+        frame.has_pending_args = false
+        self.frames[env] = frame
+
+    # Drop uncaptured trailing frames from `first` on without invalidating any
+    # captured live `env_id` (`env_captured`), recycling popped frames for reuse.
+    me release_from(first: i64):
+        if first < 1 or first >= self.next_id:
+            return
+        while self.frames.len() > first:
+            val top = self.frames.len() - 1
+            if self.env_captured[top]:
+                break
+            var frame = self.frames[top]
+            self.frames.pop()
+            self.env_parent_ids.pop()
+            self.env_is_block.pop()
+            self.env_captured.pop()
+            if self.free_frames.len() < 4096 and frame.bindings.len() <= 64:
+                frame.bindings.clear()
+                if frame.pending_args.len() > 16:
+                    frame.pending_args = []
+                elif frame.pending_args.len() > 0:
+                    frame.pending_args.clear()
+                frame.is_strict = false
+                frame.parent = -1
+                frame.has_pending_args = false
+                self.free_frames.push(frame)
+        self.next_id = self.frames.len()
 
     # Walk the parent chain from `env` looking for an existing binding.
     # Returns the env id holding the binding, or -1 if none in the chain.
@@ -54,32 +348,76 @@ impl EnvironmentStack:
             hops = hops + 1
         -1
 
+    # Walk local/closure/block scopes from `env` up to (excluding) global frame 0.
+    me _resolve_above_global(env: i64, name: text) -> i64:
+        var current = env
+        var hops = 0
+        val max_hops = self.frames.len()
+        while current > 0 and current < self.frames.len() and hops <= max_hops:
+            val frame = self.frames[current]
+            if frame.bindings.has(name):
+                return current
+            current = frame.parent
+            hops = hops + 1
+        -1
+
+    me define_global_lexical(name: text, value: JsValue, is_const: bool):
+        self.global_lexical[name] = value
+        if is_const:
+            self.global_const[name] = true
+
+    fn has_global_lexical(name: text) -> bool:
+        self.global_lexical.has(name)
+
+    fn is_const_binding(env: i64, name: text) -> bool:
+        if self._resolve_above_global(env, name) > 0:
+            return false
+        self.global_const.has(name)
+
+    fn get_var_scope_binding(name: text) -> JsValue?:
+        if self.frames.len() > 0:
+            val global_frame = self.frames[0]
+            if global_frame.bindings.has(name):
+                return Some(global_frame.bindings[name])
+        None
+
+    me remove_var_scope_binding(name: text):
+        if self.frames.len() > 0:
+            var global_frame = self.frames[0]
+            if global_frame.bindings.has(name):
+                global_frame.bindings.remove(name)
+                self.frames[0] = global_frame
+
     me set_var(env: i64, name: text, value: JsValue):
-        val holder = self._resolve_env(env, name)
-        if holder >= 0:
+        val holder = self._resolve_above_global(env, name)
+        if holder > 0:
             var frame = self.frames[holder]
             frame.bindings[name] = value
             self.frames[holder] = frame
             return
-        if env != 0 and self.frames.len() > 0:
+        if self.global_lexical.has(name):
+            if not self.global_const.has(name):
+                self.global_lexical[name] = value
+            return
+        if self.frames.len() > 0:
             var global_frame = self.frames[0]
             if global_frame.bindings.has(name):
                 global_frame.bindings[name] = value
                 self.frames[0] = global_frame
                 return
-        if env >= 0 and env < self.frames.len():
-            var fallback_frame = self.frames[env]
-            fallback_frame.bindings[name] = value
-            self.frames[env] = fallback_frame
-            return
+        # Sloppy-mode assignment to an undeclared name creates a global, as the
+        # bytecode tier (JS_BC_SETG) and Chromium do. `var` is hoisted, so a
+        # declared name always resolves above.
         self.define_var(0, name, value)
 
     me get_var(env: i64, name: text) -> JsValue?:
-        val holder = self._resolve_env(env, name)
-        if holder >= 0:
+        val holder = self._resolve_above_global(env, name)
+        if holder > 0:
             val frame = self.frames[holder]
             return Some(frame.bindings[name])
-        if env != 0 and self.frames.len() > 0:
+        if self.global_lexical.has(name):
+            return Some(self.global_lexical[name])
+        if self.frames.len() > 0:
             val global_frame = self.frames[0]
             if global_frame.bindings.has(name):
                 return Some(global_frame.bindings[name])
@@ -93,8 +431,115 @@ class CallFrame:
     return_value: JsValue
     has_return: bool
 
+    fn clone() -> CallFrame:
+        CallFrame(
+            function_name: self.function_name,
+            env_id: self.env_id,
+            line: self.line,
+            this_value: self.this_value,
+            return_value: self.return_value,
+            has_return: self.has_return
+        )
+
 fn call_frame_new(name: text) -> CallFrame:
     CallFrame(function_name: name, env_id: -1, line: 0, this_value: JsValue.Undefined, return_value: JsValue.Undefined, has_return: false)
+
+fn _exprs_use_arguments(exprs: [JsExpression]) -> bool:
+    var i = 0
+    while i < exprs.len():
+        if _expr_uses_arguments(exprs[i]):
+            return true
+        i = i + 1
+    false
+
+fn _expr_uses_arguments(expr: JsExpression) -> bool:
+    match expr:
+        JsExpression.Literal(_): false
+        JsExpression.Identifier(name): name == "arguments" or name == "eval"
+        JsExpression.Binary(_, left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.Unary(_, operand): _expr_uses_arguments(operand)
+        JsExpression.Call(callee, args): _expr_uses_arguments(callee) or _exprs_use_arguments(args)
+        JsExpression.Member(object, _): _expr_uses_arguments(object)
+        JsExpression.ComputedMember(object, property): _expr_uses_arguments(object) or _expr_uses_arguments(property)
+        JsExpression.Assignment(target, value): _expr_uses_arguments(target) or _expr_uses_arguments(value)
+        JsExpression.Array(elements): _exprs_use_arguments(elements)
+        JsExpression.ObjectExpr(properties):
+            for prop in properties:
+                if _expr_uses_arguments(prop.value):
+                    return true
+            false
+        JsExpression.Ternary(condition, consequent, alternate):
+            _expr_uses_arguments(condition) or _expr_uses_arguments(consequent) or _expr_uses_arguments(alternate)
+        JsExpression.ArrowFunction(_, body, is_arrow):
+            if is_arrow:
+                return _stmts_use_arguments(body)
+            false
+        JsExpression.SpreadElement(argument): _expr_uses_arguments(argument)
+        JsExpression.TemplateLiteral(_, expressions): _exprs_use_arguments(expressions)
+        JsExpression.Delete(del_expr): _expr_uses_arguments(del_expr)
+        JsExpression.InstanceOf(left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.InExpr(left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.NewExpr(callee, args): _expr_uses_arguments(callee) or _exprs_use_arguments(args)
+        JsExpression.ObjectPattern(props):
+            for prop in props:
+                if _expr_uses_arguments(prop.value):
+                    return true
+            false
+        JsExpression.ArrayPattern(elements): _exprs_use_arguments(elements)
+
+fn _stmt_uses_arguments(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.VarDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.LetDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.ConstDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.DestructVarDecl(pattern, init, _): _expr_uses_arguments(pattern) or _expr_uses_arguments(init)
+        JsStatement.ExprStmt(expr): _expr_uses_arguments(expr)
+        JsStatement.Return(value): _expr_uses_arguments(value)
+        JsStatement.If(cond, then_body, else_body):
+            _expr_uses_arguments(cond) or _stmts_use_arguments(then_body) or _stmts_use_arguments(else_body)
+        JsStatement.While(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
+        JsStatement.DoWhile(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
+        JsStatement.For(init, cond, update, body):
+            if val Some(init_stmt) = init:
+                if _stmt_uses_arguments(init_stmt):
+                    return true
+            if val Some(cond_expr) = cond:
+                if _expr_uses_arguments(cond_expr):
+                    return true
+            if val Some(update_expr) = update:
+                if _expr_uses_arguments(update_expr):
+                    return true
+            _stmts_use_arguments(body)
+        JsStatement.ForIn(_, object, body): _expr_uses_arguments(object) or _stmts_use_arguments(body)
+        JsStatement.ForOf(_, iterable, body): _expr_uses_arguments(iterable) or _stmts_use_arguments(body)
+        JsStatement.Block(stmts): _stmts_use_arguments(stmts)
+        JsStatement.FnDecl(_, _, _): false
+        JsStatement.TryCatch(try_body, _, catch_body, finally_body):
+            _stmts_use_arguments(try_body) or _stmts_use_arguments(catch_body) or _stmts_use_arguments(finally_body)
+        JsStatement.Switch(discriminant, cases):
+            if _expr_uses_arguments(discriminant):
+                return true
+            for sc in cases:
+                if val Some(test) = sc.test:
+                    if _expr_uses_arguments(test):
+                        return true
+                if _stmts_use_arguments(sc.consequent):
+                    return true
+            false
+        JsStatement.ThrowStmt(expr): _expr_uses_arguments(expr)
+        JsStatement.BreakStmt: false
+        JsStatement.ContinueStmt: false
+        JsStatement.ClassDecl(_, _, _, _): false
+        JsStatement.LabeledStmt(_, body): _stmt_uses_arguments(body)
+        JsStatement.VarHoist(_): false
+
+fn _stmts_use_arguments(stmts: [JsStatement]) -> bool:
+    var i = 0
+    while i < stmts.len():
+        if _stmt_uses_arguments(stmts[i]):
+            return true
+        i = i + 1
+    false
 
 class JsFunction:
     name: text
@@ -102,9 +547,14 @@ class JsFunction:
     body: [JsStatement]
     closure_env: i64
     is_arrow: bool
+    uses_arguments: bool
 
     static fn create(name: text, params: [text], body: [JsStatement], closure_env: i64) -> JsFunction:
-        JsFunction(name: name, params: params, body: body, closure_env: closure_env, is_arrow: false)
+        JsFunction.make(name, params, body, closure_env, false)
+
+    static fn make(name: text, params: [text], body: [JsStatement], closure_env: i64, is_arrow: bool) -> JsFunction:
+        val needs_args = if is_arrow: false else: _stmts_use_arguments(body)
+        JsFunction(name: name, params: params, body: body, closure_env: closure_env, is_arrow: is_arrow, uses_arguments: needs_args)
 
 class NativeIdMapping:
     first: i64
@@ -119,19 +569,103 @@ fn to_number(v: JsValue) -> f64:
         JsValue.Null: 0.0
         JsValue.Boolean(b): if b: 1.0 else: 0.0
         JsValue.Number(n): n
-        JsValue.String(s): s.parse_f64() ?? js_nan()
+        JsValue.String(s): _js_string_to_number(s)
         JsValue.Object(_): js_nan()
         JsValue.Array(_): 0.0
         JsValue.Function(_): js_nan()
 
+# ECMA-262 StringToNumber: surrounding whitespace is ignored and an empty or
+# blank string is 0 (`+[]` is `+""` is 0, `+" 5 "` is 5).
+fn _js_string_to_number(s: text) -> f64:
+    val fast = s.parse_f64()
+    if fast.is_some():
+        return fast ?? 0.0
+    val t = s.trim()
+    if t == "":
+        return 0.0
+    if t == "Infinity" or t == "+Infinity":
+        return 1.0 / 0.0
+    if t == "-Infinity":
+        return -1.0 / 0.0
+    t.parse_f64() ?? js_nan()
+
+fn js_remainder(dividend: f64, divisor: f64) -> f64:
+    """ECMA-262 Number::remainder: truncated, the result takes the sign of the
+    dividend. Independent of how a backend lowers f64 `%` (the seed JIT
+    floors it), so both tiers agree."""
+    # x - x is 0 only for a finite x (Infinity - Infinity and NaN - NaN are
+    # NaN), which keeps the hot path free of helper calls.
+    if divisor == 0.0 or divisor != divisor or dividend - dividend != 0.0:
+        return js_nan()
+    if divisor - divisor != 0.0:
+        return dividend  # finite % +/-Infinity
+    var r = dividend % divisor
+    if r == 0.0:
+        return dividend * 0.0  # a zero remainder keeps the dividend's sign: -4 % 2 is -0
+    if (r < 0.0) != (dividend < 0.0):
+        r = r - divisor
+    r
+
+fn js_to_int32(n: f64) -> i64:
+    """ECMA-262 ToInt32: truncate, wrap modulo 2^32 into [-2^31, 2^31);
+    NaN and +/-Infinity are 0."""
+    var i = f64_to_i64(js_remainder(n, 4294967296.0))
+    if i < 0:
+        i = i + 4294967296
+    if i >= 2147483648:
+        i = i - 4294967296
+    i
+
+fn js_to_uint32(n: f64) -> i64:
+    """ECMA-262 ToUint32: ToInt32 read as unsigned, in [0, 2^32)."""
+    val i = js_to_int32(n)
+    if i < 0: i + 4294967296 else: i
+
 fn js_number_to_string(n: f64) -> text:
-    """ECMA-262 ToString(Number): an integral value carries no fractional part."""
+    """ECMA-262 ToString(Number): an integral value carries no fractional
+    part, and a magnitude from 1e21 or below 1e-6 uses exponent form."""
     if n != n:
         return "NaN"
+    if n - n != 0.0:  # only +/-Infinity once NaN is excluded
+        return if n > 0.0: "Infinity" else: "-Infinity"
+    if n == 0.0:
+        return "0"  # covers -0, which ToString also prints as "0"
     val s = "{n}"
+    if n >= 1.0e21 or n <= -1.0e21 or (n < 0.000001 and n > -0.000001):
+        return _js_exponent_text(s)
     if s.ends_with(".0"):
         return s.slice(0, s.byte_len() - 2)
     s
+
+fn _js_exponent_text(plain: text) -> text:
+    """Exponent form (1.23e+22, 1.5e-10) of a finite, non-zero number that
+    `plain` spells as a shortest round-trip plain decimal."""
+    var sign = ""
+    var s = plain
+    if s.starts_with("-"):
+        sign = "-"
+        s = s.slice(1, s.byte_len())
+    val parts = s.split(".")
+    val int_part = parts[0]
+    val frac = if parts.len() > 1: parts[1] else: ""
+    var digits = ""
+    var exponent = 0
+    if int_part != "0":
+        digits = int_part + frac
+        exponent = int_part.byte_len() - 1
+    else:
+        var z = 0
+        while z < frac.byte_len() and frac.slice(z, z + 1) == "0":
+            z = z + 1
+        digits = frac.slice(z, frac.byte_len())
+        exponent = 0 - z - 1
+    while digits.byte_len() > 1 and digits.ends_with("0"):
+        digits = digits.slice(0, digits.byte_len() - 1)
+    var mantissa = digits.slice(0, 1)
+    if digits.byte_len() > 1:
+        mantissa = mantissa + "." + digits.slice(1, digits.byte_len())
+    val exp_sign = if exponent >= 0: "+" else: ""
+    "{sign}{mantissa}e{exp_sign}{exponent}"
 
 fn js_to_string(v: JsValue) -> text:
     match v:
@@ -204,8 +738,38 @@ fn strict_equals(a: JsValue, b: JsValue) -> bool:
                 JsValue.Function(bi): ai == bi
                 _: false
 
+# ECMA-262 IsLooselyEqual for primitives (object operands are converted with
+# ToPrimitive by the caller first): null == undefined, and a number, string
+# or boolean pair of different types compares as numbers.
 fn abstract_equals(a: JsValue, b: JsValue) -> bool:
-    strict_equals(a, b)
+    if strict_equals(a, b):
+        return true
+    val a_nullish = _js_is_nullish(a)
+    val b_nullish = _js_is_nullish(b)
+    if a_nullish or b_nullish:
+        return a_nullish and b_nullish
+    if _js_is_number_like(a) and _js_is_number_like(b):
+        match a:
+            JsValue.String(_):
+                match b:
+                    JsValue.String(_): return false
+                    _: pass_dn
+            _: pass_dn
+        return to_number(a) == to_number(b)
+    false
+
+fn _js_is_nullish(v: JsValue) -> bool:
+    match v:
+        JsValue.Undefined: true
+        JsValue.Null: true
+        _: false
+
+fn _js_is_number_like(v: JsValue) -> bool:
+    match v:
+        JsValue.Number(_): true
+        JsValue.String(_): true
+        JsValue.Boolean(_): true
+        _: false
 
 fn _is_array_method(name: text) -> bool:
     name == "push" or name == "pop" or name == "shift" or name == "unshift" or
@@ -225,7 +789,8 @@ fn _is_string_method(name: text) -> bool:
     name == "trim" or name == "trimStart" or name == "trimEnd" or
     name == "split" or name == "replace" or name == "replaceAll" or
     name == "match" or name == "search" or name == "padStart" or name == "padEnd" or
-    name == "repeat" or name == "concat" or name == "fromCharCode"
+    name == "repeat" or name == "concat" or name == "fromCharCode" or name == "at" or
+    name == "substr" or name == "codePointAt"
 
 fn _get_obj_id(v: JsValue) -> i64:
     match v:
@@ -240,7 +805,113 @@ fn _get_fn_id(v: JsValue) -> i64:
         _: -1
 
 fn f64_to_i64(n: f64) -> i64:
-    n.to_i64()
+    if n != n:
+        return 0
+    val s = "{n}"
+    val slen = s.byte_len()
+    if slen == 0 or s == "inf" or s == "Infinity" or s == "-inf" or s == "-Infinity":
+        return 0
+    var i = 0
+    var neg = false
+    if s.byte_at(0) == 45:
+        neg = true
+        i = 1
+    var out: i64 = 0
+    while i < slen:
+        val b = s.byte_at(i)
+        if b == 46:
+            i = slen
+        elif b == 101 or b == 69:
+            return n.to_i64()
+        else:
+            val d = _digit_val(b)
+            if d >= 0:
+                out = out * 10 + d
+        i = i + 1
+    if neg:
+        return 0 - out
+    out
+
+fn _js_is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn js_parse_int_str(raw: text, has_radix: bool, radix_arg: f64) -> f64:
+    val slen = raw.byte_len()
+    var i = 0
+    while i < slen and _js_is_ws_byte(raw.byte_at(i)):
+        i = i + 1
+    if i >= slen:
+        return js_nan()
+    var neg = false
+    val sign_b = raw.byte_at(i)
+    if sign_b == 45:
+        neg = true
+        i = i + 1
+    elif sign_b == 43:
+        i = i + 1
+    var radix: i64 = 10
+    if has_radix:
+        radix = f64_to_i64(radix_arg)
+        if radix == 0:
+            radix = 10
+    if (not has_radix or radix == 16) and i + 1 < slen and raw.byte_at(i) == 48:
+        val next_b = raw.byte_at(i + 1)
+        if next_b == 120 or next_b == 88:
+            radix = 16
+            i = i + 2
+    if radix < 2 or radix > 36:
+        return js_nan()
+    var acc: i64 = 0
+    var count = 0
+    while i < slen:
+        val d = _digit_val(raw.byte_at(i))
+        if d < 0 or d >= radix:
+            break
+        acc = acc * radix + d
+        count = count + 1
+        i = i + 1
+    if count == 0:
+        return js_nan()
+    val res = acc.to_f64()
+    if neg:
+        return 0.0 - res
+    res
+
+fn js_parse_float_str(raw: text) -> f64:
+    val slen = raw.byte_len()
+    var i = 0
+    while i < slen and _js_is_ws_byte(raw.byte_at(i)):
+        i = i + 1
+    if i >= slen:
+        return js_nan()
+    val start = i
+    val sb = raw.byte_at(i)
+    if sb == 45 or sb == 43:
+        i = i + 1
+    var digits = 0
+    while i < slen and raw.byte_at(i) >= 48 and raw.byte_at(i) <= 57:
+        digits = digits + 1
+        i = i + 1
+    if i < slen and raw.byte_at(i) == 46:
+        i = i + 1
+        while i < slen and raw.byte_at(i) >= 48 and raw.byte_at(i) <= 57:
+            digits = digits + 1
+            i = i + 1
+    if digits == 0:
+        return js_nan()
+    if i < slen and (raw.byte_at(i) == 101 or raw.byte_at(i) == 69):
+        val exp_save = i
+        i = i + 1
+        if i < slen and (raw.byte_at(i) == 45 or raw.byte_at(i) == 43):
+            i = i + 1
+        var exp_digits = 0
+        while i < slen and raw.byte_at(i) >= 48 and raw.byte_at(i) <= 57:
+            exp_digits = exp_digits + 1
+            i = i + 1
+        if exp_digits == 0:
+            i = exp_save
+    val slice = raw.slice(start, i)
+    slice.parse_f64() ?? js_nan()
 
 fn _digit_val(ch: i64) -> i64:
     if ch >= 48 and ch <= 57:
@@ -251,9 +922,161 @@ fn _digit_val(ch: i64) -> i64:
         return ch - 87
     -1
 
+fn js_math_floor(x: f64) -> f64:
+    if x != x:
+        return js_nan()
+    val iv: i64 = f64_to_i64(x)
+    val fv: f64 = iv.to_f64()
+    if x < 0.0 and fv != x:
+        return fv - 1.0
+    return fv
+
+fn js_math_ceil(x: f64) -> f64:
+    if x != x:
+        return js_nan()
+    return 0.0 - js_math_floor(0.0 - x)
+
+fn js_math_round(x: f64) -> f64:
+    if x != x:
+        return js_nan()
+    return js_math_floor(x + 0.5)
+
 export RETURN_SIGNAL
+export MAX_SCRIPT_EXECUTION_STEPS
+export JS_SCOPE_STEP_COST
+export JS_UNIT_DIRECT_BYTES
+export JS_MAX_NESTING, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT
+export JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS
+export JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES
 export Environment, EnvironmentStack, CallFrame, JsFunction
 export env_new, env_stack_new, call_frame_new
-export to_number, js_to_string, to_boolean, is_truthy, typeof_value
-export strict_equals, abstract_equals
+export to_number, js_remainder, js_to_string, to_boolean, is_truthy, typeof_value
+export strict_equals, abstract_equals, _js_is_number_like
 export _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val
+export js_parse_int_str, js_parse_float_str, js_math_floor, js_math_ceil, js_math_round
+export js_to_int32, js_to_uint32
+
+# ── Number.prototype formatting (toFixed / toString(radix) / toPrecision /
+# toExponential). Rounding works on the binary value scaled by a power of
+# ten, half away from zero, which matches V8 for every value whose scaled
+# magnitude stays below 2^53.
+
+fn _js_pow10(n: i64) -> f64:
+    var p = 1.0
+    var i = 0
+    while i < n:
+        p = p * 10.0
+        i = i + 1
+    p
+
+fn _js_digits_of_nonneg_int(v: f64) -> text:
+    if v < 1.0:
+        return "0"
+    if v < 9007199254740992.0:
+        return "{f64_to_i64(v)}"
+    val s = js_number_to_string(v)
+    if s.contains("e+"):
+        # 1.2345e+25 -> digits padded with zeros.
+        val parts = s.split("e+")
+        val mant = parts[0].replace(".", "")
+        val exp = parts[1].parse_int() ?? 0
+        val frac_len = if parts[0].contains("."): parts[0].split(".")[1].byte_len() else: 0
+        return mant + "0".repeat(exp - frac_len)
+    s
+
+fn js_number_to_fixed(x: f64, digits: i64) -> text:
+    if x != x:
+        return "NaN"
+    if x >= 1.0e21 or x <= -1.0e21 or x - x != 0.0:
+        return js_number_to_string(x)
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    val scaled = js_math_floor(ax * _js_pow10(digits) + 0.5)
+    var body = _js_digits_of_nonneg_int(scaled)
+    if digits > 0:
+        if body.byte_len() <= digits:
+            body = "0".repeat(digits - body.byte_len() + 1) + body
+        val cut = body.byte_len() - digits
+        body = body.slice(0, cut) + "." + body.slice(cut, body.byte_len())
+    if neg and scaled > 0.0:
+        return "-" + body
+    body
+
+# Decimal exponent e with 1 <= |x| / 10^e < 10 (x finite, non-zero).
+fn _js_decimal_exponent(ax: f64) -> i64:
+    var e = 0
+    var m = ax
+    while m >= 10.0:
+        m = m / 10.0
+        e = e + 1
+    while m < 1.0:
+        m = m * 10.0
+        e = e - 1
+    e
+
+fn js_number_to_exponential(x: f64, digits: i64) -> text:
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    var e = if ax == 0.0: 0 else: _js_decimal_exponent(ax)
+    val scale = if e >= 0: ax / _js_pow10(e) else: ax * _js_pow10(0 - e)
+    var mant = js_number_to_fixed(scale, digits)
+    if mant.starts_with("10"):
+        e = e + 1
+        mant = js_number_to_fixed(scale / 10.0, digits)
+    val sign = if neg: "-" else: ""
+    val esign = if e >= 0: "+" else: "-"
+    val eabs = if e >= 0: e else: 0 - e
+    "{sign}{mant}e{esign}{eabs}"
+
+fn js_number_to_precision(x: f64, precision: i64) -> text:
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val ax = if x < 0.0: 0.0 - x else: x
+    if ax == 0.0:
+        return js_number_to_fixed(0.0, precision - 1)
+    var e = _js_decimal_exponent(ax)
+    # Rounding can carry into the next decade (9.99 -> "10.0").
+    val probe = js_number_to_exponential(ax, precision - 1)
+    val ep = probe.split("e")
+    e = ep[1].parse_int() ?? e
+    if e < -6 or e >= precision:
+        return js_number_to_exponential(x, precision - 1)
+    js_number_to_fixed(x, precision - 1 - e)
+
+fn js_number_to_radix(x: f64, radix: i64) -> text:
+    if radix == 10 or radix < 2 or radix > 36:
+        return js_number_to_string(x)
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val digit_chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    var int_part = js_math_floor(ax)
+    var frac = ax - int_part
+    var int_text = ""
+    if int_part == 0.0:
+        int_text = "0"
+    val r = radix.to_f64()
+    while int_part >= 1.0:
+        val q = js_math_floor(int_part / r)
+        val dgt = f64_to_i64(int_part - q * r)
+        int_text = digit_chars.slice(dgt, dgt + 1) + int_text
+        int_part = q
+    var frac_text = ""
+    # Powers of two terminate exactly; others stop at 52 digits like V8's cap.
+    var guard = 0
+    val limit = if radix == 2 or radix == 4 or radix == 8 or radix == 16 or radix == 32: 1100 else: 52
+    while frac > 0.0 and guard < limit:
+        frac = frac * r
+        val dgt = f64_to_i64(js_math_floor(frac))
+        frac_text = frac_text + digit_chars.slice(dgt, dgt + 1)
+        frac = frac - dgt.to_f64()
+        guard = guard + 1
+    val sign = if neg: "-" else: ""
+    if frac_text == "":
+        return sign + int_text
+    sign + int_text + "." + frac_text
+
+export JS_UNIT_DIRECT_BYTES, js_number_to_string, js_number_to_fixed, js_number_to_exponential, js_number_to_precision, js_number_to_radix

@@ -69,11 +69,34 @@ directx_native_readback_actual_checksum=<same n>
 # @tag: system, gpu, directx, readback, evidence
 
 use std.spec
-use std.io_runtime.{file_read, process_run}
+use std.io_runtime.{file_exists, file_read, process_run}
+use std.gc_async_mut.env.platform.{is_windows}
+
+fn _resolve_posix_sh() -> text:
+    if not is_windows():
+        return "sh"
+    val candidates: [text] = [
+        "C:/dev/tool/msys2/usr/bin/sh.exe",
+        "C:/dev/tool/Git/usr/bin/sh.exe",
+        "C:/Program Files/Git/usr/bin/sh.exe",
+        "C:/Program Files/Git/bin/sh.exe",
+        "C:/msys64/usr/bin/sh.exe",
+        "C:/cygwin64/bin/sh.exe"
+    ]
+    for candidate in candidates:
+        if file_exists(candidate):
+            return candidate
+    "sh"
+
+fn _run_posix_sh(command: text) -> (text, text, i64):
+    val sh_bin = _resolve_posix_sh()
+    val full_cmd = if is_windows(): "export PATH=\"/usr/bin:$PATH\"; " + command else: command
+    val (stdout, stderr, code) = process_run(sh_bin, ["-c", full_cmd])
+    (stdout, stderr, code as i64)
 
 fn _value_of(lines: text, key: text) -> text:
     val prefix = key + "="
-    val parts = lines.split("\n")
+    val parts = lines.replace("\r\n", "\n").split("\n")
     var found = ""
     for line in parts:
         if line.starts_with(prefix):
@@ -84,10 +107,10 @@ describe "DirectX native readback evidence wrapper":
 
     it "writes fail-closed native readback evidence":
         val command = "rm -rf build/test-directx-native-readback && BUILD_DIR=build/test-directx-native-readback REPORT_PATH=build/test-directx-native-readback/report.md SIMPLE_DIRECTX_NATIVE_TIMEOUT_SECS=180 sh scripts/check/check-directx-native-readback.shs || true"
-        val (_stdout, _stderr, code) = process_run("sh", ["-c", command])
+        val (_stdout, _stderr, code) = _run_posix_sh(command)
         expect(code).to_equal(0)
 
-        val evidence = file_read("build/test-directx-native-readback/evidence.env")
+        val evidence = file_read("build/test-directx-native-readback/evidence.env").replace("\r\n", "\n")
         expect(evidence).to_contain("directx_native_readback_status=")
         expect(evidence).to_contain("directx_native_readback_reason=")
         expect(evidence).to_contain("directx_native_readback_source=")

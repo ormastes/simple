@@ -1,0 +1,537 @@
+"""
+## Purpose and audience
+Unit specification of complexity baseline snapshots (`complexity_baseline_diff_v1.spl`):
+building an entry from a cost summary, SDN and JSON serialization, strict
+parsing, and the differential classification that keeps a model or analyzer
+upgrade from being reported as a source regression (scenario C16,
+PERF-COST-002). Written for the owners of the performance gate in CI, who need
+a baseline file that is malformed, forged or from another configuration to be
+refused or classified honestly, never silently accepted.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/complexity_baseline_diff_unit_spec.spl`.
+Each scenario starts from one valid snapshot, changes exactly one fact, and
+observes the exact error code or delta kind, so a failure names the guard.
+
+## Compatibility and limitations
+Complements `resource_contract_and_baseline_spec.spl` (workflow story) and
+`perf_static_compare_cli_spec.spl` (file and exit-code surface). The JSON entry
+count guard at 16384 is not exercised through JSON: the smallest entry already
+makes 16385 entries larger than the 1 MiB size limit that is checked first.
+
+## Verification guidance and troubleshooting
+Parser scenarios failing mean a malformed snapshot was accepted or a valid one
+refused. Classification scenarios failing mean a change was attributed to the
+wrong cause; the message text names the case.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: complexity-baseline-diff
+
+use std.spec.*
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfResourceDimension, BoundRelation, BoundRegime, AnalysisResultStatus,
+    BoundOrigin, SizeMeasureKind, CostExprV1, BoundEvidenceV1, FunctionCostSummaryV1
+}
+use compiler.semantics.perf.complexity_baseline_diff_v1.{
+    PerfBaselineEntryV1, PerfBaselineSnapshotV1, BaselineDeltaKindV1,
+    ComplexityBaselineDiffReportV1,
+    baseline_entry_from_summary_v1, serialize_baseline_sdn_v1, parse_baseline_sdn_v1,
+    serialize_baseline_json_v1, parse_baseline_json_v1, parse_baseline_auto_v1,
+    compare_complexity_baselines_v1, format_diff_report_sdn_v1,
+    format_diff_report_json_v1, format_diff_report_text_v1
+}
+
+fn bd_entry(function_id: text) -> PerfBaselineEntryV1:
+    PerfBaselineEntryV1(
+        function_id: function_id, resource: PerfResourceDimension.Work,
+        function_semantic_revision: "sem-1", callee_summary_hashes: ["h1", "h2"],
+        bound_expression: "O(n)", max_degree: 1, log_power: 0,
+        relation: BoundRelation.UpperBound, regime: BoundRegime.WorstCase,
+        status: AnalysisResultStatus.Complete, origin: BoundOrigin.Inferred,
+        unresolved_terms: ["x"], is_hot_path: false)
+
+fn bd_snapshot(entries: [PerfBaselineEntryV1]) -> PerfBaselineSnapshotV1:
+    PerfBaselineSnapshotV1(
+        schema_version: 1, source_revision: "rev-1", analyzer_version: "an-1",
+        model_version: "model-1", numeric_policy: "checked", target_config: "x86",
+        analysis_profile: "perf", entries: entries)
+
+fn bd_sdn() -> text:
+    serialize_baseline_sdn_v1(bd_snapshot([bd_entry("pkg.f")]))
+
+fn bd_json() -> text:
+    serialize_baseline_json_v1(bd_snapshot([bd_entry("pkg.f")]))
+
+fn bd_sdn_error(raw: text) -> text:
+    match parse_baseline_sdn_v1(raw):
+        case Ok(_): "accepted"
+        case Err(code): code
+
+fn bd_json_error(raw: text) -> text:
+    match parse_baseline_json_v1(raw):
+        case Ok(_): "accepted"
+        case Err(code): code
+
+fn bd_header() -> text:
+    "schema_version: 1\nsource_revision: \"r\"\nanalyzer_version: \"a\"\nmodel_version: \"m\"\nnumeric_policy: \"n\"\ntarget_config: \"t\"\nanalysis_profile: \"p\"\n"
+
+fn bd_kind(baseline: PerfBaselineSnapshotV1, current: PerfBaselineSnapshotV1) -> text:
+    compare_complexity_baselines_v1(baseline, current).deltas[0].kind.name()
+
+fn bd_summary(bounds: [BoundEvidenceV1]) -> FunctionCostSummaryV1:
+    FunctionCostSummaryV1(
+        function_id: "pkg.f", function_symbol_id: 1, semantic_revision: "sem-9",
+        size_parameters: [], size_relations: [], resource_bounds: bounds,
+        output_cardinality: CostExprV1.Const(value: 1), callback_cost_parameters: [],
+        effects_summary_id: "e", assumptions: [], unresolved_terms: ["u1"],
+        dependency_summary_hashes: ["d1"], implementation_digest: "d",
+        provenance_root: "p", provenance_nodes: [], analyzer_version: "a",
+        model_version: "m", configuration_fingerprint: "c")
+
+fn bd_evidence(resource: PerfResourceDimension, rendered: text) -> BoundEvidenceV1:
+    BoundEvidenceV1(
+        resource: resource,
+        expression: CostExprV1.Multiply(factors: [
+            CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length),
+            CostExprV1.LogBound(inner: CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length))]),
+        rendered_expression: rendered, relation: BoundRelation.TightBound,
+        regime: BoundRegime.Expected, model_id: "m", assumptions: [],
+        status: AnalysisResultStatus.Partial, origin: BoundOrigin.ImportedContract,
+        provenance_id: "p")
+
+describe "baseline entry from a cost summary":
+    it "takes the matching resource evidence, rendering the expression when no text was recorded":
+        # @req REQ-012
+        # @capture(statistics): entry fields for recorded text, rendered text and a missing resource
+        step("Build entries from a summary with Work evidence for each rendering case")
+        val shown = baseline_entry_from_summary_v1(bd_summary([bd_evidence(PerfResourceDimension.Work, "n log n")]), PerfResourceDimension.Work, true)
+        expect(shown.bound_expression).to_equal("n log n")
+        expect(shown.max_degree).to_equal(1)  # oracle: n times log n has degree one
+        expect(shown.log_power).to_equal(1)  # oracle: n times log n carries one log factor
+        expect(shown.relation).to_equal(BoundRelation.TightBound)
+        expect(shown.status).to_equal(AnalysisResultStatus.Partial)
+        expect(shown.origin).to_equal(BoundOrigin.ImportedContract)
+        expect(shown.function_semantic_revision).to_equal("sem-9")
+        expect(shown.callee_summary_hashes).to_equal(["d1"])
+        expect(shown.unresolved_terms).to_equal(["u1"])
+        expect(shown.is_hot_path).to_equal(true)
+        val rendered = baseline_entry_from_summary_v1(bd_summary([bd_evidence(PerfResourceDimension.Work, "")]), PerfResourceDimension.Work, false)
+        expect(rendered.bound_expression).to_equal("length(n) * log(length(n))")  # oracle: with no recorded text the expression is rendered
+        step("Skip evidence for another resource and then fall back to an unknown entry")
+        val skipped = baseline_entry_from_summary_v1(
+            bd_summary([bd_evidence(PerfResourceDimension.IoCalls, "io"), bd_evidence(PerfResourceDimension.Work, "w")]),
+            PerfResourceDimension.Work, false)
+        expect(skipped.bound_expression).to_equal("w")  # oracle: the IoCalls row is skipped, the Work row is used
+        val absent = baseline_entry_from_summary_v1(bd_summary([bd_evidence(PerfResourceDimension.IoCalls, "io")]), PerfResourceDimension.Work, false)
+        expect(absent.bound_expression).to_equal("unknown")
+        expect(absent.status).to_equal(AnalysisResultStatus.Unknown)  # oracle: no evidence means unknown, not complete
+        expect(absent.max_degree).to_equal(0)  # oracle: an absent bound is recorded as degree zero
+        expect(absent.relation).to_equal(BoundRelation.UpperBound)
+
+describe "SDN baseline serialization":
+    it "round-trips a snapshot, including escaped characters and an empty entry list":
+        # @req REQ-012
+        # @capture(statistics): parsed equals serialized for escapes, empty list and every enum spelling
+        step("Serialize a snapshot whose bound text needs every escape")
+        var tricky = bd_entry("pkg.f")
+        tricky.bound_expression = "a\"b\\c\nd\re\tf"
+        val parsed = parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([tricky]))).unwrap()
+        expect(parsed.entries[0].bound_expression).to_equal(tricky.bound_expression)  # oracle: escapes survive the round trip
+        step("Serialize an escape at the very start and a plain text")
+        var leading = bd_entry("pkg.f")
+        leading.bound_expression = "\"quoted\" tail"
+        expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([leading]))).unwrap().entries[0].bound_expression).to_equal("\"quoted\" tail")
+        expect(serialize_baseline_sdn_v1(bd_snapshot([bd_entry("pkg.f")]))).to_contain("bound_expression: \"O(n)\"")  # oracle: text without escapes is written verbatim
+        step("Serialize no entries and every resource, relation, regime, status and origin spelling")
+        expect(serialize_baseline_sdn_v1(bd_snapshot([]))).to_contain("entries: []")
+        expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([]))).unwrap().entries.len()).to_equal(0)  # oracle: no entries in, none out
+        for resource in [PerfResourceDimension.Work, PerfResourceDimension.AllocCount, PerfResourceDimension.AllocBytesTotal,
+                PerfResourceDimension.AuxPeakBytes, PerfResourceDimension.OutputBytes, PerfResourceDimension.IoCalls,
+                PerfResourceDimension.IoBytes, PerfResourceDimension.LockOps, PerfResourceDimension.GpuTransferBytes]:
+            var e = bd_entry("pkg.f")
+            e.resource = resource
+            expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([e]))).unwrap().entries[0].resource).to_equal(resource)  # oracle: each of the nine resources has a name that parses back
+        for relation in [BoundRelation.UpperBound, BoundRelation.LowerBound, BoundRelation.Exact, BoundRelation.TightBound, BoundRelation.Estimate]:
+            var e = bd_entry("pkg.f")
+            e.relation = relation
+            expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([e]))).unwrap().entries[0].relation).to_equal(relation)
+        for regime in [BoundRegime.WorstCase, BoundRegime.Expected, BoundRegime.Amortized, BoundRegime.ExpectedAmortized]:
+            var e = bd_entry("pkg.f")
+            e.regime = regime
+            expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([e]))).unwrap().entries[0].regime).to_equal(regime)
+        for status in [AnalysisResultStatus.Complete, AnalysisResultStatus.Partial, AnalysisResultStatus.Unknown, AnalysisResultStatus.Cancelled]:
+            var e = bd_entry("pkg.f")
+            e.status = status
+            expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([e]))).unwrap().entries[0].status).to_equal(status)
+        for origin in [BoundOrigin.Inferred, BoundOrigin.ImportedContract, BoundOrigin.Measured, BoundOrigin.Heuristic]:
+            var e = bd_entry("pkg.f")
+            e.origin = origin
+            expect(parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([e]))).unwrap().entries[0].origin).to_equal(origin)
+
+    it "refuses documents that are empty, oversized, malformed, duplicated or not a mapping":
+        # @req REQ-012
+        # @capture(statistics): refusal code per document defect
+        step("Parse an empty, whitespace-only and oversized document")
+        expect(bd_sdn_error("")).to_equal("perf-baseline-sdn-size-invalid")
+        expect(bd_sdn_error("   \n")).to_equal("perf-baseline-sdn-size-invalid")  # oracle: whitespace carries no snapshot
+        expect(bd_sdn_error("#".repeat(1048577))).to_equal("perf-baseline-sdn-size-invalid")  # oracle: one byte over the 1 MiB limit
+        step("Parse unterminated, duplicated-key and scalar documents")
+        expect(bd_sdn_error("entries: [")).to_start_with("perf-baseline-sdn-invalid:")
+        expect(bd_sdn_error(bd_sdn() + "schema_version: 1\n")).to_equal("perf-baseline-sdn-duplicate-or-issue")  # oracle: a repeated key is an issue, never last-wins
+        expect(bd_sdn_error("42")).to_equal("perf-baseline-sdn-mapping-required")
+
+    it "refuses a root with the wrong field set, version, types or entry list":
+        # @req REQ-012
+        # @capture(statistics): refusal code per root defect
+        step("Add a field, rename a field, and change the schema version and types")
+        expect(bd_sdn_error(bd_sdn() + "extra: 1\n")).to_equal("perf-baseline-sdn-field-set-invalid")
+        expect(bd_sdn_error(bd_sdn().replace("entries:", "rows:"))).to_equal("perf-baseline-sdn-missing-field:entries")
+        expect(bd_sdn_error(bd_sdn().replace("schema_version: 1", "schema_version: 2"))).to_equal("perf-baseline-unsupported-schema:2")
+        expect(bd_sdn_error(bd_sdn().replace("schema_version: 1", "schema_version: \"1\""))).to_equal("perf-baseline-sdn-int-required:schema_version")
+        expect(bd_sdn_error(bd_sdn().replace("source_revision: \"rev-1\"", "source_revision: 5"))).to_equal("perf-baseline-sdn-text-required:source_revision")
+        expect(bd_sdn_error(bd_sdn().replace("analyzer_version: \"an-1\"", "analyzer_version: \"\""))).to_equal("perf-baseline-sdn-empty-text:analyzer_version")  # oracle: a version may not be empty
+        expect(bd_sdn_error(bd_sdn().replace("model_version: \"model-1\"", "model_version: \" \""))).to_equal("perf-baseline-sdn-empty-text:model_version")
+        expect(bd_sdn_error(bd_sdn().replace("source_revision: \"rev-1\"", "source_revision: \"\""))).to_equal("accepted")  # oracle: an empty source revision is allowed
+        expect(bd_sdn_error(bd_sdn().replace("numeric_policy: \"checked\"", "numeric_policy: 3"))).to_equal("perf-baseline-sdn-text-required:numeric_policy")
+        step("Replace the entry list with a scalar and with 16385 placeholders")
+        expect(bd_sdn_error(bd_header() + "entries: 5\n")).to_equal("perf-baseline-sdn-entries-must-be-array")
+        expect(bd_sdn_error(bd_header() + "entries: [" + "1, ".repeat(16384) + "1]\n")).to_equal("perf-baseline-sdn-entries-limit-exceeded")  # oracle: 16384 commas plus one tail make 16385 entries
+        expect(bd_sdn_error(bd_header() + "entries: [5]\n")).to_equal("perf-baseline-sdn-mapping-required")
+
+    it "refuses an entry with the wrong field set, spellings, types or lists":
+        # @req REQ-012
+        # @capture(statistics): refusal code per entry defect
+        step("Drop, rename and retype entry fields")
+        val sdn = bd_sdn()
+        expect(bd_sdn_error(sdn.replace("    log_power: 0\n", ""))).to_equal("perf-baseline-sdn-field-set-invalid")
+        expect(bd_sdn_error(sdn.replace("    log_power:", "    logpower:"))).to_equal("perf-baseline-sdn-missing-field:log_power")
+        expect(bd_sdn_error(sdn.replace("function_id: \"pkg.f\"", "function_id: \"\""))).to_equal("perf-baseline-sdn-empty-text:function_id")
+        expect(bd_sdn_error(sdn.replace("function_id: \"pkg.f\"", "function_id: 7"))).to_equal("perf-baseline-sdn-text-required:function_id")
+        expect(bd_sdn_error(sdn.replace("resource: \"work\"", "resource: 7"))).to_equal("perf-baseline-sdn-text-required:resource")
+        expect(bd_sdn_error(sdn.replace("function_semantic_revision: \"sem-1\"", "function_semantic_revision: \"\""))).to_equal("accepted")  # oracle: an empty semantic revision is allowed
+        expect(bd_sdn_error(sdn.replace("function_semantic_revision: \"sem-1\"", "function_semantic_revision: 1"))).to_equal("perf-baseline-sdn-text-required:function_semantic_revision")
+        expect(bd_sdn_error(sdn.replace("bound_expression: \"O(n)\"", "bound_expression: 1"))).to_equal("perf-baseline-sdn-text-required:bound_expression")
+        expect(bd_sdn_error(sdn.replace("max_degree: 1", "max_degree: \"1\""))).to_equal("perf-baseline-sdn-int-required:max_degree")
+        expect(bd_sdn_error(sdn.replace("log_power: 0", "log_power: \"0\""))).to_equal("perf-baseline-sdn-int-required:log_power")
+        expect(bd_sdn_error(sdn.replace("is_hot_path: false", "is_hot_path: 1"))).to_equal("perf-baseline-sdn-bool-required:is_hot_path")
+        step("Replace each enum column with an unknown spelling or a non-text value")
+        expect(bd_sdn_error(sdn.replace("resource: \"work\"", "resource: \"cpu\""))).to_equal("perf-baseline-invalid-resource:cpu")
+        expect(bd_sdn_error(sdn.replace("relation: \"UpperBound\"", "relation: \"Upper\""))).to_equal("perf-baseline-invalid-relation:Upper")
+        expect(bd_sdn_error(sdn.replace("relation: \"UpperBound\"", "relation: 1"))).to_equal("perf-baseline-sdn-text-required:relation")
+        expect(bd_sdn_error(sdn.replace("regime: \"WorstCase\"", "regime: \"Never\""))).to_equal("perf-baseline-invalid-regime:Never")
+        expect(bd_sdn_error(sdn.replace("regime: \"WorstCase\"", "regime: 1"))).to_equal("perf-baseline-sdn-text-required:regime")
+        expect(bd_sdn_error(sdn.replace("status: \"Complete\"", "status: \"Done\""))).to_equal("perf-baseline-invalid-status:Done")
+        expect(bd_sdn_error(sdn.replace("status: \"Complete\"", "status: 1"))).to_equal("perf-baseline-sdn-text-required:status")
+        expect(bd_sdn_error(sdn.replace("origin: \"Inferred\"", "origin: \"Guess\""))).to_equal("perf-baseline-invalid-origin:Guess")
+        expect(bd_sdn_error(sdn.replace("origin: \"Inferred\"", "origin: 1"))).to_equal("perf-baseline-sdn-text-required:origin")
+        step("Replace each list with a scalar and with a list holding a number")
+        expect(bd_sdn_error(sdn.replace("callee_summary_hashes: [\"h1\", \"h2\"]", "callee_summary_hashes: 5"))).to_equal("perf-baseline-sdn-list-required:callee_summary_hashes")
+        expect(bd_sdn_error(sdn.replace("callee_summary_hashes: [\"h1\", \"h2\"]", "callee_summary_hashes: [5]"))).to_equal("perf-baseline-sdn-list-element-must-be-text:callee_summary_hashes")
+        expect(bd_sdn_error(sdn.replace("unresolved_terms: [\"x\"]", "unresolved_terms: 5"))).to_equal("perf-baseline-sdn-list-required:unresolved_terms")
+
+describe "JSON baseline serialization":
+    it "round-trips a snapshot and emits no whitespace between tokens":
+        # @req REQ-012
+        # @capture(statistics): round trip, escapes and empty containers
+        step("Serialize and parse a snapshot with escapes, an empty list and no entries")
+        var tricky = bd_entry("pkg.f")
+        tricky.bound_expression = "a\"b\\c\nd"
+        tricky.callee_summary_hashes = []
+        tricky.is_hot_path = true
+        val parsed = parse_baseline_json_v1(serialize_baseline_json_v1(bd_snapshot([tricky, bd_entry("pkg.g")]))).unwrap()
+        expect(parsed.entries.len()).to_equal(2)  # oracle: two entries in, two entries out
+        expect(parsed.entries[0].bound_expression).to_equal(tricky.bound_expression)
+        expect(parsed.entries[0].callee_summary_hashes.len()).to_equal(0)  # oracle: an empty list stays empty
+        expect(parsed.entries[0].is_hot_path).to_equal(true)
+        expect(parsed.entries[1].callee_summary_hashes).to_equal(["h1", "h2"])
+        expect(parsed.entries[1].is_hot_path).to_equal(false)
+        expect(parse_baseline_json_v1(serialize_baseline_json_v1(bd_snapshot([]))).unwrap().entries.len()).to_equal(0)  # oracle: no entries in, none out
+        expect(bd_json()).to_contain("\"callee_summary_hashes\":[\"h1\",\"h2\"]")  # oracle: list separators carry no space
+
+    it "refuses documents that are empty, oversized, malformed or structurally wrong at the root":
+        # @req REQ-012
+        # @capture(statistics): refusal code per root defect
+        step("Parse empty, oversized, invalid-token and wrongly opened documents")
+        expect(bd_json_error("")).to_equal("perf-baseline-json-size-invalid")
+        expect(bd_json_error(" ".repeat(1048578) + "{}")).to_equal("perf-baseline-json-size-invalid")
+        expect(bd_json_error("{@}")).to_start_with("perf-baseline-json-invalid-token:")
+        expect(bd_json_error("[1]")).to_equal("perf-baseline-json-expected-LBRACE-got-LBRACKET")
+        expect(bd_json_error("{}")).to_equal("perf-baseline-json-empty-object")
+        expect(bd_json_error("{")).to_equal("perf-baseline-json-unexpected-eof")  # oracle: the document ends right after the opening brace
+        step("Break the root key, separator and value structure")
+        val json = bd_json()
+        expect(bd_json_error("{{1:2}}")).to_equal("perf-baseline-json-string-required")  # oracle: an object key must be a string, a number is not
+        expect(bd_json_error("{\"schema_version\" 1}")).to_equal("perf-baseline-json-expected-COLON-got-NUMBER")
+        expect(bd_json_error("{\"schema_version\":")).to_equal("perf-baseline-json-unexpected-eof")
+        expect(bd_json_error(json.replace("\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"))).to_equal("perf-baseline-json-duplicate-key:schema_version")
+        expect(bd_json_error(json.replace("\"schema_version\":1", "\"bogus\":1"))).to_equal("perf-baseline-json-unknown-key:bogus")
+        expect(bd_json_error(json.replace("\"schema_version\":1", "\"schema_version\":\"1\""))).to_equal("perf-baseline-json-number-required")
+        expect(bd_json_error(json.replace("\"schema_version\":1", "\"schema_version\":1.5"))).to_equal("perf-baseline-json-int-invalid")
+        expect(bd_json_error(json.replace("\"source_revision\":\"rev-1\"", "\"source_revision\":5"))).to_equal("perf-baseline-json-string-required")
+        step("Break the root terminator and trailing content")
+        expect(bd_json_error("{\"schema_version\":1")).to_equal("perf-baseline-json-unterminated-root")
+        expect(bd_json_error("{\"schema_version\":1 \"x\"")).to_equal("perf-baseline-json-expected-comma-or-rbrace")
+        expect(bd_json_error(json + "{}")).to_equal("perf-baseline-json-trailing-tokens")
+        expect(bd_json_error("{\"schema_version\":1}")).to_equal("perf-baseline-json-missing-required-fields")  # oracle: one of eight fields present
+        expect(bd_json_error(json.replace("\"schema_version\":1", "\"schema_version\":3"))).to_equal("perf-baseline-unsupported-schema:3")
+        expect(bd_json_error(json.replace("\"analyzer_version\":\"an-1\"", "\"analyzer_version\":\" \""))).to_equal("perf-baseline-json-empty-version")
+        expect(bd_json_error(json.replace("\"model_version\":\"model-1\"", "\"model_version\":\"\""))).to_equal("perf-baseline-json-empty-version")
+
+    it "refuses an entry list or entry that is structurally wrong":
+        # @req REQ-012
+        # @capture(statistics): refusal code per entry defect
+        step("Break the entries list")
+        val json = bd_json()
+        expect(bd_json_error(json.replace("\"entries\":[", "\"entries\":{"))).to_equal("perf-baseline-json-expected-LBRACKET-got-LBRACE")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false}]}", "\"is_hot_path\":false}"))).to_equal("perf-baseline-json-unterminated-entries")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false}]}", "\"is_hot_path\":false} 1]}"))).to_equal("perf-baseline-json-expected-comma-or-rbracket")
+        step("Break the entry object")
+        expect(bd_json_error(json.replace("\"entries\":[{", "\"entries\":[{}"))).to_equal("perf-baseline-json-empty-entry")
+        expect(bd_json_error(json.replace("\"entries\":[{\"function_id\"", "\"entries\":[{\"bogus\":1,\"function_id\""))).to_equal("perf-baseline-json-unknown-entry-key:bogus")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false}]}", "\"is_hot_path\":false"))).to_equal("perf-baseline-json-unterminated-entry")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false}", "\"is_hot_path\":false 1}"))).to_equal("perf-baseline-json-expected-comma-or-rbrace")
+        expect(bd_json_error(json.replace("\"function_id\":\"pkg.f\",", ""))).to_equal("perf-baseline-json-entry-incomplete")  # oracle: twelve of the thirteen entry keys
+        expect(bd_json_error(json.replace("\"function_id\":\"pkg.f\"", "\"function_id\":\" \""))).to_equal("perf-baseline-json-entry-incomplete")
+        expect(bd_json_error(json.replace("\"entries\":[{\"function_id\":\"pkg.f\"", "\"entries\":[{\"function_id\":\"pkg.f\",\"function_id\":\"x\""))).to_equal("perf-baseline-json-duplicate-key:function_id")
+        step("Retype entry fields")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false", "\"is_hot_path\":1"))).to_equal("perf-baseline-json-bool-required")
+        expect(bd_json_error(json.replace("\"is_hot_path\":false", "\"is_hot_path\":"))).to_equal("perf-baseline-json-bool-required")
+        expect(bd_json_error(json.replace("\"max_degree\":1", "\"max_degree\":\"1\""))).to_equal("perf-baseline-json-number-required")
+        expect(bd_json_error(json.replace("\"log_power\":0", "\"log_power\":\"0\""))).to_equal("perf-baseline-json-number-required")
+        expect(bd_json_error(json.replace("\"function_id\":\"pkg.f\"", "\"function_id\":1"))).to_equal("perf-baseline-json-string-required")
+        step("Break the string arrays")
+        expect(bd_json_error(json.replace("[\"h1\",\"h2\"]", "5"))).to_equal("perf-baseline-json-expected-LBRACKET-got-NUMBER")
+        expect(bd_json_error(json.replace("[\"h1\",\"h2\"]", "[\"h1\""))).to_equal("perf-baseline-json-expected-comma-or-rbracket")  # oracle: after h1 the next token is the comma of the entry, so the array never closes properly
+        expect(bd_json_error(json.replace("[\"h1\",\"h2\"]", "[1]"))).to_equal("perf-baseline-json-string-required")
+        expect(bd_json_error(json.replace("[\"h1\",\"h2\"]", "[\"h1\" 5]"))).to_equal("perf-baseline-json-expected-comma-or-rbracket")
+        expect(bd_json_error("{\"entries\":[{\"callee_summary_hashes\":[\"a\"")).to_equal("perf-baseline-json-unterminated-array")
+        step("Use unknown enum spellings in an entry")
+        expect(bd_json_error(json.replace("\"resource\":\"work\"", "\"resource\":\"cpu\""))).to_equal("perf-baseline-invalid-resource:cpu")
+        expect(bd_json_error(json.replace("\"relation\":\"UpperBound\"", "\"relation\":\"x\""))).to_equal("perf-baseline-invalid-relation:x")
+        expect(bd_json_error(json.replace("\"regime\":\"WorstCase\"", "\"regime\":\"x\""))).to_equal("perf-baseline-invalid-regime:x")
+        expect(bd_json_error(json.replace("\"status\":\"Complete\"", "\"status\":\"x\""))).to_equal("perf-baseline-invalid-status:x")
+        expect(bd_json_error(json.replace("\"origin\":\"Inferred\"", "\"origin\":\"x\""))).to_equal("perf-baseline-invalid-origin:x")
+
+describe "format detection":
+    it "routes by path suffix or opening brace and defaults to SDN":
+        # @req REQ-012
+        # @capture(statistics): which parser handled each input
+        step("Parse JSON text, SDN text and a .json path hint over SDN text")
+        expect(parse_baseline_auto_v1(bd_json(), "snapshot.txt").is_ok()).to_equal(true)  # oracle: text opening with a brace is JSON whatever the path says
+        expect(parse_baseline_auto_v1(bd_sdn(), "snapshot.sdn").is_ok()).to_equal(true)
+        expect(parse_baseline_auto_v1(bd_sdn(), "snapshot.json").is_err()).to_equal(true)  # oracle: a .json hint forces the JSON parser, which rejects SDN text
+        expect(parse_baseline_auto_v1("  " + bd_json(), "x").is_ok()).to_equal(true)  # oracle: leading whitespace is ignored when sniffing
+
+describe "differential classification":
+    it "classifies a change of configuration before anything else":
+        # @req REQ-012
+        # @capture(statistics): delta kind per configuration change
+        step("Change the numeric policy, then the target, with an otherwise identical snapshot")
+        val base = bd_snapshot([bd_entry("pkg.f")])
+        var numeric = bd_snapshot([bd_entry("pkg.f")])
+        numeric.numeric_policy = "wrapping"
+        expect(bd_kind(base, numeric)).to_equal("ConfigChange")
+        var target = bd_snapshot([bd_entry("pkg.f")])
+        target.target_config = "arm64"
+        expect(bd_kind(base, target)).to_equal("ConfigChange")
+        var analyzer_too = bd_snapshot([bd_entry("pkg.f")])
+        analyzer_too.target_config = "arm64"
+        analyzer_too.analyzer_version = "an-2"
+        expect(bd_kind(base, analyzer_too)).to_equal("ConfigChange")  # oracle: configuration wins over an analyzer change
+        val report = compare_complexity_baselines_v1(base, numeric)
+        expect(report.config_change_count).to_equal(1)  # oracle: one function changed configuration
+        expect(report.deltas[0].message).to_contain("not directly comparable")
+
+    it "attributes an analyzer or model change to the model unless the source also changed":
+        # @req REQ-012
+        # @capture(statistics): kind and message per model-change shape
+        step("Upgrade the analyzer, then the model, on unchanged function and callee revisions")
+        val base = bd_snapshot([bd_entry("pkg.f")])
+        var analyzer = bd_snapshot([bd_entry("pkg.f")])
+        analyzer.analyzer_version = "an-2"
+        var model = bd_snapshot([bd_entry("pkg.f")])
+        model.model_version = "model-2"
+        val quiet = compare_complexity_baselines_v1(base, analyzer)
+        expect(quiet.deltas[0].kind).to_equal(BaselineDeltaKindV1.ModelOrAnalyzerChange)
+        expect(quiet.deltas[0].message).to_contain("unchanged function and callee revisions")
+        expect(quiet.model_change_count).to_equal(1)  # oracle: one function changed model
+        expect(quiet.warnings.len()).to_equal(0)  # oracle: C16 forbids a PERF-COST-002 warning on a model upgrade
+        expect(bd_kind(base, model)).to_equal("ModelOrAnalyzerChange")
+        step("Upgrade the analyzer while the function revision changed, then while only a callee changed")
+        var moved = bd_entry("pkg.f")
+        moved.function_semantic_revision = "sem-2"
+        expect(compare_complexity_baselines_v1(base, bd_snapshot([moved])).deltas.len()).to_equal(1)  # oracle: one function compared, one delta
+        var both = bd_snapshot([moved])
+        both.analyzer_version = "an-2"
+        expect(compare_complexity_baselines_v1(base, both).deltas[0].message).to_contain("rebaseline under matching model")
+        var callee = bd_entry("pkg.f")
+        callee.callee_summary_hashes = ["h1", "other"]
+        var callee_snapshot = bd_snapshot([callee])
+        callee_snapshot.model_version = "model-2"
+        val callee_delta = compare_complexity_baselines_v1(base, callee_snapshot).deltas[0]
+        expect(callee_delta.message).to_contain("rebaseline under matching model")  # oracle: a changed callee hash counts as a source change
+        expect(callee_delta.root_dependency_changed).to_equal(true)
+
+    it "reports coverage changes for status, regime, relation and unresolved terms":
+        # @req REQ-012
+        # @capture(statistics): kind per coverage change
+        step("Make the baseline or current status incomplete, change the regime, relation and unresolved terms")
+        val base = bd_snapshot([bd_entry("pkg.f")])
+        var partial_base = bd_entry("pkg.f")
+        partial_base.status = AnalysisResultStatus.Partial
+        expect(bd_kind(bd_snapshot([partial_base]), base)).to_equal("CoverageChange")  # oracle: the baseline was incomplete
+        expect(bd_kind(base, bd_snapshot([partial_base]))).to_equal("CoverageChange")  # oracle: the current analysis is incomplete
+        var regime = bd_entry("pkg.f")
+        regime.regime = BoundRegime.Expected
+        expect(bd_kind(base, bd_snapshot([regime]))).to_equal("CoverageChange")
+        var relation = bd_entry("pkg.f")
+        relation.relation = BoundRelation.Exact
+        expect(bd_kind(base, bd_snapshot([relation]))).to_equal("CoverageChange")  # oracle: same bound, different evidence relation
+        var terms = bd_entry("pkg.f")
+        terms.unresolved_terms = ["x", "y"]
+        expect(bd_kind(base, bd_snapshot([terms]))).to_equal("CoverageChange")  # oracle: a different number of unresolved terms
+        var other_terms = bd_entry("pkg.f")
+        other_terms.unresolved_terms = ["z"]
+        expect(bd_kind(base, bd_snapshot([other_terms]))).to_equal("CoverageChange")  # oracle: same count, different term
+
+    it "reports a source regression only when source or callees changed and the bound grew":
+        # @req REQ-012
+        # @capture(statistics): kind, rule code and messages for growth and shrinkage
+        step("Grow the degree after a source change")
+        val base = bd_snapshot([bd_entry("pkg.f")])
+        var grown = bd_entry("pkg.f")
+        grown.max_degree = 2
+        grown.bound_expression = "O(n^2)"
+        grown.function_semantic_revision = "sem-2"
+        val regression = compare_complexity_baselines_v1(base, bd_snapshot([grown]))
+        expect(regression.deltas[0].kind).to_equal(BaselineDeltaKindV1.SourceRegression)
+        expect(regression.deltas[0].rule_code).to_equal("PERF-COST-002")
+        expect(regression.source_regression_count).to_equal(1)  # oracle: exactly the one grown function regressed
+        expect(regression.warnings.len()).to_equal(1)  # oracle: the one regression is the one warning
+        expect(regression.deltas[0].message).to_contain("increased from O(n) to O(n^2)")
+        step("Grow only the log power after a callee change")
+        var logged = bd_entry("pkg.f")
+        logged.log_power = 1
+        logged.callee_summary_hashes = ["h1", "h3"]
+        expect(bd_kind(base, bd_snapshot([logged]))).to_equal("SourceRegression")
+        step("Grow the bound with no revision change")
+        var silent = bd_entry("pkg.f")
+        silent.max_degree = 2
+        val representation = compare_complexity_baselines_v1(base, bd_snapshot([silent]))
+        expect(representation.deltas[0].kind).to_equal(BaselineDeltaKindV1.ModelOrAnalyzerChange)  # oracle: no source change means the representation changed, not the code
+        expect(representation.deltas[0].message).to_contain("without function or callee revision change")
+        expect(representation.deltas[0].root_dependency_changed).to_equal(false)
+        step("Shrink the degree, then the log power")
+        var better = bd_entry("pkg.f")
+        better.max_degree = 0
+        expect(bd_kind(base, bd_snapshot([better]))).to_equal("Improved")
+        var base_logged = bd_entry("pkg.f")
+        base_logged.log_power = 1
+        expect(bd_kind(bd_snapshot([base_logged]), base)).to_equal("Improved")
+        expect(compare_complexity_baselines_v1(bd_snapshot([base_logged]), base).improved_count).to_equal(1)  # oracle: the single function lost its log factor
+
+    it "reports an unchanged entry and the hot-path flag of either side":
+        # @req REQ-012
+        # @capture(statistics): kind, counts and hot flag for an identical comparison
+        step("Compare identical snapshots, then flag one side hot")
+        val base = bd_snapshot([bd_entry("pkg.f")])
+        val same = compare_complexity_baselines_v1(base, base)
+        expect(same.deltas[0].kind).to_equal(BaselineDeltaKindV1.Unchanged)
+        expect(same.unchanged_count).to_equal(1)  # oracle: one function, unchanged
+        expect(same.deltas[0].is_hot_path).to_equal(false)
+        expect(same.deltas[0].message).to_contain("unchanged at O(n)")
+        var hot = bd_entry("pkg.f")
+        hot.is_hot_path = true
+        expect(compare_complexity_baselines_v1(base, bd_snapshot([hot])).deltas[0].is_hot_path).to_equal(true)  # oracle: hot on either side makes the delta hot
+        expect(compare_complexity_baselines_v1(bd_snapshot([hot]), base).deltas[0].is_hot_path).to_equal(true)
+        step("Compare callee lists of different length and of different content")
+        var shorter = bd_entry("pkg.f")
+        shorter.callee_summary_hashes = ["h1"]
+        expect(compare_complexity_baselines_v1(base, bd_snapshot([shorter])).deltas[0].root_dependency_changed).to_equal(true)  # oracle: a missing callee hash is a dependency change
+        var swapped = bd_entry("pkg.f")
+        swapped.callee_summary_hashes = ["h2", "h1"]
+        expect(compare_complexity_baselines_v1(base, bd_snapshot([swapped])).deltas[0].root_dependency_changed).to_equal(true)  # oracle: order of callee hashes is part of identity
+
+    it "reports added and removed entries and matches on function and resource together":
+        # @req REQ-012
+        # @capture(statistics): counts and bounds for added, removed and mismatched entries
+        step("Add a function, remove a function, and change only the resource of one")
+        val base = bd_snapshot([bd_entry("pkg.f"), bd_entry("pkg.gone")])
+        val current = bd_snapshot([bd_entry("pkg.f"), bd_entry("pkg.new")])
+        val report = compare_complexity_baselines_v1(base, current)
+        expect(report.deltas.len()).to_equal(3)  # oracle: one unchanged, one added, one removed
+        expect(report.unchanged_count).to_equal(1)  # oracle: pkg.f is the only entry present on both sides
+        expect(report.coverage_change_count).to_equal(2)  # oracle: the added and the removed entry
+        expect(report.deltas[1].previous_bound).to_equal("absent")
+        expect(report.deltas[1].message).to_contain("New analyzed function")
+        expect(report.deltas[2].current_bound).to_equal("absent")
+        expect(report.deltas[2].message).to_contain("absent from current snapshot")
+        var io = bd_entry("pkg.f")
+        io.resource = PerfResourceDimension.IoCalls
+        val mismatched = compare_complexity_baselines_v1(bd_snapshot([bd_entry("pkg.f")]), bd_snapshot([io]))
+        expect(mismatched.coverage_change_count).to_equal(2)  # oracle: the Work row vanished and an IoCalls row appeared
+        expect(mismatched.unchanged_count).to_equal(0)  # oracle: no entry matches on both function and resource
+
+describe "diff report formatting":
+    it "formats an empty report in every format":
+        # @req REQ-012
+        # @capture(statistics): text of an empty report
+        step("Format a report with no deltas")
+        val empty = compare_complexity_baselines_v1(bd_snapshot([]), bd_snapshot([]))
+        expect(format_diff_report_sdn_v1(empty)).to_contain("deltas: []")
+        expect(format_diff_report_json_v1(empty)).to_contain("\"deltas\":[]")
+        expect(format_diff_report_text_v1(empty)).to_contain("Complexity Baseline Comparison (rev-1 -> rev-1)")
+
+    it "formats regression and plain deltas with and without a rule code":
+        # @req REQ-012
+        # @capture(statistics): rule code placement per format
+        step("Format a report holding one regression and one improvement")
+        var grown = bd_entry("pkg.f")
+        grown.max_degree = 2
+        grown.function_semantic_revision = "sem-2"
+        var better = bd_entry("pkg.g")
+        var base_g = bd_entry("pkg.g")
+        base_g.max_degree = 2
+        val base = bd_snapshot([bd_entry("pkg.f"), base_g])
+        val current = bd_snapshot([grown, better])
+        val report = compare_complexity_baselines_v1(base, current)
+        expect(report.source_regression_count).to_equal(1)  # oracle: pkg.f grew after a source change
+        expect(report.improved_count).to_equal(1)  # oracle: pkg.g shrank
+        val sdn = format_diff_report_sdn_v1(report)
+        expect(sdn).to_contain("rule_code: \"PERF-COST-002\"")
+        expect(sdn).to_contain("source_regression_count: 1")
+        expect(sdn).to_contain("category: \"improved\"")
+        val json = format_diff_report_json_v1(report)
+        expect(json).to_contain("\"rule_code\":\"PERF-COST-002\"")
+        expect(json).to_contain("\"category\":\"improved\"")
+        val text = format_diff_report_text_v1(report)
+        expect(text).to_contain("PERF-COST-002 [source_regression] pkg.f (work)")  # oracle: a rule code prefixes the category
+        expect(text).to_contain("[improved] pkg.g (work)")  # oracle: a delta without a rule code shows only the category
+        expect(text).to_contain("source_regression=1")
+
+describe "truncated JSON baselines":
+    it "reports unexpected end of input at every reader":
+        # @req REQ-012
+        # @capture(statistics): refusal code for a document cut at each value position
+        step("Cut the document after a key, a colon, an array opener, an entry opener and each value kind")
+        val cuts = ["{\"schema_version\"", "{\"source_revision\":", "{\"entries\":", "{\"entries\":[",
+            "{\"entries\":[{", "{\"entries\":[{\"is_hot_path\":", "{\"entries\":[{\"callee_summary_hashes\":",
+            "{\"entries\":[{\"callee_summary_hashes\":[", "{\"entries\":[{\"max_degree\":", "{\"entries\":[{\"function_id\""]
+        for cut in cuts:
+            expect(bd_json_error(cut)).to_equal("perf-baseline-json-unexpected-eof")  # oracle: every cut leaves a reader waiting for a token that never comes
+        step("Cut an entry after its first complete value")
+        expect(bd_json_error("{\"entries\":[{\"function_id\":\"a\"")).to_equal("perf-baseline-json-unterminated-entry")
+
+describe "SDN escapes at the end of text":
+    it "keeps an escape that is the last character of a bound expression":
+        # @req REQ-012
+        # @capture(statistics): round trip of a bound text ending in a quote
+        step("Round-trip a bound expression whose final character needs escaping")
+        var tail = bd_entry("pkg.f")
+        tail.bound_expression = "ends with \""
+        val parsed = parse_baseline_sdn_v1(serialize_baseline_sdn_v1(bd_snapshot([tail]))).unwrap()
+        expect(parsed.entries[0].bound_expression).to_equal("ends with \"")  # oracle: nothing follows the final escape, so no trailing segment is appended

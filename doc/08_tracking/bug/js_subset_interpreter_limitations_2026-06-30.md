@@ -2,7 +2,7 @@
 
 - **Date:** 2026-06-30
 - **Component:** `src/lib/nogc_sync_mut/js/engine/` (interpreter_exec / interpreter_eval / parser)
-- **Status:** RESOLVED 2026-11-25 — all four defects fixed in the engine (see dated verification at bottom)
+- **Status:** RESOLVED (2026-11-30, p3-v3) — all four engine defects fixed, including class EXPRESSIONS (see "Class expressions fixed" at bottom)
 - **Severity:** Medium — forces workarounds in the ES-module transform
   (`src/lib/gc_async_mut/web/browser_session_modules.spl`).
 
@@ -106,3 +106,70 @@ established open_html + `eval_script("out")` pattern):
 here (transform cleanup, not an engine defect): the ES-module transform's
 `X = X || dep.X` star-export workaround noted above can now be revisited to
 restore strict falsy-local precedence semantics, since Defect 1 is fixed.
+
+## Triage 2026-11-30 (lane p3-y2): transform guard fixed, class expressions remain
+
+The defects were probed through the engine directly (`JsParser` plus
+`JsInterpreter`, no BrowserSession), using a seed built from
+`work/p3-y2-20261130` (`C:/dev/lanes/p3-y2-simple.exe test ...`). The probes are
+now committed as
+`test/01_unit/lib/nogc_sync_mut/js/engine/js_subset_limitations_spec.spl`. The
+2026-11-25 probes were never committed.
+
+| Probe | Result |
+|---|---|
+| Defect 1: `var o = {}; if (true) { o.a = 9; } ...`, both block and bare `if` | `9` — fixed |
+| Defect 2a: `class C { constructor(){ this.k = 7; } } var c = new C(); c.k` | `7` — fixed |
+| Defect 2b: `var B = class { constructor(){ this.k = 7; } }; new B().k` (also `var b = new B(); b.k`) | **`TypeError: Cannot read properties of undefined` — NOT fixed** |
+| Defect 3: `function g(n){...} var x = g; x(4)` and `m.default = greet` | `5`, `hi x` — fixed |
+| Defect 4: `t.x = true ? 5 : 9` | `5` — fixed |
+
+**Smallest concrete gap, fixed:** the `export * from` precedence workaround in
+`src/lib/gc_async_mut/web/browser_session_modules.spl`. It emitted
+`X = X || dep.X`, which overwrote falsy local exports. Now that Defect 1 is
+fixed, it emits `if (X === undefined) X = dep.X;`. The new spec pins the guard
+semantics on the engine: an absent export is filled, and `0`, `''`, `false` and
+`null` locals are kept (5/5 green). The transform text assertion is in
+`test/01_unit/lib/common/web/browser_session_modules_spec.spl:52` (green). That
+spec still has one unrelated red example, `:56` "normalizes module symbols...",
+which fails with `semantic: variable 'ignored' not found` because the Simple
+string `'{ignored}'` is interpolated. That failure is in the spec and is not
+caused by this change.
+
+**Remaining gap, kept open:** the parser has no class-expression form.
+`_js_parser_class_statement` (`parser.spl:360`) handles only a statement that
+starts with `class`. Neither `parser.spl:155` nor `:184` produces a value for
+`class {...}` in expression position, so `var B = class {...}` binds
+`undefined`. The fix is a `JsExpr` class-expression node that lowers to the same
+constructor/method `FnDecl` set that `ClassDecl` registers, plus a spec example
+for both probe forms. The module transform does not rely on class expressions,
+because it lowers `export default class` to a function expression. So this gap
+does not block module loading.
+
+The BrowserSession-level module scenarios in
+`test/01_unit/lib/common/web/browser_session_spec.spl` (`:1091`-`:1148`) remain
+red for a separate reason that is already noted there (`TypeError: undefined is
+not a function` during fixture evaluation). They were not re-run here: browser
+work is postponed.
+
+## Class expressions fixed (2026-11-30, lane p3-v3)
+
+`src/lib/nogc_sync_mut/js/engine/parser.spl` now parses `class [Name] [extends P] {...}`
+in expression position (`_js_parser_class_expression`, plus the matching
+`_js_parser_primary_end` arm so the whole class body is one primary). It reuses
+the class-declaration lowering unchanged: the expression becomes an immediately
+called function `(() => { class Name {...}; return Name; })()`, so
+`exec_class_decl` builds the prototype/constructor exactly as for a declaration,
+and the class's own name stays local to that function scope (JS semantics). An
+anonymous class gets the internal name `__class_expr__`. No new AST variant was
+needed; function expressions are already lowered to `ArrowFunction` the same way.
+
+Evidence (`C:/dev/keep/seeds/simple-local-20261127l.exe test ...`):
+
+- `test/01_unit/lib/nogc_sync_mut/js/engine/js_subset_limitations_spec.spl`: 9/11
+  with the parser change stashed, **11/11** with it. New examples: both Defect 2b
+  probe forms (`new B().k`, `var b = new B(); b.k` -> `7`), a named class
+  expression with a method, `class extends P` as an expression, and the class
+  name not leaking (`typeof Inner` -> `undefined`).
+- `test/01_unit/lib/nogc_sync_mut/js/engine/es2015_parser_prevention_spec.spl`: 3/4
+  stashed, **4/4** with it (anonymous + named-extending class expressions under `new`).

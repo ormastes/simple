@@ -511,6 +511,9 @@ fn try_exec_ufcs_method(
     let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(method, functions) else {
         return Ok(None);
     };
+    if !crate::interpreter::interpreter_call::ufcs_receiver_accepted(&func, recv_val, classes, enums) {
+        return Ok(None);
+    }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
         crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, args)
@@ -597,6 +600,7 @@ fn try_bare_some_option_method(
 }
 
 // Re-export the with-self-update functions
+pub(crate) use collections::dict_read_method_on_values;
 pub(crate) use special::{
     evaluate_call_args, exec_function_with_self_return, find_and_exec_method_with_self,
     find_and_exec_method_with_self_owned, exec_resolved_method_with_self_owned_values, lookup_class_method_index,
@@ -762,6 +766,11 @@ pub(crate) fn evaluate_method_call(
         Expr::GenericInst { expr, .. } => expr.as_ref(),
         other => other,
     };
+    // A receiver named by a pending `use lazy` of this module loads first
+    // (`items.push(x)` never evaluates `items` as a plain identifier).
+    if let Expr::Identifier(lazy_name) = receiver_base {
+        crate::interpreter::interpreter_module::force_lazy_import_bound_here(lazy_name, env, functions, classes)?;
+    }
     if let Expr::Identifier(module_name) = receiver_base {
         if method == "empty" {
             if let Ok(filter) = std::env::var("SIMPLE_INTERPRETER_CALL_TRACE") {
@@ -798,6 +807,16 @@ pub(crate) fn evaluate_method_call(
         let receiver_is_enum = enums.contains_key(module_name)
             || GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(module_name))
             || BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().contains_key(module_name));
+        // `ns.Class(...)` through a whole-module import constructs the
+        // owner-exact class of THAT module. The bare-name fallback below
+        // re-resolves `Class` from the caller's scope and picks another
+        // module's same-named class (the value form `ns.Class` already
+        // resolves this way, see `interpreter/expr/calls.rs`).
+        if crate::interpreter::owner_qualified_classes_enabled() && !env.is_local(module_name) {
+            if let Some(class_name) = crate::interpreter::owner_qualified_namespace_class_symbol(module_name, method) {
+                return instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods);
+            }
+        }
         if use_bare_module_fallback(
             env.get(module_name).is_some(),
             classes.contains_key(module_name),
@@ -1474,6 +1493,12 @@ pub(crate) fn evaluate_method_call(
                     }
                 }
 
+                // A static of the enum is registered as `Enum__m`: dispatch it like
+                // `Enum__m(..)` so every overload is scored, not the first by name.
+                if let Some(mangled) = super::interpreter_call::mangled_static_name(enum_name, method, functions) {
+                    return super::interpreter_call::evaluate_identifier_user_call(&mangled, args, env, functions, classes, enums, impl_methods);
+                }
+
                 // Check if it's a static method on the enum (declared inline in
                 // the enum body, e.g. `enum E: ... static fn make() -> E: ...`).
                 for m in &enum_def.methods {
@@ -2127,6 +2152,11 @@ pub(crate) fn evaluate_method_call_with_self_update(
         Expr::GenericInst { expr, .. } => expr.as_ref(),
         other => other,
     };
+    // A receiver named by a pending `use lazy` of this module loads first
+    // (`items.push(x)` never evaluates `items` as a plain identifier).
+    if let Expr::Identifier(lazy_name) = receiver_base {
+        crate::interpreter::interpreter_module::force_lazy_import_bound_here(lazy_name, env, functions, classes)?;
+    }
     if let Expr::Identifier(module_name) = receiver_base {
         // A user-defined class/struct registered under the same name (e.g.
         // `use std.nogc_async_mut.src.map.{Map}`) takes precedence, so the
@@ -2844,5 +2874,51 @@ fn check() -> i64:
 main = check()
 "#;
         assert_eq!(run(src), 0);
+    }
+}
+
+#[cfg(test)]
+mod ufcs_receiver_type_gate_tests {
+    //! ufcs_to_hex_resolves_color_free_fn_2026-12-03: `x.m()` falls back to a
+    //! free `fn m(p0, ..)` by name; a primitive receiver must not bind to a
+    //! `p0` declared as a class it is not (it used to fail later with
+    //! "undefined field 'r'"), on both the direct and the chained path.
+    use crate::interpreter::evaluate_module;
+    use simple_parser::Parser;
+
+    const PRELUDE: &str = "class Color:\n    r: i64\n\nfn tint(c: Color) -> i64:\n    c.r\n\nfn to_hex(c: Color) -> text:\n    \"#color\"\n\n";
+
+    fn run(body: &str) -> Result<i32, String> {
+        let src = format!("{PRELUDE}{body}");
+        let module = Parser::new(&src).parse().expect("parse");
+        evaluate_module(&module.items).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn int_receiver_does_not_bind_class_typed_free_fn() {
+        let err = run("fn probe() -> i64:\n    val n: i64 = 5\n    n.tint()\nmain = probe()\n")
+            .expect_err("an i64 receiver must not bind tint(c: Color)");
+        assert!(!err.contains("undefined field"), "bound the int as Color: {err}");
+    }
+
+    #[test]
+    fn chained_int_receiver_does_not_bind_class_typed_free_fn() {
+        let err = run("fn probe() -> i64:\n    val n: i64 = -5\n    n.abs().tint()\nmain = probe()\n")
+            .expect_err("a chained i64 receiver must not bind tint(c: Color)");
+        assert!(!err.contains("undefined field"), "bound the int as Color: {err}");
+    }
+
+    #[test]
+    fn class_receiver_still_binds_free_fn() {
+        let got = run("fn probe() -> i64:\n    val c = Color(r: 9)\n    c.tint()\nmain = probe()\n");
+        assert_eq!(got, Ok(9));
+    }
+
+    #[test]
+    fn int_to_hex_reaches_builtin_direct_and_chained() {
+        let got = run(
+            "fn probe() -> i64:\n    val n: i64 = 255\n    val a = n.to_hex()\n    val b = (0 - n).abs().to_hex()\n    val c = n.abs().to_bin()\n    val d = n.abs().to_oct()\n    if a == \"ff\" and b == \"ff\" and c == \"11111111\" and d == \"377\":\n        return 1\n    0\nmain = probe()\n",
+        );
+        assert_eq!(got, Ok(1));
     }
 }

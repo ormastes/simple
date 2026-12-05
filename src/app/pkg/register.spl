@@ -1,0 +1,203 @@
+# Explicit local-development submissions are untrusted data, never admission.
+use std.sdn.{parse, SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_create_exclusive}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+
+struct RegistrationSubmission:
+    request_id: text
+    registry_id: text
+    package_id: text
+    repository: text
+    status: text
+    record_path: text
+    reused: bool
+
+fn registration_field(record: SdnValue, name: text) -> Result<text, text>:
+    if val Some(value) = record.get(name):
+        match value:
+            case SdnValue.String(content): return Ok(content)
+            case _: return Err("Registration field '{name}' must be text")
+    Err("Missing registration field '{name}'")
+
+fn registration_component(value: text, allowed: text, maximum: i64) -> bool:
+    if value == "" or value.len() > maximum:
+        return false
+    if value == "." or value == "..":
+        return false
+    for character in value.chars():
+        if not allowed.contains(character):
+            return false
+    true
+
+fn validate_registration_package(package_id: text) -> Result<bool, text>:
+    if package_id.len() > 130 or not package_id.starts_with("@"):
+        return Err("Registration requires an explicit @namespace/package identifier")
+    val parts = package_id[1:].split("/")
+    if parts.len() != 2:
+        return Err("Registration requires exactly one namespace and package")
+    val allowed = "abcdefghijklmnopqrstuvwxyz0123456789-_"
+    for part in parts:
+        if not registration_component(part, allowed, 64):
+            return Err("Package namespace and name must be lowercase ASCII identifiers")
+        if not "abcdefghijklmnopqrstuvwxyz0123456789".contains(part[0:1]):
+            return Err("Package namespace and name must start with a letter or digit")
+    Ok(true)
+
+fn validate_registration_repository(repository: text) -> Result<bool, text>:
+    val prefix = "https://github.com/"
+    if not repository.starts_with(prefix) or repository.len() > 180:
+        return Err("Registration repository must be an HTTPS github.com owner/repository URL")
+    val parts = repository[prefix.len():].split("/")
+    if parts.len() != 2:
+        return Err("Repository URL must contain only owner and repository")
+    val owner_allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+    if not registration_component(parts[0], owner_allowed, 39):
+        return Err("Invalid GitHub repository owner")
+    if parts[0].starts_with("-") or parts[0].ends_with("-") or parts[0].contains("--"):
+        return Err("Invalid GitHub repository owner")
+    val repo_allowed = owner_allowed + "._"
+    if not registration_component(parts[1], repo_allowed, 100):
+        return Err("Invalid GitHub repository name")
+    if parts[1].ends_with(".git"):
+        return Err("Use the canonical GitHub repository URL without .git")
+    Ok(true)
+
+fn validate_registration_registry_id(registry_id: text) -> Result<bool, text>:
+    if not registration_component(registry_id, "abcdefghijklmnopqrstuvwxyz0123456789.-_", 128):
+        return Err("Invalid development registry identity")
+    Ok(true)
+
+# Canonical identity is domain-separated from every other registry object.
+fn registration_request_content(registry_id: text, package_id: text, repository: text) -> Result<text, text>:
+    validate_registration_registry_id(registry_id)?
+    validate_registration_package(package_id)?
+    validate_registration_repository(repository)?
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String("simple-registry-registration/1"),
+        "authority": SdnValue.String("local_development"),
+        "registry_id": SdnValue.String(registry_id),
+        "package_id": SdnValue.String(package_id),
+        "repository": SdnValue.String(repository),
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn registration_request_id(registry_id: text, package_id: text, repository: text) -> Result<text, text>:
+    val content = registration_request_content(registry_id, package_id, repository)?
+    registration_hash_text(content)
+
+fn registration_hash_text(content: text) -> Result<text, text>:
+    var hash = sha256_stream_v1_new()
+    # The canonical request is small. Feed its exact bytes to the pure stream
+    # without depending on the optional native text-to-byte-array provider.
+    val length = content.byte_len()
+    var index = 0
+    while index < length:
+        if not hash.update_byte(content.byte_at(index) as u8):
+            return Err("Cannot hash registration identity")
+        index = index + 1
+    match hash.finish_hex():
+        case Some(value): Ok(value)
+        case _: Err("Cannot finalize registration identity")
+
+fn registration_record(registry_id: text, package_id: text, repository: text) -> Result<text, text>:
+    val request_id = registration_request_id(registry_id, package_id, repository)?
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String("simple-registry-registration/1"),
+        "authority": SdnValue.String("local_development"),
+        "registry_id": SdnValue.String(registry_id),
+        "package_id": SdnValue.String(package_id),
+        "repository": SdnValue.String(repository),
+        "request_id": SdnValue.String(request_id),
+        "status": SdnValue.String("submitted"),
+        "identity_verified": SdnValue.Bool(false),
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+fn registration_parse(source: text) -> Result<SdnValue, text>:
+    match parse(source):
+        case Ok(value): Ok(value)
+        case Err(error): Err("Invalid registration SDN: {error}")
+
+# Independently parse persisted bytes and recompute identity. An arbitrary
+# submitted record cannot assert authentication or accepted availability.
+fn read_registration_submission(path: text) -> Result<RegistrationSubmission, text>:
+    val source = file_read_regular_no_follow_bounded(path, 4096)?
+    val record = registration_parse(source)?
+    if registration_field(record, "schema")? != "simple-registry-registration/1":
+        return Err("Unsupported registration schema")
+    if registration_field(record, "authority")? != "local_development":
+        return Err("Unsupported registration authority")
+    if registration_field(record, "status")? != "submitted":
+        return Err("A local submission cannot claim admission")
+    match record.get("identity_verified"):
+        case Some(SdnValue.Bool(false)): pass
+        case _: return Err("A local submission cannot claim verified identity")
+    val registry_id = registration_field(record, "registry_id")?
+    val package_id = registration_field(record, "package_id")?
+    val repository = registration_field(record, "repository")?
+    val request_id = registration_field(record, "request_id")?
+    val expected_id = registration_request_id(registry_id, package_id, repository)?
+    if request_id != expected_id:
+        return Err("Registration request digest differs from its identity")
+    val normalized_path = path.replace("\\", "/")
+    if not normalized_path.ends_with("/submissions/{request_id}.sdn"):
+        return Err("Registration record path differs from its request identity")
+    if source != registration_record(registry_id, package_id, repository)?:
+        return Err("Registration record is not canonical or contains conflicting fields")
+    Ok(RegistrationSubmission(request_id: request_id, registry_id: registry_id,
+        package_id: package_id, repository: repository, status: "submitted",
+        record_path: path, reused: false))
+
+fn registration_registry_path(path: text) -> Result<text, text>:
+    if path == "" or path.len() > 1024:
+        return Err("Provide an explicit absolute --registry-path")
+    var normalized = path.replace("\\", "/")
+    val drive_absolute = normalized.len() > 3 and normalized[1:3] == ":/" and
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(normalized[0:1])
+    if not normalized.starts_with("/") and not drive_absolute:
+        return Err("Development registry path must be absolute")
+    if normalized.starts_with("//") or normalized.contains("//"):
+        return Err("Ambiguous registry path is unsupported")
+    for part in normalized.split("/"):
+        if part == "." or part == "..":
+            return Err("Registry path traversal is forbidden")
+    while normalized.ends_with("/") and normalized.len() > 1:
+        normalized = normalized[0:normalized.len() - 1]
+    if not dir_is_real_no_follow(normalized):
+        return Err("Registry path must be an existing real directory")
+    Ok(normalized)
+
+fn register_local_submission(registry_path: text, package_id: text, repository: text) -> Result<RegistrationSubmission, text>:
+    val root = registration_registry_path(registry_path)?
+    val registry_id = registration_descriptor_id(root)?
+    val content = registration_record(registry_id, package_id, repository)?
+    val request_id = registration_request_id(registry_id, package_id, repository)?
+    val submissions = "{root}/submissions"
+    if not dir_is_real_no_follow(submissions):
+        if not dir_create_all(submissions) or not dir_is_real_no_follow(submissions):
+            return Err("Cannot create a real development submissions directory")
+    val path = "{submissions}/{request_id}.sdn"
+    val created = file_create_exclusive(path, content)
+    var receipt = read_registration_submission(path)?
+    if receipt.registry_id != registry_id or receipt.package_id != package_id or receipt.repository != repository:
+        return Err("Conflicting registration request already exists")
+    receipt.reused = not created
+    Ok(receipt)
+
+fn registration_descriptor_id(root: text) -> Result<text, text>:
+    val descriptor = registration_parse(file_read_regular_no_follow_bounded("{root}/registry.sdn", 16384)?)?
+    val registry = match descriptor.get("registry"):
+        case Some(value): value
+        case _: return Err("Missing development registry descriptor")
+    if registration_field(registry, "status")? != "development":
+        return Err("Local submissions require a development registry")
+    match registry.get("protocol"):
+        case Some(SdnValue.Int(1)): pass
+        case _: return Err("Unsupported development registry protocol")
+    val registry_id = registration_field(registry, "id")?
+    validate_registration_registry_id(registry_id)?
+    Ok(registry_id)
+
+export registration_component, validate_registration_package

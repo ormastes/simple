@@ -15,15 +15,22 @@ name: Runtime Link Completeness (per platform)
 
 on:
   pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
     paths:
       - 'src/runtime/**'
+      - 'test/01_unit/runtime/arrow_c_stream_bridge.c'
+      - 'test/01_unit/runtime/run_arrow_c_stream_bridge.sh'
       - 'src/compiler_rust/runtime/**'
       - 'src/compiler_rust/native_all/src/**'
       - 'src/lib/nogc_sync_mut/sffi/host.spl'
       - 'src/lib/nogc_sync_mut/sffi/host_heap.spl'
       - 'src/app/cli/native_build_worker.spl'
       - 'src/compiler/70.backend/backend/runtime_compiler.spl'
+      - 'scripts/check/check-cli-provider-v1-host.shs'
       - 'scripts/check/check-runtime-link-completeness.shs'
+      - 'scripts/check/check-piped-observer-fixtures.shs'
+      - 'scripts/check/build-piped-rust-observer-provider.shs'
+      - 'scripts/check/check-runtime-file-lock-owners.shs'
       - 'scripts/check/check-hosted-text-bytes-abi.shs'
       - 'scripts/check/fixtures/hosted-text-bytes-abi.c'
       - 'scripts/check/runtime_link_completeness_allow.sdn'
@@ -33,13 +40,19 @@ on:
     branches: [main, 'release/**']
     paths:
       - 'src/runtime/**'
+      - 'test/01_unit/runtime/arrow_c_stream_bridge.c'
+      - 'test/01_unit/runtime/run_arrow_c_stream_bridge.sh'
       - 'src/compiler_rust/runtime/**'
       - 'src/compiler_rust/native_all/src/**'
       - 'src/lib/nogc_sync_mut/sffi/host.spl'
       - 'src/lib/nogc_sync_mut/sffi/host_heap.spl'
       - 'src/app/cli/native_build_worker.spl'
       - 'src/compiler/70.backend/backend/runtime_compiler.spl'
+      - 'scripts/check/check-cli-provider-v1-host.shs'
       - 'scripts/check/check-runtime-link-completeness.shs'
+      - 'scripts/check/check-piped-observer-fixtures.shs'
+      - 'scripts/check/build-piped-rust-observer-provider.shs'
+      - 'scripts/check/check-runtime-file-lock-owners.shs'
       - 'scripts/check/check-hosted-text-bytes-abi.shs'
       - 'scripts/check/fixtures/hosted-text-bytes-abi.c'
       - 'scripts/check/runtime_link_completeness_allow.sdn'
@@ -56,6 +69,7 @@ concurrency:
 
 jobs:
   gate:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
     name: link-completeness (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -73,7 +87,24 @@ jobs:
         shell: sh
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends llvm clang lld
+          sudo apt-get install -y -qq --no-install-recommends llvm clang lld libclang-rt-dev
+
+      - name: Native CLI provider ABI
+        if: runner.os == 'Linux'
+        shell: sh
+        env:
+          CC: clang
+        run: sh scripts/check/check-cli-provider-v1-host.shs "$RUNNER_TEMP/cli-provider-v1-host"
+
+      - name: Native signed integer power
+        if: runner.os == 'Linux'
+        shell: sh
+        run: |
+          clang -std=gnu11 -O1 -ffunction-sections -fdata-sections \
+            -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow \
+            src/runtime/test/rt_integer_pow_terminal_square_selfcheck.c src/runtime/runtime_core_intrinsics.c \
+            -Wl,--gc-sections -lm -o "$RUNNER_TEMP/rt_integer_pow_terminal_square_selfcheck"
+          "$RUNNER_TEMP/rt_integer_pow_terminal_square_selfcheck"
 
       - name: Hosted text/bytes ABI (both Linux link orders)
         if: runner.os == 'Linux'
@@ -81,6 +112,14 @@ jobs:
         env:
           CC: clang
         run: sh scripts/check/check-hosted-text-bytes-abi.shs
+
+      - name: Native Arrow C Stream bridge (sanitizers)
+        if: runner.os == 'Linux'
+        shell: sh
+        env:
+          CC: clang
+          UBSAN_OPTIONS: halt_on_error=1
+        run: sh test/01_unit/runtime/run_arrow_c_stream_bridge.sh
 
       - name: Install LLVM (macOS)
         if: runner.os == 'macOS'
@@ -105,14 +144,48 @@ jobs:
           echo "${LLVM_MINGW_PIN_SHA256}  $root/$name.zip" | sha256sum -c -
           unzip -q "$root/$name.zip" -d "$root"
           test -x "$root/$name/bin/clang.exe"
+          printf '%s\n' "$(cygpath -w "$root/$name/bin")" >> "$GITHUB_PATH"
+
+      - name: Native file-lock owners
+        if: runner.os == 'Linux' || runner.os == 'Windows' || runner.os == 'macOS'
+        shell: bash
+        run: sh scripts/check/check-runtime-file-lock-owners.shs
+
+      - name: Native Windows PTY owner thread
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          out=build/runtime-pty-owner/owner-thread.exe
+          mkdir -p "$(dirname "$out")"
+          clang -std=c11 -Wall -Wextra -Werror \
+            src/runtime/test/rt_windows_pty_owner_thread_selfcheck.c -o "$out"
+          "$out"
 
       - name: Resolve llvm-nm
         shell: bash
         run: sh scripts/check/check-runtime-link-completeness.shs --resolve-only
 
+      - name: Install native Rust observer target
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            rustup target add x86_64-pc-windows-gnu
+          else
+            rustup target add x86_64-unknown-linux-gnu
+          fi
+
       - name: Runtime link completeness (closure-strict, native platform)
         shell: bash
         run: |
-          out=$(sh scripts/check/check-runtime-link-completeness.shs); rc=$?
-          printf '%s\n' "$out" | grep -E 'runtime-link-completeness:|^MISSING|STATUS'
+          args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            args+=(--windows-file-fixtures --windows-process-fixtures --windows-http-fixture)
+          fi
+          if [[ "$RUNNER_OS" == Linux || "$RUNNER_OS" == Windows ]]; then
+            args+=(--piped-observer-fixtures)
+          fi
+          rc=0
+          out=$(sh scripts/check/check-runtime-link-completeness.shs "${args[@]}") || rc=$?
+          printf '%s\n' "$out" | grep -E 'runtime-link-completeness:|^MISSING|^PASS|^WINDOWS_ASYNC_STDIO_PASS$|^rt_http_winhttp_loopback_selfcheck:|STATUS'
           exit "$rc"

@@ -153,3 +153,64 @@ No code change this lane. Status remains PARTIALLY REPAIRED per the record
 header (one file proven and restored, 14 more needing per-file triage). That
 triage is repo-history repair work outside the P3 tools lane's bounded scope;
 no new evidence this lane.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Repo-wide 81 gutted files (`0 added, >20 deleted` in `e274cd33719`):** 28 restored to `e274cd33719^`, 40 modified since, 4 absent, and **9 still byte-identical to `e274cd33719`** (`examples/09_embedded/simpleos_nvme_fw/fw/durability_check.spl`, `src/app/llm_caret/claude_full/query.spl`, `src/os/kernel/arch/arm64/ramfb.spl`, `src/os/libc/simpleos_process_wait.c`, `src/os/libc/simpleos_string_ext.c`, `src/os/services/nvfs/core/reflink.spl`, and 3 `.lean` theorem files).
+- **Listed 15 `src/os/compositor/` files:** 3 restored to `e274cd33719^` (`frame_pacer.spl`, `cursor.spl`, `vulkan_present_damage_gate.spl`), 9 modified since, and **3 still byte-identical to `e274cd33719`** (`simple_gui_hosted_wm.spl`, `simple_web_qemu_panel.spl`, `host_services/headless_display_adapter.spl`).
+- **Known `dirty_rect` damage:** `SIMPLE_LIB=src bin/simple test test/01_unit/os/compositor/dirty_rect_spec.spl --mode=interpreter` still reports `outcome=ERROR` (`34 total, 30 passed, 4 failed`; `DIRTY_REGION_MAX_RECTS` / `new_bounded` remain absent from `src/os/compositor/dirty_rect.spl`).
+- **Status:** `open`.
+
+## Update 2026-11-30 (lane p3-w1, release/1.0.0 `3c31accdba0`)
+
+Census by `git ls-tree -r` joins over `src examples`: of the 81 gutted files, 27
+restored, 41 modified since, 4 absent, **9 still == `e274cd33719` blob**. Because
+each is a pure deletion (0 added), restoring `e274cd33719^` is additive. Restored
+where tip still references the deleted code:
+
+- `src/os/services/nvfs/core/reflink.spl` — `reflink_replace_arena` is imported and
+  called by `nvfs/posix/fs_driver_impl.spl:21,467`. Pinned by 2 new examples in
+  `test/01_unit/os/services/nvfs/reflink_test.spl` (8/8 pass).
+- `src/os/kernel/arch/arm64/ramfb.spl` — `arm64_ramfb_scanout_checksum` is called at
+  `examples/09_embedded/simple_os/arch/arm64/gui_entry_desktop.spl:95`; its import
+  name was re-added. Not built (arm64 baremetal).
+- `src/verification/db_storage/DbStorage/Theorems.lean`,
+  `src/verification/ui_compositor/UiCompositor/Theorems.lean` — theorems required
+  by `check-simpleos-storage-formal-proofs.shs` / `check-simpleos-ui-policy-formal-proofs.shs`.
+  lake absent on this host; proofs unchecked.
+
+- `src/os/libc/simpleos_process_wait.c` — `getrusage`/`getrlimit`/`setrlimit` are
+  still declared in `src/os/libc/include/sys/resource.h:32-34`. `clang
+  --target=x86_64-unknown-none-elf -fsyntax-only -ffreestanding -nostdinc` clean.
+- `examples/09_embedded/simpleos_nvme_fw/fw/durability_check.spl` (section C) together
+  with the mixed `fw/ftl_band.spl`: `ftl.spl:410` calls `BandAlloc.rebuild_close_stale`,
+  which only the `e274cd33719^` band has (tip band = unhardened e274 version re-landed by
+  transplant `88aac2ffe28`, partly healed by `82ae7163c02`; every tip-only hunk reverses a
+  fail-closed guard). Tip + section C: `FAIL block 0 fully stale (got -64)` then
+  `method rebuild_close_stale not found`; restored: `DURABILITY OK`, `GC SAFETY OK`.
+
+The two restored cross-directory helpers were made `pub` (not in the shrink-only
+`private_import_baseline.txt`).
+
+Remaining:
+- Still gutted, no tip reference (git grep over src/examples/test/scripts):
+  `src/app/llm_caret/claude_full/query.spl`,
+  `src/verification/kernel_capabilities/KernelCapabilities/Basic.lean`.
+- `src/os/libc/simpleos_string_ext.c` (`strerror_r`/`wmemcmp`, used by the Rust libstd
+  SimpleOS patch): the `e274cd33719^` version fails the same clang syntax check
+  (`wchar_t` undeclared) — needs a hand fix, not a restore.
+  **Done 2026-11-30 (p3-v3):** hand-repaired. `strerror_r` (Rust libstd patch) and
+  `strpbrk` (declared in `include/string.h`, called by `src/runtime/runtime_native.c` and
+  `runtime_process_owned.c`, defined nowhere else) re-added; `strerror_r` also declared in
+  `include/string.h`. `wmemcmp` left out: no caller in `src/`. `clang --target={x86_64,riscv64,aarch64}-unknown-none-elf
+  -fsyntax-only -ffreestanding -nostdinc -Wall -Iinclude` gives 0 diagnostics. No SimpleOS link/run done.
+- Compositor files still == `e274cd33719` but mixed, not pure deletions (owner):
+  `simple_gui_hosted_wm.spl` (+14/-74), `simple_web_qemu_panel.spl` (+4/-10),
+  `host_services/headless_display_adapter.spl` (+1/-4).
+- `dirty_rect` (`DIRTY_REGION_MAX_RECTS` / `new_bounded`) must be re-authored.
+  **Done 2026-12-01:** re-authored in `src/os/compositor/dirty_rect.spl` — 32-rect ceiling with conservative bounding-box collapse (sticky until clear/retire-all/`reset_bounds`), `new_bounded` clips with i64 endpoints, every rect rewrite advances the checkpoint epoch. `dirty_rect_spec` 30/34 -> **34/34**; `dirty_rect_checkpoint_spec` 6/6, `host_chrome_dirty_rect_repro_spec` 1/1 (interpreter, Windows seed).
+- nvme-fw `test_fw.spl`: 6 ftl_map/cache FAILs + an index error at tip, identical
+  with and without the band restore — unaudited, possibly the same clobber class.
+
+Status: `open`.

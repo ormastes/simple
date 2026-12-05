@@ -47,7 +47,7 @@ Runnable source: 21 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = file_read("src/app/io/cli_compile_part2.spl")
+val src = file_read("src/app/io/_CliCompile/compile_targets.spl")
 val rust_cli = file_read("src/compiler_rust/driver/src/cli/native_build.rs")
 val rust_config = file_read("src/compiler_rust/compiler/src/pipeline/native_project/config.rs")
 val rust_tools = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tools.rs")

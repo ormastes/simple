@@ -1,0 +1,52 @@
+# AUTHORED_UNRUN: actual policy/sidecar decoder contracts, no signature-pass claim.
+use std.spec.{describe, it, expect}
+use app.pkg.registry_search.{registry_search_release_allowed, validate_registry_search_query}
+use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallDenial}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference}
+use app.pkg.release_sidecar.{PackageReleaseSidecar, PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+fn _search_test_bytes() -> [u8]:
+    text_to_bytes_linear("""{schema: simple-registry-release/1, package: {registry: simple.fixture, name: "@ormastes/greeting", version: "1.0.0", kind: library}, dependencies: [], artifacts: [
+{sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", length: 18, artifact: {role: distribution}, platform: {host: x86_64-pc-windows-msvc, profile: release}, compatibility: {package_epoch: 3}},
+{sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", length: 19, artifact: {role: distribution}, platform: {host: x86_64-pc-windows-msvc, profile: debug}, compatibility: {package_epoch: 3}}]}""")
+
+fn _search_test_binding() -> PackageReleaseSidecarBinding:
+    val bytes = _search_test_bytes()
+    PackageReleaseSidecarBinding(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: "@ormastes/greeting", version: "1.0.0", kind: "library"),
+        sha256: package_bytes_sha256(bytes).unwrap(), length: bytes.len())
+
+fn _search_test_release() -> PackageReleaseShardReference:
+    PackageReleaseShardReference(generation: 1, shard_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        snapshot_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", publisher_id: "publisher",
+        policy_revision: 1, expires_unix_seconds: 200, sidecar: _search_test_binding(), locations: None)
+
+fn _search_test_policy(denials: [PackageInstallDenial]) -> PackageRegistryPolicy:
+    PackageRegistryPolicy(registry: "simple.fixture", snapshot_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        generation: 1, revision: 1, expires_unix_seconds: 200, denials: denials)
+
+fn _search_test_sidecar() -> PackageReleaseSidecar:
+    decode_package_release_sidecar(_search_test_bytes(), _search_test_binding()).unwrap()
+
+describe "offline search moderation and query contracts":
+    it "keeps a release with an allowed variant but hides it when all exact bytes are denied":
+        val one = PackageInstallDenial(kind: "digest", subject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", version: None, reason: "fixture")
+        val two = PackageInstallDenial(kind: "digest", subject: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", version: None, reason: "fixture")
+        expect(registry_search_release_allowed(_search_test_sidecar(), _search_test_release(), _search_test_policy([one]), 100).unwrap()).to_be(true)
+        expect(registry_search_release_allowed(_search_test_sidecar(), _search_test_release(), _search_test_policy([one, two]), 100).unwrap()).to_be(false)
+
+    it "hides package, publisher and exact version denials and refuses expired authority":
+        for denial in [PackageInstallDenial(kind: "package", subject: "@ormastes/greeting", version: None, reason: "fixture"),
+                PackageInstallDenial(kind: "publisher", subject: "publisher", version: None, reason: "fixture"),
+                PackageInstallDenial(kind: "version", subject: "@ormastes/greeting", version: Some("1.0.0"), reason: "fixture")]:
+            expect(registry_search_release_allowed(_search_test_sidecar(), _search_test_release(), _search_test_policy([denial]), 100).unwrap()).to_be(false)
+        expect(registry_search_release_allowed(_search_test_sidecar(), _search_test_release(), _search_test_policy([]), 200).is_err()).to_be(true)
+        val invalid = PackageInstallDenial(kind: "unsupported", subject: "x", version: None, reason: "fixture")
+        expect(registry_search_release_allowed(_search_test_sidecar(), _search_test_release(), _search_test_policy([invalid]), 100).is_err()).to_be(true)
+
+    it "rejects empty and control-bearing queries instead of returning an unqualified empty catalog":
+        expect(validate_registry_search_query("greeting", "library").is_ok()).to_be(true)
+        expect(validate_registry_search_query("", "").is_err()).to_be(true)
+        expect(validate_registry_search_query("greeting\n", "").is_err()).to_be(true)

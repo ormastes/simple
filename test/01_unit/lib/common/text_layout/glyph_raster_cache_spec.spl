@@ -33,9 +33,10 @@ Audience: compiler and tooling engineers who maintain this spec.
 # `Results:` verdict line.
 
 use std.spec.{describe, it, expect}
-use common.text_layout.font_renderer.{
+use std.nogc_sync_mut.text_layout.font_renderer.{
     FontRenderer, CachedGlyph,
     glyph_raster_cache_hits, glyph_raster_cache_misses, _glyph_raster_cache_reset_for_test}
+use std.nogc_sync_mut.text_layout.font_types.{font_render_config_default_for_size}
 
 describe "glyph-raster cache (T12)":
     it "cross-instance: a fresh FontRenderer hits what an earlier instance rasterized":
@@ -109,3 +110,18 @@ describe "glyph-raster cache (T12)":
         third.get_glyph(65, 16)
         expect(glyph_raster_cache_hits()).to_equal(0)  # oracle: 0 — named expected value from the requirement
         expect(glyph_raster_cache_misses()).to_equal(1)  # oracle: 1 — named expected value from the requirement
+
+    it "a staged fallback run looks each glyph up once, not once per layout/baseline/quad pass":
+        step("Verify: a staged fallback run looks each glyph up once, not once per layout/baseline/quad pass")
+        # @req: REQ-LIB-COMMON-001
+        # Regression: _stage_text_active called get_glyph three times per
+        # fallback codepoint (layout, baseline, quad loops), tripling cache
+        # hits (651 vs 217 in simple_2d_vector_fonts_perf_spec).
+        _glyph_raster_cache_reset_for_test()
+        var renderer = FontRenderer.new()
+        renderer.use_vector = false
+        val before = renderer.cache_stats()
+        renderer.stage_text_configured("AAA", 0xFFFFFFFF, font_render_config_default_for_size(16))
+        val after = renderer.cache_stats()
+        val lookups = (after.hits - before.hits) + (after.misses - before.misses)
+        expect(lookups).to_equal(3)  # oracle: 3 — one lookup per codepoint of "AAA"

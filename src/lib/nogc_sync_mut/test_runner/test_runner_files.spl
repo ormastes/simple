@@ -2,24 +2,25 @@
 #
 # File discovery, filtering, shuffling, and skip feature tracking.
 
-use std.test_runner.test_runner_types.{SkipFeatureInfo, TestExecutionMode, TestLevel, TestOptions, execution_mode_is_composite, execution_mode_target_arch}
+use std.nogc_sync_mut.test_runner.test_runner_types.{SkipFeatureInfo, TestExecutionMode, TestLevel, TestOptions, execution_mode_is_composite, execution_mode_target_arch}
 use app.test_cache_shared.{TestCacheEntry}
 use std.nogc_sync_mut.io.sysinfo_ops.{path_basename}
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
-use std.io_runtime.{dir_walk}
+use std.io_runtime.{dir_walk, read_file_text_result}
 use std.spec.platform_os.{is_os_platform_tag}
 use std.nogc_sync_mut.path.{normalize_path}
 use std.common.path_pure.{to_slash}
-use std.test_runner.test_manifest.{
+use std.nogc_sync_mut.test_runner.fixture_discovery.{fixture_directory_is_selected, fixture_path_is_excluded}
+use std.nogc_sync_mut.test_runner.test_manifest.{
     TestManifest, TestManifestEntry,
     MANIFEST_PATH, manifest_load, manifest_save, manifest_is_fresh, manifest_covers
 }
-use std.test_runner.test_manifest_scanner.{manifest_full_scan, manifest_incremental_update}
-use std.test_runner.test_level_detect.{
+use std.nogc_sync_mut.test_runner.test_manifest_scanner.{manifest_full_scan, manifest_incremental_update}
+use std.nogc_sync_mut.test_runner.test_level_detect.{
     test_level_matches,
     TEST_LEVEL_UNIT, TEST_LEVEL_INTEGRATION, TEST_LEVEL_SYSTEM, TEST_LEVEL_SMOKE
 }
-use std.test_runner.test_runner_coverage.{extract_cover_annotations_for_coverage}
+use std.nogc_sync_mut.test_runner.test_runner_coverage.{extract_cover_annotations_for_coverage}
 
 use std.io_runtime.{time_now_unix_micros}
 
@@ -303,7 +304,7 @@ pub fn file_has_ignored_test(file_path: text) -> bool:
 
 fn content_has_tag(content: text, tag: text) -> bool:
     """True when the spec source carries `tag` via `tag: "x"`, `tag("x")`,
-    or a `# @x` / `# @tag:x` header line (exact name, not a prefix)."""
+    `# @x`, or `# @tag: ...` / `@tag: ...` header directives (exact name, not a prefix)."""
     if content.contains("tag: \"{tag}\"") or content.contains("tag: '{tag}'"):
         return true
     if content.contains("tag(\"{tag}\")"):
@@ -312,12 +313,48 @@ fn content_has_tag(content: text, tag: text) -> bool:
         val t = line.trim()
         if t == "# @{tag}" or t == "# @tag:{tag}" or t.starts_with("# @{tag} ") or t.starts_with("# @tag:{tag} "):
             return true
+        var rest = ""
+        if t.starts_with("# @tag:"):
+            rest = t[7:].trim()
+        elif t.starts_with("@tag:"):
+            rest = t[5:].trim()
+        if rest != "":
+            for part in rest.split(","):
+                var inner = part.trim()
+                if inner.starts_with("["):
+                    inner = inner[1:].trim()
+                if inner.ends_with("]"):
+                    inner = inner[0:inner.len() - 1].trim()
+                if inner.len() >= 2:
+                    val q = inner[0:1]
+                    val last = inner[inner.len() - 1:inner.len()]
+                    if (q == "\"" or q == "'") and last == q:
+                        inner = inner[1:inner.len() - 1]
+                if inner == tag:
+                    return true
     false
 
 pub fn file_has_tag(file_path: text, tag: text) -> bool:
     if tag == "":
         return true
     content_has_tag(read_file_content(file_path), tag)
+
+# reason: spec header tag predicate returning boolean for @serial opt-out
+@allow(primitive_api)
+pub fn file_has_serial_tag(file_path: text) -> bool:
+    """True when a spec opts out of concurrent execution via @serial / tag:serial."""
+    content_has_tag(read_file_content(file_path), "serial")
+
+pub fn partition_serial_test_files(files: [text]) -> ([text], [text]):
+    """Split test files into (parallel_eligible, serial_only) while preserving order."""
+    var parallel_files: [text] = []
+    var serial_files: [text] = []
+    for f in files:
+        if file_has_serial_tag(f):
+            serial_files.push(f)
+        else:
+            parallel_files.push(f)
+    (parallel_files, serial_files)
 
 pub fn file_has_di_test_tag(file_path: text) -> bool:
     """Check if file has # @di_test tag, allowing DI modifications in system tests."""
@@ -508,7 +545,9 @@ pub fn discover_test_files_fast_with_manifest_path(
     # Fast path: filter manifest entries in-memory
     val start = time_now_unix_micros()
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     var ex_fuzz = 0
     var ex_chaos = 0
     var ex_deploy = 0
@@ -529,10 +568,22 @@ pub fn discover_test_files_fast_with_manifest_path(
         if not manifest_entry_matches_level(entry, options.level):
             continue
 
+        if fixture_path_is_excluded(entry.path, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
+            continue
+
         # Skip @skip/@pending unless --only-skipped
         if not options.only_skipped:
             if entry.skip_tag or entry.pending_tag:
-                continue
+                # Raw manifest flags also match examples and quoted markers.
+                # Default warm discovery must use the same anchored predicate
+                # as the cold path, reading only potentially excluded files.
+                match read_file_text_result(entry.path):
+                    case Ok(flagged_content):
+                        if has_skip_directive(flagged_content):
+                            continue
+                    case Err(error):
+                        print "warning: cannot read flagged spec {entry.path}: {error}; retained for a runnable failure"
 
         # Advanced directory filters
         if not options.fuzz_mode and entry.is_fuzz:
@@ -613,6 +664,8 @@ pub fn discover_test_files_fast_with_manifest_path(
         return verified
 
     print "  Discovery: {elapsed_ms}ms (from manifest, {manifest.entries.len()} indexed)"
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
 
     test_files
@@ -685,7 +738,9 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
     # Always need content if filtering slow tests (default behavior)
     val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     var ex_fuzz = 0
     var ex_chaos = 0
     var ex_deploy = 0
@@ -701,6 +756,9 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
             continue
 
         if not matches_level(f, options.level):
+            continue
+        if fixture_path_is_excluded(f, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
         # Read file content once for @skip check and content-based filters
         val content = read_file_content(f)
@@ -784,6 +842,8 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
     if options.seed_set:
         test_files = shuffle_files(test_files, options.seed)
 
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
     test_files
 

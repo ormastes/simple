@@ -1,0 +1,192 @@
+"""
+## Purpose and audience
+Purpose: pin, against Chrome 159, the box edges of `<button>`, `<input
+type=button>` and `<input type=submit>` whose `width`, `min-width` or
+`max-width` is a percentage, at device scale 1 and 4: in a block line, in a
+row flex container and on a wrapped flex line, with the UA `box-sizing:
+border-box` and with `box-sizing: content-box`.
+Audience: maintainers of the web layout engine.
+
+Bug: web_render_input_button_percent_width_ignored_2026-11-28. On base
+94af735ea66 the block-line `width:50%` submit is already 200 px; what remained
+was (block) a box after a `width:30%` button 1 column early, a
+`max-width:10%` button 1 px narrow, a 30% / 50% button in a 333 px line
+floored to whole px, and (flex) every percentage applied twice: a `width:30%`
+item in a 390 px row was 30% of 117 px, `max-width:25%` was ignored, and a
+`width:30%` button on a wrapped line was measured as the whole line.
+
+Chrome oracle (Chrome 159.0.8154.6 headless, `--hide-scrollbars
+--window-size=400,300`, `--force-device-scale-factor=1` and `=4`). Every page
+uses `body{margin:0;background:#fff;font:16px/1.5 sans-serif}`,
+`button,input{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}`
+and `div{height:40px}`; the same sans-serif face renders both sides.
+BP_BLOCK rows sit in the 400 px body (row 4 in a 333 px div), BP_FLEX rows in
+`display:flex;width:390px` (row 4 333 px). Rows: (0) `width:30%` button, auto
+`CSS Paint` input, `width:30%` input; (1) `width:50%` submit then an auto
+button; (2) content-box 30% / 30% / 10%; (3) `width:10%;min-width:30%`,
+`width:80%;max-width:25%`, auto with `min-width:20%`; (4) 30% / 50% of 333 px;
+(5) `max-width:10%` over a long label, then `width:15%;max-width:120px;min-width:5%`.
+BP_MORE: (0) 50% button and 50% input button; (1) 30% submit then a
+non-control 30% inline-block; (2) a non-control 30% `<p>` and a 50% button in
+a 390 px flex row; (3, 4) a 200 px `flex-wrap:wrap` row whose first line ends
+in a `width:30%` button (60 px) and whose second holds `CSS Paint`.
+BP_CLAMP: (0) auto `max-width:50%` `Go`, auto `Submit`, auto `min-width:5%`
+submit, auto `CSS Paint`; (1) auto `max-width:90%` `Forms & Media` submit, auto
+`min-width:2%` `Go`, auto `HTML` (no clamp applies, so each keeps its label
+remainder); (2) abs-pos `left:40.25px;width:30.5px` button and
+`left:100.5px;width:40.5px` input button.
+`getBoundingClientRect` in the 390 px flex row: 117, 79.5, 117 / 195,
+54.296875 / 135, 135, 57 / 117, 97.5, 78 / 39, 58.5; 30% of 333 px is
+99.890625 (k = 1) / 99.8984375 (k = 4); the wrapped line 0, 73.546875,
+133.546875. Replacing each percentage by its px value gives identical Chrome
+pixels.
+
+Measured in the screenshot the same way on both sides, per row band (device
+rows = k x CSS rows): `borders` lists where a run of exactly the border colour
+starts on CSS row 40 r + 28; `ink` lists, per gap between border starts (and
+after the last), the first..last column holding a pixel darker than 160 in
+every channel over CSS rows 40 r + 5 .. 40 r + 28.
+
+Not asserted (filed, Chrome values in the shards):
+- the label ink of a percentage-sized control (its label sits up to 1 CSS px
+  left of Chrome's sub-pixel centred pen, e.g. BP_FLEX row 0 `Go` 50..65 vs
+  50..66 at k = 1, 199..264 vs 201..266 at k = 4):
+  web_render_sized_button_label_center_subpixel_2026-11-29. The ink of the
+  bug's own row (BP_BLOCK row 1) is asserted.
+- BP_FLEX row 0 (an auto `<input type=button>` flex item drops its label
+  remainder: 117..196 vs Chrome 117..196.5, so the next border is 195 / 312
+  for 196 / 313 at k = 1, 1248 for 1250 at k = 4) and row 3 at k = 4 (the
+  item after `max-width:25%`, 97.5 px, starts at 860 for 858):
+  web_render_flex_row_input_button_and_fraction_follower_2026-11-29.
+"""
+
+"""
+Traceability: REQ-WEB-003 - percentage-sized button / input-button boxes match Chrome 159 at k = 1 and 4.
+"""
+# @tag: unit, browser_engine, layout, flex, form_control, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
+
+val BI_BORDER: u32 = 0x94a3b8u32
+val BP_BLOCK: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 sans-serif}}button,input{{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}} div{{height:40px}}</style></head><body><div><button id=\"a1\" style=\"width:30%\">Go</button><input id=\"a2\" type=\"button\" value=\"CSS Paint\"><input id=\"a3\" type=\"button\" value=\"HTML\" style=\"width:30%\"></div><div><input id=\"b1\" type=\"submit\" value=\"Go\" style=\"width:50%\"><button id=\"b2\">HTML</button></div><div><button id=\"c1\" style=\"width:30%;box-sizing:content-box\">Go</button><input id=\"c2\" type=\"submit\" value=\"Go\" style=\"width:30%;box-sizing:content-box\"><input id=\"c3\" type=\"button\" value=\"x\" style=\"width:10%;box-sizing:content-box\"></div><div><button id=\"d1\" style=\"width:10%;min-width:30%\">Go</button><input id=\"d2\" type=\"button\" value=\"CSS Paint\" style=\"width:80%;max-width:25%\"><input id=\"d3\" type=\"submit\" value=\"x\" style=\"min-width:20%\"></div><div style=\"width:333px\"><button id=\"e1\" style=\"width:30%\">Go</button><input id=\"e2\" type=\"submit\" value=\"Go\" style=\"width:50%\"></div><div><button id=\"f1\" style=\"max-width:10%\">Exercise controls</button><input id=\"f2\" type=\"submit\" value=\"Go\" style=\"width:15%;max-width:120px;min-width:5%\"></div></body></html>"
+val BP_FLEX: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 sans-serif}}button,input{{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}} div{{height:40px}}</style></head><body><div style=\"display:flex;width:390px\"><button id=\"a1\" style=\"width:30%\">Go</button><input id=\"a2\" type=\"button\" value=\"CSS Paint\"><input id=\"a3\" type=\"button\" value=\"HTML\" style=\"width:30%\"></div><div style=\"display:flex;width:390px\"><input id=\"b1\" type=\"submit\" value=\"Go\" style=\"width:50%\"><button id=\"b2\">HTML</button></div><div style=\"display:flex;width:390px\"><button id=\"c1\" style=\"width:30%;box-sizing:content-box\">Go</button><input id=\"c2\" type=\"submit\" value=\"Go\" style=\"width:30%;box-sizing:content-box\"><input id=\"c3\" type=\"button\" value=\"x\" style=\"width:10%;box-sizing:content-box\"></div><div style=\"display:flex;width:390px\"><button id=\"d1\" style=\"width:10%;min-width:30%\">Go</button><input id=\"d2\" type=\"button\" value=\"CSS Paint\" style=\"width:80%;max-width:25%\"><input id=\"d3\" type=\"submit\" value=\"x\" style=\"min-width:20%\"></div><div style=\"display:flex;width:333px\"><button id=\"e1\" style=\"width:30%\">Go</button><input id=\"e2\" type=\"submit\" value=\"Go\" style=\"width:50%\"></div><div style=\"display:flex;width:390px\"><button id=\"f1\" style=\"max-width:10%\">Exercise controls</button><input id=\"f2\" type=\"submit\" value=\"Go\" style=\"width:15%;max-width:120px;min-width:5%\"></div></body></html>"
+val BP_MORE: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 sans-serif}}button,input,.q{{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}} div{{height:40px}}</style></head><body><div><button id=\"g1\" style=\"width:50%\">Go</button><input id=\"g2\" type=\"button\" value=\"HTML\" style=\"width:50%\"></div><div><input id=\"h1\" type=\"submit\" value=\"Go\" style=\"width:30%\"><span id=\"h2\" class=\"q\" style=\"display:inline-block;width:30%\">Go</span></div><div style=\"display:flex;width:390px\"><p id=\"i1\" class=\"q\" style=\"width:30%\">Go</p><button id=\"i2\" style=\"width:50%\">Go</button></div><div style=\"display:flex;flex-wrap:wrap;width:200px;height:80px\"><button id=\"j1\">Overview</button><button id=\"j2\" style=\"width:30%\">Go</button><button id=\"j3\">CSS Paint</button></div></body></html>"
+val BP_CLAMP: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 sans-serif}}button,input{{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}} div{{height:40px}}</style></head><body><div><button style=\"max-width:50%\">Go</button><button>Submit</button><input type=\"submit\" value=\"Go\" style=\"min-width:5%\"><input type=\"button\" value=\"CSS Paint\"></div><div><input type=\"submit\" value=\"Forms &amp; Media\" style=\"max-width:90%\"><button style=\"min-width:2%\">Go</button><button>HTML</button></div><div style=\"position:relative\"><button style=\"position:absolute;left:40.25px;width:30.5px\">Go</button><input type=\"button\" value=\"x\" style=\"position:absolute;left:100.5px;width:40.5px\"></div></body></html>"
+
+fn bi_dark(p: u32) -> bool:
+    ((p >> 16) & 255u32) < 160u32 and ((p >> 8) & 255u32) < 160u32 and (p & 255u32) < 160u32
+
+fn bi_borders(px: [u32], dw: i32, y: i32) -> [i32]:
+    var out: [i32] = []
+    var prev = false
+    var x = 0
+    while x < dw:
+        val b = (px[y * dw + x] & 0xffffffu32) == BI_BORDER
+        if b and not prev:
+            out.push(x)
+        prev = b
+        x = x + 1
+    out
+
+fn bi_ink(px: [u32], dw: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> text:
+    var first = -1
+    var last = -1
+    var x = x0
+    while x < x1:
+        var y = y0
+        while y < y1:
+            if bi_dark(px[y * dw + x]):
+                if first < 0:
+                    first = x
+                last = x
+                break
+            y = y + 1
+        x = x + 1
+    "{first}..{last}"
+
+fn bi_border_text(px: [u32], dw: i32, k: i32, by: i32) -> text:
+    var s = "borders"
+    for b in bi_borders(px, dw, by * k):
+        s = s + " {b}"
+    s
+
+# `borders <starts> | ink <first..last per gap>` on one band (CSS rows).
+fn bi_band(px: [u32], dw: i32, k: i32, by: i32, y0: i32, y1: i32) -> text:
+    var s = bi_border_text(px, dw, k, by) + " | ink"
+    var prev = 0
+    for b in bi_borders(px, dw, by * k):
+        s = s + " " + bi_ink(px, dw, prev, b, y0 * k, y1 * k)
+        prev = b + k
+    s + " " + bi_ink(px, dw, prev, dw, y0 * k, y1 * k)
+
+fn bi_render(html: text, w: i32, h: i32, k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, w, h, k, "cpu_simd")
+
+fn bi_check(what: text, got: text, want: text) -> i32:
+    if got == want:
+        return 0
+    print "{what}: {got}"
+    print "{what}: Chrome {want}"
+    1
+
+describe "percentage-width button and input-button boxes (Chrome 159)":
+    it "AC-1: in a block line, % width / min-width / max-width resolve against the containing block at device scale 1 and 4":
+        var bad = 0
+        val p1 = bi_render(BP_BLOCK, 400, 245, 1)
+        bad = bad + bi_check("k=1 block row 0", bi_border_text(p1, 400, 1, 28), "borders 0 119 199 319")
+        bad = bad + bi_check("k=1 block row 1", bi_band(p1, 400, 1, 68, 45, 68), "borders 0 199 253 | ink -1..-1 92..107 210..243 -1..-1")
+        bad = bad + bi_check("k=1 block row 2", bi_border_text(p1, 400, 1, 108), "borders 0 137 275 333")
+        bad = bad + bi_check("k=1 block row 3", bi_border_text(p1, 400, 1, 148), "borders 0 119 219 299")
+        bad = bad + bi_check("k=1 block row 4", bi_border_text(p1, 400, 1, 188), "borders 0 99 265")
+        bad = bad + bi_check("k=1 block row 5", bi_border_text(p1, 400, 1, 228), "borders 0 39 99")
+        val p4 = bi_render(BP_BLOCK, 400, 245, 4)
+        bad = bad + bi_check("k=4 block row 0", bi_border_text(p4, 1600, 4, 28), "borders 0 476 794 1274")
+        bad = bad + bi_check("k=4 block row 1", bi_band(p4, 1600, 4, 68, 45, 68), "borders 0 796 1013 | ink -1..-1 367..432 840..978 -1..-1")
+        bad = bad + bi_check("k=4 block row 2", bi_border_text(p4, 1600, 4, 108), "borders 0 548 1100 1332")
+        bad = bad + bi_check("k=4 block row 3", bi_border_text(p4, 1600, 4, 148), "borders 0 476 876 1196")
+        bad = bad + bi_check("k=4 block row 4", bi_border_text(p4, 1600, 4, 188), "borders 0 396 1062")
+        bad = bad + bi_check("k=4 block row 5", bi_border_text(p4, 1600, 4, 228), "borders 0 156 396")
+        expect(bad).to_equal(0)
+
+    it "AC-2: in a row flex container, a % width resolves once, against the container, clamped by % min-/max-width, at device scale 1 and 4":
+        var bad = 0
+        val p1 = bi_render(BP_FLEX, 400, 245, 1)
+        bad = bad + bi_check("k=1 flex row 1", bi_border_text(p1, 400, 1, 68), "borders 0 194 248")
+        bad = bad + bi_check("k=1 flex row 2", bi_border_text(p1, 400, 1, 108), "borders 0 134 269 326")
+        bad = bad + bi_check("k=1 flex row 3", bi_border_text(p1, 400, 1, 148), "borders 0 116 214 292")
+        bad = bad + bi_check("k=1 flex row 4", bi_border_text(p1, 400, 1, 188), "borders 0 99 265")
+        bad = bad + bi_check("k=1 flex row 5", bi_border_text(p1, 400, 1, 228), "borders 0 38 97")
+        val p4 = bi_render(BP_FLEX, 400, 245, 4)
+        bad = bad + bi_check("k=4 flex row 1", bi_border_text(p4, 1600, 4, 68), "borders 0 776 993")
+        bad = bad + bi_check("k=4 flex row 2", bi_border_text(p4, 1600, 4, 108), "borders 0 536 1076 1304")
+        bad = bad + bi_check("k=4 flex row 4", bi_border_text(p4, 1600, 4, 188), "borders 0 396 1062")
+        bad = bad + bi_check("k=4 flex row 5", bi_border_text(p4, 1600, 4, 228), "borders 0 152 386")
+        expect(bad).to_equal(0)
+
+    it "AC-3: 50% controls, non-control % boxes and a % button ending a wrapped flex line keep Chrome's edges at device scale 1 and 4":
+        var bad = 0
+        val p1 = bi_render(BP_MORE, 400, 205, 1)
+        bad = bad + bi_check("k=1 more row 0", bi_border_text(p1, 400, 1, 28), "borders 0 199 399")
+        bad = bad + bi_check("k=1 more row 1", bi_border_text(p1, 400, 1, 68), "borders 0 119 257")
+        bad = bad + bi_check("k=1 more row 2", bi_border_text(p1, 400, 1, 108), "borders 0 134 329")
+        bad = bad + bi_check("k=1 more row 3", bi_border_text(p1, 400, 1, 148), "borders 0 73 133")
+        bad = bad + bi_check("k=1 more row 4", bi_border_text(p1, 400, 1, 188), "borders 0 79")
+        val p4 = bi_render(BP_MORE, 400, 205, 4)
+        bad = bad + bi_check("k=4 more row 0", bi_border_text(p4, 1600, 4, 28), "borders 0 796 1596")
+        bad = bad + bi_check("k=4 more row 1", bi_border_text(p4, 1600, 4, 68), "borders 0 476 1028")
+        bad = bad + bi_check("k=4 more row 2", bi_border_text(p4, 1600, 4, 108), "borders 0 536 1316")
+        bad = bad + bi_check("k=4 more row 3", bi_border_text(p4, 1600, 4, 148), "borders 0 290 530")
+        bad = bad + bi_check("k=4 more row 4", bi_border_text(p4, 1600, 4, 188), "borders 0 314")
+        expect(bad).to_equal(0)
+
+    it "AC-4: an auto control whose % min-/max-width does not clamp keeps its label remainder; an abs-pos px button keeps its exact edges, at device scale 1 and 4":
+        var bad = 0
+        val p1 = bi_render(BP_CLAMP, 400, 125, 1)
+        bad = bad + bi_check("k=1 clamp row 0", bi_border_text(p1, 400, 1, 28), "borders 0 35 94 130 210")
+        bad = bad + bi_check("k=1 clamp row 1", bi_border_text(p1, 400, 1, 68), "borders 0 107 143 197")
+        bad = bad + bi_check("k=1 clamp row 2", bi_border_text(p1, 400, 1, 108), "borders 40 70 101 140")
+        val p4 = bi_render(BP_CLAMP, 400, 125, 4)
+        bad = bad + bi_check("k=4 clamp row 0", bi_border_text(p4, 1600, 4, 28), "borders 0 139 377 520 838")
+        bad = bad + bi_check("k=4 clamp row 1", bi_border_text(p4, 1600, 4, 68), "borders 0 430 573 790")
+        bad = bad + bi_check("k=4 clamp row 2", bi_border_text(p4, 1600, 4, 108), "borders 161 279 402 560")
+        expect(bad).to_equal(0)

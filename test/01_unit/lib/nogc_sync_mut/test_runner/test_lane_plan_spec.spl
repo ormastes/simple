@@ -1,0 +1,122 @@
+"""
+# Explicit test kind lane selection
+
+## Purpose and audience
+
+Runner maintainers verify REQ-TEST-KIND-SELECT-001: an explicit test kind
+selects one category while whole controls discovery scope independently.
+
+## Preconditions and operator workflow
+
+Run from the checkout with SIMPLE_BINARY selecting the admitted compiler.
+The unchanged repository test configuration must enable all three lanes.
+build/test-artifacts must exist and be writable. Run this spec once through
+the canonical interpreter test command, then documentize its manual.
+
+## Verification and evidence
+
+Pure matrices cover every internal kind, whole and list flags, all eight
+configuration combinations, and legacy path/documentation semantics.
+One actual directory CLI probe reads a real fixture payload in one unit
+case. Deliberately failing Markdown and source examples sit beside it;
+the unit kind must execute only the real spec and report one passing case.
+The probe verifies real loaded configuration, selected-lane diagnostics,
+the executed-case verdict, and absence of documentation execution headings.
+
+## Limitations and troubleshooting
+
+This verifies category selection, not whole repository success or native
+providers. Prior passing source-doctest receipts are not replayed. A failed
+probe retains stdout/stderr; do not disable config lanes or weaken red
+complements. No runtime ABI, hardware or MC/DC qualification is implied.
+
+## Traceability and history
+
+Authored 2026-11-30 for test_kind_selector_keeps_configured_lanes_2026_11_30.
+Existing no-kind behavior remains authoritative for compatibility.
+"""
+# @req REQ-TEST-KIND-SELECT-001
+use std.spec.*
+use std.nogc_sync_mut.test_runner.test_lane_plan.{plan_test_lanes}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.test_runner.test_runner_types.{doctest_discovery_scope_path}
+use std.nogc_sync_mut.test_runner.test_config.{load_test_config}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "explicit test kind lane selection":
+    it "selects every internal kind independently of whole and enumeration":
+        # @req REQ-TEST-KIND-SELECT-001
+        step("Plan explicit categories with all configured complements enabled")
+        for kind in ["unit", "integration", "system", "perf", "sdoctest", "spl-doctest"]:
+            for flags in [[], ["--whole"], ["--list"], ["--whole", "--list"]]:
+                val options = parse_test_args(["test/01_unit"] + flags)
+                val (spec, markdown, source) = plan_test_lanes(kind, options, true, true, true, true)
+                expect(spec).to_equal(kind != "sdoctest" and kind != "spl-doctest")
+                expect(markdown).to_equal(kind == "sdoctest")
+                expect(source).to_equal(kind == "spl-doctest")
+                if options.whole:
+                    expect(doctest_discovery_scope_path(options)).to_equal("")
+                else:
+                    expect(doctest_discovery_scope_path(options)).to_equal("test/01_unit")
+        val bdd = parse_test_args(["test/01_unit/example_spec.spl", "--spl-doctest"])
+        expect(plan_test_lanes("spl-doctest", bdd, true, true, true, true)).to_equal((false, false, true))
+
+    it "preserves each no-kind configuration and named-source default":
+        # @req REQ-TEST-KIND-SELECT-001
+        step("Preserve all eight configured combinations without an explicit kind")
+        for spec in [false, true]:
+            for markdown in [false, true]:
+                for source in [false, true]:
+                    val directory = parse_test_args(["test/01_unit"])
+                    expect(plan_test_lanes("", directory, spec, markdown, source, false)).to_equal((spec, markdown, source))
+                    val named = parse_test_args(["test/01_unit/example_spec.spl"])
+                    expect(plan_test_lanes("", named, spec, markdown, source, true)).to_equal((spec, false, false))
+
+    it "preserves legacy whole Markdown and source BDD routing":
+        # @req REQ-TEST-KIND-SELECT-001
+        step("Keep prior no-kind path and explicit documentation flag semantics")
+        expect(plan_test_lanes("", parse_test_args(["test", "--whole"]), false, false, false, false)).to_equal((false, true, true))
+        expect(plan_test_lanes("", parse_test_args(["guide.md"]), true, false, true, false)).to_equal((false, true, false))
+        expect(plan_test_lanes("", parse_test_args(["test/01_unit", "--sdoctest"]), true, false, true, true)).to_equal((false, true, false))
+        val source = parse_test_args(["example.spl", "--spl-doctest"])
+        expect(plan_test_lanes("", source, true, true, true, false)).to_equal((false, false, true))
+        expect(plan_test_lanes("", source, true, true, true, true)).to_equal((true, false, true))
+        val all_source = parse_test_args(["example.spl", "--spl-doctest", "--all"])
+        expect(plan_test_lanes("", all_source, true, true, true, false)).to_equal((true, false, true))
+
+    it "runs one real unit fixture while red documentation complements remain unexecuted":
+        # @req REQ-TEST-KIND-SELECT-001
+        step("Run the actual config-all-true directory CLI with explicit unit kind")
+        val config = load_test_config()
+        expect(config.run_spec_tests).to_equal(true)
+        expect(config.run_sdoctests).to_equal(true)
+        expect(config.run_spl_doctests).to_equal(true)
+        expect(dir_create_all("build/test-artifacts")).to_equal(true)
+        val root = secure_temp_dir("build/test-artifacts", "kind-lane-probe-").unwrap()
+        val unit = root + "/01_unit"
+        expect(dir_create_all(unit)).to_equal(true)
+        val input = unit + "/input.txt"
+        expect(file_write(input, "lane-selection-input")).to_equal(true)
+        val fixture = "use std.spec.*\nuse std.nogc_sync_mut.io.file_ops.*\ndescribe \"kind selection real fixture\":\n    it \"reads and parses the provided payload\":\n        val payload = file_read(\"{input}\") ?? \"\"\n        expect(payload).to_equal(\"lane-selection-input\")\n        expect(payload.split(\"-\").len()).to_equal(3)\n        print \"kind-unit-fixture-ok\"\n"
+        expect(file_write(unit + "/payload_spec.spl", fixture)).to_equal(true)
+        expect(file_write(unit + "/red.md", "```simple\nassert(false, \"markdown-complement-ran\")\n```\n")).to_equal(true)
+        expect(file_write(unit + "/red_source.spl", "\"\"\"\n```simple\nassert(false, \"source-complement-ran\")\n```\n\"\"\"\n")).to_equal(true)
+        val binary = env_get("SIMPLE_BINARY")
+        expect(binary.len()).to_be_greater_than(0)
+        val (stdout, stderr, status) = process_run_bounded(binary, ["src/app/test_runner_new/main.spl", unit, "--kind=unit", "--all", "--no-db", "--no-session-daemon", "--mode=interpreter", "--verbose"], 180000, 1048576)
+        expect(file_write(root + "/stdout.log", stdout)).to_equal(true)
+        expect(file_write(root + "/stderr.log", stderr)).to_equal(true)
+        if status != 0:
+            print "Kind probe failed: {stdout}{stderr}"
+        expect(status).to_equal(0)
+        # Passing child stdout is intentionally captured by the directory
+        # runner; its executed-case verdict is the authoritative receipt.
+        expect(stdout).to_contain("outcome=OK declared>=1 executed=1 passed=1 failed=0")
+        expect(stdout).to_contain("Results: 1 total, 1 passed, 0 failed")
+        expect((stdout + stderr).contains("spec=true markdown=false source=false")).to_equal(true)
+        expect(stdout.contains("=== Running SPL Doctests ===")).to_equal(false)
+        expect(stdout.contains("SDoctest Results")).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)

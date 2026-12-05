@@ -1,0 +1,339 @@
+"""Per-process and two-container commit-charge probes (A2 measurement + inc4 two-container proof).
+
+Includes:
+  1. Single-process probe (`container_commit_sample_shared_v1`, `container_commit_sample_private_v1`):
+     one hard-linked file consumed two ways (mapped read-only vs read into heap).
+  2. Two-container concurrent comparison (`container_compare_two_containers_memory_v1`):
+     spawns TWO concurrent child processes holding 8 MiB payloads simultaneously via
+     ready/release signal files, sampling BOTH live processes before release:
+       - shared_base: two processes concurrently map two hard-linked lower files
+         pointing to the SAME immutable store object via read-only MemoryMappedFile.
+       - private_unshared: two processes concurrently read two separate private 8 MiB
+         files into their own process heaps via File.ReadAllBytes.
+
+What `PrivateMemorySize64` vs `WorkingSet64` honestly proves on Windows:
+  - `PrivateMemorySize64` (commit charge / private bytes): counts private virtual pages
+    committed to the process (such as CLR Large Object Heap allocations from
+    `File.ReadAllBytes`). Read-only file-backed `MemoryMappedFile` views are backed by
+    the file on disk (NT section object), not private commit charge, so two concurrent
+    processes sharing the hard-linked base incur near-zero `PrivateMemorySize64` delta
+    once the `MemoryMappedFile` CLR types are warmed up, whereas two processes with
+    private copies each incur ~8 MiB+ commit charge (~16 MiB+ total).
+  - `WorkingSet64` (resident working set): counts all physical pages mapped into a
+    process's virtual address space, including shared file-backed pages from the OS
+    section/page cache. Because Windows bills shared resident pages to every mapping
+    process's `WorkingSet64`, both processes show ~8 MiB+ `WorkingSet64` growth when
+    touching all pages even when the underlying physical RAM pages are shared by the OS.
+
+Windows only: elsewhere samples return `unavailable`. PowerShell is run by absolute
+System32 path; without a drive-rooted SystemRoot the sample is refused.
+"""
+
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.container.view_share_v1.{container_system32_v1}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.sosix.fs_v1.{file_delete}
+
+pub unit SampleBytesV1: i64
+export SampleBytesV1
+
+pub struct CommitSampleV1:
+    status: text           # "ok" | "unavailable" | "failed"
+    reason: text
+    commit_delta: SampleBytesV1   # PrivateMemorySize64 growth
+    working_set_delta: SampleBytesV1
+
+pub struct TwoContainerMemoryCompareRequestV1:
+    shared_a: text
+    shared_b: text
+    private_a: text
+    private_b: text
+    sync_dir: text
+
+pub struct TwoContainerCommitSampleV1:
+    status: text           # "ok" | "unavailable" | "failed"
+    reason: text
+    proc_a_commit_delta: SampleBytesV1
+    proc_b_commit_delta: SampleBytesV1
+    proc_a_working_set_delta: SampleBytesV1
+    proc_b_working_set_delta: SampleBytesV1
+    total_commit_delta: SampleBytesV1
+
+pub struct TwoContainerMemoryComparisonV1:
+    status: text           # "ok" | "unavailable" | "failed"
+    reason: text
+    shared_base: TwoContainerCommitSampleV1
+    private_unshared: TwoContainerCommitSampleV1
+
+export CommitSampleV1, TwoContainerMemoryCompareRequestV1, TwoContainerCommitSampleV1, TwoContainerMemoryComparisonV1
+
+fn _failed(status: text, reason: text) -> CommitSampleV1:
+    CommitSampleV1(status: status, reason: reason, commit_delta: SampleBytesV1(0),
+        working_set_delta: SampleBytesV1(0))
+
+fn _pair_failed(status: text, reason: text) -> TwoContainerCommitSampleV1:
+    val zero = SampleBytesV1(0)
+    TwoContainerCommitSampleV1(status: status, reason: reason,
+        proc_a_commit_delta: zero, proc_b_commit_delta: zero,
+        proc_a_working_set_delta: zero, proc_b_working_set_delta: zero,
+        total_commit_delta: zero)
+
+fn _compare_failed(status: text, reason: text, shared: TwoContainerCommitSampleV1,
+        priv_sample: TwoContainerCommitSampleV1) -> TwoContainerMemoryComparisonV1:
+    TwoContainerMemoryComparisonV1(status: status, reason: reason,
+        shared_base: shared, private_unshared: priv_sample)
+
+fn _script(mode: text, path: text) -> text:
+    val head = "$p=[System.Diagnostics.Process]::GetCurrentProcess();$p.Refresh();$b=$p.PrivateMemorySize64;$w=$p.WorkingSet64;"
+    var take = ""
+    if mode == "shared":
+        take = "$m=[System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile('" + path + "',[System.IO.FileMode]::Open,$null,0,[System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read);$s=$m.CreateViewStream(0,0,[System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read);$s.CopyTo([System.IO.Stream]::Null);"
+    else:
+        take = "$a=[System.IO.File]::ReadAllBytes('" + path + "');$a[0]=$a[0];"
+    head + take + "$p.Refresh();Write-Output ('SAMPLE,'+($p.PrivateMemorySize64-$b)+','+($p.WorkingSet64-$w))"
+
+# Absolute path (process_run looks in the working directory first); "" when no SystemRoot.
+fn _powershell() -> text:
+    val system32 = container_system32_v1()
+    if system32 == "": return ""
+    system32 + "\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+fn _sample(mode: text, path: text) -> CommitSampleV1:
+    if not host_is_windows_host():
+        return _failed("unavailable", "windows-only")
+    if path.contains("'"):
+        return _failed("failed", "path-quote")
+    val shell = _powershell()
+    if shell == "":
+        return _failed("unavailable", "system-root-unavailable")
+    val ran = process_run(shell, ["-NoProfile", "-NonInteractive", "-Command", _script(mode, path.replace("/", "\\"))])
+    if ran.2 != 0:
+        return _failed("failed", "powershell-exit-" + ran.2.to_string() + ": " + ran.1.trim())
+    for line in ran.0.split("\n"):
+        val row = line.trim()
+        if row.starts_with("SAMPLE,"):
+            val cols = row.split(",")
+            if cols.len() == 3:
+                return CommitSampleV1(status: "ok", reason: "",
+                    commit_delta: SampleBytesV1(cols[1].to_int() ?? 0),
+                    working_set_delta: SampleBytesV1(cols[2].to_int() ?? 0))
+    _failed("failed", "no-sample-row")
+
+# `path` is a lower file (hard link of the store object): mapped, not copied.
+pub fn container_commit_sample_shared_v1(path: text) -> CommitSampleV1:
+    _sample("shared", path)
+
+# `path` is read into the sampling process's private memory.
+pub fn container_commit_sample_private_v1(path: text) -> CommitSampleV1:
+    _sample("private", path)
+
+fn _cleanup_files(paths: [text]):
+    for p in paths:
+        if file_exists(p):
+            val _deleted = file_delete(p)
+
+fn _worker_ps1(mode: text, target_path: text, ready_path: text, release_path: text) -> text:
+    val target_win = target_path.replace("/", "\\")
+    val ready_win = ready_path.replace("/", "\\")
+    val release_win = release_path.replace("/", "\\")
+    var lines: [text] = [
+        "$ErrorActionPreference = 'Stop'",
+        "$target = '" + target_win + "'",
+        "$ready = '" + ready_win + "'",
+        "$release = '" + release_win + "'"
+    ]
+    if mode == "shared":
+        lines = lines + [
+            "$wfs = [System.IO.File]::Open($PSCommandPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)",
+            "$wm = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($wfs, [NullString]::Value, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read, [System.IO.HandleInheritability]::None, $false)",
+            "$ws = $wm.CreateViewStream(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)",
+            "$ws.CopyTo([System.IO.Stream]::Null)",
+            "$ws.Dispose()",
+            "$wm.Dispose()"
+        ]
+    else:
+        lines = lines + [
+            "$wa = [System.IO.File]::ReadAllBytes($PSCommandPath)",
+            "$wa = $null"
+        ]
+    lines = lines + [
+        "$wt = $ready + '.wtmp'",
+        "$w2 = $ready + '.w2'",
+        "[System.IO.File]::WriteAllText($wt, 'w')",
+        "if ([System.IO.File]::Exists($w2)) {{ [System.IO.File]::Delete($w2) }}",
+        "[System.IO.File]::Move($wt, $w2)",
+        "[System.IO.File]::Delete($w2)",
+        "[System.Threading.Thread]::Sleep(100)",
+        "[GC]::Collect()",
+        "[GC]::WaitForPendingFinalizers()",
+        "$p = [System.Diagnostics.Process]::GetCurrentProcess()",
+        "$p.Refresh()",
+        "$b = $p.PrivateMemorySize64",
+        "$w = $p.WorkingSet64"
+    ]
+    if mode == "shared":
+        lines = lines + [
+            "$fs = [System.IO.File]::Open($target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)",
+            "$m = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($fs, [NullString]::Value, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read, [System.IO.HandleInheritability]::None, $false)",
+            "$s = $m.CreateViewStream(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)",
+            "$s.CopyTo([System.IO.Stream]::Null)"
+        ]
+    else:
+        lines = lines + [
+            "$a = [System.IO.File]::ReadAllBytes($target)",
+            "$a[0] = $a[0]"
+        ]
+    lines = lines + [
+        "$tmp = $ready + '.tmp'",
+        "if ([System.IO.File]::Exists($ready)) {{ [System.IO.File]::Delete($ready) }}",
+        "[System.IO.File]::WriteAllText($tmp, ($PID.ToString() + ',' + $b.ToString() + ',' + $w.ToString()))",
+        "[System.IO.File]::Move($tmp, $ready)",
+        "$tries = 0",
+        "while (-not [System.IO.File]::Exists($release) -and $tries -lt 1200) {{",
+        "    [System.Threading.Thread]::Sleep(50)",
+        "    $tries++",
+        "}}"
+    ]
+    if mode == "shared":
+        lines = lines + [
+            "[GC]::KeepAlive($s)",
+            "[GC]::KeepAlive($m)",
+            "[GC]::KeepAlive($fs)",
+            "$s.Dispose()",
+            "$m.Dispose()"
+        ]
+    else:
+        lines = lines + [
+            "[GC]::KeepAlive($a)"
+        ]
+    lines = lines + [
+        "if (-not [System.IO.File]::Exists($release)) {{ exit 2 }}",
+        "exit 0"
+    ]
+    lines.join("\n") + "\n"
+
+fn _coord_ps1(shell: text, worker_a: text, worker_b: text, ready_a: text, ready_b: text, release_path: text) -> text:
+    var lines: [text] = [
+        "$ErrorActionPreference = 'Stop'",
+        "$shell = '" + shell + "'",
+        "$wa = '" + worker_a.replace("/", "\\") + "'",
+        "$wb = '" + worker_b.replace("/", "\\") + "'",
+        "$ra = '" + ready_a.replace("/", "\\") + "'",
+        "$rb = '" + ready_b.replace("/", "\\") + "'",
+        "$rel = '" + release_path.replace("/", "\\") + "'",
+        "$pa = $null",
+        "$pb = $null",
+        "try {{",
+        "    $pa = Start-Process -FilePath $shell -ArgumentList @('-NoProfile','-NonInteractive','-File',$wa) -WindowStyle Hidden -PassThru",
+        "    $pb = Start-Process -FilePath $shell -ArgumentList @('-NoProfile','-NonInteractive','-File',$wb) -WindowStyle Hidden -PassThru",
+        "    $tries = 0",
+        "    while ((-not [System.IO.File]::Exists($ra) -or -not [System.IO.File]::Exists($rb)) -and $tries -lt 1200) {{",
+        "        if ($pa.HasExited -or $pb.HasExited) {{ throw 'worker-exited-before-ready' }}",
+        "        Start-Sleep -Milliseconds 50",
+        "        $tries++",
+        "    }}",
+        "    if (-not [System.IO.File]::Exists($ra) -or -not [System.IO.File]::Exists($rb)) {{ throw 'ready-timeout' }}",
+        "    $partsA = ([System.IO.File]::ReadAllText($ra)).Trim().Split(',')",
+        "    $partsB = ([System.IO.File]::ReadAllText($rb)).Trim().Split(',')",
+        "    $procA = [System.Diagnostics.Process]::GetProcessById([int]$partsA[0])",
+        "    $procB = [System.Diagnostics.Process]::GetProcessById([int]$partsB[0])",
+        "    $procA.Refresh()",
+        "    $procB.Refresh()",
+        "    $cdA = $procA.PrivateMemorySize64 - [int64]$partsA[1]",
+        "    $wdA = $procA.WorkingSet64 - [int64]$partsA[2]",
+        "    $cdB = $procB.PrivateMemorySize64 - [int64]$partsB[1]",
+        "    $wdB = $procB.WorkingSet64 - [int64]$partsB[2]",
+        "    [System.IO.File]::WriteAllText($rel, 'release')",
+        "    if (-not $pa.WaitForExit(30000)) {{ throw 'worker-a-exit-timeout' }}",
+        "    if (-not $pb.WaitForExit(30000)) {{ throw 'worker-b-exit-timeout' }}",
+        "    if ($pa.ExitCode -ne 0) {{ throw ('worker-a-exit-' + $pa.ExitCode) }}",
+        "    if ($pb.ExitCode -ne 0) {{ throw ('worker-b-exit-' + $pb.ExitCode) }}",
+        "    $totalCd = $cdA + $cdB",
+        "    Write-Output ('SAMPLE_PAIR,' + $cdA + ',' + $cdB + ',' + $wdA + ',' + $wdB + ',' + $totalCd)",
+        "}} finally {{",
+        "    if ($pa -ne $null -and -not $pa.HasExited) {{ try {{ $pa.Kill() }} catch {{}} }}",
+        "    if ($pb -ne $null -and -not $pb.HasExited) {{ try {{ $pb.Kill() }} catch {{}} }}",
+        "    foreach ($f in @($ra, ($ra + '.tmp'), ($ra + '.wtmp'), ($ra + '.w2'), $rb, ($rb + '.tmp'), ($rb + '.wtmp'), ($rb + '.w2'), $rel, $wa, $wb)) {{",
+        "        if ([System.IO.File]::Exists($f)) {{ try {{ Remove-Item -LiteralPath $f -Force }} catch {{}} }}",
+        "    }}",
+        "}}"
+    ]
+    lines.join("\n") + "\n"
+
+fn _sample_two(shell: text, mode: text, path_a: text, path_b: text, sync_dir: text) -> TwoContainerCommitSampleV1:
+    val clean_dir = sync_dir.replace("\\", "/")
+    val worker_a = clean_dir + "/" + mode + "_worker_a.ps1"
+    val worker_b = clean_dir + "/" + mode + "_worker_b.ps1"
+    val ready_a = clean_dir + "/" + mode + "_ready_a.txt"
+    val ready_b = clean_dir + "/" + mode + "_ready_b.txt"
+    val release_path = clean_dir + "/" + mode + "_release.txt"
+    val coord = clean_dir + "/" + mode + "_coord.ps1"
+    val cleanup_list = [
+        worker_a, worker_b, ready_a, ready_a + ".tmp", ready_a + ".wtmp", ready_a + ".w2",
+        ready_b, ready_b + ".tmp", ready_b + ".wtmp", ready_b + ".w2", release_path, coord
+    ]
+    _cleanup_files(cleanup_list)
+    if not file_write_bytes(worker_a, _worker_ps1(mode, path_a, ready_a, release_path).bytes()):
+        _cleanup_files(cleanup_list)
+        return _pair_failed("failed", "write-worker-a-failed")
+    if not file_write_bytes(worker_b, _worker_ps1(mode, path_b, ready_b, release_path).bytes()):
+        _cleanup_files(cleanup_list)
+        return _pair_failed("failed", "write-worker-b-failed")
+    if not file_write_bytes(coord, _coord_ps1(shell, worker_a, worker_b, ready_a, ready_b, release_path).bytes()):
+        _cleanup_files(cleanup_list)
+        return _pair_failed("failed", "write-coord-failed")
+    val ran = process_run(shell, ["-NoProfile", "-NonInteractive", "-File", coord.replace("/", "\\")])
+    _cleanup_files(cleanup_list)
+    if ran.2 != 0:
+        return _pair_failed("failed", "powershell-exit-" + ran.2.to_string() + ": " + ran.1.trim())
+    for line in ran.0.split("\n"):
+        val row = line.trim()
+        if row.starts_with("SAMPLE_PAIR,"):
+            val cols = row.split(",")
+            if cols.len() == 6:
+                return TwoContainerCommitSampleV1(
+                    status: "ok",
+                    reason: "",
+                    proc_a_commit_delta: SampleBytesV1(cols[1].to_int() ?? 0),
+                    proc_b_commit_delta: SampleBytesV1(cols[2].to_int() ?? 0),
+                    proc_a_working_set_delta: SampleBytesV1(cols[3].to_int() ?? 0),
+                    proc_b_working_set_delta: SampleBytesV1(cols[4].to_int() ?? 0),
+                    total_commit_delta: SampleBytesV1(cols[5].to_int() ?? 0))
+    _pair_failed("failed", "no-sample-pair-row")
+
+# Measures two concurrent processes holding shared hard-linked lower files vs two
+# concurrent processes holding separate private unshared files.
+pub fn container_compare_two_containers_memory_v1(request: TwoContainerMemoryCompareRequestV1) -> TwoContainerMemoryComparisonV1:
+    val unavail = _pair_failed("unavailable", "windows-only")
+    if not host_is_windows_host():
+        return _compare_failed("unavailable", "windows-only", unavail, unavail)
+    val shell = _powershell()
+    if shell == "":
+        val no_root = _pair_failed("unavailable", "system-root-unavailable")
+        return _compare_failed("unavailable", "system-root-unavailable", no_root, no_root)
+    val paths = [request.shared_a, request.shared_b, request.private_a, request.private_b, request.sync_dir]
+    for p in paths:
+        if p == "":
+            val empty_err = _pair_failed("failed", "empty-path")
+            return _compare_failed("failed", "empty-path", empty_err, empty_err)
+        if p.contains("'"):
+            val quote_err = _pair_failed("failed", "path-quote")
+            return _compare_failed("failed", "path-quote", quote_err, quote_err)
+    for f in [request.shared_a, request.shared_b, request.private_a, request.private_b]:
+        if not file_exists(f):
+            val miss_err = _pair_failed("failed", "missing-file: " + f)
+            return _compare_failed("failed", "missing-file: " + f, miss_err, miss_err)
+    if not dir_create_all(request.sync_dir):
+        val sync_err = _pair_failed("failed", "sync-dir-create-failed")
+        return _compare_failed("failed", "sync-dir-create-failed", sync_err, sync_err)
+    val shared = _sample_two(shell, "shared", request.shared_a, request.shared_b, request.sync_dir)
+    val priv_sample = _sample_two(shell, "private", request.private_a, request.private_b, request.sync_dir)
+    if shared.status != "ok":
+        return _compare_failed(shared.status, "shared: " + shared.reason, shared, priv_sample)
+    if priv_sample.status != "ok":
+        return _compare_failed(priv_sample.status, "private: " + priv_sample.reason, shared, priv_sample)
+    TwoContainerMemoryComparisonV1(status: "ok", reason: "", shared_base: shared, private_unshared: priv_sample)
+
+export container_commit_sample_shared_v1, container_commit_sample_private_v1, container_compare_two_containers_memory_v1

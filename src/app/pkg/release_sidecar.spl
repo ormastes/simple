@@ -1,0 +1,156 @@
+# The snapshot provider supplies the trusted identity, length and digest.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant, require_package_identity_fields}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts}
+use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependencies, encode_registry_dependencies}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+val PACKAGE_RELEASE_SIDECAR_MAX_BYTES = 1048576
+
+# reason: length is the authenticated sidecar's exact wire byte count, checked before hashing or parsing
+@allow(primitive_api)
+pub struct PackageReleaseSidecarBinding:
+    identity: PackageDescriptorIdentity
+    sha256: text
+    length: i64
+
+pub struct PackageReleaseSidecar:
+    artifacts: PackageReleaseArtifacts
+    dependencies: [PackageRegistryDependency]
+
+fn encode_packed_release_sidecar(identity: PackageDescriptorIdentity, descriptor: SdnValue,
+        sha256: text, length: i64) -> Result<text, text>:
+    if not sha256_lower_hex_valid(sha256) or length < 18:
+        return Err("Package release metadata requires the exact packed archive identity")
+    val dependencies = decode_registry_dependencies(descriptor)?
+    val package = SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+    val artifact = SdnValue.Dict({"sha256": SdnValue.String(sha256), "length": SdnValue.Int(length),
+        "artifact": _release_mapping(descriptor, "artifact")?, "platform": _release_mapping(descriptor, "platform")?,
+        "compatibility": _release_mapping(descriptor, "compatibility")?})
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"), "package": package,
+        "dependencies": encode_registry_dependencies(dependencies)?, "artifacts": SdnValue.Array([artifact])})
+    val source = sdn_encode_canonical(record)
+    if source.byte_len() + 1 > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
+        return Err("Package release sidecar exceeds its byte limit")
+    Ok(source)
+
+pub fn decode_package_release_artifacts(data: [u8], binding: PackageReleaseSidecarBinding) -> Result<PackageReleaseArtifacts, text>:
+    val sidecar = decode_package_release_sidecar(data, binding)?
+    Ok(sidecar.artifacts)
+
+# Hash/length validation and strict parsing occur once for both the legacy
+# artifact selector and the future graph resolver's complete dependency model.
+pub fn decode_package_release_sidecar(data: [u8], binding: PackageReleaseSidecarBinding) -> Result<PackageReleaseSidecar, text>:
+    if binding.length <= 0 or binding.length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES or data.len() != binding.length:
+        return Err("Package release metadata length differs from the trusted record or exceeds its limit")
+    if not sha256_lower_hex_valid(binding.sha256):
+        return Err("Package release metadata requires a trusted SHA-256 digest")
+    val digest = package_bytes_sha256(data)?
+    if digest != binding.sha256:
+        return Err("Package release metadata SHA-256 mismatch")
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_RELEASE_SIDECAR_MAX_BYTES, max_depth: 12,
+        max_nodes: 32768, max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid package release metadata ({issue.code}) at line {issue.line}: {issue.message}")
+    _decode_package_release_sidecar_fields(record, binding.identity, digest)
+
+fn _decode_package_release_fields(record: SdnValue, identity: PackageDescriptorIdentity, digest: text) -> Result<PackageReleaseArtifacts, text>:
+    val sidecar = _decode_package_release_sidecar_fields(record, identity, digest)?
+    Ok(sidecar.artifacts)
+
+fn _decode_package_release_sidecar_fields(record: SdnValue, identity: PackageDescriptorIdentity, digest: text) -> Result<PackageReleaseSidecar, text>:
+    if _release_text(record, "schema")? != "simple-registry-release/1":
+        return Err("Unsupported package release metadata schema")
+    val package = _release_mapping(record, "package")?
+    require_package_identity_fields(package, identity)?
+    val artifacts = match record.get("artifacts"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Package release metadata requires an artifacts list")
+    if artifacts.len() == 0 or artifacts.len() > 256:
+        return Err("Package release metadata requires between 1 and 256 artifacts")
+    var candidates: [PackageArchiveCandidate] = []
+    for value in artifacts:
+        val candidate = _decode_release_artifact(value, identity.kind)?
+        candidates.push(candidate)
+    val dependencies = decode_registry_dependencies(record)?
+    val artifacts_result = PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest,
+        candidates: candidates, dependency_free: dependencies.len() == 0)
+    Ok(PackageReleaseSidecar(artifacts: artifacts_result, dependencies: dependencies))
+
+fn _decode_release_artifact(record: SdnValue, kind: text) -> Result<PackageArchiveCandidate, text>:
+    val digest = _release_text(record, "sha256")?
+    val length = _release_integer(record, "length")?
+    if not sha256_lower_hex_valid(digest) or length < 18:
+        return Err("Package release artifact requires valid SHA-256 and archive length")
+    val variant = _decode_release_variant(record, kind)?
+    Ok(PackageArchiveCandidate(variant: variant, sha256: digest, length: length))
+
+fn _decode_release_variant(record: SdnValue, kind: text) -> Result<PackageDescriptorVariant, text>:
+    val artifact = _release_mapping(record, "artifact")?
+    val platform = _release_mapping(record, "platform")?
+    val compatibility = _release_mapping(record, "compatibility")?
+    val phase = _release_phase(artifact, kind)?
+    val libc = _release_optional_text(platform, "libc")?
+    val minimum_libc = _release_optional_text(platform, "minimum_libc")?
+    if minimum_libc.? and not libc.?:
+        return Err("Package release artifact requires libc for a minimum libc version")
+    Ok(PackageDescriptorVariant(role: _release_text(artifact, "role")?,
+        host: _release_text(platform, "host")?, profile: _release_text(platform, "profile")?,
+        package_epoch: _release_integer(compatibility, "package_epoch")?,
+        cpu_baseline: _release_optional_text(platform, "cpu_baseline")?, libc: libc, minimum_libc: minimum_libc,
+        compiler_abi: _release_optional_integer(compatibility, "compiler_abi")?,
+        runtime_abi: _release_optional_integer(compatibility, "runtime_abi")?,
+        plugin_abi: _release_optional_integer(compatibility, "plugin_abi")?, phase: phase))
+
+fn _release_phase(artifact: SdnValue, kind: text) -> Result<PackageDescriptorPhase?, text>:
+    if kind == "compiler" or artifact.get("phase_schema").? or artifact.get("phase").?:
+        val schema = _release_text(artifact, "phase_schema")?
+        val number = _release_integer(artifact, "phase")?
+        if number < 1 or number > 4:
+            return Err("Package release artifact has an invalid compiler phase")
+        return Ok(Some(PackageDescriptorPhase(schema: schema, number: number)))
+    Ok(None)
+
+fn _release_mapping(record: SdnValue, key: text) -> Result<SdnValue, text>:
+    match record.get(key):
+        case Some(value):
+            if value.is_dict():
+                return Ok(value)
+        case None: ()
+    Err("Package release metadata requires a '{key}' mapping")
+
+fn _release_text(record: SdnValue, key: text) -> Result<text, text>:
+    val value = _release_optional_text(record, key)?
+    match value:
+        case Some(content): Ok(content)
+        case None: Err("Package release metadata requires '{key}'")
+
+fn _release_optional_text(record: SdnValue, key: text) -> Result<text?, text>:
+    match record.get(key):
+        case None: return Ok(None)
+        case Some(SdnValue.String(content)):
+            if content.byte_len() > 0 and content.byte_len() <= 256:
+                return Ok(Some(content))
+        case _: ()
+    Err("Package release metadata requires bounded nonempty text for '{key}'")
+
+fn _release_integer(record: SdnValue, key: text) -> Result<i64, text>:
+    val value = _release_optional_integer(record, key)?
+    match value:
+        case Some(number): Ok(number)
+        case None: Err("Package release metadata requires '{key}'")
+
+fn _release_optional_integer(record: SdnValue, key: text) -> Result<i64?, text>:
+    match record.get(key):
+        case None: return Ok(None)
+        case Some(SdnValue.Int(number)):
+            if number >= 0:
+                return Ok(Some(number))
+        case _: ()
+    Err("Package release metadata requires a nonnegative integer for '{key}'")

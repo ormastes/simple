@@ -3,10 +3,13 @@
 //!
 //! On the JIT lane (`lower_to_mir_jit`) a scalar-element array local whose
 //! every mention is allowlisted gets ONE `rt_array_free` when its declaring
-//! statement list falls through. Every other shape must emit none -- one test
-//! row per disqualifier. The runtime effect (live-array counters, alias
-//! values) is pinned by
-//! test/01_unit/compiler_core/interpreter/jit_block_array_release_spec.spl.
+//! statement list falls through. Slice S2 adds a release on each `return` /
+//! `break` / `continue` after the declaration, and allows the local as an
+//! argument of a callee that only borrows it. Every other shape must emit
+//! none -- one test row per disqualifier. The runtime effect (live-array
+//! counters, alias values) is pinned by
+//! test/01_unit/compiler_core/interpreter/jit_block_array_release_spec.spl
+//! and jit_block_array_release_s2_spec.spl.
 
 use crate::hir;
 use crate::mir::lower::{lower_to_mir, lower_to_mir_jit};
@@ -24,6 +27,43 @@ fn ident(x: [i64]) -> [i64]:
     x
 
 fn take_len(x: [i64]) -> i64:
+    x.len()
+
+fn rd(b: [i64], i: i64) -> i64:
+    b[i]
+
+fn rd_twice(x: [i64]) -> i64:
+    rd(x, 0) + take_len(x)
+
+fn rsum(x: [i64], i: i64) -> i64:
+    if i >= x.len():
+        return 0
+    x[i] + rsum(x, i + 1)
+
+fn keep_global(x: [i64]) -> i64:
+    g_slot = x
+    x.len()
+
+fn keep_transitive(x: [i64]) -> i64:
+    keep_global(x) + 1
+
+fn keep_struct(x: [i64]) -> i64:
+    val h = Holder(xs: x, n: 1)
+    h.n
+
+fn keep_some(x: [i64]) -> i64:
+    val o = Some(x)
+    1
+
+fn keep_capture(x: [i64]) -> i64:
+    val f = \\k: k + x[0]
+    f(1)
+
+fn keep_alias(x: [i64]) -> i64:
+    val y = x
+    y[0]
+
+fn glen<T>(x: [T]) -> i64:
     x.len()
 
 ";
@@ -124,6 +164,146 @@ fn releases_bool_elements() {
     releases("", "        val a = [true, false]\n        if a[0]:\n            acc = acc + 1\n");
 }
 
+/// Todo 878: a `[T]` annotation registers its own `TypeId`, distinct from
+/// the literal's (`size: Some(n)`), so the exact-type admission never
+/// released an annotated local. Same element type is the same buffer.
+#[test]
+fn releases_type_annotated_locals() {
+    releases("", "        val a: [i64] = [i, i]\n        acc = acc + a[0]\n");
+    releases("", "        val a: [i64] = []\n        acc = acc + a.len()\n");
+    releases("", "        val a: [u32] = [0u32; 46]\n        acc = acc + a.len()\n");
+    releases("", "        val a: [u32] = [i as u32, 1u32]\n        acc = acc + a.len()\n");
+    releases("", "        val a: [i64] = p\n        acc = acc + a[0]\n");
+    releases("", "        val a: [i64] = [i, i]\n        acc = acc + take_len(a)\n");
+    releases("", "        var a: [i64] = [i, i]\n        a[0] = 7\n        acc = acc + a[0]\n");
+}
+
+/// Todo 878 negatives: an annotated local that escapes, is aliased or
+/// stored keeps today's behaviour, as do an element type mismatch, an
+/// optional slot and a moved (handed-over) source.
+#[test]
+fn keeps_type_annotated_locals_that_escape() {
+    keeps("", "        val a: [i64] = [i, i]\n        acc = acc + ident(a)[0]\n");
+    keeps("", "        val a: [i64] = [i, i]\n        acc = acc + keep_global(a)\n");
+    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
+    keeps("", "        val a: [f64] = [1.5, 2.5]\n        acc = acc + a.len()\n");
+    keeps("", "        val a: [i64]? = [i, i]\n        if a.is_some():\n            acc = acc + 1\n");
+    keeps("", "        val a: [u32] = [i, i]\n        acc = acc + a.len()\n");
+    // A dead `var` source hands its buffer over (no copy): lowering stores
+    // no fresh register, so neither binding is released.
+    keeps("", "        var q = [i, i]\n        val a: [i64] = q\n        acc = acc + a[0]\n");
+}
+
+/// Todo 878: a `var` overwritten only by fresh scalar literals of its
+/// element type frees the replaced buffer at each assignment, and the last
+/// one at the block end (the `sw_fill_rect_rows` `var span: [u32] = []`
+/// shape).
+#[test]
+fn releases_var_overwritten_by_fresh_literals() {
+    // Two branch assignments + the block end.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        var a: [u32] = []\n        if i > 0:\n            a = [7u32; 4]\n        else:\n            a = [7u32]\n        acc = acc + a.len()\n",
+        ),
+        3
+    );
+    // Unannotated, straight-line, the RHS reading the old buffer's scalars.
+    assert_eq!(
+        jit_frees("", "        var a = [i, 2]\n        a = [a[0], a[1], 5]\n        acc = acc + a[2]\n"),
+        2
+    );
+    // Declared outside the loop, overwritten in it: one free at the
+    // assignment site, one at the function end (the `break` leaves only the
+    // loop body, so it releases nothing).
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a = [i, i]\n        if a[0] > 5:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+}
+
+/// Todo 878: `a.push(v)` as a statement grows the local's own buffer, so it
+/// is an allowed mention of a released scalar-array local.
+#[test]
+fn releases_var_grown_by_statement_push() {
+    releases("", "        var a = [i]\n        a.push(i + 1)\n        acc = acc + a.len()\n");
+    releases("", "        var a: [i64] = []\n        a.push(i)\n        acc = acc + a[0]\n");
+    releases("", "        var a: [u32] = []\n        a.push(7u32)\n        a.push(a.len() as u32)\n        acc = acc + a.len()\n");
+    // A push in a branch of an `if` that is itself a statement.
+    releases("", "        var a = [i]\n        if i > 3:\n            a.push(i)\n        acc = acc + a.len()\n");
+    // A `break` carries the value out of the loop, whose value is dead here.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1);
+    // The last statement of a loop body is not a value position.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1);
+}
+
+/// Todo 878 negatives: a push whose value (the array itself) is used, a
+/// pushed boxed element, and a pushed-to local that escapes later.
+#[test]
+fn keeps_var_grown_by_push_when_the_array_escapes() {
+    keeps("", "        var a = [i]\n        val b = a.push(1)\n        acc = acc + b.len()\n");
+    keeps("", "        var a = [i]\n        a.push(1)\n        g_slot = a\n");
+    keeps("", "        var a = [i]\n        a.push(1)\n        acc = acc + keep_global(a)\n");
+    // The push value flows into the implicit return (`last_expr_value`
+    // survives a later `Let` / `Assign`, an `if` merge, a loop body end and
+    // a `break`): a function returning the array must keep it.
+    for src in [
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n    var k = 1\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    if n > 0:\n        a.push(n)\n    var x = 3\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    var z = 0\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        if i > 2:\n            a.push(i)\n            break\n        n + 1\n",
+    ] {
+        assert_eq!(frees_in(&lower(src, true), "f"), 0, "{src}");
+    }
+    // The push is the function's value.
+    let mir = lower("fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n", true);
+    assert_eq!(frees_in(&mir, "f"), 0);
+    let mir = lower(
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    if n > 0:\n        a.push(n)\n    else:\n        a.push(0)\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 0);
+}
+
+/// Todo 878 negatives: any write that is not a fresh scalar literal of the
+/// slot's element type, or any escaping read, keeps every buffer (no free at
+/// the assignment either).
+#[test]
+fn keeps_var_overwritten_by_non_fresh_or_escaping() {
+    // A place RHS aliases another buffer.
+    keeps("", "        var a: [i64] = []\n        a = p\n        acc = acc + a.len()\n");
+    // A call result is not admitted at an assignment.
+    keeps("", "        var a: [i64] = []\n        a = ident(p)\n        acc = acc + a.len()\n");
+    // Aliased before or after the overwrite.
+    keeps("", "        var a: [i64] = [i]\n        val b = a\n        a = [i, i]\n        acc = acc + b[0] + a[0]\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
+    // Stored into a global or a struct, or passed to a keeping callee.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        g_slot = a\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        acc = acc + keep_global(a)\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Captured by a lambda.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val f = \\k: k + a[0]\n        acc = acc + f(1)\n");
+    // Element type mismatch and boxed elements.
+    keeps("", "        var a: [f64] = []\n        a = [1.5]\n        acc = acc + a.len()\n");
+    // Returned: the caller owns the last buffer, so nothing is freed.
+    let mir = lower("fn f(n: i64) -> [i64]:\n    var a: [i64] = []\n    a = [n, n]\n    a\n", true);
+    assert_eq!(frees_in(&mir, "f"), 0);
+    // A parameter is never released.
+    let mir = lower("fn f(a: [i64]) -> i64:\n    var b = a\n    b = [1]\n    b.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "the copied local, not the parameter");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
@@ -173,10 +353,173 @@ fn default_lowering_emits_no_release() {
 // ---- negative: every escape form of the design's section 2.5 -----------------
 
 #[test]
-fn keeps_call_argument_and_call_result() {
+fn keeps_call_result() {
     // A5
     keeps("", "        val a = [i, 1, 2]\n        var b = ident(a)\n        b[0] = 9\n        acc = acc + a[0] + b[0]\n");
-    keeps("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n");
+}
+
+// ---- S2: argument of a borrowing callee -------------------------------------
+
+#[test]
+fn releases_argument_of_borrowing_callee() {
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n");
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rd(a, 1)\n");
+    // Passed on to borrowing parameters, and self-recursion.
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rd_twice(a)\n");
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rsum(a, 0)\n");
+    releases("    val h = Holder(xs: [1, 2], n: 0)\n", "        val xs = h.xs\n        acc = acc + rd(xs, 1)\n");
+}
+
+#[test]
+fn keeps_argument_of_keeping_callee() {
+    for callee in [
+        "ident",
+        "keep_global",
+        "keep_transitive",
+        "keep_struct",
+        "keep_some",
+        "keep_capture",
+        "keep_alias",
+        "glen",
+    ] {
+        let body = format!("        val a = [i, 1, 2]\n        acc = acc + {callee}(a)\n");
+        assert_eq!(
+            jit_frees("", &body),
+            0,
+            "{callee} may keep its parameter: no release"
+        );
+    }
+}
+
+#[test]
+fn keeps_argument_of_indirect_method_and_mismatched_calls() {
+    // Function value.
+    keeps("    val f = take_len\n", "        val a = [i, 1, 2]\n        acc = acc + f(a)\n");
+    // The array is not the borrowed parameter's position / arity.
+    keeps("", "        val a = [i, 1, 2]\n        acc = acc + rd(a, a.len() - 1) + rd(ident(a), 0)\n");
+    // Element argument (A19) stays an alias.
+    keeps("", "        val rows = [[i, 1], [2, 3]]\n        acc = acc + rd(rows[0], 0)\n");
+}
+
+/// A direct call can bind to ANY co-compiled definition of the name
+/// (`$dupN` overloads, last-write-wins): one keeping definition disqualifies
+/// the name.
+#[test]
+fn keeps_argument_when_any_same_named_definition_keeps() {
+    let source = format!(
+        "{PRELUDE}{}",
+        loop_fn("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n")
+    );
+    let ast = Parser::new(&source).parse().expect("parse failed");
+    let mut hir_module = hir::lower(&ast).expect("hir lower failed");
+    assert_eq!(frees_in(&lower_to_mir_jit(&hir_module).unwrap(), "f"), 1);
+    let mut keeping = hir_module
+        .functions
+        .iter()
+        .find(|f| f.name == "keep_global")
+        .expect("keep_global")
+        .clone();
+    keeping.name = "take_len".to_string();
+    // Same signature as the borrowing definition, so the call stays
+    // unambiguous and may bind to either body.
+    keeping.params[0].ty = hir_module.functions.iter().find(|f| f.name == "take_len").unwrap().params[0].ty;
+    hir_module.functions.push(keeping);
+    assert_eq!(frees_in(&lower_to_mir_jit(&hir_module).unwrap(), "f"), 0);
+}
+
+// ---- S2: exit edges -----------------------------------------------------------
+
+/// One release on the fall-through edge and one on the exit edge.
+#[test]
+fn releases_on_early_exit_after_the_declaration() {
+    for exit in ["break", "i = i + 1\n            continue", "return acc"] {
+        let body = format!(
+            "        val a = [i, 1]\n        if i == 5000:\n            {exit}\n        acc = acc + a[0]\n"
+        );
+        assert_eq!(jit_frees("", &body), 2, "`{exit}` edge must release once");
+    }
+}
+
+#[test]
+fn exit_before_the_declaration_releases_nothing() {
+    // Only the fall-through release.
+    releases("", "        if i == 5000:\n            break\n        val a = [i, 1]\n        acc = acc + a[0]\n");
+    releases("", "        if i == 5000:\n            return acc\n        val a = [i, 1]\n        acc = acc + a[0]\n");
+}
+
+#[test]
+fn inner_loop_exit_keeps_the_outer_local_until_its_block_ends() {
+    releases(
+        "",
+        "        val a = [i, 1]\n        var j = 0\n        while j < 5:\n            if j == 2:\n                break\n            j = j + 1\n        acc = acc + a[0] + j\n",
+    );
+}
+
+/// `for` bodies are loop bodies like `while` bodies: fall-through plus the
+/// exit edge.
+#[test]
+fn releases_on_early_exit_inside_a_for_body() {
+    for exit in ["break", "continue", "return acc"] {
+        let src = format!(
+            "fn f(n: i64, p: [i64]) -> i64:\n    var acc = 0\n    for k in p:\n        val a = [k, 1]\n        if k == 3:\n            {exit}\n        acc = acc + a[0]\n    acc\n"
+        );
+        assert_eq!(frees_in(&lower(&src, true), "f"), 2, "`{exit}` edge in a for body must release once");
+    }
+}
+
+/// A `return` inside a lambda leaves the lambda, not `f`: it releases
+/// nothing of `f`. Only the fall-through release remains.
+#[test]
+fn return_inside_a_lambda_releases_nothing() {
+    releases(
+        "",
+        "        val a = [i, 1]\n        val g = \\x: x + 1\n        acc = acc + a[0] + g(1)\n",
+    );
+}
+
+/// `return` leaves every open list: the function-level local and the
+/// loop-body local are both released on that edge, after the returned value
+/// is computed.
+#[test]
+fn return_releases_every_enclosing_list() {
+    let src = "fn f(n: i64) -> i64:\n    val top = [n, 2]\n    var i = 0\n    while i < n:\n        val a = [i, 1]\n        if a[0] == 3:\n            return rd(a, 0) + top[1]\n        i = i + 1\n    top[0]\n";
+    let mir = lower(src, true);
+    // return edge: a + top; loop-body end: a; function end: top.
+    assert_eq!(frees_in(&mir, "f"), 4);
+    let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
+    for block in &f.blocks {
+        let free_at = block
+            .instructions
+            .iter()
+            .position(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_free")));
+        let call_rd = block
+            .instructions
+            .iter()
+            .position(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rd")));
+        if let (Some(free_at), Some(call_rd)) = (free_at, call_rd) {
+            assert!(call_rd < free_at, "the returned value is computed before the release");
+        }
+    }
+}
+
+/// A string local keeps the S1 rule: an early exit after its declaration
+/// still disqualifies it.
+#[test]
+fn string_local_is_not_dropped_on_an_exit_edge() {
+    let drops = |body: &str| {
+        let mir = lower(&loop_fn("", body), true);
+        let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == crate::hir::TypeId::STRING))
+            .count()
+    };
+    let plain = drops("        val s = \"a\" + \"b\"\n        acc = acc + s.len()\n");
+    let with_exit =
+        drops("        val s = \"a\" + \"b\"\n        if i == 5000:\n            break\n        acc = acc + s.len()\n");
+    assert!(plain >= 1, "the plain block drops the fresh string");
+    assert_eq!(with_exit, 0, "an early exit keeps the S1 rule for strings");
 }
 
 #[test]
@@ -211,7 +554,9 @@ fn keeps_push_into_another_array() {
 fn keeps_plain_assign_alias_and_reassigned_var() {
     // A10
     keeps("    var b = [0]\n", "        val a = [i, 1, 2]\n        b = a\n        b[0] = 9\n        acc = acc + a[0]\n");
-    keeps("", "        var a = [i]\n        a = [i, 2]\n        acc = acc + a[0]\n");
+    // Todo 878: a `var` overwritten by a fresh literal is now released
+    // (`releases_var_overwritten_by_fresh_literals`); aliasing it is not.
+    keeps("", "        var a = [i]\n        val b = a\n        a = [i, 2]\n        acc = acc + a[0] + b[0]\n");
 }
 
 #[test]
@@ -264,13 +609,6 @@ fn keeps_move_source_and_moved_let() {
 }
 
 #[test]
-fn keeps_block_with_early_exit_after_the_declaration() {
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            break\n        acc = acc + a[0]\n");
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            i = i + 1\n            continue\n        acc = acc + a[0]\n");
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            return acc\n        acc = acc + a[0]\n");
-}
-
-#[test]
 fn keeps_text_and_nested_arrays() {
     keeps("", "        val a = [\"x\", \"y\"]\n        acc = acc + a.len()\n");
     keeps("", "        val a = [[i], [2]]\n        acc = acc + a[0][0]\n");
@@ -278,7 +616,8 @@ fn keeps_text_and_nested_arrays() {
 
 #[test]
 fn keeps_mutating_and_unlisted_methods() {
-    keeps("", "        var a = [i, 1]\n        a.push(2)\n        acc = acc + a[0]\n");
+    // Todo 878: a statement push is allowed (`releases_var_grown_by_statement_push`).
+    releases("", "        var a = [i, 1]\n        a.push(2)\n        acc = acc + a[0]\n");
     keeps("", "        var a = [i, 1]\n        acc = acc + a.pop()\n");
     keeps("", "        val a = [i, 1]\n        if a.contains(1):\n            acc = acc + 1\n");
 }
@@ -363,4 +702,416 @@ fn length_source_map_does_not_leak_into_the_next_function() {
     // Control: the proof fires in `a`, so the map entry exists.
     assert!(calls_in(&mir, "a", "rt_array_data_ptr") >= 1);
     assert_eq!(calls_in(&mir, "b", "rt_array_data_ptr"), 0);
+}
+
+// ---- S3: fresh call results ------------------------------------------------
+
+const S3_DEFS: &str = "fn mk(n: i64) -> [i64]:
+    [n, 1, 2]
+
+fn mk_fwd(n: i64) -> [i64]:
+    mk(n)
+
+fn mk_local(n: i64) -> [i64]:
+    var a = [0, 0, 0]
+    a[0] = n
+    a[1] = rd(a, 0)
+    a
+
+fn mk_from_call(n: i64) -> [i64]:
+    val a = mk(n)
+    a
+
+fn mk_either(n: i64) -> [i64]:
+    if n > 0:
+        return [n, 1]
+    [0, 1]
+
+fn mk_rec(n: i64) -> [i64]:
+    if n <= 0:
+        return [7, 8]
+    mk_rec(n - 1)
+
+fn mk_global(n: i64) -> [i64]:
+    g_arr
+
+fn mk_param(n: i64, p: [i64]) -> [i64]:
+    if n > 0:
+        return p
+    [0, 1]
+
+fn mk_kept(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    g_slot = a
+    a
+
+fn mk_kept_by_callee(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    val k = keep_global(a)
+    a
+
+fn mk_place(n: i64) -> [i64]:
+    val a = g_arr
+    a
+
+fn mk_via_ident(n: i64) -> [i64]:
+    ident(g_arr)
+
+class Bx:
+    xs: [i64]
+    ys: [i64]
+
+    me mk_stored(n: i64) -> [i64]:
+        val a = [n, 1, 2]
+        self.xs = a
+        a
+
+fn mk_generic<T>(v: T) -> [i64]:
+    [1, 2]
+
+";
+
+fn s3_frees(body: &str) -> usize {
+    let source = format!("{S3_DEFS}{}", loop_fn("", body));
+    frees_in(&lower(&source, true), "f")
+}
+
+#[track_caller]
+fn s3_releases(call: &str) {
+    let body = format!("        val a = {call}\n        acc = acc + a[1]\n");
+    assert_eq!(s3_frees(&body), 1, "expected the fresh result of {call} to be released");
+}
+
+#[track_caller]
+fn s3_keeps(call: &str) {
+    let body = format!("        val a = {call}\n        acc = acc + a[1]\n");
+    assert_eq!(s3_frees(&body), 0, "the result of {call} must not be released");
+}
+
+#[test]
+fn s3_releases_result_of_literal_returning_function() {
+    s3_releases("mk(i)");
+}
+
+#[test]
+fn s3_releases_result_of_forwarding_function() {
+    s3_releases("mk_fwd(i)");
+}
+
+#[test]
+fn s3_releases_result_local_of_callee() {
+    s3_releases("mk_local(i)");
+    s3_releases("mk_from_call(i)");
+}
+
+#[test]
+fn s3_releases_when_every_return_path_is_fresh() {
+    s3_releases("mk_either(i)");
+    s3_releases("mk_rec(i)");
+}
+
+#[test]
+fn s3_releases_result_lent_to_borrowing_callee() {
+    assert_eq!(
+        s3_frees("        val a = mk(i)\n        acc = acc + rd(a, 1) + take_len(a)\n"),
+        1
+    );
+}
+
+#[test]
+fn s3_keeps_result_that_is_a_place() {
+    s3_keeps("ident(p)");
+    s3_keeps("mk_global(i)");
+    s3_keeps("mk_param(i, p)");
+    s3_keeps("mk_place(i)");
+    s3_keeps("mk_via_ident(i)");
+}
+
+#[test]
+fn s3_keeps_result_local_with_another_holder() {
+    s3_keeps("mk_kept(i)");
+    s3_keeps("mk_kept_by_callee(i)");
+}
+
+/// A method is not summarized, and its result local was stored to a field.
+#[test]
+fn s3_keeps_result_of_method_that_stored_its_result() {
+    let source = format!(
+        "{S3_DEFS}fn f(b: Bx, n: i64) -> i64:\n    val a = b.mk_stored(n)\n    a[1]\n"
+    );
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+#[test]
+fn s3_keeps_result_of_generic_function() {
+    s3_keeps("mk_generic(i)");
+}
+
+#[test]
+fn s3_keeps_result_the_caller_hands_on() {
+    assert_eq!(s3_frees("        val a = mk(i)\n        acc = acc + keep_global(a)\n"), 0);
+    assert_eq!(s3_frees("        val a = mk(i)\n        g_slot = a\n"), 0);
+    let source = format!("{S3_DEFS}fn f(n: i64) -> [i64]:\n    val a = mk(n)\n    a\n");
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+#[test]
+fn s3_fresh_result_is_not_released_off_the_jit_lane() {
+    let source = format!(
+        "{S3_DEFS}{}",
+        loop_fn("", "        val a = mk(i)\n        acc = acc + a[1]\n")
+    );
+    assert_eq!(frees_in(&lower(&source, false), "f"), 0);
+}
+
+/// Only a DIRECT call result is fresh to the lowering: the result of a call
+/// through a function value is kept, whatever the callee.
+#[test]
+fn s3_keeps_result_of_call_through_a_function_value() {
+    let source = format!("{S3_DEFS}fn f(n: i64) -> i64:\n    val g = mk\n    val b = g(n)\n    b[1]\n");
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+// ---- S3: field store of a released local -------------------------------------
+
+/// `body` is the body of a `me` method of `Bx`, indented by 8 spaces.
+fn store_fn(ret: &str, body: &str, jit: bool) -> MirModule {
+    lower(&format!("class Sx:\n    xs: [i64]\n    ys: [i64]\n\n    me f(n: i64) -> {ret}:\n{body}\n{S3_DEFS}"), jit)
+}
+
+#[track_caller]
+fn store_shape(body: &str, copies: usize, frees: usize) {
+    let mir = store_fn("i64", body, true);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), copies, "rt_array_copy count");
+    assert_eq!(frees_in(&mir, "Sx.f"), frees, "rt_array_free count");
+}
+
+#[test]
+fn s3_last_mention_field_store_hands_the_buffer_over() {
+    store_shape("        val a = [n, 1, 2]\n        self.xs = a\n        n\n", 0, 0);
+    store_shape(
+        "        var a = [n, 1, 2]\n        a[0] = 5\n        val k = rd(a, 0)\n        self.xs = a\n        k\n",
+        0,
+        0,
+    );
+    store_shape("        val a = mk(n)\n        self.xs = a\n        n\n", 0, 0);
+}
+
+#[test]
+fn s3_field_store_followed_by_a_use_copies_and_releases() {
+    store_shape("        val a = [n, 1, 2]\n        self.xs = a\n        a[1]\n", 1, 1);
+    store_shape(
+        "        var a = [n, 1, 2]\n        self.xs = a\n        a[0] = 9\n        rd(a, 0)\n",
+        1,
+        1,
+    );
+}
+
+#[test]
+fn s3_two_field_stores_copy_once_and_hand_over_once() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        self.xs = a\n        self.ys = a\n        n\n",
+        1,
+        0,
+    );
+}
+
+#[test]
+fn s3_nested_field_store_copies_and_releases_at_block_end() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        if n > 0:\n            self.xs = a\n        n\n",
+        1,
+        1,
+    );
+    store_shape(
+        "        val a = [n, 1, 2]\n        var i = 0\n        while i < 3:\n            self.xs = a\n            i = i + 1\n        n\n",
+        1,
+        1,
+    );
+}
+
+/// The return edge before the store releases; the store hands over; the
+/// block end after the store releases nothing.
+#[test]
+fn s3_early_return_before_the_hand_over_releases_on_that_edge_only() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        if n > 100:\n            return 0\n        self.xs = a\n        n\n",
+        0,
+        1,
+    );
+}
+
+/// After the hand-over the field owns the buffer: a later `return` in the
+/// same list must not release it.
+#[test]
+fn s3_return_after_the_hand_over_releases_nothing() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        self.xs = a\n        if n > 100:\n            return 0\n        n\n",
+        0,
+        0,
+    );
+}
+
+#[test]
+fn s3_stored_then_returned_local_copies_and_is_kept() {
+    let mir = store_fn("[i64]", "        val a = [n, 1, 2]\n        self.xs = a\n        a\n", true);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), 1);
+    assert_eq!(frees_in(&mir, "Sx.f"), 0);
+}
+
+/// A parameter stored to a field is copied, but nothing confirms that copy
+/// for the caller: the callee is not a borrower and the argument is kept.
+#[test]
+fn s3_parameter_field_store_does_not_make_the_callee_a_borrower() {
+    let source = "var g_h: Holder = Holder(xs: [0], n: 0)\n\nfn keep_field(x: [i64]) -> i64:\n    g_h.xs = x\n    1\n\nfn f(n: i64) -> i64:\n    val a = [n, 1, 2]\n    keep_field(a) + a[0]\n";
+    assert_eq!(frees_in(&lower(source, true), "f"), 0);
+}
+
+/// The `var` hand-over of the move pass (`field_store_locals`) stores the
+/// buffer without a copy; such a local must never also be released.
+#[test]
+fn s3_move_pass_hand_over_is_never_released() {
+    let source = "fn f(n: i64) -> i64:\n    var st = Holder(xs: [0], n: 0)\n    var i = 0\n    var acc = 0\n    while i < n:\n        var o = [i, 1]\n        o.push(2)\n        st.xs = o\n        acc = acc + st.n\n        i = i + 1\n    acc\n";
+    let mir = lower(source, true);
+    assert_eq!(calls_in(&mir, "f", "rt_array_copy"), 0);
+    // The one free is the replaced field buffer (`field_release_structs`),
+    // inside the loop; the local `o` itself is never released.
+    assert!(frees_in(&mir, "f") <= 1);
+}
+
+/// Same invariant through a parameter receiver, where no replaced-buffer
+/// free exists: a `var` with index mentions only is dead after the store, so
+/// the move pass hands it over. A release of it would free the field's buffer.
+#[test]
+fn s3_move_pass_hand_over_through_self_emits_no_copy_and_no_free() {
+    store_shape("        var o = [n, 1]\n        o[0] = 5\n        self.xs = o\n        n\n", 0, 0);
+}
+
+#[test]
+fn s3_releases_result_when_one_path_returns_an_empty_literal() {
+    let source = format!(
+        "fn mk_empty_or(n: i64) -> [i64]:\n    if n > 0:\n        return []\n    [n, 1]\n\n{}",
+        loop_fn("", "        val a = mk_empty_or(i)\n        acc = acc + a.len()\n")
+    );
+    assert_eq!(frees_in(&lower(&source, true), "f"), 1);
+}
+
+#[test]
+fn s3_field_store_is_unchanged_off_the_jit_lane() {
+    let mir = store_fn("i64", "        val a = [n, 1, 2]\n        self.xs = a\n        n\n", false);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), 1);
+    assert_eq!(frees_in(&mir, "Sx.f"), 0);
+}
+
+// ---- todo 878: an array local lent to a borrowing method ----------------
+
+const METHOD_PRELUDE: &str = "var g_keep: [u32] = [0u32]
+
+trait Writer:
+    fn put(span: [u32]) -> i64
+
+trait Reader:
+    fn peek(span: [u32]) -> i64
+
+class Sw:
+    memo: [u32]
+    buf: [u32]
+
+    me write_rows(span: [u32], n: i64):
+        var i = 0
+        while i < n:
+            self.buf[i] = span[i]
+            i = i + 1
+
+    fn read_len(span: [u32]) -> i64:
+        span.len()
+
+    me keep_rows(span: [u32]):
+        self.buf = span
+
+    fn keep_global(span: [u32]) -> i64:
+        g_keep = span
+        1
+
+    fn pass_on(span: [u32]) -> i64:
+        self.read_len(span)
+
+    fn hand_back(span: [u32]) -> [u32]:
+        span
+
+class Tw:
+    n: i64
+
+impl Writer for Tw:
+    fn put(span: [u32]) -> i64:
+        g_keep = span
+        1
+
+impl Reader for Tw:
+    fn peek(span: [u32]) -> i64:
+        span.len()
+
+";
+
+/// `rt_array_free` count of the method or function whose MIR name ends
+/// with `suffix`, on the JIT lane.
+fn jit_method_frees(body: &str, suffix: &str) -> usize {
+    let source = format!("{METHOD_PRELUDE}{body}");
+    let mut parser = Parser::new(&source);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    let mir = lower_to_mir_jit(&hir_module).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("function *{suffix} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_free")))
+        .count()
+}
+
+#[test]
+fn releases_field_copy_lent_to_borrowing_me_method() {
+    let src = "fn fill(sw: Sw, n: i64):\n    val memo = sw.memo\n    sw.write_rows(memo, n)\n";
+    assert_eq!(jit_method_frees(src, "fill"), 1);
+    // Inside the class, through `self`, with a return after the call.
+    let src = "impl Sw:\n    me fill_self(n: i64) -> i64:\n        val memo = self.memo\n        if n > 0:\n            self.write_rows(memo, n)\n            return 1\n        0\n";
+    assert_eq!(jit_method_frees(src, "fill_self"), 2);
+}
+
+#[test]
+fn releases_literal_lent_to_borrowing_methods() {
+    let src = "fn f(sw: Sw, i: i64) -> i64:\n    val a: [u32] = [i as u32, 2u32]\n    sw.read_len(a) + sw.read_len(a)\n";
+    assert_eq!(jit_method_frees(src, "f"), 1);
+}
+
+#[test]
+fn keeps_array_lent_to_a_keeping_method() {
+    for call in [
+        "sw.keep_rows(memo)\n    0",
+        "sw.keep_global(memo)",
+        "sw.hand_back(memo).len()",
+        "tw.put(memo)",
+        "sw.read_len(memo) + sw.keep_global(memo)",
+        // A summarized body never passes a parameter on to a method.
+        "sw.pass_on(memo)",
+        // A direct `T.m(recv, ..)` call is not a confirmed method lend.
+        "Sw.read_len(sw, memo)",
+    ] {
+        let src = format!("fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    {call}\n");
+        assert_eq!(jit_method_frees(&src, "f"), 0, "must not release: {call}");
+    }
+}
+
+/// A concrete receiver binds a trait impl's method statically (lowering
+/// confirms the `MethodCallStatic`); a trait-typed receiver does not.
+#[test]
+fn trait_impl_method_lend_follows_its_dispatch() {
+    let concrete = "fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    tw.peek(memo)\n";
+    assert_eq!(jit_method_frees(concrete, "f"), 1);
+    let dynamic = "fn f(sw: Sw, rd: Reader) -> i64:\n    val memo = sw.memo\n    rd.peek(memo)\n";
+    assert_eq!(jit_method_frees(dynamic, "f"), 0);
 }

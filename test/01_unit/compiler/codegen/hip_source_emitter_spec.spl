@@ -1,0 +1,64 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, gpu, codegen, hip
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.{MirModule}
+use compiler.mir.mir_instructions.{MirFunction, MirBlock, MirOperand, MirInst, MirInstKind, MirTerminator, MirBinOp, BlockId}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, MirSignature, MirType, MirTypeKind}
+use plugins.backend_hip.hip_source_emitter.{hip_emit_kernel_module_v1}
+
+fn hip_fixture_module(axis: i64, target: text) -> MirModule:
+    val scalar = MirType(kind: MirTypeKind.F32)
+    val pointer = MirType.ptr(scalar, true)
+    val index = MirType(kind: MirTypeKind.U64)
+    val buffer = LocalId(id: 0)
+    val lane = LocalId(id: 1)
+    val address = LocalId(id: 2)
+    val value = LocalId(id: 3)
+    val locals = [
+        MirLocal(id: buffer, name: None, type_: pointer, kind: LocalKind.Arg(0), is_ghost: false),
+        MirLocal(id: lane, name: None, type_: index, kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: address, name: None, type_: pointer, kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: value, name: None, type_: scalar, kind: LocalKind.Temp, is_ghost: false)
+    ]
+    val entry = MirBlock(id: BlockId.entry(), label: None, instructions: [
+        MirInst(kind: MirInstKind.GpuGlobalId(lane, axis), span: None),
+        MirInst(kind: MirInstKind.GetElementPtr(address, MirOperand.copy(buffer), [MirOperand.copy(lane)]), span: None),
+        MirInst(kind: MirInstKind.Load(value, MirOperand.copy(address)), span: None),
+        MirInst(kind: MirInstKind.BinOp(value, MirBinOp.Add, MirOperand.copy(value), MirOperand.copy(value)), span: None),
+        MirInst(kind: MirInstKind.Store(MirOperand.copy(address), MirOperand.copy(value)), span: None)
+    ], terminator: MirTerminator.Ret(None))
+    val symbol = SymbolId(id: 1)
+    val kernel = MirFunction(symbol: symbol, name: "double_elements",
+        signature: MirSignature(params: [pointer], return_type: MirType.unit(), is_variadic: false),
+        locals: locals, blocks: [entry], entry_block: BlockId.entry(), span: Span.empty(),
+        generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: true, gpu_target: target, gpu_backend_order: target,
+        is_export_c: false, export_name: "",
+        has_fast_math: false)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[symbol] = kernel
+    MirModule(name: "hip_fixture", functions: functions, statics: {}, constants: {}, types: {})
+
+describe "HIP device source":
+    it "emits a flat-memory kernel with an exported launch name":
+        val result = hip_emit_kernel_module_v1(hip_fixture_module(1, "hip"))
+        expect(result.is_ok()).to_equal(true)
+        val source = result.unwrap()
+        expect(source).to_contain("extern \"C\" __global__ void double_elements(float* v0)")
+        expect(source).to_contain("blockIdx.y) * blockDim.y + threadIdx.y")
+        expect(source).to_contain("v2 = (v0) + (v1)")
+        expect(source).to_contain("v3 = *(v2)")
+        expect(source).to_contain("v3 = (v3) + (v3)")
+        expect(source).to_contain("*(v2) = v3")
+
+    it "rejects an invalid work item dimension":
+        val result = hip_emit_kernel_module_v1(hip_fixture_module(3, "hip"))
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("dimension must be 0, 1 or 2")
+
+    it "requires a kernel eligible for the HIP target":
+        val result = hip_emit_kernel_module_v1(hip_fixture_module(0, "cuda"))
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("requires a kernel with HIP target metadata")

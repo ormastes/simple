@@ -2,100 +2,346 @@
 #
 # SFFI pattern for Apple GPU compute + graphics via Metal.
 # Note: These require macOS/iOS with Metal-capable hardware.
+#
+# Routes dynamically through `build/sffi/libspl_metal.dylib` via
+# `spl_dlopen` / `spl_dlsym` / `spl_wffi_call_i64*` so native binaries have
+# zero link-time `rt_metal_*` dependencies when linking against `core-c-bootstrap`.
+
+use std.io_runtime.{env_get}
 
 # ============================================================================
-# Tier 1: Extern Declarations (Raw SFFI)
+# Tier 1: Dynamic SFFI & Core Runtime Externs
 # ============================================================================
 
-# Device
-@unsafe(reason: "raw Metal runtime initialization ABI", capabilities: [ffi])
-extern fn rt_metal_init() -> bool
-@unsafe(reason: "raw Metal runtime availability ABI", capabilities: [ffi])
-extern fn rt_metal_is_available() -> bool
-@unsafe(reason: "raw Metal device-count ABI; negative return is failure", capabilities: [ffi])
-extern fn rt_metal_device_count() -> i64
-@unsafe(reason: "raw Metal runtime-owned device-name text ABI", capabilities: [ffi])
-extern fn rt_metal_device_name(device: i64) -> text
-@unsafe(reason: "raw Metal device-memory count ABI; negative return is failure", capabilities: [ffi])
-extern fn rt_metal_device_memory(device: i64) -> i64
-@unsafe(reason: "raw Metal device-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_device(device: i64) -> i64
-@unsafe(reason: "raw Metal device-handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_device(device: i64) -> bool
-@unsafe(reason: "raw Metal runtime-owned device-identity text ABI", capabilities: [ffi])
-extern fn rt_metal_device_identity(device: i64) -> text
-@unsafe(reason: "raw Metal device-capability ABI", capabilities: [ffi])
-extern fn rt_metal_device_supports_metal3(device: i64) -> bool
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "bytes-in foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
 
-# Memory
-@unsafe(reason: "raw Metal device/buffer-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_alloc_buffer(device: i64, size: i64) -> i64
-@unsafe(reason: "raw Metal buffer-handle ABI", capabilities: [ffi])
-extern fn rt_metal_free_buffer(buffer: i64) -> bool
-@unsafe(reason: "raw Metal buffer and borrowed-array upload ABI; size must fit source", capabilities: [ffi])
-extern fn rt_metal_buffer_upload(buffer: i64, data: [u8], size: i64) -> bool
-@unsafe(reason: "raw Metal buffer and mutable-array download ABI; size must fit destination", capabilities: [ffi])
-extern fn rt_metal_buffer_download(data: [u8], buffer: i64, size: i64) -> bool
-
-# Compute
-@unsafe(reason: "raw Metal text and shader-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_compile_shader(device: i64, source: text) -> i64
-@unsafe(reason: "raw Metal path text and shader-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_load_library_file(device: i64, path: text) -> i64
-@unsafe(reason: "raw Metal byte-array and shader-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_load_library_bytes(device: i64, bytes: [u8]) -> i64
-@unsafe(reason: "raw Metal byte-array and shader-handle ABI; nonpositive return is failure", capabilities: [ffi])
+@unsafe(reason: "raw Metal byte-array and shader-handle ABI; runtime-owned dynload fallback", capabilities: [ffi])
 extern fn rt_metal_load_library_array(device: i64, bytes: [u8]) -> i64
 @unsafe(reason: "raw runtime-engine identity ABI", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
-@unsafe(reason: "raw Metal shader-handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_shader(shader: i64) -> bool
-@unsafe(reason: "raw Metal device/shader/pipeline-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_compute_pipeline(device: i64, shader: i64, entry: text) -> i64
-@unsafe(reason: "raw Metal pipeline-handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_pipeline(pipeline: i64) -> bool
-@unsafe(reason: "raw Metal encoder/pipeline dispatch ABI", capabilities: [ffi])
-extern fn rt_metal_dispatch_compute(encoder: i64, pipeline: i64, grid_x: i64, grid_y: i64, grid_z: i64, block_x: i64, block_y: i64, block_z: i64) -> bool
 
-# Graphics
-@unsafe(reason: "raw Metal device/shader/render-pipeline handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_render_pipeline(device: i64, vertex_fn: i64, fragment_fn: i64, pixel_format: i64) -> i64
-@unsafe(reason: "raw Metal render-pipeline handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_render_pipeline(pipeline: i64) -> bool
-@unsafe(reason: "raw Metal device/texture-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_texture(device: i64, width: i64, height: i64, format: i64) -> i64
-@unsafe(reason: "raw Metal texture-handle ABI", capabilities: [ffi])
-extern fn rt_metal_free_texture(texture: i64) -> bool
+@unsafe(reason: "raw host allocation ABI for parameter marshalling", capabilities: [ffi])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "raw host release ABI for parameter marshalling", capabilities: [ffi])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "raw host i32 store ABI for parameter marshalling", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+@unsafe(reason: "raw host i64 store ABI for parameter marshalling", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "raw host u8 store ABI for byte marshalling", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "raw host i64 read ABI for out-len marshalling", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
+@unsafe(reason: "raw host u8 read ABI for byte readback", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_u8(addr: i64, offset: i64) -> i64
+extern fn rt_text_to_bytes(s: text) -> [u8]
+extern fn rt_bytes_to_text(bytes: [u8]) -> text
+@unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
 
-# Command Queue
-@unsafe(reason: "raw Metal device/queue-handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_command_queue(device: i64) -> i64
-@unsafe(reason: "raw Metal queue-handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_command_queue(queue: i64) -> bool
-@unsafe(reason: "raw Metal queue/command-buffer handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_command_buffer(queue: i64) -> i64
-@unsafe(reason: "raw Metal command-buffer handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_command_buffer(cmd_buffer: i64) -> bool
-@unsafe(reason: "raw Metal command-buffer commit ABI", capabilities: [ffi])
-extern fn rt_metal_commit_command_buffer(cmd_buffer: i64) -> bool
-@unsafe(reason: "raw blocking Metal command-buffer completion ABI", capabilities: [ffi])
-extern fn rt_metal_wait_completed(cmd_buffer: i64) -> bool
-@unsafe(reason: "raw Metal command-buffer/encoder handle ABI; nonpositive return is failure", capabilities: [ffi])
-extern fn rt_metal_create_compute_encoder(cmd_buffer: i64) -> i64
-@unsafe(reason: "raw Metal encoder-handle ABI", capabilities: [ffi])
-extern fn rt_metal_end_compute_encoder(encoder: i64) -> bool
-@unsafe(reason: "raw Metal encoder-handle ABI", capabilities: [ffi])
-extern fn rt_metal_destroy_compute_encoder(encoder: i64) -> bool
-@unsafe(reason: "raw Metal encoder/buffer binding ABI", capabilities: [ffi])
-extern fn rt_metal_set_buffer(encoder: i64, buffer: i64, offset: i64, index: i64) -> bool
-@unsafe(reason: "raw Metal encoder and borrowed-byte-array binding ABI; length must fit source", capabilities: [ffi])
-extern fn rt_metal_set_bytes(encoder: i64, data: [u8], length: i64, index: i64) -> bool
-@unsafe(reason: "raw Metal runtime-owned error pointer ABI; null means no detail", capabilities: [ffi])
-extern fn rt_metal_get_last_error() -> i64
-@unsafe(reason: "raw nullable C-string pointer conversion ABI", capabilities: [ffi])
-extern fn rt_cstring_to_text(cstr: i64) -> text
-@unsafe(reason: "raw Metal pointer and batched compute-frame status ABI", capabilities: [ffi])
-extern fn rt_metal_run_compute_frame(queue: i64, pipeline: i64, buf0: i64, buf1: i64, params_ptr: i64, params_size: i64, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64) -> i64
+# ============================================================================
+# Cached SFFI Provider Table (libspl_metal.dylib)
+# ============================================================================
+
+var _metal_probe_attempted: bool = false
+var _metal_lib_handle: i64 = 0
+
+var _fp_init: i64 = 0
+var _fp_is_available: i64 = 0
+var _fp_device_count: i64 = 0
+var _fp_device_name_into: i64 = 0
+var _fp_device_memory: i64 = 0
+var _fp_create_device: i64 = 0
+var _fp_destroy_device: i64 = 0
+var _fp_device_identity_into: i64 = 0
+var _fp_device_supports_metal3: i64 = 0
+var _fp_alloc_buffer: i64 = 0
+var _fp_free_buffer: i64 = 0
+var _fp_buffer_upload_raw: i64 = 0
+var _fp_buffer_download_raw: i64 = 0
+var _fp_compile_shader_raw: i64 = 0
+var _fp_load_library_file_raw: i64 = 0
+var _fp_load_library_raw: i64 = 0
+var _fp_destroy_shader: i64 = 0
+var _fp_create_compute_pipeline_raw: i64 = 0
+var _fp_destroy_pipeline: i64 = 0
+var _fp_dispatch_compute: i64 = 0
+var _fp_create_render_pipeline: i64 = 0
+var _fp_destroy_render_pipeline: i64 = 0
+var _fp_create_texture: i64 = 0
+var _fp_free_texture: i64 = 0
+var _fp_create_command_queue: i64 = 0
+var _fp_destroy_command_queue: i64 = 0
+var _fp_create_command_buffer: i64 = 0
+var _fp_destroy_command_buffer: i64 = 0
+var _fp_commit_command_buffer: i64 = 0
+var _fp_wait_completed: i64 = 0
+var _fp_create_compute_encoder: i64 = 0
+var _fp_end_compute_encoder: i64 = 0
+var _fp_destroy_compute_encoder: i64 = 0
+var _fp_set_buffer: i64 = 0
+var _fp_set_bytes_raw: i64 = 0
+var _fp_get_last_error_into: i64 = 0
+var _fp_run_compute_frame_packed: i64 = 0
+
+fn _metal_lib_candidates() -> [text]:
+    var candidates: [text] = []
+    val spl_path = env_get("SIMPLE_SPL_METAL_PATH") ?? ""
+    if spl_path != "":
+        candidates.push(spl_path)
+    val prov_path = env_get("SIMPLE_METAL_PROVIDER_PATH") ?? ""
+    if prov_path != "":
+        candidates.push(prov_path)
+    candidates.push("build/sffi/libspl_metal.dylib")
+    candidates.push("@rpath/libspl_metal.dylib")
+    candidates.push("libspl_metal.dylib")
+    candidates
+
+fn _metal_resolve_sym(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    unsafe(capabilities: [ffi]):
+        spl_dlsym(handle, name)
+
+fn _metal_ensure_loaded() -> bool:
+    if _metal_lib_handle > 0:
+        return true
+    if _metal_probe_attempted:
+        return false
+    _metal_probe_attempted = true
+    val candidates = _metal_lib_candidates()
+    var handle: i64 = 0
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_avail = _metal_resolve_sym(h, "rt_metal_is_available")
+        val fp_cdev = _metal_resolve_sym(h, "rt_metal_create_device")
+        val fp_cshader = _metal_resolve_sym(h, "rt_metal_compile_shader_raw")
+        if fp_avail == 0 or fp_cdev == 0 or fp_cshader == 0:
+            unsafe(capabilities: [ffi]):
+                _ = spl_dlclose(h)
+            continue
+        _fp_is_available = fp_avail
+        _fp_create_device = fp_cdev
+        _fp_compile_shader_raw = fp_cshader
+        handle = h
+        break
+    if handle <= 0:
+        return false
+    _fp_init = _metal_resolve_sym(handle, "rt_metal_init")
+    _fp_device_count = _metal_resolve_sym(handle, "rt_metal_device_count")
+    _fp_device_name_into = _metal_resolve_sym(handle, "spl_metal_device_name_into")
+    _fp_device_memory = _metal_resolve_sym(handle, "rt_metal_device_memory")
+    _fp_destroy_device = _metal_resolve_sym(handle, "rt_metal_destroy_device")
+    _fp_device_identity_into = _metal_resolve_sym(handle, "spl_metal_device_identity_into")
+    _fp_device_supports_metal3 = _metal_resolve_sym(handle, "rt_metal_device_supports_metal3")
+    _fp_alloc_buffer = _metal_resolve_sym(handle, "rt_metal_alloc_buffer")
+    _fp_free_buffer = _metal_resolve_sym(handle, "rt_metal_free_buffer")
+    _fp_buffer_upload_raw = _metal_resolve_sym(handle, "rt_metal_buffer_upload_raw")
+    _fp_buffer_download_raw = _metal_resolve_sym(handle, "rt_metal_buffer_download_raw")
+    _fp_load_library_file_raw = _metal_resolve_sym(handle, "spl_metal_load_library_file_raw")
+    _fp_load_library_raw = _metal_resolve_sym(handle, "rt_metal_load_library_raw")
+    if _fp_load_library_raw == 0:
+        _fp_load_library_raw = _metal_resolve_sym(handle, "rt_metal_load_library_bytes_raw")
+    _fp_destroy_shader = _metal_resolve_sym(handle, "rt_metal_destroy_shader")
+    _fp_create_compute_pipeline_raw = _metal_resolve_sym(handle, "rt_metal_create_compute_pipeline_raw")
+    _fp_destroy_pipeline = _metal_resolve_sym(handle, "rt_metal_destroy_pipeline")
+    _fp_dispatch_compute = _metal_resolve_sym(handle, "rt_metal_dispatch_compute")
+    _fp_create_render_pipeline = _metal_resolve_sym(handle, "rt_metal_create_render_pipeline")
+    _fp_destroy_render_pipeline = _metal_resolve_sym(handle, "rt_metal_destroy_render_pipeline")
+    _fp_create_texture = _metal_resolve_sym(handle, "rt_metal_create_texture")
+    _fp_free_texture = _metal_resolve_sym(handle, "rt_metal_free_texture")
+    _fp_create_command_queue = _metal_resolve_sym(handle, "rt_metal_create_command_queue")
+    _fp_destroy_command_queue = _metal_resolve_sym(handle, "rt_metal_destroy_command_queue")
+    _fp_create_command_buffer = _metal_resolve_sym(handle, "rt_metal_create_command_buffer")
+    _fp_destroy_command_buffer = _metal_resolve_sym(handle, "rt_metal_destroy_command_buffer")
+    _fp_commit_command_buffer = _metal_resolve_sym(handle, "rt_metal_commit_command_buffer")
+    _fp_wait_completed = _metal_resolve_sym(handle, "rt_metal_wait_completed")
+    _fp_create_compute_encoder = _metal_resolve_sym(handle, "rt_metal_create_compute_encoder")
+    _fp_end_compute_encoder = _metal_resolve_sym(handle, "rt_metal_end_compute_encoder")
+    _fp_destroy_compute_encoder = _metal_resolve_sym(handle, "rt_metal_destroy_compute_encoder")
+    _fp_set_buffer = _metal_resolve_sym(handle, "rt_metal_set_buffer")
+    _fp_set_bytes_raw = _metal_resolve_sym(handle, "rt_metal_set_bytes_raw")
+    _fp_get_last_error_into = _metal_resolve_sym(handle, "spl_metal_get_last_error_into")
+    _fp_run_compute_frame_packed = _metal_resolve_sym(handle, "spl_metal_run_compute_frame_packed")
+    _metal_lib_handle = handle
+    true
+
+val _FP_INIT: i64 = 1
+val _FP_IS_AVAILABLE: i64 = 2
+val _FP_DEVICE_COUNT: i64 = 3
+val _FP_DEVICE_NAME_INTO: i64 = 4
+val _FP_DEVICE_MEMORY: i64 = 5
+val _FP_CREATE_DEVICE: i64 = 6
+val _FP_DESTROY_DEVICE: i64 = 7
+val _FP_DEVICE_IDENTITY_INTO: i64 = 8
+val _FP_DEVICE_SUPPORTS_METAL3: i64 = 9
+val _FP_ALLOC_BUFFER: i64 = 10
+val _FP_FREE_BUFFER: i64 = 11
+val _FP_BUFFER_UPLOAD_RAW: i64 = 12
+val _FP_BUFFER_DOWNLOAD_RAW: i64 = 13
+val _FP_COMPILE_SHADER_RAW: i64 = 14
+val _FP_LOAD_LIBRARY_FILE_RAW: i64 = 15
+val _FP_LOAD_LIBRARY_RAW: i64 = 16
+val _FP_DESTROY_SHADER: i64 = 17
+val _FP_CREATE_COMPUTE_PIPELINE_RAW: i64 = 18
+val _FP_DESTROY_PIPELINE: i64 = 19
+val _FP_DISPATCH_COMPUTE: i64 = 20
+val _FP_CREATE_RENDER_PIPELINE: i64 = 21
+val _FP_DESTROY_RENDER_PIPELINE: i64 = 22
+val _FP_CREATE_TEXTURE: i64 = 23
+val _FP_FREE_TEXTURE: i64 = 24
+val _FP_CREATE_COMMAND_QUEUE: i64 = 25
+val _FP_DESTROY_COMMAND_QUEUE: i64 = 26
+val _FP_CREATE_COMMAND_BUFFER: i64 = 27
+val _FP_DESTROY_COMMAND_BUFFER: i64 = 28
+val _FP_COMMIT_COMMAND_BUFFER: i64 = 29
+val _FP_WAIT_COMPLETED: i64 = 30
+val _FP_CREATE_COMPUTE_ENCODER: i64 = 31
+val _FP_END_COMPUTE_ENCODER: i64 = 32
+val _FP_DESTROY_COMPUTE_ENCODER: i64 = 33
+val _FP_SET_BUFFER: i64 = 34
+val _FP_SET_BYTES_RAW: i64 = 35
+val _FP_GET_LAST_ERROR_INTO: i64 = 36
+val _FP_RUN_COMPUTE_FRAME_PACKED: i64 = 37
+
+fn _metal_slot_fp(slot: i64) -> i64:
+    if not _metal_ensure_loaded():
+        return 0
+    if slot == _FP_INIT: return _fp_init
+    if slot == _FP_IS_AVAILABLE: return _fp_is_available
+    if slot == _FP_DEVICE_COUNT: return _fp_device_count
+    if slot == _FP_DEVICE_NAME_INTO: return _fp_device_name_into
+    if slot == _FP_DEVICE_MEMORY: return _fp_device_memory
+    if slot == _FP_CREATE_DEVICE: return _fp_create_device
+    if slot == _FP_DESTROY_DEVICE: return _fp_destroy_device
+    if slot == _FP_DEVICE_IDENTITY_INTO: return _fp_device_identity_into
+    if slot == _FP_DEVICE_SUPPORTS_METAL3: return _fp_device_supports_metal3
+    if slot == _FP_ALLOC_BUFFER: return _fp_alloc_buffer
+    if slot == _FP_FREE_BUFFER: return _fp_free_buffer
+    if slot == _FP_BUFFER_UPLOAD_RAW: return _fp_buffer_upload_raw
+    if slot == _FP_BUFFER_DOWNLOAD_RAW: return _fp_buffer_download_raw
+    if slot == _FP_COMPILE_SHADER_RAW: return _fp_compile_shader_raw
+    if slot == _FP_LOAD_LIBRARY_FILE_RAW: return _fp_load_library_file_raw
+    if slot == _FP_LOAD_LIBRARY_RAW: return _fp_load_library_raw
+    if slot == _FP_DESTROY_SHADER: return _fp_destroy_shader
+    if slot == _FP_CREATE_COMPUTE_PIPELINE_RAW: return _fp_create_compute_pipeline_raw
+    if slot == _FP_DESTROY_PIPELINE: return _fp_destroy_pipeline
+    if slot == _FP_DISPATCH_COMPUTE: return _fp_dispatch_compute
+    if slot == _FP_CREATE_RENDER_PIPELINE: return _fp_create_render_pipeline
+    if slot == _FP_DESTROY_RENDER_PIPELINE: return _fp_destroy_render_pipeline
+    if slot == _FP_CREATE_TEXTURE: return _fp_create_texture
+    if slot == _FP_FREE_TEXTURE: return _fp_free_texture
+    if slot == _FP_CREATE_COMMAND_QUEUE: return _fp_create_command_queue
+    if slot == _FP_DESTROY_COMMAND_QUEUE: return _fp_destroy_command_queue
+    if slot == _FP_CREATE_COMMAND_BUFFER: return _fp_create_command_buffer
+    if slot == _FP_DESTROY_COMMAND_BUFFER: return _fp_destroy_command_buffer
+    if slot == _FP_COMMIT_COMMAND_BUFFER: return _fp_commit_command_buffer
+    if slot == _FP_WAIT_COMPLETED: return _fp_wait_completed
+    if slot == _FP_CREATE_COMPUTE_ENCODER: return _fp_create_compute_encoder
+    if slot == _FP_END_COMPUTE_ENCODER: return _fp_end_compute_encoder
+    if slot == _FP_DESTROY_COMPUTE_ENCODER: return _fp_destroy_compute_encoder
+    if slot == _FP_SET_BUFFER: return _fp_set_buffer
+    if slot == _FP_SET_BYTES_RAW: return _fp_set_bytes_raw
+    if slot == _FP_GET_LAST_ERROR_INTO: return _fp_get_last_error_into
+    if slot == _FP_RUN_COMPUTE_FRAME_PACKED: return _fp_run_compute_frame_packed
+    0
+
+fn _metal_call0(slot: i64) -> i64:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [], 0)
+
+fn _metal_call1(slot: i64, a0: i64) -> i64:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0], 1)
+
+fn _metal_call2(slot: i64, a0: i64, a1: i64) -> i64:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1], 2)
+
+fn _metal_call3(slot: i64, a0: i64, a1: i64, a2: i64) -> i64:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2], 3)
+
+fn _metal_call4(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3], 4)
+
+fn _metal_read_text_into(slot: i64, has_arg: bool, arg0: i64, cap: i64) -> text:
+    val fptr = _metal_slot_fp(slot)
+    if fptr == 0 or cap <= 0:
+        return ""
+    val out_len_ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(8)
+    if out_len_ptr == 0:
+        return ""
+    val buf_ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(cap)
+    if buf_ptr == 0:
+        unsafe(capabilities: [ffi]):
+            rt_free(out_len_ptr)
+        return ""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i64(out_len_ptr, 0, 0)
+    val ok = if has_arg:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_call_i64(fptr, [arg0, buf_ptr, cap, out_len_ptr], 4)
+    else:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_call_i64(fptr, [buf_ptr, cap, out_len_ptr], 3)
+    var out = ""
+    if ok != 0:
+        val actual = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_read_i64(out_len_ptr, 0)
+        val n = if actual < 0: 0 elif actual > cap: cap else: actual
+        if n > 0:
+            val bytes = unsafe(capabilities: [ffi, raw_ptr]):
+                rt_bytes_from_raw(buf_ptr, n)
+            out = rt_bytes_to_text(bytes)
+    unsafe(capabilities: [ffi]):
+        rt_free(buf_ptr)
+        rt_free(out_len_ptr)
+    out
+
+fn _metal_alloc_copy_u8(data: [u8], size: i64) -> i64:
+    if size <= 0 or data.len() < size:
+        return 0
+    val ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(size)
+    if ptr == 0:
+        return 0
+    var i: i64 = 0
+    while i < size:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, data[i].to_i64())
+        i = i + 1
+    ptr
 
 # Deferred submission ownership. A failed wait can mean a terminal Metal error
 # or an invalid/unknown registry handle. rt_metal_wait_completed blocks for a
@@ -120,15 +366,15 @@ fn metal_sffi_quarantine_submission(command: i64, encoder: i64, source: i64, fra
 # was never submitted through the Metal API. Reclaim every still-known local
 # dependency immediately; this state must never enter the completion quarantine.
 fn metal_sffi_release_uncommitted_submission(command: i64, encoder: i64, source: i64):
-    unsafe(capabilities: [ffi]):
-        if encoder > 0:
-            rt_metal_destroy_compute_encoder(encoder)
-        if command > 0:
-            rt_metal_destroy_command_buffer(command)
-        if source > 0:
-            rt_metal_free_buffer(source)
+    if encoder > 0:
+        _ = _metal_call1(_FP_DESTROY_COMPUTE_ENCODER, encoder)
+    if command > 0:
+        _ = _metal_call1(_FP_DESTROY_COMMAND_BUFFER, command)
+    if source > 0:
+        _ = _metal_call1(_FP_FREE_BUFFER, source)
 
-fn metal_sffi_quarantine_release_proven(wait_succeeded: bool, existing_command_released_after_wait: bool) -> bool:
+# @allow(primitive_api): pure boolean predicate over wait and registry release states
+pub fn metal_sffi_quarantine_release_proven(wait_succeeded: bool, existing_command_released_after_wait: bool) -> bool:
     wait_succeeded or existing_command_released_after_wait
 
 fn metal_sffi_reap_submission_quarantine() -> bool:
@@ -142,19 +388,15 @@ fn metal_sffi_reap_submission_quarantine() -> bool:
         val encoder = _metal_quarantine_encoders[i]
         val source = _metal_quarantine_sources[i]
         val framebuffer = _metal_quarantine_framebuffers[i]
-        var wait_succeeded = false
-        var existing_command_released_after_wait = false
-        unsafe(capabilities: [ffi]):
-            wait_succeeded = rt_metal_wait_completed(command)
-            existing_command_released_after_wait = rt_metal_destroy_command_buffer(command)
+        val wait_succeeded = _metal_call1(_FP_WAIT_COMPLETED, command) != 0
+        val existing_command_released_after_wait = _metal_call1(_FP_DESTROY_COMMAND_BUFFER, command) != 0
         if metal_sffi_quarantine_release_proven(wait_succeeded, existing_command_released_after_wait):
-            unsafe(capabilities: [ffi]):
-                if encoder > 0:
-                    rt_metal_destroy_compute_encoder(encoder)
-                if source > 0:
-                    rt_metal_free_buffer(source)
-                if framebuffer > 0:
-                    rt_metal_free_buffer(framebuffer)
+            if encoder > 0:
+                _ = _metal_call1(_FP_DESTROY_COMPUTE_ENCODER, encoder)
+            if source > 0:
+                _ = _metal_call1(_FP_FREE_BUFFER, source)
+            if framebuffer > 0:
+                _ = _metal_call1(_FP_FREE_BUFFER, framebuffer)
         else:
             keep_commands.push(command)
             keep_encoders.push(encoder)
@@ -172,16 +414,13 @@ fn metal_sffi_reap_submission_quarantine() -> bool:
 # ============================================================================
 
 fn metal_available() -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_metal_is_available()
+    _metal_call0(_FP_IS_AVAILABLE) != 0
 
 fn metal_init() -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_metal_init()
+    _metal_call0(_FP_INIT) != 0
 
 fn metal_device_count() -> i64:
-    unsafe(capabilities: [ffi]):
-        rt_metal_device_count()
+    _metal_call0(_FP_DEVICE_COUNT)
 
 struct MetalDeviceInfo:
     id: i64
@@ -189,11 +428,8 @@ struct MetalDeviceInfo:
     total_memory: i64
 
 fn metal_device_info(id: i64) -> MetalDeviceInfo:
-    var name = ""
-    var total_memory: i64 = -1
-    unsafe(capabilities: [ffi]):
-        name = rt_metal_device_name(id)
-        total_memory = rt_metal_device_memory(id)
+    val name = _metal_read_text_into(_FP_DEVICE_NAME_INTO, true, id, 512)
+    val total_memory = if _metal_ensure_loaded(): _metal_call1(_FP_DEVICE_MEMORY, id) else: -1
     MetalDeviceInfo(id: id, name: name, total_memory: total_memory)
 
 struct MetalDevice:
@@ -202,15 +438,12 @@ struct MetalDevice:
     is_valid: bool
 
 fn metal_create_device(id: i64) -> MetalDevice:
-    var handle: i64 = 0
-    unsafe(capabilities: [ffi]):
-        handle = rt_metal_create_device(id)
+    val handle = _metal_call1(_FP_CREATE_DEVICE, id)
     MetalDevice(handle: handle, id: id, is_valid: handle > 0)
 
 fn metal_destroy_device(device: MetalDevice) -> bool:
     if device.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_device(device.handle)
+        _metal_call1(_FP_DESTROY_DEVICE, device.handle) != 0
     else:
         false
 
@@ -223,15 +456,12 @@ fn metal_alloc_buffer(device: MetalDevice, size: i64) -> MetalBuffer:
     if not device.is_valid or size <= 0:
         MetalBuffer(handle: 0, size: size, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_alloc_buffer(device.handle, size)
+        val handle = _metal_call2(_FP_ALLOC_BUFFER, device.handle, size)
         MetalBuffer(handle: handle, size: size, is_valid: handle > 0)
 
 fn metal_free_buffer(buf: MetalBuffer) -> bool:
     if buf.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_free_buffer(buf.handle)
+        _metal_call1(_FP_FREE_BUFFER, buf.handle) != 0
     else:
         false
 
@@ -239,15 +469,13 @@ fn metal_upload(buf: MetalBuffer, data: [u8]) -> bool:
     if not buf.is_valid or data.len() > buf.size:
         false
     else:
-        unsafe(capabilities: [ffi]):
-            rt_metal_buffer_upload(buf.handle, data, data.len())
+        metal_sffi_buffer_upload(buf.handle, data, data.len())
 
 fn metal_download(data: [u8], buf: MetalBuffer) -> bool:
     if not buf.is_valid or data.len() > buf.size:
         false
     else:
-        unsafe(capabilities: [ffi]):
-            rt_metal_buffer_download(data, buf.handle, data.len())
+        metal_sffi_buffer_download(data, buf.handle, data.len())
 
 struct MetalShader:
     handle: i64
@@ -257,15 +485,12 @@ fn metal_compile_shader(device: MetalDevice, source: text) -> MetalShader:
     if not device.is_valid:
         MetalShader(handle: 0, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_compile_shader(device.handle, source)
+        val handle = metal_sffi_compile_shader(device.handle, source)
         MetalShader(handle: handle, is_valid: handle > 0)
 
 fn metal_destroy_shader(shader: MetalShader) -> bool:
     if shader.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_shader(shader.handle)
+        metal_sffi_destroy_shader(shader.handle)
     else:
         false
 
@@ -277,15 +502,12 @@ fn metal_create_compute_pipeline(device: MetalDevice, shader: MetalShader, entry
     if not device.is_valid or not shader.is_valid:
         MetalComputePipeline(handle: 0, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_create_compute_pipeline(device.handle, shader.handle, entry)
+        val handle = metal_sffi_create_compute_pipeline(device.handle, shader.handle, entry)
         MetalComputePipeline(handle: handle, is_valid: handle > 0)
 
 fn metal_destroy_pipeline(pipe: MetalComputePipeline) -> bool:
     if pipe.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_pipeline(pipe.handle)
+        metal_sffi_destroy_pipeline(pipe.handle)
     else:
         false
 
@@ -298,15 +520,12 @@ fn metal_create_render_pipeline(device: MetalDevice, vertex_fn: MetalShader, fra
     if not device.is_valid or not vertex_fn.is_valid or not fragment_fn.is_valid:
         MetalRenderPipeline(handle: 0, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_create_render_pipeline(device.handle, vertex_fn.handle, fragment_fn.handle, pixel_format)
+        val handle = _metal_call4(_FP_CREATE_RENDER_PIPELINE, device.handle, vertex_fn.handle, fragment_fn.handle, pixel_format)
         MetalRenderPipeline(handle: handle, is_valid: handle > 0)
 
 fn metal_destroy_render_pipeline(pipe: MetalRenderPipeline) -> bool:
     if pipe.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_render_pipeline(pipe.handle)
+        _metal_call1(_FP_DESTROY_RENDER_PIPELINE, pipe.handle) != 0
     else:
         false
 
@@ -321,15 +540,12 @@ fn metal_create_texture(device: MetalDevice, width: i64, height: i64, format: i6
     if not device.is_valid or width <= 0 or height <= 0:
         MetalTexture(handle: 0, width: width, height: height, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_create_texture(device.handle, width, height, format)
+        val handle = _metal_call4(_FP_CREATE_TEXTURE, device.handle, width, height, format)
         MetalTexture(handle: handle, width: width, height: height, is_valid: handle > 0)
 
 fn metal_free_texture(tex: MetalTexture) -> bool:
     if tex.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_free_texture(tex.handle)
+        _metal_call1(_FP_FREE_TEXTURE, tex.handle) != 0
     else:
         false
 
@@ -341,15 +557,12 @@ fn metal_create_command_queue(device: MetalDevice) -> MetalCommandQueue:
     if not device.is_valid:
         MetalCommandQueue(handle: 0, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_create_command_queue(device.handle)
+        val handle = metal_sffi_create_command_queue(device.handle)
         MetalCommandQueue(handle: handle, is_valid: handle > 0)
 
 fn metal_destroy_command_queue(queue: MetalCommandQueue) -> bool:
     if queue.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_command_queue(queue.handle)
+        metal_sffi_destroy_command_queue(queue.handle)
     else:
         false
 
@@ -361,175 +574,253 @@ fn metal_create_command_buffer(queue: MetalCommandQueue) -> MetalCommandBuffer:
     if not queue.is_valid:
         MetalCommandBuffer(handle: 0, is_valid: false)
     else:
-        var handle: i64 = 0
-        unsafe(capabilities: [ffi]):
-            handle = rt_metal_create_command_buffer(queue.handle)
+        val handle = metal_sffi_create_command_buffer(queue.handle)
         MetalCommandBuffer(handle: handle, is_valid: handle > 0)
 
 fn metal_destroy_command_buffer(cmd: MetalCommandBuffer) -> bool:
     if cmd.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_destroy_command_buffer(cmd.handle)
+        metal_sffi_destroy_command_buffer(cmd.handle)
     else:
         false
 
 fn metal_commit(cmd: MetalCommandBuffer) -> bool:
     if cmd.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_commit_command_buffer(cmd.handle)
+        metal_sffi_commit_command_buffer(cmd.handle)
     else:
         false
 
 fn metal_wait(cmd: MetalCommandBuffer) -> bool:
     if cmd.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_metal_wait_completed(cmd.handle)
+        metal_sffi_wait_completed(cmd.handle)
     else:
         false
 
 @unsafe(reason: "raw Metal initialization facade", capabilities: [ffi])
 fn metal_sffi_init() -> bool:
-    rt_metal_init()
+    _metal_call0(_FP_INIT) != 0
 
 @unsafe(reason: "raw Metal availability facade", capabilities: [ffi])
 fn metal_sffi_is_available() -> bool:
-    rt_metal_is_available()
+    _metal_call0(_FP_IS_AVAILABLE) != 0
 
 @unsafe(reason: "raw Metal device-count facade", capabilities: [ffi])
 fn metal_sffi_device_count() -> i64:
-    rt_metal_device_count()
+    _metal_call0(_FP_DEVICE_COUNT)
 
 @unsafe(reason: "raw Metal device-handle facade", capabilities: [ffi])
 fn metal_sffi_create_device(device_id: i64) -> i64:
-    rt_metal_create_device(device_id)
+    _metal_call1(_FP_CREATE_DEVICE, device_id)
 
 @unsafe(reason: "raw Metal device identity facade", capabilities: [ffi])
 fn metal_sffi_device_registry_identity(device: i64) -> text:
     if device <= 0:
         return ""
-    rt_metal_device_identity(device)
+    _metal_read_text_into(_FP_DEVICE_IDENTITY_INTO, true, device, 64)
 
 @unsafe(reason: "raw Metal device-capability facade", capabilities: [ffi])
 fn metal_sffi_device_supports_metal3(device: i64) -> bool:
     if device <= 0:
         return false
-    rt_metal_device_supports_metal3(device)
+    _metal_call1(_FP_DEVICE_SUPPORTS_METAL3, device) != 0
 
 @unsafe(reason: "raw Metal device release facade", capabilities: [ffi])
 fn metal_sffi_destroy_device(device: i64) -> bool:
-    rt_metal_destroy_device(device)
+    _metal_call1(_FP_DESTROY_DEVICE, device) != 0
 
 @unsafe(reason: "raw Metal buffer allocation facade", capabilities: [ffi])
 fn metal_sffi_alloc_buffer(device: i64, size: i64) -> i64:
-    rt_metal_alloc_buffer(device, size)
+    _metal_call2(_FP_ALLOC_BUFFER, device, size)
 
 @unsafe(reason: "raw Metal buffer release facade", capabilities: [ffi])
 fn metal_sffi_free_buffer(buffer: i64) -> bool:
-    rt_metal_free_buffer(buffer)
+    _metal_call1(_FP_FREE_BUFFER, buffer) != 0
 
 @unsafe(reason: "raw Metal source compilation facade", capabilities: [ffi])
 fn metal_sffi_compile_shader(device: i64, source: text) -> i64:
-    rt_metal_compile_shader(device, source)
+    val fptr = _metal_slot_fp(_FP_COMPILE_SHADER_RAW)
+    if fptr == 0:
+        return 0
+    val src_bytes = rt_text_to_bytes(source)
+    if src_bytes.len() == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64_with_bytes(fptr, [device], src_bytes, 0, src_bytes.len(), [])
 
 @unsafe(reason: "raw Metal library-file facade", capabilities: [ffi])
 fn metal_sffi_load_library_file(device: i64, path: text) -> i64:
-    rt_metal_load_library_file(device, path)
+    val fptr = _metal_slot_fp(_FP_LOAD_LIBRARY_FILE_RAW)
+    if fptr == 0:
+        return 0
+    val path_bytes = rt_text_to_bytes(path)
+    if path_bytes.len() == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64_with_bytes(fptr, [device], path_bytes, 0, path_bytes.len(), [])
 
 @unsafe(reason: "raw Metal library-byte facade and runtime-specific ABI selection", capabilities: [ffi])
 fn metal_sffi_load_library_bytes(device: i64, bytes: [u8]) -> i64:
     if bytes.len() == 0:
         return 0
+    if _metal_ensure_loaded() and _fp_load_library_raw != 0:
+        val n = bytes.len()
+        val ptr = _metal_alloc_copy_u8(bytes, n)
+        if ptr == 0:
+            return 0
+        val res = _metal_call3(_FP_LOAD_LIBRARY_RAW, device, ptr, n)
+        unsafe(capabilities: [ffi]):
+            rt_free(ptr)
+        return res
     if rt_is_interpreter_runtime():
-        return rt_metal_load_library_bytes(device, bytes)
+        return rt_metal_load_library_array(device, bytes)
     rt_metal_load_library_array(device, bytes)
 
 @unsafe(reason: "raw Metal shader release facade", capabilities: [ffi])
 fn metal_sffi_destroy_shader(shader: i64) -> bool:
-    rt_metal_destroy_shader(shader)
+    _metal_call1(_FP_DESTROY_SHADER, shader) != 0
 
 @unsafe(reason: "raw Metal compute-pipeline facade", capabilities: [ffi])
 fn metal_sffi_create_compute_pipeline(device: i64, shader: i64, entry: text) -> i64:
-    rt_metal_create_compute_pipeline(device, shader, entry)
+    val fptr = _metal_slot_fp(_FP_CREATE_COMPUTE_PIPELINE_RAW)
+    if fptr == 0:
+        return 0
+    val entry_bytes = rt_text_to_bytes(entry)
+    if entry_bytes.len() == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64_with_bytes(fptr, [device, shader], entry_bytes, 0, entry_bytes.len(), [])
 
 @unsafe(reason: "raw Metal pipeline release facade", capabilities: [ffi])
 fn metal_sffi_destroy_pipeline(pipeline: i64) -> bool:
-    rt_metal_destroy_pipeline(pipeline)
+    _metal_call1(_FP_DESTROY_PIPELINE, pipeline) != 0
 
 @unsafe(reason: "raw Metal command-queue facade", capabilities: [ffi])
 fn metal_sffi_create_command_queue(device: i64) -> i64:
-    rt_metal_create_command_queue(device)
+    _metal_call1(_FP_CREATE_COMMAND_QUEUE, device)
 
 @unsafe(reason: "raw Metal command-queue release facade", capabilities: [ffi])
 fn metal_sffi_destroy_command_queue(queue: i64) -> bool:
-    rt_metal_destroy_command_queue(queue)
+    _metal_call1(_FP_DESTROY_COMMAND_QUEUE, queue) != 0
 
 @unsafe(reason: "raw Metal command-buffer facade", capabilities: [ffi])
 fn metal_sffi_create_command_buffer(queue: i64) -> i64:
-    rt_metal_create_command_buffer(queue)
+    _metal_call1(_FP_CREATE_COMMAND_BUFFER, queue)
 
 @unsafe(reason: "raw Metal command-buffer release facade", capabilities: [ffi])
 fn metal_sffi_destroy_command_buffer(cmd_buffer: i64) -> bool:
-    rt_metal_destroy_command_buffer(cmd_buffer)
+    _metal_call1(_FP_DESTROY_COMMAND_BUFFER, cmd_buffer) != 0
 
 @unsafe(reason: "raw Metal command submission facade", capabilities: [ffi])
 fn metal_sffi_commit_command_buffer(cmd_buffer: i64) -> bool:
-    rt_metal_commit_command_buffer(cmd_buffer)
+    _metal_call1(_FP_COMMIT_COMMAND_BUFFER, cmd_buffer) != 0
 
 @unsafe(reason: "raw blocking Metal completion facade", capabilities: [ffi])
 fn metal_sffi_wait_completed(cmd_buffer: i64) -> bool:
-    rt_metal_wait_completed(cmd_buffer)
+    _metal_call1(_FP_WAIT_COMPLETED, cmd_buffer) != 0
 
 @unsafe(reason: "raw Metal compute-dispatch facade", capabilities: [ffi])
 fn metal_sffi_dispatch_compute(encoder: i64, pipeline: i64, grid_x: i64, grid_y: i64, grid_z: i64, block_x: i64, block_y: i64, block_z: i64) -> bool:
-    rt_metal_dispatch_compute(encoder, pipeline, grid_x, grid_y, grid_z, block_x, block_y, block_z)
+    val fptr = _metal_slot_fp(_FP_DISPATCH_COMPUTE)
+    if fptr == 0:
+        return false
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [encoder, pipeline, grid_x, grid_y, grid_z, block_x, block_y, block_z], 8)
+    rc != 0
 
 @unsafe(reason: "raw Metal encoder facade", capabilities: [ffi])
 fn metal_sffi_create_compute_encoder(cmd_buffer: i64) -> i64:
-    rt_metal_create_compute_encoder(cmd_buffer)
+    _metal_call1(_FP_CREATE_COMPUTE_ENCODER, cmd_buffer)
 
 @unsafe(reason: "raw Metal encoder finalization facade", capabilities: [ffi])
 fn metal_sffi_end_compute_encoder(encoder: i64) -> bool:
-    rt_metal_end_compute_encoder(encoder)
+    _metal_call1(_FP_END_COMPUTE_ENCODER, encoder) != 0
 
 @unsafe(reason: "raw Metal encoder release facade", capabilities: [ffi])
 fn metal_sffi_destroy_compute_encoder(encoder: i64) -> bool:
-    rt_metal_destroy_compute_encoder(encoder)
+    _metal_call1(_FP_DESTROY_COMPUTE_ENCODER, encoder) != 0
 
 @unsafe(reason: "raw Metal buffer-binding facade", capabilities: [ffi])
 fn metal_sffi_set_buffer(encoder: i64, buffer: i64, offset: i64, index: i64) -> bool:
-    rt_metal_set_buffer(encoder, buffer, offset, index)
+    _metal_call4(_FP_SET_BUFFER, encoder, buffer, offset, index) != 0
 
 @unsafe(reason: "raw Metal byte-binding facade", capabilities: [ffi])
 fn metal_sffi_set_bytes(encoder: i64, data: [u8], length: i64, index: i64) -> bool:
-    rt_metal_set_bytes(encoder, data, length, index)
+    if length < 0 or data.len() < length:
+        return false
+    if length == 0:
+        return _metal_call4(_FP_SET_BYTES_RAW, encoder, 0, 0, index) != 0
+    val ptr = _metal_alloc_copy_u8(data, length)
+    if ptr == 0:
+        return false
+    val res = _metal_call4(_FP_SET_BYTES_RAW, encoder, ptr, length, index)
+    unsafe(capabilities: [ffi]):
+        rt_free(ptr)
+    res != 0
+
+@unsafe(reason: "raw Metal pointer byte-binding facade", capabilities: [ffi, raw_ptr])
+pub fn metal_sffi_set_bytes_ptr_raw(encoder: i64, data_ptr: i64, length: i64, index: i64) -> i64:
+    _metal_call4(_FP_SET_BYTES_RAW, encoder, data_ptr, length, index)
 
 @unsafe(reason: "raw Metal buffer-download facade", capabilities: [ffi])
 fn metal_sffi_buffer_download(data: [u8], buffer: i64, size: i64) -> bool:
-    rt_metal_buffer_download(data, buffer, size)
+    if size < 0 or data.len() < size:
+        return false
+    if size == 0:
+        return true
+    val ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(size)
+    if ptr == 0:
+        return false
+    val ok = _metal_call3(_FP_BUFFER_DOWNLOAD_RAW, ptr, buffer, size) != 0
+    if ok:
+        var i: i64 = 0
+        while i < size:
+            val b = unsafe(capabilities: [ffi, raw_ptr]):
+                rt_ptr_read_u8(ptr, i)
+            data[i] = b as u8
+            i = i + 1
+    unsafe(capabilities: [ffi]):
+        rt_free(ptr)
+    ok
+
+@unsafe(reason: "raw Metal pointer buffer-download facade", capabilities: [ffi, raw_ptr])
+fn metal_sffi_buffer_download_ptr_raw(data_ptr: i64, buffer: i64, size: i64) -> i64:
+    _metal_call3(_FP_BUFFER_DOWNLOAD_RAW, data_ptr, buffer, size)
 
 @unsafe(reason: "raw Metal buffer-upload facade", capabilities: [ffi])
 fn metal_sffi_buffer_upload(buffer: i64, data: [u8], size: i64) -> bool:
-    rt_metal_buffer_upload(buffer, data, size)
+    if size < 0 or data.len() < size:
+        return false
+    if size == 0:
+        return true
+    val ptr = _metal_alloc_copy_u8(data, size)
+    if ptr == 0:
+        return false
+    val res = _metal_call3(_FP_BUFFER_UPLOAD_RAW, buffer, ptr, size)
+    unsafe(capabilities: [ffi]):
+        rt_free(ptr)
+    res != 0
 
-@unsafe(reason: "raw host allocation ABI for parameter marshalling", capabilities: [ffi])
-extern fn rt_alloc(size: i64) -> i64
-@unsafe(reason: "raw host release ABI for parameter marshalling", capabilities: [ffi])
-extern fn rt_free(ptr: i64)
-@unsafe(reason: "raw host i32 store ABI for parameter marshalling", capabilities: [ffi, raw_ptr])
-extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+@unsafe(reason: "raw Metal pointer buffer-upload facade", capabilities: [ffi, raw_ptr])
+pub fn metal_sffi_buffer_upload_ptr_raw(buffer: i64, data_ptr: i64, size: i64) -> i64:
+    _metal_call3(_FP_BUFFER_UPLOAD_RAW, buffer, data_ptr, size)
 
 # reason: positional io metal_sffi API mirrors the frozen runtime ABI
 @unsafe(reason: "raw Metal frame submission with borrowed parameter pointer", capabilities: [ffi, raw_ptr])
 fn metal_sffi_run_compute_frame(queue: i64, pipeline: i64, buf0: i64, buf1: i64, params: [u8], gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64) -> bool:
-    # Marshal params into a real host buffer before submission: in the
-    # interpreted lane `[u8].data_ptr()` addresses the runtime's boxed value
-    # cells rather than packed bytes, so the kernel's parameter guards read
-    # garbage and silently no-op every dispatch (visible as text never
-    # reaching the Metal framebuffer while everything reports success).
+    val fptr = _metal_slot_fp(_FP_RUN_COMPUTE_FRAME_PACKED)
+    if fptr == 0:
+        return false
     val n = params.len()
+    val alloc_n = if n > 0: ((n + 3) / 4) * 4 else: 4
     val ptr = unsafe(capabilities: [ffi]):
-        rt_alloc(n)
+        rt_alloc(alloc_n)
     if ptr == 0:
+        return false
+    val dims_ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(48)
+    if dims_ptr == 0:
+        unsafe(capabilities: [ffi]):
+            rt_free(ptr)
         return false
     var off: i64 = 0
     while off + 4 <= n:
@@ -547,16 +838,19 @@ fn metal_sffi_run_compute_frame(queue: i64, pipeline: i64, buf0: i64, buf1: i64,
             shift = shift + 8
         unsafe(capabilities: [ffi, raw_ptr]):
             rt_ptr_write_i32(ptr, tail_start, tail as i32)
-    val rc = rt_metal_run_compute_frame(queue, pipeline, buf0, buf1, ptr, n, gx, gy, gz, bx, by, bz)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i64(dims_ptr, 0, gx)
+        rt_ptr_write_i64(dims_ptr, 8, gy)
+        rt_ptr_write_i64(dims_ptr, 16, gz)
+        rt_ptr_write_i64(dims_ptr, 24, bx)
+        rt_ptr_write_i64(dims_ptr, 32, by)
+        rt_ptr_write_i64(dims_ptr, 40, bz)
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [queue, pipeline, buf0, buf1, ptr, n, dims_ptr], 7)
     unsafe(capabilities: [ffi]):
+        rt_free(dims_ptr)
         rt_free(ptr)
     rc == 1
 
 fn metal_last_error() -> text:
-    var cstr: i64 = 0
-    unsafe(capabilities: [ffi]):
-        cstr = rt_metal_get_last_error()
-    if cstr == 0:
-        panic("E-SFFI-METAL-001: Metal error-text pointer is null")
-    unsafe(capabilities: [ffi]):
-        rt_cstring_to_text(cstr)
+    _metal_read_text_into(_FP_GET_LAST_ERROR_INTO, false, 0, 4096)

@@ -1,0 +1,1223 @@
+"""Fixed-arena Apple Metal resident-2D vertical slice and device evidence.
+
+Mirrors `vulkan_resident_2d.spl` cleanly for Apple Metal:
+- Bounded `DrawIrPackedGenerationStoreV3` (`admit -> write -> seal -> publish ->
+  take -> complete`) with `RingToken` + `RingPayloadLease`, fixed preallocated
+  buffers, `semantic_rebuilds == 0` and `upload_bytes == 0` on unchanged scenes.
+- Zero per-frame framebuffer readback (no framebuffer readback counter exists);
+  only an explicit 4-byte MSL checksum proof word readback.
+- SOSIX `ProcessingBinding`, `ProcessingTicket`, `ProcessingBackendArtifact`
+  validation BEFORE `metal_sffi_compile_shader`, `PX-07` mismatch checks, and
+  quarantine release proof before buffer retirement.
+"""
+
+use std.common.binary_io.{u32_to_bytes_le, u64_to_bytes_le}
+use std.common.contracts.execution.simple_ring_async_v1.{
+    RingGeneration,
+    RingPayloadLease,
+    RingPayloadOwnership,
+    RingToken
+}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_COMPLETED,
+    SOSIX_OPERATION_PENDING,
+    SosixOperationId,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding,
+    ProcessingObservation,
+    ProcessingTicket
+}
+use std.common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_GPU_FINISHED,
+    ENGINE2D_GPU_PHASE_REJECTED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL,
+    Engine2dGpuDeviceEvidence,
+    Engine2dGpuEpochReceipt,
+    Engine2dGpuEpochRequest,
+    Engine2dGpuTruthLabels,
+    engine2d_gpu_device_evidence_none,
+    engine2d_gpu_device_evidence_qualifies,
+    engine2d_gpu_epoch_admit,
+    engine2d_gpu_epoch_advance,
+    engine2d_gpu_epoch_receipt_summary,
+    engine2d_gpu_truth_none
+}
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_OFFLOAD_PROOF_READBACK_BYTES,
+    METAL_OFFLOAD_TICKET_MISMATCH_REASON,
+    METAL_RESIDENT_2D_KERNEL_ENTRY,
+    METAL_RESIDENT_2D_SEMANTIC_KEY,
+    MetalOffloadAdmission,
+    MetalOffloadDomain,
+    MetalOffloadProfile,
+    MetalOffloadReceipt,
+    MetalPlacementOrigin,
+    metal_fnv1a_u32,
+    metal_offload_admit,
+    metal_offload_artifact,
+    metal_offload_default_binding,
+    metal_offload_make_ticket,
+    metal_offload_observe_ticket,
+    metal_offload_quarantine_release_safe,
+    metal_offload_receipt_new,
+    metal_offload_validate_kernel_artifact
+}
+use std.common.mission_critical.draw_ir_packed_generation_store_v3.{
+    DRAW_IR_PACKED_REASON_OK,
+    DRAW_IR_PACKED_REASON_STALE,
+    DrawIrPackedAdmissionV3,
+    DrawIrPackedGenerationRefV3,
+    DrawIrPackedGenerationStoreV3,
+    DrawIrPackedHandoffV3,
+    DrawIrPackedSealV3,
+    DrawIrPackedSubmissionV3
+}
+use std.common.processing.backend_contract.{ProcessingBackendArtifact}
+use std.common.ui.draw_ir_v3_execution_route.{
+    DRAW_IR_V3_REASON_CAPACITY_OVERFLOW,
+    DRAW_IR_V3_REASON_DEVICE_FAULT,
+    DRAW_IR_V3_REASON_NONE
+}
+use std.common.ui.draw_ir_v3_ports.{
+    DRAW_IR_V3_CAP_COMPUTE_PASSES,
+    DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    metal_buffer_download_ptr,
+    metal_buffer_upload_ptr,
+    metal_set_bytes_ptr,
+    metal_write_u32s_to_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d_host_io.{env_get}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_command_buffer,
+    metal_sublane_destroy_compute_encoder,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_device_name,
+    metal_sublane_device_registry_identity,
+    metal_sublane_dispatch_compute,
+    metal_sublane_end_compute_encoder,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_last_error,
+    metal_sublane_quarantine_submission,
+    metal_sublane_reap_submission_quarantine,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer,
+    metal_sublane_wait_completed
+}
+
+@unsafe(reason: "nonnull caller-owned host staging buffer allocation", capabilities: [ffi])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "nonnull caller-owned host staging buffer release; null pointers skipped by metal_raw_free", capabilities: [ffi])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "nonnull caller-owned host staging buffer with checked byte offset", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(ptr: i64, offset: i64, value: i32)
+@unsafe(reason: "nonnull caller-owned host proof readback buffer with checked byte offset", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i32(ptr: i64, offset: i64) -> i32
+
+# @allow(primitive_api): boolean Metal availability query for layout manager dispatch
+pub fn engine2d_metal_is_available() -> bool:
+    metal_sublane_is_available()
+
+# @allow(primitive_api): raw host staging buffer allocator returning opaque host pointer
+pub fn metal_raw_alloc(size: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_alloc(size)
+
+# @allow(primitive_api): raw host staging buffer deallocator taking opaque host pointer
+pub fn metal_raw_free(ptr: i64):
+    if ptr != 0:
+        unsafe(capabilities: [ffi]):
+            rt_free(ptr)
+
+# @allow(primitive_api): checked i32 read from caller-owned host readback buffer
+pub fn metal_raw_read_i32(addr: i64, offset: i64) -> i32:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i32(addr, offset)
+
+# @allow(primitive_api): checked i32 write to caller-owned host staging buffer
+pub fn metal_raw_write_i32(addr: i64, offset: i64, value: i32):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i32(addr, offset, value)
+
+# @allow(primitive_api): bulk little-endian u32 staging write via runtime-ops owner
+pub fn metal_raw_write_u32s(addr: i64, values: [u32]) -> i64:
+    metal_write_u32s_to_ptr(addr, values)
+
+# @allow(primitive_api): uploads packed u32 slice to Metal device buffer handle
+pub fn metal_upload_u32s_to_buffer(mtl_buf: i64, host_ptr: i64, words: [u32]) -> bool:
+    if mtl_buf <= 0 or host_ptr == 0:
+        return false
+    val byte_len = words.len().to_i64() * 4
+    if byte_len == 0:
+        return true
+    metal_raw_write_u32s(host_ptr, words)
+    metal_buffer_upload_ptr(mtl_buf, host_ptr, byte_len) != 0
+
+# @allow(primitive_api): downloads bounded host-visible proof bytes from Metal buffer handle
+pub fn metal_readback_i32_from_buffer(mtl_buf: i64, host_ptr: i64, byte_len: i64) -> bool:
+    if mtl_buf <= 0 or host_ptr == 0 or byte_len <= 0:
+        return false
+    metal_buffer_download_ptr(host_ptr, mtl_buf, byte_len) != 0
+
+# @allow(primitive_api): ends and releases a Metal compute encoder handle
+pub fn metal_encode_finish_and_destroy(encoder: i64, ok_so_far: bool) -> bool:
+    """Always end an active compute encoder before destroying it, even on earlier bind/dispatch errors."""
+    if encoder <= 0:
+        return false
+    val ended = metal_sublane_end_compute_encoder(encoder)
+    metal_sublane_destroy_compute_encoder(encoder)
+    ok_so_far and ended
+
+# @allow(primitive_api): waits on committed command buffer handle and quarantines on failure
+pub fn metal_wait_or_quarantine(cmd: i64, encoder: i64, buf0: i64, buf1: i64) -> (bool, bool):
+    """Wait on a committed Metal command buffer; quarantine and reap on failure.
+
+    Returns `(synchronized, safe_to_release_buffers)`.
+    """
+    if cmd <= 0:
+        return (false, true)
+    if metal_sublane_wait_completed(cmd):
+        metal_sublane_destroy_command_buffer(cmd)
+        return (true, true)
+    val quarantined = metal_sublane_quarantine_submission(cmd, encoder, buf0, buf1)
+    if not quarantined:
+        return (false, false)
+    val reaped = metal_sublane_reap_submission_quarantine()
+    (false, metal_offload_quarantine_release_safe(reaped, false))
+
+pub val ENGINE2D_METAL_RESIDENT_GATE_REASON: text = "needs SIMPLE_GPU_TEST=1 and an Apple Metal device whose MetalSession initialises"
+pub val ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES: i64 = 2147483648
+pub val ENGINE2D_METAL_BINARY_IDENTITY_ENV: text = "SIMPLE_BINARY_IDENTITY"
+pub val ENGINE2D_METAL_CORE_CAPABILITIES: u32 = DRAW_IR_V3_CAP_COMPUTE_PASSES + DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+
+val _ENGINE2D_METAL_SCENE_PROOF_BYTES: i64 = 4
+
+# @allow(primitive_api): resident frame result carries store reason codes, generation counters, and admission booleans
+pub struct Engine2dMetalResidentFrame:
+    receipt: Engine2dGpuEpochReceipt
+    offload_receipt: MetalOffloadReceipt
+    admitted: bool
+    slot_acquired: bool
+    store_reason: u16
+    generation: u64
+    scene_identity: u64
+
+# @allow(primitive_api): vertical slice report tracks integer scene transfer counters and proof flags
+pub struct Engine2dMetalResidentSliceReport:
+    frames_requested: i64
+    frames_submitted: i64
+    semantic_rebuilds: i64
+    session_initialised: bool
+    init_error: text
+    device_name: text
+    device_type: text
+    driver_identity: text
+    negative_control_passed: bool
+    px07_mismatch_passed: bool
+    artifact_gate_passed: bool
+    quarantine_gate_passed: bool
+    evidence_qualifies: bool
+    device_execution_proven: bool
+    last_phase: text
+    submit_failures: i64
+    device_scene_uploads: i64
+    device_scene_upload_bytes: i64
+    device_scene_reuses: i64
+    device_scene_upload_failures: i64
+    device_scene_allocations: i64
+    device_scene_releases: i64
+    device_scene_release_failures: i64
+    device_scene_dispatches: i64
+    device_scene_shader_consumed: bool
+    device_scene_proof_readbacks: i64
+    device_scene_proof_readback_bytes: i64
+    device_scene_proof_initializations: i64
+    device_scene_proof_init_bytes: i64
+    device_scene_proof_checksum: [u8]
+    quarantine_pending: bool
+    host_submit_ns: i64
+    host_complete_ns: i64
+    offload_receipt: MetalOffloadReceipt
+    summary: text
+
+# @allow(primitive_api): resident 2D arena stores device buffer handles and byte/row counters
+pub class Engine2dMetalResidentArena:
+    store: DrawIrPackedGenerationStoreV3
+    arena_id: u64
+    arena_generation: u64
+    binding: ProcessingBinding
+    frames_submitted: i64
+    semantic_rebuilds: i64
+    last_scene_identity: u64
+    last_scene_rows: [u64]
+    device_scene_capacity_rows: i64
+    device_scene_buffer: i64
+    device_scene_buffer_capacity_bytes: i64
+    device_scene_identity: u64
+    device_scene_rows: [u64]
+    device_scene_uploads: i64
+    device_scene_upload_bytes: i64
+    device_scene_reuses: i64
+    device_scene_upload_failures: i64
+    device_scene_allocations: i64
+    device_scene_releases: i64
+    device_scene_release_failures: i64
+    device_scene_dispatches: i64
+    device_scene_shader_consumed: bool
+    device_scene_proof_readbacks: i64
+    device_scene_proof_readback_bytes: i64
+    device_scene_proof_initializations: i64
+    device_scene_proof_init_bytes: i64
+    device_scene_proof_needs_reset: bool
+    device_scene_shader: i64
+    device_scene_pipeline: i64
+    device_scene_proof_buffer: i64
+    device_scene_proof_checksum: [u8]
+    device_scene_last_proof_bytes: [u8]
+    quarantine_pending: bool
+    artifact_validation_error: text
+
+# @allow(primitive_api): embedded MSL checksum kernel source text
+pub fn engine2d_metal_resident_msl_source() -> text:
+    "#include <metal_stdlib>\n" +
+    "using namespace metal;\n" +
+    "kernel void resident_scene_checksum(\n" +
+    "    device const uint* rows [[buffer(0)]],\n" +
+    "    device uint* proof [[buffer(1)]],\n" +
+    "    constant uint& word_count [[buffer(2)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid != 0u) { return; }\n" +
+    "    uint checksum = 2166136261u;\n" +
+    "    for (uint i = 0u; i < word_count; ++i) {\n" +
+    "        checksum = (checksum ^ rows[i]) * 16777619u;\n" +
+    "    }\n" +
+    "    proof[0] = checksum;\n" +
+    "}\n"
+
+# @allow(primitive_api): embedded default MetalMsl artifact carrying MSL checksum kernel
+pub fn engine2d_metal_resident_default_artifact() -> ProcessingBackendArtifact:
+    metal_offload_artifact(
+        METAL_RESIDENT_2D_KERNEL_ENTRY,
+        engine2d_metal_resident_msl_source(),
+        METAL_RESIDENT_2D_SEMANTIC_KEY
+    )
+
+# @allow(primitive_api): computes u64 scene prefilter hash over packed u64 draw rows
+pub fn engine2d_metal_resident_scene_identity(rows: [u64]) -> u64:
+    var mixed = 0xcbf29ce484222325u64 ^ (rows.len() as u64)
+    var i = 0
+    while i < rows.len():
+        mixed = ((mixed << 7u64) | (mixed >> 57u64)) ^ (rows[i] ^ 0x9e3779b97f4a7c15u64)
+        i = i + 1
+    mixed
+
+# @allow(primitive_api): bounded arena constructor takes integer arena ID and slot counts
+pub fn engine2d_metal_resident_arena(
+    arena_id: u64,
+    slot_count: u32,
+    rows_per_slot: u32,
+    queue_capacity: u32
+) -> Engine2dMetalResidentArena:
+    engine2d_metal_resident_arena_with_binding(
+        arena_id,
+        slot_count,
+        rows_per_slot,
+        queue_capacity,
+        metal_offload_default_binding(1u32, 1u32, 1u64)
+    )
+
+# @allow(primitive_api): bounded arena constructor takes integer arena ID, slot counts, and SOSIX binding
+pub fn engine2d_metal_resident_arena_with_binding(
+    arena_id: u64,
+    slot_count: u32,
+    rows_per_slot: u32,
+    queue_capacity: u32,
+    binding: ProcessingBinding
+) -> Engine2dMetalResidentArena:
+    Engine2dMetalResidentArena(
+        store: DrawIrPackedGenerationStoreV3.bounded(arena_id, slot_count, rows_per_slot, queue_capacity),
+        arena_id: arena_id,
+        arena_generation: 1u64,
+        binding: binding,
+        frames_submitted: 0,
+        semantic_rebuilds: 0,
+        last_scene_identity: 0u64,
+        last_scene_rows: [],
+        device_scene_capacity_rows: rows_per_slot as i64,
+        device_scene_buffer: 0,
+        device_scene_buffer_capacity_bytes: 0,
+        device_scene_identity: 0u64,
+        device_scene_rows: [],
+        device_scene_uploads: 0,
+        device_scene_upload_bytes: 0,
+        device_scene_reuses: 0,
+        device_scene_upload_failures: 0,
+        device_scene_allocations: 0,
+        device_scene_releases: 0,
+        device_scene_release_failures: 0,
+        device_scene_dispatches: 0,
+        device_scene_shader_consumed: false,
+        device_scene_proof_readbacks: 0,
+        device_scene_proof_readback_bytes: 0,
+        device_scene_proof_initializations: 0,
+        device_scene_proof_init_bytes: 0,
+        device_scene_proof_needs_reset: false,
+        device_scene_shader: 0,
+        device_scene_pipeline: 0,
+        device_scene_proof_buffer: 0,
+        device_scene_proof_checksum: [],
+        device_scene_last_proof_bytes: [],
+        quarantine_pending: false,
+        artifact_validation_error: ""
+    )
+
+# @allow(primitive_api): packs scene u64 words into little-endian u8 device upload buffer
+pub fn engine2d_metal_resident_scene_payload(rows: [u64]) -> [u8]:
+    if rows.len() <= 0 or rows.len() > ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES / 8:
+        return []
+    var payload: [u8] = [0u8; rows.len() * 8]
+    var offset = 0
+    for row in rows:
+        val encoded = u64_to_bytes_le(row)
+        for byte in encoded:
+            payload[offset] = byte
+            offset = offset + 1
+    payload
+
+fn _metal_scene_snapshot(rows: [u64]) -> [u64]:
+    var snapshot: [u64] = [0u64; rows.len()]
+    var i = 0
+    while i < rows.len():
+        snapshot[i] = rows[i]
+        i = i + 1
+    snapshot
+
+fn _metal_scene_rows_equal(left: [u64], right: [u64]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+# @allow(primitive_api): computes 4-byte little-endian FNV-1a proof checksum over u64 scene words
+pub fn engine2d_metal_resident_scene_proof_checksum(rows: [u64]) -> [u8]:
+    var words: [u32] = []
+    for row in rows:
+        words.push((row & 0xFFFFFFFFu64).to_u32())
+        words.push(((row >> 32) & 0xFFFFFFFFu64).to_u32())
+    u32_to_bytes_le(metal_fnv1a_u32(words))
+
+fn _metal_bytes_equal(left: [u8], right: [u8]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+fn _metal_bytes_to_u32_le(bytes: [u8]) -> u32:
+    if bytes.len() < 4:
+        return 0u32
+    ((bytes[0] as u64) |
+        ((bytes[1] as u64) << 8) |
+        ((bytes[2] as u64) << 16) |
+        ((bytes[3] as u64) << 24)).to_u32()
+
+fn _metal_upload_bytes_to_buffer(mtl_buf: i64, bytes: [u8]) -> bool:
+    val n = bytes.len().to_i64()
+    if mtl_buf <= 0 or n <= 0:
+        return false
+    val host = unsafe(capabilities: [ffi]):
+        rt_alloc(n + 4)
+    if host == 0:
+        return false
+    var off: i64 = 0
+    while off + 4 <= n:
+        val word = bytes[off].to_i64() |
+            (bytes[off + 1].to_i64() << 8) |
+            (bytes[off + 2].to_i64() << 16) |
+            (bytes[off + 3].to_i64() << 24)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_i32(host, off, word as i32)
+        off = off + 4
+    if off < n:
+        var tail: i64 = 0
+        var shift: i64 = 0
+        val tail_start = off
+        while off < n:
+            tail = tail | (bytes[off].to_i64() << shift)
+            off = off + 1
+            shift = shift + 8
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_i32(host, tail_start, tail as i32)
+    val ok = metal_buffer_upload_ptr(mtl_buf, host, n) != 0
+    unsafe(capabilities: [ffi]):
+        rt_free(host)
+    ok
+
+fn _metal_download_proof_4bytes(mtl_buf: i64) -> [u8]:
+    if mtl_buf <= 0:
+        return []
+    val host = unsafe(capabilities: [ffi]):
+        rt_alloc(8)
+    if host == 0:
+        return []
+    val ok = metal_buffer_download_ptr(host, mtl_buf, _ENGINE2D_METAL_SCENE_PROOF_BYTES) != 0
+    var out: [u8] = []
+    if ok:
+        val word = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_read_i32(host, 0)
+        val uword = (word as i64 & 0xFFFFFFFF).to_u32()
+        out = u32_to_bytes_le(uword)
+    unsafe(capabilities: [ffi]):
+        rt_free(host)
+    out
+
+fn _metal_resident_refusal(
+    request: Engine2dGpuEpochRequest,
+    profile: MetalOffloadProfile,
+    binding: ProcessingBinding,
+    reason_code: u32,
+    store_reason: u16,
+    diagnostic: text
+) -> Engine2dMetalResidentFrame:
+    _metal_resident_refusal_with_ticket(
+        request,
+        profile,
+        binding,
+        binding,
+        reason_code,
+        store_reason,
+        diagnostic
+    )
+
+fn _metal_resident_refusal_with_ticket(
+    request: Engine2dGpuEpochRequest,
+    profile: MetalOffloadProfile,
+    active_binding: ProcessingBinding,
+    ticket_binding: ProcessingBinding,
+    reason_code: u32,
+    store_reason: u16,
+    diagnostic: text
+) -> Engine2dMetalResidentFrame:
+    val ticket = metal_offload_make_ticket(ticket_binding, 0u32, request.operation_generation as u32)
+    Engine2dMetalResidentFrame(
+        receipt: Engine2dGpuEpochReceipt(
+            profile: request.profile,
+            queue_handle: request.queue_handle,
+            backend_handle: request.backend_handle,
+            queue_generation: request.queue_generation,
+            operation_generation: request.operation_generation,
+            scene_generation: request.scene_generation,
+            surface_generation: request.surface_generation,
+            arena_generation: request.arena_generation,
+            token: None,
+            phase: ENGINE2D_GPU_PHASE_REJECTED,
+            terminal: true,
+            reason_code: reason_code,
+            missing_capabilities: 0u32,
+            truth: engine2d_gpu_truth_none(),
+            routing_evidence_only: true,
+            device_execution_proven: false,
+            diagnostic: diagnostic
+        ),
+        offload_receipt: metal_offload_receipt_new(
+            profile,
+            MetalOffloadDomain.Engine2dResident,
+            active_binding,
+            ticket,
+            MetalPlacementOrigin.NoDevice,
+            GPU_FALLBACK_L5_DEVICE_RECOVERY,
+            GPU_ROUTE_GPU_FALLBACK,
+            0,
+            0,
+            0,
+            0u32,
+            false,
+            false,
+            diagnostic
+        ),
+        admitted: false,
+        slot_acquired: false,
+        store_reason: store_reason,
+        generation: 0u64,
+        scene_identity: 0u64
+    )
+
+impl Engine2dMetalResidentArena:
+    # @allow(primitive_api): advances monotonic arena generation u64 counter
+    pub me rotate_arena() -> u64:
+        self.arena_generation = self.arena_generation + 1u64
+        self.last_scene_identity = 0u64
+        self.last_scene_rows = []
+        self.arena_generation
+
+    # @allow(primitive_api): PX-07 provider generation rotation predicate
+    pub me switch_provider_generation(next_binding: ProcessingBinding) -> bool:
+        if next_binding.provider_generation <= self.binding.provider_generation:
+            return false
+        self.binding = next_binding
+        true
+
+    # @allow(primitive_api): checks quarantine status before freeing device buffers
+    pub me can_retire_buffers() -> bool:
+        if not self.quarantine_pending:
+            return true
+        val reaped = metal_sublane_reap_submission_quarantine()
+        self.quarantine_pending = not reaped
+        reaped
+
+    # @allow(primitive_api): checks cached resident scene identity and exact row parity
+    pub me device_scene_matches(rows: [u64]) -> bool:
+        if self.device_scene_buffer <= 0 or rows.len() != self.device_scene_rows.len():
+            return false
+        if engine2d_metal_resident_scene_identity(rows) != self.device_scene_identity:
+            return false
+        _metal_scene_rows_equal(rows, self.device_scene_rows)
+
+    # @allow(primitive_api): validates MetalMsl artifact and initializes device proof resources
+    pub me ensure_scene_consumer(
+        session: MetalSession,
+        rows: [u64],
+        artifact: ProcessingBackendArtifact
+    ) -> bool:
+        self.artifact_validation_error = ""
+        val validation = metal_offload_validate_kernel_artifact(
+            artifact,
+            METAL_RESIDENT_2D_KERNEL_ENTRY,
+            METAL_RESIDENT_2D_SEMANTIC_KEY
+        )
+        if validation != "ok":
+            self.artifact_validation_error = validation
+            return false
+        if not session.is_valid() or self.device_scene_buffer <= 0:
+            return false
+        if self.device_scene_proof_buffer <= 0:
+            self.device_scene_proof_buffer = metal_sublane_alloc_buffer(
+                session.device, _ENGINE2D_METAL_SCENE_PROOF_BYTES
+            )
+            if self.device_scene_proof_buffer <= 0:
+                return false
+            self.device_scene_proof_needs_reset = true
+        if self.device_scene_shader <= 0:
+            self.device_scene_shader = metal_sublane_compile_shader(session.device, artifact.source)
+            if self.device_scene_shader <= 0:
+                self.artifact_validation_error = metal_sublane_last_error()
+                return false
+        if self.device_scene_pipeline <= 0:
+            self.device_scene_pipeline = metal_sublane_create_compute_pipeline(
+                session.device, self.device_scene_shader, artifact.entry_point
+            )
+            if self.device_scene_pipeline <= 0:
+                self.artifact_validation_error = metal_sublane_last_error()
+                return false
+        self.device_scene_proof_checksum = engine2d_metal_resident_scene_proof_checksum(rows)
+        if self.device_scene_proof_needs_reset:
+            var sentinel: [u8] = [0u8; _ENGINE2D_METAL_SCENE_PROOF_BYTES]
+            var i = 0
+            while i < sentinel.len():
+                sentinel[i] = self.device_scene_proof_checksum[i] ^ 0xFFu8
+                i = i + 1
+            if not _metal_upload_bytes_to_buffer(self.device_scene_proof_buffer, sentinel):
+                return false
+            self.device_scene_proof_initializations = self.device_scene_proof_initializations + 1
+            self.device_scene_proof_init_bytes = self.device_scene_proof_init_bytes + _ENGINE2D_METAL_SCENE_PROOF_BYTES
+            self.device_scene_proof_needs_reset = false
+        true
+
+    # @allow(primitive_api): uploads scene payload only when retained device snapshot changed
+    pub me upload_scene_if_changed(session: MetalSession, rows: [u64]) -> bool:
+        if rows.len() <= 0 or rows.len() > self.device_scene_capacity_rows:
+            self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+            return false
+        if self.device_scene_matches(rows):
+            self.device_scene_reuses = self.device_scene_reuses + 1
+            return true
+        if not self.can_retire_buffers():
+            self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+            return false
+        val payload = engine2d_metal_resident_scene_payload(rows)
+        if payload.len() == 0:
+            self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+            return false
+        val bytes = payload.len().to_i64()
+        val identity = engine2d_metal_resident_scene_identity(rows)
+        if self.device_scene_buffer <= 0 or self.device_scene_buffer_capacity_bytes < bytes:
+            val fresh = metal_sublane_alloc_buffer(session.device, bytes)
+            if fresh <= 0:
+                self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                return false
+            self.device_scene_allocations = self.device_scene_allocations + 1
+            if not _metal_upload_bytes_to_buffer(fresh, payload):
+                if metal_sublane_free_buffer(fresh):
+                    self.device_scene_releases = self.device_scene_releases + 1
+                else:
+                    self.device_scene_release_failures = self.device_scene_release_failures + 1
+                self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                return false
+            if self.device_scene_buffer > 0:
+                if not metal_sublane_free_buffer(self.device_scene_buffer):
+                    self.device_scene_release_failures = self.device_scene_release_failures + 1
+                    if metal_sublane_free_buffer(fresh):
+                        self.device_scene_releases = self.device_scene_releases + 1
+                    else:
+                        self.device_scene_release_failures = self.device_scene_release_failures + 1
+                    self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                    return false
+                self.device_scene_releases = self.device_scene_releases + 1
+            self.device_scene_buffer = fresh
+            self.device_scene_buffer_capacity_bytes = bytes
+        else:
+            if not _metal_upload_bytes_to_buffer(self.device_scene_buffer, payload):
+                self.device_scene_identity = 0u64
+                self.device_scene_rows = []
+                self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                return false
+        self.device_scene_identity = identity
+        self.device_scene_rows = _metal_scene_snapshot(rows)
+        self.device_scene_proof_needs_reset = true
+        self.device_scene_uploads = self.device_scene_uploads + 1
+        self.device_scene_upload_bytes = self.device_scene_upload_bytes + bytes
+        true
+
+    # @allow(primitive_api): submits MSL checksum dispatch over resident buffer
+    pub me dispatch_scene(
+        session: MetalSession,
+        rows: [u64],
+        artifact: ProcessingBackendArtifact
+    ) -> bool:
+        if not self.ensure_scene_consumer(session, rows, artifact):
+            return false
+        val cmd = metal_sublane_create_command_buffer(session.command_queue)
+        if cmd <= 0:
+            return false
+        val encoder = metal_sublane_create_compute_encoder(cmd)
+        if encoder <= 0:
+            metal_sublane_destroy_command_buffer(cmd)
+            return false
+        val params_host = unsafe(capabilities: [ffi]):
+            rt_alloc(4)
+        if params_host == 0:
+            _ = metal_encode_finish_and_destroy(encoder, false)
+            metal_sublane_destroy_command_buffer(cmd)
+            return false
+        val word_count = (rows.len() * 2) as i32
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_i32(params_host, 0, word_count)
+        var ready = metal_sublane_set_buffer(encoder, self.device_scene_buffer, 0, 0)
+        if ready:
+            ready = metal_sublane_set_buffer(encoder, self.device_scene_proof_buffer, 0, 1)
+        if ready:
+            ready = metal_set_bytes_ptr(encoder, params_host, 4, 2) != 0
+        if ready:
+            ready = metal_sublane_dispatch_compute(encoder, self.device_scene_pipeline, 1, 1, 1, 1, 1, 1)
+        val ended = metal_sublane_end_compute_encoder(encoder)
+        ready = ready and ended
+        unsafe(capabilities: [ffi]):
+            rt_free(params_host)
+        if not ready:
+            metal_sublane_destroy_compute_encoder(encoder)
+            metal_sublane_destroy_command_buffer(cmd)
+            return false
+        val committed = metal_sublane_commit_command_buffer(cmd)
+        if not committed:
+            metal_sublane_release_uncommitted_submission(cmd, encoder, 0)
+            return false
+        val (completed, safe_reap) = metal_wait_or_quarantine(cmd, encoder, 0, 0)
+        if not completed:
+            self.quarantine_pending = not safe_reap
+            return false
+        metal_sublane_destroy_compute_encoder(encoder)
+        self.device_scene_dispatches = self.device_scene_dispatches + 1
+        true
+
+    # @allow(primitive_api): reads back 4-byte proof checksum after dispatch completion
+    pub me read_proof_checksum() -> bool:
+        if self.device_scene_proof_buffer <= 0 or self.device_scene_dispatches <= 0:
+            return false
+        if not self.can_retire_buffers():
+            return false
+        val proof = _metal_download_proof_4bytes(self.device_scene_proof_buffer)
+        self.device_scene_proof_readbacks = self.device_scene_proof_readbacks + 1
+        self.device_scene_proof_readback_bytes = self.device_scene_proof_readback_bytes + proof.len().to_i64()
+        self.device_scene_last_proof_bytes = proof
+        self.device_scene_shader_consumed = _metal_bytes_equal(proof, self.device_scene_proof_checksum)
+        self.device_scene_shader_consumed
+
+    # @allow(primitive_api): releases caller-owned Metal device resources when quarantine permits
+    pub me release_device_resources() -> bool:
+        if not self.can_retire_buffers():
+            return false
+        var released = true
+        if self.device_scene_proof_buffer > 0:
+            val ok = metal_sublane_free_buffer(self.device_scene_proof_buffer)
+            if ok:
+                self.device_scene_proof_buffer = 0
+            released = ok and released
+        if self.device_scene_pipeline > 0:
+            val ok = metal_sublane_destroy_pipeline(self.device_scene_pipeline)
+            if ok:
+                self.device_scene_pipeline = 0
+            released = ok and released
+        if self.device_scene_shader > 0:
+            val ok = metal_sublane_destroy_shader(self.device_scene_shader)
+            if ok:
+                self.device_scene_shader = 0
+            released = ok and released
+        if self.device_scene_buffer > 0:
+            val ok = metal_sublane_free_buffer(self.device_scene_buffer)
+            if ok:
+                self.device_scene_releases = self.device_scene_releases + 1
+                self.device_scene_buffer = 0
+                self.device_scene_buffer_capacity_bytes = 0
+                self.device_scene_identity = 0u64
+                self.device_scene_rows = []
+            else:
+                self.device_scene_release_failures = self.device_scene_release_failures + 1
+            released = ok and released
+        released
+
+    # @allow(primitive_api): admits frame against packed generation store with capability bitmask
+    pub me frame(
+        scene_rows: [u64],
+        request: Engine2dGpuEpochRequest,
+        session_available: bool,
+        caps: u32
+    ) -> Engine2dMetalResidentFrame:
+        self.frame_with_profile(
+            scene_rows, request, session_available, caps,
+            MetalOffloadProfile.MetalStrict, self.binding
+        )
+
+    # @allow(primitive_api): admits frame under explicit offload profile and PX-07 binding
+    pub me frame_with_profile(
+        scene_rows: [u64],
+        request: Engine2dGpuEpochRequest,
+        session_available: bool,
+        caps: u32,
+        profile: MetalOffloadProfile,
+        ticket_binding: ProcessingBinding
+    ) -> Engine2dMetalResidentFrame:
+        # PX-07: Check provider_generation before touching store or acquiring slot.
+        val ticket = metal_offload_make_ticket(ticket_binding, 0u32, request.operation_generation as u32)
+        val probe_slot = SosixOperationSlot(
+            generation: request.operation_generation as u32,
+            state: SOSIX_OPERATION_PENDING,
+            status: 0i32,
+            transferred: 0u64,
+            partial_progress: false,
+            cancellation_requested: false,
+            deadline_ns: 0u64
+        )
+        val obs = metal_offload_observe_ticket(ticket, self.binding, 0u32, probe_slot, true)
+        if obs.is_err():
+            return _metal_resident_refusal_with_ticket(
+                request, profile, self.binding, ticket_binding, DRAW_IR_V3_REASON_NONE,
+                DRAW_IR_PACKED_REASON_STALE, obs.unwrap_err()
+            )
+        val caps_ok = (caps & ENGINE2D_METAL_CORE_CAPABILITIES) == ENGINE2D_METAL_CORE_CAPABILITIES
+        val admission = metal_offload_admit(
+            self.binding, profile, MetalOffloadDomain.Engine2dResident,
+            session_available, caps_ok and scene_rows.len() > 0, false,
+            GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
+        )
+        if not admission.admitted:
+            return _metal_resident_refusal(
+                request, profile, self.binding, DRAW_IR_V3_REASON_DEVICE_FAULT,
+                DRAW_IR_PACKED_REASON_OK, admission.reason
+            )
+        if request.arena_generation != self.arena_generation:
+            return _metal_resident_refusal(
+                request, profile, self.binding, DRAW_IR_V3_REASON_NONE,
+                DRAW_IR_PACKED_REASON_STALE,
+                "stale arena generation {request.arena_generation}; arena is {self.arena_generation}"
+            )
+        if not admission.slot_acquired:
+            val host_checksum = _metal_bytes_to_u32_le(engine2d_metal_resident_scene_proof_checksum(scene_rows))
+            return Engine2dMetalResidentFrame(
+                receipt: engine2d_gpu_epoch_admit(request, None, session_available, caps),
+                offload_receipt: metal_offload_receipt_new(
+                    profile, MetalOffloadDomain.Engine2dResident, self.binding, ticket,
+                    admission.origin, admission.fallback_level, admission.route,
+                    0, 0, 0, host_checksum, true, false, admission.reason
+                ),
+                admitted: true,
+                slot_acquired: false,
+                store_reason: DRAW_IR_PACKED_REASON_OK,
+                generation: 0u64,
+                scene_identity: engine2d_metal_resident_scene_identity(scene_rows)
+            )
+        var generation_ref = DrawIrPackedGenerationRefV3(arena_id: self.arena_id, generation: 0u64, slot: 0u32)
+        match self.store.admit(scene_rows.len() as u32):
+            case DrawIrPackedAdmissionV3.Refused(reason):
+                return _metal_resident_refusal(
+                    request, profile, self.binding, DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, reason,
+                    "fixed arena refused the frame: store reason {reason}"
+                )
+            case DrawIrPackedAdmissionV3.Admitted(reference):
+                generation_ref = reference
+        var i = 0
+        while i < scene_rows.len():
+            val written = self.store.write(generation_ref, scene_rows[i])
+            if written != DRAW_IR_PACKED_REASON_OK:
+                self.store.abort(generation_ref)
+                return _metal_resident_refusal(
+                    request, profile, self.binding, DRAW_IR_V3_REASON_DEVICE_FAULT, written,
+                    "packed write refused at row {i}"
+                )
+            i = i + 1
+        var submission = DrawIrPackedSubmissionV3(generation_ref: generation_ref, row_count: 0u32, content_hash: "")
+        match self.store.seal(generation_ref):
+            case DrawIrPackedSealV3.Refused(reason):
+                self.store.abort(generation_ref)
+                return _metal_resident_refusal(
+                    request, profile, self.binding, DRAW_IR_V3_REASON_DEVICE_FAULT, reason, "seal refused"
+                )
+            case DrawIrPackedSealV3.Sealed(sealed):
+                submission = sealed
+        val published = self.store.publish(submission)
+        if published != DRAW_IR_PACKED_REASON_OK:
+            self.store.abort(generation_ref)
+            return _metal_resident_refusal(
+                request, profile, self.binding, DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, published,
+                "handoff queue refused the generation"
+            )
+        match self.store.take():
+            case DrawIrPackedHandoffV3.Refused(reason):
+                return _metal_resident_refusal(
+                    request, profile, self.binding, DRAW_IR_V3_REASON_DEVICE_FAULT, reason,
+                    "handoff queue was empty"
+                )
+            case DrawIrPackedHandoffV3.Ready(taken):
+                submission = taken
+        if not self.store.matches(submission, scene_rows):
+            self.store.complete(submission.generation_ref)
+            return _metal_resident_refusal(
+                request, profile, self.binding, DRAW_IR_V3_REASON_DEVICE_FAULT,
+                DRAW_IR_PACKED_REASON_STALE, "taken generation does not match the submitted rows"
+            )
+        self.store.complete(submission.generation_ref)
+        val identity = engine2d_metal_resident_scene_identity(scene_rows)
+        if self.frames_submitted > 0 and not _metal_scene_rows_equal(scene_rows, self.last_scene_rows):
+            self.semantic_rebuilds = self.semantic_rebuilds + 1
+            self.last_scene_rows = _metal_scene_snapshot(scene_rows)
+        elif self.frames_submitted == 0:
+            self.last_scene_rows = _metal_scene_snapshot(scene_rows)
+        self.last_scene_identity = identity
+        self.frames_submitted = self.frames_submitted + 1
+        val token = RingToken(
+            ring_id: self.arena_id,
+            slot: submission.generation_ref.slot as u64,
+            generation: RingGeneration(value: submission.generation_ref.generation)
+        )
+        val epoch_receipt = engine2d_gpu_epoch_admit(request, token, session_available, caps)
+        val expected_checksum = _metal_bytes_to_u32_le(engine2d_metal_resident_scene_proof_checksum(scene_rows))
+        Engine2dMetalResidentFrame(
+            receipt: epoch_receipt,
+            offload_receipt: metal_offload_receipt_new(
+                profile, MetalOffloadDomain.Engine2dResident, self.binding, ticket,
+                MetalPlacementOrigin.Device, GPU_FALLBACK_L0_GPU_NATIVE, GPU_ROUTE_GPU,
+                self.device_scene_upload_bytes, 0, self.device_scene_proof_readback_bytes,
+                expected_checksum, true, false, "epoch-admitted"
+            ),
+            admitted: true,
+            slot_acquired: true,
+            store_reason: DRAW_IR_PACKED_REASON_OK,
+            generation: submission.generation_ref.generation,
+            scene_identity: identity
+        )
+
+# @allow(primitive_api): constructs epoch request from monotonic u64 generations and row count
+pub fn engine2d_metal_resident_request(
+    profile: text,
+    arena_generation: u64,
+    scene_generation: u64,
+    row_count: i64
+) -> Engine2dGpuEpochRequest:
+    Engine2dGpuEpochRequest(
+        profile: profile,
+        queue_handle: 1,
+        backend_handle: 1,
+        queue_generation: 1u64,
+        operation_generation: scene_generation,
+        scene_generation: scene_generation,
+        surface_generation: 1u64,
+        arena_generation: arena_generation,
+        payload_lease: RingPayloadLease(
+            ownership: RingPayloadOwnership.RegisteredLease,
+            owner_id: 1u64,
+            handle: 1u64,
+            generation: RingGeneration(value: 1u64),
+            byte_length: (row_count * 8) as u64
+        ),
+        command_count: row_count,
+        packet_bytes: row_count * 8,
+        content_hash: 0u64
+    )
+
+# @allow(primitive_api): reads host Metal device evidence binary identity text from environment
+pub fn engine2d_metal_binary_identity() -> text:
+    env_get(ENGINE2D_METAL_BINARY_IDENTITY_ENV)
+
+# @allow(primitive_api): builds Engine2dGpuDeviceEvidence from nanosecond host timestamps and byte count
+pub fn engine2d_metal_device_evidence(
+    device_name: text,
+    device_type: text,
+    driver_identity: text,
+    host_submit_ns: i64,
+    host_complete_ns: i64,
+    transfer_bytes: i64,
+    negative_control_passed: bool
+) -> Engine2dGpuDeviceEvidence:
+    Engine2dGpuDeviceEvidence(
+        binary_identity: engine2d_metal_binary_identity(),
+        device_name: device_name,
+        device_type: device_type,
+        driver_identity: driver_identity,
+        host_submit_ns: host_submit_ns,
+        host_complete_ns: host_complete_ns,
+        device_timestamp_available: false,
+        device_begin_ticks: 0,
+        device_end_ticks: 0,
+        transfer_bytes: transfer_bytes,
+        negative_control_passed: negative_control_passed
+    )
+
+# @allow(primitive_api): probes MetalSession readiness as a boolean runtime gate
+pub fn engine2d_metal_resident_device_ready() -> bool:
+    if not metal_sublane_is_available():
+        return false
+    val session = MetalSession.create("metal")
+    val ok = session.init()
+    val ready = ok and session.is_valid()
+    if ready or session.device != 0:
+        session.release()
+    ready
+
+fn _metal_host_ns() -> i64:
+    time_now_unix_micros() * 1000
+
+fn _metal_resident_report(
+    frames: i64,
+    arena: Engine2dMetalResidentArena,
+    session_initialised: bool,
+    init_error: text,
+    device_name: text,
+    device_type: text,
+    driver_identity: text,
+    negative_control_passed: bool,
+    px07_mismatch_passed: bool,
+    artifact_gate_passed: bool,
+    quarantine_gate_passed: bool,
+    submit_failures: i64,
+    evidence: Engine2dGpuDeviceEvidence,
+    receipt: Engine2dGpuEpochReceipt,
+    offload_receipt: MetalOffloadReceipt
+) -> Engine2dMetalResidentSliceReport:
+    val qualifies = engine2d_gpu_device_evidence_qualifies(evidence)
+    Engine2dMetalResidentSliceReport(
+        frames_requested: frames,
+        frames_submitted: arena.frames_submitted,
+        semantic_rebuilds: arena.semantic_rebuilds,
+        session_initialised: session_initialised,
+        init_error: init_error,
+        device_name: device_name,
+        device_type: device_type,
+        driver_identity: driver_identity,
+        negative_control_passed: negative_control_passed,
+        px07_mismatch_passed: px07_mismatch_passed,
+        artifact_gate_passed: artifact_gate_passed,
+        quarantine_gate_passed: quarantine_gate_passed,
+        evidence_qualifies: qualifies,
+        device_execution_proven: receipt.device_execution_proven,
+        last_phase: receipt.phase,
+        submit_failures: submit_failures,
+        device_scene_uploads: arena.device_scene_uploads,
+        device_scene_upload_bytes: arena.device_scene_upload_bytes,
+        device_scene_reuses: arena.device_scene_reuses,
+        device_scene_upload_failures: arena.device_scene_upload_failures,
+        device_scene_allocations: arena.device_scene_allocations,
+        device_scene_releases: arena.device_scene_releases,
+        device_scene_release_failures: arena.device_scene_release_failures,
+        device_scene_dispatches: arena.device_scene_dispatches,
+        device_scene_shader_consumed: arena.device_scene_shader_consumed,
+        device_scene_proof_readbacks: arena.device_scene_proof_readbacks,
+        device_scene_proof_readback_bytes: arena.device_scene_proof_readback_bytes,
+        device_scene_proof_initializations: arena.device_scene_proof_initializations,
+        device_scene_proof_init_bytes: arena.device_scene_proof_init_bytes,
+        device_scene_proof_checksum: arena.device_scene_proof_checksum,
+        quarantine_pending: arena.quarantine_pending,
+        host_submit_ns: evidence.host_submit_ns,
+        host_complete_ns: evidence.host_complete_ns,
+        offload_receipt: offload_receipt,
+        summary: "frames={arena.frames_submitted}/{frames};rebuilds={arena.semantic_rebuilds};scene_uploads={arena.device_scene_uploads};scene_upload_bytes={arena.device_scene_upload_bytes};scene_reuses={arena.device_scene_reuses};dispatches={arena.device_scene_dispatches};proof_readbacks={arena.device_scene_proof_readbacks};proof_bytes={arena.device_scene_proof_readback_bytes};shader_consumed={arena.device_scene_shader_consumed};submit_failures={submit_failures};device={device_name};qualifies={qualifies};{engine2d_gpu_epoch_receipt_summary(receipt)}"
+    )
+
+# @allow(primitive_api): vertical-slice runner takes frame count, scene words, and capability mask
+pub fn engine2d_metal_resident_slice_run(
+    frames: i64,
+    scene_rows: [u64],
+    caps: u32
+) -> Engine2dMetalResidentSliceReport:
+    engine2d_metal_resident_slice_run_with_artifact(
+        frames, scene_rows, caps, engine2d_metal_resident_default_artifact()
+    )
+
+# @allow(primitive_api): vertical-slice runner takes frame count, scene words, capability mask, and MSL artifact
+pub fn engine2d_metal_resident_slice_run_with_artifact(
+    frames: i64,
+    scene_rows: [u64],
+    caps: u32,
+    artifact: ProcessingBackendArtifact
+) -> Engine2dMetalResidentSliceReport:
+    val binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+    var arena = engine2d_metal_resident_arena_with_binding(0x4D544C52u64, 2u32, (scene_rows.len() as u32) + 1u32, 2u32, binding)
+    val session = MetalSession.create("metal")
+    if not session.init() or not session.is_valid():
+        val init_err = session.error_message()
+        val blocked = _metal_resident_refusal(
+            engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+            MetalOffloadProfile.MetalStrict, binding,
+            DRAW_IR_V3_REASON_DEVICE_FAULT, DRAW_IR_PACKED_REASON_OK,
+            "metal session did not initialise: {init_err}"
+        )
+        session.release()
+        return _metal_resident_report(
+            frames, arena, false, init_err, "", "apple-gpu", "apple-metal",
+            false, false, false, false, 0,
+            engine2d_gpu_device_evidence_none(), blocked.receipt, blocked.offload_receipt
+        )
+
+    val device_name = metal_sublane_device_name(0)
+    val driver_identity = metal_sublane_device_registry_identity(session.device)
+    var last = _metal_resident_refusal(
+        engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+        MetalOffloadProfile.MetalStrict, binding,
+        DRAW_IR_V3_REASON_NONE, DRAW_IR_PACKED_REASON_OK, "no frame ran"
+    ).receipt
+
+    # Artifact gate check: mismatched semantic key must be refused before compile.
+    val bad_artifact = metal_offload_artifact(METAL_RESIDENT_2D_KERNEL_ENTRY, "kernel void bad(){}", "wrong-semantic-key")
+    val artifact_gate_passed = not arena.ensure_scene_consumer(session, scene_rows, bad_artifact) and
+        arena.artifact_validation_error == "artifact-semantic-key-mismatch"
+
+    val submit_ns = _metal_host_ns()
+    var submit_failures = 0
+    var frame_index = 0
+    while frame_index < frames:
+        if not arena.upload_scene_if_changed(session, scene_rows):
+            submit_failures = submit_failures + 1
+            frame_index = frame_index + 1
+            continue
+        if not arena.dispatch_scene(session, scene_rows, artifact):
+            submit_failures = submit_failures + 1
+        else:
+            val request = engine2d_metal_resident_request(
+                ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()
+            )
+            val outcome = arena.frame_with_profile(scene_rows, request, true, caps, MetalOffloadProfile.MetalStrict, binding)
+            last = outcome.receipt
+        frame_index = frame_index + 1
+
+    val stale = arena.frame_with_profile(
+        scene_rows,
+        engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation + 1u64, 1u64, scene_rows.len()),
+        true, caps, MetalOffloadProfile.MetalStrict, binding
+    )
+    val negative_control_passed = stale.receipt.phase == ENGINE2D_GPU_PHASE_REJECTED
+
+    val mismatched_binding = metal_offload_default_binding(1u32, 1u32, binding.provider_generation + 1u64)
+    val px07_stale = arena.frame_with_profile(
+        scene_rows,
+        engine2d_metal_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+        true, caps, MetalOffloadProfile.MetalStrict, mismatched_binding
+    )
+    val px07_mismatch_passed = (not px07_stale.admitted) and
+        (not px07_stale.slot_acquired) and
+        px07_stale.receipt.diagnostic == METAL_OFFLOAD_TICKET_MISMATCH_REASON
+
+    val reaped_clean = metal_sublane_reap_submission_quarantine()
+    val retire_safe = arena.can_retire_buffers()
+    val quarantine_gate_passed = (not arena.quarantine_pending) and retire_safe and reaped_clean
+
+    val proof_ok = arena.read_proof_checksum()
+    val complete_ns = _metal_host_ns()
+    val released = arena.release_device_resources()
+    val transferred = arena.device_scene_upload_bytes
+    val slice_ok = (submit_failures == 0 and proof_ok and released and
+        arena.device_scene_release_failures == 0 and quarantine_gate_passed)
+    val evidence = if not slice_ok:
+        engine2d_gpu_device_evidence_none()
+    else:
+        engine2d_metal_device_evidence(
+            device_name, "apple-gpu", driver_identity,
+            submit_ns, complete_ns, transferred, negative_control_passed
+        )
+    val next_phase = if slice_ok: ENGINE2D_GPU_PHASE_GPU_FINISHED else: ENGINE2D_GPU_PHASE_REJECTED
+    val proven = engine2d_gpu_epoch_advance(last, next_phase, evidence, engine2d_gpu_truth_none())
+    val proof_u32 = _metal_bytes_to_u32_le(arena.device_scene_last_proof_bytes)
+    val ticket = metal_offload_make_ticket(binding, 0u32, 1u32)
+    val rec_origin = if slice_ok and arena.device_scene_dispatches > 0:
+        MetalPlacementOrigin.Device
+    else:
+        MetalPlacementOrigin.NoDevice
+    val rec_fallback = if slice_ok: GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY
+    val rec_route = if slice_ok: GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK
+    val rec_reason = if submit_failures > 0:
+        "submit-failed"
+    elif not proof_ok:
+        "proof-mismatch"
+    elif not released or arena.device_scene_release_failures > 0:
+        "release-failed"
+    elif not quarantine_gate_passed:
+        "quarantine-pending"
+    else:
+        "ok"
+    val offload_receipt = metal_offload_receipt_new(
+        MetalOffloadProfile.MetalStrict,
+        MetalOffloadDomain.Engine2dResident,
+        binding,
+        ticket,
+        rec_origin,
+        rec_fallback,
+        rec_route,
+        arena.device_scene_upload_bytes,
+        0,
+        arena.device_scene_proof_readback_bytes,
+        proof_u32,
+        proof_ok,
+        proven.device_execution_proven,
+        rec_reason
+    )
+    session.release()
+    _metal_resident_report(
+        frames, arena, true, "", device_name, "apple-gpu", driver_identity,
+        negative_control_passed, px07_mismatch_passed, artifact_gate_passed, quarantine_gate_passed,
+        submit_failures, evidence, proven, offload_receipt
+    )

@@ -4,7 +4,7 @@ use compiler.common.library_mode_policy_v1.{LibraryModePolicyV1}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{EnvironmentVariantPolicyCollectionV1}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_open_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_snapshot_cache_root_v1,
-    compile_source_inventory_read_at_pointer_v1}
+    compile_source_inventory_read_admitted_digest_v1, CompileSourceInventoryV1, CompileSourceInventoryEntryV1}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_create_exclusive}
 use std.common.crypto.sha256.{sha256_text}
 
@@ -110,6 +110,17 @@ pub fn native_entry_closure_request_open_v1(request: NativeEntryClosureRequestV1
 pub fn native_entry_closure_admit_v1(root: text, snapshot: ScvCompileSnapshotV1,
         source_digest: text, generation: i64, binding: NativeEntryClosureBindingV1,
         records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    val authenticated = native_entry_closure_authenticated_rows_v1(
+        root, snapshot, source_digest, generation, binding)?
+    native_entry_closure_admit_rows_v1(authenticated.rows, authenticated.inventory.entries, binding, records)
+
+struct NativeEntryClosureAuthenticatedRowsV1:
+    inventory: CompileSourceInventoryV1
+    rows: [text]
+
+fn native_entry_closure_authenticated_rows_v1(root: text, snapshot: ScvCompileSnapshotV1,
+        source_digest: text, generation: i64, binding: NativeEntryClosureBindingV1
+) -> Result<NativeEntryClosureAuthenticatedRowsV1, text>:
     if not snapshot.valid or binding.revision != snapshot.revision_id or
             binding.commit != snapshot.commit_id or binding.tree != snapshot.tree_id or
             binding.inventory_digest != snapshot.inventory_digest:
@@ -117,7 +128,7 @@ pub fn native_entry_closure_admit_v1(root: text, snapshot: ScvCompileSnapshotV1,
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         root, snapshot.snapshot_root, snapshot.revision_id)
     if cache_root == "": return Err("entry-closure-inventory-owner-invalid")
-    val opened = compile_source_inventory_read_at_pointer_v1(cache_root, source_digest)
+    val opened = compile_source_inventory_read_admitted_digest_v1(cache_root, source_digest, true)
     if not opened.valid or opened.inventory.is_none() or opened.digest != source_digest or
             opened.inventory!.generation != generation:
         return Err("entry-closure-inventory-generation-invalid")
@@ -127,24 +138,53 @@ pub fn native_entry_closure_admit_v1(root: text, snapshot: ScvCompileSnapshotV1,
     val content = manifest.unwrap()
     if sha256_text(content) != snapshot.inventory_digest:
         return Err("entry-closure-snapshot-inventory-changed")
-    var identities: [text] = []
-    var digests: [text] = []
-    var counts: [i64] = []
-    var membership: {text: bool} = {}
-    for entry in opened.inventory!.entries:
-        identities.push(entry.source_identity)
-        digests.push(entry.content_digest)
-        counts.push(entry.byte_count)
-        membership["{entry.source_identity}|sha256_{entry.content_digest}|{entry.byte_count}"] = true
     val rows = if content == "": [] else: content.split("\n")
     if rows.len() != snapshot.inventory_count:
         return Err("entry-closure-snapshot-count-invalid")
-    var snapshot_rows: {text: bool} = {}
+    Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, rows))
+
+fn native_entry_closure_admit_rows_v1(rows: [text], inventory: [CompileSourceInventoryEntryV1],
+        binding: NativeEntryClosureBindingV1,
+        records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    # The decoder has already established unique inventory identities. Index
+    # the snapshot subset and compare exact row bytes against that inventory.
+    var snapshot_rows: {text: text} = {}
     for row in rows:
-        if not membership.has(row): return Err("entry-closure-snapshot-membership-invalid")
-        snapshot_rows[row] = true
-    if not _native_entry_closure_selection_in_map_v1(snapshot_rows, records):
+        val fields = row.split("|")
+        if fields.len() != 3: return Err("entry-closure-snapshot-membership-invalid")
+        val identity = fields[0]
+        if snapshot_rows.has(identity) and snapshot_rows[identity] != row:
+            return Err("entry-closure-snapshot-membership-invalid")
+        snapshot_rows[identity] = row
+
+    var requested: {text: bool} = {}
+    for identity in records.identities:
+        requested[identity] = true
+    var matched = 0
+    var identities: [text] = []
+    var digests: [text] = []
+    var counts: [i64] = []
+    for entry in inventory:
+        val identity = entry.source_identity
+        if snapshot_rows.has(identity):
+            if snapshot_rows[identity] != "{identity}|sha256_{entry.content_digest}|{entry.byte_count}":
+                return Err("entry-closure-snapshot-membership-invalid")
+            matched = matched + 1
+            if requested.has(identity):
+                identities.push(identity)
+                digests.push(entry.content_digest)
+                counts.push(entry.byte_count)
+    if matched != snapshot_rows.len():
+        return Err("entry-closure-snapshot-membership-invalid")
+
+    if records.identities.len() != records.digests.len() or
+            records.identities.len() != records.byte_counts.len():
         return Err("entry-closure-selected-source-not-in-snapshot")
+    for index in 0..records.identities.len():
+        val identity = records.identities[index]
+        if not snapshot_rows.has(identity) or snapshot_rows[identity] !=
+                "{identity}|sha256_{records.digests[index]}|{records.byte_counts[index]}":
+            return Err("entry-closure-selected-source-not-in-snapshot")
     native_entry_closure_validate_selection_v1(binding, records, identities, digests, counts)
 
 pub fn native_entry_closure_open_v1(root: text, snapshot: ScvCompileSnapshotV1,
@@ -154,18 +194,37 @@ pub fn native_entry_closure_open_v1(root: text, snapshot: ScvCompileSnapshotV1,
     if records.is_err(): return Err(records.unwrap_err())
     native_entry_closure_admit_v1(root, snapshot, source_digest, generation, binding, records.unwrap())
 
+pub struct NativeEntryClosureDriverInputsV1:
+    selection: NativeEntryClosureSelectionV1
+    visibility_inventory: Dict<text, text>
+    visibility_snapshot_selected: Dict<text, text>
+
+pub fn native_entry_closure_request_driver_inputs_v1(request: NativeEntryClosureRequestV1,
+        expected_policy_digest: text) -> Result<NativeEntryClosureDriverInputsV1, text>:
+    if request.binding.policy_digest != expected_policy_digest:
+        return Err("entry-closure-policy-mismatch")
+    val records = native_entry_closure_open_records_v1(request.receipt_path, request.receipt_digest)?
+    val authenticated = native_entry_closure_authenticated_rows_v1(request.source_root,
+        request.snapshot, request.source_digest, request.generation, request.binding)?
+    val selected = native_entry_closure_admit_rows_v1(authenticated.rows,
+        authenticated.inventory.entries, request.binding, records)?
+    # Both consumers see the same digest-checked bytes. There is no second
+    # inventory decode or manifest read between selection and visibility.
+    val maps = visibility_manifest_inventory_maps_v1(request.snapshot.snapshot_root,
+        authenticated.inventory, authenticated.rows)?
+    Ok(NativeEntryClosureDriverInputsV1(selected, maps.0, maps.1))
+
 # Process-local handoff from a CLI worker that already admitted the parent's
-# frozen request (app.io._CliCompile.native_build_closure_request_admit) to the
-# driver's compile-path `load_sources_impl`, which re-opens and re-verifies it.
-# Held in an array rather than a global optional struct payload (see the
-# nil-guard note in load_sources_impl). Take-once: a later compile in the same
-# process never inherits a consumed request.
+# frozen request to the driver. Prepared inputs never cross a process boundary.
+# The request and its authenticated inputs are consumed together.
 var _g_native_entry_closure_handoff: [NativeEntryClosureRequestV1] = []
+var _g_native_entry_closure_driver_inputs: [NativeEntryClosureDriverInputsV1] = []
 var _g_native_entry_closure_policy_collection: [EnvironmentVariantPolicyCollectionV1] = []
 var _g_native_entry_closure_library_policy: [LibraryModePolicyV1] = []
 
 pub fn native_entry_closure_handoff_clear_v1():
     _g_native_entry_closure_handoff = []
+    _g_native_entry_closure_driver_inputs = []
     _g_native_entry_closure_policy_collection = []
     _g_native_entry_closure_library_policy = []
 
@@ -182,6 +241,23 @@ pub fn native_entry_closure_handoff_install_capsule_v1(request: NativeEntryClosu
     _g_native_entry_closure_policy_collection = [collection]
     _g_native_entry_closure_library_policy = [library_policy]
     true
+
+pub fn native_entry_closure_handoff_prepare_v1(request: NativeEntryClosureRequestV1,
+        expected_policy_digest: text) -> Result<NativeEntryClosureSelectionV1, text>:
+    if _g_native_entry_closure_handoff.len() != 0:
+        return Err("entry-closure-handoff-already-installed")
+    val inputs = native_entry_closure_request_driver_inputs_v1(request, expected_policy_digest)?
+    _g_native_entry_closure_handoff = [request]
+    _g_native_entry_closure_driver_inputs = [inputs]
+    Ok(inputs.selection)
+
+pub fn native_entry_closure_handoff_prepare_capsule_v1(request: NativeEntryClosureRequestV1,
+        expected_policy_digest: text, collection: EnvironmentVariantPolicyCollectionV1,
+        library_policy: LibraryModePolicyV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    val selection = native_entry_closure_handoff_prepare_v1(request, expected_policy_digest)?
+    _g_native_entry_closure_policy_collection = [collection]
+    _g_native_entry_closure_library_policy = [library_policy]
+    Ok(selection)
 
 pub fn native_entry_closure_handoff_peek_list_v1() -> [NativeEntryClosureRequestV1]:
     _g_native_entry_closure_handoff
@@ -215,16 +291,24 @@ pub fn native_entry_closure_handoff_library_policy_take_v1() -> LibraryModePolic
     Some(policy)
 
 pub fn native_entry_closure_handoff_take_list_v1() -> [NativeEntryClosureRequestV1]:
-    if _g_native_entry_closure_handoff.len() == 0: return []
     val out = _g_native_entry_closure_handoff
     _g_native_entry_closure_handoff = []
+    _g_native_entry_closure_driver_inputs = []
     out
 
+pub struct NativeEntryClosurePreparedHandoffV1:
+    requests: [NativeEntryClosureRequestV1]
+    inputs: [NativeEntryClosureDriverInputsV1]
+
+pub fn native_entry_closure_handoff_take_prepared_v1() -> NativeEntryClosurePreparedHandoffV1:
+    val inputs = _g_native_entry_closure_driver_inputs
+    val requests = native_entry_closure_handoff_take_list_v1()
+    NativeEntryClosurePreparedHandoffV1(requests, inputs)
+
 pub fn native_entry_closure_handoff_take_v1() -> NativeEntryClosureRequestV1?:
-    if _g_native_entry_closure_handoff.len() == 0: return None
-    val request = _g_native_entry_closure_handoff[0]
-    _g_native_entry_closure_handoff = []
-    Some(request)
+    val requests = native_entry_closure_handoff_take_list_v1()
+    if requests.len() == 0: return None
+    Some(requests[0])
 
 # Called after request admission. Reopen the pinned generation, never CURRENT,
 # and verify the snapshot before producing a complete absence universe.
@@ -238,7 +322,7 @@ pub fn native_entry_closure_visibility_maps_v1(request: NativeEntryClosureReques
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         request.source_root, snapshot.snapshot_root, snapshot.revision_id)
     if cache_root == "": return Err("visibility-manifest-inventory-owner-invalid")
-    val opened = compile_source_inventory_read_at_pointer_v1(cache_root, request.source_digest)
+    val opened = compile_source_inventory_read_admitted_digest_v1(cache_root, request.source_digest, true)
     if not opened.valid or not opened.inventory.? or opened.digest != request.source_digest or
             opened.inventory!.generation != request.generation:
         return Err("visibility-manifest-inventory-generation-invalid")
@@ -246,9 +330,12 @@ pub fn native_entry_closure_visibility_maps_v1(request: NativeEntryClosureReques
         snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if manifest.is_err(): return Err("visibility-manifest-inventory-unreadable")
     val bytes = manifest.unwrap()
-    if sha256_text(bytes) != snapshot.inventory_digest or bytes.split("\n").len() != snapshot.inventory_count:
+    if sha256_text(bytes) != snapshot.inventory_digest:
         return Err("visibility-manifest-snapshot-inventory-changed")
-    visibility_manifest_inventory_maps_v1(snapshot.snapshot_root, opened.inventory!, bytes)
+    val rows = bytes.split("\n")
+    if rows.len() != snapshot.inventory_count:
+        return Err("visibility-manifest-snapshot-inventory-changed")
+    visibility_manifest_inventory_maps_v1(snapshot.snapshot_root, opened.inventory!, rows)
 
 pub fn native_entry_closure_request_source_roots_v1(request: NativeEntryClosureRequestV1) -> [text]:
     request.binding.source_roots

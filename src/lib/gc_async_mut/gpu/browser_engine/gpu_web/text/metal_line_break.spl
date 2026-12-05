@@ -1,0 +1,550 @@
+"""Apple Metal line breaking for resolved Latin text runs.
+
+Mirrors `cuda_line_break.spl` cleanly for Metal:
+- Enforces fixed-width + resolved-metrics + Latin-only admission before submit.
+- Validates `ProcessingBackendArtifact` (`target == MetalMsl`, `format == "msl"`,
+  `entry_point == "web_line_break_latin"`, exact `semantic_key`) BEFORE
+  `metal_sffi_compile_shader`.
+- Verifies device readback against `snapshot.oracle_line_boxes` and emits
+  `WebGpuLineBreakProof` + `MetalOffloadReceipt`.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_WEB_LINE_BREAK_KERNEL_ENTRY,
+    METAL_WEB_LINE_BREAK_SEMANTIC_KEY,
+    MetalOffloadDomain,
+    MetalOffloadProfile,
+    MetalOffloadReceipt,
+    MetalPlacementOrigin,
+    metal_offload_admit,
+    metal_offload_artifact,
+    metal_offload_default_binding,
+    metal_offload_make_ticket,
+    metal_offload_observe_ticket,
+    metal_offload_quarantine_release_safe,
+    metal_offload_receipt_new,
+    metal_offload_validate_kernel_artifact
+}
+use std.common.processing.backend_contract.{ProcessingBackendArtifact}
+use std.common.structural.layout.{LAYOUT_LENGTH_PX}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L2_STAGE_SERVICE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.contracts.*
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    metal_buffer_download_ptr,
+    metal_buffer_upload_ptr,
+    metal_set_bytes_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    metal_encode_finish_and_destroy,
+    metal_raw_alloc,
+    metal_raw_free,
+    metal_raw_read_i32,
+    metal_raw_write_i32,
+    metal_raw_write_u32s,
+    metal_wait_or_quarantine
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_command_buffer,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_dispatch_compute,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer
+}
+
+pub val WEB_METAL_LINE_BREAK_PARAM_BYTES: i64 = 8
+
+struct _WebMetalLineBreakCandidate:
+    node: WebLayoutNodeSnapshot
+    max_width: i64
+
+pub struct WebMetalLineBreakOutcome:
+    proof: WebGpuLineBreakProof
+    receipt: MetalOffloadReceipt
+
+# @allow(primitive_api): embedded MSL Latin line-break kernel source text
+pub fn web_metal_line_break_msl_source() -> text:
+    "#include <metal_stdlib>\n" +
+    "using namespace metal;\n" +
+    "struct WebLineBreakParams {\n" +
+    "    uint count;\n" +
+    "    uint max_width;\n" +
+    "};\n" +
+    "kernel void web_line_break_latin(\n" +
+    "    device const uint* advances [[buffer(0)]],\n" +
+    "    device const uint* spaces [[buffer(1)]],\n" +
+    "    device uint* output [[buffer(2)]],\n" +
+    "    constant WebLineBreakParams& params [[buffer(3)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid != 0u) { return; }\n" +
+    "    uint count = params.count;\n" +
+    "    uint max_width = params.max_width;\n" +
+    "    uint i = 0u;\n" +
+    "    uint line_start = 0u;\n" +
+    "    uint line_w = 0u;\n" +
+    "    uint last_space = 0u;\n" +
+    "    uint line_count = 0u;\n" +
+    "    while (i < count) {\n" +
+    "        uint next_w = line_w + advances[i];\n" +
+    "        if (next_w <= max_width) {\n" +
+    "            if (spaces[i] != 0u) { last_space = i; }\n" +
+    "            line_w = next_w;\n" +
+    "            i += 1u;\n" +
+    "        } else {\n" +
+    "            uint line_end;\n" +
+    "            if (i == line_start) { line_end = i + 1u; }\n" +
+    "            else if (last_space > line_start) { line_end = last_space; }\n" +
+    "            else { line_end = i; }\n" +
+    "            output[1u + line_count * 2u] = line_start;\n" +
+    "            output[1u + line_count * 2u + 1u] = line_end;\n" +
+    "            line_count += 1u;\n" +
+    "            line_start = line_end;\n" +
+    "            while (line_start < count && spaces[line_start] != 0u) {\n" +
+    "                line_start += 1u;\n" +
+    "            }\n" +
+    "            i = line_start;\n" +
+    "            line_w = 0u;\n" +
+    "            last_space = line_start;\n" +
+    "        }\n" +
+    "    }\n" +
+    "    if (line_start < count) {\n" +
+    "        output[1u + line_count * 2u] = line_start;\n" +
+    "        output[1u + line_count * 2u + 1u] = count;\n" +
+    "        line_count += 1u;\n" +
+    "    }\n" +
+    "    output[0] = line_count;\n" +
+    "}\n"
+
+# @allow(primitive_api): embedded default MetalMsl artifact carrying Web line-break kernel
+pub fn web_metal_line_break_default_artifact() -> ProcessingBackendArtifact:
+    metal_offload_artifact(
+        METAL_WEB_LINE_BREAK_KERNEL_ENTRY,
+        web_metal_line_break_msl_source(),
+        METAL_WEB_LINE_BREAK_SEMANTIC_KEY
+    )
+
+fn _web_metal_line_break_width(snapshot: WebLayoutSnapshot, node: WebLayoutNodeSnapshot) -> i64:
+    if node.semantics.box.width.unit == LAYOUT_LENGTH_PX and node.semantics.box.width.value > 0:
+        return node.semantics.box.width.value
+    for parent in snapshot.nodes:
+        if parent.id == node.parent_id and parent.semantics.box.width.unit == LAYOUT_LENGTH_PX:
+            var width = parent.semantics.box.width.value
+            if parent.semantics.box.border_box:
+                width = width - parent.semantics.box.padding.left - parent.semantics.box.padding.right
+                width = width - parent.semantics.box.border.left - parent.semantics.box.border.right
+            return width
+    -1
+
+fn _web_metal_line_break_latin(text_value: text) -> bool:
+    for ch in text_value.chars():
+        val code = ch.char_code_at(0)
+        if code < 32 or code > 591:
+            return false
+    true
+
+fn _web_metal_line_break_candidates(snapshot: WebLayoutSnapshot) -> [_WebMetalLineBreakCandidate]:
+    var candidates: [_WebMetalLineBreakCandidate] = []
+    for node in snapshot.nodes:
+        if node.tag == "#text":
+            candidates.push(_WebMetalLineBreakCandidate(
+                node: node,
+                max_width: _web_metal_line_break_width(snapshot, node)
+            ))
+    candidates
+
+fn _web_metal_line_break_admission_fault(candidates: [_WebMetalLineBreakCandidate]) -> text:
+    if candidates.len() == 0:
+        return "metal-line-break-no-text"
+    for candidate in candidates:
+        val node = candidate.node
+        if candidate.max_width <= 0 or candidate.max_width > 2147483647:
+            return "metal-line-break-fixed-width-required"
+        if (not node.text_metrics.available or node.text_metrics.font_identity == "" or
+            node.text_metrics.advances.len() != node.text_content.len() or
+            node.text_metrics.line_height <= 0):
+            return "metal-line-break-resolved-metrics-required"
+        if node.text_content.len() == 0:
+            return "metal-line-break-empty-text"
+        if not _web_metal_line_break_latin(node.text_content):
+            return "metal-line-break-complex-script"
+        for advance in node.text_metrics.advances:
+            if advance <= 0 or advance > 2147483647:
+                return "metal-line-break-invalid-advance"
+    ""
+
+fn _web_metal_line_break_oracle_equal(
+    snapshot: WebLayoutSnapshot,
+    node_id: i64,
+    ranges: [WebGpuLineBreakRange]
+) -> bool:
+    var oracle_count: i64 = 0
+    for line in snapshot.oracle_line_boxes:
+        if line.node_id == node_id:
+            if oracle_count >= ranges.len():
+                return false
+            val range = ranges[oracle_count]
+            if (range.node_id != node_id or range.line_index != oracle_count or
+                range.text_start != line.text_start or range.text_end != line.text_end):
+                return false
+            oracle_count = oracle_count + 1
+    oracle_count == ranges.len()
+
+fn _web_metal_line_break_cleanup_buffers(
+    dev_advances: i64,
+    dev_spaces: i64,
+    dev_output: i64,
+    host_advances: i64,
+    host_spaces: i64,
+    host_output: i64,
+    host_params: i64,
+    release_device_safe: bool = true
+):
+    if host_advances != 0: metal_raw_free(host_advances)
+    if host_spaces != 0: metal_raw_free(host_spaces)
+    if host_output != 0: metal_raw_free(host_output)
+    if host_params != 0: metal_raw_free(host_params)
+    if not release_device_safe:
+        return
+    if dev_advances > 0: metal_sublane_free_buffer(dev_advances)
+    if dev_spaces > 0: metal_sublane_free_buffer(dev_spaces)
+    if dev_output > 0: metal_sublane_free_buffer(dev_output)
+
+fn _web_metal_line_break_failure(
+    attempted: bool,
+    admitted: bool,
+    submitted: bool,
+    synchronized: bool,
+    readback: bool,
+    ranges: [WebGpuLineBreakRange],
+    reason: text
+) -> WebGpuLineBreakProof:
+    WebGpuLineBreakProof(
+        attempted: attempted,
+        admitted: admitted,
+        submitted: submitted,
+        synchronized: synchronized,
+        device_readback: readback,
+        oracle_verified: false,
+        ranges: ranges,
+        reason: reason
+    )
+
+# @allow(primitive_api): WebMetalLineBreakOutcome carries text diagnostics and ProcessingBackendArtifact ABI
+pub fn web_metal_line_break_for_profile(
+    snapshot: WebLayoutSnapshot,
+    profile: MetalOffloadProfile,
+    binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> WebMetalLineBreakOutcome:
+    web_metal_line_break_for_provider(snapshot, profile, binding, binding, artifact)
+
+# @allow(primitive_api): WebMetalLineBreakOutcome carries text diagnostics and ProcessingBackendArtifact ABI
+pub fn web_metal_line_break_for_provider(
+    snapshot: WebLayoutSnapshot,
+    profile: MetalOffloadProfile,
+    binding: ProcessingBinding,
+    active_binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> WebMetalLineBreakOutcome:
+    val op_gen = snapshot.generation as u32
+    val ticket = metal_offload_make_ticket(binding, 0u32, op_gen)
+    val slot = SosixOperationSlot(
+        generation: op_gen,
+        state: SOSIX_OPERATION_PENDING,
+        status: 0i32,
+        transferred: 0u64,
+        partial_progress: false,
+        cancellation_requested: false,
+        deadline_ns: 0u64
+    )
+    val obs = metal_offload_observe_ticket(ticket, active_binding, 0u32, slot, true)
+    if obs.is_err():
+        val err_reason = obs.unwrap_err()
+        val proof = _web_metal_line_break_failure(false, false, false, false, false, [], err_reason)
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, err_reason
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+    val candidates = _web_metal_line_break_candidates(snapshot)
+    val admission_fault = _web_metal_line_break_admission_fault(candidates)
+    if admission_fault != "":
+        val adm = metal_offload_admit(
+            active_binding, profile, MetalOffloadDomain.WebLineBreak,
+            metal_sublane_is_available(), false, false,
+            GPU_FALLBACK_L2_STAGE_SERVICE, admission_fault
+        )
+        val proof = _web_metal_line_break_failure(
+            candidates.len() > 0, false, false, false, false, [], admission_fault
+        )
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, admission_fault
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    val artifact_err = metal_offload_validate_kernel_artifact(
+        artifact, METAL_WEB_LINE_BREAK_KERNEL_ENTRY, METAL_WEB_LINE_BREAK_SEMANTIC_KEY
+    )
+    if artifact_err != "ok":
+        val proof = _web_metal_line_break_failure(true, false, false, false, false, [], artifact_err)
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L4_DOCUMENT_COMPAT, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, artifact_err
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    val adm = metal_offload_admit(
+        active_binding, profile, MetalOffloadDomain.WebLineBreak,
+        metal_sublane_is_available(), true, false,
+        GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
+    )
+    if not adm.admitted or not adm.slot_acquired:
+        val proof = _web_metal_line_break_failure(true, false, false, false, false, [], adm.reason)
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, adm.reason
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    val session = MetalSession.create("metal")
+    if not session.init() or not session.is_valid():
+        session.release()
+        val proof = _web_metal_line_break_failure(true, true, false, false, false, [], "metal-line-break-init-failed")
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-line-break-init-failed"
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    val shader = metal_sublane_compile_shader(session.device, artifact.source)
+    if shader <= 0:
+        session.release()
+        val proof = _web_metal_line_break_failure(true, true, false, false, false, [], "metal-line-break-shader-compile-failed")
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-line-break-shader-compile-failed"
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    val pipeline = metal_sublane_create_compute_pipeline(session.device, shader, artifact.entry_point)
+    if pipeline <= 0:
+        metal_sublane_destroy_shader(shader)
+        session.release()
+        val proof = _web_metal_line_break_failure(true, true, false, false, false, [], "metal-line-break-pipeline-create-failed")
+        val rec = metal_offload_receipt_new(
+            profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-line-break-pipeline-create-failed"
+        )
+        return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+    var all_ranges: [WebGpuLineBreakRange] = []
+    var total_upload_bytes: i64 = 0
+    var total_readback_bytes: i64 = 0
+    for candidate in candidates:
+        var advances: [u32] = []
+        var spaces: [u32] = []
+        var index: i64 = 0
+        while index < candidate.node.text_metrics.advances.len():
+            advances.push(candidate.node.text_metrics.advances[index] as u32)
+            spaces.push(if candidate.node.text_content.char_code_at(index) == 32: 1u32 else: 0u32)
+            index = index + 1
+        val count = advances.len().to_i64()
+        val input_bytes = count * 4
+        val output_bytes = (1 + count * 2) * 4
+        val dev_advances = metal_sublane_alloc_buffer(session.device, input_bytes)
+        val dev_spaces = metal_sublane_alloc_buffer(session.device, input_bytes)
+        val dev_output = metal_sublane_alloc_buffer(session.device, output_bytes)
+        val host_advances = metal_raw_alloc(input_bytes)
+        val host_spaces = metal_raw_alloc(input_bytes)
+        val host_output = metal_raw_alloc(output_bytes)
+        val host_params = metal_raw_alloc(WEB_METAL_LINE_BREAK_PARAM_BYTES)
+        if (dev_advances <= 0 or dev_spaces <= 0 or dev_output <= 0 or
+            host_advances == 0 or host_spaces == 0 or host_output == 0 or host_params == 0):
+            _web_metal_line_break_cleanup_buffers(
+                dev_advances, dev_spaces, dev_output,
+                host_advances, host_spaces, host_output, host_params
+            )
+            metal_sublane_destroy_pipeline(pipeline)
+            metal_sublane_destroy_shader(shader)
+            session.release()
+            val proof = _web_metal_line_break_failure(true, true, false, false, false, all_ranges, "metal-line-break-allocation-failed")
+            val rec = metal_offload_receipt_new(
+                profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+                MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "metal-line-break-allocation-failed"
+            )
+            return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+        metal_raw_write_u32s(host_advances, advances)
+        metal_raw_write_u32s(host_spaces, spaces)
+        metal_raw_write_i32(host_params, 0, count as i32)
+        metal_raw_write_i32(host_params, 4, candidate.max_width as i32)
+
+        val uploaded = (metal_buffer_upload_ptr(dev_advances, host_advances, input_bytes) != 0 and
+            metal_buffer_upload_ptr(dev_spaces, host_spaces, input_bytes) != 0)
+        if uploaded:
+            total_upload_bytes = total_upload_bytes + input_bytes * 2
+
+        var submitted = false
+        var synchronized = false
+        var release_device_safe = true
+        if uploaded:
+            val cmd = metal_sublane_create_command_buffer(session.command_queue)
+            if cmd > 0:
+                val enc = metal_sublane_create_compute_encoder(cmd)
+                if enc > 0:
+                    var ok = metal_sublane_set_buffer(enc, dev_advances, 0, 0)
+                    if ok: ok = metal_sublane_set_buffer(enc, dev_spaces, 0, 1)
+                    if ok: ok = metal_sublane_set_buffer(enc, dev_output, 0, 2)
+                    if ok: ok = metal_set_bytes_ptr(enc, host_params, WEB_METAL_LINE_BREAK_PARAM_BYTES, 3) != 0
+                    if ok: ok = metal_sublane_dispatch_compute(enc, pipeline, 1, 1, 1, 1, 1, 1)
+                    ok = metal_encode_finish_and_destroy(enc, ok)
+                    if ok and metal_sublane_commit_command_buffer(cmd):
+                        submitted = true
+                        val (sync_ok, safe_reap) = metal_wait_or_quarantine(cmd, 0, 0, 0)
+                        synchronized = sync_ok
+                        release_device_safe = safe_reap
+                    else:
+                        metal_sublane_release_uncommitted_submission(cmd, 0, 0)
+                else:
+                    metal_sublane_destroy_command_buffer(cmd)
+
+        val readback = synchronized and metal_buffer_download_ptr(host_output, dev_output, output_bytes) != 0
+        if readback:
+            total_readback_bytes = total_readback_bytes + output_bytes
+
+        var node_ranges: [WebGpuLineBreakRange] = []
+        if readback:
+            val line_count = metal_raw_read_i32(host_output, 0) as i64
+            if line_count < 0 or line_count > count:
+                _web_metal_line_break_cleanup_buffers(
+                    dev_advances, dev_spaces, dev_output,
+                    host_advances, host_spaces, host_output, host_params
+                )
+                metal_sublane_destroy_pipeline(pipeline)
+                metal_sublane_destroy_shader(shader)
+                session.release()
+                val proof = _web_metal_line_break_failure(true, true, submitted, synchronized, true, all_ranges, "metal-line-break-readback-shape-mismatch")
+                val rec = metal_offload_receipt_new(
+                    profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+                    MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                    total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "metal-line-break-readback-shape-mismatch"
+                )
+                return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+            var line_index: i64 = 0
+            while line_index < line_count:
+                val offset = 4 + line_index * 8
+                node_ranges.push(WebGpuLineBreakRange(
+                    node_id: candidate.node.id,
+                    line_index: line_index,
+                    text_start: metal_raw_read_i32(host_output, offset) as i64,
+                    text_end: metal_raw_read_i32(host_output, offset + 4) as i64
+                ))
+                line_index = line_index + 1
+
+        _web_metal_line_break_cleanup_buffers(
+            dev_advances, dev_spaces, dev_output,
+            host_advances, host_spaces, host_output, host_params,
+            release_device_safe
+        )
+        if not uploaded or not submitted or not synchronized or not readback:
+            if release_device_safe:
+                metal_sublane_destroy_pipeline(pipeline)
+                metal_sublane_destroy_shader(shader)
+                session.release()
+            val reason = if not uploaded:
+                "metal-line-break-upload-failed"
+            elif not submitted:
+                "metal-line-break-submit-failed"
+            elif not synchronized and not release_device_safe:
+                "metal-line-break-sync-quarantine-pending"
+            elif not synchronized:
+                "metal-line-break-sync-failed"
+            else:
+                "metal-line-break-readback-failed"
+            val proof = _web_metal_line_break_failure(true, true, submitted, synchronized, readback, all_ranges, reason)
+            val rec = metal_offload_receipt_new(
+                profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+                MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, reason
+            )
+            return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+        if not _web_metal_line_break_oracle_equal(snapshot, candidate.node.id, node_ranges):
+            for range in node_ranges:
+                all_ranges.push(range)
+            metal_sublane_destroy_pipeline(pipeline)
+            metal_sublane_destroy_shader(shader)
+            session.release()
+            val proof = _web_metal_line_break_failure(true, true, true, true, true, all_ranges, "metal-line-break-oracle-mismatch")
+            val rec = metal_offload_receipt_new(
+                profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+                MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L2_STAGE_SERVICE, GPU_ROUTE_GPU_FALLBACK,
+                total_upload_bytes, 0, total_readback_bytes, 0u32, false, false, "metal-line-break-oracle-mismatch"
+            )
+            return WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+        for range in node_ranges:
+            all_ranges.push(range)
+
+    metal_sublane_destroy_pipeline(pipeline)
+    metal_sublane_destroy_shader(shader)
+    session.release()
+    val proof = WebGpuLineBreakProof(
+        attempted: true,
+        admitted: true,
+        submitted: true,
+        synchronized: true,
+        device_readback: true,
+        oracle_verified: true,
+        ranges: all_ranges,
+        reason: ""
+    )
+    val rec = metal_offload_receipt_new(
+        profile, MetalOffloadDomain.WebLineBreak, active_binding, ticket,
+        MetalPlacementOrigin.Device, GPU_FALLBACK_L0_GPU_NATIVE, GPU_ROUTE_GPU,
+        total_upload_bytes, 0, total_readback_bytes, 0u32, true, true, "ok"
+    )
+    WebMetalLineBreakOutcome(proof: proof, receipt: rec)
+
+# @allow(primitive_api): returns WebMetalLineBreakOutcome carrying text diagnostics and MetalOffloadReceipt
+pub fn web_metal_line_break_with_receipt(snapshot: WebLayoutSnapshot) -> WebMetalLineBreakOutcome:
+    web_metal_line_break_for_profile(
+        snapshot,
+        MetalOffloadProfile.MetalHybrid,
+        metal_offload_default_binding(1u32, 1u32, 1u64),
+        web_metal_line_break_default_artifact()
+    )
+
+# @allow(primitive_api): returns WebGpuLineBreakProof carrying text reason field
+pub fn web_metal_line_break(snapshot: WebLayoutSnapshot) -> WebGpuLineBreakProof:
+    web_metal_line_break_with_receipt(snapshot).proof

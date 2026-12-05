@@ -8,10 +8,28 @@ use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
+@when(feature = "cache_shadow"):
 use compiler.driver.cache.integration.shadow_mode.{
     ShadowActionInputs, shadow_enabled, shadow_on_compile_start,
     shadow_on_compile_done, shadow_report
 }
+
+fn _incremental_shadow_record_v1(source: text, dependencies: [text], outputs: [text]):
+    if shadow_enabled():
+        val lookup = shadow_on_compile_start(ShadowActionInputs(
+            workspace_root: ".", source: source, dependencies: dependencies))
+        shadow_on_compile_done(lookup, outputs)
+
+fn _incremental_shadow_finish_v1():
+    if shadow_enabled():
+        shadow_report()
+@else:
+fn _incremental_shadow_record_v1(source: text, dependencies: [text], outputs: [text]):
+    pass_do_nothing
+
+fn _incremental_shadow_finish_v1():
+    pass_do_nothing
+@end
 use std.nogc_sync_mut.io_runtime.{cwd, dir_create_all, dir_list_optional}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
@@ -41,6 +59,10 @@ use compiler.driver.cache.macro_rr_invalidation_v1.{macro_rr_changed_subjects_fo
     macro_rr_affected_sources_of_path_v1, macro_rr_current_input_root_v1}
 use compiler.common.cache.reverse_reference_key.{ReverseReferenceKeyV1}
 use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_build.spl_tree_fp_memo_v1.{SplFpMemoV1, spl_fp_memo_row_v1,
+    spl_fp_memo_load_v1, spl_fp_memo_find_v1, spl_fp_memo_next_row_v1, spl_fp_memo_distrust_v1,
+    spl_fp_memo_distrust_name_v1, spl_fp_memo_digest_v1, spl_fp_memo_store_v1, spl_fp_memo_racy_margin_ns_v1,
+    spl_fp_stat_buffer_new_v1, spl_fp_stat_buffer_free_v1, spl_fp_stat_into_v1, spl_fp_stat_field_v1}
 use std.common.text_bytes.{text_to_bytes}
 use compiler.common.cache.canonical_identity.{canonical_identity_text_lt}
 use std.common.binary_inspect.{byte_to_hex}
@@ -79,6 +101,7 @@ extern fn rt_file_hash_sha256(path: text) -> text?
 extern fn rt_cli_get_args() -> [text]
 extern fn rt_time_now_unix_micros() -> i64
 extern fn rt_getpid() -> i64
+extern fn rt_process_rss_kib() -> i64
 extern fn rt_dir_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 
@@ -108,8 +131,10 @@ var _stdlib_src_fingerprint_memo: text = "@@unset@@"
 # fingerprint. Both hash large files (the compiler exe is ~60 MB, ~0.4 s per
 # sha256) and were recomputed on every call: twice per staged-codegen batch
 # (cache config + cache scope), i.e. ~190 batches x 2 in a stage-3 build.
+var _compiler_exe_hash_path_memo: text = "@@unset@@"
 var _compiler_exe_hash_memo: text = "@@unset@@"
 var _running_image_hash_memo: text = "@@unset@@"
+var _dynlib_closure_term_memo_v1: text = "@@unset@@"
 var _runtime_provider_fp_memo_path: text = "@@unset@@"
 var _runtime_provider_fp_memo: text = ""
 var _frontend_portable_root_memo_v1: text = ""
@@ -166,69 +191,73 @@ fn native_build_compiler_source_fingerprint() -> text:
     The executable sha256 in native_build_compiler_identity() does not change
     when the compiler runs its .spl sources interpreted — editing a lowering in
     src/compiler changed codegen while the cache scope stayed identical, so
-    stale objects kept getting linked. Fingerprint the compiler tree: per-file
-    "path|size|sha256" lines joined into a manifest, hashed via a temp file
-    (rt_hash_text and rt_hash_sha256 are unavailable/broken under the seed
-    interpreter). Measured ~90ms for ~2900 files. Directory entries are sorted
-    explicitly because [text].sort() is a no-op under the seed interpreter.
-    Returns "" when no
-    src/compiler tree is visible from the build cwd (deployed binary outside
-    a repo) — identity is then unchanged.
+    stale objects kept getting linked. Fingerprint the compiler tree with
+    native_build_spl_tree_fingerprint. Returns "" when no src/compiler tree is
+    visible from the build cwd (deployed binary outside a repo) — identity is
+    then unchanged.
     """
     if _compiler_src_fingerprint_memo != "@@unset@@":
         return _compiler_src_fingerprint_memo
-    val root = "src/compiler"
-    if not rt_dir_exists(root):
-        _compiler_src_fingerprint_memo = ""
-        return ""
-    # Unreadable-input paths below stay pid/time-unique ON PURPOSE: the value is
-    # folded into the cache scope key, and a fixed sentinel would match a stored
-    # entry from another unreadable tree (stale reuse). Only content-derivable
-    # fallbacks are deterministic.
-    var lines: [text] = []
-    var dirs: [text] = [root]
-    var i = 0
-    while i < dirs.len():
-        val dir = dirs[i]
-        i = i + 1
-        val listed = dir_list_optional(dir)
-        if listed == nil:
-            return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-        val entries = incremental_sorted_text(listed.unwrap())
-        for entry in entries:
-            val full = dir + "/" + entry
-            if rt_dir_exists(full):
-                dirs = dirs.push(full)
-            elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
-    # Content-derived fallback (no pid/time): the digest-via-temp-file path below
-    # wins when it works; otherwise hash the same manifest text directly.
-    val joined = lines.join("\n")
-    var fp = ""
-    dir_create_all("build")
-    val tmp = "build/.compiler_src_fp.{rt_getpid()}.tmp"
-    if rt_file_write_text(tmp, joined):
-        val digest = rt_file_hash_sha256(tmp)
-        rt_file_delete(tmp)
-        if digest != nil and digest.unwrap().len() == 64:
-            fp = "sha256:{digest.unwrap()}n{lines.len()}"
-    if fp == "":
-        fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
-    _compiler_src_fingerprint_memo = fp
+    val fp = native_build_spl_tree_fingerprint("src/compiler")
+    # pid/time-unique unfingerprintable values are not memoized, as before.
+    if not fp.starts_with("unfingerprintable-"):
+        _compiler_src_fingerprint_memo = fp
     fp
 
 pub fn native_build_spl_tree_fingerprint(root: text) -> text:
     """Content fingerprint of every *.spl under `root` ("" when root is absent).
 
     Per-file "path|size|sha256" lines in sorted walk order, digested via a
-    pid-scoped temp file (same method as the compiler-source fingerprint).
+    pid-scoped temp file (rt_hash_text and rt_hash_sha256 are unavailable or
+    broken under the seed interpreter). Directory entries are sorted
+    explicitly because [text].sort() is a no-op under the seed interpreter.
+
+    In an AOT-native process the per-file sha256 may come from the stat memo
+    (spl_tree_fp_memo_v1.spl) for an unchanged, non-racy file; the manifest
+    lines, and so the value, are the same as a full hash.
     """
     if not rt_dir_exists(root):
         return ""
+    # Unreadable-input paths below stay pid/time-unique ON PURPOSE: the value is
+    # folded into the cache scope key, and a fixed sentinel would match a stored
+    # entry from another unreadable tree (stale reuse). Only content-derivable
+    # fallbacks are deterministic.
+    val use_memo = process_runtime_is_aot_native_v1()
+    var trace = false
+    if use_memo:
+        trace = (sosix_env_get_nullable("SIMPLE_SPL_FP_MEMO_TRACE") ?? "") == "1"
+    var rss_start: i64 = 0
+    if trace:
+        rss_start = rt_process_rss_kib()
+    # Reference time for the racy rule: taken before any file is read.
+    val ref_ns = rt_time_now_unix_micros() * 1000
+    var memo_loaded = false
+    var memo = SplFpMemoV1(root: root, ref_ns: 0, content: "", length: 0, body_start: 0, count: 0)
+    var load_note = "disabled"
+    if use_memo:
+        val loaded = spl_fp_memo_load_v1(root)
+        if loaded.is_ok():
+            memo = loaded.unwrap()
+            memo_loaded = true
+            load_note = "ok"
+        else:
+            load_note = loaded.unwrap_err()
+    var rss_loaded: i64 = 0
+    if trace:
+        rss_loaded = rt_process_rss_kib()
+    # One descriptor buffer for the whole walk: a stat retains nothing.
+    var stat_buffer: i64 = 0
+    if use_memo:
+        stat_buffer = spl_fp_stat_buffer_new_v1()
+    # Plain locals for the hot lookups (no struct argument per call).
+    val memo_text = memo.content
+    val memo_len = memo.length
+    val memo_ref_ns = memo.ref_ns
+    val memo_count = memo.count
+    var cursor = memo.body_start
+    var rehashed = 0
+    var stat_failed = 0
+    var misses_traced = 0
     var lines: [text] = []
     var dirs: [text] = [root]
     var i = 0
@@ -237,6 +266,7 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
         i = i + 1
         val listed = dir_list_optional(dir)
         if listed == nil:
+            spl_fp_stat_buffer_free_v1(stat_buffer)
             return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
         val entries = incremental_sorted_text(listed.unwrap())
         for entry in entries:
@@ -244,11 +274,60 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
             if rt_dir_exists(full):
                 dirs = dirs.push(full)
             elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
+                var hit = false
+                var digest = ""
+                if use_memo:
+                    if not spl_fp_stat_into_v1(full, stat_buffer):
+                        stat_failed = stat_failed + 1
+                    elif memo_count > 0:
+                        val row = spl_fp_memo_find_v1(memo_text, memo_len, cursor, full)
+                        var why: i64 = 4
+                        if row >= 0:
+                            cursor = spl_fp_memo_next_row_v1(memo_text, memo_len, row)
+                            why = spl_fp_memo_distrust_v1(memo_text, memo_len, memo_ref_ns, row,
+                                spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                                spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                                spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5))
+                            if why == 0:
+                                digest = spl_fp_memo_digest_v1(memo_text, memo_len, row)
+                                hit = true
+                        if why != 0 and trace and misses_traced < 3:
+                            misses_traced = misses_traced + 1
+                            val why_name = if why == 4: "not-found" else: spl_fp_memo_distrust_name_v1(why)
+                            eprint("[spl-fp-memo] miss root={root} path={full} why={why_name} row={row}")
+                if not hit:
+                    val file_digest = rt_file_hash_sha256(full)
+                    if file_digest == nil:
+                        # An unreadable source cannot be fingerprinted: never fresh.
+                        spl_fp_stat_buffer_free_v1(stat_buffer)
+                        return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
+                    digest = file_digest.unwrap()
+                    rehashed = rehashed + 1
+                lines = lines.push("{full}|{rt_file_size(full)}|{digest}")
+    # Rewrite the memo only when it changed. Rows are rebuilt in a second pass
+    # from `lines` (no per-file memo array held during the walk). A file edited
+    # between its hash and this re-stat gets a ctime >= ref_ns, so the racy rule
+    # keeps the next walk from trusting the (older) digest recorded here.
+    val stored = use_memo and (not memo_loaded or rehashed > 0 or stat_failed > 0 or
+        lines.len() != memo_count)
+    if stored:
+        var rows: [text] = []
+        for line in lines:
+            val head_len = line.byte_len() - 65
+            val head = line.substring(0, head_len)
+            val bar = head.last_index_of("|")
+            if bar > 0:
+                val path = head.substring(0, bar)
+                if spl_fp_stat_into_v1(path, stat_buffer):
+                    rows = rows.push(spl_fp_memo_row_v1(path,
+                        spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                        spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                        spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5),
+                        line.substring(head_len + 1)))
+        spl_fp_memo_store_v1(root, ref_ns, rows)
+    spl_fp_stat_buffer_free_v1(stat_buffer)
+    if trace:
+        eprint("[spl-fp-memo] root={root} load={load_note} entries={memo_count} files={lines.len()} hits={lines.len() - rehashed} rehashed={rehashed} stat_failed={stat_failed} stored={stored} margin_ns={spl_fp_memo_racy_margin_ns_v1()} rss_kib={rss_start}->{rss_loaded}(loaded)->{rt_process_rss_kib()}")
     # Content-derived fallback (no pid/time): the digest-via-temp-file path below
     # wins when it works; otherwise hash the same manifest text directly.
     val joined = lines.join("\n")
@@ -284,51 +363,17 @@ fn native_build_frontend_source_fingerprint() -> text:
     """
     if _frontend_src_fingerprint_memo != "@@unset@@":
         return _frontend_src_fingerprint_memo
-    val root = "src/compiler/10.frontend"
-    if not rt_dir_exists(root):
-        _frontend_src_fingerprint_memo = ""
-        return ""
-    var lines: [text] = []
-    var dirs: [text] = [root]
-    var i = 0
-    while i < dirs.len():
-        val dir = dirs[i]
-        i = i + 1
-        val listed = dir_list_optional(dir)
-        if listed == nil:
-            return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-        val entries = incremental_sorted_text(listed.unwrap())
-        for entry in entries:
-            val full = dir + "/" + entry
-            if rt_dir_exists(full):
-                dirs = dirs.push(full)
-            elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
-    # Content-derived fallback (no pid/time): the digest-via-temp-file path below
-    # wins when it works; otherwise hash the same manifest text directly.
-    val joined = lines.join("\n")
-    var fp = ""
-    dir_create_all("build")
-    val tmp = "build/.frontend_src_fp.{rt_getpid()}.tmp"
-    if rt_file_write_text(tmp, joined):
-        val digest = rt_file_hash_sha256(tmp)
-        rt_file_delete(tmp)
-        if digest != nil and digest.unwrap().len() == 64:
-            fp = "sha256:{digest.unwrap()}n{lines.len()}"
-    if fp == "":
-        fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
-    _frontend_src_fingerprint_memo = fp
+    val fp = native_build_spl_tree_fingerprint("src/compiler/10.frontend")
+    # pid/time-unique unfingerprintable values are not memoized, as before.
+    if not fp.starts_with("unfingerprintable-"):
+        _frontend_src_fingerprint_memo = fp
     fp
 
 fn native_build_frontend_path_hex_v1(value: text) -> text:
-    var encoded = ""
+    var parts: [text] = []
     for byte in value.bytes():
-        encoded = encoded + byte_to_hex(byte as i64)
-    encoded
+        parts.push(byte_to_hex(byte as i64))
+    parts.join("")
 
 fn native_build_frontend_absolute_v1(path: text) -> bool:
     val value = path.replace("\\", "/")
@@ -418,6 +463,75 @@ pub fn native_build_frontend_portable_source_digest_v1(source_root: text,
     _frontend_portable_digest_memo_v1 = identity
     identity
 
+fn _native_build_bin_fp_cache_dir_v1() -> text:
+    val override_dir = sosix_env_get_nullable("SIMPLE_BIN_FP_CACHE_DIR") ?? ""
+    if override_dir != "":
+        return override_dir.replace("\\", "/")
+    if host_is_windows_host():
+        val local_app = sosix_env_get_nullable("LOCALAPPDATA") ?? ""
+        if local_app != "":
+            return local_app.replace("\\", "/") + "/Simple/cache/bin-fp-v1"
+        val tmp = sosix_env_get_nullable("TEMP") ?? sosix_env_get_nullable("TMP") ?? ""
+        if tmp != "":
+            return tmp.replace("\\", "/") + "/simple-bin-fp-v1"
+    val xdg = sosix_env_get_nullable("XDG_CACHE_HOME") ?? ""
+    if xdg != "":
+        return xdg.replace("\\", "/") + "/simple/bin-fp-v1"
+    "/tmp/simple-bin-fp-v1"
+
+fn _native_build_cached_binary_sha256_v1(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    if _compiler_exe_hash_path_memo == norm and native_build_canonical_sha256_v1(_compiler_exe_hash_memo):
+        return _compiler_exe_hash_memo
+    val use_memo = process_runtime_is_aot_native_v1()
+    val cache_dir = if use_memo: _native_build_bin_fp_cache_dir_v1() else: ""
+    val memo_path = if cache_dir != "": cache_dir + "/" + sha256_text(norm) + ".memo" else: ""
+    val seal_path = if memo_path != "": memo_path + ".sha256" else: ""
+    val ref_ns = if use_memo: rt_time_now_unix_micros() * 1000 else: 0
+    var stat_buffer: i64 = 0
+    if use_memo and memo_path != "":
+        stat_buffer = spl_fp_stat_buffer_new_v1()
+        if spl_fp_stat_into_v1(norm, stat_buffer):
+            val seal_opt = file_read_regular_no_follow_bounded(seal_path, 128)
+            val memo_opt = file_read_regular_no_follow_bounded(memo_path, 4096)
+            if seal_opt.? and memo_opt.?:
+                val memo_text = memo_opt.unwrap()
+                if sha256_text(memo_text) == seal_opt.unwrap().strip():
+                    val lines = memo_text.split("\n")
+                    if lines.len() >= 3 and lines[0] == "simple-bin-fp-memo-v1":
+                        val saved_ref = lines[1].to_i64() ?? 0
+                        val row_line = lines[2]
+                        val row_text = memo_text
+                        val header_len = lines[0].byte_len() + 1 + lines[1].byte_len() + 1
+                        if saved_ref > 0 and row_line != "":
+                            val why = spl_fp_memo_distrust_v1(row_text, row_text.byte_len(), saved_ref, header_len,
+                                spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                                spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                                spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5))
+                            if why == 0:
+                                val cached = spl_fp_memo_digest_v1(row_text, row_text.byte_len(), header_len)
+                                if native_build_canonical_sha256_v1(cached):
+                                    spl_fp_stat_buffer_free_v1(stat_buffer)
+                                    return cached
+    if val digest = rt_file_hash_sha256(norm):
+        if native_build_canonical_sha256_v1(digest):
+            if stat_buffer != 0 and memo_path != "":
+                if dir_create_all(cache_dir) and spl_fp_stat_into_v1(norm, stat_buffer):
+                    val row = spl_fp_memo_row_v1(norm,
+                        spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                        spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                        spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5),
+                        digest)
+                    val payload = "simple-bin-fp-memo-v1\n{ref_ns}\n{row}\n"
+                    if file_atomic_write(memo_path, payload):
+                        file_atomic_write(seal_path, sha256_text(payload))
+            if stat_buffer != 0:
+                spl_fp_stat_buffer_free_v1(stat_buffer)
+            return digest
+    if stat_buffer != 0:
+        spl_fp_stat_buffer_free_v1(stat_buffer)
+    ""
+
 fn native_build_compiler_executable_hash() -> text:
     if _compiler_exe_hash_memo == "@@unset@@":
         _compiler_exe_hash_memo = _native_build_compiler_executable_hash_uncached()
@@ -453,9 +567,10 @@ fn _native_build_compiler_executable_hash_uncached() -> text:
     val candidates = native_build_compiler_exe_candidates_v1(simple_bin, argv0)
     for candidate in candidates:
         if rt_file_exists(candidate):
-            if val hash = rt_file_hash_sha256(candidate):
-                if hash.len() == 64:
-                    return hash
+            val hash = _native_build_cached_binary_sha256_v1(candidate)
+            if hash.len() == 64:
+                _compiler_exe_hash_path_memo = candidate.replace("\\", "/")
+                return hash
     # Fail loud: an empty identity disables cross-run cache reuse.
     eprint("[native-build] compiler executable hash unavailable (SIMPLE_BINARY='{simple_bin}' argv0='{argv0}'); frontend caches are per-process this run\n")
     ""
@@ -726,10 +841,93 @@ fn native_build_running_image_hash() -> text:
         val image_path = native_build_select_running_image_path_v1(
             proc_self_exists, is_windows, raw_platform, win_path, mac_path)
         if image_path != "" and rt_file_exists(image_path):
-            if val image_hash = rt_file_hash_sha256(image_path):
-                if native_build_canonical_sha256_v1(image_hash):
-                    _running_image_hash_memo = image_hash
+            val image_hash = _native_build_cached_binary_sha256_v1(image_path)
+            if native_build_canonical_sha256_v1(image_hash):
+                _running_image_hash_memo = image_hash
     _running_image_hash_memo
+
+# A dynlib compiler (Phase 3 `--link-mode=dynlib`: a thin exe with RUNPATH
+# `$ORIGIN:$ORIGIN/lib` and DT_NEEDED libsimple-{app,compiler,compiler-common,std}.so)
+# keeps its compiler code in those libraries, so the executable hash alone does
+# not identify the producer: a rebuilt libsimple-compiler.so under an unchanged
+# thin exe kept every cache identity and reused stale objects/HIR. The closure
+# is read from what THIS process actually mapped (/proc/self/maps), not guessed
+# from $ORIGIN, because LD_LIBRARY_PATH is searched before RUNPATH.
+# Bug: doc/08_tracking/bug/dynlib_compiler_cache_identity_ignores_loaded_so_2026-11-29.md
+
+fn native_build_dynlib_closure_basename_v1(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0:
+        return path
+    path.substring(slash + 1, path.byte_len())
+
+pub fn native_build_dynlib_closure_paths_from_maps_v1(maps_text: text) -> [text]:
+    """File-backed `libsimple*` mappings in /proc/<pid>/maps text, each once,
+    sorted. A mapping whose file was replaced keeps its ` (deleted)` suffix so
+    the term fails closed rather than hashing the replacement."""
+    var seen: {text: bool} = {}
+    var paths: [text] = []
+    for line in maps_text.split("\n"):
+        val slash = line.index_of(" /")
+        if slash < 0:
+            continue
+        val path = line.substring(slash + 1, line.byte_len()).trim()
+        val base = native_build_dynlib_closure_basename_v1(
+            path.replace(" (deleted)", ""))
+        if not base.starts_with("libsimple"):
+            continue
+        if not (base.contains(".so") or base.ends_with(".dylib")):
+            continue
+        if seen.contains_key(path):
+            continue
+        seen[path] = true
+        paths = paths.push(path)
+    incremental_sorted_text(paths)
+
+pub fn native_build_dynlib_closure_term_from_v1(paths: [text], digests: [text]) -> text:
+    """"" when no libsimple library is loaded (a one-binary compiler: identity
+    unchanged); "@unavailable" when any library cannot be bound; else the sha256
+    of `basename|digest` rows (directory-independent, so a copied lane shares)."""
+    if paths.len() == 0:
+        return ""
+    if digests.len() != paths.len():
+        return "@unavailable"
+    var rows: [text] = []
+    var index = 0
+    while index < paths.len():
+        val path = paths[index]
+        val digest = digests[index]
+        if path.ends_with(" (deleted)") or not native_build_canonical_sha256_v1(digest):
+            return "@unavailable"
+        rows = rows.push("{native_build_dynlib_closure_basename_v1(path)}|{digest}")
+        index = index + 1
+    sha256_text(incremental_sorted_text(rows).join("\n"))
+
+pub fn native_build_exe_identity_with_dynlibs_v1(executable_hash: text, closure_term: text) -> text:
+    """Executable term of the producer/frontend identity. Byte-identical to the
+    bare hash when no libsimple library is loaded."""
+    if closure_term == "":
+        return executable_hash
+    "{executable_hash}+dynlibs:{closure_term}"
+
+fn native_build_dynlib_closure_term_v1() -> text:
+    if _dynlib_closure_term_memo_v1 == "@@unset@@":
+        _dynlib_closure_term_memo_v1 = ""
+        # Only Linux-style procfs exposes the mapped set; elsewhere the term
+        # stays "" (no change from before; see the bug record for the gap).
+        if rt_file_exists("/proc/self/maps"):
+            val maps_opt = file_read_nullable("/proc/self/maps")
+            if maps_opt.is_none():
+                _dynlib_closure_term_memo_v1 = "@unavailable"
+                return _dynlib_closure_term_memo_v1
+            val paths = native_build_dynlib_closure_paths_from_maps_v1(maps_opt.unwrap())
+            var digests: [text] = []
+            for path in paths:
+                val digest = if path.ends_with(" (deleted)"): ""
+                    else: rt_file_hash_sha256(path) ?? ""
+                digests = digests.push(digest)
+            _dynlib_closure_term_memo_v1 = native_build_dynlib_closure_term_from_v1(paths, digests)
+    _dynlib_closure_term_memo_v1
 
 fn native_build_unadmitted_producer_identity(executable_hash: text,
         compiler_source_fingerprint: text, runtime_provider_fingerprint: text,
@@ -858,6 +1056,13 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
         val abi_receipt_path = sosix_env_get_nullable("SIMPLE_ABI_ADMISSION_RECEIPT") ?? ""
         val abi_version = rt_simple_abi_version()
         val abi_deferred = rt_simple_abi_version_deferred() != 0
+        # The receipt/decision checks below compare the RAW exe hash with
+        # externally written digests; only the composed identity binds the
+        # loaded libsimple-*.so closure (dynlib compiler).
+        val dynlibs = native_build_dynlib_closure_term_v1()
+        if dynlibs == "@unavailable":
+            return native_build_uncacheable_abi_identity("dynlib-closure-unavailable")
+        val exe_identity = native_build_exe_identity_with_dynlibs_v1(hash, dynlibs)
         if abi_policy == "" or abi_receipt_path == "":
             val running_hash = if abi_policy == "" and abi_receipt_path == "":
                 native_build_running_image_hash()
@@ -866,7 +1071,7 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
             val decision = native_build_unadmitted_identity_decision_v1(
                 hash, running_hash, abi_policy, abi_receipt_path)
             if decision == "stable":
-                return native_build_unadmitted_producer_identity(hash, compiler_fp,
+                return native_build_unadmitted_producer_identity(exe_identity, compiler_fp,
                     runtime_fp, runtime_bundle, abi_version, abi_deferred)
             eprint("[native-build] no ABI admission and no stable compiler identity ({decision}); native object cache is per-process this run\n")
             return native_build_uncacheable_abi_identity("unadmitted:{decision}")
@@ -878,7 +1083,7 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
             case Err(reason):
                 return native_build_uncacheable_abi_identity(reason)
             case Ok(admission_identity):
-                return native_build_producer_identity(hash, compiler_fp, runtime_fp,
+                return native_build_producer_identity(exe_identity, compiler_fp, runtime_fp,
                     runtime_bundle, abi_version, abi_deferred, abi_policy,
                     admission_identity)
     # Fail closed: an unknown compiler must not reuse another compiler's cache.
@@ -888,7 +1093,12 @@ pub fn native_build_frontend_identity() -> text:
     """Identity of the interpreter and front-end sources that create .fpc data."""
     val frontend_fp = native_build_frontend_source_fingerprint()
     val hash = native_build_compiler_executable_hash()
-    native_build_frontend_identity_from(hash, frontend_fp, "{rt_getpid()}-{rt_time_now_unix_micros()}")
+    val unique = "{rt_getpid()}-{rt_time_now_unix_micros()}"
+    val dynlibs = native_build_dynlib_closure_term_v1()
+    if dynlibs == "@unavailable":
+        return "uncacheable-{unique}"
+    val exe_identity = if hash == "": "" else: native_build_exe_identity_with_dynlibs_v1(hash, dynlibs)
+    native_build_frontend_identity_from(exe_identity, frontend_fp, unique)
 
 pub fn native_build_frontend_identity_from(hash: text, frontend_fp: text, unique: text) -> text:
     """Pure core of native_build_frontend_identity; `unique` is the per-process token."""
@@ -978,9 +1188,10 @@ fn native_build_cache_scope_key(
         case Some(cpu): native_build_cache_canonical_tier(cpu, target_features)
         case None: NativeCacheTierCanon(cpu: "native", features: target_features)
     val cpu_text = canon.cpu
-    var feature_text = ""
+    var feature_parts: [text] = []
     for feature in canon.features:
-        feature_text = feature_text + cache_key_frame(feature)
+        feature_parts.push(cache_key_frame(feature))
+    val feature_text = feature_parts.join("")
     val lane = native_build_cache_lane()
     # Built-in providers remain compiler-bound until their admitted receipt is
     # wired by the AOT owner. A dynamic/versioned provider supplies its receipt
@@ -1213,14 +1424,12 @@ pub fn incremental_digest_tag_v1(hex: text) -> text:
     if hex == "": return ""
     match digest_v1_new(HASH_ALGO_SHA256_V1, hex):
         case Some(d): digest_v1_text(d)
-        # @workaround bug=seed_case_nil_pattern_eq_2026-11-02
         case None: ""
 
 pub fn incremental_digest_untag_v1(tagged: text) -> text:
     match digest_v1_parse(tagged):
         case Some(d):
             if d.algo_id == HASH_ALGO_SHA256_V1: d.hex else: ""
-        # @workaround bug=seed_case_nil_pattern_eq_2026-11-02
         case None: ""
 
 pub fn incremental_fingerprint_digest_valid_v1(digest_opt: text?) -> bool:
@@ -1483,7 +1692,7 @@ fn incremental_propagate_dependency_changes(changes: IncrChangeSet,
                 else: "deleted"
             # The pre-edit companion is admitted only for the source the
             # cache recorded (fail closed on a companion rewritten in between).
-            # @workaround bug=stage2_ifexpr_continuation_else_parse_2026_11_01 reason=frozen-stage2-parser-rejects-continued-if-expression-with-trailing-else; see doc/08_tracking/bug/stage2_ifexpr_continuation_else_parse_2026_11_01.md
+            # @workaround bug=stage2_ifexpr_continuation_else_parse_2026_11_01 reason=ROOT-FIXED+STAGE2-GATED: parser fix merged (PR #5768); frozen-stage2-parser-rejects-continued-if-expression-with-trailing-else; see doc/08_tracking/bug/stage2_ifexpr_continuation_else_parse_2026_11_01.md
             var recorded_hash = ""
             if entries.contains_key(change.path):
                 recorded_hash = entries[change.path].fingerprint.content_hash
@@ -2032,18 +2241,14 @@ impl IncrementalCompiler:
             self.cache.update_entry(source, fingerprint, dependencies, outputs)
         # Cache v2 strict shadow mode (opt-in, compare-only): the legacy cache
         # above stays authoritative; v2 lookup/publish/compare runs alongside
-        # and never alters build output. Fully off unless
-        # SIMPLE_CACHE_V2_SHADOW=1.
-        if shadow_enabled():
-            val lookup = shadow_on_compile_start(ShadowActionInputs(
-                workspace_root: ".", source: source, dependencies: dependencies))
-            shadow_on_compile_done(lookup, outputs)
+        # and never alters build output. Fully off unless built with
+        # feature=cache_shadow and SIMPLE_CACHE_V2_SHADOW=1.
+        _incremental_shadow_record_v1(source, dependencies, outputs)
 
     me finish():
         """Save cache after build."""
         self.cache.save()
-        if shadow_enabled():
-            shadow_report()
+        _incremental_shadow_finish_v1()
 
     me clean():
         """Clear build cache."""
@@ -2322,19 +2527,21 @@ pub fn dependency_closure_v1(recorded: {text: [text]}, dependencies: [text]) -> 
     (live_object_key.sdn gap reexport_chain_closure, closed). nil (fail
     closed) when a reachable dependency has no recorded edges: its own
     dependencies are unknown. Sorted, de-duplicated."""
-    var seen: [text] = []
     var queue: [text] = dependencies
+    var seen: [text] = []
+    var seen_set: {text: bool} = {}
     var i = 0
     while i < queue.len():
         val dep = queue[i]
         i = i + 1
-        if seen.contains(dep):
+        if seen_set.contains_key(dep):
             continue
+        seen_set[dep] = true
         seen.push(dep)
         if not recorded.contains_key(dep):
             return nil
         for next in recorded[dep]:
-            if not seen.contains(next):
+            if not seen_set.contains_key(next):
                 queue.push(next)
     Some(incremental_sorted_text(seen))
 
@@ -2668,6 +2875,16 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
     witness and capsule-receipt match. Dependency paths are rebased onto the
     new root. A file with more than one prior-revision entry fails closed.
     Returns the number of entries moved."""
+    # Fast exit when every requested snapshot source is already present in
+    # `cache.entries`, avoiding repeated O(entries) dictionary allocations
+    # across staged native-codegen batches.
+    var needs_rebind = false
+    for source in sources:
+        if native_scv_snapshot_root_v1(source) != "" and not cache.entries.contains_key(source):
+            needs_rebind = true
+            break
+    if not needs_rebind:
+        return 0
     # neutral key -> prior-revision keys (index once: O(entries + sources)).
     var by_neutral: {text: [text]} = {}
     for key in cache.entries.keys():

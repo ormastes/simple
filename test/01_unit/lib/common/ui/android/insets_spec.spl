@@ -1,0 +1,118 @@
+# @cover src/lib/common/ui/android/insets.spl 90%
+# @tag: unit, ui, android, insets, dpi
+
+use std.spec.{describe, it, expect, step}
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_window_insets_zero
+}
+use common.ui.android.insets.{
+    AndroidSafeViewport,
+    density_to_scale_permille,
+    density_to_integer_device_scale,
+    compute_safe_viewport,
+    android_form_factor
+}
+use common.ui.form_factor.{DeviceClass}
+
+describe "Android DPI scaling conversions":
+    it "maps standard Android density buckets to scale_permille and clamps minimum to 1000":
+        step("Verify density_to_scale_permille across ldpi through xxxhdpi")
+        expect(density_to_scale_permille(160)).to_equal(1000)
+        expect(density_to_scale_permille(240)).to_equal(1500)
+        expect(density_to_scale_permille(320)).to_equal(2000)
+        expect(density_to_scale_permille(480)).to_equal(3000)
+        expect(density_to_scale_permille(640)).to_equal(4000)
+        expect(density_to_scale_permille(120)).to_equal(1000)
+        expect(density_to_scale_permille(0)).to_equal(1000)
+        expect(density_to_scale_permille(-160)).to_equal(1000)
+
+    it "maps density_dpi to integer device scale k >= 1":
+        step("Verify density_to_integer_device_scale across standard densities")
+        expect(density_to_integer_device_scale(120)).to_equal(1)
+        expect(density_to_integer_device_scale(160)).to_equal(1)
+        expect(density_to_integer_device_scale(240)).to_equal(2)
+        expect(density_to_integer_device_scale(320)).to_equal(2)
+        expect(density_to_integer_device_scale(480)).to_equal(3)
+        expect(density_to_integer_device_scale(640)).to_equal(4)
+
+describe "compute_safe_viewport":
+    it "returns full metrics viewport when insets are zero":
+        step("Verify zero insets viewport calculation")
+        val metrics = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 480, refresh_hz: 120)
+        val insets = android_window_insets_zero()
+        val vp = compute_safe_viewport(metrics, insets)
+        expect(vp.x).to_equal(0)
+        expect(vp.y).to_equal(0)
+        expect(vp.width).to_equal(1080)
+        expect(vp.height).to_equal(2400)
+        expect(vp.scale_permille).to_equal(3000)
+        expect(vp.device_scale_int).to_equal(3)
+        expect(vp.min_touch_dp).to_equal(48)
+        expect(vp.ime_active).to_equal(false)
+
+    it "takes max(top, cutout_top) and max(bottom, ime_bottom) and marks ime_active":
+        step("Verify cutout and IME inset precedence")
+        val metrics = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 320, refresh_hz: 60)
+        val insets = AndroidWindowInsets(
+            top: 48,
+            bottom: 64,
+            left: 24,
+            right: 36,
+            ime_bottom: 720,
+            cutout_top: 96
+        )
+        val vp = compute_safe_viewport(metrics, insets)
+        expect(vp.x).to_equal(24)
+        expect(vp.y).to_equal(96)
+        expect(vp.width).to_equal(1020)
+        expect(vp.height).to_equal(1584)
+        expect(vp.scale_permille).to_equal(2000)
+        expect(vp.device_scale_int).to_equal(2)
+        expect(vp.min_touch_dp).to_equal(48)
+        expect(vp.ime_active).to_equal(true)
+
+    it "keeps ime_active false when ime_bottom does not exceed bottom inset and clamps dimensions >= 0":
+        step("Verify clamping to 0 and ime_active false when IME <= nav bar")
+        val metrics = AndroidDisplayMetrics(width_px: 400, height_px: 600, density_dpi: 160, refresh_hz: 60)
+        val insets = AndroidWindowInsets(
+            top: 400,
+            bottom: 300,
+            left: 300,
+            right: 300,
+            ime_bottom: 300,
+            cutout_top: 100
+        )
+        val vp = compute_safe_viewport(metrics, insets)
+        expect(vp.x).to_equal(300)
+        expect(vp.y).to_equal(400)
+        expect(vp.width).to_equal(0)
+        expect(vp.height).to_equal(0)
+        expect(vp.ime_active).to_equal(false)
+
+describe "android_form_factor":
+    it "classifies Phone when density-independent shortest width < 600dp":
+        step("Verify 1080x2400 at 480dpi (360x800dp) and 1198x1920 at 320dpi (599x960dp) as Phone")
+        val phone = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 480, refresh_hz: 60)
+        val ff_phone = android_form_factor(phone)
+        expect(ff_phone.device).to_equal(DeviceClass.Phone)
+        expect(ff_phone.touch).to_equal(true)
+        expect(ff_phone.platform).to_equal("android")
+        expect(ff_phone.scale_permille).to_equal(3000)
+
+        val boundary_phone = AndroidDisplayMetrics(width_px: 1198, height_px: 1920, density_dpi: 320, refresh_hz: 60)
+        expect(android_form_factor(boundary_phone).device).to_equal(DeviceClass.Phone)
+
+    it "classifies Tablet when density-independent shortest width >= 600dp":
+        step("Verify 1200x1920 at 320dpi (600x960dp) and 2560x1600 at 320dpi as Tablet")
+        val boundary_tablet = AndroidDisplayMetrics(width_px: 1200, height_px: 1920, density_dpi: 320, refresh_hz: 60)
+        val ff_boundary = android_form_factor(boundary_tablet)
+        expect(ff_boundary.device).to_equal(DeviceClass.Tablet)
+        expect(ff_boundary.scale_permille).to_equal(2000)
+
+        val tablet_land = AndroidDisplayMetrics(width_px: 2560, height_px: 1600, density_dpi: 320, refresh_hz: 120)
+        val ff_tablet = android_form_factor(tablet_land)
+        expect(ff_tablet.device).to_equal(DeviceClass.Tablet)
+        expect(ff_tablet.touch).to_equal(true)

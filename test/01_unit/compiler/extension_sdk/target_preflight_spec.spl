@@ -1,0 +1,155 @@
+# Purpose and audience: executable specification for M2 extension SDK bounded schemas and V0/V2 early target preflight.
+# @req REQ-DET-ARCH-BE-01 REQ-DET-ARCH-BE-02 REQ-DET-ARCH-BE-03
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.common.extension_sdk.provider_manifest.{
+    SchemaConstraintKind, BoundedSchemaConstraint, PackageIdentityV1,
+    LoweringRegistrationEntry, GeneratedLoweringTable, ProviderManifestV1,
+    evaluate_bounded_constraint
+}
+use compiler.common.extension_sdk.target_preflight.{
+    RequirementSeverity, DomainOperationUse, PreclosedInventoryRequest,
+    CapacityProbeRequest, preflight_v0_package,
+    preflight_v2_target_requirements, preflight_extern_symbols, preflight_abi_layout,
+    preflight_preclosed_source_inventory, preflight_capacity_probe_fail_closed
+}
+
+fn _valid_manifest() -> ProviderManifestV1:
+    val id = PackageIdentityV1("pkg.nvidia.tile", "1.0.0", "1.0.0", "1.0.0", 1, "sha256-pkg", true)
+    val table = GeneratedLoweringTable.from_entries("backend.tile.nvidia", [
+        LoweringRegistrationEntry("tile.load", "f16x16", true, false),
+        LoweringRegistrationEntry("nvidia.tma.load", "f16x64", true, false)
+    ])
+    val constraints = [
+        BoundedSchemaConstraint("stages", SchemaConstraintKind.BoundedRange, "", 1, 4, 0),
+        BoundedSchemaConstraint("warp_width", SchemaConstraintKind.DivisibleBy, "", 0, 0, 32)
+    ]
+    ProviderManifestV1(
+        identity: id,
+        domain_id: "compute.tile",
+        target_triple: "nvptx64-nvidia-cuda",
+        required_capabilities: ["tensor_core"],
+        supported_capabilities: ["tensor_core", "async_copy"],
+        extern_symbols: ["rt_tile_launch", "spl_cuda_sync"],
+        abi_layout_digest: "abi-v1-abcd",
+        constraints: constraints,
+        lowering_table: table,
+        unknown_schema_feature: ""
+    )
+
+describe "Extension SDK bounded schema & V0/V2 early target preflight (BE-01..BE-03)":
+    it "rejects unknown schema features, corrupt bounds, ABI mismatches, and untrusted packages at V0 (BE-02)":
+        step("accept valid manifest at host ABI major 1")
+        val ok_m = _valid_manifest()
+        expect(preflight_v0_package(ok_m, 1).admitted).to_equal(true)
+
+        step("reject ABI mismatch")
+        expect(preflight_v0_package(ok_m, 2).admitted).to_equal(false)
+
+        step("reject unknown required schema feature")
+        var unk = _valid_manifest()
+        unk.unknown_schema_feature = "experimental_dyn_hook"
+        expect(preflight_v0_package(unk, 1).admitted).to_equal(false)
+
+        step("reject corrupt range bounds")
+        var bad_bounds = _valid_manifest()
+        bad_bounds.constraints = [BoundedSchemaConstraint("stages", SchemaConstraintKind.BoundedRange, "", 5, 1, 0)]
+        expect(preflight_v0_package(bad_bounds, 1).admitted).to_equal(false)
+
+        step("evaluate valid bounded range and divisibility constraints")
+        expect(evaluate_bounded_constraint(ok_m.constraints[0], true, "", 3, [])).to_equal(true)
+        expect(evaluate_bounded_constraint(ok_m.constraints[0], true, "", 8, [])).to_equal(false)
+        expect(evaluate_bounded_constraint(ok_m.constraints[1], true, "", 64, [])).to_equal(true)
+
+    it "fails early with E-DOM-021 on unimplemented semantic ops while warning only on advisory hints (BE-01, BE-03)":
+        step("required missing lowering blocks target admission before codegen")
+        val m = _valid_manifest()
+        val bad_use = [DomainOperationUse("compute.spl:17:9", "compute.tile", "compute.tile.ext.nvidia", "nvidia.tma.load", "f32x128", RequirementSeverity.SemanticRequired)]
+        val r_bad = preflight_v2_target_requirements(bad_use, m, 1)
+        expect(r_bad.admitted).to_equal(false)
+        expect(r_bad.diagnostics[0].code).to_equal("E-DOM-021")
+        expect(r_bad.diagnostics[0].render()).to_contain("target admission blocked")
+
+        step("advisory hint missing specialization warns without blocking")
+        val hint_use = [DomainOperationUse("compute.spl:12:5", "compute.tile", "compute.tile.ext.nvidia", "nvidia.pipeline.hint", "stages=3", RequirementSeverity.AdvisoryHint)]
+        val r_hint = preflight_v2_target_requirements(hint_use, m, 1)
+        expect(r_hint.admitted).to_equal(true)
+        expect(r_hint.diagnostics[0].is_advisory).to_equal(true)
+
+    it "catches unregistered extern/SFFI symbols and ABI layout skew at V2 preflight":
+        step("reject unregistered extern symbol")
+        val m = _valid_manifest()
+        val ext_bad = preflight_extern_symbols(["rt_tile_launch", "unregistered_cuda_stub"], m, "tile.spl:40:1")
+        expect(ext_bad.admitted).to_equal(false)
+        expect(ext_bad.diagnostics[0].code).to_equal("E-EXT-001")
+
+        step("reject ABI layout digest skew")
+        val abi_bad = preflight_abi_layout("abi-v1-host-different", m, "tile.spl:1:1")
+        expect(abi_bad.admitted).to_equal(false)
+        expect(abi_bad.diagnostics[0].code).to_equal("E-ABI-001")
+
+    it "blocks missing modules in preclosed source inventory with E-INV-001 and admits complete inventories":
+        step("block when os.smf.provider_loader is missing from inventory")
+        val missing_req = PreclosedInventoryRequest(
+            required_modules: ["compiler.00.common.types", "os.smf.provider_loader"],
+            inventory_modules: ["compiler.00.common.types"],
+            producer_label: "phase3-preclosed-inventory",
+            source_span: "build/bootstrap/phase3_inventory.sdn:1:1"
+        )
+        val r_missing = preflight_preclosed_source_inventory(missing_req)
+        expect(r_missing.admitted).to_equal(false)
+        expect(r_missing.diagnostics.len()).to_equal(1)
+        expect(r_missing.diagnostics[0].code).to_equal("E-INV-001")
+        expect(r_missing.diagnostics[0].operation_or_rule).to_equal("os.smf.provider_loader")
+        expect(r_missing.diagnostics[0].target_provider).to_equal("phase3-preclosed-inventory")
+        expect(r_missing.diagnostics[0].is_advisory).to_equal(false)
+        expect(r_missing.diagnostics[0].status).to_equal("target admission blocked")
+        expect(r_missing.diagnostics[0].verification_command).to_equal("simple arch check --affected")
+
+        step("admit when all required modules are present in inventory")
+        val ok_req = PreclosedInventoryRequest(
+            required_modules: ["compiler.00.common.types", "os.smf.provider_loader"],
+            inventory_modules: ["compiler.00.common.types", "os.smf.provider_loader", "os.smf.entry"],
+            producer_label: "phase3-preclosed-inventory",
+            source_span: "build/bootstrap/phase3_inventory.sdn:1:1"
+        )
+        val r_ok = preflight_preclosed_source_inventory(ok_req)
+        expect(r_ok.admitted).to_equal(true)
+        expect(r_ok.diagnostics.len()).to_equal(0)
+
+    it "fails closed when capacity probe reports <= 0 or insufficient bytes (E-CAP-001)":
+        step("block reported_bytes == 0 instead of failing open")
+        val zero_req = CapacityProbeRequest(
+            probe_name: "disk_headroom_bytes",
+            reported_bytes: 0,
+            required_bytes: 1048576,
+            source_span: "test_runner/reserve.spl:42:5"
+        )
+        val r_zero = preflight_capacity_probe_fail_closed(zero_req)
+        expect(r_zero.admitted).to_equal(false)
+        expect(r_zero.diagnostics.len()).to_equal(1)
+        expect(r_zero.diagnostics[0].code).to_equal("E-CAP-001")
+        expect(r_zero.diagnostics[0].is_advisory).to_equal(false)
+        expect(r_zero.diagnostics[0].status).to_equal("target admission blocked")
+        expect(r_zero.diagnostics[0].reason).to_contain("fail-closed")
+
+        step("block negative reported_bytes")
+        val neg_req = CapacityProbeRequest("disk_headroom_bytes", -1, 1024, "test_runner/reserve.spl:42:5")
+        val r_neg = preflight_capacity_probe_fail_closed(neg_req)
+        expect(r_neg.admitted).to_equal(false)
+        expect(r_neg.diagnostics[0].code).to_equal("E-CAP-001")
+
+        step("block positive reported_bytes below required_bytes")
+        val low_req = CapacityProbeRequest("disk_headroom_bytes", 512, 1024, "test_runner/reserve.spl:42:5")
+        val r_low = preflight_capacity_probe_fail_closed(low_req)
+        expect(r_low.admitted).to_equal(false)
+        expect(r_low.diagnostics[0].code).to_equal("E-CAP-001")
+        expect(r_low.diagnostics[0].reason).to_contain("1024")
+
+        step("admit when reported_bytes >= required_bytes")
+        val ok_cap = CapacityProbeRequest("disk_headroom_bytes", 1024, 1024, "test_runner/reserve.spl:42:5")
+        val r_ok = preflight_capacity_probe_fail_closed(ok_cap)
+        expect(r_ok.admitted).to_equal(true)
+        expect(r_ok.diagnostics.len()).to_equal(0)

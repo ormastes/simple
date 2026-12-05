@@ -2,24 +2,34 @@
 # Production bridge from Git/filesystem change journals to the compile-owned
 # source inventory. Git commands are read-only; all writes stay under build/scv.
 
-use app.io.mod.{dir_create, file_exists, file_read, process_run_bounded}
+use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use app.compiler_entrypoint.inventory_git_batches.{
+    compiler_inventory_git_pathspec_batches_v1,
+    compiler_inventory_git_membership_rows_v1,
+    compiler_inventory_git_family_membership_rows_v1,
+    compiler_inventory_git_capture_fits_v1}
 use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io_runtime.{host_os}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use app.compiler_entrypoint.inventory_trace.{CompilerInventoryTraceV1, inventory_trace_create_v1}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_source_inventory.{CompileSourceEventV1, compile_source_inventory_apply_observed_events_v1, compile_source_inventory_digest_valid_v1, compile_source_inventory_git_event_v1, compile_source_inventory_path_valid_v1, compile_source_inventory_read_pointer_content_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1,
-    compile_source_inventory_revalidate_verified_pointer_v1,
+    compile_source_inventory_revalidate_verified_pointer_v1, compile_source_inventory_revalidate_pointer_content_v1,
     compile_source_inventory_event_path_v1, compile_source_inventory_read_at_pointer_v1,
+    compile_source_inventory_read_admitted_digest_v1, CompileSourceInventoryReadV1,
     compile_source_inventory_filesystem_event_v1, CompileSourceInventoryEntryV1,
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
     compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
-    file_read_regular_no_follow_bounded, file_modified_time
+    file_read_regular_no_follow_bounded, file_modified_time, file_hash_sha256
 }
-use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1}
 use app.compiler_entrypoint.inventory_binding_scratch.{compiler_inventory_binding_reason_v1}
@@ -80,6 +90,13 @@ fn compiler_inventory_cursor_path_v1(cache_root: text) -> text:
 fn compiler_inventory_cursor_invalid_v1() -> CompilerInventoryCursorV1:
     CompilerInventoryCursorV1(false, "", -1, "", "", -1, "", "", "")
 
+fn compiler_inventory_git_oid_valid_v1(head: text) -> bool:
+    if head.len() != 40 and head.len() != 64: return false
+    for ch in head:
+        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+            return false
+    true
+
 fn compiler_inventory_cursor_decode_v1(content: text) -> CompilerInventoryCursorV1:
     val lines = content.split("\n")
     if lines.len() != 6 and lines.len() != 8 and lines.len() != 9 and lines.len() != 10:
@@ -127,11 +144,7 @@ fn compiler_inventory_cursor_decode_v1(content: text) -> CompilerInventoryCursor
         lines[9].substring("untracked_examples_tooling_digest=".len())
     else:
         ""
-    var head_valid = head.len() == 40 or head.len() == 64
-    for ch in head:
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
-            head_valid = false
-    val valid = head_valid and rows >= 0 and
+    val valid = compiler_inventory_git_oid_valid_v1(head) and rows >= 0 and
         compile_source_inventory_digest_valid_v1(filesystem_digest) and
         compile_source_inventory_digest_valid_v1(inventory_digest) and
         generation >= 0 and (not scoped or
@@ -169,7 +182,7 @@ fn compiler_inventory_git_bound_ms_v1() -> i64:
     120000
 
 fn compiler_inventory_git_lines_v1(root: text, args: [text]) -> text?:
-    _compiler_inventory_git_lines_traced_v1(root, args, nil, 0)
+    _compiler_inventory_git_lines_traced_v1(root, args, None, 0)
 
 fn _compiler_inventory_git_lines_traced_v1(root: text, args: [text],
         trace: CompilerInventoryTraceV1?, query_kind: i64) -> text?:
@@ -187,10 +200,55 @@ fn compiler_inventory_git_head_v1(root: text) -> text:
     val output = compiler_inventory_git_lines_v1(root, ["rev-parse", "HEAD"])
     if output.is_none(): "" else: output!.trim()
 
+struct CompilerInventoryWorkingStatusV1:
+    head: text
+    raw: text
+    porcelain: text
+
+fn compiler_inventory_working_status_parse_v1(raw: text) -> CompilerInventoryWorkingStatusV1?:
+    if not raw.ends_with("\n"): return None
+    var head = ""
+    var rows: [text] = []
+    for line in raw.split("\n"):
+        if line == "": continue
+        if line.starts_with("# branch.oid "):
+            if head != "": return None
+            head = line.substring(13)
+            if not compiler_inventory_git_oid_valid_v1(head): return None
+        elif line.starts_with("# "):
+            continue
+        elif line.starts_with("? "):
+            rows.push("?? " + line.substring(2))
+        elif line.starts_with("1 "):
+            # Eight space-delimited metadata fields precede the literal path.
+            # Reuse the established status/event parser with that path intact.
+            val fields = line.split(" ")
+            if fields.len() <= 8 or fields[1].len() != 2 or fields[2] != "N...": return None
+            var path_offset = 0
+            for i in 0..8:
+                if fields[i] == "": return None
+                path_offset = path_offset + fields[i].len() + 1
+            rows.push(fields[1].replace(".", " ") + " " + line.substring(path_offset))
+        else:
+            # Conflicts are ordered differently and submodule status is
+            # represented differently. Let the established v1 route handle them.
+            return None
+    if head == "": return None
+    Some(CompilerInventoryWorkingStatusV1(head: head, raw: raw, porcelain: rows.join("\n")))
+
+fn compiler_inventory_working_status_v1(root: text, source_roots: [text]) -> CompilerInventoryWorkingStatusV1?:
+    for scope in source_roots:
+        if not compiler_inventory_scope_valid_v1(scope): return None
+    val output = compiler_inventory_git_lines_v1(
+        root, ["-c", "core.quotePath=false", "status", "--porcelain=v2",
+            "--branch", "--no-ahead-behind", "--untracked-files=all", "--no-renames", "--"] + source_roots)
+    if output.is_none(): return None
+    compiler_inventory_working_status_parse_v1(output!)
+
 fn compiler_inventory_event_push_v1(
     events: [CompileSourceEventV1], root: text, operation: text, path: text
 ) -> [CompileSourceEventV1]?:
-    compiler_inventory_event_push_cost_v1(events, root, operation, path, nil)
+    compiler_inventory_event_push_cost_v1(events, root, operation, path, None)
 
 fn _compiler_inventory_event_for_path_cost_v1(
     root: text, operation: text, path: text, cost: ScvCompileCostV1?
@@ -199,7 +257,7 @@ fn _compiler_inventory_event_for_path_cost_v1(
     # control-character names even with core.quotePath=false; that encoding
     # cannot be treated as the canonical source identity, so refuse the batch.
     if path.starts_with("\""):
-        return Err("invalid")
+        return Err("quoted-path:" + path)
     val normalized = if path.contains("\\"): path.replace("\\", "/") else: path
     if normalized == "" or normalized.starts_with("build/scv/") or
             normalized.starts_with(".simple/scv/"):
@@ -212,7 +270,7 @@ fn _compiler_inventory_event_for_path_cost_v1(
     if not compile_source_inventory_path_valid_v1(normalized):
         return Ok(None)
     if compiler_inventory_family_v1(normalized) == "":
-        return Err("invalid")
+        return Err("family-invalid:" + normalized)
     if operation == "delete":
         val started = scv_cost_now_v1(cost)
         val deleted = compile_source_inventory_git_event_cost_v1("delete", normalized, "", cost)
@@ -237,7 +295,7 @@ fn _compiler_inventory_event_for_path_cost_v1(
     # doc/08_tracking/bug/windows_scv_inventory_cold_init_untracked_walk_slow_2026-09-13.md).
     val event = compiler_inventory_file_event_cost_v1(operation, normalized, absolute, cost)
     if event.is_none():
-        return Err("invalid")
+        return Err("file-event-failed:" + normalized)
     Ok(Some(event!))
 
 fn compiler_inventory_event_push_cost_v1(
@@ -252,7 +310,7 @@ fn compiler_inventory_event_push_cost_v1(
 fn compiler_inventory_parse_name_status_v1(
     root: text, output: text, events: [CompileSourceEventV1]
 ) -> [CompileSourceEventV1]?:
-    compiler_inventory_parse_name_status_cost_v1(root, output, events, nil)
+    compiler_inventory_parse_name_status_cost_v1(root, output, events, None)
 
 fn compiler_inventory_parse_name_status_cost_v1(
     root: text, output: text, events: [CompileSourceEventV1],
@@ -340,7 +398,7 @@ fn compiler_inventory_parse_porcelain_v1(
     root: text, output: text, events: [CompileSourceEventV1],
     source_roots: [text]
 ) -> CompilerInventoryGitEventsV1?:
-    compiler_inventory_parse_porcelain_cost_v1(root, output, events, source_roots, nil)
+    compiler_inventory_parse_porcelain_cost_v1(root, output, events, source_roots, None)
 
 fn compiler_inventory_parse_porcelain_cost_v1(
     root: text, output: text, events: [CompileSourceEventV1],
@@ -399,23 +457,41 @@ fn compiler_inventory_parse_porcelain_cost_v1(
 fn compiler_inventory_git_events_v1(
     root: text, previous_head: text, head: text, source_roots: [text], cold_init: bool
 ) -> CompilerInventoryGitEventsV1?:
-    _compiler_inventory_git_events_traced_v1(root, previous_head, head, source_roots, cold_init, nil)
+    _compiler_inventory_git_events_traced_v1(root, previous_head, head, source_roots, cold_init, None)
 
 fn _compiler_inventory_git_events_traced_v1(
     root: text, previous_head: text, head: text,
     source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?
 ) -> CompilerInventoryGitEventsV1?:
-    _compiler_inventory_git_events_traced_cost_v1(root, previous_head, head, source_roots, cold_init, trace, nil)
+    match _compiler_inventory_git_events_traced_cost_v1(root, previous_head, head, source_roots, cold_init, trace, None, None):
+        case Ok(batch): Some(batch)
+        case Err(_): None
+
+# Shape check for one `git ls-files -t` row (`<tag> <path>`). Returns "" for an
+# accepted row, else the refusal reason naming the branch and the row. The
+# measured byte length is part of the reason on purpose: a miscompiled
+# `byte_len()` (it has read 0 and `true` for a text in Stage 2 candidates)
+# is then visible in the refusal itself instead of a bare admission error.
+fn compiler_inventory_listed_row_refusal_v1(line: text) -> text:
+    val row_bytes = line.byte_len()
+    if row_bytes <= 2 or line.substring(1, 2) != " ":
+        return "row-shape:byte_len={row_bytes}:" + line
+    val tag = line.substring(0, 1)
+    if tag != "?" and tag != "H" and tag != "S" and tag != "M" and
+            tag != "R" and tag != "C":
+        return "row-tag:" + line
+    ""
 
 fn _compiler_inventory_git_events_traced_cost_v1(
     root: text, previous_head: text, head: text,
     source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?,
-    cost: ScvCompileCostV1?
-) -> CompilerInventoryGitEventsV1?:
+    cost: ScvCompileCostV1?,
+    captured_working: CompilerInventoryWorkingStatusV1?
+) -> Result<CompilerInventoryGitEventsV1, text>:
     for scope in source_roots:
-        if not compiler_inventory_scope_valid_v1(scope): return None
+        if not compiler_inventory_scope_valid_v1(scope): return Err("scope-invalid:" + scope)
     # Reuse the refresh owner's captured HEAD for both diffs. A second
     # rev-parse costs a process on every warm request and can bind events from
     # one revision to a cursor naming another if a commit lands mid-refresh.
@@ -432,12 +508,12 @@ fn _compiler_inventory_git_events_traced_cost_v1(
             root, ["-c", "core.quotePath=false", "ls-files", "-t",
                 "--cached", "--others", "--modified", "--exclude-standard", "--"] + source_roots, trace, 1)
         if listed.is_none():
-            return None
+            return Err("git-ls-files-failed")
         val staged = compiler_inventory_git_lines_v1(
             root, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only",
                 "--no-renames", head, "--"] + source_roots)
         if staged.is_none():
-            return None
+            return Err("git-diff-cached-failed")
         var untracked_paths: [text] = []
         var dirty_paths: [text] = []
         var dirty_seen: Dict<text, bool> = {}
@@ -456,12 +532,10 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 stderr_write("[scv] cold-init scan progress={listed_idx}/{listed_lines.len()} events={events.len()}\n")
             if line == "":
                 continue
-            if line.byte_len() <= 2 or line.substring(1, 2) != " ":
-                return None
+            val row_refusal = compiler_inventory_listed_row_refusal_v1(line)
+            if row_refusal != "":
+                return Err(row_refusal)
             val tag = line.substring(0, 1)
-            if tag != "?" and tag != "H" and tag != "S" and tag != "M" and
-                    tag != "R" and tag != "C":
-                return None
             val path = line.substring(2)
             if tag == "C":
                 # The `H` row of this path already pushed its event.
@@ -472,7 +546,7 @@ fn _compiler_inventory_git_events_traced_cost_v1(
             if tag == "?":
                 untracked_paths.push(path)
             match _compiler_inventory_event_for_path_cost_v1(root, "create", path, cost):
-                case Err(_): return None
+                case Err(why): return Err(why)
                 case Ok(item):
                     # Not `Ok(Some(ev))` / `Ok(None)` arms: under the JIT'd
                     # coordinator the nested-Option patterns matched neither
@@ -485,12 +559,12 @@ fn _compiler_inventory_git_events_traced_cost_v1(
         val digests = compiler_inventory_untracked_digests_v1(
             untracked_paths.join("\n"), source_roots)
         if not digests.valid:
-            return None
-        return Some(CompilerInventoryGitEventsV1(
+            return Err("untracked-digests-invalid")
+        return Ok(CompilerInventoryGitEventsV1(
             events, digests.src_digest, digests.test_digest,
             digests.paths, digests.examples_tooling_digest, dirty_paths))
     if head == "" or previous_head == "":
-        return None
+        return Err("head-missing")
     if head != previous_head:
         # One cursor HEAD covers the complete closed inventory. Restricting
         # this diff to today's selectors would permanently skip a committed
@@ -500,21 +574,28 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 "--no-renames", previous_head, head, "--", "src", "test",
                 "examples/10_tooling"], trace, 2)
         if committed.is_none():
-            return None
+            return Err("git-diff-name-status-failed")
         val next = compiler_inventory_parse_name_status_cost_v1(root, committed!, events, cost)
         if next.is_none():
-            return None
+            return Err("name-status-row-invalid")
         events = next!
-    # One porcelain listing replaces the separate tracked diff and untracked
-    # ls-files processes on every warm request. The captured HEAD above still
-    # binds the committed-diff range and the cursor for this refresh.
-    val working = _compiler_inventory_git_lines_traced_v1(
-        root, ["-c", "core.quotePath=false", "status", "--porcelain=v1",
-            "--untracked-files=all", "--no-renames", "--"] + source_roots, trace, 3)
+    # Account for the retained status response after the committed diff, just
+    # as for the standalone status query.
+    val working: text? = if captured_working.is_some():
+        val capture = captured_working!
+        if trace.is_some(): trace!.captured_query(3, 0, capture.raw)
+        Some(capture.porcelain)
+    else:
+        _compiler_inventory_git_lines_traced_v1(
+            root, ["-c", "core.quotePath=false", "status", "--porcelain=v1",
+                "--untracked-files=all", "--no-renames", "--"] + source_roots, trace, 3)
     if working.is_none():
-        return None
-    compiler_inventory_parse_porcelain_cost_v1(
+        return Err("git-status-failed")
+    val parsed = compiler_inventory_parse_porcelain_cost_v1(
         root, working!, events, source_roots, cost)
+    if parsed.is_none():
+        return Err("porcelain-row-invalid")
+    Ok(parsed!)
 
 fn compiler_inventory_decode_v1(value: text) -> text:
     if value == "%empty":
@@ -766,6 +847,32 @@ fn compiler_inventory_membership_merge_v1(
                 if compiler_inventory_family_v1(path) == family: merged.push(path)
     merged
 
+# Git for Windows can omit a tracked edit that preserves its size and mtime.
+# Recheck admitted bytes and feed missed changes through the normal event path.
+fn compiler_inventory_content_changes_v1(
+    root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    var seen: Dict<text, bool> = {}
+    for event in observed: seen[event.source_identity] = true
+    var changes: [CompileSourceEventV1] = []
+    for entry in entries:
+        val path = entry.source_identity
+        if seen.has(path) or not compiler_inventory_path_selected_v1(path, source_roots):
+            continue
+        val absolute = root + "/" + path
+        val digest = file_hash_sha256(absolute)
+        if digest.is_some() and digest! == entry.content_digest: continue
+        if digest.is_none() and file_exists(absolute):
+            return Err("content-read-failed:" + path)
+        val operation = if digest.is_none(): "delete" else: "modify"
+        match _compiler_inventory_event_for_path_cost_v1(root, operation, path, cost):
+            case Ok(event):
+                if event.is_none(): return Err("content-event-missing:" + path)
+                changes.push(event!)
+            case Err(reason): return Err(reason)
+    Ok(changes)
+
 fn compiler_inventory_untracked_deletions_v1(
     root: text, previous: [text], current: [text], source_roots: [text]
 ) -> [CompileSourceEventV1]?:
@@ -779,28 +886,51 @@ fn compiler_inventory_untracked_deletions_v1(
             removed.push(path)
     if removed.len() == 0:
         return Some([])
+    if source_roots.len() == 0: return None
+    for family in source_roots:
+        if not compiler_inventory_scope_valid_v1(family): return None
     # A former untracked file may have been staged. Ask Git about only the
     # changed names: listing every cached src/test path builds a full tracked
     # map for a one-file transition. Literal pathspecs keep names containing
     # Git glob characters exact.
-    var removed_names: Dict<text, bool> = {}
-    var pathspecs: [text] = []
-    for path in removed:
-        removed_names[path] = true
-        pathspecs.push(":(literal){path}")
-    val listed = compiler_inventory_git_lines_v1(
-        root, ["-c", "core.quotePath=false", "ls-files", "--cached", "--"] +
-            pathspecs)
-    if listed.is_none():
-        return None
+    val started = time_now_micros()
+    # The time owner rejects provider failure. Keep deadline arithmetic valid
+    # and fail closed on a backwards sample rather than extending the budget.
+    if started < 0 or started > 9223372036734775807: return None
+    val deadline = started + compiler_inventory_git_bound_ms_v1() * 1000
+    val capture_budget = 16 * 1024 * 1024
     var tracked: Dict<text, bool> = {}
-    for path in listed!.split("\n"):
-        if path == "":
-            continue
-        if path.starts_with("\"") or path.contains("\r"):
-            return None
-        if not removed_names.has(path):
-            return None
+    val planned = compiler_inventory_git_pathspec_batches_v1(root, removed)
+    val family_query = planned.len() > 1
+    var query: [text] = []
+    if family_query:
+        # Sequential live-index queries could combine incompatible snapshots.
+        # One family-scoped query trades extra read volume for a single view.
+        for family in source_roots:
+            query.push(":(literal){family}/")
+    else:
+        query = planned[0]
+    val before = time_now_micros()
+    if before < started or before >= deadline: return None
+    val remaining_ms = (deadline - before) / 1000
+    if remaining_ms <= 0: return None
+    # One query and one scheduling/capture budget. The existing process
+    # facade resolves tools before its admission check (including POSIX
+    # `which`); that pre-existing resolver is not hard wall-bounded here.
+    val (stdout, stderr, status) = process_run_bounded(
+        "git", ["-C", root, "--no-optional-locks", "-c",
+            "core.quotePath=false", "ls-files", "--cached", "--"] + query,
+        remaining_ms, capture_budget + 1)
+    val after = time_now_micros()
+    if status != 0 or after < before or after >= deadline: return None
+    if not compiler_inventory_git_capture_fits_v1(stdout, stderr, capture_budget):
+        return None
+    val rows = if family_query:
+        compiler_inventory_git_family_membership_rows_v1(stdout, removed, source_roots)
+    else:
+        compiler_inventory_git_membership_rows_v1(stdout, query)
+    if rows.is_none(): return None
+    for path in rows!:
         tracked[path] = true
     var deletions: [CompileSourceEventV1] = []
     for path in removed:
@@ -809,9 +939,43 @@ fn compiler_inventory_untracked_deletions_v1(
                 "delete", path, ""))
     Some(deletions)
 
+fn compiler_inventory_alias_events_unchanged_v1(
+    cache_root: text, digest: text, generation: i64, events: [CompileSourceEventV1]
+) -> bool:
+    val admitted = compile_source_inventory_read_admitted_digest_v1(cache_root, digest, true)
+    if not admitted.valid or admitted.inventory.is_none(): return false
+    val inventory = admitted.inventory!
+    if inventory.generation != generation: return false
+    val entries = inventory.entries
+    for event in events:
+        if event.source != "git" or event.operation != "modify": return false
+        var first = 0
+        var last = entries.len()
+        while first < last:
+            val middle = first + (last - first) / 2
+            if compile_source_inventory_identity_cmp_v1(entries[middle].source_identity, event.source_identity) < 0:
+                first = middle + 1
+            else:
+                last = middle
+        if first >= entries.len(): return false
+        val existing = entries[first]
+        if existing.source_identity != event.source_identity or
+                existing.content_digest != event.content_digest or
+                existing.semantic_digest != event.semantic_digest or
+                existing.export_digest != event.export_digest or
+                existing.initializer_digest != event.initializer_digest or
+                existing.provider_digest != event.provider_digest or
+                existing.byte_count != event.byte_count:
+            return false
+    true
+
+fn _compiler_inventory_pointer_top_digest_v1(pointer_content: text) -> text:
+    val separator = pointer_content.index_of("\n")
+    if separator < 0: pointer_content else: pointer_content.substring(0, separator)
+
 fn _compiler_inventory_refresh_observed_cost_v1(
     root: text, cache_root: text, source_roots_requested: [text], cold_init_requested: bool,
-    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?
+    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
 ) -> CompilerInventoryRefreshV1:
     # A cold refresh replaces the inventory, so source_roots must cover the
     # full intended inventory scope. The CLI admission owner supplies the
@@ -855,24 +1019,65 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             return compiler_inventory_invalid_v1(
                 "untracked-membership-record-invalid (rerun with SIMPLE_SCV_INVENTORY_COLD_INIT=1)")
 
-    # Generation blobs are immutable and retained by ordinary publication.
-    # Decode/authenticate the captured generation now; the commit phase
-    # revalidates both its pointer and bytes before admission.
-    if cursor.valid and not cold_init:
+    # A standalone refresh validates canonical rows before observing events.
+    # A snapshot caller can defer that decode on the unchanged path because
+    # acquisition will decode the same captured digest before granting authority.
+    # On Windows we need the decoded entries below to recheck tracked bytes, so
+    # verify via the memoized admitted reader once and reuse those rows across
+    # binding, content recheck, and publication.
+    var windows_admitted: CompileSourceInventoryReadV1? = None
+    var windows_admitted_ok: bool = false
+    val check_windows_bytes = not cold_init and host_os() == "windows"
+    if cursor.valid and not cold_init and check_windows_bytes:
+        val pointer_top = _compiler_inventory_pointer_top_digest_v1(pointer_content)
+        if not compile_source_inventory_digest_valid_v1(pointer_top):
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:inventory-pointer-invalid")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        if pointer_top != cursor.inventory_digest:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:digest")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        val admitted = compile_source_inventory_read_admitted_digest_v1(
+            cache_root, cursor.inventory_digest, true)
+        if not admitted.valid:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:" + admitted.reason)
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        if val admitted_inv = admitted.inventory:
+            if admitted_inv.generation != cursor.inventory_generation:
+                if not prepare_for_snapshot:
+                    return compiler_inventory_invalid_v1(
+                        "compile-event-inventory-binding-mismatch:generation")
+                return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        else:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:inventory-absent")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        windows_admitted = Some(admitted)
+        windows_admitted_ok = true
+    elif cursor.valid and not cold_init and not prepare_for_snapshot:
         val detail = compiler_inventory_binding_reason_v1(
             cache_root, pointer_content, cursor.inventory_digest,
             cursor.inventory_generation)
         if detail != "":
             return compiler_inventory_invalid_v1(
                 "compile-event-inventory-binding-mismatch:" + detail)
-    val head = compiler_inventory_git_head_v1(root)
+    var working: CompilerInventoryWorkingStatusV1? = None
+    if not cold_init:
+        working = compiler_inventory_working_status_v1(root, source_roots)
+    val head = if working.is_some(): working!.head else: compiler_inventory_git_head_v1(root)
     if head == "":
         return compiler_inventory_invalid_v1("git-event-source-unavailable")
     val direct = match _compiler_inventory_git_events_traced_cost_v1(
             root, if cursor.valid: cursor.git_head else: head, head,
-            source_roots, cold_init, trace, cost):
-        case Some(batch): batch
-        case _: return compiler_inventory_invalid_v1("git-event-refresh-failed")
+            source_roots, cold_init, trace, cost, working):
+        case Ok(batch): batch
+        case Err(why): return compiler_inventory_invalid_v1("git-event-refresh-failed:" + why)
     val aliases: CompilerInventoryAliasesV1 = match compiler_inventory_aliases_checked_v1(root, source_roots):
         case Ok(value): value
         case Err(reason):
@@ -892,8 +1097,50 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         logical_members.join("\n"), source_roots)
     if not logical_digests.valid:
         return compiler_inventory_invalid_v1("directory-alias-membership-invalid")
+    # On cold init, directory-alias events represent initial entries too (unless
+    # a materialized alias already appeared in direct.events); normalize them to
+    # "create" so the unique-create fast path can admit clean checkouts directly.
+    val reported = if cold_init and aliases.events.len() > 0:
+        var direct_seen: Dict<text, bool> = {}
+        for ev in direct.events:
+            direct_seen[ev.source_identity] = true
+        var combined = direct.events
+        for alias_ev in aliases.events:
+            if not direct_seen.has(alias_ev.source_identity):
+                combined.push(CompileSourceEventV1(
+                    alias_ev.source, "create", alias_ev.source_identity,
+                    alias_ev.content_digest, alias_ev.semantic_digest,
+                    alias_ev.export_digest, alias_ev.initializer_digest,
+                    alias_ev.provider_digest, alias_ev.byte_count))
+            else:
+                combined.push(alias_ev)
+        combined
+    else:
+        direct.events + aliases.events
+    val rechecked: [CompileSourceEventV1] = if check_windows_bytes:
+        val admitted = if val cached_admitted = windows_admitted:
+            cached_admitted
+        else:
+            compile_source_inventory_read_admitted_digest_v1(
+                cache_root, cursor.inventory_digest, true)
+        var rechecked_events: [CompileSourceEventV1] = []
+        if not admitted.valid:
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        if val admitted_inv = admitted.inventory:
+            if admitted_inv.generation != cursor.inventory_generation:
+                return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+            match compiler_inventory_content_changes_v1(
+                    root, source_roots, admitted_inv.entries, reported, cost):
+                case Ok(events): rechecked_events = events
+                case Err(reason):
+                    return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
+        else:
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        rechecked_events
+    else:
+        []
     val observed = CompilerInventoryGitEventsV1(
-        direct.events + aliases.events, logical_digests.src_digest,
+        reported + rechecked, logical_digests.src_digest,
         logical_digests.test_digest, logical_digests.paths, logical_digests.examples_tooling_digest)
     if trace.is_some():
         trace!.observed(observed.events.len(), observed.untracked_paths.len(),
@@ -944,7 +1191,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             git_events.push(event)
         next_membership_paths = compiler_inventory_membership_merge_v1(
             previous!, observed.untracked_paths, source_roots)
-    var next_dirty = direct.dirty_paths
+    var current_dirty = direct.dirty_paths
+    for event in rechecked: current_dirty.push(event.source_identity)
+    var next_dirty = current_dirty
     if previous_dirty.is_some():
         var still_listed: Dict<text, bool> = {}
         for path in direct.dirty_paths: still_listed[path] = true
@@ -959,7 +1208,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
                     return compiler_inventory_invalid_v1("dirty-tracked-reconcile-failed")
                 git_events = next!
         next_dirty = compiler_inventory_membership_merge_v1(
-            previous_dirty!, direct.dirty_paths, source_roots)
+            previous_dirty!, current_dirty, source_roots)
     val untracked_src_digest = if observed.untracked_src_digest != "":
         observed.untracked_src_digest
     elif cursor.valid and cursor.untracked_src_digest != "":
@@ -1018,7 +1267,15 @@ fn _compiler_inventory_refresh_observed_cost_v1(
     # Observation has no shared mutable ownership and takes no lock. Publication
     # below compares CURRENT against the captured pointer; a moved pointer is
     # reported as superseded and the owner re-observes from the new base.
-    if not cold_init and git_events.len() == 0 and filesystem_events!.len() == 0 and
+    var unchanged_git_events = git_events.len() == 0
+    if not unchanged_git_events and prepare_for_snapshot and cursor.valid and
+            not cold_init and not membership_changed and filesystem_events!.len() == 0 and
+            direct.events.len() == 0 and git_events.len() == aliases.events.len():
+        # Alias enumeration deliberately observes every child. Exact matches
+        # are already in the verified generation and do not need publication.
+        unchanged_git_events = compiler_inventory_alias_events_unchanged_v1(
+            cache_root, cursor.inventory_digest, cursor.inventory_generation, git_events)
+    if not cold_init and unchanged_git_events and filesystem_events!.len() == 0 and
             not membership_changed:
         # Match the exact canonical record publication would write. A changed
         # HEAD/checkpoint or noncanonical cursor still takes the publish path.
@@ -1038,18 +1295,30 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             unchanged_rows.push("untracked_examples_tooling_digest={examples_digest}")
         val unchanged_pointer = unchanged_rows.join("\n")
         if unchanged_pointer == pointer_content:
-            # The initial warm read authenticated cursor digest and generation.
-            # Keep every fresh event check and the final locked pointer/blob hash,
-            # but do not decode the same authenticated generation a second time.
-            val reason = compile_source_inventory_revalidate_verified_pointer_v1(
-                cache_root, pointer_content, cursor.inventory_digest)
+            # The snapshot owner verifies the generation bytes before using
+            # its rows. Refresh-only callers still check the bytes here.
+            val reason = if prepare_for_snapshot:
+                compile_source_inventory_revalidate_pointer_content_v1(
+                    cache_root, pointer_content, cursor.inventory_digest)
+            else:
+                compile_source_inventory_revalidate_verified_pointer_v1(
+                    cache_root, pointer_content, cursor.inventory_digest)
             if reason == "publish-cursor-superseded":
                 return compiler_inventory_invalid_v1("compile-event-refresh-snapshot-superseded")
             if reason != "":
                 return compiler_inventory_invalid_v1("observed-event-apply:" + reason)
             if trace.is_some(): trace!.prepared(0, -1, membership_digest)
+            val status = if prepare_for_snapshot: "snapshot-decode-pending" else: "ok"
             return CompilerInventoryRefreshV1(
-                true, "ok", cursor.inventory_digest, cursor.inventory_generation)
+                true, status, cursor.inventory_digest, cursor.inventory_generation)
+    if cursor.valid and not cold_init and prepare_for_snapshot and not windows_admitted_ok:
+        # A refresh that will publish needs the previous generation validated
+        # before it writes a replacement, even for a later snapshot caller.
+        val detail = compiler_inventory_binding_reason_v1(
+            cache_root, pointer_content, cursor.inventory_digest, cursor.inventory_generation)
+        if detail != "":
+            return compiler_inventory_invalid_v1(
+                "compile-event-inventory-binding-mismatch:" + detail)
     # Publish only after all journal checks pass. The immutable blob must
     # exist before inventory CURRENT may name it; a blob left behind by a
     # failed or superseded apply is unreferenced and reclaimed by age-based GC.
@@ -1152,12 +1421,11 @@ fn _compiler_inventory_refresh_owned_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?
 ) -> CompilerInventoryRefreshV1:
-    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, nil)
+    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, None, false)
 
 fn _compiler_inventory_refresh_owned_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
-    trace: CompilerInventoryTraceV1?,
-    cost: ScvCompileCostV1?
+    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
 ) -> CompilerInventoryRefreshV1:
     if not compile_source_inventory_cache_root_valid_v1(cache_root):
         return compiler_inventory_invalid_v1("inventory-cache-root-invalid")
@@ -1178,7 +1446,7 @@ fn _compiler_inventory_refresh_owned_cost_v1(
             trace!.prepared_record = ""
             trace!.result_record = ""
         val result = _compiler_inventory_refresh_observed_cost_v1(
-            root, cache_root, source_roots, cold, trace, cost)
+            root, cache_root, source_roots, cold, trace, cost, prepare_for_snapshot)
         if result.reason != "compile-event-refresh-snapshot-superseded":
             return result
         # A competing cold publisher just listed this same checkout. Its
@@ -1201,16 +1469,18 @@ val COMPILER_INVENTORY_REFRESH_ATTEMPTS_V1: i64 = 4
 fn compiler_inventory_refresh_traced_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool, token: text
 ) -> CompilerInventoryRefreshV1:
-    compiler_inventory_refresh_traced_cost_v1(root, cache_root, source_roots, cold_init, token, nil)
+    compiler_inventory_refresh_traced_cost_v1(root, cache_root, source_roots, cold_init, token, None)
 
 fn compiler_inventory_refresh_traced_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool, token: text,
-    cost: ScvCompileCostV1?
+    cost: ScvCompileCostV1?, prepare_for_snapshot: bool = false
 ) -> CompilerInventoryRefreshV1:
+    # Only the fresh snapshot owner opts in. It must acquire against the
+    # returned digest and generation before publishing any compiler authority.
     val trace = inventory_trace_create_v1(token)
     if trace.is_some(): trace!.begin(root, source_roots, cold_init)
     val result = _compiler_inventory_refresh_owned_cost_v1(
-        root, cache_root, source_roots, cold_init, trace, cost)
+        root, cache_root, source_roots, cold_init, trace, cost, prepare_for_snapshot)
     if trace.is_some():
         trace!.finish(result.valid, result.reason, result.inventory_digest, result.inventory_generation)
         trace!.emit()
@@ -1221,7 +1491,7 @@ fn compiler_inventory_refresh_traced_cost_v1(
 fn compiler_inventory_refresh_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool
 ) -> CompilerInventoryRefreshV1:
-    compiler_inventory_refresh_cost_v1(root, cache_root, source_roots, cold_init, nil)
+    compiler_inventory_refresh_cost_v1(root, cache_root, source_roots, cold_init, None)
 
 fn compiler_inventory_refresh_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
@@ -1344,7 +1614,9 @@ export compiler_inventory_refresh_traced_v1
 export compiler_inventory_refresh_traced_cost_v1
 export CompilerInventoryRefreshV1
 export compiler_inventory_refresh_v1
+export compiler_inventory_content_changes_v1
 export compiler_inventory_parse_name_status_v1
+export compiler_inventory_listed_row_refusal_v1
 export compiler_inventory_parse_porcelain_v1
 export compiler_inventory_journal_rows_v1
 export compiler_inventory_journal_prefix_digest_v1

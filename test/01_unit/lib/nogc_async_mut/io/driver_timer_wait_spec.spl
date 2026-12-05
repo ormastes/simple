@@ -1,0 +1,106 @@
+"""
+# IoDriver bounded timer polling
+
+## Purpose and audience
+
+Runtime maintainers verify timer-only fallback waiting, caller budgets and
+fresh deadline observations without fabricating native backend readiness.
+
+## Assumptions and preconditions
+
+Run from the repository root with SIMPLE_BINARY selecting the compiler and
+SIMPLE_LIB its source tree. A writable temporary directory and the existing
+host sleep/clock facade are required. No network descriptors or devices are
+needed for the portable timer-only path.
+
+## Traceability and operator workflow
+
+REQ-SSPEC-UNIT covers deterministic wait boundaries, queue retention and the
+original failed timeout example. Run `simple test test/01_unit/lib/nogc_async_mut/io/driver_timer_wait_spec.spl --no-db --no-session-daemon --mode=interpreter`.
+
+## Verification and evidence
+
+The private budget helper receives exact clock values in canonical same-file
+owner context. Test overdue/exact deadlines, elapsed caller budget, zero and
+negative timeouts. Real queue checks preserve a future timer when polling is
+nonblocking or max_count is zero. The actual 100 ms source example must
+complete its operation and not deliver it twice. Child sentinels ensure that
+each positive program reached its final oracle.
+
+## Unsupported behavior and limitations
+
+These cases do not claim a native epoll/IOCP event wait, network readiness,
+hardware qualification, exact microsecond scheduling, or MC/DC probe coverage.
+The portable poll wait blocks the host thread; it is not async suspension.
+
+## Troubleshooting and generation history
+
+An empty timeout result must not be made green by removing the completion
+assertion. Inspect the retained child diagnostics and timer owner state.
+Authored on 2026-11-30 for async_io_timer_poll_wait_and_clock_refresh_2026_11_30;
+the two already-passing capability model cases are retained separately.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn driver_timer_owner_source() -> text:
+    val owner = (file_read("src/lib/nogc_async_mut/io/driver.spl") ?? "").replace("\r\n", "\n")
+    expect(owner).to_contain("class IoDriver:")
+    owner
+
+fn verify_driver_timer_program(name: text, code: text):
+    val owner = driver_timer_owner_source()
+    val marker = "driver-timer-" + name + "-ok"
+    val program = owner + "\n\nuse std.spec.*\n" + code + "\nprint \"" + marker + "\"\n"
+    val root = secure_temp_dir(get_temp_dir(), "io-timer-wait-").unwrap()
+    val path = root + "/" + name + ".spl"
+    expect(file_write(path, program)).to_equal(true)
+    val binary = env_get("SIMPLE_BINARY")
+    expect(binary.len()).to_be_greater_than(0)
+    val (stdout, stderr, status) = process_run_bounded(binary, [path], 30000, 1048576)
+    val _ = dir_remove_all(root)
+    if status != 0:
+        print "Timer program {name} failed: {stdout}{stderr}"
+    expect(status).to_equal(0)
+    expect(stdout).to_contain(marker)
+
+describe "IoDriver bounded timer polling":
+    it "bounds waits by exact deadlines and remaining caller budgets":
+        # @req REQ-SSPEC-UNIT
+        step("Evaluate deterministic timer wait boundaries in the real owner")
+        val code = "expect(io_timer_wait_budget_ms_v1(1000, 1101, 1100, 200)).to_equal(0)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1100, 1100, 200)).to_equal(0)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1000, 1100, 50)).to_equal(50)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1020, 1100, 50)).to_equal(30)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1050, 1100, 50)).to_equal(0)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1000, 1100, 0)).to_equal(0)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1020, 1100, -1)).to_equal(80)\n" +
+            "expect(io_timer_wait_budget_ms_v1(1000, 1000, 1030, 50)).to_equal(30)\n"
+        verify_driver_timer_program("budget", code)
+
+    it "retains a future timer under zero timeout and zero completion capacity":
+        # @req REQ-SSPEC-UNIT
+        step("Poll a real future timer without consuming or waiting for it")
+        val code = "val driver = IoDriver.new()\nval op = driver.submit_timeout(60000)\n" +
+            "expect(op).to_be_greater_than(0)\nexpect(driver.poll_count(8, 0)).to_equal(0)\n" +
+            "expect(driver.flush()).to_equal(1)\nexpect(driver.poll_count(0, 60000)).to_equal(0)\n" +
+            "expect(driver.flush()).to_equal(1)\ndriver.close()\nexpect(driver.flush()).to_equal(0)\n"
+        verify_driver_timer_program("pending", code)
+
+    it "completes the actual timeout source example once":
+        # @req REQ-SSPEC-UNIT
+        step("Select the original failed driver example without changing its operation")
+        val owner = driver_timer_owner_source()
+        val sections = owner.split("```simple\n")
+        expect(sections.len()).to_be_greater_than(1)
+        val example = sections[1].split("```")[0]
+        expect(example).to_contain("driver.submit_timeout(100)")
+        expect(example).to_contain("driver.close()")
+        val verified = example.replace("driver.close()", "expect(completions.len()).to_be_greater_than(0)\nexpect(completions[0].id).to_equal(op)\nexpect(driver.poll_count(64, 0)).to_equal(0)\ndriver.close()")
+        step("Verify its real completion and one-shot delivery before closing")
+        verify_driver_timer_program("source-example", verified)

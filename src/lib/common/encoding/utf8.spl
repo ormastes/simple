@@ -249,7 +249,7 @@ fn utf8_find_invalid(bytes: [i64]) -> i64:
 
 pub fn text_byte_len(s: text) -> i64:
     """Return byte length of a text string (always O(1))."""
-    s.len()
+    s.byte_len()
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in text_codepoint_len", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn text_codepoint_len(s: text) -> i64:
@@ -316,6 +316,71 @@ pub fn text_codepoints(s: text) -> [i64]:
     """Return array of Unicode codepoints from a text string."""
     val bytes = s.bytes()
     utf8_decode_all(bytes)
+
+# A codepoint that extends the preceding grapheme cluster and takes no
+# advance of its own: Combining Diacritical Marks (+ Extended / Supplement /
+# for Symbols / Half Marks), Hebrew points, Arabic harakat, ZWJ and the
+# variation selectors. Chrome 159 (HarfBuzz) zeroes a mark's advance and
+# draws it over its base; text measurement, wrap and paint read this one
+# predicate so they agree. Limit, stated: a hand-kept subset of Mn, not the
+# full Unicode General Category table.
+# reason: a Unicode codepoint in, a bool out -- a character-class predicate, no domain unit
+# @allow(primitive_api)
+pub fn codepoint_is_cluster_extend(cp: i64) -> bool:
+    (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or
+        (cp >= 0x05C1 and cp <= 0x05C2) or (cp >= 0x05C4 and cp <= 0x05C5) or cp == 0x05C7 or
+        (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670 or
+        (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or cp == 0x200D or
+        (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F) or
+        cp == 0x3099 or cp == 0x309A
+
+# The canonical composition of a kana `base` with the combining voiced (U+3099)
+# or semi-voiced (U+309A) sound mark (`か` + U+3099 = `が`), or 0 when Unicode
+# has none (`x` + U+3099, `ん` + U+3099). Chrome 159 (HarfBuzz) composes the
+# pair to the precomposed glyph, so it inks and advances as `が`.
+# reason: two Unicode codepoints in, a codepoint out -- a character-table lookup, no domain unit
+# @allow(primitive_api)
+pub fn kana_voicing_compose(base: i64, mark: i64) -> i64:
+    if mark != 0x3099 and mark != 0x309A:
+        return 0
+    # Katakana mirrors hiragana 0x60 above it; ヷヸヹヺ have no hiragana twin.
+    if mark == 0x3099 and base >= 0x30EF and base <= 0x30F2:
+        return base + 8
+    val kata = base >= 0x30A1 and base <= 0x30FF
+    val h = if kata: base - 0x60 else: base
+    var out: i64 = 0
+    if mark == 0x3099:
+        if (h >= 0x304B and h <= 0x3061 and h % 2 == 1) or h == 0x3064 or h == 0x3066 or h == 0x3068:
+            out = h + 1
+        elif h >= 0x306F and h <= 0x307B and (h - 0x306F) % 3 == 0:
+            out = h + 1
+        elif h == 0x3046:
+            out = 0x3094
+        elif h == 0x309D:
+            out = 0x309E
+    elif h >= 0x306F and h <= 0x307B and (h - 0x306F) % 3 == 0:
+        out = h + 2
+    if out == 0:
+        return 0
+    if kata: out + 0x60 else: out
+
+# `s` with every composable kana + U+3099 / U+309A pair replaced by its
+# precomposed kana (`kana_voicing_compose`); `s` itself when it has no mark.
+# reason: text in, text out -- a Unicode normalization step, no domain unit
+# @allow(primitive_api)
+pub fn text_compose_kana_voicing(s: text) -> text:
+    if not s.contains(char_from_codepoint(0x3099)) and not s.contains(char_from_codepoint(0x309A)):
+        return s
+    val cps = text_codepoints(s)
+    var out: [i64] = []
+    for cp in cps:
+        val n = out.len()
+        val composed = if n > 0: kana_voicing_compose(out[n - 1], cp) else: 0
+        if composed != 0:
+            out[n - 1] = composed
+        else:
+            out.push(cp)
+    text_from_codepoints(out)
 
 fn text_from_codepoints(cps: [i64]) -> text:
     """Create a text string from an array of codepoints.

@@ -1,0 +1,217 @@
+#![allow(primitive_api)] # Exposes CAMetalLayer/MTKView Apple Metal constants, pixel formats, and LP64 C ABI descriptor encoders
+# Pure-Simple iOS Metal CAMetalLayer / MTKView ABI Constants & Encoders
+#
+# Defines Apple Metal pixel format constants (MTLPixelFormat), drawable count
+# bounds, CADisplayLink refresh rates, required Apple frameworks, and LP64
+# little-endian C ABI descriptor encoders for iOS CAMetalLayer / MTKView.
+#
+# Layering invariant: no gc_async_mut, compiler, or app imports.
+
+use common.ui.ios.types.{
+    IOS_EXTERNAL_SURFACE_KIND,
+    IosMetalPresentationMode,
+    IosSurfaceDescriptor
+}
+
+# ============================================================================
+# Metal / QuartzCore / MetalKit ABI Constants
+# ============================================================================
+
+# MTLPixelFormat values from Apple <Metal/MTLPixelFormat.h>
+pub val MTL_PIXEL_FORMAT_RGBA8_UNORM: i64 = 70
+pub val MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB: i64 = 71
+pub val MTL_PIXEL_FORMAT_BGRA8_UNORM: i64 = 80
+pub val MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB: i64 = 81
+pub val MTL_PIXEL_FORMAT_RGBA16_FLOAT: i64 = 115
+
+# CAMetalLayer.maximumDrawableCount valid range (2 = double, 3 = triple buffered)
+pub val CA_MAXIMUM_DRAWABLE_COUNT_MIN: i64 = 2
+pub val CA_MAXIMUM_DRAWABLE_COUNT_MAX: i64 = 3
+
+# CADisplayLink preferredFramesPerSecond targets
+pub val CA_DISPLAY_LINK_DEFAULT_HZ: i64 = 60
+pub val CA_DISPLAY_LINK_PROMOTION_HZ: i64 = 120
+
+# CaMetalLayerConfigAbi encoded byte size (48 bytes, LP64 aligned)
+pub val CA_METAL_LAYER_ABI_SIZE: i64 = 48
+
+# Bitflags packed into CaMetalLayerConfigAbi.flags (offset +36)
+pub val CA_LAYER_FLAG_FRAMEBUFFER_ONLY: i64 = 1
+pub val CA_LAYER_FLAG_PRESENTS_WITH_TRANSACTION: i64 = 2
+pub val CA_LAYER_FLAG_ALLOWS_NEXT_DRAWABLE_TIMEOUT: i64 = 4
+pub val CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC: i64 = 8
+pub val CA_LAYER_FLAG_GPU_ONLY_NO_READBACK: i64 = 16
+
+# Presentation mode integer ABI codes
+pub val IOS_PRESENTATION_MODE_MTK_VIEW: i64 = 1
+pub val IOS_PRESENTATION_MODE_CA_METAL_LAYER: i64 = 2
+pub val IOS_PRESENTATION_MODE_MOLTENVK_FALLBACK: i64 = 3
+
+# ============================================================================
+# Framework & Pixel Format Helpers
+# ============================================================================
+
+pub fn ios_metal_required_frameworks() -> [text]:
+    """Return Apple system frameworks required for iOS Metal surface hosting."""
+    ["Metal", "QuartzCore", "UIKit", "MetalKit", "Foundation"]
+
+pub fn ios_metal_surface_kind() -> i64:
+    """Return canonical Engine2D external surface kind for iOS MTKView/CAMetalLayer."""
+    IOS_EXTERNAL_SURFACE_KIND
+
+pub fn ios_metal_presentation_mode_code(mode: IosMetalPresentationMode) -> i64:
+    """Map IosMetalPresentationMode to stable C ABI integer code."""
+    match mode:
+        case IosMetalPresentationMode.MtkView:
+            IOS_PRESENTATION_MODE_MTK_VIEW
+        case IosMetalPresentationMode.CaMetalLayer:
+            IOS_PRESENTATION_MODE_CA_METAL_LAYER
+        case IosMetalPresentationMode.MoltenVkFallback:
+            IOS_PRESENTATION_MODE_MOLTENVK_FALLBACK
+
+pub fn ios_metal_pixel_format_name(pixel_format: i64) -> text:
+    """Return human-readable MTLPixelFormat name."""
+    if pixel_format == MTL_PIXEL_FORMAT_BGRA8_UNORM:
+        return "BGRA8Unorm"
+    if pixel_format == MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB:
+        return "BGRA8Unorm_sRGB"
+    if pixel_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT:
+        return "RGBA16Float"
+    if pixel_format == MTL_PIXEL_FORMAT_RGBA8_UNORM:
+        return "RGBA8Unorm"
+    if pixel_format == MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB:
+        return "RGBA8Unorm_sRGB"
+    "MTLPixelFormat({pixel_format})"
+
+pub fn ios_metal_pixel_format_is_hdr(pixel_format: i64) -> bool:
+    """Return true when pixel format uses 16-bit floating point HDR channels."""
+    pixel_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT
+
+pub fn ios_metal_pixel_format_bytes_per_pixel(pixel_format: i64) -> i64:
+    """Return bytes per pixel for supported iOS CAMetalLayer pixel formats."""
+    if pixel_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT:
+        return 8
+    4
+
+# ============================================================================
+# Little-Endian LP64 ABI Encoders & Verifiers
+# ============================================================================
+
+pub fn metal_encode_u32_le(value: i64) -> [u8]:
+    """Encode low 32 bits of an i64 in little-endian byte order."""
+    [
+        (value & 255) as u8,
+        ((value >> 8) & 255) as u8,
+        ((value >> 16) & 255) as u8,
+        ((value >> 24) & 255) as u8
+    ]
+
+pub fn metal_encode_u64_le(value: i64) -> [u8]:
+    """Encode a 64-bit integer or pointer handle in little-endian byte order."""
+    [
+        (value & 255) as u8,
+        ((value >> 8) & 255) as u8,
+        ((value >> 16) & 255) as u8,
+        ((value >> 24) & 255) as u8,
+        ((value >> 32) & 255) as u8,
+        ((value >> 40) & 255) as u8,
+        ((value >> 48) & 255) as u8,
+        ((value >> 56) & 255) as u8
+    ]
+
+pub fn metal_read_u32_le(bytes: [u8], offset: i64) -> i64:
+    """Read an unsigned 32-bit little-endian integer from bytes[offset..offset+4], or -1 if out of bounds."""
+    if offset < 0 or offset + 4 > bytes.len():
+        return -1
+    val b0 = bytes[offset] as i64
+    val b1 = bytes[offset + 1] as i64
+    val b2 = bytes[offset + 2] as i64
+    val b3 = bytes[offset + 3] as i64
+    b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216)
+
+pub fn metal_read_u64_le(bytes: [u8], offset: i64) -> i64:
+    """Read a 64-bit little-endian integer from bytes[offset..offset+8], or -1 if out of bounds."""
+    if offset < 0 or offset + 8 > bytes.len():
+        return -1
+    val b0 = bytes[offset] as i64
+    val b1 = bytes[offset + 1] as i64
+    val b2 = bytes[offset + 2] as i64
+    val b3 = bytes[offset + 3] as i64
+    val b4 = bytes[offset + 4] as i64
+    val b5 = bytes[offset + 5] as i64
+    val b6 = bytes[offset + 6] as i64
+    val b7 = bytes[offset + 7] as i64
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+
+fn _append_u8s(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+# CaMetalLayerConfigAbi (48 bytes, LP64)
+# Layout:
+#   +0  : u32 surface_kind           = 3 (IOS_EXTERNAL_SURFACE_KIND)
+#   +4  : u32 presentation_mode      (1=MtkView, 2=CaMetalLayer, 3=MoltenVkFallback)
+#   +8  : u64 native_layer_handle    (CAMetalLayer* / MTKView*)
+#   +16 : u32 drawable_width_px
+#   +20 : u32 drawable_height_px
+#   +24 : u32 scale_factor
+#   +28 : u32 pixel_format           (MTLPixelFormat: 80=BGRA8Unorm, 115=RGBA16Float)
+#   +32 : u32 maximum_drawable_count (2 or 3)
+#   +36 : u32 preferred_fps          (60 or 120)
+#   +40 : u32 flags                  (CA_LAYER_FLAG_*)
+#   +44 : u32 reserved               = 0
+
+pub fn ca_metal_layer_descriptor_bytes(
+    descriptor: IosSurfaceDescriptor,
+    pixel_format: i64,
+    maximum_drawable_count: i64,
+    preferred_fps: i64,
+    flags: i64
+) -> [u8]:
+    """Encode an iOS CAMetalLayer/MTKView configuration into a 48-byte LP64 C ABI buffer."""
+    val mode_code = ios_metal_presentation_mode_code(descriptor.presentation_mode)
+    var buf: [u8] = []
+    buf = _append_u8s(buf, metal_encode_u32_le(IOS_EXTERNAL_SURFACE_KIND))
+    buf = _append_u8s(buf, metal_encode_u32_le(mode_code))
+    buf = _append_u8s(buf, metal_encode_u64_le(descriptor.native_layer_handle))
+    buf = _append_u8s(buf, metal_encode_u32_le(descriptor.width_px))
+    buf = _append_u8s(buf, metal_encode_u32_le(descriptor.height_px))
+    buf = _append_u8s(buf, metal_encode_u32_le(descriptor.scale_factor))
+    buf = _append_u8s(buf, metal_encode_u32_le(pixel_format))
+    buf = _append_u8s(buf, metal_encode_u32_le(maximum_drawable_count))
+    buf = _append_u8s(buf, metal_encode_u32_le(preferred_fps))
+    buf = _append_u8s(buf, metal_encode_u32_le(flags))
+    buf = _append_u8s(buf, metal_encode_u32_le(0))
+    buf
+
+pub fn ca_metal_layer_verify_descriptor_bytes(
+    bytes: [u8],
+    expected_handle: i64,
+    expected_width_px: i64,
+    expected_height_px: i64,
+    expected_pixel_format: i64,
+    expected_max_drawables: i64,
+    expected_flags: i64
+) -> bool:
+    """Verify exact 48-byte LP64 layout and key fields of CaMetalLayerConfigAbi."""
+    if bytes.len() != CA_METAL_LAYER_ABI_SIZE:
+        return false
+    if metal_read_u32_le(bytes, 0) != IOS_EXTERNAL_SURFACE_KIND:
+        return false
+    if metal_read_u64_le(bytes, 8) != expected_handle:
+        return false
+    if metal_read_u32_le(bytes, 16) != expected_width_px:
+        return false
+    if metal_read_u32_le(bytes, 20) != expected_height_px:
+        return false
+    if metal_read_u32_le(bytes, 28) != expected_pixel_format:
+        return false
+    if metal_read_u32_le(bytes, 32) != expected_max_drawables:
+        return false
+    if metal_read_u32_le(bytes, 40) != expected_flags:
+        return false
+    metal_read_u32_le(bytes, 44) == 0

@@ -1,0 +1,110 @@
+# Lightweight simple.sdn reader for execution.run-config, lints.profile, and
+# compiler.value_match_exhaustiveness.
+#
+# Extracted from handler_commands.spl so lightweight CLI helpers (cli_helpers.spl)
+# never drag compiler.driver or compiler.tools.lint into their closure.
+
+use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name}
+use std.io_runtime.{file_exists, read_file_text, cwd}
+
+var _sdn_cache_loaded: bool = false
+var _sdn_cache_key: text = ""
+var _sdn_cache_run_config: text = ""
+var _sdn_cache_lints_profile: text = ""
+var _sdn_cache_value_match: text = ""
+
+fn _sdn_indent_len(line: text) -> i64:
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if ch == " ":
+            count = count + 1
+        elif ch == "\t":
+            count = count + 4
+        else:
+            break
+        i = i + 1
+    count
+
+fn _sdn_strip_outer_quotes(s: text) -> text:
+    if s.len() >= 2:
+        if (s.starts_with("\"") and s.ends_with("\"")) or (s.starts_with("'") and s.ends_with("'")):
+            return s[1 : s.len() - 1]
+    s
+
+fn _run_normalize_value_match_mode(raw: text) -> text:
+    val v = raw.trim().lower()
+    if v == "warn" or v == "error":
+        return v
+    ""
+
+fn _sdn_parse_all_fields(content: text) -> (text, text, text):
+    var run_config = ""
+    var lints_profile = ""
+    var value_match = ""
+    var section = ""
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indent = _sdn_indent_len(line)
+        if indent == 0:
+            if trimmed == "execution:":
+                section = "execution"
+            elif trimmed == "lints:":
+                section = "lints"
+            elif trimmed == "compiler:":
+                section = "compiler"
+            else:
+                section = ""
+            continue
+        if section == "execution" and run_config == "" and indent >= 2 and trimmed.starts_with("run-config:"):
+            run_config = _sdn_strip_outer_quotes(trimmed[11:].trim())
+        elif section == "lints" and lints_profile == "" and trimmed.starts_with("profile") and trimmed.contains(":"):
+            val sep = trimmed.index_of(":") ?? -1
+            if sep > 0 and trimmed.substring(0, sep).trim() == "profile":
+                var val_str = trimmed.substring(sep + 1).trim()
+                val_str = val_str.replace("\"", "")
+                val_str = val_str.replace("'", "")
+                lints_profile = _run_normalize_profile_name(val_str.trim())
+        elif section == "compiler" and value_match == "" and trimmed.starts_with("value_match_exhaustiveness") and trimmed.contains(":"):
+            val sep = trimmed.index_of(":") ?? -1
+            if sep > 0 and trimmed.substring(0, sep).trim() == "value_match_exhaustiveness":
+                var mode_raw = trimmed.substring(sep + 1).trim()
+                mode_raw = mode_raw.replace("\"", "")
+                mode_raw = mode_raw.replace("'", "")
+                value_match = _run_normalize_value_match_mode(mode_raw)
+    (run_config, lints_profile, value_match)
+
+fn _sdn_read_cached_or_parse(sdn_path: text) -> (text, text, text):
+    if sdn_path == "simple.sdn":
+        val cache_key = "{cwd()}::{sdn_path}"
+        if _sdn_cache_loaded and _sdn_cache_key == cache_key:
+            return (_sdn_cache_run_config, _sdn_cache_lints_profile, _sdn_cache_value_match)
+        var parsed = ("", "", "")
+        if file_exists(sdn_path):
+            val content = read_file_text(sdn_path)
+            if content != "":
+                parsed = _sdn_parse_all_fields(content)
+        _sdn_cache_loaded = true
+        _sdn_cache_key = cache_key
+        _sdn_cache_run_config = parsed.0
+        _sdn_cache_lints_profile = parsed.1
+        _sdn_cache_value_match = parsed.2
+        return parsed
+    if not file_exists(sdn_path):
+        return ("", "", "")
+    val content = read_file_text(sdn_path)
+    if content == "":
+        return ("", "", "")
+    _sdn_parse_all_fields(content)
+
+pub fn run_read_sdn_run_config(sdn_path: text) -> text:
+    _sdn_read_cached_or_parse(sdn_path).0
+
+pub fn run_read_sdn_lints_profile(sdn_path: text) -> text:
+    _sdn_read_cached_or_parse(sdn_path).1
+
+pub fn run_read_sdn_value_match_mode(sdn_path: text) -> text:
+    _sdn_read_cached_or_parse(sdn_path).2

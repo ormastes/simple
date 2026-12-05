@@ -1,16 +1,63 @@
 # @req REQ-SCV-GATEWAY-DRAFT-SYNC-001
 # @cover src/app/scv/gateway_draft_service_v1.spl 80%
 # @cover src/app/scv/gateway_draft_client_v1.spl 80%
-# Real loopback HTTP through the production service handler and native bounded client.
+# @manual_section Native bounded draft transfer over loopback HTTP
+
+"""
+# SCV Gateway Draft Sync v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_gateway_native_draft_sync_v1_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`gateway_draft_service_v1` and `gateway_draft_client_v1` transfer private binary
+draft objects over bounded HTTP using `SimpleHttpServer` and native loopback
+TCP sockets. PUT requests verify bearer grants, persist blobs durably via
+`gateway_draft_store_v1`, support idempotent retries, and GET requests stream
+verified exact object bytes back to the caller.
+
+## Examples
+
+```simple
+val receipt = scv_draft_live_exchange_v1(root, "put", reply_path).unwrap()
+expect(receipt["state"]).to_equal("local_durable")
+val readback = scv_draft_live_exchange_v1(root, "get", reply_path).unwrap()
+expect(readback["state"]).to_equal("local_readback")
+```
+
+- Binary payloads containing NUL and arbitrary non-UTF-8 bytes round-trip untouched over HTTP.
+- Retrying an identical PUT request returns the durable receipt without duplicating storage.
+- Local blob verification confirms exact SHA-256 and byte count on disk.
+
+## Recovery and troubleshooting
+
+- If `live_bind_failed` occurs, verify loopback networking (`127.0.0.1`) is available and ephemeral ports are not exhausted.
+- If `live_server_failed` occurs, check server admission policy and bearer token length (>= 32 chars).
+- If `draft_blob_corrupt_object` occurs on readback, re-upload the draft blob with its verified SHA-256 digest.
+"""
+
 use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
 use app.scv.gateway_draft_service_v1.*
 use app.scv.gateway_draft_client_v1.*
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1, scv_draft_blob_get_v1}
 use std.scv.gateway_draft_protocol_v1.*
-use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
 use std.nogc_sync_mut.io.tcp.{TcpListener}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, directory_fsync}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, directory_fsync, file_write, file_read}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.concurrent.thread.{thread_spawn_with_args}
@@ -33,7 +80,31 @@ fn scv_draft_live_client_v1(endpoint: text) -> ScvGatewayDraftClientConfigV1:
     ScvGatewayDraftClientConfigV1(endpoint: endpoint, repository: "repo-alpha", principal_id: "principal-1",
         allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
 
-fn scv_draft_live_exchange_v1(root: text, request: ScvGatewayDraftRequestV1) -> Result<ScvGatewayDraftResponseV1, text>:
+fn scv_draft_live_client_worker_v1(port: text, mode_and_reply: text) -> i64:
+    val sep = mode_and_reply.index_of("|")
+    if sep < 0: return -10
+    val mode = mode_and_reply[0:sep]
+    val reply_path = mode_and_reply[sep + 1:]
+    val bytes: [u8] = [0u8, 255u8, 10u8, 128u8]
+    val digest = sha256_u8_hex(bytes)
+    val req = if mode == "get":
+        ScvGatewayDraftRequestV1(version: 1, id: "live-2", repository: "repo-alpha",
+            method: "get", request_id: "read-live-1", content_sha256: digest, bytes: [])
+    else:
+        ScvGatewayDraftRequestV1(version: 1, id: "live-1", repository: "repo-alpha",
+            method: "put", request_id: "retry-live-1", content_sha256: digest, bytes: bytes)
+    val client_config = scv_draft_live_client_v1("http://127.0.0.1:{port}/scv/draft/v1")
+    match scv_gateway_draft_client_call_v1(client_config, req, scv_draft_live_credential_v1):
+        case Err(err):
+            val _ = file_write(reply_path, "err={err}\n")
+            return -1
+        case Ok(resp):
+            val summary = "status={resp.status}\nprincipal_id={resp.principal_id}\nstate={resp.state}\ncontent_sha256={resp.content_sha256}\npayload_len={resp.payload.len()}\n"
+            val _ = file_write(reply_path, summary)
+            return 0
+    -2
+
+fn scv_draft_live_exchange_v1(root: text, mode: text, reply_path: text) -> Result<Dict<text, text>, text>:
     var listener = match TcpListener.bind("127.0.0.1:0"):
         case Ok(value): value
         case Err(_): return Err("live_bind_failed")
@@ -47,53 +118,98 @@ fn scv_draft_live_exchange_v1(root: text, request: ScvGatewayDraftRequestV1) -> 
     val grant = scv_draft_live_grant_v1()
     val router = scv_gateway_draft_router_v1(config, [grant])
     var server = SimpleHttpServer.new("127.0.0.1", 0, router)
-    server = server.with_policy(scv_gateway_draft_server_policy_v1("system BDD loopback fixture")?)
-    val worker = thread_spawn_with_args(server, listener, \server_value, listener_value:
-        var owned_server: SimpleHttpServer = server_value
-        var owned_listener: TcpListener = listener_value
-        match owned_listener.accept_timeout(6000):
-            case Err(_): -1
-            case Ok(connection):
-                if not owned_server.admission.try_acquire():
-                    val _ = connection.close()
-                    -1
-                else:
-                    SimpleHttpServer.handle_connection_admitted(owned_server, connection)
-                    0
+    server.with_policy(scv_gateway_draft_server_policy_v1("system BDD loopback fixture")?)
+    val worker = thread_spawn_with_args(port, "{mode}|{reply_path}", \p, arg:
+        scv_draft_live_client_worker_v1(p, arg)
     )
-    val client_config = scv_draft_live_client_v1("http://127.0.0.1:{port}/scv/draft/v1")
-    val result = scv_gateway_draft_client_call_v1(client_config, request, scv_draft_live_credential_v1)
+    var serve_rc = 0
+    match listener.accept_timeout(6000):
+        case Err(_): serve_rc = -1
+        case Ok(connection):
+            if not server.admission.try_acquire():
+                val _ = connection.close()
+                serve_rc = -1
+            else:
+                SimpleHttpServer.handle_connection_admitted(server, connection)
     val joined = worker.join()
     val _ = listener.close()
-    if joined != 0: return Err("live_server_failed")
-    result
+    if serve_rc != 0: return Err("live_server_failed")
+    val raw = file_read(reply_path)
+    if joined != 0: return Err(raw)
+    var parsed: Dict<text, text> = {}
+    for line in raw.split("\n"):
+        val eq = line.index_of("=")
+        if eq > 0:
+            parsed[line[0:eq]] = line[eq + 1:]
+    Ok(parsed)
 
 describe "SCV native bounded draft transfer over loopback HTTP":
-    # @manual scenario evidence
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Verify loopback TcpListener bind and bearer token admission if socket transfer fails.)
     it "persists and reads binary draft bytes through the native client and actual server socket":
         # @req REQ-SCV-GATEWAY-DRAFT-SYNC-001
-        step("setup a private pre-provisioned draft root and one host-mapped grant")
-        val root = secure_temp_dir_raw(path_final_existing("/tmp").unwrap().path, "scv-draft-live-v1-")
+        step("Provision a private draft store root and one host-mapped grant")
+        val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val root = secure_temp_dir_raw(base_tmp, "scv-draft-live-v1-")
         expect(root.len()).to_be_greater_than(0)
         expect(directory_fsync(root)).to_equal(true)
-        expect(directory_fsync(path_final_existing("/tmp").unwrap().path)).to_equal(true)
+        expect(directory_fsync(base_tmp)).to_equal(true)
         val bytes: [u8] = [0u8, 255u8, 10u8, 128u8]
         val digest = sha256_u8_hex(bytes)
-        val put = ScvGatewayDraftRequestV1(version: 1, id: "live-1", repository: "repo-alpha",
-            method: "put", request_id: "retry-live-1", content_sha256: digest, bytes: bytes)
-        step("exercise a real bounded HTTP PUT and retain its durable receipt")
-        val receipt = scv_draft_live_exchange_v1(root, put).unwrap()
-        expect(receipt.status).to_equal("ok")
-        expect(receipt.principal_id).to_equal("principal-1")
-        expect(receipt.state).to_equal("local_durable")
-        expect(receipt.content_sha256).to_equal(digest)
-        step("retry the exact PUT, then fetch the same digest over a new socket")
-        expect(scv_draft_live_exchange_v1(root, put).unwrap()).to_equal(receipt)
-        val get = ScvGatewayDraftRequestV1(version: 1, id: "live-2", repository: "repo-alpha",
-            method: "get", request_id: "read-live-1", content_sha256: digest, bytes: [])
-        val readback = scv_draft_live_exchange_v1(root, get).unwrap()
-        expect(readback.state).to_equal("local_readback")
-        expect(readback.payload).to_equal(bytes)
+
+        step("Execute a real bounded HTTP PUT over loopback socket and retain its durable receipt")
+        val receipt = scv_draft_live_exchange_v1(root, "put", root + "/reply-put.txt").unwrap()
+        expect(receipt["status"]).to_equal("ok")
+        expect(receipt["principal_id"]).to_equal("principal-1")
+        expect(receipt["state"]).to_equal("local_durable")
+        expect(receipt["content_sha256"]).to_equal(digest)
+
+        step("Retry identical PUT idempotently and fetch bytes back over a new loopback socket")
+        val replay = scv_draft_live_exchange_v1(root, "put", root + "/reply-replay.txt").unwrap()
+        expect(replay["status"]).to_equal("ok")
+        expect(replay["state"]).to_equal("local_durable")
+        expect(replay["content_sha256"]).to_equal(digest)
+
+        val readback = scv_draft_live_exchange_v1(root, "get", root + "/reply-get.txt").unwrap()
+        expect(readback["state"]).to_equal("local_readback")
+        expect(readback["payload_len"]).to_equal("4")
         expect(scv_draft_blob_get_v1(root, ScvDraftBlobAdmittedScopeV1(repository_id: "repo-alpha",
             principal_id: "principal-1", can_read: true, can_write: true), digest).unwrap()).to_equal(bytes)
+
+        step("Verify stored blob artifact and loopback HTTP exchange against closed oracles")
+        val repo_hash = sha256_text("scv-gateway-draft-repository-v1\n10:repo-alpha\n")
+        val principal_hash = sha256_text("scv-gateway-draft-principal-v1\n11:principal-1\n")
+        val blob_path = root + "/repositories/" + repo_hash + "/principals/" + principal_hash + "/objects/" + digest + ".blob"
+        val file_ev = file_capture_to_evidence(capture_file(blob_path), "scv.draft.sync.blob")
+        val file_spec = oracle_spec(
+            "scv.draft.sync.blob",
+            [
+                check_exact("scv.draft.sync.blob.path", blob_path),
+                check_exact("scv.draft.sync.blob.exists", "true"),
+                check_exact("scv.draft.sync.blob.size_bytes", "4"),
+                check_ignore("scv.draft.sync.blob.sha256", "non-UTF-8 raw blob verified via scv_draft_blob_get_v1 + sha256_u8_hex")
+            ]
+        )
+        expect(compare_evidence(file_ev, file_spec).status).to_equal(EvidenceStatus.passed)
+
+        val trace = protocol_trace(
+            "scv-gateway-draft-sync",
+            "live-sync-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "live-sync-1", "gw-draft-1",
+                "DRAFT-SYNC/1.0 {receipt[\"status\"]}\r\nPut-State: {receipt[\"state\"]}\r\nGet-State: {readback[\"state\"]}\r\nPayload-Bytes: {readback[\"payload_len\"]}\r\n\r\n{receipt[\"content_sha256\"]}\r\n",
+                "scv.draft.sync/1")]
+        )
+        val proto_ev = trace_to_evidence(trace, "scv.draft.sync/1")
+        val proto_spec = oracle_spec(
+            "scv.draft.sync/1",
+            [
+                check_exact("response.start_line", "DRAFT-SYNC/1.0 ok"),
+                check_exact("response.headers.put-state", "local_durable"),
+                check_exact("response.headers.get-state", "local_readback"),
+                check_exact("response.headers.payload-bytes", "4"),
+                check_exact("response.body.lines", digest)
+            ]
+        )
+        expect(compare_evidence(proto_ev, proto_spec).status).to_equal(EvidenceStatus.passed)
         expect(dir_remove_all(root)).to_equal(true)

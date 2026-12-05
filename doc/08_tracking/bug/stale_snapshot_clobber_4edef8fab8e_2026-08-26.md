@@ -235,3 +235,69 @@ surface a missing companion rather than to apply cleanly.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially repaired per in-file status; remainder needs the restoration lane with compiler/spec verification authority (seed cannot reach a verdict).
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Still-absent paths (`4edef8fab8e~1` -> `4edef8fab8e` deletions still absent at `HEAD`):** **289** total (down from 523): `182 doc`, `94 test`, `8 scripts`, `3 src`, `1 .spipe`, `1 examples`. The 3 absent `src/` files are `src/compiler_rust/compiler/tests/process_checked_symbols_registered.rs`, `src/compiler_rust/driver/tests/interpreter_module_global_writeback.rs`, and `src/os/apps/sshd/ssh_exec_status_contract.spl`.
+- **Still-rewound blobs (`HEAD == 4edef8fab8e != 4edef8fab8e~1`):** **360** total (down from 5,801), only **10** in `src/` (down from 324): `renderdoc_vulkan_widget_capture.spl`, `parallel.rs`, `interpreter_async_tests.rs`, `codec.spl`, `bm25.spl`, `inverted_index.spl`, `device_backend.spl`, `web_profile.spl`, `gpu_offload.spl`, `process_stdout_capture.spl`.
+- **Entangled items:** `src/compiler_rust/common/src/engine_receipt.rs`, `src/lib/nogc_sync_mut/spec/in_development.spl`, and `src/runtime/test/rt_transient_heap_scope_selfcheck.c` are now present at `HEAD`.
+- **Status:** `open` (greatly reduced; remaining 10 still-rewound `src/` files and 289 absent paths still lack per-path closure audit).
+
+## Update 2026-11-30 (lane p3-w1, release/1.0.0 `3c31accdba0`)
+
+Census by `git ls-tree -r` joins (tip blob == `4edef8fab8e` blob != `4edef8fab8e~1` blob):
+**359 still-rewound paths, 10 in `src/`**. Per `src/` file, also checked whether the
+clobber blob ever appeared earlier in the path's history (true rewind) or is novel
+(snapshot-authored forward content):
+
+| file | verdict |
+|---|---|
+| `src/os/kernel/arch/riscv64/process_stdout_capture.spl` | **REWIND, restored.** Clobber blob == `711c590347f`, a stale standalone duplicate; undid `fa946add2ba` (move capture to scheduler owner). Restored byte-identical (compat re-export shim). The clobber also deleted `test/01_unit/os/kernel/scheduler/process_stdout_capture_spec.spl` — restored, 5/5 pass. Stale `arch/riscv64/process_stdout_capture_spec.spl` (re-added by transplant `88aac2ffe28`, tests the superseded API; its 4 scenarios are all in the scheduler spec) removed, with its 3 private-import + 1 raw-sffi baseline rows. |
+| `src/compiler_rust/compiler/src/parallel.rs` | **REWIND, restored in a HELD `seed:` commit** (clobber blob == `ae55a746719`; dropped `read_trace::rts` from `2fc656b8a97`). cargo-unverified. |
+| `src/compiler_rust/driver/tests/interpreter_async_tests.rs` | **Restored in the same HELD `seed:` commit**: tip asserted `await <non-future>` errors, but `interpreter/expr.rs` `Expr::Await` passes non-futures through. cargo-unverified. |
+| `renderdoc_vulkan_widget_capture.spl`, `encoding/codec.spl`, `fts/bm25.spl`, `fts/inverted_index.spl`, `web_db_offload/device_backend.spl`, `web_db_offload/web_profile.spl`, `web_framework/gpu_offload.spl` | **FORWARD, not rewinds** — clobber blob novel in history; diffs add working code (`text_from_codepoints`, `bm25_score_default`, `GpuWdbDeviceReceipt` all resolve). Keep. |
+
+Remaining (not bulk-restored), classified by the clobber's own numstat:
+- 349 non-`src` still-rewound: 2 doc forward, 8 doc pure-deletion, 24 doc + 1 examples + 4 scripts + 310 test mixed.
+- 289 still-absent deletions (182 doc, 94 test, 8 scripts, 3 src, 1 .spipe, 1 examples) — unchanged.
+- Absorbed from duplicate `clobber_4edef8fab8_458_files_unrepaired_2026-08-27`: 61
+  partial-shrink `src/` files need per-file refactor-vs-loss audit (figure carried
+  from the 2026-11-29 measurement at `3a5451c3463`, not re-measured here).
+
+Small remaining sets by path:
+- still-rewound `scripts/` + `examples/` (all mixed): `scripts/audit/rt-process-contract.shs`,
+  `scripts/check/check-mci-v2-rendering.shs`, `scripts/check/check-metal-provider-dynload-registry.shs`,
+  `scripts/check/check-qemu-virtio-gpu-gl-capability.shs`,
+  `examples/09_embedded/simple_os/arch/riscv64/simple_tool_probe_entry.spl`.
+- still-rewound doc pure-deletions (8): `doc/00_llm_process/feature_expert/{flight_assurance,mission_critical_infra_hardening_v2,startup_launch}/skill.md`,
+  `doc/00_llm_process/layer_expert/llvm_toolchain_port/skill.md`, `doc/04_architecture/simpleos_filesystem_toolchain_servers.md`,
+  `doc/06_spec/03_system/feature/features/sdoctest/sdoctest_spec.md`,
+  `doc/08_tracking/bug/check_no_direct_rt_counts_extern_declarations_as_call_sites_2026-08-18.md`,
+  `doc/10_metrics/startup/cross_language_startup_benchmark_2026-08-18.md`.
+- still-absent non-doc/test (14): `.spipe/stage2-native-metadata-sharing/state.md`,
+  `examples/09_embedded/simple_os/arch/aarch64/mcp_entry.spl`,
+  `scripts/audit/{cas-store-runtime-owner-contract,editor-dap-process-sffi-contract,editor-lsp-process-sffi-contract,process-piped-concurrency-contract,torch-dynamic-call-authority}.shs`,
+  `scripts/bench/process_registry_lock_microbench.rs`, `scripts/os/generate_simpleos_server_tls_material.shs`,
+  `scripts/os/lib/simpleos_server_credentials.shs`,
+  `src/compiler_rust/compiler/tests/process_checked_symbols_registered.rs`,
+  `src/compiler_rust/driver/tests/interpreter_module_global_writeback.rs`,
+  `src/os/apps/sshd/ssh_exec_status_contract.spl`.
+
+Recipe (one spawn each; no per-file loops):
+
+```sh
+cv(){ awk -F'\t' '{split($1,a," "); print $2"\t"a[3]}' | sort; }
+git ls-tree -r 4edef8fab8e~1 | cv > pre; git ls-tree -r 4edef8fab8e | cv > clo; git ls-tree -r HEAD | cv > head
+join -t"$(printf '\t')" clo head | awk -F'\t' '$2==$3{print $1"\t"$2}' > same
+join -t"$(printf '\t')" same pre | awk -F'\t' '$2!=$3{print $1}' > rewound     # still-rewound
+git diff --diff-filter=D --name-only 4edef8fab8e~1 4edef8fab8e | sort > del
+cut -f1 head | comm -13 - del > absent                                        # still-absent
+```
+
+Status: `open`.
+
+**Update 2026-11-30 (p3-v3):** `src/os/kernel/arch/riscv64/process_stdout_capture.spl`, the
+compat re-export shim restored above, has since been **deliberately deleted** as a forward
+change: nothing in `src/`, `examples/`, `test/` or `scripts/` imports it, and the owner is
+`os.kernel.scheduler.process_stdout_capture`. Its absence is not a rewind; do not restore it.

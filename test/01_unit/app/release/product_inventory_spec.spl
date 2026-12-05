@@ -1,0 +1,75 @@
+# AUTHORED_UNRUN: no runtime or platform qualification is claimed by these cases.
+use std.spec.{describe, it, expect}
+use app.release.product_inventory.{project_release_products}
+use app.release.product_inventory_cli.{load_release_product_projection}
+use std.common.json.value.{json_parse_value_strict, json_value_get, json_value_as_array, json_value_as_text}
+use std.common.sdn.parser.{parse_config}
+use app.devhub.version_manifest.{parse_version_manifest}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+fn _product_inventory_source() -> text:
+    file_read_regular_no_follow_bounded("config/tools/products.sdn", 131072).unwrap()
+
+fn _product_version_source() -> text:
+    file_read_regular_no_follow_bounded("release/version.sdn", 65536).unwrap()
+
+fn _product_support_source() -> text:
+    file_read_regular_no_follow_bounded("release/support.sdn", 65536).unwrap()
+
+describe "canonical release product inventory":
+    it "projects core versions and compiler obligations without claiming independent or tool support":
+        val version_source = _product_version_source()
+        val products = project_release_products(text_to_bytes_linear(_product_inventory_source()),
+            version_source, _product_support_source()).unwrap()
+        expect(products.len()).to_equal(11)
+        var core = 0
+        var independent = 0
+        var compiler = 0
+        for product in products:
+            if product.lifecycle == "simple":
+                expect(product.version.unwrap()).to_equal(parse_version_manifest(version_source).semver)
+                core = core + 1
+            else:
+                expect(product.version.is_none()).to_be(true)
+                independent = independent + 1
+            if product.kind == "compiler":
+                expect(product.required_targets.len()).to_be_greater_than(0)
+                compiler = compiler + 1
+            else:
+                expect(product.required_targets.len()).to_equal(0)
+        expect(core).to_equal(6)
+        expect(independent).to_equal(5)
+        expect(compiler).to_equal(1)
+
+    it "refuses a second compiler version authority":
+        val source = _product_inventory_source().replace("version_source: release/version.sdn", "version_source: VERSION")
+        expect(project_release_products(text_to_bytes_linear(source), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+
+    it "refuses invented tool platform support and duplicate identities":
+        val source = _product_inventory_source()
+        val claims = source.replace("support_source: candidate_receipts", "support_source: release/support.sdn")
+        expect(project_release_products(text_to_bytes_linear(claims), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+        val duplicate = source.replace("id: pkg", "id: compiler")
+        expect(project_release_products(text_to_bytes_linear(duplicate), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+
+    it "preserves SPipe source and payload exception and rejects path traversal":
+        val source = _product_inventory_source()
+        val relocated = source.replace(".spipe/spipe/src/spipe_mcp/main.spl", "src/app/spipe_mcp/main.spl")
+        expect(project_release_products(text_to_bytes_linear(relocated), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+        val traversal = source.replace("entrypoint: src/app/pkg/main.spl", "entrypoint: ../foreign/main.spl")
+        expect(project_release_products(text_to_bytes_linear(traversal), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+
+    it "fails closed on unknown schema fields or invalid release authority":
+        val source = _product_inventory_source() + "invented_platform_pass: true\n"
+        expect(project_release_products(text_to_bytes_linear(source), _product_version_source(), _product_support_source()).is_err()).to_be(true)
+        expect(project_release_products(text_to_bytes_linear(_product_inventory_source()), "version: invalid", _product_support_source()).is_err()).to_be(true)
+
+    it "loads a read-only SDN projection and explicit JSON with actual product rows":
+        val sdn = load_release_product_projection(".", false).unwrap()
+        expect(parse_config(sdn).is_ok()).to_be(true)
+        val json = json_parse_value_strict(load_release_product_projection(".", true).unwrap()).unwrap()
+        expect(json_value_as_text(json_value_get(json, "mutation").unwrap()).unwrap()).to_equal("none")
+        expect(json_value_as_text(json_value_get(json, "evidence").unwrap()).unwrap()).to_equal("requirements_only")
+        expect(json_value_as_array(json_value_get(json, "products").unwrap()).unwrap().len()).to_equal(11)
+        expect(load_release_product_projection("config/tools/nonexistent-product-fixture", false).is_err()).to_be(true)

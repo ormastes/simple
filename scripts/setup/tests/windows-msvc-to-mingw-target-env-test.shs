@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Environment fixture only: no compiler, runtime or binary admission evidence.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+fixture_parent=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+fixture_created=$(mktemp -d "$fixture_parent/msvc-mingw-env.XXXXXXXX")
+[ ! -L "$fixture_created" ] || { echo 'FAIL: linked fixture directory' >&2; exit 1; }
+fixture=$(CDPATH= cd -- "$fixture_created" && pwd -P)
+case "$fixture" in
+    "$fixture_parent"/msvc-mingw-env.????????) ;;
+    *) echo 'FAIL: fixture escaped intended temporary parent' >&2; exit 1 ;;
+esac
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/setup" "$fixture/host LLVM" "$fixture/target LLVM/bin"
+cp "$root/scripts/setup/windows-msvc-to-mingw-target-env.shs" "$fixture/setup/"
+printf 'fixture DLL, never loaded\n' > "$fixture/host LLVM/LLVM-C.dll"
+printf '#!/bin/sh\nexit 99\n' > "$fixture/target LLVM/bin/clang.exe"
+chmod +x "$fixture/target LLVM/bin/clang.exe"
+cat > "$fixture/setup/windows-gitbash-bootstrap-env.shs" <<'OWNER'
+# Stub verifies the real transition helper's inputs, not target compilation.
+[ "$CC" = "$SIMPLE_MINGW_ROOT/bin/clang.exe" ] || return 11
+[ "$SIMPLE_CC" = "$CC" ] || return 12
+[ "$SIMPLE_WINDOWS_ABI" = gnu ] || return 13
+[ "$SIMPLE_LINKER_FLAVOR" = gnu ] || return 14
+[ "$SIMPLE_NATIVE_BUILD_TARGET" = x86_64-pc-windows-gnu ] || return 15
+[ -z "${LIB+x}${INCLUDE+x}${LIBPATH+x}" ] || return 16
+[ -z "${SIMPLE_BOOTSTRAP_STAGE4+x}${SIMPLE_RUNTIME_PATH+x}" ] || return 17
+export GNU_OWNER_VISITED=yes
+export SIMPLE_LLVM_PATH=fixture-target-discovery-must-not-replace-host
+[ "${GNU_OWNER_FAIL:-0}" = 0 ] || return 19
+OWNER
+(
+    export SIMPLE_LLVM_PATH="$fixture/host LLVM/LLVM-C.dll"
+    export SIMPLE_LLVM_MINGW_ROOT="$fixture/target LLVM"
+    export SIMPLE_MINGW_ROOT=stale-msvc-root
+    export CC=clang-cl.exe SIMPLE_CC=clang-cl.exe
+    export SIMPLE_WINDOWS_ABI=msvc SIMPLE_LINKER_FLAVOR=msvc
+    export LIB=msvc-sdk INCLUDE=msvc-sdk LIBPATH=msvc-sdk
+    unset SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RUNTIME_PATH
+    export SIMPLE_BUILD_MEMORY_RESERVE_BYTES=fixture-policy-unchanged
+    . "$fixture/setup/windows-msvc-to-mingw-target-env.shs"
+    [ "$GNU_OWNER_VISITED" = yes ]
+    [ "$SIMPLE_LLVM_PATH" = "$fixture/host LLVM/LLVM-C.dll" ]
+    [ "$CC" = "$fixture/target LLVM/bin/clang.exe" ]
+    [ "$SIMPLE_CC" = "$CC" ]
+    [ "$SIMPLE_BUILD_MEMORY_RESERVE_BYTES" = fixture-policy-unchanged ]
+)
+(
+    export SIMPLE_LLVM_PATH="$fixture/host LLVM/LLVM-C.dll"
+    export SIMPLE_LLVM_MINGW_ROOT="$fixture/target LLVM"
+    unset SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RUNTIME_PATH
+    export GNU_OWNER_FAIL=1
+    if . "$fixture/setup/windows-msvc-to-mingw-target-env.shs"; then
+        echo 'FAIL: canonical owner failure admitted' >&2
+        exit 1
+    fi
+    [ "$SIMPLE_LLVM_PATH" = "$fixture/host LLVM/LLVM-C.dll" ]
+)
+for policy in SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RUNTIME_PATH; do
+    (
+        export SIMPLE_LLVM_PATH="$fixture/host LLVM/LLVM-C.dll"
+        export SIMPLE_LLVM_MINGW_ROOT="$fixture/target LLVM"
+        unset SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RUNTIME_PATH
+        export "$policy=must-remain"
+        export SIMPLE_BUILD_MEMORY_RESERVE_BYTES=fixture-policy-unchanged
+        export CC=clang-cl.exe SIMPLE_WINDOWS_ABI=msvc SIMPLE_LINKER_FLAVOR=msvc
+        if . "$fixture/setup/windows-msvc-to-mingw-target-env.shs" > "$fixture/$policy.log" 2>&1; then
+            echo "FAIL: inherited $policy admitted" >&2
+            exit 1
+        fi
+        grep -q 'formal Stage4/runtime archive policy' "$fixture/$policy.log"
+        [ "${!policy}" = must-remain ]
+        [ "$SIMPLE_BUILD_MEMORY_RESERVE_BYTES" = fixture-policy-unchanged ]
+        [ "$SIMPLE_LLVM_PATH" = "$fixture/host LLVM/LLVM-C.dll" ]
+        [ "$CC" = clang-cl.exe ]
+        [ "$SIMPLE_WINDOWS_ABI" = msvc ]
+        [ "$SIMPLE_LINKER_FLAVOR" = msvc ]
+    )
+done
+for missing in host tool root; do
+    (
+        export SIMPLE_LLVM_PATH="$fixture/host LLVM/LLVM-C.dll"
+        export SIMPLE_LLVM_MINGW_ROOT="$fixture/target LLVM"
+        unset SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RUNTIME_PATH
+        case "$missing" in
+            host) SIMPLE_LLVM_PATH="$fixture/missing-host.dll" ;;
+            tool) mkdir -p "$fixture/no-tool"; SIMPLE_LLVM_MINGW_ROOT="$fixture/no-tool" ;;
+            root) SIMPLE_LLVM_MINGW_ROOT="$fixture/missing-root" ;;
+        esac
+        if . "$fixture/setup/windows-msvc-to-mingw-target-env.shs" > "$fixture/$missing.log" 2>&1; then
+            echo "FAIL: missing $missing admitted" >&2
+            exit 1
+        fi
+    )
+done
+echo 'PASS: stale MSVC environment becomes GNU target authority; host DLL and resource policy preserved; missing inputs rejected (environment fixture only)'

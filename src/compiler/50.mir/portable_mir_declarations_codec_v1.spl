@@ -1,0 +1,209 @@
+# Declaration records used by the portable backend MIR payload.
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_types.{MirConstant, MirConstValue, MirFieldDef, MirStatic,
+    MirType, MirTypeDef, MirTypeDefKind, MirVariantDef}
+use compiler.mir.portable_mir_type_codec_v1.{
+    portable_mir_array_v1, portable_mir_bool_v1, portable_mir_int_v1, portable_mir_text_v1,
+    portable_mir_type_decode_v1, portable_mir_type_encode_v1}
+use std.common.binary_io.{f64_from_bits, f64_to_bits}
+use std.common.sdn.value.{SdnValue}
+
+val PORTABLE_MIR_CONSTANT_MAX_DEPTH_V1: i64 = 64
+val PORTABLE_MIR_FLOAT_WORD_MAX_V1: i64 = 4294967295
+
+fn portable_mir_fields_v1(value: SdnValue, count: i64, record: text) -> Result<[SdnValue], text>:
+    val fields = portable_mir_array_v1(value)?
+    if fields.len() != count:
+        return Err("invalid portable MIR " + record + " field count")
+    Ok(fields)
+
+export portable_mir_fields_v1, portable_mir_value_encode_v1, portable_mir_value_decode_v1
+
+fn portable_mir_float_encode_v1(number: f64) -> SdnValue:
+    val bits = f64_to_bits(number)
+    SdnValue.Array([SdnValue.Int((bits >> 32) as i64),
+        SdnValue.Int((bits & 4294967295u64) as i64)])
+
+fn portable_mir_float_decode_v1(value: SdnValue) -> Result<f64, text>:
+    val words = portable_mir_fields_v1(value, 2, "float")?
+    val high = portable_mir_int_v1(words[0])?
+    val low = portable_mir_int_v1(words[1])?
+    if high < 0 or high > PORTABLE_MIR_FLOAT_WORD_MAX_V1 or low < 0 or low > PORTABLE_MIR_FLOAT_WORD_MAX_V1:
+        return Err("invalid portable MIR float word")
+    Ok(f64_from_bits(((high as u64) << 32) | (low as u64)))
+
+fn portable_mir_values_encode_v1(values: [MirConstValue], depth: i64) -> Result<SdnValue, text>:
+    var records: [SdnValue] = []
+    for value in values:
+        records.push(portable_mir_value_encode_v1(value, depth)?)
+    Ok(SdnValue.Array(records))
+
+fn portable_mir_values_decode_v1(value: SdnValue, depth: i64) -> Result<[MirConstValue], text>:
+    val records = portable_mir_array_v1(value)?
+    var values: [MirConstValue] = []
+    for record in records:
+        values.push(portable_mir_value_decode_v1(record, depth)?)
+    Ok(values)
+
+fn portable_mir_value_encode_v1(value: MirConstValue, depth: i64) -> Result<SdnValue, text>:
+    if depth >= PORTABLE_MIR_CONSTANT_MAX_DEPTH_V1:
+        return Err("portable MIR constant depth exceeded")
+    match value:
+        case MirConstValue.Int(number): Ok(SdnValue.Array([SdnValue.String("int"), SdnValue.Int(number)]))
+        case MirConstValue.Float(number):
+            Ok(SdnValue.Array([SdnValue.String("float"), portable_mir_float_encode_v1(number)]))
+        case MirConstValue.Bool(flag): Ok(SdnValue.Array([SdnValue.String("bool"), SdnValue.Bool(flag)]))
+        case MirConstValue.Str(string): Ok(SdnValue.Array([SdnValue.String("text"), SdnValue.String(string)]))
+        case MirConstValue.Array(items):
+            Ok(SdnValue.Array([SdnValue.String("array"), portable_mir_values_encode_v1(items, depth + 1)?]))
+        case MirConstValue.Tuple(items):
+            Ok(SdnValue.Array([SdnValue.String("tuple"), portable_mir_values_encode_v1(items, depth + 1)?]))
+        case MirConstValue.Struct(fields):
+            var entries: [SdnValue] = []
+            for key in fields.keys().sorted():
+                val field = portable_mir_value_encode_v1(fields[key], depth + 1)?
+                entries.push(SdnValue.Array([SdnValue.String(key), field]))
+            Ok(SdnValue.Array([SdnValue.String("struct"), SdnValue.Array(entries)]))
+        case MirConstValue.Zero: Ok(SdnValue.Array([SdnValue.String("zero"), SdnValue.Null]))
+        case MirConstValue.FloatLexeme(lexeme):
+            Ok(SdnValue.Array([SdnValue.String("float_lexeme"), SdnValue.String(lexeme)]))
+
+fn portable_mir_struct_value_decode_v1(value: SdnValue, depth: i64) -> Result<MirConstValue, text>:
+    val entries = portable_mir_array_v1(value)?
+    var fields: Dict<text, MirConstValue> = {}
+    for entry in entries:
+        val pair = portable_mir_fields_v1(entry, 2, "constant field")?
+        val key = portable_mir_text_v1(pair[0])?
+        if fields.has(key):
+            return Err("duplicate portable MIR constant field")
+        fields[key] = portable_mir_value_decode_v1(pair[1], depth)?
+    Ok(MirConstValue.Struct(fields))
+
+fn portable_mir_value_decode_v1(value: SdnValue, depth: i64) -> Result<MirConstValue, text>:
+    if depth >= PORTABLE_MIR_CONSTANT_MAX_DEPTH_V1:
+        return Err("portable MIR constant depth exceeded")
+    val fields = portable_mir_fields_v1(value, 2, "constant value")?
+    val tag = portable_mir_text_v1(fields[0])?
+    val payload = fields[1]
+    match tag:
+        case "int": Ok(MirConstValue.Int(portable_mir_int_v1(payload)?))
+        case "float": Ok(MirConstValue.Float(portable_mir_float_decode_v1(payload)?))
+        case "bool": Ok(MirConstValue.Bool(portable_mir_bool_v1(payload)?))
+        case "text": Ok(MirConstValue.Str(portable_mir_text_v1(payload)?))
+        case "array": Ok(MirConstValue.Array(portable_mir_values_decode_v1(payload, depth + 1)?))
+        case "tuple": Ok(MirConstValue.Tuple(portable_mir_values_decode_v1(payload, depth + 1)?))
+        case "struct": portable_mir_struct_value_decode_v1(payload, depth + 1)
+        case "zero":
+            match payload:
+                case SdnValue.Null: Ok(MirConstValue.Zero)
+                case _: Err("invalid portable MIR zero value")
+        case "float_lexeme": Ok(MirConstValue.FloatLexeme(portable_mir_text_v1(payload)?))
+        case _: Err("unknown portable MIR constant value tag")
+
+pub fn portable_mir_constant_encode_v1(constant: MirConstant) -> Result<SdnValue, text>:
+    Ok(SdnValue.Array([SdnValue.Int(constant.symbol.id), SdnValue.String(constant.name),
+        portable_mir_type_encode_v1(constant.type_)?,
+        portable_mir_value_encode_v1(constant.value, 0)?]))
+
+pub fn portable_mir_constant_decode_v1(value: SdnValue) -> Result<MirConstant, text>:
+    val fields = portable_mir_fields_v1(value, 4, "constant")?
+    Ok(MirConstant(symbol: SymbolId(id: portable_mir_int_v1(fields[0])?),
+        name: portable_mir_text_v1(fields[1])?, type_: portable_mir_type_decode_v1(fields[2])?,
+        value: portable_mir_value_decode_v1(fields[3], 0)?))
+
+fn portable_mir_visibility_v1(value: SdnValue) -> Result<Visibility, text>:
+    val label = portable_mir_text_v1(value)?
+    match label:
+        case "Public": Ok(Visibility.Public)
+        case "Peer": Ok(Visibility.Peer)
+        case "Up": Ok(Visibility.Up)
+        case "Internal": Ok(Visibility.Internal)
+        case "Package": Ok(Visibility.Package)
+        case "Private": Ok(Visibility.Private)
+        case _: Err("unknown portable MIR visibility")
+
+pub fn portable_mir_static_encode_v1(storage: MirStatic) -> Result<SdnValue, text>:
+    val initializer = match storage.init:
+        case Some(constant): portable_mir_constant_encode_v1(constant)?
+        case None: SdnValue.Null
+    Ok(SdnValue.Array([SdnValue.Int(storage.symbol.id), SdnValue.String(storage.name),
+        portable_mir_type_encode_v1(storage.type_)?, initializer,
+        SdnValue.Bool(storage.is_mutable), SdnValue.Int(storage.alignment),
+        SdnValue.String(storage.visibility.to_string()), SdnValue.Bool(storage.is_external)]))
+
+pub fn portable_mir_static_decode_v1(value: SdnValue) -> Result<MirStatic, text>:
+    val fields = portable_mir_fields_v1(value, 8, "static")?
+    val initializer: MirConstant? = match fields[3]:
+        case SdnValue.Null: None
+        case _: Some(portable_mir_constant_decode_v1(fields[3])?)
+    Ok(MirStatic(symbol: SymbolId(id: portable_mir_int_v1(fields[0])?),
+        name: portable_mir_text_v1(fields[1])?, type_: portable_mir_type_decode_v1(fields[2])?,
+        init: initializer, is_mutable: portable_mir_bool_v1(fields[4])?,
+        alignment: portable_mir_int_v1(fields[5])?, visibility: portable_mir_visibility_v1(fields[6])?,
+        is_external: portable_mir_bool_v1(fields[7])?))
+
+fn portable_mir_type_members_encode_v1(kind: MirTypeDefKind) -> Result<SdnValue, text>:
+    var members: [SdnValue] = []
+    match kind:
+        case MirTypeDefKind.Struct(fields):
+            for field in fields:
+                members.push(SdnValue.Array([SdnValue.String(field.name),
+                    portable_mir_type_encode_v1(field.type_)?, SdnValue.Int(field.offset),
+                    SdnValue.Bool(field.has_bits_attr), SdnValue.Int(field.bits_width)]))
+            Ok(SdnValue.Array([SdnValue.String("struct"), SdnValue.Array(members)]))
+        case MirTypeDefKind.Enum(variants):
+            for variant in variants:
+                val payload = match variant.payload:
+                    case Some(type_): portable_mir_type_encode_v1(type_)?
+                    case None: SdnValue.Null
+                members.push(SdnValue.Array([SdnValue.String(variant.name),
+                    SdnValue.Int(variant.discriminant), payload]))
+            Ok(SdnValue.Array([SdnValue.String("enum"), SdnValue.Array(members)]))
+        case MirTypeDefKind.Union(variants):
+            for type_ in variants:
+                members.push(portable_mir_type_encode_v1(type_)?)
+            Ok(SdnValue.Array([SdnValue.String("union"), SdnValue.Array(members)]))
+
+fn portable_mir_type_members_decode_v1(value: SdnValue) -> Result<MirTypeDefKind, text>:
+    val fields = portable_mir_fields_v1(value, 2, "type members")?
+    val tag = portable_mir_text_v1(fields[0])?
+    val members = portable_mir_array_v1(fields[1])?
+    match tag:
+        case "struct":
+            var struct_fields: [MirFieldDef] = []
+            for member in members:
+                val row = portable_mir_fields_v1(member, 5, "struct field")?
+                struct_fields.push(MirFieldDef(name: portable_mir_text_v1(row[0])?,
+                    type_: portable_mir_type_decode_v1(row[1])?, offset: portable_mir_int_v1(row[2])?,
+                    has_bits_attr: portable_mir_bool_v1(row[3])?, bits_width: portable_mir_int_v1(row[4])?))
+            Ok(MirTypeDefKind.Struct(struct_fields))
+        case "enum":
+            var variants: [MirVariantDef] = []
+            for member in members:
+                val row = portable_mir_fields_v1(member, 3, "enum variant")?
+                val payload: MirType? = match row[2]:
+                    case SdnValue.Null: None
+                    case _: Some(portable_mir_type_decode_v1(row[2])?)
+                variants.push(MirVariantDef(name: portable_mir_text_v1(row[0])?,
+                    discriminant: portable_mir_int_v1(row[1])?, payload: payload))
+            Ok(MirTypeDefKind.Enum(variants))
+        case "union":
+            var variants: [MirType] = []
+            for member in members:
+                variants.push(portable_mir_type_decode_v1(member)?)
+            Ok(MirTypeDefKind.Union(variants))
+        case _: Err("unknown portable MIR type definition tag")
+
+pub fn portable_mir_type_def_encode_v1(definition: MirTypeDef) -> Result<SdnValue, text>:
+    Ok(SdnValue.Array([SdnValue.Int(definition.symbol.id), SdnValue.String(definition.name),
+        portable_mir_type_members_encode_v1(definition.kind)?,
+        SdnValue.Bool(definition.is_export_c), SdnValue.String(definition.export_name),
+        SdnValue.Int(definition.alignment)]))
+
+pub fn portable_mir_type_def_decode_v1(value: SdnValue) -> Result<MirTypeDef, text>:
+    val fields = portable_mir_fields_v1(value, 6, "type definition")?
+    Ok(MirTypeDef(symbol: SymbolId(id: portable_mir_int_v1(fields[0])?),
+        name: portable_mir_text_v1(fields[1])?, kind: portable_mir_type_members_decode_v1(fields[2])?,
+        is_export_c: portable_mir_bool_v1(fields[3])?, export_name: portable_mir_text_v1(fields[4])?,
+        alignment: portable_mir_int_v1(fields[5])?))

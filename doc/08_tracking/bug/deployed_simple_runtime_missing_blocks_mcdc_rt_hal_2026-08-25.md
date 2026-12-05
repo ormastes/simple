@@ -169,3 +169,29 @@ spot-check re-confirms their evidence rather than relying on them:
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **LIVE — bookkeeping (confirmed)** — No admitted Stage 2/3/4 binary or sanity/provenance receipts: `build/bootstrap/` absent in this worktree (verified `ls` at this base). Unblock condition (admitted self-hosted Stage 3/4 with general `check`/`test`) remains unmet; no runtime-source change can close this row.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live verification
+
+**Verdict: OPEN (blocked on Stage 3/4 bootstrap admission).** Re-checked live at `3a5451c3463` on Linux aarch64:
+
+- `bin/release/` and `build/bootstrap/` are absent in this worktree.
+- `bin/simple` is the Rust bootstrap seed (`Simple Language v1.0.0-rc.1`, `build-commit: f43f68c218ef3d9203de21d1ddaab6efd4a8e953`), not an admitted self-hosted Stage 3/4 binary.
+- `SIMPLE_LIB=src bin/simple check src/lib/common/mcdc/model.spl` exited `1` with `HIR lowering error in src/lib/common/mcdc/model.spl: missing module surface for std.common.hash.djb2` and `unresolved name: djb2_hash_text` (`model.spl:21:18`, `29:18`) — matching the previously recorded seed single-file module-surface gap.
+
+Shard `doc/08_tracking/bug/db/deployed_simple_runtime_missing_blocks_mcdc_rt_hal_2026-08-25.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+## Update 2026-11-30 — p3-w3 lane (Windows x86_64, base `3c31accdba0`)
+
+**Verdict: OPEN (blocked on Stage 3/4 bootstrap admission).**
+
+- `bin/release/` and `build/bootstrap/` absent; only Rust seeds exist on this host.
+- `C:/dev/keep/seeds/simple-local-20261127l.exe check src/lib/common/mcdc/model.spl`
+  -> rc=1, `HIR lowering error ... unresolved name: runtime_text_hash_v1 at
+  src/lib/common/mcdc/model.spl:22:20`. The import moved from `djb2` to
+  `std.common.hash.runtime_text` (defined/exported at `runtime_text.spl:5,27`),
+  and the seed's single-file `check` still fails to surface it.
+- Same seed, `run` of a probe importing `mcdc_runtime_decision_id_v1` -> rc=0,
+  `id=32210137581804125`: the source itself resolves; the failure is the seed
+  `check` module-surface gap, and the seed is not an authorized fallback here.
+- Unblock condition unchanged: an admitted pure-Simple Stage 3/4 `check`/`test`.

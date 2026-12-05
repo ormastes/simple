@@ -1,0 +1,2302 @@
+# JS register bytecode: code objects, scope/closure analyzer, and AST compiler.
+#
+# Functions and top-level scripts are compiled to a flat 6-word integer bytecode
+# targeting an unboxed register stack (JsInterpreter._bytecode_run_entry in
+# interpreter_string_methods.spl). Any function or script containing an AST
+# node not yet covered by this compiler falls back cleanly to the tree-walker.
+
+use std.js.types.js_types.JsValue
+use std.js.types.ast_types.{JsExpression, JsStatement, SwitchCase, DestructProp}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_body_is_strict}
+
+# Instructions are six integers: opcode, a, b, c, d, e.
+pub val JS_BC_WIDTH: i64 = 6
+
+pub val JS_BC_LOADK: i64 = 1      # r[a] = consts[b]
+pub val JS_BC_MOVE: i64 = 2       # r[a] = r[b]
+pub val JS_BC_EVAL: i64 = 3       # r[a] = tree-walk exprs[e] in global scope
+pub val JS_BC_BIN: i64 = 4        # r[a] = r[b] <names[e]> r[c]; d = fast path
+pub val JS_BC_JMP: i64 = 5        # pc = a
+pub val JS_BC_JMPF: i64 = 6       # if not truthy(r[a]): pc = b
+pub val JS_BC_JMPT: i64 = 7       # if truthy(r[a]): pc = b
+pub val JS_BC_CALL: i64 = 8       # r[a] = call r[b] (or exprs[e] when b < 0) with r[c .. c+d)
+pub val JS_BC_RET: i64 = 9        # return r[a]
+pub val JS_BC_UN: i64 = 10        # r[a] = <names[e]> r[b]; d = unary hint
+pub val JS_BC_GETM: i64 = 11      # r[a] = r[b].names[e]
+pub val JS_BC_CALLM: i64 = 12     # r[a] = r[b].names[e](r[c .. c+d)); b < 0: recv exprs[-b - 1]
+pub val JS_BC_SETM: i64 = 13      # r[b].names[e] = r[a]
+pub val JS_BC_GETI: i64 = 14      # r[a] = r[b][r[c]]
+pub val JS_BC_SETG: i64 = 15      # global exprs[e] = r[a]
+
+# Extended opcodes (internal to the VM; non-pub to preserve primitive-API ratchet).
+val JS_BC_ADD_K: i64 = 16         # r[a] = r[b] + consts[c]
+val JS_BC_SUB_K: i64 = 17         # r[a] = r[b] - consts[c]
+val JS_BC_LT_JMPF: i64 = 18       # if not cmp_d(r[a], r[b]): pc = c
+val JS_BC_LT_K_JMPF: i64 = 19     # if not cmp_d(r[a], consts[b]): pc = c
+val JS_BC_STEP_LOCAL: i64 = 20    # step local r[b] by c (1/-1); d=is_pre, e=is_plus_assign, old/new to r[a] if a>=0
+val JS_BC_GETG: i64 = 21          # r[a] = global names[e] (fallback exprs[b])
+val JS_BC_PUTG: i64 = 22          # global names[e] = r[a] (c=is_decl)
+val JS_BC_DECLG: i64 = 23         # hoist global names[e]
+val JS_BC_NEW_CELL: i64 = 24      # r[a] = new_cell(b >= 0 ? r[b] : undefined)
+val JS_BC_GETCELL: i64 = 25       # r[a] = cell[r_tags[b] - 1000]
+val JS_BC_SETCELL: i64 = 26       # cell[r_tags[b] - 1000] = r[a]
+val JS_BC_GETUP: i64 = 27         # r[a] = cell[upvals[b]]
+val JS_BC_SETUP: i64 = 28         # cell[upvals[b]] = r[a]
+val JS_BC_CLOSURE: i64 = 29       # r[a] = closure sub_codes[b] (or uncompiled d<0), caps r[c..c+d), names[e]
+val JS_BC_THIS: i64 = 30          # r[a] = frame_this
+val JS_BC_ARGUMENTS: i64 = 31     # r[a] = frame_arguments
+val JS_BC_THROW: i64 = 32         # throw r[a]
+val JS_BC_FINALLY_END: i64 = 33   # a=kind_reg, b=val_reg, c=target_reg, d=try_idx
+val JS_BC_NEW: i64 = 34           # r[a] = new r[b] (or exprs[e] if b < 0) with r[c..c+d)
+val JS_BC_SETI: i64 = 35          # r[b][r[c]] = r[a]
+val JS_BC_ARRAY: i64 = 36         # r[a] = Array(r[b..b+c))
+val JS_BC_OBJ: i64 = 37           # r[a] = new Object()
+val JS_BC_OBJ_PROP: i64 = 38      # obj r[b]: d=kind(0:names[e]=r[a],1:[r[c]]=r[a],2:spread r[a],3:acc names[e]=r[a],4:proto r[a])
+val JS_BC_TEMPLATE: i64 = 39      # r[a] = template quasis[d..d+c+1] with r[b..b+c)
+val JS_BC_INSTANCEOF: i64 = 40    # r[a] = r[b] instanceof r[c] (rhs exprs[e])
+val JS_BC_IN: i64 = 41            # r[a] = r[b] in r[c]
+val JS_BC_DELETE: i64 = 42        # r[a] = delete (d==0: r[b].names[e], d==1: r[b][r[c]], d==2: exprs[e])
+val JS_BC_CALLI: i64 = 43         # r[a] = r[b][r[e]](r[c..c+d))
+
+# Register/cell tag values.
+val JS_BC_TAG_VAL: i64 = 0
+val JS_BC_TAG_NUM: i64 = 1
+val JS_BC_TAG_BOOL: i64 = 2
+val JS_BC_TAG_UNDEF: i64 = 3
+val JS_BC_TAG_NULL: i64 = 4
+val JS_BC_TAG_INT: i64 = 5
+val JS_BC_TAG_CELL_OFFSET: i64 = 1000
+
+fn _bc_is_safe_int(n: f64) -> bool:
+    if not (n >= -2251799813685248.0 and n <= 2251799813685248.0):
+        return false
+    val iv = n.to_i64()
+    if iv.to_f64() != n:
+        return false
+    if iv == 0 and (1.0 / n) < 0.0:
+        return false
+    true
+
+fn _bc_is_host_ident(name: text) -> i64:
+    if (name == "this" or name == "window" or name == "self" or name == "document"
+            or name == "location" or name == "navigator" or name == "chrome"
+            or name == "sessionStorage" or name == "localStorage"):
+        return 1
+    0
+
+# Number fast paths of JS_BC_BIN (operand d).
+pub val JS_BC_FAST_NONE: i64 = 0
+pub val JS_BC_FAST_ADD: i64 = 1
+pub val JS_BC_FAST_SUB: i64 = 2
+pub val JS_BC_FAST_MUL: i64 = 3
+pub val JS_BC_FAST_LT: i64 = 4
+pub val JS_BC_FAST_LE: i64 = 5
+pub val JS_BC_FAST_GT: i64 = 6
+pub val JS_BC_FAST_GE: i64 = 7
+val JS_BC_FAST_DIV: i64 = 8
+val JS_BC_FAST_MOD: i64 = 9
+val JS_BC_FAST_EQ3: i64 = 10
+val JS_BC_FAST_NE3: i64 = 11
+val JS_BC_FAST_EQ2: i64 = 12
+val JS_BC_FAST_NE2: i64 = 13
+val JS_BC_FAST_BAND: i64 = 14
+val JS_BC_FAST_BOR: i64 = 15
+val JS_BC_FAST_BXOR: i64 = 16
+val JS_BC_FAST_SHL: i64 = 17
+val JS_BC_FAST_SHR: i64 = 18
+val JS_BC_FAST_USHR: i64 = 19
+
+# Fused comparison opcodes for JS_BC_LT_JMPF / JS_BC_LT_K_JMPF (operand d).
+val JS_BC_CMP_LT: i64 = 0
+val JS_BC_CMP_LE: i64 = 1
+val JS_BC_CMP_GT: i64 = 2
+val JS_BC_CMP_GE: i64 = 3
+val JS_BC_CMP_EQ3: i64 = 4
+val JS_BC_CMP_NE3: i64 = 5
+
+# Unary fast hint codes for JS_BC_UN (operand d).
+val JS_BC_UN_OTHER: i64 = 0
+val JS_BC_UN_NOT: i64 = 1
+val JS_BC_UN_NEG: i64 = 2
+val JS_BC_UN_POS: i64 = 3
+val JS_BC_UN_TYPEOF: i64 = 4
+val JS_BC_UN_BITNOT: i64 = 5
+
+class JsCode:
+    ops: [i64]
+    consts: [JsValue]
+    const_tags: [i64]
+    const_nums: [f64]
+    const_ints: [i64]
+    exprs: [JsExpression]
+    names: [text]
+    quasis: [text]
+    sub_codes: [JsCode]
+    sub_code_indices: [i64]
+    sub_is_arrow: [bool]
+    uncompiled_names: [text]
+    uncompiled_params: [[text]]
+    uncompiled_bodies: [[JsStatement]]
+    uncompiled_arrows: [bool]
+    try_starts: [i64]
+    try_ends: [i64]
+    try_catch_pcs: [i64]
+    try_catch_regs: [i64]
+    try_catch_is_cell: [bool]
+    try_finally_pcs: [i64]
+    try_kind_regs: [i64]
+    try_val_regs: [i64]
+    try_target_regs: [i64]
+    try_outer_indices: [i64]
+    register_count: i64
+    param_count: i64
+    fn_length: i64
+    captured_param_regs: [i64]
+    captured_param_indices: [i64]
+    upvalue_count: i64
+    is_script: bool
+    is_arrow: bool
+    uses_this: bool
+    args_cache_reg: i64
+
+# Per-interpreter table: for each function id, 0 = not tried, 1 = stays on the
+# tree-walker, n >= 2 = compiled, code at codes[n - 2].
+class JsBytecodeCache:
+    enabled: bool
+    states: [i64]
+    codes: [JsCode]
+
+impl JsBytecodeCache:
+    fn state_of(fn_id: i64) -> i64:
+        if fn_id >= self.states.len():
+            return 0
+        self.states[fn_id]
+
+    me set_state(fn_id: i64, state: i64):
+        while self.states.len() <= fn_id:
+            self.states.push(0)
+        self.states[fn_id] = state
+
+    fn clone() -> JsBytecodeCache:
+        var states: [i64] = []
+        var i = 0
+        while i < self.states.len():
+            states.push(self.states[i])
+            i = i + 1
+        var codes: [JsCode] = []
+        var j = 0
+        while j < self.codes.len():
+            codes.push(self.codes[j])
+            j = j + 1
+        JsBytecodeCache(enabled: self.enabled, states: states, codes: codes)
+
+    me add_code(code: JsCode) -> i64:
+        self.codes.push(code)
+        self.codes.len() - 1
+
+fn js_bytecode_cache_new() -> JsBytecodeCache:
+    JsBytecodeCache(enabled: true, states: [], codes: [])
+
+fn _js_bc_fast_code(op: text) -> i64:
+    if op == "+": return JS_BC_FAST_ADD
+    if op == "-": return JS_BC_FAST_SUB
+    if op == "*": return JS_BC_FAST_MUL
+    if op == "<": return JS_BC_FAST_LT
+    if op == "<=": return JS_BC_FAST_LE
+    if op == ">": return JS_BC_FAST_GT
+    if op == ">=": return JS_BC_FAST_GE
+    if op == "/": return JS_BC_FAST_DIV
+    if op == "%": return JS_BC_FAST_MOD
+    if op == "===": return JS_BC_FAST_EQ3
+    if op == "!==": return JS_BC_FAST_NE3
+    if op == "==": return JS_BC_FAST_EQ2
+    if op == "!=": return JS_BC_FAST_NE2
+    if op == "&": return JS_BC_FAST_BAND
+    if op == "|": return JS_BC_FAST_BOR
+    if op == "^": return JS_BC_FAST_BXOR
+    if op == "<<": return JS_BC_FAST_SHL
+    if op == ">>": return JS_BC_FAST_SHR
+    if op == ">>>": return JS_BC_FAST_USHR
+    JS_BC_FAST_NONE
+
+fn _js_bc_cmp_code(op: text) -> i64:
+    if op == "<":
+        return JS_BC_CMP_LT
+    elif op == "<=":
+        return JS_BC_CMP_LE
+    elif op == ">":
+        return JS_BC_CMP_GT
+    elif op == ">=":
+        return JS_BC_CMP_GE
+    elif op == "===":
+        return JS_BC_CMP_EQ3
+    elif op == "!==":
+        return JS_BC_CMP_NE3
+    return -1
+
+fn _js_bc_unary_hint(op: text) -> i64:
+    if op == "!": return JS_BC_UN_NOT
+    if op == "-": return JS_BC_UN_NEG
+    if op == "+": return JS_BC_UN_POS
+    if op == "typeof": return JS_BC_UN_TYPEOF
+    if op == "~": return JS_BC_UN_BITNOT
+    JS_BC_UN_OTHER
+
+fn _js_bc_value_binary(op: text) -> bool:
+    (op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "**"
+        or op == "<" or op == "<=" or op == ">" or op == ">="
+        or op == "==" or op == "===" or op == "!=" or op == "!=="
+        or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == ">>>")
+
+fn _js_bc_compound_base(op: text) -> text:
+    val n = op.byte_len()
+    if n < 2 or op.byte_at(n - 1) != 61:
+        return ""
+    if op == "==" or op == "===" or op == "!=" or op == "!==" or op == "<=" or op == ">=":
+        return ""
+    op.slice(0, n - 1)
+
+fn _js_bc_plain_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 36
+        if not plain:
+            return false
+        i = i + 1
+    true
+
+fn _bc_stmt_is_lexical(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.LetDecl(_, _): true
+        JsStatement.ConstDecl(_, _): true
+        JsStatement.FnDecl(_, _, _): true
+        JsStatement.DestructVarDecl(_, _, kind): kind == "let" or kind == "const"
+        JsStatement.Block(stmts):
+            for s in stmts:
+                if _bc_stmt_is_lexical(s):
+                    return true
+            false
+        _: false
+
+fn _bc_stmts_have_lexical(stmts: [JsStatement]) -> bool:
+    var i = 0
+    while i < stmts.len():
+        if _bc_stmt_is_lexical(stmts[i]):
+            return true
+        i = i + 1
+    false
+
+# Return true if `expr` only reads identifiers/literals/pure operators with no
+# calls, assignments, member mutations, or ++/-- side effects.
+fn _bc_expr_pure(expr: JsExpression) -> bool:
+    var stack: [JsExpression] = [expr]
+    while stack.len() > 0:
+        val top = stack[stack.len() - 1]
+        stack.pop()
+        match top:
+            JsExpression.Literal(_): pass_dn
+            JsExpression.Identifier(_): pass_dn
+            JsExpression.Unary(op, inner):
+                if op == "++pre" or op == "++post" or op == "--pre" or op == "--post" or op == "new":
+                    return false
+                stack.push(inner)
+            JsExpression.Binary(_, l, r):
+                stack.push(r)
+                stack.push(l)
+            JsExpression.Ternary(c, t, f):
+                stack.push(f)
+                stack.push(t)
+                stack.push(c)
+            JsExpression.Array(elements):
+                for el in elements:
+                    stack.push(el)
+            JsExpression.ObjectExpr(props):
+                # Plain `key: value` members only: spread, computed keys, accessors and
+                # __proto__ can run user code or change the prototype.
+                for prop in props:
+                    if prop.key == "..." or prop.key == "[]" or prop.key == "__proto__" or prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
+                        return false
+                    stack.push(prop.value)
+            _:
+                return false
+    true
+
+fn _bc_exprs_pure_from(exprs: [JsExpression], start_idx: i64) -> bool:
+    var i = start_idx
+    while i < exprs.len():
+        if not _bc_expr_pure(exprs[i]):
+            return false
+        i = i + 1
+    true
+
+fn _bc_expr_mentions(expr: JsExpression, target_name: text) -> bool:
+    var stack: [JsExpression] = [expr]
+    while stack.len() > 0:
+        val top = stack[stack.len() - 1]
+        stack.pop()
+        match top:
+            JsExpression.Identifier(n):
+                if n == target_name:
+                    return true
+            JsExpression.Literal(_): pass_dn
+            JsExpression.Unary(_, inner):
+                stack.push(inner)
+            JsExpression.Binary(_, l, r):
+                stack.push(r)
+                stack.push(l)
+            JsExpression.Ternary(c, t, f):
+                stack.push(f)
+                stack.push(t)
+                stack.push(c)
+            _:
+                return true
+    false
+
+# =========================================================================
+# Phase 1: Lexical Scope, Hoist, and Closure-Capture Analyzer
+# =========================================================================
+
+class JsBcScopeAnalysis:
+    decls_name: [text]
+    decls_is_param: [bool]
+    decls_param_idx: [i64]
+    decls_is_var: [bool]
+    decls_is_global: [bool]
+    decls_captured: [bool]
+    decls_reg: [i64]
+    scopes_parent: [i64]
+    scopes_names: [Dict<text, i64>]
+    scopes_decls: [[i64]]
+    block_scope_ids: [i64]
+    free_vars: [text]
+    free_seen: Dict<text, bool>
+    uses_this: bool
+    uses_arguments: bool
+    has_uncompilable: bool
+    fixed_reg_count: i64
+    try_count: i64
+    is_script: bool
+    is_arrow: bool
+    cur_scope: i64
+    walk_depth: i64
+
+impl JsBcScopeAnalysis:
+    static fn create(is_script: bool, is_arrow: bool) -> JsBcScopeAnalysis:
+        var names_list: [Dict<text, i64>] = []
+        val empty_map: Dict<text, i64> = {}
+        names_list.push(empty_map)
+        var decls_list: [[i64]] = []
+        val empty_arr: [i64] = []
+        decls_list.push(empty_arr)
+        JsBcScopeAnalysis(
+            decls_name: [],
+            decls_is_param: [],
+            decls_param_idx: [],
+            decls_is_var: [],
+            decls_is_global: [],
+            decls_captured: [],
+            decls_reg: [],
+            scopes_parent: [-1],
+            scopes_names: names_list,
+            scopes_decls: decls_list,
+            block_scope_ids: [],
+            free_vars: [],
+            free_seen: {},
+            uses_this: false,
+            uses_arguments: false,
+            has_uncompilable: false,
+            fixed_reg_count: 0,
+            try_count: 0,
+            is_script: is_script,
+            is_arrow: is_arrow,
+            cur_scope: 0,
+            walk_depth: 0
+        )
+
+    me add_free(name: text):
+        if name == "this" or name == "arguments":
+            return
+        val fs = self.free_seen
+        if not fs.has(name):
+            fs[name] = true
+            self.free_seen = fs
+            self.free_vars.push(name)
+
+    me open_scope(parent: i64) -> i64:
+        val id = self.scopes_parent.len()
+        self.scopes_parent.push(parent)
+        val em: Dict<text, i64> = {}
+        self.scopes_names.push(em)
+        val ea: [i64] = []
+        self.scopes_decls.push(ea)
+        id
+
+    me declare_in(scope_id: i64, name: text, is_var: bool, is_param: bool, param_idx: i64, is_global: bool) -> i64:
+        val sm = self.scopes_names[scope_id]
+        if sm.has(name):
+            return sm[name]
+        val did = self.decls_name.len()
+        self.decls_name.push(name)
+        self.decls_is_param.push(is_param)
+        self.decls_param_idx.push(param_idx)
+        self.decls_is_var.push(is_var)
+        self.decls_is_global.push(is_global)
+        self.decls_captured.push(false)
+        self.decls_reg.push(-1)
+        var mut_sm = self.scopes_names[scope_id]
+        mut_sm[name] = did
+        self.scopes_names[scope_id] = mut_sm
+        var mut_sd = self.scopes_decls[scope_id]
+        mut_sd.push(did)
+        self.scopes_decls[scope_id] = mut_sd
+        did
+
+    fn resolve_from(scope_id: i64, name: text) -> i64:
+        var sc = scope_id
+        while sc >= 0:
+            val sm = self.scopes_names[sc]
+            if sm.has(name):
+                return sm[name]
+            sc = self.scopes_parent[sc]
+        -1
+
+    me record_ref(name: text):
+        if name == "this":
+            self.uses_this = true
+            return
+        if name == "arguments":
+            if self.is_arrow:
+                self.add_free("__js_args")
+                self.uses_arguments = true
+            elif not self.is_script:
+                self.uses_arguments = true
+            return
+        if name == "super":
+            self.has_uncompilable = true
+            return
+        val did = self.resolve_from(self.cur_scope, name)
+        if did < 0:
+            self.add_free(name)
+
+    me hoist_vars(stmts: [JsStatement]):
+        var i = 0
+        while i < stmts.len():
+            self.hoist_stmt(stmts[i])
+            i = i + 1
+
+    me hoist_stmt(stmt: JsStatement):
+        match stmt:
+            JsStatement.VarDecl(name, _):
+                val _ = self.declare_in(0, name, true, false, -1, self.is_script)
+            JsStatement.VarHoist(names):
+                for n in names:
+                    val _ = self.declare_in(0, n, true, false, -1, self.is_script)
+            JsStatement.If(_, tb, eb):
+                self.hoist_vars(tb)
+                self.hoist_vars(eb)
+            JsStatement.While(_, b): self.hoist_vars(b)
+            JsStatement.DoWhile(_, b): self.hoist_vars(b)
+            JsStatement.For(init, _, _, b):
+                self.hoist_stmt(init)
+                self.hoist_vars(b)
+            JsStatement.Block(s): self.hoist_vars(s)
+            JsStatement.TryCatch(tb, _, cb, fb):
+                self.hoist_vars(tb)
+                self.hoist_vars(cb)
+                self.hoist_vars(fb)
+            JsStatement.Switch(_, cases):
+                for c in cases:
+                    self.hoist_vars(c.consequent)
+            JsStatement.LabeledStmt(_, b): self.hoist_stmt(b)
+            _: pass_dn
+
+    me walk_fn_body(params: [text], body: [JsStatement]):
+        var p = 0
+        while p < params.len():
+            if not _js_bc_plain_name(params[p]):
+                self.has_uncompilable = true
+                return
+            val existing = self.scopes_names[0]
+            if existing.has(params[p]):
+                self.has_uncompilable = true
+                return
+            val _ = self.declare_in(0, params[p], true, true, p, false)
+            p = p + 1
+        self.hoist_vars(body)
+        self.walk_block_stmts(body, 0)
+
+    me walk_script_body(program: [JsStatement]):
+        self.hoist_vars(program)
+        self.walk_block_stmts(program, 0)
+
+    me walk_block_stmts(stmts: [JsStatement], scope_id: i64):
+        val prev = self.cur_scope
+        self.cur_scope = scope_id
+        # Pre-register lexical LetDecl / ConstDecl / FnDecl in this scope before exprs walk
+        # (so references inside sibling/nested closures in the same block find the decl_id).
+        var j = 0
+        while j < stmts.len():
+            match stmts[j]:
+                JsStatement.LetDecl(name, _):
+                    val is_glob = self.is_script and scope_id == 0
+                    val _ = self.declare_in(scope_id, name, false, false, -1, is_glob)
+                JsStatement.ConstDecl(name, _):
+                    val is_glob = self.is_script and scope_id == 0
+                    val _ = self.declare_in(scope_id, name, false, false, -1, is_glob)
+                JsStatement.FnDecl(name, _, _):
+                    val is_glob = self.is_script and scope_id == 0
+                    val _ = self.declare_in(scope_id, name, true, false, -1, is_glob)
+                _: pass_dn
+            j = j + 1
+        var i = 0
+        while i < stmts.len():
+            self.walk_stmt(stmts[i])
+            i = i + 1
+        self.cur_scope = prev
+
+    me walk_optional_scope(stmts: [JsStatement], force_scope: bool, extra_name: text):
+        val needs = force_scope or _bc_stmts_have_lexical(stmts)
+        if needs:
+            val sc = self.open_scope(self.cur_scope)
+            self.block_scope_ids.push(sc)
+            if extra_name != "":
+                val _ = self.declare_in(sc, extra_name, false, false, -1, false)
+            self.walk_block_stmts(stmts, sc)
+        else:
+            self.block_scope_ids.push(-1)
+            var i = 0
+            while i < stmts.len():
+                self.walk_stmt(stmts[i])
+                i = i + 1
+
+    me walk_nested_fn(params: [text], body: [JsStatement], is_arrow: bool):
+        if js_bc_coroutine_body(body):
+            if not self.is_script:
+                self.has_uncompilable = true
+            return
+        var sub = JsBcScopeAnalysis.create(false, is_arrow)
+        sub.walk_fn_body(params, body)
+        if sub.has_uncompilable:
+            if not self.is_script:
+                self.has_uncompilable = true
+            return
+        if is_arrow and sub.free_seen.has("__js_args"):
+            if not self.is_arrow and not self.is_script:
+                val adid = self.declare_in(0, "__js_args", true, false, -1, false)
+                self.decls_captured[adid] = true
+        for fv in sub.free_vars:
+            val did = self.resolve_from(self.cur_scope, fv)
+            if did >= 0:
+                if not self.decls_is_global[did]:
+                    self.decls_captured[did] = true
+            else:
+                self.add_free(fv)
+        if is_arrow and sub.uses_this:
+            self.uses_this = true
+        if is_arrow and sub.uses_arguments and not self.is_script:
+            self.uses_arguments = true
+
+    me walk_stmt(stmt: JsStatement):
+        match stmt:
+            JsStatement.VarDecl(_, init):
+                self.walk_expr(init)
+            JsStatement.LetDecl(name, init):
+                self.walk_expr(init)
+            JsStatement.ConstDecl(name, init):
+                self.walk_expr(init)
+            JsStatement.VarHoist(_): pass_dn
+            JsStatement.ExprStmt(expr): self.walk_expr(expr)
+            JsStatement.Return(value): self.walk_expr(value)
+            JsStatement.ThrowStmt(expr): self.walk_expr(expr)
+            JsStatement.BreakStmt: pass_dn
+            JsStatement.ContinueStmt: pass_dn
+            JsStatement.If(cond, then_body, else_body):
+                self.walk_expr(cond)
+                self.walk_optional_scope(then_body, false, "")
+                self.walk_optional_scope(else_body, false, "")
+            JsStatement.While(cond, body):
+                self.walk_expr(cond)
+                self.walk_optional_scope(body, false, "")
+            JsStatement.DoWhile(cond, body):
+                self.walk_optional_scope(body, false, "")
+                self.walk_expr(cond)
+            JsStatement.For(init, cond, update, body):
+                val hdr_lex = _bc_stmt_is_lexical(init)
+                var hdr_sc = self.cur_scope
+                if hdr_lex:
+                    hdr_sc = self.open_scope(self.cur_scope)
+                    self.block_scope_ids.push(hdr_sc)
+                else:
+                    self.block_scope_ids.push(-1)
+                val prev = self.cur_scope
+                self.cur_scope = hdr_sc
+                if hdr_lex:
+                    match init:
+                        JsStatement.LetDecl(n, _):
+                            val _ = self.declare_in(hdr_sc, n, false, false, -1, false)
+                        JsStatement.ConstDecl(n, _):
+                            val _ = self.declare_in(hdr_sc, n, false, false, -1, false)
+                        JsStatement.Block(inits):
+                            for s in inits:
+                                match s:
+                                    JsStatement.LetDecl(n, _):
+                                        val _ = self.declare_in(hdr_sc, n, false, false, -1, false)
+                                    JsStatement.ConstDecl(n, _):
+                                        val _ = self.declare_in(hdr_sc, n, false, false, -1, false)
+                                    _: pass_dn
+                        _: pass_dn
+                match init:
+                    JsStatement.Block(inits):
+                        for s in inits:
+                            self.walk_stmt(s)
+                    _:
+                        self.walk_stmt(init)
+                self.walk_expr(cond)
+                self.walk_expr(update)
+                self.walk_optional_scope(body, false, "")
+                self.cur_scope = prev
+            JsStatement.Block(stmts):
+                self.walk_optional_scope(stmts, false, "")
+            JsStatement.FnDecl(name, params, body):
+                self.walk_nested_fn(params, body, false)
+            JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
+                if finally_body.len() > 0:
+                    self.try_count = self.try_count + 1
+                self.walk_optional_scope(try_body, false, "")
+                if catch_body.len() > 0:
+                    self.walk_optional_scope(catch_body, catch_param != "", catch_param)
+                if finally_body.len() > 0:
+                    self.walk_optional_scope(finally_body, false, "")
+            JsStatement.Switch(discriminant, cases):
+                self.walk_expr(discriminant)
+                var ci = 0
+                while ci < cases.len():
+                    if val Some(t) = cases[ci].test:
+                        self.walk_expr(t)
+                    self.walk_optional_scope(cases[ci].consequent, false, "")
+                    ci = ci + 1
+            JsStatement.LabeledStmt(_, body):
+                self.walk_stmt(body)
+            _:
+                self.has_uncompilable = true
+
+    me walk_expr(expr: JsExpression):
+        if self.has_uncompilable or self.walk_depth >= 160:
+            self.has_uncompilable = true
+            return
+        self.walk_depth = self.walk_depth + 1
+        self._walk_expr_body(expr)
+        self.walk_depth = self.walk_depth - 1
+
+    me _walk_expr_body(expr: JsExpression):
+        match expr:
+            JsExpression.Literal(_): pass_dn
+            JsExpression.Identifier(name):
+                self.record_ref(name)
+            JsExpression.Binary(_, _, _):
+                var rights: [JsExpression] = []
+                var cur = expr
+                var walk_bin = true
+                while walk_bin:
+                    match cur:
+                        JsExpression.Binary(_, bl, br):
+                            rights.push(br)
+                            cur = bl
+                        _:
+                            walk_bin = false
+                self.walk_expr(cur)
+                var ri = rights.len() - 1
+                while ri >= 0:
+                    self.walk_expr(rights[ri])
+                    ri = ri - 1
+            JsExpression.Unary(op, inner):
+                if op != "!" and op != "-" and op != "+" and op != "typeof" and op != "~" and op != "void" and op != "++pre" and op != "++post" and op != "--pre" and op != "--post":
+                    self.has_uncompilable = true
+                    return
+                self.walk_expr(inner)
+            JsExpression.Call(callee, args):
+                self.walk_expr(callee)
+                for a in args:
+                    match a:
+                        JsExpression.SpreadElement(_): self.has_uncompilable = true
+                        _: pass_dn
+                    self.walk_expr(a)
+            JsExpression.NewExpr(callee, args):
+                self.walk_expr(callee)
+                for a in args:
+                    match a:
+                        JsExpression.SpreadElement(_): self.has_uncompilable = true
+                        _: pass_dn
+                    self.walk_expr(a)
+            JsExpression.Member(obj, _):
+                self.walk_expr(obj)
+            JsExpression.ComputedMember(obj, prop):
+                self.walk_expr(obj)
+                self.walk_expr(prop)
+            JsExpression.Assignment(target, value):
+                self.walk_expr(target)
+                self.walk_expr(value)
+            JsExpression.Array(elements):
+                for e in elements:
+                    match e:
+                        JsExpression.SpreadElement(_): self.has_uncompilable = true
+                        _: pass_dn
+                    self.walk_expr(e)
+            JsExpression.ObjectExpr(props):
+                for p in props:
+                    self.walk_expr(p.value)
+            JsExpression.Ternary(c, t, f):
+                self.walk_expr(c)
+                self.walk_expr(t)
+                self.walk_expr(f)
+            JsExpression.ArrowFunction(params, body, is_arrow):
+                self.walk_nested_fn(params, body, is_arrow)
+            JsExpression.TemplateLiteral(_, exprs):
+                for e in exprs:
+                    self.walk_expr(e)
+            JsExpression.Delete(del_expr):
+                match del_expr:
+                    JsExpression.Member(obj, _): self.walk_expr(obj)
+                    JsExpression.ComputedMember(obj, p):
+                        self.walk_expr(obj)
+                        self.walk_expr(p)
+                    JsExpression.Identifier(_): pass_dn
+                    _: self.walk_expr(del_expr)
+            JsExpression.InstanceOf(l, r):
+                self.walk_expr(l)
+                self.walk_expr(r)
+            JsExpression.InExpr(l, r):
+                self.walk_expr(l)
+                self.walk_expr(r)
+            _:
+                self.has_uncompilable = true
+
+    me assign_registers(upval_names: [text]):
+        # Parameters take registers 0 .. param_count.
+        # Non-global locals take subsequent fixed registers (whether value or cell handle).
+        # Reserve optional script result_reg at 0 if is_script.
+        var next_r = 0
+        if self.is_script:
+            next_r = 1
+        var di = 0
+        while di < self.decls_name.len():
+            if self.decls_is_param[di]:
+                self.decls_reg[di] = self.decls_param_idx[di]
+                if self.decls_param_idx[di] + 1 > next_r:
+                    next_r = self.decls_param_idx[di] + 1
+            di = di + 1
+        var dj = 0
+        while dj < self.decls_name.len():
+            if not self.decls_is_param[dj] and not self.decls_is_global[dj]:
+                self.decls_reg[dj] = next_r
+                next_r = next_r + 1
+            dj = dj + 1
+        # Reserve space for `arguments` cached object reg if needed + try-finally state regs (3 per try).
+        if self.uses_arguments:
+            next_r = next_r + 1
+        next_r = next_r + self.try_count * 3
+        self.fixed_reg_count = next_r
+
+# =========================================================================
+# Phase 2: Bytecode Emitter
+# =========================================================================
+
+class JsCodeBuilder:
+    analysis: JsBcScopeAnalysis
+    ops: [i64]
+    consts: [JsValue]
+    const_tags: [i64]
+    const_nums: [f64]
+    const_ints: [i64]
+    exprs: [JsExpression]
+    names: [text]
+    name_map: Dict<text, i64>
+    quasis: [text]
+    sub_codes: [JsCode]
+    sub_is_arrow: [bool]
+    uncompiled_names: [text]
+    uncompiled_params: [[text]]
+    uncompiled_bodies: [[JsStatement]]
+    uncompiled_arrows: [bool]
+    try_starts: [i64]
+    try_ends: [i64]
+    try_catch_pcs: [i64]
+    try_catch_regs: [i64]
+    try_catch_is_cell: [bool]
+    try_finally_pcs: [i64]
+    try_kind_regs: [i64]
+    try_val_regs: [i64]
+    try_target_regs: [i64]
+    try_outer_indices: [i64]
+    upval_names: [text]
+    upval_map: Dict<text, i64>
+    cap_is_local: [bool]
+    cap_indices: [i64]
+    parent_upval_map: Dict<text, i64>
+    parent_analysis: JsBcScopeAnalysis
+    has_parent: bool
+    scope_cursor: i64
+    cur_scope: i64
+    next_register: i64
+    register_count: i64
+    next_extra_fixed: i64
+    args_cache_reg: i64
+    result_reg: i64
+    loop_labels: [text]
+    loop_is_loop: [bool]
+    loop_is_switch: [bool]
+    loop_fin_depth: [i64]
+    loop_break_jmps: [[i64]]
+    loop_cont_jmps: [[i64]]
+    loop_break_consts: [[i64]]
+    loop_cont_consts: [[i64]]
+    fin_try_indices: [i64]
+    fin_pcs: [i64]
+    fin_kind_regs: [i64]
+    fin_val_regs: [i64]
+    fin_target_regs: [i64]
+    fin_patch_jmps: [[i64]]
+    pending_loop_label: text
+    ok: bool
+    expr_depth: i64
+
+    me temp() -> i64:
+        val r = self.next_register
+        self.next_register = r + 1
+        if self.next_register > self.register_count:
+            self.register_count = self.next_register
+        r
+
+    me emit(op: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64:
+        val at = self.ops.len() / JS_BC_WIDTH
+        self.ops.push(op)
+        self.ops.push(a)
+        self.ops.push(b)
+        self.ops.push(c)
+        self.ops.push(d)
+        self.ops.push(e)
+        at
+
+    fn here() -> i64:
+        self.ops.len() / JS_BC_WIDTH
+
+    me patch(at: i64, operand: i64, value: i64):
+        self.ops[at * JS_BC_WIDTH + operand] = value
+
+    me name_index(name: text) -> i64:
+        val nm = self.name_map
+        if nm.has(name):
+            return nm[name]
+        val idx = self.names.len()
+        self.names.push(name)
+        var mut_nm = self.name_map
+        mut_nm[name] = idx
+        self.name_map = mut_nm
+        idx
+
+    me expr_index(expr: JsExpression) -> i64:
+        self.exprs.push(expr)
+        self.exprs.len() - 1
+
+    me add_const(value: JsValue) -> i64:
+        val idx = self.consts.len()
+        self.consts.push(value)
+        match value:
+            JsValue.Number(n):
+                if _bc_is_safe_int(n):
+                    self.const_tags.push(JS_BC_TAG_INT)
+                    self.const_nums.push(0.0)
+                    self.const_ints.push(n.to_i64())
+                else:
+                    self.const_tags.push(JS_BC_TAG_NUM)
+                    self.const_nums.push(n)
+                    self.const_ints.push(0)
+            JsValue.Boolean(b):
+                self.const_tags.push(JS_BC_TAG_BOOL)
+                self.const_nums.push(0.0)
+                self.const_ints.push(if b: 1 else: 0)
+            JsValue.Undefined:
+                self.const_tags.push(JS_BC_TAG_UNDEF)
+                self.const_nums.push(0.0)
+                self.const_ints.push(0)
+            JsValue.Null:
+                self.const_tags.push(JS_BC_TAG_NULL)
+                self.const_nums.push(0.0)
+                self.const_ints.push(0)
+            _:
+                self.const_tags.push(JS_BC_TAG_VAL)
+                self.const_nums.push(0.0)
+                self.const_ints.push(0)
+        idx
+
+    me patch_const_num(k_idx: i64, num: f64):
+        self.consts[k_idx] = JsValue.Number(v: num)
+        if _bc_is_safe_int(num):
+            self.const_tags[k_idx] = JS_BC_TAG_INT
+            self.const_nums[k_idx] = 0.0
+            self.const_ints[k_idx] = num.to_i64()
+        else:
+            self.const_tags[k_idx] = JS_BC_TAG_NUM
+            self.const_nums[k_idx] = num
+            self.const_ints[k_idx] = 0
+
+    me load_const_into(dst: i64, value: JsValue) -> i64:
+        val k = self.add_const(value)
+        self.emit(JS_BC_LOADK, dst, k, 0, 0, 0)
+        dst
+
+    me load_const(value: JsValue) -> i64:
+        val r = self.temp()
+        self.load_const_into(r, value)
+
+    me next_block_scope() -> i64:
+        val id = self.analysis.block_scope_ids[self.scope_cursor]
+        self.scope_cursor = self.scope_cursor + 1
+        id
+
+    me resolve_decl(name: text) -> i64:
+        self.analysis.resolve_from(self.cur_scope, name)
+
+    # Resolve `name` in parent builders when building an inner closure; returns upvalue index or -1.
+    me ensure_upvalue(name: text) -> i64:
+        val um = self.upval_map
+        if um.has(name):
+            return um[name]
+        if not self.has_parent:
+            return -1
+        # Check if parent declared it locally (must be marked captured!).
+        val pdid = self.parent_analysis.resolve_from(self.parent_analysis.cur_scope, name)
+        if pdid >= 0 and not self.parent_analysis.decls_is_global[pdid]:
+            val uidx = self.upval_names.len()
+            self.upval_names.push(name)
+            var mut_um = self.upval_map
+            mut_um[name] = uidx
+            self.upval_map = mut_um
+            self.cap_is_local.push(true)
+            self.cap_indices.push(self.parent_analysis.decls_reg[pdid])
+            return uidx
+        val pum = self.parent_upval_map
+        if pum.has(name):
+            val uidx = self.upval_names.len()
+            self.upval_names.push(name)
+            var mut_um2 = self.upval_map
+            mut_um2[name] = uidx
+            self.upval_map = mut_um2
+            self.cap_is_local.push(false)
+            self.cap_indices.push(pum[name])
+            return uidx
+        -1
+
+    # Emit load of identifier `name` into `dst` (or return direct register if pure non-captured local and allow_direct).
+    me emit_read_ident(name: text, dst: i64, allow_direct: bool) -> i64:
+        if name == "this":
+            if self.analysis.is_script:
+                val r = if dst >= 0: dst else: self.temp()
+                val eidx = self.expr_index(JsExpression.Identifier(name: "this"))
+                self.emit(JS_BC_GETG, r, eidx, 0, 1, self.name_index("this"))
+                return r
+            val r = if dst >= 0: dst else: self.temp()
+            self.emit(JS_BC_THIS, r, 0, 0, 0, 0)
+            return r
+        if name == "arguments" and not self.analysis.is_script:
+            val r = if dst >= 0: dst else: self.temp()
+            if self.analysis.is_arrow:
+                val uidx = self.ensure_upvalue("__js_args")
+                if uidx >= 0:
+                    self.emit(JS_BC_GETUP, r, uidx, 0, 0, 0)
+                    return r
+                val eidx = self.expr_index(JsExpression.Identifier(name: "arguments"))
+                self.emit(JS_BC_GETG, r, eidx, 0, 1, self.name_index("arguments"))
+                return r
+            val did_a = self.resolve_decl("__js_args")
+            if did_a >= 0 and self.analysis.decls_captured[did_a]:
+                self.emit(JS_BC_GETCELL, r, self.analysis.decls_reg[did_a], 0, 0, 0)
+                return r
+            self.emit(JS_BC_ARGUMENTS, r, 0, 0, 0, 0)
+            return r
+        val did = self.resolve_decl(name)
+        if did >= 0 and not self.analysis.decls_is_global[did]:
+            val reg = self.analysis.decls_reg[did]
+            if self.analysis.decls_captured[did]:
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_GETCELL, r, reg, 0, 0, 0)
+                return r
+            if allow_direct and dst < 0:
+                return reg
+            val r = if dst >= 0: dst else: self.temp()
+            self.emit(JS_BC_MOVE, r, reg, 0, 0, 0)
+            return r
+        val uidx = self.ensure_upvalue(name)
+        if uidx >= 0:
+            val r = if dst >= 0: dst else: self.temp()
+            self.emit(JS_BC_GETUP, r, uidx, 0, 0, 0)
+            return r
+        val r = if dst >= 0: dst else: self.temp()
+        val eidx = self.expr_index(JsExpression.Identifier(name: name))
+        self.emit(JS_BC_GETG, r, eidx, 0, _bc_is_host_ident(name), self.name_index(name))
+        r
+
+    me emit_store_ident(name: text, src_reg: i64, decl_kind: i64):
+        val did = self.resolve_decl(name)
+        if did >= 0 and not self.analysis.decls_is_global[did]:
+            val reg = self.analysis.decls_reg[did]
+            if self.analysis.decls_captured[did]:
+                self.emit(JS_BC_SETCELL, src_reg, reg, 0, 0, 0)
+            elif reg != src_reg:
+                self.emit(JS_BC_MOVE, reg, src_reg, 0, 0, 0)
+            return
+        val uidx = self.ensure_upvalue(name)
+        if uidx >= 0:
+            self.emit(JS_BC_SETUP, src_reg, uidx, 0, 0, 0)
+            return
+        val eidx = self.expr_index(JsExpression.Identifier(name: name))
+        self.emit(JS_BC_PUTG, src_reg, eidx, decl_kind, 0, self.name_index(name))
+
+    # Return local register number if `expr` is a direct, uncaptured local identifier, else -1.
+    me direct_local_reg(expr: JsExpression) -> i64:
+        match expr:
+            JsExpression.Identifier(name):
+                if name == "this" or name == "arguments":
+                    return -1
+                val did = self.resolve_decl(name)
+                if did >= 0 and not self.analysis.decls_is_global[did] and not self.analysis.decls_captured[did]:
+                    return self.analysis.decls_reg[did]
+                return -1
+            _: -1
+
+    me compile_args(args: [JsExpression]) -> i64:
+        if args.len() == 0:
+            return self.next_register
+        var arg_regs: [i64] = []
+        var i = 0
+        while i < args.len():
+            match args[i]:
+                JsExpression.SpreadElement(_):
+                    self.ok = false
+                    return 0
+                _: pass_dn
+            val lreg = self.direct_local_reg(args[i])
+            if lreg >= 0 and _bc_exprs_pure_from(args, i + 1):
+                arg_regs.push(lreg)
+            else:
+                arg_regs.push(self.compile_expr(args[i], -1))
+            i = i + 1
+        val first = self.next_register
+        var j = 0
+        while j < arg_regs.len():
+            val slot = self.temp()
+            if slot != arg_regs[j]:
+                self.emit(JS_BC_MOVE, slot, arg_regs[j], 0, 0, 0)
+            j = j + 1
+        first
+
+    # Compile a branch condition jumping to `patch_pc` (placeholder) when false.
+    me compile_cond_jmpf(cond: JsExpression) -> i64:
+        match cond:
+            JsExpression.Binary(op, left, right):
+                val cmp = _js_bc_cmp_code(op)
+                if cmp >= 0:
+                    match right:
+                        JsExpression.Literal(rv):
+                            match rv:
+                                JsValue.Number(_):
+                                    val lreg = self.compile_operand(left, right)
+                                    val k = self.add_const(rv)
+                                    return self.emit(JS_BC_LT_K_JMPF, lreg, k, 0, cmp, self.name_index(op))
+                                _: pass_dn
+                        _: pass_dn
+                    val lreg = self.compile_operand(left, right)
+                    val rreg = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
+                    return self.emit(JS_BC_LT_JMPF, lreg, rreg, 0, cmp, self.name_index(op))
+            _: pass_dn
+        val test = self.compile_operand(cond, JsExpression.Literal(value: JsValue.Undefined))
+        self.emit(JS_BC_JMPF, test, 0, 0, 0, 0)
+
+    # Compile operand safely: allows direct local register ONLY when `other` cannot mutate it.
+    me compile_operand(expr: JsExpression, other: JsExpression) -> i64:
+        val lreg = self.direct_local_reg(expr)
+        if lreg >= 0 and _bc_expr_pure(other):
+            return lreg
+        self.compile_expr(expr, -1)
+
+    me compile_expr_used(expr: JsExpression, dst: i64, need_value: bool) -> i64:
+        if not self.ok or self.expr_depth >= 120:
+            self.ok = false
+            return 0
+        self.expr_depth = self.expr_depth + 1
+        val res = self._compile_expr_body(expr, dst, need_value)
+        self.expr_depth = self.expr_depth - 1
+        res
+
+    me _compile_expr_body(expr: JsExpression, dst: i64, need_value: bool) -> i64:
+        if not self.ok:
+            return 0
+        match expr:
+            JsExpression.Literal(value):
+                if not need_value and dst < 0:
+                    return 0
+                if dst >= 0:
+                    return self.load_const_into(dst, value)
+                return self.load_const(value)
+            JsExpression.Identifier(name):
+                if not need_value and dst < 0:
+                    val did = self.resolve_decl(name)
+                    if did >= 0 or name == "this" or name == "arguments":
+                        return 0
+                return self.emit_read_ident(name, dst, false)
+            JsExpression.Binary(op, left, right):
+                if op == "&&" or op == "||":
+                    val res = if dst >= self.analysis.fixed_reg_count: dst else: self.temp()
+                    val lhs = self.compile_expr(left, res)
+                    if lhs != res:
+                        self.emit(JS_BC_MOVE, res, lhs, 0, 0, 0)
+                    val jop = if op == "&&": JS_BC_JMPF else: JS_BC_JMPT
+                    val skip = self.emit(jop, res, 0, 0, 0, 0)
+                    val rhs = self.compile_expr(right, res)
+                    if rhs != res:
+                        self.emit(JS_BC_MOVE, res, rhs, 0, 0, 0)
+                    self.patch(skip, 2, self.here())
+                    return res
+                if not _js_bc_value_binary(op):
+                    self.ok = false
+                    return 0
+                var ops_chain: [text] = [op]
+                var rhs_chain: [JsExpression] = [right]
+                var cur = left
+                var scan_chain = true
+                while scan_chain:
+                    match cur:
+                        JsExpression.Binary(cop, cleft, cright):
+                            if cop == "&&" or cop == "||":
+                                scan_chain = false
+                            elif not _js_bc_value_binary(cop):
+                                self.ok = false
+                                return 0
+                            else:
+                                ops_chain.push(cop)
+                                rhs_chain.push(cright)
+                                cur = cleft
+                        _:
+                            scan_chain = false
+                if ops_chain.len() == 1:
+                    if op == "+" or op == "-":
+                        match right:
+                            JsExpression.Literal(rv):
+                                match rv:
+                                    JsValue.Number(_):
+                                        val lreg = self.compile_operand(left, right)
+                                        val r = if dst >= 0: dst else: self.temp()
+                                        val k = self.add_const(rv)
+                                        val add_op = if op == "+": JS_BC_ADD_K else: JS_BC_SUB_K
+                                        self.emit(add_op, r, lreg, k, 0, 0)
+                                        return r
+                                    _: pass_dn
+                            _: pass_dn
+                    val lreg = self.compile_operand(left, right)
+                    val rreg = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
+                    val r = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_BIN, r, lreg, rreg, _js_bc_fast_code(op), self.name_index(op))
+                    return r
+                val acc = self.temp()
+                val c0 = self.compile_expr(cur, acc)
+                if c0 != acc:
+                    self.emit(JS_BC_MOVE, acc, c0, 0, 0, 0)
+                var ci = ops_chain.len() - 1
+                while ci >= 0:
+                    val step_op = ops_chain[ci]
+                    val step_rhs = rhs_chain[ci]
+                    val step_dst = if ci == 0 and dst >= 0: dst else: acc
+                    var emitted_k = false
+                    if step_op == "+" or step_op == "-":
+                        match step_rhs:
+                            JsExpression.Literal(rv):
+                                match rv:
+                                    JsValue.Number(_):
+                                        val k = self.add_const(rv)
+                                        val add_op = if step_op == "+": JS_BC_ADD_K else: JS_BC_SUB_K
+                                        self.emit(add_op, step_dst, acc, k, 0, 0)
+                                        emitted_k = true
+                                    _: pass_dn
+                            _: pass_dn
+                    if not emitted_k:
+                        val rreg = self.compile_operand(step_rhs, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_BIN, step_dst, acc, rreg, _js_bc_fast_code(step_op), self.name_index(step_op))
+                    ci = ci - 1
+                return if dst >= 0: dst else: acc
+            JsExpression.Unary(op, operand):
+                if op == "++pre" or op == "++post" or op == "--pre" or op == "--post":
+                    return self.compile_step(op, operand, dst, need_value)
+                if op == "void":
+                    val _ = self.compile_expr_used(operand, -1, false)
+                    val r = if dst >= 0: dst else: self.temp()
+                    return self.load_const_into(r, JsValue.Undefined)
+                if op == "typeof":
+                    match operand:
+                        JsExpression.Identifier(uname):
+                            val did = self.resolve_decl(uname)
+                            if did < 0 and self.ensure_upvalue(uname) < 0 and uname != "this" and (uname != "arguments" or self.analysis.is_script):
+                                val r = if dst >= 0: dst else: self.temp()
+                                self.emit(JS_BC_EVAL, r, 0, 0, 0, self.expr_index(expr))
+                                return r
+                        _: pass_dn
+                val uhint = _js_bc_unary_hint(op)
+                if uhint == JS_BC_UN_OTHER:
+                    self.ok = false
+                    return 0
+                val src = self.compile_operand(operand, JsExpression.Literal(value: JsValue.Undefined))
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_UN, r, src, 0, uhint, self.name_index(op))
+                return r
+            JsExpression.Ternary(condition, consequent, alternate):
+                val res = if dst >= 0: dst else: self.temp()
+                val to_else = self.compile_cond_jmpf(condition)
+                val tv = self.compile_expr(consequent, res)
+                if tv != res:
+                    self.emit(JS_BC_MOVE, res, tv, 0, 0, 0)
+                val to_end = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                self.patch_cond_jmp(to_else, self.here())
+                val ev = self.compile_expr(alternate, res)
+                if ev != res:
+                    self.emit(JS_BC_MOVE, res, ev, 0, 0, 0)
+                self.patch(to_end, 1, self.here())
+                return res
+            JsExpression.Assignment(target, value):
+                return self.compile_assignment(target, value, dst, need_value)
+            JsExpression.Member(object, property):
+                match object:
+                    JsExpression.Identifier(oname):
+                        if (oname == "process" or oname == "Symbol" or oname == "ArrayBuffer" or oname == "Uint8Array" or oname == "DataView") and self.resolve_decl(oname) < 0 and self.ensure_upvalue(oname) < 0:
+                            val r = if dst >= 0: dst else: self.temp()
+                            self.emit(JS_BC_EVAL, r, 0, 0, 0, self.expr_index(expr))
+                            return r
+                    _: pass_dn
+                val obj = self.compile_operand(object, JsExpression.Literal(value: JsValue.Undefined))
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_GETM, r, obj, 0, 0, self.name_index(property))
+                return r
+            JsExpression.ComputedMember(object, property):
+                val obj = self.compile_operand(object, property)
+                val key = self.compile_operand(property, JsExpression.Literal(value: JsValue.Undefined))
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_GETI, r, obj, key, 0, 0)
+                return r
+            JsExpression.Call(callee, args):
+                return self.compile_call(callee, args, dst)
+            JsExpression.NewExpr(callee, args):
+                return self.compile_new(callee, args, dst)
+            JsExpression.Array(elements):
+                val first = self.compile_args(elements)
+                if not self.ok:
+                    return 0
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_ARRAY, r, first, elements.len(), 0, 0)
+                return r
+            JsExpression.ObjectExpr(props):
+                val r = if dst >= self.analysis.fixed_reg_count: dst else: self.temp()
+                self.emit(JS_BC_OBJ, r, 0, 0, 0, 0)
+                var pi = 0
+                while pi < props.len():
+                    val prop = props[pi]
+                    if prop.key == "[]":
+                        match prop.value:
+                            JsExpression.Array(pair):
+                                if pair.len() >= 2:
+                                    val kr = self.compile_operand(pair[0], pair[1])
+                                    val vr = self.compile_operand(pair[1], JsExpression.Literal(value: JsValue.Undefined))
+                                    self.emit(JS_BC_OBJ_PROP, vr, r, kr, 1, 0)
+                            _: pass_dn
+                    elif prop.key == "...":
+                        val sr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_OBJ_PROP, sr, r, 0, 2, 0)
+                    elif prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_OBJ_PROP, vr, r, 0, 3, self.name_index(prop.key))
+                    elif prop.key == "__proto__":
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_OBJ_PROP, vr, r, 0, 4, 0)
+                    else:
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_OBJ_PROP, vr, r, 0, 0, self.name_index(prop.key))
+                    pi = pi + 1
+                return r
+            JsExpression.ArrowFunction(params, body, is_arrow):
+                return self.compile_closure("__arrow__", params, body, is_arrow, dst)
+            JsExpression.TemplateLiteral(tpl_quasis, tpl_exprs):
+                val qstart = self.quasis.len()
+                for q in tpl_quasis:
+                    self.quasis.push(q)
+                val first = self.compile_args(tpl_exprs)
+                if not self.ok:
+                    return 0
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_TEMPLATE, r, first, tpl_exprs.len(), qstart, 0)
+                return r
+            JsExpression.InstanceOf(left, right):
+                val lv = self.compile_operand(left, right)
+                val rv = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_INSTANCEOF, r, lv, rv, 0, self.expr_index(right))
+                return r
+            JsExpression.InExpr(left, right):
+                val lv = self.compile_operand(left, right)
+                val rv = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_IN, r, lv, rv, 0, 0)
+                return r
+            JsExpression.Delete(del_expr):
+                val r = if dst >= 0: dst else: self.temp()
+                match del_expr:
+                    JsExpression.Member(obj_e, prop):
+                        val obj_r = self.compile_operand(obj_e, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_DELETE, r, obj_r, 0, 0, self.name_index(prop))
+                    JsExpression.ComputedMember(obj_e, prop_e):
+                        val obj_r = self.compile_operand(obj_e, prop_e)
+                        val prop_r = self.compile_operand(prop_e, JsExpression.Literal(value: JsValue.Undefined))
+                        self.emit(JS_BC_DELETE, r, obj_r, prop_r, 1, 0)
+                    _:
+                        self.emit(JS_BC_DELETE, r, 0, 0, 2, self.expr_index(del_expr))
+                return r
+            _:
+                self.ok = false
+                return 0
+
+    me compile_expr(expr: JsExpression, dst: i64) -> i64:
+        self.compile_expr_used(expr, dst, true)
+
+    me patch_cond_jmp(at: i64, target: i64):
+        val op = self.ops[at * JS_BC_WIDTH]
+        if op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+            self.patch(at, 3, target)
+        else:
+            self.patch(at, 2, target)
+
+    me compile_step(op: text, operand: JsExpression, dst: i64, need_value: bool) -> i64:
+        val delta = if op == "++pre" or op == "++post": 1 else: -1
+        val is_pre = if op == "++pre" or op == "--pre": 1 else: 0
+        match operand:
+            JsExpression.Identifier(name):
+                val did = self.resolve_decl(name)
+                if did >= 0 and not self.analysis.decls_is_global[did] and not self.analysis.decls_captured[did]:
+                    val lreg = self.analysis.decls_reg[did]
+                    val out_reg = if not need_value and dst < 0: -1 elif dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_STEP_LOCAL, out_reg, lreg, delta, is_pre, 0)
+                    return if out_reg >= 0: out_reg else: 0
+                val old = self.emit_read_ident(name, -1, false)
+                val fdelta = if delta > 0: -1.0 else: 1.0
+                val amount = self.load_const(JsValue.Number(v: fdelta))
+                val stepped = self.temp()
+                self.emit(JS_BC_BIN, stepped, old, amount, JS_BC_FAST_SUB, self.name_index("-"))
+                self.emit_store_ident(name, stepped, 0)
+                if is_pre == 1:
+                    if dst >= 0 and dst != stepped:
+                        self.emit(JS_BC_MOVE, dst, stepped, 0, 0, 0)
+                        return dst
+                    return stepped
+                val zero = self.load_const(JsValue.Number(v: 0.0))
+                val old_num = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_BIN, old_num, old, zero, JS_BC_FAST_SUB, self.name_index("-"))
+                return old_num
+            JsExpression.Member(obj_e, prop):
+                val obj_r = self.compile_operand(obj_e, JsExpression.Literal(value: JsValue.Undefined))
+                val old = self.temp()
+                self.emit(JS_BC_GETM, old, obj_r, 0, 0, self.name_index(prop))
+                val fdelta = if delta > 0: -1.0 else: 1.0
+                val amount = self.load_const(JsValue.Number(v: fdelta))
+                val stepped = self.temp()
+                self.emit(JS_BC_BIN, stepped, old, amount, JS_BC_FAST_SUB, self.name_index("-"))
+                self.emit(JS_BC_SETM, stepped, obj_r, 0, 0, self.name_index(prop))
+                if is_pre == 1:
+                    if dst >= 0 and dst != stepped:
+                        self.emit(JS_BC_MOVE, dst, stepped, 0, 0, 0)
+                        return dst
+                    return stepped
+                val zero = self.load_const(JsValue.Number(v: 0.0))
+                val old_num = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_BIN, old_num, old, zero, JS_BC_FAST_SUB, self.name_index("-"))
+                return old_num
+            JsExpression.ComputedMember(obj_e, prop_e):
+                val obj_r = self.compile_operand(obj_e, prop_e)
+                val key_r = self.compile_operand(prop_e, JsExpression.Literal(value: JsValue.Undefined))
+                val old = self.temp()
+                self.emit(JS_BC_GETI, old, obj_r, key_r, 0, 0)
+                val fdelta = if delta > 0: -1.0 else: 1.0
+                val amount = self.load_const(JsValue.Number(v: fdelta))
+                val stepped = self.temp()
+                self.emit(JS_BC_BIN, stepped, old, amount, JS_BC_FAST_SUB, self.name_index("-"))
+                self.emit(JS_BC_SETI, stepped, obj_r, key_r, 0, 0)
+                if is_pre == 1:
+                    if dst >= 0 and dst != stepped:
+                        self.emit(JS_BC_MOVE, dst, stepped, 0, 0, 0)
+                        return dst
+                    return stepped
+                val zero = self.load_const(JsValue.Number(v: 0.0))
+                val old_num = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_BIN, old_num, old, zero, JS_BC_FAST_SUB, self.name_index("-"))
+                return old_num
+            _:
+                self.ok = false
+                return 0
+
+    me compile_assignment(target: JsExpression, value: JsExpression, dst: i64, need_value: bool) -> i64:
+        var rhs_expr = value
+        var base_op = ""
+        match value:
+            JsExpression.Binary(op, left, right):
+                base_op = _js_bc_compound_base(op)
+                if base_op != "":
+                    rhs_expr = right
+            _: pass_dn
+        val is_logical = base_op == "&&" or base_op == "||" or base_op == "??"
+        if is_logical:
+            self.ok = false
+            return 0
+        if base_op != "" and not _js_bc_value_binary(base_op):
+            self.ok = false
+            return 0
+        match target:
+            JsExpression.Identifier(name):
+                val did = self.resolve_decl(name)
+                if did < 0 and self.ensure_upvalue(name) < 0 and (name == "this" or name == "arguments"):
+                    self.ok = false
+                    return 0
+                val is_direct_local = did >= 0 and not self.analysis.decls_is_global[did] and not self.analysis.decls_captured[did]
+                # Fast peephole: i = i + 1 / i = i - 1 / i += 1 / i -= 1 on local register
+                if is_direct_local:
+                    val lreg = self.analysis.decls_reg[did]
+                    var step_delta = 0
+                    if base_op == "+" or base_op == "-":
+                        match rhs_expr:
+                            JsExpression.Literal(rv):
+                                match rv:
+                                    JsValue.Number(n):
+                                        if n == 1.0:
+                                            step_delta = if base_op == "+": 1 else: -1
+                                    _: pass_dn
+                            _: pass_dn
+                    elif base_op == "":
+                        match rhs_expr:
+                            JsExpression.Binary(bop, bl, br):
+                                if bop == "+" or bop == "-":
+                                    match bl:
+                                        JsExpression.Identifier(lname):
+                                            if lname == name:
+                                                match br:
+                                                    JsExpression.Literal(rv):
+                                                        match rv:
+                                                            JsValue.Number(n):
+                                                                if n == 1.0:
+                                                                    step_delta = if bop == "+": 1 else: -1
+                                                            _: pass_dn
+                                                    _: pass_dn
+                                        _: pass_dn
+                            _: pass_dn
+                    if step_delta != 0:
+                        val out_reg = if not need_value and dst < 0: -1 elif dst >= 0: dst else: self.temp()
+                        val is_plus_assign = if step_delta > 0: 1 else: 0
+                        self.emit(JS_BC_STEP_LOCAL, out_reg, lreg, step_delta, 1, is_plus_assign)
+                        return if out_reg >= 0: out_reg else: 0
+                var res = 0
+                if base_op != "":
+                    val cur = self.emit_read_ident(name, -1, is_direct_local and _bc_expr_pure(rhs_expr))
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
+                    if is_direct_local and not need_value and dst < 0:
+                        res = self.analysis.decls_reg[did]
+                    else:
+                        res = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
+                else:
+                    val target_reg = if is_direct_local and not (need_value and dst < 0): self.analysis.decls_reg[did] else: dst
+                    res = self.compile_expr(rhs_expr, target_reg)
+                self.emit_store_ident(name, res, 0)
+                if dst >= 0 and dst != res:
+                    self.emit(JS_BC_MOVE, dst, res, 0, 0, 0)
+                    return dst
+                return res
+            JsExpression.Member(object, property):
+                val obj = self.compile_operand(object, rhs_expr)
+                var res = 0
+                if base_op != "":
+                    val cur = self.temp()
+                    self.emit(JS_BC_GETM, cur, obj, 0, 0, self.name_index(property))
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
+                    res = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
+                else:
+                    res = if not need_value and dst < 0: self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined)) else: self.compile_expr(rhs_expr, dst)
+                self.emit(JS_BC_SETM, res, obj, 0, 0, self.name_index(property))
+                return res
+            JsExpression.ComputedMember(object, property):
+                val obj_lreg = self.direct_local_reg(object)
+                val obj = if obj_lreg >= 0 and _bc_expr_pure(property) and _bc_expr_pure(rhs_expr): obj_lreg else: self.compile_expr(object, -1)
+                val key = self.compile_operand(property, rhs_expr)
+                var res = 0
+                if base_op != "":
+                    val cur = self.temp()
+                    self.emit(JS_BC_GETI, cur, obj, key, 0, 0)
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
+                    res = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
+                else:
+                    res = if not need_value and dst < 0: self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined)) else: self.compile_expr(rhs_expr, dst)
+                self.emit(JS_BC_SETI, res, obj, key, 0, 0)
+                return res
+            _:
+                self.ok = false
+                return 0
+
+    me compile_call(callee: JsExpression, args: [JsExpression], dst: i64) -> i64:
+        val pure_args = _bc_exprs_pure_from(args, 0)
+        match callee:
+            JsExpression.Member(object, property):
+                var obj = 0
+                var is_global_recv = false
+                if pure_args:
+                    match object:
+                        JsExpression.Identifier(rname):
+                            if rname != "this" and rname != "arguments":
+                                val rdid = self.resolve_decl(rname)
+                                if (rdid < 0 or self.analysis.decls_is_global[rdid]) and self.ensure_upvalue(rname) < 0:
+                                    is_global_recv = true
+                        _: pass_dn
+                if is_global_recv:
+                    obj = 0 - (self.expr_index(object) + 1)
+                else:
+                    val recv_lreg = self.direct_local_reg(object)
+                    if recv_lreg >= 0 and pure_args:
+                        obj = recv_lreg
+                    else:
+                        obj = self.compile_expr(object, -1)
+                val first = self.compile_args(args)
+                if not self.ok:
+                    return 0
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_CALLM, r, obj, first, args.len(), self.name_index(property))
+                return r
+            JsExpression.ComputedMember(object, property):
+                val obj_lreg = self.direct_local_reg(object)
+                val obj = if obj_lreg >= 0 and _bc_expr_pure(property) and pure_args: obj_lreg else: self.compile_expr(object, -1)
+                val key_lreg = self.direct_local_reg(property)
+                val key = if key_lreg >= 0 and pure_args: key_lreg else: self.compile_expr(property, -1)
+                val first = self.compile_args(args)
+                if not self.ok:
+                    return 0
+                val r = if dst >= 0: dst else: self.temp()
+                self.emit(JS_BC_CALLI, r, obj, first, args.len(), key)
+                return r
+            JsExpression.Identifier(name):
+                if name == "super":
+                    self.ok = false
+                    return 0
+                val did = self.resolve_decl(name)
+                if pure_args and (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this" and (name != "arguments" or self.analysis.is_script):
+                    val first = self.compile_args(args)
+                    if not self.ok:
+                        return 0
+                    val r = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_CALL, r, -1, first, args.len(), self.expr_index(callee))
+                    return r
+            _: pass_dn
+        val fn_lreg = self.direct_local_reg(callee)
+        val fn_reg = if fn_lreg >= 0 and pure_args: fn_lreg else: self.compile_expr(callee, -1)
+        val first = self.compile_args(args)
+        if not self.ok:
+            return 0
+        val r = if dst >= 0: dst else: self.temp()
+        self.emit(JS_BC_CALL, r, fn_reg, first, args.len(), 0)
+        r
+
+    me compile_new(callee: JsExpression, args: [JsExpression], dst: i64) -> i64:
+        val pure_args = _bc_exprs_pure_from(args, 0)
+        match callee:
+            JsExpression.Identifier(name):
+                if name == "super":
+                    self.ok = false
+                    return 0
+                val did = self.resolve_decl(name)
+                if pure_args and (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this":
+                    val first = self.compile_args(args)
+                    if not self.ok:
+                        return 0
+                    val r = if dst >= 0: dst else: self.temp()
+                    self.emit(JS_BC_NEW, r, -1, first, args.len(), self.expr_index(callee))
+                    return r
+            _: pass_dn
+        val fn_lreg = self.direct_local_reg(callee)
+        val fn_reg = if fn_lreg >= 0 and pure_args: fn_lreg else: self.compile_expr(callee, -1)
+        val first = self.compile_args(args)
+        if not self.ok:
+            return 0
+        val r = if dst >= 0: dst else: self.temp()
+        self.emit(JS_BC_NEW, r, fn_reg, first, args.len(), 0)
+        r
+
+    me compile_closure(name: text, params: [text], body: [JsStatement], is_arrow: bool, dst: i64) -> i64:
+        val prev_cur = self.analysis.cur_scope
+        self.analysis.cur_scope = self.cur_scope
+        val compiled = _js_compile_inner(params, body, is_arrow, false, self.analysis, self.upval_map)
+        self.analysis.cur_scope = prev_cur
+        val r = if dst >= 0: dst else: self.temp()
+        val nidx = self.name_index(name)
+        match compiled:
+            Some(pair):
+                val sub_code = pair.code
+                val sub_idx = self.sub_codes.len()
+                self.sub_codes.push(sub_code)
+                self.sub_is_arrow.push(is_arrow)
+                val cap_count = pair.cap_is_local.len()
+                val first_cap = self.next_register
+                var ci = 0
+                while ci < cap_count:
+                    val slot = self.temp()
+                    if pair.cap_is_local[ci]:
+                        self.emit(JS_BC_MOVE, slot, pair.cap_indices[ci], 0, 0, 0)
+                    else:
+                        self.emit(JS_BC_GETUP, slot, pair.cap_indices[ci], 0, 1, 0)
+                    ci = ci + 1
+                self.emit(JS_BC_CLOSURE, r, sub_idx, first_cap, cap_count, nidx)
+                return r
+            None:
+                if not self.analysis.is_script:
+                    self.ok = false
+                    return 0
+                val uidx = self.uncompiled_names.len()
+                self.uncompiled_names.push(name)
+                self.uncompiled_params.push(params)
+                self.uncompiled_bodies.push(body)
+                self.uncompiled_arrows.push(is_arrow)
+                self.emit(JS_BC_CLOSURE, r, uidx, -1, if is_arrow: 1 else: 0, nidx)
+                return r
+
+    me push_loop(label: text, is_loop: bool, is_switch: bool):
+        self.loop_labels.push(label)
+        self.loop_is_loop.push(is_loop)
+        self.loop_is_switch.push(is_switch)
+        self.loop_fin_depth.push(self.fin_try_indices.len())
+        val bj: [i64] = []
+        val cj: [i64] = []
+        val bc: [i64] = []
+        val cc: [i64] = []
+        self.loop_break_jmps.push(bj)
+        self.loop_cont_jmps.push(cj)
+        self.loop_break_consts.push(bc)
+        self.loop_cont_consts.push(cc)
+
+    me pop_loop(break_pc: i64, cont_pc: i64):
+        val idx = self.loop_labels.len() - 1
+        val bjmps = self.loop_break_jmps[idx]
+        for j in bjmps:
+            self.patch(j, 1, break_pc)
+        val cjmps = self.loop_cont_jmps[idx]
+        for j in cjmps:
+            self.patch(j, 1, cont_pc)
+        val bcs = self.loop_break_consts[idx]
+        for k in bcs:
+            self.patch_const_num(k, break_pc.to_f64())
+        val ccs = self.loop_cont_consts[idx]
+        for k in ccs:
+            self.patch_const_num(k, cont_pc.to_f64())
+        self.loop_labels.pop()
+        self.loop_is_loop.pop()
+        self.loop_is_switch.pop()
+        self.loop_fin_depth.pop()
+        self.loop_break_jmps.pop()
+        self.loop_cont_jmps.pop()
+        self.loop_break_consts.pop()
+        self.loop_cont_consts.pop()
+
+    me find_target_index(is_cont: bool, label: text) -> i64:
+        var i = self.loop_labels.len() - 1
+        while i >= 0:
+            if label != "":
+                if self.loop_labels[i] == label:
+                    if is_cont and not self.loop_is_loop[i]:
+                        i = i - 1
+                        continue
+                    return i
+            else:
+                if is_cont:
+                    if self.loop_is_loop[i]:
+                        return i
+                else:
+                    if self.loop_is_loop[i] or self.loop_is_switch[i]:
+                        return i
+            i = i - 1
+        -1
+
+    me emit_break_or_continue(is_cont: bool, label: text):
+        val tidx = self.find_target_index(is_cont, label)
+        if tidx < 0:
+            # Unlabeled break/continue at top level: no-op or fallback
+            self.ok = false
+            return
+        val fin_depth = self.fin_try_indices.len()
+        val tgt_fin_depth = self.loop_fin_depth[tidx]
+        if fin_depth > tgt_fin_depth:
+            val fidx = fin_depth - 1
+            val kind_reg = self.fin_kind_regs[fidx]
+            val tgt_reg = self.fin_target_regs[fidx]
+            val fin_pc = self.fin_pcs[fidx]
+            self.load_const_into(kind_reg, JsValue.Number(v: 3.0))
+            val k = self.add_const(JsValue.Number(v: 0.0))
+            self.emit(JS_BC_LOADK, tgt_reg, k, 0, 0, 0)
+            if is_cont:
+                var cc = self.loop_cont_consts[tidx]
+                cc.push(k)
+                self.loop_cont_consts[tidx] = cc
+            else:
+                var bc = self.loop_break_consts[tidx]
+                bc.push(k)
+                self.loop_break_consts[tidx] = bc
+            val jmp_f = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+            var pj = self.fin_patch_jmps[fidx]
+            pj.push(jmp_f)
+            self.fin_patch_jmps[fidx] = pj
+            return
+        val jmp_at = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+        if is_cont:
+            var cj = self.loop_cont_jmps[tidx]
+            cj.push(jmp_at)
+            self.loop_cont_jmps[tidx] = cj
+        else:
+            var bj = self.loop_break_jmps[tidx]
+            bj.push(jmp_at)
+            self.loop_break_jmps[tidx] = bj
+
+    me init_scope_cells(scope_id: i64):
+        if scope_id < 0:
+            return
+        val decls = self.analysis.scopes_decls[scope_id]
+        for did in decls:
+            if not self.analysis.decls_is_global[did] and not self.analysis.decls_is_param[did] and self.analysis.decls_captured[did]:
+                val reg = self.analysis.decls_reg[did]
+                self.emit(JS_BC_NEW_CELL, reg, -1, 0, 0, 0)
+
+    me compile_optional_scope(stmts: [JsStatement], extra_name: text, extra_reg_out: i64, extra_captured: bool, track_result: bool):
+        val sc = self.next_block_scope()
+        if sc >= 0:
+            val prev_sc = self.cur_scope
+            self.cur_scope = sc
+            self.init_scope_cells(sc)
+            self.compile_block(stmts, track_result)
+            self.cur_scope = prev_sc
+        else:
+            self.compile_block(stmts, track_result)
+
+    me compile_block(stmts: [JsStatement], track_result: bool):
+        var i = 0
+        while i < stmts.len() and self.ok:
+            self.compile_statement(stmts[i], track_result)
+            i = i + 1
+
+    me compile_var_bind(name: text, init: JsExpression, decl_kind: i64, track_result: bool):
+        val did = self.resolve_decl(name)
+        val is_direct = did >= 0 and not self.analysis.decls_is_global[did] and not self.analysis.decls_captured[did]
+        val dst = if is_direct: self.analysis.decls_reg[did] elif track_result and self.analysis.is_script: self.result_reg else: -1
+        val vreg = self.compile_expr(init, dst)
+        self.emit_store_ident(name, vreg, decl_kind)
+        if track_result and self.analysis.is_script and vreg != self.result_reg:
+            self.emit(JS_BC_MOVE, self.result_reg, vreg, 0, 0, 0)
+
+    me compile_statement(stmt: JsStatement, track_result: bool):
+        self.next_register = self.analysis.fixed_reg_count
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
+        match stmt:
+            JsStatement.VarDecl(name, init):
+                self.compile_var_bind(name, init, 1, track_result)
+            JsStatement.LetDecl(name, init):
+                self.compile_var_bind(name, init, 2, track_result)
+            JsStatement.ConstDecl(name, init):
+                self.compile_var_bind(name, init, 3, track_result)
+            JsStatement.VarHoist(names):
+                if self.analysis.is_script and self.cur_scope == 0:
+                    for n in names:
+                        self.emit(JS_BC_DECLG, 0, 0, 0, 0, self.name_index(n))
+                if track_result and self.analysis.is_script:
+                    self.load_const_into(self.result_reg, JsValue.Undefined)
+            JsStatement.ExprStmt(expr):
+                val need = track_result and self.analysis.is_script
+                val dst = if need: self.result_reg else: -1
+                val r = self.compile_expr_used(expr, dst, need)
+                if need and r != self.result_reg:
+                    self.emit(JS_BC_MOVE, self.result_reg, r, 0, 0, 0)
+            JsStatement.Return(value):
+                val res = self.compile_operand(value, JsExpression.Literal(value: JsValue.Undefined))
+                if self.fin_try_indices.len() > 0:
+                    val fidx = self.fin_try_indices.len() - 1
+                    val kind_reg = self.fin_kind_regs[fidx]
+                    val val_reg = self.fin_val_regs[fidx]
+                    self.load_const_into(kind_reg, JsValue.Number(v: 1.0))
+                    if val_reg != res:
+                        self.emit(JS_BC_MOVE, val_reg, res, 0, 0, 0)
+                    val jmp_f = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                    var pj = self.fin_patch_jmps[fidx]
+                    pj.push(jmp_f)
+                    self.fin_patch_jmps[fidx] = pj
+                else:
+                    self.emit(JS_BC_RET, res, 0, 0, 0, 0)
+            JsStatement.ThrowStmt(expr):
+                val err_reg = self.compile_expr(expr, -1)
+                self.emit(JS_BC_THROW, err_reg, 0, 0, 0, 0)
+            JsStatement.BreakStmt:
+                self.emit_break_or_continue(false, "")
+            JsStatement.ContinueStmt:
+                self.emit_break_or_continue(true, "")
+            JsStatement.LabeledStmt(label, body):
+                match body:
+                    JsStatement.BreakStmt:
+                        self.emit_break_or_continue(false, label)
+                        return
+                    JsStatement.ContinueStmt:
+                        self.emit_break_or_continue(true, label)
+                        return
+                    JsStatement.For(_, _, _, _):
+                        self.pending_loop_label = label
+                        self.compile_statement(body, track_result)
+                        return
+                    JsStatement.While(_, _):
+                        self.pending_loop_label = label
+                        self.compile_statement(body, track_result)
+                        return
+                    JsStatement.DoWhile(_, _):
+                        self.pending_loop_label = label
+                        self.compile_statement(body, track_result)
+                        return
+                    _:
+                        self.push_loop(label, false, false)
+                        self.compile_statement(body, track_result)
+                        self.pop_loop(self.here(), self.here())
+                        return
+            JsStatement.If(cond, then_body, else_body):
+                val to_else = self.compile_cond_jmpf(cond)
+                self.compile_optional_scope(then_body, "", -1, false, track_result)
+                val to_end = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                self.patch_cond_jmp(to_else, self.here())
+                self.compile_optional_scope(else_body, "", -1, false, track_result)
+                self.patch(to_end, 1, self.here())
+            JsStatement.While(cond, body):
+                self.push_loop(my_label, true, false)
+                val top = self.here()
+                val to_end = self.compile_cond_jmpf(cond)
+                self.compile_optional_scope(body, "", -1, false, track_result)
+                self.emit(JS_BC_JMP, top, 0, 0, 0, 0)
+                val end_pc = self.here()
+                self.patch_cond_jmp(to_end, end_pc)
+                self.pop_loop(end_pc, top)
+            JsStatement.DoWhile(cond, body):
+                self.push_loop(my_label, true, false)
+                val top = self.here()
+                self.compile_optional_scope(body, "", -1, false, track_result)
+                val cont_pc = self.here()
+                self.next_register = self.analysis.fixed_reg_count
+                val to_end = self.compile_cond_jmpf(cond)
+                self.emit(JS_BC_JMP, top, 0, 0, 0, 0)
+                val end_pc = self.here()
+                self.patch_cond_jmp(to_end, end_pc)
+                self.pop_loop(end_pc, cont_pc)
+            JsStatement.For(init, cond, update, body):
+                val hdr_sc = self.next_block_scope()
+                val prev_sc = self.cur_scope
+                var cap_loop_regs: [i64] = []
+                if hdr_sc >= 0:
+                    self.cur_scope = hdr_sc
+                    self.init_scope_cells(hdr_sc)
+                    val hdr_decls = self.analysis.scopes_decls[hdr_sc]
+                    for did in hdr_decls:
+                        if self.analysis.decls_captured[did]:
+                            cap_loop_regs.push(self.analysis.decls_reg[did])
+                match init:
+                    JsStatement.Block(inits):
+                        for s in inits:
+                            self.compile_statement(s, false)
+                    _:
+                        self.compile_statement(init, false)
+                self.push_loop(my_label, true, false)
+                val cond_pc = self.here()
+                self.next_register = self.analysis.fixed_reg_count
+                val to_end = self.compile_cond_jmpf(cond)
+                # Clone per-iteration cells for captured loop variables before body.
+                for creg in cap_loop_regs:
+                    val cv = self.temp()
+                    self.emit(JS_BC_GETCELL, cv, creg, 0, 0, 0)
+                    self.emit(JS_BC_NEW_CELL, creg, cv, 0, 0, 0)
+                self.compile_optional_scope(body, "", -1, false, track_result)
+                val upd_pc = self.here()
+                self.next_register = self.analysis.fixed_reg_count
+                for creg in cap_loop_regs:
+                    val cv = self.temp()
+                    self.emit(JS_BC_GETCELL, cv, creg, 0, 0, 0)
+                    self.emit(JS_BC_NEW_CELL, creg, cv, 0, 0, 0)
+                val _ = self.compile_expr_used(update, -1, false)
+                self.emit(JS_BC_JMP, cond_pc, 0, 0, 0, 0)
+                val end_pc = self.here()
+                self.patch_cond_jmp(to_end, end_pc)
+                self.pop_loop(end_pc, upd_pc)
+                self.cur_scope = prev_sc
+            JsStatement.Block(stmts):
+                self.compile_optional_scope(stmts, "", -1, false, track_result)
+            JsStatement.FnDecl(name, params, body):
+                val dst = if track_result and self.analysis.is_script: self.result_reg else: -1
+                val fn_reg = self.compile_closure(name, params, body, false, dst)
+                self.emit_store_ident(name, fn_reg, 1)
+                if track_result and self.analysis.is_script and fn_reg != self.result_reg:
+                    self.emit(JS_BC_MOVE, self.result_reg, fn_reg, 0, 0, 0)
+            JsStatement.Switch(discriminant, cases):
+                self.push_loop("", false, true)
+                val disc = self.compile_expr(discriminant, -1)
+                var case_jmps: [i64] = []
+                var default_idx = -1
+                var ti = 0
+                while ti < cases.len():
+                    if val Some(test_expr) = cases[ti].test:
+                        val tv = self.compile_operand(test_expr, JsExpression.Literal(value: JsValue.Undefined))
+                        val cmp = self.temp()
+                        self.emit(JS_BC_BIN, cmp, disc, tv, JS_BC_FAST_EQ3, self.name_index("==="))
+                        case_jmps.push(self.emit(JS_BC_JMPT, cmp, 0, 0, 0, 0))
+                    else:
+                        if default_idx < 0:
+                            default_idx = ti
+                        case_jmps.push(-1)
+                    ti = ti + 1
+                val to_default = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                var ci = 0
+                while ci < cases.len():
+                    val cstart = self.here()
+                    if case_jmps[ci] >= 0:
+                        self.patch(case_jmps[ci], 2, cstart)
+                    elif ci == default_idx:
+                        self.patch(to_default, 1, cstart)
+                    self.compile_optional_scope(cases[ci].consequent, "", -1, false, track_result)
+                    ci = ci + 1
+                val sw_end = self.here()
+                if default_idx < 0:
+                    self.patch(to_default, 1, sw_end)
+                self.pop_loop(sw_end, sw_end)
+            JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
+                val has_catch = catch_body.len() > 0
+                val has_finally = finally_body.len() > 0
+                var kind_reg = -1
+                var val_reg = -1
+                var tgt_reg = -1
+                var try_idx = -1
+                val outer_fin_idx = if self.fin_try_indices.len() > 0: self.fin_try_indices[self.fin_try_indices.len() - 1] else: -1
+                var patch_fin_pc_handler = -1
+                var patch_fin_pc_table = -1
+                if has_finally:
+                    kind_reg = self.next_extra_fixed
+                    val_reg = kind_reg + 1
+                    tgt_reg = kind_reg + 2
+                    self.next_extra_fixed = self.next_extra_fixed + 3
+                    self.load_const_into(kind_reg, JsValue.Number(v: 0.0))
+                    try_idx = self.try_starts.len()
+                    self.try_starts.push(self.here())
+                    self.try_ends.push(0)
+                    self.try_catch_pcs.push(-1)
+                    self.try_catch_regs.push(-1)
+                    self.try_catch_is_cell.push(false)
+                    self.try_finally_pcs.push(0)
+                    self.try_kind_regs.push(kind_reg)
+                    self.try_val_regs.push(val_reg)
+                    self.try_target_regs.push(tgt_reg)
+                    self.try_outer_indices.push(outer_fin_idx)
+                    self.fin_try_indices.push(try_idx)
+                    self.fin_pcs.push(0)
+                    self.fin_kind_regs.push(kind_reg)
+                    self.fin_val_regs.push(val_reg)
+                    self.fin_target_regs.push(tgt_reg)
+                    val empty_pj: [i64] = []
+                    self.fin_patch_jmps.push(empty_pj)
+                val try_start = self.here()
+                self.compile_optional_scope(try_body, "", -1, false, track_result)
+                val try_end = self.here()
+                var skip_to_finally = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                if has_catch:
+                    val catch_pc = self.here()
+                    val catch_sc = self.next_block_scope()
+                    val prev_sc = self.cur_scope
+                    var creg = -1
+                    var ccell = false
+                    if catch_sc >= 0:
+                        self.cur_scope = catch_sc
+                        self.init_scope_cells(catch_sc)
+                        if catch_param != "":
+                            val cdid = self.resolve_decl(catch_param)
+                            if cdid >= 0:
+                                creg = self.analysis.decls_reg[cdid]
+                                ccell = self.analysis.decls_captured[cdid]
+                    val cidx = self.try_starts.len()
+                    self.try_starts.push(try_start)
+                    self.try_ends.push(try_end)
+                    self.try_catch_pcs.push(catch_pc)
+                    self.try_catch_regs.push(creg)
+                    self.try_catch_is_cell.push(ccell)
+                    self.try_finally_pcs.push(-1)
+                    self.try_kind_regs.push(-1)
+                    self.try_val_regs.push(-1)
+                    self.try_target_regs.push(-1)
+                    self.try_outer_indices.push(-1)
+                    if has_finally:
+                        self.load_const_into(kind_reg, JsValue.Number(v: 0.0))
+                    self.compile_block(catch_body, track_result)
+                    if catch_sc >= 0:
+                        self.cur_scope = prev_sc
+                if has_finally:
+                    val catch_end = self.here()
+                    self.try_ends[try_idx] = catch_end
+                    val fin_pc = self.here()
+                    self.try_finally_pcs[try_idx] = fin_pc
+                    self.patch(skip_to_finally, 1, fin_pc)
+                    val f_top = self.fin_patch_jmps.len() - 1
+                    for j in self.fin_patch_jmps[f_top]:
+                        self.patch(j, 1, fin_pc)
+                    self.fin_try_indices.pop()
+                    self.fin_pcs.pop()
+                    self.fin_kind_regs.pop()
+                    self.fin_val_regs.pop()
+                    self.fin_target_regs.pop()
+                    self.fin_patch_jmps.pop()
+                    self.compile_optional_scope(finally_body, "", -1, false, false)
+                    self.emit(JS_BC_FINALLY_END, kind_reg, val_reg, tgt_reg, try_idx, 0)
+                else:
+                    self.patch(skip_to_finally, 1, self.here())
+            _:
+                self.ok = false
+
+class JsCompiledPair:
+    code: JsCode
+    cap_is_local: [bool]
+    cap_indices: [i64]
+
+fn js_bc_coroutine_body(body: [JsStatement]) -> bool:
+    if body.len() == 0:
+        return false
+    match body[0]:
+        JsStatement.ExprStmt(expr):
+            match expr:
+                JsExpression.Literal(value):
+                    match value:
+                        JsValue.String(v): return v.starts_with("__simple_coroutine:")
+                        _: return false
+                _: return false
+        _: return false
+
+# At least one parameter and none lowered from a default, rest or pattern.
+fn _js_bc_simple_params(params: [text]) -> bool:
+    if params.len() == 0:
+        return false
+    for p in params:
+        if p.starts_with("__simple_"):
+            return false
+    true
+
+fn _js_compile_inner(params: [text], body: [JsStatement], is_arrow: bool, is_script: bool, parent_analysis: JsBcScopeAnalysis, parent_upval_map: Dict<text, i64>) -> Option<JsCompiledPair>:
+    if not is_script and js_bc_coroutine_body(body):
+        return None
+    var analysis = JsBcScopeAnalysis.create(is_script, is_arrow)
+    if is_script:
+        analysis.walk_script_body(body)
+    else:
+        analysis.walk_fn_body(params, body)
+    if analysis.has_uncompilable:
+        return None
+    # A sloppy-mode `arguments` object aliases the parameters (todo 632); the
+    # registers here cannot, so such a function runs on the tree walker.
+    if not is_script and not is_arrow and analysis.uses_arguments and _js_bc_simple_params(params) and not js_body_is_strict(body):
+        return None
+    analysis.assign_registers([])
+    var extra_start = 0
+    if is_script:
+        extra_start = 1
+    var di = 0
+    while di < analysis.decls_name.len():
+        if not analysis.decls_is_global[di] and analysis.decls_reg[di] >= extra_start:
+            extra_start = analysis.decls_reg[di] + 1
+        di = di + 1
+    var args_reg = -1
+    if analysis.uses_arguments:
+        args_reg = extra_start
+        extra_start = extra_start + 1
+
+    var builder = JsCodeBuilder(
+        analysis: analysis,
+        ops: [],
+        consts: [],
+        const_tags: [],
+        const_nums: [],
+        const_ints: [],
+        exprs: [],
+        names: [],
+        name_map: {},
+        quasis: [],
+        sub_codes: [],
+        sub_is_arrow: [],
+        uncompiled_names: [],
+        uncompiled_params: [],
+        uncompiled_bodies: [],
+        uncompiled_arrows: [],
+        try_starts: [],
+        try_ends: [],
+        try_catch_pcs: [],
+        try_catch_regs: [],
+        try_catch_is_cell: [],
+        try_finally_pcs: [],
+        try_kind_regs: [],
+        try_val_regs: [],
+        try_target_regs: [],
+        try_outer_indices: [],
+        upval_names: [],
+        upval_map: {},
+        cap_is_local: [],
+        cap_indices: [],
+        parent_upval_map: parent_upval_map,
+        parent_analysis: parent_analysis,
+        has_parent: (not is_script) and (parent_analysis.decls_name.len() > 0 or parent_upval_map.len() > 0),
+        scope_cursor: 0,
+        cur_scope: 0,
+        next_register: analysis.fixed_reg_count,
+        register_count: analysis.fixed_reg_count,
+        next_extra_fixed: extra_start,
+        args_cache_reg: args_reg,
+        result_reg: 0,
+        loop_labels: [],
+        loop_is_loop: [],
+        loop_is_switch: [],
+        loop_fin_depth: [],
+        loop_break_jmps: [],
+        loop_cont_jmps: [],
+        loop_break_consts: [],
+        loop_cont_consts: [],
+        fin_try_indices: [],
+        fin_pcs: [],
+        fin_kind_regs: [],
+        fin_val_regs: [],
+        fin_target_regs: [],
+        fin_patch_jmps: [],
+        pending_loop_label: "",
+        ok: true,
+        expr_depth: 0
+    )
+
+    if builder.has_parent:
+        for fv in analysis.free_vars:
+            val _ = builder.ensure_upvalue(fv)
+
+    var cap_param_regs: [i64] = []
+    var cap_param_indices: [i64] = []
+    var dj = 0
+    while dj < analysis.decls_name.len():
+        if analysis.decls_is_param[dj] and analysis.decls_captured[dj]:
+            val preg = analysis.decls_reg[dj]
+            cap_param_regs.push(preg)
+            cap_param_indices.push(analysis.decls_param_idx[dj])
+            builder.emit(JS_BC_NEW_CELL, preg, preg, 0, 0, 0)
+        elif analysis.decls_name[dj] == "__js_args":
+            val areg = analysis.decls_reg[dj]
+            builder.emit(JS_BC_ARGUMENTS, areg, 0, 0, 0, 0)
+            builder.emit(JS_BC_NEW_CELL, areg, areg, 0, 0, 0)
+        elif not analysis.decls_is_param[dj] and not analysis.decls_is_global[dj] and analysis.decls_is_var[dj] and analysis.decls_captured[dj]:
+            builder.emit(JS_BC_NEW_CELL, analysis.decls_reg[dj], -1, 0, 0, 0)
+        dj = dj + 1
+
+    if is_script:
+        builder.load_const_into(builder.result_reg, JsValue.Undefined)
+    builder.compile_block(body, is_script)
+    if not builder.ok:
+        return None
+    builder.next_register = builder.analysis.fixed_reg_count
+    if is_script:
+        builder.emit(JS_BC_RET, builder.result_reg, 0, 0, 0, 0)
+    else:
+        val last = builder.load_const(JsValue.Undefined)
+        builder.emit(JS_BC_RET, last, 0, 0, 0, 0)
+
+    var fn_arity = 0
+    for fp in params:
+        if fp.starts_with("__simple_rest_") or fp.starts_with("__simple_len_"):
+            break
+        fn_arity = fn_arity + 1
+    if params.len() > 0 and params[params.len() - 1].starts_with("__simple_len_"):
+        val last_p = params[params.len() - 1]
+        fn_arity = last_p.substring(13, last_p.byte_len()).parse_int() ?? fn_arity
+
+    val code = JsCode(
+        ops: builder.ops,
+        consts: builder.consts,
+        const_tags: builder.const_tags,
+        const_nums: builder.const_nums,
+        const_ints: builder.const_ints,
+        exprs: builder.exprs,
+        names: builder.names,
+        quasis: builder.quasis,
+        sub_codes: builder.sub_codes,
+        sub_code_indices: [],
+        sub_is_arrow: builder.sub_is_arrow,
+        uncompiled_names: builder.uncompiled_names,
+        uncompiled_params: builder.uncompiled_params,
+        uncompiled_bodies: builder.uncompiled_bodies,
+        uncompiled_arrows: builder.uncompiled_arrows,
+        try_starts: builder.try_starts,
+        try_ends: builder.try_ends,
+        try_catch_pcs: builder.try_catch_pcs,
+        try_catch_regs: builder.try_catch_regs,
+        try_catch_is_cell: builder.try_catch_is_cell,
+        try_finally_pcs: builder.try_finally_pcs,
+        try_kind_regs: builder.try_kind_regs,
+        try_val_regs: builder.try_val_regs,
+        try_target_regs: builder.try_target_regs,
+        try_outer_indices: builder.try_outer_indices,
+        register_count: builder.register_count,
+        param_count: params.len(),
+        fn_length: fn_arity,
+        captured_param_regs: cap_param_regs,
+        captured_param_indices: cap_param_indices,
+        upvalue_count: builder.upval_names.len(),
+        is_script: is_script,
+        is_arrow: is_arrow,
+        uses_this: analysis.uses_this,
+        args_cache_reg: args_reg
+    )
+    Some(JsCompiledPair(code: code, cap_is_local: builder.cap_is_local, cap_indices: builder.cap_indices))
+
+fn js_compile_function(params: [text], body: [JsStatement]) -> Option<JsCode>:
+    js_compile_function_mode(params, body, false)
+
+fn js_compile_function_mode(params: [text], body: [JsStatement], is_arrow: bool) -> Option<JsCode>:
+    if js_bc_coroutine_body(body):
+        return None
+    val dummy_parent = JsBcScopeAnalysis.create(false, false)
+    match _js_compile_inner(params, body, is_arrow, false, dummy_parent, {}):
+        Some(pair): Some(pair.code)
+        None: None
+
+fn js_compile_script(program: [JsStatement]) -> Option<JsCode>:
+    val dummy_parent = JsBcScopeAnalysis.create(false, false)
+    match _js_compile_inner([], program, false, true, dummy_parent, {}):
+        Some(pair): Some(pair.code)
+        None: None
+
+export JsCode
+export JsBytecodeCache
+export js_bytecode_cache_new
+export js_compile_function
+export js_compile_function_mode
+export js_compile_script
+export js_bc_coroutine_body
+export JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT
+export JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG
+export JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT, JS_BC_FAST_GE
+export JS_BC_ADD_K, JS_BC_SUB_K, JS_BC_LT_JMPF, JS_BC_LT_K_JMPF, JS_BC_STEP_LOCAL
+export JS_BC_GETG, JS_BC_PUTG, JS_BC_DECLG
+export JS_BC_NEW_CELL, JS_BC_GETCELL, JS_BC_SETCELL, JS_BC_GETUP, JS_BC_SETUP, JS_BC_CLOSURE
+export JS_BC_THIS, JS_BC_ARGUMENTS, JS_BC_THROW, JS_BC_FINALLY_END
+export JS_BC_NEW, JS_BC_SETI, JS_BC_ARRAY, JS_BC_OBJ, JS_BC_OBJ_PROP, JS_BC_TEMPLATE
+export JS_BC_INSTANCEOF, JS_BC_IN, JS_BC_DELETE, JS_BC_CALLI
+export JS_BC_TAG_VAL, JS_BC_TAG_NUM, JS_BC_TAG_BOOL, JS_BC_TAG_UNDEF, JS_BC_TAG_NULL, JS_BC_TAG_INT, JS_BC_TAG_CELL_OFFSET
+export JS_BC_FAST_DIV, JS_BC_FAST_MOD, JS_BC_FAST_EQ3, JS_BC_FAST_NE3, JS_BC_FAST_EQ2, JS_BC_FAST_NE2
+export JS_BC_FAST_BAND, JS_BC_FAST_BOR, JS_BC_FAST_BXOR, JS_BC_FAST_SHL, JS_BC_FAST_SHR, JS_BC_FAST_USHR
+export JS_BC_CMP_LT, JS_BC_CMP_LE, JS_BC_CMP_GT, JS_BC_CMP_GE, JS_BC_CMP_EQ3, JS_BC_CMP_NE3
+export JS_BC_UN_OTHER, JS_BC_UN_NOT, JS_BC_UN_NEG, JS_BC_UN_POS, JS_BC_UN_TYPEOF, JS_BC_UN_BITNOT

@@ -1,0 +1,166 @@
+# Apply one authenticated install plan to the managed registry package store.
+use app.pkg.archive.{PackageArchiveLimits, package_buffered_archive_limits}
+use app.pkg.archive_activation.{ActivatedPackageGeneration, PACKAGE_ACTIVE_POINTER, activate_package_generation}
+use app.pkg.archive_active_state.{ActivePackageGeneration, active_package_matches_plan, read_active_package_generation, require_unchanged_package_pointer}
+use app.pkg.archive_generation.{prepare_package_generation, registry_generation_slot_key}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_stage.{StagedPackageArchive, stage_registry_install_plan}
+use app.pkg.archive_stream_stage.{download_stage_registry_archive_v1, load_stage_offline_registry_archive_v1}
+use app.pkg.registry_graph_activation.{PreparedRegistryGraphNode, activate_registry_graph, read_registry_graph_active_digest, registry_graph_is_active}
+use app.pkg.registry_graph_plan.{PackageRegistryGraphInstallPlan}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_install_observation.{RegistryApplyWork, registry_apply_work_empty,
+    registry_apply_record_stage, registry_apply_record_leaf_activation, registry_apply_record_graph_preparation,
+    registry_apply_record_graph_activation, registry_apply_record_active_replay}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_archive}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_release_shard.{package_release_archive_endpoint}
+use app.pkg.registry_state.{require_current_registry_snapshot}
+use app.pkg.registry_transport.{fetch_selected_package_archive, resolve_registry_artifact_target}
+use app.pkg.storage.{_resolve_package_storage_schema}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_BODY_LIMIT_V1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+pub enum RegistryPackageInstallResult:
+    AlreadyActive(ActivePackageGeneration)
+    Activated(ActivatedPackageGeneration)
+
+# reason: timeout_ms is the bounded artifact transport owner's millisecond deadline, not application state
+@allow(primitive_api)
+pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan,
+        host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64) -> Result<RegistryPackageInstallResult, text>:
+    val observed = _apply_registry_install_plan_with_work(plan, host, limits, timeout_ms, None, false)?
+    Ok(observed.0)
+
+pub fn apply_offline_registry_install_plan(plan: PackageRegistryInstallPlan,
+        host: PackageArchiveHost, limits: PackageArchiveLimits,
+        snapshot_directory: text) -> Result<RegistryPackageInstallResult, text>:
+    val observed = _apply_registry_install_plan_with_work(plan, host, limits, 0, Some(snapshot_directory), false)?
+    Ok(observed.0)
+
+# CLI observation entry; the same provider validation and apply path is used
+# when counters are disabled. No member traversal is added for observation.
+fn _apply_registry_install_plan_with_work(plan: PackageRegistryInstallPlan,
+        host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64,
+        snapshot_directory: text?, observe: bool) -> Result<(RegistryPackageInstallResult, RegistryApplyWork?), text>:
+    val validated_directory: text? = match snapshot_directory:
+        case Some(directory): Some(require_registry_snapshot_directory(directory)?)
+        case None: None
+    var work = registry_apply_work_empty()
+    _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
+    val policy = plan.policy_context.policy
+    val parent = _registry_generation_parent(plan.selection, "registry-generations-v1")?
+    var previous_digest: text? = None
+    if file_exists(parent + "/" + PACKAGE_ACTIVE_POINTER):
+        val identity = plan.selection.identity
+        val active = read_active_package_generation(parent, identity.registry, identity.name)?
+        if active_package_matches_plan(active, plan, time_now_unix_micros() / 1000000)?:
+            require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
+            require_unchanged_package_pointer(parent, active.pointer_sha256)?
+            if observe:
+                work = registry_apply_record_active_replay(work)
+            return Ok((RegistryPackageInstallResult.AlreadyActive(active), _registry_apply_reported_work(work, observe)))
+        previous_digest = Some(active.pointer_sha256)
+    val stage = _stage_registry_install_selection(plan, host, limits, timeout_ms, validated_directory, parent)?
+    if observe:
+        work = registry_apply_record_stage(work, stage.members.len() as i64)
+    val activated = activate_package_generation(stage, plan, parent, previous_digest)?
+    if observe:
+        work = registry_apply_record_leaf_activation(work)
+    Ok((RegistryPackageInstallResult.Activated(activated), _registry_apply_reported_work(work, observe)))
+
+fn _apply_registry_graph_plan(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?) -> Result<text, text>:
+    val observed = _apply_registry_graph_plan_with_work(plan, host, limits, timeout_ms, snapshot_directory, false)?
+    Ok(observed.0)
+
+fn _apply_registry_graph_plan_with_work(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?, observe: bool) -> Result<(text, RegistryApplyWork?), text>:
+    var work = registry_apply_work_empty()
+    val parent = _registry_generation_parent(plan.root.selection, "registry-generations-v1")?
+    val previous = read_registry_graph_active_digest(parent)?
+    _require_registry_graph_preflight(plan, host)?
+    if registry_graph_is_active(plan.graph, plan.root, parent)?:
+        _require_registry_graph_preflight(plan, host)?
+        require_unchanged_package_pointer(parent, previous ?? "")?
+        if observe:
+            work = registry_apply_record_active_replay(work)
+        return Ok(("already_active", _registry_apply_reported_work(work, observe)))
+    var prepared: [PreparedRegistryGraphNode] = []
+    for node in plan.nodes:
+        val node_parent = _registry_generation_parent(node.selection, "registry-generations-v1")?
+        val stage = _stage_registry_install_selection(node, host, limits, timeout_ms, snapshot_directory, node_parent)?
+        if observe:
+            work = registry_apply_record_stage(work, stage.members.len() as i64)
+        val generation = prepare_package_generation(stage, node, time_now_unix_micros() / 1000000, node_parent)?
+        if observe:
+            work = registry_apply_record_graph_preparation(work)
+        prepared.push(PreparedRegistryGraphNode(plan: node, prepared: generation, owned_parent: node_parent))
+    activate_registry_graph(plan.graph, plan.root, prepared, parent, previous)?
+    if observe:
+        work = registry_apply_record_graph_activation(work)
+    Ok(("activated", _registry_apply_reported_work(work, observe)))
+
+fn _registry_apply_reported_work(work: RegistryApplyWork, observe: bool) -> RegistryApplyWork?:
+    if observe:
+        return Some(work)
+    None
+
+fn _require_registry_graph_preflight(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost) -> Result<(), text>:
+    val now = time_now_unix_micros() / 1000000
+    for node in plan.nodes:
+        _require_registry_apply_preflight(node, host, now)?
+    val policy = plan.root.policy_context.policy
+    require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)
+
+fn _registry_generation_parent(selection: PackageArchiveSelection, schema: text) -> Result<text, text>:
+    val key = registry_generation_slot_key(selection)?
+    val location = _resolve_package_storage_schema(key, schema)?
+    val parent = location.path.value
+    if not dir_is_real_no_follow(parent):
+        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
+            return Err("Cannot create an owned registry generation directory")
+    Ok(parent)
+
+fn _stage_registry_install_selection(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?, parent: text) -> Result<StagedPackageArchive, text>:
+    if plan.selection.artifact.length > limits.compressed_bytes:
+        return Err("Selected archive exceeds the package compressed-size limit")
+    _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
+    val policy = plan.policy_context.policy
+    require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
+    match snapshot_directory:
+        case Some(root):
+            val small = package_buffered_archive_limits()
+            if plan.selection.artifact.length > small.compressed_bytes:
+                return load_stage_offline_registry_archive_v1(plan, host, limits, root, parent)
+            val expanded = if limits.expanded_bytes < small.expanded_bytes: limits.expanded_bytes else: small.expanded_bytes
+            val compressed = if limits.compressed_bytes < small.compressed_bytes: limits.compressed_bytes else: small.compressed_bytes
+            val buffered = PackageArchiveLimits(compressed_bytes: compressed, expanded_bytes: expanded, files: limits.files)
+            val bytes = read_offline_registry_archive(root, plan.selection, buffered.compressed_bytes)?
+            stage_registry_install_plan(bytes, plan, buffered, host, time_now_unix_micros() / 1000000, parent)
+        case None:
+            if plan.selection.artifact.length > BOUNDED_HTTP_BODY_LIMIT_V1:
+                return download_stage_registry_archive_v1(plan, host, limits, parent)
+            val bytes = _download_registry_install_archive(plan, timeout_ms)?
+            val ceiling = package_buffered_archive_limits().expanded_bytes
+            val expanded = if limits.expanded_bytes < ceiling: limits.expanded_bytes else: ceiling
+            val buffered = PackageArchiveLimits(compressed_bytes: BOUNDED_HTTP_BODY_LIMIT_V1,
+                expanded_bytes: expanded, files: limits.files)
+            stage_registry_install_plan(bytes, plan, buffered, host, time_now_unix_micros() / 1000000, parent)
+
+fn _download_registry_install_archive(plan: PackageRegistryInstallPlan, timeout_ms: i64) -> Result<[u8], text>:
+    val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
+    val target = resolve_registry_artifact_target(endpoint)?
+    fetch_selected_package_archive(target, plan.selection, timeout_ms)
+
+fn _require_registry_apply_preflight(plan: PackageRegistryInstallPlan, host: PackageArchiveHost, now: i64) -> Result<(), text>:
+    val prior = plan.policy_context
+    if now < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    require_package_variant_host(plan.selection.artifact.variant, host)?
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
+    require_registry_install_policy(plan.selection, current)

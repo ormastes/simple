@@ -1,0 +1,1153 @@
+name: macOS arm64 P4 Debug-Spy & Release CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: "RC release tag with darwin-arm64 assets (empty = newest rc-* tag)"
+        required: false
+        default: ""
+        type: string
+      phase_mode:
+        description: "Phase 4 execution mode"
+        required: false
+        default: "chained"
+        type: choice
+        options:
+          - chained
+          - p4a_only
+          - p4b_only
+          - single_job_p4
+      threads:
+        description: "Parallel worker threads for P4 shard builds"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+      build_p3_first:
+        description: "Build HEAD P3a->P3b from RC before P4 when RC lacks Darwin XRay / Stage4 shared support"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - 'release/**'
+    paths:
+      - '.github/workflows/macos-arm64-p4-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-p4-ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-rc:
+    name: resolve darwin-arm64 RC
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      rc_tag: ${{ steps.resolve.outputs.rc_tag }}
+      qualified: ${{ steps.resolve.outputs.qualified }}
+      need_p3: ${{ steps.resolve.outputs.need_p3 }}
+      run_p4: ${{ steps.resolve.outputs.run_p4 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM and bounded-process tools (macOS)
+        run: |
+          set -euo pipefail
+          brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          [ -n "$llvm_prefix" ] && [ -d "$llvm_prefix" ] || { echo "ERROR: missing Homebrew LLVM prefix" >&2; exit 1; }
+          [ -n "$hb_prefix" ] && [ -d "$hb_prefix" ] || { echo "ERROR: missing Homebrew prefix" >&2; exit 1; }
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "ERROR: missing macOS SDKROOT" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "ERROR: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          command -v gtimeout
+
+      - name: Resolve, verify sha256, and probe darwin-arm64 RC
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag || '' }}
+          INPUT_BUILD_P3_FIRST: ${{ inputs.build_p3_first == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/rc-resolve"
+          rm -rf "$rc_dir"
+          mkdir -p "$rc_dir/archive" "$rc_dir/extract"
+
+          if [ -n "$INPUT_RC_TAG" ]; then
+            candidate_tags="$INPUT_RC_TAG"
+          else
+            gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName > "$rc_dir/releases.json"
+            candidate_tags=$(python3 - "$rc_dir/releases.json" <<'PY'
+          import json, re, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          matched = []
+          for item in data:
+              tag = item.get("tagName", "")
+              m = re.match(r"^rc-1\.0\.0-rc\.([0-9]+)$", tag)
+              if m:
+                  matched.append((int(m.group(1)), tag))
+          matched.sort(key=lambda pair: pair[0], reverse=True)
+          for _, tag in matched:
+              print(tag)
+          PY
+          )
+          fi
+
+          selected_tag=""
+          archive_file=""
+          sha_file=""
+          for tag in $candidate_tags; do
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$rc_dir/assets.txt" 2>/dev/null; then
+              continue
+            fi
+            [ -s "$rc_dir/assets.txt" ] || continue
+            rm -rf "$rc_dir/archive"/*
+            if grep -Eq '^simple-[0-9].*-darwin-arm64\.tar\.gz$' "$rc_dir/assets.txt"; then
+              pat='simple-[0-9]*-darwin-arm64.tar.gz'
+              sha_pat='simple-[0-9]*-darwin-arm64.tar.gz.sha256'
+            elif grep -Eq '^simple-bootstrap-.*-darwin-arm64\.spk$' "$rc_dir/assets.txt"; then
+              pat='simple-bootstrap-*-darwin-arm64.spk'
+              sha_pat='simple-bootstrap-*-darwin-arm64.spk.sha256'
+            else
+              continue
+            fi
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$pat" --pattern "$sha_pat" -D "$rc_dir/archive" || continue
+            archive_file=$(find "$rc_dir/archive" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.spk' \) | sort | head -n 1 || true)
+            sha_file=""
+            if [ -n "$archive_file" ] && [ -f "${archive_file}.sha256" ]; then
+              sha_file="${archive_file}.sha256"
+            fi
+            if [ -n "$archive_file" ] && [ -n "$sha_file" ]; then
+              expected_sha=$(awk '{print $1; exit}' "$sha_file")
+              actual_sha=$(shasum -a 256 "$archive_file" | awk '{print $1}')
+              if [ -z "$expected_sha" ] || [ "$expected_sha" != "$actual_sha" ]; then
+                echo "ERROR: SHA-256 mismatch for $archive_file (expected='$expected_sha' actual='$actual_sha')" >&2
+                exit 1
+              fi
+              selected_tag="$tag"
+              break
+            fi
+          done
+
+          if [ -z "$selected_tag" ] || [ -z "$archive_file" ]; then
+            echo "ERROR: no verified darwin-arm64 RC release asset found (requested='${INPUT_RC_TAG:-auto}')" >&2
+            exit 1
+          fi
+
+          tar -xzf "$archive_file" -C "$rc_dir/extract"
+          rc_bin=""
+          for rel_cand in "bin/simple-bootstrap" "bin/simple-runtime" "bin/simple"; do
+            found=$(find "$rc_dir/extract" -maxdepth 3 -path "*/$rel_cand" -type f | head -n 1 || true)
+            if [ -n "$found" ]; then
+              rc_bin="$found"
+              break
+            fi
+          done
+          if [ -z "$rc_bin" ]; then
+            echo "ERROR: no bin/{simple-bootstrap,simple-runtime,simple} inside $archive_file" >&2
+            find "$rc_dir/extract" -maxdepth 3 >&2
+            exit 1
+          fi
+
+          rc_root=$(CDPATH= cd -- "$(dirname -- "$rc_bin")/.." && pwd -P)
+          chmod +x "$rc_root/bin/"* 2>/dev/null || chmod +x "$rc_bin"
+
+          rc_runtime_dir=""
+          for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+            if [ -f "$cand_rt/libsimple_compiler_backfill.a" ] && [ -f "$cand_rt/libsimple_runtime.a" ]; then
+              rc_runtime_dir="$cand_rt"
+              break
+            fi
+          done
+          if [ -z "$rc_runtime_dir" ]; then
+            for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+              if [ -f "$cand_rt/libsimple_compiler_backfill.a" ]; then
+                rc_runtime_dir="$cand_rt"
+                break
+              fi
+            done
+          fi
+          runtime_ok=false
+          if [ -n "$rc_runtime_dir" ] && [ -f "$rc_runtime_dir/libsimple_compiler_backfill.a" ]; then
+            runtime_ok=true
+          fi
+          if [ -f "$rc_root/PROVENANCE.sdn" ]; then
+            cat "$rc_root/PROVENANCE.sdn"
+          fi
+
+          version_ok=false
+          set +e
+          "$rc_bin" --version >"$RUNNER_TEMP/rc-version.log" 2>&1
+          ver_rc=$?
+          set -e
+          if [ "$ver_rc" -eq 0 ]; then
+            version_ok=true
+            cat "$RUNNER_TEMP/rc-version.log"
+          else
+            echo "RC binary failed --version (exit $ver_rc):"
+            cat "$RUNNER_TEMP/rc-version.log" || true
+          fi
+
+          set --
+          if [ -n "$rc_runtime_dir" ]; then
+            set -- --runtime-path "$rc_runtime_dir"
+          fi
+
+          clean_path="$LLVM_PREFIX/bin:$HOMEBREW_PREFIX/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          clean_tmp="$RUNNER_TEMP/simple-tmp"
+          mkdir -p "$clean_tmp"
+
+          xray_ok=false
+          if [ "$version_ok" = "true" ]; then
+            set +e
+            env -i \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LOGNAME="${LOGNAME:-${USER:-runner}}" \
+              SHELL="${SHELL:-/bin/bash}" \
+              PATH="$clean_path" \
+              LANG="en_US.UTF-8" \
+              LC_ALL="en_US.UTF-8" \
+              TMPDIR="$clean_tmp" \
+              SDKROOT="$SDKROOT" \
+              MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+              LLVM_PREFIX="$LLVM_PREFIX" \
+              HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+              SIMPLE_LIB="$GITHUB_WORKSPACE/src" \
+              SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+              SIMPLE_SHARD_MEM_CLAMP="1" \
+              SIMPLE_MIR_SHARD_COUNT="64" \
+              SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+              SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+              SIMPLE_PARSE_SHARD_MAX="1" \
+              SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+              SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+              SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="1" \
+              "$rc_bin" native-build \
+                --target aarch64-apple-darwin \
+                --backend llvm \
+                --xray \
+                --runtime-bundle core-c-bootstrap \
+                "$@" \
+                --mode one-binary \
+                --threads 1 \
+                --cache-dir "$RUNNER_TEMP/rc-xray-cache" \
+                test/04_smoke/bootstrap_hello_world.spl \
+                -o "$RUNNER_TEMP/rc-xray-probe" >"$RUNNER_TEMP/rc-xray-probe.log" 2>&1
+            xray_rc=$?
+            set -e
+            if [ "$xray_rc" -eq 0 ] && [ -f "$RUNNER_TEMP/rc-xray-probe" ]; then
+              nm "$RUNNER_TEMP/rc-xray-probe" > "$RUNNER_TEMP/rc-xray-probe.nm"
+              otool -l "$RUNNER_TEMP/rc-xray-probe" > "$RUNNER_TEMP/rc-xray-probe.otool"
+              if grep -Eq '(___simple_darwin_xray_edge_v1|___simple_darwin_xray_host_edge_v1)' "$RUNNER_TEMP/rc-xray-probe.nm" && \
+                 grep -Fq "__xray_fn_slots" "$RUNNER_TEMP/rc-xray-probe.otool"; then
+                xray_ok=true
+              fi
+            else
+              echo "Darwin --xray probe failed (exit $xray_rc):"
+              tail -n 20 "$RUNNER_TEMP/rc-xray-probe.log" || true
+            fi
+          fi
+
+          stage4_shared_ok=false
+          if [ "$version_ok" = "true" ] && [ "$xray_ok" = "true" ]; then
+            set +e
+            env -i \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LOGNAME="${LOGNAME:-${USER:-runner}}" \
+              SHELL="${SHELL:-/bin/bash}" \
+              PATH="$clean_path" \
+              LANG="en_US.UTF-8" \
+              LC_ALL="en_US.UTF-8" \
+              TMPDIR="$clean_tmp" \
+              SDKROOT="$SDKROOT" \
+              MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+              LLVM_PREFIX="$LLVM_PREFIX" \
+              HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+              SIMPLE_BOOTSTRAP_STAGE4="1" \
+              SIMPLE_LIB="$GITHUB_WORKSPACE/src" \
+              SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+              SIMPLE_SHARD_MEM_CLAMP="1" \
+              SIMPLE_MIR_SHARD_COUNT="64" \
+              SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+              SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+              SIMPLE_PARSE_SHARD_MAX="1" \
+              SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+              SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+              SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="1" \
+              SIMPLE_FILE_WORKERS="0" \
+              SIMPLE_HIR_SHARDING="1" \
+              SIMPLE_MIR_SHARDING="1" \
+              "$rc_bin" native-build \
+                --target aarch64-apple-darwin \
+                --backend llvm \
+                --runtime-bundle core-c-bootstrap \
+                "$@" \
+                --source src/compositions/kernel_llvm_cranelift \
+                --source src/compiler \
+                --source src/app \
+                --source src/lib \
+                --source src/plugins \
+                --entry-closure \
+                --emit-shared \
+                --entry src/plugins/backend_c/provider_entry.spl \
+                --threads 1 \
+                --cache-dir "$RUNNER_TEMP/rc-s4-shared-cache" \
+                -o "$RUNNER_TEMP/rc-s4-shared.dylib" >"$RUNNER_TEMP/rc-s4-shared.log" 2>&1
+            s4_shared_rc=$?
+            set -e
+            if [ "$s4_shared_rc" -eq 0 ] && [ -s "$RUNNER_TEMP/rc-s4-shared.dylib" ]; then
+              stage4_shared_ok=true
+            else
+              echo "Stage4 --emit-shared probe failed (exit $s4_shared_rc):"
+              tail -n 30 "$RUNNER_TEMP/rc-s4-shared.log" || true
+            fi
+          fi
+
+          stage4_roots_ok=false
+          if [ "$version_ok" = "true" ] && [ "$xray_ok" = "true" ] && [ "$stage4_shared_ok" = "true" ]; then
+            set +e
+            env -i \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LOGNAME="${LOGNAME:-${USER:-runner}}" \
+              SHELL="${SHELL:-/bin/bash}" \
+              PATH="$clean_path" \
+              LANG="en_US.UTF-8" \
+              LC_ALL="en_US.UTF-8" \
+              TMPDIR="$clean_tmp" \
+              SDKROOT="$SDKROOT" \
+              MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+              LLVM_PREFIX="$LLVM_PREFIX" \
+              HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+              SIMPLE_BOOTSTRAP_STAGE4="1" \
+              SIMPLE_BOOTSTRAP_WHOLE_PROGRAM="1" \
+              SIMPLE_LIB="$GITHUB_WORKSPACE/src" \
+              SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+              SIMPLE_SHARD_MEM_CLAMP="1" \
+              SIMPLE_MIR_SHARD_COUNT="64" \
+              SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+              SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+              SIMPLE_PARSE_SHARD_MAX="1" \
+              SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+              SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+              SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+              SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="1" \
+              "$rc_bin" native-build \
+                --target aarch64-apple-darwin \
+                --backend llvm \
+                --runtime-bundle core-c-bootstrap \
+                "$@" \
+                --mode one-binary \
+                --xray \
+                --xray-startup-consumer \
+                --clean \
+                --source src/compositions/kernel_llvm_cranelift \
+                --source src/compositions/cuda_disabled \
+                --source src/compositions/backends_host_only \
+                --source src/compiler \
+                --source src/app \
+                --source src/lib \
+                --source src/os \
+                --entry src/app/cli/main.spl \
+                --threads 1 \
+                --cache-dir "$RUNNER_TEMP/rc-s4-roots-cache" \
+                -o "$RUNNER_TEMP/rc-s4-roots" >"$RUNNER_TEMP/rc-s4-roots.log" 2>&1
+            set -e
+            if grep -Fq "XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only" "$RUNNER_TEMP/rc-s4-roots.log"; then
+              stage4_roots_ok=true
+            else
+              echo "Stage4 7-root positive probe failed:"
+              tail -n 30 "$RUNNER_TEMP/rc-s4-roots.log" || true
+            fi
+          fi
+
+          qualified=false
+          if [ "$version_ok" = "true" ] && [ "$runtime_ok" = "true" ] && [ "$xray_ok" = "true" ] && [ "$stage4_shared_ok" = "true" ] && [ "$stage4_roots_ok" = "true" ]; then
+            qualified=true
+          fi
+
+          need_p3=false
+          run_p4=true
+          if [ "$qualified" != "true" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+              run_p4=false
+              {
+                echo "### macOS arm64 P4 CI skipped"
+                echo ""
+                echo "- Selected RC \`$selected_tag\` is not qualified for direct P4 (\`version_ok=$version_ok\`, \`runtime_ok=$runtime_ok\`, \`xray_ok=$xray_ok\`, \`stage4_shared_ok=$stage4_shared_ok\`, \`stage4_roots_ok=$stage4_roots_ok\`)."
+                echo "- Publish a newer \`darwin-arm64\` RC with \`macos-15\` compatibility, \`libsimple_compiler_backfill.a\`, Darwin XRay, Stage4 \`--emit-shared\`, and Stage4 7-root support, or dispatch manually with \`build_p3_first=true\` (when \`version_ok=true\` and \`runtime_ok=true\`)."
+              } >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$version_ok" != "true" ] || [ "$runtime_ok" != "true" ]; then
+              echo "ERROR: RC $selected_tag cannot run macOS P4 (version_ok=$version_ok, runtime_ok=$runtime_ok; requires executable binary and libsimple_compiler_backfill.a). Specify a full darwin-arm64 RC release asset." >&2
+              exit 1
+            elif [ "$INPUT_BUILD_P3_FIRST" = "true" ]; then
+              need_p3=true
+            else
+              echo "ERROR: RC $selected_tag failed P4 qualification (version_ok=$version_ok, runtime_ok=$runtime_ok, xray_ok=$xray_ok, stage4_shared_ok=$stage4_shared_ok, stage4_roots_ok=$stage4_roots_ok). Re-run with build_p3_first=true or publish an updated darwin-arm64 RC." >&2
+              exit 1
+            fi
+          fi
+
+          echo "rc_tag=$selected_tag" >> "$GITHUB_OUTPUT"
+          echo "qualified=$qualified" >> "$GITHUB_OUTPUT"
+          echo "need_p3=$need_p3" >> "$GITHUB_OUTPUT"
+          echo "run_p4=$run_p4" >> "$GITHUB_OUTPUT"
+          echo "Resolved rc_tag=$selected_tag qualified=$qualified need_p3=$need_p3 run_p4=$run_p4 runtime_ok=$runtime_ok"
+
+  p3-bootstrap:
+    name: macos-arm64 P3a->P3b bootstrap
+    needs: resolve-rc
+    if: needs.resolve-rc.result == 'success' && needs.resolve-rc.outputs.need_p3 == 'true'
+    runs-on: macos-15
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select build threads
+        env:
+          INPUT_THREADS: ${{ inputs.threads || '1' }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_THREADS" in
+            1|2) ;;
+            *) echo "ERROR: threads must be 1 or 2, got '$INPUT_THREADS'" >&2; exit 2 ;;
+          esac
+          echo "THREADS=$INPUT_THREADS" >> "$GITHUB_ENV"
+
+      - name: Install LLVM and bounded-process tools (macOS)
+        run: |
+          set -euo pipefail
+          brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          [ -n "$llvm_prefix" ] && [ -d "$llvm_prefix" ] || { echo "ERROR: missing Homebrew LLVM prefix" >&2; exit 1; }
+          [ -n "$hb_prefix" ] && [ -d "$hb_prefix" ] || { echo "ERROR: missing Homebrew prefix" >&2; exit 1; }
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "ERROR: missing macOS SDKROOT" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "ERROR: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          command -v gtimeout
+
+      - name: Download and verify pinned darwin-arm64 RC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_RC_TAG: ${{ needs.resolve-rc.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/rc-payload"
+          rm -rf "$rc_dir"
+          mkdir -p "$rc_dir/archive" "$rc_dir/extract"
+          gh release view "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$rc_dir/assets.txt"
+          if grep -Eq '^simple-[0-9].*-darwin-arm64\.tar\.gz$' "$rc_dir/assets.txt"; then
+            pat='simple-[0-9]*-darwin-arm64.tar.gz'
+            sha_pat='simple-[0-9]*-darwin-arm64.tar.gz.sha256'
+          elif grep -Eq '^simple-bootstrap-.*-darwin-arm64\.spk$' "$rc_dir/assets.txt"; then
+            pat='simple-bootstrap-*-darwin-arm64.spk'
+            sha_pat='simple-bootstrap-*-darwin-arm64.spk.sha256'
+          else
+            echo "ERROR: no darwin-arm64 archive asset for $PINNED_RC_TAG" >&2
+            exit 1
+          fi
+          gh release download "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$pat" --pattern "$sha_pat" -D "$rc_dir/archive"
+          archive_file=$(find "$rc_dir/archive" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.spk' \) | sort | head -n 1 || true)
+          sha_file=""
+          if [ -n "$archive_file" ] && [ -f "${archive_file}.sha256" ]; then
+            sha_file="${archive_file}.sha256"
+          fi
+          [ -n "$archive_file" ] && [ -n "$sha_file" ] || { echo "ERROR: missing archive or sha256 for $PINNED_RC_TAG" >&2; exit 1; }
+          expected_sha=$(awk '{print $1; exit}' "$sha_file")
+          actual_sha=$(shasum -a 256 "$archive_file" | awk '{print $1}')
+          [ -n "$expected_sha" ] && [ "$expected_sha" = "$actual_sha" ] || {
+            echo "ERROR: SHA-256 mismatch for $archive_file" >&2
+            exit 1
+          }
+          tar -xzf "$archive_file" -C "$rc_dir/extract"
+          rc_bin=""
+          for rel_cand in "bin/simple-bootstrap" "bin/simple-runtime" "bin/simple"; do
+            found=$(find "$rc_dir/extract" -maxdepth 3 -path "*/$rel_cand" -type f | head -n 1 || true)
+            if [ -n "$found" ]; then rc_bin="$found"; break; fi
+          done
+          [ -n "$rc_bin" ] || { echo "ERROR: no RC binary in $archive_file" >&2; exit 1; }
+          rc_root=$(CDPATH= cd -- "$(dirname -- "$rc_bin")/.." && pwd -P)
+          chmod +x "$rc_root/bin/"* 2>/dev/null || chmod +x "$rc_bin"
+          rc_runtime_dir=""
+          for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+            if [ -f "$cand_rt/libsimple_compiler_backfill.a" ] && [ -f "$cand_rt/libsimple_runtime.a" ]; then
+              rc_runtime_dir="$cand_rt"; break
+            fi
+          done
+          if [ -z "$rc_runtime_dir" ]; then
+            for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+              if [ -f "$cand_rt/libsimple_compiler_backfill.a" ]; then rc_runtime_dir="$cand_rt"; break; fi
+            done
+          fi
+          [ -n "$rc_runtime_dir" ] && [ -f "$rc_runtime_dir/libsimple_compiler_backfill.a" ] || {
+            echo "ERROR: RC runtime directory with libsimple_compiler_backfill.a missing in $archive_file" >&2
+            exit 1
+          }
+          echo "RC_BIN=$rc_bin" >> "$GITHUB_ENV"
+          echo "RC_RUNTIME_DIR=$rc_runtime_dir" >> "$GITHUB_ENV"
+
+      - name: Build HEAD Phase 3a->3b compiler
+        run: |
+          set -euo pipefail
+          set --
+          if [ -n "${RC_RUNTIME_DIR:-}" ]; then
+            set -- --runtime-path="$RC_RUNTIME_DIR"
+          fi
+          clean_path="$LLVM_PREFIX/bin:$HOMEBREW_PREFIX/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          clean_tmp="$RUNNER_TEMP/simple-tmp"
+          mkdir -p "$clean_tmp"
+          env -i \
+            HOME="$HOME" \
+            USER="${USER:-runner}" \
+            LOGNAME="${LOGNAME:-${USER:-runner}}" \
+            SHELL="${SHELL:-/bin/bash}" \
+            PATH="$clean_path" \
+            LANG="en_US.UTF-8" \
+            LC_ALL="en_US.UTF-8" \
+            TMPDIR="$clean_tmp" \
+            SDKROOT="$SDKROOT" \
+            MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            LLVM_PREFIX="$LLVM_PREFIX" \
+            HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+            SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+            SIMPLE_SHARD_MEM_CLAMP="1" \
+            SIMPLE_MIR_SHARD_COUNT="64" \
+            SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+            SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+            SIMPLE_PARSE_SHARD_MAX="1" \
+            SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+            SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+            SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="$THREADS" \
+            sh scripts/bootstrap/build-phase3-phase4.shs \
+              --phase=p3 \
+              --p2-bin="$RC_BIN" \
+              "$@" \
+              --build-root="$RUNNER_TEMP/macos-p3" \
+              --compile-mode=shard \
+              --threads="$THREADS" \
+              --non-interactive
+          p3b_bin="$RUNNER_TEMP/macos-p3/phase3-b/simple"
+          [ -x "$p3b_bin" ] || { echo "ERROR: missing $p3b_bin" >&2; exit 1; }
+          "$p3b_bin" --version
+
+      - name: Stage P3b binary and logs
+        if: always()
+        run: |
+          set -euo pipefail
+          stage_root="$GITHUB_WORKSPACE/build/macos-p3-stage"
+          rm -rf "$stage_root"
+          mkdir -p "$stage_root/phase3-b" "$stage_root/logs"
+          if [ -x "$RUNNER_TEMP/macos-p3/phase3-b/simple" ]; then
+            cp "$RUNNER_TEMP/macos-p3/phase3-b/simple" "$stage_root/phase3-b/"
+          fi
+          if [ -d "$RUNNER_TEMP/macos-p3/phase3-b/lib" ]; then
+            cp -R "$RUNNER_TEMP/macos-p3/phase3-b/lib" "$stage_root/phase3-b/"
+          fi
+          if [ -d "$RUNNER_TEMP/macos-p3/logs" ]; then
+            cp -R "$RUNNER_TEMP/macos-p3/logs/"* "$stage_root/logs/" 2>/dev/null || true
+          fi
+
+      - name: Upload P3b compiler artifact
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p3b-${{ github.run_id }}
+          path: build/macos-p3-stage/phase3-b
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload P3 build logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p3-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/macos-p3-stage/logs
+          retention-days: 7
+          if-no-files-found: warn
+
+  p4a-debug-spy:
+    name: macos-arm64 P4a debug+xray
+    needs: [resolve-rc, p3-bootstrap]
+    if: >-
+      !cancelled() &&
+      needs.resolve-rc.result == 'success' &&
+      needs.resolve-rc.outputs.run_p4 == 'true' &&
+      (needs.resolve-rc.outputs.need_p3 != 'true' || needs.p3-bootstrap.result == 'success') &&
+      (github.event_name != 'workflow_dispatch' || inputs.phase_mode != 'p4b_only')
+    runs-on: macos-15
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select build threads and target phase
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PHASE_MODE: ${{ inputs.phase_mode || 'chained' }}
+          INPUT_THREADS: ${{ inputs.threads || '1' }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_THREADS" in
+            1|2) ;;
+            *) echo "ERROR: threads must be 1 or 2, got '$INPUT_THREADS'" >&2; exit 2 ;;
+          esac
+          target_phase="p4a"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PHASE_MODE" = "single_job_p4" ]; then
+            target_phase="p4"
+          fi
+          echo "THREADS=$INPUT_THREADS" >> "$GITHUB_ENV"
+          echo "TARGET_PHASE=$target_phase" >> "$GITHUB_ENV"
+
+      - name: Install LLVM and bounded-process tools (macOS)
+        run: |
+          set -euo pipefail
+          brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          [ -n "$llvm_prefix" ] && [ -d "$llvm_prefix" ] || { echo "ERROR: missing Homebrew LLVM prefix" >&2; exit 1; }
+          [ -n "$hb_prefix" ] && [ -d "$hb_prefix" ] || { echo "ERROR: missing Homebrew prefix" >&2; exit 1; }
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "ERROR: missing macOS SDKROOT" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "ERROR: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          command -v gtimeout
+
+      - name: Download and verify pinned darwin-arm64 RC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_RC_TAG: ${{ needs.resolve-rc.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/rc-payload"
+          rm -rf "$rc_dir"
+          mkdir -p "$rc_dir/archive" "$rc_dir/extract"
+          gh release view "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$rc_dir/assets.txt"
+          if grep -Eq '^simple-[0-9].*-darwin-arm64\.tar\.gz$' "$rc_dir/assets.txt"; then
+            pat='simple-[0-9]*-darwin-arm64.tar.gz'
+            sha_pat='simple-[0-9]*-darwin-arm64.tar.gz.sha256'
+          elif grep -Eq '^simple-bootstrap-.*-darwin-arm64\.spk$' "$rc_dir/assets.txt"; then
+            pat='simple-bootstrap-*-darwin-arm64.spk'
+            sha_pat='simple-bootstrap-*-darwin-arm64.spk.sha256'
+          else
+            echo "ERROR: no darwin-arm64 archive asset for $PINNED_RC_TAG" >&2
+            exit 1
+          fi
+          gh release download "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$pat" --pattern "$sha_pat" -D "$rc_dir/archive"
+          archive_file=$(find "$rc_dir/archive" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.spk' \) | sort | head -n 1 || true)
+          sha_file=""
+          if [ -n "$archive_file" ] && [ -f "${archive_file}.sha256" ]; then
+            sha_file="${archive_file}.sha256"
+          fi
+          [ -n "$archive_file" ] && [ -n "$sha_file" ] || { echo "ERROR: missing archive or sha256 for $PINNED_RC_TAG" >&2; exit 1; }
+          expected_sha=$(awk '{print $1; exit}' "$sha_file")
+          actual_sha=$(shasum -a 256 "$archive_file" | awk '{print $1}')
+          [ -n "$expected_sha" ] && [ "$expected_sha" = "$actual_sha" ] || {
+            echo "ERROR: SHA-256 mismatch for $archive_file" >&2
+            exit 1
+          }
+          tar -xzf "$archive_file" -C "$rc_dir/extract"
+          rc_bin=""
+          for rel_cand in "bin/simple-bootstrap" "bin/simple-runtime" "bin/simple"; do
+            found=$(find "$rc_dir/extract" -maxdepth 3 -path "*/$rel_cand" -type f | head -n 1 || true)
+            if [ -n "$found" ]; then rc_bin="$found"; break; fi
+          done
+          [ -n "$rc_bin" ] || { echo "ERROR: no RC binary in $archive_file" >&2; exit 1; }
+          rc_root=$(CDPATH= cd -- "$(dirname -- "$rc_bin")/.." && pwd -P)
+          chmod +x "$rc_root/bin/"* 2>/dev/null || chmod +x "$rc_bin"
+          rc_runtime_dir=""
+          for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+            if [ -f "$cand_rt/libsimple_compiler_backfill.a" ] && [ -f "$cand_rt/libsimple_runtime.a" ]; then
+              rc_runtime_dir="$cand_rt"; break
+            fi
+          done
+          if [ -z "$rc_runtime_dir" ]; then
+            for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+              if [ -f "$cand_rt/libsimple_compiler_backfill.a" ]; then rc_runtime_dir="$cand_rt"; break; fi
+            done
+          fi
+          [ -n "$rc_runtime_dir" ] && [ -f "$rc_runtime_dir/libsimple_compiler_backfill.a" ] || {
+            echo "ERROR: RC runtime directory with libsimple_compiler_backfill.a missing in $archive_file" >&2
+            exit 1
+          }
+          echo "RC_BIN=$rc_bin" >> "$GITHUB_ENV"
+          echo "RC_RUNTIME_DIR=$rc_runtime_dir" >> "$GITHUB_ENV"
+
+      - name: Download bootstrapped P3b compiler (when built in job 1)
+        if: needs.resolve-rc.outputs.need_p3 == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64-p3b-${{ github.run_id }}
+          path: ${{ runner.temp }}/macos-p3/phase3-b
+
+      - name: Select P3b producer binary
+        env:
+          NEED_P3: ${{ needs.resolve-rc.outputs.need_p3 }}
+        run: |
+          set -euo pipefail
+          if [ "$NEED_P3" = "true" ]; then
+            p3b_bin="$RUNNER_TEMP/macos-p3/phase3-b/simple"
+            chmod +x "$p3b_bin"
+          else
+            p3b_bin="$RC_BIN"
+          fi
+          [ -x "$p3b_bin" ] || { echo "ERROR: P3b producer missing: $p3b_bin" >&2; exit 1; }
+          "$p3b_bin" --version
+          echo "P3B_BIN=$p3b_bin" >> "$GITHUB_ENV"
+
+      - name: Build Phase 4a debug+xray (or single-job Phase 4)
+        run: |
+          set -euo pipefail
+          set --
+          if [ -n "${RC_RUNTIME_DIR:-}" ]; then
+            set -- --runtime-path="$RC_RUNTIME_DIR"
+          fi
+          clean_path="$LLVM_PREFIX/bin:$HOMEBREW_PREFIX/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          clean_tmp="$RUNNER_TEMP/simple-tmp"
+          mkdir -p "$clean_tmp"
+          env -i \
+            HOME="$HOME" \
+            USER="${USER:-runner}" \
+            LOGNAME="${LOGNAME:-${USER:-runner}}" \
+            SHELL="${SHELL:-/bin/bash}" \
+            PATH="$clean_path" \
+            LANG="en_US.UTF-8" \
+            LC_ALL="en_US.UTF-8" \
+            TMPDIR="$clean_tmp" \
+            SDKROOT="$SDKROOT" \
+            MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            LLVM_PREFIX="$LLVM_PREFIX" \
+            HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+            SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+            SIMPLE_SHARD_MEM_CLAMP="1" \
+            SIMPLE_MIR_SHARD_COUNT="64" \
+            SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+            SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+            SIMPLE_PARSE_SHARD_MAX="1" \
+            SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+            SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+            SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="$THREADS" \
+            sh scripts/bootstrap/build-phase3-phase4.shs \
+              --phase="$TARGET_PHASE" \
+              --p3b-bin="$P3B_BIN" \
+              "$@" \
+              --build-root="$RUNNER_TEMP/macos-p4" \
+              --compile-mode=shard \
+              --threads="$THREADS" \
+              --non-interactive
+
+      - name: Verify P4a debug+xray artifacts
+        run: |
+          set -euo pipefail
+          p4_dir="$RUNNER_TEMP/macos-p4/p4-from-p3b"
+          dbg_bin="$p4_dir/bin/simple-debug"
+          sanity_file="$p4_dir/p4a-sanity.status"
+          [ -x "$dbg_bin" ] || { echo "ERROR: missing executable $dbg_bin" >&2; exit 1; }
+          "$dbg_bin" --version
+          [ -f "$sanity_file" ] || { echo "ERROR: missing $sanity_file" >&2; exit 1; }
+          sanity=$(tr -d '[:space:]' < "$sanity_file")
+          [ "$sanity" = "PASS" ] || { echo "ERROR: P4a sanity status expected PASS, got '$sanity'" >&2; exit 1; }
+          nm "$dbg_bin" > "$RUNNER_TEMP/p4a-dbg.nm"
+          grep -Eq '(___simple_darwin_xray_edge_v1|___simple_darwin_xray_host_edge_v1)' "$RUNNER_TEMP/p4a-dbg.nm" || {
+            echo "ERROR: $dbg_bin missing Darwin XRay edge symbol" >&2
+            exit 1
+          }
+          otool -l "$dbg_bin" > "$RUNNER_TEMP/p4a-dbg.otool"
+          grep -Fq "__xray_fn_slots" "$RUNNER_TEMP/p4a-dbg.otool" || {
+            echo "ERROR: $dbg_bin missing __xray_fn_slots Mach-O section" >&2
+            exit 1
+          }
+          if [ "$TARGET_PHASE" = "p4" ]; then
+            rel_bin="$p4_dir/bin/simple"
+            [ -x "$rel_bin" ] || { echo "ERROR: missing executable $rel_bin" >&2; exit 1; }
+            "$rel_bin" --version
+            for tool in simple_test_runner simple_build_runner simple_mcp_server simple_lsp_mcp_server; do
+              [ -x "$p4_dir/essentials/$tool" ] && [ -s "$p4_dir/essentials/$tool" ] || {
+                echo "ERROR: missing Stage-5 tool $p4_dir/essentials/$tool" >&2
+                exit 1
+              }
+            done
+            nm "$rel_bin" > "$RUNNER_TEMP/p4-rel.nm"
+            if grep -Eq '(___simple_darwin_xray_edge_v1|___simple_darwin_xray_host_edge_v1|___xray_set_handler|_simple_xray_darwin_)' "$RUNNER_TEMP/p4-rel.nm"; then
+              echo "ERROR: release binary $rel_bin unexpectedly contains Darwin XRay runtime symbols" >&2
+              exit 1
+            fi
+            otool -l "$rel_bin" > "$RUNNER_TEMP/p4-rel.otool"
+            if grep -Fq "__xray_fn_slots" "$RUNNER_TEMP/p4-rel.otool"; then
+              echo "ERROR: release binary $rel_bin unexpectedly contains __xray_fn_slots section" >&2
+              exit 1
+            fi
+            cat > "$RUNNER_TEMP/neg_fail_spec.spl" <<'SPEC'
+          use std.spec
+
+          describe "negative control":
+              it "fails as expected":
+                  expect(1).to_equal(2)
+          SPEC
+            if SIMPLE_LIB=src SIMPLE_BINARY="$rel_bin" "$p4_dir/essentials/simple_test_runner" "$RUNNER_TEMP/neg_fail_spec.spl" --mode=interpreter; then
+              echo "ERROR: negative control failing spec unexpectedly passed" >&2
+              exit 1
+            fi
+            SIMPLE_LIB=src SIMPLE_BINARY="$rel_bin" "$p4_dir/essentials/simple_test_runner" test/01_unit/app/cli/bootstrap_focused_native_build_spec.spl --mode=interpreter
+          fi
+
+      - name: Stage P4a artifacts and logs
+        if: always()
+        run: |
+          set -euo pipefail
+          stage_root="$GITHUB_WORKSPACE/build/macos-p4a-stage"
+          rm -rf "$stage_root"
+          mkdir -p "$stage_root/p4-from-p3b" "$stage_root/logs"
+          p4_dir="$RUNNER_TEMP/macos-p4/p4-from-p3b"
+          if [ -f "$p4_dir/p4a-sanity.status" ]; then
+            cp "$p4_dir/p4a-sanity.status" "$stage_root/p4-from-p3b/"
+          fi
+          if [ -d "$p4_dir/bin" ]; then
+            cp -R "$p4_dir/bin" "$stage_root/p4-from-p3b/"
+            chmod +x "$stage_root/p4-from-p3b/bin/"* 2>/dev/null || true
+          fi
+          if [ -d "$p4_dir/essentials" ]; then
+            cp -R "$p4_dir/essentials" "$stage_root/p4-from-p3b/"
+            chmod +x "$stage_root/p4-from-p3b/essentials/"* 2>/dev/null || true
+          fi
+          if [ -d "$RUNNER_TEMP/macos-p4/logs" ]; then
+            cp -R "$RUNNER_TEMP/macos-p4/logs/"* "$stage_root/logs/" 2>/dev/null || true
+          fi
+
+      - name: Upload P4a debug+xray artifact
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p4a-debug-spy-${{ github.run_id }}
+          path: build/macos-p4a-stage/p4-from-p3b
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload P4a build logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p4a-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/macos-p4a-stage/logs
+          retention-days: 7
+          if-no-files-found: warn
+
+  p4b-release:
+    name: macos-arm64 P4b release
+    needs: [resolve-rc, p3-bootstrap, p4a-debug-spy]
+    if: >-
+      !cancelled() &&
+      needs.resolve-rc.result == 'success' &&
+      needs.resolve-rc.outputs.run_p4 == 'true' &&
+      (needs.resolve-rc.outputs.need_p3 != 'true' || needs.p3-bootstrap.result == 'success') &&
+      (github.event_name != 'workflow_dispatch' || inputs.phase_mode == 'chained' || inputs.phase_mode == 'p4b_only') &&
+      ((github.event_name == 'workflow_dispatch' && inputs.phase_mode == 'p4b_only') || needs.p4a-debug-spy.result == 'success')
+    runs-on: macos-15
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select build threads and P4a handoff requirement
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PHASE_MODE: ${{ inputs.phase_mode || 'chained' }}
+          INPUT_THREADS: ${{ inputs.threads || '1' }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_THREADS" in
+            1|2) ;;
+            *) echo "ERROR: threads must be 1 or 2, got '$INPUT_THREADS'" >&2; exit 2 ;;
+          esac
+          echo "THREADS=$INPUT_THREADS" >> "$GITHUB_ENV"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PHASE_MODE" = "p4b_only" ]; then
+            mkdir -p "$RUNNER_TEMP/macos-p4/p4-from-p3b"
+            printf 'PASS\n' > "$RUNNER_TEMP/macos-p4/p4-from-p3b/p4a-sanity.status"
+          fi
+
+      - name: Download P4a debug+xray sanity handoff
+        if: github.event_name != 'workflow_dispatch' || inputs.phase_mode != 'p4b_only'
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64-p4a-debug-spy-${{ github.run_id }}
+          path: ${{ runner.temp }}/macos-p4/p4-from-p3b
+
+      - name: Install LLVM and bounded-process tools (macOS)
+        run: |
+          set -euo pipefail
+          brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          [ -n "$llvm_prefix" ] && [ -d "$llvm_prefix" ] || { echo "ERROR: missing Homebrew LLVM prefix" >&2; exit 1; }
+          [ -n "$hb_prefix" ] && [ -d "$hb_prefix" ] || { echo "ERROR: missing Homebrew prefix" >&2; exit 1; }
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "ERROR: missing macOS SDKROOT" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "ERROR: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          command -v gtimeout
+
+      - name: Download and verify pinned darwin-arm64 RC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_RC_TAG: ${{ needs.resolve-rc.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/rc-payload"
+          rm -rf "$rc_dir"
+          mkdir -p "$rc_dir/archive" "$rc_dir/extract"
+          gh release view "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$rc_dir/assets.txt"
+          if grep -Eq '^simple-[0-9].*-darwin-arm64\.tar\.gz$' "$rc_dir/assets.txt"; then
+            pat='simple-[0-9]*-darwin-arm64.tar.gz'
+            sha_pat='simple-[0-9]*-darwin-arm64.tar.gz.sha256'
+          elif grep -Eq '^simple-bootstrap-.*-darwin-arm64\.spk$' "$rc_dir/assets.txt"; then
+            pat='simple-bootstrap-*-darwin-arm64.spk'
+            sha_pat='simple-bootstrap-*-darwin-arm64.spk.sha256'
+          else
+            echo "ERROR: no darwin-arm64 archive asset for $PINNED_RC_TAG" >&2
+            exit 1
+          fi
+          gh release download "$PINNED_RC_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$pat" --pattern "$sha_pat" -D "$rc_dir/archive"
+          archive_file=$(find "$rc_dir/archive" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.spk' \) | sort | head -n 1 || true)
+          sha_file=""
+          if [ -n "$archive_file" ] && [ -f "${archive_file}.sha256" ]; then
+            sha_file="${archive_file}.sha256"
+          fi
+          [ -n "$archive_file" ] && [ -n "$sha_file" ] || { echo "ERROR: missing archive or sha256 for $PINNED_RC_TAG" >&2; exit 1; }
+          expected_sha=$(awk '{print $1; exit}' "$sha_file")
+          actual_sha=$(shasum -a 256 "$archive_file" | awk '{print $1}')
+          [ -n "$expected_sha" ] && [ "$expected_sha" = "$actual_sha" ] || {
+            echo "ERROR: SHA-256 mismatch for $archive_file" >&2
+            exit 1
+          }
+          tar -xzf "$archive_file" -C "$rc_dir/extract"
+          rc_bin=""
+          for rel_cand in "bin/simple-bootstrap" "bin/simple-runtime" "bin/simple"; do
+            found=$(find "$rc_dir/extract" -maxdepth 3 -path "*/$rel_cand" -type f | head -n 1 || true)
+            if [ -n "$found" ]; then rc_bin="$found"; break; fi
+          done
+          [ -n "$rc_bin" ] || { echo "ERROR: no RC binary in $archive_file" >&2; exit 1; }
+          rc_root=$(CDPATH= cd -- "$(dirname -- "$rc_bin")/.." && pwd -P)
+          chmod +x "$rc_root/bin/"* 2>/dev/null || chmod +x "$rc_bin"
+          rc_runtime_dir=""
+          for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+            if [ -f "$cand_rt/libsimple_compiler_backfill.a" ] && [ -f "$cand_rt/libsimple_runtime.a" ]; then
+              rc_runtime_dir="$cand_rt"; break
+            fi
+          done
+          if [ -z "$rc_runtime_dir" ]; then
+            for cand_rt in "$rc_root/runtime-artifacts" "$rc_root/runtime-artifacts/deps" "$rc_root/lib"; do
+              if [ -f "$cand_rt/libsimple_compiler_backfill.a" ]; then rc_runtime_dir="$cand_rt"; break; fi
+            done
+          fi
+          [ -n "$rc_runtime_dir" ] && [ -f "$rc_runtime_dir/libsimple_compiler_backfill.a" ] || {
+            echo "ERROR: RC runtime directory with libsimple_compiler_backfill.a missing in $archive_file" >&2
+            exit 1
+          }
+          echo "RC_BIN=$rc_bin" >> "$GITHUB_ENV"
+          echo "RC_RUNTIME_DIR=$rc_runtime_dir" >> "$GITHUB_ENV"
+
+      - name: Download bootstrapped P3b compiler (when built in job 1)
+        if: needs.resolve-rc.outputs.need_p3 == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64-p3b-${{ github.run_id }}
+          path: ${{ runner.temp }}/macos-p3/phase3-b
+
+      - name: Select P3b producer binary
+        env:
+          NEED_P3: ${{ needs.resolve-rc.outputs.need_p3 }}
+        run: |
+          set -euo pipefail
+          if [ "$NEED_P3" = "true" ]; then
+            p3b_bin="$RUNNER_TEMP/macos-p3/phase3-b/simple"
+            chmod +x "$p3b_bin"
+          else
+            p3b_bin="$RC_BIN"
+          fi
+          [ -x "$p3b_bin" ] || { echo "ERROR: P3b producer missing: $p3b_bin" >&2; exit 1; }
+          "$p3b_bin" --version
+          echo "P3B_BIN=$p3b_bin" >> "$GITHUB_ENV"
+
+      - name: Build Phase 4b release CLI and Stage-5 tools
+        run: |
+          set -euo pipefail
+          set --
+          if [ -n "${RC_RUNTIME_DIR:-}" ]; then
+            set -- --runtime-path="$RC_RUNTIME_DIR"
+          fi
+          clean_path="$LLVM_PREFIX/bin:$HOMEBREW_PREFIX/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          clean_tmp="$RUNNER_TEMP/simple-tmp"
+          mkdir -p "$clean_tmp"
+          env -i \
+            HOME="$HOME" \
+            USER="${USER:-runner}" \
+            LOGNAME="${LOGNAME:-${USER:-runner}}" \
+            SHELL="${SHELL:-/bin/bash}" \
+            PATH="$clean_path" \
+            LANG="en_US.UTF-8" \
+            LC_ALL="en_US.UTF-8" \
+            TMPDIR="$clean_tmp" \
+            SDKROOT="$SDKROOT" \
+            MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            LLVM_PREFIX="$LLVM_PREFIX" \
+            HOMEBREW_PREFIX="$HOMEBREW_PREFIX" \
+            SIMPLE_BUILD_MEMORY_RESERVE_BYTES="536870912" \
+            SIMPLE_SHARD_MEM_CLAMP="1" \
+            SIMPLE_MIR_SHARD_COUNT="64" \
+            SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
+            SIMPLE_STAGE3_STREAMING_SURFACES="1" \
+            SIMPLE_PARSE_SHARD_MAX="1" \
+            SIMPLE_PARSE_SHARD_WORKER_KB="1572864" \
+            SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
+            SIMPLE_HOST_WORKER_MEM_MIB="2048" \
+            SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS="$THREADS" \
+            sh scripts/bootstrap/build-phase3-phase4.shs \
+              --phase=p4b \
+              --p3b-bin="$P3B_BIN" \
+              "$@" \
+              --build-root="$RUNNER_TEMP/macos-p4" \
+              --compile-mode=shard \
+              --threads="$THREADS" \
+              --non-interactive
+
+      - name: Verify P4b release CLI, zero-xray, Stage-5 tools, and interpreter test gate
+        run: |
+          set -euo pipefail
+          p4_dir="$RUNNER_TEMP/macos-p4/p4-from-p3b"
+          rel_bin="$p4_dir/bin/simple"
+          [ -x "$rel_bin" ] || { echo "ERROR: missing executable $rel_bin" >&2; exit 1; }
+          "$rel_bin" --version
+          for tool in simple_test_runner simple_build_runner simple_mcp_server simple_lsp_mcp_server; do
+            [ -x "$p4_dir/essentials/$tool" ] && [ -s "$p4_dir/essentials/$tool" ] || {
+              echo "ERROR: missing Stage-5 tool $p4_dir/essentials/$tool" >&2
+              exit 1
+            }
+          done
+          nm "$rel_bin" > "$RUNNER_TEMP/p4b-rel.nm"
+          if grep -Eq '(___simple_darwin_xray_edge_v1|___simple_darwin_xray_host_edge_v1|___xray_set_handler|_simple_xray_darwin_)' "$RUNNER_TEMP/p4b-rel.nm"; then
+            echo "ERROR: release binary $rel_bin unexpectedly contains Darwin XRay runtime symbols" >&2
+            exit 1
+          fi
+          otool -l "$rel_bin" > "$RUNNER_TEMP/p4b-rel.otool"
+          if grep -Fq "__xray_fn_slots" "$RUNNER_TEMP/p4b-rel.otool"; then
+            echo "ERROR: release binary $rel_bin unexpectedly contains __xray_fn_slots section" >&2
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/neg_fail_spec.spl" <<'SPEC'
+          use std.spec
+
+          describe "negative control":
+              it "fails as expected":
+                  expect(1).to_equal(2)
+          SPEC
+          if SIMPLE_LIB=src SIMPLE_BINARY="$rel_bin" "$p4_dir/essentials/simple_test_runner" "$RUNNER_TEMP/neg_fail_spec.spl" --mode=interpreter; then
+            echo "ERROR: negative control failing spec unexpectedly passed" >&2
+            exit 1
+          fi
+          SIMPLE_LIB=src SIMPLE_BINARY="$rel_bin" "$p4_dir/essentials/simple_test_runner" test/01_unit/app/cli/bootstrap_focused_native_build_spec.spl --mode=interpreter
+
+      - name: Stage P4b artifacts and logs
+        if: always()
+        run: |
+          set -euo pipefail
+          stage_root="$GITHUB_WORKSPACE/build/macos-p4b-stage"
+          rm -rf "$stage_root"
+          mkdir -p "$stage_root/p4-from-p3b" "$stage_root/logs"
+          p4_dir="$RUNNER_TEMP/macos-p4/p4-from-p3b"
+          if [ -f "$p4_dir/p4a-sanity.status" ]; then
+            cp "$p4_dir/p4a-sanity.status" "$stage_root/p4-from-p3b/"
+          fi
+          if [ -d "$p4_dir/bin" ]; then
+            cp -R "$p4_dir/bin" "$stage_root/p4-from-p3b/"
+            chmod +x "$stage_root/p4-from-p3b/bin/"* 2>/dev/null || true
+          fi
+          if [ -d "$p4_dir/essentials" ]; then
+            cp -R "$p4_dir/essentials" "$stage_root/p4-from-p3b/"
+            chmod +x "$stage_root/p4-from-p3b/essentials/"* 2>/dev/null || true
+          fi
+          if [ -d "$RUNNER_TEMP/macos-p4/logs" ]; then
+            cp -R "$RUNNER_TEMP/macos-p4/logs/"* "$stage_root/logs/" 2>/dev/null || true
+          fi
+
+      - name: Upload P4b release artifact
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p4b-release-${{ github.run_id }}
+          path: build/macos-p4b-stage/p4-from-p3b
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload P4b build logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-p4b-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/macos-p4b-stage/logs
+          retention-days: 7
+          if-no-files-found: warn

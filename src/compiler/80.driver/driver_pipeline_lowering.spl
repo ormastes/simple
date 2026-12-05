@@ -24,8 +24,10 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_spec_v1, nat
     native_mir_shard_claim_cap_v1, native_mir_shard_claim_v1, native_mir_shard_lpt_order_v1,
     native_mir_shard_worker_order_v1, native_mir_shard_note_cursor_v1,
     native_mir_shard_publish_pass_v1}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_paths_from_env_v1}
-use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1, file_worker_inc_reuse_lookup_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_paths_from_env_v1,
+    native_file_worker_record_source_v1}
+use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1,
+    file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_excluded, hir_shard_claim_reason_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{native_mir_fork_at_claim_loop_v1, native_mir_fork_exit_v1,
     native_mir_fork_child_cap_v1, native_mir_fork_batch_v1, native_mir_fork_budget_cap_v1,
@@ -42,9 +44,9 @@ use std.io_runtime.{time_now_monotonic_ms, file_write}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.driver_phase_gates.{
     driver_source_entry_closure_enabled, driver_source_matches_entry,
-    driver_source_entry_request
+    driver_source_entry_request, bootstrap_entry_source_index
 }
-use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_collection_target_options}
+use compiler.driver.driver_mir_target.{driver_mir_target_context, driver_collection_target_options, driver_mir_frees_param_struct_copies, driver_mir_frees_returned_structs, driver_mir_frees_literal_object_locals}
 use compiler.driver.driver_mir_error_owner.{driver_trace_module_mir_errors,
     driver_mir_error_is_fatal_owned_v1}
 use compiler.driver.driver_bootstrap_mir_progress_v1.{
@@ -86,7 +88,7 @@ use compiler.driver.action_graph.scc_publication_ownership.{
 }
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.cache.package_module_index.{
-    package_module_index_read_current_v1
+    package_module_index_read_current_lockless_v1
 }
 use compiler.driver.smf.runtime_std_mir_emission_types_v1.{
     RuntimeStdMirModuleEmissionV1}
@@ -322,20 +324,30 @@ fn _format_mir_error(err: MirError) -> text:
 # mir_warm_names_dense_symbol_walk_hang_2026_10_24). Walk the real key set;
 # the one keys() array per module is the bounded price of state 0.
 fn driver_warm_mir_logical_names_v1(modules: Dict<text, HirModule>):
+    var seen_names: {text: bool} = {}
     for module_key in modules.keys():
         val module: HirModule = modules[module_key]
-        module_logical_name_cache_warm(module_key)
-        module_logical_name_cache_warm(module.name)
+        if not seen_names.contains_key(module_key):
+            seen_names[module_key] = true
+            module_logical_name_cache_warm(module_key)
+        if module.name != "" and not seen_names.contains_key(module.name):
+            seen_names[module.name] = true
+            module_logical_name_cache_warm(module.name)
         val raw_ids: [i64] = module.symbols.symbols.keys()
         var raw_index: i64 = 0
         while raw_index < raw_ids.len():
             val owner = module.symbols.symbol_defining_module_scalar_raw(raw_ids[raw_index])
-            if owner != "":
+            if owner != "" and not seen_names.contains_key(owner):
+                seen_names[owner] = true
                 module_logical_name_cache_warm(owner)
             raw_index = raw_index + 1
     var flat_index: i64 = 0
-    while flat_index < bootstrap_hir_module_count():
-        module_logical_name_cache_warm(bootstrap_hir_module_name_at(flat_index))
+    val flat_count = bootstrap_hir_module_count()
+    while flat_index < flat_count:
+        val flat_name = bootstrap_hir_module_name_at(flat_index)
+        if flat_name != "" and not seen_names.contains_key(flat_name):
+            seen_names[flat_name] = true
+            module_logical_name_cache_warm(flat_name)
         flat_index = flat_index + 1
 
 fn driver_trait_devirtualization_allowed_v1(
@@ -1056,7 +1068,7 @@ impl CompilerDriver:
             self.ctx.demand_compile_execution = Some(measured_execution_input)
         if self.ctx.demand_mir_admission.is_some() and
                 self.ctx.demand_dirty_modules.len() > 0:
-            val indexed = package_module_index_read_current_v1(
+            val indexed = package_module_index_read_current_lockless_v1(
                 machine_cache_root())
             val execution = self.ctx.demand_compile_execution!
             if (not indexed.valid or indexed.generation.is_none() or
@@ -1141,6 +1153,9 @@ impl CompilerDriver:
             log_bootstrap_flat_warning("mir:bootstrap_fixed")
             log_phase("aot:bootstrap_fixed:start module=app.cli.bootstrap_main functions={bootstrap_hir.functions.len()}")
             var bootstrap_lowering = MirLowering.new_for_target(bootstrap_hir.symbols, collection_target)
+            bootstrap_lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
+            bootstrap_lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
+            bootstrap_lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
             bootstrap_lowering.provider_session_requested_key = mir_provider_session_content_key_v1(self.ctx.mir_feed_modules)
             bootstrap_lowering.configure_mcdc_mode(_driver_mcdc_mir_mode(self.ctx), _driver_mcdc_budget(self.ctx, "mcdc_owner_bytes", 1048576), _driver_mcdc_budget(self.ctx, "mcdc_global_bytes", 67108864), self.ctx.config["mcdc_include"] ?? "", self.ctx.config["mcdc_exclude"] ?? "")
             # Stage3 (SIMPLE_BOOTSTRAP=1, entry closure, cold package index,
@@ -1357,6 +1372,9 @@ impl CompilerDriver:
             # (native_build_entry_struct_construction_buildfail_2026-07-20).
             # Guard: test/03_system/native/struct_construct_native.spl.
             var direct_lowering = MirLowering.new_for_target(SymbolTable.new(), collection_target)
+            direct_lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
+            direct_lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
+            direct_lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
             # Seal the provider session HERE, before the SIMPLE_MIR_FORK_WORKERS
             # fork point below: the key is a per-process seal counter value,
             # so every forked shard inherits this one root key. Sealing after
@@ -1738,6 +1756,11 @@ impl CompilerDriver:
             val go_to_end_active = go_to_end_enabled_v1()
             self.go_to_end.mir_scan_complete = false
             val mir_progress_started_ms = time_now_monotonic_ms()
+            var reuse_plan = ""
+            if mir_shard_queue != "" and not smf_effective_output_is_both_v1(self.ctx.options.output_format):
+                reuse_plan = sosix_env_get_nullable(FILE_WORKER_REUSE_ENV_V1) ?? ""
+            val reuse_rows = file_worker_reuse_load_v1(reuse_plan)
+            var fallback_entry_index = -1
             while direct_pos < mir_source_indices.len():
                 # Schedule position; the entry flag below keys on it, not on
                 # the walk counter.
@@ -1787,10 +1810,12 @@ impl CompilerDriver:
                     # File-worker P-E: the planner kept this module; publish its
                     # cached object as the PASS instead of lowering it. Both
                     # output lowers anyway: the SMF part needs the module's MIR.
-                    var reuse_plan = sosix_env_get_nullable(FILE_WORKER_REUSE_ENV_V1) ?? ""
-                    if smf_effective_output_is_both_v1(self.ctx.options.output_format):
-                        reuse_plan = ""
-                    if val reused = file_worker_inc_reuse_lookup_v1(reuse_plan, name_direct):
+                    if mir_shard_only_paths.len() > 0:
+                        val recorded_source = native_file_worker_record_source_v1(mir_shard_queue, name_direct, src_direct.path)
+                        if recorded_source.is_err():
+                            self.ctx.add_error(recorded_source.unwrap_err())
+                            return false
+                    if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
                         if not native_mir_shard_publish_pass_v1(mir_shard_queue, name_direct,
                                 reused.cached_object, reused.functions, reused.statics, reused.capsule):
                             self.ctx.add_error("MIR shard ledger refused cached object for {name_direct}")
@@ -1852,8 +1877,12 @@ impl CompilerDriver:
                         var scoped_providers: [HirModule] = self.ctx.mir_feed_modules
                         if mir_unit_scoped:
                             scoped_providers = mir_unit_providers
+                        val matches_entry = driver_source_matches_entry(self.ctx, src_direct.path, name_direct)
+                        if not matches_entry and fallback_entry_index < 0:
+                            fallback_entry_index = bootstrap_entry_source_index(self.ctx)
+                        val is_entry_direct = matches_entry or direct_idx == fallback_entry_index
                         val scoped_entry: Result<MirModule, text> = if val scoped_hir = direct_hir:
-                            direct_lowering.lower_module_transient_scoped(scoped_hir, scoped_providers, mir_schedule_pos == 0)
+                            direct_lowering.lower_module_transient_scoped(scoped_hir, scoped_providers, is_entry_direct)
                         else:
                             Err("MIR lowering missing HIR module for {name_direct}")
                         # Per-module MIR cost receipt, slow modules only (bounded output):
@@ -1980,6 +2009,9 @@ impl CompilerDriver:
         # native_build_entry_struct_construction_buildfail_2026-07-20, so the
         # nil-fill landmine was still live on this fallback path).
         var lowering = MirLowering.new_for_target(SymbolTable.new(), collection_target)
+        lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
+        lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
+        lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
         lowering.provider_session_requested_key = mir_provider_session_content_key_v1(self.ctx.mir_feed_modules)
         if not allow_bootstrap_shortcuts:
             lowering.use_explicit_semantic_policy()

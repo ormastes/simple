@@ -112,3 +112,9 @@ Verdict: SUPERSEDED by 668a95c5ba39.
 ## Triage 2026-11-13 (P3 tools lane)
 No code change this lane; SUPERSEDED by 668a95c5ba39 per the 2026-11-11
 addendum (56/56 on refreshed seed). Verdict trusted, not re-run.
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED on Linux
+
+Re-verified on Linux with `SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache` (seed `f43f68c218e`):
+- `test/01_unit/lib/std/testing/mock_spec.spl`: 56/56 PASS (including `retrieves specific call by index`).
+- `test/01_unit/lib/std/testing` (directory sweep): 2/2 files PASS (`mock_spec.spl` 56/56, `prevention_mock_spec.spl` 6/6; 62 total, 62 passed, 0 failed).
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

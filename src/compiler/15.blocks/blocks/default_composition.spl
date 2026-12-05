@@ -1,0 +1,167 @@
+# Default Block Composition (Slim Core: Simple + Passive SDN + SHS)
+#
+# Core composition root for the block system: wires ONLY the core SHS
+# (`ShellBlockDef` / `sh{}`) provider into the generic `BlockRegistry` /
+# `SessionBlockCatalog` contract without pulling optional domain DSLs
+# (math, loss, nograd, sql, ui, re, json, md) into the default compiler closure.
+#
+# Optional domain/compatibility blocks live in
+# `compiler.blocks.legacy_optional_blocks_composition` or are bound per-session
+# via `SessionCatalogBuilder` / `SessionBlockCatalog`.
+
+use compiler.blocks.builtin_blocks_shell.{ShellBlockDef}
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.registry.{BlockRegistry, register_builtin_blocks}
+use compiler.blocks.session_catalog.{SessionBlockCatalog, SessionCatalogBuilder}
+
+pub fn default_block_registry() -> BlockRegistry:
+    """Create the slim-core default registry containing only built-in SHS (`sh`)."""
+    var blocks: Dict<text, BlockDefinition> = {}
+    val sh = ShellBlockDef.new()
+    blocks[sh.kind()] = sh
+    BlockRegistry(blocks: blocks)
+
+fn default_session_catalog(session_epoch: i64) -> SessionBlockCatalog:
+    """Snapshot the slim-core default registry into an immutable SessionBlockCatalog."""
+    var builder = SessionCatalogBuilder.new(session_epoch)
+    val sh = ShellBlockDef.new()
+    builder.register_builtin_keyword(sh.kind())
+    match builder.build():
+        case Ok(cat): cat
+        case Err(_): SessionBlockCatalog.empty(session_epoch)
+
+# ============================================================================
+# Global Registry
+# ============================================================================
+
+# Global registry instance for convenience
+# Use `block_registry()` to access
+var _global_registry: BlockRegistry? = None
+
+pub fn block_registry() -> BlockRegistry:
+    """Get the global block registry.
+
+    Initializes with slim-core built-in blocks on first access.
+    """
+    match _global_registry:
+        case Some(registry):
+            registry
+        case None:
+            val default_registry = default_block_registry()
+            _global_registry = Some(default_registry)
+            default_registry
+
+@allow(primitive_api)  # moved verbatim from registry.spl; keyword-registry predicate
+pub fn register_block(block_def: BlockDefinition) -> bool:
+    """Register a block in the global registry.
+
+    Returns true if the block was registered, false if the keyword is
+    already taken (built-in or previously registered).  Callers that
+    previously ignored the void return may continue to ignore the bool;
+    callers that need to detect shadowing attempts should check the result.
+    """
+    val kind = block_def.kind()
+    if is_block(kind):
+        return false
+    # BlockRegistry is a struct (value type), so `block_registry()` hands back a
+    # COPY: mutating it via reg_register() updated a temporary and the global
+    # `_global_registry` never saw the block. Registrations silently vanished —
+    # is_block() stayed false, and a duplicate keyword was accepted because the
+    # first registration was never recorded. Mutate the copy, then store it back.
+    var reg = block_registry()
+    reg.blocks[kind] = block_def
+    _global_registry = Some(reg)
+    true
+
+fn unregister_block(kind: text) -> bool:
+    """Unregister a block from the global registry."""
+    # Same value-type write-back as register_block above.
+    var reg = block_registry()
+    if not reg.is_block_keyword(kind):
+        return false
+    # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+    # natively (rt_dict_remove); assigning it back destroys the map on the
+    # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+    # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+    var _kept_reg_blocks: Dict<text, BlockDefinition> = {}
+    for _k in reg.blocks.keys():
+        if _k != kind:
+            _kept_reg_blocks[_k] = reg.blocks[_k]
+    reg.blocks = _kept_reg_blocks
+    _global_registry = Some(reg)
+    true
+
+@allow(primitive_api)  # moved verbatim from registry.spl; keyword lookup by spelling
+pub fn is_block(kind: text) -> bool:
+    """Check if a keyword is a registered block."""
+    block_registry().is_block_keyword(kind)
+
+fn get_block(kind: text) -> BlockDefinition?:
+    """Get a block definition from the global registry.
+
+    Args:
+        kind: Block keyword
+
+    Returns:
+        BlockDefinition if found, nil otherwise
+    """
+    block_registry().lookup(kind)
+
+fn list_blocks() -> [text]:
+    """List all registered block keywords.
+
+    Returns:
+        Array of block keywords
+    """
+    block_registry().all_keywords()
+
+fn is_block_registered(kind: text) -> bool:
+    """Check if a block is registered (alias for is_block)."""
+    is_block(kind)
+
+fn with_block<T>(block_def: BlockDefinition, body: fn() -> T) -> T:
+    """Execute body with a temporarily registered block.
+
+    The block is automatically unregistered after body completes.
+    """
+    val kind = block_def.kind()
+
+    # Register temporary block (ignore bool — with_block always owns a fresh kind)
+    val _ignored = register_block(block_def)
+
+    # Execute body
+    val result = body()
+
+    # Cleanup: unregister
+    unregister_block(kind)
+
+    result
+
+
+var _blocks_initialized: bool = false
+
+fn init_blocks():
+    """Initialize the block system with slim-core builtin blocks (`sh`).
+
+    Safe to call multiple times - only initializes once.
+    """
+    if _blocks_initialized:
+        return
+
+    register_builtin_blocks(block_registry())
+    _blocks_initialized = true
+
+fn reset_blocks():
+    """Reset the block system to slim-core initial state (`sh` only).
+
+    Clears all registered blocks and re-initializes with core built-ins.
+    Useful for testing.
+    """
+    # Value snapshots held by previous callers remain unchanged.
+    _global_registry = Some(default_block_registry())
+    _blocks_initialized = true
+
+export default_block_registry, default_session_catalog
+export block_registry, register_block, unregister_block, is_block
+export get_block, list_blocks, is_block_registered, with_block
+export init_blocks, reset_blocks

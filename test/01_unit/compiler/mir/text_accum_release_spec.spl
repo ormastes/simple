@@ -1,0 +1,436 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+# Pure-Simple MIR lowering releases the old value of a text accumulator
+
+Bug: doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md (TODO 510)
+
+In native code `out = out + piece` in a loop kept every prefix alive: the
+concat allocates a new string and nothing freed the value it replaced, so a
+builder of n rows used O(n^2) bytes (7,986 MC/DC manifest rows: +8.2 GB).
+
+`text_accum_release_v1` (end of function lowering) emits
+`rt_string_free(out)` right before the copy-back `out = <concat result>` when
+the MIR proves `out` is the only holder of its value:
+
+- `out` is a plain local (not a parameter, return slot or temp);
+- every write of `out` is a fresh value: an `rt_strcat_tagged` result or a
+  text literal, each through a temp used by nothing else and defined earlier
+  in the same block (a hoisted value would be stored every iteration);
+- a read of `out` other than a concat operand or a length/equality query is
+  an escape (copy to another name, call argument, store, capture, return,
+  a same-named user function: only runtime-origin calls borrow,
+  conversion); it disables the release when any append can still run after
+  it, so escapes after the last append are fine;
+- the write reads `out` earlier in the same block, so `out` is initialised.
+
+These examples lower source with the pure-Simple MirLowering and inspect the
+MIR. They prove where the release is emitted; the native RSS effect needs a
+compiler rebuilt from this tree (fixture
+`test/fixtures/compiler/text_accum_release_native.spl`, authored, not yet
+executed natively).
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.mir.array_move.text_accum_release_v1.{text_accum_release_v1}
+
+val NL: text = "\n"
+
+val PRELUDE: text = "struct Holder:" + NL + "    name: text" + NL + NL +
+    "fn consume(s: text) -> i64:" + NL + "    s.len()" + NL + NL
+
+val BOOT_PATHS: [text] = ["", "1"]
+
+class ReleaseReport:
+    found: bool
+    errors: i64
+    concats: i64
+    # rt_string_free calls whose argument is a named (Var/Arg/Return) local.
+    named_frees: i64
+    # ...of those, the ones directly followed by `same_local = Copy/Move(t)`
+    # where t is an rt_strcat_tagged result.
+    before_copy_back: i64
+    # A freed named local read again before it is rewritten in the block.
+    used_after_free: i64
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn is_named(f: MirFunction, id: i64) -> bool:
+    for l in f.locals:
+        if l.id.id == id:
+            match l.kind:
+                case Temp: return false
+                case _: return true
+    false
+
+fn copy_back_src(inst: MirInst, id: i64) -> i64:
+    match inst.kind:
+        case Copy(dest, src):
+            if dest.id == id: src.id else: -1
+        case Move(dest, src):
+            if dest.id == id: src.id else: -1
+        case _: -1
+
+fn inst_reads(inst: MirInst, id: i64) -> bool:
+    match inst.kind:
+        case Call(_, _, args):
+            for a in args:
+                if op_local(a) == id:
+                    return true
+            false
+        case Copy(_, src): src.id == id
+        case Move(_, src): src.id == id
+        case _: false
+
+fn report_for(f: MirFunction, errors: i64) -> ReleaseReport:
+    var concat_dest: Dict<i64, bool> = {}
+    var concats = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(dest, func, _):
+                    if callee_name(func) == "rt_strcat_tagged":
+                        concats = concats + 1
+                        if val d = dest:
+                            concat_dest[d.id] = true
+                case _: ()
+    var named = 0
+    var before = 0
+    var after = 0
+    for block in f.blocks:
+        val insts = block.instructions
+        var i = 0
+        while i < insts.len():
+            match insts[i].kind:
+                case Call(_, func, args):
+                    if callee_name(func) == "rt_string_free" and args.len() == 1:
+                        val id = op_local(args[0])
+                        if id >= 0 and is_named(f, id):
+                            named = named + 1
+                            if i + 1 < insts.len():
+                                val src = copy_back_src(insts[i + 1], id)
+                                if src >= 0 and concat_dest.contains(src):
+                                    before = before + 1
+                            var j = i + 1
+                            var rewritten = false
+                            while j < insts.len() and not rewritten:
+                                if inst_reads(insts[j], id):
+                                    after = after + 1
+                                if copy_back_src(insts[j], id) >= 0:
+                                    rewritten = true
+                                j = j + 1
+                case _: ()
+            i = i + 1
+    ReleaseReport(found: true, errors: errors, concats: concats, named_frees: named, before_copy_back: before, used_after_free: after)
+
+fn lower_report(body: text, name: text, boot: text) -> ReleaseReport:
+    val src = PRELUDE + body
+    val module = parse_full_frontend(src, "text_accum_release.spl", "text_accum_release.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("text_accum_release.spl")
+    env_set("SIMPLE_BOOTSTRAP", boot)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    env_set("SIMPLE_BOOTSTRAP", "")
+    val errors = mir_lowering.errors.len()
+    for err in mir_lowering.errors:
+        print("MIR lowering error (boot={boot}, fn={name}): {err.message}")
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        if short == name:
+            return report_for(function, errors)
+    ReleaseReport(found: false, errors: errors, concats: 0, named_frees: 0, before_copy_back: 0, used_after_free: 0)
+
+fn lower_fn(body: text, name: text) -> MirFunction?:
+    val src = PRELUDE + body
+    val module = parse_full_frontend(src, "text_accum_release.spl", "text_accum_release.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("text_accum_release.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        if short == name:
+            return Some(function)
+    None
+
+fn is_named_free(f: MirFunction, inst: MirInst) -> bool:
+    match inst.kind:
+        case Call(_, func, args):
+            callee_name(func) == "rt_string_free" and args.len() == 1 and is_named(f, op_local(args[0]))
+        case _: false
+
+fn strip_releases(f: MirFunction, hoist: bool) -> MirFunction:
+    """Undo the pass (drop frees of named locals). With `hoist`, also move the
+    concat that feeds a copy-back into the entry block: the value is then
+    created once and stored on every iteration."""
+    var concat_dest: Dict<i64, bool> = {}
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(dest, func, _):
+                    if callee_name(func) == "rt_strcat_tagged":
+                        if val d = dest:
+                            concat_dest[d.id] = true
+                case _: ()
+    var fed: Dict<i64, bool> = {}
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Copy(dest, src):
+                    if is_named(f, dest.id) and concat_dest.contains(src.id):
+                        fed[src.id] = true
+                case _: ()
+    var hoisted: [MirInst] = []
+    var blocks: [MirBlock] = []
+    for block in f.blocks:
+        var insts: [MirInst] = []
+        for inst in block.instructions:
+            var moved = false
+            if hoist:
+                match inst.kind:
+                    case Call(dest, _, _):
+                        if val d = dest:
+                            moved = fed.contains(d.id)
+                    case _: ()
+            if moved:
+                hoisted.push(inst)
+            elif not is_named_free(f, inst):
+                insts.push(inst)
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    var entry = blocks[0]
+    var entry_insts = entry.instructions
+    for inst in hoisted:
+        entry_insts.push(inst)
+    blocks[0] = MirBlock(id: entry.id, label: entry.label, instructions: entry_insts, terminator: entry.terminator)
+    MirFunction(..f, blocks: blocks)
+
+fn count_named_frees(f: MirFunction) -> i64:
+    var n = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            if is_named_free(f, inst):
+                n = n + 1
+    n
+
+fn llvm_free_lines(body: text) -> [text]:
+    val src = PRELUDE + body
+    val module = parse_full_frontend(src, "text_accum_release.spl", "text_accum_release.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("text_accum_release.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    val ir = MirToLlvm.create("test.text_accum_release", CodegenTarget.X86_64, nil).translate_module(mir)
+    var out: [text] = []
+    for line in ir.split(NL):
+        if line.contains("call i64 @rt_string_free(i64 "):
+            out.push(line.trim())
+    out
+
+fn expect_released(body: text, name: text, sites: i64):
+    expect_released_on(BOOT_PATHS, body, name, sites)
+
+fn expect_released_on(boots: [text], body: text, name: text, sites: i64):
+    for boot in boots:
+        val r = lower_report(body, name, boot)
+        expect(r.found).to_equal(true)
+        expect(r.errors).to_equal(0)
+        expect(r.concats > 0).to_equal(true)
+        expect(r.named_frees).to_equal(sites)  # oracle: one release per self-append site
+        expect(r.before_copy_back).to_equal(sites)  # oracle: each sits right before its copy-back
+        expect(r.used_after_free).to_equal(0)
+
+fn expect_kept(body: text, name: text):
+    expect_kept_on(BOOT_PATHS, body, name)
+
+fn expect_kept_on(boots: [text], body: text, name: text):
+    for boot in boots:
+        val r = lower_report(body, name, boot)
+        expect(r.found).to_equal(true)
+        expect(r.errors).to_equal(0)
+        expect(r.concats > 0).to_equal(true)
+        expect(r.named_frees).to_equal(0)  # oracle: a value another binding may hold is never freed
+
+describe "text accumulator release (TODO 510)":
+    it "releases the old value in a loop chain out = out + row + newline":
+        val body = "fn f(rows: [text]) -> text:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row + \"\\n\"" + NL +
+            "    out" + NL
+        expect_released(body, "f", 1)
+
+    it "releases on compound += in a while loop read only by len":
+        val body = "fn f(rows: [text]) -> i64:" + NL +
+            "    var out = \"hdr\"" + NL +
+            "    var i = 0" + NL +
+            "    while i < rows.len():" + NL +
+            "        out += rows[i]" + NL +
+            "        i = i + 1" + NL +
+            "    out.len()" + NL
+        expect_released(body, "f", 1)
+
+    it "releases at a conditional append and at each of two sites":
+        val body = "fn f(rows: [text], n: i64) -> bool:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        if out.len() < n:" + NL +
+            "            out = out + row" + NL +
+            "        out = out + \";\"" + NL +
+            "    out == \"abc\"" + NL
+        expect_released(body, "f", 2)
+
+    it "releases an interpolation accumulator":
+        val body = "fn f(rows: [text]) -> text:" + NL +
+            "    var s = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        s = \"{{s}}{{row}},\"" + NL +
+            "    s" + NL
+        expect_released(body, "f", 1)
+
+    it "releases when the only escapes come after the last append":
+        # The escaped value is the final one, which no release frees.
+        val hashed = "fn f(rows: [text]) -> i64:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row + \"\\n\"" + NL +
+            "    consume(out)" + NL
+        expect_released(hashed, "f", 1)
+        val captured_after = "fn f(rows: [text]) -> i64:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "    val g = \\: out.len()" + NL +
+            "    g()" + NL
+        expect_released(captured_after, "f", 1)
+
+    it "keeps the accumulator when an alias may hold an old value":
+        val body = "fn f(rows: [text]) -> text:" + NL +
+            "    var out = \"\"" + NL +
+            "    var last = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        last = out" + NL +
+            "        out = out + row" + NL +
+            "    last + out" + NL
+        expect_kept(body, "f")
+
+    it "keeps the accumulator when it is pushed or passed to a call":
+        val pushed = "fn f(rows: [text]) -> [text]:" + NL +
+            "    var out = \"\"" + NL +
+            "    var xs: [text] = []" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "        xs.push(out)" + NL +
+            "    xs" + NL
+        expect_kept(pushed, "f")
+        val called = "fn f(rows: [text]) -> i64:" + NL +
+            "    var out = \"\"" + NL +
+            "    var n = 0" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "        n = n + consume(out)" + NL +
+            "    n" + NL
+        expect_kept(called, "f")
+
+    it "keeps an accumulator seeded from a parameter or captured by a lambda":
+        val seeded = "fn f(prefix: text, rows: [text]) -> text:" + NL +
+            "    var out = prefix" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "    out" + NL
+        expect_kept(seeded, "f")
+        val captured = "fn f(rows: [text]) -> i64:" + NL +
+            "    var out = \"\"" + NL +
+            "    val g = \\: out.len()" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "    g()" + NL
+        expect_kept(captured, "f")
+
+    it "keeps a field accumulator and a printed accumulator":
+        val field = "fn f(h: Holder, rows: [text]) -> text:" + NL +
+            "    var k = h" + NL +
+            "    for row in rows:" + NL +
+            "        k.name = k.name + row" + NL +
+            "    k.name" + NL
+        expect_kept(field, "f")
+        val printed = "fn f(rows: [text]) -> text:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row" + NL +
+            "        print(out)" + NL +
+            "    out" + NL
+        expect_kept(printed, "f")
+
+    it "keeps the accumulator when its stored value was created outside the append block":
+        # A concat hoisted out of the loop is stored on every iteration, so a
+        # release would free the same value twice. Hand-edited MIR: the pass
+        # is undone, the copy-back's concat moved to the entry block, and the
+        # pass re-run. The unhoisted control proves the harness finds sites.
+        val body = "fn f(rows: [text]) -> text:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row + \"\\n\"" + NL +
+            "    out" + NL
+        val lowered = lower_fn(body, "f")
+        expect(lowered.is_some()).to_equal(true)
+        if val f = lowered:
+            expect(count_named_frees(f)).to_equal(1)
+            expect(count_named_frees(text_accum_release_v1(strip_releases(f, false)))).to_equal(1)  # oracle: control re-derives the one release
+            expect(count_named_frees(text_accum_release_v1(strip_releases(f, true)))).to_equal(0)  # oracle: a hoisted value is never freed
+
+    it "releases in a class method and keeps a field accumulator there":
+        val body = "class Acc:" + NL +
+            "    buf: text" + NL +
+            "    fn render(rows: [text]) -> text:" + NL +
+            "        var out = \"\"" + NL +
+            "        for row in rows:" + NL +
+            "            out = out + row + \",\"" + NL +
+            "        out" + NL +
+            "    me fill(rows: [text]):" + NL +
+            "        for row in rows:" + NL +
+            "            self.buf = self.buf + row" + NL + NL +
+            "fn use_it(rows: [text]) -> text:" + NL +
+            "    var a = Acc(buf: \"\")" + NL +
+            "    a.fill(rows)" + NL +
+            "    a.render(rows) + a.buf" + NL
+        # Methods are lowered only when called. Boot path "" only: under
+        # SIMPLE_BOOTSTRAP=1 this harness lowers no function of a module
+        # that declares a class (probe 2026-12-04), so there is nothing to inspect.
+        expect_released_on([""], body, "render", 1)
+        expect_kept_on([""], body, "fill")
+
+    it "reaches LLVM IR as an i64 rt_string_free call":
+        val body = "fn f(rows: [text]) -> text:" + NL +
+            "    var out = \"\"" + NL +
+            "    for row in rows:" + NL +
+            "        out = out + row + \"\\n\"" + NL +
+            "    out" + NL
+        # One free of the consumed inner concat (string_temp_drop_spec) plus
+        # the accumulator release.
+        expect(llvm_free_lines(body).len()).to_equal(2)

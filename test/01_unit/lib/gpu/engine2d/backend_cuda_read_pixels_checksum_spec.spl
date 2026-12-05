@@ -1,0 +1,36 @@
+"""
+## Purpose and audience
+
+Pins that `CudaBackend.read_pixels()` does not compute the readback checksum
+it would drop, while `read_pixels_with_source()` still does. The checksum in
+Simple is 65-79% of a cuda frame
+(`doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md`). Todo 525.
+Device-free: an uninitialized backend serves its CPU mirror.
+"""
+use std.spec.*
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_readback_checksum_count}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+
+describe "CudaBackend readback checksum":
+    it "read_pixels returns the frame without computing a checksum":
+        var backend = CudaBackend.create()
+        expect(backend.mirror.init(8, 8)).to_equal(true)
+        # No device context: serve the CPU mirror (the device path takes the
+        # same _cuda_readback call with the same flag).
+        backend.w = 8
+        backend.h = 8
+        backend.mirror_initialized = true
+        backend.mirror_current = true
+        backend.mirror.draw_rect_filled(0, 0, 4, 4, 0xff112233u32)
+        val before = cuda_readback_checksum_count()
+        val pixels = backend.read_pixels()
+        expect(pixels.len()).to_equal(64)
+        expect(cuda_readback_checksum_count() - before).to_equal(0)
+
+        val with_source = backend.read_pixels_with_source()
+        expect(cuda_readback_checksum_count() - before).to_equal(1)
+        expect(with_source.pixels).to_equal(pixels)
+        expect(with_source.checksum).to_equal(engine2d_pixel_checksum(pixels, 0))
+        expect(with_source.checksum != 0).to_be(true)
+        backend.shutdown()

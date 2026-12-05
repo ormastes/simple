@@ -12,13 +12,34 @@ use std.js.types.ast_types.JsStatement
 use std.js.types.ast_types.SwitchCase
 use std.js.engine.runtime.{NATIVE_BLOB_TEXT, NATIVE_FETCH, NATIVE_JSON_PARSE, NATIVE_PROMISE_CATCH, NATIVE_PROMISE_FINALLY, NATIVE_PROMISE_REJECT, NATIVE_PROMISE_RESOLVE, NATIVE_PROMISE_THEN, NATIVE_RESPONSE_ARRAY_BUFFER, NATIVE_RESPONSE_BLOB, NATIVE_RESPONSE_JSON, NATIVE_RESPONSE_TEXT, NATIVE_SET_TIMEOUT, NATIVE_SET_INTERVAL, NATIVE_CLEAR_TIMEOUT, NATIVE_CLEAR_INTERVAL, NATIVE_STORAGE_GET_ITEM, NATIVE_STORAGE_SET_ITEM, NATIVE_STORAGE_REMOVE_ITEM, NATIVE_STORAGE_CLEAR, NATIVE_STORAGE_KEY}
 use std.js.engine.parser.{JsParser}
+use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore}
 use std.js.builtins.json.{json_parse}
 use std.js.builtins.array.{array_map, array_filter, array_reduce, array_forEach, array_find, array_findIndex, array_some, array_every, array_sort_with, array_isArray, array_from_values}
 # ── Types, helpers, coercion (extracted to interpreter_types.spl) ────────
-use std.js.engine.interpreter_types.{env_stack_new, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{env_stack_new, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, JS_UNIT_DIRECT_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{JsBytecodeCache, js_bytecode_cache_new}
+use std.nogc_sync_mut.js.engine.js_jir_lower.{JsJirState, js_jir_state_new}
 
 # ── Object store (imported from vm.spl — single canonical definition) ────
 use std.js.engine.vm_object_store.{ObjectStore}
+use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JsCoFrame}
+use std.common.js.types.js_string.{JsString, JsStringShape, js_string_from_text, js_string_unit_at, js_string_slice, js_string_to_text_lossy, js_string_index_of, js_string_last_index_of, js_text_scan_unit_len, js_text_scan_unit_at, js_text_scan_cp_to_unit}
+use std.common.encoding.utf8.{char_from_codepoint}
+
+# Slots in the per-interpreter code-unit index ring (_js_units).
+val JS_UNIT_RING_SLOTS: i64 = 8
+
+# Buckets of the byte-length filter in front of the ring search.
+val JS_UNIT_LEN_BUCKETS: i64 = 1024
+
+fn _js_unit_no_hits() -> [bool]:
+    var hit: [bool] = []
+    var h = 0
+    while h < JS_UNIT_LEN_BUCKETS:
+        hit.push(false)
+        h = h + 1
+    hit
 
 # ── Helper ───────────────────────────────────────────────────────────────
 
@@ -45,6 +66,7 @@ fn _statement_name(stmt: JsStatement) -> text:
         JsStatement.DestructVarDecl(_, _, _): "DestructVarDecl"
         JsStatement.DoWhile(_, _): "DoWhile"
         JsStatement.LabeledStmt(_, _): "LabeledStmt"
+        JsStatement.VarHoist(_): "VarHoist"
 
 fn filter_response_headers_for_script(headers: text) -> text:
     var visible = ""
@@ -101,30 +123,12 @@ fn text_equals_exact(left: text, right: text) -> bool:
     true
 
 fn _simple_fetch_state(obj_id: i64, store: ObjectStore) -> text:
-    var i = store.prop_obj_ids.len() - 1
-    while i >= 0:
-        if store.prop_obj_ids[i] == obj_id and store.prop_keys[i] == "__simple_state":
-            match store.prop_values[i]:
-                JsValue.String(v): return v
-                _: return ""
-        i = i - 1
-    ""
+    match store.get_property(obj_id, "__simple_state"):
+        JsValue.String(v): v
+        _: ""
 
 fn _simple_fetch_value(obj_id: i64, store: ObjectStore) -> JsValue:
-    var i = store.prop_obj_ids.len() - 1
-    while i >= 0:
-        if store.prop_obj_ids[i] == obj_id and store.prop_keys[i] == "__simple_value":
-            match store.prop_values[i]:
-                JsValue.Undefined: return JsValue.Undefined
-                JsValue.Null: return JsValue.Null
-                JsValue.Boolean(v): return JsValue.Boolean(v: v)
-                JsValue.Number(v): return JsValue.Number(v: v)
-                JsValue.String(v): return JsValue.String(v: v)
-                JsValue.Object(id): return JsValue.Object(id: id)
-                JsValue.Array(id): return JsValue.Array(id: id)
-                JsValue.Function(id): return JsValue.Function(id: id)
-        i = i - 1
-    JsValue.Undefined
+    store.get_property(obj_id, "__simple_value")
 
 fn _simple_fetch_handlers(obj_id: i64, store: ObjectStore) -> i64:
     match store.get_property(obj_id, "__simple_handlers"):
@@ -183,10 +187,10 @@ fn _fetch_url_base_dir(url: text) -> text:
         return ""
     if clean == origin:
         return origin + "/"
-    val after_origin = clean.substring(origin.len(), clean.byte_len())
-    var i = after_origin.len() - 1
+    val after_origin = clean.substring(origin.byte_len(), clean.byte_len())
+    var i = after_origin.byte_len() - 1
     while i >= 0:
-        if after_origin.slice(i, i + 1) == "/":
+        if after_origin.byte_at(i) == 47:
             return origin + after_origin.substring(0, i + 1)
         i = i - 1
     origin + "/"
@@ -373,10 +377,6 @@ fn js_timer_task_precedes(
 
 # ── Interpreter ──────────────────────────────────────────────────────────
 
-pub val MAX_SCRIPT_EXECUTION_STEPS: i64 = 100000
-pub val JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS: i64 = 32768
-pub val JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES: i64 = 64 * 1024 * 1024
-
 pub struct JsHostDomElementPlan:
     is_body: bool
     tag_name: text
@@ -418,6 +418,10 @@ class JsInterpreter:
     control_return: bool
     control_break: bool
     control_continue: bool
+    # Target label of a pending `break L` / `continue L` ("" = unlabeled).
+    break_label: text
+    # Label of the labeled statement whose loop is about to start.
+    pending_loop_label: text
     thrown_value: JsValue
     control_thrown: bool
     native_id_map: [NativeIdMapping]
@@ -432,6 +436,7 @@ class JsInterpreter:
     wasm_export_body_fn_ids: [i64]
     wasm_export_body_module_ids: [i64]
     wasm_export_body_indices: [i64]
+    wasm_engine: WasmEngineStore
     node_require_cache_names: [text]
     node_require_cache_values: [JsValue]
     node_require_last_cache_key: text
@@ -440,12 +445,25 @@ class JsInterpreter:
     node_credential_grant_values: [text]
     class_proto_fns: [i64]
     class_proto_ids: [i64]
+    # class_proto_ids by constructor fn id (-1: none), for O(1) lookup.
+    class_proto_by_fn: [i64]
+    # Own property object per function, indexed by fn id (-1: none yet;
+    # allocated on first write), so function properties never alias an object
+    # with the same numeric id. fn_prop_ids lists them for the GC roots.
+    fn_prop_by_fn: [i64]
+    fn_prop_ids: [i64]
+    # Slot of a NON-class function's `prototype` property, by fn id (-1: not
+    # cached). A hint only: _fn_plain_proto_id checks it on every hit and
+    # reads the slot's current value, so no prototype id is held here.
+    ctor_proto_slot_by_fn: [i64]
     promise_ctor_id: i64
     promise_proto_id: i64
     response_proto_id: i64
     array_buffer_proto_id: i64
     uint8_array_proto_id: i64
     data_view_proto_id: i64
+    text_encoder_proto_id: i64
+    text_decoder_proto_id: i64
     next_async_request_seq: i64
     pending_async_requests: [PendingAsyncRequest]
     pending_async_request_registry: [PendingAsyncRequest]
@@ -454,7 +472,50 @@ class JsInterpreter:
     pending_promise_task_head: i64
     promise_handlers: [PromiseHandlerRecord]
     promise_handler_registrations: [PromiseHandlerRegistration]
+    promise_handler_live_count: i64
+    promise_handler_free_slots: [i64]
+    promise_reg_heads: [i64]
+    promise_reg_tails: [i64]
+    promise_reg_prev: [i64]
+    promise_reg_next: [i64]
     next_promise_handler_id: i64
+    # Non-reaction microtask jobs (jobs/async_job_types.spl) and rejection bookkeeping.
+    async_jobs: [JsAsyncJob]
+    unhandled_rejection_ids: [i64]
+    unhandled_rejection_reports: [text]
+    # Coroutines (jobs/coroutine.spl): async functions and generators, plus
+    # the transient state of the one currently running (co_active).
+    coroutines: [JsCoroutine]
+    # Released coroutine slots, reused by the next coroutine (with their
+    # resume/throw natives, which name the slot).
+    co_free_ids: [i64]
+    co_active: i64
+    co_frames: [JsCoFrame]
+    co_frame_cursor: i64
+    co_suspend_frames: [JsCoFrame]
+    co_replay: [JsValue]
+    co_replay_kinds: [i64]
+    co_replay_cursor: i64
+    co_replay_keep: i64
+    co_signal: i64
+    co_signal_value: JsValue
+    co_suspend_kind: i64
+    co_leaf_value: JsValue
+    co_error: JsError
+    co_out_value: JsValue
+    # Leaf memo (coroutine.spl _co_memo_eval): -1 when no leaf is recording.
+    co_memo_stack: i64
+    co_memo_reentry: bool
+    co_memo_counter: i64
+    co_memo_cursor: i64
+    co_memo_index: [i64]
+    co_memo_span: [i64]
+    co_memo_skip: [i64]
+    co_memo_values: [JsValue]
+    co_rec_index: [i64]
+    co_rec_span: [i64]
+    co_rec_skip: [i64]
+    co_rec_values: [JsValue]
     next_timer_id: i64
     pending_timer_tasks: [PendingTimerTask]
     timer_handle_ids: [i64]
@@ -463,6 +524,7 @@ class JsInterpreter:
     timer_time_origin_ms: i64
     global_var_names: [text]
     global_var_values: [JsValue]
+    global_var_dict: Dict<text, JsValue>
     host_window_id: i64
     host_document_id: i64
     host_body_id: i64
@@ -483,6 +545,7 @@ class JsInterpreter:
     host_body_mutation_hook: fn(text, text) -> JsHostBodyMutationPlan
     host_dom_bridge_generation: i64
     host_dom_mutation_generation: i64
+    host_dom_mutation_dirty: bool
     host_dom_element_list_id: i64
     host_dom_element_ids: [i64]
     host_dom_style_ids: [i64]
@@ -498,13 +561,148 @@ class JsInterpreter:
     pending_host_event_callbacks: [JsValue]
     pending_host_event_captures: [bool]
     pending_host_event_once_flags: [bool]
-    host_event_sync_dispatch_blocked: bool
+    # Read-only view of the host listener table (the session owns it and
+    # republishes this view whenever the table changes). Script-originated
+    # dispatchEvent walks this view plus pending_host_event_* registrations.
+    host_listener_view_target_ids: [i64]
+    host_listener_view_types: [text]
+    host_listener_view_callbacks: [JsValue]
+    host_listener_view_captures: [bool]
+    host_listener_view_onces: [bool]
+    # Event objects currently being dispatched (host or script); a nested
+    # dispatchEvent of one of them throws InvalidStateError.
+    host_event_dispatching_ids: [i64]
     node_compat_enabled: bool
     execution_steps_remaining: i64
+    # Steps one task (script, host callback, microtask or timer drain) may
+    # take before the watchdog stops it; each task start copies it into
+    # execution_steps_remaining. Specs lower it to test exhaustion.
+    execution_step_budget: i64
+    # Environment frames that existed at the last step. Each frame created
+    # since then costs JS_SCOPE_STEP_COST steps: frames are never released,
+    # so the step budget also has to bound the memory of one task.
+    execution_env_seen: i64
+    # Native ids of the lazily created globals already registered, and their
+    # function ids (_lazy_native_global).
+    lazy_native_ids: [i64]
+    lazy_native_fn_ids: [i64]
+    # Compiled function bodies (bytecode_tier.spl).
+    bytecode: JsBytecodeCache
+    # Shared HotspotService + fuelled SandboxedJitModule state (js_jir_lower.spl).
+    jir_state: JsJirState
+    free_arg_vecs: [[JsValue]]
+    bc_reg_tags: [i64]
+    bc_reg_nums: [f64]
+    bc_reg_ints: [i64]
+    bc_reg_vals: [JsValue]
+    bc_reg_top: i64
+    bc_stack_code: [i64]
+    bc_stack_fn: [i64]
+    bc_stack_pc: [i64]
+    bc_stack_base: [i64]
+    bc_stack_ret: [i64]
+    bc_stack_new: [bool]
+    bc_stack_this_v: [JsValue]
+    bc_stack_arg_start: [i64]
+    bc_stack_arg_count: [i64]
+    bc_stack_args_made: [bool]
+    bc_stack_args_obj: [JsValue]
+    bc_stack_top: i64
+    bc_call_args_vals: [JsValue]
+    bc_call_args_top: i64
+    bc_cell_tags: [i64]
+    bc_cell_nums: [f64]
+    bc_cell_ints: [i64]
+    bc_cell_vals: [JsValue]
+    bc_fn_cell_start: [i64]
+    bc_fn_cell_count: [i64]
+    bc_fn_cell_flat: [i64]
+    bc_fn_lex_this: [JsValue]
+    bc_fn_has_lex_this: [bool]
+    js_nesting: i64
     execution_limit_hit: bool
+    ast_cache_sources: [text]
+    ast_cache_programs: [[JsStatement]]
+    has_buffer_views: bool
+    # Set once any accessor (Object.defineProperty get/set) exists, so a
+    # property miss consults hidden getter slots only after that.
+    has_accessors: bool
+    # Live mapped (sloppy-mode) `arguments` objects: object id, the call frame
+    # holding the parameters, and the parameter name per mapped index ("" once
+    # deleted). A record is dropped, after copying the parameter values into the
+    # object, when its frame is released (_release_call_frames).
+    margs_obj: [i64]
+    margs_env: [i64]
+    margs_names: [[text]]
+    # Object id -> index into the margs_* records; -1 once detached.
+    margs_index: Dict<i64, i64>
+    builtin_polyfills_installed: bool
+    # Code-unit index of recently used non-ASCII strings (_js_units): a ring
+    # keyed by content. Parallel arrays; js_unit_ring_next is the slot the
+    # next miss replaces once all JS_UNIT_RING_SLOTS are in use.
+    js_unit_ring_keys: [text]
+    js_unit_ring_bytes: [i64]
+    # Byte offset of the first non-ASCII byte of each key: ASCII text of the
+    # same length is rejected there without comparing the text.
+    js_unit_ring_probe: [i64]
+    js_unit_ring_len_hit: [bool]
+    js_unit_ring_vals: [JsString]
+    js_unit_ring_next: i64
+    # Last short non-ASCII text whose length was asked (js_text_unit_len).
+    js_unit_short_key: text
+    js_unit_short_bytes: i64
+    js_unit_short_len: i64
+    # Last long ASCII text seen past JS_UNIT_DIRECT_BYTES.
+    js_unit_ascii_key: text
+    js_unit_ascii_bytes: i64
+    # Sidecar 4-way PIC tables keyed by (code_idx, pc)
+    bc_ic_code_base: [i64]
+    bc_ic_kind: [i64]
+    bc_ic_shape: [i64]
+    bc_ic_epoch: [i64]
+    bc_ic_slot_or_fn: [i64]
+    bc_ic_holder: [i64]
+    bc_ic_recv_proto: [i64]
+    bc_ic_pic_idx: [i64]
+    bc_pic_kind: [i64]
+    bc_pic_shape: [i64]
+    bc_pic_epoch: [i64]
+    bc_pic_slot_or_fn: [i64]
+    bc_pic_holder: [i64]
+    bc_pic_recv_proto: [i64]
+    # Monomorphic constructor prototype cache by fn_id (-2 = uncached)
+    ctor_cache_proto_id: [i64]
+    ctor_cache_epoch: [i64]
+    # Sync markers for externally-assigned host_* ids
+    bc_synced_win_id: i64
+    bc_synced_doc_id: i64
+    bc_synced_body_id: i64
+    bc_synced_loc_id: i64
+    bc_synced_nav_id: i64
+    bc_synced_chrome_id: i64
+    bc_synced_sstorage_id: i64
+    bc_synced_lstorage_id: i64
+    bc_synced_promise_id: i64
+    bc_synced_dom_gen: i64
+    bc_synced_dom_len: i64
 
     static fn new(logger: JsLogger) -> JsInterpreter:
         JsInterpreter.create(logger)
+
+    me _take_arg_vec() -> [JsValue]:
+        if self.free_arg_vecs.len() > 0:
+            val idx = self.free_arg_vecs.len() - 1
+            val v = self.free_arg_vecs[idx]
+            self.free_arg_vecs.pop()
+            return v
+        []
+
+    me _give_arg_vec(v: [JsValue]):
+        var buf = v
+        if self.free_arg_vecs.len() < 256 and buf.len() <= 16:
+            if buf.len() > 0:
+                buf.clear()
+            self.free_arg_vecs.push(buf)
 
     me cancel_pending_async_fetches(error: text) -> i64:
         val requests = self.pending_async_request_registry
@@ -550,6 +748,8 @@ class JsInterpreter:
             control_return: false,
             control_break: false,
             control_continue: false,
+            break_label: "",
+            pending_loop_label: "",
             thrown_value: JsValue.Undefined,
             control_thrown: false,
             native_id_map: [],
@@ -564,6 +764,7 @@ class JsInterpreter:
             wasm_export_body_fn_ids: [],
             wasm_export_body_module_ids: [],
             wasm_export_body_indices: [],
+            wasm_engine: WasmEngineStore.create(),
             node_require_cache_names: [],
             node_require_cache_values: [],
             node_require_last_cache_key: "",
@@ -572,12 +773,18 @@ class JsInterpreter:
             node_credential_grant_values: [],
             class_proto_fns: [],
             class_proto_ids: [],
+            class_proto_by_fn: [],
+            fn_prop_by_fn: [],
+            fn_prop_ids: [],
+            ctor_proto_slot_by_fn: [],
             promise_ctor_id: -1,
             promise_proto_id: -1,
             response_proto_id: -1,
             array_buffer_proto_id: -1,
             uint8_array_proto_id: -1,
             data_view_proto_id: -1,
+            text_encoder_proto_id: -1,
+            text_decoder_proto_id: -1,
             next_async_request_seq: 1,
             pending_async_requests: [],
             pending_async_request_registry: [],
@@ -586,7 +793,44 @@ class JsInterpreter:
             pending_promise_task_head: 0,
             promise_handlers: [],
             promise_handler_registrations: [],
+            promise_handler_live_count: 0,
+            promise_handler_free_slots: [],
+            promise_reg_heads: [],
+            promise_reg_tails: [],
+            promise_reg_prev: [],
+            promise_reg_next: [],
             next_promise_handler_id: 1,
+            async_jobs: [],
+            unhandled_rejection_ids: [],
+            unhandled_rejection_reports: [],
+            coroutines: [],
+            co_free_ids: [],
+            co_active: -1,
+            co_frames: [],
+            co_frame_cursor: 0,
+            co_suspend_frames: [],
+            co_replay: [],
+            co_replay_kinds: [],
+            co_replay_cursor: 0,
+            co_replay_keep: -1,
+            co_signal: 0,
+            co_signal_value: JsValue.Undefined,
+            co_suspend_kind: 0,
+            co_leaf_value: JsValue.Undefined,
+            co_error: js_script_error(""),
+            co_out_value: JsValue.Undefined,
+            co_memo_stack: -1,
+            co_memo_reentry: false,
+            co_memo_counter: 0,
+            co_memo_cursor: 0,
+            co_memo_index: [],
+            co_memo_span: [],
+            co_memo_skip: [],
+            co_memo_values: [],
+            co_rec_index: [],
+            co_rec_span: [],
+            co_rec_skip: [],
+            co_rec_values: [],
             next_timer_id: 1,
             pending_timer_tasks: [],
             timer_handle_ids: [],
@@ -595,6 +839,7 @@ class JsInterpreter:
             timer_time_origin_ms: 0,
             global_var_names: [],
             global_var_values: [],
+            global_var_dict: {},
             host_window_id: -1,
             host_document_id: -1,
             host_body_id: -1,
@@ -615,6 +860,7 @@ class JsInterpreter:
             host_body_mutation_hook: js_host_body_mutation_disabled,
             host_dom_bridge_generation: 0,
             host_dom_mutation_generation: 0,
+            host_dom_mutation_dirty: false,
             host_dom_element_list_id: -1,
             host_dom_element_ids: [],
             host_dom_style_ids: [],
@@ -630,10 +876,98 @@ class JsInterpreter:
             pending_host_event_callbacks: [],
             pending_host_event_captures: [],
             pending_host_event_once_flags: [],
-            host_event_sync_dispatch_blocked: false,
+            host_listener_view_target_ids: [],
+            host_listener_view_types: [],
+            host_listener_view_callbacks: [],
+            host_listener_view_captures: [],
+            host_listener_view_onces: [],
+            host_event_dispatching_ids: [],
             node_compat_enabled: true,
             execution_steps_remaining: MAX_SCRIPT_EXECUTION_STEPS,
+            execution_step_budget: MAX_SCRIPT_EXECUTION_STEPS,
+            execution_env_seen: 0,
+            lazy_native_ids: [],
+            lazy_native_fn_ids: [],
+            bytecode: js_bytecode_cache_new(),
+            jir_state: js_jir_state_new(),
+            free_arg_vecs: [],
+            bc_reg_tags: [],
+            bc_reg_nums: [],
+            bc_reg_ints: [],
+            bc_reg_vals: [],
+            bc_reg_top: 0,
+            bc_stack_code: [],
+            bc_stack_fn: [],
+            bc_stack_pc: [],
+            bc_stack_base: [],
+            bc_stack_ret: [],
+            bc_stack_new: [],
+            bc_stack_this_v: [],
+            bc_stack_arg_start: [],
+            bc_stack_arg_count: [],
+            bc_stack_args_made: [],
+            bc_stack_args_obj: [],
+            bc_stack_top: 0,
+            bc_call_args_vals: [],
+            bc_call_args_top: 0,
+            bc_cell_tags: [],
+            bc_cell_nums: [],
+            bc_cell_ints: [],
+            bc_cell_vals: [],
+            bc_fn_cell_start: [],
+            bc_fn_cell_count: [],
+            bc_fn_cell_flat: [],
+            bc_fn_lex_this: [],
+            bc_fn_has_lex_this: [],
+            js_nesting: 0,
             execution_limit_hit: false,
+            ast_cache_sources: [],
+            ast_cache_programs: [],
+            has_buffer_views: false,
+            has_accessors: false,
+            margs_obj: [],
+            margs_env: [],
+            margs_names: [],
+            margs_index: {},
+            builtin_polyfills_installed: false,
+            js_unit_ring_keys: [],
+            js_unit_ring_bytes: [],
+            js_unit_ring_probe: [],
+            js_unit_ring_len_hit: _js_unit_no_hits(),
+            js_unit_ring_vals: [],
+            js_unit_ring_next: 0,
+            js_unit_short_key: "",
+            js_unit_short_bytes: -1,
+            js_unit_short_len: 0,
+            js_unit_ascii_key: "",
+            js_unit_ascii_bytes: -1,
+            bc_ic_code_base: [],
+            bc_ic_kind: [],
+            bc_ic_shape: [],
+            bc_ic_epoch: [],
+            bc_ic_slot_or_fn: [],
+            bc_ic_holder: [],
+            bc_ic_recv_proto: [],
+            bc_ic_pic_idx: [],
+            bc_pic_kind: [],
+            bc_pic_shape: [],
+            bc_pic_epoch: [],
+            bc_pic_slot_or_fn: [],
+            bc_pic_holder: [],
+            bc_pic_recv_proto: [],
+            ctor_cache_proto_id: [],
+            ctor_cache_epoch: [],
+            bc_synced_win_id: -1,
+            bc_synced_doc_id: -1,
+            bc_synced_body_id: -1,
+            bc_synced_loc_id: -1,
+            bc_synced_nav_id: -1,
+            bc_synced_chrome_id: -1,
+            bc_synced_sstorage_id: -1,
+            bc_synced_lstorage_id: -1,
+            bc_synced_promise_id: -1,
+            bc_synced_dom_gen: -1,
+            bc_synced_dom_len: 0
         )
 
     me _timer_heap_swap(left: i64, right: i64):
@@ -704,6 +1038,501 @@ class JsInterpreter:
         val _ = self.pending_timer_tasks.pop()
         self._timer_heap_repair(index)
 
+    # ── JS string code units ────────────────────────────────────────────
+    # JsValue.String holds validated UTF-8 text; JS length, indexing, search
+    # and slicing count UTF-16 code units. Three paths, cheapest first:
+    #
+    #   short text (<= JS_UNIT_DIRECT_BYTES): ASCII answers directly
+    #       (unit == byte); other text is walked from the start. No index.
+    #   long ASCII text: answers directly and is memoized in
+    #       js_unit_ascii_key/bytes so colliding ring lengths stay O(1).
+    #   long non-ASCII text: indexed once as a JsString and found again by
+    #       content in a ring of JS_UNIT_RING_SLOTS entries, so a loop over
+    #       one string scans it once, not once per call.
+
+    fn _js_unit_slot(t: text, bytes: i64) -> i64:
+        """Ring slot holding `t`, or -1."""
+        if not self.js_unit_ring_len_hit[bytes % JS_UNIT_LEN_BUCKETS]:
+            return -1
+        val held = self.js_unit_ring_bytes.len()
+        var i = 0
+        while i < held:
+            if self.js_unit_ring_bytes[i] == bytes and t.byte_at(self.js_unit_ring_probe[i]) >= 128 and self.js_unit_ring_keys[i] == t:
+                return i
+            i = i + 1
+        -1
+
+    me _js_unit_slot_add(t: text, bytes: i64) -> i64:
+        """Index long non-ASCII `t` and return its slot; the oldest slot is
+        replaced once the ring is full."""
+        val made = js_string_from_text(t)
+        var probe = 0
+        while probe < bytes - 1 and t.byte_at(probe) < 128:
+            probe = probe + 1
+        var slot = self.js_unit_ring_keys.len()
+        if slot < JS_UNIT_RING_SLOTS:
+            self.js_unit_ring_keys.push(t)
+            self.js_unit_ring_bytes.push(bytes)
+            self.js_unit_ring_probe.push(probe)
+            self.js_unit_ring_vals.push(made)
+        else:
+            slot = self.js_unit_ring_next
+            self.js_unit_ring_keys[slot] = t
+            self.js_unit_ring_bytes[slot] = bytes
+            self.js_unit_ring_probe[slot] = probe
+            self.js_unit_ring_vals[slot] = made
+            self.js_unit_ring_next = (slot + 1) % JS_UNIT_RING_SLOTS
+        var hit = _js_unit_no_hits()
+        for held_bytes in self.js_unit_ring_bytes:
+            hit[held_bytes % JS_UNIT_LEN_BUCKETS] = true
+        self.js_unit_ring_len_hit = hit
+        slot
+
+    me _js_unit_slot_for(t: text, bytes: i64) -> i64:
+        """Slot of long text `t`, indexing it on a miss; -1 when it is ASCII."""
+        if self.js_unit_ascii_bytes == bytes and self.js_unit_ascii_key == t:
+            return -1
+        val slot = self._js_unit_slot(t, bytes)
+        if slot >= 0:
+            return slot
+        if bytes == t.len():
+            self.js_unit_ascii_key = t
+            self.js_unit_ascii_bytes = bytes
+            return -1
+        self._js_unit_slot_add(t, bytes)
+
+    me _js_string_of(t: text) -> JsString:
+        """JsString view of `t` without putting ASCII text into the ring."""
+        val bytes = t.byte_len()
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
+            return js_string_from_text(t)
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
+            return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
+        self.js_unit_ring_vals[slot]
+
+    me js_text_unit_len(t: text) -> i64:
+        """JS `length` of a string value: UTF-16 code units."""
+        val bytes = t.byte_len()
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return bytes
+            if self.js_unit_short_bytes == bytes and self.js_unit_short_key == t:
+                return self.js_unit_short_len
+            val counted = js_text_scan_unit_len(t)
+            self.js_unit_short_key = t
+            self.js_unit_short_bytes = bytes
+            self.js_unit_short_len = counted
+            return counted
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
+            return bytes
+        self.js_unit_ring_vals[slot].unit_len
+
+    me js_text_unit_at(t: text, index: i64) -> i64:
+        """UTF-16 code unit at `index`, or -1 when out of range."""
+        if index < 0:
+            return -1
+        val bytes = t.byte_len()
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                if index >= bytes:
+                    return -1
+                return t.byte_at(index)
+            return js_text_scan_unit_at(t, index)
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
+            if index >= bytes:
+                return -1
+            return t.byte_at(index)
+        js_string_unit_at(self.js_unit_ring_vals[slot], index)
+
+    me js_text_unit_char(t: text, index: i64) -> text:
+        """The string `charAt(index)` returns; "" when out of range.
+        JsValue.String cannot hold a lone surrogate until the ill-formed
+        carrier exists (design step 3), so a cut inside a surrogate pair moves
+        to just after the pair: the high half gives the whole character and
+        the low half gives "". Concatenating every position still rebuilds
+        the string."""
+        if index < 0:
+            return ""
+        val bytes = t.byte_len()
+        var ascii = false
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            ascii = bytes == t.len()
+        else:
+            ascii = self._js_unit_slot_for(t, bytes) < 0
+        if ascii:
+            if index >= bytes:
+                return ""
+            return t.substring(index, index + 1)
+        val unit = self.js_text_unit_at(t, index)
+        if unit < 0:
+            return ""
+        if unit < 0xD800 or unit > 0xDFFF:
+            return char_from_codepoint(unit)
+        if unit >= 0xDC00:
+            return ""
+        val low = self.js_text_unit_at(t, index + 1)
+        char_from_codepoint(0x10000 + ((unit - 0xD800) * 1024) + (low - 0xDC00))
+
+    me js_text_unit_code_point(t: text, index: i64) -> i64:
+        """`codePointAt(index)`: the code point starting at unit `index` (a
+        lone low half is returned as is), or -1 when out of range."""
+        val unit = self.js_text_unit_at(t, index)
+        if unit < 0xD800 or unit > 0xDBFF:
+            return unit
+        val low = self.js_text_unit_at(t, index + 1)
+        if low < 0xDC00 or low > 0xDFFF:
+            return unit
+        0x10000 + ((unit - 0xD800) * 1024) + (low - 0xDC00)
+
+    me _js_unit_cut(t: text, k: i64) -> i64:
+        """Cut position `k`, moved past the low half when it falls inside a
+        surrogate pair (see js_text_unit_char)."""
+        val unit = self.js_text_unit_at(t, k)
+        if unit >= 0xDC00 and unit <= 0xDFFF:
+            return k + 1
+        k
+
+    me js_text_unit_slice(t: text, start: i64, end: i64) -> text:
+        """Code units [start, end) as a string; the bounds are clamped. A cut
+        inside a surrogate pair moves to just after the pair, so
+        slice(a, b) + slice(b, c) == slice(a, c) still holds."""
+        var a = start
+        if a < 0:
+            a = 0
+        var b = end
+        if b < 0:
+            b = 0
+        if a >= b:
+            return ""
+        val bytes = t.byte_len()
+        var slot = -1
+        if bytes > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0 and bytes == t.len():
+            if b > bytes:
+                b = bytes
+            if a >= b:
+                return ""
+            return t.substring(a, b)
+        val cut_a = self._js_unit_cut(t, a)
+        val cut_b = self._js_unit_cut(t, b)
+        if cut_a >= cut_b:
+            return ""
+        if slot >= 0:
+            return js_string_to_text_lossy(js_string_slice(self.js_unit_ring_vals[slot], cut_a, cut_b))
+        js_string_to_text_lossy(js_string_slice(js_string_from_text(t), cut_a, cut_b))
+
+    me js_text_index_of(t: text, needle: text, from: i64) -> i64:
+        """First code-unit index at or after `from` where `needle` occurs, or -1."""
+        var start = from
+        if start < 0:
+            start = 0
+        val tb = t.byte_len()
+        var slot = -1
+        if tb > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, tb)
+        if slot >= 0:
+            return js_string_index_of(self.js_unit_ring_vals[slot], self._js_string_of(needle), start)
+        val nb = needle.byte_len()
+        if tb == t.len():
+            if nb == 0:
+                return if start > tb: tb else: start
+            if nb != needle.len() or start + nb > tb:
+                return -1
+            val hit = t.substring(start, tb).index_of(needle) ?? -1
+            return if hit < 0: -1 else: start + hit
+        js_string_index_of(js_string_from_text(t), self._js_string_of(needle), start)
+
+    me js_text_last_index_of(t: text, needle: text, from: i64) -> i64:
+        """Last code-unit index at or before `from` where `needle` occurs, or -1."""
+        var pos = from
+        if pos < 0:
+            pos = 0
+        val tb = t.byte_len()
+        var slot = -1
+        if tb > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, tb)
+        if slot >= 0:
+            return js_string_last_index_of(self.js_unit_ring_vals[slot], self._js_string_of(needle), pos)
+        val nb = needle.byte_len()
+        if tb == t.len():
+            if nb == 0:
+                return if pos > tb: tb else: pos
+            if nb != needle.len():
+                return -1
+            var max_i = tb - nb
+            if max_i < 0:
+                return -1
+            if pos < max_i:
+                max_i = pos
+            val first_b = needle.byte_at(0)
+            var i = max_i
+            while i >= 0:
+                if t.byte_at(i) == first_b and t.substring(i, i + nb) == needle:
+                    return i
+                i = i - 1
+            return -1
+        js_string_last_index_of(js_string_from_text(t), self._js_string_of(needle), pos)
+
+    me js_text_cp_to_unit(t: text, cp_index: i64) -> i64:
+        """Code-unit index of code-point index `cp_index` (the RegExp engine
+        counts code points)."""
+        val bytes = t.byte_len()
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return cp_index
+            return js_text_scan_cp_to_unit(t, cp_index)
+        if self._js_unit_slot_for(t, bytes) < 0:
+            return cp_index
+        js_text_scan_cp_to_unit(t, cp_index)
+
+    fn clone() -> JsInterpreter:
+        var cloned_calls: [CallFrame] = []
+        var ci = 0
+        while ci < self.call_stack.len():
+            cloned_calls.push(self.call_stack[ci].clone())
+            ci = ci + 1
+        JsInterpreter(
+            env_stack: self.env_stack.clone(),
+            global_env: self.global_env,
+            object_store: self.object_store.clone(),
+            call_stack: cloned_calls,
+            functions: self.functions,
+            logger: self.logger,
+            return_value: self.return_value,
+            control_return: self.control_return,
+            control_break: self.control_break,
+            control_continue: self.control_continue,
+            break_label: self.break_label,
+            pending_loop_label: self.pending_loop_label,
+            thrown_value: self.thrown_value,
+            control_thrown: self.control_thrown,
+            native_id_map: self.native_id_map,
+            bound_function_ids: self.bound_function_ids,
+            bound_function_target_ids: self.bound_function_target_ids,
+            bound_function_this_values: self.bound_function_this_values,
+            bound_function_arg_array_ids: self.bound_function_arg_array_ids,
+            wasm_export_fn_ids: self.wasm_export_fn_ids,
+            wasm_export_bound_imports: self.wasm_export_bound_imports,
+            wasm_export_const_fn_ids: self.wasm_export_const_fn_ids,
+            wasm_export_const_values: self.wasm_export_const_values,
+            wasm_export_body_fn_ids: self.wasm_export_body_fn_ids,
+            wasm_export_body_module_ids: self.wasm_export_body_module_ids,
+            wasm_export_body_indices: self.wasm_export_body_indices,
+            wasm_engine: self.wasm_engine,
+            node_require_cache_names: self.node_require_cache_names,
+            node_require_cache_values: self.node_require_cache_values,
+            node_require_last_cache_key: self.node_require_last_cache_key,
+            node_require_last_cache_value: self.node_require_last_cache_value,
+            node_credential_grant_names: self.node_credential_grant_names,
+            node_credential_grant_values: self.node_credential_grant_values,
+            class_proto_fns: self.class_proto_fns,
+            class_proto_ids: self.class_proto_ids,
+            class_proto_by_fn: self.class_proto_by_fn,
+            fn_prop_by_fn: self.fn_prop_by_fn,
+            fn_prop_ids: self.fn_prop_ids,
+            ctor_proto_slot_by_fn: self.ctor_proto_slot_by_fn,
+            promise_ctor_id: self.promise_ctor_id,
+            promise_proto_id: self.promise_proto_id,
+            response_proto_id: self.response_proto_id,
+            array_buffer_proto_id: self.array_buffer_proto_id,
+            uint8_array_proto_id: self.uint8_array_proto_id,
+            data_view_proto_id: self.data_view_proto_id,
+            text_encoder_proto_id: self.text_encoder_proto_id,
+            text_decoder_proto_id: self.text_decoder_proto_id,
+            next_async_request_seq: self.next_async_request_seq,
+            pending_async_requests: self.pending_async_requests,
+            pending_async_request_registry: self.pending_async_request_registry,
+            last_taken_async_cookie_writes: self.last_taken_async_cookie_writes,
+            pending_promise_tasks: self.pending_promise_tasks,
+            pending_promise_task_head: self.pending_promise_task_head,
+            promise_handlers: self.promise_handlers,
+            promise_handler_registrations: self.promise_handler_registrations,
+            promise_handler_live_count: self.promise_handler_live_count,
+            promise_handler_free_slots: self.promise_handler_free_slots,
+            promise_reg_heads: self.promise_reg_heads,
+            promise_reg_tails: self.promise_reg_tails,
+            promise_reg_prev: self.promise_reg_prev,
+            promise_reg_next: self.promise_reg_next,
+            next_promise_handler_id: self.next_promise_handler_id,
+            async_jobs: self.async_jobs,
+            unhandled_rejection_ids: self.unhandled_rejection_ids,
+            unhandled_rejection_reports: self.unhandled_rejection_reports,
+            coroutines: self.coroutines,
+            co_free_ids: self.co_free_ids,
+            co_active: self.co_active,
+            co_frames: self.co_frames,
+            co_frame_cursor: self.co_frame_cursor,
+            co_suspend_frames: self.co_suspend_frames,
+            co_replay: self.co_replay,
+            co_replay_kinds: self.co_replay_kinds,
+            co_replay_cursor: self.co_replay_cursor,
+            co_replay_keep: self.co_replay_keep,
+            co_signal: self.co_signal,
+            co_signal_value: self.co_signal_value,
+            co_suspend_kind: self.co_suspend_kind,
+            co_leaf_value: self.co_leaf_value,
+            co_error: self.co_error,
+            co_out_value: self.co_out_value,
+            co_memo_stack: self.co_memo_stack,
+            co_memo_reentry: self.co_memo_reentry,
+            co_memo_counter: self.co_memo_counter,
+            co_memo_cursor: self.co_memo_cursor,
+            co_memo_index: self.co_memo_index,
+            co_memo_span: self.co_memo_span,
+            co_memo_skip: self.co_memo_skip,
+            co_memo_values: self.co_memo_values,
+            co_rec_index: self.co_rec_index,
+            co_rec_span: self.co_rec_span,
+            co_rec_skip: self.co_rec_skip,
+            co_rec_values: self.co_rec_values,
+            next_timer_id: self.next_timer_id,
+            pending_timer_tasks: self.pending_timer_tasks,
+            timer_handle_ids: self.timer_handle_ids,
+            timer_handle_object_ids: self.timer_handle_object_ids,
+            timer_current_time_ms: self.timer_current_time_ms,
+            timer_time_origin_ms: self.timer_time_origin_ms,
+            global_var_names: self.global_var_names,
+            global_var_values: self.global_var_values,
+            global_var_dict: self.global_var_dict,
+            host_window_id: self.host_window_id,
+            host_document_id: self.host_document_id,
+            host_body_id: self.host_body_id,
+            host_location_id: self.host_location_id,
+            host_navigator_id: self.host_navigator_id,
+            host_chrome_id: self.host_chrome_id,
+            host_session_storage_id: self.host_session_storage_id,
+            host_local_storage_id: self.host_local_storage_id,
+            host_promise_id: self.host_promise_id,
+            host_document_title_value: self.host_document_title_value,
+            host_document_cookie_value: self.host_document_cookie_value,
+            pending_host_document_cookie_writes: self.pending_host_document_cookie_writes,
+            host_document_cookie_write_overflow: self.host_document_cookie_write_overflow,
+            host_body_inner_html_value: self.host_body_inner_html_value,
+            host_body_text_content_value: self.host_body_text_content_value,
+            host_body_inner_html_dirty: self.host_body_inner_html_dirty,
+            host_body_text_content_dirty: self.host_body_text_content_dirty,
+            host_body_mutation_hook: self.host_body_mutation_hook,
+            host_dom_bridge_generation: self.host_dom_bridge_generation,
+            host_dom_mutation_generation: self.host_dom_mutation_generation,
+            host_dom_mutation_dirty: self.host_dom_mutation_dirty,
+            host_dom_element_list_id: self.host_dom_element_list_id,
+            host_dom_element_ids: self.host_dom_element_ids,
+            host_dom_style_ids: self.host_dom_style_ids,
+            host_dom_id_snapshots: self.host_dom_id_snapshots,
+            host_dom_class_snapshots: self.host_dom_class_snapshots,
+            host_dom_value_snapshots: self.host_dom_value_snapshots,
+            host_dom_style_snapshots: self.host_dom_style_snapshots,
+            host_dom_mutation_retained_objects: self.host_dom_mutation_retained_objects,
+            host_dom_mutation_retained_bytes: self.host_dom_mutation_retained_bytes,
+            pending_host_event_ops: self.pending_host_event_ops,
+            pending_host_event_target_ids: self.pending_host_event_target_ids,
+            pending_host_event_types: self.pending_host_event_types,
+            pending_host_event_callbacks: self.pending_host_event_callbacks,
+            pending_host_event_captures: self.pending_host_event_captures,
+            pending_host_event_once_flags: self.pending_host_event_once_flags,
+            host_listener_view_target_ids: self.host_listener_view_target_ids,
+            host_listener_view_types: self.host_listener_view_types,
+            host_listener_view_callbacks: self.host_listener_view_callbacks,
+            host_listener_view_captures: self.host_listener_view_captures,
+            host_listener_view_onces: self.host_listener_view_onces,
+            host_event_dispatching_ids: self.host_event_dispatching_ids,
+            node_compat_enabled: self.node_compat_enabled,
+            execution_steps_remaining: self.execution_steps_remaining,
+            execution_step_budget: self.execution_step_budget,
+            execution_env_seen: self.execution_env_seen,
+            lazy_native_ids: self.lazy_native_ids,
+            lazy_native_fn_ids: self.lazy_native_fn_ids,
+            bytecode: self.bytecode.clone(),
+            jir_state: js_jir_state_new(),
+            free_arg_vecs: [],
+            bc_reg_tags: [],
+            bc_reg_nums: [],
+            bc_reg_ints: [],
+            bc_reg_vals: [],
+            bc_reg_top: 0,
+            bc_stack_code: [],
+            bc_stack_fn: [],
+            bc_stack_pc: [],
+            bc_stack_base: [],
+            bc_stack_ret: [],
+            bc_stack_new: [],
+            bc_stack_this_v: [],
+            bc_stack_arg_start: [],
+            bc_stack_arg_count: [],
+            bc_stack_args_made: [],
+            bc_stack_args_obj: [],
+            bc_stack_top: 0,
+            bc_call_args_vals: [],
+            bc_call_args_top: 0,
+            bc_cell_tags: self.bc_cell_tags,
+            bc_cell_nums: self.bc_cell_nums,
+            bc_cell_ints: self.bc_cell_ints,
+            bc_cell_vals: self.bc_cell_vals,
+            bc_fn_cell_start: self.bc_fn_cell_start,
+            bc_fn_cell_count: self.bc_fn_cell_count,
+            bc_fn_cell_flat: self.bc_fn_cell_flat,
+            bc_fn_lex_this: self.bc_fn_lex_this,
+            bc_fn_has_lex_this: self.bc_fn_has_lex_this,
+            js_nesting: self.js_nesting,
+            execution_limit_hit: self.execution_limit_hit,
+            ast_cache_sources: self.ast_cache_sources,
+            ast_cache_programs: self.ast_cache_programs,
+            has_buffer_views: self.has_buffer_views,
+            has_accessors: self.has_accessors,
+            margs_obj: self.margs_obj,
+            margs_env: self.margs_env,
+            margs_names: self.margs_names,
+            margs_index: self.margs_index,
+            builtin_polyfills_installed: self.builtin_polyfills_installed,
+            js_unit_ring_keys: self.js_unit_ring_keys,
+            js_unit_ring_bytes: self.js_unit_ring_bytes,
+            js_unit_ring_probe: self.js_unit_ring_probe,
+            js_unit_ring_len_hit: self.js_unit_ring_len_hit,
+            js_unit_ring_vals: self.js_unit_ring_vals,
+            js_unit_ring_next: self.js_unit_ring_next,
+            js_unit_short_key: self.js_unit_short_key,
+            js_unit_short_bytes: self.js_unit_short_bytes,
+            js_unit_short_len: self.js_unit_short_len,
+            js_unit_ascii_key: self.js_unit_ascii_key,
+            js_unit_ascii_bytes: self.js_unit_ascii_bytes,
+            bc_ic_code_base: [],
+            bc_ic_kind: [],
+            bc_ic_shape: [],
+            bc_ic_epoch: [],
+            bc_ic_slot_or_fn: [],
+            bc_ic_holder: [],
+            bc_ic_recv_proto: [],
+            bc_ic_pic_idx: [],
+            bc_pic_kind: [],
+            bc_pic_shape: [],
+            bc_pic_epoch: [],
+            bc_pic_slot_or_fn: [],
+            bc_pic_holder: [],
+            bc_pic_recv_proto: [],
+            ctor_cache_proto_id: [],
+            ctor_cache_epoch: [],
+            bc_synced_win_id: -1,
+            bc_synced_doc_id: -1,
+            bc_synced_body_id: -1,
+            bc_synced_loc_id: -1,
+            bc_synced_nav_id: -1,
+            bc_synced_chrome_id: -1,
+            bc_synced_sstorage_id: -1,
+            bc_synced_lstorage_id: -1,
+            bc_synced_promise_id: -1,
+            bc_synced_dom_gen: -1,
+            bc_synced_dom_len: 0
+        )
+
+    me close():
+        self.jir_state.coordinator.close()
+
 # ── impl extensions (split files) ────────────────────────────────────────
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_async.{JsInterpreter}
@@ -713,5 +1542,8 @@ use std.nogc_sync_mut.js.engine.interpreter_eval_member.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_array_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_native.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 
 export JsInterpreter
+export use std.js.engine.interpreter_types.{JS_UNIT_DIRECT_BYTES}

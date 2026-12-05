@@ -11,12 +11,24 @@ use app.llm_caret.a2ui.cs_app_interface.{caret_screen_sdn_v1, caret_readonly_scr
 use std.common.app_interface.contracts.{CommandDeliveryState, CommandOutcome}
 use app.llm_caret.a2ui.cs_commands.{CaretTransportDelivery}
 use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{file_exists, read_file_text}
+
+pub struct CaretA2uiWatchState:
+    session_name: text
+    screen_path: text
+    last_hash: text
+    live_enabled: bool
+    last_error: text
+    reload_count: i64
+    rollback_count: i64
 
 pub class CaretA2uiSessionStore:
     sessions: [CaretA2uiHost]
+    watches: [CaretA2uiWatchState]
 
     static fn new() -> CaretA2uiSessionStore:
-        CaretA2uiSessionStore(sessions: [])
+        CaretA2uiSessionStore(sessions: [], watches: [])
 
     fn _find_index(session_name: text) -> i64:
         var i = 0
@@ -33,6 +45,63 @@ pub class CaretA2uiSessionStore:
         val host = CaretA2uiHost.create(session_name, principal_id, secret, false, now_ms)?
         self.sessions.push(host)
         Ok(self.sessions.len() - 1)
+
+    fn _find_watch_index(session_name: text) -> i64:
+        var i = 0
+        while i < self.watches.len():
+            if self.watches[i].session_name == session_name:
+                return i
+            i = i + 1
+        -1
+
+    me _ensure_watch_idx(session_name: text, default_live: bool) -> i64:
+        val existing = self._find_watch_index(session_name)
+        if existing >= 0:
+            return existing
+        self.watches.push(CaretA2uiWatchState(
+            session_name: session_name,
+            screen_path: "",
+            last_hash: "",
+            live_enabled: default_live,
+            last_error: "",
+            reload_count: 0,
+            rollback_count: 0
+        ))
+        self.watches.len() - 1
+
+    pub me ensure_session(session_name: text, now_ms: i64) -> Result<i64, text>:
+        val idx = self._ensure_session_idx(session_name, "local_operator", "caret_session_local_secret_2026", now_ms)?
+        val _w = self._ensure_watch_idx(session_name, true)
+        Ok(idx)
+
+    pub fn session_host(self, session_name: text) -> CaretA2uiHost?:
+        val idx = self._find_index(session_name)
+        if idx < 0:
+            return None
+        Some(self.sessions[idx])
+
+    pub fn session_live_enabled(self, session_name: text) -> bool:
+        val widx = self._find_watch_index(session_name)
+        if widx < 0:
+            return false
+        self.watches[widx].live_enabled
+
+    pub fn session_watch_path(self, session_name: text) -> text:
+        val widx = self._find_watch_index(session_name)
+        if widx < 0:
+            return ""
+        self.watches[widx].screen_path
+
+    pub fn session_live_status_badge(self, session_name: text) -> text:
+        if not self.session_live_enabled(session_name):
+            return ""
+        val idx = self._find_index(session_name)
+        if idx < 0:
+            return ""
+        val host = self.sessions[idx]
+        "a2ui[gen=" + host.code_generation().to_string() +
+            " rev=" + host.runtime.revisions.composition_revision.to_string() +
+            " var=" + host.handler_variant_label + "]"
 
     fn session_count(self) -> i64:
         self.sessions.len()
@@ -61,6 +130,31 @@ pub class CaretA2uiSessionStore:
             return ""
         self.sessions[idx].first_opaque_key()
 
+    pub fn session_selected_agent_id(self, session_name: text) -> text:
+        val idx = self._find_index(session_name)
+        if idx < 0:
+            return ""
+        self.sessions[idx].selected_agent_id()
+
+    pub fn session_active_variant(self, session_name: text) -> text:
+        val idx = self._find_index(session_name)
+        if idx < 0:
+            return ""
+        self.sessions[idx].handler_variant_label
+
+    me register_session_action_variant(
+        session_name: text,
+        variant_label: text,
+        abi_tag: text,
+        handler: fn(text, [A2uiObjectEntry], i64) -> Result<text, text>,
+        now_ms: i64
+    ) -> Result<bool, text>:
+        val idx = self._ensure_session_idx(session_name, "local_operator", "caret_session_local_secret_2026", now_ms)?
+        var host = self.sessions[idx]
+        val ok = host.register_action_variant(variant_label, abi_tag, handler)?
+        self.sessions[idx] = host
+        Ok(ok)
+
     # Execute an interactive `/a2ui ...` command while persisting host state across turns.
     me handle_slash(
         d: CsDashboard,
@@ -70,12 +164,73 @@ pub class CaretA2uiSessionStore:
     ) -> Result<text, text>:
         val trimmed = cmd_line.trim()
         val idx = self._ensure_session_idx(d.session, "local_operator", "caret_session_local_secret_2026", now_ms)?
+        val widx = self._ensure_watch_idx(d.session, true)
         var host = self.sessions[idx]
 
         if trimmed == "/a2ui":
+            var w = self.watches[widx]
+            w.live_enabled = true
+            self.watches[widx] = w
             val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
             self.sessions[idx] = host
             return Ok(host.render_summary_line(tree))
+
+        if trimmed == "/a2ui live" or trimmed == "/a2ui live on" or trimmed == "/a2ui live off":
+            var w = self.watches[widx]
+            if trimmed == "/a2ui live off":
+                w.live_enabled = false
+                self.watches[widx] = w
+                self.sessions[idx] = host
+                return Ok("cs-a2ui live=off")
+            if trimmed == "/a2ui live on":
+                w.live_enabled = true
+                self.watches[widx] = w
+            val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            self.sessions[idx] = host
+            val state_label = if self.watches[widx].live_enabled: "on" else: "off"
+            return Ok("cs-a2ui live=" + state_label + " | " + host.render_summary_line(tree))
+
+        if trimmed == "/a2ui unwatch":
+            var w = self.watches[widx]
+            w.screen_path = ""
+            w.last_hash = ""
+            w.last_error = ""
+            self.watches[widx] = w
+            self.sessions[idx] = host
+            return Ok("cs-a2ui unwatched")
+
+        if trimmed == "/a2ui watch" or trimmed.starts_with("/a2ui watch "):
+            val file_path = if trimmed == "/a2ui watch": "" else: trimmed.substring(12, trimmed.byte_len()).trim()
+            if file_path == "":
+                return Err("missing_watch_screen_path")
+            var w = self.watches[widx]
+            w.screen_path = file_path
+            w.live_enabled = true
+            w.last_error = ""
+            if not file_exists(file_path):
+                w.last_hash = ""
+                w.last_error = "screen_file_missing:" + file_path
+                self.watches[widx] = w
+                val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+                self.sessions[idx] = host
+                return Ok("cs-a2ui watching " + file_path + " (pending)")
+            val sdn_src = read_file_text(file_path)
+            val next_hash = sha256_text(sdn_src)
+            match host.update_screen_dynamically(sdn_src, now_ms):
+                case Ok(_crev):
+                    w.last_hash = next_hash
+                    w.reload_count = w.reload_count + 1
+                    self.watches[widx] = w
+                    val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+                    self.sessions[idx] = host
+                    return Ok("cs-a2ui watching " + file_path + " | " + host.render_summary_line(tree))
+                case Err(err):
+                    w.last_hash = next_hash
+                    w.rollback_count = w.rollback_count + 1
+                    w.last_error = err
+                    self.watches[widx] = w
+                    self.sessions[idx] = host
+                    return Err(err)
 
         if trimmed == "/a2ui json":
             val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
@@ -83,11 +238,27 @@ pub class CaretA2uiSessionStore:
             self.sessions[idx] = host
             return Ok(msgs.join("\n"))
 
+        if trimmed == "/a2ui html":
+            val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            val html = host.render_live_html()?
+            self.sessions[idx] = host
+            return Ok(html)
+
         if trimmed.starts_with("/a2ui hotswap "):
-            val variant = trimmed.substring(14, trimmed.byte_len()).trim()
-            if variant == "":
+            val rest = trimmed.substring(14, trimmed.byte_len()).trim()
+            if rest == "":
                 return Err("missing_hotswap_variant")
-            val new_gen = host.hot_swap_handler(variant, "caret_handler_abi_v1")?
+            val raw_parts = rest.split(" ")
+            var tokens: [text] = []
+            for p in raw_parts:
+                val tp = p.trim()
+                if tp != "":
+                    tokens.push(tp)
+            if tokens.len() == 0:
+                return Err("missing_hotswap_variant")
+            val variant = tokens[0]
+            val abi_tag = if tokens.len() >= 2: tokens[1] else: "caret_handler_abi_v1"
+            val new_gen = host.hot_swap_handler(variant, abi_tag)?
             val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
             self.sessions[idx] = host
             return Ok(host.render_summary_line(tree) + " hotswap_gen=" + new_gen.to_string())
@@ -104,21 +275,60 @@ pub class CaretA2uiSessionStore:
             self.sessions[idx] = host
             return Ok(host.render_summary_line(tree))
 
+        if trimmed.starts_with("/a2ui compose file "):
+            val file_path = trimmed.substring(19, trimmed.byte_len()).trim()
+            val _crev = host.hot_reload_screen_from_file(file_path, now_ms)?
+            val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            self.sessions[idx] = host
+            return Ok(host.render_summary_line(tree))
+
         if trimmed.starts_with("/a2ui draft "):
             val body_text = trimmed.substring(12, trimmed.byte_len())
             val edit_seq = host.edit_draft_text("local_operator", "main", "/draft/body", body_text)?
             self.sessions[idx] = host
             return Ok("cs-a2ui draft_seq=" + edit_seq.to_string() + " bytes=" + body_text.byte_len().to_string())
 
-        if trimmed == "/a2ui select":
+        if trimmed == "/a2ui refresh" or trimmed.starts_with("/a2ui refresh "):
+            val search_arg = if trimmed == "/a2ui refresh": "" else: trimmed.substring(14, trimmed.byte_len()).trim()
+            val out = host.dispatch_action(
+                "caret.refresh",
+                [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: search_arg))],
+                true,
+                None,
+                CaretTransportDelivery.Sent,
+                "slash_refresh_" + now_ms.to_string(),
+                now_ms
+            )?
+            val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            self.sessions[idx] = host
+            return Ok(out.summary + " | " + host.render_summary_line(tree))
+
+        if trimmed == "/a2ui select" or trimmed.starts_with("/a2ui select "):
             val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
-            val first_key = host.first_opaque_key()
-            if first_key == "":
+            var target_key = ""
+            if trimmed == "/a2ui select":
+                target_key = host.first_opaque_key()
+            else:
+                val wanted = trimmed.substring(13, trimmed.byte_len()).trim()
+                if wanted == "":
+                    target_key = host.first_opaque_key()
+                else:
+                    var bi = 0
+                    while bi < host.key_bindings.len():
+                        val kb = host.key_bindings[bi]
+                        if kb.opaque_key == wanted or kb.session.value == wanted:
+                            target_key = kb.opaque_key
+                            break
+                        bi = bi + 1
+                    if target_key == "":
+                        self.sessions[idx] = host
+                        return Err("unknown_select_target:" + wanted)
+            if target_key == "":
                 self.sessions[idx] = host
                 return Err("no_roster_key_to_select")
             val out = host.dispatch_action(
                 "caret.select",
-                [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: first_key))],
+                [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: target_key))],
                 true,
                 None,
                 CaretTransportDelivery.Sent,
@@ -131,4 +341,51 @@ pub class CaretA2uiSessionStore:
 
         Err("unknown_a2ui_subcommand:" + trimmed)
 
-export CaretA2uiSessionStore
+    # Poll the watched `.screen.sdn` file for `d.session` using SHA-256 content-hash guard.
+    # Returns `Ok("")` when nothing changed or no watch is bound, `Ok(summary)` on reload,
+    # or `Err(diag)` on invalid SDN rollback or missing file (while preserving live screen & `/draft`).
+    me poll_watched_screen(
+        d: CsDashboard,
+        views: [SessionView],
+        now_ms: i64
+    ) -> Result<text, text>:
+        val widx = self._find_watch_index(d.session)
+        if widx < 0:
+            return Ok("")
+        var w = self.watches[widx]
+        if w.screen_path == "":
+            return Ok("")
+        val idx = self._ensure_session_idx(d.session, "local_operator", "caret_session_local_secret_2026", now_ms)?
+        var host = self.sessions[idx]
+
+        if not file_exists(w.screen_path):
+            val missing_msg = "screen_file_missing:" + w.screen_path
+            if w.last_error == missing_msg:
+                return Ok("")
+            w.last_error = missing_msg
+            self.watches[widx] = w
+            return Err("cs-a2ui missing " + w.screen_path)
+
+        val sdn_src = read_file_text(w.screen_path)
+        val next_hash = sha256_text(sdn_src)
+        if next_hash == w.last_hash:
+            return Ok("")
+
+        match host.update_screen_dynamically(sdn_src, now_ms):
+            case Ok(rev):
+                w.last_hash = next_hash
+                w.last_error = ""
+                w.reload_count = w.reload_count + 1
+                self.watches[widx] = w
+                val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+                self.sessions[idx] = host
+                Ok("cs-a2ui reloaded " + w.screen_path + " comp_rev=" + rev.to_string() + " | " + host.render_summary_line(tree))
+            case Err(err):
+                w.last_hash = next_hash
+                w.last_error = err
+                w.rollback_count = w.rollback_count + 1
+                self.watches[widx] = w
+                self.sessions[idx] = host
+                Err("cs-a2ui rollback " + w.screen_path + ": " + err)
+
+export CaretA2uiWatchState, CaretA2uiSessionStore

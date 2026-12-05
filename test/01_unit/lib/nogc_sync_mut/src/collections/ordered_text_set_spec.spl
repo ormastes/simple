@@ -1,59 +1,108 @@
+# @cover src/lib/nogc_sync_mut/src/collections/ordered_text_set.spl
+"""
+## Purpose and audience
+Executable contract for `OrderedTextSet`, the balanced ordered text set (with
+optional per-key values) in
+`src/lib/nogc_sync_mut/src/collections/ordered_text_set.spl`, written for the
+collections maintainers who own the ordered representation of the adaptive
+text containers (REQ-PSC-002 runtime equivalence across representations). The
+spec pins logarithmic height under sorted inserts, rebalancing through left,
+right and double rotations, leaf, one-child and two-child removal, values that
+stay attached to their keys, and reuse of removed slots under churn.
+## Operator workflow
+Run: bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/ordered_text_set_spec.spl
+Each scenario builds a fresh set, fills it through `insert` or `put_value`, and
+reads the result back through `keys`, `len`, `tree_height`, `get_value`,
+`entries` and `allocated_slots`.
+## Compatibility and limitations
+Keys are text compared bytewise. The height bounds are balanced-tree bounds,
+not timings. Other key types are covered by `OrderedMap`, and the hash and
+linear representations by the adaptive collection specs.
+## Verification guidance and troubleshooting
+A failure in the insert or rotation scenario means rebalancing no longer keeps
+the tree shallow or sorted; a failure in the removal scenario means a leaf,
+one-child or two-child delete corrupted ordering or balance; a failure in the
+value scenario means a payload detached from its key; a failure in the churn
+scenario means removed slots are no longer reused.
+"""
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_c0_census_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: ordered-text-set
 use std.spec.*
 use std.nogc_sync_mut.src.collections.ordered_text_set.OrderedTextSet
 
 describe "OrderedTextSet balanced storage":
     it "keeps sorted inserts logarithmically shallow":
+        # @req REQ-PSC-002
+        step("Insert 1024 ascending text keys, the worst case for an unbalanced tree")
         var tree = OrderedTextSet.new()
         for index in 0..1024:
             expect(tree.insert("key-{index}")).to_be(true)
-        expect(tree.len()).to_equal(1024)
+        step("Check the length, the height bound and membership of a present and an absent key")
+        expect(tree.len()).to_equal(1024)  # oracle: 1024 distinct keys were inserted
         expect(tree.tree_height()).to_be_less_than(20)
         expect(tree.contains_key("key-1023")).to_be(true)
         expect(tree.contains_key("absent")).to_be(false)
 
     it "preserves keys through left, right, and double rotations":
+        # @req REQ-PSC-002
+        step("Insert nine keys in an order that forces left, right and double rotations")
         var tree = OrderedTextSet.new()
         for key in ["m", "a", "z", "c", "b", "y", "x", "q", "r"]:
             expect(tree.insert(key)).to_be(true)
+        step("Insert a duplicate and read all keys back in sorted order")
         expect(tree.insert("c")).to_be(false)
         expect(tree.keys()).to_equal(["a", "b", "c", "m", "q", "r", "x", "y", "z"])
-        expect(tree.len()).to_equal(9)
+        expect(tree.len()).to_equal(9)  # oracle: nine distinct keys, the duplicate was refused
 
     it "rebalances leaf, one-child, and two-child removals":
+        # @req REQ-PSC-002
+        step("Fill the set with nine keys")
         var tree = OrderedTextSet.new()
         for key in ["m", "a", "z", "c", "b", "y", "x", "q", "r"]:
             tree.insert(key)
+        step("Remove an absent key, then the root, a one-child node and a leaf")
         expect(tree.remove("missing")).to_be(false)
         expect(tree.remove("m")).to_be(true)
         expect(tree.remove("y")).to_be(true)
         expect(tree.remove("a")).to_be(true)
+        step("Check the surviving keys, length and height")
         expect(tree.keys()).to_equal(["b", "c", "q", "r", "x", "z"])
-        expect(tree.len()).to_equal(6)
+        expect(tree.len()).to_equal(6)  # oracle: nine keys minus the three removed
         expect(tree.tree_height()).to_be_less_than(6)
 
     it "keeps values attached to keys through replacement and two-child removal":
+        # @req REQ-PSC-002
+        step("Store four keyed values and replace one of them")
         var tree = OrderedTextSet.new()
         expect(tree.put_value("m", "middle")).to_be(true)
         expect(tree.put_value("a", "first")).to_be(true)
         expect(tree.put_value("z", "last")).to_be(true)
         expect(tree.put_value("q", "successor")).to_be(true)
         expect(tree.put_value("q", "updated")).to_be(false)
+        step("Remove the two-child root and read every remaining value")
         expect(tree.remove("m")).to_be(true)
         expect(tree.get_value("m")).to_be_nil()
         expect(tree.get_value("q") ?? "").to_equal("updated")
         expect(tree.get_value("a") ?? "").to_equal("first")
         expect(tree.get_value("z") ?? "").to_equal("last")
-        expect(tree.entries().len()).to_equal(3)
+        expect(tree.entries().len()).to_equal(3)  # oracle: four keys were stored and one was removed
 
     it "reuses removed slots during sustained churn":
+        # @req REQ-PSC-002
+        step("Insert 128 keys and record how many slots the set allocated")
         var tree = OrderedTextSet.new()
         for index in 0..128:
             tree.insert("key-{index}")
         val allocated = tree.allocated_slots()
+        step("Remove all 128 keys, then insert 128 different keys")
         for index in 0..128:
             expect(tree.remove("key-{index}")).to_be(true)
-        expect(tree.len()).to_equal(0)
+        expect(tree.len()).to_equal(0)  # oracle: all 128 keys were removed
         for index in 128..256:
             expect(tree.insert("key-{index}")).to_be(true)
+        step("Check that the second batch reused the freed slots instead of growing storage")
         expect(tree.allocated_slots()).to_equal(allocated)
-        expect(tree.len()).to_equal(128)
+        expect(tree.len()).to_equal(128)  # oracle: 128 new keys were inserted into the emptied set

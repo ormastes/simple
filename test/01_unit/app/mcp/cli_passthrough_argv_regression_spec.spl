@@ -1,0 +1,39 @@
+# Regression spec for MCP CLI passthrough argv safety, JSON whitespace booleans,
+# NUL-byte flag sanitization, cross-platform env routing, and dispatch wiring.
+# @req REQ-SSPEC-APP
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use app.mcp.cli_passthrough (_cli_args_for_name, _cli_positional_error, _cli_unsafe_field, _cli_has_nul_arg)
+
+describe "MCP CLI passthrough argv regression invariants":
+    it "only space-splits files and permits negative tokens inside single-arg queries":
+        step("Verify query with -1 is accepted while multi-word files injection is refused")
+        val query_body = "{\"query\":\"SELECT x WHERE y = -1\"}"
+        expect(_cli_unsafe_field(query_body)).to_equal("")
+        expect(_cli_positional_error(query_body, "simple_ast_query")).to_equal("")
+        expect(_cli_unsafe_field("{\"files\":\"src/app/mcp/cli_passthrough.spl -o out\"}")).to_equal("files")
+        expect(_cli_unsafe_field("{\"path\":\"--output=/tmp/x\"}")).to_equal("path")
+
+    it "handles arbitrary JSON whitespace around boolean flags":
+        step("Verify _extract_bool_arg via extract_field recognizes spaced colon booleans")
+        val spaced_body = "{\"apply\" : true,\"no_cache\" :  true,\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\"}"
+        val argv = _cli_args_for_name("sspec-maintain", spaced_body, "simple_sspec_maintain")
+        expect(argv).to_equal(["sspec-maintain", "test/01_unit/app/mcp/cli_passthrough_spec.spl", "--apply", "--no-cache"])
+
+    it "rejects interior NUL bytes across both positional and flag argv elements":
+        step("Verify _cli_has_nul_arg catches NUL in non-positional flags such as --filter")
+        val clean_args = _cli_args_for_name("test", "{\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\",\"filter\":\"-slow\"}", "simple_test")
+        expect(_cli_has_nul_arg(clean_args)).to_equal(false)
+        val dirty_args = _cli_args_for_name("test", "{\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\",\"filter\":\"ok\u{0}bad\"}", "simple_test")
+        expect(_cli_has_nul_arg(dirty_args)).to_equal(true)
+
+    it "executes CLI passthrough via canonical env/native overlay and dispatches sspec tools":
+        step("Verify cli_passthrough avoids bare env/shell_cmd and main_dispatch routes sspec tools")
+        val passthrough_src = file_read("src/app/mcp/cli_passthrough.spl")
+        expect(passthrough_src).to_contain("/usr/bin/env")
+        expect(passthrough_src).to_contain("process_run_bounded_environment_v1")
+        expect(passthrough_src.contains("shell_cmd(")).to_equal(false)
+        val dispatch_src = file_read("src/app/mcp/main_dispatch.spl")
+        expect(dispatch_src).to_contain("simple_sspec_maintain")
+        expect(dispatch_src).to_contain("simple_sspec_scan")

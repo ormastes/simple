@@ -1,11 +1,51 @@
 # @tag:in-development
-# Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+# Reason: Struct me self-field writeback is not yet supported in the pure-Simple interpreter.
 # @req NFR-PSC-002 NFR-PSC-003
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_set.spl
 # @cover src/lib/nogc_sync_mut/sffi/collection_capture.spl
+"""# Profile-switchable hash probe counts
+
+## Purpose and audience
+For the collection owners of the adaptive set and map containers under
+`src/lib/nogc_sync_mut/src/collections` and of the bounded capture in
+`sffi/collection_capture.spl`. Performance requirement REQ-PSC-008 asks for
+scaling evidence before production readiness; this spec supplies the hash
+probe part (NFR-PSC-002 and NFR-PSC-003).
+
+At 32, 64, 128 and 256 entries it forces hash storage in the text set, text
+map, generic map and delegated generic set. Each container gets a distinct
+`ast://` site and runs n successful plus n unsuccessful lookups. It checks the
+results and that the captured per-site `lookup_count` is exactly 2n, the probe
+total lies from 2n through 16n, and collisions do not exceed probes.
+
+## Operator workflow
+Run `bin/simple test test/05_perf/collections/profile_switchable_hash_probe_spec.spl`.
+The metric rows come from the existing bounded execution-owned capture path.
+
+## Compatibility and limitations
+The upper probe bound is a fixture-specific scaling guard for these keys, not a
+deterministic worst-case guarantee for hash tables. The spec does not measure
+insertion or removal probes, allocations, copied bytes, RSS, warm latency or
+adversarial collision distributions. Robust and critical policies must keep
+rejecting unbounded hash selection independently. Tagged in-development, so
+no performance PASS is claimed until an admitted source-matched pure-Simple
+runtime has run it.
+
+## Verification guidance and troubleshooting
+A failure means a hash container returned a wrong membership result or a false
+positive, the captured lookup count differs from 2n, or probes or collisions
+left their bound. Read the captured site rows for the failing size first.
+"""
+
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: hash-probe-counts
+
 use std.spec.*
 use std.nogc_sync_mut.sffi.collection_capture.{collection_capture_begin, collection_capture_finish}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
@@ -35,7 +75,9 @@ fn require_hash_site(body: text, site: text, expected_lookups: i64):
 
 describe "profile-switchable hash probe counts":
     it "records bounded probes and collisions at n, 2n, 4n, and 8n":
+        # REQ-PSC-008: hash probe scaling is verified before production readiness
         val target = "x86_64-v3"
+        step("Configure a policy that allows hash storage")
         val policy = AdaptiveSetProfile(
             linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         for size in [32, 64, 128, 256]:
@@ -44,6 +86,7 @@ describe "profile-switchable hash probe counts":
             val text_map_site = "ast://perf/hash/text-map/{size}#stable"
             val generic_map_site = "ast://perf/hash/generic-map/{size}#stable"
             val generic_set_site = "ast://perf/hash/generic-set/{size}#stable"
+            step("Build four containers forced to hash storage at distinct sites")
             var text_set = AdaptiveTextSet.with_site_and_target(policy, text_set_site, target)
             var text_map = AdaptiveTextMap.with_site_and_target(policy, text_map_site, target)
             var generic_map: AdaptiveMap<i64, i64> = AdaptiveMap.with_site_and_target(
@@ -63,6 +106,7 @@ describe "profile-switchable hash probe counts":
             expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
             expect(generic_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
             expect(generic_set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+            step("Run n successful and n unsuccessful lookups on every container")
             var text_set_hits: i64 = 0
             var text_map_hits: i64 = 0
             var generic_map_hits: i64 = 0
@@ -89,7 +133,8 @@ describe "profile-switchable hash probe counts":
             expect(text_map_hits).to_equal(size)
             expect(generic_map_hits).to_equal(size)
             expect(generic_set_hits).to_equal(size)
-            expect(false_positives).to_equal(0)
+            expect(false_positives).to_equal(0)  # oracle: every probed key was absent, so no lookup may report membership
+            step("Finish the capture and check lookup, probe and collision rows for each site")
             val body = collection_capture_finish() ?? ""
             val lookups = 2 * size
             require_hash_site(body, text_set_site, lookups)

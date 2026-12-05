@@ -1,16 +1,56 @@
-use std.spec.{describe, it, expect}
-use compiler.frontend.core._AstExpr.nodes.{expr_store_state_take, expr_store_state_install}
-use compiler.frontend.core._AstExpr.nodes.{expr_reset, expr_attr_apply_config,
+"""
+## Purpose and audience
+Executable spec of the expression-store snapshot used by the parser context
+for the frontend maintainers who own the flat expression arena in
+`src/compiler/10.frontend/core/_AstExpr/nodes.spl`. `expr_store_state_take()`
+detaches the expression columns (tag, string values, extra payload) and leaves
+fresh detached stores behind; `expr_store_state_install()` re-attaches a
+snapshot. The attribute placement modes `direct`, `column` and `sparse_hash`
+for the `extra` and `s_val` columns must all honour that contract, so two
+interleaved snapshots never read each other's values.
+
+## Operator workflow
+Run: `simple test test/01_unit/compiler/frontend/expr_store_state_take_install_spec.spl`
+from the repository root. The second scenario resets the expression store and
+reconfigures the placement attribute through `expr_attr_apply_config`; it
+restores the configured test environment with `expr_reset()` at the end.
+
+## Compatibility and limitations
+The spec drives the real expression constructors (`expr_string_lit`,
+`expr_if_expr`, `expr_int_lit`) and accessors, so it pins observable node
+values, not the private column layout. Placement modes other than the three
+listed here are not exercised. Regression reference:
+`node_attr_expr_take_reuses_detached_values_2026_11_14`.
+
+## Verification guidance and troubleshooting
+A failure on the empty-store expectation means `take` left old columns
+attached. A failure after the outer snapshot is re-installed means `install`
+did not restore the saved values for that mode. A failure on the fresh node
+ids means take did not start a clean owner (fresh nodes must reuse ids 0 and 1
+with empty values). The failing placement name appears in the loop variable of
+the failing expectation.
+"""
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/data/node_tree_storage.md
+# @manual_section: expr-store-state-snapshot
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.core._AstExpr.nodes.{expr_store_state_take, expr_store_state_install, expr_reset, expr_attr_apply_config, expr_int_lit, expr_string_lit, expr_if_expr}
+use compiler.frontend.core._AstExpr.expr_attr_switch.{
     expr_attr_extra_placement, expr_attr_s_val_placement,
-    expr_attr_extra_present, expr_attr_s_val_present,
-    expr_int_lit, expr_string_lit, expr_if_expr}
+    expr_attr_extra_present, expr_attr_s_val_present}
 use compiler.frontend.core._AstExpr.accessors.{expr_get_str, expr_get_extra}
 
 describe "ExprStoreState ParseContext snapshot (stage 1)":
     it "take leaves fresh stores and install restores the snapshot":
+        # @req REQ-PSC-003
+        step("Take the live expression store and take again to observe the fresh store left behind")
         val a = expr_store_state_take()
         val fresh = expr_store_state_take()
-        expect(fresh.expr_tag.len()).to_equal(0)
+        expect(fresh.expr_tag.len()).to_equal(0)  # oracle: take leaves empty stores, so the fresh snapshot holds zero expression tags
+        step("Install the first snapshot and compare its tag count after another take")
         expr_store_state_install(a)
         val again = expr_store_state_take()
         expect(again.expr_tag.len()).to_equal(a.expr_tag.len())
@@ -18,36 +58,41 @@ describe "ExprStoreState ParseContext snapshot (stage 1)":
 
     it "starts empty detached stores after take and preserves both interleaved snapshots":
         # bug=node_attr_expr_take_reuses_detached_values_2026_11_14
+        # @req REQ-PSC-003
         for placement in ["direct", "column", "sparse_hash"]:
+            step("Configure the placement mode and build an outer string node and if node")
             expr_reset()
             expect(expr_attr_apply_config("extra={placement},s_val={placement}").is_ok()).to_equal(true)
             val old_text = expr_string_lit("outer", 0)
             val old_if = expr_if_expr(0, 0, 37, 0)
+            step("Take the outer snapshot and confirm it carries the outer values and placement")
             val outer = expr_store_state_take()
             expect(outer.expr_s_val[old_text]).to_equal("outer")
-            expect(outer.expr_extra[old_if]).to_equal(37)
+            expect(outer.expr_extra[old_if]).to_equal(37)  # oracle: expr_if_expr stores 37 in the extra payload of the outer if node
             expect(expr_attr_extra_placement()).to_equal(placement)
             expect(expr_attr_s_val_placement()).to_equal(placement)
             if placement != "direct":
-                expect(expr_attr_extra_present()).to_equal(0)
-                expect(expr_attr_s_val_present()).to_equal(0)
+                expect(expr_attr_extra_present()).to_equal(0)  # oracle: a detached non-direct store has no present extra rows
+                expect(expr_attr_s_val_present()).to_equal(0)  # oracle: a detached non-direct store has no present string rows
             # No expr_reset: take itself must have installed fresh owners.
+            step("Build fresh nodes without a reset and confirm they reuse the old ids with empty values")
             val fresh_zero = expr_int_lit(9, 0)
             val fresh_one = expr_int_lit(10, 0)
             expect(fresh_zero).to_equal(old_text)
             expect(fresh_one).to_equal(old_if)
             expect(expr_get_str(fresh_zero)).to_equal("")
-            expect(expr_get_extra(fresh_one)).to_equal(-1)
+            expect(expr_get_extra(fresh_one)).to_equal(-1)  # oracle: an int literal has no extra payload, which reads back as the -1 sentinel
             val inner_text = expr_string_lit("inner", 0)
             val inner_if = expr_if_expr(0, 0, 73, 0)
             val inner = expr_store_state_take()
+            step("Install the outer snapshot and then the inner one and read each value back")
             expr_store_state_install(outer)
             expect(expr_get_str(old_text)).to_equal("outer")
-            expect(expr_get_extra(old_if)).to_equal(37)
+            expect(expr_get_extra(old_if)).to_equal(37)  # oracle: the outer snapshot restores the 37 stored by the outer if node
             expr_store_state_install(inner)
             expect(expr_get_str(fresh_zero)).to_equal("")
-            expect(expr_get_extra(fresh_one)).to_equal(-1)
+            expect(expr_get_extra(fresh_one)).to_equal(-1)  # oracle: the inner snapshot keeps the int literal's -1 no-extra sentinel
             expect(expr_get_str(inner_text)).to_equal("inner")
-            expect(expr_get_extra(inner_if)).to_equal(73)
+            expect(expr_get_extra(inner_if)).to_equal(73)  # oracle: expr_if_expr stored 73 in the extra payload of the inner if node
         # Restore the configured test environment after exercising all modes.
         expr_reset()

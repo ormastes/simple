@@ -1,0 +1,69 @@
+--- a/.github/workflows/t32-tools-build.yml
++++ b/.github/workflows/t32-tools-build.yml
+@@ -430,15 +430,38 @@
+             fi
+             printf 'cache_root_%s: "%s"\n' "$name" "$tool_cache_root" >> build/phase4-tools/evidence/tool-selection.sdn
+             printf 'diagnostic_temp_root_%s: "%s"\n' "$name" "$tool_tmp_root" >> build/phase4-tools/evidence/tool-selection.sdn
++            build_argv=("$producer" native-build
++              --source src/compositions/kernel_llvm_cranelift
++              --source src/compiler --source src/app --source src/lib
++              --source examples/10_tooling/trace32_tools
++              --source "$(dirname "$entry")"
++              --entry-closure --entry "$entry" --target "$BUILD_TARGET"
++              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root"
++              --output "$output")
++            current_cmm=0
++            if [ "$RUNNER_OS" = Windows ]; then
++              case "$name" in cmm_lsp|t32_lsp_mcp) current_cmm=1 ;; esac
++            fi
+             rc=0
+-            TMPDIR="$tool_tmp_root" TEMP="$tool_tmp_root" TMP="$tool_tmp_root" timeout 2700 "$producer" native-build \
+-              --source src/compositions/kernel_llvm_cranelift \
+-              --source src/compiler --source src/app --source src/lib \
+-              --source examples/10_tooling/trace32_tools \
+-              --source "$(dirname "$entry")" \
+-              --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
+-              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root" \
+-              --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
++            if [ "$current_cmm" -eq 1 ]; then
++              current_source=$(git rev-parse HEAD)
++              TMPDIR="$tool_tmp_root" TEMP="$tool_tmp_root" TMP="$tool_tmp_root" \
++                python scripts/check/phase4-cmm-offline-binary-acceptance.py --run-current-build \
++                  --profile "$name" --binary "$output" --source-revision "$current_source" --target "$BUILD_TARGET" \
++                  --producer "$producer" --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
++                  --origin-run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
++                  --evidence "build/phase4-tools/evidence/$name.build.binding.sdn" --build-argv "${build_argv[@]}" \
++                  > "build/phase4-tools/evidence/$name.build.supervisor.log" 2>&1 || rc=$?
++              observed_log="build/phase4-tools/evidence/$name.build.binding.build.artifacts/build.log"
++              if [ -f "$observed_log" ]; then
++                cp "$observed_log" "build/phase4-tools/evidence/$name.build.log"
++              else
++                cp "build/phase4-tools/evidence/$name.build.supervisor.log" "build/phase4-tools/evidence/$name.build.log"
++              fi
++            else
++              TMPDIR="$tool_tmp_root" TEMP="$tool_tmp_root" TMP="$tool_tmp_root" timeout 2700 "${build_argv[@]}" \
++                > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
++            fi
+             python - "$tool_tmp_root" "$PWD/build/phase4-tools/evidence/$name.stderr-spills" "$rc" <<'PY'
+           import hashlib
+           from pathlib import Path
+@@ -481,6 +504,19 @@
+             fi
+             if "$@" --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
+                 > "build/phase4-tools/evidence/$name.acceptance.log" 2>&1; then
++              if [ "$current_cmm" -eq 1 ]; then
++                output_sha=$(sha256sum "$output" | cut -d ' ' -f 1)
++                if ! python scripts/check/phase4-cmm-offline-binary-acceptance.py --current-build \
++                    --profile "$name" --binary "$output" --source-revision "$current_source" --target "$BUILD_TARGET" \
++                    --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
++                    --expected-binary-sha256 "$output_sha" --build-receipt "build/phase4-tools/evidence/$name.build.binding.sdn" \
++                    --evidence "build/phase4-tools/evidence/$name.expanded.acceptance.sdn" \
++                    > "build/phase4-tools/evidence/$name.expanded.acceptance.log" 2>&1; then
++                  printf '%s=EXPANDED_ACCEPTANCE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
++                  failures=$((failures + 1))
++                  continue
++                fi
++              fi
+               printf '%s=PASS\n' "$name" >> build/phase4-tools/evidence/STATUS
+             else
+               if grep -q '^failure_kind: "prerequisite"$' "build/phase4-tools/evidence/$name.acceptance.sdn"; then

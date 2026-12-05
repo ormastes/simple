@@ -4,265 +4,695 @@
 # pkg add      -- adds dependency to package.sdn and installs
 # pkg remove   -- removes from package.sdn and cache
 
+use app.pkg.add_manifest.{PackageAddRequest, package_add_request, add_dependency_manifest_source, valid_package_dependency_alias}
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
-use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, get_cache_dir}
-use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
-use app.io.mod.{env_get, process_run}
+use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id, confirm_git_origin, _locked_git_cache}
+use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content, require_no_pending_git_update}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
 
 use std.io_runtime.{file_exists, read_file_text_result}
-use std.io_runtime.{file_write}
+use std.io_runtime.{file_write, host_os, file_delete}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_lock, file_unlock, file_rename, file_atomic_write}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.package_sffi.{create_symlink}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present, path_final_existing, path_identity_same}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 
-# Shell helper
-fn shell_run(command: text) -> (text, text, i64):
-    val os = env_get("OS")
-    var is_windows = false
-    if os != nil and os != "":
-        is_windows = os.lower().contains("windows")
-    if is_windows:
-        process_run("cmd.exe", ["/c", command])
-    else:
-        process_run("/bin/sh", ["-c", command])
-
-
-# Get current working directory
-fn get_cwd() -> text:
-    val (out, _, _) = shell_run("pwd")
-    out.trim()
+fn valid_package_view_name(name: text) -> bool:
+    valid_package_dependency_alias(name)
 
 @always_inline
 fn _read_package_source(path: text) -> Result<text, text>:
     read_file_text_result(path)
 
 
-# Create symlink from packages/ dir to cache
-fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
-    val link_path = "{packages_dir}/{name}"
-    # Remove existing link/dir
-    if file_exists(link_path):
-        val (_, _, rm_code) = shell_run("rm -rf \"{link_path}\"")
-        if rm_code != 0:
+# Windows checkout views own their files independently of the evictable cache.
+# Existing destinations are never removed or changed by this narrow path.
+fn git_package_view_matches(destination: text, source: text, source_identity: text, commit: text) -> bool:
+    if not dir_is_real_no_follow(destination + "/.git"):
+        return false
+    val (head, _, head_code) = process_run("git", ["-C", destination, "rev-parse", "HEAD"])
+    if head_code != 0 or head.trim() != commit:
+        return false
+    val (recorded, _, record_code) = process_run("git", ["-C", destination, "config", "--local", "--get-all", "simple.packageSource"])
+    if record_code == 0:
+        if recorded.trim() != source_identity:
             return false
-    # Create symlink
-    val (_, link_err, link_code) = shell_run("ln -sf \"{target}\" \"{link_path}\"")
-    if link_code != 0:
-        print "    Warning: symlink failed ({link_err}), copying instead..."
-        val (_, cp_err, cp_code) = shell_run("cp -r \"{target}\" \"{link_path}\"")
-        return cp_code == 0
+    elif record_code == 1:
+        # Older views recorded the originating cache checkout as their Git remote.
+        val (origin, _, origin_code) = process_run("git", ["-C", destination, "config", "--local", "--get-all", "remote.origin.url"])
+        val prior_cache = file_canonicalize(origin.trim()) ?? ""
+        if origin_code != 0 or prior_cache == "" or not dir_is_real_no_follow(prior_cache + "/.git"):
+            return false
+        if confirm_git_origin(prior_cache, source).is_err():
+            return false
+    else:
+        return false
+    val (status, _, status_code) = process_run("git", ["--no-optional-locks", "-C", destination, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])
+    status_code == 0 and status.trim() == ""
+
+fn create_git_package_view(packages_dir: text, name: text, target: text, commit: text, source: text) -> bool:
+    if not valid_package_view_name(name) or not is_git_commit_id(commit) or
+            not dir_is_real_no_follow(packages_dir) or not dir_is_real_no_follow(target):
+        return false
+    val source_identity = sha256_text("simple-package-git-view-source/1:" + source)
+    if not sha256_lower_hex_valid(source_identity):
+        return false
+    val destination = packages_dir + "/" + name
+    val (tree, _, tree_code) = process_run("git", ["-C", target, "ls-tree", "-r", commit])
+    if tree_code != 0:
+        return false
+    # A Windows tracked checkout cannot silently reinterpret links or omit submodules.
+    for row in tree.split("\n"):
+        if row.starts_with("120000 ") or row.starts_with("160000 "):
+            return false
+    if dir_is_real_no_follow(destination):
+        return git_package_view_matches(destination, source, source_identity, commit)
+    val scratch = match secure_temp_dir(packages_dir, ".simple-git-view-"):
+        case Ok(value): value
+        case Err(_): return false
+    val checkout = scratch + "/checkout"
+    val (_, _, clone_code) = process_run("git", ["-c", "core.hooksPath=NUL", "clone", "--local", "--no-hardlinks", "--no-checkout", "--", target, checkout])
+    if clone_code != 0:
+        return false
+    val (_, _, checkout_code) = process_run("git", ["-C", checkout, "-c", "core.hooksPath=NUL", "checkout", "--detach", commit, "--"])
+    if checkout_code != 0:
+        return false
+    val (actual, _, actual_code) = process_run("git", ["-C", checkout, "rev-parse", "HEAD"])
+    if actual_code != 0 or actual.trim() != commit:
+        return false
+    val (_, _, record_code) = process_run("git", ["-C", checkout, "config", "--local", "simple.packageSource", source_identity])
+    if record_code != 0:
+        return false
+    # Windows native publication is MoveFileEx without REPLACE_EXISTING.
+    # Failure leaves the old destination intact and the private stage inert.
+    match file_publish_noreplace(checkout, destination):
+        case Ok(published):
+            if published:
+                dir_remove(scratch, false)
+            published
+        case Err(_): false
+
+# Windows directory junctions preserve live development-path semantics without
+# symlink privilege or a recursive copy fallback. cmd's builtin is used only
+# with canonical absolute operands excluding its expansion/control characters.
+fn windows_junction_operand_safe(path: text) -> bool:
+    if path.byte_len() < 3 or path.byte_at(1) != 58 or
+            not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(path.substring(0, 1)) or
+            (path.byte_at(2) != 47 and path.byte_at(2) != 92):
+        return false
+    # Drive-absolute local paths only. UNC/device paths and command expansion
+    # characters are deliberately unsupported by this narrow builtin adapter.
+    for index in 0..path.byte_len():
+        val byte = path.byte_at(index)
+        if byte < 32 or byte == 127:
+            return false
+    for character in path.chars():
+        if "\"&|<>^%!()".contains(character):
+            return false
     true
+
+fn windows_package_cmd_candidate(system_root: text) -> text:
+    val root = system_root.replace("\\", "/")
+    if not windows_junction_operand_safe(root) or root.contains("..") or root.ends_with("/"):
+        return ""
+    root + "/System32/cmd.exe"
+
+fn windows_package_cmd() -> text:
+    # Explicit environment authority: no PATH/current-directory lookup or
+    # fallback to a project cmd.exe. Require the resolved executable to remain
+    # at the exact expected SystemRoot location (reject reparse redirection).
+    val command = windows_package_cmd_candidate(env_get("SystemRoot"))
+    if command == "":
+        return ""
+    val resolved = match path_final_existing(command):
+        case Ok(value): value
+        case Err(_): return ""
+    if resolved.path.lower() != command.lower():
+        return ""
+    command
+
+fn windows_path_view_matches(destination: text, target: text) -> bool:
+    if dir_is_real_no_follow(destination):
+        return false
+    val actual = match path_final_existing(destination):
+        case Ok(value): value
+        case Err(_): return false
+    val expected = match path_final_existing(target):
+        case Ok(value): value
+        case Err(_): return false
+    path_identity_same(actual, expected)
+
+fn create_windows_path_package_view(packages_dir: text, name: text, target: text,
+        lock: LockFile?) -> bool:
+    if not valid_package_view_name(name) or not dir_is_real_no_follow(packages_dir):
+        return false
+    val parent = file_canonicalize(packages_dir) ?? ""
+    val desired = file_canonicalize(target) ?? ""
+    if not windows_junction_operand_safe(parent) or not windows_junction_operand_safe(desired) or
+            not dir_is_real_no_follow(desired):
+        return false
+    val destination = parent + "/" + name
+    val present = match path_entry_present(destination):
+        case Ok(value): value
+        case Err(_): return false
+    var prior = ""
+    if present:
+        val locked = match lock:
+            case Some(value): value
+            case _: return false
+        val entry = match locked.find_entry(name):
+            case Some(value): value
+            case _: return false
+        if entry.source_type != "path":
+            return false
+        prior = file_canonicalize(entry.path) ?? ""
+        if prior == "" or not windows_path_view_matches(destination, prior):
+            return false
+        if windows_path_view_matches(destination, desired):
+            return true
+    val scratch = match secure_temp_dir(parent, ".simple-path-view-"):
+        case Ok(value): value
+        case Err(_): return false
+    val staged = scratch + "/junction"
+    if not windows_junction_operand_safe(staged):
+        return false
+    val command = windows_package_cmd()
+    if command == "":
+        return false
+    # Separate operands contain no embedded quotes/control characters. The
+    # Windows process owner quotes each space-containing operand individually;
+    # no composite shell payload is passed through argv escaping. Canonical
+    # staged/target paths do not end in a backslash (except a bare drive root,
+    # which has no spaces and needs no argv quotes).
+    val (_, _, code) = process_run(command, ["/d", "/v:off", "/c", "mklink", "/J",
+        staged.replace("/", "\\"), desired.replace("/", "\\")])
+    if code != 0 or not windows_path_view_matches(staged, desired):
+        return false
+    if present:
+        if not windows_path_view_matches(destination, prior) or not file_rename(destination, scratch + "/previous"):
+            return false
+    val published = match file_publish_noreplace(staged, destination):
+        case Ok(value): value
+        case Err(_): false
+    if not published and present:
+        # Restore only into an absent alias; never overwrite another writer.
+        file_publish_noreplace(scratch + "/previous", destination)
+    # Stages retain old junctions and failed preparations for explicit recovery.
+    published
+
+
+# A lock is an ownership witness, never permission to remove an arbitrary leaf.
+# readlink is used only as a flagless POSIX type probe; its textual output is not
+# parsed, so paths containing whitespace cannot be silently rewritten.
+fn package_link_matches(path: text, expected: text) -> bool:
+    val (_, _, code) = process_run("readlink", [path])
+    if code != 0:
+        return false
+    val actual = file_canonicalize(path) ?? ""
+    val target = file_canonicalize(expected) ?? ""
+    actual != "" and target != "" and actual == target
+
+fn prior_package_view_target(entry: LockEntry) -> text:
+    if entry.source_type == "path":
+        return file_canonicalize(entry.path) ?? ""
+    if entry.source_type != "git" or not is_git_commit_id(entry.git_commit):
+        return ""
+    val pinned = Dependency(name: entry.name, version_constraint: "*", git_url: entry.git_url,
+        git_branch: "", git_tag: "", git_rev: entry.git_commit, path: "")
+    val selection = match _locked_git_cache(pinned):
+        case Ok(value): value
+        case Err(_): return ""
+    val target = selection.path.value
+    if confirm_git_origin(target, entry.git_url).is_err():
+        return ""
+    val (head, _, code) = process_run("git", ["-C", target, "rev-parse", "HEAD"])
+    if code != 0 or head.trim() != entry.git_commit:
+        return ""
+    file_canonicalize(target) ?? ""
+
+fn package_view_owned_target(lock: LockFile?, name: text, destination: text = "") -> text:
+    match lock:
+        case Some(value):
+            match value.find_entry(name):
+                case Some(entry):
+                    # Older writers linked branch/tag cache directories. Adopt
+                    # only a symlink whose actual checkout still proves the
+                    # locked source and exact commit, before resolution mutates
+                    # any cache. Never adopt a directory at the public leaf.
+                    if entry.source_type == "git" and destination != "":
+                        val (_, _, link_code) = process_run("readlink", [destination])
+                        val actual = file_canonicalize(destination) ?? ""
+                        if link_code == 0 and actual != "" and is_git_commit_id(entry.git_commit):
+                            val (head, _, head_code) = process_run("git", ["-C", actual, "rev-parse", "HEAD"])
+                            if head_code == 0 and head.trim() == entry.git_commit:
+                                if not confirm_git_origin(actual, entry.git_url).is_err():
+                                    return actual
+                    return prior_package_view_target(entry)
+                case _: ()
+        case _: ()
+    ""
+
+# Caller holds the project view writer lock through lockfile publication. Only
+# cooperating writers are serialized; hostile parent-directory mutation requires
+# a future dirfd owner and is outside this workspace ownership contract.
+fn create_package_link(packages_dir: text, name: text, target: text,
+        previous_target: text = "") -> bool:
+    if not valid_package_view_name(name) or not dir_is_real_no_follow(packages_dir):
+        return false
+    val parent = file_canonicalize(packages_dir) ?? ""
+    val desired = file_canonicalize(target) ?? ""
+    if parent == "" or desired == "" or not dir_is_real_no_follow(desired):
+        return false
+    val destination = parent + "/" + name
+    val present = match path_entry_present(destination):
+        case Ok(value): value
+        case Err(_): return false
+    if not present:
+        # Native symlink() creates exclusively and refuses every existing leaf.
+        return create_symlink(desired, destination)
+    if previous_target == "" or not package_link_matches(destination, previous_target):
+        return false
+    if package_link_matches(destination, desired):
+        return true
+    val scratch = match secure_temp_dir(parent, ".simple-link-view-"):
+        case Ok(value): value
+        case Err(_): return false
+    val staged = scratch + "/link"
+    if not create_symlink(desired, staged):
+        dir_remove(scratch, false)
+        return false
+    # POSIX rename replaces the link entry without following its target. No
+    # directory, recursive copy, or recursive delete fallback is permitted.
+    val unchanged = package_link_matches(destination, previous_target)
+    val published = unchanged and file_rename(staged, destination)
+    if not published:
+        file_delete(staged)
+    dir_remove(scratch, false)
+    published
+
+fn remove_package_link(packages_dir: text, name: text, lock: LockFile?) -> bool:
+    if not valid_package_view_name(name) or not dir_is_real_no_follow(packages_dir):
+        return false
+    val parent = file_canonicalize(packages_dir) ?? ""
+    if parent == "":
+        return false
+    val destination = parent + "/" + name
+    match path_entry_present(destination):
+        case Ok(false): return true
+        case Err(_): return false
+        case _: ()
+    val witness = package_view_owned_target(lock, name, destination)
+    if witness == "" or not package_link_matches(destination, witness):
+        return false
+    file_delete(destination)
+
+
+# Cooperating writers hold the project lock. This extra content check avoids
+# undoing an unexpected edit by an outside editor; it is not a filesystem CAS.
+fn restore_package_manifest_if_unchanged(path: text, expected: text, original: text) -> bool:
+    val current = match _read_package_source(path):
+        case Ok(value): value
+        case Err(_): return false
+    if current != expected:
+        return false
+    file_atomic_write(path, original)
+
+
+fn remove_windows_git_dependency(manifest_path: text, original: text, updated: text,
+        packages_dir: text, name: text, lock: LockFile?) -> Result<bool, text>:
+    if not valid_package_view_name(name):
+        return Err("invalid package alias")
+    if not dir_is_real_no_follow(packages_dir):
+        if file_atomic_write(manifest_path, updated):
+            return Ok(true)
+        return Err("failed to write package manifest")
+    val parent = file_canonicalize(packages_dir) ?? ""
+    if parent == "":
+        return Err("invalid package view parent")
+    val destination = parent + "/" + name
+    val present = path_entry_present(destination)?
+    if not present:
+        if file_atomic_write(manifest_path, updated):
+            return Ok(true)
+        return Err("failed to write package manifest")
+    val locked = match lock:
+        case Some(value): value
+        case _: return Err("missing package view ownership lock")
+    val entry = match locked.find_entry(name):
+        case Some(value): value
+        case _: return Err("missing package view ownership entry")
+    var identity = ""
+    if entry.source_type == "path":
+        if not windows_path_view_matches(destination, entry.path):
+            return Err("refusing foreign or changed Windows path view")
+    elif entry.source_type == "git" and is_git_commit_id(entry.git_commit):
+        identity = sha256_text("simple-package-git-view-source/1:" + entry.git_url)
+        if not sha256_lower_hex_valid(identity) or not dir_is_real_no_follow(destination) or
+                not git_package_view_matches(destination, entry.git_url, identity, entry.git_commit):
+            return Err("refusing foreign, changed or dirty Windows package view")
+    else:
+        return Err("Windows removal requires a locked Git or path view")
+    val scratch = secure_temp_dir(parent, ".simple-removed-git-view-")?
+    if not file_atomic_write(manifest_path, updated):
+        dir_remove(scratch, false)
+        return Err("failed to write package manifest; original view retained")
+    # Keep the clean checkout recoverable without retaining the public alias.
+    # Recheck after manifest publication; neither failure path recursively deletes.
+    val unchanged = if entry.source_type == "path":
+        windows_path_view_matches(destination, entry.path)
+    else:
+        git_package_view_matches(destination, entry.git_url, identity, entry.git_commit)
+    if not unchanged or not file_rename(destination, scratch + "/checkout"):
+        dir_remove(scratch, false)
+        if not restore_package_manifest_if_unchanged(manifest_path, updated, original):
+            return Err("view relocation refused and manifest rollback failed; inspect retained view")
+        return Err("view relocation refused; original manifest restored")
+    Ok(true)
+
+
+fn remove_posix_package_dependency(manifest_path: text, original: text, updated: text,
+        packages_dir: text, name: text, lock: LockFile?) -> Result<bool, text>:
+    # The caller holds the project writer lock. Preflight without modifying the
+    # view; an unwritable manifest must leave the original installation intact.
+    if dir_is_real_no_follow(packages_dir):
+        val parent = file_canonicalize(packages_dir) ?? ""
+        if parent == "" or not valid_package_view_name(name):
+            return Err("invalid package view")
+        val destination = parent + "/" + name
+        val present = path_entry_present(destination)?
+        if present:
+            val witness = package_view_owned_target(lock, name, destination)
+            if witness == "" or not package_link_matches(destination, witness):
+                return Err("refusing unowned or changed package view")
+    if not file_atomic_write(manifest_path, updated):
+        return Err("failed to write package manifest; original view retained")
+    if dir_is_real_no_follow(packages_dir):
+        if not remove_package_link(packages_dir, name, lock):
+            if not restore_package_manifest_if_unchanged(manifest_path, updated, original):
+                return Err("view removal refused and manifest rollback failed; view retained")
+            return Err("view removal refused; original manifest restored")
+    Ok(true)
 
 
 # ============================================================================
 # pkg install
 # ============================================================================
 
+fn frozen_dependency_error(dep: Dependency, lock: LockFile) -> text:
+    val entry = match lock.find_entry(dep.name):
+        case Some(value): value
+        case _: return "Frozen lock is missing dependency '{dep.name}'"
+    if dep.is_git():
+        match locked_git_dependency(dep, entry):
+            case Err(error): return error
+            case Ok(_): return ""
+    if dep.is_path():
+        if entry.source_type != "path" or entry.path != dep.path:
+            return "Frozen path does not match dependency '{dep.name}'"
+        return ""
+    if entry.source_type != "registry":
+        return "Frozen source does not match dependency '{dep.name}'"
+    ""
+
+# Schema 2 binds exact manifest bytes and dependency selection. Whitespace edits
+# intentionally require a normal install; no collision-prone shortcut is used.
+fn lock_input_source(source: text, include_dev: bool) -> text:
+    "include_dev={include_dev}\n{source}"
+
+fn frozen_input_error(lock: LockFile, source: text, include_dev: bool) -> text:
+    if lock.version != 2 or lock.input_source == "":
+        return "Frozen install requires a schema 2 lock; run pkg install to refresh it"
+    if lock.input_source != lock_input_source(source, include_dev):
+        return "Frozen lock inputs differ from package.sdn or dev selection"
+    ""
+
+fn lock_inputs_changed(lock: LockFile, source: text, include_dev: bool) -> bool:
+    # Schema 1 has no input binding. Preserve its exact commits during normal
+    # migration rather than interpreting absent evidence as an update request.
+    lock.input_source != "" and lock.input_source != lock_input_source(source, include_dev)
+
+# Shared by human and structured dry-run dispatch before either reports success.
+fn validate_frozen_lock(manifest: PackageManifest, source: text, include_dev: bool, lock: LockFile?) -> Result<bool, text>:
+    val locked = match lock:
+        case Some(value): value
+        case _: return Err("--frozen requires package.lock.sdn to exist")
+    val input_error = frozen_input_error(locked, source, include_dev)
+    if input_error != "":
+        return Err(input_error)
+    for dep in manifest.dependencies:
+        val mismatch = frozen_dependency_error(dep, locked)
+        if mismatch != "":
+            return Err(mismatch)
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            val mismatch = frozen_dependency_error(dep, locked)
+            if mismatch != "":
+                return Err(mismatch)
+    Ok(true)
+
+struct PackageInstallLayout:
+    manifest_path: text
+    lock_path: text
+    view_path: text
+
+struct PackageInstallSummary:
+    names: [text]
+    dependencies: i64
+    dev_dependencies: i64
+
 fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    if not file_exists(manifest_path):
-        print "pkg install: no package.sdn found in {project_dir}"
-        print "Run 'simple pkg init' to create a project."
-        return 1
+    val layout = PackageInstallLayout(manifest_path: "{project_dir}/package.sdn",
+        lock_path: "{project_dir}/package.lock.sdn", view_path: "{project_dir}/packages")
+    match install_package_layout(layout, frozen, dry_run, include_dev, false):
+        case Ok(_): 0
+        case Err(reason):
+            print "pkg install: {reason}"
+            1
 
-    # Parse manifest
-    val manifest_result = parse_manifest_file(manifest_path)
-    var manifest: PackageManifest = PackageManifest.empty()
-    match manifest_result:
-        case Ok(m):
-            manifest = m
-        case Err(e):
-            print "pkg install: {e}"
-            return 1
-
-    val all_deps = manifest.dependencies.len() + (if include_dev: manifest.dev_dependencies.len() else: 0)
-    if all_deps == 0:
-        print "No dependencies to install."
-        return 0
-
-    # Load lock file if present
-    val lock_path = "{project_dir}/package.lock.sdn"
-    var lock: LockFile? = nil
-
-    if frozen:
-        match parse_lock_file(lock_path):
-            case Ok(value): lock = value
-            case Err(error):
-                print "pkg install: {error}"
-                return 1
-        if not lock.?:
-            print "pkg install: --frozen requires package.lock.sdn to exist"
-            return 1
-
-    if not frozen:
-        match parse_lock_file(lock_path):
-            case Ok(value): lock = value
-            case Err(error):
-                print "pkg install: {error}"
-                return 1
-
-    # Dry run: just show what would be installed
+fn install_package_layout(layout: PackageInstallLayout, frozen: bool, dry_run: bool,
+        include_dev: bool, quiet: bool) -> Result<PackageInstallSummary, text>:
+    # Keep the old lock witness stable until all view operations and lock write
+    # finish. Dry-run remains read-only; Windows shares this same writer lock.
     if dry_run:
-        print "Would install {all_deps} dependencies:"
-        for dep in manifest.dependencies:
-            print "  {dep.to_text()}"
-        if include_dev:
-            for dep in manifest.dev_dependencies:
-                print "  {dep.to_text()} (dev)"
-        return 0
+        return _install_package_layout_locked(layout, frozen, dry_run, include_dev, quiet)
+    val handle = file_lock(layout.lock_path + ".view-writer", 10)
+    if handle < 0:
+        return Err("Cannot acquire package view writer lock")
+    val result = _install_package_layout_locked(layout, frozen, dry_run, include_dev, quiet)
+    file_unlock(handle)
+    result
 
-    print "Resolving {all_deps} dependencies..."
-    print ""
+fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dry_run: bool,
+        include_dev: bool, quiet: bool, added_view: PackageAddViewAttempt? = None) -> Result<PackageInstallSummary, text>:
+    if not dry_run:
+        require_no_pending_git_update(layout.lock_path)?
+    if not file_exists(layout.manifest_path):
+        return Err("Manifest file not found: " + layout.manifest_path)
+    # Parse and bind the same bytes; a second read could race a workspace edit.
+    val manifest_source = _read_package_source(layout.manifest_path)?
+    val manifest = parse_manifest(manifest_source, true)?
+    var selected: [Dependency] = []
+    for dep in manifest.dependencies:
+        selected.push(dep)
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            selected.push(dep)
+    var names: [text] = []
+    for dep in selected:
+        if (dep.is_git() or dep.is_path()) and not valid_package_view_name(dep.name):
+            return Err("Invalid Git/path dependency alias '{dep.name}'")
+        if names.contains(dep.name):
+            return Err("Package dependency appears more than once: " + dep.name)
+        names.push(dep.name)
 
-    # Resolve all dependencies
-    val resolution = resolve_all(manifest, lock, include_dev)
+    val summary = PackageInstallSummary(names: names, dependencies: manifest.dependencies.len(),
+        dev_dependencies: if include_dev: manifest.dev_dependencies.len() else: 0)
+    val prior_lock = parse_lock_file(layout.lock_path)?
+    var lock = prior_lock
+    if frozen:
+        validate_frozen_lock(manifest, manifest_source, include_dev, lock)?
+    elif val Some(locked) = lock:
+        if lock_inputs_changed(locked, manifest_source, include_dev):
+            lock = None
 
-    if resolution.has_errors():
-        print ""
-        print "Errors during resolution:"
-        for err in resolution.errors:
-            print "  {err}"
-        return 1
+    if dry_run:
+        if not quiet:
+            print "Would install {names.len()} dependencies:"
+            for dep in selected:
+                print "  {dep.to_text()}"
+        return Ok(summary)
 
-    # Create packages/ directory
-    val packages_dir = "{project_dir}/packages"
-    val (_, _, mkdir_code) = shell_run("mkdir -p \"{packages_dir}\"")
-    if mkdir_code != 0:
-        print "pkg install: failed to create packages/ directory"
-        return 1
+    if selected.len() == 0:
+        if not frozen and not write_lock_file(layout.lock_path, [], lock_input_source(manifest_source, include_dev)):
+            return Err("Failed to write package lock: " + layout.lock_path)
+        if not quiet:
+            print "No dependencies to install."
+        return Ok(summary)
 
-    # Create symlinks
-    var linked = 0
-    for resolved in resolution.resolved:
-        if resolved.source_type == "path":
-            val success = create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
-            if success:
-                print "  Linked {resolved.name} -> {resolved.cache_path}"
-                linked = linked + 1
-            else:
-                print "  Failed to link {resolved.name}"
+    if not quiet:
+        print "Resolving {names.len()} dependencies..."
+    var prior_targets: [text] = []
+    for name in names:
+        if host_os() == "windows":
+            prior_targets.push("")
         else:
-            val success = create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
-            if success:
-                print "  Linked {resolved.name} ({resolved.version})"
-                linked = linked + 1
-            else:
-                print "  Failed to link {resolved.name}"
+            prior_targets.push(package_view_owned_target(prior_lock, name, layout.view_path + "/" + name))
+    val resolution = resolve_all(manifest, lock, include_dev, quiet)
+    if resolution.has_errors():
+        return Err("Errors during resolution:\n  " + resolution.errors.join("\n  "))
 
-    # Generate lock file
+    val view = layout.view_path
+    if not dir_is_real_no_follow(view) and not dir_create_all(view):
+        return Err("Failed to create package view directory: " + view)
+    if not dir_is_real_no_follow(view):
+        return Err("Package view must be a real directory: " + view)
+
+    var failed: [text] = []
+    for resolved in resolution.resolved:
+        var witness = ""
+        var witness_index = 0
+        for name in names:
+            if name == resolved.name:
+                witness = prior_targets[witness_index]
+            witness_index = witness_index + 1
+        val success = if host_os() == "windows" and resolved.source_type == "git":
+            create_git_package_view(view, resolved.name, resolved.cache_path, resolved.git_commit, resolved.git_url)
+        elif host_os() == "windows" and resolved.source_type == "path":
+            create_windows_path_package_view(view, resolved.name, resolved.cache_path, prior_lock)
+        else:
+            create_package_link(view, resolved.name, resolved.cache_path, witness)
+        if not success:
+            failed.push(resolved.name)
+        else:
+            match added_view:
+                case Some(attempt): attempt.record(resolved)
+                case None: ()
+            if not quiet:
+                print "  Linked {resolved.name} ({resolved.version})"
+    if failed.len() > 0 or resolution.resolved.len() != names.len():
+        return Err("One or more packages failed to install: " + failed.join(", "))
+
     if not frozen:
         var lock_entries: [LockEntry] = []
         for resolved in resolution.resolved:
-            lock_entries.push(LockEntry(
-                name: resolved.name,
-                version: resolved.version,
-                source_type: resolved.source_type,
-                git_url: resolved.git_url,
-                git_commit: resolved.git_commit,
-                path: resolved.path
-            ))
-        val wrote_lock = write_lock_file(lock_path, lock_entries)
-        if wrote_lock:
-            print ""
-            print "Generated package.lock.sdn"
+            lock_entries.push(LockEntry(name: resolved.name, version: resolved.version, source_type: resolved.source_type,
+                git_url: resolved.git_url, git_commit: resolved.git_commit, path: resolved.path))
+        if not write_lock_file(layout.lock_path, lock_entries, lock_input_source(manifest_source, include_dev)):
+            return Err("Failed to write package lock: " + layout.lock_path)
+        if not quiet:
+            print "Generated {layout.lock_path}"
 
-    print ""
-    print "Installed {linked}/{all_deps} packages to packages/"
-    0
+    if not quiet:
+        print "Installed {names.len()}/{names.len()} packages to {view}"
+    Ok(summary)
 
 
 # ============================================================================
 # pkg add <name> --git <url>
 # ============================================================================
 
+# Narrow ownership receipt for a previously absent alias during one locked add.
+# This is not serialized or accepted as authority for an existing destination.
+class PackageAddViewAttempt:
+    name: text
+    var materialized: ResolvedDep?
+
+    me record(resolved: ResolvedDep):
+        if resolved.name == self.name:
+            self.materialized = Some(resolved)
+
+fn _prepare_added_view_attempt(layout: PackageInstallLayout, name: text) -> Result<PackageAddViewAttempt?, text>:
+    val parent = file_canonicalize(layout.view_path) ?? ""
+    if parent != "":
+        if not dir_is_real_no_follow(parent): return Err("Package view parent is not a real directory")
+        val present = path_entry_present(parent + "/" + name)?
+        if present: return Ok(None)
+    else:
+        # Distinguish a genuinely absent view directory from a dangling link or
+        # unexpected non-directory. The project parent must already exist.
+        val present = path_entry_present(layout.view_path)?
+        if present: return Err("Package view parent cannot be adopted")
+    Ok(Some(PackageAddViewAttempt(name: name, materialized: None)))
+
+fn _rollback_added_view(layout: PackageInstallLayout, attempt: PackageAddViewAttempt?) -> Result<(), text>:
+    val receipt = match attempt:
+        case Some(value): value
+        case None: return Ok(())
+    val resolved = match receipt.materialized:
+        case Some(value): value
+        case None: return Ok(())
+    if not dir_is_real_no_follow(layout.view_path): return Err("Fresh package view parent changed")
+    val parent = file_canonicalize(layout.view_path) ?? ""
+    if parent == "": return Err("Fresh package view parent unavailable")
+    val destination = parent + "/" + receipt.name
+    if host_os() == "windows":
+        if resolved.source_type == "git":
+            val identity = sha256_text("simple-package-git-view-source/1:" + resolved.git_url)
+            if not sha256_lower_hex_valid(identity) or not dir_is_real_no_follow(destination) or
+                    not git_package_view_matches(destination, resolved.git_url, identity, resolved.git_commit):
+                return Err("Fresh Git view changed; retained for inspection")
+        elif resolved.source_type == "path":
+            if not windows_path_view_matches(destination, resolved.cache_path):
+                return Err("Fresh path view changed; retained for inspection")
+        else: return Err("Unsupported fresh package view")
+        val scratch = secure_temp_dir(parent, ".simple-failed-add-view-")?
+        if not file_rename(destination, scratch + "/view"):
+            return Err("Cannot relocate fresh package view; retained for inspection")
+    else:
+        if not package_link_matches(destination, resolved.cache_path) or not file_delete(destination):
+            return Err("Fresh package link changed or cannot be removed; retained for inspection")
+    Ok(())
+
+
 fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text,
           git_tag: text, path_dep: text, is_dev: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    # Parse name and optional version from spec
-    var name = package_spec
-    var version_constraint = "*"
-    if package_spec.contains("@"):
-        val parts = package_spec.split("@")
-        name = parts[0]
-        if parts.len() > 1:
-            version_constraint = parts[1]
-
-    # Read and parse current manifest
-    val source = match _read_package_source(manifest_path):
-        case Ok(content): content
-        case Err(error):
-            print "pkg add: {error}"
+    val request = match package_add_request(package_spec, git_url, git_branch, git_tag, path_dep, is_dev):
+        case Ok(value): value
+        case Err(reason):
+            print "pkg add: {reason}"
             return 1
-    val manifest_result = parse_manifest(source)
-    var manifest: PackageManifest = PackageManifest.empty()
-    match manifest_result:
-        case Ok(m): manifest = m
-        case Err(e):
-            print "pkg add: {e}"
-            return 1
+    val layout = PackageInstallLayout(manifest_path: project_dir + "/package.sdn",
+        lock_path: project_dir + "/package.lock.sdn", view_path: project_dir + "/packages")
+    match add_package_layout(layout, request, false):
+        case Ok(_): 0
+        case Err(reason):
+            print "pkg add: {reason}"
+            1
 
-    # Check if already exists
-    if manifest.has_dep(name):
-        print "pkg add: dependency '{name}' already exists."
-        print "Use 'simple pkg update {name}' to change it."
-        return 1
+@allow(primitive_api) # reason: quiet controls CLI progress rendering only, not package identity or installation policy
+pub fn add_package_layout(layout: PackageInstallLayout, request: PackageAddRequest,
+        quiet: bool) -> Result<PackageInstallSummary, text>:
+    val handle = file_lock(layout.lock_path + ".view-writer", 10)
+    if handle < 0: return Err("Cannot acquire package view writer lock")
+    val result = _add_package_layout_locked(layout, request, quiet)
+    file_unlock(handle)
+    result
 
-    # Build dependency entry SDN text
-    var dep_sdn = ""
-    if path_dep != "":
-        dep_sdn = "    {name}:\n        path: {path_dep}\n"
-    elif git_url != "":
-        dep_sdn = "    {name}:\n        git: \"{git_url}\"\n"
-        if git_tag != "":
-            dep_sdn = "{dep_sdn}        tag: {git_tag}\n"
-        elif git_branch != "" and git_branch != "main":
-            dep_sdn = "{dep_sdn}        branch: {git_branch}\n"
-    elif version_constraint != "*":
-        dep_sdn = "    {name}: \"{version_constraint}\"\n"
-    else:
-        dep_sdn = "    {name}: \"*\"\n"
-
-    # Insert into manifest text
-    val section = if is_dev: "dev_dependencies" else: "dependencies"
-    var new_source = ""
-    if source.contains("{section}:"):
-        # Insert after section header
-        val lines = source.split("\n")
-        var result: [text] = []
-        var found_section = false
-        var inserted = false
-        for line in lines:
-            result.push(line)
-            if not inserted and line.trim() == "{section}:":
-                found_section = true
-            elif found_section and not inserted:
-                # Check if we're still in the section
-                if line.trim() == "" or (not line.starts_with("    ") and not line.starts_with("\t") and line.trim() != ""):
-                    # Insert before this line (end of section)
-                    # Actually insert before the blank line
-                    val last = result.pop()
-                    result.push(dep_sdn.trim_end())
-                    result.push(last)
-                    inserted = true
-        if not inserted:
-            result.push(dep_sdn.trim_end())
-        new_source = result.join("\n")
-    else:
-        # Add new section at end
-        new_source = "{source}\n{section}:\n{dep_sdn}"
-
-    val wrote = file_write(manifest_path, new_source)
-    if not wrote:
-        print "pkg add: failed to write {manifest_path}"
-        return 1
-
-    if path_dep != "":
-        print "Added {name} (path: {path_dep})"
-    elif git_url != "":
-        print "Added {name} (git: {git_url})"
-    else:
-        print "Added {name} ({version_constraint})"
-
-    # Auto-install the new dependency
-    print ""
-    do_install(project_dir: project_dir, frozen: false, dry_run: false, include_dev: is_dev)
+fn _add_package_layout_locked(layout: PackageInstallLayout, request: PackageAddRequest,
+        quiet: bool) -> Result<PackageInstallSummary, text>:
+    require_no_pending_git_update(layout.lock_path)?
+    val original = _read_package_source(layout.manifest_path)?
+    val prospective = add_dependency_manifest_source(original, request)?
+    val added_view = _prepare_added_view_attempt(layout, request.dependency.name)?
+    if not file_atomic_write(layout.manifest_path, prospective):
+        return Err("Failed to publish dependency manifest")
+    # Include all existing dev dependencies: adding a normal dependency must
+    # not silently remove them from the shared exact lock input selection.
+    match _install_package_layout_locked(layout, false, false, true, quiet, added_view):
+        case Ok(summary): Ok(summary)
+        case Err(reason):
+            # Remove only the new alias proven absent before this transaction.
+            # Other managed-view updates are not a multi-view rollback journal.
+            val cleanup_error = match _rollback_added_view(layout, added_view):
+                case Ok(_): ""
+                case Err(issue): "; " + issue
+            if not restore_package_manifest_if_unchanged(layout.manifest_path, prospective, original):
+                return Err(reason + cleanup_error + "; manifest rollback refused or failed; inspect current manifest")
+            Err(reason + cleanup_error + "; original manifest restored")
 
 
 # ============================================================================
@@ -270,6 +700,22 @@ fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text
 # ============================================================================
 
 fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
+    val handle = file_lock(project_dir + "/package.lock.sdn.view-writer", 10)
+    if handle < 0:
+        return 1
+    val result = _do_remove_locked(project_dir, package_name, dev_only)
+    file_unlock(handle)
+    result
+
+fn _do_remove_locked(project_dir: text, package_name: text, dev_only: bool) -> i64:
+    match require_no_pending_git_update(project_dir + "/package.lock.sdn"):
+        case Ok(_): ()
+        case Err(reason):
+            print "pkg remove: {reason}"
+            return 1
+    if not valid_package_view_name(package_name):
+        print "pkg remove: invalid dependency name"
+        return 1
     val manifest_path = "{project_dir}/package.sdn"
     val source = match _read_package_source(manifest_path):
         case Ok(content): content
@@ -334,17 +780,26 @@ fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
         return 1
 
     val new_source = result.join("\n")
-    val wrote = file_write(manifest_path, new_source)
-    if not wrote:
-        print "pkg remove: failed to write {manifest_path}"
-        return 1
-
-    # Remove symlink from packages/
-    val link_path = "{project_dir}/packages/{package_name}"
-    if file_exists(link_path):
-        val (_, _, rm_code) = shell_run("rm -rf \"{link_path}\"")
-        if rm_code == 0:
-            print "Removed packages/{package_name} symlink"
+    if host_os() == "windows":
+        val prior_lock = match parse_lock_file(project_dir + "/package.lock.sdn"):
+            case Ok(value): value
+            case Err(_): return 1
+        match remove_windows_git_dependency(manifest_path, source, new_source,
+                project_dir + "/packages", package_name, prior_lock):
+            case Err(reason):
+                print "pkg remove: {reason}"
+                return 1
+            case Ok(_): ()
+    else:
+        val prior_lock = match parse_lock_file(project_dir + "/package.lock.sdn"):
+            case Ok(value): value
+            case Err(_): return 1
+        match remove_posix_package_dependency(manifest_path, source, new_source,
+                project_dir + "/packages", package_name, prior_lock):
+            case Err(reason):
+                print "pkg remove: {reason}"
+                return 1
+            case Ok(_): ()
 
     print "Removed dependency '{package_name}' from package.sdn"
     0

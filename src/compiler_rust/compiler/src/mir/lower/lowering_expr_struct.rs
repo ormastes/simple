@@ -1,7 +1,7 @@
 //! Struct/field/index expression lowering: StructInit, FieldAccess, Index.
 
 use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
-use crate::hir::{HirExpr, HirType, TypeId};
+use crate::hir::{HirExpr, HirExprKind, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
@@ -12,6 +12,13 @@ impl<'a> MirLowerer<'a> {
         for field in fields {
             field_regs.push(self.lower_expr(field)?);
         }
+
+        // Todo 611 (heap fields): remember what each initializer lowered to,
+        // so the `StructInit` below can record which fields it stored raw.
+        let track_raw_fields =
+            self.block_array_release
+                && (!self.array_move_sites.block_release_owned_fields.is_empty() || !self.fresh_obj_owned.is_empty());
+        let lowered_field_regs = if track_raw_fields { field_regs.clone() } else { Vec::new() };
 
         // For builtin type "constructors" (str, int), box integer-typed
         // fields as RuntimeValues so the codegen receives tagged values.
@@ -178,14 +185,30 @@ impl<'a> MirLowerer<'a> {
         // field initialiser must be snapshotted. `field_types` here is the
         // DECLARED field type list, so the kind decision is made on the
         // declaration, not on whatever happened to flow in.
+        //
+        // An initialiser written INLINE as a struct literal of exactly the
+        // declared field type is built in place instead: its block was
+        // allocated by the `StructInit` just emitted for it, the literal has
+        // no name and its register no other use, so the snapshot would copy a
+        // block nobody else can reach and then leak the source (one block
+        // per construction, bug native_struct_arg_per_call_leak_2026-12-01,
+        // "Inline literal built in place").
         let mut field_regs = field_regs;
         for (i, field_ty) in field_types.iter().enumerate() {
             if i < field_regs.len() {
+                if self.is_inline_struct_literal_block(fields.get(i), field_regs[i], *field_ty)? {
+                    continue;
+                }
                 field_regs[i] = self.copy_if_value_type(field_regs[i], *field_ty)?;
             }
         }
 
-        self.with_func(|func, current_block| {
+        let raw_fields: Vec<Option<VReg>> = lowered_field_regs
+            .iter()
+            .zip(field_regs.iter())
+            .map(|(lowered, stored)| (lowered == stored).then_some(*stored))
+            .collect();
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::StructInit {
@@ -199,6 +222,31 @@ impl<'a> MirLowerer<'a> {
                 field_values: field_regs,
             });
             dest
+        })?;
+        if track_raw_fields {
+            self.struct_init_raw_fields.insert(dest, raw_fields);
+        }
+        Ok(dest)
+    }
+
+    /// `reg` holds the block of the inline struct literal `init`: the HIR
+    /// node is a `StructInit` of exactly `field_ty`, and `reg` is defined by
+    /// a `MirInst::StructInit` of that type (not an `@inject` constructor
+    /// call, a boxed scalar, or anything else the literal may lower to). Such
+    /// a block is freshly allocated and reachable only through `reg`.
+    fn is_inline_struct_literal_block(&mut self, init: Option<&HirExpr>, reg: VReg, field_ty: TypeId) -> MirLowerResult<bool> {
+        let Some(init) = init else {
+            return Ok(false);
+        };
+        if !matches!(&init.kind, HirExprKind::StructInit { ty, .. } if *ty == field_ty) || init.ty != field_ty {
+            return Ok(false);
+        }
+        self.with_func(|func, _| {
+            func.blocks
+                .iter()
+                .rev()
+                .flat_map(|b| b.instructions.iter().rev())
+                .any(|inst| matches!(inst, MirInst::StructInit { dest, type_id, .. } if *dest == reg && *type_id == field_ty))
         })
     }
 
@@ -466,10 +514,26 @@ impl<'a> MirLowerer<'a> {
 
         // Check if the receiver is a tuple type. Labeled tuple indexing also
         // lowers through rt_tuple_get because MIR stores fields positionally.
+        // On the JIT lane only a literal index inside the static arity reads
+        // the field directly: `rt_tuple_get` answers nil past the end. Any
+        // other index (a runtime value, a negative or out-of-arity literal)
+        // takes the generic `rt_index_get` path below, which counts a
+        // negative index from the end and reports an index outside the tuple
+        // as the interpreter does. AOT lanes keep `rt_tuple_get` for every
+        // index (`block_array_release` marks the JIT lane).
+        // Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 3)
+        let jit_lane = self.block_array_release;
+        let literal_index_within = |arity: usize| {
+            !jit_lane || matches!(index.kind, HirExprKind::Integer(i) if i >= 0 && (i as usize) < arity)
+        };
         let is_tuple = self
             .type_registry
             .and_then(|tr| tr.get(receiver_ty))
-            .is_some_and(|t| matches!(t, crate::hir::HirType::Tuple(_) | crate::hir::HirType::LabeledTuple(_)));
+            .is_some_and(|t| match t {
+                crate::hir::HirType::Tuple(elems) => literal_index_within(elems.len()),
+                crate::hir::HirType::LabeledTuple(fields) => literal_index_within(fields.len()),
+                _ => false,
+            });
 
         let raw_result = if is_tuple {
             // Use rt_tuple_get(tuple_rv, index_u64) for tuples
@@ -598,6 +662,40 @@ impl<'a> MirLowerer<'a> {
                     args: vec![array_reg, index_reg],
                 });
                 raw_word
+            });
+        } else if element_expr_ty == TypeId::F64
+            && self.is_f64_lane_array(receiver_ty)
+            && matches!(
+                index_ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        {
+            // Packed `[f64]` read: one call returning the raw double, exactly
+            // where the generic path ended in `rt_array_get` + `UnboxFloat`.
+            // The accessor checks the layout, so a boxed array behind a
+            // `[f64]` type still reads correctly. It needs the array itself,
+            // not a hoisted data pointer.
+            let array_reg = if hoisted_data_ptr.is_some() {
+                self.lower_expr(receiver)?
+            } else {
+                receiver_reg
+            };
+            return self.with_func(|func, current_block| {
+                let raw_f64 = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(raw_f64),
+                    target: CallTarget::from_name("rt_typed_f64_at"),
+                    args: vec![array_reg, index_reg],
+                });
+                raw_f64
             });
         } else if receiver_is_u64_array
             && matches!(

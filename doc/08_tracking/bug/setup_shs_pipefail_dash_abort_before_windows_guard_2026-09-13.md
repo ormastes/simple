@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (2026-09-13)
+- Status: CLOSED (verified fixed on Linux x86_64 with `/usr/bin/dash`, 2026-11-29)
 - Filed: 2026-09-13, lane BUGFIX-8, while preparing a fresh worktree
   (`/home/yoon/dev/simple-bugfix-8`) for `bin/simple`
 - Component: `scripts/setup/setup.shs` -> `scripts/setup/materialize-symlinks-windows.shs`
@@ -209,3 +209,20 @@ hosts. Mutated-against-the-buggy-version check: pointing the test at the
 `FAIL: sh: non-Windows no-op exited rc=2: ... Illegal option -o pipefail`
 (exit 1), i.e. the test reproduces the original defect. Passes under
 `sh`, `bash`, and `dash` on the fixed tree.
+
+## 2026-11-29 macOS arm64 closure verification (`work/p3-mac-bugs-20261129`)
+
+- Verified on macOS arm64 (`Darwin`):
+  - `sh test/01_unit/scripts/materialize_symlinks_windows_posix_sh_guard_test.shs` exited 0 (`PASS: materialize-symlinks-windows no-ops under POSIX sh/dash on Linux and the MINGW gate still reaches the body`).
+  - Added `test/01_unit/scripts/materialize_symlinks_posix_noop_contract.shs` verifying `exit 0` (line 44) precedes `set -o pipefail` (line 54) in `scripts/setup/materialize-symlinks-windows.shs` and running `sh scripts/setup/materialize-symlinks-windows.shs` on Darwin (`PASS: sh materialize-symlinks-windows.shs rc=0 on Darwin (exit0@44 < pipefail@54)`, exit 0).
+- Closed BugDB shard `setup_shs_pipefail_dash_abort_before_windows_guard_2026-09-13`.
+
+## Verification 2026-11-29 (Linux x86_64, /usr/bin/dash)
+
+Verified natively on Linux x86_64 (`yoonnewxeon`, `/usr/bin/dash`) and added `test/01_unit/scripts/setup_shs_dash_test.shs` exercising `scripts/setup/setup.shs` end-to-end in an isolated checkout:
+
+- `/usr/bin/dash test/01_unit/scripts/materialize_symlinks_windows_posix_sh_guard_test.shs`: `PASS: materialize-symlinks-windows no-ops under POSIX sh/dash on Linux and the MINGW gate still reaches the body` (rc=0)
+- `/usr/bin/dash test/01_unit/scripts/setup_shs_dash_test.shs`: `PASS: setup.shs completes cleanly under /usr/bin/dash and generates bin/ wrappers` (rc=0)
+- `/usr/bin/dash -n scripts/setup/setup.shs`: exit 0
+
+Status updated to `CLOSED`.

@@ -1,0 +1,165 @@
+use std.spec
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{
+    span_intern_file_v1,
+    span_file_text_v1,
+    span_intern_file_str_v1,
+    span_intern_count_v1,
+    span_intern_reset_v1
+}
+use compiler.hir.hir_column_arena_v1.{
+    HirColumnArenaV1,
+    HirColumnStatsV1,
+    HIR_EXPR_FLAG_HAS_TYPE,
+    HIR_EXPR_FLAG_UNINIT_MARKER,
+    HIR_EXPR_FLAG_BRACKET_SLICE,
+    HIR_EXPR_FLAG_ARROW_UPDATE,
+    hir_column_arena_new_v1,
+    hir_column_arena_push_span_v1,
+    hir_column_arena_span_at_v1,
+    hir_column_arena_pack_expr_flags_v1,
+    hir_column_arena_has_flag_v1,
+    hir_column_arena_push_expr_v1,
+    hir_column_arena_push_stmt_v1,
+    hir_column_arena_from_module_v1,
+    hir_column_arena_stats_v1
+}
+use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolId, SymbolTable, Visibility}
+use compiler.hir.hir_definitions.{
+    HirFunction,
+    HirBlock,
+    HirStmt,
+    HirStmtKind,
+    HirExpr,
+    HirExprKind,
+    HirType,
+    HirTypeKind
+}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.frontend.core.lexer.{lex_init_with_path}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_body_at}
+
+fn _sample_span(file: text, start: i64, end: i64, line: i64, col: i64) -> Span:
+    Span(start: start, end: end, line: line, col: col, file: file, length: end - start)
+
+fn _sample_int_expr(v: i64, span: Span, bracket_slice: bool, arrow_update: bool) -> HirExpr:
+    HirExpr(
+        kind: HirExprKind.IntLit(v, nil),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Int(64, true), span: span),
+        span: span,
+        is_uninit_marker: false,
+        bracket_slice: bracket_slice,
+        arrow_update: arrow_update
+    )
+
+fn _sample_hir_module(path: text) -> HirModule:
+    val sp0 = _sample_span(path, 0, 10, 1, 1)
+    val sp1 = _sample_span(path, 12, 24, 2, 5)
+    val sp2 = _sample_span(path, 25, 39, 3, 5)
+    val e0 = _sample_int_expr(11, sp1, true, false)
+    val e1 = _sample_int_expr(22, sp2, false, true)
+    val st0 = HirStmt(kind: HirStmtKind.Expr(e0), span: sp1)
+    val st1 = HirStmt(kind: HirStmtKind.Expr(e1), span: sp2)
+    val func = HirFunction(
+        symbol: SymbolId(id: 1),
+        name: "demo_fn",
+        type_params: [],
+        params: [],
+        return_type: HirType(kind: HirTypeKind.Int(64, true), span: sp0),
+        body: HirBlock(stmts: [st0, st1], has: true, value: e1, span: sp0),
+        effects: [],
+        visibility: Visibility.Private,
+        is_async: false,
+        is_static: false,
+        is_public: false,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp0,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: ""
+    )
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = func
+    HirModule(
+        name: "demo_mod",
+        path: path,
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: funcs,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+describe "Wave 5 AST/HIR memory compaction":
+    it "interns repeated span file paths once in span_intern_v1":
+        span_intern_reset_v1()
+        val id_a = span_intern_file_v1("src/app/demo.spl")
+        val id_b = span_intern_file_v1("src/app/demo.spl")
+        val id_c = span_intern_file_v1("src/app/other.spl")
+        expect(id_a).to_equal(id_b)
+        expect(id_a > 0).to_equal(true)
+        expect(id_c > id_a).to_equal(true)
+        expect(span_file_text_v1(id_a)).to_equal("src/app/demo.spl")
+        expect(span_intern_file_str_v1("src/app/demo.spl")).to_equal("src/app/demo.spl")
+        expect(span_intern_count_v1()).to_equal(3)
+
+    it "round-trips spans, compacted expr flags, and module summaries in HirColumnArenaV1":
+        span_intern_reset_v1()
+        val mod = _sample_hir_module("src/app/columnar_demo.spl")
+        val arena = hir_column_arena_from_module_v1(mod)
+        expect(arena.fn_count()).to_equal(1)
+        expect(arena.stmt_count()).to_equal(2)
+        expect(arena.expr_count()).to_equal(2)
+        expect(arena.span_count()).to_equal(5)
+
+        val restored_sp = hir_column_arena_span_at_v1(arena, 0)
+        expect(restored_sp.file).to_equal("src/app/columnar_demo.spl")
+        expect(restored_sp.start).to_equal(0)
+        expect(restored_sp.end).to_equal(10)
+        expect(restored_sp.line).to_equal(1)
+        expect(restored_sp.col).to_equal(1)
+
+        val f0 = arena.expr_flags[0]
+        val f1 = arena.expr_flags[1]
+        expect(hir_column_arena_has_flag_v1(f0, HIR_EXPR_FLAG_HAS_TYPE)).to_equal(true)
+        expect(hir_column_arena_has_flag_v1(f0, HIR_EXPR_FLAG_BRACKET_SLICE)).to_equal(true)
+        expect(hir_column_arena_has_flag_v1(f0, HIR_EXPR_FLAG_ARROW_UPDATE)).to_equal(false)
+        expect(hir_column_arena_has_flag_v1(f1, HIR_EXPR_FLAG_ARROW_UPDATE)).to_equal(true)
+
+        val stats = hir_column_arena_stats_v1(arena)
+        expect(stats.unique_files).to_equal(1)
+        expect(stats.columnar_span_bytes_est < stats.dense_span_bytes_est).to_equal(true)
+
+    it "extracts non-empty function body statements via flat_bootstrap_body_at":
+        ast_reset()
+        val src = "fn add_one(x: i64) -> i64:\n    val y = x + 1\n    y\n"
+        lex_init_with_path(src, "test_body.spl")
+        parse_module_body()
+        val body = flat_bootstrap_body_at(0)
+        expect(body.stmts.len()).to_be_greater_than(0)

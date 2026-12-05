@@ -1,19 +1,63 @@
-# @cover src/app/scv/main.spl 20%
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-SYSTEM
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @cover src/lib/scv/restore_preflight.spl 70%
+# @cover src/lib/scv/restore_mutation_owner_v1.spl 50%
+"""# SCV Restore Operations and Preflight Specification
 
-use std.spec.step
+## Overview
 
-use app.io.mod (process_run, file_write, file_read, file_delete, file_exists)
-use std.scv.store.{scv_init_repo, scv_current_op, scv_read_workspace_commit, scv_commit_change, scv_hash_text, scv_write_text, scv_write_file_object_from_bytes}
+SCV restore operations validate target commits, worktree cleanliness, pending
+WAL state, path-shape integrity, and parent containment before mutating the
+workspace through `mutation=staged-journal-v1` with `recovery=supported`.
+Read-only preflight (`restore --check` / `scv_restore_preflight`) leaves all
+worktree and repository metadata untouched.
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/scv_workspace_restore_mutation_owner.md
+**Design:** doc/05_design/scv_workspace_restore_mutation_owner.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val check = scv_restore_preflight(root, target_op)
+val restored = scv_restore_op(root, target_op)
+```
+
+## Verification and Troubleshooting
+
+- All scenarios isolate temporary repositories via `secure_temp_dir(get_temp_dir(), ...)`,
+  avoid POSIX-only `/bin/sh` and `ln -s` (using `setup_item2_filesystem_link`
+  for directory junctions on Windows), and verify preserved bytes with
+  `capture_file` and closed `oracle_spec` comparisons.
+- If preflight reports `ERROR repository WAL pending`, inspect `.scv/journal/wal.log`
+  for unresolved `BEGIN` records before retrying restore.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{
+    file_write, file_read, file_delete, file_exists, dir_remove_all, secure_temp_dir
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.scv.store.{
+    scv_init_repo, scv_current_op, scv_read_workspace_commit, scv_commit_change,
+    scv_hash_text, scv_write_text, scv_write_file_object_from_bytes, scv_restore_op
+}
 use std.scv.core.{scv_object_path, scv_state_private}
 use std.scv.restore_preflight.{scv_restore_preflight}
 use std.scv.working_copy.{scv_snapshot}
+use app.scv.main.{scv_dispatch_main_args}
+use test.fixtures.scv.db_filesystem_fixture.{setup_item2_filesystem_link}
 
-fn _scv_restore_doc_script(script: text) -> text:
-    val (out, err, code) = process_run("/bin/sh", ["-c", script])
-    "{out}{err}\nexit={code}\n"
+fn _restore_repo(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-restore-{tag}-").unwrap()
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
 
 fn _scv_restore_test_file_object(root: text, rel: text, content: text) -> (text, text):
     match scv_write_file_object_from_bytes(root, rel, content.bytes(), 0):
@@ -22,28 +66,43 @@ fn _scv_restore_test_file_object(root: text, rel: text, content: text) -> (text,
             expect(error).to_equal("")
             ("", "")
 
+# @manual_section: Operation View Restore
 describe "REQ-004 restore operation views":
-    # @manual scenario evidence show
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "restore-op leaves deleted tracked file in worktree", fix: "check delete phase in src/lib/scv/restore_mutation_owner_v1.spl")
     it "restores exact files and deletes tracked paths absent from the target tree":
-        # @req REQ-SSPEC-SYSTEM
-        # @req REQ-004
-        # @req REQ-004
-        # @req REQ-SSPEC-SYSTEM
-        step("restores exact files and deletes tracked paths absent from the target tree")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-restore.XXXXXX)\nprintf 'base\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nBASE_OP=$(cat .scv/HEAD_OP)\nprintf 'later\\n' > b.txt\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" restore-op \"$BASE_OP\"\ntest ! -e b.txt\nprintf 'a=%s\\n' \"$(cat a.txt | tr '\\n' '|')\"\n"
-        val out = _scv_restore_doc_script(script)
-        expect(out).to_contain("exit=0")
-        expect(out).to_contain("restored 1")
-        expect(out).to_contain("a=base|")
+        step("Create base snapshot, add b.txt in second snapshot, and restore back to base operation")
+        val root = _restore_repo("op-view")
+        expect(file_write("{root}/a.txt", "base\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        val base_op = scv_current_op(root)
+        expect(file_write("{root}/b.txt", "later\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
 
+        val out = scv_restore_op(root, base_op)
+        expect(out).to_equal("restored 1\n")
+        expect(file_exists("{root}/b.txt")).to_equal(false)
+
+        step("Verify restored a.txt bytes through capture_file and closed oracle")
+        expect(compare_evidence(file_capture_to_evidence(capture_file("{root}/a.txt"), "scv.restore.a"), oracle_spec("scv.restore.a", [
+            check_exact("scv.restore.a.path", "{root}/a.txt"),
+            check_exact("scv.restore.a.exists", "true"),
+            check_exact("scv.restore.a.size_bytes", "5"),
+            check_exact("scv.restore.a.sha256", sha256_text("base\n"))
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Advisory Preflight and Hazard Refusal
 describe "SCV restore preflight":
-    # @manual scenario evidence show
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight mutates worktree or reports wrong mutation mode", fix: "verify scv_restore_preflight emits mutation=staged-journal-v1 without writes")
     it "should validate the complete target without changing repository or worktree bytes":
-        # @req REQ-004
-        step("setup a target and a later working view")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-check.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
+        step("Create a base snapshot and a subsequent working view")
+        val root = secure_temp_dir(get_temp_dir(), "scv-restore-check-").unwrap()
         expect(file_write("{root}/a", "base bytes")).to_equal(true)
         expect(scv_init_repo(root)).to_equal("initialized\n")
         expect(scv_snapshot(root)).to_start_with("snapshot ")
@@ -51,7 +110,7 @@ describe "SCV restore preflight":
         expect(file_write("{root}/a", "later bytes")).to_equal(true)
         expect(file_write("{root}/b", "later file")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
-        step("capture every user-visible subject")
+
         val before_head = file_read("{root}/.scv/HEAD_OP")
         val before_workspace = file_read("{root}/.scv/meta/workspaces.sdn")
         val before_bookmarks = file_read("{root}/.scv/meta/bookmarks.sdn")
@@ -59,12 +118,26 @@ describe "SCV restore preflight":
         val before_wal = file_read("{root}/.scv/journal/wal.log")
         val before_a = file_read("{root}/a")
         val before_b = file_read("{root}/b")
-        step("validate target without publishing it")
+
+        step("Run preflight and CLI restore --check without publishing changes")
         val result = scv_restore_preflight(root, target)
-        step("assert no state changed and no publication guarantee was implied")
-        expect(result).to_contain("preflight complete")
-        expect(result).to_contain("operation_id_integrity=unavailable")
-        expect(result).to_contain("mutation=unsupported")
+        val cli_ok = scv_dispatch_main_args(root, ["restore", "--check", target])
+        val cli_bad = scv_dispatch_main_args(root, ["restore", "--check", target, "extra"])
+
+        val ev = canonical_evidence("scv_preflight", "scv.restore.preflight", [
+            evidence_node_at("scv.restore.preflight.complete", if result.contains("preflight complete"): "true" else: "false", 0),
+            evidence_node_at("scv.restore.preflight.op_integrity", if result.contains("operation_id_integrity=unavailable"): "unavailable" else: "other", 1),
+            evidence_node_at("scv.restore.preflight.mutation", if result.contains("mutation=staged-journal-v1"): "staged-journal-v1" else: "other", 2),
+            evidence_node_at("scv.restore.preflight.cli_ok", "{cli_ok}", 3),
+            evidence_node_at("scv.restore.preflight.cli_bad", "{cli_bad}", 4)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.restore.preflight", [
+            check_exact("scv.restore.preflight.complete", "true"),
+            check_exact("scv.restore.preflight.op_integrity", "unavailable"),
+            check_exact("scv.restore.preflight.mutation", "staged-journal-v1"),
+            check_exact("scv.restore.preflight.cli_ok", "0"),
+            check_exact("scv.restore.preflight.cli_bad", "1")
+        ])).status).to_equal(EvidenceStatus.passed)
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(before_head)
         expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(before_workspace)
         expect(file_read("{root}/.scv/meta/bookmarks.sdn")).to_equal(before_bookmarks)
@@ -72,24 +145,15 @@ describe "SCV restore preflight":
         expect(file_read("{root}/.scv/journal/wal.log")).to_equal(before_wal)
         expect(file_read("{root}/a")).to_equal(before_a)
         expect(file_read("{root}/b")).to_equal(before_b)
-        val (repo, _, repo_code) = process_run("pwd", [])
-        expect(repo_code).to_equal(0)
-        val cli_command = "cd '{root}' && SIMPLE_LIB='{repo.trim()}/src' '{repo.trim()}/bin/simple' run '{repo.trim()}/src/app/scv/main.spl' restore-op --check '{target}'"
-        val (cli_out, _, cli_code) = process_run("/bin/sh", ["-c", cli_command])
-        expect(cli_code).to_equal(0)
-        expect(cli_out).to_contain("mutation=unsupported")
-        val invalid_cli = "cd '{root}' && SIMPLE_LIB='{repo.trim()}/src' '{repo.trim()}/bin/simple' run '{repo.trim()}/src/app/scv/main.spl' restore-op --check '{target}' extra"
-        val (invalid_out, _, invalid_code) = process_run("/bin/sh", ["-c", invalid_cli])
-        expect(invalid_code).to_equal(1)
-        expect(invalid_out).to_contain("restore-op --check requires exactly one operation id")
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight deletes dirty tracked path", fix: "check dirty tracked deletion guard in restore_preflight.spl")
     it "should reject deleting a dirty tracked file while leaving it untouched":
-        # @req REQ-004
-        step("setup tracked file and target without it")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-dirty-delete.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Create tracked file b, modify it locally, and preflight target omitting b")
+        val root = _restore_repo("dirty-delete")
         expect(file_write("{root}/a", "base")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val target = scv_current_op(root)
@@ -97,20 +161,20 @@ describe "SCV restore preflight":
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val before_head = file_read("{root}/.scv/HEAD_OP")
         expect(file_write("{root}/b", "unsaved user edit")).to_equal(true)
-        step("check deletion target")
+
         val result = scv_restore_preflight(root, target)
-        step("preserve the unsaved bytes and report the exact conflict")
         expect(result).to_contain("ERROR dirty tracked path absent from target: b")
         expect(file_read("{root}/b")).to_equal("unsaved user edit")
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(before_head)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight overwrites dirty tracked file", fix: "check dirty tracked overwrite guard in restore_preflight.spl")
     it "should reject a changed-size tracked overwrite without replacing the file":
-        # @req REQ-004
-        step("setup a target and a later tracked version")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-dirty-overwrite.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Modify tracked file a locally with different size and check preflight refusal")
+        val root = _restore_repo("dirty-overwrite")
         expect(file_write("{root}/a", "base")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val target = scv_current_op(root)
@@ -118,20 +182,20 @@ describe "SCV restore preflight":
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val before_head = file_read("{root}/.scv/HEAD_OP")
         expect(file_write("{root}/a", "unsaved edit with a different length")).to_equal(true)
-        step("check the dirty overwrite")
+
         val result = scv_restore_preflight(root, target)
-        step("preserve bytes and head")
         expect(result).to_equal("ERROR dirty tracked path: a\n")
         expect(file_read("{root}/a")).to_equal("unsaved edit with a different length")
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(before_head)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight ignores untracked destination collision", fix: "check untracked target collision guard in restore_preflight.spl")
     it "should reject an untracked destination collision without replacing the file":
-        # @req REQ-004
-        step("create a target containing a path absent from the current index")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-untracked.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Create an untracked file colliding with target path b and run preflight")
+        val root = _restore_repo("untracked")
         expect(file_write("{root}/a", "base")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         expect(file_write("{root}/b", "target bytes")).to_equal(true)
@@ -140,94 +204,93 @@ describe "SCV restore preflight":
         expect(file_delete("{root}/b")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         expect(file_write("{root}/b", "untracked user data")).to_equal(true)
-        step("check the target collision")
+
         val result = scv_restore_preflight(root, target)
-        step("preserve the untracked bytes")
         expect(result).to_contain("ERROR untracked target collision: b")
         expect(file_read("{root}/b")).to_equal("untracked user data")
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight clears or ignores unresolved WAL", fix: "check _restore_preflight_pending_wal_v1")
     it "should refuse an unresolved WAL without replaying or changing repository state":
-        # @req REQ-004
-        step("setup and create an unresolved snapshot transaction")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-pending-wal.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Write an unresolved BEGIN record to journal/wal.log and run preflight")
+        val root = _restore_repo("pending-wal")
         expect(file_write("{root}/a", "base")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val target = scv_current_op(root)
         val head = file_read("{root}/.scv/HEAD_OP")
         val workspace = file_read("{root}/.scv/meta/workspaces.sdn")
         expect(file_write("{root}/.scv/journal/wal.log", "BEGIN op=interrupted\nSET path=HEAD_OP old={head.trim()}\nSET path=meta/workspaces.sdn old=default%3A%20base\nNEW commit=commit_missing\n")).to_equal(true)
-        step("preflight without invoking WAL recovery")
+
         val result = scv_restore_preflight(root, target)
-        step("keep the unresolved record and views unchanged")
         expect(result).to_contain("ERROR repository WAL pending")
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head)
         expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(workspace)
         expect(file_read("{root}/.scv/journal/wal.log")).to_contain("BEGIN op=interrupted")
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight masks HEAD/workspace mismatch", fix: "check _restore_preflight_current_view_v1")
     it "should reject a current HEAD/workspace mismatch without repairing either view":
-        # @req REQ-004
-        step("setup a valid operation view")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-head-drift.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Corrupt workspaces.sdn to disagree with HEAD_OP and confirm preflight refuses")
+        val root = _restore_repo("head-drift")
         expect(file_write("{root}/a", "base")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val target = scv_current_op(root)
         val head = file_read("{root}/.scv/HEAD_OP")
         expect(file_write("{root}/.scv/meta/workspaces.sdn", "default: commit_drift\n")).to_equal(true)
-        step("check a target while mutable view metadata disagrees")
+
         val result = scv_restore_preflight(root, target)
-        step("report the mismatch without repairing metadata")
         expect(result).to_equal("ERROR current HEAD/workspace view mismatch\n")
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head)
         expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal("default: commit_drift\n")
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "missing operation check returns wrong diagnostic", fix: "check op existence validation in scv_restore_preflight")
     it "should reject a missing target operation without touching the repository":
-        # @req REQ-004
-        step("setup an initialized repository")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-missing-op.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Check an absent operation id and verify error plus intact HEAD_OP")
+        val root = _restore_repo("missing-op")
         val head = file_read("{root}/.scv/HEAD_OP")
-        step("check an absent operation")
         val result = scv_restore_preflight(root, "op_missing")
-        step("report the absence without changing the head")
         expect(result).to_equal("ERROR missing operation\n")
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "missing chunk is not caught during preflight", fix: "check _restore_preflight_validate_tree_v1")
     it "should reject corrupt target bytes before any worktree write":
-        # @req REQ-004
-        step("setup and save a target operation")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-corrupt.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Corrupt immutable chunk blob bytes for a committed target and verify preflight fails closed")
+        val root = _restore_repo("corrupt")
         expect(file_write("{root}/a", "target bytes")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val target = scv_current_op(root)
         val target_bytes = file_read("{root}/a")
         val target_op_content = file_read("{root}/.scv/HEAD_OP")
         val chunk = file_read("{root}/.scv/meta/status_index.sdn").split("|")[2]
-        expect(file_delete("{root}/.scv/objects/chunks/{chunk}.blob")).to_equal(true)
-        step("check a target whose immutable chunk is missing")
+        expect(file_write("{root}/.scv/objects/chunks/{chunk}.blob", "CORRUPT_BYTE")).to_equal(true)
+
         val result = scv_restore_preflight(root, target)
-        step("fail closed and preserve worktree bytes")
-        expect(result).to_contain("ERROR missing chunk: {chunk}")
+        expect(result).to_contain("ERROR corrupt retained raw bytes")
         expect(file_read("{root}/a")).to_equal(target_bytes)
         expect(file_read("{root}/.scv/HEAD_OP")).to_equal(target_op_content)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "file/descendant path collision passes preflight", fix: "check ancestor collision guard in _restore_preflight_validate_tree_v1")
     it "should reject file and descendant target paths before describing restore":
-        # @req REQ-004
-        step("setup a working view and two valid file objects")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-path-shape.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+        step("Construct a target tree containing both a and a/b and verify preflight rejects it")
+        val root = _restore_repo("path-shape")
         expect(file_write("{root}/a", "current")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val head = scv_current_op(root)
@@ -235,7 +298,7 @@ describe "SCV restore preflight":
         val change = scv_commit_change(root, parent)
         val (file_a, chunk_a) = _scv_restore_test_file_object(root, "a", "outer")
         val (file_ab, chunk_ab) = _scv_restore_test_file_object(root, "a/b", "inner")
-        step("construct a content-addressed but non-materializable target tree")
+
         val tree_content = "a|{file_a}|{chunk_a}|5|0\na/b|{file_ab}|{chunk_ab}|5|0\n"
         val tree = scv_hash_text("tree", tree_content)
         expect(scv_write_text(scv_object_path(root, "trees", tree), tree_content)).to_equal(true)
@@ -248,30 +311,28 @@ describe "SCV restore preflight":
         expect(scv_write_text(scv_object_path(root, "operations", view), view_content)).to_equal(true)
         val operation = "op_restore_path_shape"
         expect(scv_write_text(scv_object_path(root, "operations", operation), "parents: {head}\nview: {view}\nmetadata: path-shape-test\n")).to_equal(true)
-        step("preflight and preserve the current operation")
+
         val result = scv_restore_preflight(root, operation)
         expect(result).to_equal("ERROR target path conflicts with file ancestor: a\n")
         expect(scv_current_op(root)).to_equal(head)
+        dir_remove_all(root)
 
-    it "should reject a missing target leaf beneath a symlink ancestor":
-        # @req REQ-004
-        step("setup a repository and an external directory")
-        val (out, _, code) = process_run("mktemp", ["-d", "/tmp/scv-restore-symlink-parent.XXXXXX"])
-        expect(code).to_equal(0)
-        val root = out.trim()
-        expect(scv_init_repo(root)).to_equal("initialized\n")
+    # @manual: show
+    # @req REQ-004
+    # @capture(text)
+    # @troubleshooting(symptom: "preflight follows symlink or directory junction ancestor", fix: "check _restore_preflight_target_ancestors_v1")
+    it "should reject a missing target leaf beneath a symlink or junction ancestor":
+        step("Create an external directory linked via junction/symlink under linked/ and check preflight")
+        val root = _restore_repo("symlink-parent")
         expect(file_write("{root}/a", "current")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val head = scv_current_op(root)
         val parent = scv_read_workspace_commit(root)
         val change = scv_commit_change(root, parent)
-        val (outside_out, _, outside_code) = process_run("mktemp", ["-d", "/tmp/scv-restore-outside.XXXXXX"])
-        expect(outside_code).to_equal(0)
-        val outside = outside_out.trim()
-        val (_, _, link_code) = process_run("ln", ["-s", outside, "{root}/linked"])
-        expect(link_code).to_equal(0)
+        val outside = secure_temp_dir(get_temp_dir(), "scv-restore-outside-").unwrap()
+        expect(setup_item2_filesystem_link(root, outside, "{root}/linked", true)).to_equal(0)
         val (file_id, chunk) = _scv_restore_test_file_object(root, "linked/leaf", "target")
-        step("construct a valid target with an absent leaf below the symlink")
+
         val tree_content = "linked/leaf|{file_id}|{chunk}|6|0\n"
         val tree = scv_hash_text("tree", tree_content)
         expect(scv_write_text(scv_object_path(root, "trees", tree), tree_content)).to_equal(true)
@@ -284,8 +345,10 @@ describe "SCV restore preflight":
         expect(scv_write_text(scv_object_path(root, "operations", view), view_content)).to_equal(true)
         val operation = "op_restore_symlink_parent"
         expect(scv_write_text(scv_object_path(root, "operations", operation), "parents: {head}\nview: {view}\nmetadata: symlink-parent-test\n")).to_equal(true)
-        step("preflight without reading or creating the external leaf")
+
         val result = scv_restore_preflight(root, operation)
         expect(result).to_contain("ERROR unsafe target parent: linked")
         expect(file_exists("{outside}/leaf")).to_equal(false)
         expect(scv_current_op(root)).to_equal(head)
+        dir_remove_all(outside)
+        dir_remove_all(root)

@@ -31,6 +31,7 @@ use std.editor.common.types.{editor_mode_normal}
 use std.editor.common.keybindings.*
 use std.editor.extensions.host.*
 use std.editor.extensions.builtin.md_edit_assist.*
+use std.editor.a2ui.{IdeA2uiHost, IdeA2uiFileWatchCoordinator}
 use std.editor.view.diagnostics_panel.*
 use std.editor.view.lsp_result_panel.*
 use std.editor.view.lsp_popup.*
@@ -60,8 +61,9 @@ use app.editor.md_dispatch.{md_buffer_content, md_update_preview}
 use app.editor.editor_extension_roots.*
 use app.editor.editor_controller_types.*
 use app.editor.trace_view_host.{TraceViewInput}
+use app.editor.ide_a2ui_shell_render.{ide_a2ui_poll_watcher_into_status}
 
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, time_now_monotonic_ms}
 extern fn rt_file_read_text(path: text) -> text?
 use std.io_runtime.{read_file_text}
 use std.io_runtime.{file_write_exact}
@@ -134,6 +136,8 @@ class EditorController:
     inlay_hint_refresh_delay_ms: i64
     md_lsp_state: MdLspState
     simple_lsp_state: SimpleLspState
+    a2ui_host: IdeA2uiHost
+    a2ui_watcher: IdeA2uiFileWatchCoordinator
 
 impl EditorController:
 
@@ -203,7 +207,9 @@ impl EditorController:
             inlay_hint_refresh_elapsed_ms: 0,
             inlay_hint_refresh_delay_ms: 300,
             md_lsp_state: md_lsp_state_new("."),
-            simple_lsp_state: simple_lsp_state_new(".")
+            simple_lsp_state: simple_lsp_state_new("."),
+            a2ui_host: IdeA2uiHost.create(),
+            a2ui_watcher: IdeA2uiFileWatchCoordinator.create()
         )
 
 
@@ -2819,11 +2825,21 @@ impl EditorController:
 
     me _poll_file_watcher() -> EditorAction:
         val events = me.file_watcher.check_events()
-        me._apply_file_watch_events(events)
+        val doc_action = me._apply_file_watch_events(events)
+        val a2ui_res = ide_a2ui_poll_watcher_into_status(me.a2ui_watcher, me.a2ui_host, 0, false, time_now_monotonic_ms())
+        if a2ui_res.0:
+            me.status_msg = a2ui_res.1
+            return EditorAction(redraw: true, quit: doc_action.quit, status_msg: me.status_msg)
+        doc_action
 
     me _poll_file_watcher_after(elapsed_ms: i64) -> EditorAction:
         val events = me.file_watcher.check_events_debounced(elapsed_ms)
-        me._apply_file_watch_events(events)
+        val doc_action = me._apply_file_watch_events(events)
+        val a2ui_res = ide_a2ui_poll_watcher_into_status(me.a2ui_watcher, me.a2ui_host, elapsed_ms, true, time_now_monotonic_ms())
+        if a2ui_res.0:
+            me.status_msg = a2ui_res.1
+            return EditorAction(redraw: true, quit: doc_action.quit, status_msg: me.status_msg)
+        doc_action
 
     me _apply_file_watch_events(events: [FileWatchEvent]) -> EditorAction:
         if events.len() == 0:

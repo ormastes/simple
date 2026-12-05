@@ -1,0 +1,236 @@
+# JWKS Parser & Bounded Key Cache (Phase 3)
+#
+# Parses JSON Web Key Sets (RFC 7517) into typed JwkEntryV1 records,
+# constructs SPKI DER keys for EC P-256 and RSA, extracts raw 32-byte
+# Ed25519 public keys for OKP, and maintains a bounded positive + negative
+# cache keyed by (issuer, kid, key_purpose) without fetching untrusted URLs.
+
+use std.common.jwt.decode.{json_parse_object}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.encode.{base64url_decode_to_bytes}
+
+pub struct JwkEntryV1:
+    kid: text
+    kty: text
+    alg: text
+    use_claim: text
+    crv: text
+    x: text
+    y: text
+    n: text
+    e: text
+
+# Parse a JWKS JSON document `{"keys":[{...},{...}]}` into JwkEntryV1 records.
+pub fn parse_jwks_json(jwks_json: text) -> Result<[JwkEntryV1], text>:
+    val trimmed = jwks_json.trim()
+    if trimmed == "" or not trimmed.starts_with("{"):
+        return Err("malformed JWKS JSON")
+    val keys_pos = trimmed.index_of("\"keys\"") ?? -1
+    if keys_pos < 0:
+        return Err("JWKS missing 'keys' array")
+    val bracket_start = trimmed.index_of("[") ?? -1
+    if bracket_start < 0:
+        return Err("JWKS 'keys' is not an array")
+
+    # Extract top-level {...} objects inside the keys array.
+    var out: [JwkEntryV1] = []
+    var i = bracket_start + 1
+    val n = trimmed.len()
+    var in_str = false
+    var escaped = false
+    var depth = 0
+    var obj_start = -1
+
+    while i < n:
+        val ch = trimmed.substring(i, i + 1)
+        if escaped:
+            escaped = false
+        else if ch == "\\":
+            escaped = true
+        else if ch == "\"":
+            in_str = not in_str
+        else if not in_str:
+            if ch == "{":
+                if depth == 0:
+                    obj_start = i
+                depth = depth + 1
+            else if ch == "}":
+                depth = depth - 1
+                if depth == 0 and obj_start >= 0:
+                    val obj_json = trimmed.substring(obj_start, i + 1)
+                    val pairs = json_parse_object(obj_json)
+                    val entry = JwkEntryV1(
+                        kid: get_claim(pairs, "kid"),
+                        kty: get_claim(pairs, "kty"),
+                        alg: get_claim(pairs, "alg"),
+                        use_claim: get_claim(pairs, "use"),
+                        crv: get_claim(pairs, "crv"),
+                        x: get_claim(pairs, "x"),
+                        y: get_claim(pairs, "y"),
+                        n: get_claim(pairs, "n"),
+                        e: get_claim(pairs, "e")
+                    )
+                    if entry.kty != "":
+                        out = out.push(entry)
+                    obj_start = -1
+            else if ch == "]" and depth == 0:
+                break
+        i = i + 1
+
+    if out.len() == 0:
+        return Err("JWKS contains no valid JWK entries")
+    Ok(out)
+
+# Encode a DER length prefix.
+fn _der_len(length: i64) -> [u8]:
+    if length < 128:
+        return [length.to_u8()]
+    if length < 256:
+        return [0x81u8, length.to_u8()]
+    [0x82u8, ((length >> 8) & 0xFF).to_u8(), (length & 0xFF).to_u8()]
+
+fn _der_tlv(tag: u8, body: [u8]) -> [u8]:
+    var out: [u8] = [tag]
+    val lbytes = _der_len(body.len() as i64)
+    for b in lbytes:
+        out.push(b)
+    for b in body:
+        out.push(b)
+    out
+
+fn _der_unsigned_int(raw_be: [u8]) -> [u8]:
+    var start = 0
+    while start + 1 < (raw_be.len() as i64) and raw_be[start as u64] == 0u8:
+        start = start + 1
+    var body: [u8] = []
+    if (raw_be[start as u64] as i64) >= 128:
+        body.push(0u8)
+    var i = start
+    while i < (raw_be.len() as i64):
+        body.push(raw_be[i as u64])
+        i = i + 1
+    _der_tlv(0x02u8, body)
+
+# Build 91-byte SubjectPublicKeyInfo DER for EC P-256 from JWK x, y coordinates.
+pub fn jwk_ec_p256_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
+    if entry.kty != "EC" or entry.crv != "P-256":
+        return Err("JWK key type/curve mismatch for ES256")
+    val x_bytes = base64url_decode_to_bytes(entry.x)
+    val y_bytes = base64url_decode_to_bytes(entry.y)
+    if x_bytes.len() != 32u64 or y_bytes.len() != 32u64:
+        return Err("invalid P-256 coordinate length in JWK")
+    var out: [u8] = [
+        0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8,
+        0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8,
+        0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8,
+        0x01u8, 0x07u8, 0x03u8, 0x42u8, 0x00u8, 0x04u8
+    ]
+    for b in x_bytes:
+        out.push(b)
+    for b in y_bytes:
+        out.push(b)
+    Ok(out)
+
+# Build SubjectPublicKeyInfo DER for RSA from JWK modulus `n` and exponent `e`.
+pub fn jwk_rsa_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
+    if entry.kty != "RSA":
+        return Err("JWK key type mismatch for RS256")
+    val n_bytes = base64url_decode_to_bytes(entry.n)
+    val e_bytes = base64url_decode_to_bytes(entry.e)
+    if n_bytes.len() < 128u64 or e_bytes.len() == 0u64:
+        return Err("invalid RSA modulus/exponent in JWK")
+    val n_tlv = _der_unsigned_int(n_bytes)
+    val e_tlv = _der_unsigned_int(e_bytes)
+    var seq_body: [u8] = []
+    for b in n_tlv:
+        seq_body.push(b)
+    for b in e_tlv:
+        seq_body.push(b)
+    val rsa_pub = _der_tlv(0x30u8, seq_body)
+
+    # BIT STRING with 0 unused bits
+    var bit_body: [u8] = [0u8]
+    for b in rsa_pub:
+        bit_body.push(b)
+    val bit_str = _der_tlv(0x03u8, bit_body)
+
+    # rsaEncryption AlgorithmIdentifier + NULL
+    val alg_id: [u8] = [
+        0x30u8, 0x0du8,
+        0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8,
+        0x05u8, 0x00u8
+    ]
+    var spki_body: [u8] = []
+    for b in alg_id:
+        spki_body.push(b)
+    for b in bit_str:
+        spki_body.push(b)
+    Ok(_der_tlv(0x30u8, spki_body))
+
+pub fn jwk_okp_ed25519_pubkey(entry: JwkEntryV1) -> Result<[u8], text>:
+    if entry.kty != "OKP" or entry.crv != "Ed25519":
+        return Err("JWK key type/curve mismatch for EdDSA")
+    val pub_bytes = base64url_decode_to_bytes(entry.x)
+    if pub_bytes.len() != 32u64:
+        return Err("invalid Ed25519 public key length in JWK")
+    Ok(pub_bytes)
+
+# Bounded JWKS cache with short negative-cache entries to stop unknown-kid miss storms.
+pub class JwksKeyCacheV1:
+    max_entries: i64
+    negative_ttl_sec: i64
+    entries: Dict<text, JwkEntryV1>
+    entry_order: [text]
+    negative_misses: Dict<text, i64>
+
+    pub static fn new(max_entries: i64, negative_ttl_sec: i64) -> JwksKeyCacheV1:
+        JwksKeyCacheV1(
+            max_entries: max_entries,
+            negative_ttl_sec: negative_ttl_sec,
+            entries: {},
+            entry_order: [],
+            negative_misses: {}
+        )
+
+    fn _cache_key(issuer: text, kid: text, purpose: text) -> text:
+        "{issuer}|{kid}|{purpose}"
+
+    pub fn is_negatively_cached(issuer: text, kid: text, purpose: text, now_sec: i64) -> bool:
+        val k = self._cache_key(issuer, kid, purpose)
+        if not self.negative_misses.contains_key(k):
+            return false
+        now_sec < self.negative_misses[k]
+
+    pub me record_negative_miss(issuer: text, kid: text, purpose: text, now_sec: i64):
+        val k = self._cache_key(issuer, kid, purpose)
+        self.negative_misses[k] = now_sec + self.negative_ttl_sec
+
+    pub me put_jwks(issuer: text, purpose: text, jwks_json: text) -> Result<i64, text>:
+        val parsed = parse_jwks_json(jwks_json)?
+        var count = 0
+        for jwk in parsed:
+            val k = self._cache_key(issuer, jwk.kid, purpose)
+            if not self.entries.contains_key(k):
+                if (self.entry_order.len() as i64) >= self.max_entries and self.entry_order.len() > 0:
+                    val evict = self.entry_order[0]
+                    var next_order: [text] = []
+                    var idx = 1
+                    while idx < self.entry_order.len():
+                        next_order = next_order.push(self.entry_order[idx])
+                        idx = idx + 1
+                    self.entry_order = next_order
+                    var rebuilt: Dict<text, JwkEntryV1> = {}
+                    for ek in self.entries.keys():
+                        if ek != evict:
+                            rebuilt[ek] = self.entries[ek]
+                    self.entries = rebuilt
+                self.entry_order = self.entry_order.push(k)
+            self.entries[k] = jwk
+            count = count + 1
+        Ok(count)
+
+    pub fn get_key(issuer: text, kid: text, purpose: text) -> JwkEntryV1?:
+        val k = self._cache_key(issuer, kid, purpose)
+        if self.entries.contains_key(k):
+            return Some(self.entries[k])
+        None

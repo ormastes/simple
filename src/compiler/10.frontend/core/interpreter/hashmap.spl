@@ -13,13 +13,28 @@
 # Insert: hash(key) -> bucket -> check chain -> append or update
 
 # ===== Constants =====
-pub val HM_SIZE: i64 = 256        # Bucket count for global maps (~500 entries → avg chain ~2)
-pub val SCOPE_HM_SIZE: i64 = 32   # Bucket count for scope-level maps
+pub val HM_SIZE: i64 = 1024        # Bucket count for global maps (~800+ entries -> avg chain < 1)
+pub val SCOPE_HM_SIZE: i64 = 64    # Bucket count for scope-level maps (power-of-2)
+pub val GLOBAL_HM_SIZE: i64 = 4096 # Bucket count for env globals map (power-of-2)
+
+# Power-of-2 check and bitmask bucket indexing helper.
+fn hm_is_power_of_two(size: i64) -> bool:
+    size > 0 and (size & (size - 1)) == 0
+
+# reason: core-interpreter hot-path bucket mask index helper over integer hash and power-of-2 table size
+@allow(primitive_api)
+pub fn hm_bucket_index(hash_val: i64, size: i64) -> i64:
+    if size <= 0: return 0
+    if hm_is_power_of_two(size):
+        return hash_val & (size - 1)
+    val non_neg = if hash_val < 0: 0 - hash_val else: hash_val
+    if non_neg < 0: return 0
+    non_neg % size
 
 # ===== Hash Function =====
 # FNV-1a hash — processes ALL UTF-8 bytes for uniform distribution.
-# Replaces old 3-char polynomial which caused excessive chain collisions.
-# Caller applies % bucket_count.
+# Preserves exact byte-for-byte hash for callers that rely on full-byte FNV-1a
+# without a string-equality fallback.
 
 fn hm_hash_text(s: text) -> i64:
     val slen = s.byte_len()
@@ -31,7 +46,43 @@ fn hm_hash_text(s: text) -> i64:
         h = h xor (s.byte_at(i) as i64)
         h = h * 1099511628211
         i = i + 1
-    if h < 0: return 0 - h
+    if h < 0:
+        val pos = 0 - h
+        if pos < 0: return h & 0x7FFFFFFFFFFFFFFF
+        return pos
+    h
+
+# O(1) bounded-sample FNV-1a hash for equality-verified chained hash tables.
+# For byte_len <= 8, hashes every byte; for byte_len > 8, samples 8 evenly
+# spaced bytes across [0, byte_len - 1] plus byte_len. Callers MUST verify
+# exact `==` key equality in the bucket chain.
+# reason: core-interpreter hot-path O(1) bounded string hash over text key
+@allow(primitive_api)
+pub fn hm_hash_text_fast(s: text) -> i64:
+    val slen = s.byte_len()
+    if slen == 0: return 0
+    # FNV-1a offset basis + prime
+    var h: i64 = -3750763034362895579
+    if slen <= 8:
+        var i: i64 = 0
+        while i < slen:
+            h = h xor (s.byte_at(i) as i64)
+            h = h * 1099511628211
+            i = i + 1
+    else:
+        val span = slen - 1
+        var k: i64 = 0
+        while k < 8:
+            val sample_idx = (k * span) / 7
+            h = h xor (s.byte_at(sample_idx) as i64)
+            h = h * 1099511628211
+            k = k + 1
+        h = h xor slen
+        h = h * 1099511628211
+    if h < 0:
+        val pos = 0 - h
+        if pos < 0: return h & 0x7FFFFFFFFFFFFFFF
+        return pos
     h
 
 # ===== Bucket Initialization =====

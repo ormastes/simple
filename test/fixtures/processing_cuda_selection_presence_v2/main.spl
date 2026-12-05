@@ -1,0 +1,115 @@
+"""Qualify the strict CUDA presence predicate and stable compaction on one Ready ticket."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_COMPLETED}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_presence_ir_v2}
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{PreparedProcessingCpuPlan, ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTilePresenceIrV2, ProcessingSelectionTileOutput}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.prepared_backend.{PreparedProcessingPlan, ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use test.helpers.processing_arrow_masked_presence_fixture.{processing_fixture_masked_arrow_packet}
+
+fn take(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32,
+        logical: u64, physical: u64, source_rows: u64) -> ProcessingSelectionTileOutput:
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.operation.slot == 4u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done):
+            assert(processing_tickets_match(ticket, done.ticket))
+            assert(done.completion.terminal_state == SOSIX_OPERATION_COMPLETED and done.completion.transferred == logical)
+        case _: panic("missing CUDA SelectionTile V2 terminal receipt")
+    val result = ready.take_result(ticket).unwrap()
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.device_readback_bytes.unwrap() == physical)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity): assert(identity > 0)
+        case _: panic("missing CUDA device origin")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    match result.output:
+        case ProcessingCpuOutput.SelectionTilePresenceV2(output):
+            val transfers = result.selection_tile_transfers.unwrap()
+            val tile_bytes = output.values.len().to_u64() * 4u64
+            assert(transfers.scan_upload_bytes == (source_rows + (source_rows + 31u64) / 32u64) * 4u64)
+            assert(transfers.host_initialization_upload_bytes == 0u64)
+            assert(transfers.device_initialization_bytes == (source_rows + 1u64) * 4u64)
+            assert(transfers.final_tile_readback_bytes == tile_bytes)
+            if tile_bytes > 0u64:
+                assert(transfers.final_scan_readback_bytes == 0u64)
+                assert(transfers.intermediate_readback_bytes == 4u64 + output.row_ids.len().to_u64() * 4u64)
+                assert(transfers.intermediate_upload_bytes == (output.row_ids.len().to_u64() + 1u64) / 2u64 * 4u64)
+                assert(transfers.tile_operand_upload_bytes == (output.cols.to_u64() + 1u64) / 2u64 * 4u64)
+            else:
+                assert(transfers.final_scan_readback_bytes == physical)
+                assert(transfers.intermediate_readback_bytes == 0u64 and transfers.intermediate_upload_bytes == 0u64)
+                assert(transfers.tile_operand_upload_bytes == 0u64)
+            output
+        case _: panic("unexpected SelectionTile V2 output")
+
+fn main() -> i64:
+    val owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 87u32, generation: 1u32),
+        ProcessingBackendProfile.CudaStrict, 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val unrelated = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val snapshot = processing_arrow_decode_snapshot(processing_fixture_masked_arrow_packet()).unwrap()
+    var ir = processing_arrow_selection_tile_presence_ir_v2(
+        snapshot, "key", "weight", 0u32, 1u32, [0x4000u16, 0xbc00u16], false).unwrap()
+    assert(ir.keys.values == [1u32, 0u32, 1u32] and ir.keys.present == [true, false, true])
+    val malformed = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [0u32], present: []), minimum: 0u32, maximum: 0u32,
+        left: [0x3c00u16], right: ir.right, relu: false))
+    val mismatch = "selection-tile-key-presence-length-mismatch"
+    assert(ready.prepare(malformed).unwrap_err() == mismatch)
+    val empty = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [], present: []), minimum: 0u32, maximum: 0u32,
+        left: [], right: [], relu: false))
+    val binding = match owner.prepare(empty).unwrap():
+        case PreparedSosixPlan.Synchronous(value): value.validated.binding
+        case _: panic("expected synchronous CUDA ownership")
+    val forged = PreparedProcessingPlan(profile: ProcessingBackendProfile.CudaStrict,
+        validated: PreparedProcessingCpuPlan(binding: binding, operation: malformed),
+        device_context: 0, device_generation: 0, device_owner: 0)
+    assert(owner.submit(PreparedSosixPlan.Synchronous(forged)).unwrap_err() == mismatch)
+    val plan = ready.prepare(ProcessingCpuOperation.SelectionTilePresenceV2(ir)).unwrap()
+    assert(unrelated.operations.submit(plan).unwrap_err() == "processing-ready-plan-scope-mismatch")
+    ir.keys.present[0] = false
+    ir.left[2] = 0x7e55u16
+    ir.right[0] = 0u16
+    val ticket = ready.submit(plan).unwrap()
+    assert(ready.submit(plan).unwrap_err() == "processing-sosix-result-outstanding")
+    val arrow = take(ready, ticket, 1u32, 32u64, 28u64, 3u64)
+    assert(arrow.row_ids == [0, 2] and arrow.cols == 2)
+    assert(arrow.values == [4.0f32, -2.0f32, 6.0f32, -3.0f32])
+
+    var keys: [u32] = []
+    var present: [bool] = []
+    var weights: [u16] = []
+    for row in 0..260:
+        val selected = row == 31 or row == 32 or row == 255 or row == 256 or row == 259
+        keys.push(if row == 1: 0xffffffffu32 else: 0u32)
+        present.push(selected or row == 1)
+        weights.push(if selected: 0x3c00u16 else: 0x7e55u16)
+    val crossing = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: keys, present: present), minimum: 0u32, maximum: 0u32,
+        left: weights, right: [0x4000u16], relu: false))
+    val crossing_ticket = ready.submit(ready.prepare(crossing).unwrap()).unwrap()
+    val stable = take(ready, crossing_ticket, 2u32, 60u64, 44u64, 260u64)
+    assert(stable.row_ids == [31, 32, 255, 256, 259] and stable.cols == 1)
+    assert(stable.values == [2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32])
+
+    val missing = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [0u32], present: [false]), minimum: 0u32, maximum: 0u32,
+        left: [0x7e55u16], right: [0x4000u16], relu: false))
+    val missing_ticket = ready.submit(ready.prepare(missing).unwrap()).unwrap()
+    val none = take(ready, missing_ticket, 3u32, 0u64, 4u64, 1u64)
+    assert(none.cols == 1 and none.row_ids == [] and none.values == [])
+    assert(control.revoke() and unrelated.revoke() and owner.shutdown())
+    print("PASS strict native CUDA nullable SelectionTile V2 CUDA Ready, stable original rows and exact readbacks")
+    0

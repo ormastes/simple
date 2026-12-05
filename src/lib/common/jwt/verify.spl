@@ -1,11 +1,128 @@
-# JWT Verify — signature verification for JWT tokens.
+# JWT Verify — Real JWKS-based Signature Verification (Phase 3)
 #
-# Currently only provides the function signature used by oidc/id_token.spl.
-# Full JWKS-based RS256 verification is a future milestone; callers that
-# invoke verify_signature should handle the false return gracefully.
+# Supports EdDSA (Ed25519 OKP), ES256 (EC P-256), and RS256 (RSA PKCS#1 v1.5 SHA-256).
+# Enforces RFC 8725 JWT best practices:
+#   - Rejects alg:"none" and missing/mismatched alg
+#   - Rejects untrusted remote key header URLs (jku, x5u)
+#   - Enforces algorithm <-> JWK key-type/curve consistency
+#   - Matches `kid` when present in JWT header (never picks a wrong key silently)
+
+use std.common.jwt.decode.{split_token, json_parse_object}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.encode.{base64url_decode, base64url_decode_to_bytes}
+use std.common.jwt.jwks.{
+    JwkEntryV1,
+    jwk_ec_p256_to_spki,
+    jwk_okp_ed25519_pubkey,
+    jwk_rsa_to_spki,
+    parse_jwks_json
+}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.signature_sffi.{ecdsa_p256_verify_checked, rsa_sha256_verify_checked}
+
+fn _text_to_u8(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+fn _alg_allowed(alg: text, allowed_algs: [text]) -> bool:
+    if alg == "" or alg == "none" or alg == "None" or alg == "NONE":
+        return false
+    for a in allowed_algs:
+        if a == alg:
+            return true
+    false
+
+pub fn verify_with_jwk_entry(
+    signing_input_text: text,
+    sig_bytes: [u8],
+    alg: text,
+    entry: JwkEntryV1
+) -> Result<bool, text>:
+    if entry.alg != "" and entry.alg != alg:
+        return Err("JWK alg '{entry.alg}' mismatches token alg '{alg}'")
+    if entry.use_claim != "" and entry.use_claim != "sig":
+        return Err("JWK use '{entry.use_claim}' is not 'sig'")
+
+    val msg = _text_to_u8(signing_input_text)
+    if alg == "EdDSA":
+        val pub_bytes = jwk_okp_ed25519_pubkey(entry)?
+        if sig_bytes.len() != 64u64:
+            return Ok(false)
+        return Ok(pure_ed25519_verify(pub_bytes, msg, sig_bytes))
+
+    if alg == "ES256":
+        val spki = jwk_ec_p256_to_spki(entry)?
+        if sig_bytes.len() != 64u64:
+            return Ok(false)
+        # jwk_ec_p256_to_spki emits a fixed 26-byte DER header + 65-byte point.
+        return ecdsa_p256_verify_checked(spki.slice(26, 91), msg, sig_bytes)
+
+    if alg == "RS256":
+        val spki = jwk_rsa_to_spki(entry)?
+        val ok = rsa_sha256_verify_checked(spki, msg, sig_bytes)?
+        return Ok(ok)
+
+    Err("unsupported JWT signature algorithm '{alg}'")
+
+pub fn verify_jwt_with_jwks(
+    token: text,
+    jwks_json: text,
+    allowed_algs: [text]
+) -> Result<text, text>:
+    val parts = split_token(token)
+    if parts.len() != 3:
+        return Err("malformed JWT: expected 3 dot-separated parts")
+    val header_b64 = parts[0]
+    val payload_b64 = parts[1]
+    val sig_b64 = parts[2]
+    if header_b64 == "" or payload_b64 == "" or sig_b64 == "":
+        return Err("malformed JWT: empty segment")
+
+    val header_json = base64url_decode(header_b64)
+    val header_pairs = json_parse_object(header_json)
+    if header_pairs.len() == 0:
+        return Err("malformed JWT header")
+
+    # Never fetch or trust caller-supplied key URLs (RFC 8725)
+    if get_claim(header_pairs, "jku") != "" or get_claim(header_pairs, "x5u") != "":
+        return Err("untrusted remote JWK URL claims (jku/x5u) rejected")
+
+    val alg = get_claim(header_pairs, "alg")
+    if not _alg_allowed(alg, allowed_algs):
+        return Err("JWT algorithm '{alg}' rejected or disallowed")
+
+    val kid = get_claim(header_pairs, "kid")
+    val keys = parse_jwks_json(jwks_json)?
+    val signing_input = header_b64 + "." + payload_b64
+    val sig_bytes = base64url_decode_to_bytes(sig_b64)
+
+    var matched_kid = false
+    for entry in keys:
+        if kid != "":
+            if entry.kid != kid:
+                continue
+            matched_kid = true
+        match verify_with_jwk_entry(signing_input, sig_bytes, alg, entry):
+            Ok(valid):
+                if valid:
+                    return Ok(base64url_decode(payload_b64))
+                if kid != "":
+                    return Err("JWT signature verification failed for kid '{kid}'")
+            Err(err_msg):
+                if kid != "":
+                    return Err(err_msg)
+
+    if kid != "" and (not matched_kid):
+        return Err("JWT kid '{kid}' not found in trusted JWKS")
+    Err("JWT signature verification failed across JWKS")
 
 # Verify the JWT signature against a JWKS JSON document.
-# alg: signing algorithm string, e.g. "RS256".
-# Returns false until JWKS-based verification is implemented.
-fn verify_signature(token: text, jwks_json: text, alg: text) -> bool:
-    false
+# alg: expected signing algorithm string, e.g. "EdDSA", "ES256", "RS256".
+pub fn verify_signature(token: text, jwks_json: text, alg: text) -> bool:
+    if alg == "" or alg == "none":
+        return false
+    verify_jwt_with_jwks(token, jwks_json, [alg]).is_ok()

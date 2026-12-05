@@ -100,6 +100,7 @@ struct ElfExecPlan:
     vaddrs: [i64]      # virtual address per section
     segments: [ElfExecSegment]
     file_end: i64      # end of the last file-backed byte
+    sec_index: {text: i64} = {}
 
 # ============================================================================
 # Helpers
@@ -111,6 +112,10 @@ fn elf_out_sec(name: text, sh_type: i64, sh_flags: i64, align: i64, size: i64, s
 
 fn elf_exec_find(plan: ElfExecPlan, name: text) -> i64:
     """Index of the output section called name, or -1."""
+    if plan.sec_index.len() > 0:
+        if plan.sec_index.has(name):
+            return plan.sec_index[name]
+        return -1
     var i: i64 = 0
     while i < plan.secs.len():
         if plan.secs[i].name == name:
@@ -234,12 +239,12 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
                         seg_off = off
                         seg_v = elf_exec_page_align(vend, off, page)
                         started = true
-                        offsets = offsets.push(off)
-                        vaddrs = vaddrs.push(seg_v)
+                        offsets.push(off)
+                        vaddrs.push(seg_v)
                         v = seg_v + s.size
                     else:
-                        offsets = offsets.push(off)
-                        vaddrs = vaddrs.push(bv)
+                        offsets.push(off)
+                        vaddrs.push(bv)
                         v = bv + s.size
                     memsz = v - seg_v
                 else:
@@ -249,8 +254,8 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
                         seg_v = elf_exec_page_align(vend, off, page)
                         started = true
                     val sv = seg_v + (off - seg_off)
-                    offsets = offsets.push(off)
-                    vaddrs = vaddrs.push(sv)
+                    offsets.push(off)
+                    vaddrs.push(sv)
                     off = off + s.size
                     v = sv + s.size
                     filesz = off - seg_off
@@ -259,7 +264,7 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
             if seg == ELF_SEG_R:
                 filesz = off
                 memsz = off
-            loads = loads.push(ElfExecSegment(p_type: PT_LOAD, p_flags: elf_exec_seg_flags(seg), p_offset: seg_off,
+            loads.push(ElfExecSegment(p_type: PT_LOAD, p_flags: elf_exec_seg_flags(seg), p_offset: seg_off,
                 p_vaddr: seg_v, p_paddr: seg_v, p_filesz: filesz, p_memsz: memsz, p_align: page))
             vend = seg_v + memsz
             file_end = off
@@ -268,20 +273,20 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
     # Program header table in conventional order.
     var segs: [ElfExecSegment] = []
     val phsz = phnum * phentsize
-    segs = segs.push(ElfExecSegment(p_type: PT_PHDR, p_flags: PF_R, p_offset: ehsize,
+    segs.push(ElfExecSegment(p_type: PT_PHDR, p_flags: PF_R, p_offset: ehsize,
         p_vaddr: base + ehsize, p_paddr: base + ehsize, p_filesz: phsz, p_memsz: phsz, p_align: if class32: 4 else: 8))
     var k: i64 = 0
     while k < secs.len():
         if secs[k].name == ".interp":
-            segs = segs.push(ElfExecSegment(p_type: PT_INTERP, p_flags: PF_R, p_offset: offsets[k],
+            segs.push(ElfExecSegment(p_type: PT_INTERP, p_flags: PF_R, p_offset: offsets[k],
                 p_vaddr: vaddrs[k], p_paddr: vaddrs[k], p_filesz: secs[k].size, p_memsz: secs[k].size, p_align: 1))
         k = k + 1
     for l in loads:
-        segs = segs.push(l)
+        segs.push(l)
     k = 0
     while k < secs.len():
         if secs[k].name == ".dynamic":
-            segs = segs.push(ElfExecSegment(p_type: PT_DYNAMIC, p_flags: PF_R | PF_W, p_offset: offsets[k],
+            segs.push(ElfExecSegment(p_type: PT_DYNAMIC, p_flags: PF_R | PF_W, p_offset: offsets[k],
                 p_vaddr: vaddrs[k], p_paddr: vaddrs[k], p_filesz: secs[k].size, p_memsz: secs[k].size, p_align: 8))
         k = k + 1
     if has_relro:
@@ -298,7 +303,7 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
         var end_off = offsets[last]
         if secs[last].sh_type != SHT_NOBITS_E:
             end_off = end_off + secs[last].size
-        segs = segs.push(ElfExecSegment(p_type: PT_GNU_RELRO, p_flags: PF_R,
+        segs.push(ElfExecSegment(p_type: PT_GNU_RELRO, p_flags: PF_R,
             p_offset: offsets[first], p_vaddr: vaddrs[first], p_paddr: vaddrs[first],
             p_filesz: end_off - offsets[first], p_memsz: end_v - vaddrs[first], p_align: 1))
     if has_tls:
@@ -320,7 +325,7 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
         var tls_filesz: i64 = 0
         if file_end >= 0:
             tls_filesz = file_end - offsets[first]
-        segs = segs.push(ElfExecSegment(p_type: PT_TLS, p_flags: PF_R,
+        segs.push(ElfExecSegment(p_type: PT_TLS, p_flags: PF_R,
             p_offset: offsets[first], p_vaddr: vaddrs[first], p_paddr: vaddrs[first],
             p_filesz: tls_filesz, p_memsz: vaddrs[last] + secs[last].size - vaddrs[first],
             p_align: tls_align))
@@ -328,15 +333,15 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
         var eh: i64 = 0
         while eh < secs.len() and secs[eh].name != ".eh_frame_hdr":
             eh = eh + 1
-        segs = segs.push(ElfExecSegment(p_type: PT_GNU_EH_FRAME, p_flags: PF_R,
+        segs.push(ElfExecSegment(p_type: PT_GNU_EH_FRAME, p_flags: PF_R,
             p_offset: offsets[eh], p_vaddr: vaddrs[eh], p_paddr: vaddrs[eh],
             p_filesz: secs[eh].size, p_memsz: secs[eh].size, p_align: 4))
-    segs = segs.push(ElfExecSegment(p_type: PT_GNU_STACK, p_flags: PF_R | PF_W, p_offset: 0, p_vaddr: 0, p_paddr: 0,
+    segs.push(ElfExecSegment(p_type: PT_GNU_STACK, p_flags: PF_R | PF_W, p_offset: 0, p_vaddr: 0, p_paddr: 0,
         p_filesz: 0, p_memsz: 0, p_align: 0))
     k = 0
     while k < secs.len():
         if secs[k].sh_type == SHT_NOTE_E:
-            segs = segs.push(ElfExecSegment(p_type: PT_NOTE, p_flags: PF_R, p_offset: offsets[k],
+            segs.push(ElfExecSegment(p_type: PT_NOTE, p_flags: PF_R, p_offset: offsets[k],
                 p_vaddr: vaddrs[k], p_paddr: vaddrs[k], p_filesz: secs[k].size, p_memsz: secs[k].size, p_align: secs[k].align))
         k = k + 1
 
@@ -344,17 +349,24 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
     k = 0
     while k < secs.len():
         if exidx >= 0 and secs[k].name == ".ARM.exidx":
-            segs = segs.push(ElfExecSegment(p_type: PT_ARM_EXIDX, p_flags: PF_R, p_offset: offsets[k],
+            segs.push(ElfExecSegment(p_type: PT_ARM_EXIDX, p_flags: PF_R, p_offset: offsets[k],
                 p_vaddr: vaddrs[k], p_paddr: vaddrs[k], p_filesz: secs[k].size, p_memsz: secs[k].size, p_align: secs[k].align))
         k = k + 1
 
     var ai: i64 = 0
     while ai < attr_phdrs:
-        segs = segs.push(ElfExecSegment(p_type: PT_RISCV_ATTRIBUTES, p_flags: PF_R, p_offset: 0, p_vaddr: 0, p_paddr: 0,
+        segs.push(ElfExecSegment(p_type: PT_RISCV_ATTRIBUTES, p_flags: PF_R, p_offset: 0, p_vaddr: 0, p_paddr: 0,
             p_filesz: 0, p_memsz: 0, p_align: 1))
         ai = ai + 1
 
-    Ok(ElfExecPlan(secs: secs, offsets: offsets, vaddrs: vaddrs, segments: segs, file_end: file_end))
+    var sec_index: {text: i64} = {}
+    k = 0
+    while k < secs.len():
+        if not sec_index.has(secs[k].name):
+            sec_index[secs[k].name] = k
+        k = k + 1
+
+    Ok(ElfExecPlan(secs: secs, offsets: offsets, vaddrs: vaddrs, segments: segs, file_end: file_end, sec_index: sec_index))
 
 # ============================================================================
 # Serialization

@@ -1,0 +1,708 @@
+# Interpreter overload probe: a generic candidate never scores, so a mixed set runs the wrong body
+## Registered 2026-11-30 (found while fixing the generic-fn "selects none" regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27)
+
+**Status:** FIXED 2026-12-01 (branch work/seed-generic-score-20261201; Any-relay probe `a` fixed on work/seed-any-relay-overload-20261201; see "Fix" below)
+**Severity:** P3
+**Lane observed:** Windows x86_64, seeds 20261128f, 20261128g, 20261130-genfix (pre-existing; not introduced by 5a2bdb4f376)
+**Related:** interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27,
+provable_class_rejection_rejects_tier_shim_structs_2026-11-28
+
+## Symptom
+
+An overload set that mixes a generic candidate with a concrete class-typed one
+dispatches a class argument the concrete candidate does not accept to the
+concrete body.
+
+Interpreter lane (`SIMPLE_EXECUTION_MODE=interpret`):
+
+```
+# klib.spl
+pub class Other:
+    k: i64
+pub fn kind<T>(value: T) -> i64:
+    1
+pub fn kind(o: Other) -> i64:
+    2
+
+# main.spl
+use klib.{Other, kind}
+class Box:
+    n: i64
+fn main():
+    print "box={kind(Box(n: 1))} other={kind(Other(k: 1))}"
+```
+
+prints `box=2 other=2` (expected `box=1 other=2`) on 28f, 28g and genfix.
+
+Wrong-owner variant: `qb` declares `class Thing`, `show<T>(v: T) -> 22` and
+`show(t: Thing) -> 11`; `qc` declares another `class Thing`. `use qc.{Thing}`,
+`use qb.{show}`, `show(Thing(n: 1))` prints `show=11`: a `qc` Thing runs the
+body typed for `qb`'s Thing. The generic candidate (22) is what should run.
+Same on 28f, 28g and genfix.
+
+HIR/JIT lane (`SIMPLE_EXECUTION_MODE=jit`): `kind(Box(n: 1))` is reported as
+"ambiguous call to `kind`: 2 co-compiled definitions with differing
+signatures ... and the argument types ... select none of them", and the
+module drops to the interpreter, which then runs the wrong body as above.
+
+## Root cause
+
+`overload_score_in_scope` (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`,
+~line 226) scores each typed parameter with `value_matches_type`, which
+compares the parameter's outer type NAME with the value's class. For a
+parameter spelled with the candidate's own type parameter (`T`, or `Option<T>`
+etc.) that compare is false for every value, so a generic candidate never
+scores. Consequences:
+
+- `import_bound_candidate` (~line 618) returns `overload_score(..).map(..)`,
+  so an explicitly imported generic definition is dropped instead of bound.
+- `select_overload` finds no score for the generic candidate; with no other
+  match the call falls through to the Priority-5 flat map, which is
+  last-registration-wins: the concrete body runs.
+- `provable_class_rejection` no longer reports this as a rejection: since
+  the genfix change it treats a type-parameter position as non-provable,
+  which restores the pre-29a fall-through. The fall-through itself is the bug
+  recorded here.
+
+On the HIR lane a generic candidate likewise does not count as selecting the
+argument type (observed as the "select none" error above). The selection
+code there (`select_flatten_call_candidate`) has not been traced for this
+report.
+
+## Proposed fix
+
+A parameter position whose type mentions one of the candidate's own type
+parameters (`type_mentions_param` in `interpreter_call/mod.rs`) matches any
+value with score 0. A concrete overload that matches still wins (score 2 >
+0); otherwise the generic candidate is selected instead of falling through.
+The HIR lowerer should get the same rule so both lanes agree.
+
+This changes ranking in `import_bound_candidate` and `own_vs_import_bound`:
+an imported generic now scores (0) where it used to be dropped, so
+own-vs-import ties between an untyped own definition and an imported generic
+become reachable (signatures differ, so that tie is a compile error). Review
+those callers with the change.
+
+## Related note (no change requested)
+
+A static method called by its mangled `Class__m` bare name goes through the
+same free-function probe with the method's own `generic_params` only. It does
+not see the enclosing class's generics, so a parameter spelled with a
+class-level type parameter is compared as a class name there as well.
+
+## Acceptance
+
+- Interpreter: `kind(Box(..))` returns 1, `kind(Other(..))` returns 2;
+  `show(qc Thing)` runs the generic body (22).
+- JIT/HIR: the same calls lower without the "select none" fallback.
+- A wrong-owner class offered only to concrete class-typed overloads is still
+  a type error ("selects none of the overloads").
+
+## Fix (2026-12-01, revised after the Opus review)
+
+Interpreter (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
+
+- `overload_score_in_scope` / new `generic_position_score`: a parameter whose
+  type mentions one of the candidate's own type parameters keeps its outer
+  shape check. Only the parameter itself is not compared as a class name.
+  - bare `T` (or `T<..>`): any value, score 0
+  - `[T]`: needs an array-like value, score 4 (the array score is kept)
+  - `Option<T>`, `Dict<K, V>`, etc.: the outer name must match, score 2
+  - other shapes (`T?`, tuples, fn types): accepted, score 1, as before
+  - A matching concrete overload still wins (2 > 0). `f<T>(xs: [T])` rejects
+    `f(5)`.
+- Tie rule (new `fewer_type_params`, in `select_overload` and
+  `best_declared`): on an exact score tie, the candidate with fewer type
+  parameters wins. So `g(v)` beats `g<T>(v: T)` in both declaration orders.
+- `import_bound_candidate` used to score only the FIRST declaration the
+  binding resolved to. It now ranks the bound module's whole overload set
+  (`best_declared`), scanning the call's existing overload list with no
+  per-call allocation. `own_vs_import_bound` compares the best candidate of
+  each side.
+- Behaviour change for NON-generic sets, pinned by a test: with
+  `la.f(a: i64)` and `la.f(x)`, `use la.{f}` + `f("s")` now runs la's `f(x)`
+  (2). It used to fall through to the process-wide set and run the
+  not-imported `lb.f(s: text)` (3).
+- `own_vs_import_bound` signature compare: a type-parameter position renders
+  as `_`, so own `fn f(v)` and an imported `fn f<T>(v: T)` are the same
+  signature and the own definition keeps winning the tie.
+- `provable_class_rejection` is unchanged. A wrong-owner class offered only
+  to concrete class-typed overloads is still E1003 "selects none of the
+  overloads".
+
+Compiled lane. Correction to the root-cause note above: the "select none of
+them" error comes from MIR, not from `select_flatten_call_candidate`. It is in
+the `private_dup_overloads` resolution at
+`src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs`. A generic `T`
+parameter lowers to a registered `HirType::Any` id, not the `TypeId::ANY`
+constant.
+
+The new rule:
+1. exact match;
+2. otherwise the unique candidate whose non-matching slots are all Any
+   parameters, taken ONLY when every other same-arity candidate provably
+   rejects the call (some position pairs a concrete class argument with a
+   different concrete class parameter);
+3. otherwise unique arity, else the error, and the module demotes.
+
+So `kind(Box)` compiles to the generic body, while `f([1, 2])` with
+`f<T>([T])` beside `f<T>(T)` still errors and demotes instead of compiling
+the bare-`T` body that the interpreter would not pick.
+
+Still open:
+- The static-method note above (class-level type parameters on a
+  `Class__m` bare-name probe): FIXED on the interpreter lane, see "Static
+  method follow-up" below.
+- FIXED 2026-12-01, see "Any-relay fix" below: an Any-typed argument
+  relayed through an untyped parameter (`fn relay(v): kind(v)` called with
+  an `Other`) gave JIT=1 against interpreter=2. This was pre-existing and
+  also showed on the pre-fix seeds. Probe: scratchpad `probes/a`.
+
+### Any-relay fix (2026-12-01, branch work/seed-any-relay-overload-20261201)
+
+Root cause: rule 1, the exact match, caught it, not `generic_fit`. Under
+the run/JIT lane's lenient lowering, an untyped parameter `v` is
+`TypeId::ANY`. The generic `T` slot is the same `TypeId(14)`, which is the `TypeId::ANY` constant (`type_system.rs:112`). This corrects the earlier note that `T` lowers to a separately registered `HirType::Any` id. So
+`param_tys == arg_tys` matched `kind$dup0`, the generic, before
+`generic_fit` ran. The MIR trace showed
+`args=[TypeId(14)] cands=[([TypeId(14)], "kind$dup0"), ([TypeId(16)], "kind")] exact=Some("kind$dup0")`.
+No runtime overload dispatch exists for free functions, so the fix is to
+error and demote.
+
+- An exact match whose argument list contains an Any-typed argument is
+  taken only when every other same-arity candidate provably rejects the
+  call. Otherwise the call falls through to "select none of them" and the
+  module demotes to the interpreter, which dispatches on the runtime value.
+- `provably_rejects` (also used by `generic_fit`) now compares runtime
+  kinds that the interpreter's `value_type_matches_name` never crosses:
+  - a class, by identity
+  - a number, with int and float grouped so no widening is assumed away
+  - text
+  - bool
+
+  Before, only class-vs-class counted. Arrays, generics, Any, traits and
+  enums never reject. This keeps `f(v, 3)` with `f(x, n: i64)` beside
+  `f(x, s: text)` compiling directly instead of demoting.
+- An extern of the same name still takes the bare-name arm when nothing
+  is selected. That arm existed before. None of the overload-set names seen
+  in the corpus below (`expect`, `skip*`, `resolve`, `env_get`,
+  `symbol_name`, `hir_owned_artifact_{store,load}_blob_v1`) has an
+  `extern fn` under `src/` (checked with `git grep`).
+- Widening `provably_rejects` also changes `generic_fit`: probe c
+  (`f("s")` with `f(a: i64)` beside `f(x)`) now compiles to `f(x)` (2)
+  instead of demoting. This is pinned by a cargo test.
+
+Evidence: see "Any-relay verification" under Evidence.
+
+## Evidence
+
+- Repro, release build of `9cdfe6fbadb`, interpreter lane: `box=1 other=2`.
+  Before the fix it printed `box=2 other=2`.
+- Before the MIR change, `mir::lower_to_mir` on `kind(Box)` failed with
+  `... (TypeId(14)) vs (TypeId(16)) ... select none of them`. TypeId(14) is
+  `HirType::Any` (the generic `T`) and TypeId(16) is `Struct Other`.
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 16/16. New tests: kind(Box)=1,
+    kind(Other)=2, both declaration orders, wrong-owner `show(qc Thing)`=22
+    via `qg`, right-owner=11, own concrete beats imported generic, own
+    untyped ties imported generic and wins, arg-once.
+  - `generic_overload_compiled_lane` (new, JIT, not through demotion): 3/3.
+  - `call_arg_single_evaluation`: 8/8.
+  - `same_name_fn_binding`: 3/3.
+  - `interpreter_use_lazy_tests` (simple-driver): 24/24.
+- Seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe`, bootstrap
+  profile, 41 MB, sha256 prefix c76065c014af4e22:
+  - The repro prints `box=1 other=2` on both the interpret and jit lanes. The
+    jit lane no longer reports "select none".
+  - `main_overload_neg.spl` (wrong-owner, concrete-only): rc=1 with "selects
+    none of the overloads" on both lanes.
+  - Specs:
+    - `wrong_owner_arg_overload_spec`: 4/4 with `SIMPLE_BIN` set to the seed.
+      Without it the spec shells out to the worktree's stale `bin/simple` and
+      fails 2/4.
+    - `call_arg_single_evaluation_spec`: 16/16.
+    - `mir_extern_fn_symbols_site_spec`: 3/3.
+- p7 MIR probe (`_cw_logs/p7_mir_off.spl` in container-wire-base), 3
+  interleaved runs per seed on a host loaded by a parallel cargo build:
+  - baseline 20261130-argfast: CPU 56.8, 60.6, 59.0 s (mean 58.8 s)
+  - genscore: CPU 57.3, 61.1, 59.3 s (mean 59.2 s), +0.7%, within noise
+  - RSS is 1294 MB on both.
+  - Absolute times are above the ~34 s idle-host figure because of the load.
+    The A/B comparison is what this run shows.
+
+### Re-verification after the review fixes (commit 921cd11031c)
+
+The seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe` has been
+rebuilt; the first build is kept as `-genscore-v1`.
+
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 21/21
+  - `generic_overload_compiled_lane`: 4/4
+  - `call_arg_single_evaluation`: 8/8
+  - `same_name_fn_binding`: 3/3
+  - `interpreter_use_lazy_tests`: 24/24
+- Specs, with `SIMPLE_BIN` set to the seed:
+  - `wrong_owner_arg_overload_spec`: 4/4
+  - `call_arg_single_evaluation_spec`: 16/16
+  - `mir_extern_fn_symbols_site_spec`: 3/3
+  - `main_overload_neg.spl` still exits 1 with "selects none of the
+    overloads" in both modes.
+- Review probes, interpreter / JIT ("demoted" = module dropped to the
+  interpreter):
+
+  | probe | genfix2 interp | genfix2 jit | genscore interp | genscore jit |
+  |---|---|---|---|---|
+  | b1 `f(5)`, `f([1,2])`, `g(5)` | 200, 200, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | b2 (reversed order) | 100, 100, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | c `f("s")`, `f(7)` | 3, 1 | same (demoted) | 2, 1 | same (demoted) |
+  | a Any-relay `kind` | 2 | 1 | 2 | 1 (pre-existing, still open) |
+
+  - b1 and b2 now agree with each other, so the result no longer depends on
+    declaration order. `f(5)` no longer runs the `[T]` body.
+  - In c, `f("s")` now runs the imported module's `f(x)` instead of
+    another module's `f(s: text)`, which was not imported.
+- Microbench, 200k import-bound calls (`probes/d`), CPU:
+  - genfix2: 2531, 2516, 2531, 2625, 2594 ms (mean 2559)
+  - genscore: 2562, 2594, 2625, 2688, 2641 ms (mean 2622, +2.5%)
+  - genscore-v1: 2906, 2891 ms (+0.3 s)
+- p7 MIR probe, CPU, interleaved:
+  - argfast: 36.0, 34.8, 41.7 s
+  - genscore: 35.3, 34.8, 41.1 s
+  - parity, RSS 1295 MB on both
+
+## Static method follow-up (2026-12-01, branch work/seed-static-class-generic-20261201)
+
+Symptom (interpreter lane, seed `simple-local-20261201-genscore.exe`):
+
+```
+class Box<T>:
+    v: T
+    static fn make(v: T) -> i64:
+        1
+    static fn make(t: Thing) -> i64:
+        2
+Box__make(Other(k: 1))   # E1003: argument of class `Other` selects none of the overloads
+```
+
+- `struct Pair<T>` with `static fn of(v: T)` / `of(t: Thing)` fails the same
+  way.
+- `Box__opt(Some(1))` with `opt(v: Option<T>)` beside `opt(o: Other)` ran the
+  `Other` body (6).
+- The dot form `Box.make(..)` was not affected. Its first stage still scores
+  with the method's own params only, but the later
+  `exec_static_method_candidates` stage (`objects.rs`) already includes the
+  class's params (`constructor_scope_type_params`).
+
+Root cause: every static-method registration (`interpreter_eval.rs`,
+`node_exec.rs`, `block_execution.rs`, `evaluation_helpers.rs`) stores a clone
+of the method under `Class__m`. The clone's `generic_params` holds only the
+method's own parameters. When the Priority-4 overload probe in
+`evaluate_call` scores that name, `type_mentions_param(ty,
+&func.generic_params)` does not see `T`:
+- `value_matches_type` compares `T` as a class name, so the generic
+  candidate never scores;
+- `provable_class_rejection` counts the `T` position as a provable mismatch
+  and reports E1003.
+
+Fix (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
+- `mangled_static_owner_class(name, classes)` resolves the class through the
+  `classes` table that is already at the call site and that the registration
+  wrote. A struct is in that table too (`struct_def_to_class_def`). Every
+  `__` position is tried, because an owner-mangled class name contains `__`
+  itself. A prefix counts only when it names a generic class that declares a
+  static `m`. It runs once per Priority-4 call, inside the
+  `overloads.len() > 1` branch.
+- `ScopeParams { own, class }` (two borrowed slices, no allocation) replaces
+  `&func.generic_params` in `overload_score_in_scope`,
+  `generic_position_score` and `provable_class_rejection`.
+- The class's params apply PER CANDIDATE, and only when the candidate is one
+  of that class's own methods (same name and declaration span,
+  `static_method_class_params`). `FUNCTION_OVERLOADS` is keyed process-wide,
+  so another module's non-generic `Box__make` is meant to keep its
+  concrete check. This is design intent and is not probed: two modules
+  that both declare `class Box` make `Box__make` unresolvable (E1002 "not
+  found") on genscore and staticgen alike, a separate pre-existing gap.
+- Tie rule: `fewer_type_params` counts the class's params for a candidate
+  whose parameter types spell one of them. `static fn pick(v)` beats
+  `static fn pick(v: T)` in both declaration orders.
+- `import_bound_candidate`, `best_declared` and `select_named_static_overload`
+  pass no class. An import binding names `Box`, not `Box__make`, and the dot
+  path keeps its existing scorer.
+
+A static method in an `impl Box<T>:` block and one in an imported generic
+class (`use blib.{Box, Thing}`) are also covered. Both are observed results
+(cargo tests, probe g7 and `probes/sgi`); the mechanism behind the
+impl-block case was not traced.
+
+Not covered (gaps, unchanged):
+- FIXED 2026-12-01: enum static methods (`Enum__m`). Entry-module enum statics were not registered as mangled fns at all, and `mangled_static_owner` (was `_class`) now also resolves through the call site's `enums` table via `StaticOwner` (name + span match, multi-candidate path only, no per-call allocation). Evidence: cargo tests `mangled_static_method_of_a_generic_enum_sees_the_enum_type_parameter` (121) and `..._concrete_enum_still_rejects_a_wrong_class` fail before ("function `Opt__make` not found"), pass after; interpreter_generic_fn_class_arg 31/31. Imported-module enum statics: see the 2026-12-01 entry below.
+- The JIT lane. A bare `Box__make` call does not resolve there ("unresolved
+  external symbol 'Box__make'"), so the module demotes to the interpreter,
+  which is the lane fixed here.
+- Pre-existing, separate: the dot form on the JIT lane, `Box.make(Thing(..))`
+  with `make(v: T)` beside `make(t: Thing)`, gives 1 where the interpreter
+  gives 2. It is the same on genscore and was not changed here.
+
+Evidence (static method follow-up). The seed is
+`C:/dev/keep/seeds/simple-local-20261201-staticgen.exe`, bootstrap profile,
+41 MB, sha256 prefix 5802c773262af9ed, with a `.seed-rev` sidecar.
+
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 29/29. Eight of these tests are new:
+    - class `T` with a concrete overload;
+    - `[T]` and `Option<T>` shapes;
+    - a single definition;
+    - concrete-only wrong class is still E1003;
+    - untyped vs class `T`, in both declaration orders;
+    - a generic struct;
+    - an impl-block static;
+    - an imported generic class (`probes/sgi`: E1003 on genscore,
+      `a=1 b=2 c=1 d=7` on staticgen).
+  - `generic_overload_compiled_lane`: 4/4.
+  - `call_arg_single_evaluation`: 13/13.
+  - `same_name_fn_binding`: 3/3.
+- Probes, genscore vs staticgen (interpreter lane):
+  - g1, the class `T` set: E1003 before, 121 after (expected 121). JIT
+    demotes and gives the same result.
+  - g2, the `[T]` and `Option<T>` shapes: 76200 before, 66200 after.
+    Before the fix, `Box__opt(Some(1))` ran the `Other` body.
+  - g6, generic struct `Pair__of`: E1003 before, 12 after.
+  - g7, impl-block static: E1003 before, 1 after.
+  - g3 (single definition) gives 7 and g5/g5b (tie order) give 3 on both
+    seeds.
+  - g4 (concrete-only, wrong class) is E1003 on both seeds.
+- #13185's probes on staticgen, interpreter and JIT, are unchanged from the
+  genscore column of the table above:
+  - b1 and b2: 200, 100, 300
+  - c: 2, 1
+  - a: 2 / 1, the pre-existing open item
+  - `main_overload_neg.spl`: rc=1 with "selects none of the overloads" in
+    both modes.
+- `wrong_owner_arg_overload_spec`, with `SIMPLE_BIN` set to staticgen: 4/4.
+- p7 MIR probe (`_cw_logs/p7_mir_off.spl`), CPU seconds, 3 interleaved runs:
+  - genscore: 35.9, 33.6, 32.8 (mean 34.1)
+  - staticgen: 33.9, 33.6, 33.1 (mean 33.5)
+  - parity; RSS 1295 MB on both
+  - genscore run 1 overlapped the spec run (wall 60.7 s against 35.9 s
+    CPU). Runs 2 and 3 alone still show parity.
+
+## Two modules declaring `class Box`: `Box__make` not found (2026-12-01)
+
+Fixed on the interpreter lane. Seed `simple-local-20261201-genscore.exe`
+reproduced `error[E1002]: function `Box__make` not found` when `pa` and `pb`
+both declare `class Box` with `static fn make`, for a call from the importer of
+either (the dot form `Box.make(..)` worked).
+
+Root cause: registration (`evaluation_helpers.rs`) names a static method
+`<identity>__make`, where `identity` is the bare class name only for a class no
+other module owns, and the owner-mangled `__spl_flat_<stem>_<hash>__Box`
+otherwise. With a collision no bare `Box__make` is registered at all, and the
+call path had no step that mapped `Box__make` back through the caller's import.
+
+Fix (`interpreter_call/mod.rs`): before the E1002 error, `scoped_static_function`
+splits the name at each `__`; `imported_class_static` follows the calling
+module's import binding for `Box` (re-export facades, bounded to 16 hops) to the
+declaring owner and calls that owner's `<identity>__make`. Selection is by the
+caller's own import, not by span. With no binding in scope and two or more
+owner-mangled `..__Box__make` candidates the call is rejected as
+"reference to `Box__make` is ambiguous: N modules declare class `Box`".
+The failure-path only; no hot path is touched, so no perf measurement was taken.
+
+Tests: `compiler/tests/interpreter_dup_class_static_mangled_call.rs` (3).
+Not covered: the JIT lane (still demotes), enum statics.
+### Any-relay verification (branch work/seed-any-relay-overload-20261201)
+
+- Seed `C:/dev/keep/seeds/simple-local-20261201-anyrelay.exe`, bootstrap
+  profile, built at `819a0b40303`, sha256 prefix ba192d5ed9efabd5.
+
+  | probe | interpret | jit (genscore) | jit (anyrelay) |
+  |---|---|---|---|
+  | a | `anyarg_other=2` | `1` (wrong) | `2`, demoted (select none) |
+  | b1 | `f_int=200 f_arr=100 g_int=300` | same, demoted | same, demoted |
+  | b2 | `f_int=200 f_arr=100 g_int=300` | same, demoted | same, demoted |
+  | c | `f_text=2 f_int=1 o=0` | same, demoted | same, now compiled (no select none) |
+  | neg (`main_overload_neg.spl`) | rc=1 "selects none of the overloads" | — | rc=1, same error |
+
+  Probe c no longer demotes: `f("s")` with `f(a: i64)` beside `f(x)` now
+  selects `f(x)` via `generic_fit`, because the `i64` rival provably rejects
+  `text`.
+- cargo, `--test-threads=1`:
+  - `generic_overload_compiled_lane`: 8/8. New tests: probe c `f("s")` = 2 compiled directly; Any-relay matches the
+    interpreter or demotes; a statically typed `Other` compiles directly
+    (2); `f(v, 3)` with an `i64`/`text` rival compiles directly (1). The
+    test helper now lowers with `lower_with_context_lenient`, as the
+    run/JIT lane does, so an untyped parameter is `TypeId::ANY`.
+  - `interpreter_generic_fn_class_arg`: 21/21.
+  - `call_arg_single_evaluation`: 13/13.
+  - `same_name_fn_binding`: 3/3.
+- Specs, with `SIMPLE_BIN` set to the seed:
+  - `wrong_owner_arg_overload_spec`: 4/4.
+  - `mir_extern_fn_symbols_site_spec`: 3/3.
+- p7 MIR probe, interpreter lane, 3 interleaved runs:
+  - genscore: CPU 33.3, 31.5, 29.8 s (mean 31.5 s)
+  - anyrelay: CPU 31.6, 29.7, 30.3 s (mean 30.5 s)
+  - parity; `mir_hash=483848787` is identical, and RSS is 1294 MB on both.
+  - p7 cannot run in jit mode on either seed: whole-program HIR fails on the
+    `compiler.*` import first. So it carries no demotion signal.
+- JIT demotion check: the first 12 `test/01_unit/compiler/mir/*_spec.spl`
+  files, run with `SIMPLE_EXECUTION_MODE=jit`.
+  - genscore and anyrelay both show 0 "select none" and 0 `jit-fallback`
+    lines, with 96 passed on each.
+  - Those runs print 106 co-compiled-definition warnings for 10 overload
+    sets, so the overload sets are present. This does not prove that MIR
+    lowering reached the changed call sites. Demotion beyond the probes is
+    therefore not measured: probe a now demotes, and probe c no longer does.
+
+### Follow-up (2026-12-01, `work/seed-dup-class-static-followup-20261201`)
+
+- `scoped_static_function` / `ambiguous_static_reference` are split: the
+  ambiguity check no longer sits inside the `__` split loop (it used the whole
+  name on every pass), and only the failure path reports it.
+- The facade walk is the existing `owner_module_def` (now `pub(crate)`), so a
+  `export use m.*` edge resolves and the caller's OWN declaration is found by
+  the first lookup (`flatten_owner_mangled_name(current, class)`).
+- Tests that failed before this change: `caller_declaring_its_own_box_resolves_to_it`,
+  `class_name_containing_double_underscore_resolves`.
+- Item 4 (first-loaded class keeps its bare name; a `Box__make` from the importer of the second `Box` runs the first's static): not reproduced; pinned by test. The case
+  `import_of_second_loaded_class_beats_first_loaded_bare_name` passes on the pre-change code, so no speculative pre-Priority-4 guard was added (it would put a check on every identifier call). The `*`
+  glob facade case (`glob_facade_import_resolves_to_declaring_class`) passed
+  on the pre-change code in this lane, so those two tests guard the behaviour
+  but do not discriminate; the bare-name hazard stays unproven by a probe.
+
+- FIXED 2026-12-01: statics of IMPORTED types were never overload-tracked (class, struct, enum and `impl` alike; the earlier note that imported class statics already were was wrong). `register_definitions` in `evaluation_helpers.rs` put each mangled `Type__m` in `local_functions`/`global_functions`/`exports`, which keep only the LAST overload; `FUNCTION_OVERLOADS` was fed solely by the use-unpack path, which pushes that one exported def. So `Opt__make("s")` with a generic `make(v: T)` beside `make(v: i64)` had a single candidate and ran the concrete one. New `track_static_overload` (ptr_eq-deduped, so the later unpack push does not double-register) is called at the four static-registration sites; variant constructors are untouched. Evidence: `tests/interpreter_imported_enum_static_overload.rs` (entry parsed alone so imports load through the runtime registration path): `imported_enum_mangled_static_scores_generic_overload` and `imported_class_mangled_static_scores_generic_overload` fail before (`Ok(2)` vs `Ok(0)`), pass after; seed probe `Opt__make("s")` printed `concrete` before.
+  Fixed 2026-12-02 (see Follow-up below): the dotted form `Opt.make(..)` on an imported enum goes through the `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs` (~2938) with no scoring, so it runs the last-registered overload (`Opt.make(5)` -> generic in the probe).
+  Fixed 2026-12-02 (see Follow-up below; Opus review 2026-12-01): enum statics key by the bare enum name (`evaluation_helpers.rs` ~427), while class and struct statics key by an owner-mangled identity. If two imported modules declare an enum with the same name, all of their overloads now pool under one `Opt__make`. Nothing filters that pool by owner: the `own` filter is empty for an importer, `import_bound_candidate` finds no binding, and the span match only picks type params. A foreign concrete overload can therefore outscore the generic one. This is not new (each module's last export already pooled, and `global_enums` is last-wins by bare name), but this fix widens it from one foreign overload to all of them. Fix: key enum statics by owner identity, as classes do.
+
+### Static-method overloads on the compiled lane (2026-12-01, branch work/seed-jit-static-parity-20261201)
+
+Root cause. The co-compiled overload registry in
+`mir/lower/lowering_core.rs` skipped every function whose name contains `.`,
+on the grounds that `Type.method` cannot collide. A static method has no
+`self`, is called directly by name, and CAN be overloaded: `make(v: T)` beside
+`make(t: Thing)` in `class Box<T>` were both emitted as `Box.make`, and the
+call `Box.make(Thing(..))` ran the first definition (1; interpreter 2).
+Separately, the interpreter-registered bare name `Box__make` is no function in
+the MIR module, so the call was an unresolved external and the whole module
+demoted.
+
+Fix (`lowering_core.rs`, `hir/lower/expr/mod.rs`):
+- only INSTANCE methods (a `self` parameter) are skipped; static methods enter
+  `private_dup_overloads` and use the same exact / `generic_fit` / arity /
+  "select none" selection as free functions.
+- HIR (`hir/lower/expr/mod.rs`, `static_method_by_bare_name`): a bare
+  `Class__m` that no scope resolves and that spells a declared static method
+  lowers to `Global("Class.m")` with its return type, so it takes the same
+  selection. Release has the interpreter selecting like `Box.make` for the
+  bare name (#13352). Resolving it in MIR only compiled but typed the result
+  as untyped (an interpolated call printed `0.0`/`nil`), hence HIR.
+
+Tests (`tests/generic_overload_compiled_lane.rs`, 13/13; 4 fail before the
+fix): `Box.make(Thing)` = 2; `Box.make(Other / 5 / "s")` = 1;
+`Box__make(Thing)` = 2; `Box__make(Other / 5)` = 1; an interpolated `Box__make(..)` keeps its `i64`
+type.
+
+Verification (seed `simple-local-20261201-jitstatic.exe`, bootstrap profile;
+cargo `--test-threads=1`: `generic_overload_compiled_lane` 13/13,
+`interpreter_generic_fn_class_arg` 31/31, `call_arg_single_evaluation` 13/13,
+`same_name_fn_binding` 3/3). Interpreter / JIT:
+
+| probe | anyrelay interp | anyrelay jit | jitstatic interp | jitstatic jit |
+|---|---|---|---|---|
+| a | 2 | demoted, 2 | 2 | demoted, 2 |
+| b1, b2 | 200 100 300 | demoted, same | same | demoted, same |
+| c | 2 1 0 | same | same | same |
+| `Box.make(Thing)` | 2 | 1 (wrong) | 2 | 2 |
+| `Box.make(Thing/Other/5/"s")` | 2 1 1 1 | 1 1 1 1 | 2 1 1 1 | 2 1 1 1 |
+| `Box__make(Thing/Other/5)` | 2 1 1 | demoted (unresolved symbol) | 2 1 1 | 2 1 1 compiled |
+
+p7 MIR probe (interpreter lane, 3 interleaved runs, CPU): anyrelay 32.5, 31.7,
+31.2 s; jitstatic 30.8, 31.7, 31.9 s; `mir_hash=483848787` and RSS 1303 MB
+identical.
+
+### Follow-up (2026-12-02, `work/seed-enum-static-owner-key-20261201`)
+
+Both "Still open" items above are fixed.
+
+- Dotted `Opt.make(..)`. The real route for an imported enum is not the
+  `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs`: an
+  `EnumType` receiver goes through `evaluate_method_call`
+  (`interpreter_method/mod.rs`), which ran the first static of that name in
+  `enum_def.methods` with no scoring (`Opt.make(5)` printed 1 beside a
+  `make(v: i64)` overload). Both routes now call `mangled_static_name` and
+  dispatch the result through `evaluate_identifier_user_call`, the same path as
+  `Opt__make(..)` (`FUNCTION_OVERLOADS`, `mangled_static_owner`).
+- Enum statics keyed by bare name. `register_definitions` now computes
+  `lazy_class_identity` for an enum and registers its statics as
+  `<identity>__m`; the enum stays registered by bare name (variants carry the
+  bare name), and a renamed enum is also put in the flat tables under its
+  identity so scoring finds its type parameters. An `impl Opt:` of the same
+  module uses that identity for its statics. Enum owners join the class owner
+  census (`note_enum_owner`), so `class_name_is_shared` / `scoped_static_name`
+  (the former `scoped_static_function` core) apply unchanged.
+- Resolving through the caller. The first-loaded enum keeps the bare
+  `Opt__m`, so a caller that sees the second `Opt` would still hit it. Bare
+  names of a renamed enum are recorded (`note_shared_enum_static`, empty unless
+  two modules declare one enum name) and `evaluate_identifier_user_call`
+  redirects those to the caller's identity via `owner_module_def`. Generic
+  parameters come from the enum the caller sees (`scoped_static_enum`), because
+  the flat `enums` table is last-wins by bare name.
+- The entry module's own `use m.{Opt}` recorded no owner binding in the
+  unflattened (runtime-import) lane, so the walk from `<entry>` found nothing.
+  It now records one for enum items only.
+- Tests (`tests/interpreter_enum_static_owner_key.rs`, all 4 fail before):
+  `dotted_call_on_imported_enum_scores_overloads`,
+  `same_named_enums_do_not_pool_statics_first_loaded_is_imported`,
+  `same_named_enums_do_not_pool_statics_second_loaded_is_imported`,
+  `concrete_enum_resolves_to_its_own_statics_when_loaded_second`.
+- Not covered: a same-named enum and an in-file `impl` of an enum declared by
+  ANOTHER module still key by the bare name (as for classes). The flattened
+  lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
+  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name.)
+- Seed evidence (`<seed> run`, multi-module probes in
+  `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
+  (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
+  built at the fix commit):
+  - `main1` (generic `Opt` only): `dot5=1 dots=1 mg5=2 mgs=2` -> `dot5=2 dots=1 mg5=2 mgs=1`.
+  - `main3` (imports the concrete `Opt`, generic one loaded second):
+    `dot5=10 dots=10 mg5=2 mgs=2` -> `dot5=20 dots=10 mg5=20 mgs=10`.
+  - `main2` (imports the generic `Opt`, concrete one loaded second) is NOT
+    fixed under `run`: `mg5=20 mgs=20` -> `dot5=2 dots=10 mg5=2 mgs=10`
+    (`dots`/`mgs` should be 1). The seed's `run` registers imported enums through
+    the flattened-AST lane (`interpreter_eval.rs`, the source of the
+    `enum-bare-name-ambiguous` warning), not `register_definitions`; the
+    cargo tests exercise the runtime-import lane, where the same shape passes.
+    Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
+    ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
+    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` still open.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
+  genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
+  36.3), RSS 1305 MB on both. Parity.
+
+### Review corrections (2026-12-02)
+
+- Enum owners now have their own census (`ENUM_NAME_OWNERS`), cleared with
+  `CLASS_NAME_OWNERS` and `SHARED_ENUM_STATICS` in `clear_module_cache`. An
+  enum and a class of one name never rename each other (pinned by
+  `enum_and_class_census_are_independent` and
+  `enum_and_class_of_one_name_do_not_rename_each_other`).
+- Correction to the cost wording above: the per-call probe is NOT a single
+  emptiness check once `SHARED_ENUM_STATICS` is non-empty (two modules declare
+  an enum of one name). Then every identifier call hashes its name against the
+  set, and an overloaded static call additionally runs
+  `shared_enum_statics_present()` plus a `scoped_static_enum` lookup. Programs
+  with no same-named enums pay only the emptiness check.
+- Fixed 2026-12-03 (see the follow-up below): an `impl Opt:` that appears BEFORE the enum in the same file
+  finds no `enum_identities` entry and registers its statics under the bare
+  name.
+- Fixed (Opus re-review): statics from an `impl Opt:` block of a renamed enum
+  registered under the identity but never entered `SHARED_ENUM_STATICS`, so
+  `scoped_static_enum` and the bare-name redirect were skipped and the
+  generic-overload scoring bug returned for a second-loaded generic enum whose
+  overloads come only from `impl`. The impl static loop now notes them too.
+  Pinned by `impl_only_generic_statics_of_second_loaded_enum_are_scored`
+  (fails without the fix: `Opt.make("s")` ran the concrete overload).
+
+### Follow-up (2026-12-03, `work/enum-statics-flattened-lane-20261203`)
+
+The three remaining enum-static gaps are closed. No `Value::Enum` rename was
+needed: as on the runtime-import lane, the enum itself keeps its bare name and
+only its statics are keyed by owner.
+
+- Flattened `run` lane (gap 1). `evaluate_module_impl`'s first pass now records
+  every enum's owner in `ENUM_NAME_OWNERS`. The owner comes from the loader's
+  owner attribute, or `<entry>` when the enum has none. The second pass then
+  registers enum statics, and the statics of an `impl` of an enum its own
+  module declares, under `enum_static_key(name, owner)`:
+  - The first recorded declarer keeps the bare `Opt__m`.
+  - Every later declarer uses `__spl_flat_<stem>_<hash>__Opt__m`, and its bare
+    name is entered in `SHARED_ENUM_STATICS`.
+  The existing caller-scope redirect (`is_shared_enum_static` ->
+  `scoped_static_name` -> `owner_module_def`) and `scoped_static_enum` then
+  resolve both `Opt__make(..)` and `Opt.make(..)` exactly as they do on the
+  runtime-import lane.
+- `impl Opt:` before `enum Opt` (gap 2).
+  - Runtime-import lane: `register_definitions` records every enum of the
+    module before any item registers, and registers enums first. An earlier
+    `impl` therefore uses the enum's key and enriches the enum's definition;
+    before this change, a generic impl-first enum lost its type parameters for
+    scoring.
+  - Flattened lane: the census is complete before the second pass, so the
+    position of the `impl` no longer matters.
+- Class and enum sharing one name (gap 3). The censuses stay independent and
+  neither type is renamed. Only the static keys separate:
+  - Enum loaded after the class: `enum_static_key` also yields the owner key
+    when another module's class holds the name.
+  - Class loaded after the enum (runtime-import lane): `class_static_key` keys
+    the class's statics by its owner identity and notes the bare name as
+    shared.
+  - The entry's `use m.{Opt}` of a class now records an owner binding (it
+    already did for enums) when an enum of that name is already registered.
+  - `resolve_class_in_scope` answers "no class" when the caller's `Opt` is an
+    enum. `handle_constructor_methods` then runs the enum static for
+    `Opt.make(..)`, because the flat env binds `Opt` to the class constructor
+    in both lanes.
+- Not covered:
+  - `Opt.Yes` variant access when the flat `Opt` is another module's class.
+  - Statics of an `impl` of an enum declared by ANOTHER module (they still key
+    by the bare name).
+  - Statics added by an `impl` of a class whose static key moved.
+  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
+    reaches them.
+- Tests: `tests/interpreter_enum_static_flattened_lane.rs` (15; the first 12 existed before the fix, 3 third-module cases were added after it). Each test runs
+  its case on both lanes and asserts `(flattened, runtime-import)`.
+  - Before the fix, 8 of 12 failed:
+    - `generic_enum_loaded_first_is_imported`: `(Ok(2), Ok(0))`.
+    - The four impl-first cases: `(Ok(0), Ok(2))`, `(Ok(2), Ok(1))`, `(Ok(1), Ok(2))` and `(Ok(0), Ok(1))`.
+    - Three class/enum cases: `(Ok(1), Ok(1))`.
+  - The other 4 passed before and guard behaviour without discriminating.
+  - After the fix, 15/15 pass.
+  - Also green (`--test-threads=1`): `interpreter_enum_static_owner_key` 6/6,
+    `interpreter_imported_enum_static_overload` 3/3,
+    `interpreter_dup_class_static_mangled_call` 7/7,
+    `interpreter_generic_fn_class_arg` 31/31, `call_arg_single_evaluation` 13/13,
+    `generic_overload_compiled_lane` 13/13, `same_name_class_owner_identity` 16/16,
+    `same_name_fn_binding` 3/3, `class_identity_kind_propagation` 32/32,
+    `enum_variant_arity` 11/11, `flatten_facade_reexport_owner_binding` 4/4,
+    `flatten_single_symbol_reexport` 4/4,
+    `interpreter_imported_global_same_name_shadow` 3/3,
+    `interpreter_private_fn_cross_module_collision` 6/6,
+    `interpreter_same_name_type_regressions` 2/2.
+  - Pre-existing failures, unrelated to this change:
+    - `interpreter_flattened_module_globals`: 4 failures, identical on the
+      untouched release source.
+    - `interpreter_group_import_module_name_collision::path_derived_main_namespace_remains_suppressed`:
+      a private-fn visibility error. Its fixture declares no enum or class, and
+      it was not re-run on the base source.
+- Seed `C:/dev/keep/seeds/simple-local-20261203-enumflat.exe` (bootstrap
+  profile, built at `92a6dd146be`, sha256 prefix 50b074086dd8ca49). Probes are
+  in `C:/dev/lanes/enum-flat-probes/src/pkg`; columns are enumkey (before) and
+  enumflat (after):
+  - `main2`: `dot5=2 dots=10 mg5=2 mgs=10` before, `dot5=2 dots=1 mg5=2 mgs=1` after.
+  - `main4`: `a=10 b=10 c=2` before, `a=1 b=1 c=2` after.
+  - `main5` (generic `Opt` imported, impl-first concrete loaded second):
+    `20 10 20 10` before, `2 1 2 1` after.
+  - `main7` (enum imported, class loaded second): `mg5=20 dot5=30` before,
+    `mg5=20 dot5=20` after.
+  - `main1`, `main3`, `main6` and `main8` are unchanged and correct.
+  - The JIT still demotes every probe (unresolved `Opt__make`), as before.
+- No HIR/MIR file is touched, so the native-build smoke was not rerun.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs, CPU):
+  - enumkey: 32.9, 34.2, 31.5 s (mean 32.9).
+  - enumflat: 31.6, 34.5, 32.0 s (mean 32.7).
+  - `mir_hash=483848787` on all runs; RSS about 1345 MB on both. Parity.
+- Callers other than the entry, both lanes, all green. These 3 tests were
+  added after the fix, so they guard behaviour rather than discriminate:
+  - the second-loaded enum calling its own statics, including a static that
+    calls a sibling;
+  - a third module importing the second-loaded enum;
+  - a third module importing a class loaded after a same-named enum.
+- `clear_entry_owner_classes` now also drops `<entry>` from
+  `ENUM_NAME_OWNERS`, so an in-process re-run of an entry records its enums
+  afresh.
+- Lib tests filtered to `census enum_static module_cache evaluation_helpers`:
+  35/35 pass, including `enum_and_class_census_are_independent`.
+- `simple-compiler` warning count is unchanged (9).
+- p7 re-check on the final seed (2 interleaved pairs, CPU):
+  - enumkey: 33.8, 33.5 s.
+  - enumflat: 33.7, 32.1 s.
+  - `mir_hash=483848787`.

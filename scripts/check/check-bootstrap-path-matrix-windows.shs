@@ -37,8 +37,11 @@ if [ -z "$ROOT_DIR" ]; then
     exit 2
   }
 fi
+_win_matrix_host_lib="$ROOT_DIR/scripts/lib/host.shs"
+[ -r "$_win_matrix_host_lib" ] || _win_matrix_host_lib="$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P)/scripts/lib/host.shs"
+. "$_win_matrix_host_lib"
 
-TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.sh"
+TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.shs"
 BAT_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.bat"
 if [ ! -f "$TARGET_SCRIPT" ]; then
   echo "ERROR — nothing was checked (missing $TARGET_SCRIPT)"
@@ -83,10 +86,15 @@ validate_win_actions() {
       pa_count = 0
       bad = 0
       p4_xray = 0
+      p4_dbg_xray_val = ""
       p4_rel = 0
       first_p3a = 0
       first_p3b = 0
       first_p4 = 0
+      idx_p4_dbg = 0
+      idx_p4_dbg_dyn = 0
+      idx_p4_dbg_san = 0
+      idx_p4_rel = 0
     }
     {
       sub(/\r$/, "", $0)
@@ -144,6 +152,13 @@ validate_win_actions() {
       if (kv["phase"] == "p4" && kv["status"] == "ALIVE") {
         if (kv["xray"] == "1") p4_xray = 1
         if (kv["release"] == "1") p4_rel = 1
+        if (kv["step"] == "cli-debug-xray") {
+          idx_p4_dbg = pa_count
+          p4_dbg_xray_val = kv["xray"]
+        }
+        if (kv["step"] == "dynlib-backends-debug") idx_p4_dbg_dyn = pa_count
+        if (kv["step"] == "dynlib-backends-sanity") idx_p4_dbg_san = pa_count
+        if (kv["step"] == "cli-release") idx_p4_rel = pa_count
       }
     }
     END {
@@ -174,9 +189,22 @@ validate_win_actions() {
         print "  phase order violation: p3b must precede p4"
         bad++
       }
-      if (p4_xray != 1) {
-        print "  missing p4 action with xray=1"
-        bad++
+      if (idx_p4_dbg > 0 && idx_p4_rel > 0) {
+        if (idx_p4_dbg >= idx_p4_rel || (idx_p4_dbg_dyn > 0 && idx_p4_dbg_dyn >= idx_p4_rel) || (idx_p4_dbg_san > 0 && idx_p4_dbg_san >= idx_p4_rel)) {
+          print "  phase order violation: P4a debug/dynlib/sanity must precede P4b release"
+          bad++
+        }
+      }
+      if (exp_cpu == "x86_64") {
+        if (p4_xray != 1 || p4_dbg_xray_val != "1") {
+          print "  missing p4 action with xray=1 (expected spy debug on windows-x86_64)"
+          bad++
+        }
+      } else {
+        if (p4_dbg_xray_val != "0") {
+          printf "  unexpected xray=%s on plain-debug windows-%s (expected xray=0)\n", p4_dbg_xray_val, exp_cpu
+          bad++
+        }
       }
       if (p4_rel != 1) {
         print "  missing p4 action with release=1"
@@ -187,7 +215,7 @@ validate_win_actions() {
   ' "$_out_file"
 }
 
-FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-release p4:cli-debug-xray p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
+FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-debug-xray p4:dynlib-backends-debug p4:dynlib-backends-sanity p4:cli-release p4:dynlib-backends-release p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
 
 CHECKS=0
 FAILS=0
@@ -257,14 +285,15 @@ if [ -f "$BAT_SCRIPT" ]; then
     echo "FAIL [build-phase3-phase4.bat]: missing msvc config support"
     _bat_bad=1
   fi
-  if ! grep -Eq 'build-phase3-phase4\.sh.*%\*' "$_bat_norm"; then
-    echo "FAIL [build-phase3-phase4.bat]: missing argument forwarding (%*) to build-phase3-phase4.sh"
+  if ! grep -Eq 'build-phase3-phase4\.shs.*%\*' "$_bat_norm"; then
+    echo "FAIL [build-phase3-phase4.bat]: missing argument forwarding (%*) to build-phase3-phase4.shs"
     _bat_bad=1
   fi
   [ "$_bat_bad" -eq 0 ] || FAILS=$((FAILS + 1))
 
   # Native execution on real Windows hosts
-  if [ "${OS:-}" = "Windows_NT" ] && command -v cmd.exe >/dev/null 2>&1; then
+  _win_host_os=$(host_os 2>/dev/null) || _win_host_os=unknown
+  if [ "$_win_host_os" = windows ] && command -v cmd.exe >/dev/null 2>&1; then
     CHECKS=$((CHECKS + 1))
     _bat_out="$WORK_DIR/bat_exec_mingw.txt"
     (cd "$ROOT_DIR" && unset SIMPLE_WIN_CONFIG && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c call 'scripts\bootstrap\build-phase3-phase4.bat' --simulate-host=windows-x86_64 --phase=all --path-check </dev/null) >"$_bat_out" 2>&1

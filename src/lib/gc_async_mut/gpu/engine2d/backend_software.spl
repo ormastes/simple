@@ -17,7 +17,9 @@ use std.gc_async_mut.gpu.engine2d.backend_capability.{BackendCapability, backend
 use std.gpu.engine2d.color.{color_a, color_r, color_g, color_b, rgba, blend, blend_solid}
 use std.gpu.engine2d.backend_emu_math.{_emu_overlay_ch}
 use std.gpu.engine2d.helpers_text.{text_metrics, text_aa_blit_buffer}
+use std.gpu.engine2d.glyph.{glyph_spaced_advance}
 use common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
+use std.common.encoding.utf8.{text_codepoints}
 use std.gpu.engine2d.simd_provider.{record_simd_fill_hit, record_simd_copy_hit, record_simd_alpha_hit}
 use std.gpu.engine2d.simd_kernels.{native_pixel_rows_enabled, _scalar_fill_row, rt_engine2d_simd_fill_span_u32, rt_engine2d_simd_copy_span_u32, rt_engine2d_simd_blend_span_u32, rt_engine2d_simd_blend_const_span_u32}
 use common.gpu.engine2d.kernel_registry.{
@@ -38,6 +40,7 @@ use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -372,6 +375,13 @@ class SoftwareBackend:
     # non-scalar lookup count for it; see sw_fill_rect_rows.
     _fill_memo_span: [u32]
     _fill_memo_lookups: i64
+    # True only while `buf` is the array `init_with_initial_color` allocated
+    # and no caller has been handed that array. `release_private_framebuffer`
+    # frees `buf` only then. `buf` is a public field: a holder that stores an
+    # array of its own into it without going through init must leave this
+    # false (the default), and one that hands `buf` out calls
+    # `lend_framebuffer`.
+    buf_private: bool
 
     static fn create() -> SoftwareBackend:
         """Create an uninitialized software backend."""
@@ -398,7 +408,8 @@ class SoftwareBackend:
             kernel_table_ready: false,
             simd_batch_hits: 0,
             _fill_memo_span: [],
-            _fill_memo_lookups: 0
+            _fill_memo_lookups: 0,
+            buf_private: false
         )
 
     static fn create_cpu_simd() -> SoftwareBackend:
@@ -424,6 +435,8 @@ impl RenderBackend for SoftwareBackend:
         # interpreter lane paid ~180 ms for on every 640x480 engine create
         # (interpreted_engine2d_full_res_render_slow_2026-07-02.md).
         self.buf = [initial_color; total]
+        # A fresh literal nobody else has seen: the backend is its sole holder.
+        self.buf_private = true
 
         # Initialize tile tracking
         self.tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE
@@ -445,6 +458,7 @@ impl RenderBackend for SoftwareBackend:
 
     me shutdown():
         self.buf = []
+        self.buf_private = false
         self.dirty_tiles = []
         self.mirror = []
         self.mirror_valid = false
@@ -726,11 +740,20 @@ impl RenderBackend for SoftwareBackend:
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
         # Render glyph rows inline via the shared packed atlas. This avoids
         # per-character row-array allocation while keeping byte-identical glyphs.
+        self._draw_bitmap_text_with_advance(x, y, text_val, color, font_size, 0)
+
+    me draw_text_spaced(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
+        """Render 5x7 text with 1x inter-glyph spacing (`6 * scale`) matching Skia parity."""
+        val metrics = text_metrics(text_val, font_size)
+        self._draw_bitmap_text_with_advance(x, y, text_val, color, font_size, glyph_spaced_advance(metrics.scale))
+
+    me _draw_bitmap_text_with_advance(x: i32, y: i32, text_val: text, color: u32, font_size: i32, custom_advance: i32):
         val metrics = text_metrics(text_val, font_size)
         val gh = metrics.glyph_height_px
         val scale = metrics.scale
-        val advance = metrics.advance
-        val text_len = text_val.len()
+        val advance = if custom_advance > 0: custom_advance else: metrics.advance
+        val cps = text_codepoints(text_val)
+        val text_len = cps.len()
         val fast_direct = not self.clip_enabled and self.mask_buf.len() == 0
         # `color: rgba(0,0,0,.5)` blends its glyphs, as Chrome does (it was
         # written opaque). An alpha byte of 0 is a colour packed without one.
@@ -739,7 +762,7 @@ impl RenderBackend for SoftwareBackend:
         var i: i64 = 0
         var cursor_x = x
         while i < text_len:
-            val code = text_val.char_code_at(i)
+            val code = cps[i]
             val glyph_index = glyph_index_for_char_code(code)
             var gy = 0
             while gy < gh:
@@ -798,8 +821,9 @@ impl RenderBackend for SoftwareBackend:
         # mask, the clip rect is a span clip, so every row is one span written
         # into one local surface that is stored back once: a 2896-row band
         # went from 4.2 s to 5 ms, a clipped 3600 x 3040 one from 239 s.
+        val is_interp = heap_arrays_owned_by_value()
         var buf: [u32] = []
-        if not mask_active:
+        if not mask_active and is_interp:
             # Take the field (leave it empty) so `buf` is the only owner and the
             # first span write does not copy the whole surface either.
             # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
@@ -814,7 +838,7 @@ impl RenderBackend for SoftwareBackend:
         # row switch is read once, and `_span_copy_safe_count` is written out
         # below (same clamps: both spans in range, count = the shortest).
         val simd_rows = not mask_active and self.native_simd_spans and native_pixel_rows_enabled()
-        val buf_len = buf.len()
+        val buf_len = if not mask_active and is_interp: buf.len() else: self.buf.len()
         var row = 0
         # cpu-lane-loop-ok: one iteration per source image row while blitting; each unmasked row is one bulk span
         while row < h:
@@ -861,7 +885,10 @@ impl RenderBackend for SoftwareBackend:
                             if safe_count > 0:
                                 if simd_rows:
                                     record_simd_copy_hit()
-                                buf.write_span(pixels, dst_off, src_at, safe_count)
+                                if is_interp:
+                                    buf.write_span(pixels, dst_off, src_at, safe_count)
+                                else:
+                                    self.buf.write_span(pixels, dst_off, src_at, safe_count)
                             val ty = py / TILE_SIZE
                             if ty != marked_ty or cs != marked_cs or ce != marked_ce:
                                 self.mark_span_dirty(cs, py, ce - cs)
@@ -869,7 +896,7 @@ impl RenderBackend for SoftwareBackend:
                                 marked_cs = cs
                                 marked_ce = ce
             row = row + 1
-        if not mask_active:
+        if not mask_active and is_interp:
             self.buf = buf
 
     me blit_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
@@ -1108,8 +1135,9 @@ impl RenderBackend for SoftwareBackend:
         # per-row take plus method calls cost ~80 us a row: a 4-px border side
         # of a box taller than the frame was ~0.3 s).
         # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
+        val is_interp = heap_arrays_owned_by_value()
         var b: [u32] = []
-        if not masked:
+        if not masked and is_interp:
             b = self.buf
             self.buf = []
         # Rows in one tile row with the same span mark the same tiles.
@@ -1164,27 +1192,33 @@ impl RenderBackend for SoftwareBackend:
                                 val src = pixels[src_off + col]
                                 val sa = (src >> 24) & 0xFFu32
                                 if sa == 255u32:
-                                    b[dst_off + col] = src
+                                    if is_interp:
+                                        b[dst_off + col] = src
+                                    else:
+                                        self.buf[dst_off + col] = src
                                 elif sa != 0u32:
-                                    val d = b[dst_off + col]
+                                    val d = if is_interp: b[dst_off + col] else: self.buf[dst_off + col]
                                     if src != last_src or d != last_dst:
                                         last_src = src
                                         last_dst = d
                                         if (d >> 24) == 0xFFu32:
                                             # blend()'s opaque-destination
                                             # image rule, inlined
-                                            val a = sa.to_i64()
-                                            val inv = 255 - a
-                                            val vr = ((d >> 16) & 0xFFu32).to_i64() * inv + 128
-                                            val vg = ((d >> 8) & 0xFFu32).to_i64() * inv + 128
-                                            val vb = (d & 0xFFu32).to_i64() * inv + 128
-                                            val r = (((src >> 16) & 0xFFu32).to_i64() * a + 127) / 255 + (vr + vr / 256) / 256
-                                            val g = (((src >> 8) & 0xFFu32).to_i64() * a + 127) / 255 + (vg + vg / 256) / 256
-                                            val bl = ((src & 0xFFu32).to_i64() * a + 127) / 255 + (vb + vb / 256) / 256
+                                            val a: i64 = sa as i64
+                                            val inv: i64 = 255 - a
+                                            val vr: i64 = (((d >> 16) & 0xFFu32) as i64) * inv + 128
+                                            val vg: i64 = (((d >> 8) & 0xFFu32) as i64) * inv + 128
+                                            val vb: i64 = ((d & 0xFFu32) as i64) * inv + 128
+                                            val r: i64 = ((((src >> 16) & 0xFFu32) as i64) * a + 127) / 255 + (vr + vr / 256) / 256
+                                            val g: i64 = ((((src >> 8) & 0xFFu32) as i64) * a + 127) / 255 + (vg + vg / 256) / 256
+                                            val bl: i64 = (((src & 0xFFu32) as i64) * a + 127) / 255 + (vb + vb / 256) / 256
                                             last_out = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | bl.to_u32()
                                         else:
                                             last_out = blend(src, d)
-                                    b[dst_off + col] = last_out
+                                    if is_interp:
+                                        b[dst_off + col] = last_out
+                                    else:
+                                        self.buf[dst_off + col] = last_out
                                 col = col + 1
                             self.mark_span_dirty(cx0, py, n)
                     else:
@@ -1196,18 +1230,27 @@ impl RenderBackend for SoftwareBackend:
                             # the extern unpacks BOTH array arguments whole, so
                             # the src row is windowed too.
                             var dst_span: [u32] = [0u32; count]
-                            dst_span.write_span(b, 0, dst_off.to_i64(), count.to_i64())
+                            if is_interp:
+                                dst_span.write_span(b, 0, dst_off.to_i64(), count.to_i64())
+                            else:
+                                dst_span.write_span(self.buf, 0, dst_off.to_i64(), count.to_i64())
                             var src_span: [u32] = [0u32; count]
                             src_span.write_span(pixels, 0, src_off.to_i64(), count.to_i64())
                             dst_span = rt_engine2d_simd_blend_span_u32(
                                 dst_span, 0, src_span, 0, count.to_i64())
-                            b.write_span(dst_span, dst_off.to_i64(), 0, count.to_i64())
+                            if is_interp:
+                                b.write_span(dst_span, dst_off.to_i64(), 0, count.to_i64())
+                            else:
+                                self.buf.write_span(dst_span, dst_off.to_i64(), 0, count.to_i64())
                         else:
                             # cpu-lane-loop-ok: scalar fallback taken when SIMD spans are unavailable on this arch; this is the reference blend body the SIMD path is checked against
                             while col < count:
                                 val src = pixels[src_off + col]
                                 if color_a(src) > 0:
-                                    b[dst_off + col] = blend(src, b[dst_off + col])
+                                    if is_interp:
+                                        b[dst_off + col] = blend(src, b[dst_off + col])
+                                    else:
+                                        self.buf[dst_off + col] = blend(src, self.buf[dst_off + col])
                                 col = col + 1
                         val ty = py / TILE_SIZE
                         if ty != marked_ty or start_x != marked_x0 or count != marked_x1:
@@ -1216,7 +1259,7 @@ impl RenderBackend for SoftwareBackend:
                             marked_x0 = start_x
                             marked_x1 = count
             row = row + 1
-        if not masked:
+        if not masked and is_interp:
             self.buf = b
 
     me draw_image_scaled(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
@@ -1527,6 +1570,76 @@ impl SoftwareBackend:
 
 impl SoftwareBackend:
 
+    me lend_framebuffer() -> [u32]:
+        """The framebuffer array itself, for a caller that reads it in place.
+
+        From here on the backend is no longer provably the only holder, so
+        `release_private_framebuffer` leaves the array alone for the rest of
+        this surface's life (until the next init).
+        """
+        self.buf_private = false
+        self.buf
+
+    me adopt_framebuffer(pixels: [u32]):
+        """Store an array the caller owns as the framebuffer.
+
+        Clears `buf_private`, so `release_private_framebuffer` never frees an
+        array this backend did not allocate in `init_with_initial_color`.
+        """
+        self.buf = pixels
+        self.buf_private = false
+
+    me release_private_framebuffer() -> bool:
+        """Free the framebuffer now, when this backend is its only holder.
+        True when it was freed (never on the interpreter, which owns arrays
+        by value: nothing changes there).
+
+        The seed JIT never frees it (todo 611): `shutdown()` detaches `buf`
+        before the owner dies, and the owner is reached through a trait-typed
+        field. Call this just before `shutdown()`, and only from an owner that
+        never let the backend object escape: `Engine2D.shutdown` for its
+        software lane, and `CpuBackend.shutdown` for its private surface.
+        Plain `shutdown()` does not call it, because other holders of a
+        `SoftwareBackend` (the GPU backends' CPU mirrors, the Vulkan font
+        oracle, the poisoned-Vulkan fallback, apps) store arrays of their own
+        into the public `buf` field.
+
+        Sole-holder proof, for those two owners:
+        - `buf_private` is true only for the array `init_with_initial_color`
+          allocated as a fresh literal;
+        - inside this class `buf` is only passed to callees that read or
+          write it for the duration of the call, or moved to a local and put
+          back in the same method. No method returns it or stores it in
+          another field: `read_pixels*` return fresh copies and
+          `read_pixels_damaged` returns `mirror`, a separate array;
+        - the one caller that takes the array itself goes through
+          `lend_framebuffer`, which clears the flag.
+        `mirror` is never freed here: it only exists once
+        `read_pixels_damaged` has returned it, so a caller may still hold it.
+
+        Exactly once: the flag is cleared before the free and `buf` is
+        detached right after it, so a second call, a later `shutdown()`, or a
+        call through another field naming this same backend finds nothing to
+        free. The field is passed straight to the release: on the seed JIT a
+        field read into a local can be a copy, and freeing the copy would
+        leave the surface allocated.
+        The caller stores this backend back into every field that names it
+        when the answer is true: on a lane where unwrapping an `Option` field
+        or reading an object field yields a detached copy (the interpreter
+        does, engine_software_lane_contract_spec.spl), the original would
+        otherwise keep the freed array and its flag.
+        Not for use inside an open transient scope (see
+        `heap_release_sole_u32_array`): the render and window-host paths open
+        none; the compiler driver and the MCP/LSP servers do.
+        """
+        if not self.buf_private or self.buf.len() == 0 or heap_arrays_owned_by_value():
+            return false
+        self.buf_private = false
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(self.buf)
+        self.buf = []
+        true
+
     # GPU-dict pilot (design doc/05_design/ui/rendering/cpu_gpu_dual_algorithm_design.md
     # §3/§4): the CPU-lane oracle for `indexed_fill`. `idx` is a row-major w*h
     # byte buffer of palette indices; the body is a plain host array index
@@ -1720,6 +1833,13 @@ impl SoftwareBackend:
             self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
             if executed == batch.length:
                 self.sw_buf_write_span(work_buf, offset as i64, 0, count as i64)
+                # `work_buf` is this call's own scratch: a fresh literal that
+                # the batch kernels fill in place and `sw_buf_write_span` copies
+                # from; neither keeps it. The seed JIT never frees it, so every
+                # filled pixel used to stay allocated (two frames per web frame
+                # at 1080p: the clear and the page background).
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(work_buf)
                 return
             # Batch dispatcher refused (shouldn't happen for a single valid op) —
             # fall back to the direct native call rather than leave the span unfilled.
@@ -1745,6 +1865,10 @@ impl SoftwareBackend:
         if count >= 32:
             val fill_row: [u32] = [color; count]
             self.sw_buf_write_span(fill_row, offset as i64, 0, count as i64)
+            # Same ownership as `work_buf` above: a fresh literal that only
+            # `sw_buf_write_span` reads, so this call is its only holder.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(fill_row)
             return
         var i = 0
         # cpu-lane-loop-ok: scalar fallback inside sw_fill_raw_span itself, taken only when SIMD spans are unavailable; this IS the bulk span primitive
@@ -1761,7 +1885,6 @@ impl SoftwareBackend:
     me sw_fill_rect_rows(start_x: i32, start_y: i32, end_y: i32, count: i32, color: u32):
         if count <= 0 or end_y <= start_y:
             return
-        var span: [u32] = []
         if self.native_simd_spans and native_pixel_rows_enabled():
             # The kernel's span is [colour; count] whichever provider ran, so
             # the last one is reused for the same (colour, count): dash runs
@@ -1801,24 +1924,37 @@ impl SoftwareBackend:
                 record_simd_fill_hit()
                 self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
                 hit_row = hit_row + 1
-            span = work_buf
             self._fill_memo_span = work_buf
             self._fill_memo_lookups = batch.non_scalar_lookups
-        else:
-            span = [color; count]
+            self._sw_write_rect_rows(work_buf, start_x, start_y, end_y, count)
+            return
+        # A fresh local the borrowing `me` call only lends: released at the
+        # list end (todo 878). A `var span: [u32] = []` later aliased to
+        # `work_buf` could not be, and kept its 128 B default buffer per call.
+        val span = [color; count]
         self._sw_write_rect_rows(span, start_x, start_y, end_y, count)
 
     # Writes `span[0, count)` to rows [start_y, end_y) at start_x of the taken
     # surface and marks the touched tiles dirty.
     me _sw_write_rect_rows(span: [u32], start_x: i32, start_y: i32, end_y: i32, count: i32):
-        var surface = self.buf
-        self.buf = []
         var row = start_y
-        # cpu-lane-loop-ok: one bulk span write per row into the taken surface
-        while row < end_y:
-            surface.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
-            row = row + 1
-        self.buf = surface
+        if heap_arrays_owned_by_value():
+            # Interpreter: take the surface so each write_span mutates one
+            # owned buffer, then put it back.
+            var surface = self.buf
+            self.buf = []
+            # cpu-lane-loop-ok: one bulk span write per row into the taken surface
+            while row < end_y:
+                surface.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
+                row = row + 1
+            self.buf = surface
+        else:
+            # JIT: write in place. No placeholder `[]` local here: it kept
+            # its 128 B default buffer on every call (todo 878).
+            # cpu-lane-loop-ok: one bulk span write per row into the surface
+            while row < end_y:
+                self.buf.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
+                row = row + 1
         self._sw_mark_rect_dirty(start_x, start_y, end_y, count)
 
     # The tiles mark_span_dirty(start_x, tile_row * TILE_SIZE, count) marks
@@ -1849,36 +1985,46 @@ impl SoftwareBackend:
     # call and written back. Per row this was a clip, a scratch, an extern, a
     # write-back and a dirty walk: ~60 us a row.
     me _sw_blend_const_rect_rows(start_x: i32, start_y: i32, end_y: i32, count: i32, color: u32):
-        var rows_per_chunk = SW_FILL_CONTIGUOUS_CHUNK_PIXELS / count
+        var rows_per_chunk: i32 = SW_FILL_CONTIGUOUS_CHUNK_PIXELS / count
         if rows_per_chunk < 1:
             rows_per_chunk = 1
-        val stride = self.w
-        var surface = self.buf
-        self.buf = []
-        var row = start_y
+        val stride: i32 = self.w
+        val is_interp = heap_arrays_owned_by_value()
+        var surface: [u32] = []
+        if is_interp:
+            surface = self.buf
+            self.buf = []
+        var row: i32 = start_y
         # cpu-lane-loop-ok: one extern blend per chunk of rows, bounded by ceil(pixels / chunk)
         while row < end_y:
-            val chunk_end = if row + rows_per_chunk < end_y: row + rows_per_chunk else: end_y
-            val n = (chunk_end - row) * count
+            val chunk_end: i32 = if row + rows_per_chunk < end_y: row + rows_per_chunk else: end_y
+            val n: i32 = (chunk_end - row) * count
             var scratch: [u32] = [0u32; n]
-            var r = row
+            var r: i32 = row
             var so: i64 = 0
             # cpu-lane-loop-ok: one bulk span gather per row of the chunk
             while r < chunk_end:
-                scratch.write_span(surface, so, (r * stride + start_x) as i64, count as i64)
+                if is_interp:
+                    scratch.write_span(surface, so, (r * stride + start_x) as i64, count as i64)
+                else:
+                    scratch.write_span(self.buf, so, (r * stride + start_x) as i64, count as i64)
                 so = so + count as i64
                 r = r + 1
-            scratch = rt_engine2d_simd_blend_const_span_u32(scratch, 0, n.to_i64(), color.to_i64())
+            scratch = rt_engine2d_simd_blend_const_span_u32(scratch, 0, n as i64, color as i64)
             r = row
             so = 0
             # cpu-lane-loop-ok: one bulk span write-back per row of the chunk
             while r < chunk_end:
                 record_simd_alpha_hit()
-                surface.write_span(scratch, (r * stride + start_x) as i64, so, count as i64)
+                if is_interp:
+                    surface.write_span(scratch, (r * stride + start_x) as i64, so, count as i64)
+                else:
+                    self.buf.write_span(scratch, (r * stride + start_x) as i64, so, count as i64)
                 so = so + count as i64
                 r = r + 1
             row = chunk_end
-        self.buf = surface
+        if is_interp:
+            self.buf = surface
         self._sw_mark_rect_dirty(start_x, start_y, end_y, count)
 
     # `self.buf.write_span(...)` on the FIELD copies the whole surface per call
@@ -1890,10 +2036,13 @@ impl SoftwareBackend:
     # reference and is snapshotted by that copy, as before.
     # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
     me sw_buf_write_span(src: [u32], dst_offset: i64, src_offset: i64, count: i64):
-        var surface = self.buf
-        self.buf = []
-        surface.write_span(src, dst_offset, src_offset, count)
-        self.buf = surface
+        if heap_arrays_owned_by_value():
+            var surface = self.buf
+            self.buf = []
+            surface.write_span(src, dst_offset, src_offset, count)
+            self.buf = surface
+            return
+        self.buf.write_span(src, dst_offset, src_offset, count)
 
     # Span-sized copy of self.buf[offset, offset+count) for an extern span
     # kernel. Interpreter externs unpack their array argument into a fresh

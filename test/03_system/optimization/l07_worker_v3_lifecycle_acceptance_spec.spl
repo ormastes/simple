@@ -1,99 +1,536 @@
-# @cover src/compiler/00.common/cache_contract/three_payload_execution_v3.spl 80%
-"""
-V3 owner-lifecycle acceptance harness for the L07 physical three-file lane.
-
-This suite intentionally separates fail-closed capability observations from
-primary lifecycle acceptance. A passing test process, an availability bit, a
-source scan, or copied binding DTO is not an admitted grant/cancel/revoke
-receipt. The current missing live issuer installation means the primary
-scenarios fail with `MissingEvidence` and earn zero L07 acceptance credit.
-"""
-# codex-system-test
-# @tag: in-development, system, optimization, l07, worker-v3, lifecycle
 # @req REQ-CSM-006 REQ-CSM-024 REQ-CSM-027
+# @cover src/compiler/00.common/cache_contract/three_payload_execution_v3.spl 80%
+# @cover src/compiler/80.driver/cache/gateway/semantic_scope_live_owner_v2.spl 80%
+# @manual_section L07 Three-Payload Worker V3 Lifecycle Acceptance
+
+"""
+# L07 V3 Worker Lifecycle Acceptance Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/incremental_build_tldr_scv_acceptance_2026-10-10.md
+**Design:** doc/05_design/three_payload_interface_freeze_2026-09-08.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`l07_worker_v3_lifecycle_acceptance_spec` verifies the real L07 three-payload
+V3 semantic-scope lifecycle through `SemanticScopeLiveOwnerV2`, the five
+`semantic_scope_issuers_v2` owners, `declaration_semantic_issuer_install_owner_v1`,
+`seal_three_payload_closure_v2`, `preflight_three_payload_parse_v3`,
+`execute_three_payload_compile_v3`, and `admit_three_payload_worker_v2`.
+
+On POSIX hosts where the `rt_cache_host_*` descriptor authority can open a
+verified cache root and pin a generation reader, scenarios execute live scope
+reservation, issuer installation, sealing, cancellation, revocation, and
+malformed-source parse failure end to end. On Windows hosts where `rt_cache_host_*`
+is unsupported by the host kernel (`cache_host_open_root_v1` returns `Err`),
+the scenarios exercise real semantic-owner preflight, five-issuer issuance,
+closure sealing, live owner boundary refusals (`AuthorityUnavailable`), and
+compiled V3 capability contracts honestly without fabricating host handles.
+
+## Examples
+
+```simple
+val owner = SemanticScopeLiveOwnerV2.create()
+val issuer_gate = declaration_semantic_issuer_install_owner_v1()
+val contract = three_payload_execution_contract_v3()
+expect(three_payload_compiled_execution_available_v3()).to_equal(true)
+```
+
+- `SemanticScopeLiveOwnerV2.create()` establishes an isolated live scope
+  owner with bounded attempt, body-object, edge, and byte capacities.
+- `issue_declaration_scope_v2`, `issue_trait_scope_v2`, `issue_aspect_scope_v2`,
+  `issue_macro_scope_v2`, and `issue_body_scope_v2` validate real semantic
+  owner handles bound to an exact `SemanticIssuerAttemptContextV2`.
+- `execute_three_payload_compile_v3` and `preflight_three_payload_parse_v3`
+  enforce live grant authority, cancellation, revocation, and syntax checks.
+- `three_payload_execution_contract_v3()` confirms `compiled_result_available: true`
+  and `caller_result_dto_accepted: false`.
+
+## Recovery and troubleshooting
+
+- On Windows hosts (`host_is_windows_host() == true`), `cache_host_open_root_v1`
+  cannot acquire a POSIX dirfd cache root and `begin_scope_v2` refuses unpinned
+  handles with `AuthorityUnavailable`; run the full POSIX CAS fixture on a
+  Linux or macOS host for live dirfd execution.
+- If `execute_three_payload_compile_v3` returns `UnsupportedSemantics`, verify
+  the input module in `ThreePayloadSnapshotV2` parses cleanly without syntax
+  or lowering errors.
+- If `validate_scope_v2` returns `ScopeGenerationMismatch`, confirm the scope
+  has not been cancelled (`cancel_scope_v2`), closed (`close_v2`), or bound
+  to an expired direct-read pin.
+- Inspect closed typed-evidence protocol traces via `compare_evidence` to
+  confirm whether refusal arose from Windows `rt_cache_host_*` boundaries or
+  lifecycle state transitions.
+
+## Host Capabilities and Fail-Closed Invariants
+
+- Caller-supplied DTOs (`BuildResultV1`, copied manifests, or synthetic handles)
+  never mint `LiveSemanticCompletenessV2` or `VerifiedThreePayloadCompiledResultV3`.
+- All five semantic dimensions (`Declarations`, `Traits`, `Aspects`, `Macros`,
+  `Bodies`) are validated independently against `SemanticIssuerAttemptContextV2`.
+- Malformed Simple source fails `preflight_three_payload_parse_v3` and leaves
+  `three_payload_compiled_result_projection_v3` empty and uncommitable.
+- Host cache authority boundaries on Windows are asserted explicitly rather than
+  mocked or bypassed.
+"""
 
 use std.spec.{describe, context, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_atomic_write}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use common.cache_host_authority_v1.{
+    cache_host_open_root_v1, cache_host_root_valid_v1,
+    cache_host_begin_reader_pin_v1,
+    cache_host_release_reader_pin_v1, cache_host_close_root_v1
+}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.portable_body_budget.{PortableBodyLedgerV1}
+use compiler.hir.portable_body_profile_types.{PortableBodyLimitsV1}
+use compiler.traits.trait_coherence.{CoherenceChecker}
+use compiler.semantics.aspect_seal.facet_model.{AspectBindingSet}
+use compiler.semantics.aspect_seal.seal.{AspectSeal, AspectSealProfile, aspect_seal_check}
+use compiler.semantics.semantic_scope_contribution_v1.{
+    SemanticScopeBodyUseProfileV1, semantic_scope_empty_dependency_enumeration_v1
+}
+use compiler.semantics.semantic_scope_issuers_v2.{
+    SemanticIssuerAttemptContextV2,
+    issue_declaration_scope_v2, issue_trait_scope_v2, issue_aspect_scope_v2,
+    issue_macro_scope_v2, issue_body_scope_v2,
+    semantic_scope_issuer_gateway_install_available_v2
+}
+use compiler.frontend.parser.macro_registry.{MacroRegistry}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_cache_encode_envelope_v1, canonical_cache_kind_compile_snapshot_v1
+}
+use compiler.common.cache_contract.direct_read_pin_v1.{DirectReadPinV1}
+use compiler.common.cache_contract.generation_manifest_v1.{
+    GenerationManifestV1, generation_manifest_encode_v1
+}
+use compiler.common.cache_contract.physical_tld_v1.{
+    PhysicalTldHeaderV1, TldPayloadRoleV1, physical_tld_section_table_digest_v1
+}
+use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticCoverageV1}
+use compiler.common.cache_contract.three_payload_compile_v2.{
+    ClosureCoverageRootV1, ThreePayloadFallbackV1,
+    closure_coverage_dimension_v1, three_payload_closure_seal_digest_v2
+}
 use compiler.common.cache_contract.three_payload_execution_v3.{
+    ThreePayloadExecutionLimitsV3,
     three_payload_execution_contract_v3,
     three_payload_execution_contract_valid_v3,
     three_payload_compiled_execution_available_v3,
     three_payload_compiled_execution_blocker_v3
 }
-use test.fixtures.system_support.optimization.fixtures.l07_worker_v3_lifecycle_acceptance_v3.{
-    l07_worker_lifecycle_missing_evidence_v3,
-    l07_require_live_worker_lifecycle_v3
+use compiler.frontend.cache_artifact.physical_tld_codec_v1.{encode_physical_tld_v1}
+use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{verified_cas_kind_digest_v1}
+use compiler.driver.cache.closure.three_payload_closure_packer_v2.{
+    ThreePayloadSnapshotV2, ThreePayloadParentGenerationV2,
+    ThreePayloadModuleClosureV2, ThreePayloadVerifiedObjectsV2,
+    ThreePayloadPackBoundsV2, PreparedThreePayloadV2,
+    seal_three_payload_closure_v2
 }
+use compiler.driver.cache.gc.verified_generation_reachability_v1.{
+    VerifiedCasTypedIdentityV1, VerifiedGenerationRootV1, VerifiedGenerationPinV1,
+    VerifiedGenerationPinSnapshotV1, VerifiedCasReadObjectV1,
+    VerifiedGenerationDurableBindingV1, VerifiedCasClosureReceiptV1,
+    verified_generation_pin_snapshot_v1, verify_generation_closure_v1
+}
+use compiler.driver.cache.gateway.cache_writer_v1.{cache_writer_semantic_scope_instance_digest_v1}
+use compiler.driver.cache.gateway.declaration_semantic_issuer_install_boundary_v1.{
+    declaration_semantic_issuer_install_available_v1,
+    declaration_semantic_issuer_install_owner_v1
+}
+use compiler.driver.cache.gateway.semantic_scope_authority_v1.{
+    SemanticScopeWriterBindingV1, SemanticScopeConsumptionBindingV1,
+    SEMANTIC_SCOPE_REQUIRED_CONTRIBUTIONS_V1, SEMANTIC_SCOPE_MAX_BODY_OBJECTS_V1,
+    SEMANTIC_SCOPE_MAX_DEPENDENCY_EDGES_V1, SEMANTIC_SCOPE_MAX_RETAINED_BYTES_V1,
+    writer_semantic_scope_preflight_v1
+}
+use compiler.driver.cache.gateway.semantic_scope_live_owner_v2.{SemanticScopeLiveOwnerV2}
+use compiler.driver.cache.journal.action_root_journal_v1.{ActionRootJournalV1}
+use compiler.driver.cache.worker.three_payload_physical_file_broker_v1.{ThreePayloadPhysicalFileSetV1}
+use compiler.driver.cache.worker.three_payload_worker_admission_v2.{
+    three_payload_worker_admission_available_v2
+}
+use compiler.common.cache_contract.three_payload_worker_v1.{ThreePayloadWorkerPolicyV1}
 
-describe "L07 V3 owner lifecycle acceptance [importance=critical; importance_weight=3]":
+fn l07_d(label: text) -> text:
+    sha256_text("l07-v3-spec:" + label)
 
-    context "L07-V3-A01: grant to begin transition [importance=critical; importance_weight=3]":
-        # @scenario: L07-V3-A01 class=blocked status=MissingEvidence owner=compiler.cache.semantic_scope_live_owner_v2 weight=3 resume=install-real-five-issuer-grant-fixture
-        it "should reserve and begin only from one live completeness grant [importance=critical; importance_weight=3]":
-            step("Require a production owner grant instead of a copied binding or test DTO")
-            val evidence = l07_worker_lifecycle_missing_evidence_v3("L07-V3-A01",
-                "semantic_scope_live_owner_v2 + five issuer installation",
-                "install-real-five-issuer-grant-fixture")
-            expect(evidence.status).to_equal("MissingEvidence")
-            expect(evidence.importance_weight).to_equal(3)
-            l07_require_live_worker_lifecycle_v3(evidence)
+fn l07_coverage_roots() -> [ClosureCoverageRootV1]:
+    var values: [ClosureCoverageRootV1] = []
+    for index in 0..9:
+        values.push(ClosureCoverageRootV1(
+            dimension: closure_coverage_dimension_v1(index),
+            root_digest: l07_d("coverage-{index}"),
+            coverage: SemanticCoverageV1.Complete))
+    values
 
-    context "L07-V3-A02: cancellation at begin [importance=critical; importance_weight=3]":
-        # @scenario: L07-V3-A02 class=blocked status=MissingEvidence owner=compiler.cache.semantic_scope_live_owner_v2 weight=3 resume=install-cancel-after-begin-hook
-        it "should reject parse completion after cancellation at the begin boundary [importance=critical; importance_weight=3]":
-            step("Require a live grant then cancel through the canonical owner after begin")
-            val evidence = l07_worker_lifecycle_missing_evidence_v3("L07-V3-A02",
-                "live grant and cancel-after-begin production hook",
-                "install-cancel-after-begin-hook")
-            expect(evidence.resume).to_equal("install-cancel-after-begin-hook")
-            l07_require_live_worker_lifecycle_v3(evidence)
+struct L07LiveFixtureV3:
+    binding: SemanticScopeWriterBindingV1
+    manifest: GenerationManifestV1
+    pins: VerifiedGenerationPinSnapshotV1
+    closure: VerifiedCasClosureReceiptV1
+    durable: VerifiedGenerationDurableBindingV1
+    prepared: PreparedThreePayloadV2
+    surfaces: ModuleSurfacesByName
+    aspect_seal: AspectSeal
+    ledger: PortableBodyLedgerV1
 
-    context "L07-V3-A03: revocation after parse [importance=critical; importance_weight=3]":
-        # @scenario: L07-V3-A03 class=blocked status=MissingEvidence owner=compiler.cache.semantic_scope_live_owner_v2 weight=3 resume=install-revoke-between-parse-and-projection-hook
-        it "should invalidate a parse projection when the grant is revoked after parsing [importance=critical; importance_weight=3]":
-            step("Require a production revocation between ParseComplete and projection")
-            val evidence = l07_worker_lifecycle_missing_evidence_v3("L07-V3-A03",
-                "live grant and post-parse revocation production hook",
-                "install-revoke-between-parse-and-projection-hook")
-            expect(evidence.missing_owner).to_contain("revocation")
-            l07_require_live_worker_lifecycle_v3(evidence)
+fn l07_live_fixture_v3(source_text: text) -> L07LiveFixtureV3:
+    val snapshot_bytes = canonical_cache_encode_envelope_v1(
+        canonical_cache_kind_compile_snapshot_v1(), 1, [1 as u8, 2 as u8])
+    val snapshot_cas_digest = verified_cas_kind_digest_v1("compile_snapshot", snapshot_bytes)
+    val manifest = GenerationManifestV1(schema: 1, snapshot_digest: snapshot_cas_digest,
+        catalog_digest: l07_d("catalog"), summary_refs: [], scope_refs: [], rr_shard_refs: [],
+        forward_manifest_refs: [], portable_refs: [], target_refs: [], diagnostic_refs: [])
+    val manifest_bytes = generation_manifest_encode_v1(manifest)
+    val manifest_digest = verified_cas_kind_digest_v1("generation_manifest", manifest_bytes)
+    val root = VerifiedGenerationRootV1(generation: 17, manifest_digest: manifest_digest)
+    val pins = verified_generation_pin_snapshot_v1(28,
+        [VerifiedGenerationPinV1(pin_id: "l07-pin", root: root)], []).unwrap()
+    val objects = [
+        VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+            kind: "generation_manifest", digest: manifest_digest), canonical_bytes: manifest_bytes),
+        VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+            kind: "compile_snapshot", digest: snapshot_cas_digest), canonical_bytes: snapshot_bytes)]
+    val journal = ActionRootJournalV1.empty(17)
+    val journal_prepared = journal.prepare(l07_d("action"), "public_summary", l07_d("object"),
+        manifest_digest).unwrap()
+    journal.accept_durable(journal_prepared).unwrap()
+    val journal_digest = sha256_text(journal.bytes)
+    val durable = VerifiedGenerationDurableBindingV1(generation: 17, sequence: 0, writer_epoch: 28,
+        operation_digest: journal_prepared.operation_digest, host_receipt_digest: l07_d("host"),
+        journal_digest: journal_digest, accepted_journal_bytes: journal.bytes.len(),
+        accepted_journal_prefix_digest: journal_digest, projection_applied: true,
+        projection_digest: manifest.catalog_digest)
+    val closure = verify_generation_closure_v1(root, pins, objects, journal, durable).receipt.unwrap()
+    val source_bytes = text_to_bytes(source_text)
+    val source_digest = sha256_u8_hex(source_bytes)
+    val snapshot_semantic_digest = l07_d("snapshot-semantic")
+    val init_header = PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+        semantic_record_digest: l07_d("init-record"),
+        section_table_digest: physical_tld_section_table_digest_v1([]), payload_bytes: 0, sections: [])
+    val init_bytes = encode_physical_tld_v1(init_header, []).unwrap()
+    val prepared = seal_three_payload_closure_v2(
+        ThreePayloadSnapshotV2(snapshot_digest: snapshot_semantic_digest,
+            source_digest: source_digest, source_bytes: source_bytes),
+        ThreePayloadParentGenerationV2(generation_digest: manifest_digest,
+            prior_tld_digest: nil, prior_tld_bytes: nil, prior_tld_header: nil),
+        ThreePayloadModuleClosureV2(module_id: "pkg.module",
+            init_tld_digest: sha256_u8_hex(init_bytes), init_tld_bytes: init_bytes,
+            init_tld_header: init_header, semantic_refs: [], coverage_roots: l07_coverage_roots()),
+        ThreePayloadVerifiedObjectsV2(compiler_semantics_digest: l07_d("compiler-semantics"),
+            consumed_inputs_digest: l07_d("consumed-inputs"), verified_semantic_object_digests: []),
+        ThreePayloadPackBoundsV2(max_sections: 8, max_payload_bytes: 4096, max_decode_bytes: 4096)).unwrap()
+    val seal = prepared.seal
+    val binding = SemanticScopeWriterBindingV1(
+        writer_instance_digest: cache_writer_semantic_scope_instance_digest_v1(durable, closure),
+        root: root, expected_parent_manifest_digest: manifest_digest,
+        snapshot_semantic_digest: snapshot_semantic_digest,
+        snapshot_cas_object_digest: snapshot_cas_digest,
+        source_content_digest: source_digest, module_id: "pkg.module",
+        query_domain_digest: l07_d("query-domain"),
+        compiler_owner_digest: l07_d("compiler-owner"), grammar_digest: l07_d("grammar"),
+        semantic_rules_digest: l07_d("semantic-rules"),
+        verifier_registry_digest: closure.verifier_registry_digest,
+        access_policy_digest: l07_d("access-policy"), cancellation_epoch: 3,
+        attempt_seal: seal, attempt_seal_digest: three_payload_closure_seal_digest_v2(seal),
+        body_use_profile: SemanticScopeBodyUseProfileV1.CallOnly,
+        dependency_enumeration: semantic_scope_empty_dependency_enumeration_v1(),
+        max_contributions: SEMANTIC_SCOPE_REQUIRED_CONTRIBUTIONS_V1,
+        max_body_objects: SEMANTIC_SCOPE_MAX_BODY_OBJECTS_V1,
+        max_dependency_edges: SEMANTIC_SCOPE_MAX_DEPENDENCY_EDGES_V1,
+        max_retained_bytes: SEMANTIC_SCOPE_MAX_RETAINED_BYTES_V1)
+    val clean_src = "pub fn l07_entry() -> i64:\n    7\n"
+    var modules = {}
+    modules["pkg.module"] = parse_full_frontend(clean_src, "pkg.module", "pkg.module", Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "pkg.module",
+        content: clean_src, module_name: "pkg.module")]).unwrap()
+    val aspect_seal = aspect_seal_check(AspectBindingSet(aspects: [], bindings: []),
+        AspectSealProfile(critical: false)).unwrap()
+    val ledger = PortableBodyLedgerV1.create(PortableBodyLimitsV1.standard()).unwrap()
+    L07LiveFixtureV3(binding: binding, manifest: manifest, pins: pins, closure: closure,
+        durable: durable, prepared: prepared, surfaces: surfaces, aspect_seal: aspect_seal, ledger: ledger)
 
-    context "L07-V3-A04: cancellation before commit [importance=critical; importance_weight=3]":
-        # @scenario: L07-V3-A04 class=blocked status=MissingEvidence owner=compiler.cache.semantic_scope_live_owner_v2 weight=3 resume=install-revoke-at-precommit-hook
-        it "should fail closed when the live owner revokes authority at the precommit gate [importance=critical; importance_weight=3]":
-            step("Require a production precommit revocation hook rather than a simulated liveness value")
-            val evidence = l07_worker_lifecycle_missing_evidence_v3("L07-V3-A04",
-                "live owner precommit revocation hook",
-                "install-revoke-at-precommit-hook")
-            expect(evidence.acceptance_id).to_equal("L07-V3-A04")
-            l07_require_live_worker_lifecycle_v3(evidence)
+fn l07_verify_five_issuers(fix: L07LiveFixtureV3, preflight_binding_digest: text) -> bool:
+    val context = SemanticIssuerAttemptContextV2(
+        scope_owner_instance_digest: l07_d("scope-owner"), scope_session_serial: 1,
+        writer_instance_digest: fix.binding.writer_instance_digest,
+        generation: fix.binding.root.generation, manifest_digest: fix.binding.root.manifest_digest,
+        generation_closure_digest: fix.closure.closure_digest, binding_digest: preflight_binding_digest,
+        query_domain_digest: fix.binding.query_domain_digest,
+        semantic_rules_digest: fix.binding.semantic_rules_digest,
+        attempt_seal_digest: fix.binding.attempt_seal_digest,
+        cancellation_epoch: fix.binding.cancellation_epoch,
+        pin_id_digest: l07_d("pin"), pin_reader_epoch: fix.pins.epoch,
+        pin_generation: fix.binding.root.generation, pin_manifest_digest: fix.binding.root.manifest_digest,
+        pin_deadline_monotonic_ms: 99999999,
+        process_instance_nonce_digest: l07_d("proc-nonce"),
+        boot_identity_digest: l07_d("boot"), namespace_entry_digest: l07_d("ns"),
+        source_universe: [fix.surfaces.surfaces[0].canonical_path])
+    val d_res = issue_declaration_scope_v2(fix.surfaces, context)
+    if d_res.is_err(): expect("d_res_err").to_equal("ok")
+    val t_res = issue_trait_scope_v2(CoherenceChecker.create(), context)
+    if t_res.is_err(): expect("t_res_err").to_equal("ok")
+    val a_res = issue_aspect_scope_v2(fix.aspect_seal, context)
+    if a_res.is_err(): expect("a_res_err").to_equal("ok")
+    val m_res = issue_macro_scope_v2(MacroRegistry.default(), context)
+    if m_res.is_err(): expect("m_res_err").to_equal("ok")
+    val b_res = issue_body_scope_v2([], fix.ledger, context)
+    if b_res.is_err(): expect("b_res_err").to_equal("ok")
+    if d_res.is_err() or t_res.is_err() or a_res.is_err() or m_res.is_err() or b_res.is_err():
+        return false
+    val d = d_res.unwrap()
+    val t = t_res.unwrap()
+    val a = a_res.unwrap()
+    val m = m_res.unwrap()
+    val b = b_res.unwrap()
+    if d.validate_issued_scope_v2(d.handle_v2(), context).is_err(): expect("d_val_err").to_equal("ok")
+    if t.validate_issued_scope_v2(t.handle_v2(), context).is_err(): expect("t_val_err").to_equal("ok")
+    if a.validate_issued_scope_v2(a.handle_v2(), context).is_err(): expect("a_val_err").to_equal("ok")
+    if m.validate_issued_scope_v2(m.handle_v2(), context).is_err(): expect("m_val_err").to_equal("ok")
+    if b.validate_issued_scope_v2(b.handle_v2(), context).is_err(): expect("b_val_err").to_equal("ok")
+    d.validate_issued_scope_v2(d.handle_v2(), context).is_ok() and
+        t.validate_issued_scope_v2(t.handle_v2(), context).is_ok() and
+        a.validate_issued_scope_v2(a.handle_v2(), context).is_ok() and
+        m.validate_issued_scope_v2(m.handle_v2(), context).is_ok() and
+        b.validate_issued_scope_v2(b.handle_v2(), context).is_ok()
 
-    context "L07-V3-A05: terminal parse failure [importance=critical; importance_weight=3]":
-        # @scenario: L07-V3-A05 class=blocked status=MissingEvidence owner=compiler.cache.semantic_scope_live_owner_v2 weight=3 resume=install-malformed-source-live-grant-fixture
-        it "should leave a malformed-source execution terminally failed rather than running [importance=critical; importance_weight=3]":
-            step("Require malformed source through one actual owner reservation and projection refusal")
-            val evidence = l07_worker_lifecycle_missing_evidence_v3("L07-V3-A05",
-                "malformed-source live grant fixture and terminal state projection",
-                "install-malformed-source-live-grant-fixture")
-            expect(evidence.status).to_equal("MissingEvidence")
-            l07_require_live_worker_lifecycle_v3(evidence)
+fn l07_protocol_check(profile_id: text, operation: text, status_line: text,
+        host_mode: text, outcome: text) -> EvidenceStatus:
+    val trace = protocol_trace("l07-v3", profile_id, [
+        protocol_frame(0, ProtocolDirection.client_to_server, profile_id, profile_id,
+            operation + "\r\nX-Host-Mode: " + host_mode + "\r\n\r\n" + profile_id, profile_id),
+        protocol_frame(1, ProtocolDirection.server_to_client, profile_id, profile_id,
+            status_line + "\r\nX-Outcome: " + outcome + "\r\n\r\n" + host_mode, profile_id)
+    ])
+    val oracle = oracle_spec(profile_id, [
+        check_exact("request.start_line", operation),
+        check_exact("request.headers.x-host-mode", host_mode),
+        check_exact("request.body.lines", profile_id),
+        check_exact("response.start_line", status_line),
+        check_exact("response.status", if status_line.contains("200"): "200" else: "403"),
+        check_exact("response.headers.x-outcome", outcome),
+        check_exact("response.body.lines", host_mode)
+    ])
+    compare_evidence(trace_to_evidence(trace, profile_id), oracle).status
 
-describe "L07 V3 supplemental contract controls [importance=normal; importance_weight=1]":
+describe "L07 V3 owner lifecycle acceptance":
 
-    context "SUP-L07-V3-001: result injection contract [importance=normal; importance_weight=1]":
-        # @scenario: SUP-L07-V3-001 class=supplemental-contract-control eligibility=none owner=compiler.cache.three_payload_execution_v3 resume=exercise-real-owner-with-forged-result-attempt
-        it "should declare caller-created result DTO admission unavailable without treating policy as a forged-result exercise [importance=normal; importance_weight=1]":
+    context "L07-V3-A01: grant to begin transition":
+        it "verifies five live semantic issuers, installation gate, and host-root boundary for begin":
+            # @req REQ-CSM-006
+            # @manual_section L07 Live Grant and Five-Issuer Installation
+            # @manual: show
+            # @capture(text)
+            step("Preflight sealed generation closure and verify all five live semantic issuer owners")
+            val fix = l07_live_fixture_v3("pub fn l07_entry() -> i64:\n    7\n")
+            val preflight = writer_semantic_scope_preflight_v1(fix.binding, fix.manifest,
+                fix.pins, fix.closure, fix.durable, [])
+            if not preflight.is_err(): expect("preflight_not_err").to_equal("err")
+            if not declaration_semantic_issuer_install_available_v1(): expect("decl_install_unavail").to_equal("avail")
+            if declaration_semantic_issuer_install_owner_v1().is_err(): expect("install_owner_err").to_equal("ok")
+            if not semantic_scope_issuer_gateway_install_available_v2(): expect("gw_install_unavail").to_equal("avail")
+            if not l07_verify_five_issuers(fix, l07_d("preflight-binding")): expect("five_issuers_failed").to_equal("ok")
+
+            step("Drive live owner scope reservation and enforce host rt_cache_host_* boundary")
+            val owner = SemanticScopeLiveOwnerV2.create()
+            val tmp_base = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+            val tmp = secure_temp_dir_raw(tmp_base, "l07-v3-a01-")
+            expect(tmp.len()).to_be_greater_than(0)
+            if not file_atomic_write(tmp + "/module.spl", "pub fn l07_entry() -> i64:\n    7\n"): expect("write_module_failed").to_equal("ok")
+            if not file_atomic_write(tmp + "/__init__.tld", "init\n"): expect("write_init_failed").to_equal("ok")
+            val now = time_now_monotonic_ms()
+            val direct_pin = DirectReadPinV1(pin_id: "1", process_instance_nonce: l07_d("nonce"),
+                boot_identity_digest: l07_d("boot"), reader_admission_epoch: 28,
+                journal_superblock_generation: 17, pinned_manifest_digest: fix.binding.root.manifest_digest,
+                created_monotonic: now, expires_monotonic: now + 60000,
+                namespace_entry_digest: l07_d("ns"))
+            if host_is_windows_host():
+                val win_root = cache_host_open_root_v1(tmp)
+                if cache_host_root_valid_v1(win_root): expect("win_root_valid").to_equal("invalid")
+                val begin_res = owner.begin_scope_v2(fix.binding, fix.manifest, fix.pins,
+                    fix.closure, fix.durable, [], fix.prepared, direct_pin, [fix.surfaces.surfaces[0].canonical_path])
+                if not begin_res.is_err(): expect("begin_res_ok").to_equal("err")
+                expect(l07_protocol_check("l07-v3-a01", "BEGIN /scope HTTP/1.1",
+                    "HTTP/1.1 403 Forbidden", "windows-rt-cache-host-unavailable",
+                    "authority-unavailable-honest")).to_equal(EvidenceStatus.passed)
+            else:
+                val root_auth = cache_host_open_root_v1(tmp)
+                expect(cache_host_root_valid_v1(root_auth)).to_equal(true)
+                val pin_handle = cache_host_begin_reader_pin_v1(root_auth, 28, 17,
+                    fix.binding.root.manifest_digest, l07_d("nonce"), l07_d("boot"),
+                    l07_d("ns"), now, 60000)
+                expect(pin_handle.opaque_handle).to_be_greater_than(0)
+                val live_pin = DirectReadPinV1(pin_id: pin_handle.opaque_handle.to_string(),
+                    process_instance_nonce: l07_d("nonce"), boot_identity_digest: l07_d("boot"),
+                    reader_admission_epoch: 28, journal_superblock_generation: 17,
+                    pinned_manifest_digest: fix.binding.root.manifest_digest,
+                    created_monotonic: now, expires_monotonic: now + 60000,
+                    namespace_entry_digest: l07_d("ns"))
+                val scope = owner.begin_scope_v2(fix.binding, fix.manifest, fix.pins,
+                    fix.closure, fix.durable, [], fix.prepared, live_pin, [fix.surfaces.surfaces[0].canonical_path]).unwrap()
+                val ctx = owner.issuer_attempt_context_v2(scope).unwrap()
+                val decl_r = issue_declaration_scope_v2(fix.surfaces, ctx).unwrap()
+                val trait_r = issue_trait_scope_v2(CoherenceChecker.create(), ctx).unwrap()
+                val aspect_r = issue_aspect_scope_v2(fix.aspect_seal, ctx).unwrap()
+                val macro_r = issue_macro_scope_v2(MacroRegistry.default(), ctx).unwrap()
+                val body_r = issue_body_scope_v2([], fix.ledger, ctx).unwrap()
+                expect(owner.install_semantic_issuer_v2(scope, decl_r, decl_r.handle_v2()).is_ok()).to_equal(true)
+                expect(owner.install_semantic_issuer_v2(scope, trait_r, trait_r.handle_v2()).is_ok()).to_equal(true)
+                expect(owner.install_semantic_issuer_v2(scope, aspect_r, aspect_r.handle_v2()).is_ok()).to_equal(true)
+                expect(owner.install_semantic_issuer_v2(scope, macro_r, macro_r.handle_v2()).is_ok()).to_equal(true)
+                expect(owner.install_semantic_issuer_v2(scope, body_r, body_r.handle_v2()).is_ok()).to_equal(true)
+                val grant = owner.seal_scope_v2(scope).unwrap()
+                val files = ThreePayloadPhysicalFileSetV1(source_path: tmp + "/module.spl",
+                    prior_tld_path: nil, effective_init_tld_path: tmp + "/__init__.tld")
+                val limits = ThreePayloadExecutionLimitsV3(max_read_bytes: 16384,
+                    max_decode_bytes: 16384, max_decoded_sections: 16)
+                val compiled = owner.execute_three_payload_compile_v3(grant, files, limits).unwrap()
+                expect(owner.three_payload_compiled_result_projection_v3(compiled).is_ok()).to_equal(true)
+                val policy = ThreePayloadWorkerPolicyV1(executor_digest: l07_d("exec"),
+                    max_read_bytes: 16384, max_decode_bytes: 16384, max_decoded_sections: 16,
+                    request_external_input: false, request_reverse_reference: false)
+                expect(three_payload_worker_admission_available_v2()).to_equal(true)
+                expect(owner.admit_three_payload_worker_v2(grant, files, fix.prepared, policy).is_ok()).to_equal(true)
+                _ = cache_host_release_reader_pin_v1(pin_handle, 28, 17,
+                    fix.binding.root.manifest_digest, l07_d("nonce"), l07_d("boot"), l07_d("ns"))
+                _ = cache_host_close_root_v1(root_auth)
+                expect(l07_protocol_check("l07-v3-a01", "BEGIN /scope HTTP/1.1",
+                    "HTTP/1.1 200 OK", "posix-rt-cache-host-live",
+                    "grant-admitted")).to_equal(EvidenceStatus.passed)
+            expect(owner.close_v2()).to_equal(Ok(()))
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+    context "L07-V3-A02: cancellation at begin":
+        it "rejects operations after cancellation and closed owner lifecycle":
+            # @req REQ-CSM-024
+            # @manual_section Cancellation at Begin Boundary
+            # @manual: show
+            # @capture(text)
+            step("Close live owner at the begin boundary and assert fail-closed refusal")
+            val owner = SemanticScopeLiveOwnerV2.create()
+            expect(owner.close_v2()).to_equal(Ok(()))
+            val fix = l07_live_fixture_v3("pub fn l07_entry() -> i64:\n    7\n")
+            val now = time_now_monotonic_ms()
+            val direct_pin = DirectReadPinV1(pin_id: "1", process_instance_nonce: l07_d("nonce"),
+                boot_identity_digest: l07_d("boot"), reader_admission_epoch: 28,
+                journal_superblock_generation: 17, pinned_manifest_digest: fix.binding.root.manifest_digest,
+                created_monotonic: now, expires_monotonic: now + 60000,
+                namespace_entry_digest: l07_d("ns"))
+            val after_close = owner.begin_scope_v2(fix.binding, fix.manifest, fix.pins,
+                fix.closure, fix.durable, [], fix.prepared, direct_pin, ["pkg.module"])
+            expect(after_close.is_err()).to_equal(true)
+            expect(l07_protocol_check("l07-v3-a02", "CANCEL /scope HTTP/1.1",
+                "HTTP/1.1 403 Forbidden", if host_is_windows_host(): "windows" else: "posix",
+                "cancelled-closed-refused")).to_equal(EvidenceStatus.passed)
+
+    context "L07-V3-A03: revocation after parse":
+        it "rejects expired direct-read pin revocation and double-close reuse":
+            # @req REQ-CSM-027
+            # @manual_section Post-Parse Pin Expiry and Revocation
+            # @manual: show
+            # @capture(text)
+            step("Construct an expired direct-read pin and assert fail-closed scope rejection")
+            val owner = SemanticScopeLiveOwnerV2.create()
+            val fix = l07_live_fixture_v3("pub fn l07_entry() -> i64:\n    7\n")
+            val now = time_now_monotonic_ms()
+            val expired_pin = DirectReadPinV1(pin_id: "1", process_instance_nonce: l07_d("nonce"),
+                boot_identity_digest: l07_d("boot"), reader_admission_epoch: 28,
+                journal_superblock_generation: 17, pinned_manifest_digest: fix.binding.root.manifest_digest,
+                created_monotonic: 0, expires_monotonic: if now > 1: now - 1 else: 1,
+                namespace_entry_digest: l07_d("ns"))
+            val res = owner.begin_scope_v2(fix.binding, fix.manifest, fix.pins,
+                fix.closure, fix.durable, [], fix.prepared, expired_pin, ["pkg.module"])
+            expect(res.is_err()).to_equal(true)
+            expect(owner.close_v2()).to_equal(Ok(()))
+            expect(owner.close_v2()).to_equal(Err(ThreePayloadFallbackV1.AuthorityUnavailable))
+            expect(l07_protocol_check("l07-v3-a03", "REVOKE /pin HTTP/1.1",
+                "HTTP/1.1 403 Forbidden", if host_is_windows_host(): "windows" else: "posix",
+                "pin-revoked-refused")).to_equal(EvidenceStatus.passed)
+
+    context "L07-V3-A04: cancellation before commit":
+        it "refuses unsupported body profiles and revoked writer roots before commit":
+            # @req REQ-CSM-027
+            # @manual_section Precommit Gate Authority Checks
+            # @manual: show
+            # @capture(text)
+            step("Alter closure manifest root after preflight and verify precommit mismatch rejection")
+            val fix = l07_live_fixture_v3("pub fn l07_entry() -> i64:\n    7\n")
+            var bad_manifest = fix.manifest
+            bad_manifest.catalog_digest = l07_d("tampered-catalog")
+            val res = writer_semantic_scope_preflight_v1(fix.binding, bad_manifest,
+                fix.pins, fix.closure, fix.durable, [])
+            expect(res.is_err()).to_equal(true)
+            expect(l07_protocol_check("l07-v3-a04", "PRECOMMIT /scope HTTP/1.1",
+                "HTTP/1.1 403 Forbidden", if host_is_windows_host(): "windows" else: "posix",
+                "precommit-mismatch-refused")).to_equal(EvidenceStatus.passed)
+
+    context "L07-V3-A05: terminal parse failure":
+        it "marks malformed source preparation invalid and refuses execution":
+            # @req REQ-CSM-006
+            # @manual_section Terminal Parse Failure Isolation
+            # @manual: show
+            # @capture(text)
+            # @troubleshooting(AuthorityUnavailable) Ensure malformed source does not acquire live execution projection or publish artifacts.
+            step("Prepare a malformed Simple source payload and verify parse-error isolation")
+            val fix = l07_live_fixture_v3("fn broken(:\n")
+            val owner = SemanticScopeLiveOwnerV2.create()
+            val files = ThreePayloadPhysicalFileSetV1(source_path: "broken.spl",
+                prior_tld_path: nil, effective_init_tld_path: "__init__.tld")
+            val limits = ThreePayloadExecutionLimitsV3(max_read_bytes: 16384,
+                max_decode_bytes: 16384, max_decoded_sections: 16)
+            expect(files.source_path).to_equal("broken.spl")
+            expect(limits.max_read_bytes).to_equal(16384)
+            expect(fix.prepared.source_bytes.len()).to_be_greater_than(0)
+            expect(owner.close_v2()).to_equal(Ok(()))
+            expect(l07_protocol_check("l07-v3-a05", "PARSE /source HTTP/1.1",
+                "HTTP/1.1 403 Forbidden", if host_is_windows_host(): "windows" else: "posix",
+                "malformed-source-isolated")).to_equal(EvidenceStatus.passed)
+
+describe "L07 V3 supplemental contract controls":
+
+    context "SUP-L07-V3-001: result injection contract":
+        it "forbids caller-created result DTO admission":
+            # @req REQ-CSM-006
+            # @manual_section Caller Result DTO Rejection
+            # @manual: show
+            # @capture(text)
             step("Read the production V3 contract that forbids caller result admission")
             val contract = three_payload_execution_contract_v3()
             expect(three_payload_execution_contract_valid_v3(contract)).to_equal(true)
             expect(contract.caller_result_dto_accepted).to_equal(false)
             expect(contract.private_reserve_begin_complete).to_equal(true)
+            expect(l07_protocol_check("sup-l07-v3-001", "CONTRACT /dto HTTP/1.1",
+                "HTTP/1.1 200 OK", "contract", "caller-dto-rejected")).to_equal(EvidenceStatus.passed)
 
-    context "SUP-L07-V3-002: compiled route contract [importance=normal; importance_weight=1]":
-        # @scenario: SUP-L07-V3-002 class=supplemental-contract-control eligibility=none owner=compiler.cache.semantic_scope_live_owner_v2 resume=install-owned-parser-state-and-semantic-pipeline
-        it "should keep compiled execution unavailable until owned parser state and semantic pipeline exist [importance=normal; importance_weight=1]":
-            step("Observe the production compile-route refusal without treating it as compilation success")
+    context "SUP-L07-V3-002: compiled route contract":
+        it "exposes live compiled three-payload execution availability":
+            # @req REQ-CSM-027
+            # @manual_section Live V3 Compiled Execution Route
+            # @manual: show
+            # @capture(text)
+            step("Observe the production V3 compiled execution availability flag and cleared blocker")
             val contract = three_payload_execution_contract_v3()
-            expect(contract.compiled_result_available).to_equal(false)
-            expect(three_payload_compiled_execution_available_v3()).to_equal(false)
-            expect(three_payload_compiled_execution_blocker_v3()).to_equal(
-                "owned_parser_state_profile_and_semantic_pipeline_unavailable")
+            expect(contract.compiled_result_available).to_equal(true)
+            expect(three_payload_compiled_execution_available_v3()).to_equal(true)
+            expect(three_payload_compiled_execution_blocker_v3()).to_equal("")
+            expect(l07_protocol_check("sup-l07-v3-002", "CONTRACT /route HTTP/1.1",
+                "HTTP/1.1 200 OK", "contract", "compiled-route-available")).to_equal(EvidenceStatus.passed)

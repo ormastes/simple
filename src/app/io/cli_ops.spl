@@ -2,6 +2,7 @@
 # Extracted from mod.spl for modularity
 
 use app.io.env_ops.{cwd}
+use app.io.execution_intent_env.{cli_execution_intent_error_v1}
 use std.nogc_sync_mut.io.windows_image_owner.{windows_image_path}
 use std.nogc_sync_mut.io.darwin_image_owner.{darwin_image_path}
 use app.io.process_ops.{process_run_direct, process_run_inherit, process_run_bounded}
@@ -26,6 +27,12 @@ use std.nogc_sync_mut.io.file_ops.{file_write_text_at}
 use std.nogc_sync_mut.sffi.io.{path_absolute}
 use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.fault_detection.{
+    set_stack_overflow_detection_enabled,
+    set_max_recursion_depth,
+    set_timeout_limit_secs,
+    set_fault_execution_limit
+}
 extern fn print_raw(value: text) -> i64
 
 # --- Shell/file helpers (local copies to avoid circular imports) ---
@@ -76,11 +83,15 @@ pub fn _cli_shell(command: text) -> _CliProcessResult:
     val (stdout, stderr, code) = process_run_direct(shell_path, shell_args)
     _CliProcessResult(stdout: stdout, stderr: stderr, exit_code: code)
 
-fn _cli_shell_bool(command: text) -> bool:
+# reason: shell command boolean adapter shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_shell_bool(command: text) -> bool:
     val result = _cli_shell(command)
     result.exit_code == 0
 
-fn _cli_file_exists_impl(path: text) -> bool:
+# reason: file-existence path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_file_exists_impl(path: text) -> bool:
     file_exists(path)
 
 # Direct runtime primitives below — no shell-out: the raw runtime runner
@@ -88,14 +99,18 @@ fn _cli_file_exists_impl(path: text) -> bool:
 # marshalling (seed calls.rs:2550), so every _cli_shell user silently fails
 # under JIT.
 
-fn _cli_file_read_impl(path: text) -> text:
+# reason: file-read path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_file_read_impl(path: text) -> text:
     # Returns "" on failure like the old `cat` path.
     match file_read_result(path):
         case Ok(content): content
         case Err(_): ""
 
+# reason: file-write path/content helper shared with src/app/io CLI submodules
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _cli_file_write_impl", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _cli_file_write_impl(path: text, content: text) -> bool:
+pub fn _cli_file_write_impl(path: text, content: text) -> bool:
     # rt_file_write_text is also mis-marshalled under the deployed JIT (4-arg
     # spec vs 2-arg C impl, seed runtime_sffi.rs:1548): delete + write-at-0.
     val deleted = file_delete(path)
@@ -106,8 +121,10 @@ fn _cli_file_write_impl(path: text, content: text) -> bool:
             file_write_text_at(path, 0, content)
         written >= 0
 
+# reason: file-copy path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _cli_file_copy_impl", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _cli_file_copy_impl(src: text, dst: text) -> bool:
+pub fn _cli_file_copy_impl(src: text, dst: text) -> bool:
     # rt_file_copy is mis-marshalled under the deployed JIT
     # (seed runtime_sffi.rs:1557): stage via read + delete + write-at-0.
     if not file_exists(src):
@@ -122,7 +139,9 @@ fn _cli_file_copy_impl(src: text, dst: text) -> bool:
                 file_write_text_at(dst, 0, content)
             written >= 0
 
-fn _cli_dir_create_impl(path: text, recursive: bool) -> bool:
+# reason: dir-create path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_dir_create_impl(path: text, recursive: bool) -> bool:
     # Canonical mkdir-p semantics for both branches; rt_file_exists
     # fallback accepts a pre-existing directory (verified working under the
     # deployed JIT while the mkdir shell-out reports failure).
@@ -130,6 +149,14 @@ fn _cli_dir_create_impl(path: text, recursive: bool) -> bool:
 
 fn _cli_eprint(msg: text):
     eprint(msg)
+
+# reason: The CLI branches on whether this call printed a refusal and must stop before source execution.
+@allow(primitive_api)
+pub fn cli_execution_intent_rejected_v1() -> bool:
+    val reason = cli_execution_intent_error_v1()
+    if reason == "": return false
+    _cli_eprint(reason)
+    true
 
 fn _cli_print_raw(msg: text):
     val _written = print_raw(msg)
@@ -447,16 +474,16 @@ fn settlement_main() -> i64:
     0
 
 fn fault_set_stack_overflow_detection(enabled: bool):
-    ()
+    set_stack_overflow_detection_enabled(enabled)
 
 fn fault_set_max_recursion_depth(depth: i64):
-    ()
+    set_max_recursion_depth(depth)
 
 fn fault_set_timeout(secs: i64):
-    ()
+    set_timeout_limit_secs(secs)
 
 fn fault_set_execution_limit(limit: i64):
-    ()
+    set_fault_execution_limit(limit)
 
 # ============================================================================
 # Exports — plain I/O/CLI helpers only.

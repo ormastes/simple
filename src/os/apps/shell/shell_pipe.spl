@@ -9,7 +9,7 @@
 
 use os.posix.pipe_compat.{posix_pipe, pipe_read, pipe_write, pipe_close_read, pipe_close_write}
 use os.posix.process_compat.{posix_spawn_with_args, posix_waitpid}
-use os.posix.fd_io.{posix_dup2, posix_close}
+use os.posix.fd_io.{posix_dup, posix_dup2, posix_close}
 use os.posix.fd_table.{fd_alloc, fd_set, FD_TYPE_PIPE_READ, FD_TYPE_PIPE_WRITE, O_RDONLY, O_WRONLY}
 
 extern fn unsafe_addr_of(ref: any) -> u64
@@ -154,25 +154,27 @@ fn execute_pipeline(stages: [text]) -> i64:
             cmd_args = cmd_args.push(argv[ai])
             ai = ai + 1
 
-        # Set up stdin redirect: stage 0 uses terminal stdin,
-        # all others use the read end of the previous pipe
-        if i > 0:
-            # Redirect stdin to pipe[i-1] read end
-            posix_dup2(pipe_read_fds[i - 1], 0)
+        # Save parent stdin/stdout around stage FD setup so neither the final
+        # stage nor the parent shell keeps a stale pipe FD bound to 0 or 1.
+        val saved_in = posix_dup(0)
+        val saved_out = posix_dup(1)
 
-        # Set up stdout redirect: last stage uses terminal stdout,
-        # all others use the write end of the current pipe
+        if i > 0:
+            posix_dup2(pipe_read_fds[i - 1], 0)
         if i < stages.len() - 1:
-            # Redirect stdout to pipe[i] write end
             posix_dup2(pipe_write_fds[i], 1)
 
         # Spawn the process
         val pid = posix_spawn_with_args(cmd_path, cmd_args, 2)
-        pids = pids.push(pid)
+        pids.push(pid)
 
-        # Restore stdin/stdout in parent after spawn
-        # (The dup2 above modified our own FD table; for a real OS
-        #  we would fork first. Here the child inherits via spawn.)
+        # Restore parent stdin/stdout immediately after spawn
+        if saved_in >= 0:
+            posix_dup2(saved_in, 0)
+            posix_close(saved_in)
+        if saved_out >= 0:
+            posix_dup2(saved_out, 1)
+            posix_close(saved_out)
 
         i = i + 1
 

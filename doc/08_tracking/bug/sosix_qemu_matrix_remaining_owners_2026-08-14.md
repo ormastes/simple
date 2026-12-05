@@ -87,3 +87,17 @@ Grants carried verbatim from this record for the sanctioned lanes:
 
 - **Code fix:** Repaired `REPO_ROOT` / `ROOT` two-level parent path resolution (`/../..`) in `scripts/qemu/create-qemu-temp-layout.shs`, `scripts/qemu/cleanup-qemu-temp.shs` (with multi-match glob iteration in `remove_if_exists`), and `scripts/qemu/linux_qemu_net_parity_bench.shs` (which previously resolved `scripts/` instead of repo root). Verified via `sh -n`, `sh scripts/qemu/simple-qemu-settings.shs --self-test` (`simple_qemu_settings_self_test=pass`), and `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl` (`4 passed, 0 failed`). Kernel/compiler/CLI/check-script items (`src/os/kernel/`, `src/compiler/`, `scripts/check/`) remain outside BF-10 file ownership.
 - **Pending cross-host QEMU verification:** Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check/check-sosix-qemu-matrix.ps1 -AllGuests -Run`, FreeBSD `sh scripts/qemu/simple-freebsd-media.shs --check`, macOS `sh scripts/check/check-sosix-qemu-matrix.shs --host macos --all-guests --run --parallel`, and Stage-4 `test/03_system/os/qemu/sosix_qemu_remaining_owners_spec.spl`.
+
+## RV64 stdout-capture residue (2026-11-30, lane p3-v3)
+
+- `test/01_unit/os/kernel/loader/rv64_real_fs_exec_spec.spl` already uses the
+  session API (`rv64_process_stdout_begin` / `_bind_child` / `_write_byte` /
+  `_finish`) at tip — ported in `c55dc6ca6e9` (#13121). Re-run with
+  `C:/dev/keep/seeds/simple-local-20261127l.exe test ...`: **5/5**; the
+  scheduler `process_stdout_capture_spec.spl`: **5/5**.
+- Deleted `src/os/kernel/arch/riscv64/process_stdout_capture.spl`, the
+  compatibility re-export of the scheduler-owned capture API. Nothing in `src/`,
+  `examples/`, `test/` or `scripts/` imports it; only historical tracking rows and
+  the generated `doc/10_metrics/test/hal_branch_source_manifest.sdn` (whose sha
+  for that row was already stale) name the path.
+- Not covered: the Stage-4 / canonical Linux RV64 QEMU row above. Status unchanged.

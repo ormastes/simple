@@ -1,0 +1,369 @@
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl 80%
+# @cover src/lib/nogc_sync_mut/js/engine/runtime.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/simple_script_vm.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/agent_script.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 80%
+# @req REQ-WEB-PERF-001 REQ-WEB-AGENT-SCRIPT-001
+# @tag: perf, web, script, js, simple_script, agent_script
+"""# Web Script Engines Performance & Native AgentScript Specification
+
+Verifies:
+1. Native `<script type="text/agent">` and `<script type="application/agent-script">`
+   execution in `BrowserSession.open_html(...)` and `session.eval_agent_script(...)`,
+   including structured SDN receipts in `session.agent_receipts` and cooperative
+   document-order execution alongside `<script>` and `<script type="text/simple">`.
+2. Semantics-preserving warm-path performance bounds across:
+   - `JsRuntime.eval` (byte-indexed parser, AST cache hit, buffer-view guard, block env elision)
+   - `SimpleScriptDomVm` (non-cloning subtree replacement, O(1) DOM id lookup, single-pass op mask)
+   - `BrowserSession` single-pass listener-gated pointer drag dispatch and incremental DOM refresh.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{time_now_unix_micros}
+use std.gc_async_mut.gpu.browser_js_host.{js_runtime_with_default_logger, js_to_string}
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_get_text_content, be_dom_get_attr
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn _js_fn_entries(interp: JsInterpreter, name: text) -> i64:
+    match interp.lookup_global_value(name):
+        Some(JsValue.Function(fid)):
+            interp.jir_state.coordinator.native_entry_count(fid * 2) + interp.jir_state.coordinator.native_entry_count(fid * 2 + 1)
+        _: -1
+
+fn _perf_route_for(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val gen = session.document_generation()
+    val node = be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: gen, node_id: node.node_id)
+
+fn _run_ss_with_jit(source: text, allow_jit: bool) -> (bool, [text], i64, i64, i64, i64, i64):
+    val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(dom, true)
+    vm.budget.step_limit = 60000000
+    if not allow_jit:
+        var cfg = vm.store.jir_state.coordinator.hotspot.config
+        cfg.allow_jit = false
+        vm.store.jir_state.coordinator.hotspot.config = cfg
+    val ok = vm.execute(source)
+    val logs = vm.logs
+    val comp_cnt = vm.store.jir_state.coordinator.jit_compiled_count
+    val call_cnt = vm.store.jir_state.coordinator.jit_native_calls
+    val deopt_cnt = vm.store.jir_state.coordinator.jit_deopt_count
+    val cache_hits = vm.store.jir_state.analysis_cache_hits
+    val builds = vm.store.jir_state.analysis_builds
+    vm.close()
+    (ok, logs, comp_cnt, call_cnt, deopt_cnt, cache_hits, builds)
+
+describe "Web Script Engines Native AgentScript & Performance":
+
+    it "executes <script type='text/agent'> and application/agent-script natively in BrowserSession":
+        # @req REQ-WEB-AGENT-SCRIPT-001
+        step("Load a multi-engine document mixing JS, SimpleScript, and AgentScript")
+        val html = "<html><body>" +
+            "<div id='js-out'>init</div>" +
+            "<div id='ss-out'>init</div>" +
+            "<div id='ag-out'>init</div>" +
+            "<input id='task-in' value=''/>" +
+            "<div id='todo'><div id='card1' class='card'>Work</div></div>" +
+            "<div id='done'></div>" +
+            "<script>document.getElementById('js-out').textContent = 'js-ok';</script>" +
+            "<script type='text/simple'>\ndocument.getElementById(\"ss-out\").textContent = \"ss-ok\"\n</script>" +
+            "<script type='text/agent'>\nfill #task-in \"Agent Ready\"\nset_text #ag-out \"agent-ok\"\ndrag #card1 #done\nexpect_text #ag-out \"agent-ok\"\nlog \"agent-inline-done\"\n</script>" +
+            "<script type='application/agent-script'>\nadd_class #card1 \"done-card\"\nlog \"agent-mime-done\"\n</script>" +
+            "</body></html>"
+        var session = BrowserSession.new()
+        val opened = session.open_html("https://perf.local/triple", html)
+        expect(opened.is_ok()).to_equal(true)
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "js-out").unwrap())).to_equal("js-ok")
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ss-out").unwrap())).to_equal("ss-ok")
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ag-out").unwrap())).to_equal("agent-ok")
+        expect(be_dom_get_attr(be_dom_find_by_id(session.current_dom, "task-in").unwrap(), "value")).to_equal("Agent Ready")
+        expect(be_dom_get_attr(be_dom_find_by_id(session.current_dom, "card1").unwrap(), "class")).to_contain("done-card")
+        expect(session.agent_receipts.len()).to_equal(2)
+        expect(session.agent_receipts[0]).to_contain("ok: true")
+
+        step("Execute incremental commands via session.eval_agent_script and verify console logs")
+        val eval_res = session.eval_agent_script("set_text #ag-out \"eval-ok\"\nexpect_text #ag-out \"eval-ok\"\nlog \"agent-eval-done\"")
+        expect(eval_res.is_ok()).to_equal(true)
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ag-out").unwrap())).to_equal("eval-ok")
+        val logs_joined = session.console_logs().join("|")
+        expect(logs_joined).to_contain("agent-inline-done")
+        expect(logs_joined).to_contain("agent-mime-done")
+        expect(logs_joined).to_contain("agent-eval-done")
+
+    it "keeps JS AST cache, SimpleScript non-cloning DOM updates, and pointer drag fast":
+        # @req REQ-WEB-PERF-001
+        step("Benchmark warm JsRuntime AST-cached execution")
+        var rt = js_runtime_with_default_logger("perf-js")
+        val js_snippet = "var total = 0; for (var i = 0; i < 20; i++) { total += (i * 2 + 1); } total;"
+        val _w = rt.eval(js_snippet)
+        val t_js0 = time_now_unix_micros()
+        val r_js = rt.eval(js_snippet)
+        val dt_js = time_now_unix_micros() - t_js0
+        expect(r_js.is_ok()).to_equal(true)
+        expect(dt_js > 0).to_equal(true)
+        expect(dt_js < 2000000).to_equal(true)
+
+        step("Benchmark SimpleScript DOM VM non-cloning subtree updates")
+        val dom = html_tree_builder_build("<html><body><div id='a'>0</div><div id='b'>keep</div><button id='btn'>Go</button></body></html>")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(dom, true)
+        val _ss_ok = vm.execute("var c = 0\nval a = document.getElementById(\"a\")\nval btn = document.getElementById(\"btn\")\nbtn.addEventListener(\"click\", fn(ev):\n    c += 1\n    a.textContent = \"c={{c}}\"\n)")
+        val btn_id = be_dom_find_by_id(vm.dom, "btn").unwrap().node_id
+        val t_ss0 = time_now_unix_micros()
+        var ci = 0
+        while ci < 5:
+            val _ = vm.dispatch_event("click", btn_id, [btn_id], true, 5, 5, 1, 1, "", "", "", false, false)
+            ci = ci + 1
+        val dt_ss = time_now_unix_micros() - t_ss0
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "a").unwrap())).to_equal("c=5")
+        expect(dt_ss > 0).to_equal(true)
+        expect(dt_ss < 2000000).to_equal(true)
+
+        step("Benchmark BrowserSession SimpleScript pointer drag sequence")
+        val drag_html = "<html><body><div id='win' style='position:absolute;left:10px;top:10px;'>Win</div><div id='cnt'>0</div><button id='btn'>Inc</button>" +
+            "<script type='text/simple'>\nvar n = 0\nvar drag = 0\nval w = document.getElementById(\"win\")\nval cnt = document.getElementById(\"cnt\")\ndocument.getElementById(\"btn\").addEventListener(\"click\", fn(e):\n    n += 1\n    cnt.textContent = \"{{n}}\"\n)\nw.addEventListener(\"mousedown\", fn(e):\n    drag = 1\n)\ndocument.addEventListener(\"mousemove\", fn(e):\n    if drag == 1:\n        val nx = e.clientX\n        val ny = e.clientY\n        w.style.left = \"{{nx}}px\"\n        w.style.top = \"{{ny}}px\"\n)\ndocument.addEventListener(\"mouseup\", fn(e):\n    drag = 0\n)\n</script></body></html>"
+        var session = BrowserSession.new()
+        val _ = session.open_html("https://perf.local/drag", drag_html)
+        val win_route = _perf_route_for(session, "win")
+        val t_drag0 = time_now_unix_micros()
+        val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousedown", true, true, 12, 12, 12, 12, 12, 12, 2, 2, 0, 1, true)
+        var step_i: i32 = 1
+        while step_i <= 6:
+            val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousemove", true, true, 12 + step_i * 5, 12 + step_i * 4, 12 + step_i * 5, 12 + step_i * 4, 12 + step_i * 5, 12 + step_i * 4, 2, 2, 0, 1, false)
+            step_i = step_i + 1
+        val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mouseup", true, true, 42, 36, 42, 36, 42, 36, 2, 2, 0, 0, false)
+        val dt_drag = time_now_unix_micros() - t_drag0
+        expect(be_dom_get_attr(be_dom_find_by_id(session.current_dom, "win").unwrap(), "style")).to_contain("42px")
+        expect(dt_drag > 0).to_equal(true)
+        expect(dt_drag < 5000000).to_equal(true)
+
+    it "accelerates hot JS bytecode and Page-Simple AST workloads onto shared HotspotService + SandboxedJitModule":
+        # @req REQ-WEB-PERF-001
+        step("Verify warm shared JIR native execution on JS loop200k, call50k, fib(20), b1(4000), and id200k")
+        val logger = JsLogger.new("web-perf-jir", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        interp.execution_step_budget = 60000000
+        val js_setup =
+            "function loop200k() { var s = 0; for (var i = 0; i < 200000; i = i + 1) { s = s + i; } return s; } " +
+            "function step(x) { return x + 1; } " +
+            "function call50k() { var s = 0; for (var i = 0; i < 50000; i = i + 1) { s = step(s); } return s; } " +
+            "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } " +
+            "function b1(n) { var s = 0; var i = 0; while (i < n) { s = s + (i * 3 + 1) % 7; i = i + 1; } return s; } " +
+            "function id(x) { return x; } " +
+            "function id200k() { var s = 0; for (var i = 0; i < 200000; i = i + 1) { s = s + id(i); } return s; }"
+        val js_call = "var r = loop200k() + ':' + call50k() + ':' + fib(20) + ':' + b1(4000) + ':' + id200k();"
+        val _ = interp.execute(JsParser.new(js_setup, logger).parse_program().unwrap())
+        val call_prog = JsParser.new(js_call, logger).parse_program().unwrap()
+        val _ = interp.execute(call_prog)
+        val js_calls_before = interp.jir_state.coordinator.jit_native_calls
+        val js_deopts_before = interp.jir_state.coordinator.jit_deopt_count
+        val pre_loop = _js_fn_entries(interp, "loop200k")
+        val pre_call = _js_fn_entries(interp, "call50k")
+        val pre_fib = _js_fn_entries(interp, "fib")
+        val pre_b1 = _js_fn_entries(interp, "b1")
+        val pre_id = _js_fn_entries(interp, "id200k")
+        val t_js_warm0 = time_now_unix_micros()
+        val js_res = interp.execute(call_prog)
+        val dt_js_warm = time_now_unix_micros() - t_js_warm0
+        expect(js_res.is_ok()).to_equal(true)
+        expect(js_to_string(interp.lookup_global_value("r").unwrap())).to_equal("19999900000:50000:6765:11996:19999900000")
+        expect(interp.jir_state.coordinator.jit_compiled_count > 0).to_equal(true)
+        expect(interp.jir_state.coordinator.jit_native_calls > js_calls_before).to_equal(true)
+        expect(interp.jir_state.coordinator.jit_deopt_count).to_equal(js_deopts_before)
+        expect(interp.jir_state.coordinator.jit_deopt_count).to_equal(0)
+        expect(_js_fn_entries(interp, "loop200k") > pre_loop and pre_loop > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "call50k") > pre_call and pre_call > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "fib") > pre_fib and pre_fib > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "b1") > pre_b1 and pre_b1 > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "id200k") > pre_id and pre_id > 0).to_equal(true)
+        expect(dt_js_warm < 2000000).to_equal(true)
+        var close_interp = interp
+        close_interp.close()
+
+        step("Verify warm shared JIR native execution on Page-Simple loop200k, call50k, fib(20), b1(4000), and id200k")
+        val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(dom, true)
+        vm.budget.step_limit = 60000000
+        val ss_setup =
+            "fn loop200k():\n    var s = 0\n    for i in 0..200000:\n        s = s + i\n    return s\n" +
+            "fn step(x):\n    return x + 1\n" +
+            "fn call50k():\n    var s = 0\n    for i in 0..50000:\n        s = step(s)\n    return s\n" +
+            "fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n" +
+            "fn b1(n):\n    var s = 0\n    var i = 0\n    while i < n:\n        s = s + (i * 3 + 1) % 7\n        i += 1\n    return s\n" +
+            "fn id(x):\n    return x\n" +
+            "fn id200k():\n    var s = 0\n    for i in 0..200000:\n        s = s + id(i)\n    return s\n"
+        val ss_call = "print(\"{{loop200k()}}:{{call50k()}}:{{fib(20)}}:{{b1(4000)}}:{{id200k()}}\")\n"
+        expect(vm.execute(ss_setup)).to_equal(true)
+        expect(vm.execute(ss_call)).to_equal(true)
+        vm.logs = []
+        val ss_calls_before = vm.store.jir_state.coordinator.jit_native_calls
+        val ss_deopts_before = vm.store.jir_state.coordinator.jit_deopt_count
+        val ss_pre_loop = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["loop200k"] * 2)
+        val ss_pre_call = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["call50k"] * 2)
+        val ss_pre_fib = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["fib"] * 2)
+        val ss_pre_b1 = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["b1"] * 2)
+        val ss_pre_id = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["id200k"] * 2)
+        val t_ss_warm0 = time_now_unix_micros()
+        val ss_ok = vm.execute(ss_call)
+        val dt_ss_warm = time_now_unix_micros() - t_ss_warm0
+        expect(ss_ok).to_equal(true)
+        expect(vm.logs).to_equal(["19999900000:50000:6765:11996:19999900000"])
+        expect(vm.store.jir_state.coordinator.jit_compiled_count > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.jit_native_calls > ss_calls_before).to_equal(true)
+        expect(vm.store.jir_state.coordinator.jit_deopt_count).to_equal(ss_deopts_before)
+        expect(vm.store.jir_state.coordinator.jit_deopt_count).to_equal(0)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["loop200k"] * 2) > ss_pre_loop and ss_pre_loop > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["call50k"] * 2) > ss_pre_call and ss_pre_call > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["fib"] * 2) > ss_pre_fib and ss_pre_fib > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["b1"] * 2) > ss_pre_b1 and ss_pre_b1 > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["id200k"] * 2) > ss_pre_id and ss_pre_id > 0).to_equal(true)
+        expect(dt_ss_warm < 2000000).to_equal(true)
+        vm.close()
+
+    it "compiles float and bool sibling helpers natively in Page-Simple JIR and matches AST evaluation":
+        """Typed float/bool helpers and untyped float sibling calls execute natively via JIR with exact AST parity."""
+        # @req REQ-WEB-PERF-001
+        step("Run typed f64 and bool sibling helpers under AST-only and JIR modes")
+        val typed_src =
+            "fn scale(x: f64, k: f64) -> f64:\n" +
+            "    return x * k\n" +
+            "fn pick(flag: bool, a: i64, b: i64) -> i64:\n" +
+            "    if flag:\n" +
+            "        return a\n" +
+            "    return b\n" +
+            "fn run_typed(n):\n" +
+            "    var fsum = 0.0\n" +
+            "    var isum = 0\n" +
+            "    for i in 0..n:\n" +
+            "        fsum = fsum + scale(2.5, 1.5)\n" +
+            "        isum = isum + pick(i % 2 == 0, i, 1)\n" +
+            "    print(\"{{fsum}}:{{isum}}\")\n" +
+            "    return isum\n" +
+            "val r = run_typed(8)\n" +
+            "print(r)\n"
+        val ast_typed = _run_ss_with_jit(typed_src, false)
+        val jir_typed = _run_ss_with_jit(typed_src, true)
+        expect(ast_typed.0).to_equal(true)
+        expect(jir_typed.0).to_equal(true)
+        expect(jir_typed.1).to_equal(ast_typed.1)
+        expect(jir_typed.1).to_equal(["30:16", "16"])
+        expect(jir_typed.2).to_be_greater_than(0)
+        expect(jir_typed.3).to_be_greater_than(0)
+        expect(jir_typed.4).to_equal(0)
+
+        step("Run untyped sibling float helper inside a loop and verify IEEE-754 parity")
+        val untyped_src =
+            "fn mix(x, y):\n" +
+            "    return x * 1.5 + y / 2.0\n" +
+            "fn run_mix(n):\n" +
+            "    var acc = 0.0\n" +
+            "    for i in 0..n:\n" +
+            "        acc = acc + mix(2.25, 3.0)\n" +
+            "    return acc\n" +
+            "print(run_mix(4))\n"
+        val ast_mix = _run_ss_with_jit(untyped_src, false)
+        val jir_mix = _run_ss_with_jit(untyped_src, true)
+        expect(ast_mix.0).to_equal(true)
+        expect(jir_mix.0).to_equal(true)
+        expect(jir_mix.1).to_equal(ast_mix.1)
+        expect(jir_mix.1).to_equal(["19.5"])
+        expect(jir_mix.2).to_be_greater_than(0)
+        expect(jir_mix.3).to_be_greater_than(0)
+        expect(jir_mix.4).to_equal(0)
+
+    it "falls back safely to AST evaluation on conflicting or non-scalar sibling call-site types":
+        """Mixed int/float or string arguments across sibling call sites decline JIR compilation without miscompilation."""
+        # @req REQ-WEB-PERF-001
+        step("Execute a sibling helper called with both int and float arguments")
+        val mixed_num_src =
+            "fn helper(x):\n" +
+            "    return x + x\n" +
+            "fn run_mixed():\n" +
+            "    val a = helper(1)\n" +
+            "    val b = helper(1.5)\n" +
+            "    return b\n" +
+            "var k = 0\n" +
+            "while k < 5:\n" +
+            "    k += 1\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n"
+        val ast_mixed = _run_ss_with_jit(mixed_num_src, false)
+        val jir_mixed = _run_ss_with_jit(mixed_num_src, true)
+        expect(ast_mixed.0).to_equal(true)
+        expect(jir_mixed.0).to_equal(true)
+        expect(jir_mixed.1).to_equal(ast_mixed.1)
+        expect(jir_mixed.1).to_equal(["3", "3", "3", "3"])
+
+        step("Execute a sibling helper called with a text argument")
+        val str_src =
+            "fn echo_id(x):\n" +
+            "    return x\n" +
+            "fn run_str():\n" +
+            "    return echo_id(\"ok\")\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n"
+        val ast_str = _run_ss_with_jit(str_src, false)
+        val jir_str = _run_ss_with_jit(str_src, true)
+        expect(ast_str.0).to_equal(true)
+        expect(jir_str.0).to_equal(true)
+        expect(jir_str.1).to_equal(ast_str.1)
+        expect(jir_str.1).to_equal(["ok", "ok", "ok", "ok"])
+
+    it "caches per-function AST analyses across repeated lookups and preserves lazy float text formatting":
+        """Warmup/group lowering reuses cached SsJirFnAnalysis entries and lazy float as_text() strips trailing .0."""
+        # @req REQ-WEB-PERF-001
+        step("Warm up a multi-caller helper group to exercise SsJirFnAnalysis cache hits")
+        val cache_src =
+            "fn leaf(x):\n" +
+            "    return x + 1\n" +
+            "fn caller_a(n):\n" +
+            "    return leaf(n)\n" +
+            "fn caller_b(n):\n" +
+            "    return leaf(n) + 2\n" +
+            "print(caller_a(1))\n" +
+            "print(caller_a(2))\n" +
+            "print(caller_a(3))\n" +
+            "print(caller_a(4))\n" +
+            "print(caller_b(1))\n" +
+            "print(caller_b(2))\n" +
+            "print(caller_b(3))\n" +
+            "print(caller_b(4))\n"
+        val jir_cache = _run_ss_with_jit(cache_src, true)
+        expect(jir_cache.0).to_equal(true)
+        expect(jir_cache.1).to_equal(["2", "3", "4", "5", "4", "5", "6", "7"])
+        expect(jir_cache.6).to_be_greater_than(0)
+        expect(jir_cache.5).to_be_greater_than(0)
+
+        step("Verify lazy float formatting preserves 4.0 -> '4' and 3.5 -> '3.5' across print and interpolation")
+        val fmt_src =
+            "val whole = 4.0\n" +
+            "val frac = 3.5\n" +
+            "print(whole)\n" +
+            "print(frac)\n" +
+            "print(\"{{whole}}|{{frac}}\")\n"
+        val ast_fmt = _run_ss_with_jit(fmt_src, false)
+        val jir_fmt = _run_ss_with_jit(fmt_src, true)
+        expect(ast_fmt.0).to_equal(true)
+        expect(jir_fmt.0).to_equal(true)
+        expect(jir_fmt.1).to_equal(["4", "3.5", "4|3.5"])
+        expect(jir_fmt.1).to_equal(ast_fmt.1)

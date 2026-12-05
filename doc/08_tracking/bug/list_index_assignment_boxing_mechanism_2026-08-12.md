@@ -291,3 +291,26 @@ still returns the correct digest. No fix attempted here: the locus is the seed's
 JIT parameter binding/tagging for untyped-`list` slots (`src/compiler_rust`),
 which is deep JIT codegen work outside this lane's per-bug timebox; the record's
 stated grant (cargo lane + seed rebuild + paired A/B spec on both lanes) stands.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Re-measured at tip: `sha3_256_bytes([97,98,99])` correct on bin/simple.exe, simple-release.exe and the keep seed. Probe (d) still fails on the default run lane (`bare=<enum@...>`, `eq=false`) on bin/simple.exe and simple-release.exe. Locus is seed JIT param binding (src/compiler_rust); needs seed rebuild.
+
+---
+
+## Resolution 2026-11-29 (p3-wk, `work/p3-seed-rebuild-20261129`) — STALE-CLOSED (artifact of pre-2026-11-09 `.get()` contract)
+
+**Verdict:** `stale-closed` (`closed` in bug ledger). No JIT parameter binding or bracket-assignment boxing defect exists at tip (`3a5451c3463`).
+
+**Root cause of the 2026-11-11 .. 2026-11-29 false-positive re-confirmations of probe (d):**
+1. On **2026-11-09** (owner decision `array_get_contract_drift_crypto_2026-10-18`), `Array.get(i)` was intentionally changed in HIR/MIR/JIT (`src/compiler_rust/compiler/src/hir/lower/expr/mod.rs:3278`, `mir/lower/lowering_expr_method.rs:549`) to return `T?` (`Option::Some(elem)` / `None`), while `a[i]` remains the direct-element accessor.
+2. The original 2026-08-12 `probe (d)` (`fn mutate(s): s[2] = s.get(0) ^ s.get(1); s` followed by `val x = out.get(2); x + 5; x == 2065233782`) predates that contract change and uses `.get(...)` without unwrapping:
+   - On `probe (d2)` (`fn mutate(s: [i64])`), HIR catches `s.get(0) ^ s.get(1)` (`cannot apply BitXor to an optional value that has not been unwrapped`), causing JIT compilation to fail and **demote to the interpreter**, where flat Option representation (`interpreter_method/collections.rs:515`) evaluates `s.get(i)` as a bare `i64`.
+   - On `probe (d)` (untyped `s: ANY`), HIR does not reject `s.get(0) ^ s.get(1)`, so `probe (d)` executes on the **JIT** lane: `s.get(0)` and `s.get(1)` return `Option::Some(...)` enum pointers (`<enum@0x...>`), `^` XORs those two pointers (`704`), `s[2] = ...` stores that integer, and `out.get(2)` returns another `Option::Some(...)` enum pointer (`<enum@0x...>`), so `x + 5` performs pointer arithmetic and `x == 2065233782` is `false` (identical to `val opt = Some(42); print "{opt}"`).
+3. When updated to the settled `a[i]` / `a.get(i).unwrap()` contract and tested under `SIMPLE_JIT_STRICT=1` (no interpreter fallback) and `SIMPLE_EXECUTION_MODE=interpret` on `C:/dev/lanes/p3-wk-target/release/simple.exe`:
+   - Untyped caller -> untyped callee `s[2] = s[0] ^ s[1]` and `s[2] = s.get(0).unwrap() ^ s.get(1).unwrap()`: `out[2] = 2065233782`, `out.get(2).unwrap() = 2065233782` (`eq=true`).
+   - `[i64]`-typed caller -> untyped callee (`probe d4` shape, including 64-bit `0x123456789abcdef0` and negative `-42` / `-9999999999999` values, strings, bools, and nested arrays): exact round-trip on both `SIMPLE_JIT_STRICT=1` and `interpret`.
+   - `sha3_256_bytes([97, 98, 99])` produces `[58, 152, 93, ..., 21, 50]` directly.
+4. Added regression pin `test/01_unit/compiler/mir/untyped_list_param_index_assign_spec.spl` (5/5 passed on both default and `--mode=interpreter`).

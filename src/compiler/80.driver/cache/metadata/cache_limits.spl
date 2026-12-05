@@ -8,6 +8,7 @@
 # from the block keeps its default.
 
 use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_parse_byte_cap_v1}
 
 val DEFAULT_MAX_BYTES: i64 = 1073741824           # 1 GiB
 val DEFAULT_HIGH_WATERMARK: f64 = 0.90
@@ -44,7 +45,7 @@ fn cache_limits_load() -> CacheLimits:
     var limits = cache_limits_default()
     val env_max = (env_get_opt("SIMPLE_CACHE_MAX_BYTES") ?? "").trim()
     if env_max != "":
-        val v = env_max.to_i64() ?? 0
+        val v = disk_bound_parse_byte_cap_v1(env_max)
         if v > 0:
             limits = CacheLimits(
                 max_bytes: v,
@@ -82,6 +83,15 @@ fn cache_limits_min_free_bytes(limits: CacheLimits) -> i64:
 # refusal live in cache/gc/cache_eviction_plan_v1.spl.
 
 val DEFAULT_MEMORY_MAX_BYTES: i64 = 1073741824     # 1 GiB in-RAM cache
+# The HIR cache holds whole builds. A Stage 4 CLI closure stores about 1.6 GB
+# of HIR (4225 modules, measured 2026-11-30); at the 1 GiB retention default
+# every such build swept part of its own output. 4 GiB fits one with margin;
+# larger lanes set SIMPLE_CACHE_MAX_BYTES. Only the HIR cache takes this
+# default (cache_retention_limits_load_hir_v1): every other reader of
+# cache_retention_limits_load_v1 keeps 1 GiB. The warm-artifact and
+# runtime-object stores are not readers of either; they carry their own caps
+# (4 GiB at native_build_warm_receipt.spl, 2 GiB at runtime_compiler.spl).
+val DEFAULT_HIR_STORAGE_MAX_BYTES: i64 = 4294967296     # 4 GiB
 val DEFAULT_MAX_BRANCHES: i64 = 4
 val DEFAULT_VERSIONS_PER_SOURCE: i64 = 3
 val DEFAULT_PER_SOURCE_MAX_DISK_BYTES: i64 = 268435456     # 256 MiB per (branch, source)
@@ -109,6 +119,15 @@ fn _cache_limit_positive_v1(env_name: text, host_name: text, fallback: i64) -> i
                 return parsed
     fallback
 
+fn _cache_limit_bytes_v1(env_name: text, host_name: text, fallback: i64) -> i64:
+    for name in [env_name, host_name]:
+        val raw = (env_get_opt(name) ?? "").trim()
+        if raw != "":
+            val parsed = disk_bound_parse_byte_cap_v1(raw)
+            if parsed > 0:
+                return parsed
+    fallback
+
 fn _cache_limit_list_v1(env_name: text, host_name: text, fallback: [text]) -> [text]:
     for name in [env_name, host_name]:
         val raw = (env_get_opt(name) ?? "").trim()
@@ -122,20 +141,28 @@ fn _cache_limit_list_v1(env_name: text, host_name: text, fallback: [text]) -> [t
     fallback
 
 fn cache_retention_limits_load_v1() -> CacheRetentionLimitsV1:
+    _cache_retention_limits_load_with_storage_default_v1(DEFAULT_MAX_BYTES)
+
+# Limits for the HIR cache: identical, except that with no storage override
+# the cap is DEFAULT_HIR_STORAGE_MAX_BYTES.
+pub fn cache_retention_limits_load_hir_v1() -> CacheRetentionLimitsV1:
+    _cache_retention_limits_load_with_storage_default_v1(DEFAULT_HIR_STORAGE_MAX_BYTES)
+
+fn _cache_retention_limits_load_with_storage_default_v1(storage_default: i64) -> CacheRetentionLimitsV1:
     CacheRetentionLimitsV1(
-        memory_max_bytes: _cache_limit_positive_v1("SIMPLE_CACHE_MEMORY_MAX_BYTES",
+        memory_max_bytes: _cache_limit_bytes_v1("SIMPLE_CACHE_MEMORY_MAX_BYTES",
             "SIMPLE_HOST_CACHE_MEMORY_MAX_BYTES", DEFAULT_MEMORY_MAX_BYTES),
-        storage_max_bytes: _cache_limit_positive_v1("SIMPLE_CACHE_MAX_BYTES",
-            "SIMPLE_HOST_CACHE_STORAGE_MAX_BYTES", DEFAULT_MAX_BYTES),
+        storage_max_bytes: _cache_limit_bytes_v1("SIMPLE_CACHE_MAX_BYTES",
+            "SIMPLE_HOST_CACHE_STORAGE_MAX_BYTES", storage_default),
         max_branches: _cache_limit_positive_v1("SIMPLE_CACHE_MAX_BRANCHES",
             "SIMPLE_HOST_CACHE_MAX_BRANCHES", DEFAULT_MAX_BRANCHES),
         kept_branches: _cache_limit_list_v1("SIMPLE_CACHE_KEPT_BRANCHES",
             "SIMPLE_HOST_CACHE_KEPT_BRANCHES", ["main"]),
         versions_per_source: _cache_limit_positive_v1("SIMPLE_CACHE_VERSIONS_PER_SOURCE",
             "SIMPLE_HOST_CACHE_VERSIONS_PER_SOURCE", DEFAULT_VERSIONS_PER_SOURCE),
-        per_source_max_disk_bytes: _cache_limit_positive_v1("SIMPLE_CACHE_PER_SOURCE_MAX_DISK_BYTES",
+        per_source_max_disk_bytes: _cache_limit_bytes_v1("SIMPLE_CACHE_PER_SOURCE_MAX_DISK_BYTES",
             "SIMPLE_HOST_CACHE_PER_SOURCE_MAX_DISK_BYTES", DEFAULT_PER_SOURCE_MAX_DISK_BYTES),
-        per_source_max_memory_bytes: _cache_limit_positive_v1("SIMPLE_CACHE_PER_SOURCE_MAX_MEMORY_BYTES",
+        per_source_max_memory_bytes: _cache_limit_bytes_v1("SIMPLE_CACHE_PER_SOURCE_MAX_MEMORY_BYTES",
             "SIMPLE_HOST_CACHE_PER_SOURCE_MAX_MEMORY_BYTES", DEFAULT_PER_SOURCE_MAX_MEMORY_BYTES),
         per_source_max_disk_entries: _cache_limit_positive_v1("SIMPLE_CACHE_PER_SOURCE_MAX_DISK_ENTRIES",
             "SIMPLE_HOST_CACHE_PER_SOURCE_MAX_DISK_ENTRIES", DEFAULT_PER_SOURCE_MAX_DISK_ENTRIES),

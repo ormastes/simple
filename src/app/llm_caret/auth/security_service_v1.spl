@@ -1,0 +1,271 @@
+# Shared Caret Security Application Service (Phase 4)
+#
+# Implements Plan Section 14.1:
+#   - One application service consumed uniformly by Caret GUI, TUI, CLI, and A2UI
+#   - Commands: login, unlock, inspect, approve_intent, revoke, connect
+#   - Renders redacted display-only projections; stale saved metadata never
+#     substitutes for live store verification
+#   - A2UI receives concrete approval prompts (host, action, workspace, scope)
+#     and submits an approval intent to the authority; the UI CANNOT mint grants locally.
+
+use std.common.contracts.security.authority_v1.{
+    AuthorizationDenialV1,
+    ExecutionPermitV1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.workload.admission_v1.{
+    GatewayCallerProofV1,
+    WorkloadExecutionIntentV1,
+    admit_workload_execution
+}
+
+pub enum CaretSurfaceKind:
+    Gui
+    Tui
+    Cli
+    A2ui
+
+impl CaretSurfaceKind:
+    pub fn to_text() -> text:
+        match self:
+            Gui: "gui"
+            Tui: "tui"
+            Cli: "cli"
+            A2ui: "a2ui"
+
+pub struct CaretSecurityProjectionV1:
+    surface: text
+    realm: text
+    principal_id: text
+    device_id: text
+    session_id: text
+    session_active: bool
+    achieved_assurance: text
+    hardware_nonexportable: bool
+    lease_target: text
+    lease_scope: text
+    expires_at_ms: i64
+    required_action: text
+    redacted_session_fingerprint: text
+
+pub struct A2uiApprovalPromptV1:
+    approval_intent_id: text
+    action_id: text
+    host: text
+    action: text
+    workspace: text
+    scope: text
+    requires_user_confirmation: bool
+    can_mint_grant_locally: bool
+
+pub struct CaretApprovalIntentV1:
+    intent_id: text
+    session_id: text
+    host: text
+    action: text
+    workspace: text
+    scope: text
+    submitted_at_ms: i64
+
+pub class CaretSecurityServiceV1:
+    locked: bool
+
+    pub static fn new() -> CaretSecurityServiceV1:
+        CaretSecurityServiceV1(locked: false)
+
+    pub me lock():
+        self.locked = true
+
+    pub me unlock(store: AuthorityStoreV1, session_id: text, expected_gen: i64, now_ms: i64) -> Result<CaretSecurityProjectionV1, text>:
+        if not store.sessions.contains_key(session_id):
+            return Err("cannot unlock: unknown session")
+        val sess = store.sessions[session_id]
+        if not sess.is_active_at(now_ms, expected_gen, store.policy_revision):
+            return Err("cannot unlock: session revoked or expired; reauthenticate required")
+        self.locked = false
+        Ok(self.inspect(store, session_id, expected_gen, CaretSurfaceKind.Gui, now_ms))
+
+    pub fn login(
+        mut store: AuthorityStoreV1,
+        principal_id: text,
+        device_id: text,
+        assurance: text,
+        surface: CaretSurfaceKind,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<CaretSecurityProjectionV1, text>:
+        store.register_principal(principal_id)
+        val sess = store.create_session(principal_id, device_id, assurance, now_ms, ttl_ms)?
+        val fp = sha256_text(sess.session_id.value + "|" + sess.principal.value).substring(0, 12)
+        Ok(CaretSecurityProjectionV1(
+            surface: surface.to_text(),
+            realm: sess.realm.value,
+            principal_id: sess.principal.value,
+            device_id: sess.device_id.value,
+            session_id: sess.session_id.value,
+            session_active: true,
+            achieved_assurance: assurance,
+            hardware_nonexportable: assurance.contains("hardware"),
+            lease_target: "none",
+            lease_scope: "session.authenticated",
+            expires_at_ms: sess.expires_at_ms,
+            required_action: "none",
+            redacted_session_fingerprint: "sess-" + fp
+        ))
+
+    # Live authority inspection: saved UI state cannot override expired/revoked truth.
+    pub fn inspect(
+        store: AuthorityStoreV1,
+        session_id: text,
+        expected_gen: i64,
+        surface: CaretSurfaceKind,
+        now_ms: i64
+    ) -> CaretSecurityProjectionV1:
+        if not store.sessions.contains_key(session_id):
+            return CaretSecurityProjectionV1(
+                surface: surface.to_text(),
+                realm: store.realm,
+                principal_id: "",
+                device_id: "",
+                session_id: session_id,
+                session_active: false,
+                achieved_assurance: "none",
+                hardware_nonexportable: false,
+                lease_target: "none",
+                lease_scope: "none",
+                expires_at_ms: 0,
+                required_action: "login",
+                redacted_session_fingerprint: "none"
+            )
+        val sess = store.sessions[session_id]
+        val active = (not self.locked) and sess.is_active_at(now_ms, expected_gen, store.policy_revision)
+        val req_action = if self.locked:
+            "unlock"
+        else if active:
+            "none"
+        else:
+            "reauthenticate"
+        val fp = sha256_text(sess.session_id.value + "|" + sess.principal.value).substring(0, 12)
+        CaretSecurityProjectionV1(
+            surface: surface.to_text(),
+            realm: sess.realm.value,
+            principal_id: sess.principal.value,
+            device_id: sess.device_id.value,
+            session_id: sess.session_id.value,
+            session_active: active,
+            achieved_assurance: sess.assurance,
+            hardware_nonexportable: sess.assurance.contains("hardware"),
+            lease_target: if active: "authority.ready" else: "none",
+            lease_scope: if active: "session.authenticated" else: "none",
+            expires_at_ms: sess.expires_at_ms,
+            required_action: req_action,
+            redacted_session_fingerprint: "sess-" + fp
+        )
+
+    pub fn build_approval_prompt(
+        action_id: text,
+        host: text,
+        action: text,
+        workspace: text,
+        scope: text
+    ) -> Result<A2uiApprovalPromptV1, text>:
+        if host == "" or action == "" or workspace == "" or scope == "":
+            return Err("A2UI approval prompt requires concrete host, action, workspace, and scope")
+        val intent_id = "intent-" + sha256_text("{action_id}|{host}|{action}|{workspace}|{scope}").substring(0, 12)
+        Ok(A2uiApprovalPromptV1(
+            approval_intent_id: intent_id,
+            action_id: action_id,
+            host: host,
+            action: action,
+            workspace: workspace,
+            scope: scope,
+            requires_user_confirmation: true,
+            can_mint_grant_locally: false
+        ))
+
+    # Submits user approval intent; NEVER mints an ExecutionPermitV1 locally.
+    pub fn approve_intent(
+        store: AuthorityStoreV1,
+        session_id: text,
+        expected_gen: i64,
+        prompt: A2uiApprovalPromptV1,
+        user_confirmed: bool,
+        now_ms: i64
+    ) -> Result<CaretApprovalIntentV1, text>:
+        if self.locked:
+            return Err("security service is locked")
+        if not user_confirmed:
+            return Err("user confirmation required for privileged operation")
+        if prompt.can_mint_grant_locally:
+            return Err("UI components cannot mint local execution permits")
+        val proj = self.inspect(store, session_id, expected_gen, CaretSurfaceKind.A2ui, now_ms)
+        if not proj.session_active:
+            return Err("cannot approve intent: no live authenticated session")
+        Ok(CaretApprovalIntentV1(
+            intent_id: prompt.approval_intent_id,
+            session_id: session_id,
+            host: prompt.host,
+            action: prompt.action,
+            workspace: prompt.workspace,
+            scope: prompt.scope,
+            submitted_at_ms: now_ms
+        ))
+
+    pub fn revoke(mut store: AuthorityStoreV1, session_id: text) -> bool:
+        store.revoke_session(session_id)
+
+    # Connect routes through authority workload admission; returns authority-issued permit.
+    pub fn connect(
+        mut store: AuthorityStoreV1,
+        session_id: text,
+        expected_gen: i64,
+        approval: CaretApprovalIntentV1,
+        operation_id: text,
+        expected_host_audience: text,
+        allowed_operations: [text],
+        now_ms: i64
+    ) -> Result<ExecutionPermitV1, AuthorizationDenialV1>:
+        if self.locked:
+            return Err(AuthorizationDenialV1(
+                code: "LOCKED",
+                reason: "Caret security service is locked",
+                operation: approval.action,
+                resource: approval.workspace,
+                policy_revision: store.policy_revision
+            ))
+        if not store.sessions.contains_key(session_id):
+            return Err(AuthorizationDenialV1(
+                code: "NO_SESSION",
+                reason: "unknown session",
+                operation: approval.action,
+                resource: approval.workspace,
+                policy_revision: store.policy_revision
+            ))
+        val sess = store.sessions[session_id]
+        val caller = GatewayCallerProofV1.VerifiedBffDelegation(
+            bff_id: "caret.service",
+            user_principal: sess.principal.value,
+            delegation_sig: approval.intent_id,
+            session_id: session_id,
+            session_gen: expected_gen
+        )
+        val intent = WorkloadExecutionIntentV1(
+            operation_id: operation_id,
+            host_audience: approval.host,
+            workspace_root: approval.workspace,
+            environment_digest: "",
+            operation: approval.action,
+            is_agent_workload: false,
+            may_outlive_session: false,
+            max_lease_ms: 900000
+        )
+        admit_workload_execution(
+            store,
+            caller,
+            intent,
+            expected_host_audience,
+            "",
+            allowed_operations,
+            now_ms
+        )

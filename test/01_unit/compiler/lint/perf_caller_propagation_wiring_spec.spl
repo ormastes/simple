@@ -1,0 +1,729 @@
+"""
+## Purpose and audience
+Executable spec of the caller-propagation wiring in `lint --profile=perf`, for
+the maintainers of `src/compiler/35.semantics/perf` and of the perf lint rule.
+It pins four behaviours: a linear helper called inside a loop is reported at
+the caller as `PERF-COST-001` with its cause chain; a second analysis of the
+same file reuses every function the edit did not touch; a perf profile adds
+findings to the default run instead of replacing them; and `PERF-STYLE-001` is
+a hint, not a warning.
+## Operator workflow
+Run: <seed> run test/01_unit/compiler/lint/perf_caller_propagation_wiring_spec.spl
+Each scenario feeds real Simple source text through the same parse, HIR
+lowering and analysis the linter runs. The `pw_*` helpers hold that source.
+The plan's own example (`count_matches` called from `count_for_all`) is the
+main fixture; the reuse scenarios analyse it twice under one file path.
+## Compatibility and limitations
+Reuse is held in memory for the life of the process. The command-line linter
+analyses one file per process, so reuse cannot be observed across two CLI
+runs; it is observed here by calling the analysis twice. The lint-time HIR
+does not resolve `result.push(...)`, so the reported bound keeps an
+`unknown(unresolved_method_push)` term next to the `keys.length*records.length`
+term. Functions that share a name inside one file take no part in propagation.
+## Verification guidance and troubleshooting
+A missing `PERF-COST-001` means the call was not lowered to a callee node or
+the callee's bound was not substituted. A `PERF-COST-001` in the
+unmodeled-argument scenario means a callee parameter name leaked into the
+caller. A wrong reused or recomputed list means the per-function identity or
+the callee-digest invalidation changed. A `warning[PERF-STYLE-001]` label
+means the hint flag was dropped on the way to the printed line.
+"""
+# Lifecycle: doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @cover src/compiler/35.semantics/perf/perf_hir_pipeline_v1.spl
+# @cover src/compiler/35.semantics/perf/cost_summary_v1.spl
+# @cover src/compiler/90.tools/lint/rules/perf_analysis_rule.spl
+# @cover src/compiler/90.tools/lint/_LintMain/rule_cost_tier.spl
+# @manual_section: perf-caller-propagation-wiring
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.hir.hir_definitions.{HirBlock, HirCallArg, HirExpr, HirExprKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, CollectionOperationSummary,
+    HirPerfReceiverKind, HirPerfOperationKind, HirPerfCostClass,
+    HirPerfCardinality, HirPerfEnumerationClass, HirPerfAllocationClass,
+    HirPerfEffectFacts
+}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfFindingRecordV1, PerfResourceDimension
+}
+use compiler.semantics.perf.cost_summary_v1.{
+    PerfSummarizerConfigV1, default_perf_summarizer_config_v1, find_resource_bound_v1,
+    summarize_hir_function_v1
+}
+use compiler.semantics.perf.perf_hir_pipeline_v1.{
+    HirPerfModuleFunctionV1, HirPerfModuleRequestV1, HirPerfModuleResultV1,
+    HirPerfModuleSnapshotV1, run_hir_perf_module_propagation_v1
+}
+use compiler.tools.lint.main.{LintConfig, LintLevel, Linter, PerfLintProfile, lint_cli_source}
+use compiler.tools.lint._LintMain.rule_cost_tier.{lint_apply_perf_profile}
+use compiler.tools.lint.rules.perf_analysis_rule.{
+    clear_perf_module_snapshots_v1, collect_perf_profile_findings_v1,
+    perf_last_module_recomputed_ids_v1, perf_last_module_reused_ids_v1, perf_module_context_text_v1
+}
+use compiler.tools.lint.rules.perf_hir_lint_verifier_v1.{default_perf_lint_registry_v1}
+
+fn pw_helper_src() -> text:
+    [
+        "fn count_matches(records: [i64], key: i64) -> i64:",
+        "    var count = 0",
+        "    for record in records:",
+        "        if record == key:",
+        "            count = count + 1",
+        "    count",
+        ""
+    ].join("\n")
+
+fn pw_constant_helper_src() -> text:
+    [
+        "fn count_matches(records: [i64], key: i64) -> i64:",
+        "    key + 1",
+        ""
+    ].join("\n")
+
+fn pw_caller_src() -> text:
+    [
+        "fn count_for_all(keys: [i64], records: [i64]) -> [i64]:",
+        "    var result: [i64] = []",
+        "    for key in keys:",
+        "        result.push(count_matches(records, key))",
+        "    result",
+        ""
+    ].join("\n")
+
+fn pw_unrelated_src(step_value: text) -> text:
+    [
+        "fn unrelated(n: i64) -> i64:",
+        "    n + " + step_value,
+        ""
+    ].join("\n")
+
+fn pw_flagship_src() -> text:
+    pw_helper_src() + "\n" + pw_caller_src() + "\n" + pw_unrelated_src("1")
+
+fn pw_codes_for(findings: [PerfFindingRecordV1], function_id: text) -> [text]:
+    var codes: [text] = []
+    for f in findings:
+        if f.function_id == function_id:
+            codes.push(f.rule_code)
+    codes
+
+fn pw_cost_finding(findings: [PerfFindingRecordV1]) -> Option<PerfFindingRecordV1>:
+    for f in findings:
+        if f.rule_code == "PERF-COST-001" and f.function_id == "count_for_all":
+            return Some(f)
+    None
+
+fn pw_cause_line(finding: PerfFindingRecordV1, role: text) -> i64:
+    for rel in finding.related_locations:
+        if rel.role == role:
+            return rel.span.line
+    0
+
+fn pw_module_functions(path: text, src: text) -> [HirPerfModuleFunctionV1]:
+    val parsed = parse_and_build_module(src, path)
+    var lowering = HirLowering.with_filename(path)
+    val hir_mod = lowering.lower_module(parsed)
+    var out: [HirPerfModuleFunctionV1] = []
+    for fn_hir in hir_mod.functions.values():
+        out.push(HirPerfModuleFunctionV1(
+            function: fn_hir, source_text: src.slice(fn_hir.span.start, fn_hir.span.end).trim()))
+    out
+
+# HIR symbol id to name for `src`, built the way the lint rule builds it.
+fn pw_known_symbols(path: text, src: text) -> Dict<i64, text>:
+    val parsed = parse_and_build_module(src, path)
+    var lowering = HirLowering.with_filename(path)
+    val hir_mod = lowering.lower_module(parsed)
+    var names: Dict<i64, text> = {}
+    for sym in hir_mod.symbols.symbols.values():
+        names[sym.id.id] = sym.name
+    for fn_hir in hir_mod.functions.values():
+        if not fn_hir.is_extern:
+            names[fn_hir.symbol.id] = fn_hir.name
+    names
+
+fn pw_propagate(
+    src: text, config: PerfSummarizerConfigV1, previous: Option<HirPerfModuleSnapshotV1>
+) -> HirPerfModuleResultV1:
+    run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
+        file: "pw_module.spl",
+        functions: pw_module_functions("pw_module.spl", src),
+        registry: default_perf_lint_registry_v1(),
+        known_symbols: pw_known_symbols("pw_module.spl", src), context_text: perf_module_context_text_v1(src),
+        library_implementation_identity: "stdlib-perf-v1",
+        summarizer_config: config,
+        analysis_profile: "T2",
+        previous: previous
+    ))
+
+fn pw_work_bound(result: HirPerfModuleResultV1, function_id: text) -> text:
+    val summaries = result.snapshot.propagation.summaries
+    if not summaries.contains_key(function_id):
+        return "<no summary>"
+    match find_resource_bound_v1(summaries[function_id], PerfResourceDimension.Work):
+        case Some(bound): bound.rendered_expression
+        case None: "<no work bound>"
+describe "caller cost propagation in the perf lint profile":
+    it "reports the helper scan repeated by the caller loop, with its cause chain":
+        # @req REQ-PA-C07
+        # @capture(statistics): rule codes, bound text and the four cause lines of the finding
+        step("Analyse count_matches called from count_for_all under the perf profile")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pw_flagship.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val cost_opt = pw_cost_finding(findings)
+        expect(cost_opt.?).to_equal(true)
+        val cost = cost_opt.unwrap()
+        expect(cost.message).to_contain("keys.length*records.length")
+        step("Read the cause chain from the related locations")
+        expect(pw_cause_line(cost, "outer_traversal")).to_equal(10)  # oracle: `for key in keys:` is line 10 of the fixture
+        expect(pw_cause_line(cost, "amplified_call")).to_equal(11)  # oracle: the count_matches call is line 11
+        expect(pw_cause_line(cost, "outer_loop")).to_equal(3)  # oracle: the helper's own loop is line 3
+        expect(pw_cause_line(cost, "function_summary")).to_equal(1)  # oracle: the helper is declared on line 1
+        expect(pw_codes_for(findings, "count_matches").contains("PERF-COST-001")).to_equal(false)
+
+    it "does not run caller propagation under the fast profile":
+        # @req REQ-PA-C07
+        # @capture(statistics): presence of the cost finding and the recomputed list
+        step("Analyse the same source under perf-fast")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pw_flagship.spl", pw_flagship_src(), PerfLintProfile.PerfFast)
+        expect(pw_cost_finding(findings).?).to_equal(false)
+        expect(perf_last_module_recomputed_ids_v1().len()).to_equal(0)  # oracle: T1 never builds the module call graph
+
+    it "gives no confirmed finding when the argument size is not modeled":
+        # @req REQ-PA-C07
+        # @capture(statistics): caller rule codes and the caller's work bound text
+        step("Call the helper with a field access while the caller has its own records parameter")
+        val src = [
+            "struct Box:",
+            "    items: [i64]",
+            "",
+            pw_helper_src(),
+            "fn caller(keys: [i64], records: [i64], box: Box) -> i64:",
+            "    var total = 0",
+            "    for key in keys:",
+            "        total = total + count_matches(box.items, key)",
+            "    total",
+            ""
+        ].join("\n")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pw_leak.spl", src, PerfLintProfile.Perf)
+        expect(pw_codes_for(findings, "caller").contains("PERF-COST-001")).to_equal(false)
+        val bound = pw_work_bound(pw_propagate(src, default_perf_summarizer_config_v1(), None), "caller")
+        expect(bound).to_contain("unknown(unmodeled_collection_expr)")
+        expect(bound.contains("records.length")).to_equal(false)
+
+describe "reuse of unchanged function summaries on a second analysis":
+    it "computes every function on the first analysis of a file":
+        # @req REQ-PA-I04
+        # @capture(statistics): reused and recomputed function lists
+        step("Analyse a file that has no stored snapshot")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_reuse.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1().len()).to_equal(0)  # oracle: nothing is stored before the first run
+        expect(perf_last_module_recomputed_ids_v1().len()).to_equal(3)  # oracle: the fixture declares three functions
+
+    it "reuses the helper and the caller when an unrelated function is edited":
+        # @req REQ-PA-I04
+        # @capture(statistics): reused and recomputed function lists after the edit
+        step("Analyse, change only the body of unrelated, analyse again")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_reuse.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val edited = pw_helper_src() + "\n" + pw_caller_src() + "\n" + pw_unrelated_src("2")
+        val second = collect_perf_profile_findings_v1("pw_reuse.spl", edited, PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_equal(["unrelated"])
+        expect(perf_last_module_reused_ids_v1()).to_contain("count_matches")
+        expect(perf_last_module_reused_ids_v1()).to_contain("count_for_all")
+        expect(pw_cost_finding(second).?).to_equal(true)
+
+    it "recomputes the caller when the helper's cost changes":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed list and presence of the cost finding
+        step("Analyse, replace the helper's loop with constant work, analyse again")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_reuse.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val edited = pw_constant_helper_src() + "\n" + pw_caller_src() + "\n" + pw_unrelated_src("1")
+        val second = collect_perf_profile_findings_v1("pw_reuse.spl", edited, PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_matches")
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
+        expect(pw_cost_finding(second).?).to_equal(false)
+
+    it "recomputes the caller when its callee is deleted":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed list and presence of the cost finding
+        step("Analyse, delete the helper, analyse again")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_gone.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val edited = pw_caller_src() + "\n" + pw_unrelated_src("1")
+        val second = collect_perf_profile_findings_v1("pw_gone.spl", edited, PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
+        expect(pw_cost_finding(second).?).to_equal(false)
+
+    it "recomputes every function when a struct field or an alias changes":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed lists after each declaration edit
+        step("Analyse the flagship file under a struct and an alias, change the field type, analyse again")
+        clear_perf_module_snapshots_v1()
+        val decls_a = "struct Box:\n    items: [i64]\n\nalias Ids = [i64]\n\n"
+        val decls_b = "struct Box:\n    items: [text]\n\nalias Ids = [i64]\n\n"
+        val decls_c = "struct Box:\n    items: [text]\n\nalias Ids = [text]\n\n"
+        val _first = collect_perf_profile_findings_v1("pw_decl.spl", decls_a + pw_flagship_src(), PerfLintProfile.Perf)
+        val _second = collect_perf_profile_findings_v1("pw_decl.spl", decls_b + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal([])
+        step("Change only the alias target and analyse again")
+        val _third = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal([])
+        step("Analyse the same text once more: nothing changed, so everything is reused")
+        val _fourth = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1()).to_contain("count_for_all")
+
+    it "moves the reported lines when text is inserted above reused functions":
+        # @req REQ-PA-I04
+        # @capture(statistics): reused count and the shifted finding and cause lines
+        step("Analyse, insert two comment lines at the top of the file, analyse again")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_reuse.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val shifted_src = "# note one\n# note two\n" + pw_flagship_src()
+        val second = collect_perf_profile_findings_v1("pw_reuse.spl", shifted_src, PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1().len()).to_equal(3)  # oracle: no function text changed
+        val cost = pw_cost_finding(second).unwrap()
+        expect(cost.primary_span.line).to_equal(10)  # oracle: count_for_all moved from line 8 to line 10
+        expect(pw_cause_line(cost, "amplified_call")).to_equal(13)  # oracle: the call moved from line 11 to line 13
+        expect(pw_cause_line(cost, "outer_loop")).to_equal(5)  # oracle: the helper loop moved from line 3 to line 5
+
+    it "recomputes everything when the function identity cannot be formed":
+        # @req REQ-PA-I03
+        # @capture(statistics): reused list of a second run whose analyzer version is empty
+        step("Run propagation twice with an empty analyzer version")
+        var config = default_perf_summarizer_config_v1()
+        config.analyzer_version = ""
+        val first = pw_propagate(pw_flagship_src(), config, None)
+        val second = pw_propagate(pw_flagship_src(), config, Some(first.snapshot))
+        expect(second.reused_ids.len()).to_equal(0)  # oracle: an invalid key never matches a stored key
+        expect(second.recomputed_ids.len()).to_equal(3)  # oracle: all three functions are evaluated again
+
+    it "invalidates stored summaries when the analysis model version changes":
+        # @req REQ-PA-I03
+        # @capture(statistics): reused list of a second run under a different model version
+        step("Run propagation, then run it again with another model version")
+        val first = pw_propagate(pw_flagship_src(), default_perf_summarizer_config_v1(), None)
+        var next_config = default_perf_summarizer_config_v1()
+        next_config.model_version = "perf-model-v2"
+        val second = pw_propagate(pw_flagship_src(), next_config, Some(first.snapshot))
+        expect(second.reused_ids.len()).to_equal(0)  # oracle: the model version is part of every function key
+
+describe "call shapes lowered for caller propagation":
+    it "binds a named argument to the formal it names":
+        # @req REQ-PA-C07
+        # @capture(statistics): the caller's work bound text
+        step("Call the helper with its arguments named and reordered")
+        val src = pw_helper_src() + "\n" + [
+            "fn named_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    var total = 0",
+            "    for key in keys:",
+            "        total = total + count_matches(key: key, records: rows)",
+            "    total",
+            ""
+        ].join("\n")
+        val bound = pw_work_bound(pw_propagate(src, default_perf_summarizer_config_v1(), None), "named_caller")
+        expect(bound).to_contain("rows.length")
+        expect(bound.contains("records.length")).to_equal(false)
+
+    it "charges a call made in an if condition and in a return value":
+        # @req REQ-PA-C07
+        # @capture(statistics): work bounds of the two callers
+        step("Call the helper from a loop's if condition and from a return inside a loop")
+        val src = pw_helper_src() + "\n" + [
+            "fn cond_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    var hits = 0",
+            "    for key in keys:",
+            "        if count_matches(rows, key) > 0:",
+            "            hits = hits + 1",
+            "    hits",
+            "",
+            "fn return_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    for key in keys:",
+            "        return count_matches(rows, key)",
+            "    0",
+            ""
+        ].join("\n")
+        val result = pw_propagate(src, default_perf_summarizer_config_v1(), None)
+        expect(pw_work_bound(result, "cond_caller")).to_contain("rows.length")
+        expect(pw_work_bound(result, "return_caller")).to_contain("rows.length")
+
+    it "charges a call nested in another call's argument":
+        # @req REQ-PA-C07
+        # @capture(statistics): the caller's work bound text
+        step("Pass one helper call as the argument of another function call")
+        val src = pw_helper_src() + "\n" + [
+            "fn bump(n: i64) -> i64:",
+            "    n + 1",
+            "",
+            "fn nested_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    var total = 0",
+            "    for key in keys:",
+            "        total = bump(count_matches(rows, key))",
+            "    total",
+            ""
+        ].join("\n")
+        val bound = pw_work_bound(pw_propagate(src, default_perf_summarizer_config_v1(), None), "nested_caller")
+        expect(bound).to_contain("rows.length")
+
+    it "marks an argument the call does not supply as unknown":
+        # @req REQ-PA-C07
+        # @capture(statistics): the caller's work bound text
+        step("Call a helper that has a defaulted collection parameter without passing it")
+        val src = [
+            "fn scan_default(key: i64, records: [i64] = []) -> i64:",
+            "    var count = 0",
+            "    for record in records:",
+            "        if record == key:",
+            "            count = count + 1",
+            "    count",
+            "",
+            "fn default_caller(keys: [i64], records: [i64]) -> i64:",
+            "    var total = 0",
+            "    for key in keys:",
+            "        total = total + scan_default(key)",
+            "    total",
+            ""
+        ].join("\n")
+        val bound = pw_work_bound(pw_propagate(src, default_perf_summarizer_config_v1(), None), "default_caller")
+        expect(bound).to_contain("unknown(unbound_argument_records)")
+        expect(bound.contains("records.length")).to_equal(false)
+
+    it "reports a recursive function as unknown instead of a bound":
+        # @req REQ-PA-C14
+        # @capture(statistics): the recursive group and the function's work bound text
+        step("Analyse a function that calls itself")
+        val src = [
+            "fn walk(items: [i64], depth: i64) -> i64:",
+            "    if depth > 0:",
+            "        return walk(items, depth - 1)",
+            "    0",
+            ""
+        ].join("\n")
+        val result = pw_propagate(src, default_perf_summarizer_config_v1(), None)
+        expect(result.snapshot.propagation.recursive_sccs.len()).to_equal(1)  # oracle: walk is the only cycle
+        expect(pw_work_bound(result, "walk")).to_contain("unknown(recursive_scc)")
+
+    it "leaves functions that share a name out of propagation":
+        # @req REQ-PA-C07
+        # @capture(statistics): summary presence for the duplicated and the unique name
+        step("Submit the same function twice next to a unique one")
+        val fns = pw_module_functions("pw_module.spl", pw_flagship_src())
+        var doubled: [HirPerfModuleFunctionV1] = []
+        for mf in fns:
+            doubled.push(mf)
+            if mf.function.name == "count_matches":
+                doubled.push(mf)
+        val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
+            file: "pw_module.spl", functions: doubled,
+            registry: default_perf_lint_registry_v1(), known_symbols: {}, context_text: "",
+            library_implementation_identity: "stdlib-perf-v1",
+            summarizer_config: default_perf_summarizer_config_v1(),
+            analysis_profile: "T2", previous: None))
+        expect(result.snapshot.propagation.summaries.contains_key("count_matches")).to_equal(false)
+        expect(result.snapshot.propagation.summaries.contains_key("unrelated")).to_equal(true)
+        expect(pw_work_bound(result, "count_for_all").contains("records.length")).to_equal(false)
+
+describe "perf profile output next to the default lint":
+    it "prints the style finding as a hint and the cost finding as a warning":
+        # @req REQ-PA-9-2
+        # @capture(artifact): the printed diagnostic lines for both findings
+        step("Lint a map-shaped loop and the helper call under the perf profile")
+        val src = pw_flagship_src() + "\n" + [
+            "fn double_all(items: [i64]) -> [i64]:",
+            "    var doubled: [i64] = []",
+            "    for item in items:",
+            "        doubled.push(item * 2)",
+            "    doubled",
+            ""
+        ].join("\n")
+        clear_perf_module_snapshots_v1()
+        val linter = Linter.new(false)
+        lint_apply_perf_profile(linter.config, PerfLintProfile.Perf)
+        var style_line = ""
+        var cost_line = ""
+        var cost_evidence: [text] = []
+        for r in lint_cli_source(linter, "pw_hint.spl", src):
+            if r.lint.code == "PERF-STYLE-001":
+                style_line = r.format()
+                expect(r.lint.is_hint).to_equal(true)
+            if r.lint.code == "PERF-COST-001":
+                cost_line = r.format()
+                cost_evidence = r.lint.evidence
+                expect(r.lint.is_hint).to_equal(false)
+        expect(style_line).to_contain("hint[PERF-STYLE-001]")
+        expect(cost_line).to_contain("warning[PERF-COST-001]")
+        expect(cost_evidence).to_contain("cause=amplified_call@11: per-iteration linear scan in count_matches")
+
+    it "keeps the default rules switched on under perf and perf-deep":
+        # @req REQ-PA-11-3
+        # @capture(statistics): rule levels before and after the profile is applied
+        step("Apply each perf profile to a default configuration")
+        val base = Linter.new(false)
+        val default_level = base.config.get_level("collection_performance")
+        val perf = Linter.new(false)
+        lint_apply_perf_profile(perf.config, PerfLintProfile.Perf)
+        val deep = Linter.new(false)
+        lint_apply_perf_profile(deep.config, PerfLintProfile.PerfDeep)
+        expect(default_level == LintLevel.Allow).to_equal(false)
+        expect(perf.config.get_level("collection_performance") == default_level).to_equal(true)
+        expect(deep.config.get_level("collection_performance") == default_level).to_equal(true)
+        expect(perf.config.get_level("perf_repeated_scan_cost") == LintLevel.Warn).to_equal(true)
+        expect(perf.config.get_level("perf_fix_blocked_precondition") == LintLevel.Allow).to_equal(true)
+
+    it "prints the default collection findings together with the perf findings":
+        # @req REQ-PA-11-3
+        # @capture(statistics): the rule codes one perf-profile run emits
+        step("Lint a loop that concatenates an array and a string under the perf profile")
+        val src = [
+            "fn build(items: [i64]) -> [i64]:",
+            "    var out: [i64] = []",
+            "    var s = \"\"",
+            "    for x in items:",
+            "        out = out + [x]",
+            "        s = s + \"a\"",
+            "    out",
+            ""
+        ].join("\n") + "\n" + pw_flagship_src()
+        clear_perf_module_snapshots_v1()
+        val linter = Linter.new(false)
+        lint_apply_perf_profile(linter.config, PerfLintProfile.Perf)
+        var codes: [text] = []
+        for r in lint_cli_source(linter, "pw_additive.spl", src):
+            codes.push(r.lint.code)
+        expect(codes).to_contain("COLL001")
+        expect(codes).to_contain("COLL006")
+        expect(codes).to_contain("PERF-COST-001")
+
+    it "turns the compositional perf rules off under the fast profile":
+        # @req REQ-PA-11-3
+        # @capture(statistics): levels of one T1 and one T2 perf rule
+        step("Apply perf-fast to a default configuration")
+        val fast = Linter.new(false)
+        lint_apply_perf_profile(fast.config, PerfLintProfile.PerfFast)
+        expect(fast.config.get_level("perf_repeated_scan_cost") == LintLevel.Allow).to_equal(true)
+        expect(fast.config.get_level("perf_loop_idiom_style") == LintLevel.Warn).to_equal(true)
+
+# ---------------------------------------------------------------------------
+# Hand-built bodies. The lint-time lowering never produces a plain `If` node
+# and never resolves a method to a registry row, so these two shapes are built
+# directly and placed in the body of a function lowered from real source.
+# ---------------------------------------------------------------------------
+
+fn pw_array_type() -> HirType:
+    HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Int(64, true), span: Span.new(0, 0, 1, 1)), None), span: Span.new(0, 0, 1, 1))
+
+fn pw_int_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: Span.new(0, 0, 1, 1))
+
+fn pw_node(kind: HirExprKind, type_: HirType) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: type_, span: Span.new(0, 0, 1, 1))
+
+fn pw_var(symbol_id: i64, name: text, type_: HirType) -> HirExpr:
+    pw_node(HirExprKind.NamedVar(SymbolId(id: symbol_id), name), type_)
+
+fn pw_arg(value: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: value, span: Span.new(0, 0, 1, 1))
+
+fn pw_empty_block() -> HirBlock:
+    HirBlock(stmts: [], has: false, value: pw_node(HirExprKind.UnitLit, pw_int_type()), span: Span.new(0, 0, 1, 1))
+
+fn pw_tail_block(tail: HirExpr) -> HirBlock:
+    HirBlock(stmts: [], has: true, value: tail, span: Span.new(0, 0, 1, 1))
+
+# The flagship functions, with the body of `unrelated` replaced by `tail`.
+fn pw_functions_with_body(tail: HirExpr) -> [HirPerfModuleFunctionV1]:
+    var out: [HirPerfModuleFunctionV1] = []
+    for mf in pw_module_functions("pw_module.spl", pw_flagship_src()):
+        if mf.function.name == "unrelated":
+            var replaced = mf.function
+            replaced.body = pw_tail_block(tail)
+            out.push(HirPerfModuleFunctionV1(function: replaced, source_text: mf.source_text))
+        else:
+            out.push(mf)
+    out
+
+fn pw_bound_with_body(tail: HirExpr, registry: CollectionOperationRegistry) -> text:
+    val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
+        file: "pw_module.spl", functions: pw_functions_with_body(tail),
+        registry: registry, known_symbols: {}, context_text: "", library_implementation_identity: "pw-registry",
+        summarizer_config: default_perf_summarizer_config_v1(),
+        analysis_profile: "T2", previous: None))
+    pw_work_bound(result, "unrelated")
+
+fn pw_contains_row(symbol_id: i64, argument_count: i64) -> CollectionOperationSummary:
+    CollectionOperationSummary(
+        symbol_id: symbol_id, stable_name: "Array.contains",
+        operation: HirPerfOperationKind.ContainsLookup,
+        cost: HirPerfCostClass.LinearReceiver,
+        output_cardinality: HirPerfCardinality.Exact(1),
+        enumeration: HirPerfEnumerationClass.Once,
+        expected_receiver: HirPerfReceiverKind.Array,
+        signature_fingerprint: "Array<i64>.contains(i64)->bool",
+        explicit_argument_count: argument_count,
+        effects: HirPerfEffectFacts(
+            reads: true, writes: false, allocates: false, throws: false,
+            suspends: false, observable: false, unknown: false),
+        allocation: HirPerfAllocationClass.None,
+        preserves_order: true, materializes: false,
+        metadata_version: "pw-registry", provenance: "pw-fixture",
+        evidence_receipt: "pw-receipt")
+
+fn pw_registry(symbol_id: i64, argument_count: i64) -> CollectionOperationRegistry:
+    var registry = CollectionOperationRegistry.new("pw-registry")
+    registry.register(pw_contains_row(symbol_id, argument_count))
+    registry
+
+fn pw_contains_call(receiver_type: HirType) -> HirExpr:
+    pw_node(HirExprKind.MethodCall(
+        pw_var(900, "pool", receiver_type), "contains",
+        [pw_arg(pw_var(901, "needle", pw_int_type()))],
+        MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: 300))), pw_int_type())
+
+fn pw_helper_call() -> HirExpr:
+    pw_node(HirExprKind.Call(
+        pw_var(902, "count_matches", pw_int_type()),
+        [pw_arg(pw_var(903, "pool", pw_array_type())), pw_arg(pw_var(901, "needle", pw_int_type()))],
+        []), pw_int_type())
+
+describe "remaining lowering shapes for caller propagation":
+    it "lowers fixed loops, else branches, callbacks and a bare return":
+        # @req REQ-PA-C07
+        # @capture(statistics): work bounds and the callback parameter list
+        step("Analyse functions that use a literal loop, if and else, a callback parameter and a bare return")
+        val src = [
+            "fn shapes(items: [i64], flag: bool, f: fn(i64) -> i64) -> i64:",
+            "    var total = 0",
+            "    for i in [1, 2, 3]:",
+            "        total = total + i",
+            "    if flag:",
+            "        total = total + 1",
+            "    else:",
+            "        total = total - 1",
+            "    for item in items:",
+            "        total = total + f(item)",
+            "    total",
+            "",
+            "fn stop_early(items: [i64], flag: bool):",
+            "    for item in items:",
+            "        if flag:",
+            "            return",
+            ""
+        ].join("\n")
+        val result = pw_propagate(src, default_perf_summarizer_config_v1(), None)
+        expect(pw_work_bound(result, "shapes")).to_contain("items.length")
+        expect(pw_work_bound(result, "stop_early")).to_contain("items.length")
+        val shapes = result.snapshot.propagation.summaries["shapes"]
+        expect(shapes.callback_cost_parameters).to_equal(["f"])
+
+    it "ignores arguments beyond the parameter list of the helper":
+        # @req REQ-PA-C07
+        # @capture(statistics): the caller work bound text
+        step("Call the two-parameter helper with three arguments")
+        val src = pw_helper_src() + "\n" + [
+            "fn extra_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    var total = 0",
+            "    for key in keys:",
+            "        total = total + count_matches(rows, key, 1)",
+            "    total",
+            ""
+        ].join("\n")
+        val bound = pw_work_bound(pw_propagate(src, default_perf_summarizer_config_v1(), None), "extra_caller")
+        expect(bound).to_contain("rows.length")
+
+    it "keeps a call a unit step when one function is summarized alone":
+        # @req REQ-PA-C07
+        # @capture(statistics): work bound of each caller summarized without its helper
+        step("Summarize each caller on its own, with no helper summaries")
+        val src = pw_helper_src() + "\n" + [
+            "fn cond_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    var hits = 0",
+            "    for key in keys:",
+            "        if count_matches(rows, key) > 0:",
+            "            hits = hits + 1",
+            "    hits",
+            "",
+            "fn return_caller(keys: [i64], rows: [i64]) -> i64:",
+            "    for key in keys:",
+            "        return count_matches(rows, key)",
+            "    0",
+            ""
+        ].join("\n")
+        for mf in pw_module_functions("pw_module.spl", src):
+            if mf.function.name != "count_matches":
+                val alone = summarize_hir_function_v1(
+                    mf.function, "pw_module.spl", "rev-alone", default_perf_lint_registry_v1(),
+                    {}, default_perf_summarizer_config_v1())
+                val bound = find_resource_bound_v1(alone.summary, PerfResourceDimension.Work).unwrap()
+                expect(bound.rendered_expression).to_contain("keys.length")
+                expect(bound.rendered_expression.contains("rows.length")).to_equal(false)
+
+    it "treats a function added since the last analysis as new":
+        # @req REQ-PA-I04
+        # @capture(statistics): reused and recomputed lists after a function is added
+        step("Analyse two functions, then analyse again with a third one appended")
+        clear_perf_module_snapshots_v1()
+        val two = pw_helper_src() + "\n" + pw_caller_src()
+        val _first = collect_perf_profile_findings_v1("pw_added.spl", two, PerfLintProfile.Perf)
+        val _second = collect_perf_profile_findings_v1("pw_added.spl", two + "\n" + pw_unrelated_src("1"), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_equal(["unrelated"])
+        expect(perf_last_module_reused_ids_v1().len()).to_equal(2)  # oracle: the helper and the caller are unchanged
+
+    it "moves the lines of a caller that is declared before its helper":
+        # @req REQ-PA-I04
+        # @capture(statistics): the shifted finding line and helper-loop line
+        step("Analyse caller-then-helper source, insert one comment line on top, analyse again")
+        clear_perf_module_snapshots_v1()
+        val src = pw_caller_src() + "\n" + pw_helper_src()
+        val _first = collect_perf_profile_findings_v1("pw_order.spl", src, PerfLintProfile.Perf)
+        val second = collect_perf_profile_findings_v1("pw_order.spl", "# note\n" + src, PerfLintProfile.Perf)
+        val cost = pw_cost_finding(second).unwrap()
+        expect(cost.primary_span.line).to_equal(2)  # oracle: the caller moved from line 1 to line 2
+        expect(pw_cause_line(cost, "outer_loop")).to_equal(10)  # oracle: the helper loop moved from line 9 to line 10
+
+    it "charges a helper call that is the condition of a plain if":
+        # @req REQ-PA-C07
+        # @capture(statistics): work bounds for an if with and without an else block
+        step("Build an if whose condition calls the helper, with an else block")
+        val with_else = pw_node(HirExprKind.If(pw_helper_call(), pw_empty_block(), Some(pw_empty_block())), pw_int_type())
+        expect(pw_bound_with_body(with_else, default_perf_lint_registry_v1())).to_contain("pool.length")
+        step("Build an if whose condition is a plain variable, without an else block")
+        val plain = pw_node(HirExprKind.If(pw_var(904, "flag", pw_int_type()), pw_empty_block(), None), pw_int_type())
+        expect(pw_bound_with_body(plain, default_perf_lint_registry_v1()).contains("pool.length")).to_equal(false)
+        step("Summarize the function with the helper-call condition alone")
+        for mf in pw_functions_with_body(with_else):
+            if mf.function.name == "unrelated":
+                val alone = summarize_hir_function_v1(
+                    mf.function, "pw_module.spl", "rev-alone", default_perf_lint_registry_v1(),
+                    {}, default_perf_summarizer_config_v1())
+                val bound = find_resource_bound_v1(alone.summary, PerfResourceDimension.Work).unwrap()
+                expect(bound.rendered_expression.contains("pool.length")).to_equal(false)
+
+    it "charges a registered linear method by its receiver and rejects a mismatched one":
+        # @req REQ-PA-C07
+        # @capture(statistics): work bound text per registry state
+        step("Resolve Array.contains against a matching registry row")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(300, 1))).to_contain("pool.length")
+        step("Resolve it against a row that declares two arguments")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(300, 2))).to_contain("unknown(method_contract_mismatch_contains)")
+        step("Resolve it on a receiver that is not an array")
+        expect(pw_bound_with_body(pw_contains_call(pw_int_type()), pw_registry(300, 1))).to_contain("unknown(method_contract_mismatch_contains)")
+        step("Resolve it against a registry that has no row for the method: the array fallback charges the receiver")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(301, 1))).to_contain("pool.length")
+        step("Resolve it against a registry that holds an invalid row: the same fallback applies")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))).to_contain("pool.length")

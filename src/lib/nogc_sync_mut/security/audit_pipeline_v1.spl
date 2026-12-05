@@ -1,0 +1,187 @@
+# Hash-Chained Redacted Security Audit Pipeline (Phase 4)
+#
+# Implements Plan Section 13:
+#   - Secret-safe redaction before queuing/persistence
+#   - Bounded append queue with backpressure
+#   - SHA-256 hash chaining + Ed25519 signed checkpoints
+#   - Strict enforcement of AuditDurabilityObligation:
+#       * Buffered: non-blocking append in bounded queue
+#       * DurableIntentBeforeEffect: fail closed if durable flush fails
+#       * DurableReceiptRequired: fail closed unless durable receipt written
+
+use std.common.contracts.security.authority_v1.{AuditDurabilityObligation}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{hex_to_bytes_strict}
+
+pub val GENESIS_AUDIT_HASH_HEX: text = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub struct AuditRecordV1:
+    seq: i64
+    timestamp_ms: i64
+    kind: text
+    actor_id: text
+    resource: text
+    outcome: text
+    obligation: AuditDurabilityObligation
+    details_redacted: text
+    prev_hash_hex: text
+    record_hash_hex: text
+    durably_flushed: bool
+
+pub struct AuditCheckpointV1:
+    last_seq: i64
+    head_hash_hex: text
+    timestamp_ms: i64
+    signer_pubkey_hex: text
+    signature_hex: text
+
+fn _obligation_label(ob: AuditDurabilityObligation) -> text:
+    match ob:
+        AuditDurabilityObligation.Buffered: "buffered"
+        AuditDurabilityObligation.DurableIntentBeforeEffect: "durable_intent_before_effect"
+        AuditDurabilityObligation.DurableReceiptRequired: "durable_receipt_required"
+
+pub fn redact_audit_secrets(raw: text) -> text:
+    val sensitive_keys = [
+        "access_token=", "refresh_token=", "id_token=", "client_secret=",
+        "private_key=", "secret=", "password=", "token=", "authorization=Bearer "
+    ]
+    var tokens = raw.split(" ")
+    var out: [text] = []
+    for tok in tokens:
+        var masked = tok
+        for k in sensitive_keys:
+            if tok.starts_with(k):
+                masked = k + "[REDACTED]"
+                break
+        if masked == tok and (tok.starts_with("eyJ") and tok.contains(".")):
+            masked = "[JWT_REDACTED]"
+        out = out.push(masked)
+    out.join(" ")
+
+fn _compute_record_hash(
+    seq: i64,
+    timestamp_ms: i64,
+    kind: text,
+    actor_id: text,
+    resource: text,
+    outcome: text,
+    ob: AuditDurabilityObligation,
+    details_redacted: text,
+    prev_hash_hex: text
+) -> text:
+    val canonical = "audit-v1|seq={seq}|ts={timestamp_ms}|kind={kind}|actor={actor_id}|res={resource}|out={outcome}|ob=" + _obligation_label(ob) + "|det={details_redacted}|prev={prev_hash_hex}"
+    sha256_text(canonical)
+
+pub class SecurityAuditPipelineV1:
+    records: [AuditRecordV1]
+    head_hash_hex: text
+    max_queue_len: i64
+    next_seq: i64
+
+    pub static fn new(max_queue_len: i64) -> SecurityAuditPipelineV1:
+        SecurityAuditPipelineV1(
+            records: [],
+            head_hash_hex: GENESIS_AUDIT_HASH_HEX,
+            max_queue_len: max_queue_len,
+            next_seq: 1
+        )
+
+    pub me append_event(
+        kind: text,
+        actor_id: text,
+        resource: text,
+        outcome: text,
+        obligation: AuditDurabilityObligation,
+        raw_details: text,
+        now_ms: i64,
+        durable_flush_ok: bool
+    ) -> Result<AuditRecordV1, text>:
+        val requires_durable = match obligation:
+            AuditDurabilityObligation.Buffered: false
+            AuditDurabilityObligation.DurableIntentBeforeEffect: true
+            AuditDurabilityObligation.DurableReceiptRequired: true
+
+        if requires_durable and not durable_flush_ok:
+            return Err("durable audit flush failed; security effect blocked")
+
+        if self.records.len() >= self.max_queue_len:
+            if requires_durable:
+                return Err("audit queue saturated; strict durable event rejected")
+            # Drop oldest record only?Wait: dropping head breaks full verify_chain unless anchor kept;
+            # reject overflow cleanly with bounded backpressure so chain integrity remains verifiable.
+            return Err("audit bounded queue full (limit={self.max_queue_len})")
+
+        val redacted = redact_audit_secrets(raw_details)
+        val seq = self.next_seq
+        val prev = self.head_hash_hex
+        val rec_hash = _compute_record_hash(seq, now_ms, kind, actor_id, resource, outcome, obligation, redacted, prev)
+        val rec = AuditRecordV1(
+            seq: seq,
+            timestamp_ms: now_ms,
+            kind: kind,
+            actor_id: actor_id,
+            resource: resource,
+            outcome: outcome,
+            obligation: obligation,
+            details_redacted: redacted,
+            prev_hash_hex: prev,
+            record_hash_hex: rec_hash,
+            durably_flushed: durable_flush_ok
+        )
+        self.records = self.records.push(rec)
+        self.head_hash_hex = rec_hash
+        self.next_seq = self.next_seq + 1
+        Ok(rec)
+
+    pub fn verify_chain() -> bool:
+        var expected_prev = GENESIS_AUDIT_HASH_HEX
+        for r in self.records:
+            if r.prev_hash_hex != expected_prev:
+                return false
+            val expected_hash = _compute_record_hash(
+                r.seq,
+                r.timestamp_ms,
+                r.kind,
+                r.actor_id,
+                r.resource,
+                r.outcome,
+                r.obligation,
+                r.details_redacted,
+                r.prev_hash_hex
+            )
+            if r.record_hash_hex != expected_hash:
+                return false
+            expected_prev = r.record_hash_hex
+        expected_prev == self.head_hash_hex
+
+    pub fn sign_checkpoint(signer_seed: [u8], now_ms: i64) -> Result<AuditCheckpointV1, text>:
+        if signer_seed.len() != 32u64:
+            return Err("audit checkpoint Ed25519 seed must be 32 bytes")
+        if not self.verify_chain():
+            return Err("cannot checkpoint corrupted audit hash chain")
+        val last_seq = self.next_seq - 1
+        val pubk = ed25519_pubkey(signer_seed)
+        val payload = crypto_text_to_bytes("audit-cp-v1|seq={last_seq}|head={self.head_hash_hex}|ts={now_ms}")
+        val sig = pure_ed25519_sign(signer_seed, pubk, payload)
+        Ok(AuditCheckpointV1(
+            last_seq: last_seq,
+            head_hash_hex: self.head_hash_hex,
+            timestamp_ms: now_ms,
+            signer_pubkey_hex: bytes_to_hex(pubk),
+            signature_hex: bytes_to_hex(sig)
+        ))
+
+pub fn verify_audit_checkpoint(cp: AuditCheckpointV1) -> bool:
+    val pubk = match hex_to_bytes_strict(cp.signer_pubkey_hex):
+        Ok(b): b
+        Err(_): return false
+    val sig = match hex_to_bytes_strict(cp.signature_hex):
+        Ok(b): b
+        Err(_): return false
+    if pubk.len() != 32u64 or sig.len() != 64u64:
+        return false
+    val payload = crypto_text_to_bytes("audit-cp-v1|seq={cp.last_seq}|head={cp.head_hash_hex}|ts={cp.timestamp_ms}")
+    pure_ed25519_verify(pubk, payload, sig)

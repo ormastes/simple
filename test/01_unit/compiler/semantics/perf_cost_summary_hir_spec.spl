@@ -1,0 +1,301 @@
+"""
+## Purpose and audience
+Executable specification of how typed HIR becomes a cost model in
+`src/compiler/35.semantics/perf/cost_summary_v1.spl` (`summarize_hir_function_v1`).
+The summarizer walks a `HirFunction` with an explicit task stack, turns loops,
+branches and collection method calls into model nodes, and then runs the same
+bound composition as the structural model. Collection method costs come from
+the operation registry and only when the call resolved to a registered symbol
+whose contract (argument count, receiver kind) matches the call.
+Audience: owners of `src/compiler/35.semantics/perf/` and of the lint that
+feeds HIR to the summarizer.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/perf_cost_summary_hir_spec.spl`.
+Scenarios build `HirFunction` values by hand and read the work bound as text.
+The model-level composition rules are specified in
+`perf_cost_summary_model_spec.spl`.
+
+## Compatibility and limitations
+Parameters are the only named sizes: an array, slice or dict parameter is sized
+by its length, a text parameter by its bytes, a function-typed parameter is a
+callback cost parameter. A loop over an array literal, a repeated literal or a typed
+array of at most 16 elements is a constant loop with its real trip count; any
+other iterable is a linear scan of its named size.
+
+## Verification guidance and troubleshooting
+A wrong work text names the HIR construct whose model changed. An unknown term
+named `unresolved_method_*`, `unregistered_method_*` or
+`method_contract_mismatch_*` names the registry check that refused a call.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: perf-cost-summary-hir
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{
+    FunctionAttr
+}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirParam, HirBlock, HirStmt, HirStmtKind,
+    HirExpr, HirExprKind, HirCallArg, HirBinOp
+}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, CollectionOperationSummary,
+    HirPerfReceiverKind, HirPerfOperationKind, HirPerfCostClass,
+    HirPerfCardinality, HirPerfEnumerationClass, HirPerfAllocationClass,
+    HirPerfEffectFacts
+}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    SizeMeasureKind, FunctionCostSummaryV1
+}
+use compiler.semantics.perf.cost_summary_v1.{
+    PerfSummaryResultV1, default_perf_summarizer_config_v1, summarize_hir_function_v1
+}
+
+val OP_CONST: i64 = 701
+val OP_AMORT: i64 = 702
+val OP_EXPECTED: i64 = 703
+val OP_LINEAR: i64 = 704
+val OP_NLOGN: i64 = 705
+val OP_UNKNOWN: i64 = 706
+
+fn hs_span(line: i64) -> Span:
+    Span.new(line * 10, line * 10 + 8, line, 1)
+
+fn hs_type(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: hs_span(1))
+
+fn hs_i64() -> HirType:
+    hs_type(HirTypeKind.Int(64, true))
+
+fn hs_arr() -> HirType:
+    hs_type(HirTypeKind.Array(hs_i64(), None))
+
+fn hs_expr(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: hs_arr(), span: hs_span(3))
+
+fn hs_unit() -> HirExpr:
+    hs_expr(HirExprKind.UnitLit)
+
+fn hs_named(id: i64, name: text) -> HirExpr:
+    hs_expr(HirExprKind.NamedVar(SymbolId(id: id), name))
+
+fn hs_var(id: i64) -> HirExpr:
+    hs_expr(HirExprKind.Var(SymbolId(id: id)))
+
+fn hs_stmt(e: HirExpr) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Expr(e), span: hs_span(3))
+
+fn hs_block(stmts: [HirStmt]) -> HirBlock:
+    HirBlock(stmts: stmts, has: false, value: hs_unit(), span: hs_span(3))
+
+fn hs_block_tail(stmts: [HirStmt], tail: HirExpr) -> HirBlock:
+    HirBlock(stmts: stmts, has: true, value: tail, span: hs_span(3))
+
+fn hs_param(id: i64, name: text, ty: HirType) -> HirParam:
+    HirParam(symbol: SymbolId(id: id), name: name, type_: ty, has_default: false, default: hs_unit(), span: hs_span(1), is_mutable: false)
+
+fn hs_fn(params: [HirParam], body: HirBlock) -> HirFunction:
+    var f = HirFunction(
+        symbol: SymbolId(id: 90), name: "subject", type_params: [], params: params,
+        return_type: hs_arr(), body: body, effects: [],
+        visibility: Visibility.Private, is_async: false, is_static: false,
+        is_public: false, is_method: false, is_mutable: false, is_const: false,
+        is_extern: false, func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "", span: hs_span(1), is_gpu_kernel: false, gpu_target: "",
+        gpu_backend_order: "", is_generic_template: false
+    )
+    f.effect_region = "pure"
+    f
+
+fn hs_summary(id: i64, name: text, cost: HirPerfCostClass, args: i64) -> CollectionOperationSummary:
+    CollectionOperationSummary(
+        symbol_id: id, stable_name: name, operation: HirPerfOperationKind.ContainsLookup, cost: cost,
+        output_cardinality: HirPerfCardinality.Exact(1), enumeration: HirPerfEnumerationClass.Once,
+        expected_receiver: HirPerfReceiverKind.Array, signature_fingerprint: name + "-sig",
+        explicit_argument_count: args,
+        effects: HirPerfEffectFacts(reads: true, writes: false, allocates: false, throws: false, suspends: false, observable: false, unknown: false),
+        allocation: HirPerfAllocationClass.None, preserves_order: true, materializes: false,
+        metadata_version: "stdlib-cost-v1", provenance: "stdlib", evidence_receipt: name + "-receipt"
+    )
+
+fn hs_registry() -> CollectionOperationRegistry:
+    var reg = CollectionOperationRegistry.new("stdlib-cost-v1")
+    reg.register(hs_summary(OP_CONST, "Array.len", HirPerfCostClass.Constant, 0))
+    reg.register(hs_summary(OP_AMORT, "Array.push", HirPerfCostClass.AmortizedConstant, 1))
+    reg.register(hs_summary(OP_EXPECTED, "Dict.get", HirPerfCostClass.ExpectedConstant, 1))
+    reg.register(hs_summary(OP_LINEAR, "Array.contains", HirPerfCostClass.LinearReceiver, 1))
+    reg.register(hs_summary(OP_NLOGN, "Array.sort", HirPerfCostClass.NLogNReceiver, 0))
+    reg.summaries[OP_UNKNOWN] = hs_summary(OP_UNKNOWN, "Array.mystery", HirPerfCostClass.Unknown("cost_not_modeled"), 0)
+    reg
+
+fn hs_res(sym: i64) -> MethodResolution:
+    MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: sym))
+
+fn hs_call(recv: HirExpr, name: text, args: [HirExpr], res: MethodResolution) -> HirExpr:
+    var wrapped: [HirCallArg] = []
+    for a in args:
+        wrapped.push(HirCallArg(has_name: false, name: "", value: a, span: hs_span(3)))
+    hs_expr(HirExprKind.MethodCall(recv, name, wrapped, res))
+
+fn hs_items() -> HirParam:
+    hs_param(102, "items", hs_arr())
+
+fn hs_run(params: [HirParam], body: HirBlock) -> PerfSummaryResultV1:
+    summarize_hir_function_v1(hs_fn(params, body), "src/spec.spl", "rev-1", hs_registry(), {}, default_perf_summarizer_config_v1())
+
+fn hs_work(params: [HirParam], body: HirBlock) -> text:
+    hs_run(params, body).summary.resource_bounds[0].rendered_expression
+
+fn hs_one(e: HirExpr) -> HirBlock:
+    hs_block([hs_stmt(e)])
+
+fn hs_for(iter: HirExpr, body: HirBlock) -> HirExpr:
+    hs_expr(HirExprKind.For(SymbolId(id: 103), iter, body, None))
+
+describe "HIR cost model: parameters":
+    it "sizes collection parameters by length, text by bytes, and flags function parameters as callbacks":
+        # @req REQ-012 REQ-019
+        # @capture(statistics): size parameters and callback parameters per parameter type
+        step("Summarize a function with one parameter of each type")
+        val params = [
+            hs_param(1, "arr", hs_arr()),
+            hs_param(2, "sl", hs_type(HirTypeKind.Slice(hs_i64()))),
+            hs_param(3, "dict", hs_type(HirTypeKind.Dict(hs_i64(), hs_i64()))),
+            hs_param(4, "txt", hs_type(HirTypeKind.Str)),
+            hs_param(5, "by_ref", hs_type(HirTypeKind.Ref(hs_arr(), false))),
+            hs_param(6, "owned", hs_type(HirTypeKind.Isolated(hs_type(HirTypeKind.Str)))),
+            hs_param(7, "count", hs_i64()),
+            hs_param(8, "cb", hs_type(HirTypeKind.Function([], hs_i64(), [])))
+        ]
+        val res = hs_run(params, hs_block([]))
+        var seen: [text] = []
+        for sp in res.summary.size_parameters:
+            seen.push(sp.param_name + ":" + sp.measure.name())
+        expect(seen).to_equal(["arr:length", "sl:length", "dict:length", "txt:bytes", "by_ref:length", "owned:bytes"])  # oracle: containers are sized by length, text and isolated text by bytes, references see through, and a plain integer has no size
+        expect(res.summary.callback_cost_parameters).to_equal(["cb"])  # oracle: only the function-typed parameter is a callback
+        expect(res.summary.function_id).to_equal("subject")  # oracle: the summary is named after the function
+        expect(res.summary.effects_summary_id).to_equal("hir_effects:pure")  # oracle: the effect region is carried into the effects id
+        expect(res.summary.semantic_revision).to_equal("rev-1")  # oracle: the caller's revision is recorded
+
+describe "HIR cost model: control flow":
+    it "models empty blocks, tail values, statements and nested blocks":
+        # @req REQ-012
+        # @capture(statistics): work per block shape
+        step("Summarize an empty body, a tail value, and each statement kind")
+        expect(hs_work([], hs_block([]))).to_equal("0")  # oracle: an empty block does no work
+        expect(hs_work([], hs_block_tail([], hs_expr(HirExprKind.IntLit(1, None))))).to_equal("1")  # oracle: a tail expression is one unmodeled step
+        val let_stmt = HirStmt(kind: HirStmtKind.Let(SymbolId(id: 50), hs_i64(), hs_expr(HirExprKind.IntLit(1, None))), span: hs_span(2))
+        val assign_stmt = HirStmt(kind: HirStmtKind.Assign(hs_named(50, "x"), None, hs_expr(HirExprKind.IntLit(2, None))), span: hs_span(3))
+        expect(hs_work([], hs_block([let_stmt, assign_stmt]))).to_equal("2")  # oracle: a let and an assignment each cost the step of their right side
+        val nested = HirStmt(kind: HirStmtKind.Block(hs_block([hs_stmt(hs_expr(HirExprKind.IntLit(1, None)))])), span: hs_span(3))
+        expect(hs_work([], hs_block([nested, nested]))).to_equal("2")  # oracle: nested blocks are walked and their steps add
+        expect(hs_work([], hs_block([hs_stmt(hs_expr(HirExprKind.IntLit(1, None))), hs_stmt(hs_expr(HirExprKind.IntLit(2, None))), hs_stmt(hs_expr(HirExprKind.IntLit(3, None)))]))).to_equal("3")  # oracle: statements add in order
+        expect(hs_work([], hs_one(hs_expr(HirExprKind.Binary(HirBinOp.Add, hs_expr(HirExprKind.IntLit(1, None)), hs_expr(HirExprKind.IntLit(2, None))))))).to_equal("2")  # oracle: a binary expression is its two operands in sequence
+
+    it "models if with and without else":
+        # @req REQ-012
+        # @capture(statistics): work per branch shape
+        step("Summarize an if over a scan with an else, and without one")
+        val params = [hs_items()]
+        val scan = hs_call(hs_named(102, "items"), "contains", [hs_unit()], hs_res(OP_LINEAR))
+        val cond = hs_expr(HirExprKind.BoolLit(true))
+        val with_else = hs_expr(HirExprKind.If(cond, hs_one(scan), Some(hs_one(hs_expr(HirExprKind.IntLit(1, None))))))
+        expect(hs_work(params, hs_one(with_else))).to_equal("max(items.length, 1) + 2")  # oracle: the condition is evaluated first and costs one step, the if itself one more, and neither side dominates symbolically, so the maximum stays
+        val without_else = hs_expr(HirExprKind.If(cond, hs_one(scan), None))
+        expect(hs_work(params, hs_one(without_else))).to_equal("items.length + 2")  # oracle: the condition step, the branch overhead step, and the scan side that a missing else cannot beat
+        val trivial = hs_expr(HirExprKind.If(cond, hs_one(hs_expr(HirExprKind.IntLit(2, None))), None))
+        expect(hs_work([], hs_one(trivial))).to_equal("3")  # oracle: the condition, the one-step then side and the branch overhead
+
+    it "models for, while and loop":
+        # @req REQ-012 REQ-016
+        # @capture(statistics): work and unresolved terms per loop construct
+        step("Loop over a named array parameter, an unnamed variable, a known and an unknown symbol")
+        val params = [hs_items()]
+        val body = hs_block([hs_stmt(hs_expr(HirExprKind.IntLit(1, None)))])
+        expect(hs_work(params, hs_one(hs_for(hs_named(102, "items"), body)))).to_equal("items.length")  # oracle: a loop over a named collection costs its length times the body
+        expect(hs_work(params, hs_one(hs_for(hs_var(102), body)))).to_equal("items.length")  # oracle: a bare variable that is a parameter is named by the parameter
+        expect(hs_work(params, hs_one(hs_for(hs_var(999), body)))).to_equal("sym_999.length")  # oracle: a bare variable with no known name is named by its symbol id
+        val unmodeled = hs_work(params, hs_one(hs_for(hs_call(hs_unit(), "stream", [], MethodResolution.Unresolved), body)))
+        expect(unmodeled).to_contain("unmodeled_collection_expr")  # oracle: an iterable that is not a variable has an unknown size
+        step("Loop over a short literal, over a repeated array and over a typed fixed-size array")
+        val three = hs_expr(HirExprKind.ArrayLit([hs_unit(), hs_unit(), hs_unit()], None))
+        expect(hs_work([], hs_one(hs_for(three, body)))).to_equal("3")  # oracle: a literal with three elements is a three-trip constant loop
+        val repeated = hs_expr(HirExprKind.ArrayRepeat(hs_unit(), hs_expr(HirExprKind.IntLit(10, None)), None))
+        expect(hs_work([], hs_one(hs_for(repeated, body)))).to_equal("10")  # oracle: a literal repeated ten times runs the unit body ten times
+        val fixed_type = HirType(kind: HirTypeKind.Array(hs_i64(), Some(4)), span: hs_span(1))
+        val typed = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 60), "quad"), has_type_: true, type_: fixed_type, span: hs_span(3))
+        expect(hs_work([], hs_one(hs_for(typed, body)))).to_equal("4")  # oracle: a typed array of size four runs the unit body four times
+        step("Loop with while and with an unconditional loop")
+        val while_res = hs_run([], hs_one(hs_expr(HirExprKind.While(hs_expr(HirExprKind.BoolLit(true)), body, None))))
+        expect(while_res.summary.unresolved_terms).to_equal(["unbounded_while_condition"])  # oracle: a while loop has no modeled bound
+        val loop_res = hs_run([], hs_one(hs_expr(HirExprKind.Loop(body, None))))
+        expect(loop_res.summary.unresolved_terms).to_equal(["unbounded_loop_expr"])  # oracle: an unconditional loop has no modeled bound
+
+describe "HIR cost model: collection method calls":
+    it "uses the registry cost of a resolved, registered, matching method":
+        # @req REQ-012 REQ-016
+        # @capture(statistics): work per registered cost class
+        step("Call one method of each cost class on the array parameter")
+        val params = [hs_items()]
+        val items = hs_named(102, "items")
+        val arg = hs_expr(HirExprKind.IntLit(1, None))
+        expect(hs_work(params, hs_one(hs_call(items, "len", [], hs_res(OP_CONST))))).to_equal("1")  # oracle: a constant-cost method is one step
+        expect(hs_work(params, hs_one(hs_call(items, "push", [arg], hs_res(OP_AMORT))))).to_equal("1")  # oracle: an amortized constant method is one step
+        expect(hs_work(params, hs_one(hs_call(items, "get", [arg], hs_res(OP_EXPECTED))))).to_equal("1")  # oracle: an expected-constant method is one step
+        expect(hs_work(params, hs_one(hs_call(items, "contains", [arg], hs_res(OP_LINEAR))))).to_equal("items.length")  # oracle: a linear method scans its receiver once
+        expect(hs_work(params, hs_one(hs_call(items, "sort", [], hs_res(OP_NLOGN))))).to_equal("items.length*log(items.length)")  # oracle: a sort costs n log n
+        val mystery = hs_run(params, hs_one(hs_call(items, "mystery", [], hs_res(OP_UNKNOWN))))
+        expect(mystery.summary.unresolved_terms).to_equal(["cost_not_modeled"])  # oracle: a registered method with an unknown cost class carries the registry's reason
+        step("Call a linear method inside a loop over the same parameter")
+        val nested = hs_one(hs_for(items, hs_one(hs_call(items, "contains", [arg], hs_res(OP_LINEAR)))))
+        expect(hs_work(params, nested)).to_equal("items.length*items.length")  # oracle: a scan inside a traversal multiplies
+        expect(hs_run(params, nested).findings[0].rule_code).to_equal("PERF-COST-001")  # oracle: and is reported as a repeated scan
+
+    it "refuses methods that are unresolved, unregistered, mismatched or backed by an invalid registry":
+        # @req REQ-012 REQ-016
+        # @capture(statistics): unresolved term per refusal
+        step("Call methods that fail each registry check")
+        val params = [hs_items()]
+        val items = hs_named(102, "items")
+        val arg = hs_expr(HirExprKind.IntLit(1, None))
+        val unresolved = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], MethodResolution.Unresolved)))
+        expect(unresolved.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method with no resolved symbol is not trusted by its name
+        val unregistered = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(999))))
+        expect(unregistered.summary.unresolved_terms).to_equal(["unregistered_method_frobnicate"])  # oracle: a resolved symbol the registry does not know is refused
+        val wrong_args = hs_run(params, hs_one(hs_call(items, "contains", [], hs_res(OP_LINEAR))))
+        expect(wrong_args.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered contract takes one argument, the call has none
+        val int_receiver = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: hs_i64(), span: hs_span(3))
+        val wrong_receiver = hs_run(params, hs_one(hs_call(int_receiver, "contains", [arg], hs_res(OP_LINEAR))))
+        expect(wrong_receiver.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered receiver is an array and the call's receiver is a literal of another kind
+        var broken = hs_registry()
+        broken.register(hs_summary(-3, "Array.bad", HirPerfCostClass.Constant, 0))
+        val invalid = summarize_hir_function_v1(hs_fn(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(OP_LINEAR)))), "src/spec.spl", "rev-1", broken, {}, default_perf_summarizer_config_v1())
+        expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: an invalid registry admits no operation at all
+
+    it "falls back to a conservative cost for well-known collection methods the registry cannot vouch for":
+        # @req REQ-012 REQ-016
+        # @capture(statistics): work per fallback method and receiver kind
+        step("Call well-known methods through an unresolved call and through an unregistered symbol")
+        val params = [hs_items()]
+        val items = hs_named(102, "items")
+        val arg = hs_expr(HirExprKind.IntLit(1, None))
+        expect(hs_work(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved)))).to_equal("items.length")  # oracle: an unresolved find on an array is bounded by one scan of the receiver
+        expect(hs_work(params, hs_one(hs_call(items, "contains", [arg], hs_res(999))))).to_equal("items.length")  # oracle: an unregistered contains gets the same conservative scan
+        expect(hs_work(params, hs_one(hs_call(items, "len", [], MethodResolution.Unresolved)))).to_equal("1")  # oracle: len is one step
+        expect(hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal([])  # oracle: a fallback is not an unresolved term
+        val dict_type = hs_type(HirTypeKind.Dict(hs_i64(), hs_i64()))
+        val dict_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: dict_type, span: hs_span(3))
+        expect(hs_work(params, hs_one(hs_call(dict_recv, "get", [arg], MethodResolution.Unresolved)))).to_equal("1")  # oracle: a dict lookup is one step
+        expect(hs_run(params, hs_one(hs_call(dict_recv, "frobnicate", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method the fallback table does not list stays unresolved
+        val text_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: hs_type(HirTypeKind.Str), span: hs_span(3))
+        expect(hs_run(params, hs_one(hs_call(text_recv, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_find"])  # oracle: the fallback only covers arrays, slices and dicts

@@ -1,0 +1,104 @@
+# Artifact metadata returned by the VHDL source provider.
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1}
+use compiler.driver.driver_vhdl_artifacts.{VhdlArtifactCatalogFactsV1, VhdlArtifactCatalogItemV1,
+    VhdlArtifactLocation, VhdlArtifactPort, VhdlArtifactStrictGenerationV1}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_span_encode_v1, portable_mir_span_decode_v1}
+use compiler.mir.portable_mir_structured_opcode_metadata_v1.{portable_mir_texts_encode_v1, portable_mir_texts_decode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{text_to_bytes}
+
+val VHDL_CATALOG_ARTIFACT_SCHEMA_V1 = "simple-vhdl-catalog-artifact-v1"
+
+pub fn vhdl_catalog_artifact_encode_v1(facts: VhdlArtifactCatalogFactsV1) -> Result<text, text>:
+    var items: [SdnValue] = []
+    for item in facts.generated_items:
+        items.push(SdnValue.Array([SdnValue.String(item.kind), SdnValue.String(item.name),
+            SdnValue.String(item.source_module), portable_mir_span_encode_v1(item.span)]))
+    var ports: [SdnValue] = []
+    for port in facts.ports:
+        if port.location.available:
+            return Err("VHDL catalog v1 port metadata has no exact source locations")
+        ports.push(SdnValue.Array([SdnValue.String(port.entity), SdnValue.String(port.name),
+            SdnValue.String(port.direction), SdnValue.String(port.type_name),
+            SdnValue.Int(port.bit_width), SdnValue.Int(port.index)]))
+    var strict_record = SdnValue.Null
+    if val strict = facts.strict_generation:
+        strict_record = SdnValue.Array([SdnValue.String(strict.module_node_id),
+            SdnValue.String(strict.config_profile), SdnValue.Int(strict.xlen),
+            SdnValue.String(strict.graph_sha256)])
+    val record = SdnValue.Array([SdnValue.String(VHDL_CATALOG_ARTIFACT_SCHEMA_V1),
+        SdnValue.String(facts.entry_entity), portable_mir_texts_encode_v1(facts.root_modules),
+        portable_mir_texts_encode_v1(facts.reachable_modules), SdnValue.String(facts.catalog_name),
+        SdnValue.Int(facts.module_count), SdnValue.Int(facts.entity_count),
+        SdnValue.Int(facts.type_count), SdnValue.Int(facts.helper_count),
+        SdnValue.Array(items), SdnValue.Array(ports), strict_record])
+    val encoded = sdn_encode_canonical(record)
+    if encoded.byte_len() > BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1:
+        return Err("VHDL catalog artifact exceeds the provider source result limit")
+    Ok(encoded)
+
+pub fn vhdl_catalog_artifact_decode_v1(encoded: text) -> Result<VhdlArtifactCatalogFactsV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1,
+        max_depth: 8, max_nodes: 2000000, max_rows: 0, max_cells: 2000000, max_columns: 16)
+    val document = match sdn_parse_strict_bytes_v1(text_to_bytes(encoded), limits):
+        case Ok(value): value
+        case Err(issue): return Err("invalid VHDL artifact metadata SDN: " + issue.code)
+    val fields = portable_mir_fields_v1(document.value, 12, "VHDL catalog artifact")?
+    if portable_mir_text_v1(fields[0])? != VHDL_CATALOG_ARTIFACT_SCHEMA_V1:
+        return Err("unsupported VHDL catalog artifact schema")
+    val entries = portable_mir_array_v1(fields[9])?
+    var items: [VhdlArtifactCatalogItemV1] = []
+    for raw in entries:
+        val row = portable_mir_fields_v1(raw, 4, "VHDL catalog artifact item")?
+        val kind = portable_mir_text_v1(row[0])?
+        if kind != "entity" and kind != "helper":
+            return Err("unknown VHDL catalog artifact item kind")
+        items.push(VhdlArtifactCatalogItemV1(kind: kind, name: portable_mir_text_v1(row[1])?,
+            source_module: portable_mir_text_v1(row[2])?,
+            span: portable_mir_span_decode_v1(row[3])?))
+    val port_rows = portable_mir_array_v1(fields[10])?
+    var ports: [VhdlArtifactPort] = []
+    for raw in port_rows:
+        val row = portable_mir_fields_v1(raw, 6, "VHDL catalog artifact port")?
+        val width = portable_mir_int_v1(row[4])?
+        val index = portable_mir_int_v1(row[5])?
+        if width < 0 or index < 0:
+            return Err("invalid VHDL catalog port width or index")
+        ports.push(VhdlArtifactPort(entity: portable_mir_text_v1(row[0])?,
+            name: portable_mir_text_v1(row[1])?, direction: portable_mir_text_v1(row[2])?,
+            type_name: portable_mir_text_v1(row[3])?, bit_width: width, index: index,
+            location: VhdlArtifactLocation(available: false, module_name: "", file: "",
+                start: 0, end: 0, line: 0, col: 0)))
+    val strict_generation = vhdl_catalog_strict_artifact_decode_v1(fields[11])?
+    val facts = VhdlArtifactCatalogFactsV1(entry_entity: portable_mir_text_v1(fields[1])?,
+        root_modules: portable_mir_texts_decode_v1(fields[2])?,
+        reachable_modules: portable_mir_texts_decode_v1(fields[3])?,
+        catalog_name: portable_mir_text_v1(fields[4])?, module_count: portable_mir_int_v1(fields[5])?,
+        entity_count: portable_mir_int_v1(fields[6])?, type_count: portable_mir_int_v1(fields[7])?,
+        helper_count: portable_mir_int_v1(fields[8])?, generated_items: items, ports: ports,
+        strict_generation: strict_generation)
+    if facts.entry_entity == "" or facts.root_modules.len() == 0 or facts.catalog_name == "" or
+       facts.module_count != facts.reachable_modules.len() or facts.entity_count < 1 or
+       facts.type_count < 0 or facts.helper_count < 0:
+        return Err("invalid VHDL catalog artifact declaration counts or identity")
+    Ok(facts)
+
+fn vhdl_catalog_strict_artifact_decode_v1(value: SdnValue) -> Result<VhdlArtifactStrictGenerationV1?, text>:
+    match value:
+        case SdnValue.Null: return Ok(None)
+        case _: ()
+    val fields = portable_mir_fields_v1(value, 4, "strict VHDL artifact")?
+    val node_id = portable_mir_text_v1(fields[0])?
+    val profile = portable_mir_text_v1(fields[1])?
+    val width = portable_mir_int_v1(fields[2])?
+    val graph = portable_mir_text_v1(fields[3])?
+    if node_id == "" or profile == "" or (width != 32 and width != 64) or not sha256_lower_hex_valid(graph):
+        return Err("invalid strict VHDL artifact identity")
+    Ok(Some(VhdlArtifactStrictGenerationV1(module_node_id: node_id, config_profile: profile,
+        xlen: width, graph_sha256: graph)))

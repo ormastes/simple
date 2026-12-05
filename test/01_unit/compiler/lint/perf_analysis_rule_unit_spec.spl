@@ -1,0 +1,1357 @@
+"""
+## Purpose and audience
+Executable spec of the perf lint rule owner
+`src/compiler/90.tools/lint/rules/perf_analysis_rule.spl`, for the maintainers
+of the perf lint rule and of `lint --profile=perf*`. It pins how one call to
+`collect_perf_profile_findings_v1` turns real source text into findings: the
+parse-failure preflight, the `.collect().map(` materialization check, the map
+idiom with its typed-HIR safety check, the repeated linear scan, the findings
+kept from the HIR pipeline, extra finding providers and the per-file snapshot
+store. It also pins the lint entry `run_admitted_perf_analysis_lints_v1`
+(which profile and config admit the analysis, and the severity and evidence of
+each emitted diagnostic), the `--explain` text and JSON, and the parser for
+`git status --porcelain` used by `--changed`. It also pins that docstrings and
+`#` comments are never read as code, and the per-function identity text that
+decides when a stored summary is reused.
+## Operator workflow
+Run: <seed> run test/01_unit/compiler/lint/perf_analysis_rule_unit_spec.spl
+Each scenario hands real Simple source text to the analysis, the same parse
+and HIR lowering the linter runs. The `pa_*_src` helpers hold that source;
+each one parses as Simple, and a comment above each helper gives the line
+numbers the scenarios check. A few fixture lines parse but would not type
+check, such as `out.push(xout + outer + out)`; the analysis only needs a parse.
+Scenarios that analyse source clear the per-file snapshot store first, and the
+provider scenarios clear the provider list when they finish.
+## Compatibility and limitations
+The text checks read the lines returned by `perf_scan_code_lines_v1`, where
+docstring lines and whole-line comments are empty. The typed-HIR site check
+finds a builder and loop pair by the builder and loop-variable names and the
+line of the `for`, so a second loop on a shadowed builder of the same name is
+judged on its own; one inside an `if` arm is not visited and is refused as an
+unknown effect. The HIR pipeline gets the contracts parsed from `@cost(...)`
+lines; the lint entry passes no deep analyzer plugin, and the deep-plugin
+scenario passes one through `collect_perf_profile_findings_with_hook_v1`.
+The snapshot store keeps at most 64 files and is emptied when a 65th
+file arrives.
+## Verification guidance and troubleshooting
+A PERF-ANALYSIS-001 where a map idiom was expected means the fixture stopped
+parsing. Any finding from `pa_prose_src` means docstring or comment text is
+being scanned as code again. A PERF-STYLE-001 where PERF-FIX-001 was expected
+means a safety fact from the HIR site check was dropped. A missing PERF-CONTRACT-002 diagnostic in
+the admission scenarios means the provider was not registered or the explicit
+rule level was not seen. A reused count above zero after the 65-file scenario
+means the snapshot store no longer evicts. A changed `--explain` line count
+means a rule's evidence or safe-fix list changed.
+"""
+# Lifecycle: doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @cover src/compiler/90.tools/lint/rules/perf_analysis_rule.spl
+# @manual_section: perf-analysis-rule-unit
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfAnalysisTier, PerfFindingRecordV1, PerfFixApplicability
+}
+use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
+use compiler.semantics.perf.deep_analyzer_hook_v1.{
+    DeepAnalyzerPluginV1, DeepPluginPackagingKindV1, DeepSolverKindV1
+}
+use compiler.tools.lint.main.{LintConfig, LintLevel, PerfLintProfile}
+use compiler.tools.lint._LintMain.config_and_model.{LintEvidenceTier, LintRunResult}
+use compiler.tools.lint._LintMain.rule_cost_tier.{LintTierProfile, lint_apply_perf_profile, lint_perf_rule_names}
+use compiler.tools.lint.rules.perf_analysis_rule.{
+    PerfProfileScanRequestV1, clear_perf_finding_providers_v1,
+    clear_perf_module_snapshots_v1, collect_perf_profile_findings_v1,
+    collect_perf_profile_findings_with_hook_v1,
+    format_perf_rule_explanation_json_v1, format_perf_rule_explanation_text_v1,
+    max_tier_for_perf_profile_v1, parse_git_status_changed_spl_files_v1,
+    perf_function_identity_text_v1, perf_last_module_recomputed_ids_v1, perf_module_context_text_v1,
+    perf_last_module_reused_ids_v1, perf_rule_explanation_v1,
+    perf_scan_code_lines_v1, register_perf_finding_provider_v1,
+    run_admitted_perf_analysis_lints_v1
+}
+
+# ---------------------------------------------------------------------------
+# Source fixtures
+# ---------------------------------------------------------------------------
+
+# Line 1 `fn lookup`, line 4 the `records.contains(k)` scan inside `for k in keys`.
+fn pa_scan_src() -> text:
+    [
+        "fn lookup(keys: [i64], records: [i64]) -> i64:",
+        "    var hits = 0",
+        "    for k in keys:",
+        "        if records.contains(k):",
+        "            hits = hits + 1",
+        "    hits",
+        ""
+    ].join("\n")
+
+fn pa_tiny_src() -> text:
+    [
+        "fn tiny(n: i64) -> i64:",
+        "    n + 1",
+        ""
+    ].join("\n")
+
+# Map-loop shapes written as code. Line 1 a one-line module docstring.
+# Lines 3-7 a map loop in a top-level `if` (function `<module>`), line 8 a
+# top-level `.collect().map(`, line 10 an extern function. In `shapes`: line
+# 14 a tab-indented list item, then loops the map check rejects (lines 17,
+# 20, 23, 26, 29, 32, 35, 38, 48) and accepts (41 reads the builder, 44 is
+# plain). Line 55 `.collect().map(f)` in `chain`, line 57 a function header
+# without parentheses, line 63 `.collect().filter(` in method `shown_method`,
+# lines 70 and 77 map loops in nogc functions, lines 83-85 the map loop of
+# `pa_tail`, which ends the file without a trailing newline.
+fn pa_shapes_src() -> text:
+    [
+        "\"\"\"Loop shapes for the perf line scanner, written as code.\"\"\"",
+        "val PA_ITEMS: [i64] = [1, 2]",
+        "if PA_ITEMS.len() > 0:",
+        "    var top: [i64] = []",
+        "    for x in PA_ITEMS:",
+        "        top.push(x)",
+        "    print(top)",
+        "print(PA_ITEMS.iter().collect().map(\\x: x + 1))",
+        "",
+        "extern fn pa_external(x: i64) -> i64",
+        "",
+        "fn shapes(items: [i64], other: [i64], xout: i64, outer: i64) -> i64:",
+        "    val grid = [",
+        "\t1,",
+        "\t2",
+        "    ]",
+        "    var total = 0",
+        "    for x in items:",
+        "        total = total + x",
+        "    var (a) = []",
+        "    for x in items:",
+        "        print(x)",
+        "    var (p,",
+        "    q) = (1,",
+        "        2)",
+        "    var b1: [i64] = []",
+        "    for x in items:  # a header with a comment",
+        "        b1.push(x)",
+        "    var b2: [i64] = []",
+        "    for x\tin items:",
+        "        b2.push(x)",
+        "    var b3: [(i64, i64)] = []",
+        "    for (u, v) in [(1, 2)]:",
+        "        b3.push((u, v))",
+        "    var b4: [i64] = []",
+        "    for x in items:",
+        "        other.push(x)",
+        "    var b5: [i64] = []",
+        "    for x in items:",
+        "        b5.push(x) # note",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(xout + outer + out)",
+        "    var long_builder: [i64] = []",
+        "    for x in items:",
+        "        long_builder.push(x)",
+        "",
+        "    var b7: [i64] = []",
+        "    for x in items:",
+        "        b7.push(x + 1)",
+        "        print(x)",
+        "    total + p + q + grid.len()",
+        "",
+        "fn chain(xs: [i64], f: fn(i64) -> i64) -> [i64]:",
+        "    xs.iter().collect().map(f)",
+        "",
+        "fn pa_noparen -> i64:",
+        "    1",
+        "",
+        "class PaBox:",
+        "    items: [i64]",
+        "    pub me shown_method(keep: fn(i64) -> bool) -> [i64]:",
+        "        self.items.iter().collect().filter(keep)",
+        "    me plain(x: i64) -> i64:",
+        "        x",
+        "",
+        "@nogc(strict)",
+        "@inline",
+        "pub fn kept_nogc(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    out",
+        "",
+        "@nogc",
+        "fn plain_nogc(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    out",
+        "",
+        "fn pa_tail(items: [i64]):",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)"
+    ].join("\n")
+
+# Loop headers and lookup receivers for the repeated-scan check. Lines 3, 5,
+# 7 and 9 are loops with other loop-variable spellings. In the `for k in
+# keys` loop (line 11): line 12 a comment, lines 13, 19 and 20 linear lookups
+# on `records`, lines 15-18 receivers the check rejects.
+fn pa_lookups_src() -> text:
+    [
+        "fn lookups(keys: [i64], records: [i64], label: text, pairs: [(i64, i64)]) -> i64:",
+        "    var hits = 0",
+        "    for Ka in keys:",
+        "        hits = hits + Ka",
+        "    for _k in keys:",
+        "        hits = hits + _k",
+        "    for kB in keys:",
+        "        hits = hits + kB",
+        "    for a, b in pairs:",
+        "        hits = hits + a + b",
+        "    for k in keys:",
+        "        # a comment inside the loop body",
+        "        if records.contains(k):",
+        "            hits = hits + 1",
+        "        print(keys.iter().contains(k))",
+        "        print(k.contains(k))",
+        "        print(2.contains(k))",
+        "        print(label.find(\"x\"))",
+        "        records.index_of(k)",
+        "        print(\"" + r"{records.contains(k)}" + "\")",
+        "    hits",
+        ""
+    ].join("\n")
+
+# Four functions. Each starts with a builder and loop pair (lines 2, 12, 22,
+# 32) and has a plain map loop on a shadowed `out` inside `if again:` (lines
+# 6, 16, 26, 36). The typed-HIR site check matches the pair whose `for` is on
+# the loop line, and does not enter `if` arms, so each inner loop is refused.
+fn pa_sites_src() -> text:
+    [
+        "fn alias_input(items: [i64], again: bool) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in out:",
+        "        out.push(x)",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(x)",
+        "    out",
+        "",
+        "fn reads_builder(items: [i64], again: bool) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(out.len())",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(x)",
+        "    out",
+        "",
+        "fn body_not_push(items: [i64], again: bool) -> i64:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        print(x)",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(x)",
+        "    out.len()",
+        "",
+        "fn seeded_builder(items: [i64], again: bool) -> [i64]:",
+        "    var out: [i64] = [0]",
+        "    for x in items:",
+        "        out.push(x)",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(x)",
+        "    out",
+        ""
+    ].join("\n")
+
+# The map loop, the repeated lookup and the `.collect().map(` chain of
+# `pa_code_src`, written as prose: in the module docstring (lines 1-10), in a
+# function docstring (lines 13-17) and as `#` comments (lines 18-24). Only
+# lines 12 and 25 are code.
+fn pa_prose_src() -> text:
+    [
+        "\"\"\"",
+        "Module notes with loop shapes the scanner must not read:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    for k in keys:",
+        "        if records.contains(k):",
+        "            print(k)",
+        "    val ys = xs.iter().collect().map(f)",
+        "\"\"\"",
+        "",
+        "fn prose(items: [i64], keys: [i64], records: [i64], xs: [i64], f: fn(i64) -> i64) -> [i64]:",
+        "    \"\"\"",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    \"\"\"",
+        "    # var out: [i64] = []",
+        "    # for x in items:",
+        "    #     out.push(x)",
+        "    # for k in keys:",
+        "    #     if records.contains(k):",
+        "    #         print(k)",
+        "    # val ys = xs.iter().collect().map(f)",
+        "    items",
+        ""
+    ].join("\n")
+
+# The same three shapes as code: map loop line 2, lookup line 6, chain line 8.
+fn pa_code_src() -> text:
+    [
+        "fn as_code(items: [i64], keys: [i64], records: [i64], xs: [i64], f: fn(i64) -> i64) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    for k in keys:",
+        "        if records.contains(k):",
+        "            print(k)",
+        "    val ys = xs.iter().collect().map(f)",
+        "    out",
+        ""
+    ].join("\n")
+
+# Each function has a clean map loop (lines 5 and 15) followed by a second map
+# loop on a shadowed `out` whose push calls `side` (lines 9 and 19): in the
+# same block in `same_block`, inside an `if` arm in `in_arm`.
+fn pa_shadow_src() -> text:
+    [
+        "fn side(x: i64) -> i64:",
+        "    x + 1",
+        "",
+        "fn same_block(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    print(out)",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(side(x))",
+        "    out",
+        "",
+        "fn in_arm(items: [i64], again: bool) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(side(x))",
+        "        print(out)",
+        "    out",
+        ""
+    ].join("\n")
+
+# Line 1 opens a docstring, line 2 holds a chain before the closing `"""`.
+# Line 4 is a function header without parentheses; line 6 is a chain in it.
+fn pa_close_src() -> text:
+    [
+        "\"\"\"Notes for the scanner",
+        "    val ys = xs.iter().collect().map(f)\"\"\"",
+        "",
+        "fn pa_np -> [i64]:",
+        "    val xs: [i64] = [1, 2]",
+        "    xs.iter().collect().map(\\x: x + 1)",
+        ""
+    ].join("\n")
+
+# `@cost(...)` lines in each spelling the contract parser reads. Only c_const
+# (a constant work bound over a loop) and c_lin (a constant io bound) leave
+# an unproved contract.
+fn pa_cost_src() -> text:
+    [
+        "@cost(work: \"O(1)\")",
+        "fn c_const(items: [i64]) -> i64:",
+        "    var t = 0",
+        "    for x in items:",
+        "        t = t + x",
+        "    t",
+        "",
+        "@cost(work: \"O(n^2)\", strict = true)",
+        "fn c_quad(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"O(n log n)\", regime: expected)",
+        "fn c_nlogn(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"linear\")",
+        "@cost(alloc_bytes: \"O(1)\")",
+        "@cost(alloc: \"O(1)\")",
+        "@cost(io: \"O(1)\")",
+        "fn c_lin(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"weird\")",
+        "fn c_odd(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(max_degree: 0)",
+        "@cost(max_degree: 1)",
+        "@cost(max_degree: 2)",
+        "@cost(max_degree: 7)",
+        "fn c_deg(items: [i64]) -> i64:",
+        "    items.len()",
+        ""
+    ].join("\n")
+
+# The other `@cost` spellings the contract parser reads (none leaves an
+# unproved contract), plus `t1`, whose outer loop runs over a call result the
+# typed HIR cannot size, so only the line scan reports its repeated lookup,
+# and `t2`, whose lookup the typed HIR charges.
+fn pa_cost2_src() -> text:
+    [
+        "@cost(work: \"1\", strict: true)",
+        "fn s1(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"constant\", strict=true)",
+        "fn s2(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"O(n*n)\")",
+        "@cost(work: \"quadratic\")",
+        "@cost(work: \"O(n*log(n))\")",
+        "@cost(work: \"nlogn\")",
+        "@cost(work: \"O(n)\")",
+        "@cost(tag: fast)",
+        "fn s3(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "fn mk(n: i64) -> [i64]:",
+        "    [n]",
+        "",
+        "fn t1(n: i64, records: [i64]) -> i64:",
+        "    var hits = 0",
+        "    for k in mk(n):",
+        "        if records.contains(k):",
+        "            hits = hits + 1",
+        "    hits",
+        "",
+        "fn t2(keys: [i64], records: [i64], f: fn(i64) -> i64) -> i64:",
+        "    var hits = 0",
+        "    for k in keys:",
+        "        if records.contains(f(k)):",
+        "            hits = hits + 1",
+        "    hits",
+        ""
+    ].join("\n")
+
+# A map loop whose push passes its value by name: the line scan sees a map
+# idiom, but the typed-HIR site does not match a positional push.
+fn pa_named_src() -> text:
+    [
+        "fn named(xs: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in xs:",
+        "        out.push(value: x + 1)",
+        "    out",
+        ""
+    ].join("\n")
+
+# One function `g` and top-level statements; `last` is the final statement.
+fn pa_top_src(last: text) -> text:
+    [
+        "val PA_LIMIT = 3",
+        "fn g(n: i64) -> i64:",
+        "    n + 1",
+        last,
+        ""
+    ].join("\n")
+
+# `views` walks the lazy view `v` twice (C11).
+fn pa_pipeline_src() -> text:
+    [
+        "fn views(items: [i64]) -> i64:",
+        "    val v = items.iter()",
+        "    for a in v:",
+        "        print(a)",
+        "    for b in v:",
+        "        print(b)",
+        "    0",
+        ""
+    ].join("\n")
+
+# Declarations outside function bodies for the module context text: a struct
+# with a field, a method, a `me` method and a `static fn` (each with a body
+# that must be skipped), a module `val`, and a function (skipped whole).
+fn pa_context_src() -> text:
+    [
+        "struct PaSlot:",
+        "    value: i64",
+        "    fn read(self) -> i64:",
+        "        self.value",
+        "    me bump():",
+        "        self.value = 1",
+        "    static fn make() -> i64:",
+        "        1",
+        "val PA_LIMIT = 3",
+        "fn plain(n: i64) -> i64:",
+        "    n",
+        ""
+    ].join("\n")
+
+# `q_deg` declares a degree bound and ends its `@cost` line with a comment
+# holding one double quote; the parser must read the bound from `max_degree`.
+fn pa_quote_src() -> text:
+    [
+        "@cost(max_degree: 0)  # the \"bound",
+        "fn q_deg(items: [i64]) -> i64:",
+        "    var t = 0",
+        "    for x in items:",
+        "        t = t + x",
+        "    t",
+        ""
+    ].join("\n")
+
+# Two loops over call results the typed HIR cannot size, so only the line scan
+# reports. The lookup on line 8 sits in both loops: each loop reaches it.
+fn pa_nested_src() -> text:
+    [
+        "fn mk(n: i64) -> [i64]:",
+        "    [n]",
+        "",
+        "fn nest(n: i64, records: [i64]) -> i64:",
+        "    var hits = 0",
+        "    for j in mk(n):",
+        "        for k in mk(n):",
+        "            if records.contains(k):",
+        "                hits = hits + 1",
+        "    hits",
+        ""
+    ].join("\n")
+
+# Self recursion (`own`) and mutual recursion (`ping`, `pong`): the typed HIR
+# reports each of the three functions as a recursive group.
+fn pa_recursive_src() -> text:
+    [
+        "fn own(n: i64) -> i64:",
+        "    own(n - 1)",
+        "",
+        "fn ping(n: i64) -> i64:",
+        "    pong(n - 1)",
+        "",
+        "fn pong(n: i64) -> i64:",
+        "    ping(n - 1)",
+        ""
+    ].join("\n")
+
+# `quad` declares a linear work bound over a quadratic nested loop, which the
+# typed HIR bounds exactly: the contract is refuted (PERF-CONTRACT-001).
+fn pa_refuted_src() -> text:
+    [
+        "@cost(work: \"O(n)\")",
+        "fn quad(items: [i64]) -> i64:",
+        "    var t = 0",
+        "    for a in items:",
+        "        for b in items:",
+        "            t = t + 1",
+        "    t",
+        ""
+    ].join("\n")
+
+# Three map loops the line scan accepts and the typed HIR refuses: `untyped`
+# starts from `var out = []` (line 2), `called` iterates a call result (line
+# 8), `wrapped` iterates a parenthesised builder (line 14).
+fn pa_refused_src() -> text:
+    [
+        "fn untyped(items: [i64]) -> [i64]:",
+        "    var out = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    out",
+        "",
+        "fn called(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items.iter():",
+        "        out.push(x)",
+        "    out",
+        "",
+        "fn wrapped(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in (out):",
+        "        out.push(x)",
+        "    out",
+        ""
+    ].join("\n")
+
+# `grp` maps each record of `xs` to the records of `ys` with the same id, a
+# nested key join the redesign advisor reports as PERF-ALG-001 on line 5.
+fn pa_join_src() -> text:
+    [
+        "struct PaRec:",
+        "    id: i64",
+        "",
+        "fn grp(xs: [PaRec], ys: [PaRec]) -> [[PaRec]]:",
+        "    xs.iter().map(\a: ys.iter().filter(\b: b.id == a.id).collect()).collect()",
+        ""
+    ].join("\n")
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+fn pa_codes(findings: [PerfFindingRecordV1]) -> [text]:
+    var codes: [text] = []
+    for f in findings:
+        codes.push(f.rule_code)
+    codes
+
+fn pa_find(findings: [PerfFindingRecordV1], occurrence_id: text) -> Option<PerfFindingRecordV1>:
+    for f in findings:
+        if f.stable_occurrence_id == occurrence_id:
+            return Some(f)
+    None
+
+fn pa_idiom_ids_in(findings: [PerfFindingRecordV1], function_id: text) -> [text]:
+    var ids: [text] = []
+    for f in findings:
+        if f.function_id == function_id and (f.rule_code == "PERF-STYLE-001" or f.rule_code == "PERF-FIX-001"):
+            ids.push(f.stable_occurrence_id)
+    ids
+
+fn pa_codes_for(findings: [PerfFindingRecordV1], function_id: text) -> [text]:
+    var codes: [text] = []
+    for f in findings:
+        if f.function_id == function_id:
+            codes.push(f.rule_code)
+    codes
+
+fn pa_alloc_lines(findings: [PerfFindingRecordV1]) -> [i64]:
+    var lines: [i64] = []
+    for f in findings:
+        if f.rule_code == "PERF-ALLOC-001" and f.stable_occurrence_id.starts_with("PERF-ALLOC-001@"):
+            lines.push(f.primary_span.line)
+    lines
+
+fn pa_alg_ids(findings: [PerfFindingRecordV1]) -> [text]:
+    var ids: [text] = []
+    for f in findings:
+        if f.rule_code == "PERF-ALG-001":
+            ids.push(f.stable_occurrence_id)
+    ids
+
+fn pa_cost_ids(findings: [PerfFindingRecordV1]) -> [text]:
+    var ids: [text] = []
+    for f in findings:
+        if f.rule_code == "PERF-COST-001":
+            ids.push(f.stable_occurrence_id)
+    ids
+
+# 1-based numbers of the scan lines that are not empty.
+fn pa_kept_line_numbers(lines: [text]) -> [i64]:
+    var kept: [i64] = []
+    var i = 0
+    while i < lines.len():
+        if lines[i] != "":
+            kept.push(i + 1)
+        i = i + 1
+    kept
+
+fn pa_extra(path: text, code: text, tier: PerfAnalysisTier, line: i64, col: i64) -> PerfFindingRecordV1:
+    PerfFindingRecordV1(
+        rule_code: code,
+        stable_occurrence_id: code + "@" + path + "#provider/" + line.to_text(),
+        function_id: "provided",
+        file: path,
+        primary_span: Span.new(0, 0, line, col),
+        related_locations: [],
+        message: "Finding added by a registered provider.",
+        evidence: None,
+        tier: tier,
+        semantic_fingerprint: "pa-provider",
+        fix_candidates: []
+    )
+
+# A provider as an external rule family would register it: one finding per
+# admission case the lint entry distinguishes, plus one T3 finding.
+fn pa_provider(req: PerfProfileScanRequestV1) -> [PerfFindingRecordV1]:
+    [
+        pa_extra(req.path, "PERF-CONTRACT-002", PerfAnalysisTier.T1FastLocal, 0, 0),
+        pa_extra(req.path, "PERF-EXT-001", PerfAnalysisTier.T1FastLocal, 2, 3),
+        pa_extra(req.path, "COLL001", PerfAnalysisTier.T1FastLocal, 2, 5),
+        pa_extra(req.path, "PERF-COST-002", PerfAnalysisTier.T3DeepOptional, 1, 1)
+    ]
+
+fn pa_site(path: text, id: text, code: text, function_id: text, line: i64) -> PerfFindingRecordV1:
+    var f = pa_extra(path, code, PerfAnalysisTier.T1FastLocal, line, 1)
+    f.stable_occurrence_id = id
+    f.function_id = function_id
+    f
+
+# A provider whose findings repeat each other: two with no occurrence id on one
+# site, a second finding with the id of the first named one, a third on the
+# same site as that one under another id, and one on the site of the line-scan
+# allocation finding of `pa_code_src` (line 8).
+fn pa_repeating_provider(req: PerfProfileScanRequestV1) -> [PerfFindingRecordV1]:
+    [
+        pa_site(req.path, "", "PERF-EXT-001", "dp", 5),
+        pa_site(req.path, "", "PERF-EXT-001", "dp", 5),
+        pa_site(req.path, "PERF-EXT-002@dp/7", "PERF-EXT-002", "dp", 7),
+        pa_site(req.path, "PERF-EXT-002@dp/7", "PERF-EXT-003", "dp", 9),
+        pa_site(req.path, "PERF-EXT-002@dp/7-again", "PERF-EXT-002", "dp", 7),
+        pa_site(req.path, "PERF-ALLOC-001@provider#as_code/8", "PERF-ALLOC-001", "as_code", 8)
+    ]
+
+
+fn pa_result_for(results: [LintRunResult], code: text) -> Option<LintRunResult>:
+    for r in results:
+        if r.lint.code == code:
+            return Some(r)
+    None
+
+fn pa_result_codes(results: [LintRunResult]) -> [text]:
+    var codes: [text] = []
+    for r in results:
+        codes.push(r.lint.code)
+    codes
+
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+describe "tier gating by perf profile":
+    it "maps each perf profile to the deepest tier it runs":
+        # @req REQ-PA-8-3
+        # @capture(statistics): tier name per profile
+        step("Ask for the maximum tier of perf-fast, perf and perf-deep")
+        expect(max_tier_for_perf_profile_v1(PerfLintProfile.PerfFast).name()).to_equal("T1")
+        expect(max_tier_for_perf_profile_v1(PerfLintProfile.Perf).name()).to_equal("T2")
+        expect(max_tier_for_perf_profile_v1(PerfLintProfile.PerfDeep).name()).to_equal("T3")
+
+    it "reports the repeated scan only from the perf profile up":
+        # @req REQ-PA-C03
+        # @capture(statistics): rule codes per profile and the modeled bound text
+        step("Analyse a records.contains(k) lookup inside a loop over keys under perf-fast")
+        clear_perf_module_snapshots_v1()
+        val fast = collect_perf_profile_findings_v1("pa_scan.spl", pa_scan_src(), PerfLintProfile.PerfFast)
+        expect(pa_codes(fast).contains("PERF-COST-001")).to_equal(false)
+        step("Analyse the same source under perf")
+        clear_perf_module_snapshots_v1()
+        val std_run = collect_perf_profile_findings_v1("pa_scan.spl", pa_scan_src(), PerfLintProfile.Perf)
+        val cost = pa_find(std_run, "lookup:PERF-COST-001")
+        expect(cost.?).to_equal(true)
+        expect(cost.unwrap().message).to_contain("O(keys.length*records.length)")
+        expect(pa_cost_ids(std_run)).to_equal(["lookup:PERF-COST-001"])  # oracle: the typed-HIR finding replaces the line-scan one
+        expect(pa_find(std_run, "PERF-ALG-001@pa_scan.spl#lookup/4").?).to_equal(true)
+
+describe "parse-failure preflight":
+    it "returns one partial coverage note and nothing else when the source does not parse":
+        # @req REQ-PA-I05
+        # @capture(statistics): finding count, code, bound text and fix count
+        step("Analyse a function header with an unclosed parameter list")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_broken.spl", "fn broken(:\n    1\n", PerfLintProfile.Perf)
+        expect(findings.len()).to_equal(1)  # oracle: the preflight returns before any other check runs
+        val note = findings[0]
+        expect(note.rule_code).to_equal("PERF-ANALYSIS-001")
+        expect(note.stable_occurrence_id).to_equal("PERF-ANALYSIS-001@pa_broken.spl#module/0")
+        expect(note.evidence.unwrap().rendered_expression).to_equal("unknown(parse_failure)")
+        expect(note.fix_candidates.len()).to_equal(0)  # oracle: fixes are disabled on parse failure
+
+describe "docstrings and comments are not code":
+    it "reports nothing for loop shapes written in docstrings and comments, and reports them as code":
+        # @req REQ-PA-6-1
+        # @capture(statistics): rule codes for the prose file and for the code file
+        step("Analyse a file that has the map loop, the repeated lookup and the chain only in docstrings and comments")
+        clear_perf_module_snapshots_v1()
+        val prose = collect_perf_profile_findings_v1("pa_prose.spl", pa_prose_src(), PerfLintProfile.Perf)
+        expect(pa_codes(prose)).to_equal([])
+        step("Analyse the same three shapes written as code")
+        clear_perf_module_snapshots_v1()
+        val code = collect_perf_profile_findings_v1("pa_code.spl", pa_code_src(), PerfLintProfile.Perf)
+        expect(pa_idiom_ids_in(code, "as_code")).to_equal(["PERF-STYLE-001:as_code:2"])
+        expect(pa_find(code, "as_code:PERF-COST-001").?).to_equal(true)
+        expect(pa_find(code, "PERF-ALG-001@pa_code.spl#as_code/6").?).to_equal(true)
+        expect(pa_alloc_lines(code)).to_equal([8])  # oracle: line 8 of pa_code_src holds the chain
+
+    it "keeps one entry per source line and empties only docstring and comment lines":
+        # @req REQ-PA-6-1
+        # @capture(statistics): entry count and the line numbers left non-empty
+        step("Split the prose file into scan lines")
+        val lines = perf_scan_code_lines_v1(pa_prose_src())
+        expect(lines.len()).to_equal(pa_prose_src().split("\n").len())
+        expect(pa_kept_line_numbers(lines)).to_equal([12, 25])  # oracle: the function header and the `items` body line
+        expect(lines[24]).to_equal("    items")
+        step("Split the code file, which has no docstring and no comment")
+        expect(perf_scan_code_lines_v1(pa_code_src())).to_equal(pa_code_src().split("\n"))
+
+    it "blanks code-like text before a closing triple quote and names a function declared without parentheses":
+        # @req REQ-PA-6-1
+        # @capture(statistics): kept line numbers and the function of each allocation finding
+        step("Split a file whose docstring closes on a line that also holds a chain")
+        expect(pa_kept_line_numbers(perf_scan_code_lines_v1(pa_close_src()))).to_equal([4, 5, 6])  # oracle: only the code of pa_np
+        step("Analyse it and read the allocation findings")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_close.spl", pa_close_src(), PerfLintProfile.Perf)
+        expect(pa_alloc_lines(findings)).to_equal([6])  # oracle: the docstring chain on line 2 is not reported
+        expect(pa_find(findings, "PERF-ALLOC-001@pa_close.spl#pa_np/6").?).to_equal(true)
+
+describe "function identity text for summary reuse":
+    it "uses the function's own trimmed slice, or the whole file for the module-level function":
+        # @req REQ-PA-I04
+        # @capture(statistics): identity text for a normal span and for an empty span
+        step("Take the identity of a span that covers one padded function line")
+        val content = "x = 1\n   fn a() -> i64: 1   \nprint(2)\n"
+        expect(perf_function_identity_text_v1(content, Span.new(6, 28, 2, 1))).to_equal("fn a() -> i64: 1")
+        step("Take the identity of an empty span, as the function built from top-level statements has")
+        expect(perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1))).to_equal(content)
+        step("Compare two files that differ only in a top-level statement")
+        val edited = "x = 1\n   fn a() -> i64: 1   \nprint(3)\n"
+        expect(perf_function_identity_text_v1(edited, Span.new(0, 0, 1, 1)) == perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1))).to_equal(false)
+        expect(perf_function_identity_text_v1(edited, Span.new(6, 28, 2, 1))).to_equal("fn a() -> i64: 1")
+
+    it "recomputes main and reuses an unchanged function after a top-level edit":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed and reused function names for both analyses
+        step("Analyse a file with function g and the top-level statement print(PA_LIMIT)")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pa_top.spl", pa_top_src("print(PA_LIMIT)"), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("main")
+        step("Change only the top-level statement to print(PA_LIMIT + 1) and analyse again")
+        val _second = collect_perf_profile_findings_v1("pa_top.spl", pa_top_src("print(PA_LIMIT + 1)"), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_equal(["main"])
+        expect(perf_last_module_reused_ids_v1()).to_equal(["g"])
+
+describe "line scanner shapes, materialization chains and module statements":
+    it "accepts only the map shapes that have a fresh builder, a for-in header and one push":
+        # @req REQ-PA-6-1
+        # @capture(statistics): map-idiom finding ids reported per function
+        step("Analyse a file whose function shapes holds rejected and accepted loop shapes")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+        expect(pa_idiom_ids_in(findings, "shapes")).to_equal([
+            "PERF-FIX-001:shapes:41",
+            "PERF-STYLE-001:shapes:44"
+        ])
+        expect(pa_find(findings, "PERF-FIX-001:shapes:41").unwrap().message).to_contain("(S04)")
+        expect(pa_codes(findings).contains("PERF-COST-001")).to_equal(false)
+        expect(pa_codes(findings).contains("PERF-ANALYSIS-001")).to_equal(false)
+        step("Read the map loop inside the top-level if block, which no typed function holds")
+        expect(pa_idiom_ids_in(findings, "<module>")).to_equal(["PERF-FIX-001:<module>:4"])
+        expect(pa_find(findings, "PERF-FIX-001:<module>:4").unwrap().message).to_contain("(S06)")
+
+    it "offers a verified rewrite for a map loop that ends the file, and only a reviewed one in nogc functions":
+        # @req REQ-PA-S01
+        # @capture(statistics): code and applicability of the pa_tail, kept_nogc and plain_nogc findings
+        step("Read the finding for pa_tail, whose push is the last line without a newline")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+        val tail = pa_find(findings, "PERF-STYLE-001:pa_tail:83")
+        expect(tail.?).to_equal(true)
+        expect(tail.unwrap().fix_candidates[0].applicability == PerfFixApplicability.VerifiedSafe).to_equal(true)
+        expect(tail.unwrap().fix_candidates[0].replacement_preview).to_equal("var out: [i64] = items.iter().map(\\x: x).collect()")
+        step("Read the same loop in kept_nogc (@nogc(strict) then @inline) and in plain_nogc (@nogc)")
+        val strict_nogc = pa_find(findings, "PERF-STYLE-001:kept_nogc:70").unwrap()
+        expect(strict_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired).to_equal(true)
+        expect(strict_nogc.message).to_contain("Resource review")
+        val plain_nogc = pa_find(findings, "PERF-STYLE-001:plain_nogc:77").unwrap()
+        expect(plain_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired).to_equal(true)
+
+    it "flags every .collect() in code that feeds another adapter":
+        # @req REQ-PA-5-2
+        # @capture(statistics): lines and function ids of the materialization findings
+        step("Collect the PERF-ALLOC-001 findings of the shapes file")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+        expect(pa_alloc_lines(findings)).to_equal([8, 55, 63])  # oracle: the top-level print, chain and shown_method
+        val in_chain = pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#chain/55").unwrap()
+        expect(in_chain.evidence.unwrap().rendered_expression).to_equal("1_intermediate_buffer")
+        expect(in_chain.primary_span.col).to_equal(14)  # oracle: `.collect()` starts at byte 13 of `    xs.iter().collect().map(f)`
+        expect(pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#<module>/8").?).to_equal(true)
+        expect(pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#shown_method/63").?).to_equal(true)
+
+    it "analyses module statements as a synthesized main and skips extern functions":
+        # @req REQ-PA-C07
+        # @capture(statistics): function names recomputed by the module propagation pass
+        step("Analyse the shapes file, which has top-level statements and one extern function")
+        clear_perf_module_snapshots_v1()
+        val _findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+        val recomputed = perf_last_module_recomputed_ids_v1()
+        expect(recomputed).to_contain("main")
+        expect(recomputed).to_contain("chain")
+        expect(recomputed.contains("pa_external")).to_equal(false)
+
+describe "repeated linear lookup inside a traversal":
+    it "reports only lookups on a typed array that is not the loop variable":
+        # @req REQ-PA-C03
+        # @capture(statistics): PERF-COST-001 finding ids of the lookups file
+        step("Analyse lookups, whose loop over keys mixes linear lookups with receivers the check rejects")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_lookups.spl", pa_lookups_src(), PerfLintProfile.Perf)
+        expect(pa_cost_ids(findings)).to_equal(["lookups:PERF-COST-001"])  # oracle: one typed-HIR finding for the function
+        expect(pa_alg_ids(findings)).to_equal([
+            "PERF-ALG-001@pa_lookups.spl#lookups/13",
+            "PERF-ALG-001@pa_lookups.spl#lookups/19",
+            "PERF-ALG-001@pa_lookups.spl#lookups/20"
+        ])
+
+describe "map idiom safety obligations from the typed-HIR site":
+    it "refuses the rewrite when the HIR loop iterates its own builder":
+        # @req REQ-PA-S03
+        # @capture(statistics): message of the alias_input findings
+        step("Analyse alias_input, whose first loop is `for x in out:`")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
+        expect(pa_find(findings, "PERF-FIX-001:alias_input:2").unwrap().message).to_contain("(S03)")
+        step("Read the finding for the inner loop on a shadowed `out`: the site check finds no pair on its line, so it is refused as unknown")
+        expect(pa_find(findings, "PERF-FIX-001:alias_input:6").unwrap().message).to_contain("unknown callback runtime effect blocks safe conversion (S11)")
+
+    it "refuses the rewrite when the HIR push argument reads the builder":
+        # @req REQ-PA-S04
+        # @capture(statistics): message of the reads_builder findings
+        step("Analyse reads_builder, whose first loop pushes out.len()")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
+        expect(pa_find(findings, "PERF-FIX-001:reads_builder:12").unwrap().message).to_contain("(S04)")
+        expect(pa_find(findings, "PERF-FIX-001:reads_builder:16").unwrap().message).to_contain("(S11)")
+        expect(pa_find(findings, "PERF-FIX-001:reads_builder:16").unwrap().message.contains("(S04)")).to_equal(false)
+
+    it "treats the builder as not fresh when the HIR loop is no push or the builder starts non-empty":
+        # @req REQ-PA-S06
+        # @capture(statistics): messages of the body_not_push and seeded_builder findings
+        step("Analyse body_not_push, whose first loop calls print, and seeded_builder, whose first builder starts as [0]")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
+        expect(pa_find(findings, "PERF-FIX-001:body_not_push:26").unwrap().message).to_contain("builder is not a fresh local allocation (S06)")
+        expect(pa_find(findings, "PERF-FIX-001:seeded_builder:36").unwrap().message).to_contain("builder is not a fresh local allocation (S06)")
+        expect(pa_find(findings, "PERF-FIX-001:body_not_push:22").?).to_equal(false)
+        expect(pa_find(findings, "PERF-FIX-001:seeded_builder:32").?).to_equal(false)
+
+    it "refuses the rewrite when the typed-HIR loop body is not a positional push":
+        # @req REQ-PA-S06
+        # @capture(statistics): PERF-FIX-001 message of the named-argument push
+        step("Analyse named, whose map loop pushes with a named argument, under perf-fast")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_named.spl", pa_named_src(), PerfLintProfile.PerfFast)
+        val fix = pa_find(findings, "PERF-FIX-001:named:2")
+        expect(fix.?).to_equal(true)
+        expect(fix.unwrap().message).to_contain("(S06)")
+        expect(fix.unwrap().message).to_contain("unknown callback runtime effect blocks safe conversion (S11)")
+
+    it "judges a second loop on a shadowed builder by its own loop, never by the first pair":
+        # @req REQ-PA-S11
+        # @capture(statistics): map-idiom finding ids and messages per function
+        step("Analyse same_block and in_arm, each a clean loop then a shadowed builder pushing side(x)")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_shadow.spl", pa_shadow_src(), PerfLintProfile.Perf)
+        expect(pa_idiom_ids_in(findings, "same_block")).to_contain("PERF-FIX-001:same_block:9")
+        expect(pa_idiom_ids_in(findings, "in_arm")).to_contain("PERF-FIX-001:in_arm:19")
+        expect(pa_find(findings, "PERF-STYLE-001:same_block:9").?).to_equal(false)
+        expect(pa_find(findings, "PERF-STYLE-001:in_arm:19").?).to_equal(false)
+        expect(pa_find(findings, "PERF-FIX-001:same_block:9").unwrap().message).to_contain("(S11)")
+        expect(pa_find(findings, "PERF-FIX-001:in_arm:19").unwrap().message).to_contain("(S11)")
+        step("Read the first, clean loop of each function")
+        expect(pa_find(findings, "PERF-FIX-001:in_arm:15").?).to_equal(false)
+        expect(pa_find(findings, "PERF-STYLE-001:in_arm:15").?).to_equal(true)
+
+describe "findings kept from the HIR pipeline":
+    it "keeps the deep plugin's coverage note only when a deep plugin ran":
+        # @req REQ-PA-I06
+        # @capture(statistics): PERF-ANALYSIS-001 occurrence ids with and without a plugin
+        val cfg = default_perf_summarizer_config_v1()
+        val plugin = DeepAnalyzerPluginV1(
+            plugin_id: "pa_slow_v1",
+            packaging: DeepPluginPackagingKindV1.StaticLinked,
+            analyzer_version: cfg.analyzer_version,
+            model_version: cfg.model_version,
+            supported_config_fingerprint: cfg.configuration_fingerprint,
+            implementation_identity: "pa-impl-1",
+            solver_kind: DeepSolverKindV1.DifferenceConstraintLoopBound,
+            simulated_step_cost_ms: 50
+        )
+        step("Analyse the tiny file under perf-deep with a plugin whose step costs more than the 25 ms budget")
+        clear_perf_module_snapshots_v1()
+        val with_plugin = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, Some(plugin))
+        expect(pa_codes(with_plugin)).to_contain("PERF-ANALYSIS-001")
+        step("Analyse it again with no plugin")
+        clear_perf_module_snapshots_v1()
+        val without = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, None)
+        expect(pa_codes(without).contains("PERF-ANALYSIS-001")).to_equal(false)
+
+    it "passes the @cost contracts of each function to its pipeline run":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract finding ids of the @cost file
+        step("Analyse functions declaring constant, quadratic, n log n, linear, unparsed and max_degree bounds")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_cost.spl", pa_cost_src(), PerfLintProfile.Perf)
+        var contract_ids: [text] = []
+        for f in findings:
+            if f.rule_code.starts_with("PERF-CONTRACT-"):
+                contract_ids.push(f.stable_occurrence_id)
+        expect(contract_ids).to_equal([
+            "PERF-CONTRACT-002@pa_cost.spl#c_const",
+            "PERF-CONTRACT-002@pa_cost.spl#c_lin"
+        ])
+        expect(pa_find(findings, "PERF-CONTRACT-002@pa_cost.spl#c_lin").unwrap().message).to_contain("io_calls")
+
+    it "reads every bound spelling and keeps the line-scan cost finding only where the typed HIR has none":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract and PERF-COST-001 finding ids of the second @cost file
+        step("Analyse functions declaring 1, constant, O(n*n), quadratic, O(n*log(n)), nlogn, O(n) and an unquoted @cost")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_cost2.spl", pa_cost2_src(), PerfLintProfile.Perf)
+        var contract_ids: [text] = []
+        for f in findings:
+            if f.rule_code.starts_with("PERF-CONTRACT-"):
+                contract_ids.push(f.stable_occurrence_id)
+        expect(contract_ids).to_equal([])
+        step("The lookup over a call result is reported by the line scan; the typed-HIR one is not repeated")
+        expect(pa_cost_ids(findings)).to_equal(["t2:PERF-COST-001", "PERF-COST-001@pa_cost2.spl#t1/24"])
+
+    it "gives every finding a non-empty occurrence id":
+        # @req REQ-PA-C03
+        # @capture(statistics): count of findings with an empty occurrence id
+        step("Analyse every fixture under perf-deep and look for an empty stable_occurrence_id")
+        val fixtures = [
+            pa_scan_src(), pa_tiny_src(), pa_shapes_src(), pa_lookups_src(), pa_sites_src(), pa_prose_src(),
+            pa_code_src(), pa_shadow_src(), pa_close_src(), pa_cost_src(), pa_cost2_src(), pa_named_src(),
+            pa_pipeline_src(), pa_top_src("print(PA_LIMIT)")
+        ]
+        var total = 0
+        var empty = 0
+        for src in fixtures:
+            clear_perf_module_snapshots_v1()
+            for f in collect_perf_profile_findings_v1("pa_ids.spl", src, PerfLintProfile.PerfDeep):
+                total = total + 1
+                if f.stable_occurrence_id == "":
+                    empty = empty + 1
+        expect(total > 0).to_equal(true)
+        expect(empty).to_equal(0)  # oracle: the rule de-duplicates by this id, so no producer may leave it empty
+
+    it "keeps both the lazy-view allocation and cost findings":
+        # @req REQ-PA-C11
+        # @capture(statistics): rule codes of views under perf-fast
+        step("Analyse views, which enumerates one lazy view twice, under perf-fast")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_pipeline.spl", pa_pipeline_src(), PerfLintProfile.PerfFast)
+        expect(pa_codes_for(findings, "views")).to_contain("PERF-ALLOC-001")
+        expect(pa_codes_for(findings, "views")).to_contain("PERF-COST-001")
+
+describe "per-file snapshot store":
+    it "empties the store when a 65th file is analysed":
+        # @req REQ-PA-12-2
+        # @capture(statistics): reused counts for the first and the last file after the overflow
+        step("Analyse pa_cache_0.spl to pa_cache_64.spl once each under perf")
+        clear_perf_module_snapshots_v1()
+        var i = 0
+        while i < 65:
+            val _f = collect_perf_profile_findings_v1("pa_cache_" + i.to_text() + ".spl", pa_tiny_src(), PerfLintProfile.Perf)
+            i = i + 1
+        step("Analyse the last file again")
+        val _last = collect_perf_profile_findings_v1("pa_cache_64.spl", pa_tiny_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1().len()).to_equal(1)  # oracle: pa_cache_64 was stored after the store was emptied
+        step("Analyse the first file again")
+        val _first = collect_perf_profile_findings_v1("pa_cache_0.spl", pa_tiny_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1().len()).to_equal(0)  # oracle: pa_cache_0 was dropped when the 65th file arrived
+
+describe "registered finding providers":
+    it "adds provider findings up to the profile's tier":
+        # @req REQ-PA-8-1
+        # @capture(statistics): rule codes under perf and under perf-deep
+        step("Register a provider and analyse a small file under perf")
+        clear_perf_module_snapshots_v1()
+        register_perf_finding_provider_v1(pa_provider)
+        val std_run = pa_codes(collect_perf_profile_findings_v1("pa_prov.spl", pa_tiny_src(), PerfLintProfile.Perf))
+        step("Analyse it again under perf-deep, then remove the provider")
+        val deep_run = pa_codes(collect_perf_profile_findings_v1("pa_prov.spl", pa_tiny_src(), PerfLintProfile.PerfDeep))
+        clear_perf_finding_providers_v1()
+        expect(std_run).to_contain("PERF-CONTRACT-002")
+        expect(std_run).to_contain("COLL001")
+        expect(std_run.contains("PERF-COST-002")).to_equal(false)
+        expect(deep_run).to_contain("PERF-COST-002")
+        val after = pa_codes(collect_perf_profile_findings_v1("pa_prov.spl", pa_tiny_src(), PerfLintProfile.PerfDeep))
+        expect(after.contains("PERF-COST-002")).to_equal(false)
+
+describe "admission of the perf analysis by profile and config":
+    it "runs nothing for a config with no perf profile and no perf rule level":
+        # @req REQ-PA-I10
+        # @capture(statistics): number of diagnostics returned
+        step("Lint the repeated-scan source with a default config")
+        clear_perf_module_snapshots_v1()
+        val results = run_admitted_perf_analysis_lints_v1(LintConfig.new(), "pa_scan.spl", pa_scan_src())
+        expect(results.len()).to_equal(0)  # oracle: no profile and no explicit perf level selects no analysis
+
+    it "runs the perf profile when a perf rule level is set explicitly":
+        # @req REQ-PA-11-3
+        # @capture(statistics): rule codes returned for an explicit perf rule level
+        step("Set perf_repeated_scan_cost to warn on a default config and lint the scan source")
+        clear_perf_module_snapshots_v1()
+        var config = LintConfig.new()
+        config.set_level("perf_repeated_scan_cost", LintLevel.Warn)
+        val codes = pa_result_codes(run_admitted_perf_analysis_lints_v1(config, "pa_scan.spl", pa_scan_src()))
+        expect(codes).to_contain("PERF-COST-001")
+
+    it "runs nothing when every perf rule is switched off":
+        # @req REQ-PA-11-3
+        # @capture(statistics): number of diagnostics returned
+        step("Set all nine perf rules to allow and lint the scan source")
+        clear_perf_module_snapshots_v1()
+        var config = LintConfig.new()
+        for name in lint_perf_rule_names():
+            config.set_level(name, LintLevel.Allow)
+        val results = run_admitted_perf_analysis_lints_v1(config, "pa_scan.spl", pa_scan_src())
+        expect(results.len()).to_equal(0)  # oracle: no perf rule is admitted, so the analysis is skipped
+
+    it "ignores files that are not Simple source":
+        # @req REQ-PA-11-3
+        # @capture(statistics): number of diagnostics returned for a .txt path
+        step("Lint the scan source under the perf profile with a .txt path")
+        var config = LintConfig.new()
+        lint_apply_perf_profile(config, PerfLintProfile.Perf)
+        val results = run_admitted_perf_analysis_lints_v1(config, "pa_notes.txt", pa_scan_src())
+        expect(results.len()).to_equal(0)  # oracle: only paths ending in .spl are analysed
+
+describe "severity and evidence of emitted diagnostics":
+    it "takes a contract finding's level from the config and marks it typed-proven":
+        # @req REQ-PA-9-2
+        # @capture(artifact): level, position, evidence and fix hint of the provider diagnostics
+        step("Register the provider, set perf_resource_contract_unproved to deny and lint a small file")
+        clear_perf_module_snapshots_v1()
+        register_perf_finding_provider_v1(pa_provider)
+        var config = LintConfig.new()
+        config.set_level("perf_resource_contract_unproved", LintLevel.Deny)
+        val results = run_admitted_perf_analysis_lints_v1(config, "pa_admit.spl", pa_tiny_src())
+        clear_perf_finding_providers_v1()
+        val contract = pa_result_for(results, "PERF-CONTRACT-002").unwrap()
+        expect(contract.lint.level == LintLevel.Deny).to_equal(true)
+        expect(contract.lint.evidence_tier == LintEvidenceTier.TypedProven).to_equal(true)
+        expect(contract.lint.evidence).to_equal(["tier=T1"])
+        expect(contract.lint.fix_hint.?).to_equal(false)
+        expect(contract.line).to_equal(1)  # oracle: a provider span on line 0 is printed on line 1
+        expect(contract.column).to_equal(0)  # oracle: a provider span column 0 stays 0
+        step("Read the diagnostics whose codes map to no perf rule")
+        val unknown = pa_result_for(results, "PERF-EXT-001").unwrap()
+        expect(unknown.lint.level == LintLevel.Warn).to_equal(true)
+        expect(unknown.lint.evidence_tier == LintEvidenceTier.ParsedStructural).to_equal(true)
+        expect(unknown.column).to_equal(3)  # oracle: pa_provider gives PERF-EXT-001 column 3
+        expect(pa_result_for(results, "COLL001").?).to_equal(true)
+        expect(pa_result_for(results, "PERF-COST-002").?).to_equal(false)
+
+    it "drops a provider finding whose own perf rule is switched off":
+        # @req REQ-PA-9-2
+        # @capture(statistics): rule codes returned with perf_resource_contract_unproved at allow
+        step("Register the provider, allow perf_resource_contract_unproved, warn on perf_repeated_scan_cost and lint")
+        clear_perf_module_snapshots_v1()
+        register_perf_finding_provider_v1(pa_provider)
+        var config = LintConfig.new()
+        config.set_level("perf_resource_contract_unproved", LintLevel.Allow)
+        config.set_level("perf_repeated_scan_cost", LintLevel.Warn)
+        val codes = pa_result_codes(run_admitted_perf_analysis_lints_v1(config, "pa_admit.spl", pa_tiny_src()))
+        clear_perf_finding_providers_v1()
+        expect(codes.contains("PERF-CONTRACT-002")).to_equal(false)
+        expect(codes).to_contain("PERF-EXT-001")
+
+describe "--explain text and JSON":
+    it "finds a rule by its config name or by a lower-case code with spaces":
+        # @req REQ-PA-11-3
+        # @capture(statistics): rule codes found per lookup text
+        step("Look up perf_repeated_scan_cost, then ' perf-alloc-001 ', then an unknown code")
+        expect(perf_rule_explanation_v1("perf_repeated_scan_cost").unwrap().rule_code).to_equal("PERF-COST-001")
+        expect(perf_rule_explanation_v1(" perf-alloc-001 ").unwrap().config_name).to_equal("perf_avoidable_materialization")
+        expect(perf_rule_explanation_v1("PERF-NOPE-001").?).to_equal(false)
+
+    it "renders the explanation as text lines and as one JSON object":
+        # @req REQ-PA-11-3
+        # @capture(artifact): the rendered text and JSON for PERF-COST-001
+        step("Format the PERF-COST-001 explanation as text and as JSON")
+        val exp = perf_rule_explanation_v1("PERF-COST-001").unwrap()
+        val lines = format_perf_rule_explanation_text_v1(exp).split("\n")
+        expect(lines.len()).to_equal(10)  # oracle: 6 header lines, 2 evidence items, the safe-fix header and 1 condition
+        expect(lines[1]).to_equal("Analysis Tier: T2 (LintCostTier: High)")
+        val json = format_perf_rule_explanation_json_v1(exp)
+        expect(json).to_contain("\"name\":\"perf_repeated_scan_cost\"")
+        expect(json).to_contain("\"tier\":\"T2\"")
+
+describe "git porcelain parsing for --changed":
+    it "keeps changed .spl paths once, sorted, and skips deleted entries":
+        # @req REQ-PA-11-3
+        # @capture(statistics): the parsed path list
+        step("Parse porcelain output with CRLF, deletions, quoting, backslashes and a repeat")
+        val porcelain = [
+            " M src/a.spl\r",
+            "D  src/gone.spl",
+            "DD src/both_gone.spl",
+            " D src/wt_gone.spl",
+            "?? \"src/with space.spl\"",
+            "?? \"src/open_quote.spl",
+            "?? \"",
+            " M src\\win\\c.spl",
+            " M src/a.spl",
+            "ab"
+        ].join("\n")
+        expect(parse_git_status_changed_spl_files_v1(porcelain)).to_equal([
+            "\"src/open_quote.spl",
+            "src/a.spl",
+            "src/win/c.spl",
+            "src/with space.spl"
+        ])
+
+describe "findings that repeat an earlier finding":
+    it "keeps one finding for a repeated lookup reached from two loops":
+        # @req REQ-PA-C03
+        # @capture(statistics): cost and redesign ids of the nested lookup
+        step("Analyse a lookup inside two nested loops over call results under perf")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_nested.spl", pa_nested_src(), PerfLintProfile.Perf)
+        expect(pa_cost_ids(findings)).to_equal(["PERF-COST-001@pa_nested.spl#nest/8"])  # oracle: both loops reach line 8, the second report is the same site
+        expect(pa_alg_ids(findings)).to_equal(["PERF-ALG-001@pa_nested.spl#nest/8"])
+
+    it "keeps one finding per recursive group member":
+        # @req REQ-PA-I03
+        # @capture(statistics): occurrence ids of the recursion findings
+        step("Analyse a self-recursive function and a mutually recursive pair under perf")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_rec.spl", pa_recursive_src(), PerfLintProfile.Perf)
+        var ids: [text] = []
+        for f in findings:
+            ids.push(f.stable_occurrence_id)
+        expect(ids.len()).to_equal(3)
+        expect(ids).to_contain("own:PERF-ANALYSIS-001:recursive_scc")
+        expect(ids).to_contain("ping:PERF-ANALYSIS-001:recursive_scc")
+        expect(ids).to_contain("pong:PERF-ANALYSIS-001:recursive_scc")
+
+    it "drops a provider finding that repeats an id or a site":
+        # @req REQ-PA-8-1
+        # @capture(statistics): provider rule codes kept for the repeating provider
+        step("Register the repeating provider and analyse the code file under perf")
+        clear_perf_module_snapshots_v1()
+        register_perf_finding_provider_v1(pa_repeating_provider)
+        val findings = collect_perf_profile_findings_v1("pa_dup.spl", pa_code_src(), PerfLintProfile.Perf)
+        clear_perf_finding_providers_v1()
+        var kept: [text] = []
+        for f in findings:
+            if f.function_id == "dp":
+                kept.push(f.rule_code + "@" + f.primary_span.line.to_text())
+        expect(kept).to_equal(["PERF-EXT-001@5", "PERF-EXT-002@7"])  # oracle: a repeated empty id repeats its site; a repeated id is dropped even on another site; a new id on a kept site is dropped
+        var alloc_at_8 = 0
+        for f in findings:
+            if f.function_id == "as_code" and f.rule_code == "PERF-ALLOC-001":
+                alloc_at_8 = alloc_at_8 + 1
+        expect(alloc_at_8).to_equal(1)  # oracle: the provider's allocation finding on line 8 repeats the line-scan site
+
+describe "declaration text for the module cache":
+    it "keeps type and value declarations and drops method bodies":
+        # @req REQ-PA-I03
+        # @capture(artifact): the module context text
+        step("Read the declaration text of a struct with methods, a module value and a function")
+        val ctx = perf_module_context_text_v1(pa_context_src())
+        expect(ctx).to_equal("struct PaSlot:\nvalue: i64\nval PA_LIMIT = 3")  # oracle: only fields and top-level declarations; `fn`, `me` and `static fn` members are skipped with their bodies
+
+describe "cost contract comments":
+    it "reads a degree bound whose line ends with a comment holding one quote":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract finding ids of the quote file
+        step("Analyse a function declaring max_degree 0 over a loop, its @cost line ending in a comment with one quote")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_quote.spl", pa_quote_src(), PerfLintProfile.Perf)
+        var contract_ids: [text] = []
+        for f in findings:
+            if f.rule_code.starts_with("PERF-CONTRACT-"):
+                contract_ids.push(f.stable_occurrence_id)
+        expect(contract_ids).to_equal(["PERF-CONTRACT-002@pa_quote.spl#q_deg"])  # oracle: a constant degree bound over a loop is unproved
+
+describe "lint entry for profiles and refused rewrites":
+    it "runs nothing for the normal build profile":
+        # @req REQ-PA-11-3
+        # @capture(statistics): number of diagnostics returned for a normal build
+        step("Lint the scan source with the tier profile set to normal build")
+        clear_perf_module_snapshots_v1()
+        var config = LintConfig.new()
+        config.tier_profile = LintTierProfile.NormalBuild
+        val results = run_admitted_perf_analysis_lints_v1(config, "pa_scan.spl", pa_scan_src())
+        expect(results.len()).to_equal(0)  # oracle: a normal build never runs the perf analysis
+
+    it "skips a refused rewrite and prints a verified rewrite as a hint":
+        # @req REQ-PA-11-3
+        # @capture(statistics): rule codes and hint flags returned for the sites file and the code file
+        step("Lint the file whose map loops are refused under the perf profile")
+        clear_perf_module_snapshots_v1()
+        var config = LintConfig.new()
+        lint_apply_perf_profile(config, PerfLintProfile.Perf)
+        val refused = pa_result_codes(run_admitted_perf_analysis_lints_v1(config, "pa_sites.spl", pa_sites_src()))
+        expect(refused.contains("PERF-FIX-001")).to_equal(false)  # oracle: a refused rewrite is not printed
+        step("Lint the file with a verified map loop")
+        clear_perf_module_snapshots_v1()
+        val verified = run_admitted_perf_analysis_lints_v1(config, "pa_code.spl", pa_code_src())
+        val style = pa_result_for(verified, "PERF-STYLE-001").unwrap()
+        expect(style.lint.is_hint).to_equal(true)  # oracle: the rewrite hint is never counted as a warning
+        expect(pa_result_for(verified, "PERF-ALLOC-001").unwrap().lint.is_hint).to_equal(false)
+
+describe "git porcelain renames":
+    it "keeps the new path of a renamed file":
+        # @req REQ-PA-11-3
+        # @capture(statistics): the parsed path list
+        step("Parse a rename line and a rename into a quoted path")
+        val porcelain = ["R  src/old.spl -> src/new.spl", "R  src/a.txt -> \"src/b c.spl\""].join("\n")
+        expect(parse_git_status_changed_spl_files_v1(porcelain)).to_equal(["src/b c.spl", "src/new.spl"])
+
+describe "contracts the modeled bound refutes":
+    it "reports a declared linear bound that a nested loop exceeds":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract finding ids of the refuted file
+        step("Analyse a function declaring O(n) work over a nested loop under perf")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_refuted.spl", pa_refuted_src(), PerfLintProfile.Perf)
+        expect(pa_codes_for(findings, "quad")).to_contain("PERF-CONTRACT-001")
+        expect(pa_find(findings, "PERF-CONTRACT-001@pa_refuted.spl#quad").?).to_equal(true)
+
+describe "map loops the typed HIR refuses":
+    it "refuses an untyped builder, a call result and a parenthesised builder":
+        # @req REQ-PA-C09
+        # @capture(statistics): refusal ids of the three functions
+        step("Analyse an untyped builder, a loop over a call result and a loop over the builder itself under perf")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_refused.spl", pa_refused_src(), PerfLintProfile.Perf)
+        expect(pa_idiom_ids_in(findings, "untyped")).to_equal(["PERF-FIX-001:untyped:2"])  # oracle: the builder has no array type, so it is not a fresh array
+        expect(pa_idiom_ids_in(findings, "called")).to_equal(["PERF-FIX-001:called:8"])  # oracle: a call result is not a known sequence
+        expect(pa_idiom_ids_in(findings, "wrapped")).to_equal(["PERF-FIX-001:wrapped:14"])  # oracle: the loop reads the builder it fills
+
+describe "nested key join from the redesign advisor":
+    it "keeps the advisor's join finding":
+        # @req REQ-PA-C03
+        # @capture(statistics): redesign ids of the join file
+        step("Analyse a map over one array whose lambda filters another by key under perf")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_join.spl", pa_join_src(), PerfLintProfile.Perf)
+        expect(pa_alg_ids(findings)).to_equal(["PERF-ALG-001:nested_key_join:grp:5"])
+
+describe "warm snapshot store":
+    it "repeats the same findings on a warm run and after a line is inserted above":
+        # @req REQ-PA-I04
+        # @capture(statistics): finding ids on the cold run, the warm run and the shifted run
+        step("Analyse the recursive file twice under perf, keeping the snapshot store")
+        clear_perf_module_snapshots_v1()
+        val cold = collect_perf_profile_findings_v1("pa_warm.spl", pa_recursive_src(), PerfLintProfile.Perf)
+        val warm = collect_perf_profile_findings_v1("pa_warm.spl", pa_recursive_src(), PerfLintProfile.Perf)
+        var cold_ids: [text] = []
+        for f in cold:
+            cold_ids.push(f.stable_occurrence_id)
+        var warm_ids: [text] = []
+        for f in warm:
+            warm_ids.push(f.stable_occurrence_id)
+        expect(cold_ids.len()).to_equal(3)
+        expect(warm_ids).to_equal(cold_ids)  # oracle: a reused summary yields each finding once, as the first run did
+        step("Insert a comment line above the first function and analyse again")
+        val shifted = collect_perf_profile_findings_v1("pa_warm.spl", "# shifted\n" + pa_recursive_src(), PerfLintProfile.Perf)
+        var shifted_ids: [text] = []
+        var shifted_lines: [i64] = []
+        for f in shifted:
+            shifted_ids.push(f.stable_occurrence_id)
+            shifted_lines.push(f.primary_span.line)
+        expect(shifted_ids).to_equal(cold_ids)  # oracle: occurrence ids name the function, so a line shift keeps them and adds no repeat
+        var cold_lines: [i64] = []
+        for f in cold:
+            cold_lines.push(f.primary_span.line + 1)
+        expect(shifted_lines).to_equal(cold_lines)  # oracle: each finding moves down by the one inserted line

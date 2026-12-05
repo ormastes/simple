@@ -214,3 +214,9 @@ BLOCKED rows kept visible in the plan with owner and resume command: Linux io_ur
 - Write a new SimpleOS async I/O implementation for WP-09: rejected, the v1 positioned stack exists; `io_rw.spl` is retired onto it.
 - Design display/input services: rejected, `src/os/sosix/host/service_contract.spl` already defines them; wire, do not redesign.
 - Keep both Future implementations as peers: rejected, one canonical + one executor variant + shims.
+
+## 10. Normative host-access policy
+
+- Architecture & gates: [Simple host access through SoSIX and HAL](../../04_architecture/runtime/rt_api/host_access_sosix_hal.md) ([TLDR](../../04_architecture/runtime/rt_api/host_access_sosix_hal_tldr.md))
+- Reviewed grant registry: [host_access_policy.sdn](../../../config/policy/host_access_policy.sdn)
+

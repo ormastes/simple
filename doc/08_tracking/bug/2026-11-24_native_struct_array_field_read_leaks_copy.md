@@ -1,7 +1,7 @@
 # Native: reading an array field off a struct copies the array and never frees it
 
 - Id: native_struct_array_field_read_leaks_copy_2026-11-24
-- Status: open
+- Status: open on the native lane (`native-build`); fixed on the seed JIT lane 2026-12-01 (S2, see the last section)
 - Found: 2026-11-24, duplicate-check RSS work (work/dupchk-mem)
 - Layer: native codegen / runtime (seed `native-build`, `SIMPLE_NATIVE_BUILD_RUST=1`)
 
@@ -37,3 +37,76 @@ only from locals.
 
 A field read should borrow the array or share it through a refcount. If it
 does copy, the copy must be freed when the local goes out of scope.
+
+## 2026-12-01: also the seed JIT (`bin/simple run`), and it hits fonts
+
+Same defect on the default JIT lane (seed `8bbad247f3b46666`, cranelift JIT),
+with the field read bound to a local of a struct PARAMETER and then passed as
+a call argument:
+
+```simple
+class Holder:
+    bytes: [u8]
+fn rd(b: [u8], i: i64) -> i64: b[i] as i64
+fn via_local(h: Holder) -> i64:
+    val b = h.bytes      # rt_array_copy; the copy escapes into rd(), never freed
+    rd(b, 5)
+fn via_field(h: Holder) -> i64:
+    rd(h.bytes, 5)       # no copy
+```
+
+2 MB array, 24 calls: `via_local` +1,368 KB/call under the JIT, 3 KB/call
+interpreted; `via_field` 3 KB/call on both. Mechanism: `lowering_stmt.rs`
+emits `rt_array_copy` for a PLACE-bound array `Let` (value semantics), and the
+S1 block-end release (`array_move.rs`) disqualifies any local used as a call
+argument, so the copy is never freed (design
+`doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`, stage S2).
+
+Impact: the font table parsers did `val blob = font.blob`, so every font load
+retained the whole face (1.7 MB NotoSansMono) once per parser:
+`parse_fvar_axes` +1,468 KB/call, `validate_default_glyf_font` +1,318,
+`load_selected_font_file` +4,247. That was most of the ~26 MB/frame growth of
+one-shot CPU GUI frames
+(`gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md`).
+Library workaround (pass `font.blob` as an argument) in `sfnt.spl`
+`parse_fvar_axes` and `sfnt_cmap.spl` `parse_cmap_format4/12`, pinned by
+`test/05_perf/text/sfnt_parse_rss_spec.spl` (red 1.4 MB/call -> green, JIT).
+The same shape remains in about 20 other library sites
+(`skia/feature/glyph/ot_parser_*.spl`, `scv/parser_*.spl`, zstd, jit_runner);
+the real fix is S2 in the seed, not more call-site rewrites.
+
+## 2026-12-01: seed JIT fixed (S2); native lane still open
+
+Branch `work/seed-jit-s2-20261201`. The copy is still made (value semantics
+are unchanged) and is now released, on the JIT lane only:
+
+- A local passed as a call argument stays releasable when every co-compiled
+  definition of the callee only borrows that parameter (scalar index read or
+  store, `len`, or passing it on to another borrowing parameter). The callee
+  summary is `BorrowSummary` in
+  `src/compiler_rust/compiler/src/mir/lower/array_move.rs`.
+- `return`, `break` and `continue` after the declaration release the local on
+  that edge.
+
+Measured on aarch64 Linux, base seed sha256 `b3286811f4c32916` against the
+fixed build `eeef8af92b54ff69`, both `--features vulkan,cuda`:
+
+| probe | base | fixed |
+|---|---|---|
+| repro above, 2 MB array, 24 calls, `via_local` | +1,573 KB/call | 0 KB/call (noise) |
+| `sfnt_parse_rss_spec`, parsers folded back to `val blob = font.blob` | 3,856 KB/call | 0 to 11 KB/call |
+
+The library workaround is removed: `parse_fvar_axes` and
+`parse_cmap_format4/12` bind `val blob = font.blob` again. A seed built before
+this fix leaks on that source, so the seed must be redeployed with it.
+
+Not covered, by design of the proof (each still leaks its copy): a callee
+that is a method, generic, extern or reached through a function value; a
+callee that stores, returns or captures the parameter; float, `u64`, text and
+nested-array elements; a struct that dies while holding the array (design
+stage S5). The native lane (`SIMPLE_NATIVE_BUILD_RUST=1`) has no release at
+all, so the original repro at the top of this file is unchanged there.
+
+Specs: `test/01_unit/compiler_core/interpreter/jit_block_array_release_s2_spec.spl`
+(22 examples: 12 failed on the base seed, 22 pass), Rust pins in
+`mir/lower/tests/array_release_tests.rs`.

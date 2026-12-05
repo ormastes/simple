@@ -108,6 +108,43 @@ impl Semaphore {
         Ok(Self { device, semaphore })
     }
 
+    /// Create a new binary semaphore backed by an exportable OPAQUE_FD handle
+    /// for zero-copy CUDA/external timeline handoffs.
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn new_external_opaque_fd(device: Arc<VulkanDevice>) -> VulkanResult<Self> {
+        if !device.supports_external_semaphore_fd() {
+            return Err(VulkanError::SyncError(
+                "VK_KHR_external_semaphore_fd is not supported on this device".to_string(),
+            ));
+        }
+        let mut export_info = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut export_info);
+        let semaphore = unsafe {
+            device
+                .handle()
+                .create_semaphore(&create_info, None)
+                .map_err(|e| VulkanError::SyncError(format!("Create external semaphore: {:?}", e)))?
+        };
+        Ok(Self { device, semaphore })
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn export_opaque_fd(&self) -> VulkanResult<i32> {
+        let loader = self
+            .device
+            .external_semaphore_fd_loader()
+            .ok_or_else(|| VulkanError::SyncError("VK_KHR_external_semaphore_fd unavailable".to_string()))?;
+        let get_info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(self.semaphore)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        unsafe {
+            loader
+                .get_semaphore_fd(&get_info)
+                .map_err(|e| VulkanError::SyncError(format!("vkGetSemaphoreFdKHR: {e:?}")))
+        }
+    }
+
     /// Get the Vulkan semaphore handle
     pub fn handle(&self) -> vk::Semaphore {
         self.semaphore

@@ -17,6 +17,72 @@ use super::error::{LowerError, LowerResult};
 use super::lowerer::Lowerer;
 
 impl Lowerer {
+    fn is_canonical_stdlib_builtin_definition(path_or_owner: &str, name: &str) -> bool {
+        let normalized = path_or_owner.replace('\\', "/");
+        match name {
+            "Option" => {
+                normalized.ends_with("core/option.spl")
+                    || normalized.ends_with("core.option")
+            }
+            "Result" => {
+                normalized.ends_with("core/result.spl")
+                    || normalized.ends_with("core.result")
+            }
+            "text" => {
+                normalized.ends_with("core/string_core.spl")
+                    || normalized.ends_with("core.string_core")
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn check_not_builtin_type_name(
+        &self,
+        kind: &'static str,
+        name: &str,
+        attrs: &[ast::Attribute],
+    ) -> LowerResult<()> {
+        if !TypeRegistry::is_builtin_type_name(name) {
+            return Ok(());
+        }
+        let owner = Self::flatten_owner_of(attrs.iter().map(|a| a.name.as_str()));
+        if let Some(ref owner_name) = owner {
+            if Self::is_canonical_stdlib_builtin_definition(owner_name, name) {
+                return Ok(());
+            }
+        } else if let Some(ref current_file) = self.current_file {
+            let file_str = current_file.to_string_lossy();
+            if Self::is_canonical_stdlib_builtin_definition(&file_str, name) {
+                return Ok(());
+            }
+        }
+        Err(LowerError::BuiltinTypeRedeclaration {
+            kind,
+            name: name.to_string(),
+        })
+    }
+
+    pub(crate) fn validate_user_type_declarations(&self, ast_module: &ast::Module) -> LowerResult<()> {
+        for item in &ast_module.items {
+            match item {
+                ast::Node::Struct(s) => self.check_not_builtin_type_name("struct", &s.name, &s.attributes)?,
+                ast::Node::Class(c) => {
+                    let kind = if c.is_value_type { "struct" } else { "class" };
+                    self.check_not_builtin_type_name(kind, &c.name, &c.attributes)?;
+                }
+                ast::Node::Enum(e) => self.check_not_builtin_type_name("enum", &e.name, &e.attributes)?,
+                ast::Node::Actor(a) => self.check_not_builtin_type_name("actor", &a.name, &[])?,
+                ast::Node::Trait(t) => self.check_not_builtin_type_name("trait", &t.name, &[])?,
+                ast::Node::TypeAlias(ta) => self.check_not_builtin_type_name("type", &ta.name, &[])?,
+                ast::Node::ClassAlias(ca) => self.check_not_builtin_type_name("type", &ca.name, &[])?,
+                ast::Node::Bitfield(bf) => self.check_not_builtin_type_name("bitfield", &bf.name, &[])?,
+                ast::Node::Mixin(m) => self.check_not_builtin_type_name("mixin", &m.name, &[])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn record_field_declarations(&mut self, type_id: TypeId, owner: String, fields: &[ast::Field]) {
         let declared = fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
         match self.struct_field_declared_types.get(&type_id) {
@@ -61,6 +127,8 @@ impl Lowerer {
     /// inherits all invariants from the parent. This ensures Liskov Substitution
     /// Principle - a child class must maintain all parent invariants.
     pub(crate) fn register_class(&mut self, c: &ast::ClassDef) -> LowerResult<TypeId> {
+        let kind = if c.is_value_type { "struct" } else { "class" };
+        self.check_not_builtin_type_name(kind, &c.name, &c.attributes)?;
         // See `register_struct` below: record the declaring file so
         // `lower_struct_init_fields` can tell a typo from a bare-name collision.
         // Classes need this as much as structs -- the reported bug's repro
@@ -171,6 +239,7 @@ impl Lowerer {
     }
 
     pub(crate) fn register_struct(&mut self, s: &ast::StructDef) -> LowerResult<TypeId> {
+        self.check_not_builtin_type_name("struct", &s.name, &s.attributes)?;
         // If this struct has `@packed` attribute and any field has a bit-width annotation,
         // desugar it into a `HirType::Bitfield` so that FR-DRIVER-0008's shift/mask
         // codegen applies.  A struct with `@packed` but no bit-width fields stays a
@@ -336,6 +405,7 @@ impl Lowerer {
     }
 
     pub(crate) fn register_bitfield(&mut self, bf: &ast::BitfieldDef) -> LowerResult<TypeId> {
+        self.check_not_builtin_type_name("bitfield", &bf.name, &[])?;
         let backing = self.resolve_bitfield_backing_type(bf)?;
         let backing_bits = self.bit_width_for_type(backing).ok_or_else(|| {
             LowerError::Unsupported(format!("bitfield '{}' must use an integer backing type", bf.name))
@@ -415,6 +485,7 @@ impl Lowerer {
     }
 
     pub(crate) fn register_mixin(&mut self, m: &ast::MixinDef) -> LowerResult<TypeId> {
+        self.check_not_builtin_type_name("mixin", &m.name, &[])?;
         // Lower fields
         let mut fields = Vec::new();
         for field in &m.fields {
@@ -511,6 +582,7 @@ impl Lowerer {
 
     /// Register a type alias, with optional refinement predicate (CTR-020)
     pub(crate) fn register_type_alias(&mut self, ta: &ast::TypeAliasDef) -> LowerResult<TypeId> {
+        self.check_not_builtin_type_name("type", &ta.name, &[])?;
         let base_type = self.resolve_type(&ta.ty)?;
 
         if let Some(target_name) = match &ta.ty {
@@ -575,6 +647,7 @@ impl Lowerer {
     }
 
     pub(super) fn register_trait_in_file(&mut self, t: &ast::TraitDef, file: Option<&std::path::Path>) -> LowerResult<()> {
+        self.check_not_builtin_type_name("trait", &t.name, &[])?;
         let mut trait_info = HirTraitInfo::new(t.name.clone());
         trait_info.generic_params = t.generic_params.clone();
         let previous_class_type = self.current_class_type;

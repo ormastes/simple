@@ -1,0 +1,100 @@
+# FreeBSD Platform Security Provider Adapter (Phase 4)
+#
+# Distinct FreeBSD provider model:
+#   - Capsicum capability-mode readiness check & retained dirfd policy
+#   - Local Unix domain peer identity (LOCAL_PEERCRED)
+#   - Does not inherit Linux or OpenBSD/NetBSD qualification claims
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct FreeBsdPeerCredentialsV1:
+    uid: i64
+    gid: i64
+    pid: i64
+    capsicum_entered: bool
+    retained_dirfd_count: i64
+
+pub fn freebsd_capsicum_capabilities(has_tpm: bool) -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "freebsd.capsicum_vault",
+        platform: "freebsd",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.X25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: if has_tpm: AssuranceLevel.HardwareKeyCustody else: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: has_tpm,
+        user_verification_supported: false,
+        app_isolated: false,
+        attestation_supported: has_tpm,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 16,
+        crash_consistent_durability: true
+    )
+
+pub fn verify_freebsd_ipc_caller(
+    expected_uid: i64,
+    require_capsicum: bool,
+    peer: FreeBsdPeerCredentialsV1
+) -> Result<(), ProviderErrorV1>:
+    if peer.uid < 0 or peer.pid <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "freebsd.capsicum_vault",
+            "missing FreeBSD LOCAL_PEERCRED identity"
+        ))
+    if peer.uid != expected_uid:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "freebsd.capsicum_vault",
+            "FreeBSD caller UID {peer.uid} does not match expected UID {expected_uid}"
+        ))
+    if require_capsicum and not peer.capsicum_entered:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "freebsd.capsicum_vault",
+            "FreeBSD Capsicum capability mode is not active"
+        ))
+    if require_capsicum and peer.retained_dirfd_count <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "freebsd.capsicum_vault",
+            "FreeBSD Capsicum sandbox requires at least one retained dirfd"
+        ))
+    Ok(())
+
+pub fn verify_freebsd_retained_fd(dirfd: i64, relative_path: text) -> Result<text, ProviderErrorV1>:
+    if dirfd <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "freebsd.capsicum_vault",
+            "invalid retained directory descriptor"
+        ))
+    if relative_path == "" or relative_path.starts_with("/") or relative_path.contains(".."):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "freebsd.capsicum_vault",
+            "path '{relative_path}' violates Capsicum openat confinement"
+        ))
+    Ok(relative_path)

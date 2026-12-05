@@ -118,16 +118,15 @@ fn process_event(state: UIState, event: UIEvent) -> UIState:
 
 fn handle_keypress(state: UIState, key: text) -> UIState:
     """Handle a key press by checking keybindings first."""
-    val focused = state.tree.find_widget(state.focused_id)
-    if focused != nil and focused.kind_name() == "button" and (
-        key == "enter" or key == " " or key == "space"
-    ):
-        widget_dispatch_key(state.focused_id, key)
-        return state
+    if val Some(focused) = state.tree.find_widget(state.focused_id):
+        if focused.kind_name() == "button" and (
+            key == "enter" or key == " " or key == "space"
+        ):
+            widget_dispatch_key(state.focused_id, key)
+            return state
 
     # Check keybindings
-    val bound_event = resolve_keybinding(state, key)
-    if bound_event != nil:
+    if val Some(bound_event) = resolve_keybinding(state, key):
         return process_event(state, bound_event)
 
     # Mode-specific key handling
@@ -189,8 +188,7 @@ fn handle_action(state: UIState, name: text) -> UIState:
     # Handle focus actions from mouse clicks: "focus_<widget_id>"
     if name.starts_with("focus_"):
         val target_id = name.slice(6, name.byte_len())
-        val target = state.tree.find_widget(target_id)
-        if target != nil:
+        if state.tree.find_widget(target_id).is_some():
             return UIState(
                 tree: state.tree,
                 mode: state.mode,
@@ -211,27 +209,28 @@ fn handle_action(state: UIState, name: text) -> UIState:
         if last_us > 0:
             val tabs_id = rest.slice(0, last_us)
             val idx_str = rest.slice(last_us + 1, rest.byte_len())
-            val tabs_node = state.tree.find_widget(tabs_id)
-            if tabs_node != nil:
+            if val Some(tabs_node) = state.tree.find_widget(tabs_id):
                 tabs_node.set_prop("active_index", idx_str)
         return state
 
-    # Handle tree node toggle actions (toggle_<node_id>)
+    # Handle widget toggle actions (toggle_<node_id>)
     if name.starts_with("toggle_"):
         val node_id = name.slice(7, name.byte_len())
-        val node = state.tree.find_widget(node_id)
-        if node != nil:
-            val current = node.get_prop("expanded")
+        if val Some(node) = state.tree.find_widget(node_id):
+            val prop_name = match node.kind_name():
+                "checkbox": "checked"
+                "switch": "on"
+                _: "expanded"
+            val current = node.get_prop(prop_name)
             val new_val = if current == "true": "false" else: "true"
-            node.set_prop("expanded", new_val)
+            node.set_prop(prop_name, new_val)
         return state
 
     # Handle table sort: "sort_col_N" -> toggle sort on column N
     if name.starts_with("sort_col_"):
         val col_str = name.slice(9, name.byte_len())
         # Find the focused table widget and update its sort props
-        val focused = state.tree.find_widget(state.focused_id)
-        if focused != nil:
+        if val Some(focused) = state.tree.find_widget(state.focused_id):
             val current_col = focused.get_prop("sort_column")
             if current_col == col_str:
                 val current_dir = focused.get_prop("sort_dir")
@@ -245,8 +244,7 @@ fn handle_action(state: UIState, name: text) -> UIState:
     # Handle table filter: "filter_ID" -> update filter_text on table ID
     if name.starts_with("filter_"):
         val table_id = name.slice(7, name.byte_len())
-        val table_node = state.tree.find_widget(table_id)
-        if table_node != nil:
+        if val Some(table_node) = state.tree.find_widget(table_id):
             table_node.set_prop("filter_text", "")
         return state
 
@@ -263,8 +261,7 @@ fn handle_action(state: UIState, name: text) -> UIState:
         if last_us > 0:
             val list_id = rest.slice(0, last_us)
             val idx_str = rest.slice(last_us + 1, rest.byte_len())
-            val list_node = state.tree.find_widget(list_id)
-            if list_node != nil:
+            if val Some(list_node) = state.tree.find_widget(list_id):
                 list_node.set_prop("selected_index", idx_str)
         return state
 
@@ -336,8 +333,7 @@ fn handle_drag_start(state: UIState, source_id: text, mime: text, data: text) ->
     root.set_prop(_DRAG_SOURCE_PROP, source_id)
     root.set_prop(_DRAG_MIME_PROP, mime)
     root.set_prop(_DRAG_DATA_PROP, data)
-    val node = state.tree.find_widget(source_id)
-    if node != nil:
+    if val Some(node) = state.tree.find_widget(source_id):
         node.set_prop("ui_dragging", "true")
     return state
 
@@ -369,8 +365,7 @@ fn handle_drag_drop(state: UIState, mime: text, data: text, x: i32, y: i32, sour
         if id != "":
             WidgetNode(id: id).set_prop("ui_drop_target", "false")
     if source_id != "":
-        val src = state.tree.find_widget(source_id)
-        if src != nil:
+        if val Some(src) = state.tree.find_widget(source_id):
             src.set_prop("ui_dragging", "false")
     root.set_prop(_DRAG_ACTIVE_PROP, "false")
     if not hit.found:
@@ -397,22 +392,57 @@ fn handle_composition_commit(state: UIState, text: text) -> UIState:
     widget_dispatch_composition_commit(state.focused_id, text)
     return state
 
+fn _is_focusable_kind(kind: text) -> bool:
+    (kind == "button" or kind == "checkbox" or kind == "radio" or
+     kind == "radio_button" or kind == "input" or kind == "textfield" or
+     kind == "textarea" or kind == "dropdown" or kind == "list" or
+     kind == "tabs" or kind == "tab_bar" or kind == "switch" or
+     kind == "segmented_control" or kind == "search_bar" or
+     kind == "command_bar" or kind == "menubar" or kind == "tree" or
+     kind == "treenode" or kind == "scroll")
+
+fn _is_widget_focusable(node: WidgetNode) -> bool:
+    if not node.is_visible():
+        return false
+    if node.get_prop("disabled") == "true":
+        return false
+    val explicit = node.get_prop("focusable")
+    if explicit == "false":
+        return false
+    if explicit == "true" or node.get_prop("tab_index") != "":
+        return true
+    _is_focusable_kind(node.kind_name())
+
+fn _transition_focus(state: UIState, next_id: text) -> UIState:
+    if state.focused_id != "" and state.focused_id != next_id:
+        val prev = WidgetNode(id: state.focused_id)
+        prev.set_prop("ui_focus", "false")
+        prev.set_prop("preedit", "")
+    if next_id != "":
+        WidgetNode(id: next_id).set_prop("ui_focus", "true")
+    UIState(
+        tree: state.tree,
+        mode: state.mode,
+        focused_id: next_id,
+        command_buffer: state.command_buffer
+    )
+
 fn handle_focus_event(state: UIState, target_id: text, kind: text) -> UIState:
     if kind == "blur":
+        if target_id != "":
+            val blurred = WidgetNode(id: target_id)
+            blurred.set_prop("ui_focus", "false")
+            blurred.set_prop("preedit", "")
+        if target_id == "" or state.focused_id == target_id:
+            return _transition_focus(state, "")
         return state
-    val target = state.tree.find_widget(target_id)
-    if target != nil:
-        return UIState(
-            tree: state.tree,
-            mode: state.mode,
-            focused_id: target_id,
-            command_buffer: state.command_buffer
-        )
+    if val Some(target) = state.tree.find_widget(target_id):
+        if _is_widget_focusable(target):
+            return _transition_focus(state, target_id)
     state
 
 fn handle_input_change(state: UIState, target_id: text, value: text) -> UIState:
-    val target = state.tree.find_widget(target_id)
-    if target != nil:
+    if val Some(target) = state.tree.find_widget(target_id):
         target.set_prop("value", value)
     state
 
@@ -442,12 +472,7 @@ fn focus_next(state: UIState) -> UIState:
         return state
 
     val next_id = get_next_id(focusable, state.focused_id)
-    return UIState(
-        tree: state.tree,
-        mode: state.mode,
-        focused_id: next_id,
-        command_buffer: state.command_buffer
-    )
+    _transition_focus(state, next_id)
 
 fn focus_prev(state: UIState) -> UIState:
     """Move focus to the previous widget (tab_index order)."""
@@ -456,18 +481,13 @@ fn focus_prev(state: UIState) -> UIState:
         return state
 
     val prev_id = get_prev_id(focusable, state.focused_id)
-    return UIState(
-        tree: state.tree,
-        mode: state.mode,
-        focused_id: prev_id,
-        command_buffer: state.command_buffer
-    )
+    _transition_focus(state, prev_id)
 
 fn get_focusable_ids(ids: [text]) -> [text]:
     """Filter to only focusable widget IDs (non-empty)."""
     var result: [text] = []
     for id in ids:
-        if id != "":
+        if id != "" and _is_widget_focusable(WidgetNode(id: id)):
             result = result.push(id)
     return result
 
@@ -485,12 +505,14 @@ fn get_focusable_ordered(tree: UITree) -> [text]:
     var pos = 0
     for id in ids:
         if id != "":
-            val raw = WidgetNode(id: id).get_prop("tab_index")
-            var key = pos
-            if raw != "":
-                key = (raw.to_int() ?? pos.to_i64()).to_i32()
-            f_ids = f_ids.push(id)
-            f_keys = f_keys.push(key)
+            val node = WidgetNode(id: id)
+            if _is_widget_focusable(node):
+                val raw = node.get_prop("tab_index")
+                var key = pos
+                if raw != "":
+                    key = (raw.to_int() ?? pos.to_i64()).to_i32()
+                f_ids = f_ids.push(id)
+                f_keys = f_keys.push(key)
             pos = pos + 1
     val n = f_ids.len()
     # Stable selection sort: scanning candidates in ascending original index
@@ -553,3 +575,9 @@ use common.ui.action.{Action}
 fn ui_event_action(action: Action) -> UIEvent:
     """Bridge typed Action to the wire-shape UIEvent.Action."""
     return UIEvent.Action(name: action.into_wire_name())
+
+export process_event, handle_keypress, handle_normal_key, handle_command_key, handle_insert_key, handle_menu_key
+export handle_action, handle_pointer, handle_scroll, handle_drag_start, handle_drag_move, handle_drag_drop
+export handle_composition_update, handle_composition_commit, handle_focus_event, handle_input_change, execute_command
+export focus_next, focus_prev, get_focusable_ids, get_focusable_ordered, get_next_id, get_prev_id
+export ui_event_action

@@ -6,6 +6,7 @@ set -eu
 # bootstrap verification when bin/simple has not been created yet.
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
+. "${repo_root}/scripts/lib/host.shs"
 . "${repo_root}/scripts/setup/platform-detect.shs"
 . "${repo_root}/scripts/setup/release-platform.shs"
 
@@ -44,6 +45,12 @@ if [ -f "${repo_root}/scripts/setup/materialize-symlinks-windows.shs" ]; then
 fi
 # ---------------------------------------------------------------------------
 
+# Windows: POSIX /tmp maps to %TEMP% (owner decision 2026-11-29, host_path_native).
+# Warns (never fails) when %TEMP% is not C:\tmp or D:\tmp.
+. "${repo_root}/scripts/setup/windows-temp-warning.shs"
+if [ "$(host_os 2>/dev/null || :)" = windows ]; then
+  simple_windows_temp_warning "MINGW64" "${TEMP:-${TMP:-}}"
+fi
 
 # macOS has one canonical Simple-native release directory. Never select a
 # legacy three-part directory merely because a stale binary exists there.
@@ -182,7 +189,9 @@ native_hash_is_valid() {
   _sidecar="${_native}.sha256"
   [ -f "${_sidecar}" ] || return 1
   _expected="$(awk 'NR == 1 { print $1 }' "${_sidecar}")"
-  if command -v sha256sum >/dev/null 2>&1; then
+  if command -v host_sha256_file >/dev/null 2>&1; then
+    _actual="$(host_sha256_file "${_native}" 2>/dev/null || :)"
+  elif command -v sha256sum >/dev/null 2>&1; then
     _actual="$(sha256sum "${_native}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     _actual="$(shasum -a 256 "${_native}" | awk '{print $1}')"
@@ -371,11 +380,25 @@ if ! mkdir -p "${mcp_run_dir}" 2>/dev/null; then
 fi
 mcp_log="${mcp_run_dir}/stderr.log"
 # Foreground child, not exec: the wrapper must outlive the server to report a
-# non-zero exit. The child is not backgrounded, because a non-interactive `&`
-# would replace its stdin (the MCP request stream) with /dev/null. If a client
-# kills the wrapper, the server still sees EOF on stdin and exits.
+# non-zero exit. Dup stdin to fd 3 before `&` so POSIX sh does not replace it
+# with /dev/null, and forward SIGTERM/SIGINT to the child process.
+mcp_pid=""
+_mcp_forward_signal() {
+  _sig="$1"
+  if [ -n "${mcp_pid}" ]; then
+    kill "-${_sig}" "${mcp_pid}" 2>/dev/null || true
+    wait "${mcp_pid}" 2>/dev/null || true
+  fi
+}
+trap '_mcp_forward_signal TERM; exit 143' TERM
+trap '_mcp_forward_signal INT; exit 130' INT
+exec 3<&0
+"${native_exec}" "$@" <&3 3<&- 2>>"${mcp_log}" &
+mcp_pid=$!
+exec 3<&-
 mcp_rc=0
-"${native_exec}" "$@" 2>>"${mcp_log}" || mcp_rc=$?
+wait "${mcp_pid}" || mcp_rc=$?
+trap - TERM INT
 if [ "${mcp_rc}" -ne 0 ]; then
   printf 'simple_mcp_server: exited %s; stderr log: %s\n' "${mcp_rc}" "${mcp_log}" >&2
 fi
@@ -439,7 +462,9 @@ native_hash_is_valid() {
   _sidecar="${_native}.sha256"
   [ -f "${_sidecar}" ] || return 1
   _expected="$(awk 'NR == 1 { print $1 }' "${_sidecar}")"
-  if command -v sha256sum >/dev/null 2>&1; then
+  if command -v host_sha256_file >/dev/null 2>&1; then
+    _actual="$(host_sha256_file "${_native}" 2>/dev/null || :)"
+  elif command -v sha256sum >/dev/null 2>&1; then
     _actual="$(sha256sum "${_native}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     _actual="$(shasum -a 256 "${_native}" | awk '{print $1}')"
@@ -541,6 +566,7 @@ else
     "${script_dir}/release/aarch64-apple-darwin/simple_lsp_mcp_server" \
     "${script_dir}/release/x86_64-apple-darwin-macho/simple_lsp_mcp_server" \
     "${script_dir}/release/x86_64-apple-darwin/simple_lsp_mcp_server" \
+    "${script_dir}/release/x86_64-unknown-linux-gnu/simple_lsp_mcp_server" \
     "${script_dir}/release/aarch64-unknown-linux-gnu/simple_lsp_mcp_server" \
     "${script_dir}/release/linux-x86_64/simple_lsp_mcp_server" \
     "${script_dir}/release/x86_64-pc-windows-msvc/simple_lsp_mcp_server.exe" \
@@ -564,8 +590,52 @@ if [ ! -x "${native}" ]; then
   exit 127
 fi
 
+export SIMPLE_LIB="${SIMPLE_LIB:-${repo_root}/src}"
+export SIMPLE_LOG="${SIMPLE_LOG:-error}"
+export RUST_LOG="${RUST_LOG:-error}"
+
 printf 'startup wrapper=simple_lsp_mcp_server mode=native native=%s cwd=%s\n' "${native}" "$(pwd)" >>"${log_dir}/simple_lsp_mcp_startup.log"
-exec "$(simple_native_exec_path "${native}" "${host_family}")" "$@" 2>>"${log_dir}/simple_lsp_mcp_stderr.log"
+native_exec="$(simple_native_exec_path "${native}" "${host_family}")"
+if [ "${SIMPLE_LSP_MCP_STDERR:-${SIMPLE_MCP_STDERR:-}}" = "inherit" ]; then
+  exec "${native_exec}" "$@"
+fi
+lsp_tmp="${TMPDIR:-/tmp}"
+lsp_base="${lsp_tmp%/}/simple/lsp_mcp"
+if [ -d "${lsp_base}" ]; then
+  ls -1t "${lsp_base}" 2>/dev/null | tail -n +21 | while IFS= read -r lsp_old; do
+    case "${lsp_old}" in ''|*[!0-9]*) continue ;; esac
+    if kill -0 "${lsp_old}" 2>/dev/null; then
+      continue
+    fi
+    rm -rf "${lsp_base:?}/${lsp_old}"
+  done
+fi
+lsp_run_dir="${lsp_base}/$$"
+if ! mkdir -p "${lsp_run_dir}" 2>/dev/null; then
+  exec "${native_exec}" "$@"
+fi
+lsp_log="${lsp_run_dir}/stderr.log"
+lsp_pid=""
+_lsp_forward_signal() {
+  _sig="$1"
+  if [ -n "${lsp_pid}" ]; then
+    kill "-${_sig}" "${lsp_pid}" 2>/dev/null || true
+    wait "${lsp_pid}" 2>/dev/null || true
+  fi
+}
+trap '_lsp_forward_signal TERM; exit 143' TERM
+trap '_lsp_forward_signal INT; exit 130' INT
+exec 3<&0
+"${native_exec}" "$@" <&3 3<&- 2>>"${lsp_log}" &
+lsp_pid=$!
+exec 3<&-
+lsp_rc=0
+wait "${lsp_pid}" || lsp_rc=$?
+trap - TERM INT
+if [ "${lsp_rc}" -ne 0 ]; then
+  printf 'simple_lsp_mcp_server: exited %s; stderr log: %s\n' "${lsp_rc}" "${lsp_log}" >&2
+fi
+exit "${lsp_rc}"
 EOF
 chmod +x simple_lsp_mcp_server
 
@@ -615,7 +685,9 @@ native_hash_is_valid() {
   _sidecar="${_native}.sha256"
   [ -f "${_sidecar}" ] || return 1
   _expected="$(awk 'NR == 1 { print $1 }' "${_sidecar}")"
-  if command -v sha256sum >/dev/null 2>&1; then
+  if command -v host_sha256_file >/dev/null 2>&1; then
+    _actual="$(host_sha256_file "${_native}" 2>/dev/null || :)"
+  elif command -v sha256sum >/dev/null 2>&1; then
     _actual="$(sha256sum "${_native}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     _actual="$(shasum -a 256 "${_native}" | awk '{print $1}')"
@@ -709,7 +781,9 @@ native_hash_is_valid() {
   _sidecar="${_native}.sha256"
   [ -f "${_sidecar}" ] || return 1
   _expected="$(awk 'NR == 1 { print $1 }' "${_sidecar}")"
-  if command -v sha256sum >/dev/null 2>&1; then
+  if command -v host_sha256_file >/dev/null 2>&1; then
+    _actual="$(host_sha256_file "${_native}" 2>/dev/null || :)"
+  elif command -v sha256sum >/dev/null 2>&1; then
     _actual="$(sha256sum "${_native}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     _actual="$(shasum -a 256 "${_native}" | awk '{print $1}')"
@@ -783,7 +857,10 @@ case "${deployed_verdict}" in
     ;;
 esac
 
-sh "${repo_root}/scripts/setup/build-seed.shs" --check >&2 || echo "setup:   seed stale/unknown: run sh scripts/setup/build-seed.shs" >&2
+# Keep the deployed seed's feature set (e.g. vulkan,cuda) unless SEED_FEATURES overrides it,
+# so the freshness check and its rebuild hint never drop GPU features.
+seed_features="${SEED_FEATURES-$(cat "${repo_root}/bin/local/simple.seed-features" 2>/dev/null)}"
+SEED_FEATURES="${seed_features}" sh "${repo_root}/scripts/setup/build-seed.shs" --check >&2 || echo "setup:   seed stale/unknown: run SEED_FEATURES=${seed_features} sh scripts/setup/build-seed.shs" >&2
 
 # Install and verify mandatory hooks through the worktree-aware helper. It owns
 # pre-push migration and fails setup when installation or wiring is unsafe.

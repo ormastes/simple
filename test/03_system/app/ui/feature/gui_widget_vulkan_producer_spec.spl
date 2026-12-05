@@ -18,7 +18,9 @@ use std.spec.step
 use std.io_runtime.{mkdir_p, write_file}
 use common.ui.builder.{button}
 use common.ui.widget.{WidgetNode}
-use common.ui.widget_draw_ir.{widget_tree_to_draw_ir, widget_tree_to_draw_ir_cpu}
+use std.nogc_sync_mut.ui.widget_draw_ir_font.{
+    widget_resolve_font_metrics, widget_tree_to_draw_ir_font,
+    widget_tree_to_draw_ir_cpu_font}
 use common.ui.widget_hit.{widget_set_pressed, widget_dispatch_click, widget_clear_pressed}
 use common.ui.ui_ir.{draw_ir_to_ui_ir}
 use common.ui.draw_ir_sdn.{draw_ir_to_sdn}
@@ -34,16 +36,16 @@ use common.renderdoc.gui_input_scene.{
     GUI_INPUT_SCENE_ID, GUI_INPUT_WIDGET_ID, GUI_INPUT_EXPECTED_VALUE,
     GUI_INPUT_FONT_SHA256}
 use common.renderdoc.gui_input_qualification.{
-    GUI_INPUT_PINNED_SOURCE_SHA256, gui_input_qualified_states}
-use common.renderdoc.native_glyph_contract.{
-    native_glyph_contract_resolve, native_glyph_contract_preflight}
-use common.renderdoc.gui_input_pixel_oracle.{
+    GUI_INPUT_PINNED_SOURCE_SHA256, gui_input_qualified_states_with_metrics}
+use common.renderdoc.native_glyph_contract.{native_glyph_contract_preflight}
+use std.nogc_sync_mut.renderdoc.native_glyph_contract_io.{native_glyph_contract_resolve}
+use std.nogc_sync_mut.renderdoc.gui_input_pixel_oracle.{
     GUI_INPUT_PIXEL_FIXTURE_ID, GUI_INPUT_PIXEL_CARET_X,
     GUI_INPUT_PIXEL_TEXT_SIZE_PX, GUI_INPUT_PIXEL_STATE_INPUT_SHA256,
     gui_input_pixel_before_oracle, gui_input_pixel_after_oracle}
 
 fn button_fill_for_backend(root: WidgetNode, backend: text) -> u32:
-    val composition = widget_tree_to_draw_ir(root, 120, 40, backend)
+    val composition = widget_tree_to_draw_ir_font(root, 120, 40, backend)
     for batch in composition.batches:
         for command in batch.commands:
             if command.component_id == "req-2d-006-button" and command.kind == "rect":
@@ -56,7 +58,7 @@ fn button_fill(root: WidgetNode) -> u32:
 fn cpu_pixels(root: WidgetNode) -> [u32]:
     var engine = Engine2D.create_with_backend(120, 40, "cpu")
     engine.clear(0xFFFFFFFFu32)
-    val draw = widget_tree_to_draw_ir_cpu(root, 120, 40)
+    val draw = widget_tree_to_draw_ir_cpu_font(root, 120, 40)
     val result = engine2d_draw_ir_adv_composition(engine, draw, false)
     val pixels = result.pixels
     engine.shutdown()
@@ -83,7 +85,7 @@ fn write_ppm(pixels: [u32], path: text) -> bool:
 describe "GUI widget producer and input evidence":
     it "routes focus, typing, and caret into visible GUI input DrawIR":
         step("Focus the pinned text input through a real widget click")
-        match gui_input_qualified_states():
+        match gui_input_qualified_states_with_metrics(widget_resolve_font_metrics):
             case Err(reason):
                 fail_test("GUI input producer qualification blocked: {reason}")
             case Ok(states):
@@ -104,11 +106,15 @@ describe "GUI widget producer and input evidence":
                     GUI_INPUT_WIDGET_ID)
                 expect(states.before.batches[0].commands[2].component_id).to_equal(
                     "{GUI_INPUT_WIDGET_ID}-placeholder")
+                expect(states.after.batches[0].commands[1].component_id).to_equal(
+                    "{GUI_INPUT_WIDGET_ID}-focus-border")
                 expect(states.after.batches[0].commands[2].component_id).to_equal(
-                    "{GUI_INPUT_WIDGET_ID}-value")
-                expect(states.after.batches[0].commands[2].text_value).to_equal(
-                    GUI_INPUT_EXPECTED_VALUE)
+                    "{GUI_INPUT_WIDGET_ID}-field")
                 expect(states.after.batches[0].commands[3].component_id).to_equal(
+                    "{GUI_INPUT_WIDGET_ID}-value")
+                expect(states.after.batches[0].commands[3].text_value).to_equal(
+                    GUI_INPUT_EXPECTED_VALUE)
+                expect(states.after.batches[0].commands[4].component_id).to_equal(
                     "{GUI_INPUT_WIDGET_ID}-caret")
                 expect(states.before_sha256 == states.after_sha256).to_equal(false)
                 step("Record both widget-produced DrawIR states with physical capture blocked")
@@ -209,7 +215,7 @@ describe "GUI widget producer and input evidence":
         # It does not admit the labeled button or claim a physical capture.
         step("Build the resting GUI rectangle from the widget owner")
         val root = button("req-2d-006-rect-button", "", "launch")
-        val resting = widget_tree_to_draw_ir(root, 120, 40, "gpu")
+        val resting = widget_tree_to_draw_ir_font(root, 120, 40, "gpu")
         val resting_admission = upstream_skia_ganesh_vulkan_preflight(resting)
         expect(resting_admission.accepted).to_equal(true)
         expect(resting_admission.rect_count).to_equal(1)
@@ -217,14 +223,14 @@ describe "GUI widget producer and input evidence":
         step("Press the button and preflight its changed GPU DrawIR")
         expect(widget_set_pressed(root, 120, 40, 10, 10)).to_equal(
             "req-2d-006-rect-button")
-        val pressed = widget_tree_to_draw_ir(root, 120, 40, "gpu")
+        val pressed = widget_tree_to_draw_ir_font(root, 120, 40, "gpu")
         val pressed_admission = upstream_skia_ganesh_vulkan_preflight(pressed)
         expect(pressed_admission.accepted).to_equal(true)
         expect(pressed_admission.rect_count).to_equal(1)
         expect(pressed.batches[0].commands[0].color == resting_color).to_equal(false)
         step("Release and restore the original GUI rectangle")
         widget_clear_pressed(root)
-        val released = widget_tree_to_draw_ir(root, 120, 40, "gpu")
+        val released = widget_tree_to_draw_ir_font(root, 120, 40, "gpu")
         expect(released.batches[0].commands[0].color).to_equal(resting_color)
 
     it "routes a pointer click and changes the visible button command":
@@ -232,8 +238,8 @@ describe "GUI widget producer and input evidence":
         val root = button("req-2d-006-button", "Launch", "launch")
         val resting = button_fill(root)
         val resting_pixels = cpu_pixels(root)
-        val resting_ir = draw_ir_to_ui_ir(widget_tree_to_draw_ir_cpu(root, 120, 40))
-        val resting_gpu_sdn = draw_ir_to_sdn(widget_tree_to_draw_ir(root, 120, 40, "gpu"))
+        val resting_ir = draw_ir_to_ui_ir(widget_tree_to_draw_ir_cpu_font(root, 120, 40))
+        val resting_gpu_sdn = draw_ir_to_sdn(widget_tree_to_draw_ir_font(root, 120, 40, "gpu"))
         val resting_gpu_sha256 = sha256_text(resting_gpu_sdn)
         val resting_gpu_fill = button_fill_for_backend(root, "gpu")
         expect(resting).to_be_greater_than(0u32)
@@ -246,8 +252,8 @@ describe "GUI widget producer and input evidence":
         val pressed_id = widget_set_pressed(root, 120, 40, 10, 10)
         val pressed = button_fill(root)
         val pressed_pixels = cpu_pixels(root)
-        val pressed_ir = draw_ir_to_ui_ir(widget_tree_to_draw_ir_cpu(root, 120, 40))
-        val pressed_gpu_sdn = draw_ir_to_sdn(widget_tree_to_draw_ir(root, 120, 40, "gpu"))
+        val pressed_ir = draw_ir_to_ui_ir(widget_tree_to_draw_ir_cpu_font(root, 120, 40))
+        val pressed_gpu_sdn = draw_ir_to_sdn(widget_tree_to_draw_ir_font(root, 120, 40, "gpu"))
         val pressed_gpu_sha256 = sha256_text(pressed_gpu_sdn)
         val pressed_gpu_fill = button_fill_for_backend(root, "gpu")
         val clicked_id = widget_dispatch_click(root, 120, 40, 10, 10)

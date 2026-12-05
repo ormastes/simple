@@ -75,6 +75,8 @@ extern int64_t rt_io_file_meta_modified(int64_t fd);
 extern int64_t rt_io_file_meta_created(int64_t fd);
 extern bool rt_io_file_exists(const uint8_t* path_ptr, uint64_t path_len);
 extern bool rt_io_file_delete(const uint8_t* path_ptr, uint64_t path_len);
+extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
+extern int64_t rt_file_write_text_at(int64_t path, int64_t offset, int64_t text);
 
 /* Not under test here (already resolved before this change), used only as
  * setup/teardown plumbing for the io_file checks. */
@@ -279,8 +281,13 @@ static void check_clmul(void) {
 /* ---- rt_io_file_*: real fd-based round trip on a real temp file ---- */
 
 static void check_io_file(void) {
-    char path[256];
-    snprintf(path, sizeof(path), "/tmp/rt_bootstrap_c_lane_iofile_selfcheck_%d.txt", (int)getpid());
+    char path[4096];
+    const char* temp_dir = getenv("TMPDIR");
+    if (!temp_dir || !*temp_dir) temp_dir = "/tmp";
+    const int path_size = snprintf(path, sizeof(path),
+        "%s/rt_bootstrap_c_lane_iofile_selfcheck_%d.txt", temp_dir, (int)getpid());
+    CHECK(path_size > 0 && (size_t)path_size < sizeof(path), "temp path fits the buffer");
+    if (path_size <= 0 || (size_t)path_size >= sizeof(path)) return;
     const uint8_t* path_bytes = (const uint8_t*)path;
     uint64_t path_len = (uint64_t)strlen(path);
 
@@ -373,6 +380,25 @@ static void check_io_file(void) {
     (void)after_first_line;
 
     CHECK(rt_io_file_close(fd), "rt_io_file_close on the read-only fd succeeds");
+
+    const int64_t text_path = rt_string_new(path_bytes, path_len);
+    const int64_t aligned = rt_string_new((const uint8_t*)"A", 1);
+    const int64_t unaligned = rt_string_new((const uint8_t*)"B", 1);
+    CHECK(rt_file_write_text_at(text_path, 4096, aligned) == 1,
+          "positioned text write accepts a raw aligned offset");
+    CHECK(rt_file_write_text_at(text_path, 4097, unaligned) == 1,
+          "positioned text write accepts a raw unaligned offset");
+    FILE* written = fopen(path, "rb");
+    CHECK(written != NULL, "positioned text write file can be reopened");
+    if (written) {
+        CHECK(fseek(written, 512, SEEK_SET) == 0 && fgetc(written) == 0,
+              "positioned text write does not shift the aligned offset");
+        CHECK(fseek(written, 4096, SEEK_SET) == 0 && fgetc(written) == 'A' &&
+              fgetc(written) == 'B' && fgetc(written) == EOF,
+              "positioned text writes land at their exact byte offsets");
+        fclose(written);
+    }
+
     CHECK(rt_io_file_delete(path_bytes, path_len), "rt_io_file_delete removes the file");
     CHECK(!rt_io_file_exists(path_bytes, path_len), "rt_io_file_exists false after delete");
 }

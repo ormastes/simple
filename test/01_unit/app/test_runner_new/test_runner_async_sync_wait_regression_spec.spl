@@ -1,0 +1,139 @@
+"""Regression specs for test runner async polling backoff, exit preservation, and non-blocking parallel refill.
+
+Verifies:
+1. `_wait_poll_sleep_ms` in both `app.test_runner_new.test_runner_async` and
+   `std.test_runner.test_runner_async` is capped <= 25 ms (no 50/100 ms coarse
+   backoff stalls).
+2. `wait_for_any_process` + `collect_async_result` preserves a fast child's real
+   nonzero exit code rather than reaping+losing it via `process_is_running`,
+   and honors `run.timeout_ms` instead of spinning 6000 iterations.
+3. `run_tests_parallel` schedules fast children across free slots while a slow
+   child runs in slot 0.
+"""
+
+use std.spec.{describe, it, expect}
+use app.test_runner_new.test_runner_async.{
+    AsyncTestRun, _wait_poll_sleep_ms as app_wait_poll_sleep_ms,
+    wait_for_any_process, collect_async_result, run_tests_parallel,
+    run_tests_parallel_with_monitoring as app_run_tests_parallel_with_monitoring,
+    create_temp_files
+}
+use std.test_runner.test_runner_async.{_wait_poll_sleep_ms as std_wait_poll_sleep_ms}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.test_runner.runner_lifecycle.{spawn_tracked_process, cleanup_all_children}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_kill}
+use std.nogc_sync_mut.io_runtime.{host_os, time_now_monotonic_ms}
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+describe "test runner async polling and reaping":
+    it "keeps adaptive backoff capped at <= 25 ms in both app and std async runners":
+        expect(app_wait_poll_sleep_ms(0)).to_be_less_than(6)
+        expect(app_wait_poll_sleep_ms(60)).to_be_less_than(26)
+        expect(std_wait_poll_sleep_ms(0)).to_be_less_than(6)
+        expect(std_wait_poll_sleep_ms(60)).to_be_less_than(26)
+
+    it "preserves nonzero child exit codes through wait_for_any_process and collect_async_result":
+        if host_os() == "windows":
+            return
+        val (out0, err0) = create_temp_files("reg_slow")
+        val (out1, err1) = create_temp_files("reg_fast7")
+        val now_us = time_now_unix_micros()
+        val pid0 = spawn_tracked_process("/bin/sh", ["-c", "sleep 2"])
+        val pid1 = spawn_tracked_process("/bin/sh", ["-c", "exit 7"])
+        val run0 = AsyncTestRun(pid: pid0, file_path: "slow_spec.spl", start_time: now_us,
+            stdout_file: out0, stderr_file: err0, timeout_ms: 5000)
+        val run1 = AsyncTestRun(pid: pid1, file_path: "fast7_spec.spl", start_time: now_us,
+            stdout_file: out1, stderr_file: err1, timeout_ms: 5000)
+        val idx = wait_for_any_process([run0, run1])
+        expect(idx).to_equal(1)
+        val res1 = collect_async_result(run1)
+        process_kill(pid0)
+        val _res0 = collect_async_result(run0)
+        cleanup_all_children()
+        expect(res1.failed > 0).to_be_true()
+        # With reap loss via process_is_running, collect saw -1 ("crashed") instead of exit 7.
+        expect(res1.error).to_contain("7")
+
+    it "refills worker slot promptly for fast specs while slow spec sleeps":
+        if host_os() == "windows":
+            return
+        val dir = "build/tmp/tr-sync-wait-" + str(getpid())
+        expect(dir_create_all(dir)).to_equal(true)
+        val slow_marker = dir + "/slow.end"
+        val fast2_marker = dir + "/fast2.end"
+        val slow_spec = dir + "/slow_spec.spl"
+        val fast1_spec = dir + "/fast1_spec.spl"
+        val fast2_spec = dir + "/fast2_spec.spl"
+        file_write(slow_spec,
+            "use std.spec.*\nuse std.io_runtime.{{thread_sleep, file_write}}\nuse std.nogc_sync_mut.io.time_ops.{{time_now_unix_micros}}\n" +
+            "describe \"slow\":\n    it \"sleeps\":\n        thread_sleep(3500)\n        file_write(\"" + slow_marker + "\", str(time_now_unix_micros()))\n        expect(1).to_equal(1)\n")
+        file_write(fast1_spec,
+            "use std.spec.*\ndescribe \"fast1\":\n    it \"ok\":\n        expect(1).to_equal(1)\n")
+        file_write(fast2_spec,
+            "use std.spec.*\nuse std.io_runtime.{{file_write}}\nuse std.nogc_sync_mut.io.time_ops.{{time_now_unix_micros}}\n" +
+            "describe \"fast2\":\n    it \"ok\":\n        file_write(\"" + fast2_marker + "\", str(time_now_unix_micros()))\n        expect(1).to_equal(1)\n")
+        val options = parse_test_args(["--timeout=15", "--no-db"])
+        val results = run_tests_parallel([slow_spec, fast1_spec, fast2_spec], options, 2)
+        val slow_end = file_read(slow_marker).trim().parse_int() ?? 0
+        val fast2_end = file_read(fast2_marker).trim().parse_int() ?? 0
+        rt_process_run("/bin/sh", ["-c", "rm -rf '" + dir + "'"])
+        cleanup_all_children()
+        expect(results.len()).to_equal(3)
+        expect(results[0].error).to_equal("")
+        expect(results[1].error).to_equal("")
+        expect(results[2].error).to_equal("")
+        expect(slow_end).to_be_greater_than(0)
+        expect(fast2_end).to_be_greater_than(0)
+        expect(fast2_end).to_be_less_than(slow_end)
+
+    it "bounds wait_for_any_process by active run timeout instead of spinning 6000 rounds":
+        if host_os() == "windows":
+            return
+        val (out_p, err_p) = create_temp_files("reg_timeout_bound")
+        val now_us = time_now_unix_micros()
+        val pid = spawn_tracked_process("/bin/sh", ["-c", "sleep 5"])
+        val run = AsyncTestRun(pid: pid, file_path: "hang_spec.spl", start_time: now_us,
+            stdout_file: out_p, stderr_file: err_p, timeout_ms: 120)
+        val started = time_now_monotonic_ms()
+        val idx = wait_for_any_process([run])
+        val elapsed = time_now_monotonic_ms() - started
+        process_kill(pid)
+        val _res = collect_async_result(run)
+        cleanup_all_children()
+        expect(idx).to_equal(-1)
+        expect(elapsed).to_be_less_than(1000)
+
+    it "runs app monitoring parallel pool and collects all results cleanly":
+        if host_os() == "windows":
+            return
+        val dir = "build/tmp/tr-mon-wait-" + str(getpid())
+        expect(dir_create_all(dir)).to_equal(true)
+        val slow_spec = dir + "/slow_spec.spl"
+        val fast1_spec = dir + "/fast1_spec.spl"
+        val fast2_spec = dir + "/fast2_spec.spl"
+        file_write(slow_spec,
+            "use std.spec.*\nuse std.io_runtime.{{thread_sleep}}\n" +
+            "describe \"slow_mon\":\n    it \"sleeps\":\n        thread_sleep(500)\n        expect(1).to_equal(1)\n")
+        file_write(fast1_spec,
+            "use std.spec.*\ndescribe \"fast1_mon\":\n    it \"ok\":\n        expect(1).to_equal(1)\n")
+        file_write(fast2_spec,
+            "use std.spec.*\ndescribe \"fast2_mon\":\n    it \"ok\":\n        expect(1).to_equal(1)\n")
+        val options = parse_test_args(["--timeout=15", "--no-db", "--no-cache", "--resource-limit=100"])
+        val started = time_now_monotonic_ms()
+        val app_res = app_run_tests_parallel_with_monitoring([slow_spec, fast1_spec, fast2_spec], options, 2)
+        val elapsed_ms = time_now_monotonic_ms() - started
+        rt_process_run("/bin/sh", ["-c", "rm -rf '" + dir + "'"])
+        cleanup_all_children()
+        expect(app_res.len()).to_equal(3)
+        expect(app_res[0].error).to_equal("")
+        expect(app_res[1].error).to_equal("")
+        expect(app_res[2].error).to_equal("")
+        expect(app_res[0].failed).to_equal(0)
+        expect(app_res[1].failed).to_equal(0)
+        expect(app_res[2].failed).to_equal(0)
+        expect(elapsed_ms).to_be_less_than(15000)

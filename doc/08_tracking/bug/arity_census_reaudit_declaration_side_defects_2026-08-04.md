@@ -277,3 +277,35 @@ All three are owner/design-lane work this P3 lane must not guess at. Status
 left as-is (the header records the landed fix `3c45274ba4b` and "remainder
 filed below", which remains accurate). Lane evidence:
 `build/review/p3fix-ne20-20261111.sdn`.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) arity fix & live re-audit
+
+**Verdict: OPEN (all 8 call-site-wrong items + 6 torch ABI mismatches now resolved; wipe-casualty sweep remains).**
+
+- **Fixed in this lane:** `src/app/test_daemon/daemon.spl:560` called `gui_adapter_new()` with 0 arguments against `fn gui_adapter_new(mode: text) -> GuiAdapter:` in `src/app/test_daemon/adapters/gui_adapter.spl:96`. Defaulted `mode: text = "headless"` (matching the existing `"" -> "headless"` fallback and sibling 0-arg adapter constructors) and added 2 unit test cases in `test/01_unit/app/test_daemon/test_daemon_gui_routing_spec.spl`.
+  - Verified live: `SIMPLE_LIB=src bin/simple test test/01_unit/app/test_daemon/test_daemon_gui_routing_spec.spl --mode=interpreter --no-cache` -> `22 total, 22 passed, 0 failed` (`exit=0`).
+- **Verified already resolved upstream:**
+  - The remaining 7 call-site-wrong items (`terminal_execute` gained `timeout_ms: i64 = 300000`, `scv_export_git_fast_import` callers pass 4 args, `read_log` has no 1-arg `src/os/userlib/log.spl` caller, `compile_options_hash_compute` gained default args from parameter 8 onward, `generate_csrf_token` stale `test/unit/` copy removed).
+  - The 6 torch constructor ABI wrappers in `src/lib/common/torch/dyn_sffi_ops.spl` fail closed with `"unbacked_provider_abi"`, while `src/lib/nogc_sync_mut/torch/sffi.spl` declares `dims: [i64]`.
+  - `src/lib/common/wine_vm_adapter.spl` (322 lines) and `src/os/tools/shell/awk/awk_tool.spl` (648 lines) remain restored.
+- **Remaining open:** the 533-symbol wipe-casualty sweep across 95 files requiring per-symbol lineage authority decisions.
+
+Shard `doc/08_tracking/bug/db/arity_census_reaudit_declaration_side_defects_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+## Update 2026-11-30 — lane p3-w2 (base `3c31accdba0`): representative dangling symbols re-checked per caller
+
+Checked per calling file (alias imports and facade re-exports included), not
+by a tree-wide "defined somewhere" count, which would be fail-open for
+module-private `_names`:
+
+| representative row | state at base |
+|---|---|
+| `_append_bytes` (tls13 / `hybrid.spl`) | resolved: `hybrid.spl:42` imports `x25519_mlkem768_append_bytes as _append_bytes` from `hybrid_support`; the other callers each define a private copy |
+| `_resolve_fetch_url`, `_simple_fetch_base_url`, `_simple_fetch_cookie_header`, `_simple_fetch_marker` | defined in `src/lib/nogc_sync_mut/js/engine/interpreter.spl:103-194`, re-exported by the `nogc_async_mut` facade. **Declaration-side gap fixed here:** the `gc_async_mut` facade (`src/lib/gc_async_mut/js/engine/interpreter.spl`) did not re-export the six fetch helpers that its own `interpreter_native.spl:17` imports from it. The seed loader resolved them anyway, so nothing was red on this seed; strict facade resolution would fail. Pinned by a new case in `test/01_unit/lib/common/tree_wipe/tree_wipe_restored_symbols_spec.spl` (4/4 pass on `simple-local-20261127l.exe`). |
+| `get_optimization_config`, `optimize_mir` (`driver_pipeline.spl`) | still dangling, 0 definitions; the only caller is the dev harness `src/app/compile/test_dc_leak.spl:72-73`. Not fixed: the harness is stale beyond these two names (it treats the tuple returns of `load_sources_impl` / `parse_all_impl` / `lower_and_check_impl` as `bool`; the live replacement for the two calls is `optimize_mir_level(level)`). Repair or deletion of the harness is an owner call. |
+| `expandtabs`, `gsub`, `index_of_any`, `is_title` (`text_advanced.spl`) | resolved: all defined again in `src/lib/common/text_advanced.spl` (957-1446) with spec coverage |
+| browser_engine `dom.spl` / `layout.spl` / `text_painter.spl` rows | not re-checked: browser/HTML work is postponed for this lane |
+
+Still OPEN: the remainder of the 533-symbol / 95-file sweep needs the
+per-symbol lineage decisions recorded above.

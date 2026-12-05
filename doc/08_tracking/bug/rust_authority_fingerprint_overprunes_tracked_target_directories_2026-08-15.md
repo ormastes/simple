@@ -29,3 +29,19 @@ Provider token usage and comparable completed-bug average: unavailable.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 pre-existing provenance coverage gap per in-file status; owner: Rust-authority lane.
+
+## 2026-11-29 p3we lane — fix present, verification pending
+
+The fix landed in a9be011658e (2026-10-27): `bootstrap_stage3_seed_inputs_fingerprint`
+(`scripts/check/lib/bootstrap-stage3/authority.shs`) anchors the prune to the canonical Cargo
+output root and hashes nested vendored `target/` source. Pinned by
+`scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs`. On this Windows host that
+self-test did not complete (fails at `hash-cargo-path-dependencies` after the 300s timeout;
+Git Bash process-spawn cost), so the assertions never ran here. Needs a Linux/fast-host run.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Verified on Linux aarch64 (`6.17.0-1032-nvidia`) in `/tmp/p3-app-vp-linux-scripts-20261129`:
+- `sh scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs`: `STATUS: PASS bootstrap-stage3-seed-target-pruning-self-test` (exit 0, 1.922s).
+- Confirms `bootstrap_stage3_seed_inputs_fingerprint` prunes only canonical Cargo output roots (`src/compiler_rust/target` and direct dependency `target/`), while hashing nested vendored/dependency `target/` sources and prefix lookalikes.
+- Status: `closed`.

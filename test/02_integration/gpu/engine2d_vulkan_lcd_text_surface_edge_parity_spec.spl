@@ -1,0 +1,84 @@
+"""
+Vulkan LCD text cut by the surface edge must equal cpu_simd byte for byte.
+
+PR #13038 clipped each glyph quad to the surface on the CPU lane, so a glyph
+crossing the edge keeps LCD coverage on its visible rows. The Vulkan packed
+font kernel (`shaders/font_atlas_batch.comp`) still cleared its quad-level
+LCD gate for any OFF-surface pixel, so the same glyph painted gray there:
+293 px on web_catalog/html.html 900x760 (107 of them on the bottom row band).
+
+Needs a real Vulkan device and FAILS (never skips) on a CPU fallback, which
+would trivially match its own oracle.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val FONT_PATH: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val FRAME_W = 361
+val LINE = "Edge glyphs: bdfhklt AVATAR 0123"
+
+fn paint(backend: text, width: i32, height: i32, x: i32, y: i32) -> [u32]:
+    var eng = Engine2D.create_with_backend_fast(width, height, backend)
+    expect(eng.backend_name()).to_equal(backend)
+    expect(eng.load_font_bytes(FONT_PATH, file_read_bytes(FONT_PATH))).to_equal(true)
+    eng.clear(0xFFFFFFFFu32)
+    eng.set_lcd_text(true)
+    val advances = eng.fonts().measure_text_advances(LINE, 16)
+    expect(eng.draw_text_with_advances(x, y, LINE, advances, 0xFF172033u32, 16)).to_equal(true)
+    val pixels = eng.read_pixels()
+    eng.shutdown()
+    pixels
+
+fn paint_clipped(backend: text, width: i32, height: i32, x: i32, y: i32) -> [u32]:
+    var eng = Engine2D.create_with_backend_fast(width, height, backend)
+    expect(eng.backend_name()).to_equal(backend)
+    expect(eng.load_font_bytes(FONT_PATH, file_read_bytes(FONT_PATH))).to_equal(true)
+    eng.clear(0xFFFFFFFFu32)
+    eng.set_lcd_text(true)
+    eng.set_clip(0, 0, width, height)
+    val advances = eng.fonts().measure_text_advances(LINE, 16)
+    expect(eng.draw_text_with_advances(x, y, LINE, advances, 0xFF172033u32, 16)).to_equal(true)
+    val pixels = eng.read_pixels()
+    eng.shutdown()
+    pixels
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn fringed(pixels: [u32]) -> i64:
+    var n: i64 = 0
+    for p in pixels:
+        if ((p >> 16) & 0xFFu32) != (p & 0xFFu32):
+            n = n + 1
+    n
+
+describe "Vulkan LCD text at the surface edge":
+    it "control: a line wholly on the surface matches cpu_simd":
+        val want = paint("cpu_simd", FRAME_W, 60, 8, 20)
+        val got = paint("vulkan", FRAME_W, 60, 8, 20)
+        expect(fringed(want) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "a line cut by the bottom edge matches cpu_simd":
+        val want = paint("cpu_simd", FRAME_W, 26, 8, 20)
+        val got = paint("vulkan", FRAME_W, 26, 8, 20)
+        expect(fringed(want) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "a line cut by the bottom edge under a surface-wide clip matches cpu_simd":
+        # Draw IR clips every control's text, so on a real page the cut quad is
+        # also TRIMMED to the clip on the host before the kernel sees it.
+        val want = paint_clipped("cpu_simd", FRAME_W, 26, 8, 20)
+        val got = paint_clipped("vulkan", FRAME_W, 26, 8, 20)
+        expect(fringed(want) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)

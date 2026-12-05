@@ -1,0 +1,87 @@
+# Minimal application target qualification
+
+**Source inventory:** release/1.0.0 at 879f159a34ab4ccc868119d06c6721566d3fe9a4.
+**Status:** planned, no cross artifact or target execution claimed by this audit.
+
+## Admission and ordering
+
+1. Require admitted, source-matched host compiler with exact executable hash, source tree, runtime family, linker, target and real Hello compile/run receipt. Reuse the independent host bootstrap owner. Never relabel seed, fallback or older binary as current pure-Simple producer.
+2. Run one minimal artifact build at a time while host CPU/disk are reserved. Stop if the target toolchain, runtime archive, sysroot or runner is missing, or if the compiler is not admitted. No broad bootstrap duplication or generated source modification.
+3. Independently build M00, M10, M20 and M30 from the existing canonical fixtures in test/03_system/app/compiler/feature/fixtures. Preserve exact source and build flags. Do not substitute the older lowercase greeting or omit argv/flush semantics.
+4. For each emitted artifact inspect actual binary machine, class, format, entry, import/NEEDED and ABI. Bind the artifact SHA256 and exact linker receipt to the requested target. A successful link alone is cross-link evidence only.
+5. The existing test/03_system/app/compiler/feature/compiler_minimal_app_contract_spec.spl executes the native artifacts named by SIMPLE_MINIMAL_APP_BIN_DIR. Run it on the actual target with an admitted target runner, or execute the same exact manifest invocations directly through a supported emulator as a distinct emulation lane. The SSpec runs native targets directly; do not pass an emulator or foreign binary as the native program. Check all expected stdout/stderr bytes and exits, including zero/extra args, mismatch, spaces, quotes, empty Unicode and supplementary characters. No newline normalization.
+6. Native-host timing and named peak memory are separate from emulated measurements. Use the established direct-launch/memory collector rather than wrapper elapsed or host peak RSS. No target performance ranking from QEMU relative to native execution.
+7. Existing scripts/check/check-cross-compile-matrix.shs is the Linux-host full lint/test-runner matrix for supported triples and both linkers. Reuse its target/preflight/linker proof and bounded memory policy. That script uses --help for execution and cannot alone qualify the minimal-app contracts. For broader lint/test artifact qualification invoke its documented --builder and explicit --targets/--artifacts options, never claim M00–M30 acceptance from its exit status.
+
+## Finite smoke matrix
+
+| Lane | Target triple | Initial evidence scope | Availability gate |
+|---|---|---|---|
+| 1 | x86_64-pc-windows-gnullvm | Independently built M00–M30, PE machine/entry, direct native exact output, size/startup/peak working set/private commit | Current admitted Windows host compiler; existing startup owner |
+| 2 | x86_64-unknown-linux-gnu | Independently built M00–M30, ELF machine/entry, native Linux exact output, size/startup/peak RSS | Admitted Linux producer or authorized cross artifact plus actual Linux host, valid sysroot/runtime |
+| 3 | aarch64-unknown-linux-gnu | M00 and M10 cross-link proof, then exact M00–M30 through native hardware or validated qemu-user if available | Appropriate runtime/sysroot linker proof, actual qemu-aarch64 availability |
+| 4 | i686-unknown-linux-gnu | ELF32 M00/M10, then M20/M30 if link and runner pass | Appropriate compiler-rt/libunwind/sysroot; actual qemu-i386, no libgcc dependency |
+| 5 | riscv64gc-unknown-linux-gnu | ELF64 RISC-V M00/M10, then argv contract when runner available | Supported compiler-rt/sysroot and actual qemu-riscv64 |
+| 6 | armv7-unknown-linux-gnueabihf | ELF32 ARM M00/M10, then argv contract when runner available | Supported runtime, sysroot and actual qemu-arm |
+| 7 | aarch64-pc-windows-gnullvm | PE32+ ARM64 cross-link and imports | Actual ARM64 llvm-mingw/runtime; native ARM64 device for execution |
+| Subsequent | FreeBSD, SimpleOS, freestanding, remaining supported widths | Explicit target-specific acceptance | Actual loader/guest/board and runtime capability, not host substitution |
+
+For GNU Linux x64, arm64, i686, riscv64gc and armv7 the triples are from the existing cross-compile matrix. Record actual supported triple names from the producer's target registry at execution. Win ARM64 remains construction-only without a native target. The existing matrix also lists FreeBSD, SimpleOS and bare metal, but those are deferred until the hosted smoke lanes have valid artifacts. Firmware has no ordinary process argv/exit; use the existing board-specific marker contract, not these hosted fixtures.
+
+## Existing acceptance and receipt
+
+| Gate | Required evidence |
+|---|---|
+| TGT-01 | Source/producer identity, exact runtime and linker, literal entry/flags, artifact hash, no fallback |
+| TGT-02 | Actual format, class, machine and imports; reject wrong-machine, missing/empty executable, libgcc where forbidden and stale link receipt |
+| TGT-03 | M00 zero stdout/stderr and exit 0; M10 exact 12 LF bytes; no stdout normalization |
+| TGT-04 | M20/M30 exact values and error exits from manifest, direct argv, native quoting/Unicode |
+| TGT-05 | Unsupported runner/toolchain gets explicit unmeasured/blocked status, not PASS or zero latency |
+| TGT-06 | Artifact/deployment closure, native elapsed and named memory metric in separate timing/profiling receipts |
+
+Use the existing modern SSpec (canonical minimal application contract) rather than a second duplicate fixture implementation. The prior native runner preflight did not reach assertions; actual target execution remains pending. Retain raw stdout/stderr, exit, engine/format receipt, exact argv, clock/collector, cache state, and all negative gate reasons.
+
+## Availability snapshot
+
+Windows: clang, clang-cl, llvm-readobj and x86_64-w64-mingw32-clang are visible. No qemu-system-x86_64 or qemu-aarch64 was found in Windows PATH. Local toolchain directory contains Linux musl sysroot directories for x86_64, x86, arm64 and RISC-V; presence does not prove ABI, target runtime or linker readiness and is not equivalent to GNU sysroots.
+
+WSL ubuntu-p2 is installed but was stopped at inspection. No WSL startup or cross-build was requested by this lane while the admitted host compiler owner reserves resources. The historical WSL environment had restarted during earlier component work; all new receipts must be saved on persistent storage. Current GNU target sysroots, qemu-user binaries, actual runtime archives, host producer and native execution remain unverified. Do not trigger a broad cross build until the host gate and actual resources are established.
+
+This is a finite test plan, not a claim of current target support. Run the independent lowest-cost successful hosted target first, record construction and execution separately, then widen only within available resources.
+## Retained Linux P1 diagnostic, 2026-12-05
+
+A retained x86-64 Linux P1 from CI run 47112955590 independently built the four Simple fixtures using its ordinary LLVM native-build entry, one-binary mode and core-c-bootstrap runtime bundle. The runtime sources, backend plugin ABI headers and counterpart SDK headers came from 0420ce10. The hosted entry initialized the actual runtime. C and Rust controls implemented the same fixture contract, including failed writes and argument errors. All three languages passed all 19 cases for exit code and exact stdout/stderr. The Go toolchain was unavailable in this WSL environment.
+
+Each timing measures one direct process launch through exit with captured stdout/stderr, following two warmups with 30 observations per executable. The language order rotated within each fixture. M20 and M30 received World. The p95 is the nearest-rank observation. C used Ubuntu clang 18.1.3 with -O2, section GC and stripping. Rust used rustc 1.100.0 with optimization level 2 and symbol stripping. The Simple sizes describe ordinary emitted files, which retain symbol tables. Sizes are exact artifact bytes with those settings.
+
+| Fixture | Language | ELF bytes | .text | .rodata | .data | .bss | Median ms | p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| M00 | Simple | 23,080 | 4,640 | 1,448 | 896 | 49,467 | 1.380 | 1.539 |
+| M00 | C | 14,360 | 243 | 0 | 8 | 8 | 1.253 | 1.454 |
+| M00 | Rust | 332,432 | 238,579 | 21,644 | 2,632 | 194 | 1.582 | 2.067 |
+| M10 | Simple | 84,032 | 25,232 | 216 | 912 | 533,505 | 1.537 | 1.886 |
+| M10 | C | 14,520 | 338 | 13 | 8 | 8 | 1.219 | 1.478 |
+| M10 | Rust | 336,352 | 240,915 | 21,860 | 2,632 | 194 | 1.513 | 1.694 |
+| M20 | Simple | 90,016 | 29,456 | 216 | 912 | 533,521 | 1.455 | 1.723 |
+| M20 | C | 14,528 | 441 | 83 | 8 | 8 | 1.302 | 1.707 |
+| M20 | Rust | 336,384 | 241,235 | 21,844 | 2,632 | 218 | 1.561 | 1.860 |
+| M30 | Simple | 90,888 | 29,904 | 216 | 912 | 533,521 | 1.483 | 1.760 |
+| M30 | C | 14,528 | 579 | 57 | 8 | 8 | 1.302 | 1.550 |
+| M30 | Rust | 338,728 | 242,739 | 21,908 | 2,632 | 218 | 1.621 | 1.986 |
+
+All C executables list libc.so.6 in DT_NEEDED. The Rust controls also list libgcc_s.so.1 and ld-linux-x86-64.so.2. Simple M00 lists libc.so.6 and ld-linux-x86-64.so.2, with libm.so.6 added for M10–M30. The .bss column measures zero-initialized virtual section size. Lifecycle peak RSS and current-release qualification remain open. The WSL process timings do not measure compile latency.
+
+## Retained Windows diagnostics, 2026-12-05
+
+The published Windows x86-64 MSVC RC71 P4 compiler (SHA-256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f) independently built M00 through native-build with the LLVM backend, core-c-bootstrap runtime bundle and ordinary hosted entry. A private copy of the A01 runtime cache contained 45 verified content-addressed objects. The build log recorded 45 direct-header cache hits. The resulting AMD64 PE (SHA-256 0292f3ade80b9483180522499e83cb7ca1fdffbe1acb5a6303267e21e2689854) exited 0 with empty stdout and stderr.
+
+| Windows M00 artifact | File bytes | Median launch ms | p95 ms |
+|---|---:|---:|---:|
+| Simple RC71 | 488,960 | 45.400 | 2,618.885 |
+| C | 10,752 | 39.291 | 1,287.162 |
+| Rust | 122,880 | 46.566 | 1,327.255 |
+| Go | 1,227,264 | 47.947 | 1,445.714 |
+
+The direct subprocess controller measured launch through exit with captured output, two warmups and 20 observations per artifact, rotating the language order. Comparator SHA-256 values matched their prior Windows correctness receipts. The long tails prevent a reliable language ranking. The table gives file sizes as built. The RC71 hosted Windows composition and each comparator's original toolchain settings differ from the Linux artifacts and their stripping settings. The Windows measurement applied no additional stripping. The Simple PE imported KERNEL32.dll, WS2_32.dll, MSWSOCK.dll, VCRUNTIME140.dll, and UCRT API sets for stdio, environment, string, runtime, heap, math and locale.
+
+RC71 also attempted M10. It exited with Windows access violation 0xC0000005 during frontend work, with host_path.spl the last file logged. The retained RC75 MSVC compiler (SHA-256 7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a) attempted M10, M20 and M30 independently with a private runtime cache containing 53 verified objects. All three MIR workers reported 0xC0000005 before claiming any module; the compiler refused the unbounded unsharded fallback. None produced a PE. The Hello, argument and greeting cases therefore remain open on Windows, as does qualification with a current Windows producer.

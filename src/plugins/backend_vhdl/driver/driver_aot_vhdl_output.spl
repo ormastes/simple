@@ -1,8 +1,10 @@
 #![allow(REQC004)]
 # Driver AOT VHDL output.
 
+use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_vhdl_lane.{driver_vhdl_entry_module}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use compiler.mir.hwir.types.{CoreConfig}
@@ -18,11 +20,10 @@ use plugins.backend_vhdl.driver.driver_vhdl_artifact_build.{
     vhdl_artifact_input_from_catalog
 }
 use compiler.driver.driver_vhdl_artifacts.{
-    vhdl_render_production_artifacts,
-    vhdl_remove_production_artifacts,
-    vhdl_validate_production_artifact_input,
-    vhdl_write_production_artifacts
+    VhdlArtifactStrictGenerationV1
 }
+use compiler.driver.driver_vhdl_catalog_artifact_input_v1.{vhdl_artifact_apply_strict_generation_v1,
+    vhdl_publish_catalog_artifacts_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{env_get_opt}
 
@@ -53,34 +54,6 @@ fn vhdl_log_info(log: Logger, message: text):
     if log.level >= 4:
         print "[INFO] {message}"
 
-fn driver_vhdl_entry_module(ctx: CompileContext) -> Result<text, text>:
-    var selected = ""
-    var input_i = 0
-    while input_i < ctx.options.input_files.len():
-        val input_path = ctx.options.input_files[input_i]
-        var source_i = 0
-        while source_i < ctx.sources.len():
-            val source = ctx.sources[source_i]
-            if source.path == input_path:
-                if selected != "" and selected != source.module_name:
-                    return Err(
-                        "VHDL compilation entry is ambiguous: multiple explicit input files match loaded modules")
-                selected = source.module_name
-            source_i = source_i + 1
-        input_i = input_i + 1
-    if selected == "" and ctx.options.bootstrap_input_count == 1:
-        val input_path = ctx.options.bootstrap_input_0
-        var source_i = 0
-        while source_i < ctx.sources.len():
-            val source = ctx.sources[source_i]
-            if source.path == input_path:
-                selected = source.module_name
-            source_i = source_i + 1
-    if selected == "":
-        return Err(
-            "VHDL compilation requires one explicit entry file in compile options")
-    Ok(selected)
-
 impl CompilerDriver:
     me compile_to_vhdl(output: text) -> CompileResult:
         val ctx: CompileContext = self.ctx
@@ -108,7 +81,7 @@ impl CompilerDriver:
                 "[vhdl-driver] root={entry_module} functions={root_mir.functions.len()}")
             for root_fn in root_mir.functions.values():
                 eprint(
-                    "[vhdl-driver] root-fn={root_fn.name} hardware={root_fn.has_vhdl_metadata}")
+                    "[vhdl-driver] root-fn={root_fn.name} hardware={cold_has_vhdl_metadata_v1(root_fn.cold)}")
             eprint(
                 "[vhdl-driver] sidecar-metadata={ctx.vhdl_hardware_metadata_rows.len()}")
         for metadata in ctx.vhdl_hardware_metadata_rows:
@@ -202,26 +175,14 @@ impl CompilerDriver:
                 return CompileResult.CodegenError(
                     "VHDL artifact provenance error: {err}")
         if strict_target != "":
-            artifact_input.generation_route = "hwir-strict"
-            artifact_input.hwir_module_node_id = strict_node_id
-            artifact_input.hwir_config_profile = strict_profile
-            artifact_input.hwir_graph_sha256 = strict_graph_sha256
-            artifact_input.target = "riscv" + strict_xlen.to_text()
-            artifact_input.xlen = strict_xlen
-            artifact_input.profile = strict_profile
-            val strict_artifact_error = vhdl_validate_production_artifact_input(artifact_input)
-            if strict_artifact_error.is_err():
-                return CompileResult.CodegenError("VHDL strict-HWIR provenance error: {strict_artifact_error.err().unwrap()}")
-        if not vhdl_remove_production_artifacts(output):
-            return CompileResult.CodegenError(
-                "Failed to remove stale VHDL artifacts for {output}")
-        val rendered = vhdl_render_production_artifacts(
-            artifact_input, all_vhdl)
-        match vhdl_write_production_artifacts(output, all_vhdl, rendered):
-            case Ok(_):
-                ()
-            case Err(err):
-                return CompileResult.CodegenError(err)
+            val generation = VhdlArtifactStrictGenerationV1(module_node_id: strict_node_id,
+                config_profile: strict_profile, xlen: strict_xlen, graph_sha256: strict_graph_sha256)
+            artifact_input = match vhdl_artifact_apply_strict_generation_v1(artifact_input, generation):
+                case Ok(value): value
+                case Err(reason): return CompileResult.CodegenError("VHDL strict-HWIR provenance error: " + reason)
+        match vhdl_publish_catalog_artifacts_v1(artifact_input, all_vhdl):
+            case Ok(_): ()
+            case Err(err): return CompileResult.CodegenError(err)
         vhdl_log_info(log, "VHDL source written to {output}")
         CompileResult.Success(output)
 use compiler.common.diagnostics.span.{Span}

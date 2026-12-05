@@ -143,10 +143,7 @@ fn dict_field_values_uses_builtin_dict_dispatch() {
 #[test]
 fn text_rfind_does_not_resolve_to_trait_default() {
     let mir = compile_to_mir(
-        r#"struct text:
-    data: i64
-
-impl text:
+        r#"impl text:
     fn replace(old: text, new: text) -> text:
         return self
 

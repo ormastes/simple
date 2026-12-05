@@ -24,8 +24,10 @@ struct AsymptoticMonomialV1:
 
 fn _dedup_texts(items: [text]) -> [text]:
     var out: [text] = []
+    var seen: Dict<text, bool> = {}
     for item in items:
-        if item != "" and not out.contains(item):
+        if item != "" and not seen.contains_key(item):
+            seen[item] = true
             out.push(item)
     out
 
@@ -132,18 +134,16 @@ pub fn collect_unknown_reasons_v1(expr: CostExprV1) -> [text]:
 fn _split_coeff_and_body(term: CostExprV1) -> (i64, CostExprV1):
     match term:
         case CostExprV1.Multiply(factors):
-            if factors.len() >= 2:
-                match factors[0]:
-                    case CostExprV1.Const(c):
-                        var rest: [CostExprV1] = []
-                        var idx = 1
-                        while idx < factors.len():
-                            rest.push(factors[idx])
-                            idx = idx + 1
-                        if rest.len() == 1: return (c, rest[0])
-                        return (c, CostExprV1.Multiply(rest))
-                    case _: return (1, term)
-            (1, term)
+            match factors[0]:
+                case CostExprV1.Const(c):
+                    var rest: [CostExprV1] = []
+                    var idx = 1
+                    while idx < factors.len():
+                        rest.push(factors[idx])
+                        idx = idx + 1
+                    if rest.len() == 1: return (c, rest[0])
+                    return (c, CostExprV1.Multiply(rest))
+                case _: (1, term)
         case _: (1, term)
 
 fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [SizeRelationV1], depth: i64) -> CostExprV1:
@@ -197,7 +197,7 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                 return CostExprV1.UnknownTerm("expression_budget_exceeded")
             var const_sum = 0
             var bodies: [CostExprV1] = []
-            var body_keys: [text] = []
+            var body_key_idx: Dict<text, i64> = {}
             var body_coeffs: [i64] = []
             for item in flat:
                 match item:
@@ -207,18 +207,13 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                         val coeff = pair.0
                         val body = pair.1
                         val key = _render_raw(body, params, relations)
-                        var found_idx = -1
-                        var k_idx = 0
-                        while k_idx < body_keys.len():
-                            if body_keys[k_idx] == key:
-                                found_idx = k_idx
-                                break
-                            k_idx = k_idx + 1
-                        if found_idx >= 0 and not cost_expr_has_unknown_v1(body):
+                        if body_key_idx.contains_key(key) and not cost_expr_has_unknown_v1(body):
+                            val found_idx = body_key_idx[key]
                             body_coeffs[found_idx] = body_coeffs[found_idx] + coeff
                         else:
+                            if not body_key_idx.contains_key(key):
+                                body_key_idx[key] = bodies.len()
                             bodies.push(body)
-                            body_keys.push(key)
                             body_coeffs.push(coeff)
             var out_terms: [CostExprV1] = []
             var b_idx = 0
@@ -226,7 +221,7 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                 val c = body_coeffs[b_idx]
                 val b = bodies[b_idx]
                 if c == 1: out_terms.push(b)
-                elif c > 1:
+                else:
                     out_terms.push(_normalize_depth(CostExprV1.Multiply([CostExprV1.Const(c), b]), params, relations, depth + 1))
                 b_idx = b_idx + 1
             if const_sum > 0 or out_terms.len() == 0:
@@ -259,7 +254,7 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                     case _: sym_factors.push(item)
             if has_zero and not has_unk: return CostExprV1.Const(0)
             if sym_factors.len() == 0:
-                return if has_zero: CostExprV1.Const(0) else: CostExprV1.Const(const_prod)
+                return CostExprV1.Const(const_prod)
             var out_factors: [CostExprV1] = []
             if const_prod != 1: out_factors.push(CostExprV1.Const(const_prod))
             for sf in sym_factors: out_factors.push(sf)
@@ -277,7 +272,7 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                         for sb in sub_b: flat_b.push(sb)
                     case _: flat_b.push(nb)
             var max_const = -1
-            var seen_keys: [text] = []
+            var seen_keys: Dict<text, bool> = {}
             var unique_b: [CostExprV1] = []
             for item in flat_b:
                 match item:
@@ -285,8 +280,8 @@ fn _normalize_depth(expr: CostExprV1, params: [SizeParameterV1], relations: [Siz
                         if c > max_const: max_const = c
                     case _:
                         val k = _render_raw(item, params, relations)
-                        if not seen_keys.contains(k):
-                            seen_keys.push(k)
+                        if not seen_keys.contains_key(k):
+                            seen_keys[k] = true
                             unique_b.push(item)
             if max_const >= 0:
                 if unique_b.len() == 0: return CostExprV1.Const(max_const)
@@ -313,12 +308,10 @@ fn _render_raw(expr: CostExprV1, params: [SizeParameterV1], relations: [SizeRela
         case CostExprV1.Const(v): v.to_text()
         case CostExprV1.Size(param_name, measure): _size_var_label(param_name, measure, params, relations)
         case CostExprV1.Add(terms):
-            if terms.len() == 0: return "0"
             var parts: [text] = []
             for t in terms: parts.push(_render_raw(t, params, relations))
             parts.join(" + ")
         case CostExprV1.Multiply(factors):
-            if factors.len() == 0: return "1"
             var parts: [text] = []
             for f in factors:
                 val rendered = _render_raw(f, params, relations)
@@ -334,11 +327,7 @@ fn _render_raw(expr: CostExprV1, params: [SizeParameterV1], relations: [SizeRela
             _render_raw(g, params, relations) + " + " + _render_raw(total, params, relations)
         case CostExprV1.KnownCalleeCost(_, sub): _render_raw(sub, params, relations)
         case CostExprV1.CallbackTerm(_, inv, body):
-            val inv_txt = _render_raw(inv, params, relations)
-            val body_txt = _render_raw(body, params, relations)
-            if inv_txt == "1": body_txt
-            elif _needs_mul_parens(body): inv_txt + "*(" + body_txt + ")"
-            else: inv_txt + "*" + body_txt
+            _render_raw(CostExprV1.Multiply([inv, body]), params, relations)
         case CostExprV1.UnknownTerm(reason): "unknown(" + reason + ")"
 
 # reason: formats symbolic CostExprV1 with explicit SizeParameterV1 and SizeRelationV1 bindings for diagnostics
@@ -398,11 +387,11 @@ fn _monomial_dominated_by(small: AsymptoticMonomialV1, big: AsymptoticMonomialV1
 
 fn _prune_monomials(items: [AsymptoticMonomialV1]) -> [AsymptoticMonomialV1]:
     var dedup: [AsymptoticMonomialV1] = []
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     for item in items:
         val k = _monomial_key(item)
-        if not seen.contains(k):
-            seen.push(k)
+        if not seen.contains_key(k):
+            seen[k] = true
             dedup.push(item)
     var kept: [AsymptoticMonomialV1] = []
     var i = 0
@@ -417,8 +406,6 @@ fn _prune_monomials(items: [AsymptoticMonomialV1]) -> [AsymptoticMonomialV1]:
             j = j + 1
         if not dominated: kept.push(candidate)
         i = i + 1
-    if kept.len() == 0:
-        return [AsymptoticMonomialV1(factors: [], has_unknown: false)]
     kept
 
 fn _extract_monomials(

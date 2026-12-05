@@ -1,0 +1,91 @@
+# Peer-ratio ratchets for native_peer_ratio_spec.spl (read by that spec only).
+#
+# Values are integer per-mille of simple_native over the peer (1000 = equal).
+# Ratchet policy (same as test/05_perf/startup/budgets.sdn): a value may only
+# go DOWN; every edit carries a dated comment with the binary sha and host
+# load. A lane that lands a speedup lowers its rows and removes its
+# cpython_exceptions / cpython_parity row in the same change.
+#
+# Budget rule (coordinator decision 2026-11-30, PR #13067), for every timing
+# ratio row: budget = 2.0 x the median ratio over the VALID receipts, rounded
+# up. If any valid receipt exceeds 2.0 x median, the row is `noisy: true` and
+# budget = observed max x 1.2, with a dated comment naming the receipt. RSS
+# rows are deterministic on this binary (spread < 10%) and keep the review's
+# max x 1.5 values. A valid receipt records cc_path/cc_kind/simple_sha256/
+# simple_admission (the planning-session --quick receipt has none: excluded).
+# Valid receipts, comments list ratios in this order:
+#   1. lane-A run:   run_suite.shs --runs 3 --warmups 1, load 11.65 12.02 11.04
+#   2. held-out run: run_suite.shs --runs 3 --warmups 1, load 11.50 12.44 12.79
+#   3. r5 run:       run_suite.shs --runs 5 --warmups 1, load 10.03 -> 10.40
+#   simple_native = interim seed f43f68c218e `compile --native`
+#     sha256 f5e6d28ee6bb6585074b52a0df7f78b71a8f5f56245076a87e1403166aad822a
+#     admission bootstrap-seed (Rust seed codegen + C runtime from src/runtime)
+#   C peer clang 23.1.0 (/home/yoon/dev/llvm/install/bin/clang-23), -O2
+#   host aarch64 Linux (shared box); tree origin/release/1.0.0 3c31accdba0
+
+# p50 of simple_native over the fastest complete row of c / rust / go.
+# 2026-12-01 lane I rows (fannkuch, sieve, queens): same seed sha256 f5e6d28ee6bb...,
+#   tree origin/release/1.0.0 0ec534d056b + PR runtime typed-word hot path; receipts:
+#   (a) all-17 run_suite --runs 5 pinned taskset 15-19 (big cores), load ~15;
+#   (b),(c) run_suite --runs 5 --only sieve,fannkuch,queens unpinned, load 14.8-17.9.
+time_ratio |workload, max_permille, noisy|
+    nbody, 35916, false    # median 17958; measured 23762 / 16946 / 17958; lowered 2026-12-01 (packed [f64] arrays): 3 receipts run_suite --runs 5 --only nbody,matmul,spectral_norm, seed sha256 9803ed719b44..., load 49-50; was 404562 noisy
+    spectral_norm, 11392, false    # median 5696; measured 3925 / 9238 / 5696
+    fannkuch, 11718, false    # 2026-12-01 lane I (typed-word hot path): median 5859; measured 5859 / 3625 / 6582 (was 14668; median 7334; measured 7334 / 9113 / 4740)
+    binary_trees, 170376, false    # median 85188; measured 85188 / 84718 / 87569
+    json_parse_serialize, 22212, true    # median 11106; measured 15000 / 10754 / 8118 / 11106 / 16794; lowered 2026-12-01 (json allocation cuts): 5 receipts on 8a5abb3eeb0 (3x --runs 3, 2x --runs 5), seed sha f5e6d28ee6bb, load 5.8 -> 6.1; was 31644. Placement-bound: the same binary is 17 or 27-28 ms by core
+    matmul, 22740, false    # median 11370; measured 11968 / 11076 / 11370; lowered 2026-12-01 (packed [f64] arrays): same 3 receipts as nbody; was 222974
+    word_freq_hash, 3470, false    # median 1735; measured 2658 / 1172 / 1735
+    sort_int64, 7098, false    # median 3549; measured 5139 / 3549 / 2911
+    dijkstra_graph, 2928, false    # median 1464; measured 2070 / 1464 / 1088
+    sha256_throughput, 9594, false    # median 4797; measured 4166 / 4797 / 5888
+    sieve, 18600, false    # 2026-12-01 lane I (typed-word hot path): median 9300; measured 9300 / 10870 / 7706 (was 19424; median 9712; measured 14840 / 5751 / 9712)
+    queens, 5264, false    # 2026-12-01 lane I (typed-word hot path): median 2632; measured 2632 / 2117 / 2742 (was 6484; median 3242; measured 3701 / 3242 / 1717)
+    smf_mmap_vs_java8_jre, 2206, false    # median 1103; measured 1245 / 1103 / 951
+    file_mmap_vs_read, 3660, false    # median 1830; measured 2448 / 1517 / 1830
+    async_file_io, 2238, false    # median 1119; measured 856 / 1119 / 1227
+    tcp_echo_loopback, 2430, false    # median 1215; measured 1245 / 1175 / 1215; lowered 2026-12-01 (peek line read): 3 receipts on efd94b70ba1 (2x --runs 3, 1x --runs 5), seed sha f5e6d28ee6bb, load 8.1 -> 8.0; was 11404
+    terminal_ansi_throughput, 6176, false    # 2026-12-01 lane K2 (interpolation drops fresh pieces): median 3088; measured 2928 / 3088 / 3371 / 3434 / 2967 (seed sha256 c6d487083fb3..., 5 receipts --runs 5 alternating with base 38236c2820f4... whose median was 4076, load 19-26); was 7472 (median 3736; measured 2521 / 3736 / 4692)
+
+# Peak RSS of simple_native over c.
+rss_ratio |workload, max_permille, noisy|
+    nbody, 1649, false    # measured 1099 / 1099 / 1032; lowered 2026-12-01 (packed [f64] arrays): same 3 receipts as the nbody time row; was 732656
+    spectral_norm, 1968, false    # measured 1312 / 1312 / 1312
+    fannkuch, 1644, false    # measured 1096 / 1002 / 1000
+    binary_trees, 61095, false    # measured 40724 / 40730 / 40708
+    json_parse_serialize, 9368, false    # measured 6245 / 6229 / 6229 / 6229 / 6229 (9368 KB peak over 1500 KB); lowered 2026-12-01, was 13659
+    matmul, 1667, false    # measured 1111 / 1111 / 1111; lowered 2026-12-01 (packed [f64] arrays): same 3 receipts; was 76439
+    word_freq_hash, 1686, false    # measured 1124 / 1124 / 1124
+    sort_int64, 2042, false    # measured 1324 / 1361 / 1317
+    dijkstra_graph, 1682, false    # measured 1121 / 1121 / 1121
+    sha256_throughput, 3915, false    # measured 2610 / 2610 / 2610
+    sieve, 4850, false    # measured 3139 / 3233 / 3233
+    queens, 1500, false    # measured 1000 / 1000 / 997
+    smf_mmap_vs_java8_jre, 1500, false    # measured 997 / 1000 / 1000
+    file_mmap_vs_read, 5766, false    # measured 3844 / 3842 / 3844
+    async_file_io, 2007, false    # measured 1232 / 1338 / 1338
+    tcp_echo_loopback, 1848, false    # measured 1104 / 1232 / 1106
+    terminal_ansi_throughput, 2129, false    # 2026-12-01 lane K2: measured 1419 x5 (2288 KB peak over 1612 KB, base seed 5964 KB); was 5553 (measured 3702 / 3694 / 3702)
+
+# Clear losers to CPython: simple_native may be slower than CPython, capped
+# at the listed ratio (2.0 x median rule). This list may only shrink (a
+# measured loss may be recorded, a regression may not be hidden); a
+# workload in neither this table nor cpython_parity that loses fails the spec.
+cpython_exceptions |workload, max_permille, noisy|
+    binary_trees, 45076, false    # median 22538; measured 22438 / 23880 / 22538
+    json_parse_serialize, 3568, false    # median 1784; measured 1922 / 1784 / 652 / 1141 / 2039; lowered 2026-12-01, was 4312. Still a loser: 14.3 ms against CPython 12.3-13.1 ms on one pinned core
+    file_mmap_vs_read, 2950, false    # median 1475; measured 1725 / 822 / 1475; re-added on evidence 2026-11-30 (coordinator): Fable's removal assumed parity, the receipts show a consistent loss
+
+# tcp_echo_loopback left cpython_exceptions 2026-12-01: 476 / 479 / 538
+# per-mille of CPython after the peek line read (was a 1.56x loser).
+# nbody and matmul left cpython_exceptions 2026-12-01 (packed [f64] arrays):
+# nbody 165 / 83 / 114, matmul 96 / 155 / 213 per-mille of CPython.
+#
+# Near-parity with CPython (named by the coordinator 2026-11-30): a 1.3x
+# CPython cap replaces the binary win/lose check. A receipt above 1300 marks
+# the row noisy with cap = observed max x 1.2. sieve left cpython_exceptions.
+# file_mmap_vs_read was named near-parity but measured a consistent loser
+# (median 1475), so it sits in cpython_exceptions instead.
+cpython_parity |workload, max_permille, noisy|
+    sha256_throughput, 1300, false    # median 748; measured 404 / 1185 / 748
+    sieve, 4918, true    # median 1122; measured 4098 / 1015 / 1122; NOISY 2026-11-30: lane-A run (laneA/suite_full) 4098 > 1300

@@ -7,12 +7,20 @@ use common.ui.glyph_bitmap_5x7.{glyph_row_bits, glyph_index_for_char_code}
 use std.gc_async_mut.gpu.engine2d.backend_emu.{gradient_corner_dir_q16, radial_gradient_pixels, linear_gradient_pixels}
 use std.gpu.engine2d.color.{blend as engine2d_color_blend}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.*
-use std.common.encoding.sfnt.{OtFont, read_u16_be}
-use std.common.encoding.sfnt_cmap.{CmapFormat4, CmapFormat12, cmap_lookup, cmap12_lookup}
-use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE, SfntGlyfCommand, parse_sfnt_glyf_outline, sfnt_lcd_glyph_outline, SFNT_GLYPH_SELECTOR_INDEX}
-use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.sfnt.{
+    OtFont, parse_offset_table, read_u16_be, read_i16_be,
+    sfnt_face_blob, font_face_spec_path, font_face_spec_index,
+    font_unmanaged_identity_face_spec
+}
+use std.common.encoding.sfnt_cmap.{CmapFormat4, CmapFormat12, parse_cmap_format4, parse_cmap_format12, cmap_lookup, cmap12_lookup}
+use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE, SfntGlyfCommand, parse_sfnt_glyf_outline, sfnt_lcd_glyph_outline, SFNT_GLYPH_SELECTOR_INDEX}
+use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px}
+use std.common.encoding.font_registry.{selected_font_asset_local_path_for_identity}
+use std.common.encoding.utf8.{text_codepoints, codepoint_is_cluster_extend}
+use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_bytes}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{gradient_layer_list, parse_gradient_angle_deg, gradient_layer_entries, gradient_layer_split}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
+use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
 
 class ClipRect:
     x0: i32
@@ -65,10 +73,16 @@ fn gradient_angle_sin_cos_q16(deg: i32) -> [i64]:
 # Engine2D's shared evaluator (`radial_gradient_pixels`) and blend with the
 # Engine2D `blend`, so the raster, cpu_simd and the Vulkan device agree.
 # `opacity_pct` < 100 scales each colour's alpha.
+fn _fb_radial_gradient_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, geom: [i64], colors: [u32], positions: [i32], opacity_pct: i32, clip: ClipRect) -> [u32]:
+    if geom.len() < 4:
+        return out
+    _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, BackgroundGradientLayer(radial: true, geom: geom, colors: colors, positions: positions, tile: [], repeat_x: true, repeat_y: true), opacity_pct, clip)
+
 fn fb_radial_gradient_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, geom: [i64], colors: [u32], positions: [i32], opacity_pct: i32, clip: ClipRect) -> [u32]:
     if geom.len() < 4:
         return fb
-    fb_gradient_layer_clip(fb, fbw, fbh, px0, py0, pw, ph, BackgroundGradientLayer(radial: true, geom: geom, colors: colors, positions: positions, tile: [], repeat_x: true, repeat_y: true), opacity_pct, clip)
+    var out = fb
+    _fb_radial_gradient_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, geom, colors, positions, opacity_pct, clip)
 
 # One resolved CSS gradient image layer: a radial ellipse [cx, cy, rx, ry]
 # or a linear gradient line [sx, sy, ex, ey] (Q10 px), with its stops.
@@ -88,8 +102,7 @@ struct BackgroundGradientLayer:
 # (px0, py0, pw, ph) intersected with the clip, with colours from Engine2D's
 # shared evaluators (`radial_gradient_pixels` / `linear_gradient_pixels`)
 # and the Engine2D `blend`, so the raster, cpu_simd and Vulkan agree.
-fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_gradient_layer_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
     val geom = layer.geom
     if opacity_pct <= 0 or geom.len() < 4:
         return out
@@ -119,7 +132,11 @@ fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw:
     val pixels = gradient_layer_tiled_pixels(x0, y0, w, y1 - y0, layer)
     if pixels.len() == 0:
         return out
-    _fb_blend_pixels(out, fbw, x0, y0, w, y1 - y0, pixels, opacity_pct)
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, y1 - y0, pixels, opacity_pct)
+
+fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layer, opacity_pct, clip)
 
 # Gradient list on a rounded box (`shape` = [x, y, w, h, tl, tr, br, bl], the
 # painting area with its clip radii): the box colour `base` and every layer
@@ -128,8 +145,7 @@ fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw:
 # corner coverage (`gradient_pixels_round_clip`), then blended over the
 # framebuffer -- Chrome clips the whole background once, so stacked layers do
 # not compound the corner coverage.
-fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
-    var out = fb
+fn _fb_gradient_layers_round_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
     if opacity_pct <= 0 or shape.len() != 8:
         return out
     var x0 = if shape[0] > clip.x0: shape[0] else: clip.x0
@@ -155,12 +171,15 @@ fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [Backgro
         if pixels.len() == w * h:
             acc = gradient_layer_stack_over(acc, pixels)
         li = li - 1
-    _fb_blend_pixels(out, fbw, x0, y0, w, h, gradient_pixels_round_clip(acc, x0, y0, w, h, shape), opacity_pct)
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, h, gradient_pixels_round_clip(acc, x0, y0, w, h, shape), opacity_pct)
+
+fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
+    var out = fb
+    _fb_gradient_layers_round_clip_in_place(out, fbw, fbh, layers, base, opacity_pct, clip, shape)
 
 # Composite straight-ARGB `pixels` (w x h at x0, y0, already clipped) over the
 # framebuffer with the Engine2D image rule, alpha scaled by `opacity_pct`.
-fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
-    var out = fb
+fn _fb_blend_pixels_in_place(mut out: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
     val x1 = x0 + w
     val y1 = y0 + h
     var py = y0
@@ -181,6 +200,10 @@ fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixel
             px = px + 1
         py = py + 1
     out
+
+fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
+    var out = fb
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, h, pixels, opacity_pct)
 
 # One gradient layer's colours over the pixel rect (x0, y0, w, h), row-major:
 # every tile of its grid (`gradient_tile_spans`) evaluated with the layer's
@@ -399,13 +422,16 @@ fn _gradient_layers_default_position(v: i32) -> bool:
 
 # Paint gradient layers over the painting area (px0, py0, pw, ph) back to
 # front: CSS Backgrounds 3 paints the FIRST listed layer on top.
-fn fb_gradient_layers_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_gradient_layers_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
     var li = layers.len() - 1
     while li >= 0:
-        out = fb_gradient_layer_clip(out, fbw, fbh, px0, py0, pw, ph, layers[li], opacity_pct, clip)
+        out = _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layers[li], opacity_pct, clip)
         li = li - 1
     out
+
+fn fb_gradient_layers_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_gradient_layers_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layers, opacity_pct, clip)
 
 # True when the box carries a paintable typed radial layer: at least two
 # stops (Chrome rejects a one-stop gradient) and square corners (a rounded
@@ -523,8 +549,7 @@ fn text_decoration_rects(x: i32, y: i32, w: i32, thickness: i32, style: text, co
 # extra column on the right edge — the same synthesis idiom as the per-row
 # italic shift above. Recorded in
 # test/02_integration/rendering/font_weight_bold_raster_spec.spl.
-fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_glyph_thin_scaled_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     val block_w = if bold: scale + 1 else: scale
     var ry = 0
     while ry < 7:
@@ -552,8 +577,11 @@ fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: 
         ry = ry + 1
     out
 
-fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
+fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     var out = fb
+    _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, x, y, gi, color, scale, italic, bold, clip)
+
+fn _fb_text_thin_scaled_clip_range_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     val glyph_h = 7 * scale
     if y >= fbh or y >= clip.y1 or y + glyph_h <= 0 or y + glyph_h <= clip.y0:
         return out
@@ -581,11 +609,15 @@ fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32,
             val code = s.char_code_at(ci)
             val gi = glyph_index_for_char_code(code)
             if gi >= 0 and gi != 36:
-                out = fb_glyph_thin_scaled_clip(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
+                out = _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
             cx = cx + if code == 32: space_advance else: advance
             ci = ci + 1
         i = i + 1
     out
+
+fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_text_thin_scaled_clip_range_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
 
 # Same rasterizer as `fb_text_thin_scaled_clip_range`, stepping by the
 # per-BYTE advance table the LAYOUT measured the run with (see
@@ -593,11 +625,10 @@ fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32,
 # estimate. `by` must carry one entry per byte of `s`; when it does not, this
 # falls back to the flat stepping so the width call and the glyph walk stay in
 # agreement.
-fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
+fn _fb_text_thin_scaled_clip_range_adv_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
     val s_blen = s.byte_len()
     if by.len() != s_blen:
-        return fb_text_thin_scaled_clip_range(fb, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
-    var out = fb
+        return _fb_text_thin_scaled_clip_range_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
     val glyph_h = 7 * scale
     if y >= fbh or y >= clip.y1 or y + glyph_h <= 0 or y + glyph_h <= clip.y0:
         return out
@@ -623,11 +654,15 @@ fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: 
             val code = s.char_code_at(ci)
             val gi = glyph_index_for_char_code(code)
             if gi >= 0 and gi != 36:
-                out = fb_glyph_thin_scaled_clip(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
+                out = _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
             ci = ci + 1
         cx = cx + by[i]
         i = i + 1
     out
+
+fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
+    var out = fb
+    _fb_text_thin_scaled_clip_range_adv_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip, by)
 
 # --- Cached SFNT TrueType 4x4 AA baseline-aligned glyph rasterizer ----------
 
@@ -667,9 +702,9 @@ val _TTF_BLOB_CACHE_LIMIT: i32 = 16
 
 val _TTF_FACE_CACHE_LIMIT: i32 = 24
 
-val _TTF_RESOLVE_CACHE_LIMIT: i32 = 64
+val _TTF_RESOLVE_CACHE_LIMIT: i32 = 128
 
-val _TTF_GLYPH_DM_SIZE: i32 = 512
+val _TTF_GLYPH_DM_SIZE: i32 = 2048
 
 fn _ttf_empty_cmap12() -> CmapFormat12:
     CmapFormat12(group_count: 0u32, start_codes: [], end_codes: [], start_glyph_ids: [])
@@ -692,8 +727,8 @@ fn _ttf_spec_has_bold(spec: text) -> bool:
     val lower = spec.to_lower()
     (
         lower.contains("-bold") or lower.contains("_bold") or
-        lower.contains("bold.") or lower.ends_with(".ttc#1") or
-        lower.ends_with(".ttc#3")
+        lower.contains(" bold") or lower.contains("bold.") or
+        lower.ends_with(".ttc#1") or lower.ends_with(".ttc#3")
     )
 
 fn _ttf_spec_has_italic(spec: text) -> bool:
@@ -711,28 +746,50 @@ fn _ttf_cmap_glyph(face: _TtfFaceEntry, cp: i64) -> u32:
         gid = cmap_lookup(face.cmap4, cp_u)
     gid
 
-fn _ttf_hmtx_advance_px(face: _TtfFaceEntry, gid: u32, font_size: i32) -> i32:
-    if face.units_per_em <= 0 or face.long_metrics <= 0:
+fn _ttf_effective_milli(font_size: i32, font_size_milli: i32) -> i64:
+    if font_size_milli > 0 and font_size_milli <= FONT_RENDER_MAX_SIZE_PX * 1000:
+        return sfnt_font_cache_key_milli_px(font_size_milli as i64)
+    (font_size as i64) * 1000
+
+fn _ttf_synth_bold_adv_milli(eff_milli: i64) -> i64:
+    if eff_milli >= 36000: 1500 else: 750
+
+fn _ttf_hmtx_advance_milli(face: _TtfFaceEntry, gid: u32, eff_milli: i64, synth_bold: bool) -> i64:
+    if face.units_per_em <= 0 or face.long_metrics <= 0 or eff_milli <= 0:
         return 0
     val g = gid as i32
     val idx = if g < face.long_metrics: g else: face.long_metrics - 1
     val pos = face.hmtx_off + (idx as i64) * 4
     if pos < face.hmtx_off or pos + 2 > face.hmtx_off + face.hmtx_len:
         return 0
-    val adv_fu = read_u16_be(face.font.blob, pos) as i32
-    val scale = (font_size as f64) / (face.units_per_em as f64)
-    ((adv_fu as f64) * scale + 0.5) as i32
+    val adv_fu = read_u16_be(face.font.blob, pos) as i64
+    val upem = face.units_per_em as i64
+    var adv_m = (adv_fu * eff_milli + upem / 2) / upem
+    if synth_bold and gid != 0u32:
+        adv_m = adv_m + _ttf_synth_bold_adv_milli(eff_milli)
+    adv_m
+
+fn _ttf_hmtx_advance_px(face: _TtfFaceEntry, gid: u32, font_size: i32) -> i32:
+    val adv_m = _ttf_hmtx_advance_milli(face, gid, (font_size as i64) * 1000, false)
+    ((adv_m + 500) / 1000) as i32
 
 fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size_milli: i32, synth_bold: bool, synth_italic: bool) -> _TtfGlyphBitmap:
-    val adv_px = _ttf_hmtx_advance_px(face, gid, font_size)
-    if gid == 0u32 or font_size <= 0 or font_size > 512:
+    _ttf_rasterize_glyph_phased(face, gid, font_size, font_size_milli, synth_bold, synth_italic, 0)
+
+fn _ttf_rasterize_glyph_phased(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size_milli: i32, synth_bold: bool, synth_italic: bool, phase_q: i32) -> _TtfGlyphBitmap:
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    val adv_m = _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold)
+    val adv_px = ((adv_m + 500) / 1000) as i32
+    if gid == 0u32 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
         return _ttf_empty_glyph_bitmap(adv_px)
     var cmds: [SfntGlyfCommand] = []
     var has_outline = false
+    var used_hinted = false
     # Up to Skia's SK_MAX_SIZE_FOR_LCDTEXT (48 px, `FONT_LCD_MAX_SIZE_PX` in
-    # font_renderer.spl) Chrome 159 draws the light-autohinted outline (y
-    # knots at the milli size), the outline the cpu_simd and vulkan lanes
-    # take. This lane scans that outline for plain gray coverage (the LCD
+    # font_renderer.spl) Chrome 159 draws the light-autohinted outline (the
+    # Latin autohinter port at the 26.6 size, sfnt_af_latin.spl; the knot
+    # hinter for a Devanagari-gated font), the outline the cpu_simd and
+    # vulkan lanes take. This lane scans that outline for plain gray coverage (the LCD
     # gray is FIR-blurred: no 16 px stem reaches full coverage). Above 48 px,
     # and for synthetic bold/italic, the plain outline stays: an exact-area
     # scan of the hinted 100 px outline inks the 1/4-px rise of the stem-only
@@ -740,12 +797,13 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
     if font_size <= 48 and not synth_bold and not synth_italic:
         # A fractional size is rasterised at Chrome's font-cache-key size
         # (18.72 px -> 1197/64), as font_renderer's LCD lanes do.
-        val frac = font_size_milli > 0 and font_size_milli < 512000 and font_size_milli % 1000 != 0
-        val x_milli: i64 = if frac: (sfnt_font_cache_key_size_26_6(font_size_milli as i64) * 1000 + 32) / 64 else: font_size_milli as i64
+        val frac = font_size_milli > 0 and font_size_milli <= FONT_RENDER_MAX_SIZE_PX * 1000 and font_size_milli % 1000 != 0
+        val x_milli: i64 = if frac: eff_milli else: font_size_milli as i64
         match sfnt_lcd_glyph_outline(face.font.blob, SFNT_GLYPH_SELECTOR_INDEX, gid as i64, font_size as i64, x_milli):
             Some(hinted):
                 cmds = hinted.slo_commands
                 has_outline = true
+                used_hinted = true
             None:
                 has_outline = false
     if not has_outline:
@@ -757,7 +815,8 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
                 has_outline = false
     if not has_outline or cmds.len() == 0:
         return _ttf_empty_glyph_bitmap(adv_px)
-    val scale = (font_size as f64) / (face.units_per_em as f64)
+    val scale = if used_hinted: (font_size as f64) / (face.units_per_em as f64) else: (eff_milli as f64) / (1000.0 * (face.units_per_em as f64))
+    val sub_phase = ((phase_q & 3) as f64) * 0.25
     val skew = if synth_italic: 0.21 else: 0.0
     val quad_steps: i32 = if font_size <= 24: 6 elif font_size <= 64: 10 else: 14
     var seg_ax: [f64] = []
@@ -793,7 +852,7 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
             cur_fy = cmd.y1
             start_fx = cur_fx
             start_fy = cur_fy
-            cur_px = (cur_fx + cur_fy * skew) * scale
+            cur_px = (cur_fx + cur_fy * skew) * scale + sub_phase
             cur_py = (0.0 - cur_fy) * scale
             start_px = cur_px
             start_py = cur_py
@@ -812,7 +871,7 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
         elif v == SFNT_GLYF_LINE:
             val nx_f = cmd.x1
             val ny_f = cmd.y1
-            val nx_p = (nx_f + ny_f * skew) * scale
+            val nx_p = (nx_f + ny_f * skew) * scale + sub_phase
             val ny_p = (0.0 - ny_f) * scale
             if ny_p != cur_py:
                 seg_ax.push(cur_px)
@@ -847,7 +906,7 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
                 val mt = 1.0 - t
                 val qfx = mt * mt * cur_fx + 2.0 * mt * t * ctrl_x + t * t * end_x
                 val qfy = mt * mt * cur_fy + 2.0 * mt * t * ctrl_y + t * t * end_y
-                val qpx = (qfx + qfy * skew) * scale
+                val qpx = (qfx + qfy * skew) * scale + sub_phase
                 val qpy = (0.0 - qfy) * scale
                 if qpy != prev_p_y:
                     seg_ax.push(prev_p_x)
@@ -1021,138 +1080,739 @@ fn _ttf_rasterize_glyph(face: _TtfFaceEntry, gid: u32, font_size: i32, font_size
         coverage: cov
     )
 
-fn apply_text_transform_for_paint(value: text, transform: text) -> text:
-    if transform == "uppercase":
-        return value.upper()
-    if transform == "lowercase":
-        return value.lower()
-    if transform == "capitalize":
-        var out = ""
-        var new_word = true
-        for ch in value.chars():
-            if ch == " " or ch == "\n" or ch == "\t":
-                out = out + ch
-                new_word = true
-            else:
-                out = out + if new_word: ch.upper() else: ch
-                new_word = false
-        return out
-    value
+# --- Unified Subpixel Milli-px & Kerning TTF Painter (Browser Rasterizer) ----
 
-# Reverse by CODEPOINT. `value.len()` is a BYTE count while `char_at` is
-# CODEPOINT-indexed, so counting down from the byte length read past the end of
-# any non-ASCII string and dropped its real characters. Walk forward over the
-# bytes, prepending one whole codepoint at a time — which also guarantees no
-# multi-byte sequence is emitted back-to-front.
-pub fn reverse_text_for_paint(value: text) -> text:
-    val vb = value.bytes()
-    val n = value.byte_len()
-    var out = ""
-    var i = 0
+var _pgt_blob_paths: [text] = []
+var _pgt_blob_bytes: [[u8]] = []
+var _pgt_face_specs: [text] = []
+var _pgt_faces: [_TtfFaceEntry] = []
+var _pgt_face_kerns: [[i64]] = []
+var _pgt_resolve_keys: [text] = []
+var _pgt_resolve_slots: [i32] = []
+var _pgt_dm_keys: [text] = []
+var _pgt_dm_vals: [_TtfGlyphBitmap] = []
+
+fn _pgt_read_blob(path: text) -> [u8]:
+    var i: i32 = 0
+    val n = _pgt_blob_paths.len() as i32
     while i < n:
-        var j = i + 1
-        while j < n and vb[j] >= 128 and vb[j] < 192:
-            j = j + 1
-        out = value.substring(i, j) + out
-        i = j
+        if _pgt_blob_paths[i] == path:
+            return _pgt_blob_bytes[i]
+        i = i + 1
+    val bytes: [u8] = browser_file_read_bytes(path) ?? []
+    if _pgt_blob_paths.len() >= (_TTF_BLOB_CACHE_LIMIT as i64):
+        _pgt_blob_paths = []
+        _pgt_blob_bytes = []
+    _pgt_blob_paths.push(path)
+    _pgt_blob_bytes.push(bytes)
+    bytes
+
+fn _pgt_load_face_spec(spec: text) -> i32:
+    var i: i32 = 0
+    val n = _pgt_face_specs.len() as i32
+    while i < n:
+        if _pgt_face_specs[i] == spec:
+            return i
+        i = i + 1
+    val path = font_face_spec_path(spec)
+    val idx = font_face_spec_index(spec)
+    val raw = _pgt_read_blob(path)
+    if raw.len() < 12:
+        return -1
+    val face_blob = if idx > 0 or raw.len() >= 4:
+        val extracted = sfnt_face_blob(raw, idx)
+        if extracted.len() > 0: extracted else: raw
+    else:
+        raw
+    val font = match parse_offset_table(face_blob):
+        Some(f): f
+        None: return -1
+    var has_head = false
+    var head_off: i64 = 0
+    var head_len: i64 = 0
+    var has_hhea = false
+    var hhea_off: i64 = 0
+    var hhea_len: i64 = 0
+    var has_hmtx = false
+    var hmtx_off: i64 = 0
+    var hmtx_len: i64 = 0
+    var has_loca = false
+    var has_glyf = false
+    var ti: i64 = 0
+    val tn = font.tables.len()
+    while ti < tn:
+        val tbl = font.tables[ti]
+        val t = tbl.tag
+        if t == 1751474532u32:
+            has_head = true
+            head_off = tbl.offset as i64
+            head_len = tbl.length as i64
+        elif t == 1751672161u32:
+            has_hhea = true
+            hhea_off = tbl.offset as i64
+            hhea_len = tbl.length as i64
+        elif t == 1752003704u32:
+            has_hmtx = true
+            hmtx_off = tbl.offset as i64
+            hmtx_len = tbl.length as i64
+        elif t == 1819239265u32:
+            has_loca = true
+        elif t == 1735162214u32:
+            has_glyf = true
+        ti = ti + 1
+    val blob_len = font.blob.len()
+    if (not has_head or not has_hhea or not has_hmtx or not has_loca or not has_glyf or
+        head_off < 0 or head_len < 54 or head_off + head_len > blob_len or
+        hhea_off < 0 or hhea_len < 36 or hhea_off + hhea_len > blob_len or
+        hmtx_off < 0 or hmtx_len < 4 or hmtx_off + hmtx_len > blob_len):
+        return -1
+    val upem = read_u16_be(font.blob, head_off + 18) as i32
+    val asc = read_i16_be(font.blob, hhea_off + 4)
+    val desc = read_i16_be(font.blob, hhea_off + 6)
+    val lmet = read_u16_be(font.blob, hhea_off + 34) as i32
+    if upem <= 0 or lmet <= 0:
+        return -1
+    var has_cmap12 = false
+    var cmap12 = _ttf_empty_cmap12()
+    match parse_cmap_format12(font):
+        Some(c12):
+            has_cmap12 = true
+            cmap12 = c12
+        None:
+            has_cmap12 = false
+    var has_cmap4 = false
+    var cmap4 = _ttf_empty_cmap4()
+    match parse_cmap_format4(font):
+        Some(c4):
+            has_cmap4 = true
+            cmap4 = c4
+        None:
+            has_cmap4 = false
+    if not has_cmap12 and not has_cmap4:
+        return -1
+    val entry = _TtfFaceEntry(
+        spec: spec,
+        font: font,
+        units_per_em: upem,
+        ascender: asc,
+        descender: desc,
+        long_metrics: lmet,
+        hmtx_off: hmtx_off,
+        hmtx_len: hmtx_len,
+        has_cmap12: has_cmap12,
+        cmap12: cmap12,
+        has_cmap4: has_cmap4,
+        cmap4: cmap4,
+        native_bold: _ttf_spec_has_bold(spec),
+        native_italic: _ttf_spec_has_italic(spec)
+    )
+    val kern_info = sfnt_blob_kern_face_info(font.blob)
+    if _pgt_face_specs.len() >= (_TTF_FACE_CACHE_LIMIT as i64):
+        _pgt_face_specs = []
+        _pgt_faces = []
+        _pgt_face_kerns = []
+        _pgt_resolve_keys = []
+        _pgt_resolve_slots = []
+        _pgt_dm_keys = []
+        _pgt_dm_vals = []
+    val slot = _pgt_faces.len() as i32
+    _pgt_face_specs.push(spec)
+    _pgt_faces.push(entry)
+    _pgt_face_kerns.push(kern_info)
+    slot
+
+fn _pgt_resolve_face(identity: text, font_family: text, bold: bool, italic: bool) -> i32:
+    val b_tag = if bold: "1" else: "0"
+    val it_tag = if italic: "1" else: "0"
+    val key = identity + "|" + font_family + "|" + b_tag + "|" + it_tag
+    var ri: i32 = 0
+    val rn = _pgt_resolve_keys.len() as i32
+    while ri < rn:
+        if _pgt_resolve_keys[ri] == key:
+            return _pgt_resolve_slots[ri]
+        ri = ri + 1
+    var candidates: [text] = []
+    if identity != "":
+        if identity.starts_with("unmanaged="):
+            val u_spec = font_unmanaged_identity_face_spec(identity)
+            if u_spec != "":
+                candidates.push(u_spec)
+        elif identity.starts_with("sha256="):
+            val m_path = selected_font_asset_local_path_for_identity(identity)
+            if m_path != "":
+                candidates.push(m_path)
+        elif identity.ends_with(".ttf") or identity.ends_with(".ttc") or identity.contains("#"):
+            candidates.push(identity)
+    val family_cands = web_font_face_candidates(font_family, bold, italic)
+    var fi: i64 = 0
+    while fi < family_cands.len():
+        candidates.push(family_cands[fi])
+        fi = fi + 1
+    candidates.push("assets/fonts/NotoSans-Regular.ttf")
+    candidates.push("doc/06_spec/03_system/app/simple_web/evidence/fonts/DejaVuSans.ttf")
+    if bold:
+        candidates.push("/System/Library/Fonts/Helvetica.ttc#1")
+        candidates.push("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")
+        candidates.push("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    candidates.push("/System/Library/Fonts/Helvetica.ttc#0")
+    candidates.push("/System/Library/Fonts/Supplemental/Arial.ttf")
+    candidates.push("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+    candidates.push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    candidates.push("assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf")
+    candidates.push("assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf")
+    var chosen: i32 = -1
+    var ci: i64 = 0
+    while ci < candidates.len() and chosen < 0:
+        chosen = _pgt_load_face_spec(candidates[ci])
+        ci = ci + 1
+    if _pgt_resolve_keys.len() >= (_TTF_RESOLVE_CACHE_LIMIT as i64):
+        _pgt_resolve_keys = []
+        _pgt_resolve_slots = []
+    _pgt_resolve_keys.push(key)
+    _pgt_resolve_slots.push(chosen)
+    chosen
+
+fn _pgt_glyph_phased_cached(face_slot: i32, font_size: i32, font_size_milli: i32, synth_bold: bool, synth_italic: bool, gid: u32, phase_q: i32) -> _TtfGlyphBitmap:
+    if _pgt_dm_keys.len() == 0:
+        var init_i: i32 = 0
+        while init_i < _TTF_GLYPH_DM_SIZE:
+            _pgt_dm_keys.push("")
+            _pgt_dm_vals.push(_ttf_empty_glyph_bitmap(0))
+            init_i = init_i + 1
+    val sb_i = if synth_bold: 1 else: 0
+    val si_i = if synth_italic: 1 else: 0
+    val pq = phase_q & 3
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    val key = "{face_slot}:{font_size}:{eff_milli}:{sb_i}:{si_i}:{gid}:{pq}"
+    val h_raw: i64 = (face_slot as i64) * 73856093 + (font_size as i64) * 19349663 + eff_milli * 2654435 + (sb_i as i64) * 83492791 + (si_i as i64) * 297121507 + (gid as i64) * 1299709 + (pq as i64) * 49979687
+    var slot = (h_raw % (_TTF_GLYPH_DM_SIZE as i64)) as i32
+    if slot < 0:
+        slot = slot + _TTF_GLYPH_DM_SIZE
+    if _pgt_dm_keys[slot] == key:
+        return _pgt_dm_vals[slot]
+    val bmp = _ttf_rasterize_glyph_phased(_pgt_faces[face_slot], gid, font_size, font_size_milli, synth_bold, synth_italic, pq)
+    _pgt_dm_keys[slot] = key
+    _pgt_dm_vals[slot] = bmp
+    bmp
+
+fn _pgt_fallback_scale(fs: i32) -> i32:
+    var s = fs / 8
+    if s < 1:
+        s = 1
+    s
+
+fn _ttf_fallback_scale(fs: i32) -> i32:
+    _pgt_fallback_scale(fs)
+
+# @allow(primitive_api)
+pub fn ttf_available(resolved_font_identity: text, font_family: text, bold: bool, italic: bool) -> bool:
+    _pgt_resolve_face(resolved_font_identity, font_family, bold, italic) >= 0
+
+# @allow(primitive_api)
+pub fn ttf_ascent_px_milli(font_size: i32, font_size_milli: i32, resolved_font_identity: text, font_family: text, bold: bool, italic: bool) -> i32:
+    if font_size <= 0:
+        return 0
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    val face_slot = _pgt_resolve_face(resolved_font_identity, font_family, bold, italic)
+    if face_slot < 0:
+        return ((eff_milli * 905 + 500000) / 1000000) as i32
+    val face = _pgt_faces[face_slot]
+    val upem = face.units_per_em as i64
+    if face.ascender > 0 and upem > 0:
+        return (((face.ascender as i64) * eff_milli + upem * 500) / (upem * 1000)) as i32
+    ((eff_milli * 905 + 500000) / 1000000) as i32
+
+# @allow(primitive_api)
+pub fn ttf_line_baseline_y_milli(line_top: i32, line_h_px: i32, font_size: i32, font_size_milli: i32, resolved_font_identity: text, font_family: text, bold: bool, italic: bool) -> i32:
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    val face_slot = _pgt_resolve_face(resolved_font_identity, font_family, bold, italic)
+    var asc_px = ((eff_milli * 905 + 500000) / 1000000) as i32
+    var desc_px = ((eff_milli * 212 + 500000) / 1000000) as i32
+    if face_slot >= 0:
+        val face = _pgt_faces[face_slot]
+        val upem = face.units_per_em as i64
+        if upem > 0:
+            if face.ascender > 0:
+                asc_px = (((face.ascender as i64) * eff_milli + upem * 500) / (upem * 1000)) as i32
+            val desc_fu = if face.descender < 0: 0 - (face.descender as i64) else: 0
+            if desc_fu > 0:
+                desc_px = ((desc_fu * eff_milli + upem * 500) / (upem * 1000)) as i32
+    if line_h_px <= 0:
+        return line_top + asc_px
+    val text_top = (2 * line_top + line_h_px - asc_px - desc_px) / 2
+    text_top + asc_px
+
+fn _pgt_is_ui_symbol(cp: i64) -> bool:
+    (cp == 0x25B2 or cp == 0x25B4 or cp == 0x25B6 or cp == 0x25B8 or
+     cp == 0x25BC or cp == 0x25BE or cp == 0x25C0 or cp == 0x25C2 or
+     cp == 0x2713 or cp == 0x2714 or cp == 0x2715 or cp == 0x00D7 or
+     cp == 0x2022)
+
+fn _pgt_ui_symbol_adv_milli(eff_milli: i64) -> i64:
+    val adv = (eff_milli * 3 + 2) / 4
+    if adv < 6000: 6000 else: adv
+
+fn _pgt_seg_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64:
+    val vx = bx - ax
+    val vy = by - ay
+    val vv = vx * vx + vy * vy
+    if vv <= 0.000001:
+        val dx = px - ax
+        val dy = py - ay
+        return (dx * dx + dy * dy).sqrt()
+    var t = ((px - ax) * vx + (py - ay) * vy) / vv
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    val cx = ax + t * vx
+    val cy = ay + t * vy
+    val dx = px - cx
+    val dy = py - cy
+    (dx * dx + dy * dy).sqrt()
+
+fn _pgt_edge_normal(px: f64, py: f64, qx: f64, qy: f64, mx: f64, my: f64) -> (f64, f64):
+    val ex = qx - px
+    val ey = qy - py
+    val elen = (ex * ex + ey * ey).sqrt()
+    if elen <= 0.000001:
+        return (0.0, 0.0)
+    var nx = ey / elen
+    var ny = (0.0 - ex) / elen
+    if (mx - px) * nx + (my - py) * ny > 0.0:
+        nx = 0.0 - nx
+        ny = 0.0 - ny
+    (nx, ny)
+
+fn _pgt_paint_ui_symbol_clip_in_place(
+    mut out: [u32], fbw: i32, fbh: i32, pen_x: i32, baseline_y: i32,
+    font_size: i32, adv_px: i32, cp: i64, color: u32, fg_alpha: i32,
+    synth_bold: bool, clip: ClipRect
+) -> [u32]:
+    if font_size <= 0 or fg_alpha <= 0 or fbw <= 0 or fbh <= 0:
+        return out
+    var cx0 = if clip.x0 > 0: clip.x0 else: 0
+    var cy0 = if clip.y0 > 0: clip.y0 else: 0
+    var cx1 = if clip.x1 < fbw: clip.x1 else: fbw
+    var cy1 = if clip.y1 < fbh: clip.y1 else: fbh
+    if cx0 >= cx1 or cy0 >= cy1:
+        return out
+    val fs = font_size as f64
+    val aw = (if adv_px > 0: adv_px else: 6) as f64
+    val cx = (pen_x as f64) + aw * 0.5
+    val cy = (baseline_y as f64) - fs * 0.34
+    val is_small = (cp == 0x25B4 or cp == 0x25B8 or cp == 0x25BE or cp == 0x25C2)
+    val h = fs * (if is_small: 0.22 elif cp == 0x00D7: 0.24 else: 0.30)
+    val base_sr = if fs * 0.068 > 0.65: fs * 0.068 else: 0.65
+    val stroke_r = base_sr * (if cp == 0x2714: 1.35 elif synth_bold: 1.25 else: 1.0)
+    val bullet_r = if fs * 0.16 > 1.8: fs * 0.16 else: 1.8
+    val pad = h + stroke_r + 1.5
+    var bx0 = _ttf_floor_i32(cx - pad)
+    var by0 = _ttf_floor_i32(cy - pad)
+    var bx1 = _ttf_ceil_i32(cx + pad)
+    var by1 = _ttf_ceil_i32(cy + pad)
+    if bx0 < cx0:
+        bx0 = cx0
+    if by0 < cy0:
+        by0 = cy0
+    if bx1 > cx1:
+        bx1 = cx1
+    if by1 > cy1:
+        by1 = cy1
+    if bx0 >= bx1 or by0 >= by1:
+        return out
+    val is_tri = (cp == 0x25B2 or cp == 0x25B4 or cp == 0x25B6 or cp == 0x25B8 or
+                  cp == 0x25BC or cp == 0x25BE or cp == 0x25C0 or cp == 0x25C2)
+    if is_tri:
+        var ax = cx
+        var ay = cy
+        var bx = cx
+        var by_p = cy
+        var vx = cx
+        var vy = cy
+        if cp == 0x25B2 or cp == 0x25B4:
+            ax = cx; ay = cy - h * 0.85
+            bx = cx - h; by_p = cy + h * 0.78
+            vx = cx + h; vy = cy + h * 0.78
+        elif cp == 0x25BC or cp == 0x25BE:
+            ax = cx - h; ay = cy - h * 0.72
+            bx = cx + h; by_p = cy - h * 0.72
+            vx = cx; vy = cy + h * 0.85
+        elif cp == 0x25B6 or cp == 0x25B8:
+            ax = cx - h * 0.72; ay = cy - h
+            bx = cx + h * 0.85; by_p = cy
+            vx = cx - h * 0.72; vy = cy + h
+        else:
+            ax = cx - h * 0.85; ay = cy
+            bx = cx + h * 0.72; by_p = cy - h
+            vx = cx + h * 0.72; vy = cy + h
+        val mx = (ax + bx + vx) / 3.0
+        val my = (ay + by_p + vy) / 3.0
+        val (n0x, n0y) = _pgt_edge_normal(ax, ay, bx, by_p, mx, my)
+        val (n1x, n1y) = _pgt_edge_normal(bx, by_p, vx, vy, mx, my)
+        val (n2x, n2y) = _pgt_edge_normal(vx, vy, ax, ay, mx, my)
+        var py = by0
+        while py < by1:
+            val pyf = (py as f64) + 0.5
+            val row_off = py * fbw
+            var px = bx0
+            while px < bx1:
+                val pxf = (px as f64) + 0.5
+                val d0 = (pxf - ax) * n0x + (pyf - ay) * n0y
+                val d1 = (pxf - bx) * n1x + (pyf - by_p) * n1y
+                val d2 = (pxf - vx) * n2x + (pyf - vy) * n2y
+                val sd = if d0 > d1: (if d0 > d2: d0 else: d2) else: (if d1 > d2: d1 else: d2)
+                if sd < 0.5:
+                    val cov_f = (0.5 - sd) * 255.0
+                    var cov = if cov_f >= 255.0: 255 else: (cov_f + 0.5) as i32
+                    if cov > 0:
+                        val eff = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                        if eff > 0:
+                            val idx = row_off + px
+                            out[idx] = composite_over_base(color, eff, out[idx])
+                px = px + 1
+            py = py + 1
+        return out
+    if cp == 0x2022:
+        val r_outer = bullet_r + 0.5
+        val r_outer2 = r_outer * r_outer
+        var py = by0
+        while py < by1:
+            val pyf = (py as f64) + 0.5 - cy
+            val row_off = py * fbw
+            var px = bx0
+            while px < bx1:
+                val pxf = (px as f64) + 0.5 - cx
+                val d2 = pxf * pxf + pyf * pyf
+                if d2 < r_outer2:
+                    val sd = d2.sqrt() - bullet_r
+                    val cov_f = (0.5 - sd) * 255.0
+                    val cov = if cov_f >= 255.0: 255 else: (cov_f + 0.5) as i32
+                    if cov > 0:
+                        val eff = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                        if eff > 0:
+                            val idx = row_off + px
+                            out[idx] = composite_over_base(color, eff, out[idx])
+                px = px + 1
+            py = py + 1
+        return out
+    # Two-stroke symbols: check marks (0x2713, 0x2714) and crosses (0x2715, 0x00D7)
+    var s0ax = cx
+    var s0ay = cy
+    var s0bx = cx
+    var s0by = cy
+    var s1ax = cx
+    var s1ay = cy
+    var s1bx = cx
+    var s1by = cy
+    if cp == 0x2713 or cp == 0x2714:
+        s0ax = cx - h * 0.88; s0ay = cy + h * 0.08
+        s0bx = cx - h * 0.22; s0by = cy + h * 0.72
+        s1ax = s0bx; s1ay = s0by
+        s1bx = cx + h * 0.92; s1by = cy - h * 0.72
+    else:
+        val d = h * 0.85
+        s0ax = cx - d; s0ay = cy - d
+        s0bx = cx + d; s0by = cy + d
+        s1ax = cx - d; s1ay = cy + d
+        s1bx = cx + d; s1by = cy - d
+    var py = by0
+    while py < by1:
+        val pyf = (py as f64) + 0.5
+        val row_off = py * fbw
+        var px = bx0
+        while px < bx1:
+            val pxf = (px as f64) + 0.5
+            val d0 = _pgt_seg_dist(pxf, pyf, s0ax, s0ay, s0bx, s0by)
+            val d1 = _pgt_seg_dist(pxf, pyf, s1ax, s1ay, s1bx, s1by)
+            val md = if d0 < d1: d0 else: d1
+            val sd = md - stroke_r
+            if sd < 0.5:
+                val cov_f = (0.5 - sd) * 255.0
+                val cov = if cov_f >= 255.0: 255 else: (cov_f + 0.5) as i32
+                if cov > 0:
+                    val eff = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                    if eff > 0:
+                        val idx = row_off + px
+                        out[idx] = composite_over_base(color, eff, out[idx])
+            px = px + 1
+        py = py + 1
     out
 
-# Strong right-to-left codepoints (UAX #9 bidi class R / AL): Hebrew, Arabic,
-# Syriac, Thaana, NKo, Samaritan, Mandaic, their presentation forms, and the
-# supplementary RTL blocks.
-fn _bidi_cp_is_rtl(cp: i64) -> bool:
-    (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or
-        (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or
-        (cp >= 0x1E800 and cp <= 0x1EFFF)
-
-# No strong direction: ASCII spaces and punctuation, Latin-1 punctuation and
-# signs, General Punctuation (incl. U+2022). Letters and digits are strong.
-fn _bidi_cp_is_neutral(cp: i64) -> bool:
-    if cp < 0x80:
-        val alnum = (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
-        return not alnum
-    (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or (cp >= 0x2000 and cp <= 0x206F)
-
-# reason: plain text in, bool out — a predicate over arbitrary UTF-8 text, no domain unit
+# Measure un-`by` text run width in whole pixels using unified milli-px + kerning accumulation.
 # @allow(primitive_api)
-pub fn text_has_rtl_strong(value: text) -> bool:
-    for cp in text_codepoints(value):
-        if _bidi_cp_is_rtl(cp):
-            return true
-    false
+pub fn ttf_measure_text_px_milli(s: text, start: i32, endv: i32, font_size: i32, font_size_milli: i32, resolved_font_identity: text, font_family: text, italic: bool, bold: bool) -> i32:
+    if font_size <= 0 or start >= endv:
+        return 0
+    val face_slot = _pgt_resolve_face(resolved_font_identity, font_family, bold, italic)
+    if face_slot < 0:
+        return 0
+    val face = _pgt_faces[face_slot]
+    val kern_info = _pgt_face_kerns[face_slot]
+    val synth_bold = bold and not face.native_bold
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    val s_blen = s.byte_len()
+    val clamped_end = if endv < s_blen: endv else: s_blen
+    if start < 0 or start >= clamped_end:
+        return 0
+    val aligned_slice = (
+        (start > 0 or clamped_end < s_blen) and
+        (start == 0 or s.byte_at(start) < 128 or s.byte_at(start) >= 192) and
+        (clamped_end == s_blen or s.byte_at(clamped_end) < 128 or s.byte_at(clamped_end) >= 192)
+    )
+    val work = if aligned_slice: s.substring(start, clamped_end) else: s
+    val work_start = if aligned_slice: 0 else: start
+    val work_end = if aligned_slice: work.byte_len() else: clamped_end
+    val sb = work.bytes()
+    val cps = text_codepoints(work)
+    var ci: i64 = 0
+    var k: i32 = 0
+    while k < work_start and k < work.byte_len():
+        if sb[k] < 128 or sb[k] >= 192:
+            ci = ci + 1
+        k = k + 1
+    var pen_milli: i64 = 0
+    var prev_gid: u32 = 0u32
+    val fb_step_milli: i64 = (_pgt_fallback_scale(font_size) * 6 * 1000) as i64
+    var i = work_start
+    while i < work_end:
+        val b = sb[i]
+        if b < 128 or b >= 192:
+            val cp = if ci < cps.len(): cps[ci] else: 0
+            ci = ci + 1
+            val is_ws = cp == 32 or cp == 9 or cp == 10 or cp == 13
+            val gid = _ttf_cmap_glyph(face, cp)
+            if cp >= 0x0300 and codepoint_is_cluster_extend(cp):
+                # A combining mark takes no advance and no kern; the base
+                # stays the kerning neighbour of the next glyph.
+                pass
+            elif is_ws:
+                if prev_gid > 0u32 and gid > 0u32:
+                    pen_milli = pen_milli + sfnt_kern_face_pair_size_milli_px(face.font.blob, kern_info, prev_gid as i64, gid as i64, eff_milli)
+                pen_milli = pen_milli + _ttf_hmtx_advance_milli(face, gid, eff_milli, false)
+                prev_gid = gid
+            elif gid == 0u32:
+                if _pgt_is_ui_symbol(cp):
+                    pen_milli = pen_milli + _pgt_ui_symbol_adv_milli(eff_milli)
+                else:
+                    pen_milli = pen_milli + fb_step_milli
+                prev_gid = 0u32
+            else:
+                if prev_gid > 0u32:
+                    pen_milli = pen_milli + sfnt_kern_face_pair_size_milli_px(face.font.blob, kern_info, prev_gid as i64, gid as i64, eff_milli)
+                pen_milli = pen_milli + _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold)
+                prev_gid = gid
+        i = i + 1
+    ((pen_milli + 500) / 1000) as i32
 
-# Visual order of `value` in a `direction:rtl` paragraph — a reduced UAX #9:
-# one embedding level, no explicit controls, no mirroring. A left-to-right
-# run (letters and digits, plus the neutrals BETWEEN two of them) keeps its
-# logical order. Runs, right-to-left characters and neutrals at a run edge
-# are laid out right to left. Chrome 159: `ABC` under direction:rtl paints
-# A, B, C left to right (the same ink as `ABC`, end-aligned), not `CBA`.
-# reason: text in, text out — a visual reordering of arbitrary UTF-8 text, no domain unit
-# @allow(primitive_api)
-pub fn bidi_visual_text_for_rtl(value: text) -> text:
-    val cps = text_codepoints(value)
-    val n = cps.len()
-    if n == 0:
-        return value
-    if not text_has_rtl_strong(value) and not _bidi_cp_is_neutral(cps[0]) and
-            not _bidi_cp_is_neutral(cps[n - 1]):
-        return value
-    # Byte span of each codepoint, as in reverse_text_for_paint.
-    val vb = value.bytes()
-    val nb = value.byte_len()
-    var starts: [i64] = []
-    var ends: [i64] = []
-    var span_count: i64 = 0
-    var i: i64 = 0
-    while i < nb:
-        var j = i + 1
-        while j < nb and vb[j] >= 128 and vb[j] < 192:
-            j = j + 1
-        starts.push(i)
-        ends.push(j)
-        span_count = span_count + 1
-        i = j
-    if span_count != n:
-        return reverse_text_for_paint(value)
-    # prev_l[k] / next_l[k]: the nearest strong class before / after k is L.
-    var prev_l: [bool] = []
-    var last_strong_l = false
-    var k: i64 = 0
-    while k < n:
-        prev_l.push(last_strong_l)
-        if not _bidi_cp_is_neutral(cps[k]):
-            last_strong_l = not _bidi_cp_is_rtl(cps[k])
-        k = k + 1
-    var next_l: [bool] = [false; n]
-    var following_l = false
-    k = n - 1
-    while k >= 0:
-        next_l[k] = following_l
-        if not _bidi_cp_is_neutral(cps[k]):
-            following_l = not _bidi_cp_is_rtl(cps[k])
-        k = k - 1
-    var ltr: [bool] = []
-    k = 0
-    while k < n:
-        val cp = cps[k]
-        if _bidi_cp_is_neutral(cp):
-            ltr.push(prev_l[k] and next_l[k])
-        else:
-            ltr.push(not _bidi_cp_is_rtl(cp))
-        k = k + 1
-    var out = ""
-    k = n - 1
-    while k >= 0:
-        if ltr[k]:
-            var s = k
-            while s > 0 and ltr[s - 1]:
-                s = s - 1
-            out = out + value.substring(starts[s], ends[k])
-            k = s - 1
-        else:
-            out = out + value.substring(starts[k], ends[k])
-            k = k - 1
+# Composite one glyph coverage bitmap with its top-left at (gx0, gy0),
+# clipped to [cx0, cx1) x [cy0, cy1). Used for combining marks only; the
+# spacing-glyph path keeps its blit inline in the hot loop.
+fn _pgt_blit_glyph_coverage(mut out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32, gy0: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, color: u32, fg_alpha: i32) -> [u32]:
+    val gx1 = gx0 + bmp.w_px
+    val gy1 = gy0 + bmp.h_px
+    val dx0 = if gx0 > cx0: gx0 else: cx0
+    val dy0 = if gy0 > cy0: gy0 else: cy0
+    val dx1 = if gx1 < cx1: gx1 else: cx1
+    val dy1 = if gy1 < cy1: gy1 else: cy1
+    if dx0 >= dx1 or dy0 >= dy1:
+        return out
+    var dy = dy0
+    while dy < dy1:
+        val src_row = (dy - gy0) * bmp.w_px
+        val dst_row = dy * fbw
+        var dx = dx0
+        while dx < dx1:
+            val cov = bmp.coverage[src_row + (dx - gx0)] as i32
+            if cov > 0:
+                val eff_alpha = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                if eff_alpha > 0:
+                    val dst_idx = dst_row + dx
+                    out[dst_idx] = composite_over_base(color, eff_alpha, out[dst_idx])
+            dx = dx + 1
+        dy = dy + 1
     out
+
+# Unified subpixel-phase & kerning-aware framebuffer TTF glyph range painter.
+fn _ttf_paint_text_aa_clip_range_adv_in_place(
+    mut out: [u32], fbw: i32, fbh: i32, x: i32, baseline_y: i32,
+    s: text, start: i32, endv: i32, color: u32, font_size: i32,
+    resolved_font_identity: text, font_family: text,
+    italic: bool, bold: bool, clip: ClipRect, by: [i32], font_size_milli: i32
+) -> [u32]:
+    if font_size <= 0 or start >= endv:
+        return out
+    val fg_alpha = ((color >> 24) & 255u32) as i32
+    if fg_alpha <= 0:
+        return out
+    val face_slot = _pgt_resolve_face(resolved_font_identity, font_family, bold, italic)
+    if face_slot < 0:
+        val fallback_scale = _pgt_fallback_scale(font_size)
+        return _fb_text_thin_scaled_clip_range_adv_in_place(
+            out, fbw, fbh, x, baseline_y - 7 * fallback_scale, s, start, endv,
+            color, fallback_scale, 6 * fallback_scale, 3 * fallback_scale, italic, bold, clip, by
+        )
+    val face = _pgt_faces[face_slot]
+    val kern_info = _pgt_face_kerns[face_slot]
+    val synth_bold = bold and not face.native_bold
+    val synth_italic = italic and not face.native_italic
+    val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
+    var cx0 = if clip.x0 > 0: clip.x0 else: 0
+    var cy0 = if clip.y0 > 0: clip.y0 else: 0
+    var cx1 = if clip.x1 < fbw: clip.x1 else: fbw
+    var cy1 = if clip.y1 < fbh: clip.y1 else: fbh
+    if cx0 >= cx1 or cy0 >= cy1:
+        return out
+    val s_blen = s.byte_len()
+    val use_by = by.len() == s_blen
+    val clamped_end = if endv < s_blen: endv else: s_blen
+    if start < 0 or start >= clamped_end:
+        return out
+    val aligned_slice = (
+        (start > 0 or clamped_end < s_blen) and
+        (start == 0 or s.byte_at(start) < 128 or s.byte_at(start) >= 192) and
+        (clamped_end == s_blen or s.byte_at(clamped_end) < 128 or s.byte_at(clamped_end) >= 192)
+    )
+    val work = if aligned_slice: s.substring(start, clamped_end) else: s
+    val work_start = if aligned_slice: 0 else: start
+    val work_end = if aligned_slice: work.byte_len() else: clamped_end
+    val by_base = if aligned_slice: start else: 0
+    val sb = work.bytes()
+    val cps = text_codepoints(work)
+    var ci: i64 = 0
+    var k: i32 = 0
+    while k < work_start and k < work.byte_len():
+        if sb[k] < 128 or sb[k] >= 192:
+            ci = ci + 1
+        k = k + 1
+    var pen_milli: i64 = 0
+    var by_pen_px: i32 = 0
+    var prev_gid: u32 = 0u32
+    # Origin (milli-px, absolute) and advance of the last spacing glyph: the
+    # box a following combining mark is centred on.
+    var base_origin_milli: i64 = (x as i64) * 1000
+    var base_adv_milli: i64 = 0
+    val fb_scale = _pgt_fallback_scale(font_size)
+    val fb_step_milli: i64 = (6 * fb_scale * 1000) as i64
+    var i = work_start
+    while i < work_end:
+        val cur_pen_px = if use_by: x + by_pen_px else: x + ((pen_milli + 500) / 1000) as i32
+        if cur_pen_px - font_size >= cx1:
+            return out
+        val b = sb[i]
+        if b < 128 or b >= 192:
+            val cp = if ci < cps.len(): cps[ci] else: 0
+            ci = ci + 1
+            val is_ws = cp == 32 or cp == 9 or cp == 10 or cp == 13
+            val gid = _ttf_cmap_glyph(face, cp)
+            val is_mark = cp >= 0x0300 and codepoint_is_cluster_extend(cp)
+            if prev_gid > 0u32 and gid > 0u32 and not is_mark:
+                pen_milli = pen_milli + sfnt_kern_face_pair_size_milli_px(face.font.blob, kern_info, prev_gid as i64, gid as i64, eff_milli)
+            if is_mark:
+                # A combining mark takes no advance: its ink is centred on the
+                # base's advance box, as `font_batch_center_marks` does for the
+                # staged cpu_simd quads (see its limits: no GPOS anchor, so no
+                # vertical move and no mark stacking). No glyph, ZWJ or a
+                # variation selector: nothing drawn.
+                if gid > 0u32 and cp != 0x200D and (cp < 0xFE00 or cp > 0xFE0F):
+                    val bmp = _pgt_glyph_phased_cached(face_slot, font_size, font_size_milli, synth_bold, synth_italic, gid, 0)
+                    if bmp.w_px > 0 and bmp.h_px > 0 and bmp.coverage.len() > 0:
+                        val ink_half_milli = ((bmp.x0_px as i64) * 2 + (bmp.w_px as i64)) * 500
+                        # A kana sound mark (U+3099 / U+309A) keeps the face's own
+                        # placement at the pen after its base: Chrome 159 draws
+                        # `x&#x3099;` with the mark's design bearing, not centred.
+                        val kana_mark = cp == 0x3099 or cp == 0x309A
+                        val centre_milli = if kana_mark: base_origin_milli + base_adv_milli + ink_half_milli else: base_origin_milli + base_adv_milli / 2
+                        val mark_x = ((centre_milli - ink_half_milli + 500000500) / 1000 - 500000) as i32
+                        out = _pgt_blit_glyph_coverage(out, fbw, bmp, mark_x + bmp.x0_px, baseline_y + bmp.y0_px, cx0, cy0, cx1, cy1, color, fg_alpha)
+            elif is_ws:
+                val ws_adv_milli = _ttf_hmtx_advance_milli(face, gid, eff_milli, false)
+                base_origin_milli = (cur_pen_px as i64) * 1000
+                base_adv_milli = ws_adv_milli
+                pen_milli = pen_milli + ws_adv_milli
+                prev_gid = gid
+            elif gid == 0u32:
+                base_origin_milli = (cur_pen_px as i64) * 1000
+                if _pgt_is_ui_symbol(cp):
+                    val sym_adv_milli = _pgt_ui_symbol_adv_milli(eff_milli)
+                    base_adv_milli = sym_adv_milli
+                    val sym_adv_px = ((sym_adv_milli + 500) / 1000) as i32
+                    out = _pgt_paint_ui_symbol_clip_in_place(
+                        out, fbw, fbh, cur_pen_px, baseline_y, font_size, sym_adv_px,
+                        cp, color, fg_alpha, synth_bold, clip
+                    )
+                    pen_milli = pen_milli + sym_adv_milli
+                else:
+                    val gi = glyph_index_for_char_code(cp)
+                    if gi >= 0 and gi != 36:
+                        out = _fb_glyph_thin_scaled_clip_in_place(
+                            out, fbw, fbh, cur_pen_px, baseline_y - 7 * fb_scale,
+                            gi, color, fb_scale, italic, bold, clip
+                        )
+                    base_adv_milli = fb_step_milli
+                    pen_milli = pen_milli + fb_step_milli
+                prev_gid = 0u32
+            else:
+                var place_x = cur_pen_px
+                var phase_q: i32 = 0
+                if use_by:
+                    val model_px = (pen_milli + 500) / 1000
+                    val diff = model_px - (by_pen_px as i64)
+                    if diff >= -2 and diff <= 2:
+                        val split = sfnt_subpixel_pen_split_milli(pen_milli)
+                        place_x = x + (split[0] as i32)
+                        phase_q = split[1] as i32
+                else:
+                    val split = sfnt_subpixel_pen_split_milli(pen_milli)
+                    place_x = x + (split[0] as i32)
+                    phase_q = split[1] as i32
+                val bmp = _pgt_glyph_phased_cached(face_slot, font_size, font_size_milli, synth_bold, synth_italic, gid, phase_q)
+                if bmp.w_px > 0 and bmp.h_px > 0 and bmp.coverage.len() > 0:
+                    val gx0 = place_x + bmp.x0_px
+                    val gy0 = baseline_y + bmp.y0_px
+                    val gx1 = gx0 + bmp.w_px
+                    val gy1 = gy0 + bmp.h_px
+                    val dx0 = if gx0 > cx0: gx0 else: cx0
+                    val dy0 = if gy0 > cy0: gy0 else: cy0
+                    val dx1 = if gx1 < cx1: gx1 else: cx1
+                    val dy1 = if gy1 < cy1: gy1 else: cy1
+                    if dx0 < dx1 and dy0 < dy1:
+                        var dy = dy0
+                        while dy < dy1:
+                            val src_row = (dy - gy0) * bmp.w_px
+                            val dst_row = dy * fbw
+                            var dx = dx0
+                            while dx < dx1:
+                                val cov = bmp.coverage[src_row + (dx - gx0)] as i32
+                                if cov > 0:
+                                    val eff_alpha = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                                    if eff_alpha > 0:
+                                        val dst_idx = dst_row + dx
+                                        out[dst_idx] = composite_over_base(color, eff_alpha, out[dst_idx])
+                                dx = dx + 1
+                            dy = dy + 1
+                val glyph_adv_milli = _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold and not use_by)
+                base_origin_milli = (place_x as i64) * 1000 + (phase_q as i64) * 250
+                base_adv_milli = glyph_adv_milli
+                pen_milli = pen_milli + glyph_adv_milli
+                prev_gid = gid
+        if use_by:
+            by_pen_px = by_pen_px + by[by_base + i]
+        i = i + 1
+    out
+
+# @allow(primitive_api)
+pub fn ttf_paint_text_aa_clip_range_adv(
+    fb: [u32], fbw: i32, fbh: i32, x: i32, baseline_y: i32,
+    s: text, start: i32, endv: i32, color: u32, font_size: i32,
+    resolved_font_identity: text, font_family: text,
+    italic: bool, bold: bool, clip: ClipRect, by: [i32], font_size_milli: i32
+) -> [u32]:
+    var out = fb
+    _ttf_paint_text_aa_clip_range_adv_in_place(
+        out, fbw, fbh, x, baseline_y, s, start, endv, color, font_size,
+        resolved_font_identity, font_family, italic, bold, clip, by, font_size_milli
+    )
 
 # Legacy widget chrome geometry: one ordered list of solid rects. ONE source
 # for both paint paths -- the CPU raster `paint` writes it with
@@ -1186,8 +1846,7 @@ fn widget_chrome_rects_concat(a: WidgetChromeRects, b: WidgetChromeRects) -> Wid
 # Raster consumer: each rect clipped to the frame, each pixel written exactly
 # as a text pixel (_fb_text_px: an opaque colour replaces, a translucent one
 # composites over what is there).
-fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
-    var out = fb
+fn _fb_widget_chrome_rects_in_place(mut out: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
     var k = 0
     # cpu-lane-loop-ok: one fill per entry of a fixed-size widget rect list; bound is its entry count
     while k < rects.xs.len():
@@ -1204,6 +1863,10 @@ fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRect
             yy = yy + 1
         k = k + 1
     out
+
+fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
+    var out = fb
+    _fb_widget_chrome_rects_in_place(out, fbw, fbh, rects)
 
 # The legacy widget frame: focus border, image swatch with two chips, and the
 # button frame / face / icon; at fbh <= 66 two bottom-corner patches restore
@@ -1287,11 +1950,14 @@ fn sparse_text_rects(fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, en
 fn fb_text_sparse_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, advance: i32, space_advance: i32, italic: bool) -> [u32]:
     fb_widget_chrome_rects(fb, fbw, fbh, sparse_text_rects(fbw, fbh, x, y, s, start, endv, color, advance, space_advance, italic))
 
-fn fb_px(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
-    var out = fb
+fn _fb_px_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
     if x >= 0 and x < fbw and y >= 0 and y < fbh:
         out[y * fbw + x] = color
     out
+
+fn fb_px(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
+    var out = fb
+    _fb_px_in_place(out, fbw, fbh, x, y, color)
 
 # Legacy widget chrome text: one fixed pixel table, painted last over the whole
 # frame. ONE source for both paint paths -- the CPU raster `paint` writes it
@@ -1314,17 +1980,22 @@ fn widget_chrome_text_active(nodes: [HNode], widget_mode: bool, fbw: i32, fbh: i
     val need_text = widget_mode and widget_chrome_text_fits(fbw, fbh)
     need_text and compute_widget_paint_flags(nodes, widget_mode, need_text).has_nonempty_widget_text
 
-fn fb_generated_widget_chrome_text(fb: [u32], fbw: i32, fbh: i32) -> [u32]:
+fn _fb_generated_widget_chrome_text_in_place(mut out: [u32], fbw: i32, fbh: i32) -> [u32]:
     if not widget_chrome_text_fits(fbw, fbh):
-        return fb
-    var out = fb
+        return out
     val pixels = generated_widget_chrome_text_pixels()
     var i = 0
     val point_count = pixels.xs.len()
     while i < point_count:
-        out = fb_px(out, fbw, fbh, pixels.xs[i], pixels.ys[i], pixels.colors[i])
+        out = _fb_px_in_place(out, fbw, fbh, pixels.xs[i], pixels.ys[i], pixels.colors[i])
         i = i + 1
     out
+
+fn fb_generated_widget_chrome_text(fb: [u32], fbw: i32, fbh: i32) -> [u32]:
+    if not widget_chrome_text_fits(fbw, fbh):
+        return fb
+    var out = fb
+    _fb_generated_widget_chrome_text_in_place(out, fbw, fbh)
 
 fn generated_widget_chrome_text_pixels() -> WidgetChromeTextPixels:
     val xs = [

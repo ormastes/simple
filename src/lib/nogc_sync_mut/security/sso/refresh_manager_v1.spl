@@ -1,0 +1,83 @@
+# Client Single-Flight Refresh Manager & Crash-Safe Rotation (Phase 3)
+#
+# Serializes refresh per session family, records pending rotation state BEFORE
+# sending token exchange, and surfaces explicit `RecoverOrReauthenticate` when a
+# crash occurs after one-time token rotation instead of indiscriminate retry.
+
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{
+    AuthorityStoreV1,
+    RefreshRotationOutcomeV1
+}
+
+pub enum ClientRefreshStateV1:
+    Idle
+    InFlight(pending_new_token: text)
+    NeedsRecoveryReauth(reason: text)
+
+pub struct ClientSessionTokensV1:
+    family_id: text
+    client_id: text
+    access_token: text
+    refresh_token: text
+    state: ClientRefreshStateV1
+    generation: i64
+
+pub class SingleFlightRefreshManagerV1:
+    sessions: Dict<text, ClientSessionTokensV1>
+
+    pub static fn new() -> SingleFlightRefreshManagerV1:
+        SingleFlightRefreshManagerV1(sessions: {})
+
+    pub me register_session(key: text, tokens: ClientSessionTokensV1):
+        self.sessions[key] = tokens
+
+    pub me execute_refresh(
+        key: text,
+        mut store: AuthorityStoreV1,
+        next_refresh_token: text,
+        new_access_token: text
+    ) -> Result<ClientSessionTokensV1, text>:
+        if not self.sessions.contains_key(key):
+            return Err("unknown client session")
+        var cur = self.sessions[key]
+        match cur.state:
+            ClientRefreshStateV1.InFlight(_):
+                return Err("single_flight_busy: refresh already in flight for session")
+            ClientRefreshStateV1.NeedsRecoveryReauth(reason):
+                return Err("RecoverOrReauthenticate: {reason}")
+            ClientRefreshStateV1.Idle:
+                pass_do_nothing
+
+        # Persist in-flight marker before calling authority
+        cur.state = ClientRefreshStateV1.InFlight(pending_new_token: next_refresh_token)
+        self.sessions[key] = cur
+
+        val outcome = store.rotate_refresh_token(cur.family_id, cur.client_id, cur.refresh_token, next_refresh_token)
+        match outcome:
+            RefreshRotationOutcomeV1.Rotated(new_tok, fam):
+                val updated = ClientSessionTokensV1(
+                    family_id: cur.family_id,
+                    client_id: cur.client_id,
+                    access_token: new_access_token,
+                    refresh_token: new_tok,
+                    state: ClientRefreshStateV1.Idle,
+                    generation: fam.generation
+                )
+                self.sessions[key] = updated
+                Ok(updated)
+            RefreshRotationOutcomeV1.ReplayDetectedRevokedFamily(fid):
+                cur.state = ClientRefreshStateV1.NeedsRecoveryReauth("refresh token replay detected; family {fid} revoked")
+                self.sessions[key] = cur
+                Err("RecoverOrReauthenticate: refresh token replay detected")
+            RefreshRotationOutcomeV1.Rejected(reason):
+                cur.state = ClientRefreshStateV1.NeedsRecoveryReauth(reason)
+                self.sessions[key] = cur
+                Err("RecoverOrReauthenticate: {reason}")
+
+    # Simulate client crash after authority rotated the token but before client persisted response.
+    # Subsequent refresh attempt must surface RecoverOrReauthenticate instead of blindly retrying.
+    pub me mark_crashed_after_exchange(key: text):
+        if self.sessions.contains_key(key):
+            var cur = self.sessions[key]
+            cur.state = ClientRefreshStateV1.NeedsRecoveryReauth("lost response after one-time refresh rotation")
+            self.sessions[key] = cur

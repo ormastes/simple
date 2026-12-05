@@ -17,40 +17,42 @@ fn json_indent(level: i64, size: i64) -> text:
         return ""
     " ".repeat(level * size)
 
-fn _json_has_control_byte(s: text) -> bool:
-    """True if any byte of `s` is a C0 control byte (< 0x20).
+pub fn json_escape_string(s: text) -> text:
+    """Escape special characters so `s` is safe inside a JSON string literal.
 
-    Byte walk: `byte_at` is byte-indexed and `len()` is byte length, so the
-    walk is index-consistent on every engine (the same reason parser.spl's
-    `json_string_escapes_are_valid` uses `byte_at` instead of `s[i:i + 1]`).
-    Every byte of a multi-byte UTF-8 sequence is >= 0x80, so a byte walk can
-    never mistake one for a control character."""
-    var i = 0
-    while i < s.byte_len():
-        if s.byte_at(i) < 32:
-            return true
-        i = i + 1
-    false
-
-fn _json_escape_control_chars(s: text) -> text:
-    """Escape every remaining C0 control character as `\\b`, `\\f` or `\\u00XX`.
-
-    RFC 8259 forbids ANY unescaped character below U+0020 inside a string
-    literal. Fast-paths immediately when no byte < 32 is present; otherwise
-    walks bytes and appends clean UTF-8 byte spans via `slice()` so multi-byte
-    sequences (>= 0x80) are copied untouched in O(N)."""
-    if not _json_has_control_byte(s):
-        return s
+    Single-pass byte_at scan with a zero-allocation fast path: returns `s`
+    untouched when no byte requires escaping, and slices contiguous clean
+    byte spans around `"`, `\\`, and C0 control bytes (< 0x20). Multi-byte
+    UTF-8 bytes (>= 0x80) pass through untouched."""
     val n = s.byte_len()
-    var parts: [text] = []
-    var span_start = 0
     var i = 0
     while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 34 or b == 92:
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.slice(0, i))
+    var span_start = i
+    while i < n:
         val code = s.byte_at(i)
-        if code < 32:
+        if code < 32 or code == 34 or code == 92:
             if i > span_start:
                 parts.push(s.slice(span_start, i))
-            if code == 8:
+            if code == 34:
+                parts.push("\\\"")
+            elif code == 92:
+                parts.push("\\\\")
+            elif code == 10:
+                parts.push("\\n")
+            elif code == 9:
+                parts.push("\\t")
+            elif code == 13:
+                parts.push("\\r")
+            elif code == 8:
                 parts.push("\\b")
             elif code == 12:
                 parts.push("\\f")
@@ -63,19 +65,6 @@ fn _json_escape_control_chars(s: text) -> text:
     if span_start < n:
         parts.push(s.slice(span_start, n))
     parts.join("")
-
-pub fn json_escape_string(s: text) -> text:
-    """Escape special characters so `s` is safe inside a JSON string literal."""
-    var out = s.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\n", "\\n")
-    out = out.replace("\t", "\\t")
-    out = out.replace("\r", "\\r")
-    # The chain above leaves 0x08, 0x0C and the other C0 controls raw, which
-    # RFC 8259 forbids. Only rebuild the string when one is actually present.
-    if _json_has_control_byte(out):
-        return _json_escape_control_chars(out)
-    out
 
 fn _json_join(parts: [text], sep: text) -> text:
     parts.join(sep)
@@ -127,11 +116,22 @@ fn _json_serialize_array(items: any) -> text:
 fn _json_serialize_object(pairs: any) -> text:
     if pairs == nil:
         return "{}"
-    var parts = []
+    # One join over every piece. The former `"\"" + key + "\":" + value` built
+    # three intermediate strings per member and two more around the join.
+    var parts: [text] = ["{{"]
     val map: Dict<text, any> = pairs
+    var first = true
     for key in map.keys():
-        parts.push("\"" + json_escape_string(key) + "\":" + json_serialize(map[key]))
-    "{" + _json_join(parts, ",") + "}"
+        if first:
+            first = false
+            parts.push("\"")
+        else:
+            parts.push(",\"")
+        parts.push(json_escape_string(key))
+        parts.push("\":")
+        parts.push(json_serialize(map[key]))
+    parts.push("}")
+    _json_join(parts, "")
 
 fn json_stringify(value: any) -> text:
     """Alias for `json_serialize`."""

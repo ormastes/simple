@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+STRACE_BIN=${1:-$(command -v strace || :)}
+if [ "$(uname -s)" != Linux ] || [ -z "$STRACE_BIN" ]; then
+    printf '%s\n' 'SKIP process census requires Linux and strace'
+    exit 77
+fi
+. "$ROOT/scripts/check/lib/profile_build_children.shs"
+
+ARTIFACT_DIR=$(mktemp -d)
+trap 'rm -r -- "$ARTIFACT_DIR"' EXIT
+CHILDREN_TSV="$ARTIFACT_DIR/children.tsv"
+: >"$CHILDREN_TSV"
+PYTHON_BIN=$(command -v python3)
+
+record_children compile_tiny simple "$PYTHON_BIN" -c '
+import subprocess
+import sys
+
+subprocess.run([sys.executable, "-c", "pass"], check=True)
+try:
+    subprocess.run([sys.argv[1]], check=True)
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit("the negative control unexpectedly executed")
+' "$ARTIFACT_DIR/absent-child"
+awk -F '\t' '
+    $3 == "total" { total = $4 }
+    $3 != "total" { names += $4 }
+    END { exit !(total == 2 && names == 2) }
+' "$CHILDREN_TSV"
+grep -q 'absent-child.*ENOENT' "$ARTIFACT_DIR"/exec-simple.*/exec.*
+
+cp "$CHILDREN_TSV" "$ARTIFACT_DIR/accepted.tsv"
+
+if record_children compile_tiny failed "$PYTHON_BIN" -c 'raise SystemExit(23)'; then
+    printf '%s\n' 'A failed trace must not publish a process census' >&2
+    exit 1
+fi
+grep -q 'trace command exited 23' "$ARTIFACT_DIR"/exec-failed.*/command.log
+
+STRACE_BIN=/bin/true
+if record_children compile_tiny empty "$PYTHON_BIN" -c 'pass'; then
+    printf '%s\n' 'A trace without exec records must not publish a process census' >&2
+    exit 1
+fi
+grep -q "trace produced no exec logs" "$ARTIFACT_DIR"/exec-empty.*/command.log
+cmp "$ARTIFACT_DIR/accepted.tsv" "$CHILDREN_TSV"
+printf '%s\n' 'PASS successful execs counted, failed exec rejected, unavailable census retained'

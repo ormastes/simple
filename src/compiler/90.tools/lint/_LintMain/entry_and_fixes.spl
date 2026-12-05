@@ -59,6 +59,7 @@ use compiler.semantics.lint.semantic_api.package_manifest.{semantic_api_manifest
 use compiler.tools.fix.rules.impl_.lint_allow.{lines_allow_rule, line_is_allowed}
 use compiler.semantics.lint.option_me_call.{check_option_me_call_source, OptionMeCallWarning}
 use compiler.semantics.lint.required_comment.{check_required_comment, required_comment_source_may_match}
+use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1, ChangedLineRange}
 use compiler.common.assurance.mc_exceptions.{mc_exception_report_line}
 
 # File I/O wrapper
@@ -389,6 +390,28 @@ pub fn api_slot_key_of_message(msg: text) -> text:
         return "{parts[1]}.return"
     ""
 
+fn _lint_impc_scope_from_env() -> ([ChangedLineRange], bool):
+    val whole_raw = env_get("SIMPLE_LINT_WHOLE_TREE_COMMENTS") ?? ""
+    val whole = whole_raw == "1" or whole_raw == "true"
+    val ranges_raw = env_get("SIMPLE_LINT_CHANGED_RANGES") ?? ""
+    var ranges: [ChangedLineRange] = []
+    if ranges_raw.trim() != "":
+        for part in ranges_raw.split(","):
+            val trimmed = part.trim()
+            if trimmed == "":
+                continue
+            val dash = trimmed.find("-")
+            if dash > 0:
+                val s = trimmed[0:dash].trim().to_i64()
+                val e = trimmed[dash + 1:].trim().to_i64()
+                if s > 0 and e >= s:
+                    ranges.push(ChangedLineRange(start_line: s, end_line: e))
+            else:
+                val single = trimmed.to_i64()
+                if single > 0:
+                    ranges.push(ChangedLineRange(start_line: single, end_line: single))
+    (ranges, whole)
+
 fn lint_cli_append_parsed_results(
     linter: Linter, path: String, content: String, decls: [i64],
     initial_results: [LintRunResult]
@@ -407,6 +430,7 @@ fn lint_cli_append_parsed_results(
     val run_vis = lint_admit_and_record_v1(config, "visibility_boundary")
     val run_sem_api = lint_admit_and_record_v1(config, "semantic_api_exported_graph")
     val run_opt_me = lint_admit_and_record_v1(config, "option_me_call")
+    val run_impc = lint_admit_and_record_v1(config, "implementation_comment")
 
     val need_locations = run_coll or run_reqc or run_vis
     val source_locations = if not need_locations:
@@ -517,6 +541,16 @@ fn lint_cli_append_parsed_results(
             val message = "{warning.message} — {warning.hint}"
             val lint = LintDiag.new(warning.code, level, LintCategory.Correctness, message)
             results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    if run_impc:
+        val (impc_ranges, impc_whole) = _lint_impc_scope_from_env()
+        if impc_whole or impc_ranges.len() > 0:
+            for finding in check_implementation_comments_v1(path, content, impc_ranges, impc_whole):
+                val policy = lint_policy_decision(
+                    config, finding.code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+                if not policy.keep: continue
+                val lint = LintDiag.new(finding.code, policy.level, LintCategory.Style, finding.message)
+                    .with_fix(finding.hint)
+                results.push(LintRunResult.new(path, finding.start_line, finding.start_col, lint))
     linter.release_combined_lint_view()
     results
 
@@ -962,7 +996,7 @@ fn _run_lint_with_linter_source(
                         var level_text = "allow"
                         match effective_item.lint.level:
                             case Deny: level_text = "error"
-                            case Warn: level_text = "warning"
+                            case Warn: level_text = if effective_item.lint.is_hint: "hint" else: "warning"
                             case Allow: val _ = 0
                         val evidence_json = lint_evidence_json(effective_item.lint.evidence)
                         val uncertainty_json = lint_uncertainty_json(effective_item.lint.uncertainty)
@@ -975,7 +1009,8 @@ fn _run_lint_with_linter_source(
                         case Deny:
                             error_count = error_count + 1
                         case Warn:
-                            warning_count = warning_count + 1
+                            if not effective_item.lint.is_hint:
+                                warning_count = warning_count + 1
                         case Allow:
                             val _ = 0
 

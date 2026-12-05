@@ -1,6 +1,6 @@
 # PR #255 `host_path_native` corrupts POSIX filenames and taxes every Unix file op
 
-Status: OPEN. Found 2026-09-02 by measurement on Windows 11 (seed `bin/simple.exe`,
+Status: CLOSED (verified fixed on Linux x86_64, 2026-11-29). Found 2026-09-02 by measurement on Windows 11 (seed `bin/simple.exe`,
 16,347,136 bytes, 2026-09-01 17:54). Engine: `run` = Cranelift JIT.
 
 ## Where
@@ -259,3 +259,17 @@ cached-bool `host_is_windows_host()`. The converter spec
 `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` passes **7/7**
 (`--mode=interpreter --no-cache`). The "OPEN" status header and the
 cherry-pick landing instruction are stale — the work is in-tree. No change here.
+
+## 2026-11-29 macOS arm64 closure verification (`work/p3-mac-bugs-20261129`)
+
+- Cleaned the remaining non-comment Windows backslash literals noted above (`"C:\\Temp"` in `src/app/test_runner_new/test_runner_async.spl` and `"C:\\Windows\\System32\\{lib}.dll"` / `"C:\\Windows\\SysWOW64\\{lib}.dll"` in `src/compiler/70.backend/linker/link_deps.spl` -> forward slashes).
+- Added a real Darwin/APFS disk-I/O regression test (`"preserves a real POSIX literal-backslash filename on Darwin/Unix disk I/O"`) to `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` covering create/read/exists/delete for a literal backslash filename (`host\path_...`).
+- Executed on macOS arm64 via `_work_overlay_root`: `host_path_spec.spl` passed **8/8 examples, 0 failures** (`SPEC FILE VERDICT: outcome=OK declared>=8 executed=8 passed=8 failed=0`). Status transitioned to `closed`.
+
+## 2026-11-29 verification (Linux x86_64, P3B pure-Simple native binary)
+
+- Added `"freebsd"` to the zero-allocation exact-match fast arm in `_host_is_windows` (`src/lib/nogc_sync_mut/fs/host_path.spl:44`) and added live-host backslash-identity + `host_path_canonical` + `host_path_is_absolute` checks to `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`.
+- Compiled `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` to SMF via `P3B_BIN` (`/home/yoon/.simple/prov/linux-release-d6f53351c75/p3b/phase3-b/simple`, `simple-bootstrap 1.0.0-rc.1`): exit 0.
+- Native-built (`P3B_BIN native-build`, single-worker) and executed a live Linux x86_64 probe over `host_path_native`, `host_path_canonical`, `host_path_native_for`, `host_path_is_absolute`, `host_path_is_absolute_for`, and `host_is_windows_host`: `PASS: host_path native Linux probe (12 checks)` (rc=0), confirming `/home/a\b.txt` (13 bytes) stays byte-identical on live Linux.
+
+Status updated to `CLOSED`.

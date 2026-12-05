@@ -22,6 +22,14 @@ use std.common.sdn.encode.{sdn_encode_canonical}
 use app.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_regular_no_follow_bounded,
     file_hash_sha256, file_is_regular_no_follow, file_exists, file_write_bytes, secure_temp_dir, file_atomic_write}
 use app.io.dir_ops.{dir_create_all}
+use compiler.common.cache_contract.scv_semantic_validation_v1.{
+    ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1}
+use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{
+    ScvSemanticValidationAdapterV1, scv_semantic_validate_adapter_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.{
+    ScvBuildValidationReceiptV1, scv_build_validation_receipt_seal_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
+    scv_build_validation_receipt_archive_v1}
 
 pub struct BuildRunnerScvManagedV1:
     task_identity: text
@@ -281,3 +289,39 @@ pub fn build_runner_scv_managed_task_error_v1(owners: BuildRunnerScvManagedSetV1
         if not _scv_managed_sha_matches_v1(owner.staging_root + "/" + input.path, input.digest):
             return "scv-managed-staging-input-changed:" + input.path
     ""
+
+pub fn build_runner_scv_managed_archive_validation_receipt_v1(
+    owners: BuildRunnerScvManagedSetV1,
+    task: BuildTaskV1,
+    request: ScvSemanticValidationRequestV1,
+    adapter: ScvSemanticValidationAdapterV1,
+    archive_root: text,
+    compiler_digest: text,
+    target_digest: text,
+    runtime_digest: text,
+    configuration_digest: text,
+    environment_digest: text,
+    provider_lock_digest: text,
+) -> Result<ScvBuildValidationReceiptV1, text>:
+    val task_err = build_runner_scv_managed_task_error_v1(owners, task)
+    if task_err != "":
+        return Err("scv-managed-task-error:" + task_err)
+    val outcome = scv_semantic_validate_adapter_v1(request, adapter)
+    if outcome.status != ScvSemanticValidationStatusV1.Verified:
+        return Err("scv-managed-semantic-validation-refused:" + outcome.reason)
+    val receipt = ScvBuildValidationReceiptV1(
+        requested_snapshot_id: outcome.requested_snapshot_id,
+        action_digest: outcome.action_digest,
+        read_manifest_digest: outcome.recorded_manifest_digest,
+        semantic_generation_digest: outcome.semantic_generation_digest,
+        compiler_digest: compiler_digest,
+        target_digest: target_digest,
+        runtime_digest: runtime_digest,
+        configuration_digest: configuration_digest,
+        environment_digest: environment_digest,
+        provider_lock_digest: provider_lock_digest,
+        receipt_id: "",
+        coverage: "semantic-complete-v1")
+    val sealed = scv_build_validation_receipt_seal_v1(receipt)?
+    val _archived_id = scv_build_validation_receipt_archive_v1(archive_root, sealed)?
+    Ok(sealed)

@@ -1,0 +1,96 @@
+# @platform: linux, macos, freebsd
+# @tag:unix
+# POSIX-only filesystem regression. Run on Linux/macOS/FreeBSD; Windows must
+# refuse setup rather than report link assertions that were never exercised.
+use std.spec.*
+use app.pkg.install.{create_package_link, remove_package_link, package_link_matches, do_install, do_remove, remove_posix_package_dependency, restore_package_manifest_if_unchanged}
+use app.pkg.lock.{LockEntry, LockFile}
+use std.io_runtime.{cwd, host_os, dir_create_all, file_write, read_file_text_result, file_exists}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package_sffi.{create_symlink}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+
+fn posix_view_fixture() -> text:
+    assert(host_os() != "windows", "POSIX view regression requires a POSIX runtime")
+    val parent = cwd().replace("\\", "/") + "/build/test-artifacts/pkg-posix-view"
+    assert(dir_create_all(parent))
+    val root = secure_temp_dir(parent, "case-").unwrap()
+    for child in ["views", "old", "new", "foreign"]:
+        assert(dir_create_all(root + "/" + child))
+    assert(file_write(root + "/old/payload", "old payload"))
+    assert(file_write(root + "/new/payload", "new payload"))
+    root
+
+fn posix_view_lock(root: text) -> LockFile:
+    LockFile(version: 1, entries: [LockEntry(name: "example", version: "1.0.0",
+        source_type: "path", git_url: "", git_commit: "", path: root + "/old")])
+
+describe "POSIX package view ownership":
+    it "preserves a foreign regular file and foreign directory with sentinel bytes":
+        val root = posix_view_fixture()
+        assert(file_write(root + "/views/example", "foreign file"))
+        expect(create_package_link(root + "/views", "example", root + "/new")).to_be(false)
+        expect(read_file_text_result(root + "/views/example").unwrap()).to_equal("foreign file")
+        assert(dir_create_all(root + "/views/other"))
+        assert(file_write(root + "/views/other/sentinel", "foreign directory"))
+        expect(create_package_link(root + "/views", "other", root + "/new")).to_be(false)
+        expect(read_file_text_result(root + "/views/other/sentinel").unwrap()).to_equal("foreign directory")
+
+    it "creates exclusively and replaces only a witnessed symlink without touching either target":
+        val root = posix_view_fixture()
+        expect(create_package_link(root + "/views", "example", root + "/old")).to_be(true)
+        expect(create_package_link(root + "/views", "example", root + "/new")).to_be(false)
+        expect(create_package_link(root + "/views", "example", root + "/new", root + "/old")).to_be(true)
+        expect(package_link_matches(root + "/views/example", root + "/new")).to_be(true)
+        expect(read_file_text_result(root + "/old/payload").unwrap()).to_equal("old payload")
+        expect(read_file_text_result(root + "/new/payload").unwrap()).to_equal("new payload")
+
+    it "preserves foreign live and dangling symlinks even when a different prior target is supplied":
+        val root = posix_view_fixture()
+        assert(create_symlink(root + "/foreign", root + "/views/example"))
+        expect(create_package_link(root + "/views", "example", root + "/new", root + "/old")).to_be(false)
+        expect(package_link_matches(root + "/views/example", root + "/foreign")).to_be(true)
+        assert(create_symlink(root + "/absent", root + "/views/dangling"))
+        expect(create_package_link(root + "/views", "dangling", root + "/new", root + "/old")).to_be(false)
+        expect(path_entry_present(root + "/views/dangling").unwrap()).to_be(true)
+
+    it "removes only a locked matching symlink and preserves its payload":
+        val root = posix_view_fixture()
+        assert(create_symlink(root + "/old", root + "/views/example"))
+        expect(remove_package_link(root + "/views", "example", Some(posix_view_lock(root)))).to_be(true)
+        expect(path_entry_present(root + "/views/example").unwrap()).to_be(false)
+        expect(file_exists(root + "/old/payload")).to_be(true)
+        assert(file_write(root + "/views/example", "unowned replacement"))
+        expect(remove_package_link(root + "/views", "example", Some(posix_view_lock(root)))).to_be(false)
+        expect(read_file_text_result(root + "/views/example").unwrap()).to_equal("unowned replacement")
+
+    it "keeps manifest and foreign package bytes when install or remove refuses ownership":
+        val root = posix_view_fixture()
+        assert(file_write(root + "/old/package.sdn", "name: example\nversion: 1.0.0\n"))
+        val manifest = "name: consumer\nversion: 1.0.0\ndependencies:\n    example:\n        path: \"{root}/old\"\n"
+        assert(file_write(root + "/package.sdn", manifest))
+        assert(dir_create_all(root + "/packages/example"))
+        assert(file_write(root + "/packages/example/sentinel", "foreign owned bytes"))
+        expect(do_install(root, false, false, false)).to_equal(1)
+        expect(file_exists(root + "/package.lock.sdn")).to_be(false)
+        expect(do_remove(root, "example", false)).to_equal(1)
+        expect(read_file_text_result(root + "/package.sdn").unwrap()).to_equal(manifest)
+        expect(read_file_text_result(root + "/packages/example/sentinel").unwrap()).to_equal("foreign owned bytes")
+
+    it "preserves the original live view when atomic manifest publication fails":
+        val root = posix_view_fixture()
+        assert(create_symlink(root + "/old", root + "/views/example"))
+        # A directory is a deterministic invalid file publication destination,
+        # including when tests run as root (chmod-only refusal is insufficient).
+        assert(dir_create_all(root + "/manifest-destination"))
+        expect(remove_posix_package_dependency(root + "/manifest-destination", "old manifest",
+            "new manifest", root + "/views", "example", Some(posix_view_lock(root))).is_err()).to_be(true)
+        expect(package_link_matches(root + "/views/example", root + "/old")).to_be(true)
+        expect(read_file_text_result(root + "/old/payload").unwrap()).to_equal("old payload")
+
+    it "does not roll a manifest back over an unexpected external edit":
+        val root = posix_view_fixture()
+        assert(file_write(root + "/package.sdn", "external edit"))
+        expect(restore_package_manifest_if_unchanged(root + "/package.sdn",
+            "just-published removal", "original manifest")).to_be(false)
+        expect(read_file_text_result(root + "/package.sdn").unwrap()).to_equal("external edit")

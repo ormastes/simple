@@ -9,117 +9,128 @@
 
 use std.nogc_async_mut.env.shebang.{process_run_script}
 use app.llm_caret.redact.{redact}
-use std.common.json.parser.{json_parse}
-use std.common.json.object_ops.{json_object_get, json_object_has}
-use std.common.json.array_ops.{json_array_get, json_array_length}
-use std.common.json.serializer.{json_serialize}
-use std.common.json.types.{
-    json_get_type,
-    json_to_boolean,
-    json_to_number,
-    json_to_string
+use std.common.json.value.{
+    JsonValue,
+    json_value_parse_opt,
+    json_value_type,
+    json_value_get,
+    json_value_has,
+    json_value_field,
+    json_value_items,
+    json_value_as_bool,
+    json_value_as_number,
+    json_value_as_text,
+    json_value_serialize
 }
 
-fn _json_text(object: any, key: text) -> text:
-    json_to_string(json_object_get(object, key)) ?? ""
+fn _json_text(object: JsonValue, key: text) -> text:
+    json_value_as_text(json_value_field(object, key)) ?? ""
 
-fn _json_i64(object: any, key: text) -> i64:
-    val value = json_to_number(json_object_get(object, key))
-    (value ?? 0) as i64
+fn _json_i64(object: JsonValue, key: text) -> i64:
+    val value = json_value_as_number(json_value_field(object, key))
+    (value ?? 0.0) as i64
 
-fn _json_bool(object: any, key: text) -> bool:
-    val value = json_to_boolean(json_object_get(object, key))
-    if value.is_none(): false else: value
+fn _json_bool(object: JsonValue, key: text) -> bool:
+    json_value_as_bool(json_value_field(object, key)) ?? false
 
-fn _json_raw(object: any, key: text) -> text:
-    val value = json_object_get(object, key)
-    if value.is_none():
-        return ""
-    json_serialize(value)
+fn _json_raw(object: JsonValue, key: text) -> text:
+    match json_value_get(object, key):
+        case Some(value): json_value_serialize(value)
+        case None: ""
 
-fn _json_optional_kind(object: any, key: text, expected: text) -> bool:
-    if not json_object_has(object, key):
-        return true
-    json_get_type(json_object_get(object, key)) == expected
+fn _json_optional_kind(object: JsonValue, key: text, expected: text) -> bool:
+    match json_value_get(object, key):
+        case Some(value): json_value_type(value) == expected
+        case None: true
 
-fn _json_text_fields_valid(object: any, keys: [text]) -> bool:
+fn _json_text_fields_valid(object: JsonValue, keys: [text]) -> bool:
     for key in keys:
         if not _json_optional_kind(object, key, "string"):
             return false
     true
 
-fn _json_has_usage_key(object: any, key: text) -> bool:
-    if object == nil or json_get_type(object) != "object":
+fn _json_has_usage_key(object: JsonValue, key: text) -> bool:
+    if json_value_type(object) != "object":
         return false
-    if json_object_has(object, key):
+    if json_value_has(object, key):
         return true
-    val usage = json_object_get(object, "usage")
-    usage.is_some() and json_get_type(usage) == "object" and
-        json_object_has(usage, key)
+    match json_value_get(object, "usage"):
+        case Some(usage):
+            json_value_type(usage) == "object" and json_value_has(usage, key)
+        case None:
+            false
 
-fn _json_usage_kinds_valid(object: any) -> bool:
-    val usage = json_object_get(object, "usage")
-    if usage.is_some() and json_get_type(usage) != "object":
-        return false
+fn _json_non_negative_int_field(object: JsonValue, key: text) -> bool:
+    match json_value_get(object, key):
+        case Some(value):
+            if json_value_type(value) != "number":
+                return false
+            val num = json_value_as_number(value) ?? -1.0
+            num >= 0.0 and num == num.to_i64().to_f64()
+        case None:
+            true
+
+fn _json_usage_kinds_valid(object: JsonValue) -> bool:
+    val usage_opt = json_value_get(object, "usage")
+    match usage_opt:
+        case Some(usage):
+            if json_value_type(usage) != "object":
+                return false
+        case None: ()
     for key in [
         "input_tokens", "output_tokens",
         "input_tokens_used", "output_tokens_used"
     ]:
-        if not _json_optional_kind(object, key, "number"):
+        if not _json_non_negative_int_field(object, key):
             return false
-        if json_object_has(object, key):
-            val direct = json_to_number(json_object_get(object, key))
-            if direct < 0.0 or direct != direct.to_i64().to_f64():
+        match usage_opt:
+            case Some(usage):
+                if not _json_non_negative_int_field(usage, key):
+                    return false
+            case None: ()
+    match json_value_get(object, "message"):
+        case Some(message):
+            if json_value_type(message) != "object":
                 return false
-        if usage.is_some() and not _json_optional_kind(usage, key, "number"):
-            return false
-        if usage.is_some() and json_object_has(usage, key):
-            val nested = json_to_number(json_object_get(usage, key))
-            if nested < 0.0 or nested != nested.to_i64().to_f64():
+            if not _json_usage_kinds_valid(message):
                 return false
-    val message = json_object_get(object, "message")
-    if message.is_some():
-        if json_get_type(message) != "object":
-            return false
-        if not _json_usage_kinds_valid(message):
-            return false
+        case None: ()
     true
 
-fn _json_usage_i64(object: any, key: text) -> i64:
-    if object == nil or json_get_type(object) != "object":
+fn _json_usage_i64(object: JsonValue, key: text) -> i64:
+    if json_value_type(object) != "object":
         return 0
-    if json_object_has(object, key):
+    if json_value_has(object, key):
         return _json_i64(object, key)
-    val usage = json_object_get(object, "usage")
-    if usage.is_some() and json_object_has(usage, key):
-        return _json_i64(usage, key)
+    match json_value_get(object, "usage"):
+        case Some(usage):
+            if json_value_has(usage, key):
+                return _json_i64(usage, key)
+        case None: ()
     0
 
-fn _json_message_field(object: any, key: text) -> text:
+fn _json_message_field(object: JsonValue, key: text) -> text:
     val direct = _json_text(object, key)
     if direct != "":
         return direct
-    _json_text(json_object_get(object, "message"), key)
+    _json_text(json_value_field(object, "message"), key)
 
-fn _json_message_usage_i64(object: any, key: text) -> i64:
+fn _json_message_usage_i64(object: JsonValue, key: text) -> i64:
     if _json_has_usage_key(object, key):
         return _json_usage_i64(object, key)
-    _json_usage_i64(json_object_get(object, "message"), key)
+    _json_usage_i64(json_value_field(object, "message"), key)
 
-fn _json_message_content(object: any) -> text:
-    val message = json_object_get(object, "message")
-    val content = json_object_get(message, "content")
-    if json_get_type(content) != "array":
+fn _json_message_content(object: JsonValue) -> text:
+    val message = json_value_field(object, "message")
+    val content = json_value_field(message, "content")
+    if json_value_type(content) != "array":
         return _json_text(object, "text")
     var parts: [text] = []
-    var i = 0
-    while i < json_array_length(content):
-        val block = json_array_get(content, i)
+    for block in json_value_items(content):
         if _json_text(block, "type") == "text":
             val value = _json_text(block, "text")
             if value != "":
                 parts = parts + [value]
-        i = i + 1
     parts.join("")
 
 # ============================================================================
@@ -246,12 +257,15 @@ pub fn build_claude_stream_args(prompt: text, model: text, system_prompt: text, 
 pub fn parse_claude_json_response(raw: text) -> CliResponse:
     if raw.trim() == "":
         return _invalid_cli_response("", "empty response")
-    val parsed = json_parse(raw)
-    if parsed.is_none() or json_get_type(parsed) != "object":
+    val parsed_opt = json_value_parse_opt(raw)
+    if parsed_opt.is_none():
+        return _invalid_cli_response(raw, "invalid JSON response from claude CLI")
+    val parsed = parsed_opt.unwrap()
+    if json_value_type(parsed) != "object":
         return _invalid_cli_response(raw, "invalid JSON response from claude CLI")
 
-    val has_result = json_object_has(parsed, "result")
-    val has_structured = json_object_has(parsed, "structured_output")
+    val has_result = json_value_has(parsed, "result")
+    val has_structured = json_value_has(parsed, "structured_output")
     if has_result and not _json_optional_kind(parsed, "result", "string"):
         return _invalid_cli_response(
             raw, "claude CLI result field must be a string"
@@ -270,13 +284,13 @@ pub fn parse_claude_json_response(raw: text) -> CliResponse:
         return _invalid_cli_response(
             raw, "claude CLI model, session, and stop fields must be strings"
         )
-    val response_message = json_object_get(parsed, "message")
-    if response_message.is_some() and not _json_text_fields_valid(
-        response_message, ["model"]
-    ):
-        return _invalid_cli_response(
-            raw, "claude CLI message model field must be a string"
-        )
+    match json_value_get(parsed, "message"):
+        case Some(response_message):
+            if not _json_text_fields_valid(response_message, ["model"]):
+                return _invalid_cli_response(
+                    raw, "claude CLI message model field must be a string"
+                )
+        case None: ()
     val is_err = _json_bool(parsed, "is_error")
     if not has_result and not has_structured and not is_err:
         return _invalid_cli_response(raw, "claude CLI response is missing result")
@@ -298,7 +312,7 @@ pub fn parse_claude_json_response(raw: text) -> CliResponse:
         if error_text == "":
             error_text = _json_text(parsed, "error")
         if error_text == "":
-            error_text = _json_text(json_object_get(parsed, "error"), "message")
+            error_text = _json_text(json_value_field(parsed, "error"), "message")
         if error_text == "":
             error_text = "claude CLI returned an error"
     var final_stop = _json_text(parsed, "stop_reason")
@@ -337,8 +351,11 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
             input_tokens: 0,
             output_tokens: 0
         )
-    val parsed = json_parse(trimmed)
-    if parsed.is_none() or json_get_type(parsed) != "object":
+    val parsed_opt = json_value_parse_opt(trimmed)
+    if parsed_opt.is_none():
+        return _invalid_stream_event("invalid JSON in claude CLI stream")
+    val parsed = parsed_opt.unwrap()
+    if json_value_type(parsed) != "object":
         return _invalid_stream_event("invalid JSON in claude CLI stream")
     val etype = _json_text(parsed, "type")
     if etype == "":
@@ -357,36 +374,40 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
         return _invalid_stream_event(
             "claude CLI stream metadata fields must be strings"
         )
-    val stream_message = json_object_get(parsed, "message")
-    if stream_message.is_some() and not _json_text_fields_valid(
-        stream_message, ["model"]
-    ):
-        return _invalid_stream_event(
-            "claude CLI stream message model field must be a string"
-        )
-    val stream_delta = json_object_get(parsed, "delta")
-    if stream_delta.is_some() and json_get_type(stream_delta) != "object":
-        return _invalid_stream_event(
-            "claude CLI stream delta field must be an object"
-        )
-    if etype == "assistant" and stream_message.is_some():
-        val assistant_content = json_object_get(stream_message, "content")
-        if assistant_content.is_some() and json_get_type(assistant_content) != "array":
-            return _invalid_stream_event(
-                "claude CLI assistant content field must be an array"
-            )
-        if assistant_content.is_some():
-            var block_index = 0
-            while block_index < json_array_length(assistant_content):
-                val block = json_array_get(assistant_content, block_index)
-                if (json_get_type(block) != "object" or
-                    not _json_optional_kind(block, "type", "string") or
-                    (_json_text(block, "type") == "text" and
-                     not _json_optional_kind(block, "text", "string"))):
-                    return _invalid_stream_event(
-                        "claude CLI assistant content blocks must be typed objects"
-                    )
-                block_index = block_index + 1
+    val stream_message = json_value_get(parsed, "message")
+    match stream_message:
+        case Some(msg):
+            if not _json_text_fields_valid(msg, ["model"]):
+                return _invalid_stream_event(
+                    "claude CLI stream message model field must be a string"
+                )
+        case None: ()
+    match json_value_get(parsed, "delta"):
+        case Some(stream_delta):
+            if json_value_type(stream_delta) != "object":
+                return _invalid_stream_event(
+                    "claude CLI stream delta field must be an object"
+                )
+        case None: ()
+    if etype == "assistant":
+        match stream_message:
+            case Some(msg):
+                match json_value_get(msg, "content"):
+                    case Some(assistant_content):
+                        if json_value_type(assistant_content) != "array":
+                            return _invalid_stream_event(
+                                "claude CLI assistant content field must be an array"
+                            )
+                        for block in json_value_items(assistant_content):
+                            if (json_value_type(block) != "object" or
+                                not _json_optional_kind(block, "type", "string") or
+                                (_json_text(block, "type") == "text" and
+                                 not _json_optional_kind(block, "text", "string"))):
+                                return _invalid_stream_event(
+                                    "claude CLI assistant content blocks must be typed objects"
+                                )
+                    case None: ()
+            case None: ()
     var content_val = ""
     var sid = ""
     var mdl = ""
@@ -394,7 +415,7 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
     var in_tok = 0
     var out_tok = 0
     if etype == "content_block_delta":
-        val delta = json_object_get(parsed, "delta")
+        val delta = json_value_field(parsed, "delta")
         content_val = _json_text(delta, "text")
         if content_val == "":
             content_val = _json_text(delta, "partial_json")
@@ -408,7 +429,7 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
         in_tok = _json_message_usage_i64(parsed, "input_tokens")
         out_tok = _json_message_usage_i64(parsed, "output_tokens")
     elif etype == "message_delta":
-        stop_val = _json_text(json_object_get(parsed, "delta"), "stop_reason")
+        stop_val = _json_text(json_value_field(parsed, "delta"), "stop_reason")
         out_tok = _json_usage_i64(parsed, "output_tokens")
     elif etype == "system":
         # Claude Code stream-json init envelope.
@@ -428,20 +449,20 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
             return _invalid_stream_event(
                 "claude CLI result is_error field must be boolean"
             )
-        if json_object_has(parsed, "result") and
+        if json_value_has(parsed, "result") and
            not _json_optional_kind(parsed, "result", "string"):
             return _invalid_stream_event(
                 "claude CLI result field must be a string"
             )
         val result_is_error = _json_bool(parsed, "is_error")
-        if not json_object_has(parsed, "result") and
-           not json_object_has(parsed, "structured_output") and
+        if not json_value_has(parsed, "result") and
+           not json_value_has(parsed, "structured_output") and
            not result_is_error:
             return _invalid_stream_event(
                 "claude CLI result event is missing result"
             )
         content_val = _json_text(parsed, "result")
-        if content_val == "" and json_object_has(parsed, "structured_output"):
+        if content_val == "" and json_value_has(parsed, "structured_output"):
             content_val = _json_raw(parsed, "structured_output")
         sid = _json_text(parsed, "session_id")
         mdl = _json_message_field(parsed, "model")
@@ -453,7 +474,7 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
                 content_val = _json_text(parsed, "error")
             if content_val == "":
                 content_val = _json_text(
-                    json_object_get(parsed, "error"), "message"
+                    json_value_field(parsed, "error"), "message"
                 )
             if content_val == "":
                 content_val = "claude CLI returned an error"
@@ -463,7 +484,7 @@ pub fn parse_claude_stream_line(line: text) -> CliStreamEvent:
         content_val = _json_text(parsed, "error")
         if content_val == "":
             content_val = _json_text(
-                json_object_get(parsed, "error"), "message"
+                json_value_field(parsed, "error"), "message"
             )
         content_val = redact(content_val)
         if content_val == "":

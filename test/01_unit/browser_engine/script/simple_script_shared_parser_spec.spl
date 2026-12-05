@@ -1,0 +1,228 @@
+# Shared Frontend Parser Integration Spec for <script type="text/simple">
+# Covers:
+# 1. Real Simple AST parsing & execution (fn, fib, if/elif/else, while, for,
+#    match, string interpolation, lambdas/closures, compound ops, lists/dicts,
+#    DOM query/mutation, event listeners).
+# 2. Parse-once AST caching (zero re-parsing across repeated executions/events,
+#    ParserFunction AST retained for downstream JIR lowering).
+# 3. Fail-closed token + AST admission (no false positives on comments or
+#    harmless identifiers while blocking extern/unsafe/use/import/asm/@unsafe/
+#    @extern and forbidden host/OS/FS/env/network APIs even in interpolations).
+# 4. ParseContext re-entrancy isolation and syntax error recovery.
+# 5. Real line:col parser error diagnostics & BEFORE vs AFTER timing probe.
+
+use std.spec.*
+use std.io_runtime.{time_now_unix_micros}
+use compiler.frontend.core.parser.{parse_module_silent, parser_has_errors, parser_get_errors}
+use std.gc_async_mut.gpu.browser_simple_parser_host.{
+    parse_context_take, parse_context_install
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{
+    SimpleScriptDomVm,
+    simple_script_security_check,
+    simple_script_is_dom_statement,
+    simple_script_source_uses_dom
+}
+
+fn _shared_vm(html: text) -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build(html), true)
+    vm
+
+describe "SimpleScript shared core parser/lexer integration":
+    it "executes real Simple AST constructs including fn, match, loops, interpolation, closures, dicts, and DOM events":
+        var vm = _shared_vm("<html><body><div id='out'>0</div><button id='btn'>Go</button></body></html>")
+        val src =
+            "var count = 0\n" +
+            "fn classify(v):\n" +
+            "    match v:\n" +
+            "        case 0:\n" +
+            "            return \"zero\"\n" +
+            "        case 1 | 2:\n" +
+            "            return \"small\"\n" +
+            "        case _:\n" +
+            "            return \"many\"\n" +
+            "fn fib(n):\n" +
+            "    if n < 2:\n" +
+            "        return n\n" +
+            "    return fib(n - 1) + fib(n - 2)\n" +
+            "var acc = 10\n" +
+            "acc += 5\n" +
+            "acc -= 3\n" +
+            "var xs = [1, 2]\n" +
+            "xs.push(3)\n" +
+            "var total = 0\n" +
+            "for i in 0..5:\n" +
+            "    if i == 3:\n" +
+            "        continue\n" +
+            "    total += i\n" +
+            "var wi = 0\n" +
+            "while wi < 10:\n" +
+            "    wi += 1\n" +
+            "    if wi == 4:\n" +
+            "        break\n" +
+            "val cfg = {{label: \"box\", n: 7}}\n" +
+            "cfg.n += 3\n" +
+            "fn make_mul(k):\n" +
+            "    return fn(z): z * k\n" +
+            "val times3 = make_mul(3)\n" +
+            "val tier = if acc > 10: \"hi\" else: \"lo\"\n" +
+            "val lbl = \"" + "{{" + "{{" + "lit" + "}}" + "}}" + "={{fib(7)}}:{{classify(2)}}:{{tier}}\"\n" +
+            "val out = document.getElementById(\"out\")\n" +
+            "val btn = document.getElementById(\"btn\")\n" +
+            "btn.addEventListener(\"click\", fn(ev):\n" +
+            "    count += 1\n" +
+            "    out.textContent = \"clicked={{count}}\"\n" +
+            ")\n" +
+            "print(\"{{lbl}}|{{acc}}|{{xs.len()}}|{{total}}|{{wi}}|{{cfg.label}}:{{cfg.n}}|{{times3(7)}}\")\n"
+        val ok = vm.execute(src)
+        expect(vm.error).to_equal("")
+        expect(ok).to_equal(true)
+        val expect_lbl = "{" + "lit}=13:small:hi|12|3|7|4|box:10|21"
+        expect(vm.logs).to_equal([expect_lbl])
+        val btn_node = be_dom_find_by_id(vm.dom, "btn").unwrap()
+        val _ = vm.dispatch_event("click", btn_node.node_id, [btn_node.node_id], true, 0, 0, 0, 0, "", "", "", false, false)
+        val _ = vm.dispatch_event("click", btn_node.node_id, [btn_node.node_id], true, 0, 0, 0, 0, "", "", "", false, false)
+        val out_node = be_dom_find_by_id(vm.dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node)).to_equal("clicked=2")
+
+    it "parses once per unique source and preserves AST function defs without re-parsing on repeat runs or events":
+        var vm = _shared_vm("<html><body><button id='b'>0</button></body></html>")
+        val script =
+            "var clicks = 0\n" +
+            "fn step_fn(d):\n" +
+            "    return d + 1\n" +
+            "document.getElementById(\"b\").addEventListener(\"click\", fn(ev):\n" +
+            "    clicks = step_fn(clicks)\n" +
+            "    document.getElementById(\"b\").textContent = \"{{clicks}}\"\n" +
+            ")\n"
+        expect(vm.execute(script)).to_equal(true)
+        expect(vm.ast_cache.modules.len()).to_equal(1)
+        val plans_after_first = vm.expr_plans.len()
+        expect(plans_after_first > 0).to_equal(true)
+        expect(vm.fns[0].has_ast).to_equal(true)
+        expect(vm.fns[0].ast_fn.?).to_equal(true)
+
+        # Re-execute identical script and dispatch repeated events: zero additional parses
+        expect(vm.execute(script)).to_equal(true)
+        expect(vm.ast_cache.modules.len()).to_equal(1)
+        expect(vm.expr_plans.len()).to_equal(plans_after_first)
+        val b_node = be_dom_find_by_id(vm.dom, "b").unwrap()
+        var di: i64 = 0
+        while di < 10:
+            val _ = vm.dispatch_event("click", b_node.node_id, [b_node.node_id], true, 0, 0, 0, 0, "", "", "", false, false)
+            di = di + 1
+        expect(vm.ast_cache.modules.len()).to_equal(1)
+        expect(vm.expr_plans.len()).to_equal(plans_after_first)
+        # Re-executing script attaches a 2nd click listener without re-parsing (10 clicks * 2 = 20)
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "b").unwrap())).to_equal("20")
+
+        # Document replacement clears AST cache cleanly
+        vm.install_document(html_tree_builder_build("<html><body><div id='x'></div></body></html>"), true)
+        expect(vm.ast_cache.modules.len()).to_equal(0)
+        expect(vm.expr_plans.len()).to_equal(0)
+
+    it "enforces token and AST fail-closed security admission without false positives on comments or safe names":
+        # Safe comments and harmless identifiers must pass admission & execute
+        val safe_src =
+            "# comment mention: extern unsafe use import asm @unsafe rt_process_run fetch()\n" +
+            "val my_fetch_label = \"safe_rt_env_get_text\"\n" +
+            "val unsafely = 4\n" +
+            "val user = 3\n" +
+            "print(\"{{my_fetch_label}}:{{unsafely + user}}\")\n"
+        expect(simple_script_security_check(safe_src)).to_equal("")
+        var safe_vm = _shared_vm("<html><body></body></html>")
+        expect(safe_vm.execute(safe_src)).to_equal(true)
+        expect(safe_vm.logs).to_equal(["safe_rt_env_get_text:7"])
+
+        # Forbidden syntax & host APIs fail closed
+        val bad_samples = [
+            "extern fn evil() -> i64\n",
+            "unsafe:\n    print(1)\n",
+            "use std.fs\n",
+            "import std.text\n",
+            "asm:\n    nop\n",
+            "@unsafe\nfn x(): 1\n",
+            "@extern\nfn x(): 1\n",
+            "rt_process_run(\"ls\")\n",
+            "val e = rt_env_get(\"HOME\")\n",
+            "val d = rt_file_read(\"/etc/passwd\")\n",
+            "host.shell(\"id\")\n",
+            "fetch(\"https://example.com\")\n",
+            "require(\"child_process\")\n",
+            "val sneaky = \"hi {{rt_env_get(\"HOME\")}}\"\n"
+        ]
+        for bad in bad_samples:
+            var bvm = _shared_vm("<html><body></body></html>")
+            expect(bvm.execute(bad)).to_equal(false)
+            expect(bvm.error != "").to_equal(true)
+            expect(bvm.logs).to_equal([])
+
+        # Legacy BrowserSession DSL classification stays accurate via tokens
+        expect(simple_script_is_dom_statement("title \"Hi\"")).to_equal(false)
+        expect(simple_script_is_dom_statement("simple2d.fill_rect 4 6 20 10 255")).to_equal(false)
+        expect(simple_script_is_dom_statement("unknown_command 1 2 3")).to_equal(false)
+        expect(simple_script_source_uses_dom("var x = 1\nprint(x)\n")).to_equal(true)
+
+    it "preserves outer ParseContext across nested valid and broken page parses and reports line:col diagnostics":
+        val outer_saved = parse_context_take()
+        parse_module_silent("fn outer_broken(:\n", "outer_ctx.spl")
+        expect(parser_has_errors()).to_equal(true)
+        val outer_err_count = parser_get_errors().len()
+
+        var vm = _shared_vm("<html><body></body></html>")
+        val bad_ok = vm.execute("val x = 1\nfn broken( -> i64:\n    return 1\n")
+        expect(bad_ok).to_equal(false)
+        expect(vm.error).to_contain("line 2:")
+        expect(vm.error).to_contain("parse:")
+
+        # Outer ParseContext must be completely uncorrupted after failed parse
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_get_errors().len()).to_equal(outer_err_count)
+
+        # Malformed non-adjacent '=' must not be JS-normalized
+        var vm_eq = _shared_vm("<html><body></body></html>")
+        expect(vm_eq.execute("val b = (1 = = 1)\n")).to_equal(false)
+        expect(vm_eq.error).to_contain("parse:")
+
+        # Recovery: subsequent valid script runs cleanly on the same VM
+        expect(vm.execute("val ok = 42\nprint(ok)\n")).to_equal(true)
+        expect(vm.logs).to_equal(["42"])
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_get_errors().len()).to_equal(outer_err_count)
+
+        val _ = parse_context_take()
+        parse_context_install(outer_saved)
+
+    it "benchmarks AST execution for fib(20), b1(4000), and 500-iteration DOM loop":
+        val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm_fib = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_fib.install_document(dom, true)
+        val t_fib0 = time_now_unix_micros()
+        val fib_ok = vm_fib.execute("fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\nprint(fib(20))\n")
+        val dt_fib = time_now_unix_micros() - t_fib0
+        print("[AFTER_FIB20] ok={fib_ok} logs={vm_fib.logs.join(',')} us={dt_fib}")
+        expect(fib_ok).to_equal(true)
+        expect(vm_fib.logs).to_equal(["6765"])
+
+        var vm_b1 = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_b1.install_document(dom, true)
+        val t_b10 = time_now_unix_micros()
+        val b1_ok = vm_b1.execute("fn b1(n):\n    var s = 0\n    var i = 0\n    while i < n:\n        s = s + (i * 3 + 1) % 7\n        i += 1\n    return s\nprint(b1(4000))\n")
+        val dt_b1 = time_now_unix_micros() - t_b10
+        print("[AFTER_B1_4000] ok={b1_ok} logs={vm_b1.logs.join(',')} us={dt_b1}")
+        expect(b1_ok).to_equal(true)
+        expect(vm_b1.logs).to_equal(["11996"])
+
+        var vm_dom = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_dom.install_document(dom, true)
+        val t_dom0 = time_now_unix_micros()
+        val dom_ok = vm_dom.execute("val a = document.getElementById(\"a\")\nvar i = 0\nwhile i < 500:\n    a.textContent = \"v={{i}}\"\n    i += 1\nprint(a.textContent)\n")
+        val dt_dom = time_now_unix_micros() - t_dom0
+        print("[AFTER_DOM500] ok={dom_ok} logs={vm_dom.logs.join(',')} us={dt_dom}")
+        expect(dom_ok).to_equal(true)
+        expect(vm_dom.logs).to_equal(["v=499"])

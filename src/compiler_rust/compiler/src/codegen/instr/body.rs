@@ -65,7 +65,7 @@ fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
 /// is NOT topological once inlining appends callee blocks, so the walk repeats
 /// until no new entry appears. Consumers treat still-missing entries as
 /// "unknown" (default signed in FR-0002b).
-pub(super) fn build_vreg_types(
+pub(crate) fn build_vreg_types(
     func: &MirFunction,
     function_return_types: &HashMap<String, TypeId>,
 ) -> HashMap<VReg, TypeId> {
@@ -379,7 +379,7 @@ pub(super) fn build_vreg_types(
                             "rt_env_get" | "rt_get_env" | "rt_file_read_text" | "rt_file_read_text_rv" => {
                                 Some(TypeId::STRING)
                             }
-                            "rt_is_some" | "rt_is_present" | "rt_is_none" => Some(TypeId::BOOL),
+                            "rt_is_some" | "rt_is_present" | "rt_is_none" | "rt_is_none_variant" => Some(TypeId::BOOL),
                             "rt_string_eq" | "rt_native_eq" | "rt_native_neq" | "rt_native_cmp" => Some(TypeId::I64),
                             // Array/collection length returns a native i64. Recording
                             // it here types the `len()` result VReg so a CHAINED
@@ -401,7 +401,16 @@ pub(super) fn build_vreg_types(
                             // the result VReg is untyped and a directly-printed
                             // `sqrt(16.0)` renders the float as an integer.
                             // Emitted by mir/lower/lowering_expr_builtin.rs
-                            // (`lower_libm_math`, Defect B).
+                            // (`lower_libm_math`, Defect B). The rest of the
+                            // f64-returning family (sin/cos/tan/...) is stamped
+                            // by the RUNTIME_FUNCS fallback below the receiver-
+                            // polymorphic block: engine wrappers call
+                            // `rt_math_sin`/`rt_math_cos` directly, and an
+                            // unstamped f64 result combined with a float
+                            // operand in one expression is read as an integer
+                            // word by the BinOp float path (fcvt_from_sint over
+                            // the f64 bit pattern) — the renderer half of
+                            // jit_class_array_field_store_write_lost_2026-11-27.
                             "rt_math_sqrt" | "rt_math_floor" | "rt_math_ceil" | "rt_math_pow" | "rt_math_round" => {
                                 Some(TypeId::F64)
                             }
@@ -462,6 +471,19 @@ pub(super) fn build_vreg_types(
                                 }
                             }
                             _ => None,
+                        });
+                        // RUNTIME_FUNCS fallback (see the comment above the
+                        // `let ty = match base` block): stamp any runtime
+                        // helper whose declared signature returns exactly one
+                        // f64, covering the libm family the explicit arms do
+                        // not name (rt_math_sin/cos/tan/exp/log/...).
+                        let ty = ty.or_else(|| {
+                            match crate::codegen::runtime_sffi::spec_for(base) {
+                                Some(spec) if spec.returns.len() == 1 && spec.returns[0] == types::F64 => {
+                                    Some(TypeId::F64)
+                                }
+                                _ => None,
+                            }
                         });
                         if let Some(ty) = ty {
                             types_map.insert(*d, ty);
@@ -756,6 +778,44 @@ fn compile_naked_function_body<M: Module>(
     Ok(())
 }
 
+/// Indices into `func.blocks` in reverse post-order from the entry block
+/// (iterative: nested if/else chains are thousands of blocks deep); blocks
+/// unreachable from the entry follow in storage order.
+fn reverse_post_order(func: &MirFunction) -> Vec<usize> {
+    let index_of: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let succs = |i: usize| -> Vec<usize> {
+        let mut v: Vec<usize> = func.blocks[i]
+            .terminator
+            .successors()
+            .into_iter()
+            .filter_map(|s| index_of.get(&s).copied())
+            .collect();
+        v.reverse(); // popped from the back: visit in terminator order
+        v
+    };
+    let mut seen = vec![false; func.blocks.len()];
+    let mut post: Vec<usize> = Vec::with_capacity(func.blocks.len());
+    if let Some(&entry) = index_of.get(&func.entry_block) {
+        seen[entry] = true;
+        let mut stack: Vec<(usize, Vec<usize>)> = vec![(entry, succs(entry))];
+        while let Some((node, pending)) = stack.last_mut() {
+            if let Some(next) = pending.pop() {
+                if !seen[next] {
+                    seen[next] = true;
+                    let s = succs(next);
+                    stack.push((next, s));
+                }
+            } else {
+                post.push(*node);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    post.extend((0..func.blocks.len()).filter(|i| !seen[*i]));
+    post
+}
+
 /// Compile a complete MIR function body.
 /// This is shared between AOT (cranelift.rs) and JIT (jit.rs) backends.
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
@@ -772,6 +832,7 @@ pub fn compile_function_body<M: Module>(
     data_exports: &std::sync::Arc<std::collections::HashSet<String>>,
     vtable_data_ids: &std::collections::BTreeMap<String, cranelift_module::DataId>,
     vtable_type_ids: &std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    vtable_trait_redirects: &std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     fn_arities: &std::sync::Arc<std::collections::HashMap<String, usize>>,
     function_return_types: &HashMap<String, TypeId>,
     enum_defs: &std::sync::Arc<std::collections::HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
@@ -786,6 +847,9 @@ pub fn compile_function_body<M: Module>(
     // inline array accessor fast paths emit `u32 len@8; items@16` instead of
     // the hosted `u64 len@8; data*@24` layout.
     fam_arrays: bool,
+    // True when the in-process JIT backend owns the module
+    // (`CodegenBackend::jit_runtime_errors`). Threaded into `InstrContext`.
+    jit_runtime_errors: bool,
     // The function's live-in sets when the caller already has them (the
     // JIT computes them on a helper thread, off the translation path).
     live_ins: Option<HashMap<BlockId, HashSet<VReg>>>,
@@ -830,6 +894,7 @@ pub fn compile_function_body<M: Module>(
     // Nil-flag provenance; see InstrContext::nil_tainted.
     let mut nil_tainted: HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)> = HashMap::new();
     let mut nil_tainted_locals: HashMap<usize, (BlockId, cranelift_codegen::ir::Value)> = HashMap::new();
+    let mut pool_worker_flag: Option<cranelift_codegen::ir::Value> = None;
     // Dynamically-created variables for local indices not in the pre-allocated `variables` map
     let mut extra_variables: HashMap<usize, cranelift_frontend::Variable> = HashMap::new();
     // Reverse map: VReg → local_index (populated by Load, used by push to store back)
@@ -909,6 +974,25 @@ pub fn compile_function_body<M: Module>(
         builder.def_var(var, converted);
     }
 
+    // Sandboxed module: charge one fuel tick and check the stack limit on
+    // every function entry (codegen/jit_sandbox.rs).
+    let sandbox_state = super::super::jit_sandbox::sandbox_state_addr(func);
+    let sandbox_call_conv = module.isa().default_call_conv();
+    // A function that cannot run other sandboxed code carries the fuel in a
+    // register across its loops. The index sits in the unused gap below
+    // `extra_var_base`.
+    let mut sandbox_fuel_var: Option<Variable> = None;
+    if let Some(state_addr) = sandbox_state {
+        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, true);
+        if super::super::jit_sandbox::fuel_in_register(func) {
+            let fuel_var = Variable::from_u32(var_idx + 512);
+            builder.declare_var(fuel_var, types::I64);
+            super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+            sandbox_fuel_var = Some(fuel_var);
+        }
+    }
+    let mut sandbox_emitted_blocks: HashSet<BlockId> = HashSet::new();
+
     // If this is an outlined lambda, hydrate captured locals from the closure struct.
     if let Some(meta) = func.outlined_bodies.get(&func.entry_block) {
         if meta.is_lambda && !meta.lambda_capture_local_indices.is_empty() {
@@ -925,8 +1009,52 @@ pub fn compile_function_body<M: Module>(
             let get_capture_ref = module.declare_func_in_func(get_capture_id, builder.func);
             for (idx, local_index) in meta.lambda_capture_local_indices.iter().enumerate() {
                 let idx_val = builder.ins().iconst(types::I32, idx as i64);
-                let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                let val = builder.inst_results(cap_call)[0];
+                let val = if !fam_arrays && !baremetal {
+                    let hdr_block = builder.create_block();
+                    let load_block = builder.create_block();
+                    let slow_block = builder.create_block();
+                    let done_block = builder.create_block();
+                    builder.set_cold_block(slow_block);
+                    builder.append_block_param(done_block, types::I64);
+
+                    let tag = builder.ins().band_imm(closure_param, 7);
+                    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+                    let ptr_bits = builder.ins().band_imm(closure_param, !7i64);
+                    let non_null = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ptr_bits, 4096);
+                    let ok_ptr = builder.ins().band(is_heap, non_null);
+                    builder.ins().brif(ok_ptr, hdr_block, &[], slow_block, &[]);
+
+                    builder.switch_to_block(hdr_block);
+                    builder.seal_block(hdr_block);
+                    let obj_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+                    let obj_type64 = builder.ins().uextend(types::I64, obj_type);
+                    let is_closure = builder.ins().icmp_imm(IntCC::Equal, obj_type64, 6);
+                    let cap_cnt = builder.ins().load(types::I32, MemFlags::new(), ptr_bits, 16);
+                    let cap_cnt64 = builder.ins().uextend(types::I64, cap_cnt);
+                    let in_bounds = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, cap_cnt64, idx as i64);
+                    let ok_hdr = builder.ins().band(is_closure, in_bounds);
+                    builder.ins().brif(ok_hdr, load_block, &[], slow_block, &[]);
+
+                    builder.switch_to_block(load_block);
+                    builder.seal_block(load_block);
+                    let cap_val = builder
+                        .ins()
+                        .load(types::I64, MemFlags::new(), ptr_bits, 24 + (idx as i32) * 8);
+                    builder.ins().jump(done_block, &[cap_val]);
+
+                    builder.switch_to_block(slow_block);
+                    builder.seal_block(slow_block);
+                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
+                    let slow_val = builder.inst_results(cap_call)[0];
+                    builder.ins().jump(done_block, &[slow_val]);
+
+                    builder.switch_to_block(done_block);
+                    builder.seal_block(done_block);
+                    builder.block_params(done_block)[0]
+                } else {
+                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
+                    builder.inst_results(cap_call)[0]
+                };
                 let var = if let Some(&var) = variables.get(local_index) {
                     var
                 } else if let Some(&var) = extra_variables.get(local_index) {
@@ -1145,7 +1273,32 @@ pub fn compile_function_body<M: Module>(
         }
     }
 
-    for mir_block in &func.blocks {
+    // Translate blocks in reverse post-order from the entry (unreachable blocks
+    // after, in storage order) and seal each block as soon as every predecessor
+    // has been emitted. Storage order is not flow order (a value-position
+    // `match` stores merge blocks before the nested else-chain), and sealing
+    // everything at the end makes cranelift's SSA builder resolve each
+    // cross-block use through the whole chain: quadratic, minutes for a
+    // 1100+ arm `match`. Generator/async state machines keep storage order and
+    // the final seal-all, since their dispatch blocks add extra edges.
+    let early_seal = generator_states.is_none() && async_states.is_none();
+    let translation_order: Vec<usize> = if early_seal {
+        reverse_post_order(func)
+    } else {
+        (0..func.blocks.len()).collect()
+    };
+    let mut pending_preds: HashMap<BlockId, usize> = HashMap::new();
+    if early_seal {
+        for b in &func.blocks {
+            for s in b.terminator.successors() {
+                *pending_preds.entry(s).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut sealed_early: HashSet<BlockId> = HashSet::new();
+
+    for &block_index in &translation_order {
+        let mir_block = &func.blocks[block_index];
         if generator_states.is_some() && mir_block.id == func.entry_block {
             continue;
         }
@@ -1232,15 +1385,18 @@ pub fn compile_function_body<M: Module>(
                     data_exports,
                     vtable_data_ids,
                     vtable_type_ids,
+                    vtable_trait_redirects,
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
+                    pool_worker_flag: &mut pool_worker_flag,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_yield(&mut instr_ctx, &mut builder, *value)?;
                 // Sync vreg_values → Variables after yield
@@ -1277,15 +1433,18 @@ pub fn compile_function_body<M: Module>(
                     data_exports,
                     vtable_data_ids,
                     vtable_type_ids,
+                    vtable_trait_redirects,
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
+                    pool_worker_flag: &mut pool_worker_flag,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_instruction(&mut instr_ctx, &mut builder, inst)?;
                 decode_float_call_result(&mut builder, inst, &mut vreg_values, &vreg_types);
@@ -1333,6 +1492,30 @@ pub fn compile_function_body<M: Module>(
             &vreg_types,
             &sorted_cross_block_vregs,
         );
+        // Sandboxed module: every CFG cycle contains an edge to a block that
+        // was already translated, so a tick before each such edge bounds
+        // every loop.
+        if let Some(state_addr) = sandbox_state {
+            sandbox_emitted_blocks.insert(mir_block.id);
+            if mir_block
+                .terminator
+                .successors()
+                .iter()
+                .any(|succ| sandbox_emitted_blocks.contains(succ))
+            {
+                match sandbox_fuel_var {
+                    Some(fuel_var) => super::super::jit_sandbox::emit_tick_in_register(
+                        &mut builder,
+                        sandbox_call_conv,
+                        state_addr,
+                        fuel_var,
+                    ),
+                    None => {
+                        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, false)
+                    }
+                }
+            }
+        }
         match &mir_block.terminator {
             Terminator::Return(val) => {
                 let mut mark_done = false;
@@ -1503,6 +1686,7 @@ pub fn compile_function_body<M: Module>(
                     let nil_val = builder.ins().iconst(types::I64, 3);
                     builder.ins().return_(&[nil_val]);
                 } else {
+                    super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
             }
@@ -1553,22 +1737,59 @@ pub fn compile_function_body<M: Module>(
                 });
                 let default_bl = *blocks.get(default).unwrap();
                 let mut switch = cranelift_frontend::Switch::new();
+                // Cranelift Switch entries are unsigned and must fit the
+                // discriminant's width: take a key's two's-complement bits at
+                // that width. `*k as u128` sign-extended a negative key past
+                // it, and the builder panicked (`match x: case -1: ...`).
+                let disc_bits = builder.func.dfg.value_type(disc_val).bits();
+                let key_mask = if disc_bits >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << disc_bits) - 1
+                };
+                // Arms are tried in order, so the first arm for a key wins and
+                // a later duplicate (`case 1: .. case 1: ..`) is unreachable.
+                // Setting the same entry twice panics the switch builder,
+                // which aborts the host under `panic = "abort"`. Dedupe on
+                // the masked key: distinct keys may collide at a narrow width.
+                let mut seen_keys = std::collections::HashSet::new();
                 for (k, target) in cases {
+                    let key = (*k as u128) & key_mask;
+                    if !seen_keys.insert(key) {
+                        continue;
+                    }
                     let target_bl = *blocks.get(target).unwrap();
-                    // Cranelift Switch entries are unsigned u128; cast i64 keys.
-                    switch.set_entry(*k as u128, target_bl);
+                    switch.set_entry(key, target_bl);
                 }
                 switch.emit(&mut builder, disc_val, default_bl);
             }
 
             Terminator::Unreachable => {
+                super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                 builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+            }
+        }
+
+        if early_seal {
+            for succ in mir_block.terminator.successors() {
+                if let Some(count) = pending_preds.get_mut(&succ) {
+                    *count -= 1;
+                    if *count == 0 && succ != func.entry_block {
+                        if let Some(&succ_cl) = blocks.get(&succ) {
+                            builder.seal_block(succ_cl);
+                            sealed_early.insert(succ);
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Seal all blocks after all predecessors are known
+    // Seal all remaining blocks after all predecessors are known
     for mir_block in &func.blocks {
+        if sealed_early.contains(&mir_block.id) {
+            continue;
+        }
         let cl_block = *blocks.get(&mir_block.id).unwrap();
         builder.seal_block(cl_block);
     }

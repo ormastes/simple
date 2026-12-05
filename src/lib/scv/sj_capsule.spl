@@ -37,10 +37,16 @@
 # NOTE: this file never runs a mutating jj/sj command against any repository.
 
 use app.io.mod (file_exists, file_read, file_delete, dir_create, dir_remove_all, is_dir)
+use std.sosix.host_facade.{sosix_file_atomic_write}
 use std.scv.event_coalesce.{scv_coalesce_open, scv_coalesce_add, scv_coalesce_flush_ready, scv_coalesce_atomic_save}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use std.scv.store.{scv_hash_text, scv_write_text}
 use std.scv.journal.{ScvEventBatchEntry, scv_event_batch_record_all, scv_event_batch_commit, scv_event_batch_is_committed}
+use std.scv.jj_adapter.{
+    scv_jj_snapshot as jj_adapter_snapshot,
+    scv_jj_read_change_id, scv_jj_read_commit_id,
+    scv_jj_read_operation_id, scv_jj_read_tree_id
+}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 
 fn scv_sj_capsule_version() -> text:
@@ -144,20 +150,48 @@ fn scv_jj_executor_recorded(change_id: text, commit_id: text, operation_id: text
 fn scv_jj_executor_sj_lane() -> ScvJjExecutor:
     ScvJjExecutor(mode: "sj", change_id: "", commit_id: "", operation_id: "", tree_id: "")
 
-# Step 8. Returns "pass" | "unavailable: <reason>" | "fail: <reason>".
-fn scv_jj_snapshot(ex: ScvJjExecutor) -> text:
+# Live jj executor wiring steps 8-9 through std.scv.jj_adapter (scv_jj_exec).
+# Default remains scv_jj_executor_unavailable() for unit seam tests.
+pub fn scv_jj_executor_live() -> ScvJjExecutor:
+    ScvJjExecutor(mode: "live", change_id: "", commit_id: "", operation_id: "", tree_id: "")
+
+fn _scv_jj_snapshot_in(ex: ScvJjExecutor, repo: text) -> text:
     if ex.mode == "unavailable":
         return "unavailable: no jj executor configured"
     if ex.mode == "sj":
         return "unavailable: sj raw jj does not execute jj yet (SCV-IMPL-B-02)"
+    if ex.mode == "live":
+        val res = jj_adapter_snapshot(repo)
+        if not res.executed:
+            return "unavailable: {res.stderr}"
+        if not res.ok:
+            return "fail: jj snapshot failed (exit={res.exit_code}): {res.stderr}"
+        return "pass"
     if ex.mode != "recorded":
         return "fail: unknown jj executor mode {ex.mode}"
     if ex.change_id == "" or ex.commit_id == "" or ex.operation_id == "" or ex.tree_id == "":
         return "fail: recorded executor missing backend ids"
     "pass"
 
+# Step 8. Returns "pass" | "unavailable: <reason>" | "fail: <reason>".
+fn scv_jj_snapshot(ex: ScvJjExecutor) -> text:
+    _scv_jj_snapshot_in(ex, ".")
+
+fn _scv_jj_read_live_ids(repo: text) -> text:
+    val change_id = scv_jj_read_change_id(repo, "@")
+    val commit_id = scv_jj_read_commit_id(repo, "@")
+    val operation_id = scv_jj_read_operation_id(repo)
+    val tree_id = scv_jj_read_tree_id(repo, "@")
+    if change_id == "" or commit_id == "" or operation_id == "" or tree_id == "":
+        return ""
+    "change={change_id} commit={commit_id} operation={operation_id} tree={tree_id}"
+
 # Step 9. Reads the ids the snapshot produced; empty unless step 8 passed.
 fn scv_jj_read_ids(ex: ScvJjExecutor) -> text:
+    if ex.mode == "live":
+        if _scv_jj_snapshot_in(ex, ".") != "pass":
+            return ""
+        return _scv_jj_read_live_ids(".")
     if scv_jj_snapshot(ex) != "pass":
         return ""
     "change={ex.change_id} commit={ex.commit_id} operation={ex.operation_id} tree={ex.tree_id}"
@@ -260,16 +294,12 @@ fn scv_sj_backend_map_rows(root: text) -> [text]:
             out.push(line.trim())
     out
 
-# Step 11 — publish head atomically (tmp write + rename), so a crash mid-publish
-# leaves the OLD head, never a torn one; the WAL replay then re-publishes.
-# NOTE: the seed's file_atomic_write recurses without bound inside file_rename
-# (stack overflow at depth 1000), so the head is written through scv_write_text
-# and the tmp+rename publish is a NAMED SEAM: TODO(SCV-IMPL-B-01) restore
-# tmp-write+rename once file_rename is fixed. Torn-write protection therefore
-# rests on the WAL replay path, not on rename atomicity, today.
+# Step 11 — publish head atomically (staged temp write + fsync + replace via
+# sosix_file_atomic_write), so a crash mid-publish leaves the OLD head, never
+# a torn one; the WAL replay then re-publishes.
 fn scv_sj_publish_head(root: text, txn_id: text, state: text) -> bool:
     dir_create(scv_sj_capsule_dir(root), true)
-    scv_write_text(scv_sj_head_path(root), "txn={txn_id} state={state}\n")
+    sosix_file_atomic_write(scv_sj_head_path(root), "txn={txn_id} state={state}\n")
 
 fn scv_sj_head_state(root: text) -> text:
     val p = scv_sj_head_path(root)
@@ -390,16 +420,19 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
         report = report + "release: {scv_sj_lease_release(root, holder)}\n"
         return report + "verdict: unanchored\n"
 
-    # 8 jj_snapshot (SEAM)
-    val snap = scv_jj_snapshot(ex)
+    # 8 jj_snapshot (SEAM unless live/recorded)
+    val snap = _scv_jj_snapshot_in(ex, root)
     report = report + "jj_snapshot: {snap}\n"
     if snap.starts_with("fail"):
         report = report + "jj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
         report = report + "release: {scv_sj_lease_release(root, holder)}\n"
         return report + "verdict: rejected\n"
 
-    # 9 jj_read_ids (SEAM)
-    val ids = scv_jj_read_ids(ex)
+    # 9 jj_read_ids (SEAM unless live/recorded)
+    val ids = if ex.mode == "live":
+        if snap == "pass": _scv_jj_read_live_ids(root) else: ""
+    else:
+        scv_jj_read_ids(ex)
     report = report + "jj_read_ids: {if ids == "": "unavailable" else: ids}\n"
 
     # 10 backend_map

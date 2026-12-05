@@ -36,6 +36,7 @@ use compiler.core.ast.{
     decl_get_param_names, decl_get_param_types
 }
 use compiler.core.tokens.{TOK_PLUS, TOK_GT_EQ}
+use compiler.core.ast_traversal.{flat_stmt_child_stmts}
 use compiler.common.assurance.policy_names.{normalize_profile_name}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 
@@ -179,141 +180,127 @@ fn check_loop_body(stmts: [i64], fn_name: text, iter_var: text, text_vars: [text
             continue
         val tag = stmt_get_tag(s)
 
-        # COLL001: arr = arr + [x] in loop
+        # COLL001 / COLL006 / COLL007 on a statement assignment. The parser
+        # builds `name = value` with stmt_assign_stmt: stmt_expr holds the
+        # TARGET identifier and stmt_body[0] the value -- it is not an
+        # EXPR_ASSIGN node, so the expression matchers below never see it.
+        # (COLL007 used to test the target alone here and could never fire.)
         if tag == STMT_ASSIGN:
-            val e = stmt_get_expr(s)
-            if e >= 0:
-                val assign_body = stmt_get_body(s)
-                if assign_body.len() > 0:
-                    if is_concat_assign_target_value(e, assign_body[0]):
-                        warnings.push(CollectionLintWarning(
-                            code: "COLL001",
-                            severity: "CRITICAL",
-                            message: "array concat in loop (O(n^2))",
-                            hint: "use .push() instead of arr = arr + [x]",
-                            item_name: fn_name
-                        ))
-                elif is_concat_assign_expr(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL001",
-                        severity: "CRITICAL",
-                        message: "array concat in loop (O(n^2))",
-                        hint: "use .push() instead of arr = arr + [x]",
-                        item_name: fn_name
-                    ))
-                # COLL006: str = str + x in loop (non-array RHS). A statement
-                # assignment stores the TARGET in stmt_expr and the value in
-                # stmt_body[0] (stmt_assign_stmt) -- it is not an EXPR_ASSIGN
-                # node, so the expression matcher below never saw this form.
-                if assign_body.len() > 0:
-                    if is_string_concat_target_value(e, assign_body[0], text_vars, nontext_vars):
-                        warnings.push(coll006_warning(fn_name))
-                elif is_string_concat_assign_expr(e, text_vars, nontext_vars):
-                    warnings.push(coll006_warning(fn_name))
-                # COLL007: arr = arr[0..arr.len()-1] (array rebuild to pop)
-                if is_array_rebuild_pop(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL007",
-                        severity: "HIGH",
-                        message: "array rebuild to remove last element (O(n))",
-                        hint: "use .pop() instead of rebuilding array",
-                        item_name: fn_name
-                    ))
+            val target = stmt_get_expr(s)
+            val value = assign_stmt_value(s)
+            if is_concat_assign_target_value(target, value):
+                warnings.push(coll001_warning(fn_name))
+            if is_string_concat_target_value(target, value, text_vars, nontext_vars):
+                warnings.push(coll006_warning(fn_name))
+            if is_array_rebuild_target_value(target, value):
+                warnings.push(coll007_warning(fn_name))
 
-        # Check expression statements
+        # Check expression statements. Every matcher below rejects a
+        # negative index itself, so no separate guard is needed here.
         if tag == STMT_EXPR:
             val e = stmt_get_expr(s)
-            if e >= 0:
-                # COLL001 via expression-level assign
-                if is_concat_assign_expr(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL001",
-                        severity: "CRITICAL",
-                        message: "array concat in loop (O(n^2))",
-                        hint: "use .push() instead of arr = arr + [x]",
-                        item_name: fn_name
-                    ))
-                # COLL006 via expression-level assign
-                if is_string_concat_assign_expr(e, text_vars, nontext_vars):
-                    warnings.push(coll006_warning(fn_name))
-                # COLL007 via expression-level assign
-                if is_array_rebuild_pop(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL007",
-                        severity: "HIGH",
-                        message: "array rebuild to remove last element (O(n))",
-                        hint: "use .pop() instead of rebuilding array",
-                        item_name: fn_name
-                    ))
+            # COLL001 via expression-level assign
+            if is_concat_assign_expr(e):
+                warnings.push(coll001_warning(fn_name))
+            # COLL006 via expression-level assign
+            if is_string_concat_assign_expr(e, text_vars, nontext_vars):
+                warnings.push(coll006_warning(fn_name))
+            # COLL007 via expression-level assign
+            if is_array_rebuild_pop(e):
+                warnings.push(coll007_warning(fn_name))
 
-                # COLL002: .contains() on array in loop
-                if is_contains_call(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL002",
-                        severity: "HIGH",
-                        message: ".contains() on array inside loop (O(n) per iteration)",
-                        hint: "use a Dict/Set for O(1) lookup",
-                        item_name: fn_name
-                    ))
+            # COLL002: .contains() on array in loop
+            if is_contains_call(e):
+                warnings.push(coll002_warning(fn_name))
 
-                # COLL003: .remove(0) queue drain
-                if is_remove_zero_call(e):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL003",
-                        severity: "HIGH",
-                        message: ".remove(0) in loop (O(n) shift per iteration)",
-                        hint: "use a deque or reverse + .pop()",
-                        item_name: fn_name
-                    ))
+            # COLL003: .remove(0) queue drain
+            if is_remove_zero_call(e):
+                warnings.push(CollectionLintWarning(
+                    code: "COLL003",
+                    severity: "HIGH",
+                    message: ".remove(0) in loop (O(n) shift per iteration)",
+                    hint: "use a deque or reverse + .pop()",
+                    item_name: fn_name
+                ))
 
-                # COLL004: loop-invariant method call
-                if is_loop_invariant_call(e, iter_var):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL004",
-                        severity: "MEDIUM",
-                        message: "loop-invariant method call",
-                        hint: "hoist call result to variable before loop",
-                        item_name: fn_name
-                    ))
+            # COLL004: loop-invariant method call
+            if is_loop_invariant_call(e, iter_var):
+                warnings.push(CollectionLintWarning(
+                    code: "COLL004",
+                    severity: "MEDIUM",
+                    message: "loop-invariant method call",
+                    hint: "hoist call result to variable before loop",
+                    item_name: fn_name
+                ))
 
-        # COLL002/COLL003 in if-condition context
+        # COLL002 in if-condition context
         if tag == STMT_IF:
-            val cond = stmt_get_expr(s)
-            if cond >= 0:
-                if is_contains_call(cond):
-                    warnings.push(CollectionLintWarning(
-                        code: "COLL002",
-                        severity: "HIGH",
-                        message: ".contains() on array inside loop (O(n) per iteration)",
-                        hint: "use a Dict/Set for O(1) lookup",
-                        item_name: fn_name
-                    ))
+            if is_contains_call(stmt_get_expr(s)):
+                warnings.push(coll002_warning(fn_name))
 
-        # COLL001 via val/var decl with concat
+        # COLL001 via val/var decl with concat: `var acc = acc + [x]`
         if tag == STMT_VAL_DECL or tag == STMT_VAR_DECL:
-            val init = stmt_get_expr(s)
-            if init >= 0:
-                val init_tag = expr_get_tag(init)
-                if init_tag == EXPR_BINARY:
-                    if expr_get_int(init) == TOK_PLUS:
-                        val right = expr_get_right(init)
-                        if right >= 0 and expr_get_tag(right) == EXPR_ARRAY_LIT:
-                            val assign_name = stmt_get_name(s)
-                            val left = expr_get_left(init)
-                            if left >= 0 and expr_get_tag(left) == EXPR_IDENT and expr_get_str(left) == assign_name:
-                                warnings.push(CollectionLintWarning(
-                                    code: "COLL001",
-                                    severity: "CRITICAL",
-                                    message: "array concat in loop (O(n^2))",
-                                    hint: "use .push() instead of arr = arr + [x]",
-                                    item_name: fn_name
-                                ))
+            if is_self_concat_init(stmt_get_name(s), stmt_get_expr(s)):
+                warnings.push(coll001_warning(fn_name))
+
+        # A statement one or more blocks below the loop header still runs once
+        # per iteration: descend into if / elif / else branches and plain
+        # blocks with the same loop context. `flat_stmt_child_stmts` returns
+        # the then-branch plus the else list (an elif is a nested STMT_IF in
+        # that list). Nested loops are NOT descended here: check_fn_body
+        # dispatches each of them as a loop of its own, so descending would
+        # report the same statement twice.
+        if tag == STMT_IF or tag == STMT_BLOCK:
+            val branch_warnings = check_loop_body(flat_stmt_child_stmts(s), fn_name, iter_var, text_vars, nontext_vars)
+            for w in branch_warnings:
+                warnings.push(w)
 
     warnings
 
 # ============================================================================
+# Warning constructors (one per code, so every site reports the same text)
+# ============================================================================
+
+fn coll001_warning(fn_name: text) -> CollectionLintWarning:
+    CollectionLintWarning(
+        code: "COLL001",
+        severity: "CRITICAL",
+        message: "array concat in loop (O(n^2))",
+        hint: "use .push() instead of arr = arr + [x]",
+        item_name: fn_name
+    )
+
+fn coll002_warning(fn_name: text) -> CollectionLintWarning:
+    CollectionLintWarning(
+        code: "COLL002",
+        severity: "HIGH",
+        message: ".contains() on array inside loop (O(n) per iteration)",
+        hint: "use a Dict/Set for O(1) lookup",
+        item_name: fn_name
+    )
+
+fn coll007_warning(fn_name: text) -> CollectionLintWarning:
+    CollectionLintWarning(
+        code: "COLL007",
+        severity: "HIGH",
+        message: "array rebuild to remove last element (O(n))",
+        hint: "use .pop() instead of rebuilding array",
+        item_name: fn_name
+    )
+
+# ============================================================================
 # Pattern Detectors
 # ============================================================================
+
+# COLL001 declaration form: `var acc = acc + [x]` re-declared per iteration.
+fn is_self_concat_init(name: text, init: i64) -> bool:
+    if init < 0 or expr_get_tag(init) != EXPR_BINARY or expr_get_int(init) != TOK_PLUS:
+        return false
+    val right = expr_get_right(init)
+    val left = expr_get_left(init)
+    if right < 0 or left < 0 or expr_get_tag(right) != EXPR_ARRAY_LIT or expr_get_tag(left) != EXPR_IDENT:
+        return false
+    expr_get_str(left) == name
 
 # COLL001: Detect arr = arr + [x] pattern
 fn is_concat_assign_target_value(target: i64, value: i64) -> bool:
@@ -444,6 +431,21 @@ fn is_text_valued_expr(e: i64) -> bool:
                 return true
     false
 
+# Target name of a statement assignment (`name = value`), "" when the target
+# is not a plain identifier.
+fn assign_stmt_target_name(s: i64) -> text:
+    val target = stmt_get_expr(s)
+    if target < 0 or expr_get_tag(target) != EXPR_IDENT:
+        return ""
+    expr_get_str(target)
+
+# Value of a statement assignment, -1 when absent.
+fn assign_stmt_value(s: i64) -> i64:
+    val values = stmt_get_body(s)
+    if values.len() == 0:
+        return -1
+    values[0]
+
 fn name_in_list(names: [text], target: text) -> bool:
     if target == "":
         return false
@@ -483,17 +485,12 @@ fn collect_text_var_names(stmts: [i64], seed: [text]) -> [text]:
                     names.push(declared)
 
         if tag == STMT_ASSIGN:
-            # stmt_expr holds the whole EXPR_ASSIGN node; unwrap target/value.
-            val ae = stmt_get_expr(s)
-            var assigned = stmt_get_name(s)
-            var assigned_value = ae
-            if ae >= 0 and expr_get_tag(ae) == EXPR_ASSIGN:
-                assigned_value = expr_get_right(ae)
-                val at = expr_get_left(ae)
-                if at >= 0 and expr_get_tag(at) == EXPR_IDENT:
-                    assigned = expr_get_str(at)
+            # stmt_assign_stmt: stmt_expr is the target identifier and
+            # stmt_body[0] the value (the old code read stmt_expr as a whole
+            # EXPR_ASSIGN node, so `s = "x"` never counted as text evidence).
+            val assigned = assign_stmt_target_name(s)
             if assigned != "" and not name_in_list(names, assigned):
-                if is_text_valued_expr(assigned_value):
+                if is_text_valued_expr(assign_stmt_value(s)):
                     names.push(assigned)
 
         if tag == STMT_IF or tag == STMT_BLOCK or tag == STMT_FOR or tag == STMT_WHILE:
@@ -629,21 +626,22 @@ fn is_string_concat_assign_expr(e: i64, text_vars: [text], nontext_vars: [text])
 # would be pattern-matching a shape that cannot execute. See
 # doc/08_tracking/bug/coll007_does_not_fire_on_array_rebuild_2026-07-31.md.
 fn is_array_rebuild_pop(e: i64) -> bool:
-    if e < 0:
+    if e < 0 or expr_get_tag(e) != EXPR_ASSIGN:
         return false
-    val tag = expr_get_tag(e)
+    is_array_rebuild_target_value(expr_get_left(e), expr_get_right(e))
 
-    if tag == EXPR_ASSIGN:
-        val target = expr_get_left(e)
-        val value = expr_get_right(e)
-        if target >= 0 and value >= 0:
-            if expr_get_tag(target) == EXPR_IDENT and expr_get_tag(value) == EXPR_SLICE:
-                # Check that the slice receiver matches the assign target
-                val slice_receiver = expr_get_left(value)
-                if slice_receiver >= 0 and expr_get_tag(slice_receiver) == EXPR_IDENT:
-                    if expr_get_str(slice_receiver) == expr_get_str(target):
-                        return true
-    false
+# COLL007 core, shared by the statement form (`stmt_assign_stmt`: target in
+# stmt_expr, value in stmt_body[0]) and the expression form above.
+fn is_array_rebuild_target_value(target: i64, value: i64) -> bool:
+    if target < 0 or value < 0:
+        return false
+    if expr_get_tag(target) != EXPR_IDENT or expr_get_tag(value) != EXPR_SLICE:
+        return false
+    # The slice receiver must be the assignment target itself.
+    val slice_receiver = expr_get_left(value)
+    if slice_receiver < 0 or expr_get_tag(slice_receiver) != EXPR_IDENT:
+        return false
+    expr_get_str(slice_receiver) == expr_get_str(target)
 
 # COLL008: Detect global array growth without reset or a dominating bound
 # Scans module-level var declarations + function bodies for .push() on those vars
@@ -770,9 +768,11 @@ fn find_reset_globals(stmts: [i64], globals: [text]) -> [text]:
         if s < 0:
             continue
         val tag = stmt_get_tag(s)
-        # Check for assignment: global = [] (reset to empty)
+        # Check for assignment: global = [] (reset to empty). The target is
+        # stmt_expr; stmt_name is never set for an assignment, so the old
+        # stmt_get_name read always missed the reset.
         if tag == STMT_ASSIGN:
-            val name = stmt_get_name(s)
+            val name = assign_stmt_target_name(s)
             for g in globals:
                 if g == name:
                     reset.push(name)

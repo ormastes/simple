@@ -1,0 +1,81 @@
+# Public HTTPS reads over the bounded binary transport. Callers obtain the
+# target from their registry binding or an authenticated artifact location.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_ipv4_v1, bounded_http_target_v1, bounded_http_target_validate_v1}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_BODY_LIMIT_V1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1}
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup}
+
+pub fn resolve_registry_artifact_target(endpoint: text) -> Result<BoundedHttpTargetV1, text>:
+    # This placeholder is used only to parse the URL. It is never dialed.
+    val parsed = bounded_http_target_v1(endpoint, "127.0.0.1", false)?
+    val addresses = if bounded_http_ipv4_v1(parsed.host): parsed.host else: host_dns_lookup(parsed.host)
+    if addresses == "":
+        return Err("Cannot resolve the signed artifact hostname")
+    for address in addresses.split(","):
+        if bounded_http_ipv4_v1(address):
+            return Ok(BoundedHttpTargetV1(tls: parsed.tls, host: parsed.host, port: parsed.port, address: address, path: parsed.path))
+    Err("The signed artifact hostname has no supported IPv4 address")
+
+# reason: the detached-signature selector chooses between two fixed registry wire resources
+@allow(primitive_api)
+pub fn registry_snapshot_target(base: BoundedHttpTargetV1, signature: bool) -> Result<BoundedHttpTargetV1, text>:
+    _registry_path_target(base, if signature: "snapshot.ed25519" else: "snapshot.sdn")
+
+# reason: the detached-signature selector chooses the authenticated object's fixed wire suffix
+@allow(primitive_api)
+pub fn registry_metadata_object_target(base: BoundedHttpTargetV1, digest: text,
+        signature: bool) -> Result<BoundedHttpTargetV1, text>:
+    if not sha256_lower_hex_valid(digest):
+        return Err("Registry metadata object requires an exact SHA-256 reference")
+    val suffix = if signature: ".ed25519" else: ".sdn"
+    _registry_path_target(base, "objects/sha256/" + digest + suffix)
+
+fn _registry_path_target(base: BoundedHttpTargetV1, relative: text) -> Result<BoundedHttpTargetV1, text>:
+    if not base.tls:
+        return Err("Registry metadata endpoint requires HTTPS")
+    bounded_http_target_validate_v1(base)?
+    val prefix = if base.path.ends_with("/"): base.path else: base.path + "/"
+    val target = BoundedHttpTargetV1(tls: true, host: base.host, port: base.port, address: base.address, path: prefix + relative)
+    bounded_http_target_validate_v1(target)?
+    Ok(target)
+
+# reason: timeout_ms is the bounded transport protocol's millisecond deadline input, validated by its owner
+@allow(primitive_api)
+pub fn fetch_registry_metadata_document(target: BoundedHttpTargetV1, timeout_ms: i64) -> Result<[u8], text>:
+    bounded_https_get_bytes_v1(target, "application/sdn", timeout_ms, 1048576)
+
+# reason: timeout_ms retains the bounded transport owner's millisecond wire deadline contract
+@allow(primitive_api)
+pub fn fetch_registry_metadata_signature(target: BoundedHttpTargetV1, timeout_ms: i64) -> Result<[u8], text>:
+    _fetch_registry_exact_bytes(target, 64, "application/octet-stream", timeout_ms)
+
+# reason: length is the signed snapshot's exact byte count and timeout_ms is the bounded transport deadline
+@allow(primitive_api)
+pub fn fetch_registry_policy(target: BoundedHttpTargetV1, length: i64, timeout_ms: i64) -> Result<[u8], text>:
+    if length > 1048576:
+        return Err("Registry policy exceeds its metadata byte limit")
+    _fetch_registry_exact_bytes(target, length, "application/sdn", timeout_ms)
+
+# reason: timeout_ms is the bounded transport owner's millisecond deadline input
+@allow(primitive_api)
+pub fn fetch_package_release_sidecar(target: BoundedHttpTargetV1, binding: PackageReleaseSidecarBinding,
+        timeout_ms: i64) -> Result<[u8], text>:
+    _fetch_registry_exact_bytes(target, binding.length, "application/sdn", timeout_ms)
+
+# reason: timeout_ms is the bounded transport owner's millisecond deadline input
+@allow(primitive_api)
+pub fn fetch_selected_package_archive(target: BoundedHttpTargetV1, selection: PackageArchiveSelection,
+        timeout_ms: i64) -> Result<[u8], text>:
+    _fetch_registry_exact_bytes(target, selection.artifact.length, "application/octet-stream", timeout_ms)
+
+fn _fetch_registry_exact_bytes(target: BoundedHttpTargetV1, expected_length: i64, media_type: text,
+        timeout_ms: i64) -> Result<[u8], text>:
+    if expected_length < 1 or expected_length > BOUNDED_HTTP_BODY_LIMIT_V1:
+        return Err("Registry object exceeds the bounded transport size limit or is empty")
+    val bytes = bounded_https_get_bytes_v1(target, media_type, timeout_ms, expected_length)?
+    if bytes.len() != expected_length:
+        return Err("Registry object length differs from the authenticated reference")
+    Ok(bytes)

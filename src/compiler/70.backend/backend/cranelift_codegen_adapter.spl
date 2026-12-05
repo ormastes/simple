@@ -1,6 +1,7 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
 use compiler.backend.float_literal_owner.{float_literal_scalar}
 use std.common.binary_io.{f64_to_bits, f32_to_bits}
+use std.common.text_bytes.{text_to_utf8_bytes}
 # Cranelift Codegen Adapter
 #
 # Implements the Codegen trait for the Cranelift backend.
@@ -29,7 +30,7 @@ use compiler.common.dependency.visibility.{Visibility}
 use std.nogc_sync_mut.sffi.codegen.*
 use compiler.mir.mir_instruction_support.{mir_operand_const_int}
 use compiler.backend.common.mir_inst_variant_name.{mir_instkind_variant_name}
-use compiler.backend.jit_extern_resolution.{jit_module_extern_errors, jit_callee_names, jit_refused_import_errors}
+use compiler.backend.jit_extern_resolution.{jit_module_extern_errors, jit_callee_names, jit_refused_import_errors, jit_i64_entry_error}
 use std.nogc_sync_mut.io.file_ops.{file_delete}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
@@ -48,6 +49,77 @@ fn cranelift_file_read_bytes(path: text) -> [u8]:
 
 var _cranelift_temp_seq: i64 = 0
 
+# Provider `spl_cranelift_new_aot_module_config_v2` rejects module names longer
+# than 256 bytes via `strict_abi_text(..., 256)`, and POSIX/Linux filenames are
+# limited to 255 bytes (`NAME_MAX`). Deep worktree + SCV snapshot paths easily
+# exceed both limits; bound labels deterministically with an FNV-1a digest.
+val CRANELIFT_AOT_MODULE_NAME_MAX_LEN: i64 = 200
+val CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN: i64 = 160
+val _CRANELIFT_HEX_DIGITS: text = "0123456789abcdef"
+
+fn _cranelift_fnv1a_hex16(input: text) -> text:
+    val bytes = text_to_utf8_bytes(input)
+    var hash: u64 = 14695981039346656037
+    val prime: u64 = 1099511628211
+    for b in bytes:
+        hash = (hash xor (b as u64)) * prime
+    var out = ""
+    var shift: i64 = 60
+    while shift >= 0:
+        val nibble = ((hash >> (shift as u64)) & 15) as i64
+        out = out + _CRANELIFT_HEX_DIGITS.substring(nibble, nibble + 1)
+        shift = shift - 4
+    out
+
+fn _cranelift_bound_module_label(raw_name: text, max_len: i64) -> text:
+    val clean = if raw_name == "": "module" else: raw_name
+    val utf8_bytes = text_to_utf8_bytes(clean)
+    if utf8_bytes.len() <= max_len:
+        return clean
+    val digest = _cranelift_fnv1a_hex16(clean)
+    val tail_budget = max_len - 17
+    if tail_budget <= 0:
+        return digest.substring(0, max_len)
+    var tail_bytes: [u8] = []
+    val start_idx = if utf8_bytes.len() > tail_budget: utf8_bytes.len() - tail_budget else: 0
+    var i = start_idx
+    while i < utf8_bytes.len():
+        val b = utf8_bytes[i]
+        val bi = b as i64
+        if (bi >= 48 and bi <= 57) or (bi >= 65 and bi <= 90) or (bi >= 97 and bi <= 122) or bi == 46 or bi == 45 or bi == 95:
+            tail_bytes.push(b)
+        else:
+            tail_bytes.push(95 as u8)
+        i = i + 1
+    var tail = ""
+    for tb in tail_bytes:
+        val code = tb as i64
+        tail = tail + _cranelift_ascii_char(code)
+    "{digest}_{tail}"
+
+fn _cranelift_ascii_char(code: i64) -> text:
+    if code >= 48 and code <= 57:
+        val digits = "0123456789"
+        val idx = code - 48
+        return digits.substring(idx, idx + 1)
+    if code >= 65 and code <= 90:
+        val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        val idx = code - 65
+        return upper.substring(idx, idx + 1)
+    if code >= 97 and code <= 122:
+        val lower = "abcdefghijklmnopqrstuvwxyz"
+        val idx = code - 97
+        return lower.substring(idx, idx + 1)
+    if code == 46:
+        return "."
+    if code == 45:
+        return "-"
+    "_"
+
+pub fn cranelift_aot_module_name(module_name: text) -> text:
+    """Return a non-empty Cranelift AOT module label bounded within the provider's 256-byte ABI cap."""
+    _cranelift_bound_module_label(module_name, CRANELIFT_AOT_MODULE_NAME_MAX_LEN)
+
 pub fn cranelift_sanitize_module_name(module_name: text) -> text:
     """Replace path separators in a module name so temp object filenames stay flat."""
     val clean = module_name.replace("/", "_").replace("\\", "_").replace(":", "_")
@@ -56,13 +128,32 @@ pub fn cranelift_sanitize_module_name(module_name: text) -> text:
 pub fn cranelift_temp_object_path(module_name: text) -> text:
     """Build a collision-free temporary .o path scoped to this PID, timestamp, and sequence."""
     _cranelift_temp_seq = _cranelift_temp_seq + 1
-    val safe_name = cranelift_sanitize_module_name(module_name)
+    val safe_name = _cranelift_bound_module_label(
+        cranelift_sanitize_module_name(module_name),
+        CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN)
     "{_get_temp_dir()}/simple_cranelift_{safe_name}_{getpid()}_{time_now_unix_micros()}_{_cranelift_temp_seq}.o"
+
+var _cl_trace_cached: i64 = -1
+var _cl_inst_disc_ready: bool = false
+var _cl_const_disc: i64 = 0
+var _cl_copy_disc: i64 = 0
+
+fn _cl_direct_trace_enabled() -> bool:
+    if _cl_trace_cached < 0:
+        val enabled = ((rt_env_get("SIMPLE_CRANELIFT_TRACE") ?? "") == "1") or ((rt_env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1")
+        _cl_trace_cached = if enabled: 1 else: 0
+    _cl_trace_cached == 1
+
+fn _cl_ensure_inst_discs():
+    if not _cl_inst_disc_ready:
+        _cl_const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _cl_copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _cl_inst_disc_ready = true
 
 fn cranelift_emit_and_read_object_bytes(cl_module: i64, module_name: text, log_emit: bool) -> Result<CodegenOutput, CompileError>:
     """Emit a Cranelift module to a unique temp .o path, read its bytes, and always unlink it."""
     val output_path = cranelift_temp_object_path(module_name)
-    if log_emit:
+    if log_emit and _cl_direct_trace_enabled():
         print "[cranelift-direct] emit {output_path}"
     val ok = cranelift_emit_object(cl_module, output_path)
     cranelift_free_module(cl_module)
@@ -182,10 +273,11 @@ fn cranelift_new_aot_for_request_v2(
     name: text, target: text, options: BackendCompileOptions,
     cpu: text?, features: [text]
 ) -> i64:
+    val bounded_name = cranelift_aot_module_name(name)
     if val requested_cpu = cpu:
         val expected_opt = cranelift_isa_opt_level_v2(options)
         val module = cranelift_new_aot_module_config_v2(
-            name, target, requested_cpu, expected_opt, features)
+            bounded_name, target, requested_cpu, expected_opt, features)
         if module == 0: return 0
         if cranelift_aot_opt_level_v2(module) != expected_opt:
             cranelift_free_module(module)
@@ -195,7 +287,7 @@ fn cranelift_new_aot_for_request_v2(
                 cranelift_free_module(module)
                 return 0
         return module
-    cranelift_new_aot_module(name, target)
+    cranelift_new_aot_module(bounded_name, target)
 
 fn cranelift_declare_and_compile_functions(cl_module: i64, module: MirModule,
     global_handles: Dict<i64, CraneliftGlobalBinding>, jit: bool) -> text:
@@ -203,16 +295,17 @@ fn cranelift_declare_and_compile_functions(cl_module: i64, module: MirModule,
     Returns the name of the function that failed, or "" when all compiled."""
     val functions = mir_module_functions_sorted(module)
     var func_handles: Dict<text, i64> = {}
+    val trace_direct = _cl_direct_trace_enabled()
     for func in functions:
         val emit_name = cl_function_emit_name(func.name)
-        if not jit:
+        if not jit and trace_direct:
             print "[cranelift-direct] declare {emit_name}"
         val sig = build_signature(func.signature, func.name == "main")
         val handle = cranelift_declare_function(cl_module, emit_name, sig, cranelift_function_linkage(func))
         func_handles[func.name] = handle
 
     for func in functions:
-        if not jit:
+        if not jit and trace_direct:
             print "[cranelift-direct] compile {func.name}"
         if not compile_function(cl_module, func, func_handles, global_handles, jit):
             return func.name
@@ -232,17 +325,9 @@ pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
     val refusals = jit_module_extern_errors(module)
     if refusals.len() > 0:
         return Err(refusals.join("; "))
-    var has_main = false
-    var main_params = 0
-    for func in mir_module_functions_sorted(module):
-        if func.name == "main":
-            has_main = true
-            main_params = func.signature.params.len()
-    if not has_main:
-        return Err("E-JIT-ENTRY: module {module.name} defines no main")
-    # The entry is called with no arguments and read as one i64 result.
-    if main_params != 0:
-        return Err("E-JIT-ENTRY: main of {module.name} takes {main_params} parameter(s); the JIT entry passes none")
+    val entry_error = jit_i64_entry_error(module)
+    if entry_error != "":
+        return Err(entry_error)
 
     val cl_module = cranelift_new_module(module.name, CL_TARGET_HOST)
     if cl_module == 0:
@@ -279,19 +364,23 @@ pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
 pub fn cranelift_compile_module_direct(options: BackendCompileOptions, module: MirModule,
     retained_target_triple: text? = None, retained_cpu_v2: text? = None,
     retained_features_v2: [text] = []) -> Result<CodegenOutput, CompileError>:
-    print "[cranelift-direct] start"
+    val trace_direct = _cl_direct_trace_enabled()
+    if trace_direct:
+        print "[cranelift-direct] start"
     val target_code = codegen_target_to_cl(options.target)
     if target_code < 0:
         return Err(compileerror_target_unsupported(BackendKind.Cranelift, options.target))
     val target_triple = retained_target_triple ?? backend_requested_aot_target_triple(options.target.to_text())
-    print "[cranelift-direct] target"
+    if trace_direct:
+        print "[cranelift-direct] target"
 
     val cl_module = cranelift_new_aot_for_request_v2(
         "bootstrap_main", target_triple, options, retained_cpu_v2, retained_features_v2)
     if cl_module == 0:
         return Err(compileerror_backend_error(BackendKind.Cranelift,
             "Failed to create Cranelift AOT module"))
-    print "[cranelift-direct] module"
+    if trace_direct:
+        print "[cranelift-direct] module"
 
     val global_handles = declare_module_statics(cl_module, module)
     if global_handles.has(STATICS_FAILED_KEY):
@@ -431,6 +520,14 @@ fn sig_type_to_cl(ty: MirType) -> i64:
     return cl
 
 pub fn build_signature(sig: MirSignature, is_main: bool) -> i64:
+    # Fail closed on nil signature fields instead of the unguarded-deref SEGV
+    # recorded in doc/08_tracking/bug/
+    # stage2_cranelift_direct_segv_nil_struct_fields_2026-08-24: a
+    # stage2-generated compiler can hold a MirSignature whose params or
+    # return_type read back nil at runtime, and both reads below would
+    # otherwise dereference address 0.
+    if sig == nil or sig.params == nil or sig.return_type == nil:
+        panic("compile error: E-BACKEND-CRANELIFT-NIL-SIG: function signature is nil or has nil params/return_type; refusing to build a Cranelift signature")
     val cl_sig = cranelift_new_signature(CL_CC_PLATFORM)
     for param in sig.params:
         cranelift_sig_add_param(cl_sig, sig_type_to_cl(param))
@@ -570,6 +667,208 @@ pub fn cranelift_ssa_phi_dest_ids(func: MirFunction) -> Dict<i64, bool>:
                     ()
     ids
 
+fn cranelift_mark_local_block(local_id: i64, block_id: i64, mut seen_block: Dict<i64, i64>):
+    if local_id < 0:
+        return
+    if not seen_block.has(local_id):
+        seen_block[local_id] = block_id
+    elif seen_block[local_id] != block_id:
+        seen_block[local_id] = -2
+
+fn cranelift_mark_operand_block(op: MirOperand, block_id: i64, mut seen_block: Dict<i64, i64>):
+    match op.kind:
+        case Copy(local):
+            val lv = local ?? LocalId(id: -1)
+            cranelift_mark_local_block(lv.id, block_id, seen_block)
+        case Move(local):
+            val lv = local ?? LocalId(id: -1)
+            cranelift_mark_local_block(lv.id, block_id, seen_block)
+        case _:
+            ()
+
+pub fn cranelift_address_taken_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Scan a MIR function for locals whose address escapes (Alloc/Ref) or are aggregates."""
+    var address_taken: Dict<i64, bool> = {}
+    for local in func.locals:
+        if not type_is_slot_scalar(local.type_):
+            address_taken[local.id.id] = true
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Alloc(dest, _):
+                    address_taken[dest.id] = true
+                case Ref(dest, _, place):
+                    address_taken[place.local.id] = true
+                    address_taken[dest.id] = true
+                case Aggregate(dest, _, _):
+                    address_taken[dest.id] = true
+                case _:
+                    ()
+    address_taken
+
+pub fn cranelift_promoted_scalar_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Return scalar locals eligible for intra-block SSA register promotion in value_map."""
+    val address_taken = cranelift_address_taken_locals(func)
+    var promoted: Dict<i64, bool> = {}
+    for local in func.locals:
+        if type_is_slot_scalar(local.type_) and not address_taken.has(local.id.id):
+            promoted[local.id.id] = true
+    promoted
+
+pub fn cranelift_cross_block_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Return locals accessed across more than one MIR block (requiring slot persistence)."""
+    var seen_block: Dict<i64, i64> = {}
+    val entry_block_id = if func.blocks.len() > 0: func.blocks[0].id.id else: 0
+    for local in func.locals:
+        match local.kind:
+            case Arg(_):
+                cranelift_mark_local_block(local.id.id, entry_block_id, seen_block)
+            case _:
+                ()
+    val const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+    val copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+    for block in func.blocks:
+        val bid = block.id.id
+        for inst in block.instructions:
+            val kind = inst.kind
+            if rt_enum_discriminant(kind) == const_disc:
+                val payload = rt_enum_payload(kind)
+                val dest: LocalId = rt_tuple_get(payload, 0)
+                cranelift_mark_local_block(dest.id, bid, seen_block)
+                continue
+            if rt_enum_discriminant(kind) == copy_disc:
+                val payload = rt_enum_payload(kind)
+                val dest: LocalId = rt_tuple_get(payload, 0)
+                val src: LocalId = rt_tuple_get(payload, 1)
+                cranelift_mark_local_block(dest.id, bid, seen_block)
+                cranelift_mark_local_block(src.id, bid, seen_block)
+                continue
+            match kind:
+                case Move(dest, src):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_local_block(src.id, bid, seen_block)
+                case BinOp(dest, _, left, right) | CheckedBinOp(dest, _, left, right):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(left, bid, seen_block)
+                    cranelift_mark_operand_block(right, bid, seen_block)
+                case UnaryOp(dest, _, operand):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(operand, bid, seen_block)
+                case Alloc(dest, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                case Load(dest, ptr):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                case Store(ptr, value):
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case LoadGlobal(dest, _) | GlobalAddr(dest, _, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                case StoreGlobal(_, value):
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case GetElementPtr(dest, base, indices):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                    for idx_op in indices:
+                        cranelift_mark_operand_block(idx_op, bid, seen_block)
+                case GetField(dest, base, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                case SetField(base, _, value):
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case Aggregate(dest, _, operands):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    for op in operands:
+                        cranelift_mark_operand_block(op, bid, seen_block)
+                case Cast(dest, operand, _) | Bitcast(dest, operand, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(operand, bid, seen_block)
+                case Call(dest, func_op, args):
+                    if dest.?:
+                        if val d = dest:
+                            cranelift_mark_local_block(d.id, bid, seen_block)
+                    cranelift_mark_operand_block(func_op, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case CallIndirect(dest, ptr, args, _):
+                    if dest.?:
+                        if val d = dest:
+                            cranelift_mark_local_block(d.id, bid, seen_block)
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case Intrinsic(dest, name, args):
+                    if dest.?:
+                        if val d = dest:
+                            if name == "__simple_ssa_phi":
+                                seen_block[d.id] = -2
+                            else:
+                                cranelift_mark_local_block(d.id, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case Ref(dest, _, place):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_local_block(place.local.id, bid, seen_block)
+                case DebugValue(local, _):
+                    cranelift_mark_local_block(local.id, bid, seen_block)
+                case _:
+                    ()
+        match block.terminator:
+            case Ret(value):
+                if value.?:
+                    val rv = value ?? mir_operand_const_int(0)
+                    cranelift_mark_operand_block(rv, bid, seen_block)
+            case If(cond, _, _):
+                cranelift_mark_operand_block(cond, bid, seen_block)
+            case Switch(value, _, _):
+                cranelift_mark_operand_block(value, bid, seen_block)
+            case CallTerminator(dest, func_op, args, _, _, _, _):
+                if dest.?:
+                    if val d = dest:
+                        cranelift_mark_local_block(d.id, bid, seen_block)
+                cranelift_mark_operand_block(func_op, bid, seen_block)
+                for arg in args:
+                    cranelift_mark_operand_block(arg, bid, seen_block)
+            case _:
+                ()
+    var cross_block: Dict<i64, bool> = {}
+    for local_id in seen_block.keys():
+        if seen_block[local_id] == -2:
+            cross_block[local_id] = true
+    cross_block
+
+fn cl_record_local_write(
+    ctx: i64,
+    dest_id: i64,
+    value: i64,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
+    value_map[dest_id] = value
+    if promoted_scalars.has(dest_id):
+        if cross_block_scalars.has(dest_id):
+            dirty_scalars[dest_id] = value
+        return
+    val ty = local_type(dest_id, func)
+    if slot_map.has(dest_id) and (not type_is_aggregate(ty) or type_is_runtime_handle(ty)):
+        val addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
+        cranelift_store(ctx, value, addr, 0)
+
+fn cl_flush_dirty_scalars(
+    ctx: i64,
+    slot_map: Dict<i64, i64>,
+    dirty_scalars: Dict<i64, i64>
+):
+    for local_id in dirty_scalars.keys():
+        if slot_map.has(local_id):
+            val addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+            cranelift_store(ctx, dirty_scalars[local_id], addr, 0)
+
 pub fn cranelift_local_slot_sizes(func: MirFunction) -> Dict<i64, i64>:
     # Stack-slot size per local id; compile_function allocates exactly these.
     # 8-byte floor: Bool lowers to i64 (mir_type_to_cl), so a 1-byte slot would
@@ -642,16 +941,23 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
     var value_map: Dict<i64, i64> = {}
     var slot_map: Dict<i64, i64> = {}
     var alloc_addresses: Dict<i64, i64> = {}
+    var dirty_scalars: Dict<i64, i64> = {}
 
-    # Allocate stack slots for all locals
+    val promoted_scalars = cranelift_promoted_scalar_locals(func)
+    val cross_block_scalars = cranelift_cross_block_locals(func)
+    val phi_dest_ids = cranelift_ssa_phi_dest_ids(func)
+
+    # Allocate stack slots for non-promoted or cross-block locals
     val slot_sizes = cranelift_local_slot_sizes(func)
     for slot_id in slot_sizes.keys():
+        if promoted_scalars.has(slot_id) and not cross_block_scalars.has(slot_id) and not phi_dest_ids.has(slot_id):
+            continue
         slot_map[slot_id] = cranelift_stack_slot(ctx, slot_sizes[slot_id], 8)
 
     # Switch to entry block and process
     cranelift_switch_to_block(ctx, entry_block)
 
-    # Store function params into their stack slots
+    # Record function params in value_map; cross-block scalar args flush at exit
     var param_idx = 0
     for local in func.locals:
         # (vestigial local.? gate removed: `.?` on a loop-bound plain
@@ -659,10 +965,7 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
         match local.kind:
             case Arg(index):
                 val param_val = cranelift_block_param(ctx, entry_block, index)
-                if slot_map.has(local.id.id):
-                    val addr = cranelift_stack_addr(ctx, slot_map[local.id.id], 0)
-                    cranelift_store(ctx, param_val, addr, 0)
-                value_map[local.id.id] = param_val
+                cl_record_local_write(ctx, local.id.id, param_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
                 param_idx = param_idx + 1
             case _:
                 ()
@@ -675,11 +978,12 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
         if i > 0:
             # value_map is compile-order state, not SSA across CFG edges. Keep
             # only Alloc addresses (their slot is the allocation itself); all
-            # ordinary locals reload the runtime value persisted in slot_map.
+            # cross-block locals reload from slot_map.
             var block_values: Dict<i64, i64> = {}
             for alloc_id in alloc_addresses.keys():
                 block_values[alloc_id] = alloc_addresses[alloc_id]
             value_map = block_values
+            dirty_scalars = {}
             cranelift_switch_to_block(ctx, cl_block)
 
         # Compile instructions. Keep a small adjacent-pattern window so
@@ -692,17 +996,14 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
                 val fusion = detect_gemm_add_pair(func, inst, next_inst)
                 if fusion.?:
                     val plan: GemmAddFusion = fusion.unwrap()
-                    val a = cl_translate_operand(ctx, cl_module, plan.matmul_left, value_map, slot_map, func)
-                    val b = cl_translate_operand(ctx, cl_module, plan.matmul_right, value_map, slot_map, func)
-                    val c = cl_translate_operand(ctx, cl_module, plan.addend, value_map, slot_map, func)
+                    val a = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_left, value_map, slot_map, promoted_scalars, func)
+                    val b = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_right, value_map, slot_map, promoted_scalars, func)
+                    val c = cl_translate_operand_promoted(ctx, cl_module, plan.addend, value_map, slot_map, promoted_scalars, func)
                     val result = translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_gemm_add", [a, b, c])
-                    value_map[plan.dest.id] = result
-                    if slot_map.has(plan.dest.id):
-                        val addr = cranelift_stack_addr(ctx, slot_map[plan.dest.id], 0)
-                        cranelift_store(ctx, result, addr, 0)
+                    cl_record_local_write(ctx, plan.dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
                     inst_index = inst_index + 2
                     continue
-            cl_translate_instruction(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, func)
+            cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, promoted_scalars, cross_block_scalars, dirty_scalars, func)
             inst_index = inst_index + 1
 
         for inst in block.instructions:
@@ -714,7 +1015,7 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
                     pass
 
         # Compile terminator
-        cl_translate_terminator(ctx, cl_module, block.id, block.terminator, value_map, slot_map, block_map, func)
+        cl_translate_terminator_with_promotion(ctx, cl_module, block.id, block.terminator, value_map, slot_map, block_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
     # Seal all blocks and finalize
     cranelift_seal_all_blocks(ctx)
@@ -750,65 +1051,69 @@ pub fn cl_translate_instruction(
     global_handles: Dict<i64, CraneliftGlobalBinding>,
     func: MirFunction
 ):
+    var dummy_dirty: Dict<i64, i64> = {}
+    cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, {}, {}, dummy_dirty, func)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cl_translate_instruction_with_promotion", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn cl_translate_instruction_with_promotion(
+    ctx: i64,
+    inst: MirInst,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    cl_module: i64,
+    func_handles: Dict<text, i64>,
+    global_handles: Dict<i64, CraneliftGlobalBinding>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
+    _cl_ensure_inst_discs()
     val inst_kind = inst.kind
-    val const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
-    if rt_enum_discriminant(inst_kind) == const_disc:
+    val inst_disc = rt_enum_discriminant(inst_kind)
+    if inst_disc == _cl_const_disc:
         val payload = rt_enum_payload(inst_kind)
         val dest: LocalId = rt_tuple_get(payload, 0)
         val value: MirConstValue = rt_tuple_get(payload, 1)
         val type_: MirType = rt_tuple_get(payload, 2)
         val cl_val = cl_translate_const_value(ctx, cl_module, value, type_, func.name, MirCallOrigin.Source)
-        value_map[dest.id] = cl_val
-        if slot_map.has(dest.id):
-            val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
-            cranelift_store(ctx, cl_val, addr, 0)
+        cl_record_local_write(ctx, dest.id, cl_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
         return
 
-    val copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
-    if rt_enum_discriminant(inst_kind) == copy_disc:
+    if inst_disc == _cl_copy_disc:
         val payload = rt_enum_payload(inst_kind)
         val dest: LocalId = rt_tuple_get(payload, 0)
         val src: LocalId = rt_tuple_get(payload, 1)
-        val src_val = load_local(ctx, src.id, value_map, slot_map, func)
-        value_map[dest.id] = src_val
-        if slot_map.has(dest.id) and (not type_is_aggregate(local_type(dest.id, func)) or type_is_runtime_handle(local_type(dest.id, func))):
-            val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
-            cranelift_store(ctx, src_val, addr, 0)
+        val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+        cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
         return
 
     match inst_kind:
         case Move(dest, src):
-            val src_val = load_local(ctx, src.id, value_map, slot_map, func)
-            value_map[dest.id] = src_val
-            if slot_map.has(dest.id) and (not type_is_aggregate(local_type(dest.id, func)) or type_is_runtime_handle(local_type(dest.id, func))):
-                val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
-                cranelift_store(ctx, src_val, addr, 0)
+            val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+            cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case BinOp(dest, op, left, right):
-            val a = cl_translate_operand(ctx, cl_module, left, value_map, slot_map, func)
-            val b = cl_translate_operand(ctx, cl_module, right, value_map, slot_map, func)
+            val a = cl_translate_operand_promoted(ctx, cl_module, left, value_map, slot_map, promoted_scalars, func)
+            val b = cl_translate_operand_promoted(ctx, cl_module, right, value_map, slot_map, promoted_scalars, func)
             val dest_type = local_type(dest.id, func)
             val raw_result = cl_translate_binop(ctx, cl_module, op, a, b, left, right, func, dest_type)
             val signed_result = cl_canonicalize_signed_narrow(ctx, raw_result, dest_type)
             val result = cl_canonicalize_unsigned_narrow(ctx, signed_result, dest_type)
-            value_map[dest.id] = result
-            if slot_map.has(dest.id):
-                val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
-                cranelift_store(ctx, result, addr, 0)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case CheckedBinOp(dest, op, left, right):
-            val a = cl_translate_operand(ctx, cl_module, left, value_map, slot_map, func)
-            val b = cl_translate_operand(ctx, cl_module, right, value_map, slot_map, func)
+            val a = cl_translate_operand_promoted(ctx, cl_module, left, value_map, slot_map, promoted_scalars, func)
+            val b = cl_translate_operand_promoted(ctx, cl_module, right, value_map, slot_map, promoted_scalars, func)
             val result = cl_translate_binop(ctx, cl_module, op, a, b, left, right, func, local_type(dest.id, func))
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case UnaryOp(dest, op, operand):
-            val a = cl_translate_operand(ctx, cl_module, operand, value_map, slot_map, func)
+            val a = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
             val raw_result = cl_translate_unaryop(ctx, op, a, operand, func)
             val result = cl_canonicalize_unsigned_narrow(ctx, raw_result, local_type(dest.id, func))
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Alloc(dest, type_):
             # Alloc is handled by stack slot
@@ -817,17 +1122,16 @@ pub fn cl_translate_instruction(
                 value_map[dest.id] = addr
 
         case Load(dest, ptr):
-            val addr = cl_translate_operand(ctx, cl_module, ptr, value_map, slot_map, func)
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
             # Ints/bool load as I64: the lane is uniformly i64 (see the Bool
             # note in mir_type_to_cl) — a typed sub-64 load fed i16 values
             # into i64-signature calls (probe_enum6 inst91 verifier reject).
             val result = load_uniform_i64(ctx, dest.id, addr, func)
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Store(ptr, value):
-            val addr = cl_translate_operand(ctx, cl_module, ptr, value_map, slot_map, func)
-            val val_ = cl_translate_operand(ctx, cl_module, value, value_map, slot_map, func)
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
+            val val_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
             cranelift_store(ctx, val_, addr, 0)
 
         case LoadGlobal(dest, symbol):
@@ -845,45 +1149,41 @@ pub fn cl_translate_instruction(
                         result = cranelift_uextend(ctx, CL_TYPE_I64, result)
                     case _:
                         result = cranelift_sextend(ctx, CL_TYPE_I64, result)
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case StoreGlobal(symbol, value):
             val addr = cl_global_address(ctx, cl_module, global_handles, symbol.id, "store", func)
-            val value_ = cl_translate_operand(ctx, cl_module, value, value_map, slot_map, func)
+            val value_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
             cranelift_store(ctx, value_, addr, 0)
 
         case GlobalAddr(dest, symbol, _):
             val addr = cl_global_address(ctx, cl_module, global_handles, symbol.id, "address", func)
-            value_map[dest.id] = addr
-            store_local_result(ctx, dest, addr, slot_map, func)
+            cl_record_local_write(ctx, dest.id, addr, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case GetElementPtr(dest, base, indices):
             # GEP: base + index * element_size
-            var addr = cl_translate_operand(ctx, cl_module, base, value_map, slot_map, func)
+            var addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
             for idx_op in indices:
-                val idx = cl_translate_operand(ctx, cl_module, idx_op, value_map, slot_map, func)
+                val idx = cl_translate_operand_promoted(ctx, cl_module, idx_op, value_map, slot_map, promoted_scalars, func)
                 val eight = cranelift_iconst(ctx, CL_TYPE_I64, 8)
                 val offset = cranelift_imul(ctx, idx, eight)
                 addr = cranelift_iadd(ctx, addr, offset)
-            value_map[dest.id] = addr
-            store_local_result(ctx, dest, addr, slot_map, func)
+            cl_record_local_write(ctx, dest.id, addr, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case GetField(dest, base, field):
-            val tagged_addr = cl_translate_operand(ctx, cl_module, base, value_map, slot_map, func)
+            val tagged_addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
             val addr = cranelift_band(ctx, tagged_addr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
             val offset = field * 8
             val field_addr = cranelift_iadd(ctx, addr, cranelift_iconst(ctx, CL_TYPE_I64, offset))
             # Fields sit at an 8-byte stride (offset above), so an I64 load is
             # size-safe; ints/bool load as I64 to keep the lane uniformly i64.
             val result = load_uniform_i64(ctx, dest.id, field_addr, func)
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case SetField(base, field, value):
-            val tagged_addr = cl_translate_operand(ctx, cl_module, base, value_map, slot_map, func)
+            val tagged_addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
             val addr = cranelift_band(ctx, tagged_addr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
-            val val_ = cl_translate_operand(ctx, cl_module, value, value_map, slot_map, func)
+            val val_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
             val offset = field * 8
             val field_addr = cranelift_iadd(ctx, addr, cranelift_iconst(ctx, CL_TYPE_I64, offset))
             cranelift_store(ctx, val_, field_addr, 0)
@@ -894,18 +1194,19 @@ pub fn cl_translate_instruction(
                     val capacity = cranelift_iconst(ctx, CL_TYPE_I64, operands.len())
                     val array = translate_runtime_import_call_i64(ctx, cl_module, "rt_array_new", [capacity])
                     for op in operands:
-                        val value = cl_translate_operand(ctx, cl_module, op, value_map, slot_map, func)
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
                         translate_runtime_import_call_i64(ctx, cl_module, "rt_array_push", [array, value])
                     value_map[dest.id] = array
                     if slot_map.has(dest.id):
                         val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
                         cranelift_store(ctx, array, addr, 0)
                 case Struct(_):
-                    val size = cranelift_iconst(ctx, CL_TYPE_I64, operands.len() * 8)
+                    val alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, alloc_bytes)
                     val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
                     var offset = 0
                     for op in operands:
-                        val value = cl_translate_operand(ctx, cl_module, op, value_map, slot_map, func)
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
                         cranelift_store(ctx, value, base, offset)
                         offset = offset + 8
                     val heap_tag = cranelift_iconst(ctx, CL_TYPE_I64, 1)
@@ -918,11 +1219,12 @@ pub fn cl_translate_instruction(
                     # Tuple values can escape through returns, so their storage
                     # must outlive the callee frame. Structs use the same word
                     # layout above but add a heap tag; tuples stay raw pointers.
-                    val size = cranelift_iconst(ctx, CL_TYPE_I64, operands.len() * 8)
+                    val tup_alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, tup_alloc_bytes)
                     val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
                     var offset = 0
                     for op in operands:
-                        val value = cl_translate_operand(ctx, cl_module, op, value_map, slot_map, func)
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
                         cranelift_store(ctx, value, base, offset)
                         offset = offset + 8
                     value_map[dest.id] = base
@@ -934,23 +1236,21 @@ pub fn cl_translate_instruction(
                         val base = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
                         var offset = 0
                         for op in operands:
-                            val value = cl_translate_operand(ctx, cl_module, op, value_map, slot_map, func)
+                            val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
                             cranelift_store(ctx, value, base, offset)
                             offset = offset + 8
                         value_map[dest.id] = base
 
         case Cast(dest, operand, target):
-            val src_val = cl_translate_operand(ctx, cl_module, operand, value_map, slot_map, func)
+            val src_val = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
             val result = cl_translate_cast(ctx, cl_module, src_val, operand, target, func)
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Bitcast(dest, operand, target):
-            val src_val = cl_translate_operand(ctx, cl_module, operand, value_map, slot_map, func)
+            val src_val = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
             val to_ty = mir_type_to_cl(target)
             val result = cranelift_bitcast(ctx, to_ty, src_val)
-            value_map[dest.id] = result
-            store_local_result(ctx, dest, result, slot_map, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Call(dest, func_op, args):
             var call_ret_type = MirType.i64()
@@ -958,7 +1258,7 @@ pub fn cl_translate_instruction(
             if val call_dest_l = dest:
                 call_ret_type = local_type(call_dest_l.id, func)
                 call_has_dest = true
-            val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, func_handles, func, call_ret_type, call_has_dest)
+            val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, func_handles, func, call_ret_type, call_has_dest, promoted_scalars)
             if dest.?:
                 # Inline extraction: calling a helper with a LocalId? ARGUMENT is
                 # miscompiled on the stage4 lane (callee never runs, garbage
@@ -966,20 +1266,14 @@ pub fn cl_translate_instruction(
                 var dest_id = -1
                 if val dest_id_l = dest:
                     dest_id = dest_id_l.id
-                var inline_id = -1
-                if val dest_l = dest:
-                    inline_id = dest_l.id
-                value_map[dest_id] = result
-                if slot_map.has(dest_id):
-                    val addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
-                    cranelift_store(ctx, result, addr, 0)
+                cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case CallIndirect(dest, ptr, args, sig):
-            val addr = cl_translate_operand(ctx, cl_module, ptr, value_map, slot_map, func)
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
             val cl_sig = build_signature(sig, false)
             var arg_vals: [i64] = []
             for arg in args:
-                arg_vals = arg_vals.push(cl_translate_operand(ctx, cl_module, arg, value_map, slot_map, func))
+                arg_vals = arg_vals.push(cl_translate_operand_promoted(ctx, cl_module, arg, value_map, slot_map, promoted_scalars, func))
             val result = cranelift_call_indirect(ctx, cl_sig, addr, arg_vals)
             if dest.?:
                 # Inline extraction: calling a helper with a LocalId? ARGUMENT is
@@ -988,15 +1282,12 @@ pub fn cl_translate_instruction(
                 var dest_id = -1
                 if val dest_id_l = dest:
                     dest_id = dest_id_l.id
-                value_map[dest_id] = result
-                if slot_map.has(dest_id):
-                    val dest_addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
-                    cranelift_store(ctx, result, dest_addr, 0)
+                cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Intrinsic(dest, name, args):
             if name == "bounds_check" and args.len() >= 2:
-                val index = cl_translate_operand(ctx, cl_module, args[0], value_map, slot_map, func)
-                val len = cl_translate_operand(ctx, cl_module, args[1], value_map, slot_map, func)
+                val index = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                val len = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
                 translate_runtime_import_call_i64(ctx, cl_module, "__simple_intrinsic_bounds_check", [index, len])
             elif name == "__simple_ssa_phi" and dest.?:
                 # bug #135 (opus review Finding 3) +
@@ -1037,9 +1328,9 @@ pub fn cl_translate_instruction(
                     # keep the lane uniformly i64 (see load_local).
                     value_map[dest_id] = load_uniform_i64(ctx, dest_id, addr, func)
                 elif args.len() >= 4:
-                    value_map[dest_id] = cl_translate_operand(ctx, cl_module, args[1], value_map, slot_map, func)
+                    value_map[dest_id] = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
                 elif args.len() > 0:
-                    value_map[dest_id] = cl_translate_operand(ctx, cl_module, args[0], value_map, slot_map, func)
+                    value_map[dest_id] = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
             else:
                 eprint("[cranelift] unsupported intrinsic: {name}")
                 cranelift_trap(ctx, 0)
@@ -1052,11 +1343,8 @@ pub fn cl_translate_instruction(
             # (and with the same Copy store discipline). Missing here, the
             # catch-all panicked and aborted MIR shard workers in codegen.
             # See doc/08_tracking/bug/cranelift_ref_unlowered_shard_abort_2026-10-24.md
-            val src_val = load_local(ctx, place.local.id, value_map, slot_map, func)
-            value_map[dest.id] = src_val
-            if slot_map.has(dest.id) and (not type_is_aggregate(local_type(dest.id, func)) or type_is_runtime_handle(local_type(dest.id, func))):
-                val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
-                cranelift_store(ctx, src_val, addr, 0)
+            val src_val = load_local_promoted(ctx, place.local.id, value_map, slot_map, promoted_scalars, func)
+            cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Nop:
             ()
@@ -1158,6 +1446,18 @@ fn store_phi_incomings_for_edge(
     slot_map: Dict<i64, i64>,
     func: MirFunction
 ):
+    store_phi_incomings_for_edge_promoted(ctx, cl_module, pred, target, value_map, slot_map, {}, func)
+
+fn store_phi_incomings_for_edge_promoted(
+    ctx: i64,
+    cl_module: i64,
+    pred: BlockId,
+    target: BlockId,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+):
     for block in func.blocks:
         if block.id.id == target.id:
             for inst in block.instructions:
@@ -1173,7 +1473,7 @@ fn store_phi_incomings_for_edge(
                                 phi_dest_id = phi_dest_id_l.id
                             if val incoming_op = incoming:
                                 if slot_map.has(phi_dest_id):
-                                    val val_ = cl_translate_operand(ctx, cl_module, incoming_op, value_map, slot_map, func)
+                                    val val_ = cl_translate_operand_promoted(ctx, cl_module, incoming_op, value_map, slot_map, promoted_scalars, func)
                                     val addr = cranelift_stack_addr(ctx, slot_map[phi_dest_id], 0)
                                     cranelift_store(ctx, val_, addr, 0)
                     case _:
@@ -1189,10 +1489,27 @@ pub fn cl_translate_terminator(
     block_map: Dict<i64, i64>,
     func: MirFunction
 ):
+    var dummy_dirty: Dict<i64, i64> = {}
+    cl_translate_terminator_with_promotion(ctx, cl_module, current_block, term, value_map, slot_map, block_map, {}, {}, dummy_dirty, func)
+
+fn cl_translate_terminator_with_promotion(
+    ctx: i64,
+    cl_module: i64,
+    current_block: BlockId,
+    term: MirTerminator,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
     match term:
         case Goto(target):
             if block_map.has(target.id):
-                store_phi_incomings_for_edge(ctx, cl_module, current_block, target, value_map, slot_map, func)
+                cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+                store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, target, value_map, slot_map, promoted_scalars, func)
                 cranelift_jump(ctx, block_map[target.id])
 
         case Ret(value):
@@ -1209,7 +1526,7 @@ pub fn cl_translate_terminator(
                 # extraction shape verified working on this lane.
                 val ret_fallback = mir_operand_const_int(0)
                 val ret_operand = value ?? ret_fallback
-                val ret_val = cl_translate_operand(ctx, cl_module, ret_operand, value_map, slot_map, func)
+                val ret_val = cl_translate_operand_promoted(ctx, cl_module, ret_operand, value_map, slot_map, promoted_scalars, func)
                 cranelift_return(ctx, ret_val)
             elif func.name == "main":
                 cranelift_return(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 0))
@@ -1217,20 +1534,22 @@ pub fn cl_translate_terminator(
                 cranelift_return_void(ctx)
 
         case If(cond, then_, else_):
-            val cond_val = cl_translate_operand(ctx, cl_module, cond, value_map, slot_map, func)
+            val cond_val = cl_translate_operand_promoted(ctx, cl_module, cond, value_map, slot_map, promoted_scalars, func)
+            cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
             val then_edge = cranelift_create_block(ctx)
             val else_edge = cranelift_create_block(ctx)
             cranelift_brif(ctx, cond_val, then_edge, else_edge)
             cranelift_switch_to_block(ctx, then_edge)
-            store_phi_incomings_for_edge(ctx, cl_module, current_block, then_, value_map, slot_map, func)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, then_, value_map, slot_map, promoted_scalars, func)
             cranelift_jump(ctx, block_map[then_.id])
             cranelift_switch_to_block(ctx, else_edge)
-            store_phi_incomings_for_edge(ctx, cl_module, current_block, else_, value_map, slot_map, func)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, else_, value_map, slot_map, promoted_scalars, func)
             cranelift_jump(ctx, block_map[else_.id])
 
         case Switch(value, targets, default):
             # Switch: emit chain of if-else comparisons
-            val switch_val = cl_translate_operand(ctx, cl_module, value, value_map, slot_map, func)
+            val switch_val = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
+            cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
             val default_edge = cranelift_create_block(ctx)
 
             if targets.len() == 0:
@@ -1249,17 +1568,17 @@ pub fn cl_translate_terminator(
                     if i == targets.len() - 1:
                         cranelift_brif(ctx, cmp, target_edge, default_edge)
                         cranelift_switch_to_block(ctx, target_edge)
-                        store_phi_incomings_for_edge(ctx, cl_module, current_block, case_.target, value_map, slot_map, func)
+                        store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, case_.target, value_map, slot_map, promoted_scalars, func)
                         cranelift_jump(ctx, block_map[case_.target.id])
                         cranelift_switch_to_block(ctx, default_edge)
                     else:
                         val next_test = cranelift_create_block(ctx)
                         cranelift_brif(ctx, cmp, target_edge, next_test)
                         cranelift_switch_to_block(ctx, target_edge)
-                        store_phi_incomings_for_edge(ctx, cl_module, current_block, case_.target, value_map, slot_map, func)
+                        store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, case_.target, value_map, slot_map, promoted_scalars, func)
                         cranelift_jump(ctx, block_map[case_.target.id])
                         cranelift_switch_to_block(ctx, next_test)
-            store_phi_incomings_for_edge(ctx, cl_module, current_block, default, value_map, slot_map, func)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, default, value_map, slot_map, promoted_scalars, func)
             cranelift_jump(ctx, block_map[default.id])
 
         case Unreachable:
@@ -1274,7 +1593,7 @@ pub fn cl_translate_terminator(
             if val term_dest_l = dest:
                 term_ret_type = local_type(term_dest_l.id, func)
                 term_has_dest = true
-            val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, {}, func, term_ret_type, term_has_dest)
+            val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, {}, func, term_ret_type, term_has_dest, promoted_scalars)
             if dest.?:
                 # Inline extraction: calling a helper with a LocalId? ARGUMENT is
                 # miscompiled on the stage4 lane (callee never runs, garbage
@@ -1282,12 +1601,10 @@ pub fn cl_translate_terminator(
                 var dest_id = -1
                 if val dest_id_l = dest:
                     dest_id = dest_id_l.id
-                value_map[dest_id] = result
-                if slot_map.has(dest_id):
-                    val addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
-                    cranelift_store(ctx, result, addr, 0)
+                cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
             if block_map.has(normal.id):
-                store_phi_incomings_for_edge(ctx, cl_module, current_block, normal, value_map, slot_map, func)
+                cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+                store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, normal, value_map, slot_map, promoted_scalars, func)
                 cranelift_jump(ctx, block_map[normal.id])
 
 # ============================================================================
@@ -1302,6 +1619,17 @@ fn cl_translate_operand(
     slot_map: Dict<i64, i64>,
     func: MirFunction
 ) -> i64:
+    cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, {}, func)
+
+fn cl_translate_operand_promoted(
+    ctx: i64,
+    cl_module: i64,
+    operand: MirOperand,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+) -> i64:
     # EXPLICIT returns throughout: a function that mixes explicit `return`
     # with implicit match-arm tail values loses the tail value (returns 0)
     # on the stage4 native lane — rt_print received a NULL handle through
@@ -1310,12 +1638,12 @@ fn cl_translate_operand(
         case Copy(local):
             val local_value = local ?? LocalId(id: -1)
             if local_value.id >= 0:
-                return load_local(ctx, local_value.id, value_map, slot_map, func)
+                return load_local_promoted(ctx, local_value.id, value_map, slot_map, promoted_scalars, func)
             return cranelift_iconst(ctx, CL_TYPE_I64, 0)
         case Move(local):
             val local_value = local ?? LocalId(id: -1)
             if local_value.id >= 0:
-                return load_local(ctx, local_value.id, value_map, slot_map, func)
+                return load_local_promoted(ctx, local_value.id, value_map, slot_map, promoted_scalars, func)
             return cranelift_iconst(ctx, CL_TYPE_I64, 0)
         case Const(value, type_):
             return cl_translate_const_value(ctx, cl_module, value, type_, func.name, operand.call_origin)
@@ -1338,6 +1666,16 @@ fn load_local(
     slot_map: Dict<i64, i64>,
     func: MirFunction
 ) -> i64:
+    load_local_promoted(ctx, local_id, value_map, slot_map, {}, func)
+
+fn load_local_promoted(
+    ctx: i64,
+    local_id: i64,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+) -> i64:
     val local_ty = local_type(local_id, func)
     # Runtime handles may be assigned on multiple control-flow edges. Their
     # slot contains the value selected at runtime; value_map reflects only the
@@ -1345,9 +1683,11 @@ fn load_local(
     if type_is_runtime_handle(local_ty) and slot_map.has(local_id):
         val handle_addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
         return cranelift_load(ctx, CL_TYPE_PTR, handle_addr, 0)
-    # Scalar slot preference: cross-block value_map reuse violates SSA
-    # dominance; slot loads are memory ops and dominance-free. Ints/bool
-    # load as I64 (uniform-i64 lane; typed sub-64 loads leaked i16 args).
+    # Non-address-taken scalar locals stay in value_map SSA registers within a
+    # block (value_map is reset on block entry so intra-block entries dominate).
+    if promoted_scalars.has(local_id) and value_map.has(local_id):
+        return value_map[local_id]
+    # Fallback for cross-block reads or address-taken locals: reload from slot_map.
     if type_is_slot_scalar(local_ty) and slot_map.has(local_id):
         val scalar_addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
         match local_ty.kind:
@@ -1794,12 +2134,13 @@ fn cl_translate_call(
     func_handles: Dict<text, i64>,
     func: MirFunction,
     ret_type: MirType,
-    has_ret_dest: bool
+    has_ret_dest: bool,
+    promoted_scalars: Dict<i64, bool>
 ) -> i64:
     # Build argument values
     var arg_vals: [i64] = []
     for arg in args:
-        arg_vals = arg_vals.push(cl_translate_operand(ctx, cl_module, arg, value_map, slot_map, func))
+        arg_vals = arg_vals.push(cl_translate_operand_promoted(ctx, cl_module, arg, value_map, slot_map, promoted_scalars, func))
 
     # Determine callee
     match func_op.kind:
@@ -1872,7 +2213,10 @@ fn cl_translate_call(
                         return cranelift_sextend(ctx, CL_TYPE_I64, raw_i8)
                     if (name == "cranelift_fconst" or name == "rt_cranelift_fconst") and arg_vals.len() == 3:
                         return translate_runtime_import_call_i64_i64_f64_i64(ctx, cl_module, name, arg_vals[0], arg_vals[1], arg_vals[2])
-                    if name == "rt_array_free" or name == "rt_print_str" or name == "rt_println_str" or name == "rt_eprintln_str" or (name == "rt_panic" and arg_vals.len() == 2):
+                    # rt_free is `(i64) -> ()` in the provider table (literal-bound
+                    # object release, todo 611): the i64-returning default below
+                    # is refused as E-JIT-RUNTIME-EXTERN-UNBOUND.
+                    if (name == "rt_free" and arg_vals.len() == 1) or name == "rt_array_free" or name == "rt_print_str" or name == "rt_println_str" or name == "rt_eprintln_str" or (name == "rt_panic" and arg_vals.len() == 2):
                         translate_runtime_import_call_void(ctx, cl_module, name, arg_vals)
                         return cranelift_iconst(ctx, CL_TYPE_I64, 0)
                     # rt_string_free is i64 -> i64 (1 = reclaimed, 0 = refused),
@@ -1938,7 +2282,7 @@ fn cl_translate_call(
             val lid = local_value.id
             if lid < 0:
                 return cranelift_iconst(ctx, CL_TYPE_I64, 0)
-            val addr = load_local(ctx, lid, value_map, slot_map, func)
+            val addr = load_local_promoted(ctx, lid, value_map, slot_map, promoted_scalars, func)
             val sig = cranelift_new_signature(CL_CC_PLATFORM)
             for arg in args:
                 cranelift_sig_add_param(sig, CL_TYPE_I64)
@@ -1949,7 +2293,7 @@ fn cl_translate_call(
             val mlid = local_value.id
             if mlid < 0:
                 return cranelift_iconst(ctx, CL_TYPE_I64, 0)
-            val addr = load_local(ctx, mlid, value_map, slot_map, func)
+            val addr = load_local_promoted(ctx, mlid, value_map, slot_map, promoted_scalars, func)
             val sig = cranelift_new_signature(CL_CC_PLATFORM)
             for arg in args:
                 cranelift_sig_add_param(sig, CL_TYPE_I64)

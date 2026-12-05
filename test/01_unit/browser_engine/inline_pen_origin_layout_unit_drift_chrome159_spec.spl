@@ -1,0 +1,99 @@
+"""
+## Purpose and audience
+Purpose: Pin the mid-line pen origin of a run that follows several inline
+items to Chrome's LayoutUnit (1/64 px) pen. Chrome 159 places each inline item
+at the sum of the previous items' LayoutUnit widths, so on the html catalog's
+keyboard line `<var>frame_time</var>` starts at exactly 415.375 px and its
+`i` at 469.609375 px (Range rects). The layout carried each LayoutUnit width
+as a milli-px value rounded UP (`layout_unit_ceil_milli`, up to +0.98 milli per
+item), so the error grew by about half a milli per item: Tab +1, `, ` +2,
+ArrowRight +2, `, ` +3, selected +3, `, ` +4, `frame_time` +4 (pen-origin-milli
+379), `.` +5. The stager snaps the
+origin to 1/128 px: 0.379 -> 49/128 instead of 48/128, which moves the `i` to
+the next quarter phase. On web_catalog/html.html (900x760, DPR 1, tol 8) that
+is the 40 px cluster at (469,463)-(474,474), max delta 59.
+Audience: web renderer layout (inline pen origin) maintainers.
+
+Chrome oracle (Chrome for Testing 159, Playwright chromium-1255, hardware GPU
+raster: ANGLE Vulkan, NVIDIA GB10; --force-device-scale-factor=1, viewport
+900x760; this fixture's line at left 45 px, top 0; Liberation Sans 16 px,
+`<kbd>`/`<samp>` DejaVu Sans Mono; color #172033 on white):
+
+| item         | Chrome left (px) | pen-origin-milli |
+|--------------|------------------|------------------|
+| `frame_time` | 415.375          | 375              |
+| `.`          | 495.40625        | 406              |
+
+| pixel     | Chrome 159 | before this fix |
+|-----------|------------|-----------------|
+| (470, 12) | da9961     | f0ce8c          |
+| (471, 12) | 263575     | 42264c          |
+| (472, 12) | ade3ff     | 75c0f2          |
+| (472, 5)  | 532e40     | 834939          |
+
+Tolerance: 8 levels per channel (the catalog differ's tolerance).
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-METRICS-005 - a mid-line run starts at Chrome's exact LayoutUnit pen.
+"""
+# @tag: unit, browser_engine, text, layout, chrome159
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.common.ui.draw_ir.{DrawIrCommand}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf"
+val W: i32 = 900
+val H: i32 = 40
+val TOL: i64 = 8
+
+val PAGE: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px/1.5 sans-serif;color:#172033\"><p style=\"margin:0;position:absolute;left:45px;top:0px\">Keyboard samples: <kbd>Tab</kbd>, <kbd>ArrowRight</kbd>, <samp>selected</samp>, <var>frame_time</var>.</p></body></html>"
+
+fn _origin_of(text_value: text) -> text:
+    val comp = simple_web_layout_render_html_draw_ir(PAGE, W, H)
+    for batch in comp.batches:
+        for c in batch.commands:
+            if c.kind == "text" and c.text_value == text_value:
+                for p in c.computed_style:
+                    if p.key == "pen-origin-milli":
+                        return "{c.x}+{p.value}"
+                return "{c.x}+0"
+    "missing"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+fn _near(px: [u32], x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * W + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+describe "mid-line pen origin after several inline items (Chrome 159 LayoutUnit pens)":
+    it "AC-1: `frame_time` starts at 415.375 and `.` at 495.40625":
+        if not file_exists(SANS):
+            skip("inline_pen_origin_layout_unit_drift_chrome159_spec", "no Liberation Sans Italic on this host")
+            return
+        expect(_origin_of("frame_time")).to_equal("415+375")
+        expect(_origin_of(".")).to_equal("495+406")
+
+    it "AC-2: the `i` of `frame_time` inks Chrome's quarter phase":
+        if not file_exists(SANS):
+            skip("inline_pen_origin_layout_unit_drift_chrome159_spec", "no Liberation Sans Italic on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_engine2d_backend(PAGE, W, H, "cpu_simd")
+        expect(px.len()).to_equal((W * H).to_i64())
+        step("Chrome i stem (470..472, 12): da9961 263575 ade3ff; dot (472, 5): 532e40")
+        expect(_near(px, 470, 12, 0xda9961u32)).to_equal(true)
+        expect(_near(px, 471, 12, 0x263575u32)).to_equal(true)
+        expect(_near(px, 472, 12, 0xade3ffu32)).to_equal(true)
+        expect(_near(px, 472, 5, 0x532e40u32)).to_equal(true)

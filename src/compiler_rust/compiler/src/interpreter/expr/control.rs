@@ -200,10 +200,10 @@ pub(super) fn eval_control_expr(
                 match flow {
                     // A `return` inside an if/match EXPRESSION arm must propagate out of the
                     // function, not become the expression's value. Reuse the `?`-operator
-                    // early-return channel (TryError), which is already caught at every
+                    // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
                     // function/method/lambda/class boundary. See bug
                     // interp_return_in_match_expr_swallowed_2026-06-30.
-                    Control::Return(v) => return Err(CompileError::TryError(Box::new(v))),
+                    Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
                     _ => last_val.unwrap_or(Value::Nil),
                 }
             } else {
@@ -238,7 +238,12 @@ pub(super) fn eval_control_expr(
 
             // Check pattern exhaustiveness for enums
             if let Value::Enum { enum_name, .. } = &subject_val {
-                if let Some(enum_def) = enums.get(enum_name) {
+                let enum_def_opt = enums
+                    .get(enum_name)
+                    .cloned()
+                    .or_else(|| crate::interpreter::owner_module_enum(enum_name))
+                    .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()));
+                if let Some(enum_def) = enum_def_opt {
                     let is_strong = enum_def.attributes.iter().any(|attr| attr.name == ATTR_STRONG);
 
                     // For strong enums, disallow wildcard/catch-all patterns
@@ -378,10 +383,10 @@ pub(super) fn eval_control_expr(
                                         }
                                         // A `return` inside an if/match EXPRESSION arm must propagate out of the
                                         // function, not become the expression's value. Reuse the `?`-operator
-                                        // early-return channel (TryError), which is already caught at every
+                                        // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
                                         // function/method/lambda/class boundary. See bug
                                         // interp_return_in_match_expr_swallowed_2026-06-30.
-                                        Control::Return(v) => return Err(CompileError::TryError(Box::new(v))),
+                                        Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
                                         Control::Break(..) => return Ok(Some(Value::Nil)),
                                         Control::Continue(_) => break,
                                     }
@@ -402,10 +407,10 @@ pub(super) fn eval_control_expr(
                                         }
                                         // A `return` inside an if/match EXPRESSION arm must propagate out of the
                                         // function, not become the expression's value. Reuse the `?`-operator
-                                        // early-return channel (TryError), which is already caught at every
+                                        // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
                                         // function/method/lambda/class boundary. See bug
                                         // interp_return_in_match_expr_swallowed_2026-06-30.
-                                        Control::Return(v) => return Err(CompileError::TryError(Box::new(v))),
+                                        Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
                                         Control::Break(..) => return Ok(Some(Value::Nil)),
                                         Control::Continue(_) => break,
                                     }
@@ -422,10 +427,10 @@ pub(super) fn eval_control_expr(
                         match arm_ctrl {
                             // A `return` inside an if/match EXPRESSION arm must propagate out of the
                             // function, not become the expression's value. Reuse the `?`-operator
-                            // early-return channel (TryError), which is already caught at every
+                            // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
                             // function/method/lambda/class boundary. See bug
                             // interp_return_in_match_expr_swallowed_2026-06-30.
-                            Control::Return(v) => return Err(CompileError::TryError(Box::new(v))),
+                            Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
                             Control::Break(..) => return Ok(Some(Value::Nil)),
                             Control::Continue(_) => break,
                             // exec_node already ran the statement; re-evaluating a
@@ -486,7 +491,7 @@ pub(super) fn eval_control_expr(
             let (flow, last_value) =
                 super::super::exec_unsafe_block(nodes, env, functions, classes, enums, impl_methods)?;
             match flow {
-                Control::Return(value) => Err(CompileError::TryError(Box::new(value))),
+                Control::Return(value) => Err(CompileError::ArmReturn(Box::new(value))),
                 Control::Break(value, _) => Err(CompileError::LoopBreak(value)),
                 Control::Continue(_) => Err(CompileError::LoopContinue),
                 Control::Next => Ok(Some(last_value.unwrap_or(Value::Nil))),

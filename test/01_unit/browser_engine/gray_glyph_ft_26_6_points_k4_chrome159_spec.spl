@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Purpose: Pin the outline points of a gray glyph (k = 4, one AAA sample per
+pixel) to FreeType's 26.6 grid, against Chrome 159. Chrome's glyph path comes
+from FreeType, which scales each point with FT_MulFix into 1/64 px before
+Skia reads it as an SkPath. Simple used the exact f32 product of font units
+and scale. At 16 px (64 device px) a font unit is 2 64ths, so every point,
+implied midpoints included, is on the grid; at 24 px (3 64ths) an implied
+midpoint of an odd control sum is half a 64th off; at 18 px a unit is 2.25
+64ths, a chord end can fall into the
+next quarter row and a crest or bowl edge is shaded a whole step off (the
+bold catalog headings: css-layout `Feature examples and support`, html
+`HTML semantic elements`).
+Audience: SFNT gray glyph rasterizer (`sfnt_glyf.spl` `_aaa_device_points`).
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --force-device-scale-factor=4 --window-size=300,600
+--screenshot`, 2026-12-04), Liberation Sans Bold 18 px: the page below. The
+line is 124 px off at tolerance 8 with the f32 points (seed f43f68c218e),
+4 px off with every point rounded to 1/64 px, and 0 px off once implied
+on-curve points are (control + control) / 2 in 26.6 as FreeType makes them;
+the samples are from the 124.
+"""
+
+"""
+Traceability: REQ-WEB-GRAY-GLYPH-FT-26-6-K4-001 - a gray glyph's outline points sit on FreeType's 1/64 px grid as in Chrome.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 40
+val DEV_W: i32 = 1200
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;font:bold 18px/24px sans-serif;color:#172033;background:#fff}}</style></head><body><div>Feature examples</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+fn _sample_text(px: [u32], pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val x = pts[i][0]
+        val y = pts[i][1]
+        val got = _rgb(px[y * DEV_W + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({x},{y})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Gray glyph outline points on the FreeType 26.6 grid at 4x (Chrome 159)":
+    it "AC-1: crest and bowl edges of 18 px bold text shade as Chrome's":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [
+            [405, 34], [498, 35], [91, 37], [365, 40], [328, 61], [50, 66], [52, 68],
+            [538, 69], [292, 70], [232, 71], [542, 71], [236, 72], [544, 72]
+        ]
+        val chrome: [[i32]] = [
+            [33, 42, 60], [95, 102, 115], [113, 118, 130], [134, 138, 148], [69, 76, 91],
+            [150, 154, 163], [99, 105, 118], [32, 40, 59], [23, 32, 51], [200, 202, 207],
+            [63, 70, 86], [150, 154, 163], [161, 165, 172]
+        ]
+        expect(_sample_text(px, pts, chrome, 8)).to_equal(_want_text(pts, chrome))

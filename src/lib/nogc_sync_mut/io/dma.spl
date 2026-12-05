@@ -31,7 +31,7 @@
 #   dma_free(b)
 
 use std.driver.error.{DriverError}
-use std.io.volatile_ops.{memory_barrier, load_barrier, store_barrier}
+use std.io.volatile_ops.{memory_barrier, load_barrier, store_barrier, volatile_read_u8}
 
 # Direction hint — lets the backend pick the minimal cache op per call.
 enum DmaDir:
@@ -251,8 +251,6 @@ fn rt_dma_cache_line_size__fallback() -> i64: 64
 # those drivers the same handle-level operations through this owner, so this
 # file stays the only rt_dma_* call site in the tree.
 
-extern fn rt_dma_bytes_to_array(addr: u64, len: u64) -> [u8]
-
 fn dma_raw_alloc(size: i64, dir_raw: i32) -> i64:
     """Allocate a coherent DMA region; returns an opaque handle, or < 0."""
     rt_dma_alloc(size, dir_raw)
@@ -277,9 +275,29 @@ fn dma_raw_sync_for_cpu(handle: i64, dir_raw: i32):
     """Invalidate stale CPU cache before reading device-written data."""
     rt_dma_sync_for_cpu(handle, dir_raw)
 
+val DMA_RAW_BYTES_MAX_LEN: u64 = 0x100000u64
+
+@unsafe(reason: "pre-size DMA byte array capacity so push does not reallocate under baremetal/self-hosted MIR", capabilities: [ffi])
+extern fn rt_array_new_with_cap(cap: i64) -> [u8]
+
 fn dma_raw_bytes_to_array(addr: u64, len: u64) -> [u8]:
-    """Copy len bytes out of a DMA region into an owned array."""
-    rt_dma_bytes_to_array(addr, len)
+    """Copy len bytes out of a DMA region into an owned array.
+
+    Callers on non-coherent targets must invoke dma_sync_for_cpu /
+    dma_shared_sync_device_to_cpu before reading. Returns [] on null
+    address, zero length, address wraparound, or len > 1 MiB.
+    """
+    if addr == 0u64 or len == 0u64 or len > DMA_RAW_BYTES_MAX_LEN:
+        return []
+    if addr > (0xFFFFFFFFFFFFFFFFu64 - len):
+        return []
+    load_barrier()
+    var out: [u8] = rt_array_new_with_cap(len as i64)
+    var i: u64 = 0u64
+    while i < len:
+        out.push((volatile_read_u8((addr + i) as i64) & 0xFF) as u8)
+        i = i + 1u64
+    out
 
 # --- Public API ---
 

@@ -2,22 +2,55 @@
 # Package a bootstrap compiler built outside the release matrix (FreeBSD VM,
 # Linux riscv64 cross) the same way the matrix rows do, minus MCP/test-runner.
 #
-#   sh scripts/release/package-phase1-spk.shs <version> <platform> <binary> [phase] [essentials-dir]
+#   sh scripts/release/package-phase1-spk.shs <version> <platform> <binary> [phase] [essentials-dir] [dynlibs-dir] [variant]
 #
 # essentials-dir (optional): the phase ladder's essentials/ handoff; every
 # binary in it whose STATUS line is "ok" ships in bin/, and STATUS is kept as
 # bin/ESSENTIALS so a consumer can see what is missing and why.
+# dynlibs-dir (optional): directory containing cross-compiled backend plugin
+# dynamic libraries (*.so, *.dll, *.dylib) and optional STATUS / *.sdn metadata;
+# shipped in lib/backends/ inside the SPK.
+# variant (optional): release (default, simple-bootstrap-<ver>-<platform>.spk)
+# or debug (simple-bootstrap-<ver>-<platform>-debug.spk with bin/simple-debug).
 set -eu
-version=$1 platform=$2 binary=$3 phase=${4:-1} essentials=${5:-}
-pkg="simple-bootstrap-${version}-${platform}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+version=$1 platform=$2 binary=$3 phase=${4:-1} essentials=${5:-} dynlibs=${6:-} variant=${7:-release}
+case "$variant" in
+  ''|release)
+    variant=release
+    pkg="simple-bootstrap-${version}-${platform}"
+    ;;
+  debug)
+    pkg="simple-bootstrap-${version}-${platform}-debug"
+    ;;
+  *)
+    echo "FAIL — unsupported SPK variant '$variant' (expected release or debug)" >&2
+    exit 2
+    ;;
+esac
 rm -rf "$pkg" && mkdir -p "$pkg/bin"
-case $platform in
-  windows-*|*-windows-*)
+case "$platform:$variant" in
+  windows-*:debug|*-windows-*:debug)
+    cp "$binary" "$pkg/bin/simple-debug.exe"
+    chmod +x "$pkg/bin/simple-debug.exe"
+    cmp -s "$binary" "$pkg/bin/simple-debug.exe" || { echo "FAIL — bin/simple-debug.exe does not match input binary" >&2; exit 1; }
+    printf '%s\r\n' '@echo off' 'set "SIMPLE_ASSET_ROOT=%~dp0.."' '"%~dp0simple-debug.exe" %*' > "$pkg/bin/simple.bat"
+    ;;
+  windows-*:*|*-windows-*:*)
     # Resolver looks for bin/simple.exe; never write a POSIX bin/simple wrapper
     # here — on Windows MSYS2 `> "$pkg/bin/simple"` clobbers bin/simple.exe.
     cp "$binary" "$pkg/bin/simple.exe"
     chmod +x "$pkg/bin/simple.exe"
     cmp -s "$binary" "$pkg/bin/simple.exe" || { echo "FAIL — bin/simple.exe does not match input binary" >&2; exit 1; }
+    ;;
+  *:debug)
+    cp "$binary" "$pkg/bin/simple-debug"
+    chmod +x "$pkg/bin/simple-debug"
+    printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(dirname -- "$0")' \
+      'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' 'exec "$SCRIPT_DIR/simple-debug" "$@"' > "$pkg/bin/simple"
+    chmod +x "$pkg/bin/simple"
     ;;
   *)
     cp "$binary" "$pkg/bin/simple-runtime"
@@ -28,6 +61,7 @@ case $platform in
     ;;
 esac
 echo "$phase" > "$pkg/PHASE"
+echo "$variant" > "$pkg/BUILD_VARIANT"
 if [ -n "$essentials" ] && [ -f "$essentials/STATUS" ]; then
   cp "$essentials/STATUS" "$pkg/bin/ESSENTIALS"
   sed -n 's/=ok$//p' "$essentials/STATUS" | while read -r name; do
@@ -38,8 +72,8 @@ if [ -n "$essentials" ] && [ -f "$essentials/STATUS" ]; then
 fi
 rm -rf src/compiler_rust/target   # build output; never packaged
 cp_flags=-r
-case "$platform:$(uname -s 2>/dev/null || true)" in
-  windows-*:*|*-windows-*:*|*:MINGW*|*:MSYS*|*:CYGWIN*) cp_flags=-rL ;;
+case "$platform:$(host_os 2>/dev/null || echo unknown)" in
+  windows-*:*|*-windows-*:*|*:windows) cp_flags=-rL ;;
 esac
 if [ -d tools/counterpart/sdk/c ]; then
   mkdir -p "$pkg/tools/counterpart/sdk"
@@ -48,6 +82,14 @@ fi
 for entry in lib src examples assets README.md LICENSE THIRD_PARTY_NOTICES.md; do
   [ -e "$entry" ] && cp "$cp_flags" "$entry" "$pkg/"
 done
+if [ -n "$dynlibs" ] && [ -d "$dynlibs" ]; then
+  mkdir -p "$pkg/lib/backends"
+  for dlib in "$dynlibs"/*.so "$dynlibs"/*.dll "$dynlibs"/*.dylib "$dynlibs"/*.sdn "$dynlibs"/STATUS; do
+    if [ -f "$dlib" ] && [ ! -L "$dlib" ]; then
+      cp "$dlib" "$pkg/lib/backends/"
+    fi
+  done
+fi
 # Same development-only pruning as the matrix packaging step.
 rm -rf "$pkg/src/app/vscode_extension/node_modules" "$pkg/src/app/vscode_extension/.vscode-test" "$pkg/build"
 bash scripts/check_release_payload.shs --dir "$pkg"

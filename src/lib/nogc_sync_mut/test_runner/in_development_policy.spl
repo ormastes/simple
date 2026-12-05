@@ -1,0 +1,98 @@
+# One execution-policy owner for sequential and parallel orchestration.
+# Policy receipts never replace the independently committed raw child evidence.
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions}
+use std.spec.in_development.{source_is_in_development, in_development_explicitly_targeted, InDevelopmentOutcome, classify_in_development, in_development_skip_line, in_development_unexpected_pass_line, in_development_explicit_line}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write_bytes_durable}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.perf.execution_metrics.{TerminationCause}
+
+pub struct InDevelopmentDecision:
+    adjusted: TestFileResult
+    # @allow(primitive_api) Source-tag parser observation controlling optional policy SDN presence; never assertion/pass evidence.
+    tagged: bool
+    # @allow(primitive_api) CLI explicit-file observation serialized as child_suite_policy.explicit_file.
+    explicit_file: bool
+    kind: text
+
+# reason: Source-file annotation parser boundary: bool records tag presence, not execution eligibility or pass evidence.
+@allow(primitive_api)
+pub fn file_is_in_development(file_path: text) -> bool:
+    source_is_in_development(file_read(file_path) ?? "")
+
+fn development_requested_paths(options: TestOptions) -> [text]:
+    if options.paths.len() > 0: options.paths else: [options.path]
+
+fn development_case_failure(raw: TestFileResult) -> bool:
+    # These are the existing parser's two assertion-failure protocols. An
+    # arbitrary nonempty error or a synthetic failed=1 is not case evidence.
+    if raw.failed <= 0 or raw.timed_out or raw.blocked > 0 or raw.unsupported > 0:
+        return false
+    if raw.omission_evidence.len() > 0 or raw.degraded_reason != "": return false
+    val case_protocol = raw.error.starts_with("✗") or raw.error.starts_with("test-runner: authenticated BDD assertion failure:")
+    if not case_protocol: return false
+    match raw.process_completion:
+        case Some(completion):
+            if not completion.tree_reaped or completion.timed_out or completion.cancelled or completion.signal_number != 0:
+                return false
+            if completion.exit_code < 0 or completion.exit_code > 1: return false
+        case None: pass
+    match raw.resource_usage:
+        case Some(usage):
+            if usage.termination != TerminationCause.Exited: return false
+        case None: pass
+    true
+
+fn development_neutral_result(raw: TestFileResult, expected: i64) -> TestFileResult:
+    TestFileResult(path: raw.path, passed: 0, failed: 0, skipped: expected,
+        pending: raw.pending, duration_ms: raw.duration_ms, peak_rss_kib: raw.peak_rss_kib,
+        setup_ms: raw.setup_ms, error: "", timed_out: false, cached: raw.cached,
+        in_development: expected, feature_gated: raw.feature_gated,
+        mcdc_evidence_v1: raw.mcdc_evidence_v1, mcdc_skip_reason: raw.mcdc_skip_reason,
+        degraded_reason: raw.degraded_reason, blocked: raw.blocked, unsupported: raw.unsupported,
+        omission_evidence: raw.omission_evidence, compile_ms: raw.compile_ms,
+        execution_ms: raw.execution_ms, resource_usage: raw.resource_usage,
+        resource_class: raw.resource_class, cohort_id: raw.cohort_id,
+        budget_status: raw.budget_status, anomaly_status: raw.anomaly_status,
+        process_completion: raw.process_completion, trace_case_events_sdn: raw.trace_case_events_sdn)
+
+pub fn in_development_decision(file_path: text, options: TestOptions, raw: TestFileResult) -> InDevelopmentDecision:
+    if not file_is_in_development(file_path):
+        return InDevelopmentDecision(adjusted: raw, tagged: false, explicit_file: false, kind: "not-in-development")
+    val explicit = in_development_explicitly_targeted(file_path, options.path_explicit, development_requested_paths(options))
+    val outcome = classify_in_development(true, explicit, raw.failed, raw.passed, raw.timed_out or raw.error != "")
+    match outcome:
+        case InDevelopmentOutcome.ExplicitRun:
+            print in_development_explicit_line(file_path)
+            InDevelopmentDecision(adjusted: raw, tagged: true, explicit_file: true, kind: "explicit-honest")
+        case InDevelopmentOutcome.ExpectedFailure:
+            # The coarse classifier is not permission to hide setup, missing
+            # BDD, ABI, resource, crash, timeout, or empty-execution failures.
+            if not development_case_failure(raw):
+                return InDevelopmentDecision(adjusted: raw, tagged: true, explicit_file: false, kind: "infrastructure-or-unverified-not-neutralized")
+            print in_development_skip_line(file_path, raw.failed)
+            InDevelopmentDecision(adjusted: development_neutral_result(raw, raw.failed), tagged: true, explicit_file: false, kind: "expected-case-failure-neutralized")
+        case InDevelopmentOutcome.UnexpectedPass:
+            print in_development_unexpected_pass_line(file_path, raw.passed)
+            InDevelopmentDecision(adjusted: raw, tagged: true, explicit_file: false, kind: "unexpected-pass")
+        case InDevelopmentOutcome.NotInDevelopment:
+            InDevelopmentDecision(adjusted: raw, tagged: true, explicit_file: false, kind: "not-adjusted")
+
+pub fn in_development_adjust(file_path: text, options: TestOptions, raw: TestFileResult) -> TestFileResult:
+    in_development_decision(file_path, options, raw).adjusted
+
+fn development_policy_quote(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
+
+# reason: SDN policy publication boundary: integer inventory index links raw evidence; bool reports durable publication only.
+@allow(primitive_api)
+pub fn persist_in_development_policy(directory: text, index: i64, decision: InDevelopmentDecision) -> bool:
+    if not decision.tagged: return true
+    if directory == "" or index < 0: return false
+    val adjusted = decision.adjusted
+    val lines: [text] = ["child_suite_policy {", "  schema_version 1",
+        "  role \"verdict-only-not-execution-proof\"", "  raw_receipt \"{index}.sdn\"",
+        "  inventory_index {index}", "  path {development_policy_quote(adjusted.path)}",
+        "  explicit_file {decision.explicit_file}", "  decision {development_policy_quote(decision.kind)}",
+        "  passed {adjusted.passed}", "  failed {adjusted.failed}", "  skipped {adjusted.skipped}",
+        "  in_development {adjusted.in_development}", "  error {development_policy_quote(adjusted.error)}", "}"]
+    file_atomic_write_bytes_durable(directory + "/{index}.policy.sdn", text_to_utf8_bytes(lines.join("\n") + "\n"))

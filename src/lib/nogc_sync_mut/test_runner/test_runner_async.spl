@@ -6,13 +6,17 @@
 use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text_at, file_size, file_delete, file_exists}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.io.sysinfo_ops.{cpu_count}
-use std.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
-use std.test_runner.test_executor_parsing.{find_simple_binary, build_child_args, make_result_from_output, make_result_from_structured_evidence}
-use std.test_runner.test_runner_fork.{run_test_file_fork}
-use std.test_runner.child_diagnostics.{native_cleanup_diagnostic}
-use std.test_runner.runner_lifecycle.{spawn_tracked_test_process, wait_tracked_process, poll_tracked_process, cleanup_all_children}
-use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn}
+use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.test_runner.collected_receipts.{begin_collected_receipts, persist_collected_result}
+use std.nogc_sync_mut.test_runner.in_development_policy.{in_development_decision, persist_in_development_policy}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary, build_child_args, make_result_from_output, make_result_from_structured_evidence}
+use std.nogc_sync_mut.test_runner.test_runner_fork.{run_test_file_fork}
+use std.nogc_sync_mut.test_runner.child_diagnostics.{native_cleanup_diagnostic}
+use std.nogc_sync_mut.test_runner.runner_lifecycle.{spawn_tracked_test_process, wait_tracked_process, poll_tracked_process, cleanup_all_children}
+use std.nogc_sync_mut.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.signal_handlers.{install_signal_handlers}
 use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending}
 use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers, proc_slot_active, proc_slot_max}
@@ -47,9 +51,9 @@ struct ScheduledAsyncTestResultV1:
 
 val _TEST_EXECUTION_HOST_V1 = "test-workers"
 
-val _WAIT_POLL_INITIAL_MS = 10
-val _WAIT_POLL_MEDIUM_MS = 50
-val _WAIT_POLL_MAX_MS = 100
+val _WAIT_POLL_INITIAL_MS = 1
+val _WAIT_POLL_MEDIUM_MS = 5
+val _WAIT_POLL_MAX_MS = 25
 var _runner_signal_handlers_installed: bool = false
 var _temp_file_sequence: i64 = 0
 
@@ -129,10 +133,14 @@ fn read_bounded_temp_output(path: text) -> Result<text, text>:
 
 fn _wait_poll_sleep_ms(poll_iteration: i64) -> i64:
     """Adaptive backoff for process polling."""
-    if poll_iteration >= 50:
+    if poll_iteration >= 30:
         return _WAIT_POLL_MAX_MS
     if poll_iteration >= 10:
+        return 10
+    if poll_iteration >= 3:
         return _WAIT_POLL_MEDIUM_MS
+    if poll_iteration >= 1:
+        return 2
     _WAIT_POLL_INITIAL_MS
 
 # ============================================================================
@@ -194,7 +202,7 @@ fn spawn_async_test(file_path: text, options: TestOptions, inventory_index: i64 
 # Result Collection
 # ============================================================================
 
-fn collect_async_result(run: AsyncTestRun, observed_exit_code: i64, deadline_expired: bool = false) -> TestFileResult:
+fn collect_async_result(run: AsyncTestRun, observed_exit_code: i64, deadline_expired: bool = false, defer_cleanup: bool = false) -> TestFileResult:
     var result = _collect_async_result_output(run, observed_exit_code, deadline_expired)
     var child_reaped = run.pid <= 0
     if sosix_test_has_owned_completion(run.pid):
@@ -207,7 +215,7 @@ fn collect_async_result(run: AsyncTestRun, observed_exit_code: i64, deadline_exp
         child_reaped = not process_is_running(run.pid)
     # Preserve evidence while cleanup is unresolved. The structured parser owns
     # valid trace-sidecar cleanup and retains malformed trace diagnostics.
-    if child_reaped:
+    if child_reaped and not defer_cleanup:
         cleanup_temp_files(run.stdout_file, run.stderr_file)
         if run.evidence_file != "":
             cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
@@ -267,7 +275,7 @@ fn _collect_async_result_output(run: AsyncTestRun, observed_exit_code: i64, dead
             pending: 0,
             duration_ms: duration_ms,
             setup_ms: 0,
-            error: "TIMEOUT after {run.timeout_ms / 1000}s",
+            error: "TIMEOUT: after {run.timeout_ms / 1000}s",
             timed_out: true,
             cached: false
         )
@@ -312,12 +320,14 @@ fn spawn_fork_test(file_path: text, options: TestOptions) -> TestFileResult:
 # ============================================================================
 
 fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
-        run: AsyncTestRun, observed_exit_code: i64,
-        deadline_expired: bool = false) -> ScheduledAsyncTestResultV1:
-    var result = collect_async_result(run, observed_exit_code, deadline_expired)
+        run: AsyncTestRun, observed_exit_code: i64, options: TestOptions,
+        deadline_expired: bool = false, receipt_directory: text = "") -> ScheduledAsyncTestResultV1:
+    var result = collect_async_result(run, observed_exit_code, deadline_expired, true)
     var next = schedule
     # A quarantined cleanup must not release a reservation or admit siblings.
     if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
+        if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
+            result.error = "RECEIPT-PERSISTENCE-FAILED: quarantined child captures retained\n" + result.error
         return ScheduledAsyncTestResultV1(schedule: next, result: result)
     if run.pid <= 0:
         # No child was acquired. This is a reservation rollback, never a reap.
@@ -340,7 +350,23 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
     if next.error != "":
         result = _parallel_admission_failure(run.file_path,
             "SHARED-SCHEDULER-FAILED: " + next.error, result.duration_ms)
-    ScheduledAsyncTestResultV1(schedule: next, result: result)
+    # Validate ownership first, then durably commit this one child, then clean
+    # verified captures. A failed write keeps evidence and closes admission.
+    if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
+        result.error = "RECEIPT-PERSISTENCE-FAILED: child captures retained\n" + result.error
+        return ScheduledAsyncTestResultV1(schedule: next, result: result)
+    # The raw native result is already committed. Adjustment affects only the
+    # suite verdict, with a separate receipt linking back to that raw evidence.
+    val raw_cleanup_eligible = next.error == "" and result.is_ok()
+    val policy = in_development_decision(run.file_path, options, result)
+    if not persist_in_development_policy(receipt_directory, run.inventory_index, policy):
+        result.error = "RECEIPT-PERSISTENCE-FAILED: suite policy uncommitted; captures retained\n" + result.error
+        return ScheduledAsyncTestResultV1(schedule: next, result: result)
+    if raw_cleanup_eligible:
+        cleanup_temp_files(run.stdout_file, run.stderr_file)
+        if run.evidence_file != "":
+            cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
+    ScheduledAsyncTestResultV1(schedule: next, result: policy.adjusted)
 
 fn run_tests_parallel_with_monitoring(
     files: [text],
@@ -367,6 +393,26 @@ fn run_tests_parallel_with_monitoring(
             unsupported_results.push(_parallel_admission_failure(file,
                 "worker-memory RSS sampling unsupported on this host", 0))
         return unsupported_results
+    if files.len() == 0:
+        return []
+    # Create resource governor first so max_workers <= 0 (auto) resolves dynamically
+    # instead of starving at 0 slots before receipts/slot-pool setup.
+    var gov = governor_create(options.resource_limit_pct)
+    val base_worker_mb: i64 = 512
+    var resolved_max_workers = max_workers
+    if resolved_max_workers <= 0:
+        resolved_max_workers = governor_effective_max_workers(gov, 0,
+            options.cpu_threshold, options.mem_threshold, 1, base_worker_mb)
+    if resolved_max_workers < 1:
+        resolved_max_workers = 1
+    var receipt_directory = ""
+    match begin_collected_receipts(files, options, resolved_max_workers, find_simple_binary()):
+        case Ok(directory): receipt_directory = directory
+        case Err(reason):
+            var receipt_failures: [TestFileResult] = []
+            for file in files:
+                receipt_failures.push(_parallel_admission_failure(file, "RECEIPT-PERSISTENCE-FAILED: " + reason, 0))
+            return receipt_failures
     var results: [TestFileResult?] = []
     var statuses: [text] = []
     var host_ids: [text] = []
@@ -390,8 +436,8 @@ fn run_tests_parallel_with_monitoring(
     # Subprocess parallelism with N workers is faster than sequential fork
     # even with the per-test startup overhead.
 
-    if options.max_workers > 0:
-        proc_slot_configure_requested_workers(max_workers)
+    if resolved_max_workers > 0:
+        proc_slot_configure_requested_workers(resolved_max_workers)
     # Windows resource probes themselves need process admission. Do not enter
     # those synchronous probes while another owner holds every slot.
     while proc_slot_active() >= proc_slot_max():
@@ -404,16 +450,14 @@ fn run_tests_parallel_with_monitoring(
         thread_sleep(_wait_poll_sleep_ms(poll_iteration))
         poll_iteration = poll_iteration + 1
 
-    # Create resource governor (default 75%, overridable via options)
-    var gov = governor_create(options.resource_limit_pct)
-    if options.max_workers > 0:
-        gov.max_cpu_cores = max_workers
-        proc_slot_configure_requested_workers(max_workers)
+    gov.max_cpu_cores = resolved_max_workers
+    var dynamic_max_workers = resolved_max_workers
+    var gov_next_probe_us: i64 = 0
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     val worker_budget_kib = options.worker_memory_mb * 1024
     var memory_charged_kib = 0
-    var memory_reserve_kib = if max_workers > 0: (worker_budget_kib + max_workers - 1) / max_workers else: worker_budget_kib
+    var memory_reserve_kib = if resolved_max_workers > 0: (worker_budget_kib + resolved_max_workers - 1) / resolved_max_workers else: worker_budget_kib
     var memory_next_sample = 0
     var memory_known = true
     if worker_budget_kib > 0:
@@ -424,10 +468,19 @@ fn run_tests_parallel_with_monitoring(
         if schedule.error != "":
             admission_blocked = true
             admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
+        # Dynamically adapt worker ceiling every ~2s to live host CPU, MemAvailable, cgroup, and host config.
+        val probe_now_us = time_now_unix_micros()
+        if probe_now_us >= gov_next_probe_us and schedule.next_pending < files.len():
+            dynamic_max_workers = governor_effective_max_workers(gov, resolved_max_workers,
+                options.cpu_threshold, options.mem_threshold, 1, base_worker_mb)
+            if dynamic_max_workers < 1:
+                dynamic_max_workers = 1
+            gov.max_cpu_cores = dynamic_max_workers
+            gov_next_probe_us = probe_now_us + 2000000
         # Refresh only when a dispatch slot exists. Never block collection on a
         # synchronous observer when the process owner has no spare slot.
         val memory_now = time_now_unix_micros()
-        if not admission_blocked and worker_budget_kib > 0 and schedule.next_pending < files.len() and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
+        if not admission_blocked and worker_budget_kib > 0 and schedule.next_pending < files.len() and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
             var worker_roots: [i64] = []
             for run in active_runs: worker_roots.push(run.pid)
             val charges = sample_worker_memory(worker_roots, memory_reserve_kib)
@@ -440,15 +493,19 @@ fn run_tests_parallel_with_monitoring(
             if options.verbose:
                 print "  [parallel] Worker RSS sample: roots={worker_roots.len()} known={memory_known} charged_kib={memory_charged_kib} reserve_kib={memory_reserve_kib}"
             memory_next_sample = time_now_unix_micros() + WORKER_MEMORY_SAMPLE_INTERVAL_US
-        # Spawn new tests (respecting both max_workers and resource governor)
-        while not admission_blocked and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < max_workers and schedule.next_pending < files.len():
-            if proc_slot_active() >= proc_slot_max(): break
-            # Check resource governor before spawning
-            if not governor_can_spawn(gov, active_runs.len()):
-                break
+        # Spawn new tests (respecting dynamic_max_workers and resource governor)
+        while not admission_blocked and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and schedule.next_pending < files.len():
+            # Never starve the very first worker (active_runs.len() == 0): system
+            # load/memory thresholds or transient slot saturation only throttle
+            # launching additional concurrent workers once at least 1 is active.
+            if active_runs.len() > 0:
+                if proc_slot_active() >= proc_slot_max(): break
+                # Check resource governor before spawning
+                if not governor_can_spawn(gov, active_runs.len()):
+                    break
 
-            if worker_budget_kib > 0 and (not memory_known or not worker_memory_can_spawn(worker_budget_kib, memory_charged_kib, memory_reserve_kib)):
-                break
+                if worker_budget_kib > 0 and (not memory_known or not worker_memory_can_spawn(worker_budget_kib, memory_charged_kib, memory_reserve_kib)):
+                    break
             val selected = task_execution_ready_v1(schedule, eligible, 1)
             if selected.error != "":
                 admission_blocked = true
@@ -458,7 +515,7 @@ fn run_tests_parallel_with_monitoring(
             val index = selected.indices[0]
             val file_path = files[index]
             schedule = task_execution_dispatch_v1(schedule, index,
-                _TEST_EXECUTION_HOST_V1, max_workers)
+                _TEST_EXECUTION_HOST_V1, dynamic_max_workers)
             if schedule.error != "":
                 admission_blocked = true
                 admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
@@ -475,6 +532,7 @@ fn run_tests_parallel_with_monitoring(
                 break
             active_runs.push(run)
             memory_charged_kib = memory_charged_kib + memory_reserve_kib
+            poll_iteration = 0
 
         # Check for timeouts and completions
         var new_runs: [AsyncTestRun] = []
@@ -486,22 +544,24 @@ fn run_tests_parallel_with_monitoring(
             # not a timeout.  Only still-pending work can expire.
             val exit_code = poll_tracked_process(run.pid)
             if exit_code != -2:
-                val completed = _collect_scheduled_async_result_v1(schedule, run, exit_code)
+                val completed = _collect_scheduled_async_result_v1(schedule, run, exit_code, options, receipt_directory: receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
-                if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
+                if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
                     admission_blocked = true
+                    admission_reason = result.error
                 results[run.inventory_index] = Some(result)
                 had_completion = true
                 continue
 
             val elapsed_ms = (current_time - run.start_time) / 1000
             if elapsed_ms > run.timeout_ms:
-                val completed = _collect_scheduled_async_result_v1(schedule, run, -2, true)
+                val completed = _collect_scheduled_async_result_v1(schedule, run, -2, options, true, receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
-                if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
+                if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
                     admission_blocked = true
+                    admission_reason = result.error
                 results[run.inventory_index] = Some(result)
                 had_completion = true
             else:
@@ -556,10 +616,13 @@ fn _parallel_admission_failure(file: text, reason: text, duration_ms: i64) -> Te
 
 fn get_cpu_count() -> i64:
     """
-    Detect number of CPU cores on Linux, macOS, FreeBSD, and Windows.
+    Detect number of effective CPU cores respecting cgroup quota.
 
     Returns: CPU count, or 4 if detection fails
     """
+    val cap = host_capacity_probe_v1()
+    if cap.cpus > 0:
+        return host_capacity_effective_cpus_v1(cap)
     val count = cpu_count()
     if count > 0: count else: 4
 

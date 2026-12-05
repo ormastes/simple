@@ -1,0 +1,913 @@
+"""Apple Metal execution port for the browser structural layout slice.
+
+Mirrors `cuda_execution_port.spl` with exact 52-byte input / 20-byte box /
+28-byte overflow layout ABI parity, SOSIX `ProcessingBinding` / `ProcessingTicket`
+tracking, `ProcessingBackendArtifact` validation BEFORE `metal_sffi_compile_shader`,
+and L0-L5 fallback / quarantine safety.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_WEB_LAYOUT_ABSOLUTE_ENTRY,
+    METAL_WEB_LAYOUT_KERNEL_ENTRY,
+    METAL_WEB_LAYOUT_OVERFLOW_ENTRY,
+    METAL_WEB_LAYOUT_SEMANTIC_KEY,
+    MetalOffloadDomain,
+    MetalOffloadProfile,
+    MetalOffloadReceipt,
+    MetalPlacementOrigin,
+    metal_offload_admit,
+    metal_offload_artifact,
+    metal_offload_default_binding,
+    metal_offload_make_ticket,
+    metal_offload_observe_ticket,
+    metal_offload_quarantine_release_safe,
+    metal_offload_receipt_new,
+    metal_offload_validate_kernel_artifact
+}
+use std.common.processing.backend_contract.{ProcessingBackendArtifact}
+use std.common.structural.layout.{
+    LAYOUT_LENGTH_AUTO,
+    LAYOUT_LENGTH_PX,
+    LAYOUT_OVERFLOW_AUTO,
+    LAYOUT_OVERFLOW_SCROLL,
+    LAYOUT_OVERFLOW_VISIBLE,
+    LAYOUT_POSITION_ABSOLUTE,
+    LAYOUT_POSITION_STATIC,
+    LayoutBox,
+    LayoutExecutionPort,
+    LayoutExecutionProof,
+    LayoutExecutionRequest,
+    LayoutFragment,
+    LayoutIterationResult,
+    LayoutLength,
+    LayoutLineBox,
+    LayoutNodeInput,
+    LayoutOverflow,
+    layout_box,
+    layout_fragment,
+    layout_overflow
+}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    metal_buffer_download_ptr,
+    metal_buffer_upload_ptr,
+    metal_set_bytes_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    metal_encode_finish_and_destroy,
+    metal_raw_alloc,
+    metal_raw_free,
+    metal_raw_read_i32,
+    metal_raw_write_i32,
+    metal_raw_write_u32s,
+    metal_wait_or_quarantine
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_dispatch_compute,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer
+}
+
+pub val WEB_METAL_LAYOUT_BLOCK_SIZE: i64 = 64
+pub val WEB_METAL_LAYOUT_INPUT_WORDS: i64 = 13
+pub val WEB_METAL_LAYOUT_OUTPUT_WORDS: i64 = 5
+pub val WEB_METAL_LAYOUT_OVERFLOW_WORDS: i64 = 7
+
+pub class MetalLayoutExecutionPort:
+    oracle_boxes: [LayoutBox]
+    profile: MetalOffloadProfile
+    binding: ProcessingBinding
+    artifact: ProcessingBackendArtifact
+
+pub struct MetalLayoutExecutionWithReceipt:
+    result: LayoutIterationResult
+    receipt: MetalOffloadReceipt
+
+# @allow(primitive_api): embedded MSL structural box layout kernel source text
+pub fn web_metal_layout_msl_source() -> text:
+    "#include <metal_stdlib>\n" +
+    "using namespace metal;\n" +
+    "kernel void web_layout_boxes(\n" +
+    "    device const uint* input [[buffer(0)]],\n" +
+    "    device const uint* tracks [[buffer(1)]],\n" +
+    "    device uint* output [[buffer(2)]],\n" +
+    "    constant uint& count [[buffer(3)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid >= count) { return; }\n" +
+    "    uint base = gid * 13u;\n" +
+    "    uint node_id = input[base];\n" +
+    "    uint parent_id = input[base + 1u];\n" +
+    "    uint profile_code = input[base + 2u];\n" +
+    "    int x = 0;\n" +
+    "    int y = 0;\n" +
+    "    int w = as_type<int>(input[base + 3u]);\n" +
+    "    int h = as_type<int>(input[base + 4u]);\n" +
+    "    if (parent_id != 0u) {\n" +
+    "        if (profile_code == 4u) {\n" +
+    "            uint col_track_start = input[base + 5u];\n" +
+    "            uint row_track_start = input[base + 7u];\n" +
+    "            uint col_start = input[base + 9u];\n" +
+    "            uint col_span = input[base + 10u];\n" +
+    "            uint row_start = input[base + 11u];\n" +
+    "            uint row_span = input[base + 12u];\n" +
+    "            w = 0;\n" +
+    "            h = 0;\n" +
+    "            for (uint i = 0u; i < col_start; ++i) { x += as_type<int>(tracks[col_track_start + i]); }\n" +
+    "            for (uint i = 0u; i < col_span; ++i) { w += as_type<int>(tracks[col_track_start + col_start + i]); }\n" +
+    "            for (uint i = 0u; i < row_start; ++i) { y += as_type<int>(tracks[row_track_start + i]); }\n" +
+    "            for (uint i = 0u; i < row_span; ++i) { h += as_type<int>(tracks[row_track_start + row_start + i]); }\n" +
+    "        } else {\n" +
+    "            for (uint j = 0u; j < gid; ++j) {\n" +
+    "                uint jbase = j * 13u;\n" +
+    "                if (input[jbase + 1u] == parent_id) {\n" +
+    "                    if (profile_code == 2u) { x += as_type<int>(input[jbase + 3u]); }\n" +
+    "                    else { y += as_type<int>(input[jbase + 4u]); }\n" +
+    "                }\n" +
+    "            }\n" +
+    "        }\n" +
+    "    }\n" +
+    "    uint obase = gid * 5u;\n" +
+    "    output[obase] = node_id;\n" +
+    "    output[obase + 1u] = as_type<uint>(x);\n" +
+    "    output[obase + 2u] = as_type<uint>(y);\n" +
+    "    output[obase + 3u] = as_type<uint>(w);\n" +
+    "    output[obase + 4u] = as_type<uint>(h);\n" +
+    "}\n" +
+    "kernel void web_layout_absolute(\n" +
+    "    device const uint* input [[buffer(0)]],\n" +
+    "    device uint* output [[buffer(1)]],\n" +
+    "    constant uint& count [[buffer(2)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid >= count) { return; }\n" +
+    "    uint base = gid * 13u;\n" +
+    "    if (input[base + 2u] != 5u) { return; }\n" +
+    "    uint parent_id = input[base + 1u];\n" +
+    "    if (parent_id == 0u) { return; }\n" +
+    "    uint p_idx = count;\n" +
+    "    for (uint i = 0u; i < count; ++i) {\n" +
+    "        if (input[i * 13u] == parent_id) { p_idx = i; break; }\n" +
+    "    }\n" +
+    "    if (p_idx >= count) { return; }\n" +
+    "    uint pbase = p_idx * 5u;\n" +
+    "    int px = as_type<int>(output[pbase + 1u]);\n" +
+    "    int py = as_type<int>(output[pbase + 2u]);\n" +
+    "    int pw = as_type<int>(output[pbase + 3u]);\n" +
+    "    int ph = as_type<int>(output[pbase + 4u]);\n" +
+    "    int cw = as_type<int>(input[base + 3u]);\n" +
+    "    int ch = as_type<int>(input[base + 4u]);\n" +
+    "    int lval = as_type<int>(input[base + 5u]);\n" +
+    "    int tval = as_type<int>(input[base + 7u]);\n" +
+    "    int rval = as_type<int>(input[base + 9u]);\n" +
+    "    uint r_px = input[base + 10u];\n" +
+    "    int bval = as_type<int>(input[base + 11u]);\n" +
+    "    uint b_px = input[base + 12u];\n" +
+    "    int nx = (r_px == 0u) ? (px + lval) : (px + pw - cw - rval);\n" +
+    "    int ny = (b_px == 0u) ? (py + tval) : (py + ph - ch - bval);\n" +
+    "    uint obase = gid * 5u;\n" +
+    "    output[obase + 1u] = as_type<uint>(nx);\n" +
+    "    output[obase + 2u] = as_type<uint>(ny);\n" +
+    "}\n" +
+    "kernel void web_layout_overflow(\n" +
+    "    device const uint* input [[buffer(0)]],\n" +
+    "    device const uint* output [[buffer(1)]],\n" +
+    "    device uint* overflow [[buffer(2)]],\n" +
+    "    constant uint& count [[buffer(3)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid >= count) { return; }\n" +
+    "    uint obase = gid * 5u;\n" +
+    "    uint id = output[obase];\n" +
+    "    int bx = as_type<int>(output[obase + 1u]);\n" +
+    "    int by = as_type<int>(output[obase + 2u]);\n" +
+    "    int bw = as_type<int>(output[obase + 3u]);\n" +
+    "    int bh = as_type<int>(output[obase + 4u]);\n" +
+    "    int sw = bw;\n" +
+    "    int sh = bh;\n" +
+    "    for (uint c = 0u; c < count; ++c) {\n" +
+    "        if (input[c * 13u + 1u] == id) {\n" +
+    "            uint cob = c * 5u;\n" +
+    "            int cx = as_type<int>(output[cob + 1u]);\n" +
+    "            int cy = as_type<int>(output[cob + 2u]);\n" +
+    "            int cw = as_type<int>(output[cob + 3u]);\n" +
+    "            int ch = as_type<int>(output[cob + 4u]);\n" +
+    "            int rx = cx + cw - bx;\n" +
+    "            int ry = cy + ch - by;\n" +
+    "            if (rx > sw) { sw = rx; }\n" +
+    "            if (ry > sh) { sh = ry; }\n" +
+    "        }\n" +
+    "    }\n" +
+    "    uint fbase = gid * 7u;\n" +
+    "    overflow[fbase] = id;\n" +
+    "    overflow[fbase + 1u] = as_type<uint>(bx);\n" +
+    "    overflow[fbase + 2u] = as_type<uint>(by);\n" +
+    "    overflow[fbase + 3u] = as_type<uint>(bw);\n" +
+    "    overflow[fbase + 4u] = as_type<uint>(bh);\n" +
+    "    overflow[fbase + 5u] = as_type<uint>(sw);\n" +
+    "    overflow[fbase + 6u] = as_type<uint>(sh);\n" +
+    "}\n"
+
+# @allow(primitive_api): embedded default MetalMsl artifact carrying Web layout kernels
+pub fn web_metal_layout_default_artifact() -> ProcessingBackendArtifact:
+    metal_offload_artifact(
+        METAL_WEB_LAYOUT_KERNEL_ENTRY,
+        web_metal_layout_msl_source(),
+        METAL_WEB_LAYOUT_SEMANTIC_KEY
+    )
+
+fn _web_metal_layout_contains(values: [i64], value: i64) -> bool:
+    for candidate in values:
+        if candidate == value:
+            return true
+    false
+
+fn _web_metal_layout_count_matches(values: [i64], value: i64) -> i64:
+    var count: i64 = 0
+    for candidate in values:
+        if candidate == value:
+            count = count + 1
+    count
+
+fn _web_metal_layout_selected(request: LayoutExecutionRequest, node_id: i64) -> bool:
+    for island in request.islands:
+        if (_web_metal_layout_contains(request.selected_island_ids, island.root_id) and
+            _web_metal_layout_contains(island.node_ids, node_id)):
+            return true
+    false
+
+fn _web_metal_layout_profile_supported(profile_id: text) -> bool:
+    (profile_id == "block" or profile_id == "flex" or profile_id == "grid" or
+        profile_id == "absolute-sticky" or profile_id == "scroll")
+
+fn _web_metal_layout_node_count(request: LayoutExecutionRequest, id: i64) -> i64:
+    var count: i64 = 0
+    for node in request.input.nodes:
+        if node.id == id:
+            count = count + 1
+    count
+
+fn _web_metal_layout_node_for(request: LayoutExecutionRequest, id: i64) -> LayoutNodeInput:
+    for node in request.input.nodes:
+        if node.id == id:
+            return node
+    request.input.nodes[0]
+
+fn _web_metal_layout_profile_code(profile_id: text, direction: text) -> i64:
+    if profile_id == "block": return 1
+    if profile_id == "flex": return if direction == "row": 2 else: 3
+    if profile_id == "grid": return 4
+    if profile_id == "absolute-sticky": return 5
+    6
+
+fn _web_metal_layout_offset_supported(length: LayoutLength) -> bool:
+    (length.unit == LAYOUT_LENGTH_AUTO or
+        (length.unit == LAYOUT_LENGTH_PX and
+            length.value >= 0 and length.value <= 2147483647))
+
+fn _web_metal_layout_absolute_supported(node: LayoutNodeInput) -> bool:
+    val position = node.semantics.position
+    if node.parent_id == 0:
+        return position.kind == LAYOUT_POSITION_STATIC
+    (position.kind == LAYOUT_POSITION_ABSOLUTE and
+        _web_metal_layout_offset_supported(position.left) and
+        _web_metal_layout_offset_supported(position.top) and
+        _web_metal_layout_offset_supported(position.right) and
+        _web_metal_layout_offset_supported(position.bottom) and
+        (position.left.unit == LAYOUT_LENGTH_PX or position.right.unit == LAYOUT_LENGTH_PX) and
+        (position.top.unit == LAYOUT_LENGTH_PX or position.bottom.unit == LAYOUT_LENGTH_PX))
+
+fn _web_metal_layout_scroll_supported(node: LayoutNodeInput) -> bool:
+    val overflow = node.semantics.overflow
+    if node.parent_id == 0:
+        return (overflow.x == LAYOUT_OVERFLOW_VISIBLE and
+            (overflow.y == LAYOUT_OVERFLOW_AUTO or overflow.y == LAYOUT_OVERFLOW_SCROLL))
+    overflow.x == LAYOUT_OVERFLOW_VISIBLE and overflow.y == LAYOUT_OVERFLOW_VISIBLE
+
+fn _web_metal_layout_fixed_box_supported(node: LayoutNodeInput) -> bool:
+    val box = node.semantics.box
+    (box.width.unit == LAYOUT_LENGTH_PX and
+     box.height.unit == LAYOUT_LENGTH_PX and
+     box.width.value > 0 and box.height.value > 0 and
+     box.width.value <= 2147483647 and box.height.value <= 2147483647 and
+     box.min_width_px == 0 and box.max_width_px == 0 and
+     box.min_height_px == 0 and box.max_height_px == 0 and
+     not box.border_box and
+     box.padding.left == 0 and box.padding.top == 0 and
+     box.padding.right == 0 and box.padding.bottom == 0 and
+     box.border.left == 0 and box.border.top == 0 and
+     box.border.right == 0 and box.border.bottom == 0 and
+     box.margin_left.unit == LAYOUT_LENGTH_PX and
+     box.margin_top.unit == LAYOUT_LENGTH_PX and
+     box.margin_right.unit == LAYOUT_LENGTH_PX and
+     box.margin_bottom.unit == LAYOUT_LENGTH_PX and
+     box.margin_left.value == 0 and box.margin_top.value == 0 and
+     box.margin_right.value == 0 and box.margin_bottom.value == 0 and
+     box.margin_auto_bits == 0 and box.gap_px == 0 and
+     box.row_gap_px == 0 and box.column_gap_px == 0)
+
+fn _web_metal_layout_flex_supported(node: LayoutNodeInput) -> bool:
+    val flex = node.semantics.flex
+    if node.parent_id == 0:
+        return ((flex.direction == "row" or flex.direction == "column") and
+                flex.wrap == "nowrap" and
+                flex.justify_content == "flex-start" and
+                (flex.align_items == "flex-start" or
+                 flex.align_items == "stretch") and
+                not flex.direction_rtl)
+    ((flex.align_self == "auto" or flex.align_self == "flex-start") and
+     flex.grow == 0 and flex.shrink == 0 and flex.order == 0 and
+     flex.basis.unit == LAYOUT_LENGTH_AUTO)
+
+fn _web_metal_layout_grid_root_supported(request: LayoutExecutionRequest, node: LayoutNodeInput) -> bool:
+    val grid = node.semantics.grid
+    if (grid.column_track_count <= 0 or grid.row_track_count <= 0 or
+        grid.column_track_start < 0 or grid.row_track_start < 0 or
+        grid.column_track_start + grid.column_track_count > request.input.grid_tracks.len() or
+        grid.row_track_start + grid.row_track_count > request.input.grid_tracks.len() or
+        grid.align_items_authored):
+        return false
+    var index = grid.column_track_start
+    while index < grid.column_track_start + grid.column_track_count:
+        if request.input.grid_tracks[index] <= 0 or request.input.grid_tracks[index] > 2147483647:
+            return false
+        index = index + 1
+    index = grid.row_track_start
+    while index < grid.row_track_start + grid.row_track_count:
+        if request.input.grid_tracks[index] <= 0 or request.input.grid_tracks[index] > 2147483647:
+            return false
+        index = index + 1
+    true
+
+fn _web_metal_layout_grid_child_supported(parent: LayoutNodeInput, node: LayoutNodeInput) -> bool:
+    val grid = node.semantics.grid
+    (grid.column_start >= 0 and grid.row_start >= 0 and
+     grid.column_span > 0 and grid.row_span > 0 and
+     grid.column_start + grid.column_span <= parent.semantics.grid.column_track_count and
+     grid.row_start + grid.row_span <= parent.semantics.grid.row_track_count and
+     not grid.align_items_authored)
+
+fn _web_metal_layout_admission_fault(request: LayoutExecutionRequest) -> text:
+    if request.input.nodes.len() == 0:
+        return "metal-layout-empty-selection"
+    if request.selected_island_ids.len() == 0:
+        return "metal-layout-empty-selection"
+    for sel_id in request.selected_island_ids:
+        if _web_metal_layout_count_matches(request.selected_island_ids, sel_id) != 1:
+            return "metal-layout-duplicate-island-selection"
+        var found_island = false
+        for island in request.islands:
+            if island.root_id == sel_id:
+                found_island = true
+        if not found_island:
+            return "metal-layout-island-missing"
+    var profile = ""
+    var selected_count: i64 = 0
+    for island in request.islands:
+        if _web_metal_layout_contains(request.selected_island_ids, island.root_id):
+            if not _web_metal_layout_profile_supported(island.profile_id):
+                return "metal-layout-profile-unsupported"
+            if profile == "":
+                profile = island.profile_id
+            elif profile != island.profile_id:
+                return "metal-layout-batch-heterogeneous"
+            if island.node_ids.len() == 0 or island.node_ids[0] != island.root_id:
+                return "metal-layout-node-order-unsupported"
+            if _web_metal_layout_node_count(request, island.root_id) != 1:
+                return "metal-layout-root-missing"
+            val root = _web_metal_layout_node_for(request, island.root_id)
+            if root.id != island.root_id or root.parent_id != 0:
+                return "metal-layout-root-missing"
+            if island.node_ids.len() != root.semantics.child_count + 1:
+                return "metal-layout-child-count-mismatch"
+            var child_index: i64 = 1
+            var expected_child = root.semantics.first_child_id
+            while child_index < island.node_ids.len():
+                if island.node_ids[child_index] != expected_child:
+                    return "metal-layout-node-order-unsupported"
+                if _web_metal_layout_count_matches(island.node_ids, expected_child) != 1:
+                    return "metal-layout-node-order-unsupported"
+                if _web_metal_layout_node_count(request, expected_child) != 1:
+                    return "metal-layout-node-missing"
+                val child = _web_metal_layout_node_for(request, expected_child)
+                if child.id != expected_child or child.parent_id != island.root_id:
+                    return "metal-layout-one-level-required"
+                if child.semantics.child_count != 0:
+                    return "metal-layout-one-level-required"
+                expected_child = child.semantics.next_sibling_id
+                child_index = child_index + 1
+            if expected_child != 0:
+                return "metal-layout-node-order-unsupported"
+            selected_count = selected_count + 1
+    if selected_count == 0:
+        return "metal-layout-empty-selection"
+    for island in request.islands:
+        if _web_metal_layout_contains(request.selected_island_ids, island.root_id):
+            val island_root = _web_metal_layout_node_for(request, island.root_id)
+            for node_id in island.node_ids:
+                val node = _web_metal_layout_node_for(request, node_id)
+                if node.id <= 0 or node.id > 2147483647:
+                    return "metal-layout-id-out-of-range"
+                if node.semantics.gpu_admission_flags != 0:
+                    return "metal-layout-semantic-pre-rejection"
+                if not _web_metal_layout_fixed_box_supported(node):
+                    return "metal-layout-fixed-size-required"
+                if node.parent_id == 0:
+                    var direct_children: i64 = 0
+                    for child in request.input.nodes:
+                        if (_web_metal_layout_selected(request, child.id) and
+                            child.parent_id == node.id):
+                            if child.semantics.child_count != 0:
+                                return "metal-layout-one-level-required"
+                            direct_children = direct_children + 1
+                    if direct_children != node.semantics.child_count:
+                        return "metal-layout-child-count-mismatch"
+                    if (profile == "grid" and node.semantics.child_count > 0 and
+                        not _web_metal_layout_grid_root_supported(request, node)):
+                        return "metal-layout-fixed-grid-required"
+                else:
+                    if island_root.id != node.parent_id or island_root.parent_id != 0:
+                        return "metal-layout-one-level-required"
+                    if profile == "grid" and not _web_metal_layout_grid_child_supported(island_root, node):
+                        return "metal-layout-explicit-grid-placement-required"
+                if profile == "flex" and not _web_metal_layout_flex_supported(node):
+                    return "metal-layout-flex-feature-unsupported"
+                if profile == "absolute-sticky" and not _web_metal_layout_absolute_supported(node):
+                    return "metal-layout-absolute-feature-unsupported"
+                if profile == "scroll" and not _web_metal_layout_scroll_supported(node):
+                    return "metal-layout-overflow-feature-unsupported"
+    ""
+
+fn _web_metal_layout_pack_validated(request: LayoutExecutionRequest) -> [u32]:
+    var packed: [u32] = []
+    for island in request.islands:
+        if _web_metal_layout_contains(request.selected_island_ids, island.root_id):
+            for node_id in island.node_ids:
+                val node = _web_metal_layout_node_for(request, node_id)
+                val parent = if node.parent_id == 0: node else: _web_metal_layout_node_for(request, node.parent_id)
+                packed.push(node.id as u32)
+                packed.push(node.parent_id as u32)
+                packed.push(_web_metal_layout_profile_code(parent.profile_id, parent.semantics.flex.direction) as u32)
+                packed.push(node.semantics.box.width.value as u32)
+                packed.push(node.semantics.box.height.value as u32)
+                if parent.profile_id == "absolute-sticky":
+                    val position = node.semantics.position
+                    packed.push(position.left.value as u32)
+                    packed.push(if position.left.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.top.value as u32)
+                    packed.push(if position.top.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.right.value as u32)
+                    packed.push(if position.right.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.bottom.value as u32)
+                    packed.push(if position.bottom.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                else:
+                    packed.push(parent.semantics.grid.column_track_start as u32)
+                    packed.push(parent.semantics.grid.column_track_count as u32)
+                    packed.push(parent.semantics.grid.row_track_start as u32)
+                    packed.push(parent.semantics.grid.row_track_count as u32)
+                    packed.push(node.semantics.grid.column_start as u32)
+                    packed.push(node.semantics.grid.column_span as u32)
+                    packed.push(node.semantics.grid.row_start as u32)
+                    packed.push(node.semantics.grid.row_span as u32)
+    packed
+
+# @allow(primitive_api): packed u32 GPU layout request words returned via Result<[u32], text>
+pub fn web_metal_layout_pack_request(request: LayoutExecutionRequest) -> Result<[u32], text>:
+    val fault = _web_metal_layout_admission_fault(request)
+    if fault != "":
+        return Err(fault)
+    Ok(_web_metal_layout_pack_validated(request))
+
+fn _web_metal_layout_oracle_for(oracle_boxes: [LayoutBox], id: i64) -> LayoutBox:
+    for box in oracle_boxes:
+        if box.id == id:
+            return box
+    layout_box(id, 0, 0, 0, 0)
+
+fn _web_metal_layout_boxes_equal(actual: [LayoutBox], oracle_boxes: [LayoutBox]) -> bool:
+    for box in actual:
+        val oracle = _web_metal_layout_oracle_for(oracle_boxes, box.id)
+        if (box.id != oracle.id or box.x != oracle.x or
+            box.y != oracle.y or box.width != oracle.width or
+            box.height != oracle.height):
+            return false
+    true
+
+fn _web_metal_layout_result(
+    candidate: text,
+    boxes: [LayoutBox],
+    submitted: bool,
+    synchronized: bool,
+    readback: bool,
+    verified: bool,
+    fault: text,
+    device_overflows: [LayoutOverflow] = []
+) -> LayoutIterationResult:
+    var fragments: [LayoutFragment] = []
+    var overflows: [LayoutOverflow] = []
+    var no_line_boxes: [LayoutLineBox] = []
+    if fault == "":
+        for box in boxes:
+            fragments.push(layout_fragment(box.id, box.id, box, "principal", 0))
+        overflows = device_overflows
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
+    LayoutIterationResult(
+        boxes: boxes,
+        fragments: fragments,
+        line_boxes: no_line_boxes,
+        overflows: overflows,
+        proof: LayoutExecutionProof(
+            candidate_backend: candidate,
+            executed_backend: if gpu_proven: "hybrid_vector_gpu" else: "serial_cpu",
+            executed: submitted,
+            submitted: submitted,
+            synchronized: synchronized,
+            device_readback: readback,
+            oracle_verified: verified,
+            reason: fault
+        ),
+        fault: fault
+    )
+
+fn _web_metal_layout_cleanup(
+    session: MetalSession,
+    shader: i64,
+    pipe_boxes: i64,
+    pipe_abs: i64,
+    pipe_ovf: i64,
+    dev_input: i64,
+    dev_tracks: i64,
+    dev_output: i64,
+    dev_overflow: i64,
+    host_input: i64,
+    host_tracks: i64,
+    host_output: i64,
+    host_overflow: i64,
+    host_count: i64,
+    release_device_safe: bool = true
+):
+    if host_input != 0: metal_raw_free(host_input)
+    if host_tracks != 0: metal_raw_free(host_tracks)
+    if host_output != 0: metal_raw_free(host_output)
+    if host_overflow != 0: metal_raw_free(host_overflow)
+    if host_count != 0: metal_raw_free(host_count)
+    if not release_device_safe:
+        return
+    if dev_input > 0: metal_sublane_free_buffer(dev_input)
+    if dev_tracks > 0: metal_sublane_free_buffer(dev_tracks)
+    if dev_output > 0: metal_sublane_free_buffer(dev_output)
+    if dev_overflow > 0: metal_sublane_free_buffer(dev_overflow)
+    if pipe_boxes > 0: metal_sublane_destroy_pipeline(pipe_boxes)
+    if pipe_abs > 0: metal_sublane_destroy_pipeline(pipe_abs)
+    if pipe_ovf > 0: metal_sublane_destroy_pipeline(pipe_ovf)
+    if shader > 0: metal_sublane_destroy_shader(shader)
+    session.release()
+
+fn _web_metal_encode_pass3(
+    cmd: i64,
+    pipeline: i64,
+    buf0: i64,
+    buf1: i64,
+    buf2: i64,
+    host_count: i64,
+    groups: i64,
+    block_size: i64
+) -> bool:
+    val enc = metal_sublane_create_compute_encoder(cmd)
+    if enc <= 0:
+        return false
+    var ok = metal_sublane_set_buffer(enc, buf0, 0, 0)
+    if ok:
+        ok = metal_sublane_set_buffer(enc, buf1, 0, 1)
+    if ok:
+        ok = metal_sublane_set_buffer(enc, buf2, 0, 2)
+    if ok:
+        ok = metal_set_bytes_ptr(enc, host_count, 4, 3) != 0
+    if ok:
+        ok = metal_sublane_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
+    metal_encode_finish_and_destroy(enc, ok)
+
+fn _web_metal_encode_pass2(
+    cmd: i64,
+    pipeline: i64,
+    buf0: i64,
+    buf1: i64,
+    host_count: i64,
+    groups: i64,
+    block_size: i64
+) -> bool:
+    val enc = metal_sublane_create_compute_encoder(cmd)
+    if enc <= 0:
+        return false
+    var ok = metal_sublane_set_buffer(enc, buf0, 0, 0)
+    if ok:
+        ok = metal_sublane_set_buffer(enc, buf1, 0, 1)
+    if ok:
+        ok = metal_set_bytes_ptr(enc, host_count, 4, 2) != 0
+    if ok:
+        ok = metal_sublane_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
+    metal_encode_finish_and_destroy(enc, ok)
+
+# @allow(primitive_api): MetalLayoutExecutionPort execution returning LayoutIterationResult + MetalOffloadReceipt (carries text diagnostics)
+pub fn web_metal_layout_execute_with_receipt(
+    port: MetalLayoutExecutionPort,
+    request: LayoutExecutionRequest
+) -> MetalLayoutExecutionWithReceipt:
+    web_metal_layout_execute_with_provider(port, request, port.binding)
+
+# @allow(primitive_api): MetalLayoutExecutionPort execution with active provider binding (carries text diagnostics)
+pub fn web_metal_layout_execute_with_provider(
+    port: MetalLayoutExecutionPort,
+    request: LayoutExecutionRequest,
+    active_binding: ProcessingBinding
+) -> MetalLayoutExecutionWithReceipt:
+    val op_gen = (request.iteration + 1) as u32
+    val ticket = metal_offload_make_ticket(port.binding, 0u32, op_gen)
+    val slot = SosixOperationSlot(
+        generation: op_gen,
+        state: SOSIX_OPERATION_PENDING,
+        status: 0i32,
+        transferred: 0u64,
+        partial_progress: false,
+        cancellation_requested: false,
+        deadline_ns: 0u64
+    )
+    val obs = metal_offload_observe_ticket(ticket, active_binding, 0u32, slot, true)
+    if obs.is_err():
+        val err_reason = obs.unwrap_err()
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, err_reason)
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, err_reason
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+    val admission_fault = _web_metal_layout_admission_fault(request)
+    if admission_fault != "":
+        val adm = metal_offload_admit(
+            active_binding, port.profile, MetalOffloadDomain.WebLayout,
+            metal_sublane_is_available(), false, false,
+            GPU_FALLBACK_L3_SUBTREE_COMPAT, admission_fault
+        )
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, admission_fault)
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, admission_fault
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val artifact_err = metal_offload_validate_kernel_artifact(
+        port.artifact, METAL_WEB_LAYOUT_KERNEL_ENTRY, METAL_WEB_LAYOUT_SEMANTIC_KEY
+    )
+    if artifact_err != "ok":
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, artifact_err)
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L4_DOCUMENT_COMPAT, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, artifact_err
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val adm = metal_offload_admit(
+        active_binding, port.profile, MetalOffloadDomain.WebLayout,
+        metal_sublane_is_available(), true, false,
+        GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
+    )
+    if not adm.admitted or not adm.slot_acquired:
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, adm.reason)
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, adm.reason
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val packed = _web_metal_layout_pack_validated(request)
+    val count = packed.len().to_i64() / WEB_METAL_LAYOUT_INPUT_WORDS
+    val input_bytes = packed.len().to_i64() * 4
+    var packed_tracks: [u32] = []
+    for track in request.input.grid_tracks:
+        packed_tracks.push(track as u32)
+    if packed_tracks.len() == 0:
+        packed_tracks.push(0u32)
+    val track_bytes = packed_tracks.len().to_i64() * 4
+    val output_bytes = count * WEB_METAL_LAYOUT_OUTPUT_WORDS * 4
+    val overflow_bytes = count * WEB_METAL_LAYOUT_OVERFLOW_WORDS * 4
+
+    val session = MetalSession.create("metal")
+    if not session.init() or not session.is_valid():
+        session.release()
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-init-failed")
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-layout-init-failed"
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val shader = metal_sublane_compile_shader(session.device, port.artifact.source)
+    if shader <= 0:
+        session.release()
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-shader-compile-failed")
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-layout-shader-compile-failed"
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val pipe_boxes = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_KERNEL_ENTRY)
+    val pipe_abs = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_ABSOLUTE_ENTRY)
+    val pipe_ovf = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_OVERFLOW_ENTRY)
+    if pipe_boxes <= 0 or pipe_abs <= 0 or pipe_ovf <= 0:
+        _web_metal_layout_cleanup(
+            session, shader, pipe_boxes, pipe_abs, pipe_ovf,
+            0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-pipeline-create-failed")
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-layout-pipeline-create-failed"
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    val dev_input = metal_sublane_alloc_buffer(session.device, input_bytes)
+    val dev_tracks = metal_sublane_alloc_buffer(session.device, track_bytes)
+    val dev_output = metal_sublane_alloc_buffer(session.device, output_bytes)
+    val dev_overflow = metal_sublane_alloc_buffer(session.device, overflow_bytes)
+    val host_input = metal_raw_alloc(input_bytes)
+    val host_tracks = metal_raw_alloc(track_bytes)
+    val host_output = metal_raw_alloc(output_bytes)
+    val host_overflow = metal_raw_alloc(overflow_bytes)
+    val host_count = metal_raw_alloc(4)
+    if (dev_input <= 0 or dev_tracks <= 0 or dev_output <= 0 or dev_overflow <= 0 or
+        host_input == 0 or host_tracks == 0 or host_output == 0 or host_overflow == 0 or host_count == 0):
+        _web_metal_layout_cleanup(
+            session, shader, pipe_boxes, pipe_abs, pipe_ovf,
+            dev_input, dev_tracks, dev_output, dev_overflow,
+            host_input, host_tracks, host_output, host_overflow, host_count
+        )
+        val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-allocation-failed")
+        val rec = metal_offload_receipt_new(
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
+            MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
+            0, 0, 0, 0u32, false, false, "metal-layout-allocation-failed"
+        )
+        return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+    metal_raw_write_u32s(host_input, packed)
+    metal_raw_write_u32s(host_tracks, packed_tracks)
+    metal_raw_write_i32(host_count, 0, count as i32)
+
+    val uploaded = (metal_buffer_upload_ptr(dev_input, host_input, input_bytes) != 0 and
+        metal_buffer_upload_ptr(dev_tracks, host_tracks, track_bytes) != 0)
+    val groups = (count + WEB_METAL_LAYOUT_BLOCK_SIZE - 1) / WEB_METAL_LAYOUT_BLOCK_SIZE
+
+    var submitted = false
+    var synchronized = false
+    var release_device_safe = true
+    if uploaded:
+        val cmd = metal_sublane_create_command_buffer(session.command_queue)
+        if cmd > 0:
+            val p1 = _web_metal_encode_pass3(cmd, pipe_boxes, dev_input, dev_tracks, dev_output, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
+            val p2 = p1 and _web_metal_encode_pass2(cmd, pipe_abs, dev_input, dev_output, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
+            val p3 = p2 and _web_metal_encode_pass3(cmd, pipe_ovf, dev_input, dev_output, dev_overflow, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
+            if p3 and metal_sublane_commit_command_buffer(cmd):
+                submitted = true
+                val (sync_ok, safe_reap) = metal_wait_or_quarantine(cmd, 0, 0, 0)
+                synchronized = sync_ok
+                release_device_safe = safe_reap
+            else:
+                metal_sublane_release_uncommitted_submission(cmd, 0, 0)
+
+    val readback = (synchronized and
+        metal_buffer_download_ptr(host_output, dev_output, output_bytes) != 0 and
+        metal_buffer_download_ptr(host_overflow, dev_overflow, overflow_bytes) != 0)
+
+    var boxes: [LayoutBox] = []
+    var overflows: [LayoutOverflow] = []
+    if readback:
+        var index: i64 = 0
+        while index < count:
+            val offset = index * WEB_METAL_LAYOUT_OUTPUT_WORDS * 4
+            boxes.push(layout_box(
+                metal_raw_read_i32(host_output, offset) as i64,
+                metal_raw_read_i32(host_output, offset + 4) as i64,
+                metal_raw_read_i32(host_output, offset + 8) as i64,
+                metal_raw_read_i32(host_output, offset + 12) as i64,
+                metal_raw_read_i32(host_output, offset + 16) as i64
+            ))
+            val overflow_offset = index * WEB_METAL_LAYOUT_OVERFLOW_WORDS * 4
+            overflows.push(layout_overflow(
+                metal_raw_read_i32(host_overflow, overflow_offset) as i64,
+                layout_box(
+                    metal_raw_read_i32(host_overflow, overflow_offset) as i64,
+                    metal_raw_read_i32(host_overflow, overflow_offset + 4) as i64,
+                    metal_raw_read_i32(host_overflow, overflow_offset + 8) as i64,
+                    metal_raw_read_i32(host_overflow, overflow_offset + 12) as i64,
+                    metal_raw_read_i32(host_overflow, overflow_offset + 16) as i64
+                ),
+                metal_raw_read_i32(host_overflow, overflow_offset + 20) as i64,
+                metal_raw_read_i32(host_overflow, overflow_offset + 24) as i64
+            ))
+            index = index + 1
+
+    val verified = readback and _web_metal_layout_boxes_equal(boxes, port.oracle_boxes)
+    _web_metal_layout_cleanup(
+        session, shader, pipe_boxes, pipe_abs, pipe_ovf,
+        dev_input, dev_tracks, dev_output, dev_overflow,
+        host_input, host_tracks, host_output, host_overflow, host_count,
+        release_device_safe
+    )
+
+    val fault = if not uploaded:
+        "metal-layout-upload-failed"
+    elif not submitted:
+        "metal-layout-submit-failed"
+    elif not synchronized and not release_device_safe:
+        "metal-layout-sync-quarantine-pending"
+    elif not synchronized:
+        "metal-layout-sync-failed"
+    elif not readback:
+        "metal-layout-readback-failed"
+    elif not verified:
+        "metal-layout-oracle-mismatch"
+    else:
+        ""
+
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
+    val res = _web_metal_layout_result(
+        request.candidate_backend, boxes, submitted, synchronized,
+        readback, verified, fault, overflows
+    )
+    val rec = metal_offload_receipt_new(
+        port.profile,
+        MetalOffloadDomain.WebLayout,
+        active_binding,
+        ticket,
+        if gpu_proven: MetalPlacementOrigin.Device else: MetalPlacementOrigin.NoDevice,
+        if gpu_proven: GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY,
+        if gpu_proven: GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK,
+        if uploaded: input_bytes + track_bytes else: 0,
+        0,
+        if readback: output_bytes + overflow_bytes else: 0,
+        0u32,
+        verified,
+        gpu_proven,
+        if fault == "": "ok" else: fault
+    )
+    MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
+
+impl LayoutExecutionPort for MetalLayoutExecutionPort:
+    # @allow(primitive_api): LayoutExecutionPort trait backend_name returns canonical backend identifier text
+    pub fn backend_name() -> text:
+        "hybrid_vector_gpu"
+
+    pub fn execute(request: LayoutExecutionRequest) -> LayoutIterationResult:
+        web_metal_layout_execute_with_receipt(self, request).result
+
+# @allow(primitive_api): constructs MetalLayoutExecutionPort wrapping ProcessingBackendArtifact (carries text ABI)
+pub fn web_metal_layout_execution_port_with_profile(
+    oracle_boxes: [LayoutBox],
+    profile: MetalOffloadProfile,
+    binding: ProcessingBinding,
+    artifact: ProcessingBackendArtifact
+) -> MetalLayoutExecutionPort:
+    MetalLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        profile: profile,
+        binding: binding,
+        artifact: artifact
+    )
+
+# @allow(primitive_api): constructs default MetalLayoutExecutionPort wrapping default MSL artifact
+pub fn web_metal_layout_execution_port(oracle_boxes: [LayoutBox]) -> MetalLayoutExecutionPort:
+    MetalLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        profile: MetalOffloadProfile.MetalHybrid,
+        binding: metal_offload_default_binding(1u32, 1u32, 1u64),
+        artifact: web_metal_layout_default_artifact()
+    )

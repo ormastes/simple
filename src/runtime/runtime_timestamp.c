@@ -67,8 +67,9 @@ void rt_progress_tls_clear(void) {
 /* GNU COFF archives can be pulled for the clock/TLS functions above after a
  * compiled Simple module has already supplied the calendar/progress policy.
  * Keep only the seed compatibility exports overridable; genuine duplicate
- * strong providers must still fail the normal link. Other targets are unchanged. */
-#if defined(_WIN32) && !defined(_MSC_VER)
+ * strong providers must still fail the normal link. The Windows GNU Rust seed
+ * links only this C provider and needs strong exports for GNU ld. */
+#if defined(_WIN32) && !defined(_MSC_VER) && !defined(SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT_STRONG)
 #define RT_BOOTSTRAP_TIME_COMPAT __attribute__((weak))
 #else
 #define RT_BOOTSTRAP_TIME_COMPAT

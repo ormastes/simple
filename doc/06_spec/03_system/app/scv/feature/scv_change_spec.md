@@ -1,6 +1,6 @@
-# Scv Change Specification
+# SCV Stable Logical Change Identity Specification
 
-> Tests covering REQ-003 stable change ids.
+> Logical change identifiers (`change_<hash>`) remain invariant when a commit advances through verification state transitions (`private_dirty -> test_ok`). Rewriting commit verification state creates a successor commit while retaining the exact logical change identifier in `scv_log`.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,30 +9,9 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# scv_change_spec
+# SCV Stable Logical Change Identity Specification
 
-## Scenarios
-
-### REQ-003 stable change ids
-
-#### keeps a logical change id across state rewrites
-
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-SYSTEM
-# @req REQ-003
-```
-
-</details>
+Logical change identifiers (`change_<hash>`) remain invariant when a commit advances through verification state transitions (`private_dirty -> test_ok`). Rewriting commit verification state creates a successor commit while retaining the exact logical change identifier in `scv_log`.
 
 ## At a Glance
 
@@ -40,22 +19,98 @@ Reproduction: this block contains the complete executable scenario source.
 |-------|-------|
 | Category | Application |
 | Status | Active |
+| Requirements | doc/02_requirements/language/tools/scv.md |
+| Plan | doc/03_plan/app/misc/scv.md |
+| Design | doc/05_design/app/tools/scv.md |
+| Research | doc/01_research/app/tools/scv.md |
 | Source | `test/03_system/app/scv/feature/scv_change_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Purpose and audience
-Verifies the scv change behaviour end to end so maintainers of this
-component and reviewers of its spec share one pinned definition.
-## Operator workflow
-Run `bin/simple test <this spec>`; read the per-scenario verdicts in
-the `Results:` summary. Each scenario asserts an observable outcome.
-## Compatibility and limitations
-Covers the currently shipped behaviour only; performance, stress and
-unrelated sibling features are out of scope.
+## Overview
 
-Tests covering REQ-003 stable change ids.
-- REQ-003 stable change ids
+Logical change identifiers (`change_<hash>`) remain invariant when a commit
+advances through verification state transitions (`private_dirty -> test_ok`).
+Rewriting commit verification state creates a successor commit while retaining
+the exact logical change identifier in `scv_log`.
+
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val before = scv_log(root)
+val marked = scv_mark_current_state(root, scv_state_test_ok())
+val after = scv_log(root)
+```
+
+## Verification and Troubleshooting
+
+- Runs portably using `secure_temp_dir(get_temp_dir(), ...)` and pure-Simple
+  SCV owners without `/bin/sh`, verifying logical change ID correlation via
+  `check_bind` and `check_same_as`.
+- If the change ID changes after `scv_mark_current_state`, verify
+  `scv_write_commit_with_change` is called when `change != ""`.
+
+## Scenarios
+
+### REQ-003 stable change ids
+
+#### keeps a logical change id across state rewrites
+
+_Requirements: `REQ-003`_
+
+- Create an initial snapshot and capture its commit and logical change id
+   - Text capture: after_step
+   - Evidence: text output verified by 2 expected checks
+   - Expected: scv_init_repo(root) equals `initialized\n`
+   - Expected: file_write("{root}/a.txt", "payload\n") is true
+- Rewrite commit state to test_ok and correlate logical change id across logs
+   - Text capture: after_step
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create an initial snapshot and capture its commit and logical change id")
+val root = secure_temp_dir(get_temp_dir(), "scv-change-").unwrap()
+expect(scv_init_repo(root)).to_equal("initialized\n")
+expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val before_commit = scv_read_workspace_commit(root)
+val before_change = scv_commit_change(root, before_commit)
+val before_log = scv_log(root)
+
+step("Rewrite commit state to test_ok and correlate logical change id across logs")
+expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+val after_commit = scv_read_workspace_commit(root)
+val after_change = scv_commit_change(root, after_commit)
+val after_log = scv_log(root)
+
+val ev = canonical_evidence("scv_change", "scv.change.stable", [
+    evidence_node_at("scv.change.stable.before_id", before_change, 0),
+    evidence_node_at("scv.change.stable.after_id", after_change, 1),
+    evidence_node_at("scv.change.stable.before_has_commit", if before_log.contains("commit commit_"): "true" else: "false", 2),
+    evidence_node_at("scv.change.stable.after_has_test_ok", if after_log.contains("state=test_ok"): "true" else: "false", 3)
+])
+expect(compare_evidence(ev, oracle_spec("scv.change.stable", [
+    check_bind("scv.change.stable.before_id", "cid"),
+    check_same_as("scv.change.stable.after_id", "cid"),
+    check_exact("scv.change.stable.before_has_commit", "true"),
+    check_exact("scv.change.stable.after_has_test_ok", "true")
+])).status).to_equal(EvidenceStatus.passed)
+expect(before_change).to_start_with("change_")
+dir_remove_all(root)
+```
+
+</details>
 
 ## Scenario Summary
 
@@ -68,51 +123,12 @@ Tests covering REQ-003 stable change ids.
 | Pending scenarios | 0 |
 
 
+## Related Documentation
+
+- **Requirements:** `doc/02_requirements/language/tools/scv.md`
+- **Plan:** `doc/03_plan/app/misc/scv.md`
+- **Design:** `doc/05_design/app/tools/scv.md`
+- **Research:** `doc/01_research/app/tools/scv.md`
+
+
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-SSPEC-SYSTEM`
-- `REQ-003`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `e21105f5b2c1951bc7626bc1e591a058410079ba0f6c089731ff5ce827fa959b`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `e21105f5b2c1951bc7626bc1e591a058410079ba0f6c089731ff5ce827fa959b`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `e21105f5b2c1951bc7626bc1e591a058410079ba0f6c089731ff5ce827fa959b`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **85/100**; effective score: **49/100**; blockers: **1**.
-
-SSpec documentization score: 49/100
-source: test/03_system/app/scv/feature/scv_change_spec.spl
-mirror: doc/06_spec/03_system/app/scv/feature/scv_change_spec.md (current)
-findings: 4 blockers: 1
-  narrative=100 structure=90 oracle=50
-  traceability=100 evidence=100 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-  raw=85; blocker cap makes effective=49
-doc/06_spec/03_system/app/scv/feature/scv_change_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/03_system/app/scv/feature/scv_change_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/03_system/app/scv/feature/scv_change_spec.spl:1:1: blocker SSDOC-ORA-001 [oracle] (-50): no real executed assertion or compiler oracle
-  why: A passing-looking document without an oracle is not conformance evidence.
-  improve: Replace placeholders with an observable production assertion.
-test/03_system/app/scv/feature/scv_change_spec.spl:35:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'keeps a logical change id across state rewrites' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-<!-- sspec-maintain:scorecard:end -->

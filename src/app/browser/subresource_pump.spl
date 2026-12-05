@@ -22,6 +22,8 @@
 #   renders the committed document, it does not navigate.
 
 use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserRequest, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.gpu.browser_engine.net.fetch.{FetchEngine}
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, FetchResponse, RequestMode}
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Origin, Url}
@@ -33,6 +35,7 @@ use os.hosted.hosted_browser_renderer_policy.{
     hosted_browser_remove_response_header, hosted_browser_response_header_value,
     hosted_browser_binary_hex
 }
+use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
 
 extern fn rt_text_to_bytes(value: text) -> [u8]
 
@@ -94,10 +97,21 @@ fn _fetch_request(
         Origin.from_url(Url.parse_or_opaque(session.document_url)).to_text()
     network.set_requester_origin(requester_origin)
     val mode = hosted_browser_fetch_mode(request.kind, request.url, requester_origin)
+    val raw_headers = hosted_browser_fetch_headers(request.headers, request.content_type)
+    val sanitized = sanitize_redirect_headers(session.document_url, request.url, raw_headers, [])
+    val raw_headers_lower = raw_headers.to_lower()
+    val has_sensitive_headers = (
+        sanitized.stripped_headers.len() > 0 or
+        raw_headers_lower.contains("cookie:") or
+        raw_headers_lower.contains("authorization:") or
+        raw_headers_lower.contains("proxy-authorization:")
+    )
+    if sanitized.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade and has_sensitive_headers:
+        return Err(sanitized.reason)
     val fetch_request = FetchRequest(
         url: Url.parse_or_opaque(request.url),
         method: request.method,
-        headers: hosted_browser_fetch_headers(request.headers, request.content_type),
+        headers: sanitized.allowed_headers,
         body: rt_text_to_bytes(request.body),
         mode: mode,
         credentials: if mode == RequestMode.Cors: request.credentials else: "omit"
@@ -114,7 +128,9 @@ fn _fetch_request(
             val body = if request.kind == "wasm" or request.kind == "image":
                 hosted_browser_binary_hex(response.body)
             else:
-                response.body_text()
+                match response.body_text():
+                    Ok(text_body): text_body
+                    Err(msg): return Err(msg)
             val hsts = if fetch_request.url.scheme == "https":
                 hosted_browser_response_header_value(
                     response.headers, "strict-transport-security"
@@ -164,8 +180,3 @@ pub fn browser_drain_subresources(session: BrowserSession) -> BrowserSession:
                     val _ = s._apply_hsts_header(fetched.hsts, request.url)
                 val _ = s.commit_network_response(fetched.response)
     s
-
-export BROWSER_REMOTE_SCRIPTS_ENV, BROWSER_SUBRESOURCE_PUMP_LIMIT
-export browser_remote_scripts_enabled, browser_subresource_admitted
-export browser_subresource_blocked_reason, browser_drain_subresources
-export browser_subresource_scheme_allowed

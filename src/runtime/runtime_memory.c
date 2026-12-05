@@ -10,6 +10,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
  */
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "runtime_env_owned.h"
 #include <string.h>
@@ -315,18 +316,23 @@ int32_t rt_transient_raw_scope_end(void) {
  * rt_free can recover the block's length without changing the rt_free ABI.
  * rt_free then poisons the user bytes with 0xDE and defers the real free()
  * into a small fixed-size FIFO quarantine ring instead of releasing the
- * block immediately; a double-free of a pointer still sitting in the ring
- * is refused (no-op) rather than acted on twice.
+ * block immediately. A second free of a pointer still sitting in the ring
+ * is a double free: it prints a diagnostic and exits the process with
+ * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 704 -- a silent refusal here hid
+ * real double frees that glibc caught without HARDEN).
  */
 
 #define RT_MEM_HARDEN_POISON_BYTE 0xDE
 #define RT_MEM_HARDEN_HEADER_BYTES (sizeof(size_t))
 #define RT_MEM_QUARANTINE_SLOTS 64
+/* Distinct from glibc's own double-free abort (SIGABRT, 134). */
+#define RT_MEM_HARDEN_DOUBLE_FREE_EXIT 86
 
 typedef struct RtMemQuarantineSlot {
     uint8_t* user_ptr;  /* pointer as handed out by rt_alloc / seen by rt_free */
     uint8_t* base_ptr;  /* real malloc'd base (user_ptr - header); NULL = empty slot */
     size_t size;        /* user-visible size, for poisoning + tamper scan */
+    size_t seq;         /* rt_mem_quarantine_write value when it was quarantined */
 } RtMemQuarantineSlot;
 
 static RtMemQuarantineSlot rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
@@ -340,13 +346,56 @@ static int rt_mem_harden_enabled(void) {
     return cached;
 }
 
-static int rt_mem_quarantine_contains(uint8_t* ptr) {
+static RtMemQuarantineSlot* rt_mem_quarantine_find(uint8_t* ptr) {
     for (size_t i = 0; i < RT_MEM_QUARANTINE_SLOTS; i++) {
         if (rt_mem_quarantine[i].base_ptr != NULL && rt_mem_quarantine[i].user_ptr == ptr) {
-            return 1;
+            return &rt_mem_quarantine[i];
         }
     }
-    return 0;
+    return NULL;
+}
+
+/* A second free of a block still in the quarantine ring. Fail loudly: the
+ * allocation and first-free sites are not tracked, so the address, size and
+ * free distance are what the diagnostic can name. */
+static void rt_mem_harden_double_free(const RtMemQuarantineSlot* slot) {
+    fprintf(stderr,
+            "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes); "
+            "first freed %zu free(s) ago and still quarantined "
+            "(alloc/free sites not tracked)\n",
+            (void*)slot->user_ptr, slot->size,
+            rt_mem_quarantine_write - slot->seq);
+    fflush(stderr);
+    _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
+}
+
+/* True when `ptr` is a live block rt_alloc registered (every rt_alloc
+ * registers in the persistent or the transient raw registry). */
+static int rt_mem_raw_tracked(void* ptr) {
+    size_t bytes = 0;
+    if (rt_persistent_raw_lookup_size(ptr, &bytes)) return 1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    return rt_transient_raw_owner_query(ptr, NULL, NULL) != 0;
+#else
+    return rt_transient_raw_lookup((uintptr_t)ptr) != NULL;
+#endif
+}
+
+/* HARDEN only: before reading the hidden size header at ptr - 8, prove the
+ * pointer is a live rt_alloc block. A quarantined pointer is a double free;
+ * any other miss is a foreign or already-released pointer, whose "header"
+ * would poison a garbage length and later free() an address malloc never
+ * returned. Both exit RT_MEM_HARDEN_DOUBLE_FREE_EXIT. */
+static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
+    RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
+    if (quarantined != NULL) rt_mem_harden_double_free(quarantined);
+    if (rt_mem_raw_tracked(ptr)) return;
+    fprintf(stderr,
+            "SIMPLE_MEM_HARDEN: %s of untracked pointer %p (not a live rt_alloc "
+            "block, not in the quarantine ring; alloc/free sites not tracked)\n",
+            op, (void*)ptr);
+    fflush(stderr);
+    _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
 
 /* FIFO by construction: slot index cycles 0..N-1 as writes happen, so the
@@ -362,6 +411,7 @@ static void rt_mem_quarantine_push(uint8_t* user_ptr, uint8_t* base_ptr, size_t 
     slot->user_ptr = user_ptr;
     slot->base_ptr = base_ptr;
     slot->size = size;
+    slot->seq = rt_mem_quarantine_write;
     rt_mem_quarantine_write++;
 }
 
@@ -493,6 +543,17 @@ int8_t rt_struct_receiver_valid(
     return valid;
 }
 
+static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check);
+
+/* Release rt_realloc's just-allocated `next` after its registry bookkeeping
+ * failed (OOM while re-registering). `next` came from rt_alloc in this call,
+ * but the failed path may already have erased it from the raw registry, so
+ * the HARDEN membership check would misreport it as an untracked pointer. */
+static void rt_realloc_abandon_next(uint8_t* next) {
+    rt_struct_alloc_unregister(next);
+    rt_free_struct_unregistered_checked(next, 0);
+}
+
 void* rt_realloc(void* ptr, int64_t size) {
     if (size < 0) return NULL;
     if (!ptr) return rt_alloc(size);
@@ -532,19 +593,19 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_transient_raw_erase(next_ptr); \
             if (!rt_transient_raw_register_state( \
                     next_ptr, (size_t)size, transient_owned != 0)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
             if (transient_owned) { \
                 rt_persistent_raw_unregister(next_ptr); \
             } else if (!rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
         } else if (persistent_tracked) { \
             if (!rt_transient_raw_promote((uintptr_t)(next_ptr)) || \
                     !rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
         } \
@@ -570,6 +631,7 @@ void* rt_realloc(void* ptr, int64_t size) {
     }
 
     if (rt_mem_harden_enabled()) {
+        rt_mem_harden_require_tracked((uint8_t*)ptr, "rt_realloc");
         uint8_t* base = (uint8_t*)ptr - RT_MEM_HARDEN_HEADER_BYTES;
         old_size = *(size_t*)base;
         void* next = rt_alloc(size);
@@ -606,8 +668,9 @@ void* rt_realloc(void* ptr, int64_t size) {
 }
 
 /* rt_free after the struct-registry entry is gone: the caller already passed
- * the owner-thread check and unregistered `ptr`. */
-static void rt_free_struct_unregistered(uint8_t* ptr) {
+ * the owner-thread check and unregistered `ptr`. `harden_check` is 0 only
+ * for rt_realloc_abandon_next, whose block is known to come from rt_alloc. */
+static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check) {
     if (rt_mem_guard_is_slot(ptr)) {
         /* Guard slots are never transient-scope-owned and never enter the
          * harden quarantine -- guard_free_sampled already PROT_NONEs the
@@ -618,10 +681,7 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
         return;
     }
     if (rt_mem_harden_enabled()) {
-        if (rt_mem_quarantine_contains(ptr)) {
-            /* Double free of a quarantined block: refused, not acted on. */
-            return;
-        }
+        if (harden_check) rt_mem_harden_require_tracked(ptr, "rt_free");
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         uint8_t* base = ptr - RT_MEM_HARDEN_HEADER_BYTES;
@@ -633,6 +693,10 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
     rt_persistent_raw_unregister(ptr);
     rt_transient_raw_erase(ptr);
     free(ptr);
+}
+
+static void rt_free_struct_unregistered(uint8_t* ptr) {
+    rt_free_struct_unregistered_checked(ptr, 1);
 }
 
 void rt_free(uint8_t* ptr) {
@@ -729,6 +793,12 @@ int64_t spl_f64_to_bits(double value) {
     int64_t bits;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
+}
+
+double spl_bits_to_f64(int64_t bits) {
+    double f;
+    memcpy(&f, &bits, sizeof(int64_t));
+    return f;
 }
 
 int32_t spl_i64_is_zero(int64_t value) {

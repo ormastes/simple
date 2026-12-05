@@ -1,0 +1,76 @@
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_ir, processing_arrow_read_u32_field}
+use std.common.processing.selection_tile_ir.{processing_selection_tile_cpu_copy}
+use test.helpers.processing_arrow_selection_cutback_fixture.{processing_fixture_arrow_selection_cutback}
+
+fn sample() -> [u8]:
+    # Captured from the hosted Arrow C bridge fixture's optional output file.
+    [
+        65u8, 83u8, 67u8, 49u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8,
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 107u8, 101u8, 121u8, 4u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8,
+        0u8, 0u8, 0u8, 119u8, 101u8, 105u8, 103u8, 104u8, 116u8, 2u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8,
+        68u8, 0u8, 66u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8
+    ]
+
+fn masked_sample() -> [u8]:
+    # Acquired C Struct with a masked parent and an unknown sliced leaf null count.
+    [
+        65u8, 83u8, 67u8, 49u8, 2u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8,
+        2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8, 10u8, 3u8, 0u8, 0u8, 0u8, 107u8, 101u8, 121u8,
+        4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8, 255u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        14u8, 6u8, 0u8, 0u8, 0u8, 119u8, 101u8, 105u8, 103u8, 104u8, 116u8, 2u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8,
+        64u8, 0u8, 68u8, 0u8, 66u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+
+fn main() -> i64:
+    val packet = sample()
+    val batch = processing_arrow_decode_snapshot(packet).unwrap()
+    assert(batch.length == 3 and batch.fields[0].name == "key" and batch.fields[1].name == "weight")
+    assert(processing_arrow_read_u32_field(batch, "key").unwrap().values == [1u32, 4u32, 1u32])
+    val ir = processing_arrow_selection_tile_ir(batch, "key", "weight", 1u32, 1u32, [16384u16], false).unwrap()
+    val result = processing_selection_tile_cpu_copy(ir.scan, ir.left, ir.right, ir.relu).unwrap()
+    assert(result.row_ids == [0, 2] and result.values == [4.0f32, 6.0f32])
+
+    val masked = processing_arrow_decode_snapshot(masked_sample()).unwrap()
+    assert(masked.validity.offset == 1 and masked.validity.null_count == 1)
+    assert(masked.columns[0].validity.offset == 1 and masked.columns[0].validity.null_count == -1)
+    val keys = processing_arrow_read_u32_field(masked, "key").unwrap()
+    assert(keys.values == [1u32, 0u32, 1u32] and keys.present == [true, false, true])
+
+    var version = sample()
+    version[3] = 50u8
+    assert(processing_arrow_decode_snapshot(version).unwrap_err() == "arrow-snapshot-version")
+    var truncated = sample()
+    truncated.pop()
+    assert(processing_arrow_decode_snapshot(truncated).unwrap_err() == "arrow-snapshot-truncated")
+    var trailing = sample()
+    trailing.push(0u8)
+    assert(processing_arrow_decode_snapshot(trailing).unwrap_err() == "arrow-snapshot-trailing-bytes")
+    var bad_name = sample()
+    bad_name[32] = 255u8
+    assert(processing_arrow_decode_snapshot(bad_name).unwrap_err() == "arrow-snapshot-name-utf8")
+    var bad_width = sample()
+    bad_width[35] = 3u8
+    assert(processing_arrow_decode_snapshot(bad_width).unwrap_err() == "arrow-snapshot-width")
+    val handoff = processing_fixture_arrow_selection_cutback(packet).unwrap()
+    val cutback = processing_selection_tile_cpu_copy(handoff.scan, handoff.left, handoff.right, handoff.relu).unwrap()
+    assert(cutback.row_ids == [0, 2] and cutback.cols == 2)
+    assert(cutback.values == [4.0f32, -2.0f32, 6.0f32, -3.0f32])
+    var wrong_digest = sample()
+    wrong_digest[47] = 2u8
+    assert(processing_fixture_arrow_selection_cutback(wrong_digest).unwrap_err() ==
+        "fixture-arrow-selection-packet-digest")
+    print "PASS native Simple executed the signed cutback fixture's exact Arrow input and rejected changed bytes"
+    print "PASS native Simple decoded the hosted Arrow C snapshot and ran SelectionTile"
+    return 0

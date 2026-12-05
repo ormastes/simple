@@ -1,0 +1,109 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_set_filter.spl 95%
+"""
+## Purpose and audience
+adaptive_set_filter_observed filters a sorted text set through a fallible
+predicate and returns completed selectivity counts. Readers are authors of the
+collection-profile capture path who must know exactly when an observation is
+produced and when the whole operation is refused.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_set_filter_mcdc_spec.spl
+## Compatibility and limitations
+Overflow and materialization-failure guards cannot be reached through the public
+set API: keys are unique after the sortedness check and counts stay far below i64 max.
+## Verification guidance and troubleshooting
+A RED identity scenario means the source set lost its site or target identity;
+a RED snapshot scenario means the set size field and its stored values diverged.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Observed set filter
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, adaptive_set_default_profile}
+use std.nogc_sync_mut.src.collections.adaptive_set_filter.{adaptive_set_filter_observed}
+
+fn sited(keys: [text]) -> AdaptiveTextSet:
+    var set = AdaptiveTextSet.with_site_and_target(adaptive_set_default_profile(), "ast://filter#1", "x86_64-v3")
+    for key in keys:
+        set.insert(key)
+    set
+
+fn keep_b_and_c(key: text) -> Result<bool, text>:
+    Ok(key == "b" or key == "c")
+
+fn fail_on_c(key: text) -> Result<bool, text>:
+    if key == "c":
+        return Err("predicate refused c")
+    Ok(true)
+
+describe "Observed set filter":
+    it "keeps accepted keys and reports raw evaluated and accepted counts":
+        # @req REQ-PSC-003
+        step("Build a three-key set bound to a site and target")
+        val source = sited(["c", "a", "b"])
+        step("Filter it with a predicate that accepts b and c")
+        val outcome = adaptive_set_filter_observed(source, keep_b_and_c).unwrap()
+        # @capture(exec): the result holds only accepted keys and the observation carries raw counts
+        step("Verify the result holds only accepted keys and the observation carries raw counts")
+        expect(outcome.result.snapshot_values()).to_equal(["b", "c"])
+        val seen = outcome.observation.unwrap()
+        expect(seen.evaluated).to_equal(3)  # oracle: the predicate runs once per source key
+        expect(seen.accepted).to_equal(2)  # oracle: b and c pass, a does not
+        expect(seen.site_id).to_equal("ast://filter#1")
+        expect(seen.target_profile_id).to_equal("x86_64-v3")
+
+    it "returns no observation for an empty source because selectivity is undefined":
+        # @req REQ-PSC-003
+        step("Filter an empty set that still has a site and target")
+        val outcome = adaptive_set_filter_observed(sited([]), keep_b_and_c).unwrap()
+        # @capture(exec): the result is empty and no observation is produced
+        step("Verify the result is empty and no observation is produced")
+        expect(outcome.result.len()).to_equal(0)  # oracle: nothing to accept
+        expect(outcome.observation.is_none()).to_be(true)
+
+    it "refuses a source that lacks a site or a target identity":
+        # @req REQ-PSC-003
+        step("Build one set with no site and one with a site but no target")
+        var no_site = AdaptiveTextSet.new()
+        no_site.insert("a")
+        var no_target = AdaptiveTextSet.with_site(adaptive_set_default_profile(), "ast://filter#2")
+        no_target.insert("a")
+        # @capture(exec): both are refused with the identity message
+        step("Verify both are refused with the identity message")
+        val first = adaptive_set_filter_observed(no_site, keep_b_and_c)
+        val second = adaptive_set_filter_observed(no_target, keep_b_and_c)
+        expect(first.is_err()).to_be(true)
+        expect(second.is_err()).to_be(true)
+        expect(first.unwrap_err()).to_contain("site and target identities")
+
+    it "refuses a source whose snapshot disagrees with its size":
+        # @req REQ-PSC-003
+        step("Corrupt the size field of a one-key set to a negative value, then to a larger one")
+        var negative = sited(["a"])
+        negative.size = -1
+        var larger = sited(["a"])
+        larger.size = 2
+        # @capture(exec): both are refused as incomplete
+        step("Verify both are refused as incomplete")
+        expect(adaptive_set_filter_observed(negative, keep_b_and_c).unwrap_err()).to_contain("incomplete")
+        expect(adaptive_set_filter_observed(larger, keep_b_and_c).unwrap_err()).to_contain("incomplete")
+
+    it "refuses duplicated backing storage even when the cardinality matches":
+        # @req REQ-PSC-003
+        step("Store the same key twice while the size field says two")
+        var dup = sited([])
+        dup.linear_values = ["a", "a"]
+        dup.size = 2
+        # @capture(exec): the sortedness check rejects it
+        step("Verify the sortedness check rejects it")
+        expect(adaptive_set_filter_observed(dup, keep_b_and_c).unwrap_err()).to_contain("not a sorted set")
+
+    it "discards the partial result when the predicate fails":
+        # @req REQ-PSC-003
+        step("Filter a, b, c with a predicate that fails on c")
+        val outcome = adaptive_set_filter_observed(sited(["a", "b", "c"]), fail_on_c)
+        # @capture(exec): the failure reason is propagated and no result is returned
+        step("Verify the failure reason is propagated and no result is returned")
+        expect(outcome.is_err()).to_be(true)
+        expect(outcome.unwrap_err()).to_equal("predicate refused c")

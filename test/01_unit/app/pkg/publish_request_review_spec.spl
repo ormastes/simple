@@ -1,0 +1,84 @@
+# AUTHORED_UNRUN: pure review contracts, no provider authentication/admission claim.
+use std.spec.{describe, it, expect}
+use app.pkg.publish_request_review.{review_package_release_request_v1, TrustedGithubPublisherEvidenceV1}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+fn _review_fixture_provider() -> TrustedGithubPublisherEvidenceV1:
+    TrustedGithubPublisherEvidenceV1(repository: "https://github.com/ormastes/simple-package-greeting", owner_id: 2378857, repository_id: 1477678732)
+
+fn _review_fixture_namespace() -> [u8]:
+    text_to_bytes_linear("""{schema: simple-registry-namespace/1, registry_id: simple.official, namespace: ormastes,
+package_id: "@ormastes/greeting", repository: "https://github.com/ormastes/simple-package-greeting",
+github_owner_id: 2378857, github_repository_id: 1477678732, administrator_github_id: 2378857,
+submission_pr: 2, submission_head: "3bcbc6a53a24e10761e72e80c009bdf2141698d8",
+submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8", trusted_base: "b666182510f5de5994ace78a1677f6970dc6b1bb"}""")
+
+fn _review_fixture_proposal(terminal_lf: bool) -> SdnValue:
+    val release = parse_config("""{schema: simple-registry-release/1,
+package: {registry: simple.official, name: "@ormastes/greeting", version: "1.0.0", kind: library},
+dependencies: [], artifacts: [{sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", length: 18,
+artifact: {role: distribution}, platform: {host: x86_64-pc-windows-msvc, profile: release}, compatibility: {package_epoch: 3}}]}""").unwrap()
+    var bytes = text_to_bytes_linear(sdn_encode_canonical(release))
+    if terminal_lf: bytes.push(10u8)
+    SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-proposal/1"), "status": SdnValue.String("prepared"),
+        "authority": SdnValue.String("local_unverified"), "identity_verified": SdnValue.Bool(false),
+        "repository": SdnValue.String(_review_fixture_provider().repository), "tag": SdnValue.String("v1.0.0"),
+        "release": release, "sidecar": SdnValue.Dict({"sha256": SdnValue.String(package_bytes_sha256(bytes).unwrap()), "length": SdnValue.Int(bytes.len())}),
+        "archive": SdnValue.Dict({"sha256": SdnValue.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "length": SdnValue.Int(18), "https": SdnValue.String("https://github.com/ormastes/simple-package-greeting/releases/download/v1.0.0/greeting.spk")})})
+
+fn _review_fixture_envelope(proposal: SdnValue) -> [u8]:
+    val id = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(proposal))).unwrap()
+    text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-request/1"),
+        "request_id": SdnValue.String(id), "proposal": proposal})))
+
+describe "official publication review without admission":
+    it "distinguishes canonical sidecars with and without exactly one LF":
+        val plain = review_package_release_request_v1(_review_fixture_envelope(_review_fixture_proposal(false)), _review_fixture_namespace(), _review_fixture_provider()).unwrap()
+        val newline = review_package_release_request_v1(_review_fixture_envelope(_review_fixture_proposal(true)), _review_fixture_namespace(), _review_fixture_provider()).unwrap()
+        expect(newline.sidecar_bytes.len()).to_equal(plain.sidecar_bytes.len() + 1)
+        expect(newline.selection.sidecar_sha256 == plain.selection.sidecar_sha256).to_be(false)
+        expect(plain.selection.artifact.variant.host).to_equal("x86_64-pc-windows-msvc")
+        expect(plain.declared_artifacts).to_equal([plain.selection.artifact])
+        expect(plain.evidence_needed).to_contain("current_moderation_and_admission")
+
+    it "refuses independently observed repository transfers and foreign repository evidence":
+        val request = _review_fixture_envelope(_review_fixture_proposal(false))
+        val transferred = TrustedGithubPublisherEvidenceV1(repository: _review_fixture_provider().repository, owner_id: 9, repository_id: 1477678732)
+        expect(review_package_release_request_v1(request, _review_fixture_namespace(), transferred).is_err()).to_be(true)
+        val foreign = TrustedGithubPublisherEvidenceV1(repository: "https://github.com/foreign/repository", owner_id: 2378857, repository_id: 1477678732)
+        expect(review_package_release_request_v1(request, _review_fixture_namespace(), foreign).is_err()).to_be(true)
+
+    it "refuses stale request hashes after variant edits and archive digest mismatch even with a fresh request ID":
+        val stale = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-request/1"),
+            "request_id": SdnValue.String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            "proposal": _review_fixture_proposal(false)})
+        expect(review_package_release_request_v1(text_to_bytes_linear(sdn_encode_canonical(stale)), _review_fixture_namespace(), _review_fixture_provider()).is_err()).to_be(true)
+        var proposal = match _review_fixture_proposal(false):
+            case SdnValue.Dict(fields): fields
+            case _: panic("Expected proposal mapping")
+        proposal["archive"] = SdnValue.Dict({"sha256": SdnValue.String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            "length": SdnValue.Int(18), "https": SdnValue.String("https://github.com/ormastes/simple-package-greeting/releases/download/v1.0.0/greeting.spk")})
+        expect(review_package_release_request_v1(_review_fixture_envelope(SdnValue.Dict(proposal)), _review_fixture_namespace(), _review_fixture_provider()).is_err()).to_be(true)
+
+    it "rejects variant changes that no longer reconstruct the bound sidecar":
+        var proposal = match _review_fixture_proposal(false):
+            case SdnValue.Dict(fields): fields
+            case _: panic("Expected proposal mapping")
+        var release = match proposal["release"]:
+            case SdnValue.Dict(fields): fields
+            case _: panic("Expected release mapping")
+        val artifacts = match release["artifacts"]:
+            case SdnValue.Array(values): values
+            case _: panic("Expected artifacts")
+        var candidate = match artifacts[0]:
+            case SdnValue.Dict(fields): fields
+            case _: panic("Expected artifact mapping")
+        candidate["platform"] = SdnValue.Dict({"host": SdnValue.String("x86_64-unknown-linux-gnu"), "profile": SdnValue.String("release")})
+        release["artifacts"] = SdnValue.Array([SdnValue.Dict(candidate)])
+        proposal["release"] = SdnValue.Dict(release)
+        expect(review_package_release_request_v1(_review_fixture_envelope(SdnValue.Dict(proposal)), _review_fixture_namespace(), _review_fixture_provider()).is_err()).to_be(true)

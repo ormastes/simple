@@ -14,7 +14,19 @@ use std.spec.{describe, context, it, slow_it, expect}
 use std.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.backend_probe.{BackendStatus, BackendProbeResult, backend_status_text, STATUS_OK, STATUS_FALLBACK, BACKEND_CPU, BACKEND_SOFTWARE}
 use std.gpu.engine2d.color.{rgb, color_r, color_g, color_b}
-use std.nogc_sync_mut.env.platform.{is_macos}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+
+fn paint_vulkan_probe_scene(engine: Engine2D):
+    engine.clear(rgb(3, 5, 7))
+    engine.draw_rect_filled(1, 1, 8, 5, rgb(40, 70, 100))
+    engine.draw_line(0, 12, 31, 12, rgb(220, 220, 40), 1)
+    engine.draw_circle(24, 7, 4, rgb(10, 200, 30))
+    engine.draw_circle_filled(6, 18, 3, rgb(200, 60, 20))
+    engine.draw_triangle_filled(18, 15, 14, 22, 25, 22, rgb(90, 160, 230))
+    engine.draw_gradient_rect(26, 14, 5, 8, rgb(255, 0, 0), rgb(0, 0, 255))
+    engine.set_clip(25, 0, 7, 7)
+    engine.draw_rect_filled(22, 0, 10, 10, rgb(8, 180, 200))
+    engine.clear_clip()
 
 fn make_ok_sentinel(req: text, sel: text, fmt: text) -> BackendProbeResult:
     BackendProbeResult(
@@ -82,6 +94,25 @@ fn make_fallback_sentinel(req: text, sel: text) -> BackendProbeResult:
 fn is_strict_fallback_violation(r: BackendProbeResult) -> bool:
     backend_status_text(r.status) == STATUS_FALLBACK and r.requested_name != BACKEND_CPU and r.requested_name != BACKEND_SOFTWARE
 
+fn assert_strict_backend(name: text, shader_format: text):
+    val probe = Engine2D.probe_backend(16, 16, name)
+    print(probe.diagnostic_text())
+    expect(probe.requested_name).to_equal(name)
+    expect(probe.selected_name).to_equal(name)
+    expect(probe.api_name).to_equal(name)
+    expect(probe.shader_format).to_equal(shader_format)
+
+    # Probe SELF-consistency — these are claims about the probe object's own
+    # fields agreeing with each other, not predictions about the later create,
+    # so they stay hard assertions.
+    val probe_ready = probe.status == BackendStatus.Initialized
+    if probe_ready:
+        expect(probe.available).to_equal(true)
+    else:
+        expect(probe.status == BackendStatus.Unavailable or probe.status == BackendStatus.Failed).to_equal(true)
+        expect(probe.available).to_equal(false)
+        expect(probe.fallback_reason.len()).to_be_greater_than(0)
+
 describe "backend_probe — AC-1: strict probe, no silent fallback":
 
     describe "BackendProbeResult field contract":
@@ -101,25 +132,6 @@ describe "backend_probe — AC-1: strict probe, no silent fallback":
         it "AC-1: probe result carries shader_format field":
             val r: BackendProbeResult = make_ok_sentinel("vulkan", "vulkan", "spirv")
             expect(r.shader_format).to_equal("spirv")
-
-fn assert_strict_backend(name: text, shader_format: text):
-    val probe = Engine2D.probe_backend(16, 16, name)
-    print(probe.diagnostic_text())
-    expect(probe.requested_name).to_equal(name)
-    expect(probe.selected_name).to_equal(name)
-    expect(probe.api_name).to_equal(name)
-    expect(probe.shader_format).to_equal(shader_format)
-
-    # Probe SELF-consistency — these are claims about the probe object's own
-    # fields agreeing with each other, not predictions about the later create,
-    # so they stay hard assertions.
-    val probe_ready = probe.status == BackendStatus.Initialized
-    if probe_ready:
-        expect(probe.available).to_equal(true)
-    else:
-        expect(probe.status == BackendStatus.Unavailable or probe.status == BackendStatus.Failed).to_equal(true)
-        expect(probe.available).to_equal(false)
-        expect(probe.fallback_reason.len()).to_be_greater_than(0)
 
         it "AC-1: fallback sentinel from GPU request is a strict violation":
             val r: BackendProbeResult = make_fallback_sentinel("vulkan", "cpu")
@@ -178,11 +190,11 @@ fn assert_strict_backend(name: text, shader_format: text):
         slow_it "executes Metal MSL when initialized or reports structured unavailability":
             assert_strict_backend("metal", "msl")
 
-        it "reports the macOS Metal gate without emulation on non-macOS hosts":
-            if not is_macos():
+        it "reports the Apple Metal gate without emulation on non-Apple hosts":
+            if not is_apple_metal_platform():
                 val probe = Engine2D.probe_backend(16, 16, "metal")
                 expect(probe.status).to_equal(BackendStatus.Unavailable)
-                expect(probe.feature_gate).to_equal("macos")
+                expect(probe.feature_gate).to_equal("apple_metal")
             print "[probe-gpu] RUN VERDICT: this run's GPU evidence is exactly the set of '[probe-gpu] <backend>: GPU-PROVEN' lines above."
             print "[probe-gpu] RUN VERDICT: every '[probe-gpu] <backend>: GPU BRANCH SKIPPED' line marks an example that proves NOTHING about the GPU path."
             print "[probe-gpu] RUN VERDICT: a PASS with no GPU-PROVEN line does NOT attest any GPU backend — read it as 'device unavailable', not as 'GPU works'."

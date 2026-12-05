@@ -1,0 +1,46 @@
+#!/bin/sh
+# Exercise each owned file-lock ABI on its native host and keep legacy linkage separate.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime="$root/src/runtime"
+work=$(mktemp -d "${TMPDIR:-/tmp}/simple-file-lock-owners.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+cc=${CC:-clang}
+
+case $(host_os) in
+    linux)
+        ulimit -c 0
+        "$cc" -std=c11 -Wall -Wextra -Werror -pthread "$runtime/test/runtime_file_lock_owned_v2_test.c" \
+            -o "$work/owned-linux"
+        TMPDIR="$work" timeout 30 "$work/owned-linux"
+        printf 'PASS: runtime_file_lock_owned_v2_test (native Linux owned lock)\n'
+        # Both split C and Rust export this ABI too. Link only the legacy
+        # provider so the contention checks actually exercise unix_common.h.
+        "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+            -I"$runtime" -c "$runtime/runtime.c" -o "$work/legacy.o"
+        "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+            -I"$runtime" "$runtime/test/runtime_file_lock_zero_timeout_v2_test.c" "$work/legacy.o" \
+            -Wl,--gc-sections -lm -lpthread -o "$work/legacy-trylock"
+        TMPDIR="$work" timeout 30 "$work/legacy-trylock"
+        printf 'PASS: runtime_file_lock_zero_timeout_v2_test (legacy runtime.c)\n'
+        ;;
+    windows)
+        "$cc" -std=c11 -Wall -Wextra -Werror "$runtime/test/runtime_file_lock_owned_windows_v2_test.c" \
+            -o "$work/owned-windows.exe"
+        "$work/owned-windows.exe"
+        printf 'PASS: runtime_file_lock_owned_windows_v2_test (native Windows owned lock)\n'
+        ;;
+    macos)
+        "$cc" -std=gnu11 -Wall -Wextra -Werror -pthread \
+            "$runtime/test/runtime_file_lock_owned_posix_unknown_v2_test.c" \
+            -o "$work/owned-macos"
+        "$work/owned-macos"
+        printf 'PASS: runtime_file_lock_owned_posix_unknown_v2_test (native macOS owned lock)\n'
+        ;;
+    *)
+        printf 'File-lock owner gate requires a native Linux, Windows, or macOS host.\n' >&2
+        exit 2
+        ;;
+esac

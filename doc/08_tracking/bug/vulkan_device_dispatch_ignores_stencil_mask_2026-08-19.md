@@ -161,3 +161,33 @@ stage2 binary has no test/run command. Vulkan-vs-software masked-scene
 readback parity (`native_shader_backend_readback_matrix_spec.spl`) likewise
 awaits the admitted compiler. Status: fix-implemented-verification-pending
 (no new source change this lane).
+
+## 2026-12-04 Windows run (seed simple-local-20261202-carbon)
+
+`backend_vulkan_mask_plane_spec.spl` was RUN: 24/26 before, 25/26 after.
+
+- Fixed (REQ-LIB-GPU-VKMASK-002): a later refactor dropped the translucent
+  arm that ba79ea67293 had ahead of the mask arm, so a masked translucent
+  rect went through `draw_image` (copy) and overwrote the destination with
+  the raw colour. The masked arm of `_draw_rect_filled_impl` now sends
+  `color_a < 255` to `draw_image_blend`, which still honours the stencil.
+- Still RED (REQ-LIB-GPU-VKMASK-026, thick-run overlap): the routing is now
+  right, but the overlap pixel is `0xC0112234` against the oracle's
+  `0xBF112233`, and the first fallback reason is `image-blend-host-fallback`
+  against the oracle's `image-copy-host-fallback`. The value comes from
+  `blend_solid` (Chrome's solid-fill rule, used by `_emu_blend_over`), which
+  replaced the straight-alpha formula that the oracle comment assumes.
+  Owner decision needed: re-derive the oracle from `blend_solid`, or treat
+  the RGB drift on an identical-colour overlap as a blend bug.
+
+Status unchanged: fix-implemented-verification-pending.
+
+## 2026-12-05 REQ-026 owner decision (blend result accepted)
+
+Owner accepted the blend-path result for REQ-LIB-GPU-VKMASK-026: a translucent
+fill through a stencil mask goes SRC_OVER via `draw_image_blend` /
+`blend` (image rule, `_blend_premul_over`), not the image-copy result. Re-run on the carbon seed showed the
+real overlap pixel is `0xC0112134`; the `0xC0112234` in the 2026-12-04 note
+above was a mis-transcription (G byte 0x22 is wrong). Hand check,
+src/lib/gc_async_mut/gpu/engine2d/color.spl:80-83 (dst alpha 128): oa=192; G=34 -> p=25 -> 33=0x21; B=51 ->
+52=0x34; R=17. Oracle is now `0xC0112134`, reason `image-blend-host-fallback`.

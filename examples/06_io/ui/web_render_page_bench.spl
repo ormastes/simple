@@ -1,0 +1,63 @@
+# Render one HTML page N times IN ONE PROCESS through the pure-Simple web lane
+# and print per-frame wall time. The perf leg of
+# scripts/check/check-web-4k-perf-parity.shs reads these receipt lines; frame 0
+# is the cold frame, frames 1..N-1 are the warm frames it judges.
+#
+# Usage (all inputs by env, so the driver needs no argv parsing):
+#   BENCH_HTML=<page.html> BENCH_W=3840 BENCH_H=2160 BENCH_N=4 \
+#   [BENCH_PPM=<out.ppm>] SIMPLE_2D_BACKEND=vulkan SIMPLE_2D_BACKEND_STRICT=1 \
+#   bin/simple run examples/06_io/ui/web_render_page_bench.spl
+#
+# Receipt lines (stdout):
+#   bench backend_requested=<b> backend_reported=<b> reason=<r> size=<W>x<H> page=<p>
+#   bench startup_us=<n>
+#   bench frame=<i> us=<n> px=<n> sample_cs=<n>
+#   bench wrote_ppm=<path> ok=<bool>       (last frame, when BENCH_PPM is set)
+#   bench total_us=<n>
+# A run whose backend_reported differs from backend_requested rendered on a
+# fallback and must be discarded by the caller.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend,
+    simple_web_resolved_engine2d_backend_name_with_reason}
+use common.image.ppm_decode.{encode_ppm_p6}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.io_runtime.{read_file, env_get, time_now_unix_micros}
+
+fn int_env(key: text, fallback: i32) -> i32:
+    val v = env_get(key) ?? ""
+    if v == "": fallback else: v.to_i32()
+
+fn main() -> i64:
+    val t0 = time_now_unix_micros()
+    val page = env_get("BENCH_HTML") ?? ""
+    if page == "":
+        print "bench error=no-BENCH_HTML"
+        return 2
+    val w = int_env("BENCH_W", 900)
+    val h = int_env("BENCH_H", 760)
+    val n = int_env("BENCH_N", 4)
+    val backend = env_get("SIMPLE_2D_BACKEND") ?? "cpu_simd"
+    val (reported, reason) = simple_web_resolved_engine2d_backend_name_with_reason(w, h, backend)
+    print "bench backend_requested={backend} backend_reported={reported} reason={reason} size={w}x{h} page={page}"
+    val html = read_file(page)
+    print "bench startup_us={time_now_unix_micros() - t0}"
+    val out_ppm = env_get("BENCH_PPM") ?? ""
+    var i = 0
+    while i < n:
+        val f0 = time_now_unix_micros()
+        val px = simple_web_render_html_to_pixels_with_engine2d_backend(html, w, h, backend)
+        val dt = time_now_unix_micros() - f0
+        # A sparse checksum keeps the frame observable without a full pass.
+        var cs: i64 = 0
+        var j = 0
+        while j < px.len():
+            cs = cs + (px[j] as i64)
+            j = j + 997
+        print "bench frame={i} us={dt} px={px.len()} sample_cs={cs}"
+        if i == n - 1 and out_ppm != "":
+            val ok = file_write_bytes(out_ppm, encode_ppm_p6(w.to_u32(), h.to_u32(), px))
+            print "bench wrote_ppm={out_ppm} ok={ok}"
+        i = i + 1
+    print "bench total_us={time_now_unix_micros() - t0}"
+    0

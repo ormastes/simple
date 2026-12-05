@@ -195,28 +195,74 @@ fn is_stale_db_temp(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".sdn.tmp") || name.ends_with(".cache.tmp"))
 }
 
-/// Clean up stale temporary database files from crashed writes
-/// This removes any .sdn.tmp and .cache.tmp files left over from interrupted atomic writes
+/// True when this CLI invocation runs an interactive workspace command or test/build tool
+/// that may leave `.sdn.tmp` / `.cache.tmp` staging files in `doc/08_tracking/*` or `.simple/`.
+/// Pure script runs (`simple run <file.spl>`, `simple <file.spl>`, `-c`, `--version`, `--help`)
+/// never write tracking databases and must not scan thousands of tracking docs on startup.
+fn should_cleanup_stale_db_on_startup() -> bool {
+    if let Ok(val) = std::env::var("SIMPLE_DB_CLEANUP") {
+        return matches!(val.as_str(), "1" | "true" | "TRUE" | "yes" | "YES");
+    }
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "-c" || s == "--version" || s == "-v" || s == "--help" || s == "-h" {
+            return false;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        if s == "run" || s.ends_with(".spl") || s.ends_with(".shs") {
+            return false;
+        }
+        return matches!(
+            s.as_ref(),
+            "test"
+                | "build"
+                | "native-build"
+                | "check"
+                | "compile"
+                | "todo"
+                | "feature"
+                | "task"
+                | "bug"
+                | "dashboard"
+                | "mcp"
+                | "lsp"
+                | "cache"
+                | "init"
+                | "verify"
+                | "gen-lean"
+        );
+    }
+    false
+}
+
+/// Clean up stale temporary database files from crashed writes.
+/// This removes any `.sdn.tmp` and `.cache.tmp` files left over from interrupted atomic writes.
 pub fn cleanup_stale_db_files(metrics: &mut StartupMetrics) {
     let cleanup_start = std::time::Instant::now();
+    if !should_cleanup_stale_db_on_startup() {
+        metrics.record(crate::StartupPhase::DbCleanup, cleanup_start.elapsed());
+        return;
+    }
 
-    // Check for stale .sdn.tmp and .cache.tmp files in common database locations
-    let db_locations = vec![
-        PathBuf::from("doc/08_tracking/todo"),
-        PathBuf::from("doc/08_tracking/feature"),
-        PathBuf::from("doc/08_tracking/task"),
-        PathBuf::from("doc/08_tracking/bug"),
-        PathBuf::from("doc/08_tracking/test"),
-        PathBuf::from(".simple"),
+    // Tracking DB staging temps (`.sdn.tmp`) live directly inside the category
+    // directory, never deep inside the 10k+ markdown bug reports. Avoid
+    // recursive WalkDir on `doc/08_tracking/*`.
+    let flat_db_locations = [
+        Path::new("doc/08_tracking/todo"),
+        Path::new("doc/08_tracking/feature"),
+        Path::new("doc/08_tracking/task"),
+        Path::new("doc/08_tracking/bug"),
+        Path::new("doc/08_tracking/test"),
     ];
 
-    for location in db_locations {
+    for location in flat_db_locations {
         if !location.exists() {
             continue;
         }
-
-        // Search for stale atomic-write artifacts
-        if let Ok(entries) = fs::read_dir(&location) {
+        if let Ok(entries) = fs::read_dir(location) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if is_stale_db_temp(&path) {
@@ -224,10 +270,20 @@ pub fn cleanup_stale_db_files(metrics: &mut StartupMetrics) {
                 }
             }
         }
+    }
 
-        // Also check subdirectories recursively (for nested database files)
-        WalkDir::new(&location)
+    let simple_dir = Path::new(".simple");
+    if simple_dir.exists() {
+        WalkDir::new(simple_dir)
+            .max_depth(3)
             .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 1 && e.file_type().is_dir() {
+                    !e.file_name().to_string_lossy().starts_with("native-objects-")
+                } else {
+                    true
+                }
+            })
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .for_each(|entry| {

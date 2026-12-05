@@ -14,7 +14,8 @@
 #   every other number is Float; json_value_as_number widens both to f64,
 #   which is exactly the value the dynamic parser stores
 
-use std.common.json.tokenizer.{json_tokenize, json_unescape_string}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded, json_unescape_string, json_token_depth_error}
 
 pub enum JsonValue:
     Null
@@ -41,7 +42,7 @@ fn _json_value_number(token: text) -> JsonValue:
             integral = false
         i = i + 1
     if integral:
-        return JsonValue.Int(token.to_int())
+        return JsonValue.Int(token.to_int() ?? 0)
     JsonValue.Float(token.to_float())
 
 fn _json_value_key_index(keys: [text], key: text) -> i64:
@@ -134,8 +135,7 @@ fn _json_value_object_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys
         p = step.next
     Err("Unclosed object")
 
-fn _json_value_parse(src: text, reject_duplicate_keys: bool) -> Result<JsonValue, text>:
-    val tokens = json_tokenize(src)
+fn _json_value_parse_tokens(tokens: [(text, text)], reject_duplicate_keys: bool) -> Result<JsonValue, text>:
     if tokens.len() == 0:
         return Err("Empty input")
     val step = _json_value_at(tokens, 0, reject_duplicate_keys)?
@@ -145,13 +145,23 @@ fn _json_value_parse(src: text, reject_duplicate_keys: bool) -> Result<JsonValue
 
 pub fn json_parse_value(src: text) -> Result<JsonValue, text>:
     """Parse JSON text into a typed JsonValue, or Err(message)."""
-    _json_value_parse(src, false)
+    _json_value_parse_tokens(json_tokenize(src), false)
 
 pub fn json_parse_value_strict(src: text) -> Result<JsonValue, text>:
     """json_parse_value that rejects duplicate decoded object names at every
     nesting level with Err("Duplicate object key") (the typed counterpart of
     the dynamic json_parse_strict_with_error)."""
-    _json_value_parse(src, true)
+    _json_value_parse_tokens(json_tokenize(src), true)
+
+pub fn json_parse_value_strict_bounded(src: text, limits: JsonParseLimits) -> Result<JsonValue, text>:
+    """Parse typed JSON under byte, token, and nesting budgets and reject duplicate keys."""
+    val (valid, tokens, tokenize_error) = json_tokenize_bounded(src, limits.max_source_bytes, limits.max_tokens)
+    if not valid:
+        return Err(tokenize_error)
+    val depth_error = json_token_depth_error(tokens, limits.max_depth)
+    if depth_error != "":
+        return Err(depth_error)
+    _json_value_parse_tokens(tokens, true)
 
 pub fn json_value_type(value: JsonValue) -> text:
     """Dynamic-parser type tag: null, boolean, number, string, array, object."""

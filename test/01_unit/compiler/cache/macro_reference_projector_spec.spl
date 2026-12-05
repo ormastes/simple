@@ -8,7 +8,8 @@ use std.spec.*
 use compiler.common.cache_contract.guard_id_v1.{GuardEvalV1, guard_id_v1}
 use compiler.frontend.parser.macro_registry.{MacroDef, MacroIntroDecl}
 use compiler.common.cache_contract.macro_reference_manifest_v1.{
-    MacroUseStatusV1, macro_definition_table_encode_v1, macro_use_status_tag_v1}
+    MacroUseStatusV1, MacroNameMembershipV1, macro_definition_table_encode_v1, macro_use_status_tag_v1,
+    macro_def_id_canonical_v1, macro_use_table_encode_v1, package_macro_name_index_build_v1}
 use compiler.frontend.cache_artifact.macro_reference_projector.{
     MacroSourceDefV1, MacroSourceInvocationV1, MacroModuleSourceV1,
     MacroModuleProjectionV1, project_macro_module_v1, project_macro_module_guarded_v1,
@@ -186,3 +187,67 @@ describe "GuardId-driven activation and active guard root":
         val p = project_macro_module_guarded_v1(module_b([inv("r1", "double")]), [a], "sha256/p",
             [GuardEvalV1(guard: guard_id_v1("cfg", "target_os = \"plan9\""), evaluable: false, active: false)])
         expect(p.use_table.uses[0].coverage).to_equal("conservative")
+
+# Acceptance for projection-local scope snapshots and one-pass public grouping.
+describe "Projection scope snapshot and canonical public membership":
+    it "matches the explicit membership oracle with duplicate origins and private names":
+        val a = project_macro_module_v1(module_a("x + x"), [])
+        var hidden = sdef("hidden", "x", [], [])
+        hidden.is_public = false
+        val z = project_macro_module_v1(MacroModuleSourceV1(package: "pkg", module: "z", source_id: "z.spl",
+            defs: [sdef("double", "x", [], []), hidden], invocations: []), [])
+        var aid = ""
+        var qid = ""
+        var zid = ""
+        for entry in a.def_table.entries:
+            if entry.macro_name == "double": aid = macro_def_id_canonical_v1(entry.def_id)
+            if entry.macro_name == "quad": qid = macro_def_id_canonical_v1(entry.def_id)
+        for entry in z.def_table.entries:
+            if entry.macro_name == "double": zid = macro_def_id_canonical_v1(entry.def_id)
+        expect(aid == "").to_equal(false)
+        expect(qid == "").to_equal(false)
+        expect(zid == "").to_equal(false)
+        step("Build the expected sorted canonical origin groups independently")
+        val oracle = package_macro_name_index_build_v1("pkg", [
+            MacroNameMembershipV1(scoped_name: "double", def_ids: [aid, zid]),
+            MacroNameMembershipV1(scoped_name: "quad", def_ids: [qid])])
+        step("Project out of order and repeat the same imported module")
+        val actual = package_macro_name_index_v1("pkg", [z, a, a])
+        expect(actual.membership_root).to_equal(oracle.membership_root)
+        expect(actual.candidate_root).to_equal(oracle.candidate_root)
+        expect(actual.entries.len()).to_equal(2)
+        expect(actual.entries[0].def_ids).to_equal([aid, zid])
+        expect(actual.entries[1].def_ids).to_equal([qid])
+
+    it "retains multi-site ownership and only invalidates consumed body changes":
+        val caller = MacroModuleSourceV1(package: "pkg", module: "caller", source_id: "caller.spl",
+            defs: [sdef("outer", "double(missing1(missing2(x)))", ["double", "missing1", "missing2"], ["gen_outer"])],
+            invocations: [inv("r2", "outer"), inv("r1", "outer"), inv("r2", "outer")])
+        val a = project_macro_module_v1(module_a("x + x"), [])
+        val b = project_macro_module_v1(caller, [a])
+        step("Repeat the unchanged projection and compare the full sealed tables")
+        val identical = project_macro_module_v1(caller, [a])
+        expect(macro_definition_table_encode_v1(identical.def_table)).to_equal(macro_definition_table_encode_v1(b.def_table))
+        expect(macro_use_table_encode_v1(identical.use_table)).to_equal(macro_use_table_encode_v1(b.use_table))
+        expect(b.use_table.uses.len()).to_equal(2)
+        expect(b.use_table.uses[0].region_id).to_equal("r1")
+        expect(b.use_table.uses[1].region_id).to_equal("r2")
+        expect(b.generated_public_names).to_equal(["gen_outer"])
+        expect(b.diagnostics.len()).to_equal(1)
+        expect(b.diagnostics[0].code).to_equal("E-MACRO-INTRO-COLLISION")
+        step("Change only an unconsumed body without changing the visible scope")
+        var unused_edit = module_a("x + x")
+        unused_edit.defs[1] = sdef("quad", "x * 4", ["double"], [])
+        val unused = project_macro_module_v1(caller, [project_macro_module_v1(unused_edit, [])])
+        expect(macro_def_key_of_v1(unused, "outer")).to_equal(macro_def_key_of_v1(b, "outer"))
+        expect(macro_use_table_encode_v1(unused.use_table)).to_equal(macro_use_table_encode_v1(b.use_table))
+        step("Change a consumed body and retain both re-expansion sites")
+        val consumed = project_macro_module_v1(caller, [project_macro_module_v1(module_a("x * 2"), [])])
+        val delta = macro_projection_diff_v1(b, consumed)
+        expect(delta.reexpand_use_ids).to_equal(["caller.spl#r1", "caller.spl#r2"])
+        expect(delta.removed_use_ids.len()).to_equal(0)
+        step("Resolve a missing nested name and invalidate both absence-dependent expansions")
+        var appeared = module_a("x + x")
+        appeared.defs = appeared.defs.push(sdef("missing2", "x", [], []))
+        val resolved = project_macro_module_v1(caller, [project_macro_module_v1(appeared, [])])
+        expect(macro_projection_diff_v1(b, resolved).reexpand_use_ids).to_equal(["caller.spl#r1", "caller.spl#r2"])

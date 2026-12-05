@@ -205,8 +205,111 @@ fn scv_jj_read_change_id(repo: text, rev: text) -> text:
 fn scv_jj_read_commit_id(repo: text, rev: text) -> text:
     scv_jj_template(repo, rev, "commit_id.short(12)").trim()
 
-export JJ_PINNED_VERSION, JjExecResult
+pub fn scv_jj_read_tree_id(repo: text, rev: text) -> text:
+    scv_jj_template(repo, rev, "self.tree().id().short(12)").trim()
+
+pub fn scv_jj_read_operation_id(repo: text) -> text:
+    val r = scv_jj_exec(repo, ["op", "log", "--no-graph", "--limit", "1", "-T", "id.short(12)"])
+    if not r.ok:
+        return ""
+    r.stdout.trim()
+
+# --- argv-preserving git->jj translator ---------------------------------
+
+pub struct JjTranslationPlan:
+    classification: text
+    commands: [[text]]
+    warning: text
+
+fn _jj_tail(argv: [text], start: i64) -> [text]:
+    var out: [text] = []
+    var i = start
+    while i < argv.len():
+        out.push(argv[i])
+        i = i + 1
+    out
+
+fn _jj_concat(prefix: [text], suffix: [text]) -> [text]:
+    var out: [text] = []
+    for item in prefix:
+        out.push(item)
+    for item in suffix:
+        out.push(item)
+    out
+
+# Translate git/raw/jj argv into a list of exact [text] argv arrays without
+# space-joining or re-splitting, preserving multi-word argument boundaries.
+pub fn translate(argv: [text]) -> JjTranslationPlan:
+    if argv.len() == 0:
+        return JjTranslationPlan(classification: "direct_jj", commands: [["jj"]], warning: "")
+    if argv[0] == "raw" and argv.len() > 1:
+        return JjTranslationPlan(classification: "raw_passthrough", commands: [_jj_tail(argv, 1)], warning: "")
+    if argv[0] != "git":
+        return JjTranslationPlan(classification: "direct_jj", commands: [_jj_concat(["jj"], argv)], warning: "")
+    if argv.len() < 2:
+        return JjTranslationPlan(classification: "raw_passthrough", commands: [["git"]], warning: "")
+    val verb = argv[1]
+    if verb == "status":
+        return JjTranslationPlan(classification: "direct_jj", commands: [["jj", "status"]], warning: "")
+    if verb == "log" or verb == "diff":
+        return JjTranslationPlan(classification: "direct_jj", commands: [_jj_concat(["jj"], _jj_tail(argv, 1))], warning: "")
+    if verb == "blame" and argv.len() > 2:
+        return JjTranslationPlan(classification: "direct_jj", commands: [_jj_concat(["jj", "file", "annotate"], _jj_tail(argv, 2))], warning: "")
+    if verb == "branch" and argv.len() > 2 and argv[2] == "--list":
+        return JjTranslationPlan(classification: "direct_jj", commands: [["jj", "bookmark", "list"]], warning: "")
+    if verb == "checkout" and argv.len() > 2 and argv[2] != "-b":
+        return JjTranslationPlan(classification: "direct_jj", commands: [_jj_concat(["jj", "new"], _jj_tail(argv, 2))], warning: "")
+    if verb == "checkout" and argv.len() > 3 and argv[2] == "-b":
+        val branch = argv[3]
+        val base_cmd = if argv.len() > 4: _jj_concat(["jj", "new"], _jj_tail(argv, 4)) else: ["jj", "new"]
+        return JjTranslationPlan(
+            classification: "multi_step",
+            commands: [base_cmd, ["jj", "bookmark", "create", branch, "-r", "@"]],
+            warning: ""
+        )
+    if verb == "commit" and argv.len() > 2 and argv[2] == "--amend":
+        return JjTranslationPlan(classification: "direct_jj", commands: [_jj_concat(["jj", "describe"], _jj_tail(argv, 2))], warning: "")
+    if verb == "commit":
+        return JjTranslationPlan(
+            classification: "multi_step",
+            commands: [_jj_concat(["jj", "describe"], _jj_tail(argv, 2)), ["jj", "new"]],
+            warning: ""
+        )
+    if verb == "pull":
+        return JjTranslationPlan(
+            classification: "multi_step",
+            commands: [["jj", "git", "fetch"], ["jj", "rebase", "-d", "main@origin"]],
+            warning: ""
+        )
+    if verb == "push" and argv.len() > 3 and argv[2] == "--bookmark":
+        return JjTranslationPlan(classification: "direct_jj", commands: [["jj", "git", "push", "--bookmark", argv[3]]], warning: "")
+    if verb == "push" and argv.len() > 2 and argv[2] == "--via-worktree":
+        return JjTranslationPlan(classification: "raw_passthrough", commands: [["git", "push", "--via-worktree"]], warning: "")
+    if verb == "clean":
+        return JjTranslationPlan(
+            classification: "raw_passthrough",
+            commands: [_jj_concat(["git"], _jj_tail(argv, 1))],
+            warning: "WARN[RAW]: git clean runs as a serialized raw passthrough"
+        )
+    JjTranslationPlan(classification: "raw_passthrough", commands: [_jj_concat(["git"], _jj_tail(argv, 1))], warning: "")
+
+pub fn scv_jj_translate(argv: [text]) -> JjTranslationPlan:
+    translate(argv)
+
+pub fn scv_jj_exec_translated(repo: text, argv: [text]) -> [JjExecResult]:
+    val plan = translate(argv)
+    var results: [JjExecResult] = []
+    for cmd in plan.commands:
+        if cmd.len() > 0 and cmd[0] == "jj":
+            results.push(scv_jj_exec(repo, _jj_tail(cmd, 1)))
+        else:
+            results.push(_jj_result_refused(cmd.join(" "), "", "ERROR — non-jj passthrough refused by scv_jj_exec_translated"))
+    results
+
+export JJ_PINNED_VERSION, JjExecResult, JjTranslationPlan
 export scv_jj_pinned_version, scv_jj_version, scv_jj_version_matches, scv_jj_version_matches_pin
 export scv_jj_is_mutating, scv_jj_argv, scv_jj_exec, scv_jj_exec_pinned
 export scv_jj_snapshot, scv_jj_describe, scv_jj_describe_rev, scv_jj_new, scv_jj_new_on, scv_jj_undo
 export scv_jj_template, scv_jj_read_description, scv_jj_read_change_id, scv_jj_read_commit_id
+export scv_jj_read_tree_id, scv_jj_read_operation_id
+export translate, scv_jj_translate, scv_jj_exec_translated

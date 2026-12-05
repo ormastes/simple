@@ -1,0 +1,231 @@
+use std.spec.{describe, it, expect, step}
+use std.common.contracts.provider_cli.subscription_profile_v1.{LoginBrowserBackendV1}
+use std.nogc_sync_mut.desktop.shell_open.{is_safe_open_url, open_url_command_for_platform, open_url}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, rt_file_mode}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.io.file_ops.{file_read_text, file_exists}
+use app.io.process_ops.{process_run}
+use app.llm_caret.auth.browser_bridge_v1.{
+    BrowserLaunchResultV1,
+    browser_url_is_safe_v1,
+    browser_osc8_link_v1,
+    detect_common_browser_binary_v1,
+    browser_launch_plan_with_binary_v1,
+    browser_launch_plan_v1,
+    browser_open_for_login_v1,
+    login_browser_hook_script_v1,
+    login_browser_hook_create_v1
+}
+use app.llm_caret.auth.ssh_callback_tunnel_v1.{
+    SshCallbackTunnelPlanV1,
+    ssh_target_is_safe_v1,
+    ssh_callback_port_is_valid_v1,
+    ssh_callback_tunnel_plan_v1
+}
+
+describe "Browser bridge, safe shell_open, and SSH callback tunnel v1":
+    it "validates OAuth URLs with query params and rejects unsafe schemes, whitespace, and control chars":
+        val oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http://127.0.0.1:1455/callback&state=xyz=1"
+        expect(browser_url_is_safe_v1(oauth_url)).to_equal(true)
+        expect(is_safe_open_url(oauth_url)).to_equal(true)
+        expect(is_safe_open_url("http://127.0.0.1:8080/auth?code=1&ok=2")).to_equal(true)
+
+        expect(browser_url_is_safe_v1("")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://")).to_equal(false)
+        expect(browser_url_is_safe_v1("http://")).to_equal(false)
+        expect(browser_url_is_safe_v1("javascript:alert(1)")).to_equal(false)
+        expect(browser_url_is_safe_v1("file:///etc/passwd")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/a b")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/a\nb")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/a\rb")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/a\tb")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/\x1b]8;;bad")).to_equal(false)
+        expect(browser_url_is_safe_v1("https://example.com/\x7f")).to_equal(false)
+
+    it "builds direct-argv shell_open commands for linux, macos, and windows without shell splitting":
+        val oauth_url = "https://auth.example.com/authorize?scope=read&state=a=b"
+        val linux_cmd = open_url_command_for_platform("linux", oauth_url).unwrap()
+        expect(linux_cmd.0).to_equal("xdg-open")
+        expect(linux_cmd.1).to_equal([oauth_url])
+
+        val mac_cmd = open_url_command_for_platform("macos", oauth_url).unwrap()
+        expect(mac_cmd.0).to_equal("open")
+        expect(mac_cmd.1).to_equal([oauth_url])
+
+        val win_cmd = open_url_command_for_platform("windows", oauth_url).unwrap()
+        expect(win_cmd.0).to_equal("cmd")
+        expect(win_cmd.1).to_equal(["/c", "start", "", oauth_url])
+
+        expect(open_url_command_for_platform("linux", "javascript:alert(1)").is_err()).to_equal(true)
+        expect(open_url_command_for_platform("plan9", oauth_url).is_err()).to_equal(true)
+        expect(open_url("https://evil.com\nrm -rf /").is_err()).to_equal(true)
+
+    it "plans IsolatedCommonBrowser argv for Chromium/Chrome and Firefox with isolated profiles":
+        val oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=1&redirect_uri=http://127.0.0.1:9000/cb"
+
+        step("Chromium/Chrome uses --user-data-dir=<dir>")
+        val chrome_plan = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.IsolatedCommonBrowser,
+            oauth_url,
+            "/tmp/caret-sub-chrome-profile",
+            true,
+            "/usr/bin/google-chrome",
+        )
+        expect(chrome_plan.error).to_equal("")
+        expect(chrome_plan.backend_used).to_equal(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        expect(chrome_plan.argv).to_equal([
+            "/usr/bin/google-chrome",
+            "--user-data-dir=/tmp/caret-sub-chrome-profile",
+            "--no-first-run",
+            "--no-default-browser-check",
+            oauth_url,
+        ])
+
+        step("Firefox uses -profile <dir> --no-remote")
+        val ff_plan = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.IsolatedCommonBrowser,
+            oauth_url,
+            "/tmp/caret-sub-ff-profile",
+            true,
+            "/usr/bin/firefox",
+        )
+        expect(ff_plan.error).to_equal("")
+        expect(ff_plan.backend_used).to_equal(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        expect(ff_plan.argv).to_equal([
+            "/usr/bin/firefox",
+            "-profile",
+            "/tmp/caret-sub-ff-profile",
+            "--no-remote",
+            oauth_url,
+        ])
+
+        step("Missing profile dir is rejected and missing binary/display falls back to RemoteUserRelay")
+        val missing_dir = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.IsolatedCommonBrowser,
+            oauth_url,
+            "",
+            true,
+            "/usr/bin/google-chrome",
+        )
+        expect(missing_dir.error).to_equal("browser-profile-dir-required")
+
+        val no_bin = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.IsolatedCommonBrowser,
+            oauth_url,
+            "/tmp/caret-sub-chrome-profile",
+            true,
+            "",
+        )
+        expect(no_bin.error).to_equal("")
+        expect(no_bin.backend_used).to_equal(LoginBrowserBackendV1.RemoteUserRelay)
+        expect(no_bin.fallback_instructions).to_contain(oauth_url)
+
+    it "formats RemoteUserRelay with OSC 8 link and SimpleWebBrowser with honest Google OAuth/HW-key notice":
+        val oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&scope=openid"
+
+        val relay = browser_launch_plan_v1(
+            LoginBrowserBackendV1.RemoteUserRelay,
+            oauth_url,
+            "",
+            false,
+        )
+        expect(relay.error).to_equal("")
+        expect(relay.launched).to_equal(false)
+        expect(relay.backend_used).to_equal(LoginBrowserBackendV1.RemoteUserRelay)
+        expect(relay.argv).to_equal([])
+        expect(relay.display_message).to_contain("\x1b]8;;" + oauth_url + "\x1b\\")
+        expect(relay.fallback_instructions).to_contain(oauth_url)
+
+        val simple_slot = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.SimpleWebBrowser,
+            oauth_url,
+            "",
+            true,
+            "/usr/bin/chromium",
+        )
+        expect(simple_slot.error).to_equal("")
+        expect(simple_slot.backend_used).to_equal(LoginBrowserBackendV1.SimpleWebBrowser)
+        expect(simple_slot.argv).to_equal(["simple", "run", "src/app/browser/main.spl", "--open", oauth_url])
+        expect(simple_slot.display_message).to_contain("Google OAuth")
+        expect(simple_slot.display_message).to_contain("WebAuthn")
+        expect(simple_slot.fallback_instructions).to_contain("/usr/bin/chromium")
+
+        val headless_open = browser_open_for_login_v1(
+            LoginBrowserBackendV1.SystemDefault,
+            oauth_url,
+            "",
+            false,
+        )
+        expect(headless_open.error).to_equal("")
+        expect(headless_open.launched).to_equal(false)
+        expect(headless_open.backend_used).to_equal(LoginBrowserBackendV1.RemoteUserRelay)
+        expect(headless_open.fallback_instructions).to_contain(oauth_url)
+
+        val bad_open = browser_open_for_login_v1(
+            LoginBrowserBackendV1.RemoteUserRelay,
+            "javascript:evil()",
+            "",
+            false,
+        )
+        expect(bad_open.error).to_equal("browser-unsafe-url")
+        val _detected = detect_common_browser_binary_v1()
+        expect(browser_osc8_link_v1("javascript:evil()")).to_equal("")
+
+    it "creates a 0700 POSIX $BROWSER hook script and captures invoked OAuth URL":
+        expect(login_browser_hook_script_v1("").is_err()).to_equal(true)
+        expect(login_browser_hook_script_v1("/tmp/bad\npath").is_err()).to_equal(true)
+
+        val tmp_dir = secure_temp_dir(get_temp_dir(), "sub-l1-hook-test").unwrap()
+        val capture_file = tmp_dir + "/captured_url.txt"
+        val hook_path = login_browser_hook_create_v1(capture_file).unwrap()
+        expect(file_exists(hook_path)).to_equal(true)
+
+        val mode = rt_file_mode(hook_path)
+        expect(mode & 511).to_equal(448)
+
+        val oauth_url = "https://claude.ai/oauth/authorize?code=true&client_id=test&state=s1=s2"
+        val run_res = process_run(hook_path, [oauth_url])
+        expect(run_res.2).to_equal(0)
+
+        val captured = file_read_text(capture_file).trim()
+        expect(captured).to_equal(oauth_url)
+        val _removed = dir_remove_all(tmp_dir)
+
+    it "plans SSH callback tunnels with loopback forwarding and rejects unsafe targets or out-of-range ports":
+        val plan = ssh_callback_tunnel_plan_v1("dev@gpu-box.internal", 1455, 1455).unwrap()
+        expect(plan.ssh_target).to_equal("dev@gpu-box.internal")
+        expect(plan.local_port).to_equal(1455)
+        expect(plan.remote_port).to_equal(1455)
+        expect(plan.argv).to_equal([
+            "ssh",
+            "-N",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            "1455:127.0.0.1:1455",
+            "--",
+            "dev@gpu-box.internal",
+        ])
+        expect(plan.user_command).to_equal("ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 1455:127.0.0.1:1455 -- dev@gpu-box.internal")
+        expect(plan.user_command.contains("ClearAllForwardings")).to_equal(false)
+
+        expect(ssh_callback_port_is_valid_v1(1024)).to_equal(true)
+        expect(ssh_callback_port_is_valid_v1(65535)).to_equal(true)
+        expect(ssh_callback_port_is_valid_v1(1023)).to_equal(false)
+        expect(ssh_callback_port_is_valid_v1(65536)).to_equal(false)
+
+        expect(ssh_callback_tunnel_plan_v1("gpu-box", 80, 8080).is_err()).to_equal(true)
+        expect(ssh_callback_tunnel_plan_v1("gpu-box", 8080, 443).is_err()).to_equal(true)
+        expect(ssh_callback_tunnel_plan_v1("gpu-box", 8080, 70000).is_err()).to_equal(true)
+
+        expect(ssh_target_is_safe_v1("-oProxyCommand=id")).to_equal(false)
+        expect(ssh_target_is_safe_v1("host;rm -rf /")).to_equal(false)
+        expect(ssh_target_is_safe_v1("user@host\nwhoami")).to_equal(false)
+        expect(ssh_target_is_safe_v1("user@@host")).to_equal(false)
+        expect(ssh_target_is_safe_v1("@host")).to_equal(false)
+        expect(ssh_target_is_safe_v1("user@")).to_equal(false)
+        expect(ssh_target_is_safe_v1("host..name")).to_equal(false)
+        expect(ssh_callback_tunnel_plan_v1("-oProxyCommand=id", 8080, 8080).is_err()).to_equal(true)

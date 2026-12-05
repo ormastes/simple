@@ -71,3 +71,13 @@ only if package/publication paths change. Run both direct-env guards, verify no
 `*_spec.spl` exists below `doc/06_spec`, generate/review manuals and run
 `sspec-maintain scan` on changed pairs. Report coverage and NFR evidence explicitly.
 Do not infer production readiness from a documentation-only check.
+
+## Async immutable additions (2026-11-29)
+
+Use the [consolidated acceptance inventory](../../05_design/compiler/node_attributes_master_arch_design_plan_2026-11-29.md#194-immutableasyncmdsoc-additions)
+for the NA-prefixed cases. In addition to stale completion refusal, NA-ASY-05–08
+must exercise a failed attempt with an attached reader, an owner-authorized
+retry, and a fresh read of the replacement. Assert the original typed error
+for the first reader and the replacement value for the fresh reader. For
+NA-ASY-09–12 exercise module import, generic field substitution, and a virtual
+implementation that attempts to strengthen the interface precondition.

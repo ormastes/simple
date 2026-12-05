@@ -1,5 +1,5 @@
 """
-# EventLoop
+# ScriptEventLoop
 
 Macrotask queue with rAF scheduling for the browser engine script host (M15 / REQ-4 / AC-3).
 """
@@ -23,7 +23,7 @@ class MacroTask:
     deadline_micros: i64
     interval_micros: i64
 
-pub class EventLoop:
+pub class ScriptEventLoop:
     """Event loop managing macrotask (setTimeout/setInterval) and rAF queues.
 
     Fields:
@@ -37,9 +37,9 @@ pub class EventLoop:
     _raf_deadline_micros: i64
     _next_id: i64
 
-    static fn new() -> EventLoop:
+    static fn new() -> ScriptEventLoop:
         """Create an empty event loop."""
-        EventLoop(
+        ScriptEventLoop(
             _timers: [], _raf_slots: [], _raf_deadline_micros: -1,
             _next_id: 1
         )
@@ -54,9 +54,18 @@ pub class EventLoop:
 
     fn next_due_micros() -> i64:
         """Return the earliest queued timer or animation-frame deadline."""
+        val timer_due = self.next_timer_due_micros()
+        if (
+            self._raf_slots.len() > 0 and self._raf_deadline_micros >= 0 and
+            (timer_due < 0 or self._raf_deadline_micros < timer_due)
+        ):
+            return self._raf_deadline_micros
+        timer_due
+
+    # @allow(primitive_api) -- clock micros, -1 = none; same shape as next_due_micros
+    fn next_timer_due_micros() -> i64:
+        """Return the earliest queued timer deadline (animation frames excluded)."""
         var earliest: i64 = -1
-        if self._raf_slots.len() > 0:
-            earliest = self._raf_deadline_micros
         for timer in self._timers:
             if (
                 timer.deadline_micros >= 0 and
@@ -66,7 +75,7 @@ pub class EventLoop:
         earliest
 
     me schedule_raf(
-        callback_id: i64, now_micros: i64, origin_micros: i64
+        callback_id: i64, now_micros: i64 = 0, origin_micros: i64 = 0
     ):
         """Register a callback at the next 16ms document-clock boundary."""
         if self._raf_slots.len() >= EVENT_LOOP_MAX_PENDING_TASKS:
@@ -126,23 +135,53 @@ pub class EventLoop:
 
         Interval timers are re-queued with an updated deadline.
         """
-        var fired: [i64] = []
+        self.drain_expired_until(now_micros, now_micros)
+
+    # @allow(primitive_api) -- clock micros, same shape as drain_expired
+    me drain_expired_until(bound_micros: i64, now_micros: i64) -> [i64]:
+        """Like drain_expired, but only timers due at `bound_micros` fire, in
+        deadline order (ties keep registration order); intervals reschedule
+        from `now_micros` (TODO 799)."""
+        var due_tasks: [MacroTask] = []
         var keep: [MacroTask] = []
         var i = 0
         while i < self._timers.len():
             val t = self._timers[i]
-            if t.deadline_micros <= now_micros:
-                fired.push(t.callback_id)
+            if t.deadline_micros <= bound_micros:
+                due_tasks.push(t)
                 if t.interval_micros > 0:
+                    val next_deadline = if (
+                        now_micros > 9223372036854775807 - t.interval_micros
+                    ):
+                        9223372036854775807
+                    else:
+                        now_micros + t.interval_micros
                     keep.push(MacroTask(
                         timer_id: t.timer_id,
                         callback_id: t.callback_id,
-                        deadline_micros: now_micros + t.interval_micros,
+                        deadline_micros: next_deadline,
                         interval_micros: t.interval_micros
                     ))
             else:
                 keep.push(t)
             i = i + 1
+        var s = 1
+        while s < due_tasks.len():
+            val key = due_tasks[s]
+            var j = s - 1
+            while j >= 0:
+                if due_tasks[j].deadline_micros > key.deadline_micros:
+                    due_tasks[j + 1] = due_tasks[j]
+                    j = j - 1
+                else:
+                    break
+            due_tasks[j + 1] = key
+            s = s + 1
+        var fired: [i64] = []
+        var k = 0
+        while k < due_tasks.len():
+            fired.push(due_tasks[k].callback_id)
+            k = k + 1
         self._timers = keep
         fired
 

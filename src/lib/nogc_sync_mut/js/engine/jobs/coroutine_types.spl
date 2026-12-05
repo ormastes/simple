@@ -1,0 +1,161 @@
+# Coroutine (async function / generator / async generator) state and markers.
+#
+# The parser tags a coroutine body with a directive statement at index 0
+# (`"__simple_coroutine:<kind>"`, a no-op string literal when executed), so the
+# AST shape needs no new fields. `await` / `yield` / `yield*` are
+# `JsExpression.Unary` nodes with those operator names.
+
+use std.js.types.js_types.JsValue
+use std.js.types.ast_types.{JsStatement, JsExpression}
+
+pub val JS_CO_NONE: i64 = 0
+pub val JS_CO_ASYNC: i64 = 1
+pub val JS_CO_GENERATOR: i64 = 2
+pub val JS_CO_ASYNC_GENERATOR: i64 = 3
+
+# Native ids (private -900..-999 range, dispatched by promise_jobs.spl / interpreter_async.spl).
+pub val NATIVE_CO_RESUME: i64 = -904
+pub val NATIVE_CO_THROW: i64 = -905
+pub val NATIVE_GEN_NEXT: i64 = -906
+pub val NATIVE_GEN_RETURN: i64 = -907
+pub val NATIVE_GEN_THROW: i64 = -908
+pub val NATIVE_ITER_SELF: i64 = -909
+
+val JS_CO_MARKER_PREFIX: text = "__simple_coroutine:"
+
+fn _js_co_kind_name(kind: i64) -> text:
+    if kind == JS_CO_ASYNC:
+        return "async"
+    if kind == JS_CO_GENERATOR:
+        return "generator"
+    if kind == JS_CO_ASYNC_GENERATOR:
+        return "async_generator"
+    ""
+
+# The directive statement that marks a coroutine body of `kind`.
+fn js_coroutine_marker(kind: i64) -> JsStatement:
+    JsStatement.ExprStmt(JsExpression.Literal(value: JsValue.String(v: JS_CO_MARKER_PREFIX + _js_co_kind_name(kind))))
+
+# `body` with the coroutine marker for `kind` prepended (kind 0: unchanged).
+fn js_coroutine_mark_body(body: [JsStatement], kind: i64) -> [JsStatement]:
+    if kind == JS_CO_NONE:
+        return body
+    var out: [JsStatement] = [js_coroutine_marker(kind)]
+    for s in body:
+        out.push(s)
+    out
+
+# Coroutine kind of a function body (JS_CO_NONE for an ordinary function).
+fn js_coroutine_kind(body: [JsStatement]) -> i64:
+    if body.len() == 0:
+        return JS_CO_NONE
+    match body[0]:
+        JsStatement.ExprStmt(expr):
+            match expr:
+                JsExpression.Literal(value):
+                    match value:
+                        JsValue.String(v):
+                            if v == JS_CO_MARKER_PREFIX + "async":
+                                return JS_CO_ASYNC
+                            if v == JS_CO_MARKER_PREFIX + "generator":
+                                return JS_CO_GENERATOR
+                            if v == JS_CO_MARKER_PREFIX + "async_generator":
+                                return JS_CO_ASYNC_GENERATOR
+                        _: pass_dn
+                _: pass_dn
+        _: pass_dn
+    JS_CO_NONE
+
+# The `"use strict"` directive statement. The parser prepends it to a function
+# nested in strict code, so strictness is a property of the body alone.
+pub fn js_strict_directive() -> JsStatement:
+    JsStatement.ExprStmt(JsExpression.Literal(value: JsValue.String(v: "use strict")))
+
+# True when `body` opens with a `"use strict"` directive. The scan crosses the
+# coroutine marker and the single `var` hoist statement prepended ahead of the
+# directive prologue, and stops at any real declaration or statement (so
+# `var x = 1; "use strict";` or `function g(){}; "use strict";` stays sloppy).
+@allow(primitive_api)  # Strict-directive predicate over a function body
+pub fn js_body_is_strict(body: [JsStatement]) -> bool:
+    var seen_hoist = false
+    for s in body:
+        match s:
+            JsStatement.VarHoist(_):
+                if seen_hoist:
+                    return false
+                seen_hoist = true
+            JsStatement.ExprStmt(expr):
+                match expr:
+                    JsExpression.Literal(value):
+                        match value:
+                            JsValue.String(v):
+                                if v == "use strict":
+                                    return true
+                            _: return false
+                    _: return false
+            _: return false
+    false
+
+# One level of a suspended coroutine's resume path. Each construct knows
+# its own frame; the slots are construct-specific (see coroutine.spl).
+class JsCoFrame:
+    index: i64
+    env: i64
+    env2: i64
+    aux: i64
+    value: JsValue
+    value2: JsValue
+    replay: [JsValue]
+    replay_kinds: [i64]
+    # Leaf frames: the completed subexpressions of the suspended statement
+    # (entry index, entry span, replay entries consumed, value), in entry
+    # order, so a resume skips them instead of evaluating them again.
+    memo_index: [i64]
+    memo_span: [i64]
+    memo_skip: [i64]
+    memo_values: [JsValue]
+
+    static fn at(index: i64, env: i64) -> JsCoFrame:
+        JsCoFrame(index: index, env: env, env2: -1, aux: 0, value: JsValue.Undefined, value2: JsValue.Undefined, replay: [], replay_kinds: [], memo_index: [], memo_span: [], memo_skip: [], memo_values: [])
+
+# Coroutine states.
+pub val JS_CO_STATE_START: i64 = 0
+pub val JS_CO_STATE_RUNNING: i64 = 1
+pub val JS_CO_STATE_SUSPENDED: i64 = 2
+pub val JS_CO_STATE_DONE: i64 = 3
+
+class JsCoroutine:
+    kind: i64
+    name: text
+    body: [JsStatement]
+    env: i64
+    this_val: JsValue
+    state: i64
+    # Async functions: the result promise. Async generators: unused.
+    promise_id: i64
+    # Native reaction functions that resume this coroutine after an await.
+    resume_fn: i64
+    throw_fn: i64
+    # Resume path, outermost construct first.
+    frames: [JsCoFrame]
+    # Async generators: queued next/return/throw requests (AsyncGeneratorRequest).
+    req_kinds: [i64]
+    req_values: [JsValue]
+    req_promises: [i64]
+    # Generators: the generator object (its slot is released once that
+    # object is collected).
+    gen_obj_id: i64
+    # Async generators: true while suspended on an `await` (not a `yield`).
+    # ret_await: that await is a return(v) request awaiting v first
+    # (AsyncGeneratorAwaitReturn, or a return resumption at a `yield`).
+    awaiting: bool
+    ret_await: bool
+
+    static fn create(kind: i64, name: text, body: [JsStatement], env: i64, this_val: JsValue) -> JsCoroutine:
+        JsCoroutine(kind: kind, name: name, body: body, env: env, this_val: this_val, state: JS_CO_STATE_START, promise_id: -1, resume_fn: -1, throw_fn: -1, frames: [], req_kinds: [], req_values: [], req_promises: [], gen_obj_id: -1, awaiting: false, ret_await: false)
+
+export JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR
+export js_coroutine_marker, js_coroutine_mark_body, js_coroutine_kind
+export JsCoFrame, JsCoroutine
+export JS_CO_STATE_START, JS_CO_STATE_RUNNING, JS_CO_STATE_SUSPENDED, JS_CO_STATE_DONE
+export NATIVE_CO_RESUME, NATIVE_CO_THROW, NATIVE_GEN_NEXT, NATIVE_GEN_RETURN, NATIVE_GEN_THROW, NATIVE_ITER_SELF

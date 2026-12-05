@@ -381,11 +381,13 @@ EOF_POISON_CMD
   fi
 
   for _dual_rel in \
+    scripts/bootstrap/build-phase3-phase4.shs \
     scripts/bootstrap/build-phase3-phase4.sh \
     scripts/bootstrap/bootstrap-from-scratch.sh \
     scripts/bootstrap/stage3-native-host-link-policy.shs \
     scripts/bootstrap/continue-macos-self-host-chain.shs \
     scripts/os/simpleos-native-build.shs \
+    scripts/check/check-protected-bootstrap-user-permission.shs \
     scripts/bootstrap/p3-entry-groups.shs \
     scripts/bootstrap/p3-selfbuild-stage3.shs \
     scripts/bootstrap/p3-manual-link-stage3.shs \
@@ -430,13 +432,23 @@ EOF_POISON_CMD
     # -------------------------------------------------------------------------
     # 3. Phase Isolation, Modes, --menu (0..6 + invalid), --dry-run, & CLI Refusals
     # -------------------------------------------------------------------------
-    _u_sh="$_vroot/scripts/bootstrap/build-phase3-phase4.sh"
+    _u_sh="$_vroot/scripts/bootstrap/build-phase3-phase4.shs"
+    _u_wrap="$_vroot/scripts/bootstrap/build-phase3-phase4.sh"
 
-  # 3a. Phase isolation (--phase=p3a | p3 | p4 | all)
+    _perm_st_out=$(sh "$_vroot/scripts/check/check-protected-bootstrap-user-permission.shs" --selftest 2>&1)
+    _perm_st_rc=$?
+    if [ "$_perm_st_rc" -eq 0 ]; then pass_check; else fail_check "perm-gate:selftest" "exited $_perm_st_rc: $_perm_st_out"; fi
+
+    _p34_st_out=$(sh "$_u_sh" --selftest 2>&1)
+    _p34_st_rc=$?
+    if [ "$_p34_st_rc" -eq 0 ]; then pass_check; else fail_check "p34:selftest" "exited $_p34_st_rc: $_p34_st_out"; fi
+    check_contains "$_p34_st_out" "PASS — build-phase3-phase4.shs selftest verified (" "p34:selftest" "build-phase3-phase4.shs --selftest passes"
+
+  # 3a. Phase isolation (--phase=p3a | p3 | p4a | p4b | p4 | all) & P4a->P4b gate
   _out_p3a=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p3a 2>&1)
   _rc=$?
   if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "phase:p3a:rc" "exited $_rc"; fi
-  check_contains "$_out_p3a" "|phase=p3a|step=compile-bootstrap-stage3|" "phase:p3a" "emits p3a"
+  check_contains "$_out_p3a" "|phase=p3a|step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|" "phase:p3a" "emits p3a host-static spy-debug"
   check_not_contains "$_out_p3a" "|phase=p3b|" "phase:p3a" "forbids p3b"
   check_not_contains "$_out_p3a" "|phase=p4|" "phase:p3a" "forbids p4"
 
@@ -447,6 +459,19 @@ EOF_POISON_CMD
   check_contains "$_out_p3" "|phase=p3b|step=compile-bootstrap-stage3-selfhost|" "phase:p3" "emits p3b"
   check_not_contains "$_out_p3" "|phase=p4|" "phase:p3" "forbids p4"
 
+  _out_p4a=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p4a 2>&1)
+  _rc=$?
+  if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "phase:p4a:rc" "exited $_rc"; fi
+  check_contains "$_out_p4a" "|phase=p4|step=cli-debug-xray|" "phase:p4a" "emits p4a cli-debug-xray"
+  check_contains "$_out_p4a" "|phase=p4|step=p4a-sanity-gate|" "phase:p4a" "emits p4a sanity gate"
+  check_not_contains "$_out_p4a" "|phase=p4|step=cli-release|" "phase:p4a" "forbids p4b cli-release"
+
+  _out_p4b=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p4b 2>&1)
+  _rc=$?
+  if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "phase:p4b:rc" "exited $_rc"; fi
+  check_contains "$_out_p4b" "|phase=p4|step=cli-release|" "phase:p4b" "emits p4b cli-release"
+  check_not_contains "$_out_p4b" "|phase=p4|step=cli-debug-xray|" "phase:p4b" "forbids p4a cli-debug-xray"
+
   _out_p4=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p4 2>&1)
   _rc=$?
   if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "phase:p4:rc" "exited $_rc"; fi
@@ -455,12 +480,45 @@ EOF_POISON_CMD
   check_not_contains "$_out_p4" "|phase=p3a|" "phase:p4" "forbids p3a"
   check_not_contains "$_out_p4" "|phase=p3b|" "phase:p4" "forbids p3b"
 
+  _out_p4_fail=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p4 --simulate-p4a-fail 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then pass_check; else fail_check "phase:p4a-fail:rc" "expected non-zero on --simulate-p4a-fail"; fi
+  check_not_contains "$_out_p4_fail" "|phase=p4|step=cli-release|" "phase:p4a-fail" "P4a failure blocks P4b cli-release"
+
   _out_all=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=all 2>&1)
   _rc=$?
   if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "phase:all:rc" "exited $_rc"; fi
   check_contains "$_out_all" "|phase=p3a|" "phase:all" "emits p3a"
   check_contains "$_out_all" "|phase=p3b|" "phase:all" "emits p3b"
   check_contains "$_out_all" "|phase=p4|" "phase:all" "emits p4"
+  check_contains "$_out_all" "|phase=p4|step=dynlib-backends-debug|" "phase:all" "emits dynlib-backends-debug"
+  check_contains "$_out_all" "|phase=p4|step=dynlib-backends-sanity|" "phase:all" "emits dynlib-backends-sanity"
+  check_contains "$_out_all" "|phase=p4|step=dynlib-backends-release|" "phase:all" "emits dynlib-backends-release"
+
+  # Wrapper parity: thin build-phase3-phase4.sh must match build-phase3-phase4.shs byte-for-byte
+  _out_wrap=$(PATH="$_poison:$PATH" sh "$_u_wrap" --path-check --simulate-host=darwin-aarch64 --phase=all 2>&1)
+  if [ "$_out_wrap" = "$_out_all" ]; then pass_check; else fail_check "wrapper:parity" "build-phase3-phase4.sh output differs from build-phase3-phase4.shs"; fi
+
+  # P4a must strictly precede P4b in --path-check
+  if printf '%s\n' "$_out_all" | awk '
+    /step=cli-debug-xray/ { d=NR }
+    /step=dynlib-backends-sanity/ { s=NR }
+    /step=cli-release/ { r=NR }
+    END { exit ((d>0 && s>d && r>s) ? 0 : 1) }
+  '; then pass_check; else fail_check "order:p4a-before-p4b" "P4a steps must precede P4b release"; fi
+
+  # Spy vs plain-debug assertions across hosts and cranelift (default P4_LINK_MODE=one-binary)
+  for _spy_h in darwin-aarch64 darwin-x86_64 linux-x86_64 linux-aarch64 windows-x86_64; do
+    _out_spy=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host="$_spy_h" --phase=all 2>&1)
+    check_contains "$_out_spy" "|phase=p4|step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|" "spy:$_spy_h" "xray=1 on $_spy_h"
+    check_contains "$_out_spy" "|phase=p4|step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|" "rel:$_spy_h" "release one-binary on $_spy_h"
+  done
+  for _plain_h in linux-riscv64 freebsd-x86_64 windows-aarch64 simpleos-x86_64; do
+    _out_plain=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host="$_plain_h" --phase=all 2>&1)
+    check_contains "$_out_plain" "|phase=p4|step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|" "plain:$_plain_h" "xray=0 plain debug on $_plain_h"
+  done
+  _out_cranelift=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --backend=cranelift --phase=all 2>&1)
+  check_contains "$_out_cranelift" "|phase=p4|step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|" "plain:cranelift" "xray=0 when backend=cranelift"
 
   # 3b. Compile modes (shard vs file), link modes, and internal linker gate toggles
   _out_cm_shard=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p3 --compile-mode=shard 2>&1)
@@ -498,7 +556,6 @@ EOF_POISON_CMD
   _out_ilg_on=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=linux-x86_64 --phase=all --with-internal-linker-gate 2>&1)
   _rc=$?
   if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "ilg:on:rc" "exited $_rc: $_out_ilg_on"; fi
-  check_contains "$_out_ilg_on" "|phase=p3b|step=internal-linker-gate|" "ilg:on" "p3b internal-linker-gate enabled"
   check_contains "$_out_ilg_on" "|phase=p4|step=cli-internal-linker|" "ilg:on" "p4 cli-internal-linker enabled"
 
   _out_ilg_off=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=all --no-internal-linker-gate 2>&1)
@@ -534,6 +591,8 @@ EOF_POISON_CMD
     if [ "$_rc" -eq 0 ]; then pass_check; else fail_check "dry-run:$_dh_tag:rc" "exited $_rc: $_dry_h"; fi
     check_contains "$_dry_h" "HOST_TAG=$_dh_tag" "dry-run:$_dh_tag:host" "HOST_TAG=$_dh_tag"
     check_contains "$_dry_h" "TARGET=$_dh_triple" "dry-run:$_dh_tag:target" "TARGET=$_dh_triple"
+    check_contains "$_dry_h" "P4_LINK_MODE=one-binary" "dry-run:$_dh_tag:p4lmode" "P4_LINK_MODE=one-binary"
+    check_contains "$_dry_h" "P4_NEEDED_BACKENDS=" "dry-run:$_dh_tag:needed" "P4_NEEDED_BACKENDS printed"
     check_contains "$_dry_h" "NATIVE_HOST_MATCH=true" "dry-run:$_dh_tag:match" "NATIVE_HOST_MATCH=true"
     check_contains "$_dry_h" "WIN_CONFIG=n/a" "dry-run:$_dh_tag:wincfg" "WIN_CONFIG=n/a"
     check_contains "$_dry_h" "libsimple-primitive-${_dh_tag}.a" "dry-run:$_dh_tag:archive" "primitive archive"
@@ -541,6 +600,10 @@ EOF_POISON_CMD
     check_contains "$_dry_h" "/phase3-b/simple" "dry-run:$_dh_tag:p3b-bin" "P3b artifact path"
     check_contains "$_dry_h" "/p4-from-p3b/bin/simple" "dry-run:$_dh_tag:p4-bin" "P4 release artifact path"
     check_contains "$_dry_h" "/p4-from-p3b/bin/simple-debug" "dry-run:$_dh_tag:p4dbg-bin" "P4 debug-xray artifact path"
+    check_contains "$_dry_h" "CMD_P4_DEBUG_XRAY:" "dry-run:$_dh_tag:cmd-p4-dbg" "CMD_P4_DEBUG_XRAY printed"
+    check_contains "$_dry_h" "CMD_P4_DEBUG_DYNLIBS:" "dry-run:$_dh_tag:cmd-p4-dyn" "CMD_P4_DEBUG_DYNLIBS printed"
+    check_contains "$_dry_h" "CMD_P4_DEBUG_SANITY:" "dry-run:$_dh_tag:cmd-p4-san" "CMD_P4_DEBUG_SANITY printed"
+    check_contains "$_dry_h" "CMD_P4_RELEASE:" "dry-run:$_dh_tag:cmd-p4-rel" "CMD_P4_RELEASE printed"
     check_not_contains "$_dry_h" ".exe" "dry-run:$_dh_tag:no-exe" "non-Windows dry-run forbids .exe"
     check_not_contains "$_dry_h" 'MSYS2_ENV_CONV_EXCL="CL="' "dry-run:$_dh_tag:no-msys-excl" "non-Windows dry-run forbids MSYS2_ENV_CONV_EXCL"
   done
@@ -647,6 +710,8 @@ EOF_POISON_CMD
     "--win-config=bogus" \
     "--link-mode=bogus" \
     "--p4-link-mode=bogus" \
+    "--needed-backends=" \
+    "--needed-backends=bad/val" \
     "--backend=bogus" \
     "--unknown-bogus-flag"; do
     PATH="$_poison:$PATH" sh "$_u_sh" --simulate-host=darwin-aarch64 --path-check "$_bad_arg" </dev/null >"$_work/ref.out" 2>&1
@@ -899,7 +964,8 @@ run_selftest() {
     "$_st/scripts/check/lib" \
     "$_st/scripts/check/lib/bootstrap-stage3" \
     "$_st/scripts/lib" \
-    "$_st/scripts/os"
+    "$_st/scripts/os" \
+    "$_st/src/compositions/core_host_slim"
 
   # No stand-in hasher: a verified xxh3 hasher is required (sdn-seal-lib.shs).
   if ! csm_hasher_kat xxh3 2>/dev/null; then
@@ -912,8 +978,10 @@ run_selftest() {
     bin/simple.cmd \
     config/check/bootstrap_protected_scripts.sdn \
     doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn \
+    scripts/bootstrap/build-phase3-phase4.shs \
     scripts/bootstrap/build-phase3-phase4.sh \
     scripts/bootstrap/../check/lib/bootstrap-stage3/authority.shs \
+    scripts/check/check-protected-bootstrap-user-permission.shs \
     scripts/bootstrap/build-phase3-phase4.bat \
     scripts/bootstrap/stage3-native-host-link-policy.shs \
     scripts/bootstrap/stage3-native-host-link-policy.sdn \

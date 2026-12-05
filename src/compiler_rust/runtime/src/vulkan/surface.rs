@@ -18,6 +18,7 @@ impl Surface {
         if display == 0 || window <= 0 {
             return Err(VulkanError::SurfaceError("invalid Xlib window descriptor".to_string()));
         }
+        instance.require_enabled_extensions(&[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME])?;
         let loader = ash::khr::xlib_surface::Instance::new(instance.entry(), instance.instance());
         let info = vk::XlibSurfaceCreateInfoKHR::default()
             .dpy(display as *mut vk::Display)

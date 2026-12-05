@@ -444,6 +444,16 @@ pub fn a2ui_execute_renderer_function_rpc(
         case _:
             Err("expected_call_renderer_function_op")
 
+fn _apply_container_props(surface: A2uiSurfaceState, comp: A2uiComponentDef, node: WidgetNode) -> WidgetNode:
+    var out = node
+    val alignment = _resolve_prop_text(surface, comp.props, "alignment")
+    if alignment != "":
+        out = out.set_prop("alignment", alignment)
+    val distribution = _resolve_prop_text(surface, comp.props, "distribution")
+    if distribution != "":
+        out = out.set_prop("distribution", distribution)
+    out
+
 fn _lower_component_to_widget(surface: A2uiSurfaceState, comp_id: text, depth: i64) -> Result<WidgetNode, text>:
     if depth > 64:
         return Err("ui_tree_depth_exceeded")
@@ -457,13 +467,20 @@ fn _lower_component_to_widget(surface: A2uiSurfaceState, comp_id: text, depth: i
     if comp.component == "Column":
         node = WidgetNode.new(qid, WidgetKind.Panel.to_wire())
         node = node.set_layout("vbox")
+        node = _apply_container_props(surface, comp, node)
     elif comp.component == "Row":
         node = WidgetNode.new(qid, WidgetKind.Panel.to_wire())
         node = node.set_layout("hbox")
+        node = _apply_container_props(surface, comp, node)
     elif comp.component == "List":
         node = WidgetNode.new(qid, WidgetKind.Panel.to_wire())
-        node = node.set_layout("vbox")
+        val direction = _resolve_prop_text(surface, comp.props, "direction")
+        if direction == "horizontal":
+            node = node.set_layout("hbox")
+        else:
+            node = node.set_layout("vbox")
         node = node.set_prop("a2ui_kind", "List")
+        node = _apply_container_props(surface, comp, node)
     elif comp.component == "Card":
         node = WidgetNode.new(qid, WidgetKind.Panel.to_wire())
         node = node.set_layout("vbox")
@@ -478,10 +495,16 @@ fn _lower_component_to_widget(surface: A2uiSurfaceState, comp_id: text, depth: i
         node = WidgetNode.new(qid, WidgetKind.Button.to_wire())
         if comp.action.has_action:
             node = node.set_prop("action", comp.action.name)
+        val variant = _resolve_prop_text(surface, comp.props, "variant")
+        if variant != "":
+            node = node.set_prop("variant", variant)
     elif comp.component == "TextField":
         node = WidgetNode.new(qid, WidgetKind.Textfield.to_wire())
         node = node.set_prop("label", _resolve_prop_text(surface, comp.props, "label"))
         node = node.set_prop("value", _resolve_prop_text(surface, comp.props, "value"))
+        val variant = _resolve_prop_text(surface, comp.props, "variant")
+        if variant != "":
+            node = node.set_prop("variant", variant)
     elif comp.component == "CheckBox":
         node = WidgetNode.new(qid, WidgetKind.Checkbox.to_wire())
         node = node.set_prop("label", _resolve_prop_text(surface, comp.props, "label"))
@@ -508,6 +531,145 @@ fn _lower_component_to_widget(surface: A2uiSurfaceState, comp_id: text, depth: i
 pub fn a2ui_surface_to_ui_tree(surface: A2uiSurfaceState) -> Result<UITree, text>:
     val root = _lower_component_to_widget(surface, surface.root_id, 0)?
     Ok(UITree.new(root))
+
+fn _html_esc(s: text) -> text:
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+fn _html_data_attrs(comp: A2uiComponentDef) -> text:
+    var attrs = " data-a2ui-id=\"" + _html_esc(comp.id) + "\""
+    if comp.region_request != "":
+        attrs = attrs + " data-region=\"" + _html_esc(comp.region_request) + "\""
+    if comp.action.has_action:
+        attrs = attrs + " data-a2ui-action=\"" + _html_esc(comp.action.name) + "\""
+    attrs
+
+fn _html_flex_style(surface: A2uiSurfaceState, comp: A2uiComponentDef) -> text:
+    val alignment = _resolve_prop_text(surface, comp.props, "alignment")
+    val distribution = _resolve_prop_text(surface, comp.props, "distribution")
+    var rules = ""
+    if alignment == "center":
+        rules = rules + "align-items:center;"
+    elif alignment == "end":
+        rules = rules + "align-items:flex-end;"
+    elif alignment == "start":
+        rules = rules + "align-items:flex-start;"
+    elif alignment == "stretch":
+        rules = rules + "align-items:stretch;"
+    if distribution == "center":
+        rules = rules + "justify-content:center;"
+    elif distribution == "end":
+        rules = rules + "justify-content:flex-end;"
+    elif distribution == "spaceBetween":
+        rules = rules + "justify-content:space-between;"
+    elif distribution == "spaceAround":
+        rules = rules + "justify-content:space-around;"
+    elif distribution == "spaceEvenly":
+        rules = rules + "justify-content:space-evenly;"
+    if rules == "":
+        return ""
+    " style=\"" + rules + "\""
+
+fn _render_children_html(surface: A2uiSurfaceState, comp: A2uiComponentDef, depth: i64) -> Result<text, text>:
+    var out = ""
+    if comp.child != "":
+        val ch = _render_component_html(surface, comp.child, depth + 1)?
+        out = out + ch
+    var i = 0
+    while i < comp.children.len():
+        val ch = _render_component_html(surface, comp.children[i], depth + 1)?
+        out = out + ch
+        i = i + 1
+    Ok(out)
+
+fn _render_component_html(surface: A2uiSurfaceState, comp_id: text, depth: i64) -> Result<text, text>:
+    if depth > 64:
+        return Err("ui_tree_depth_exceeded")
+    val comp = match a2ui_surface_find_component(surface, comp_id):
+        case Some(c): c
+        case None: return Err("dangling_component_ref:" + comp_id)
+    val attrs = _html_data_attrs(comp)
+    if comp.component == "Column":
+        val children = _render_children_html(surface, comp, depth)?
+        return Ok("<div class=\"a2ui-column\"" + attrs + _html_flex_style(surface, comp) + ">" + children + "</div>")
+    elif comp.component == "Row":
+        val children = _render_children_html(surface, comp, depth)?
+        return Ok("<div class=\"a2ui-row\"" + attrs + _html_flex_style(surface, comp) + ">" + children + "</div>")
+    elif comp.component == "List":
+        val direction = _resolve_prop_text(surface, comp.props, "direction")
+        val dir_cls = if direction == "horizontal": "a2ui-list-horizontal" else: "a2ui-list-vertical"
+        val children = _render_children_html(surface, comp, depth)?
+        return Ok("<div class=\"a2ui-list " + dir_cls + "\"" + attrs + _html_flex_style(surface, comp) + ">" + children + "</div>")
+    elif comp.component == "Card":
+        val children = _render_children_html(surface, comp, depth)?
+        return Ok("<div class=\"a2ui-card\"" + attrs + ">" + children + "</div>")
+    elif comp.component == "Text":
+        val content = _resolve_prop_text(surface, comp.props, "text")
+        val variant = _resolve_prop_text(surface, comp.props, "variant")
+        val var_cls = if variant != "": " a2ui-text-" + _html_esc(variant) else: ""
+        return Ok("<span class=\"a2ui-text" + var_cls + "\"" + attrs + ">" + _html_esc(content) + "</span>")
+    elif comp.component == "Button":
+        val variant = _resolve_prop_text(surface, comp.props, "variant")
+        val var_cls = if variant != "": " a2ui-button-" + _html_esc(variant) else: ""
+        val children = _render_children_html(surface, comp, depth)?
+        return Ok("<button type=\"button\" class=\"a2ui-button" + var_cls + "\"" + attrs + "><span class=\"a2ui-button-content\">" + children + "</span></button>")
+    elif comp.component == "TextField":
+        val label = _resolve_prop_text(surface, comp.props, "label")
+        val value = _resolve_prop_text(surface, comp.props, "value")
+        val variant = _resolve_prop_text(surface, comp.props, "variant")
+        val var_cls = if variant != "": " a2ui-textfield-" + _html_esc(variant) else: ""
+        val lbl_html = if label != "": "<label class=\"a2ui-textfield-label\">" + _html_esc(label) + "</label>" else: ""
+        return Ok("<div class=\"a2ui-textfield" + var_cls + "\"" + attrs + ">" + lbl_html + "<input type=\"text\" class=\"a2ui-input\" value=\"" + _html_esc(value) + "\" placeholder=\"" + _html_esc(label) + "\" /></div>")
+    elif comp.component == "CheckBox":
+        val label = _resolve_prop_text(surface, comp.props, "label")
+        val checked_val = _resolve_prop_text(surface, comp.props, "value")
+        val checked_attr = if checked_val == "true": " checked" else: ""
+        return Ok("<label class=\"a2ui-checkbox\"" + attrs + "><input type=\"checkbox\"" + checked_attr + " /><span class=\"a2ui-checkbox-label\">" + _html_esc(label) + "</span></label>")
+    Err("unsupported_native_component:" + comp.component)
+
+val _A2UI_LIQUID_GLASS_CSS: text = """
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; width: 100%; min-height: 100%; background: #0a0e1a; color: #eef2ff; font-family: Inter, system-ui, sans-serif; font-size: 14px; line-height: 1.4; }
+.a2ui-surface { width: 100%; min-height: 100%; padding: 16px; background: #0b1020; }
+.a2ui-column { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.a2ui-row { display: flex; flex-direction: row; align-items: center; gap: 10px; width: 100%; }
+.a2ui-list { display: flex; gap: 8px; width: 100%; padding: 10px; border-radius: 12px; background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(148, 163, 184, 0.22); }
+.a2ui-list-vertical { flex-direction: column; }
+.a2ui-list-horizontal { flex-direction: row; flex-wrap: wrap; }
+.a2ui-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; background: rgba(30, 41, 59, 0.72); border: 1px solid rgba(148, 163, 184, 0.24); }
+.a2ui-text { display: block; color: #e2e8f0; }
+.a2ui-text-caption { font-size: 12px; color: #94a3b8; }
+.a2ui-button { display: inline-flex; align-items: center; justify-content: center; padding: 8px 14px; min-height: 34px; border-radius: 10px; border: 1px solid rgba(96, 165, 250, 0.45); background: rgba(37, 99, 235, 0.85); color: #ffffff; font-size: 13px; cursor: pointer; }
+.a2ui-button-content { display: inline-flex; align-items: center; gap: 6px; }
+.a2ui-textfield { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-width: 140px; }
+.a2ui-textfield-label { font-size: 12px; color: #94a3b8; }
+.a2ui-input { width: 100%; min-height: 34px; padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.32); background: rgba(15, 23, 42, 0.9); color: #f8fafc; font-size: 13px; }
+.a2ui-checkbox { display: inline-flex; align-items: center; gap: 8px; color: #e2e8f0; }
+"""
+
+# Render an A2UI surface directly to standalone HTML5 with Liquid Glass dark styling.
+pub fn a2ui_surface_to_html(surface: A2uiSurfaceState) -> Result<text, text>:
+    val body_html = _render_component_html(surface, surface.root_id, 0)?
+    Ok("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+        "<title>A2UI Surface</title><style>" + _A2UI_LIQUID_GLASS_CSS + "</style></head>" +
+        "<body><main class=\"a2ui-surface\" data-a2ui-owner=\"" + _html_esc(surface.owner_id) +
+        "\" data-a2ui-surface=\"" + _html_esc(surface.surface_id) + "\">" +
+        body_html + "</main></body></html>")
+
+# Render an A2UI surface as an embeddable HTML fragment without outer document chrome.
+pub fn a2ui_surface_to_html_fragment(surf: A2uiSurfaceState) -> text:
+    val owner_attr = " data-a2ui-owner=\"" + _html_esc(surf.owner_id) + "\""
+    val surf_attr = " data-a2ui-surface=\"" + _html_esc(surf.surface_id) + "\""
+    match _render_component_html(surf, surf.root_id, 0):
+        case Ok(body_html):
+            "<div class=\"a2ui-surface\"" + owner_attr + surf_attr + ">" + body_html + "</div>"
+        case Err(err):
+            "<div class=\"a2ui-surface a2ui-surface-error\"" + owner_attr + surf_attr + ">" +
+                _html_esc(err) + "</div>"
 
 # ============================================================================
 # Standard Wire JSON Encoder (v1.0) & Bounded JSON Admission
@@ -651,4 +813,4 @@ pub fn a2ui_admit_wire_json(json_text: text, limits: JsonParseLimits) -> Result<
 
 export A2uiDataEntry, A2uiBindingDep, A2uiSurfaceState, A2uiSurfaceRegistry
 export a2ui_surface_get_data, a2ui_surface_find_component, a2ui_surface_affected_components
-export a2ui_surface_to_ui_tree, a2ui_op_to_json, a2ui_action_to_json, a2ui_admit_wire_json, a2ui_execute_renderer_function_rpc
+export a2ui_surface_to_ui_tree, a2ui_surface_to_html, a2ui_surface_to_html_fragment, a2ui_op_to_json, a2ui_action_to_json, a2ui_admit_wire_json, a2ui_execute_renderer_function_rpc

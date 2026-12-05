@@ -2,16 +2,59 @@
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
 # @req NFR-PSC-002
 # @cover src/lib/nogc_sync_mut/src/collections/ordered_map.spl
+"""# Profile-switchable ordered-map operation counts
+
+## Purpose and audience
+For the collection owners of `src/lib/nogc_sync_mut/src/collections/ordered_map.spl`.
+Performance requirement REQ-PSC-008 asks for scaling evidence before production
+readiness; this spec supplies the ordered representation part (NFR-PSC-002).
+
+It inserts sorted integer keys into a production `OrderedMap` at 128, 256, 512
+and 1024 entries. The update counter records equality and native-order
+comparisons made by the real insertion and removal paths, and the lookup
+counter uses the same search path as `get` and `contains_key`. At every size
+it checks contents and length, a fixed logarithmic height limit, insertion
+comparisons below four times that limit plus a constant, hit and miss
+comparisons below twice that limit plus a constant, and removal comparisons
+below six times that limit plus a constant. It removes and reinserts a key and
+requires allocated node slots to stay at the prior peak live size.
+
+## Operator workflow
+Run `bin/simple test test/05_perf/collections/profile_switchable_ordered_operation_count_spec.spl`.
+The result is accepted only from a qualified source-matched pure-Simple runtime;
+the general collection benchmark scripts do not substitute for this spec.
+
+## Compatibility and limitations
+These are operation-count and node-slot bounds for the ordered representation
+only. The slot check is an internal storage proxy and does not measure allocator
+calls or retained bytes. Linear comparisons, hash probes, copied bytes, RSS,
+warm latency and every target profile have separate gates. Both counters include
+the constant-time native key validation checks.
+
+## Verification guidance and troubleshooting
+A failure means the tree height or a comparison count left its logarithmic
+bound as the size doubled, a removed key was still found, or node slots grew
+after a remove and reinsert. The height limit is the first value to read.
+"""
+
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: ordered-operation-counts
+
 use std.spec.*
 use std.nogc_sync_mut.src.collections.ordered_map.OrderedMap
 
 describe "profile-switchable ordered-map operation counts":
     it "keeps lookup and update comparisons logarithmic as size doubles":
+        # REQ-PSC-008: ordered map scaling is verified before production readiness
         val sizes = [128, 256, 512, 1024]
         val exclusive_height_limits = [13, 15, 17, 19]
         for sample in 0..sizes.len():
             val size = sizes[sample]
             val height_limit = exclusive_height_limits[sample]
+            step("Insert n sorted keys and track the peak update comparisons")
             var map: OrderedMap<i64, i64> = OrderedMap.new()
             var peak_insert_comparisons: i64 = 0
             for key in 0..size:
@@ -19,6 +62,7 @@ describe "profile-switchable ordered-map operation counts":
                 val comparisons = map.update_comparisons()
                 if comparisons > peak_insert_comparisons:
                     peak_insert_comparisons = comparisons
+            step("Check length, node slots, logarithmic height and the comparison bounds")
             expect(map.len()).to_equal(size)
             expect(map.allocated_slots()).to_equal(size)
             expect(map.tree_height()).to_be_less_than(height_limit)
@@ -27,11 +71,12 @@ describe "profile-switchable ordered-map operation counts":
             expect(map.lookup_comparisons(size as i64)).to_be_less_than(2 * height_limit + 2)
             expect(map.get((size - 1) as i64) ?? -1).to_equal(size - 1)
             expect(map.get(size as i64)).to_be_nil()
+            step("Remove the middle key, then reinsert a key and check node slots are reused")
             expect(map.remove((size / 2) as i64) ?? -1).to_equal(size / 2)
             expect(map.update_comparisons()).to_be_less_than(6 * height_limit + 3)
             expect(map.contains_key((size / 2) as i64)).to_be(false)
             expect(map.len()).to_equal(size - 1)
-            expect(map.allocated_slots()).to_equal(size)
+            expect(map.allocated_slots()).to_equal(size - 1)
             expect(map.put(size as i64, size as i64)).to_be(true)
             expect(map.len()).to_equal(size)
             expect(map.allocated_slots()).to_equal(size)

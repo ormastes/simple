@@ -14,8 +14,9 @@ use crate::mir::{CallTarget, VReg};
 use super::core::{compile_builtin_io_call, vreg_is_signed};
 use super::helpers::{
     adapted_call, array_cap_i64, array_items_base, array_len_i64, call_runtime_0, call_runtime_1, call_runtime_2,
-    call_runtime_3, create_cstring_constant, decode_byte_from_slot, get_vreg_or_default,
-    inline_runtime_array_len_value, inline_runtime_len_value, store_array_len, string_cp_len_ref, tuple_len_ref,
+    call_runtime_3, create_cstring_constant, decode_byte_from_slot, emit_runtime_error_report, get_vreg_or_default,
+    inline_runtime_array_len_value, inline_runtime_len_value, jit_reports_runtime_errors, store_array_len,
+    string_cp_len_ref, tuple_len_ref,
 };
 use super::{InstrContext, InstrResult};
 
@@ -263,9 +264,98 @@ mod tests {
         assert_eq!(text_arg_indices("rt_linux_group_poll_v1"), None);
     }
 
+    /// glob_imported_private_fn_lowers_to_unmangled_extern_2026-09-13
+    /// (Cranelift lane): a glob import never binds `_`-private names and an
+    /// ambiguous private name keeps no first-wins fallback, so when such a
+    /// call target reaches the cross-module fabricate path, declaring an
+    /// Import under the raw name would emit an unmangled extern that only
+    /// fails at link time. It must be a compile error instead -- the call
+    /// twin of the `declare_globals` "ambiguous private global" guard.
     #[test]
-    fn linux_parent_generated_call_keeps_four_machine_arguments() {
+    fn ambiguous_private_call_refuses_unmangled_extern_fabrication() {
+        use cranelift_codegen::{ir::{types, AbiParam}, settings};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use cranelift_jit::{JITBuilder, JITModule};
+        use cranelift_module::Module;
+
+        let isa = cranelift_native::builder().expect("host ISA")
+            .finish(settings::Flags::new(settings::builder())).expect("ISA flags");
+        let jit = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let mut module = JITModule::new(jit);
+        let mut context = module.make_context();
+        context.func.signature = module.make_signature();
+        context.func.signature.returns.push(AbiParam::new(types::I64));
+        let mut frontend = FunctionBuilderContext::new();
+        let ambiguous = std::collections::HashSet::from(["_helper".to_string()]);
+        let mut ctx = super::super::InstrContext::new_for_test_with_ambiguous(
+            &mut module,
+            &std::collections::HashMap::new(),
+            ambiguous,
+        );
+        let result = {
+            let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+            let block = builder.create_block();
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            let target = crate::mir::CallTarget::from_name("_helper");
+            let outcome = super::compile_call(&mut ctx, &mut builder, &None, &target, &[]);
+            builder.finalize();
+            outcome
+        };
+        let err = result.expect_err("bare ambiguous private call must fail closed");
+        assert!(err.contains("ambiguous private call `_helper`"), "got: {err}");
+        assert!(err.contains("must be imported explicitly"), "got: {err}");
+        // And the module must NOT have gained the fabricated import.
+        assert!(
+            ctx.func_ids.get("_helper").is_none(),
+            "the unmangled extern must not be declared"
+        );
+    }
+
+    /// The guard is scoped: a private name that is NOT in the ambiguous set
+    /// (a unique name the import map serves elsewhere) keeps the historical
+    /// fabricate-an-import behavior.
+    #[test]
+    fn non_ambiguous_private_call_keeps_fabricate_behavior() {
         use cranelift_codegen::{ir::{types, AbiParam, InstBuilder}, settings};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use cranelift_jit::{JITBuilder, JITModule};
+        use cranelift_module::Module;
+
+        let isa = cranelift_native::builder().expect("host ISA")
+            .finish(settings::Flags::new(settings::builder())).expect("ISA flags");
+        let jit = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let mut module = JITModule::new(jit);
+        let mut context = module.make_context();
+        context.func.signature = module.make_signature();
+        context.func.signature.returns.push(AbiParam::new(types::I64));
+        let mut frontend = FunctionBuilderContext::new();
+        let mut ctx = super::super::InstrContext::new_for_test_with_ambiguous(
+            &mut module,
+            &std::collections::HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let result = {
+            let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+            let block = builder.create_block();
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            let target = crate::mir::CallTarget::from_name("_helper");
+            let outcome = super::compile_call(&mut ctx, &mut builder, &None, &target, &[]);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[zero]);
+            builder.finalize();
+            outcome
+        };
+        result.expect("non-ambiguous private call keeps the fabricate-an-import path");
+        assert!(
+            ctx.func_ids.get("_helper").is_some(),
+            "the import declaration must be fabricated as before"
+        );
+    }
+
+    #[test]
+    fn linux_parent_generated_call_keeps_four_machine_arguments() {        use cranelift_codegen::{ir::{types, AbiParam, InstBuilder}, settings};
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         use cranelift_jit::{JITBuilder, JITModule};
         use cranelift_module::Module;
@@ -803,7 +893,11 @@ fn compile_inline_bytes_u8_at<M: Module>(
         let in_bounds = builder.ins().band(ge_zero, lt_len);
         (normalized_index, in_bounds)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[zero]);
+    if trusted_array {
+        brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, zero, array, index);
+    } else {
+        builder.ins().brif(in_bounds, load_block, &[], done_block, &[zero]);
+    }
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
@@ -1110,6 +1204,85 @@ fn compile_inline_array_header_ptr<M: Module>(
     Ok(true)
 }
 
+/// Inline fast path for `rt_array_push(array, value)` when called directly via MIR `Call`.
+fn compile_inline_array_push<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let array = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let value = coerce_vreg_to_i64(ctx, builder, args[1]);
+    let Some(res) = super::helpers::emit_inline_array_push(ctx, builder, array, value, dest.is_some()) else {
+        return Ok(false);
+    };
+    if let Some(d) = dest {
+        ctx.vreg_values.insert(*d, res);
+    }
+    Ok(true)
+}
+
+/// Inline fast path for `rt_any_add`/`rt_any_sub`/`rt_any_mul` when both operands are `TAG_INT`.
+fn compile_inline_any_int_binop<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+    sffi_name: &str,
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let Some(dest) = dest else {
+        return Ok(false);
+    };
+    let Some(&runtime_id) = ctx.runtime_funcs.get(sffi_name) else {
+        return Ok(false);
+    };
+    let lhs = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let rhs = coerce_vreg_to_i64(ctx, builder, args[1]);
+
+    let both = builder.ins().bor(lhs, rhs);
+    let tag = builder.ins().band_imm(both, 7);
+    let both_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+    builder.set_cold_block(slow_block);
+    builder.ins().brif(both_int, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    builder.seal_block(fast_block);
+    let l = builder.ins().sshr_imm(lhs, 3);
+    let r = builder.ins().sshr_imm(rhs, 3);
+    let raw = match sffi_name {
+        "rt_any_add" => builder.ins().iadd(l, r),
+        "rt_any_sub" => builder.ins().isub(l, r),
+        "rt_any_mul" => builder.ins().imul(l, r),
+        _ => unreachable!(),
+    };
+    let boxed = super::helpers::box_i64_inline_ctx(ctx, builder, raw);
+    builder.ins().jump(done_block, &[boxed]);
+
+    builder.switch_to_block(slow_block);
+    builder.seal_block(slow_block);
+    let runtime_ref = ctx.module.declare_func_in_func(runtime_id, builder.func);
+    let adapted = adapt_args_to_signature(builder, runtime_ref, vec![lhs, rhs]);
+    let call = adapted_call(builder, runtime_ref, &adapted);
+    let slow_res = builder.inst_results(call)[0];
+    builder.ins().jump(done_block, &[slow_res]);
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
+    ctx.vreg_values.insert(*dest, builder.block_params(done_block)[0]);
+    Ok(true)
+}
+
 fn compile_inline_array_get<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -1171,7 +1344,7 @@ fn compile_inline_array_get<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[nil]);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, nil, array, index);
     builder.seal_block(bounds_block);
 
     // Load the items base only after the bounds check passes — avoids the wild
@@ -1213,6 +1386,22 @@ fn compile_inline_array_get<M: Module>(
         let slot_offset = builder.ins().ishl_imm(normalized_index, 3);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
         let raw_word = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
+        // A packed `[f64]` array (flag 0x80, always with 0x10) holds raw
+        // doubles, not integer words: a generic read hands out a boxed float,
+        // exactly as the runtime `rt_array_get` does. Tested FIRST.
+        let f64_block = builder.create_block();
+        let int_block = builder.create_block();
+        let is_f64_packed = f64_packed_condition(builder, ptr_bits);
+        builder.ins().brif(is_f64_packed, f64_block, &[], int_block, &[]);
+        builder.seal_block(words_block);
+        builder.set_cold_block(f64_block);
+        builder.switch_to_block(f64_block);
+        let raw_f64 = builder.ins().bitcast(types::F64, MemFlags::new(), raw_word);
+        let boxed_f64 = call_runtime_1(ctx, builder, "rt_value_float", raw_f64);
+        builder.ins().jump(done_block, &[boxed_f64]);
+        builder.seal_block(f64_block);
+        builder.switch_to_block(int_block);
+        let words_block = int_block;
         let tagged = builder.ins().ishl_imm(raw_word, 3);
         let round_trip = builder.ins().sshr_imm(tagged, 3);
         let fits = builder.ins().icmp(IntCC::Equal, round_trip, raw_word);
@@ -1305,7 +1494,7 @@ fn compile_inline_array_get_word<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[nil]);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, nil, array, index);
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
@@ -1416,6 +1605,11 @@ fn compile_inline_array_set<M: Module>(
         let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
         let value_tag = builder.ins().band(value, tag_mask);
         let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, value_tag, 0);
+        // A packed `[f64]` array (flag 0x80, always with 0x10) never takes the
+        // raw integer-word store: every generic write goes to `rt_array_set`,
+        // which unboxes a float and traps on anything else.
+        let is_f64_packed = f64_packed_condition(builder, ptr_bits);
+        let is_inline_int = builder.ins().band_not(is_inline_int, is_f64_packed);
         let inline_block = builder.create_block();
         let wide_block = builder.create_block();
         builder.ins().brif(is_inline_int, inline_block, &[], wide_block, &[]);
@@ -2152,43 +2346,23 @@ fn compile_inline_typed_words_at<M: Module>(
     let ptr_mask = builder.ins().iconst(types::I64, !7i64);
     let index_is_unsigned = vreg_is_signed(ctx, args[1]) == Some(false);
 
-    let bounds_block = builder.create_block();
     let load_block = builder.create_block();
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I64);
 
     let ptr_bits = builder.ins().band(array, ptr_mask);
-    let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
-    let normalized_index = if index_is_unsigned {
-        index
-    } else {
-        let index_is_negative = builder.ins().icmp(IntCC::SignedLessThan, index, zero);
-        let negative_index = builder.ins().iadd(len, index);
-        builder.ins().select(index_is_negative, negative_index, index)
-    };
-    builder.ins().jump(bounds_block, &[]);
-
-    builder.switch_to_block(bounds_block);
-    let in_bounds = if index_is_unsigned {
-        builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len)
-    } else {
-        let ge_zero = builder
-            .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-        let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-        builder.ins().band(ge_zero, lt_len)
-    };
-    brif_word_path(
+    let normalized_index = brif_word_slot(
         ctx,
         builder,
-        in_bounds,
+        array,
         ptr_bits,
-        normalized_index,
+        index,
+        index_is_unsigned,
         load_block,
         done_block,
         zero,
+        false,
     );
-    builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
@@ -2199,7 +2373,7 @@ fn compile_inline_typed_words_at<M: Module>(
     // in that lane are stored by the typed push/set paths as tagged integers, so
     // the generated hot path can untag directly instead of rediscovering the slot
     // representation on every read. Generic/mixed arrays still use `rt_index_get`.
-    let word = maybe_packed_u64_load_word(builder, ptr_bits, raw, width);
+    let word = maybe_packed_u64_load_word(ctx, builder, ptr_bits, raw, width);
     builder.ins().jump(done_block, &[word]);
     builder.seal_block(load_block);
 
@@ -2208,6 +2382,65 @@ fn compile_inline_typed_words_at<M: Module>(
     builder.seal_block(done_block);
     ctx.vreg_values.insert(*dest, result);
     Ok(true)
+}
+
+/// The per-back-edge `rt_pool_safepoint` of an ordinary JIT run, guarded by a
+/// flag read once per function activation: `rt_pool_worker_active()` is called
+/// at the top of the entry block, and each back edge tests that value and
+/// calls the safepoint only on a pool worker (a cold block).
+///
+/// Sound because a thread's worker status never changes: the runtime sets the
+/// flag once, in the worker's thread entry before its first task, and never
+/// clears it, and an activation runs on one thread. On every other thread the
+/// safepoint is a no-op (`rt_pool_safepoint` returns at its own flag test), so
+/// the call, its return and the thread-local load were pure loop overhead.
+///
+/// Both calls go through the runtime's address as a constant: the JIT runs in
+/// the process that holds the runtime, and this needs no symbol in objects
+/// built for runtimes that do not define the new entry. Returns false, and
+/// the ordinary call is emitted, on every other lane.
+/// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1a)
+fn compile_jit_safepoint<M: Module>(ctx: &mut InstrContext<'_, M>, builder: &mut FunctionBuilder) -> bool {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    if !jit_reports_runtime_errors(ctx) {
+        return false;
+    }
+    let (Some(active_addr), Some(safepoint_addr)) = (
+        crate::elf_utils::resolve_runtime_symbol("rt_pool_worker_active"),
+        crate::elf_utils::resolve_runtime_symbol("rt_pool_safepoint"),
+    ) else {
+        return false;
+    };
+    let mut signature = cranelift_codegen::ir::Signature::new(ctx.module.isa().default_call_conv());
+    signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+    let sig_ref = builder.import_signature(signature);
+
+    let flag = match *ctx.pool_worker_flag {
+        Some(flag) => flag,
+        None => {
+            // Top of the entry block: it dominates every back edge, and runs
+            // on each activation (and each resume of a state machine).
+            let mut cursor = FuncCursor::new(builder.func).at_first_insertion_point(ctx.entry_block);
+            let target = cursor.ins().iconst(types::I64, active_addr as i64);
+            let call = cursor.ins().call_indirect(sig_ref, target, &[]);
+            let flag = cursor.func.dfg.inst_results(call)[0];
+            *ctx.pool_worker_flag = Some(flag);
+            flag
+        }
+    };
+
+    let worker_block = builder.create_block();
+    let continue_block = builder.create_block();
+    builder.set_cold_block(worker_block);
+    builder.ins().brif(flag, worker_block, &[], continue_block, &[]);
+    builder.switch_to_block(worker_block);
+    builder.seal_block(worker_block);
+    let target = builder.ins().iconst(types::I64, safepoint_addr as i64);
+    builder.ins().call_indirect(sig_ref, target, &[]);
+    builder.ins().jump(continue_block, &[]);
+    builder.switch_to_block(continue_block);
+    builder.seal_block(continue_block);
+    true
 }
 
 /// Inline `rt_typed_words_i64_at` (`[i64]` signed read). Hot paths, no call and
@@ -2234,7 +2467,6 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     let ptr_mask = builder.ins().iconst(types::I64, !7i64);
     let index_is_unsigned = vreg_is_signed(ctx, args[1]) == Some(false);
 
-    let bounds_block = builder.create_block();
     let load_block = builder.create_block();
     let packed_block = builder.create_block();
     let tagged_block = builder.create_block();
@@ -2243,41 +2475,19 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I64);
 
-    // Not a heap pointer: same answer as the runtime accessor (0).
-    let tag = builder.ins().band(array, tag_mask);
-    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
-    builder.ins().brif(is_heap, bounds_block, &[], done_block, &[zero]);
-
-    builder.switch_to_block(bounds_block);
     let ptr_bits = builder.ins().band(array, ptr_mask);
-    let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
-    let normalized_index = if index_is_unsigned {
-        index
-    } else {
-        let index_is_negative = builder.ins().icmp(IntCC::SignedLessThan, index, zero);
-        let negative_index = builder.ins().iadd(len, index);
-        builder.ins().select(index_is_negative, negative_index, index)
-    };
-    let in_bounds = if index_is_unsigned {
-        builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len)
-    } else {
-        let ge_zero = builder
-            .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-        let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-        builder.ins().band(ge_zero, lt_len)
-    };
-    brif_word_path(
+    let normalized_index = brif_word_slot(
         ctx,
         builder,
-        in_bounds,
+        array,
         ptr_bits,
-        normalized_index,
+        index,
+        index_is_unsigned,
         load_block,
         done_block,
         zero,
+        true,
     );
-    builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
@@ -2288,6 +2498,9 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     builder.ins().brif(is_packed, packed_block, &[], tagged_block, &[]);
     builder.seal_block(load_block);
 
+    // An `[i64]` is word-packed only after a wide store; laid out of line, the
+    // common tagged read falls through to the join with no taken branch.
+    builder.set_cold_block(packed_block);
     builder.switch_to_block(packed_block);
     builder.ins().jump(done_block, &[raw]);
     builder.seal_block(packed_block);
@@ -2316,51 +2529,214 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     Ok(true)
 }
 
+/// Inline fast path for `rt_typed_words_i64_push(array, value)` on unpacked arrays when
+/// `value` fits in inline 61-bit tagged integer range and `len < capacity`.
+fn compile_inline_typed_words_i64_push<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let array = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let value = coerce_vreg_to_i64(ctx, builder, args[1]);
+    let Some(res) = super::helpers::emit_inline_array_push_impl(
+        ctx,
+        builder,
+        "rt_typed_words_i64_push",
+        array,
+        value,
+        true,
+        dest.is_some(),
+    ) else {
+        return Ok(false);
+    };
+    if let Some(d) = dest {
+        ctx.vreg_values.insert(*d, res);
+    }
+    Ok(true)
+}
+
 /// A byte-packed `[u8]` has 1-byte elements, so the 8-byte slot loads of the
 /// typed word inliners would read past its data. Such an array only reaches a
 /// `[i64]`/`[u64]`/`[u32]` reader through an untyped caller; send it to the
 /// byte load (the value the runtime readers return). The current
 /// block continues on the word path. FAM targets never byte-pack.
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
-/// The bounds branch of a typed word reader, extended to a byte-packed `[u8]`
-/// (reached through an untyped caller): the word path is taken only when the
-/// index is in bounds AND the array holds word slots, and one cold block tells
-/// out-of-bounds (`oob`) from an in-bounds byte read. Folding the flag test
-/// into the existing branch matters: a separate never-taken flag branch made a
-/// `[u32]` read loop 2.9x slower (1.87 s -> 5.42 s for 1e9 reads, aarch64).
-/// FAM targets never byte-pack.
-/// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
+/// Branch to `ok_block` when `in_bounds`. Otherwise an ordinary JIT run
+/// reports the interpreter's out-of-bounds error and exits 1 (a cold block);
+/// AOT and sandboxed code keep the lane's absent value `oob` on `done_block`.
+/// The reporter takes the tagged array and the raw index, the two values the
+/// readers already keep live for their slow path, and reads the length itself.
+/// The read used to yield nil/0 under the JIT and the program ran on.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[allow(clippy::too_many_arguments)]
-fn brif_word_path<M: Module>(
-    ctx: &InstrContext<'_, M>,
+fn brif_in_bounds_or_report<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
     in_bounds: Value,
-    header_ptr: Value,
-    normalized_index: Value,
-    word_block: Block,
+    ok_block: Block,
     done_block: Block,
     oob: Value,
+    array: Value,
+    index: Value,
 ) {
-    if ctx.fam_arrays {
-        builder.ins().brif(in_bounds, word_block, &[], done_block, &[oob]);
+    if !jit_reports_runtime_errors(ctx) {
+        builder.ins().brif(in_bounds, ok_block, &[], done_block, &[oob]);
         return;
     }
-    let is_bytes = byte_packed_condition(builder, header_ptr);
-    let word_path = builder.ins().band_not(in_bounds, is_bytes);
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+    builder.switch_to_block(oob_block);
+    builder.seal_block(oob_block);
+    // The reporter never returns. The block ends in an edge to the reader's
+    // `done_block` with a constant made after the call, like the readers' own
+    // cold slow path, so nothing is kept live across the call.
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
+        let unreachable_result = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(done_block, &[unreachable_result]);
+    }
+}
+
+/// The entry of a typed word reader (`[i64]`, `[u32]`, `[u64]`): branch to
+/// `word_block` when `array` is an array of word slots and the index is in
+/// bounds, and return the normalized index. Everything else is cold.
+///
+/// Word path, three branches, none taken, then fallthrough into `word_block`:
+/// the heap tag; one compare of the header's object-type and byte-packed bits
+/// against "array, not byte-packed"; and one unsigned bounds compare. The
+/// header test is what makes that compare sound: a typed reader can be handed
+/// anything through an untyped caller (nil, an int, a text, a boxed wide
+/// integer or float), and such a value's offset-8 word is not a length (a
+/// negative one would pass an unsigned compare and its "data" word would be
+/// dereferenced). A real length is never negative, so a negative normalized
+/// index is, unsigned, above it.
+///
+/// Cold side: a receiver that is not an array reports and exits 1 on an
+/// ordinary JIT run and yields `absent` on other lanes; a byte-packed `[u8]`
+/// (Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27) gets
+/// its own bounds test and a 1-byte load.
+///
+/// FAM targets have no object-type or flag byte and never byte-pack: they keep
+/// the heap-tag test where the reader had one (`fam_tag_check`) and the bounds
+/// test (a FAM length is a zero-extended u32).
+///
+/// An earlier form folded `in_bounds & !is_bytes` into one branch, which
+/// reached the word path through a taken branch: 13-24% slower on `[i64]`
+/// loops (aarch64). A note here once reported a separate flag branch as 2.9x
+/// slower on `[u32]`; that was not reproducible on any measured layout.
+/// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1)
+#[allow(clippy::too_many_arguments)]
+fn brif_word_slot<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    array: Value,
+    ptr_bits: Value,
+    index: Value,
+    index_is_unsigned: bool,
+    word_block: Block,
+    done_block: Block,
+    absent: Value,
+    fam_tag_check: bool,
+) -> Value {
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    if ctx.fam_arrays {
+        if fam_tag_check {
+            let bounds_block = builder.create_block();
+            builder.ins().brif(is_heap, bounds_block, &[], done_block, &[absent]);
+            builder.switch_to_block(bounds_block);
+            builder.seal_block(bounds_block);
+        }
+        let (normalized_index, in_bounds) = word_reader_bounds(builder, ptr_bits, index, index_is_unsigned, true);
+        brif_in_bounds_or_report(ctx, builder, in_bounds, word_block, done_block, absent, array, index);
+        return normalized_index;
+    }
+
+    let header_block = builder.create_block();
+    let bounds_block = builder.create_block();
     let other_block = builder.create_block();
-    builder.ins().brif(word_path, word_block, &[], other_block, &[]);
     builder.set_cold_block(other_block);
+    builder.ins().brif(is_heap, header_block, &[], other_block, &[]);
+
+    // Byte 0 is the object type, byte 1 the gc flags (every target is
+    // little-endian): `Array` (2) with the byte-packed bit (0x08) clear.
+    builder.switch_to_block(header_block);
+    builder.seal_block(header_block);
+    let header = builder.ins().load(types::I16, MemFlags::new(), ptr_bits, 0);
+    let type_and_bytes = builder.ins().band_imm(header, 0x08ff);
+    let is_word_array = builder.ins().icmp_imm(IntCC::Equal, type_and_bytes, 0x0002);
+    builder.ins().brif(is_word_array, bounds_block, &[], other_block, &[]);
+
+    builder.switch_to_block(bounds_block);
+    builder.seal_block(bounds_block);
+    let (normalized_index, in_bounds) = word_reader_bounds(builder, ptr_bits, index, index_is_unsigned, false);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, word_block, done_block, absent, array, index);
+
+    // Cold: tell a byte-packed array from a receiver that is not an array.
+    let other_heap_block = builder.create_block();
+    let not_array_block = builder.create_block();
+    let bytes_bounds_block = builder.create_block();
+    let bytes_block = builder.create_block();
+    for block in [other_heap_block, not_array_block, bytes_bounds_block, bytes_block] {
+        builder.set_cold_block(block);
+    }
     builder.switch_to_block(other_block);
     builder.seal_block(other_block);
-    let bytes_block = builder.create_block();
-    builder.ins().brif(in_bounds, bytes_block, &[], done_block, &[oob]);
+    builder.ins().brif(is_heap, other_heap_block, &[], not_array_block, &[]);
+
+    builder.switch_to_block(other_heap_block);
+    builder.seal_block(other_heap_block);
+    let object_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+    builder.ins().brif(is_array, bytes_bounds_block, &[], not_array_block, &[]);
+
+    builder.switch_to_block(not_array_block);
+    builder.seal_block(not_array_block);
+    if !jit_reports_runtime_errors(ctx) {
+        builder.ins().jump(done_block, &[absent]);
+    } else if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
+        let unreachable_result = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(done_block, &[unreachable_result]);
+    }
+
+    builder.switch_to_block(bytes_bounds_block);
+    builder.seal_block(bytes_bounds_block);
+    let (byte_index, byte_in_bounds) = word_reader_bounds(builder, ptr_bits, index, index_is_unsigned, false);
+    brif_in_bounds_or_report(ctx, builder, byte_in_bounds, bytes_block, done_block, absent, array, index);
     builder.switch_to_block(bytes_block);
     builder.seal_block(bytes_block);
-    let base = array_items_base(builder, header_ptr, false);
-    let byte_ptr = builder.ins().iadd(base, normalized_index);
+    let base = array_items_base(builder, ptr_bits, false);
+    let byte_ptr = builder.ins().iadd(base, byte_index);
     let byte = builder.ins().load(types::I8, MemFlags::new(), byte_ptr, 0);
     let value = builder.ins().uextend(types::I64, byte);
     builder.ins().jump(done_block, &[value]);
+
+    normalized_index
+}
+
+/// Length load, negative-index normalization and the single unsigned bounds
+/// compare of a typed word reader, for a receiver known to be an array.
+fn word_reader_bounds(
+    builder: &mut FunctionBuilder,
+    ptr_bits: Value,
+    index: Value,
+    index_is_unsigned: bool,
+    fam_arrays: bool,
+) -> (Value, Value) {
+    let len = array_len_i64(builder, ptr_bits, fam_arrays);
+    let normalized_index = if index_is_unsigned {
+        index
+    } else {
+        let index_is_negative = builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
+        let negative_index = builder.ins().iadd(len, index);
+        builder.ins().select(index_is_negative, negative_index, index)
+    };
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len);
+    (normalized_index, in_bounds)
 }
 
 fn branch_byte_packed_to_byte_load<M: Module>(
@@ -2431,6 +2807,15 @@ fn byte_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Va
     builder.ins().icmp_imm(IntCC::NotEqual, packed, 0)
 }
 
+/// Packed `[f64]` layout bit (`gc_flags::F64_PACKED`, 0x80): `data` holds raw
+/// doubles. Always set together with the word-packed bit 0x10.
+fn f64_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Value {
+    let flags = builder.ins().load(types::I8, MemFlags::new(), header_ptr, 1);
+    let flags64 = builder.ins().uextend(types::I64, flags);
+    let packed = builder.ins().band_imm(flags64, 0x80);
+    builder.ins().icmp_imm(IntCC::NotEqual, packed, 0)
+}
+
 fn u64_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Value {
     let flags = builder.ins().load(types::I8, MemFlags::new(), header_ptr, 1);
     let flags64 = builder.ins().uextend(types::I64, flags);
@@ -2438,29 +2823,116 @@ fn u64_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Val
     builder.ins().icmp_imm(IntCC::NotEqual, packed, 0)
 }
 
-fn maybe_packed_u64_load_word(builder: &mut FunctionBuilder, header_ptr: Value, raw: Value, width: i64) -> Value {
-    let int_payload = builder.ins().sshr_imm(raw, 3);
-    if width == 4 {
-        builder.ins().band_imm(int_payload, 0xFFFF_FFFF)
-    } else {
-        let is_packed = u64_packed_condition(builder, header_ptr);
-        builder.ins().select(is_packed, raw, int_payload)
+/// Emit a branch selecting `fast_val` when `fast_ok` holds, or calling the cold
+/// single-argument runtime helper `fallback_fn(arg)` otherwise.
+fn fast_value_or_runtime_1<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    fast_ok: Value,
+    fast_val: Value,
+    fallback_fn: &str,
+    arg: Value,
+) -> Value {
+    let has_fallback = ctx.func_ids.contains_key(fallback_fn) || ctx.runtime_funcs.contains_key(fallback_fn);
+    if !has_fallback {
+        return fast_val;
     }
+    let fallback_block = builder.create_block();
+    let merge_block = builder.create_block();
+    builder.append_block_param(merge_block, types::I64);
+    builder
+        .ins()
+        .brif(fast_ok, merge_block, &[fast_val], fallback_block, &[]);
+
+    builder.switch_to_block(fallback_block);
+    let fallback_val = call_runtime_1(ctx, builder, fallback_fn, arg);
+    builder.ins().jump(merge_block, &[fallback_val]);
+    builder.seal_block(fallback_block);
+
+    builder.switch_to_block(merge_block);
+    builder.seal_block(merge_block);
+    builder.block_params(merge_block)[0]
 }
 
-fn maybe_packed_u64_store_word(builder: &mut FunctionBuilder, header_ptr: Value, value: Value, width: i64) -> Value {
+fn maybe_packed_u64_load_word<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header_ptr: Value,
+    raw: Value,
+    width: i64,
+) -> Value {
+    let int_payload = builder.ins().sshr_imm(raw, 3);
+    if width == 4 {
+        return builder.ins().band_imm(int_payload, 0xFFFF_FFFF);
+    }
+    let is_packed = u64_packed_condition(builder, header_ptr);
+    let fast_val = builder.ins().select(is_packed, raw, int_payload);
+    if ctx.fam_arrays {
+        return fast_val;
+    }
+    // Packed `[u64]` arrays hold raw 64-bit words regardless of low tag bits, while
+    // unpacked arrays store RuntimeValues (`TAG_INT == 0` inline, `HeapUInt`/`HeapInt` boxed).
+    let tag = builder.ins().band_imm(raw, 7);
+    let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+    let fast_ok = builder.ins().bor(is_packed, is_inline_int);
+    fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw)
+}
+
+/// A typed integer-word store into a packed `[f64]` array (flag 0x80) is a
+/// runtime type error (owner decision 2026-12-01), reachable only through
+/// `any`/unsafe: branch cold to `rt_typed_f64_store_type_trap`, which does not
+/// return, so no integer word is written into a double slot. FAM runtimes have
+/// no packed f64 lane.
+fn trap_typed_word_store_into_packed_f64<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header_ptr: Value,
+) {
+    const TRAP_FN: &str = "rt_typed_f64_store_type_trap";
+    if ctx.fam_arrays || !(ctx.func_ids.contains_key(TRAP_FN) || ctx.runtime_funcs.contains_key(TRAP_FN)) {
+        return;
+    }
+    let is_f64 = f64_packed_condition(builder, header_ptr);
+    let trap_block = builder.create_block();
+    let store_block = builder.create_block();
+    builder.ins().brif(is_f64, trap_block, &[], store_block, &[]);
+    builder.set_cold_block(trap_block);
+    builder.switch_to_block(trap_block);
+    builder.seal_block(trap_block);
+    call_runtime_0(ctx, builder, TRAP_FN);
+    builder.ins().jump(store_block, &[]);
+    builder.switch_to_block(store_block);
+    builder.seal_block(store_block);
+}
+
+fn maybe_packed_u64_store_word<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header_ptr: Value,
+    value: Value,
+    width: i64,
+) -> Value {
+    trap_typed_word_store_into_packed_f64(ctx, builder, header_ptr);
     let word = if width == 4 {
         builder.ins().band_imm(value, 0xFFFF_FFFF)
     } else {
         value
     };
     let tagged = builder.ins().ishl_imm(word, 3);
-    if width == 8 {
-        let is_packed = u64_packed_condition(builder, header_ptr);
-        builder.ins().select(is_packed, word, tagged)
-    } else {
-        tagged
+    if width != 8 {
+        return tagged;
     }
+    let is_packed = u64_packed_condition(builder, header_ptr);
+    let fast_val = builder.ins().select(is_packed, word, tagged);
+    if ctx.fam_arrays {
+        return fast_val;
+    }
+    // Unpacked arrays store RuntimeValues: inline 61-bit signed ints when round-trip exact,
+    // or a boxed `HeapUInt` via `rt_value_u64` so bits 60..63 are never dropped or sign-flipped.
+    let roundtrip = builder.ins().sshr_imm(tagged, 3);
+    let fits_inline = builder.ins().icmp(IntCC::Equal, roundtrip, word);
+    let fast_ok = builder.ins().bor(is_packed, fits_inline);
+    fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_u64", word)
 }
 
 fn compile_inline_typed_words_unchecked<M: Module>(
@@ -2489,7 +2961,7 @@ fn compile_inline_typed_words_unchecked<M: Module>(
     let slot_offset = builder.ins().ishl_imm(index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-    let word = maybe_packed_u64_load_word(builder, ptr_bits, raw, width);
+    let word = maybe_packed_u64_load_word(ctx, builder, ptr_bits, raw, width);
     let word = finish_guarded_read(builder, done_block, word);
     ctx.vreg_values.insert(*dest, word);
     Ok(true)
@@ -2520,8 +2992,12 @@ fn compile_inline_typed_words_data_at<M: Module>(
     let int_payload = builder.ins().sshr_imm(raw, 3);
     let word = if width == 4 {
         builder.ins().band_imm(int_payload, 0xFFFF_FFFF)
-    } else {
+    } else if ctx.fam_arrays {
         int_payload
+    } else {
+        let tag = builder.ins().band_imm(raw, 7);
+        let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+        fast_value_or_runtime_1(ctx, builder, is_inline_int, int_payload, "rt_value_as_u64", raw)
     };
     let word = finish_guarded_read(builder, done_block, word);
     ctx.vreg_values.insert(*dest, word);
@@ -2552,7 +3028,7 @@ fn compile_inline_typed_words_data_at_checked<M: Module>(
     let slot_offset = builder.ins().ishl_imm(index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-    let word = maybe_packed_u64_load_word(builder, header_ptr, raw, 8);
+    let word = maybe_packed_u64_load_word(ctx, builder, header_ptr, raw, 8);
     let word = finish_guarded_read(builder, done_block, word);
     ctx.vreg_values.insert(*dest, word);
     Ok(true)
@@ -2649,6 +3125,7 @@ fn compile_inline_typed_words_u32_set<M: Module>(
         builder.switch_to_block(words_block);
         builder.seal_block(words_block);
     }
+    trap_typed_word_store_into_packed_f64(ctx, builder, ptr_bits);
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
     let slot_offset = builder.ins().imul_imm(normalized_index, 8);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
@@ -2732,7 +3209,7 @@ fn compile_inline_typed_words_push<M: Module>(
     // maybe_packed_u64_store_word's gc_flags probe reads offset 1, which is 0
     // for every FAM heap object (the u32 type tag's high bytes), so it emits
     // the tagged-int store the FAM C runtime uses.
-    let stored = maybe_packed_u64_store_word(builder, ptr_bits, value, width);
+    let stored = maybe_packed_u64_store_word(ctx, builder, ptr_bits, value, width);
     builder.ins().store(MemFlags::new(), stored, slot_ptr, 0);
     let next_len = builder.ins().iadd_imm(len, 1);
     store_array_len(builder, ptr_bits, next_len, ctx.fam_arrays);
@@ -2787,7 +3264,7 @@ fn compile_inline_typed_words_push_known_at<M: Module>(
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
     let slot_offset = builder.ins().ishl_imm(index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
-    let stored = maybe_packed_u64_store_word(builder, ptr_bits, value, width);
+    let stored = maybe_packed_u64_store_word(ctx, builder, ptr_bits, value, width);
     builder.ins().store(MemFlags::new(), stored, slot_ptr, 0);
     let next_len = builder.ins().iadd_imm(index, 1);
     store_array_len(builder, ptr_bits, next_len, ctx.fam_arrays);
@@ -2815,7 +3292,7 @@ fn compile_inline_typed_words_push_known_data_at<M: Module>(
     let value = coerce_vreg_to_i64(ctx, builder, args[3]);
     let slot_offset = builder.ins().ishl_imm(index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
-    let stored = maybe_packed_u64_store_word(builder, header_ptr, value, width);
+    let stored = maybe_packed_u64_store_word(ctx, builder, header_ptr, value, width);
     builder.ins().store(MemFlags::new(), stored, slot_ptr, 0);
     let next_len = builder.ins().iadd_imm(index, 1);
     store_array_len(builder, header_ptr, next_len, ctx.fam_arrays);
@@ -2843,7 +3320,7 @@ fn compile_inline_typed_words_store_known_data_at<M: Module>(
     let slot_offset = builder.ins().ishl_imm(index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let header_ptr = coerce_vreg_to_i64(ctx, builder, args[0]);
-    let stored = maybe_packed_u64_store_word(builder, header_ptr, value, width);
+    let stored = maybe_packed_u64_store_word(ctx, builder, header_ptr, value, width);
     builder.ins().store(MemFlags::new(), stored, slot_ptr, 0);
     if let Some(dest) = dest {
         let true_value = builder.ins().iconst(types::I8, 1);
@@ -3349,7 +3826,8 @@ fn compile_known_enum_constructor_call<M: Module>(
             array
         }
     };
-    let result = call_runtime_3(ctx, builder, "rt_enum_new", enum_id_val, disc_val, payload_val);
+    let ctor = crate::codegen::shared::enum_constructor_symbol(enum_name, variant_name);
+    let result = call_runtime_3(ctx, builder, ctor, enum_id_val, disc_val, payload_val);
     ctx.vreg_values.insert(*dest, result);
     true
 }
@@ -3449,6 +3927,12 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         // doc/08_tracking/bug/seed_jit_host_dynlib_open_text_arg_not_split_2026-11-06.md
         "rt_host_dynlib_open" => Some(&[0]),
         "rt_host_dynlib_symbol" => Some(&[1]),
+        // `{expr:spec}` lowers to `rt_value_format_string(value, spec)` while
+        // both runtimes take `(value, spec_ptr, spec_len)`. Unsplit, the spec
+        // handle arrived as the pointer and the length as 0, so every spec was
+        // ignored. The LLVM lane reaches this table through its fallback. See
+        // doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md
+        "rt_value_format_string" => Some(&[1]),
 
         "rt_linux_group_available_capacity_v1" => Some(&[0]),
         "rt_linux_group_parent_acquire_v1" => Some(&[0, 1]),
@@ -3700,7 +4184,7 @@ pub fn boxed_text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_pty_write" => Some(&[1]),
         // Both atomic runtime owners consume tagged path/content values;
         // mode remains a scalar argument at index 2.
-        "rt_file_atomic_write" | "rt_file_atomic_write_mode" | "rt_file_write_under_root_bytes" => Some(&[0, 1]),
+        "rt_file_atomic_write" | "rt_file_atomic_write_mode" | "rt_file_write_under_root_bytes" | "rt_file_apply_under_root_mode_tagged_v1" => Some(&[0, 1]),
         "rt_path_normalize" => Some(&[0]),
         _ => None,
     }
@@ -4065,6 +4549,7 @@ pub fn sffi_alias_target(name: &str) -> Option<&'static str> {
         "len" | "length" => Some("rt_len"),
         "to_text" | "to_string" | "str" => Some("rt_to_string"),
         "to_int" | "to_i64" => Some("rt_string_to_int"),
+        "to_int_any_opt" => Some("rt_any_to_int_opt"),
         "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
         "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
         _ => None,
@@ -4218,6 +4703,14 @@ pub fn compile_call<M: Module>(
     if sffi_name == "rt_array_header_ptr" && compile_inline_array_header_ptr(ctx, builder, dest, args)? {
         return Ok(());
     }
+    if sffi_name == "rt_array_push" && compile_inline_array_push(ctx, builder, dest, args)? {
+        return Ok(());
+    }
+    if matches!(sffi_name, "rt_any_add" | "rt_any_sub" | "rt_any_mul")
+        && compile_inline_any_int_binop(ctx, builder, dest, args, sffi_name)?
+    {
+        return Ok(());
+    }
     if sffi_name == "rt_array_get" && compile_inline_array_get(ctx, builder, dest, args)? {
         return Ok(());
     }
@@ -4298,10 +4791,16 @@ pub fn compile_call<M: Module>(
     if sffi_name == "rt_typed_bytes_u8_data_at" && compile_inline_typed_bytes_data_at(ctx, builder, dest, args)? {
         return Ok(());
     }
+    if sffi_name == "rt_pool_safepoint" && dest.is_none() && compile_jit_safepoint(ctx, builder) {
+        return Ok(());
+    }
     if sffi_name == "rt_typed_words_u32_at" && compile_inline_typed_words_at(ctx, builder, dest, args, 4)? {
         return Ok(());
     }
     if sffi_name == "rt_typed_words_i64_at" && compile_inline_typed_words_i64_at(ctx, builder, dest, args)? {
+        return Ok(());
+    }
+    if sffi_name == "rt_typed_words_i64_push" && compile_inline_typed_words_i64_push(ctx, builder, dest, args)? {
         return Ok(());
     }
     if sffi_name == "rt_typed_words_u64_at" && compile_inline_typed_words_at(ctx, builder, dest, args, 8)? {
@@ -4465,7 +4964,21 @@ pub fn compile_call<M: Module>(
             };
             arg_vals.push(val);
         }
-        let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+        let mut arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+        // The packed `[f64]` store/push take a raw double. MIR only emits them
+        // for a statically-f64 value, so an i64 here is that double's bit
+        // pattern (an untyped cross-block value): bitcast it, as BoxFloat does,
+        // rather than letting signature adaptation value-convert the bits.
+        let raw_f64_arg = match sffi_name {
+            "rt_typed_f64_set" => Some(2),
+            "rt_typed_f64_push" => Some(1),
+            _ => None,
+        };
+        if let Some(val) = raw_f64_arg.and_then(|i| arg_vals.get_mut(i)) {
+            if builder.func.dfg.value_type(*val) == types::I64 {
+                *val = builder.ins().bitcast(types::F64, MemFlags::new(), *val);
+            }
+        }
 
         // Expand text RuntimeValue arguments for C-ABI SFFI calls.
         // Two modes: (ptr, len) for Rust-style APIs, or ptr-only for C-string APIs.
@@ -4502,7 +5015,7 @@ pub fn compile_call<M: Module>(
                 let dest_signed = super::core::vreg_is_signed(ctx, *d) == Some(true);
                 if let Some(ret_type) = crate::codegen::runtime_sffi::fam_aware_return_type(ctx.fam_arrays, sffi_name)
                 {
-                    if ret_type == types::I32 || ret_type == types::I8 {
+                    if ret_type == types::I32 || ret_type == types::I8 || ret_type == types::I16 {
                         result = if dest_signed {
                             builder.ins().sextend(types::I64, result)
                         } else {
@@ -4804,6 +5317,7 @@ pub fn compile_call<M: Module>(
                 // the interpreter. `to_int`/`to_i64` stay on the bare-i64 symbol:
                 // they are specified to be total and yield 0 on failure.
                 "to_int" | "to_i64" => Some("rt_string_to_int"),
+                "to_int_any_opt" => Some("rt_any_to_int_opt"),
                 "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
                 "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
                 // `index_of` is receiver-polymorphic (array or text): routing it
@@ -5092,6 +5606,25 @@ pub fn compile_call<M: Module>(
         {
             Ok(existing)
         } else {
+            // A glob-imported PRIVATE fn reaches here as a bare name the maps
+            // deliberately refuse to serve (glob bindings skip `_`-prefixed
+            // names; ambiguous private names keep no first-wins fallback), and
+            // every co-compiled definition is module-mangled, so the bare name
+            // has no definition. Fabricating an Import under the raw name would
+            // emit an unmangled extern that only fails at link time
+            // (glob_imported_private_fn_lowers_to_unmangled_extern_2026-09-13).
+            // The globals lane already fails closed the same way
+            // (common_backend.rs `declare_globals`: "ambiguous private global
+            // must be imported explicitly"); calls take the identical guard.
+            if !has_resolved_name && func_name.starts_with('_') && ctx.ambiguous_names.contains(func_name) {
+                return Err(format!(
+                    "ambiguous private call `{func_name}` must be imported explicitly: a glob \
+                     import never binds `_`-private functions, the bare name has no definition, \
+                     and lowering it would emit an unmangled extern that fails at link time. \
+                     Import the intended definition selectively (`use <module>.{{name}}`) or \
+                     rename the duplicate definitions. [compiler_cross_module_private_symbol_collision]"
+                ));
+            }
             if is_cross_module_data_export(ctx, func_name, resolved_name.as_ref()) {
                 return Err(format!(
                     "cross-module call '{}' resolved to data/type export '{}'; expected a function. \

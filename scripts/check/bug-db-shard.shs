@@ -110,16 +110,39 @@ cmd_extract() {
     END { emit() }' "$_src"
 }
 
-cmd_write() {
+cmd_write() (
     _id=$1; _src=$2; _legacy=${3:-$DEFAULT_LEGACY}
     case "$_id" in *[!A-Za-z0-9_.-]*|"") die "bad bug id '$_id'" ;; esac
     _d=$(shard_dir_of "$_legacy"); mkdir -p "$_d" || die "cannot create $_d"
-    _out="$_d/$_id.sdn"; _tmp="$_out.tmp.$$"
-    cmd_extract "$_id" "$_src" > "$_tmp" || die "cannot write $_tmp"
-    mv -f "$_tmp" "$_out" || die "cannot publish $_out"
-    seal_file "$_out" || die "seal failed for $_out"
+    _out="$_d/$_id.sdn"
+    [ ! -d "$_out" ] && [ ! -L "$_out" ] || die "invalid shard destination $_out"
+    _stage=$(mktemp -d "$_d/.shard-write.XXXXXXXX") || die "cannot stage shard $_out"
+    trap 'rm -rf "$_stage"' 0
+    _work="$_stage/$_id.sdn"
+    cmd_extract "$_id" "$_src" > "$_work" || die "cannot write staged shard $_out"
+    _alg=$(shard_algo) || die "cannot select seal algorithm for $_out"
+    _hex=$(csm_hash_hex "$_alg" "$_work") || die "cannot hash staged shard $_out with $_alg"
+    _new="$(csm_stem "$_out").${_alg}_$_hex.csm"
+
+    # Follow the legacy writer order. A reader may see both seals during the
+    # replacement, which fails closed. Prune only after the bytes are published.
+    _created=0
+    if [ -e "$_new" ] || [ -L "$_new" ]; then
+        [ -f "$_new" ] && [ ! -L "$_new" ] || die "invalid seal destination $_new"
+    else
+        (set -C; : > "$_new") || die "cannot publish seal $_new"
+        _created=1
+    fi
+    if ! mv -f "$_work" "$_out"; then
+        if [ "$_created" -eq 1 ]; then
+            rm -f "$_new" || die "cannot roll back unpublished seal $_new"
+        fi
+        die "cannot publish $_out"
+    fi
+    csm_prune_other_seals "$_out" "$_new" || die "cannot prune old seals for $_out"
+    [ "$(csm_fs_tags "$_out")" = "${_alg}_$_hex" ] || die "unexpected seals for $_out"
     echo "$_out"
-}
+)
 
 rows_of() { # merged file -> "id<TAB>table<TAB>line", sorted
     awk "$AWK_ROWID"'
@@ -257,6 +280,44 @@ selftest() {
     [ "$(cmd_changed "$_m" "$_w")" = "b" ] || die "selftest: changed must name only b"
     cmd_write b "$_w" "$_l" >/dev/null || die "selftest: write"
     [ "$(seal_state "$_fx/db/b.sdn")" = OK ] || die "selftest: written shard must carry a verifying .csm seal"
+    _saved="$_fx/b-prior.sdn"; cp "$_fx/db/b.sdn" "$_saved" || die "selftest: snapshot b"
+    _prior_tags=$(csm_fs_tags "$_fx/db/b.sdn")
+    _write_rc=0
+    SDN_SEAL_ALGO=unsupported sh "$HERE/bug-db-shard.shs" write b "$_m" "$_l" \
+        > "$_fx/write.stdout" 2> "$_fx/write.stderr" || _write_rc=$?
+    [ "$_write_rc" -eq 2 ] && [ ! -s "$_fx/write.stdout" ] &&
+        grep -q 'cannot hash staged shard' "$_fx/write.stderr" || die "selftest: hash failure must refuse publication"
+    cmp -s "$_saved" "$_fx/db/b.sdn" &&
+        [ "$(csm_fs_tags "$_fx/db/b.sdn")" = "$_prior_tags" ] ||
+        die "selftest: hash failure changed the published shard or its seal"
+
+    _write_rc=0
+    SDN_SEAL_ALGO=unsupported sh "$HERE/bug-db-shard.shs" write a "$_m" "$_l" \
+        > "$_fx/write.stdout" 2> "$_fx/write.stderr" || _write_rc=$?
+    [ "$_write_rc" -eq 2 ] && [ ! -e "$_fx/db/a.sdn" ] &&
+        [ -z "$(csm_fs_tags "$_fx/db/a.sdn")" ] || die "selftest: hash failure created a new shard or seal"
+
+    mkdir "$_fx/refuse-move" || die "selftest: create rename-failure fixture"
+    printf '#!/bin/sh\nexit 1\n' > "$_fx/refuse-move/mv"
+    chmod +x "$_fx/refuse-move/mv"
+    _write_rc=0
+    PATH="$_fx/refuse-move:$PATH" sh "$HERE/bug-db-shard.shs" write b "$_m" "$_l" \
+        > "$_fx/write.stdout" 2> "$_fx/write.stderr" || _write_rc=$?
+    [ "$_write_rc" -eq 2 ] && grep -q 'cannot publish .*b.sdn' "$_fx/write.stderr" ||
+        die "selftest: rename failure did not reach shard publication"
+    cmp -s "$_saved" "$_fx/db/b.sdn" &&
+        [ "$(csm_fs_tags "$_fx/db/b.sdn")" = "$_prior_tags" ] ||
+        die "selftest: rename failure did not preserve the previous sealed shard"
+    [ "$(seal_state "$_fx/db/b.sdn")" = OK ] || die "selftest: previous shard no longer verifies"
+    [ -z "$(find "$_fx/db" -maxdepth 1 -name '.shard-write.*' -print)" ] ||
+        die "selftest: failed writes left staging directories behind"
+
+    cmd_write b "$_m" "$_l" >/dev/null || die "selftest: replace an existing shard"
+    [ "$(seal_state "$_fx/db/b.sdn")" = OK ] &&
+        [ "$(csm_fs_tags "$_fx/db/b.sdn")" != "$_prior_tags" ] ||
+        die "selftest: update must replace the old seal with one valid new seal"
+    cmd_write b "$_w" "$_l" >/dev/null || die "selftest: restore fixed fixture row"
+    echo 'selftest: sealed shard publication PASS (hash failure, rename rollback, successful replacement)'
     _m2=$(mktemp); cmd_merged "$_l" > "$_m2"
     grep -q '^    b, P2, fixed' "$_m2" || die "selftest: shard row must override legacy"
     [ "$(grep -c '^    b, ' "$_m2")" = 2 ] || die "selftest: legacy b row must be dropped"

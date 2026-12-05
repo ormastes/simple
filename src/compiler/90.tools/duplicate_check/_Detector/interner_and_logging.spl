@@ -206,17 +206,17 @@ fn fast_line_window_blocks_in_file(file: text, config: DuplicationConfig) -> [Du
     blocks
 
 fn group_fast_line_window_blocks(blocks: [DuplicateBlock], config: DuplicationConfig) -> [DuplicateGroup]:
-    var exact_map = {}
+    var bucket_of: {text: i64} = {}
+    var buckets: [[DuplicateBlock]] = []
     for block in blocks:
-        if exact_map.has(block.code):
-            var existing = exact_map[block.code]
-            existing.push(block)
-            exact_map[block.code] = existing
+        val slot = bucket_of.get(block.code) ?? -1
+        if slot < 0:
+            bucket_of[block.code] = buckets.len()
+            buckets.push([block])
         else:
-            exact_map[block.code] = [block]
-    var groups = []
-    for key in exact_map.keys():
-        val matching = exact_map[key]
+            buckets[slot].push(block)
+    var groups: [DuplicateGroup] = []
+    for matching in buckets:
         if matching.len() < 2:
             continue
         val group = build_duplicate_group(matching)
@@ -227,7 +227,9 @@ fn group_fast_line_window_blocks(blocks: [DuplicateBlock], config: DuplicationCo
 fn fast_line_window_duplicate_groups(files: [text], config: DuplicationConfig) -> [DuplicateGroup]:
     var blocks: [DuplicateBlock] = []
     for file in files:
-        blocks.merge(fast_line_window_blocks_in_file(file, config))
+        val file_blocks = fast_line_window_blocks_in_file(file, config)
+        for blk in file_blocks:
+            blocks.push(blk)
     group_fast_line_window_blocks(blocks, config)
 
 fn rolling_hash(tokens: [SimpleToken], start: i64, window: i64) -> i64:
@@ -638,7 +640,7 @@ pub fn find_duplicates_in_file(file_path: text, config: DuplicationConfig, cache
 
 fn find_duplicates_in_file_with_hash_filter(file_path: text, config: DuplicationConfig, cache_manager: TokenCacheManager, interner: TokenInterner, repeated_hashes: {text: bool}) -> [DuplicateBlock]:
     val tokens = load_tokens_for_file(file_path, config, cache_manager)
-    val filter_enabled = repeated_hashes.keys().len() > 0
+    val filter_enabled = repeated_hashes.len() > 0
     var source = get_cached_content(cache_manager, file_path)
     if source.len() == 0:
         source = read_detector_source(file_path)
@@ -678,16 +680,24 @@ fn find_duplicates_in_file_with_hash_filter(file_path: text, config: Duplication
     blocks
 
 fn bucket_exact_blocks(blocks: [DuplicateBlock], mut source_cache: {text: text}, cache_manager: TokenCacheManager) -> {text: [DuplicateBlock]}:
-    var exact_map = {}
+    var bucket_of: {text: i64} = {}
+    var bucket_keys: [text] = []
+    var buckets: [[DuplicateBlock]] = []
     for block in blocks:
         val materialized = materialize_block_code(block, source_cache, cache_manager)
         val exact_key = duplicate_block_signature(materialized)
-        if exact_map.has(exact_key):
-            var existing = exact_map[exact_key]
-            existing.push(materialized)
-            exact_map[exact_key] = existing
+        val slot = bucket_of.get(exact_key) ?? -1
+        if slot < 0:
+            bucket_of[exact_key] = buckets.len()
+            bucket_keys.push(exact_key)
+            buckets.push([materialized])
         else:
-            exact_map[exact_key] = [materialized]
+            buckets[slot].push(materialized)
+    var exact_map: {text: [DuplicateBlock]} = {}
+    var bi = 0
+    while bi < bucket_keys.len():
+        exact_map[bucket_keys[bi]] = buckets[bi]
+        bi = bi + 1
     exact_map
 
 fn contains_high_signal_block(blocks: [DuplicateBlock]) -> bool:
@@ -712,9 +722,9 @@ fn add_exact_groups(exact_map: {text: [DuplicateBlock]}, config: DuplicationConf
     return updated_groups
 
 fn group_exact_blocks(all_blocks: [DuplicateBlock], config: DuplicationConfig, cache_manager: TokenCacheManager) -> [DuplicateGroup]:
-    var source_cache = {}
+    var source_cache: {text: text} = {}
     val exact_map = bucket_exact_blocks(all_blocks, source_cache, cache_manager)
-    val groups = []
+    val groups: [DuplicateGroup] = []
     return add_exact_groups(exact_map, config, groups)
 
 fn _merge_groups(left: [DuplicateGroup], right: [DuplicateGroup]) -> [DuplicateGroup]:

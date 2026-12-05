@@ -29,8 +29,8 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_tag, be_dom_get_id, be_dom_get_classes, be_dom_get_children,
     be_dom_get_is_text, be_dom_set_children}
 use std.gc_async_mut.gpu.browser_engine.style_block.{
-    CssRule, SelectorRuleIndex, selector_index_candidates}
-use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{selector_matches}
+    CssRule, SelectorRuleIndex, sb_cascade_element}
+use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{sb_element_children}
 
 # =========================================================================
 # Invalidation state
@@ -183,11 +183,20 @@ pub fn invalidate_node_discriminant_change(
 # threads the return value of be_dom_set_children back through the
 # recursion, so callers must use the RETURNED root, not the argument.
 pub fn apply_css_rules_to_tree_invalidated(root: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, mut state: InvalidationState) -> BeDomNode:
-    val updated_root = apply_rules_to_node_invalidated(root, rules, idx, state, None, 1, 1)
+    var chain: [BeDomNode] = []
+    var chain_nth: [i32] = []
+    var chain_count: [i32] = []
+    var chain_kids: [[BeDomNode]] = []
+    var w0_stats: Dict<text, i64> = {}
+    val updated_root = apply_rules_to_node_invalidated(root, rules, idx, state, chain, chain_nth, chain_count, chain_kids, 1, 1, w0_stats)
     state.dirty = {}
     updated_root
 
-fn apply_rules_to_node_invalidated(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, mut state: InvalidationState, parent: BeDomNode?, nth: i32, sibling_count: i32) -> BeDomNode:
+# Walks the tree like style_block's full restyle (same shared chain stack)
+# and, for every element that needs a rematch, runs the very same
+# sb_cascade_element, so an incremental restyle resolves combinators,
+# specificity, `!important` and inline style exactly as a full one does.
+fn apply_rules_to_node_invalidated(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, mut state: InvalidationState, mut chain: [BeDomNode], mut chain_nth: [i32], mut chain_count: [i32], mut chain_kids: [[BeDomNode]], nth: i32, sibling_count: i32, mut w0_stats: Dict<text, i64>) -> BeDomNode:
     if be_dom_get_is_text(node):
         return node
 
@@ -205,49 +214,32 @@ fn apply_rules_to_node_invalidated(node: BeDomNode, rules: [CssRule], idx: Selec
         if prev_keys == keys and not keys_intersect_dirty(keys, state.dirty):
             needs_rematch = false
 
+    chain.push(node)
+    chain_nth.push(nth)
+    chain_count.push(sibling_count)
+    var styled = node
     if needs_rematch:
         state.rematch_count = state.rematch_count + 1
-        val candidates = selector_index_candidates(idx, tag, node_id, node_classes)
-        var color_ci = 0
-        while color_ci < candidates.len():
-            val rule = rules[candidates[color_ci]]
-            color_ci = color_ci + 1
-            if selector_matches(rule.selector, node, parent, nth, sibling_count):
-                var dc_idx = 0
-                while dc_idx < rule.declarations.len():
-                    val decl = rule.declarations[dc_idx]
-                    dc_idx = dc_idx + 1
-                    if decl.property == "color":
-                        node.set_style(decl.property, decl.value)
-        var ci2 = 0
-        while ci2 < candidates.len():
-            val rule = rules[candidates[ci2]]
-            ci2 = ci2 + 1
-            if selector_matches(rule.selector, node, parent, nth, sibling_count):
-                var dc_idx2 = 0
-                while dc_idx2 < rule.declarations.len():
-                    val decl = rule.declarations[dc_idx2]
-                    dc_idx2 = dc_idx2 + 1
-                    if decl.property != "color":
-                        node.set_style(decl.property, decl.value)
+        styled = sb_cascade_element(node, rules, idx, chain, chain_nth, chain_count, chain_kids, w0_stats)
 
     state.memo[node.node_id] = keys
 
-    var child_nth = 1
     val sb_kids = be_dom_get_children(node)
-    var child_count = 0
-    var count_idx = 0
-    while count_idx < sb_kids.len():
-        if not be_dom_get_is_text(sb_kids[count_idx]):
-            child_count = child_count + 1
-        count_idx = count_idx + 1
+    val element_kids = sb_element_children(node)
+    chain_kids.push(element_kids)
+    val child_count = element_kids.len()
+    var child_nth = 1
     var new_kids: [BeDomNode] = []
     var sc_idx = 0
     while sc_idx < sb_kids.len():
-        var child = sb_kids[sc_idx]
+        val child = sb_kids[sc_idx]
         sc_idx = sc_idx + 1
-        val updated_child = apply_rules_to_node_invalidated(child, rules, idx, state, node, child_nth, child_count)
+        val updated_child = apply_rules_to_node_invalidated(child, rules, idx, state, chain, chain_nth, chain_count, chain_kids, child_nth, child_count, w0_stats)
         new_kids.push(updated_child)
         if not be_dom_get_is_text(child):
             child_nth = child_nth + 1
-    be_dom_set_children(node, new_kids)
+    val _k = chain_kids.pop()
+    val _c = chain.pop()
+    val _n = chain_nth.pop()
+    val _s = chain_count.pop()
+    be_dom_set_children(styled, new_kids)

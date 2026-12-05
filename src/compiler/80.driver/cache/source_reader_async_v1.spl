@@ -1,0 +1,212 @@
+# Async twins of the SourceReader reads over the fiber IO reactor (design
+# doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md
+# section 19, step S1-3). The sync FileReader is unchanged.
+#
+# Port boundary: a SourceReader trait method cannot issue reactor IO, because
+# the reactor is a value owned and threaded by the carrier (the file fiber
+# run). So the reactor-backed reads are value state machines the carrier
+# drives, and each exposes its result as a Future:
+#
+#   ReactorTextReadV1   one whole-file read: open -> read -> close.
+#   ReactorSrcReadV1    read_src_async: the source text, then parse_async.
+#   ReactorTldrReadV1   read_tldr_async: the source and its TLDR companion,
+#                       both in flight at once; the companion text when it is
+#                       fresh for that source, "" otherwise.
+#
+# Driving a read: `*_begin_v1` submits the IO; after each `fiber_io_pump` the
+# carrier calls `*_advance_v1`; a fiber waiting on it returns
+# `reactor_text_read_fiber_step_v1`, which parks on the IO operation in flight.
+# A missing or unreadable file gives the FileReader answer: no AST, "" TLDR.
+#
+# No locks: every read is a value; the reactor records completions and the
+# carrier advances the reads between steps.
+use std.async.future.{Future}
+use std.nogc_sync_mut.io_runtime.{file_size}
+use std.common.task_runner.fiber_scheduler.{FiberStepV1, fiber_step_park}
+use std.nogc_async_mut.fiber.io_reactor.{FiberIoReactorV1, fiber_io_submit_open, fiber_io_submit_read,
+    fiber_io_submit_close, fiber_io_ready, fiber_io_result, fiber_io_data, fiber_io_forget}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now}
+use compiler.driver.cache.module_artifacts_v1.{module_artifact_module_id_v1,
+    module_tldr_companion_path_v1, module_tldr_companion_body_v1}
+
+pub enum ReactorReadStageV1:
+    Opening
+    Reading
+    Done
+
+struct ReactorTextReadV1:
+    path: text
+    stage: ReactorReadStageV1
+    op: i64
+    fd: i64
+    data: text
+    error: text
+
+struct ReactorTextReadStepV1:
+    reactor: FiberIoReactorV1
+    read: ReactorTextReadV1
+
+fn _text_read_failed(r: FiberIoReactorV1, read: ReactorTextReadV1, why: text) -> ReactorTextReadStepV1:
+    var done = read
+    done.stage = ReactorReadStageV1.Done
+    done.op = 0
+    done.error = why
+    ReactorTextReadStepV1(reactor: r, read: done)
+
+pub fn reactor_text_read_begin_v1(r: FiberIoReactorV1, path: text) -> ReactorTextReadStepV1:
+    """Submit the open of `path`. The read is Done at once, with an error, when
+    the reactor refuses the submission."""
+    val read = ReactorTextReadV1(path: path, stage: ReactorReadStageV1.Opening, op: 0, fd: -1, data: "", error: "")
+    val sub = fiber_io_submit_open(r, path)
+    if sub.op <= 0:
+        return _text_read_failed(sub.reactor, read, "open submit failed: {path}")
+    var opening = read
+    opening.op = sub.op
+    ReactorTextReadStepV1(reactor: sub.reactor, read: opening)
+
+fn _text_read_opened(r: FiberIoReactorV1, read: ReactorTextReadV1) -> ReactorTextReadStepV1:
+    val fd = fiber_io_result(r, read.op)
+    val after_open = fiber_io_forget(r, read.op)
+    if fd < 0:
+        return _text_read_failed(after_open, read, "open failed ({fd}): {read.path}")
+    val sub = fiber_io_submit_read(after_open, fd, file_size(read.path), 0)
+    if sub.op <= 0:
+        return _text_read_failed(fiber_io_submit_close(sub.reactor, fd).reactor, read,
+            "read submit failed: {read.path}")
+    var reading = read
+    reading.stage = ReactorReadStageV1.Reading
+    reading.op = sub.op
+    reading.fd = fd
+    ReactorTextReadStepV1(reactor: sub.reactor, read: reading)
+
+fn _text_read_finished(r: FiberIoReactorV1, read: ReactorTextReadV1) -> ReactorTextReadStepV1:
+    val count = fiber_io_result(r, read.op)
+    val data = fiber_io_data(r, read.op)
+    # fire-and-forget close: the pump records its completion
+    val after_read = fiber_io_submit_close(fiber_io_forget(r, read.op), read.fd).reactor
+    if count < 0:
+        return _text_read_failed(after_read, read, "read failed ({count}): {read.path}")
+    var done = read
+    done.stage = ReactorReadStageV1.Done
+    done.op = 0
+    done.data = data
+    ReactorTextReadStepV1(reactor: after_read, read: done)
+
+pub fn reactor_text_read_advance_v1(r: FiberIoReactorV1, read: ReactorTextReadV1) -> ReactorTextReadStepV1:
+    """Consume the completion of the operation in flight, if it has arrived, and
+    submit the next one. Call after each `fiber_io_pump`."""
+    match read.stage:
+        case ReactorReadStageV1.Done: ReactorTextReadStepV1(reactor: r, read: read)
+        case ReactorReadStageV1.Opening:
+            if fiber_io_ready(r, read.op): _text_read_opened(r, read)
+            else: ReactorTextReadStepV1(reactor: r, read: read)
+        case ReactorReadStageV1.Reading:
+            if fiber_io_ready(r, read.op): _text_read_finished(r, read)
+            else: ReactorTextReadStepV1(reactor: r, read: read)
+
+pub fn reactor_text_read_future_v1(read: ReactorTextReadV1) -> Future<Result<text, text>>:
+    """The read's outcome: pending until it is Done, then the file text or the
+    reason it could not be read."""
+    match read.stage:
+        case ReactorReadStageV1.Done:
+            if read.error == "": Future.from_value(Ok(read.data))
+            else: Future.from_value(Err(read.error))
+        case _: Future.pending()
+
+pub fn reactor_text_read_fiber_step_v1(read: ReactorTextReadV1) -> FiberStepV1:
+    """Step of a fiber waiting on `read`: park on its IO operation, or yield once
+    it is Done."""
+    future_fiber_step_v1(reactor_text_read_future_v1(read), fiber_step_park(read.op))
+
+# ---- read_src_async over the reactor ---------------------------------------
+
+struct ReactorSrcReadV1:
+    path: text
+    source: ReactorTextReadV1
+
+struct ReactorSrcReadStepV1:
+    reactor: FiberIoReactorV1
+    read: ReactorSrcReadV1
+
+pub fn reactor_read_src_begin_v1(r: FiberIoReactorV1, path: text) -> ReactorSrcReadStepV1:
+    val step = reactor_text_read_begin_v1(r, path)
+    ReactorSrcReadStepV1(reactor: step.reactor, read: ReactorSrcReadV1(path: path, source: step.read))
+
+pub fn reactor_read_src_advance_v1(r: FiberIoReactorV1, read: ReactorSrcReadV1) -> ReactorSrcReadStepV1:
+    val step = reactor_text_read_advance_v1(r, read.source)
+    ReactorSrcReadStepV1(reactor: step.reactor, read: ReactorSrcReadV1(path: read.path, source: step.read))
+
+pub fn reactor_read_src_async_v1(read: ReactorSrcReadV1) -> Future<ParserModule?>:
+    """The module's AST once its source text has arrived (parsed through the
+    frontend cache boundary); None for a source that could not be read."""
+    val text_future = reactor_text_read_future_v1(read.source)
+    if not text_future.is_ready():
+        return Future.pending()
+    # Typed local, not a match on the generic call: a frozen stage 2 can type the
+    # result of a generic call as an unsubstituted T (bug
+    # stage2_poll_payload_typeparam_match_2026-11-01), which makes bare Ok/Err arms ambiguous.
+    val text_outcome: Result<text, text> = await_now(text_future)
+    match text_outcome:
+        case Ok(source):
+            Future.from_value(Some(await_now(parse_async(source, read.path,
+                module_artifact_module_id_v1(read.path)))))
+        case Err(_): Future.from_value(None)
+
+# ---- read_tldr_async over the reactor --------------------------------------
+
+struct ReactorTldrReadV1:
+    source: ReactorTextReadV1
+    companion: ReactorTextReadV1
+
+struct ReactorTldrReadStepV1:
+    reactor: FiberIoReactorV1
+    read: ReactorTldrReadV1
+
+pub fn reactor_read_tldr_begin_v1(r: FiberIoReactorV1, tldr_root: text, path: text) -> ReactorTldrReadStepV1:
+    """Submit the source and its TLDR companion together, so both are in flight
+    at once."""
+    val source = reactor_text_read_begin_v1(r, path)
+    val companion = reactor_text_read_begin_v1(source.reactor, module_tldr_companion_path_v1(tldr_root, path))
+    ReactorTldrReadStepV1(reactor: companion.reactor,
+        read: ReactorTldrReadV1(source: source.read, companion: companion.read))
+
+pub fn reactor_read_tldr_advance_v1(r: FiberIoReactorV1, read: ReactorTldrReadV1) -> ReactorTldrReadStepV1:
+    val source = reactor_text_read_advance_v1(r, read.source)
+    val companion = reactor_text_read_advance_v1(source.reactor, read.companion)
+    ReactorTldrReadStepV1(reactor: companion.reactor,
+        read: ReactorTldrReadV1(source: source.read, companion: companion.read))
+
+pub fn reactor_read_tldr_async_v1(read: ReactorTldrReadV1) -> Future<text>:
+    """The module's current TLDR companion text once both reads have arrived;
+    "" when either file is missing or the companion is stale for the source."""
+    val source_future = reactor_text_read_future_v1(read.source)
+    val companion_future = reactor_text_read_future_v1(read.companion)
+    if not source_future.is_ready() or not companion_future.is_ready():
+        return Future.pending()
+    val source_outcome: Result<text, text> = await_now(source_future)
+    val companion_outcome: Result<text, text> = await_now(companion_future)
+    match source_outcome:
+        case Err(_): Future.from_value("")
+        case Ok(source):
+            match companion_outcome:
+                case Err(_): Future.from_value("")
+                case Ok(companion):
+                    if module_tldr_companion_body_v1(companion, source) == "": Future.from_value("")
+                    else: Future.from_value(companion)
+
+pub fn reactor_read_tldr_fiber_step_v1(read: ReactorTldrReadV1) -> FiberStepV1:
+    """Step of a fiber waiting on both reads: park on the source read while it
+    is in flight, then on the companion read; yield once both are Done."""
+    if not reactor_text_read_future_v1(read.source).is_ready():
+        return reactor_text_read_fiber_step_v1(read.source)
+    reactor_text_read_fiber_step_v1(read.companion)
+
+export ReactorReadStageV1, ReactorTextReadV1, ReactorTextReadStepV1
+export reactor_text_read_begin_v1, reactor_text_read_advance_v1
+export reactor_text_read_future_v1, reactor_text_read_fiber_step_v1
+export ReactorSrcReadV1, ReactorSrcReadStepV1
+export reactor_read_src_begin_v1, reactor_read_src_advance_v1, reactor_read_src_async_v1
+export ReactorTldrReadV1, ReactorTldrReadStepV1
+export reactor_read_tldr_begin_v1, reactor_read_tldr_advance_v1, reactor_read_tldr_async_v1
+export reactor_read_tldr_fiber_step_v1

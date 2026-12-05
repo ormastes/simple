@@ -382,6 +382,15 @@ Design: `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`.
 
 A unit child (`SIMPLE_FILE_WORKER_UNIT=1`) parses only its pick and resolves imports through TLDR summaries. Its root comes from `SIMPLE_FRONTEND_CACHE_DIR`; when that is unset (no `--cache-dir`), it falls back to `SIMPLE_UNIT_TLDR_ROOT`, which `run_unit` sets to `<hir_queue>/frontend`. If the root is empty, the child fails closed with `FILE-UNIT-E-NO-TLDR-ROOT`; it never falls back to the whole closure. Spec: `test/01_unit/compiler/driver/native_file_unit_frontend_root_spec.spl`. Bug: `windows_phase3_baseline_zero_objects_two_pass_forced_2026-11-15`.
 
+## Preclosed alias index (2026-11-28, default ON)
+
+Each per-file unit is a fresh process (`NativeFileUnitProcessInvokerV1.run_unit`), and every one re-ran `driver_preclosed_source_aliases_v1` over the whole frozen selection inside `load_sources`: about 75 s of a 92 s load and more than 10 GiB of growth on the Stage 2 full-CLI build, to append alias rows that are the same for every consumer. The first consumer with a HIR queue now publishes them to `<hir_queue>/preclosed_alias.idx` and later ones rebuild the rows with zero import resolutions (`driver_preclosed_alias_index_v1.spl`). `SIMPLE_PRECLOSED_ALIAS_INDEX=0` rolls back. Look for `[preclosed-alias] index hit|miss` in the build log.
+
+- The stamp binds every row's path, authored path, module name and content hash, plus roots, snapshot root, library mode, cwd and the resolver's env keys. A new hidden resolver input must be added to `_pai_ambient_v1`.
+- To time one unit child alone: capture a live child's `/proc/<pid>/environ` and `cmdline`, drop `SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID`, and re-run it under a memory-capped scope with `SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_PHASE_RSS=1`.
+- `pgrep -f '...--hir-shard'` matches the shell running it; write `[-]-hir-shard`.
+- Still per unit: ~14 s request admission, the ~30 s surface release sweep, and the walk itself for the first consumer. See `doc/08_tracking/bug/unit_child_replays_preclosed_alias_walk_2026-11-28.md`.
+
 ## Per-file unit order index (2026-11-15, default OFF)
 
 Each unit child used to run `worker_admitted_edges_v1` over the whole inventory, one import resolution per source, just to get the deps-first pick order. That order is the same for every unit of a build. With `SIMPLE_UNIT_ORDER_INDEX=1`, the first unit publishes the graph to `<hir_queue>/unit_order.idx` (pid temp file, then atomic rename). Its header records the inventory count and the sha256 of the path list. Later units decode the index, so they do zero resolutions. A missing, stale or garbled index falls back to the full walk. When the switch is off, behaviour is the same as before. Code: `src/compiler/80.driver/driver_unit_order_index_v1.spl`. Cost probe: `worker_admitted_sources_scanned_v1`. Spec: `test/01_unit/compiler/driver/unit_order_index_spec.spl`. Still O(closure), and not addressed yet:
@@ -406,3 +415,38 @@ A stdlib `extern fn` call is FOREIGN origin; MIR reads a tuple result with raw `
 ## Cache scope retention at coordinator start (2026-11-24 follow-up)
 
 With the gate above, no process of a sharded or coordinator-lane build pruned scopes. The top-level coordinator now runs the pass once, after build-start memory admission and before any prepass, resume adoption or worker spawn: `native_build_cache_scope_retention_at_start_v1` (`src/app/cli/native_build_main.spl`; called from `run_native_build_worker_inner` and bootstrap's `_bootstrap_admit_native_build_memory_v1`). Gate: `native_cache_scope_start_retention_due_v1` (role env, grouped/export child, role flag in argv, inherited `SIMPLE_NATIVE_CACHE_SCOPE_RETENTION_DONE`). It first refreshes `.last-use` for scopes named by the `mir-run-latest` ledger. It runs only for an explicit `--cache-dir`; default and `planner-`/`collection-` cache directories are not pruned by sharded builds. No live-build marker exists, so concurrent long builds should use separate `--cache-dir` directories. Limits: `doc/08_tracking/bug/native_cache_scope_evicted_during_long_build_2026-11-24.md`.
+
+## 2026-11-29 Owner Target Architecture: Unified `.shs`, P3 & P4a -> P4b Dynlibs (Landed macOS + Tiers 1–2)
+
+**Landed baseline (`work/macos-spy-dynlib-unified-shs-ci-20261129`) & continuity rule:** `scripts/bootstrap/build-phase3-phase4.shs` (`#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner), thin `.sh`/`.bat` wrappers sealed in `config/check/bootstrap_protected_scripts.sdn`, CI guard `scripts/check/check-protected-bootstrap-user-permission.shs` (`.github/workflows/{required-gates,bootstrap-scripts-contract}.yml` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`), and full macOS spy + `.dylib` (`DarwinLlvmFlagGuardCandidate`, `driver_xray_policy.spl`, `driver_xray_llvm_link.spl` + `driver_aot_native_output.spl`, `xray_llvm_runtime_darwin.c` append-only segmented slot table + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1`, `XrayDarwinFlagLeafV1`, `XrayBackendV1.darwin*`). **Continuity:** any already-running bootstrap (e.g., active `mac_rc` Stage-4 build) finishes undisturbed first; Tier 1 changes apply when each platform begins its **next new bootstrap**.
+
+1. **Unified `.shs` Cross-Platform Entrypoint (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - Portable POSIX `#!/bin/sh` (`set -eu`) script across Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`); `--path-check --phase=all` emits `actions=17` (non-Darwin) / `actions=19` (Darwin).
+2. **Phase 3 (`P3a -> P3b`) — `one-binary` Default + Spy-vs-Plain Debug (`G-P3-HOST-SPY`):**
+   - `LINK_MODE` defaults to `one-binary` (`libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins`, `@when(arch = ...)` ISA gating in `native/mod.spl`). Builds in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) on spy-capable hosts (`darwin-{aarch64,x86_64}`, `linux-{x86_64,aarch64}-gnu`, `windows-x86_64`), and **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) on platforms without spy yet.
+3. **Phase 4a (`P4a`, FIRST in Phase 4, blocks `P4b`, `G-P4A-DYN-SPY-SANITY`):**
+   - Runs `cli-debug-xray` -> `dynlib-backends-debug` -> `dynlib-backends-sanity` with `--xray` when spy-capable else plain debug (`--profile=dev --debug --no-strip`); any mandatory failure blocks `P4b`.
+4. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):**
+   - Runs `cli-release` -> `dynlib-backends-release` -> Stage-5 essentials (`--profile=prod --release --strip`, zero `--xray`).
+5. **Priority Tiers 1–2 & SimpleOS SMF `dynload`:**
+   - **Tier 1 (next new bootstrap):** (1) Linux `x86_64`/`aarch64` `gnu` `dynlib` plugins + `dl_iterate_phdr` DSO spy; (2) Windows `aarch64` `gnu` + `x86_64` `gnu` (plain debug on `windows-aarch64` until ARM64 spy); (3) SimpleOS complete `P3 -> P4` using **SMF role-2 `dynload`** (`simpleos_smf_dynload.spl`, `loader_api.spl` `loader_dynopen_smf_library_bytes_for_arch`, `dynsmf_session.spl`, `dynsmf_component_bridge.spl`, `smf_enums.spl`) in plain debug until `bm_spy_emitter` lowering lands.
+   - **Tier 2 (deferred after Tier 1):** Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD`), `linux-riscv64` in plain debug.
+6. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§§9–10)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+## MIR shard PASS is published per staged batch (2026-11-30)
+
+A MIR shard worker used to publish every PASS terminal after its last staged
+batch, so a worker killed mid-run left all its claims bare and the coordinator
+sealed finished modules CRASH (Phase 4 run7: 352 CRASH rows, 320 finished).
+`hir_shard_recovery_seal` was never the defect: it skips rows with a terminal.
+The staged batch flush now calls `native_mir_shard_publish_batch_v1` for a
+cleanly emitted batch; a failed or withheld batch and both-output builds keep
+the end-of-run publication. `SIMPLE_MIR_FORK_WORKERS` now collapses the pool to
+one root worker on the Stage 4 capsule route too
+(`native_build_mir_fork_root_plan_v1`); if the root declines to fork, the
+capsule route falls back to in-process MIR, as the classic route does. Bug:
+`doc/08_tracking/bug/mir_shard_worker_death_seals_finished_claims_crash_2026-11-30.md`.

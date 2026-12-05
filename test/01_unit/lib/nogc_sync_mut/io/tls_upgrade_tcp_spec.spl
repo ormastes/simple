@@ -1,0 +1,40 @@
+# Client-side STARTTLS upgrade facade (std.nogc_sync_mut.io.tls_sffi.tls_upgrade_tcp).
+# The success path needs a server certificate the platform verifier trusts, so it
+# is pinned by the runtime unit test
+# `server_upgrade_tests::client_starttls_upgrade_wraps_the_registered_plain_stream`
+# (src/compiler_rust/runtime/src/value/net_tls.rs). This spec pins the
+# interpreter-backed contract: the extern is registered (no silent nil), and a
+# failed upgrade is an error that leaves the plaintext socket open and owned.
+# Bug: doc/08_tracking/bug/tls_no_fd_upgrade_blocks_starttls_2026-08-25.md
+use std.spec.*
+use std.nogc_sync_mut.io.tls_sffi.{tls_upgrade_tcp, rt_tls_client_upgrade_tcp}
+
+extern fn rt_io_tcp_bind(addr: text) -> i64
+extern fn rt_io_tcp_local_addr(fd: i64) -> text?
+extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
+extern fn rt_io_tcp_connect_timeout(addr: text, ms: i64) -> i64
+extern fn rt_io_tcp_close(fd: i64) -> bool
+
+describe "TLS client STARTTLS upgrade":
+    it "refuses an invalid TCP handle with an error":
+        expect(tls_upgrade_tcp(-1, "localhost").is_err()).to_equal(true)
+        expect(rt_tls_client_upgrade_tcp(-1, "localhost")).to_equal(-1)
+
+    it "refuses a listener handle and leaves it registered":
+        val listener = rt_io_tcp_bind("127.0.0.1:0")
+        expect(listener >= 0).to_equal(true)
+        expect(rt_tls_client_upgrade_tcp(listener, "localhost")).to_equal(-1)
+        expect(rt_io_tcp_close(listener)).to_equal(true)
+
+    it "fails the handshake against a non-TLS peer and keeps the plain socket open":
+        val listener = rt_io_tcp_bind("127.0.0.1:0")
+        val addr = rt_io_tcp_local_addr(listener) ?? ""
+        val client = rt_io_tcp_connect_timeout(addr, 2000)
+        expect(client >= 0).to_equal(true)
+        val server = rt_io_tcp_accept_timeout(listener, 2000)
+        expect(server >= 0).to_equal(true)
+        # The peer hangs up without speaking TLS: the handshake sees EOF.
+        expect(rt_io_tcp_close(server)).to_equal(true)
+        expect(tls_upgrade_tcp(client, "localhost").is_err()).to_equal(true)
+        expect(rt_io_tcp_close(client)).to_equal(true)
+        expect(rt_io_tcp_close(listener)).to_equal(true)

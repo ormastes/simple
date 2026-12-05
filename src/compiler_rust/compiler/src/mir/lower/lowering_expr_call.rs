@@ -222,6 +222,26 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Mark the payload of a typed `Some(<f64>)` as a native f64 with a
+    /// lossless self-cast, so `mir::float_option_inline` can store it straight
+    /// into an inline `f64?` local instead of allocating the Option enum. The
+    /// cast is an identity for codegen, so every other consumer is unaffected.
+    pub(super) fn mark_typed_f64_option_payload(&mut self, value: VReg, arg_ty: TypeId) -> MirLowerResult<VReg> {
+        if arg_ty != TypeId::F64 || crate::mir::float_option_inline::disabled() {
+            return Ok(value);
+        }
+        self.with_func(|func, current_block| {
+            let marked = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                dest: marked,
+                source: value,
+                from_ty: TypeId::F64,
+                to_ty: TypeId::F64,
+            });
+            marked
+        })
+    }
+
     pub(super) fn box_arg_for_any_param(&mut self, arg: VReg, arg_expr: &HirExpr) -> MirLowerResult<VReg> {
         let arg_ty = arg_expr.ty;
         let needs_int_box = matches!(
@@ -361,6 +381,15 @@ impl<'a> MirLowerer<'a> {
                 *arg_reg = float_reg;
                 continue;
             }
+            // An explicit `Some(x)` of an `f64?` keeps x's raw IEEE bits in
+            // the enum payload slot (readers recover them from the static
+            // type). Past an erased parameter nothing knows the type, so hand
+            // the callee the raw `f64?` form instead: a tagged float.
+            // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
+            if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
+                *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg)?;
+                continue;
+            }
             // `Any?` params are tagged-value slots too -- see
             // `slot_holds_tagged_value`.
             if self.slot_holds_tagged_value(param_ty) {
@@ -453,6 +482,119 @@ impl<'a> MirLowerer<'a> {
                 dest,
                 addr: slot_addr,
                 ty: TypeId::BOOL,
+            });
+            dest
+        })
+    }
+
+    /// `f64?` (source `T?` provenance), `Option<f64>`, or a direct `Some(<f64>)`.
+    fn is_f64_optional(&self, arg: &HirExpr) -> bool {
+        if let HirExprKind::Call { func, args, .. } = &arg.kind {
+            if matches!(&func.kind, HirExprKind::Global(n) if n == "Some")
+                && matches!(args.as_slice(), [p] if p.ty == TypeId::F64)
+            {
+                return true;
+            }
+        }
+        let ty = arg.ty;
+        let Some(tr) = self.type_registry else {
+            return false;
+        };
+        tr.optional_inner(ty) == Some(TypeId::F64)
+            || matches!(tr.get(ty), Some(HirType::Enum { name, variants, .. })
+                if name.as_str() == "Option"
+                    && variants.iter().any(|(v, p)| v == "Some" && p.as_deref() == Some(&[TypeId::F64][..])))
+    }
+
+    /// `if rt_enum_check_variant(v, Option, Some): BoxFloat(payload bits)
+    /// else: v` -- an `f64?` value in its raw (tagged-float or nil) form.
+    fn f64_option_some_as_tagged_float(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        use crate::mir::effects::LocalKind;
+        use crate::mir::function::MirLocal;
+
+        let some_disc = Self::enum_variant_discriminant("Some");
+        let (slot_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
+            let id_reg = func.new_vreg();
+            let disc_reg = func.new_vreg();
+            let is_some = func.new_vreg();
+            let local_index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$f64_opt_arg_{}", local_index),
+                ty: TypeId::ANY,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: id_reg, value: 1 });
+            block.instructions.push(MirInst::ConstInt {
+                dest: disc_reg,
+                value: some_disc,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(is_some),
+                target: CallTarget::from_name("rt_enum_check_variant"),
+                args: vec![value, id_reg, disc_reg],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            let then_id = func.new_block();
+            let else_id = func.new_block();
+            let merge_id = func.new_block();
+            func.block_mut(current_block).unwrap().terminator = crate::mir::Terminator::Branch {
+                cond: is_some,
+                then_block: then_id,
+                else_block: else_id,
+            };
+            (addr, then_id, else_id, merge_id)
+        })?;
+        self.set_current_block(then_id)?;
+        self.with_func(|func, current_block| {
+            let bits = func.new_vreg();
+            let float = func.new_vreg();
+            let boxed = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(bits),
+                target: CallTarget::from_name("rt_enum_payload"),
+                args: vec![value],
+            });
+            // Same lossless reinterpret as the typed f64 payload reader.
+            block.instructions.push(MirInst::Cast {
+                dest: float,
+                source: bits,
+                from_ty: TypeId::F64,
+                to_ty: TypeId::F64,
+            });
+            block.instructions.push(MirInst::BoxFloat {
+                dest: boxed,
+                value: float,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value: boxed,
+                ty: TypeId::ANY,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+        self.set_current_block(else_id)?;
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value,
+                ty: TypeId::ANY,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+        self.set_current_block(merge_id)?;
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                dest,
+                addr: slot_addr,
+                ty: TypeId::ANY,
             });
             dest
         })
@@ -560,7 +702,52 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// Lower a call. A callee the release proof summarized
+    /// (`array_move::BorrowSummary`: borrowed parameters, fresh results) was
+    /// analysed as an ordinary direct call of its own body, so it must come
+    /// out of the plain `MirInst::Call` arm; any other dispatch is refused.
     pub(super) fn lower_call_expr(&mut self, callee: &HirExpr, args: &[HirExpr], expr_ty: TypeId) -> MirLowerResult<VReg> {
+        let summarized = match &callee.kind {
+            HirExprKind::Global(name) if self.borrow_summary.contains(name) => Some(name),
+            _ => None,
+        };
+        // Todo 611: struct/class locals the object release proof lent to a
+        // borrowing parameter (`check_object_lend`).
+        let lent: Vec<(usize, TypeId)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, arg)| self.lent_object_local(arg).map(|_| (pos, arg.ty)))
+            .collect();
+        self.last_plain_call = None;
+        let result = self.lower_call_expr_dispatch(callee, args, expr_ty)?;
+        if !lent.is_empty() {
+            let plain = match &callee.kind {
+                HirExprKind::Global(name) => self.last_plain_call.clone().filter(|(n, _)| n == name),
+                _ => None,
+            };
+            let what = match &callee.kind {
+                HirExprKind::Global(name) => format!("call to `{name}`"),
+                _ => "indirect call".to_string(),
+            };
+            self.check_object_lend(&what, plain.as_ref(), result, args.len(), &lent)?;
+        }
+        if let Some(name) = summarized {
+            if !self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == result) {
+                return Err(MirLowerError::Unsupported(format!(
+                    "internal: call to `{name}` did not lower as a direct call although the array release proof \
+                     summarized its definition"
+                )));
+            }
+        }
+        Ok(result)
+    }
+
+    fn lower_call_expr_dispatch(
+        &mut self,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        expr_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
         if let HirExprKind::Global(name) = &callee.kind {
             if let Some((receiver_name, method_name)) = name.rsplit_once('.') {
                 if matches!(method_name, "push" | "append" | "len") {
@@ -624,6 +811,7 @@ impl<'a> MirLowerer<'a> {
                 ("Some", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
                     let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                    let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -757,6 +945,7 @@ impl<'a> MirLowerer<'a> {
                     ("Option", "Some" | "some", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
                         let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                        let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
                             let block = func.block_mut(current_block).unwrap();
@@ -999,9 +1188,22 @@ impl<'a> MirLowerer<'a> {
             // because functions were registered with all params but calls tried to inject again
 
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
-            self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             if self.extern_fn_name_set.contains(name.as_str()) {
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
+            } else {
+                // Before boxing: a struct argument is a heap word either way.
+                // A plain call routed to a struct instantiation of a generic fn
+                // is copied once, by that body's entry copy (not here too).
+                let copy_callee = if self.private_dup_overloads.contains_key(name.as_str())
+                    || !self.hir_functions_by_name.get(name.as_str()).is_some_and(|f| !f.generic_params.is_empty())
+                {
+                    name.to_string()
+                } else {
+                    self.specialize_named_call(name, args, Some(expr_ty), &[])
+                };
+                self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             }
 
             // Colliding private helpers were emitted under mangled names (see
@@ -1017,7 +1219,92 @@ impl<'a> MirLowerer<'a> {
                 None => None,
                 Some(candidates) => {
                     let arg_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
-                    let exact = candidates.iter().find(|(param_tys, _)| *param_tys == arg_tys);
+                    // No exact match: the ONE candidate whose every other slot
+                    // is an Any parameter (a generic `T` and an untyped
+                    // parameter both lower to `TypeId::ANY` (TypeId(14)), or a
+                    // registered `HirType::Any`) accepts the arguments, so `kind<T>(v: T)`
+                    // beside `kind(o: Other)` takes `kind(Box(..))`. Taken
+                    // only when every OTHER same-arity candidate provably
+                    // rejects the call -- some position pairs a concrete
+                    // argument with a parameter of a different kind -- so
+                    // the JIT can never pick a body the interpreter's scoring
+                    // would not (`f<T>(xs: [T])` beside `f<T>(v: T)` on
+                    // `f([1, 2])` falls through to the error and the module
+                    // demotes). Only the PARAMETER side is relaxed: an
+                    // Any-typed argument matches no concrete slot, so a
+                    // wrong-owner class offered to concrete class-typed
+                    // overloads remains an error.
+                    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+                    let registry = self.type_registry;
+                    let is_any_slot = |ty: TypeId| {
+                        ty == TypeId::ANY
+                            || matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Any))
+                    };
+                    // The runtime kind a value of a concrete type always has,
+                    // for the kinds the interpreter's scoring
+                    // (`value_type_matches_name`) never crosses: a class (by
+                    // identity), a number (int and float grouped, so no
+                    // numeric widening is assumed away), text, bool. `None`
+                    // (Any, arrays, generics, traits, ...) never rejects.
+                    #[derive(PartialEq)]
+                    enum Kind {
+                        Class(TypeId),
+                        Num,
+                        Text,
+                        Bool,
+                    }
+                    let kind = |ty: TypeId| match registry.and_then(|r| r.get(ty)) {
+                        Some(crate::hir::HirType::Struct { .. }) => Some(Kind::Class(ty)),
+                        Some(crate::hir::HirType::Int { .. } | crate::hir::HirType::Float { .. }) => Some(Kind::Num),
+                        Some(crate::hir::HirType::String) => Some(Kind::Text),
+                        Some(crate::hir::HirType::Bool) => Some(Kind::Bool),
+                        _ => None,
+                    };
+                    // Some position pairs a concrete argument with a
+                    // parameter of a different concrete kind, so the
+                    // interpreter can never pick this candidate either.
+                    let provably_rejects = |param_tys: &[TypeId]| {
+                        param_tys.iter().zip(&arg_tys).any(|(p, a)| match (kind(*p), kind(*a)) {
+                            (Some(pk), Some(ak)) => pk != ak,
+                            _ => false,
+                        })
+                    };
+                    // Every OTHER same-arity candidate provably rejects the
+                    // call (see `provably_rejects`).
+                    let others_reject = |selected: &String| {
+                        candidates
+                            .iter()
+                            .filter(|(param_tys, mangled)| mangled != selected && param_tys.len() == arg_tys.len())
+                            .all(|(param_tys, _)| provably_rejects(param_tys))
+                    };
+                    // An Any-typed argument (an untyped parameter relayed as
+                    // `relay(v) -> kind(v)`) "exactly" matches an Any slot --
+                    // a generic `T` or an untyped parameter -- but the
+                    // interpreter dispatches on the RUNTIME value, so
+                    // `kind(o: Other)` would run for an `Other`. With an Any
+                    // argument the exact match is therefore taken only when
+                    // every other same-arity candidate provably rejects the
+                    // call; otherwise the call falls through to the error and
+                    // the module demotes, matching the interpreter.
+                    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30
+                    // (probe `a`).
+                    let any_arg = arg_tys.iter().any(|a| is_any_slot(*a));
+                    let exact = candidates
+                        .iter()
+                        .find(|(param_tys, _)| *param_tys == arg_tys)
+                        .filter(|(_, mangled)| !any_arg || others_reject(mangled));
+                    let generic_fit = || {
+                        let fits = |param_tys: &[TypeId]| {
+                            param_tys.len() == arg_tys.len()
+                                && param_tys.iter().zip(&arg_tys).all(|(p, a)| p == a || is_any_slot(*p))
+                        };
+                        let mut fitting = candidates.iter().filter(|(param_tys, _)| fits(param_tys));
+                        let only = match (fitting.next(), fitting.next()) {
+                            (Some(only), None) => only,
+                            _ => return None,
+                        };
+                        others_reject(&only.1).then_some(only)
+                    };
                     // No exact type match (args may have inferred as Any): if the
                     // arity singles out one candidate, that is still unambiguous.
                     let by_arity = || {
@@ -1029,7 +1316,7 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         }
                     };
-                    match exact.or_else(by_arity) {
+                    match exact.or_else(generic_fit).or_else(by_arity) {
                         Some((_, mangled)) => Some(mangled.clone()),
                         None if self.extern_fn_name_set.contains(name.as_str()) => None, // bare name → extern import
                         None => {
@@ -1062,8 +1349,17 @@ impl<'a> MirLowerer<'a> {
                 name
             };
             let specialized_call_target = self.specialize_named_call(call_target_name, args, Some(expr_ty), &[]);
+            // The S2 release proof (`array_move::BorrowSummary`) analysed the
+            // definitions of `name` itself. A summarized name is non-generic
+            // and must never be redirected to a specialized body.
+            if specialized_call_target != call_target_name && self.borrow_summary.contains(name) {
+                return Err(MirLowerError::Unsupported(format!(
+                    "internal: call to `{name}` was specialized to `{specialized_call_target}` although its \
+                     parameters were summarized as borrowed"
+                )));
+            }
             let call_target = CallTarget::from_name(&specialized_call_target);
-            self.with_func(|func, current_block| {
+            let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
@@ -1072,16 +1368,66 @@ impl<'a> MirLowerer<'a> {
                     args: arg_regs,
                 });
                 dest
-            })
+            })?;
+            // Recorded only when the call went to `name` itself (or the
+            // `$dupN` definition of it that matches the arguments).
+            self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
+            Ok(dest)
         } else {
             // Indirect call through closure/function pointer
+            // A tuple (incl. unit `()`) is never callable. Lowering it as an
+            // indirect call jumps through a non-pointer and SIGSEGVs the JIT
+            // (`pass(4)` in expression position parses as `()(4)`).
+            if matches!(callee.kind, HirExprKind::Tuple(_))
+                || matches!(
+                    self.type_registry.and_then(|registry| registry.get(callee.ty)),
+                    Some(HirType::Tuple(_) | HirType::LabeledTuple(_))
+                )
+            {
+                return Err(MirLowerError::Unsupported(
+                    "value is not callable: the callee is a tuple/unit value, not a function".to_string(),
+                ));
+            }
             let callee_reg = self.lower_expr(callee)?;
 
-            let (param_types, return_type, signature_declared) = self.function_signature_for_callee(callee, args);
+            let (param_types, mut return_type, signature_declared) = self.function_signature_for_callee(callee, args);
+            // An undeclared callee (a lambda local) answers a tagged word, but
+            // the call expression is typed with the lambda's body type. When
+            // that is a raw scalar, a consumer (a `-> i64` return, an `i64`
+            // slot) takes the vreg as raw, and the closure boundary's result
+            // was never decoded: the lambda's own boxed entry then boxed the
+            // tagged word a second time (`inner(k)` returned `2 << 3`).
+            // Recording the scalar here makes codegen decode it exactly once.
+            // jit_error_paths_followups_2026-12-03.md item 13.
+            if !signature_declared && return_type == TypeId::ANY && Self::is_raw_scalar_type(expr_ty) {
+                return_type = expr_ty;
+            }
+            // The callee is unknown here, so it cannot copy for itself: a value
+            // struct handed to an erased (`any` / unannotated) slot is
+            // snapshotted by the caller, as the interpreter does at bind. The
+            // copy is owned by nobody afterwards (+1 block per call) unless the
+            // closure provably only reads scalars from it (freed below).
+            // Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+            // A snapshot that provably dies with the call is freed below
+            // (`StructReturnReleases::closure_snapshot_frees`).
+            let mut snapshots: Vec<(usize, VReg, TypeId)> = Vec::new();
+            for (i, arg) in args.iter().enumerate() {
+                if signature_declared && param_types.get(i).is_some_and(|t| *t != TypeId::ANY) {
+                    continue;
+                }
+                if let Some(reg) = arg_regs.get(i).copied() {
+                    let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+                    let copy = self.copy_if_value_type(reg, arg_ty)?;
+                    if copy != reg {
+                        snapshots.push((i, copy, arg_ty));
+                    }
+                    arg_regs[i] = copy;
+                }
+            }
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, true)?;
 
-            self.with_func(|func, current_block| {
+            let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::IndirectCall {
@@ -1094,7 +1440,24 @@ impl<'a> MirLowerer<'a> {
                     signature_declared,
                 });
                 dest
-            })
+            })?;
+            // The snapshot of a closure that only reads scalars from its
+            // parameter has no holder once the call returned
+            // (`returned_struct_free::plan_closure_snapshot_frees`).
+            if let Some(positions) = self
+                .struct_return_releases
+                .closure_snapshot_frees
+                .get(&(callee as *const HirExpr as usize))
+                .cloned()
+            {
+                for (i, copy, ty) in snapshots {
+                    if positions.contains(&i) {
+                        let inner = self.entry_copy_deep_value_fields(ty);
+                        self.emit_guarded_struct_free_with_inner(copy, ty, &inner)?;
+                    }
+                }
+            }
+            Ok(dest)
         }
     }
 }

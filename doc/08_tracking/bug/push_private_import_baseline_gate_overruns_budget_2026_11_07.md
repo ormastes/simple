@@ -54,3 +54,28 @@ stage2 lane setting) also overran.
 ## Fix
 
 Fixed by #7695 (87f8292417f): the gate now takes about 8 s.
+
+## 2026-11-30 native Windows committed-range timing
+
+On Windows 11, the release gate at
+`bafc43f50bea9c07822649ea3080773f461890e5` ran directly under Git Bash with
+a 60-second deadline. The gate Git blob was
+`822d70cd23d0a95e27bca891c4c1c200ac0521e8`.
+
+The exact committed range
+`a844d8448fa2fcd7d773ac71e8f7c02612c6cd0d..927fa39ba5abbc91a65545c346c696dd624985c8`
+changed one Markdown file in PR #12747 and no import or baseline entries.
+The gate exited zero in 23,457 ms. Its verdict reported one changed file
+checked, zero of 10,821 baseline entries affected and zero additions.
+
+The same gate code and commit range also passed in the earlier native
+Windows parallel pre-push run. The dispatcher reported 316,069 ms for
+that gate within the parallel batch. The original report's 900-second
+threshold was met in both runs. The 60-second deadline here applies to
+the gate in isolation. Whole-push performance at the default Windows
+budget and formal bug verification remain pending.
+
+Standalone transcript SHA-256
+`6903b482a7f6209b5e68089cab6bded0c774cc0bd15ff771def08ce4d1849177`.
+
+[Committed import-free range in PR #12747](https://github.com/ormastes/simple/pull/12747/files)

@@ -465,6 +465,13 @@ void rt_string_builder_free(spl_i64 handle) {
     (void)handle;
 }
 
+/* Bump-allocated freestanding heap: string drops are no-ops returning 0,
+ * matching baremetal_stubs.c (x86_64/arm64/riscv64). */
+spl_i64 rt_string_free(spl_i64 value) {
+    (void)value;
+    return 0;
+}
+
 spl_i64 rt_hash_text(spl_i64 value) {
     RtString *s = rt_as_string(value);
     spl_u64 hash = 1469598103934665603ULL;

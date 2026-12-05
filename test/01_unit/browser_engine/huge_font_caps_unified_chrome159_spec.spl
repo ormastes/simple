@@ -1,0 +1,247 @@
+"""
+## Purpose and audience
+Purpose: Pin that every font-size path above 512 px uses the one 2048 px render
+cap (FONT_RENDER_MAX_SIZE_PX): an `em` / `%` / fractional computed size above
+512 CSS px is applied, a fractional device size above 512 px keeps its
+fraction, Engine2D `draw_text_bg` keeps the vector face above 512 px, and the
+atlas tile fallback of a run of huge glyphs does a linear amount of glyph work.
+Audience: maintainers of the web font-size cascade, the text paint path and
+the Engine2D glyph atlas tile fallback.
+"""
+
+"""
+Traceability: bug web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29
+(follow-up of web_render_glyph_run_over_512_device_px_not_painted_2026-11-28).
+Chrome boxes come from headless Chromium 1255 (Linux arm64,
+`--headless=new --hide-scrollbars --force-device-scale-factor=<k>`), page
+`body{margin:0;background:#fff;color:#000;font-family:'Liberation Sans'}`
+plus the body markup named in each case. Ink = any pixel that is not #ffffff;
+box = first..last inked column and row, in device px. Measured:
+- k=1 1000x800 `<span style="font-size:40em;line-height:1">Go</span>` (640px):
+  x 32..826, y 94..547, ink 118138.
+- k=1 1000x800 `<div style="font-size:100px"><span style="font-size:600%;line-height:1">Go</span></div>`:
+  x 30..775, y 89..513, ink 104007.
+- k=1 1100x900 `<span style="font-size:700.5px;line-height:1">Go</span>`:
+  x 35..905, y 104..599, ink 141452.
+- k=4 400x300 `<div style="font-size:40em;line-height:1"><div style="width:.5em;height:10px;background:#000"></div></div>`:
+  x 0..1279, y 0..39, ink 51200.
+- k=4 400x300 `<div style="font-size:100px"><div style="font-size:600%"><div style="width:.25em;height:10px;background:#000"></div></div></div>`:
+  x 0..599, y 0..39, ink 24000.
+- k=4 400x300 `<div style="font-size:700.5px"><div style="width:.2em;height:10px;background:#000"></div></div>`:
+  x 0..559, y 0..39, ink 22400.
+- k=4 800x300 `<span style="font-size:140.125px;line-height:1">Hamburg on</span>`
+  (560.5 device px, more glyphs than one atlas: drawn in atlas tiles):
+  x 45..3047, y 67..590, ink 366395 (140px: x 45..3045).
+- k=4 800x300 `<span style="font-size:136px;line-height:1">Größe fin</span>`
+  (non-ASCII, tiled): x 27..2232, y 64..464, ink 265718.
+- k=1 1000x900 `<span style="font-size:600px;background:#ffff00">Go</span>`
+  (the same box at k=4 with 150px): background 800 x 670 px; glyph ink
+  (neither white nor #ffff00) x 30..775, 124..548 rows below the background
+  top, 104014 px.
+- The same `<span style="font-size:<s>px;background:#ffff00">Go</span>` at
+  400x300: background height 17 (16px k=1), 72 (16px k=4), 44 (40px k=1),
+  179 (40px k=4) device rows; width 22, 85, 53, 213. That is ascent + descent,
+  each rounded, at the device size (draw_text_bg is drawn at 16, 64, 40, 160).
+On base the 40em / 600% / 700.5px sizes were dropped (the element kept its
+inherited 16px / 100px), `Hamburg on` at 140.125px ended at x 3050, and
+`draw_text_bg(600)` painted the 5x7 bitmap face. `Größe fin` matched on base
+too (the pure-Simple fallback layout has one entry per codepoint, so the old
+codepoint-vs-layout tile index mismatch is latent there): a regression guard.
+Tolerance: box edges within 1 device px and ink within 1 % of Chrome (glyph
+antialiasing); the solid boxes are exact.
+"""
+# @tag: unit, browser_engine, text, paint, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer}
+use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+use std.common.encoding.sfnt_kern.{SFNT_RASTER_MAX_SIZE_PX}
+
+val HF_SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+fn hf_page(body: text) -> text:
+    "<!doctype html><html><head><style>body{{margin:0;background:#fff;color:#000;font-family:'Liberation Sans'}}</style></head><body>{body}</body></html>"
+
+# [x0, x1, y0, y1, ink] of the non-white pixels of `px` (dw x dh).
+fn hf_box(px: [u32], dw: i32, dh: i32) -> [i64]:
+    var x0 = dw
+    var x1 = -1
+    var y0 = dh
+    var y1 = -1
+    var ink: i64 = 0
+    var y = 0
+    while y < dh:
+        var x = 0
+        while x < dw:
+            if (px[y * dw + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                if x < x0: x0 = x
+                if x > x1: x1 = x
+                if y < y0: y0 = y
+                if y > y1: y1 = y
+                ink = ink + 1
+            x = x + 1
+        y = y + 1
+    [x0 as i64, x1 as i64, y0 as i64, y1 as i64, ink]
+
+fn hf_page_box(body: text, w: i32, h: i32, k: i32) -> [i64]:
+    hf_box(simple_web_layout_render_html_pixels_engine2d_at_device_scale(hf_page(body), w, h, k, "cpu_simd"), w * k, h * k)
+
+fn hf_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+# "ok" when every edge is within `edge` px and the ink count within `ink_pct`
+# percent of Chrome; otherwise the measured box, so a failure names it.
+fn hf_match(got: [i64], x0: i64, x1: i64, y0: i64, y1: i64, ink: i64, edge: i64, ink_pct: i64) -> text:
+    val edges_ok = hf_abs(got[0] - x0) <= edge and hf_abs(got[1] - x1) <= edge and hf_abs(got[2] - y0) <= edge and hf_abs(got[3] - y1) <= edge
+    val ink_ok = hf_abs(got[4] - ink) * 100 <= ink * ink_pct
+    if edges_ok and ink_ok:
+        return "ok"
+    "x {got[0]}..{got[1]} y {got[2]}..{got[3]} ink {got[4]}"
+
+# Engine2D `draw_text_bg` at 600 px on a white 1000 x 800 CPU surface:
+# [bg_w, bg_h, ink_x0, ink_x1, ink_y0 - bg_y0, ink_y1 - bg_y0, ink].
+fn hf_text_bg_box() -> [i64]:
+    var e = Engine2D.create_with_backend(1000, 800, "cpu")
+    e.clear(0xFFFFFFFFu32)
+    if not e.load_font(HF_SANS):
+        return []
+    e.draw_text_bg(0, 0, "Go", 0xFF000000u32, 0xFFFFFF00u32, 600)
+    val px = e.read_pixels()
+    var bx0 = 1000
+    var bx1 = -1
+    var by0 = 800
+    var by1 = -1
+    var x0 = 1000
+    var x1 = -1
+    var y0 = 800
+    var y1 = -1
+    var ink: i64 = 0
+    var y = 0
+    while y < 800:
+        var x = 0
+        while x < 1000:
+            val p = px[y * 1000 + x] & 0xFFFFFFu32
+            if p != 0xFFFFFFu32:
+                if x < bx0: bx0 = x
+                if x > bx1: bx1 = x
+                if y < by0: by0 = y
+                if y > by1: by1 = y
+                if p != 0xFFFF00u32:
+                    if x < x0: x0 = x
+                    if x > x1: x1 = x
+                    if y < y0: y0 = y
+                    if y > y1: y1 = y
+                    ink = ink + 1
+            x = x + 1
+        y = y + 1
+    [(bx1 - bx0 + 1) as i64, (by1 - by0 + 1) as i64, x0 as i64, x1 as i64, (y0 - by0) as i64, (y1 - by0) as i64, ink]
+
+# Background box [w, h] of `draw_text_bg(0, 0, "Go", ...)` at `size` on a white
+# 400 x 300 CPU surface.
+fn hf_text_bg_size(size: i32) -> text:
+    var e = Engine2D.create_with_backend(400, 300, "cpu")
+    e.clear(0xFFFFFFFFu32)
+    if not e.load_font(HF_SANS):
+        return "font not loaded"
+    e.draw_text_bg(0, 0, "Go", 0xFF000000u32, 0xFFFFFF00u32, size)
+    val px = e.read_pixels()
+    var x1 = -1
+    var y1 = -1
+    var y = 0
+    while y < 300:
+        var x = 0
+        while x < 400:
+            if (px[y * 400 + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                if x > x1: x1 = x
+                if y > y1: y1 = y
+            x = x + 1
+        y = y + 1
+    "{x1 + 1}x{y1 + 1}"
+
+fn hf_bg_size_ok(got: text, w: i64, h: i64) -> text:
+    val parts = got.split("x")
+    if parts.len() != 2:
+        return got
+    if hf_abs(parts[0].to_i64() - w) <= 1 and parts[1].to_i64() == h: "ok" else: got
+
+fn hf_text_bg_match(got: [i64]) -> text:
+    if got.len() != 7:
+        return "font not loaded"
+    val ok = (hf_abs(got[0] - 800) <= 1 and hf_abs(got[1] - 670) <= 1 and
+        hf_abs(got[2] - 30) <= 1 and hf_abs(got[3] - 775) <= 1 and
+        hf_abs(got[4] - 124) <= 1 and hf_abs(got[5] - 548) <= 1 and
+        hf_abs(got[6] - 104014) * 100 <= 104014)
+    if ok: "ok" else: "bg {got[0]}x{got[1]} ink x {got[2]}..{got[3]} rows {got[4]}..{got[5]} ink {got[6]}"
+
+# Glyph-cache work of one atlas-tiled 1800 px `Hamburg` run (7 glyphs of
+# about 1000 x 1300 px, several 512 px tiles each) drawn through Engine2D:
+# [lookups (hits + misses), rasterizations, inked px].
+fn hf_tile_run_cost() -> [i64]:
+    var e = Engine2D.create_with_backend(7600, 1900, "cpu")
+    e.clear(0xFFFFFFFFu32)
+    if not e.load_font(HF_SANS):
+        return []
+    e.ensure_font_renderer()
+    var fonts: FontRenderer = e.font_owner.active[0]
+    val adv = fonts.measure_text_advances("Hamburg", 1800)
+    fonts.cache.reset_stats()
+    e._install_active_fonts(fonts)
+    if not e.draw_text_with_advances(0, 0, "Hamburg", adv, 0xFF000000u32, 1800):
+        return []
+    val st = e.font_owner.active[0].cache.stats()
+    val px = e.read_pixels()
+    var ink: i64 = 0
+    var i: i64 = 0
+    while i < px.len():
+        if (px[i] & 0xFFFFFFu32) != 0xFFFFFFu32:
+            ink = ink + 1
+        i = i + 1
+    [st.hits + st.misses, st.rasterizations, ink]
+
+describe "font sizes above 512 px share the 2048 px cap (Chrome 159)":
+    it "keeps one cap for the SFNT entries and the font renderer":
+        expect(FONT_RENDER_MAX_SIZE_PX as i64).to_equal(SFNT_RASTER_MAX_SIZE_PX)
+
+    it "applies font-size:40em above 512px at k=1 (640px Go)":
+        expect(hf_match(hf_page_box("<span style=\"font-size:40em;line-height:1\">Go</span>", 1000, 800, 1), 32, 826, 94, 547, 118138, 1, 1)).to_equal("ok")
+
+    it "applies font-size:600% above 512px at k=1 (600px Go)":
+        expect(hf_match(hf_page_box("<div style=\"font-size:100px\"><span style=\"font-size:600%;line-height:1\">Go</span></div>", 1000, 800, 1), 30, 775, 89, 513, 104007, 1, 1)).to_equal("ok")
+
+    it "applies font-size:700.5px above 512px at k=1":
+        expect(hf_match(hf_page_box("<span style=\"font-size:700.5px;line-height:1\">Go</span>", 1100, 900, 1), 35, 905, 104, 599, 141452, 1, 1)).to_equal("ok")
+
+    it "sizes an em box from a 40em font at k=4":
+        expect(hf_match(hf_page_box("<div style=\"font-size:40em;line-height:1\"><div style=\"width:.5em;height:10px;background:#000\"></div></div>", 400, 300, 4), 0, 1279, 0, 39, 51200, 0, 0)).to_equal("ok")
+
+    it "sizes an em box from a 600% font at k=4":
+        expect(hf_match(hf_page_box("<div style=\"font-size:100px\"><div style=\"font-size:600%\"><div style=\"width:.25em;height:10px;background:#000\"></div></div></div>", 400, 300, 4), 0, 599, 0, 39, 24000, 0, 0)).to_equal("ok")
+
+    it "sizes an em box from a 700.5px font at k=4":
+        expect(hf_match(hf_page_box("<div style=\"font-size:700.5px\"><div style=\"width:.2em;height:10px;background:#000\"></div></div>", 400, 300, 4), 0, 559, 0, 39, 22400, 0, 0)).to_equal("ok")
+
+    it "keeps the fraction of a 560.5 device px tiled run at k=4 (140.125px Hamburg on)":
+        expect(hf_match(hf_page_box("<span style=\"font-size:140.125px;line-height:1\">Hamburg on</span>", 800, 300, 4), 45, 3047, 67, 590, 366395, 1, 1)).to_equal("ok")
+
+    it "tiles a non-ASCII run of 544 device px glyphs at k=4 (136px Größe fin)":
+        expect(hf_match(hf_page_box("<span style=\"font-size:136px;line-height:1\">Größe fin</span>", 800, 300, 4), 27, 2232, 64, 464, 265718, 1, 1)).to_equal("ok")
+
+    it "keeps the vector face in Engine2D draw_text_bg at 600px":
+        expect(hf_text_bg_match(hf_text_bg_box())).to_equal("ok")
+
+    it "sizes the draw_text_bg background as Chrome's inline content area at 16 and 40px, k=1 and k=4":
+        expect(hf_bg_size_ok(hf_text_bg_size(16), 22, 17)).to_equal("ok")
+        expect(hf_bg_size_ok(hf_text_bg_size(64), 85, 72)).to_equal("ok")
+        expect(hf_bg_size_ok(hf_text_bg_size(40), 53, 44)).to_equal("ok")
+        expect(hf_bg_size_ok(hf_text_bg_size(160), 213, 179)).to_equal("ok")
+
+    # Not a Chrome case: a bounded-cost assertion. Base did 994 glyph lookups
+    # (every tile pass re-staged and re-looked-up the whole run); the tile
+    # plan measured 70.
+    it "draws an atlas-tiled 1800px run with linear glyph-cache work":
+        val cost = hf_tile_run_cost()
+        expect(cost.len()).to_equal(3)
+        expect(cost[1] <= 7).to_equal(true)
+        expect(cost[0] <= 80).to_equal(true)
+        expect(cost[2] > 2900000).to_equal(true)

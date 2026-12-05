@@ -4,8 +4,8 @@
 Registered async initialization (immutable-views plan section 3.3-3.4, phase
 P3): a per-(arena, generation, node, attr) once-only gate over the existing
 write-once `phase_cell_*_v1` cells. The registry adds only what the cells lack:
-a producer/declared type check, an epoch fence so a stale build attempt cannot
-publish, and the zero-slot guarantee for nodes with no pending field. Readers
+a producer/declared type check, producer-attempt and lifecycle-epoch fences,
+and the zero-slot guarantee for nodes with no pending field. Readers
 are compiler authors.
 Plan: doc/03_plan/compiler/data/immutable_views_async_init_revisions_2026-11-13.md
 (ASY-01, ASY-02, ASY-06, ASY-07, ASY-08). Category: Language.
@@ -109,3 +109,68 @@ describe "ASY-07 cycle and stale attempt":
         val reg = decl(async_init_registry_new_v1(3), 42, "inferred_type")
         val key = async_init_key_v1(1, 7, 42, "inferred_type")
         expect(async_init_fail_v1(reg, key, 4, "late").is_err()).to_equal(true)
+
+    it "settles a claimed cell only for the matching attempt, incarnation and epoch":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val retired = owner.alloc_node(region, 42).unwrap()
+        val old_incarnation = async_init_claim_v1(async_init_registry_new_v1(3), owner, retired, "inferred_type", "TypeId", "TypeId", 10).unwrap()
+        owner.retire_node(retired).unwrap()
+        val node = owner.alloc_node(region, 42).unwrap()
+        val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, "inferred_type")
+        val current = async_init_claim_v1(async_init_registry_new_v1(3), owner, node, "inferred_type", "TypeId", "TypeId", 10).unwrap()
+        val pending = async_init_await_v1(current.0, "reader:1", key).unwrap().0
+        val old_attempt = async_init_claim_v1(async_init_registry_new_v1(3), owner, node, "inferred_type", "TypeId", "TypeId", 9).unwrap().1
+        val old_epoch = async_init_claim_v1(async_init_registry_new_v1(2), owner, node, "inferred_type", "TypeId", "TypeId", 10).unwrap().1
+        val other_owner = NodeRegionTableV1.create(2)
+        expect(async_init_publish_claimed_v1(pending, owner, old_attempt, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_fail_claimed_v1(old_incarnation.0, owner, old_incarnation.1, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE: retired node")
+        expect(async_init_publish_claimed_v1(pending, other_owner, current.1, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE: wrong store")
+        expect(async_init_cancel_claimed_v1(pending, owner, old_epoch).unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_publish_v1(pending, key, 3, "unclaimed").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_cancel_v1(pending, key, 3).unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        val settled = async_init_publish_claimed_v1(pending, owner, current.1, "type:i64").unwrap()
+        expect(settled.1).to_equal(["reader:1"])
+        expect(async_init_publish_claimed_v1(settled.0, owner, current.1, "duplicate").is_err()).to_equal(true)
+        val ready = async_init_await_v1(settled.0, "reader:2", key).unwrap()
+        expect(phase_await_value_v1(ready.1)).to_equal("type:i64")
+
+    it "cancels through the claimed permit and releases the readers once":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 42).unwrap()
+        val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, "inferred_type")
+        val claimed = async_init_claim_v1(async_init_registry_new_v1(3), owner, node, "inferred_type", "TypeId", "TypeId", 10).unwrap()
+        val pending = async_init_await_v1(claimed.0, "reader:1", key).unwrap().0
+        val cancelled = async_init_cancel_claimed_v1(pending, owner, claimed.1).unwrap()
+        expect(cancelled.1).to_equal(["reader:1"])
+        expect(async_init_cancel_claimed_v1(cancelled.0, owner, claimed.1).is_err()).to_equal(true)
+        val seen = async_init_await_v1(cancelled.0, "reader:2", key).unwrap()
+        expect(phase_await_outcome_code_v1(seen.1)).to_equal(3)
+        expect(phase_await_value_v1(seen.1)).to_equal("cancelled")
+
+    it "retires a node's producer cells and releases readers while preserving a neighbor":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val retiring = owner.alloc_node(region, 42).unwrap()
+        val neighbor = owner.alloc_node(region, 43).unwrap()
+        val pending = async_init_claim_v1(async_init_registry_new_v1(3), owner, retiring,
+            "pending", "TypeId", "TypeId", 10).unwrap()
+        val finished = async_init_claim_v1(pending.0, owner, retiring, "finished", "TypeId", "TypeId", 11).unwrap()
+        val bound = async_init_claim_v1(finished.0, owner, neighbor, "neighbor", "TypeId", "TypeId", 12).unwrap()
+        val ready = async_init_publish_claimed_v1(bound.0, owner, finished.1, "type:i64").unwrap().0
+        val waiting = async_init_await_owned_field_v1(ready, owner, retiring, "pending", "reader:1").unwrap()
+        expect(phase_await_outcome_code_v1(waiting.1)).to_equal(1)
+        val pending_key = async_init_key_v1(retiring.table_id, retiring.node_generation, retiring.node_id, "pending")
+        val dependency = async_init_await_owned_field_v1(waiting.0, owner, neighbor, "neighbor", pending_key).unwrap().0
+        val retired = async_init_retire_node_v1(dependency, owner, retiring).unwrap()
+        expect(retired.released_waiters).to_equal(["reader:1"])
+        expect(async_init_slot_count_v1(retired.registry)).to_equal(1)
+        expect(async_init_await_owned_field_v1(retired.registry, retired.owner, retiring,
+            "finished", "reader:2").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE: retired node")
+        expect(async_init_publish_claimed_v1(retired.registry, retired.owner, pending.1,
+            "type:late").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE: retired node")
+        val neighbor_ready = async_init_publish_claimed_v1(retired.registry, retired.owner, bound.1, "type:text").unwrap()
+        expect(neighbor_ready.1.len()).to_equal(0)
+        val seen = async_init_await_owned_field_v1(neighbor_ready.0, retired.owner, neighbor, "neighbor", "reader:3").unwrap()
+        expect(phase_await_value_v1(seen.1)).to_equal("type:text")

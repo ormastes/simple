@@ -35,7 +35,14 @@ only be tested by hand.
 
 use std.spec
 use app.llm_caret.tui_io.{CaretIo, CaretTerminalResult, caret_terminal_ok}
-use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION}
+use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
+    cs_wants_help, cs_cli_help_text, cs_native_keys_via}
+use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command}
+use app.llm_caret.workbench.leader_keys.{new_leader_state}
+use app.llm_caret.workbench.key_resolver.{KeyFocus}
+use app.llm_caret.workbench.key_chunker.{split_complete_keys}
+use std.common.layout.text_metrics.{text_cell_width}
+use std.io_runtime.{env_get, env_set}
 use std.nogc_sync_mut.tui.terminal.{TerminalSize}
 
 # --- deterministic CaretIo -------------------------------------------------
@@ -217,3 +224,56 @@ describe "cs live input capability routing":
         expect(cs_live_input_supported("posix", true, true)).to_equal(true)
         expect(cs_live_input_supported("posix", false, true)).to_equal(false)
         expect(cs_live_input_supported("posix", true, false)).to_equal(false)
+
+fn _fake_exec(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    val (next, act) = cs_handle_command(d, line)
+    if act == "quit":
+        return (next, "", true)
+    (next, act, false)
+
+describe "cs live input, leader roster order, and CLI flags":
+    it "recognizes --help and -h flags without entering the dashboard":
+        expect(cs_wants_help(["--help"])).to_equal(true)
+        expect(cs_wants_help(["-h"])).to_equal(true)
+        expect(cs_wants_help(["caret"])).to_equal(false)
+        expect(cs_cli_help_text()).to_contain("/launch")
+
+    it "tokenizes coalesced NativeView ESC bursts without dropping keys or wiping input":
+        val d0 = cs_dashboard_new("caret")
+        val (k1, r1) = split_complete_keys([], "abc\x1b[D".bytes())
+        expect(r1.len()).to_equal(0)
+        val s1 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k1, false, _fake_exec)
+        expect(s1.dashboard.input).to_equal("abc")
+
+        val (k2, _r2) = split_complete_keys([], "\x1b[A\r".bytes())
+        val s2 = cs_native_keys_via(s1.dashboard, s1.state, s1.focus, k2, false, _fake_exec)
+        expect(s2.dashboard.input).to_equal("")
+        expect(s2.refreshed).to_equal(true)
+
+        val prev_leader = env_get("CARET_LEADER_KEY") ?? ""
+        env_set("CARET_LEADER_KEY", "f10")
+        val (k3, _r3) = split_complete_keys([], "\x1b[21~m".bytes())
+        val s3 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k3, false, _fake_exec)
+        env_set("CARET_LEADER_KEY", prev_leader)
+        expect(s3.focus).to_equal(KeyFocus.TerminalSurface)
+
+    it "resolves leader PinnedSlot, NextAgent, and PrevAgent against roster order":
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running", pid: 1, pane_id: "%1", cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running", pid: 2, pane_id: "%2", cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val d0 = CsDashboard(session: "caret", manager_status: "connected", agents: [a1, a2],
+            selected: 0, input: "", log: [], screen: [], pins: ["a2"], mru: [])
+        # Roster order is [a2 (pos 0), a1 (pos 1)]; selected is a1 (index 0, pos 1).
+        val (k_pin1, _) = split_complete_keys([], "\x071".bytes())
+        val s_pin1 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k_pin1, false, _fake_exec)
+        expect(s_pin1.dashboard.selected).to_equal(1)  # a2
+
+        val (k_next, _) = split_complete_keys([], "\x07n".bytes())
+        val s_next = cs_native_keys_via(s_pin1.dashboard, new_leader_state(), KeyFocus.NativeView, k_next, false, _fake_exec)
+        expect(s_next.dashboard.selected).to_equal(0)  # a1
+
+        val (k_prev, _) = split_complete_keys([], "\x07p".bytes())
+        val s_prev = cs_native_keys_via(s_next.dashboard, new_leader_state(), KeyFocus.NativeView, k_prev, false, _fake_exec)
+        expect(s_prev.dashboard.selected).to_equal(1)  # a2
+
+    it "measures live cursor column in display cells for wide input":
+        expect(3 + text_cell_width("日本語")).to_equal(9)

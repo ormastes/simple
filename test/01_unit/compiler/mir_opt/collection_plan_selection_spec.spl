@@ -1,3 +1,51 @@
+"""
+## Purpose and audience
+Executable spec of the guarded collection physical plan selector for the MIR
+optimizer maintainers who own
+`src/compiler/60.mir_opt/mir_opt/collection_plan_selection.spl`. Given a
+`CollectionSelectionFacts` record (collection kind, semantic proofs, target
+capabilities, policy, attribute, static and profile cost evidence, hard size
+bound and memory bounds) `collection_plan_select` returns a
+`CollectionPlanDecision`: Original, Linear, Hash or Ordered, with a reason, the
+evidence used, and one rejection reason per refused candidate. The contract is
+fail closed: with a missing semantic proof, an unmet P0 correctness gate, an
+unknown or malformed memory fact, or a contradictory size bound the selector
+keeps Original and says why.
+
+## Operator workflow
+Run: `simple test test/01_unit/compiler/mir_opt/collection_plan_selection_spec.spl`
+from the repository root. `safe_collection_facts()` builds a fully proven set
+(linear limit 8, lookup promotion count 32, budget 1024 bytes, Hash bound 256,
+Ordered bound 128, Linear bound 0); each scenario changes one fact and reads
+the decision. Scenarios sweep the four policies (moderate, strict, robust,
+critical) and four attributes (auto, linear, hash, ordered) where the rule
+must hold for all of them.
+
+## Compatibility and limitations
+Memory fixtures are independent upper bounds on peak extra live bytes of the
+candidate above Original; -1 means unknown and values below -1 are invalid.
+They feed the real selector and are not measurements of concrete container
+allocations. Compiler cost production, actual lowering and runtime memory
+evidence stay outside this spec. Authored in two stages: the memory admission
+cases were committed test-first (`0131dfae5bf`) before the selector change
+(`69043e3fd64`); the older non-memory fixtures now supply explicit bounds so
+their semantic and policy assertions stay meaningful.
+
+## Verification guidance and troubleshooting
+A decision that is not Original when it should be means a proof or admission
+gate opened without evidence. A wrong `reason` string names the rule that
+fired first, so check the order: correctness gate, semantic proof, memory
+validity, size bound contradiction, then cost evidence. A wrong
+`hash_rejection`, `ordered_rejection` or `linear_rejection` means the per
+candidate rejection lost its cause. A failure only at the largest byte counts
+points to arithmetic overflow in the budget comparison.
+"""
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/agent_tasks/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner.md
+# @manual_section: collection-plan-selection
+
 use std.spec.*
 use compiler.mir_opt.collection_plan_selection.{
     CollectionPlanAlgorithm, CollectionSelectionFacts, collection_plan_select
@@ -34,6 +82,8 @@ fn safe_collection_facts() -> CollectionSelectionFacts:
 
 describe "guarded collection physical plan selection":
     it "requires a memory budget for every policy and attribute":
+        step("Remove the memory budget for every policy and attribute pair and run the selector")
+        # @req REQ-PSC-005
         for policy in ["moderate", "strict", "robust", "critical"]:
             for attribute in ["auto", "linear", "hash", "ordered"]:
                 var facts = safe_collection_facts()
@@ -48,6 +98,7 @@ describe "guarded collection physical plan selection":
                 expect(decision.reason).to_equal("memory-budget-unproven")
 
     it "does not let a profile supply a missing memory budget":
+        step("Admit a hot profile while the memory budget stays unknown")
         var facts = safe_collection_facts()
         facts.memory_budget_bytes = -1
         facts.profile_admitted = true
@@ -58,6 +109,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("memory-budget-unproven")
 
     it "retains semantic and correctness blockers before an unknown memory budget":
+        step("Break equality purity and then the P0 correctness gate while the budget is unknown")
         var facts = safe_collection_facts()
         facts.memory_budget_bytes = -1
         facts.equality_pure = false
@@ -66,6 +118,7 @@ describe "guarded collection physical plan selection":
         expect(collection_plan_select(facts).reason).to_equal("p0-correctness-gate")
 
     it "rejects every malformed negative memory fact":
+        step("Set each memory fact below the -1 unknown marker in turn and run the selector")
         var facts = safe_collection_facts()
         facts.attribute = "hash"
         facts.memory_budget_bytes = -2
@@ -83,6 +136,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("invalid-memory-facts")
 
     it "rejects explicit algorithms whose memory estimate is unknown":
+        step("Pin each algorithm by attribute while its own memory estimate is unknown")
         var facts = safe_collection_facts()
         facts.attribute = "linear"
         facts.linear_extra_memory_bytes = -1
@@ -102,6 +156,7 @@ describe "guarded collection physical plan selection":
         expect(ordered.ordered_rejection).to_equal("memory-estimate-unproven")
 
     it "accepts zero and exact memory bounds but rejects one byte over for explicit algorithms":
+        step("Set each candidate bound to the budget and then to one byte over for zero and 256 bytes")
         for budget in [0, 256]:
             var facts = safe_collection_facts()
             facts.memory_budget_bytes = budget
@@ -127,6 +182,7 @@ describe "guarded collection physical plan selection":
             expect(collection_plan_select(facts).linear_rejection).to_equal("memory-budget-exceeded")
 
     it "falls back to a fitting ordered candidate when hash exceeds the memory cap":
+        step("Use a hot static set whose hash bound exceeds a 128 byte budget under moderate and strict policy")
         for policy in ["moderate", "strict"]:
             var facts = safe_collection_facts()
             facts.policy = policy
@@ -139,6 +195,7 @@ describe "guarded collection physical plan selection":
             expect(decision.ordered_rejection).to_equal("")
 
     it "keeps original when every pressured candidate exceeds the memory cap":
+        step("Use a hot static set with a zero budget so no candidate fits")
         var facts = safe_collection_facts()
         facts.static_size = 100
         facts.static_lookups = 1000
@@ -150,6 +207,7 @@ describe "guarded collection physical plan selection":
         expect(decision.ordered_rejection).to_equal("memory-budget-exceeded")
 
     it "does not invent alternative cost pressure when small quiet linear memory is unknown":
+        step("Make a small quiet set whose linear estimate is unknown")
         var facts = safe_collection_facts()
         facts.static_size = 2
         facts.static_lookups = 3
@@ -160,6 +218,7 @@ describe "guarded collection physical plan selection":
         expect(decision.linear_rejection).to_equal("memory-estimate-unproven")
 
     it "enforces ordered memory caps under bounded policies even with admitted profiles":
+        step("Admit a hot profile under robust and critical policy with a zero budget")
         for policy in ["robust", "critical"]:
             var facts = safe_collection_facts()
             facts.policy = policy
@@ -173,6 +232,7 @@ describe "guarded collection physical plan selection":
             expect(decision.ordered_rejection).to_equal("memory-budget-exceeded")
 
     it "does not select a collision-driven ordered alternative above the memory cap":
+        step("Admit collision heavy hash metrics while the ordered bound is one byte over the budget")
         var facts = safe_collection_facts()
         facts.profile_admitted = true
         facts.profile_size_p95 = 100
@@ -186,6 +246,7 @@ describe "guarded collection physical plan selection":
         expect(decision.ordered_rejection).to_equal("memory-budget-exceeded")
 
     it "compares maximum i64 byte counts without overflow":
+        step("Compare the maximum i64 hash bound with an equal budget and with a budget one byte smaller")
         var facts = safe_collection_facts()
         facts.attribute = "hash"
         facts.memory_budget_bytes = 9223372036854775807
@@ -197,6 +258,7 @@ describe "guarded collection physical plan selection":
         expect(decision.hash_rejection).to_equal("memory-budget-exceeded")
 
     it "rejects a static-only contradiction without an admitted profile":
+        step("Set a static size of 100 against a hard bound of 2 under critical policy")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.static_size = 100
@@ -206,6 +268,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("contradictory-size-bound")
 
     it "rejects static sizes contradicting a hard bound before attributes or profiles":
+        step("Sweep policies and attributes with a static size above the hard bound and a profile that agrees with it")
         for policy in ["moderate", "strict", "robust", "critical"]:
             for attribute in ["auto", "linear", "hash", "ordered"]:
                 var facts = safe_collection_facts()
@@ -222,6 +285,7 @@ describe "guarded collection physical plan selection":
                 expect(decision.evidence).to_equal("none")
 
     it "rejects admitted profile sizes above a hard bound":
+        step("Sweep policies and attributes with an admitted profile size above the hard bound")
         for policy in ["moderate", "strict", "robust", "critical"]:
             for attribute in ["auto", "linear", "hash", "ordered"]:
                 var facts = safe_collection_facts()
@@ -237,6 +301,7 @@ describe "guarded collection physical plan selection":
                 expect(decision.reason).to_equal("contradictory-size-bound")
 
     it "accepts exact and zero hard bounds with consistent evidence":
+        step("Make static and profile sizes equal to a hard bound of zero and of two")
         for size in [0, 2]:
             var facts = safe_collection_facts()
             facts.policy = "critical"
@@ -251,6 +316,7 @@ describe "guarded collection physical plan selection":
             expect(decision.reason).to_equal("small-quiet-collection")
 
     it "ignores stale unadmitted profile sizes when validating the hard bound":
+        step("Leave an oversized profile unadmitted next to a consistent static size")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.static_size = 2
@@ -263,6 +329,7 @@ describe "guarded collection physical plan selection":
         expect(decision.evidence).to_equal("static")
 
     it "refuses all substitutions before P0 correctness gates":
+        step("Pin hash by attribute while the P0 correctness gate is not ready")
         var facts = safe_collection_facts()
         facts.p0_correctness_ready = false
         facts.attribute = "hash"
@@ -271,6 +338,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("p0-correctness-gate")
 
     it "requires semantic proof even when profile heat is high":
+        step("Admit a hot profile while equality purity is unproven")
         var facts = safe_collection_facts()
         facts.equality_pure = false
         facts.profile_admitted = true
@@ -281,6 +349,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("semantic-proof-missing")
 
     it "selects hash from an admitted hot profile under moderate policy":
+        step("Admit a profile of 1000 elements and 10000 lookups under moderate policy")
         var facts = safe_collection_facts()
         facts.profile_admitted = true
         facts.profile_size_p95 = 1000
@@ -291,6 +360,7 @@ describe "guarded collection physical plan selection":
         expect(decision.linear_rejection).to_equal("size-exceeds-linear-limit")
 
     it "uses measured hash collision pressure only for automatic selection":
+        step("Admit a profile with 40 collisions in 100 probes and select automatically")
         var facts = safe_collection_facts()
         facts.profile_admitted = true
         facts.profile_size_p95 = 100
@@ -312,6 +382,7 @@ describe "guarded collection physical plan selection":
         expect(collection_plan_select(facts).selected).to_equal(CollectionPlanAlgorithm.Hash)
 
     it "rejects incomplete or contradictory paired hash metrics":
+        step("Supply probes without collisions and then collisions above probes")
         var facts = safe_collection_facts()
         facts.profile_admitted = true
         facts.profile_size_p95 = 100
@@ -322,6 +393,7 @@ describe "guarded collection physical plan selection":
         expect(collection_plan_select(facts).reason).to_equal("invalid-profile-hash-facts")
 
     it "uses linear storage for a measured small quiet set":
+        step("Admit a profile of two elements and three lookups")
         var facts = safe_collection_facts()
         facts.profile_admitted = true
         facts.profile_size_p95 = 2
@@ -331,11 +403,13 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("small-quiet-collection")
 
     it "does not invent cost evidence when static and profile facts are absent":
+        step("Run the selector on fully proven facts with no cost evidence")
         val decision = collection_plan_select(safe_collection_facts())
         expect(decision.selected).to_equal(CollectionPlanAlgorithm.Original)
         expect(decision.reason).to_equal("insufficient-cost-evidence")
 
     it "uses the ordered candidate in critical mode and rejects hash":
+        step("Use a hot static set under critical policy")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.static_size = 100
@@ -345,6 +419,7 @@ describe "guarded collection physical plan selection":
         expect(decision.hash_rejection).to_equal("unbounded-hash-worst-case")
 
     it "rejects explicit hash in critical mode instead of silently changing intent":
+        step("Pin hash by attribute under critical policy")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.attribute = "hash"
@@ -353,6 +428,7 @@ describe "guarded collection physical plan selection":
         expect(decision.reason).to_equal("explicit-hash-rejected")
 
     it "does not treat a small p95 as a hard critical bound":
+        step("Admit a tiny profile under critical policy without a hard size bound")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.profile_admitted = true
@@ -364,6 +440,7 @@ describe "guarded collection physical plan selection":
         expect(decision.linear_rejection).to_equal("hard-size-bound-unproven")
 
     it "rejects explicit linear storage without a proved critical size bound":
+        step("Pin linear by attribute under critical policy without a hard size bound")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.attribute = "linear"
@@ -373,6 +450,7 @@ describe "guarded collection physical plan selection":
         expect(decision.linear_rejection).to_equal("hard-size-bound-unproven")
 
     it "rejects the sorted-vector ordered candidate when updates need a hard bound":
+        step("Withdraw the ordered update bound proof under critical policy")
         var facts = safe_collection_facts()
         facts.policy = "critical"
         facts.ordered_update_bound_proven = false
@@ -383,6 +461,7 @@ describe "guarded collection physical plan selection":
         expect(decision.ordered_rejection).to_equal("ordered-update-bound-unproven")
 
     it "falls back to ordered only when a hash candidate is unavailable":
+        step("Make the key unhashable for a hot static set")
         var facts = safe_collection_facts()
         facts.key_hashable = false
         facts.static_size = 100
@@ -392,6 +471,7 @@ describe "guarded collection physical plan selection":
         expect(decision.hash_rejection).to_equal("key-not-hashable")
 
     it "keeps the original algorithm when no safe candidate exists":
+        step("Make the key neither hashable nor orderable for a hot static set")
         var facts = safe_collection_facts()
         facts.key_hashable = false
         facts.key_orderable = false

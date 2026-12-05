@@ -64,7 +64,10 @@ pub fn default_perf_lint_registry_v1() -> CollectionOperationRegistry:
         materializes: false,
         metadata_version: "stdlib-perf-v1",
         provenance: "stdlib/array.spl",
-        evidence_receipt: "receipt-array-push-v1"
+        evidence_receipt: "receipt-array-push-v1",
+        worst_cost: HirPerfCostClass.Unknown("worst cost unavailable"),
+        key_contract: "",
+        supported_backends: []
     ))
     reg
 
@@ -451,6 +454,11 @@ fn _check_let_for_pair(
         case _:
             None
 
+# The builder `Let` must be followed by the `for` statement on source line
+# `for_line` (1-based), so the check answers for the exact loop the text scan
+# found, never for an earlier pair that reuses the same names. `Let` spans are
+# not filled in by lowering; the `for` statement span is. A pair nested under
+# an `if` arm is not visited and answers None, which refuses the rewrite.
 # reason: builder_name, loop_var, and iter_src are local identifier tokens matched against HIR SymbolIds
 @allow(primitive_api)
 pub fn verify_hir_builder_in_block_v1(
@@ -458,7 +466,8 @@ pub fn verify_hir_builder_in_block_v1(
     ctx: HirFnPerfContextV1,
     builder_name: text,
     loop_var: text,
-    iter_src: text
+    iter_src: text,
+    for_line: i64
 ) -> Option<HirBuilderSiteCheckV1>:
     var idx = 0
     while idx < block.stmts.len():
@@ -467,7 +476,7 @@ pub fn verify_hir_builder_in_block_v1(
             case HirStmtKind.Let(b_sym, b_ty, b_init):
                 val b_nm = if ctx.sym_names.contains_key(b_sym.id): ctx.sym_names[b_sym.id] else: ""
                 if b_nm == builder_name:
-                    if idx + 1 < block.stmts.len():
+                    if idx + 1 < block.stmts.len() and block.stmts[idx + 1].span.line == for_line:
                         match block.stmts[idx + 1].kind:
                             case HirStmtKind.Expr(for_outer):
                                 val hit = _check_let_for_pair(
@@ -480,7 +489,7 @@ pub fn verify_hir_builder_in_block_v1(
                                     case None: pass_do_nothing
                             case _:
                                 pass_do_nothing
-                    elif block.has:
+                    elif idx + 1 == block.stmts.len() and block.has and block.value.span.line == for_line:
                         val hit_tail = _check_let_for_pair(
                             block, ctx, idx, -1, true,
                             b_sym.id, b_ty, b_init, block.value,
@@ -490,7 +499,7 @@ pub fn verify_hir_builder_in_block_v1(
                             case Some(ok_tail): return Some(ok_tail)
                             case None: pass_do_nothing
             case HirStmtKind.Block(inner_b):
-                val sub = verify_hir_builder_in_block_v1(inner_b, ctx, builder_name, loop_var, iter_src)
+                val sub = verify_hir_builder_in_block_v1(inner_b, ctx, builder_name, loop_var, iter_src, for_line)
                 match sub:
                     case Some(ok_sub): return Some(ok_sub)
                     case None: pass_do_nothing

@@ -150,6 +150,8 @@
 #   ERROR — nothing was checked (...)               exit 2
 
 SELF_NAME='check-deployed-binary-not-stale'
+_cdb_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$_cdb_root/scripts/lib/host.shs"
 
 CFG_ROOT=''
 CFG_BINARY=''
@@ -192,28 +194,11 @@ vnote() {
 # mtime / hashing helpers (portable across GNU and BSD userlands)
 # ---------------------------------------------------------------------------
 file_mtime_epoch() {
-    # $1 = path. Echoes epoch seconds; returns non-zero if undeterminable.
-    _fm=$(stat -c '%Y' "$1" 2>/dev/null)
-    _fm_rc=$?
-    if [ "$_fm_rc" -ne 0 ] || [ -z "$_fm" ]; then
-        _fm=$(stat -f '%m' "$1" 2>/dev/null)
-        _fm_rc=$?
-    fi
-    [ "$_fm_rc" -eq 0 ] && [ -n "$_fm" ] || return 1
-    printf '%s' "$_fm"
-    return 0
+    host_stat_mtime "$1" 2>/dev/null
 }
 
 file_size_bytes() {
-    _fs=$(stat -c '%s' "$1" 2>/dev/null)
-    _fs_rc=$?
-    if [ "$_fs_rc" -ne 0 ] || [ -z "$_fs" ]; then
-        _fs=$(stat -f '%z' "$1" 2>/dev/null)
-        _fs_rc=$?
-    fi
-    [ "$_fs_rc" -eq 0 ] && [ -n "$_fs" ] || return 1
-    printf '%s' "$_fs"
-    return 0
+    host_stat_size "$1" 2>/dev/null
 }
 
 epoch_to_iso() {
@@ -235,17 +220,7 @@ epoch_to_iso() {
 }
 
 sha256_of() {
-    for _h in sha256sum 'shasum -a 256' sha256; do
-        # shellcheck disable=SC2086
-        _hv=$($_h "$1" 2>/dev/null)
-        _hv_rc=$?
-        if [ "$_hv_rc" -eq 0 ] && [ -n "$_hv" ]; then
-            # First whitespace-separated field is the digest for all three.
-            printf '%s' "${_hv%% *}"
-            return 0
-        fi
-    done
-    printf 'unavailable'
+    host_sha256_file "$1" 2>/dev/null || printf 'unavailable'
     return 0
 }
 
@@ -274,7 +249,7 @@ resolve_binary() {
 
     # Follow symlinks to the real deployed file. A dangling symlink must not
     # be silently treated as absent-but-fine: it is still ERROR below.
-    _rb_real=$(readlink -f "$_rb_cand" 2>/dev/null)
+    _rb_real=$(host_readlink_f "$_rb_cand" 2>/dev/null)
     _rb_rc=$?
     if [ "$_rb_rc" -ne 0 ] || [ -z "$_rb_real" ]; then
         _rb_real="$_rb_cand"
@@ -413,7 +388,8 @@ fx_deploy_binary() {
     _fd_real="$1/bin/release/fx-triple/simple"
     printf 'ELF-ish fixture payload\n' >"$_fd_real" || return 1
     chmod +x "$_fd_real"
-    ln -sf "release/fx-triple/simple" "$1/bin/simple" || return 1
+    rm -f "$1/bin/simple"
+    host_symlink "release/fx-triple/simple" "$1/bin/simple" || return 1
     _fd_stamp=$(date -u -d "@$2" '+%Y%m%d%H%M.%S' 2>/dev/null)
     _fd_rc=$?
     if [ "$_fd_rc" -ne 0 ] || [ -z "$_fd_stamp" ]; then
@@ -481,7 +457,7 @@ selftest() {
     _total=$((_total + 1))
     _f3b="$TMPROOT/fx3b"
     if fx_make_repo "$_f3b" "$_commit_at" \
-       && ln -sf 'release/fx-triple/simple' "$_f3b/bin/simple" \
+       && { rm -f "$_f3b/bin/simple"; host_symlink 'release/fx-triple/simple' "$_f3b/bin/simple"; } \
        && ! resolve_binary "$_f3b" ''
     then
         _pass=$((_pass + 1))

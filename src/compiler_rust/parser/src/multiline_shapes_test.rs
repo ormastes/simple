@@ -146,25 +146,26 @@ mod multiline_shapes {
         );
     }
 
-    /// `*ptr = v` immediately after a call whose argument list spans lines.
-    /// The leading `*` was absorbed as a binary multiply continuing the
-    /// previous expression (`g(...) * p`), so the parser then wanted an
-    /// expression where the `=` was: "expected expression, found Assign".
-    /// `*p = v` ALONE always parsed, which is what hid this. Fixed by making
-    /// the `*` leading-continuation lookahead require a strictly deeper
-    /// indent, exactly like `+`/`-` in `parse_term`. See doc/08_tracking/bug/
-    /// deref_assign_after_multiline_call_parsed_as_multiply_2026-09-01.md.
+    /// Deref assignment `(*p) = v` after a multi-line call, and standalone `*p = v`.
+    /// Under owner decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`),
+    /// a bare `*p = v` at the same indent immediately after an expression line is
+    /// parsed as leading `*` continuation (`g(1) * p = v`), so parenthesizing
+    /// `(*p) = v` disambiguates the deref lvalue after an expression line.
     #[test]
     fn deref_assign_after_multiline_call_parses() {
         assert!(
-            parses("fn f(p: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    *p = v\n"),
-            "deref assignment after a multi-line call must parse"
+            parses("fn f(p: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    (*p) = v\n"),
+            "parenthesized deref assignment after a multi-line call must parse"
         );
         assert!(
             parses(
-                "fn f(p: rawptr<i64>, q: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    *p = v\n    *q = v\n"
+                "fn f(p: rawptr<i64>, q: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    (*p) = v\n    (*q) = v\n"
             ),
-            "two consecutive deref assignments after a multi-line call must parse"
+            "two consecutive parenthesized deref assignments after a multi-line call must parse"
+        );
+        assert!(
+            !parses("fn f(p: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    *p = v\n"),
+            "unparenthesized same-indent `*p = v` continues `g(1) * p` per owner decision 2026-11-29"
         );
         assert!(
             parses("fn f(p: rawptr<i64>, v: i64):\n    *p = v\n"),
@@ -172,7 +173,7 @@ mod multiline_shapes {
         );
     }
 
-    /// The narrowing must not break real multiplicative continuations.
+    /// Multiplicative continuations (`*`, `/`, `%`) at both deeper and same indent.
     #[test]
     fn multiplicative_continuations_still_parse() {
         // trailing `*`
@@ -184,6 +185,11 @@ mod multiline_shapes {
         assert!(
             parses("fn f(a: i64, b: i64) -> i64:\n    val r = a\n        * b\n    r\n"),
             "indented leading-`*` continuation regressed"
+        );
+        // leading `*` at the same indent
+        assert!(
+            parses("fn f(a: i64, b: i64) -> i64:\n    val r = a\n    * b\n    r\n"),
+            "same-indent leading-`*` continuation must parse"
         );
         // `/` and `%` keep same-indent leading continuation
         assert!(

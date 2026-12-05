@@ -6,9 +6,11 @@
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirSymbol, Effect}
+use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolId}
 use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendResult, BackendError, Value}  # explicit: a glob is not an import-origin for surface projection
 use compiler.backend.env.{
     EvalContext,
     Environment,
@@ -23,6 +25,8 @@ use compiler.backend.interpreter_binop.*
 use compiler.backend.interpreter_control.*
 use compiler.backend.interpreter_optional.*
 use compiler.backend.interpreter_convert.*
+use compiler.backend.interpreter_places.*
+use compiler.backend.interpreter_compare.*
 use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1, check_hir_ownership_with_live_providers_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
@@ -47,6 +51,29 @@ fn interp_hir_stmt_payload_raw(value: HirStmtKind) -> HirExpr?:
 fn interp_hir_stmt_expr_discriminant() -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(HirStmtKind.Expr(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_stmt_assign_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn interp_hir_stmt_assign_discriminant() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_discriminant(HirStmtKind.Assign(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()), None, HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())))
+
+var _stmt_expr_disc_cache: i64 = -1
+var _stmt_assign_disc_cache: i64 = -1
+
+fn hir_block_needs_scope(block: HirBlock) -> bool:
+    if block.stmts.len() == 0:
+        return false
+    if _stmt_expr_disc_cache < 0:
+        _stmt_expr_disc_cache = interp_hir_stmt_expr_discriminant()
+        _stmt_assign_disc_cache = interp_hir_stmt_assign_discriminant()
+    for stmt in block.stmts:
+        val stmt_t: HirStmt = stmt
+        val d: i64 = unsafe(capabilities: [ffi]):
+            rt_enum_discriminant(stmt_t.kind)
+        if d != _stmt_expr_disc_cache and d != _stmt_assign_disc_cache:
+            return true
+    false
 
 # Cached SIMPLE_INTERP_TRACE state: -1 = uninitialized, 0 = disabled, 1 = enabled.
 # Refreshed once per module entry so hot-path eval/call loops read a scalar
@@ -177,6 +204,11 @@ impl InterpreterBackendImpl:
             return Err(BackendError.compile_error(ownership_errors.join("\n"), None))
         self.process_verified_module_with_providers(module, program_modules, true)
 
+    # Caller already ran `check_hir_ownership_with_live_providers_v1` over the
+    # retained module closure (e.g. CompilerDriver.interpret_pipeline).
+    pub(package) fn interpret_verified_hir_module_with_live_providers(module: HirModule, program_modules: Dict<text, HirModule>) -> Result<BackendResult, BackendError>:
+        self.process_verified_module_with_providers(module, program_modules, true)
+
     fn process_module(module: HirModule) -> Result<BackendResult, BackendError>:
         self.process_direct_owned_module(module)
 
@@ -199,10 +231,14 @@ impl InterpreterBackendImpl:
         env.cache_module_index(module.name, entry_idx)
         var module_indexes: ModuleIndexMap = {}
         module_indexes[module.name] = entry_idx
+        env.register_module(module)
         val strict_mem_on = interp_strict_mem_enabled()
-        # Imported functions and methods: the first provider defining a name
-        # owns it; the entry module's own definitions always win.
+        # Imported functions and methods. A bare call first follows the
+        # calling module's own scope binding (`scoped_owner_module`); this
+        # first-provider-wins `fn_owner` is only the fallback for a name that
+        # binding does not answer. The entry module's own definitions win.
         var fn_owner: ModuleByNameMap = {}
+        var type_owner: ModuleByNameMap = {}
         var provider_method_by_key: FnByNameMap = {}
         var provider_method_owner: ModuleByNameMap = {}
         if has_providers:
@@ -212,6 +248,7 @@ impl InterpreterBackendImpl:
                     val pm_idx = interp_build_module_index(pm)
                     module_indexes[pm.name] = pm_idx
                     env.cache_module_index(pm.name, pm_idx)
+                    env.register_module(pm)
                     for pf_ in pm.functions.values():
                         val pf: HirFunction = pf_
                         if not entry_idx.fn_by_name.has(pf.name) and not fn_owner.has(pf.name):
@@ -221,10 +258,14 @@ impl InterpreterBackendImpl:
                         val ps: HirStruct = ps_
                         if not fn_owner.has(ps.name):
                             fn_owner[ps.name] = pm
+                        if not entry_idx.struct_by_name.has(ps.name) and not entry_idx.class_by_name.has(ps.name) and not type_owner.has(ps.name):
+                            type_owner[ps.name] = pm
                     for pc_ in pm.classes.values():
                         val pc: HirClass = pc_
                         if not fn_owner.has(pc.name):
                             fn_owner[pc.name] = pm
+                        if not entry_idx.struct_by_name.has(pc.name) and not entry_idx.class_by_name.has(pc.name) and not type_owner.has(pc.name):
+                            type_owner[pc.name] = pm
                     for mkey_ in pm_idx.method_by_key.keys():
                         val mkey: text = mkey_
                         if not provider_method_by_key.has(mkey):
@@ -241,12 +282,21 @@ impl InterpreterBackendImpl:
             has_fn_by_id: true,
             method_by_key: entry_idx.method_by_key,
             has_method_index: true,
+            struct_by_name: entry_idx.struct_by_name,
+            class_by_name: entry_idx.class_by_name,
+            scope_owner: entry_idx.scope_owner,
+            scope_unbound: entry_idx.scope_unbound,
+            scope_type_owner: entry_idx.scope_type_owner,
+            scope_type_unbound: entry_idx.scope_type_unbound,
+            has_struct_index: true,
             module_indexes: module_indexes,
             provider_method_by_key: provider_method_by_key,
             provider_method_owner: provider_method_owner,
             has_provider_method_index: has_providers,
             fn_owner: fn_owner,
             has_fn_owner: has_providers,
+            type_owner: type_owner,
+            has_type_owner: has_providers,
             strict_mem: strict_mem_on
         )
 
@@ -278,15 +328,36 @@ impl InterpreterBackendImpl:
         # index -> a nil slot -> "field access on nil receiver" trap (iteration
         # 10). The typed binding restores the real HirSymbol type so field indices
         # resolve correctly (same idiom as the functions.values() loop below).
+        # An imported function's global carries its declaring module, so a
+        # value of it passed to another module still runs the import the
+        # entry named. Owner names are normalized once per distinct
+        # `defining_module` spelling, not once per symbol.
+        var g_owner_by_dm: ModuleByNameMap = {}
+        var g_owner_miss: Dict<text, bool> = {}
         for sym_ in module.symbols.symbols.values():
             val sym: HirSymbol = sym_
-            val g_fv: FunctionValue = FunctionValue(symbol: sym.id, name: sym.name)
+            var g_owner: HirModule? = None
+            if sym.kind == SymbolKind.Function:
+                val g_dm = sym.defining_module ?? ""
+                if g_dm != "":
+                    if g_owner_by_dm.has(g_dm):
+                        val g_hit: HirModule = g_owner_by_dm[g_dm]
+                        g_owner = Some(g_hit)
+                    elif not g_owner_miss.has(g_dm):
+                        val g_key = hir_symbol_owner_module(g_dm)
+                        if ctx.env.modules_by_name.has(g_key):
+                            val g_mod: HirModule = ctx.env.modules_by_name[g_key]
+                            g_owner_by_dm[g_dm] = g_mod
+                            g_owner = Some(g_mod)
+                        else:
+                            g_owner_miss[g_dm] = true
+            val g_fv: FunctionValue = FunctionValue(symbol: sym.id, name: sym.name, owner: g_owner)
             ctx.env.define_global(sym.name, Value.Function(g_fv))
 
         for fn_ in module.functions.values():
             val f: HirFunction = fn_
             val fsym = f.symbol
-            val g_fv2: FunctionValue = FunctionValue(symbol: fsym, name: f.name)
+            val g_fv2: FunctionValue = FunctionValue(symbol: fsym, name: f.name, owner: Some(module))
             ctx.env.define_global(f.name, Value.Function(g_fv2))
 
         # Module-level `val`/`var` (imported providers first, then the entry
@@ -310,12 +381,12 @@ impl InterpreterBackendImpl:
                 if pm2.name != module.name:
                     val pm_cidxs = interp_const_indexes(pm2)
                     if pm_cidxs.len() > 0:
-                        pending = pending.push(pm2)
-                        pending_left = pending_left.push(pm_cidxs)
+                        pending.push(pm2)
+                        pending_left.push(pm_cidxs)
         val entry_cidxs = interp_const_indexes(module)
         if entry_cidxs.len() > 0:
-            pending = pending.push(module)
-            pending_left = pending_left.push(entry_cidxs)
+            pending.push(module)
+            pending_left.push(entry_cidxs)
         var progress = true
         while pending.len() > 0 and progress:
             progress = false
@@ -332,8 +403,8 @@ impl InterpreterBackendImpl:
                 if still.len() < left.len():
                     progress = true
                 if still.len() > 0:
-                    next = next.push(pm3)
-                    next_left = next_left.push(still)
+                    next.push(pm3)
+                    next_left.push(still)
                 pi = pi + 1
             pending = next
             pending_left = next_left
@@ -361,7 +432,7 @@ impl InterpreterBackendImpl:
                 val c: HirConst = c_
                 match self.eval_expr(c.value, eval_ctx):
                     case Ok(cv): ctx.env.define_global(c.name, cv)
-                    case Err(_): still = still.push(idx)
+                    case Err(_): still.push(idx)
             idx = idx + 1
         still
 
@@ -393,180 +464,6 @@ impl InterpreterBackendImpl:
 
     fn process_impl(impl_: HirImpl) -> Result<BackendResult, BackendError>:
         Ok(BackendResult.Unit)
-
-    # Construct a Value.Struct when a Call's callee names a declared struct or
-    # class (bug doc iteration 21, target (b)). Returns nil when the name is not
-    # a type (so the caller falls through to ordinary call dispatch). Named args
-    # bind by `arg.name`; positional args bind in declared field order.
-    fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Value?:
-        var field_names: [text] = []
-        var found_type = false
-        # Task #112: classes get REFERENCE semantics (a store handle), structs
-        # keep VALUE semantics (inline Value.Struct). Track which we matched.
-        var is_class = false
-        for s_ in ctx.module.structs.values():
-            val s: HirStruct = s_
-            if s.name == type_name:
-                found_type = true
-                for f_ in s.fields:
-                    val f: HirField = f_
-                    field_names = field_names.push(f.name)
-                break
-        if not found_type:
-            for c_ in ctx.module.classes.values():
-                val c: HirClass = c_
-                if c.name == type_name:
-                    found_type = true
-                    is_class = true
-                    for cf_ in c.fields:
-                        val cf: HirField = cf_
-                        field_names = field_names.push(cf.name)
-                    break
-        if not found_type:
-            # Imported struct/class: its declaration lives in the provider module.
-            if ctx.has_fn_owner and ctx.fn_owner.has(type_name):
-                val owner: HirModule = ctx.fn_owner[type_name]
-                if owner.name != ctx.module.name:
-                    return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
-            return None
-        var fields: Dict<text, Value> = {}
-        for i in 0..args.len():
-            val arg_t: HirCallArg = args[i]
-            val fname = if arg_t.has_name and arg_t.name != "":
-                arg_t.name
-            elif i < field_names.len():
-                field_names[i]
-            else:
-                ""
-            if fname != "" and i < arg_values.len():
-                fields[fname] = arg_values[i]
-        if is_class:
-            # Allocate in the shared store; return a handle-carrying Value.Object.
-            # Copies of this Value copy the int handle, so all holders share the
-            # one record -> reference semantics (Task #112).
-            val handle = ctx.env.store.alloc(type_name, fields)
-            return Some(Value.Object(ObjectValue(class_name: type_name, handle: handle)))
-        Some(Value.Struct(type_name, fields))
-
-    fn struct_with_field(stype: text, sf: Dict<text, Value>, field: text, value: Value) -> Value:
-        """Copy of a value-type struct with one field replaced (the original is untouched)."""
-        var out: Dict<text, Value> = {}
-        for k in sf.keys():
-            val key: text = k
-            out[key] = sf[key]
-        out[field] = value
-        Value.Struct(stype, out)
-
-    fn assign_compound_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
-        """Field (`a.f = v`) and index (`xs[i] = v`, `d[k] = v`) targets.
-        Reached after the name match, so it also serves native builds, whose
-        index discriminants never equal the hash("Field") fast path."""
-        match place.kind:
-            case HirExprKind.Field(fbase, ffield, _):
-                val fb: HirExpr = fbase
-                val fname: text = ffield
-                val owner = self.eval_expr(fb, ctx)?
-                match owner:
-                    case Value.Object(objv):
-                        val ov: ObjectValue = objv
-                        var fval = value
-                        if op.?:
-                            val cur = ctx.env.store.get_field(ov.handle, fname)
-                            if cur.is_none():
-                                return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                            fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span)?
-                        ctx.env.store.set_field(ov.handle, fname, fval)
-                        Ok(())
-                    case Value.Struct(stype, sfields):
-                        val sf: Dict<text, Value> = sfields
-                        if not sf.has(fname):
-                            return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                        val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[fname], value, span)? else: value
-                        self.store_place(fb, self.struct_with_field(stype, sf, fname, fval), ctx, span)
-                    case _:
-                        Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
-            case HirExprKind.Index(ibase, iexpr):
-                val ib: HirExpr = ibase
-                val container = self.eval_expr(ib, ctx)?
-                val key = self.eval_expr(iexpr, ctx)?
-                match container:
-                    case Value.Array(elements):
-                        match key:
-                            case Value.Int(i):
-                                if i < 0 or i >= elements.len():
-                                    return Err(BackendError.runtime_error("index out of bounds: {i}", Some(span)))
-                                val ival = if op.?: self.apply_assign_op(op.unwrap(), elements[i], value, span)? else: value
-                                var updated: [Value] = []
-                                var ei = 0
-                                while ei < elements.len():
-                                    updated = updated.push(if ei == i: ival else: elements[ei])
-                                    ei = ei + 1
-                                self.store_place(ib, Value.Array(updated), ctx, span)
-                            case _:
-                                Err(BackendError.runtime_error("array index must be an integer", Some(span)))
-                    case Value.Dict(entries):
-                        match key:
-                            case Value.String(k):
-                                val de: Dict<text, Value> = entries
-                                var out: Dict<text, Value> = {}
-                                for dk in de.keys():
-                                    val dkt: text = dk
-                                    out[dkt] = de[dkt]
-                                var dval = value
-                                if op.?:
-                                    if not de.has(k):
-                                        return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
-                                    dval = self.apply_assign_op(op.unwrap(), de[k], value, span)?
-                                out[k] = dval
-                                self.store_place(ib, Value.Dict(out), ctx, span)
-                            case _:
-                                Err(BackendError.runtime_error("dict key must be text", Some(span)))
-                    case _:
-                        Err(BackendError.not_implemented("index assignment target must be an array or dict"))
-            case _:
-                Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
-
-    fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
-        """Write `value` to an assignable place: a variable, or a field of a
-        class instance / value-type struct (nested struct fields are rebuilt
-        outward until a variable or a class instance owns them)."""
-        if interp_enum_discriminant_raw(place.kind) == 21232742 or interp_enum_discriminant_raw(place.kind) == 14:  # hash("Field") | native index
-            match place.kind:
-                case HirExprKind.Field(pbase, pfield, _):
-                    val pb: HirExpr = pbase
-                    val pf: text = pfield
-                    val owner = self.eval_expr(pb, ctx)?
-                    match owner:
-                        case Value.Object(objv):
-                            val ov: ObjectValue = objv
-                            ctx.env.store.set_field(ov.handle, pf, value)
-                            return Ok(())
-                        case Value.Struct(stype, sfields):
-                            val sf: Dict<text, Value> = sfields
-                            return self.store_place(pb, self.struct_with_field(stype, sf, pf, value), ctx, span)
-                        case _:
-                            return Err(BackendError.not_implemented("field assignment target must be a class instance"))
-                case _:
-                    pass
-        val place_kind: HirExprKind = place.kind
-        var name: text = ""
-        match place_kind:
-            case HirExprKind.NamedVar(_psym, pname):
-                name = pname
-            case HirExprKind.Var(psym2):
-                name = resolve_sym_name(psym2, ctx)
-            case _:
-                name = ""
-        if name == "":
-            return self.assign_compound_place(place, None, value, ctx, span)
-        # A `me` method's struct receiver is not copied back to the caller, so
-        # a write through `self` would be silently lost: refuse it instead.
-        if name == "self":
-            return Err(BackendError.not_implemented("struct field assignment through self is not written back to the caller"))
-        ctx.env.assign(name, value)
-        if ctx.strict_mem:
-            ctx.env.clear_uninit(name)
-        Ok(())
 
     fn exec_stmt(stmt: HirStmt, ctx: EvalContext) -> Result<(), BackendError>:
         # LOAD-BEARING: explicitly materialize stmt.kind's discriminant BEFORE the
@@ -606,87 +503,23 @@ impl InterpreterBackendImpl:
                 Ok(())
 
             case HirStmtKind.Assign(target, op, value):
-                val new_value = self.eval_expr(value, ctx)?
-                # Task #112: field assignment on a CLASS instance (`c.x = v`).
-                # `target.kind` may be a struct-shadowed `Field` whose pattern
-                # test is always-true on stage4, so DISC-DISPATCH on the target's
-                # discriminant (hash("Field")=21232742) BEFORE the name match,
-                # mirroring the eval_expr Field pre-dispatch. The mutation goes
-                # through the shared store so every holder of the handle sees it.
-                val tgt_disc_c: i64 = interp_enum_discriminant_raw(target.kind)
-                if tgt_disc_c == 21232742 or tgt_disc_c == 14:  # hash("Field") | native index
-                    match target.kind:
-                        case HirExprKind.Field(fbase, ffield, _):
-                            val ab: HirExpr = fbase
-                            val afld: text = ffield
-                            val base_v = self.eval_expr(ab, ctx)?
-                            match base_v:
-                                case Value.Object(objv):
-                                    val ov: ObjectValue = objv
-                                    if op.?:
-                                        val cur = ctx.env.store.get_field(ov.handle, afld)
-                                        if cur.is_none():
-                                            return Err(BackendError.runtime_error("no such field: {afld}", Some(stmt.span)))
-                                        val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, stmt.span)?
-                                        ctx.env.store.set_field(ov.handle, afld, combined)
-                                    else:
-                                        ctx.env.store.set_field(ov.handle, afld, new_value)
-                                    return Ok(())
-                                case Value.Struct(stype, sfields):
-                                    # Value-type struct: rebuild it with the
-                                    # field replaced and store it back into
-                                    # the place it was read from.
-                                    val sf: Dict<text, Value> = sfields
-                                    if not sf.has(afld):
-                                        return Err(BackendError.runtime_error("no such field: {afld}", Some(stmt.span)))
-                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[afld], new_value, stmt.span)? else: new_value
-                                    return self.store_place(ab, self.struct_with_field(stype, sf, afld, fval), ctx, stmt.span)
-                                case _:
-                                    return Err(BackendError.not_implemented("field assignment target must be a class instance"))
-                        case _:
-                            pass
-                # Resolve the assignment target name. Idents lower to NamedVar
-                # (reliable `name`); a plain Var carries a SymbolId resolved via
-                # ctx.names (iteration 21, target (a)).
-                val tgt_kind_v: HirExprKind = target.kind
-                var tgt_name: text = ""
-                match tgt_kind_v:
-                    case HirExprKind.NamedVar(_asym, aname):
-                        tgt_name = aname
-                    case HirExprKind.Var(asym2):
-                        tgt_name = resolve_sym_name(asym2, ctx)
-                    case _:
-                        tgt_name = ""
-                if tgt_name == "":
-                    self.assign_compound_place(target, op, new_value, ctx, stmt.span)
-                else:
-                    if op.?:
-                        val old_value = ctx.env.lookup(tgt_name)
-                        if old_value.is_none():
-                            return Err(BackendError.runtime_error("undefined variable", Some(stmt.span)))
-                        # M5 strict-mem (SIMPLE_STRICT_MEM): a compound assign
-                        # (`x += v`) reads the current value of `x` before
-                        # combining, so it is a read like any other and traps
-                        # the same way the Var/NamedVar eval_expr arms do.
-                        if ctx.strict_mem and ctx.env.is_uninit(tgt_name):
-                            return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{tgt_name}'", Some(stmt.span)))
-                        val combined = self.apply_assign_op(op.unwrap(), old_value.unwrap(), new_value, stmt.span)?
-                        ctx.env.assign(tgt_name, combined)
-                    else:
-                        ctx.env.assign(tgt_name, new_value)
-                    # First real write clears the strict-mem uninit mark
-                    # (mirrors CowEnv::insert/assign in the Rust seed).
-                    if ctx.strict_mem:
-                        ctx.env.clear_uninit(tgt_name)
-                    Ok(())
+                self.exec_assign_stmt(target, op, value, stmt.span, ctx)
 
             case HirStmtKind.Expr(expr):
-                itrace("[ES] Expr arm")
+                if interp_trace_enabled():
+                    itrace("[ES] Expr arm")
                 self.eval_expr(expr, ctx)?
                 Ok(())
 
             case HirStmtKind.Block(block):
-                self.eval_block(block, ctx)?
+                # Statement-list blocks (e.g. lower_tuple_destructure,
+                # accessor_forwarding) bind locals in the enclosing function scope
+                # (MIR has no scope dealloc here), so evaluate without push/pop scope.
+                for bs in block.stmts:
+                    val bs_t: HirStmt = bs
+                    self.exec_stmt(bs_t, ctx)?
+                if block.has and block.value.?:
+                    self.eval_expr(block.value, ctx)?
                 Ok(())
 
             case HirStmtKind.AsmAssert(_):
@@ -708,7 +541,15 @@ impl InterpreterBackendImpl:
     fn eval_block(block: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
         if interp_trace_enabled():
             itrace("[EB] eval_block stmts.len={block.stmts.len()} has={block.has}")
-        ctx.env.push_scope()
+        val needs_scope = hir_block_needs_scope(block)
+        if needs_scope:
+            ctx.env.push_scope()
+        val result_res = self.eval_block_body(block, ctx)
+        if needs_scope:
+            ctx.env.pop_scope()
+        result_res
+
+    fn eval_block_body(block: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
 
         # Seed-lowered single-file blocks can carry their trailing expression
         # as the last Expr STATEMENT with has=false (the HirBlock.has/value
@@ -758,128 +599,7 @@ impl InterpreterBackendImpl:
         else:
             Value.Nil
 
-        ctx.env.pop_scope()
         Ok(result)
-
-    # Helper functions for comparison operators
-    fn eval_gt(left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
-        match left:
-            case Value.Int(l):
-                match right:
-                    case Value.Int(r):
-                        Ok(Value.Bool(l > r))
-                    case Value.Float(r):
-                        Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) > r))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >", Some(span)))
-            case Value.Float(l):
-                match right:
-                    case Value.Float(r):
-                        Ok(Value.Bool(l > r))
-                    case Value.Int(r):
-                        Ok(Value.Bool(l > interp_int_to_f64(r, right_unsigned)))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >", Some(span)))
-            case Value.String(l):
-                match right:
-                    case Value.String(r):
-                        Ok(Value.Bool(l > r))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >", Some(span)))
-            case _:
-                Err(BackendError.type_error("invalid operands for >", Some(span)))
-
-    fn eval_gteq(left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
-        match left:
-            case Value.Int(l):
-                match right:
-                    case Value.Int(r):
-                        Ok(Value.Bool(l >= r))
-                    case Value.Float(r):
-                        Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) >= r))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
-            case Value.Float(l):
-                match right:
-                    case Value.Float(r):
-                        Ok(Value.Bool(l >= r))
-                    case Value.Int(r):
-                        Ok(Value.Bool(l >= interp_int_to_f64(r, right_unsigned)))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
-            case Value.String(l):
-                match right:
-                    case Value.String(r):
-                        Ok(Value.Bool(l >= r))
-                    case _:
-                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
-            case _:
-                Err(BackendError.type_error("invalid operands for >=", Some(span)))
-
-    fn eval_unaryop(op: HirUnaryOp, operand: Value, span: Span) -> Result<Value, BackendError>:
-        match op:
-            case HirUnaryOp.Neg:
-                match operand:
-                    case Value.Int(i): Ok(Value.Int(-i))
-                    case Value.Float(f): Ok(Value.Float(-f))
-                    case _: Err(BackendError.type_error("invalid operand for -", Some(span)))
-
-            case HirUnaryOp.Not:
-                Ok(Value.Bool(not operand.is_truthy()))
-
-            case _:
-                Err(BackendError.not_implemented("unary operator not implemented"))
-
-    fn values_equal(left: Value, right: Value) -> bool:
-        match left:
-            case Value.Nil:
-                match right:
-                    case Value.Nil: true
-                    case _: false
-            case Value.Bool(l):
-                match right:
-                    case Value.Bool(r): l == r
-                    case _: false
-            case Value.Int(l):
-                match right:
-                    case Value.Int(r): l == r
-                    case _: false
-            case Value.Float(l):
-                match right:
-                    case Value.Float(r): l == r
-                    case _: false
-            case Value.String(l):
-                match right:
-                    case Value.String(r): l == r
-                    case _: false
-            case Value.Enum(lt, lv, lp):
-                match right:
-                    case Value.Enum(rt, rv, rp):
-                        lt == rt and lv == rv and self.enum_payloads_equal(lp, rp)
-                    case _: false
-            case _:
-                false
-
-    fn enum_payloads_equal(lp: EnumPayloadValue?, rp: EnumPayloadValue?) -> bool:
-        """Unit variants have no payload; tuple payloads compare element-wise."""
-        if not lp.? and not rp.?:
-            return true
-        if not lp.? or not rp.?:
-            return false
-        match lp.unwrap():
-            case EnumPayloadValue.Tuple(lvals):
-                match rp.unwrap():
-                    case EnumPayloadValue.Tuple(rvals):
-                        if lvals.len() != rvals.len():
-                            return false
-                        var i = 0
-                        while i < lvals.len():
-                            if not self.values_equal(lvals[i], rvals[i]):
-                                return false
-                            i = i + 1
-                        true
-                    case _: false
-            case _: false
 
 # True when `init` is the bare `HirExprKind.NilLit` node that HIR lowering
 # (hir_lowering/statements.spl, `StmtKind.Var` arm) synthesizes for an

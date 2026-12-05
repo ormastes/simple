@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** BLOCKED 2026-11-11 (lane p3fix-comp7-20261111) — resolver defect still worked around in-tree (wildcard + local duplicate at the call site); authoritative full Stage-3 native-closure verification is forbidden in-lane, verbatim grant recorded in the comp7 addendum
+**Status:** OPEN (blocked) 2026-11-30 — workaround REMOVED at tip (`5fd096726dc` restored the explicit 18-name list and deleted the local duplicate); the authoritative fresh-cache full Stage-3 closure has not been recorded green, see the 2026-11-30 addendum
 **Filed:** 2026-09-04
 **Severity:** was the sole remaining Stage-3 self-host blocker on aarch64
 
@@ -231,3 +231,35 @@ at tip). Header Status flipped from OPEN.
 Concurs with lane p3fix-comp7: BLOCKED — the resolver defect is still worked
 around in-tree (wildcard + local-binding workaround); a dedicated resolver
 owner is required. No in-lane change.
+
+## Addendum 2026-11-30 (lane p3-x1, work/p3-x1-20261129): still blocked, header refreshed
+
+- **The header was stale.** At tip `src/compiler/80.driver/driver_compile_vhdl_expr.spl:14-26`
+  carries the **explicit 18-name list** again, and the
+  `_vhdl_expr_is_decimal_digit` local duplicate is gone. Both were restored by
+  `5fd096726dc` (2026-11-28, P3 sweep wave 11). The two wave-11/12 lane
+  findings exist only in the shard
+  `doc/08_tracking/bug/db/hir_unresolved_first_decl_is_decimal_digit_full_closure_2026-09-04.sdn`:
+  - the error text comes from the pure-Simple frontend `types.spl:1099`;
+  - the nondeterminism candidates are module discovery order and the C-runtime
+    dict seed;
+  - both lanes timed out.
+- **Unit-scale regression spec: timed out here.**
+  `test/01_unit/compiler/20.hir/hir_explicit_import_list_full_member_binding_spec.spl`
+  was added in `5fd096726dc`. Its docstring says the closure "lowers clean
+  with the explicit list restored" as of 2026-11-28.
+  - Command: `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>`.
+  - Result: `timeout=1 reason=child-timeout budget_ms=900000`, rc=5, after
+    15m52s.
+  - The spec lowers its whole fixture closure at module load, which overruns
+    the 900 s budget on this host.
+  - So no green result for it exists from this lane.
+- **Not run here:** the full closure build. Two lanes already timed out on it,
+  and this host spawns processes slowly. The full command is in the spec's
+  docstring. Use the tip seed with fresh `SIMPLE_HIR_CACHE_DIR`, `TMPDIR` and
+  `--cache-dir`:
+  `native-build --backend cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --entry-closure --entry src/app/cli/bootstrap_main.spl --runtime-bundle core-c-bootstrap --timeout 7200 --cache-dir <fresh> --output <out>`.
+- **Verdict rule (unchanged):** any `unresolved name` from the list while
+  lowering `driver_compile_vhdl_expr.spl` means the defect is live. A clean
+  `hir N/N` with zero cache hits, recorded together with the binary identity,
+  closes this record.

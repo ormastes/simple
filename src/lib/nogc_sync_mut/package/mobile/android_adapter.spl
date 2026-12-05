@@ -1,0 +1,170 @@
+#![allow(primitive_api)] # Android Gradle/NDK r28+ 16KB packaging adapter
+# Android Packaging Adapter
+#
+# Generates Gradle + NDK r28+ 16 KB ELF page-aligned build plans and
+# minimal Kotlin/JNI/NativeActivity or Tauri WebView bridge specs.
+
+use common.ui.embedded_runtime.{MobileGuiBackendKind}
+use std.nogc_sync_mut.package.mobile.planner.{MobileGuiChoice, MobilePackagePlan}
+
+val ANDROID_MIN_TARGET_SDK: i64 = 36
+val ANDROID_MIN_COMPILE_SDK: i64 = 36
+val ANDROID_MIN_NDK_MAJOR: i64 = 28
+val ANDROID_ELF_PAGE_SIZE_BYTES: i64 = 16384
+val ANDROID_16KB_MAX_PAGE_FLAG: text = "-Wl,-z,max-page-size=16384"
+val ANDROID_16KB_COMMON_PAGE_FLAG: text = "-Wl,-z,common-page-size=16384"
+
+struct AndroidPackagingPlan:
+    application_id: text
+    app_name: text
+    version_name: text
+    compile_sdk: i64
+    target_sdk: i64
+    min_sdk: i64
+    ndk_major: i64
+    ndk_version_spec: text
+    page_size_bytes: i64
+    page_size_16kb_enabled: bool
+    elf_linker_flags: [text]
+    abis: [text]
+    package_format: text
+    gradle_task: text
+    signed: bool
+    keystore_path: text
+    keystore_alias: text
+    use_tauri_shell: bool
+    use_native_activity: bool
+    bridge_files: [text]
+    output_artifact: text
+    commands: [text]
+
+pub fn plan_android_package(plan: MobilePackagePlan) -> AndroidPackagingPlan:
+    """Construct the Android Gradle/NDK packaging plan from a MobilePackagePlan."""
+    val android = plan.manifest.android
+    val compile_sdk = if android.target_sdk > ANDROID_MIN_COMPILE_SDK then android.target_sdk else ANDROID_MIN_COMPILE_SDK
+    val ndk_spec = "{android.ndk_major}.0.12433566"
+    val page_bytes = if android.page_size_16kb then ANDROID_ELF_PAGE_SIZE_BYTES else 4096
+
+    var linker_flags: [text] = []
+    if android.page_size_16kb:
+        linker_flags.push(ANDROID_16KB_MAX_PAGE_FLAG)
+        linker_flags.push(ANDROID_16KB_COMMON_PAGE_FLAG)
+
+    val use_tauri = plan.gui_choice == MobileGuiChoice.Tauri or plan.gui_backend == MobileGuiBackendKind.TauriWebView
+    val use_native = not use_tauri
+    val signed = plan.request.release and not plan.request.allow_unsigned_dev
+
+    var task = if android.package_format == "apk" then ":app:assembleDebug" else ":app:bundleDebug"
+    if plan.request.release:
+        task = if android.package_format == "apk" then ":app:assembleRelease" else ":app:bundleRelease"
+
+    var bridge_files: [text] = []
+    if use_native:
+        bridge_files.push("app/src/main/java/com/simple/bridge/SimpleNativeActivity.kt")
+        bridge_files.push("app/src/main/cpp/simple_android_jni.c")
+        bridge_files.push("app/src/main/cpp/CMakeLists.txt")
+    else:
+        bridge_files.push("tools/tauri-shell/src-tauri/gen/android/app/build.gradle.kts")
+        bridge_files.push("app/src/main/java/com/simple/bridge/SimpleTauriHost.kt")
+
+    val abi_list = android.abis.join(",")
+    var commands: [text] = []
+    commands.push("./gradlew {task} -Pandroid.ndkVersion={ndk_spec} -PsimpleAbis={abi_list}")
+    if android.page_size_16kb:
+        commands.push("llvm-readelf -l app/build/intermediates/merged_native_libs/*/out/lib/arm64-v8a/libsimple_app.so")
+
+    AndroidPackagingPlan(
+        application_id: plan.manifest.application.id,
+        app_name: plan.manifest.application.name,
+        version_name: plan.manifest.application.version,
+        compile_sdk: compile_sdk,
+        target_sdk: android.target_sdk,
+        min_sdk: android.min_sdk,
+        ndk_major: android.ndk_major,
+        ndk_version_spec: ndk_spec,
+        page_size_bytes: page_bytes,
+        page_size_16kb_enabled: android.page_size_16kb,
+        elf_linker_flags: linker_flags,
+        abis: android.abis,
+        package_format: android.package_format,
+        gradle_task: task,
+        signed: signed,
+        keystore_path: android.keystore_path,
+        keystore_alias: android.keystore_alias,
+        use_tauri_shell: use_tauri,
+        use_native_activity: use_native,
+        bridge_files: bridge_files,
+        output_artifact: plan.output_artifact,
+        commands: commands
+    )
+
+pub fn render_android_build_gradle(android_plan: AndroidPackagingPlan) -> text:
+    """Render Android app/build.gradle.kts enforcing SDK 36, NDK r28+, and 16 KB ELF alignment."""
+    var quoted_abis: [text] = []
+    for abi in android_plan.abis:
+        quoted_abis.push("\"{abi}\"")
+    val abi_expr = quoted_abis.join(", ")
+    val ld_flags = android_plan.elf_linker_flags.join(" ")
+
+    var lines: [text] = []
+    lines.push("android {{")
+    lines.push("    compileSdk = {android_plan.compile_sdk}")
+    lines.push("    ndkVersion = \"{android_plan.ndk_version_spec}\"")
+    lines.push("    namespace = \"{android_plan.application_id}\"")
+    lines.push("    defaultConfig {{")
+    lines.push("        applicationId = \"{android_plan.application_id}\"")
+    lines.push("        minSdk = {android_plan.min_sdk}")
+    lines.push("        targetSdk = {android_plan.target_sdk}")
+    lines.push("        versionName = \"{android_plan.version_name}\"")
+    lines.push("        ndk {{")
+    lines.push("            abiFilters += listOf({abi_expr})")
+    lines.push("        }}")
+    if ld_flags != "":
+        lines.push("        externalNativeBuild {{")
+        lines.push("            cmake {{")
+        lines.push("                arguments += listOf(\"-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON\")")
+        lines.push("                cFlags += listOf(\"-D__ANDROID_API__={android_plan.min_sdk}\")")
+        lines.push("                cppFlags += listOf(\"{ld_flags}\")")
+        lines.push("            }}")
+        lines.push("        }}")
+    lines.push("    }}")
+    lines.push("    packaging {{")
+    lines.push("        jniLibs {{")
+    lines.push("            useLegacyPackaging = false")
+    lines.push("        }}")
+    lines.push("    }}")
+    if android_plan.signed:
+        lines.push("    signingConfigs {{")
+        lines.push("        create(\"release\") {{")
+        lines.push("            storeFile = file(\"{android_plan.keystore_path}\")")
+        lines.push("            keyAlias = \"{android_plan.keystore_alias}\"")
+        lines.push("        }}")
+        lines.push("    }}")
+    lines.push("}}")
+    lines.join("\n") + "\n"
+
+pub fn render_android_bridge_spec(android_plan: AndroidPackagingPlan) -> text:
+    """Render minimal Kotlin/JNI/NativeActivity or Tauri bridge specification."""
+    if android_plan.use_tauri_shell:
+        return """# Android Tauri 2 In-Process Bridge Spec
+app_id: {android_plan.application_id}
+host: Android System WebView (Tauri 2)
+runtime_link: libsimple_embedded_app.so (in-process embedded_app_abi v1)
+ndk_version: {android_plan.ndk_version_spec}
+elf_page_size_bytes: {android_plan.page_size_bytes}
+"""
+
+    """# Android Pure Simple NativeActivity + JNI Bridge Spec
+# Package: {android_plan.application_id}
+# NDK: {android_plan.ndk_version_spec} | 16 KB ELF alignment: {android_plan.elf_linker_flags.join(" ")}
+#
+# Kotlin NativeActivity entry:
+#   class SimpleNativeActivity : android.app.NativeActivity()
+#   Bridges ANativeWindow*, MotionEvent touch, WindowInsets, and IME InputConnection
+#   into embedded_app_abi (simple_embedded_init / dispatch / render / suspend / resume).
+#
+# JNI C shim (simple_android_jni.c):
+#   extern void simple_android_on_surface_created(ANativeWindow* window, int32_t w, int32_t h);
+#   extern void simple_android_on_surface_destroyed(void);
+#   extern void simple_android_on_touch(int32_t id, int32_t action, int32_t x, int32_t y);
+"""

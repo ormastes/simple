@@ -111,4 +111,163 @@ fn macho_exports_trie(bytes: [u8], start: i64, size: i64, dependency_count: i64)
             pending.push(MachOTrieNode(offset: child.value, prefix: node.prefix + edge))
     Ok(exports)
 
-export MachODylibExport, macho_exports_trie, macho_bounded_string
+struct _MachOExportEdge:
+    label: text
+    child_idx: i64
+
+struct _MachOExportNode:
+    has_terminal: bool
+    flags: i64
+    address: i64
+    edges: [_MachOExportEdge]
+
+fn macho_encode_uleb(value: i64) -> [u8]:
+    if value <= 0:
+        return [0u8]
+    var out: [u8] = []
+    var remaining = value
+    while remaining >= 128:
+        out.push(((remaining & 127) | 128) as u8)
+        remaining = remaining >> 7
+    out.push(remaining as u8)
+    out
+
+fn _macho_trie_common_prefix(a: text, b: text) -> i64:
+    val limit = if a.byte_len() < b.byte_len(): a.byte_len() else: b.byte_len()
+    var i: i64 = 0
+    while i < limit and a.byte_at(i) == b.byte_at(i):
+        i = i + 1
+    i
+
+fn _macho_trie_insert(mut nodes: [_MachOExportNode], node_idx: i64, name: text, offset: i64, address: i64):
+    val rem_len = name.byte_len() - offset
+    if rem_len == 0:
+        var n = nodes[node_idx]
+        n.has_terminal = true
+        n.flags = 0
+        n.address = address
+        nodes[node_idx] = n
+        return
+    val rem = name.substring(offset)
+    var ei: i64 = 0
+    while ei < nodes[node_idx].edges.len():
+        val edge = nodes[node_idx].edges[ei]
+        val lcp = _macho_trie_common_prefix(edge.label, rem)
+        if lcp > 0:
+            if lcp == edge.label.byte_len():
+                _macho_trie_insert(nodes, edge.child_idx, name, offset + lcp, address)
+                return
+            # Split existing edge at `lcp` into an intermediate radix node.
+            val mid_idx = nodes.len()
+            val tail_label = edge.label.substring(lcp)
+            var mid = _MachOExportNode(
+                has_terminal: false,
+                flags: 0,
+                address: 0,
+                edges: [_MachOExportEdge(label: tail_label, child_idx: edge.child_idx)]
+            )
+            nodes.push(mid)
+            var parent = nodes[node_idx]
+            parent.edges[ei] = _MachOExportEdge(label: edge.label.substring(0, lcp), child_idx: mid_idx)
+            nodes[node_idx] = parent
+            if lcp == rem.byte_len():
+                var mid2 = nodes[mid_idx]
+                mid2.has_terminal = true
+                mid2.flags = 0
+                mid2.address = address
+                nodes[mid_idx] = mid2
+            else:
+                val new_idx = nodes.len()
+                nodes.push(_MachOExportNode(has_terminal: true, flags: 0, address: address, edges: []))
+                var mid2 = nodes[mid_idx]
+                mid2.edges.push(_MachOExportEdge(label: rem.substring(lcp), child_idx: new_idx))
+                nodes[mid_idx] = mid2
+            return
+        ei = ei + 1
+    val leaf_idx = nodes.len()
+    nodes.push(_MachOExportNode(has_terminal: true, flags: 0, address: address, edges: []))
+    var parent = nodes[node_idx]
+    parent.edges.push(_MachOExportEdge(label: rem, child_idx: leaf_idx))
+    nodes[node_idx] = parent
+
+fn _macho_encode_export_node(node: _MachOExportNode, offsets: [i64]) -> [u8]:
+    var out: [u8] = []
+    if node.has_terminal:
+        var term = macho_encode_uleb(node.flags)
+        for b in macho_encode_uleb(node.address):
+            term.push(b)
+        for b in macho_encode_uleb(term.len()):
+            out.push(b)
+        for b in term:
+            out.push(b)
+    else:
+        out.push(0u8)
+    out.push(node.edges.len() as u8)
+    for edge in node.edges:
+        for i in 0..edge.label.byte_len():
+            out.push(edge.label.byte_at(i) as u8)
+        out.push(0u8)
+        for b in macho_encode_uleb(offsets[edge.child_idx]):
+            out.push(b)
+    out
+
+fn macho_encode_exports_trie(exports: [(text, i64)]) -> [u8]:
+    """Encode sorted (symbol_name, image_offset) pairs into a Mach-O export trie."""
+    if exports.len() == 0:
+        return [0u8, 0u8]
+    var sorted = exports
+    # Deduplicate/sort lexicographically to build deterministic minimal radix edges.
+    var i: i64 = 0
+    while i < sorted.len():
+        var j: i64 = i + 1
+        while j < sorted.len():
+            if sorted[j].0 < sorted[i].0:
+                val tmp = sorted[i]
+                sorted[i] = sorted[j]
+                sorted[j] = tmp
+            j = j + 1
+        i = i + 1
+    var nodes: [_MachOExportNode] = [_MachOExportNode(has_terminal: false, flags: 0, address: 0, edges: [])]
+    var seen: {text: bool} = {}
+    var inserted: i64 = 0
+    for pair in sorted:
+        val name = pair.0
+        val addr = pair.1
+        if name != "" and addr >= 0 and not seen.has(name):
+            seen[name] = true
+            _macho_trie_insert(nodes, 0, name, 0, addr)
+            inserted = inserted + 1
+    if inserted == 0:
+        return [0u8, 0u8]
+    var offsets: [i64] = []
+    var oi: i64 = 0
+    while oi < nodes.len():
+        offsets.push(0)
+        oi = oi + 1
+    var iter_idx: i64 = 0
+    while iter_idx < 6:
+        var next_offsets: [i64] = []
+        var cursor: i64 = 0
+        var ni: i64 = 0
+        while ni < nodes.len():
+            next_offsets.push(cursor)
+            val chunk = _macho_encode_export_node(nodes[ni], offsets)
+            cursor = cursor + chunk.len()
+            ni = ni + 1
+        var changed = false
+        ni = 0
+        while ni < nodes.len():
+            if next_offsets[ni] != offsets[ni]:
+                changed = true
+            ni = ni + 1
+        offsets = next_offsets
+        if not changed:
+            break
+        iter_idx = iter_idx + 1
+    var out: [u8] = []
+    for node in nodes:
+        for b in _macho_encode_export_node(node, offsets):
+            out.push(b)
+    out
+
+export MachODylibExport, macho_exports_trie, macho_bounded_string, macho_encode_exports_trie

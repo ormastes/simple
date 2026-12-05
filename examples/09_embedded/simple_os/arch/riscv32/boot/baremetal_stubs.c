@@ -257,6 +257,47 @@ RuntimeValue rt_riscv_native_gui_process_render(void)
     return bytes_contains((const unsigned char *)g_riscv_gui_surface, sizeof(g_riscv_gui_surface), "pid=1002") ? 1 : 0;
 }
 
+static size_t riscv32_collector_nonce_line_length(const unsigned char *slot, size_t slot_len)
+{
+    static const char prefix[] = "SOSIX_COLLECTOR_RUN_NONCE=";
+    if (!slot || slot_len <= sizeof(prefix) - 1U || slot_len > 118U) return 0;
+    for (size_t i = 0; i + 1U < sizeof(prefix); i++) {
+        if (slot[i] != (unsigned char)prefix[i]) return 0;
+    }
+    size_t i = sizeof(prefix) - 1U;
+    size_t nonce_begin = i;
+    while (i < slot_len && slot[i] != '\n') {
+        unsigned char c = slot[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == ':' || c == '-')) return 0;
+        i++;
+    }
+    if (i == nonce_begin || i >= slot_len || slot[i] != '\n') return 0;
+    size_t line_len = i + 1U;
+    for (i = line_len; i < slot_len; i++) {
+        if (slot[i] != 0U) return 0;
+    }
+    return line_len;
+}
+
+RuntimeValue rt_sosix_collector_nonce_echo(void)
+{
+    unsigned char nonce_file[118];
+    Fat32Probe fat;
+    if (!fat32_probe_bpb(&fat)) return 0;
+    uint32_t file_size = 0;
+    uint32_t cluster = fat32_find_entry_cluster(
+        &fat, fat.root_cluster, "SOSIXNONTXT", 0, &file_size);
+    if (cluster < 2U || file_size == 0U || file_size > sizeof(nonce_file)) return 0;
+    if (fat32_read_file_into(&fat, cluster, file_size, nonce_file,
+                             sizeof(nonce_file)) != file_size) return 0;
+    size_t line_len = riscv32_collector_nonce_line_length(nonce_file, (size_t)file_size);
+    if (line_len == 0U) return 0;
+    for (size_t i = 0; i < line_len; i++) uart_putc((char)nonce_file[i]);
+    return 1;
+}
+
 __attribute__((naked, section(".text.entry"))) void _start(void)
 {
     __asm__ volatile(

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Diagnostic runtime archive only. No Rust seed compiler or capsule admission.
+set -euo pipefail
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+out="$repo/build/phase4-windows-backfill"
+mkdir -p "$out"
+receipt="$out/receipt.sdn"
+printf 'schema: phase4-windows-raw-backfill-v1\nsource_revision: %s\ntarget: x86_64-pc-windows-gnullvm\nprofile: bootstrap\ncapsule_status: unadmitted\n' "$(git rev-parse HEAD)" > "$receipt"
+trap 'rc=$?; printf "probe_exit: %s\n" "$rc" >> "$receipt"' EXIT
+export SIMPLE_WINDOWS_ABI=gnu
+. scripts/setup/windows-gitbash-bootstrap-env.shs > "$out/environment.log" 2>&1
+pin=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' src/compiler_rust/rust-toolchain.toml)
+test -n "$pin"
+printf 'rust_toolchain: "%s"\n' "$pin" >> "$receipt"
+rustup toolchain install "$pin" --profile minimal > "$out/rust-install.log" 2>&1
+rustup target add --toolchain "$pin" x86_64-pc-windows-gnullvm >> "$out/rust-install.log" 2>&1
+bin="$SIMPLE_MINGW_ROOT/bin"
+for tool in clang llvm-ar llvm-nm llvm-readobj; do
+    test -x "$bin/$tool.exe"
+    "$bin/$tool.exe" --version > "$out/$tool-version.txt" 2>&1
+    sha256sum "$bin/$tool.exe" >> "$out/tool-sha256.txt"
+done
+rustup run "$pin" rustc -vV > "$out/rustc-version.txt"
+rustup run "$pin" cargo -V > "$out/cargo-version.txt"
+for tool in rustc cargo; do
+    tool_path=$(rustup which --toolchain "$pin" "$tool")
+    tool_path=$(cygpath -u "$tool_path")
+    sha256sum "$tool_path" >> "$out/tool-sha256.txt"
+done
+git ls-files src/compiler_rust/compiler_backfill | while IFS= read -r file; do
+    sha256sum "$file"
+done > "$out/owned-backfill-source-sha256.txt"
+sha256sum src/compiler_rust/Cargo.lock src/compiler_rust/Cargo.toml src/compiler_rust/rust-toolchain.toml scripts/setup/bootstrap-prereqs.shs > "$out/build-authority-sha256.txt"
+export CARGO_TARGET_DIR="$repo/build/phase4-windows-backfill-cargo"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER="$bin/clang.exe"
+export CC_x86_64_pc_windows_gnullvm="$bin/clang.exe"
+export AR_x86_64_pc_windows_gnullvm="$bin/llvm-ar.exe"
+export CFLAGS_x86_64_pc_windows_gnullvm='--target=x86_64-w64-windows-gnu'
+crt_archive=$("$bin/clang.exe" --target=x86_64-w64-windows-gnu --print-file-name=libmingw32.a | tr -d '\r')
+crt_archive=$(cygpath -m "$crt_archive")
+crt_dir=$(dirname "$crt_archive")
+test -s "$crt_archive"
+test -s "$crt_dir/libmingwex.a"
+# Match bootstrap-from-scratch.sh's CRT-first, whitespace-safe flag authority.
+export CARGO_ENCODED_RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s\037%s\037%s\037%s' "-Lnative=$crt_dir" -C link-arg=--target=x86_64-w64-windows-gnu -C link-arg=-fuse-ld=lld)
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-Lnative=$crt_dir -C link-arg=--target=x86_64-w64-windows-gnu -C link-arg=-fuse-ld=lld"
+printf 'output_abi: windows-gnu\nrust_mapping_authority: "scripts/setup/platform-detect.shs"\nrust_mapping_reason: "Windows GNU uses gnullvm std with compiler-rt and libunwind, avoiding libgcc"\ncrt_archive_sha256: %s\n' "$(host_sha256_file "$crt_archive" || :)" >> "$receipt"
+printf 'cargo_command: "cargo build --locked --offline --profile bootstrap --target x86_64-pc-windows-gnullvm -p simple-compiler-backfill"\nrustflags: "%s"\ncflags: "%s"\n' "$CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS" "$CFLAGS_x86_64_pc_windows_gnullvm" >> "$receipt"
+# Enter the workspace so its locked, vendored Cargo configuration is applied.
+# This builds only the backfill package, never simple-driver (the Rust seed).
+(
+    cd src/compiler_rust
+    rustup run "$pin" cargo build --locked --offline --profile bootstrap --target x86_64-pc-windows-gnullvm -p simple-compiler-backfill
+) > "$out/cargo-build.log" 2>&1
+archive="$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/bootstrap/libsimple_compiler_backfill.a"
+test -s "$archive"
+cp "$archive" "$out/libsimple_compiler_backfill.a"
+sha256sum "$out/libsimple_compiler_backfill.a" > "$out/archive-sha256.txt"
+printf 'archive_status: built\narchive_sha256: %s\n' "$(host_sha256_file "$archive" || :)" >> "$receipt"
+"$bin/llvm-ar.exe" t "$archive" > "$out/archive-members.txt"
+readobj_rc=0
+"$bin/llvm-readobj.exe" --file-headers --sections "$archive" > "$out/coff-headers-sections.txt" 2> "$out/readobj-errors.txt" || readobj_rc=$?
+nm_rc=0
+"$bin/llvm-nm.exe" --print-file-name --extern-only --defined-only "$archive" > "$out/defined-providers.txt" 2> "$out/nm-errors.txt" || nm_rc=$?
+printf 'readobj_exit: %s\nnm_exit: %s\n' "$readobj_rc" "$nm_rc" >> "$receipt"
+python scripts/check/phase4-windows-backfill-inventory.py "$out"
+test "$readobj_rc" -eq 0
+test "$nm_rc" -eq 0
+printf 'inventory_status: complete\ncapsule_blocker: "Windows stage4_symbol_closure producer and COFF localization policy require separate admission"\n' >> "$receipt"
+echo 'Raw backfill built and inventoried; capsule remains unadmitted.'

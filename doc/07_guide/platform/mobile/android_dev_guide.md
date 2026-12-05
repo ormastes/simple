@@ -10,7 +10,7 @@ responsive CSS and 44px touch-target contract.
 | Requirement | Minimum version | Notes |
 |-------------|----------------|-------|
 | Android SDK | API 33+ | `~/Library/Android/sdk` or `$ANDROID_HOME` |
-| NDK | 27.x | `$NDK_HOME` — required for Tauri native builds |
+| NDK | r28+ (16 KB ELF aligned) | `$NDK_HOME` — required for Tauri native builds and 16 KB page-size compatibility |
 | Android Emulator | any recent | `emulator -avd Pixel7` |
 | Rust toolchain | stable | `rustup target add aarch64-linux-android` |
 | Tauri CLI | 2.x | `cargo install tauri-cli` |
@@ -20,7 +20,7 @@ responsive CSS and 44px touch-target contract.
 
 ```sh
 export ANDROID_HOME=~/Library/Android/sdk
-export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+export NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"  # NDK r28+ for 16 KB ELF alignment
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 ```
 
@@ -54,10 +54,10 @@ Build the Android arm64 `simple` runtime before rebuilding the APK:
 ```sh
 cd src/compiler_rust
 ANDROID_HOME=~/Library/Android/sdk \
-NDK_HOME=~/Library/Android/sdk/ndk/27.0.12077973 \
-CC_aarch64_linux_android=~/Library/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang \
-AR_aarch64_linux_android=~/Library/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar \
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=~/Library/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang \
+NDK_HOME=~/Library/Android/sdk/ndk/28.0.13004108 \
+CC_aarch64_linux_android=~/Library/Android/sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang \
+AR_aarch64_linux_android=~/Library/Android/sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=~/Library/Android/sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang \
 cargo build --release --target aarch64-linux-android -p simple-driver --bin simple
 ```
 
@@ -153,13 +153,13 @@ Required exports: `simple_app_init`, `simple_app_render`, `simple_app_event`.
 ## 5. Responsive Layout
 
 The renderer emits responsive CSS keyed to `LayoutProfile` breakpoints from
-`common/ui/profile.spl`:
+`common/ui/profile.spl` (`600/840` width, `480/900` height):
 
-| Size class | Width | Layout |
-|-----------|-------|--------|
-| compact | <= 600px | single column, full-bleed, 16px font, 44px touch |
-| regular | 601–1200px | 2-column grid, 40px min controls |
-| expanded | > 1200px | multi-column desktop |
+| Size class | Width (`600/840`) | Height (`480/900`) | Layout |
+|-----------|-------------------|--------------------|--------|
+| compact | `< 600px` | `< 480px` | single column / bottom nav (rail on landscape phone), 16px font, 48dp Android / 44pt iOS touch |
+| regular | `600–839px` | `480–899px` | navigation rail / 2-column grid |
+| expanded | `>= 840px` | `>= 900px` | persistent sidebar / multi-column desktop |
 
 Android phones typically hit the **compact** class. The WebView applies the
 correct class from its real device width — no server-side plumbing needed.

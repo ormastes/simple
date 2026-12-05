@@ -278,3 +278,68 @@ Follow-up state measured at release tip (branch `work/p3-ne8-20261111`, seed 46f
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Prior-lane state stands at this base: `check-vacuous-specs.shs` exists, selftest green, deliberately tracked unwired; formatter/depgraph + literal-only redesign follow-ups remain; `src/app/formatter/main.spl` / `src/app/depgraph/main.spl` still absent. Promoting the guard to a push gate is a governance decision outside a P3 lane.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- `sh scripts/check/check-vacuous-specs.shs --selftest` passes (`22/22 fixtures behaved correctly`), and remains tracked unwired at `scripts/check/guard_wiring_unwired_baseline.txt:334`.
+- `SIMPLE_LIB=src bin/simple test test/01_unit/app/tooling/command_dispatch_spec.spl --mode=interpreter` passes (`144 total, 144 passed, 0 failed`; `formatter app path` now points at `src/app/cli/lint_entry.spl`), while `src/app/formatter/` still does not exist, `src/app/depgraph/` still has no `main.spl`, and literal-only blocks outside section 1 remain unredesigned.
+
+
+## Update 2026-11-30 (lane p3-x4, Windows host, `work/p3-x4-20261129`)
+
+**Fixed here — the last literal-only blocks in section 1 of `command_dispatch_spec.spl`.**
+Two `it` blocks still asserted `path.ends_with(".spl")` on a string the spec had
+just written (`test-daemon ...`, `test daemon child runs ...`), and a third
+(`depgraph app path`) asserted the same of `src/app/depgraph/main.spl`, which
+does not exist and is not a dispatched command (no `depgraph` entry in
+`src/app/cli/command_registry.spl` or the CLI main). The first two now call
+`rt_file_exists_str(path)`; the third is replaced by a negative control (`src/app/__no_such_app__/main.spl`) that
+must answer `false` for that missing path.
+
+- Clean run (`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/tooling/command_dispatch_spec.spl`):
+  `Results: 144 total, 144 passed, 0 failed`, rc 0.
+- Deliberately broken fixture (temporary edit, reverted): test_daemon path
+  changed to `src/app/test_daemon/__gone__.spl` and the negative control pointed
+  at the existing `src/app/lint/main.spl`:
+  `✗ test-daemon routes through lightweight daemon app path`,
+  `✗ rejects a dispatch target that is not on disk`,
+  `Results: 144 total, 142 passed, 2 failed`, rc 1. The failures are these
+  assertions, not a load error.
+
+**New finding — the "sixth guard" `check-vacuous-specs.shs` is itself a fake gate.**
+Its only scan verdict is an unconditional `echo "PASS — $scanned files scanned,
+$nflag flagged"; exit 0`. Measured on this tree it reports
+`PASS — 22982 files scanned, 22734 flagged`, rc 0 (42m50s on this Windows host).
+No finding count can turn it red. Only a sweep error can (exit 2). Wiring it
+anywhere as-is would add a gate that cannot detect a violation.
+
+A ratchet against the existing frozen list was evaluated and **not added**,
+because the two predicates disagree almost completely:
+
+| set | count |
+|---|---|
+| shell V0 `NO_ASSERT_FILE` files | 556 |
+| `scripts/check/vacuous_spec_zero_assertion_baseline.txt` (runner's zero-evaluated-expectation list, read by `test_runner_single.spl` / `test_executor_parsing.spl`) | 44 |
+| in both | 3 |
+| V0 but not baselined | 553 (incl. `test/01_unit/app/complete/*_complete_spec.spl`, `src/lib/*/test/{coverage,mcdc}_spec.spl`, `scripts/check/fixtures/*`) |
+| baselined but not V0 | 41 |
+
+The baseline's header says each listed file "contains no assertion call of any
+kind". Yet 41 of its 44 entries are not V0, and two sampled entries are full of
+assertions: `grep -cE "expect|assert|check\("` gives 56 for
+`test/01_unit/compiler/backend/avx2_cmp_emit_spec.spl` and 176 for
+`test/01_unit/compiler/hir/hir_eval_spec.spl`. Those lines are probably stale:
+the specs were fixed but their lines were never deleted. The runner, which only
+consults the list under `SIMPLE_TEST_VACUOUS_STRICT=1`, cannot notice that.
+They were not deleted here, because each needs a strict-mode run to confirm.
+Reusing the baseline for V0 would be RED on 553 files, and a second frozen V0
+list would be a new policy artefact. That choice is for the owner. Remaining work, still open:
+(a) give the guard a failing verdict (V0 ratchet with its own reviewed list, or
+a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
+(b) the ~100 literal-only blocks in sections 2+ of `command_dispatch_spec.spl`;
+(c) the 553 V0 files.
+
+## Resolved 2026-12-01
+
+- `test/01_unit/app/test_runner/quickcheck_spec.spl` and `test/01_unit/app/test_runner/integration_spec.spl` were deleted (100% `pass` skeletons, zero `expect`, API `Rng`/`IntGen`/`ExpectedResult` absent from `src/`); implement-or-delete.

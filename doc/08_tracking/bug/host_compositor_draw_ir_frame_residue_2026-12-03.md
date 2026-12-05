@@ -1,0 +1,136 @@
+# Hosted compositor Draw IR lanes still grow per frame after the frames are released (2026-12-03)
+
+**Status:** OPEN (P2) — memory. Found by R5 of the GPU offload replan
+(`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`, consumer part).
+
+## What R5 changed
+
+`HostCompositor` kept two frame-sized arrays per frame and now releases both
+(`src/os/compositor/host_compositor_core.spl`):
+
+- the GUI-session content frame of every GUI window (`render_selected`), given
+  back when the next render input is built;
+- the executor's result frame, given back after it is copied into the pixel
+  backend and presented.
+
+## What is left
+
+`test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl`, seed sha256
+`a02ac5abb6f2b5db`, `SIMPLE_JIT_SPEC_ENTRY=1 simple run`, 1280x800 desktop,
+one 592x464 GUI window (content frame 2,146 KB, desktop frame 8,000 KB),
+50 frames with full-screen damage, array capacity KB per frame over the
+render calls only, 0 px on every frame:
+
+| lane | before | after | left |
+|---|---|---|---|
+| direct `render_frame` | 2,362 | 216 | retained GUI engine (todo 611) |
+| `render_frame_engine2d`, software executor | 20,345 | 10,199 | 1 and 2 below |
+| `render_frame_engine2d`, Vulkan executor | 12,422 | 2,277-2,606 (5 runs) | 2 below |
+
+Only the direct lane is flat. The spec bounds the other two at what is left
+plus under one content frame, so a frame kept again fails it.
+
+### 1. Software executor: one desktop frame per full frame at the mirror seed
+
+Measured: `executor.seed_cpu_damage_mirror()` grows array capacity by 8,000 KB
+(one desktop frame) on every full frame of the software lane and by 0 on
+Vulkan.
+
+Observed: a print placed at the top of `SoftwareBackend.read_pixels_damaged`
+(`src/lib/gc_async_mut/gpu/engine2d/backend_software.spl`) never fired in 108
+frames, although `seed_cpu_damage_mirror` calls
+`self.engine.read_pixels_damaged(256)` on each of them. Keeping the mirror
+across `invalidate_mirror` and reseeding it in place changed nothing either.
+
+Likely cause, not proven: `read_pixels_damaged` and `invalidate_damage_mirror`
+are defined in the inherent `impl SoftwareBackend:` block, not in
+`impl RenderBackend for SoftwareBackend:`, so the call through
+`Engine2D.backend` resolves to the `RenderBackend` default, which is a full
+`read_pixels()`. Which code runs instead was not traced.
+
+Added 2026-12-03 (engine shutdown release lane): the same happens without
+`Engine2D`. After `sw.read_pixels_damaged(16)` on a `SoftwareBackend` local
+(JIT, 640x480), `sw.mirror.len()` is 0 and `sw.mirror_valid` is false, every
+call grows array capacity by 2,400 KB, and a second read does not update the
+array the first returned. So the retained mirror is never used on this seed.
+
+Not measured: whether the retained-damage arm (`cpu_damage_pixels()`, the same
+call) ever uses a retained mirror on this lane. The spec damages the full
+screen every frame and never takes that arm.
+
+Not released by the caller: the contract of `read_pixels_damaged` is a
+borrowed mirror ("valid only until the next read"), so a caller cannot prove
+it is the only holder.
+
+### 2. Both executors: per-frame growth inside the render call
+
+Measured: 1,983-2,061 KB per frame inside the executor's render call on both
+lanes, after the result frame is accounted for.
+
+**Corrected 2026-12-03 (lane `gui-host-mem-growth`).** The earlier
+attribution here, a clipped copy of the content image in
+`_engine2d_draw_ir_materialize_image_damage`, was wrong: instrumented, the
+`wm.content` image command cost 0-1 KB per frame. About 1.7 MB of the growth
+was the WM title batch switching back to the bundled (registry-managed) GUI
+face every frame, which re-read and re-hashed the 1.7 MB face file and kept
+the copy. Fixed by the managed-face memo `_managed_face_load`
+(`src/lib/nogc_sync_mut/text_layout/font_renderer.spl`,
+`test/01_unit/lib/nogc_sync_mut/text_layout/managed_face_memo_spec.spl`).
+
+Same binary (sha256 `ea197a5440096eb5`), 50 frames, KB per frame over the
+render calls: Vulkan 2,277 -> 612, software 10,199 -> 8,523, direct 216. The
+spec bounds are tightened to Vulkan 1,200 and software 9,000.
+
+**Left: about 612 KB per frame of per-draw scratch, no single owner.**
+Attributed by instrumentation, per frame: box shadows
+(`engine2d_draw_ir_render_typed_outer_shadows` -> `draw_shadow_rect_outside`)
+about 97-122 KB per material rect; glass
+(`_engine2d_draw_ir_render_glass_material`) 20-61 KB; each text run about
+17 KB; the root rect 150 KB and body rect 185 KB; the content engine's widget
+tree render about 222 KB (todo 611). Likely fresh `[u8]`/`[u32]` arrays built
+for each Vulkan dispatch (for example the `_pixels_to_bytes` calls in
+`backend_vulkan.spl`) that the seed JIT never frees. Not fixed.
+
+## Callers audited and not changed
+
+- **`DesktopShell.runtime_content_frames`**
+  (`src/os/desktop/_DesktopShell/shell_runtime_methods.spl:455`) keeps one GUI
+  frame per window per call. One of its two consumers returns the frames to an
+  outside caller (`rv64_wm_render_inputs_for_snapshot`), and it is the
+  in-guest SimpleOS path, which this host lane cannot run. SimpleOS is deferred
+  by the owner decision of 2026-12-01.
+- **Office native host** (`src/app/office/gui_native_host.spl`): the replaced
+  frame is now released, but `_office_render_state` creates and shuts down one
+  engine per frame and the seed JIT does not free a dead engine's buffers
+  (todo 611 (a)). 4,585 KB per frame is left at 960x600 (frame 4,500 KB). A
+  retained engine, as `IdeGuiFrameEngine` has, would remove it.
+- **Caret Suite native host** (`src/app/llm_caret/cs_gui_native_host.spl:125`):
+  same replace-the-last-frame shape as IDE and Office. Not changed, because
+  its closure does not compile under the JIT on this tree, so no red or green
+  run exists: `src/app/llm_caret/workbench/roster_order.spl:19:9: ambiguous
+  call to _contains: argument of class SessionId selects none of the
+  overloads`. Seen once, not investigated.
+- **Browser shell** (`src/app/browser/interactive_shell.spl:430-439`):
+  `last_page_pixels` is assigned on every page render and read nowhere, which
+  is one full copy of the page frame per render, and `content_frame` is not
+  released. Its ownership is mixed (the `cpu-session` arm of
+  `browser_render_html_with_backend` returns session pixels). Not changed: the
+  browser closure fails HIR lowering under the JIT (`SIMPLE_JIT_STRICT: no
+  method trim on Result<..>`), so the path could not be driven. Seen once, not
+  investigated.
+- **`simpleos_gpu_host/daemon_runner.spl:452`**: one engine and one readback
+  per guest request, written to shared memory and dropped. Needs the guest
+  transport to drive.
+- **`_ide_present` / `_office_present`**: `argb_u32_to_xrgb_i64` allocates one
+  `[i64]` frame per present. Needs an OS window to drive, and `host_heap` has
+  no `[i64]` release.
+- **Render-once tools** (`wm_compare` producers, `ui_showcase`,
+  `chrome_showcase`, `ide/main.spl:139`, `model3d`, `game.rollball`): one frame
+  per process or per capture, not per-frame hosts.
+- **`Compositor.render_all`** (`src/os/compositor/compositor.spl:2768`) already
+  releases its GUI frame.
+
+## Acceptance
+
+Both Draw IR lanes of the spec within a quarter content frame per frame, at
+0 px, with `SIMPLE_MEM_HARDEN=1` and `SIMPLE_ARRAY_FREE_QUARANTINE=1` clean.

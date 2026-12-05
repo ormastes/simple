@@ -1,0 +1,367 @@
+# @cover src/app/pkg/install.spl 80%
+# codex-system-test
+# @req REQ-PKG-MANUAL-001 REQ-PKG-MANUAL-002 REQ-PKG-MANUAL-003 LOCK-01
+# @manual_section Create, register, and install a package
+# @user_facing
+# @evidence-display: links
+"""
+Package manager getting-started manual for package authors and consumers.
+
+## Overview
+
+Evidence class: host-fixture. Git operations create local repositories only;
+they do not create GitHub accounts or remote repositories. Registration uses
+an explicit local development registry and remains identity-unverified.
+No authored scenario or capture annotation is an execution receipt.
+
+## Examples
+
+Start with `simple pkg --help`. Use `simple pkg inspect --archive <file.spk>`
+to inspect an existing archive without installing it.
+
+**Requirements:** doc/03_plan/sys_test/package_manager_manual.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.*
+use std.spec.step
+use app.pkg.install.{do_install}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use app.pkg.register.{register_local_submission}
+use app.pkg.manifest.{Dependency}
+use app.pkg.lock.{LockEntry}
+use app.pkg.resolver.{resolve_dep, locked_git_dependency}
+use app.pkg.storage.{resolve_package_storage}
+use std.sdn.{parse, SdnValue}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_create_all, file_write, file_exists, read_file_text_result, cwd, getpid, time_now_unix_micros}
+
+val MANUAL_ARTIFACT_ROOT = "build/test-artifacts/03_system/app/pkg/feature/package_manager_manual"
+val LIBRARY_PAYLOAD = "fn greeting() -> text:\n    \"Hello from the installed package\"\n"
+
+fn package_manual_cli() -> text:
+    val preview = env_get("SIMPLE_PACKAGE_CLI")
+    if preview != "":
+        return preview
+    env_get("SIMPLE_BINARY")
+
+# @inline
+fn prepare_package_fixture(label: text) -> Result<text, text>:
+    val workspace = cwd().replace("\\", "/")
+    val root = "{workspace}/{MANUAL_ARTIFACT_ROOT}/{label}-{getpid()}-{time_now_unix_micros()}"
+    if not dir_create_all("{root}/publisher/src") or not dir_create_all("{root}/consumer"):
+        return Err("Cannot create owned package-manual fixture directories")
+    if not file_write("{root}/publisher/package.sdn", "name: manual-greeting\nversion: 1.0.0\n"):
+        return Err("Cannot write publisher manifest")
+    if not file_write("{root}/publisher/src/greeting.spl", LIBRARY_PAYLOAD):
+        return Err("Cannot write actual publisher source payload")
+    val manifest = "name: manual-consumer\nversion: 0.1.0\ndependencies:\n    manual-greeting:\n        path: \"{root}/publisher\"\n"
+    if not file_write("{root}/consumer/package.sdn", manifest):
+        return Err("Cannot write consumer dependency manifest")
+    Ok(root)
+
+# @inline
+fn create_publisher_repository(root: text) -> Result<text, text>:
+    val publisher = "{root}/publisher"
+    val (_, init_error, init_code) = process_run("git", ["init", "--initial-branch=main", publisher])
+    if init_code != 0:
+        return Err("git init failed: {init_error}")
+    val (_, add_error, add_code) = process_run("git", ["-C", publisher, "add", "package.sdn", "src/greeting.spl"])
+    if add_code != 0:
+        return Err("git add failed: {add_error}")
+    val (_, commit_error, commit_code) = process_run("git", ["-C", publisher,
+        "-c", "user.name=Package Manual Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-m", "Create greeting package"])
+    if commit_code != 0:
+        return Err("git commit failed: {commit_error}")
+    val (commit, revision_error, revision_code) = process_run("git", ["-C", publisher, "rev-parse", "HEAD"])
+    if revision_code != 0:
+        return Err("Cannot read committed repository identity: {revision_error}")
+    Ok(commit.trim())
+
+# @inline
+fn registration_text(record: SdnValue, field: text) -> text:
+    if val Some(value) = record.get(field):
+        match value:
+            case SdnValue.String(content): return content
+            case _: return ""
+    ""
+
+describe "Package manager author and installation manual":
+    # @manual: show
+    it "should report a missing archive argument to the shell":
+        # @req REQ-PKG-MANUAL-003
+        val binary = package_manual_cli()
+        if binary == "" or not file_exists(binary):
+            fail("Set SIMPLE_PACKAGE_CLI to a native package-client preview or use the full CLI under test")
+            return
+        step("Open the package manager help")
+        val (help, _, help_status) = process_run(binary, ["pkg", "--help"])
+        expect(help_status).to_equal(0)
+        expect(help).to_contain("inspect --archive")
+        step("Inspect an archive without supplying its filename")
+        val (output, errors, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive"])
+        expect(inspect_status).to_equal(1)
+        expect(output + errors).to_contain("Specify one archive using --archive <file.spk>")
+        step("Install a scoped release without selecting a trusted registry binding")
+        val (install_output, install_errors, install_status) = process_run(binary, ["pkg", "install", "@manual/greeting@1.0.0"])
+        expect(install_status).to_equal(1)
+        expect(install_output + install_errors).to_contain("--registry-binding=FILE")
+
+    # @manual: show
+    it "should pack a declared greeting payload and inspect the new archive":
+        # @req PACK-01
+        val binary = package_manual_cli()
+        if binary == "" or not file_exists(binary):
+            fail("Set SIMPLE_PACKAGE_CLI to a native package-client preview or use the full CLI under test")
+            return
+        val root = match prepare_package_fixture("pack"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        val plan = "{root}/pack.sdn"
+        val target = "x86_64-pc-windows-msvc"
+        val plan_source = "{{schema: simple-package-pack-plan/1, descriptor: {{package: {{schema: simple-package/1, registry: simple.official, name: \"@manual/greeting\", version: \"1.0.0\", kind: library}}, archive: {{format: simple-spk-archive/1, container: tar, compression: gzip}}, artifact: {{role: distribution}}, platform: {{host: {target}, profile: release}}, compatibility: {{package_epoch: 3}}}}, entries: [{{path: \"lib/greeting/greeting.spl\", mode: 420}}]}}"
+        step("Stage the declared library payload and write the pack plan")
+        if not dir_create_all("{root}/payload/lib/greeting"):
+            fail("Cannot create the package payload directory")
+            return
+        if not file_write("{root}/payload/lib/greeting/greeting.spl", LIBRARY_PAYLOAD) or not file_write(plan, plan_source):
+            fail("Cannot write the declared package payload and pack plan")
+            return
+        val output = "{root}/greeting.spk"
+        step("Pack the exact target without replacing existing files")
+        val args = ["pkg", "pack", "--plan={plan}", "--payload-root={root}/payload", "--output={output}", "--target={target}"]
+        val (packed, pack_errors, pack_status) = process_run(binary, args)
+        expect(pack_status).to_equal(0)
+        expect(packed + pack_errors).to_contain("sha256")
+        expect(file_exists(output)).to_be(true)
+        val original_archive = match file_read_regular_no_follow_bounded_bytes(output, 3145728):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(original_archive.len()).to_be_greater_than(0)
+        val (replace_output, replace_errors, replace_status) = process_run(binary, args)
+        expect(replace_status).to_equal(1)
+        expect(replace_output + replace_errors).to_contain("output already exists")
+        step("Read back the original archive to prove refusal did not replace its bytes")
+        expect(file_read_regular_no_follow_bounded_bytes(output, 3145728)).to_equal(Ok(original_archive))
+        step("Inspect the new archive and read its payload inventory")
+        val (inspection, _, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive", output])
+        expect(inspect_status).to_equal(0)
+        expect(inspection).to_contain("metadata/package.sdn")
+        expect(inspection).to_contain("metadata/integrity.sdn")
+        expect(inspection).to_contain("lib/greeting/greeting.spl")
+
+    # @manual: show
+    it "should create a publisher repository containing the actual package payload":
+        # @req REQ-PKG-MANUAL-001
+        val root = match prepare_package_fixture("repository"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        # @capture(exec)
+        step("Create a publisher repository")
+        val commit = match create_publisher_repository(root):
+            case Ok(identity): identity
+            case Err(message):
+                fail(message)
+                return
+        expect(commit.len()).to_be_greater_than(39)
+        step("Check the committed package source")
+        val (payload, stderr, status) = process_run("git", ["-C", "{root}/publisher", "show", "HEAD:src/greeting.spl"])
+        expect(status).to_equal(0)
+        expect(stderr).to_equal("")
+        expect(payload).to_equal(LIBRARY_PAYLOAD)
+
+    # @manual: show
+    it "should install a local development package with its real source files":
+        # @req REQ-PKG-MANUAL-003
+        val root = match prepare_package_fixture("installation"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        # @capture(exec)
+        step("Install a package")
+        val status = do_install("{root}/consumer", false, false, false)
+        expect(status).to_equal(0)
+        if status != 0:
+            return
+        step("Read the installed payload and durable lock record")
+        val payload = match read_file_text_result("{root}/consumer/packages/manual-greeting/src/greeting.spl"):
+            case Ok(content): content
+            case Err(message):
+                fail(message)
+                return
+        expect(payload).to_equal(LIBRARY_PAYLOAD)
+        expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(true)
+
+    # @manual: show
+    it "should submit an unverified development registration to an explicit local registry":
+        # @req REQ-PKG-MANUAL-002
+        val root = match prepare_package_fixture("registration"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        if not dir_create_all("{root}/registry"):
+            fail("Cannot create controlled development registry")
+            return
+        val descriptor = "registry:\n    id: manual.fixture\n    protocol: 1\n    status: development\n"
+        if not file_write("{root}/registry/registry.sdn", descriptor):
+            fail("Cannot write explicit development registry descriptor")
+            return
+        # @capture(exec)
+        step("Register a package")
+        val repository = "https://github.com/manual-fixture/greeting"
+        val submission = match register_local_submission("{root}/registry", "@manual/greeting", repository):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        step("Read the submission record without trusting printed success")
+        val bytes = match read_file_text_result(submission.record_path):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val record = match parse(bytes):
+            case Ok(value): value
+            case Err(_):
+                fail("Registration record is not valid SDN")
+                return
+        expect(registration_text(record, "schema")).to_equal("simple-registry-registration/1")
+        expect(registration_text(record, "request_id")).to_equal(submission.request_id)
+        expect(registration_text(record, "registry_id")).to_equal("manual.fixture")
+        expect(registration_text(record, "package_id")).to_equal("@manual/greeting")
+        expect(registration_text(record, "repository")).to_equal(repository)
+        expect(registration_text(record, "status")).to_equal("submitted")
+        expect(registration_text(record, "authority")).to_equal("local_development")
+        val identity_verified = match record.get("identity_verified"):
+            case Some(SdnValue.Bool(value)): value
+            case _:
+                fail("Missing typed identity_verified field")
+                return
+        expect(identity_verified).to_be(false)
+        step("Retry the same submission without changing its identity")
+        val repeated = match register_local_submission("{root}/registry", "@manual/greeting", repository):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(repeated.request_id).to_equal(submission.request_id)
+        expect(repeated.record_path).to_equal(submission.record_path)
+        expect(repeated.reused).to_be(true)
+        step("Read the persisted registration again to verify retry did not change the record")
+        expect(read_file_text_result(repeated.record_path)).to_equal(Ok(bytes))
+
+    # @manual: fold
+    it "should replay the exact Git commit on cold and warm cache after the publisher branch moves":
+        # @req LOCK-01
+        val workspace = cwd().replace("\\", "/")
+        val configured_store = env_get("SIMPLE_USER_STORAGE_ROOT")
+        if configured_store == nil or configured_store == "":
+            fail("Set SIMPLE_USER_STORAGE_ROOT to an isolated path below the package manual artifact root before running Git replay")
+            return
+        val isolated_store = configured_store.replace("\\", "/")
+        if not isolated_store.starts_with("{workspace}/{MANUAL_ARTIFACT_ROOT}/"):
+            fail("Git replay requires owned isolated package storage, never an ambient user cache")
+            return
+        val root = match prepare_package_fixture("git-replay"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        step("Create a publisher repository")
+        val locked_commit = match create_publisher_repository(root):
+            case Ok(identity): identity
+            case Err(message):
+                fail(message)
+                return
+        step("Move the publisher branch to different source bytes")
+        if not file_write("{root}/publisher/src/greeting.spl", "fn greeting() -> text:\n    \"Changed after locking\"\n"):
+            fail("Cannot move publisher payload")
+            return
+        val moved_commit = match create_publisher_repository(root):
+            case Ok(identity): identity
+            case Err(message):
+                fail(message)
+                return
+        expect(moved_commit == locked_commit).to_be(false)
+        val dependency = Dependency(name: "manual-greeting", version_constraint: "*",
+            git_url: "{root}/publisher", git_branch: "main", git_tag: "", git_rev: "", path: "")
+        val entry = LockEntry(name: "manual-greeting", version: "1.0.0", source_type: "git",
+            git_url: dependency.git_url, git_commit: locked_commit, path: "")
+        val pinned = match locked_git_dependency(dependency, entry):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val selected = match resolve_package_storage(pinned.cache_key()):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(file_exists("{selected.path.value}/.git")).to_be(false)
+        if file_exists("{selected.path.value}/.git"):
+            fail("Unique cold-cache fixture unexpectedly exists")
+            return
+        # @capture(exec)
+        step("Resolve the locked commit with an empty object cache")
+        val cold = match resolve_dep(dependency, isolated_store, Some(entry)):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(cold.git_commit).to_equal(locked_commit)
+        val (cold_head, cold_error, cold_code) = process_run("git", ["-C", cold.cache_path, "rev-parse", "HEAD"])
+        expect(cold_code).to_equal(0)
+        expect(cold_error).to_equal("")
+        expect(cold_head.trim()).to_equal(locked_commit)
+        val cold_payload = match read_file_text_result("{cold.cache_path}/src/greeting.spl"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(cold_payload).to_equal(LIBRARY_PAYLOAD)
+        step("Resolve again from the warm cache without following the moved branch")
+        val warm = match resolve_dep(dependency, isolated_store, Some(entry)):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(warm.git_commit).to_equal(locked_commit)
+        expect(warm.cache_path).to_equal(cold.cache_path)
+        val (warm_payload, warm_error, warm_code) = process_run("git", ["-C", warm.cache_path, "show", "HEAD:src/greeting.spl"])
+        expect(warm_code).to_equal(0)
+        expect(warm_error).to_equal("")
+        expect(warm_payload).to_equal(LIBRARY_PAYLOAD)
+        step("Refuse a cached checkout with locally modified bytes")
+        if not file_write("{warm.cache_path}/src/greeting.spl", "# changed after checkout\n"):
+            fail("Could not modify the owned cache fixture")
+            return
+        expect(resolve_dep(dependency, isolated_store, Some(entry)).is_err()).to_be(true)
+
+    # @manual: fold
+    it "should refuse unsupported registry installation without fabricating package files":
+        # @req REQ-PKG-MANUAL-003
+        val root = match prepare_package_fixture("unsupported-registry"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        val manifest = "name: manual-consumer\nversion: 0.1.0\ndependencies:\n    unavailable-manual-package: \"1.0.0\"\n"
+        if not file_write("{root}/consumer/package.sdn", manifest):
+            fail("Cannot write registry-refusal fixture")
+            return
+        step("Refuse an unsupported registry dependency")
+        expect(do_install("{root}/consumer", false, false, false)).to_equal(1)
+        expect(file_exists("{root}/consumer/packages/unavailable-manual-package/src/main.spl")).to_be(false)
+        expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(false)

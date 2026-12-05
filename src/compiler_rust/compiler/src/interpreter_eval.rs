@@ -93,6 +93,50 @@ fn record_flattened_global(owner: Option<&Arc<str>>, name: String, value: Value)
     });
 }
 
+/// Declaring module the flattening loader stamped on a declaration, or
+/// `<entry>` for the entry script's own (the `FUNCTION_MODULE_OWNER` sentinel).
+fn flattened_decl_owner(attributes: &[Attribute]) -> Arc<str> {
+    attributes
+        .iter()
+        .find_map(|a| {
+            a.name
+                .strip_prefix(FLATTEN_MODULE_OWNER_ATTR_PREFIX)
+                .map(|raw| Arc::from(normalize_path_key(Path::new(raw)).to_string_lossy().as_ref()))
+        })
+        .unwrap_or_else(|| Arc::from("<entry>"))
+}
+
+/// `<static_key>__<method>`; a key other than the bare `name` records the bare
+/// `<name>__<method>` as shared, so a call resolves through the `name` the
+/// caller sees.
+fn flattened_static_name(static_key: &str, name: &str, method: &str) -> String {
+    if static_key != name {
+        crate::interpreter::note_shared_enum_static(format!("{name}__{method}"));
+    }
+    format!("{static_key}__{method}")
+}
+
+/// A class renamed to its owner-exact symbol (same-named classes of several
+/// flattened modules) is ALSO registered under its source name, exactly as
+/// before the rename (last registration wins), so a lookup that bypasses the
+/// owner-scope resolver keeps its historical meaning. The scope resolver
+/// (`resolve_class_in_scope`) still answers owner-exactly.
+fn register_bare_source_class(
+    name: &str,
+    class_def: &Arc<ClassDef>,
+    env: &mut Env,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) {
+    let source = crate::interpreter::flatten_owner_source_name(name);
+    // Never replace a class that really is named `source` (the entry
+    // module's own declaration keeps the bare name).
+    if source == name || classes.get(source).is_some_and(|existing| existing.name == source) {
+        return;
+    }
+    env.insert(source.to_string(), Value::Constructor { class_name: source.to_string() });
+    classes.insert(source.to_string(), Arc::clone(class_def));
+}
+
 fn record_flattened_import_binding(marker: &str) {
     // Decoder shared with HIR lowering -- see
     // `interpreter_state::decode_import_binding_marker`.
@@ -101,6 +145,15 @@ fn record_flattened_import_binding(marker: &str) {
     else {
         return;
     };
+    record_resolved_import_binding(importer, local_name, source_owner, source_name);
+}
+
+/// Record `importer`'s binding of `local_name` to `source_owner`'s
+/// `source_name` (`"*"`/`"*"` for a glob), exactly as a flattened import
+/// binding marker does. Also used by a `use lazy` import at first use, which
+/// has no marker because its module was not flattened
+/// (interpreter_module/lazy_imports.rs).
+pub(crate) fn record_resolved_import_binding(importer: &str, local_name: &str, source_owner: &str, source_name: &str) {
     let source_owner: Arc<str> = Arc::from(source_owner);
     let mut entries = HashMap::new();
     if local_name == "*" {
@@ -496,8 +549,30 @@ impl ModuleItems<'_> {
 }
 
 fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileError> {
+    // Same-named classes of different flattened modules are identified by
+    // their OWNER (owner decision 2026-11-27): rename them to the owner-exact
+    // symbols HIR lowering uses, before any registration. A unit with no such
+    // collision is evaluated untouched (no copy).
+    let collisions = crate::hir::lower::module_lowering::interpreter_class_collisions(module_items.as_slice());
+    let module_items = if collisions.is_empty() {
+        module_items
+    } else {
+        let mut owned = match module_items {
+            ModuleItems::Owned(items) => items,
+            ModuleItems::Borrowed(items) => items.to_vec(),
+        };
+        crate::hir::lower::module_lowering::qualify_flattened_classes_for_interpreter(&mut owned, &collisions);
+        crate::interpreter::enable_owner_qualified_classes(owned.iter().filter_map(|item| match item {
+            Node::Const(marker) => crate::interpreter::decode_module_namespace_marker(&marker.name),
+            _ => None,
+        }));
+        ModuleItems::Owned(owned)
+    };
     let items = module_items.as_slice();
     if let Some(message) = crate::impl_duplicate_check::find_duplicate_impl_method(items) {
+        return Err(CompileError::semantic(message));
+    }
+    if let Some(message) = crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(items) {
         return Err(CompileError::semantic(message));
     }
     if crate::interpreter::is_coverage_enabled() {
@@ -667,8 +742,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 crate::interpreter::record_flattened_owner_class(&struct_class);
                 crate::interpreter::record_entry_owner_class(&struct_class);
                 classes.insert(s.name.clone(), Arc::clone(&struct_class));
+                register_bare_source_class(&s.name, &struct_class, &mut env, &mut classes);
                 CLASS_OVERLOADS.with(|cell| {
-                    cell.borrow_mut().entry(s.name.clone()).or_default().push(struct_class);
+                    cell.borrow_mut().entry(crate::interpreter::flatten_owner_source_name(&s.name).to_string()).or_default().push(struct_class);
                 });
             }
             Node::Enum(e) => {
@@ -676,6 +752,10 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 simple_runtime::value::register_enum_variants(e.variants.iter().map(|v| v.name.as_str()));
                 let arc_e = Arc::new(e.clone());
                 crate::interpreter::record_flattened_owner_enum(&arc_e);
+                // Census before any static registers (second pass): an enum's
+                // statics, and an `impl` of it anywhere in the unit, key by
+                // `enum_static_key`.
+                crate::interpreter::note_enum_owner(&e.name, &flattened_decl_owner(&e.attributes));
                 enums.insert(e.name.clone(), Arc::clone(&arc_e));
                 GLOBAL_ENUMS.with(|cell| {
                     crate::interpreter::interpreter_module::module_evaluator::evaluation_helpers::warn_on_ambiguous_bare_enum_name(
@@ -703,8 +783,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 crate::interpreter::record_flattened_owner_class(&arc_c);
                 crate::interpreter::record_entry_owner_class(&arc_c);
                 classes.insert(c.name.clone(), Arc::clone(&arc_c));
+                register_bare_source_class(&c.name, &arc_c, &mut env, &mut classes);
                 CLASS_OVERLOADS.with(|cell| {
-                    cell.borrow_mut().entry(c.name.clone()).or_default().push(arc_c);
+                    cell.borrow_mut().entry(crate::interpreter::flatten_owner_source_name(&c.name).to_string()).or_default().push(arc_c);
                 });
             }
             Node::Bitfield(bitfield) => {
@@ -895,6 +976,33 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         enum_name: e.name.clone(),
                     },
                 );
+                // Register static methods as mangled free functions (EnumName__method),
+                // overload-tracked like a class's, so `Opt__make(..)` is scored.
+                // Keyed by owner (`enum_static_key`): same-named enums of two
+                // flattened modules must not pool their statics.
+                let static_key = crate::interpreter::enum_static_key(&e.name, &flattened_decl_owner(&e.attributes));
+                for method in &e.methods {
+                    let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
+                    if is_static {
+                        let mangled = flattened_static_name(&static_key, &e.name, &method.name);
+                        let arc_method = Arc::new(method.clone());
+                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        FUNCTION_OVERLOADS.with(|cell| {
+                            cell.borrow_mut()
+                                .entry(mangled.clone())
+                                .or_default()
+                                .push(Arc::clone(&arc_method));
+                        });
+                        env.insert(
+                            mangled.clone(),
+                            Value::Function {
+                                name: mangled,
+                                def: arc_method,
+                                captured_env: Arc::new(Env::new()),
+                            },
+                        );
+                    }
+                }
             }
             Node::Class(c) => {
                 // Enter class scope for field introduction tracking
@@ -1069,12 +1177,20 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             .extend(impl_block.methods.iter().map(tagged_method));
                     }
 
-                    // Register static methods from impl blocks as mangled free functions
+                    // Register static methods from impl blocks as mangled free functions.
+                    // An `impl` of an enum its own module declares keys them like
+                    // the enum's own statics, wherever the `impl` sits.
+                    let impl_owner = flattened_decl_owner(&impl_block.attributes);
+                    let static_key = if crate::interpreter::enum_declared_by(&type_name, &impl_owner) {
+                        crate::interpreter::enum_static_key(&type_name, &impl_owner)
+                    } else {
+                        type_name.clone()
+                    };
                     for method in &impl_block.methods {
                         let method = tagged_method(method);
                         let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                         if is_static {
-                            let mangled = format!("{}__{}", type_name, method.name);
+                            let mangled = flattened_static_name(&static_key, &type_name, &method.name);
                             let arc_method = Arc::new(method);
                             FUNCTION_MODULE_OWNER.with(|cell| {
                                 cell.borrow_mut()
@@ -1638,14 +1754,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         // Assertion passed, continue
                     }
                     Value::Bool(false) => {
-                        // Assertion failed - panic with message
-                        let base_msg = "Assertion violation: condition failed";
-                        let msg = if let Some(ref custom_msg) = assert_stmt.message {
-                            format!("{} ({})", base_msg, custom_msg)
-                        } else {
-                            base_msg.to_string()
-                        };
-                        panic!("{}", msg);
+                        // An error, never a Rust panic: same text and exit
+                        // status as a failed `assert` inside a `fn` body.
+                        return Err(super::interpreter_control::assert_stmt_failure(
+                            assert_stmt,
+                            &condition_value,
+                        ));
                     }
                     _ => {
                         let ctx = ErrorContext::new()
@@ -1661,6 +1775,17 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             // Module system nodes
             Node::UseStmt(use_stmt) => {
                 crate::units::scope::unit_scope_record_use(use_stmt);
+                // `use lazy`: register only; loaded on first use of a bound
+                // name (interpreter_module/lazy_imports.rs).
+                if use_stmt.is_lazy {
+                    let current_file = super::get_current_file();
+                    crate::interpreter::interpreter_module::register_lazy_import(
+                        use_stmt,
+                        current_file.as_deref(),
+                        Some(Arc::from("<entry>")),
+                    );
+                    continue;
+                }
                 // Handle runtime module loading
                 // Determine the binding name (alias or imported item name)
                 let binding_name = match &use_stmt.target {
@@ -1698,12 +1823,33 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 // Group import: use module.{Item1, Item2}
                                 // Only add the specified items to env
                                 if let Value::Dict(exports) = &value {
+                                    // The entry's own import: bind each named item to its declaring
+                                    // module under `<entry>`, the owner a call from the entry resolves
+                                    // through (`use m.{Name}` of an enum several modules declare,
+                                    // or of a class an already-loaded module's enum shares the
+                                    // name with).
+                                    let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
+                                    let bind_entry = |local: &str, source_name: &str, imported: &Value| {
+                                        let binds = match imported {
+                                            Value::EnumType { .. } => true,
+                                            Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
+                                            _ => false,
+                                        };
+                                        if let (Some(owner), true) = (&source_owner, binds) {
+                                            crate::interpreter::record_owner_binding(
+                                                Arc::from("<entry>"),
+                                                local.to_owned(),
+                                                (Arc::clone(owner), source_name.to_owned()),
+                                            );
+                                        }
+                                    };
                                     for item_target in items {
                                         let item_name = match item_target {
                                             ImportTarget::Single(name) => name.clone(),
                                             ImportTarget::Aliased { name, alias } => {
                                                 // Import with alias: {Item as alias}
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
+                                                    bind_entry(alias, name, &export_value);
                                                     if let Value::Function { def, .. } = &export_value {
                                                         functions.insert(alias.clone(), Arc::clone(def));
                                                     }
@@ -1718,6 +1864,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => continue, // Nested groups not supported
                                         };
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
+                                            bind_entry(&item_name, &item_name, &export_value);
                                             if let Value::Function { def, .. } = &export_value {
                                                 functions.insert(item_name.clone(), Arc::clone(def));
                                             }

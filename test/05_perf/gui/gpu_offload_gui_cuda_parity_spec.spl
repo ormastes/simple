@@ -1,0 +1,73 @@
+# Fixed: doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, gui, engine2d, cuda, gpu_offload
+"""CUDA (cuda, cuda_vulkan) GUI content parity.
+
+Holds the GUI settings-form scene on the cuda and cuda_vulkan lanes to 0 px
+against software, on the one-shot producer and the retained
+`GuiContentEngineCache` engine, with `device_readback` provenance. Regression
+guard for a defect where the theme producer gave CUDA targets no glass
+capability (`_theme_draw_ir_cpu_glass`), so the window surface painted a flat
+fill 7764 px off the oracle while the frame still reported a clean device
+readback.
+
+Run: `bin/simple test test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+val W: i32 = 152
+val H: i32 = 84
+
+fn scene_session() -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ])))
+    session.dispatch(UIEvent.Resize(W, H))
+    session
+
+describe "CUDA GUI content parity":
+    it "renders the GUI scene on cuda and cuda_vulkan with 0 px against software":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        val oracle = gui_session_content_frame_on_backend(
+            scene_session(), "1", "", 0, 0, W, H, 1, 1, [], "software")
+        for lane in ["cuda", "cuda_vulkan"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[lane] gui {lane}: not exercised (probe not initialized)"
+            else:
+                step("One-shot producer")
+                val one = gui_session_content_frame_on_backend(
+                    scene_session(), "1", "", 0, 0, W, H, 1, 1, [], lane)
+                expect(one.readback.source).to_equal("device_readback")
+                expect(one.gpu_fallback_reason).to_equal("")
+                val one_mismatch = gpu_perf_count_mismatches(one.frame.pixels, oracle.frame.pixels)
+                step("Retained per-window engine, two frames")
+                var cache = GuiContentEngineCache.empty()
+                val _f1 = cache.render_selected(scene_session(), "1", "", 0, 0, W, H, 1, 1, [], lane)
+                val f2 = cache.render_selected(scene_session(), "1", "", 0, 0, W, H, 1, 1, [], lane)
+                expect(_f1.readback.source).to_equal("device_readback")
+                expect(_f1.gpu_fallback_reason).to_equal("")
+                expect(f2.readback.source).to_equal("device_readback")
+                expect(f2.gpu_fallback_reason).to_equal("")
+                expect(cache.engines_created).to_equal(1)
+                cache.release_all()
+                val retained_mismatch = gpu_perf_count_mismatches(f2.frame.pixels, oracle.frame.pixels)
+                print "[lane] gui {lane}: exercised oneshot_mismatches={one_mismatch} retained_mismatches={retained_mismatch}"
+                expect(one_mismatch).to_equal(0)
+                expect(retained_mismatch).to_equal(0)
+        reset_wm_chrome_theme()

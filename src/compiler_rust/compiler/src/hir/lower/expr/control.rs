@@ -7,9 +7,13 @@ use simple_parser::{self as ast, ast::Mutability, ast::Pattern, Expr, MatchArm};
 use std::collections::HashSet;
 
 use crate::hir::lower::context::FunctionContext;
-use crate::hir::lower::error::LowerResult;
+use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
 use crate::hir::lower::lowerer::Lowerer;
 use crate::hir::types::*;
+
+// `Lowerer::join_class` codes of the two classes numeric promotion joins.
+const JOIN_INT: u8 = 1;
+const JOIN_FLOAT: u8 = 2;
 
 fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
@@ -45,7 +49,7 @@ fn hir_arm_is_bottom(expr: &HirExpr) -> bool {
 /// Its default element/key type is not evidence about the join type, so a
 /// concrete sibling must win (same rule `lower_if` applies to `[]`).
 /// Bottom arms (`return`, NIL) are ignored; at least one arm must be weak.
-fn hir_value_is_weak_empty(expr: &HirExpr) -> bool {
+pub(super) fn hir_value_is_weak_empty(expr: &HirExpr) -> bool {
     weak_expr(expr) == Some(true)
 }
 
@@ -59,6 +63,10 @@ fn weak_expr(expr: &HirExpr) -> Option<bool> {
         HirExprKind::Dict(pairs) => Some(pairs.is_empty()),
         HirExprKind::Block(stmts) => weak_stmts(stmts),
         HirExprKind::LetIn { body, .. } => weak_expr(body),
+        // `Some([])` is as weak as `[]`: the Option wrapper adds no element evidence.
+        HirExprKind::Call { func, args } if args.len() == 1 && matches!(&func.kind, HirExprKind::Global(n) if n == "Some") => {
+            weak_expr(&args[0])
+        }
         HirExprKind::If {
             then_branch,
             else_branch: Some(else_branch),
@@ -85,6 +93,88 @@ fn join_weak(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     match (a, b) {
         (None, other) | (other, None) => other,
         (Some(x), Some(y)) => Some(x && y),
+    }
+}
+
+/// Some(true) when the weak literal reached through `Some(..)`/blocks/ifs is a `{}`, Some(false)
+/// for `[]`.
+fn weak_literal_is_dict(expr: &HirExpr) -> Option<bool> {
+    match &expr.kind {
+        HirExprKind::Array(_) => Some(false),
+        HirExprKind::Dict(_) => Some(true),
+        HirExprKind::Call { func, args } if args.len() == 1 && matches!(&func.kind, HirExprKind::Global(n) if n == "Some") => {
+            weak_literal_is_dict(&args[0])
+        }
+        HirExprKind::LetIn { body, .. } => weak_literal_is_dict(body),
+        HirExprKind::Block(stmts) => match stmts.last() {
+            Some(HirStmt::Expr(e)) => weak_literal_is_dict(e),
+            _ => None,
+        },
+        HirExprKind::If { then_branch, else_branch: Some(else_branch), .. } => {
+            weak_literal_is_dict(then_branch).or_else(|| weak_literal_is_dict(else_branch))
+        }
+        _ => None,
+    }
+}
+
+/// An arm with no value for `Lowerer::join_value_arms` to judge: bottom, or a
+/// block that ends in a statement (`continue`, `break`, an assignment, a
+/// statement `if`) instead of an expression.
+fn hir_arm_yields_no_value(expr: &HirExpr) -> bool {
+    if hir_arm_is_bottom(expr) {
+        return true;
+    }
+    match &expr.kind {
+        HirExprKind::Block(stmts) => !matches!(stmts.last(), Some(HirStmt::Expr(tail)) if !hir_arm_yields_no_value(tail)),
+        HirExprKind::LetIn { body, .. } => hir_arm_yields_no_value(body),
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => hir_arm_yields_no_value(then_branch) && hir_arm_yields_no_value(else_branch),
+        _ => false,
+    }
+}
+
+/// Nesting depth down to which an array literal holds only empty literals
+/// (`[]` = 1, `[[]]` and `[[], []]` = 2): below it the literal's default element
+/// type is not evidence. `None` for anything else.
+fn hir_hollow_literal_depth(expr: &HirExpr) -> Option<usize> {
+    match &expr.kind {
+        HirExprKind::Array(items) => {
+            let mut depth = usize::MAX;
+            for item in items {
+                depth = depth.min(hir_hollow_literal_depth(item)?);
+            }
+            Some(if items.is_empty() { 1 } else { depth + 1 })
+        }
+        HirExprKind::Block(stmts) => match stmts.last() {
+            Some(HirStmt::Expr(tail)) => hir_hollow_literal_depth(tail),
+            _ => None,
+        },
+        HirExprKind::LetIn { body, .. } => hir_hollow_literal_depth(body),
+        // A match arm chain: every value arm must be hollow; bottom arms are ignored.
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => match (hir_arm_is_bottom(then_branch), hir_arm_is_bottom(else_branch)) {
+            (true, true) => None,
+            (true, false) => hir_hollow_literal_depth(else_branch),
+            (false, true) => hir_hollow_literal_depth(then_branch),
+            (false, false) => Some(hir_hollow_literal_depth(then_branch)?.min(hir_hollow_literal_depth(else_branch)?)),
+        },
+        _ => None,
+    }
+}
+
+/// The value of `expr` comes from an `if`/`else` or `match` join.
+fn hir_is_value_join(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::If { else_branch: Some(_), .. } => true,
+        HirExprKind::LetIn { body, .. } => hir_is_value_join(body),
+        HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Expr(tail)) if hir_is_value_join(tail)),
+        _ => false,
     }
 }
 
@@ -138,6 +228,10 @@ fn hir_tail_if_value_type(stmts: &[HirStmt]) -> Option<TypeId> {
 fn ast_expr_tail_is_array_repeat(expr: &Expr) -> bool {
     match expr {
         Expr::ArrayRepeat { .. } => true,
+        // `Some([x; 0])` keeps the repeat evidence through the Option wrapper.
+        Expr::Call { callee, args, .. } if args.len() == 1 && matches!(callee.as_ref(), Expr::Identifier(n) if n == "Some") => {
+            ast_expr_tail_is_array_repeat(&args[0].value)
+        }
         Expr::DoBlock(stmts) => ast_stmts_tail_is_array_repeat(stmts),
         Expr::If {
             then_branch,
@@ -279,6 +373,19 @@ impl Lowerer {
         }
     }
 
+    /// Payload type of an `Option` enum (only `Option`, never `Result`).
+    pub(crate) fn option_enum_payload(&self, ty: TypeId) -> Option<TypeId> {
+        match self.module.types.get(ty) {
+            Some(HirType::Enum { name, variants, .. }) if name == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, payload)| payload.as_ref())
+                .and_then(|fields| fields.first())
+                .copied(),
+            _ => None,
+        }
+    }
+
     pub(super) fn result_like_payload_type(&self, ty: TypeId) -> Option<TypeId> {
         match self.module.types.get(ty) {
             Some(HirType::Enum { name, variants, .. }) if name == "Result" => {
@@ -307,11 +414,194 @@ impl Lowerer {
     /// Both types are arrays, or both are dicts: only then may a weak empty
     /// literal defer to its sibling (an unrelated aggregate keeps the default).
     fn same_collection_kind(&self, a: TypeId, b: TypeId) -> bool {
+        // Option vs Option (or the ANY-typed `Some([])` vs an Option): compare payloads.
+        // Only Option enums are looked through, never Result.
+        match (self.option_enum_payload(a), self.option_enum_payload(b)) {
+            (Some(pa), Some(pb)) => return self.same_collection_kind(pa, pb),
+            _ => {}
+        }
         matches!(
             (self.module.types.get(a), self.module.types.get(b)),
             (Some(HirType::Array { .. } | HirType::Any), Some(HirType::Array { .. }))
                 | (Some(HirType::Dict { .. } | HirType::Any), Some(HirType::Dict { .. }))
         )
+    }
+
+    /// `same_collection_kind` for a weak arm `weak` of type `a`. An erased (ANY) `Some([])` /
+    /// `Some({})` carries its kind only in the literal, so derive array-vs-dict from it and
+    /// require the sibling Option payload to match.
+    fn weak_arm_matches_sibling(&self, weak: &HirExpr, a: TypeId, b: TypeId) -> bool {
+        if a == TypeId::ANY {
+            if let Some(payload) = self.option_enum_payload(b) {
+                return match weak_literal_is_dict(weak) {
+                    Some(true) => matches!(self.module.types.get(payload), Some(HirType::Dict { .. })),
+                    Some(false) => matches!(self.module.types.get(payload), Some(HirType::Array { .. })),
+                    None => false,
+                };
+            }
+        }
+        self.same_collection_kind(a, b)
+    }
+
+    /// Representation class of an arm type the value join can judge, or
+    /// `None` for one it leaves alone (ANY, struct, enum, Option, tuple, a
+    /// suffix-guessed method result): there the seed's typing is not
+    /// authoritative, see `validate_declared_return_type`.
+    fn join_class(&self, ty: TypeId) -> Option<u8> {
+        if self.suffix_guessed_return_types.contains(&ty) {
+            return None;
+        }
+        match self.module.types.get(ty)? {
+            HirType::Bool => Some(0),
+            HirType::Int { .. } => Some(JOIN_INT),
+            HirType::Float { .. } if self.guessed_float_in_function.get() => None,
+            HirType::Float { .. } => Some(JOIN_FLOAT),
+            HirType::String => Some(3),
+            HirType::Array { .. } => Some(4),
+            HirType::Dict { .. } => Some(5),
+            _ => None,
+        }
+    }
+
+    /// Two judged types that cannot share one slot: different classes, or
+    /// arrays whose element types disagree (`[f64]` vs `[i64]`). `hollow` is
+    /// the depth below which one side is only empty literals
+    /// (`hir_hollow_literal_depth`): nothing is compared past it.
+    fn join_types_disagree(&self, a: TypeId, b: TypeId, hollow: Option<usize>) -> bool {
+        if hollow == Some(0) {
+            return false;
+        }
+        let (Some(ca), Some(cb)) = (self.join_class(a), self.join_class(b)) else {
+            return false;
+        };
+        match (self.module.types.get(a), self.module.types.get(b)) {
+            (Some(HirType::Array { element: ea, .. }), Some(HirType::Array { element: eb, .. })) => {
+                self.join_types_disagree(*ea, *eb, hollow.map(|d| d - 1))
+            }
+            _ => ca != cb,
+        }
+    }
+
+    fn join_type_name(&self, ty: TypeId) -> String {
+        match self.module.types.get(ty) {
+            Some(HirType::Bool) => "bool".to_string(),
+            Some(HirType::String) => "text".to_string(),
+            Some(HirType::Float { bits }) => format!("f{bits}"),
+            Some(HirType::Int { bits, signedness }) => {
+                format!("{}{bits}", if matches!(signedness, Signedness::Unsigned) { "u" } else { "i" })
+            }
+            Some(HirType::Array { element, .. }) => format!("[{}]", self.join_type_name(*element)),
+            Some(HirType::Dict { key, value }) => {
+                format!("Dict<{}, {}>", self.join_type_name(*key), self.join_type_name(*value))
+            }
+            _ => "_".to_string(),
+        }
+    }
+
+    /// A float-typed `if`/`match` join stored into an integer slot (annotated
+    /// binding, assignment target, struct field). The int -> float promotion
+    /// of `join_value_arms` must never reach an int slot silently.
+    pub(in crate::hir::lower) fn reject_float_join_for_int_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if hir_is_value_join(value) {
+            self.reject_float_for_int_slot(expected, value, slot)?;
+        }
+        Ok(())
+    }
+
+    /// Typed join of two value-position `if`/`match` arms. The first concrete
+    /// arm's type used to win and the sibling was read through it as garbage
+    /// (`1` vs `"a"`, `{}` vs `5`, `[f64]` vs `[i64]`).
+    ///
+    /// - int vs float: the language's implicit int -> float widening (same
+    ///   rule as mixed arithmetic); the int arm is converted and the join is
+    ///   the float type. A float join stored into an int slot is E1003
+    ///   (`reject_float_join_for_int_slot`, index, argument, return).
+    /// - any other disagreement is a compile-time type error in safe code.
+    ///   Only `unsafe` code and functions of a script entry file (`.shs` /
+    ///   `.sscript`, see `set_entry_script_mode`) keep the untyped join.
+    ///
+    /// Bottom arms, weak empty literals against the same collection kind and
+    /// types `join_class` does not judge are left to the existing rules.
+    /// `labels` name the two arms in the message.
+    fn join_value_arms(
+        &self,
+        then_arm: &mut HirExpr,
+        else_arm: &mut HirExpr,
+        ty: &mut TypeId,
+        labels: (&str, &str),
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        if hir_arm_yields_no_value(then_arm) || hir_arm_yields_no_value(else_arm) {
+            return Ok(());
+        }
+        // A dict literal is a dict whatever (dynamic) type the seed gave it.
+        let class = |arm: &HirExpr| match arm.kind {
+            HirExprKind::Dict(_) => Some(5),
+            _ => self.join_class(arm.ty),
+        };
+        let (Some(a), Some(b)) = (class(then_arm), class(else_arm)) else {
+            return Ok(());
+        };
+        if (a == JOIN_INT && b == JOIN_FLOAT) || (a == JOIN_FLOAT && b == JOIN_INT) {
+            let (int_arm, target) = if a == JOIN_INT { (then_arm, else_arm.ty) } else { (else_arm, then_arm.ty) };
+            let value = std::mem::replace(
+                int_arm,
+                HirExpr {
+                    kind: HirExprKind::Nil,
+                    ty: TypeId::NIL,
+                },
+            );
+            *int_arm = HirExpr {
+                kind: HirExprKind::Cast {
+                    expr: Box::new(value),
+                    target,
+                },
+                ty: target,
+            };
+            *ty = target;
+            return Ok(());
+        }
+        let both_concrete = hir_value_is_concrete(then_arm) && hir_value_is_concrete(else_arm);
+        let (then_hollow, else_hollow) = (hir_hollow_literal_depth(then_arm), hir_hollow_literal_depth(else_arm));
+        let hollow = [then_hollow, else_hollow].into_iter().flatten().min();
+        let disagree = a != b || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow));
+        // A nested hollow then-arm (`[[]]`) defers to its concrete sibling, as a
+        // plain `[]` already does in the callers.
+        if !disagree && a == b && then_hollow.is_some_and(|d| d > 1) && else_hollow.is_none() {
+            *ty = else_arm.ty;
+        }
+        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
+        if !disagree || ctx.unsafe_depth > 0 || script_fn {
+            return Ok(());
+        }
+        let mut site = format!("`{}`", self.current_function_name.as_deref().unwrap_or("<module>"));
+        if let Some(line) = self.current_function_line {
+            site.push_str(&format!(" (fn at line {line}"));
+            if let Some(owner) = self.current_function_owner.as_deref() {
+                site.push_str(&format!(" of {}", owner.trim_start_matches(r"\\?\")));
+            }
+            site.push(')');
+        }
+        let name = |arm: &HirExpr| match arm.kind {
+            HirExprKind::Array(ref items) if items.is_empty() => "[]".to_string(),
+            HirExprKind::Dict(_) if self.join_class(arm.ty).is_none() => "Dict".to_string(),
+            _ => self.join_type_name(arm.ty),
+        };
+        let msg = format!(
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: value arms disagree in {site}: {} is `{}` but {} is `{}`; \
+             give every arm one type (convert explicitly, or wrap the alternatives in an enum) -- \
+             only `unsafe` code or a script may mix arm types",
+            labels.0,
+            name(then_arm),
+            labels.1,
+            name(else_arm)
+        );
+        Err(LowerError::Unsupported(msg))
     }
 
     /// Lower an if expression to HIR
@@ -367,7 +657,7 @@ impl Lowerer {
             if hir_value_is_weak_empty(&then_hir)
                 && hir_value_is_concrete(other)
                 && other.ty != TypeId::ANY
-                && self.same_collection_kind(then_hir.ty, other.ty)
+                && self.weak_arm_matches_sibling(&then_hir, then_hir.ty, other.ty)
                 && !ast_expr_tail_is_array_repeat(then_branch)
             {
                 ty = other.ty;
@@ -402,6 +692,10 @@ impl Lowerer {
                     ty = slice_ty;
                 }
             }
+        }
+        self.reject_uninferred_join(&then_hir, else_hir.as_deref(), ctx)?;
+        if let Some(other) = else_hir.as_mut() {
+            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
         }
 
         Ok(HirExpr {
@@ -466,8 +760,8 @@ impl Lowerer {
         let binding_stmts = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
 
         let then_hir = self.lower_expr(then_branch, ctx)?;
-        let ty = then_hir.ty;
-        let then_hir = if binding_stmts.is_empty() {
+        let mut ty = then_hir.ty;
+        let mut then_hir = if binding_stmts.is_empty() {
             then_hir
         } else {
             let mut stmts = binding_stmts;
@@ -482,11 +776,14 @@ impl Lowerer {
         // indices already baked into the HIR remain valid.
         self.restore_match_bindings(previous_bindings, ctx);
 
-        let else_hir = if let Some(eb) = else_branch {
+        let mut else_hir = if let Some(eb) = else_branch {
             Some(Box::new(self.lower_expr(eb, ctx)?))
         } else {
             None
         };
+        if let Some(other) = else_hir.as_mut() {
+            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+        }
 
         let if_expr = HirExpr {
             kind: HirExprKind::If {
@@ -604,8 +901,15 @@ impl Lowerer {
         let body_hir = Box::new(body_result?);
         let body_ty = body_hir.ty;
 
-        // Restore context; lambda-local variables must not leak to the outer function.
-        ctx.locals.truncate(saved_locals_len);
+        // Restore the name mapping; lambda-local variables must not leak to
+        // the outer function by name. Their SLOTS stay in the table, so every
+        // lambda local keeps a function-wide index of its own: truncating here
+        // handed the same indices to the parent's later locals and to sibling
+        // or nested lambdas, and MIR allocated its own slots (the `for`
+        // counter) at the table's end, on top of a lambda local. A `for` in a
+        // lambda stored each element into its counter.
+        // doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+        ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
         ctx.local_map = saved_local_map;
 
         Ok(HirExpr {
@@ -734,8 +1038,9 @@ impl Lowerer {
         self.lower_match_with(subject, arms, "expression", ctx)
     }
 
-    /// `form` is `"expression"` or `"statement"` and only names the match form
-    /// in the no-arm-matched panic: a match used as a statement (value
+    /// `form` is `"expression"` or `"statement"`. It names the match form in the
+    /// no-arm-matched panic, and only the expression form has its arms joined
+    /// (`join_value_arms`). A match used as a statement (value
     /// discarded) fails closed exactly like a value-position one (owner
     /// decision 2026-11-14,
     /// doc/08_tracking/bug/match_statement_no_arm_silent_noop_2026-11-14.md).
@@ -748,6 +1053,7 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower the subject once and store in a local variable to avoid re-evaluation
         let subject_hir = self.lower_subject_for_patterns(subject, arms.iter().map(|a| &a.pattern), false, ctx)?;
+        self.reject_uninferred(&subject_hir, "a match subject", ctx)?;
         let subject_ty = subject_hir.ty;
 
         // Create a temporary local to hold the subject value
@@ -757,7 +1063,7 @@ impl Lowerer {
 
         // Build the chain of If-Else expressions from the arms
         let exhaust_msg = match_exhausted_message(form, arms.first().map(|a| ("first arm", a.span.line)));
-        let if_chain = self.lower_match_arms(subject_idx, subject_ty, arms, &exhaust_msg, ctx)?;
+        let if_chain = self.lower_match_arms(subject_idx, subject_ty, arms, &exhaust_msg, form == "expression", ctx)?;
         let result_ty = if_chain.ty;
 
         // Wrap in LetIn to store the subject before evaluating the if-else chain
@@ -778,6 +1084,7 @@ impl Lowerer {
         subject_ty: TypeId,
         arms: &[MatchArm],
         exhaust_msg: &str,
+        value_position: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         if arms.is_empty() {
@@ -818,7 +1125,7 @@ impl Lowerer {
         // Lower the arm body with bindings in scope
         let then_branch = self.lower_match_arm_body(&arm.body, ctx)?;
         let then_ty = then_branch.ty;
-        let then_branch = if binding_stmts.is_empty() {
+        let mut then_branch = if binding_stmts.is_empty() {
             then_branch
         } else {
             // Prepend the binding initializations, preserving the arm value as
@@ -837,7 +1144,8 @@ impl Lowerer {
         self.restore_match_bindings(previous_bindings, ctx);
 
         // Recursively build the else branch from remaining arms
-        let else_branch = self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, ctx)?;
+        let mut else_branch =
+            self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, value_position, ctx)?;
         // Class 5: a BOTTOM arm — a return-only arm, a bare `nil`, or
         // `panic(...)` (which lowers to `rt_panic` typed `TypeId::NIL`) —
         // does not contribute a value to the match join. Using its type as
@@ -853,9 +1161,19 @@ impl Lowerer {
             && hir_value_is_weak_empty(&then_branch)
             && hir_value_is_concrete(&else_branch)
             && else_branch.ty != TypeId::ANY
-            && self.same_collection_kind(then_ty, else_branch.ty)
+            && self.weak_arm_matches_sibling(&then_branch, then_ty, else_branch.ty)
             && !ast_stmts_tail_is_array_repeat(&arm.body.statements);
-        let result_ty = if then_is_bottom || then_is_weak_vs_concrete { else_branch.ty } else { then_ty };
+        self.reject_uninferred_join(&then_branch, Some(&else_branch), ctx)?;
+        let mut result_ty = if then_is_bottom || then_is_weak_vs_concrete { else_branch.ty } else { then_ty };
+        // A statement-form match discards its value: its arms are not joined.
+        if value_position {
+            let then_label = format!("the arm at line {}", arm.span.line);
+            let rest_label = match remaining_arms.first() {
+                Some(next) => format!("the arm(s) from line {}", next.span.line),
+                None => "the fall-through".to_string(),
+            };
+            self.join_value_arms(&mut then_branch, &mut else_branch, &mut result_ty, (&then_label, &rest_label), ctx)?;
+        }
 
         Ok(HirExpr {
             kind: HirExprKind::If {
@@ -898,6 +1216,33 @@ impl Lowerer {
                 // never true for an absent `text?` (rt_string_eq(nil, nil) == 0),
                 // so the arm silently never matched.
                 if matches!(lit_hir.kind, HirExprKind::Nil) {
+                    if subject_ty == TypeId::ANY {
+                        return Ok(self.erased_none_arm_condition(&subject_ref));
+                    }
+                    // A typed `Q?` holding a user `Q.None`: `case nil:` is read
+                    // by the payload variant's name, exactly like `case None:`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
+                    }
+                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                        None,
+                        "nil",
+                        self.module.types.get(subject_ty),
+                        "expression form",
+                        crate::hir::lower::option_pattern_shape_diag::DiagLocation {
+                            file: self.current_file.as_deref(),
+                            function: self.current_function_name.as_deref(),
+                            line: self.current_pattern_span.map(|(line, _)| line),
+                            column: self.current_pattern_span.map(|(_, column)| column),
+                        },
+                    )?;
                     return Ok(HirExpr {
                         kind: HirExprKind::BuiltinCall {
                             name: "rt_is_none".to_string(),
@@ -995,11 +1340,13 @@ impl Lowerer {
                 })
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
-                // Warn-only, DEFAULT OFF. Expression-form twin of the statement
-                // check in hir/lower/stmt_lowering.rs; reached for
+                // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
+                // Expression-form twin of the statement check in
+                // hir/lower/stmt_lowering.rs; reached for
                 // `val x = match subj: case Some(v)`. See
                 // hir/lower/option_pattern_shape_diag.rs.
-                crate::hir::lower::option_pattern_shape_diag::report_if_never_option(
+                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                    Some(pattern_enum.as_str()),
                     variant,
                     self.module.types.get(subject_ty),
                     "expression form",
@@ -1058,6 +1405,24 @@ impl Lowerer {
 
                 // Special handling for None - check both nil and enum None
                 if variant == "None" && !subject_enum_owns_variant {
+                    // An untyped subject can hold a user enum's own `None`.
+                    if subject_ty == TypeId::ANY && matches!(pattern_enum.as_str(), "_" | "Option") {
+                        return Ok(self.erased_none_arm_condition(&subject_ref));
+                    }
+                    // A typed `Q?` holding a user `Q.None`: the interpreter's
+                    // bare `None` arm matches the payload variant by NAME, so
+                    // the arm needs the stamp-aware `rt_is_none_variant`, not
+                    // the nil-sentinel-only `rt_is_none`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
+                    }
                     return Ok(HirExpr {
                         kind: HirExprKind::BuiltinCall {
                             name: "rt_is_none".to_string(),
@@ -1083,6 +1448,7 @@ impl Lowerer {
                 // FIELD half is not, and returning a bare `Bool(true)` here discarded
                 // `payload` outright. See `class_pattern_condition`.
                 let is_class_pattern = !subject_enum_owns_variant
+                    && !self.is_enum_variant_for_pattern(pattern_enum, variant, subject_ty)
                     && self.module.types.lookup(variant.as_str()).map_or(false, |tid| {
                         matches!(self.module.types.get(tid), Some(HirType::Struct { .. }))
                     });
@@ -1206,6 +1572,76 @@ impl Lowerer {
         })
     }
 
+    /// Peel `HirType::Pointer` wrappers (`T?`, `&T`, etc.) from a pattern slot
+    /// type so enum/struct/sequence disambiguation sees the underlying type.
+    /// True when one of the layers `unwrap_slot_type_id` strips from `ty` is
+    /// a source Optional (`T?`), so a value of that type may be nil.
+    pub(crate) fn slot_type_is_optional(&self, mut ty: TypeId) -> bool {
+        for _ in 0..4 {
+            if self.module.types.optional_inner(ty).is_some() {
+                return true;
+            }
+            match self.module.types.get(ty) {
+                Some(HirType::Pointer { inner, .. }) => ty = *inner,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn unwrap_slot_type_id(&self, mut ty: TypeId) -> TypeId {
+        for _ in 0..4 {
+            match self.module.types.get(ty) {
+                Some(HirType::Pointer { inner, .. }) => ty = *inner,
+                _ => break,
+            }
+        }
+        ty
+    }
+
+    /// True if any enum declared in `global_enum_defs` or `module.types`
+    /// defines a variant named `variant` (enum wins over struct on collision
+    /// when the slot type is unknown/ANY, matching `stmt_lowering.rs` and the
+    /// self-hosted `.spl` `not enum_variant_names.has(variant)` guard).
+    pub(crate) fn is_known_enum_variant_name(&self, variant: &str) -> bool {
+        self.global_enum_defs
+            .as_ref()
+            .is_some_and(|defs| defs.values().any(|vs| vs.iter().any(|(v, _)| v == variant)))
+            || self.module.types.iter().any(|(_, ty)| {
+                matches!(ty, HirType::Enum { variants, .. }
+                    if variants.iter().any(|(v, _)| v == variant))
+            })
+    }
+
+    /// Context-aware enum-variant vs positional-struct disambiguator for a
+    /// `Pattern::Enum { name, variant, .. }` sitting at a slot of type `slot_ty`.
+    ///
+    /// Single source of truth across pattern condition and binding lowering:
+    /// - A qualified pattern (`enum_name != "_" && !enum_name.is_empty()`, e.g.
+    ///   `HirExprKind.Block(lb)`) is always an enum variant, never a positional
+    ///   struct pattern, even when another module declares `struct Block`.
+    /// - When `slot_ty` (unwrapping `Pointer` for `T?`/refs) is a known
+    ///   `HirType::Enum`, an unqualified `Block(lb)` matches that enum's
+    ///   variant, never an unrelated struct.
+    /// - When `slot_ty` is a known `HirType::Struct`, an unqualified
+    ///   `Point(x, y)` is a positional struct pattern.
+    /// - When both `enum_name` is unqualified and `slot_ty` is unknown/ANY,
+    ///   enum wins on collision (`is_known_enum_variant_name(variant)`), so
+    ///   condition and binding lowering agree and closure type degradation
+    ///   cannot misclassify an enum variant as a colliding struct.
+    pub(crate) fn is_enum_variant_for_pattern(&self, enum_name: &str, variant: &str, slot_ty: TypeId) -> bool {
+        if !enum_name.is_empty() && enum_name != "_" {
+            return true;
+        }
+        let resolved_ty = self.unwrap_slot_type_id(slot_ty);
+        match self.module.types.get(resolved_ty) {
+            Some(HirType::Enum { .. }) => return true,
+            Some(HirType::Struct { .. }) => return false,
+            _ => {}
+        }
+        self.is_known_enum_variant_name(variant)
+    }
+
     /// Is `variant` the BUILTIN optional's `Some`/`None` (nil-boxing `T?`
     /// representation), rather than a variant of a user-declared enum?
     /// A user enum may name its variants `Some`/`None`; only the generic
@@ -1223,11 +1659,14 @@ impl Lowerer {
     }
 
     /// Bare-name runtime id of each user enum declaring a `Some` or `None`
-    /// variant, with its `Some` discriminant when it has one. Such values are
-    /// not the raw form of an optional, so a bare `Some` arm over an untyped
-    /// subject only matches them through their own `Some` variant. Cached per
-    /// type-registry size: it is consulted for every erased `Some` arm.
-    pub(crate) fn user_option_shaped_enums(&mut self) -> std::sync::Arc<Vec<(i64, Option<i64>)>> {
+    /// variant, with its `Some` discriminant when it has one and whether it
+    /// declares `None`.
+    /// Such values are not the raw form of an optional, so a bare `Some` arm
+    /// over an untyped subject only matches them through their own `Some`
+    /// variant, and a bare `None` arm also matches their own `None`. Cached
+    /// per type-registry size: it is consulted for every erased `Some`/`None`
+    /// arm.
+    pub(crate) fn user_option_shaped_enums(&mut self) -> std::sync::Arc<Vec<(i64, Option<i64>, bool)>> {
         let count = self.module.types.type_count();
         if let Some((at, cached)) = &self.user_option_shaped_cache {
             if *at == count {
@@ -1235,7 +1674,7 @@ impl Lowerer {
             }
         }
         let builtin_global_option = self.global_option_is_builtin();
-        let mut out: Vec<(i64, Option<i64>)> = Vec::new();
+        let mut out: Vec<(i64, Option<i64>, bool)> = Vec::new();
         for (tid, ty) in self.module.types.iter() {
             let HirType::Enum {
                 name,
@@ -1254,14 +1693,14 @@ impl Lowerer {
                 continue;
             }
             let id = i64::from(crate::codegen::shared::enum_runtime_type_id(name));
-            if out.iter().any(|(seen, _)| *seen == id) {
+            if out.iter().any(|(seen, _, _)| *seen == id) {
                 continue;
             }
             let some_disc = variants
                 .iter()
                 .any(|(v, _)| v == "Some")
                 .then(|| self.owner_variant_discriminant(tid, Some(name.as_str()), "Some", "hir user Some arm"));
-            out.push((id, some_disc));
+            out.push((id, some_disc, variants.iter().any(|(v, _)| v == "None")));
         }
         // Enums seen only through the project-wide table count too.
         if let Some(defs) = self.global_enum_defs.as_ref() {
@@ -1272,7 +1711,7 @@ impl Lowerer {
                     continue;
                 }
                 let id = i64::from(crate::codegen::shared::enum_runtime_type_id(name));
-                if out.iter().any(|(seen, _)| *seen == id) {
+                if out.iter().any(|(seen, _, _)| *seen == id) {
                     continue;
                 }
                 let owner = self.module.types.lookup(name).unwrap_or(TypeId::ANY);
@@ -1280,7 +1719,7 @@ impl Lowerer {
                     .iter()
                     .any(|(v, _)| v == "Some")
                     .then(|| self.owner_variant_discriminant(owner, Some(name.as_str()), "Some", "hir user Some arm"));
-                out.push((id, some_disc));
+                out.push((id, some_disc, variants.iter().any(|(v, _)| v == "None")));
             }
         }
         let out = std::sync::Arc::new(out);
@@ -1380,7 +1819,7 @@ impl Lowerer {
             ty: TypeId::BOOL,
         };
         let mut all_ok: Option<HirExpr> = None;
-        for &(enum_id, some_disc) in shaped.iter() {
+        for &(enum_id, some_disc, _) in shaped.iter() {
             // Not this enum (the value's own discriminant under E's identity
             // fails), or it is E's `Some` variant.
             let not_e = HirExpr {
@@ -1450,7 +1889,7 @@ impl Lowerer {
         let shaped = self.user_option_shaped_enums();
         let mut chain = unwrap.clone();
         let mut any_some_owner = false;
-        for &(enum_id, some_disc) in shaped.iter() {
+        for &(enum_id, some_disc, _) in shaped.iter() {
             let Some(d) = some_disc else {
                 continue;
             };
@@ -1482,10 +1921,55 @@ impl Lowerer {
         }
         // A user `enum Option` shares id 1 with the builtin on the JIT lane,
         // so the id split cannot skip its payload read.
-        if shaped.iter().any(|&(enum_id, _)| enum_id < 2) {
+        if shaped.iter().any(|&(enum_id, _, _)| enum_id < 2) {
             return chain;
         }
         Self::erased_enum_id_split(subject, ctx, payload_ty, unwrap, chain)
+    }
+
+    /// Arm test for a bare `None` over an untyped subject. The interpreter
+    /// matches nil, the builtin `None`, and any enum value whose own variant is
+    /// named `None`; `rt_is_none` knows only the first two. A user variant
+    /// named `None` is stamped at construction (`enum_constructor_symbol` ->
+    /// `rt_enum_new_none`), so `rt_is_none_variant` answers all three in one
+    /// call with no knowledge of the enum; `Result` and other variants carry no
+    /// stamp. A module that sees no `None`-declaring user enum keeps the plain
+    /// `rt_is_none`.
+    /// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+    pub(crate) fn erased_none_arm_condition(&mut self, subject: &HirExpr) -> HirExpr {
+        let shaped = self.user_option_shaped_enums();
+        let user_none = shaped.iter().any(|&(enum_id, _, has_none)| enum_id >= 2 && has_none);
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: if user_none { "rt_is_none_variant" } else { "rt_is_none" }.to_string(),
+                args: vec![subject.clone()],
+            },
+            ty: TypeId::BOOL,
+        }
+    }
+
+    /// `true` when `subject_ty` is an optional (`T?` Pointer form, or the
+    /// explicit generic `Option<T>` form) whose payload type is a USER enum
+    /// declaring a variant named `None`. For such a subject the interpreter
+    /// reads flat `None` / `nil` / `Some` arms by the payload's own variant
+    /// NAME: a present `Q.None` takes the `None` arm while staying present
+    /// for `.?` / `??` / `if val`. The typed-optional arm probes therefore
+    /// need the stamp-aware `rt_is_none_variant`, not the nil-sentinel-only
+    /// `rt_is_none`. Payloads that are not user enums (or declare no `None`)
+    /// can hold no stamped value, so they keep the cheap probe.
+    /// seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+    pub(crate) fn optional_payload_declares_none(&self, subject_ty: TypeId) -> bool {
+        let inner = self
+            .optional_enum_payload_inner(subject_ty)
+            .or_else(|| self.module.types.optional_inner(subject_ty));
+        let Some(inner) = inner else {
+            return false;
+        };
+        matches!(
+            self.module.types.get(inner),
+            Some(HirType::Enum { name, variants, .. })
+                if name != "Option" && variants.iter().any(|(n, _)| n == "None")
+        )
     }
 
     /// Arm test for a top-level builtin-optional `case Some(p):`: presence
@@ -1533,6 +2017,34 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
+        // A typed `Q?` whose payload enum declares `None`: the interpreter
+        // reads the flat `Some` arm by the payload variant's name too, so a
+        // present `Q.None` must NOT match `Some(...)` (nil-sentinel presence
+        // alone routed it to the `Some` arm).
+        // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+        if self.optional_payload_declares_none(subject_ty) {
+            let not_user_none = HirExpr {
+                kind: HirExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_is_none_variant".to_string(),
+                            args: vec![subject_ref.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    }),
+                },
+                ty: TypeId::BOOL,
+            };
+            presence = HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(presence),
+                    right: Box::new(not_user_none),
+                },
+                ty: TypeId::BOOL,
+            };
+        }
         // An untyped subject can hold a user enum that declares `Some`/`None`
         // itself; the interpreter matches such a value only through its own
         // `Some` variant, so `Opt.Nope` must not take the arm.
@@ -1884,7 +2396,16 @@ impl Lowerer {
                 // path below, became irrefutable, and `Ok(nil)` took the
                 // `Ok(Some(c))` arm with `c` unbound.
                 // Bug: doc/08_tracking/bug/native_enum_nil_payload_pattern_2026_10_11.md
-                if self.is_builtin_optional_variant_name(variant) {
+                // `is_builtin_optional_variant_name` is a MODULE-wide name test:
+                // any user enum in the flattened module declaring a `None`/`Some`
+                // variant turns it false, and a `Result<Struct?, E>`'s `Ok(None)`
+                // then fell to the discriminant test below, which is false on the
+                // raw-nil form (match exhausted). The slot's own static type
+                // decides first: a builtin-`Option` slot is always presence/absence.
+                // Bug: doc/08_tracking/bug/native_build_jit_nested_option_result_match_exhausted_2026-11-27.md
+                if self.is_builtin_optional_variant_name(variant)
+                    || ((variant == "Some" || variant == "None") && self.slot_is_builtin_option(slot_ty))
+                {
                     let probe = if variant == "None" { "rt_is_none" } else { "rt_is_some" };
                     let presence = HirExpr {
                         kind: HirExprKind::BuiltinCall {
@@ -1909,7 +2430,7 @@ impl Lowerer {
                         },
                     });
                 }
-                if !self.is_real_enum_variant_name(variant) {
+                if !self.is_enum_variant_for_pattern(name, variant, slot_ty) {
                     let fields = payload.as_ref()?;
                     let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
                     return self.struct_fields_condition(slot, variant, &positional, ctx);
@@ -1922,7 +2443,7 @@ impl Lowerer {
                         args: vec![
                             slot.clone(),
                             HirExpr {
-                                kind: HirExprKind::Integer(self.enum_runtime_id_for_pattern(name, variant)),
+                                kind: HirExprKind::Integer(self.enum_runtime_id_for_slot_pattern(slot_ty, name, variant)),
                                 ty: TypeId::I64,
                             },
                             HirExpr {
@@ -2084,39 +2605,236 @@ impl Lowerer {
         is_array: bool,
         ctx: &mut FunctionContext,
     ) -> Option<HirExpr> {
-        let slots = Self::sequence_element_slots(slot, patterns, is_array)?;
+        let opt_inner = self.optional_enum_payload_inner(seq_ty);
+        let is_optional = self.slot_type_is_optional(seq_ty) || opt_inner.is_some();
+        let resolved_seq_ty = opt_inner
+            .map(|t| self.unwrap_slot_type_id(t))
+            .unwrap_or_else(|| self.unwrap_slot_type_id(seq_ty));
+        let effective_slot = if is_optional || resolved_seq_ty == TypeId::ANY {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![slot.clone()],
+                },
+                ty: resolved_seq_ty,
+            }
+        } else {
+            slot.clone()
+        };
+        let slots = Self::sequence_element_slots(&effective_slot, patterns, is_array)?;
         // Tuple slots are only ever leading positions (a tuple rest with
         // trailing elements has no addressable form, see
         // `sequence_element_slots`), so slot `i` is tuple element `i`.
         let element_ty = |i: usize| -> TypeId {
-            match self.module.types.get(seq_ty) {
+            match self.module.types.get(resolved_seq_ty) {
                 Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
+                Some(HirType::LabeledTuple(fields)) if !is_array => {
+                    fields.get(i).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY)
+                }
                 Some(HirType::Array { element, .. }) if is_array => *element,
                 _ => TypeId::ANY,
             }
         };
         let slot_types: Vec<TypeId> = (0..slots.len()).map(element_ty).collect();
 
-        let mut combined: Option<HirExpr> = None;
-        if is_array {
-            let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
-            let (op, want) = if has_rest {
-                (BinOp::GtEq, (patterns.len() - 1) as i64)
-            } else {
-                (BinOp::Eq, patterns.len() as i64)
-            };
-            combined = Some(HirExpr {
-                kind: HirExprKind::Binary {
-                    op,
-                    left: Box::new(Self::array_len_expr(slot)),
-                    right: Box::new(Self::seq_i64_const(want)),
-                },
+        // A sequence pattern matches a sequence of its own length. The test
+        // leads the condition, so a pattern of the wrong length never reads
+        // an element. Without it a tuple pattern longer than the tuple read
+        // past its end: the element came back nil and the arm was taken with
+        // nil bindings (`case (a, b, c)` on a 2-tuple printed "three"), and
+        // once that read is an error the program stopped where the
+        // interpreter takes the next arm.
+        //
+        // The subject need not be a sequence at all (`case (0, y)` on `5`,
+        // the nested `(0, b)` of `((0, b), c)` on `(1, 2)`). A subject
+        // declared as a raw scalar cannot match and is never handed to a
+        // length reader, which would take its raw word for a handle. Any
+        // other subject not declared as the sequence is asked through the
+        // type-checked reader `rt_tuple_len` (-1 for a non-tuple) for a tuple
+        // pattern; `rt_array_len` is inlined
+        // unchecked by the JIT and faults on a non-heap value, so an array
+        // pattern rules those out first.
+        // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+        let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+        let fixed = patterns.len() - usize::from(has_rest);
+        let declared = self.module.types.get(resolved_seq_ty);
+        if matches!(
+            resolved_seq_ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::STRING
+        ) {
+            return Some(HirExpr {
+                kind: HirExprKind::Bool(false),
                 ty: TypeId::BOOL,
             });
         }
+        let op = if has_rest { BinOp::GtEq } else { BinOp::Eq };
+        let len_test = |reader: &str| HirExpr {
+            kind: HirExprKind::Binary {
+                op,
+                left: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: reader.to_string(),
+                        args: vec![effective_slot.clone()],
+                    },
+                    ty: TypeId::I64,
+                }),
+                right: Box::new(Self::seq_i64_const(fixed as i64)),
+            },
+            ty: TypeId::BOOL,
+        };
+        let mut combined: Option<HirExpr> = if is_array {
+            if matches!(declared, Some(HirType::Array { .. })) {
+                // Declared an array: the inlined reader, as before.
+                Some(len_test("rt_array_len"))
+            } else {
+                // Not declared an array: only an array matches. A heap
+                // value of another type (text, dict, tuple, object, enum,
+                // closure) has its own word at the length's offset, which
+                // the inlined `rt_array_len` would take for a length, and nil
+                // or a scalar is no pointer at all. `rt_value_is_array` (one
+                // validated header check, Rust and C runtimes) rules both
+                // out before the reader runs. `rt_array_len_safe` cannot
+                // replace the pair: it answers 0 for every non-array, so `[]`
+                // would match them all.
+                let is_array = HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_value_is_array".to_string(),
+                        args: vec![effective_slot.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                };
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(is_array),
+                        right: Box::new(len_test("rt_array_len")),
+                    },
+                    ty: TypeId::BOOL,
+                })
+            }
+        } else {
+            let declared_arity = match declared {
+                Some(HirType::Tuple(types)) => Some(types.len()),
+                Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
+                _ => None,
+            };
+            // A subject declared as a tuple of this arity needs no test, and
+            // one declared as an array never matches. Otherwise only a
+            // runtime tuple of this arity matches, as on the interpreter
+            // (`match_sequence_pattern` takes `Value::Tuple` only): a
+            // length-2 array used to match `case (a, b)` through an
+            // `rt_array_len_safe` alternative. `rt_tuple_len` is -1 for an
+            // array on the Rust runtime, but the C runtime keeps a tuple as an
+            // array flagged TUPLE and answers the length of any array, so the
+            // length is followed by `not rt_value_is_array` (false for a
+            // flagged tuple in C, for every tuple in Rust).
+            // doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 11)
+            if declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed }) {
+                None
+            } else if matches!(declared, Some(HirType::Array { .. })) {
+                return Some(HirExpr {
+                    kind: HirExprKind::Bool(false),
+                    ty: TypeId::BOOL,
+                });
+            } else {
+                let not_array = HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_value_is_array".to_string(),
+                                args: vec![effective_slot.clone()],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(len_test("rt_tuple_len")),
+                        right: Box::new(not_array),
+                    },
+                    ty: TypeId::BOOL,
+                })
+            }
+        };
 
-        for ((elem_expr, sub), elem_ty) in slots.iter().zip(slot_types) {
-            let Some(test) = self.subpattern_condition_typed(elem_expr, elem_ty, sub, ctx) else {
+        // A subject declared `T?` / `Option<T>` (or `any`) over an array or a
+        // tuple may be nil OR a boxed `Option::Some(...)` / `Option::None`.
+        // Guard presence with `rt_is_some(slot)` first (and `not rt_value_is_nil`
+        // on the unwrapped value for declared optionals, rejecting `Some(nil)`),
+        // while `effective_slot` above unwraps `Option::Some` for the length
+        // and element checks. A plain array or tuple subject lowers as before.
+        if (is_optional
+            && matches!(
+                declared,
+                Some(HirType::Array { .. } | HirType::Tuple(_) | HirType::LabeledTuple(_))
+            ))
+            || resolved_seq_ty == TypeId::ANY
+        {
+            let is_some = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![slot.clone()],
+                },
+                ty: TypeId::BOOL,
+            };
+            let guard = if is_optional {
+                let not_nil = HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_value_is_nil".to_string(),
+                                args: vec![effective_slot.clone()],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(is_some),
+                        right: Box::new(not_nil),
+                    },
+                    ty: TypeId::BOOL,
+                }
+            } else {
+                is_some
+            };
+            combined = Some(match combined {
+                None => guard,
+                Some(test) => HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(guard),
+                        right: Box::new(test),
+                    },
+                    ty: TypeId::BOOL,
+                },
+            });
+        }
+
+        for ((mut elem_expr, sub), elem_ty) in slots.into_iter().zip(slot_types) {
+            if elem_ty != TypeId::ANY {
+                elem_expr.ty = elem_ty;
+            }
+            let Some(test) = self.subpattern_condition_typed(&elem_expr, elem_ty, sub, ctx) else {
                 continue;
             };
             combined = Some(match combined {
@@ -2449,12 +3167,52 @@ impl Lowerer {
         }
     }
 
+    /// Is a slot of type `ty` an optional (`T?`) in nil-boxed form? True for the
+    /// builtin generic `Option<T>` enum (not a user enum named `Option`) and for
+    /// a source-declared `T?` (`optional_inner`; a genuine pointer never gets
+    /// Optional semantics). `rt_is_none` checks the enum id, so `T` may itself
+    /// be an enum that owns a `None`/`Some` variant.
+    pub(crate) fn slot_is_builtin_option(&self, ty: TypeId) -> bool {
+        match self.module.types.get(ty) {
+            Some(HirType::Enum { name, variants, generic_params, .. }) => {
+                name == "Option"
+                    && !generic_params.is_empty()
+                    && variants.len() == 2
+                    && variants.iter().any(|(n, p)| n == "Some" && p.is_some())
+                    && variants.iter().any(|(n, p)| n == "None" && p.is_none())
+            }
+            Some(HirType::Pointer { .. }) => self.module.types.optional_inner(ty).is_some(),
+            _ => false,
+        }
+    }
+
     /// Stable runtime identity for a statically known enum. Zero keeps the
     /// legacy discriminant-only lane for erased or unresolved user values.
     pub(crate) fn enum_runtime_id_for_type(&self, subject_ty: TypeId) -> i64 {
         match self.module.types.get(subject_ty) {
             Some(HirType::Enum { name, .. }) => i64::from(crate::codegen::shared::enum_runtime_type_id(name)),
             _ => 0,
+        }
+    }
+
+    /// Enum id for a pattern nested in a payload slot. The slot's static
+    /// type wins when it is an enum declaring the variant: a co-compiled
+    /// enum is registered under its flattened owner name
+    /// (`__spl_flat_<module>__JsValue`) and values carry that id, while the
+    /// pattern spells the bare name, whose hash matches no such value
+    /// (bug seed_jit_nested_enum_pattern_miss_2026-12-01).
+    fn enum_runtime_id_for_slot_pattern(&self, slot_ty: TypeId, enum_name: &str, variant_name: &str) -> i64 {
+        match self.module.types.get(slot_ty) {
+            Some(HirType::Enum { name, variants, .. })
+                if variants.iter().any(|(v, _)| v == variant_name)
+                    && (enum_name.is_empty()
+                        || enum_name == "_"
+                        || name == enum_name
+                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{enum_name}")))) =>
+            {
+                self.enum_runtime_id_for_type(slot_ty)
+            }
+            _ => self.enum_runtime_id_for_pattern(enum_name, variant_name),
         }
     }
 
@@ -2590,12 +3348,19 @@ impl Lowerer {
                 bindings.push((name.clone(), expected_ty));
             }
             Pattern::Tuple(patterns) => {
-                // For tuples, try to get element types from expected type
-                let resolved_ty = self.module.types.get(expected_ty);
-                let element_types = if let Some(HirType::Tuple(types)) = resolved_ty {
-                    Some(types.clone())
-                } else {
-                    None
+                // For tuples, unwrap any optional layer (`T?` / `Option<T>`)
+                // and look up element types from the inner Tuple / LabeledTuple.
+                let unwrapped_ty = self
+                    .optional_enum_payload_inner(expected_ty)
+                    .map(|t| self.unwrap_slot_type_id(t))
+                    .unwrap_or_else(|| self.unwrap_slot_type_id(expected_ty));
+                let resolved_ty = self.module.types.get(unwrapped_ty);
+                let element_types = match resolved_ty {
+                    Some(HirType::Tuple(types)) => Some(types.clone()),
+                    Some(HirType::LabeledTuple(fields)) => {
+                        Some(fields.iter().map(|(_, ty)| *ty).collect())
+                    }
+                    _ => None,
                 };
 
                 for (i, p) in patterns.iter().enumerate() {
@@ -2634,8 +3399,12 @@ impl Lowerer {
                     let field_types = self
                         .get_enum_variant_field_types_with_hint(enum_name, variant_name, expected_ty)
                         .or_else(|| {
-                            self.struct_field_list(variant_name)
-                                .map(|fields| fields.into_iter().map(|(_, ty)| ty).collect())
+                            if self.is_enum_variant_for_pattern(enum_name, variant_name, expected_ty) {
+                                None
+                            } else {
+                                self.struct_field_list(variant_name)
+                                    .map(|fields| fields.into_iter().map(|(_, ty)| ty).collect())
+                            }
                         });
 
                     for (i, p) in patterns.iter().enumerate() {
@@ -2673,12 +3442,14 @@ impl Lowerer {
                 }
             }
             Pattern::Array(patterns) => {
-                // Resolve the declared element type when the subject is a known
-                // array, so the `Let` emitted by `bind_sequence` carries a
-                // concrete type instead of ANY. An ANY-typed binding makes MIR
-                // pick generic boxing and can surface an i64 element as a
-                // misformatted value at use sites.
-                let element_ty = match self.module.types.get(expected_ty) {
+                // Resolve the declared element type (unwrapping `T?` / `Option<T>`)
+                // when the subject is a known array, so the `Let` emitted by
+                // `bind_sequence` carries a concrete type instead of ANY.
+                let unwrapped_ty = self
+                    .optional_enum_payload_inner(expected_ty)
+                    .map(|t| self.unwrap_slot_type_id(t))
+                    .unwrap_or_else(|| self.unwrap_slot_type_id(expected_ty));
+                let element_ty = match self.module.types.get(unwrapped_ty) {
                     Some(HirType::Array { element, .. }) => *element,
                     _ => TypeId::ANY,
                 };
@@ -4161,18 +4932,9 @@ impl Lowerer {
                     } else {
                         TypeId::ANY
                     };
-                    let present = HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_unwrap_or_self".to_string(),
-                            args: vec![inner_hir.clone()],
-                        },
-                        ty: payload_ty,
-                    };
-                    return if propagate_absence {
-                        Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx))
-                    } else {
-                        Ok(present)
-                    };
+                    // `!` (no propagation) takes the same nil/None test and
+                    // stops with a runtime error where `?` returns early.
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, propagate_absence));
                 }
 
                 // Same defect class, class/struct pointee (case B of the
@@ -4215,18 +4977,7 @@ impl Lowerer {
                     // real object reference — and every non-Option user enum —
                     // untouched, so the class/enum identity this branch exists
                     // to preserve is preserved.
-                    let present = HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_unwrap_or_self".to_string(),
-                            args: vec![inner_hir.clone()],
-                        },
-                        ty: pointee,
-                    };
-                    return if propagate_absence {
-                        Ok(self.lower_option_try_branch(inner_hir, subject_ty, pointee, ctx))
-                    } else {
-                        Ok(present)
-                    };
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, pointee, ctx, propagate_absence));
                 }
 
                 // Every other nullable pointee (`[T]?`, `{K: V}?`, tuple?, ...)
@@ -4247,7 +4998,7 @@ impl Lowerer {
                         | Some(HirType::LabeledTuple(_)) => pointee,
                         _ => TypeId::ANY,
                     };
-                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx));
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, true));
                 }
             }
         }
@@ -4279,15 +5030,29 @@ impl Lowerer {
             let unwrap_dyn = HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_unwrap_or_self".to_string(),
-                    args: vec![subject_ref],
+                    args: vec![subject_ref.clone()],
                 },
                 ty: payload_ty,
+            };
+            let is_none = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_none".to_string(),
+                    args: vec![subject_ref],
+                },
+                ty: TypeId::BOOL,
             };
             return Ok(HirExpr {
                 kind: HirExprKind::LetIn {
                     local_idx: subject_idx,
                     value: Box::new(inner_hir),
-                    body: Box::new(unwrap_dyn),
+                    body: Box::new(HirExpr {
+                        kind: HirExprKind::If {
+                            condition: Box::new(is_none),
+                            then_branch: Box::new(Self::force_unwrap_failed()),
+                            else_branch: Some(Box::new(unwrap_dyn)),
+                        },
+                        ty: payload_ty,
+                    }),
                 },
                 ty: payload_ty,
             });
@@ -4397,8 +5162,21 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }
-        } else {
+        } else if propagate_absence {
             err_or_payload
+        } else {
+            // `!`: nil, `None` and `Err` are a runtime error, as in the
+            // interpreter (`interpreter/expr.rs` Expr::ForceUnwrap). This used
+            // to take the `?` branch above: an `Err` returned early from the
+            // enclosing function and a `None` continued with a nil payload.
+            HirExpr {
+                kind: HirExprKind::If {
+                    condition: Box::new(is_absent),
+                    then_branch: Box::new(Self::force_unwrap_failed()),
+                    else_branch: Some(Box::new(unwrap_ok)),
+                },
+                ty: payload_ty,
+            }
         };
 
         Ok(HirExpr {
@@ -4411,12 +5189,31 @@ impl Lowerer {
         })
     }
 
+    /// The diverging arm of a failed `!`: reports through `rt_panic`, the
+    /// symbol a user `panic(msg)` lowers to on every lane, and exits 1.
+    /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+    fn force_unwrap_failed() -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_panic".to_string(),
+                args: vec![HirExpr {
+                    kind: HirExprKind::String("force unwrap failed: expected Some or Ok".to_string()),
+                    ty: TypeId::STRING,
+                }],
+            },
+            ty: TypeId::ANY,
+        }
+    }
+
+    /// `subject?` / `subject!` on a nullable (non-enum) subject: an absent
+    /// value returns early (`propagate_absence`) or is a runtime error (`!`).
     fn lower_option_try_branch(
         &mut self,
         value: HirExpr,
         subject_ty: TypeId,
         payload_ty: TypeId,
         ctx: &mut FunctionContext,
+        propagate_absence: bool,
     ) -> HirExpr {
         let subject_idx = ctx.locals.len();
         ctx.add_local("$try_option_subject".to_string(), subject_ty, Mutability::Immutable);
@@ -4431,9 +5228,13 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
-        let early_return = HirExpr {
-            kind: HirExprKind::Block(vec![HirStmt::Return(Some(subject_ref))]),
-            ty: payload_ty,
+        let absent = if propagate_absence {
+            HirExpr {
+                kind: HirExprKind::Block(vec![HirStmt::Return(Some(subject_ref))]),
+                ty: payload_ty,
+            }
+        } else {
+            Self::force_unwrap_failed()
         };
         let present = HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -4452,7 +5253,7 @@ impl Lowerer {
                 body: Box::new(HirExpr {
                     kind: HirExprKind::If {
                         condition: Box::new(is_none),
-                        then_branch: Box::new(early_return),
+                        then_branch: Box::new(absent),
                         else_branch: Some(Box::new(present)),
                     },
                     ty: payload_ty,

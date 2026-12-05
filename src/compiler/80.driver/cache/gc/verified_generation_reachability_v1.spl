@@ -7,6 +7,7 @@
 # a typed closure result is useful error evidence only.
 
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.common.cache.canonical_identity.{canonical_identity_text_le}
 use compiler.common.cache_contract.generation_manifest_v1.{
     GenerationManifestV1, generation_manifest_decode_v1}
 use compiler.common.cache_contract.physical_tld_v1.{
@@ -137,25 +138,56 @@ fn _append_root_unique_v1(roots: [VerifiedGenerationRootV1],
     out
 
 fn _roots_sorted_v1(values: [VerifiedGenerationRootV1]) -> [VerifiedGenerationRootV1]:
-    var out = values
-    var index: i64 = 1
-    while index < out.len():
-        val current = out[index]
-        var position = index
-        while position > 0 and _root_key_v1(current) < _root_key_v1(out[position - 1]):
-            out[position] = out[position - 1]
-            position = position - 1
-        out[position] = current
-        index = index + 1
+    val n = values.len()
+    if n < 2:
+        return values
+    var keys: [text] = []
+    var order: [i64] = []
+    var scratch: [i64] = []
+    var i = 0
+    while i < n:
+        keys.push(_root_key_v1(values[i]))
+        order.push(i)
+        scratch.push(i)
+        i = i + 1
+    var width = 1
+    while width < n:
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n: mid = n
+            var right = left + width + width
+            if right > n: right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or canonical_identity_text_le(keys[order[a]], keys[order[b]])):
+                    scratch[k] = order[a]
+                    a = a + 1
+                else:
+                    scratch[k] = order[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = order
+        order = scratch
+        scratch = swapped
+        width = width + width
+    var out: [VerifiedGenerationRootV1] = []
+    for idx in order:
+        out.push(values[idx])
     out
 
 fn _pin_snapshot_canonical_v1(epoch: i64,
         roots: [VerifiedGenerationRootV1]) -> text:
-    var canonical = "simple.verified-generation.pin-snapshot.v1\n" +
+    var parts: [text] = [
+        "simple.verified-generation.pin-snapshot.v1\n",
         epoch.to_string() + "\n"
+    ]
     for root in roots:
-        canonical = canonical + _root_key_v1(root) + "\n"
-    canonical
+        parts.push(_root_key_v1(root) + "\n")
+    parts.join("")
 
 pub fn verified_generation_pin_snapshot_v1(
     epoch: i64,
@@ -227,10 +259,10 @@ fn _durable_receipt_valid_v1(receipt: VerifiedGenerationDurableBindingV1) -> boo
         _digest_valid_v1(receipt.projection_digest)
 
 fn _closure_canonical_v1(closure: [VerifiedCasTypedIdentityV1]) -> text:
-    var canonical = "simple.verified-cas.typed-closure.v1\n"
+    var parts: [text] = ["simple.verified-cas.typed-closure.v1\n"]
     for identity in closure:
-        canonical = canonical + _identity_key_v1(identity) + "\n"
-    canonical
+        parts.push(_identity_key_v1(identity) + "\n")
+    parts.join("")
 
 fn _receipt_canonical_v1(receipt: VerifiedCasClosureReceiptV1) -> text:
     "simple.verified-cas.closure-receipt.v1\u0000" +

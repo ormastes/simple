@@ -1,0 +1,37 @@
+#!/bin/sh
+# Build the spl_metal SFFI / Metal GPU provider cdylib on macOS and stage it
+# at build/sffi/libspl_metal.dylib.
+#
+# Consumed in two ways:
+#   1. Directly via spl_dlopen + spl_wffi_call_i64* from metal_sffi.spl /
+#      metal_ptr.spl / backend_metal_runtime_ops.spl (zero link-time rt_metal_*
+#      symbol requirements in native-build).
+#   2. As a dynamic GPU provider via SIMPLE_METAL_PROVIDER_PATH=build/sffi/libspl_metal.dylib
+#      with runtime_dynload.c.
+set -eu
+
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+if [ "$(host_os)" != macos ]; then
+  echo "[build_spl_metal] skipping: Metal provider requires macOS (Darwin)"
+  exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SRC="$REPO_ROOT/src/runtime/spl_metal/spl_metal.m"
+OUT_DIR="$REPO_ROOT/build/sffi"
+DST="$OUT_DIR/libspl_metal.dylib"
+CC_BIN="${CC:-clang}"
+
+mkdir -p "$OUT_DIR"
+echo "[build_spl_metal] compiling $SRC -> $DST"
+"$CC_BIN" -shared -fPIC -fobjc-arc -O2 -Wall -Wextra \
+  -framework Metal -framework Foundation -framework QuartzCore \
+  "$SRC" -o "$DST.new"
+
+install_name_tool -id "@rpath/libspl_metal.dylib" "$DST.new"
+codesign -f -s - "$DST.new" >/dev/null 2>&1 || true
+codesign --verify "$DST.new"
+mv "$DST.new" "$DST"
+echo "[build_spl_metal] staged: $DST"

@@ -1,0 +1,169 @@
+"""
+## Purpose and audience
+Purpose: Pin where a right- or center-aligned line with `letter-spacing` or
+`word-spacing` starts its pen against Chrome 159. Chrome aligns the line by
+its exact width, spacing included (letter-spacing after every character, the
+last one too; word-spacing after each space), rounded up to a LayoutUnit
+(1/64 px); a centred line takes half the LayoutUnit slack, floored. The
+engine took the Chrome pen only for unspaced lines and anchored a spaced one
+at its whole-px width (`_html_draw_ir_aligned_pen_milli`).
+
+8 px Liberation Sans, `color:#111827`, a 96 px wide div. Per-glyph `Range`
+rects in Chrome 159:
+
+| page | Chrome `A` x | width Chrome aligns |
+|------|--------------|---------------------|
+| `ABC`, `letter-spacing:1.3px`, right | 75.640625 | ceil64(16.453125 + 3.9) = 20.359375 |
+| same, center | 37.8125 | floor64(75.640625 / 2) |
+| `A B C`, `word-spacing:1.7px`, right | 72.578125 | ceil64(20.015625 + 3.4) = 23.421875 |
+| same, center | 36.28125 | floor64(72.578125 / 2) |
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --window-size=400,300`, `--force-device-scale-factor` 1 and
+4, a 96x32 crop of each page).
+
+Mismatching px (> 8 levels per channel) against the capture, base -> fix:
+
+| page | k=1 | k=4 |
+|------|-----|-----|
+| letter-spacing right | 91 -> 0 | 718 -> 341 |
+| letter-spacing center | 54 -> 0 | 634 -> 295 |
+| word-spacing right | 90 -> 20 | 766 -> 291 |
+| word-spacing center | 90 -> 0 | 691 -> 333 |
+
+The left-aligned letter-spaced `ABC` floor is 25 / 325 and the unspaced
+right-aligned `A B C` is 20 / 234, so what is left is glyph coverage.
+
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-LIB-GC-ASYNC-MUT-001 - a right/center-aligned spaced line starts at Chrome 159's LayoutUnit pen.
+"""
+# @tag: unit, browser_engine, text, engine2d, chrome159
+# Tracks: doc/08_tracking/bug/db/web_render_rtl_run_pen_phase_residual_2026-11-28.sdn
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+
+fn _page(style: text, content: text, attrs: text = "") -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; " + style + " }</style></head><body><div class='label'" + attrs + ">" + content + "</div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(style: text, content: text, k: i32, attrs: text = "") -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page(style, content, attrs), 96, 32).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page(style, content, attrs), 96, 32, k)
+
+val LSR: text = "text-align: right; letter-spacing: 1.3px;"
+val LSC: text = "text-align: center; letter-spacing: 1.3px;"
+val WSR: text = "text-align: right; word-spacing: 1.7px;"
+val WSC: text = "text-align: center; word-spacing: 1.7px;"
+
+describe "aligned line with letter/word-spacing: pen against Chrome 159":
+    it "AC-1: letter-spacing right ABC at 1x starts at 75.64":
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(LSR, "ABC", 1)
+        expect(px.len()).to_equal(96 * 32)
+        step("(78,1) 795863, (79,2) 6aa1d6, (89,2) f7d3a0, (90,5) 626eae")
+        expect(_near(px, 96, 78, 1, 0x795863u32)).to_equal(true)
+        expect(_near(px, 96, 79, 2, 0x6aa1d6u32)).to_equal(true)
+        expect(_near(px, 96, 89, 2, 0xf7d3a0u32)).to_equal(true)
+        expect(_near(px, 96, 90, 5, 0x626eaeu32)).to_equal(true)
+
+    it "AC-2: letter-spacing right ABC at 4x starts at device 302.56":
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(LSR, "ABC", 4)
+        expect(px.len()).to_equal(384 * 128)
+        step("(302,28) f7d3a0, (307,27) 8fc5ea, (309,28) 3d75bb, (312,9) 361827")
+        expect(_near(px, 384, 302, 28, 0xf7d3a0u32)).to_equal(true)
+        expect(_near(px, 384, 307, 27, 0x8fc5eau32)).to_equal(true)
+        expect(_near(px, 384, 309, 28, 0x3d75bbu32)).to_equal(true)
+        expect(_near(px, 384, 312, 9, 0x361827u32)).to_equal(true)
+
+    it "AC-3: letter-spacing center ABC starts at 37.81 (1x and 4x)":
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(LSC, "ABC", 1)
+        step("1x (40,1) 795863, (41,2) 6aa1d6, (42,3) d9f7ff")
+        expect(_near(px1, 96, 40, 1, 0x795863u32)).to_equal(true)
+        expect(_near(px1, 96, 41, 2, 0x6aa1d6u32)).to_equal(true)
+        expect(_near(px1, 96, 42, 3, 0xd9f7ffu32)).to_equal(true)
+        val px4 = _render(LSC, "ABC", 4)
+        step("4x (151,28) e1a86a, (155,23) c37d48, (158,28) 62a8dd, (161,8) 451f27")
+        expect(_near(px4, 384, 151, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 155, 23, 0xc37d48u32)).to_equal(true)
+        expect(_near(px4, 384, 158, 28, 0x62a8ddu32)).to_equal(true)
+        expect(_near(px4, 384, 161, 8, 0x451f27u32)).to_equal(true)
+
+    it "AC-4: word-spacing right A B C starts at 72.58 (1x and 4x)":
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(WSR, "A B C", 1)
+        step("1x (72,6) f7e2c2, (76,2) 8fccf1, (82,1) 96604f, (85,3) 8f6e8c")
+        expect(_near(px1, 96, 72, 6, 0xf7e2c2u32)).to_equal(true)
+        expect(_near(px1, 96, 76, 2, 0x8fccf1u32)).to_equal(true)
+        expect(_near(px1, 96, 82, 1, 0x96604fu32)).to_equal(true)
+        expect(_near(px1, 96, 85, 3, 0x8f6e8cu32)).to_equal(true)
+        val px4 = _render(WSR, "A B C", 4)
+        step("4x (290,28) e1a86a, (295,27) bce2f1, (297,15) b4673b, (299,9) d2924f")
+        expect(_near(px4, 384, 290, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 295, 27, 0xbce2f1u32)).to_equal(true)
+        expect(_near(px4, 384, 297, 15, 0xb4673bu32)).to_equal(true)
+        expect(_near(px4, 384, 299, 9, 0xd2924fu32)).to_equal(true)
+
+    it "AC-5: word-spacing center A B C starts at 36.28 (1x and 4x)":
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(WSC, "A B C", 1)
+        step("1x (59,1) bce9ff")
+        expect(_near(px1, 96, 59, 1, 0xbce9ffu32)).to_equal(true)
+        val px4 = _render(WSC, "A B C", 4)
+        step("4x (156,8) 111827, (161,20) 111827, (182,28) 9e603b, (184,15) f7cc8c")
+        expect(_near(px4, 384, 156, 8, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 161, 20, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 182, 28, 0x9e603bu32)).to_equal(true)
+        expect(_near(px4, 384, 184, 15, 0xf7cc8cu32)).to_equal(true)
+
+    it "AC-6: dir=rtl letter-spacing ABC (start) ends at the box like right (1x and 4x)":
+        # Chrome 159: dir="rtl", letter-spacing:1.3px, A at 75.640625 -- the
+        # same pen as ltr right. Mismatch px vs Chrome, release 16af389b28d
+        # (attribute ignored) -> dir fix: 170 / 1257 -> 0 / 341.
+        if not file_exists(SANS):
+            skip("text_align_spacing_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render("letter-spacing: 1.3px;", "ABC", 1, " dir='rtl'")
+        step("1x (89,2) f7d3a0, (90,5) 626eae")
+        expect(_near(px1, 96, 89, 2, 0xf7d3a0u32)).to_equal(true)
+        expect(_near(px1, 96, 90, 5, 0x626eaeu32)).to_equal(true)
+        val px4 = _render("letter-spacing: 1.3px;", "ABC", 4, " dir='rtl'")
+        step("4x (302,28) f7d3a0, (307,27) 8fc5ea, (309,28) 3d75bb")
+        expect(_near(px4, 384, 302, 28, 0xf7d3a0u32)).to_equal(true)
+        expect(_near(px4, 384, 307, 27, 0x8fc5eau32)).to_equal(true)
+        expect(_near(px4, 384, 309, 28, 0x3d75bbu32)).to_equal(true)

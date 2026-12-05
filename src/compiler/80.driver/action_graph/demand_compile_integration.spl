@@ -33,6 +33,7 @@ use compiler.driver.perf.demand_compile_counters.{
     demand_compile_counter_now_ns_v1,
     demand_compile_counters_empty_v1
 }
+use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 
 struct DemandCompileExecutionV1:
     valid: bool
@@ -123,12 +124,11 @@ fn demand_compile_begin_v1(
     val graph = PersistedBuildGraphV1(
         persisted_graph_digest_v1(provisional), "",
         identity.snapshot_revision, actions)
-    val budgets: [BuildPoolBudgetV1] = [
-        BuildPoolBudgetV1(BuildActionPoolV1.io, 8, foreground_budget.memory_bytes),
-        BuildPoolBudgetV1(BuildActionPoolV1.semantic, 4, foreground_budget.memory_bytes),
-        BuildPoolBudgetV1(BuildActionPoolV1.mir, 1, foreground_budget.memory_bytes),
-        BuildPoolBudgetV1(BuildActionPoolV1.cranelift, 1, foreground_budget.memory_bytes),
-        BuildPoolBudgetV1(BuildActionPoolV1.llvm, 1, foreground_budget.memory_bytes)]
+    val host_cpus = match cpu_count_checked():
+        case Ok(count): count
+        case Err(_): 1
+    val budgets = demand_compile_pool_budgets_v1(
+        host_cpus, foreground_budget.memory_bytes)
     _ = demand_compile_counter_add_phase_v1(
         &mut counters, "action-graph", started_ns)
     DemandCompileExecutionV1(
@@ -300,8 +300,23 @@ fn demand_compile_complete_scc_outputs_v1(
         return DemandCompileSccCompletionV1(owned, true, "ok")
     DemandCompileSccCompletionV1(owned, false, "publication-rejected")
 
+# reason: integer CPU and memory budget sizing helper for action-graph pools
+@allow(primitive_api)
+pub fn demand_compile_pool_budgets_v1(cpus: i64, memory_bytes: i64) -> [BuildPoolBudgetV1]:
+    val worker_cap = if cpus > 1: cpus else: 1
+    val io_cap = if worker_cap * 2 > 8: worker_cap * 2 else: 8
+    val semantic_cap = if worker_cap > 4: worker_cap else: 4
+    [
+        BuildPoolBudgetV1(BuildActionPoolV1.io, io_cap, memory_bytes),
+        BuildPoolBudgetV1(BuildActionPoolV1.semantic, semantic_cap, memory_bytes),
+        BuildPoolBudgetV1(BuildActionPoolV1.mir, worker_cap, memory_bytes),
+        BuildPoolBudgetV1(BuildActionPoolV1.cranelift, worker_cap, memory_bytes),
+        BuildPoolBudgetV1(BuildActionPoolV1.llvm, worker_cap, memory_bytes)
+    ]
+
 export DemandCompileExecutionV1, DemandCompileCompletionV1
 export DemandCompileFinalizeV1, DemandCompileSccCompletionV1
+export demand_compile_pool_budgets_v1
 export demand_archive_action_id_v1, demand_source_action_id_v1
 export demand_compile_begin_v1, demand_compile_complete_action_v1
 export demand_compile_bind_mir_admission_v1

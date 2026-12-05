@@ -11,6 +11,15 @@ fn native_trait_qualified_owner(symbol: HirSymbol) -> text:
     if module_name == "": return ""
     "{module_name}::{symbol.name}"
 
+fn native_trait_array_size_key(size: i64?) -> text:
+    """Length segment of an array signature key: "?" for a dynamic array.
+    Never interpolate the Option itself: compiled Simple prints its transport
+    word, and a literal `None` payload (flat nil) and a `None` from a typed
+    local (heap handle, e.g. a decoded provider declaration) print differently."""
+    if size.is_none(): return "?"
+    val length: i64 = size ?? 0
+    "{length}"
+
 impl MirLowering:
     fn native_trait_signature_type_key(type_: HirType) -> text:
         match type_.kind:
@@ -61,7 +70,7 @@ impl MirLowering:
                 if left == "" or right == "": "" else: "result[" + left + "][" + right + "]"
             case HirTypeKind.Array(inner, size):
                 val child = self.native_trait_signature_type_key(inner)
-                if child == "": "" else: "array[{size}][" + child + "]"
+                if child == "": "" else: "array[" + native_trait_array_size_key(size) + "][" + child + "]"
             case HirTypeKind.Ptr(inner, mutable):
                 val child = self.native_trait_signature_type_key(inner)
                 if child == "": "" else: "pointer:{mutable}[" + child + "]"
@@ -142,11 +151,34 @@ impl MirLowering:
         ""
 
     fn native_trait_layout_index(owner: text) -> i64:
+        if self.native_trait_layout_indices.contains(owner):
+            val idx: i64 = self.native_trait_layout_indices[owner]
+            if idx >= 0 and idx < self.native_trait_layouts.len() and self.native_trait_layouts[idx].owner == owner:
+                return idx
+        if self.native_trait_layout_indices.len() == self.native_trait_layouts.len():
+            return -1
         var index = 0
         while index < self.native_trait_layouts.len():
             if self.native_trait_layouts[index].owner == owner: return index
             index = index + 1
         -1
+
+    me append_native_trait_layout_v1(layout: NativeTraitLayout):
+        val idx = self.native_trait_layouts.len()
+        self.native_trait_layouts.push(layout)
+        self.native_trait_layout_indices[layout.owner] = idx
+
+    me append_native_trait_implementation_v1(implementation: NativeTraitImplementation):
+        val idx = self.native_trait_implementations.len()
+        self.native_trait_implementations.push(implementation)
+        val pair_key = "{implementation.trait_owner}::{implementation.concrete_owner}"
+        var pair_rows = self.native_trait_impl_pair_indices.get(pair_key) ?? []
+        pair_rows = pair_rows.push(idx)
+        self.native_trait_impl_pair_indices[pair_key] = pair_rows
+        var concrete_rows = self.native_trait_impl_concrete_indices.get(implementation.concrete_owner) ?? []
+        concrete_rows = concrete_rows.push(idx)
+        self.native_trait_impl_concrete_indices[implementation.concrete_owner] = concrete_rows
+        self.native_trait_impl_indexed_len = self.native_trait_implementations.len()
 
     fn native_trait_layout_matches(left: NativeTraitLayout, right: NativeTraitLayout) -> bool:
         if left.owner != right.owner or left.object_safe != right.object_safe or left.generic != right.generic or left.methods.len() != right.methods.len(): return false
@@ -283,13 +315,16 @@ impl MirLowering:
             var safe = declaration.assoc_types.len() == 0 and declaration.supertraits.len() == 0
             val method_names = native_trait_sorted_method_names(declaration)
             if method_names.len() != declaration.methods.len() + declaration.defaults.len(): safe = false
+            var methods_by_name: Dict<text, HirFunction> = {}
+            for method in declaration.defaults:
+                methods_by_name[method.name] = method
+            for method in declaration.methods:
+                methods_by_name[method.name] = method
             for method_name in method_names:
                 var selected: HirFunction? = None
-                for method in declaration.methods:
-                    if method.name == method_name: selected = method
-                if selected == None:
-                    for method in declaration.defaults:
-                        if method.name == method_name: selected = method
+                if methods_by_name.contains(method_name):
+                    val resolved_method: HirFunction = methods_by_name[method_name]
+                    selected = resolved_method
                 if val method = selected:
                     if method.is_static or method.type_params.len() != 0: safe = false
                     var params: [HirType] = []
@@ -317,7 +352,7 @@ impl MirLowering:
                 if not self.native_trait_layout_matches(self.native_trait_layouts[existing], layout):
                     self.error_fatal("conflicting native trait declaration ABI: {owner}", Some(declaration.span))
             else:
-                self.native_trait_layouts.push(layout)
+                self.append_native_trait_layout_v1(layout)
 
     fn native_trait_generic_slots_word_only(type_param_names: [text],
             slots: [NativeTraitMethodSlot], default_count: i64) -> bool:
@@ -518,7 +553,7 @@ impl MirLowering:
                             methods.push("")
                     else:
                         methods.push("")
-                self.native_trait_implementations.push(NativeTraitImplementation(
+                self.append_native_trait_implementation_v1(NativeTraitImplementation(
                     trait_owner: owner, concrete_owner: concrete_owner, methods: methods,
                     concrete_type: self.relocate_provider_type(implementation.type_, module.symbols),
                     concrete_name: concrete.name, reference_semantics: concrete.kind == SymbolKind.Class,

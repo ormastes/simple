@@ -1,0 +1,398 @@
+# @cover src/lib/editor/a2ui/ide_a2ui_file_watch.spl 80%
+# @req REQ-A2UI-011 REQ-A2UI-012
+"""
+## Purpose and audience
+Purpose: Unit verification for `IdeA2uiFileWatchCoordinator`: screen file
+binding/unbinding, initial and modified `.screen.sdn` auto-reloads, debounced
+polling, content-hash unchanged skips, invalid SDN rollback preserving `/draft`,
+deleted/missing file fail-closed preservation of live screen and `/draft`, and
+per-view diagnostic queries.
+Audience: IDE extension host, A2UI runtime, and verification engineers.
+"""
+
+use std.spipe.*
+use std.io_runtime.{
+    file_write,
+    file_delete,
+    file_exists,
+    dir_create_all,
+    dir_remove_all,
+    getpid,
+    time_now_unix_micros
+}
+use std.common.ui.a2ui.types.{A2uiObjectEntry}
+use std.common.app_interface.contracts.{
+    AppOpKind,
+    ReleaseAudience,
+    AppFieldSchema,
+    CommandDescriptor,
+    DraftContract,
+    AppInterfaceRegistry
+}
+use std.common.app_interface.authority.{
+    AuthorityPolicy,
+    AuthorityGate,
+    OperationPolicyRule,
+    authority_parse_regions_sdn
+}
+use std.editor.extensions.manifest.{ExtensionManifest, ExtensionCommand, ExtensionView, extension_manifest_basic}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.extensions.a2ui_bridge.{extension_a2ui_mount}
+use std.editor.a2ui.ide_a2ui_file_watch.{
+    IdeA2uiScreenWatchBinding,
+    IdeA2uiReloadDiagnostic,
+    IdeA2uiFileWatchCoordinator
+}
+
+fn _fw_test_regions_sdn() -> text:
+    "policy:\n" +
+    "    id: ide_fw_policy\n" +
+    "    schema_version: 1\n" +
+    "    revision: 1\n" +
+    "    default: deny\n" +
+    "    publisher: ide_fw_owner\n" +
+    "regions:\n" +
+    "    workspace:\n" +
+    "        parent: null\n" +
+    "        ceiling: [discover, read, subscribe, invoke, compose]\n" +
+    "    panel:\n" +
+    "        parent: workspace\n" +
+    "        ceiling: [read, subscribe, invoke]\n"
+
+fn _fw_test_authority_policy() -> Result<AuthorityPolicy, text>:
+    val regions = authority_parse_regions_sdn(_fw_test_regions_sdn())?
+    Ok(AuthorityPolicy(
+        id: "ide_fw_policy",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "ide_fw_owner",
+        regions: regions,
+        resource_rules: [],
+        operation_rules: [
+            OperationPolicyRule(
+                operation_id: "demo.action",
+                operations: [AppOpKind.Invoke],
+                regions: ["panel"],
+                requires_activation: false,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            )
+        ],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    ))
+
+fn _fw_test_registry() -> AppInterfaceRegistry:
+    var reg = AppInterfaceRegistry.new(
+        "demo.ui",
+        "demo.ext",
+        DraftContract(
+            owner: "authenticated_surface",
+            writable_paths: ["/draft/query"],
+            protected_paths: ["/draft/id"],
+            max_bytes_per_field: 4096
+        )
+    )
+    val _reg_ok = reg.register_command(CommandDescriptor(
+        id: "demo.action",
+        op_kind: AppOpKind.Invoke,
+        region: "panel",
+        arg_fields: [AppFieldSchema(name: "arg", type_name: "text", required: false, max_bytes: 256)],
+        requires_user_activation: false
+    ))
+    reg
+
+fn _fw_screen_v1() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"FileWatch Panel v1\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\""
+
+fn _fw_screen_v2() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"FileWatch Panel v2\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\""
+
+fn _fw_screen_v3() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"FileWatch Panel v3\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\""
+
+fn _fw_screen_bad() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "bad, root, children, 0, forbidden_region, null, null, \"Text(text=\\\"Forbidden\\\")\""
+
+fn _fw_handler(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    Ok("ok:" + action_name + "@" + now_ms.to_string())
+
+fn _fw_manifest() -> ExtensionManifest:
+    var m = extension_manifest_basic(
+        "demo.ext",
+        "1.0.0",
+        "",
+        ["onCommand:demo.echo"],
+        [ExtensionCommand(id: "demo.echo", title: "Echo", category: "Demo")],
+        []
+    )
+    m.contributes_views = [
+        ExtensionView(id: "demo.panel", kind: "a2ui", container: "demo.box", provider: "demo.provider"),
+        ExtensionView(id: "demo.aside", kind: "a2ui", container: "demo.box", provider: "demo.provider")
+    ]
+    m
+
+fn _fw_setup_mounted_host(initial_sdn: text) -> IdeA2uiHost?:
+    var ext_host = ExtensionHost.new()
+    ext_host.register_manifest(_fw_manifest(), "<test>")
+    if not ext_host.activate("demo.ext"):
+        return None
+    var a2ui_host = IdeA2uiHost.create()
+    val policy = match _fw_test_authority_policy():
+        case Ok(p): p
+        case Err(_): return None
+    var gate = match AuthorityGate.new(policy, "ide_fw_secret_2026"):
+        case Ok(gt): gt
+        case Err(_): return None
+    val grant1 = match gate.mint_grant("alice", "demo.panel", "demo.ext", [AppOpKind.Compose], ["workspace"], false, "n_fw_1", 999999):
+        case Ok(gr): gr
+        case Err(_): return None
+    val grant2 = match gate.mint_grant("alice", "demo.aside", "demo.ext", [AppOpKind.Compose], ["workspace"], false, "n_fw_2", 999999):
+        case Ok(gr): gr
+        case Err(_): return None
+    val reg = _fw_test_registry()
+    val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "ide_abi_v1", handler: _fw_handler)
+    match extension_a2ui_mount(ext_host, a2ui_host, "demo.ext", "demo.panel", "alice", gate, grant1, reg, initial_sdn, "ide_abi_v1", v1, 1000):
+        case Err(_): return None
+        case Ok(_): ()
+    match extension_a2ui_mount(ext_host, a2ui_host, "demo.ext", "demo.aside", "alice", gate, grant2, reg, initial_sdn, "ide_abi_v1", v1, 1001):
+        case Err(_): return None
+        case Ok(_): ()
+    Some(a2ui_host)
+
+fn _fw_temp_dir(label: text) -> text:
+    val dir = "/tmp/a2ui_fw_" + label + "_" + getpid().to_string() + "_" + time_now_unix_micros().to_string()
+    val _ok = dir_create_all(dir)
+    dir
+
+describe "IDE A2UI FileWatcher Auto-Reload Coordinator":
+    it "REQ-A2UI-011 REQ-A2UI-012: supports bind/unbind and initial plus modified .screen.sdn reloads":
+        step("Mount host and write initial v2 screen file on disk")
+        var host = match _fw_setup_mounted_host(_fw_screen_v1()):
+            case Some(h): h
+            case None:
+                expect false to_equal true
+                return
+        val tmp_dir = _fw_temp_dir("reload")
+        val screen_path = tmp_dir + "/panel.screen.sdn"
+        expect file_write(screen_path, _fw_screen_v2()) to_equal true
+
+        var coord = IdeA2uiFileWatchCoordinator.create()
+        expect coord.bind_screen_file("", screen_path).is_err() to_equal true
+        expect coord.bind_screen_file("demo.panel", "").is_err() to_equal true
+        expect coord.last_diagnostic().is_none() to_equal true
+
+        expect coord.bind_screen_file("demo.panel", screen_path).is_ok() to_equal true
+        match coord.binding_for("demo.panel"):
+            case Some(b0):
+                expect b0.view_id to_equal "demo.panel"
+                expect b0.screen_path to_equal screen_path
+                expect b0.reload_count to_equal 0
+            case None:
+                expect false to_equal true
+
+        step("First poll loads initial .screen.sdn differing from mounted surface")
+        val d1 = coord.poll_and_reload(host, 2000)
+        expect d1.len() to_equal 1
+        expect d1[0].event_kind to_equal "reloaded"
+        expect d1[0].reloaded to_equal true
+        expect d1[0].rolled_back to_equal false
+        expect d1[0].composition_revision to_equal 3
+        expect host.surface_composition_revision("demo.panel") to_equal 3
+        match host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "FileWatch Panel v2"
+            case Err(_): expect false to_equal true
+
+        step("Modify .screen.sdn on disk and confirm debounced poll reloads only after interval")
+        coord.configure_policy(500, [])
+        expect file_write(screen_path, _fw_screen_v3()) to_equal true
+        val debounced_early = coord.poll_and_reload_debounced(host, 200, 2200)
+        expect debounced_early.len() to_equal 0
+        expect host.surface_composition_revision("demo.panel") to_equal 3
+
+        val debounced_ready = coord.poll_and_reload_debounced(host, 300, 2500)
+        expect debounced_ready.len() to_equal 1
+        expect debounced_ready[0].reloaded to_equal true
+        expect debounced_ready[0].composition_revision to_equal 4
+        expect host.surface_composition_revision("demo.panel") to_equal 4
+        match host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "FileWatch Panel v3"
+            case Err(_): expect false to_equal true
+
+        match coord.binding_for("demo.panel"):
+            case Some(b1):
+                expect b1.reload_count to_equal 2
+                expect b1.rollback_count to_equal 0
+                expect b1.last_reload_ms to_equal 2500
+                expect b1.last_error to_equal ""
+            case None:
+                expect false to_equal true
+
+        step("Unbind view and verify subsequent file edits do not reload it")
+        expect coord.unbind_view("demo.panel") to_equal true
+        expect coord.unbind_view("demo.panel") to_equal false
+        expect coord.binding_for("demo.panel").is_none() to_equal true
+        expect file_write(screen_path, _fw_screen_v2()) to_equal true
+        val after_unbind = coord.poll_and_reload(host, 2600)
+        expect after_unbind.len() to_equal 0
+        expect host.surface_composition_revision("demo.panel") to_equal 4
+
+        val _cleaned = dir_remove_all(tmp_dir)
+
+    it "REQ-A2UI-011: skips unchanged content hashes without incrementing composition_revision":
+        step("Write identical SDN as currently mounted and bind coordinator")
+        var host = match _fw_setup_mounted_host(_fw_screen_v1()):
+            case Some(h): h
+            case None:
+                expect false to_equal true
+                return
+        val tmp_dir = _fw_temp_dir("unchanged")
+        val screen_path = tmp_dir + "/panel.screen.sdn"
+        expect file_write(screen_path, _fw_screen_v1()) to_equal true
+
+        var coord = IdeA2uiFileWatchCoordinator.create()
+        expect coord.bind_screen_file("demo.panel", screen_path).is_ok() to_equal true
+
+        val d_init = coord.poll_and_reload(host, 3000)
+        expect d_init.len() to_equal 1
+        expect d_init[0].event_kind to_equal "unchanged"
+        expect d_init[0].reloaded to_equal false
+        expect d_init[0].rolled_back to_equal false
+        expect host.surface_composition_revision("demo.panel") to_equal 2
+
+        step("Rewrite identical file content and confirm no reload triggers")
+        expect file_write(screen_path, _fw_screen_v1()) to_equal true
+        val d_next = coord.poll_and_reload(host, 3001)
+        expect d_next.len() to_equal 0
+        expect host.surface_composition_revision("demo.panel") to_equal 2
+        match coord.binding_for("demo.panel"):
+            case Some(b):
+                expect b.reload_count to_equal 0
+                expect b.rollback_count to_equal 0
+                expect b.last_reload_ms to_equal -1
+            case None:
+                expect false to_equal true
+
+        val _cleaned = dir_remove_all(tmp_dir)
+
+    it "REQ-A2UI-011: rolls back invalid .screen.sdn while preserving live screen and /draft":
+        step("Reload valid v2 screen and record user /draft edit")
+        var host = match _fw_setup_mounted_host(_fw_screen_v1()):
+            case Some(h): h
+            case None:
+                expect false to_equal true
+                return
+        val tmp_dir = _fw_temp_dir("rollback")
+        val screen_path = tmp_dir + "/panel.screen.sdn"
+        expect file_write(screen_path, _fw_screen_v2()) to_equal true
+
+        var coord = IdeA2uiFileWatchCoordinator.create()
+        expect coord.bind_screen_file("demo.panel", screen_path).is_ok() to_equal true
+        val d_ok = coord.poll_and_reload(host, 4000)
+        expect d_ok.len() to_equal 1
+        expect d_ok[0].reloaded to_equal true
+        expect host.edit_surface_draft("demo.panel", "alice", "/draft/query", "keep_draft_value").is_ok() to_equal true
+
+        step("Write invalid .screen.sdn and confirm fail-closed rollback keeps v2 screen and /draft")
+        expect file_write(screen_path, _fw_screen_bad()) to_equal true
+        val d_bad = coord.poll_and_reload(host, 4001)
+        expect d_bad.len() to_equal 1
+        expect d_bad[0].event_kind to_equal "rollback"
+        expect d_bad[0].reloaded to_equal false
+        expect d_bad[0].rolled_back to_equal true
+        expect d_bad[0].composition_revision to_equal 3
+        expect host.surface_composition_revision("demo.panel") to_equal 3
+        expect host.surface_draft_text("demo.panel", "/draft/query") to_equal "keep_draft_value"
+        match host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "FileWatch Panel v2"
+            case Err(_): expect false to_equal true
+
+        match coord.binding_for("demo.panel"):
+            case Some(b):
+                expect b.reload_count to_equal 1
+                expect b.rollback_count to_equal 1
+                expect b.last_error.len() > 0 to_equal true
+            case None:
+                expect false to_equal true
+
+        val _cleaned = dir_remove_all(tmp_dir)
+
+    it "REQ-A2UI-011 REQ-A2UI-012: fails closed on deleted or missing files and isolates per-view diagnostics":
+        step("Bind two views: demo.panel (valid file) and demo.aside (missing file)")
+        var host = match _fw_setup_mounted_host(_fw_screen_v1()):
+            case Some(h): h
+            case None:
+                expect false to_equal true
+                return
+        val tmp_dir = _fw_temp_dir("delete")
+        val panel_path = tmp_dir + "/panel.screen.sdn"
+        val aside_path = tmp_dir + "/missing.screen.sdn"
+        expect file_write(panel_path, _fw_screen_v2()) to_equal true
+        expect host.edit_surface_draft("demo.panel", "alice", "/draft/query", "panel_draft").is_ok() to_equal true
+
+        var coord = IdeA2uiFileWatchCoordinator.create()
+        expect coord.bind_screen_file("demo.panel", panel_path).is_ok() to_equal true
+        expect coord.bind_screen_file("demo.aside", aside_path).is_ok() to_equal true
+
+        val d_first = coord.poll_and_reload(host, 5000)
+        expect d_first.len() to_equal 2
+        expect host.surface_composition_revision("demo.panel") to_equal 3
+        expect host.surface_composition_revision("demo.aside") to_equal 2
+
+        val aside_diags = coord.diagnostics_for("demo.aside")
+        expect aside_diags.len() to_equal 1
+        expect aside_diags[0].event_kind to_equal "missing"
+        expect aside_diags[0].reloaded to_equal false
+
+        step("Delete panel.screen.sdn and confirm prior live v2 screen and /draft remain intact")
+        expect file_delete(panel_path) to_equal true
+        expect file_exists(panel_path) to_equal false
+
+        val d_del = coord.poll_and_reload(host, 5001)
+        expect d_del.len() to_equal 1
+        expect d_del[0].view_id to_equal "demo.panel"
+        expect d_del[0].event_kind to_equal "deleted"
+        expect d_del[0].reloaded to_equal false
+        expect d_del[0].rolled_back to_equal false
+        expect d_del[0].message to_contain "screen_file_deleted:"
+
+        expect host.surface_composition_revision("demo.panel") to_equal 3
+        expect host.surface_draft_text("demo.panel", "/draft/query") to_equal "panel_draft"
+        match host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "FileWatch Panel v2"
+            case Err(_): expect false to_equal true
+
+        match coord.binding_for("demo.panel"):
+            case Some(b_panel):
+                expect b_panel.last_error to_contain "screen_file_deleted:"
+            case None:
+                expect false to_equal true
+
+        step("Verify diagnostics_for and last_diagnostic queries")
+        val panel_diags = coord.diagnostics_for("demo.panel")
+        expect panel_diags.len() to_equal 2
+        expect panel_diags[0].event_kind to_equal "reloaded"
+        expect panel_diags[1].event_kind to_equal "deleted"
+        match coord.last_diagnostic():
+            case Some(last):
+                expect last.view_id to_equal "demo.panel"
+                expect last.event_kind to_equal "deleted"
+                expect last.timestamp_ms to_equal 5001
+            case None:
+                expect false to_equal true
+
+        val _cleaned = dir_remove_all(tmp_dir)

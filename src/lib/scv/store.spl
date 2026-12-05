@@ -4,7 +4,7 @@ use app.io.mod (file_exists, file_read, file_copy, file_delete, file_size, file_
 use std.common.crypto.sha256.{sha256_u8_fast_hex}
 use std.nogc_sync_mut.database.atomic.{atomic_write, atomic_write_bytes}
 use std.scv.file_buffer.{scv_file_buffer_read, scv_file_buffer_read_bounded, scv_file_buffer_content_id}
-use std.scv.alloc_bounds.{scv_bound_object_bytes}
+use std.scv.alloc_bounds.{scv_bound_object_bytes, scv_bound_tree_entries, scv_alloc_tracker_new, scv_alloc_tracker_charge, SCV_MAX_OBJECT_BYTES}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use std.scv.core.{scv_repo_dir, scv_meta_dir, scv_objects_dir, scv_parsers_dir, scv_head_path, scv_status_index_path, scv_workspace_path, scv_bookmarks_path, scv_parser_lock_path, scv_langmap_path, scv_parser_index_path, scv_object_index_path, scv_object_path, scv_chunk_path, scv_line_set_contains, scv_metadata_path_safe, scv_object_ref_safe, scv_worktree_path_safe}
 use std.scv.core.{scv_state_private, scv_state_valid, scv_format_path, scv_current_format_version}
@@ -15,8 +15,21 @@ use app.io.cli_ops.{exit}
 # resolve (same pattern as other std.scv cross-imports).
 use std.scv.shadow_write.{scv_shadow_write_on_operation}
 use std.scv.structural_store_v1.{scv_structural_capture_v1, scv_structural_restore_entry_v1}
+use std.scv.restore_mutation_owner_v1.{scv_restore_execute_atomic_v1, scv_restore_commit_atomic_v1, scv_restore_recover_v1}
 
 export scv_object_path
+export scv_fault_exit, scv_write_text, scv_i64_bytes_to_u8, scv_text_to_u8, scv_hash_text
+export scv_content_id_for_file_checked, scv_content_id_for_file, scv_content_id_for_u8
+export scv_write_chunk_u8, scv_write_chunk_bytes, scv_create_parent_dir
+export scv_repo_format_version, scv_repo_exists, scv_init_repo, scv_current_op
+export scv_read_workspace_commit, scv_write_chunk_from_file, scv_write_file_object
+export scv_write_file_object_from_bytes, scv_write_tree_object
+export scv_commit_parents, scv_write_commit_multi, scv_write_commit_with_change
+export scv_write_commit, scv_write_commit_carry, scv_new_change, scv_close_change
+export scv_write_tag_object, scv_tag_name_valid, scv_workspace_parent_error
+export scv_write_operation, scv_restore_bookmarks_error, scv_object_field
+export scv_commit_tree, scv_commit_state, scv_commit_change, scv_restore_commit, scv_restore_op, scv_mark_current_state
+export scv_checkpoint_alloc_charge, scv_new_change_alloc_charge
 
 # Fault-injection hook for the write-new-then-publish protocol
 # (doc/01_research/app/tools/scv/scv_migration_stabilization_2026-08-25.md §6).
@@ -53,9 +66,6 @@ fn scv_content_id_for_file_checked(path: text) -> Result<text, text>:
 
 fn scv_content_id_for_file(path: text) -> Result<text, text>:
     scv_content_id_for_file_checked(path)
-
-fn scv_content_id_for_bytes(bytes: [i64]) -> text:
-    "sha256_{sha256_u8_fast_hex(scv_i64_bytes_to_u8(bytes))}"
 
 fn scv_content_id_for_u8(bytes: [u8]) -> text:
     "sha256_{sha256_u8_fast_hex(bytes)}"
@@ -391,6 +401,37 @@ fn scv_write_commit_carry(root: text, parent: text, tree: text, state: text) -> 
     val change = if parent_change != "" and scv_change_state(root, parent_change) == "open": parent_change else: scv_alloc_change_id(root)
     scv_write_commit_with_change(root, parent, tree, state, change)
 
+@allow(primitive_api)  # Checkpoint byte bound charge sizes
+pub fn scv_checkpoint_alloc_charge(file_sizes: [i64], manifest_bytes: i64) -> text:
+    val count_err = scv_bound_tree_entries(file_sizes.len())
+    if count_err != "":
+        return count_err
+    val tracker = scv_alloc_tracker_new("checkpoint", SCV_MAX_OBJECT_BYTES)
+    var total_files: i64 = 0
+    for sz in file_sizes:
+        if sz < 0:
+            return "ERROR scv allocation bound: checkpoint/source negative request {sz}\n"
+        if sz > SCV_MAX_OBJECT_BYTES - total_files:
+            return scv_alloc_tracker_charge(tracker, "sources", SCV_MAX_OBJECT_BYTES + 1)
+        total_files = total_files + sz
+    val files_err = scv_alloc_tracker_charge(tracker, "sources", total_files)
+    if files_err != "":
+        return files_err
+    scv_alloc_tracker_charge(tracker, "manifest", manifest_bytes)
+
+@allow(primitive_api)  # New change byte bound charge sizes
+pub fn scv_new_change_alloc_charge(tree_bytes: i64, bookmarks_bytes: i64, commit_bytes: i64) -> text:
+    if tree_bytes < 0 or bookmarks_bytes < 0 or commit_bytes < 0:
+        return "ERROR scv allocation bound: new-change negative request\n"
+    val tracker = scv_alloc_tracker_new("new-change", SCV_MAX_OBJECT_BYTES)
+    val t_err = scv_alloc_tracker_charge(tracker, "tree", tree_bytes)
+    if t_err != "":
+        return t_err
+    val b_err = scv_alloc_tracker_charge(tracker, "bookmarks", bookmarks_bytes)
+    if b_err != "":
+        return b_err
+    scv_alloc_tracker_charge(tracker, "commit", commit_bytes)
+
 fn scv_new_change(root: text) -> text:
     if not scv_repo_exists(root):
         return "ERROR repository not initialized\n"
@@ -401,6 +442,15 @@ fn scv_new_change(root: text) -> text:
     if current == "":
         return "ERROR no current commit\n"
     val tree = scv_commit_tree(root, current)
+    val tree_path = if tree != "": scv_object_path(root, "trees", tree) else: ""
+    val tree_bytes = if tree_path != "" and file_exists(tree_path): file_size(tree_path) else: 0
+    val bm_path = scv_bookmarks_path(root)
+    val bm_bytes = if file_exists(bm_path): file_size(bm_path) else: 0
+    val commit_path = scv_object_path(root, "commits", current)
+    val commit_bytes = if file_exists(commit_path): file_size(commit_path) else: 0
+    val bound_err = scv_new_change_alloc_charge(tree_bytes, bm_bytes, commit_bytes)
+    if bound_err != "":
+        return bound_err
     val change = scv_alloc_change_id(root)
     val next = scv_write_commit_with_change(root, current, tree, scv_state_private(), change)
     val op = scv_write_operation(root, scv_current_op(root), next, "new-change")
@@ -538,10 +588,26 @@ fn scv_restore_bookmarks_error(root: text, bookmarks: text) -> text:
     ""
 
 fn scv_object_field(content: text, name: text) -> text:
-    for line in content.split("\n"):
-        if line.starts_with("{name}:"):
-            return line[name.len() + 1:].trim()
-    ""
+    # Field names cannot cross a line boundary. Preserve the legacy slice
+    # convention for names whose scalar and byte lengths differ.
+    if name.contains("\n"):
+        return ""
+    if name.len() != name.byte_len():
+        for line in content.split("\n"):
+            if line.starts_with("{name}:"):
+                return line[name.len() + 1:].trim()
+        return ""
+    val prefix = "{name}:"
+    var value_start = prefix.byte_len()
+    if not content.starts_with(prefix):
+        val offset = content.index_of("\n{prefix}")
+        if offset < 0:
+            return ""
+        value_start = offset + 1 + prefix.byte_len()
+    val value_end = content.index_of("\n", value_start)
+    if value_end < 0:
+        return content.substring(value_start, content.byte_len()).trim()
+    content.substring(value_start, value_end).trim()
 
 fn scv_commit_tree(root: text, commit: text) -> text:
     val path = scv_object_path(root, "commits", commit)
@@ -634,77 +700,16 @@ fn scv_restore_tree_entry_error(root: text, parts: [text]) -> text:
     ""
 
 fn scv_restore_commit(root: text, commit: text) -> text:
-    val tree = scv_commit_tree(root, commit)
-    if tree == "":
-        return "ERROR missing commit\n"
-    val tree_path = scv_object_path(root, "trees", tree)
-    if not file_exists(tree_path):
-        return "ERROR missing tree\n"
-    val tree_content = file_read(tree_path)
-    var seen_paths = ""
-    for line in tree_content.split("\n"):
-        val trimmed = line.trim()
-        if trimmed == "":
-            continue
-        val parts = trimmed.split("|")
-        val error = scv_restore_tree_entry_error(root, parts)
-        if error != "":
-            return error
-        if scv_line_set_contains(seen_paths, parts[0]):
-            return "ERROR duplicate tree path: {parts[0]}\n"
-        seen_paths = seen_paths + parts[0] + "\n"
-    scv_remove_tracked_paths_absent_from_tree(root, scv_tree_paths(tree_content))
-    var restored = 0
-    for line in tree_content.split("\n"):
-        val trimmed = line.trim()
-        if trimmed == "":
-            continue
-        val parts = trimmed.split("|")
-        val rel = parts[0]
-        val chunk = parts[2]
-        val dst = "{root}/{rel}"
-        scv_create_parent_dir(dst)
-        # Revalidate just before publication: objects may change after preflight.
-        val bytes = match scv_structural_restore_entry_v1(root, parts):
-            Ok(value): value
-            Err(error): return error
-        if not atomic_write_bytes(dst, bytes):
-            return "ERROR cannot restore file: {rel}\n"
-        restored = restored + 1
-    if not scv_write_text(scv_status_index_path(root), tree_content):
-        return "ERROR cannot restore status index\n"
-    "restored {restored}\n"
+    val rec = scv_restore_recover_v1(root)
+    if rec.starts_with("ERROR"):
+        return rec
+    scv_restore_commit_atomic_v1(root, commit)
 
 fn scv_restore_op(root: text, op: text) -> text:
-    if not scv_object_ref_safe(op, "op_"):
-        return "ERROR invalid operation id\n"
-    val op_path = scv_object_path(root, "operations", op)
-    if not file_exists(op_path):
-        return "ERROR missing operation\n"
-    val view_id = scv_object_field(file_read(op_path), "view")
-    if not scv_object_ref_safe(view_id, "view_"):
-        return "ERROR invalid view id\n"
-    val view_path = scv_object_path(root, "operations", view_id)
-    if not file_exists(view_path):
-        return "ERROR missing view\n"
-    val view_content = file_read(view_path)
-    val commit = scv_object_field(view_content, "default")
-    if not scv_object_ref_safe(commit, "commit_"):
-        return "ERROR invalid restore commit\n"
-    val bookmarks = scv_view_section(view_content, "bookmarks:", "workspaces:")
-    val bookmark_error = scv_restore_bookmarks_error(root, bookmarks)
-    if bookmark_error != "":
-        return bookmark_error
-    val result = scv_restore_commit(root, commit)
-    if result.starts_with("ERROR"):
-        return result
-    if not scv_write_text(scv_head_path(root), "{op}\n"):
-        return "ERROR cannot restore operation head\n"
-    if not scv_write_text(scv_workspace_path(root), "default: {commit}\n"):
-        return "ERROR cannot restore workspace\n"
-    if not scv_write_text(scv_bookmarks_path(root), bookmarks):
-        return "ERROR cannot restore bookmarks\n"
-    result
+    val rec = scv_restore_recover_v1(root)
+    if rec.starts_with("ERROR"):
+        return rec
+    scv_restore_execute_atomic_v1(root, op)
 
 fn scv_mark_current_state(root: text, state: text) -> text:
     if not scv_state_valid(state):

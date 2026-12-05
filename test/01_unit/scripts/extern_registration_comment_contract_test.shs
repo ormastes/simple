@@ -1,0 +1,57 @@
+#!/bin/sh
+# Strict extern admission distinguishes comments from an executable C definition.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/src" "$work/test" "$work/scripts/check"
+guard="$work/scripts/check/check-extern-registration.shs"
+cp "$root/scripts/check/check-extern-registration.shs" "$guard"
+
+# Preserve the production scanner's per-form and declaration count controls.
+awk 'BEGIN {
+    for (i=1; i<=5001; i++) {
+        printf "@extern(\"bare\", \"fixture_bare_%d\") fn fixture_bare_%d() -> i64\n", i, i
+    }
+}' > "$work/test/bare.spl"
+cat > "$work/src/declarations.spl" <<'EOF'
+extern fn rt_array_len() -> i64
+extern fn rt_file_read_text() -> i64
+extern fn vscode_window_show_message() -> i64
+extern fn rt_comment_only() -> i64
+# Documentation is the only reference to "rt_comment_only".
+EOF
+cat > "$work/src/controls.rs" <<'EOF'
+extern "C" fn rt_array_len() -> i64 { 1 }
+extern "C" fn rt_file_read_text() -> i64 { 1 }
+const WASM_DISPATCH: &str = "vscode_window_show_message: (arg) => arg";
+EOF
+
+rc=0
+sh "$guard" --strict > "$work/without-definition" || rc=$?
+if [ "$rc" -ne 1 ] ||
+    ! grep -Fq 'unregistered_extern=rt_comment_only ' "$work/without-definition" ||
+    ! grep -Fxq 'extern_unregistered=1' "$work/without-definition" ||
+    ! grep -Fxq 'extern_registration_ok=false' "$work/without-definition"; then
+    echo "FAIL — a comment-only extern must fail strict mode (exit $rc)" >&2
+    cat "$work/without-definition" >&2
+    exit 1
+fi
+
+cat > "$work/src/definition.c" <<'EOF'
+#include <stdint.h>
+int64_t rt_comment_only(void) { return 42; }
+EOF
+cat > "$work/main.c" <<'EOF'
+#include <stdint.h>
+extern int64_t rt_comment_only(void);
+int main(void) { return rt_comment_only() == 42 ? 0 : 1; }
+EOF
+"${CC:-cc}" -std=c11 "$work/src/definition.c" "$work/main.c" -o "$work/executable"
+"$work/executable"
+sh "$guard" --strict > "$work/with-definition"
+grep -Fxq 'extern_unregistered=0' "$work/with-definition"
+grep -Fxq 'extern_registration_ok=true' "$work/with-definition"
+
+echo 'PASS — strict extern registration rejects comment-only evidence and accepts the executable definition'

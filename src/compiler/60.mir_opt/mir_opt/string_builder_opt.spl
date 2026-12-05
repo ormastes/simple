@@ -2,25 +2,35 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # String Builder Rewrite (bug c_runtime_string_concat_quadratic_2026-08-22)
 #
 # `rt_strcat_tagged` copies both operands on every call, so a loop that
-# accumulates `s = s + x` / `s += x` is O(n^2). MIR lowers both source forms
-# to the same pair:
+# accumulates `s = s + x` / `s += x` / `s = s + x1 + x2 + ...` is O(n^2).
+# MIR lowers both single appends and left-associative chains to a basic-block
+# sequence rooted at `s`:
 #
-#   tmp = call rt_strcat_tagged(s, x)
-#   s   = copy tmp
+#   c1 = call rt_strcat_tagged(s, x1)
+#   c2 = call rt_strcat_tagged(c1, x2)   # optional left-assoc chain
+#   ...
+#   s  = copy ck
+#
+# Lowering may interleave suffix computations (e.g. `Const "\n"`) between
+# chain calls and emit `rt_string_free(cj)` drops of consumed chain temps.
 #
 # When it is provably safe, this pass rewrites the loop to the runtime
 # builder (`std.common.string_builder.RtStringBuilder`'s externs):
 #
 #   preheader:  sb = call rt_string_builder_new()
 #               call rt_string_builder_push(sb, s)      # keep s's prior value
-#   loop:       call rt_string_builder_push(sb, x)      # per append
+#   loop:       call rt_string_builder_push(sb, xj)     # per step, left-to-right
 #   each exit:  s = call rt_string_builder_finish(sb)   # consumes the handle
 #
 # Safety conditions (any failure leaves the function unchanged):
-#   1. Inside the loop, `s` is referenced ONLY as the first argument of the
-#      concat and as the destination of its copy-back -- no other read,
-#      write or alias (including the loop condition and `s = s + s`).
-#   2. The concat temp is referenced nowhere else in the function.
+#   1. Inside the loop, `s` is referenced ONLY as the first argument of a
+#      matched concat chain and as the destination of its copy-back -- no
+#      other read, write or alias (including the loop condition and `s = s + s`).
+#   2. Every chain temp `c1..ck` is completely private to its chain (written
+#      only once at step `j`, read only once at step `j+1` or the final
+#      copy-back `s = ck`, optionally freed once after step `j+1` with an
+#      unused free destination, and mentioned nowhere else in the function
+#      or terminators). No suffix `x1..xk` may mention `s` or any `c1..ck`.
 #   3. The loop header has exactly one predecessor outside the loop, and it
 #      ends in `goto header` (a dedicated preheader).
 #   4. Every exit block has only loop predecessors, and every loop block ends
@@ -51,7 +61,7 @@ impl StringBuilderOpt:
 
     me optimize_function(func: MirFunction) -> MirFunction:
         self.detector.detect_loops(func)
-        var current = func
+        var current = sb_sink_concat_frees(func)
         for loop_info in self.detector.loops:
             current = self.try_transform_loop(current, loop_info)
         current
@@ -62,10 +72,10 @@ impl StringBuilderOpt:
         for bid in loop_info.body:
             loop_set[bid.id] = true
 
-        val candidate = self.find_candidate(func, loop_set)
-        if val c = candidate:
+        val candidates = self.find_candidates(func, loop_set)
+        for c in candidates:
             if not self.loop_is_safe(func, loop_set, c):
-                return func
+                continue
             val preheader = self.unique_preheader(func, loop_set, loop_info.header)
             if preheader < 0:
                 return func
@@ -76,21 +86,29 @@ impl StringBuilderOpt:
             return self.apply(func, loop_set, c, preheader, exits)
         func
 
-    # First `tmp = rt_strcat_tagged(Copy(s), x); s = tmp` pair in the loop on a
-    # str-typed `s`.
+    # First `rt_strcat_tagged` chain rooted at a str-typed `s` in the loop.
     fn find_candidate(func: MirFunction, loop_set: Dict<i64, bool>) -> SbCandidate?:
+        val candidates = self.find_candidates(func, loop_set)
+        if candidates.len() > 0:
+            return Some(candidates[0])
+        None
+
+    fn find_candidates(func: MirFunction, loop_set: Dict<i64, bool>) -> [SbCandidate]:
+        var out: [SbCandidate] = []
+        var seen_s: Dict<i64, bool> = {}
         for block in func.blocks:
             if not loop_set.has(block.id.id):
                 continue
             val insts = block.instructions
             var i = 0
             while i + 1 < insts.len():
-                val pair = sb_match_concat_pair(insts[i], insts[i + 1])
-                if val p = pair:
-                    if sb_local_is_str(func, p.s_id):
-                        return Some(p)
+                val chain = sb_match_concat_chain(block, i)
+                if val ch = chain:
+                    if not seen_s.has(ch.s_id) and sb_local_is_str(func, ch.s_id):
+                        seen_s[ch.s_id] = true
+                        out.push(ch)
                 i = i + 1
-        None
+        out
 
     fn loop_is_safe(func: MirFunction, loop_set: Dict<i64, bool>, c: SbCandidate) -> bool:
         for block in func.blocks:
@@ -98,16 +116,14 @@ impl StringBuilderOpt:
             val insts = block.instructions
             var i = 0
             while i < insts.len():
-                # A concat pair for s in the loop is the sanctioned use.
+                # A concat pair or left-assoc chain for s in the loop is the sanctioned use.
                 if in_loop and i + 1 < insts.len():
-                    val pair = sb_match_concat_pair(insts[i], insts[i + 1])
-                    if val p = pair:
-                        if p.s_id == c.s_id:
-                            if sb_operand_mentions(p.suffix, c.s_id):
+                    val chain = sb_match_concat_chain(block, i)
+                    if val ch = chain:
+                        if ch.s_id == c.s_id:
+                            if not self.chain_is_safe(func, ch):
                                 return false
-                            if not self.temp_is_private(func, p.tmp_id, block.id.id, i):
-                                return false
-                            i = i + 2
+                            i = ch.copy_back_index + 1
                             continue
                 if in_loop and sb_inst_mentions(insts[i], c.s_id):
                     return false
@@ -119,18 +135,41 @@ impl StringBuilderOpt:
                     return false
         true
 
-    # The concat temp is defined by the pair at (block_id, index) and read only
-    # by its copy-back; nothing else in the function may reference it.
-    fn temp_is_private(func: MirFunction, tmp_id: i64, block_id: i64, index: i64) -> bool:
+    fn chain_is_safe(func: MirFunction, c: SbCandidate) -> bool:
+        if c.steps.len() == 0:
+            return false
+        for step in c.steps:
+            if sb_operand_mentions(step.suffix, c.s_id):
+                return false
+            for other in c.steps:
+                if sb_operand_mentions(step.suffix, other.tmp_id):
+                    return false
+            for f in c.frees:
+                if f.dest_id >= 0 and sb_operand_mentions(step.suffix, f.dest_id):
+                    return false
+        self.chain_is_private(func, c)
+
+    # Every chain temp c1..ck is defined at its concat step, read only by the
+    # next step (or final copy-back), optionally freed once after consumption,
+    # and mentioned nowhere else in the function or terminators.
+    fn chain_is_private(func: MirFunction, c: SbCandidate) -> bool:
         for block in func.blocks:
             var i = 0
             for inst in block.instructions:
-                val is_pair = block.id.id == block_id and (i == index or i == index + 1)
-                if not is_pair and sb_inst_mentions(inst, tmp_id):
-                    return false
+                if not sb_chain_owns_index(c, block.id.id, i):
+                    for step in c.steps:
+                        if sb_inst_mentions(inst, step.tmp_id):
+                            return false
+                    for f in c.frees:
+                        if f.dest_id >= 0 and sb_inst_mentions(inst, f.dest_id):
+                            return false
                 i = i + 1
-            if sb_terminator_mentions(block.terminator, tmp_id):
-                return false
+            for step in c.steps:
+                if sb_terminator_mentions(block.terminator, step.tmp_id):
+                    return false
+            for f in c.frees:
+                if f.dest_id >= 0 and sb_terminator_mentions(block.terminator, f.dest_id):
+                    return false
         true
 
     fn unique_preheader(func: MirFunction, loop_set: Dict<i64, bool>, header: BlockId) -> i64:
@@ -192,13 +231,26 @@ impl StringBuilderOpt:
             var i = 0
             while i < src.len():
                 if loop_set.has(bid) and i + 1 < src.len():
-                    val pair = sb_match_concat_pair(src[i], src[i + 1])
-                    if val p = pair:
-                        if p.s_id == c.s_id:
-                            # WORKAROUND(stage2-optmerge-void): Bug A: stage2 mis-types inline None as nil in LocalId? payload slot; remove when stage2 rebuilt with fix
-                            val no_dest: LocalId? = None
-                            insts.push(MirInst(kind: MirInstKind.Call(no_dest, sb_fn_operand(SB_PUSH_FN, MirType.i64()), [sb_op, p.suffix]), span: src[i].span))
-                            i = i + 2
+                    val chain = sb_match_concat_chain(block, i)
+                    if val ch = chain:
+                        if ch.s_id == c.s_id:
+                            var k = ch.start_index
+                            var step_pos = 0
+                            var free_pos = 0
+                            while k <= ch.copy_back_index:
+                                if step_pos < ch.steps.len() and k == ch.steps[step_pos].inst_index:
+                                    # WORKAROUND(stage2-optmerge-void): Bug A: stage2 mis-types inline None as nil in LocalId? payload slot; remove when stage2 rebuilt with fix
+                                    val no_dest: LocalId? = None
+                                    insts.push(MirInst(kind: MirInstKind.Call(no_dest, sb_fn_operand(SB_PUSH_FN, MirType.i64()), [sb_op, ch.steps[step_pos].suffix]), span: src[k].span))
+                                    step_pos = step_pos + 1
+                                elif free_pos < ch.frees.len() and k == ch.frees[free_pos].inst_index:
+                                    free_pos = free_pos + 1
+                                elif k == ch.copy_back_index:
+                                    ()
+                                else:
+                                    insts.push(src[k])
+                                k = k + 1
+                            i = ch.copy_back_index + 1
                             continue
                 insts.push(src[i])
                 i = i + 1
@@ -213,7 +265,25 @@ impl StringBuilderOpt:
     fn stats_summary() -> text:
         "StringBuilderOpt: {self.transforms_applied} loops transformed"
 
+struct SbConcatStep:
+    inst_index: i64
+    tmp_id: i64
+    suffix: MirOperand
+
+struct SbChainFree:
+    inst_index: i64
+    freed_id: i64
+    dest_id: i64
+
 struct SbCandidate:
+    block_id: i64
+    s_id: i64
+    start_index: i64
+    copy_back_index: i64
+    steps: [SbConcatStep]
+    frees: [SbChainFree]
+
+struct SbPairMatch:
     s_id: i64
     tmp_id: i64
     suffix: MirOperand
@@ -247,25 +317,188 @@ fn sb_operand_local(op: MirOperand) -> i64:
         case Move(local): local.id
         case _: -1
 
-fn sb_match_concat_pair(first: MirInst, second: MirInst) -> SbCandidate?:
-    match first.kind:
+fn sb_is_free_call(inst: MirInst) -> bool:
+    match inst.kind:
+        case Call(_, func, args): sb_callee_name(func) == "rt_string_free" and args.len() == 1
+        case _: false
+
+# MIR lowering frees a concat's fresh operands right after the call (bug
+# pure_simple_twin_string_temporaries_never_dropped_2026-12-01), so
+# `tmp = concat(s, x); rt_string_free(x); s = tmp` must still read as the
+# concat pair. Sink those frees below the copy-back; apply() then leaves them
+# after the builder push, which copies x's bytes.
+fn sb_sink_concat_frees(func: MirFunction) -> MirFunction:
+    var changed = false
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        val src = block.instructions
+        var insts: [MirInst] = []
+        var i = 0
+        while i < src.len():
+            var j = i + 1
+            while j < src.len() and sb_is_free_call(src[j]):
+                j = j + 1
+            if j > i + 1 and j < src.len():
+                val pair = sb_match_concat_pair(src[i], src[j])
+                if val p = pair:
+                    var frees_clean = true
+                    var k = i + 1
+                    while k < j:
+                        if sb_inst_mentions(src[k], p.tmp_id) or sb_inst_mentions(src[k], p.s_id):
+                            frees_clean = false
+                        k = k + 1
+                    if frees_clean:
+                        insts.push(src[i])
+                        insts.push(src[j])
+                        k = i + 1
+                        while k < j:
+                            insts.push(src[k])
+                            k = k + 1
+                        changed = true
+                        i = j + 1
+                        continue
+            insts.push(src[i])
+            i = i + 1
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    if not changed:
+        return func
+    MirFunction(..func, blocks: blocks)
+
+struct SbConcatCall:
+    lhs_id: i64
+    dest_id: i64
+    suffix: MirOperand
+
+fn sb_match_concat_call(inst: MirInst) -> SbConcatCall?:
+    match inst.kind:
         case Call(dest, func, args):
             if sb_callee_name(func) != SB_CONCAT_FN or args.len() != 2:
                 return None
-            if val tmp = dest:
-                val s_id = sb_operand_local(args[0])
-                if s_id < 0 or s_id == tmp.id:
+            match dest:
+                case Some(tmp):
+                    val lhs_id = sb_operand_local(args[0])
+                    if lhs_id < 0 or lhs_id == tmp.id:
+                        return None
+                    return Some(SbConcatCall(lhs_id: lhs_id, dest_id: tmp.id, suffix: args[1]))
+                case None:
                     return None
-                match second.kind:
-                    case Copy(cd, cs):
-                        if cd.id == s_id and cs.id == tmp.id:
-                            return Some(SbCandidate(s_id: s_id, tmp_id: tmp.id, suffix: args[1]))
-                    case Move(md, ms):
-                        if md.id == s_id and ms.id == tmp.id:
-                            return Some(SbCandidate(s_id: s_id, tmp_id: tmp.id, suffix: args[1]))
-                    case _: return None
+        case _:
             return None
-        case _: return None
+    None
+
+fn sb_is_copy_back(inst: MirInst, s_id: i64, tmp_id: i64) -> bool:
+    match inst.kind:
+        case Copy(cd, cs): cd.id == s_id and cs.id == tmp_id
+        case Move(md, ms): md.id == s_id and ms.id == tmp_id
+        case _: false
+
+fn sb_match_concat_pair(first: MirInst, second: MirInst) -> SbPairMatch?:
+    match sb_match_concat_call(first):
+        case Some(call):
+            if sb_is_copy_back(second, call.lhs_id, call.dest_id):
+                return Some(SbPairMatch(s_id: call.lhs_id, tmp_id: call.dest_id, suffix: call.suffix))
+        case None: ()
+    None
+
+fn sb_chain_owns_index(c: SbCandidate, block_id: i64, index: i64) -> bool:
+    if block_id != c.block_id:
+        return false
+    if index == c.copy_back_index:
+        return true
+    for step in c.steps:
+        if step.inst_index == index:
+            return true
+    for f in c.frees:
+        if f.inst_index == index:
+            return true
+    false
+
+fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
+    val insts = block.instructions
+    if start_idx < 0 or start_idx + 1 >= insts.len():
+        return None
+    var s_id = -1
+    var cur_tmp = -1
+    var steps: [SbConcatStep] = []
+    var tmp_set: Dict<i64, bool> = {}
+    match sb_match_concat_call(insts[start_idx]):
+        case Some(root):
+            s_id = root.lhs_id
+            cur_tmp = root.dest_id
+            tmp_set[cur_tmp] = true
+            steps.push(SbConcatStep(inst_index: start_idx, tmp_id: cur_tmp, suffix: root.suffix))
+        case None:
+            return None
+
+    var frees: [SbChainFree] = []
+    var freed_set: Dict<i64, bool> = {}
+    var free_dest_set: Dict<i64, bool> = {}
+    var idx = start_idx + 1
+    while idx < insts.len():
+        val inst = insts[idx]
+        if sb_is_copy_back(inst, s_id, cur_tmp):
+            return Some(SbCandidate(
+                block_id: block.id.id,
+                s_id: s_id,
+                start_index: start_idx,
+                copy_back_index: idx,
+                steps: steps,
+                frees: frees
+            ))
+
+        var matched_step = false
+        match sb_match_concat_call(inst):
+            case Some(step_call):
+                if step_call.lhs_id == cur_tmp:
+                    if step_call.dest_id == s_id or tmp_set.has(step_call.dest_id) or free_dest_set.has(step_call.dest_id):
+                        return None
+                    steps.push(SbConcatStep(inst_index: idx, tmp_id: step_call.dest_id, suffix: step_call.suffix))
+                    tmp_set[step_call.dest_id] = true
+                    cur_tmp = step_call.dest_id
+                    matched_step = true
+            case None: ()
+        if matched_step:
+            idx = idx + 1
+            continue
+
+        var matched_free = false
+        match inst.kind:
+            case Call(dest, func, args):
+                if sb_callee_name(func) == "rt_string_free" and args.len() == 1:
+                    val freed_id = sb_operand_local(args[0])
+                    # `rt_string_free(s)` right before the copy-back is the
+                    # accumulator release (text_accum_release_v1, TODO 510):
+                    # part of the chain, dropped by the builder rewrite.
+                    val is_release = freed_id == s_id
+                    if freed_id >= 0 and (is_release or (tmp_set.has(freed_id) and freed_id != cur_tmp)):
+                        if freed_set.has(freed_id):
+                            return None
+                        var free_dest_id = -1
+                        match dest:
+                            case Some(fd):
+                                if fd.id == s_id or tmp_set.has(fd.id) or free_dest_set.has(fd.id):
+                                    return None
+                                free_dest_id = fd.id
+                                free_dest_set[free_dest_id] = true
+                            case None: ()
+                        freed_set[freed_id] = true
+                        frees.push(SbChainFree(inst_index: idx, freed_id: freed_id, dest_id: free_dest_id))
+                        matched_free = true
+            case _: ()
+        if matched_free:
+            idx = idx + 1
+            continue
+
+        if sb_inst_mentions(inst, s_id):
+            return None
+        for step in steps:
+            if sb_inst_mentions(inst, step.tmp_id):
+                return None
+        for f in frees:
+            if f.dest_id >= 0 and sb_inst_mentions(inst, f.dest_id):
+                return None
+
+        idx = idx + 1
     None
 
 fn sb_local_is_str(func: MirFunction, id: i64) -> bool:

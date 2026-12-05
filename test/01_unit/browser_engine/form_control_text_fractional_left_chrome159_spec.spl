@@ -1,0 +1,177 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 starts the text of an absolutely positioned
+`<select>` label and text `<input>` value whose `left` is fractional, against
+Chrome pixels at 1x. Chrome does not pixel-snap that text: its pen is the
+box's LayoutUnit left (the CSS length truncated onto 1/64 px) plus border,
+padding and the inner start padding, and each glyph takes Skia's quarter
+subpixel phase. The engine snapped the control box to whole px (halves up)
+and drew the text from the snapped box, so every fractional left drew the
+label one whole phase pattern off (a 1598 px probe page at 1x; 4x matched
+only because quarter lefts are whole device px there). In-flow controls
+already carried their exact pen (LayoutResult.pen_origin_milli); an absolute
+box only recorded its snap remainder as a line-start error, which the
+control text paths do not read.
+Audience: web renderer layout (absolute placement) and Draw-IR form-control
+text producers.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1`, window 300x200). Ruler check: a select at
+left 99.12 is pixel-identical to a plain span at 112.109375 (LayoutUnit
+floor) and 112.12, not 112.125 (round); at 4x a select at 99.03 matches
+112.02734375 (floor onto 1/256 px), not 112.03125.
+Values are device (r,g,b).
+
+| case | row | columns = Chrome rgb |
+|------|-----|----------------------|
+| select left 99.25 (pen +0.25) | 23 | 122=(104,44,37) 123=(82,156,216) 124=(239,239,239) |
+| select left 99.5 (snap -0.5) | 64 | 121=(239,239,216) 122=(164,89,37) 123=(44,97,179) |
+| select left 99.75 `jAlpha` | 105 | 112=(239,239,239) 113=(209,149,74) 114=(29,52,126) |
+| input left 99.5 | 137 | 112=(255,255,231) 113=(175,95,39) 114=(47,103,191) |
+| input left 99.25 | 171 | 113=(111,47,39) 114=(87,167,231) 115=(255,255,255) |
+
+Base (ab9f751116c): 122@23 = (59,29,67); 122@64 = (231,194,134);
+113@105 = (231,194,134); 113@137 = (247,207,143); 113@171 = (63,31,71).
+At 4x (AC-6/7) the base drew 518@109 = (13,13,13), 482@242 = (14,14,14).
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-FORM-CONTROL-TEXT-FRACTIONAL-LEFT-001 — an absolutely positioned select label or text input value starts at the box's exact (LayoutUnit) left, not the pixel-snapped box.
+"""
+# @tag: unit, browser_engine, text, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 200
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select,input{{position:absolute}} select{{padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><select style=\"left:99.25px;top:10px\"><option>Alpha</option></select><select style=\"left:99.5px;top:50px\"><option>Alpha</option></select><select style=\"left:99.75px;top:90px\"><option>jAlpha</option></select><input value=\"Alpha\" style=\"left:99.5px;top:130px;width:80px\"><input value=\"Alpha\" style=\"left:99.25px;top:165px;width:80px\"></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col=(r,g,b)" for each listed column: Chrome's value when every channel is
+# within 8, else ours.
+fn _row_text(px: [u32], y: i32, cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        val got = _rgb(px[y * CSS_W + cols[i]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{cols[i]}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        s = s + "{cols[i]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _render() -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+
+describe "Form-control text at a fractional absolute left starts at Chrome's exact pen (Chrome 159, 1x)":
+    it "AC-1: a select at left 99.25 draws its label a quarter px right of the snapped box":
+        val px = _render()
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val cols: [i32] = [122, 123, 124]
+        val chrome: [[i32]] = [[104, 44, 37], [82, 156, 216], [239, 239, 239]]
+        expect(_row_text(px, 23, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-2: a select at left 99.5 (box snapped up) draws its label half a px left of the box":
+        val px = _render()
+        val cols: [i32] = [121, 122, 123]
+        val chrome: [[i32]] = [[239, 239, 216], [164, 89, 37], [44, 97, 179]]
+        expect(_row_text(px, 64, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-3: a select at left 99.75 draws `jAlpha` a quarter px left of the box":
+        val px = _render()
+        val cols: [i32] = [112, 113, 114]
+        val chrome: [[i32]] = [[239, 239, 239], [209, 149, 74], [29, 52, 126]]
+        expect(_row_text(px, 105, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-4: a text input at left 99.5 draws its value half a px left of the box":
+        val px = _render()
+        val cols: [i32] = [112, 113, 114]
+        val chrome: [[i32]] = [[255, 255, 231], [175, 95, 39], [47, 103, 191]]
+        expect(_row_text(px, 137, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-5: a text input at left 99.25 draws its value a quarter px right of the box":
+        val px = _render()
+        val cols: [i32] = [113, 114, 115]
+        val chrome: [[i32]] = [[111, 47, 39], [87, 167, 231], [255, 255, 255]]
+        expect(_row_text(px, 171, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+# At k = 4 Chrome truncates `left` onto the DEVICE LayoutUnit grid, 1/256 CSS
+# px: 99.12px is 25374/256 = 99.1171875 (the 1/64 floor, 99.109375, lands the
+# `a` one glyph phase early). Window 300x100, device 1200x400.
+val PAGE4: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select,input{{position:absolute}} select{{padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><select style=\"left:99.12px;top:10px\"><option>Alpha</option></select><input value=\"Alpha\" style=\"left:99.12px;top:50px;width:80px\"></body></html>"
+
+val DEV4_W: i32 = 1200
+
+fn _row_text4(px: [u32], y: i32, cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        val got = _rgb(px[y * DEV4_W + cols[i]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{cols[i]}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+describe "Form-control text at a non-quarter absolute left takes the device LayoutUnit (Chrome 159, 4x)":
+    it "AC-6: a select at left 99.12 pens its label from 99.1171875":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE4, CSS_W, 100, 4, "cpu_simd")
+        expect(px.len()).to_equal((DEV4_W * 400) as i64)
+        val cols: [i32] = [517, 518, 522]
+        val chrome: [[i32]] = [[239, 239, 239], [78, 78, 78], [0, 0, 0]]
+        expect(_row_text4(px, 109, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [503, 504, 505]
+        val chrome2: [[i32]] = [[0, 0, 0], [174, 174, 174], [239, 239, 239]]
+        expect(_row_text4(px, 126, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))
+
+    it "AC-7: a text input at left 99.12 pens its value from 99.1171875":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE4, CSS_W, 100, 4, "cpu_simd")
+        val cols: [i32] = [481, 482, 486]
+        val chrome: [[i32]] = [[255, 255, 255], [83, 83, 83], [0, 0, 0]]
+        expect(_row_text4(px, 242, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [467, 468, 469]
+        val chrome2: [[i32]] = [[0, 0, 0], [186, 186, 186], [255, 255, 255]]
+        expect(_row_text4(px, 259, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))
+
+# A button-type `<input>` sized to its label at a fractional absolute left
+# (1x): its centred label starts from the same exact box left. The plain `x`
+# node keeps the page on the LCD path. Window 300x200.
+val PAGE_BTN: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} input{{position:absolute}}</style></head><body><input type=\"button\" value=\"Alpha\" style=\"left:99px;top:10px\"><input type=\"button\" value=\"Alpha\" style=\"left:99.25px;top:50px\"><input type=\"submit\" value=\"Alpha\" style=\"left:99.5px;top:90px\"><input type=\"submit\" value=\"Alpha\" style=\"left:99.75px;top:130px\"><div style=\"position:absolute;top:180px;left:5px\">x</div></body></html>"
+
+describe "A button-type input at a fractional absolute left pens its label from the exact left (Chrome 159, 1x)":
+    it "AC-8: input type=button at 99.25 and type=submit at 99.5":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_BTN, CSS_W, CSS_H, 1, "cpu_simd")
+        val cols: [i32] = [119, 128, 132]
+        val chrome: [[i32]] = [[231, 194, 134], [0, 14, 52], [29, 37, 89]]
+        expect(_row_text(px, 59, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [113, 118, 129]
+        val chrome2: [[i32]] = [[179, 224, 239], [44, 97, 179], [186, 224, 239]]
+        expect(_row_text(px, 96, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))

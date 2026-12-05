@@ -904,3 +904,718 @@ plain parameters still accept the same value silently. Red/green in about 30 s o
   a transient scratch scope cannot be promoted and dangles
   (`test/fixtures/native_transient_scope_raw_text_escape/`); see
   `doc/08_tracking/bug/stage3_selfbuild_raw_text_strict_extern_2026-11-18.md`.
+
+## 2026-11-27 — Rust seed: typed `f64?` locals are an inline (tag, bits) pair
+
+`src/compiler_rust/compiler/src/mir/float_option_inline.rs` runs at the
+`lower_module` choke point (next to `apply_string_accumulation_to_module`), so
+JIT, native archive and LLVM share it. Each declared `f64?` / `Option<f64>`
+local loses its one-word slot and gets two hidden locals, `<name>$tag: i64`
+(`0` nil, `4` None enum, `1` Some raw-bits enum, `2` flat float, `3` Some over a
+boxed float; presence = `tag & 3`) and `<name>$bits: f64`.
+
+- Default boxed, allowlist inline: a read stays a pair only for `rt_is_some`,
+  `rt_is_none`, `rt_option_float_bits`, `rt_unwrap_or_self` + raw self-cast and
+  a store into another pair local. Any other consumer gets the one-word form
+  from `rt_option_float_pack`. Adding a typed reader means adding it to that
+  allowlist, not teaching a consumer about raw bits.
+- A local with an escaping read also has `<name>$word`, its one-word form,
+  written AT EVERY STORE: the `Some` / flat float / nil the one-word slot
+  stored, or the very word that came in. Two traps this closes. (1) Packing at
+  each escaping read boxed again per read (a loop-invariant local passed to a
+  call 2e7 times grew 843 MB where the one-word slot grew 0). (2) Packing
+  lazily at the FIRST escaping read tied the box to the transient scope open
+  at that read: assigned outside a scope, read inside one, read again after
+  `rt_transient_array_scope_end` returned a freed pointer (1081.0 for 1.25).
+  A copy into such a local makes the source read an escaping read, so the word
+  is copied, not rebuilt.
+- `c.unwrap_or(d)` on an `f64?` local with a literal or local `d` is lowered
+  in HIR (`lower_builtin_method_call`) as the typed coalesce; other receivers
+  still reach the lossy dynamic `rt_unwrap_or_value`.
+- The lowering marks a typed `Some(<f64>)` payload with an F64 self-cast
+  (`mark_typed_f64_option_payload`); the pass keys on that, never on a guess
+  about a vreg's type.
+- Traps: a local captured by a lambda must keep the one-word slot (the
+  outliner binds captures through the parent `LocalAddr` + `Load` of the SAME
+  local index); functions with implicit local slots, redefinitions, `EndScope`
+  on the local, futures/actors/generators/`Yield`/`Await` are skipped.
+- No ABI change: params, returns, struct fields, `[f64?]` elements and
+  closure captures are still the one-word form. `f32?` is untouched.
+- Kill switch `SIMPLE_NO_F64_OPTION_INLINE=1` (covers the pass, the typed
+  `Some` marker cast and the HIR `unwrap_or` rewrite). Measured on aarch64: a 4e7
+  `Some` + `??` + `.unwrap()` loop 2043 MB / 11.5 s -> 214 MB / 0.87 s; compile
+  of a 3000-function all-`f64?` file +4.7% time, +14% peak RSS; a float loop
+  with no option 4.68 s -> 4.70 s.
+- Tests: `mir::float_option_inline::tests`,
+  `native_inline_f64_option_carriers_and_readers_are_exact_against_c_runtime`,
+  `test/01_unit/language/f64_option_inline_layout_spec.spl`.
+
+## 2026-12-01 — desugared `x = x + y` is `__plus_merge__`, not `merge`
+
+`collection_desugar` Pattern B now emits the reserved `x.__plus_merge__(y)`;
+a user type's `merge` (method or UFCS free fn) can no longer capture `+`.
+`lower_desugared_plus_merge_v1` keeps the array/text/scalar
+`lower_unresolved_array_merge` lowering and sends a record receiver through the
+ordinary binary `+` (`__add__`). Any new "is this mutating" list that names
+`merge` must also name `__plus_merge__`. Pattern E (drop `x = x.merge(..)`)
+was removed: it discarded value-returning `merge` results. Bug:
+`doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md`.
+
+## 2026-12-01 — JIT array release S2: borrowing callees and exit edges
+
+- `array_move.rs` `BorrowSummary` (built once per module in `lower_module`,
+  JIT lane only): free functions whose scalar-array parameters are only
+  borrowed. A local passed to such a parameter stays releasable. Every
+  co-compiled definition of the name must qualify; a direct call can bind to
+  any of them.
+- `ArrayMoveSites.exit_release_locals`: `return` / `break` / `continue` free
+  the proven locals declared before them, keyed by the statement's ADDRESS in
+  the analysed body. Lowering must see the same `&HirStmt` the analysis saw;
+  a cloned statement finds no entry and leaks on that edge (never a wrong
+  free).
+- Trap: each `[T]` annotation registers its own `TypeId`, so comparing an
+  argument's array type with a parameter's by `TypeId` never matches. Compare
+  the element type.
+- Trap: an imported function carries the attribute
+  `__simple_flatten_module_owner__=<path>`; "has no attributes" excludes every
+  imported function.
+- Trap: `hir::lower` (strict, used by the Rust unit tests) rejects a callee
+  that writes its parameter (`x[0] = 9`, W1006); `simple run` only warns.
+- Specs: `jit_block_array_release_s2_spec.spl`, `array_release_tests.rs`.
+  Design: `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`
+  section 5a.
+
+## 2026-12-01 — JIT array release S3: fresh call results and field-store sources
+
+- `BorrowSummary.fresh_returns`: free functions whose every result (trailing
+  expression and each `return`, `if` expressions split) is a scalar array
+  literal or repeat, a call to another such function, or a local holding one
+  that nothing else can reach. A `Let` from a direct call to one is a fresh
+  initializer; the local is then released by the S1/S2 rules.
+- `lower_call_expr` records the plain `MirInst::Call` it emits
+  (`last_plain_call`). The `Let` trusts a call result only when the stored
+  register is that one, and a call to ANY summarized name that leaves by
+  another arm is a lowering error.
+- `obj.f = x` is an allowed mention of a released local: lowering copies and
+  the local is still released, or, when the store is a direct member of the
+  declaring list and the last mention, hands the buffer over
+  (`ArrayMoveSites.field_store_move_stmts`, keyed by statement address).
+  `block_release_locals` and the move pass's `field_store_locals` are
+  disjoint; a store of a released local that neither copies nor hands over is
+  a lowering error.
+- Not covered: the REPLACED field value through a parameter receiver
+  (`self.f = x` leaks what the field held), arrays inside a struct a call
+  returns, method results.
+- Trap: RSS per frame on the GPU paths varies by 10 MB between runs of one
+  binary (mimalloc, untouched pages). Compare `rt_heap_array_capacity_bytes`
+  and `rt_heap_free_count` instead.
+- Trap: with `SIMPLE_JIT_SPEC_ENTRY=1`, `simple test <spec>` printed
+  `executed on cranelift-jit` for 8 of 131 swept specs; `simple run <spec>`
+  compiled 85 of them without `[engine-demotion] reason=jit-compile-error`.
+  Check for one of the two lines before calling a run JIT evidence.
+- Trap: `hir::lower` (strict) rejects `h.xs = a` on a struct PARAMETER
+  (W1006); pin field stores through a `me` method of a class.
+- Specs: `jit_block_array_release_s3_spec.spl`, `array_release_tests.rs`
+  (`s3_*`). Design section 5b.
+
+## 2026-12-01 — pure-Simple twin frees consumed string temporaries (Lane P)
+
+- Bug: `doc/08_tracking/bug/pure_simple_twin_string_temporaries_never_dropped_2026-12-01.md`;
+  port of the seed's #13318. After each `rt_strcat_tagged` (`+` arm and
+  `lower_string_interpolation` in `_MirLoweringExpr/expr_dispatch.spl`, `+=`
+  in `mir_lowering_stmts.spl` `lower_compound_combine`) the lowering calls
+  `rt_string_free` on consumed operands marked in `fresh_text_temps`: concat
+  results, scalar renders made by `coerce_concat_operand`, interpolation
+  segments. A pass-through operand is freed only when its HIR expression is a
+  `+` or an interpolated literal (`hir_expr_is_fresh_text`), so a let-bound
+  value that reuses the temp's LocalId is never freed.
+- Trap: `MirInstKind.Drop` is a no-op in LLVM codegen; emit the runtime call.
+- Trap: never mark `rt_value_to_string` / `rt_to_string` results fresh: the C
+  runtime returns a string argument unchanged.
+- Trap: every new runtime symbol the lowering emits for all lanes must also be
+  in `baremetal_runtime_symbol_names_v1` and `bm_rt.spl` / `bm_rt32.spl`
+  (here a no-op `rt_string_free`; the arena has no per-object free).
+- Gap: `s += "x{i}"` keeps the right-hand interpolation (no HIR expression at
+  `lower_compound_combine`). The twin lowers `"{x:.2}"` with no renderer and
+  no concat (seen 2026-12-01).
+- Spec: `test/01_unit/compiler/mir/string_temp_drop_spec.spl` (asserts no MIR
+  lowering errors, so a fixture that fails to lower cannot pass vacuously).
+
+## 2026-12-01 — JIT block-end release of struct/class locals
+
+- A struct/class literal is `MirInst::StructInit` -> `rt_alloc` block tagged
+  with bit 0 (vtable at offset 0 of the same block). Nothing freed it before
+  its transient scope ended: ~72 bytes per instance, linear
+  (bug `seed_jit_class_instance_never_freed_2026-12-01.md`).
+- `ReleaseScan.obj_init_ok`: a local whose single `Let` is a `StructInit` of
+  exactly its non-generic, non-snapshot `HirType::Struct` joins the S1
+  candidates. Its only allowed mention is `p.f` (read or write target) at
+  the declared field type (`object_field_access`); method receivers
+  (including a user `len()`), index, arguments, aliases, stores and returns
+  all mark it bad. Summary modes (`deps`, `fresh`) skip it. `&p.f` and `new &T(p.f)` disqualify; any `defer` already poisons the function.
+- Lowering trusts the slot only when the stored register is the `dest` of the
+  `StructInit` just emitted (not an `@inject` constructor call). Release =
+  `Load(I64)`, `& !0x7`, `rt_free` (no new `rt_*` symbol).
+- Not covered: receivers, call arguments, factory results, unbound
+  temporaries, module-init loops, and the field values of a freed block.
+- Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
+  it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
+
+## 2026-12-02 — object release through borrowing receivers and arguments (todo 611)
+
+- `object_borrow.rs` -> `BorrowSummary.obj_params`: per function or `T.m`
+  method, which struct/class params are only BORROWED (every mention a
+  field-chain root via `local_escapes_except`, or lent on to another
+  borrowing receiver/direct-call param; greatest fixpoint). `ReleaseScan`
+  then admits `p.m(..)` (`lent_receiver`) and `f(.., p, ..)`
+  (`borrowed_call_arg`) for an object candidate.
+- Trap: the summary is HIR, the dispatch is chosen later. Lowering re-checks
+  each lend in the releasing function AND in every summarized body
+  (`borrowed_obj_params`): receiver -> `last_plain_method` set only by the
+  two final `MethodCallStatic` arms; argument -> `last_plain_call`.
+  Mismatch = hard `internal:` error (`check_object_lend`), never a late
+  demotion: an exit-edge release inside an inner loop may already be
+  emitted.
+- Trap: a `p.m = v` target can stay a `MethodCall` (property setter, by-name
+  store); it is never a lend on either side.
+- Trap: a trait-typed parameter (`Sq` into `Area`) is refused by the exact
+  `arg.ty == param.ty == local_ty` rule, not by the summary.
+- (Fix 3) Method arguments: `q.m(.., p, ..)` lends `p` to position `pos + 1`
+  of the static `Q.m` (`lent_method_arg`; the lowering re-check lists arg
+  positions too).
+- (Fix 3) Class factories: `compute_fresh_objects` (greatest fixpoint) ->
+  `BorrowSummary.fresh_objects`; the caller releases `val p = f(..)` like a
+  literal once `last_plain_call` confirms the register. Classes only
+  (`!copies_as_value_struct`, never two mechanisms for one slot), no
+  `@inject` ctor types, no `$dupN`. Trap: the factory body may be lowered
+  from a rewritten clone, so `arm_fresh_object_checks` re-derives its shape
+  from the lowered tree and confirms every result source in `lower_expr`
+  (`fresh_obj_pending`), failing closed. Trap: `return_leaves` does not
+  enumerate an if-STATEMENT tail; write `return` or an if-expression.
+- Not covered: static/method factories, site-J entry copies, field values of
+  a freed block, value-struct temporaries, array/string module-init locals.
+- Specs: `jit_receiver_object_release_spec.spl` (red on `dfb9e76b`, run plain
+  AND with HARDEN), `it_loop_receiver_release.spl` (it-denial),
+  `object_release_tests.rs`. Fix 3: `jit_factory_object_release_spec.spl`.
+- Fix 4 (temporaries): `object_borrow::compute_temp_object_releases` plans
+  address-keyed (consumer -> temporaries); `lower_expr` records the temp's
+  register (`record_temp_object`), the consumer arm frees it after checking
+  the EMITTED instruction (`release_temp_objects`: `FieldGet` object or a
+  `Call`/`MethodCallStatic` operand at a borrowed position). Unconfirmed =
+  not freed, never `internal:`. Module-init functions admit object locals
+  only (their `Let`s come from global-initializer expressions). Spec:
+  `jit_temporary_object_release_spec.spl`.
+- Fix 5 (2026-12-03, heap fields + `T.m` factories). The block proof says
+  nothing about FIELD VALUES: `object_field_access` exempts every `p.f`
+  read, a "borrowing" callee may park `p.f`, and a "fresh" factory may
+  return `Outer(inner: self)`. So owned fields are a separate, narrower
+  plan: `object_borrow::owned_fields_of_local` (literal-bound, never lent,
+  every non-scalar chain consumed in place by a scalar index or `len`) ->
+  `ArrayMoveSites::block_release_owned_fields`; `lower_struct_init_expr`
+  records which fields were stored raw (`struct_init_raw_fields`), the `Let`
+  confirms (`confirm_owned_fields`), and `emit_owned_field_releases` reads
+  each value through a synthesized `FieldAccess` (ordinary `FieldGet`
+  layout) before the block's `rt_free`. Factories: `fresh_factory_name_ok`
+  admits `T.m`; a method-factory `Let` confirms through
+  `last_method_result` (the `MethodCall` arm now always takes
+  `last_plain_method` on the JIT lane). Pins:
+  `tests/heap_field_release_tests.rs`; spec:
+  `jit_heap_field_object_release_spec.spl`.
+- Fix 5 traps: an array literal `[a, b]` is typed `[T; 2]`, the field `[T]`
+  (compare elements, not TypeIds); `collect_local_uses_stmt` counts the
+  `Let` itself as one mention; an interpolation already emits one string
+  `Drop` of its own, so pin drops as a delta; a 16 MB budget over 500,000
+  iterations is too close for a 32-byte-per-instance leak (15.6 MB): use
+  1,000,000.
+- Traps: a module-level `val r = _rss_kb()` is a global initialised BEFORE
+  the spec-entry `main` runs the top-level loop, so two such reads are equal;
+  `/usr/bin/time %M` of `bin/simple test` is the daemon client unless the log
+  says "running directly"; a spec factory named `mk` is never summarized
+  (use `make_pt`).
+
+- Fix 6 (2026-12-03, factory-built and lent instances). Three summaries in
+  `object_borrow.rs`: (a) the `self` of a `me` method on a class handle is
+  a borrower (`compute_object_borrows`, `class_handle`); (b)
+  `compute_field_dirty`: per borrowed parameter, the top-level fields the
+  body or a callee it lends to may hold or replace (least fixpoint, the
+  `OwnedFieldUse` walk rooted at the parameter, lends included); (c)
+  `compute_fresh_owned`: per fresh factory, the fields every result leaf
+  fills with a fresh value (meet over leaves and definitions, greatest
+  fixpoint). `owned_fields_of_local` = source fields (literal or factory)
+  minus own dirty uses minus the dirty set of every lend. Lowering:
+  `check_field_keep_summary` re-runs the walk on the tree actually lowered,
+  `confirm_fresh_object_source` requires the promised fields stored raw;
+  both are `internal:` errors, never a wrong free. Pins:
+  `tests/engine_shape_release_tests.rs`; spec:
+  `jit_engine_shape_object_release_spec.spl`.
+- Fix 6 traps: `clear` was in `RECEIVER_DENY`, so `eng.clear(..)` was
+  never a lend (removed: codegen's `rt_clear` table is used only when no
+  `T.clear` function exists); a method body may read a field bare (`buf`
+  for `self.buf`, a `Global` until lowering), so a `Global` that names a
+  receiver field counts as holding it; the MIR test harness rejects bare
+  field reads (`UnknownVariable`), so that rule has no MIR pin; the
+  product `Engine2D` one-shot frame is NOT reached (factory returns
+  through `match` on a `Result`, buffer behind a trait-typed field,
+  `shutdown()` does `self.buf = []`).
+## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
+
+Two lowering contexts look like a function body but are not one. (1) A lambda
+body is lowered into the PARENT's blocks and outlined later, so
+`HirStmt::Return` there used to read the parent's `return_type`, contracts,
+defers and drops. A bare `return` in a nil-bodied lambda became `Return(None)`
+in an outlined function declared I64, which codegen lowers to `ud2` (SIGILL,
+exit 132). `return 7` was boxed for a `-> i64?` parent and came back as 56.
+(2) On the JIT spec entry an sspec `it` is INLINED into `main`, between
+`rt_bdd_it_start_rv` and `rt_bdd_it_end`, so its `return` left `main`.
+
+The fix: `lambda_frames` (whose declared type comes from
+`codegen::lambda_outlined_return_type`, the same rule as
+`create_outlined_function`) plus `lower_lambda_return`, and `example_scopes`
+plus `lower_example_return`, which jumps to the block holding
+`rt_bdd_it_end`. The innermost scope wins. A lambda's `defer` is scoped to the lambda
+(depth recorded on entry, run on every lambda exit, stack truncated after), and
+generator/future bodies hide both scope stacks (`lower_outlined_body_expr`).
+Because an example `return` skips forward over spliced `Let`s, `ExitReleaseWalk`
+denies S1 release for `Let`s declared directly in a list holding
+`rt_bdd_it_start_rv` (they leak; releasing them double-freed in a loop), and
+`compute_struct_return_releases` skips such lists for the returned-struct plan.
+Spec:
+`test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
+`doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries (seed, 2026-12-03)
+
+`f(g(x))`: when `g` is in `fresh_struct_returns` and `f`'s parameter is in
+`entry_copy_params` (`returned_struct_free::compute_entry_copy_params`: every
+definition keeps the site-J entry copy and mentions the parameter only as a
+field chain, a result leaf, or a bare argument to another copying parameter),
+the caller frees the temporary after the call. `lower_expr` records the
+temporary's register (`record_struct_arg_temp`, plain call arm only, poisoned
+on a second lowering) and the `Call` arm releases it
+(`release_struct_arg_temps`) after checking the register sits at that position
+of the emitted `Call`. Inner frees are `fresh_inner_fields(g)` intersected with
+`entry_copy_deep_value_fields`. Widening `site_j_keeps_entry_copy` elision
+moves this proof with it. Tests:
+`src/compiler_rust/compiler/tests/returned_struct_arg_temp_free.rs`.
+
+## 2026-12-03 — pure-Simple twin: literal-bound object locals released on the Cranelift JIT lane (todo 611, slice 1)
+
+- The self-hosted JIT lane had no instance release at all. The driver JIT path
+  runs `cranelift_jit_run_main`, where `Aggregate(Struct)` is an `rt_alloc`
+  block tagged with bit 0. `CodegenPipeline` (stack slots) is only behind the
+  HIR entry points, so the "stack slots" comments do not describe that path.
+- Opt-in `MirLowering.free_literal_object_locals`, set by
+  `driver_mir_frees_literal_object_locals` (JIT mode and lane name `cranelift`).
+  It reuses the returned-struct release frames in `returned_struct_free_v1.spl`;
+  both opt-ins share the frames, the escape scan and the guarded `rt_free`.
+- Two proofs are needed: the HIR one (`rsf_expr_is_object_literal_v1`, escape
+  scan, `total == 1 + later`) and the lowering one (the bound local is
+  `last_literal_object_local`, the Aggregate dest just emitted).
+- Trap: a runtime import needs its exact provider signature. `rt_free` is
+  `(i64) -> ()`; the adapter's default `i64 -> i64` import is refused as
+  `E-JIT-RUNTIME-EXTERN-UNBOUND`. A MIR-shape spec cannot see this. Run the
+  code through `k1_jit_lane_run_modules_v1`
+  (`test/01_unit/compiler/backend/k1_jit_literal_object_release_exec_spec.spl`).
+- Trap: a holder that is itself only field-read is released. In
+  `val b = Box(held: p); b.held.x` the `Box` block is freed and `p` is kept.
+- Measured: 8,000,000 instances cost 576 MB with the release off and nothing
+  with it on. The slice 2 section below ports part of Fix 2 and Fix 3.
+  See `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries, pure-Simple twin (2026-12-03)
+
+Twin of seed #13941. `compute_entry_copy_params_v1` (`returned_struct_free_v1.spl`) admits a
+by-value struct parameter only when every definition keeps its site-J entry copy and mentions
+it as a field chain, a result leaf, or a bare argument to another copying parameter; a
+read-only leaf shape is refused (this HIR often lacks field types, so elision cannot be ruled
+out). The direct call arm records each plain fresh-call argument (position, register,
+producer) and `release_struct_arg_temps_v1` frees it after the call only if the emitted `Call`
+carries that register at that position exactly once. Spec:
+`test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`. Bug doc: "Arg temp free
+twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## Site F in place, entry-copy exit plan, gated wrapped release (seed, 2026-12-03)
+
+- Site F (`lower_struct_init_expr`): a field initialiser that is an inline
+  `StructInit` of exactly the declared field type, and lowered to a
+  `MirInst::StructInit` of that type, is stored without `copy_if_value_type`
+  (`is_inline_struct_literal_block`). Anything else keeps the copy.
+- Site-J exit free: `returned_struct_free::param_copy_exit_plan` replaces the
+  bare `struct_param_copy_escapes` gate. A bare argument at an
+  `entry_copy_params` position is a lend, not an escape (a result leaf IS an
+  escape here); each lend must be confirmed by `confirm_param_copy_lends`
+  (plain `Call <callee>`, operand count, a `Load` of the parameter slot at
+  that position) or the copy is kept. `ParamCopyFree::inner` lists the
+  deep-copied blocks freed with it, only when all other mentions are scalar
+  field reads. Trap: a `mut` relay returns the caller's block, so "every
+  callee copies anyway" is false; sabotaging the lend rule SEGVs.
+- `emit_wrapped_release`: the seed gates the payload free on the heap tag
+  only, so a `Result` with a heap `Err` type (`WrappedStruct::err_gated`) must
+  read `rt_enum_check_variant(r, 0, Ok)` BEFORE `rt_enum_release_fresh` and
+  free the payload in the `Ok` branch only. Count tests cannot see a missing
+  gate; `returned_result_free.rs` has a reachability test for it.
+
+Tests: `struct_literal_inline_field_in_place.rs`,
+`struct_param_copy_exit_free.rs`, `returned_result_free.rs`.
+
+## Inner-free plans are trees (seed, 2026-12-03)
+
+`fresh_inner_fields`, `entry_copy_deep_value_fields` and `ParamCopyFree::inner`
+hold `returned_struct_free::InnerFree { index, ty, nested }`, not flat
+`(index, type)` pairs. Literal leaves list every level of inline literal
+(`literal_inner_fields`); entry copies list the `AggregateFieldCopy.nested`
+tree of `struct_deep_fields`. Combine plans only with `intersect_inner`
+(recursive); `Vec::contains` on trees silently drops whole fields.
+`emit_guarded_struct_free_with_inner` frees children first. Caller proofs
+(scalar field chains) are depth-independent. Tests:
+`returned_struct_deep_inner_free.rs`.
+
+
+## 2026-12-03 — pure-Simple twin, slice 2: factory results, lends, loop exits (todo 611)
+
+- Same opt-in (`free_literal_object_locals`), same frames. All of it is in
+  `returned_struct_free_v1.spl` below the slice-2 banner.
+- Two per-module summaries, built by `compute_object_borrow_summaries_v1`:
+  - `object_borrow_params`: link name to one entry per parameter. The entry is
+    the struct or class symbol id when every mention of the parameter is a
+    field chain (`rsf_escape_scan_v1 == 0`), else -1.
+  - `fresh_object_returns`: link name to the result's symbol id. Every
+    `return e` and the tail must be a literal of the declared return type, or
+    a local bound once to one and otherwise only field-accessed.
+- Caller rule (`scan_object_release_let_v1`): the bare-mention count of the
+  local must equal its lend count (`rsf_object_lend_count_v1`). A lend is a
+  positional argument of a direct call at a borrowed parameter of the same
+  symbol. Named arguments and an arity mismatch are not lends.
+- Lowering re-checks, as in the seed:
+  - A lend is confirmed in `lower_call` when the call left
+    `last_plain_struct_call_name` equal to the summarized link. An unconfirmed
+    lend revokes the release. If a free was already emitted on an earlier
+    edge it is a fatal `internal: object release proof failed` error.
+  - A factory body is checked at each `return` and at the tail: the result
+    local must be in `literal_object_dest_locals`. Otherwise it is a fatal
+    `internal: fresh object factory result is not a fresh instance` error.
+  - A caller binding of a factory result is released only when it holds the
+    result of the plain direct call of that factory.
+- `break` and `continue` release every frame whose recorded
+  `loop_stack.len()` (`returned_struct_release_frame_loops`) is at least the
+  current one. The frames stay on the stack. `?` exits already released in
+  slice 1; they share the `return` path.
+- Trap: a top-level `defer` is not a HIR node. The frontend replays its body
+  as plain statements before each `return` and at the end of the body
+  (`convert_nodes.spl`, bug #172), and saves the return value first. So the
+  release follows the deferred body. The exec spec runs this shape.
+- Trap: closures do not run on this lane yet (`rt_closure_get_capture` is
+  unbound in the provider table), so closure negatives are MIR-shape only.
+- Trap: an ineligible FREE definition poisons its bare name. Methods no
+  longer do (slice 3).
+- Not ported here: unbound temporaries (Fix 4), heap field values (Fix 5,
+  6), and the array release S1 to S3. Slice 3 below adds method lends,
+  transitive lends and forwarding factories.
+- Specs: `test/01_unit/compiler/50.mir/object_lend_factory_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`.
+  `OBJ_RELEASE_CONTROL=1` on the exec spec doubles the frees of `main`;
+  `SIMPLE_MEM_HARDEN=1` then reports `double free of block`.
+- Overlap with the argument-temporary pass (`release_struct_arg_temps_v1`,
+  `free_returned_structs`): the two cannot free one value. That pass frees
+  only an unbound call-expression argument; the lend release frees only a
+  `Let`-bound local passed as a bare name. A binding of a
+  `fresh_struct_returns` call belongs to the returned-struct scan
+  (`call_link != ""`), and the lend scan stands down for it. The exec spec
+  runs the three shapes with both opt-ins on. The per-function slice state is
+  saved and restored around a nested `lower_function`, like the frames.
+
+## 2026-12-03 — pure-Simple twin, slice 3: method lends, transitive lends, forwarding factories (todo 611)
+
+- Same opt-in and frames. Code is in `returned_struct_free_v1.spl`
+  (`compute_object_borrow_summaries_v1` and the `*_method_*` helpers).
+- `object_borrow_params` now also holds instance methods, keyed by link name
+  (`app.main.Pt.sum`). Entry 0 is `self`. A `me` method's `self` is admitted
+  for classes only.
+- A method lend is `p.m(..)` or `q.m(.., p, ..)` whose HIR resolution is
+  `InstanceMethod(type_id, method_id)`. The receiver also needs
+  `type_id == the local's symbol`. Any other resolution (`Unresolved`,
+  trait, UFCS, static) is not a lend.
+- Transitive rule: a parameter is borrowed when its bare mentions are all
+  lends to borrowed parameters. It is a greatest fixpoint (start optimistic,
+  drop until stable), so direct and mutual recursion are admitted.
+- Forwarding factories: a result may be the direct call of a function already
+  in `fresh_object_returns`, or a local bound once to a literal or to such a
+  call. The local may be lent before it is returned. It is a least fixpoint,
+  so a self-recursive factory is not a factory.
+- Lowering re-checks:
+  - The `InstanceMethod` arm of `lower_method_call_by_resolution_v1` records
+    the call it emitted (`note_plain_method_call_v1`: callee name, operand
+    count, receiver symbol). The `MethodCall` dispatch in `expr_dispatch.spl`
+    then confirms or revokes (`confirm_object_method_lends_v1`).
+    `lower_method_call` has many early exits; none of them records, so they
+    all revoke.
+  - `object_borrow_proof_lends` lists, per link, the parameters and factory
+    result locals whose summary entry relies on lends in that body.
+    `reset_object_release_function_state_v1` loads them as
+    `object_borrow_proof_syms`. A lend of one of these that does not lower as
+    the plain call is a fatal `internal: object borrow proof failed` error at
+    that call, because callers already rely on the summary. They are checked
+    one by one, not counted.
+  - `confirm_fresh_object_result_v1` also accepts the result of the plain
+    direct call of a factory of the same symbol, and a local bound to one.
+- Trap: `lower_block` does not lower the statements after a `return`,
+  `break` or `continue`. A lend there is counted by the HIR scan and never
+  confirmed. (Follow-up 2026-12-04) `note_object_lends_skipped_v1` counts,
+  per released sym (`object_lend_symbol`), the lends inside each dropped
+  suffix into `object_lend_skipped`; the end-of-function backstop accepts a
+  shortfall of exactly that sym's own skipped lends, never another sym's
+  (spec pins `k_dead_local` and a direct backstop case).
+- (Follow-up 2026-12-04) A receiver-less call `stash()` in a method lowers to
+  `Call(Error)` in HIR (probed), a body hazard, so such a method is never
+  summarized; the dead `rsf_body_calls_symbol_in_v1` guard was deleted.
+- Trap: `len` is in `am_call_name_intercepted` (the free call `len(x)`), so
+  `rsf_name_eligible_v1` refused a user method `len` — HIR does resolve
+  `b.len()` on a class as `InstanceMethod`. (Follow-up 2026-12-04) instance
+  methods use `rsf_instance_method_name_eligible_v1`, which admits `len`;
+  builtin `.len()` on arrays/text never resolves to a user method.
+- Trap: a method and a free function of one name have different link names
+  (`app.main.Pt.sum`, `app.main.sum`). Two methods with one link name
+  (overloads) drop each other.
+- Not ported: conditional factories (`if c: A(..) else: A(..)` as the
+  result), static and method factories, unbound temporaries (Fix 4), heap
+  field values (Fix 5, 6), the array release S1 to S3.
+- Specs: `test/01_unit/compiler/50.mir/object_method_lend_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
+  Five slice-2 pins moved on purpose (`k_method`, `k_me`, `k_forward`,
+  `k_receiver`, `k_me_receiver`: 0 to 1).
+
+## Literal-bound struct locals released on native (seed, 2026-12-03)
+
+`val p = S(..)` (value struct) joins `StructReturnReleases::release_locals`
+via `literal_locals`; the todo-611 `block_release_locals` path that also
+covers it is JIT-only (`block_array_release`), so native freed nothing.
+Lends: bare args at `literal_lend_params` = `entry_copy_params` +
+`compute_leaf_borrow_params` (non-`mut` read-only leaf), confirmed by
+`confirm_param_copy_lends` (entries share `param_copy_lends`, keyed by local
+index); `emit_struct_release_of_local` skips the free while any lend of the
+local is unconfirmed. Trap: a probe that reads an alias only inside the same
+iteration cannot see a wrong free at list end; hold the alias in an outer
+`var` across iterations (`relay_mut`, generic identity). Tests:
+`struct_literal_local_release.rs`.
+
+## Site F, lent entry copy, heap-Err release: pure-Simple twin of #13963 (2026-12-03)
+
+- Site F: the twin's struct construct never copied a field initialiser, so the
+  seed's in-place literal fix needs no twin. Local and global initialisers are
+  shared, not snapshotted (a named gap); pinned by
+  `struct_literal_inline_field_in_place_spec.spl`.
+- Lent entry copy: `rsf_param_copy_exit_plan_v1` replaces
+  `struct_param_copy_escapes_v1`. Bare lends to `entry_copy_params` positions
+  are planned while `arg_temp_enabled` holds and confirmed in the call arm by
+  `confirm_param_copy_lends_v1`; confirmed must equal planned or the copy is
+  kept. In a plain frame where every field chain ends in a primitive scalar,
+  the deep-copied inner blocks are freed too (`emit_param_copy_frees_v1`
+  `inner_lists`). Spec: `struct_param_copy_free_on_exit_spec.spl`.
+- Heap `Err`: `rsf_wrapped_enum_name_v1` admits any `Err` type, because
+  `emit_wrapped_release_v1` was always variant-gated. Spec:
+  `returned_result_free_spec.spl`.
+- Bug doc: "Pure-Simple twin of #13963" in
+  `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## 2026-12-03 — pure-Simple twin, slice 4: unbound object temporaries and conditional, static, and method factories (todo 611)
+
+- Conditional factories: `rsf_def_fresh_object_shape_v1` enumerates all
+  `Return(Some(e))` and tail `If`/`IfChain`/`Block` leaves via
+  `rsf_collect_return_leaves_v1`; `lower_if`/`lower_if_chain` call
+  `rsf_mark_joined_fresh_object_v1` when an `else` covers every reaching arm and
+  each arm yields a fresh local; `confirm_fresh_object_result_v1` checks
+  `rsf_local_is_fresh_object_v1`.
+- Static and method factories: in pure-Simple HIR, `static fn` has
+  `fn_def.is_method == false` and `fn_def.is_static == true`, so
+  `compute_object_borrow_summaries_v1` and `rsf_static_method_shape_eligible_v1`
+  must gate on `fn_def.is_static` directly (keeping `method_symbol_ids` strictly
+  for instance methods `fn_def.is_method and not fn_def.is_static`).
+- Method calls on unbound temporaries (`Pt(..).sum()`, `Pt(..).twin()`,
+  `Pt.origin()`, `Pt.make_at(..)`) frequently carry `MethodResolution.Unresolved`
+  under MIR lowering when type inference did not populate `resolution`:
+  - `method_calls_literals.spl` records `note_plain_static_method_call_v1` and
+    `note_plain_method_call_v1` + `release_resolved_method_temp_objects_v1` in
+    the `case Unresolved:` static-method and instance-method dispatch paths in
+    addition to `StaticMethod`/`InstanceMethod`;
+  - `rsf_fresh_object_call_link_v1` uses `rsf_unresolved_static_method_link_v1`
+    and `rsf_unresolved_instance_method_link_v1` so nested factory temporaries
+    (`Pt(..).twin().sum()`) and conditional static/method leaves are recognized
+    both in HIR scans and at lowering confirmation.
+- On the Cranelift JIT lane (`k1_jit_lane_run_modules_v1`), module-level class
+  globals (`G_BASE`, `G_PARK1`, `G_PARK2`) are not pre-initialized before
+  `main`, so JIT fixtures must assign them inside `main` rather than relying on
+  top-level non-constant struct initializers.
+- Specs: `test/01_unit/compiler/50.mir/object_temp_conditional_factory_release_spec.spl`
+  (8/8) and `test/01_unit/compiler/backend/k1_jit_object_temp_conditional_factory_release_exec_spec.spl`
+  (3/3; `+934 MiB` RSS saved at 1M churn under `SIMPLE_MEM_HARDEN=1` +
+  `SIMPLE_ARRAY_FREE_QUARANTINE=1`).
+- Not ported yet: heap-field ownership summaries (Fix 5/6) and scalar array
+  release (S1–S3).
+
+## 2026-12-04 — text accumulator release (TODO 510)
+
+- `text_accum_release_v1` (`50.mir/array_move/text_accum_release_v1.spl`) runs on every
+  lowered function right after `end_function()` (`_MirLowering/function_lowering.spl`) and
+  emits `rt_string_free(L)` before a self-append copy-back `L = Copy(<rt_strcat_tagged result>)`.
+- Proof, all on the finished MIR: `L` is a `LocalKind.Var` `Opaque("str")` local; every write
+  is a strcat result or a text-literal `Const` through a single-use temp defined earlier in the
+  SAME block (a hoisted def would be stored, and freed, every iteration); every read outside a
+  `MirCallOrigin.Runtime` call to
+  `rt_strcat_tagged` / `rt_string_char_count` / `rt_string_len` / `rt_text_eq_any` is an
+  escape, and no release site may be reachable (CFG, back edges included) from an escape.
+  Unmodelled instruction/terminator kinds leave the function unchanged.
+- Trap: a lowering change that routes a text read through a new runtime call (e.g. a
+  conversion that may return its argument) is automatically an escape -- add a call to the
+  allowlist only if it neither returns nor retains its argument.
+- `StringBuilderOpt` treats `rt_string_free(s)` inside a chain as part of the chain and drops it.
+- Not handled: params, fields, globals, call-seeded accumulators, lambda bodies (separate
+  `end_function()` in `lower_lambda_value_for_type`). Class methods are covered (same call
+  site) but only observed on boot path `""` in the spec harness. Spec
+  `test/01_unit/compiler/mir/text_accum_release_spec.spl`; record
+  `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md`.
+
+## Nested inner free and literal-bound struct local, pure-Simple twin of #14093 (2026-12-04)
+
+- Inner-free plans are trees, encoded as a flat `[i64]` of
+  `rsf_tree_node_v1` nodes (`[index, child word count, ..children]`; helpers
+  `rsf_tree_split_v1`, `rsf_tree_children_v1`, `rsf_intersect_indices_v1`).
+  Emission recurses (`emit_guarded_struct_free_with_inner_v1`,
+  `emit_param_copy_frees_v1`); a sub-field is freed before its owner, each behind
+  its own heap-tag guard. Never list a level the entry copy did not duplicate:
+  `rsf_entry_copy_inner_tree_v1` mirrors `copy_struct_value_recursive`.
+- `val p = Memo(..)` joins the release set (`scan_literal_struct_let_v1`,
+  `maybe_register_literal_struct_let_v1`). Lends use `literal_lend_params`
+  (entry-copy positions plus read-only-leaf borrows), planned in
+  `param_copy_lend_*` at the `Let` (after the per-function reset) and confirmed
+  per call; the release edge checks `param_copy_lends_confirmed_v1`. Traps: read
+  `last_literal_object_local` before `maybe_register_literal_object_let_v1`
+  zeroes it; the leaf-borrow predicate is positive, never "not
+  `site_j_keeps_struct_entry_copy_v1`" (that also admits `mut` siblings and short
+  params); `compute_entry_copy_params_v1` must not require a fresh return.
+- AOT LLVM only (`free_returned_structs`); `free_literal_object_locals` (JIT,
+  todo 611) turns this release off. Spec
+  `test/01_unit/compiler/50.mir/struct_literal_local_release_spec.spl`; bug doc
+  "Pure-Simple twin of #14093" in
+  `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## 2026-12-04 — Option methods must read a presence-bit word's bit
+
+- `d.get(k)` over int values, `.?` and `.ok`/`.err` produce a DECODED
+  payload-or-nil word and record its presence bit in `presence_word_locals`
+  (`presence_word_bit(id)`, copied onto `val` bindings). A present `3` IS the
+  nil word (`RT_NIL`), so no runtime helper can answer presence from the word.
+- Every consumer must test the bit: `== nil`, `.?`, `??` did; `.is_none()`,
+  `.is_some()` and `.unwrap()` in `try_lower_option_method` did not, and
+  `.unwrap()` also decoded the word a second time (`4 >> 3 == 0`). The P4
+  compiler then lost the `print` (3) and `println` (4) builtin tags.
+- A new Option consumer must check `presence_word_bit` first and must not mark
+  the payload as a runtime value. Spec
+  `test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`; bug
+  `doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md`.
+
+## 2026-12-05 — a `var` keeps its presence bit in a mutable bool slot
+
+- The Let copy path gives every presence-word binding (`val` and `var`) its
+  own bool slot: `presence_word_locals[binding] = slot`, `slot = copy(bit)`.
+  A `val y = x` therefore snapshots `x`'s bit instead of aliasing its slot.
+- `lower_assign_var` routes a write to such a `var` through
+  `assign_presence_word_var`, which always writes the word AND the slot:
+  another presence word copies both; `nil` writes word 3 and `false`; a
+  provably scalar payload (`x = 5`) writes the raw word and `true` (no
+  `rt_enum_new`); any other optional value is classified once at the write
+  (`rt_is_some` + `rt_unwrap_or_self`). The var's markers and HIR type are
+  never changed there.
+- The slot is a mutable local, so loops and `if` merges are sound by
+  construction. Never remap or erase a var's `presence_word_locals` entry
+  after its binding: the maps are flow-insensitive, and a reader lowered
+  before the write (a loop body) would disagree with one lowered after it.
+- Consumers that do NOT read the bit get the handle it describes,
+  `presence_word_as_option_handle` (`switch_operators_calls.spl`):
+  `bit ? Some(word) : nil`. Wired at `ensure_option_handle` (returns,
+  arguments, Optional-typed stores and bindings), the `lower_enum_match_flat`
+  scrutinee, and every Option method except `is_some`/`is_none`/`unwrap`. The
+  runtime classifier used to read a present 3 as nil there and decode the
+  already-decoded word again.
+
+## 2026-12-05 — presence-bit consumer audit (box only where a value is kept)
+
+- Two rules for an int presence word (`presence_scalar_word_bit(local) >= 0`):
+  - A consumer that keeps an Option VALUE gets the handle, through
+    `presence_optional_value_handle`. That helper boxes only while the
+    local's own HIR type is `Optional`. The `if val` / `while val` binder
+    also has a bit, but it is payload-typed and must stay a plain int; an
+    ungated version boxed `xs.push(v)`. `box_runtime_value`
+    does this first: the word is marked a runtime value, so it used to go into
+    containers unchanged. That one hook covers array literals, `push`, index
+    stores, dict values and generic `T` arguments. Tuple literals and closure
+    captures do not box, so they call `presence_word_as_option_handle` directly.
+  - A consumer that only tests or compares reads the bit and the word, with no
+    runtime call. These are `lower_cond_operand` (`.?` and a bare `if x:`),
+    `lower_scalar_optional_eq_plain` / `_eq_optional` (through
+    `scalar_optional_is_none_v1`), and the `rt_unwrap_or_self` path of
+    `option_scalar_payload_via`, where the word is its own payload.
+    `rt_unwrap_or_trap` still goes through the handle, so absence traps on
+    the bit.
+- An inline `.ok` in a container used to be boxed with `rt_value_int_wide`,
+  as a plain int rather than an Option.
+- Still open:
+  - String interpolation has no defined Option rendering for any `i64?`. A
+    param renders as a tuple pair and the seed interpreter prints
+    `Option::Some(<enum@..>)`, even for nil. So the word is left as is.
+  - `for v in opt` does not lower even for an `i64?` param.
+  - Generic-class method arguments (`Bx<i64?>.put(hit)`) pass the raw word,
+    not the handle. They bypass `lower_method_call_arg`'s typed paths.
+  - Measure consumer changes with a control: lower the same body with
+    `hit: i64?` as a parameter and diff the MIR call and label lists against
+    base. Binder and control lines must stay byte-identical.
+  - Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl`.
+
+## 2026-12-04 — pure-Simple twin, slice 5: owned nested class-literal fields (todo 611)
+
+- A released literal-bound local (`val o = Outer(inner: Pt(..), n: ..)`) also
+  frees a field whose named initializer is a class literal of the field's
+  declared class type, through the existing `returned_struct_inner_syms` +
+  `emit_guarded_struct_free_with_inner_v1` path (inner guarded `rt_free`
+  inside the outer guard, on every release edge).
+- Scan: `rsf_literal_owned_object_fields_v1`, only when the local has zero
+  bare mentions (no lend, method call, alias: the borrow summary proves where
+  the BLOCK goes, not where `o.f` goes). Every outermost chain through `f`
+  must be exactly `o.f.g` with `g` scalar (`rsf_layout_field_is_scalar_v1`);
+  any other chain drops `f`. Classes only (`rsf_class_layout_key_v1`): a value
+  struct is copied on store. Positional arguments and repeated names: kept.
+- Lowering confirmation: `lower_struct_construct_core` resets
+  `last_literal_object_local` before each field value and records the fields
+  whose stored operand IS the nested literal's own `Aggregate(Struct)` dest
+  (`last_literal_object_owned_indices/_names`, consumed by
+  `maybe_register_literal_object_let_v1`). Unconfirmed = leak, never a free.
+- One level only: `Deep(mid: Outer(inner: Pt(..)))` frees `mid`, not
+  `mid.inner`. Array and string fields are not ported: array literals do not
+  run on the Cranelift JIT lane (`rt_array_push` signature refused,
+  `rt_value_int_wide` unbound; probed 2026-12-04).
+- Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.
+
+## 2026-12-05 — pure-Simple twin: array literal place copy + fresh array release (seed #14249 / #14275)
+
+- `lower_array_lit` (`method_calls_literals.spl`) snapshots a value struct read from a named place
+  (`Var`/`NamedVar`/`Field`/`Index`) through `maybe_copy_struct_value` (not opt-in), so `[x, x]` holds two
+  blocks. An `Index` place is NOT snapshotted: the decoded element local is `i64`-typed and the copy declines
+  (same limit as `val e = xs[0]`). The last bare mention of a by-value parameter in a returned literal MOVES
+  its entry copy (`compute_array_literal_moves_v1`, decided from HIR: one return-leaf literal, every mention
+  a direct bare element, param keeps its site-J entry copy). Spec `array_literal_place_copy_spec.spl`.
+- Release (opt-in `free_returned_structs`, `returned_struct_free_v1.spl`): `compute_fresh_array_returns_v1`
+  admits callees whose every leaf is a non-empty literal of struct literals, fresh-struct calls or
+  entry-copy parameters; `scan_array_release_let_v1` admits `val r = [..]` / `val r = fresh_array_fn(..)`
+  whose other mentions are `r.len()` or scalar field reads through an index (`rsf_array_read_exempt_count_v1`;
+  HIR fields carry no types, the element layout decides); `maybe_register_array_let_v1` confirms the binding
+  is a plain `Copy` of the `ArrayLit` aggregate / plain call result; `emit_fresh_array_release_v1` loops
+  `rt_array_len`/`rt_array_get`, guarded `rt_free` per element, then `rt_array_free`. Elements are freed only
+  when `array_lit_owned` (every element confirmed a snapshot, moved entry copy, struct literal or fresh
+  call) holds; class arrays and unconfirmed literals free the buffer only. Spec `array_literal_release_spec.spl`.
+- Rust seed twin (`returned_struct_free.rs`, 2026-12-05): also releases `[i64]/[i32]/[f64]/[bool]` fresh arrays (buffer
+  only; packed `[f64]` literal confirmed by `rt_array_new_with_cap_f64`) and `var r: [S] = []` arrays built by `push`
+  (elements owned only when EVERY push arg is a struct literal / fresh-struct call: `push` does not snapshot, so a
+  pushed place aliases and is never owned); a callee `var r = []; r.push(make(i)); r` is a fresh-array callee. The Simple
+  twin has none of this yet.
+- Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
+  params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.

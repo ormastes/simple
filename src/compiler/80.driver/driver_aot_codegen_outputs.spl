@@ -1,8 +1,12 @@
 # Driver AOT source and GPU text outputs.
 
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.backend.gpu_backend_metadata.{gpu_backend_plan_module_kernels}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.backend.backend_helpers.{compile_module_with_backend}
 use compiler.backend.backend_types.{CompiledModule}
+use compiler.backend.backend_plugin.loader.{load_backend}
+use compiler.backend.backend_plugin.session.{BackendSession}
 use compiler.backend.cmake_gen.{generate_cmake_for_modules}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.common.driver_core_types.{CompileResult, compileoptions_effective_mir_opt_level}
@@ -10,6 +14,15 @@ use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_source_loading.{_driver_entry_import_dirname}
 use compiler.driver.aot_output_aggregation.{aot_join_text_fragments, aot_join_wat_fragments}
 use compiler.common.config.{Logger}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_portable_mir_backend_request_v1,
+    driver_vulkan_plugin_request_error_v1,
+    driver_opencl_plugin_request_error_v1,
+    driver_hip_plugin_request_error_v1
+}
+use compiler.driver.driver_lean_source_assembly.{driver_assemble_lean_source_v1}
+use compiler.driver.driver_lua_source_assembly.{driver_assemble_lua_source_v1}
+use compiler.mir.mir_instruction_graph.{MirModule}
 
 extern fn rt_dir_create(path: text, recursive: bool) -> bool
 extern fn rt_path_join(a: text, b: text) -> text
@@ -29,14 +42,76 @@ fn output_log_info(log: Logger, message: text):
 fn output_mir_opt_level(ctx: CompileContext) -> i64:
     compileoptions_effective_mir_opt_level(ctx.options)
 
+fn compile_portable_text_fragment_v1(backend: text, module: MirModule, release: bool, opt_level: i64,
+        provider: BackendSession?) -> Result<(text, text), text>:
+    if val session = provider:
+        val output = match session.compile_module(module):
+            case Ok(value): value
+            case Err(error): return Err(error.message)
+        if not output.has_text_output or output.has_object_code:
+            return Err("backend provider did not return source output")
+        return Ok((output.text_output, output.header_output))
+    val compiled: CompiledModule = match compile_module_with_backend(backend, module, release, opt_level):
+        case Ok(value): value
+        case Err(error): return Err(error.message)
+    val header = if compiled.has_llvm_ir: compiled.llvm_ir else: ""
+    Ok((compiled.assembly ?? "", header))
+
 impl CompilerDriver:
     me compile_to_c(output: text) -> CompileResult:
         """Compile all MIR modules to C++20 source."""
-        if output.ends_with(".cpp") or output.ends_with(".c") or output.ends_with(".cxx"):
-            return self.compile_to_c_single_file(output)
-        self.compile_to_c_directory(output)
+        if self.ctx.options.backend_plugin_path != "":
+            return self.compile_portable_mir_backend_v1("c", output)
+        self.compile_c_with_provider_v1(output, None)
 
-    me compile_to_c_single_file(output: text) -> CompileResult:
+    me compile_portable_mir_backend_v1(backend: text, output: text) -> CompileResult:
+        val request = driver_portable_mir_backend_request_v1(backend, self.ctx.native_target,
+            output_mir_opt_level(self.ctx), self.ctx.options.backend_plugin_path)
+        var session = match load_backend(request):
+            case Ok(value): value
+            case Err(error):
+                return CompileResult.CodegenError(error.code() + ": " + error.diagnostic())
+        val provider: BackendSession? = Some(session)
+        val result = match backend:
+            case "c": self.compile_c_with_provider_v1(output, provider)
+            case "cuda": self.compile_to_cuda(output, provider)
+            case "hip": self.compile_hip_source_with_provider_v1(output, provider)
+            case "opencl": self.compile_to_opencl(output, provider)
+            case "vulkan": self.compile_to_vulkan(output, provider)
+            case "wasm": self.compile_to_wasm(output, provider)
+            case "lua" | "lean" | "metal" | "tla": self.compile_portable_text_file_v1(backend, output, provider)
+            case _: CompileResult.CodegenError("unsupported portable MIR output backend: " + backend)
+        if not session.close():
+            return CompileResult.CodegenError("BACKEND_PLUGIN_TEARDOWN_FAILED: backend session close failed")
+        result
+
+    me compile_portable_text_file_v1(backend: text, output: text, provider: BackendSession?) -> CompileResult:
+        val ctx = self.ctx
+        val opt_level = output_mir_opt_level(ctx)
+        var fragments: [text] = []
+        for name in ctx.mir_modules.keys():
+            match compile_portable_text_fragment_v1(backend, ctx.mir_modules[name],
+                    ctx.options.release, opt_level, provider):
+                case Ok((source, _)): fragments.push(source)
+                case Err(reason): return CompileResult.CodegenError("source emission failed in {name}: {reason}")
+        val source = if backend == "lean":
+            driver_assemble_lean_source_v1(fragments)
+        elif backend == "lua":
+            match driver_assemble_lua_source_v1(fragments):
+                case Ok(value): value
+                case Err(reason): return CompileResult.CodegenError(reason)
+        else:
+            aot_join_text_fragments(fragments)
+        if not file_atomic_write(output, source):
+            return CompileResult.CodegenError("failed to write backend output to " + output)
+        CompileResult.Success(output)
+
+    me compile_c_with_provider_v1(output: text, provider: BackendSession?) -> CompileResult:
+        if output.ends_with(".cpp") or output.ends_with(".c") or output.ends_with(".cxx"):
+            return self.compile_to_c_single_file(output, provider)
+        self.compile_to_c_directory(output, provider)
+
+    me compile_to_c_single_file(output: text, provider: BackendSession?) -> CompileResult:
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -46,13 +121,9 @@ impl CompilerDriver:
         var c_fragments: [text] = []
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module: {name}")
-            val compiled = compile_module_with_backend(
-                "c", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "C codegen error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
-            c_fragments.push(module.assembly)
+            match compile_portable_text_fragment_v1("c", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok((source, _)): c_fragments.push(source)
+                case Err(reason): return CompileResult.CodegenError("C codegen error in {name}: {reason}")
 
         val all_c_source = aot_join_text_fragments(c_fragments)
         if not file_atomic_write(output, all_c_source):
@@ -60,7 +131,7 @@ impl CompilerDriver:
         output_log_info(log, "C++20 source written to {output}")
         CompileResult.Success(output)
 
-    me compile_to_c_directory(output_dir: text) -> CompileResult:
+    me compile_to_c_directory(output_dir: text, provider: BackendSession?) -> CompileResult:
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -74,25 +145,23 @@ impl CompilerDriver:
         var module_files: [(text, text)] = []
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module: {name}")
-            val compiled = compile_module_with_backend(
-                "c", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "C codegen error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
+            val (source, header) = match compile_portable_text_fragment_v1(
+                    "c", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok(value): value
+                case Err(reason): return CompileResult.CodegenError("C codegen error in {name}: {reason}")
             val rel_path = name.replace(".", "/") + ".cpp"
             val full_path = rt_path_join(output_dir, rel_path)
             val parent_dir = _driver_entry_import_dirname(full_path)
             if not rt_dir_create(parent_dir, true):
                 return CompileResult.CodegenError(
                     "Failed to create directory {parent_dir}")
-            if not file_atomic_write(full_path, module.assembly):
+            if not file_atomic_write(full_path, source):
                 return CompileResult.CodegenError("Failed to write {full_path}")
 
-            if module.has_llvm_ir and module.llvm_ir != "":
+            if header != "":
                 val h_rel_path = name.replace(".", "/") + ".h"
                 val h_full_path = rt_path_join(output_dir, h_rel_path)
-                if not file_atomic_write(h_full_path, module.llvm_ir):
+                if not file_atomic_write(h_full_path, header):
                     return CompileResult.CodegenError("Failed to write {h_full_path}")
                 output_log_trace(log, "wrote {h_rel_path}")
 
@@ -107,7 +176,7 @@ impl CompilerDriver:
             "C++20 multi-file output written to {output_dir}/ ({module_files.len()} modules)")
         CompileResult.Success(output_dir)
 
-    me compile_to_cuda(output: text) -> CompileResult:
+    me compile_to_cuda(output: text, provider: BackendSession? = None) -> CompileResult:
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -117,13 +186,9 @@ impl CompilerDriver:
         var ptx_fragments: [text] = []
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module to PTX: {name}")
-            val compiled = compile_module_with_backend(
-                "cuda", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "CUDA compile error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
-            ptx_fragments.push(module.assembly ?? "")
+            match compile_portable_text_fragment_v1("cuda", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok((source, _)): ptx_fragments.push(source)
+                case Err(reason): return CompileResult.CodegenError("CUDA compile error in {name}: {reason}")
 
         val all_ptx = aot_join_text_fragments(ptx_fragments)
         if not file_atomic_write(output, all_ptx):
@@ -131,7 +196,48 @@ impl CompilerDriver:
         output_log_info(log, "PTX assembly written to {output}")
         CompileResult.Success(output)
 
-    me compile_to_opencl(output: text) -> CompileResult:
+    me compile_hip_source_with_provider_v1(output: text, provider: BackendSession?) -> CompileResult:
+        if provider.is_none():
+            val configured_backend = if self.ctx.options.backend != "" and self.ctx.options.backend != "auto":
+                self.ctx.options.backend
+            else:
+                "hip"
+            val plugin_path = self.ctx.options.backend_plugin_path
+            val admission_error = driver_hip_plugin_request_error_v1(configured_backend, plugin_path)
+            if admission_error != "":
+                return CompileResult.CodegenError(admission_error)
+            if plugin_path.trim() != "":
+                return self.compile_portable_mir_backend_v1("hip", output)
+        if output.ends_with(".hsaco"):
+            return CompileResult.CodegenError("the HIP source provider produces HIP C++; use a .hip output")
+        val ctx = self.ctx
+        val opt_level = output_mir_opt_level(ctx)
+        var fragments: [text] = []
+        for name in ctx.mir_modules.keys():
+            val module = ctx.mir_modules[name]
+            val plan = gpu_backend_plan_module_kernels(BackendKind.Hip, module)
+            if plan.accepted_kernel_count > 0:
+                match compile_portable_text_fragment_v1("hip", module, ctx.options.release, opt_level, provider):
+                    case Ok((source, _)): fragments.push(source)
+                    case Err(reason): return CompileResult.CodegenError("HIP emission failed in {name}: {reason}")
+        if fragments.len() == 0:
+            return CompileResult.CodegenError("HIP codegen requires a HIP kernel")
+        if not file_atomic_write(output, aot_join_text_fragments(fragments)):
+            return CompileResult.CodegenError("Failed to write HIP source to " + output)
+        CompileResult.Success(output)
+
+    me compile_to_opencl(output: text, provider: BackendSession? = None) -> CompileResult:
+        if provider.is_none():
+            val configured_backend = if self.ctx.options.backend != "" and self.ctx.options.backend != "auto":
+                self.ctx.options.backend
+            else:
+                "opencl"
+            val plugin_path = self.ctx.options.backend_plugin_path
+            val admission_error = driver_opencl_plugin_request_error_v1(configured_backend, plugin_path)
+            if admission_error != "":
+                return CompileResult.CodegenError(admission_error)
+            if plugin_path.trim() != "":
+                return self.compile_portable_mir_backend_v1("opencl", output)
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -141,13 +247,9 @@ impl CompilerDriver:
         var source_fragments: [text] = []
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module to OpenCL C: {name}")
-            val compiled = compile_module_with_backend(
-                "opencl", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "OpenCL compile error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
-            source_fragments.push(module.assembly ?? "")
+            match compile_portable_text_fragment_v1("opencl", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok((source, _)): source_fragments.push(source)
+                case Err(reason): return CompileResult.CodegenError("OpenCL compile error in {name}: {reason}")
 
         val all_source = aot_join_text_fragments(source_fragments)
         if not file_atomic_write(output, all_source):
@@ -156,7 +258,11 @@ impl CompilerDriver:
         output_log_info(log, "OpenCL C source written to {output}")
         CompileResult.Success(output)
 
-    me compile_to_vulkan(output: text) -> CompileResult:
+    me compile_to_vulkan(output: text, provider: BackendSession? = None) -> CompileResult:
+        if provider.is_none():
+            val admission_error = driver_vulkan_plugin_request_error_v1("vulkan", "")
+            if admission_error != "":
+                return CompileResult.CodegenError(admission_error)
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -167,13 +273,10 @@ impl CompilerDriver:
         var entry_modules = 0
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module to Vulkan SPIR-V: {name}")
-            val compiled = compile_module_with_backend(
-                "vulkan", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "Vulkan compile error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
-            val assembly = module.assembly ?? ""
+            val (assembly, _) = match compile_portable_text_fragment_v1(
+                    "vulkan", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok(value): value
+                case Err(reason): return CompileResult.CodegenError("Vulkan compile error in {name}: {reason}")
             if assembly.contains("OpEntryPoint GLCompute"):
                 if entry_modules > 0:
                     return CompileResult.CodegenError(
@@ -190,7 +293,7 @@ impl CompilerDriver:
         output_log_info(log, "Vulkan SPIR-V assembly written to {output}")
         CompileResult.Success(output)
 
-    me compile_to_wasm(output: text) -> CompileResult:
+    me compile_to_wasm(output: text, provider: BackendSession? = None) -> CompileResult:
         val ctx = self.ctx
         val log = ctx.logger
         val is_release = ctx.options.release
@@ -200,17 +303,12 @@ impl CompilerDriver:
         var wat_fragments: [text] = []
         for name in ctx.mir_modules.keys():
             output_log_trace(log, "translating module to WAT: {name}")
-            val compiled = compile_module_with_backend(
-                "wasm", ctx.mir_modules[name], is_release, opt_level)
-            if compiled.is_err():
-                return CompileResult.CodegenError(
-                    "WASM compile error in {name}: {compiled.unwrap_err()}")
-            val module: CompiledModule = compiled.unwrap()
-            wat_fragments.push(module.assembly ?? "")
+            match compile_portable_text_fragment_v1("wasm", ctx.mir_modules[name], is_release, opt_level, provider):
+                case Ok((source, _)): wat_fragments.push(source)
+                case Err(reason): return CompileResult.CodegenError("WASM compile error in {name}: {reason}")
 
         val all_wat = aot_join_wat_fragments(wat_fragments)
         if not file_atomic_write(output, all_wat):
             return CompileResult.CodegenError("Failed to write WAT to {output}")
         output_log_info(log, "WAT written to {output}")
         CompileResult.Success(output)
-use compiler.common.diagnostics.span.{Span}

@@ -5,6 +5,8 @@ use std.io_runtime.{file_delete, file_exists}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_get, json_value_as_text}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts, canonical_identity_text_lt, canonical_identity_text_le}
 use compiler.common.assurance.policy_schema.{AssuranceConvention, AssuranceGrade, AssuranceStrictness, ResolvedAssurancePolicyV1}
 use compiler.mir.hwir.aspects.{HwAspectLock, HwAspectLockEntry, hwir_aspect_lock_sha256}
 use compiler.mir.hwir.types.{CoreConfig, HwPort}
@@ -69,6 +71,33 @@ fn vhdl_artifact_assurance_policy_snapshot_is_canonical(
         runtime_family: snapshot.runtime_family,
         assurance_grade: snapshot.assurance_grade, convention: snapshot.convention)
     snapshot.policy_hash == reconstructed.policy_hash()
+
+struct VhdlArtifactCatalogItemV1:
+    kind: text
+    name: text
+    source_module: text
+    span: Span
+
+struct VhdlArtifactStrictGenerationV1:
+    module_node_id: text
+    config_profile: text
+    xlen: i64
+    graph_sha256: text
+
+# Provider-derived catalog facts. Source hashes and compiler identity belong
+# to the host that owns the original inputs and writes the artifact.
+struct VhdlArtifactCatalogFactsV1:
+    entry_entity: text
+    root_modules: [text]
+    reachable_modules: [text]
+    catalog_name: text
+    module_count: i64
+    entity_count: i64
+    type_count: i64
+    helper_count: i64
+    generated_items: [VhdlArtifactCatalogItemV1]
+    ports: [VhdlArtifactPort]
+    strict_generation: VhdlArtifactStrictGenerationV1? = None
 
 struct VhdlArtifactInput:
     output_path: text
@@ -662,85 +691,116 @@ fn vhdl_artifact_location_json(location: VhdlArtifactLocation) -> text:
         "\"line\":" + location.line.to_text() + "," +
         "\"column\":" + location.col.to_text() + "}"
 
-fn vhdl_artifact_sorted_sources(values: [VhdlArtifactSource]) -> [VhdlArtifactSource]:
-    var result = values
+fn _vhdl_sort_order_by_keys(keys: [text]) -> [i64]:
+    val n = keys.len()
+    var order: [i64] = []
+    var scratch: [i64] = []
     var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            val left = "{result[i].module_name}\n{result[i].path}"
-            val right = "{result[j].module_name}\n{result[j].path}"
-            if right < left:
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
+    while i < n:
+        order.push(i)
+        scratch.push(i)
         i = i + 1
+    var width = 1
+    while width < n:
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n: mid = n
+            var right = left + width + width
+            if right > n: right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or canonical_identity_text_le(keys[order[a]], keys[order[b]])):
+                    scratch[k] = order[a]
+                    a = a + 1
+                else:
+                    scratch[k] = order[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = order
+        order = scratch
+        scratch = swapped
+        width = width + width
+    order
+
+fn vhdl_artifact_sorted_sources(values: [VhdlArtifactSource]) -> [VhdlArtifactSource]:
+    var keys: [text] = []
+    for item in values:
+        keys.push("{item.module_name}\n{item.path}")
+    var result: [VhdlArtifactSource] = []
+    for idx in _vhdl_sort_order_by_keys(keys):
+        result.push(values[idx])
     result
 
 fn vhdl_artifact_sorted_text(values: [text]) -> [text]:
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            if result[j] < result[i]:
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
-        i = i + 1
-    result
+    canonical_identity_sort_texts(values)
 
 fn vhdl_artifact_sorted_items(values: [VhdlArtifactGeneratedItem]) -> [VhdlArtifactGeneratedItem]:
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            val left = "{result[i].kind}\n{result[i].name}"
-            val right = "{result[j].kind}\n{result[j].name}"
-            if right < left:
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
-        i = i + 1
+    var keys: [text] = []
+    for item in values:
+        keys.push("{item.kind}\n{item.name}")
+    var result: [VhdlArtifactGeneratedItem] = []
+    for idx in _vhdl_sort_order_by_keys(keys):
+        result.push(values[idx])
     result
 
+fn _vhdl_port_le(a: VhdlArtifactPort, b: VhdlArtifactPort) -> bool:
+    if a.entity != b.entity:
+        return canonical_identity_text_lt(a.entity, b.entity)
+    if a.index != b.index:
+        return a.index < b.index
+    canonical_identity_text_le(a.name, b.name)
+
 fn vhdl_artifact_sorted_ports(values: [VhdlArtifactPort]) -> [VhdlArtifactPort]:
-    var result = values
+    val n = values.len()
+    if n < 2:
+        return values
+    var order: [i64] = []
+    var scratch: [i64] = []
     var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            val entity_before = result[j].entity < result[i].entity
-            val same_entity = result[j].entity == result[i].entity
-            val index_before = result[j].index < result[i].index
-            val same_index = result[j].index == result[i].index
-            if entity_before or (same_entity and (index_before or
-                (same_index and result[j].name < result[i].name))):
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
+    while i < n:
+        order.push(i)
+        scratch.push(i)
         i = i + 1
+    var width = 1
+    while width < n:
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n: mid = n
+            var right = left + width + width
+            if right > n: right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or _vhdl_port_le(values[order[a]], values[order[b]])):
+                    scratch[k] = order[a]
+                    a = a + 1
+                else:
+                    scratch[k] = order[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = order
+        order = scratch
+        scratch = swapped
+        width = width + width
+    var result: [VhdlArtifactPort] = []
+    for idx in order:
+        result.push(values[idx])
     result
 
 fn vhdl_artifact_sorted_aspects(values: [VhdlArtifactAspect]) -> [VhdlArtifactAspect]:
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            val left = "{result[i].id}\n{result[i].version}\n{result[i].content_hash}"
-            val right = "{result[j].id}\n{result[j].version}\n{result[j].content_hash}"
-            if right < left:
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
-        i = i + 1
+    var keys: [text] = []
+    for item in values:
+        keys.push("{item.id}\n{item.version}\n{item.content_hash}")
+    var result: [VhdlArtifactAspect] = []
+    for idx in _vhdl_sort_order_by_keys(keys):
+        result.push(values[idx])
     result
 
 fn vhdl_artifact_text_array(values: [text]) -> text:
@@ -806,39 +866,44 @@ fn vhdl_render_production_artifacts(input: VhdlArtifactInput, vhdl: text) -> Vhd
     val map_path = input.output_path + ".map.json"
     val source_hash = vhdl_artifact_source_aggregate_hash(input.sources)
     val vhdl_hash = sha256_text(vhdl)
-    val source_map = "{\n" +
-        "  \"version\":1,\n" +
-        "  \"generated\":" + vhdl_artifact_json_text(input.output_path) + ",\n" +
-        "  \"entry_module\":" + vhdl_artifact_json_text(input.entry_module) + ",\n" +
-        "  \"entry_entity\":" + vhdl_artifact_json_text(input.entry_entity) + ",\n" +
-        "  \"items\":" + vhdl_artifact_generated_json(input.generated_items) + ",\n" +
-        "  \"ports\":" + vhdl_artifact_ports_json(input.ports) + "\n" +
+    val source_map_parts: [text] = [
+        "{\n",
+        "  \"version\":1,\n",
+        "  \"generated\":", vhdl_artifact_json_text(input.output_path), ",\n",
+        "  \"entry_module\":", vhdl_artifact_json_text(input.entry_module), ",\n",
+        "  \"entry_entity\":", vhdl_artifact_json_text(input.entry_entity), ",\n",
+        "  \"items\":", vhdl_artifact_generated_json(input.generated_items), ",\n",
+        "  \"ports\":", vhdl_artifact_ports_json(input.ports), "\n",
         "}\n"
+    ]
+    val source_map = source_map_parts.join("")
     val source_map_hash = sha256_text(source_map)
-    val manifest = "{\n" +
-        "  \"version\":2,\n" +
-        "  \"backend\":\"vhdl\",\n" +
-        "  \"generated\":" + vhdl_artifact_json_text(input.output_path) + ",\n" +
-        "  \"entry_module\":" + vhdl_artifact_json_text(input.entry_module) + ",\n" +
-        "  \"entry_entity\":" + vhdl_artifact_json_text(input.entry_entity) + ",\n" +
-        "  \"root_modules\":" + vhdl_artifact_text_array(input.root_modules) + ",\n" +
-        "  \"source_closure\":" + vhdl_artifact_sources_json(input.sources) + ",\n" +
-        "  \"source_closure_sha256\":" + vhdl_artifact_json_text(source_hash) + ",\n" +
-        "  \"compiler\":{\"identity\":" + vhdl_artifact_json_text(input.compiler_identity) + ",\"sha256\":" + vhdl_artifact_json_text(input.compiler_hash) + "},\n" +
-        "  \"vhdl\":{\"path\":" + vhdl_artifact_json_text(input.output_path) + ",\"sha256\":" + vhdl_artifact_json_text(vhdl_hash) + "},\n" +
-        "  \"source_map\":{\"path\":" + vhdl_artifact_json_text(map_path) + ",\"sha256\":" + vhdl_artifact_json_text(source_map_hash) + "},\n" +
-        "  \"design_catalog\":{\"name\":" + vhdl_artifact_json_text(input.catalog_name) + ",\"modules\":" + input.module_count.to_text() + ",\"entities\":" + input.entity_count.to_text() + ",\"types\":" + input.type_count.to_text() + ",\"helpers\":" + input.helper_count.to_text() + "},\n" +
-        "  \"generation_route\":" + vhdl_artifact_json_text(input.generation_route) + ",\n" +
-        "  \"hwir\":{\"module_node_id\":" + vhdl_artifact_json_text(input.hwir_module_node_id) + ",\"config_profile\":" + vhdl_artifact_json_text(input.hwir_config_profile) + ",\"graph_sha256\":" + vhdl_artifact_json_text(input.hwir_graph_sha256) + "},\n" +
-        "  \"hwir_aspects\":{\"lock_sha256\":" + vhdl_artifact_json_text(input.hwir_aspect_lock_sha256) + ",\"entries\":" + vhdl_artifact_aspects_json(input.hwir_aspects) + "},\n" +
-        "  \"riscv\":{\"isa_profile\":" + vhdl_artifact_json_text(input.riscv_isa_profile) + ",\"compressed_decode_profile\":" + vhdl_artifact_json_text(input.riscv_compressed_decode_profile) + ",\"implementation_scope\":" + vhdl_artifact_json_text(input.riscv_capability_scope) + ",\"implemented_instruction_ids\":" + vhdl_artifact_json_text_array(input.riscv_admitted_instruction_ids) + ",\"capability_sha256\":" + vhdl_artifact_json_text(input.riscv_capability_sha256) + ",\"target_evidence_complete\":" + vhdl_artifact_json_bool(input.riscv_target_evidence_complete) + "},\n" +
-        "  \"assurance_policy\":" + vhdl_artifact_assurance_policy_json(input.assurance_policy) + ",\n" +
-        "  \"ports\":" + vhdl_artifact_ports_json(
-            vhdl_artifact_entry_ports(input.ports, input.entry_entity)) + ",\n" +
-        "  \"target\":{\"name\":" + vhdl_artifact_json_text(input.target) + ",\"xlen\":" + input.xlen.to_text() + ",\"profile\":" + vhdl_artifact_json_text(input.profile) + "},\n" +
-        "  \"aop\":{\"requested\":" + input.aop_advices_requested.to_text() + ",\"woven\":" + input.aop_weave_count.to_text() + "},\n" +
-        "  \"qualification\":{\"status\":\"FAIL\",\"reason\":\"unqualified_generated_artifact\"}\n" +
+    val manifest_parts: [text] = [
+        "{\n",
+        "  \"version\":2,\n",
+        "  \"backend\":\"vhdl\",\n",
+        "  \"generated\":", vhdl_artifact_json_text(input.output_path), ",\n",
+        "  \"entry_module\":", vhdl_artifact_json_text(input.entry_module), ",\n",
+        "  \"entry_entity\":", vhdl_artifact_json_text(input.entry_entity), ",\n",
+        "  \"root_modules\":", vhdl_artifact_text_array(input.root_modules), ",\n",
+        "  \"source_closure\":", vhdl_artifact_sources_json(input.sources), ",\n",
+        "  \"source_closure_sha256\":", vhdl_artifact_json_text(source_hash), ",\n",
+        "  \"compiler\":{\"identity\":", vhdl_artifact_json_text(input.compiler_identity), ",\"sha256\":", vhdl_artifact_json_text(input.compiler_hash), "},\n",
+        "  \"vhdl\":{\"path\":", vhdl_artifact_json_text(input.output_path), ",\"sha256\":", vhdl_artifact_json_text(vhdl_hash), "},\n",
+        "  \"source_map\":{\"path\":", vhdl_artifact_json_text(map_path), ",\"sha256\":", vhdl_artifact_json_text(source_map_hash), "},\n",
+        "  \"design_catalog\":{\"name\":", vhdl_artifact_json_text(input.catalog_name), ",\"modules\":", input.module_count.to_text(), ",\"entities\":", input.entity_count.to_text(), ",\"types\":", input.type_count.to_text(), ",\"helpers\":", input.helper_count.to_text(), "},\n",
+        "  \"generation_route\":", vhdl_artifact_json_text(input.generation_route), ",\n",
+        "  \"hwir\":{\"module_node_id\":", vhdl_artifact_json_text(input.hwir_module_node_id), ",\"config_profile\":", vhdl_artifact_json_text(input.hwir_config_profile), ",\"graph_sha256\":", vhdl_artifact_json_text(input.hwir_graph_sha256), "},\n",
+        "  \"hwir_aspects\":{\"lock_sha256\":", vhdl_artifact_json_text(input.hwir_aspect_lock_sha256), ",\"entries\":", vhdl_artifact_aspects_json(input.hwir_aspects), "},\n",
+        "  \"riscv\":{\"isa_profile\":", vhdl_artifact_json_text(input.riscv_isa_profile), ",\"compressed_decode_profile\":", vhdl_artifact_json_text(input.riscv_compressed_decode_profile), ",\"implementation_scope\":", vhdl_artifact_json_text(input.riscv_capability_scope), ",\"implemented_instruction_ids\":", vhdl_artifact_json_text_array(input.riscv_admitted_instruction_ids), ",\"capability_sha256\":", vhdl_artifact_json_text(input.riscv_capability_sha256), ",\"target_evidence_complete\":", vhdl_artifact_json_bool(input.riscv_target_evidence_complete), "},\n",
+        "  \"assurance_policy\":", vhdl_artifact_assurance_policy_json(input.assurance_policy), ",\n",
+        "  \"ports\":", vhdl_artifact_ports_json(vhdl_artifact_entry_ports(input.ports, input.entry_entity)), ",\n",
+        "  \"target\":{\"name\":", vhdl_artifact_json_text(input.target), ",\"xlen\":", input.xlen.to_text(), ",\"profile\":", vhdl_artifact_json_text(input.profile), "},\n",
+        "  \"aop\":{\"requested\":", input.aop_advices_requested.to_text(), ",\"woven\":", input.aop_weave_count.to_text(), "},\n",
+        "  \"qualification\":{\"status\":\"FAIL\",\"reason\":\"unqualified_generated_artifact\"}\n",
         "}\n"
+    ]
+    val manifest = manifest_parts.join("")
     VhdlArtifactRendered(manifest: manifest, source_map: source_map,
         vhdl_hash: vhdl_hash, source_map_hash: source_map_hash,
         source_aggregate_hash: source_hash)
@@ -929,6 +994,7 @@ pub fn vhdl_write_production_artifacts(output: text, vhdl: text,
     vhdl_write_artifacts_after_authorization(output, vhdl, rendered)
 
 export VhdlArtifactSource, VhdlArtifactLocation, VhdlArtifactGeneratedItem
+export VhdlArtifactCatalogItemV1, VhdlArtifactCatalogFactsV1, VhdlArtifactStrictGenerationV1
 export VhdlArtifactPort, VhdlArtifactAspect, VhdlArtifactAssurancePolicySnapshot, VhdlArtifactInput, VhdlArtifactRendered
 export VhdlArtifactTarget, vhdl_artifact_target_for_entity
 export vhdl_validate_production_artifact_input

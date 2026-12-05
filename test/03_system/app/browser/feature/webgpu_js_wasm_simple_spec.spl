@@ -80,14 +80,14 @@ use compiler.mir.mir_data.{MirModule}
 
 val WEBGPU_BUFFER_USAGE_COPY_DST_FOR_SPEC = 8
 
-# A page that runs scripts always records the runtime's native-globals
-# diagnostic (browser_session_runtime.spl, pinned by
-# browser_script_execution_spec and browser_renderer_protocol_spec). All three
-# Node globals must read `undefined`; any other warning is a script error.
-fn _expect_only_native_globals_diagnostic(warnings: [text]):
-    expect(warnings.len()).to_equal(1)  # oracle: only the native-globals diagnostic
-    if warnings.len() == 1:
-        expect(warnings[0]).to_equal("browser native globals: undefined:undefined:undefined")
+# A clean scripted load records no warning. The runtime's native-globals
+# diagnostic (browser_session_runtime.spl) fires only when a Node global
+# (require/process/Buffer) leaks into the page, so any warning here is either a
+# leaked global or a script error.
+fn _expect_no_session_warnings(warnings: [text]):
+    expect(warnings.len()).to_equal(0)  # oracle: a clean Simple-script load warns about nothing
+    if warnings.len() > 0:
+        fail("unexpected session warning: " + warnings[0])
 
 fn _display_js(value: JsValue) -> text:
     match value:
@@ -362,7 +362,7 @@ describe "WebGPU JS WASM Simple system examples":
                 Ok(_):
                     expect(session.current_title).to_equal("SimpleScriptReady")
                     expect(session.current_body_html).to_equal("simple script beside js")
-                    _expect_only_native_globals_diagnostic(session.warnings)
+                    _expect_no_session_warnings(session.warnings)
                 Err(err):
                     expect("unexpected load error: {err}").to_equal("")
 
@@ -384,7 +384,7 @@ describe "WebGPU JS WASM Simple system examples":
                     expect(session.current_body_html).to_contain("\"op\":\"fillRect\"")
                     expect(session.current_body_html).to_contain("\"op\":\"fillText\"")
                     expect(session.current_body_html).to_contain("simple 2d")
-                    _expect_only_native_globals_diagnostic(session.warnings)
+                    _expect_no_session_warnings(session.warnings)
                 Err(err):
                     expect("unexpected load error: {err}").to_equal("")
 
@@ -401,7 +401,7 @@ describe "WebGPU JS WASM Simple system examples":
                     expect(session.current_body_html).to_contain("\"op\":\"triangle\"")
                     expect(session.current_body_html).to_contain("\"triangles\":1")
                     expect(session.current_body_html).to_contain("\"scenePayloadChecksum\":")
-                    _expect_only_native_globals_diagnostic(session.warnings)
+                    _expect_no_session_warnings(session.warnings)
                 Err(err):
                     expect("unexpected load error: {err}").to_equal("")
 
@@ -447,10 +447,10 @@ describe "WebGPU JS WASM Simple system examples":
             step("should validate and instantiate WASM inputs through the hardened JS host")
             var session = BrowserSession.new()
             session.open_html("https://example.com/webgpu-wasm.html", "<html><body>WASM GPU</body></html>")
-            val result = session.eval_script("WebAssembly.validate('0061736d01000000') + ':' + WebAssembly.validate('0061736d') + ':' + WebAssembly.validate('0061736d00000000') + ':' + WebAssembly.instantiate('0061736d01000000').status + ':' + WebAssembly.instantiate('0061736d00000000').status")
+            val result = session.eval_script("function vt(x) { try { return '' + WebAssembly.validate(x); } catch (e) { return e.name; } } vt('0061736d01000000') + ':' + vt('0061736d') + ':' + vt('0061736d00000000') + ':' + WebAssembly.instantiate('0061736d01000000').status + ':' + WebAssembly.instantiate('0061736d00000000').status")
             match result:
                 Ok(value):
-                    expect(_display_js(value)).to_equal("true:false:false:instantiated:invalid")
+                    expect(_display_js(value)).to_equal("TypeError:TypeError:TypeError:instantiated:invalid")
                 Err(err):
                     expect("unexpected js error: {err}").to_equal("")
 
@@ -459,10 +459,10 @@ describe "WebGPU JS WASM Simple system examples":
             step("should validate and instantiate byte-array WASM inputs through the JS host")
             var session = BrowserSession.new()
             session.open_html("https://example.com/webgpu-wasm.html", "<html><body>WASM GPU</body></html>")
-            val result = session.eval_script("WebAssembly.validate([0,97,115,109,1,0,0,0]) + ':' + WebAssembly.validate([0,97,115,109,0,0,0,0]) + ':' + WebAssembly.instantiate([0,97,115,109,1,0,0,0]).status")
+            val result = session.eval_script("function vt(x) { try { return '' + WebAssembly.validate(x); } catch (e) { return e.name; } } vt([0,97,115,109,1,0,0,0]) + ':' + vt([0,97,115,109,0,0,0,0]) + ':' + WebAssembly.instantiate([0,97,115,109,1,0,0,0]).status")
             match result:
                 Ok(value):
-                    expect(_display_js(value)).to_equal("true:false:instantiated")
+                    expect(_display_js(value)).to_equal("TypeError:TypeError:instantiated")
                 Err(err):
                     expect("unexpected js error: {err}").to_equal("")
 

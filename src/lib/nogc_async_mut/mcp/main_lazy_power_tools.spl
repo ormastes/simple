@@ -7,6 +7,8 @@
 use std.nogc_sync_mut.terminal.types
 use std.nogc_sync_mut.terminal.power.controller
 use std.nogc_sync_mut.terminal.credential.config_parser
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.mcp.main_lazy_json.{extract_nested, make_tool_result, make_tool_error, mcp_is_safe_operand, LB, RB, jp, js}
 
 # ============================================================================
 # Helper — load PowerConfig by name from SDN config
@@ -119,14 +121,16 @@ fn handle_relay_execute(id: text, body: text) -> text:
     val command = extract_nested(body, "command")
 
     if script_path == "":
-        return make_tool_error(id, -1, "Missing required parameter: script_path")
+        return make_tool_error(id, -32602, "Missing required parameter: script_path")
+    if not mcp_is_safe_operand(script_path) or command.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
 
-    var cmd = script_path
-    if command != "":
-        cmd = cmd + " " + command
-    cmd = cmd + " 2>&1"
-
-    val (out, exit_code) = shell_cmd(cmd)
+    # script_path is the program to run (the tool's purpose); command words are
+    # passed as literal argv with bounded timeout + output, never through a shell.
+    val (stdout, stderr, exit_code) = process_run_bounded(script_path, _relay_argv(command), 30000, 1048576)
+    val out = stdout + stderr
+    if exit_code == -1 and out.contains("[TIMEOUT: Process killed after "):
+        return make_tool_error(id, -1, "Relay command timed out after 30s: " + script_path)
     var res_parts: [text] = []
     res_parts.push(LB())
     res_parts.push(jp("script_path", js(script_path)))
@@ -138,3 +142,12 @@ fn handle_relay_execute(id: text, body: text) -> text:
     res_parts.push(jp("output", js(out)))
     res_parts.push(RB())
     make_tool_result(id, res_parts.join(""))
+
+# Whitespace-split command words (what the old unquoted shell form produced
+# for ordinary input), each one literal argv element.
+fn _relay_argv(command: text) -> [text]:
+    var args: [text] = []
+    for w in command.replace("\t", " ").replace("\n", " ").split(" "):
+        if w != "":
+            args.push(w)
+    args

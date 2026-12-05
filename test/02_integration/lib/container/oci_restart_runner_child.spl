@@ -1,0 +1,27 @@
+# Child runner for oci_restart_recover_live_spec: launches one container through
+# LinuxOciRuntimeProviderV1, then SIGKILLs its own process so no shutdown path
+# runs. Args: <state_dir> <pod_uid> <image> <boot_id> <nonce>.
+use std.sffi.cli.{cli_get_args}
+use std.io_runtime.{getpid}
+use app.io.mod.{process_run_timeout}
+use std.common.contracts.container.runtime_v1.{RUNTIME_STATUS_OK}
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 5: return 80
+    val base = args.len() - 5
+    val r = LinuxOciRequestV1(pod_uid: args[base + 1], attempt: 1, operation_id: "",
+        image: args[base + 2], bundle_path: "",
+        command: ["/bin/busybox", "sh", "-c", "echo " + args[base + 4] + "; sleep 60"],
+        args: [], timeout_ms: 60000, cpu_limit_millis: 500,
+        memory_limit_bytes: 67108864, pid_limit: 64,
+        network_policy: "bridge", filesystem_policy: "read-only",
+        replace_entrypoint: true)
+    val provider = LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN,
+        args[base], args[base + 3], 1, true, 60000)
+    if provider.prepare_pod(r).status != RUNTIME_STATUS_OK: return 81
+    if provider.create(r).status != RUNTIME_STATUS_OK: return 82
+    if provider.start(r).status != RUNTIME_STATUS_OK: return 83
+    process_run_timeout("kill", ["-9", getpid().to_text()], 5000)
+    84

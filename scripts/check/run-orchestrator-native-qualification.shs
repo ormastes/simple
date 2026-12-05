@@ -22,6 +22,9 @@
 #   PASS       rc 0, outcome OK (or legacy, no outcome=), executed>0, passed>0, failed=0
 #   BLOCKED    outcome=BLOCKED with failed=0 (a `pending("BLOCKED: ...")` fixture gate)
 #   NOT_RUN    outcome=NOT_RUN (platform mismatch / all examples skipped)
+#   FAIL_OOM   killed for memory: the runner printed `TERMINATED: Memory limit
+#              exceeded` (it reports that as outcome=NOT_RUN, rc 5), or rc 137
+#              (SIGKILL, the cgroup OOM killer)                -> counts as FAIL
 #   FAIL       failed>0, outcome=ERROR, or any other non-zero exit
 #   CRASH      rc 124 (timeout) or rc >= 128 (signal)          -> counts as FAIL
 #   NO_VERDICT rc 0 but no `SPEC FILE VERDICT:` line           -> counts as FAIL
@@ -29,6 +32,12 @@
 #
 # Exit: 0 = no FAIL (BLOCKED / NOT_RUN are reported distinctly and do not fail),
 #       1 = at least one FAIL-class verdict, 2 = script error (nothing trusted).
+# Each spec row carries `peak_rss_kb=<n>`: the peak memory of the spec's WHOLE
+# process tree in kB, including the `run` child in its own user scope and on a
+# timeout: sampled cgroup memory.peak of every scope the tree occupies plus
+# the RSS of members in this script's own cgroup, or GNU time's %M if larger
+# (`unknown` only when neither is available); see run_spec. Plus the runner's
+# TERMINATED line on FAIL_OOM.
 # The last stdout line is always the verdict: `PASS — ...`, `BLOCKED — ...`,
 # `FAIL — ...` or `ERROR — ...`.
 #
@@ -46,11 +55,23 @@
 #   ORCH_QUAL_MEM_MAX (60% of MemAvailable, min 30G; 0 = no cgroup cap;
 #                      needs `systemd-run --user`)
 #   ORCH_QUAL_CACHE_SCOPE (orch-native-qual)
+#   ORCH_QUAL_PEER_SCOPE / ORCH_QUAL_PEER_SETSID (1; 0 disables one peer-build
+#                      containment, used by --selftest to prove each alone)
+# The peer build runs from a private checkout, <out-dir>/peer-src (HEAD plus
+# the tracked and untracked changes under src/), so its build/scv scratch never
+# lands in the shared clone. It runs in its own session and, when
+# `systemd-run --user` works, its own scope; on timeout, first compile error,
+# or exit, every member of both is SIGKILLed and waited for, because
+# native_build_worker leaves the build's process group (setpgid) and survives
+# timeout(1)'s group signal, re-parented to PID 1.
 
 set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+. "$SCRIPT_DIR/../lib/host.shs"
 LIST=""
 OUT_DIR=""
 PEER=""
@@ -72,9 +93,10 @@ PEER_BUILD_TIMEOUT="${ORCH_QUAL_PEER_BUILD_TIMEOUT:-14400}"
 # ~75 s per unit (~20 h for 976 modules). So the default takes 60% of the
 # memory available at start, never below 30G; UNVERIFIED above 30G.
 default_mem_max() {
-    dm_kb=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo 2>/dev/null)
-    case "$dm_kb" in ''|*[!0-9]*) echo 30G; return ;; esac
-    dm_g=$((dm_kb * 6 / 10 / 1048576))
+    # host_mem_free: MemAvailable in MiB (scripts/lib/host.shs).
+    dm_mib=$(host_mem_free 2>/dev/null)
+    case "$dm_mib" in ''|*[!0-9]*|0) echo 30G; return ;; esac
+    dm_g=$((dm_mib * 6 / 10 / 1024))
     if [ "$dm_g" -lt 30 ]; then dm_g=30; fi
     echo "${dm_g}G"
 }
@@ -98,7 +120,7 @@ while [ $# -gt 0 ]; do
         --only) [ $# -ge 2 ] || die "--only needs a value"; ONLY="$2"; shift ;;
         --no-ssh) DO_SSH=0 ;;
         --no-guest) DO_GUEST=0 ;;
-        -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,57p' "$0"; exit 0 ;;
         -*) die "unknown option: $1" ;;
         *) [ -z "$BIN" ] || die "exactly one binary expected"; BIN="$1" ;;
     esac
@@ -107,6 +129,7 @@ done
 
 [ -n "$LIST" ] || LIST="$SCRIPT_DIR/orchestrator_native_qualification_specs.txt"
 [ -n "$OUT_DIR" ] || OUT_DIR="$ROOT/build/orch-native-qual"
+case "$OUT_DIR" in /*) ;; *) OUT_DIR="$(pwd)/$OUT_DIR" ;; esac
 
 # ---------------------------------------------------------------------------
 # Verdict parsing
@@ -121,6 +144,13 @@ verdict_field() {
     printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2>\{0,1\}=//p" | head -n 1
 }
 
+oom_line() {
+    # oom_line <logfile>: prints the runner's memory-kill line; status 1 if none.
+    ol_line=$(grep -m 1 'TERMINATED: Memory limit exceeded' "$1" 2>/dev/null)
+    [ -n "$ol_line" ] || return 1
+    printf '%s\n' "$ol_line" | sed 's/^[[:space:]]*//'
+}
+
 is_uint() {
     case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
 }
@@ -129,6 +159,9 @@ classify() {
     # classify <rc> <logfile> -> class on stdout
     c_rc="$1"
     c_line=$(verdict_line "$2")
+    # A memory kill is a FAIL, never NOT_RUN: the runner labels its own
+    # TERMINATED memory verdict outcome=NOT_RUN (rc 5), so check it first.
+    if oom_line "$2" >/dev/null || [ "$c_rc" -eq 137 ]; then echo FAIL_OOM; return; fi
     if [ "$c_rc" -eq 124 ] || [ "$c_rc" -ge 128 ]; then echo CRASH; return; fi
     if [ -z "$c_line" ]; then
         if [ "$c_rc" -eq 0 ]; then echo NO_VERDICT; else echo FAIL; fi
@@ -180,12 +213,25 @@ selftest() {
     : > "$ST/root/src/app/orchestrator/main.spl"
     mkdir -p "$ST/root/$(dirname "$INTENT_FIXTURE")"
     : > "$ST/root/$INTENT_FIXTURE"
-    for st_n in pass fail blocked crash silent vacuous notrun timeout ssh; do
+    for st_n in pass fail blocked crash silent vacuous notrun timeout oom killed treepeak seqpeak ssh; do
         : > "$ST/root/t/${st_n}_spec.spl"
     done
+    git -C "$ST/root" init -q && git -C "$ST/root" add -A &&
+        git -C "$ST/root" -c user.name=selftest -c user.email=selftest@invalid \
+            commit -q -m fixture || selftest_fail "git fixture root"
     cat > "$ST/fake" <<'FAKE'
 #!/bin/sh
 if [ "$1" = "native-build" ]; then
+    # Where a real native-build drops its SCV scratch: <cwd>/build/scv.
+    mkdir -p build/scv && : > build/scv/fake-marker
+    if [ "${FAKE_BUILD_FAIL:-0}" = "hang" ]; then
+        # A worker that leaves the build's process group (like the real
+        # native_build_worker's setpgid, here via timeout(1)), ignores TERM,
+        # and outlives its parent, re-parented to PID 1.
+        timeout 300 sh -c 'trap "" TERM; echo $$ > "$FAKE_PIDFILE.inner"; while :; do sleep 1; done' &
+        echo $! > "$FAKE_PIDFILE"
+        exec sleep 300
+    fi
     [ "${FAKE_BUILD_FAIL:-0}" = "1" ] && { echo "error: fake codegen failure"; exit 1; }
     [ "${FAKE_BUILD_FAIL:-0}" = "oom" ] && { echo "Terminated"; exit 143; }
     while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
@@ -202,6 +248,32 @@ case "$2" in
     */vacuous_spec.spl) echo "$v outcome=OK declared>=1 executed=0 passed=0 failed=0"; exit 0 ;;
     */notrun_spec.spl) echo "$v outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 skipped=1 reason=platform-os-mismatch"; exit 0 ;;
     */timeout_spec.spl) exit 124 ;;
+    # The runner's own memory kill, exactly as measured 2026-12-04: rc 5 with
+    # an outcome=NOT_RUN verdict line.
+    */oom_spec.spl)
+        echo "  TERM  $2 (79842ms)"
+        echo "        Error: TERMINATED: Memory limit exceeded (10240MiB effective cap from an ancestor cgroup; 16GB requested) (unverified)"
+        echo "$v outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0"; exit 5 ;;
+    # The cgroup OOM killer took the whole runner: SIGKILL, no verdict line.
+    */killed_spec.spl) exit 137 ;;
+    # N7: the `run` child holds ~150 MB (in its own user scope when
+    # FAKE_CHILD_SCOPE=1, like the real runner's) while the parent hits the
+    # spec timeout, so the child's rusage never reaches GNU time.
+    */treepeak_spec.spl)
+        hold='x=$(head -c 150000000 /dev/zero | tr "\000" a); sleep 8'
+        if [ "${FAKE_CHILD_SCOPE:-0}" = 1 ]; then
+            systemd-run --user --scope -q sh -c "$hold" &
+        else
+            sh -c "$hold" &
+        fi
+        exec sleep 60 ;;
+    # Two ~150 MB children in their own user scopes, one AFTER the other:
+    # they never coexist, so the tree peak is one child, not their sum.
+    */seqpeak_spec.spl)
+        hold='x=$(head -c 150000000 /dev/zero | tr "\000" a); sleep 3'
+        systemd-run --user --scope -q sh -c "$hold"
+        systemd-run --user --scope -q sh -c "$hold"
+        echo "$v outcome=OK declared>=1 executed=1 passed=1 failed=0"; exit 0 ;;
 esac
 exit 64
 FAKE
@@ -224,7 +296,7 @@ FAKE
     selftest_expect "$ST/out.txt" '^PASS — ' "case2"
 
     # 3. every FAIL-class verdict fails the run and is named.
-    for st_c in fail:FAIL crash:CRASH silent:NO_VERDICT vacuous:VACUOUS timeout:CRASH; do
+    for st_c in fail:FAIL crash:CRASH silent:NO_VERDICT vacuous:VACUOUS timeout:CRASH oom:FAIL_OOM killed:FAIL_OOM; do
         st_spec=${st_c%%:*}; st_class=${st_c##*:}
         printf 'cited t/pass_spec.spl\ncited t/%s_spec.spl\n' "$st_spec" > "$ST/l3"
         # shellcheck disable=SC2086
@@ -232,6 +304,49 @@ FAKE
         selftest_expect "$ST/out/last-run.txt" "^$st_class t/${st_spec}_spec.spl" "case3 $st_spec"
         selftest_expect "$ST/out.txt" '^FAIL — ' "case3 $st_spec"
     done
+
+    # 3b. a row where every spec was killed for memory fails (it used to exit 0
+    #     as not_run), names the TERMINATED line, and keeps NOT_RUN distinct.
+    printf 'cited t/oom_spec.spl\ninventory t/killed_spec.spl\n' > "$ST/l3b"
+    # shellcheck disable=SC2086
+    selftest_run 1 "all-oom row must fail" $st_common --no-ssh --list "$ST/l3b" "$ST/fake"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL_OOM t/oom_spec.spl rc=5 peak_rss_kb=[0-9a-z]* | Error: TERMINATED: Memory limit exceeded (10240MiB' "case3b oom"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL_OOM t/killed_spec.spl rc=137 peak_rss_kb=[0-9a-z]* | killed rc=137' "case3b killed"
+    selftest_expect "$ST/out.txt" '^FAIL — .*pass=0 fail=2 blocked=0 not_run=0 oom=2' "case3b"
+    printf 'cited t/oom_spec.spl\ninventory t/notrun_spec.spl\n' > "$ST/l3c"
+    # shellcheck disable=SC2086
+    selftest_run 1 "oom beside not-run" $st_common --no-ssh --list "$ST/l3c" "$ST/fake"
+    selftest_expect "$ST/out/last-run.txt" '^NOT_RUN t/notrun_spec.spl' "case3c"
+    selftest_expect "$ST/out.txt" '^FAIL — .*fail=1 blocked=0 not_run=1 oom=1' "case3c"
+
+    # 3d. N7: a timed-out spec's peak_rss_kb covers its whole process tree,
+    #     not only the parent: with the child in the runner's cgroup or in its
+    #     own sibling user scope, and with and without the runner's own scope.
+    printf 'cited t/treepeak_spec.spl\n' > "$ST/l3d"
+    st_modes="0:0"
+    if systemd-run --user --scope -q true >/dev/null 2>&1; then
+        st_modes="$st_modes 1:0 0:2G 1:2G"
+    fi
+    for st_m in $st_modes; do
+        env FAKE_CHILD_SCOPE="${st_m%%:*}" ORCH_QUAL_MEM_MAX="${st_m##*:}" ORCH_QUAL_SPEC_TIMEOUT=5 \
+            ORCH_QUAL_IN_SELFTEST=1 sh "$0" $st_common --no-ssh --list "$ST/l3d" "$ST/fake" > "$ST/out.txt" 2>&1
+        st_rc=$?
+        [ "$st_rc" -eq 1 ] || selftest_fail "case3d $st_m: exit $st_rc, wanted 1"
+        st_pk=$(sed -n 's/^CRASH t\/treepeak_spec\.spl rc=124 peak_rss_kb=\([0-9]*\) .*/\1/p' "$ST/out/last-run.txt")
+        { is_uint "$st_pk" && [ "$st_pk" -ge 140000 ]; } ||
+            selftest_fail "case3d child_scope:mem_max=$st_m: peak_rss_kb='$st_pk', below the ~146000 kB child ($(grep treepeak "$ST/out/last-run.txt"))"
+        [ "$st_m" = "1:0" ] && st_single=$st_pk
+    done
+    # 3e. sequential scoped children are not summed (each scope counts only
+    #     while the tree occupies it).
+    if [ -n "${st_single:-}" ]; then
+        printf 'cited t/seqpeak_spec.spl\n' > "$ST/l3e"
+        # shellcheck disable=SC2086
+        selftest_run 0 "seqpeak" $st_common --no-ssh --list "$ST/l3e" "$ST/fake"
+        st_pk=$(sed -n 's/^PASS t\/seqpeak_spec\.spl rc=0 peak_rss_kb=\([0-9]*\) .*/\1/p' "$ST/out/last-run.txt")
+        { is_uint "$st_pk" && [ "$st_pk" -ge 140000 ] && [ $((st_pk * 2)) -lt $((st_single * 3)) ]; } ||
+            selftest_fail "case3e: peak_rss_kb='$st_pk', wanted about one scoped child ($st_single kB), not two ($(grep seqpeak "$ST/out/last-run.txt"))"
+    fi
 
     # 4. a listed path that does not exist, and an empty selection, are ERRORs.
     printf 'cited t/pass_spec.spl\ncited t/missing_spec.spl\n' > "$ST/l4"
@@ -274,10 +389,39 @@ FAKE
         st_rc=$?
         [ "$st_rc" -eq 0 ] || selftest_fail "peer build killed: exit $st_rc, wanted 0"
         selftest_expect "$ST/out/last-run.txt" '^BLOCKED t/ssh_spec.spl .*peer-build-resource-limit' "case6 blocked"
+        # The peer builds from a private checkout under --out-dir, so its
+        # build/scv scratch never lands in the shared clone.
+        [ -f "$ST/out/peer-src/build/scv/fake-marker" ] || selftest_fail "case6: peer scratch not under out-dir"
+        [ ! -e "$ST/root/build" ] || selftest_fail "case6: peer wrote build/ into the shared root"
+
+        # 7. a peer build that hits its timeout leaves NO descendant alive,
+        #    even one that left the process group and ignores TERM. Each
+        #    containment (session, systemd scope) is proven on its own.
+        st_modes="ORCH_QUAL_PEER_SCOPE=0"
+        if systemd-run --user --scope -q true >/dev/null 2>&1; then
+            st_modes="$st_modes ORCH_QUAL_PEER_SETSID=0"
+        fi
+        for st_m in $st_modes; do
+            rm -f "$ST/hang.pid" "$ST/hang.pid.inner"
+            env "$st_m" FAKE_BUILD_FAIL=hang FAKE_PIDFILE="$ST/hang.pid" ORCH_QUAL_PEER_BUILD_TIMEOUT=3 \
+                ORCH_QUAL_IN_SELFTEST=1 ORCH_QUAL_MEM_MAX=0 sh "$0" --root "$ST/root" \
+                --out-dir "$ST/out" --no-guest --list "$ST/l6" "$ST/fake" > "$ST/out.txt" 2>&1
+            st_rc=$?
+            [ "$st_rc" -eq 0 ] || selftest_fail "case7 $st_m: exit $st_rc, wanted 0"
+            selftest_expect "$ST/out/last-run.txt" '^BLOCKED t/ssh_spec.spl .*peer-build-resource-limit rc=124' "case7 $st_m"
+            for st_pf in "$ST/hang.pid" "$ST/hang.pid.inner"; do
+                st_pid=$(cat "$st_pf" 2>/dev/null)
+                is_uint "$st_pid" || selftest_fail "case7 $st_m: no pid in $st_pf (fixture did not start)"
+                if kill -0 "$st_pid" 2>/dev/null; then
+                    kill -KILL "$st_pid" 2>/dev/null
+                    selftest_fail "case7 $st_m: peer-build descendant $st_pid survived the timeout"
+                fi
+            done
+        done
     fi
 
     rm -rf "$ST"
-    echo "selftest: OK (classification, non-vacuity, missing path, guest pass-through, peer build failure)"
+    echo "selftest: OK (classification, timed-out tree peak, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
 }
 
 # ---------------------------------------------------------------------------
@@ -302,10 +446,7 @@ ssh_tools_missing() {
 }
 
 sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-    elif command -v sha256 >/dev/null 2>&1; then sha256 -q "$1"
-    else cksum "$1" | tr ' ' '-'
-    fi
+    host_sha256_file "$1" || { [ -e "$1" ] && cksum "$1" | tr ' ' '-'; } || :
 }
 
 WRAP=""
@@ -317,7 +458,7 @@ setup_wrap() {
     WRAP="systemd-run --user --scope -q -p MemoryMax=$MEM_MAX"
 }
 
-N_PASS=0; N_FAIL=0; N_BLOCKED=0; N_NOT_RUN=0; N_TOTAL=0
+N_PASS=0; N_FAIL=0; N_BLOCKED=0; N_NOT_RUN=0; N_OOM=0; N_TOTAL=0
 FAIL_NAMES=""
 
 record() {
@@ -328,18 +469,100 @@ record() {
         PASS) N_PASS=$((N_PASS + 1)) ;;
         BLOCKED) N_BLOCKED=$((N_BLOCKED + 1)) ;;
         NOT_RUN) N_NOT_RUN=$((N_NOT_RUN + 1)) ;;
+        FAIL_OOM) N_OOM=$((N_OOM + 1)); N_FAIL=$((N_FAIL + 1)); FAIL_NAMES="$FAIL_NAMES $2" ;;
         *) N_FAIL=$((N_FAIL + 1)); FAIL_NAMES="$FAIL_NAMES $2" ;;
     esac
 }
 
+# GNU time reports the peak RSS; any other `time` (or none) leaves it unknown.
+PEAK_TIME=""
+if /usr/bin/time --version 2>&1 | grep -q 'GNU'; then PEAK_TIME=/usr/bin/time; fi
+
+# GNU time alone misses the `run` child: `simple test` starts it in its own
+# sibling user scope, and on a timeout (rc 124) the killed parent never reaps
+# it, so its rusage never reaches GNU time (N7: 1.52 GB reported while the
+# child was seen at 7.1 GB). A sampler therefore walks the spec's whole process
+# tree every PEAK_SAMPLE_S seconds. Per tick the tree's charge is the
+# memory.peak of every cgroup a member occupies AT THAT TICK other than this
+# script's own (the $WRAP scope, the child's scope) plus the RSS of members
+# still in this script's cgroup, whose peak is shared with unrelated
+# processes. Scopes the tree has left are not summed (sequential children
+# never coexisted); the largest tick keeps what a vanished scope contributed.
+# The row's peak_rss_kb is that largest tick, or GNU time's %M if larger.
+PEAK_SAMPLE_S="${ORCH_QUAL_PEAK_SAMPLE_S:-1}"
+OWN_CGROUP=$(host_proc_tree_mem "$$" 2>/dev/null | awk -F'\t' -v p="$$" '$1 == p { print $3 }')
+[ -n "$OWN_CGROUP" ] || OWN_CGROUP=-
+
+peak_sample_tick() {
+    # peak_sample_tick <root pid> <state file>: fold one sample into the state
+    # (`cg <dir> <peak kB>` rows and one `best <kB>` row), replaced atomically.
+    pst_rows=$(host_proc_tree_mem "$1" 2>/dev/null) || return 0
+    printf '%s\n' "$pst_rows" | awk -F'\t' -v own="$OWN_CGROUP" -v state="$2" '
+        BEGIN {
+            while ((getline l < state) > 0) {
+                split(l, f, " ")
+                if (f[1] == "cg") cgpeak[f[2]] = f[3]
+                else if (f[1] == "best") best = f[2]
+            }
+            close(state)
+        }
+        NF >= 3 && $2 ~ /^[0-9]+$/ {
+            if ($3 == "-" || $3 == own) { loose += $2; next }
+            now[$3] = 1
+            v = ""
+            if ((getline v < ($3 "/memory.peak")) > 0 && v ~ /^[0-9]+$/) {
+                kb = int(v / 1024)
+                if (!($3 in cgpeak) || kb > cgpeak[$3]) cgpeak[$3] = kb
+            } else {
+                unpeaked[$3] += $2
+            }
+            close($3 "/memory.peak")
+        }
+        END {
+            total = loose
+            for (c in now) total += (c in cgpeak) ? cgpeak[c] : unpeaked[c]
+            if (total > best + 0) best = total
+            for (c in cgpeak) printf "cg %s %d\n", c, cgpeak[c]
+            printf "best %d\n", best
+        }' > "$2.tmp" && mv -f "$2.tmp" "$2"
+}
+
+peak_sampler() {
+    # peak_sampler <root pid> <state file>: runs until killed by its caller.
+    while :; do
+        peak_sample_tick "$1" "$2"
+        sleep "$PEAK_SAMPLE_S"
+    done
+}
+
 LOG_SEQ=0
 run_spec() {
-    # run_spec <spec>; honours the caller's environment. Sets RS_RC and RS_LOG.
+    # run_spec <spec>; honours the caller's environment. Sets RS_RC, RS_LOG
+    # and RS_PEAK (peak kB of the spec's whole process tree, or `unknown`).
     LOG_SEQ=$((LOG_SEQ + 1))
     RS_LOG="$OUT_DIR/logs/$(printf '%03d' "$LOG_SEQ")-$(basename "$1" .spl).log"
+    rs_peak_file="$RS_LOG.peak"
+    rs_tree_file="$RS_LOG.treepeak"
+    rm -f "$rs_peak_file" "$rs_tree_file" "$rs_tree_file.tmp"
+    rs_time=""
+    [ -z "$PEAK_TIME" ] || rs_time="$PEAK_TIME -q -f %M -o $rs_peak_file"
     # shellcheck disable=SC2086
-    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1
+    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP $rs_time timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1 &
+    rs_pid=$!
+    peak_sampler "$rs_pid" "$rs_tree_file" &
+    rs_sampler=$!
+    wait "$rs_pid"
     RS_RC=$?
+    kill "$rs_sampler" 2>/dev/null
+    wait "$rs_sampler" 2>/dev/null
+    RS_PEAK=$(tail -n 1 "$rs_peak_file" 2>/dev/null)
+    is_uint "$RS_PEAK" || RS_PEAK=""
+    rs_tree=$(sed -n 's/^best //p' "$rs_tree_file" 2>/dev/null)
+    if is_uint "$rs_tree" && [ "$rs_tree" -gt 0 ] && { [ -z "$RS_PEAK" ] || [ "$rs_tree" -gt "$RS_PEAK" ]; }; then
+        RS_PEAK=$rs_tree
+    fi
+    rm -f "$rs_tree_file" "$rs_tree_file.tmp"
+    [ -n "$RS_PEAK" ] || RS_PEAK=unknown
 }
 
 run_and_record() {
@@ -347,7 +570,11 @@ run_and_record() {
     rr_class=$(classify "$RS_RC" "$RS_LOG")
     rr_line=$(verdict_line "$RS_LOG")
     [ -n "$rr_line" ] || rr_line="(no SPEC FILE VERDICT line)"
-    record "$rr_class" "$1" "rc=$RS_RC | $rr_line"
+    if [ "$rr_class" = "FAIL_OOM" ]; then
+        rr_oom=$(oom_line "$RS_LOG") || rr_oom="killed rc=$RS_RC (SIGKILL; no runner TERMINATED line)"
+        rr_line="$rr_oom | $rr_line"
+    fi
+    record "$rr_class" "$1" "rc=$RS_RC peak_rss_kb=$RS_PEAK | $rr_line"
 }
 
 # --- SSH round trip --------------------------------------------------------
@@ -370,6 +597,70 @@ ssh_teardown() {
     FIX=""
 }
 
+PEER_SURVIVORS=""
+peer_reap() {
+    # peer_reap <sid> <scope unit> <pid>: SIGKILL every member of the peer
+    # build's session and scope (and <pid>), and wait until none is left.
+    # Returns 1 with PEER_SURVIVORS set if something outlives ~30 s.
+    pr_sid="$1"; pr_unit="$2"; pr_pid="$3"
+    PEER_SURVIVORS=""
+    # Never the script's own session (a fallback setsid fork would leave the
+    # child in it), never 0/1.
+    pr_own=$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')
+    if ! is_uint "$pr_sid" || [ "$pr_sid" -le 1 ] || [ "$pr_sid" = "$pr_own" ]; then pr_sid=""; fi
+    [ -n "$pr_pid" ] && kill -KILL "$pr_pid" 2>/dev/null
+    pr_i=0
+    while :; do
+        pr_alive=""
+        if [ -n "$pr_sid" ] && pgrep -s "$pr_sid" >/dev/null 2>&1; then pr_alive="session=$pr_sid"; fi
+        if [ -n "$pr_unit" ] && systemctl --user is-active --quiet "$pr_unit.scope" 2>/dev/null; then
+            pr_alive="$pr_alive scope=$pr_unit.scope"
+        fi
+        [ -n "$pr_alive" ] || return 0
+        if [ "$pr_i" -ge 30 ]; then PEER_SURVIVORS="$pr_alive"; return 1; fi
+        [ -n "$pr_sid" ] && pkill -KILL -s "$pr_sid" 2>/dev/null
+        [ -n "$pr_unit" ] && systemctl --user kill --signal=KILL "$pr_unit.scope" >/dev/null 2>&1
+        sleep 1
+        pr_i=$((pr_i + 1))
+    done
+}
+
+PEER_SRC=""
+peer_source_root() {
+    # Sets PEER_SRC to a private checkout under $OUT_DIR at HEAD plus the
+    # working-tree changes under src/ (what SRC_ID's `-dirty` names), so the
+    # build's <cwd>/build/scv scratch stays out of the shared clone. Reused
+    # across runs (git reset), which keeps its SCV cache warm.
+    PEER_SRC="$OUT_DIR/peer-src"
+    ps_head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null) || {
+        PEER_ERR="peer-source-root-failed: $ROOT is not a git checkout"; return 1; }
+    if [ ! -e "$PEER_SRC/.git" ]; then
+        git -C "$ROOT" worktree prune 2>/dev/null
+        git -C "$ROOT" worktree add -q --detach "$PEER_SRC" "$ps_head" > /dev/null 2>&1 || {
+            PEER_ERR="peer-source-root-failed: git worktree add $PEER_SRC $ps_head"; return 1; }
+    fi
+    git -C "$PEER_SRC" reset -q --hard "$ps_head" > /dev/null 2>&1 &&
+        git -C "$PEER_SRC" clean -q -fd -- src > /dev/null 2>&1 || {
+        PEER_ERR="peer-source-root-failed: reset $PEER_SRC to $ps_head"; return 1; }
+    ps_diff="$OUT_DIR/peer-src.diff"
+    git -C "$ROOT" diff --binary HEAD -- src > "$ps_diff" 2>/dev/null || {
+        PEER_ERR="peer-source-root-failed: git diff HEAD -- src"; return 1; }
+    if [ -s "$ps_diff" ]; then
+        git -C "$PEER_SRC" apply --binary "$ps_diff" 2>/dev/null || {
+            PEER_ERR="peer-source-root-failed: dirty src/ diff does not apply to $PEER_SRC"; return 1; }
+    fi
+    rm -f "$ps_diff"
+    ps_new="$OUT_DIR/peer-src.untracked"
+    git -C "$ROOT" ls-files --others --exclude-standard -- src > "$ps_new" 2>/dev/null || {
+        PEER_ERR="peer-source-root-failed: git ls-files --others -- src"; return 1; }
+    while IFS= read -r ps_f; do
+        mkdir -p "$PEER_SRC/$(dirname "$ps_f")" && cp -p "$ROOT/$ps_f" "$PEER_SRC/$ps_f" || {
+            PEER_ERR="peer-source-root-failed: copy untracked $ps_f"; rm -f "$ps_new"; return 1; }
+    done < "$ps_new"
+    rm -f "$ps_new"
+    return 0
+}
+
 ensure_peer() {
     # Sets PEER to a compiled simple-orchestrator. Returns 1 with PEER_ERR set.
     PEER_ERR=""
@@ -388,18 +679,42 @@ ensure_peer() {
     fi
     rm -f "$ep_out" "$ep_id"
     ep_log="$OUT_DIR/logs/peer-build.log"
-    echo "peer: building $GATEWAY_ENTRY with $BIN (timeout ${PEER_BUILD_TIMEOUT}s) ..."
+    peer_source_root || return 1
+    echo "peer: building $GATEWAY_ENTRY with $BIN in $PEER_SRC (timeout ${PEER_BUILD_TIMEOUT}s) ..."
+    # Containment: own session (setsid) and, when available, own systemd
+    # scope. Both are independent of the memory cap.
+    ep_setsid=""
+    if [ "${ORCH_QUAL_PEER_SETSID:-1}" != "0" ] && command -v setsid >/dev/null 2>&1; then
+        ep_setsid="setsid"
+    fi
+    ep_unit=""
+    ep_wrap=""
+    if [ "${ORCH_QUAL_PEER_SCOPE:-1}" != "0" ] && command -v systemd-run >/dev/null 2>&1 &&
+            systemd-run --user --scope -q true >/dev/null 2>&1; then
+        ep_unit="orch-qual-peer-$$-$(date +%s)"
+        ep_wrap="systemd-run --user --scope -q --unit=$ep_unit"
+        [ "$MEM_MAX" = "0" ] || ep_wrap="$ep_wrap -p MemoryMax=$MEM_MAX"
+    fi
     # The build runs in the background so a compile error stops it at once: a
     # failed native-build has been seen to keep respawning workers for more
     # than 30 minutes after `phase 3 FAILED` instead of exiting.
     # shellcheck disable=SC2086
-    SIMPLE_BOOTSTRAP=1 SIMPLE_CACHE_SCOPE="$CACHE_SCOPE-peer" $WRAP timeout "$PEER_BUILD_TIMEOUT" \
-        "$BIN" native-build "$GATEWAY_ENTRY" $PEER_BUILD_ARGS -o "$ep_out" > "$ep_log" 2>&1 &
+    (
+        cd "$PEER_SRC" || exit 97
+        SIMPLE_BOOTSTRAP=1; SIMPLE_CACHE_SCOPE="$CACHE_SCOPE-peer"
+        export SIMPLE_BOOTSTRAP SIMPLE_CACHE_SCOPE
+        exec $ep_setsid $ep_wrap timeout "$PEER_BUILD_TIMEOUT" \
+            "$BIN" native-build "$GATEWAY_ENTRY" $PEER_BUILD_ARGS -o "$ep_out"
+    ) > "$ep_log" 2>&1 &
     ep_pid=$!
+    # A non-job-control shell's background child is not a group leader, so
+    # setsid(1) does not fork: the session id is the child's pid.
+    ep_sid=""
+    [ -n "$ep_setsid" ] && ep_sid="$ep_pid"
     ep_stopped=""
     while kill -0 "$ep_pid" 2>/dev/null; do
         if grep -q 'first-compile-error\|phase 3 FAILED' "$ep_log" 2>/dev/null; then
-            kill "$ep_pid" 2>/dev/null
+            peer_reap "$ep_sid" "$ep_unit" "$ep_pid"
             ep_stopped=" (stopped on first compile error)"
             break
         fi
@@ -407,6 +722,9 @@ ensure_peer() {
     done
     wait "$ep_pid"
     ep_rc=$?
+    if ! peer_reap "$ep_sid" "$ep_unit" ""; then
+        echo "warning: peer build left survivors: $PEER_SURVIVORS" | tee -a "$RESULTS"
+    fi
     if [ "$ep_rc" -ne 0 ] || [ -n "$ep_stopped" ] || [ ! -x "$ep_out" ]; then
         ep_first=$(tr '\r' '\n' < "$ep_log" | grep -m 1 'first-compile-error' | cut -c1-300)
         [ -n "$ep_first" ] || ep_first=$(tr '\r' '\n' < "$ep_log" | grep -m 1 '^error\|\[ERROR\]' | cut -c1-300)
@@ -560,12 +878,17 @@ EOF
         ssh_teardown; return
     fi
 
-    SIMPLE_CARET_SSH_ACCEPTANCE_CONFIG="$FIX/servers.sdn" \
-    SIMPLE_CARET_SSH_ACCEPTANCE_CONTEXT=qual \
-    SIMPLE_CARET_SSH_ACCEPTANCE_SERVER=qual \
-    SIMPLE_CARET_SSH_ACCEPTANCE_PROFILE="$FIX/profile.sdn" \
-    SIMPLE_CARET_SSH_ACCEPTANCE_REQUEST="$FIX/req_inspect.sdn" \
-        run_spec "$srt_spec"
+    # The spec reads its fixture names from a Host config SDN file (linux_host_config_v1), not from
+    # per-key environment. This lane is not the installed unit, so it names a caller-owned file.
+    cat > "$FIX/host.sdn" <<EOF
+caretSshConfig: "$FIX/servers.sdn"
+caretSshContext: "qual"
+caretSshServer: "qual"
+caretSshProfile: "$FIX/profile.sdn"
+caretSshRequest: "$FIX/req_inspect.sdn"
+EOF
+    chmod 644 "$FIX/host.sdn"
+    SIMPLE_HOST_CONFIG_TEST_PATH="$FIX/host.sdn" run_spec "$srt_spec"
     srt_class=$(classify "$RS_RC" "$RS_LOG")
     srt_line=$(verdict_line "$RS_LOG")
     [ -n "$srt_line" ] || srt_line="(no SPEC FILE VERDICT line)"
@@ -663,7 +986,7 @@ if [ "$DO_GUEST" -eq 1 ]; then
     run_guest_wrapper
 fi
 
-SUMMARY="$N_TOTAL verdict(s): pass=$N_PASS fail=$N_FAIL blocked=$N_BLOCKED not_run=$N_NOT_RUN (runner $BIN, source $SRC_ID; details $RESULTS)"
+SUMMARY="$N_TOTAL verdict(s): pass=$N_PASS fail=$N_FAIL blocked=$N_BLOCKED not_run=$N_NOT_RUN oom=$N_OOM (runner $BIN, source $SRC_ID; details $RESULTS)"
 if [ "$N_TOTAL" -eq 0 ]; then
     echo "ERROR — nothing was checked (0 verdicts)" | tee -a "$RESULTS"
     exit 2

@@ -8,9 +8,12 @@
 # made by this bounded API.
 
 use std.common.crypto.sha256.{sha256_u8_fast_hex}
-use std.common.io.read_only_file_view.{read_only_file_view_read_beneath_bounded_v1}
-use std.nogc_sync_mut.io.path_identity.{path_entry_present, path_final_existing}
-use app.io.mod.{file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.read_only_file_view.{read_only_file_view_read_beneath_bounded_v1}
+use std.nogc_sync_mut.io.path_identity.{HostFinalPath, path_entry_present, path_final_existing, path_identity_contains}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_create, dir_remove, dir_exists}
+use app.io.mod.{file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes,
+    file_delete, file_write_bytes, file_fsync, secure_temp_dir,
+    file_publish_noreplace, file_atomic_write_bytes}
 use std.scv.core.{scv_chunk_path}
 use std.scv.store.{scv_content_id_for_u8, scv_repo_exists, scv_write_chunk_u8}
 
@@ -73,9 +76,121 @@ fn _host_store_dirs_valid_v1(root: text) -> bool:
         Err(_): return false
     chunks_real == chunks
 
-fn _host_capture_refusal_v1(op_id: text, kind: text, source: text, destination: text) -> ScvHostOperationReceiptV1:
-    _host_receipt_v1("unsupported", op_id, kind, source, destination, "", "", "", 0, "",
-        "descriptor_relative_mutation_unavailable; no host path was changed")
+fn _host_sdn_escape_v1(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\t", "\\t").replace("\n", "\\n")
+
+pub fn scv_host_receipt_to_sdn_v1(receipt: ScvHostOperationReceiptV1) -> text:
+    "status: \"{_host_sdn_escape_v1(receipt.status)}\"\noperation: \"{_host_sdn_escape_v1(receipt.op_id)}\"\nkind: \"{_host_sdn_escape_v1(receipt.kind)}\"\nsource: \"{_host_sdn_escape_v1(receipt.source)}\"\ndestination: \"{_host_sdn_escape_v1(receipt.destination)}\"\nobject_id: \"{_host_sdn_escape_v1(receipt.object_id)}\"\nbefore_sha256: \"{_host_sdn_escape_v1(receipt.before_sha256)}\"\nafter_sha256: \"{_host_sdn_escape_v1(receipt.after_sha256)}\"\nbytes: {receipt.byte_count}\narchive: \"{_host_sdn_escape_v1(receipt.archive_path)}\"\ndetail: \"{_host_sdn_escape_v1(receipt.detail)}\"\ndurability_claim: false\njournal_claim: false\n"
+
+fn _host_entry_exists_v1(path: text) -> Result<bool, text>:
+    match path_entry_present(path):
+        Ok(value): Ok(value)
+        Err(error):
+            if error == "PATH_ENTRY_INDETERMINATE":
+                if file_exists(path) or dir_exists(path) or file_is_regular_no_follow(path) or dir_is_real_no_follow(path):
+                    return Ok(true)
+                return Ok(false)
+            Err(error)
+
+fn _host_verify_parent_chain_v1(root_id: HostFinalPath, rel: text, create_missing: bool) -> Result<text, text>:
+    if not _host_relative_valid_v1(rel):
+        return Err("relative path is invalid")
+    val components = rel.split("/")
+    var current = root_id.path
+    var idx = 0
+    while idx < components.len() - 1:
+        val comp = components[idx]
+        current = "{current}/{comp}"
+        val present = _host_entry_exists_v1(current)?
+        if present:
+            if not dir_is_real_no_follow(current):
+                return Err("parent component is not a real directory: {comp}")
+            val comp_id = path_final_existing(current)?
+            if not path_identity_contains(root_id, comp_id):
+                return Err("parent component escapes workspace root: {comp}")
+        elif create_missing:
+            if not dir_create(current, false):
+                return Err("failed to create destination directory: {comp}")
+            if not dir_is_real_no_follow(current):
+                return Err("created destination component is not a real directory: {comp}")
+            val comp_id = path_final_existing(current)?
+            if not path_identity_contains(root_id, comp_id):
+                return Err("created destination component escapes workspace root: {comp}")
+        else:
+            return Err("parent directory absent: {comp}")
+        idx = idx + 1
+    Ok(current)
+
+fn _host_read_verified_source_v1(root_id: HostFinalPath, rel: text) -> Result<([u8], text, text), text>:
+    val parent = _host_verify_parent_chain_v1(root_id, rel, false)?
+    val leaf = rel.split("/")[rel.split("/").len() - 1]
+    val full_path = "{parent}/{leaf}"
+    val present = _host_entry_exists_v1(full_path)?
+    if not present:
+        return Err("source path absent: {rel}")
+    if not file_is_regular_no_follow(full_path):
+        return Err("source path is not a regular file (symlink/dir refused): {rel}")
+    val final_id = path_final_existing(full_path)?
+    if not path_identity_contains(root_id, final_id):
+        return Err("source path resolves outside workspace root: {rel}")
+    val bytes = read_only_file_view_read_beneath_bounded_v1(root_id.path, rel, SCV_HOST_CAPTURE_MAX_BYTES_V1)?
+    val sha = sha256_u8_fast_hex(bytes)
+    Ok((bytes, sha, full_path))
+
+fn _host_archive_chunk_if_ready_v1(canonical_root: text, bytes: [u8]) -> text:
+    if scv_repo_exists(canonical_root) and _host_store_dirs_valid_v1(canonical_root):
+        match scv_write_chunk_u8(canonical_root, bytes):
+            Ok(id): return id
+            Err(_): return ""
+    ""
+
+fn _host_stage_write_verified_v1(root_id: HostFinalPath, op_id: text, rel_dest: text, bytes: [u8], expected_sha: text, overwrite: bool) -> Result<(text, text), text>:
+    val parent = _host_verify_parent_chain_v1(root_id, rel_dest, true)?
+    val parts = rel_dest.split("/")
+    val leaf = parts[parts.len() - 1]
+    val dst_path = "{parent}/{leaf}"
+    val dst_present = _host_entry_exists_v1(dst_path)?
+    if dst_present:
+        if not file_is_regular_no_follow(dst_path):
+            return Err("destination exists and is not a regular file: {rel_dest}")
+        val dst_id = path_final_existing(dst_path)?
+        if not path_identity_contains(root_id, dst_id):
+            return Err("destination resolves outside workspace root: {rel_dest}")
+        if not overwrite:
+            return Err("clobber_refused: destination already exists and overwrite is false")
+    if not overwrite:
+        val stage_dir = secure_temp_dir(parent, ".scv-host-stage-")?
+        val staged = "{stage_dir}/payload"
+        if not file_write_bytes(staged, bytes):
+            file_delete(staged)
+            dir_remove(stage_dir, false)
+            return Err("staging write failed")
+        if not file_fsync(staged):
+            file_delete(staged)
+            dir_remove(stage_dir, false)
+            return Err("staging fsync failed")
+        val pub_res = file_publish_noreplace(staged, dst_path)
+        file_delete(staged)
+        dir_remove(stage_dir, false)
+        match pub_res:
+            Ok(published):
+                if not published:
+                    return Err("clobber_refused: destination appeared before atomic publish")
+            Err(err):
+                return Err("atomic publish failed: {err}")
+    else:
+        if not file_atomic_write_bytes(dst_path, bytes):
+            return Err("atomic staging overwrite failed")
+    if not file_is_regular_no_follow(dst_path):
+        return Err("post-write destination is not a regular file")
+    val post_id = path_final_existing(dst_path)?
+    if not path_identity_contains(root_id, post_id):
+        return Err("post-write destination escaped workspace root")
+    val readback = read_only_file_view_read_beneath_bounded_v1(root_id.path, rel_dest, SCV_HOST_CAPTURE_MAX_BYTES_V1)?
+    val after_sha = sha256_u8_fast_hex(readback)
+    if readback != bytes or after_sha != expected_sha:
+        return Err("post-write sha256 verification mismatch")
+    Ok((dst_path, after_sha))
 
 fn scv_host_capture_read_v1(root: text, source: text) -> ScvHostOperationReceiptV1:
     if root == "" or not _host_relative_valid_v1(source):
@@ -100,7 +215,7 @@ fn scv_host_capture_read_v1(root: text, source: text) -> ScvHostOperationReceipt
     val sha = sha256_u8_fast_hex(bytes)
     val expected_id = scv_content_id_for_u8(bytes)
     val expected_path = scv_chunk_path(canonical_root, expected_id)
-    val expected_entry = match path_entry_present(expected_path):
+    val expected_entry = match _host_entry_exists_v1(expected_path):
         Ok(value): value
         Err(error): return _host_receipt_v1("failed", "", "capture", source, "", "", sha, "", bytes.len(), "",
             "content-store leaf preflight failed: {error}")
@@ -124,14 +239,114 @@ fn scv_host_capture_read_v1(root: text, source: text) -> ScvHostOperationReceipt
     _host_receipt_v1("captured_not_durable", "", "capture", source, "", object_id, sha, sha,
         bytes.len(), "", "exact_chunk_readback; durability_not_claimed; journal_not_claimed")
 
+@allow(primitive_api)  # Explicit overwrite policy flag for host copy
+pub fn scv_host_copy_with_options_v1(root: text, op_id: text, source: text, destination: text, overwrite: bool) -> ScvHostOperationReceiptV1:
+    if root == "" or not _host_id_valid_v1(op_id) or not _host_relative_valid_v1(source) or not _host_relative_valid_v1(destination):
+        return _host_receipt_v1("failed", op_id, "copy", source, destination, "", "", "", 0, "",
+            "workspace root, op_id, or relative paths are invalid")
+    if source == destination:
+        return _host_receipt_v1("failed", op_id, "copy", source, destination, "", "", "", 0, "",
+            "source and destination paths must differ")
+    val root_id = match path_final_existing(root):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "copy", source, destination, "", "", "", 0, "",
+            "workspace root resolution failed: {error}")
+    val (bytes, before_sha, _src_path) = match _host_read_verified_source_v1(root_id, source):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "copy", source, destination, "", "", "", 0, "",
+            "source verification failed: {error}")
+    val object_id = _host_archive_chunk_if_ready_v1(root_id.path, bytes)
+    val (_dst_path, after_sha) = match _host_stage_write_verified_v1(root_id, op_id, destination, bytes, before_sha, overwrite):
+        Ok(value): value
+        Err(error):
+            val st = if error.starts_with("clobber_refused"): "refused_clobber" else: "failed"
+            return _host_receipt_v1(st, op_id, "copy", source, destination, object_id, before_sha, "", bytes.len(), "", error)
+    _host_receipt_v1("completed", op_id, "copy", source, destination, object_id, before_sha, after_sha,
+        bytes.len(), "", "pre_post_sha256_verified; atomic_staged_write; durability_not_claimed; journal_not_claimed")
+
 fn scv_host_copy_v1(root: text, op_id: text, source: text, destination: text) -> ScvHostOperationReceiptV1:
-    _host_capture_refusal_v1(op_id, "copy", source, destination)
+    scv_host_copy_with_options_v1(root, op_id, source, destination, false)
+
+@allow(primitive_api)  # Explicit overwrite policy flag for host move
+pub fn scv_host_move_with_options_v1(root: text, op_id: text, source: text, destination: text, overwrite: bool) -> ScvHostOperationReceiptV1:
+    if root == "" or not _host_id_valid_v1(op_id) or not _host_relative_valid_v1(source) or not _host_relative_valid_v1(destination):
+        return _host_receipt_v1("failed", op_id, "move", source, destination, "", "", "", 0, "",
+            "workspace root, op_id, or relative paths are invalid")
+    if source == destination:
+        return _host_receipt_v1("failed", op_id, "move", source, destination, "", "", "", 0, "",
+            "source and destination paths must differ")
+    val root_id = match path_final_existing(root):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "move", source, destination, "", "", "", 0, "",
+            "workspace root resolution failed: {error}")
+    val (bytes, before_sha, src_path) = match _host_read_verified_source_v1(root_id, source):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "move", source, destination, "", "", "", 0, "",
+            "source verification failed: {error}")
+    val object_id = _host_archive_chunk_if_ready_v1(root_id.path, bytes)
+    val (_dst_path, after_sha) = match _host_stage_write_verified_v1(root_id, op_id, destination, bytes, before_sha, overwrite):
+        Ok(value): value
+        Err(error):
+            val st = if error.starts_with("clobber_refused"): "refused_clobber" else: "failed"
+            return _host_receipt_v1(st, op_id, "move", source, destination, object_id, before_sha, "", bytes.len(), "", error)
+    if not file_is_regular_no_follow(src_path):
+        return _host_receipt_v1("failed", op_id, "move", source, destination, object_id, before_sha, after_sha, bytes.len(), "",
+            "source ceased to be a regular file before unlink")
+    if not file_delete(src_path):
+        return _host_receipt_v1("failed", op_id, "move", source, destination, object_id, before_sha, after_sha, bytes.len(), "",
+            "destination verified but source unlink failed")
+    val still_there = match _host_entry_exists_v1(src_path):
+        Ok(v): v
+        Err(_): true
+    if still_there:
+        return _host_receipt_v1("failed", op_id, "move", source, destination, object_id, before_sha, after_sha, bytes.len(), "",
+            "source still present after unlink")
+    _host_receipt_v1("completed", op_id, "move", source, destination, object_id, before_sha, after_sha,
+        bytes.len(), "", "pre_post_sha256_verified; atomic_staged_move; durability_not_claimed; journal_not_claimed")
 
 fn scv_host_move_v1(root: text, op_id: text, source: text, destination: text) -> ScvHostOperationReceiptV1:
-    _host_capture_refusal_v1(op_id, "move", source, destination)
+    scv_host_move_with_options_v1(root, op_id, source, destination, false)
 
 fn scv_host_delete_v1(root: text, op_id: text, path: text) -> ScvHostOperationReceiptV1:
-    _host_capture_refusal_v1(op_id, "delete", path, "")
+    if root == "" or not _host_id_valid_v1(op_id) or not _host_relative_valid_v1(path):
+        return _host_receipt_v1("failed", op_id, "delete", path, "", "", "", "", 0, "",
+            "workspace root, op_id, or relative path is invalid")
+    val root_id = match path_final_existing(root):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "delete", path, "", "", "", "", 0, "",
+            "workspace root resolution failed: {error}")
+    val (bytes, before_sha, src_path) = match _host_read_verified_source_v1(root_id, path):
+        Ok(value): value
+        Err(error): return _host_receipt_v1("failed", op_id, "delete", path, "", "", "", "", 0, "",
+            "source verification failed: {error}")
+    val object_id = _host_archive_chunk_if_ready_v1(root_id.path, bytes)
+    var archive_path = ""
+    val scv_dir = "{root_id.path}/.scv"
+    val scv_present = match _host_entry_exists_v1(scv_dir):
+        Ok(v): v
+        Err(_): false
+    if scv_present and dir_is_real_no_follow(scv_dir):
+        val qdir = "{scv_dir}/quarantine"
+        dir_create(qdir, true)
+        if dir_is_real_no_follow(qdir):
+            val candidate = "{qdir}/{op_id}_{before_sha}.blob"
+            if file_atomic_write_bytes(candidate, bytes):
+                archive_path = candidate
+    if not file_is_regular_no_follow(src_path):
+        return _host_receipt_v1("failed", op_id, "delete", path, "", object_id, before_sha, "", bytes.len(), archive_path,
+            "target ceased to be a regular file before unlink")
+    if not file_delete(src_path):
+        return _host_receipt_v1("failed", op_id, "delete", path, "", object_id, before_sha, "", bytes.len(), archive_path,
+            "file_delete failed")
+    val still_there = match _host_entry_exists_v1(src_path):
+        Ok(v): v
+        Err(_): true
+    if still_there:
+        return _host_receipt_v1("failed", op_id, "delete", path, "", object_id, before_sha, "", bytes.len(), archive_path,
+            "target still present after unlink")
+    _host_receipt_v1("completed", op_id, "delete", path, "", object_id, before_sha, "",
+        bytes.len(), archive_path, "pre_sha256_verified; archived_before_delete; durability_not_claimed; journal_not_claimed")
 
 export ScvHostOperationReceiptV1
 export scv_host_capture_read_v1, scv_host_copy_v1, scv_host_move_v1, scv_host_delete_v1
+export scv_host_copy_with_options_v1, scv_host_move_with_options_v1, scv_host_receipt_to_sdn_v1

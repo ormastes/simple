@@ -82,6 +82,16 @@ int main(void) {
     int64_t byte_arr = rt_text_to_bytes(ax_raw);
     assert(rt_array_len((SplArray*)(uintptr_t)byte_arr) == 3);
 
+    const uint8_t octets[] = {0, 0xc3, 0xa9, 0, 'x'};
+    int64_t octet_text = rt_string_new(octets, sizeof(octets));
+    SplArray* word_bytes = (SplArray*)(uintptr_t)rt_string_bytes(
+        (int64_t)(uintptr_t)rt_interp_cstr(octet_text));
+    assert(rt_array_len(word_bytes) == (int64_t)sizeof(octets));
+    for (size_t i = 0; i < sizeof(octets); i++) {
+        assert(rt_array_get(word_bytes, (int64_t)i) == rt_value_int(octets[i]));
+        assert(rt_bytes_u8_at(word_bytes, (int64_t)i) == octets[i]);
+    }
+
     /* 6. Polymorphic int/any guards still ignore untagged data pointers. */
     assert(rt_to_int_dynamic(4097) == 4097);
     assert(rt_value_as_int(16) == 2);

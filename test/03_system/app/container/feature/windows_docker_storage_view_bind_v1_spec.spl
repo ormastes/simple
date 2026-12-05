@@ -1,0 +1,421 @@
+# Windows Docker storage_view_v1 binding scenarios (Lane D).
+# Unit scenarios verify mount validation, host path confinement under
+# policy.workspace_root, request digest V3 binding, and refusal on invalid/outside
+# paths. The live scenario binds a real storage_view_v1 upper directory into
+# nanoserver:ltsc2025 under --isolation=process, writes inside C:\workspace,
+# commits container.<id> into the immutable store on stop, and tears down both
+# the container and the view with zero residue.
+use std.spec.*
+use std.common.hash.hash_policy_v1.{HASH_POLICY_V1_XXH3_128}
+use std.common.text_bytes.{bytes_to_text}
+use std.common.contracts.container.effect_deadline_v1.{container_effect_deadline_v1}
+use std.nogc_async_mut.container.providers.windows.docker_contract_v1.*
+use std.nogc_async_mut.container.providers.windows.docker_codec_v1.{windows_docker_request_encode_v1}
+use std.nogc_async_mut.container.providers.windows.docker_runtime_v1.{WindowsDockerRuntimeProviderV1}
+use std.nogc_async_mut.container.providers.windows.docker_storage_view_bind_v1.*
+use std.nogc_sync_mut.storage.immutable_store_v1.{
+    StoreGenerationV1, immutable_store_v1_init, immutable_store_v1_root_head,
+    immutable_store_v1_open}
+use std.nogc_sync_mut.storage.storage_view_v1.{
+    ViewBytesV1, storage_view_v1_create, storage_view_v1_write,
+    storage_view_v1_save, storage_view_v1_destroy}
+use std.nogc_sync_mut.container.view_share_v1.{container_view_root_name_v1, container_view_residue_v1}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.sosix.host.{
+    env_get, sosix_env_set, secure_temp_dir, dir_create_all, dir_exists,
+    dir_remove_all, file_is_regular_no_follow}
+use std.nogc_sync_mut.sosix.fs_v1.{is_dir, file_exists}
+use std.nogc_sync_mut.sosix.process.{sosix_process_run_bounded}
+
+val LIVE_DOCKER = "C:\\Program Files\\Docker\\docker.exe"
+val LIVE_PIPE = "npipe:////./pipe/docker_engine"
+
+fn _win_path(path: text) -> text:
+    var out = path.replace("/", "\\")
+    while out.byte_len() > 3 and out.ends_with("\\"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _temp_root() -> text:
+    val temp = env_get("TEMP")
+    if temp != "": _win_path(temp) else: "C:\\Windows\\Temp"
+
+fn _unit_policy(workspace_root: text) -> WindowsDockerPolicyV1:
+    val root = env_get("SystemRoot")
+    WindowsDockerPolicyV1(
+        docker_executable: LIVE_DOCKER,
+        endpoint: LIVE_PIPE,
+        engine_id: "engine-lane-d",
+        node_boot_id: "lane-d-boot",
+        provider_generation: 1,
+        expected_kernel_version: "10.0 20348 (20348.2402.amd64fre)",
+        image_os_version: "10.0.20348.2402",
+        expected_image_id: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        timeout_ms: 5000,
+        max_output_bytes: 8192,
+        system_root: if root != "": _win_path(root) else: "C:\\Windows",
+        temp_directory: _temp_root(),
+        workspace_root: workspace_root
+    )
+
+fn _live_policy(engine_id: text, workspace_root: text) -> WindowsDockerPolicyV1:
+    val root = env_get("SystemRoot")
+    WindowsDockerPolicyV1(
+        docker_executable: LIVE_DOCKER,
+        endpoint: LIVE_PIPE,
+        engine_id: engine_id,
+        node_boot_id: "lane-d-boot",
+        provider_generation: 1,
+        expected_kernel_version: "10.0 26300 (26100.1.amd64fre.ge_release.240331-1435)",
+        image_os_version: WINDOWS_DOCKER_PINNED_IMAGE_OS_VERSION_V1,
+        expected_image_id: WINDOWS_DOCKER_PINNED_IMAGE_ID_V1,
+        timeout_ms: 120000,
+        max_output_bytes: 65536,
+        system_root: if root != "": _win_path(root) else: "C:\\Windows",
+        temp_directory: _temp_root(),
+        workspace_root: workspace_root
+    )
+
+fn _seed_base_root(store_dir: text, seed_views_dir: text, root_name: text) -> bool:
+    if immutable_store_v1_init(store_dir) != "":
+        return false
+    val seeded = storage_view_v1_create(store_dir, seed_views_dir, "seed-lane-d", "", StoreGenerationV1(0), ViewBytesV1(65536))
+    if seeded.status != "ok":
+        return false
+    if storage_view_v1_write(seeded.view, "seed.txt", "base-lane-d-seed\n".bytes()).status != "ok":
+        val _ = storage_view_v1_destroy(seeded.view)
+        return false
+    val saved = storage_view_v1_save(seeded.view, root_name, StoreGenerationV1(0))
+    val _ = storage_view_v1_destroy(seeded.view)
+    saved.status == "ok"
+
+describe "Windows Docker storage_view_v1 bind":
+    it "prepares a storage_view_v1 bound under policy.workspace_root and includes the mount in request digest V3":
+        step("Create temporary store, base root, and workspace root")
+        val tmp = secure_temp_dir(_temp_root(), "simple-lane-d-unit-").unwrap()
+        val base_tmp = _win_path(tmp)
+        val store_dir = base_tmp + "\\store"
+        val seed_views = base_tmp + "\\seedviews"
+        val workspace_root = base_tmp + "\\workspaces"
+        expect(_seed_base_root(store_dir, seed_views, "base-unit")).to_equal(true)
+        expect(dir_create_all(workspace_root)).to_equal(true)
+
+        step("Prepare the per-container bound view under policy.workspace_root")
+        val config = WindowsDockerBoundViewConfigV1(
+            store: store_dir,
+            view_root: workspace_root,
+            container_id: "unit-bind-ctr",
+            base_root: "base-unit",
+            quota: ViewBytesV1(1048576),
+            guest_mount_dir: "C:\\workspace"
+        )
+        val prepared = windows_docker_bound_view_prepare_v1(config)
+        expect(prepared.is_ok()).to_equal(true)
+        val handle = prepared.unwrap()
+        expect(handle.host_bind_dir.starts_with(workspace_root + "\\")).to_equal(true)
+        expect(handle.host_bind_dir.ends_with("\\unit-bind-ctr\\upper")).to_equal(true)
+        expect(windows_docker_mount_path_v1(handle.host_bind_dir)).to_equal(true)
+        expect(is_dir(handle.host_bind_dir)).to_equal(true)
+
+        step("Verify WindowsDockerMountV1 admission, create command, and V3 digest binding")
+        val mount = windows_docker_bound_view_mount_v1(handle)
+        expect(mount.host_root).to_equal(handle.host_bind_dir)
+        expect(mount.guest_root).to_equal("C:\\workspace")
+        expect(mount.read_only).to_equal(false)
+
+        val policy = _unit_policy(workspace_root)
+        val request = WindowsDockerRequestV1(
+            pod_uid: "lane-d-unit-pod",
+            attempt: 1,
+            operation_id: "lane-d-unit-op",
+            image: "mcr.microsoft.com/windows/servercore@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            command: ["cmd", "/c", "dir"],
+            args: [],
+            cpu_count: 1,
+            memory_limit_bytes: 536870912,
+            network: "none",
+            working_directory: "C:\\workspace",
+            mounts: [mount]
+        )
+        expect(windows_docker_request_reason_v1(policy, request)).to_equal("")
+        val digest = windows_docker_request_digest_v1(policy, request).unwrap()
+        expect(windows_docker_id_v1(digest)).to_equal(true)
+
+        val encoded = windows_docker_request_encode_v1(policy, request).unwrap()
+        expect(encoded.contains("version: 3")).to_equal(true)
+        expect(encoded.contains("mounts:")).to_equal(true)
+
+        val cmd = windows_docker_create_command_v1(policy, request).unwrap()
+        expect(cmd.args.contains("type=bind,source=" + handle.host_bind_dir + ",target=C:\\workspace")).to_equal(true)
+
+        var changed_host = request
+        changed_host.mounts = [WindowsDockerMountV1(host_root: workspace_root + "\\other\\upper", guest_root: "C:\\workspace", read_only: false)]
+        expect(windows_docker_request_digest_v1(policy, changed_host).unwrap() == digest).to_equal(false)
+
+        var changed_guest = request
+        changed_guest.mounts = [WindowsDockerMountV1(host_root: handle.host_bind_dir, guest_root: "C:\\other", read_only: false)]
+        changed_guest.working_directory = "C:\\other"
+        expect(windows_docker_request_digest_v1(policy, changed_guest).unwrap() == digest).to_equal(false)
+
+        var narrower_policy = policy
+        narrower_policy.workspace_root = workspace_root + "\\unit-bind-ctr"
+        expect(windows_docker_request_digest_v1(narrower_policy, request).unwrap() == digest).to_equal(false)
+
+        step("Destroy the bound view and confirm zero residue")
+        val destroyed = windows_docker_bound_view_destroy_v1(handle)
+        val cleaned_tmp = dir_remove_all(base_tmp)
+        expect(destroyed.is_ok()).to_equal(true)
+        expect(destroyed.unwrap().residue.value).to_equal(0)
+        expect(is_dir(handle.view_dir)).to_equal(false)
+        expect(cleaned_tmp).to_equal(true)
+
+    it "refuses invalid view_root, guest_mount_dir, missing store, invalid container_id, and outside-root mounts":
+        val tmp = secure_temp_dir(_temp_root(), "simple-lane-d-reject-").unwrap()
+        val base_tmp = _win_path(tmp)
+        val store_dir = base_tmp + "\\store"
+        val workspace_root = base_tmp + "\\workspaces"
+        expect(immutable_store_v1_init(store_dir)).to_equal("")
+        expect(dir_create_all(workspace_root)).to_equal(true)
+
+        val bad_store = windows_docker_bound_view_prepare_v1(WindowsDockerBoundViewConfigV1(
+            store: base_tmp + "\\missing-store",
+            view_root: workspace_root,
+            container_id: "ctr-1",
+            base_root: "",
+            quota: ViewBytesV1(4096),
+            guest_mount_dir: "C:\\workspace"
+        ))
+        expect(bad_store.is_err()).to_equal(true)
+
+        val bad_id = windows_docker_bound_view_prepare_v1(WindowsDockerBoundViewConfigV1(
+            store: store_dir,
+            view_root: workspace_root,
+            container_id: "",
+            base_root: "",
+            quota: ViewBytesV1(4096),
+            guest_mount_dir: "C:\\workspace"
+        ))
+        expect(bad_id.is_err()).to_equal(true)
+
+        for bad_root in ["relative\\ws", "C:/temp/ws", "C:\\temp\\..\\ws", "C:\\temp,readonly", "C:\\"]:
+            val res = windows_docker_bound_view_prepare_v1(WindowsDockerBoundViewConfigV1(
+                store: store_dir,
+                view_root: bad_root,
+                container_id: "ctr-1",
+                base_root: "",
+                quota: ViewBytesV1(4096),
+                guest_mount_dir: "C:\\workspace"
+            ))
+            expect(res.is_err()).to_equal(true)
+
+        for bad_guest in ["relative", "C:/workspace", "C:\\work,readonly", "C:\\work\\..\\escape", "C:\\"]:
+            val res = windows_docker_bound_view_prepare_v1(WindowsDockerBoundViewConfigV1(
+                store: store_dir,
+                view_root: workspace_root,
+                container_id: "ctr-1",
+                base_root: "",
+                quota: ViewBytesV1(4096),
+                guest_mount_dir: bad_guest
+            ))
+            expect(res.is_err()).to_equal(true)
+
+        val policy = _unit_policy(workspace_root)
+        val outside_req = WindowsDockerRequestV1(
+            pod_uid: "lane-d-outside",
+            attempt: 1,
+            operation_id: "lane-d-outside-op",
+            image: "mcr.microsoft.com/windows/servercore@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            command: ["cmd", "/c", "dir"],
+            args: [],
+            cpu_count: 1,
+            memory_limit_bytes: 536870912,
+            network: "none",
+            working_directory: "C:\\workspace",
+            mounts: [WindowsDockerMountV1(host_root: base_tmp + "\\outside\\upper", guest_root: "C:\\workspace", read_only: false)]
+        )
+        expect(windows_docker_request_reason_v1(policy, outside_req)).to_equal("docker-workspace-host-outside-protected-root")
+
+        var exact_root_req = outside_req
+        exact_root_req.mounts = [WindowsDockerMountV1(host_root: workspace_root, guest_root: "C:\\workspace", read_only: false)]
+        expect(windows_docker_request_reason_v1(policy, exact_root_req)).to_equal("docker-workspace-host-outside-protected-root")
+
+        expect(dir_remove_all(base_tmp)).to_equal(true)
+
+    it "runs nanoserver ltsc2025 with bound storage_view_v1 upper, saves container root on stop, and destroys with zero residue":
+        val previous = env_get("SIMPLE_DOCKER_HOSTED_LIVE")
+        sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", "1")
+        val have_docker = host_os() == "windows" and file_is_regular_no_follow(LIVE_DOCKER)
+        val temp = _temp_root()
+        val probe_config = secure_temp_dir(temp, "simple-docker-probe-")
+        val info = if have_docker and probe_config.is_ok():
+            sosix_process_run_bounded(LIVE_DOCKER, ["--host", LIVE_PIPE, "--config", probe_config.unwrap(), "info", "--format", "{{{{.ID}}}}"], 120000, 65536)
+        else: ("", "docker.exe missing or no probe config dir", -2)
+        if probe_config.is_ok(): dir_remove_all(probe_config.unwrap())
+        val unreachable = not have_docker or (info.2 != 0 and (info.1.contains("//./pipe/docker_engine") or info.1.contains("The system cannot find the file specified")))
+        if unreachable:
+            step("SKIP: Windows Docker engine pipe unreachable")
+            sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+            skip("windows_docker_storage_view_bind_v1_spec", "docker engine pipe unreachable")
+        else:
+            if info.2 != 0:
+                sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+            expect(info.2).to_equal(0)
+            expect(info.1).to_equal("")
+            val engine_id = info.0.trim()
+            expect(windows_docker_token_v1(engine_id)).to_equal(true)
+
+            step("Initialize immutable store, base root base-lane-d, and workspace_root")
+            val tmp_res = secure_temp_dir(temp, "simple-lane-d-live-")
+            expect(tmp_res.is_ok()).to_equal(true)
+            val tmp = tmp_res.unwrap()
+            val base_tmp = _win_path(tmp)
+            val store_dir = base_tmp + "\\store"
+            val seed_views = base_tmp + "\\seedviews"
+            val workspace_root = base_tmp + "\\workspaces"
+            val container_id = "lane-d-ctr-1"
+            val seed_ok = _seed_base_root(store_dir, seed_views, "base-lane-d")
+            val ws_ok = dir_create_all(workspace_root)
+
+            val prepared_view = if seed_ok and ws_ok:
+                windows_docker_bound_view_prepare_v1(WindowsDockerBoundViewConfigV1(
+                    store: store_dir,
+                    view_root: workspace_root,
+                    container_id: container_id,
+                    base_root: "base-lane-d",
+                    quota: ViewBytesV1(1048576),
+                    guest_mount_dir: "C:\\workspace"
+                ))
+            else:
+                Err("seed-or-workspace-init-failed")
+
+            var digest_err = ""
+            var deadline_err = ""
+            var prep_status = ""
+            var create_status = ""
+            var start_status = ""
+            var wait_status = ""
+            var wait_exit: i64 = -1
+            var logs_status = ""
+            var logs_stdout = ""
+            var destroy_status = ""
+            var destroy_phase = ""
+            var destroy_reason = ""
+            var save_ok = false
+            var saved_gen: i64 = 0
+            var root_head_status = ""
+            var manifest_has_written = false
+            var manifest_has_seed = false
+            var found_written_bytes = false
+            var view_destroy_ok = false
+            var view_dir_gone = false
+            var view_residue: i64 = -1
+            var root_retired_status = ""
+
+            if prepared_view.is_ok():
+                val handle = prepared_view.unwrap()
+                val mount = windows_docker_bound_view_mount_v1(handle)
+                val policy = _live_policy(engine_id, workspace_root)
+                var provider = WindowsDockerRuntimeProviderV1.new(policy)
+                val request = WindowsDockerRequestV1(
+                    pod_uid: "lane-d-bound-view",
+                    attempt: 1,
+                    operation_id: "lane-d-bound-view-op",
+                    image: WINDOWS_DOCKER_PINNED_IMAGE_REF_V1,
+                    command: ["cmd", "/c", "echo lane-d-bound-ok > C:\\workspace\\written.txt && type C:\\workspace\\written.txt"],
+                    args: [],
+                    cpu_count: 1,
+                    memory_limit_bytes: 536870912,
+                    network: "none",
+                    working_directory: "C:\\workspace",
+                    mounts: [mount]
+                )
+                val digest_res = windows_docker_request_digest_v1(policy, request)
+                if digest_res.is_err():
+                    digest_err = digest_res.unwrap_err()
+                else:
+                    val digest = digest_res.unwrap()
+                    val now_ms = time_sample_unix_micros_or_failure() / 1000
+                    val deadline_res = container_effect_deadline_v1(digest, request.operation_id, ["create", "start"], now_ms + 120000)
+                    if deadline_res.is_err():
+                        deadline_err = deadline_res.unwrap_err()
+                    else:
+                        val _ = provider.set_launch_deadline_v1(deadline_res.unwrap())
+
+                        val prepared = provider.prepare_pod(request)
+                        prep_status = prepared.status
+                        val created = if prepared.status == "ok": provider.create(request) else: prepared
+                        create_status = created.status
+                        val started = if created.status == "ok": provider.start(request) else: created
+                        start_status = started.status
+                        val waited = if started.status == "ok": provider.wait(request) else: started
+                        wait_status = waited.status
+                        wait_exit = waited.exit_code
+                        val logs = if waited.status == "ok": provider.logs(request) else: waited
+                        logs_status = logs.status
+                        logs_stdout = logs.stdout
+
+                        if waited.status == "ok" and waited.exit_code == 0:
+                            val saved = windows_docker_bound_view_save_on_stop_v1(handle)
+                            if saved.is_ok():
+                                save_ok = true
+                                saved_gen = saved.unwrap().value
+                                val root_name = container_view_root_name_v1(container_id)
+                                val head = immutable_store_v1_root_head(store_dir, root_name)
+                                root_head_status = head.status
+                                if head.status == "ok" and head.keys.len() > 0:
+                                    val manifest_open = immutable_store_v1_open(store_dir, head.keys[0])
+                                    if manifest_open.status == "ok":
+                                        val mtext = bytes_to_text(manifest_open.bytes)
+                                        manifest_has_written = mtext.contains("written.txt")
+                                        manifest_has_seed = mtext.contains("seed.txt")
+                                    for obj_key in head.keys:
+                                        val obj_open = immutable_store_v1_open(store_dir, obj_key)
+                                        if obj_open.status == "ok":
+                                            val decoded = bytes_to_text(obj_open.bytes)
+                                            if decoded.contains("lane-d-bound-ok"):
+                                                found_written_bytes = true
+
+                        # Always destroy Docker container on every path.
+                        val destroyed = if created.status == "ok": provider.destroy(request, true) else: created
+                        destroy_status = destroyed.status
+                        destroy_phase = destroyed.state.phase
+                        destroy_reason = destroyed.state.reason
+
+                # Always destroy bound view on every path.
+                val view_clean = windows_docker_bound_view_destroy_v1(handle)
+                if view_clean.is_ok():
+                    view_destroy_ok = true
+                    view_residue = view_clean.unwrap().residue.value
+                view_dir_gone = not is_dir(handle.view_dir) and not file_exists(handle.view_dir)
+                root_retired_status = immutable_store_v1_root_head(store_dir, container_view_root_name_v1(container_id)).status
+
+            val tmp_cleaned = dir_remove_all(base_tmp)
+            sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+
+            expect(seed_ok).to_equal(true)
+            expect(ws_ok).to_equal(true)
+            expect(prepared_view.is_ok()).to_equal(true)
+            expect(digest_err).to_equal("")
+            expect(deadline_err).to_equal("")
+            expect(prep_status).to_equal("ok")
+            expect(create_status).to_equal("ok")
+            expect(start_status).to_equal("ok")
+            expect(wait_status).to_equal("ok")
+            expect(wait_exit).to_equal(0)
+            expect(logs_status).to_equal("ok")
+            expect(logs_stdout).to_contain("lane-d-bound-ok")
+            expect(save_ok).to_equal(true)
+            expect(saved_gen).to_equal(1)
+            expect(root_head_status).to_equal("ok")
+            expect(manifest_has_written).to_equal(true)
+            expect(manifest_has_seed).to_equal(true)
+            expect(found_written_bytes).to_equal(true)
+            expect(destroy_status).to_equal("ok")
+            expect(destroy_phase).to_equal("destroyed")
+            expect(destroy_reason).to_equal("docker-exact-id-absence-confirmed")
+            expect(view_destroy_ok).to_equal(true)
+            expect(view_dir_gone).to_equal(true)
+            expect(view_residue).to_equal(0)
+            expect(root_retired_status).to_equal("missing")
+            expect(tmp_cleaned).to_equal(true)

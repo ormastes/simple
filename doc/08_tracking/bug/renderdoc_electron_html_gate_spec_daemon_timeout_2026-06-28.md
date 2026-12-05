@@ -34,8 +34,7 @@
      `check-renderdoc-electron-html-gate.shs:607-608`) instead of the
      expected `missing-rdc`. Spec/gate drift — owner decision.
 
-Status: OPEN (daemon-profile question on the original host unresolved;
-remaining failures 1 and 3 above need owner decisions).
+Status: FIXED (2026-11-29 — spec/gate contract reconciled and verified green on macOS arm64: renderdoc_electron_html_gate_spec.spl 12/12 PASS, renderdoc_electron_macos_bundle_contract_spec.spl 2/2 PASS)
 
 ## Open 2026-09-16 — needs owner triage
 
@@ -87,4 +86,49 @@ Split the SSpec or fix the daemon profile so the scenario file can finish
 without timing out. Until then, completion claims for the Electron RenderDoc
 gate must rely on direct gate evidence plus this bug note, not repeated SSpec
 reruns.
+
+## 2026-11-29 Resolution & macOS arm64 Verification
+
+- **reconciled spec/gate contract (`test/03_system/check/renderdoc_electron_html_gate_spec.spl`)**:
+  - Replaced raw `extern fn rt_file_read_text` / `rt_process_run` declarations
+    with `use std.io_runtime.{file_read, process_run}` to satisfy
+    `scripts/audit/direct-env-runtime-guard.shs`.
+  - Updated Example 1 to check the refactored locations of the xvfb and
+    GPU-crash contracts: `"xvfb-run -a"` and
+    `"rdoc_emit_chromium_gpu_process_exit_metadata"` in
+    `scripts/lib/renderdoc-evidence-common.shs`, `"xvfb-run -a --server-args="`
+    and `"-screen 0 "` in `scripts/setup/setup-gui-web-2d-vulkan-env.shs`, and
+    `"chromium-gpu-process-crashed-under-renderdoc"` in
+    `scripts/check/check-renderdoc-electron-html-gate.shs`.
+  - Updated Example 4 to verify both the GPU-crash precedence case
+    (`rdoc_electron_html_gate_reason=chromium-gpu-process-crashed-under-renderdoc`,
+    `rdoc_electron_html_gate_gpu_process_exit_status=fail`,
+    `rdoc_electron_html_gate_capture_reason=missing-rdc`,
+    `rdoc_electron_html_gate_argb_status=pass`) and a clean non-crash
+    missing-rdc log fixture (`rdoc_electron_html_gate_reason=missing-rdc`,
+    `rdoc_electron_html_gate_gpu_process_exit_status=pass`,
+    `rdoc_electron_html_gate_argb_status=pass`).
+  - Escaped literal `{` / `}` inside double-quoted JSON fixture literals with
+    `{{` / `}}` (`W-STR-BRACE-001` compliant) and added per-example cleanup of
+    `build/test-renderdoc-*` directories.
+- **added macOS bundle contract spec (`test/03_system/check/renderdoc_electron_macos_bundle_contract_spec.spl`)**:
+  - Verifies `/Applications/RenderDoc.app`, `HOMEBREW_NO_AUTO_UPDATE=1`,
+    `DYLD_LIBRARY_PATH`, and `Darwin)` install guidance in
+    `scripts/lib/renderdoc-evidence-common.shs`.
+  - Verifies `scripts/check/check-renderdoc-electron-html-gate.shs` accepts
+    `tools/electron-shell/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron`
+    and rejects real POSIX symlinked `.rdc` / ARGB `.json` artifacts on macOS.
+- **measured on macOS arm64**:
+  - `sh scripts/audit/direct-env-runtime-guard.shs --working` passed (`STATUS: PASS direct-env-runtime-guard`).
+  - macOS arm64 SSpec overlay verification (`2026-11-29`):
+    - `test/03_system/check/renderdoc_electron_html_gate_spec.spl`: `12 examples, 0 failures` (`outcome=OK`).
+    - `test/03_system/check/renderdoc_electron_macos_bundle_contract_spec.spl`: `2 examples, 0 failures` (`outcome=OK`).
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`NVIDIA GB10`, Rust seed `f43f68c218e`) after upstream spec/gate reconciliation:
+- `test/03_system/check/renderdoc_electron_html_gate_spec.spl` (`--mode=interpreter --clean --fail-fast`):
+  - Daemon mode: no timeout; `12 total, 12 passed, 0 failed` (`outcome=OK`).
+  - Direct mode (`SIMPLE_BINARY=.../bin/simple --no-session-daemon`): `12 total, 12 passed, 0 failed` (`767ms`).
+- Remains `closed`.
 

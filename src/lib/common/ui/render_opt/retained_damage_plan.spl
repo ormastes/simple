@@ -3,18 +3,291 @@
 # backend, and presentation state.
 
 use common.ui.render_opt.retained_draw_ir_frame.{
-    RetainedDrawIrReceipt, RETAINED_FRAME_REJECTED
+    RetainedDrawIrReceipt, RETAINED_FRAME_IDLE, RETAINED_FRAME_FULL_SEED,
+    RETAINED_FRAME_REJECTED
 }
 use common.ui.render_opt.damage_tiles.DirtyTilePyramid
 use common.ui.render_opt.damage_plan.{
-    DamagePlan, DamagePlanPolicy, build_damage_plan
+    DamagePlan, DamagePlanPolicy, DAMAGE_PLAN_NONE, DAMAGE_PLAN_FULL,
+    build_damage_plan
 }
 
+enum RenderDamageClass:
+    None
+    CompositorOnly
+    PaintOnly
+    LayoutAndPaint
+    Full
+
+enum RenderMutationFlag:
+    None
+    Attr
+    Class
+    Id
+    Text
+    StyleOpacity
+    StylePaint
+    StyleLayout
+    Topology
+
+# reason: backend-neutral integer pixel damage bounds for retained dirty rects
+# @allow(primitive_api)
+struct RenderBounds:
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+# reason: backend-neutral integer pixel damage bounds constructor
+# @allow(primitive_api)
+fn render_bounds(x: i64, y: i64, width: i64, height: i64) -> RenderBounds:
+    RenderBounds(x: x, y: y, width: width, height: height)
+
+fn render_bounds_empty() -> RenderBounds:
+    RenderBounds(x: 0, y: 0, width: 0, height: 0)
+
+# reason: predicate checking whether pixel damage bounds have non-zero area
+# @allow(primitive_api)
+fn render_bounds_is_valid(b: RenderBounds) -> bool:
+    b.width > 0 and b.height > 0
+
+fn render_bounds_union(a: RenderBounds, b: RenderBounds) -> RenderBounds:
+    val a_ok = render_bounds_is_valid(a)
+    val b_ok = render_bounds_is_valid(b)
+    if not a_ok and not b_ok:
+        return render_bounds_empty()
+    if not a_ok:
+        return b
+    if not b_ok:
+        return a
+    val min_x = if a.x < b.x: a.x else: b.x
+    val min_y = if a.y < b.y: a.y else: b.y
+    val a_x1 = a.x + a.width
+    val b_x1 = b.x + b.width
+    val a_y1 = a.y + a.height
+    val b_y1 = b.y + b.height
+    val max_x = if a_x1 > b_x1: a_x1 else: b_x1
+    val max_y = if a_y1 > b_y1: a_y1 else: b_y1
+    RenderBounds(x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y)
+
+# reason: mutation-driven retained damage classification predicate
+# @allow(primitive_api)
+fn render_damage_class_needs_layout(c: RenderDamageClass) -> bool:
+    match c:
+        RenderDamageClass.LayoutAndPaint: true
+        RenderDamageClass.Full: true
+        _: false
+
+# reason: mutation-driven retained damage classification predicate
+# @allow(primitive_api)
+fn render_damage_class_needs_paint(c: RenderDamageClass) -> bool:
+    match c:
+        RenderDamageClass.PaintOnly: true
+        RenderDamageClass.LayoutAndPaint: true
+        RenderDamageClass.Full: true
+        _: false
+
+# reason: mutation-driven retained damage classification predicate
+# @allow(primitive_api)
+fn render_damage_class_is_compositor_only(c: RenderDamageClass) -> bool:
+    match c:
+        RenderDamageClass.CompositorOnly: true
+        _: false
+
+# reason: retained damage input connecting DOM mutation kinds and revision flags
+# @allow(primitive_api)
+class RetainedMutationInput:
+    kind: RenderMutationFlag
+    style_revision: i64
+    layout_revision: i64
+    paint_revision: i64
+    compositor_revision: i64
+    isolated_layer: bool
+    bounds_moved: bool
+    text_metrics_unchanged: bool
+    paint_only_style_effect: bool
+    conservative_fallback: bool
+    style_rules_tested: i64
+    old_bounds: RenderBounds
+    new_bounds: RenderBounds
+
+    # reason: factory for opacity-only mutation input
+    # @allow(primitive_api)
+    static fn opacity_only(
+        isolated_layer: bool,
+        old_bounds: RenderBounds,
+        new_bounds: RenderBounds,
+        bounds_moved: bool,
+        compositor_revision: i64 = 1
+    ) -> RetainedMutationInput:
+        RetainedMutationInput(
+            kind: RenderMutationFlag.StyleOpacity,
+            style_revision: 0,
+            layout_revision: 0,
+            paint_revision: 0,
+            compositor_revision: compositor_revision,
+            isolated_layer: isolated_layer,
+            bounds_moved: bounds_moved,
+            text_metrics_unchanged: true,
+            paint_only_style_effect: true,
+            conservative_fallback: false,
+            style_rules_tested: 0,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds
+        )
+
+    # reason: factory for paint-only style mutation input
+    # @allow(primitive_api)
+    static fn paint_only(bounds: RenderBounds, paint_revision: i64 = 1) -> RetainedMutationInput:
+        RetainedMutationInput(
+            kind: RenderMutationFlag.StylePaint,
+            style_revision: 0,
+            layout_revision: 0,
+            paint_revision: paint_revision,
+            compositor_revision: 0,
+            isolated_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: true,
+            paint_only_style_effect: true,
+            conservative_fallback: false,
+            style_rules_tested: 0,
+            old_bounds: bounds,
+            new_bounds: bounds
+        )
+
+    # reason: factory for attribute/class/id mutation input
+    # @allow(primitive_api)
+    static fn attr_edit(
+        kind: RenderMutationFlag,
+        paint_only_effect: bool,
+        conservative_fallback: bool,
+        rules_tested: i64,
+        old_bounds: RenderBounds,
+        new_bounds: RenderBounds,
+        style_revision: i64 = 1
+    ) -> RetainedMutationInput:
+        RetainedMutationInput(
+            kind: kind,
+            style_revision: style_revision,
+            layout_revision: if paint_only_effect: 0 else: 1,
+            paint_revision: 1,
+            compositor_revision: 0,
+            isolated_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: paint_only_effect,
+            paint_only_style_effect: paint_only_effect,
+            conservative_fallback: conservative_fallback,
+            style_rules_tested: rules_tested,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds
+        )
+
+    # reason: factory for text mutation input
+    # @allow(primitive_api)
+    static fn text_edit(
+        metrics_unchanged: bool,
+        old_bounds: RenderBounds,
+        new_bounds: RenderBounds
+    ) -> RetainedMutationInput:
+        RetainedMutationInput(
+            kind: RenderMutationFlag.Text,
+            style_revision: 0,
+            layout_revision: if metrics_unchanged: 0 else: 1,
+            paint_revision: 1,
+            compositor_revision: 0,
+            isolated_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: metrics_unchanged,
+            paint_only_style_effect: metrics_unchanged,
+            conservative_fallback: false,
+            style_rules_tested: 0,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds
+        )
+
+    # reason: factory for topology mutation input
+    # @allow(primitive_api)
+    static fn topology_edit(
+        conservative_fallback: bool,
+        rules_tested: i64,
+        bounds: RenderBounds
+    ) -> RetainedMutationInput:
+        RetainedMutationInput(
+            kind: RenderMutationFlag.Topology,
+            style_revision: 1,
+            layout_revision: 1,
+            paint_revision: 1,
+            compositor_revision: 0,
+            isolated_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: false,
+            paint_only_style_effect: false,
+            conservative_fallback: conservative_fallback,
+            style_rules_tested: rules_tested,
+            old_bounds: bounds,
+            new_bounds: bounds
+        )
+
+fn classify_retained_mutation_damage(input: RetainedMutationInput) -> RenderDamageClass:
+    match input.kind:
+        RenderMutationFlag.None:
+            RenderDamageClass.None
+        RenderMutationFlag.StyleOpacity:
+            if input.isolated_layer:
+                return RenderDamageClass.CompositorOnly
+            RenderDamageClass.PaintOnly
+        RenderMutationFlag.StylePaint:
+            RenderDamageClass.PaintOnly
+        RenderMutationFlag.Text:
+            if input.text_metrics_unchanged:
+                return RenderDamageClass.PaintOnly
+            RenderDamageClass.LayoutAndPaint
+        RenderMutationFlag.Attr:
+            if input.conservative_fallback:
+                return RenderDamageClass.Full
+            if input.paint_only_style_effect:
+                return RenderDamageClass.PaintOnly
+            RenderDamageClass.LayoutAndPaint
+        RenderMutationFlag.Class:
+            if input.conservative_fallback:
+                return RenderDamageClass.Full
+            if input.paint_only_style_effect:
+                return RenderDamageClass.PaintOnly
+            RenderDamageClass.LayoutAndPaint
+        RenderMutationFlag.Id:
+            if input.conservative_fallback:
+                return RenderDamageClass.Full
+            if input.paint_only_style_effect:
+                return RenderDamageClass.PaintOnly
+            RenderDamageClass.LayoutAndPaint
+        RenderMutationFlag.StyleLayout:
+            RenderDamageClass.LayoutAndPaint
+        RenderMutationFlag.Topology:
+            if input.conservative_fallback:
+                return RenderDamageClass.Full
+            RenderDamageClass.LayoutAndPaint
+
+# reason: receipt carrying tile damage plan plus damage classification metadata
+# @allow(primitive_api)
 class RetainedDamagePlanReceipt:
     accepted: bool
     source_rect_count: i64
     marked_tile_count: i64
     plan: DamagePlan
+    damage_class: RenderDamageClass = RenderDamageClass.LayoutAndPaint
+    union_bounds: RenderBounds = RenderBounds(x: 0, y: 0, width: 0, height: 0)
+    style_rules_tested: i64 = 0
+    conservative_fallback: bool = false
+    needs_layout: bool = false
+    needs_paint: bool = false
+    compositor_only: bool = false
+
+fn _receipt_damage_class(receipt: RetainedDrawIrReceipt) -> RenderDamageClass:
+    if receipt.mode == RETAINED_FRAME_REJECTED or receipt.mode == RETAINED_FRAME_IDLE:
+        return RenderDamageClass.None
+    if receipt.mode == RETAINED_FRAME_FULL_SEED or receipt.damage_mode == DAMAGE_PLAN_FULL:
+        return RenderDamageClass.Full
+    RenderDamageClass.PaintOnly
 
 fn retained_damage_plan(pyramid: DirtyTilePyramid,
                         receipt: RetainedDrawIrReceipt,
@@ -23,22 +296,91 @@ fn retained_damage_plan(pyramid: DirtyTilePyramid,
                         full_threshold_percent: i64) -> RetainedDamagePlanReceipt:
     pyramid.begin_frame()
     var source_rect_count: i64 = 0
+    var union_bounds = render_bounds_empty()
     if receipt.mode != RETAINED_FRAME_REJECTED:
         var i: i64 = 0
         val damage_len = receipt.damage_rects.len()
         while i + 3 < damage_len:
-            pyramid.mark_rect(
-                receipt.damage_rects[i], receipt.damage_rects[i + 1],
-                receipt.damage_rects[i + 2], receipt.damage_rects[i + 3])
+            val rx = receipt.damage_rects[i]
+            val ry = receipt.damage_rects[i + 1]
+            val rw = receipt.damage_rects[i + 2]
+            val rh = receipt.damage_rects[i + 3]
+            pyramid.mark_rect(rx, ry, rw, rh)
+            union_bounds = render_bounds_union(union_bounds, render_bounds(rx, ry, rw, rh))
             source_rect_count = source_rect_count + 1
             i = i + 4
     val plan = build_damage_plan(
         pyramid, level,
         DamagePlanPolicy.create(max_rects, full_threshold_percent))
+    val dmg_class = if plan.mode == DAMAGE_PLAN_NONE:
+        RenderDamageClass.None
+    else:
+        _receipt_damage_class(receipt)
     RetainedDamagePlanReceipt(
         accepted: receipt.mode != RETAINED_FRAME_REJECTED,
         source_rect_count: source_rect_count,
         marked_tile_count: pyramid.dirty_count(level),
-        plan: plan)
+        plan: plan,
+        damage_class: dmg_class,
+        union_bounds: union_bounds,
+        style_rules_tested: 0,
+        conservative_fallback: false,
+        needs_layout: render_damage_class_needs_layout(dmg_class),
+        needs_paint: render_damage_class_needs_paint(dmg_class),
+        compositor_only: render_damage_class_is_compositor_only(dmg_class))
 
-export RetainedDamagePlanReceipt, retained_damage_plan
+fn _bounds_equal(a: RenderBounds, b: RenderBounds) -> bool:
+    a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height
+
+# reason: plans retained damage for a typed DOM/style mutation without triggering unnecessary layout
+# @allow(primitive_api)
+fn retained_damage_plan_for_mutation(pyramid: DirtyTilePyramid,
+                                     input: RetainedMutationInput,
+                                     level: i64,
+                                     max_rects: i64,
+                                     full_threshold_percent: i64) -> RetainedDamagePlanReceipt:
+    pyramid.begin_frame()
+    val dmg_class = classify_retained_mutation_damage(input)
+    var source_rect_count: i64 = 0
+    var union_bounds = render_bounds_empty()
+    val has_old = render_bounds_is_valid(input.old_bounds)
+    val has_new = render_bounds_is_valid(input.new_bounds)
+    if dmg_class != RenderDamageClass.None:
+        if has_old:
+            pyramid.mark_rect(
+                input.old_bounds.x, input.old_bounds.y,
+                input.old_bounds.width, input.old_bounds.height)
+            union_bounds = render_bounds_union(union_bounds, input.old_bounds)
+            source_rect_count = source_rect_count + 1
+        if has_new and (not has_old or input.bounds_moved or not _bounds_equal(input.old_bounds, input.new_bounds)):
+            pyramid.mark_rect(
+                input.new_bounds.x, input.new_bounds.y,
+                input.new_bounds.width, input.new_bounds.height)
+            union_bounds = render_bounds_union(union_bounds, input.new_bounds)
+            source_rect_count = source_rect_count + 1
+        if source_rect_count == 0 and dmg_class == RenderDamageClass.Full and pyramid.viewport_w > 0 and pyramid.viewport_h > 0:
+            val vp = render_bounds(0, 0, pyramid.viewport_w, pyramid.viewport_h)
+            pyramid.mark_rect(0, 0, pyramid.viewport_w, pyramid.viewport_h)
+            union_bounds = vp
+            source_rect_count = 1
+    val plan = build_damage_plan(
+        pyramid, level,
+        DamagePlanPolicy.create(max_rects, full_threshold_percent))
+    RetainedDamagePlanReceipt(
+        accepted: true,
+        source_rect_count: source_rect_count,
+        marked_tile_count: pyramid.dirty_count(level),
+        plan: plan,
+        damage_class: dmg_class,
+        union_bounds: union_bounds,
+        style_rules_tested: input.style_rules_tested,
+        conservative_fallback: input.conservative_fallback,
+        needs_layout: render_damage_class_needs_layout(dmg_class),
+        needs_paint: render_damage_class_needs_paint(dmg_class),
+        compositor_only: render_damage_class_is_compositor_only(dmg_class))
+
+export RenderDamageClass, RenderMutationFlag, RenderBounds
+export render_bounds, render_bounds_empty, render_bounds_is_valid, render_bounds_union
+export render_damage_class_needs_layout, render_damage_class_needs_paint, render_damage_class_is_compositor_only
+export RetainedMutationInput, classify_retained_mutation_damage
+export RetainedDamagePlanReceipt, retained_damage_plan, retained_damage_plan_for_mutation

@@ -83,6 +83,18 @@ static bool piped_ref_spawn_input_valid_v1(const char* cmd, int64_t cmd_len, Spl
     }
     return true;
 }
+
+/* Byte reads first hand back any incomplete UTF-8 prefix a previous TEXT read
+ * of the same stream held, so mixing text and byte reads never drops or
+ * reorders a byte. Returns the count copied; the remainder stays held. */
+static int64_t piped_tail_take(struct PipedUtf8Tail* tail, uint8_t* out, int64_t cap) {
+    int64_t count = tail->len < cap ? (int64_t)tail->len : cap;
+    if (count <= 0) return 0;
+    memcpy(out, tail->bytes, (size_t)count);
+    memmove(tail->bytes, tail->bytes + count, (size_t)(tail->len - count));
+    tail->len = (uint8_t)(tail->len - count);
+    return count;
+}
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -215,6 +227,7 @@ static SplArray* process_timeout_result(const char* stdout_text, const char* std
 #endif
 #include <psapi.h>
 #include "platform/windows_command_line_private.h"
+#include "platform/windows_program_resolve_private.h"
 #include "platform/spl_win_utf16_private.h"
 
 /* Peak working set (KiB) of the child reaped by the most recent
@@ -352,44 +365,6 @@ static int win_capture_drain(HANDLE pipe, struct WinCapture* capture, size_t bud
     }
 }
 
-/* The separate piped-process owner still uses its established ANSI path. */
-static char* win_filtered_environment(void) {
-    static const char hidden[] = "_SIMPLE_STACK_SET=";
-    LPCH source = GetEnvironmentStringsA();
-    if (!source) return NULL;
-
-    size_t total = 1;
-    for (const char* entry = source; *entry; entry += strlen(entry) + 1) {
-        size_t len = strlen(entry);
-        if (_strnicmp(entry, hidden, sizeof(hidden) - 1) != 0) {
-            if (total > SIZE_MAX - len - 1) {
-                FreeEnvironmentStringsA(source);
-                return NULL;
-            }
-            total += len + 1;
-        }
-    }
-    if (total < 2) total = 2;
-
-    char* filtered = (char*)malloc(total);
-    if (!filtered) {
-        FreeEnvironmentStringsA(source);
-        return NULL;
-    }
-    char* out = filtered;
-    for (const char* entry = source; *entry; entry += strlen(entry) + 1) {
-        size_t len = strlen(entry);
-        if (_strnicmp(entry, hidden, sizeof(hidden) - 1) != 0) {
-            memcpy(out, entry, len + 1);
-            out += len + 1;
-        }
-    }
-    *out++ = '\0';
-    if (out == filtered + 1) *out = '\0';
-    FreeEnvironmentStringsA(source);
-    return filtered;
-}
-
 /* Both capture modes receive UTF-8 text at the public command/argv ABI. */
 static wchar_t* win_capture_command_wide(const char* value) {
     return spl_win_utf8_to_wide(value, -1, MB_ERR_INVALID_CHARS, malloc, free, NULL);
@@ -441,7 +416,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     const char* failure = NULL;
     const char** child_args = NULL;
     char* cmd_c = NULL;
-    char* cmdline = NULL;
+    wchar_t* wide_app = NULL;
     wchar_t* wide_command = NULL;
     wchar_t* wide_environment = NULL;
     HANDLE stdout_read = NULL;
@@ -504,12 +479,10 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             child_args[i] = (const char*)(data ? data : (const uint8_t*)"");
         }
     }
-    cmdline = win_cmd_build_line(cmd_c, child_args, argc);
-    if (cmdline) {
-        wide_command = win_capture_command_wide(cmdline);
+    if (win_resolve_command_wide(cmd_c, child_args, argc, &wide_app, &wide_command)) {
         wide_environment = explicit_environment ? (wchar_t*)child_environment : win_capture_environment();
     }
-    if (!cmdline || !wide_command || !wide_environment) {
+    if (!wide_app || !wide_command || !wide_environment) {
         failure = "process spawn failed";
         goto finish;
     }
@@ -573,7 +546,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             goto finish;
         }
     }
-    BOOL launched = CreateProcessW(NULL, wide_command, NULL, NULL, TRUE,
+    BOOL launched = CreateProcessW(wide_app, wide_command, NULL, NULL, TRUE,
         creation_flags | CREATE_UNICODE_ENVIRONMENT, wide_environment, NULL,
         &startup.StartupInfo, &process);
     if (!launched) {
@@ -704,8 +677,8 @@ finish:
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
     if(!explicit_environment)free(wide_environment);
+    free(wide_app);
     free(wide_command);
-    free(cmdline);
     free(cmd_c);
     free(child_args);
     free(stdout_capture.data);
@@ -887,6 +860,11 @@ struct WinPipedSlot {
     HANDLE stdout_read;
     int stdout_state;
     struct PipedUtf8Tail stdout_tail;
+    /* Split spawn only (rt_process_spawn_piped_split_v1). NULL means stderr
+     * is merged into stdout_read, the legacy rt_process_spawn_piped shape. */
+    HANDLE stderr_read;
+    int stderr_state;
+    struct PipedUtf8Tail stderr_tail;
 };
 
 #define WIN_PIPED_MAX 16
@@ -975,6 +953,7 @@ static bool win_piped_free(struct WinPipedSlot* slot) {
     win_close_handle(&slot->stdin_write);
     win_close_handle(&slot->stdin_event);
     win_close_handle(&slot->stdout_read);
+    win_close_handle(&slot->stderr_read);
     win_close_handle(&slot->process);
     win_close_handle(&slot->job);
     return true;
@@ -993,15 +972,23 @@ static void win_piped_release_failed_spawn(struct WinPipedSlot* slot) {
     ReleaseSRWLockExclusive(&win_piped_lock);
 }
 
-static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const char* cmd, SplArray* args) {
+/* explicit_environment: borrowed private UTF-16 block (the caller frees it), or
+ * NULL for the filtered UTF-16 inheritance. */
+static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const char* cmd, SplArray* args,
+        const wchar_t* explicit_environment, bool split_stderr) {
     const char** child_args = NULL;
-    char* cmdline = NULL;
-    char* environment = NULL;
+    wchar_t* wide_app = NULL;
+    wchar_t* wide_command = NULL;
+    wchar_t* wide_environment = NULL;
     HANDLE stdin_read = NULL;
     HANDLE stdin_write = NULL;
     HANDLE stdin_event = NULL;
     HANDLE stdout_read = NULL;
     HANDLE stdout_write = NULL;
+    HANDLE stderr_read = NULL;
+    HANDLE stderr_write = NULL;
+    /* Split children get 64 KiB pipes: fewer wakeups for bulk byte traffic. */
+    DWORD pipe_size = split_stderr ? 65536U : 0U;
     HANDLE job = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     int attributes_initialized = 0;
@@ -1019,9 +1006,9 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
             child_args[i] = (const char*)(data ? data : (const uint8_t*)"");
         }
     }
-    cmdline = win_cmd_build_line(cmd, child_args, argc);
-    environment = win_filtered_environment();
-    if (!cmdline || !environment) goto fail;
+    if (!win_resolve_command_wide(cmd, child_args, argc, &wide_app, &wide_command)) goto fail;
+    wide_environment = explicit_environment ? (wchar_t*)explicit_environment : win_capture_environment();
+    if (!wide_environment) goto fail;
 
     SECURITY_ATTRIBUTES security = {sizeof(security), NULL, TRUE};
     char stdin_pipe_name[128];
@@ -1051,8 +1038,13 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
     if ((!ConnectNamedPipe(stdin_read, NULL) &&
          GetLastError() != ERROR_PIPE_CONNECTED) ||
         !SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0) ||
-        !CreatePipe(&stdout_read, &stdout_write, &security, 0) ||
+        !CreatePipe(&stdout_read, &stdout_write, &security, pipe_size) ||
         !SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0)) {
+        goto fail;
+    }
+    if (split_stderr &&
+        (!CreatePipe(&stderr_read, &stderr_write, &security, pipe_size) ||
+         !SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0))) {
         goto fail;
     }
     stdin_event = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -1075,23 +1067,26 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
         goto fail;
     }
     attributes_initialized = 1;
-    HANDLE inherited[] = {stdin_read, stdout_write};
+    /* Inherit exactly the handles the child owns; a NULL entry is invalid. */
+    HANDLE inherited[3] = {stdin_read, stdout_write, stderr_write};
+    SIZE_T inherited_size = (split_stderr ? 3U : 2U) * sizeof(HANDLE);
     if (!UpdateProcThreadAttribute(
             attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited, sizeof(inherited), NULL, NULL)) {
+            inherited, inherited_size, NULL, NULL)) {
         goto fail;
     }
 
-    STARTUPINFOEXA startup = {0};
+    STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = stdin_read;
     startup.StartupInfo.hStdOutput = stdout_write;
-    startup.StartupInfo.hStdError = stdout_write;
+    startup.StartupInfo.hStdError = split_stderr ? stderr_write : stdout_write;
     DWORD creation_flags =
-        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
-    if (!CreateProcessA(
-            NULL, cmdline, NULL, NULL, TRUE, creation_flags, environment, NULL,
+        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    LPVOID environment_block = (LPVOID)wide_environment;
+    if (!CreateProcessW(
+            wide_app, wide_command, NULL, NULL, TRUE, creation_flags, environment_block, NULL,
             &startup.StartupInfo, &process)) {
         goto fail;
     }
@@ -1103,12 +1098,17 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
     win_close_handle(&process.hThread);
     win_close_handle(&stdin_read);
     win_close_handle(&stdout_write);
+    win_close_handle(&stderr_write);
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
-    free(environment);
-    free(cmdline);
+    if (!explicit_environment) free(wide_environment);
+    free(wide_app);
+    free(wide_command);
     free(child_args);
     AcquireSRWLockExclusive(&win_piped_lock);
+    slot->stderr_read = stderr_read;
+    slot->stderr_state = 0;
+    memset(&slot->stderr_tail, 0, sizeof(slot->stderr_tail));
     slot->pid = pid;
     slot->process = process.hProcess;
     slot->job = job;
@@ -1134,11 +1134,14 @@ fail:
     win_close_handle(&stdin_event);
     win_close_handle(&stdout_read);
     win_close_handle(&stdout_write);
+    win_close_handle(&stderr_read);
+    win_close_handle(&stderr_write);
     win_close_handle(&job);
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
-    free(environment);
-    free(cmdline);
+    if (!explicit_environment) free(wide_environment);
+    free(wide_app);
+    free(wide_command);
     free(child_args);
     return -1;
 }
@@ -1290,7 +1293,7 @@ static bool win_core_rt_process_close_piped(struct WinPipedSlot* slot) {
 int64_t rt_process_spawn_piped(const char* cmd, SplArray* args) {
     struct WinPipedSlot* slot = win_piped_reserve_spawn();
     if (!slot) return -1;
-    int64_t result = win_core_rt_process_spawn_piped(slot,cmd,args);
+    int64_t result = win_core_rt_process_spawn_piped(slot, cmd, args, NULL, false);
     if (result < 0) win_piped_release_failed_spawn(slot);
     return result;
 }
@@ -1299,7 +1302,7 @@ int64_t rt_process_spawn_piped_generation_v1(const char* cmd, int64_t cmd_len, S
     struct WinPipedSlot* slot = win_piped_reserve_spawn();
     if (!slot) return -1;
     uint64_t generation = slot->generation; /* closing reservation: cannot recycle */
-    int64_t pid = win_core_rt_process_spawn_piped(slot, cmd, args);
+    int64_t pid = win_core_rt_process_spawn_piped(slot, cmd, args, NULL, false);
     if (pid < 0) { win_piped_release_failed_spawn(slot); return -1; }
     return (int64_t)generation;
 }
@@ -1488,6 +1491,209 @@ void simple_piped_owner_observe_v1(int64_t pid, int64_t collect_exit,
     ReleaseSRWLockExclusive(&win_piped_lock);
 }
 
+/* ===== Explicit child environment + bounded readiness (Windows) ===== */
+/* _SIMPLE_STACK_SET is internal stack plumbing: never hand it to a child,
+ * matching win_filtered_environment. In place on a double-NUL UTF-16 block. */
+static void win_piped_strip_stack_env_v1(wchar_t* block) {
+    static const wchar_t hidden[] = L"_SIMPLE_STACK_SET=";
+    const size_t hidden_len = sizeof(hidden) / sizeof(wchar_t) - 1;
+    wchar_t* out = block;
+    for (const wchar_t* in = block; *in; ) {
+        size_t length = wcslen(in);
+        if (_wcsnicmp(in, hidden, hidden_len) != 0) {
+            if (out != in) memmove(out, in, (length + 1) * sizeof(wchar_t));
+            out += length + 1;
+        }
+        in += length + 1;
+    }
+    out[0] = 0;
+    if (out == block) out[1] = 0; /* every block holds at least two units */
+}
+int64_t simple_piped_owner_spawn_environment_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    if (!cmd || !*cmd) return PIPED_ENV_INVALID_V1;
+    DWORD error = 0;
+    wchar_t* block = win_child_env_array_v1(environment, mode, &error);
+    if (!block) return error == ERROR_NOT_ENOUGH_MEMORY ? -1 : PIPED_ENV_INVALID_V1;
+    win_piped_strip_stack_env_v1(block);
+    struct WinPipedSlot* slot = win_piped_reserve_spawn();
+    int64_t pid = slot ? win_core_rt_process_spawn_piped(slot, cmd, args, block, false) : -1;
+    if (slot && pid < 0) win_piped_release_failed_spawn(slot);
+    free(block);
+    return pid;
+}
+static int64_t win_qpc_now_v1(void) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+/* Anonymous pipes have no overlapped reads and no wait object for "data
+ * pending", so readiness is PeekNamedPipe sampled on a ~1 ms high-resolution
+ * timer against a QPC deadline. Never consumes bytes. ERROR_BROKEN_PIPE with
+ * nothing pending is EOF (grandchildren may hold the write end past the
+ * child's own exit, so process exit is not EOF). */
+static int64_t win_piped_wait_handle_v1(HANDLE pipe, int64_t timeout_ms) {
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    const int64_t deadline = win_qpc_now_v1() + timeout_ms * (frequency.QuadPart / 1000);
+    HANDLE timer = NULL;
+    int64_t result = PIPED_WAIT_OS_ERROR_V1;
+    for (;;) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
+            result = GetLastError() == ERROR_BROKEN_PIPE ? PIPED_WAIT_READY_V1 : PIPED_WAIT_OS_ERROR_V1;
+            break;
+        }
+        if (available > 0) { result = PIPED_WAIT_READY_V1; break; }
+        int64_t remaining = deadline - win_qpc_now_v1();
+        if (remaining <= 0) { result = PIPED_WAIT_TIMEOUT_V1; break; }
+        if (remaining > frequency.QuadPart / 1000 + 1) remaining = frequency.QuadPart / 1000 + 1; /* clamp before scaling: no overflow */
+        int64_t slice_100ns = remaining * 10000000 / frequency.QuadPart;
+        if (slice_100ns > 10000) slice_100ns = 10000; /* 1 ms sampling */
+        if (!timer) timer = CreateWaitableTimerExW(NULL, NULL,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        LARGE_INTEGER due;
+        due.QuadPart = -(slice_100ns > 0 ? slice_100ns : 1);
+        if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+            (void)WaitForSingleObject(timer, INFINITE);
+        else
+            Sleep(1);
+    }
+    if (timer) CloseHandle(timer);
+    return result;
+}
+/* The slot lock is held only to validate and DuplicateHandle the stream; the
+ * wait runs on the private duplicate, so a concurrent close/read never blocks
+ * on it and cannot recycle the handle under it. */
+int64_t simple_piped_owner_wait_readable_v1(int64_t pid, int64_t stream, int64_t timeout_ms) {
+    if (pid <= 0 || pid > UINT32_MAX || (stream != PIPED_STREAM_STDOUT_V1 && stream != PIPED_STREAM_STDERR_V1) ||
+        timeout_ms < 0 || timeout_ms > PIPED_WAIT_MAX_MS_V1) return PIPED_WAIT_INVALID_V1;
+    int64_t early = 0;
+    HANDLE pipe = NULL;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
+    if (!slot || slot->closing) early = PIPED_WAIT_UNKNOWN_V1;
+    /* stderr shares the stdout pipe on this owner (hStdError = stdout_write). */
+    else if (stream == PIPED_STREAM_STDERR_V1) early = PIPED_WAIT_NOT_PIPED_V1;
+    else if (slot->stdout_state != 0) early = PIPED_WAIT_READY_V1;
+    else if (!slot->stdout_read) early = PIPED_WAIT_NOT_PIPED_V1;
+    else if (!DuplicateHandle(GetCurrentProcess(), slot->stdout_read, GetCurrentProcess(),
+            &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) early = PIPED_WAIT_OS_ERROR_V1;
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    if (early != 0) return early;
+    int64_t result = win_piped_wait_handle_v1(pipe, timeout_ms);
+    CloseHandle(pipe);
+    return result;
+}
+
+/* Split-stderr / byte-safe owner hooks. Both provider lanes (the C exports
+ * below and piped_process_observer.rs) reach the registry only through these;
+ * each is one bounded nonblocking OS call under the existing registry lock, so
+ * no caller can park while another stream fills. */
+int64_t simple_piped_owner_spawn_split_v1(const char* cmd, int64_t cmd_len, SplArray* args) {
+    if (!piped_ref_spawn_input_valid_v1(cmd, cmd_len, args)) return -1;
+    struct WinPipedSlot* slot = win_piped_reserve_spawn();
+    if (!slot) return -1;
+    int64_t pid = win_core_rt_process_spawn_piped(slot, cmd, args, NULL, true);
+    if (pid < 0) win_piped_release_failed_spawn(slot);
+    return pid;
+}
+
+/* Caller holds win_piped_lock. PeekNamedPipe first: an anonymous pipe has no
+ * O_NONBLOCK, so ReadFile is only issued for bytes already buffered. */
+static int64_t win_piped_read_raw_slot(struct WinPipedSlot* slot, int64_t stream,
+        uint8_t* out, int64_t cap) {
+    if (!slot || slot->closing) return -1;
+    HANDLE handle = stream == 2 ? slot->stderr_read : slot->stdout_read;
+    int* state = stream == 2 ? &slot->stderr_state : &slot->stdout_state;
+    if (!handle) return -1;
+    int64_t count = piped_tail_take(stream == 2 ? &slot->stderr_tail : &slot->stdout_tail, out, cap);
+    if (*state != 0 || count == cap) return count;
+    DWORD available = 0;
+    if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) {
+        *state = GetLastError() == ERROR_BROKEN_PIPE ? 1 : -1;
+        return count;
+    }
+    if (available == 0) return count;
+    DWORD request = (uint64_t)(cap - count) < (uint64_t)available ? (DWORD)(cap - count) : available;
+    DWORD got = 0;
+    if (!ReadFile(handle, out + count, request, &got, NULL)) {
+        *state = GetLastError() == ERROR_BROKEN_PIPE ? 1 : -1;
+        got = 0;
+    }
+    return count + (int64_t)got;
+}
+
+int64_t simple_piped_owner_read_v1(int64_t pid, int64_t stream, uint8_t* out, int64_t cap) {
+    if (pid <= 0 || pid > UINT32_MAX || (stream != 1 && stream != 2) || !out || cap <= 0) return -1;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    int64_t count = win_piped_read_raw_slot(win_piped_find((DWORD)pid), stream, out, cap);
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return count;
+}
+
+/* -2 = stream not separately piped (legacy merged stderr), -1 = unknown/error,
+ * 0 = open, 1 = EOF observed with every buffered byte delivered. */
+int64_t simple_piped_owner_stream_state_v1(int64_t pid, int64_t stream) {
+    if (pid <= 0 || pid > UINT32_MAX || (stream != 1 && stream != 2)) return -1;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
+    int64_t state = -1;
+    if (slot && !slot->closing) {
+        if (stream == 1) state = slot->stdout_tail.len && slot->stdout_state == 1 ? 0 : slot->stdout_state;
+        else if (!slot->stderr_read) state = -2;
+        else state = slot->stderr_tail.len && slot->stderr_state == 1 ? 0 : slot->stderr_state;
+    }
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return state;
+}
+
+#if defined(_MSC_VER)
+static __declspec(thread) char win_piped_err_buf[PIPED_TEXT_CAP+1];
+#else
+static _Thread_local char win_piped_err_buf[PIPED_TEXT_CAP+1];
+#endif
+/* Text twin of rt_process_read_stdout for the split stderr stream: identical
+ * UTF-8 framing (maximal-subpart replacement, incomplete tail held). */
+const char* simple_piped_owner_read_stderr_text_v1(int64_t pid) {
+    win_piped_err_buf[0] = 0;
+    if (pid <= 0 || pid > UINT32_MAX) return win_piped_err_buf;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
+    if (slot && !slot->closing && slot->stderr_read && slot->stderr_state == 0) {
+        uint8_t raw[PIPED_RAW_CAP]; DWORD available = 0, count = 0; int eof = 0;
+        if (!PeekNamedPipe(slot->stderr_read, NULL, 0, NULL, &available, NULL)) {
+            eof = GetLastError() == ERROR_BROKEN_PIPE; if (!eof) slot->stderr_state = -1;
+        } else if (available > 0) {
+            DWORD request = available < PIPED_RAW_CAP ? available : PIPED_RAW_CAP;
+            if (!ReadFile(slot->stderr_read, raw, request, &count, NULL)) {
+                eof = GetLastError() == ERROR_BROKEN_PIPE; count = 0; if (!eof) slot->stderr_state = -1;
+            }
+        }
+        size_t written = 0;
+        if (slot->stderr_state == 0 && !piped_utf8_frame(&slot->stderr_tail, raw, count, eof,
+                (uint8_t*)win_piped_err_buf, PIPED_TEXT_CAP, &written)) {
+            slot->stderr_state = -1; written = 0;
+        }
+        win_piped_err_buf[written] = 0;
+        if (eof && slot->stderr_state == 0 && slot->stderr_tail.len == 0) slot->stderr_state = 1;
+    }
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return win_piped_err_buf;
+}
+
+int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t data_len,
+        int64_t offset, int64_t max_bytes) {
+    AcquireSRWLockExclusive(&win_piped_lock);
+    int64_t result = win_core_rt_process_write_stdin_some(
+        pid, (const char*)data, data_len, offset, max_bytes);
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return result;
+}
+
 #if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
 SplArray* rt_process_piped_exit_status_value(int64_t pid) {
     if (pid <= 0 || pid > UINT32_MAX)
@@ -1620,6 +1826,11 @@ SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
     return NULL;
 }
 
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
+    (void)handle;
+    return NULL;
+}
+
 bool rt_process_close_pinned_executable(int64_t handle) {
     (void)handle;
     return false;
@@ -1722,6 +1933,11 @@ struct RtProcSlot {
     bool  tree_stopped;
     int   stdout_state;
     struct PipedUtf8Tail stdout_tail;
+    /* Split spawn only: parent reads child's stderr here (O_NONBLOCK). -1
+     * means stderr is not separately piped (inherited, legacy shape). */
+    int   stderr_fd;
+    int   stderr_state;
+    struct PipedUtf8Tail stderr_tail;
 };
 
 static struct RtProcSlot s_procs[RT_PROC_MAX];
@@ -1771,6 +1987,9 @@ static struct RtProcSlot* proc_alloc_locked(bool sandboxed_renderer) {
             memset(s_procs[i].input_last_target,0,65);memset(s_procs[i].input_last_nonce,0,65);
             s_procs[i].stdin_fd = -1;
             s_procs[i].stdout_fd = -1;
+            s_procs[i].stderr_fd = -1;
+            s_procs[i].stderr_state = 0;
+            memset(&s_procs[i].stderr_tail,0,sizeof(s_procs[i].stderr_tail));
             s_procs[i].sandboxed_renderer = sandboxed_renderer;
             s_procs[i].leader_reaped = false;
             s_procs[i].leader_status_valid = false;
@@ -1794,7 +2013,7 @@ static struct RtProcSlot* proc_alloc(bool sandboxed_renderer) {
 /* Caller holds s_proc_lock. Close/free cannot race a read or state query. */
 static void proc_free_locked(struct RtProcSlot* slot) {
     if (!slot || (slot->pid == 0 && !slot->byte_endpoint)) return;
-    int stdin_fd=slot->stdin_fd, stdout_fd=slot->stdout_fd;
+    int stdin_fd=slot->stdin_fd, stdout_fd=slot->stdout_fd, stderr_fd=slot->stderr_fd;
     if (slot->stream_child_in >= 0) close(slot->stream_child_in);
     if (slot->stream_child_out >= 0) close(slot->stream_child_out);
     if (slot->stream_root_fd >= 0) close(slot->stream_root_fd);
@@ -1803,12 +2022,14 @@ static void proc_free_locked(struct RtProcSlot* slot) {
     slot->stream_root[0] = slot->stream_identity[0] = 0;
     if (slot->sandboxed_renderer && s_renderer_slots_active>0) s_renderer_slots_active--;
     slot->stdin_fd=-1;slot->stdout_fd=-1;slot->sandboxed_renderer=false;
+    slot->stderr_fd=-1;slot->stderr_state=0;slot->stderr_tail.len=0;
     slot->leader_reaped=false;slot->leader_status_valid=false;slot->leader_status=0;
     slot->tree_stopped=false;slot->stdout_state=0;
     slot->byte_endpoint=false;slot->stdout_started=false;slot->byte_binding[0]=0;
     slot->closing=false;slot->generation=0;slot->pid=0;
     if (stdin_fd>=0) close(stdin_fd);
     if (stdout_fd>=0) close(stdout_fd);
+    if (stderr_fd>=0) close(stderr_fd);
 }
 static void proc_free(struct RtProcSlot* slot) {
     if (pthread_mutex_lock(&s_proc_lock)!=0) return;
@@ -1860,6 +2081,12 @@ static ssize_t proc_write_some_no_sigpipe(int fd, const char* data, size_t len) 
     }
     if (written < 0) errno = write_error;
     return written;
+}
+
+static void proc_close_pair(int fds[2]) {
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    fds[0] = fds[1] = -1;
 }
 
 static bool proc_pipe_cloexec(int fds[2]) {
@@ -1914,8 +2141,9 @@ static bool proc_move_pipe_fds_above_stdio(int fds[2]) {
 }
 
 static pid_t proc_spawn_piped_apple(
-        const char* cmd, char** argv,
-        const int stdin_pipe[2], const int stdout_pipe[2]) {
+        const char* cmd, char** argv, char* const* envp,
+        const int stdin_pipe[2], const int stdout_pipe[2],
+        const int* stderr_pipe /* NULL = inherit the parent's stderr */) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     bool actions_initialized = false;
@@ -1934,11 +2162,20 @@ static pid_t proc_spawn_piped_apple(
             &actions, stdout_pipe[1], STDOUT_FILENO) != 0) {
         goto done;
     }
-    int stderr_flags = fcntl(STDERR_FILENO, F_GETFD);
-    if (stderr_flags >= 0 && (stderr_flags & FD_CLOEXEC) == 0 &&
-        posix_spawn_file_actions_addinherit_np(
-            &actions, STDERR_FILENO) != 0) {
-        goto done;
+    if (stderr_pipe) {
+        if (posix_spawn_file_actions_adddup2(
+                &actions, stderr_pipe[1], STDERR_FILENO) != 0 ||
+            posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]) != 0 ||
+            posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]) != 0) {
+            goto done;
+        }
+    } else {
+        int stderr_flags = fcntl(STDERR_FILENO, F_GETFD);
+        if (stderr_flags >= 0 && (stderr_flags & FD_CLOEXEC) == 0 &&
+            posix_spawn_file_actions_addinherit_np(
+                &actions, STDERR_FILENO) != 0) {
+            goto done;
+        }
     }
     if (posix_spawn_file_actions_addclose(&actions, stdin_pipe[0]) != 0 ||
         posix_spawn_file_actions_addclose(&actions, stdin_pipe[1]) != 0 ||
@@ -1963,7 +2200,7 @@ static pid_t proc_spawn_piped_apple(
 
     if (posix_spawnp(
             &pid, cmd, &actions, &attributes, argv,
-            *_NSGetEnviron()) != 0) {
+            envp ? (char**)envp : *_NSGetEnviron()) != 0) {
         pid = -1;
     }
 
@@ -1995,6 +2232,11 @@ bool rt_process_close_pinned_executable_owned(int64_t handle) {
     return false;
 }
 SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
+    (void)handle;
+    return NULL;
+}
+
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
     (void)handle;
     return NULL;
 }
@@ -2137,8 +2379,11 @@ static bool rt_hal_worker_contain_process_tree(void) {
 
 static int64_t proc_spawn_piped_argv_owned_v1(
         const char* cmd, char** argv, bool sandboxed_renderer,
-        int pinned_executable_fd, uint64_t* generation_out) {
+        int pinned_executable_fd, uint64_t* generation_out, char* const* envp,
+        bool split_stderr) {
     if (!cmd || !*cmd) return -1;
+    /* Split stderr is only offered on the ordinary execvp lane. */
+    if (split_stderr && (sandboxed_renderer || pinned_executable_fd >= 0)) return -1;
 #ifndef __linux__
     if (sandboxed_renderer) return -1;
 #else
@@ -2202,18 +2447,38 @@ static int64_t proc_spawn_piped_argv_owned_v1(
         return -1;
     }
 
+    /* stderr_pipe[0] = parent reads (O_NONBLOCK), stderr_pipe[1] = child's fd 2. */
+    int stderr_pipe[2] = {-1, -1};
+    if (split_stderr) {
+        int stderr_flags = -1;
+        bool ready = proc_pipe_cloexec(stderr_pipe);
+#ifdef __APPLE__
+        ready = ready && proc_move_pipe_fds_above_stdio(stderr_pipe);
+#endif
+        if (ready) stderr_flags = fcntl(stderr_pipe[0], F_GETFL, 0);
+        if (!ready || stderr_flags < 0 ||
+            fcntl(stderr_pipe[0], F_SETFL, stderr_flags | O_NONBLOCK) != 0) {
+            proc_close_pair(stderr_pipe);
+            close(stdin_pipe[0]); close(stdin_pipe[1]);
+            close(stdout_pipe[0]); close(stdout_pipe[1]);
+            proc_free(slot);
+            return -1;
+        }
+    }
+
     fflush(stdout);
     fflush(stderr);
 
 #ifdef __APPLE__
     pid_t pid = proc_spawn_piped_apple(
-        cmd, argv, stdin_pipe, stdout_pipe);
+        cmd, argv, envp, stdin_pipe, stdout_pipe, split_stderr ? stderr_pipe : NULL);
 #else
     pid_t expected_parent = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(stdin_pipe[0]); close(stdin_pipe[1]);
         close(stdout_pipe[0]); close(stdout_pipe[1]);
+        proc_close_pair(stderr_pipe);
         proc_free(slot);
         return -1;
     }
@@ -2245,7 +2510,8 @@ static int64_t proc_spawn_piped_argv_owned_v1(
                 STDOUT_FILENO) < 0 ||
             (sandboxed_renderer && dup2(null_fd, STDERR_FILENO) < 0) ||
             (pinned_executable_fd >= 0 &&
-             dup2(stdout_pipe[1], STDERR_FILENO) < 0)) {
+             dup2(stdout_pipe[1], STDERR_FILENO) < 0) ||
+            (split_stderr && dup2(stderr_pipe[1], STDERR_FILENO) < 0)) {
             _exit(127);
         }
 
@@ -2273,6 +2539,10 @@ static int64_t proc_spawn_piped_argv_owned_v1(
             if (!rt_hal_worker_contain_process_tree()) _exit(127);
             fexecve(pinned_executable_fd, argv, rt_hal_environment);
 #endif
+        } else if (envp) {
+            /* cmd was resolved against the PARENT PATH before fork; the
+             * explicit environment never redirects command lookup. */
+            execve(cmd, argv, (char**)envp);
         } else {
             execvp(cmd, argv);
         }
@@ -2287,6 +2557,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         close(stdin_pipe[0]); close(stdin_pipe[1]);
         close(stdout_pipe[0]); close(stdout_pipe[1]);
+        proc_close_pair(stderr_pipe);
         proc_free(slot);
         return -1;
     }
@@ -2294,6 +2565,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     if (pid < 0) {
         close(stdin_pipe[0]); close(stdin_pipe[1]);
         close(stdout_pipe[0]); close(stdout_pipe[1]);
+        proc_close_pair(stderr_pipe);
         proc_free(slot);
         return -1;
     }
@@ -2301,10 +2573,12 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     /* Close child-side ends */
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
+    if (stderr_pipe[1] >= 0) { close(stderr_pipe[1]); stderr_pipe[1] = -1; }
 
     /* The reserved slot is invisible until all endpoints are ready. */
     if (pthread_mutex_lock(&s_proc_lock) != 0) {
         close(stdin_pipe[1]); close(stdout_pipe[0]);
+        proc_close_pair(stderr_pipe);
         (void)proc_signal_tree(pid, SIGKILL, false);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         proc_free(slot);
@@ -2312,6 +2586,9 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     }
     slot->stdin_fd = stdin_pipe[1];
     slot->stdout_fd = stdout_pipe[0];
+    slot->stderr_fd = stderr_pipe[0];
+    slot->stderr_state = 0;
+    slot->stderr_tail.len = 0;
     slot->pid = pid;
     if (generation_out) *generation_out = generation;
     (void)pthread_mutex_unlock(&s_proc_lock);
@@ -2321,7 +2598,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
 
 static int64_t rt_process_spawn_piped_argv(const char* cmd, char** argv,
         bool sandboxed_renderer, int pinned_executable_fd) {
-    return proc_spawn_piped_argv_owned_v1(cmd, argv, sandboxed_renderer, pinned_executable_fd, NULL);
+    return proc_spawn_piped_argv_owned_v1(cmd, argv, sandboxed_renderer, pinned_executable_fd, NULL, NULL, false);
 }
 
 /*
@@ -2351,9 +2628,187 @@ int64_t rt_process_spawn_piped_generation_v1(const char* cmd, int64_t cmd_len, S
     for (int64_t i = 0; i < count; i++) argv[i+1] = (char*)rt_string_data(rt_array_get(args, i));
     argv[count+1] = NULL;
     uint64_t generation = 0;
-    if (proc_spawn_piped_argv_owned_v1(cmd, argv, false, -1, &generation) <= 0) return -1;
+    if (proc_spawn_piped_argv_owned_v1(cmd, argv, false, -1, &generation, NULL, false) <= 0) return -1;
     return (int64_t)generation;
 }
+
+/* ===== Explicit child environment + bounded readiness (POSIX) =====
+ * Codes are shared with the Windows twin, the interpreter/JIT lane and the
+ * Rust piped observer: see PIPED_WAIT_*_V1 in runtime_process_observer_private.h. */
+extern char** environ;
+static int posix_child_env_key_cmp_v1(const char* a, const char* b) {
+    while (*a && *a != '=' && *a == *b) { a++; b++; }
+    unsigned char ca = (unsigned char)(*a == '=' ? 0 : *a);
+    unsigned char cb = (unsigned char)(*b == '=' ? 0 : *b);
+    return (int)ca - (int)cb;
+}
+static int posix_child_env_sort_v1(const void* a, const void* b) {
+    return posix_child_env_key_cmp_v1(*(const char* const*)a, *(const char* const*)b);
+}
+/* Parent-side, pre-fork envp. Only the pointer arrays are allocated: entries
+ * borrow the caller's immutable "KEY=VALUE" texts and the parent's environ
+ * strings, both alive until exec/posix_spawn returns. The child only calls
+ * execve. mode 0 overlays the parent environment (requested keys win), mode 1
+ * is an exact replacement. _SIMPLE_STACK_SET never reaches the child. Returns NULL
+ * with *error = EINVAL (bad mode/entry/duplicate key) or ENOMEM. */
+static char** posix_child_envp_v1(SplArray* environment, int64_t mode, int* error) {
+    *error = EINVAL;
+    int64_t count = environment ? rt_array_len(environment) : 0;
+    if ((mode != 0 && mode != 1) || count < 0 || count > PIPED_ENV_MAX_ENTRIES_V1) return NULL;
+    size_t inherited = 0;
+    if (mode == 0 && environ)
+        for (char** e = environ; *e && inherited <= PIPED_ENV_MAX_ENTRIES_V1; e++) inherited++;
+    if (inherited > PIPED_ENV_MAX_ENTRIES_V1) return NULL;
+    const char** requested = (const char**)calloc((size_t)count + 1, sizeof(char*));
+    char** envp = (char**)calloc((size_t)count + inherited + 1, sizeof(char*));
+    if (!requested || !envp) { free(requested); free(envp); *error = ENOMEM; return NULL; }
+    uint64_t bytes = 0;
+    for (int64_t i = 0; i < count; i++) {
+        int64_t text = rt_array_get(environment, i);
+        const char* data = (const char*)rt_string_data(text);
+        uint64_t length = rt_string_len(text);
+        const char* equals = data ? (const char*)memchr(data, '=', (size_t)length) : NULL;
+        if (!data || length == 0 || length > PIPED_ENV_MAX_BYTES_V1 - bytes ||
+            memchr(data, 0, (size_t)length) || !equals || equals == data) goto invalid;
+        bytes += length;
+        requested[i] = data;
+    }
+    qsort(requested, (size_t)count, sizeof(char*), posix_child_env_sort_v1);
+    for (int64_t i = 1; i < count; i++)
+        if (posix_child_env_key_cmp_v1(requested[i - 1], requested[i]) == 0) goto invalid;
+    size_t used = 0;
+    for (size_t i = 0; i < inherited; i++) {
+        char* entry = environ[i];
+        if (!strchr(entry, '=') || strncmp(entry, "_SIMPLE_STACK_SET=", 18) == 0) continue;
+        if (count && bsearch(&entry, requested, (size_t)count, sizeof(char*), posix_child_env_sort_v1)) continue;
+        envp[used++] = entry;
+    }
+    for (int64_t i = 0; i < count; i++)
+        if (strncmp(requested[i], "_SIMPLE_STACK_SET=", 18) != 0) envp[used++] = (char*)requested[i];
+    envp[used] = NULL;
+    free(requested);
+    *error = 0;
+    return envp;
+invalid:
+    free(requested); free(envp);
+    return NULL;
+}
+/* execvp-equivalent lookup against the PARENT PATH, done before fork so the
+ * child stays async-signal-safe and an explicit PATH override cannot retarget
+ * which program runs. */
+static bool posix_resolve_command_v1(const char* cmd, char* out, size_t capacity) {
+    size_t length = strlen(cmd);
+    if (strchr(cmd, '/')) {
+        if (length >= capacity) return false;
+        memcpy(out, cmd, length + 1);
+        return true;
+    }
+    const char* path = getenv("PATH");
+    if (!path || !*path) path = "/usr/bin:/bin";
+    for (const char* start = path;; ) {
+        const char* end = strchr(start, ':');
+        size_t dir = end ? (size_t)(end - start) : strlen(start);
+        int written = dir ? snprintf(out, capacity, "%.*s/%s", (int)dir, start, cmd)
+                          : snprintf(out, capacity, "./%s", cmd);
+        struct stat info;
+        if (written > 0 && (size_t)written < capacity && stat(out, &info) == 0 &&
+            S_ISREG(info.st_mode) && access(out, X_OK) == 0) return true;
+        if (!end) return false;
+        start = end + 1;
+    }
+}
+static char** posix_spawn_argv_v1(const char* cmd, SplArray* args) {
+    int64_t argc = args ? rt_array_len(args) : 0;
+    if (argc < 0 || argc > 32768) return NULL;
+    char** argv = (char**)calloc((size_t)argc + 2, sizeof(char*));
+    if (!argv) return NULL;
+    argv[0] = (char*)cmd;
+    for (int64_t i = 0; i < argc; i++) {
+        const uint8_t* data = rt_string_data(rt_array_get(args, i));
+        argv[i + 1] = (char*)(data ? data : (const uint8_t*)"");
+    }
+    return argv;
+}
+int64_t simple_piped_owner_spawn_environment_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    if (!cmd || !*cmd) return PIPED_ENV_INVALID_V1;
+    int error = 0;
+    char** envp = posix_child_envp_v1(environment, mode, &error);
+    if (!envp) return error == EINVAL ? PIPED_ENV_INVALID_V1 : -1;
+    char resolved[4096];
+    char** argv = posix_resolve_command_v1(cmd, resolved, sizeof(resolved))
+        ? posix_spawn_argv_v1(cmd, args) : NULL;
+    int64_t pid = argv
+        ? proc_spawn_piped_argv_owned_v1(resolved, argv, false, -1, NULL, envp, false) : -1;
+    free(argv);
+    free(envp);
+    return pid;
+}
+/* Async (non-piped) twin over the same envp policy. Children stay in the
+ * caller's group and are reaped by rt_process_wait, exactly like
+ * rt_process_spawn_async. */
+int64_t simple_process_spawn_async_environment_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    if (!cmd || !*cmd) return PIPED_ENV_INVALID_V1;
+    int error = 0;
+    char** envp = posix_child_envp_v1(environment, mode, &error);
+    if (!envp) return error == EINVAL ? PIPED_ENV_INVALID_V1 : -1;
+    char resolved[4096];
+    char** argv = posix_resolve_command_v1(cmd, resolved, sizeof(resolved))
+        ? posix_spawn_argv_v1(cmd, args) : NULL;
+    pid_t pid = -1;
+    if (argv) {
+        fflush(stdout);
+        fflush(stderr);
+        if (posix_spawn(&pid, resolved, NULL, NULL, argv, envp) != 0) pid = -1;
+    }
+    free(argv);
+    free(envp);
+    return pid > 0 ? (int64_t)pid : -1;
+}
+static int64_t posix_monotonic_ms_v1(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+/* Readiness never holds s_proc_lock across the wait: the stream is dup()ed
+ * under the lock, polled on the private duplicate, then closed. A concurrent
+ * close cannot recycle the descriptor under us; EOF still follows the write
+ * ends, which the duplicate does not hold. */
+int64_t simple_piped_owner_wait_readable_v1(int64_t pid, int64_t stream, int64_t timeout_ms) {
+    if (pid <= 0 || pid > INT_MAX || (stream != PIPED_STREAM_STDOUT_V1 && stream != PIPED_STREAM_STDERR_V1) ||
+        timeout_ms < 0 || timeout_ms > PIPED_WAIT_MAX_MS_V1) return PIPED_WAIT_INVALID_V1;
+    if (pthread_mutex_lock(&s_proc_lock) != 0) return PIPED_WAIT_OS_ERROR_V1;
+    struct RtProcSlot* slot = proc_find((pid_t)pid);
+    int64_t early = 0;
+    int fd = -1;
+    if (!slot || slot->closing) early = PIPED_WAIT_UNKNOWN_V1;
+    else if (slot->stream_ticket) early = PIPED_WAIT_NOT_PIPED_V1; /* stream owned by a ticket holder */
+    else if (stream == PIPED_STREAM_STDERR_V1) early = PIPED_WAIT_NOT_PIPED_V1;
+    else if (slot->stdout_state != 0) early = PIPED_WAIT_READY_V1; /* EOF/error is observable now */
+    else if (slot->stdout_fd < 0) early = PIPED_WAIT_NOT_PIPED_V1;
+    else if ((fd = fcntl(slot->stdout_fd, F_DUPFD_CLOEXEC, 3)) < 0) early = PIPED_WAIT_OS_ERROR_V1;
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    if (early != 0) return early;
+    int64_t start = posix_monotonic_ms_v1();
+    int64_t result = PIPED_WAIT_OS_ERROR_V1;
+    for (;;) {
+        int64_t elapsed = start < 0 ? 0 : posix_monotonic_ms_v1() - start;
+        int64_t remaining = timeout_ms - (elapsed < 0 ? 0 : elapsed);
+        if (remaining < 0) remaining = 0;
+        struct pollfd item = {fd, POLLIN, 0};
+        int ready = poll(&item, 1, (int)remaining);
+        if (ready > 0) { result = PIPED_WAIT_READY_V1; break; } /* POLLIN/POLLHUP/POLLERR: read decides */
+        if (ready == 0) {
+            if (remaining == 0 || start < 0) { result = PIPED_WAIT_TIMEOUT_V1; break; }
+            continue; /* early wake: recompute against the deadline */
+        }
+        if (errno != EINTR) break;
+    }
+    close(fd);
+    return result;
+}
+
 int64_t rt_process_piped_pid_for_generation_v1(int64_t generation) {
     if (generation <= 0) return -2;
     if (pthread_mutex_lock(&s_proc_lock) != 0) return -1;
@@ -3063,6 +3518,96 @@ void simple_piped_owner_observe_v1(int64_t pid, int64_t collect_exit,
         }
     }
     (void)pthread_mutex_unlock(&s_proc_lock);
+}
+
+/* Split-stderr / byte-safe owner hooks; see the Windows twins above for the
+ * contract. Every parent endpoint is O_NONBLOCK, so each hook is one bounded
+ * syscall under the existing registry lock and never parks. */
+int64_t simple_piped_owner_spawn_split_v1(const char* cmd, int64_t cmd_len, SplArray* args) {
+    if (!piped_ref_spawn_input_valid_v1(cmd, cmd_len, args)) return -1;
+    int64_t count = args ? rt_array_len(args) : 0;
+    char* argv[PIPED_REF_MAX_ARGS_V1 + 2];
+    argv[0] = (char*)cmd;
+    for (int64_t i = 0; i < count; i++) argv[i+1] = (char*)rt_string_data(rt_array_get(args, i));
+    argv[count+1] = NULL;
+    return proc_spawn_piped_argv_owned_v1(cmd, argv, false, -1, NULL, NULL, true);
+}
+
+/* Caller holds s_proc_lock. */
+static int64_t posix_piped_read_raw_slot(struct RtProcSlot* slot, int64_t stream,
+        uint8_t* out, int64_t cap) {
+    if (!slot || slot->closing || slot->stream_ticket) return -1;
+    int fd = stream == 2 ? slot->stderr_fd : slot->stdout_fd;
+    int* state = stream == 2 ? &slot->stderr_state : &slot->stdout_state;
+    if (fd < 0) return -1;
+    if (stream == 1) slot->stdout_started = true;
+    int64_t count = piped_tail_take(stream == 2 ? &slot->stderr_tail : &slot->stdout_tail, out, cap);
+    if (*state != 0 || count == cap) return count;
+    ssize_t got = read(fd, out + count, (size_t)(cap - count));
+    if (got == 0) *state = 1;
+    else if (got < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) *state = -1;
+        got = 0;
+    }
+    return count + (int64_t)got;
+}
+
+int64_t simple_piped_owner_read_v1(int64_t pid, int64_t stream, uint8_t* out, int64_t cap) {
+    if (pid <= 0 || (int64_t)(pid_t)pid != pid || (stream != 1 && stream != 2) ||
+        !out || cap <= 0 || pthread_mutex_lock(&s_proc_lock) != 0) return -1;
+    int64_t count = posix_piped_read_raw_slot(proc_find((pid_t)pid), stream, out, cap);
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return count;
+}
+
+int64_t simple_piped_owner_stream_state_v1(int64_t pid, int64_t stream) {
+    if (pid <= 0 || (int64_t)(pid_t)pid != pid || (stream != 1 && stream != 2) ||
+        pthread_mutex_lock(&s_proc_lock) != 0) return -1;
+    struct RtProcSlot* slot = proc_find((pid_t)pid);
+    int64_t state = -1;
+    if (slot && !slot->closing && !slot->stream_ticket) {
+        if (stream == 1) state = slot->stdout_tail.len && slot->stdout_state == 1 ? 0 : slot->stdout_state;
+        else if (slot->stderr_fd < 0) state = -2;
+        else state = slot->stderr_tail.len && slot->stderr_state == 1 ? 0 : slot->stderr_state;
+    }
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return state;
+}
+
+static _Thread_local char s_err_read_buf[PIPED_TEXT_CAP+1];
+const char* simple_piped_owner_read_stderr_text_v1(int64_t pid) {
+    s_err_read_buf[0] = 0;
+    if (pid <= 0 || (int64_t)(pid_t)pid != pid || pthread_mutex_lock(&s_proc_lock) != 0)
+        return s_err_read_buf;
+    struct RtProcSlot* slot = proc_find((pid_t)pid);
+    if (slot && !slot->closing && !slot->stream_ticket && slot->stderr_fd >= 0 &&
+        slot->stderr_state == 0) {
+        uint8_t raw[PIPED_RAW_CAP];
+        ssize_t count = read(slot->stderr_fd, raw, sizeof(raw));
+        int eof = count == 0;
+        if (count < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) slot->stderr_state = -1;
+            count = 0;
+        }
+        size_t written = 0;
+        if (slot->stderr_state == 0 && !piped_utf8_frame(&slot->stderr_tail, raw, (size_t)count, eof,
+                (uint8_t*)s_err_read_buf, PIPED_TEXT_CAP, &written)) {
+            slot->stderr_state = -1; written = 0;
+        }
+        s_err_read_buf[written] = 0;
+        if (eof && slot->stderr_state == 0 && slot->stderr_tail.len == 0) slot->stderr_state = 1;
+    }
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return s_err_read_buf;
+}
+
+int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t data_len,
+        int64_t offset, int64_t max_bytes) {
+    if (pthread_mutex_lock(&s_proc_lock) != 0) return -1;
+    int64_t result = posix_core_rt_process_write_stdin_some(
+        pid, (const char*)data, data_len, offset, max_bytes);
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return result;
 }
 
 #if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
@@ -3946,12 +4491,11 @@ static bool rt_mcp_async_std(DWORD which, HANDLE* duplicate) {
 
 static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, const char** args, int64_t arg_count, const wchar_t* environment) {
     if (!cmd || !*cmd || arg_count < 0 || (arg_count > 0 && !args)) return -1;
-    char* line = win_cmd_build_line(cmd, args, arg_count);
-    if (!line) return -1;
-    wchar_t* wide_line=win_capture_command_wide(line);
-    if(!wide_line){free(line);return -1;}
+    wchar_t* wide_app = NULL;
+    wchar_t* wide_line = NULL;
+    if (!win_resolve_command_wide(cmd, args, arg_count, &wide_app, &wide_line)) return -1;
     struct RtMcpChild* owner = (struct RtMcpChild*)calloc(1, sizeof(*owner));
-    if (!owner) { free(wide_line); free(line); return -1; }
+    if (!owner) { free(wide_app); free(wide_line); return -1; }
     HANDLE streams[3] = {NULL, NULL, NULL};
     SIZE_T attributes_size = 0;
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
@@ -3976,7 +4520,7 @@ static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, con
     startup.StartupInfo.hStdOutput = streams[1];
     startup.StartupInfo.hStdError = streams[2];
     startup.lpAttributeList = attributes;
-    BOOL started = ready && CreateProcessW(NULL, wide_line, NULL, NULL, TRUE,
+    BOOL started = ready && CreateProcessW(wide_app, wide_line, NULL, NULL, TRUE,
         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
         (LPVOID)environment, NULL, &startup.StartupInfo, &process);
     if (attributes) {
@@ -3984,8 +4528,8 @@ static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, con
         free(attributes);
     }
     for (size_t i = 0; i < 3; i++) if (streams[i]) CloseHandle(streams[i]);
+    free(wide_app);
     free(wide_line);
-    free(line);
     if (!started) { free(owner); return -1; }
     CloseHandle(process.hThread);
     owner->pid = process.dwProcessId;
@@ -4479,6 +5023,35 @@ fail:
     return -1;
 }
 
+static wchar_t* win_pty_resolve_app_wide(const char* command) {
+    if (!command) return NULL;
+    const char* p = command;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return NULL;
+    const char* start = p;
+    size_t len = 0;
+    if (*p == '"') {
+        start = ++p;
+        while (*p && *p != '"') p++;
+        if (*p != '"' || p == start) return NULL;
+        len = (size_t)(p - start);
+    } else {
+        while (*p && *p != ' ' && *p != '\t') p++;
+        len = (size_t)(p - start);
+    }
+    if (len == 0) return NULL;
+    char* token = (char*)malloc(len + 1);
+    if (!token) return NULL;
+    memcpy(token, start, len);
+    token[len] = '\0';
+    char* program = win_resolve_program(token);
+    free(token);
+    if (!program) return NULL;
+    wchar_t* wide_app = win_resolve_widen(program);
+    free(program);
+    return wide_app;
+}
+
 static int64_t win_pty_spawn(int32_t handle, const char* command) {
     if (!command || !command[0]) return -1;
     struct WinPtySlot* slot = win_pty_acquire(handle);
@@ -4488,12 +5061,13 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
         win_pty_release(slot);
         return -1;
     }
-    wchar_t* line = win_capture_command_wide(command);
+    wchar_t* wide_app = win_pty_resolve_app_wide(command);
+    wchar_t* line = wide_app ? win_capture_command_wide(command) : NULL;
     SIZE_T attribute_bytes = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_bytes);
     LPPROC_THREAD_ATTRIBUTE_LIST attributes =
         attribute_bytes ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attribute_bytes) : NULL;
-    if (line && attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes)) {
+    if (wide_app && line && attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes)) {
         if (UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                       slot->pseudo_console, sizeof(void*), NULL, NULL)) {
             STARTUPINFOEXW startup;
@@ -4506,7 +5080,7 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
             startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
             startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
             startup.lpAttributeList = attributes;
-            if (CreateProcessW(NULL, line, NULL, NULL, FALSE,
+            if (CreateProcessW(wide_app, line, NULL, NULL, FALSE,
                                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                                NULL, NULL, &startup.StartupInfo, &info)) {
                 CloseHandle(info.hThread);
@@ -4517,6 +5091,7 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
         DeleteProcThreadAttributeList(attributes);
     }
     free(attributes);
+    free(wide_app);
     free(line);
     if (result < 0) InterlockedExchange(&slot->spawned, 0);
     win_pty_release(slot);
@@ -4920,3 +5495,113 @@ SplArray* rt_process_input_write_some_v1(INPUT_REF_ARGS,const char* target,int64
 }
 #undef INPUT_REF_ARGS
 #undef INPUT_REF_PASS
+
+#ifdef _WIN32
+/* Text-ABI twin of rt_process_spawn_async_environment_v1 (ptr, len): same
+ * private UTF-16 overlay and the same async registry consumed by wait/kill. */
+int64_t simple_process_spawn_async_environment_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    if (!cmd || !*cmd) return PIPED_ENV_INVALID_V1;
+    return rt_process_spawn_async_environment_v1(cmd, (uint64_t)strlen(cmd), args, environment, mode);
+}
+#endif
+
+/* Public explicit-environment / bounded-readiness exports. The Rust piped
+ * observer (src/compiler_rust/runtime/src/piped_process_observer.rs) supplies
+ * the same names over the simple_* core contract when it is linked. */
+#if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
+int64_t rt_process_spawn_piped_environment_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    return simple_piped_owner_spawn_environment_v1(cmd, args, environment, mode);
+}
+int64_t rt_process_wait_readable_v1(int64_t pid, int64_t stream, int64_t timeout_ms) {
+    return simple_piped_owner_wait_readable_v1(pid, stream, timeout_ms);
+}
+#endif
+/* Both lanes own this name independently (the Rust runtime twin lives in
+ * runtime/src/value/sffi/process_environment_v1.rs); it is not an observer. */
+int64_t rt_process_spawn_async_env_v1(const char* cmd, SplArray* args,
+        SplArray* environment, int64_t mode) {
+    return simple_process_spawn_async_environment_v1(cmd, args, environment, mode);
+}
+
+/* ===== Split-stderr / byte-safe piped exports (C lane) =====
+ * Rust twin: src/compiler_rust/runtime/src/piped_process_observer.rs, selected
+ * with SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1. Both lanes apply the same policy
+ * over the simple_piped_owner_*_v1 hooks:
+ *   - every read/write is one nonblocking step; no export ever parks, so a
+ *     caller that polls stdout and stderr in turn (process_piped_pump_bytes_v1)
+ *     cannot deadlock against a child filling the other pipe;
+ *   - a byte read returns at most min(max_bytes, PIPED_BYTES_CAP_V1) bytes and
+ *     an empty array when nothing is buffered (state tells EOF from "not yet");
+ *   - a byte write takes [u8] at an explicit offset and returns the count
+ *     accepted (0 = pipe full / overlapped write still pending), -1 on error.
+ *     Retry a pending write with the same offset and max_bytes. */
+#define PIPED_BYTES_CAP_V1 65536
+#define PIPED_WRITE_CHUNK_V1 4096
+
+SplArray* simple_piped_bytes_new_v1(const uint8_t* data, int64_t len) {
+    if (len < 0 || (len > 0 && !data)) return NULL;
+    SplArray* result = rt_byte_array_new_len((uint64_t)len);
+    if (!result) return NULL;
+    uint8_t* dest = (uint8_t*)(uintptr_t)rt_array_bytes_basis_ptr(result);
+    if (len > 0) {
+        if (!dest) return NULL;
+        memcpy(dest, data, (size_t)len);
+    }
+    return result;
+}
+
+#if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
+int64_t rt_process_spawn_piped_split_v1(const char* cmd, int64_t cmd_len, SplArray* args) {
+    return simple_piped_owner_spawn_split_v1(cmd, cmd_len, args);
+}
+
+static SplArray* piped_read_bytes_export_v1(int64_t pid, int64_t stream, int64_t max_bytes) {
+    uint8_t buffer[PIPED_BYTES_CAP_V1];
+    int64_t cap = max_bytes <= 0 ? 0 : (max_bytes < PIPED_BYTES_CAP_V1 ? max_bytes : PIPED_BYTES_CAP_V1);
+    int64_t count = pid > 0 && cap > 0 ? simple_piped_owner_read_v1(pid, stream, buffer, cap) : -1;
+    return simple_piped_bytes_new_v1(buffer, count > 0 ? count : 0);
+}
+SplArray* rt_process_read_stdout_bytes_v1(int64_t pid, int64_t max_bytes) {
+    return piped_read_bytes_export_v1(pid, 1, max_bytes);
+}
+SplArray* rt_process_read_stderr_bytes_v1(int64_t pid, int64_t max_bytes) {
+    return piped_read_bytes_export_v1(pid, 2, max_bytes);
+}
+const char* rt_process_read_stderr(int64_t pid) {
+    return simple_piped_owner_read_stderr_text_v1(pid);
+}
+int64_t rt_process_stderr_state_v1(int64_t pid) {
+    return simple_piped_owner_stream_state_v1(pid, 2);
+}
+
+int64_t rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_t offset, int64_t max_bytes) {
+    if (pid <= 0 || !data || offset < 0 || max_bytes <= 0) return -1;
+    int64_t packed_len = rt_array_bytes_basis_len(data);
+    if (packed_len >= 0) {
+        /* Packed [u8]: hand the owner the live buffer and absolute offset so a
+         * Windows overlapped retry is matched against the same bytes. */
+        const uint8_t* bytes = (const uint8_t*)(uintptr_t)rt_array_bytes_basis_ptr(data);
+        if (offset > packed_len) return -1;
+        if (offset == packed_len) return 0;
+        if (!bytes) return -1;
+        return simple_piped_owner_write_v1(pid, bytes, packed_len, offset, max_bytes);
+    }
+    /* Boxed element array: copy one bounded chunk; values outside 0..255 are
+     * refused rather than truncated. */
+    int64_t total = rt_array_len(data);
+    if (offset > total) return -1;
+    if (offset == total) return 0;
+    uint8_t chunk[PIPED_WRITE_CHUNK_V1];
+    int64_t want = total - offset;
+    if (want > max_bytes) want = max_bytes;
+    if (want > PIPED_WRITE_CHUNK_V1) want = PIPED_WRITE_CHUNK_V1;
+    for (int64_t i = 0; i < want; i++) {
+        int64_t value = rt_value_as_int(rt_array_get(data, offset + i));
+        if (value < 0 || value > 255) return -1;
+        chunk[i] = (uint8_t)value;
+    }
+    return simple_piped_owner_write_v1(pid, chunk, want, 0, want);
+}
+#endif /* C exports selected unless a bound Rust observer object is linked. */

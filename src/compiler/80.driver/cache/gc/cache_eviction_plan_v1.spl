@@ -42,15 +42,41 @@ struct CacheEvictionPlanV1:
     memory_bytes_after: i64
 
 fn _newest_first_v1(entries: [CacheEntryUseV1], indices: [i64]) -> [i64]:
-    var out: [i64] = []
-    for index in indices:
-        var j = out.len()
-        out.push(index)
-        while j > 0 and entries[out[j - 1]].last_used_ms < entries[index].last_used_ms:
-            out[j] = out[j - 1]
-            j = j - 1
-        out[j] = index
-    out
+    val n = indices.len()
+    if n < 2:
+        return indices
+    var order: [i64] = []
+    var scratch: [i64] = []
+    var i = 0
+    while i < n:
+        order.push(indices[i])
+        scratch.push(indices[i])
+        i = i + 1
+    var width = 1
+    while width < n:
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n: mid = n
+            var right = left + width + width
+            if right > n: right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or entries[order[a]].last_used_ms >= entries[order[b]].last_used_ms):
+                    scratch[k] = order[a]
+                    a = a + 1
+                else:
+                    scratch[k] = order[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = order
+        order = scratch
+        scratch = swapped
+        width = width + width
+    order
 
 fn _branch_last_used_v1(entries: [CacheEntryUseV1], alive: [bool], branch: text) -> i64:
     var newest: i64 = -1
@@ -131,18 +157,60 @@ pub fn cache_eviction_plan_v1(entries: [CacheEntryUseV1], limits: CacheRetention
     for kept in limits.kept_branches:
         if branches.contains(kept) and not ranked.contains(kept):
             ranked.push(kept)
+    var branch_used: Dict<text, i64> = {}
+    var b_i = 0
+    while b_i < entries.len():
+        if alive[b_i]:
+            val bname = entries[b_i].branch
+            val ts = entries[b_i].last_used_ms
+            if not branch_used.contains_key(bname) or ts > branch_used[bname]:
+                branch_used[bname] = ts
+        b_i = b_i + 1
     var others: [text] = []
+    var others_used: [i64] = []
     for branch in branches:
         if not ranked.contains(branch):
-            var j = others.len()
             others.push(branch)
-            val used = _branch_last_used_v1(entries, alive, branch)
-            while j > 0 and _branch_last_used_v1(entries, alive, others[j - 1]) < used:
-                others[j] = others[j - 1]
-                j = j - 1
-            others[j] = branch
-    for branch in others:
-        ranked.push(branch)
+            val used = if branch_used.contains_key(branch): branch_used[branch] else: -1
+            others_used.push(used)
+    val others_n = others.len()
+    if others_n > 1:
+        var o_order: [i64] = []
+        var o_scratch: [i64] = []
+        var oi = 0
+        while oi < others_n:
+            o_order.push(oi)
+            o_scratch.push(oi)
+            oi = oi + 1
+        var ow = 1
+        while ow < others_n:
+            var oleft = 0
+            while oleft < others_n:
+                var omid = oleft + ow
+                if omid > others_n: omid = others_n
+                var oright = oleft + ow + ow
+                if oright > others_n: oright = others_n
+                var oa = oleft
+                var ob = omid
+                var ok = oleft
+                while ok < oright:
+                    if oa < omid and (ob >= oright or others_used[o_order[oa]] >= others_used[o_order[ob]]):
+                        o_scratch[ok] = o_order[oa]
+                        oa = oa + 1
+                    else:
+                        o_scratch[ok] = o_order[ob]
+                        ob = ob + 1
+                    ok = ok + 1
+                oleft = oright
+            val oswapped = o_order
+            o_order = o_scratch
+            o_scratch = oswapped
+            ow = ow + ow
+        for oidx in o_order:
+            ranked.push(others[oidx])
+    else:
+        for branch in others:
+            ranked.push(branch)
     var position = 0
     for branch in ranked:
         if position >= limits.max_branches:

@@ -1,0 +1,487 @@
+# @cover src/lib/common/ui/mobile_services.spl 90%
+# @cover src/lib/common/ui/mobile_a2ui_host.spl 90%
+# @cover src/lib/common/ui/mobile_wasm_surface.spl 90%
+# @tag: unit, ui, mobile, sosix, a2ui, wasm
+
+use std.spec.{describe, it, expect, step}
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind,
+    app_config_new,
+    app_event_new,
+    frame_request_new
+}
+use common.ui.adaptive_scaffold.{NavItem}
+use common.ui.profile.{SizeClass}
+use common.ui.widget.{WidgetNode, UITree}
+use common.ui.builder.{column, button, label}
+use common.ui.ios.types.{
+    IosTouchPhase,
+    IosScenePhase,
+    IosImeEvent,
+    ios_touch_point_new
+}
+use common.ui.android.types.{
+    AndroidMotionAction,
+    AndroidImeEvent,
+    AndroidLifecycleEvent,
+    android_touch_point_new
+}
+use std.common.ui.a2ui.types.{
+    A2uiValue,
+    A2uiObjectEntry,
+    A2uiSurfaceOp,
+    a2ui_component_def
+}
+use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use common.ui.mobile_services.{
+    MobilePermissionKind,
+    MobilePermissionStatus,
+    MobilePermissionRegistry,
+    MobileSecureStorageStore,
+    MobileClipboardPayload,
+    MobileFilePickerMode,
+    MobileHapticPattern,
+    MobileBackStack,
+    MobileFrameTelemetry,
+    MOBILE_FRAME_BUDGET_60HZ_US,
+    MOBILE_FRAME_BUDGET_120HZ_US,
+    MOBILE_BASELINE_MEMORY_CEILING_MB,
+    mobile_permission_kind_label,
+    mobile_permission_status_label,
+    mobile_permission_is_granted,
+    mobile_permission_can_prompt,
+    mobile_secure_storage_entry_new,
+    mobile_secure_storage_can_access,
+    mobile_clipboard_payload_text,
+    mobile_clipboard_is_expired,
+    mobile_clipboard_is_valid,
+    mobile_file_picker_request_new,
+    mobile_file_picker_matches_mime,
+    mobile_file_picker_selection_new,
+    mobile_haptic_label,
+    mobile_haptic_duration_ms,
+    mobile_haptic_intensity_permille,
+    mobile_a11y_node_new,
+    mobile_a11y_meets_touch_target,
+    mobile_a11y_is_focusable,
+    mobile_a11y_announcement,
+    mobile_performance_budget_60hz,
+    mobile_performance_budget_120hz,
+    mobile_evaluate_performance_budget
+}
+use common.ui.mobile_a2ui_host.{
+    MobileA2uiHost,
+    mobile_a2ui_adapt_form_factor,
+    mobile_a2ui_backend_supported
+}
+use common.ui.mobile_wasm_surface.{
+    MOBILE_WASM_ABI_VERSION,
+    MOBILE_WASM_SURFACE_SCHEMA,
+    MobileWasmTouchPhase,
+    MobileWasmTouchEvent,
+    MobileWasmImeAction,
+    MobileWasmImeEvent,
+    MobileWasmLifecyclePhase,
+    MobileWasmSurfaceHost,
+    mobile_wasm_allowed_imports,
+    mobile_wasm_required_exports,
+    mobile_wasm_validate_module,
+    mobile_wasm_touch_from_ios,
+    mobile_wasm_touch_from_android,
+    mobile_wasm_ime_from_ios,
+    mobile_wasm_ime_from_android,
+    mobile_wasm_lifecycle_from_ios,
+    mobile_wasm_lifecycle_from_android,
+    mobile_wasm_surface_config_new,
+    mobile_wasm_surface_config_with_hz
+}
+
+fn _make_nav_items() -> [NavItem]:
+    [
+        NavItem(id: "home", label: "Home", icon: "home", action: "nav_home"),
+        NavItem(id: "docs", label: "Docs", icon: "book", action: "nav_docs"),
+        NavItem(id: "settings", label: "Settings", icon: "gear", action: "nav_settings")
+    ]
+
+fn _populate_sample_a2ui_surface(host: MobileA2uiHost, surface_id: text):
+    val cat_id = a2ui_basic_catalog().catalog_id
+    val create_res = host.apply_a2ui_op(A2uiSurfaceOp.CreateSurface(
+        surface_id: surface_id,
+        catalog_id: cat_id,
+        send_data_model: true,
+        root_id: "root"
+    ))
+    expect(create_res.is_ok()).to_equal(true)
+
+    var root_col = a2ui_component_def("root", "Column")
+    root_col.children = ["title_txt", "action_btn"]
+
+    var title_txt = a2ui_component_def("title_txt", "Text")
+    title_txt.props = [
+        A2uiObjectEntry(key: "text", value: A2uiValue.Text(value: "Mobile A2UI Ready"))
+    ]
+
+    var action_btn = a2ui_component_def("action_btn", "Button")
+    action_btn.child = "btn_lbl"
+
+    var btn_lbl = a2ui_component_def("btn_lbl", "Text")
+    btn_lbl.props = [
+        A2uiObjectEntry(key: "text", value: A2uiValue.Text(value: "Sync"))
+    ]
+
+    val upd_res = host.apply_a2ui_op(A2uiSurfaceOp.UpdateComponents(
+        surface_id: surface_id,
+        components: [root_col, title_txt, action_btn, btn_lbl]
+    ))
+    expect(upd_res.is_ok()).to_equal(true)
+
+describe "mobile SOSIX capability contracts":
+    """Verify pure SOSIX mobile permission, secure storage, clipboard, picker, haptic, a11y, back-stack, and budget contracts."""
+    it "tracks permission states, rationales, and prompt eligibility":
+        step("Verify MobilePermissionRegistry transitions and Restricted lock")
+        var reg = MobilePermissionRegistry.new()
+        expect(mobile_permission_kind_label(MobilePermissionKind.Camera)).to_equal("camera")
+        expect(mobile_permission_status_label(reg.status_of(MobilePermissionKind.Camera))).to_equal("not-determined")
+        expect(reg.can_prompt(MobilePermissionKind.Camera)).to_equal(true)
+        expect(reg.is_granted(MobilePermissionKind.Camera)).to_equal(false)
+
+        val st1 = reg.record_decision(MobilePermissionKind.Camera, true, false, "Scan QR codes", 1000)
+        expect(mobile_permission_is_granted(st1)).to_equal(true)
+        expect(reg.is_granted(MobilePermissionKind.Camera)).to_equal(true)
+        expect(reg.can_prompt(MobilePermissionKind.Camera)).to_equal(false)
+        expect(reg.rationale_for(MobilePermissionKind.Camera)).to_equal("Scan QR codes")
+
+        val st2 = reg.record_decision(MobilePermissionKind.LocationAlways, false, true, "Background geofence", 1050)
+        expect(mobile_permission_status_label(st2)).to_equal("permanently-denied")
+        expect(reg.can_prompt(MobilePermissionKind.LocationAlways)).to_equal(false)
+
+        reg.set_status(MobilePermissionKind.Biometrics, MobilePermissionStatus.Restricted, "MDM policy", 1100)
+        val st3 = reg.record_decision(MobilePermissionKind.Biometrics, true, false, "Override attempt", 1150)
+        expect(mobile_permission_status_label(st3)).to_equal("restricted")
+        expect(mobile_permission_can_prompt(st3)).to_equal(false)
+        expect(reg.granted_count()).to_equal(1)
+        expect(reg.count()).to_equal(3)
+
+    it "enforces lock-state and biometric gating on secure storage":
+        step("Verify MobileSecureStorageStore access policies")
+        var store = MobileSecureStorageStore.new()
+        val entry = store.put("auth", "refresh_token", "opaque-v1", true, true)
+        expect(entry.revision).to_equal(1)
+        expect(mobile_secure_storage_can_access(entry, false, true)).to_equal(false)
+        expect(mobile_secure_storage_can_access(entry, true, false)).to_equal(false)
+        expect(mobile_secure_storage_can_access(entry, true, true)).to_equal(true)
+
+        val locked_res = store.get("auth", "refresh_token", false, true)
+        expect(locked_res.is_err()).to_equal(true)
+        val no_bio_res = store.get("auth", "refresh_token", true, false)
+        expect(no_bio_res.is_err()).to_equal(true)
+        val ok_res = store.get("auth", "refresh_token", true, true)
+        expect(ok_res.is_ok()).to_equal(true)
+
+        val public_entry = mobile_secure_storage_entry_new("prefs", "theme", "dark", false, false, 1)
+        expect(mobile_secure_storage_can_access(public_entry, false, false)).to_equal(true)
+        expect(store.remove("auth", "refresh_token")).to_equal(true)
+        expect(store.count()).to_equal(0)
+
+    it "validates clipboard expiry, file-picker MIME filters, and haptic specs":
+        step("Check MobileClipboardPayload TTL, MobileFilePickerRequest MIME matching, and MobileHapticPattern")
+        val clip = mobile_clipboard_payload_text("otp-1234", true, 5000, 10000, "com.simple.wallet")
+        expect(mobile_clipboard_is_valid(clip)).to_equal(true)
+        expect(clip.byte_len).to_equal(8)
+        expect(clip.sensitive).to_equal(true)
+        expect(mobile_clipboard_is_expired(clip, 14999)).to_equal(false)
+        expect(mobile_clipboard_is_expired(clip, 15000)).to_equal(true)
+
+        val picker = mobile_file_picker_request_new("req-1", MobileFilePickerMode.OpenMultiple, ["image/*", "application/pdf"], "", "Pictures")
+        expect(picker.allow_multiple).to_equal(true)
+        expect(mobile_file_picker_matches_mime(picker, "image/png")).to_equal(true)
+        expect(mobile_file_picker_matches_mime(picker, "application/pdf")).to_equal(true)
+        expect(mobile_file_picker_matches_mime(picker, "text/plain")).to_equal(false)
+        val sel = mobile_file_picker_selection_new("content://media/1", "photo.png", "image/png", 4096)
+        expect(sel.size_bytes).to_equal(4096)
+
+        expect(mobile_haptic_label(MobileHapticPattern.MediumImpact)).to_equal("medium-impact")
+        expect(mobile_haptic_duration_ms(MobileHapticPattern.SelectionChanged)).to_equal(5)
+        expect(mobile_haptic_intensity_permille(MobileHapticPattern.Custom(duration_ms: 20, intensity_permille: 1500))).to_equal(1000)
+
+    it "validates accessibility touch targets and back-stack navigation":
+        step("Check MobileAccessibilityNode touch bounds and MobileBackStack interception")
+        val ok_node = mobile_a11y_node_new("btn_pay", "button", "Pay Now", 48, 48, 44)
+        val tiny_node = mobile_a11y_node_new("btn_tiny", "button", "Close", 24, 24, 44)
+        expect(mobile_a11y_meets_touch_target(ok_node)).to_equal(true)
+        expect(mobile_a11y_meets_touch_target(tiny_node)).to_equal(false)
+        expect(mobile_a11y_is_focusable(ok_node)).to_equal(true)
+        expect(mobile_a11y_announcement(ok_node)).to_equal("button Pay Now")
+
+        var stack = MobileBackStack.new()
+        expect(stack.push("home", "Home", "t0", false)).to_equal(true)
+        expect(stack.push("detail", "Detail", "t1", false)).to_equal(true)
+        expect(stack.push("editor", "Unsaved Edit", "t2", true)).to_equal(true)
+        expect(stack.depth()).to_equal(3)
+        expect(stack.can_go_back()).to_equal(true)
+
+        val blocked = stack.pop()
+        expect(blocked.intercepted).to_equal(true)
+        expect(blocked.popped).to_equal(false)
+        expect(stack.depth()).to_equal(3)
+
+        val forced = stack.force_pop()
+        expect(forced.popped).to_equal(true)
+        expect(forced.active_route_id).to_equal("detail")
+
+        expect(stack.pop_to_root()).to_equal(1)
+        expect(stack.can_go_back()).to_equal(false)
+        val root_pop = stack.pop()
+        expect(root_pop.can_exit_app).to_equal(true)
+
+    it "enforces 60 Hz / 120 Hz budgets, zero CPU readback, idle suspension, and <50 MB target":
+        step("Evaluate MobilePerformanceBudget against frame telemetry")
+        val b60 = mobile_performance_budget_60hz()
+        val b120 = mobile_performance_budget_120hz()
+        expect(b60.frame_budget_us).to_equal(MOBILE_FRAME_BUDGET_60HZ_US)
+        expect(b120.frame_budget_us).to_equal(MOBILE_FRAME_BUDGET_120HZ_US)
+        expect(b60.max_memory_mb).to_equal(MOBILE_BASELINE_MEMORY_CEILING_MB)
+        expect(b60.zero_normal_cpu_readback).to_equal(true)
+        expect(b60.idle_frame_suspension).to_equal(true)
+
+        val ok_sample = MobileFrameTelemetry(
+            frame_time_us: 7900,
+            cpu_readback_bytes: 0,
+            memory_mb: 38,
+            dirty_rects: 0,
+            consecutive_idle_frames: 2
+        )
+        val ok_eval = mobile_evaluate_performance_budget(b120, ok_sample)
+        expect(ok_eval.all_ok).to_equal(true)
+        expect(ok_eval.should_suspend_idle).to_equal(true)
+
+        val bad_sample = MobileFrameTelemetry(
+            frame_time_us: 12000,
+            cpu_readback_bytes: 4096,
+            memory_mb: 52,
+            dirty_rects: 1,
+            consecutive_idle_frames: 0
+        )
+        val bad_eval = mobile_evaluate_performance_budget(b120, bad_sample)
+        expect(bad_eval.all_ok).to_equal(false)
+        expect(bad_eval.within_frame_budget).to_equal(false)
+        expect(bad_eval.zero_readback_ok).to_equal(false)
+        expect(bad_eval.within_memory_target).to_equal(false)
+
+describe "unified A2UI mobile host":
+    """Verify FormFactorProfile breakpoint adaptation and identical A2UI state across Tauri, Vulkan, Metal, and WASM."""
+    it "adapts FormFactorProfile across 600/840 width and 480/900 height breakpoints":
+        step("Verify bottom / rail / sidebar selection across phone, tablet, and desktop viewports")
+        val phone_portrait = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleMetal, 390, 844, 3000)
+        expect(phone_portrait.nav_pattern).to_equal("bottom")
+        expect(phone_portrait.horizontal_class).to_equal(SizeClass.Compact)
+        expect(phone_portrait.vertical_class).to_equal(SizeClass.Regular)
+        expect(phone_portrait.min_touch_target_px).to_equal(44)
+
+        val phone_landscape = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan, 844, 390, 3000)
+        expect(phone_landscape.nav_pattern).to_equal("rail")
+        expect(phone_landscape.vertical_class).to_equal(SizeClass.Compact)
+        expect(phone_landscape.min_touch_target_px).to_equal(48)
+
+        val compact_landscape = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Android, MobileGuiBackendKind.TauriWebView, 560, 420, 2000)
+        expect(compact_landscape.nav_pattern).to_equal("rail")
+        expect(compact_landscape.horizontal_class).to_equal(SizeClass.Compact)
+        expect(compact_landscape.vertical_class).to_equal(SizeClass.Compact)
+
+        val tablet_portrait = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleMetal, 768, 1024, 2000)
+        expect(tablet_portrait.nav_pattern).to_equal("rail")
+        expect(tablet_portrait.horizontal_class).to_equal(SizeClass.Regular)
+        expect(tablet_portrait.vertical_class).to_equal(SizeClass.Expanded)
+
+        val tablet_landscape = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleWasm, 1024, 768, 2000)
+        expect(tablet_landscape.nav_pattern).to_equal("sidebar")
+        expect(tablet_landscape.horizontal_class).to_equal(SizeClass.Expanded)
+        expect(tablet_landscape.two_pane).to_equal(true)
+
+    it "produces identical A2UI state, navigation adaptation, and EmbeddedApplication lifecycle across Tauri, Vulkan, Metal, and WASM":
+        step("Run the same A2UI surface + events across all 4 mobile backends")
+        val backends = [
+            MobileGuiBackendKind.TauriWebView,
+            MobileGuiBackendKind.PureSimpleVulkan,
+            MobileGuiBackendKind.PureSimpleMetal,
+            MobileGuiBackendKind.PureSimpleWasm
+        ]
+        var digests: [text] = []
+        var patterns: [text] = []
+        var cmd_counts: [i64] = []
+
+        var bi = 0
+        while bi < backends.len():
+            val bk = backends[bi]
+            expect(mobile_a2ui_backend_supported(bk)).to_equal(true)
+            var host = MobileA2uiHost.new("app.mobile", "main", _make_nav_items())
+            val cfg = app_config_new(
+                "com.simple.mobile",
+                "src/lib/common/ui/mobile_a2ui_host.spl",
+                MobilePlatformTarget.Android,
+                bk,
+                EmbeddedExecutionMode.AotCompiled,
+                390,
+                844,
+                3000
+            )
+            val sess = host.init_session(cfg)
+            expect(sess.abi_version).to_equal(EMBEDDED_RUNTIME_ABI_VERSION)
+            expect(sess.initialized).to_equal(true)
+
+            _populate_sample_a2ui_surface(host, "main")
+
+            val tap_res = host.handle_event(app_event_new("tap", "action_btn", "sync_now", 100, 200, 1000))
+            expect(tap_res.handled).to_equal(true)
+
+            val nav_res = host.handle_event(app_event_new("navigate", "details", "details", 0, 0, 1010))
+            expect(nav_res.handled).to_equal(true)
+            expect(host.back_stack.depth()).to_equal(2)
+
+            val resize_res = host.handle_event(app_event_new("resize", "", "", 720, 1000, 1020))
+            expect(resize_res.handled).to_equal(true)
+            expect(host.current_adaptation().nav_pattern).to_equal("rail")
+
+            val tree_res = host.build_adaptive_tree()
+            expect(tree_res.is_ok()).to_equal(true)
+            match tree_res:
+                case Ok(tree):
+                    expect(tree.root_node().get_prop("nav_pattern")).to_equal("rail")
+                case Err(_):
+                    expect(false).to_equal(true)
+
+            val frame_res = host.render_frame(frame_request_new(sess.session_id, 1, 720, 1000, 3000, 1032))
+            expect(frame_res.rendered).to_equal(true)
+
+            val susp = host.enter_suspend()
+            expect(susp.suspended).to_equal(true)
+            val resm = host.restore_resume()
+            expect(resm.resumed).to_equal(true)
+            val snap = host.save_state()
+            expect(snap.abi_version).to_equal(EMBEDDED_RUNTIME_ABI_VERSION)
+
+            digests.push(host.state_digest())
+            patterns.push(host.current_adaptation().nav_pattern)
+            cmd_counts.push(frame_res.draw_commands)
+            bi = bi + 1
+
+        expect(digests.len()).to_equal(4)
+        expect(patterns.len()).to_equal(4)
+        expect(cmd_counts.len()).to_equal(4)
+        if digests.len() == 4 and patterns.len() == 4 and cmd_counts.len() == 4:
+            expect(digests[1]).to_equal(digests[0])
+            expect(digests[2]).to_equal(digests[0])
+            expect(digests[3]).to_equal(digests[0])
+            expect(patterns[1]).to_equal(patterns[0])
+            expect(patterns[2]).to_equal(patterns[0])
+            expect(patterns[3]).to_equal(patterns[0])
+            expect(cmd_counts[1]).to_equal(cmd_counts[0])
+            expect(cmd_counts[2]).to_equal(cmd_counts[0])
+            expect(cmd_counts[3]).to_equal(cmd_counts[0])
+
+    it "renders HTML fragment for TauriWebView parity and lowers to EmbeddedApplication":
+        step("Verify HTML fragment output and trait dispatch")
+        var host = MobileA2uiHost.new("app.tauri", "main", _make_nav_items())
+        _populate_sample_a2ui_surface(host, "main")
+        val html = host.render_html_fragment()
+        expect(html).to_contain("Mobile A2UI Ready")
+        expect(html).to_contain("data-a2ui-surface=\"main\"")
+        val trait_frame = host.render(frame_request_new(1, 0, 390, 844, 3000, 0))
+        expect(trait_frame.rendered).to_equal(true)
+
+describe "portable sandboxed WASM mobile surface contract":
+    """Verify WASM sandbox import/export policy, touch/IME/lifecycle bridging, and DrawIR frame dispatch."""
+    it "validates sandbox imports/exports and store policy":
+        step("Check valid WASM module vs denied import, missing export, and store-banned mode")
+        expect(MOBILE_WASM_ABI_VERSION).to_equal(1)
+        expect(MOBILE_WASM_SURFACE_SCHEMA).to_equal("simple-mobile-wasm-surface-v1")
+
+        val allowed = mobile_wasm_allowed_imports()
+        val exports = mobile_wasm_required_exports()
+        val ok_res = mobile_wasm_validate_module(MobilePlatformTarget.Ios, EmbeddedExecutionMode.WasmInterpreter, allowed, exports)
+        expect(ok_res.valid).to_equal(true)
+        expect(ok_res.store_allowed).to_equal(true)
+
+        val bad_imp = mobile_wasm_validate_module(MobilePlatformTarget.Android, EmbeddedExecutionMode.WasmInterpreter, ["env.memory", "fs.readFile"], exports)
+        expect(bad_imp.valid).to_equal(false)
+        expect(bad_imp.bad_import).to_equal("fs.readFile")
+
+        val bad_exp = mobile_wasm_validate_module(MobilePlatformTarget.Ios, EmbeddedExecutionMode.AotCompiled, allowed, ["simple_app_init"])
+        expect(bad_exp.valid).to_equal(false)
+        expect(bad_exp.missing_export).to_equal("simple_app_dispatch")
+
+        val bad_store = mobile_wasm_validate_module(MobilePlatformTarget.Ios, EmbeddedExecutionMode.SubprocessInterpreter, allowed, exports)
+        expect(bad_store.valid).to_equal(false)
+        expect(bad_store.store_allowed).to_equal(false)
+
+    it "bridges iOS and Android touch, IME, and lifecycle events and dispatches DrawIR frames":
+        step("Dispatch converted iOS/Android touch + IME + lifecycle events and DrawIR widget tree frames")
+        val cfg = mobile_wasm_surface_config_with_hz(
+            mobile_wasm_surface_config_new(
+                "com.simple.wasm",
+                "wasm_main",
+                MobilePlatformTarget.Ios,
+                EmbeddedExecutionMode.WasmInterpreter,
+                390,
+                844,
+                3000
+            ),
+            120
+        )
+        var host = MobileWasmSurfaceHost.new(cfg)
+        expect(host.is_store_compliant()).to_equal(true)
+
+        val ios_touch = mobile_wasm_touch_from_ios(ios_touch_point_new(1, 100, 200, IosTouchPhase.Began, 500), 3, 1000)
+        expect(ios_touch.x_px).to_equal(300)
+        expect(ios_touch.y_px).to_equal(600)
+        val t_res = host.dispatch_touch(ios_touch, "btn_ok")
+        expect(t_res.handled).to_equal(true)
+        expect(host.active_touches).to_equal(1)
+
+        val and_touch = mobile_wasm_touch_from_android(android_touch_point_new(1, 300, 600, 0), AndroidMotionAction.Up, 1016)
+        val t_up = host.dispatch_touch(and_touch, "btn_ok")
+        expect(t_up.handled).to_equal(true)
+        expect(host.active_touches).to_equal(0)
+
+        val preedit = mobile_wasm_ime_from_ios(IosImeEvent.SetMarkedText(text_val: "ni", selected_location: 0, selected_length: 2), "field_1", 1020)
+        val ime_pre = host.dispatch_ime(preedit)
+        expect(ime_pre.handled).to_equal(true)
+        expect(host.ime_preedit).to_equal("ni")
+
+        val commit = mobile_wasm_ime_from_android(AndroidImeEvent.Commit(text_val: "你好"), "field_1", 1030)
+        val ime_com = host.dispatch_ime(commit)
+        expect(ime_com.handled).to_equal(true)
+        expect(host.ime_committed).to_equal("你好")
+
+        val del_ev = mobile_wasm_ime_from_ios(IosImeEvent.DeleteBackward, "field_1", 1035)
+        val ime_del = host.dispatch_ime(del_ev)
+        expect(ime_del.handled).to_equal(true)
+        expect(host.ime_committed).to_equal("你")
+
+        val ui_root = column("wasm_root", [
+            label("hdr", "Hello WASM"),
+            button("btn_go", "Go", "go")
+        ])
+        val pkt1 = host.dispatch_widget_tree_frame(UITree.new(ui_root), 1, 6500, 0, 36)
+        expect(pkt1.frame_result.rendered).to_equal(true)
+        expect(pkt1.budget_eval.all_ok).to_equal(true)
+        expect(pkt1.command_count).to_be_greater_than(2)
+
+        val idle_1 = host.dispatch_draw_ir_frame([], 0, 400, 0, 36)
+        expect(idle_1.budget_eval.should_suspend_idle).to_equal(false)
+        val idle_2 = host.dispatch_draw_ir_frame([], 0, 400, 0, 36)
+        expect(idle_2.budget_eval.should_suspend_idle).to_equal(true)
+        expect(idle_2.frame_result.draw_commands).to_equal(0)
+
+        val bg_phase = mobile_wasm_lifecycle_from_ios(IosScenePhase.Background)
+        val lc_bg = host.dispatch_lifecycle(bg_phase, 2000)
+        expect(lc_bg.handled).to_equal(true)
+        expect(host.suspended).to_equal(true)
+
+        val fg_phase = mobile_wasm_lifecycle_from_android(AndroidLifecycleEvent.OnResume)
+        val lc_fg = host.dispatch_lifecycle(fg_phase, 3000)
+        expect(lc_fg.handled).to_equal(true)
+        expect(host.suspended).to_equal(false)

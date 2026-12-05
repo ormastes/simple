@@ -2,33 +2,9 @@
 
 > This is the CI application of the orchestration model. It EXECUTES: each job launches a real host process and the receipt carries that process's real exit code and real stdout. A fresh nonce is minted per run and must appear in the job's output, so a receipt cannot be satisfied by fabricated text (research §13.4).
 
-<!-- sdn-diagram:id=pipeline_runner_spec.arch -->
-<details class="sdn-source">
-<summary>SDN source</summary>
-
-```sdn id=pipeline_runner_spec.arch hash=sha256:auto render=ascii
-@layout dag
-@direction LR
-
-pipeline_runner_spec -> std
-pipeline_runner_spec -> app
-```
-
-</details>
-
-<details class="sdn-ascii" open>
-<summary>Diagram</summary>
-
-```ascii generated-from=pipeline_runner_spec.arch hash=sha256:auto
-# run: simple md-diagram-update
-```
-
-</details>
-<!-- sdn-diagram:end -->
-
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -48,7 +24,7 @@ This is the CI application of the orchestration model. It EXECUTES: each job lau
 | Design | N/A |
 | Research | doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md |
 | Source | `test/02_integration/app/ci/pipeline_runner_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -59,20 +35,87 @@ code and real stdout. A fresh nonce is minted per run and must appear in the
 job's output, so a receipt cannot be satisfied by fabricated text (research
 §13.4).
 
-Every job here runs on the `native-process` lane, which is a host process with
-only the advertised process controls — NOT a container. The container lane is
-separately asserted to be refused as BLOCKED on this host rather than quietly
-downgraded to a process (research §4.1, ORCH-006).
+Process jobs run on the `native-process` lane, which is a host process with
+only the advertised process controls — NOT a container. A `native-container`
+job runs in a real rootless Podman container when the host lane probes
+available, and is otherwise refused as BLOCKED with the probe's reason — never
+quietly downgraded to a process (research §4.1, ORCH-006). The probe itself is
+checked against a direct Podman launch, so a false "unavailable" cannot hide
+behind a refusal that looks honest.
 
 ## Examples
 
-Three scenarios: a nonce round-trip, an upstream failure that stops its
-dependent while an independent job still runs, and a `native-container` job
-that is refused.
+A nonce round-trip, an upstream failure that stops its dependent while an
+independent job still runs, a `native-container` job that runs contained (or
+is refused on a host without the lane), and the probe-versus-launch oracle.
 
 ## Scenarios
 
 ### Simple CI runs a pipeline on this host
+
+#### deletes state after proven pre-execution failure but retains uncertain create state
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val pre_exec = RuntimeOperationV1(status: RUNTIME_STATUS_REJECTED,
+    operation: "create", command: runtime_command_empty(),
+    state: runtime_state_empty(), exit_code: -1, stdout: "", stderr: "",
+    reason: "intent-journal-write-failed")
+expect(container_runtime_state_requires_recovery(pre_exec)).to_equal(false)
+
+val uncertain = RuntimeOperationV1(status: RUNTIME_STATUS_REJECTED,
+    operation: "create", command: runtime_command_empty(),
+    state: runtime_state_empty(), exit_code: 125, stdout: "", stderr: "",
+    reason: "native-create-failed")
+expect(container_runtime_state_requires_recovery(uncertain)).to_equal(true)
+```
+
+</details>
+
+#### cleans temporary container runtime state and reports no stale path
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 27 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val state_dir = match secure_temp_dir("/tmp", "simpleorch-cleanup-spec-"):
+    case Ok(path): path
+    case Err(_): ""
+expect(state_dir.len()).to_be_greater_than(0)
+val receipt = JobReceiptV1(job_name: "boxed", attempt: 1,
+    runtime_class: "native-container", verdict: VERDICT_FAIL,
+    reason: "create failed", exit_code: -1, stdout: "",
+    node_boot_id: "boot-1", native_id: "",
+    provider_generation: 1, operation_id: "create-1",
+    runtime_state_dir: state_dir)
+val cleaned = cleanup_container_runtime_state(receipt, state_dir)
+expect(cleaned.verdict).to_equal(VERDICT_FAIL)
+expect(cleaned.reason).to_equal("create failed")
+expect(cleaned.runtime_state_dir).to_equal("")
+expect(file_exists(state_dir)).to_equal(false)
+
+val blocking_file = match secure_temp_dir("/tmp", "simpleorch-cleanup-fail-"):
+    case Ok(path): path
+    case Err(_): ""
+expect(file_write(blocking_file + "/regular", "owned")).to_equal(true)
+val retained = cleanup_container_runtime_state(receipt,
+    blocking_file + "/regular")
+expect(retained.verdict).to_equal(VERDICT_FAIL)
+expect(retained.reason).to_equal("create failed; runtime-state-cleanup-failed")
+expect(retained.runtime_state_dir).to_equal(blocking_file + "/regular")
+val final_cleanup = cleanup_container_runtime_state(retained, blocking_file)
+expect(final_cleanup.runtime_state_dir).to_equal("")
+```
+
+</details>
 
 #### runs every job in order and each receipt carries that run's fresh nonce
 
@@ -208,61 +251,124 @@ expect(run.verdict).to_equal(VERDICT_FAIL)
 
 </details>
 
-#### refuses a native-container job on this host instead of running it as a process
+#### runs a native-container job contained when the lane probes available, else refuses it
 
 - Probe the host container lane
 - Run a pipeline with one native-container job and one process job
-- Confirm the container job was refused, not executed
-   - Expected: b.verdict equals `VERDICT_BLOCKED`
    - Expected: b.runtime_class equals `native-container`
+- Available lane: confirm the job ran contained, passed and was destroyed
+   - Expected: b.verdict equals `VERDICT_PASS`
+   - Expected: b.attempt equals `1`
+   - Expected: b.exit_code equals `0`
+   - Expected: b.runtime_state_dir equals ``
+   - Expected: podman_container_exists_rc(b.native_id) equals `1`
+   - Expected: run.verdict equals `VERDICT_PASS`
+- Unavailable lane: confirm the job was refused with the probe's reason
+   - Expected: b.verdict equals `VERDICT_BLOCKED`
    - Expected: b.attempt equals `0`
    - Expected: b.exit_code equals `0`
    - Expected: b.stdout equals ``
-- Confirm the refusal states why, matching the host probe
    - Expected: b.reason equals `probe.reason`
+   - Expected: run.verdict equals `VERDICT_BLOCKED`
 - Confirm the independent process job still ran for real
    - Expected: plain.verdict equals `VERDICT_PASS`
-- Confirm a blocked job leaves the run un-green
-   - Expected: run.verdict equals `VERDICT_BLOCKED`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 30 lines folded for reproduction.
+Runnable source: 54 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 step("Probe the host container lane")
 val probe = probe_container_lane()
+val image = local_busybox_digest_ref()
+if probe.available and image == "":
+    pending("BLOCKED: container lane available but " + LOCAL_BUSYBOX +
+        " is not in local Podman storage; pre-pull it (this spec never pulls)")
+    return
 
 step("Run a pipeline with one native-container job and one process job")
 val nonce = "SIMPLEORCH-" + current_time_ms().to_text()
+val script = "test -f /run/.containerenv && echo " + nonce +
+    "-contained; touch /simpleorch-ro-probe 2>/dev/null || echo " + nonce + "-readonly; " +
+    "echo mem=$(cat /sys/fs/cgroup/memory.max) cpu=$(cat /sys/fs/cgroup/cpu.max)"
 var t: Dict<text, JobV1> = {}
-t["boxed"] = container_job("boxed")
+t["boxed"] = container_script_job("boxed",
+    if image != "" then image else "docker.io/library/busybox@sha256:" +
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    script)
 t["plain"] = shell_job("plain", "echo " + nonce + "-plain")
 val p = pipeline_from(node("boxed", "boxed", "", "") + node("plain", "plain", "", ""))
-val run = run_or_empty(p, t, "run-blocked")
-
-step("Confirm the container job was refused, not executed")
+val run_id = "run-ctr-" + current_time_ms().to_text()
+val run = run_or_empty(p, t, run_id)
 val b = receipt_for(run, "boxed")
-expect(b.verdict).to_equal(VERDICT_BLOCKED)
 expect(b.runtime_class).to_equal("native-container")
-expect(b.attempt).to_equal(0)
-expect(b.exit_code).to_equal(0)
-expect(b.stdout).to_equal("")
 
-step("Confirm the refusal states why, matching the host probe")
-expect(b.reason.len()).to_be_greater_than(0)
-expect(b.reason).to_equal(probe.reason)
+step("Available lane: confirm the job ran contained, passed and was destroyed")
+if probe.available:
+    expect(b.verdict).to_equal(VERDICT_PASS)
+    expect(b.attempt).to_equal(1)
+    expect(b.exit_code).to_equal(0)
+    expect(b.stdout).to_contain(nonce + "-contained")
+    expect(b.stdout).to_contain(nonce + "-readonly")
+    # 64Mi and 500m from the Job's limits, read back inside the cgroup.
+    expect(b.stdout).to_contain("mem=67108864 cpu=50000 100000")
+    expect(b.native_id.len()).to_be_greater_than(0)
+    expect(b.runtime_state_dir).to_equal("")
+    # Bound to the receipt's own native id: exit 1 is "no such container".
+    expect(podman_container_exists_rc(b.native_id)).to_equal(1)
+    expect(run.verdict).to_equal(VERDICT_PASS)
+
+step("Unavailable lane: confirm the job was refused with the probe's reason")
+if not probe.available:
+    expect(b.verdict).to_equal(VERDICT_BLOCKED)
+    expect(b.attempt).to_equal(0)
+    expect(b.exit_code).to_equal(0)
+    expect(b.stdout).to_equal("")
+    expect(b.reason.len()).to_be_greater_than(0)
+    expect(b.reason).to_equal(probe.reason)
+    expect(run.verdict).to_equal(VERDICT_BLOCKED)
 
 step("Confirm the independent process job still ran for real")
 val plain = receipt_for(run, "plain")
 expect(plain.verdict).to_equal(VERDICT_PASS)
 expect(plain.stdout).to_contain(nonce + "-plain")
+```
 
-step("Confirm a blocked job leaves the run un-green")
-expect(run.verdict).to_equal(VERDICT_BLOCKED)
+</details>
+
+#### never reports the lane unavailable when a rootless Podman launch succeeds
+
+- Probe the lane and launch a container directly
+- Confirm a successful launch implies an available rootless Podman lane
+   - Expected: probe.engine equals `ENGINE_PODMAN`
+   - Expected: probe.privilege equals `PRIVILEGE_ROOTLESS`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Probe the lane and launch a container directly")
+val probe = probe_container_lane()
+val image = local_busybox_digest_ref()
+var launched = false
+if image != "":
+    val r = process_run_timeout("podman", ["run", "--rm", "--pull=never",
+        image, "/bin/true"], 60000)
+    launched = r.2.to_i64() == 0
+
+step("Confirm a successful launch implies an available rootless Podman lane")
+expect(probe.reason.len()).to_be_greater_than(0)
+if launched:
+    expect(probe.available).to_be(true)
+    expect(probe.engine).to_equal(ENGINE_PODMAN)
+    expect(probe.privilege).to_equal(PRIVILEGE_ROOTLESS)
 ```
 
 </details>
@@ -373,8 +479,8 @@ if probe.engine == ENGINE_DOCKER:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -382,12 +488,7 @@ if probe.engine == ENGINE_DOCKER:
 
 ## Related Documentation
 
-- **Research:** [doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md](doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md)
+- **Research:** `doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md`
 
 
 </details>
-
-## Generation history
-
-Generated by `simple spipe-docgen` (Simple).
-Source SHA-256: `4ffd445bbb94e28014d4259ad5ea3041eb4c9917e350a63111d4d27d6ade1b60`

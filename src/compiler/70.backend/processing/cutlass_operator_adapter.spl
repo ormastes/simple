@@ -1,0 +1,154 @@
+"""CUTLASS AOT SM121 operator recognizer from ProcessingTileGemmIr (TL3-A / PL4).
+
+Matches `ProcessingTileGemmIr` + epilogue (`plain` vs `relu`) against the two
+qualified SM121 `f16 -> f32` CUTLASS SFFI AOT images recorded in
+`doc/03_plan/evidence/cutlass_aot_sffi_*_provider_build_2026-11-*.sdn`.
+Rejects unsupported dtypes, layouts, dimensions, targets, and split-K cleanly
+before any device submission.
+"""
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, processing_tile_gemm_validate
+}
+
+pub val CUTLASS_AOT_PROVIDER_GROUP: text = "tile_cutlass_aot"
+# @allow(primitive_api) reason: Matches SIMPLE_CUTLASS_MAX_DIMENSION_V1 in simple_cutlass_aot_v1.h.
+pub val CUTLASS_AOT_MAX_DIMENSION_V1: i64 = 32768
+
+pub val CUTLASS_PLAIN_ARTIFACT_NAME: text = "libsimple_cutlass_sm121_sffi_v1.so"
+pub val CUTLASS_PLAIN_ARTIFACT_SHA256: text = "032cadac60ec7bbf25b4c0f83bbf46d636bc2c7aadc1fe1d58aa48d6942a4d06"
+pub val CUTLASS_PLAIN_INSPECT_SYMBOL: text = "rt_tile_aot_gemm_inspect_v1"
+pub val CUTLASS_PLAIN_SUBMIT_SYMBOL: text = "rt_tile_aot_gemm_submit_v1"
+
+pub val CUTLASS_RELU_ARTIFACT_NAME: text = "libsimple_cutlass_sm121_sffi_relu_v1.so"
+pub val CUTLASS_RELU_ARTIFACT_SHA256: text = "f0041259b8c4c108e8b60f6cefbeec148b65ac749533d1c1f5e3e6edb08d2d26"
+pub val CUTLASS_RELU_INSPECT_SYMBOL: text = "rt_tile_aot_gemm_relu_inspect_v1"
+pub val CUTLASS_RELU_SUBMIT_SYMBOL: text = "rt_tile_aot_gemm_relu_submit_v1"
+
+# @allow(primitive_api) reason: Carries `split_k` boolean constraint matching CUTLASS AOT receipt contract.
+pub struct CutlassOperatorRequest:
+    ir: ProcessingTileGemmIr
+    input_dtype: text
+    accum_dtype: text
+    output_dtype: text
+    target_arch: text
+    split_k: bool
+
+# @allow(primitive_api) reason: Plain operator-match descriptor carrying qualified SM121 shape/stage/workspace facts.
+pub struct CutlassOperatorMatch:
+    matched: bool
+    reason: text
+    artifact_name: text
+    artifact_sha256: text
+    inspect_symbol: text
+    submit_symbol: text
+    target_arch: text
+    relu: bool
+    m: i64
+    n: i64
+    k: i64
+    threadblock_shape: [i64]
+    warp_shape: [i64]
+    stages: i64
+    workspace_bytes: i64
+    required_capabilities: [text]
+
+pub fn cutlass_default_request(ir: ProcessingTileGemmIr) -> CutlassOperatorRequest:
+    CutlassOperatorRequest(
+        ir: ir,
+        input_dtype: "f16",
+        accum_dtype: "f32",
+        output_dtype: "f32",
+        target_arch: "sm_121",
+        split_k: false
+    )
+
+pub fn cutlass_required_capabilities() -> [text]:
+    [
+        "tile.op.gemm",
+        "tile.dtype.f16f32",
+        "tile.layout.row_major",
+        "tile.route.cutlass_aot",
+        "tile.hw.sm121"
+    ]
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cutlass_admit_descriptor(d: BackendProviderDescriptor, expected_abi: i64, host_triple: text) -> text:
+    """Empty text = admitted through PL0; otherwise the SPL-PROVIDER-ABI-001 refusal."""
+    if d.group != CUTLASS_AOT_PROVIDER_GROUP:
+        return "SPL-PROVIDER-ABI-001: provider-not-selected: " + CUTLASS_AOT_PROVIDER_GROUP + ": descriptor group " + d.group
+    admit_backend_provider_abi(d, expected_abi, host_triple, cutlass_required_capabilities())
+
+fn _is_compact_row_major(ir: ProcessingTileGemmIr) -> bool:
+    if ir.left.offset != 0 or ir.right.offset != 0:
+        return false
+    if ir.left.column_stride != 1 or ir.right.column_stride != 1:
+        return false
+    if ir.left.row_stride != ir.left.cols or ir.right.row_stride != ir.right.cols:
+        return false
+    true
+
+pub fn cutlass_match_operator(req: CutlassOperatorRequest) -> Result<CutlassOperatorMatch, text>:
+    """Match a GEMM request against the qualified SM121 f16->f32 CUTLASS AOT images."""
+    val checked = processing_tile_gemm_validate(req.ir)
+    if not checked.valid:
+        return Err("cutlass-aot: " + checked.reason)
+    if req.input_dtype != "f16" or req.accum_dtype != "f32" or req.output_dtype != "f32":
+        return Err("cutlass-aot: unsupported-dtype: " + req.input_dtype + "->" + req.accum_dtype + "->" + req.output_dtype)
+    if req.target_arch != "sm_121":
+        return Err("cutlass-aot: unsupported-target-arch: " + req.target_arch)
+    if req.split_k:
+        return Err("cutlass-aot: unsupported-split-k")
+    if not _is_compact_row_major(req.ir):
+        return Err("cutlass-aot: unsupported-noncompact-layout")
+
+    val m = req.ir.left.rows
+    val k = req.ir.left.cols
+    val n = req.ir.right.cols
+    if m <= 0 or n <= 0 or k <= 0:
+        return Err("cutlass-aot: empty-gemm-extent")
+    if m > CUTLASS_AOT_MAX_DIMENSION_V1 or n > CUTLASS_AOT_MAX_DIMENSION_V1 or k > CUTLASS_AOT_MAX_DIMENSION_V1:
+        return Err("cutlass-aot: extent-exceeds-v1-limit")
+
+    val artifact_name = if req.ir.relu: CUTLASS_RELU_ARTIFACT_NAME else: CUTLASS_PLAIN_ARTIFACT_NAME
+    val artifact_sha = if req.ir.relu: CUTLASS_RELU_ARTIFACT_SHA256 else: CUTLASS_PLAIN_ARTIFACT_SHA256
+    val inspect_sym = if req.ir.relu: CUTLASS_RELU_INSPECT_SYMBOL else: CUTLASS_PLAIN_INSPECT_SYMBOL
+    val submit_sym = if req.ir.relu: CUTLASS_RELU_SUBMIT_SYMBOL else: CUTLASS_PLAIN_SUBMIT_SYMBOL
+
+    Ok(CutlassOperatorMatch(
+        matched: true,
+        reason: "ok",
+        artifact_name: artifact_name,
+        artifact_sha256: artifact_sha,
+        inspect_symbol: inspect_sym,
+        submit_symbol: submit_sym,
+        target_arch: req.target_arch,
+        relu: req.ir.relu,
+        m: m,
+        n: n,
+        k: k,
+        threadblock_shape: [64, 64, 32],
+        warp_shape: [8, 64, 32],
+        stages: 2,
+        workspace_bytes: 0,
+        required_capabilities: cutlass_required_capabilities()
+    ))
+
+pub fn cutlass_match_gemm_ir(ir: ProcessingTileGemmIr) -> Result<CutlassOperatorMatch, text>:
+    cutlass_match_operator(cutlass_default_request(ir))
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cutlass_match_with_admission(
+    req: CutlassOperatorRequest,
+    d: BackendProviderDescriptor,
+    expected_abi: i64,
+    host_triple: text
+) -> Result<CutlassOperatorMatch, text>:
+    """Fail-closed PL0 admission followed by SM121 CUTLASS operator matching."""
+    val refusal = cutlass_admit_descriptor(d, expected_abi, host_triple)
+    if refusal != "":
+        return Err(refusal)
+    cutlass_match_operator(req)

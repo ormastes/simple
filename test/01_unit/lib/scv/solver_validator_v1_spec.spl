@@ -1,0 +1,123 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use app.io.mod.{file_write}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.scv.solver_contract_v1.*
+use std.scv.solver_host_v1.{solver_builtin_ids_v1}
+use std.scv.solver_validator_v1.{ValidatorReceiptV1, solver_execute_validators_v1}
+use std.scv.solver_registered_host_v1.{solve_registered_validated_v1}
+
+val VALIDATOR_TEST_ROOT = "build/test-artifacts/scv-validator-host-v1"
+
+fn write_config_provider_fixtures_v1(policy_rev: text) -> (text, text, text, text):
+    dir_remove_all(VALIDATOR_TEST_ROOT)
+    expect(dir_create_all(VALIDATOR_TEST_ROOT + "/config")).to_equal(true)
+    expect(dir_create_all(VALIDATOR_TEST_ROOT + "/plugins/cfg/parser")).to_equal(true)
+    expect(dir_create_all(VALIDATOR_TEST_ROOT + "/plugins/cfg/model")).to_equal(true)
+    expect(dir_create_all(VALIDATOR_TEST_ROOT + "/plugins/cfg/solver")).to_equal(true)
+    val p_bytes = "cfg-parser-v1".bytes()
+    val m_bytes = "cfg-model-v1".bytes()
+    val s_bytes = "cfg-solver-v1".bytes()
+    val p_sha = sha256_u8_hex(p_bytes)
+    val m_sha = sha256_u8_hex(m_bytes)
+    val s_sha = sha256_u8_hex(s_bytes)
+    val p_man = "schema_version: 1\nprovider_id: \"scv.parser.sdn-strict.v1\"\ndomain: \"config.sdn\"\nrole: \"parser\"\nartifact_path: \"plugins/cfg/parser/p.bin\"\nartifact_sha256: \"{p_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val m_man = "schema_version: 1\nprovider_id: \"scv.model.scv-config-v1.v1\"\ndomain: \"config.sdn\"\nrole: \"model\"\nartifact_path: \"plugins/cfg/model/m.bin\"\nartifact_sha256: \"{m_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val s_man = "schema_version: 1\nprovider_id: \"scv.solver.scv-config-v1.v1\"\ndomain: \"config.sdn\"\nrole: \"solver\"\nartifact_path: \"plugins/cfg/solver/s.bin\"\nartifact_sha256: \"{s_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val lock = [
+        "schema_version: 1",
+        "providers |provider_id, domain, role, plugin_manifest, manifest_sha256, artifact_path, artifact_sha256, lock_digest, build_identity, abi_version, provider_schema, policy_revision, host_capability|",
+        "    \"scv.parser.sdn-strict.v1\", \"config.sdn\", \"parser\", \"plugins/cfg/parser/plugin.sdn\", \"{sha256_u8_hex(p_man.bytes())}\", \"plugins/cfg/parser/p.bin\", \"{p_sha}\", \"{p_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.model.scv-config-v1.v1\", \"config.sdn\", \"model\", \"plugins/cfg/model/plugin.sdn\", \"{sha256_u8_hex(m_man.bytes())}\", \"plugins/cfg/model/m.bin\", \"{m_sha}\", \"{m_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.solver.scv-config-v1.v1\", \"config.sdn\", \"solver\", \"plugins/cfg/solver/plugin.sdn\", \"{sha256_u8_hex(s_man.bytes())}\", \"plugins/cfg/solver/s.bin\", \"{s_sha}\", \"{s_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+    ].join("\n") + "\n"
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/parser/plugin.sdn", p_man)).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/model/plugin.sdn", m_man)).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/solver/plugin.sdn", s_man)).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/parser/p.bin", "cfg-parser-v1")).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/model/m.bin", "cfg-model-v1")).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/plugins/cfg/solver/s.bin", "cfg-solver-v1")).to_equal(true)
+    expect(file_write(VALIDATOR_TEST_ROOT + "/config/scv-providers.lock.sdn", lock)).to_equal(true)
+    (sha256_u8_hex(lock.bytes()), p_sha, m_sha, s_sha)
+
+fn make_validated_req_policy(domain: text, policy_rev: text, p_sha: text, m_sha: text, s_sha: text) -> (SolveRequestV1, SolverHostPolicyV1):
+    val binding = SolveBindingV1(
+        repository: "repo-A", namespace: "ns-A", domain: domain,
+        base_revision: "b1", left_revision: "l1", right_revision: "r1",
+        base_model_id: "bm", left_model_id: "lm", right_model_id: "rm",
+        expected_root: "bm", schema_revision: "scv-config-v1",
+        policy_revision: policy_rev, routing_revision: "route-1",
+        identity_map_revision: "id-1", parser_lock_digest: p_sha,
+        solver_lock_digest: s_sha, profile_digest: "prof-1",
+        configuration_digest: "cfg-1", operation_bundle_digest: "ops-1",
+        authorization_scope: "scope-1"
+    )
+    val ids = solver_builtin_ids_v1(domain)
+    val policy = SolverHostPolicyV1(
+        expected: binding,
+        parser: ParserProvider(provider_id: ids[0], lock_digest: p_sha),
+        model: DomainModelProvider(provider_id: ids[1], lock_digest: m_sha),
+        solver: SolverProvider(provider_id: ids[2], lock_digest: s_sha),
+        validators: [],
+        publisher: Publisher(provider_id: "unavailable", lock_digest: "")
+    )
+    (SolveRequestV1(request_id: "val-req-1", binding: binding, logical_work_budget: 10000000, memory_budget: 10000000, cancelled: false), policy)
+
+describe "SCVN-P04 domain validators and registered validated solve":
+    it "runs all domain check executors and catches real failures":
+        val (_, pol) = make_validated_req_policy("config.sdn", "policy-A", "p", "m", "s")
+        # 1. exact-byte-reconstruction fails on empty candidate
+        val empty_receipts = solver_execute_validators_v1("source.bytes", "", "base", pol)
+        expect(empty_receipts[0].check_id).to_equal("source.bytes:exact-byte-reconstruction")
+        expect(empty_receipts[0].passed).to_equal(false)
+
+        # 2. language-parse catches unbalanced Simple delimiters
+        val bad_simple = solver_execute_validators_v1("source.simple", "fn broken( -> i64:\n    1\n", "", pol)
+        expect(bad_simple[1].check_id).to_equal("source.simple:language-parse")
+        expect(bad_simple[1].passed).to_equal(false)
+
+        # 3. schema-identity-uniqueness catches duplicate column_uid in db.schema
+        val dup_schema = "schema_version: 1\ncolumns:\n    -\n        column_uid: \"col-1\"\n        name: \"a\"\n    -\n        column_uid: \"col-1\"\n        name: \"b\"\n"
+        val db_receipts = solver_execute_validators_v1("db.schema", dup_schema, "", pol)
+        expect(db_receipts[2].check_id).to_equal("db.schema:schema-identity-uniqueness")
+        expect(db_receipts[2].passed).to_equal(false)
+
+        # 4. causal-dependency-closure catches dangling dependency
+        val bad_causal = "schema_version: 1\nid: \"op-2\"\ndependencies = [\"missing:op-1\"]\n"
+        val causal_receipts = solver_execute_validators_v1("db.rows", bad_causal, "id: \"op-0\"\n", pol)
+        expect(causal_receipts[3].check_id).to_equal("db.rows:causal-dependency-closure")
+        expect(causal_receipts[3].passed).to_equal(false)
+
+        # 5. policy-invariants catches allow_secure_downgrade: true
+        val bad_pol_sdn = "schema_version: 1\nallow_secure_downgrade: true\n"
+        val pol_receipts = solver_execute_validators_v1("config.sdn", bad_pol_sdn, "", pol)
+        expect(pol_receipts[3].check_id).to_equal("config.sdn:policy-invariants")
+        expect(pol_receipts[3].passed).to_equal(false)
+
+    it "issues proposed + deterministic_result_key ONLY when provider lock and all validators pass":
+        val (lock_sha, p_sha, m_sha, s_sha) = write_config_provider_fixtures_v1("policy-A")
+        val (req, pol) = make_validated_req_policy("config.sdn", "policy-A", p_sha, m_sha, s_sha)
+        val valid_cfg = "schema_version: 1\nallow_secure_downgrade: false\n"
+
+        val ok_res = solve_registered_validated_v1(VALIDATOR_TEST_ROOT, lock_sha, req, pol, valid_cfg, valid_cfg, [], SdnStrictLimitsV1())
+        expect(ok_res.status).to_equal("proposed")
+        expect(ok_res.complete_proposal).to_equal(true)
+        expect(ok_res.validation_status).to_equal("validated")
+        expect(ok_res.deterministic_result_key.len()).to_equal(64)
+        expect(ok_res.required_checks.len()).to_equal(4)
+
+        # Wrong lock SHA-256 fails closed to needs_inputs
+        val bad_lock = solve_registered_validated_v1(VALIDATOR_TEST_ROOT, "0".repeat(64), req, pol, valid_cfg, valid_cfg, [], SdnStrictLimitsV1())
+        expect(bad_lock.status).to_equal("needs_inputs")
+        expect(bad_lock.complete_proposal).to_equal(false)
+        expect(bad_lock.deterministic_result_key).to_equal("")
+
+        # Failing policy invariant fails closed to conflicted
+        val bad_cfg = "schema_version: 1\nallow_secure_downgrade: true\n"
+        val bad_val = solve_registered_validated_v1(VALIDATOR_TEST_ROOT, lock_sha, req, pol, valid_cfg, bad_cfg, [], SdnStrictLimitsV1())
+        expect(bad_val.status).to_equal("conflicted")
+        expect(bad_val.complete_proposal).to_equal(false)
+        expect(bad_val.deterministic_result_key).to_equal("")
+
+        dir_remove_all(VALIDATOR_TEST_ROOT)

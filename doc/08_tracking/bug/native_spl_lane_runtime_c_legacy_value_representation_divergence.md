@@ -277,3 +277,11 @@ nm-verified mechanical checks stand as the current proof.
 **Status:** fix LANDED and verified in-tree by inspection + prior mechanical
 evidence; behavioural native-lane re-run still outstanding (environment-
 blocked on this host, two documented attempts).
+
+## Update 2026-11-29
+
+Re-verified on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- `src/app/compile/native.spl:499` compiles the modern core-C runtime set (`runtime_native.c`, `runtime_legacy_core.c`, + Lane B inputs + `runtime_socket_nonblock.c`, with `-DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1`); legacy `runtime.c` is absent from `rt_sources`.
+- `sh scripts/check/check-runtime-symbol-lane-divergence.shs` PASS (`runtime_symbols_scanned=1872`, `runtime_symbol_lane_divergence_baselined=146`, `runtime_symbol_lane_divergence_current=43`, `runtime_symbol_lane_divergence_new=0`, `runtime_symbol_lane_divergence_ok=true`).
+- `bin/simple run test/03_system/native/runtime_lane_value_representation.spl` -> `rc=42`; `bin/simple run test/03_system/native/native_lane_modern_runtime_representation.spl` -> `rc=42`.
+- `SIMPLE_LIB=src bin/simple compile --native -o /tmp/native_lane_test test/03_system/native/runtime_lane_value_representation.spl` fails in the Rust seed (`area: [PatternMatch]` requires interpreter) before Lane C runtime linking; Stage3 native behavioral re-run remains pending a Stage3-capable binary. Status stays `fix-implemented-verification-pending`.

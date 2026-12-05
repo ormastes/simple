@@ -7,18 +7,19 @@
 # Helpers from cli_ops.spl
 use app.io.cli_ops (env_set, _cli_eprint, _cli_dir_create_impl, _cli_file_write_impl, _cli_file_copy_impl, _cli_process_run, _cli_shell, _cli_shell_bool, _cli_file_exists_impl, _cli_file_read_impl, _cli_driver_binary)
 use app.io.env_ops (env_get)
-use app.io._CliCompile.compile_targets.{compile_vhdl, compile_cuda, compile_opencl, compile_c_backend, compile_simpleos}
+use app.io._CliCompile.compile_targets.{compile_simpleos}
 
 # Pure Simple compiler driver (use desugared static methods for interpreter compatibility)
-use compiler.driver.driver (compiler_driver_create, compiler_driver_run_compile, aot_file, aot_c_file, aot_cuda_file, aot_opencl_file, aot_vhdl_file, compile_to_smf)
-use lazy compiler.driver.driver_api (aot_native_file_with_backend, aot_native_project_with_backend)
+use compiler.driver.driver (compiler_driver_create, compiler_driver_run_compile, aot_file, compile_to_smf)
 use lazy compiler.backend.linker.lib_smf_writer (LibSmfBuilder)
 use lazy app.compile.native (compile_native_source)
 use compiler.driver.driver_types (CompileOptions, CompileMode, CompileResult, OutputFormat)
 use compiler.common.driver_core_types (driver_core_compile_options_default, compileoptions_normalize_mir_optimization)
 use app.io.aspect_params_env.{aspect_params_from_env}
 use compiler.driver.driver_xray_policy.{xray_trace_instrumentation_enabled, xray_sdn_trace_instrumentation}
-use std.platform.{host_os, host_arch}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_portable_mir_backend_v1, driver_portable_mir_output_extension_v1}
+use std.io_runtime.{host_os, host_arch}
 use compiler.mir_opt.mir_opt_integration (mir_optimization_inventory_lines)
 use std.common.convert.{try_parse_int}
 use app.io._CliCompile.compile_llvm_ir_facade.{
@@ -39,6 +40,41 @@ fn _cli_compile_default_stem(path_text: text) -> text:
         base.substring(0, dot)
     else:
         base
+
+fn _cli_non_host_canonical_backend_v1(backend: text, emit_c: bool) -> text:
+    if emit_c and backend == "auto":
+        return "c"
+    match backend:
+        case "c" | "cpp" | "ccodegen": "c"
+        case "cuda" | "ptx": "cuda"
+        case "hip" | "hip-cpp" | "rocm": "hip"
+        case "opencl" | "opencl-c" | "opencl-spirv" | "cl": "opencl"
+        case "vulkan" | "spirv": "vulkan"
+        case "vhdl": "vhdl"
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "lua": "lua"
+        case "lean": "lean"
+        case "metal": "metal"
+        case "tla": "tla"
+        case _: ""
+
+fn _cli_non_host_default_output_v1(source_file: text, canonical_backend: text, output_file: text) -> text:
+    if output_file != "":
+        return output_file
+    val ext = match canonical_backend:
+        case "c": ".cpp"
+        case "cuda": ".ptx"
+        case "hip": ".hip"
+        case "opencl": ".cl"
+        case "vulkan": ".spvasm"
+        case "vhdl": ".vhd"
+        case "wasm": ".wat"
+        case "lua": ".lua"
+        case "lean": ".lean"
+        case "metal": ".metal"
+        case "tla": ".tla"
+        case _: ".out"
+    source_file.replace(".spl", ext)
 
 fn cli_native_default_opt_level() -> i64:
     3
@@ -116,7 +152,7 @@ pub fn cli_compile_pure_simple_mode_text(output_format: text) -> text:
     ""
 
 # Pure Simple compiler implementation (no Rust SFFI dependency)
-fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false) -> i64:
+fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "") -> i64:
     var out = output_file
     if out == "":
         # Default output based on format
@@ -167,22 +203,30 @@ fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: 
     options.opt_level = opt_level
     if backend != "" and backend != "auto":
         options.backend = backend
+    options.backend_plugin_path = backend_plugin_path
     if debug_trace_level != "":
         options.debug_trace_level = debug_trace_level
     options.coverage_enabled = coverage_enabled
     options.xray_enabled = xray_enabled
     options.nogc_require_strict = nogc_require_strict
     options.cli_mode_text = cli_compile_pure_simple_mode_text(output_format)
-    if xray_enabled and native_target != "":
-        # native_target is passed only by cli_compile_xray_native.
-        options.native_target = native_target
+    val old_native_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val effective_target = cli_compile_effective_target_v1(xray_enabled, native_target, old_native_target)
+    if effective_target != "":
+        options.native_target = effective_target
     options.mcdc_mode_text = mcdc_mode_text
     options.mcdc_owner_bytes = mcdc_owner_bytes
     options.mcdc_global_bytes = mcdc_global_bytes
     options = compileoptions_normalize_mir_optimization(options)
 
+    if effective_target != "" and not env_set("SIMPLE_NATIVE_BUILD_TARGET", effective_target):
+        _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_TARGET={effective_target}")
+        return 1
+
     val driver = compiler_driver_create(options)
     val result = compiler_driver_run_compile(driver)
+    if effective_target != "":
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
 
     match result:
         case CompileResult.Success(_):
@@ -248,17 +292,23 @@ fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: 
         return "{prefix} is not supported for C output or driver packaging"
     if target.starts_with("baremetal-") or target.contains("simpleos") or _cli_is_wasm_target(target):
         return "{prefix} is not supported for target '{target}'"
-    # LLVM and native XRay sleds are admitted for Linux and Darwin x86_64/AArch64 triples.
+    # LLVM and native XRay sleds are admitted for Linux, Darwin, and 64-bit Windows x86_64/AArch64 triples.
     val darwin_xray_target = (target.starts_with("aarch64-apple-darwin") or
         target.starts_with("arm64-apple-darwin") or
         target.starts_with("aarch64-apple-macosx") or
         target.starts_with("arm64-apple-macosx") or
         target.starts_with("x86_64-apple-darwin") or
         target.starts_with("x86_64-apple-macosx"))
-    if target != "" and not target.contains("-linux") and not darwin_xray_target:
-        return "{prefix} is not supported for target '{target}' (Linux and Darwin triples only)"
+    val lower_target = target.trim().lower()
+    val win64_xray_target = ((lower_target.starts_with("x86_64-") or lower_target.starts_with("amd64-") or
+        lower_target.starts_with("aarch64-") or lower_target.starts_with("arm64-")) and
+        (lower_target.contains("-windows") or lower_target.contains("-mingw")))
+    if target != "" and not target.contains("-linux") and not darwin_xray_target and not win64_xray_target:
+        return "{prefix} is not supported for target '{target}' (Linux, Darwin, and 64-bit Windows triples only)"
     if darwin_xray_target and backend == "native":
         return "{prefix} with backend 'native' is supported on Linux ELF only; use --backend=llvm for Darwin target '{target}'"
+    if win64_xray_target and backend == "native":
+        return "{prefix} with backend 'native' is supported on Linux ELF only; use --backend=llvm for Windows target '{target}'"
     val native_backend = (backend == "" or backend == "auto" or backend == "llvm" or backend == "llvm-lib" or
         backend == "llvmlib" or backend == "native" or backend == "cranelift")
     if not native_backend:
@@ -272,19 +322,27 @@ fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: 
 # `--native --backend=native --xray`: the pure-Simple native backend reads
 # its codegen target from SIMPLE_NATIVE_BUILD_TARGET (backend_helpers), and
 # an empty one selects the stub emitter. Export the explicit --target, or the
-# Linux host triple, for this compile only (same save/restore as the
+# host triple, for this compile only (same save/restore as the
 # --target route below).
 fn cli_xray_native_target(target: text) -> text:
     if target != "":
         return target
     val raw_arch = host_arch()
-    val arch = if raw_arch == "arm64": "aarch64" else: raw_arch
+    val arch = if raw_arch == "arm64": "aarch64" elif raw_arch == "amd64": "x86_64" else: raw_arch
     val os_name = host_os()
     if os_name == "linux":
         return "{arch}-unknown-linux-gnu"
     if os_name == "macos" or os_name == "darwin":
         return "{arch}-apple-darwin"
+    if os_name == "windows" and (arch == "x86_64" or arch == "aarch64"):
+        return "{arch}-pc-windows-gnu"
     ""
+
+fn cli_compile_effective_target_v1(xray_enabled: bool, native_target: text, env_target: text) -> text:
+    val resolved = if native_target != "": native_target else: env_target
+    if xray_enabled:
+        return cli_xray_native_target(resolved)
+    resolved
 
 fn cli_compile_xray_native(source_file: text, out: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, target: text, nogc_require_strict: bool = false) -> i64:
     val native_target = cli_xray_native_target(target)
@@ -346,6 +404,7 @@ pub fn cli_compile(args: [text]) -> i64:
     var emit: text = "elf"
     var output_format: text = ""
     var backend: text = "auto"
+    var backend_plugin_path: text = ""
     var verbose: bool = false
     var release: bool = false
     var use_lto: bool = false
@@ -362,6 +421,7 @@ pub fn cli_compile(args: [text]) -> i64:
     var profile_explicit = false
     var requested_profile = ""
     var release_explicit = false
+    var debug_explicit = false
     var debug_trace_level: text = ""
     var coverage_enabled: bool = false
     var xray_enabled: bool = false
@@ -389,6 +449,7 @@ pub fn cli_compile(args: [text]) -> i64:
             print "  --format=<fmt>        Output: native, smf, self-contained (sc), both"
             print "  --native              Compile to native binary via C codegen + gcc"
             print "  --backend=<backend>   Backend: auto, cranelift, llvm, vhdl, c, cuda, vulkan (default: auto)"
+            print "  --backend-plugin <path>  Load the selected backend's portable MIR provider"
             print "  --emit-vulkan-spirv-assembly <path>  Emit Vulkan SPIR-V assembly"
             print "  --driver-mode=<mode>  Driver packaging mode: dynamic emits .lsm"
             print "  --emit-c              Emit C++20 source code (C backend)"
@@ -460,6 +521,18 @@ pub fn cli_compile(args: [text]) -> i64:
             else:
                 _cli_eprint("Error: --backend requires an argument")
                 return 1
+        elif arg == "--backend-plugin" or arg.starts_with("--backend-plugin="):
+            if arg == "--backend-plugin":
+                i = i + 1
+                if i >= args.len() or args[i].starts_with("-"):
+                    _cli_eprint("Error: --backend-plugin requires a non-empty path")
+                    return 1
+                backend_plugin_path = args[i]
+            else:
+                backend_plugin_path = arg.substring("--backend-plugin=".len())
+            if backend_plugin_path.trim() == "":
+                _cli_eprint("Error: --backend-plugin requires a non-empty path")
+                return 1
         elif arg.starts_with("--emit-vulkan-spirv-assembly="):
             vulkan_assembly_output = arg.substring("--emit-vulkan-spirv-assembly=".len())
             if vulkan_assembly_output == "":
@@ -498,6 +571,7 @@ pub fn cli_compile(args: [text]) -> i64:
         elif arg == "--debug" or arg == "-g":
             release = false
             profile = "dev"
+            debug_explicit = true
             env_set("SIMPLE_DEBUG_INFO_LEVEL", "full")
         elif arg == "--release-optimized":
             release_optimized = true
@@ -720,6 +794,29 @@ pub fn cli_compile(args: [text]) -> i64:
             _cli_eprint("Error: {xray_error}{xray_origin}")
             return 1
 
+    if backend_plugin_path != "":
+        val configured = if emit_c and backend == "auto": "c" else: backend
+        val portable_backend = driver_portable_mir_backend_v1(configured)
+        if portable_backend == "" or driver_mode != "" or
+                (output_format != "" and output_format != "native") or (emit_c and portable_backend != "c"):
+            _cli_eprint("Error: compile --backend-plugin requires a supported portable MIR output backend")
+            return 1
+        if xray_enabled:
+            _cli_eprint("Error: portable MIR source output does not support --xray")
+            return 1
+        if mcdc_route_requested:
+            cli_reject_unsupported_mcdc_route("portable MIR source output", mcdc_mode_text)
+            return 1
+        if vulkan_assembly_output != "":
+            output_file = vulkan_assembly_output
+        if output_file == "":
+            _cli_dir_create_impl("build/native", true)
+            val extension = driver_portable_mir_output_extension_v1(portable_backend)
+            output_file = "build/native/{_cli_compile_default_stem(source_file)}{extension}"
+        return cli_compile_pure_simple(source_file, output_file, "native", portable_backend, verbose, release,
+            low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, backend_plugin_path)
+
     if driver_mode != "":
         if mcdc_route_requested:
             cli_reject_unsupported_mcdc_route("dynamic driver packaging", mcdc_mode_text)
@@ -729,24 +826,6 @@ pub fn cli_compile(args: [text]) -> i64:
             _cli_eprint("Supported driver modes: dynamic")
             return 1
         return cli_compile_dynamic_driver_library(source_file, output_file, backend, verbose, release, low_memory)
-
-    if backend == "vhdl":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the VHDL backend", mcdc_mode_text)
-            return 1
-        return compile_vhdl(source_file, output_file, verbose)
-
-    if backend == "cuda" or backend == "ptx":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the CUDA backend", mcdc_mode_text)
-            return 1
-        return compile_cuda(source_file, output_file, verbose)
-
-    if backend == "opencl" or backend == "opencl-c" or backend == "opencl-spirv" or backend == "cl":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the OpenCL backend", mcdc_mode_text)
-            return 1
-        return compile_opencl(source_file, output_file, verbose)
 
     if backend == "vulkan" or backend == "spirv":
         if mcdc_route_requested:
@@ -759,17 +838,22 @@ pub fn cli_compile(args: [text]) -> i64:
             vulkan_output = source_file.replace(".spl", ".spvasm")
         return cli_compile_pure_simple(source_file, vulkan_output, "vulkan", "vulkan", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes)
 
-    if backend == "c" or backend == "cpp" or backend == "ccodegen" or emit_c:
+    val non_host_backend = _cli_non_host_canonical_backend_v1(backend, emit_c)
+    if non_host_backend != "":
         if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the C backend", mcdc_mode_text)
+            cli_reject_unsupported_mcdc_route("the {non_host_backend} backend", mcdc_mode_text)
             return 1
-        return compile_c_backend(source_file, output_file, verbose)
+        val out = _cli_non_host_default_output_v1(source_file, non_host_backend, output_file)
+        return cli_compile_pure_simple(source_file, out, "native", non_host_backend, verbose, release, low_memory,
+            opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "")
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
     if backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib" or emit == "native":
         if not optimization_requested:
-            opt_level = cli_native_default_opt_level()
-            if not profile_explicit:
+            if not debug_explicit:
+                opt_level = cli_native_default_opt_level()
+            if not profile_explicit and not release_explicit and not xray_enabled and not debug_explicit:
                 release = true
                 profile = "prod"
         var out = output_file
@@ -780,7 +864,8 @@ pub fn cli_compile(args: [text]) -> i64:
             mcdc_owner_bytes > 0 or mcdc_global_bytes > 0):
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
-            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict)
+            val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
+            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict)
         return compile_native_source(source_file, out, verbose, "", false, backend, release, opt_level, use_lto, march_target)
 
     if target.starts_with("baremetal-"):

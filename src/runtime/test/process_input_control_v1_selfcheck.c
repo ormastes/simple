@@ -40,7 +40,13 @@ static void preenable_fork(pid_t child,int64_t generation,const char* root,int h
     assert(waitpid(attacker,&status,0)==attacker&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
 }
 int main(void){
-    alarm(15);char root[]="/tmp/simple-input-barrier-XXXXXX";assert(mkdtemp(root));
+    alarm(15);
+    char root[4096];
+    const char *temp_root = getenv("TMPDIR");
+    if (!temp_root || !*temp_root) temp_root = "/tmp";
+    int length = snprintf(root, sizeof(root), "%s/simple-input-barrier-XXXXXX", temp_root);
+    assert(length > 0 && (size_t)length < sizeof(root));
+    assert(mkdtemp(root));
     int64_t generation=rt_process_stream_reserve_v2();assert(generation>0);
     assert(rt_process_stream_bind_v2(generation,root,strlen(root),id,64)==0);
     int input,output,directory;

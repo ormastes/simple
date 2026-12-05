@@ -1,0 +1,53 @@
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_i64_args_id, thread_join_by_id}
+
+extern fn rt_io_tcp_bind(addr: text) -> i64
+extern fn rt_io_tcp_local_addr(fd: i64) -> text?
+extern fn rt_io_tcp_accept(fd: i64) -> i64
+extern fn rt_io_tcp_connect(addr: text) -> i64
+extern fn rt_io_tcp_read_line(fd: i64) -> text?
+extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
+extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
+extern fn rt_io_tcp_close(fd: i64) -> bool
+
+fn server_worker(listen_fd: i64, iters: i64) -> i64:
+    val cfd = rt_io_tcp_accept(listen_fd)
+    if cfd < 0:
+        return -1
+    rt_io_tcp_set_nodelay(cfd, true)
+    var i = 0
+    var total = 0
+    while i < iters:
+        val line = rt_io_tcp_read_line(cfd) ?? ""
+        if line.byte_len() == 0:
+            break
+        val w = rt_io_tcp_write_text(cfd, line)
+        total = total + w
+        i = i + 1
+    rt_io_tcp_close(cfd)
+    total
+
+fn make_line128() -> text:
+    var p = "0123456789abcdef"
+    while p.byte_len() < 127:
+        p = p + p
+    p.slice(0, 127) + "\n"
+
+fn main():
+    val iters = 500
+    val lfd = rt_io_tcp_bind("127.0.0.1:0")
+    val addr = rt_io_tcp_local_addr(lfd) ?? ""
+    val h = thread_spawn_with_i64_args_id(lfd, iters, \a, b: server_worker(a, b))
+    val cfd = rt_io_tcp_connect(addr)
+    rt_io_tcp_set_nodelay(cfd, true)
+    val msg = make_line128()
+    var acc = 0
+    var i = 0
+    while i < iters:
+        val _w = rt_io_tcp_write_text(cfd, msg)
+        val reply = rt_io_tcp_read_line(cfd) ?? ""
+        acc = acc + reply.byte_len()
+        i = i + 1
+    rt_io_tcp_close(cfd)
+    val _srv = thread_join_by_id(h) ?? 0
+    rt_io_tcp_close(lfd)
+    print "tcp_echo={acc}"

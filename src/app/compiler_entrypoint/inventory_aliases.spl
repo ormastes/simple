@@ -1,7 +1,9 @@
 # Git lists directory aliases as leaf entries. Expand their checkout-owned
 # physical Git namespace into logical compiler identities before admission.
 # No recursive filesystem walk and no live-source fallback from a snapshot.
-use app.io.mod.{dir_exists, process_run_bounded, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io_runtime.{dir_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_entry_present,
     path_identity_contains, path_identity_same}
 use std.scv.core.{scv_worktree_path_safe}
@@ -26,7 +28,7 @@ fn _compiler_alias_reserved_owner_v1(owner_relative: text) -> bool:
         owner_relative == ".simple" or owner_relative.starts_with(".simple/") or
         owner_relative == ".git" or owner_relative.starts_with(".git/"))
 
-pub fn compiler_alias_git_paths_checked_v1(root: text, scopes: [text]) -> Result<[CompilerAliasGitPathV1], text>:
+fn _compiler_alias_git_paths_checked_v1(root: text, scopes: [text], aliases_only: bool) -> Result<[CompilerAliasGitPathV1], text>:
     var literal: [text] = []
     for scope in scopes:
         if not scv_worktree_path_safe(scope):
@@ -49,23 +51,32 @@ pub fn compiler_alias_git_paths_checked_v1(root: text, scopes: [text]) -> Result
         var link = false
         val untracked = separator < 0
         if not untracked:
-            val fields = line[:separator].split(" ")
             val entry_path = line[separator + 1:]
-            if fields.len() != 3 or fields[2] != "0":
-                return Err("git ls-files: malformed stage entry '{line[:separator]}' for '{entry_path}'")
-            if fields[0] == "160000": continue
-            if fields[0] != "100644" and fields[0] != "100755" and fields[0] != "120000":
-                return Err("git ls-files: unsupported mode '{fields[0]}' for '{entry_path}'")
-            link = fields[0] == "120000"
+            val metadata = line[:separator]
+            val space = metadata.index_of(" ")
+            if space < 0 or space >= separator - 2 or not metadata.ends_with(" 0") or
+                    metadata.substring(space + 1, separator - 2).contains(" "):
+                return Err("git ls-files: malformed stage entry '{metadata}' for '{entry_path}'")
+            val mode = metadata[:space]
+            if mode == "160000": continue
+            if mode != "100644" and mode != "100755" and mode != "120000":
+                return Err("git ls-files: unsupported mode '{mode}' for '{entry_path}'")
+            link = mode == "120000"
             path = entry_path
         if not scv_worktree_path_safe(path):
             return Err("scv_worktree_path_safe: unsafe listed path '{path}'")
         if path.starts_with("\"") or path.contains("\r") or path.contains("\t"):
             return Err("git ls-files: invalid quoted or control path '{path}'")
+        # Stage-zero tracked names are unique and excluded from --others.
+        # Validate them above before retaining only possible aliases.
+        if aliases_only and not link and not untracked: continue
         if not seen.has(path):
             seen[path] = true
             result.push(CompilerAliasGitPathV1(path, link, untracked))
     Ok(result)
+
+pub fn compiler_alias_git_paths_checked_v1(root: text, scopes: [text]) -> Result<[CompilerAliasGitPathV1], text>:
+    _compiler_alias_git_paths_checked_v1(root, scopes, false)
 
 fn compiler_alias_git_paths_v1(root: text, scopes: [text]) -> [CompilerAliasGitPathV1]?:
     match compiler_alias_git_paths_checked_v1(root, scopes):
@@ -100,7 +111,7 @@ pub fn compiler_inventory_aliases_checked_v1(root: text, scopes: [text]) -> Resu
     val base = compile_source_inventory_plain_checkout_v1(checkout.path)
     if base == "":
         return Err("plain_checkout: invalid normalized checkout root '{checkout.path}'")
-    val listed_entries: [CompilerAliasGitPathV1] = match compiler_alias_git_paths_checked_v1(base, scopes):
+    val listed_entries: [CompilerAliasGitPathV1] = match _compiler_alias_git_paths_checked_v1(base, scopes, true):
         case Ok(value): value
         case Err(err): return Err(err)
     var paths: [text] = []
@@ -110,7 +121,6 @@ pub fn compiler_inventory_aliases_checked_v1(root: text, scopes: [text]) -> Resu
     # Keep explicit array and element owners until the compact-form regression passes.
     for entry_value in listed_entries:
         val entry: CompilerAliasGitPathV1 = entry_value
-        if not entry.link and not entry.untracked: continue
         val alias = base + "/" + entry.path
         if not entry.link and not dir_exists(alias): continue
         val present = match compiler_alias_present_checked_v1(base, entry.path):

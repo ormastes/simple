@@ -1,7 +1,7 @@
 # SMF `EnumDef` serializes variant NAMES only — arity, types, field names and discriminants are dropped
 
 - **Filed:** 2026-08-21
-- **Status:** OPEN — recorded, deliberately NOT implemented in this lane
+- **Status:** fix-implemented-verification-pending (2026-12-03 re-verified, writer spec 3/3; close blocked by `check-bug-close-evidence.shs`, which needs a distinct prevention spec) — fixed by b5821b5daa2; reader path deleted with monomorphization; see last section
 - **Severity:** medium (silent metadata loss across a module boundary)
 - **Area:** `src/compiler/80.driver/smf_serialization.spl`,
   `src/compiler/40.mono/monomorphize/deferred_deserialize.spl`,
@@ -141,3 +141,45 @@ untouched; needs to be picked up by a lane that owns 80.driver, as one change.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 deliberately NOT implemented in the filing lane; four properties pinned at parser/MIR boundaries. Owner: SMF wire-format lane.
+## Closure 2026-11-30 (lane p3-x1, work/p3-x1-20261129) — stale
+
+- **Fixed long ago, record not updated.** `b5821b5daa2` (2026-08-21) landed the
+  whole atomic change this record asks for: `EnumDef` gained the trailing,
+  defaulted payload/discriminant/attribute fields (still present,
+  `src/compiler/10.frontend/ast.spl:46-62`), `serialize_enum_placeholder` writes
+  enum record v2 behind the `ENV2` marker (`src/compiler/80.driver/smf_serialization.spl:177`),
+  and `deserialize_enum_def` refused v1 records. Its "Resolution" section was
+  lost from this file by a later tree restore.
+- **The reader no longer exists.** `200a05f5bc8` (2026-10-31, "delete
+  monomorphization") removed `src/compiler/40.mono` including
+  `deferred_deserialize.spl` and the round-trip spec. At tip
+  `git grep serialize_enum_placeholder` finds only its definition and the
+  `80.driver/__init__.spl:97` export — no caller, no reader. There is no SMF
+  enum boundary left that could drop metadata.
+- **Pin:** `test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl`
+  asserts the `ENV2` marker and that the payload record is exactly 119 bytes
+  longer than a names-only one (a names-only writer gives 0), plus field
+  names / discriminant `7` / closure flags in the bytes.
+  `C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl`
+  -> `Results: 3 total, 3 passed, 0 failed`.
+- Follow-ons listed in the lost Resolution (population at `partition.spl:126`,
+  `deferred_subst`, GTPL header check) all lived in the deleted `40.mono` and
+  are moot. The surviving `serialize_*_placeholder` writers have zero callers;
+  whether to delete them is left to the SMF owner.
+
+## Status 2026-11-30
+
+Kept at `fix-implemented-verification-pending`, not `closed`: `check-bug-close-evidence.shs` requires a reproducer AND a distinct prevention spec. The writer pin `test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl` is the only live spec; the original `smf_enum_def_round_trip_spec.spl` was deleted with the reader (`200a05f5bc8`). Close once a second spec (e.g. a reader round-trip when an SMF enum reader returns) exists.
+
+## Verification 2026-12-03 (p3-fix-pending-verify)
+
+On seed `simple-local-20261203-lazyjit.exe`, sha256 `cf0d2f04421ae6088d54378551e643f22d52d13f455df31e9601652521557c03` (seed-rev `ba442333446`), release/1.0.0 `db894161b67`, Windows x86_64,
+`test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl` reports
+`outcome=OK executed=3 passed=3 failed=0`. The fix commits b5821b5daa2,
+bf705eb8cf4 and 51ab012a461 are all ancestors of the release tip.
+
+The status stays `fix-implemented-verification-pending`. The fix holds, but
+the close gate still needs a second, distinct existing `_spec.spl`:
+- `smf_enums_spec.spl` covers the Platform/Arch/compression enums, not `EnumDef`.
+- The earlier `close_evidence ... prevention=src/compiler/80.driver/smf_serialization.spl`
+  is not a spec, so the gate rejects it.

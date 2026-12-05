@@ -98,7 +98,7 @@ while [ "${bootstrap_argc}" -gt 0 ]; do
     --backend|--output|--bootstrap-receipt|--produce-stage3-receipt|--produce-managed-receipt|\
     --strategy|--resume-stage3-from-admitted|--resume-stage4-from-admitted|\
     --resume-managed-from-admitted|\
-    --mode|--diagnostic-root|--diagnostic-child-compiler|--target|--jobs|--jobs-memory-policy|\
+    --mode|--diagnostic-root|--diagnostic-child-compiler|--target|--arch|--jobs|--jobs-memory-policy|\
     --progress-interval|--invalidate-cache|--refresh-stage2-source-cache|\
     --compile-mode|--win-config|--simulate-host)
       bootstrap_value_missing=1
@@ -377,7 +377,7 @@ if [ "${SIMPLE_BOOTSTRAP_STRATEGY_SUPERVISED:-0}" != 1 ]; then
       --resume-managed-from-admitted=*|--diagnostic-sweep)
         bootstrap_strategy_bypass=1
         ;;
-      --target=simpleos-*|--target=freebsd-*) bootstrap_strategy_bypass=1 ;;
+      --target=simpleos-*|--target=freebsd-*|--arch=*) bootstrap_strategy_bypass=1 ;;
     esac
   done
   if [ "${bootstrap_strategy_wants_seed}" -eq 0 ] && [ "${bootstrap_strategy_bypass}" -eq 0 ]; then
@@ -666,7 +666,9 @@ Options:
                      build, clearing only its selected phase entry caches
   --deploy           Copy the resulting/compiler artifact into bin/simple when supported
   --release          Deploy, then run the release-blocking whole test suite
-  --target=<triple>  Target platform (freebsd-x86_64 or simpleos-x86_64)
+  --target=<triple>  Target platform (freebsd-x86_64 or simpleos-<arch>)
+  --arch=<triple>    SimpleOS multi-arch dispatch alias (x86_64, i686/x86_32,
+                     aarch64/arm64, armv7/arm32, riscv64, riscv32)
   --verbose          Accepted for compatibility
   --jobs=<n|full|half|min|auto>
                      Native build workers (default: all detected available CPUs)
@@ -702,6 +704,7 @@ build_mcp=1
 no_deploy_mcp=0
 force_deploy_mcp=0
 target=""
+arch_arg=""
 verbose=0
 jobs=""
 jobs_memory_policy=auto
@@ -738,6 +741,10 @@ progress_interval="${SIMPLE_BOOTSTRAP_PROGRESS_INTERVAL:-30}"
 execution_profile="${SIMPLE_BOOTSTRAP_EXECUTION_PROFILE:-incremental}"
 bootstrap_strategy="${SIMPLE_BOOTSTRAP_STRATEGY:-normal}"
 bootstrap_mode="${SIMPLE_BOOTSTRAP_MODE:-dynload}"
+bootstrap_mode_explicit=0
+if [ -n "${SIMPLE_BOOTSTRAP_MODE:-}" ]; then
+  bootstrap_mode_explicit=1
+fi
 # Post-mono MIR-to-object batching requests for the Stage 3 and Stage 4
 # native-builds (doc/05_design/compiler/perf/per_module_stream_to_object_v1.md):
 # Whole-program HIR/type-check and mono still precede this work. The compiler
@@ -798,6 +805,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --target=*)
       target=${1#*=}
+      ;;
+    --arch=*)
+      arch_arg=${1#*=}
       ;;
     --jobs-memory-policy=*)
       jobs_memory_policy=${1#*=}
@@ -906,6 +916,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --mode=*)
       bootstrap_mode=${1#*=}
+      bootstrap_mode_explicit=1
       if [ -z "${bootstrap_mode}" ]; then
         bootstrap_mode=dynload
       fi
@@ -955,6 +966,35 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 # -- argv-parse end
+normalize_target() {
+  case "${1-}" in
+    x86_64|simpleos-x86_64|x86_64-simpleos|x86_64-unknown-simpleos) echo "simpleos-x86_64" ;;
+    x86_32|i686|simpleos-x86_32|simpleos-i686|i686-simpleos|x86_32-simpleos|i686-unknown-simpleos) echo "simpleos-i686" ;;
+    arm64|aarch64|simpleos-arm64|simpleos-aarch64|arm64-simpleos|aarch64-simpleos|aarch64-unknown-simpleos) echo "simpleos-aarch64" ;;
+    arm32|armv7|simpleos-arm32|simpleos-armv7|arm32-simpleos|armv7-simpleos|armv7-unknown-simpleos) echo "simpleos-armv7" ;;
+    riscv64|riscv64gc|simpleos-riscv64|riscv64-simpleos|riscv64gc-simpleos|riscv64gc-unknown-simpleos) echo "simpleos-riscv64" ;;
+    riscv32|riscv32imac|simpleos-riscv32|riscv32-simpleos|riscv32imac-simpleos|riscv32imac-unknown-simpleos) echo "simpleos-riscv32" ;;
+    *) echo "${1-}" ;;
+  esac
+}
+
+if [ -n "${arch_arg}" ]; then
+  if [ -n "${target}" ]; then
+    echo "error: --arch='${arch_arg}' cannot be combined with --target='${target}'" >&2
+    exit 2
+  fi
+  arch_norm=$(normalize_target "${arch_arg}")
+  case "${arch_norm}" in
+    simpleos-*) ;;
+    *)
+      echo "error: unsupported target for --arch: '${arch_arg}' (expected x86_64, i686/x86_32, aarch64/arm64, armv7/arm32, riscv64, or riscv32)" >&2
+      exit 2
+      ;;
+  esac
+  target="${arch_norm}"
+fi
+
+target=$(normalize_target "${target}")
 case "${SIMPLE_BOOTSTRAP_STAGE4C_DYNSMF:-0}" in
   0|1) ;;
   *) echo "error: SIMPLE_BOOTSTRAP_STAGE4C_DYNSMF must be 0 or 1 (got '${SIMPLE_BOOTSTRAP_STAGE4C_DYNSMF}')" >&2; exit 64 ;;
@@ -982,9 +1022,17 @@ fi
 
 . "${bootstrap_entry_dir}/bootstrap-build-jobs-policy.shs"
 bootstrap_startup_jobs_policy_validate "${jobs_memory_policy}" "${jobs}" || exit 1
-if [ "${jobs_memory_policy}" != auto ] && { [ -n "${resume_stage3_output}" ] || [ -n "${resume_stage4_output}" ] || [ "${target}" = simpleos-x86_64 ] || [ "${target}" = x86_64-simpleos ]; }; then
-  echo 'error: --jobs-memory-policy=explicit-count applies to canonical local startup, not target delegation or admitted-stage resume' >&2
-  exit 1
+if [ "${jobs_memory_policy}" != auto ]; then
+  case "${target}" in
+    simpleos-*|*-simpleos)
+      echo 'error: --jobs-memory-policy=explicit-count applies to canonical local startup, not target delegation or admitted-stage resume' >&2
+      exit 1
+      ;;
+  esac
+  if [ -n "${resume_stage3_output}" ] || [ -n "${resume_stage4_output}" ]; then
+    echo 'error: --jobs-memory-policy=explicit-count applies to canonical local startup, not target delegation or admitted-stage resume' >&2
+    exit 1
+  fi
 fi
 if [ -n "${refresh_stage2_source_cache}" ]; then
   [ "${stop_after_stage2}" -eq 1 ] && [ "${full_bootstrap}" -eq 1 ] &&
@@ -1004,7 +1052,7 @@ if [ "${stop_after_stage2}" -eq 1 ]; then
     exit 1
   }
   case "${target}" in
-    simpleos-x86_64)
+    simpleos-*|*-simpleos)
       echo "error: --stop-after-stage2 is unavailable for the SimpleOS target lane" >&2
       exit 1
       ;;
@@ -1091,8 +1139,10 @@ if [ "${path_check}" -eq 1 ]; then
     exit 2
   fi
   set -- --path-check --phase="${pc_shared_phase}" --compile-mode="${compile_mode}" --win-config="${win_config}"
-  if [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; then
+  if [ "${bootstrap_mode_explicit}" -eq 1 ] && { [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; }; then
     set -- "$@" --p4-link-mode="${bootstrap_mode}"
+  else
+    set -- "$@" --p4-link-mode=one-binary
   fi
   if [ -n "${target}" ]; then
     set -- "$@" --target="${target}"
@@ -1105,7 +1155,7 @@ if [ "${path_check}" -eq 1 ]; then
       "${pc_plat}" "${pc_cpu}" "${pc_wcfg}" "${compile_mode}"
     printf 'PATH_ACTION|script=bootstrap-from-scratch.sh|platform=%s|cpu=%s|win_config=%s|phase=init|step=skip-phase1-phase2|compile_mode=%s|link_mode=dynlib|xray=0|release=0|status=ALIVE\n' \
       "${pc_plat}" "${pc_cpu}" "${pc_wcfg}" "${compile_mode}"
-    pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.sh" "$@") || exit $?
+    pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.shs" "$@") || exit $?
     printf '%s\n' "${pc_sub_out}"
     pc_sub_cnt=$(printf '%s\n' "${pc_sub_out}" | awk '/^PATH_ACTION\|/ { n++ } END { print n + 0 }')
     pc_total=$((pc_sub_cnt + 2))
@@ -1127,7 +1177,7 @@ if [ "${path_check}" -eq 1 ]; then
       "${pc_plat}" "${pc_cpu}" "${pc_target}"
     exit 0
   fi
-  pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.sh" "$@") || exit $?
+  pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.shs" "$@") || exit $?
   printf '%s\n' "${pc_sub_out}"
   pc_sub_cnt=$(printf '%s\n' "${pc_sub_out}" | awk '/^PATH_ACTION\|/ { n++ } END { print n + 0 }')
   pc_total=$((pc_sub_cnt + 2))
@@ -1197,6 +1247,12 @@ elif [ "${stop_after_stage2}" -eq 1 ] &&
   bootstrap_stage2_parent_authority=${BOOTSTRAP_STAGE2_PARENT_AUTHORITY}
   bootstrap_stage2_parent_runtime=${BOOTSTRAP_STAGE2_PARENT_RUNTIME_PATH:-}
   bootstrap_reason=stage2-trust-root-refresh
+elif case "${target}" in simpleos-*|*-simpleos) true ;; *) false ;; esac; then
+  # SimpleOS cross-target lanes delegate to src/os/port/bootstrap_cross.spl
+  # rather than the 4-stage host self-host planner.
+  bootstrap_stage2_trust_root=1
+  bootstrap_stage2_parent_authority=simpleos-cross-target-dispatch
+  bootstrap_reason=simpleos-cross-target
 elif [ -z "${bootstrap_receipt_path}" ] || [ ! -f "${bootstrap_receipt_path}" ]; then
   # The named command must be one that PLANS a receipt, never one that starts a
   # stage, and must list every flag the planner requires. The old wording named
@@ -1862,15 +1918,6 @@ if [ -n "${progress_log}" ]; then
   bootstrap_progress_pid=$!
 fi
 
-normalize_target() {
-  case "${1-}" in
-    simpleos-x86_64|x86_64-simpleos) echo "simpleos-x86_64" ;;
-    *) echo "${1-}" ;;
-  esac
-}
-
-target=$(normalize_target "${target}")
-
 # ===========================================================================
 # Platform detection — <arch>-<vendor>-<os>-<abi> target triple
 # ===========================================================================
@@ -1896,8 +1943,36 @@ if [ "${target}" = "freebsd-x86_64" ] && [ "${host_os}" != "FreeBSD" ]; then
 fi
 
 # SimpleOS target-lane dispatch (host-driven bootstrap to staged guest artifacts)
-if [ "${target}" = "simpleos-x86_64" ]; then
-  simpleos_args="--target=simpleos-x86_64 --build-dir=${output_dir}"
+simpleos_cross_target=""
+simpleos_guest_lane=""
+case "${target}" in
+  simpleos-x86_64)
+    simpleos_cross_target="simpleos-x86_64"
+    simpleos_guest_lane="x86_64-simpleos"
+    ;;
+  simpleos-i686)
+    simpleos_cross_target="i686-simpleos"
+    simpleos_guest_lane="i686-simpleos"
+    ;;
+  simpleos-aarch64)
+    simpleos_cross_target="aarch64-simpleos"
+    simpleos_guest_lane="aarch64-simpleos"
+    ;;
+  simpleos-armv7)
+    simpleos_cross_target="armv7-simpleos"
+    simpleos_guest_lane="armv7-simpleos"
+    ;;
+  simpleos-riscv64)
+    simpleos_cross_target="riscv64gc-simpleos"
+    simpleos_guest_lane="riscv64gc-simpleos"
+    ;;
+  simpleos-riscv32)
+    simpleos_cross_target="riscv32imac-simpleos"
+    simpleos_guest_lane="riscv32imac-simpleos"
+    ;;
+esac
+if [ -n "${simpleos_cross_target}" ]; then
+  simpleos_args="--target=${simpleos_cross_target} --build-dir=${output_dir}"
   if [ "${verbose}" -eq 1 ]; then
     simpleos_args="${simpleos_args} --verbose"
   fi
@@ -1907,8 +1982,8 @@ if [ "${target}" = "simpleos-x86_64" ]; then
   if [ "${deploy}" -eq 1 ]; then
     simpleos_args="${simpleos_args} --package"
   fi
-  echo "Bootstrap target lane: simpleos-x86_64"
-  echo "  guest lane: x86_64-simpleos"
+  echo "Bootstrap target lane: ${target}"
+  echo "  guest lane: ${simpleos_guest_lane}"
   exec "${repo_root}/bin/simple" run src/os/port/bootstrap_cross.spl -- ${simpleos_args}
 fi
 
@@ -3607,11 +3682,11 @@ bootstrap_run_shared_phase3_phase4() {
     shared_phase="p3"
     final_stage="stage3"
   fi
-  shared_p4_lmode_arg="--p4-link-mode=dynload"
-  if [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; then
+  shared_p4_lmode_arg="--p4-link-mode=one-binary"
+  if [ "${bootstrap_mode_explicit}" -eq 1 ] && { [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; }; then
     shared_p4_lmode_arg="--p4-link-mode=${bootstrap_mode}"
   fi
-  shared_builder="${SIMPLE_SHARED_PHASE34_BUILDER:-${repo_root}/scripts/bootstrap/build-phase3-phase4.sh}"
+  shared_builder="${SIMPLE_SHARED_PHASE34_BUILDER:-${repo_root}/scripts/bootstrap/build-phase3-phase4.shs}"
   echo "Skipping Phase 1 (Cargo seed) & Phase 2 (seed->Stage2): reusing existing Phase 3+ compiler:"
   echo "  compiler: ${detected_p3_bin}"
   echo "  runtime:  ${detected_runtime_dir}"
@@ -6352,6 +6427,15 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       echo "error: Stage 2 compiler tests exited 0 but wrote no verification summary" >&2
       stage2_tests_status=95
     fi
+    stage2_tests_raw_status=${stage2_tests_status}
+    stage2_tests_diagnostic_hold=0
+    if [ -n "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST:-}" ] && [ "${stage2_tests_status}" -eq 0 ]; then
+      . "${repo_root}/scripts/bootstrap/phase-c-backend-commands.shs"
+      if bootstrap_phase_c_is_publication_hold "${stage2_tests_status}" "${stage2_tests_summary}"; then
+        stage2_tests_diagnostic_hold=1
+        stage2_tests_status=95
+      fi
+    fi
     # The canonical publisher replays source/tool ownership and real test evidence.
     if [ "${stage2_tests_status}" -eq 0 ]; then
       sh "${repo_root}/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --publish \
@@ -6362,24 +6446,42 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     if [ "${stage2_tests_status}" -ne 0 ]; then
       {
         echo "schema=simple-bootstrap-stage2-compiler-tests-v1"
-        echo "status=rejected"
-        echo "reason=stage2-compiler-tests-failed"
+        if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+          echo "status=held"
+          echo "reason=monitored-single-unit-diagnostic-not-admitted"
+          echo "admission_hold_status=95"
+        else
+          echo "status=rejected"
+          echo "reason=stage2-compiler-tests-failed"
+        fi
         echo "candidate=${stage2_admitted_absolute}"
         echo "candidate_sha256=${stage2_tests_sha}"
         echo "strategy=${stage2_tests_strategy}"
-        echo "verification_status=${stage2_tests_status}"
+        if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+          echo "verification_status=${stage2_tests_raw_status}"
+        else
+          echo "verification_status=${stage2_tests_status}"
+        fi
         echo "verification_summary=${stage2_tests_summary}"
         echo "verification_log=${stage2_tests_log}"
       } >"${stage2_tests_rejection}"
       chmod 400 "${stage2_tests_rejection}"
-      echo "error: Stage 2 compiler tests failed (status=${stage2_tests_status})" >&2
+      if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+        echo "diagnostic hold: Stage 2 matrix completed, but monitored single-unit execution is not formal admission (status=95, matrix_status=${stage2_tests_raw_status})" >&2
+      else
+        echo "error: Stage 2 compiler tests failed (status=${stage2_tests_status})" >&2
+      fi
       echo "       summary:   ${stage2_tests_summary}" >&2
       echo "       log:       ${stage2_tests_log}" >&2
       echo "       rejection: ${stage2_tests_rejection}" >&2
       echo "       The Stage 2 admission receipt, parent receipts and runtime" >&2
       echo "       capsule were published before these tests ran and remain on" >&2
       echo "       disk; do NOT resume Stage 3 from this output until the" >&2
-      echo "       failure above is understood." >&2
+      if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+        echo "       diagnostic hold has been reviewed and normal admission restored." >&2
+      else
+        echo "       failure above is understood." >&2
+      fi
       exit 1
     fi
     echo "bootstrap-policy: stage2-compiler-tests=${stage2_tests_evidence}"

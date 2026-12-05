@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** BLOCKED 2026-11-11 (lane p3-ne20, confirming lane ne1 same-day) — no qemu-system-arm on this host; grant re-recorded verbatim below
+**Status:** fix-implemented-verification-pending
 **Acceptance criteria:** AC-4 through AC-7, AC-14
 
 ## Diagnostic result
@@ -93,3 +93,14 @@ hashes per this doc's unblock condition. Lane evidence:
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **BLOCKED (confirmed)** — No qemu-system-arm on this Windows lane host (ne1/ne20 both measured `which qemu-system-arm` empty); no newer nonce-correlated ARM32 transcript exists on this tip. Grant to the ARM32 SimpleOS execution lane stands; no change.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `examples/09_embedded/simple_os/arch/arm32/fs_exec_entry.spl`: removed duplicate `rt_sosix_collector_nonce_echo` + `guest-entry` block.
+  - `scripts/check/check-arm32-qemu-real-exec-markers.shs`: replaced unavailable `rg -F` with `grep -F`.
+  - `scripts/check/check-arm32-user-lifecycle-contract.shs`: aligned `mrs r1, spsr` check with `exception_vectors.s`.
+- **Host verification:** `check-arm32-qemu-real-exec-markers.shs`, `check-arm32-user-lifecycle-contract.shs`, `check-sosix-qemu-matrix.shs --self-test`, and `check-multiarch-qemu-nonce-lineage-contract.shs` PASS.
+- **Pending:** live QEMU execution on host with `qemu-system-arm`.

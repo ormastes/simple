@@ -30,6 +30,12 @@ DEFAULT_ROOTS = ("src/compiler", "src/app", "src/lib")
 # exercised on hosts without /usr/bin/time (the metrics file is simply absent
 # there and read_metrics falls back to zeros).
 TIME_BIN = Path(os.environ.get("SIMPLE_CHECK_TIME_BIN", "/usr/bin/time"))
+# Production memory ceiling per checker process tree (KiB), on by default:
+# a 4-worker failed-only retry once peaked at 40,646,272 KiB with no ceiling
+# (doc/08_tracking/bug/executable_checker_failed_only_retry_peak_rss_2026-08-02.md).
+# 8 GiB per tree bounds the default 4-worker run to 32 GiB aggregate;
+# --max-rss-kib 0 still disables it explicitly.
+DEFAULT_MAX_RSS_KIB = 8 * 1024 * 1024
 
 
 def sha256_file(path: Path) -> str:
@@ -324,8 +330,8 @@ def main() -> int:
     parser.add_argument(
         "--max-rss-kib",
         type=int,
-        default=0,
-        help="kill a checker batch whose process tree exceeds this RSS (KiB); 0 disables the ceiling",
+        default=DEFAULT_MAX_RSS_KIB,
+        help="kill a checker batch whose process tree exceeds this RSS (KiB; default 8 GiB); 0 disables the ceiling",
     )
     parser.add_argument(
         "--rss-interval-s",

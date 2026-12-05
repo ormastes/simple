@@ -1,9 +1,8 @@
 # Windows Docker process-only request admission
 
-Status: NOT_RUN. Authored manual mirror of
-`test/03_system/app/orchestrator/feature/windows_docker_process_contract_spec.spl`.
-Admitted SPipe/docgen/sspec-maintain execution remains outstanding; this is not a
-generated pass report. Fixtures are synthetic and never start Docker.
+Status: **PASS (24/24, Rust bootstrap seed interpreter)**. Executed mirror of
+`test/03_system/app/orchestrator/feature/windows_docker_process_contract_spec.spl`
+on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; admitted SPipe/docgen/sspec-maintain execution remains outstanding and fixtures are synthetic without starting Docker. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 Requirements: REQ-WDP-001, REQ-WDP-002, REQ-WDP-003, REQ-WDP-005, REQ-WDP-006.
 

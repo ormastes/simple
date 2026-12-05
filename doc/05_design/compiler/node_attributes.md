@@ -188,3 +188,12 @@ The first landing is documentation only. Executable SSpec scenarios and generate
 manuals are implementation deliverables; this PR adds no placeholder passing
 tests and claims no generated manual. Runtime admission, exact output/test counts,
 coverage, core/MCP smoke and performance remain required before full completion.
+
+## Consolidated async and immutable design (2026-11-29)
+
+Continue with the [consolidated specification](node_attributes_master_arch_design_plan_2026-11-29.md)
+for live/revision/frozen views, async producer registration, boundary-safe
+readiness, and the retained acceptance inventory. The canonical V2 owner and
+frozen V1 compatibility rules above still apply. See the
+[release execution plan](../../03_plan/compiler/data/node_attributes_release_bootstrap_2026-11-29.md)
+for open decisions and execution gates; this update claims no runtime PASS.

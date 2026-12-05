@@ -1,0 +1,156 @@
+# Shared ratchet helpers for the GPU-offload perf SSpecs
+# (test/05_perf/{graphics_2d,browser,gui}/gpu_offload_*_perf_spec.spl).
+#
+# A perf row is the permille of a GPU lane's steady-state per-frame median
+# over the software lane's per-frame median, measured in the SAME process on
+# the SAME scene through the SAME calls: every lane, software included, uses
+# the readback API and the engine lifetime the product uses
+# (`read_pixels_with_source()`, one retained engine where the product retains
+# one). A lane that skips the checksum or re-creates its engine is not a
+# comparison. Same-process ratios cancel most shared-box load; absolute
+# milliseconds would flake. Budgets live in BUDGETS_PATH and may only go
+# down (policy in that file's header).
+#
+# Ratios depend on the execution engine: under the interpreter (plain
+# `simple test`) host-side Draw IR/layout dominates and software is ~100x
+# slower than under the JIT (`SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`). So
+# every row is keyed by engine: `<lane>_permille` (interpreter) and
+# `<lane>_jit_permille` (JIT). A row measured under one engine never judges
+# a run under the other.
+
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.sosix.time.{sosix_time_now_unix_micros}
+
+extern fn rt_is_jit_runtime() -> bool
+extern fn rt_is_interpreter_runtime() -> bool
+
+val GPU_OFFLOAD_PERF_BUDGETS_PATH = "test/05_perf/gui/gpu_offload_perf_budgets.sdn"
+
+fn gpu_perf_now_us() -> i64:
+    sosix_time_now_unix_micros()
+
+fn gpu_perf_budget_permille(key: text) -> i64:
+    """The committed ratchet for `key`, or -1 when the file or row is missing
+    (callers fail closed on -1: a missing budget is never a pass)."""
+    if not file_exists(GPU_OFFLOAD_PERF_BUDGETS_PATH):
+        return -1
+    for line in file_read(GPU_OFFLOAD_PERF_BUDGETS_PATH).split("\n"):
+        val row = line.trim()
+        if row.starts_with(key + ":"):
+            val value = row.replace(key + ":", "").split("#")[0].trim()
+            return value.parse_i64() ?? -1
+    -1
+
+fn gpu_perf_engine() -> text:
+    """`jit`, `interp`, or `native` (AOT / unknown: no budget rows exist)."""
+    val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    if jit:
+        return "jit"
+    val interp = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
+    if interp:
+        return "interp"
+    "native"
+
+fn gpu_perf_budget_key(key: text) -> text:
+    """`<lane>_permille` (interp), `<lane>_jit_permille` (jit), or "" when the
+    engine has no measured rows (never judged against another engine's rows)."""
+    val engine = gpu_perf_engine()
+    if engine == "interp":
+        return key
+    if engine == "jit" and key.ends_with("_permille"):
+        return key.slice(0, key.byte_len() - 9) + "_jit_permille"
+    ""
+
+fn gpu_perf_median(samples: [i64]) -> i64:
+    if samples.len() == 0:
+        return 0
+    val sorted = samples.sorted()
+    sorted[sorted.len() / 2]
+
+fn gpu_perf_ratio_permille(gpu_us: i64, software_us: i64) -> i64:
+    val denom = if software_us > 0: software_us else: 1
+    (gpu_us * 1000) / denom
+
+fn gpu_perf_count_mismatches(a: [u32], b: [u32]) -> i64:
+    """Pixels that differ. A length mismatch counts every pixel of the longer
+    frame as wrong, so a short or empty frame can never sum to a pass."""
+    if a.len() != b.len():
+        return if a.len() > b.len(): a.len() else: b.len()
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+fn gpu_perf_verdict(key: text, permille: i64) -> text:
+    """"" when `permille` is within the committed ratchet, else the reason."""
+    val row = gpu_perf_budget_key(key)
+    if row == "":
+        return "engine-not-measured:" + gpu_perf_engine() + ":" + key
+    val budget = gpu_perf_budget_permille(row)
+    if budget <= 0:
+        return "budget-missing:" + row
+    if permille > budget:
+        return "over-budget:" + row + "=" + permille.to_string() + ">" + budget.to_string()
+    ""
+
+fn gpu_perf_budget_mode_of(raw: text) -> text:
+    """`ratio` (default, unset or empty) or the raw value; judged by
+    `gpu_perf_judge`, which rejects anything but `ratio` and `absolute`."""
+    if raw == "":
+        return "ratio"
+    raw
+
+fn gpu_perf_budget_mode() -> text:
+    """Mode selected by SIMPLE_GPU_PERF_BUDGET=ratio|absolute (default ratio:
+    absolute rows `<lane>_abs_us` exist only for some lanes, and a missing row
+    fails closed, so an absolute default would fail every lane without one)."""
+    gpu_perf_budget_mode_of(env_get("SIMPLE_GPU_PERF_BUDGET") ?? "")
+
+fn gpu_perf_judge(mode: text, key: text, permille: i64, gpu_us: i64) -> text:
+    """"" when the lane is within budget under `mode`, else the reason.
+    `ratio` judges `permille` against `<lane>_permille`; `absolute` judges the
+    GPU lane's per-frame `gpu_us` against `<lane>_abs_us`. Any other mode is
+    an error string, never a fallback."""
+    if mode == "ratio":
+        return gpu_perf_verdict(key, permille)
+    if mode != "absolute":
+        return "bad-budget-mode:" + mode
+    val ratio_row = gpu_perf_budget_key(key)
+    if ratio_row == "":
+        return "engine-not-measured:" + gpu_perf_engine() + ":" + key
+    val row = ratio_row.slice(0, ratio_row.byte_len() - 9) + "_abs_us"
+    val budget = gpu_perf_budget_permille(row)
+    if budget <= 0:
+        return "budget-missing:" + row
+    if gpu_us > budget:
+        return "over-budget:" + row + "=" + gpu_us.to_string() + ">" + budget.to_string()
+    ""
+
+fn gpu_perf_lane_verdict(lane: text, rendered: text, first_source: text, device_frames: i64, frames: i64) -> text:
+    """`exercised`, or `not exercised (<reason>)`, for one (scene, lane) cell.
+
+    A cell that names a GPU lane is a result for that lane only when the
+    engine stayed on it and every timed frame was read back from the device.
+    A fallback to the CPU (device or context creation failed) is not a
+    slower GPU result: it is no GPU result. `software` and `auto` name no
+    device and are always `exercised`. A first frame from the CPU mirror
+    is flagged, because its time is then not the lane's first frame."""
+    if lane == "software" or lane == "auto":
+        return "exercised"
+    if rendered != lane:
+        return "not exercised (" + lane + " requested, rendered on " + rendered + ")"
+    if frames <= 0 or device_frames != frames:
+        return "not exercised (" + lane + ": " + device_frames.to_string() + " of " + frames.to_string() + " timed frames read back from the device)"
+    if first_source != "device_readback":
+        return "exercised (first frame " + first_source + ": first_ms is not a " + lane + " first frame)"
+    "exercised"
+
+export GPU_OFFLOAD_PERF_BUDGETS_PATH
+export gpu_perf_now_us, gpu_perf_budget_permille, gpu_perf_median
+export gpu_perf_engine, gpu_perf_budget_key
+export gpu_perf_ratio_permille, gpu_perf_count_mismatches, gpu_perf_verdict
+export gpu_perf_lane_verdict
+export gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_budget_mode_of

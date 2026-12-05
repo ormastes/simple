@@ -205,6 +205,72 @@ describe "Tiny TUI reusable frame buffer":
         expect(scratch.row_text(0)).to_start_with("01234")
         expect(scratch.row_text(0)).to_not_contain("5")
 
+    it "limits glyph reads to the effective viewport and preserves clipped offsets":
+        # @req REQ-UI-SLIM-007
+        step("place a caption across both viewport edges with two wholly invisible captions")
+        var scene = TinyGuiState.bounded(3)
+        val root = TinyHandle.invalid()
+        expect(scene.add(root, TINY_COMPONENT_TEXT, TinyRect(x: -2, y: 0, width: 40, height: 1), "01ABCD2345678901234567890123456789012345678").code).to_equal(TINY_OK)
+        expect(scene.add(root, TINY_COMPONENT_TEXT, TinyRect(x: 0, y: 3, width: 1000, height: 1), "vertically hidden caption").code).to_equal(TINY_OK)
+        expect(scene.add(root, TINY_COMPONENT_TEXT, TinyRect(x: 5, y: 1, width: 1000, height: 1), "horizontally hidden caption").code).to_equal(TINY_OK)
+        scene.focused_index = 0
+        var scratch = TinyCellBuffer.with_capacity(8)
+        val viewport = TinyRect(x: 0, y: 0, width: 4, height: 2)
+
+        step("render into a reused cell buffer and read the exact visible glyphs")
+        tiny_tui_glyph_read_reset()
+        tiny_cell_buffer_alloc_reset()
+        expect(tiny_tui_render_into(scene, viewport, scratch).code).to_equal(TINY_OK)
+        expect(scratch.row_text(0)).to_equal("ABCD")
+        expect(scratch.cells[0].attributes).to_equal(1)
+        expect(scratch.row_text(1)).to_equal("    ")
+
+        step("Verify: four glyph reads with no buffer allocation and no hidden glyph work")
+        # @capture(bit_table): effective clip glyph-read and backing-store counters
+        expect(tiny_tui_glyph_read_count()).to_equal(4)
+        expect(tiny_cell_buffer_alloc_count()).to_equal(0)
+
+    it "preserves the existing text accessor positions at both clip edges":
+        # @req REQ-UI-SLIM-007
+        # Scalar conformance is independently specified as a failing contract in #13567.
+        step("place a caption with a multibyte skipped prefix across the viewport")
+        val caption = "가0é한AB2345678901234567890123456789012345678"
+        var scene = TinyGuiState.bounded(1)
+        expect(scene.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT, TinyRect(x: -2, y: 0, width: 40, height: 1), caption).code).to_equal(TINY_OK)
+        tiny_tui_glyph_read_reset()
+        val screen = tiny_tui_render(scene, 4, 1)
+
+        step("Verify: exact previous accessor positions and four visible reads")
+        expect(screen.glyph_at(0, 0)).to_equal(caption.char_at(2))
+        expect(screen.glyph_at(1, 0)).to_equal(caption.char_at(3))
+        expect(screen.glyph_at(2, 0)).to_equal(caption.char_at(4))
+        expect(screen.glyph_at(3, 0)).to_equal(caption.char_at(5))
+        expect(tiny_tui_glyph_read_count()).to_equal(4)
+
+    it "preserves the existing caption end behavior after left clipping":
+        # @req REQ-UI-SLIM-007
+        # Compare the actual accessor's sentinel policy without conflating it
+        # with the separately tracked out-of-range contract in #13567.
+        val caption = "Hi"
+        var original = TinyGuiState.bounded(1)
+        expect(original.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT, TinyRect(x: 0, y: 0, width: 10, height: 1), caption).code).to_equal(TINY_OK)
+        val reference = tiny_tui_render(original, 10, 1)
+        step("clip the short caption entirely before the first visible column")
+        var scene = TinyGuiState.bounded(1)
+        expect(scene.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT, TinyRect(x: -3, y: 0, width: 10, height: 1), caption).code).to_equal(TINY_OK)
+        tiny_tui_glyph_read_reset()
+        val screen = tiny_tui_render(scene, 4, 1)
+
+        step("Verify: the clipped cells match the corresponding unclipped cells and stop or stay bounded")
+        expect(screen.glyph_at(0, 0)).to_equal(reference.glyph_at(3, 0))
+        expect(screen.glyph_at(1, 0)).to_equal(reference.glyph_at(4, 0))
+        expect(screen.glyph_at(2, 0)).to_equal(reference.glyph_at(5, 0))
+        expect(screen.glyph_at(3, 0)).to_equal(reference.glyph_at(6, 0))
+        if caption.char_at(3) == "":
+            expect(tiny_tui_glyph_read_count()).to_equal(1)
+        else:
+            expect(tiny_tui_glyph_read_count()).to_equal(4)
+
     it "reports an explicit capacity receipt instead of growing the reused buffer":
         # @req REQ-UI-SLIM-007
         step("render a viewport larger than the reused buffer capacity")

@@ -9,6 +9,7 @@
 # AttrId compiler.ast#4 source_span: i64 required -> direct expr_get_span (default)
 
 use compiler.core.ast.{expr_get_span}
+use compiler.common.data.node_lifecycle_contracts.{NotInitNodeV1, NodeRegionHandleV1, NodeRegionTableV1}
 
 @node_tree("compiler.ast")
 class BinaryExprView:
@@ -22,31 +23,22 @@ impl BinaryExprView:
 # Sparse attribute `inferred_type` (AttrId compiler.ast#1): an entry is absent,
 # an explicit None, or a value. Absence is never reported as None.
 class BinaryExprInferredTypeStore:
-    present: Dict<i64, bool>
-    values: Dict<i64, text>
+    values: Dict<i64, text?>
 
 impl BinaryExprInferredTypeStore:
     static fn create() -> BinaryExprInferredTypeStore:
-        BinaryExprInferredTypeStore(present: {}, values: {})
+        BinaryExprInferredTypeStore(values: {})
 
     me set(node: i64, value: text?):
-        match value:
-            case Some(v):
-                self.present[node] = true
-                self.values[node] = v
-            case None:
-                self.present[node] = false
-                self.values.remove(node)
+        self.values[node] = value
 
     fn get(node: i64) -> Result<text?, text>:
-        if not self.present.contains_key(node):
+        if not self.values.contains_key(node):
             return Err("absent: no inferred_type entry for node " + node.to_text())
-        if self.present[node]:
-            return Ok(Some(self.values[node]))
-        Ok(None)
+        Ok(self.values[node])
 
     fn len() -> i64:
-        self.present.len()
+        self.values.len()
 
 # Sparse attribute `left` (AttrId compiler.ast#2): a hash side table keyed
 # by node id. A missing entry is absent and reads fail closed, never as zero.
@@ -98,3 +90,29 @@ impl BinaryExprOpColumn:
 
     fn len() -> i64:
         self.count
+
+# Whole-node NotInit builder for `BinaryExprView` using compact bitmask tracking.
+class BinaryExprViewBuilder:
+    inner: NotInitNodeV1<BinaryExprView>
+
+impl BinaryExprViewBuilder:
+    static fn begin() -> BinaryExprViewBuilder:
+        BinaryExprViewBuilder(inner: NotInitNodeV1.begin("BinaryExprView", ["inferred_type", "left", "op", "source_span"], ["left", "op", "source_span"]))
+
+    me set_attr(name: text) -> Result<bool, text>:
+        self.inner.set_field_value(name, "set")
+
+    fn is_attr_initialized(name: text) -> bool:
+        self.inner.is_field_initialized(name)
+
+    fn missing_attrs() -> [text]:
+        self.inner.missing_fields()
+
+    me try_finish(node: i64) -> Result<BinaryExprView, [text]>:
+        self.inner.try_finish(BinaryExprView(node: node))
+
+    me discard() -> Result<bool, text>:
+        self.inner.discard()
+
+    fn check_scope_exit() -> Result<bool, text>:
+        self.inner.check_scope_exit()

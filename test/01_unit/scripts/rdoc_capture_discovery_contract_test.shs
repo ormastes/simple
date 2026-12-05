@@ -1,0 +1,50 @@
+#!/bin/sh
+# Shell contract for the capture candidate selection shared by Chrome and Electron.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$root/scripts/lib/renderdoc-evidence-common.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/captures" "$work/bin"
+
+run_case() {
+    label=$1
+    wanted_rc=$2
+    wanted_status=$3
+    wanted_reason=$4
+    wanted_count=$5
+    set +e
+    rdoc_validate_single_rdc "$work/captures" "$work/evidence.env" > "$work/stdout"
+    actual_rc=$?
+    set -e
+    if [ "$actual_rc" -ne "$wanted_rc" ] ||
+        ! grep -Fxq "rdoc_capture_status=$wanted_status" "$work/evidence.env" ||
+        ! grep -Fxq "rdoc_capture_reason=$wanted_reason" "$work/evidence.env" ||
+        ! grep -Fxq "rdoc_capture_candidate_count=$wanted_count" "$work/evidence.env"; then
+        printf 'FAIL — %s: exit %s, expected %s\n' "$label" "$actual_rc" "$wanted_rc" >&2
+        cat "$work/stdout" >&2
+        exit 1
+    fi
+}
+
+run_case empty 1 fail missing-rdc 0
+
+# This checks candidate selection and the magic precondition, without replay.
+printf 'RDOC\000selection-fixture\n' > "$work/captures/one with spaces.rdc"
+run_case complete-single 0 pass pass 1
+printf 'RDOC\000selection-fixture\n' > "$work/captures/second.rdc"
+run_case complete-multiple 1 fail multiple-rdc-candidates 2
+
+# Reproduce find's partial output and failure on any test account, even root.
+cat > "$work/bin/find" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$RDOC_FIND_FIXTURE"
+exit 1
+EOF
+chmod +x "$work/bin/find"
+RDOC_FIND_FIXTURE="$work/captures/one with spaces.rdc"
+export RDOC_FIND_FIXTURE
+PATH="$work/bin:$PATH" run_case incomplete-single 1 fail rdc-discovery-failed ''
+
+echo 'PASS — 4 RenderDoc capture discovery controls'

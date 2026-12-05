@@ -1,0 +1,245 @@
+# Frozen replay authenticates CURRENT publication/policy for a fixed graph.
+# No version enumeration, solving, preferred-variant selection or archive I/O.
+# The CLI checks the requested input fingerprint before opening the snapshot.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.registry_dependency.{registry_dependency_applies_to_host}
+use app.pkg.registry_graph_lock.{PackageRegistryGraphLock, _graph_lock_source}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge,
+    _graph_distinct_edges, _graph_same_identity, _graph_same_variant}
+use app.pkg.registry_graph_plan.{PackageRegistryGraphInstallPlan}
+use app.pkg.registry_install.{PackageRegistryInstallRoot, PackageRegistryInstallPlan,
+    PackageRegistryMetadataSource, read_registry_install_catalog, read_registry_install_sidecar,
+    _bind_locked_registry_selection}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardCatalog, PackageReleaseShardReference,
+    registry_release_shard_key, lookup_package_release_shard, package_release_archive_endpoint}
+use app.pkg.registry_snapshot.{PackageSnapshotReference, PackageShardRequest, bind_package_snapshot_shard}
+use app.pkg.registry_version.{parse_registry_version, registry_version_satisfies}
+use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use std.common.sdn.encode.{sdn_canonical_key_order}
+use std.common.simd_scan.{scalar_bytes_equal}
+use std.io_runtime.{time_now_monotonic_ms}
+
+val REGISTRY_GRAPH_REPLAY_METADATA_LIMIT = 67108864
+val REGISTRY_GRAPH_REPLAY_CATALOG_RESERVATION = 1048640
+val REGISTRY_GRAPH_REPLAY_CATALOG_LIMIT = 64
+val REGISTRY_GRAPH_REPLAY_DEADLINE_MS = 120000
+
+struct RegistryGraphReplayClock:
+    anchor_unix_seconds: i64
+    started_monotonic_ms: i64
+
+pub fn replay_authenticated_registry_graph(lock: PackageRegistryGraphLock,
+        root: PackageRegistryInstallRoot, source: PackageRegistryMetadataSource,
+        host: PackageArchiveHost) -> Result<PackageRegistryGraphInstallPlan, text>:
+    # This canonical owner enforces size, input-digest and duplicate bounds;
+    # there is no second parser or alternate lock wire representation here.
+    val expected_graph = _graph_lock_source(lock.graph, lock.inputs)?
+    val indexed = _replay_index_locked_nodes(lock)?
+    if not _replay_same_selection(root.plan.selection, lock.graph.root):
+        return Err("Frozen graph root differs from the exact authenticated root plan")
+    val snapshot = root.snapshot
+    val policy = root.plan.policy_context.policy
+    val anchor = root.plan.policy_context.now_unix_seconds
+    if anchor <= 0 or anchor < snapshot.now_unix_seconds or anchor >= snapshot.expires_unix_seconds or
+            anchor >= policy.expires_unix_seconds:
+        return Err("Frozen graph snapshot or policy is expired, or the trusted clock moved backwards")
+    if policy.registry != snapshot.registry or policy.snapshot_sha256 != snapshot.sha256 or
+            policy.generation != snapshot.generation or policy.revision != snapshot.policy_revision or
+            policy.expires_unix_seconds > snapshot.expires_unix_seconds:
+        return Err("Frozen graph requires one current authenticated snapshot and its policy")
+    val started = time_now_monotonic_ms()
+    if started < 0:
+        return Err("Frozen graph replay requires an available monotonic clock")
+    val clock = RegistryGraphReplayClock(anchor_unix_seconds: anchor, started_monotonic_ms: started)
+    val root_key = registry_release_shard_key(lock.graph.root.identity.name)?
+    _replay_require_catalog(root.catalog, snapshot, root_key)?
+    val root_reference = lookup_package_release_shard(root.catalog, lock.graph.root.identity)?
+    if not _replay_same_reference(root_reference, root.plan.policy_context.release):
+        return Err("Frozen graph root metadata differs from its current authenticated catalog")
+    _replay_require_sidecar(root.sidecar, root_reference, lock.graph.root)?
+    val root_selection = _bind_locked_registry_selection(root.sidecar.artifacts, lock.graph.root, host)?
+    require_registry_install_policy(root_selection, PackageInstallPolicyContext(policy: policy,
+        release: root_reference, now_unix_seconds: _replay_now(clock)?))?
+    package_release_archive_endpoint(root_reference, root_selection)?
+    if root_reference.sidecar.length < 1 or root_reference.sidecar.length > 1048576:
+        return Err("Frozen graph root sidecar length exceeds its signed metadata bound")
+
+    var metadata_bytes = REGISTRY_GRAPH_REPLAY_CATALOG_RESERVATION + root_reference.sidecar.length
+    var catalogs = [root.catalog]
+    var nodes: [PackageArchiveSelection] = []
+    var plans: [PackageRegistryInstallPlan] = []
+    var edges: [PackageRegistryGraphEdge] = []
+    for name in sdn_canonical_key_order(indexed.keys()):
+        _replay_now(clock)?
+        val locked = indexed[name]
+        val is_root = _graph_same_identity(locked.identity, lock.graph.root.identity)
+        val key = registry_release_shard_key(locked.identity.name)?
+        var cached: PackageReleaseShardCatalog? = None
+        for catalog in catalogs:
+            if catalog.shard == key:
+                cached = Some(catalog)
+        val catalog = match cached:
+            case Some(value): value
+            case None:
+                if catalogs.len() >= REGISTRY_GRAPH_REPLAY_CATALOG_LIMIT:
+                    return Err("Frozen graph replay exceeds its 64-catalog limit")
+                if metadata_bytes > REGISTRY_GRAPH_REPLAY_METADATA_LIMIT - REGISTRY_GRAPH_REPLAY_CATALOG_RESERVATION:
+                    return Err("Frozen graph replay exceeds its 64 MiB metadata-body budget")
+                metadata_bytes = metadata_bytes + REGISTRY_GRAPH_REPLAY_CATALOG_RESERVATION
+                val request = PackageShardRequest(shard: key, minimum_generation: 0, previous_sha256: None)
+                val value = read_registry_install_catalog(source, snapshot, request)?
+                _replay_require_catalog(value, snapshot, key)?
+                catalogs.push(value)
+                value
+        val reference = if is_root:
+            root_reference
+        else:
+            match lookup_package_release_shard(catalog, locked.identity):
+                case Ok(value): value
+                case Err(reason): return Err("Frozen graph cannot replay " + locked.identity.name + "@" + locked.identity.version + ": " + reason)
+        if reference.sidecar.sha256 != locked.sidecar_sha256:
+            return Err("Frozen graph sidecar digest differs from the currently published exact release: " + locked.identity.name)
+        if reference.snapshot_sha256 != snapshot.sha256 or reference.shard_sha256 != catalog.sha256 or
+                reference.generation != snapshot.generation or reference.policy_revision != snapshot.policy_revision or
+                reference.expires_unix_seconds > snapshot.expires_unix_seconds:
+            return Err("Frozen graph release escaped its pinned current snapshot")
+        # The locked digest allows current bans to refuse before reading the
+        # sidecar. Authorization is checked again after exact candidate binding.
+        require_registry_install_policy(locked, PackageInstallPolicyContext(policy: policy,
+            release: reference, now_unix_seconds: _replay_now(clock)?))?
+        val sidecar = if is_root:
+            root.sidecar
+        else:
+            if reference.sidecar.length < 1 or reference.sidecar.length > 1048576:
+                return Err("Frozen graph sidecar length exceeds its signed metadata bound")
+            if metadata_bytes > REGISTRY_GRAPH_REPLAY_METADATA_LIMIT - reference.sidecar.length:
+                return Err("Frozen graph replay exceeds its 64 MiB metadata-body budget")
+            metadata_bytes = metadata_bytes + reference.sidecar.length
+            read_registry_install_sidecar(source, reference)?
+        _replay_require_sidecar(sidecar, reference, locked)?
+        val selection = if is_root:
+            root_selection
+        else:
+            _bind_locked_registry_selection(sidecar.artifacts, locked, host)?
+        package_release_archive_endpoint(reference, selection)?
+        val context = PackageInstallPolicyContext(policy: policy, release: reference,
+            now_unix_seconds: _replay_now(clock)?)
+        require_registry_install_policy(selection, context)?
+        nodes.push(selection)
+        plans.push(PackageRegistryInstallPlan(selection: selection, policy_context: context))
+        for dependency in sidecar.dependencies:
+            if not registry_dependency_applies_to_host(dependency, host.triple):
+                continue
+            if dependency.registry != lock.graph.root.identity.registry:
+                return Err("Frozen graph authenticated dependency names a foreign authority: " + dependency.name)
+            if dependency.kind == "compiler":
+                return Err("Frozen graph compiler dependency requires an explicit phase contract: " + dependency.name)
+            if not indexed.contains_key(dependency.name):
+                return Err("Frozen graph is missing an authenticated dependency node: " + dependency.name)
+            val target = indexed[dependency.name]
+            if dependency.kind != target.identity.kind or dependency.role != target.artifact.variant.role:
+                return Err("Frozen graph dependency requires a different kind or role: " + dependency.name)
+            if not registry_version_satisfies(parse_registry_version(target.identity.version)?, dependency.parsed_constraint):
+                return Err("Frozen graph constraint conflict: " + selection.identity.name + "@" + selection.identity.version +
+                    " requires " + dependency.name + " " + dependency.constraint + "; locked " + target.identity.version)
+            if edges.len() >= 4096:
+                return Err("Frozen graph authenticated declarations exceed the 4096-edge bound")
+            edges.push(PackageRegistryGraphEdge(source: selection.identity, dependency: dependency))
+    val graph = PackageRegistryGraph(root: root_selection, nodes: nodes, edges: _graph_distinct_edges(edges))
+    _replay_require_reachable(graph)?
+    val actual_graph = _graph_lock_source(graph, lock.inputs)?
+    if actual_graph.len() != expected_graph.len() or
+            not scalar_bytes_equal(actual_graph, 0, expected_graph, 0, actual_graph.len()):
+        return Err("Frozen graph nodes or edges differ from current authenticated sidecar declarations")
+    val now = _replay_now(clock)?
+    var final_plans: [PackageRegistryInstallPlan] = []
+    var final_root: PackageRegistryInstallPlan? = None
+    for plan in plans:
+        val context = PackageInstallPolicyContext(policy: policy, release: plan.policy_context.release, now_unix_seconds: now)
+        require_registry_install_policy(plan.selection, context)?
+        val current = PackageRegistryInstallPlan(selection: plan.selection, policy_context: context)
+        final_plans.push(current)
+        if _replay_same_selection(plan.selection, root_selection):
+            final_root = Some(current)
+    match final_root:
+        case Some(plan): Ok(PackageRegistryGraphInstallPlan(root: plan, nodes: final_plans, graph: graph))
+        case None: Err("Frozen graph did not retain its exact authenticated root")
+
+fn _replay_index_locked_nodes(lock: PackageRegistryGraphLock) -> Result<Dict<text, PackageArchiveSelection>, text>:
+    if lock.graph.nodes.len() == 0 or lock.graph.nodes.len() > 128 or lock.graph.edges.len() > 4096:
+        return Err("Frozen graph exceeds its node or edge bounds")
+    var indexed: Dict<text, PackageArchiveSelection> = {}
+    var found_root = false
+    for node in lock.graph.nodes:
+        if node.identity.registry != lock.graph.root.identity.registry or indexed.contains_key(node.identity.name):
+            return Err("Frozen graph contains a foreign authority or duplicate package name")
+        if node.artifact.variant.profile != lock.graph.root.artifact.variant.profile:
+            return Err("Frozen graph dependency profile differs from the root request")
+        if _graph_same_identity(node.identity, lock.graph.root.identity):
+            if not _replay_same_selection(node, lock.graph.root):
+                return Err("Frozen graph root is not its exact locked node")
+            found_root = true
+        elif node.artifact.variant.phase.?:
+            return Err("Frozen graph dependency phase is unsupported by the ordinary graph contract")
+        indexed[node.identity.name] = node
+    if not found_root:
+        return Err("Frozen graph is missing its exact root node")
+    Ok(indexed)
+
+fn _replay_require_reachable(graph: PackageRegistryGraph) -> Result<(), text>:
+    var reachable: Dict<text, bool> = {}
+    reachable[graph.root.identity.name] = true
+    for iteration in 0..graph.nodes.len():
+        var changed = false
+        for edge in graph.edges:
+            if reachable.contains_key(edge.source.name) and not reachable.contains_key(edge.dependency.name):
+                reachable[edge.dependency.name] = true
+                changed = true
+        if not changed:
+            break
+    for node in graph.nodes:
+        if not reachable.contains_key(node.identity.name):
+            return Err("Frozen graph contains an unreachable extra node: " + node.identity.name)
+    Ok(())
+
+fn _replay_require_catalog(catalog: PackageReleaseShardCatalog, snapshot: PackageSnapshotReference,
+        key: text) -> Result<(), text>:
+    val bound = bind_package_snapshot_shard(snapshot, PackageShardRequest(shard: key, minimum_generation: 0, previous_sha256: None))?
+    if catalog.registry != snapshot.registry or catalog.shard != key or catalog.sha256 != bound.expected_sha256 or
+            catalog.snapshot_sha256 != snapshot.sha256 or catalog.releases.len() > 512:
+        return Err("Frozen graph catalog differs from its pinned snapshot shard")
+    Ok(())
+
+fn _replay_require_sidecar(sidecar: PackageReleaseSidecar, reference: PackageReleaseShardReference,
+        expected: PackageArchiveSelection) -> Result<(), text>:
+    if not _graph_same_identity(sidecar.artifacts.identity, expected.identity) or
+            not _graph_same_identity(reference.sidecar.identity, expected.identity) or
+            sidecar.artifacts.sidecar_sha256 != expected.sidecar_sha256 or reference.sidecar.sha256 != expected.sidecar_sha256:
+        return Err("Frozen graph sidecar differs from its exact locked authenticated identity")
+    Ok(())
+
+fn _replay_same_selection(left: PackageArchiveSelection, right: PackageArchiveSelection) -> bool:
+    _graph_same_identity(left.identity, right.identity) and _graph_same_variant(left.artifact.variant, right.artifact.variant) and
+        left.sidecar_sha256 == right.sidecar_sha256 and left.artifact.sha256 == right.artifact.sha256 and
+        left.artifact.length == right.artifact.length
+
+fn _replay_same_reference(left: PackageReleaseShardReference, right: PackageReleaseShardReference) -> bool:
+    _graph_same_identity(left.sidecar.identity, right.sidecar.identity) and
+        left.sidecar.sha256 == right.sidecar.sha256 and left.sidecar.length == right.sidecar.length and
+        left.shard_sha256 == right.shard_sha256 and left.snapshot_sha256 == right.snapshot_sha256 and
+        left.publisher_id == right.publisher_id and left.generation == right.generation and
+        left.policy_revision == right.policy_revision and left.expires_unix_seconds == right.expires_unix_seconds
+
+fn _replay_now(clock: RegistryGraphReplayClock) -> Result<i64, text>:
+    val monotonic = time_now_monotonic_ms()
+    if monotonic < clock.started_monotonic_ms:
+        return Err("Frozen graph monotonic clock moved backwards")
+    val elapsed = monotonic - clock.started_monotonic_ms
+    if elapsed >= REGISTRY_GRAPH_REPLAY_DEADLINE_MS:
+        return Err("Frozen graph metadata replay exceeded its 120-second deadline")
+    val seconds = elapsed / 1000
+    if clock.anchor_unix_seconds > 9223372036854775807 - seconds:
+        return Err("Frozen graph trusted-clock progression overflowed")
+    Ok(clock.anchor_unix_seconds + seconds)

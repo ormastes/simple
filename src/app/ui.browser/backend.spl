@@ -14,17 +14,21 @@ use common.layout.box_model.{BlockLayoutBox, BoxKind, BoxModel}
 use common.ui.semantic_contract.{SEMANTIC_UI_STAGE_RENDERER, SEMANTIC_UI_STATUS_AVAILABLE, SemanticUiSnapshot, semantic_ui_snapshot_from_state_with_capabilities, semantic_ui_snapshot_to_json}
 use common.ui.semantic_contract.{semantic_ui_snapshot_transport_json}
 use common.ui.draw_ir.{DRAW_IR_BACKEND_GPU, DrawIrComposition}
-use common.ui.widget_draw_ir.{widget_tree_to_draw_ir_with_theme}
+use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_with_theme_font}
 use common.ui.web_render_api.{WEB_RENDER_ENGINE2D_STATUS_NOT_REQUESTED, WEB_RENDER_QUEUE_STATUS_NOT_REQUESTED, WEB_RENDER_TARGET_PURE_SIMPLE, WebRenderArtifact, WebRenderHostWindowCommand, WebRenderPatchEnvelope, WebRenderSnapshotEnvelope, web_render_adapter_request, web_render_body_html, web_render_full_html, web_render_capabilities_for_target, web_render_host_window_command_to_json, web_render_input_envelope_from_event, web_render_input_envelope_to_json, web_render_ipc_json_with_html_and_semantic, web_render_patch_envelope_to_json, web_render_snapshot_envelope_to_json, web_render_optimization_profile}
 use common.ui.web_render_api.{WebRenderRequest, web_render_pixel_artifact, web_render_engine2d_compatibility_artifact}
 use app.ui.render.html_widgets.{render_html_tree}
 use app.ui.web.html.{generate_css, wm_root_data_attrs}
 use app.ui.browser.event_bridge.{translate_key_event, translate_mouse_event, hit_test}
-use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_html_request_to_pixel_artifact_with_backend, web_render_resolved_engine2d_backend_name}
+use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_artifact_with_draw_ir_dispatch_evidence, web_render_html_request_to_pixel_artifact_with_backend, web_render_resolved_engine2d_backend_name}
 use std.gc_async_mut.gpu.browser_engine.web_render_backend.{web_render_backend, web_render_backend_names}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{extract_css_vw, compute_styles, web_html_layout_tree, zero_i32_list, neg_one_i32_list, empty_i32_lists, filter_rules_for_dom, simple_web_last_layout_hit_snapshot}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{parse_html, build_child_index}
 use std.nogc_async_mut.gpu.engine2d.host_gpu_draw_ir_event_flow.{engine2d_host_gpu_draw_ir_event_flow, engine2d_host_gpu_draw_ir_event_flow_summary}
 use std.gpu.engine2d.helpers_availability.{backend_canonical_name}
-use std.io_runtime.{write_file, time_now_unix_micros}
+use std.io_runtime.{env_get, file_write_bytes, write_file, time_now_unix_micros}
+use common.ui.glass.theme.{is_glass_theme}
+use std.common.image.png_encode.{encode_argb_to_png_rgb}
 use nogc_sync_mut.ui.theme_package.{resolve_theme_alias, theme_package_render_snapshot}
 use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
 use common.ui.wm_chrome_theme.{
@@ -77,6 +81,48 @@ pub fn browser_theme_composed_css(theme_id: text) -> text:
     if installed_css != "":
         return installed_css
     generate_css(theme_id)
+
+# reason: Predicate checking whether a resolved Engine2D backend name runs on CPU.
+@allow(primitive_api)
+pub fn browser_backend_is_cpu_raster(gpu_backend_name: text) -> bool:
+    """Return true when the resolved Engine2D backend rasterizes on CPU."""
+    val normalized = gpu_backend_name.trim().lower()
+    normalized == "software" or normalized == "cpu" or normalized == "cpu_simd" or normalized == "simd_cpu" or normalized == "cpu-simd"
+
+pub fn browser_cpu_raster_css_overrides(theme_id: text) -> text:
+    """Return fast CSS overrides suppressing multi-pass overlays, blurs, and deep shadow stacks on CPU rasterizers."""
+    val canonical = resolve_theme_alias(theme_id)
+    var css = "body::before, body::after {{ display: none !important; content: none !important; opacity: 1 !important; background: none !important; }}\n"
+    css = "{css}.widget-panel, .widget-panel.focused, .widget-menubar, .widget-statusbar, .widget-tab-bar, .widget-tabs, .widget-input, .widget-textfield, .widget-textarea, .table-filter, .widget-button, .widget-dialog, .widget-progress .progress-bar {{ backdrop-filter: none !important; -webkit-backdrop-filter: none !important; box-shadow: none !important; }}\n"
+    if is_glass_theme(canonical):
+        val is_light_glass = canonical.contains("light") or canonical == "fluid" or canonical == "liquid"
+        if is_light_glass:
+            css = "{css}body {{ background: radial-gradient(circle at 18% 18%, rgba(56,189,248,0.22), transparent 40%), radial-gradient(circle at 82% 16%, rgba(129,140,248,0.20), transparent 40%), linear-gradient(155deg, #f4f7ff 0%, #eaefff 50%, #e4e9fb 100%) !important; }}\n"
+            css = "{css}.widget-panel, .widget-card, .widget-menubar, .widget-statusbar {{ border-top-color: rgba(255,255,255,0.85) !important; }}\n"
+        else:
+            css = "{css}body {{ background: radial-gradient(circle at 15% 15%, rgba(56,189,248,0.24), transparent 38%), radial-gradient(circle at 82% 12%, rgba(77,163,255,0.20), transparent 38%), radial-gradient(circle at 54% 90%, rgba(168,85,247,0.18), transparent 40%), linear-gradient(145deg, #060912 0%, #0b1324 50%, #10162b 100%) !important; }}\n"
+            css = "{css}.widget-panel, .widget-card, .widget-menubar, .widget-statusbar {{ border-top-color: rgba(255,255,255,0.22) !important; }}\n"
+    css
+
+fn browser_frame_request(tree: UITree, state: UIState, width: i32, height: i32, scroll_y: i32, cpu_fast_css: bool) -> WebRenderRequest:
+    """Build the Web render request BrowserBackend paints for one frame."""
+    val raw_body = render_html_tree(tree.root_node(), state)
+    val body = if scroll_y > 0:
+        "<div id=\"browser_scroll_plane\" style=\"margin-top: -{scroll_y}px;\">{raw_body}</div>"
+    else:
+        raw_body
+    val theme = state.tree.theme_name()
+    val base_css = browser_theme_composed_css(theme)
+    val effective_css = if cpu_fast_css: base_css + "\n" + browser_cpu_raster_css_overrides(theme) else: base_css
+    web_render_adapter_request(WEB_RENDER_TARGET_PURE_SIMPLE, "", "", body, effective_css, "", width, height).with_root_attrs(wm_root_data_attrs(theme))
+
+# reason: Viewport size is the Web render request's own i32 contract.
+@allow(primitive_api)
+pub fn browser_full_css_document_html(tree: UITree, state: UIState, width: i32, height: i32) -> text:
+    """Return the full-CSS HTML document a GPU BrowserBackend paints for this
+    frame, without rendering it and without the CPU-raster CSS overrides, so a
+    caller can feed one document to every backend lane."""
+    web_render_full_html(browser_frame_request(tree, state, width, height, 0, false))
 
 pub fn web_render_engine_is_known(name: text) -> bool:
     """Loud-fail gate for `--web-engine`: only the two real WebRenderBackend
@@ -285,10 +331,13 @@ class BrowserBackend:
     static_frame_height: i32
     static_frame_revision: i64
     static_frame_theme_identity: text
+    static_frame_scroll_y: i32
     static_frame_fast_hits: i32
     static_frame_fast_stores: i32
     static_frame_hits: i32
     static_frame_stores: i32
+    scroll_y: i32
+    content_height: i32
     present_pixels_cache: [i64]
     present_pixels_cache_valid: bool
     present_pixels_cache_theme_identity: text
@@ -388,10 +437,13 @@ class BrowserBackend:
             static_frame_height: 0,
             static_frame_revision: -1,
             static_frame_theme_identity: "",
+            static_frame_scroll_y: 0,
             static_frame_fast_hits: 0,
             static_frame_fast_stores: 0,
             static_frame_hits: 0,
             static_frame_stores: 0,
+            scroll_y: 0,
+            content_height: 0,
             present_pixels_cache: [],
             present_pixels_cache_valid: false,
             present_pixels_cache_theme_identity: "",
@@ -453,6 +505,30 @@ class BrowserBackend:
             self.last_input_event_to_render_us = if elapsed >= 0: elapsed else: 0
             self.last_input_event_roundtrip_status = "rendered"
 
+    me scroll_by(dy: i32) -> bool:
+        """Scroll viewport vertically by `dy` pixels and invalidate frame caches if changed."""
+        self.set_scroll_y(self.scroll_y + dy)
+
+    me set_scroll_y(y: i32) -> bool:
+        """Clamp and apply viewport `scroll_y`, returning true if the offset changed."""
+        val max_scroll = if self.content_height > 0:
+            if self.content_height > self.height: self.content_height - self.height else: 0
+        else:
+            2400
+        var next_y = y
+        if next_y < 0:
+            next_y = 0
+        if next_y > max_scroll:
+            next_y = max_scroll
+        if next_y == self.scroll_y:
+            return false
+        self.scroll_y = next_y
+        self.static_frame_state_valid = false
+        self.present_pixels_cache_valid = false
+        self.present_pixels_cache_theme_identity = ""
+        self.static_shell_cache_key = ""
+        true
+
     fn static_frame_matches(tree: UITree, state: UIState, revision: i64, theme_identity: text) -> bool:
         (self.static_frame_state_valid
             and self.static_frame_root_id == tree.root_id
@@ -462,7 +538,8 @@ class BrowserBackend:
             and self.static_frame_width == self.width
             and self.static_frame_height == self.height
             and self.static_frame_revision == revision
-            and self.static_frame_theme_identity == theme_identity)
+            and self.static_frame_theme_identity == theme_identity
+            and self.static_frame_scroll_y == self.scroll_y)
 
     me store_static_frame_state(tree: UITree, state: UIState, revision: i64, theme_identity: text):
         self.static_frame_state_valid = true
@@ -474,15 +551,19 @@ class BrowserBackend:
         self.static_frame_height = self.height
         self.static_frame_revision = revision
         self.static_frame_theme_identity = theme_identity
+        self.static_frame_scroll_y = self.scroll_y
 
     fn widget_draw_ir_composition(state: UIState) -> DrawIrComposition:
         val theme_snapshot = browser_theme_render_snapshot(state.tree.theme_name())
-        widget_tree_to_draw_ir_with_theme(state.tree.root_node(), self.width, self.height, DRAW_IR_BACKEND_GPU, theme_snapshot)
+        widget_tree_to_draw_ir_with_theme_font(state.tree.root_node(), self.width, self.height, DRAW_IR_BACKEND_GPU, theme_snapshot)
 
     me render_frame(tree: UITree, state: UIState):
-        self.render_frame_with_composition(tree, state, self.widget_draw_ir_composition(state))
+        self.render_frame_core(tree, state)
 
     me render_frame_with_composition(tree: UITree, state: UIState, _composition: DrawIrComposition):
+        self.render_frame_core(tree, state)
+
+    me render_frame_core(tree: UITree, state: UIState):
         """Convert widget tree to DOM, layout, and paint to framebuffer."""
         val revision = widget_store_revision()
         val theme_snapshot = browser_theme_render_snapshot(state.tree.theme_name())
@@ -497,9 +578,8 @@ class BrowserBackend:
             self.finish_event_render_roundtrip()
             return
 
-        val body = render_html_tree(tree.root_node(), state)
-        val theme = state.tree.theme_name()
-        val req = web_render_adapter_request(WEB_RENDER_TARGET_PURE_SIMPLE, "", "", body, browser_theme_composed_css(theme), "", self.width, self.height).with_root_attrs(wm_root_data_attrs(theme))
+        val use_cpu_fast = browser_backend_is_cpu_raster(self.gpu_backend_name) and env_get("SIMPLE_BROWSER_CPU_FULL_GLASS") != "1"
+        val req = browser_frame_request(tree, state, self.width, self.height, self.scroll_y, use_cpu_fast)
         self.last_semantic_snapshot_json = semantic_ui_snapshot_to_json(browser_semantic_snapshot(state))
         val profile = web_render_optimization_profile(req)
         val themed_cache_key = browser_theme_cache_key(
@@ -507,30 +587,13 @@ class BrowserBackend:
             theme_snapshot.id,
             theme_snapshot.source_manifest_sha256,
             theme_snapshot.material_sha256
-        )
+        ) + "|scroll:{self.scroll_y}"
         if profile.cacheable_static_shell and self.static_shell_cache_key == themed_cache_key and self.render_cached_static_frame():
             self.reset_runtime_queue_diagnostics()
             self.finish_event_render_roundtrip()
             return
 
-        # Step 1: Build DOM from widget tree
-        val dom_layout_start_us = browser_backend_time_us()
-        val root_node = tree.root_node()
-        val dom = widget_to_dom(root_node)
-
-        # Step 2: Compute layout (block layout)
-        val layout = browser_dom_compute_layout(dom, self.width, self.height)
-
-        # Step 3: Cache layout for hit testing
-        self.layout_cache = collect_layout_entries(layout, [])
-        self.layout_cache_theme_identity = theme_identity
-        self.last_render_dom_layout_us = browser_backend_time_us() - dom_layout_start_us
-
-        # Step 4: Render canonical Web HTML/CSS layout Draw IR through Engine2D
-        # for the pure-Simple lane. `_composition` preserves the independent
-        # GUI widget submission boundary used by callers; Web pixels must not
-        # bypass computed CSS. Chromium remains an explicit HTML compatibility
-        # renderer. Mirror the selected pixels into the legacy host framebuffer.
+        # Step 1: Build full HTML first so CSS layout hit boxes match painted pixels.
         val html_start_us = browser_backend_time_us()
         var full_html = ""
         if profile.cacheable_static_shell and self.static_shell_cache_key == themed_cache_key and self.static_shell_full_html != "":
@@ -543,23 +606,63 @@ class BrowserBackend:
                 self.static_shell_full_html = full_html
                 self.static_shell_html_stores = self.static_shell_html_stores + 1
         self.last_render_html_us = browser_backend_time_us() - html_start_us
-        val pixel_start_us = browser_backend_time_us()
-        # Gap B: engine selection happens here, through the WebRenderer facade
-        # shape. Default ("pure_simple") executes canonical HTML/CSS layout
-        # Draw IR.
-        # "chromium" instead renders through the real
-        # WebRenderBackend facade and reports honest provenance (engine2d
-        # status "compatibility_renderer" + backend "chromium"). The former
-        # `web_backend_env_get` alias-resolution failure is fixed in
-        # web_render_backend.spl by using the direct env facade import.
+
+        var css_entries: [LayoutEntry] = []
+        var max_bottom: i32 = 0
         var artifact = if self.web_render_engine == WEB_RENDER_ENGINE_CHROMIUM:
-            browser_backend_chromium_pixel_artifact(req, self.width, self.height, full_html)
+            val dom_layout_start_us = browser_backend_time_us()
+            val (entries_ch, bottom_ch) = compute_css_layout_entries(full_html, self.width, self.height, self.scroll_y)
+            css_entries = entries_ch
+            max_bottom = bottom_ch
+            self.last_render_dom_layout_us = browser_backend_time_us() - dom_layout_start_us
+            val pixel_start_us = browser_backend_time_us()
+            val ch_art = browser_backend_chromium_pixel_artifact(req, self.width, self.height, full_html)
+            self.last_render_pixel_artifact_us = browser_backend_time_us() - pixel_start_us
+            ch_art
         else:
-            browser_backend_pure_simple_pixel_artifact(
+            # Single-pass pure_simple pipeline: render pixels first, then consume the
+            # exact layout hit boxes and document bottom recorded during that pass.
+            val pixel_start_us = browser_backend_time_us()
+            val ps_art = browser_backend_pure_simple_pixel_artifact(
                 req, full_html, self.gpu_backend_name
             )
-        self.last_render_pixel_artifact_us = browser_backend_time_us() - pixel_start_us
-        self.last_render_draw_ir_dispatch_us = 0
+            self.last_render_pixel_artifact_us = browser_backend_time_us() - pixel_start_us
+            val dom_layout_start_us = browser_backend_time_us()
+            val snap = simple_web_last_layout_hit_snapshot()
+            if snap.valid and snap.width == self.width and snap.height == self.height and snap.html == full_html:
+                var bi = 0
+                while bi < snap.boxes.len():
+                    val box = snap.boxes[bi]
+                    css_entries.push(LayoutEntry(
+                        id: box.id,
+                        x: box.x.to_f64(),
+                        y: box.y.to_f64(),
+                        width: box.width.to_f64(),
+                        height: box.height.to_f64()
+                    ))
+                    bi = bi + 1
+                val doc_b = if snap.has_bounds: snap.raw_bottom_y + self.scroll_y else: 0
+                max_bottom = if doc_b > 0: doc_b else: 0
+            else:
+                val (entries_fb, bottom_fb) = compute_css_layout_entries(full_html, self.width, self.height, self.scroll_y)
+                css_entries = entries_fb
+                max_bottom = bottom_fb
+            self.last_render_dom_layout_us = browser_backend_time_us() - dom_layout_start_us
+            ps_art
+
+        self.content_height = max_bottom
+        if css_entries.len() > 0:
+            self.layout_cache = css_entries
+        else:
+            val root_node = tree.root_node()
+            val dom = widget_to_dom(root_node)
+            val layout = browser_dom_compute_layout(dom, self.width, self.height)
+            self.layout_cache = collect_layout_entries(layout, [])
+        self.layout_cache_theme_identity = theme_identity
+        val dispatch_start_us = browser_backend_time_us()
+        val draw_ir_composition = self.widget_draw_ir_composition(state)
+        artifact = web_render_artifact_with_draw_ir_dispatch_evidence(artifact, draw_ir_composition, self.gpu_backend_name)
+        self.last_render_draw_ir_dispatch_us = browser_backend_time_us() - dispatch_start_us
         val framebuffer_start_us = browser_backend_time_us()
         self.framebuffer = framebuffer_from_argb_pixels(self.width, self.height, artifact.pixels)
         self.last_render_theme_identity = theme_identity
@@ -598,6 +701,12 @@ class BrowserBackend:
             # once the runtime Draw IR dispatch receipt confirms an actual
             # submission on this frame, not from lane classification alone.
             self.last_input_event_host_gpu_forwarded = artifact.queue_dispatch_status == "dispatched"
+            if artifact.queue_dispatch_status == "dispatched" and artifact.readback_status == "readback":
+                self.last_input_event_host_gpu_backward_completed = true
+            val fwd_text = if self.last_input_event_host_gpu_forwarded: "true" else: "false"
+            val bwd_text = if self.last_input_event_host_gpu_backward_completed: "true" else: "false"
+            if not self.last_input_event_host_gpu_summary.contains(";forwarded="):
+                self.last_input_event_host_gpu_summary = self.last_input_event_host_gpu_summary + ";forwarded=" + fwd_text + ";backward_completed=" + bwd_text
             self.last_artifact_event_correlation_id = self.last_input_event_correlation_id
             self.last_artifact_event_correlation_queue_packet = artifact.queue_packet_id
             self.last_artifact_event_correlation_readback_source = artifact.gpu_readback_source
@@ -684,11 +793,16 @@ class BrowserBackend:
         self.framebuffer = Framebuffer.create(w, h)
         self.static_frame_state_valid = false
         self.static_frame_theme_identity = ""
+        self.static_shell_cache_key = ""
         self.layout_cache_theme_identity = ""
         self.last_render_theme_identity = ""
         self.present_pixels_cache = []
         self.present_pixels_cache_valid = false
         self.present_pixels_cache_theme_identity = ""
+        if self.content_height > 0:
+            val max_scroll = if self.content_height > h: self.content_height - h else: 0
+            if self.scroll_y > max_scroll:
+                self.scroll_y = max_scroll
 
     me shutdown():
         """Release resources."""
@@ -742,6 +856,13 @@ class BrowserBackend:
             out[i] = self.framebuffer.pixels[i].to_u32()
             i = i + 1
         return out
+
+    fn snapshot_png(path: text) -> bool:
+        """Write the current framebuffer to a PNG file via pure-Simple RGB encoding."""
+        val png_bytes = encode_argb_to_png_rgb(self.pixels_argb_u32(), self.width, self.height)
+        if png_bytes.len() == 0:
+            return false
+        return file_write_bytes(path, png_bytes)
 
     fn snapshot_ppm(path: text) -> bool:
         """Write the current framebuffer to a PPM (P3 ASCII) file.
@@ -827,6 +948,93 @@ fn collect_layout_entries(box: BlockLayoutBox, acc: [LayoutEntry]) -> [LayoutEnt
     collector.collect(box)
     return collector.entries
 
+class _CssLayoutCacheEntry:
+    html_len: i64
+    html: text
+    viewport_w: i32
+    viewport_h: i32
+    scroll_y: i32
+    entries: [LayoutEntry]
+    max_bottom: i32
+
+var _css_layout_entries_cache: [_CssLayoutCacheEntry] = []
+
+fn compute_css_layout_entries(full_html: text, viewport_w: i32, viewport_h: i32, scroll_y: i32) -> ([LayoutEntry], i32):
+    """Compute real CSS layout boxes and unscrolled document height from `full_html`."""
+    val hlen = full_html.byte_len()
+    var ci = (_css_layout_entries_cache.len() as i32) - 1
+    while ci >= 0:
+        val cached = _css_layout_entries_cache[ci]
+        if (cached.html_len == hlen and
+            cached.viewport_w == viewport_w and
+            cached.viewport_h == viewport_h and
+            cached.scroll_y == scroll_y and
+            cached.html == full_html):
+            return (cached.entries, cached.max_bottom)
+        ci = ci - 1
+    val nodes = parse_html(full_html)
+    val rules = filter_rules_for_dom(extract_css_vw(full_html, viewport_w, false), nodes)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, rules, child_index, false, true, viewport_w, viewport_h)
+    val node_count = nodes.len() as i32
+    val empty_starts = empty_i32_lists(node_count)
+    val empty_ends = empty_i32_lists(node_count)
+    val boxes = web_html_layout_tree(
+        nodes,
+        styles,
+        child_index,
+        0,
+        0,
+        0,
+        viewport_w,
+        viewport_w,
+        viewport_h,
+        zero_i32_list(node_count),
+        zero_i32_list(node_count),
+        zero_i32_list(node_count),
+        zero_i32_list(node_count),
+        empty_starts,
+        empty_ends,
+        neg_one_i32_list(node_count)
+    )
+    var entries: [LayoutEntry] = []
+    var max_bottom: i32 = 0
+    var i: i32 = 0
+    while i < node_count:
+        val bw = boxes.bw[i]
+        val bh = boxes.bh[i]
+        if bw > 0 and bh > 0:
+            val doc_bottom = boxes.by[i] + bh + scroll_y
+            if doc_bottom > max_bottom:
+                max_bottom = doc_bottom
+            val node_id = nodes[i].id_attr
+            if node_id != "" and node_id != "browser_scroll_plane":
+                entries.push(LayoutEntry(
+                    id: node_id,
+                    x: boxes.bx[i].to_f64(),
+                    y: boxes.by[i].to_f64(),
+                    width: bw.to_f64(),
+                    height: bh.to_f64()
+                ))
+        i = i + 1
+    if (_css_layout_entries_cache.len() as i32) >= 8:
+        var shifted: [_CssLayoutCacheEntry] = []
+        var si = 1
+        while si < _css_layout_entries_cache.len():
+            shifted.push(_css_layout_entries_cache[si])
+            si = si + 1
+        _css_layout_entries_cache = shifted
+    _css_layout_entries_cache.push(_CssLayoutCacheEntry(
+        html_len: hlen,
+        html: full_html,
+        viewport_w: viewport_w,
+        viewport_h: viewport_h,
+        scroll_y: scroll_y,
+        entries: entries,
+        max_bottom: max_bottom
+    ))
+    (entries, max_bottom)
+
 fn hit_test_entries(entries: [LayoutEntry], px: i32, py: i32) -> text:
     """Find the deepest (last) entry that contains the point."""
     val fx: f64 = px.to_f64()
@@ -863,7 +1071,7 @@ fn widget_to_dom(node: WidgetNode) -> DomNode:
         val left = node.get_prop("left")
         val right = node.get_prop("right")
         if left != "" or right != "":
-            text_val = "{left} {right}".strip()
+            text_val = "{left} {right}".trim()
     if text_val != "":
         val text_child = DomNode.text_node(text_val)
         dom = dom.add_child(text_child)
@@ -1043,7 +1251,7 @@ fn paint_widget_tree(fb: Framebuffer, node: WidgetNode, x: i32, y: i32, w: i32, 
     elif kind == "statusbar":
         val left_text = node.get_prop("left")
         val right_text = node.get_prop("right")
-        val label = "{left_text} {right_text}".strip()
+        val label = "{left_text} {right_text}".trim()
         out = paint_rect_i32(out, left, cursor, width, 12, 0x202A33)
         out = paint_text_bars(out, left + 3, cursor + 3, label, 0xD8E8FF)
         cursor = cursor + 14

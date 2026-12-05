@@ -1,0 +1,9 @@
+# Windows redirected child inherits a process-local stack marker
+
+- **Status:** OPEN (P1) — fixing
+
+The Windows redirected-process owner snapshots the parent environment and constructs an explicit child environment. It previously retained `_SIMPLE_STACK_SET`, although the admitted P1 producer uses this marker to decide whether the current process has already created its 64MiB stack thread. The Rust test child launcher already excludes the same marker. The pure-Simple owner now excludes its lowercase key in the existing case-insensitive copied-environment filter. Parent environment and public APIs are unchanged.
+
+The focused Windows-only diagnostic uses three actual redirected WindowsPowerShell children for canonical nonempty, mixed-case, and explicitly empty marker inputs. Each requires actual marker presence in the isolated parent, marker absence by case-insensitive child key enumeration, an unrelated control value preserved, and exact parent restoration before final assertions. Failure to represent an empty-present input is a setup failure, never a passing absence test. All three cases passed once: actual exit 0, declared/executed/passed 3, failed/skipped/blocked/dropped 0. The bounded controller completed in 11.75 seconds without deadline or resource stop. Sampled maximum owned RSS was 212MiB; source HEAD, entry and provider pins remained unchanged. These are sampled resource observations, not a measured lifetime peak.
+
+The historical frozen receipt 21 terminated with 0xC00000FD and no case verdicts. Its environment and failing stack frame were not captured. This inheritance defect is concrete source evidence, but its role in that old crash remains unknown. The producer PE main-thread stack reserve is 1MiB and its intended fresh Simple thread is 64MiB; this regression does not measure actual child stack allocation or qualify the old failing test. No Rust/C changes or old scenario retries are included.

@@ -1,0 +1,149 @@
+# SimpleOS HAL Security Provider Contracts (Phase 4)
+#
+# Requires all 8 SimpleOS security HAL primitives (Section 8.2):
+#   1. entropy_ready                     — CSPRNG readiness
+#   2. capability_ipc                    — authenticated IPC endpoint/capability transfer
+#   3. restricted_key_objects            — isolated or restricted key objects
+#   4. crash_consistent_storage_receipts — atomic durable receipts on storage writes
+#   5. monotonic_utc_boot_incarnation    — monotonic clock + trusted UTC + boot incarnation
+#   6. lock_suspend_revocation_cancel    — lock/suspend/revocation/cancellation signals
+#   7. confined_resource_handles         — handle-confined filesystem/resource operations
+#   8. bounded_async_completion          — bounded queues and nonblocking completion
+#
+# Missing HAL capability fails closed with ProviderErrorCode.UnsupportedRequirement.
+# Never substitutes deterministic/zero seeds or fabricates hardware assurance.
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct SimpleOsHalCapabilitiesV1:
+    entropy_ready: bool
+    capability_ipc: bool
+    restricted_key_objects: bool
+    crash_consistent_storage_receipts: bool
+    monotonic_utc_boot_incarnation: bool
+    lock_suspend_revocation_cancel: bool
+    confined_resource_handles: bool
+    bounded_async_completion: bool
+    hardware_nonexportable_key_slot: bool
+    boot_incarnation: i64
+
+impl SimpleOsHalCapabilitiesV1:
+    pub static fn full(boot_incarnation: i64, hardware_slot: bool) -> SimpleOsHalCapabilitiesV1:
+        SimpleOsHalCapabilitiesV1(
+            entropy_ready: true,
+            capability_ipc: true,
+            restricted_key_objects: true,
+            crash_consistent_storage_receipts: true,
+            monotonic_utc_boot_incarnation: true,
+            lock_suspend_revocation_cancel: true,
+            confined_resource_handles: true,
+            bounded_async_completion: true,
+            hardware_nonexportable_key_slot: hardware_slot,
+            boot_incarnation: boot_incarnation
+        )
+
+    pub fn missing_contracts() -> [text]:
+        var missing: [text] = []
+        if not self.entropy_ready:
+            missing = missing.push("entropy_ready")
+        if not self.capability_ipc:
+            missing = missing.push("capability_ipc")
+        if not self.restricted_key_objects:
+            missing = missing.push("restricted_key_objects")
+        if not self.crash_consistent_storage_receipts:
+            missing = missing.push("crash_consistent_storage_receipts")
+        if not self.monotonic_utc_boot_incarnation:
+            missing = missing.push("monotonic_utc_boot_incarnation")
+        if not self.lock_suspend_revocation_cancel:
+            missing = missing.push("lock_suspend_revocation_cancel")
+        if not self.confined_resource_handles:
+            missing = missing.push("confined_resource_handles")
+        if not self.bounded_async_completion:
+            missing = missing.push("bounded_async_completion")
+        if self.boot_incarnation <= 0:
+            missing = missing.push("valid_boot_incarnation")
+        missing
+
+pub fn simpleos_provider_capabilities(hal: SimpleOsHalCapabilitiesV1) -> Result<ProviderCapabilitiesV1, ProviderErrorV1>:
+    val missing = hal.missing_contracts()
+    if missing.len() > 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "simpleos.hal_security",
+            "SimpleOS HAL missing required security primitives: " + missing.join(",")
+        ))
+    val assurance = if hal.hardware_nonexportable_key_slot:
+        AssuranceLevel.HardwareKeyCustody
+    else:
+        AssuranceLevel.SoftwareProtected
+    Ok(ProviderCapabilitiesV1(
+        provider_id: "simpleos.hal_security",
+        platform: "simpleos",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.X25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.TlsWorkloadIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: assurance,
+        hardware_nonexportable: hal.hardware_nonexportable_key_slot,
+        user_verification_supported: false,
+        app_isolated: hal.restricted_key_objects,
+        attestation_supported: false,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 8,
+        crash_consistent_durability: hal.crash_consistent_storage_receipts
+    ))
+
+pub fn verify_simpleos_key_operation(
+    hal: SimpleOsHalCapabilitiesV1,
+    key_incarnation: i64,
+    locked: bool,
+    cancelled: bool
+) -> Result<(), ProviderErrorV1>:
+    val missing = hal.missing_contracts()
+    if missing.len() > 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "simpleos.hal_security",
+            "SimpleOS HAL missing required primitives: " + missing.join(",")
+        ))
+    if cancelled:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.Cancelled,
+            "simpleos.hal_security",
+            "SimpleOS operation cancelled"
+        ))
+    if locked:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UserInteractionRequired,
+            "simpleos.hal_security",
+            "SimpleOS security domain locked"
+        ))
+    if key_incarnation != hal.boot_incarnation:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.KeyInvalidated,
+            "simpleos.hal_security",
+            "SimpleOS key incarnation {key_incarnation} invalidated by boot incarnation {hal.boot_incarnation}"
+        ))
+    Ok(())

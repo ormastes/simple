@@ -261,3 +261,56 @@ impl Gate:
     assert!(decision_count >= 1, "struct method should emit DecisionProbe");
     assert_eq!(condition_count, 2, "struct method compound condition should emit 2 ConditionProbes");
 }
+
+#[test]
+fn test_jit_struct_body_and_impl_method_coverage_probes_with_file() {
+    use crate::hir;
+    use crate::mir::lower::lower_to_mir_jit_with_coverage;
+    use simple_parser::Parser;
+
+    let source = r#"
+struct Receipt:
+    ok: bool
+    count: i64
+
+    fn is_valid() -> bool:
+        if self.ok and self.count > 0:
+            return true
+        false
+
+impl Receipt:
+    fn is_large() -> bool:
+        if self.count >= 10:
+            return true
+        false
+"#;
+    let mut parser = Parser::new(source);
+    let ast = parser.parse().unwrap();
+    let hir_module = hir::lower(&ast).unwrap();
+    let mir = lower_to_mir_jit_with_coverage(&hir_module, true, Some("receipt.spl".to_string())).unwrap();
+
+    for method_name in ["is_valid", "is_large"] {
+        let method = mir
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with(method_name))
+            .unwrap_or_else(|| panic!("method {method_name} should be lowered to MIR"));
+        let decisions: Vec<_> = method
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|inst| match inst {
+                MirInst::DecisionProbe { file, .. } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !decisions.is_empty(),
+            "{method_name} should emit DecisionProbe on JIT lowering"
+        );
+        assert!(
+            decisions.iter().all(|f| *f == "receipt.spl"),
+            "{method_name} DecisionProbe should carry originating file, got {decisions:?}"
+        );
+    }
+}

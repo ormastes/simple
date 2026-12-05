@@ -29,6 +29,7 @@ use std.common.diagnostics.fix_transaction.{
     ApplyStatus, DocumentSnapshot, EditTransaction, ExpectedDocumentRevision
 }
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
 use std.nogc_sync_mut.sffi.io.{path_absolute}
 use compiler.semantics.perf.perf_analysis_contracts_v1.{
     LoopIdiomCandidateV1, PerfFindingRecordV1, PerfFixApplicability,
@@ -120,6 +121,15 @@ pub struct PerfSafeEditBatchResultV1:
 
 fn _contains_suppression_annotation(text_val: text) -> bool:
     text_val.contains("@allow(") or text_val.contains("#[allow(") or text_val.contains("#![allow(") or text_val.contains("#!allow(")
+
+# Occurrences of every suppression spelling in `text_val`. The post-apply
+# guard compares counts, so a file that already holds an `@allow(` still
+# refuses an edit that adds another.
+fn _suppression_annotation_count(text_val: text) -> i64:
+    var n = 0
+    for marker in ["@allow(", "#[allow(", "#![allow(", "#!allow("]:
+        n = n + text_val.split(marker).len() - 1
+    n
 
 fn _first_undischarged_reason(obligations: [SafetyObligationStatusV1]) -> text:
     for ob in obligations:
@@ -381,6 +391,7 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
     var admitted_fix_candidates: [FixCandidate] = []
     var accepted_spans_by_file: Dict<text, [Span]> = {}
     var accepted_ids_by_file: Dict<text, [text]> = {}
+    var parses_by_file: Dict<text, bool> = {}
     var skipped_ids: [text] = []
 
     for cand in sorted_candidates:
@@ -441,7 +452,13 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
 
         # Validate 3 (`I05`): incomplete parse or type failure blocks `VerifiedSafe`
         val initial_parses = match doc_opt:
-            case Some(d): source_parses(cand.file, d.body)
+            case Some(d):
+                if parses_by_file.contains_key(cand.file):
+                    parses_by_file[cand.file]
+                else:
+                    val parsed_flag = source_parses(cand.file, d.body)
+                    parses_by_file[cand.file] = parsed_flag
+                    parsed_flag
             case None: true
         if req.has_parse_or_type_errors or not initial_parses:
             skipped_ids.push(cand.action_id)
@@ -540,7 +557,9 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
     # Apply non-overlapping validated candidates per file via canonical `EditTransaction`
     var final_docs: [DocumentSnapshot] = []
     var changed_files: [text] = []
-    var rolled_back_files: Dict<text, bool> = {}
+    # File -> why its transaction was rolled back.
+    var rolled_back_files: Dict<text, text> = {}
+    var suppression_rollbacks: Dict<text, bool> = {}
     var rolled_back_count = 0
 
     for orig_doc in req.documents:
@@ -566,15 +585,21 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
 
         val batch_apply = base_tx.apply(combined)
         if not batch_apply.applied():
-            rolled_back_files[orig_doc.file] = true
+            rolled_back_files[orig_doc.file] = "transaction refused the combined edit; file left at the original snapshot"
             rolled_back_count = rolled_back_count + 1
             final_docs.push(orig_doc)
             continue
 
         val updated_body = batch_apply.text_of(orig_doc.file)
         # Step 6 (`Check`) + Step 8 (`Recover`): re-parse updated document!
-        if not source_parses(orig_doc.file, updated_body) or _contains_suppression_annotation(updated_body) and not _contains_suppression_annotation(orig_doc.body):
-            rolled_back_files[orig_doc.file] = true
+        val adds_suppression = _suppression_annotation_count(updated_body) > _suppression_annotation_count(orig_doc.body)
+        if not source_parses(orig_doc.file, updated_body):
+            rolled_back_files[orig_doc.file] = "post-apply reparse check failed; transaction rolled back to original snapshot"
+            rolled_back_count = rolled_back_count + 1
+            final_docs.push(orig_doc)
+        elif adds_suppression:
+            rolled_back_files[orig_doc.file] = "edited text adds an @allow suppression beyond those in the original; transaction rolled back to original snapshot"
+            suppression_rollbacks[orig_doc.file] = true
             rolled_back_count = rolled_back_count + 1
             final_docs.push(orig_doc)
         else:
@@ -594,9 +619,10 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
             skipped_ids.push(ac.action_id)
             all_records.push(PerfSafeEditRecordV1(
                 action_id: ac.action_id, rule_id: ac.rule_id, function_id: ac.function_id,
-                file: ac.file, status: PerfSafeEditStatus.PostApplyCheckFailed,
+                file: ac.file,
+                status: (if suppression_rollbacks.contains_key(ac.file): PerfSafeEditStatus.SuppressionRejected else: PerfSafeEditStatus.PostApplyCheckFailed),
                 reached_stage: PerfEditLifecycleStage.Recover,
-                reason: "post-apply reparse check failed; transaction rolled back to original snapshot",
+                reason: rolled_back_files[ac.file],
                 before_version: b_ver, before_hash: b_hash, after_hash: b_hash,
                 dependency_fingerprint: ac.dependency_fingerprint,
                 obligations_checked: ac.obligations.len(), rolled_back: true
@@ -624,30 +650,47 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
         rolled_back_count: rolled_back_count
     )
 
-fn _workspace_root_for_path(file_path: text) -> text:
-    val norm = file_path.replace("\\", "/")
-    val slash = norm.find("/")
-    if norm.starts_with("/") and slash == 0:
+# `norm` is an absolute path with forward slashes: it starts with "/" or with a
+# drive prefix such as "C:/" (the only caller checks this first).
+fn _workspace_root_for_path(norm: text) -> text:
+    if norm.starts_with("/"):
         val second = norm.slice(1, norm.byte_len()).find("/")
         if second > 0:
             return norm.slice(0, second + 1)
         return "/"
-    if norm.byte_len() >= 3 and norm.slice(1, 3) == ":/":
-        return norm.slice(0, 3)
-    "."
+    norm.slice(0, 3)
 
-fn _canonical_tx_path(file_path: text) -> (text, text):
+fn _host_absolute_path(file_path: text) -> text:
+    val abs_opt = unsafe(capabilities: [ffi]):
+        path_absolute(file_path)
+    abs_opt ?? ""
+
+fn _canonical_tx_path(host: PerfSafeEditFileHostV1, file_path: text) -> (text, text):
     val norm = file_path.replace("\\", "/")
     if norm.starts_with("/") or (norm.byte_len() >= 3 and norm.slice(1, 3) == ":/"):
         return (_workspace_root_for_path(norm), norm)
-    val abs_opt = unsafe(capabilities: [ffi]):
-        path_absolute(file_path)
-    val abs_str = (abs_opt ?? "").replace("\\", "/")
+    val abs_str = host.absolute(file_path).replace("\\", "/")
     if abs_str != "":
         val last_slash = abs_str.rfind("/")
         val parent = if last_slash > 0: abs_str.slice(0, last_slash) else: "."
         return (parent, abs_str)
     (".", "./" + norm)
+
+# The file operations the disk commit uses (`absolute` gives "" when the host
+# cannot resolve a relative path). Production passes the real
+# file system; a test passes functions that fail or change the file at a
+# chosen step.
+pub struct PerfSafeEditFileHostV1:
+    is_directory: fn(text) -> bool
+    exists: fn(text) -> bool
+    read: fn(text) -> text
+    atomic_write: fn(text, text) -> bool
+    absolute: fn(text) -> text
+
+pub fn default_perf_safe_edit_file_host_v1() -> PerfSafeEditFileHostV1:
+    PerfSafeEditFileHostV1(
+        is_directory: is_dir, exists: file_exists, read: file_read,
+        atomic_write: file_atomic_write, absolute: _host_absolute_path)
 
 # Explicit disk-commit entry point invoked ONLY when `--fix-safe` is requested.
 # Re-verifies on-disk source equality before writing via `file_atomic_write`.
@@ -658,19 +701,39 @@ pub fn commit_perf_safe_edits_for_file_v1(
     analyzed_source: text,
     findings: [PerfFindingRecordV1]
 ) -> Result<PerfSafeEditBatchResultV1, text>:
-    if not file_exists(file_path):
+    commit_perf_safe_edits_with_host_v1(
+        default_perf_safe_edit_file_host_v1(), file_path, analyzed_source, findings)
+
+# The same commit over an explicit file host.
+#
+# A candidate's dependency fingerprint, when it has one, must be the SHA-256
+# of `analyzed_source`: that is what the lint rule stamps on the candidates it
+# builds from this text. A candidate stamped from any other revision is
+# refused as `semantic_dependency_changed`.
+# reason: CLI boundary helper taking analyzed file path and source text
+@allow(primitive_api)
+pub fn commit_perf_safe_edits_with_host_v1(
+    host: PerfSafeEditFileHostV1,
+    file_path: text,
+    analyzed_source: text,
+    findings: [PerfFindingRecordV1]
+) -> Result<PerfSafeEditBatchResultV1, text>:
+    if host.is_directory(file_path):
+        return Err(file_path + ": is a directory; --fix-safe needs a source file")
+    if not host.exists(file_path):
         return Err(file_path + ": file disappeared before --fix-safe commit")
-    val disk_before = file_read(file_path)
+    val disk_before = host.read(file_path)
     if disk_before != analyzed_source:
         return Err(file_path + ": source changed on disk since analysis; rerun lint --fix-safe")
 
-    val (ws_root, tx_file) = _canonical_tx_path(file_path)
+    val (ws_root, tx_file) = _canonical_tx_path(host, file_path)
     var remapped_findings: [PerfFindingRecordV1] = []
+    val src_hash = sha256_text(analyzed_source)
     var deps: Dict<text, text> = {}
     for f in findings:
         var remapped_cands: [LoopIdiomCandidateV1] = []
         for c in f.fix_candidates:
-            deps[c.function_id] = c.dependency_fingerprint
+            deps[c.function_id] = src_hash
             var rc = c
             rc.file = tx_file
             remapped_cands.push(rc)
@@ -679,7 +742,6 @@ pub fn commit_perf_safe_edits_for_file_v1(
         rf.fix_candidates = remapped_cands
         remapped_findings.push(rf)
 
-    val src_hash = sha256_text(analyzed_source)
     val req = PerfSafeEditRequestV1(
         workspace_root: ws_root,
         documents: [DocumentSnapshot.new(tx_file, 1, src_hash, analyzed_source)],
@@ -693,9 +755,9 @@ pub fn commit_perf_safe_edits_for_file_v1(
         return Ok(batch_res)
 
     val updated_text = batch_res.final_documents[0].body
-    if file_read(file_path) != analyzed_source:
+    if host.read(file_path) != analyzed_source:
         return Err(file_path + ": source changed concurrently before --fix-safe write; aborted")
-    if not file_atomic_write(file_path, updated_text):
+    if not host.atomic_write(file_path, updated_text):
         return Err(file_path + ": atomic write failed during --fix-safe")
     Ok(batch_res)
 
@@ -704,4 +766,5 @@ export PerfEditPreviewV1, PerfSafeEditRecordV1, PerfSafeEditRequestV1, PerfSafeE
 export discover_perf_edit_candidates_v1, preview_perf_edit_candidate_v1
 export project_loop_candidate_to_fix_candidate_v1, project_perf_finding_to_diagnostic_v1
 export build_perf_diagnostic_batch_v1, apply_perf_safe_edits_in_memory_v1
-export commit_perf_safe_edits_for_file_v1
+export commit_perf_safe_edits_for_file_v1, commit_perf_safe_edits_with_host_v1
+export PerfSafeEditFileHostV1, default_perf_safe_edit_file_host_v1

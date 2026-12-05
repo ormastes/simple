@@ -95,6 +95,10 @@ int64_t rt_fork_parent_user_cpu_micros(void) { return 0; }
 int64_t rt_fork_parent_system_cpu_micros(void) { return 0; }
 int64_t rt_value_bool(int64_t value) { return value ? 1 : 0; }
 int64_t rt_array_get_text(SplArray* array, int64_t idx) { (void)array; (void)idx; return 0; }
+/* Link-only: runtime_process.c byte-array helpers the pin checks never reach. */
+SplArray* rt_byte_array_new_len(uint64_t len) { (void)len; return NULL; }
+int64_t rt_array_bytes_basis_len(SplArray* array) { (void)array; return -1; }
+int64_t rt_array_bytes_basis_ptr(SplArray* array) { (void)array; return 0; }
 
 /* runtime_process.c keeps the raw-fd close/spawn; the pin itself (raw,
  * owned, acquire, digest) lives in runtime_process_owned.c, the TU the Rust
@@ -243,7 +247,35 @@ static int run_pinned_child(int64_t owned, const char* argv0, char* out, size_t 
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+/* Build this executable with a private partition library and a canonical
+ * RUNPATH to check the worker receipt digest from a live dynlib producer. */
+static int test_producer_digests(void) {
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) return 2;
+    path[n] = '\0';
+    int64_t pin = rt_process_pin_executable_owned(path);
+    if (pin <= 0) return 2;
+    SplArray* image = rt_process_pinned_executable_producer_sha256_value(pin);
+    SplArray* closure = rt_process_pinned_executable_sha256_value(pin);
+    uint8_t expected[32];
+    bool image_matches = image && rt_array_len(image) == 32 && sha256_path(path, expected);
+    bool closure_differs = false;
+    for (int i = 0; image_matches && i < 32; i++) {
+        image_matches = rt_array_get(image, i) == expected[i];
+        if (closure && rt_array_len(closure) == 32 && rt_array_get(closure, i) != expected[i])
+            closure_differs = true;
+    }
+    if (image) rt_array_free(image);
+    if (closure) rt_array_free(closure);
+    bool closed = rt_process_close_pinned_executable_owned(pin);
+    if (!image_matches || !closure_differs || !closed) return 1;
+    puts("PASS: loaded producer matches receipt image and sealed launch bundle");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-dynlib-producer") == 0) return test_producer_digests();
     if (argc == 2 && strcmp(argv[1], "--pinned-child") == 0) {
         char exe[PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);

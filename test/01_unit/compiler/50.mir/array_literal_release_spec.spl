@@ -1,0 +1,570 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A fresh array of value structs is released when it dies (seed #14275 twin)
+
+A function returning an array literal of value structs, with the caller dropping the result,
+leaked the array and its element blocks on every call. A FRESH `[S]` local (an array literal,
+or a plain call of a function whose every result is an array literal of owned elements) or a
+discarded fresh-array call result that dies without escaping is released: the buffer through
+`rt_array_free` and, when every element is provably a block the array alone holds, each
+element's outer block first through a guarded `rt_free` in a per-element loop (`arrrel_*`
+blocks). An array of classes, or a literal with an element whose snapshot is not confirmed,
+frees the buffer only.
+
+Owned element = a struct literal of the element type, a fresh-struct call, a value struct
+snapshotted from a named place, (a place the SAME literal repeats; a single-mention place aliases and is NOT owned), or a parameter's moved entry copy (see
+`array_literal_place_copy_spec`). Negatives: returned, stored (field / global / collection),
+captured, indexed to a bare element, aliased, reassigned or used by any other method keeps the
+array; a callee that builds its result by `push` or returns a field/global is not fresh.
+
+Counts are `(rt_array_free calls, element-release loops)` in the named MIR function. Opt-in:
+`free_returned_structs` (AOT LLVM lane). MIR level only: not a native-build result.
+Narrower than the seed: field / global / index place elements are not admitted into
+`fresh_array_returns` (their snapshot is not proven for the callee), so such a callee's result
+is kept.
+See doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val ARRAY_RELEASE_SOURCE = """
+struct Memo:
+    length: i64
+
+class Node:
+    v: i64
+
+struct Wrap:
+    m: Memo
+
+struct Holder:
+    items: [Memo]
+
+var KEEP: [Memo] = []
+var KEEP_ALL: [[Memo]] = []
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn pairc(x: Memo) -> [Memo]:
+    [x, x]
+
+fn lit2(a: i64) -> [Memo]:
+    [Memo(length: a), Memo(length: a + 1)]
+
+fn via_calls(a: i64) -> [Memo]:
+    [make(a), make(a + 1)]
+
+fn branchy(a: i64) -> [Memo]:
+    if a > 0:
+        return [Memo(length: a)]
+    [Memo(length: 0), Memo(length: 1)]
+
+fn field_alias(h: Holder) -> [Memo]:
+    h.items
+
+fn push_built(x: Memo) -> [Memo]:
+    var r = [x]
+    r.push(x)
+    r
+
+fn global_alias() -> [Memo]:
+    KEEP
+
+fn drop_len(m: Memo) -> i64:
+    val r = pairc(m)
+    r.len()
+
+fn drop_index_read(m: Memo) -> i64:
+    val r = pairc(m)
+    r[1].length + r[0].length
+
+fn drop_lit2(n: i64) -> i64:
+    val r = lit2(n)
+    r.len()
+
+fn drop_via_calls(n: i64) -> i64:
+    val r = via_calls(n)
+    r[0].length
+
+fn drop_branchy(n: i64) -> i64:
+    val r = branchy(n)
+    r.len()
+
+fn drop_discarded(m: Memo) -> i64:
+    pairc(m)
+    0
+
+fn drop_early(m: Memo, n: i64) -> i64:
+    val r = pairc(m)
+    if n < 0:
+        return 0
+    r.len()
+
+fn drop_in_loop(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = pairc(m)
+        acc = acc + r[1].length
+        i = i + 1
+    acc
+
+fn lit_struct_local(n: i64) -> i64:
+    val r = [Memo(length: n), Memo(length: n + 1)]
+    r.len()
+
+fn lit_place_local(m: Memo) -> i64:
+    val r = [m, m]
+    r[0].length
+
+fn class_lit() -> i64:
+    val r = [Node(v: 1), Node(v: 2)]
+    r.len()
+
+fn one_mut(mut x: Memo) -> [Memo]:
+    [x]
+
+fn one_wrap(x: Memo) -> [Memo]:
+    [x]
+
+fn one_local(n: i64) -> [Memo]:
+    val a = Memo(length: n)
+    [a]
+
+fn one_read(x: Memo) -> [Memo]:
+    val n = x.length
+    [x, Memo(length: n)]
+
+fn drop_one_mut(m: Memo) -> i64:
+    val r = one_mut(m)
+    r.len()
+
+fn drop_one_wrap(m: Memo) -> i64:
+    val r = one_wrap(m)
+    r.len()
+
+fn drop_one_local(n: i64) -> i64:
+    val r = one_local(n)
+    r.len()
+
+fn drop_one_read(m: Memo) -> i64:
+    val r = one_read(m)
+    r.len()
+
+fn lit_single_place(m: Memo) -> i64:
+    val r = [m]
+    r.len()
+
+fn lit_single_field(w: Wrap) -> i64:
+    val r = [w.m]
+    r.len()
+
+fn lit_dup_field(w: Wrap) -> i64:
+    val r = [w.m, w.m]
+    r.len()
+
+fn lit_index_place(xs: [Memo]) -> i64:
+    val r = [xs[0], xs[0]]
+    r.len()
+
+fn keep_returned(m: Memo) -> [Memo]:
+    val r = pairc(m)
+    r
+
+fn keep_in_field(m: Memo) -> i64:
+    val r = pairc(m)
+    val h = Holder(items: r)
+    h.items.len()
+
+fn keep_in_global(m: Memo) -> i64:
+    val r = pairc(m)
+    KEEP = r
+    KEEP.len()
+
+fn keep_pushed(m: Memo) -> i64:
+    val r = pairc(m)
+    KEEP_ALL.push(r)
+    KEEP_ALL.len()
+
+fn keep_bare_element(m: Memo) -> i64:
+    val r = pairc(m)
+    val e = r[0]
+    e.length
+
+fn keep_captured(m: Memo) -> i64:
+    val r = pairc(m)
+    val f = \: r.len()
+    f()
+
+fn keep_other_method(m: Memo) -> i64:
+    val r = pairc(m)
+    r.first().length
+
+fn keep_reassigned(m: Memo) -> i64:
+    var r = pairc(m)
+    r = pairc(m)
+    r.len()
+
+fn keep_alias(m: Memo) -> i64:
+    val r = pairc(m)
+    val s = r
+    s.len()
+
+fn keep_not_fresh_field(h: Holder) -> i64:
+    val r = field_alias(h)
+    r.len()
+
+fn keep_not_fresh_push_built(m: Memo) -> i64:
+    val r = push_built(m)
+    r.len()
+
+fn keep_not_fresh_global() -> i64:
+    val r = global_alias()
+    r.len()
+
+fn keep_lit_local_returned(n: i64) -> [Memo]:
+    val r = [Memo(length: n)]
+    r
+
+fn keep_lit_pushed(n: i64) -> i64:
+    val r = [Memo(length: n)]
+    KEEP_ALL.push(r)
+    n
+
+struct Inner:
+    v: i64
+
+struct Outer:
+    length: i64
+    inner: Inner
+
+var KEEP_INNER: [Inner] = []
+
+fn brk_edge(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = pairc(m)
+        if i > 3:
+            break
+        acc = acc + r[1].length
+        i = i + 1
+    acc
+
+fn cont_edge(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = pairc(m)
+        i = i + 1
+        if i < 3:
+            continue
+        acc = acc + r[0].length
+    acc
+
+fn brk_inner_loop_only(m: Memo, n: i64) -> i64:
+    val r = pairc(m)
+    var j = 0
+    while j < n:
+        j = j + 1
+        if j == 2:
+            break
+    r.len() + j
+
+fn brk_before_let(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        if i > 5:
+            break
+        val r = pairc(m)
+        acc = acc + r.len()
+        i = i + 1
+    acc
+
+fn brk_array_outside_loop(m: Memo, n: i64) -> i64:
+    val r = pairc(m)
+    var i = 0
+    while i < n:
+        if i > 3:
+            break
+        i = i + 1
+    r.len() + i
+
+fn brk_lit_edge(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = [Memo(length: i), Memo(length: 2)]
+        if i > 3:
+            continue
+        acc = acc + r[0].length
+        i = i + 1
+    acc
+
+fn for_over_fresh(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        s = s + e.length
+    s
+
+fn for_with_break(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        if e.length > 100:
+            break
+        s = s + e.length
+    s
+
+fn for_with_return(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        if e.length > 1:
+            return 7
+        s = s + e.length
+    s
+
+fn keep_for_pushed(m: Memo) -> i64:
+    val r = pairc(m)
+    for e in r:
+        KEEP.push(e)
+    KEEP.len()
+
+fn keep_for_bound(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        val c = e
+        t = t + c.length
+    t
+
+fn keep_for_passed(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        t = t + make(e.length).length + pass_through(e).length
+    t
+
+fn keep_for_returned(m: Memo) -> Memo:
+    val r = pairc(m)
+    for e in r:
+        return e
+    m
+
+fn keep_for_captured(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        val f = \: e.length
+        t = t + f()
+    t
+
+fn pass_through(x: Memo) -> Memo:
+    x
+
+fn make_outer(n: i64) -> Outer:
+    Outer(length: n, inner: Inner(v: n))
+
+fn inner_lit(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: Inner(v: 3))]
+    r[0].inner.v + r[1].length
+
+fn inner_via_fresh_call(n: i64) -> i64:
+    val r = [make_outer(n), make_outer(n + 1)]
+    r[0].inner.v
+
+fn inner_for_scalar(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: Inner(v: 3))]
+    var s = 0
+    for e in r:
+        s = s + e.inner.v
+    s
+
+fn inner_one_element_lacks_it(n: i64, i: Inner) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: i)]
+    r[0].inner.v
+
+fn inner_place_element(o: Outer) -> i64:
+    val r = [o, o]
+    r[0].inner.v
+
+fn keep_inner_read_out(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1))]
+    val q = r[0].inner
+    q.v
+
+fn keep_inner_stored(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1))]
+    KEEP_INNER.push(r[0].inner)
+    n
+"""
+
+fn array_release_mir_with(enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(ARRAY_RELEASE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ARRAY_RELEASE_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _ARRAY_RELEASE_MIR: MirModule? = None
+var _ARRAY_RELEASE_OFF: MirModule? = None
+
+fn array_release_mir() -> MirModule:
+    if not _ARRAY_RELEASE_MIR.?:
+        _ARRAY_RELEASE_MIR = Some(array_release_mir_with(true))
+    _ARRAY_RELEASE_MIR.unwrap()
+
+fn array_release_off() -> MirModule:
+    if not _ARRAY_RELEASE_OFF.?:
+        _ARRAY_RELEASE_OFF = Some(array_release_mir_with(false))
+    _ARRAY_RELEASE_OFF.unwrap()
+
+fn release_counts(mir: MirModule, mir_function_name: text) -> [i64]:
+    """[rt_array_free calls, element-release loops, rt_free calls] of the named function; [-1, -1, -1] when missing."""
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            var array_free = 0
+            var loops = 0
+            var frees = 0
+            for block in function.blocks:
+                if (block.label ?? "") == "arrrel_cond":
+                    loops = loops + 1
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        array_free = array_free + 1
+                                    if name == "rt_free":
+                                        frees = frees + 1
+                                case _: ()
+                        case _: ()
+            return [array_free, loops, frees]
+    [-1, -1, -1]
+
+fn array_release_pair(mir_function_name: text) -> [i64]:
+    val c = release_counts(array_release_mir(), mir_function_name)
+    [c[0], c[1]]
+
+describe "fresh array of structs is released when it dies (#14275 twin)":
+    it "frees a fresh-array call result with its elements":
+        for name in ["drop_len", "drop_index_read", "drop_lit2", "drop_via_calls", "drop_branchy", "drop_discarded"]:
+            expect(array_release_pair(name)).to_equal([1, 1])
+
+    it "frees on every exit and each iteration":
+        # `return 0` edge + fall-through; the loop body list end is one site run every iteration
+        expect(array_release_pair("drop_early")).to_equal([2, 2])
+        expect(array_release_pair("drop_in_loop")).to_equal([1, 1])
+
+    it "frees a literal local with owned elements, snapshots included":
+        expect(array_release_pair("lit_struct_local")).to_equal([1, 1])
+        expect(array_release_pair("lit_place_local")).to_equal([1, 1])
+
+    it "frees only the buffer of an array of classes":
+        expect(array_release_pair("class_lit")).to_equal([1, 0])
+
+    it "frees only the buffer when an element's snapshot is not confirmed":
+        # an index place is not snapshotted by the twin (decoded element is `i64`-typed): the two elements
+        # may be one block, so the elements are never freed (buffer only, no element loop)
+        expect(array_release_pair("lit_index_place")).to_equal([1, 0])
+
+    it "never frees an element the array does not own (single-mention place aliases the original)":
+        # `[m]` / `[w.m]` store the place as is: buffer only, no element loop. A repeated place is snapshotted.
+        expect(array_release_pair("lit_single_place")).to_equal([1, 0])
+        expect(array_release_pair("lit_single_field")).to_equal([1, 0])
+        expect(array_release_pair("lit_dup_field")).to_equal([1, 1])
+
+    it "does not treat a callee's single-mention place as a fresh array of owned elements":
+        # the callee stores `x` / `a` as is (it aliases the original), so its result is kept: no free at all
+        for name in ["drop_one_mut", "drop_one_wrap", "drop_one_local", "drop_one_read"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
+
+    it "emits one guarded element free per release loop":
+        expect(release_counts(array_release_mir(), "drop_len")[2]).to_equal(1)
+        expect(release_counts(array_release_mir(), "drop_early")[2]).to_equal(2)
+
+describe "fresh array of structs that escapes is kept":
+    it "keeps an array returned, stored, captured, indexed bare, aliased or reassigned":
+        for name in ["keep_returned", "keep_in_field", "keep_in_global", "keep_pushed", "keep_bare_element", "keep_captured", "keep_other_method", "keep_reassigned", "keep_alias", "keep_lit_local_returned", "keep_lit_pushed"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
+
+    it "keeps the result of a callee that is not fresh":
+        for name in ["keep_not_fresh_field", "keep_not_fresh_push_built", "keep_not_fresh_global"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
+
+    it "frees nothing for the array a callee returns":
+        for name in ["pairc", "lit2", "via_calls", "branchy", "push_built", "field_alias"]:
+            expect(array_release_pair(name)[0]).to_equal(0)
+
+    it "never frees the moved entry copy of the returned parameter":
+        # `[x, x]` returns the snapshot and the entry copy itself; the bare mention is an escape
+        expect(release_counts(array_release_mir(), "pairc")[2]).to_equal(0)
+
+describe "fresh array release is opt-in":
+    it "emits nothing without free_returned_structs":
+        for name in ["drop_len", "drop_discarded", "lit_struct_local", "class_lit", "drop_in_loop"]:
+            expect(release_counts(array_release_off(), name)).to_equal([0, 0, 0])
+
+describe "fresh array release on break / continue edges and after a for loop (#14325 twin)":
+    it "frees on break and continue edges that leave the array's scope":
+        # edge + list end
+        for name in ["brk_edge", "cont_edge", "brk_lit_edge"]:
+            expect(array_release_pair(name)).to_equal([2, 2])
+
+    it "adds nothing for a break that does not leave the array's scope":
+        for name in ["brk_inner_loop_only", "brk_array_outside_loop", "brk_before_let"]:
+            expect(array_release_pair(name)).to_equal([1, 1])
+
+    it "frees after a for loop whose variable only reads scalars":
+        expect(array_release_pair("for_over_fresh")).to_equal([1, 1])
+        expect(array_release_pair("for_with_break")).to_equal([1, 1])
+        # return in the body: edge + fall-through
+        expect(array_release_pair("for_with_return")).to_equal([2, 2])
+
+    it "keeps the array when the loop variable escapes":
+        for name in ["keep_for_pushed", "keep_for_bound", "keep_for_passed", "keep_for_returned", "keep_for_captured"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
+
+describe "inner value-struct blocks of literal elements (#14325 twin)":
+    it "frees the inner block of every element when all of them own it":
+        # outer block + one inner block per element
+        for name in ["inner_lit", "inner_via_fresh_call", "inner_for_scalar"]:
+            val c = release_counts(array_release_mir(), name)
+            expect("{name} {c[0]} {c[1]} {c[2]}").to_equal("{name} 1 1 2")
+
+    it "frees only the outer block when ownership of the inner is not proven":
+        for name in ["inner_one_element_lacks_it", "inner_place_element"]:
+            val c = release_counts(array_release_mir(), name)
+            expect("{name} {c[0]} {c[1]} {c[2]}").to_equal("{name} 1 1 1")
+
+    it "keeps the array when an inner block is read out":
+        for name in ["keep_inner_read_out", "keep_inner_stored"]:
+            expect(array_release_pair(name)).to_equal([0, 0])

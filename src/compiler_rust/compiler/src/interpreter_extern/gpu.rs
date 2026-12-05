@@ -529,6 +529,12 @@ use simple_runtime::value::gpu_vulkan::{
     rt_vk_kernel_free, rt_vk_kernel_launch, rt_vk_kernel_launch_1d,
 };
 
+use simple_runtime::cuda_runtime::{
+    rt_cuda_destroy_external_memory, rt_cuda_destroy_external_semaphore, rt_cuda_external_memory_devptr,
+    rt_cuda_import_external_memory_fd, rt_cuda_import_external_semaphore_fd, rt_cuda_signal_external_semaphore,
+    rt_cuda_vulkan_interop_supported, rt_cuda_wait_external_semaphore,
+};
+
 #[cfg(feature = "cuda")]
 use simple_runtime::cuda_runtime::{
     rt_cuda_available, rt_cuda_ctx_create, rt_cuda_ctx_destroy, rt_cuda_ctx_set_current, rt_cuda_ctx_synchronize,
@@ -2175,6 +2181,137 @@ pub fn rt_cuda_memset_d32_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
+#[cfg(not(feature = "cuda"))]
+fn dl_launch_f64_ptx(
+    fns: &cuda_dlopen::CudaFns,
+    ptx_src: &str,
+    kernel_name: &str,
+    grid_x: u32,
+    block_x: u32,
+    params: &mut [*mut std::os::raw::c_void],
+) -> i64 {
+    let ctx_rc = dl_ensure_context(fns);
+    if ctx_rc != 0 {
+        return ctx_rc;
+    }
+    let Ok(ptx) = CString::new(ptx_src) else {
+        return -1;
+    };
+    let Ok(name) = CString::new(kernel_name) else {
+        return -1;
+    };
+    unsafe {
+        let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let load_err = (fns.module_load_data)(&mut module, ptx.as_ptr().cast());
+        if load_err != 0 {
+            return dl_status(load_err);
+        }
+        let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let func_err = (fns.module_get_function)(&mut func, module, name.as_ptr());
+        if func_err != 0 {
+            (fns.module_unload)(module);
+            return dl_status(func_err);
+        }
+        let launch_err = (fns.launch_kernel)(
+            func,
+            grid_x,
+            1,
+            1,
+            block_x,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if launch_err != 0 {
+            (fns.module_unload)(module);
+            return dl_status(launch_err);
+        }
+        let sync_err = (fns.ctx_synchronize)();
+        (fns.module_unload)(module);
+        dl_status(sync_err)
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn dl_launch_f64_scalar_reduction(
+    fns: &cuda_dlopen::CudaFns,
+    ptx_src: &str,
+    kernel_name: &str,
+    dst_host_bits: i64,
+    src: i64,
+    n: i64,
+) -> i64 {
+    let ctx_rc = dl_ensure_context(fns);
+    if ctx_rc != 0 {
+        return ctx_rc;
+    }
+    let Ok(ptx) = CString::new(ptx_src) else {
+        return -1;
+    };
+    let Ok(name) = CString::new(kernel_name) else {
+        return -1;
+    };
+    unsafe {
+        let mut out_dev: u64 = 0;
+        let alloc_err = (fns.mem_alloc)(&mut out_dev, std::mem::size_of::<f64>());
+        if alloc_err != 0 {
+            return dl_status(alloc_err);
+        }
+        let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let load_err = (fns.module_load_data)(&mut module, ptx.as_ptr().cast());
+        if load_err != 0 {
+            (fns.mem_free)(out_dev);
+            return dl_status(load_err);
+        }
+        let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let func_err = (fns.module_get_function)(&mut func, module, name.as_ptr());
+        if func_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(func_err);
+        }
+        let mut dst_arg = out_dev;
+        let mut src_arg = src as u64;
+        let mut n_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let launch_err = (fns.launch_kernel)(
+            func,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if launch_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(launch_err);
+        }
+        let sync_err = (fns.ctx_synchronize)();
+        if sync_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(sync_err);
+        }
+        let copy_err = (fns.memcpy_dtoh)(dst_host_bits as *mut std::os::raw::c_void, out_dev, std::mem::size_of::<f64>());
+        (fns.module_unload)(module);
+        (fns.mem_free)(out_dev);
+        dl_status(copy_err)
+    }
+}
+
 pub fn rt_cuda_f64_binary_op_fn(args: &[Value]) -> Result<Value, CompileError> {
     let dst = arg_i64(args, 0, "rt_cuda_f64_binary_op", 5)?;
     let left = arg_i64(args, 1, "rt_cuda_f64_binary_op", 5)?;
@@ -2187,7 +2324,42 @@ pub fn rt_cuda_f64_binary_op_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || left <= 0 || right <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let kernel_name = match op {
+            0 => "f64_add",
+            1 => "f64_sub",
+            2 => "f64_mul",
+            3 => "f64_div",
+            _ => return Ok(Value::Int(-1)),
+        };
+        let mut dst_arg = dst as u64;
+        let mut left_arg = left as u64;
+        let mut right_arg = right as u64;
+        let mut n_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut left_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut right_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_BINARY_PTX,
+            kernel_name,
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2201,7 +2373,20 @@ pub fn rt_cuda_f64_sum_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst_host_bits <= 0 || src <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(dl_launch_f64_scalar_reduction(
+            fns,
+            simple_runtime::cuda_runtime::F64_SUM_PTX,
+            "f64_sum",
+            dst_host_bits,
+            src,
+            n,
+        )))
     }
 }
 
@@ -2216,7 +2401,25 @@ pub fn rt_cuda_f64_minmax_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst_host_bits <= 0 || src <= 0 || n <= 0 {
+            return Ok(Value::Int(-1));
+        }
+        let kernel_name = match op {
+            0 => "f64_min",
+            1 => "f64_max",
+            _ => return Ok(Value::Int(-1)),
+        };
+        Ok(Value::Int(dl_launch_f64_scalar_reduction(
+            fns,
+            simple_runtime::cuda_runtime::F64_MINMAX_PTX,
+            kernel_name,
+            dst_host_bits,
+            src,
+            n,
+        )))
     }
 }
 
@@ -2232,7 +2435,37 @@ pub fn rt_cuda_f64_sum_axis_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || rows <= 0 || cols <= 0 {
+            return Ok(Value::Int(-1));
+        }
+        let (kernel_name, n) = match axis {
+            0 => ("f64_sum_axis0", cols),
+            1 => ("f64_sum_axis1", rows),
+            _ => return Ok(Value::Int(-1)),
+        };
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut rows_arg = rows as u64;
+        let mut cols_arg = cols as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut rows_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut cols_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SUM_AXIS_PTX,
+            kernel_name,
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2247,7 +2480,39 @@ pub fn rt_cuda_f64_scalar_div_fn(args: &[Value]) -> Result<Value, CompileError> 
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let scalar = f64::from_bits(scalar_bits as u64);
+        if scalar == 0.0 {
+            return Ok(Value::Int(-1));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut n_arg = n as u64;
+        let mut scalar_arg = scalar;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut scalar_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SCALAR_DIV_PTX,
+            "f64_scalar_div",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2263,7 +2528,37 @@ pub fn rt_cuda_f64_slice_1d_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || start < 0 || step == 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut row_start_arg = start as u64;
+        let mut row_step_arg = step as u64;
+        let mut row_count_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_count_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SLICE_PTX,
+            "f64_slice_1d",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2293,7 +2588,55 @@ pub fn rt_cuda_f64_slice_2d_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0
+            || src <= 0
+            || source_cols <= 0
+            || row_start < 0
+            || row_step == 0
+            || row_count < 0
+            || col_start < 0
+            || col_step == 0
+            || col_count < 0
+        {
+            return Ok(Value::Int(-1));
+        }
+        if row_count == 0 || col_count == 0 {
+            return Ok(Value::Int(0));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut source_cols_arg = source_cols as u64;
+        let mut row_start_arg = row_start as u64;
+        let mut row_step_arg = row_step as u64;
+        let mut row_count_arg = row_count as u64;
+        let mut col_start_arg = col_start as u64;
+        let mut col_step_arg = col_step as u64;
+        let mut col_count_arg = col_count as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut source_cols_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_count_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_count_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let n = row_count.saturating_mul(col_count);
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SLICE_PTX,
+            "f64_slice_2d",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2506,6 +2849,49 @@ pub fn rt_cuda_sync_fn(_args: &[Value]) -> Result<Value, CompileError> {
         }
         Ok(Value::Int(-3))
     }
+}
+
+pub fn rt_cuda_vulkan_interop_supported_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let cuda_dev = arg_i64(args, 0, "rt_cuda_vulkan_interop_supported", 1)?;
+    Ok(Value::Int(rt_cuda_vulkan_interop_supported(cuda_dev)))
+}
+
+pub fn rt_cuda_import_external_memory_fd_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let fd = arg_i64(args, 0, "rt_cuda_import_external_memory_fd", 2)?;
+    let size = arg_i64(args, 1, "rt_cuda_import_external_memory_fd", 2)?;
+    Ok(Value::Int(rt_cuda_import_external_memory_fd(fd, size)))
+}
+
+pub fn rt_cuda_external_memory_devptr_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = arg_i64(args, 0, "rt_cuda_external_memory_devptr", 1)?;
+    Ok(Value::Int(rt_cuda_external_memory_devptr(handle)))
+}
+
+pub fn rt_cuda_destroy_external_memory_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = arg_i64(args, 0, "rt_cuda_destroy_external_memory", 1)?;
+    Ok(Value::Int(rt_cuda_destroy_external_memory(handle)))
+}
+
+pub fn rt_cuda_import_external_semaphore_fd_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let fd = arg_i64(args, 0, "rt_cuda_import_external_semaphore_fd", 1)?;
+    Ok(Value::Int(rt_cuda_import_external_semaphore_fd(fd)))
+}
+
+pub fn rt_cuda_wait_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_wait_external_semaphore", 2)?;
+    let stream = arg_i64(args, 1, "rt_cuda_wait_external_semaphore", 2)?;
+    Ok(Value::Int(rt_cuda_wait_external_semaphore(sem_handle, stream)))
+}
+
+pub fn rt_cuda_signal_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_signal_external_semaphore", 2)?;
+    let stream = arg_i64(args, 1, "rt_cuda_signal_external_semaphore", 2)?;
+    Ok(Value::Int(rt_cuda_signal_external_semaphore(sem_handle, stream)))
+}
+
+pub fn rt_cuda_destroy_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_destroy_external_semaphore", 1)?;
+    Ok(Value::Int(rt_cuda_destroy_external_semaphore(sem_handle)))
 }
 
 pub fn rt_cuda_get_error_string_fn(args: &[Value]) -> Result<Value, CompileError> {
@@ -2905,9 +3291,9 @@ pub fn rt_vk_kernel_launch_1d_fn(args: &[Value]) -> Result<Value, CompileError> 
     Ok(Value::Int(result as i64))
 }
 
-/// WebGPU availability stub — always returns false (0) in interpreter mode.
+/// WebGPU availability stub — `rt_webgpu_is_available() -> bool`; always false in interpreter mode.
 pub fn rt_webgpu_is_available_fn(_args: &[Value]) -> Result<Value, CompileError> {
-    Ok(Value::Int(0))
+    Ok(Value::Bool(false))
 }
 
 /// WebGPU init/shutdown stubs — always return false (0) in interpreter mode.
@@ -2921,7 +3307,7 @@ pub fn rt_webgpu_shutdown_fn(_args: &[Value]) -> Result<Value, CompileError> {
 
 /// `rt_opencl_is_available() -> bool`
 pub fn rt_opencl_is_available_fn(_args: &[Value]) -> Result<Value, CompileError> {
-    Ok(Value::Int(if opencl_dlopen::platform_count() > 0 { 1 } else { 0 }))
+    Ok(Value::Bool(opencl_dlopen::platform_count() > 0))
 }
 
 /// `rt_opencl_platform_count() -> i64`
@@ -3992,6 +4378,10 @@ mod vulkan_dlopen {
 
 #[path = "gpu_vulkan_async_ring.rs"]
 mod vulkan_async_ring;
+
+#[cfg(feature = "vulkan")]
+#[path = "gpu_vulkan_runtime_device.rs"]
+pub(super) mod vulkan_runtime_device;
 use vulkan_async_ring::RingResource;
 pub use vulkan_async_ring::{
     rt_vulkan_async_session_acquire_fn, rt_vulkan_async_session_cancel_fn, rt_vulkan_async_session_capacity_fn,
@@ -4604,6 +4994,39 @@ pub fn rt_vulkan_selected_device_identity_v1_fn(args: &[Value]) -> Result<Value,
     Ok(Value::text(String::new()))
 }
 
+pub fn rt_vulkan_selected_device_core_api_versions_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_core_api_versions_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_compute_queue_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_compute_queue_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_compute_limits_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_compute_limits_v1", 2)?;
+    let _selector = arg_i64(args, 1, "rt_vulkan_selected_device_compute_limits_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_resource_bounds_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_resource_bounds_v1", 2)?;
+    let _selector = arg_i64(args, 1, "rt_vulkan_selected_device_resource_bounds_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_async_session_static_origin_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _session = arg_i64(args, 0, "rt_vulkan_async_session_static_origin_v1", 2)?;
+    let _expected_device_token = arg_i64(args, 1, "rt_vulkan_async_session_static_origin_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_fp32_controls_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_fp32_controls_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
 fn vulkan_device_type_name(kind: u32) -> &'static str {
     match kind {
         1 => "integrated",
@@ -4748,6 +5171,25 @@ pub fn rt_vulkan_free_buffer_fn(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Bool(false))
 }
 
+/// Widen `-2^31 ..= u32::MAX` elements to little-endian `u32` bytes; anything
+/// outside that range is an error, never a silent truncation.
+fn pack_u32_words_le(words: &[i64], name: &str) -> Result<Vec<u8>, CompileError> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        let widened = if *word < 0 {
+            if *word < i64::from(i32::MIN) {
+                return Err(CompileError::semantic(format!("{name} word {word} is out of bounds")));
+            }
+            (*word as i32) as u32
+        } else {
+            u32::try_from(*word)
+                .map_err(|_| CompileError::semantic(format!("{name} word {word} is out of bounds")))?
+        };
+        bytes.extend_from_slice(&widened.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 /// `rt_vulkan_copy_to_buffer_u32(handle: i64, words: [u32], offset: i64) -> bool`
 ///
 /// Typed sibling of `rt_vulkan_copy_to_buffer`: the payload is a WORD array and
@@ -4772,22 +5214,7 @@ pub fn rt_vulkan_copy_to_buffer_u32_fn(args: &[Value]) -> Result<Value, CompileE
     if handle == 0 || offset < 0 {
         return Ok(Value::Bool(false));
     }
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for word in &words {
-        let widened = if *word < 0 {
-            if *word < i64::from(i32::MIN) {
-                return Err(CompileError::semantic(format!(
-                    "rt_vulkan_copy_to_buffer_u32 word {word} is out of bounds"
-                )));
-            }
-            (*word as i32) as u32
-        } else {
-            u32::try_from(*word).map_err(|_| {
-                CompileError::semantic(format!("rt_vulkan_copy_to_buffer_u32 word {word} is out of bounds"))
-            })?
-        };
-        bytes.extend_from_slice(&widened.to_le_bytes());
-    }
+    let bytes = pack_u32_words_le(&words, "rt_vulkan_copy_to_buffer_u32")?;
 
     let guard = VK_STATE.lock().unwrap();
     let s = match guard.as_ref() {
@@ -4875,37 +5302,17 @@ pub fn rt_vulkan_copy_to_buffer_fn(args: &[Value]) -> Result<Value, CompileError
     Ok(Value::Bool(true))
 }
 
-/// `rt_vulkan_compile_glsl(glsl_source: text) -> i64`
-/// Returns a shader handle (1-based), or 0 on failure.
-pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> {
-    use vulkan_dlopen::*;
-    use std::ptr;
-    let src = arg_text(args, 0, "rt_vulkan_compile_glsl", 1)?;
-    let shaderc = match get_shaderc() {
-        Some(s) => s,
-        None => return Ok(Value::Int(0)),
-    };
-    let mut guard = VK_STATE.lock().unwrap();
-    let s = match guard.as_mut() {
-        Some(s) => s,
-        None => return Ok(Value::Int(0)),
-    };
+/// Compile a GLSL compute shader to SPIR-V bytes through the dlopened shaderc.
+/// `None` when shaderc is absent, the source holds a NUL, or compilation fails.
+fn shaderc_compile_compute_spirv(src: String) -> Option<Vec<u8>> {
+    let shaderc = get_shaderc()?;
+    let src_c = std::ffi::CString::new(src).ok()?;
     unsafe {
         let compiler = (shaderc.compiler_initialize)();
         if compiler.is_null() {
-            return Ok(Value::Int(0));
+            return None;
         }
         let opts = (shaderc.compile_options_initialize)();
-        let src_c = match std::ffi::CString::new(src) {
-            Ok(c) => c,
-            Err(_) => {
-                if !opts.is_null() {
-                    (shaderc.compile_options_release)(opts);
-                }
-                (shaderc.compiler_release)(compiler);
-                return Ok(Value::Int(0));
-            }
-        };
         let fname = std::ffi::CString::new("shader.glsl").unwrap();
         let entry = std::ffi::CString::new("main").unwrap();
         let result = (shaderc.compile_into_spv)(
@@ -4917,33 +5324,50 @@ pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> 
             entry.as_ptr(),
             opts,
         );
-        let status = (shaderc.result_get_compilation_status)(result);
-        if status != 0 {
-            if !opts.is_null() {
-                (shaderc.compile_options_release)(opts);
-            }
-            (shaderc.result_release)(result);
-            (shaderc.compiler_release)(compiler);
-            return Ok(Value::Int(0));
-        }
-        let spv_ptr = (shaderc.result_get_bytes)(result) as *const u32;
-        let spv_len = (shaderc.result_get_length)(result); // bytes
-        let spv_words = spv_len / 4;
-
-        let shader_ci = VkShaderModuleCreateInfo {
-            s_type: 16,
-            p_next: ptr::null(),
-            flags: 0,
-            code_size: spv_len,
-            p_code: spv_ptr,
+        let spirv = if (shaderc.result_get_compilation_status)(result) == 0 {
+            let spv_ptr = (shaderc.result_get_bytes)(result) as *const u8;
+            let spv_len = (shaderc.result_get_length)(result); // bytes
+            Some(std::slice::from_raw_parts(spv_ptr, spv_len).to_vec())
+        } else {
+            None
         };
-        let mut shader: VkShaderModule = 0;
-        let ok = (s.fns.create_shader_module)(s.device, &shader_ci, ptr::null(), &mut shader);
         (shaderc.result_release)(result);
         if !opts.is_null() {
             (shaderc.compile_options_release)(opts);
         }
         (shaderc.compiler_release)(compiler);
+        spirv
+    }
+}
+
+/// `rt_vulkan_compile_glsl(glsl_source: text) -> i64`
+/// Returns a shader handle (1-based), or 0 on failure.
+pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> {
+    use vulkan_dlopen::*;
+    use std::ptr;
+    let src = arg_text(args, 0, "rt_vulkan_compile_glsl", 1)?;
+    let Some(spirv) = shaderc_compile_compute_spirv(src) else {
+        return Ok(Value::Int(0));
+    };
+    let mut guard = VK_STATE.lock().unwrap();
+    let s = match guard.as_mut() {
+        Some(s) => s,
+        None => return Ok(Value::Int(0)),
+    };
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    unsafe {
+        let shader_ci = VkShaderModuleCreateInfo {
+            s_type: 16,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: words.len() * 4,
+            p_code: words.as_ptr(),
+        };
+        let mut shader: VkShaderModule = 0;
+        let ok = (s.fns.create_shader_module)(s.device, &shader_ci, ptr::null(), &mut shader);
         if ok != VK_SUCCESS {
             return Ok(Value::Int(0));
         }

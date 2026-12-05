@@ -1,6 +1,30 @@
 extern fn serial_println(msg: text)
 
-use os.compositor.cursor.{CursorState}
+use os.compositor.cursor.{
+    CursorState,
+    CursorShape,
+    CURSOR_WIDTH,
+    CURSOR_HEIGHT,
+    SHAPE_ARROW,
+    cursor_shape,
+    cursor_bitmap,
+    cursor_rect
+}
+use os.compositor.dirty_rect.{DirtyRegion, IRect}
+use os.compositor.wm_core.{
+    EDGE_NONE,
+    EDGE_LEFT,
+    EDGE_RIGHT,
+    EDGE_TOP,
+    EDGE_BOTTOM,
+    detect_resize_edge,
+    apply_resize
+}
+use os.compositor.snap.{
+    SnapZone,
+    detect_snap_zone,
+    compute_snap_layout_in_work_area
+}
 use os.compositor.display_backend_core.{CompositorBackend}
 use os.compositor.input_backend.{InputBackend, input_backend_poll_event}
 # The compositor no longer names any driver-shaped event type. It used to have
@@ -23,7 +47,7 @@ use common.ui.host_input_event.{
     HOST_MOD_ALT,
     HOST_MOD_META,
 }
-use common.ui.key_code.{CANON_F4, CANON_TAB, canon_key_name}
+use common.ui.key_code.{CANON_F4, CANON_F11, CANON_M, CANON_TAB, canon_key_name}
 use common.web.browser_renderer_protocol.{
     BROWSER_RENDERER_MAX_PAYLOAD_BYTES
 }
@@ -33,7 +57,7 @@ use common.web.browser_renderer_protocol.{
 val INPUT_DRAIN_PER_FRAME: i64 = 64
 use os.drivers.framebuffer.fb_driver.{FbColor}
 use os.kernel.boot.cpu.{port_inb, port_outb}
-use common.window_protocol.geometry.{WindowId}
+use common.window_protocol.geometry.{WindowId, Rect, Point, Size}
 use common.ui.window_scene.{SharedWmScene}
 use common.ui.widget.{UITree, UIEvent}
 use common.io.window_event.{window_generation_handle}
@@ -55,7 +79,8 @@ use os.compositor.wm_action_lifecycle.{
     wm_lifecycle_resize_grip_hit
 }
 use nogc_sync_mut.ui.session.{UISession}
-use std.gc_async_mut.ui.gui_content_renderer.{gui_session_content_frame}
+use std.gc_async_mut.ui.gui_content_renderer.{GuiContentEngineCache}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use common.ui.wm_chrome_theme.{wm_chrome_theme}
 use os.compositor.shared_mdi_framebuffer_scene.{
     SharedMdiRenderWindow,
@@ -100,11 +125,61 @@ val WM_CONTENT_SCROLL_MAX_WHEEL_STEPS: i32 = 16
 # The bound also caps every O(window-count) render, hit-test, focus, and lookup
 # path owned by this class.
 val WM_COMPOSITOR_MAX_WINDOWS: i32 = 256
+val WM_WORK_AREA_TOP_BASE: i32 = 44
+val WM_WORK_AREA_TASKBAR_BASE: i32 = 56
+val WM_RESIZE_EDGE_THRESHOLD: i32 = 4
+val WM_SNAP_EDGE_THRESHOLD: i64 = 20
+val WM_PS2_MOUSE_ID_PLAIN: i64 = 0
+val WM_PS2_MOUSE_ID_WHEEL: i64 = 3
+val WM_PS2_MOUSE_ID_WHEEL_5BTN: i64 = 4
+
+fn _compositor_decode_wheel_z(byte3: i64, dev_id: i64) -> i32:
+    """Decode signed Z wheel delta from a 4-byte PS/2 IntelliMouse packet."""
+    if dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN:
+        val n = byte3 & 0x0F
+        if n > 7:
+            return (n - 16).to_i32()
+        return n.to_i32()
+    val z = byte3 & 0xFF
+    if z > 127:
+        return (z - 256).to_i32()
+    z.to_i32()
+
+fn _compositor_cursor_snapshot(c: CursorState) -> CursorState:
+    """Value copy of CursorState so in-place mutations do not alias prior damage."""
+    CursorState(
+        x: c.x,
+        y: c.y,
+        visible: c.visible,
+        hotspot_x: c.hotspot_x,
+        hotspot_y: c.hotspot_y,
+        shape: c.shape
+    )
+
+fn _compositor_scaled_px(px: i32, scale_milli: i32) -> i32:
+    """Scale a logical pixel measure using milli-scale (1000 = 1.0x)."""
+    val scale = if scale_milli <= 0: 1000 else: scale_milli
+    val scaled = (px * scale + 500) / 1000
+    if scaled < 1: 1 else: scaled
+
+fn _compositor_resize_cursor_shape(edge: i32) -> CursorShape:
+    """Map a wm_core resize edge bitmask to the corresponding CursorShape."""
+    if edge == (EDGE_LEFT | EDGE_TOP) or edge == (EDGE_RIGHT | EDGE_BOTTOM):
+        return CursorShape.ResizeNWSE
+    if edge == (EDGE_RIGHT | EDGE_TOP) or edge == (EDGE_LEFT | EDGE_BOTTOM):
+        return CursorShape.ResizeNESW
+    if (edge & (EDGE_LEFT | EDGE_RIGHT)) != 0 and (edge & (EDGE_TOP | EDGE_BOTTOM)) == 0:
+        return CursorShape.ResizeEW
+    if (edge & (EDGE_TOP | EDGE_BOTTOM)) != 0 and (edge & (EDGE_LEFT | EDGE_RIGHT)) == 0:
+        return CursorShape.ResizeNS
+    CursorShape.Arrow
 
 fn _compositor_chrome_button_at(surface: WindowSurface, px: i32, py: i32) -> text:
     """Return the window chrome button kind under desktop pixel (px, py)."""
     val lx = px - surface.x
     val ly = py - surface.y
+    if lx >= surface.width - 24 and lx < surface.width - 4 and ly >= 2 and ly < 22:
+        return "close"
     if ly >= 8 and ly < 20:
         if lx >= 12 and lx < 24:
             return "close"
@@ -112,8 +187,6 @@ fn _compositor_chrome_button_at(surface: WindowSurface, px: i32, py: i32) -> tex
             return "minimize"
         if lx >= 52 and lx < 64:
             return "maximize"
-    if lx >= surface.width - 24 and lx < surface.width and ly >= 0 and ly < 24:
-        return "close"
     ""
 
 fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool) -> i32:
@@ -357,18 +430,40 @@ class Compositor:
     gui_content_handles: [i64]
     gui_content_trees: [UITree]
     gui_content_focused_ids: [text]
+    # One retained CPU engine per GUI-session window: a fresh engine per frame
+    # leaked ~20 MB per window per frame under the seed JIT (re-loaded face).
+    gui_content_engines: GuiContentEngineCache = GuiContentEngineCache.empty()
     desktop_clipboard_text: text
     pixel_content_registry_addr: i64
     next_content_handle_index: i64
+    scale_milli: i32 = 1000
+    resize_edge: i32 = 0
+    resize_start_origin_x: i32 = 0
+    resize_start_origin_y: i32 = 0
+    drag_start_x: i32 = 0
+    drag_start_y: i32 = 0
+    drag_start_w: i32 = 0
+    drag_start_h: i32 = 0
+    ps2_mouse_has_wheel: bool = false
+    ps2_mouse_dev_id: i64 = 0
+    dirty_region: DirtyRegion? = None
+    has_rendered_frame: bool = false
+    skipped_frame_count: i64 = 0
 
     static fn with_backends(backend: CompositorBackend, input: InputBackend?, width: i32, height: i32) -> Compositor:
+        Compositor.with_backends_and_scale(backend, input, width, height, 1000)
+
+    static fn with_backends_and_scale(backend: CompositorBackend, input: InputBackend?, width: i32, height: i32, scale_milli: i32) -> Compositor:
+        val effective_scale = if scale_milli <= 0: 1000 else: scale_milli
+        var initial_dirty = DirtyRegion.new()
+        initial_dirty.add_full_screen(width, height)
         Compositor(
             surfaces: [],
             focused_idx: -1,
             backend: backend,
             input: input,
             input_queue: InputEventQueue.create(),
-            cursor: CursorState(x: width / 2, y: height / 2, visible: true, hotspot_x: 1, hotspot_y: 1),
+            cursor: CursorState(x: width / 2, y: height / 2, visible: true, hotspot_x: 0, hotspot_y: 0, shape: SHAPE_ARROW),
             desktop_bg: FbColor.rgb(0, 48, 96),
             next_id: 1,
             screen_width: width,
@@ -416,10 +511,111 @@ class Compositor:
             gui_content_handles: [],
             gui_content_trees: [],
             gui_content_focused_ids: [],
+            gui_content_engines: GuiContentEngineCache.empty(),
             desktop_clipboard_text: "",
             pixel_content_registry_addr: 0,
-            next_content_handle_index: 0
+            next_content_handle_index: 0,
+            scale_milli: effective_scale,
+            resize_edge: 0,
+            resize_start_origin_x: 0,
+            resize_start_origin_y: 0,
+            drag_start_x: 0,
+            drag_start_y: 0,
+            drag_start_w: 0,
+            drag_start_h: 0,
+            ps2_mouse_has_wheel: false,
+            ps2_mouse_dev_id: WM_PS2_MOUSE_ID_PLAIN,
+            dirty_region: Some(initial_dirty),
+            has_rendered_frame: false,
+            skipped_frame_count: 0
         )
+
+    fn _effective_scale_milli() -> i32:
+        if self.scale_milli <= 0: 1000 else: self.scale_milli
+
+    fn work_area_top() -> i32:
+        val scaled = _compositor_scaled_px(WM_WORK_AREA_TOP_BASE, self._effective_scale_milli())
+        if self.screen_height > 0 and scaled >= self.screen_height:
+            return 0
+        scaled
+
+    fn work_area_bottom() -> i32:
+        _compositor_scaled_px(WM_WORK_AREA_TASKBAR_BASE, self._effective_scale_milli())
+
+    fn work_area_height() -> i32:
+        val top = self.work_area_top()
+        val bot = self.work_area_bottom()
+        val h = self.screen_height - top - bot
+        if h >= 1:
+            return h
+        if self.screen_height > top:
+            return self.screen_height - top
+        1
+
+    me set_scale_milli(scale_milli: i32):
+        val next_scale = if scale_milli <= 0: 1000 else: scale_milli
+        if next_scale == self.scale_milli:
+            return
+        self.scale_milli = next_scale
+        self._relayout_windows_to_display()
+        self._mark_full_dirty()
+
+    me set_ps2_mouse_wheel(enabled: bool, dev_id: i64 = WM_PS2_MOUSE_ID_WHEEL):
+        self.ps2_mouse_has_wheel = enabled
+        if enabled:
+            self.ps2_mouse_dev_id = if dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN: WM_PS2_MOUSE_ID_WHEEL_5BTN else: WM_PS2_MOUSE_ID_WHEEL
+        else:
+            self.ps2_mouse_dev_id = WM_PS2_MOUSE_ID_PLAIN
+
+    me _dirty_region_mut() -> DirtyRegion:
+        if val Some(dr) = self.dirty_region:
+            return dr
+        val fresh = DirtyRegion.new()
+        self.dirty_region = Some(fresh)
+        fresh
+
+    me _mark_dirty_rect(x: i32, y: i32, w: i32, h: i32):
+        if self.screen_width <= 0 or self.screen_height <= 0 or w <= 0 or h <= 0:
+            return
+        var dr = self._dirty_region_mut()
+        var x0 = x
+        var y0 = y
+        var x1 = x + w
+        var y1 = y + h
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > self.screen_width:
+            x1 = self.screen_width
+        if y1 > self.screen_height:
+            y1 = self.screen_height
+        if x1 > x0 and y1 > y0:
+            dr.add_rect(x0, y0, x1 - x0, y1 - y0)
+        self.dirty_region = Some(dr)
+
+    me _mark_surface_dirty_rect(x: i32, y: i32, w: i32, h: i32, title_len: i32):
+        val title_w = WM_TITLE_TEXT_X + WM_TITLE_MAX_GLYPH_ADVANCE * title_len
+        val full_w = _wm_max_i32(w + WM_WINDOW_SHADOW_DX, title_w)
+        self._mark_dirty_rect(x, y, full_w, h + WM_WINDOW_SHADOW_DY)
+
+    me _mark_taskbar_dirty():
+        val bot = _wm_max_i32(64, self.work_area_bottom())
+        val ty = if self.screen_height > bot: self.screen_height - bot else: 0
+        self._mark_dirty_rect(0, ty, self.screen_width, bot)
+
+    me _mark_full_dirty():
+        if self.screen_width <= 0 or self.screen_height <= 0:
+            return
+        var dr = self._dirty_region_mut()
+        dr.add_full_screen(self.screen_width, self.screen_height)
+        self.dirty_region = Some(dr)
+
+    me invalidate_rect(x: i32, y: i32, w: i32, h: i32):
+        self._mark_dirty_rect(x, y, w, h)
+
+    me invalidate_all():
+        self._mark_full_dirty()
 
     me create_window(title: text, x: i32, y: i32, width: i32, height: i32) -> i32:
         # No contained geometry exists until the display owner publishes both
@@ -497,6 +693,8 @@ class Compositor:
             restore_height: 0
         ))
         self.focused_idx = self.surfaces.len() - 1
+        self._mark_surface_dirty_rect(bounded_x, bounded_y, bounded_width, bounded_height, title.len().to_i32())
+        self._mark_taskbar_dirty()
         id
 
     me add_surface(title: text, x: i32, y: i32, width: i32, height: i32) -> WindowId:
@@ -566,11 +764,18 @@ class Compositor:
         if self.dragging and self.drag_window_id == id:
             self.dragging = false
             self.drag_window_id = 0
+            self.drag_start_x = 0
+            self.drag_start_y = 0
+            self.drag_start_w = 0
+            self.drag_start_h = 0
         if self.resizing and self.resize_window_id == id:
             self.resizing = false
             self.resize_window_id = 0
+            self.resize_edge = 0
             self.resize_start_x = 0
             self.resize_start_y = 0
+            self.resize_start_origin_x = 0
+            self.resize_start_origin_y = 0
             self.resize_start_w = 0
             self.resize_start_h = 0
         if self.gui_pointer_capture_window_id == id:
@@ -626,6 +831,7 @@ class Compositor:
             i = i - 1
 
     me destroy_window(id: i32):
+        self.gui_content_engines.release(id.to_text())
         val removed_index = self.surface_index(id as u64)
         if removed_index < 0:
             # A delayed close may race a prior owner-side destruction. Clear
@@ -667,6 +873,8 @@ class Compositor:
                 self.focused_idx = prior_index
         if self.focused_idx < 0:
             self._focus_top_visible()
+        self._mark_surface_dirty_rect(removed.x, removed.y, removed.width, removed.height, removed.title.len().to_i32())
+        self._mark_taskbar_dirty()
 
     me close_focused_window() -> bool:
         """Close the compositor-owned focused surface and select its fallback.
@@ -729,6 +937,9 @@ class Compositor:
         else:
             self.surfaces[found] = chosen
         self.focused_idx = self.surfaces.len() - 1
+        if prior_focused_id != id or chosen.dirty:
+            self._mark_surface_dirty_rect(chosen.x, chosen.y, chosen.width, chosen.height, chosen.title.len().to_i32())
+            self._mark_taskbar_dirty()
 
     me cycle_focus():
         if self.surfaces.len() == 0:
@@ -797,10 +1008,15 @@ class Compositor:
                 bounded_y = max_y
             if surface.x == bounded_x and surface.y == bounded_y:
                 return
+            val old_x = surface.x
+            val old_y = surface.y
             surface.x = bounded_x
             surface.y = bounded_y
             surface.dirty = true
             self.surfaces[i] = surface
+            val tlen = surface.title.len().to_i32()
+            self._mark_surface_dirty_rect(old_x, old_y, surface.width, surface.height, tlen)
+            self._mark_surface_dirty_rect(bounded_x, bounded_y, surface.width, surface.height, tlen)
 
     me resize_window(id: u64, width: i32, height: i32):
         val i = self.surface_index(id)
@@ -837,12 +1053,19 @@ class Compositor:
                 surface.width == bounded_width and
                 surface.height == bounded_height):
                 return
+            val old_x = surface.x
+            val old_y = surface.y
+            val old_w = surface.width
+            val old_h = surface.height
             surface.x = bounded_x
             surface.y = bounded_y
             surface.width = bounded_width
             surface.height = bounded_height
             surface.dirty = true
             self.surfaces[i] = surface
+            val tlen = surface.title.len().to_i32()
+            self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
+            self._mark_surface_dirty_rect(bounded_x, bounded_y, bounded_width, bounded_height, tlen)
 
     me scroll_window(id: u64, wheel_delta: i32):
         val i = self.surface_index(id)
@@ -866,6 +1089,7 @@ class Compositor:
             surface.scroll_y = next_scroll_y
             surface.dirty = true
             self.surfaces[i] = surface
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
 
     me set_window_title(id: u64, title: text):
         # Keep update admission identical to creation.  A producer must not be
@@ -878,9 +1102,13 @@ class Compositor:
             var surface = self.surfaces[i]
             if surface.title == title:
                 return
+            val old_len = surface.title.len().to_i32()
             surface.title = title
             surface.dirty = true
             self.surfaces[i] = surface
+            val max_len = _wm_max_i32(old_len, title.len().to_i32())
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, max_len)
+            self._mark_taskbar_dirty()
 
     me minimize_window(id: u64):
         val i = self.surface_index(id)
@@ -895,20 +1123,28 @@ class Compositor:
             self._cancel_drag_for_window(surface.id)
             if self.focused_idx == i:
                 self._focus_top_visible()
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
+            self._mark_taskbar_dirty()
 
     me maximize_window(id: u64):
         val i = self.surface_index(id)
         if i >= 0:
             var surface = self.surfaces[i]
+            val old_x = surface.x
+            val old_y = surface.y
+            val old_w = surface.width
+            val old_h = surface.height
             if not surface.maximized:
                 surface.restore_x = surface.x
                 surface.restore_y = surface.y
                 surface.restore_width = surface.width
                 surface.restore_height = surface.height
+            val work_top = self.work_area_top()
+            val work_h = self.work_area_height()
             surface.x = 0
-            surface.y = 44
+            surface.y = work_top
             surface.width = self.screen_width
-            surface.height = self.screen_height - 100
+            surface.height = work_h
             surface.visible = true
             surface.maximized = true
             surface.state = wm_window_state_maximize(surface.state)
@@ -916,15 +1152,23 @@ class Compositor:
             self.surfaces[i] = surface
             # Route the internal fullscreen geometry through the same owner
             # bounds as pointer and remote resize (relevant on very small or
-            # reconfigured displays where `screen_height - 100` is invalid).
+            # reconfigured displays where scaled work area height is invalid).
             self.resize_window(id, surface.width, surface.height)
             self._cancel_drag_for_window(surface.id)
             self.focus_window(surface.id)
+            val tlen = surface.title.len().to_i32()
+            self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
+            self._mark_surface_dirty_rect(0, work_top, self.screen_width, work_h, tlen)
+            self._mark_taskbar_dirty()
 
     me restore_window(id: u64):
         val i = self.surface_index(id)
         if i >= 0:
             var surface = self.surfaces[i]
+            val old_x = surface.x
+            val old_y = surface.y
+            val old_w = surface.width
+            val old_h = surface.height
             val prior_state = surface.state
             val was_minimized = prior_state == WM_WINDOW_STATE_MINIMIZED
             if (not was_minimized and surface.maximized and
@@ -944,6 +1188,69 @@ class Compositor:
             # hostile remote move. Revalidate it at the common resize owner.
             self.resize_window(id, surface.width, surface.height)
             self.focus_window(surface.id)
+            val tlen = surface.title.len().to_i32()
+            self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, tlen)
+            self._mark_taskbar_dirty()
+
+    me _relayout_windows_to_display():
+        if self.screen_width <= 0 or self.screen_height <= 0:
+            return
+        val work_top = self.work_area_top()
+        val work_h = self.work_area_height()
+        val max_work_w = wm_lifecycle_bounded_window_width(self.screen_width, self.screen_width)
+        val max_work_h = wm_lifecycle_bounded_window_height(work_h, self.screen_height)
+        var i = 0
+        # cpu-lane-loop-ok: relayout open surfaces after display resize/scale change; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
+        while i < self.surfaces.len():
+            var surface = self.surfaces[i]
+            if surface.maximized:
+                surface.x = 0
+                surface.y = work_top
+                surface.width = max_work_w
+                surface.height = max_work_h
+                val max_y = self.screen_height - surface.height
+                if surface.y > max_y:
+                    surface.y = if max_y >= 0: max_y else: 0
+            else:
+                surface.width = wm_lifecycle_bounded_window_width(surface.width, self.screen_width)
+                surface.height = wm_lifecycle_bounded_window_height(surface.height, self.screen_height)
+                val max_x = self.screen_width - surface.width
+                val work_bottom = work_top + work_h
+                var max_y = work_bottom - surface.height
+                var min_y = work_top
+                if surface.height > work_h:
+                    min_y = 0
+                    max_y = self.screen_height - surface.height
+                if surface.x < 0:
+                    surface.x = 0
+                elif surface.x > max_x:
+                    surface.x = max_x
+                if surface.y < min_y:
+                    surface.y = min_y
+                elif surface.y > max_y:
+                    surface.y = if max_y >= min_y: max_y else: min_y
+            if surface.restore_width > 0 and surface.restore_height > 0:
+                surface.restore_width = wm_lifecycle_bounded_window_width(surface.restore_width, self.screen_width)
+                surface.restore_height = wm_lifecycle_bounded_window_height(surface.restore_height, self.screen_height)
+                val r_max_x = self.screen_width - surface.restore_width
+                val work_bottom = work_top + work_h
+                var r_max_y = work_bottom - surface.restore_height
+                var r_min_y = work_top
+                if surface.restore_height > work_h:
+                    r_min_y = 0
+                    r_max_y = self.screen_height - surface.restore_height
+                if surface.restore_x < 0:
+                    surface.restore_x = 0
+                elif surface.restore_x > r_max_x:
+                    surface.restore_x = r_max_x
+                if surface.restore_y < r_min_y:
+                    surface.restore_y = r_min_y
+                elif surface.restore_y > r_max_y:
+                    surface.restore_y = if r_max_y >= r_min_y: r_max_y else: r_min_y
+            surface.dirty = true
+            self.surfaces[i] = surface
+            i = i + 1
 
     me _release_gui_content(handle: i64):
         if handle <= 0:
@@ -1044,6 +1351,7 @@ class Compositor:
                 surface.content_revision = surface.content_revision + 1
                 surface.dirty = true
                 self.surfaces[i] = surface
+                self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
             i = i + 1
         true
 
@@ -1069,6 +1377,7 @@ class Compositor:
         ) != surface.height - 36):
             return false
         self._release_gui_content(surface.content_handle)
+        self.gui_content_engines.release(surface.id.to_text())
         if (surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE and
             surface.content_handle != handle):
             self._release_pixel_content(surface.content_handle)
@@ -1078,6 +1387,7 @@ class Compositor:
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
+        self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
         true
 
     me gui_content_index(handle: i64) -> i32:
@@ -1131,6 +1441,7 @@ class Compositor:
             surface.content_revision = surface.content_revision + 1
             surface.dirty = true
             self.surfaces[i] = surface
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
 
     me dispatch_gui_pointer_event(
         window_id: i32,
@@ -1189,6 +1500,7 @@ class Compositor:
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
+        self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
         true
 
     me dispatch_gui_scroll_event(
@@ -1233,6 +1545,7 @@ class Compositor:
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
+        self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
         true
 
     me dispatch_gui_key_event(
@@ -1279,6 +1592,7 @@ class Compositor:
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
+        self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
         true
 
     me dispatch_gui_text_event(window_id: i32, committed_text: text) -> bool:
@@ -1305,6 +1619,7 @@ class Compositor:
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
+        self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
         true
 
     me take_gui_content_action(window_id: i32) -> text:
@@ -1356,6 +1671,7 @@ class Compositor:
                     self._release_gui_content(surface.content_handle)
                     if self.gui_content_index(surface.content_handle) >= 0:
                         return
+                    self.gui_content_engines.release(surface.id.to_text())
                 elif surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                     if (surface.content_handle <= 0 or
                         self.pixel_content_index(surface.content_handle) < 0):
@@ -1410,6 +1726,7 @@ class Compositor:
             surface.content_revision = surface.content_revision + 1
             surface.dirty = true
             self.surfaces[i] = surface
+            self._mark_surface_dirty_rect(surface.x, surface.y, surface.width, surface.height, surface.title.len().to_i32())
             # Params only (scalar + text params are proven channels); a just-
             # created surface cannot double-count.
             if process_id > 0:
@@ -1593,6 +1910,305 @@ class Compositor:
         if val ev = next:
             self._apply_host_event(ev)
 
+    fn _detect_surface_resize_edge(surface: WindowSurface, px: i32, py: i32) -> i32:
+        if surface.maximized:
+            return EDGE_NONE
+        if wm_lifecycle_resize_grip_hit(
+            surface.x, surface.y, surface.width, surface.height, px, py
+        ):
+            return EDGE_RIGHT | EDGE_BOTTOM
+        detect_resize_edge(
+            Rect.xywh(surface.x, surface.y, surface.width, surface.height),
+            Point.xy(px, py),
+            WM_RESIZE_EDGE_THRESHOLD
+        )
+
+    fn _find_topmost_pointer_target(px: i32, py: i32) -> i32:
+        var hit_idx = -1
+        var wi = 0
+        # cpu-lane-loop-ok: pointer hit test over open window surfaces; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
+        while wi < self.surfaces.len():
+            val surface = self.surfaces[wi]
+            if (surface.visible and
+                wm_window_state_accepts_input(surface.state) and
+                px >= surface.x and px < surface.x + surface.width and
+                py >= surface.y and py < surface.y + surface.height):
+                hit_idx = wi
+            wi = wi + 1
+        if hit_idx >= 0:
+            return hit_idx
+        wi = 0
+        # cpu-lane-loop-ok: outer resize-border hit test over open window surfaces; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
+        while wi < self.surfaces.len():
+            val surface = self.surfaces[wi]
+            if (surface.visible and
+                wm_window_state_accepts_input(surface.state) and
+                not surface.maximized and
+                self._detect_surface_resize_edge(surface, px, py) != EDGE_NONE):
+                hit_idx = wi
+            wi = wi + 1
+        hit_idx
+
+    me _update_cursor_hover_shape(px: i32, py: i32):
+        var next_shape = CursorShape.Arrow
+        if self.resizing and self.resize_edge != EDGE_NONE:
+            next_shape = _compositor_resize_cursor_shape(self.resize_edge)
+        elif not self.dragging:
+            val hit_idx = self._find_topmost_pointer_target(px, py)
+            if hit_idx >= 0:
+                val hit = self.surfaces[hit_idx]
+                if _compositor_chrome_button_at(hit, px, py) != "":
+                    next_shape = CursorShape.Hand
+                else:
+                    val edge = self._detect_surface_resize_edge(hit, px, py)
+                    if edge != EDGE_NONE:
+                        next_shape = _compositor_resize_cursor_shape(edge)
+        var cursor_ref = self.cursor
+        cursor_ref.set_shape(next_shape)
+        self.cursor = cursor_ref
+
+    me _note_cursor_damage(old_cursor: CursorState):
+        if (self.cursor.x == old_cursor.x and
+            self.cursor.y == old_cursor.y and
+            self.cursor.shape == old_cursor.shape and
+            self.cursor.visible == old_cursor.visible):
+            return
+        val old_rect = cursor_rect(old_cursor)
+        val new_rect = cursor_rect(self.cursor)
+        self._mark_dirty_rect(old_rect.x, old_rect.y, old_rect.w, old_rect.h)
+        self._mark_dirty_rect(new_rect.x, new_rect.y, new_rect.w, new_rect.h)
+
+    me _dispatch_wheel_at(px: i32, py: i32, wheel: i32):
+        if wheel == 0:
+            return
+        var scroll_hit_idx = -1
+        var scroll_scan = 0
+        # cpu-lane-loop-ok: pointer scroll hit test over open window surfaces, once per backend input event; bound is the surface count
+        while scroll_scan < self.surfaces.len():
+            val surface = self.surfaces[scroll_scan]
+            if (surface.visible and
+                wm_window_state_accepts_input(surface.state) and
+                px >= surface.x and px < surface.x + surface.width and
+                py >= surface.y and py < surface.y + surface.height):
+                scroll_hit_idx = scroll_scan
+            scroll_scan = scroll_scan + 1
+        if scroll_hit_idx >= 0:
+            self.scroll_window(
+                self.surfaces[scroll_hit_idx].id.to_u64(), wheel
+            )
+
+    me _apply_active_pointer_drag(px: i32, py: i32):
+        if self.dragging:
+            self.move_window(
+                self.drag_window_id,
+                px - self.drag_offset_x,
+                py - self.drag_offset_y
+            )
+            return
+        if not self.resizing:
+            return
+        val idx = self.surface_index(self.resize_window_id.to_u64())
+        if idx < 0 or self.screen_width <= 0 or self.screen_height <= 0:
+            return
+        var surface = self.surfaces[idx]
+        val edge = if self.resize_edge != EDGE_NONE: self.resize_edge else: (EDGE_RIGHT | EDGE_BOTTOM)
+        val start_x = if self.resize_start_w > 0: self.resize_start_origin_x else: surface.x
+        val start_y = if self.resize_start_h > 0: self.resize_start_origin_y else: surface.y
+        val start_w = if self.resize_start_w > 0: self.resize_start_w else: surface.width
+        val start_h = if self.resize_start_h > 0: self.resize_start_h else: surface.height
+        val min_w = wm_lifecycle_bounded_window_width(0, self.screen_width)
+        val min_h = wm_lifecycle_bounded_window_height(0, self.screen_height)
+        val next_rect = apply_resize(
+            Rect.xywh(start_x, start_y, start_w, start_h),
+            edge,
+            Point.xy(px - self.resize_start_x, py - self.resize_start_y),
+            Size.wh(min_w, min_h)
+        )
+        var rx = next_rect.origin.x
+        var ry = next_rect.origin.y
+        var rw = next_rect.size.width.to_i32()
+        var rh = next_rect.size.height.to_i32()
+        if (edge & EDGE_LEFT) != 0 and rx < 0:
+            val old_right = start_x + start_w
+            rx = 0
+            rw = old_right
+        if (edge & EDGE_RIGHT) != 0 and rx + rw > self.screen_width:
+            rw = self.screen_width - rx
+        if (edge & EDGE_TOP) != 0 and ry < 0:
+            val old_bottom = start_y + start_h
+            ry = 0
+            rh = old_bottom
+        if (edge & EDGE_BOTTOM) != 0 and ry + rh > self.screen_height:
+            rh = self.screen_height - ry
+        rw = wm_lifecycle_bounded_window_width(rw, self.screen_width)
+        rh = wm_lifecycle_bounded_window_height(rh, self.screen_height)
+        val max_x = self.screen_width - rw
+        val max_y = self.screen_height - rh
+        if rx < 0:
+            rx = 0
+        elif rx > max_x:
+            rx = max_x
+        if ry < 0:
+            ry = 0
+        elif ry > max_y:
+            ry = max_y
+        if surface.x == rx and surface.y == ry and surface.width == rw and surface.height == rh:
+            return
+        val old_x = surface.x
+        val old_y = surface.y
+        val old_w = surface.width
+        val old_h = surface.height
+        surface.x = rx
+        surface.y = ry
+        surface.width = rw
+        surface.height = rh
+        surface.dirty = true
+        self.surfaces[idx] = surface
+        val tlen = surface.title.len().to_i32()
+        self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
+        self._mark_surface_dirty_rect(rx, ry, rw, rh, tlen)
+
+    me _begin_titlebar_drag(hit: WindowSurface, px: i32, py: i32):
+        if hit.maximized:
+            val ratio_num = px - hit.x
+            val old_w = hit.width
+            self.restore_window(hit.id.to_u64())
+            var restored_x = px - 40
+            var restored_offset_x = 40
+            if self.focused_idx >= 0 and self.focused_idx < self.surfaces.len():
+                val restored = self.surfaces[self.focused_idx]
+                if old_w > 0 and restored.width > 0:
+                    restored_x = px - ((ratio_num * restored.width) / old_w)
+                self.move_window(hit.id, restored_x, hit.y)
+                val moved_idx = self.surface_index(hit.id.to_u64())
+                if moved_idx >= 0:
+                    val moved = self.surfaces[moved_idx]
+                    restored_offset_x = px - moved.x
+                    self.drag_start_x = moved.x
+                    self.drag_start_y = moved.y
+                    self.drag_start_w = moved.width
+                    self.drag_start_h = moved.height
+            self.dragging = true
+            self.drag_window_id = hit.id
+            self.drag_offset_x = restored_offset_x
+            self.drag_offset_y = py - hit.y
+        else:
+            self.dragging = true
+            self.drag_window_id = hit.id
+            self.drag_offset_x = px - hit.x
+            self.drag_offset_y = py - hit.y
+            self.drag_start_x = hit.x
+            self.drag_start_y = hit.y
+            self.drag_start_w = hit.width
+            self.drag_start_h = hit.height
+
+    me _handle_pointer_press(px: i32, py: i32):
+        val hit_idx = self._find_topmost_pointer_target(px, py)
+        if hit_idx < 0:
+            return
+        val hit = self.surfaces[hit_idx]
+        self.focus_window(hit.id)
+        val chrome_btn = _compositor_chrome_button_at(hit, px, py)
+        if chrome_btn != "":
+            return
+        val resize_edge = self._detect_surface_resize_edge(hit, px, py)
+        if resize_edge != EDGE_NONE:
+            self.resizing = true
+            self.resize_window_id = hit.id
+            self.resize_edge = resize_edge
+            self.resize_start_x = px
+            self.resize_start_y = py
+            self.resize_start_origin_x = hit.x
+            self.resize_start_origin_y = hit.y
+            self.resize_start_w = hit.width
+            self.resize_start_h = hit.height
+        elif py < hit.y + 28:
+            self._begin_titlebar_drag(hit, px, py)
+
+    me _handle_pointer_release(px: i32, py: i32):
+        if self.dragging and self.drag_window_id > 0:
+            val idx = self.surface_index(self.drag_window_id.to_u64())
+            if idx >= 0 and self.screen_width > 0 and self.screen_height > 0:
+                val threshold: i64 = if self.screen_width / 8 < WM_SNAP_EDGE_THRESHOLD: (self.screen_width / 8).to_i64() else: WM_SNAP_EDGE_THRESHOLD
+                if threshold > 0:
+                    val zone = detect_snap_zone(
+                        px.to_i64(),
+                        py.to_i64(),
+                        self.screen_width.to_i64(),
+                        self.screen_height.to_i64(),
+                        threshold
+                    )
+                    if zone != SnapZone.None_:
+                        var surface = self.surfaces[idx]
+                        val old_x = surface.x
+                        val old_y = surface.y
+                        val old_w = surface.width
+                        val old_h = surface.height
+                        if self.drag_start_w > 0 and self.drag_start_h > 0:
+                            surface.restore_x = self.drag_start_x
+                            surface.restore_y = self.drag_start_y
+                            surface.restore_width = self.drag_start_w
+                            surface.restore_height = self.drag_start_h
+                        elif not surface.maximized:
+                            surface.restore_x = surface.x
+                            surface.restore_y = surface.y
+                            surface.restore_width = surface.width
+                            surface.restore_height = surface.height
+                        val work_y = self.work_area_top()
+                        val work_h = self.work_area_height()
+                        val layout = compute_snap_layout_in_work_area(
+                            zone,
+                            0,
+                            work_y.to_i64(),
+                            self.screen_width.to_i64(),
+                            work_h.to_i64()
+                        )
+                        val snap_w = wm_lifecycle_bounded_window_width(layout.width.to_i32(), self.screen_width)
+                        val snap_h = wm_lifecycle_bounded_window_height(layout.height.to_i32(), self.screen_height)
+                        var snap_x = layout.x.to_i32()
+                        var snap_y = layout.y.to_i32()
+                        val max_x = self.screen_width - snap_w
+                        val max_y = self.screen_height - snap_h
+                        if snap_x < 0:
+                            snap_x = 0
+                        elif snap_x > max_x:
+                            snap_x = max_x
+                        if snap_y < 0:
+                            snap_y = 0
+                        elif snap_y > max_y:
+                            snap_y = max_y
+                        surface.x = snap_x
+                        surface.y = snap_y
+                        surface.width = snap_w
+                        surface.height = snap_h
+                        if zone == SnapZone.FullScreen:
+                            surface.maximized = true
+                            surface.state = wm_window_state_maximize(surface.state)
+                        else:
+                            surface.maximized = false
+                            surface.state = WM_WINDOW_STATE_NORMAL
+                        surface.dirty = true
+                        self.surfaces[idx] = surface
+                        val tlen = surface.title.len().to_i32()
+                        self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
+                        self._mark_surface_dirty_rect(snap_x, snap_y, snap_w, snap_h, tlen)
+                        self._mark_taskbar_dirty()
+        self.dragging = false
+        self.drag_window_id = 0
+        self.drag_start_x = 0
+        self.drag_start_y = 0
+        self.drag_start_w = 0
+        self.drag_start_h = 0
+        self.resizing = false
+        self.resize_window_id = 0
+        self.resize_edge = 0
+        self.resize_start_x = 0
+        self.resize_start_y = 0
+        self.resize_start_origin_x = 0
+        self.resize_start_origin_y = 0
+        self.resize_start_w = 0
+        self.resize_start_h = 0
+
     me _apply_host_event(ev: HostInputEvent):
         """The single reducer from ingress event to compositor state.
 
@@ -1606,6 +2222,13 @@ class Compositor:
             HostInputEvent.Key(code, ch, down, mods):
                 if (mods & HOST_MOD_ALT) != 0:
                     self.pending_meta_key = 1
+                if code == CANON_F11:
+                    self.input_sequence = self.input_sequence + 1
+                    if down:
+                        self.pending_fullscreen_sequence = self.input_sequence
+                    else:
+                        self.pending_fullscreen_release_sequence = self.input_sequence
+                    return
                 # Only presses produce shortcut characters.
                 if not down:
                     return
@@ -1629,6 +2252,18 @@ class Compositor:
                 val super_held = (mods & HOST_MOD_META) != 0
                 if ctrl and alt and ch != "":
                     self.pending_shortcut = ch
+                    return
+                if ctrl and not alt and (code == CANON_M or ch == "m" or ch == "M"):
+                    if (self.focused_idx >= 0 and
+                        self.focused_idx < self.surfaces.len()):
+                        val focused_id = self.surfaces[self.focused_idx].id
+                        if shift:
+                            if self.surfaces[self.focused_idx].maximized:
+                                self.restore_window(focused_id.to_u64())
+                            else:
+                                self.maximize_window(focused_id.to_u64())
+                        else:
+                            self.minimize_window(focused_id.to_u64())
                     return
                 val key_name = if ch != "": ch else: canon_key_name(code)
                 if key_name == "":
@@ -1674,6 +2309,7 @@ class Compositor:
                     new_y = 0
                 if new_y >= self.screen_height:
                     new_y = self.screen_height - 1
+                val old_cursor = _compositor_cursor_snapshot(self.cursor)
                 var cursor_ref = self.cursor
                 cursor_ref.x = new_x
                 cursor_ref.y = new_y
@@ -1690,26 +2326,7 @@ class Compositor:
                 if active_drag_motion:
                     pointer_button_code = 1
                     pointer_kind_code = 4
-                    if self.dragging:
-                        self.move_window(
-                            self.drag_window_id,
-                            new_x - self.drag_offset_x,
-                            new_y - self.drag_offset_y
-                        )
-                    elif self.resizing:
-                        val resized_width = wm_lifecycle_bounded_window_width(
-                            self.resize_start_w + (new_x - self.resize_start_x),
-                            self.screen_width
-                        )
-                        val resized_height = wm_lifecycle_bounded_window_height(
-                            self.resize_start_h + (new_y - self.resize_start_y),
-                            self.screen_height
-                        )
-                        self.resize_window(
-                            self.resize_window_id.to_u64(),
-                            resized_width,
-                            resized_height
-                        )
+                    self._apply_active_pointer_drag(new_x, new_y)
                 elif left_press:
                     pointer_button_code = 1
                     pointer_kind_code = 1
@@ -1728,87 +2345,170 @@ class Compositor:
                     pointer_kind_code
                 )
 
-                if wheel != 0:
-                    var scroll_hit_idx = -1
-                    var scroll_scan = 0
-                    # cpu-lane-loop-ok: pointer scroll hit test over open window surfaces, once per backend input event; bound is the surface count
-                    while scroll_scan < self.surfaces.len():
-                        val surface = self.surfaces[scroll_scan]
-                        if (surface.visible and
-                            wm_window_state_accepts_input(surface.state) and
-                            new_x >= surface.x and new_x < surface.x + surface.width and
-                            new_y >= surface.y and new_y < surface.y + surface.height):
-                            scroll_hit_idx = scroll_scan
-                        scroll_scan = scroll_scan + 1
-                    if scroll_hit_idx >= 0:
-                        self.scroll_window(
-                            self.surfaces[scroll_hit_idx].id.to_u64(), wheel
-                        )
+                self._dispatch_wheel_at(new_x, new_y, wheel)
 
                 if left_press and not self.dragging and not self.resizing:
-                    var hit_idx = -1
-                    var wi = 0
-                    # cpu-lane-loop-ok: pointer hit test over open window surfaces, once per backend input event; bound is the surface count
-                    while wi < self.surfaces.len():
-                        val surface = self.surfaces[wi]
-                        if (surface.visible and
-                            wm_window_state_accepts_input(surface.state) and
-                            new_x >= surface.x and new_x < surface.x + surface.width and
-                            new_y >= surface.y and new_y < surface.y + surface.height):
-                            hit_idx = wi
-                        wi = wi + 1
-                    if hit_idx >= 0:
-                        val hit = self.surfaces[hit_idx]
-                        self.focus_window(hit.id)
-                        val chrome_btn = _compositor_chrome_button_at(hit, new_x, new_y)
-                        if chrome_btn != "":
-                            pass_dn
-                        elif (not hit.maximized and wm_lifecycle_resize_grip_hit(
-                            hit.x, hit.y, hit.width, hit.height, new_x, new_y
-                        )):
-                            self.resizing = true
-                            self.resize_window_id = hit.id
-                            self.resize_start_x = new_x
-                            self.resize_start_y = new_y
-                            self.resize_start_w = hit.width
-                            self.resize_start_h = hit.height
-                        elif new_y < hit.y + 28:
-                            if hit.maximized:
-                                val ratio_num = new_x - hit.x
-                                val old_w = hit.width
-                                self.restore_window(hit.id.to_u64())
-                                var restored_x = new_x - 40
-                                var restored_offset_x = 40
-                                if self.focused_idx >= 0 and self.focused_idx < self.surfaces.len():
-                                    val restored = self.surfaces[self.focused_idx]
-                                    if old_w > 0 and restored.width > 0:
-                                        restored_x = new_x - ((ratio_num * restored.width) / old_w)
-                                    self.move_window(hit.id, restored_x, hit.y)
-                                    val moved_idx = self.surface_index(hit.id.to_u64())
-                                    if moved_idx >= 0:
-                                        restored_offset_x = new_x - self.surfaces[moved_idx].x
-                                self.dragging = true
-                                self.drag_window_id = hit.id
-                                self.drag_offset_x = restored_offset_x
-                                self.drag_offset_y = new_y - hit.y
-                            else:
-                                self.dragging = true
-                                self.drag_window_id = hit.id
-                                self.drag_offset_x = new_x - hit.x
-                                self.drag_offset_y = new_y - hit.y
+                    self._handle_pointer_press(new_x, new_y)
                 elif left_release:
-                    self.dragging = false
-                    self.drag_window_id = 0
-                    self.resizing = false
-                    self.resize_window_id = 0
-                    self.resize_start_x = 0
-                    self.resize_start_y = 0
-                    self.resize_start_w = 0
-                    self.resize_start_h = 0
+                    self._handle_pointer_release(new_x, new_y)
+                self._update_cursor_hover_shape(new_x, new_y)
+                self._note_cursor_damage(old_cursor)
             HostInputEvent.Resize(w, h):
-                # No resize producer reaches this path yet (WS-C C4/C5 wire the
-                # host toolkits). Ignored rather than guessed at.
-                return
+                if w <= 0 or h <= 0:
+                    return
+                self.screen_width = w
+                self.screen_height = h
+                var cursor_ref = self.cursor
+                if cursor_ref.x < 0:
+                    cursor_ref.x = 0
+                elif cursor_ref.x >= w:
+                    cursor_ref.x = w - 1
+                if cursor_ref.y < 0:
+                    cursor_ref.y = 0
+                elif cursor_ref.y >= h:
+                    cursor_ref.y = h - 1
+                self.cursor = cursor_ref
+                self._relayout_windows_to_display()
+                self._mark_full_dirty()
+
+    me process_ps2_scancode(sc: i32) -> bool:
+        """Process one decoded PS/2 Set-1 scancode. Returns true if a key event
+        populated the single pending slot and the caller should stop draining."""
+        if sc == 0x2A or sc == 0x36:
+            self.ps2_shift_held = true
+        elif sc == 0xAA or sc == 0xB6:
+            self.ps2_shift_held = false
+        elif sc == 0x1D:
+            self.ps2_ctrl_held = true
+        elif sc == 0x9D:
+            self.ps2_ctrl_held = false
+        elif sc == 0x38:
+            self.ps2_alt_held = true
+            self.pending_meta_key = 1
+        elif sc == 0xB8:
+            self.ps2_alt_held = false
+        elif self.ps2_alt_held and sc == 0x0F:
+            if self.ps2_shift_held:
+                self.cycle_focus_reverse()
+            else:
+                self.cycle_focus()
+        elif self.ps2_alt_held and sc == 0x3E:
+            self.close_focused_window()
+        elif sc == 0x57:
+            self.input_sequence = self.input_sequence + 1
+            self.pending_fullscreen_sequence = self.input_sequence
+        elif sc == 0xD7:
+            self.input_sequence = self.input_sequence + 1
+            self.pending_fullscreen_release_sequence = self.input_sequence
+        elif sc < 0x80:
+            if (self.focused_idx >= 0 and
+                self.focused_idx < self.surfaces.len()):
+                val focused_id = self.surfaces[self.focused_idx].id
+                if self.ps2_ctrl_held and sc == 0x32:
+                    if self.ps2_shift_held:
+                        if self.surfaces[self.focused_idx].maximized:
+                            self.restore_window(focused_id.to_u64())
+                        else:
+                            self.maximize_window(focused_id.to_u64())
+                    else:
+                        self.minimize_window(focused_id.to_u64())
+                else:
+                    val key_name = ps2_wm_key_name(sc)
+                    if key_name != "":
+                        self.input_sequence = self.input_sequence + 1
+                        self.pending_wm_key_valid = true
+                        self.pending_wm_key_window_id = focused_id
+                        self.pending_wm_key_scancode = sc
+                        self.pending_wm_key_shift = self.ps2_shift_held
+                        self.pending_wm_key_ctrl = self.ps2_ctrl_held
+                        self.pending_wm_key_alt = self.ps2_alt_held
+                        self.dispatch_gui_key_event(
+                            focused_id,
+                            key_name,
+                            self.ps2_ctrl_held,
+                            self.ps2_shift_held,
+                            self.ps2_alt_held,
+                            false
+                        )
+                    val committed = ps2_wm_character(
+                        sc, self.ps2_shift_held
+                    )
+                    if (committed != "" and
+                        not self.ps2_ctrl_held and
+                        not self.ps2_alt_held):
+                        self.pending_wm_text_valid = true
+                        self.pending_wm_text_window_id = focused_id
+                        self.pending_wm_text_scancode = sc
+                        self.pending_wm_text_shift = self.ps2_shift_held
+                        self.dispatch_gui_text_event(
+                            focused_id, committed
+                        )
+                    if key_name != "":
+                        return true
+        false
+
+    me _commit_ps2_mouse_step(
+        pointer_x: i32,
+        pointer_y: i32,
+        pointer_left_btn: bool,
+        pointer_code: i32,
+        pointer_wheel: i32
+    ):
+        val old_cursor = _compositor_cursor_snapshot(self.cursor)
+        var cursor_ref = self.cursor
+        cursor_ref.x = pointer_x
+        cursor_ref.y = pointer_y
+        self.cursor = cursor_ref
+        self.input_sequence = self.input_sequence + 1
+        val prev_wm_pointer_button_code = self.prev_wm_pointer_button_code
+        if (pointer_code == 1 and (self.dragging or self.resizing)) or (pointer_code != 0 and prev_wm_pointer_button_code == pointer_code):
+            self.note_pending_wm_pointer_step(pointer_x, pointer_y, pointer_code, 4)
+        elif pointer_code != 0:
+            self.note_pending_wm_pointer_step(pointer_x, pointer_y, pointer_code, 1)
+        elif prev_wm_pointer_button_code != 0:
+            self.note_pending_wm_pointer_step(pointer_x, pointer_y, prev_wm_pointer_button_code, 2)
+        else:
+            self.note_pending_wm_pointer_step(pointer_x, pointer_y, 0, 3)
+        self.prev_wm_pointer_button_code = pointer_code
+        if pointer_wheel != 0:
+            self._dispatch_wheel_at(pointer_x, pointer_y, pointer_wheel)
+        if pointer_left_btn:
+            if self.dragging or self.resizing:
+                self._apply_active_pointer_drag(pointer_x, pointer_y)
+            else:
+                self._handle_pointer_press(pointer_x, pointer_y)
+        else:
+            self._handle_pointer_release(pointer_x, pointer_y)
+        self._update_cursor_hover_shape(pointer_x, pointer_y)
+        self._note_cursor_damage(old_cursor)
+
+    me feed_ps2_mouse_packet(b0: i32, b1: i32, b2: i32, b3: i32 = 0, has_b3: bool = false):
+        """Decode and apply one raw 3-byte or 4-byte PS/2 mouse packet."""
+        var dx = b1
+        var dy = b2
+        if (b0 & 0x10) != 0:
+            dx = dx - 256
+        if (b0 & 0x20) != 0:
+            dy = dy - 256
+        var new_x = self.cursor.x + dx
+        var new_y = self.cursor.y - dy
+        if new_x < 0:
+            new_x = 0
+        if new_x >= self.screen_width:
+            new_x = self.screen_width - 1
+        if new_y < 0:
+            new_y = 0
+        if new_y >= self.screen_height:
+            new_y = self.screen_height - 1
+        val left_btn = (b0 & 0x01) != 0
+        val right_btn = (b0 & 0x02) != 0
+        val middle_btn = (b0 & 0x04) != 0
+        val code = _ps2_wm_pointer_button_code(left_btn, right_btn, middle_btn)
+        var wheel: i32 = 0
+        if has_b3:
+            val dev_id = if self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN: WM_PS2_MOUSE_ID_WHEEL_5BTN else: WM_PS2_MOUSE_ID_WHEEL
+            wheel = _compositor_decode_wheel_z(b3 as i64, dev_id)
+        self._commit_ps2_mouse_step(new_x, new_y, left_btn, code, wheel)
 
     me _handle_input_ps2():
         var status = port_inb(0x64)
@@ -1821,76 +2521,10 @@ class Compositor:
                 break
             var scancode = port_inb(0x60)
             var sc = scancode as i32
-            if sc == 0x2A or sc == 0x36:
-                self.ps2_shift_held = true
-            elif sc == 0xAA or sc == 0xB6:
-                self.ps2_shift_held = false
-            elif sc == 0x1D:
-                self.ps2_ctrl_held = true
-            elif sc == 0x9D:
-                self.ps2_ctrl_held = false
-            elif sc == 0x38:
-                self.ps2_alt_held = true
-                self.pending_meta_key = 1
-            elif sc == 0xB8:
-                self.ps2_alt_held = false
-            elif self.ps2_alt_held and sc == 0x0F:
-                self.cycle_focus()
-            elif self.ps2_alt_held and sc == 0x3E:
-                self.close_focused_window()
-            elif sc == 0x57:
-                self.input_sequence = self.input_sequence + 1
-                self.pending_fullscreen_sequence = self.input_sequence
-            elif sc == 0xD7:
-                self.input_sequence = self.input_sequence + 1
-                self.pending_fullscreen_release_sequence = self.input_sequence
-            elif sc < 0x80:
-                if (self.focused_idx >= 0 and
-                    self.focused_idx < self.surfaces.len()):
-                    val focused_id = self.surfaces[self.focused_idx].id
-                    if self.ps2_ctrl_held and sc == 0x32:
-                        if self.ps2_shift_held:
-                            if self.surfaces[self.focused_idx].maximized:
-                                self.restore_window(focused_id)
-                            else:
-                                self.maximize_window(focused_id)
-                        else:
-                            self.minimize_window(focused_id)
-                    else:
-                        val key_name = ps2_wm_key_name(sc)
-                        if key_name != "":
-                            self.input_sequence = self.input_sequence + 1
-                            self.pending_wm_key_valid = true
-                            self.pending_wm_key_window_id = focused_id
-                            self.pending_wm_key_scancode = sc
-                            self.pending_wm_key_shift = self.ps2_shift_held
-                            self.pending_wm_key_ctrl = self.ps2_ctrl_held
-                            self.pending_wm_key_alt = self.ps2_alt_held
-                            self.dispatch_gui_key_event(
-                                focused_id,
-                                key_name,
-                                self.ps2_ctrl_held,
-                                self.ps2_shift_held,
-                                self.ps2_alt_held,
-                                false
-                            )
-                        val committed = ps2_wm_character(
-                            sc, self.ps2_shift_held
-                        )
-                        if (committed != "" and
-                            not self.ps2_ctrl_held and
-                            not self.ps2_alt_held):
-                            self.pending_wm_text_valid = true
-                            self.pending_wm_text_window_id = focused_id
-                            self.pending_wm_text_scancode = sc
-                            self.pending_wm_text_shift = self.ps2_shift_held
-                            self.dispatch_gui_text_event(
-                                focused_id, committed
-                            )
-                        if key_name != "":
-                            # One scalar pending slot is safe only when the
-                            # hardware FIFO retains the remaining key burst.
-                            return
+            if self.process_ps2_scancode(sc):
+                # One scalar pending slot is safe only when the
+                # hardware FIFO retains the remaining key burst.
+                return
             var next_status = port_inb(0x64)
             status = next_status
 
@@ -1913,8 +2547,15 @@ class Compositor:
         var pointer_right_btn = false
         var pointer_middle_btn = false
         var pointer_code = 0
+        var pointer_wheel: i32 = 0
         var pointer_drained = 0
         var pointer_draining = true
+        val wheel_enabled = (
+            self.ps2_mouse_has_wheel or
+            self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL or
+            self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN
+        )
+        val wheel_dev_id = if self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN: WM_PS2_MOUSE_ID_WHEEL_5BTN else: WM_PS2_MOUSE_ID_WHEEL
         # cpu-lane-loop-ok: PS/2 mouse packet drain, hard-capped at 64 packets per poll; the bound is a hardware queue condition, not an element count - reported as a detector false positive
         while pointer_draining:
             if pointer_drained >= 64:
@@ -1935,6 +2576,12 @@ class Compositor:
                             pointer_draining = false
                         else:
                             var b2 = port_inb(0x60)
+                            if wheel_enabled:
+                                var ms3 = port_inb(0x64)
+                                if ((ms3 as i32) & 1) != 0:
+                                    var b3 = port_inb(0x60)
+                                    val dz = _compositor_decode_wheel_z(b3 as i64, wheel_dev_id)
+                                    pointer_wheel = pointer_wheel + dz
                             var dx = b1 as i32
                             var dy = b2 as i32
                             if ((b0 as i32) & 0x10) != 0:
@@ -1965,79 +2612,43 @@ class Compositor:
                             if pointer_code != self.prev_wm_pointer_button_code:
                                 pointer_draining = false
         if pointer_saw_packet:
-            var cursor_ref = self.cursor
-            cursor_ref.x = pointer_x
-            cursor_ref.y = pointer_y
-            self.cursor = cursor_ref
-            self.input_sequence = self.input_sequence + 1
-            val prev_wm_pointer_button_code = self.prev_wm_pointer_button_code
-            if pointer_code != 0:
-                self.note_pending_wm_pointer_step(pointer_x, pointer_y, pointer_code, 1)
-            elif prev_wm_pointer_button_code != 0:
-                self.note_pending_wm_pointer_step(pointer_x, pointer_y, prev_wm_pointer_button_code, 2)
-            else:
-                self.note_pending_wm_pointer_step(pointer_x, pointer_y, 0, 3)
-            self.prev_wm_pointer_button_code = pointer_code
-            if pointer_left_btn:
-                if self.dragging:
-                    val new_win_x = pointer_x - self.drag_offset_x
-                    val new_win_y = pointer_y - self.drag_offset_y
-                    self.move_window(self.drag_window_id, new_win_x, new_win_y)
-                elif self.resizing:
-                    val resized_width = wm_lifecycle_bounded_window_width(
-                        self.resize_start_w + (pointer_x - self.resize_start_x),
-                        self.screen_width
-                    )
-                    val resized_height = wm_lifecycle_bounded_window_height(
-                        self.resize_start_h + (pointer_y - self.resize_start_y),
-                        self.screen_height
-                    )
-                    self.resize_window(
-                        self.resize_window_id.to_u64(),
-                        resized_width,
-                        resized_height
-                    )
-                else:
-                    var hit_idx = -1
-                    var wi = 0
-                    # cpu-lane-loop-ok: pointer hit test over open window surfaces, once per PS/2 mouse packet; bound is the surface count
-                    while wi < self.surfaces.len():
-                        val s = self.surfaces[wi]
-                        if (s.visible and
-                            wm_window_state_accepts_input(s.state) and
-                            pointer_x >= s.x and pointer_x < s.x + s.width and
-                            pointer_y >= s.y and pointer_y < s.y + s.height):
-                            hit_idx = wi
-                        wi = wi + 1
-                    if hit_idx >= 0:
-                        val hit = self.surfaces[hit_idx]
-                        self.focus_window(hit.id)
-                        val chrome_btn = _compositor_chrome_button_at(hit, pointer_x, pointer_y)
-                        if chrome_btn != "":
-                            pass_dn
-                        elif (not hit.maximized and wm_lifecycle_resize_grip_hit(
-                            hit.x, hit.y, hit.width, hit.height, pointer_x, pointer_y
-                        )):
-                            self.resizing = true
-                            self.resize_window_id = hit.id
-                            self.resize_start_x = pointer_x
-                            self.resize_start_y = pointer_y
-                            self.resize_start_w = hit.width
-                            self.resize_start_h = hit.height
-                        elif pointer_y < hit.y + 28:
-                            self.dragging = true
-                            self.drag_window_id = hit.id
-                            self.drag_offset_x = pointer_x - hit.x
-                            self.drag_offset_y = pointer_y - hit.y
-            else:
-                self.dragging = false
-                self.drag_window_id = 0
-                self.resizing = false
-                self.resize_window_id = 0
-                self.resize_start_x = 0
-                self.resize_start_y = 0
-                self.resize_start_w = 0
-                self.resize_start_h = 0
+            self._commit_ps2_mouse_step(
+                pointer_x,
+                pointer_y,
+                pointer_left_btn,
+                pointer_code,
+                pointer_wheel
+            )
+
+    fn _any_surface_dirty() -> bool:
+        var si = 0
+        # cpu-lane-loop-ok: scan surfaces for dirty flag; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
+        while si < self.surfaces.len():
+            if self.surfaces[si].dirty:
+                return true
+            si = si + 1
+        false
+
+    me _draw_cursor_bitmap():
+        if not self.cursor.visible:
+            return
+        val bmp = cursor_bitmap(cursor_shape(self.cursor))
+        val ox = self.cursor.x - self.cursor.hotspot_x
+        val oy = self.cursor.y - self.cursor.hotspot_y
+        var row: i32 = 0
+        # cpu-lane-loop-ok: fixed 12x19 cursor sprite rasterization (228 pixels max)
+        while row < CURSOR_HEIGHT:
+            var col: i32 = 0
+            # cpu-lane-loop-ok: fixed 12-px cursor sprite row (12 pixels)
+            while col < CURSOR_WIDTH:
+                val px = bmp[row * CURSOR_WIDTH + col]
+                if px != 0u32:
+                    val sx = ox + col
+                    val sy = oy + row
+                    if sx >= 0 and sy >= 0 and sx < self.screen_width and sy < self.screen_height:
+                        self.backend.put_pixel(sx, sy, px)
+                col = col + 1
+            row = row + 1
 
     me render_all():
         # Project the live SimpleOS compositor into the same shared-MDI model
@@ -2045,6 +2656,16 @@ class Compositor:
         # Draw-IR renderer and every visible body is rasterized by the same
         # pure-Simple Web pixel pipeline as the host; only the final backend
         # differs (framebuffer here, winit pixel buffer on the host).
+        var dr = self._dirty_region_mut()
+        val has_dirty_region = dr.is_dirty()
+        if self.has_rendered_frame and not has_dirty_region and not self._any_surface_dirty():
+            self.skipped_frame_count = self.skipped_frame_count + 1
+            return
+        val dirty_bbox = if has_dirty_region:
+            dr.bounding_box()
+        else:
+            IRect(x: 0, y: 0, w: self.screen_width, h: self.screen_height)
+
         val theme = wm_chrome_theme()
         render_shared_mdi_desktop_chrome(self.backend, self.screen_width, self.screen_height, theme)
 
@@ -2092,7 +2713,7 @@ class Compositor:
         var shared_windows: [SharedMdiRenderWindow] = []
         var i = 0
         while i < self.surfaces.len():
-            val s = self.surfaces[i]
+            var s = self.surfaces[i]
             val shared = shared_mdi_render_window(
                 s.id.to_i64(),
                 s.title,
@@ -2127,16 +2748,24 @@ class Compositor:
                                 session.dispatch(UIEvent.FocusEvent(
                                     focused_id, "focus"
                                 ))
-                            val frame = gui_session_content_frame(
+                            val frame = self.gui_content_engines.render_selected(
                                 session, s.id.to_text(), "", 0, 0,
                                 content_w, content_h, 1,
-                                s.content_revision, []
-                            )
+                                s.content_revision, [], "cpu"
+                            ).frame
                             if frame.pixels.len() == content_w * content_h:
                                 self.backend.blit_pixels(
                                     s.x + 4, s.y + 32,
                                     content_w, content_h, frame.pixels
                                 )
+                            # This loop is the frame's only holder: the
+                            # engine cache keeps engines, not frames;
+                            # `readback.pixels` is this same array; every
+                            # CompositorBackend `blit_pixels` copies it
+                            # (headless/browser/display/hosted pixel loops,
+                            # gui_renderer staging, engine2d draw_image).
+                            unsafe(capabilities: [ffi]):
+                                heap_release_sole_u32_array(frame.pixels)
                     elif s.content_kind == WM_CONTENT_KIND_WEB_DOCUMENT:
                         render_simple_web_content_scrolled(
                             self.backend,
@@ -2170,11 +2799,17 @@ class Compositor:
                                     )
                                 )
                                 pixel = pixel + 1
+            if s.dirty:
+                s.dirty = false
+                self.surfaces[i] = s
             i = i + 1
         draw_shared_mdi_taskbar(self.backend, shared_windows, self.screen_width, self.screen_height, theme)
-        val cx = self.cursor.x
-        val cy = self.cursor.y
-        self.backend.fill_rect(cx, cy, 8, 8, 0xFFFFFFFF)
+        self._draw_cursor_bitmap()
+        if dirty_bbox.w > 0 and dirty_bbox.h > 0:
+            self.backend.report_damage(dirty_bbox.x, dirty_bbox.y, dirty_bbox.w, dirty_bbox.h)
+        dr.clear()
+        self.dirty_region = Some(dr)
+        self.has_rendered_frame = true
 
     me consume_pending_meta_key() -> i32:
         val k = self.pending_meta_key
@@ -2229,8 +2864,10 @@ class Compositor:
         self.pending_wm_pointer_local_y = 0
 
     me render_frame():
+        val prior_skips = self.skipped_frame_count
         self.render_all()
-        self.backend.present()
+        if self.skipped_frame_count == prior_skips:
+            self.backend.present()
 
     me run_loop():
         self.running = true

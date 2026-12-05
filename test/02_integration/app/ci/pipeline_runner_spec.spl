@@ -18,19 +18,22 @@
 # job's output, so a receipt cannot be satisfied by fabricated text (research
 # §13.4).
 #
-# Every job here runs on the `native-process` lane, which is a host process with
-# only the advertised process controls — NOT a container. The container lane is
-# separately asserted to be refused as BLOCKED on this host rather than quietly
-# downgraded to a process (research §4.1, ORCH-006).
+# Process jobs run on the `native-process` lane, which is a host process with
+# only the advertised process controls — NOT a container. A `native-container`
+# job runs in a real rootless Podman container when the host lane probes
+# available, and is otherwise refused as BLOCKED with the probe's reason — never
+# quietly downgraded to a process (research §4.1, ORCH-006). The probe itself is
+# checked against a direct Podman launch, so a false "unavailable" cannot hide
+# behind a refusal that looks honest.
 #
 # ## Examples
 #
-# Three scenarios: a nonce round-trip, an upstream failure that stops its
-# dependent while an independent job still runs, and a `native-container` job
-# that is refused.
+# A nonce round-trip, an upstream failure that stops its dependent while an
+# independent job still runs, a `native-container` job that runs contained (or
+# is refused on a host without the lane), and the probe-versus-launch oracle.
 
 use std.spec.*
-use app.io.mod.{current_time_ms, file_write}
+use app.io.mod.{current_time_ms, file_write, process_run_timeout}
 use std.io_runtime.{file_read, file_exists}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1}
@@ -78,6 +81,47 @@ fn container_job(name: text) -> JobV1:
     match decode_job(src):
         case Ok(j): j
         case Err(_): empty_job()
+
+# A `native-container` Job running `/bin/sh -c <script>` in `image`. The
+# provider refuses a launch without hard CPU and memory limits, so it declares them.
+fn container_script_job(name: text, image: text, script: text) -> JobV1:
+    val src = "apiVersion: " + CI_API_VERSION_V1 + "\n" +
+              "kind: Job\n" +
+              "metadata:\n" +
+              "    name: " + name + "\n" +
+              "spec:\n" +
+              "    template:\n" +
+              "        spec:\n" +
+              "            os:\n" +
+              "                name: linux\n" +
+              "            runtimeClassName: native-container\n" +
+              "            containers:\n" +
+              "                - name: step\n" +
+              "                  image: \"" + image + "\"\n" +
+              "                  command: [\"/bin/sh\", \"-c\", \"" + script + "\"]\n" +
+              "                  resources:\n" +
+              "                      limits:\n" +
+              "                          cpu: \"500m\"\n" +
+              "                          memory: \"64Mi\"\n"
+    match decode_job(src):
+        case Ok(j): j
+        case Err(_): empty_job()
+
+# A digest-pinned reference to a busybox image already in local Podman storage,
+# so no example pulls from a registry. "" when Podman or the image is absent.
+val LOCAL_BUSYBOX = "docker.io/library/busybox:1.36"
+
+fn local_busybox_digest_ref() -> text:
+    val r = process_run_timeout("podman", ["image", "inspect", "--format",
+        "{{{{.Digest}}}}", LOCAL_BUSYBOX], 15000)
+    val digest = r.0.trim()
+    if r.2.to_i64() != 0 or not digest.starts_with("sha256:"):
+        return ""
+    "docker.io/library/busybox@" + digest
+
+# `podman container exists` exit status: 0 present, 1 absent, other = error.
+fn podman_container_exists_rc(native_id: text) -> i64:
+    process_run_timeout("podman", ["container", "exists", native_id], 15000).2.to_i64()
 
 val F = "test/fixtures/orchestration/"
 
@@ -169,6 +213,9 @@ describe "Simple CI runs a pipeline on this host":
         expect(retained.verdict).to_equal(VERDICT_FAIL)
         expect(retained.reason).to_equal("create failed; runtime-state-cleanup-failed")
         expect(retained.runtime_state_dir).to_equal(blocking_file + "/regular")
+        # Cleanup must refuse a non-directory, never delete it (N5: the C
+        # rt_dir_remove_all unlinks a regular file and reports success).
+        expect(file_exists(blocking_file + "/regular")).to_equal(true)
         val final_cleanup = cleanup_container_runtime_state(retained, blocking_file)
         expect(final_cleanup.runtime_state_dir).to_equal("")
 
@@ -261,42 +308,95 @@ describe "Simple CI runs a pipeline on this host":
         step("Confirm collecting diagnostics did not turn the run green")
         expect(run.verdict).to_equal(VERDICT_FAIL)
 
-    it "refuses a native-container job on this host instead of running it as a process":
+    it "runs a native-container job contained when the lane probes available, else refuses it":
         """
-        This host cannot start an OCI container unprivileged. The honest result
-        is a blocked job naming the probe's reason — never a host process
-        reported as a container.
+        When the host's container lane probes available, the job must really run
+        in a rootless container: its own output proves it saw `/run/.containerenv`
+        and a read-only root filesystem, the Job's CPU and memory limits are
+        read back from inside its cgroup, the receipt names the native container,
+        and that container no longer exists after the run. On a host
+        without the lane the honest result is a BLOCKED job naming the probe's
+        reason — never a host process reported as a container.
         """
         step("Probe the host container lane")
         val probe = probe_container_lane()
+        val image = local_busybox_digest_ref()
+        if probe.available and image == "":
+            pending("BLOCKED: container lane available but " + LOCAL_BUSYBOX +
+                " is not in local Podman storage; pre-pull it (this spec never pulls)")
+            return
 
         step("Run a pipeline with one native-container job and one process job")
         val nonce = "SIMPLEORCH-" + current_time_ms().to_text()
+        val script = "test -f /run/.containerenv && echo " + nonce +
+            "-contained; touch /simpleorch-ro-probe 2>/dev/null || echo " + nonce + "-readonly; " +
+            "echo mem=$(cat /sys/fs/cgroup/memory.max) cpu=$(cat /sys/fs/cgroup/cpu.max)"
         var t: Dict<text, JobV1> = {}
-        t["boxed"] = container_job("boxed")
+        t["boxed"] = container_script_job("boxed",
+            if image != "" then image else "docker.io/library/busybox@sha256:" +
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            script)
         t["plain"] = shell_job("plain", "echo " + nonce + "-plain")
         val p = pipeline_from(node("boxed", "boxed", "", "") + node("plain", "plain", "", ""))
-        val run = run_or_empty(p, t, "run-blocked")
-
-        step("Confirm the container job was refused, not executed")
+        val run_id = "run-ctr-" + current_time_ms().to_text()
+        val run = run_or_empty(p, t, run_id)
         val b = receipt_for(run, "boxed")
-        expect(b.verdict).to_equal(VERDICT_BLOCKED)
         expect(b.runtime_class).to_equal("native-container")
-        expect(b.attempt).to_equal(0)
-        expect(b.exit_code).to_equal(0)
-        expect(b.stdout).to_equal("")
 
-        step("Confirm the refusal states why, matching the host probe")
-        expect(b.reason.len()).to_be_greater_than(0)
-        expect(b.reason).to_equal(probe.reason)
+        step("Available lane: confirm the job ran contained, passed and was destroyed")
+        if probe.available:
+            # The receipt reason first, so a refusal names its cause (N4).
+            expect(b.reason).to_equal("exited 0; destroyed")
+            expect(b.verdict).to_equal(VERDICT_PASS)
+            expect(b.attempt).to_equal(1)
+            expect(b.exit_code).to_equal(0)
+            expect(b.stdout).to_contain(nonce + "-contained")
+            expect(b.stdout).to_contain(nonce + "-readonly")
+            # 64Mi and 500m from the Job's limits, read back inside the cgroup.
+            expect(b.stdout).to_contain("mem=67108864 cpu=50000 100000")
+            expect(b.native_id.len()).to_be_greater_than(0)
+            expect(b.runtime_state_dir).to_equal("")
+            # Bound to the receipt's own native id: exit 1 is "no such container".
+            expect(podman_container_exists_rc(b.native_id)).to_equal(1)
+            expect(run.verdict).to_equal(VERDICT_PASS)
+
+        step("Unavailable lane: confirm the job was refused with the probe's reason")
+        if not probe.available:
+            expect(b.verdict).to_equal(VERDICT_BLOCKED)
+            expect(b.attempt).to_equal(0)
+            expect(b.exit_code).to_equal(0)
+            expect(b.stdout).to_equal("")
+            expect(b.reason.len()).to_be_greater_than(0)
+            expect(b.reason).to_equal(probe.reason)
+            expect(run.verdict).to_equal(VERDICT_BLOCKED)
 
         step("Confirm the independent process job still ran for real")
         val plain = receipt_for(run, "plain")
         expect(plain.verdict).to_equal(VERDICT_PASS)
         expect(plain.stdout).to_contain(nonce + "-plain")
 
-        step("Confirm a blocked job leaves the run un-green")
-        expect(run.verdict).to_equal(VERDICT_BLOCKED)
+    it "never reports the lane unavailable when a rootless Podman launch succeeds":
+        """
+        The probe is an oracle for a launch, so it is checked against one. A
+        direct `podman run` of a locally stored image needs no registry; when it
+        succeeds, a probe answer of "unavailable" is a false negative that would
+        turn every container job into a refusal that only looks honest.
+        """
+        step("Probe the lane and launch a container directly")
+        val probe = probe_container_lane()
+        val image = local_busybox_digest_ref()
+        var launched = false
+        if image != "":
+            val r = process_run_timeout("podman", ["run", "--rm", "--pull=never",
+                image, "/bin/true"], 60000)
+            launched = r.2.to_i64() == 0
+
+        step("Confirm a successful launch implies an available rootless Podman lane")
+        expect(probe.reason.len()).to_be_greater_than(0)
+        if launched:
+            expect(probe.available).to_be(true)
+            expect(probe.engine).to_equal(ENGINE_PODMAN)
+            expect(probe.privilege).to_equal(PRIVILEGE_ROOTLESS)
 
     it "runs the qualification pipeline fixture from disk end to end":
         """

@@ -68,7 +68,7 @@ use os.toolchain_vfs_probe_contract.{
 }
 use os.ssh_qemu_contract.{run_x64_ssh_probe}
 use os.fs_wrapper_artifact.{fs_wrapper_artifact_admitted}
-use hardware.riscv_common.core.riscv_formal.{verify_rv64_qemu_user_proof_contract}
+use std.hardware.riscv_common.core.rv64_qemu_proof_contract.{verify_rv64_qemu_user_proof_contract}
 
 pub fn get_all_targets() -> [OsTarget]:
     """Returns all 6 architecture targets."""
@@ -187,11 +187,12 @@ pub fn build_os_with_backend(target: OsTarget, backend: text) -> bool:
     val old_stub_env = env_get("SIMPLE_ALLOW_FREESTANDING_STUBS")
     val old_no_stub_fallback = env_get("SIMPLE_NO_STUB_FALLBACK")
     val old_log_mode = env_get("SIMPLE_OS_LOG_MODE")
+    val old_phase_profile = env_get("SIMPLE_COMPILER_PHASE_PROFILE")
     val old_path = env_get("PATH")
     val old_build_marker = env_get("SIMPLE_SSH_LIVE_BUILD_MARKER")
     if not _prepare_build_output(target, build_marker):
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         print "[build][{arch_label}] phase=prepare FAILED output={target.output}"
         return false
 
@@ -199,14 +200,14 @@ pub fn build_os_with_backend(target: OsTarget, backend: text) -> bool:
     if _needs_elf32_wrap(target) and objcopy_prefix == "":
         print "[build][{arch_label}] phase=tooling FAILED: llvm-objcopy not found for {target.entry}"
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
 
     val env_prefix = _build_env_prefix(target, objcopy_prefix)
     if not _apply_build_env(target, objcopy_prefix):
         print "[build][{arch_label}] phase=env FAILED could not export build environment"
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
     val started_ms = _now_ms()
     print "[build][{arch_label}] phase=spawn timeout_ms={timeout_ms}"
@@ -215,6 +216,8 @@ pub fn build_os_with_backend(target: OsTarget, backend: text) -> bool:
     print "[build][{arch_label}] cmd: {simple_bin} {args.join(" ")}"
     val (stdout, stderr, exit_code) = _run_candidate_pinned(simple_bin, args, timeout_ms)
     val elapsed_ms = _now_ms() - started_ms
+    if stdout == "" and stderr == "":
+        print "[build][{arch_label}] WARNING: native-build produced zero output (elapsed_ms={elapsed_ms})"
     if exit_code != 0:
         _write_bootstrap_result(target, false, false, backend_name)
         _write_native_build_failure_log(target, backend_name, args, stdout, stderr, exit_code, elapsed_ms)
@@ -225,32 +228,32 @@ pub fn build_os_with_backend(target: OsTarget, backend: text) -> bool:
         if stderr != "":
             print "[build][{arch_label}] stderr tail:\n{_tail_lines(stderr, 40)}"
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
     print "[build][{arch_label}] phase=native-build OK elapsed_ms={elapsed_ms}"
     if not file_exists(target.output):
         _write_bootstrap_result(target, false, false, backend_name)
         print "[build][{arch_label}] phase=artifact FAILED output missing: {target.output}"
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
     if not _ensure_elf32_multiboot_wrapper(target, objcopy_prefix):
         _write_bootstrap_result(target, false, false, backend_name)
         print "[build][{arch_label}] phase=multiboot-wrap FAILED output={target.output}"
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
     if not _fs_wrapper_artifact_admitted(target):
         _write_bootstrap_result(target, false, false, backend_name)
         _cleanup_generated_build_helpers(build_marker)
-        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+        _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
         return false
     if build_marker != "":
         print "[build][{arch_label}] phase=artifact OK marker={build_marker}"
     _write_bootstrap_result(target, true, false, backend_name)
     if build_marker == "":
         _write_native_build_stamp(target, stamp_content)
-    _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_path, old_build_marker)
+    _restore_build_env(old_bootstrap, old_lib, old_boot_minimal, old_stub_env, old_no_stub_fallback, old_log_mode, old_phase_profile, old_path, old_build_marker)
     true
 
 fn _native_build_stamp_path(target: OsTarget) -> text:
@@ -591,6 +594,8 @@ fn _build_env_prefix(target: OsTarget, objcopy_prefix: text) -> text:
     if _needs_freestanding_stub_env(target):
         envs.push("SIMPLE_ALLOW_FREESTANDING_STUBS=1")
     envs.push("SIMPLE_OS_LOG_MODE={_os_build_log_mode()}")
+    val phase_prof = if env_get("SIMPLE_COMPILER_PHASE_PROFILE") != "": env_get("SIMPLE_COMPILER_PHASE_PROFILE") else: "1"
+    envs.push("SIMPLE_COMPILER_PHASE_PROFILE={phase_prof}")
     if objcopy_prefix != "":
         envs.push("PATH=\"{objcopy_prefix}:$PATH\"")
     envs.join(" ")
@@ -667,13 +672,14 @@ fn _cleanup_generated_build_helpers(build_marker: text):
     if build_marker != "":
         env_set("SIMPLE_SSH_LIVE_BUILD_MARKER", "")
 
-fn _restore_build_env(old_bootstrap: text, old_lib: text, old_boot_minimal: text, old_stub_env: text, old_no_stub_fallback: text, old_log_mode: text, old_path: text, old_build_marker: text):
+fn _restore_build_env(old_bootstrap: text, old_lib: text, old_boot_minimal: text, old_stub_env: text, old_no_stub_fallback: text, old_log_mode: text, old_phase_profile: text, old_path: text, old_build_marker: text):
     env_set("SIMPLE_BOOTSTRAP", old_bootstrap)
     env_set("SIMPLE_LIB", old_lib)
     env_set("SIMPLE_BOOT_MINIMAL", old_boot_minimal)
     env_set("SIMPLE_ALLOW_FREESTANDING_STUBS", old_stub_env)
     env_set("SIMPLE_NO_STUB_FALLBACK", old_no_stub_fallback)
     env_set("SIMPLE_OS_LOG_MODE", old_log_mode)
+    env_set("SIMPLE_COMPILER_PHASE_PROFILE", old_phase_profile)
     env_set("PATH", old_path)
     env_set("SIMPLE_SSH_LIVE_BUILD_MARKER", old_build_marker)
 
@@ -713,6 +719,9 @@ fn _apply_build_env(target: OsTarget, objcopy_prefix: text) -> bool:
             return false
     if not env_set("SIMPLE_OS_LOG_MODE", _os_build_log_mode()):
         return false
+    if env_get("SIMPLE_COMPILER_PHASE_PROFILE") == "":
+        if not env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1"):
+            return false
     if objcopy_prefix != "":
         val old_path = env_get("PATH")
         if old_path == "":
@@ -820,7 +829,7 @@ fn _is_riscv_fs_exec_target(target: OsTarget) -> bool:
 pub fn build_qemu_command(target: OsTarget) -> [text]:
     build_qemu_command_with_options(target, qemu_run_options_default())
 
-fn verify_qemu_formal_output(arch: Architecture, output: text) -> Result<text, text>:
+pub fn verify_qemu_formal_output(arch: Architecture, output: text) -> Result<text, text>:
     match arch:
         Architecture.Riscv64:
             verify_rv64_qemu_user_proof_contract(output)

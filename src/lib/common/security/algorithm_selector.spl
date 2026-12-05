@@ -1,0 +1,181 @@
+# Deterministic Algorithm, PQ, and Provider Selector (Phase 1)
+#
+# Selection order (Section 6.1):
+#   1. Required protocol and wire compatibility
+#   2. Required key residence, application isolation, and user verification
+#   3. Qualified implementations available on the current provider
+#   4. Approved algorithm policy
+#   5. Measured performance preference (never lowers assurance)
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1,
+    ProviderRequirementV1,
+    ProviderSelectionReceiptV1
+}
+
+pub struct AlgorithmPolicyV1:
+    approved_algorithms: [CryptoAlgorithmId]
+    mandatory_pq_hybrid: bool
+    require_fips_module: bool
+    prefer_chacha_when_no_aes_ni: bool
+
+impl AlgorithmPolicyV1:
+    pub static fn default_policy() -> AlgorithmPolicyV1:
+        AlgorithmPolicyV1(
+            approved_algorithms: [
+                CryptoAlgorithmId.Ed25519,
+                CryptoAlgorithmId.EcdsaP256,
+                CryptoAlgorithmId.X25519,
+                CryptoAlgorithmId.X25519MlKem768,
+                CryptoAlgorithmId.Aes256Gcm,
+                CryptoAlgorithmId.ChaCha20Poly1305,
+                CryptoAlgorithmId.Sha256,
+                CryptoAlgorithmId.Blake3,
+                CryptoAlgorithmId.Argon2id
+            ],
+            mandatory_pq_hybrid: false,
+            require_fips_module: false,
+            prefer_chacha_when_no_aes_ni: true
+        )
+
+fn _algo_in_list(list: [CryptoAlgorithmId], target: CryptoAlgorithmId) -> bool:
+    val target_name = target.to_text()
+    for a in list:
+        if a.to_text() == target_name:
+            return true
+    false
+
+fn _purpose_in_list(list: [KeyPurpose], target: KeyPurpose) -> bool:
+    val target_lbl = target.domain_label()
+    for p in list:
+        if p.domain_label() == target_lbl:
+            return true
+    false
+
+pub fn check_provider_satisfies(
+    cap: ProviderCapabilitiesV1,
+    req: ProviderRequirementV1,
+    policy: AlgorithmPolicyV1
+) -> Result<ProviderSelectionReceiptV1, ProviderErrorV1>:
+    # Step 1: Protocol / algorithm compatibility & policy approval
+    if not _algo_in_list(policy.approved_algorithms, req.required_algorithm):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "algorithm '{req.required_algorithm.to_text()}' is not approved by policy"
+        ))
+    if not _algo_in_list(cap.supported_algorithms, req.required_algorithm):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "provider '{cap.provider_id}' does not support algorithm '{req.required_algorithm.to_text()}'"
+        ))
+    if not _purpose_in_list(cap.supported_purposes, req.purpose):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "provider '{cap.provider_id}' does not support purpose '{req.purpose.domain_label()}'"
+        ))
+
+    # Step 2: Key residence, application isolation, user verification, lock availability
+    if not cap.achieved_assurance.meets(req.min_assurance):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "assurance '{cap.achieved_assurance.to_text()}' below required '{req.min_assurance.to_text()}'"
+        ))
+    if req.require_hardware_nonexportable and (not cap.hardware_nonexportable):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "hardware nonexportable key required"
+        ))
+    if req.require_user_verification and (not cap.user_verification_supported):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "user verification required"
+        ))
+    if req.require_app_isolation and (not cap.app_isolated):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "application isolation required"
+        ))
+    if req.require_available_when_locked and (not cap.available_when_locked):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UserInteractionRequired,
+            cap.provider_id,
+            "provider unavailable while locked"
+        ))
+
+    # Step 3 & 4: PQ hybrid & FIPS validation compliance (fail closed, no downgrade)
+    val need_pq = req.require_pq_hybrid or policy.mandatory_pq_hybrid
+    if need_pq and (not cap.pq_hybrid_supported):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "mandatory post-quantum hybrid group unsupported; refusing downgrade"
+        ))
+
+    val need_fips = req.require_fips_validated or policy.require_fips_module
+    if need_fips and (not cap.fips_validated_module):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            cap.provider_id,
+            "validated FIPS cryptographic module required"
+        ))
+
+    Ok(ProviderSelectionReceiptV1(
+        provider_id: cap.provider_id,
+        platform: cap.platform,
+        selected_algorithm: req.required_algorithm,
+        purpose: req.purpose,
+        achieved_assurance: cap.achieved_assurance,
+        hardware_nonexportable: cap.hardware_nonexportable,
+        pq_hybrid_active: cap.pq_hybrid_supported,
+        rejected_alternatives: []
+    ))
+
+pub fn select_best_provider(
+    candidates: [ProviderCapabilitiesV1],
+    req: ProviderRequirementV1,
+    policy: AlgorithmPolicyV1
+) -> Result<ProviderSelectionReceiptV1, ProviderErrorV1>:
+    var rejected: [text] = []
+    var best_receipt: ProviderSelectionReceiptV1? = None
+    var best_rank: i64 = -1
+
+    for cap in candidates:
+        match check_provider_satisfies(cap, req, policy):
+            Ok(receipt):
+                val rank = cap.achieved_assurance.rank()
+                if rank > best_rank:
+                    best_rank = rank
+                    best_receipt = Some(receipt)
+            Err(err):
+                rejected = rejected.push("{cap.provider_id}:{err.message}")
+
+    match best_receipt:
+        Some(winner):
+            Ok(ProviderSelectionReceiptV1(
+                provider_id: winner.provider_id,
+                platform: winner.platform,
+                selected_algorithm: winner.selected_algorithm,
+                purpose: winner.purpose,
+                achieved_assurance: winner.achieved_assurance,
+                hardware_nonexportable: winner.hardware_nonexportable,
+                pq_hybrid_active: winner.pq_hybrid_active,
+                rejected_alternatives: rejected
+            ))
+        None:
+            Err(ProviderErrorV1.new(
+                ProviderErrorCode.UnsupportedRequirement,
+                "selector",
+                "no provider satisfies security requirements"
+            ))

@@ -61,3 +61,11 @@ the same families named above.
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Prior-lane 2026-11-11 re-run stands: raw-sffi-unsafe-ratchet exits 2 (inventory itself over ratchet ceilings, signed_admitted=0) and sffi-null-signature-guard exits 1 (stale TCP/UDP ABI expectations + missing checked crypto bindings). The provider-family review/hardening and signed exact-artifact admission are a large audit lane, out of scope for P3 traverse.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64:
+- `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/mir/optional_tuple_byte_array_slot_spec.spl --mode=interpreter --clean --fail-fast`: `1 total, 1 passed, 0 failed` (exit 0).
+- `sh scripts/check/check-raw-sffi-unsafe-ratchet.shs`: exit 2 (`SFFI contract inventory: FAIL source_variants=412/399 migration=4035/3546`, `total=14731 unsafe_tagged=4654 signed_admitted=0 untouched=8279`, `ERROR — raw SFFI inventory failed; nothing was checked`).
+- `sh scripts/audit/sffi-null-signature-guard.shs`: exit 1 (remaining findings across TCP/steam/dlopen/crypto families; UDP `bench_udp_echo.spl` findings previously cleared).
+- Status remains `fix-implemented-verification-pending` (baseline regeneration and crypto signature changes deferred to SFFI authority lane per bug doc).

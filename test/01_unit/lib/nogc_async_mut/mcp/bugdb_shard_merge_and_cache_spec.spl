@@ -1,0 +1,116 @@
+"""
+# bugdb_resource Sharded Merge, Cache Invalidation, Fail-Closed Corrupt DB, and Stats Parity
+
+**Requirements:** BUG-SHARD-MCP-001 (merged shard reads, shard-dir cache invalidation, fail-closed corrupt DB, open-only severity stats & Wontfix exclusion)
+"""
+
+# @feature mcp_bugdb_shard_parity
+# tag: unit
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, time_now_unix_micros}
+use std.database.bug.{
+    Bug, BugSeverity, BugStatus, BugDatabase,
+    create_bug_database, load_bug_database, bug_shard_dir
+}
+use std.nogc_async_mut.mcp.bugdb_resource.{
+    get_all_bugs, get_bug_by_id, get_bug_stats, add_bug_from_json, update_bug_from_json,
+    bugdb_cache_invalidate, bugdb_cache_parse_count
+}
+
+fn _tmp_root(tag: text) -> text:
+    val dir = "build/tmp_bugdb_shard_mcp_{tag}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn _mk_bug(id: text, sev: BugSeverity, status: BugStatus, title: text) -> Bug:
+    Bug(
+        id: id,
+        severity: sev,
+        status: status,
+        title: title,
+        description: ["desc {id}"],
+        file: "src/app/x.spl",
+        line: 10,
+        reproducible_by: "test/01_unit/x_spec.spl",
+        fix_strategy: [],
+        investigation_log: [],
+        created_at: "2026-12-01",
+        updated_at: "2026-12-01",
+        valid: true
+    )
+
+describe "bugdb_resource sharded merge and cache invalidation":
+    it "reads bugs added in per-bug shards alongside legacy rows and invalidates cache on shard changes":
+        # @req BUG-SHARD-MCP-001
+        step("Seed legacy split-table DB and enable shard mode")
+        val root = _tmp_root("merge")
+        val db_path = root + "/bug_db.sdn"
+        var seed = create_bug_database(db_path)
+        expect(seed.add_bug(_mk_bug("legacy_1", BugSeverity.P0, BugStatus.Open, "Legacy P0"))).to_equal(true)
+        expect(seed.save()).to_equal(true)
+        expect(dir_create_all(bug_shard_dir(db_path))).to_equal(true)
+
+        bugdb_cache_invalidate()
+        val p0_json = get_all_bugs(db_path)
+        expect(p0_json).to_contain("legacy_1")
+
+        step("Foreign writer adds a shard without touching frozen legacy bug_db.sdn")
+        var sharded = load_bug_database(db_path).unwrap()
+        expect(sharded.add_bug(_mk_bug("shard_only_1", BugSeverity.P1, BugStatus.Open, "Sharded P1"))).to_equal(true)
+        expect(sharded.save()).to_equal(true)
+
+        step("MCP read invalidates cache and sees the new shard bug")
+        val merged_json = get_all_bugs(db_path)
+        expect(merged_json).to_contain("legacy_1")
+        expect(merged_json).to_contain("shard_only_1")
+        expect(get_bug_by_id(db_path, "shard_only_1")).to_contain("Sharded P1")
+
+        step("Repeated unchanged read hits cache without re-parsing")
+        val parses_before = bugdb_cache_parse_count()
+        val _again = get_bug_by_id(db_path, "shard_only_1")
+        expect(bugdb_cache_parse_count()).to_equal(parses_before)
+        val _rm = dir_remove_all(root)
+
+    it "fails closed on corrupt bug database instead of returning empty or overwriting":
+        # @req BUG-SHARD-MCP-001
+        step("Write corrupt table payload to bug_db.sdn")
+        val root = _tmp_root("corrupt")
+        val db_path = root + "/bug_db.sdn"
+        expect(file_write(db_path, "bugs |id, severity, status|\n    only_one_col\n")).to_equal(true)
+        bugdb_cache_invalidate()
+
+        expect(get_all_bugs(db_path)).to_contain("\"error\":")
+        expect(get_bug_stats(db_path)).to_contain("\"error\":")
+        expect(add_bug_from_json(db_path, "{\"id\":\"b_new\",\"title\":\"should fail\"}")).to_contain("\"error\":")
+        val _rm = dir_remove_all(root)
+
+    it "counts open-only severities and excludes Wontfix from fixed in both BugDatabase.stats and get_bug_stats":
+        # @req BUG-SHARD-MCP-001
+        step("Create DB with open P1, closed P0, and Wontfix P2")
+        val root = _tmp_root("stats")
+        val db_path = root + "/bug_db.sdn"
+        var db = create_bug_database(db_path)
+        expect(db.add_bug(_mk_bug("b_open_p1", BugSeverity.P1, BugStatus.Open, "Open P1"))).to_equal(true)
+        expect(db.add_bug(_mk_bug("b_closed_p0", BugSeverity.P0, BugStatus.Closed, "Closed P0"))).to_equal(true)
+        expect(db.add_bug(_mk_bug("b_wontfix", BugSeverity.P2, BugStatus.Wontfix, "Wontfix P2"))).to_equal(true)
+        expect(db.save()).to_equal(true)
+
+        val st = db.stats()
+        expect(st.total).to_equal(3)
+        expect(st.open).to_equal(1)
+        expect(st.fixed).to_equal(1)
+        expect(st.p0).to_equal(0)
+        expect(st.p1).to_equal(1)
+        expect(st.health).to_equal("good")
+
+        bugdb_cache_invalidate()
+        val mcp_stats = get_bug_stats(db_path)
+        expect(mcp_stats).to_contain("\"total\":3")
+        expect(mcp_stats).to_contain("\"open\":1")
+        expect(mcp_stats).to_contain("\"fixed\":1")
+        expect(mcp_stats).to_contain("\"p0\":0")
+        expect(mcp_stats).to_contain("\"p1\":1")
+        expect(mcp_stats).to_contain("\"health\":\"good\"")
+        val _rm = dir_remove_all(root)

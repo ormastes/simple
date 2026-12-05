@@ -1,0 +1,242 @@
+# @tag:compiler
+# @tag:interpreter
+"""
+# Call arguments are evaluated exactly once
+
+A call `f(a, b)` evaluates each argument expression once, left to right, and
+hands those values to `f`. That is what makes it safe to pass a side-effecting
+expression straight through, as cache decoders do with a byte reader:
+
+    val coverage = semantic_coverage_from_tag_v1(reader.read_u8())
+
+## The defect this pins
+
+An imported function is registered more than once in the seed interpreter's
+overload table, so a bare call to it first runs an overload probe that
+evaluates the arguments to score each candidate. `read_u8` returns a `u8`
+value through its `i64` return type, and a `u8` value does not score against an
+`i64` parameter, so the probe selected nothing and the call fell through to the
+plain function lookup -- which evaluated the argument expressions a second
+time. The reader advanced two bytes, the decoder saw the byte AFTER the tag,
+and `reverse_reference_shard_decode_v1` rejected a freshly encoded shard with
+`unknown_rr_coverage`.
+
+Each example below reads bytes `[1, 2, 3]` through a cursor that counts its
+calls. The oracle is the cursor itself: after one call site that mentions
+`read_u8()` once, `calls` is 1 and `offset` is 1, and the callee saw byte 1.
+
+Bug: doc/08_tracking/bug/seed_call_arg_double_eval_after_overload_probe_2026-11-28.md
+"""
+use std.spec.step
+use std.spec.*
+use test.fixtures.compiler.call_arg_single_evaluation_lib.{ByteCursor, Slot, hit_slot, push_after,
+    identity_tag, coverage_from_tag, tag_sum}
+
+fn fresh_cursor() -> ByteCursor:
+    ByteCursor(data: [1, 2, 3], offset: 0, calls: 0)
+
+fn zero() -> i64:
+    0
+
+fn push_after_local(a: i64, mut xs: [i64]):
+    xs.push(9)
+
+fn pair(a: i64, b: i64) -> i64:
+    a * 10 + b
+
+class Tick:
+    calls: i64
+
+    me fn next() -> i64:
+        self.calls = self.calls + 1
+        self.calls - 1
+
+class Holder:
+    items: [i64]
+
+fn push_one(mut xs: [i64]):
+    xs.push(9)
+
+var order_global: i64 = 0
+
+var dunder_hits: i64 = 0
+
+struct CountingIndex:
+    base: i64
+
+    fn __getitem__(i: i64) -> i64:
+        dunder_hits = dunder_hits + 1
+        self.base + i
+
+struct CountingNum:
+    v: i64
+
+    fn __add__(other: CountingNum) -> i64:
+        dunder_hits = dunder_hits + 1
+        self.v + other.v
+
+fn bump_global() -> i64:
+    order_global = order_global + 1
+    order_global
+
+describe "a side-effecting method call used directly as an argument":
+    it "runs once when passed to an imported fn":
+        step("Pass cursor.read_u8() straight to an imported fn taking i64")
+        val cursor = fresh_cursor()
+        val tag = identity_tag(cursor.read_u8())
+        expect(tag).to_equal(1)
+        expect(cursor.calls).to_equal(1)
+        expect(cursor.offset).to_equal(1)
+
+    it "runs once when the imported fn returns an Option of an enum":
+        step("Decode a coverage tag the way the RR shard decoder does")
+        val cursor = fresh_cursor()
+        val coverage = coverage_from_tag(cursor.read_u8())
+        expect(coverage.is_some()).to_equal(true)
+        expect(cursor.offset).to_equal(1)
+        val next = coverage_from_tag(cursor.read_u8())
+        expect(next.is_some()).to_equal(true)
+        expect(cursor.offset).to_equal(2)
+
+    it "runs once inside a match arm":
+        step("Make the call the value of a match arm")
+        val cursor = fresh_cursor()
+        val tag = match cursor.offset:
+            case 0: identity_tag(cursor.read_u8())
+            case _: -1
+        expect(tag).to_equal(1)
+        expect(cursor.calls).to_equal(1)
+
+    it "evaluates several such arguments once each, left to right":
+        step("Two reads in one argument list see bytes 1 then 2")
+        val cursor = fresh_cursor()
+        val sum = tag_sum(cursor.read_u8(), cursor.read_u8())
+        expect(sum).to_equal(12)
+        expect(cursor.calls).to_equal(2)
+        expect(cursor.offset).to_equal(2)
+
+    it "runs once when it is the index inside an argument":
+        step("Index a list by cursor.read_u8() inside the argument list")
+        val cursor = fresh_cursor()
+        val names: [i64] = [10, 20, 30]
+        val picked = identity_tag(names[cursor.read_u8()])
+        expect(picked).to_equal(20)
+        expect(cursor.calls).to_equal(1)
+
+    it "matches binding the value first":
+        step("The inline call and the val-bound call agree")
+        val inline_cursor = fresh_cursor()
+        val inline_tag = identity_tag(inline_cursor.read_u8())
+        val bound_cursor = fresh_cursor()
+        val byte = bound_cursor.read_u8()
+        val bound_tag = identity_tag(byte)
+        expect(inline_tag).to_equal(bound_tag)
+        expect(inline_cursor.offset).to_equal(bound_cursor.offset)
+
+
+describe "write-back through an element chosen by a side-effecting index":
+    it "updates the element the index picked, running the index once":
+        step("hit_slot(slots[cursor.read_u8()]) mutates slots[1] and reads one byte")
+        val cursor = fresh_cursor()
+        var slots: [Slot] = [Slot(hits: 0), Slot(hits: 0)]
+        hit_slot(slots[cursor.read_u8()])
+        expect(cursor.calls).to_equal(1)
+        expect(slots[1].hits).to_equal(1)
+        expect(slots[0].hits).to_equal(0)
+
+    it "updates the last element when the index is a len() expression":
+        step("hit_slot(slots[slots.len() - 1]) mutates the last slot")
+        var slots: [Slot] = [Slot(hits: 0), Slot(hits: 0), Slot(hits: 0)]
+        hit_slot(slots[slots.len() - 1])
+        expect(slots[2].hits).to_equal(1)
+
+describe "write-back after an earlier argument that is a call":
+    it "keeps the mutation when the callee is local":
+        step("push_after_local(zero(), grid[grid.len() - 1]) grows grid[1]")
+        var grid: [[i64]] = [[1], [2]]
+        push_after_local(zero(), grid[grid.len() - 1])
+        expect(grid[1].len()).to_equal(2)
+        expect(grid[0].len()).to_equal(1)
+
+    it "keeps the mutation when the callee is imported":
+        step("push_after(zero(), grid[grid.len() - 1]) grows grid[1]")
+        var grid: [[i64]] = [[1], [2]]
+        push_after(zero(), grid[grid.len() - 1])
+        expect(grid[1].len()).to_equal(2)
+        expect(grid[0].len()).to_equal(1)
+
+describe "arguments run in source order":
+    it "reads a field before a later index advances it":
+        step("pair(cursor.calls, xs[cursor.read_u8()]) sees calls == 0, then index 1")
+        val cursor = fresh_cursor()
+        val xs: [i64] = [5, 6, 7]
+        expect(pair(cursor.calls, xs[cursor.read_u8()])).to_equal(6)
+        expect(cursor.calls).to_equal(1)
+
+    it "reads a module global before a later index bumps it":
+        step("pair(order_global, xs[bump_global()]) sees 0, then index 1")
+        order_global = 0
+        val xs: [i64] = [5, 6, 7]
+        expect(pair(order_global, xs[bump_global()])).to_equal(6)
+        expect(order_global).to_equal(1)
+
+    it "accepts a text index value":
+        step("a text key built from cursor.read_u8() indexes a dict and reads once")
+        val cursor = fresh_cursor()
+        val d: Dict<text, i64> = {"1": 4}
+        expect(identity_tag(d["{cursor.read_u8()}"])).to_equal(4)
+        expect(cursor.calls).to_equal(1)
+
+    it "accepts a u8 index value":
+        step("xs[cursor.read_u8()] indexes with the u8 the cursor returned, once")
+        val cursor = fresh_cursor()
+        val xs: [i64] = [5, 6, 7]
+        expect(identity_tag(xs[cursor.read_u8()])).to_equal(6)
+        expect(cursor.calls).to_equal(1)
+
+describe "write-back through several side-effecting steps in one argument":
+    it "runs two indices once each and grows the element they picked":
+        step("push_one(g[tick.next() + 1][tick.next()]) grows g[1][1]")
+        val tick = Tick(calls: 0)
+        var g: [[[i64]]] = [[[1]], [[2], [3]]]
+        push_one(g[tick.next() + 1][tick.next()])
+        expect(tick.calls).to_equal(2)
+        expect(g[1][1].len()).to_equal(2)
+        expect(g[1][0].len()).to_equal(1)
+
+    it "grows a field of the element an index picked":
+        step("push_one(hs[tick.next() + 1].items) grows hs[1].items")
+        val tick = Tick(calls: 0)
+        var hs: [Holder] = [Holder(items: [1]), Holder(items: [2])]
+        push_one(hs[tick.next() + 1].items)
+        expect(tick.calls).to_equal(1)
+        expect(hs[1].items.len()).to_equal(2)
+        expect(hs[0].items.len()).to_equal(1)
+
+describe "a user operator inside an argument index":
+    it "runs a user __getitem__ in the index once":
+        step("identity_tag(xs[o[1]]) calls CountingIndex.__getitem__ once")
+        dunder_hits = 0
+        val o = CountingIndex(base: 0)
+        val xs: [i64] = [5, 6, 7]
+        expect(identity_tag(xs[o[1]])).to_equal(6)
+        expect(dunder_hits).to_equal(1)
+
+    it "runs a user __getitem__ in a mut argument's index once and writes back":
+        step("push_one(g[o[1]]) grows g[1] and calls __getitem__ once")
+        dunder_hits = 0
+        val o = CountingIndex(base: 0)
+        var g: [[i64]] = [[1], [2]]
+        push_one(g[o[1]])
+        expect(dunder_hits).to_equal(1)
+        expect(g[1].len()).to_equal(2)
+        expect(g[0].len()).to_equal(1)
+
+    it "runs a user __add__ in the index once":
+        step("identity_tag(xs[a + b]) calls CountingNum.__add__ once")
+        dunder_hits = 0
+        val a = CountingNum(v: 0)
+        val b = CountingNum(v: 1)
+        val xs: [i64] = [5, 6, 7]
+        expect(identity_tag(xs[a + b])).to_equal(6)
+        expect(dunder_hits).to_equal(1)

@@ -1,0 +1,88 @@
+# @req REQ-SCV-HIR-FINGERPRINT-001
+# @req REQ-SCV-BUILD-INVALIDATION-001
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create_all, file_write}
+use app.io.time_ops.{time_now_unix_micros}
+use std.scv.hir_fingerprint.{
+    scv_typed_hir_hash, scv_hir_fingerprint, scv_fingerprint_field,
+    scv_syntactic_interface_id, scv_normalized_impl_hash
+}
+use std.scv.build_invalidation.{
+    scv_dependency_model_status, scv_load_dependency_model,
+    scv_loaded_dependency_edges, scv_reset_dependency_model,
+    scv_comment_only_skip_allowed, scv_build_fingerprint_row,
+    scv_build_invalidation_plan, scv_build_plan_row
+}
+
+val VALID_SRC: text = "fn add1(x: i64) -> i64:\n    x + 1\n"
+val VALID_SRC_COMMENT: text = "# extra comment\nfn add1(x: i64) -> i64:\n    x + 1   \n"
+val VALID_SRC_BODY: text = "fn add1(x: i64) -> i64:\n    x + 2\n"
+val VALID_SRC_SIG: text = "fn add1(x: i64) -> text:\n    \"hi\"\n"
+val SYNTAX_ERR_SRC: text = "fn broken( -> :\n    ???\n"
+val TYPE_ERR_SRC: text = "fn bad_type(x: i64) -> i64:\n    \"not_an_int\"\n"
+
+describe "SCV typed-HIR fingerprint and dependency model":
+    it "computes thir1 sha256 on valid typed HIR and refuses parse or type errors":
+        step("valid module yields thir1:<64-hex>")
+        val h1 = scv_typed_hir_hash("m_ok", VALID_SRC)
+        expect(h1).to_start_with("thir1:")
+        expect(h1.len()).to_equal(70)
+        val rec = scv_hir_fingerprint("m_ok", VALID_SRC)
+        expect(scv_fingerprint_field(rec, "typed_hir_hash")).to_equal(h1)
+
+        step("comment/whitespace edit keeps typed_hir_hash identical")
+        val h_comment = scv_typed_hir_hash("m_ok", VALID_SRC_COMMENT)
+        expect(h_comment).to_equal(h1)
+
+        step("body edit changes typed_hir_hash even when syntactic_interface_id stays identical")
+        val h_body = scv_typed_hir_hash("m_ok", VALID_SRC_BODY)
+        expect(h_body).to_start_with("thir1:")
+        expect(h_body == h1).to_equal(false)
+        expect(scv_syntactic_interface_id("m_ok", VALID_SRC_BODY)).to_equal(
+            scv_syntactic_interface_id("m_ok", VALID_SRC))
+
+        step("signature change changes typed_hir_hash")
+        val h_sig = scv_typed_hir_hash("m_ok", VALID_SRC_SIG)
+        expect(h_sig).to_start_with("thir1:")
+        expect(h_sig == h1).to_equal(false)
+
+        step("syntax error and HM type mismatch return explicit error:... prefixes")
+        expect(scv_typed_hir_hash("m_syn", SYNTAX_ERR_SRC)).to_start_with("error:")
+        expect(scv_typed_hir_hash("m_typ", TYPE_ERR_SRC)).to_start_with("error:")
+
+    it "loads simple.sdn and source imports honestly and stays unavailable on invalid roots":
+        scv_reset_dependency_model()
+        expect(scv_dependency_model_status()).to_equal("unavailable")
+        expect(scv_comment_only_skip_allowed(scv_dependency_model_status())).to_equal(false)
+
+        expect(scv_load_dependency_model("build/does_not_exist_scv_dep_root")).to_equal("unavailable")
+        expect(scv_dependency_model_status()).to_equal("unavailable")
+
+        val base = "build/test_tmp/scv_dep_model_{time_now_unix_micros()}"
+        expect(dir_create_all(base + "/subdep")).to_equal(true)
+        expect(dir_create_all(base + "/src")).to_equal(true)
+        val sdn = "project:\n  name: demo\n  dependencies:\n    - project: subdep\n"
+        expect(file_write(base + "/simple.sdn", sdn)).to_equal(true)
+        expect(file_write(base + "/src/core.spl", "fn base_val() -> i64:\n    1\n")).to_equal(true)
+        expect(file_write(base + "/src/app.spl", "use core.{{base_val}}\nfn run_app() -> i64:\n    base_val()\n")).to_equal(true)
+
+        val status = scv_load_dependency_model(base)
+        expect(status).to_equal("confirmed")
+        expect(scv_dependency_model_status()).to_equal("confirmed")
+        expect(scv_comment_only_skip_allowed(status)).to_equal(true)
+        val edges = scv_loaded_dependency_edges()
+        expect(edges.contains("app|core")).to_equal(true)
+        expect(edges.contains("demo|subdep")).to_equal(true)
+
+        val old_rows = [scv_build_fingerprint_row("app", VALID_SRC)]
+        val new_rows = [scv_build_fingerprint_row("app", VALID_SRC_COMMENT)]
+        val plan = scv_build_invalidation_plan(old_rows, new_rows, edges, status)
+        expect(scv_build_plan_row(plan, "app")).to_contain("|comment_only|skip|")
+
+        step("broken project dependency path resets status to unavailable")
+        val bad_base = base + "_broken"
+        expect(dir_create_all(bad_base)).to_equal(true)
+        expect(file_write(bad_base + "/simple.sdn", "project:\n  name: bad\n  dependencies:\n    - project: missing_dep\n")).to_equal(true)
+        expect(scv_load_dependency_model(bad_base)).to_equal("unavailable")
+        expect(scv_dependency_model_status()).to_equal("unavailable")
+        scv_reset_dependency_model()

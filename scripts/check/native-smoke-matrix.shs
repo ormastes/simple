@@ -17,24 +17,56 @@
 #   5. Scans build stderr for `CODEGEN-AMBIGUOUS-METHOD` / "falling back to
 #      interpreter" as a JIT-health signal and tallies hits across the run.
 #
-# Usage: sh scripts/check/native-smoke-matrix.shs
+# Usage: sh scripts/check/native-smoke-matrix.shs [--self-check]
 # Env:   SIMPLE_BINARY (default bin/simple), NATIVE_SMOKE_BACKEND (default
 #        llvm), NATIVE_SMOKE_WORK_DIR (default /tmp/native-smoke-matrix.$$),
 #        NATIVE_SMOKE_CASES (space-separated subset of case ids to run,
 #        default = all).
-set -eu
+set -euf
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
-if [ ! -x "$SIMPLE_BINARY" ]; then
-    echo "error: executable Simple compiler not found: $SIMPLE_BINARY (set SIMPLE_BINARY to a deployed pure-Simple compiler)" >&2
-    exit 2
+if [ "${1:-}" = --self-check ]; then
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/native-smoke-admission.XXXXXX")
+    trap 'rm -rf "$fixture"' EXIT INT TERM
+    cat >"$fixture/compiler" <<'EOF'
+#!/bin/sh
+if [ "$1" = --version ]; then
+    echo 'WARNING: Rust-built Simple binary'
+    exit 0
 fi
+printf '%s\n' invoked > "$NATIVE_SMOKE_WORK_DIR/invoked"
+exit 1
+EOF
+    chmod +x "$fixture/compiler"
+    mkdir "$fixture/evidence"
+    printf '%s\n' prior-evidence >"$fixture/evidence/results.tsv"
+    for selection in 'arith_fn_call missing_probe' arith_fn_call; do
+        status=0
+        SIMPLE_BINARY="$fixture/compiler" NATIVE_SMOKE_BACKEND=llvm \
+            NATIVE_SMOKE_CASES="$selection" NATIVE_SMOKE_WORK_DIR="$fixture/evidence" \
+            sh scripts/check/native-smoke-matrix.shs >"$fixture/verdict" 2>&1 || status=$?
+        case "$selection" in
+            *missing_probe) want='unknown native smoke case: missing_probe' ;;
+            *) want='identity:  Rust bootstrap SEED' ;;
+        esac
+        if [ "$status" -ne 2 ] || ! grep -Fq "$want" "$fixture/verdict" || \
+            ! grep -Fqx prior-evidence "$fixture/evidence/results.tsv" || \
+            [ -e "$fixture/evidence/invoked" ]; then
+            cat "$fixture/verdict" >&2
+            echo "native smoke admission self-check: rejection failed for $selection" >&2
+            exit 1
+        fi
+    done
+    echo 'native smoke admission self-check: PASS'
+    exit 0
+fi
+
+. "$ROOT_DIR/scripts/check/lib/require-self-hosted.shs"
+SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
 NATIVE_SMOKE_BACKEND="${NATIVE_SMOKE_BACKEND:-llvm}"
 WORK_DIR="${NATIVE_SMOKE_WORK_DIR:-/tmp/native-smoke-matrix.$$}"
-mkdir -p "$WORK_DIR"
 
 case "$NATIVE_SMOKE_BACKEND" in
     llvm|cranelift) ;;
@@ -43,7 +75,6 @@ esac
 
 STAMP="$(date +%s)_$$"
 RESULTS_FILE="$WORK_DIR/results.tsv"
-: >"$RESULTS_FILE"
 
 TOTAL=0
 PASS_N=0
@@ -523,6 +554,17 @@ hyphenated_module_init|(22) ordered module init survives punctuated source path|
 parse_f64|(23) text parse_f64 keeps nullable tagged ABI|write_case_parse_f64|42|no
 scalar_spill_across_loop_calls|(24) hoisted scalar survives call-bearing loop|write_case_scalar_spill_across_loop_calls|42|no
 "
+
+case_ids=$(printf '%s\n' "$CASES" | cut -d '|' -f 1)
+for want_id in ${NATIVE_SMOKE_CASES:-}; do
+    if ! printf '%s\n' "$case_ids" | grep -Fqx -- "$want_id"; then
+        check_untestable "unknown native smoke case: $want_id"
+    fi
+done
+require_self_hosted "$SIMPLE_BINARY" "native smoke compiler"
+SIMPLE_BINARY=$SELF_HOSTED_BIN
+mkdir -p "$WORK_DIR"
+: >"$RESULTS_FILE"
 
 # NOTE: read from a file (not a pipe) so the loop body runs in THIS shell,
 # not a subshell — otherwise TOTAL/PASS_N/etc. updates inside run_case would

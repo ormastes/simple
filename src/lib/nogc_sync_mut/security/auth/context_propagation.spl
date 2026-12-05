@@ -8,13 +8,43 @@
 # (current_correlation_id) that is set/cleared around request handling.
 
 use std.security.types.{SecurityContext}
+use std.security.enforcement.capability.{parse_capability}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+
+fn _dict_without_ctx(d: Dict<text, SecurityContext>, key: text) -> Dict<text, SecurityContext>:
+    # Native codegen: Dict.remove(k) returns removed value natively; rebuild without key.
+    var kept: Dict<text, SecurityContext> = {}
+    for _k in d.keys():
+        if _k != key:
+            kept[_k] = d[_k]
+    kept
+
+fn _dict_without_i64(d: Dict<text, i64>, key: text) -> Dict<text, i64>:
+    var kept: Dict<text, i64> = {}
+    for _k in d.keys():
+        if _k != key:
+            kept[_k] = d[_k]
+    kept
+
+fn _dict_without_i64_key_ctx(d: Dict<i64, SecurityContext>, key: i64) -> Dict<i64, SecurityContext>:
+    var kept: Dict<i64, SecurityContext> = {}
+    for _k in d.keys():
+        if _k != key:
+            kept[_k] = d[_k]
+    kept
+
+fn _dict_without_i64_key_i64(d: Dict<i64, i64>, key: i64) -> Dict<i64, i64>:
+    var kept: Dict<i64, i64> = {}
+    for _k in d.keys():
+        if _k != key:
+            kept[_k] = d[_k]
+    kept
 
 # Module-level storage for request-scoped security contexts.
 #
 # Contexts are keyed by correlation_id. The store provides set/get/clear
 # operations and a sweep for expired entries.
-class SecurityContextStore:
+pub class SecurityContextStore:
     contexts: Dict<text, SecurityContext>
     timestamps: Dict<text, i64>
 
@@ -40,8 +70,8 @@ class SecurityContextStore:
 
     # Remove the context for a correlation ID (e.g., at request end).
     me clear_context(correlation_id: text):
-        self.contexts = self.contexts.remove(correlation_id)
-        self.timestamps = self.timestamps.remove(correlation_id)
+        self.contexts = _dict_without_ctx(self.contexts, correlation_id)
+        self.timestamps = _dict_without_i64(self.timestamps, correlation_id)
 
     # Remove all contexts older than max_age_ms.
     #
@@ -58,14 +88,14 @@ class SecurityContextStore:
                 to_remove = to_remove.push(id)
 
         for id in to_remove:
-            self.contexts = self.contexts.remove(id)
-            self.timestamps = self.timestamps.remove(id)
+            self.contexts = _dict_without_ctx(self.contexts, id)
+            self.timestamps = _dict_without_i64(self.timestamps, id)
 
 # Explicit task-scoped context store for async/fiber runtimes.
 #
 # This avoids using a process-global "current" correlation id as the semantic
 # model when multiple tasks can interleave on the same thread.
-class TaskSecurityContextStore:
+pub class TaskSecurityContextStore:
     contexts: Dict<text, SecurityContext>
 
     static fn new() -> TaskSecurityContextStore:
@@ -84,7 +114,7 @@ class TaskSecurityContextStore:
             nil
 
     me clear_task_context(task_id: text):
-        self.contexts = self.contexts.remove(task_id)
+        self.contexts = _dict_without_ctx(self.contexts, task_id)
 
 # ---------------------------------------------------------------------------
 # Module-level context accessor
@@ -97,7 +127,7 @@ var _global_store = SecurityContextStore.new()
 var _task_store = TaskSecurityContextStore.new()
 var _task_contexts: Dict<text, SecurityContext> = {}
 
-class TaskSecurityContextPrevious:
+pub class TaskSecurityContextPrevious:
     var had_context: bool
     var ctx: SecurityContext
 
@@ -108,7 +138,7 @@ var _current_correlation_id: text = ""
 #
 # Returns an anonymous context if no context has been set for the
 # current scope (default-deny: unauthenticated until proven otherwise).
-fn current_security_context() -> SecurityContext:
+pub fn current_security_context() -> SecurityContext:
     """
     Returns the current request-scoped SecurityContext.
     Falls back to anonymous if none is set.
@@ -130,7 +160,7 @@ fn current_security_context() -> SecurityContext:
 #
 # Returns anonymous when the task id has no context. Passing an empty task id
 # falls back to the legacy request-scoped accessor for sync runtimes.
-fn current_task_security_context(task_id: text) -> SecurityContext:
+pub fn current_task_security_context(task_id: text) -> SecurityContext:
     if task_id == "":
         return current_security_context()
 
@@ -142,22 +172,22 @@ fn current_task_security_context(task_id: text) -> SecurityContext:
 #
 # Sets the context before the block runs and clears it after,
 # ensuring cleanup even if the block fails.
-fn enter_security_context(ctx: SecurityContext) -> text:
+pub fn enter_security_context(ctx: SecurityContext) -> text:
     val prev_id = _current_correlation_id
     _current_correlation_id = ctx.correlation_id
     _global_store.set_context(ctx.correlation_id, ctx)
     return prev_id
 
-fn exit_security_context(ctx: SecurityContext, prev_id: text):
+pub fn exit_security_context(ctx: SecurityContext, prev_id: text):
     _global_store.clear_context(ctx.correlation_id)
     _current_correlation_id = prev_id
 
-fn with_security_context(ctx: SecurityContext, block: fn()):
+pub fn with_security_context(ctx: SecurityContext, block: fn()):
     val prev_id = enter_security_context(ctx)
     block()
     exit_security_context(ctx, prev_id)
 
-fn enter_task_security_context(task_id: text, ctx: SecurityContext) -> TaskSecurityContextPrevious:
+pub fn enter_task_security_context(task_id: text, ctx: SecurityContext) -> TaskSecurityContextPrevious:
     val previous = TaskSecurityContextPrevious(
         had_context: _task_contexts.has(task_id),
         ctx: current_task_security_context(task_id)
@@ -165,17 +195,101 @@ fn enter_task_security_context(task_id: text, ctx: SecurityContext) -> TaskSecur
     _task_contexts[task_id] = ctx
     return previous
 
-fn exit_task_security_context(task_id: text, previous: TaskSecurityContextPrevious):
+pub fn exit_task_security_context(task_id: text, previous: TaskSecurityContextPrevious):
     if previous.had_context:
         _task_contexts[task_id] = previous.ctx
         return
-    _task_contexts = _task_contexts.remove(task_id)
+    _task_contexts = _dict_without_ctx(_task_contexts, task_id)
 
 # Execute a block with a SecurityContext isolated to one async task id.
 #
 # Any prior task context is restored after the block. Other task ids are not
 # affected, which keeps request identity out of thread-local semantics.
-fn with_task_security_context(task_id: text, ctx: SecurityContext, block: fn()):
+pub fn with_task_security_context(task_id: text, ctx: SecurityContext, block: fn()):
     val previous = enter_task_security_context(task_id, ctx)
     block()
     exit_task_security_context(task_id, previous)
+
+# ---------------------------------------------------------------------------
+# Runtime-owned, generation-bound task context tokens & attenuation
+# ---------------------------------------------------------------------------
+
+pub struct TaskContextToken:
+    handle_id: i64
+    generation: i64
+
+var _context_generation: i64 = 1
+var _next_task_handle: i64 = 1
+var _owned_task_contexts: Dict<i64, SecurityContext> = {}
+var _owned_task_generations: Dict<i64, i64> = {}
+
+pub fn current_context_generation() -> i64:
+    _context_generation
+
+pub fn advance_context_generation() -> i64:
+    _context_generation = _context_generation + 1
+    _owned_task_contexts = {}
+    _owned_task_generations = {}
+    _context_generation
+
+pub fn enter_owned_task_context(ctx: SecurityContext) -> TaskContextToken:
+    val handle_id = _next_task_handle
+    _next_task_handle = _next_task_handle + 1
+    val gen = _context_generation
+    _owned_task_contexts[handle_id] = ctx
+    _owned_task_generations[handle_id] = gen
+    TaskContextToken(handle_id: handle_id, generation: gen)
+
+pub fn resolve_owned_task_context(token: TaskContextToken) -> SecurityContext:
+    if token.generation != _context_generation:
+        return SecurityContext.anonymous("unknown")
+    if not _owned_task_generations.contains_key(token.handle_id):
+        return SecurityContext.anonymous("unknown")
+    if _owned_task_generations[token.handle_id] != token.generation:
+        return SecurityContext.anonymous("unknown")
+    if not _owned_task_contexts.contains_key(token.handle_id):
+        return SecurityContext.anonymous("unknown")
+    _owned_task_contexts[token.handle_id]
+
+pub fn exit_owned_task_context(token: TaskContextToken):
+    _owned_task_contexts = _dict_without_i64_key_ctx(_owned_task_contexts, token.handle_id)
+    _owned_task_generations = _dict_without_i64_key_i64(_owned_task_generations, token.handle_id)
+
+pub fn with_owned_task_context(ctx: SecurityContext, block: fn(TaskContextToken)):
+    val token = enter_owned_task_context(ctx)
+    block(token)
+    exit_owned_task_context(token)
+
+# Attenuate a parent SecurityContext for child tasks or delegated work.
+# Only valid capabilities covered by a valid parent capability are kept.
+pub fn attenuate_security_context(parent: SecurityContext, requested_capabilities: List<text>) -> SecurityContext:
+    if not parent.is_authenticated():
+        return SecurityContext.anonymous(parent.peer_addr)
+
+    var parent_caps = []
+    for p_str in parent.capabilities:
+        match parse_capability(p_str):
+            Ok(p_cap): parent_caps = parent_caps.push(p_cap)
+            Err(_): pass_do_nothing
+
+    var kept: List<text> = []
+    for req_str in requested_capabilities:
+        match parse_capability(req_str):
+            Ok(req_cap):
+                var covered = false
+                for p_cap in parent_caps:
+                    if p_cap.covers(req_cap):
+                        covered = true
+                        break
+                if covered:
+                    kept = kept.push(req_str)
+            Err(_):
+                pass_do_nothing
+
+    SecurityContext(
+        peer_addr: parent.peer_addr,
+        session_id: parent.session_id,
+        user_id: parent.user_id,
+        correlation_id: parent.correlation_id,
+        capabilities: kept
+    )

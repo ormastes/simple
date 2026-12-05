@@ -1,0 +1,264 @@
+# Explicit registry install path for one exact package release.
+use app.devhub.version_manifest.{parse_version_manifest}
+use app.pkg.archive.{package_online_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase}
+use app.pkg.archive_host.{PackageArchiveHost, PackageHostCompatibility, collect_package_archive_host}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection}
+use app.pkg.register.{validate_registration_package}
+use app.pkg.registry_apply.{RegistryPackageInstallResult, _apply_registry_install_plan_with_work, _apply_registry_graph_plan_with_work, _registry_generation_parent}
+use app.pkg.registry_binding.{load_package_registry_binding}
+use app.pkg.registry_graph_activation.{registry_root_has_active_graph}
+use app.pkg.registry_graph_lock.{PackageRegistryGraphLock, REGISTRY_GRAPH_LOCK_MAX_BYTES, decode_registry_graph_lock, write_registry_graph_lock_noreplace}
+use app.pkg.registry_graph_plan.{plan_authenticated_registry_graph}
+use app.pkg.registry_graph_replay.{replay_authenticated_registry_graph}
+use app.pkg.registry_install.{PackageRegistryMetadataSource, PackageRegistryHttpsMetadata, open_registry_install_root}
+use app.pkg.registry_offline.{require_registry_snapshot_directory}
+use app.pkg.registry_release_shard.{registry_release_shard_key}
+use app.pkg.registry_snapshot.{PackageShardRequest}
+use app.pkg.version.{is_exact_package_semver}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.path_pure.{path_basename}
+use app.pkg.registry_install_observation.{RegistryInstallObservation, RegistryApplyWork, registry_install_observation, registry_install_summary_with_work}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.sffi.io.{path_parent}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_sample_monotonic_nanos_or_failure}
+
+struct RegistryInstallOptions:
+    binding_path: text
+    toolchain_version_path: text
+    identity: PackageDescriptorIdentity
+    request: PackageArchiveRequest
+    snapshot_directory: text?
+    lock_path: text?
+    preference_lock_path: text?
+    frozen: bool
+    observe_stages: bool
+    observe_work: bool
+
+fn is_registry_install_request(args: [text]) -> bool:
+    for arg in args:
+        if arg.starts_with("@") or arg.starts_with("--registry"):
+            return true
+    false
+
+fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptions, text>:
+    var selector = ""
+    var binding = ""
+    var registry = ""
+    var toolchain = ""
+    var kind = ""
+    var phase_number = 0
+    var snapshot_directory: text? = None
+    var lock_path: text? = None
+    var preference_lock_path: text? = None
+    var frozen = false
+    var observe_stages = false
+    var observe_work = false
+    for arg in args:
+        if arg.starts_with("@") and selector == "":
+            selector = arg
+        elif arg.starts_with("--registry-binding=") and binding == "":
+            binding = arg.substring(19)
+        elif arg.starts_with("--registry-snapshot-dir=") and snapshot_directory.is_none():
+            snapshot_directory = Some(require_registry_snapshot_directory(arg.substring(24))?)
+        elif arg.starts_with("--registry-lock=") and lock_path.is_none():
+            val path = host_path_canonical(arg.substring(16))
+            if not is_absolute_path(path) or path.ends_with("/") or path_basename(path) == "":
+                return Err("Registry lock requires an explicit absolute filename")
+            lock_path = Some(path)
+        elif arg.starts_with("--registry-preference-lock=") and preference_lock_path.is_none():
+            val path = host_path_canonical(arg.substring(27))
+            if not is_absolute_path(path) or path.ends_with("/") or path_basename(path) == "":
+                return Err("Registry preference lock requires an explicit absolute filename")
+            preference_lock_path = Some(path)
+        elif arg == "--observe-stages" and not observe_stages:
+            observe_stages = true
+        elif arg == "--observe-work" and not observe_work:
+            observe_work = true
+        elif arg == "--frozen" and not frozen:
+            frozen = true
+        elif arg.starts_with("--registry=") and registry == "":
+            registry = arg.substring(11)
+        elif arg.starts_with("--toolchain-version=") and toolchain == "":
+            toolchain = arg.substring(20)
+        elif arg.starts_with("--kind=") and kind == "":
+            kind = arg.substring(7)
+            if kind == "":
+                return Err("Registry install requires a nonempty package kind")
+        elif arg.starts_with("--phase=") and phase_number == 0:
+            val value = arg.substring(8)
+            if not ["1", "2", "3", "4"].contains(value):
+                return Err("Registry compiler phase must be 1, 2, 3 or 4")
+            phase_number = value.to_int() ?? 0
+        else:
+            return Err("Unknown or duplicate registry install argument: {arg}")
+    if selector == "" or registry == "" or binding == "" or toolchain == "":
+        return Err("Specify @namespace/package@version, --registry=ID, --registry-binding=FILE and --toolchain-version=FILE")
+    if not is_absolute_path(binding) or not is_absolute_path(toolchain):
+        return Err("Registry install requires explicit absolute binding and toolchain version files")
+    if frozen and lock_path.is_none():
+        return Err("Frozen registry install requires --registry-lock=FILE")
+    if val prior = preference_lock_path:
+        if frozen or lock_path.is_none():
+            return Err("Registry preference lock requires a separate output lock and forbids --frozen")
+        if val output = lock_path:
+            if prior == output:
+                return Err("Registry preference lock cannot also be the output lock")
+    if kind == "":
+        kind = "app"
+    if kind == "compiler":
+        if phase_number == 0:
+            return Err("Compiler installs require --phase")
+    elif phase_number != 0:
+        return Err("Only compiler installs specify --phase")
+    val parts = selector.split("@")
+    if parts.len() != 3:
+        return Err("Registry install requires one exact @namespace/package@version selector")
+    if parts[2].len() > 128 or parts[2].trim() != parts[2]:
+        return Err("Registry install requires one exact @namespace/package@version selector")
+    val name = "@" + parts[1]
+    validate_registration_package(name)?
+    if not is_exact_package_semver(parts[2]):
+        return Err("Registry install requires an exact semantic version")
+    val identity = PackageDescriptorIdentity(registry: registry, name: name, version: parts[2], kind: kind)
+    var phase: PackageDescriptorPhase? = None
+    if phase_number != 0:
+        phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: phase_number))
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
+    Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
+        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
+
+fn run_registry_install_command(args: [text], as_json: bool) -> i64:
+    match _install_registry_release(args):
+        case Ok(result):
+            print registry_install_summary_with_work(result.status, result.digest, as_json, result.observe_stages, result.stages, result.work)
+            0
+        case Err(reason):
+            error("pkg", "pkg install: {reason}")
+            1
+
+struct RegistryInstallCommandResult:
+    status: text
+    digest: text
+    observe_stages: bool
+    stages: RegistryInstallObservation?
+    work: RegistryApplyWork?
+
+fn _install_registry_release(args: [text]) -> Result<RegistryInstallCommandResult, text>:
+    val options = parse_registry_install_arguments(args)?
+    val start_ns = _registry_stage_clock(options.observe_stages)
+    val binding = load_package_registry_binding(options.binding_path, options.identity.registry)?
+    val version = parse_version_manifest(file_read_regular_no_follow_bounded(options.toolchain_version_path, 65536)?)
+    if not version.valid or version.package_format < 1:
+        return Err("Invalid installed toolchain version manifest: {version.error}")
+    val compatibility = PackageHostCompatibility(package_epoch: version.package_format, compiler_abi: Some(version.compiler_abi),
+        runtime_abi: None, plugin_abi: None)
+    val host = collect_package_archive_host(compatibility)?
+    val lock_inputs = match options.lock_path:
+        case Some(_): _registry_lock_inputs(options, host)?
+        case None: ""
+    val preferred = read_registry_install_preferences(options, lock_inputs)?
+    val locked = _read_explicit_registry_lock(options, lock_inputs)?
+    val locked_root = match locked:
+        case Some(lock): Some(lock.graph.root)
+        case None: None
+    val shard = PackageShardRequest(shard: registry_release_shard_key(options.identity.name)?, minimum_generation: 0, previous_sha256: None)
+    val source = match options.snapshot_directory:
+        case Some(directory): PackageRegistryMetadataSource.Offline(require_registry_snapshot_directory(directory)?)
+        case None: PackageRegistryMetadataSource.Https(PackageRegistryHttpsMetadata(base: binding.metadata, timeout_ms: 15000))
+    val root = open_registry_install_root(source, binding, time_now_unix_micros() / 1000000,
+        shard, options.identity, options.request, host, locked_root)?
+    # Provider choice never changes the signed target's admitted disk budget.
+    # Apply keeps <=16MiB payloads on the original buffered expansion ceiling.
+    val limits = package_online_archive_limits()
+    val generation_parent = _registry_generation_parent(root.plan.selection, "registry-generations-v1")?
+    val active_graph = registry_root_has_active_graph(generation_parent)?
+    if root.sidecar.dependencies.len() > 0 or active_graph or options.lock_path.?:
+        val graph = match locked:
+            case Some(lock): replay_authenticated_registry_graph(lock, root, source, host)?
+            case None: plan_authenticated_registry_graph(root.plan, root.sidecar, root.catalog, root.snapshot, source, host, preferred)?
+        if not locked.?:
+            match options.lock_path:
+                case Some(path): write_registry_graph_lock_noreplace(path_parent(path), path_basename(path), graph.graph, lock_inputs)?
+                case None: ()
+        val planning_end_ns = _registry_stage_clock(options.observe_stages)
+        val applied = _apply_registry_graph_plan_with_work(graph, host, limits, 15000, options.snapshot_directory, options.observe_work)?
+        val stages = registry_install_observation(start_ns, planning_end_ns, _registry_stage_clock(options.observe_stages))
+        return Ok(RegistryInstallCommandResult(status: applied.0, digest: root.plan.selection.artifact.sha256,
+            observe_stages: options.observe_stages, stages: stages, work: applied.1))
+    val planning_end_ns = _registry_stage_clock(options.observe_stages)
+    val result = match source:
+        case PackageRegistryMetadataSource.Offline(directory): _apply_registry_install_plan_with_work(root.plan, host, limits, 0, Some(directory), options.observe_work)
+        case PackageRegistryMetadataSource.Https(_): _apply_registry_install_plan_with_work(root.plan, host, limits, 15000, None, options.observe_work)
+    val stages = registry_install_observation(start_ns, planning_end_ns, _registry_stage_clock(options.observe_stages))
+    val applied = result?
+    match applied.0:
+        case RegistryPackageInstallResult.AlreadyActive(active):
+            Ok(RegistryInstallCommandResult(status: "already_active", digest: active.pointer.archive_sha256,
+                observe_stages: options.observe_stages, stages: stages, work: applied.1))
+        case RegistryPackageInstallResult.Activated(active):
+            Ok(RegistryInstallCommandResult(status: "activated", digest: active.prepared.archive_sha256,
+                observe_stages: options.observe_stages, stages: stages, work: applied.1))
+
+fn _registry_stage_clock(observe: bool) -> i64:
+    if observe:
+        return time_sample_monotonic_nanos_or_failure()
+    -1
+
+fn _registry_lock_inputs(options: RegistryInstallOptions, host: PackageArchiveHost) -> Result<text, text>:
+    val identity = options.identity
+    val request = options.request
+    val phase = match request.phase:
+        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
+        case None: SdnValue.Null
+    val abi = match host.compiler_abi:
+        case Some(value): SdnValue.Int(value)
+        case None: SdnValue.Null
+    val inputs = SdnValue.Dict({"schema": SdnValue.String("simple-registry-install-inputs/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind),
+        "host": SdnValue.String(host.triple), "role": SdnValue.String(request.role), "profile": SdnValue.String(request.profile),
+        "phase": phase, "package_epoch": SdnValue.Int(host.package_epoch), "compiler_abi": abi})
+    package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(inputs)))
+
+fn _read_explicit_registry_lock(options: RegistryInstallOptions, inputs: text) -> Result<PackageRegistryGraphLock?, text>:
+    match options.lock_path:
+        case None: Ok(None)
+        case Some(path):
+            if options.preference_lock_path.?:
+                if file_exists(path):
+                    return Err("Registry preference install requires a new output lock filename")
+                return Ok(None)
+            if not file_exists(path):
+                if options.frozen:
+                    return Err("Frozen registry install requires an existing registry lock")
+                return Ok(None)
+            val bytes = file_read_regular_no_follow_bounded_bytes(path, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
+            Ok(Some(decode_registry_graph_lock(bytes, inputs)?))
+
+# The old graph is a preference only, never replay authority. Require exact
+# matching install inputs; current authenticated metadata must select every byte.
+fn read_registry_install_preferences(options: RegistryInstallOptions, inputs: text) -> Result<[PackageArchiveSelection], text>:
+    match options.preference_lock_path:
+        case None: Ok([])
+        case Some(path):
+            match options.lock_path:
+                case Some(output):
+                    if file_exists(output):
+                        return Err("Registry preference install requires a new output lock filename")
+                case None: return Err("Registry preference install requires an output lock filename")
+            if options.frozen:
+                return Err("Registry preference install forbids --frozen")
+            val bytes = file_read_regular_no_follow_bounded_bytes(path, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
+            val prior = decode_registry_graph_lock(bytes, inputs)?
+            val prior_identity = prior.graph.root.identity
+            if prior_identity.registry != options.identity.registry or prior_identity.name != options.identity.name or
+                    prior_identity.version != options.identity.version or prior_identity.kind != options.identity.kind:
+                return Err("Registry preference root differs from requested install")
+            Ok(prior.graph.nodes)

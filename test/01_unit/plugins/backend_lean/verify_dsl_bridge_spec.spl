@@ -1,0 +1,52 @@
+# @tag:in-development
+# Reason: Compiler driver excludes /verification/ modules (std.common.verification.verify_dsl_parser) from closure
+# Purpose and audience: executable specification for Lean DSL lowering, proposition digest identity, hole/axiom audits, and FormalStatus preservation.
+# @req REQ-DET-ARCH-LEAN-01 REQ-DET-ARCH-LEAN-02 REQ-DET-ARCH-LEAN-03 REQ-DET-ARCH-LEAN-04
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.common.assurance.formal_status.{FormalStatus}
+use std.common.verification.verify_dsl_parser.{parse_verify_region}
+use plugins.backend_lean.verify_dsl_bridge.{
+    LeanProofAuditInput, lower_theorem_to_lean_obligation,
+    lower_model_safety_to_lean_obligations, qualify_lean_proof_audit
+}
+
+describe "Lean proof binding & canonical proposition audit (LEAN-01..LEAN-04)":
+    it "binds theorem propositions by exact content digest so renaming/body tampering invalidates (LEAN-02)":
+        val src_a = "theorem increment_positive(n: Nat): n + 1 > 0\n"
+        val src_b = "theorem increment_positive(n: Nat): n + 0 == n\n"
+        val thm_a = parse_verify_region("a.spl", src_a).unwrap().theorems[0]
+        val thm_b = parse_verify_region("b.spl", src_b).unwrap().theorems[0]
+        val ob_a = lower_theorem_to_lean_obligation(thm_a)
+        val ob_b = lower_theorem_to_lean_obligation(thm_b)
+        expect(ob_a.proposition_digest == ob_b.proposition_digest).to_equal(false)
+
+        val bad_audit = LeanProofAuditInput(ob_a.proposition_digest, ob_b.proposition_digest, 0, [], false, false, false)
+        val q_bad = qualify_lean_proof_audit(bad_audit)
+        expect(q_bad.qualified).to_equal(false)
+        expect(q_bad.resulting_status).to_equal(FormalStatus.Failed)
+
+    it "rejects transitive sorry or unapproved native axioms and preserves ModelProven vs ArtifactVerified distinction (LEAN-03, LEAN-04)":
+        step("reject transitive sorry")
+        val sorry_audit = LeanProofAuditInput("d1", "d1", 1, [], true, true, true)
+        expect(qualify_lean_proof_audit(sorry_audit).qualified).to_equal(false)
+
+        step("reject unapproved native axiom")
+        val ax_audit = LeanProofAuditInput("d1", "d1", 0, ["Lean.ofReduceBool"], true, true, true)
+        expect(qualify_lean_proof_audit(ax_audit).qualified).to_equal(false)
+
+        step("model proof without source/backend refinement stays ModelProven (LEAN-04)")
+        val model_only = LeanProofAuditInput("d1", "d1", 0, [], false, false, false)
+        val q_mod = qualify_lean_proof_audit(model_only)
+        expect(q_mod.qualified).to_equal(true)
+        expect(q_mod.resulting_status).to_equal(FormalStatus.ModelProven)
+        expect(q_mod.resulting_status.permits_verified_release()).to_equal(false)
+
+        step("lower model invariants to Init+Preservation obligations")
+        val m_src = "model C:\n    state x: Nat = 0\n    action inc:\n        next x = x + 1\n    invariant ok: x >= 0\n"
+        val m = parse_verify_region("c.spl", m_src).unwrap().models[0]
+        val obs = lower_model_safety_to_lean_obligations(m)
+        expect(obs.len()).to_equal(1)
+        expect(obs[0].obligation_name).to_equal("C.ok")

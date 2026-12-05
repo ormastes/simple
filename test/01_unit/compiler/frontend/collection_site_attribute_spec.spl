@@ -25,6 +25,10 @@ Run: `simple test test/01_unit/compiler/frontend/collection_site_attribute_spec.
 - An accepted extra argument means attribute arguments are being dropped
   silently.
 """
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
 # @manual_section: collection-site-attribute
 
 use std.spec.*
@@ -67,6 +71,7 @@ fn hir_site(lowered_kind: HirStmtKind) -> text:
 
 describe "Collection site attribute":
     it "carries the site label from the declaration into HIR unchanged":
+        # @req REQ-PSC-001 REQ-PSC-003
         step("Write one adaptive set with an algorithm and a site label")
         parser_init_with_path("@collection_algorithm(\"hash\", \"parser.symbols\")\nval symbols: AdaptiveTextSet = make_set()", "app/site_probe.spl")
         val parsed = convert_flat_stmt(parse_statement())
@@ -81,17 +86,23 @@ describe "Collection site attribute":
         expect(hir_site(lowered.kind)).to_equal("ast://app/site_probe.spl/label/parser.symbols")
 
     it "keeps the same site ID across a whitespace and comment edit of the declaration":
+        # @req REQ-PSC-003
+        step("Parse one declaration with and without extra whitespace and a trailing comment, then compare site IDs")
         val plain = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var hot = AdaptiveTextSet.new()\n")
         val spaced = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var  hot  =  AdaptiveTextSet.new( )   # hot path\n")
         expect(spaced).to_equal(plain)
         expect(plain).to_contain("/main/local/hot#n1.")
 
     it "ignores statements that follow the declaration":
+        # @req REQ-PSC-003
+        step("Parse the declaration alone and followed by another statement, then compare site IDs")
         val alone = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var hot = AdaptiveTextSet.new()\n")
         val followed = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var hot = AdaptiveTextSet.new()\n    val other = 1\n")
         expect(followed).to_equal(alone)
 
     it "hashes the same text the Rust seed parser hashes for a public field":
+        # @req REQ-PSC-003
+        step("Parse a public field and compare its site ID with the value the Rust seed parser pins")
         parser_init_with_path("class Store:\n    @collection_algorithm(\"ordered\")\n    pub values: AdaptiveTextSet = AdaptiveTextSet.new()\n", "app/collection_probe.spl")
         parse_module_body()
         expect(parser_has_errors()).to_be(false)
@@ -100,11 +111,14 @@ describe "Collection site attribute":
         expect(expr_get_str(expr_get_args(defaults[0])[2])).to_equal("ast://app/collection_probe.spl/Store/values#n1.5053061337019949519")
 
     it "changes the site ID when a string inside the declaration changes":
+        # @req REQ-PSC-003
+        step("Parse two declarations that differ only inside a string literal and compare their site IDs")
         val a = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var hot: AdaptiveTextSet = make(\"a b\")\n")
         val b = local_site("fn main():\n    @collection_algorithm(\"auto\")\n    var hot: AdaptiveTextSet = make(\"a  b\")\n")
         expect(a == b).to_equal(false)
 
     it "hashes a normalized declaration with a versioned prefix":
+        # @req REQ-PSC-003
         expect(parser_collection_declaration_hash("var  hot = x  # c")).to_equal(parser_collection_declaration_hash("var hot=x"))
         expect(parser_collection_declaration_hash("var hot = x").starts_with("n1.")).to_equal(true)
         expect(parser_collection_declaration_hash("var hot = ab") == parser_collection_declaration_hash("var hot = a b")).to_equal(false)
@@ -112,6 +126,8 @@ describe "Collection site attribute":
         expect(parser_collection_declaration_hash("var p = r\"a\\\"  # c")).to_equal(parser_collection_declaration_hash("var p = r\"a\\\""))
 
     it "labels a field site in the same module namespace":
+        # @req REQ-PSC-001
+        step("Parse a labeled field and read its site argument")
         parser_init_with_path("class Store:\n    @collection_algorithm(\"ordered\", \"store.values\")\n    values: AdaptiveTextSet = AdaptiveTextSet.new()\n", "app/site_probe.spl")
         parse_module_body()
         expect(parser_has_errors()).to_be(false)
@@ -119,26 +135,36 @@ describe "Collection site attribute":
         expect(expr_get_str(expr_get_args(defaults[0])[2])).to_equal("ast://app/site_probe.spl/label/store.values")
 
     it "rejects a duplicate site label in one module":
+        # @req REQ-PSC-001
+        step("Parse two locals that share one site label in the same module")
         parser_init_with_path("fn main():\n    @collection_algorithm(\"auto\", \"dup\")\n    var a = AdaptiveTextSet.new()\n    @collection_algorithm(\"auto\", \"dup\")\n    var b = AdaptiveTextSet.new()\n", "app/site_probe.spl")
         parse_module_body()
         expect(parser_first_error_get()).to_contain("duplicate collection site label")
 
     it "shares one label namespace between fields and locals":
+        # @req REQ-PSC-001
+        step("Parse a labeled field and a labeled local that share one label")
         parser_init_with_path("class Store:\n    @collection_algorithm(\"auto\", \"dup\")\n    values: AdaptiveTextSet = AdaptiveTextSet.new()\nfn main():\n    @collection_algorithm(\"auto\", \"dup\")\n    var b = AdaptiveTextSet.new()\n", "app/site_probe.spl")
         parse_module_body()
         expect(parser_first_error_get()).to_contain("duplicate collection site label")
 
     it "accepts a trailing comma after the label":
+        # @req REQ-PSC-001
+        step("Parse an attribute with a trailing comma after the label")
         parser_init_with_path("fn main():\n    @collection_algorithm(\"auto\", \"t.c\",)\n    var hot = AdaptiveTextSet.new()\n", "app/site_probe.spl")
         parse_module_body()
         expect(parser_has_errors()).to_be(false)
 
     it "rejects an unknown extra argument instead of dropping it":
+        # @req REQ-PSC-001
+        step("Parse an attribute that carries a third argument")
         parser_init("@collection_algorithm(\"auto\", \"site.a\", \"fast\")\nvar hot = AdaptiveTextSet.new()")
         parse_statement()
         expect(parser_first_error_get()).to_contain("at most one site label")
 
     it "rejects a label that is not a plain dotted name":
+        # @req REQ-PSC-001
+        step("Parse an attribute whose label contains a space")
         parser_init("@collection_algorithm(\"auto\", \"has space\")\nvar hot = AdaptiveTextSet.new()")
         parse_statement()
         expect(parser_first_error_get()).to_contain("site label must be a dotted name")
@@ -155,6 +181,7 @@ fn labeled_origin(site: text) -> CollectionOriginV1:
 
 describe "Collection site policy":
     it "resolves a labeled source attribute and the equivalent SDN rule to the same policy digest":
+        # @req REQ-PSC-005
         step("Parse the attribute and turn its site and algorithm into a source rule")
         val (site, algorithm) = labeled_site_and_algorithm()
         val source_rules = collection_source_rules_v1(site, algorithm, "app/site_probe.spl", 2, "app").unwrap()
@@ -169,6 +196,8 @@ describe "Collection site policy":
         expect(from_source.canonical_policy_digest).to_equal(from_sdn.canonical_policy_digest)
 
     it "rejects a source pin that conflicts with an SDN pin for the same site":
+        # @req REQ-PSC-005
+        step("Build a source pin and a conflicting SDN pin for one site and resolve both together")
         val (site, algorithm) = labeled_site_and_algorithm()
         val source_rules = collection_source_rules_v1(site, algorithm, "app/site_probe.spl", 2, "app").unwrap()
         val sdn = "data_policy:\n    rules:\n        symbols:\n            site: \"ast://app/site_probe.spl/label/parser.symbols\"\n            algorithm: \"ordered\"\n            pin: true\n"
@@ -179,6 +208,8 @@ describe "Collection site policy":
             case Err(message): expect(message).to_contain("pin")
 
     it "rejects a source pin that disagrees with a module-wide SDN pin":
+        # @req REQ-PSC-005
+        step("Build a source pin and a module-wide SDN pin that names another algorithm, then resolve both")
         val (site, algorithm) = labeled_site_and_algorithm()
         val source_rules = collection_source_rules_v1(site, algorithm, "app/site_probe.spl", 2, "app").unwrap()
         val sdn = "data_policy:\n    rules:\n        whole_module:\n            module: \"app/site_probe.spl\"\n            algorithm: \"linear\"\n            pin: true\n"
@@ -186,6 +217,8 @@ describe "Collection site policy":
         expect(resolved_collection_policy_for_site_v1(labeled_origin(site), source_rules + sdn_rules, "next_build").is_err()).to_equal(true)
 
     it "binds an unlabeled hash site the same way":
+        # @req REQ-PSC-005
+        step("Parse an unlabeled attribute, build its origin and resolve the source rule")
         parser_init_with_path("fn main():\n    @collection_algorithm(\"ordered\")\n    var plain = AdaptiveTextSet.new()\n", "app/site_probe.spl")
         parse_module_body()
         val args = expr_get_args(stmt_get_expr(decl_get_body(module_get_decls()[0])[0]))
@@ -196,6 +229,8 @@ describe "Collection site policy":
         expect(resolved_collection_policy_for_site_v1(origin, rules, "next_build").unwrap().choice.choice).to_equal("ordered")
 
     it "ignores rules for other sites and lets an auto attribute follow a module rule":
+        # @req REQ-PSC-005
+        step("Resolve an auto attribute against an unrelated site rule and a module default rule")
         val (site, _) = labeled_site_and_algorithm()
         val auto_rules = collection_source_rules_v1(site, "auto", "app/site_probe.spl", 2, "app").unwrap()
         val sdn = "data_policy:\n    rules:\n        other:\n            site: \"ast://app/site_probe.spl/label/other\"\n            algorithm: \"linear\"\n            pin: true\n        module_default:\n            module: \"app/site_probe.spl\"\n            algorithm: \"ordered\"\n"
@@ -204,4 +239,6 @@ describe "Collection site policy":
         expect(policy.choice.choice).to_equal("ordered")
 
     it "rejects an unknown algorithm in a source rule":
+        # @req REQ-PSC-005
+        step("Build a source rule from an algorithm name that does not exist")
         expect(collection_source_rules_v1("ast://app/x.spl/label/a", "fast", "app/x.spl", 1, "app").is_err()).to_equal(true)

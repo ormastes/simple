@@ -140,3 +140,12 @@ the fresh seed: 19/23 with the 4 reds being one remaining quadratic row
 live interpreter-semantics divergence documented in the spec header, NOT ratio
 flake. This record's other named specs were already migrated per the
 2026-11-11 addendum; no further ratio pins remain known to this lane.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Re-verified on loaded Linux host (`load average: 10.04, 13.18, 12.33`):
+  - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: all 9 `best_of_3` linear pins passed cleanly (`ratio=3.9`–`4.1`; `19/23` overall with the 4 documented non-ratio failures).
+  - `test/05_perf/interp/while_loop_shape_parity_spec.spl` (uses `best_of_two`): `6/7` passed, `1/7` flaked (`shape_slow_right` `fast=5775us`, `slow=20516us` -> 3.55x > 3x).
+- `process_last_child_cpu_ms` exists for child processes, but no in-process self CPU-time extern exists; host contention remains environmental.

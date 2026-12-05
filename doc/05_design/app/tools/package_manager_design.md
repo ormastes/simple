@@ -1,5 +1,8 @@
 # Simple Package Manager - Design Document
 
+> Superseded direction: the user-selected [Simple Registry, Package Manager, and Release Distribution contract](../../infra/simple_registry_package_distribution.md) governs registry ownership, package formats, pure Simple algorithms, storage, trust, moderation, release promotion and performance. This older document is historical background where it conflicts; its examples and targets are not implementation or benchmark evidence.
+
+
 **Date:** 2026-02-01
 **Status:** Design Phase
 **Based On:** Research of npm, pnpm, Cargo, apt (2026 state-of-the-art)

@@ -5,7 +5,7 @@
 #   simple snpm init                  — Create package.sdn
 #   simple snpm install [pkg]         — Install dependencies
 #   simple snpm uninstall <pkg>       — Remove package
-#   simple snpm update [pkg]          — Update dependencies
+#   simple snpm update [pkg]          — Unavailable pending shared transactional update
 #   simple snpm publish               — Publish to registry
 #   simple snpm run <script>          — Run project script
 #   simple snpm test                  — Run test script
@@ -18,14 +18,7 @@
 #   simple snpm login                 — Registry auth
 #   simple snpm version [bump]        — Bump version
 
-use app.io.mod.{env_get, process_run}
-
-use std.io_runtime.{file_exists}
-use std.io_runtime.{file_write}
 use std.io_runtime.{get_args}
-extern fn rt_get_cwd() -> text
-extern fn rt_mkdir(path: text, mode: i64) -> i64
-use std.io_runtime.{file_delete}
 
 use app.snpm.config.{SnpmConfig, default_config}
 use app.snpm.cmd_init.{cmd_init}
@@ -40,7 +33,7 @@ use app.snpm.cmd_version.{cmd_version}
 use app.snpm.cmd_auth.{cmd_auth}
 use app.snpm.cmd_link.{cmd_link}
 use app.snpm.cmd_update.{cmd_update}
-use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
+use std.cli.log_modes.{parse_log_options, log_options_help, render_progress, log_option_argument_width}
 use std.log.{error}
 
 fn main() -> i64:
@@ -72,19 +65,19 @@ fn main() -> i64:
     match command:
         "init":
             cmd_init(config, cmd_args)
-        "install": cmd_install(config, cmd_args)
-        "i": cmd_install(config, cmd_args)
-        "add": cmd_install(config, cmd_args)
+        "install": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
+        "i": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
+        "add": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
         "uninstall": cmd_uninstall(config, cmd_args)
         "remove": cmd_uninstall(config, cmd_args)
         "rm": cmd_uninstall(config, cmd_args)
-        "update": cmd_update(config, cmd_args)
-        "up": cmd_update(config, cmd_args)
-        "publish": cmd_publish(config, cmd_args)
+        "update": return cmd_update(cmd_args, log_opts.log_mode == "json")
+        "up": return cmd_update(cmd_args, log_opts.log_mode == "json")
+        "publish": return cmd_publish(cmd_args, log_opts.log_mode == "json")
         "run": cmd_run(config, cmd_args)
         "test": cmd_run(config, ["test"])
         "start": cmd_run(config, ["start"])
-        "pack": cmd_pack(config, cmd_args)
+        "pack": return cmd_pack(cmd_args, log_opts.log_mode == "json")
         "link": cmd_link(config, cmd_args)
         "list": cmd_list(config, cmd_args)
         "ls": cmd_list(config, cmd_args)
@@ -114,13 +107,13 @@ fn _print_help():
     print ""
     print "Commands:"
     print "  init                  Create package.sdn"
-    print "  install [pkg[@ver]]   Install dependencies"
+    print "  install [@scope/pkg]  Install package.sdn dependencies or a verified registry package"
     print "  uninstall <pkg>       Remove package"
-    print "  update [pkg]          Update dependencies"
-    print "  publish               Publish to registry"
+    print "  update [pkg]          Unavailable pending shared transactional update (--help for details)"
+    print "  publish --dry-run    Validate an existing archive and sidecar"
     print "  run <script>          Run project script"
     print "  test                  Run test script"
-    print "  pack                  Create .spk tarball"
+    print "  pack --plan=FILE      Pack a declared .spk payload"
     print "  link                  Symlink local package"
     print "  list                  Show dependency tree"
     print "  outdated              Check for updates"
@@ -135,25 +128,17 @@ fn _print_help():
     for line in log_options_help():
         print "  {line}"
 
-fn _is_log_option(arg: text) -> bool:
-    arg == "--human" or arg == "--llm" or arg == "--json" or
-        arg == "--tui" or arg == "--stdout" or arg == "--quiet" or
-        arg == "--verbose" or arg == "--dots" or arg == "--count" or
-        arg == "--no-progress" or arg == "--log-mode" or arg == "--surface" or
-        arg == "--progress" or arg.starts_with("--log-mode=") or
-        arg.starts_with("--surface=") or arg.starts_with("--progress=")
-
 fn _clean_args(args: [text]) -> [text]:
     var cleaned: [text] = []
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if _is_log_option(arg):
-            if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
-                i = i + 1
-        else:
+        val width = log_option_argument_width(arg)
+        if width == 0:
             cleaned.push(arg)
-        i = i + 1
+            i = i + 1
+        else:
+            i = i + width
     cleaned
 
 fn _get_args() -> [text]:

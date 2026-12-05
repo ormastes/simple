@@ -20,7 +20,10 @@ use compiler.loader.module_loader_semantic.{
 }
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
 use compiler.backend.linker.obj_taker.{SymbolType}
-use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_alloc_rw_memory, native_write_exec_memory, native_make_executable, native_make_rw, native_flush_icache, native_reloc_write_i32, native_reloc_write_i64, native_call_function_0, native_free_exec_memory}
+use compiler.loader.segment_mapper.{SegmentMapper}
+use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes}
+use compiler.loader.smf_cache.{MappedSmf}
+use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_alloc_rw_memory, native_write_exec_memory, native_make_executable, native_make_rw, native_flush_icache, native_mmap_read_bytes, native_reloc_write_i32, native_reloc_write_i64, native_call_function_0, native_free_exec_memory}
 use compiler.backend.linker.gpu_smf.smf_reloc_formulas.{smf_reloc_compute_wire}
 use compiler.loader.aspect_pack_section.{smf_validate_optional_aspect_pack, smf_register_validated_aspect_pack}
 use compiler.loader.aspect_lifecycle_gate.{
@@ -143,6 +146,9 @@ fn _loader_symbol_type_from_smf(ty: SymbolType) -> LoaderSymbolType:
 # synthesizes that slot before calling this helper for a wire-4 relocation.
 # ============================================================================
 pub fn loader_smf_reloc_value(reloc_type: i32, s: i64, place: i64, addend: i64) -> Result<i64, text>:
+    if reloc_type == 1:
+        if (addend > 0 and s > 0x7FFFFFFFFFFFFFFF - addend) or (addend < 0 and s < (-9223372036854775807 - 1) - addend):
+            return Err("Relocation Abs64 overflow (S={s}, A={addend})")
     val computed = smf_reloc_compute_wire(reloc_type as i64, s, addend, place)
     if computed.ok:
         Ok(computed.value)
@@ -416,6 +422,8 @@ struct ModuleLoader:
     # pinned path reloads only through hot_swap_try (refusal keeps the old
     # module loaded); per-call readers pin the slot image.
     hot_swap_slots: Dict<text, HotSwapSlot>
+    # Segment-granular executable mapper (1 W^X mapping per Code section).
+    segment_mapper: SegmentMapper
 
 fn _moduleloader_aspect_result(found: bool, facet_key: text, code: text, message: text) -> ApkFacetLoadV1:
     var empty: [u8] = []
@@ -1402,7 +1410,16 @@ impl ModuleLoader:
             case SmfArtifact:
                 pass
 
-        val smf_bytes = file_read_bytes(path)
+        val smf_bytes = match MappedSmf.open(path):
+            case Ok(mapped):
+                val mapped_bytes = native_mmap_read_bytes(mapped.address, 0, mapped.size)
+                val _ = mapped.close()
+                if mapped_bytes.len() > 0:
+                    mapped_bytes
+                else:
+                    file_read_bytes(path)
+            case Err(_):
+                file_read_bytes(path)
         if smf_bytes.len() == 0:
             return LoadResult.Error(message: "failed to read module bytes: " + path)
 
@@ -1419,36 +1436,95 @@ impl ModuleLoader:
                         return LoadResult.Error(message: "invalid aspect-pack artifact {path}: {message}")
                     case Ok(candidate):
                         candidate
-                var symbols: Dict<text, LoadedSymbol> = {}
-                # Rollback ledger: flat [addr, size, addr, size, ...]; one array per
-                # load transaction (not per relocation).
-                var allocs: [i64] = []
                 val exported_smf_symbols: [SmfSymbol] = reader.exported_symbols()
+                val ordered_symbols_result = reader.symbols_in_table_order()
+                val ordered_symbols = match ordered_symbols_result:
+                    case Ok(value):
+                        value
+                    case Err(err):
+                        return LoadResult.Error(message: err)
+                val relocs_result = reader.read_relocations()
+                val relocs = match relocs_result:
+                    case Ok(value):
+                        value
+                    case Err(err):
+                        return LoadResult.Error(message: err)
+
+                # Preflight all symbols, sections, and relocation bounds before
+                # allocating any executable segment.
+                var section_indexes: [i32] = []
+                var seen_sections: Dict<i64, bool> = {}
                 for smf_sym in exported_smf_symbols:
-                    val code_result = reader.read_code(smf_sym)
-                    val code = match code_result:
+                    if smf_sym.ty != SymbolType.Function:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} is a non-function symbol; refusing to load as executable")
+                    if smf_sym.size <= 0:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} has no code (size 0); refusing to load it as executable")
+                    val sec_key = smf_sym.section_index as i64
+                    if not seen_sections.has(sec_key):
+                        seen_sections[sec_key] = true
+                        section_indexes.push(smf_sym.section_index)
+
+                var section_extents: [SmfSectionExtent] = []
+                var section_payloads: [[u8]] = []
+                var section_extent_map: Dict<i64, SmfSectionExtent> = {}
+                for sec_idx in section_indexes:
+                    val extent = match smf_section_extent(reader, sec_idx):
+                        case Ok(value): value
+                        case Err(err): return LoadResult.Error(message: err)
+                    val sec_bytes = match smf_section_bytes(reader, extent):
+                        case Ok(value): value
+                        case Err(err): return LoadResult.Error(message: err)
+                    section_extents.push(extent)
+                    section_payloads.push(sec_bytes)
+                    section_extent_map[sec_idx as i64] = extent
+
+                for smf_sym in exported_smf_symbols:
+                    val ext = section_extent_map[smf_sym.section_index as i64]
+                    if smf_sym.offset < 0 or smf_sym.size > ext.size - smf_sym.offset:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} exceeds section {smf_sym.section_index}")
+
+                if relocs.len() > 0:
+                    if section_indexes.len() > 1:
+                        return LoadResult.Error(message: "Relocation target section is ambiguous across multiple Code sections in {path}")
+                    for reloc in relocs:
+                        val src_sec = reloc.source_section_index as i32
+                        if not section_extent_map.has(src_sec as i64):
+                            return LoadResult.Error(message: "Relocation source section {src_sec} is not a mapped executable section")
+                        val ext = section_extent_map[src_sec as i64]
+                        val write_width = if reloc.reloc_type == 1: 8 else: 4
+                        if reloc.offset < 0 or ext.size < write_width or reloc.offset > ext.size - write_width:
+                            return LoadResult.Error(message: "Relocation offset {reloc.offset} with width {write_width} escapes executable section {src_sec}")
+
+                var symbols: Dict<text, LoadedSymbol> = {}
+                # Rollback ledger: flat [addr, size, addr, size, ...] for GOT
+                # allocations; segment memory is owned and rolled back via SegmentMapper.
+                var allocs: [i64] = []
+                val has_relocs = relocs.len() > 0
+                var sec_pos = 0
+                while sec_pos < section_indexes.len():
+                    val sec_idx = section_indexes[sec_pos]
+                    val ext = section_extents[sec_pos]
+                    val sec_bytes = section_payloads[sec_pos]
+                    val map_res = if has_relocs:
+                        self.segment_mapper.map_segment_writable(path, sec_idx, sec_bytes, ext.alignment)
+                    else:
+                        self.segment_mapper.map_segment(path, sec_idx, sec_bytes, ext.alignment)
+                    match map_res:
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+                        case Ok(_):
+                            pass
+                    sec_pos = sec_pos + 1
+
+                for smf_sym in exported_smf_symbols:
+                    val bind_res = self.segment_mapper.bind_symbol(path, smf_sym.section_index, smf_sym.name, smf_sym.offset, smf_sym.size)
+                    val addr = match bind_res:
                         case Ok(value):
                             value
                         case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
                             return _compat_load_fail(allocs, err)
-                    # A size-0 symbol has no code to enter; calling it jumps
-                    # into an empty allocation (0xC0000005 on `main`).
-                    if code.len() == 0:
-                        return _compat_load_fail(allocs, "SMF symbol {smf_sym.name} in {path} has no code (size 0); refusing to load it as executable")
-                    val addr = native_alloc_exec_memory(code.len() as i64)
-                    if addr == 0:
-                        return _compat_load_fail(allocs, "Failed to allocate executable memory for {smf_sym.name}")
-                    allocs.push(addr)
-                    allocs.push(code.len() as i64)
-                    val written = unsafe(capabilities: [raw_ptr]):
-                        native_write_exec_memory(addr, code, 0)
-                    if written != code.len() as i64:
-                        return _compat_load_fail(allocs, "Failed to copy executable bytes for {smf_sym.name}")
-                    val executable = unsafe(capabilities: [raw_ptr]):
-                        native_make_executable(addr, code.len() as i64)
-                    if not executable:
-                        return _compat_load_fail(allocs, "Failed to mark executable memory for {smf_sym.name}")
-                    native_flush_icache(addr, code.len() as i64)
                     val symbol_size: i64 = smf_sym.size as i64
                     val symbol_ty = _loader_symbol_type_from_smf(smf_sym.ty)
                     val symbol_file_offset: i64 = smf_sym.offset as i64
@@ -1462,29 +1538,14 @@ impl ModuleLoader:
                     )
                     symbols[smf_sym.name] = loaded_sym
 
-                val ordered_symbols_result = reader.symbols_in_table_order()
-                val ordered_symbols = match ordered_symbols_result:
-                    case Ok(value):
-                        value
-                    case Err(err):
-                        return _compat_load_fail(allocs, err)
-                val relocs_result = reader.read_relocations()
-                val relocs = match relocs_result:
-                    case Ok(value):
-                        value
-                    case Err(err):
-                        return _compat_load_fail(allocs, err)
-                if relocs.len() > 0:
+                if has_relocs:
                     # Synthesize a per-module GOT for wire-4 (GotRel32) sites
                     # before patching anything: R_X86_64_GOTPCREL loads
                     # *through* a GOT slot, so S must be the slot's address,
                     # never the resolved symbol's own address (design §4;
                     # doc/08_tracking/bug/smf_gotrel32_applied_as_symbol_value_2026-09-18.md).
                     # One 8-byte RW slot per distinct GOT target, allocated
-                    # once for the whole module. Never freed for the lifetime
-                    # of this loaded module -- same lifetime contract as the
-                    # exec-memory allocations above, which are also never
-                    # freed here.
+                    # once for the whole module.
                     var got_slot_addr: Dict<text, i64> = {}
                     var got_target_names: [text] = []
                     for reloc in relocs:
@@ -1496,6 +1557,7 @@ impl ModuleLoader:
                     if got_target_names.len() > 0:
                         val got_base = native_alloc_rw_memory(got_target_names.len() as i64 * 8)
                         if got_base == 0:
+                            _ = self.segment_mapper.unmap_owner(path)
                             return _compat_load_fail(allocs, "Failed to allocate GOT for GotRel32 relocations")
                         allocs.push(got_base)
                         allocs.push(got_target_names.len() as i64 * 8)
@@ -1509,75 +1571,84 @@ impl ModuleLoader:
                                 if self.global_symbols.has(got_target_name):
                                     got_target_addr = self.global_symbols[got_target_name][1].address
                             if got_target_addr == 0:
+                                _ = self.segment_mapper.unmap_owner(path)
                                 return _compat_load_fail(allocs, "Unresolved GOT symbol: {got_target_name}")
                             unsafe(capabilities: [raw_ptr]):
                                 native_reloc_write_i64(slot_addr, 0, got_target_addr)
                             got_slot_addr[got_target_name] = slot_addr
                             got_index = got_index + 1
 
-                    for sym_name in symbols.keys():
-                        val loaded_sym = symbols[sym_name]
-                        val writable = unsafe(capabilities: [raw_ptr]):
-                            native_make_rw(loaded_sym.address, loaded_sym.size)
-                        if not writable:
-                            return _compat_load_fail(allocs, "Failed to make memory writable for relocation at {sym_name}")
-                        for reloc in relocs:
-                            val write_width = if reloc.reloc_type == 1: 8 else: 4
-                            if loaded_sym.address <= 0 or loaded_sym.size < write_width or reloc.offset < 0 or reloc.offset > loaded_sym.size - write_width:
-                                return _compat_load_fail(allocs, "Relocation offset {reloc.offset} with width {write_width} out of bounds")
-                            if loaded_sym.address > 0x7FFFFFFFFFFFFFFF - reloc.offset:
-                                return _compat_load_fail(allocs, "Relocation address overflow at offset {reloc.offset}")
-                            var target_addr = 0i64
-                            var target_name = ""
-                            if reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
-                                target_name = ordered_symbols[reloc.symbol_index].name
-                                if symbols.has(target_name):
-                                    target_addr = symbols[target_name].address
-                                else:
-                                    if self.global_symbols.has(target_name):
-                                        target_addr = self.global_symbols[target_name][1].address
-                            if target_addr == 0:
-                                return _compat_load_fail(allocs, "Unresolved symbol at index {reloc.symbol_index}")
-                            val place = loaded_sym.address + reloc.offset
-                            var reloc_s = target_addr
-                            if reloc.reloc_type == 4:
-                                if not got_slot_addr.has(target_name):
-                                    return _compat_load_fail(allocs, "GotRel32 requires GOT synthesis but no slot found for {target_name}")
-                                reloc_s = got_slot_addr[target_name]
-                            val computed = loader_smf_reloc_value(reloc.reloc_type, reloc_s, place, reloc.addend)
-                            match computed:
-                                case Ok(value):
-                                    match reloc.reloc_type:
-                                        1:
-                                            unsafe(capabilities: [raw_ptr]):
-                                                native_reloc_write_i64(loaded_sym.address, reloc.offset, value)
-                                        2:
-                                            unsafe(capabilities: [raw_ptr]):
-                                                native_reloc_write_i32(loaded_sym.address, reloc.offset, value as i32)
-                                        3:
-                                            unsafe(capabilities: [raw_ptr]):
-                                                native_reloc_write_i32(loaded_sym.address, reloc.offset, value as i32)
-                                        4:
-                                            unsafe(capabilities: [raw_ptr]):
-                                                native_reloc_write_i32(loaded_sym.address, reloc.offset, value as i32)
-                                        5:
-                                            unsafe(capabilities: [raw_ptr]):
-                                                native_reloc_write_i32(loaded_sym.address, reloc.offset, value as i32)
-                                        _:
-                                            return _compat_load_fail(allocs, "Unknown relocation type: {reloc.reloc_type}")
-                                case Err(message):
-                                    return _compat_load_fail(allocs, message)
-                        val executable = unsafe(capabilities: [raw_ptr]):
-                            native_make_executable(loaded_sym.address, loaded_sym.size)
-                        if not executable:
-                            return _compat_load_fail(allocs, "Failed to restore executable memory for {sym_name}")
-                        native_flush_icache(loaded_sym.address, loaded_sym.size)
+                    # Segments were mapped writable above; patch directly against
+                    # each section's segment base, then seal RW->RX once per owner.
+                    for reloc in relocs:
+                        val src_sec = reloc.source_section_index as i32
+                        val seg_base = self.segment_mapper.segment_base(path, src_sec)
+                        val seg_size = self.segment_mapper.segment_size(path, src_sec)
+                        val write_width = if reloc.reloc_type == 1: 8 else: 4
+                        if seg_base <= 0 or seg_size < write_width or reloc.offset < 0 or reloc.offset > seg_size - write_width:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Relocation offset {reloc.offset} with width {write_width} out of bounds")
+                        if seg_base > 0x7FFFFFFFFFFFFFFF - reloc.offset:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Relocation address overflow at offset {reloc.offset}")
+                        var target_addr = 0i64
+                        var target_name = ""
+                        if reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
+                            target_name = ordered_symbols[reloc.symbol_index].name
+                            if symbols.has(target_name):
+                                target_addr = symbols[target_name].address
+                            else:
+                                if self.global_symbols.has(target_name):
+                                    target_addr = self.global_symbols[target_name][1].address
+                        if target_addr == 0:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Unresolved symbol at index {reloc.symbol_index}")
+                        val place = seg_base + reloc.offset
+                        var reloc_s = target_addr
+                        if reloc.reloc_type == 4:
+                            if not got_slot_addr.has(target_name):
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, "GotRel32 requires GOT synthesis but no slot found for {target_name}")
+                            reloc_s = got_slot_addr[target_name]
+                        val computed = loader_smf_reloc_value(reloc.reloc_type, reloc_s, place, reloc.addend)
+                        match computed:
+                            case Ok(value):
+                                match reloc.reloc_type:
+                                    1:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i64(seg_base, reloc.offset, value)
+                                    2:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    3:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    4:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    5:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    _:
+                                        _ = self.segment_mapper.unmap_owner(path)
+                                        return _compat_load_fail(allocs, "Unknown relocation type: {reloc.reloc_type}")
+                            case Err(message):
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, message)
+
+                    match self.segment_mapper.seal_owner(path):
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+                        case Ok(_):
+                            pass
 
                 if not aspect_candidate.present:
                     val metadata_result = self.jit.load_smf_metadata(path)
                     match metadata_result:
                         case Err(err):
                             if symbols.is_empty():
+                                _ = self.segment_mapper.unmap_owner(path)
                                 return _compat_load_fail(allocs, err)
                         case Ok(_):
                             pass
@@ -1593,6 +1664,7 @@ impl ModuleLoader:
                         _module_aspect_gate_key_v1(
                             self.aspect_owner.identity, "pack-register", path))
                     if not admission.acquired:
+                        _ = self.segment_mapper.unmap_owner(path)
                         return _compat_load_fail(allocs,
                             "aspect-pack commit timed out waiting for lifecycle owner: " + path)
                     if not self.aspect_owner.loader_cell.has(0):
@@ -1605,9 +1677,11 @@ impl ModuleLoader:
                         case Ok(_):
                             self.aspect_owner.pack_paths[path] = true
                     if not _module_aspect_gate_exit_v1(admission):
+                        _ = self.segment_mapper.unmap_owner(path)
                         return _compat_load_fail(allocs,
                             "aspect-pack commit lost lifecycle ownership: " + path)
                     if aspect_commit_error != "":
+                        _ = self.segment_mapper.unmap_owner(path)
                         return _compat_load_fail(allocs, "aspect-pack commit failed {path}: {aspect_commit_error}")
 
                 # Commit point: executable symbols + aspect pack all validated; no
@@ -1727,10 +1801,11 @@ impl ModuleLoader:
                 _kept_self_dependency_semantic_fingerprints[_k] = self.dependency_semantic_fingerprints[_k]
         self.dependency_semantic_fingerprints = _kept_self_dependency_semantic_fingerprints
         if self.modules.has(path):
-            # Unmap the module's code/GOT mappings exactly once, on the only
+            # Unmap the module's segment and GOT mappings exactly once, on the only
             # path that drops the module record (the gate returns above keep
             # the module and therefore its mappings). See doc/08_tracking/bug/
             # compat_loader_unload_leaks_exec_mappings_2026-11-03.md
+            _ = self.segment_mapper.unmap_owner(path)
             _compat_release_exec_mappings(self.modules[path].exec_mappings)
             # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
             # natively (rt_dict_remove); assigning it back destroys the map on the
@@ -1924,7 +1999,8 @@ fn moduleloader_new(config: ModuleLoaderConfig) -> ModuleLoader:
             semantic_fingerprints: {},
             dependency_semantic_fingerprints: {},
             aspect_owner: _module_aspect_owner_new_v1(),
-            hot_swap_slots: {}
+            hot_swap_slots: {},
+            segment_mapper: SegmentMapper.new()
     )
 
 fn moduleloader_aspect_loader_handle(self: ModuleLoader) -> i64:

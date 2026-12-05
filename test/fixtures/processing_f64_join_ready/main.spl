@@ -1,0 +1,155 @@
+"""Qualify authored and by-ready binary64 joins on the existing prepared providers."""
+use std.common.binary_io.{f64_from_bits, f64_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_join.{
+    ProcessingU32RecordJoin, processing_submit_u32_join_by_ready, processing_submit_f64_join_by_ready,
+    processing_submit_f64_join_query_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+struct LeftPrice:
+    ordinal: i64
+    price: f64?
+
+struct RightPrice:
+    ordinal: i64
+    quote: f64?
+
+struct Code:
+    ordinal: i64
+    code: u32?
+
+var visits: [i64] = []
+
+fn left_column(rows: [LeftPrice]) -> [f64?]:
+    rows[.price]
+
+fn right_column(rows: [RightPrice]) -> [f64?]:
+    rows[.quote]
+
+fn left_key(row: LeftPrice) -> f64?:
+    visits.push(row.ordinal)
+    row.price
+
+fn right_key(row: RightPrice) -> f64?:
+    visits.push(10 + row.ordinal)
+    row.quote
+
+fn code_key(row: Code) -> u32?:
+    row.code
+
+fn submit_prices(ready: ProcessingReadyOperationsV1, left: [LeftPrice], right: [RightPrice],
+        include_missing: bool, limit: i64) -> Result<ProcessingU32RecordJoin<LeftPrice, RightPrice>, text>:
+    processing_submit_f64_join_query_ready(ready, left, right,
+        left_column, right_column, ProcessingDbJoinKind.Inner, include_missing, limit)
+
+fn submit_codes(ready: ProcessingReadyOperationsV1, left: [Code],
+        right: [Code]) -> Result<ProcessingU32RecordJoin<Code, Code>, text>:
+    processing_submit_u32_join_by_ready(ready, left, right,
+        code_key, code_key, ProcessingDbJoinKind.Inner, false, 2)
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32):
+    assert(ticket.operation.slot == 7u32 and ticket.operation.generation == generation)
+    for attempt in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket) and receipt.completion.status == 0i32)
+                return
+            case _: panic("binary64 Join has no known completion")
+    panic("binary64 Join timed out")
+
+fn check_origin(origin: ProcessingBackendOrigin, device: ProcessingDeviceEvidence,
+        bytes: u64, native: bool, physical: u64):
+    if native:
+        assert(origin == ProcessingBackendOrigin.Vulkan and bytes == physical)
+        val selected = unsafe(capabilities: [ffi]):
+            vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+        match device:
+            case ProcessingDeviceEvidence.Vulkan(found):
+                assert(found.device_uuid == selected.device_uuid and found.driver_uuid == selected.driver_uuid)
+            case _: panic("strict Join did not report the selected Vulkan device")
+    else:
+        assert(origin == ProcessingBackendOrigin.Host and bytes == 0u64)
+        match device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("host Join reported a native device")
+
+fn check_profile(profile: ProcessingBackendProfile):
+    val native = profile == ProcessingBackendProfile.VulkanStrict
+    val session = SosixCapabilityRef(slot: 93u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val minus_zero = f64_from_bits(0x8000000000000000u64)
+    val nan = f64_from_bits(0x7ff8000000000042u64)
+    assert(f64_to_bits(minus_zero) == 0x8000000000000000u64 and nan != nan)
+    val left_keys: [f64?] = [Some(minus_zero), None, Some(nan), Some(-3.5), Some(0.0), Some(nan)]
+    val right_keys: [f64?] = [Some(0.0), Some(nan), None, Some(-3.5), Some(minus_zero)]
+    var left: [LeftPrice] = []
+    var right: [RightPrice] = []
+    for row in 0..left_keys.len():
+        left.push(LeftPrice(ordinal: row, price: left_keys[row]))
+    for row in 0..right_keys.len():
+        right.push(RightPrice(ordinal: row, quote: right_keys[row]))
+
+    assert(submit_prices(ready, left, right, true, 5).unwrap_err() == "db-join-output-limit")
+    var authored = submit_prices(ready, left, right, true, 6).unwrap()
+    left[0] = LeftPrice(ordinal: 99, price: Some(7.0))
+    right[0] = RightPrice(ordinal: 99, quote: Some(8.0))
+    complete(ready, authored.ticket(), 1u32)
+    val answer = authored.take_records().unwrap()
+    assert(answer.completion.completion.transferred == 96u64)
+    assert(answer.rows.map(\pair: pair.left.unwrap().ordinal) == [0, 0, 1, 3, 4, 4])
+    assert(answer.rows.map(\pair: pair.right.unwrap().ordinal) == [0, 4, 2, 3, 0, 4])
+    assert(f64_to_bits(answer.rows[0].left.unwrap().price.unwrap()) == f64_to_bits(minus_zero))
+    assert(f64_to_bits(answer.rows[0].right.unwrap().quote.unwrap()) == 0u64)
+    assert(answer.rows[2].left.unwrap().price.is_none() and answer.rows[2].right.unwrap().quote.is_none())
+    check_origin(answer.origin, answer.device, answer.device_readback_bytes.unwrap(), native, 52u64)
+    assert(authored.take_records().is_err() and authored.shutdown())
+
+    left[0] = LeftPrice(ordinal: 0, price: Some(minus_zero))
+    right[0] = RightPrice(ordinal: 0, quote: Some(0.0))
+    visits = []
+    var callback = processing_submit_f64_join_by_ready(ready, left, right, left_key, right_key,
+        ProcessingDbJoinKind.Inner, false, 5).unwrap()
+    assert(visits == [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14])
+    complete(ready, callback.ticket(), 2u32)
+    val present = callback.take_records().unwrap()
+    assert(present.completion.completion.transferred == 80u64)
+    assert(present.rows.map(\pair: pair.left.unwrap().ordinal) == [0, 0, 3, 4, 4])
+    assert(present.rows.map(\pair: pair.right.unwrap().ordinal) == [0, 4, 3, 0, 4])
+    check_origin(present.origin, present.device, present.device_readback_bytes.unwrap(), native, 44u64)
+    assert(callback.shutdown())
+
+    val code = Some(0xffffffffu32)
+    var u32_join = submit_codes(ready, [Code(ordinal: 81, code: code)], [Code(ordinal: 91, code: code)]).unwrap()
+    complete(ready, u32_join.ticket(), 3u32)
+    val prepared = u32_join.take_records().unwrap()
+    assert(prepared.rows.len() == 1 and prepared.rows[0].left.unwrap().ordinal == 81)
+    assert(prepared.rows[0].right.unwrap().ordinal == 91 and prepared.completion.completion.transferred == 16u64)
+    check_origin(prepared.origin, prepared.device, prepared.device_readback_bytes.unwrap(), native, 12u64)
+    assert(control.revoke() and owner.shutdown())
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.contains("--vulkan-strict") or args.contains("--vulkan-hybrid"):
+        assert(vulkan_init())
+        val profile = if args.contains("--vulkan-strict"): ProcessingBackendProfile.VulkanStrict
+            else: ProcessingBackendProfile.VulkanHybrid
+        check_profile(profile)
+        assert(vulkan_shutdown())
+    else:
+        check_profile(ProcessingBackendProfile.CpuReference)
+        check_profile(ProcessingBackendProfile.CudaHybrid)
+    print("PASS binary64 Join authored and by-ready preserve equality, stability, ownership and provider evidence")
+    0

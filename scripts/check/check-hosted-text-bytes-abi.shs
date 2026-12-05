@@ -1,8 +1,10 @@
 #!/bin/sh
-# Linux hosted twin ABI regression against real providers in both link orders.
+# Linux hosted value ABI checks for text/bytes twins and native values.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-case $(uname -s) in Linux) ;; *) echo "UNAVAILABLE: Linux ELF pair fixture"; exit 77 ;; esac
+case $(host_os) in linux) ;; *) echo "UNAVAILABLE: Linux ELF pair fixture"; exit 77 ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/simple-text-bytes.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cc=${CC:-cc}
@@ -21,3 +23,109 @@ for order in hosted-first native-first; do
         "$work/test.o" "$@" "$work/runtime_memtrack.o" -lpthread -ldl -lm -o "$work/$order"
     "$work/$order"
 done
+
+# Compile the ABI consumer in both modes and check the real owner's exports.
+nm=${NM:-nm}
+"$cc" -O1 -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+    -DSIMPLE_CORE_C_STANDALONE=1 -I "$root/src/runtime" \
+    -c "$root/src/runtime/runtime_native.c" -o "$work/heap_registry_standalone.o"
+"$nm" -g --defined-only --format=posix "$work/runtime_native.o" > "$work/heap_registry_mixed.symbols"
+"$nm" -g --defined-only --format=posix "$work/heap_registry_standalone.o" > "$work/heap_registry_standalone.symbols"
+if ! grep -q '^rt_heap_ref_registered_c T ' "$work/heap_registry_mixed.symbols" ||
+   ! grep -q '^rt_heap_ref_registered_c T ' "$work/heap_registry_standalone.symbols" ||
+   ! grep -q '^rt_heap_ref_registered T ' "$work/heap_registry_standalone.symbols" ||
+   grep -q '^rt_heap_ref_registered ' "$work/heap_registry_mixed.symbols"; then
+    echo 'FAIL: heap registry export ownership differs between mixed and standalone core-C' >&2
+    exit 1
+fi
+for mode in 0 1; do
+    "$cc" -std=gnu11 -Wall -Wextra -Werror -DSIMPLE_CORE_C_STANDALONE=$mode \
+        -c "$root/src/runtime/test/rt_heap_ref_registered_provider_check.c" -o "$work/heap_registry_consumer.o"
+    symbol=rt_heap_ref_registered_c
+    if [ "$mode" = 1 ]; then symbol=rt_heap_ref_registered; fi
+    "$nm" --undefined-only --format=posix "$work/heap_registry_consumer.o" > "$work/heap_registry_consumer.symbols"
+    if ! grep -Eq "^$symbol U([[:space:]]|$)" "$work/heap_registry_consumer.symbols"; then
+        echo "FAIL: heap registry mode $mode consumer does not import $symbol" >&2
+        exit 1
+    fi
+done
+echo 'PASS: mixed and standalone core-C heap registry providers'
+
+# Each profile starts in a fresh process so the worker threads race cold init.
+for profile in default case-provider; do
+    set --
+    if [ "$profile" = case-provider ]; then
+        set -- -DSPL_SIMD_TEXT_CASE_PROVIDER=1
+    fi
+    "$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections \
+        -I "$root/src/runtime" "$@" -fuse-ld=lld -Wl,--gc-sections \
+        "$root/src/runtime/test/simd_lazy_init_selfcheck.c" \
+        "$root/src/runtime/runtime_simd_utf8.c" "$root/src/runtime/runtime_simd_case.c" \
+        -pthread -lm -o "$work/simd-$profile"
+    output=$("$work/simd-$profile")
+    printf '%s (%s)\n' "$output" "$profile"
+    [ "$output" = 'simd_lazy_init=pass threads=16 lengths=0..129 malformed=all_positions' ]
+done
+
+# Native value fixtures link their actual owner without the hosted fallback.
+for test in \
+    rt_cpuid_tuple_selfcheck rt_tuple_len_discriminator_selfcheck \
+    rt_any_to_int_selfcheck rt_string_to_int_any_bounded_selfcheck \
+    rt_native_cmp_raw_i64_selfcheck rt_ordered_key_cmp_selfcheck \
+    rt_collection_capture_selfcheck rt_index_get_packed_tagged_selfcheck \
+    rt_db_bitmap_dispatch_selfcheck rt_db_update_by_pk_selfcheck \
+    rt_result_enum_id_selfcheck rt_value_truthy_selfcheck rt_unwrap_flat_nil_selfcheck \
+    runtime_legacy_value_accessors_selfcheck
+do
+    case "$test" in
+        rt_ordered_key_cmp_selfcheck) set -- "$root/src/runtime/runtime_memory.c" ;;
+        rt_index_get_packed_tagged_selfcheck|rt_value_truthy_selfcheck|rt_unwrap_flat_nil_selfcheck|\
+        runtime_legacy_value_accessors_selfcheck)
+            set -- "$root/src/runtime/runtime_legacy_core.c" ;;
+        rt_db_bitmap_dispatch_selfcheck) set -- "$root/src/runtime/runtime_simd_dispatch.c" ;;
+        rt_db_update_by_pk_selfcheck) set -- "$root/src/runtime/runtime_db.c" ;;
+        *) set -- ;;
+    esac
+    "$cc" -O1 -ffunction-sections -fdata-sections -I "$root/src/runtime" \
+        -fuse-ld=lld -Wl,--gc-sections "$root/src/runtime/test/$test.c" \
+        "$work/runtime_native.o" "$work/runtime_memtrack.o" "$@" -lpthread -ldl -lm -o "$work/$test"
+    if [ "$test" = rt_unwrap_flat_nil_selfcheck ]; then
+        "$work/$test" present
+        (
+            ulimit -c 0
+            for mode in nil empty-pop boxed-none; do
+                log="$work/unwrap-$mode.log"
+                status=0
+                "$work/$test" "$mode" >"$log" 2>&1 || status=$?
+                # On Linux, 134 is the shell status for SIGABRT (128 + 6).
+                if [ "$status" -ne 134 ] ||
+                    ! grep -Fxq "BEFORE_UNWRAP_$mode" "$log" ||
+                    ! grep -Fxq 'simple runtime: .unwrap() called on None' "$log" ||
+                    grep -Fq 'UNEXPECTED_UNWRAP_RETURN_' "$log"; then
+                    printf 'Unexpected unwrap verdict for %s (exit %s)\n' "$mode" "$status" >&2
+                    cat "$log" >&2
+                    exit 1
+                fi
+                printf 'PASS: unwrap %s trapped with the None diagnostic\n' "$mode"
+            done
+        )
+    else
+        "$work/$test"
+    fi
+    printf 'PASS: native value fixture %s\n' "$test"
+done
+
+# The fixture includes the native owner with compile-time fault injection.
+"$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections \
+    "$root/src/runtime/test/rt_text_clone_contract_selfcheck.c" \
+    -Wl,--gc-sections -pthread -ldl -lm -o "$work/rt_text_clone_contract_selfcheck"
+"$work/rt_text_clone_contract_selfcheck"
+
+# Exercise the counted join and its allocation cleanup using the native owner.
+"$cc" -O1 -ffunction-sections -fdata-sections -I "$root/src/runtime" \
+    -fuse-ld=lld -Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=free \
+    "$root/src/runtime/test/array_join_counted_selfcheck.c" \
+    "$work/runtime_native.o" "$work/runtime_memtrack.o" -lpthread -ldl -lm \
+    -o "$work/array_join_counted_selfcheck"
+"$work/array_join_counted_selfcheck"
+"$work/array_join_counted_selfcheck" registration-oom

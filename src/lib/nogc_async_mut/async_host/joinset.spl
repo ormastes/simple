@@ -2,10 +2,10 @@
 #
 # Collection of tasks with streaming completion notification.
 
-use std.async_core.{CancellationToken, Priority, TaskState}
+use std.async_core.{Priority}
 use std.async_host.handle.{HostTaskHandle}
 use std.async_host.future.{HostFuture}
-use std.async_sffi.{task_alloc_id}
+use std.nogc_async_mut.async_host.runtime.{HostRuntime}
 
 class HostJoinSet<T>:
     """Dynamic task group with streaming completion.
@@ -15,22 +15,21 @@ class HostJoinSet<T>:
     - Yields results as tasks complete
     - Supports cancellation
 
+    The set owns a single-threaded HostRuntime; `try_join_next` drives it one
+    scheduler step at a time, so tasks run on the caller's thread.
+
     Example:
         var set = HostJoinSet<i64>.new()
-
         for i in 0..10:
             set.add_task(\: compute(i))
-
-        while val Some((id, result)) = await set.join_next():
+        while val Some((id, result)) = set.try_join_next():
             print "Task {id}: {result}"
     """
+    runtime: HostRuntime
     handles: [HostTaskHandle<T>]
-    completed_queue: [(usize, T)]
-    completed_head: usize
-    next_poll: usize
 
     static fn new() -> HostJoinSet<T>:
-        HostJoinSet(handles: [], completed_queue: [], completed_head: 0, next_poll: 0)
+        HostJoinSet(runtime: HostRuntime.new(), handles: [])
 
     fn len() -> usize:
         self.handles.len()
@@ -39,50 +38,41 @@ class HostJoinSet<T>:
         self.handles.is_empty()
 
     me add_task(f: fn() -> T) -> usize:
-        """Add task into set."""
-        val id = task_alloc_id()
-        val handle = HostTaskHandle(
-            task_id: id,
-            state: TaskState.Pending,
-            result: nil,
-            error: nil,
-            cancel_token: CancellationToken.new(),
-            wakers: []
-        )
-        self.handles = self.handles.push(handle)
-        id
+        """Schedule `f` on the set's runtime; returns the task id."""
+        val handle = self.runtime.run_task(f)
+        self.handles.push(handle)
+        handle.id()
 
     me add_task_with_priority(f: fn() -> T, priority: Priority) -> usize:
-        """Add task with priority."""
-        self.add_task(f)  # Priority handled by scheduler
+        """Schedule `f` with a scheduler priority; returns the task id."""
+        val handle = self.runtime.run_task_with_priority(f, priority)
+        self.handles.push(handle)
+        handle.id()
 
-    fn try_join_next() -> Option<(usize, T)>:
-        """Non-blocking: get next completed result."""
-        # Check completed queue first
-        if self.completed_head < self.completed_queue.len():
-            val (id, result) = self.completed_queue[self.completed_head]
-            self.completed_head = self.completed_head + 1
-            if self.completed_head == self.completed_queue.len():
-                self.completed_queue = []
-                self.completed_head = 0
-            else if self.completed_head >= 64 and self.completed_head * 2 >= self.completed_queue.len():
-                self.completed_queue = self.completed_queue[self.completed_head:]
-                self.completed_head = 0
-            return Some((id, result))
-
-        # Poll handles
+    fn _take_finished() -> Option<(usize, T)>:
         for idx in 0..self.handles.len():
             val handle = self.handles[idx]
             if handle.is_finished():
+                self.handles.remove(idx)
                 match handle.try_join():
-                    case Some(result):
-                        val id = handle.id()
-                        # Remove from handles
-                        self.handles = self.handles.remove(idx)
-                        return Some((id, result))
-                    case None:
-                        pass
-        nil
+                    case Some(result): return Some((handle.id(), result))
+                    case None: return self._take_finished()
+        None
+
+    fn try_join_next() -> Option<(usize, T)>:
+        """Non-blocking: next finished task's (id, value), each task at most once.
+
+        Runs at most one scheduler step when no task has finished yet. A task
+        that finished without a value (cancelled or failed) is dropped.
+        """
+        match self._take_finished():
+            case Some(entry): return Some(entry)
+            case None: pass_do_nothing
+        if self.handles.is_empty():
+            return None
+        if self.runtime.scheduler.run_one():
+            return self._take_finished()
+        None
 
     fn join_next() -> HostFuture<Option<(usize, T)>>:
         """Awaitable: get next completed result."""
@@ -92,8 +82,9 @@ class HostJoinSet<T>:
                 ready
             case None:
                 if self.is_empty():
-                    val ready_nil: HostFuture<Option<(usize, T)>> = HostFuture.ready(nil)
-                    ready_nil
+                    val none_result: Option<(usize, T)> = None
+                    val ready_none: HostFuture<Option<(usize, T)>> = HostFuture.ready(none_result)
+                    ready_none
                 else:
                     val pending: HostFuture<Option<(usize, T)>> = HostFuture.pending()
                     pending
@@ -112,4 +103,3 @@ class HostJoinSet<T>:
         count
 
 # Note: HostJoinSet implements JoinSetCore<T> via duck typing
-

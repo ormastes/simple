@@ -1,4 +1,4 @@
-/* Authored native owner regressions. NOT_RUN: no compiler campaign authorized.
+/* Native Linux owner regressions.
  * Faults wrap actual OS operations; no production fault environment exists. */
 #if defined(__linux__)
 #define _GNU_SOURCE 1
@@ -47,7 +47,11 @@ int main(int argc, char **argv) {
         assert(write(pipe_write, &held, sizeof(held)) == sizeof(held));
         _exit(0); /* genuine process death with held native lock */
     }
-    char root[] = "/tmp/simple-owned-lock-XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char root[192];
+    int root_len = snprintf(root, sizeof(root), "%s/simple-owned-lock-XXXXXX", tmpdir);
+    assert(root_len > 0 && (size_t)root_len < sizeof(root));
     assert(mkdtemp(root));
     char path[256];
     assert(snprintf(path, sizeof(path), "%s/parent.lock", root) > 0);

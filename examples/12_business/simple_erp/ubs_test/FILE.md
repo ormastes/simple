@@ -25,3 +25,10 @@ project root with the seed driver set).
 - key_index_spec.spl
 - commit_queue_spec.spl
 - org_spec.spl
+- accounting_lane_spec.spl
+- inventory_lane_spec.spl
+- purchasing_lane_spec.spl
+- hr_lane_spec.spl
+- manufacturing_lane_spec.spl
+- project_lane_spec.spl
+- support_lane_spec.spl

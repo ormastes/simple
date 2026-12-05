@@ -1,0 +1,62 @@
+# In-process invoker for per-file compile units (design
+# doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md
+# section 19, step S2-1). FiberInvoker implements the ONE invoker interface,
+# CompileInvoker (native_file_worker_v1.spl), beside the process invoker; the
+# worker loop and every other caller are written once against that interface.
+#
+#   FiberInvoker.spawn        defers: the handle is Spawned and nothing has run.
+#   compile_unit_fiber_step_v1  the step of the fiber that carries the unit: it
+#                             runs the unit in this process and ends the fiber.
+#   compile_unit_future_v1    the unit's exit as a Future, for a fiber that
+#                             waits on another fiber's unit.
+#   await_unit / cancel       the interface defaults: a Spawned unit awaited by
+#                             a synchronous caller runs at once; a Spawned unit
+#                             that is cancelled never runs.
+#
+# The unit body is a function the caller supplies. No in-process body for the
+# native per-file lane exists yet: that lane's unit still needs its own
+# process, because the parser state is per process, not per context.
+#
+# No locks: a handle is a value; the fiber that carries a unit is its only
+# writer.
+use std.async.future.{Future}
+use std.common.task_runner.fiber_scheduler.{FiberStepV1, fiber_step_done}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, CompileUnitTaskV1,
+    CompileUnitExitV1, CompileUnitStateV1, CompileUnitHandleV1}
+
+struct FiberInvoker:
+    unit: fn(CompileUnitTaskV1) -> CompileUnitExitV1
+
+impl CompileInvoker for FiberInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val body = self.unit
+        body(CompileUnitTaskV1(hir_owner: hir_owner, mir_owner: mir_owner)).code
+
+    fn spawn(task: CompileUnitTaskV1) -> CompileUnitHandleV1:
+        CompileUnitHandleV1(task: task, state: CompileUnitStateV1.Spawned)
+
+pub fn fiber_invoker_v1(unit: fn(CompileUnitTaskV1) -> CompileUnitExitV1) -> FiberInvoker:
+    FiberInvoker(unit: unit)
+
+struct CompileUnitFiberStepV1:
+    handle: CompileUnitHandleV1
+    step: FiberStepV1
+
+pub fn compile_unit_fiber_step_v1(invoker: CompileInvoker, handle: CompileUnitHandleV1) -> CompileUnitFiberStepV1:
+    """One step of the fiber that carries `handle`: a Spawned unit runs here, in
+    this process; the returned handle holds its final state and the fiber is
+    done. A cancelled or already finished unit ends the fiber without running."""
+    CompileUnitFiberStepV1(
+        handle: CompileUnitHandleV1(task: handle.task, state: invoker.await_unit(handle)),
+        step: fiber_step_done())
+
+pub fn compile_unit_future_v1(handle: CompileUnitHandleV1) -> Future<CompileUnitStateV1>:
+    """The unit's final state as a Future: pending while the unit is Spawned,
+    resolved once it has finished or was cancelled."""
+    match handle.state:
+        case CompileUnitStateV1.Spawned: Future.pending()
+        case CompileUnitStateV1.Finished(exit): Future.from_value(CompileUnitStateV1.Finished(exit))
+        case CompileUnitStateV1.Cancelled: Future.from_value(CompileUnitStateV1.Cancelled)
+
+export FiberInvoker, fiber_invoker_v1
+export CompileUnitFiberStepV1, compile_unit_fiber_step_v1, compile_unit_future_v1

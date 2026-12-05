@@ -1,21 +1,32 @@
 # Bug Database MCP Resource
 #
-# Provides MCP access to the unified bug database
-# Supports both read and write operations via JSON API
+# Provides MCP access to the unified sharded bug database.
+# Reads go through load_bug_database_checked (merging all shards fail-closed),
+# cache invalidates on shard-dir changes, corrupt DBs fail closed, and close
+# transitions validate against both bug_close_gate and closure_gate_v1.
 
-use std.database.bug.{create_bug_database, load_bug_database, BugDatabase, Bug, BugSeverity, BugStatus, parse_severity, parse_status}
-use std.cli.cli_util (parse_csv_fields)
+use std.database.bug.{
+    create_bug_database, load_bug_database_checked, bug_shard_dir,
+    BugDatabase, Bug, BugSeverity, BugStatus, parse_severity, parse_status
+}
 use std.database.bug_close_gate.{bug_close_gate}
+use std.common.bug.closure_gate_v1.{
+    BugIdV1, SnapshotDigestV1, TestCaseIdV1, ReviewerIdV1, ClosureRationaleV1,
+    BugClosureDispositionV1, BugClosureCandidateV1, BugClosurePolicyV1,
+    BugRunEvidenceV1, BugTestDbViewV1, BugClosureVerdictV1,
+    BugWorkaroundCompletenessV1, BugWorkaroundViewV1,
+    bug_closure_evaluate_v1, bug_closure_block_code_v1
+}
 use std.nogc_async_mut.mcp.resource_utils.{
     escape_json,
     extract_json_string, extract_json_int, extract_json_array,
     current_timestamp, error_json, success_json, items_to_json
 }
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_read, file_exists as file_exists_backend, file_size, file_modified_time}
+use std.nogc_async_mut.io.file_ops.{file_exists as file_exists_backend, file_size, file_modified_time}
+use std.io_runtime.{dir_list_or_empty, is_dir}
 
 fn file_exists(path: text) -> bool:
     file_exists_backend(path)
-
 
 # ============================================================================
 # Bug Database Resource Provider
@@ -27,117 +38,17 @@ fn is_open_bug_status(status: BugStatus) -> bool:
 fn is_fixed_bug_status(status: BugStatus) -> bool:
     status == BugStatus.Fixed or status == BugStatus.Closed
 
-fn uses_split_bug_tables(content: text) -> bool:
-    content.contains("bugs_active |")
-
-fn parse_split_table_bugs(content: text) -> [Bug]:
-    val lines = content.split("\n")
-    var bugs: [Bug] = []
-    var in_bug_table = false
-
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed.starts_with("bugs_active |") or trimmed.starts_with("bugs |"):
-            in_bug_table = true
-            continue
-        if trimmed == "" or trimmed.starts_with("#"):
-            if in_bug_table and trimmed == "":
-                in_bug_table = false
-            continue
-        if trimmed.contains("|"):
-            in_bug_table = false
-            continue
-        if not in_bug_table:
-            continue
-
-        val fields = parse_sdn_row_fields(trimmed)
-        if fields.len() < 8:
-            continue
-
-        val id = fields[0]
-        val severity = parse_severity(fields[1])
-        val status = parse_status(fields[2])
-        val title = fields[3]
-        val file = fields[4]
-        val line_num = fields[5].to_i64() ?? 0
-        val description = parse_split_multiline_field(content, "bug_descriptions", id)
-        val reproducible_by = if fields.len() > 6: fields[6] else: ""
-        val created_at = if fields.len() > 7: fields[7] else: ""
-        val updated_at = if fields.len() > 8: fields[8] else: ""
-        val valid = if fields.len() > 9: fields[9].lower() != "false" else: true
-
-        bugs.push(Bug(
-            id: id,
-            severity: severity,
-            status: status,
-            title: title,
-            description: description,
-            file: file,
-            line: line_num,
-            reproducible_by: reproducible_by,
-            fix_strategy: [],
-            investigation_log: [],
-            created_at: created_at,
-            updated_at: updated_at,
-            valid: valid
-        ))
-
-    bugs
-
-fn parse_split_multiline_field(content: text, table_name: text, bug_id: text) -> [text]:
-    val lines = content.split("\n")
-    var values: [text] = []
-    var in_table = false
-
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed.starts_with(table_name + " |"):
-            in_table = true
-            continue
-        if trimmed == "" or trimmed.starts_with("#"):
-            if in_table and trimmed == "":
-                in_table = false
-            continue
-        if trimmed.contains("|"):
-            in_table = false
-            continue
-        if not in_table:
-            continue
-
-        val fields = parse_sdn_row_fields(trimmed)
-        if fields.len() < 3:
-            continue
-        if fields[0] == bug_id:
-            values.push(fields[2])
-
-    values
-
-fn parse_sdn_row_fields(line: text) -> [text]:
-    var fields: [text] = []
-    var current = ""
-    var in_quotes = false
-
-    for ch in line:
-        if ch == "\"":
-            in_quotes = not in_quotes
-            current = current + ch
-        elif ch == "," and not in_quotes:
-            fields.push(current.trim())
-            current = ""
-        else:
-            current = current + ch
-
-    fields.push(current.trim())
-    fields
-
-# Process-level parsed-DB cache keyed on (path, size, mtime). The bug DB is
-# multi-MB; without this every bugdb_get re-read and re-parsed all of it.
-# Writes made through this module invalidate the entry; foreign writes are
-# caught by the size/mtime key. mtime 0 means "unavailable" and is never cached.
+# Process-level parsed-DB cache keyed on legacy (path, size, mtime) AND shard
+# directory state (exists, shard_count, dir_mtime, total_shard_bytes).
+# mtime 0 means "unavailable" and is never cached.
 var _BUGDB_CACHE_VALID: bool = false
 var _BUGDB_CACHE_PATH: text = ""
 var _BUGDB_CACHE_SIZE: i64 = 0
 var _BUGDB_CACHE_MTIME: i64 = 0
+var _BUGDB_CACHE_SHARD_DIR_EXISTS: bool = false
+var _BUGDB_CACHE_SHARD_COUNT: i64 = 0
+var _BUGDB_CACHE_SHARD_MTIME: i64 = 0
+var _BUGDB_CACHE_SHARD_BYTES: i64 = 0
 var _BUGDB_CACHE_BUGS: [Bug] = []
 var _BUGDB_PARSE_COUNT: i64 = 0
 
@@ -148,21 +59,37 @@ fn bugdb_cache_invalidate():
 fn bugdb_cache_parse_count() -> i64:
     _BUGDB_PARSE_COUNT
 
+struct _ShardDirStamp:
+    exists: bool
+    count: i64
+    mtime: i64
+    total_bytes: i64
+
+fn _basename(entry: text) -> text:
+    val parts = entry.replace("\\", "/").split("/")
+    parts[parts.len() - 1]
+
+fn _shard_dir_stamp(db_path: text) -> _ShardDirStamp:
+    val sdir = bug_shard_dir(db_path)
+    if not is_dir(sdir):
+        return _ShardDirStamp(exists: false, count: 0, mtime: 0, total_bytes: 0)
+    val dir_mtime = file_modified_time(sdir)
+    var count: i64 = 0
+    var total_bytes: i64 = 0
+    for entry in dir_list_or_empty(sdir):
+        val base = _basename(entry)
+        if base.ends_with(".sdn"):
+            count = count + 1
+            val sz = file_size(sdir + "/" + base)
+            if sz > 0:
+                total_bytes = total_bytes + sz
+    _ShardDirStamp(exists: true, count: count, mtime: dir_mtime, total_bytes: total_bytes)
+
 fn parse_bugs_uncached(db_path: text) -> Result<[Bug], text>:
     _BUGDB_PARSE_COUNT = _BUGDB_PARSE_COUNT + 1
-    val content = file_read(db_path)
-    if content == "":
-        return Ok([])
-
-    if uses_split_bug_tables(content):
-        return Ok(parse_split_table_bugs(content))
-
-    val bugdb_opt = load_bug_database(db_path)
-    match bugdb_opt:
-        Some(bugdb):
-            Ok(bugdb.all_bugs())
-        nil:
-            Ok([])
+    match load_bug_database_checked(db_path):
+        case Ok(bugdb): Ok(bugdb.all_bugs())
+        case Err(reason): Err(reason)
 
 fn load_bugs_for_read(db_path: text) -> Result<[Bug], text>:
     if not file_exists(db_path):
@@ -173,33 +100,36 @@ fn load_bugs_for_read(db_path: text) -> Result<[Bug], text>:
     # cached entry look older than the data (a later miss), never newer.
     val size = file_size(db_path)
     val mtime = file_modified_time(db_path)
-    if _BUGDB_CACHE_VALID and _BUGDB_CACHE_PATH == db_path and _BUGDB_CACHE_SIZE == size and _BUGDB_CACHE_MTIME == mtime:
+    val stamp = _shard_dir_stamp(db_path)
+    if _BUGDB_CACHE_VALID and _BUGDB_CACHE_PATH == db_path and _BUGDB_CACHE_SIZE == size and _BUGDB_CACHE_MTIME == mtime and _BUGDB_CACHE_SHARD_DIR_EXISTS == stamp.exists and _BUGDB_CACHE_SHARD_COUNT == stamp.count and _BUGDB_CACHE_SHARD_MTIME == stamp.mtime and _BUGDB_CACHE_SHARD_BYTES == stamp.total_bytes:
         return Ok(_BUGDB_CACHE_BUGS)
 
     val parsed = parse_bugs_uncached(db_path)
     match parsed:
-        Ok(bugs):
-            if mtime != 0:
+        case Ok(bugs):
+            val cacheable = mtime != 0 and (not stamp.exists or stamp.mtime != 0)
+            if cacheable:
                 _BUGDB_CACHE_PATH = db_path
                 _BUGDB_CACHE_SIZE = size
                 _BUGDB_CACHE_MTIME = mtime
+                _BUGDB_CACHE_SHARD_DIR_EXISTS = stamp.exists
+                _BUGDB_CACHE_SHARD_COUNT = stamp.count
+                _BUGDB_CACHE_SHARD_MTIME = stamp.mtime
+                _BUGDB_CACHE_SHARD_BYTES = stamp.total_bytes
                 _BUGDB_CACHE_BUGS = bugs
                 _BUGDB_CACHE_VALID = true
             else:
                 bugdb_cache_invalidate()
-        Err(_):
+        case Err(_):
             bugdb_cache_invalidate()
     parsed
 
-fn open_or_create_bug_database(db_path: text) -> BugDatabase:
-    if file_exists(db_path):
-        val existing = load_bug_database(db_path)
-        match existing:
-            Some(db):
-                return db
-            nil:
-                pass_do_nothing("bug database load failed; creating a new database")
-    create_bug_database(db_path)
+# Fail closed if the database file or shard directory exists but cannot be loaded.
+fn open_or_create_bug_database_checked(db_path: text) -> Result<BugDatabase, text>:
+    val sdir = bug_shard_dir(db_path)
+    if file_exists(db_path) or is_dir(sdir):
+        return load_bug_database_checked(db_path)
+    Ok(create_bug_database(db_path))
 
 # Get all bugs from database
 fn get_all_bugs(db_path: String) -> String:
@@ -221,7 +151,7 @@ fn get_critical_bugs(db_path: String) -> String:
             val critical = bugs.filter(_1.severity == BugSeverity.P0 or _1.severity == BugSeverity.P1)
             bugs_to_json(critical)
 
-# Get bug statistics
+# Get bug statistics (open-only severity counts; Wontfix excluded from fixed)
 fn get_bug_stats(db_path: String) -> String:
     match load_bugs_for_read(db_path):
         case Err(message): error_json(message)
@@ -236,15 +166,14 @@ fn get_bug_stats(db_path: String) -> String:
             for bug in bugs:
                 if is_open_bug_status(bug.status):
                     open = open + 1
+                    if bug.severity == BugSeverity.P0:
+                        p0 = p0 + 1
+                    elif bug.severity == BugSeverity.P1:
+                        p1 = p1 + 1
+                    elif bug.severity == BugSeverity.Important:
+                        important = important + 1
                 elif is_fixed_bug_status(bug.status):
                     fixed = fixed + 1
-
-                if bug.severity == BugSeverity.P0:
-                    p0 = p0 + 1
-                elif bug.severity == BugSeverity.P1:
-                    p1 = p1 + 1
-                elif bug.severity == BugSeverity.Important:
-                    important = important + 1
 
             val health = if p0 > 0:
                 "critical"
@@ -271,7 +200,9 @@ fn get_bug_by_id(db_path: text, bug_id: String) -> String:
 
 # Add a new bug from JSON
 fn add_bug_from_json(db_path: text, json: String) -> String:
-    var bugdb = open_or_create_bug_database(db_path)
+    var bugdb = match open_or_create_bug_database_checked(db_path):
+        case Ok(db): db
+        case Err(message): return error_json(message)
 
     val id = extract_json_string(json, "id")
     val severity_str = extract_json_string(json, "severity")
@@ -314,14 +245,51 @@ fn add_bug_from_json(db_path: text, json: String) -> String:
 
     success_json(id)
 
+fn _validate_close_with_gate_v1(bug_id: text, new_status: BugStatus, updated_at: text, reproducer: text, prevention: text) -> text:
+    val disposition = if new_status == BugStatus.Fixed: BugClosureDispositionV1.Fixed else: BugClosureDispositionV1.Closed
+    val snap = SnapshotDigestV1(value: updated_at)
+    val candidate = BugClosureCandidateV1(
+        bug_id: BugIdV1(value: bug_id),
+        disposition: disposition,
+        author: ReviewerIdV1(value: "mcp-bugdb"),
+        head: snap,
+        bug_state: snap,
+        rationale: ClosureRationaleV1(value: ""),
+        reproducer: if reproducer == "": None else: Some(TestCaseIdV1(value: reproducer)),
+        prevention: if prevention == "": None else: Some(TestCaseIdV1(value: prevention)),
+        prevention_exception: None,
+        requirements: []
+    )
+    val policy = BugClosurePolicyV1(required_backends: [], run_evidence: BugRunEvidenceV1.NotObserved)
+    val view = BugTestDbViewV1(
+        head: snap,
+        bug_state: snap,
+        known_bugs: [BugIdV1(value: bug_id)],
+        known_cases: [TestCaseIdV1(value: reproducer), TestCaseIdV1(value: prevention)],
+        known_requirements: [],
+        runs: []
+    )
+    val wr_view = BugWorkaroundViewV1(revision: updated_at, complete: BugWorkaroundCompletenessV1.Complete, links: [])
+    val receipt = bug_closure_evaluate_v1(candidate, BugIdV1(value: bug_id), policy, view, wr_view)
+    if receipt.verdict == BugClosureVerdictV1.Allowed:
+        return ""
+    var codes: [text] = []
+    for f in receipt.findings:
+        codes.push(bug_closure_block_code_v1(f.reason) + " (" + f.proof.value + ")")
+    codes.join(", ")
+
 # Update an existing bug from JSON
 fn update_bug_from_json(db_path: text, bug_id: text, json: String) -> String:
-    var bugdb = open_or_create_bug_database(db_path)
+    if not file_exists(db_path):
+        return error_json("Database not found: {db_path}")
+    var bugdb = match load_bug_database_checked(db_path):
+        case Ok(db): db
+        case Err(message): return error_json(message)
 
     val existing_opt = bugdb.get_bug(bug_id)
     val existing = match existing_opt:
-        Some(bug): bug
-        nil: return error_json("Bug not found: {bug_id}")
+        case Some(bug): bug
+        case None: return error_json("Bug not found: {bug_id}")
 
     val severity_str = extract_json_string(json, "severity")
     val status_str = extract_json_string(json, "status")
@@ -339,6 +307,9 @@ fn update_bug_from_json(db_path: text, bug_id: text, json: String) -> String:
             reproducer != "" and file_exists(reproducer), prevention != "" and file_exists(prevention))
         if gate_error != "":
             return error_json("close rejected: {gate_error}")
+        val v1_error = _validate_close_with_gate_v1(bug_id, new_status, existing.updated_at, reproducer, prevention)
+        if v1_error != "":
+            return error_json("close rejected: {v1_error}")
 
     val updated_bug = Bug(
         id: bug_id,

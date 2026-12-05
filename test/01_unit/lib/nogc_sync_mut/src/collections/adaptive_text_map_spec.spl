@@ -1,5 +1,29 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+"""
+## Purpose and audience
+`AdaptiveTextMap` is a text-keyed map whose physical storage is linear, hash
+or ordered (AVL), chosen per instance by an attribute, a measured workload
+profile, or live collision counters. These scenarios show that every storage
+answers lookups, presence and removal the same way, including an empty stored
+value, and that profile feedback switches only the map it names. Readers are
+standard-library and compiler authors who choose a container algorithm.
+Category: Library.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_text_map_spec.spl
+## Compatibility and limitations
+Interpreter lane. Hash bucket counts are the text map's small default, so two
+short keys can collide on purpose (see the first scenario).
+## Verification guidance and troubleshooting
+A presence mismatch between storages means a storage-specific lookup path
+disagrees with the logical map; compare `contains_key` with `get` for the key.
+## Lifecycle links
+Research: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Architecture: doc/04_architecture/compiler/profile_switchable_container_algorithms.md
+Design: doc/05_design/compiler/profile_switchable_container_algorithms.md
+Requirements: doc/02_requirements/feature/profile_switchable_container_algorithms.md
+"""
+# @req REQ-PSC-001 REQ-PSC-002 REQ-PSC-003
+# @manual_section: Adaptive text map storage
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
@@ -9,18 +33,24 @@ use std.nogc_sync_mut.src.collections.adaptive_text_set.{
 
 describe "AdaptiveTextMap per-container algorithms":
     it "keeps values when current-run hash collisions select ordered storage":
+        # @req REQ-PSC-002
+        step("Start an auto map that promotes to hash after one entry")
         val policy = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
         var map = AdaptiveTextMap.with_profile(policy)
         expect(map.put("alpha", "value")).to_be(true)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        step("Look up a colliding absent key so live collisions select ordered storage")
         # alpha and e share one bucket in the three-bucket text map.
         expect(map.get("e")).to_be_nil()
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        step("Read the stored value back and clear the map")
         expect(map.get("alpha")).to_equal(Some("value"))
         map.clear()
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "preserves payloads when a no-hash profile selects ordered storage":
+        # @req REQ-PSC-003
+        step("Build a site map whose policy forbids hash storage")
         val policy = AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 32, allow_hash: false)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://map/no-hash#stable", target_profile_id: "x86_64-v3",
@@ -29,13 +59,17 @@ describe "AdaptiveTextMap per-container algorithms":
         )
         var map = AdaptiveTextMap.with_site_and_target(policy, prior.site_id, prior.target_profile_id)
         expect(map.put("alpha", "value")).to_be(true)
+        step("Apply a hot measured profile for the same site")
         expect(map.apply_workload_profile(prior)).to_be(true)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        step("Read the payload back and clear the map")
         expect(map.get("alpha")).to_equal(Some("value"))
         map.clear()
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "keeps map payloads when measured collisions select ordered auto storage":
+        # @req REQ-PSC-003
+        step("Apply a profile whose hash collision rate is high")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         val prior = AdaptiveSetWorkloadProfile(
             site_id: "ast://map/collision#stable", target_profile_id: "x86_64-v3",
@@ -50,12 +84,15 @@ describe "AdaptiveTextMap per-container algorithms":
         expect(map.get("alpha")).to_equal(Some("value"))
         map.clear()
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        step("Show that a forced linear attribute ignores the same profile")
         var forced = AdaptiveTextMap.with_attribute(
             policy, prior.site_id, prior.target_profile_id, AdaptiveSetAttribute.Linear)
         expect(forced.apply_workload_profile(prior)).to_be(false)
         expect(forced.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "rejects impossible single-sample workload feedback":
+        # @req REQ-PSC-003
+        step("Offer a single sample whose hits and misses exceed its lookups")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
         var map = AdaptiveTextMap.with_site_and_target(policy, "ast://map/invalid#stable", "x86_64-v3")
         val invalid = AdaptiveSetWorkloadProfile(
@@ -63,10 +100,13 @@ describe "AdaptiveTextMap per-container algorithms":
             sample_count: 1, size_p95: 64, lookup_count_p95: 100,
             hit_count_p95: 80, miss_count_p95: 10
         )
+        step("Check that the map keeps its linear storage")
         expect(map.apply_workload_profile(invalid)).to_be(false)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "changes only one map and preserves values through three representations":
+        # @req REQ-PSC-001
+        step("Grow one of two maps past its linear limit")
         val policy = AdaptiveSetProfile(
             linear_size_limit: 2, lookup_promotion_count: 100, allow_hash: true
         )
@@ -79,6 +119,7 @@ describe "AdaptiveTextMap per-container algorithms":
         expect(selected.put("z", "last")).to_be(true)
         expect(selected.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+        step("Force ordered storage and update, remove and list keys")
         selected.set_attribute(AdaptiveSetAttribute.Ordered)
         expect(selected.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(selected.put("q", "successor")).to_be(true)
@@ -86,29 +127,72 @@ describe "AdaptiveTextMap per-container algorithms":
         expect(selected.remove("m") ?? "").to_equal("middle")
         expect(selected.get("q") ?? "").to_equal("updated")
         expect(selected.keys()).to_equal(["a", "q", "z"])
+        step("Force linear storage and read both maps back")
         selected.set_attribute(AdaptiveSetAttribute.Linear)
         expect(selected.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         expect(selected.get("a") ?? "").to_equal("first")
         expect(other.get("m") ?? "").to_equal("other")
 
     it "distinguishes an empty stored value from an absent key":
+        # @req REQ-PSC-002
+        step("Store an empty text value")
         var map = AdaptiveTextMap.new()
         expect(map.put("empty", "")).to_be(true)
+        step("Check that the empty value is present, readable and removable")
         expect(map.contains_key("empty")).to_be(true)
         expect(map.get("empty") ?? "missing").to_equal("")
         expect(map.remove("empty") ?? "missing").to_equal("")
         expect(map.contains_key("empty")).to_be(false)
-        expect(map.len()).to_equal(0)
+        expect(map.len()).to_equal(0)  # oracle: the only key was removed
+
+    it "answers presence and removal the same way in every storage and capture mode":
+        # @req REQ-PSC-002
+        val policy = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
+        val attributes = [AdaptiveSetAttribute.Linear, AdaptiveSetAttribute.Hash, AdaptiveSetAttribute.Ordered]
+        val algorithms = [AdaptiveSetAlgorithm.Linear, AdaptiveSetAlgorithm.Hash, AdaptiveSetAlgorithm.Ordered]
+        step("For each forced storage, with and without a capture site, store a value and an empty value")
+        var index = 0
+        while index < attributes.len():
+            for site in ["", "ast://map/presence#stable"]:
+                var map = AdaptiveTextMap.with_attribute(policy, site, "x86_64-v3", attributes[index])
+                expect(map.selected_algorithm()).to_equal(algorithms[index])
+                expect(map.put("a", "first")).to_be(true)
+                expect(map.put("b", "")).to_be(true)
+                step("Check presence of both keys and absence of a third")
+                expect(map.contains_key("a")).to_be(true)
+                expect(map.contains_key("b")).to_be(true)
+                expect(map.contains_key("zz")).to_be(false)
+                expect(map.get("zz").is_none()).to_be(true)
+                step("Remove an absent key, then both stored keys")
+                expect(map.remove("zz").is_none()).to_be(true)
+                expect(map.len()).to_equal(2)  # oracle: "a" and "b" stored; removing an absent key changes nothing
+                expect(map.remove("a") ?? "missing").to_equal("first")
+                expect(map.get("b") ?? "missing").to_equal("")
+                expect(map.remove("b") ?? "missing").to_equal("")
+                expect(map.len()).to_equal(0)  # oracle: both stored keys were removed
+                expect(map.observation().hits).to_equal(3)  # oracle: contains a, contains b, get b
+                expect(map.observation().misses).to_equal(2)  # oracle: contains zz, get zz
+                expect(map.selected_algorithm()).to_equal(algorithms[index])
+            index = index + 1
+        step("Read through an auto map that promoted itself to hash storage")
+        var auto_map = AdaptiveTextMap.with_profile(policy)
+        expect(auto_map.put("alpha", "value")).to_be(true)
+        expect(auto_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(auto_map.contains_key("alpha")).to_be(true)
+        expect(auto_map.get("alpha") ?? "missing").to_equal("value")
 
     it "returns the same sorted entry snapshot from each physical map":
+        # @req REQ-PSC-002
+        step("Insert three keys out of order")
         var map = AdaptiveTextMap.new()
         map.put("z", "last")
         map.put("a", "first")
         map.put("m", "middle")
+        step("Read the entry snapshot under each forced storage")
         for attribute in [AdaptiveSetAttribute.Linear, AdaptiveSetAttribute.Hash, AdaptiveSetAttribute.Ordered]:
             map.set_attribute(attribute)
             val entries = map.entries()
-            expect(entries.len()).to_equal(3)
+            expect(entries.len()).to_equal(3)  # oracle: three keys were inserted
             expect(entries[0].key).to_equal("a")
             expect(entries[0].value).to_equal("first")
             expect(entries[1].key).to_equal("m")
@@ -117,6 +201,8 @@ describe "AdaptiveTextMap per-container algorithms":
             expect(entries[2].value).to_equal("last")
 
     it "applies matching prior load to automatic storage before the first insertion":
+        # @req REQ-PSC-003
+        step("Apply a hot prior to an empty site map")
         val policy = AdaptiveSetProfile(
             linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true
         )
@@ -130,15 +216,18 @@ describe "AdaptiveTextMap per-container algorithms":
         )
         expect(map.apply_workload_profile(prior)).to_be(true)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        step("Insert, clear and read the observation counters")
         expect(map.put("key", "value")).to_be(true)
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
-        expect(map.observation().lookups).to_equal(0)
+        expect(map.observation().lookups).to_equal(0)  # oracle: no lookup was made
         map.clear()
-        expect(map.len()).to_equal(0)
+        expect(map.len()).to_equal(0)  # oracle: clear empties the map
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
-        expect(map.observation().peak_size).to_equal(1)
+        expect(map.observation().peak_size).to_equal(1)  # oracle: one key was inserted before clear
 
     it "keeps an explicit linear map when prior load is hot":
+        # @req REQ-PSC-001
+        step("Force linear storage on a site map")
         val policy = AdaptiveSetProfile(
             linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true
         )
@@ -151,6 +240,7 @@ describe "AdaptiveTextMap per-container algorithms":
             sample_count: 1, size_p95: 100, lookup_count_p95: 500,
             hit_count_p95: 250, miss_count_p95: 250
         )
+        step("Offer a hot profile and insert a key")
         expect(map.apply_workload_profile(prior)).to_be(false)
         map.put("key", "value")
         expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)

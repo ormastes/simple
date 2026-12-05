@@ -1,0 +1,92 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, web, rendering, engine2d, vulkan, cuda, gpu_offload
+"""Simple Web per-frame perf: software vs GPU lanes, ratcheted.
+
+Renders one fixed HTML page (headings, text, a styled box list, a button)
+through `simple_web_render_html_to_readback_with_engine2d_backend` on each
+lane. For every GPU lane the host can run it asserts
+
+- device provenance and pixel parity: `device_readback`, 0 px vs software,
+  on every steady-state frame;
+- perf: the steady-state per-frame median (layout + draw + readback) as
+  permille of the software median, measured in this process, must not
+  exceed the committed ratchet `web_<lane>_permille` in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+
+Frame 1 is printed but not ratcheted (the first Vulkan web frame of a process
+is a known `cpu_mirror`, see the wave-3 todo). A lane the host cannot run prints
+`not exercised`; a missing budget row fails closed.
+
+Run: `bin/simple test test/05_perf/browser/gpu_offload_web_perf_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_verdict, gpu_perf_engine
+}
+
+val PAGE_W: i32 = 320
+val PAGE_H: i32 = 200
+val STEADY_FRAMES: i64 = 3
+
+fn page_html() -> text:
+    "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+        "<h1 style=\"color:#1d4ed8\">GPU offload</h1>" +
+        "<p>Software and device lanes render the same page.</p>" +
+        "<div style=\"background:#10b981;width:120px;height:24px;border-radius:6px\"></div>" +
+        "<ul><li>alpha</li><li>beta</li></ul>" +
+        "<button>Apply</button></body></html>"
+
+describe "Simple Web per-frame perf, software vs GPU lanes":
+    it "keeps each GPU lane at software parity and within its per-frame ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        val html = page_html()
+        step("Software lane: one warm frame, then the steady-state median")
+        val oracle = simple_web_render_html_to_readback_with_engine2d_backend(
+            html, PAGE_W, PAGE_H, "software")
+        expect(oracle.pixels.len()).to_equal((PAGE_W * PAGE_H).to_i64())
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            val _f = simple_web_render_html_to_readback_with_engine2d_backend(
+                html, PAGE_W, PAGE_H, "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            i = i + 1
+        val sw_us = gpu_perf_median(sw_samples)
+        for lane in ["vulkan", "cuda", "cuda_vulkan", "directx"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] web {lane}: not exercised (probe not initialized)"
+            else:
+                step("GPU lane: first frame, then the steady-state median")
+                val t1 = gpu_perf_now_us()
+                val _first = simple_web_render_html_to_readback_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, lane)
+                val first_us = gpu_perf_now_us() - t1
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    val t2 = gpu_perf_now_us()
+                    val rb = simple_web_render_html_to_readback_with_engine2d_backend(
+                        html, PAGE_W, PAGE_H, lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(rb.source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] web {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} mismatches={mismatches}"
+                expect(mismatches).to_equal(0)
+                val verdict = gpu_perf_verdict("web_" + lane + "_permille", permille)
+                if lane == "directx" and verdict.starts_with("budget-missing:"):
+                    print "[perf] web directx: provisional (no ratchet row yet: {verdict})"
+                else:
+                    expect(verdict).to_equal("")

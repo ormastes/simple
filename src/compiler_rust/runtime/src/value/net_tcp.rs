@@ -48,7 +48,7 @@ pub extern "C" fn rt_io_tcp_listen(handle: i64, backlog: i64) -> bool {
             match socket.listen(backlog_i32) {
                 Ok(()) => {
                     let listener: TcpListener = socket.into();
-                    registry.insert(handle, SocketEntry::TcpListener(listener));
+                    registry.insert(handle, SocketEntry::TcpListener(Arc::new(listener)));
                     true
                 }
                 Err(_) => false,
@@ -135,20 +135,13 @@ pub unsafe extern "C" fn native_tcp_bind(addr_ptr: i64, addr_len: i64) -> (i64, 
 /// Returns (stream_handle, peer_addr_ptr, error_code)
 #[no_mangle]
 pub extern "C" fn native_tcp_accept(handle: i64) -> (i64, i64, i64) {
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let entry = match registry.get(&handle) {
-        Some(e) => e,
-        None => return (0, 0, NetError::InvalidHandle as i64),
-    };
-
-    let listener = match entry {
-        SocketEntry::TcpListener(l) => l,
-        _ => return (0, 0, NetError::InvalidHandle as i64),
+    // Blocking accept runs on a cloned Arc, never under SOCKET_REGISTRY.
+    let Some(listener) = socket_arc!(handle, TcpListener) else {
+        return (0, 0, NetError::InvalidHandle as i64);
     };
 
     match listener.accept() {
         Ok((stream, peer_addr)) => {
-            drop(registry); // Release lock before registering
             let stream_handle = register_tcp_stream(stream);
             let addr_ptr = addr_to_string_ptr(&peer_addr);
             (stream_handle, addr_ptr, NetError::Success as i64)
@@ -554,7 +547,7 @@ pub extern "C" fn rt_io_tcp_read_exact_len(handle: i64, size: i64) -> i64 {
     offset as i64
 }
 
-fn read_line_chunked(stream: &mut TcpStream, bytes: Option<&mut Vec<u8>>) -> Result<i64, std::io::Error> {
+fn read_line_chunked(mut stream: &TcpStream, bytes: Option<&mut Vec<u8>>) -> Result<i64, std::io::Error> {
     let mut bytes = bytes;
     let mut total = 0i64;
     let mut chunk = [0u8; 1024];
@@ -661,6 +654,50 @@ pub extern "C" fn rt_io_tcp_flush(handle: i64) -> bool {
     native_tcp_flush(handle) == NetError::Success as i64
 }
 
+/// Non-consuming peer probe: 0=Alive 1=Closed 2=DataPending 3=Unsupported.
+/// Never blocks and never consumes bytes. Unix peeks with `MSG_DONTWAIT`, so
+/// the socket's blocking mode is untouched; elsewhere the probe briefly
+/// switches the stream non-blocking and restores the runtime default
+/// (blocking), since std cannot query the previous mode.
+pub fn tcp_probe_peer_stream(stream: &TcpStream) -> i64 {
+    let mut byte = [0u8; 1];
+    #[cfg(unix)]
+    let peeked: std::io::Result<usize> = {
+        use std::os::unix::io::AsRawFd;
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+    };
+    #[cfg(not(unix))]
+    let peeked: std::io::Result<usize> = {
+        if stream.set_nonblocking(true).is_err() {
+            return 3;
+        }
+        let result = stream.peek(&mut byte);
+        if stream.set_nonblocking(false).is_err() {
+            return 3;
+        }
+        result
+    };
+    match peeked {
+        Ok(0) => 1,
+        Ok(_) => 2,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_io_tcp_probe_peer(handle: i64) -> i64 {
+    with_socket!(handle, TcpStream, |_| 3, stream => tcp_probe_peer_stream(stream))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_io_tcp_close(handle: i64) -> bool {
     native_tcp_close(handle) == NetError::Success as i64
@@ -757,5 +794,136 @@ mod tcp_read_contract_tests {
     #[test]
     fn tcp_read_failure_is_nil_not_empty_bytes() {
         assert_eq!(rt_io_tcp_read(-1, 16), crate::value::RuntimeValue::NIL);
+    }
+}
+
+/// Regression tests for the registry-lock-across-blocking-I/O deadlock
+/// (doc/08_tracking/bug/rust_runtime_tcp_socket_registry_lock_held_across_blocking_read_2026-12-01.md).
+/// Every registry-touching call runs on a worker thread; the test thread only
+/// waits with a deadline, so a regression fails instead of hanging the suite.
+#[cfg(test)]
+mod registry_lock_not_held_across_blocking_io_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+    const LET_IT_BLOCK: Duration = Duration::from_millis(200);
+
+    /// Returns (listener_handle, listener_addr).
+    fn listen() -> (i64, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (register_tcp_listener(listener), addr)
+    }
+
+    /// Returns (client_handle, server_handle) of one loopback connection.
+    fn connected_pair() -> (i64, i64) {
+        let (listener, addr) = listen();
+        let client = register_tcp_stream(TcpStream::connect(addr).unwrap());
+        // The peer-address string is a few leaked bytes per test; not read here.
+        let (server, _peer_addr, err) = native_tcp_accept(listener);
+        assert_eq!(err, NetError::Success as i64);
+        close_socket(listener);
+        (client, server)
+    }
+
+    fn spawn_with_result<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+
+    fn write_line(handle: i64, text: &'static str) -> mpsc::Receiver<(i64, i64)> {
+        spawn_with_result(move || unsafe { native_tcp_write(handle, text.as_ptr() as i64, text.len() as i64) })
+    }
+
+    #[test]
+    fn read_line_blocked_does_not_block_peer_write() {
+        let (client, server) = connected_pair();
+        let reader = spawn_with_result(move || {
+            let line = rt_io_tcp_read_line(server);
+            if line.is_nil() { -1 } else { crate::value::collections::rt_string_len(line) }
+        });
+        std::thread::sleep(LET_IT_BLOCK);
+        let writer = write_line(client, "hi\n");
+        assert_eq!(writer.recv_timeout(DEADLINE).expect("write blocked behind read_line"), (3, 0));
+        assert_eq!(reader.recv_timeout(DEADLINE).expect("read_line never returned"), 3);
+        close_socket(client);
+        close_socket(server);
+    }
+
+    #[test]
+    fn read_line_blocked_does_not_block_unrelated_socket() {
+        let (client, server) = connected_pair();
+        let (other_client, other_server) = connected_pair();
+        let reader = spawn_with_result(move || rt_io_tcp_drain_line(server));
+        std::thread::sleep(LET_IT_BLOCK);
+        let other = spawn_with_result(move || native_tcp_set_nodelay(other_client, 1));
+        assert_eq!(other.recv_timeout(DEADLINE).expect("unrelated socket op blocked"), 0);
+        let writer = write_line(client, "x\n");
+        assert_eq!(writer.recv_timeout(DEADLINE).unwrap(), (2, 0));
+        assert_eq!(reader.recv_timeout(DEADLINE).unwrap(), 2);
+        for h in [client, server, other_client, other_server] {
+            close_socket(h);
+        }
+    }
+
+    #[test]
+    fn blocked_accept_does_not_block_other_sockets() {
+        let (listener, addr) = listen();
+        let (client, server) = connected_pair();
+        let acceptor = spawn_with_result(move || native_tcp_accept(listener).0);
+        std::thread::sleep(LET_IT_BLOCK);
+        let writer = write_line(client, "y\n");
+        assert_eq!(writer.recv_timeout(DEADLINE).expect("write blocked behind accept"), (2, 0));
+        let peer = TcpStream::connect(addr).unwrap();
+        let accepted = acceptor.recv_timeout(DEADLINE).expect("accept never returned");
+        assert!(accepted > 0);
+        drop(peer);
+        for h in [listener, client, server, accepted] {
+            close_socket(h);
+        }
+    }
+
+    #[test]
+    fn blocked_udp_recv_does_not_block_sender() {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a_addr = a.local_addr().unwrap().to_string();
+        let a = register_udp_socket(a);
+        let b = register_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let receiver = spawn_with_result(move || {
+            let mut buf = [0u8; 16];
+            unsafe { native_udp_recv(a, buf.as_mut_ptr() as i64, buf.len() as i64) }
+        });
+        std::thread::sleep(LET_IT_BLOCK);
+        let sender = spawn_with_result(move || unsafe {
+            native_udp_send_to(b, b"ping".as_ptr() as i64, 4, a_addr.as_ptr() as i64, a_addr.len() as i64)
+        });
+        assert_eq!(sender.recv_timeout(DEADLINE).expect("send blocked behind recv"), (4, 0));
+        assert_eq!(receiver.recv_timeout(DEADLINE).expect("recv never returned"), (4, 0));
+        close_socket(a);
+        close_socket(b);
+    }
+
+    #[test]
+    fn close_wakes_a_reader_blocked_on_the_same_socket() {
+        let (client, server) = connected_pair();
+        let reader = spawn_with_result(move || rt_io_tcp_read_line(server).is_nil());
+        std::thread::sleep(LET_IT_BLOCK);
+        let closer = spawn_with_result(move || close_socket(server));
+        assert_eq!(closer.recv_timeout(DEADLINE).expect("close blocked behind read_line"), 0);
+        assert!(reader.recv_timeout(DEADLINE).expect("closed socket left its reader blocked"));
+        close_socket(client);
+    }
+
+    #[test]
+    fn local_addr_of_a_stream_handle_does_not_self_deadlock() {
+        let (client, server) = connected_pair();
+        let result = spawn_with_result(move || rt_io_tcp_local_addr(client).is_nil());
+        assert!(!result.recv_timeout(DEADLINE).expect("rt_io_tcp_local_addr self-deadlocked"));
+        close_socket(client);
+        close_socket(server);
     }
 }

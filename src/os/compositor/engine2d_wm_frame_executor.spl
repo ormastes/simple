@@ -35,17 +35,31 @@ use common.gpu.simpleos_host_gpu_stream_protocol.{
 use common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DRAW_IR_COMMAND_IMAGE,
     DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DrawIrBatch, DrawIrCommand,
-    DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition
+    DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config
 }
 use common.ui.taskbar_model.{TaskbarModel}
-use common.ui.wm_chrome_theme.{active_wm_theme_id, wm_chrome_colors_css_override, wm_chrome_theme}
-use common.ui.window_scene.{SharedWmScene, SharedWmWindow, WmContentFrame, wm_content_frame_web_provenance_valid}
+use common.ui.wm_chrome_theme.{
+    active_wm_theme_id,
+    active_wm_theme_snapshot_unchecked,
+    has_active_wm_theme_snapshot,
+    wm_chrome_colors_css_override,
+    wm_chrome_theme
+}
+use common.ui.window_scene.{
+    SharedWmScene,
+    SharedWmWindow,
+    WM_CHROME_KIND_BORDERLESS,
+    WmContentFrame,
+    wm_content_frame_web_provenance_valid
+}
 use common.ui.window_scene_draw_ir.{
     shared_wm_content_frame_for_window,
     shared_wm_content_frame_image_uri,
     shared_wm_nested_content_frames,
-    shared_wm_scene_draw_ir_composition_with_content,
     shared_wm_scene_window_content_rect_with_titlebar
+}
+use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
+    shared_wm_scene_draw_ir_composition_with_content
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
@@ -332,6 +346,65 @@ fn _wm_prune_non_parent_batch_for_rects(batch: DrawIrBatch, rects: [i64]) -> Dra
         kept.push(cmd)
     draw_ir_batch_with_source(batch.batch_id, batch.backend_target, batch.embedding, kept, batch.source)
 
+fn _wm_translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
+    if dx == 0 and dy == 0:
+        return batch
+    val emb = batch.embedding
+    val shifted = draw_ir_embedding_config(
+        emb.surface_id,
+        emb.component_id,
+        emb.x + dx,
+        emb.y + dy,
+        emb.width,
+        emb.height,
+        emb.layer,
+        emb.opacity_milli,
+        emb.clip
+    )
+    draw_ir_batch_with_source(batch.batch_id, batch.backend_target, shifted, batch.commands, batch.source)
+
+fn _wm_translate_rects(rects: [i64], dx: i64, dy: i64) -> [i64]:
+    if dx == 0 and dy == 0:
+        return rects
+    var out: [i64] = []
+    var i: i64 = 0
+    while i + 3 < rects.len():
+        out.push(rects[i] + dx)
+        out.push(rects[i + 1] + dy)
+        out.push(rects[i + 2])
+        out.push(rects[i + 3])
+        i = i + 4
+    out
+
+fn _wm_exec_rect_covered(rx: i32, ry: i32, rw: i32, rh: i32, ox: [i32], oy: [i32], ow: [i32], oh: [i32], start: i32) -> bool:
+    if rw <= 0 or rh <= 0:
+        return true
+    val count = ox.len().to_i32()
+    var i = start
+    while i < count:
+        val cx0 = ox[i]
+        val cy0 = oy[i]
+        val cx1 = cx0 + ow[i]
+        val cy1 = cy0 + oh[i]
+        val rx1 = rx + rw
+        val ry1 = ry + rh
+        val ix0 = if rx > cx0: rx else: cx0
+        val iy0 = if ry > cy0: ry else: cy0
+        val ix1 = if rx1 < cx1: rx1 else: cx1
+        val iy1 = if ry1 < cy1: ry1 else: cy1
+        if ix0 < ix1 and iy0 < iy1:
+            if iy0 > ry and not _wm_exec_rect_covered(rx, ry, rw, iy0 - ry, ox, oy, ow, oh, i + 1):
+                return false
+            if iy1 < ry1 and not _wm_exec_rect_covered(rx, iy1, rw, ry1 - iy1, ox, oy, ow, oh, i + 1):
+                return false
+            if ix0 > rx and not _wm_exec_rect_covered(rx, iy0, ix0 - rx, iy1 - iy0, ox, oy, ow, oh, i + 1):
+                return false
+            if ix1 < rx1 and not _wm_exec_rect_covered(ix1, iy0, rx1 - ix1, iy1 - iy0, ox, oy, ow, oh, i + 1):
+                return false
+            return true
+        i = i + 1
+    false
+
 fn _wm_replay_parent_sampling_composition(
     engine: Engine2D,
     local_composition: DrawIrComposition,
@@ -404,8 +477,33 @@ fn _wm_replay_parent_sampling_composition(
         bi = bi + 1
     if pre_batches.len() == 0:
         return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "missing-backdrop-batches")
+    var bbox_x0: i64 = w64
+    var bbox_y0: i64 = h64
+    var bbox_x1: i64 = 0
+    var bbox_y1: i64 = 0
+    var pbi: i64 = 0
+    while pbi + 3 < padded_rects.len():
+        val prx0 = padded_rects[pbi]
+        val pry0 = padded_rects[pbi + 1]
+        val prx1 = prx0 + padded_rects[pbi + 2]
+        val pry1 = pry0 + padded_rects[pbi + 3]
+        if prx0 < bbox_x0: bbox_x0 = prx0
+        if pry0 < bbox_y0: bbox_y0 = pry0
+        if prx1 > bbox_x1: bbox_x1 = prx1
+        if pry1 > bbox_y1: bbox_y1 = pry1
+        pbi = pbi + 4
+    val bbox_w = bbox_x1 - bbox_x0
+    val bbox_h = bbox_y1 - bbox_y0
+    if bbox_w <= 0 or bbox_h <= 0:
+        return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "empty-padded-bbox")
+    val shift_x = 0 - bbox_x0.to_i32()
+    val shift_y = 0 - bbox_y0.to_i32()
+    val shifted_padded = _wm_translate_rects(padded_rects, 0 - bbox_x0, 0 - bbox_y0)
+    var shifted_pre_batches: [DrawIrBatch] = []
+    for pb in pre_batches:
+        shifted_pre_batches.push(_wm_translate_batch(pb, shift_x, shift_y))
     var scratch = engine
-    match engine.draw_ir_create_offscreen_engine(w64.to_i32(), h64.to_i32()):
+    match engine.draw_ir_create_offscreen_engine(bbox_w.to_i32(), bbox_h.to_i32()):
         Err(reason):
             return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "parent-material-offscreen-unavailable:{reason}")
         Ok(created):
@@ -417,9 +515,9 @@ fn _wm_replay_parent_sampling_composition(
         local_composition.composition_id,
         local_composition.scene_key,
         local_composition.backend_target,
-        pre_batches
+        shifted_pre_batches
     )
-    val pre_out = engine2d_draw_ir_render_composition_damaged_with_images(scratch, pre_comp, images, padded_rects, false)
+    val pre_out = engine2d_draw_ir_render_composition_damaged_with_images(scratch, pre_comp, images, shifted_padded, false)
     scratch = pre_out.engine
     if pre_out.unsupported_kinds != "none" or pre_out.ops_rendered <= 0:
         scratch.shutdown()
@@ -432,10 +530,11 @@ fn _wm_replay_parent_sampling_composition(
         if not _wm_rects_overlap_bounds(padded_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
             bi = bi + 1
             continue
-        val batch_to_run = if _wm_batch_samples_parent(b): b else: _wm_prune_non_parent_batch_for_rects(b, padded_rects)
-        if batch_to_run.commands.len() == 0:
+        val pruned = if _wm_batch_samples_parent(b): b else: _wm_prune_non_parent_batch_for_rects(b, padded_rects)
+        if pruned.commands.len() == 0:
             bi = bi + 1
             continue
+        val batch_to_run = _wm_translate_batch(pruned, shift_x, shift_y)
         val b_res = engine2d_draw_ir_adv_batch_owner_with_images(scratch, batch_to_run, false, images)
         scratch = b_res.engine
         if b_res.result.fallback_required or b_res.result.skipped_command_count != 0 or b_res.result.rendered_command_count <= 0:
@@ -455,7 +554,7 @@ fn _wm_replay_parent_sampling_composition(
         val ry = damage_rects[ri + 1].to_i32()
         val rw = damage_rects[ri + 2].to_i32()
         val rh = damage_rects[ri + 3].to_i32()
-        val patch_rb = scratch.read_pixels_region(rx, ry, rw, rh)
+        val patch_rb = scratch.read_pixels_region(rx - bbox_x0.to_i32(), ry - bbox_y0.to_i32(), rw, rh)
         if patch_rb.pixels.len() != rw.to_i64() * rh.to_i64():
             scratch.shutdown()
             return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "patch-readback-size-mismatch")
@@ -872,18 +971,25 @@ class Engine2dWmFrameExecutor:
         # text boxes are both known: repaint exactly those boxes.
         val clock_changed = clock_label != self.last_successful_clock_label
         # The composition also consumes taskbar_revision, which producers mix
-        # the clock into. A taskbar change is not attributable to any window
-        # extent, so it fails closed to a full repaint (external review F4)
-        # unless the clock-independent layout key proves only the clock moved.
+        # the clock into. When taskbar_key is absent, fail closed to a full
+        # repaint (external review F4). When taskbar_key is known and changed,
+        # damage only the bottom taskbar strip (0, height - 56, width, 56).
+        var taskbar_strip_dirty = false
         if taskbar_revision != self.last_successful_taskbar_revision:
-            if not (clock_changed and taskbar_key != "" and taskbar_key == self.last_successful_taskbar_key):
+            if taskbar_key == "":
                 return engine2d_wm_full_damage_plan(width, height)
+            if not (clock_changed and taskbar_key == self.last_successful_taskbar_key):
+                taskbar_strip_dirty = true
         if clock_changed:
             val old_rects = self.last_successful_clock_rect
             if (clock_rect.len() == 0 or clock_rect.len() % 4 != 0 or
                 old_rects.len() != clock_rect.len()):
                 return engine2d_wm_full_damage_plan(width, height)
         self.damage_tiles.begin_frame()
+        if taskbar_strip_dirty:
+            val strip_h = if height >= 56: 56 else: height
+            val strip_y = height - strip_h
+            self.damage_tiles.mark_rect(0, strip_y, width, strip_h)
         if clock_changed:
             var r: i64 = 0
             while r + 3 < clock_rect.len():
@@ -993,11 +1099,64 @@ class Engine2dWmFrameExecutor:
         # hang cannot be attributed to a callee. One line per window plus four
         # phase markers is negligible beside a 4K repaint.
         val dbg_window_total = scene.windows.len()
+        var can_occlude_titled = true
+        var occluder_corner_inset: i32 = 0
+        if has_active_wm_theme_snapshot():
+            val occ_snap = active_wm_theme_snapshot_unchecked()
+            val occ_mat = occ_snap.material
+            val occ_target = self.local_draw_ir_backend_target
+            val glass_target = (
+                occ_target == "metal" or occ_target == "cpu" or
+                occ_target == "software" or occ_target == "cpu_simd" or
+                occ_target == "vulkan" or occ_target == "cuda" or
+                occ_target == "cuda_vulkan"
+            )
+            if glass_target and (
+                occ_mat.backdrop_blur_px > 0 or
+                ((occ_mat.window_fill_rgba >> 24) & 0xFFu32) != 0xFFu32 or
+                ((occ_mat.active_title_fill_rgba >> 24) & 0xFFu32) != 0xFFu32
+            ):
+                can_occlude_titled = false
+            elif occ_mat.corner_radius_px > 0:
+                occluder_corner_inset = occ_mat.corner_radius_px
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=window-loop-begin windows={dbg_window_total} content_frames={content_frames.len()}")
-        for window in scene.windows:
+        var wi: i64 = 0
+        while wi < dbg_window_total:
+            val window = scene.windows[wi]
             if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=window-begin id={window.window_id}")
             val content = shared_wm_scene_window_content_rect_with_titlebar(window, 28)
             val needs_surface = not window.minimized and content.width > 0 and content.height > 0
+            var occluded = false
+            if needs_surface and dbg_window_total > 1:
+                var ox: [i32] = []
+                var oy: [i32] = []
+                var ow: [i32] = []
+                var oh: [i32] = []
+                var oj: i64 = 0
+                while oj < dbg_window_total:
+                    val upper = scene.windows[oj]
+                    if (oj != wi and not upper.minimized and upper.focused and
+                        upper.z_index > window.z_index and
+                        upper.width > 0 and upper.height > 0):
+                        if upper.chrome_kind == WM_CHROME_KIND_BORDERLESS:
+                            ox.push(upper.x)
+                            oy.push(upper.y)
+                            ow.push(upper.width)
+                            oh.push(upper.height)
+                        elif can_occlude_titled:
+                            val uy = upper.y + occluder_corner_inset
+                            val uh = upper.height - (occluder_corner_inset * 2)
+                            if uh > 0:
+                                ox.push(upper.x)
+                                oy.push(uy)
+                                ow.push(upper.width)
+                                oh.push(uh)
+                    oj = oj + 1
+                if ox.len() > 0:
+                    occluded = _wm_exec_rect_covered(window.x, window.y, window.width + 5, window.height + 6, ox, oy, ow, oh, 0)
+            if occluded:
+                wi = wi + 1
+                continue
             if not needs_surface:
                 # Minimized / zero-content windows carry no content surface; keep
                 # their chrome by leaving them in the scene unchanged.
@@ -1030,6 +1189,7 @@ class Engine2dWmFrameExecutor:
                 if not resolved:
                     degraded_window_count = degraded_window_count + 1
                     _engine2d_wm_log("[wm-frame] window-degraded window_id={window.window_id} reason=unresolved-or-duplicate-content")
+            wi = wi + 1
 
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=window-loop-end images={images.len()} good_windows={good_windows.len()} degraded={degraded_window_count}")
         val renderable_images = expected_images - degraded_window_count

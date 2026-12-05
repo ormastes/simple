@@ -29,7 +29,7 @@ use std.common.database.bug_tokens.{
     BugTokenProvider, BugTokenSource, BugKnowledgeLink, BugTokenUsage,
     bug_token_usage_columns, bug_token_category_to_string,
     bug_token_category_for_path, bug_token_reading_text,
-    bug_token_total, bug_token_reading_known
+    bug_token_total, bug_token_total_four_v1, bug_token_reading_known
 }
 # Removed 'use app.io' - it shadows core.spl's local function declarations
 # and causes scope resolution failures in bootstrap runtime
@@ -40,7 +40,7 @@ export use std.common.database.bug_tokens.{
     BugTokenProvider, BugTokenSource, BugKnowledgeLink, BugTokenUsage,
     bug_token_usage_columns, bug_token_category_to_string,
     bug_token_category_for_path, bug_token_reading_text,
-    bug_token_total, bug_token_reading_known
+    bug_token_total, bug_token_total_four_v1, bug_token_reading_known
 }
 export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
 export load_bug_database, load_bug_database_checked
@@ -567,14 +567,18 @@ class BugDatabase:
         for field in [usage.provider.value, usage.source.value, knowledge_text, usage.recorded_at]:
             if field == "" or not _bug_append_field_safe(field):
                 return false
-        val readings = [usage.input, usage.output, usage.cache_read, usage.cache_create]
         var known = 0
-        for reading in readings:
-            if bug_token_reading_known(reading):
-                known = known + 1
-        if known != 0 and known != readings.len() and not usage.knowledge.?:
+        if bug_token_reading_known(usage.input):
+            known = known + 1
+        if bug_token_reading_known(usage.output):
+            known = known + 1
+        if bug_token_reading_known(usage.cache_read):
+            known = known + 1
+        if bug_token_reading_known(usage.cache_create):
+            known = known + 1
+        if known != 0 and known != 4 and not usage.knowledge.?:
             return false
-        val total = match bug_token_total(readings):
+        val total = match bug_token_total_four_v1(usage.input, usage.output, usage.cache_read, usage.cache_create):
             case Ok(value): value
             case Err(_reason): return false
 
@@ -843,25 +847,24 @@ class BugDatabase:
         val bugs = self.all_bugs()
         val total = bugs.len()
 
-        # Single pass to count all categories
+        # Single pass to count all categories (open-only severity counts; Wontfix excluded from fixed)
         var open = 0
         var fixed = 0
         var p0 = 0
         var p1 = 0
         var important = 0
         for b in bugs:
-            # Count by status
-            if b.status == BugStatus.Open or b.status == BugStatus.Investigating or b.status == BugStatus.Confirmed:
+            val is_open = b.status == BugStatus.Open or b.status == BugStatus.Investigating or b.status == BugStatus.Confirmed
+            if is_open:
                 open = open + 1
-            else:
+                if b.severity == BugSeverity.P0:
+                    p0 = p0 + 1
+                elif b.severity == BugSeverity.P1:
+                    p1 = p1 + 1
+                elif b.severity == BugSeverity.Important:
+                    important = important + 1
+            elif b.status == BugStatus.Fixed or b.status == BugStatus.Closed:
                 fixed = fixed + 1
-            # Count by severity
-            if b.severity == BugSeverity.P0:
-                p0 = p0 + 1
-            elif b.severity == BugSeverity.P1:
-                p1 = p1 + 1
-            elif b.severity == BugSeverity.Important:
-                important = important + 1
 
         val health = if p0 > 0:
             "critical"

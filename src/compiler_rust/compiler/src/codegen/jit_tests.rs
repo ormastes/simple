@@ -709,3 +709,183 @@ fn caller() -> i64:
     let status = unsafe { jit.call_i64_void("caller").expect("execute caller in JIT") };
     assert_eq!(status, -1, "negative timeout_ms must return early with exit code -1");
 }
+
+/// Lenient HIR lowering, the mode `simple run` uses: memory-safety findings
+/// such as `var` over a shared type are warnings, not errors.
+fn jit_compile_lenient(source: &str) -> JitResult<JitCompiler> {
+    let ast = Parser::new(source).parse().expect("parse failed");
+    let hir_module = hir::lower_lenient(&ast).expect("hir lower failed");
+    let mir_module = lower_to_mir(&hir_module).expect("mir lower failed");
+    let mut jit = JitCompiler::new()?;
+    jit.compile_module(&mir_module)?;
+    Ok(jit)
+}
+
+/// `if x.is_none(): return` narrows `x` to its payload for the rest of the
+/// block. The JIT used to keep the Option word, so passing `x` to a
+/// struct/trait parameter read the Some box (`b.id` gave 1 for 42) and trait
+/// dispatch missed the vtable (exit 70).
+const GUARD_NARROW_SOURCE: &str = "trait Backend:\n    fn code() -> i64\n\nstruct Soft:\n    id: i64\n\nimpl Backend for Soft:\n    fn code() -> i64:\n        self.id + 1000\n\nclass Sink:\n    var backend: Backend\n\nstruct Holder:\n    active: Soft?\n\nfn take(b: Soft) -> i64:\n    b.id\n\nfn dispatch(b: Backend) -> i64:\n    b.code()\n\nfn via_param(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    take(o)\n\nfn via_var(h: Holder) -> i64:\n    val active = h.active\n    if active.is_none():\n        return -1\n    var parent = active\n    val s = Sink(backend: parent)\n    s.backend = parent\n    dispatch(parent) + s.backend.code()\n\nfn via_not_exists(o: Soft?) -> i64:\n    if not o.?:\n        return -1\n    dispatch(o)\n\nfn keeps_option_queries(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    var n = 0\n    if o.is_some():\n        n = n + 1\n    if o.is_none():\n        n = n + 100\n    n + o.unwrap().id + (o ?? Soft(id: 5)).id\n\nfn unguarded(o: Soft?) -> i64:\n    if o.is_none():\n        print \"absent\"\n    0\n\nfn p1() -> i64:\n    via_param(Some(Soft(id: 42)))\n\nfn p2() -> i64:\n    via_param(None)\n\nfn p3() -> i64:\n    via_var(Holder(active: Some(Soft(id: 42))))\n\nfn p4() -> i64:\n    via_var(Holder(active: None))\n\nfn p5() -> i64:\n    via_not_exists(Some(Soft(id: 7)))\n\nfn p6() -> i64:\n    keeps_option_queries(Some(Soft(id: 42)))\n\nfn p7() -> i64:\n    unguarded(Some(Soft(id: 42)))\n";
+
+#[test]
+fn early_return_is_none_guard_narrows_option_local_for_struct_and_trait_slots() {
+    let jit = jit_compile_lenient(GUARD_NARROW_SOURCE).expect("guard-narrow fixture compiles in JIT");
+    let run = |name: &str| unsafe { jit.call_i64_void(name).expect("execute in JIT") };
+    assert_eq!(run("p1"), 42, "narrowed param passed to a struct param keeps its payload");
+    assert_eq!(run("p2"), -1, "the guard still returns on None");
+    assert_eq!(run("p3"), 2084, "narrowed var flows into trait field and trait param");
+    assert_eq!(run("p4"), -1);
+    assert_eq!(run("p5"), 1007, "`if not o.?: return` narrows like `is_none()`");
+    assert_eq!(run("p6"), 1 + 42 + 42, "Option queries on the narrowed name keep their meaning");
+    assert_eq!(run("p7"), 0, "a non-diverging guard does not narrow");
+}
+
+#[test]
+fn test_jit_class_array_field_store_across_me_method() {
+    let source = r#"
+struct Vec3:
+    x: i64
+    y: i64
+    z: i64
+
+class Node3D:
+    id: i64
+    position: Vec3
+
+class NodeStore3D:
+    nodes: [Node3D?]
+    generations: [i64]
+
+    static fn create() -> NodeStore3D:
+        NodeStore3D(nodes: [], generations: [])
+
+    me create_node() -> i64:
+        val idx = self.nodes.len()
+        self.nodes.push(Node3D(id: idx, position: Vec3(x: 0, y: 0, z: 0)))
+        self.generations.push(1)
+        idx
+
+    fn get_node(idx: i64) -> Node3D?:
+        if idx < 0 or idx >= self.nodes.len():
+            return None
+        self.nodes[idx]
+
+    me set_position(idx: i64, pos: Vec3) -> bool:
+        val maybe_node = self.get_node(idx)
+        if maybe_node == nil:
+            return false
+        if val Some(node) = maybe_node:
+            val updated = Node3D(id: node.id, position: pos)
+            self.nodes[idx] = updated
+            return true
+        false
+
+fn probe() -> i64:
+    var store = NodeStore3D.create()
+    val idx = store.create_node()
+    val x0 = match store.get_node(idx):
+        case Some(node): node.position.x
+        case None: -99
+    val ok = store.set_position(idx, Vec3(x: 42, y: 7, z: 9))
+    if not ok or x0 != 0:
+        return -1
+    val n = store.nodes[idx]
+    val x1 = if val Some(node) = n:
+        node.position.x
+    else:
+        -2
+    val x2 = match store.get_node(idx):
+        case Some(node): node.position.x
+        case None: -3
+    if x1 != 42:
+        return -4
+    x2
+"#;
+    let jit = jit_compile(source).expect("compile NodeStore3D fixture");
+    let x = unsafe { jit.call_i64_void("probe").expect("run NodeStore3D probe") };
+    assert_eq!(x, 42, "NodeStore3D.set_position write must be visible across method call");
+}
+
+#[test]
+fn test_jit_list_index_assignment_untyped_param() {
+    let source = r#"
+fn mutate(mut s: any) -> any:
+    s[2] = s[0] ^ s[1]
+    s
+
+fn probe() -> i64:
+    var s = [3, 5, 0]
+    val out = mutate(s)
+    val direct = out[2]
+    val got = match out.get(2):
+        case Some(v): v
+        case None: -1
+    direct * 100 + got
+"#;
+    let jit = jit_compile(source).expect("compile untyped list index assignment");
+    let v = unsafe { jit.call_i64_void("probe").expect("run untyped list index assignment") };
+    assert_eq!(v, 606, "3 ^ 5 == 6 via both out[2] and out.get(2) Option unwrap");
+}
+
+#[test]
+fn test_jit_text_to_bytes_elements() {
+    let source = r#"
+fn probe() -> i64:
+    val s = "abc"
+    val b = s.to_bytes()
+    b[0] * 10000 + b[1] * 100 + b[2]
+"#;
+    let jit = jit_compile(source).expect("compile text.to_bytes fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("run text.to_bytes") };
+    assert_eq!(v, 97 * 10000 + 98 * 100 + 99);
+}
+
+#[test]
+fn test_jit_f64_option_some_print_sink_and_user_none_arm() {
+    let source = r#"
+enum Q:
+    Val(v: i64)
+    None
+
+fn classify(q: Q?) -> i64:
+    match q:
+        case None: 10
+        case Some(_): 20
+
+fn probe() -> i64:
+    val a: Q? = Q.None
+    val b: Q? = Some(Q.Val(7))
+    val o: f64? = Some(1.5)
+    val s = "{o}"
+    if s.contains("1.5"):
+        return classify(a) * 100 + classify(b)
+    -1
+"#;
+    let jit = jit_compile(source).expect("compile f64 option print & user None arm");
+    let v = unsafe { jit.call_i64_void("probe").expect("run f64 option & user None arm") };
+    assert_eq!(v, 1020);
+}
+
+/// Shapes the guard narrowing must leave alone (the tail still needs the
+/// Option view, or the guard does not prove presence) and the loop guards it
+/// must handle. Each used to lower with narrowing off; a wrong narrowing
+/// fails HIR lowering with SPL-PAT-001 ("found struct Soft").
+const GUARD_NARROW_NEGATIVE_SOURCE: &str = "struct Soft:\n    id: i64\n\nfn take(b: Soft) -> i64:\n    b.id\n\nfn alias_is_some(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    val a = o\n    val b = a\n    if b.is_some():\n        return 42\n    0\n\nfn alias_match(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    val a = o\n    match a:\n        Some(s): s.id\n        nil: 0\n\nfn alias_if_val(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    val a = o\n    if val Some(s) = a:\n        return s.id\n    0\n\nfn after_assert(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    assert o.is_some()\n    42\n\nfn after_defer(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    defer:\n        print o.is_some()\n    42\n\nfn else_guard(o: Soft?) -> i64:\n    var n = 0\n    if o.is_none():\n        return -1\n    else:\n        n = 1\n    if o.is_some():\n        n = n + 41\n    n\n\nfn elif_guard(o: Soft?, flag: bool) -> i64:\n    if o.is_none():\n        return -1\n    elif flag:\n        print \"flag\"\n    if o.is_some():\n        return 42\n    0\n\nfn match_after_guard(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    match o:\n        Some(s): s.id\n        nil: 0\n\nfn if_val_after_guard(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    if val s = o:\n        return s.id\n    0\n\nfn continue_guard(xs: [Soft?]) -> i64:\n    var total = 0\n    for x in xs:\n        if x.is_none():\n            continue\n        total = total + take(x)\n    total\n\nfn break_guard(xs: [Soft?]) -> i64:\n    var total = 0\n    for x in xs:\n        if x.is_none():\n            break\n        total = total + take(x)\n    total\n\nfn reassigned_after_guard(start: Soft?) -> i64:\n    var o = start\n    if o.is_none():\n        return -1\n    o = None\n    if o.is_none():\n        return 42\n    0\n\nfn s42() -> Soft?:\n    Some(Soft(id: 42))\n\nfn list() -> [Soft?]:\n    [Some(Soft(id: 1)), Some(Soft(id: 2)), None, Some(Soft(id: 4))]\n\nfn n1() -> i64:\n    alias_is_some(s42())\n\nfn n2() -> i64:\n    alias_match(s42())\n\nfn n3() -> i64:\n    alias_if_val(s42())\n\nfn n4() -> i64:\n    after_assert(s42())\n\nfn n5() -> i64:\n    after_defer(s42())\n\nfn n6() -> i64:\n    else_guard(s42())\n\nfn n7() -> i64:\n    elif_guard(s42(), false)\n\nfn n8() -> i64:\n    match_after_guard(s42())\n\nfn n9() -> i64:\n    if_val_after_guard(s42())\n\nfn n10() -> i64:\n    continue_guard(list())\n\nfn n11() -> i64:\n    break_guard(list())\n\nfn n12() -> i64:\n    reassigned_after_guard(s42())\n";
+
+#[test]
+fn absence_guard_narrowing_keeps_option_view_for_aliases_statements_and_non_diverging_guards() {
+    let jit = jit_compile_lenient(GUARD_NARROW_NEGATIVE_SOURCE).expect("negative guard-narrow fixture compiles in JIT");
+    let run = |name: &str| unsafe { jit.call_i64_void(name).expect("execute in JIT") };
+    assert_eq!(run("n1"), 42, "alias chain `val a = o; val b = a` keeps `b.is_some()`");
+    assert_eq!(run("n2"), 42, "`match` on an alias keeps the Option view");
+    assert_eq!(run("n3"), 42, "`if val Some(s) = alias` keeps the Option view");
+    assert_eq!(run("n4"), 42, "`assert o.is_some()` is walked");
+    assert_eq!(run("n5"), 42, "a `defer` block is walked");
+    assert_eq!(run("n6"), 42, "a guard with `else` does not narrow");
+    assert_eq!(run("n7"), 42, "a guard with `elif` does not narrow");
+    assert_eq!(run("n8"), 42, "`match o` after the guard keeps the Option view");
+    assert_eq!(run("n9"), 42, "`if val s = o` after the guard keeps the Option view");
+    assert_eq!(run("n10"), 7, "`continue` guard narrows the loop binding");
+    assert_eq!(run("n11"), 3, "`break` guard narrows the loop binding");
+    assert_eq!(run("n12"), 42, "reassignment after the guard keeps the Option type");
+}

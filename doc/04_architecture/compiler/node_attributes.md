@@ -171,3 +171,13 @@ observation, cache/LSP integration, actual Simple adoption and off/on evidence.
 The [delivery/test plan](../../03_plan/sys_test/node_attributes.md) separates these
 gates. Reference storage, parser acceptance and authored tests do not prove native
 integration. No production PASS is claimed by this architecture landing.
+
+## Consolidation for release/1.0.0 (2026-11-29)
+
+The [consolidated architecture and detailed design](../../05_design/compiler/node_attributes_master_arch_design_plan_2026-11-29.md)
+extends this architecture with distinct live/revision/frozen capabilities,
+producer-bound async initialization, readiness effects across interfaces, and
+owner-authoritative revision publication. Reuse `compiler.common.data` V2;
+its frozen V1 projection alone does not establish these new semantics.
+The [execution plan](../../03_plan/compiler/data/node_attributes_release_bootstrap_2026-11-29.md)
+retains implementation and bootstrap qualification gaps explicitly.

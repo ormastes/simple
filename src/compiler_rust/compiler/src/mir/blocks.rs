@@ -63,6 +63,17 @@ impl Terminator {
         }
     }
 
+    /// Visit every register used by this terminator without allocating.
+    #[inline]
+    pub fn for_each_use(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            Terminator::Return(Some(v)) => f(*v),
+            Terminator::Branch { cond, .. } => f(*cond),
+            Terminator::Switch { discriminant, .. } => f(*discriminant),
+            Terminator::Return(None) | Terminator::Jump(_) | Terminator::Unreachable => {}
+        }
+    }
+
     /// Get all successor block IDs
     pub fn successors(&self) -> Vec<BlockId> {
         match self {

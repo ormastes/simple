@@ -1,0 +1,86 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_read, file_write, file_write_bytes, dir_create, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.store.{scv_init_repo, scv_current_op, scv_read_workspace_commit}
+use std.scv.working_copy.{scv_snapshot}
+use std.scv.refs.{scv_tag_verify_immutable}
+use app.scv.main.{scv_dispatch_main_args}
+
+fn _main_tmp(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_main_disp_{tag}_{current_time_ms()}"
+    dir_remove_all(root)
+    expect(dir_create(root, true)).to_equal(true)
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+describe "SCV main.spl complete subcommand dispatch":
+    it "dispatches host-capture, host-copy, host-move, and host-delete":
+        val root = _main_tmp("host")
+        expect(file_write_bytes("{root}/src.txt", "hello-host\n".bytes())).to_equal(true)
+        expect(scv_dispatch_main_args(root, ["host-copy", "op-1", "src.txt", "dst.txt"])).to_equal(0)
+        expect(file_read("{root}/dst.txt")).to_equal("hello-host\n")
+        # Capture routes to scv_host_capture_command_v1 (valid + fail-closed error path)
+        expect(scv_dispatch_main_args(root, ["host-capture", "src.txt"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["host-capture", "../outside"])).to_equal(1)
+        # Clobber without --overwrite fails closed (exit 1)
+        expect(scv_dispatch_main_args(root, ["host-copy", "op-2", "src.txt", "dst.txt"])).to_equal(1)
+        expect(scv_dispatch_main_args(root, ["host-move", "op-3", "dst.txt", "moved.txt"])).to_equal(0)
+        expect(file_exists("{root}/dst.txt")).to_equal(false)
+        expect(scv_dispatch_main_args(root, ["host-delete", "op-4", "moved.txt"])).to_equal(0)
+        expect(file_exists("{root}/moved.txt")).to_equal(false)
+        dir_remove_all(root)
+
+    it "dispatches status warm, --cold, and --stats":
+        val root = _main_tmp("status")
+        expect(file_write("{root}/a.txt", "alpha\n")).to_equal(true)
+        expect(scv_snapshot(root).starts_with("snapshot ")).to_equal(true)
+        expect(scv_dispatch_main_args(root, ["status"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["status", "--cold"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["status", "--stats"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["status", "--unknown"])).to_equal(1)
+        dir_remove_all(root)
+
+    it "dispatches restore --preflight, --recover, and --atomic":
+        val root = _main_tmp("restore")
+        expect(file_write("{root}/a.txt", "v1\n")).to_equal(true)
+        expect(scv_snapshot(root).starts_with("snapshot ")).to_equal(true)
+        val op1 = scv_current_op(root)
+        expect(file_write("{root}/a.txt", "v2\n")).to_equal(true)
+        expect(scv_snapshot(root).starts_with("snapshot ")).to_equal(true)
+        expect(scv_dispatch_main_args(root, ["restore", "--preflight", op1])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["restore", "--recover"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["restore", "--atomic", op1])).to_equal(0)
+        expect(file_read("{root}/a.txt")).to_equal("v1\n")
+        dir_remove_all(root)
+
+    it "dispatches tag-set, tag-verify, and tag verify":
+        val root = _main_tmp("tag")
+        expect(file_write("{root}/a.txt", "t1\n")).to_equal(true)
+        expect(scv_snapshot(root).starts_with("snapshot ")).to_equal(true)
+        val c1 = scv_read_workspace_commit(root)
+        expect(scv_dispatch_main_args(root, ["tag-set", "v1.0.0", c1])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["tag-verify", "v1.0.0"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["tag", "verify", "v1.0.0"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["tag-verify", "missing-tag"])).to_equal(1)
+        expect(scv_tag_verify_immutable(root, "v1.0.0")).to_start_with("OK tag v1.0.0 ")
+        dir_remove_all(root)
+
+    it "dispatches build-plan with dependency model and fingerprint":
+        val root = _main_tmp("buildplan")
+        expect(dir_create("{root}/src", true)).to_equal(true)
+        expect(file_write("{root}/simple.sdn", "project:\n    name: demo\n")).to_equal(true)
+        expect(file_write("{root}/src/lib.spl", "fn hello() -> i64:\n    1\n")).to_equal(true)
+        expect(scv_dispatch_main_args(root, ["build-plan", "--root", root, "--write-baseline", "{root}/fp.txt"])).to_equal(0)
+        expect(file_exists("{root}/fp.txt")).to_equal(true)
+        expect(scv_dispatch_main_args(root, ["build-plan", "--root", root, "--baseline", "{root}/fp.txt"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["build-plan", "--root", root, "--fingerprint", "{root}/src/lib.spl"])).to_equal(0)
+        dir_remove_all(root)
+
+    it "dispatches solve, config, and gateway publish help routes":
+        val root = _main_tmp("routes")
+        expect(scv_dispatch_main_args(root, ["solve", "conflicts"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["gateway", "publish", "--help"])).to_equal(0)
+        expect(scv_dispatch_main_args(root, ["config", "effective"])).to_equal(1)
+        dir_remove_all(root)

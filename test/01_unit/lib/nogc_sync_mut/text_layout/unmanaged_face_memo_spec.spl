@@ -1,0 +1,81 @@
+"""
+Purpose: Pin the per-face memo of validated unmanaged (platform) face bytes.
+
+A web page that interleaves faces (Liberation Sans Regular/Bold/Italic, DejaVu
+Sans Mono on the catalog `html.html` page) calls `select_font_identity` once per
+face switch, 17 times per warm frame. Each switch re-read the whole font file,
+cut the collection face out and re-validated the sfnt tables in
+`FontRasterizer.load_unmanaged`: ~3.5 ms each in the interpreter, ~59 ms per
+frame. The memo keeps the validated bytes per `path#face`, keyed on the file's
+byte size, so a switch back to a face already seen does not read the file
+again. A rewritten file of a new size is read again, and a deleted file
+still fails, because the admission gates run before the memo is consulted.
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-UNMANAGED-FACE-MEMO-001 — a face switch reuses the validated bytes of a face already loaded.
+"""
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes, file_write_bytes, file_delete, dir_create_all}
+use std.nogc_sync_mut.text_layout.font_renderer.{_unmanaged_face_load, _unmanaged_face_memo_misses}
+use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer}
+
+val FACE_A_SRC = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+val FACE_B_SRC = "assets/fonts/google-fonts/ofl/unifrakturcook/UnifrakturCook-Bold.ttf"
+val MEMO_DIR = "build/unmanaged_face_memo_spec"
+val FACE_A = "build/unmanaged_face_memo_spec/memo_face_a.ttf"
+val FACE_B = "build/unmanaged_face_memo_spec/memo_face_b.ttf"
+
+fn copy_face(src: text, dst: text) -> i64:
+    val blob = file_read_bytes(src)
+    expect(blob.len() > 0).to_equal(true)
+    expect(file_write_bytes(dst, blob)).to_equal(true)
+    blob.len()
+
+# The unmanaged lane itself, not `try_load_runtime_ttf`: that tries a host
+# libspl_fonts dylib first, which would bypass this lane on such a host.
+# The memo answers the face's bytes holder; the identity is the one the
+# renderer's rasterizer over those bytes carries.
+fn identity_of(path: text) -> text:
+    val face = _unmanaged_face_load(path)
+    if face.bytes.len() == 0:
+        return ""
+    FontRasterizer.unmanaged_face(path, face.bytes).font_cache_identity
+
+describe "Unmanaged face memo":
+    it "reuses validated bytes on a face switch and re-reads a rewritten file":
+        expect(file_exists(FACE_A_SRC)).to_equal(true)
+        expect(file_exists(FACE_B_SRC)).to_equal(true)
+        dir_create_all(MEMO_DIR)
+        val len_a = copy_face(FACE_A_SRC, FACE_A)
+        val len_b = copy_face(FACE_B_SRC, FACE_B)
+        expect(len_a != len_b).to_equal(true)
+
+        step("first load of each face reads its file once")
+        val misses0 = _unmanaged_face_memo_misses()
+        val id_a = identity_of(FACE_A)
+        expect(id_a.starts_with("unmanaged=")).to_equal(true)
+        expect(id_a.contains(";bytes={len_a};")).to_equal(true)
+        val id_b = identity_of(FACE_B)
+        expect(id_b.contains(";bytes={len_b};")).to_equal(true)
+        expect(_unmanaged_face_memo_misses()).to_equal(misses0 + 2)
+
+        step("switching back (A, B, A) reads nothing and serves the same bytes")
+        val again = _unmanaged_face_load(FACE_A)
+        expect(identity_of(FACE_A)).to_equal(id_a)
+        expect(again.bytes.len()).to_equal(len_a)
+        expect(identity_of(FACE_B)).to_equal(id_b)
+        expect(_unmanaged_face_memo_misses()).to_equal(misses0 + 2)
+
+        step("a rewritten file is read again and yields the new bytes")
+        expect(file_write_bytes(FACE_A, file_read_bytes(FACE_B_SRC))).to_equal(true)
+        val id_rewritten = identity_of(FACE_A)
+        expect(id_rewritten.contains(";bytes={len_b};")).to_equal(true)
+        expect(id_rewritten != id_a).to_equal(true)
+        expect(_unmanaged_face_memo_misses()).to_equal(misses0 + 3)
+
+        step("a deleted file still fails to load")
+        expect(file_delete(FACE_A)).to_equal(true)
+        expect(identity_of(FACE_A)).to_equal("")
+        file_delete(FACE_B)

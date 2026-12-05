@@ -1,63 +1,188 @@
-# @cover src/app/scv/main.spl 20%
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-SYSTEM
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @cover src/app/scv/main.spl 50%
+"""# SCV Byte-Exact Core Specification
 
-use std.spec.step
+## Overview
 
-use app.io.mod (process_run)
+SCV tracks workspace files by content identity rather than timestamps, creates
+private savepoints automatically without blocking on parse errors, provides
+formatting-aware and rename-aware diff views, and populates an SDN object index.
+All core behaviors execute portably across Windows and POSIX hosts without
+shelling out to `/bin/sh`.
 
-fn _scv_doc_script(script: text) -> text:
-    val (out, err, code) = process_run("/bin/sh", ["-c", script])
-    "{out}{err}\nexit={code}\n"
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
 
+## Examples
+
+```simple
+val init_out = scv_init_repo(root)
+val snap_out = scv_snapshot(root)
+val status_out = scv_status(root)
+```
+
+## Verification and Troubleshooting
+
+- Each scenario creates a fresh temporary repository via `secure_temp_dir(get_temp_dir(), ...)`,
+  drives real SCV owners and `scv_dispatch_main_args`, captures on-disk SDN
+  artifacts with `capture_file`, and validates outputs through closed
+  `oracle_spec` comparisons.
+- If `scv_status` misses a same-size edit, verify SHA-256 content chunking in
+  `src/lib/scv/working_copy.spl`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{
+    file_write, file_read, file_rename, dir_remove_all, secure_temp_dir
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.scv.store.{scv_init_repo}
+use std.scv.working_copy.{scv_snapshot, scv_auto_snapshot, scv_watch, scv_status, scv_log}
+use std.scv.parser.{scv_parse_gate}
+use std.scv.diff.{scv_diff}
+use std.scv.maintenance.{scv_rebuild_object_index}
+use app.scv.main.{scv_dispatch_main_args}
+
+fn _scv_core_repo(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-core-{tag}-").unwrap()
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+# @manual_section: Byte-Exact Core and Private Savepoints
 describe "REQ-001 REQ-002 byte-exact SCV core":
+    # @manual: show
+    # @req REQ-001
+    # @req REQ-002
+    # @capture(text)
+    # @troubleshooting(symptom: "same-size edit reports clean status", fix: "check content-hash comparison in scv_status")
     it "detects same-size byte edits by content identity":
-        # @req REQ-001
-        # @req REQ-002
-        # @req REQ-005
-        # @req REQ-006
-        # @req REQ-010
-        # @req REQ-014
-        # @req REQ-001
-        # @req REQ-002
-        # @req REQ-SSPEC-SYSTEM
-        step("detects same-size byte edits by content identity")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-same-size.XXXXXX)\nprintf 'one\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nprintf 'two\\n' > a.txt\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" status\n"
-        val out = _scv_doc_script(script)
-        expect(out).to_contain("M a.txt")
+        step("Initialize repository, snapshot initial bytes, and overwrite with equal-length content")
+        val root = _scv_core_repo("same-size")
+        expect(file_write("{root}/a.txt", "one\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        expect(file_write("{root}/a.txt", "two\n")).to_equal(true)
 
+        step("Query status and verify modified file detection via closed evidence oracle")
+        val status_out = scv_status(root)
+        val ev = canonical_evidence("scv_status", "scv.core.same_size", [
+            evidence_node_at("scv.core.same_size.status", status_out.trim(), 0),
+            evidence_node_at("scv.core.same_size.cli_exit", "{scv_dispatch_main_args(root, [\"status\"])}", 1)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.core.same_size", [
+            check_exact("scv.core.same_size.status", "M a.txt"),
+            check_exact("scv.core.same_size.cli_exit", "0")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Automatic Private Snapshots
 describe "REQ-005 automatic private snapshots":
+    # @manual: show
+    # @req REQ-005
+    # @capture(text)
+    # @troubleshooting(symptom: "auto-snapshot or watch fails to emit private savepoint", fix: "check scv_auto_snapshot and scv_watch in working_copy.spl")
     it "creates private savepoints through auto-snapshot and watch":
-        # @req REQ-SSPEC-SYSTEM
-        step("creates private savepoints through auto-snapshot and watch")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-auto.XXXXXX)\nprintf 'one\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" auto-snapshot\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" watch --iterations 1 --poll-ms 0\n"
-        val out = _scv_doc_script(script)
-        expect(out).to_contain("auto-snapshot commit_")
-        expect(out).to_contain("watch iterations=1 poll_ms=0")
+        step("Write initial file and invoke auto-snapshot plus single-iteration watch")
+        val root = _scv_core_repo("auto")
+        expect(file_write("{root}/a.txt", "one\n")).to_equal(true)
+        val auto_out = scv_auto_snapshot(root)
+        val watch_out = scv_watch(root, 1, 0)
 
+        step("Verify private savepoint output tokens against closed oracle")
+        val ev = canonical_evidence("scv_watch", "scv.core.auto", [
+            evidence_node_at("scv.core.auto.has_commit", if auto_out.contains("auto-snapshot commit_"): "true" else: "false", 0),
+            evidence_node_at("scv.core.auto.has_watch", if watch_out.contains("watch iterations=1 poll_ms=0"): "true" else: "false", 1)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.core.auto", [
+            check_exact("scv.core.auto.has_commit", "true"),
+            check_exact("scv.core.auto.has_watch", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Non-Blocking Private Save on Parse Failure
 describe "REQ-006 parser failure does not block private save":
+    # @manual: show
+    # @req REQ-006
+    # @capture(text)
+    # @troubleshooting(symptom: "syntax error prevents private snapshot", fix: "ensure scv_snapshot stores opaque syntax state without blocking on parse_gate")
     it "snapshots invalid source before publication gates pass":
-        # @req REQ-SSPEC-SYSTEM
-        step("snapshots invalid source before publication gates pass")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-private.XXXXXX)\nprintf 'fn bad(\\n' > \"$TMP/bad.spl\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" parse-gate bad.spl >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" log\n"
-        val out = _scv_doc_script(script)
-        expect(out).to_contain("snapshot commit_")
-        expect(out).to_contain("state=parsed_error")
+        step("Snapshot syntactically invalid source and run parse-gate")
+        val root = _scv_core_repo("parse-err")
+        expect(file_write("{root}/bad.spl", "fn bad(\n")).to_equal(true)
+        val snap_out = scv_snapshot(root)
+        val gate_out = scv_parse_gate(root, "{root}/bad.spl")
+        val log_out = scv_log(root)
 
+        step("Verify snapshot succeeded and recorded parsed_error state in log")
+        val ev = canonical_evidence("scv_parse_gate", "scv.core.parse_err", [
+            evidence_node_at("scv.core.parse_err.snap_ok", if snap_out.contains("snapshot commit_"): "true" else: "false", 0),
+            evidence_node_at("scv.core.parse_err.gate_error", if gate_out.contains("parsed_error"): "true" else: "false", 1),
+            evidence_node_at("scv.core.parse_err.log_state", if log_out.contains("state=parsed_error"): "true" else: "false", 2)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.core.parse_err", [
+            check_exact("scv.core.parse_err.snap_ok", "true"),
+            check_exact("scv.core.parse_err.gate_error", "true"),
+            check_exact("scv.core.parse_err.log_state", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Formatting-Aware and Rename-Aware Diff Views
 describe "REQ-010 diff views":
+    # @manual: show
+    # @req REQ-010
+    # @capture(text)
+    # @troubleshooting(symptom: "whitespace-only edit shows as modified under --ignore-formatting", fix: "check scv_diff_same_under_mode in src/lib/scv/diff.spl")
     it "keeps policy diff formatting-aware and detects exact renames":
-        # @req REQ-SSPEC-SYSTEM
-        step("keeps policy diff formatting-aware and detects exact renames")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-diff.XXXXXX)\nprintf 'alpha\\n' > \"$TMP/a.txt\"\nprintf 'payload\\n' > \"$TMP/old.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nprintf 'alpha   \\n' > a.txt\nmv old.txt new.txt\nOUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" diff --ignore-formatting)\nprintf '%s\\n' \"$OUT\"\ncase \"$OUT\" in *'modified a.txt'*) exit 7;; esac\n"
-        val out = _scv_doc_script(script)
-        expect(out).to_contain("renamed old.txt -> new.txt")
+        step("Snapshot baseline files, add trailing whitespace to a.txt, and rename old.txt")
+        val root = _scv_core_repo("diff")
+        expect(file_write("{root}/a.txt", "alpha\n")).to_equal(true)
+        expect(file_write("{root}/old.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        expect(file_write("{root}/a.txt", "alpha   \n")).to_equal(true)
+        expect(file_rename("{root}/old.txt", "{root}/new.txt")).to_equal(true)
 
+        step("Run diff --ignore-formatting and verify rename without spurious whitespace modification")
+        val diff_out = scv_diff(root, "--ignore-formatting")
+        val ev = canonical_evidence("scv_diff", "scv.core.diff", [
+            evidence_node_at("scv.core.diff.renamed", if diff_out.contains("renamed old.txt -> new.txt"): "true" else: "false", 0),
+            evidence_node_at("scv.core.diff.modified_a", if diff_out.contains("modified a.txt"): "true" else: "false", 1)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.core.diff", [
+            check_exact("scv.core.diff.renamed", "true"),
+            check_exact("scv.core.diff.modified_a", "false")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Shared SDN Object Index Reuse
 describe "REQ-014 Simple DB reuse":
+    # @manual: show
+    # @req REQ-014
+    # @capture(text)
+    # @troubleshooting(symptom: "object_index.sdn missing expected table header", fix: "check scv_rebuild_object_index in src/lib/scv/maintenance.spl")
     it "writes object index through the shared SDN database library":
-        # @req REQ-SSPEC-SYSTEM
-        step("writes object index through the shared SDN database library")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-db-index.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nsed -n '1,8p' .scv/meta/object_index.sdn\n"
-        val out = _scv_doc_script(script)
-        expect(out).to_contain("db-index objects=")
-        expect(out).to_contain("objects |id, kind, path, size, valid|")
+        step("Snapshot a tracked file and rebuild the SDN object index")
+        val root = _scv_core_repo("db-index")
+        expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        val idx_out = scv_rebuild_object_index(root)
+        val idx_path = "{root}/.scv/meta/object_index.sdn"
+        val idx_body = file_read(idx_path)
+
+        step("Verify object_index.sdn exists on disk and contains canonical SDN table header")
+        val file_ev = file_capture_to_evidence(capture_file(idx_path), "scv.core.idxfile")
+        expect(compare_evidence(file_ev, oracle_spec("scv.core.idxfile", [
+            check_exact("scv.core.idxfile.path", idx_path),
+            check_exact("scv.core.idxfile.exists", "true"),
+            check_exact("scv.core.idxfile.size_bytes", "{idx_body.len()}"),
+            check_exact("scv.core.idxfile.sha256", sha256_text(idx_body))
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(idx_out).to_contain("db-index objects=")
+        expect(idx_body).to_contain("objects |id, kind, path, size, valid|")
+        dir_remove_all(root)

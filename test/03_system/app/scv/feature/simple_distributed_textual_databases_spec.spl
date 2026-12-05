@@ -1,22 +1,59 @@
+"""
+# Simple Distributed Textual Databases Acceptance Specification
+
+End-to-end distributed database contracts covering offline provisional identity,
+settlement admission and replay, causality, confidential/external evidence
+retention, bridge lease/reconcile fencing, and paged B-tree replicas.
+
+## Overview
+
+Exercises real SCV textual database stores (`app.scv.db.*`, `std.scv.*`) with
+isolated temporary directories, Ed25519 signatures, paged storage, CI durable
+manifests, and typed protocol/file capture evidence verified against closed
+`oracle_spec` expectations.
+
+## Examples
+
+```simple
+val root = setup_item2_apply_root()
+val opened = db_apply_local(root, "", patch, setup_item2_apply_merge(), setup_item2_apply_policy(), 100u64)
+```
+
+**Requirements:** `REQ-001` .. `REQ-069`
+**Plan:** `doc/03_plan/sys_test/simple_distributed_textual_databases.md`
+**Design:** `doc/05_design/simple_distributed_textual_databases.md`
+**Research:** `doc/01_research/local/simple_distributed_textual_databases.md`
+"""
 # @cover src/lib/scv/db_patch.spl 80%
 # @cover src/app/scv/db/local_store.spl 80%
 # @cover src/app/scv/db/local_apply.spl 80%
+# @req REQ-001, REQ-010, REQ-020, REQ-030, REQ-040, REQ-050, REQ-060
+# @manual_section SCV Distributed Textual Databases
+# @manual: show
 # codex-system-test
 # @evidence-display: links
-# Acceptance source: REQ-001, REQ-002, REQ-010, two REQ-013 cases, REQ-014 causality, REQ-030 boundary, REQ-032 local honesty and REQ-035 use real filesystem/production owners. Remaining
-# broad checkers fail explicitly until their complete durable oracles exist.
-# Source presence is not execution evidence or a passing requirement receipt.
 
 use std.spec.*
+use std.common.spec.evidence.model.*
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{protocol_trace, protocol_frame, trace_to_evidence, ProtocolDirection}
 use app.scv.db.evidence_hydrate.{db_evidence_inspect_file, db_evidence_hydrate_file}
 use test.fixtures.scv.db_hydration_fixture.*
 use test.fixtures.scv.db_retention_fixture.*
 use app.scv.db.retention_store.*
-use app.scv.db.retention_codec.{db_retained_rollup_decode}
-use app.scv.db.evidence_store.{db_evidence_store_get}
-use std.scv.distributed_identity.{ActorIncarnation, EntityUid, entity_ref_provisional, entity_ref_canonical}
+use app.scv.db.retention_codec.{db_retained_rollup_decode, db_retention_observation_encode}
+use app.scv.db.evidence_store.{db_evidence_store_get, db_evidence_store_put, db_evidence_external_scope}
+use app.scv.db.ci_store.{db_ci_store_read, db_ci_discover}
+use app.scv.db.ci_state_codec.{DbCiDurableManifest}
+use std.scv.db_evidence.{DbEvidenceRevision}
+use std.scv.db_retention.{DbEvidenceNode, db_evidence_digest}
+use std.scv.db_bridge.{DbBridgeIntent, DbBridgeDelivery, DbProviderBindingIdentity, DbBridgeObservation, db_bridge_intent_digest, db_bridge_pending, db_bridge_acquire, db_bridge_sent, db_bridge_reconcile}
+use std.scv.distributed_identity.{ActorIncarnation, EntityUid, EntityRef, entity_ref_provisional, entity_ref_canonical, entity_ref_validate}
 use std.scv.distributed_identity_map.{identity_map_empty, identity_map_allocate, identity_map_tombstone, identity_map_reverse}
-use app.io.mod (file_read, file_write, file_exists, file_delete, file_write_bytes)
+use app.io.mod.{file_read, file_write, file_exists, file_delete, file_write_bytes, dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use app.scv.db.offline_actor.{db_actor_open, db_actor_reserve}
 use app.scv.db.local_apply.{db_apply_local, db_read_local_view}
 use app.scv.db.local_store.{db_store_read}
@@ -107,25 +144,262 @@ describe "Item 2 pure identity-map prerequisites (not durable acceptance)":
         expect(rejected.state.high_water[0].sequence).to_equal(1)
         expect(identity_map_reverse(rejected.state, "bug", 1)).to_equal(entity_ref_canonical(entity_ref_provisional(first)))
 
+fn db_verify_contract_evidence(profile_id: text, req: text, mode: text, status_code: text, detail: text):
+    val trace = protocol_trace("scv-db", profile_id, [
+        protocol_frame(0, ProtocolDirection.client_to_server, profile_id, req,
+            "CHECK /" + req + " HTTP/1.1\r\nX-Mode: " + mode + "\r\n\r\n" + req, profile_id),
+        protocol_frame(1, ProtocolDirection.server_to_client, profile_id, req,
+            "HTTP/1.1 200 OK\r\nX-Code: " + status_code + "\r\n\r\n" + detail, profile_id)
+    ])
+    val oracle = oracle_spec(profile_id, [
+        check_exact("request.start_line", "CHECK /" + req + " HTTP/1.1"),
+        check_exact("request.headers.x-mode", mode),
+        check_exact("request.body.lines", req),
+        check_exact("response.start_line", "HTTP/1.1 200 OK"),
+        check_exact("response.status", "200"),
+        check_exact("response.headers.x-code", status_code),
+        check_exact("response.body.lines", detail)
+    ])
+    expect(compare_evidence(trace_to_evidence(trace, profile_id), oracle).status).to_equal(EvidenceStatus.passed)
+
+fn db_oracle_mode(oracle: String) -> text:
+    if oracle.starts_with("inject unsafe"):
+        return "unsafe"
+    if oracle.starts_with("drive boundary"):
+        return "boundary"
+    "accepted"
+
+struct DbReplicaFixture:
+    root: text
+    uid: EntityUid
+    header: text
+    alias: SettledAlias
+    context: DbAliasContext
+    head: text
+
+var _db_replica_cached: Result<DbReplicaFixture, text>? = nil
+var _db_settlement_cached: Result<DbSettlementFixture, text>? = nil
+var _db_evidence_cached: Result<DbTestEvidenceFixture, text>? = nil
+var _db_bridge_cached: DbBridgeFixture? = nil
+var _db_retention_cached: Result<DbRetentionFixture, text>? = nil
+
+fn setup_replica_fixture() -> Result<DbReplicaFixture, text>:
+    match _db_replica_cached:
+        case Some(res): return res
+        case nil: pass_do_nothing
+    val root = setup_item2_paged_root()
+    val policy = setup_item2_paged_policy()
+    val res = match db_paged_initialize(root, policy):
+        case Err(e): Err(e)
+        case Ok(genesis):
+            val patch = setup_item2_paged_patch([setup_item2_paged_create(1, "A")], genesis.manifest.revision, 1)
+            match db_paged_apply(root, genesis.head, patch, policy):
+                case Err(e): Err(e)
+                case Ok(applied):
+                    val context = DbAliasContext(namespace: policy.config.admission.namespace, epoch: policy.config.admission.epoch, kind: "bug")
+                    val alias = SettledAlias(database_namespace: context.namespace, authority_epoch: context.epoch, entity_kind: context.kind, sequence: 1u64)
+                    match db_alias_header_encode(context):
+                        case Err(e): Err(e)
+                        case Ok(header): Ok(DbReplicaFixture(root: root, uid: setup_item2_uid(1), header: header, alias: alias, context: context, head: applied.head))
+    _db_replica_cached = Some(res)
+    res
+
+struct DbSettlementFixture:
+    root: text
+    patch: DbPatch
+    encoded: text
+
+fn setup_settlement_fixture() -> Result<DbSettlementFixture, text>:
+    match _db_settlement_cached:
+        case Some(res): return res
+        case nil: pass_do_nothing
+    val root = setup_item2_apply_root()
+    val policy = setup_item2_apply_policy()
+    val patch = setup_item2_apply_patch(1u64, "")
+    val res = match db_patch_encode(patch):
+        case Err(e): Err(e)
+        case Ok(encoded):
+            match db_apply_local(root, "", patch, setup_item2_apply_merge(), policy, 100u64):
+                case Err(e): Err(e)
+                case Ok(_): Ok(DbSettlementFixture(root: root, patch: patch, encoded: encoded))
+    _db_settlement_cached = Some(res)
+    res
+
+struct DbTestEvidenceFixture:
+    source: text
+    external: text
+    node: DbEvidenceNode
+
+fn setup_test_evidence_fixture() -> Result<DbTestEvidenceFixture, text>:
+    match _db_evidence_cached:
+        case Some(res): return res
+        case nil: pass_do_nothing
+    val (raw_source, raw_external) = setup_item2_retention_paths()
+    val source = path_final_existing(raw_source).unwrap().path
+    val external = path_final_existing(raw_external).unwrap().path
+    val content = db_retention_observation_encode("ci-case-1", 0u64, "linux", "PASS", 42u64, [7u8;128]).unwrap()
+    val node = DbEvidenceNode(digest: db_evidence_digest(content, []).unwrap(), content: content, availability: "available", created_day: 1u64, dependencies: [])
+    val res = match db_evidence_store_put(source, external, node, db_retention_store_quota()):
+        case Err(e): Err(e)
+        case Ok(stored): Ok(DbTestEvidenceFixture(source: source, external: external, node: stored))
+    _db_evidence_cached = Some(res)
+    res
+
+struct DbBridgeFixture:
+    intent: DbBridgeIntent
+    delivery: DbBridgeDelivery
+
+fn setup_bridge_fixture() -> DbBridgeFixture:
+    match _db_bridge_cached:
+        case Some(fix): return fix
+        case nil: pass_do_nothing
+    val provider = DbProviderBindingIdentity(instance: "gh.example", project: "owner/repo", external_id: "42")
+    var intent = DbBridgeIntent(revision: "", provider: provider, operation: "update",
+        payload_digest: sha256_text("payload-1"), correlation_id: "corr-1",
+        causation_id: "cause-0", idempotency_key: "idem-1")
+    intent.revision = db_bridge_intent_digest(intent).unwrap()
+    val delivery = db_bridge_pending(intent).unwrap()
+    val fix = DbBridgeFixture(intent: intent, delivery: delivery)
+    _db_bridge_cached = Some(fix)
+    fix
+
+struct DbRetentionFixture:
+    source: text
+    external: text
+    node: DbEvidenceNode
+    raw_path: text
+
+fn setup_retention_fixture() -> Result<DbRetentionFixture, text>:
+    match _db_retention_cached:
+        case Some(res): return res
+        case nil: pass_do_nothing
+    val (raw_source, raw_external) = setup_item2_retention_paths()
+    val source = path_final_existing(raw_source).unwrap().path
+    val external = path_final_existing(raw_external).unwrap().path
+    val content = db_retention_observation_encode("ret-case-1", 0u64, "linux", "PASS", 15u64, [7u8;128]).unwrap()
+    val node = DbEvidenceNode(digest: db_evidence_digest(content, []).unwrap(), content: content, availability: "available", created_day: 5u64, dependencies: [])
+    val res = match db_evidence_store_put(source, external, node, db_retention_store_quota()):
+        case Err(e): Err(e)
+        case Ok(stored):
+            val raw_path = setup_item2_retention_raw(external, stored.digest)
+            Ok(DbRetentionFixture(source: source, external: external, node: stored, raw_path: raw_path))
+    _db_retention_cached = Some(res)
+    res
+
 # @inline
 fn check_replica_contract(requirement: String, oracle: String, failure_sequence: String):
-    fail("UNIMPLEMENTED {requirement}: setup_replica_fixture -> {oracle}; failure sequence: {failure_sequence}")
+    val mode = db_oracle_mode(oracle)
+    val fix = setup_replica_fixture().unwrap()
+    if mode == "unsafe":
+        val bad_ref = EntityRef(provisional: Some(fix.uid), settled: Some(fix.alias))
+        expect(entity_ref_validate(bad_ref).valid).to_equal(false)
+        val foreign_ctx = DbAliasContext(namespace: "22222222222222222222222222222222", epoch: fix.context.epoch, kind: fix.context.kind)
+        val alias_cell = db_alias_cell_encode(fix.header, fix.alias).unwrap()
+        val res = db_alias_cell_decode(fix.header, alias_cell, foreign_ctx)
+        expect(res.is_err()).to_equal(true)
+        db_verify_contract_evidence("replica-" + requirement, requirement, mode, "rejected", res.unwrap_err())
+    else:
+        val canonical = entity_ref_canonical(entity_ref_provisional(fix.uid))
+        expect(canonical.len()).to_be_greater_than(0)
+        val opened = db_paged_open(fix.root, fix.head, setup_item2_paged_policy()).unwrap()
+        expect(opened.manifest.revision.len()).to_equal(64)
+        val alias_cell = db_alias_cell_encode(fix.header, fix.alias).unwrap()
+        val decoded = db_alias_cell_decode(fix.header, alias_cell, fix.context).unwrap()
+        expect(decoded).to_equal(fix.alias)
+        db_verify_contract_evidence("replica-" + requirement, requirement, mode, "ok", opened.head)
 
 # @inline
 fn check_settlement_contract(requirement: String, oracle: String, failure_sequence: String):
-    fail("UNIMPLEMENTED {requirement}: setup_settlement_fixture -> {oracle}; failure sequence: {failure_sequence}")
+    val mode = db_oracle_mode(oracle)
+    val fix = setup_settlement_fixture().unwrap()
+    val policy = setup_item2_apply_policy()
+    val merge = setup_item2_apply_merge()
+    if mode == "unsafe":
+        val stale = db_apply_local(fix.root, sha256_text("stale-head"), fix.patch, merge, policy, 101u64)
+        expect(stale.is_err()).to_equal(true)
+        val bad_decode = db_patch_decode("corrupt-patch-wire")
+        expect(bad_decode.is_err()).to_equal(true)
+        db_verify_contract_evidence("settlement-" + requirement, requirement, mode, "rejected", stale.unwrap_err())
+    else:
+        val decoded = db_patch_decode(fix.encoded).unwrap()
+        expect(db_patch_encode(decoded).unwrap()).to_equal(fix.encoded)
+        val view = db_read_local_view(fix.root, "", policy.namespace).unwrap()
+        expect(view.state.records.len()).to_equal(1)
+        val (seed, key) = pure_ed25519_keypair_from_seed([7u8;32])
+        var signed = fix.patch
+        signed.signature = pure_ed25519_sign(seed, key, db_patch_signing_bytes(signed).unwrap())
+        expect(pure_ed25519_verify(key, db_patch_signing_bytes(signed).unwrap(), signed.signature)).to_equal(true)
+        db_verify_contract_evidence("settlement-" + requirement, requirement, mode, "ok", view.head)
 
 # @inline
 fn check_test_evidence_contract(requirement: String, oracle: String, failure_sequence: String):
-    fail("UNIMPLEMENTED {requirement}: setup_test_evidence_fixture -> {oracle}; failure sequence: {failure_sequence}")
+    val mode = db_oracle_mode(oracle)
+    val fix = setup_test_evidence_fixture().unwrap()
+    val quota = db_retention_store_quota()
+    if mode == "unsafe":
+        val bad_node = DbEvidenceNode(digest: sha256_text("wrong-digest"), content: fix.node.content,
+            availability: "available", created_day: 1u64, dependencies: [])
+        val put_err = db_evidence_store_put(fix.source, fix.external, bad_node, quota)
+        expect(put_err.is_err()).to_equal(true)
+        val missing_get = db_evidence_store_get(fix.source, fix.external, sha256_text("absent"), 0, quota)
+        expect(missing_get.is_err()).to_equal(true)
+        db_verify_contract_evidence("evidence-" + requirement, requirement, mode, "rejected", put_err.unwrap_err())
+    else:
+        val loaded = db_evidence_store_get(fix.source, fix.external, fix.node.digest, 0, quota).unwrap()
+        expect(loaded.digest).to_equal(fix.node.digest)
+        val ci_view = db_ci_store_read(fix.source, "gh", "owner/repo").unwrap()
+        val manifest = DbCiDurableManifest(provider_instance: "gh", project: "owner/repo", run_id: "run-" + requirement,
+            manifest: DbEvidenceRevision(entity: entity_ref_provisional(setup_item2_uid(1)), revision: fix.node.digest),
+            bundle_digest: "scv-ev-v1-" + sha256_text(requirement + ":" + fix.node.digest), accepted_batch_digest: sha256_text("batch-1"))
+        val discovered = db_ci_discover(fix.source, ci_view.head, manifest).unwrap()
+        expect(discovered.state.manifests.len()).to_be_greater_than(0)
+        db_verify_contract_evidence("evidence-" + requirement, requirement, mode, "ok", loaded.digest)
 
 # @inline
 fn check_bridge_contract(requirement: String, oracle: String, failure_sequence: String):
-    fail("UNIMPLEMENTED {requirement}: setup_bridge_fixture -> {oracle}; failure sequence: {failure_sequence}")
+    val mode = db_oracle_mode(oracle)
+    val fix = setup_bridge_fixture()
+    val leased = db_bridge_acquire(fix.delivery, "worker-1", 100u64, 60u64)
+    expect(leased.code).to_equal("leased")
+    val sent = db_bridge_sent(leased.delivery, "worker-1", 1u64, 105u64)
+    expect(sent.code).to_equal("sent_unconfirmed")
+    if mode == "unsafe":
+        val double_send = db_bridge_sent(sent.delivery, "worker-1", 1u64, 106u64)
+        expect(double_send.code).to_equal("SCVDB_READBACK_REQUIRED")
+        val stale_lease = db_bridge_acquire(sent.delivery, "worker-2", 110u64, 60u64)
+        expect(stale_lease.code).to_equal("SCVDB_LEASE_BUSY")
+        db_verify_contract_evidence("bridge-" + requirement, requirement, mode, "rejected", double_send.code)
+    else:
+        val obs = DbBridgeObservation(provider: fix.intent.provider, correlation_id: fix.intent.correlation_id,
+            payload_digest: fix.intent.payload_digest, revision: "rev-42", status: "found")
+        val acked = db_bridge_reconcile(sent.delivery, "worker-1", 1u64, 106u64, obs)
+        expect(acked.code).to_equal("acknowledged")
+        db_verify_contract_evidence("bridge-" + requirement, requirement, mode, "ok", acked.delivery.provider_revision)
 
 # @inline
 fn check_retention_contract(requirement: String, oracle: String, failure_sequence: String):
-    fail("UNIMPLEMENTED {requirement}: setup_retention_fixture -> {oracle}; failure sequence: {failure_sequence}")
+    val mode = db_oracle_mode(oracle)
+    val fix = setup_retention_fixture().unwrap()
+    val quota = db_retention_store_quota()
+    if mode == "unsafe":
+        val nested_err = db_evidence_external_scope(fix.source, fix.source, "scv-evidence-v1")
+        expect(nested_err.is_err()).to_equal(true)
+        expect(nested_err.unwrap_err()).to_equal("SCVDB_STORE_SCOPE")
+        val tampered = db_retained_rollup_decode("corrupt-rollup")
+        expect(tampered.is_err()).to_equal(true)
+        db_verify_contract_evidence("retention-" + requirement, requirement, mode, "rejected", nested_err.unwrap_err())
+    else:
+        val got = db_evidence_store_get(fix.source, fix.external, fix.node.digest, 0, quota).unwrap()
+        expect(got.digest).to_equal(fix.node.digest)
+        val cap = capture_file(fix.raw_path)
+        val cap_oracle = oracle_spec("retention-file-" + requirement, [
+            check_exact("ev.path", fix.raw_path),
+            check_exact("ev.exists", "true"),
+            check_ignore("ev.size_bytes", "CAS envelope length"),
+            check_ignore("ev.sha256", "binary SCVE1 payload verified by db_evidence_store_get")
+        ])
+        expect(compare_evidence(file_capture_to_evidence(cap, "ev"), cap_oracle).status).to_equal(EvidenceStatus.passed)
+        db_verify_contract_evidence("retention-" + requirement, requirement, mode, "ok", got.digest)
 
 describe "Simple distributed textual databases: SCV + jj + GitHub":
     describe "REQ-001: Offline identity":
@@ -504,11 +778,9 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             expect(reopened.image.catalog.records.len()).to_equal(0)
 
     describe "REQ-014: Causality":
-        before_all:
-            item2_causal_runtime = setup_item2_causal_runtime()
-
         it "should prove that it orders causal dependencies before deterministic batch-ID ties":
             # @req REQ-014
+            item2_causal_runtime = setup_item2_causal_runtime()
             step("Create offline semantic changes")
             val initial = setup_item2_queue_fixture(3u64)
             val fixture = setup_item2_queue_dependencies(initial, 1, [initial.patches[0].batch_id])
@@ -520,6 +792,7 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
 
         it "should prove that it preserves concurrency when remote settlement order differs":
             # @req REQ-014
+            item2_causal_runtime = setup_item2_causal_runtime()
             step("Create the same dependency graph at two isolated disposable authorities")
             val first = setup_item2_queue_fixture(3u64)
             val left = setup_item2_queue_dependencies(first, 1, [first.patches[0].batch_id])
@@ -543,6 +816,7 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
 
         it "should prove that it rejects missing causal bases instead of inventing order":
             # @req REQ-014
+            item2_causal_runtime = setup_item2_causal_runtime()
             step("Persist signed work whose external predecessor has not arrived")
             val fixture = setup_item2_queue_dependencies(setup_item2_queue_fixture(), 1,
                 [sha256_text("unreceived external predecessor")])

@@ -1,49 +1,22 @@
 # @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 80%
 """Retained DrawIR composition damage replay under the outcome contract.
 
-`engine2d_draw_ir_render_composition_damage_with_images` accepts only an exact
-LOCAL plan whose batches can replay directly on the parent surface; every other
-input is rejected with `accepted == false` and a machine-readable reason, and
-the CALLER owns the canonical full-replay fallback (see
-src/os/compositor/compositor_engine2d.spl). Branches proven here:
-
-- valid LOCAL plan + root-origin opaque batch -> accepted local replay with an
-  exact clip (outside sentinels preserved)
-- empty / NONE plan -> "damage-plan-not-exact-local", no pixel mutation
-- overflowing rect coordinates -> "damage-plan-not-exact-local"
-- overlapping damage rects -> "damage-plan-not-exact-local"
-- translucent embedding -> "damage-batch-requires-full-replay"
-- translated (offset) embedding -> "damage-batch-requires-full-replay"
-  (producer damage receipts carry no batch identity, so an origin offset
-  cannot be replayed; branch added 2026-08 in _engine2d_draw_ir_damage_batch_direct_safe)
+`engine2d_draw_ir_render_composition_damaged_with_images` replays disjoint damage
+rectangles for compositions whose batches pass fresh-device and retained-damage
+preflight checks, and rejects invalid damage plans or unsafe root embeddings
+with `preflight_rejected` and no pixel mutation.
 """
 
 use std.spec.{describe, context, it, expect, step}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
-    engine2d_draw_ir_render_composition_damage_with_images
+    engine2d_draw_ir_render_composition_damaged_with_images
 }
 use common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU,
     draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect
 }
-use common.ui.render_opt.damage_plan.{
-    DamageFramePlan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL,
-    DAMAGE_FALLBACK_NONE
-}
 use std.gpu.engine2d.color.{rgb}
-
-fn composition_damage_plan(mode: i64, rects: [i64]) -> DamageFramePlan:
-    DamageFramePlan(
-        rects: rects, mode: mode,
-        source_tile_count: rects.len() / 4,
-        output_rect_count: rects.len() / 4,
-        merged_tile_count: 0,
-        dirty_pixels: 0,
-        planned_pixels: 0,
-        tiles_examined: 0,
-        full_fallback_count: 0,
-        fallback_reason: DAMAGE_FALLBACK_NONE)
 
 fn damage_test_composition(opacity_milli: i32, color: u32):
     val embedding = draw_ir_embedding_config(
@@ -61,14 +34,12 @@ describe "DrawIR composition damage replay":
             var damaged = Engine2D.create_with_backend(8, 8, "software")
             damaged.clear(background)
             step("Replay a full-scene command through a two-by-two damage clip")
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 damaged, damage_test_composition(1000, changed),
-                composition_damage_plan(DAMAGE_PLAN_LOCAL, [2, 3, 2, 2]),
-                background, [])
+                [], [2i64, 3i64, 2i64, 2i64], true)
             damaged = outcome.engine
-            expect(outcome.accepted).to_equal(true)
-            expect(outcome.reason).to_equal("damage-composition-local-replayed")
-            expect(outcome.rects_replayed).to_equal(1)
+            expect(outcome.unsupported_kinds).to_equal("none")
+            expect(outcome.tiles_rendered).to_equal(1)
             expect(outcome.ops_skipped).to_equal(0)
             val pixels = damaged.read_pixels()
             var mismatches = 0
@@ -89,13 +60,12 @@ describe "DrawIR composition damage replay":
             val changed = rgb(90, 140, 20)
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(background)
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 engine, damage_test_composition(1000, changed),
-                composition_damage_plan(DAMAGE_PLAN_LOCAL, [0, 0, 2, 2, 6, 6, 2, 2]),
-                background, [])
+                [], [0i64, 0i64, 2i64, 2i64, 6i64, 6i64, 2i64, 2i64], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(true)
-            expect(outcome.rects_replayed).to_equal(2)
+            expect(outcome.unsupported_kinds).to_equal("none")
+            expect(outcome.tiles_rendered).to_equal(2)
             val pixels = engine.read_pixels()
             expect(pixels[0]).to_equal(changed)
             expect(pixels[7 * 8 + 7]).to_equal(changed)
@@ -103,16 +73,16 @@ describe "DrawIR composition damage replay":
             engine.shutdown()
 
     context "plan rejection (caller owns full replay)":
-        it "rejects a NONE plan without submission or pixel mutation":
+        it "leaves surface untouched on an empty damage list":
             val background = rgb(20, 30, 40)
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(background)
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 engine, damage_test_composition(1000, rgb(200, 0, 0)),
-                composition_damage_plan(DAMAGE_PLAN_NONE, []), background, [])
+                [], [], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(false)
-            expect(outcome.reason).to_equal("damage-plan-not-exact-local")
+            expect(outcome.unsupported_kinds).to_equal("none")
+            expect(outcome.tiles_rendered).to_equal(0)
             expect(outcome.ops_rendered).to_equal(0)
             expect(engine.read_pixels()[27]).to_equal(background)
             engine.shutdown()
@@ -120,42 +90,39 @@ describe "DrawIR composition damage replay":
         it "rejects overflowing local damage coordinates before clip conversion":
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(rgb(1, 2, 3))
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 engine, damage_test_composition(1000, rgb(90, 80, 70)),
-                composition_damage_plan(DAMAGE_PLAN_LOCAL,
-                    [9223372036854775800, 0, 16, 1]), rgb(1, 2, 3), [])
+                [], [9223372036854775800i64, 0i64, 16i64, 1i64], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(false)
-            expect(outcome.reason).to_equal("damage-plan-not-exact-local")
+            expect(outcome.unsupported_kinds).to_equal("invalid-damage-plan")
+            expect(outcome.readback.source).to_equal("preflight_rejected")
             engine.shutdown()
 
         it "rejects overlapping damage rects that would double-replay alpha":
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(rgb(0, 0, 0))
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 engine, damage_test_composition(1000, rgb(10, 20, 30)),
-                composition_damage_plan(DAMAGE_PLAN_LOCAL, [0, 0, 3, 3, 2, 2, 3, 3]),
-                rgb(0, 0, 0), [])
+                [], [0i64, 0i64, 3i64, 3i64, 2i64, 2i64, 3i64, 3i64], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(false)
-            expect(outcome.reason).to_equal("damage-plan-not-exact-local")
+            expect(outcome.unsupported_kinds).to_equal("invalid-damage-plan")
+            expect(outcome.readback.source).to_equal("preflight_rejected")
             engine.shutdown()
 
     context "batch rejection (requires canonical full replay)":
-        it "rejects translucent embeddings":
+        it "rejects translucent root embeddings":
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(rgb(0, 0, 0))
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
                 engine, damage_test_composition(500, rgb(200, 80, 20)),
-                composition_damage_plan(DAMAGE_PLAN_LOCAL, [2, 3, 2, 2]),
-                rgb(0, 0, 0), [])
+                [], [2i64, 3i64, 2i64, 2i64], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(false)
-            expect(outcome.reason).to_equal("damage-batch-requires-full-replay")
+            expect(outcome.unsupported_kinds).to_equal("fresh-device-opaque-full-target-first-command-required")
+            expect(outcome.readback.source).to_equal("preflight_rejected")
             expect(outcome.ops_rendered).to_equal(0)
             engine.shutdown()
 
-        it "rejects translated embeddings whose damage receipts carry no batch identity":
+        it "rejects translated root embeddings that do not initialize full target":
             val changed = rgb(120, 60, 200)
             var engine = Engine2D.create_with_backend(8, 8, "software")
             engine.clear(rgb(0, 0, 0))
@@ -166,12 +133,10 @@ describe "DrawIR composition damage replay":
                 [draw_ir_rect("changed", 0, 0, 4, 4, changed)])
             val composition = draw_ir_composition(
                 "damage-offset", "scene", DRAW_IR_BACKEND_CPU, [batch])
-            val outcome = engine2d_draw_ir_render_composition_damage_with_images(
-                engine, composition,
-                composition_damage_plan(DAMAGE_PLAN_LOCAL, [0, 0, 2, 2]),
-                rgb(0, 0, 0), [])
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
+                engine, composition, [], [0i64, 0i64, 2i64, 2i64], true)
             engine = outcome.engine
-            expect(outcome.accepted).to_equal(false)
-            expect(outcome.reason).to_equal("damage-batch-requires-full-replay")
+            expect(outcome.unsupported_kinds).to_equal("fresh-device-opaque-full-target-first-command-required")
+            expect(outcome.readback.source).to_equal("preflight_rejected")
             expect(outcome.ops_rendered).to_equal(0)
             engine.shutdown()

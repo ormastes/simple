@@ -20,6 +20,9 @@
 # Bug: stage2_admission_source_quiescence_unsatisfiable_in_shared_tree_2026-08-31
 #
 # Usage: stage2-build-input-app-dirs-check.shs [--root DIR] [--print] [--selftest]
+# TRUSTED_GATE_CANDIDATE_DATA_ROOT (set by run-trusted-base-gate.shs): when no
+# --root is given, Channel 3 reads scripts/check/lib from that data root
+# instead of this script's own BASE-overlaid tree.
 # Verdict (last stdout line): PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 set -u
 
@@ -48,9 +51,10 @@ closure() (
 # and nonexistent dirs. Report-only.
 pathrefs() {
   r=$1
+  check_lib=${2:-$r/scripts/check/lib}
   list="$r/scripts/bootstrap/stage2-build-input-app-dirs.txt"
   have=$(listed "$list" 2>/dev/null || true)
-  grep -rhoE 'src/app/[A-Za-z0-9_.-]+' "$r/scripts/bootstrap" "$r/scripts/check/lib" 2>/dev/null |
+  grep -rhoE 'src/app/[A-Za-z0-9_.-]+' "$r/scripts/bootstrap" "$check_lib" 2>/dev/null |
     grep -v "scripts/bootstrap/stage2-build-input-app-dirs-check.shs" |
     sed -E 's/.*src\/app\///' | sort -u |
     while read -r d; do
@@ -63,6 +67,7 @@ listed() { sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$1" | sort -u; }
 
 check() {
   r=$1
+  check_lib=${2:-}
   list="$r/scripts/bootstrap/stage2-build-input-app-dirs.txt"
   [ -s "$list" ] || { echo "ERROR — nothing was checked (missing $list)"; return 2; }
   want=$(closure "$r") || { echo "ERROR — nothing was checked (closure failed)"; return 2; }
@@ -72,7 +77,7 @@ check() {
   n=$(printf '%s\n' "$want" | wc -l | tr -d ' ')
   # Channel 3 visibility: path-referenced but unlisted dirs are NOTEs on
   # stderr, never verdict failures (see header).
-  p=$(pathrefs "$r")
+  p=$(pathrefs "$r" "$check_lib")
   [ -n "$p" ] && printf 'NOTE path-referenced but unlisted (report-only, see header): %s\n' "$(echo $p)" >&2
   if [ -n "$missing" ]; then
     echo "FAIL — $n build-input app dir(s) in closure, unlisted: $(echo $missing)"
@@ -108,10 +113,11 @@ selftest() {
 }
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+root_given=0
 mode=check
 while [ $# -gt 0 ]; do
   case $1 in
-    --root) root=$2; shift ;;
+    --root) root=$2; root_given=1; shift ;;
     --print) mode=print ;;
     --selftest) mode=selftest ;;
     *) echo "ERROR — nothing was checked (unknown arg $1)"; exit 2 ;;
@@ -121,4 +127,9 @@ done
 if [ "$mode" = print ]; then closure "$root"; exit $?; fi
 ( selftest ) || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
 [ "$mode" = selftest ] && { echo "PASS — selftest 4 fixture(s)"; exit 0; }
-check "$root"
+check_lib_override=""
+if [ "$root_given" -eq 0 ] && [ -n "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-}" ] &&
+   [ -d "$TRUSTED_GATE_CANDIDATE_DATA_ROOT/scripts" ]; then
+  check_lib_override="$TRUSTED_GATE_CANDIDATE_DATA_ROOT/scripts/check/lib"
+fi
+check "$root" "$check_lib_override"

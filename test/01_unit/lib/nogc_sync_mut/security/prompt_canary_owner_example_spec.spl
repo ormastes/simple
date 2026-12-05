@@ -1,0 +1,100 @@
+"""
+# Prompt canary literal example
+
+**Requirements:** doc/08_tracking/bug/prompt_canary_doctest_literal_interpolation_2026_11_30.md
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+The example distinguishes literal prompt-template data from Simple string
+interpolation, then checks the actual canary-appending result.
+
+## Purpose and audience
+
+Security-library maintainers can verify that the canary example preserves a
+literal prompt-template placeholder while appending the documented canary.
+
+## Scope and requirements
+
+This focused example uses the existing unit contract REQ-SSPEC-UNIT
+and executes only the inject_canary example from its real owner source.
+The four previously passing sanitizer examples are not repeated.
+
+## Preconditions and operator workflow
+
+Run from the repository root with SIMPLE_BINARY selecting the compiler,
+SIMPLE_LIB pointing at its library, and a writable temporary directory. Run
+`test test/01_unit/lib/nogc_sync_mut/security/prompt_canary_owner_example_spec.spl --no-db --no-session-daemon --mode=interpreter`.
+
+## Examples
+
+The supplied prompt contains a literal user placeholder and the example
+injects CANARY_abc123 without declaring an interpolation variable.
+
+## Expected outcome and evidence
+
+The child runs the owner source and extracted example in the same module.
+Its result preserves the literal placeholder text and appends exactly one
+newline and the requested canary marker. Require one executed passing case.
+
+## Compatibility and limitations
+
+This is a documentation-literal correction. It does not change sanitization
+or prove that an external language model will honor a canary instruction.
+
+## Troubleshooting
+
+An unresolved user name means the example is interpolating its placeholder.
+A missing compiler or temporary directory is a harness error.
+
+## Generation history
+
+Authored for prompt_canary_doctest_literal_interpolation_2026_11_30 on 2026-11-30.
+"""
+# @req REQ-SSPEC-UNIT
+# @manual-file: folded
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn run_original_canary_example() -> (text, text, i64):
+    val source = (file_read("src/lib/nogc_sync_mut/security/validation/prompt_sanitizer.spl") ?? "").replace("\r\n", "\n")
+    val definitions = source.split("fn inject_canary(")
+    expect(definitions.len()).to_equal(2)
+    val docstring = definitions[1].split("\"\"\"")[1]
+    val parts = docstring.split("sdoctest:\n")
+    expect(parts.len()).to_equal(2)
+    var lines: [text] = []
+    for line in parts[1].split("\n"):
+        if line.starts_with("        "):
+            lines.push(line.substring(8))
+    val example = lines.join("\n")
+    expect(example).to_contain("inject_canary(")
+    expect(example).to_contain("expect(result.contains(")
+    # Construct the exact retained prompt as data, avoiding a second example
+    # interpolation while still asserting the actual produced text.
+    val expected_prompt = r"Hello {user}"
+    val oracle = "\nexpect(result).to_equal(r\"" + expected_prompt + "\" + \"\\n[CANARY:CANARY_abc123]\")\nprint \"canary-example-ok\"\n"
+    val program = source + "\n\nuse std.spec.*\n" + example + oracle
+    val root = secure_temp_dir(get_temp_dir(), "prompt-canary-owner-example-").unwrap()
+    val path = root + "/canary_example.spl"
+    expect(file_write(path, program)).to_equal(true)
+    val binary = env_get("SIMPLE_BINARY")
+    expect(binary.len()).to_be_greater_than(0)
+    val result = process_run_bounded(binary, [path], 30000, 1048576)
+    val _ = dir_remove_all(root)
+    result
+
+describe "Prompt canary documentation":
+    it "preserves literal prompt braces in the original canary example":
+        # @req REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_original_canary_example()
+        if code != 0:
+            print "canary same-owner example failed: {stdout}{stderr}"
+        expect(code).to_equal(0)  # oracle: successful execution of both snippet assertions
+        expect(stdout).to_contain("canary-example-ok")

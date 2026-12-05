@@ -1,7 +1,7 @@
 # Select a server and retain controller intent
 
 Source: `test/03_system/app/orchestrator/feature/server_contexts_spec.spl`.
-Manually authored companion. **NOT_RUN**: no admitted self-hosted runtime.
+Manually authored companion. **4/4 PASS** on Windows x64 (`Microsoft Windows NT 10.0.26300.0`, 2026-11-29) under the Rust bootstrap seed interpreter (`simple-local-20261129a.exe --mode=interpreter`); not self-hosted native qualification.
 
 The application selects the same server and credential reference for Simple
 and Orchestrator, selects a separate local Caret override, and projects the

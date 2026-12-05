@@ -1,0 +1,100 @@
+# Builtin UI Block Definition (ui{})
+#
+# Provides BlockDefinition metadata, schema-derived completion, and schema-derived
+# hover from `ui_element_profile` (`config/compiler/ui_element_rules.sdn`) without
+# importing `flat_ast_bridge`, keeping `default_composition` / `outline_lexer`
+# light. Full Simple-parser validation of `ui{...}` runs through
+# `ui_simple_validator` (and compiler/LSP `semantic_check`).
+
+use compiler.blocks.definition.{
+    BlockDefinition, BlockExample, Completion, HoverInfo,
+    block_default_lex_v1, block_default_skip_policy_v1, block_default_highlight_v1,
+    block_default_signature_help_v1, block_default_validate_v1, block_default_eval_const_v1,
+    block_default_result_type_v1, block_default_outline_kind_v1
+}
+use compiler.blocks.value.{BlockValue}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.frontend.block_types.{LexerMode, SyntaxFeatures, PreLexInfo, BlockSkipPolicy, BlockOutlineInfo, BlockToken, syntaxfeatures_default}
+use compiler.blocks.ui_element_profile.{ui_rules_default, ui_completions_from_rules, ui_hover_from_rules}
+
+struct UiBlockDef:
+    """UI expression block `ui{...}` backed by shared Simple UI rules."""
+
+pub fn ui_block_def_new() -> UiBlockDef:
+    UiBlockDef()
+
+impl UiBlockDef:
+    static fn new() -> UiBlockDef:
+        UiBlockDef()
+
+fn _word_at_cursor(payload: text, cursor: i64) -> text:
+    val n = payload.len()
+    if n == 0:
+        return ""
+    var pos = cursor
+    if pos < 0:
+        pos = 0
+    if pos >= n:
+        pos = n - 1
+    var start = pos
+    while start > 0:
+        val ch = payload[start - 1]
+        val is_id = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+        if not is_id:
+            break
+        start = start - 1
+    var end = pos
+    while end < n:
+        val ch = payload[end]
+        val is_id = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+        if not is_id:
+            break
+        end = end + 1
+    if end <= start:
+        return ""
+    payload[start:end]
+
+impl BlockDefinition for UiBlockDef:
+    fn kind() -> text:
+        "ui"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        if payload.trim() == "":
+            return Err(BlockError.parse("UI-E-EMPTY-BLOCK: ui{...} block cannot be empty"))
+        Ok(BlockValue.Raw(payload))
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Normal
+
+    fn syntax_features() -> SyntaxFeatures:
+        syntaxfeatures_default()
+
+    fn description() -> text:
+        "UI element expression block checked by shared Simple parser and ui_element_rules.sdn"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "ui{{ element(\"button\", properties: {{\"text\": \"Save\"}}, children: []) }}",
+                description: "Validated button element inside ui block",
+                has_output: false,
+                output: ""
+            )
+        ]
+
+    fn completions(payload: text, cursor: i64) -> [Completion]:
+        match ui_rules_default():
+            case Ok(rules):
+                val prefix = _word_at_cursor(payload, cursor)
+                ui_completions_from_rules(rules, "", "", prefix)
+            case Err(_):
+                []
+
+    fn hover(payload: text, cursor: i64) -> HoverInfo?:
+        match ui_rules_default():
+            case Ok(rules):
+                val word = _word_at_cursor(payload, cursor)
+                val target = if word != "": word else: "ui"
+                ui_hover_from_rules(rules, target, "")
+            case Err(_):
+                None

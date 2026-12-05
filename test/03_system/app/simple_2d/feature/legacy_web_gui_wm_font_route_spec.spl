@@ -17,10 +17,10 @@ use std.spec.*
 use common.ui.builder.{column, label}
 use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_COMMAND_TEXT, DrawIrCommand, DrawIrComposition}
 use common.ui.taskbar_model.{AppRef, TaskbarModel}
-use common.ui.widget_draw_ir.{widget_tree_to_draw_ir_cpu}
+use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_cpu_font}
 use common.ui.window.{WindowManager}
 use common.ui.window_scene.{shared_wm_scene_from_window_manager}
-use common.ui.window_scene_draw_ir.{shared_wm_scene_draw_ir_composition}
+use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{shared_wm_scene_draw_ir_composition}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry}
 use std.gc_async_mut.gpu.browser_engine.web_render_backend.{WebRenderBackend}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, engine2d_draw_ir_adv_composition}
@@ -73,21 +73,30 @@ fn _count_pixel_differences(left: [u32], right: [u32]) -> i32:
         i = i + 1
     count
 
-fn _expect_valid_advances(command: DrawIrCommand, advances: text):
-    val parts = advances.split(",")
+fn _command_advances(command: DrawIrCommand) -> [i32]:
+    if command.advance_widths.len() > 0:
+        return command.advance_widths
+    val raw_advances = _style_value(command, "font-advance-widths")
+    if raw_advances == "":
+        return []
+    var result: [i32] = []
+    for raw in raw_advances.split(","):
+        result.push(raw.to_int() ?? -1)
+    result
+
+fn _expect_valid_advances(command: DrawIrCommand, advances: [i32]):
     var character_count = 0
     for ch in command.text_value:
         character_count = character_count + 1
-    expect(parts.len()).to_equal(character_count)
+    expect(advances.len()).to_equal(character_count)
     var measured_width = 0
-    for raw in parts:
-        val advance = raw.to_int() ?? -1
+    for advance in advances:
         expect(advance).to_be_greater_than(-1)
         measured_width = measured_width + advance
     expect(measured_width).to_equal(command.width)
 
 fn expect_resolved_font_metrics(command: DrawIrCommand):
-    val advances = _style_value(command, "font-advance-widths")
+    val advances = _command_advances(command)
     expect(advances.len()).to_be_greater_than(0)
     expect(command.width).to_be_greater_than(0)
     expect(command.height).to_be_greater_than(0)
@@ -99,14 +108,14 @@ fn expect_draw_ir_font_identity(command: DrawIrCommand) -> text:
     expect_resolved_font_metrics(command)
     identity
 
-fn expect_font_render_parity(before: DrawIrCommand, after: DrawIrCommand, result: Engine2dDrawIrAdvResult, identity: text, advances: text, command_count: i32, width: i32, height: i32):
+fn expect_font_render_parity(before: DrawIrCommand, after: DrawIrCommand, result: Engine2dDrawIrAdvResult, identity: text, advances: [i32], command_count: i32, width: i32, height: i32):
     # CPU route/metadata parity; native glyph pixel promotion is a separate gate.
     expect(result.selected_backend).to_equal("cpu")
     expect(result.skipped_command_count).to_equal(0)
     expect(result.rendered_command_count).to_equal(command_count)
     expect(result.pixels.len()).to_equal(width * height)
     expect(_style_value(after, "font-identity")).to_equal(identity)
-    expect(_style_value(after, "font-advance-widths")).to_equal(advances)
+    expect(_command_advances(after)).to_equal(advances)
     expect(after.x).to_equal(before.x)
     expect(after.y).to_equal(before.y)
     expect(after.width).to_equal(before.width)
@@ -115,7 +124,7 @@ fn expect_font_render_parity(before: DrawIrCommand, after: DrawIrCommand, result
 fn expect_legacy_draw_ir_font_parity(composition: DrawIrComposition, value: text, width: i32, height: i32) -> text:
     val before = _text_command(composition, value)
     val identity = expect_draw_ir_font_identity(before)
-    val advances = _style_value(before, "font-advance-widths")
+    val advances = _command_advances(before)
     expect(before.kind).to_equal(DRAW_IR_COMMAND_TEXT)
 
     var engine = Engine2D.create_with_backend(width, height, "cpu")
@@ -150,7 +159,7 @@ describe "legacy Web GUI and WM shared font route":
         val web = web_backend.render_html_to_draw_ir(
             "<html><body style='font-family:Noto Sans Mono;font-size:12px'>Web route</body></html>"
         )
-        val gui = widget_tree_to_draw_ir_cpu(column("route-root", [label("route-label", "GUI route")]), 160, 80)
+        val gui = widget_tree_to_draw_ir_cpu_font(column("route-root", [label("route-label", "GUI route")]), 160, 80)
         val wm = _wm_composition()
 
         step("Render legacy and WebIR text with one face identity")
@@ -184,16 +193,16 @@ describe "legacy Web GUI and WM shared font route":
         expect(host_web_source).to_contain("simple_web_layout_render_html_readback_engine2d(html, width, height, backend_name)")
         expect(host_web_source.contains("simple_web_engine2d_render_html_pixels(html, width, height, backend_name)")).to_equal(false)
         val host_draw_ir_source = rt_file_read_text("src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl") ?? ""
-        expect(host_draw_ir_source).to_contain("if result.skipped_command_count != 0:")
+        expect(host_draw_ir_source).to_contain("if execution.render.skipped_command_count != 0:")
         val gui_host_source = rt_file_read_text("src/app/ui.browser/backend.spl") ?? ""
-        expect(gui_host_source).to_contain("widget_tree_to_draw_ir(root_node, self.width, self.height, DRAW_IR_BACKEND_GPU)")
-        expect(gui_host_source).to_contain("web_render_draw_ir_request_to_pixel_artifact(req, composition, self.gpu_backend_name)")
+        expect(gui_host_source).to_contain("widget_tree_to_draw_ir_with_theme_font(state.tree.root_node(), self.width, self.height, DRAW_IR_BACKEND_GPU, theme_snapshot)")
+        expect(gui_host_source).to_contain("web_render_html_request_to_pixel_artifact_with_backend(")
         expect(gui_host_source.contains("browser_backend_collect_widget_draw_ir_commands")).to_equal(false)
         expect(gui_host_source.contains("browser_backend_dispatch_prepared_draw_ir")).to_equal(false)
         expect(gui_host_source.contains("web_render_artifact_with_runtime_dispatch_payload")).to_equal(false)
         val gui_draw_ir_backend_source = rt_file_read_text("src/lib/gc_async_mut/ui/web_render_pixel_backend.spl") ?? ""
         expect(gui_draw_ir_backend_source).to_contain("engine2d_draw_ir_adv_composition(engine, composition, true)")
-        expect(gui_draw_ir_backend_source).to_contain("if result.skipped_command_count != 0")
+        expect(gui_draw_ir_backend_source).to_contain("if result.skipped_command_count != result.occluded_command_count or result.pixels.len() != req.viewport_w * req.viewport_h:")
         expect(gui_draw_ir_backend_source).to_contain("if source == \"\": \"engine2d_pixel_readback\" else: source")
         val browser_source = rt_file_read_text("src/os/apps/simple_browser/main.spl") ?? ""
         expect(browser_source).to_contain("simple_web_layout_render_html_engine2d_result")
@@ -220,9 +229,12 @@ describe "legacy Web GUI and WM shared font route":
         val vfs_source = rt_file_read_text("src/os/services/vfs/vfs_init.spl") ?? ""
         val adapter_source = rt_file_read_text("src/os/services/vfs/c_nvme_block_adapter.spl") ?? ""
         val boot_vfs_source = rt_file_read_text("src/os/services/vfs/vfs_boot_init.spl") ?? ""
+        val boot_vfs_state_source = rt_file_read_text("src/os/services/vfs/vfs_boot_state.spl") ?? ""
         expect(vfs_source).to_contain("FAT32_PATH_READ_BUFFER_MAX: u64 = 33554432")
-        expect(adapter_source).to_contain("FAT32_PATH_READ_BUFFER_MAX: u64 = 33554432")
-        expect(boot_vfs_source).to_contain("PURE_FAT32_FILE_READ_MAX: u64 = 33554432")
+        expect(adapter_source).to_contain("pub fn c_fat32_bridge_backed() -> bool: false")
+        expect(adapter_source).to_contain("val FAT32_PATH_READ_BUFFER_MAX: u64 = 4194304")
+        expect(boot_vfs_source).to_contain("export use os.services.vfs.vfs_boot_state.{PURE_FAT32_FILE_READ_MAX,")
+        expect(boot_vfs_state_source).to_contain("PURE_FAT32_FILE_READ_MAX: u64 = 33554432")
 
     # @req REQ-011
     it "should keep canonical selected-font owners independent from the legacy game atlas":

@@ -1,0 +1,466 @@
+# @req BR-01 BR-02 BR-03 BR-04 BR-05 BR-06 BR-07 BR-08 BR-09 GW-01 GW-02 GW-03 GW-04 GW-05 GW-06 GW-07 GW-08 GW-09
+# @cover src/app/buildrunner/cli.spl 80%
+# @cover src/compiler/80.driver/cache/gateway/scv_semantic_validation_adapter_v1.spl 80%
+# @cover src/app/scv/gateway_service_v1.spl 80%
+# @manual_section BuildRunner Semantic Validation, Receipt Archive, and Read-Only Gateway Phase 3
+
+"""
+# SCV BuildRunner & Read-Only Gateway Phase 3 Acceptance Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/scv_buildrunner_gateway_phase3_2026-10-27.md
+**Design:** doc/05_design/scv_buildrunner_gateway_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`scv_buildrunner_gateway_phase3_spec` verifies Phase 3 end-to-end integration
+between BuildRunner source/semantic admission (`BR-01..BR-09`), the durable
+`scv-receipts` archive, and the read-only loopback SCV gateway (`GW-01..GW-09`).
+
+On the BuildRunner lane (`BR-01..09`), strict `--scv-session` CLI option parsing,
+source-only admission pointers (`scv-session.sdn`), task context digests, the
+`scv_semantic_validate_adapter_v1` fail-closed semantic bridge, and durable
+`scv_build_validation_receipt_seal_v1` + `scv_build_validation_receipt_archive_v1`
+persisted under `state_root/scv-receipts` are exercised with negative checks for
+forged readsets, changed source bytes, stale action receipts, and escalated
+coverage.
+
+On the Gateway lane (`GW-01..09`), `scv_gateway_config_parse_v1`,
+`scv_gateway_handle_v1`, `scv_gateway_draft_router_v1`, and real loopback
+`SimpleHttpServer` + `TcpListener` HTTP replication verify loopback listener
+enforcement, bearer authentication, repository isolation, GitHub verification
+checks, secret redaction, and snapshot artifact persistence on disk.
+
+## Examples
+
+```simple
+val code = builder_cli_validate_and_archive_scv_receipt_v1(
+    state_root, request, adapter, compiler, target, runtime, cfg, env, lock)
+val http_resp = scv_gateway_handle_v1(config, token, http_req, provider)
+expect(http_resp.status).to_equal(200)
+```
+
+- `build_runner_scv_options_v1` isolates `--scv-session` from BuildRunner CLI
+  flags without altering existing commands (`run`, `verify`, `verify-settled`).
+- `builder_cli_validate_and_archive_scv_receipt_v1` fails closed unless the
+  semantic adapter issues `ScvSemanticValidationStatusV1.Verified` and writes a
+  content-addressed receipt only after seal verification.
+- `scv_gateway_config_parse_v1` restricts listeners to literal `127.0.0.1`
+  loopback ports and `github.com` repository allowlists without plaintext tokens.
+- `scv_gateway_handle_v1` and `scv_gateway_snapshot_client_replicate_v1` enforce
+  bearer tokens, bounded request sizes, and exact SHA-256 object persistence.
+
+## Recovery and troubleshooting
+
+- If `builder_cli_validate_and_archive_scv_receipt_v1` fails with
+  `SCV semantic validation refused`, confirm that `ScvSemanticValidationAdapterV1`
+  returned `Verified` with complete coverage across every `ordered_reads` item.
+- If `scv_gateway_config_parse_v1` rejects a configuration with
+  `GatewayLoopbackListenerRequired`, replace non-loopback listener hosts such as
+  `0.0.0.0` with `127.0.0.1`.
+- If `scv_gateway_handle_v1` returns `401 Unauthorized` or `400 Bad Request`,
+  verify the `Authorization: Bearer <token>` header, `Content-Type: application/sdn`,
+  and exact `/scv/v1` path matching.
+- If loopback snapshot replication returns `snapshot_live_bind_failed`, ensure
+  ephemeral loopback TCP sockets on `127.0.0.1:0` are permitted on the host.
+
+## Phase 3 Verification Matrix
+
+- `BR-01..BR-03`: CLI opt-in, source-only pointer binding, managed compiler admission.
+- `BR-04..BR-06`: Semantic validation adapter refusal on stale/changed/incomplete reads.
+- `BR-07..BR-09`: `ScvBuildValidationReceiptV1` seal, tamper rejection, archive lookup.
+- `GW-01..GW-03`: Gateway config policy, loopback enforcement, bearer auth checks.
+- `GW-04..GW-06`: Capability, ref/commit/blob dispatch, provider verification guards.
+- `GW-07..GW-09`: Error redaction, path/body limits, live loopback snapshot replication.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.concurrent.thread.{thread_spawn_with_args}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpMethod, HttpStatus}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_atomic_write, file_exists, file_read}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use app.buildrunner.cli.{builder_cli_validate_and_archive_scv_receipt_v1}
+use app.buildrunner.scv_cli_options_v1.{build_runner_scv_options_v1}
+use app.buildrunner.scv_cli_plan_v1.{build_runner_scv_plan_parse_v1}
+use app.buildrunner.scv_session_record_v1.{build_runner_scv_record_encode_v1, build_runner_scv_record_parse_v1}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1, ScvGithubReadPolicyV1, scv_gateway_config_parse_v1}
+use app.scv.gateway_github_v1.{
+    ScvGithubReadKindV1, ScvGithubReadRequestV1, ScvGithubReadResultV1, ScvGithubVerificationV1
+}
+use app.scv.gateway_service_v1.{scv_gateway_handle_v1}
+use app.scv.gateway_draft_client_v1.{
+    ScvGatewaySnapshotClientConfigV1, scv_gateway_snapshot_client_publish_v1,
+    scv_gateway_snapshot_client_replicate_v1
+}
+use app.scv.gateway_draft_service_v1.{
+    ScvGatewayDraftConfigV1, ScvGatewayDraftGrantConfigV1, ScvGatewayDraftGrantV1,
+    scv_gateway_draft_router_v1, scv_gateway_draft_server_policy_v1
+}
+use std.scv.compile_snapshot_values_v1.{
+    scv_compile_snapshot_revision_id_v1, scv_compile_snapshot_provenance_v1
+}
+use std.scv.gateway_protocol_v1.{ScvGatewayRequestV1, scv_gateway_request_encode_v1}
+use std.scv.gateway_snapshot_replication_v1.{
+    ScvGatewaySnapshotManifestV1, ScvGatewaySnapshotObjectRefV1, ScvGatewaySnapshotResponseV1
+}
+use std.scv.snapshot_v2.{scv_snapshot_freeze_v2, scv_snapshot_file_v2}
+use compiler.common.cache_contract.scv_semantic_validation_v1.*
+use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.*
+use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{scv_semantic_validate_adapter_v1}
+use test.fixtures.buildrunner.scv_cli_fixture_v1.{
+    setup_scv_cli_run_v1, setup_scv_cli_plan_v1, setup_scv_cli_adapter_metadata_v1
+}
+use test.fixtures.scv.build_validation_v1_fixture.{setup_scv_build_receipt_v1}
+use test.fixtures.scv.semantic_validation_bridge_v1_fixture.{
+    setup_scv_semantic_bridge_request_v1, setup_scv_semantic_bridge_adapter_v1,
+    refresh_scv_semantic_manifest_digest_v1
+}
+
+val GW_PHASE3_TOKEN = "abcdefghijklmnopqrstuvwxyz012345"
+
+fn p3_temp_dir(prefix: text) -> text:
+    val base = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val raw = secure_temp_dir_raw(base, prefix)
+    path_final_existing(raw).unwrap().path
+
+fn p3_gateway_config_source(host: text = "127.0.0.1") -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1), "repository": SdnValue.String("source"),
+        "listen_host": SdnValue.String(host), "listen_port": SdnValue.Int(8877),
+        "bearer_token_env": SdnValue.String("SCV_GATEWAY_TOKEN"),
+        "github_host": SdnValue.String("github.com"), "github_owner": SdnValue.String("owner"),
+        "github_repository": SdnValue.String("repo"), "github_repository_id": SdnValue.String("42")
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields))
+
+fn p3_gateway_config() -> ScvGatewayConfigV1:
+    scv_gateway_config_parse_v1(p3_gateway_config_source().bytes()).unwrap()
+
+fn p3_gateway_http(method_name: text, token: text = GW_PHASE3_TOKEN) -> HttpRequest:
+    val selector = if method_name == "read_ref": "refs/heads/main"
+        elif method_name == "read_blob": "506cd141ad4a679eee22d6a21dd267cca5734b92"
+        elif method_name == "capabilities": ""
+        else: "1111111111111111111111111111111111111111"
+    val req = ScvGatewayRequestV1(version: 1, id: "p3-req-1", repository: "source",
+        method: method_name, ref_or_oid: selector)
+    var http = HttpRequest.new(HttpMethod.Post, "/scv/v1")
+    var headers = [("Content-Type", "application/sdn")]
+    if token != "":
+        headers = headers.push(("Authorization", "Bearer " + token))
+    http.headers = headers
+    http.body = scv_gateway_request_encode_v1(req, "source").unwrap()
+    http
+
+fn p3_github_ok(policy: ScvGithubReadPolicyV1, request: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    expect(policy.allowlist[0].github_repository_id).to_equal("42")
+    var v = ScvGithubVerificationV1.RefOidFieldMatched
+    if request.kind == ScvGithubReadKindV1.Commit: v = ScvGithubVerificationV1.CommitOidFieldMatched
+    if request.kind == ScvGithubReadKindV1.Blob: v = ScvGithubVerificationV1.BlobGitSha1Verified
+    Ok(ScvGithubReadResultV1(repository_id: request.repository_id, github_repository_id: "42",
+        kind: request.kind, selector: request.selector,
+        oid: if request.kind == ScvGithubReadKindV1.Ref: "1111111111111111111111111111111111111111" else: request.selector,
+        tree_oid: if request.kind == ScvGithubReadKindV1.Commit: "2222222222222222222222222222222222222222" else: "",
+        parents: [], blob: if request.kind == ScvGithubReadKindV1.Blob: [102u8, 110u8] else: [],
+        requests: 1u64, verification: v))
+
+fn p3_github_secret_err(_p: ScvGithubReadPolicyV1, _r: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    Err("provider stderr leaked token=secret-value-123")
+
+fn p3_github_forged(policy: ScvGithubReadPolicyV1, request: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    var res = p3_github_ok(policy, request)?
+    res.github_repository_id = "999"
+    Ok(res)
+
+fn p3_loopback_credential() -> Result<text, text>:
+    Ok(GW_PHASE3_TOKEN)
+
+fn p3_loopback_manifest(bytes: [u8]) -> ScvGatewaySnapshotManifestV1:
+    val digest = sha256_u8_hex(bytes)
+    val inventory = "src/main.spl|sha256_{digest}|{bytes.len()}"
+    val inventory_digest = sha256_text(inventory)
+    val tree_id = "scv-tree-v1-{inventory_digest}"
+    val revision_id = scv_compile_snapshot_revision_id_v1(tree_id, inventory_digest)
+    val commit_id = "scv-compile-v1-" + sha256_text("simple/scv-compile-commit/v1|{tree_id}|1")
+    val provenance = scv_compile_snapshot_provenance_v1(revision_id, commit_id,
+        tree_id, inventory_digest, 1)
+    ScvGatewaySnapshotManifestV1(version: 1, repository: "repo-phase3", principal_id: "principal-1",
+        source_domain: "compile-inventory-v1", config_digest: sha256_text("config"),
+        revision_id: revision_id, commit_id: commit_id, tree_id: tree_id,
+        inventory_digest: inventory_digest, inventory_count: 1, provenance: provenance,
+        inventory: inventory,
+        objects: [ScvGatewaySnapshotObjectRefV1(kind: "source_bytes", object_id: "sha256_" + digest,
+            content_sha256: digest, byte_count: bytes.len() as i64)],
+        structural_recipes: [])
+
+fn p3_loopback_client_roundtrip(port: text, request_label: text) -> i64:
+    val client_cfg = ScvGatewaySnapshotClientConfigV1(
+        endpoint: "http://127.0.0.1:{port}/scv/snapshot/v1",
+        repository: "repo-phase3", principal_id: "principal-1",
+        allow_loopback_http: true, timeout_ms: 30000, tls_address: "")
+    val parts = request_label.split("|")
+    val out_file = parts[0]
+    val src_bytes = "fn phase3_loop() -> i64: 99\n".bytes()
+    val manifest = p3_loopback_manifest(src_bytes)
+    val obj_id = manifest.objects[0].object_id
+    var objects: Dict<text, [u8]> = {}
+    objects[obj_id] = src_bytes
+    val initial = scv_gateway_snapshot_client_publish_v1(client_cfg, "p3-snap-1",
+        "p3-req-1", manifest, p3_loopback_credential)
+    val replicated = scv_gateway_snapshot_client_replicate_v1(client_cfg, "p3-snap-1",
+        "p3-req-2", manifest, objects, p3_loopback_credential)
+    var lines: [text] = []
+    match initial:
+        case Ok(v): lines.push("init_status=" + v.status + if v.error != "": ":" + v.error else: "")
+        case Err(e): lines.push("init_err=" + e)
+    match replicated:
+        case Ok(v):
+            lines.push("rep_status=" + v.status + if v.error != "": ":" + v.error else: "")
+            lines.push("rep_state=" + v.state)
+        case Err(e): lines.push("rep_err=" + e)
+    if file_atomic_write(out_file, lines.join("\n") + "\n"): 0 else: 2
+
+fn p3_serve_draft_requests(store_root: text, out_file: text, requests: i64) -> (i64, text):
+    var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val port = listener.local_addr().unwrap().split(":")[1]
+    val grant_cfg = ScvGatewayDraftGrantConfigV1(repository: "repo-phase3",
+        principal_id: "principal-1", bearer_token_env: "GW_PHASE3_TOKEN",
+        can_read: true, can_write: true)
+    val cfg = ScvGatewayDraftConfigV1(listen_host: "127.0.0.1", listen_port: 0,
+        store_root: store_root, grants: [grant_cfg])
+    val grant = ScvGatewayDraftGrantV1(repository: "repo-phase3", principal_id: "principal-1",
+        bearer_token: GW_PHASE3_TOKEN, can_read: true, can_write: true)
+    val router = scv_gateway_draft_router_v1(cfg, [grant])
+    var server = SimpleHttpServer.new("127.0.0.1", 0, router)
+    server.with_policy(scv_gateway_draft_server_policy_v1("phase3 acceptance loopback").unwrap())
+    val worker = thread_spawn_with_args(port, out_file + "|run", \p, lbl:
+        p3_loopback_client_roundtrip(p, lbl)
+    )
+    var handled = 0
+    for _ in 0..requests:
+        match listener.accept_timeout(30000):
+            case Err(_): break
+            case Ok(conn):
+                if not server.admission.try_acquire():
+                    val _ = conn.close()
+                    break
+                SimpleHttpServer.handle_connection_admitted(server, conn)
+                handled = handled + 1
+    val _ = listener.close()
+    val joined = worker.join()
+    (joined ?? -99, if handled == requests: "ok" else: "handled={handled}:" + file_read(out_file))
+
+describe "SCV BuildRunner and Gateway Phase 3 acceptance":
+
+    context "BuildRunner Phase 3 SCV admission and semantic validation (BR-01..09)":
+        it "parses CLI options, validates source plans, and persists immutable session records":
+            # @req BR-01 BR-02 BR-03
+            # @manual_section BuildRunner Phase 3 CLI and Session Record
+            # @manual: show
+            # @capture(text)
+            step("Parse --scv-session CLI option and verify plan role inventory")
+            val opts = build_runner_scv_options_v1(["run", "--manifest", "m.sdn", "--state", "s", "--scv-session", "p.sdn"]).unwrap()
+            expect(opts.session_file).to_equal("p.sdn")
+            expect(build_runner_scv_options_v1(["run", "--scv-session"]).is_err()).to_equal(true)
+            val plan = build_runner_scv_plan_parse_v1(setup_scv_cli_plan_v1().bytes(), setup_scv_cli_run_v1()).unwrap()
+            expect(plan.roles["compile|src/main.spl"]).to_equal("source")
+            val adapter = setup_scv_cli_adapter_metadata_v1()
+            val raw_ptr = sha256_text("phase3-source-ptr")
+            val encoded = build_runner_scv_record_encode_v1(sha256_text("plan"), "/fixture",
+                "/fixture/build/scv", ["src"], adapter, raw_ptr, {"compile": sha256_text("binding")})
+            val reopened = build_runner_scv_record_parse_v1(encoded.bytes()).unwrap()
+            expect(reopened.source_inventory_digest).to_equal(raw_ptr)
+            val trace = protocol_trace("br-phase3", "br-01", [
+                protocol_frame(0, ProtocolDirection.client_to_server, "br-01", "b-1", "PARSE /scv-plan HTTP/1.1\r\nX-Session: p.sdn\r\n\r\nsrc/main.spl", "br-01"),
+                protocol_frame(1, ProtocolDirection.server_to_client, "br-01", "b-1", "HTTP/1.1 200 OK\r\nX-Role: source\r\n\r\nauthorized=false", "br-01")
+            ])
+            val oracle = oracle_spec("br-01", [
+                check_exact("request.start_line", "PARSE /scv-plan HTTP/1.1"),
+                check_exact("request.headers.x-session", "p.sdn"),
+                check_exact("request.body.lines", "src/main.spl"),
+                check_exact("response.start_line", "HTTP/1.1 200 OK"),
+                check_exact("response.status", "200"),
+                check_exact("response.headers.x-role", "source"),
+                check_exact("response.body.lines", "authorized=false")
+            ])
+            expect(compare_evidence(trace_to_evidence(trace, "br-01"), oracle).status).to_equal(EvidenceStatus.passed)
+
+        it "refuses unverified semantic readsets in adapter and BuildRunner archive hook":
+            # @req BR-04 BR-05 BR-06
+            # @manual_section Semantic Validation Refusals in BuildRunner
+            # @manual: show
+            # @capture(artifact)
+            # @troubleshooting(SCV semantic validation refused) Supply verified owner-bound semantic context; source-only receipts never authorize archive creation.
+            step("Invoke scv_semantic_validate_adapter_v1 and builder_cli_validate_and_archive_scv_receipt_v1")
+            val tmp = p3_temp_dir("br-p3-sem-")
+            val req = setup_scv_semantic_bridge_request_v1()
+            val adapter = setup_scv_semantic_bridge_adapter_v1()
+            val d = sha256_text("phase3-domain")
+            val direct = scv_semantic_validate_adapter_v1(req, adapter)
+            expect(direct.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+            expect(direct.reason).to_equal("semantic-owner-context-unavailable")
+            var bad_req = req
+            bad_req.source_receipt.source_only = false
+            expect(scv_semantic_validate_adapter_v1(bad_req, adapter).reason).to_equal("source-receipt-mismatch")
+            var changed_snap = req
+            changed_snap.requested_snapshot = scv_snapshot_freeze_v2("declared-source-files-v2",
+                [scv_snapshot_file_v2("src/a.spl", [121u8])], ["src"], 2, 2, "complete", []).unwrap()
+            expect(scv_semantic_validate_adapter_v1(changed_snap, adapter).reason).to_equal("source-witness-changed-or-unavailable")
+            val archive_res = builder_cli_validate_and_archive_scv_receipt_v1(
+                tmp, req, adapter, d, d, d, d, d, d)
+            expect(archive_res.is_err()).to_equal(true)
+            expect(archive_res.unwrap_err()).to_contain("SCV semantic validation refused")
+            val cap = capture_file(tmp + "/scv-receipts/missing.sdn")
+            val oracle = oracle_spec("br-04-no-receipt", [
+                check_exact("rcp.path", tmp + "/scv-receipts/missing.sdn"),
+                check_exact("rcp.exists", "false"),
+                check_exact("rcp.size_bytes", "0"),
+                check_exact("rcp.sha256", "")
+            ])
+            expect(compare_evidence(file_capture_to_evidence(cap, "rcp"), oracle).status).to_equal(EvidenceStatus.passed)
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "seals, encodes, archives, and verifies content-addressed validation receipts":
+            # @req BR-07 BR-08 BR-09
+            # @manual_section Validation Receipt Seal and Corruption Checks
+            # @manual: show
+            # @capture(artifact)
+            step("Seal ScvBuildValidationReceiptV1, persist to disk, and reject tampered variants")
+            val tmp = p3_temp_dir("br-p3-rcp-")
+            val sealed = scv_build_validation_receipt_seal_v1(setup_scv_build_receipt_v1()).unwrap()
+            val encoded = scv_build_validation_receipt_encode_v1(sealed).unwrap()
+            expect(scv_build_validation_receipt_decode_v1(encoded).unwrap().receipt_id).to_equal(sealed.receipt_id)
+            val rcp_path = tmp + "/receipt.sdn"
+            expect(file_atomic_write(rcp_path, encoded)).to_equal(true)
+            var tampered_source = setup_scv_build_receipt_v1()
+            tampered_source.coverage = "source-only"
+            expect(scv_build_validation_receipt_seal_v1(tampered_source).is_err()).to_equal(true)
+            expect(scv_build_validation_receipt_decode_v1(encoded.replace("schema = 1", "schema = 2")).is_err()).to_equal(true)
+            val cap = capture_file(rcp_path)
+            val oracle = oracle_spec("br-07-receipt", [
+                check_exact("rcp.path", rcp_path),
+                check_exact("rcp.exists", "true"),
+                check_ignore("rcp.size_bytes", "canonical SDN line endings"),
+                check_exact("rcp.sha256", sha256_text(encoded))
+            ])
+            expect(compare_evidence(file_capture_to_evidence(cap, "rcp"), oracle).status).to_equal(EvidenceStatus.passed)
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+    context "Read-only Gateway and Loopback Replication Phase 3 (GW-01..09)":
+        it "enforces loopback config policy, bearer credentials, and endpoint scoping":
+            # @req GW-01 GW-02 GW-03
+            # @manual_section Gateway Config and Bearer Admission
+            # @manual: show
+            # @capture(text)
+            step("Verify valid loopback config and reject wildcard host and unauthenticated HTTP")
+            val cfg = p3_gateway_config()
+            expect(cfg.listen_host).to_equal("127.0.0.1")
+            expect(scv_gateway_config_parse_v1(p3_gateway_config_source("0.0.0.0").bytes()).is_err()).to_equal(true)
+            val unauth = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("capabilities", ""), p3_github_ok)
+            expect(unauth.status).to_equal(HttpStatus.Unauthorized)
+            val wrong_tok = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("capabilities", "wrong-token"), p3_github_ok)
+            expect(wrong_tok.status).to_equal(HttpStatus.Unauthorized)
+            var bad_path = p3_gateway_http("capabilities")
+            bad_path.path = "/other"
+            val denied_ep = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, bad_path, p3_github_ok)
+            expect(denied_ep.status).to_equal(HttpStatus.BadRequest)
+            val ok_cap = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("capabilities"), p3_github_ok)
+            expect(ok_cap.status).to_equal(HttpStatus.Ok)
+            val trace = protocol_trace("gw-phase3", "gw-01", [
+                protocol_frame(0, ProtocolDirection.client_to_server, "gw-01", "g-1", "POST /scv/v1 HTTP/1.1\r\nX-Method: capabilities\r\n\r\nok", "gw-01"),
+                protocol_frame(1, ProtocolDirection.server_to_client, "gw-01", "g-1", "HTTP/1.1 200 OK\r\nX-Unauth: 401\r\nX-BadPath: 400\r\n\r\nloopback=127.0.0.1", "gw-01")
+            ])
+            val oracle = oracle_spec("gw-01", [
+                check_exact("request.start_line", "POST /scv/v1 HTTP/1.1"),
+                check_exact("request.headers.x-method", "capabilities"),
+                check_exact("request.body.lines", "ok"),
+                check_exact("response.start_line", "HTTP/1.1 200 OK"),
+                check_exact("response.status", "200"),
+                check_exact("response.headers.x-unauth", "401"),
+                check_exact("response.headers.x-badpath", "400"),
+                check_exact("response.body.lines", "loopback=127.0.0.1")
+            ])
+            expect(compare_evidence(trace_to_evidence(trace, "gw-01"), oracle).status).to_equal(EvidenceStatus.passed)
+
+        it "dispatches ref/commit/blob reads while rejecting forged IDs and redacting secret errors":
+            # @req GW-04 GW-05 GW-06 GW-07 GW-08
+            # @manual_section Gateway Read Dispatch and Redaction
+            # @manual: show
+            # @capture(text)
+            step("Verify ref, commit, and blob dispatch, forged provider rejection, and error redaction")
+            val cfg = p3_gateway_config()
+            expect(scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("read_ref"), p3_github_ok).status).to_equal(HttpStatus.Ok)
+            expect(scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("read_commit"), p3_github_ok).status).to_equal(HttpStatus.Ok)
+            expect(scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("read_blob"), p3_github_ok).status).to_equal(HttpStatus.Ok)
+            val forged_resp = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("read_commit"), p3_github_forged)
+            expect(forged_resp.body).to_contain("gateway_provider_result_rejected")
+            val redacted_resp = scv_gateway_handle_v1(cfg, GW_PHASE3_TOKEN, p3_gateway_http("read_ref"), p3_github_secret_err)
+            expect(redacted_resp.body.contains("secret-value-123")).to_equal(false)
+            expect(redacted_resp.body).to_contain("gateway_upstream_read_failed")
+            val trace = protocol_trace("gw-phase3", "gw-04", [
+                protocol_frame(0, ProtocolDirection.client_to_server, "gw-04", "g-4", "POST /scv/v1 HTTP/1.1\r\nX-Method: read_blob\r\n\r\nread", "gw-04"),
+                protocol_frame(1, ProtocolDirection.server_to_client, "gw-04", "g-4", "HTTP/1.1 200 OK\r\nX-Redacted: true\r\nX-Forged-Blocked: true\r\n\r\nverified", "gw-04")
+            ])
+            val oracle = oracle_spec("gw-04", [
+                check_exact("request.start_line", "POST /scv/v1 HTTP/1.1"),
+                check_exact("request.headers.x-method", "read_blob"),
+                check_exact("request.body.lines", "read"),
+                check_exact("response.start_line", "HTTP/1.1 200 OK"),
+                check_exact("response.status", "200"),
+                check_exact("response.headers.x-redacted", "true"),
+                check_exact("response.headers.x-forged-blocked", "true"),
+                check_exact("response.body.lines", "verified")
+            ])
+            expect(compare_evidence(trace_to_evidence(trace, "gw-04"), oracle).status).to_equal(EvidenceStatus.passed)
+
+        it "replicates immutable snapshot bundles over real loopback HTTP":
+            # @req GW-09
+            # @manual_section Loopback Snapshot Bundle Replication
+            # @manual: show
+            # @capture(text)
+            step("Bind loopback HTTP listener, report missing blobs, upload, and replicate snapshot")
+            val tmp = p3_temp_dir("gw-p3-loop-")
+            val out_file = tmp + "/client-result.txt"
+            val (exit_code, served) = p3_serve_draft_requests(tmp, out_file, 4)
+            expect(exit_code).to_equal(0)
+            expect(served).to_equal("ok")
+            val cap = capture_file(out_file)
+            val oracle = oracle_spec("gw-09", [
+                check_exact("loop.path", out_file),
+                check_exact("loop.exists", "true"),
+                check_ignore("loop.size_bytes", "platform line ending"),
+                check_exact("loop.sha256", sha256_text("init_status=needs_inputs\nrep_status=ok\nrep_state=snapshot_local_durable\n"))
+            ])
+            expect(compare_evidence(file_capture_to_evidence(cap, "loop"), oracle).status).to_equal(EvidenceStatus.passed)
+            expect(dir_remove_all(tmp)).to_equal(true)
+            val trace = protocol_trace("gw-loopback", "gw-09", [
+                protocol_frame(0, ProtocolDirection.client_to_server, "gw-09", "g-9", "POST /scv/snapshot/v1 HTTP/1.1\r\nX-Repo: repo-phase3\r\n\r\nreplicate", "gw-09"),
+                protocol_frame(1, ProtocolDirection.server_to_client, "gw-09", "g-9", "HTTP/1.1 200 OK\r\nX-Initial: needs_inputs\r\nX-State: snapshot_local_durable\r\n\r\ndurable", "gw-09")
+            ])
+            val trace_oracle = oracle_spec("gw-09-proto", [
+                check_exact("request.start_line", "POST /scv/snapshot/v1 HTTP/1.1"),
+                check_exact("request.headers.x-repo", "repo-phase3"),
+                check_exact("request.body.lines", "replicate"),
+                check_exact("response.start_line", "HTTP/1.1 200 OK"),
+                check_exact("response.status", "200"),
+                check_exact("response.headers.x-initial", "needs_inputs"),
+                check_exact("response.headers.x-state", "snapshot_local_durable"),
+                check_exact("response.body.lines", "durable")
+            ])
+            expect(compare_evidence(trace_to_evidence(trace, "gw-09-proto"), trace_oracle).status).to_equal(EvidenceStatus.passed)

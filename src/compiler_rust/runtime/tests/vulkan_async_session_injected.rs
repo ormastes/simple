@@ -1,7 +1,7 @@
 //! Executes the actual async owner modules with an injected Vulkan boundary.
 //! This proves runtime state/lock/resource behavior, not hardware execution.
-//! Run directly with `rustc --edition=2021 --test --cfg 'feature="vulkan"'`
-//! and then execute the produced binary with `--test-threads=1`.
+//! Run directly with `rustc --edition=2021 --test --cfg 'feature="vulkan"'
+//! --cfg simple_hosted_vulkan_unknown_fixture`, then run with `--test-threads=1`.
 extern crate self as ash;
 extern crate self as parking_lot;
 extern crate self as lazy_static;
@@ -11,12 +11,26 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Weak};
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! {
+    static NEXT_LOCK_NOTICE: std::cell::RefCell<Option<(usize, std::sync::mpsc::Sender<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         Self(std::sync::Mutex::new(value))
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        #[cfg(test)]
+        NEXT_LOCK_NOTICE.with(|notice| {
+            let mut notice = notice.borrow_mut();
+            if notice.as_ref().is_some_and(|(address, _)| *address == self as *const Self as usize) {
+                let (_, notify) = notice.take().unwrap();
+                notify.send(()).unwrap();
+            }
+        });
         self.0.lock().unwrap()
     }
 }
@@ -116,8 +130,13 @@ mod vulkan_graphics_runtime_core {
             }
         }
         pub fn wait(&self, timeout: u64) -> Result<(), &'static str> {
+            let delayed_completion = self.device.delayed_wait_completion.lock().take();
             if let Some(sender) = self.device.wait_notice.lock().take() {
                 sender.send(()).unwrap();
+            }
+            if let Some(delayed) = delayed_completion {
+                return delayed.recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| "test wait release missing")?;
             }
             let status = self.state.status.lock().unwrap();
             let (status, _) = self
@@ -143,6 +162,7 @@ mod vulkan_graphics_runtime_core {
         live_commands: Mutex<HashSet<u64>>,
         fences: Mutex<Vec<Weak<FenceState>>>,
         pub wait_notice: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        pub delayed_wait_completion: Mutex<Option<std::sync::mpsc::Receiver<Result<(), &'static str>>>>,
     }
     impl VulkanDevice {
         pub fn begin_compute_command(&self) -> Result<vk::CommandBuffer, &'static str> {
@@ -325,6 +345,132 @@ fn injected_wait_keeps_other_poll_and_snapshot_available() {
     finish(&device, session, &tokens);
 }
 
+fn start_delayed_backpressure_wait(
+    device: &VulkanDevice, session: i64,
+) -> (std::sync::mpsc::Sender<Result<(), &'static str>>, std::thread::JoinHandle<i64>) {
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (complete, completion) = std::sync::mpsc::channel();
+    *device.wait_notice.lock() = Some(started);
+    *device.delayed_wait_completion.lock() = Some(completion);
+    let waiter = std::thread::spawn(move || rt_vulkan_async_session_acquire(session));
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    (complete, waiter)
+}
+
+// Call while holding STATE. The observer captures its ticket before it
+// announces that it is about to lock STATE for its native fence query.
+fn start_poll_before_fence_query(session: i64, token: i64) -> std::thread::JoinHandle<i64> {
+    let (querying, query) = std::sync::mpsc::channel();
+    let observer = std::thread::spawn(move || {
+        NEXT_LOCK_NOTICE.with(|notice| {
+            *notice.borrow_mut() = Some((&*STATE as *const _ as usize, querying));
+        });
+        rt_vulkan_async_session_poll(session, token)
+    });
+    query.recv_timeout(Duration::from_secs(2)).unwrap();
+    observer
+}
+
+fn finish_unknown_interleaving(device: &VulkanDevice, session: i64, token: i64) {
+    assert_eq!(rt_vulkan_async_session_poll(session, token), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_retire(session, token), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_acquire(session), ASYNC_CLOSED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 0);
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_RETIRED);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 3);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(rt_vulkan_async_session_close(session), ASYNC_RETIRED);
+}
+
+#[test]
+fn injected_delayed_backpressure_wait_keeps_concurrent_unknown() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (complete, waiter) = start_delayed_backpressure_wait(&device, session);
+
+    device.signal(0, -1);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_UNKNOWN);
+    complete.send(Ok(())).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_UNKNOWN);
+    finish_unknown_interleaving(&device, session, tokens[0]);
+}
+
+#[test]
+fn injected_concurrent_poll_preserves_exact_completion() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (complete, waiter) = start_delayed_backpressure_wait(&device, session);
+
+    device.signal(0, 1);
+    let state = STATE.lock();
+    let observer = start_poll_before_fence_query(session, tokens[0]);
+    complete.send(Ok(())).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_WOULD_BLOCK);
+    drop(state);
+
+    assert_eq!(observer.join().unwrap(), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(rt_vulkan_async_session_retire(session, tokens[0]), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 1);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_INVALID);
+    finish(&device, session, &tokens[1..]);
+}
+
+#[test]
+fn injected_exact_fence_wait_unknown_overrides_unretired_completion() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (complete, waiter) = start_delayed_backpressure_wait(&device, session);
+
+    device.signal(0, 1);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_RETIRED);
+    device.signal(0, -1);
+    complete.send(Err("device lost")).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_UNKNOWN);
+    finish_unknown_interleaving(&device, session, tokens[0]);
+}
+
+#[test]
+fn injected_exact_fence_poll_unknown_overrides_unretired_completion() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (complete, waiter) = start_delayed_backpressure_wait(&device, session);
+    let state = STATE.lock();
+    let observer = start_poll_before_fence_query(session, tokens[0]);
+
+    device.signal(0, -1);
+    complete.send(Ok(())).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_WOULD_BLOCK);
+    drop(state);
+
+    assert_eq!(observer.join().unwrap(), ASYNC_UNKNOWN);
+    finish_unknown_interleaving(&device, session, tokens[0]);
+}
+
+#[test]
+fn injected_exact_fence_successful_poll_keeps_existing_unknown() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (complete, waiter) = start_delayed_backpressure_wait(&device, session);
+    let state = STATE.lock();
+    let observer = start_poll_before_fence_query(session, tokens[0]);
+
+    device.signal(0, -1);
+    complete.send(Err("device lost")).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_UNKNOWN);
+    device.signal(0, 1);
+    drop(state);
+
+    assert_eq!(observer.join().unwrap(), ASYNC_UNKNOWN);
+    finish_unknown_interleaving(&device, session, tokens[0]);
+}
+
 #[test]
 fn injected_timeout_retains_exact_command_and_buffer_owners() {
     let _test = TEST_GATE.lock();
@@ -429,17 +575,50 @@ fn injected_snapshots_reject_stale_tokens_and_wrong_sessions() {
 }
 
 #[test]
-fn injected_status_failure_can_recover_without_publishing_a_frame() {
+fn injected_status_failure_releases_only_after_exact_session_quiescence() {
     let _test = TEST_GATE.lock();
     let (device, session) = setup(3, 0);
-    let token = submit(session);
+    let token = rt_vulkan_async_session_acquire(session);
+    let command = rt_vulkan_async_session_command(session, token);
+    let drops = Arc::new(AtomicUsize::new(0));
+    STATE
+        .lock()
+        .compute_commands
+        .get_mut(&command)
+        .unwrap()
+        .buffers
+        .push(Arc::new(Buffer {
+            drops: drops.clone(),
+            bytes: 256,
+        }));
+    assert!(rt_vulkan_async_session_submit(session, token) > 0);
+
     device.signal(0, -1);
     assert_eq!(rt_vulkan_async_session_poll(session, token), ASYNC_UNKNOWN);
     assert_eq!(rt_vulkan_async_session_retire(session, token), ASYNC_UNKNOWN);
-    assert_eq!(rt_vulkan_async_session_recover(session), 1);
+    assert_eq!(rt_vulkan_async_session_recover(session + 1000), ASYNC_INVALID);
+    assert_eq!(device.idle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+
+    device.idle_fails.store(true, Ordering::SeqCst);
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_UNKNOWN);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(rt_vulkan_async_session_poll(session, token), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+
+    device.idle_fails.store(false, Ordering::SeqCst);
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_RETIRED);
+    assert_eq!(device.idle_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
     assert_eq!(word(session, 22), 1);
-    assert_eq!(rt_vulkan_async_session_close(session), 1);
+    assert_eq!(rt_vulkan_async_session_acquire(session), ASYNC_CLOSED);
+    assert_eq!(rt_vulkan_async_session_close(session), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -460,4 +639,33 @@ fn z_injected_failed_recovery_quarantines_without_fabricated_release() {
     assert_eq!(word(session, 4), 1);
     assert_eq!(rt_vulkan_async_session_create(3), 0);
     assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+}
+
+#[cfg(simple_hosted_vulkan_unknown_fixture)]
+mod vulkan_hosted_compute_fixture;
+
+#[cfg(simple_hosted_vulkan_unknown_fixture)]
+mod hosted_unknown {
+    use super::*;
+
+    #[no_mangle]
+    pub extern "C" fn rt_simple_gpu_provider_abi_version() -> i64 {
+        1
+    }
+
+    #[no_mangle]
+    pub extern "C" fn rt_simple_gpu_provider_backend_bits() -> i64 {
+        2
+    }
+
+    /// Test-only boundary. Native ownership and all session operations below
+    /// the boundary remain the real async implementation included above.
+    #[no_mangle]
+    pub extern "C" fn simple_test_vulkan_install_unknown_device() {
+        vulkan_hosted_compute_fixture::reset();
+        let device = Arc::new(VulkanDevice::default());
+        device.submit_outcome.store(2, Ordering::SeqCst);
+        *STATE.lock() = VulkanState::new();
+        STATE.lock().device = Some(device);
+    }
 }

@@ -239,6 +239,13 @@ pub fn phase_cell_awaiting_v1(table: PhaseCellTableV1, consumer: text) -> text:
         return ""
     table.awaiting[consumer]
 
+fn phase_cell_release_waiters_v1(edges: Dict<text, text>, key: text, released: [text]) -> Dict<text, text>:
+    var awaiting = edges
+    for waiter in released:
+        if awaiting.contains_key(waiter) and awaiting[waiter] == key:
+            awaiting.remove(waiter)
+    awaiting
+
 # Move a pending cell to a terminal state and release its waiters in
 # registration order. Any terminal state refuses a second transition.
 fn phase_cell_settle_v1(table: PhaseCellTableV1, key: text, state: PhaseCellStateV1, value: text,
@@ -250,11 +257,8 @@ fn phase_cell_settle_v1(table: PhaseCellTableV1, key: text, state: PhaseCellStat
         val what = if phase_cell_state_code_v1(cell.state) == 1: "already published" else: "already failed"
         return Err("phase cell '{key}' is {what}; a frozen cell cannot change")
     var cells = table.cells
-    var awaiting = table.awaiting
     val released = cell.waiters
-    for waiter in released:
-        if awaiting.contains_key(waiter) and awaiting[waiter] == key:
-            awaiting.remove(waiter)
+    val awaiting = phase_cell_release_waiters_v1(table.awaiting, key, released)
     cells[key] = PhaseCellV1(phase: cell.phase, module: cell.module, state: state,
                              value: value, failure: failure, waiters: [])
     Ok((PhaseCellTableV1(cells: cells, awaiting: awaiting), released))
@@ -267,6 +271,28 @@ pub fn phase_cell_publish_v1(table: PhaseCellTableV1, key: text, value: text) ->
 pub fn phase_cell_fail_v1(table: PhaseCellTableV1, key: text, reason: text) -> Result<(PhaseCellTableV1, [text]), text>:
     val why = if reason.len() == 0: "producer failed" else: reason
     phase_cell_settle_v1(table, key, PhaseCellStateV1.Failed, "", why)
+
+# Use after the cell's owner has invalidated reads. Return the consumers that
+# must wake and revalidate the owner. Remove the cell's own dependency as well.
+# @allow(primitive_api) uses the phase-cell dependency graph's text identities.
+pub fn phase_cell_retire_v1(table: PhaseCellTableV1, key: text) -> Result<(PhaseCellTableV1, [text]), text>:
+    if not table.cells.contains_key(key):
+        return Err("phase cell '{key}' is not declared")
+    val released = table.cells[key].waiters
+    var cells = table.cells
+    var awaiting = phase_cell_release_waiters_v1(table.awaiting, key, released)
+    if awaiting.contains_key(key):
+        val dependency = awaiting[key]
+        awaiting.remove(key)
+        var producer = cells[dependency]
+        var remaining: [text] = []
+        for waiter in producer.waiters:
+            if waiter != key:
+                remaining.push(waiter)
+        producer.waiters = remaining
+        cells[dependency] = producer
+    cells.remove(key)
+    Ok((PhaseCellTableV1(cells: cells, awaiting: awaiting), released))
 
 pub fn phase_cell_await_v1(table: PhaseCellTableV1, consumer: text, producer: text) -> Result<(PhaseCellTableV1, PhaseAwaitOutcomeV1), text>:
     if not table.cells.contains_key(producer):
@@ -303,3 +329,320 @@ pub fn phase_cell_await_v1(table: PhaseCellTableV1, consumer: text, producer: te
                                   value: cell.value, failure: cell.failure, waiters: waiters)
     awaiting[consumer] = producer
     Ok((PhaseCellTableV1(cells: cells, awaiting: awaiting), PhaseAwaitOutcomeV1.Waiting))
+
+# ---------------------------------------------------------------------------
+# Compact NotInit<T> construction handle (REQ-ATTR-07..12) and generation-
+# checked region/node handles (REQ-ATTR-13..15)
+# ---------------------------------------------------------------------------
+
+val NOT_INIT_WORD_BITS: i64 = 62
+
+fn not_init_bit_v1(offset: i64) -> i64:
+    var out = 1
+    var k = 0
+    while k < offset:
+        out = out * 2
+        k = k + 1
+    out
+
+fn not_init_has_bit_v1(mask: i64, offset: i64) -> bool:
+    val bit = not_init_bit_v1(offset)
+    (mask & bit) != 0
+
+struct NotInitStateV1:
+    type_name: text
+    field_names: [text]
+    mask: i64
+    overflow_masks: [i64]
+    req_mask: i64
+    req_overflow: [i64]
+    values: Dict<text, text>
+    finished: bool
+    discarded: bool
+
+class NotInitNodeV1<T>:
+    payload: T?
+    state: NotInitStateV1
+
+fn not_init_field_index_v1(fields: [text], name: text) -> i64:
+    var i = 0
+    while i < fields.len():
+        if fields[i] == name:
+            return i
+        i = i + 1
+    -1
+
+fn not_init_mask_get_v1(mask: i64, overflow: [i64], index: i64) -> bool:
+    if index < NOT_INIT_WORD_BITS:
+        return not_init_has_bit_v1(mask, index)
+    val word_idx = (index - NOT_INIT_WORD_BITS) / NOT_INIT_WORD_BITS
+    val bit_idx = (index - NOT_INIT_WORD_BITS) % NOT_INIT_WORD_BITS
+    if word_idx < 0 or word_idx >= overflow.len():
+        return false
+    not_init_has_bit_v1(overflow[word_idx], bit_idx)
+
+fn not_init_mask_set_v1(mask: i64, overflow: [i64], index: i64) -> (i64, [i64]):
+    if index < NOT_INIT_WORD_BITS:
+        val bit = not_init_bit_v1(index)
+        return (mask | bit, overflow)
+    val word_idx = (index - NOT_INIT_WORD_BITS) / NOT_INIT_WORD_BITS
+    val bit_idx = (index - NOT_INIT_WORD_BITS) % NOT_INIT_WORD_BITS
+    var next_overflow: [i64] = []
+    for w in overflow:
+        next_overflow.push(w)
+    while next_overflow.len() <= word_idx:
+        next_overflow.push(0)
+    next_overflow[word_idx] = next_overflow[word_idx] | not_init_bit_v1(bit_idx)
+    (mask, next_overflow)
+
+impl NotInitNodeV1<T>:
+    static fn begin(type_name: text, field_names: [text], required_fields: [text]) -> NotInitNodeV1<T>:
+        var req_mask: i64 = 0
+        var req_overflow: [i64] = []
+        for req in required_fields:
+            val idx = not_init_field_index_v1(field_names, req)
+            if idx >= 0:
+                val updated = not_init_mask_set_v1(req_mask, req_overflow, idx)
+                req_mask = updated.0
+                req_overflow = updated.1
+        val st = NotInitStateV1(
+            type_name: type_name,
+            field_names: field_names,
+            mask: 0,
+            overflow_masks: [],
+            req_mask: req_mask,
+            req_overflow: req_overflow,
+            values: {},
+            finished: false,
+            discarded: false
+        )
+        NotInitNodeV1(payload: None, state: st)
+
+    fn is_field_initialized(field_name: text) -> bool:
+        val idx = not_init_field_index_v1(self.state.field_names, field_name)
+        if idx < 0:
+            return false
+        not_init_mask_get_v1(self.state.mask, self.state.overflow_masks, idx)
+
+    fn missing_fields() -> [text]:
+        var missing: [text] = []
+        var i = 0
+        while i < self.state.field_names.len():
+            val req = not_init_mask_get_v1(self.state.req_mask, self.state.req_overflow, i)
+            val init_done = not_init_mask_get_v1(self.state.mask, self.state.overflow_masks, i)
+            if req and not init_done:
+                missing.push(self.state.field_names[i])
+            i = i + 1
+        missing
+
+    fn bitmask() -> i64:
+        self.state.mask
+
+    fn is_finished() -> bool:
+        self.state.finished
+
+    fn is_discarded() -> bool:
+        self.state.discarded
+
+    fn assigned_value(field_name: text) -> text?:
+        if self.state.values.contains_key(field_name):
+            return Some(self.state.values[field_name])
+        None
+
+    me set_field_value(field_name: text, value_repr: text) -> Result<bool, text>:
+        if self.state.finished:
+            return Err("NotInit<{self.state.type_name}>: already finished")
+        if self.state.discarded:
+            return Err("NotInit<{self.state.type_name}>: already discarded")
+        val idx = not_init_field_index_v1(self.state.field_names, field_name)
+        if idx < 0:
+            return Err("NotInit<{self.state.type_name}>: unknown field '{field_name}'")
+        if not_init_mask_get_v1(self.state.mask, self.state.overflow_masks, idx):
+            return Err("NotInit<{self.state.type_name}>: field '{field_name}' already initialized")
+        val updated = not_init_mask_set_v1(self.state.mask, self.state.overflow_masks, idx)
+        var next_values = self.state.values
+        next_values[field_name] = value_repr
+        self.state = NotInitStateV1(
+            type_name: self.state.type_name,
+            field_names: self.state.field_names,
+            mask: updated.0,
+            overflow_masks: updated.1,
+            req_mask: self.state.req_mask,
+            req_overflow: self.state.req_overflow,
+            values: next_values,
+            finished: false,
+            discarded: false
+        )
+        Ok(true)
+
+    me set_field(field_name: text, value: T) -> Result<bool, text>:
+        val res = self.set_field_value(field_name, "assigned")
+        if res.is_err():
+            return res
+        self.payload = Some(value)
+        Ok(true)
+
+    me try_finish(materialized: T) -> Result<T, [text]>:
+        if self.state.finished:
+            return Err(["already_finished"])
+        if self.state.discarded:
+            return Err(["already_discarded"])
+        val missing = self.missing_fields()
+        if missing.len() > 0:
+            return Err(missing)
+        self.state = NotInitStateV1(
+            type_name: self.state.type_name,
+            field_names: self.state.field_names,
+            mask: self.state.mask,
+            overflow_masks: self.state.overflow_masks,
+            req_mask: self.state.req_mask,
+            req_overflow: self.state.req_overflow,
+            values: self.state.values,
+            finished: true,
+            discarded: false
+        )
+        self.payload = Some(materialized)
+        Ok(materialized)
+
+    me discard() -> Result<bool, text>:
+        if self.state.finished:
+            return Err("NotInit<{self.state.type_name}>: already finished")
+        if self.state.discarded:
+            return Err("NotInit<{self.state.type_name}>: already discarded")
+        self.state = NotInitStateV1(
+            type_name: self.state.type_name,
+            field_names: self.state.field_names,
+            mask: self.state.mask,
+            overflow_masks: self.state.overflow_masks,
+            req_mask: self.state.req_mask,
+            req_overflow: self.state.req_overflow,
+            values: self.state.values,
+            finished: false,
+            discarded: true
+        )
+        Ok(true)
+
+    fn check_scope_exit() -> Result<bool, text>:
+        if self.state.finished or self.state.discarded:
+            return Ok(true)
+        Err("NotInit<{self.state.type_name}> left unfinished on scope exit without discard")
+
+type NotInit<T> = NotInitNodeV1<T>
+
+struct NodeRegionHandleV1:
+    table_id: i64
+    region_id: i64
+    region_generation: i64
+    obj_id: i64
+    node_id: i64
+    node_generation: i64
+
+class NodeRegionTableV1:
+    table_id: i64
+    region_gens: [i64]
+    region_active: [bool]
+    node_regions: [i64]
+    node_objs: [i64]
+    node_gens: [i64]
+    node_active: [bool]
+    retired_nodes: i64
+    retired_regions: i64
+    next_gen: i64
+
+impl NodeRegionTableV1:
+    static fn create(table_id: i64) -> NodeRegionTableV1:
+        NodeRegionTableV1(
+            table_id: table_id,
+            region_gens: [],
+            region_active: [],
+            node_regions: [],
+            node_objs: [],
+            node_gens: [],
+            node_active: [],
+            retired_nodes: 0,
+            retired_regions: 0,
+            next_gen: 1
+        )
+
+    me alloc_region() -> i64:
+        val rid = self.region_gens.len()
+        val g = self.next_gen
+        self.next_gen = self.next_gen + 1
+        self.region_gens = self.region_gens.push(g)
+        self.region_active = self.region_active.push(true)
+        rid
+
+    me alloc_node(region_id: i64, obj_id: i64) -> Result<NodeRegionHandleV1, text>:
+        if region_id < 0 or region_id >= self.region_active.len():
+            return Err("invalid region_id {region_id}")
+        if not self.region_active[region_id]:
+            return Err("region {region_id} is retired")
+        val nid = self.node_gens.len()
+        val ng = self.next_gen
+        self.next_gen = self.next_gen + 1
+        self.node_regions = self.node_regions.push(region_id)
+        self.node_objs = self.node_objs.push(obj_id)
+        self.node_gens = self.node_gens.push(ng)
+        self.node_active = self.node_active.push(true)
+        Ok(NodeRegionHandleV1(
+            table_id: self.table_id,
+            region_id: region_id,
+            region_generation: self.region_gens[region_id],
+            obj_id: obj_id,
+            node_id: nid,
+            node_generation: ng
+        ))
+
+    fn validate_handle(h: NodeRegionHandleV1) -> Result<i64, text>:
+        if h.table_id != self.table_id:
+            return Err("wrong store: handle belongs to table {h.table_id}, expected {self.table_id}")
+        if h.region_id < 0 or h.region_id >= self.region_active.len():
+            return Err("invalid region_id {h.region_id}")
+        if not self.region_active[h.region_id] or self.region_gens[h.region_id] != h.region_generation:
+            return Err("stale region handle: region {h.region_id} retired")
+        if h.node_id < 0 or h.node_id >= self.node_active.len():
+            return Err("invalid node_id {h.node_id}")
+        if self.node_regions[h.node_id] != h.region_id or self.node_objs[h.node_id] != h.obj_id:
+            return Err("wrong store/object binding for node {h.node_id}")
+        if not self.node_active[h.node_id] or self.node_gens[h.node_id] != h.node_generation:
+            return Err("retired node handle: node {h.node_id} gen {h.node_generation}")
+        Ok(h.node_id)
+
+    me retire_node(h: NodeRegionHandleV1) -> Result<bool, text>:
+        val nid = self.validate_handle(h)?
+        self.node_active[nid] = false
+        self.node_gens[nid] = self.next_gen
+        self.next_gen = self.next_gen + 1
+        self.retired_nodes = self.retired_nodes + 1
+        Ok(true)
+
+    me retire_region(region_id: i64) -> Result<bool, text>:
+        if region_id < 0 or region_id >= self.region_active.len():
+            return Err("invalid region_id {region_id}")
+        if not self.region_active[region_id]:
+            return Err("region {region_id} already retired")
+        self.region_active[region_id] = false
+        self.region_gens[region_id] = self.next_gen
+        self.next_gen = self.next_gen + 1
+        var i = 0
+        while i < self.node_regions.len():
+            if self.node_regions[i] == region_id and self.node_active[i]:
+                self.node_active[i] = false
+                self.node_gens[i] = self.next_gen
+                self.next_gen = self.next_gen + 1
+                self.retired_nodes = self.retired_nodes + 1
+            i = i + 1
+        self.retired_regions = self.retired_regions + 1
+        Ok(true)
+
+    fn live_node_count() -> i64:
+        self.node_active.len() - self.retired_nodes
+
+    fn retired_node_count() -> i64:
+        self.retired_nodes
+
+    fn retired_region_count() -> i64:
+        self.retired_regions
+
+export NotInitStateV1, NotInitNodeV1, NotInit
+export NodeRegionHandleV1, NodeRegionTableV1

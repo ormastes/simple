@@ -150,46 +150,76 @@ self_test() {
         exit 1
     }
 
+    self_test_path_listing_errors || return 1
     echo "STATUS: PASS direct-env-runtime-guard self-test"
 }
+
+self_test_path_listing_errors() (
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_PREFIX
+    fixture=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$fixture"' EXIT
+    mkdir -p "$fixture/scripts/audit" || exit 1
+    cp "$ROOT_DIR/scripts/audit/direct-env-runtime-guard.shs" \
+        "$fixture/scripts/audit/direct-env-runtime-guard.shs" || exit 1
+    printf '%s\n' "gitdir: $fixture/missing-gitdir" > "$fixture/.git" || exit 1
+
+    for mode in --all --working --staged; do
+        rc=0
+        output=$(sh "$fixture/scripts/audit/direct-env-runtime-guard.shs" "$mode" 2>&1) || rc=$?
+        case "$output" in
+            *"STATUS: ERROR direct-env-runtime-guard: cannot enumerate $mode paths"*)
+                [ "$rc" -eq 2 ] && continue
+                ;;
+        esac
+        printf '%s\n' "STATUS: FAIL direct-env-runtime-guard self-test $mode lost Git failure (exit $rc)" >&2
+        printf '%s\n' "$output" >&2
+        exit 1
+    done
+)
 
 if [ "$MODE" = "--self-test" ]; then
     self_test
     exit 0
 fi
 
+guard_error() {
+    printf '%s\n' "STATUS: ERROR direct-env-runtime-guard: $*" >&2
+    exit 2
+}
+
 paths_for_mode() {
     case "$MODE" in
         --all)
             if [ -e .git ]; then
-                git ls-files src/app src/lib/gc_async_mut | grep '\.spl$' || true
+                git -c core.quotePath=false ls-files -- src/app src/lib/gc_async_mut
             elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then
-                jj file list src/app src/lib/gc_async_mut | grep '\.spl$' || true
+                jj file list src/app src/lib/gc_async_mut
             fi
             ;;
         --working)
             if [ -e .git ]; then
-                {
-                    git diff --name-only -- src/app src/lib/gc_async_mut
-                    git ls-files --others --exclude-standard -- src/app src/lib/gc_async_mut
-                } | grep '\.spl$' || true
+                git -c core.quotePath=false diff --name-only -- src/app src/lib/gc_async_mut || return $?
+                git -c core.quotePath=false ls-files --others --exclude-standard -- src/app src/lib/gc_async_mut
             elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then
-                jj diff --name-only -- src/app src/lib/gc_async_mut | grep '\.spl$' || true
+                jj diff --name-only -- src/app src/lib/gc_async_mut
             fi
             ;;
         --staged)
             if [ -e .git ]; then
-                git diff --cached --name-only -- src/app src/lib/gc_async_mut | grep '\.spl$' || true
+                git -c core.quotePath=false diff --cached --name-only -- src/app src/lib/gc_async_mut
             fi
             ;;
     esac
 }
 
+paths=$(paths_for_mode) || guard_error "cannot enumerate $MODE paths"
+paths=$(printf '%s\n' "$paths" | sort -u) || guard_error "cannot sort $MODE paths"
 failures=""
-for path in $(paths_for_mode | sort -u); do
+while IFS= read -r path; do
+    case "$path" in *.spl) ;; *) continue ;; esac
     [ -f "$path" ] || continue
     is_allowed_owner "$path" && continue
-    if grep -nE "$FORBIDDEN_DIRECT_ENV_PROCESS_RE" "$path" >/tmp/direct-env-runtime-guard.$$ 2>/dev/null; then
+    if matches=$(grep -nE "$FORBIDDEN_DIRECT_ENV_PROCESS_RE" "$path"); then
         # Windows junction materialization exposes tracked directory aliases as
         # apparent untracked app descendants. Skip only independently proven,
         # exact HEAD duplicates; missing Python or any ambiguity keeps scanning.
@@ -207,10 +237,15 @@ for path in $(paths_for_mode | sort -u); do
         while IFS= read -r line; do
             failures="${failures}${path}:${line}
 "
-        done < /tmp/direct-env-runtime-guard.$$
+        done <<EOF
+$matches
+EOF
+    elif [ "$?" -ne 1 ]; then
+        guard_error "cannot inspect $path"
     fi
-done
-rm -f /tmp/direct-env-runtime-guard.$$
+done <<EOF
+$paths
+EOF
 
 if [ -n "$failures" ]; then
     printf '%s' "$failures" >&2

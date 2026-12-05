@@ -1,10 +1,13 @@
 # Content-addressed runtime objects. Every cache failure is a miss; compilation
 # remains authoritative. Published object bytes are never handed to a mutator.
 use std.io_runtime.{file_copy, file_delete, file_hash_sha256_or_empty, dir_create_all}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_atomic_write, file_size, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
 
 pub fn runtime_object_cache_digest_valid_v1(value: text) -> bool:
     if value.len() != 64:
@@ -23,28 +26,39 @@ pub fn runtime_object_cache_material_v1(compiler_digest: text, toolchain_digest:
     """
     if not runtime_object_cache_digest_valid_v1(compiler_digest) or not runtime_object_cache_digest_valid_v1(toolchain_digest) or not runtime_object_cache_digest_valid_v1(preprocessed_digest):
         return Err("runtime object cache requires complete SHA-256 identities")
-    var out = "simple-runtime-object-material-v1\n{compiler_digest}\n{toolchain_digest}\n{preprocessed_digest}\n{options.len()}\n"
+    var parts: [text] = [
+        "simple-runtime-object-material-v1\n{compiler_digest}\n{toolchain_digest}\n{preprocessed_digest}\n{options.len()}\n"
+    ]
     for option in options:
         if option.len() < 0:
             return Err("runtime object cache argument is invalid")
-        out = out + "{option.len()}:" + option
-    Ok(out)
+        parts.push("{option.len()}:" + option)
+    Ok(parts.join(""))
+
+var _rt_cache_root_verified_v1: Dict<text, bool> = {}
 
 fn runtime_object_cache_root_v1(root: text) -> bool:
     if root.len() <= 0:
         return false
+    if _rt_cache_root_verified_v1.contains_key(root) and dir_is_real_no_follow(root) and dir_is_real_no_follow(root + "/objects") and dir_is_real_no_follow(root + "/keys"):
+        return true
     if not dir_create_all(root) or not dir_is_real_no_follow(root):
         return false
     for leaf in ["objects", "keys"]:
         val path = root + "/" + leaf
         if not dir_create_all(path) or not dir_is_real_no_follow(path):
             return false
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _rt_cache_root_verified_v1[root] = true
     true
 
 pub fn runtime_object_cache_key_v1(root: text, material: text) -> Result<text, text>:
-    """Hash framed metadata through the bounded file-digest owner."""
+    """Hash framed metadata in memory via native SHA-256, falling back to bounded file digest."""
     if material.len() <= 0 or not runtime_object_cache_root_v1(root):
         return Err("runtime object cache metadata root is unavailable")
+    val fast_digest = sha256_text(material)
+    if runtime_object_cache_digest_valid_v1(fast_digest):
+        return Ok(fast_digest)
     val stage = secure_temp_dir(root, "runtime-key-")?
     val path = stage + "/material"
     var digest = ""
@@ -76,7 +90,8 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     if path_identity_contains(cache_identity.unwrap(), parent_identity.unwrap()):
         return false
     val index_limit = "simple-runtime-object-index-v1".len() + 1 + 64 + 1 + 64 + 1
-    val index = file_read_regular_no_follow_bounded(root + "/keys/" + key, index_limit)
+    val index_path = root + "/keys/" + key
+    val index = file_read_regular_no_follow_bounded(index_path, index_limit)
     if index.is_err(): return false
     val rows = index.unwrap().split("\n")
     if rows.len() != 4 or rows[0] != "simple-runtime-object-index-v1" or rows[1] != key or rows[3] != "":
@@ -85,10 +100,9 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     if not runtime_object_cache_digest_valid_v1(digest):
         return false
     val cache_object = root + "/objects/" + digest
-    if file_size(cache_object) <= 0 or file_hash_sha256_or_empty(cache_object) != digest:
-        # Object swept by the size cap (or damaged): drop the dangling key so
-        # keys/ does not grow without bound.
-        val _dangling = file_delete(root + "/keys/" + key)
+    if file_size(cache_object) <= 0:
+        # Object swept by the size cap: drop its dangling key.
+        val _dangling = file_delete(index_path)
         return false
     val staged = secure_temp_dir(parent, "runtime-cache-hit-")
     if staged.is_err():
@@ -96,11 +110,15 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     val stage = staged.unwrap()
     val copy = stage + "/object"
     var complete = false
-    if file_copy(cache_object, copy) and file_hash_sha256_or_empty(copy) == digest:
-        # Never open an existing destination for overwrite: it may be a hard
-        # link or symlink to immutable cached bytes. A collision is a miss.
-        val published = file_publish_noreplace(copy, destination)
-        if published.is_ok(): complete = published.unwrap()
+    if file_copy(cache_object, copy):
+        # Authenticate the private bytes that will be published.
+        val copied_digest = file_hash_sha256_or_empty(copy)
+        if copied_digest == digest:
+            # Never overwrite a destination that may alias cached bytes.
+            val published = file_publish_noreplace(copy, destination)
+            if published.is_ok(): complete = published.unwrap()
+        elif runtime_object_cache_digest_valid_v1(copied_digest):
+            val _damaged = file_delete(index_path)
     file_delete(copy)
     dir_remove(stage, false)
     if complete:

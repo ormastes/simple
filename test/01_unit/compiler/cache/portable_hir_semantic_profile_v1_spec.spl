@@ -7,10 +7,12 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind,
     SymbolTable, ScopeId, ScopeKind, Effect, EffectKind}
 use compiler.hir.hir_definitions.{HirFunction, HirParam, HirBlock, HirStmt,
-    HirStmtKind, HirExpr, HirExprKind, HirCallArg, HirUnaryOp}
+    HirStmtKind, HirExpr, HirExprKind, HirCallArg, HirUnaryOp, HirContractBlock,
+    HirContractOutcome}
 use compiler.common.attributes.{FunctionAttr, ExportAttr, DriverManifestAttr,
     DriverManifestAttrKind, vhdl_hardware_metadata_default}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.function_cold_attrs_v1.{cold_with_export_attr_v1, cold_with_driver_manifest_attr_v1, cold_with_vhdl_metadata_v1, cold_with_verification_contract_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_codec.{HirDecodeLimits, hir_module_encode_canonical,
     hir_module_decode_bounded, hir_canonical_codec_generated_available_v1,
@@ -56,12 +58,11 @@ fn function(id: SymbolId, name: text, params: [HirParam], body: HirBlock,
         visibility: if public_: Visibility.Public else: Visibility.Private,
         is_async: false, is_static: false, is_public: public_, is_method: false,
         is_mutable: false, is_const: false, is_extern: false,
-        func_attr: FunctionAttr.default(), has_export_attr: false, export_attr: nil,
-        has_driver_manifest_attr: false, driver_manifest_attr: nil,
-        has_suspension: false, has_vhdl_metadata: false, vhdl_metadata: nil,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
         has_doc_comment: false, doc_comment: "", span: span(),
         is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
-        verification_contract: nil, is_generic_template: false)
+        is_generic_template: false)
 
 fn given_typed_base_helper_module() -> HirModule:
     var symbols = SymbolTable.new()
@@ -351,7 +352,7 @@ describe "Portable HIR semantic SIO profile":
         for key in export_payload.functions.keys():
             if export_payload.functions[key].name == "entry":
                 var entry_fn = export_payload.functions[key]
-                entry_fn.export_attr = ExportAttr(is_export_c: false, export_name: "")
+                entry_fn.cold = cold_with_export_attr_v1(entry_fn.cold, Some(ExportAttr(is_export_c: false, export_name: "")))
                 export_payload.functions[key] = entry_fn
         expect(portable_hir_semantics_valid_v1(export_payload)).to_equal(false)
 
@@ -359,9 +360,9 @@ describe "Portable HIR semantic SIO profile":
         for key in driver_payload.functions.keys():
             if driver_payload.functions[key].name == "entry":
                 var entry_fn = driver_payload.functions[key]
-                entry_fn.driver_manifest_attr = DriverManifestAttr(
+                entry_fn.cold = cold_with_driver_manifest_attr_v1(entry_fn.cold, Some(DriverManifestAttr(
                     kind: DriverManifestAttrKind.Driver, driver_class: 0, vendor: 0,
-                    device_ids: [], version: "", abi: "")
+                    device_ids: [], version: "", abi: "")))
                 driver_payload.functions[key] = entry_fn
         expect(portable_hir_semantics_valid_v1(driver_payload)).to_equal(false)
 
@@ -369,9 +370,18 @@ describe "Portable HIR semantic SIO profile":
         for key in vhdl_payload.functions.keys():
             if vhdl_payload.functions[key].name == "entry":
                 var entry_fn = vhdl_payload.functions[key]
-                entry_fn.vhdl_metadata = vhdl_hardware_metadata_default()
+                entry_fn.cold = cold_with_vhdl_metadata_v1(entry_fn.cold, Some(vhdl_hardware_metadata_default()))
                 vhdl_payload.functions[key] = entry_fn
         expect(portable_hir_semantics_valid_v1(vhdl_payload)).to_equal(false)
+
+        var contract_payload = given_typed_base_helper_module()
+        for key in contract_payload.functions.keys():
+            if contract_payload.functions[key].name == "entry":
+                var entry_fn = contract_payload.functions[key]
+                entry_fn.cold = cold_with_verification_contract_v1(entry_fn.cold, Some(HirContractBlock(
+                    clauses: [], proof_uses: "", outcome: HirContractOutcome.Plain)))
+                contract_payload.functions[key] = entry_fn
+        expect(portable_hir_semantics_valid_v1(contract_payload)).to_equal(false)
 
         var target = given_typed_base_helper_module()
         for key in target.functions.keys():

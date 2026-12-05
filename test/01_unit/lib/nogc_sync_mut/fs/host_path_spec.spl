@@ -28,7 +28,8 @@
 use std.spec.step
 
 use std.spec.{describe, it, assert_equal, assert_true}
-use std.nogc_sync_mut.fs.host_path.{host_path_native_for, host_path_canonical_for, host_path_native, host_is_windows_host}
+use std.io_runtime.{file_exists, file_write, file_read, file_delete, getpid}
+use std.nogc_sync_mut.fs.host_path.{host_path_native_for, host_path_canonical_for, host_path_native, host_path_canonical, host_path_is_absolute, host_path_is_absolute_for, host_is_windows_host, host_path_native_windows_tmp}
 
 fn _bs() -> text:
     "\\"
@@ -108,10 +109,17 @@ describe "host_path boundary converter":
         step("agrees with the injected seam on the live host and does not truncate a long path")
         # Ties the cached-bool entry point to the seam the rest of this file uses.
         val probe = "/d/foo/bar"
+        val posix_bs = "/home/a" + _bs() + "b.txt"
         if host_is_windows_host():
             _assert_exact(host_path_native(probe), host_path_native_for(probe, "windows"))
         else:
             _assert_exact(host_path_native(probe), probe)
+            _assert_exact(host_path_native(posix_bs), posix_bs)
+            _assert_exact(host_path_canonical(posix_bs), posix_bs)
+            assert_true(host_path_is_absolute("/home/a"))
+            assert_true(not host_path_is_absolute("c/foo"))
+        assert_true(host_path_is_absolute_for("/home/a", "freebsd"))
+        assert_true(not host_path_is_absolute_for("c/foo", "freebsd"))
         # Length is preserved past MAX_PATH; a converter that silently shortened
         # a long path would be the same defect class in a different disguise.
         var deep = "/d/mp"
@@ -138,3 +146,43 @@ describe "host_path boundary converter":
         assert_true(deep_tail.starts_with("d:\\mp\\"))
         assert_true(deep_tail.ends_with("dddddddddddddddddddddddddddddd"))
         _assert_exact(host_path_native_for(deep, "linux"), deep)
+
+    it "preserves a real POSIX literal-backslash filename on Darwin/Unix disk I/O":
+        # @req REQ-SSPEC-LIB
+        step("preserves a real POSIX literal-backslash filename on Darwin/Unix disk I/O")
+        if host_is_windows_host():
+            return
+        val pid = getpid()
+        val native_name = "/tmp/host_path_bs_" + pid.to_text() + "_a" + _bs() + "b.txt"
+        val bogus_split = "/tmp/host_path_bs_" + pid.to_text() + "_a/b.txt"
+        val resolved = host_path_native(native_name)
+        _assert_exact(resolved, native_name)
+        val payload = "posix-backslash-preserved"
+        assert_true(file_write(resolved, payload))
+        assert_true(file_exists(resolved))
+        assert_equal(file_read(resolved), payload)
+        assert_equal(file_exists(bogus_split), false)
+        val _ = file_delete(resolved)
+
+    it "maps POSIX /tmp to the user temp dir on Windows (owner decision 2026-11-29)":
+        # @req REQ-SSPEC-LIB
+        step("maps POSIX /tmp to the user temp dir on Windows (owner decision 2026-11-29)")
+        # Matches Git Bash/MSYS (`usertemp` mount), NOT the drive root `C:\tmp`.
+        val temp = "C:" + _bs() + "Users" + _bs() + "me" + _bs() + "Temp"
+        val want = temp + _bs() + "x" + _bs() + "y.txt"
+        _assert_exact(host_path_native_windows_tmp("/tmp/x/y.txt", temp), want)
+        _assert_exact(host_path_native_windows_tmp("/tmp", temp), temp)
+        # Trailing separators on %TEMP% are not doubled.
+        _assert_exact(host_path_native_windows_tmp("/tmp/x/y.txt", temp + _bs()), want)
+        _assert_exact(host_path_native_windows_tmp("/tmp/x/y.txt", temp + _bs() + _bs()), want)
+        # A forward-slash %TEMP% (MSYS spelling) gives the same native result.
+        _assert_exact(host_path_native_windows_tmp("/tmp/x/y.txt", "C:/Users/me/Temp"), want)
+        # Prefix match is on the path SEGMENT: `/tmpfoo` is not `/tmp`.
+        _assert_exact(host_path_native_windows_tmp("/tmpfoo/a", temp), _bs() + "tmpfoo" + _bs() + "a")
+        # Unrelated paths and explicit drive forms are untouched.
+        _assert_exact(host_path_native_windows_tmp("/c/tmp/a", temp), "c:" + _bs() + "tmp" + _bs() + "a")
+        _assert_exact(host_path_native_windows_tmp("/var/tmp/a", temp), _bs() + "var" + _bs() + "tmp" + _bs() + "a")
+        # No usable %TEMP%: falls back to the previous drive-root behaviour.
+        _assert_exact(host_path_native_windows_tmp("/tmp/a", ""), _bs() + "tmp" + _bs() + "a")
+        # POSIX hosts stay identity: /tmp is a real directory there.
+        _assert_exact(host_path_native_for("/tmp/x", "linux"), "/tmp/x")

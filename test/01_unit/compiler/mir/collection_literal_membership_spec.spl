@@ -1,4 +1,45 @@
-"""Parsed builtin collection membership: executable MIR and guarded fallback."""
+"""
+## Purpose and audience
+Executable spec of the parsed builtin collection membership consumer for the
+MIR maintainers who own
+`src/compiler/50.mir/_MirLoweringExpr/collection_literal_membership.spl`
+and for the owners of collection plan admission. A literal dictionary receiver
+with a `contains_key` probe may be lowered to a guarded linear scan only when
+the target is explicitly admitted, the optimization level and scratch budget
+allow it, and the key type is a proven integer; otherwise the original runtime
+dictionary call must stay. The spec pins that consume-or-fall-back contract in
+real parsed MIR, in LLVM text, and under an interpreted fault model.
+
+## Operator workflow
+Run: `simple test test/01_unit/compiler/mir/collection_literal_membership_spec.spl`
+from the repository root. Helpers parse source with `parse_full_frontend`,
+lower it through `HirLowering` and `MirLowering.new_for_target`, then inspect
+serialized MIR. The fault-model helper rewrites the runtime calls of the
+generated graph and runs it in the MIR interpreter. The describe block carries
+the `only-compiled` tag.
+
+## Compatibility and limitations
+Admission depends on an explicit target context, so a made-up target triple
+keeps Original. Receipts must survive every module reconstruction pass listed
+in the last scenario (SIMD lowering, auto-vectorization, inlining, storage
+projection, typed storage view production and debug-trace injection). The spec
+does not measure speed and does not cover non-literal receivers or generic
+set and map plans.
+
+## Verification guidance and troubleshooting
+A scenario that expects `typed_mir=consumed` but sees Original means an
+admission gate (target, level, budget, key type) became too strict. The
+reverse means a gate opened without proof, for example one byte of scratch
+budget below the 384-byte boundary. A wrong `rt_dict_*` count means
+construction or the probe was dropped, duplicated or reordered. An LLVM
+signature failure means the byte-status ABI of `rt_dict_set` and
+`rt_dict_contains` diverged from the host preamble.
+"""
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/sys_test/collection_backend_capabilities.md ;
+# doc/04_architecture/compiler/collection_backend_capabilities.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: collection-literal-membership
 use std.spec.*
 use compiler.common.config.{Logger}
 use compiler.common.mir_target_context.{mir_target_context_from}
@@ -29,8 +70,8 @@ fn collection_literal_graph(source: text, budget: i64, level: i64 = 2, requested
     target.collection_memory_budget_bytes = budget
     var ml = MirLowering.new_for_target(hir.symbols, target)
     val mir = ml.lower_module(hir)
-    expect(hl.errors.len()).to_equal(0)
-    expect(ml.errors.len()).to_equal(0)
+    expect(hl.errors.len()).to_equal(0)  # oracle: lowering the probe source to HIR must report no errors
+    expect(ml.errors.len()).to_equal(0)  # oracle: lowering the probe source to MIR must report no errors
     mir
 
 fn collection_literal_mir(source: text, budget: i64, level: i64 = 2) -> text:
@@ -96,6 +137,8 @@ fn collection_literal_fault_model(fail_first_insert: bool, empty: bool = false, 
 
 describe "literal dictionary membership physical consumer", tag: ["only-compiled"]:
     it "keeps Original when an explicit target merely resembles host facts":
+        # @req REQ-PSC-005
+        step("Lower a parsed probe against a made-up target triple that only resembles the host")
         val graph = collection_literal_graph("fn pick(key: i64) -> bool:\n    {1: 10}.contains_key(key)\n",
             512, 2, "x86_64-madeup")
         val mir = serialize_mir_module(graph)
@@ -140,27 +183,27 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
         expect(mir).to_contain("typed_mir=consumed")
         expect(mir).to_contain("rt_dict_set")
         expect(mir).to_contain("collection_original_on_failed_insert")
-        expect(mir.split("rt_dict_new").len()).to_equal(2)
-        expect(mir.split("rt_dict_set").len()).to_equal(3)
-        expect(mir.split("rt_dict_contains").len()).to_equal(2)
+        expect(mir.split("rt_dict_new").len()).to_equal(2)  # oracle: one allocation call splits the text into two parts
+        expect(mir.split("rt_dict_set").len()).to_equal(3)  # oracle: the two literal entries emit two insertion calls, so three parts
+        expect(mir.split("rt_dict_contains").len()).to_equal(2)  # oracle: one probe emits one membership call, so two parts
         val function = collection_literal_function(source, "pick")
-        expect(function.split("probe").len()).to_equal(2)
+        expect(function.split("probe").len()).to_equal(2)  # oracle: the effectful probe is called exactly once, so two parts
         val probe_at = function.index_of("probe")
         val construction = function[0:probe_at]
-        expect(construction.split("rt_dict_new").len()).to_equal(2)
-        expect(construction.split("rt_dict_set").len()).to_equal(3)
+        expect(construction.split("rt_dict_new").len()).to_equal(2)  # oracle: construction before the probe allocates exactly once
+        expect(construction.split("rt_dict_set").len()).to_equal(3)  # oracle: construction before the probe inserts the two literal entries
         expect(function).to_contain("\"return_type\":\"I8\"")
 
     it "executes the Original branch after a failed insertion":
         step("Execute generated guard with successful and failed insertion statuses")
-        expect(collection_literal_fault_model(true)).to_equal(0)
-        expect(collection_literal_fault_model(false)).to_equal(1)
+        expect(collection_literal_fault_model(true)).to_equal(0)  # oracle: a failed first insertion falls back to Original, which misses key 1
+        expect(collection_literal_fault_model(false)).to_equal(1)  # oracle: successful insertions let the guarded scan find key 1
 
     it "preserves duplicate insertion attempts with one guarded membership":
         step("Keep duplicate construction and explain the failure fallback")
         val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {1: 10, 2: 20, 1: 30}.contains_key(key)\n", 512)
         expect(mir).to_contain("typed_mir=consumed")
-        expect(mir.split("rt_dict_set").len()).to_equal(4)
+        expect(mir.split("rt_dict_set").len()).to_equal(4)  # oracle: the three literal entries, including the duplicate key, emit three insertions
         expect(mir).to_contain("fallback=original-on-materialization-failure")
         expect(mir.contains("fallback=none-after-selection")).to_equal(false)
 
@@ -181,13 +224,13 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
         expect(mir).to_contain("typed_mir=consumed")
         expect(mir).to_contain("static.size=0")
         val function = collection_literal_function(source, "pick")
-        expect(function.split("rt_dict_new").len()).to_equal(2)
+        expect(function.split("rt_dict_new").len()).to_equal(2)  # oracle: the empty receiver is still allocated exactly once
         expect(function.contains("rt_dict_set")).to_equal(false)
-        expect(function.split("probe").len()).to_equal(2)
+        expect(function.split("probe").len()).to_equal(2)  # oracle: the effectful probe is called exactly once, so two parts
         expect(function.index_of("rt_dict_new")).to_be_less_than(function.index_of("probe"))
         expect(function).to_contain("collection_linear")
-        expect(collection_literal_fault_model(false, true, false)).to_equal(0)
-        expect(collection_literal_fault_model(false, true, true)).to_equal(0)
+        expect(collection_literal_fault_model(false, true, false)).to_equal(0)  # oracle: an empty receiver contains no key, so membership is 0
+        expect(collection_literal_fault_model(false, true, true)).to_equal(0)  # oracle: a failed allocation falls back to Original, which also reports 0
 
     it "uses the runtime byte status in generated LLVM and the host preamble":
         step("Compare actual emitted and prefixed dictionary call signatures")
@@ -217,7 +260,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
         val source = "fn probe() -> i64:\n    1\nfn pick() -> bool:\n    {1: 10, 2: 20}.contains_key(probe())\n"
         val graph = collection_literal_graph(source, 384)
         expect(graph.functions.len()).to_be_greater_than(1)
-        expect(graph.collection_plan_explanations.len()).to_equal(1)
+        expect(graph.collection_plan_explanations.len()).to_equal(1)  # oracle: one consumed membership site produces one explanation receipt
         val expected = graph.collection_plan_explanations
         expect(expected[0]).to_contain("typed_mir=consumed")
 

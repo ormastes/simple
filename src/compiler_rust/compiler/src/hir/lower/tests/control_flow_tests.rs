@@ -1300,8 +1300,15 @@ fn test_force_unwrap_on_optional_does_not_gain_try_early_return() {
         repr.contains("rt_unwrap_or_self"),
         "force unwrap lost payload normalization: {repr}"
     );
+    // An absent value is a runtime error (`rt_panic`), never the `?` early
+    // return: the only `Return` is the statement's own.
     assert!(
-        !repr.contains("rt_is_none"),
+        repr.contains("rt_is_none") && repr.contains("force unwrap failed"),
+        "force unwrap of an absent value must stop with a runtime error: {repr}"
+    );
+    assert_eq!(
+        repr.matches("Return(").count(),
+        1,
         "force unwrap incorrectly gained `?` propagation: {repr}"
     );
 }
@@ -1406,9 +1413,8 @@ fn test_try_operator_on_any_subject_keeps_propagate_behavior() {
 }
 
 /// Find the params of the first `HirExprKind::Lambda` reachable from a
-/// function body (lambda-local params are truncated out of `ctx.locals`
-/// once the lambda body is lowered, so `function.locals` never carries
-/// them — the params must be read off the `Lambda` node itself). Only
+/// function body (`function.locals` carries a lambda's params, but by index
+/// only — the params must be read off the `Lambda` node itself). Only
 /// covers the node shapes these tests' fixtures actually produce
 /// (`val f = <lambda-or-call>`, `<receiver>.method(<lambda>)`,
 /// `return <expr>`).
@@ -1668,6 +1674,107 @@ fn positional_args_after_named_fill_lowest_unfilled_slots() {
     );
 }
 
+/// Literal argument values of the call returned by `main`, in passed order.
+fn main_return_call_slots(source: &str) -> Vec<i64> {
+    let module = parse_and_lower(source).unwrap();
+    let func = module.functions.iter().find(|f| f.name == "main").expect("main fn");
+    let HirStmt::Return(Some(expr)) = func.body.last().expect("main return") else {
+        panic!("expected return: {:?}", func.body)
+    };
+    let args = match &expr.kind {
+        HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => args,
+        other => panic!("expected call: {other:?}"),
+    };
+    args.iter()
+        .map(|a| match &a.kind {
+            HirExprKind::Integer(v) => *v,
+            other => panic!("non-literal slot in call order: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn positional_before_named_fills_slot_the_name_left_free() {
+    // `f(2, a: 1)`: the interpreter binds a=1 then fills b with 2. The
+    // single-pass binder gave slot 0 to the positional and then collided on
+    // `a:`, dropping the module to the interpreter.
+    let slots = main_return_call_slots(
+        "fn f(a: i64, b: i64) -> i64:\n    return a\n\nfn main() -> i64:\n    return f(2, a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 2]);
+}
+
+#[test]
+fn named_method_args_bind_by_name_not_position() {
+    // jit_named_method_args_bound_by_position_2026-12-02: `q.m(b: 2, a: 1)`
+    // was passed in source order, binding 2 to `a`.
+    let slots = main_return_call_slots(
+        "struct Q:\n    k: i64\n\nimpl Q:\n    fn m(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    val q = Q(k: 0)\n    return q.m(b: 2, a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 2]);
+}
+
+#[test]
+fn named_method_args_fill_omitted_default() {
+    let slots = main_return_call_slots(
+        "struct Q:\n    k: i64\n\nimpl Q:\n    fn d(a: i64, b: i64 = 7) -> i64:\n        a\n\nfn main() -> i64:\n    val q = Q(k: 0)\n    return q.d(a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 7]);
+}
+
+#[test]
+fn named_static_method_args_bind_by_name() {
+    let slots = main_return_call_slots(
+        "struct Q:\n    k: i64\n\nimpl Q:\n    static fn s(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    return Q.s(b: 2, a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 2]);
+}
+
+#[test]
+fn named_method_args_on_generic_owner_ignore_unrelated_namesake() {
+    // `Box<i64>.m` must use Box's own row, never `A.m`'s opposite order.
+    let slots = main_return_call_slots(
+        "struct A:\n    k: i64\n\nimpl A:\n    fn m(b: i64, a: i64) -> i64:\n        a\n\nstruct Box<T>:\n    v: T\n\nimpl<T> Box<T>:\n    fn m(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    val bx: Box<i64> = Box(v: 0)\n    return bx.m(b: 2, a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 2]);
+}
+
+const TRAIT_NAMESAKES: &str = "trait T:\n    fn tm(a: i64, b: i64) -> i64\n\nstruct Q:\n    k: i64\n\nimpl T for Q:\n    fn tm(a: i64, b: i64) -> i64:\n        a\n\nstruct Z:\n    k: i64\n\nimpl Z:\n    fn tm(b: i64, a: i64) -> i64:\n        a\n\n";
+
+#[test]
+fn named_method_args_disagreeing_candidates_out_of_order_is_a_lowering_error() {
+    // A trait-bound receiver has no owner row and the visible `*.tm` rows
+    // disagree: adopting either one could re-bind wrongly, so it must fail
+    // (the JIT then runs the module interpreted, which binds by name).
+    let err = parse_and_lower(&format!(
+        "{TRAIT_NAMESAKES}fn g<X: T>(x: X) -> i64:\n    return x.tm(b: 2, a: 1)\n"
+    ))
+    .expect_err("disagreeing candidates must not pick a row");
+    assert!(format!("{err:?}").contains("out of declared order"), "{err:?}");
+}
+
+#[test]
+fn named_method_args_disagreeing_candidates_in_declared_order_keep_source_order() {
+    // Source order equals declared order for the trait's row but NOT for
+    // `Z.tm`'s: still an error, since `Z.tm` is a candidate.
+    parse_and_lower(&format!("{TRAIT_NAMESAKES}fn g<X: T>(x: X) -> i64:\n    return x.tm(a: 1, b: 2)\n"))
+        .expect_err("source order is not declared order for every candidate");
+    // With only agreeing-in-order candidates the call lowers in source order.
+    parse_and_lower(
+        "trait T:\n    fn tm(a: i64, b: i64) -> i64\n\nstruct Z:\n    k: i64\n\nimpl Z:\n    fn tm(a: i64, b: i64, c: i64 = 0) -> i64:\n        a\n\nfn g<X: T>(x: X) -> i64:\n    return x.tm(a: 1, b: 2)\n",
+    )
+    .expect("source order equals declared order for every candidate");
+}
+
+#[test]
+fn named_method_arg_unknown_name_is_a_lowering_error() {
+    let err = parse_and_lower(
+        "struct Q:\n    k: i64\n\nimpl Q:\n    fn m(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    val q = Q(k: 0)\n    return q.m(a: 1, c: 2)\n",
+    )
+    .expect_err("unknown parameter name must not bind positionally");
+    assert!(format!("{err:?}").contains("names unknown parameter `c`"), "{err:?}");
+}
+
 /// `opt.? == false` / `fn() -> i64? == 5` compare a tagged optional slot with a
 /// raw scalar. The JIT used to compare the tagged word against the raw one
 /// (always false); the lowering must box the raw side and use tagged equality
@@ -1716,4 +1823,105 @@ fn test_force_unwrap_on_raw_i64_local_is_identity() {
         !repr.contains("rt_unwrap_or_self"),
         "raw i64 force-unwrap must not re-tag via rt_unwrap_or_self: {repr}"
     );
+}
+
+/// HIR of the only function in `source`, as text.
+fn sequence_pattern_repr(source: &str) -> String {
+    let module = parse_and_lower(source).unwrap();
+    format!("{:?}", module.functions[0].body)
+}
+
+/// Array and tuple patterns on subjects declared as arrays or tuples cost
+/// nothing extra: a `[i64]` subject keeps the inlined length test alone, and
+/// a tuple of the pattern's arity has no test at all.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 8)
+#[test]
+fn sequence_patterns_on_declared_sequences_add_no_runtime_probe() {
+    let array = sequence_pattern_repr(
+        "fn f(xs: [i64]) -> i64:\n    match xs:\n        case [a, b]: a + b\n        case _: 0\n",
+    );
+    assert!(array.contains("rt_array_len"), "{array}");
+    for probe in [
+        "rt_value_is_array",
+        "rt_value_is_nil",
+        "rt_value_is_int",
+        "rt_tuple_len",
+    ] {
+        assert!(!array.contains(probe), "declared array gained {probe}: {array}");
+    }
+
+    let tuple = sequence_pattern_repr(
+        "fn f(p: (i64, i64)) -> i64:\n    match p:\n        case (a, b): a + b\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_value_is_nil", "rt_tuple_len", "rt_array_len"] {
+        assert!(!tuple.contains(probe), "declared tuple gained {probe}: {tuple}");
+    }
+}
+
+/// An untyped (`any`) subject asks `rt_value_is_array` before the length; a `text`
+/// subject never matches, with no runtime probe; an optional tuple or array
+/// subject is tested for nil.
+#[test]
+fn sequence_patterns_on_other_subjects_test_what_they_need() {
+    let untyped = sequence_pattern_repr(
+        "enum W:\n    V(any)\nfn f(w: W) -> i64:\n    match w:\n        case V([a, b]): 1\n        case _: 0\n",
+    );
+    assert!(untyped.contains("rt_value_is_array"), "{untyped}");
+    assert!(!untyped.contains("rt_value_is_int"), "{untyped}");
+
+    let text = sequence_pattern_repr(
+        "fn f(t: text) -> i64:\n    match t:\n        case (a, b): 2\n        case [a, b]: 1\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_array_len", "rt_tuple_len"] {
+        assert!(!text.contains(probe), "text subject probed {probe}: {text}");
+    }
+
+    let optional_tuple = sequence_pattern_repr(
+        "fn f(p: (i64, i64)?) -> i64:\n    match p:\n        case (a, b): 1\n        case _: 0\n",
+    );
+    assert!(optional_tuple.contains("rt_value_is_nil"), "{optional_tuple}");
+
+    let optional_array =
+        sequence_pattern_repr("fn f(xs: [i64]?) -> i64:\n    match xs:\n        case []: 1\n        case _: 0\n");
+    assert!(optional_array.contains("rt_value_is_nil"), "{optional_array}");
+}
+
+/// A tuple pattern matches only a tuple: never a subject declared as an array
+/// (no runtime probe), and on an untyped subject the tuple length is followed
+/// by `not rt_value_is_array` (a C-runtime tuple is a flagged array whose
+/// `rt_tuple_len` answers for any array). No `rt_array_len_safe` alternative.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 11)
+#[test]
+fn tuple_patterns_match_only_tuples() {
+    let array = sequence_pattern_repr(
+        "fn f(xs: [i64]) -> i64:\n    match xs:\n        case (a, b): 2\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_array_len", "rt_tuple_len"] {
+        assert!(!array.contains(probe), "declared array probed {probe}: {array}");
+    }
+
+    let untyped = sequence_pattern_repr(
+        "enum W:\n    V(any)\nfn f(w: W) -> i64:\n    match w:\n        case V((a, b)): 1\n        case _: 0\n",
+    );
+    assert!(untyped.contains("rt_tuple_len"), "{untyped}");
+    assert!(untyped.contains("rt_value_is_array"), "{untyped}");
+    assert!(!untyped.contains("rt_array_len_safe"), "{untyped}");
+}
+
+/// A lambda's locals keep their own slots in the function's local table: a
+/// local declared after the lambda, and a sibling lambda's parameter, get
+/// indices of their own. HIR used to truncate the table after the lambda
+/// body, so they reused the lambda's indices, and MIR's `for` counter landed
+/// on a lambda local.
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn lambda_locals_keep_their_own_slots() {
+    let module = parse_and_lower(
+        "fn f() -> i64:\n    val g = \\x: x + 1\n    val h = \\y: y + 2\n    val b = 2\n    g(b) + h(b)\n",
+    )
+    .unwrap();
+    let names: Vec<&str> = module.functions[0].locals.iter().map(|l| l.name.as_str()).collect();
+    for name in ["x", "g", "y", "h", "b"] {
+        assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name} in {names:?}");
+    }
 }

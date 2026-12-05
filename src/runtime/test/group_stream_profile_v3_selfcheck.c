@@ -62,7 +62,11 @@ int main(void) {
     assert(rt_linux_group_stream_verify_broker_profiled_v3("/",1,path,strlen(path),policy,64,a)!=0);
     assert(!rt_linux_group.active&&!rt_lg_delegation.active);
     rt_array_free(a);
-    char temporary[]="/tmp/simple-cpu-profile-v3-XXXXXX";
+    char temporary[4096];
+    const char* temp_root=getenv("TMPDIR");
+    if(!temp_root||!*temp_root)temp_root="/tmp";
+    int len=snprintf(temporary,sizeof(temporary),"%s/simple-cpu-profile-v3-XXXXXX",temp_root);
+    assert(len>0&&(size_t)len<sizeof(temporary));
     char *directory=mkdtemp(temporary);assert(directory);
     int root=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC);assert(root>=0);
     int fd=openat(root,"cpu.max",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);assert(fd>=0);

@@ -1,0 +1,10 @@
+const args=typeof Bun==="undefined"?process.argv.slice(2):Bun.argv.slice(2);
+if(args.length!==1||!/^[0-9]+$/.test(args[0]))process.exit(2);
+const n=Number(args[0]);
+if(!Number.isInteger(n)||n>524288||String(n)!==args[0])process.exit(2);
+const left=new Float64Array(n),right=new Float64Array(n);
+for(let i=0;i<n;i++)left[i]=(i%31-15)/8;
+for(let i=0;i<n;i++)right[i]=(i*7%29-14)/16;
+let total=0;
+for(let i=0;i<n;i++)total=total+left[i]*right[i];
+console.log(`dot_f64_x128=${total*128}`);

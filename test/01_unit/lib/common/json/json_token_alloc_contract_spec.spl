@@ -1,0 +1,122 @@
+# Output contract of the JSON hot path after its allocation cuts
+# (json_parse_serialize: tokenize 3004 -> 1414 heap objects per 100-object
+# payload, serialize 2097 -> 697). The cuts must not change one token, one
+# error message or one output byte:
+#   - json_tokenize and json_tokenize_bounded push one module-level tuple per
+#     punctuation/keyword kind instead of building a new one per token;
+#   - _json_scan_string returns one i64 (quote position, -1 unterminated,
+#     -2 invalid escape) instead of a (closed, valid, pos) tuple;
+#   - _json_serialize_object joins all pieces once instead of concatenating
+#     three strings per member.
+
+use std.spec.*
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded}
+use std.common.json.serializer.{json_serialize}
+use std.common.json.parser.{json_parse, json_parse_with_error}
+use std.common.json.types.{json_object, json_array, json_string, json_number, json_boolean, json_null}
+
+fn _last_token(src: text) -> (text, text):
+    val toks = json_tokenize(src)
+    toks[toks.len() - 1]
+
+describe "std.common.json token and serializer output contract":
+    context "shared punctuation and keyword tokens":
+        it "yields the same (type, value) pairs for every repeated token":
+            val toks = json_tokenize("[{{\"a\":true,\"b\":false,\"c\":null}},{{\"a\":true}},[],[null,null]]")
+            expect(toks.len()).to_equal(30)
+            expect(toks[0]).to_equal(("LBRACKET", "["))
+            expect(toks[1]).to_equal(("LBRACE", "{{"))
+            expect(toks[2]).to_equal(("STRING", "a"))
+            expect(toks[3]).to_equal(("COLON", ":"))
+            expect(toks[4]).to_equal(("TRUE", "true"))
+            expect(toks[5]).to_equal(("COMMA", ","))
+            expect(toks[8]).to_equal(("FALSE", "false"))
+            expect(toks[12]).to_equal(("NULL", "null"))
+            expect(toks[13]).to_equal(("RBRACE", "}"))
+            expect(toks[15]).to_equal(("LBRACE", "{{"))
+            expect(toks[18]).to_equal(("TRUE", "true"))
+            expect(toks[19]).to_equal(("RBRACE", "}"))
+            expect(toks[21]).to_equal(("LBRACKET", "["))
+            expect(toks[22]).to_equal(("RBRACKET", "]"))
+            expect(toks[25]).to_equal(("NULL", "null"))
+            expect(toks[27]).to_equal(("NULL", "null"))
+            expect(toks[28]).to_equal(("RBRACKET", "]"))
+            expect(toks[29]).to_equal(("RBRACKET", "]"))
+
+        it "keeps tokens of one call independent of the next call":
+            val first = json_tokenize("[1,2]")
+            val second = json_tokenize("{{\"k\":[]}}")
+            expect(first.len()).to_equal(5)
+            expect(first[0]).to_equal(("LBRACKET", "["))
+            expect(first[2]).to_equal(("COMMA", ","))
+            expect(first[4]).to_equal(("RBRACKET", "]"))
+            expect(second.len()).to_equal(6)
+            expect(second[0]).to_equal(("LBRACE", "{{"))
+            expect(second[5]).to_equal(("RBRACE", "}"))
+
+        it "gives the bounded tokenizer the same punctuation and keyword tokens":
+            val src = "[{{\"a\":true,\"b\":false}},null,[]]"
+            val plain = json_tokenize(src)
+            val bounded = json_tokenize_bounded(src, 64, 32)
+            expect(bounded.0).to_equal(true)
+            expect(plain.len()).to_equal(16)
+            expect(bounded.1.len()).to_equal(16)
+            var i = 0
+            while i < plain.len():
+                expect(bounded.1[i]).to_equal(plain[i])
+                i = i + 1
+            expect(bounded.1[1]).to_equal(("LBRACE", "{{"))
+            expect(bounded.1[8]).to_equal(("FALSE", "false"))
+            expect(bounded.1[11]).to_equal(("NULL", "null"))
+
+    context "string scan results":
+        it "returns the raw body of a closed string, escapes included":
+            val toks = json_tokenize("[\"\", \"plain\", \"a\\\"b\\\\c\\u00e9\\n\"]")
+            expect(toks.len()).to_equal(7)
+            expect(toks[1]).to_equal(("STRING", ""))
+            expect(toks[3]).to_equal(("STRING", "plain"))
+            expect(toks[5]).to_equal(("STRING", "a\\\"b\\\\c\\u00e9\\n"))
+
+        it "reports an unterminated string by name and stops":
+            expect(_last_token("[1, \"open")).to_equal(("INVALID", "Unterminated string"))
+            expect(_last_token("\"ends in a backslash\\")).to_equal(("INVALID", "Unterminated string"))
+            expect(json_tokenize("[1, \"open").len()).to_equal(4)
+
+        it "reports an invalid escape or control byte by name and stops":
+            expect(_last_token("\"bad\\qescape\", 1")).to_equal(("INVALID", "Invalid string escape"))
+            expect(_last_token("\"\\u12\"")).to_equal(("INVALID", "Invalid string escape"))
+            expect(_last_token("\"" + 1.chr() + "\"")).to_equal(("INVALID", "Invalid string escape"))
+            expect(json_tokenize("\"bad\\qescape\", 1").len()).to_equal(1)
+
+        it "prefers unterminated over invalid escape when both hold":
+            expect(_last_token("\"bad\\q and open")).to_equal(("INVALID", "Unterminated string"))
+
+        it "gives the bounded tokenizer the same two messages":
+            val unterminated = json_tokenize_bounded("\"abc", 64, 10)
+            expect(unterminated.0).to_equal(false)
+            expect(unterminated.2).to_equal("Unterminated string")
+            val bad_escape = json_tokenize_bounded("\"a\\qb\"", 64, 10)
+            expect(bad_escape.0).to_equal(false)
+            expect(bad_escape.2).to_equal("Invalid string escape")
+            val good = json_tokenize_bounded("[\"a\\nb\"]", 64, 10)
+            expect(good.0).to_equal(true)
+            expect(good.1[1]).to_equal(("STRING", "a\\nb"))
+
+        it "surfaces both messages through json_parse_with_error":
+            expect(json_parse_with_error("{{\"k\": \"open").1).to_equal("Unexpected token: Unterminated string")
+            expect(json_parse_with_error("[\"a\\qb\"]").1).to_equal("Unexpected token: Invalid string escape")
+
+    context "object serialization bytes":
+        it "serializes empty, single-member and nested objects exactly":
+            expect(json_serialize(json_object({}))).to_equal("{}")
+            expect(json_serialize(json_object({"a": json_number(1.0)}))).to_equal("{{\"a\":1}}")
+            val nested = json_object({"o": json_object({"i": json_array([json_null(), json_boolean(false)])})})
+            expect(json_serialize(nested)).to_equal("{{\"o\":{{\"i\":[null,false]}}}}")
+
+        it "escapes keys and string values inside an object":
+            val obj = json_object({"q\"k": json_string("v\\w\n")})
+            expect(json_serialize(obj)).to_equal("{{\"q\\\"k\":\"v\\\\w\\n\"}}")
+
+        it "round-trips a multi-member payload byte for byte":
+            val src = "[{{\"id\":0,\"name\":\"item_0\",\"val\":13,\"ok\":true}},{{\"id\":1,\"name\":\"item_1\",\"val\":50,\"ok\":false}}]"
+            expect(json_serialize(json_parse(src))).to_equal(src)

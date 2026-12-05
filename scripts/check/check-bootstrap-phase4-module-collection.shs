@@ -8,6 +8,7 @@ trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 . "$root/scripts/bootstrap/bootstrap-cache-policy.shs"
 . "$root/scripts/bootstrap/bootstrap-module-collection.shs"
+. "$root/scripts/bootstrap/bootstrap-verification-campaign.shs"
 # Use the production digest implementation and immutable snapshot validator.
 for fn in hash_file hash_stream; do
   sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/admission.shs"
@@ -234,17 +235,22 @@ fi
 # Exercise the production binary-failure entrypoint, command constructor,
 # prerequisite chain and final matrix verdict. Only command execution and the
 # external runtime admission boundary use fixture outcomes in this group.
-for fn in run_failed_binary_module_inventory matrix_should_skip record_skipped_task run_matrix_task; do
+for fn in matrix_should_skip record_skipped_task run_matrix_task; do
   sed -n "/^$fn() {\$/,/^}\$/p" "$runner" >>"$scratch/orchestration.shs"
 done
-for fn in run_module_compile_command validate_module_compile_prerequisites; do
+for fn in run_failed_binary_module_inventory run_module_compile_command validate_module_compile_prerequisites; do
   sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/orchestration.shs"
 done
 sed -n '/^summary_read_status=0$/,$p' "$runner" >"$scratch/verdict.shs"
 . "$scratch/orchestration.shs"
+expect_inventory_status() {
+  inventory_status=0
+  run_failed_binary_module_inventory || inventory_status=$?
+  [ "$inventory_status" -eq "$1" ] || die "expected inventory status $1, got $inventory_status"
+}
 source_root="$scratch/source"
 mkdir -p "$source_root/src/compiler" "$source_root/src/lib" "$source_root/src/app" "$source_root/src/compositions/kernel_llvm_cranelift"
-for entry in a b c; do printf '# fixture module\n' >"$source_root/src/compiler/$entry.spl"; done
+for entry in a b c; do printf 'val fixture_module = 1\n' >"$source_root/src/compiler/$entry.spl"; done
 cp "$scratch/compiler.original" "$compiler_snapshot"
 chmod +x "$compiler_snapshot"
 expected_sha=$snapshot_sha
@@ -277,7 +283,7 @@ run_task() {
   return "$fixture_status"
 }
 native_internal_timeout=120 tool_runtime_bundle=fixture runtime_path="$scratch/runtime"
-stage2_slim_profile=0 module_workers=9 build_threads=2
+stage2_slim_profile=0 module_workers=9 build_threads=2 failed_tool_module_limit=0
 compiler_cli_ready=0 test_runner_ready=1 mcp_build_ready=1 lsp_build_ready=1
 tool_input_identity=$(printf fixture-inputs | hash_stream)
 cache_root="$scratch/production-cache"
@@ -288,11 +294,12 @@ mkdir -p "$work_root" "$tmp"
 matrix_failed=0 matrix_unsupported=0
 run_matrix_task compiler_cli_build false
 [ "$matrix_failed" = 1 ] || die 'binary failure did not latch'
-run_failed_binary_module_inventory
+expect_inventory_status 1
 calls 3
 grep -q 'entry=src/compiler/a.spl|result=FAIL|status=17|' "$summary" || die 'production first module failure missing'
 grep -q 'entry=src/compiler/b.spl|result=FAIL|status=23|' "$summary" || die 'production second module failure missing'
 grep -q 'entry=src/compiler/c.spl|result=PASS|status=0|' "$summary" || die 'production later success suppressed'
+grep -q '^module_compile_resume=non-resumable$' "$summary" || die 'ordinary Stage4 treated as resumable'
 grep -q '^module_compile_workers=2$' "$summary" || die 'workers exceeded build budget'
 grep -q '^module_compile_threads=1$' "$summary" || die 'thread budget not divided'
 production_cache=$(sed -n '1p' "$case_dir/env/c.spl")
@@ -311,14 +318,14 @@ producer_receipts=$(find "$work_root" -name producer.env | wc -l | tr -d ' ')
 new_case production_ci_binary_failure
 work_root="$case_dir/work"; mkdir -p "$work_root"
 SIMPLE_COMPILE_FAIL_FAST=1 matrix_failed=1
-run_failed_binary_module_inventory
+expect_inventory_status 1
 calls 0
 [ "$(grep -c 'result=SKIPPED|status=fail-fast|' "$summary")" -eq 3 ] || die 'CI production failed to skip all modules'
 
 # A different exact producer gets its own cache without pruning the old one.
 printf '# producer B\n' >>"$compiler_snapshot"
 snapshot_sha=$(hash_file "$compiler_snapshot"); expected_sha=$snapshot_sha
-fixture_mode=success SIMPLE_COMPILE_FAIL_FAST=0
+fixture_mode=success SIMPLE_COMPILE_FAIL_FAST=0 matrix_failed=0
 new_case production_new_producer
 work_root="$case_dir/work"; mkdir -p "$work_root"
 run_failed_binary_module_inventory
@@ -336,7 +343,7 @@ for unavailable in runtime compiler strict-profile; do
   esac
   new_case "production-guard-$unavailable"
   work_root="$case_dir/work"; mkdir -p "$work_root"
-  run_failed_binary_module_inventory
+  expect_inventory_status 1
   calls 0
   [ "$(grep -c 'result=BLOCKED|status=prerequisite-unavailable|' "$summary")" -eq 3 ] || die 'production admission bypassed'
   if [ "$unavailable" = compiler ]; then
@@ -364,10 +371,9 @@ phase=stage4 stage2_slim_profile=0
 new_case production_runtime_drift
 work_root="$case_dir/work"; mkdir -p "$work_root"
 fixture_mode=runtime-mutate matrix_failed=0
-run_failed_binary_module_inventory
+expect_inventory_status 1
 calls 3
 grep -q '^task=module_compile_authority|result=FAIL|status=source-runtime-authority-changed|' "$summary" || die 'end boundary ignored runtime drift'
-[ "$matrix_failed" = 1 ] || die 'runtime drift did not fail matrix'
 rm "$scratch/runtime-drift"
 
 new_case production_inventory_discovery_failure

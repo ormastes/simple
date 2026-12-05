@@ -1,14 +1,35 @@
+# @cover src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl
 use std.spec.*
 use std.io.{file_read_text as file_read}
+use compiler.core.parser.{parser_init, parser_get_errors}
+use compiler.core.parser_expr.{parse_expr}
+use compiler.core.ast.{expr_get_tag, expr_get_int, EXPR_INT_LIT}
 
-# Bug phase2_octal_permission_mode_lowering_2026_10_27: the native compiler
-# lowered `int(oc)` over a 1-char slice of the octal digit run through
-# rt_string_to_int_any (strtoll on rt_interp_cstr). A slice view is not
-# NUL-terminated at the slice end, so `int("600"[0:1])` read "600", making
-# 0o600 evaluate to 600*64 (mode bits 0 -> read-only files). The octal
-# branch must map digits explicitly like the hex and binary branches.
-describe "octal literal digit parse native guard":
+# Bug phase2_octal_permission_mode_lowering_2026_10_27: int() on a
+# non-NUL-terminated slice read the remainder of the literal. Keep the
+# explicit digit conversion contract and exercise the actual lexer/parser.
+fn parsed_integer(source: text) -> [i64]:
+    parser_init(source)
+    val idx = parse_expr()
+    [expr_get_tag(idx), expr_get_int(idx), parser_get_errors().len()]
+
+describe "nondecimal integer digit conversion":
+    it "parses octal permission modes and separators":
+        step("parse actual octal literals")
+        expect(parsed_integer("0o600")).to_equal([EXPR_INT_LIT, 384, 0])
+        expect(parsed_integer("0o7_5_1")).to_equal([EXPR_INT_LIT, 489, 0])
+        expect(parsed_integer("0o01234567")).to_equal([EXPR_INT_LIT, 342391, 0])
+
+    it "parses uppercase and lowercase hexadecimal digits with separators":
+        expect(parsed_integer("0x0123456789abcdef")).to_equal([EXPR_INT_LIT, 81985529216486895, 0])
+        expect(parsed_integer("0xA_B_c_D_e_F")).to_equal([EXPR_INT_LIT, 11259375, 0])
+        expect(parsed_integer("0x0")).to_equal([EXPR_INT_LIT, 0, 0])
+
+    it "leaves binary and decimal conversion intact":
+        expect(parsed_integer("0b10_01")).to_equal([EXPR_INT_LIT, 9, 0])
+        expect(parsed_integer("12_345")).to_equal([EXPR_INT_LIT, 12345, 0])
+
     it "does not route octal digits through int() on a slice":
         val src = file_read("src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl")
-        expect(src).to_contain("val oct_table = \"01234567\"")
+        expect(src).to_contain("oct_val = oct_val * 8 + (ch - 48)")
         expect(src.contains("oct_val * 8 + int(oc)")).to_equal(false)

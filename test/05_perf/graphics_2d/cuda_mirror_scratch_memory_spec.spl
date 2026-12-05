@@ -1,0 +1,150 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl 5%
+# @tag: perf, rendering, engine2d, cuda, gpu_offload, rss
+"""CUDA host-mirror scratch frames are released by the backend that made them.
+
+Two `CudaBackend` paths build a whole-frame array that only they hold and,
+under the seed JIT, never freed it (the same class as the glass twin fixed for
+GUI frames in `cuda_gui_frame_memory_spec`):
+
+- **Mirror upload** (`_copy_mirror_to_device`): a host-mirror draw (translucent
+  text) followed by a device draw uploads the mirror through a
+  `mirror.read_pixels()` snapshot: one frame per upload.
+- **Region read fallback** (`read_pixels_region`): a region that is not fully
+  on the surface reads the whole frame back and crops it: one frame per read.
+
+Each example drives its path directly for 12 steady iterations at 1920x1080,
+each result released by its caller, and requires 0 px against the software
+engine and array capacity growth below a quarter of a frame per iteration.
+The upload example also requires the path to have run (mirror uploads > 0).
+
+The interpreter owns arrays by value and never retained these, so the spec
+requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/graphics_2d/cuda_mirror_scratch_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 1920
+val H: i32 = 1080
+val WARM: i64 = 3
+val STEADY: i64 = 12
+
+fn release_px(px: [u32]):
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(px)
+
+# Device draws, then translucent text on the host mirror, then a device draw
+# that must upload the mirror first.
+fn draw_upload_frame(eng: Engine2D, clear: u32):
+    var e = eng
+    e.clear(clear)
+    e.draw_rect_filled(100, 80, 600, 300, 0xFF3B82F6u32)
+    e.draw_text(140, 140, "Mirror upload", 0x80FFFFFFu32, 32)
+    e.draw_rect_filled(400, 500, 500, 200, 0xFF10B981u32)
+    e.submit_batch()
+
+fn draw_region_frame(eng: Engine2D, clear: u32):
+    var e = eng
+    e.clear(clear)
+    e.draw_rect_filled(0, 0, 300, 200, 0xFFEF4444u32)
+    e.draw_circle_filled(1800, 1000, 90, 0xFF22D3EEu32)
+    e.submit_batch()
+
+fn frame_kb() -> i64:
+    (W.to_i64() * H.to_i64() * 8) / 1024
+
+describe "CUDA host-mirror scratch frames":
+    it "a mirror upload releases its snapshot at 1920x1080":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("cuda")):
+            print "[cuda-mirror-scratch] upload: not exercised (probe not initialized)"
+            return
+        step("Software oracles for both clear colors")
+        var sw = Engine2D.create_with_backend(W, H, "software")
+        draw_upload_frame(sw, 0xFF101824u32)
+        val oracle_a = sw.read_pixels()
+        draw_upload_frame(sw, 0xFF802010u32)
+        val oracle_b = sw.read_pixels()
+        sw.shutdown()
+        step("cuda: warm, then 12 steady upload frames")
+        val created = Engine2D.create_requested_backend(W, H, "cuda")
+        expect(created.is_ok()).to_equal(true)
+        if val Ok(live) = created:
+            var eng = live
+            var k: i64 = 0
+            while k < WARM:
+                draw_upload_frame(eng, 0xFF101824u32)
+                release_px(eng.read_pixels_with_source().pixels)
+                k = k + 1
+            var uploads: i64 = 0
+            var mismatches: i64 = 0
+            val cap0 = heap_array_capacity_bytes()
+            var n: i64 = 0
+            while n < STEADY:
+                val use_a = (n % 2) == 0
+                draw_upload_frame(eng, if use_a: 0xFF101824u32 else: 0xFF802010u32)
+                if val Some(cb) = eng.cuda_backend:
+                    uploads = uploads + cb.mirror_uploads
+                val rb = eng.read_pixels_with_source()
+                mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, if use_a: oracle_a else: oracle_b)
+                release_px(rb.pixels)
+                n = n + 1
+            val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY
+            eng.shutdown()
+            print "[cuda-mirror-scratch] upload {W}x{H}: frames={STEADY} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb()} mirror_uploads={uploads} mismatches={mismatches}"
+            expect(uploads > 0).to_equal(true)
+            expect(mismatches).to_equal(0)
+            expect(cap_kb < frame_kb() / 4).to_equal(true)
+
+    it "an off-surface region read releases its full-frame readback at 1920x1080":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("cuda")):
+            print "[cuda-mirror-scratch] region: not exercised (probe not initialized)"
+            return
+        step("Software oracle regions (top-left and bottom-right, both off-surface)")
+        var sw = Engine2D.create_with_backend(W, H, "software")
+        draw_region_frame(sw, 0xFF101824u32)
+        val oracle_tl = sw.read_pixels_region(-40, -30, 400, 300).pixels
+        val oracle_br = sw.read_pixels_region(W - 300, H - 200, 400, 300).pixels
+        sw.shutdown()
+        step("cuda: warm, then 12 steady off-surface region reads")
+        val created = Engine2D.create_requested_backend(W, H, "cuda")
+        expect(created.is_ok()).to_equal(true)
+        if val Ok(live) = created:
+            var eng = live
+            draw_region_frame(eng, 0xFF101824u32)
+            var k: i64 = 0
+            while k < WARM:
+                release_px(eng.read_pixels_region(-40, -30, 400, 300).pixels)
+                k = k + 1
+            var mismatches: i64 = 0
+            var bad_len: i64 = 0
+            val cap0 = heap_array_capacity_bytes()
+            var n: i64 = 0
+            while n < STEADY:
+                val top_left = (n % 2) == 0
+                val rb = if top_left: eng.read_pixels_region(-40, -30, 400, 300) else: eng.read_pixels_region(W - 300, H - 200, 400, 300)
+                if rb.pixels.len() != 400 * 300:
+                    bad_len = bad_len + 1
+                mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, if top_left: oracle_tl else: oracle_br)
+                release_px(rb.pixels)
+                n = n + 1
+            val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY
+            eng.shutdown()
+            print "[cuda-mirror-scratch] region {W}x{H}: reads={STEADY} capacity_kb_per_read={cap_kb} frame_kb={frame_kb()} mismatches={mismatches} bad_len={bad_len}"
+            expect(bad_len).to_equal(0)
+            expect(mismatches).to_equal(0)
+            expect(cap_kb < frame_kb() / 4).to_equal(true)

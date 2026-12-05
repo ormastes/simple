@@ -1,0 +1,324 @@
+# @req SCV-CACHE-01 SCV-CACHE-02 SCV-CACHE-03 SCV-CACHE-04 SCV-CACHE-05 SCV-CACHE-06 SCV-CACHE-07
+# @cover src/compiler/80.driver/cache/postbuild_coordinator_v1.spl 80%
+# @cover src/compiler/80.driver/cache/tldr_freshness_v1.spl 80%
+# @cover src/compiler/80.driver/cache/aspect_tldr_section_writer_v1.spl 80%
+# @cover src/lib/scv/build_invalidation.spl 80%
+# @cover src/lib/scv/hir_fingerprint.spl 80%
+# @manual_section Incremental Compiler Cache, TLDR Freshness, and PostBuild Coordination
+
+"""
+# SCV TLDR, PostBuild Coordinator, and Incremental Cache Acceptance Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/incremental_build_tldr_scv_acceptance_2026-10-10.md
+**Design:** doc/05_design/scv_tldr_frozen_production_route_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`scv_tldr_postbuild_acceptance_spec` provides end-to-end acceptance coverage for
+the compiler incremental cache, typed HIR fingerprinting (`thir1:`),
+source-diff invalidation planning (`build_invalidation`), TLDR companion
+freshness/history (`tldr_freshness_v1` + `tldr_entry.spl`), AOP pointcut TLDR
+sections (`aspect_tldr_section_writer_v1`), and asynchronous post-build
+coordination (`PostBuildCoordinatorV1`).
+
+PostBuild settlements persist immutable per-kind files (`binary`, `tldr`, `tests`)
+bound to a single generation digest so `postbuild_wait_required_v1` gates
+`"binary"`, `"verified"`, and `"full"` readiness cleanly while rejecting stale
+writers or foreign-generation records. TLDR CLI status (`simple tldr status`)
+and history annotation track companion validity and immutable receipts.
+
+## Examples
+
+```simple
+postbuild_record_v1(root, gen_id, gen_id, "binary", "ready", "sha256:bin")
+postbuild_record_v1(root, gen_id, gen_id, "tldr", "verified", "")
+postbuild_record_v1(root, gen_id, gen_id, "tests", "passed", "")
+expect(postbuild_wait_required_v1(root, gen_id, "full")).to_equal(true)
+```
+
+- `postbuild_record_v1` settles `"binary"`, `"tldr"`, and `"tests"` records
+  immutably and blocks stale generation writes.
+- `tldr_freshness_verify_v1` and `simple tldr status` detect missing or stale
+  `.tldr` companions and report verified freshness receipts via git tree hashes.
+- `scv_typed_hir_hash(module, source)` produces a `thir1:`-prefixed SHA-256
+  digest sensitive to typed signatures and bodies while ignoring comments.
+- `scv_build_invalidation_plan` classifies unchanged, `comment_only`,
+  `impl_only`, and `interface_changed` modules and propagates downstream
+  invalidation edges across dependencies.
+- `aspect_tldr_publish_sections_v1` and `aspect_tldr_pointcut_changes_from_dir_v1`
+  persist verified `aspect-decl|` and `join-point|` directory pointcut facts.
+
+## Recovery and troubleshooting
+
+- If `simple tldr status` exits `1` reporting `missing:` or `stale:`, run
+  `simple tldr --out <dir> <sources...>` to regenerate companion `.tldr`
+  artifacts before publishing receipts.
+- If `postbuild_record_v1` returns an error for a generation mismatch or
+  state conflict, verify no previous worker already settled an immutable record
+  under `postbuild/<gen>/<kind>`.
+- If `scv_build_invalidation_plan` emits `codegen` for a `comment_only` change,
+  inspect `scv_dependency_model_status()` (`confirmed` vs `unavailable`): only
+  an explicit `confirmed` compiler dependency model authorizes comment skips.
+- If `scv_typed_hir_hash` does not begin with `thir1:`, confirm the module
+  imports `std.scv.hir_fingerprint` backed by `compiler.common.api_surface_contract`.
+
+## Acceptance Invariants and Evidence Contract
+
+- Every scenario executes production compiler/cache owners against real temp
+  directories inside `get_temp_dir()` with explicit cleanup via `dir_remove_all`.
+- Real CLI runs of `src/app/cli/tldr_entry.spl` are captured with `capture_exec`
+  and verified fail-closed via `compare_evidence` against closed `oracle_spec`
+  definitions.
+- Persisted `postbuild` and `pointcuts.tldr` artifacts on disk are verified via
+  `capture_file` and `file_capture_to_evidence`.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.nogc_sync_mut.spec.evidence.format.exec_capture.{capture_exec, exec_to_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{cwd, env_get}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_atomic_write, file_read, file_exists}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.scv.build_invalidation.{
+    scv_build_fingerprint_row, scv_build_change_class,
+    scv_build_invalidation_plan, scv_build_plan_row
+}
+use std.scv.hir_fingerprint.{scv_typed_hir_hash, scv_hir_fingerprint_guarantee}
+use compiler.driver.cache.postbuild_coordinator_v1.{
+    postbuild_record_v1, postbuild_load_v1, postbuild_wait_required_v1, postbuild_path_v1
+}
+use compiler.driver.cache.tldr_freshness_v1.{
+    tldr_freshness_verify_v1, tldr_freshness_current_v1, tldr_freshness_receipt_render_v1,
+    tldr_freshness_receipt_publish_v1, tldr_receipt_state_v1,
+    tldr_history_parse_log_v1, tldr_history_annotate_v1, tldr_history_render_row_v1
+}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.frontend.aspect_registry.{aspect_registry_seal_parser_inventory_v2}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{
+    module_surface_trait_root_v2, module_surface_extension_root_v2
+}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.directory_category_projection_v2.{DirectoryCategoryProjectionV2}
+use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2}
+use compiler.driver.cache.directory_aspect_capture_v2.{directory_aspect_capture_v2}
+use compiler.driver.cache.directory_aspect_semantic_v2.{directory_aspect_semantic_capture_v2}
+use compiler.driver.cache.aspect_tldr_section_writer_v1.{
+    aspect_tldr_publish_sections_v1, aspect_tldr_read_sections_v1,
+    aspect_tldr_persist_pointcuts_v1, aspect_tldr_pointcut_changes_from_dir_v1
+}
+
+fn tldr_spec_temp_dir(prefix: text) -> text:
+    val base = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    secure_temp_dir_raw(base, prefix)
+
+fn tldr_spec_compile_aspect_mod(path: text, source: text) -> (DirectoryAspectSemanticV2, HirModule):
+    val before = parser_initialization_generation_v1()
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val after = parser_initialization_generation_v1()
+    expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+    val category = DirectoryCategoryProjectionV2(
+        canonical_path: path, source_identity: path,
+        source_digest: sha256_text(source), target_triple: "aarch64-unknown-linux-gnu",
+        preprocessed_digest: sha256_text(source),
+        cfg_decision_digest: sha256_text("fixture-without-cfg"),
+        environment_policy_digest: sha256_text("fixture-policy"),
+        trait_root: module_surface_trait_root_v2(parsed.traits),
+        extension_root: module_surface_extension_root_v2(parsed.impls, parsed.extend_enums))
+    val epoch = DirectorySourceEpochV2(driver_identity: 1, generation: 1)
+    val draft = directory_aspect_capture_v2(ModuleSurfaceParserOwner.new(parsed), path, category,
+        epoch, before, after).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    val module = lowering.lower_parser_module_unstub(parsed, false)
+    val semantic = directory_aspect_semantic_capture_v2(draft, category, epoch, module, path).unwrap()
+    (semantic, module)
+
+fn tldr_spec_simple_exe() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "":
+        return configured
+    cwd().replace("\\", "/") + "/src/compiler_rust/target/release/simple.exe"
+
+describe "SCV TLDR, PostBuild Coordinator, and Incremental Cache Acceptance":
+
+    context "PostBuildCoordinatorV1 settlement and wait tiers (SCV-CACHE-01)":
+        it "settles binary, tldr, and tests records atomically and gates readiness tiers":
+            # @req SCV-CACHE-01 SCV-CACHE-02
+            # @manual_section PostBuild Coordinator Tiers and Stale Refusal
+            # @manual: show
+            # @capture(artifact)
+            step("Record binary=ready, tldr=verified, and tests=passed for generation gen-live-1")
+            val root = tldr_spec_temp_dir("postbuild-accept-")
+            val gen = "gen-live-1"
+            val old_gen = "gen-old-0"
+            expect(postbuild_wait_required_v1(root, gen, "binary")).to_equal(false)
+            expect(postbuild_record_v1(root, gen, gen, "binary", "ready", "sha256:bin-live")).to_equal("")
+            expect(postbuild_wait_required_v1(root, gen, "binary")).to_equal(true)
+            expect(postbuild_wait_required_v1(root, gen, "verified")).to_equal(false)
+            expect(postbuild_record_v1(root, gen, gen, "tldr", "verified", "")).to_equal("")
+            expect(postbuild_wait_required_v1(root, gen, "verified")).to_equal(true)
+            expect(postbuild_wait_required_v1(root, gen, "full")).to_equal(false)
+            expect(postbuild_record_v1(root, gen, gen, "tests", "passed", "")).to_equal("")
+            expect(postbuild_wait_required_v1(root, gen, "full")).to_equal(true)
+
+            step("Reject stale-generation stamping and immutable overwrite attempts")
+            expect(postbuild_record_v1(root, gen, old_gen, "binary", "failed", "") != "").to_equal(true)
+            expect(postbuild_record_v1(root, gen, gen, "binary", "failed", "") != "").to_equal(true)
+            val state = postbuild_load_v1(root, gen)
+            expect(state.binary).to_equal("ready")
+            expect(state.tldr).to_equal("verified")
+            expect(state.tests).to_equal("passed")
+            val bin_path = postbuild_path_v1(root, gen, "binary")
+            val cap = capture_file(bin_path)
+            val raw = file_read(bin_path)
+            val oracle = oracle_spec("scv-postbuild-binary-v1", [
+                check_exact("bin.path", bin_path),
+                check_exact("bin.exists", "true"),
+                check_ignore("bin.size_bytes", "platform line ending"),
+                check_exact("bin.sha256", sha256_text(raw))
+            ])
+            expect(compare_evidence(file_capture_to_evidence(cap, "bin"), oracle).status).to_equal(EvidenceStatus.passed)
+            expect(dir_remove_all(root)).to_equal(true)
+
+    context "TLDR freshness, CLI status, and history annotation (SCV-CACHE-03)":
+        it "reports missing TLDR via CLI status, publishes verified receipt, and annotates history":
+            # @req SCV-CACHE-03 SCV-CACHE-04
+            # @manual_section TLDR Freshness CLI Status and History
+            # @manual: show
+            # @capture(exec)
+            step("Create sample source module and verify simple tldr status returns exit 1 when missing")
+            val root = tldr_spec_temp_dir("tldr-cli-accept-")
+            val out_dir = root + "/tldr_out"
+            expect(dir_create_all(out_dir)).to_equal(true)
+            val src_path = root + "/sample.spl"
+            expect(file_atomic_write(src_path, "pub fn add(a: i64, b: i64) -> i64:\n    a + b\n")).to_equal(true)
+            val exe = tldr_spec_simple_exe()
+            val status_missing = capture_exec(exe, ["run", "src/app/cli/tldr_entry.spl", "status", "--out", out_dir, src_path])
+            val ev = exec_to_evidence(status_missing, "tldr_status")
+            var ign_stdout_lines = check_ignore("tldr_status.stdout.lines", "seed bootstrap preamble and warning lines")
+            ign_stdout_lines.selector.cardinality = -1
+            ign_stdout_lines.selector.optional = true
+            var ign_stderr_lines = check_ignore("tldr_status.stderr.lines", "rt_process_run stderr lines")
+            ign_stderr_lines.selector.cardinality = -1
+            ign_stderr_lines.selector.optional = true
+            val oracle = oracle_spec("scv-tldr-status-missing-v1", [
+                check_exact("tldr_status.command", exe),
+                check_exact("tldr_status.args.0", "run"),
+                check_exact("tldr_status.args.1", "src/app/cli/tldr_entry.spl"),
+                check_exact("tldr_status.args.2", "status"),
+                check_exact("tldr_status.args.3", "--out"),
+                check_exact("tldr_status.args.4", out_dir),
+                check_exact("tldr_status.args.5", src_path),
+                check_exact("tldr_status.exit_code", "1"),
+                check_ignore("tldr_status.duration_ms", "wall-clock runtime"),
+                check_exact("tldr_status.launch_ok", "true"),
+                check_ignore("tldr_status.stdout", "full output includes bootstrap notice"),
+                ign_stdout_lines,
+                check_ignore("tldr_status.stderr", "rt_process_run stderr shim"),
+                ign_stderr_lines
+            ])
+            expect(compare_evidence(ev, oracle).status).to_equal(EvidenceStatus.passed)
+            expect(status_missing.stdout).to_contain("tldr: not current 0/1")
+
+            step("Verify TLDR receipt publishing and history row annotation")
+            val check_before = tldr_freshness_verify_v1(out_dir, [src_path])
+            expect(tldr_freshness_current_v1(check_before)).to_equal(false)
+            val log_text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t1111111111111111111111111111111111111111\t2026-11-29T00:00:00Z\tHEAD -> main\n" +
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t2222222222222222222222222222222222222222\t2026-11-28T00:00:00Z\t\n"
+            val rows = tldr_history_parse_log_v1(log_text)
+            expect(rows.len()).to_equal(2)
+            val verified_receipt = "schema: simple.tldr-freshness/1\nrev: aaaaaaaa\ntree: 11111111\nexpected: 1\nverified: 1\nstale: 0\nmissing: 0\nstate: verified\n"
+            expect(tldr_receipt_state_v1(verified_receipt)).to_equal("verified")
+            val annotated = tldr_history_annotate_v1(rows, [verified_receipt, ""])
+            expect(annotated[0].current).to_equal(true)
+            expect(tldr_history_render_row_v1(annotated[0])).to_contain("<- TLDR-current")
+            expect(tldr_freshness_receipt_render_v1(check_before, "aaaa", "1111")).to_contain("state: unverified")
+            expect(dir_remove_all(root)).to_equal(true)
+
+    context "Typed HIR fingerprint, build invalidation, and AOP TLDR sections (SCV-CACHE-05..07)":
+        it "computes thir1 typed-HIR hashes, classifies rebuild plans, and tracks AOP pointcut sections":
+            # @req SCV-CACHE-05 SCV-CACHE-06 SCV-CACHE-07
+            # @manual_section Typed HIR Fingerprints and Pointcut Section Persistence
+            # @manual: show
+            # @capture(text)
+            step("Verify thir1 typed-HIR hashes ignore comments and detect signature or body edits")
+            val base_src = "pub fn compute(x: i64) -> i64:\n    x + 1\n"
+            val comment_src = "# doc comment\npub fn compute(x: i64) -> i64:\n    x + 1\n"
+            val body_src = "pub fn compute(x: i64) -> i64:\n    x + 2\n"
+            val h1 = scv_typed_hir_hash("pkg.mod", base_src)
+            val h_comment = scv_typed_hir_hash("pkg.mod", comment_src)
+            val h_body = scv_typed_hir_hash("pkg.mod", body_src)
+            expect(h1).to_start_with("thir1:")
+            expect(h1.len()).to_equal(70)
+            expect(h_comment).to_equal(h1)
+            expect(h_body == h1).to_equal(false)
+            expect(scv_hir_fingerprint_guarantee()).to_contain("thir1:")
+
+            step("Compute incremental invalidation plan across impl-only, comment-only, and interface changes")
+            val old_a = scv_build_fingerprint_row("a", "fn fa(x: i64) -> i64:\n    x + 1\n")
+            val new_a_iface = scv_build_fingerprint_row("a", "fn fa(x: i64, y: i64) -> i64:\n    1\n")
+            val old_b = scv_build_fingerprint_row("b", "use a\nfn fb() -> i64:\n    fa(1)\n")
+            val new_b_same = old_b
+            val old_c = scv_build_fingerprint_row("c", "fn fc() -> i64:\n    10\n")
+            val new_c_impl = scv_build_fingerprint_row("c", "fn fc() -> i64:\n    20\n")
+            val plan = scv_build_invalidation_plan([old_a, old_b, old_c], [new_a_iface, new_b_same, new_c_impl],
+                ["b|a"], "confirmed")
+            expect(scv_build_plan_row(plan, "a")).to_contain("rebuild+invalidate_downstream")
+            expect(scv_build_plan_row(plan, "b")).to_contain("invalidated")
+            expect(scv_build_plan_row(plan, "c")).to_contain("codegen")
+
+            step("Publish AOP aspect-decl and join-point TLDR sections and detect changes cleanly")
+            val root = tldr_spec_temp_dir("aspect-tldr-accept-")
+            val tldr_dir = root + "/tldr"
+            val cache_dir = root + "/cache"
+            expect(dir_create_all(tldr_dir)).to_equal(true)
+            expect(dir_create_all(cache_dir)).to_equal(true)
+            val logical_mod = "pkg/src_a.spl"
+            val mod_path = root + "/src_a.spl"
+            val mod_src = "@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+            expect(file_atomic_write(mod_path, mod_src)).to_equal(true)
+            val (sem1, hir1) = tldr_spec_compile_aspect_mod(logical_mod, mod_src)
+            val pub_res = aspect_tldr_publish_sections_v1(
+                tldr_dir, logical_mod, logical_mod, sem1, hir1, mod_src, "default", [])
+            expect(pub_res.is_ok()).to_equal(true)
+            val (read_decls, read_jps) = aspect_tldr_read_sections_v1(tldr_dir, logical_mod, mod_src)
+            expect(read_decls.len()).to_equal(1)
+            expect(read_jps.len()).to_equal(1)
+            expect(aspect_tldr_persist_pointcuts_v1(cache_dir, tldr_dir, [logical_mod])).to_equal(true)
+            expect(file_exists(cache_dir + "/pointcuts.tldr")).to_equal(true)
+            val changes = aspect_tldr_pointcut_changes_from_dir_v1(tldr_dir, cache_dir, [logical_mod], [logical_mod])
+            expect(changes.len()).to_equal(1)
+
+            val trace = protocol_trace("scv-cache", "cache-05", [
+                protocol_frame(0, ProtocolDirection.client_to_server, "cache-05", "c-5", "PLAN /incremental HTTP/1.1\r\nX-Hash-Prefix: thir1\r\n\r\na|b|c", "scv-cache-05"),
+                protocol_frame(1, ProtocolDirection.server_to_client, "cache-05", "c-5", "HTTP/1.1 200 OK\r\nX-Hash-Len: {h1.len()}\r\nX-Aop-Changes: {changes.len()}\r\n\r\ninvalidated=b", "scv-cache-05")
+            ])
+            val oracle = oracle_spec("scv-cache-05", [
+                check_exact("request.start_line", "PLAN /incremental HTTP/1.1"),
+                check_exact("request.headers.x-hash-prefix", "thir1"),
+                check_exact("request.body.lines", "a|b|c"),
+                check_exact("response.start_line", "HTTP/1.1 200 OK"),
+                check_exact("response.status", "200"),
+                check_exact("response.headers.x-hash-len", "70"),
+                check_exact("response.headers.x-aop-changes", "1"),
+                check_exact("response.body.lines", "invalidated=b")
+            ])
+            expect(compare_evidence(trace_to_evidence(trace, "scv-cache-05"), oracle).status).to_equal(EvidenceStatus.passed)
+            expect(dir_remove_all(root)).to_equal(true)

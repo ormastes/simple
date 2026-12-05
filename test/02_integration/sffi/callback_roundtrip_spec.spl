@@ -1,3 +1,5 @@
+# @tag:in-development
+# Reason: Uses before_all: / after_all: hook block syntax which is not supported in std.spec / current parser
 # @cover src/compiler/70.backend/backend/callback_trampoline.spl 80%
 # @cover src/compiler/90.tools/header_gen/c_header.spl 60%
 """
@@ -23,7 +25,7 @@ Tests callback (function pointer) passing across the SFFI boundary:
    A C test program calls it with a C function pointer. The callback is
    invoked and its result is verified.
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec
@@ -40,14 +42,27 @@ use compiler.backend.callback_trampoline.{
     extract_callback_return
 }
 use compiler.tools.header_gen.c_header.{emit_c_header}
-use compiler.driver.{generate_headers, aot_shared_library}
+use compiler.driver.driver_public_api.{generate_headers}
+use compiler.driver.driver_public_shared.{
+    aot_shared_library,
+    windows_gnu_cxx_env_dirs,
+    windows_gnu_cxx_home_bin_dirs,
+    windows_gnu_cxx_is_usable_triple,
+    windows_gnu_cxx_where_lines,
+    windows_gnu_cxx_normalize_path
+}
 use compiler.mir.mir_data.*
 use compiler.hir.hir_types.{SymbolId}
-use compiler.frontend.core.lexer.{Span}
+use compiler.common.diagnostics.span.{Span}
+
+use std.platform.{temp_dir, is_windows, lib_ext, exe_ext}
+use std.io_runtime.{env_get_nullable, dir_list_or_empty}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_callback_roundtrip"
-val FIXTURE_DIR = "test/integration/sffi/fixtures"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_callback_roundtrip"
+val FIXTURE_DIR = "test/02_integration/sffi/fixtures"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -60,36 +75,100 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    dir_remove_all(TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
+
+fn rpath_flag() -> text:
+    if is_windows():
+        "-L" + TEST_DIR
+    else:
+        "-Wl,-rpath," + TEST_DIR
+
+fn _clang_bin_dir(cc: text) -> text:
+    val norm = cc.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash > 0:
+        return norm.substring(0, slash)
+    ""
+
+fn lib_path_env(cc: text) -> text:
+    if is_windows():
+        val cc_bin = _clang_bin_dir(cc)
+        if cc_bin != "":
+            return "PATH=\"$(cygpath -u " + TEST_DIR + "):$(cygpath -u " + cc_bin + "):$PATH\" "
+        return "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
+fn _env_nonempty(name: text) -> text:
+    if val raw = env_get_nullable(name):
+        return raw.trim()
+    ""
 
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
+fn _probe_windows_gnu_clang(candidate: text) -> bool:
+    val (out, _err, code) = rt_process_run(candidate, ["-dumpmachine"])
+    windows_gnu_cxx_is_usable_triple(code, out)
+
+fn _find_windows_gnu_clang() -> text:
+    val cc_env = _env_nonempty("CC")
+    if cc_env != "":
+        val cand = windows_gnu_cxx_normalize_path(cc_env)
+        if cand.to_lower().contains("clang") and _probe_windows_gnu_clang(cand):
+            return cand
+
+    val env_dirs = windows_gnu_cxx_env_dirs(
+        _env_nonempty("SIMPLE_LLVM_BIN"),
+        _env_nonempty("SIMPLE_LLVM_MINGW_ROOT"),
+        _env_nonempty("SIMPLE_MINGW_ROOT"),
+        _env_nonempty("LLVM_MINGW_ROOT")
+    )
+    for dir in env_dirs:
+        val cand = dir + "/clang.exe"
+        if rt_file_exists(cand) and _probe_windows_gnu_clang(cand):
+            return cand
+
+    var home = _env_nonempty("USERPROFILE")
+    if home == "":
+        home = _env_nonempty("HOME")
+    if home != "":
+        val norm_home = windows_gnu_cxx_normalize_path(home)
+        val entries = dir_list_or_empty(norm_home + "/.simple/toolchains")
+        for dir in windows_gnu_cxx_home_bin_dirs(norm_home, entries):
+            val cand = dir + "/clang.exe"
+            if rt_file_exists(cand) and _probe_windows_gnu_clang(cand):
+                return cand
+
+    for name in ["x86_64-w64-mingw32-clang", "clang"]:
+        val (where_out, _where_err, where_code) = rt_process_run("where", [name])
+        if where_code == 0:
+            for hit in windows_gnu_cxx_where_lines(where_out):
+                if _probe_windows_gnu_clang(hit):
+                    return hit
+    ""
 
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
-
-fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
-
-fn write_source(path: text, content: text) -> bool:
-    val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    if is_windows():
+        return _find_windows_gnu_clang() != ""
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
     code == 0
 
+fn c_compiler() -> text:
+    if is_windows():
+        return _find_windows_gnu_clang()
+    "clang"
+
+fn write_source(path: text, content: text) -> bool:
+    rt_file_write_text(path, content)
+
 fn empty_span() -> Span:
-    Span(start: 0, end_pos: 0, line: 1, col: 1)
+    Span.new(0, 0, 1, 1)
 
 fn make_mir_i64() -> MirType:
     MirType(kind: MirTypeKind.I64)
@@ -104,7 +183,7 @@ fn make_mir_void() -> MirType:
     MirType(kind: MirTypeKind.Unit)
 
 fn make_mir_fn_ptr(param_types: [MirType], ret: MirType) -> MirType:
-    MirType(kind: MirTypeKind.FnPtr(param_types, ret))
+    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: param_types, return_type: ret, is_variadic: false)))
 
 
 describe "SFFI Callback Round-Trip":
@@ -215,8 +294,7 @@ describe "SFFI Callback Round-Trip":
                 layout_phase: nil,
                 is_kernel: false,
                 is_export_c: true,
-                export_name: "",
-                driver_manifest_attr: nil
+                export_name: ""
             )
 
             var funcs: Dict<SymbolId, MirFunction> = {}
@@ -254,7 +332,7 @@ describe "SFFI Callback Round-Trip":
             if not rt_file_exists(spl_source):
                 return "skip: source not created"
 
-            val output_path = TEST_DIR + "/libcallback.so"
+            val output_path = TEST_DIR + "/libcallback" + lib_ext()
             val result = aot_shared_library(spl_source, output_path)
             assert_ok(result.is_success(), "callback library build failed")
             assert_ok(rt_file_exists(output_path), "callback library output missing")
@@ -320,25 +398,28 @@ describe "SFFI Callback Round-Trip":
 
         it "compiles and executes C callback test program":
             if not has_c_compiler():
-                return "skip: no C compiler available (gcc/cc)"
+                return "skip: no C compiler available (clang)"
 
-            val so_path = TEST_DIR + "/libcallback.so"
+            val so_path = TEST_DIR + "/libcallback" + lib_ext()
             val header_path = TEST_DIR + "/callback_lib.h"
             if not rt_file_exists(so_path) or not rt_file_exists(header_path):
                 return "skip: shared library or header not built"
 
             val cc = c_compiler()
             val c_source = TEST_DIR + "/test_callback.c"
-            val output_bin = TEST_DIR + "/test_callback"
+            val output_bin = TEST_DIR + "/test_callback" + exe_ext()
 
-            val (cout, cerr, ccode) = rt_process_run(cc, [
-                "-o", output_bin,
-                "-I" + TEST_DIR,
-                "-L" + TEST_DIR,
-                "-lcallback",
-                "-Wl,-rpath," + TEST_DIR,
-                c_source
-            ])
+            var compile_args: [text] = []
+            if is_windows():
+                compile_args.push("--target=x86_64-pc-windows-gnu")
+            compile_args.push("-o")
+            compile_args.push(output_bin)
+            compile_args.push("-I" + TEST_DIR)
+            compile_args.push("-L" + TEST_DIR)
+            compile_args.push("-lcallback")
+            compile_args.push(rpath_flag())
+            compile_args.push(c_source)
+            val (cout, cerr, ccode) = rt_process_run(cc, compile_args)
 
             if ccode != 0:
                 print("compile stdout: " + cout)
@@ -348,8 +429,8 @@ describe "SFFI Callback Round-Trip":
             if not rt_file_exists(output_bin):
                 return "skip: test binary not built"
 
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " " + output_bin
-            val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val env_cmd = lib_path_env(cc) + output_bin
+            val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
                 print("test stdout: " + out)

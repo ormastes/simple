@@ -19,11 +19,18 @@ struct CrtFiles:
     lib_dirs: [text]
     found: bool
 
+var _CRT_FILES_CACHE: Dict<text, CrtFiles> = {}
+var _GCC_LIB_DIRS_CACHE: Dict<text, [text]> = {}
+
 fn crt_trace_enabled() -> bool:
     (env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1"
 
 fn find_crt_files(pie: bool, verbose: bool) -> CrtFiles:
     val trace = crt_trace_enabled()
+    val clang_cc = find_c_compiler()
+    val cache_key = "{pie}|{host_os()}|{host_arch()}|{clang_cc}|{env_get(\"PATH\") ?? \"\"}"
+    if not trace and not verbose and _CRT_FILES_CACHE.contains_key(cache_key):
+        return _CRT_FILES_CACHE[cache_key]
     if trace:
         print "[CRT] enter find_crt_files, pie={pie}, verbose={verbose}"
     val arch = host_arch()
@@ -122,7 +129,7 @@ fn find_crt_files(pie: bool, verbose: bool) -> CrtFiles:
     for gcc_dir in gcc_dirs:
         lib_dirs.push(gcc_dir)
 
-    CrtFiles(
+    val result = CrtFiles(
         crt1: found_crt1,
         crti: found_crti,
         crtn: found_crtn,
@@ -132,6 +139,9 @@ fn find_crt_files(pie: bool, verbose: bool) -> CrtFiles:
         lib_dirs: lib_dirs,
         found: found_crtbegin != "" and found_crtend != ""
     )
+    if result.found:
+        _CRT_FILES_CACHE[cache_key] = result
+    result
 
 fn find_dynamic_linker() -> text:
     val arch = host_arch()
@@ -156,11 +166,15 @@ fn find_gcc_lib_dirs() -> [text]:
     if trace:
         print "[GCC] enter find_gcc_lib_dirs"
 
+    val clang_cc = find_c_compiler()
+    val gcc_cache_key = "{host_arch()}|{clang_cc}|{env_get(\"PATH\") ?? \"\"}"
+    if not trace and _GCC_LIB_DIRS_CACHE.contains_key(gcc_cache_key):
+        return _GCC_LIB_DIRS_CACHE[gcc_cache_key]
+
     # Method 1: Ask the selected clang driver for the crtbegin.o location. The
     # directory it names is GCC's crt install dir (clang reuses it on glibc);
     # that is a filesystem artifact, not a gcc invocation. Clang-only policy
     # (CLAUDE.md: Never use GCC): the gcc binary itself is never executed.
-    val clang_cc = find_c_compiler()
     if trace:
         print "[GCC] method 1: {clang_cc} -print-file-name..."
     val gcc_crtbegin = if clang_cc == "": "" else: shell_output("{clang_cc} -print-file-name=crtbegin.o 2>/dev/null")
@@ -216,6 +230,8 @@ fn find_gcc_lib_dirs() -> [text]:
 
     if trace:
         print "[GCC] returning {dirs.len()} dirs"
+    if dirs.len() > 0:
+        _GCC_LIB_DIRS_CACHE[gcc_cache_key] = dirs
     dirs
 
 pub fn path_dirname(path: text) -> text:

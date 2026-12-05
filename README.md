@@ -1,8 +1,7 @@
 # Simple Language
 
-[![Production Ready](https://img.shields.io/badge/status-production%20ready-brightgreen)](doc/archive/release/PRODUCTION_READY_SUMMARY.md)
-[![Tests](https://img.shields.io/badge/tests-4067%2F4067%20passing-brightgreen)](doc/09_report/session/full_test_suite_results_2026-02-14.md)
-[![LLVM Cross](https://github.com/ormastes/simple/actions/workflows/simple-llvm-cross.yml/badge.svg)](.github/workflows/simple-llvm-cross.yml)
+[![Release Support](https://img.shields.io/badge/release-1.0.0--rc.1%20(see%20support%20policy)-blue)](release/support.sdn)
+[![Tests](https://img.shields.io/badge/tests%20(2026--02--14)-4067%2F4067-brightgreen)](doc/09_report/session/full_test_suite_results_2026-02-14.md)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 
 Simple is a self-hosted language and toolchain that combines a readable Python-like surface with compiler-integrated testing, documentation, architecture rules, and baremetal-oriented execution paths.
@@ -1026,9 +1025,44 @@ simple/
 │   ├── 06_spec/              # Generated/manual SSpec documents
 │   └── 07_guide/             # User and contributor guides
 │
-├── .scv/quarantine/          # Ignored local SCV/JIT/root artifacts
-└── build/                    # Ignored output, bootstrap artifacts, and scratchpad probes
+├── .simple/storage/          # Single worktree storage authority (build, tmp, test-artifacts, evidence, workspace)
+├── .scv/quarantine/          # Recoverable quarantined material (excluded from scratch cleanup)
+└── build/                    # Legacy output root under migration to .simple/storage/build/
 ```
+
+### Developer Workspace
+
+Clone the repository and run workspace setup after reviewing and trusting the checkout:
+
+```bash
+git clone --recurse-submodules https://github.com/ormastes/simple.git
+cd simple
+sh scripts/setup/workspace.shs setup   # or: simple workspace setup
+```
+
+Setup checks repository layout against `FILE.md` + `config/workspace/policy.sdn`, configures supported Git hook integration (preserving foreign hooks as `*.local`), resolves two-root storage (`SIMPLE_USER_STORAGE_ROOT` and `SIMPLE_WORKTREE_STORAGE_ROOT`), and probes native worker write-confinement capability (Linux Landlock ABI >= 3).
+
+Build, test, and package commands reconcile their worktree automatically. After `git worktree add`, the installed `post-checkout` hook or the first managed command initializes the new worktree with isolated mutable build and temporary state.
+
+Use `simple workspace doctor` (or `sh scripts/setup/workspace.shs doctor`) to inspect paths, hook wiring, policy, and worker-protection status (`validated`, `confined`, `immutable`, or `degraded`). Use `simple workspace check --index` before committing a layout change.
+
+### Generated Files and Cleanup
+
+Generated scratch belongs under the resolved worktree storage root, normally `.simple/storage/tmp/`. Build outputs, test artifacts, workspace control state (`.simple/storage/workspace/`), and retained evidence (`.simple/storage/evidence/`) have separate namespaces.
+
+Preview cleanup with `simple workspace clean --dry-run` (or `sh scripts/setup/workspace.shs clean --dry-run`), which makes zero filesystem mutations even on a fresh checkout. Cleanup excludes tracked source, active leased sessions, unowned files, workspace control state, retained evidence, and `.scv/quarantine/`.
+
+### Tools, Libraries, and Downloads
+
+First-party applications live under `src/app/`; reusable libraries use the existing `src/lib/` ownership structure; product metadata is registered in `config/tools/products.sdn`. Repository `tools/` contains development and packaging integrations. Downloaded binaries are verified and stored outside source directories under `SIMPLE_USER_STORAGE_ROOT/downloads/`.
+
+**SPipe retains its existing placement and lifecycle as the documented, bounded exception** in `config/workspace/policy.sdn`.
+
+### Binary Phases and Release Candidates
+
+Compiler phases follow `simple-bootstrap-phase/1` (`scripts/release/phase-schema.shs`): Phase 1 Rust/Cargo bootstrap seed, Phase 2 seed-built Simple compiler, Phase 3 self-hosted compiler, and Phase 4 release/debug compiler products. Stage 5 identifies tools assembled with an admitted compiler.
+
+Release candidate versions (`release/version.sdn`) and candidate build attempts (`aNNN`) are separate. Required platform support (`release/support.sdn`) must pass qualification before release promotion. See [Simple Workspace, Directory, and Release Architecture](doc/03_plan/infra/workspace/workspace_directory_release_architecture.md).
 
 ### Incremental Compile and Interpreter Boundaries
 

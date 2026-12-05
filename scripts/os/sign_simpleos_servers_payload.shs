@@ -1,6 +1,8 @@
 #!/bin/sh
 # Bind an existing /SERVERS.ELF to loader admission sidecars.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 fail() { echo "simpleos-server-signer: $*" >&2; exit 1; }
 [ "$#" -eq 6 ] || fail 'usage: ARCH SERVER_ELF KERNEL_ELF OUTPUT_DIR SIGNING_KEY PUBLIC_KEY'
 arch=$1 server=$2 kernel=$3 out=$4 private_key=$5 public_key=$6
@@ -23,13 +25,13 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-server-sign.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$out"
-image_hash=$(sha256sum "$server" | awk '{print $1}')
-kernel_hash=$(sha256sum "$kernel" | awk '{print $1}')
+image_hash=$(host_sha256_file "$server" || :)
+kernel_hash=$(host_sha256_file "$kernel" || :)
 openssl pkey -pubin -in "$public_key" -outform DER -out "$work/public.der" >/dev/null 2>&1 || fail 'invalid public key'
 pub_size=$(wc -c < "$work/public.der" | tr -d ' ')
 [ "$pub_size" -ge 32 ] || fail 'public key DER too short'
 dd if="$work/public.der" of="$work/public.raw" bs=1 skip=$((pub_size - 32)) count=32 2>/dev/null
-trust_hash=$(sha256sum "$work/public.raw" | awk '{print $1}')
+trust_hash=$(host_sha256_file "$work/public.raw" || :)
 body=$work/signing.body
 "$contract_tool" "$body" "$image_hash" "$kernel_hash" "$trust_hash" \
     "$mount_id" "$mount_generation" "$file_id" "$file_generation" || fail 'canonical body producer failed'
@@ -37,7 +39,7 @@ body=$work/signing.body
 if [ -n "${SIMPLEOS_SERVER_AUTH_BODY_OUTPUT:-}" ]; then
     cp "$body" "$SIMPLEOS_SERVER_AUTH_BODY_OUTPUT"
 fi
-manifest_hash=$(sha256sum "$body" | awk '{print $1}')
+manifest_hash=$(host_sha256_file "$body" || :)
 openssl pkeyutl -sign -rawin -inkey "$private_key" -in "$body" -out "$work/signature.raw" >/dev/null 2>&1 || fail 'Ed25519 signing failed'
 openssl pkeyutl -verify -rawin -pubin -inkey "$public_key" -sigfile "$work/signature.raw" -in "$body" >/dev/null 2>&1 || fail 'key mismatch'
 printf 'schema=simpleos-server-manifest-v1\nimage_hash=%s\n' "$image_hash" > "$work/SERVER.MAN"

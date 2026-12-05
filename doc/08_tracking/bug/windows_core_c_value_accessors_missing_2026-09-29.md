@@ -32,7 +32,8 @@ monolithic provider, media stub, foreign archive or invented constant is added.
 
 The C selfcheck links the real provider and verifies full-width signed integer
 values, null/bounds handling and floating by-value ABI including negative zero.
-It has not run yet. The actual rejected Phase2 image can compile hello against
+The selfcheck was pending at the time of the original report. The rejected
+Phase2 image can compile hello against
 the corrected runtime source through the existing SIMPLE_PROJECT_ROOT owner;
 its image and retained native cache must remain hash-bound and unmodified.
 This diagnostic alone does not admit a rebuilt compiler.
@@ -44,3 +45,19 @@ compiler objects and Cargo targets remain available for the separately
 authorized cached Phase2 rebuild wherever canonical keys match. No cache
 identity may be rewritten and no clean rebuild is requested. Persistent
 Windows C-object caching is a separate performance issue, not part of this fix.
+
+## Native C verification on 2026-11-30
+
+The existing `runtime_legacy_value_accessors_selfcheck.c` printed
+`core-c value accessors PASS` and exited zero on Linux and Windows x86-64
+using protected source `64f34f7dd42b5de93fae4bb2f14ea7ba9eede504`.
+Both links used `runtime_legacy_core.c` for the two accessors.
+
+- Linux used Clang and lld with the standalone core-C owner. Executable
+  SHA-256 `0a4339210e174f56edb084505c5a09a4c353f93fe1b0c5a9d6665501e14c2dd0`.
+- Windows used the native UCRT MinGW toolchain and linked all 44 configured
+  Windows core-C objects with the standalone runtime flags. Executable
+  SHA-256 `3063f0199542e947017f648ab8ff48d2f896403d6bdf7ca090e9316aa5bb1ce2`.
+
+These executions cover the narrow C ABI and its bounds contract. Building and
+executing Hello with the retained Phase 2 compiler remains pending.

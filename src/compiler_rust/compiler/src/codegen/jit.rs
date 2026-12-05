@@ -40,6 +40,9 @@ pub struct JitCompiler {
     /// Number of globals in the most recently compiled module, retained only
     /// for the opt-in module-initializer stage trace.
     module_global_count: usize,
+    /// True for `new_sandboxed`: every import resolves by construction (to an
+    /// allowed symbol or the denied stub), so the NULL-slot guard is skipped.
+    sandboxed: bool,
 }
 
 // Safety: The compiled function pointers are only valid while JitCompiler is alive
@@ -85,6 +88,7 @@ impl JitCompiler {
         let mut backend = CodegenBackend::with_module(module)?;
         backend.codegen_isa = Some(isa);
         backend.codegen_workers = jit_codegen_workers();
+        backend.jit_runtime_errors = true;
 
         Ok(Self {
             backend,
@@ -92,7 +96,82 @@ impl JitCompiler {
             provider,
             module_init_ran: AtomicBool::new(false),
             module_global_count: 0,
+            sandboxed: false,
         })
+    }
+
+    /// Create a JIT compiler for a sandboxed module (codegen/jit_sandbox.rs).
+    ///
+    /// Imports resolve ONLY to: a runtime-table symbol that `native_allowed`
+    /// accepts, one of `host_symbols`, or a Cranelift libcall. Every other
+    /// name binds to `denied`, which leaves the sandbox when called, so no
+    /// lowering path can reach an unlisted process symbol. The `dlsym`
+    /// fallback of the ordinary JIT is never consulted.
+    pub fn new_sandboxed(
+        provider: Arc<dyn RuntimeSymbolProvider>,
+        native_allowed: &dyn Fn(&str) -> bool,
+        host_symbols: &[(String, *const u8)],
+        denied: *const u8,
+        state_addr: i64,
+    ) -> JitResult<Self> {
+        let settings = BackendSettings::jit();
+        let (_flags, isa) = create_isa_and_flags(&settings)?;
+        let mut builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
+        for (name, ptr) in seed_jit_runtime_symbol_table(provider.as_ref()) {
+            if native_allowed(name) {
+                // Through a thunk where the ABI allows, so the deadline is read
+                // when the call returns (codegen/jit_sandbox.rs).
+                let linked = super::jit_sandbox::runtime_thunk_for(name, ptr).unwrap_or(ptr);
+                builder.symbol(name, linked);
+            }
+        }
+        for (name, ptr) in host_symbols {
+            builder.symbol(name.as_str(), *ptr);
+        }
+        let denied_addr = denied as usize;
+        // Lookup functions are tried last-registered first, so this one
+        // answers every name the explicit symbols above do not.
+        builder.symbol_lookup_fn(Box::new(move |name| {
+            if SANDBOX_LIBCALLS.contains(&name) {
+                if let Some(ptr) = dlsym_lookup(name) {
+                    return Some(ptr);
+                }
+            }
+            Some(denied_addr as *const u8)
+        }));
+
+        let module = JITModule::new(builder);
+        let mut backend = CodegenBackend::with_module(module)?;
+        backend.codegen_isa = Some(isa);
+        backend.codegen_workers = jit_codegen_workers();
+        backend.jit_runtime_errors = true;
+        backend.sandbox_state_addr = Some(state_addr);
+
+        Ok(Self {
+            backend,
+            compiled_funcs: HashMap::new(),
+            provider,
+            module_init_ran: AtomicBool::new(false),
+            module_global_count: 0,
+            sandboxed: true,
+        })
+    }
+
+    /// Names of every function and data object the compiled module imports.
+    pub fn imported_names(&self) -> (Vec<String>, Vec<String>) {
+        use cranelift_module::{Linkage, Module};
+        let decls = self.backend.module.declarations();
+        let functions = decls
+            .get_functions()
+            .filter(|(_, decl)| decl.linkage == Linkage::Import)
+            .filter_map(|(_, decl)| decl.name.clone())
+            .collect();
+        let data = decls
+            .get_data_objects()
+            .filter(|(_, decl)| decl.linkage == Linkage::Import)
+            .filter_map(|(_, decl)| decl.name.clone())
+            .collect();
+        (functions, data)
     }
 
     /// Create a new JIT compiler with static symbol resolution only.
@@ -245,7 +324,11 @@ impl JitCompiler {
         // reports these as a clean "undefined symbol" relocation error, but
         // JIT would crash. Detect them here and fail the JIT compile so the
         // driver's interpreter fallback runs instead (matching AOT behaviour).
-        let unresolved = self.unresolved_imports_called(mir);
+        let unresolved = if self.sandboxed {
+            Vec::new()
+        } else {
+            self.unresolved_imports_called(mir)
+        };
         if let Some(name) = unresolved.first() {
             // Make the de-JIT LOUD. A silent whole-module drop to the
             // interpreter is a proven catastrophic-cost defect class here: one
@@ -584,19 +667,31 @@ impl JitCompiler {
     /// de-JITed on spl_thread_current_id even though the call bridged fine).
     fn unresolved_imports_called(&self, mir: &MirModule) -> Vec<String> {
         use cranelift_module::{Linkage, Module};
-        let mut directly_called: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut directly_called: std::collections::HashSet<String> = std::collections::HashSet::new();
         for func in &mir.functions {
             for block in &func.blocks {
                 for inst in &block.instructions {
                     if let crate::mir::MirInst::Call { target, .. } = inst {
                         let raw = target.name();
-                        directly_called.insert(raw);
+                        directly_called.insert(raw.to_string());
                         // Mirror the alias expansion in referenced_call_names
                         // (common_backend.rs): a Call to `rt_file_delete` also
                         // needs `rt_file_remove` declared/resolved.
                         let base = super::instr::calls::strip_call_module_prefix(raw);
                         if let Some(alias) = super::instr::calls::sffi_alias_target(base) {
-                            directly_called.insert(alias);
+                            directly_called.insert(alias.to_string());
+                        }
+                        // Dotted targets are DECLARED as imports under their
+                        // sanitized spelling (`Thing.create` -> `Thing_dot_create`,
+                        // see the cross-module arms of compile_call and
+                        // compile_method_call_static). Without the sanitized
+                        // spelling here the declaration-name match below never
+                        // fires, the import finalizes to a NULL GOT slot, and the
+                        // call SIGSEGVs -- the block-scoped `use` of a class whose
+                        // static method is called hits exactly that
+                        // (doc/08_tracking/bug/jit_block_use_same_name_class_segv_2026-11-27).
+                        if raw.contains('.') {
+                            directly_called.insert(raw.replace('.', "_dot_"));
                         }
                     }
                 }
@@ -770,6 +865,12 @@ impl JitCompiler {
     }
 }
 
+/// Cranelift libcalls a sandboxed module may link (`default_libcall_names`).
+const SANDBOX_LIBCALLS: &[&str] = &[
+    "memcpy", "memset", "memmove", "memcmp", "ceil", "ceilf", "floor", "floorf", "trunc", "truncf", "nearbyint",
+    "nearbyintf", "fma", "fmaf", "__cranelift_probestack",
+];
+
 fn jit_symbol_trace_enabled() -> bool {
     std::env::var_os("SIMPLE_JIT_SYMBOL_TRACE").is_some_and(|value| value != "0")
 }
@@ -848,6 +949,9 @@ fn compiler_owned_symbol(name: &str) -> Option<*const u8> {
         "rt_native_build" => Some(crate::native_build_sffi::rt_native_build as *const u8),
         "rt_http_request" => Some(jit_rt_http_request as *const u8),
         "rt_http_request_v2" => Some(jit_rt_http_request_v2 as *const u8),
+        "rt_win_https_stream_open_v1" => Some(simple_runtime::value::rt_win_https_stream_open_v1 as *const u8),
+        "rt_win_https_stream_read_v1" => Some(simple_runtime::value::rt_win_https_stream_read_v1 as *const u8),
+        "rt_win_https_stream_close_v1" => Some(simple_runtime::value::rt_win_https_stream_close_v1 as *const u8),
         "rt_process_spawn_piped" => Some(jit_rt_process_spawn_piped as *const u8),
         "rt_process_read_stdout" => Some(jit_rt_process_read_stdout as *const u8),
         "rt_process_write_stdin_some" => Some(jit_rt_process_write_stdin_some as *const u8),
@@ -856,7 +960,15 @@ fn compiler_owned_symbol(name: &str) -> Option<*const u8> {
         "rt_process_stdout_state" => Some(jit_rt_process_stdout_state as *const u8),
         "rt_process_piped_exit_status_value" => Some(jit_rt_process_piped_exit_status_value as *const u8),
         "rt_process_spawn_piped_generation_v1" => Some(jit_rt_process_spawn_piped_generation_v1 as *const u8),
+        "rt_process_spawn_piped_split_v1" => Some(jit_rt_process_spawn_piped_split_v1 as *const u8),
+        "rt_process_read_stdout_bytes_v1" => Some(jit_rt_process_read_stdout_bytes_v1 as *const u8),
+        "rt_process_read_stderr_bytes_v1" => Some(jit_rt_process_read_stderr_bytes_v1 as *const u8),
+        "rt_process_read_stderr" => Some(jit_rt_process_read_stderr as *const u8),
+        "rt_process_stderr_state_v1" => Some(jit_rt_process_stderr_state_v1 as *const u8),
+        "rt_process_write_stdin_bytes_some_v1" => Some(jit_rt_process_write_stdin_bytes_some_v1 as *const u8),
         "rt_process_piped_pid_for_generation_v1" => Some(jit_rt_process_piped_pid_for_generation_v1 as *const u8),
+        "rt_process_spawn_piped_environment_v1" => Some(jit_rt_process_spawn_piped_environment_v1 as *const u8),
+        "rt_process_wait_readable_v1" => Some(jit_rt_process_wait_readable_v1 as *const u8),
         "rt_process_read_stdout_ref_v1" => Some(jit_rt_process_read_stdout_ref_v1 as *const u8),
         "rt_process_stdout_state_ref_v1" => Some(jit_rt_process_stdout_state_ref_v1 as *const u8),
         "rt_process_validate_piped_ref_v1" => Some(jit_rt_process_validate_piped_ref_v1 as *const u8),
@@ -904,6 +1016,9 @@ pub const COMPILER_OWNED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_native_build",
     "rt_http_request",
     "rt_http_request_v2",
+    "rt_win_https_stream_open_v1",
+    "rt_win_https_stream_read_v1",
+    "rt_win_https_stream_close_v1",
     "rt_process_spawn_piped",
     "rt_process_read_stdout",
     "rt_process_write_stdin_some",
@@ -912,7 +1027,15 @@ pub const COMPILER_OWNED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_process_stdout_state",
     "rt_process_piped_exit_status_value",
     "rt_process_spawn_piped_generation_v1",
+    "rt_process_spawn_piped_split_v1",
+    "rt_process_read_stdout_bytes_v1",
+    "rt_process_read_stderr_bytes_v1",
+    "rt_process_read_stderr",
+    "rt_process_stderr_state_v1",
+    "rt_process_write_stdin_bytes_some_v1",
     "rt_process_piped_pid_for_generation_v1",
+    "rt_process_spawn_piped_environment_v1",
+    "rt_process_wait_readable_v1",
     "rt_process_read_stdout_ref_v1",
     "rt_process_stdout_state_ref_v1",
     "rt_process_validate_piped_ref_v1",

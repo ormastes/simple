@@ -13,16 +13,158 @@ use os.apps.calculator.ecs.systems.{sys_clear}
 class Calculator:
     world: CalcWorld
     calc_entity: Entity
+    display: text
+    expression: text
+    accumulator: i64
+    pending_op: text
+    fresh_entry: bool
+    error_state: bool
 
     static fn new() -> Calculator:
         var w = CalcWorld.new()
         val e = w.spawn_calc()
-        Calculator(world: w, calc_entity: e)
+        Calculator(
+            world: w,
+            calc_entity: e,
+            display: "0",
+            expression: "",
+            accumulator: 0,
+            pending_op: "",
+            fresh_entry: true,
+            error_state: false
+        )
+
+    me _current_value() -> i64:
+        if me.display == "" or me.error_state:
+            return 0
+        me.display.to_i64()
+
+    me _apply_pending(rhs: i64) -> i64:
+        if me.pending_op == "+":
+            return me.accumulator + rhs
+        if me.pending_op == "-":
+            return me.accumulator - rhs
+        if me.pending_op == "*":
+            return me.accumulator * rhs
+        if me.pending_op == "/":
+            if rhs == 0:
+                me.error_state = true
+                me.display = "Err: div0"
+                me.expression = ""
+                me.pending_op = ""
+                me.fresh_entry = true
+                return 0
+            return me.accumulator / rhs
+        rhs
+
+    me _input_digit(digit: text):
+        if me.error_state:
+            me.handle_clear()
+        if me.fresh_entry or me.display == "0":
+            me.display = digit
+            me.fresh_entry = false
+        else:
+            me.display = "{me.display}{digit}"
+
+    me _input_operator(op: text):
+        if me.error_state:
+            me.handle_clear()
+        val current = me._current_value()
+        if me.pending_op != "" and not me.fresh_entry:
+            val res = me._apply_pending(current)
+            if me.error_state:
+                return
+            me.accumulator = res
+            me.display = "{res}"
+        else:
+            me.accumulator = current
+        me.pending_op = op
+        me.expression = "{me.accumulator} {op}"
+        me.fresh_entry = true
+
+    me handle_action(action: text) -> bool:
+        if action == "calc.clear":
+            me.handle_clear()
+            return true
+        if action == "calc.sign":
+            if not me.error_state:
+                val v = 0 - me._current_value()
+                me.display = "{v}"
+            return true
+        if action == "calc.percent":
+            if not me.error_state:
+                val v = me._current_value() / 100
+                me.display = "{v}"
+            return true
+        if action.starts_with("calc.digit."):
+            val d = action.slice(11, action.len())
+            if d.len() == 1:
+                me._input_digit(d)
+                return true
+            return false
+        if action == "calc.op.add":
+            me._input_operator("+")
+            return true
+        if action == "calc.op.sub":
+            me._input_operator("-")
+            return true
+        if action == "calc.op.mul":
+            me._input_operator("*")
+            return true
+        if action == "calc.op.div":
+            me._input_operator("/")
+            return true
+        if action == "calc.equals":
+            if me.pending_op != "" and not me.error_state:
+                val rhs = me._current_value()
+                val lhs = me.accumulator
+                val op = me.pending_op
+                val res = me._apply_pending(rhs)
+                if not me.error_state:
+                    me.expression = "{lhs} {op} {rhs} ="
+                    me.display = "{res}"
+                    me.accumulator = res
+                    me.pending_op = ""
+                    me.fresh_entry = true
+            return true
+        if action == "calc.dot":
+            if not me.error_state and not me.display.contains("."):
+                me.display = "{me.display}."
+                me.fresh_entry = false
+            return true
+        false
+
+    me handle_key(key: text) -> bool:
+        if key == "0" or key == "1" or key == "2" or key == "3" or key == "4" or key == "5" or key == "6" or key == "7" or key == "8" or key == "9":
+            return me.handle_action("calc.digit.{key}")
+        if key == "+":
+            return me.handle_action("calc.op.add")
+        if key == "-":
+            return me.handle_action("calc.op.sub")
+        if key == "*":
+            return me.handle_action("calc.op.mul")
+        if key == "/":
+            return me.handle_action("calc.op.div")
+        if key == "=" or key == "\n" or key == "\r" or key == "enter" or key == "Enter":
+            return me.handle_action("calc.equals")
+        if key == "c" or key == "C":
+            return me.handle_action("calc.clear")
+        if key == "\b" or key == "backspace" or key == "Backspace":
+            if not me.error_state and me.display.len() > 1:
+                me.display = me.display.slice(0, me.display.len() - 1)
+            else:
+                me.display = "0"
+                me.fresh_entry = true
+            return true
+        false
+
+    fn render_html() -> text:
+        "<h2>Calculator</h2><p>{me.expression}</p><pre>{me.display}</pre><p>[C] [7] [8] [9] [/] [4] [5] [6] [*] [1] [2] [3] [-] [0] [=] [+]</p>"
 
     me build_ui() -> UISession:
         val display = panel("calc_display", "Calculator", [
-            text_widget("display_value", "0"),
-            text_widget("display_expr", "")
+            text_widget("display_value", me.display),
+            text_widget("display_expr", me.expression)
         ])
 
         val row_clear = row("row_clear", [
@@ -78,3 +220,9 @@ class Calculator:
     me handle_clear():
         """Clear all calculator state via ECS system."""
         sys_clear(me.world)
+        me.display = "0"
+        me.expression = ""
+        me.accumulator = 0
+        me.pending_op = ""
+        me.fresh_entry = true
+        me.error_state = false

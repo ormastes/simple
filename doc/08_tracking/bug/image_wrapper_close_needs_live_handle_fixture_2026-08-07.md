@@ -152,3 +152,9 @@ release/1.0.0. Status header updated accordingly: the `Image` half of this
 doc is RESOLVED; the `SffiFileLock.close()` / `file_lock_acquire()` Optional
 mutation-persistence remainder from the 2026-11-05 section remains open and
 is not covered by this spec.
+## Update 2026-11-29 (vp-stale-closures) — RE-VERIFIED ON LINUX (fix-implemented-verification-pending)
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- `test/01_unit/io/image_sffi_resource_wrapper_spec.spl`: 13/13 PASS (live `tiny_1x1.png` decode, double `.close()`, `free_image` fail-closed).
+- Remaining gap: `test/01_unit/io/file_lock_resource_wrapper_spec.spl` fails 4/6 (`FileLock` renamed to `SffiFileLock`) and `SffiFileLock.close()` in `src/lib/nogc_sync_mut/sffi/io.spl:227` is still plain `fn close()` (not `me fn close()`) with `file_lock_acquire()` returning `SffiFileLock?`.
+- Created shard `doc/08_tracking/bug/db/image_wrapper_close_needs_live_handle_fixture_2026-08-07.sdn` (`bugs_active`, `fix-implemented-verification-pending`, `created_at = 2026-08-17`, `updated_at = 2026-11-29`).

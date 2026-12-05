@@ -1,0 +1,72 @@
+# Purchasing Lane — suppliers, purchase orders, receipts, and 3-way match
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct Supplier:
+    val id: i64
+    val name: text
+    val tax_id: text
+    val active: bool
+
+struct PurchaseOrder:
+    val id: i64
+    val supplier_id: i64
+    val sku: text
+    val qty_ordered: i64
+    val qty_received: i64
+    val unit_cost_minor: i64
+    val status: text
+
+struct ThreeWayMatchResult:
+    val matched: bool
+    val reason: text
+    val variance_minor: i64
+
+pub fn validate_po(po: PurchaseOrder) -> bool:
+    return (po.id > 0 and po.supplier_id > 0 and po.sku.len() > 0 and po.qty_ordered > 0 and po.qty_received >= 0 and po.qty_received <= po.qty_ordered and po.unit_cost_minor >= 0)
+
+pub fn po_total_minor(po: PurchaseOrder) -> i64:
+    return po.qty_ordered * po.unit_cost_minor
+
+pub fn approve_po(po: PurchaseOrder) -> PurchaseOrder:
+    if po.status != "draft":
+        return po
+    return PurchaseOrder { id: po.id, supplier_id: po.supplier_id, sku: po.sku, qty_ordered: po.qty_ordered, qty_received: po.qty_received, unit_cost_minor: po.unit_cost_minor, status: "approved" }
+
+pub fn order_po(po: PurchaseOrder) -> PurchaseOrder:
+    if po.status != "approved":
+        return po
+    return PurchaseOrder { id: po.id, supplier_id: po.supplier_id, sku: po.sku, qty_ordered: po.qty_ordered, qty_received: po.qty_received, unit_cost_minor: po.unit_cost_minor, status: "ordered" }
+
+pub fn receive_po_goods(po: PurchaseOrder, qty: i64) -> PurchaseOrder:
+    if po.status != "ordered" and po.status != "partially_received":
+        return po
+    if qty <= 0 or po.qty_received + qty > po.qty_ordered:
+        return po
+    val next_received = po.qty_received + qty
+    val next_status = if next_received == po.qty_ordered: "received" else: "partially_received"
+    return PurchaseOrder { id: po.id, supplier_id: po.supplier_id, sku: po.sku, qty_ordered: po.qty_ordered, qty_received: next_received, unit_cost_minor: po.unit_cost_minor, status: next_status }
+
+pub fn three_way_match(po: PurchaseOrder, bill_qty: i64, bill_total_minor: i64, tolerance_minor: i64) -> ThreeWayMatchResult:
+    if bill_qty <= 0 or bill_qty > po.qty_received:
+        return ThreeWayMatchResult { matched: false, reason: "qty-exceeds-received", variance_minor: 0 }
+    val expected = bill_qty * po.unit_cost_minor
+    val raw_diff = bill_total_minor - expected
+    val abs_diff = if raw_diff < 0: 0 - raw_diff else: raw_diff
+    if abs_diff > tolerance_minor:
+        return ThreeWayMatchResult { matched: false, reason: "price-variance-exceeds-tolerance", variance_minor: abs_diff }
+    return ThreeWayMatchResult { matched: true, reason: "matched", variance_minor: abs_diff }
+
+pub fn mark_po_billed(po: PurchaseOrder, match_res: ThreeWayMatchResult) -> PurchaseOrder:
+    if !match_res.matched or po.qty_received <= 0:
+        return po
+    return PurchaseOrder { id: po.id, supplier_id: po.supplier_id, sku: po.sku, qty_ordered: po.qty_ordered, qty_received: po.qty_received, unit_cost_minor: po.unit_cost_minor, status: "billed" }
+
+pub fn cancel_po(po: PurchaseOrder) -> PurchaseOrder:
+    if po.qty_received != 0 or po.status == "billed":
+        return po
+    return PurchaseOrder { id: po.id, supplier_id: po.supplier_id, sku: po.sku, qty_ordered: po.qty_ordered, qty_received: po.qty_received, unit_cost_minor: po.unit_cost_minor, status: "cancelled" }
+
+pub fn submit_po_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, po: PurchaseOrder, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write_for(lanes, session, tenant, user, "purchasing.write", validate_po(po), key, used_keys)

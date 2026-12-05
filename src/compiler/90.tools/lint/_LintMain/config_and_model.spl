@@ -267,6 +267,7 @@ fn build_default_levels() -> Dict<String, String>:
     levels["similar_parent_method_name"] = "warn"
     levels["nonexistent_type"] = "warn"
     levels["required_comment"] = "warn"
+    levels["implementation_comment"] = "warn"
     levels["ui_no_raw_widget_kind"] = "warn"
     levels["ui_no_raw_variant"] = "warn"
     levels["ui_no_raw_theme_name"] = "warn"
@@ -302,9 +303,17 @@ fn build_default_levels() -> Dict<String, String>:
     levels["freestanding_bare_conversion"] = "warn"
     levels["freestanding_global_call_init"] = "warn"
     levels["module_init_literal"] = "warn"
+    levels["cyclomatic_complexity"] = "allow"
     # PERF-SCAN-001/002 (linear scan / slice compare per loop iteration).
     levels["linear_scan_in_loop"] = "warn"
+    # Stage-11 source-pattern perf rules (all Warn; owner decision 2026-11-28).
+    levels["sort_in_loop"] = "warn"
+    levels["duplicate_lookup"] = "warn"
+    levels["blocking_io_in_loop"] = "warn"
+    levels["missing_reserve"] = "warn"
+    levels["multiple_enumeration"] = "warn"
     levels["raw_rt_access"] = "warn"
+    levels["host_access"] = "warn"
     levels["const_ref_default"] = "warn"
     levels["bare_primitive_internal"] = "allow"
     levels["representation_boundary"] = "warn"
@@ -313,6 +322,9 @@ fn build_default_levels() -> Dict<String, String>:
     levels["bound_late_cast"] = "warn"
     levels["bound_unit_reassert"] = "warn"
     levels["sffi_abi_mismatch"] = "deny"
+    # Owner decision 2026-12-01: an extern fn and a Simple fn must never share a
+    # bare name visible in one module (no precedence rule; forbid it).
+    levels["extern_simple_name_collision"] = "deny"
     # ===== SILENT-DEFAULT ESCALATION POINT =====
     # "warn" today: existing code must keep compiling ("at least warning now,
     # latter bug when sw stable for compatibility"). Change this single line to
@@ -366,6 +378,10 @@ fn build_default_levels() -> Dict<String, String>:
     # input or field. Allow by default (compatibility census first, design
     # phase W); warn in the Robust and Critical profiles. Never deny here.
     levels["robust_option_surface"] = "allow"
+    # unsafe_call_site (UNSAFE-CALL-001): call to an @unsafe fn outside an
+    # unsafe scope granting its capabilities. Warn; NEW sites are blocked by
+    # the ratchet scripts/check/check-unsafe-call-site-ratchet.shs.
+    levels["unsafe_call_site"] = "warn"
     # nil_return_non_optional (NIL-RET-001): nil flowing into a non-optional
     # return. Warn by default; the interpreter already faults on it at run time.
     levels["nil_return_non_optional"] = "warn"
@@ -395,6 +411,19 @@ fn build_default_levels() -> Dict<String, String>:
     levels["perf_resource_contract_unproved"] = "warn"
     levels["perf_analysis_coverage_note"] = "allow"
     levels["perf_fix_blocked_precondition"] = "allow"
+    # Deterministic architecture Bug-DB defect prevention rules (DET001..DET010).
+    # Registered in Medium/High cost tiers in rule_cost_tier.spl so NormalBuild
+    # skips them completely while DefaultLint / --diagnostic / --analytic run them.
+    levels["det_sspec_vacuity"] = "warn"
+    levels["det_silent_fallback_stub"] = "warn"
+    levels["det_non_atomic_lock_race"] = "deny"
+    levels["det_hidden_global_or_sleep_sync"] = "warn"
+    levels["det_quadratic_or_full_scan"] = "warn"
+    levels["det_arch_boundary_bleed"] = "deny"
+    levels["det_duplicate_symbol_or_private_import"] = "warn"
+    levels["det_fail_open_gate_or_orphan_check"] = "warn"
+    levels["det_option_scalar_or_utf8_mismatch"] = "warn"
+    levels["det_swallowed_error_or_missing_guard"] = "warn"
     levels
 
 # Per-tier default levels, layered on top of build_default_levels().
@@ -599,6 +628,7 @@ fn _strict_robust_levels(levels: Dict<String, String>) -> Dict<String, String>:
     strict["any_receiver_use"] = "warn"
     strict["robust_option_surface"] = "warn"
     strict["nil_outside_unsafe"] = "warn"
+    strict["unsafe_call_site"] = "warn"
     strict
 
 # Explicit family severities take priority; an environment level overrides
@@ -733,6 +763,7 @@ class LintCliPolicy:
     fix_safe: bool = false
     output_format: String = ""
     diagnostic: String = ""
+    host_access: bool = false
 
 impl LintCliPolicy:
     static fn from_args(args: [text]) -> LintCliPolicy:
@@ -740,7 +771,7 @@ impl LintCliPolicy:
             deny_all: false, warn_all: false, json_output: false,
             fix_mode: false, fix_all: false, fix_dry_run: false,
             wm_lane: false, gpu_2d_perf: false, fast: false, profile: None, error: "", semantic_options: {},
-            perf_profile: None, changed_only: false, explain_code: "", fix_safe: false, output_format: "", diagnostic: "")
+            perf_profile: None, changed_only: false, explain_code: "", fix_safe: false, output_format: "", diagnostic: "", host_access: false)
         var expect_profile = false
         var expect_format = false
         var expect_diagnostic = false
@@ -800,7 +831,9 @@ impl LintCliPolicy:
             elif arg == "--changed": policy.changed_only = true
             elif arg == "--wm-lane": policy.wm_lane = true
             elif arg == "--gpu-2d-perf": policy.gpu_2d_perf = true
-            elif arg == "--fast": policy.fast = true
+            elif arg == "--host-access": policy.host_access = true
+            elif arg == "--fast" or arg == "--quick": policy.fast = true
+            elif arg == "--analytic": policy.diagnostic = "high"
             elif arg == "--diagnostic": expect_diagnostic = true
             elif arg.starts_with("--diagnostic="):
                 val diag_val = arg.slice(13, arg.byte_len()).lower()
@@ -1338,6 +1371,9 @@ fn apply_config_level(config: LintConfig, lint_code: String, original_level: Lin
 fn map_lint_code_to_config_name(code: String) -> String:
     if lint_name_is_known(code):
         return code
+    # COLL013 belongs to sort_in_loop, not the COLL prefix family below.
+    if code == "COLL013":
+        return "sort_in_loop"
     if code.starts_with("COLL"):
         return "collection_performance"
     match code:
@@ -1350,12 +1386,16 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "todo_format"
     if code == "ARG001" or code == "ARG002":
         return "too_many_arguments"
+    if code == "CPLX001" or code == "CPLX002":
+        return "cyclomatic_complexity"
     if code == "WML001" or code == "WML002":
         return "wm_lane_boundary"
     if code == "OPT-CATCHALL-001":
         return "option_catchall"
     if code == "NIL-UNSAFE-001":
         return "nil_outside_unsafe"
+    if code == "UNSAFE-CALL-001":
+        return "unsafe_call_site"
     if code == "ROB-OPT-001" or code == "ROB-OPT-002" or code == "ROB-OPT-003":
         return "robust_option_surface"
     if code == "NIL-RET-001":
@@ -1422,6 +1462,8 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "multiline_bool"
     if code == "REQC001" or code == "REQC002" or code == "REQC003" or code == "REQC004":
         return "required_comment"
+    if code == "IMPC001":
+        return "implementation_comment"
     if code == "SAFE001" or code == "SAFE003":
         return "memory_safety"  # safety
     if (code == "W0401" or code == "W0402" or code == "W0403" or
@@ -1462,8 +1504,18 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "nogc_ownership"
     if code == "PERF-SCAN-001" or code == "PERF-SCAN-002":
         return "linear_scan_in_loop"
+    if code == "PERF-LOOKUP-001":
+        return "duplicate_lookup"
+    if code == "PERF-IO-001":
+        return "blocking_io_in_loop"
+    if code == "PERF-RESERVE-001":
+        return "missing_reserve"
+    if code == "PERF-ENUM-001":
+        return "multiple_enumeration"
     if code == "RAW-RT-001" or code == "RAW-RT-002" or code == "RAW-RT-003":
         return "raw_rt_access"
+    if code.starts_with("HOST-ACCESS-"):
+        return "host_access"
     if code == "W-MC-REF-001":
         return "const_ref_default"
     if code == "W-MC-VAL-001":
@@ -1522,6 +1574,16 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "raw_sffi_call"
     if code == "W-MC-DEF-001" or code == "W-MC-DEF-002" or code == "W-MC-DEF-003":
         return "silent_default"
+    if code == "DET001": return "det_sspec_vacuity"
+    if code == "DET002": return "det_silent_fallback_stub"
+    if code == "DET003": return "det_non_atomic_lock_race"
+    if code == "DET004": return "det_hidden_global_or_sleep_sync"
+    if code == "DET005": return "det_quadratic_or_full_scan"
+    if code == "DET006": return "det_arch_boundary_bleed"
+    if code == "DET007": return "det_duplicate_symbol_or_private_import"
+    if code == "DET008": return "det_fail_open_gate_or_orphan_check"
+    if code == "DET009": return "det_option_scalar_or_utf8_mismatch"
+    if code == "DET010": return "det_swallowed_error_or_missing_guard"
     ""
 
 # Try to find simple.sdn by walking up from a file path.
@@ -1573,6 +1635,10 @@ class LintDiag:
     evidence: [String]
     uncertainty: Option<String>
     evidence_tier: LintEvidenceTier
+    # A hint is printed as `hint[CODE]`, is not counted as a warning and is
+    # never promoted to an error by `--deny-all`. The level stays `Warn` so the
+    # per-rule level in the config still switches the rule on and off.
+    is_hint: bool = false
 
 impl LintDiag:
     # WA-MIR-UNRESOLVED-new: explicit static; see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md
@@ -1599,7 +1665,8 @@ impl LintDiag:
             easy_fix: self.easy_fix,
             evidence: self.evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_easy_fix(fix: EasyFix) -> LintDiag:
@@ -1612,7 +1679,8 @@ impl LintDiag:
             easy_fix: Some(fix),
             evidence: self.evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_evidence(evidence: [String]) -> LintDiag:
@@ -1621,7 +1689,8 @@ impl LintDiag:
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_uncertainty(reason: String) -> LintDiag:
@@ -1629,7 +1698,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: Some(reason), evidence_tier: self.evidence_tier
+            uncertainty: Some(reason), evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_evidence_tier(tier: LintEvidenceTier) -> LintDiag:
@@ -1637,7 +1707,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: tier
+            uncertainty: self.uncertainty, evidence_tier: tier,
+            is_hint: self.is_hint
         )
 
     fn without_easy_fix() -> LintDiag:
@@ -1645,7 +1716,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: None, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_level(level: LintLevel) -> LintDiag:
@@ -1653,7 +1725,17 @@ impl LintDiag:
             code: self.code, level: level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn as_hint() -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: true
         )
 
 fn lint_code_is_performance(code: text) -> bool:
@@ -1714,7 +1796,7 @@ fn lint_policy_decision(
             return LintPolicyDecision(true, default_level)
 
 fn lint_diag_effective_level(lint: LintDiag, deny_all: bool) -> LintLevel:
-    if lint.level != LintLevel.Warn or not deny_all:
+    if lint.level != LintLevel.Warn or not deny_all or lint.is_hint:
         return lint.level
     # `--deny-all` is not evidence. Source-shape performance guesses remain
     # advisory until a producer explicitly supplies typed-proven receiver,
@@ -1746,7 +1828,7 @@ impl LintRunResult:
             case Allow:
                 level_str = "allow"
             case Warn:
-                level_str = "warning"
+                level_str = if self.lint.is_hint: "hint" else: "warning"
             case Deny:
                 level_str = "error"
 

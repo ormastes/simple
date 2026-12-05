@@ -1,0 +1,55 @@
+use std.spec.*
+use std.nogc_async_mut.io.scatter_gather.{
+    IoVec, ScatterGatherList, SgSplitResult,
+    iovec_new, sg_list_empty, sg_list_single, sg_list_append,
+    sg_list_len, sg_list_segment_count, sg_list_is_empty, sg_split
+}
+
+describe "ScatterGatherList":
+    it "appends segments and tracks segment count and total length":
+        var sg = sg_list_empty()
+        expect(sg_list_is_empty(sg)).to_equal(true)
+        expect(sg_list_segment_count(sg)).to_equal(0u64)
+
+        sg = sg_list_append(sg, iovec_new(1u64, 0u64, 16u64))
+        sg = sg_list_append(sg, iovec_new(2u64, 4u64, 24u64))
+        sg = sg_list_append(sg, iovec_new(3u64, 8u64, 10u64))
+
+        expect(sg_list_is_empty(sg)).to_equal(false)
+        expect(sg_list_segment_count(sg)).to_equal(3u64)
+        expect(sg_list_len(sg)).to_equal(50u64)
+        expect(sg.vecs[0].buffer_id).to_equal(1u64)
+        expect(sg.vecs[1].offset).to_equal(4u64)
+        expect(sg.vecs[2].len).to_equal(10u64)
+
+    it "splits across an interior segment boundary without copying buffers":
+        var sg = sg_list_single(10u64, 0u64, 16u64)
+        sg = sg_list_append(sg, iovec_new(20u64, 8u64, 24u64))
+        sg = sg_list_append(sg, iovec_new(30u64, 0u64, 10u64))
+
+        val res = sg_split(sg, 26u64)
+        expect(res.split_at).to_equal(26u64)
+        expect(sg_list_len(res.head)).to_equal(26u64)
+        expect(sg_list_len(res.tail)).to_equal(24u64)
+        expect(sg_list_segment_count(res.head)).to_equal(2u64)
+        expect(sg_list_segment_count(res.tail)).to_equal(2u64)
+
+        expect(res.head.vecs[0].buffer_id).to_equal(10u64)
+        expect(res.head.vecs[0].len).to_equal(16u64)
+        expect(res.head.vecs[1].buffer_id).to_equal(20u64)
+        expect(res.head.vecs[1].offset).to_equal(8u64)
+        expect(res.head.vecs[1].len).to_equal(10u64)
+
+        expect(res.tail.vecs[0].buffer_id).to_equal(20u64)
+        expect(res.tail.vecs[0].offset).to_equal(18u64)
+        expect(res.tail.vecs[0].len).to_equal(14u64)
+        expect(res.tail.vecs[1].buffer_id).to_equal(30u64)
+        expect(res.tail.vecs[1].len).to_equal(10u64)
+
+    it "clamps split offset past total_len":
+        val sg = sg_list_single(7u64, 2u64, 12u64)
+        val res = sg_split(sg, 100u64)
+        expect(res.split_at).to_equal(12u64)
+        expect(sg_list_segment_count(res.head)).to_equal(1u64)
+        expect(sg_list_segment_count(res.tail)).to_equal(0u64)
+        expect(sg_list_len(res.tail)).to_equal(0u64)

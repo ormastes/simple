@@ -1,0 +1,30 @@
+# AUTHORED_UNRUN. Provider response parsing uses real JSON; no remote requests.
+use std.spec.{describe, it, expect}
+use app.pkg.review_submission_cli.{parse_review_submission_arguments}
+use app.pkg.github_registration.{github_repository_review_identity}
+use std.common.json.value.{json_parse_value_strict}
+
+describe "read-only publication review CLI inputs":
+    it "requires three explicit absolute inputs and refuses unknown or duplicate flags":
+        val args = ["--request=/owned/request.sdn", "--namespace=/owned/namespace.sdn", "--github-cli=/owned/gh"]
+        expect(parse_review_submission_arguments(args).unwrap().request).to_equal("/owned/request.sdn")
+        expect(parse_review_submission_arguments(["--request=request.sdn"]).is_err()).to_be(true)
+        expect(parse_review_submission_arguments(["--request=/a", "--request=/b"]).is_err()).to_be(true)
+        expect(parse_review_submission_arguments(["--token=secret"]).is_err()).to_be(true)
+        expect(parse_review_submission_arguments([]).is_err()).to_be(true)
+        val extended = parse_review_submission_arguments(["--request=/owned/request.sdn", "--namespace=/owned/namespace.sdn",
+            "--github-cli=/owned/gh", "--approved-source-commit=cccccccccccccccccccccccccccccccccccccccc"]).unwrap()
+        expect(extended.approved_source_commit).to_equal("cccccccccccccccccccccccccccccccccccccccc")
+        expect(parse_review_submission_arguments(["--request=/a", "--namespace=/b", "--github-cli=/gh", "--approved-source-commit=main"]).is_err()).to_be(true)
+        expect(parse_review_submission_arguments(["--request=/a", "--namespace=/b", "--github-cli=/gh", "--approved-source-commit=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"]).is_err()).to_be(true)
+
+    it "extracts only canonical public repository stable IDs and rejects missing/private/redirected data":
+        val url = "https://github.com/ormastes/simple-package-greeting"
+        val json = json_parse_value_strict("""{"id":1477678732,"owner":{"id":2378857},"html_url":"https://github.com/ormastes/simple-package-greeting","visibility":"public"}""").unwrap()
+        val observed = github_repository_review_identity(json, url).unwrap()
+        expect(observed.owner_id).to_equal(2378857)
+        expect(observed.repository_id).to_equal(1477678732)
+        expect(github_repository_review_identity(json, "https://github.com/other/repository").is_err()).to_be(true)
+        expect(github_repository_review_identity(json_parse_value_strict("{}").unwrap(), url).is_err()).to_be(true)
+        val private_repo = json_parse_value_strict("""{"id":1477678732,"owner":{"id":2378857},"html_url":"https://github.com/ormastes/simple-package-greeting","visibility":"private"}""").unwrap()
+        expect(github_repository_review_identity(private_repo, url).is_err()).to_be(true)

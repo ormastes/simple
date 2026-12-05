@@ -16,6 +16,9 @@
 #   D  control, real indented body                   -> both ACCEPT, print 2
 #
 # Rows B and D are non-vacuity: a parser that rejects everything cannot pass.
+# Rows A and C require an actual parse diagnostic (not merely non-zero exit),
+# so non-parse build failures (such as SCV admission) cannot pass vacuously.
+# Optional env: SIMPLE_NATIVE_BUILD_ARGS (extra flags passed to `native-build`).
 # Verdict is the LAST line of stdout:
 #   PASS — <n> case(s) checked, 0 divergent      exit 0
 #   FAIL — ...                                   exit 1
@@ -104,7 +107,7 @@ run_seed() {
 }
 
 for shape in A B C D; do
-  out=$(run_seed "$WORK/shape$shape.spl")
+  out=$(run_seed "$WORK/shape$shape.spl" | tr -d '\r')
   CHECKED=$((CHECKED + 1))
   case "$shape" in
     A|C)
@@ -125,22 +128,37 @@ done
 # --- pure-Simple `native-build` path ---------------------------------------
 for shape in A B C D; do
   bin="$WORK/shape$shape.bin"
-  rm -f "$bin"
+  rm -f "$bin" "$bin.exe"
   log="$WORK/shape$shape.native.log"
-  "$SIMPLE_BIN" native-build "$WORK/shape$shape.spl" -o "$bin" > "$log" 2>&1
+  if [ -n "${SIMPLE_NATIVE_BUILD_ARGS:-}" ]; then
+    # Intentional word splitting for caller-supplied native-build flags.
+    "$SIMPLE_BIN" native-build $SIMPLE_NATIVE_BUILD_ARGS "$WORK/shape$shape.spl" -o "$bin" > "$log" 2>&1
+  else
+    "$SIMPLE_BIN" native-build "$WORK/shape$shape.spl" -o "$bin" > "$log" 2>&1
+  fi
   rc=$?
+  actual_bin=""
+  if [ -x "$bin" ]; then
+    actual_bin="$bin"
+  elif [ -x "$bin.exe" ]; then
+    actual_bin="$bin.exe"
+  fi
   CHECKED=$((CHECKED + 1))
   case "$shape" in
     A|C)
-      if [ "$rc" -eq 0 ] && [ -x "$bin" ]; then
-        note_fail "native-build/shape$shape" "accepted a bodyless if (binary printed: $("$bin" 2>&1))"
+      if [ "$rc" -eq 0 ] && [ -n "$actual_bin" ]; then
+        note_fail "native-build/shape$shape" "accepted a bodyless if (binary printed: $("$actual_bin" 2>&1 | tr -d '\r'))"
+      elif [ "$rc" -eq 0 ]; then
+        note_fail "native-build/shape$shape" "exited 0 without producing binary or parse diagnostic (see $log)"
+      elif ! grep -qE '(\[parser_error\]|parse error|failed to parse|parse: in |expected Indent|Unexpected token|unexpected token)' "$log"; then
+        note_fail "native-build/shape$shape" "failed without parse diagnostic (rc=$rc): $(tail -n 1 "$log" | tr -d '\r')"
       fi
       ;;
     B|D)
-      if [ "$rc" -ne 0 ] || [ ! -x "$bin" ]; then
+      if [ "$rc" -ne 0 ] || [ -z "$actual_bin" ]; then
         note_fail "native-build/shape$shape" "build failed rc=$rc (see $log)"
       else
-        got=$("$bin" 2>&1)
+        got=$("$actual_bin" 2>&1 | tr -d '\r')
         want=7
         [ "$shape" = D ] && want=2
         [ "$got" = "$want" ] || note_fail "native-build/shape$shape" "printed '$got', want '$want'"

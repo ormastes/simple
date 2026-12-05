@@ -10,105 +10,137 @@ attributes="$repo/.gitattributes"
 git_bin=$(command -v git || true)
 selftest=0
 
+check_error() {
+    printf '%s\n' "ERROR — nothing was checked ($*)"
+    exit 2
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        --attributes) attributes="$2"; shift 2 ;;
-        --git) git_bin="$2"; shift 2 ;;
+        --attributes) [ $# -ge 2 ] || check_error '--attributes requires a path'; attributes="$2"; shift 2 ;;
+        --git) [ $# -ge 2 ] || check_error '--git requires a command'; git_bin="$2"; shift 2 ;;
         --selftest) selftest=1; shift ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
-        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+        *) check_error "unknown argument: $1" ;;
     esac
 done
-[ -n "$git_bin" ] || { echo "error: Git is required" >&2; exit 2; }
 
 ROOTS="build tmp artifacts node-compile-cache system"
 
-# check ATTRIBUTES_FILE -> prints PASS line, exit 0; or "FAIL: ..." exit 1
-check() {
+# Keep setup errors explicit because check is also called in selftest conditionals.
+check() (
     attr_file="$1"
-    work=$(mktemp -d "${TMPDIR:-/tmp}/simple-archive-source-XXXXXX")
+    archive_git="$2"
+    [ -r "$attr_file" ] || check_error "cannot read attributes: $attr_file"
+    command -v "$archive_git" >/dev/null 2>&1 || check_error 'Git is unavailable'
+    work=$(mktemp -d "${TMPDIR:-/tmp}/simple-archive-source-XXXXXX") || check_error 'cannot create archive fixture'
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 2' HUP INT TERM
+
+    require_setup() { "$@" || check_error "archive fixture command failed: $1"; }
     fx="$work/repo"
-    mkdir -p "$fx" "$work/expect"
-    g() { "$git_bin" -C "$fx" "$@"; }
-    g init --quiet
-    cp "$attr_file" "$fx/.gitattributes"
-    : > "$work/kept"; : > "$work/excluded"
+    require_setup mkdir -p "$fx" "$work/expect"
+    g() { "$archive_git" -C "$fx" "$@"; }
+    g init --quiet || check_error 'cannot initialize archive fixture Git repository'
+    require_setup cp "$attr_file" "$fx/.gitattributes"
+    : > "$work/kept" && : > "$work/excluded" || check_error 'cannot create fixture manifests'
     for name in $ROOTS; do
         rel="src/app/$name/source.spl"
-        fn=$(printf '%s' "$name" | tr '-' '_')
-        mkdir -p "$fx/src/app/$name" "$work/expect/src/app/$name"
-        printf 'fn %s_source():\n    7\n' "$fn" > "$fx/$rel"
-        cp "$fx/$rel" "$work/expect/$rel"
-        echo "$rel" >> "$work/kept"
-        mkdir -p "$fx/$name"
-        printf 'local cache\n' > "$fx/$name/cache.txt"
-        echo "$name/cache.txt" >> "$work/excluded"
+        fn=$(printf '%s' "$name" | tr '-' '_') || check_error 'cannot form fixture function name'
+        require_setup mkdir -p "$fx/src/app/$name" "$work/expect/src/app/$name" "$fx/$name"
+        printf 'fn %s_source():\n    7\n' "$fn" > "$fx/$rel" &&
+            printf '%s\n' "$rel" >> "$work/kept" &&
+            printf 'local cache\n' > "$fx/$name/cache.txt" &&
+            printf '%s\n' "$name/cache.txt" >> "$work/excluded" || check_error 'cannot write archive fixture'
+        require_setup cp "$fx/$rel" "$work/expect/$rel"
     done
     rel=src/lib/nogc_sync_mut/system/source.spl
-    mkdir -p "$fx/$(dirname "$rel")" "$work/expect/$(dirname "$rel")"
-    printf 'fn system_source():\n    9\n' > "$fx/$rel"; cp "$fx/$rel" "$work/expect/$rel"
-    echo "$rel" >> "$work/kept"
+    require_setup mkdir -p "$fx/${rel%/*}" "$work/expect/${rel%/*}"
+    printf 'fn system_source():\n    9\n' > "$fx/$rel" &&
+        printf '%s\n' "$rel" >> "$work/kept" || check_error 'cannot write library fixture'
+    require_setup cp "$fx/$rel" "$work/expect/$rel"
     for pair in "src/compiler_rust/target/cache.txt:compiled cache" \
                 "src/app/vscode_extension/node_modules/cache.txt:npm cache"; do
         rel=${pair%%:*}
-        mkdir -p "$fx/$(dirname "$rel")"
-        printf '%s\n' "${pair#*:}" > "$fx/$rel"
-        echo "$rel" >> "$work/excluded"
+        require_setup mkdir -p "$fx/${rel%/*}"
+        printf '%s\n' "${pair#*:}" > "$fx/$rel" &&
+            printf '%s\n' "$rel" >> "$work/excluded" || check_error 'cannot write dependency fixture'
     done
-    g -c core.autocrlf=false add --force --all
-    g ls-files > "$work/tracked"
+    g -c core.autocrlf=false add --force --all || check_error 'cannot stage archive fixture'
+    g ls-files > "$work/tracked" || check_error 'cannot enumerate archive fixture index'
+    cat "$work/kept" "$work/excluded" > "$work/controls" || check_error 'cannot read fixture manifests'
     while IFS= read -r rel; do
-        grep -qxF "$rel" "$work/tracked" || {
-            rm -rf "$work"; echo "FAIL: archive controls were not tracked in the fixture"; return 1; }
-    done < "$work/kept"
-    while IFS= read -r rel; do
-        grep -qxF "$rel" "$work/tracked" || {
-            rm -rf "$work"; echo "FAIL: archive controls were not tracked in the fixture"; return 1; }
-    done < "$work/excluded"
+        grep -qxF "$rel" "$work/tracked" || check_error "archive control was not tracked: $rel"
+    done < "$work/controls"
     g -c user.name='Archive regression' -c user.email=archive@example.invalid \
-      -c commit.gpgsign=false commit --quiet -m 'archive fixture'
-    g archive --format=tar -o "$work/out.tar" HEAD
-    mkdir "$work/x"
-    tar -xf "$work/out.tar" -C "$work/x"
-    tar -tf "$work/out.tar" > "$work/names"
+      -c commit.gpgsign=false commit --quiet -m 'archive fixture' || check_error 'cannot commit archive fixture'
+    g archive --format=tar -o "$work/out.tar" HEAD || check_error 'cannot create fixture archive'
+    require_setup mkdir "$work/x"
+    tar -xf "$work/out.tar" -C "$work/x" || check_error 'cannot extract fixture archive'
+    tar -tf "$work/out.tar" > "$work/names" || check_error 'cannot enumerate fixture archive'
     failures=""
     while IFS= read -r rel; do
-        if ! grep -qxF "$rel" "$work/names"; then
+        if grep -qxF "$rel" "$work/names"; then
+            if cmp -s "$work/x/$rel" "$work/expect/$rel"; then
+                continue
+            elif [ "$?" -eq 1 ]; then
+                failures="$failures; changed source: $rel"
+            else
+                check_error "cannot compare archived source: $rel"
+            fi
+        elif [ "$?" -eq 1 ]; then
             failures="$failures; missing source: $rel"
-        elif ! cmp -s "$work/x/$rel" "$work/expect/$rel"; then
-            failures="$failures; changed source: $rel"
+        else
+            check_error 'cannot read fixture archive listing'
         fi
     done < "$work/kept"
     while IFS= read -r rel; do
-        grep -qxF "$rel" "$work/names" && failures="$failures; exported cache: $rel"
+        if grep -qxF "$rel" "$work/names"; then
+            failures="$failures; exported cache: $rel"
+        elif [ "$?" -ne 1 ]; then
+            check_error 'cannot read fixture archive listing'
+        fi
     done < "$work/excluded"
-    nk=$(wc -l < "$work/kept" | tr -d ' '); ne=$(wc -l < "$work/excluded" | tr -d ' ')
-    rm -rf "$work"
     if [ -n "$failures" ]; then
-        echo "FAIL: ${failures#; }"
-        return 1
+        printf '%s\n' "FAIL — ${failures#; }"
+        exit 1
     fi
-    echo "PASS: $nk nested sources retained byte-for-byte; $ne cache files excluded"
-}
+    nk=$(awk 'END { print NR }' "$work/kept") || check_error 'cannot count source controls'
+    ne=$(awk 'END { print NR }' "$work/excluded") || check_error 'cannot count cache controls'
+    printf '%s\n' "PASS — $nk nested sources retained byte-for-byte; $ne cache files excluded"
+)
 
 if [ "$selftest" = 1 ]; then
-    st=$(mktemp -d "${TMPDIR:-/tmp}/simple-archive-selftest-XXXXXX")
+    st=$(mktemp -d "${TMPDIR:-/tmp}/simple-archive-selftest-XXXXXX") || check_error 'cannot create selftest fixtures'
+    trap 'rm -rf -- "$st"' EXIT
+    trap 'exit 2' HUP INT TERM
+
     # good: excludes root caches anchored at /, plus explicit dependency caches.
     printf '* -text
-/build export-ignore\n/tmp export-ignore\n/artifacts export-ignore\n/node-compile-cache export-ignore\n/system export-ignore\nsrc/compiler_rust/target export-ignore\nnode_modules export-ignore\n' > "$st/good"
+/build export-ignore\n/tmp export-ignore\n/artifacts export-ignore\n/node-compile-cache export-ignore\n/system export-ignore\nsrc/compiler_rust/target export-ignore\nnode_modules export-ignore\n' > "$st/good" || check_error 'cannot write good attributes'
     # bad: unanchored patterns swallow nested src/app/build etc.
-    printf 'build export-ignore\ntmp export-ignore\nartifacts export-ignore\nnode-compile-cache export-ignore\nsystem export-ignore\nsrc/compiler_rust/target export-ignore\nnode_modules export-ignore\n' > "$st/bad"
-    : > "$st/none"
-    rc=0
-    out=$(check "$st/good") || rc=1
-    case "$out" in "PASS: 6 nested sources retained byte-for-byte; 7 cache files excluded") ;; *) echo "selftest FAIL good: $out"; rc=1 ;; esac
-    if out=$(check "$st/bad"); then echo "selftest FAIL bad accepted: $out"; rc=1; fi
-    case "$out" in *"missing source: src/app/build/source.spl"*) ;; *) echo "selftest FAIL bad reason: $out"; rc=1 ;; esac
-    if out=$(check "$st/none"); then echo "selftest FAIL empty accepted"; rc=1; fi
-    case "$out" in *"exported cache: build/cache.txt"*) ;; *) echo "selftest FAIL empty reason: $out"; rc=1 ;; esac
-    rm -rf "$st"
-    [ "$rc" = 0 ] && echo "SELFTEST PASS: 3 fixtures"
-    exit "$rc"
+    printf 'build export-ignore\ntmp export-ignore\nartifacts export-ignore\nnode-compile-cache export-ignore\nsystem export-ignore\nsrc/compiler_rust/target export-ignore\nnode_modules export-ignore\n' > "$st/bad" || check_error 'cannot write bad attributes'
+    : > "$st/none" || check_error 'cannot write empty attributes'
+
+    expect_result() {
+        label="$1"; expected_rc="$2"; expected_verdict="$3"; shift 3
+        actual_rc=0
+        out=$("$@") || actual_rc=$?
+        if [ "$actual_rc" -eq "$expected_rc" ]; then
+            case "$out" in "$expected_verdict"*) return 0 ;; esac
+        fi
+        printf '%s\n' "FAIL — $label: expected exit $expected_rc and $expected_verdict, got exit $actual_rc and $out"
+        exit 1
+    }
+
+    expect_result 'root-anchored attributes' 0 'PASS — 6 nested sources retained byte-for-byte; 7 cache files excluded' check "$st/good" "$git_bin"
+    expect_result 'unanchored attributes' 1 'FAIL — missing source: src/app/build/source.spl' check "$st/bad" "$git_bin"
+    expect_result 'empty attributes' 1 'FAIL — exported cache: build/cache.txt' check "$st/none" "$git_bin"
+    expect_result 'missing attributes' 2 'ERROR — nothing was checked (cannot read attributes:' check "$st/absent" "$git_bin"
+    expect_result 'missing Git' 2 'ERROR — nothing was checked (Git is unavailable)' check "$st/good" "$st/missing-git"
+    expect_result 'Git setup failed' 2 'ERROR — nothing was checked (cannot initialize archive fixture Git repository)' check "$st/good" false
+    printf '%s\n' 'PASS — 6 archive policy and setup fixtures'
+    exit 0
 fi
 
-check "$attributes"
+check "$attributes" "$git_bin"

@@ -1,0 +1,177 @@
+"""
+## Purpose and audience
+Purpose: pin that a combining mark (General Category Mn, e.g. U+0301
+COMBINING ACUTE ACCENT) takes NO advance and is drawn over its base, as
+Chrome 159 (HarfBuzz mark positioning) does, in measurement, line alignment,
+inline flow and paint alike. The engine used to give the mark its `hmtx`
+advance like a spacing glyph, so in `olle&#x301;h` the accent painted to the
+right of the `e` and the `h` landed 4 px right of Chrome.
+Audience: browser-engine text measurement and paint maintainers.
+
+Chrome oracle (Chrome 159 headless, `--hide-scrollbars
+--force-device-scale-factor=1 --window-size=400,400`, host default
+sans-serif 16px, 2026-12-01). Seven 300 px blocks at a 40 px pitch (a 20 px
+line, then 20 px empty so a mark cannot reach the next band), one line
+each: band 0 `olle&#x301;h`, band 1 `xa&#x300;&#x301;b` (two stacked marks),
+band 2 `he&#x301;llo` right-aligned, band 3 `e&#x301;e&#x301;e&#x301;x`
+centred, band 4 `ae&#x301;<b>cd</b>f`, band 5 `ae<b>cd</b>f` (the same
+ink as band 4: the mark adds no width before the inline), band 6
+`TA&#x301;Vo` (a mark inside a kerned run), pinned to the ink Chrome paints
+for plain `TAVo` (1, 29): the mark keeps the kern on its base and adds no
+width. Chrome itself paints 1, 10, 21 here because HarfBuzz composes
+A + U+0301 to the precomposed `Á`, whose kern pairs differ -- Simple does
+no canonical composition (recorded limit). `CM_CHROME` holds
+each band's ink-run start columns read from the Chrome screenshot
+(ink = every channel < 160).
+
+Filed in doc/08_tracking/bug/web_render_combining_mark_takes_spacing_advance_2026-12-01.md.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-BIDI-OVERRIDE-001 -- a combining mark stays on its base cluster; it takes no advance of its own.
+"""
+# @tag: unit, browser_engine, paint, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_gradients_text.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+
+val CM_W: i32 = 400
+val CM_H: i32 = 400
+
+fn cm_band(style: text, body: text) -> text:
+    "<div style=\"width:300px;line-height:20px{style}\">{body}</div><div style=\"height:20px\"></div>"
+
+fn cm_page() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:16px sans-serif\">" + cm_band("", "olle&#x301;h") + cm_band("", "xa&#x300;&#x301;b") + cm_band(";text-align:right", "he&#x301;llo") + cm_band(";text-align:center", "e&#x301;e&#x301;e&#x301;x") + cm_band("", "ae&#x301;<b>cd</b>f") + cm_band("", "ae<b>cd</b>f") + cm_band("", "TA&#x301;Vo") + "</body></html>"
+
+val CM_CHROME: [[i32]] = [
+    [1, 10, 14, 17, 26],
+    [1, 9, 18],
+    [268, 276, 285, 289, 292],
+    [134, 142, 151, 160],
+    [1, 10, 19, 28, 37],
+    [1, 10, 19, 28, 37],
+    [1, 29]
+]
+
+fn cm_dark_col(px: [u32], x: i32, y0: i32) -> bool:
+    var y = y0
+    while y < y0 + 20:
+        val p = px[y * CM_W + x]
+        if ((p >> 16) & 255u32) < 160u32 and ((p >> 8) & 255u32) < 160u32 and (p & 255u32) < 160u32:
+            return true
+        y = y + 1
+    false
+
+fn cm_mismatches(px: [u32], first_band: i32, last_band: i32) -> i32:
+    if px.len() != CM_W * CM_H:
+        return 99
+    var bad = 0
+    var band = first_band
+    while band <= last_band:
+        val want = CM_CHROME[band]
+        var starts: [i32] = []
+        var x = 0
+        while x < CM_W:
+            if cm_dark_col(px, x, band * 40) and (x == 0 or not cm_dark_col(px, x - 1, band * 40)):
+                starts.push(x)
+            x = x + 1
+        if starts.len() != want.len():
+            print "band {band}: {starts.len()} ink runs {starts}, Chrome {want}"
+            bad = bad + 1
+        else:
+            var k = 0
+            while k < want.len():
+                val d = starts[k] - want[k]
+                if d > 1 or d < -1:
+                    print "band {band} run {k}: {starts[k]}, Chrome {want[k]}"
+                    bad = bad + 1
+                k = k + 1
+        band = band + 1
+    bad
+
+# Page 2 (64px, 100 px pitch): `m&#x301;` then `m`. The columns where the two
+# bands differ are the mark's ink. Chrome 159: 24..36 (centre 30, the `m`
+# advance centre 26.6 + its GPOS anchor offset). A mark left at its pen
+# (font bearing, no centring) inks 42..52.
+fn cm_big_page() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:64px sans-serif\"><div style=\"line-height:80px;height:100px\">m&#x301;</div><div style=\"line-height:80px;height:100px\">m</div></body></html>"
+
+# Centre column (x0 + x1) / 2 of the pixels that differ between band 0 and 1.
+fn cm_mark_centre(px: [u32]) -> i32:
+    if px.len() != CM_W * CM_H:
+        return -99
+    var x0 = 9999
+    var x1 = -1
+    var y = 0
+    while y < 100:
+        var x = 0
+        while x < CM_W:
+            val a = ((px[y * CM_W + x] >> 8) & 255u32) as i32
+            val b = ((px[(y + 100) * CM_W + x] >> 8) & 255u32) as i32
+            val d = if a > b: a - b else: b - a
+            if d > 100:
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+            x = x + 1
+        y = y + 1
+    print "mark ink columns {x0}..{x1}, Chrome 24..36"
+    (x0 + x1) / 2
+
+# Page 3 (16px, 40 px pitch): glyphless cluster-extend codepoints. The default
+# sans has no glyph for U+FE0F or U+200D; Chrome 159 inks `a&#xFE0F;c` and
+# `a&#x200D;b` exactly as `ac` and `ab` (ink starts 1, 10 for all four). A
+# missing-glyph box must not be painted, let alone centred onto the base.
+fn cm_glyphless_page() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:16px sans-serif\">" + cm_band("", "a&#xFE0F;c") + cm_band("", "ac") + cm_band("", "a&#x200D;b") + cm_band("", "ab") + "</body></html>"
+
+# Pixel rows of band `a` equal those of band `b` (40 px pitch).
+fn cm_bands_equal(px: [u32], a: i32, b: i32) -> bool:
+    if px.len() != CM_W * CM_H:
+        return false
+    var y = 0
+    while y < 40:
+        var x = 0
+        while x < CM_W:
+            if px[(a * 40 + y) * CM_W + x] != px[(b * 40 + y) * CM_W + x]:
+                print "band {a} differs from band {b} at ({x}, {y})"
+                return false
+            x = x + 1
+        y = y + 1
+    true
+
+describe "a combining mark takes no advance and sits over its base like Chrome 159":
+    it "AC-1: the glyph after a marked base is not pushed right (cpu_simd)":
+        step("olle&#x301;h paints h at 26, not 30")
+        expect(cm_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_page(), CM_W, CM_H, "cpu_simd"), 0, 0)).to_equal(0)
+
+    it "AC-2: two stacked marks add no advance (cpu_simd)":
+        step("xa&#x300;&#x301;b paints b at 18")
+        expect(cm_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_page(), CM_W, CM_H, "cpu_simd"), 1, 1)).to_equal(0)
+
+    it "AC-3: right and centre alignment use the mark-free width (cpu_simd)":
+        step("the measured line width excludes the mark, so the aligned run starts where Chrome's does")
+        expect(cm_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_page(), CM_W, CM_H, "cpu_simd"), 2, 3)).to_equal(0)
+
+    it "AC-4: an inline after a marked run is placed by the mark-free width (cpu_simd)":
+        step("ae&#x301;<b>cd</b>f paints the same ink runs as ae<b>cd</b>f")
+        expect(cm_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_page(), CM_W, CM_H, "cpu_simd"), 4, 5)).to_equal(0)
+
+    it "AC-5: the base keeps its kern partner across a mark without breaking the run (cpu_simd)":
+        step("TA&#x301;Vo paints the kerned ink of TAVo: the mark pen step stays 0 and the run is not dropped")
+        expect(cm_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_page(), CM_W, CM_H, "cpu_simd"), 6, 6)).to_equal(0)
+
+    it "AC-6: the mark is drawn over its base, not at the pen after it (cpu_simd, 64px)":
+        step("m&#x301;: mark ink centre within 5 px of Chrome's 30 (left at the pen it is 47)")
+        val c = cm_mark_centre(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_big_page(), CM_W, CM_H, "cpu_simd"))
+        expect(c >= 25 and c <= 35).to_equal(true)
+
+    it "AC-7: a variation selector with no glyph paints nothing (cpu_simd)":
+        step("a&#xFE0F;c paints the same pixels as ac (Chrome: both ink at 1, 10)")
+        expect(cm_bands_equal(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_glyphless_page(), CM_W, CM_H, "cpu_simd"), 0, 1)).to_equal(true)
+
+    it "AC-8: a zero-width joiner with no glyph paints nothing (cpu_simd)":
+        step("a&#x200D;b paints the same pixels as ab (Chrome: both ink at 1, 10)")
+        expect(cm_bands_equal(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(cm_glyphless_page(), CM_W, CM_H, "cpu_simd"), 2, 3)).to_equal(true)

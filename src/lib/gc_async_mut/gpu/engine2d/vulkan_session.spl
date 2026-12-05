@@ -34,6 +34,7 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_blur_rect_spirv.{spirv_blur_rec
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_shadow_rect_spirv.{spirv_shadow_rect}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_css_group_restore_spirv.{spirv_css_group_restore}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_gradient_layer_spirv.{spirv_gradient_layer}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_rounded_rect_spirv.{spirv_rounded_rect}
 use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_last_error,
     vulkan_sffi_compile_spirv, vulkan_sffi_destroy_shader,
@@ -43,7 +44,8 @@ use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_device_count, vulkan_sffi_select_device,
     vulkan_sffi_begin_compute, vulkan_sffi_submit_and_wait,
     vulkan_sffi_device_name, vulkan_sffi_device_type,
-    vulkan_sffi_device_driver_identity
+    vulkan_sffi_device_driver_identity, vulkan_sffi_free_buffer,
+    vulkan_sffi_quarantine_dependencies
 }
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineEvidence}
@@ -51,10 +53,180 @@ use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, F
 use std.common.crypto.sha256.{sha256_text}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
 
 # Push constant size in bytes — matches VulkanBackend's VK_PUSH_CONSTANT_SIZE
 val _VS_PUSH_CONSTANT_SIZE: i64 = 64
 val _VS_MAX_FONT_SPIRV_BYTES: i64 = 16777216
+
+# ============================================================================
+# vkCreateDevice transient-failure retry (explicit-name callers only)
+# ============================================================================
+# On the GB10 host NVIDIA's vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED
+# when the kernel driver cannot allocate the graphics-context buffer
+# (NVRM kgrctxAllocMainCtxBuffer NV_ERR_NO_MEMORY) while the host has no free
+# order-9 pages: the same cause as the transient cuCtxCreate OOM. Measured
+# 21 of 25 failures in the same second as that NVRM event and 24 of 25 at
+# order-9 = 0; see
+# doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md.
+# The seed already retries -3 inside one init for 750 ms; a bad window lasts
+# seconds. Policy mirrors cuda_session.spl (todo 512): only a caller that names
+# the lane (init_with_retry) retries, only on -3, spending the 10 s wall ceiling
+# on attempts rather than sleep (50, 100, then 200 ms between inits);
+# candidate/auto probes make ONE init attempt. The sleep budget is
+# PROCESS-WIDE, reserved lockless (CAS), so concurrent inits share it and a
+# host that never recovers pays it once. It counts sleeps only, as on CUDA.
+# Each named call is separately capped by wall time since its first attempt
+# (with a 48-attempt backstop for attempts that return at once), so a permanent
+# -3 cannot stretch startup. The success path never sleeps.
+pub val VK_CREATE_DEVICE_RETRY_BUDGET_MS: i64 = 10000
+val VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS: i64 = 200
+# Per named call, whichever comes first: the 10 s wall ceiling since the first
+# attempt (attempts included; one init is already up to 6 driver attempts and
+# 750 ms of seed-side retry), or this 48-attempt backstop for attempts that
+# return at once (48 attempts sleep 50 + 100 + 45 * 200 = 9150 ms). Bounds
+# startup on a host where -3 is permanent.
+pub val VK_CREATE_DEVICE_MAX_ATTEMPTS: i64 = 48
+pub val VK_CREATE_DEVICE_RETRY_CEILING_MS: i64 = 10000
+val _VK_ERROR_INITIALIZATION_FAILED: i64 = -3
+var _VK_CREATE_DEVICE_RETRY_SPENT_MS: AtomicI64 = atomic_i64_new(0)
+# Retried init attempts in this process (each one after a transient failure).
+var _VK_CREATE_DEVICE_RETRIES: AtomicI64 = atomic_i64_new(0)
+
+# reason: process-wide count of retried vkCreateDevice init attempts
+# @allow(primitive_api)
+fn vulkan_create_device_retry_count() -> i64:
+    _VK_CREATE_DEVICE_RETRIES.load(MemoryOrdering.SeqCst)
+
+# Spec hook: the next N VulkanSession inits fail as a transient vkCreateDevice
+# VK_ERROR_INITIALIZATION_FAILED before reaching the driver. 0 is inert.
+var _VK_INIT_INJECTED_FAILURES: AtomicI64 = atomic_i64_new(0)
+
+# reason: count of injected vkCreateDevice failures for specs
+# @allow(primitive_api)
+fn vulkan_init_inject_create_device_failure_for_spec(count: i64):
+    _VK_INIT_INJECTED_FAILURES.store(count, MemoryOrdering.SeqCst)
+
+fn _vk_take_injected_init_failure() -> bool:
+    while true:
+        val left = _VK_INIT_INJECTED_FAILURES.load(MemoryOrdering.SeqCst)
+        if left <= 0:
+            return false
+        if _VK_INIT_INJECTED_FAILURES.compare_exchange(left, left - 1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return true
+    false
+
+# reason: parses a raw VkResult code out of the runtime's init error text
+# @allow(primitive_api)
+pub fn vulkan_init_error_create_device_result(init_error: text) -> i64:
+    """The VkResult of a failed vkCreateDevice named in `init_error`
+    (`runtime-init: vkCreateDevice(...): VK_ERROR_... (-3)`), or 0 when the
+    error is not a vkCreateDevice failure or carries no code."""
+    if not init_error.contains("vkCreateDevice("):
+        return 0
+    val open = init_error.last_index_of("(-")
+    if open < 0 or not init_error.ends_with(")"):
+        return 0
+    val digits = init_error.slice(open + 2, init_error.byte_len() - 1)
+    val code = digits.to_int() ?? 0
+    if code <= 0:
+        return 0
+    0 - code
+
+# reason: retry policy over raw VkResult codes and millisecond counts
+# @allow(primitive_api)
+pub fn vk_create_device_retry_delay_ms(vk_result: i64, attempt: i64, spent_ms: i64) -> i64:
+    """Milliseconds to wait before init attempt `attempt + 1`, or -1 to stop.
+    Only VK_ERROR_INITIALIZATION_FAILED from vkCreateDevice is retried: 50,
+    100, then 200 ms per attempt while `spent_ms` (backoff already slept,
+    process-wide) plus the delay stays within the budget."""
+    if vk_result != _VK_ERROR_INITIALIZATION_FAILED or attempt < 1:
+        return -1
+    var delay = 50
+    var step = 1
+    while step < attempt and delay < VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS:
+        delay = delay * 2
+        step = step + 1
+    if spent_ms + delay > VK_CREATE_DEVICE_RETRY_BUDGET_MS:
+        return -1
+    delay
+
+# reason: per-call attempt count and millisecond limits of the retry policy
+# @allow(primitive_api)
+pub fn vk_create_device_retry_within_limits(attempts: i64, elapsed_ms: i64, delay_ms: i64) -> bool:
+    """Whether one named call may sleep `delay_ms` and try again after
+    `attempts` inits and `elapsed_ms` since its first attempt."""
+    if delay_ms < 0 or attempts >= VK_CREATE_DEVICE_MAX_ATTEMPTS:
+        return false
+    elapsed_ms + delay_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS
+
+# reason: reserves retry milliseconds from an atomic sleep budget
+# @allow(primitive_api)
+fn _vk_reserve_retry_ms_in(vk_result: i64, attempt: i64, budget: AtomicI64) -> i64:
+    """CAS-reserve the next backoff from `budget`, or -1 when the policy stops."""
+    while true:
+        val spent = budget.load(MemoryOrdering.SeqCst)
+        val delay = vk_create_device_retry_delay_ms(vk_result, attempt, spent)
+        if delay < 0:
+            return -1
+        if budget.compare_exchange(spent, spent + delay, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return delay
+    -1
+
+fn _vk_reserve_next_retry_ms(vk_result: i64, attempts: i64, elapsed_ms: i64, budget: AtomicI64) -> i64:
+    """Check per-call limits first (so a stopped call reserves nothing), then
+    CAS-reserve the next backoff from `budget`. Returns -1 when stopped."""
+    val next_delay = vk_create_device_retry_delay_ms(vk_result, attempts, 0)
+    if not vk_create_device_retry_within_limits(attempts, elapsed_ms, next_delay):
+        return -1
+    _vk_reserve_retry_ms_in(vk_result, attempts, budget)
+
+class VkCreateDeviceOutcome:
+    rc: i64          # init status: 0 on success
+    init_error: text # error text from the last failed attempt
+    attempts: i64    # init calls made
+    waited_ms: i64   # backoff slept by this call
+    total_ms: i64    # elapsed wall ms since the first attempt
+    transient: bool  # whether the last rc==2 failure was vkCreateDevice -3
+
+fn vk_create_device_attempts(
+    attempt_init: fn() -> i64,
+    read_error: fn() -> text,
+    sleep_ms: fn(i64),
+    now_ms: fn() -> i64,
+    retry: bool,
+    budget: AtomicI64
+) -> VkCreateDeviceOutcome:
+    """Run VulkanSession init through `attempt_init`. Without `retry`, one
+    attempt and no sleep. With it, a transient vkCreateDevice -3 failure is
+    retried with vk_create_device_retry_delay_ms backoff reserved from `budget`,
+    within vk_create_device_retry_within_limits (wall time read through `now_ms`)."""
+    val first_ms = now_ms()
+    var rc = attempt_init()
+    var err = if rc == 2: read_error() else: ""
+    var attempts = 1
+    var waited_ms: i64 = 0
+    var transient = false
+    while retry and rc == 2:
+        val vk_result = vulkan_init_error_create_device_result(err)
+        transient = vk_result == _VK_ERROR_INITIALIZATION_FAILED
+        val delay = _vk_reserve_next_retry_ms(vk_result, attempts, now_ms() - first_ms, budget)
+        if delay < 0:
+            break
+        sleep_ms(delay)
+        waited_ms = waited_ms + delay
+        rc = attempt_init()
+        err = if rc == 2: read_error() else: ""
+        attempts = attempts + 1
+    val total_ms = now_ms() - first_ms
+    VkCreateDeviceOutcome(
+        rc: rc,
+        init_error: err,
+        attempts: attempts,
+        waited_ms: waited_ms,
+        total_ms: total_ms,
+        transient: transient
+    )
 
 # ============================================================================
 # VulkanSession
@@ -166,7 +338,18 @@ class VulkanSession:
     ref_count: i64
     is_initialized: bool
     generation: i64
+    # Non-zero only while this instance is `_SHARED_VULKAN_SESSION`: a
+    # process-wide serial, unlike `generation`, which is 1 on every session.
+    shared_serial: i64
     clock: FrameClock
+    rounded_rect_attempted: bool
+    affine_coverage_attempted: bool
+    glass_attempted: bool
+    blur_attempted: bool
+    shadow_attempted: bool
+    css_group_restore_attempted: bool
+    gradient_layer_attempted: bool
+    circle_outline_attempted: bool
 
     static fn create() -> VulkanSession:
         """Return a zero-initialised, uninitialised session. Call init() before use."""
@@ -233,8 +416,46 @@ class VulkanSession:
             ref_count: 0,
             is_initialized: false,
             generation: 0,
-            clock: default_frame_clock()
+            shared_serial: 0,
+            clock: default_frame_clock(),
+            rounded_rect_attempted: false,
+            affine_coverage_attempted: false,
+            glass_attempted: false,
+            blur_attempted: false,
+            shadow_attempted: false,
+            css_group_restore_attempted: false,
+            gradient_layer_attempted: false,
+            circle_outline_attempted: false
         )
+
+    me init_with_retry() -> i64:
+        """init(), but a transient vkCreateDevice VK_ERROR_INITIALIZATION_FAILED
+        is retried: at most VK_CREATE_DEVICE_MAX_ATTEMPTS inits within
+        VK_CREATE_DEVICE_RETRY_CEILING_MS of wall time (attempts included),
+        sleeping from the process-wide VK_CREATE_DEVICE_RETRY_BUDGET_MS.
+        For callers that named a Vulkan-backed lane; auto/candidate probes use
+        init(). A retried failure's init_error names the attempts."""
+        val first_us = self.clock.now_micros()
+        var rc = self.init()
+        var attempts = 1
+        var waited_ms: i64 = 0
+        var transient = false
+        while rc == 2:
+            val vk_result = vulkan_init_error_create_device_result(self.init_error)
+            transient = vk_result == _VK_ERROR_INITIALIZATION_FAILED
+            val elapsed_ms = (self.clock.now_micros() - first_us) / 1000
+            val delay = _vk_reserve_next_retry_ms(vk_result, attempts, elapsed_ms, _VK_CREATE_DEVICE_RETRY_SPENT_MS)
+            if delay < 0:
+                break
+            self.clock.sleep_until(self.clock.now_micros() + delay * 1000)
+            waited_ms = waited_ms + delay
+            _VK_CREATE_DEVICE_RETRIES.fetch_add(1, MemoryOrdering.SeqCst)
+            rc = self.init()
+            attempts = attempts + 1
+        if rc == 2 and transient:
+            val total_ms = (self.clock.now_micros() - first_us) / 1000
+            self.init_error = "{self.init_error} after {attempts} init attempt(s), {waited_ms} ms backoff, {total_ms} ms total"
+        rc
 
     me init() -> i64:
         """Initialise Vulkan, select device, compile shaders, create all pipelines.
@@ -269,6 +490,9 @@ class VulkanSession:
             self.init_error = "availability"
             return 1
 
+        if _vk_take_injected_init_failure():
+            self.init_error = "runtime-init: vkCreateDevice(injected): VK_ERROR_INITIALIZATION_FAILED (-3)"
+            return 2
         if not vulkan_sffi_init():
             self.init_error = "runtime-init: {vulkan_sffi_last_error()}"
             return 2
@@ -277,9 +501,11 @@ class VulkanSession:
             self.init_error = "device-count"
             return 3
 
-        if not vulkan_sffi_select_device(0):
-            self.init_error = "device-select"
-            return 4
+        val existing_device = vulkan_get_device()
+        if existing_device <= 0:
+            if not vulkan_sffi_select_device(0):
+                self.init_error = "device-select"
+                return 4
         self.selected_device_index = 0
         self.device_name = vulkan_sffi_device_name(0)
         self.device_type = vulkan_sffi_device_type(0)
@@ -291,26 +517,22 @@ class VulkanSession:
             self.init_error = "device-handle"
             return 4
 
-        # Compile validated SPIR-V kernels.  The strict DrawIR primitive lane
-        # requires an actual line dispatch: EDGE and PATH may not be accepted
-        # through a host-side raster/emulation helper.
-        val noop_spirv = spirv_noop_storage()
+        # Compile core validated SPIR-V kernels upfront; optional/specialized
+        # kernels (rounded_rect, affine_coverage, blur, shadow, glass,
+        # css_group_restore, gradient_layer, circle_outline) compile lazily on
+        # first use via ensure_*() to minimize startup diff and memory.
         self.shader_clear         = vulkan_sffi_compile_spirv(spirv_clear())
         self.shader_rect_filled   = vulkan_sffi_compile_spirv(spirv_rect_filled())
-        self.shader_affine_coverage_rect = vulkan_sffi_compile_spirv(spirv_affine_coverage_rect())
         self.shader_rect_outline  = vulkan_sffi_compile_spirv(spirv_rect_outline())
         self.shader_circle_filled = vulkan_sffi_compile_spirv(spirv_circle_filled())
-        self.shader_circle_outline = vulkan_sffi_compile_spirv(noop_spirv)
         self.shader_line          = vulkan_sffi_compile_spirv(spirv_line())
-        self.shader_rounded_rect  = vulkan_sffi_compile_spirv(noop_spirv)
         self.shader_triangle      = vulkan_sffi_compile_spirv(spirv_triangle_filled())
         self.shader_gradient      = vulkan_sffi_compile_spirv(spirv_gradient_rect())
         self.shader_blit          = vulkan_sffi_compile_spirv(spirv_blit())
 
         if (self.shader_clear <= 0 or self.shader_rect_filled <= 0 or
             self.shader_rect_outline <= 0 or self.shader_circle_filled <= 0 or
-            self.shader_circle_outline <= 0 or self.shader_line <= 0 or
-            self.shader_rounded_rect <= 0 or self.shader_triangle <= 0 or
+            self.shader_line <= 0 or self.shader_triangle <= 0 or
             self.shader_gradient <= 0 or self.shader_blit <= 0):
             if self.shader_clear <= 0:
                 self.init_error = "shader-clear"
@@ -320,12 +542,8 @@ class VulkanSession:
                 self.init_error = "shader-rect-outline"
             elif self.shader_circle_filled <= 0:
                 self.init_error = "shader-circle-filled"
-            elif self.shader_circle_outline <= 0:
-                self.init_error = "shader-circle-outline"
             elif self.shader_line <= 0:
                 self.init_error = "shader-line"
-            elif self.shader_rounded_rect <= 0:
-                self.init_error = "shader-rounded-rect"
             elif self.shader_triangle <= 0:
                 self.init_error = "shader-triangle"
             elif self.shader_gradient <= 0:
@@ -335,25 +553,19 @@ class VulkanSession:
             self._cleanup()
             return 5
 
-        # Create compute pipelines (all use push constants)
+        # Create core compute pipelines (all use push constants)
         self.pipe_clear          = vulkan_sffi_create_compute_pipeline(self.shader_clear,         "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_rect_filled    = vulkan_sffi_create_compute_pipeline(self.shader_rect_filled,   "main", _VS_PUSH_CONSTANT_SIZE)
-        if self.shader_affine_coverage_rect > 0:
-            self.pipe_affine_coverage_rect = vulkan_sffi_create_compute_pipeline(
-                self.shader_affine_coverage_rect, "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_rect_outline   = vulkan_sffi_create_compute_pipeline(self.shader_rect_outline,  "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_circle_filled  = vulkan_sffi_create_compute_pipeline(self.shader_circle_filled, "main", _VS_PUSH_CONSTANT_SIZE)
-        self.pipe_circle_outline = vulkan_sffi_create_compute_pipeline(self.shader_circle_outline,"main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_line           = vulkan_sffi_create_compute_pipeline(self.shader_line,          "main", _VS_PUSH_CONSTANT_SIZE)
-        self.pipe_rounded_rect   = vulkan_sffi_create_compute_pipeline(self.shader_rounded_rect,  "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_triangle       = vulkan_sffi_create_compute_pipeline(self.shader_triangle,      "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_gradient       = vulkan_sffi_create_compute_pipeline(self.shader_gradient,      "main", _VS_PUSH_CONSTANT_SIZE)
         self.pipe_blit           = vulkan_sffi_create_compute_pipeline(self.shader_blit,          "main", _VS_PUSH_CONSTANT_SIZE)
 
         if (self.pipe_clear <= 0 or self.pipe_rect_filled <= 0 or
             self.pipe_rect_outline <= 0 or self.pipe_circle_filled <= 0 or
-            self.pipe_circle_outline <= 0 or self.pipe_line <= 0 or
-            self.pipe_rounded_rect <= 0 or self.pipe_triangle <= 0 or
+            self.pipe_line <= 0 or self.pipe_triangle <= 0 or
             self.pipe_gradient <= 0 or self.pipe_blit <= 0):
             if self.pipe_clear <= 0:
                 self.init_error = "pipeline-clear"
@@ -363,12 +575,8 @@ class VulkanSession:
                 self.init_error = "pipeline-rect-outline"
             elif self.pipe_circle_filled <= 0:
                 self.init_error = "pipeline-circle-filled"
-            elif self.pipe_circle_outline <= 0:
-                self.init_error = "pipeline-circle-outline"
             elif self.pipe_line <= 0:
                 self.init_error = "pipeline-line"
-            elif self.pipe_rounded_rect <= 0:
-                self.init_error = "pipeline-rounded-rect"
             elif self.pipe_triangle <= 0:
                 self.init_error = "pipeline-triangle"
             elif self.pipe_gradient <= 0:
@@ -393,77 +601,9 @@ class VulkanSession:
             else:
                 self.rect_batch_error = ""
 
-        # Optional device glass material pipeline. Two storage bindings
-        # (0 = framebuffer read, 1 = glass output); failure is recorded and
-        # swallowed exactly like the batched-rect lane above, because the CPU
-        # twin still paints the identical pixels.
-        self.shader_glass_material = vulkan_sffi_compile_spirv(spirv_glass_material())
-        if self.shader_glass_material <= 0:
-            self.glass_error = "glass-shader: {vulkan_sffi_last_error()}"
-        else:
-            self.pipe_glass_material = vulkan_sffi_create_compute_pipeline(
-                self.shader_glass_material, "main", _VS_PUSH_CONSTANT_SIZE)
-            if self.pipe_glass_material <= 0:
-                self.glass_error = "glass-pipeline: {vulkan_sffi_last_error()}"
-            else:
-                self.glass_error = ""
-
-        # Optional device box-blur pipeline, same swallow-and-record contract.
-        self.shader_blur_rect = vulkan_sffi_compile_spirv(spirv_blur_rect())
-        if self.shader_blur_rect <= 0:
-            self.blur_error = "blur-shader: {vulkan_sffi_last_error()}"
-        else:
-            self.pipe_blur_rect = vulkan_sffi_create_compute_pipeline(
-                self.shader_blur_rect, "main", _VS_PUSH_CONSTANT_SIZE)
-            if self.pipe_blur_rect <= 0:
-                self.blur_error = "blur-pipeline: {vulkan_sffi_last_error()}"
-            else:
-                self.blur_error = ""
-
-        # Optional device box-SHADOW pipeline, same swallow-and-record contract.
-        # It replaces a full-surface readback + re-upload per shadowed rect.
-        self.shader_shadow_rect = vulkan_sffi_compile_spirv(spirv_shadow_rect())
-        if self.shader_shadow_rect <= 0:
-            self.shadow_error = "shadow-shader: {vulkan_sffi_last_error()}"
-        else:
-            self.pipe_shadow_rect = vulkan_sffi_create_compute_pipeline(
-                self.shader_shadow_rect, "main", _VS_PUSH_CONSTANT_SIZE)
-            if self.pipe_shadow_rect <= 0:
-                self.shadow_error = "shadow-pipeline: {vulkan_sffi_last_error()}"
-            else:
-                self.shadow_error = ""
-
-        # Optional device CSS opacity group restore, same swallow-and-record
-        # contract: when it is missing the host readback restore paints the
-        # same pixels.
-        self.shader_css_group_restore = vulkan_sffi_compile_spirv(spirv_css_group_restore())
-        if self.shader_css_group_restore <= 0:
-            self.css_group_restore_error = "css-group-restore-shader: {vulkan_sffi_last_error()}"
-        else:
-            self.pipe_css_group_restore = vulkan_sffi_create_compute_pipeline(
-                self.shader_css_group_restore, "main", _VS_PUSH_CONSTANT_SIZE)
-            if self.pipe_css_group_restore <= 0:
-                self.css_group_restore_error = "css-group-restore-pipeline: {vulkan_sffi_last_error()}"
-            else:
-                self.css_group_restore_error = ""
-
-        # Optional device CSS gradient layer pipeline, same swallow-and-record
-        # contract: when it is missing the host evaluator paints identical t.
-        self.shader_gradient_layer = vulkan_sffi_compile_spirv(spirv_gradient_layer())
-        if self.shader_gradient_layer <= 0:
-            self.gradient_layer_error = "gradient-layer-shader: {vulkan_sffi_last_error()}"
-        else:
-            self.pipe_gradient_layer = vulkan_sffi_create_compute_pipeline(
-                self.shader_gradient_layer, "main", _VS_PUSH_CONSTANT_SIZE)
-            if self.pipe_gradient_layer <= 0:
-                self.gradient_layer_error = "gradient-layer-pipeline: {vulkan_sffi_last_error()}"
-            else:
-                self.gradient_layer_error = ""
-
         self.ref_count = retained_refs
         self.is_initialized = true
         self.generation = self.generation + 1
-        self.install_pinned_font_atlas_pipeline(spirv_font_atlas_composite())
         0
 
     me retain() -> VulkanSession:
@@ -632,6 +772,8 @@ class VulkanSession:
 
     me font_atlas_pipeline_evidence() -> VulkanFontPipelineEvidence:
         """Read the current retained pipeline authority without copying ownership."""
+        if self.is_valid() and self.pipe_font_atlas == 0 and self.font_atlas_status == "not-installed":
+            self.install_pinned_font_atlas_pipeline(spirv_font_atlas_composite())
         if self.is_valid() and self.shader_font_atlas > 0 and self.pipe_font_atlas > 0:
             return VulkanFontPipelineEvidence(
                 status: "ready", reason: "current-session-pipeline",
@@ -652,6 +794,113 @@ class VulkanSession:
                 device_name: self.device_name, device_type: self.device_type,
                 driver_identity: self.driver_identity
         )
+
+    me _compile_optional_pipe(spirv_bytes: [u8], tag: text) -> [i64]:
+        val sh = vulkan_sffi_compile_spirv(spirv_bytes)
+        if sh <= 0:
+            return [0, 0]
+        val pipe = vulkan_sffi_create_compute_pipeline(sh, "main", _VS_PUSH_CONSTANT_SIZE)
+        if pipe <= 0:
+            vulkan_sffi_destroy_shader(sh)
+            return [0, 0]
+        [sh, pipe]
+
+    me ensure_rounded_rect_pipeline() -> i64:
+        if self.pipe_rounded_rect > 0:
+            return self.pipe_rounded_rect
+        if self.rounded_rect_attempted or not self.is_valid():
+            return 0
+        self.rounded_rect_attempted = true
+        val pair = self._compile_optional_pipe(spirv_rounded_rect(), "rounded-rect")
+        self.shader_rounded_rect = pair[0]
+        self.pipe_rounded_rect = pair[1]
+        self.pipe_rounded_rect
+
+    me ensure_affine_coverage_pipeline() -> i64:
+        if self.pipe_affine_coverage_rect > 0:
+            return self.pipe_affine_coverage_rect
+        if self.affine_coverage_attempted or not self.is_valid():
+            return 0
+        self.affine_coverage_attempted = true
+        val pair = self._compile_optional_pipe(spirv_affine_coverage_rect(), "affine-coverage")
+        self.shader_affine_coverage_rect = pair[0]
+        self.pipe_affine_coverage_rect = pair[1]
+        self.pipe_affine_coverage_rect
+
+    me ensure_glass_material_pipeline() -> i64:
+        if self.pipe_glass_material > 0:
+            return self.pipe_glass_material
+        if self.glass_attempted or not self.is_valid():
+            return 0
+        self.glass_attempted = true
+        val pair = self._compile_optional_pipe(spirv_glass_material(), "glass")
+        self.shader_glass_material = pair[0]
+        self.pipe_glass_material = pair[1]
+        if self.pipe_glass_material <= 0:
+            self.glass_error = "glass-pipeline: {vulkan_sffi_last_error()}"
+        else:
+            self.glass_error = ""
+        self.pipe_glass_material
+
+    me ensure_blur_rect_pipeline() -> i64:
+        if self.pipe_blur_rect > 0:
+            return self.pipe_blur_rect
+        if self.blur_attempted or not self.is_valid():
+            return 0
+        self.blur_attempted = true
+        val pair = self._compile_optional_pipe(spirv_blur_rect(), "blur")
+        self.shader_blur_rect = pair[0]
+        self.pipe_blur_rect = pair[1]
+        if self.pipe_blur_rect <= 0:
+            self.blur_error = "blur-pipeline: {vulkan_sffi_last_error()}"
+        else:
+            self.blur_error = ""
+        self.pipe_blur_rect
+
+    me ensure_shadow_rect_pipeline() -> i64:
+        if self.pipe_shadow_rect > 0:
+            return self.pipe_shadow_rect
+        if self.shadow_attempted or not self.is_valid():
+            return 0
+        self.shadow_attempted = true
+        val pair = self._compile_optional_pipe(spirv_shadow_rect(), "shadow")
+        self.shader_shadow_rect = pair[0]
+        self.pipe_shadow_rect = pair[1]
+        if self.pipe_shadow_rect <= 0:
+            self.shadow_error = "shadow-pipeline: {vulkan_sffi_last_error()}"
+        else:
+            self.shadow_error = ""
+        self.pipe_shadow_rect
+
+    me ensure_css_group_restore_pipeline() -> i64:
+        if self.pipe_css_group_restore > 0:
+            return self.pipe_css_group_restore
+        if self.css_group_restore_attempted or not self.is_valid():
+            return 0
+        self.css_group_restore_attempted = true
+        val pair = self._compile_optional_pipe(spirv_css_group_restore(), "css-group-restore")
+        self.shader_css_group_restore = pair[0]
+        self.pipe_css_group_restore = pair[1]
+        if self.pipe_css_group_restore <= 0:
+            self.css_group_restore_error = "css-group-restore-pipeline: {vulkan_sffi_last_error()}"
+        else:
+            self.css_group_restore_error = ""
+        self.pipe_css_group_restore
+
+    me ensure_gradient_layer_pipeline() -> i64:
+        if self.pipe_gradient_layer > 0:
+            return self.pipe_gradient_layer
+        if self.gradient_layer_attempted or not self.is_valid():
+            return 0
+        self.gradient_layer_attempted = true
+        val pair = self._compile_optional_pipe(spirv_gradient_layer(), "gradient-layer")
+        self.shader_gradient_layer = pair[0]
+        self.pipe_gradient_layer = pair[1]
+        if self.pipe_gradient_layer <= 0:
+            self.gradient_layer_error = "gradient-layer-pipeline: {vulkan_sffi_last_error()}"
+        else:
+            self.gradient_layer_error = ""
+        self.pipe_gradient_layer
 
     me _cleanup():
         """Destroy all GPU objects when owned by the live runtime device, then reset local slots."""
@@ -752,3 +1001,121 @@ class VulkanSession:
         self.pipeline_cache = 0
         self.allocator = 0
         self.is_initialized = false
+        self.rounded_rect_attempted = false
+        self.affine_coverage_attempted = false
+        self.glass_attempted = false
+        self.blur_attempted = false
+        self.shadow_attempted = false
+        self.css_group_restore_attempted = false
+        self.gradient_layer_attempted = false
+        self.circle_outline_attempted = false
+
+var _SHARED_VULKAN_SESSION: VulkanSession? = None
+
+# Keyed image sources parked by a backend at `shutdown()` (todo 800).
+#
+# An image key names the same pixels process-wide (`text_blit_image_key`,
+# `inline_image_key` and the SFNT run cache's keys are not per-backend), so a
+# source buffer that already holds a keyed image stays valid after the backend
+# that filled it shuts down. The one-shot IDE frame built a fresh engine per
+# frame and re-uploaded all 57 of its text images every frame (3.0 ms of an
+# 8.4 ms frame at 1120x720) that the previous engine had uploaded.
+#
+# The shared session is the owner that survives engine shutdown, so the parked
+# buffers belong to it. They are parked only by a backend whose session IS the
+# live `_SHARED_VULKAN_SESSION` (its `shared_serial`, never `generation`, which
+# is 1 on every session), adopted only by a backend on that same instance, and
+# freed when the session is reset or replaced (before a replacement allocates
+# anything, so no new handle can alias a freed one). Bounded by count (the
+# pool's own capacity) and by `VK_PARKED_IMAGE_SOURCE_BYTE_CAP`. Only buffers
+# past the frame fence are parked (`shutdown()` flushes first and never parks
+# after an unknown completion). Same single-owner discipline as
+# `_SHARED_VULKAN_SESSION` itself (documented exception to message passing):
+# the session and every backend on it are driven by one thread.
+class VulkanParkedImageSource:
+    source: i64
+    capacity: i64
+    key: i64
+
+val VK_PARKED_IMAGE_SOURCE_BYTE_CAP: i64 = 4194304
+
+var _VK_PARKED_IMAGE_SOURCES: [VulkanParkedImageSource] = []
+var _VK_PARKED_IMAGE_SOURCE_BYTES: i64 = 0
+var _VK_SHARED_SESSION_SERIAL: i64 = 0
+
+fn _vulkan_shared_session_is(shared_serial: i64, device: i64) -> bool:
+    if shared_serial <= 0 or device <= 0 or not _SHARED_VULKAN_SESSION.?:
+        return false
+    val shared = _SHARED_VULKAN_SESSION.unwrap()
+    shared.is_valid() and shared.shared_serial == shared_serial and shared.device == device and
+        vulkan_get_device() == device
+
+fn _vulkan_parked_image_sources_free():
+    for parked in _VK_PARKED_IMAGE_SOURCES:
+        if not vulkan_sffi_free_buffer(parked.source):
+            vulkan_sffi_quarantine_dependencies(0, parked.source, 0, 0)
+    _VK_PARKED_IMAGE_SOURCES = []
+    _VK_PARKED_IMAGE_SOURCE_BYTES = 0
+
+fn vulkan_shared_session_park_image_source(shared_serial: i64, device: i64, source: i64,
+                                           capacity: i64, key: i64, limit: i64) -> bool:
+    """Hand one fenced, keyed source buffer to the shared session.
+
+    False (the caller frees it) unless `shared_serial`/`device` name the live
+    shared session, fewer than `limit` buffers are parked, and the parked bytes
+    stay within `VK_PARKED_IMAGE_SOURCE_BYTE_CAP`.
+    """
+    if source <= 0 or capacity <= 0 or key == 0 or not _vulkan_shared_session_is(shared_serial, device):
+        return false
+    if (_VK_PARKED_IMAGE_SOURCES.len().to_i64() >= limit or
+        _VK_PARKED_IMAGE_SOURCE_BYTES + capacity > VK_PARKED_IMAGE_SOURCE_BYTE_CAP):
+        return false
+    _VK_PARKED_IMAGE_SOURCES.push(VulkanParkedImageSource(source: source, capacity: capacity, key: key))
+    _VK_PARKED_IMAGE_SOURCE_BYTES = _VK_PARKED_IMAGE_SOURCE_BYTES + capacity
+    true
+
+fn vulkan_shared_session_adopt_image_sources(shared_serial: i64, device: i64) -> [VulkanParkedImageSource]:
+    """Take every parked source if `shared_serial`/`device` name the live
+    shared session; the caller's pool owns them from here. Empty otherwise."""
+    if _VK_PARKED_IMAGE_SOURCES.len() == 0 or not _vulkan_shared_session_is(shared_serial, device):
+        return []
+    val adopted = _VK_PARKED_IMAGE_SOURCES
+    _VK_PARKED_IMAGE_SOURCES = []
+    _VK_PARKED_IMAGE_SOURCE_BYTES = 0
+    adopted
+
+fn vulkan_shared_session() -> VulkanSession:
+    """Process-global shared VulkanSession for persistent Web/GUI/IDE/Skia/Interop lanes.
+    ONE init attempt (auto/candidate probes)."""
+    _vulkan_shared_session(false)
+
+fn vulkan_shared_session_with_retry() -> VulkanSession:
+    """vulkan_shared_session() for a caller that named a Vulkan-backed lane:
+    a transient vkCreateDevice failure is retried (VulkanSession.init_with_retry)."""
+    _vulkan_shared_session(true)
+
+fn _vulkan_shared_session(retry: bool) -> VulkanSession:
+    if _SHARED_VULKAN_SESSION.?:
+        var existing = _SHARED_VULKAN_SESSION.unwrap()
+        if existing.is_valid() and vulkan_get_device() == existing.device:
+            return existing
+        existing.shared_serial = 0
+    # A replaced session never hands its parked image sources to the new one.
+    _vulkan_parked_image_sources_free()
+    var s = VulkanSession.create()
+    val rc = if retry: s.init_with_retry() else: s.init()
+    if rc == 0 and s.is_valid():
+        s.retain()
+        _VK_SHARED_SESSION_SERIAL = _VK_SHARED_SESSION_SERIAL + 1
+        s.shared_serial = _VK_SHARED_SESSION_SERIAL
+        _SHARED_VULKAN_SESSION = Some(s)
+    s
+
+fn vulkan_shared_session_reset():
+    # Free the parked image sources while their device is still alive.
+    _vulkan_parked_image_sources_free()
+    if _SHARED_VULKAN_SESSION.?:
+        var existing = _SHARED_VULKAN_SESSION.unwrap()
+        _SHARED_VULKAN_SESSION = None
+        existing.shared_serial = 0
+        existing.release()

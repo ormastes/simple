@@ -5,6 +5,7 @@
 
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.tile_cooperative_binding.{CooperativeTileBinding, bind_cooperative_tile_loop, cooperative_tile_schedule_diagnostic}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -14,9 +15,10 @@ use compiler.frontend.join_point_attr_registry.{join_point_attr_record, join_poi
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.async.*
 use compiler.hir.hir_lowering.expressions.*
-use compiler.hir.hir_lowering._Items.lowering_helpers.{platform_attr_fields_for, function_params, bootstrap_hir_symbol_for_name}
+use compiler.hir.hir_lowering._Items.lowering_helpers.{platform_attr_fields_for, function_params}
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, is_valid_asm_symbol_name, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
-use compiler.common._Attributes.decl_attrs.{driver_manifest_attr_absent_shared_v1, vhdl_hardware_metadata_absent_shared_v1, function_attr_absent_shared_v1, function_attr_with_gpu_kernel_v1}
+use compiler.common._Attributes.decl_attrs.{function_attr_with_gpu_kernel_v1}
+use compiler.hir.function_cold_attrs_v1.{cold_hir_vhdl_metadata_v1}
 use compiler.common.cache.reverse_reference_facts.{
     reverse_reference_owner_mark_known_v1,
     reverse_reference_register_annotation_v1
@@ -28,9 +30,6 @@ pub fn declaration_lowering_publish_annotation_consumer_v1(subject: text,
     reverse_reference_register_annotation_v1(subject, consumer, evidence)
 use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.core.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
-use compiler.core.{decl_get_span, span_is_valid, span_start, span_end, span_line, span_col}
-use compiler.core.{decl_is_gpu_kernel_at, decl_get_gpu_target_text, decl_get_gpu_backends_text}
 use compiler.core.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
 use compiler.core.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_stmts}
 use compiler.core.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
@@ -60,23 +59,6 @@ fn hir_module_owns_core_string_aliases(module_filename: text) -> bool:
     val path = module_filename.replace("\\", "/")
     path == owner or path.ends_with("/" + owner)
 
-# Native-safe presence checks for the desugared `has_*` / value field pairs on
-# HirFunction. `opt.?` MUST NOT be used for these: it is the TryOperator, it has
-# no native lowering, and under SIMPLE_BOOTSTRAP=1 it silently yields the nil
-# sentinel (3) rather than a bool -- see the comment at the lower_function
-# construction site. `if val` lowers to a genuine bool on the native path.
-fn hir_optional_export_attr_exists(opt: ExportAttr?) -> bool:
-    if val present = opt:
-        true
-    else:
-        false
-
-fn hir_optional_driver_manifest_exists(opt: DriverManifestAttr?) -> bool:
-    if val present = opt:
-        true
-    else:
-        false
-
 fn hir_lower_diag_enabled() -> bool:
     val trace = hir_lower_env_get("SIMPLE_COMPILER_TRACE") ?? ""
     val diag = hir_lower_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? ""
@@ -105,94 +87,7 @@ fn hir_generic_fn_is_template(name: text, type_param_count: i64) -> bool:
         return false
     true
 
-# Reads the parser-recorded span for a declaration index. Falls back to an
-# empty span only when the id is invalid, so a missing location stays visibly
-# empty rather than pointing at a wrong line.
-fn declaration_span_for(decl_idx: i64) -> Span:
-    val span_id = decl_get_span(decl_idx)
-    if not span_is_valid(span_id):
-        return Span.empty()
-    val s = span_start(span_id)
-    val e = span_end(span_id)
-    Span(start: s, end: e, line: span_line(span_id), col: span_col(span_id), file: "", length: e - s)
-
 impl HirLowering:
-    me lower_bootstrap_flat_function(decl_idx: i64) -> HirFunction:
-        # Was Span.empty(), which made every bootstrap-path function report
-        # line 0 downstream (DWARF decl_line, MIR instruction spans,
-        # diagnostics). The parser does record a real span per declaration;
-        # read it. Mirrors decl_span_for in _FlatAstBridge/convert_nodes.spl,
-        # which fixes the same hole on the non-bootstrap path.
-        val span = declaration_span_for(decl_idx)
-        val name = decl_get_name(decl_idx)
-        val symbol = bootstrap_hir_symbol_for_name(name)
-        self.current_function = Some(symbol)
-        self.symbols.push_scope(ScopeKind.Function)
-        val param_names = decl_get_param_names(decl_idx)
-        val param_types = decl_get_param_types(decl_idx)
-        val param_count = param_names.len()
-        var params: [HirParam] = []
-        var pi = 0
-        while pi < param_count:
-            val p_name = param_names[pi]
-            val p_type = if pi < param_types.len():
-                self.bootstrap_hir_type_from_tag(param_types[pi])
-            else:
-                HirType(kind: HirTypeKind.Infer(0, 0), span: span)
-            val p_sym = self.symbols.define(p_name, SymbolKind.Parameter, Some(p_type), span, Visibility.Private, false, nil)
-            params.push(HirParam(symbol: p_sym, name: p_name, type_: p_type, has_default: false, default: HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span), span: span, is_mutable: false))
-            pi = pi + 1
-        val body_ids = decl_get_body(decl_idx)
-        val body = self.lower_bootstrap_flat_block(body_ids)
-        self.symbols.pop_scope()
-        self.current_function = nil
-        var func_attr = function_attr_absent_shared_v1()
-        if decl_is_gpu_kernel_at(decl_idx) != 0:
-            func_attr = function_attr_with_gpu_kernel_v1(
-                func_attr,
-                decl_get_gpu_target_text(decl_idx),
-                decl_get_gpu_backends_text(decl_idx)
-            )
-        HirFunction(
-            symbol: symbol,
-            name: name,
-            type_params: [],
-            params: params,
-            return_type: self.bootstrap_hir_type_from_tag(decl_get_ret_type(decl_idx)),
-            body: body,
-            effects: [],
-            visibility: Visibility.Public,
-            is_async: false,
-            is_static: false,
-            is_public: true,
-            is_method: false,
-            is_mutable: false,
-            is_const: false,
-            is_extern: false,
-            func_attr: func_attr,
-            has_export_attr: false,
-            export_attr: nil,
-            has_driver_manifest_attr: false,
-            driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
-            has_suspension: false,
-            has_vhdl_metadata: false,
-            vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
-            has_doc_comment: false,
-            doc_comment: "",
-            span: span,
-            is_gpu_kernel: func_attr.is_gpu_kernel,
-            gpu_target: func_attr.gpu_target,
-            gpu_backend_order: func_attr.gpu_backends,
-            verification_contract: None,
-            # Flat bootstrap functions carry no type params (type_params: []
-            # above), so this tier is never a template. Named explicitly so
-            # the construction stays fully named.
-            is_generic_template: false,
-            extern_runtime_value_abi: 0,
-            unsafe_reason: parser_unsafe_annotation_reason(decl_idx),
-            unsafe_caps: self.checked_unsafe_caps(parser_unsafe_annotation_caps(decl_idx), span)
-        )
-
     me checked_unsafe_caps(caps: [text], span: Span) -> [text]:
         """Report unknown `@unsafe` capability names; never drop them silently."""
         val unknown_caps = unknown_unsafe_capability_names(caps)
@@ -281,6 +176,15 @@ impl HirLowering:
         else:
             fn_symbol_id = self.symbols.define(fn_symbol_name, fn_symbol_kind, fn_fallback_type, fn_.span, fn_.visibility, false, fn_defining_module)
         self.record_call_arity_row(fn_symbol_id.id, fn_, fn_.is_method and not fn_.is_static)
+        if fn_.is_mutable and fn_.is_method and not fn_.is_static:
+            self.mutable_method_symbols[fn_symbol_id.id] = true
+            if val owner_type = self.current_method_self_type:
+                match owner_type.kind:
+                    case Named(owner_symbol, _):
+                        if val owner_sym = self.symbols.get_symbol_raw(owner_symbol.id):
+                            if owner_sym.name != "":
+                                self.mutable_method_keys[owner_sym.name + "::" + fn_.name] = true
+                    case _: ()
         self.current_function = Some(fn_symbol_id)
         # NOTE(#133): push the function scope unconditionally, including under
         # SIMPLE_BOOTSTRAP. Bug #133: params were never lowered under bootstrap
@@ -590,22 +494,12 @@ impl HirLowering:
         val parsed_export_attr: ExportAttr? = parse_export_attrs(fn_.attributes)
         val driver_manifest: DriverManifestAttr? = parse_driver_manifest_attrs(fn_.attributes)
         val vhdl_metadata: VhdlHardwareMetadata = parse_vhdl_hardware_attrs(fn_.attributes)
-        # NEVER compute a desugared `has_*` bool with `.?` here. `.?` is the
-        # TryOperator and has NO native lowering: on the normal path the seed
-        # rejects it outright ("constructs that require the interpreter:
-        # [TryOperator]"), and under SIMPLE_BOOTSTRAP=1 -- which is exactly how
-        # this compiler is built -- that hard error is downgraded to a warning
-        # and `opt.?` yields the NIL SENTINEL (3) instead of a bool. Storing 3
-        # into a `bool` slot reads back TRUE, so every function looked like it
-        # carried an @export/@driver manifest while the paired value field was
-        # nil -- and `fn_.driver_manifest_attr.kind` then trapped on a nil
-        # receiver (SIGILL, exit 132) for EVERY function of EVERY program,
-        # which is why the deployed pure-Simple compiler could not compile
-        # anything at all. Verified 2026-08-01 by gdb on the deployed stage3:
-        # the has_driver_manifest_attr byte at [fn_+0x90] held 0x03.
-        # `if val` lowers to a real bool on the native path (measured).
-        val has_parsed_export_attr = hir_optional_export_attr_exists(parsed_export_attr)
-        val has_parsed_driver_manifest = hir_optional_driver_manifest_exists(driver_manifest)
+        # Presence is carried by the Option itself (FunctionColdAttrsV1); never
+        # derive a bool with `.?` -- it is the TryOperator, has no native lowering,
+        # and under SIMPLE_BOOTSTRAP=1 yields the nil sentinel (3), which once made
+        # every function look like it carried @export/@driver (2026-08-01).
+        val cold_attrs = function_cold_attrs_v1(parsed_export_attr, driver_manifest,
+            cold_hir_vhdl_metadata_v1(vhdl_metadata), verification_contract)
 
         # Seed effects from is_async annotation. This is the FINAL value, not a
         # seed to be refined: effect_pass.spl was deleted on 2026-08-02 as
@@ -667,32 +561,40 @@ impl HirLowering:
             is_const: fn_.is_const,
             is_extern: fn_.is_extern,
             func_attr: fa,
-            # ALL desugared has_* flags passed explicitly, in declaration
-            # order: the seed fills partial named constructions POSITIONALLY,
-            # shifting every later field one slot (same bug class as
-            # HirCallArg.value — bug doc iteration 18).
-            has_export_attr: has_parsed_export_attr,
-            export_attr: parsed_export_attr,
-            has_driver_manifest_attr: has_parsed_driver_manifest,
-            driver_manifest_attr: driver_manifest,
             has_suspension: false,
-            has_vhdl_metadata: vhdl_metadata.is_hardware,
-            vhdl_metadata: vhdl_metadata,
             has_doc_comment: fn_.has_doc_comment,
             doc_comment: fn_.doc_comment,
             span: fn_.span,
             is_gpu_kernel: fa.is_gpu_kernel,
             gpu_target: fa.gpu_target,
             gpu_backend_order: fa.gpu_backends,
-            verification_contract: verification_contract,
             is_generic_template: hir_generic_fn_is_template(fn_.name, type_params.len()),
             extern_runtime_value_abi: 0,
             unsafe_reason: unsafe_attr_reason,
             unsafe_caps: unsafe_attr_caps
         )
+        # Assigned, not named in the construction: effect_region (defaulted)
+        # sits between, and the seed fills partial named constructions
+        # positionally.
+        hir_func.cold = cold_attrs
         for region_attr in fn_.attributes:
             if region_attr.name == "pure" or region_attr.name == "nogc" or region_attr.name == "nonblocking":
                 hir_func.effect_region = region_attr.name
+
+        match bind_cooperative_tile_loop(hir_func, self.symbols, self.call_arity_symbol_ids, self.call_arity_rows):
+            case CooperativeTileBinding.Ordinary: pass
+            case CooperativeTileBinding.Rejected(reason):
+                self.error("[E-TILE-DOMAIN] " + reason, hir_func.body.span)
+            case CooperativeTileBinding.Gemm(bound):
+                # Explicit unsupported schedule constraints must remain errors.
+                for attr in fn_.attributes:
+                    val diagnostic = cooperative_tile_schedule_diagnostic(attr.name)
+                    if diagnostic != "":
+                        self.error("[E-TILE-DOMAIN] " + diagnostic, attr.span)
+                        return hir_func
+                hir_func.body = HirBlock(stmts: [], has: true, value: bound.invocation, span: hir_func.body.span)
+                hir_func.func_attr.is_simd = false
+                hir_func.func_attr.simd_enable = false
 
         # Validate async functions
         if fn_.is_async:

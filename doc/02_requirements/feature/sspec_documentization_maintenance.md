@@ -186,6 +186,22 @@ JSON/SARIF, missing/stale mirrors, preview/decline/apply/idempotence/conflicts,
 reference scaffold traceability/fail-fast placeholders, professional generated
 sections, compatibility help, and documentation-surface synchronization.
 
+### REQ-SSPEC-UNIT — Unit-level SSpec traceability
+
+A unit SSpec that carries no feature-specific requirement binds its scenarios to
+this identity. It states that the scenario is a unit-level executable contract
+for the named function or module: it exercises the real production code on
+fixtures, and its assertions are the behaviour contract. Feature requirements,
+when one exists, take precedence over this identity.
+
+### REQ-SSPEC-COMPILER — Compiler-level SSpec traceability
+
+A compiler SSpec that carries no feature-specific requirement binds its
+scenarios to this identity. It states that the scenario is an executable
+contract for a compiler stage (parser, HIR, MIR or backend) on hand-built or
+parsed input. Feature requirements, when one exists, take precedence over this
+identity.
+
 ## Non-goals
 
 - Rewriting unrelated SSpec suites to raise repository-wide scores.

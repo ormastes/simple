@@ -1,0 +1,408 @@
+# Read-only import gate for an already admitted Windows RC1 package.
+use app.release.candidate_authority.{CandidateStatus, load_candidate_status, plan_persisted_candidate_promotion}
+use app.release.policy.{CandidateManifest, QualificationReceipt, ReleaseAdmission, check_candidate_manifest, check_qualification_receipt}
+use app.release.support_policy.{check_single_job_coverage, parse_support_policy, required_support, required_support_json}
+use app.release.windows_package_artifacts.{check_windows_rc1_packaged_local_artifacts}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
+use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{github_public_provider_address_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
+
+val REQUIRED_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+val ARCHIVE_MAX_BYTES = 17179869184u64
+val QUALIFICATION_MAX_BYTES = 65536
+
+# The operator supplies approved pins separately from authenticated provider
+# observations. Neither matching record grants provider or release authority.
+pub struct ArchivedCandidateIdentity:
+    repository: text
+    workflow: text
+    run_id: text
+    run_attempt: text
+    artifact_id: text
+    artifact_name: text
+    candidate_ref: text
+    commit_sha: text
+    archive_sha256: text
+    @allow(primitive_api) # reason: exact immutable provider archive byte count
+    archive_bytes: u64
+
+pub struct ArchivedCandidateAcquisition:
+    observation: ArchivedCandidateIdentity
+    conclusion: text
+    target: text
+    # Verified extraction/provenance evidence from the acquisition owner.
+    extracted_archive_sha256: text
+    artifact_manifest_sha256: text
+    qualification_sha256: text
+
+# Exact repository-scoped GET resources for the approved Actions artifact.
+# The transport owner must authenticate independently; this plan contains no
+# credential, response Location, or authority to perform promotion.
+pub struct ArchivedCandidateProviderReadPlan:
+    api_host: text
+    attempt_resource: text
+    artifact_resource: text
+    archive_resource: text
+    archive_sha256: text
+    @allow(primitive_api) # reason: exact immutable provider archive byte count
+    archive_bytes: u64
+
+fn _positive_provider_number(value: text) -> bool:
+    if value.byte_len() == 0 or value.byte_len() > 20 or value.starts_with("0"):
+        return false
+    for digit in value.chars():
+        if not "0123456789".contains(digit):
+            return false
+    true
+
+fn _workflow_path_valid(path: text) -> bool:
+    if not path.starts_with(".github/workflows/") or path.byte_len() > 160 or path.contains(".."):
+        return false
+    val parts = path.split("/")
+    if parts.len() != 3 or parts[2].byte_len() <= 4 or not parts[2].ends_with(".yml"):
+        return false
+    for character in parts[2].chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-".contains(character):
+            return false
+    true
+
+fn _check_archived_candidate_pins(candidate: CandidateManifest, approved: ArchivedCandidateIdentity) -> Result<(), text>:
+    val candidate_check = check_candidate_manifest(candidate)
+    if not candidate_check.valid:
+        return Err(candidate_check.reason)
+    if candidate.version != "1.0.0-rc.1":
+        return Err("Archive import requires the Windows MSVC RC1 profile")
+    val ref_parts = candidate.candidate_ref.split("/")
+    if ref_parts.len() != 3:
+        return Err("Archived candidate reference is malformed")
+    val expected_name = "candidate-" + candidate.version + "-" + ref_parts[2] + "-" + candidate.commit_sha
+    if approved.repository != "ormastes/simple" or not _workflow_path_valid(approved.workflow) or
+            not _positive_provider_number(approved.run_id) or not _positive_provider_number(approved.run_attempt) or
+            not _positive_provider_number(approved.artifact_id):
+        return Err("Archived candidate requires exact repository, workflow, run attempt and artifact pins")
+    if approved.candidate_ref != candidate.candidate_ref or approved.commit_sha != candidate.commit_sha or
+            approved.artifact_name != expected_name or not sha256_lower_hex_valid(approved.archive_sha256) or
+            approved.archive_bytes < 22u64 or approved.archive_bytes > ARCHIVE_MAX_BYTES:
+        return Err("Archive pins differ from the selected candidate or violate archive bounds")
+    Ok(())
+
+pub fn plan_archived_candidate_provider_reads(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity) -> Result<ArchivedCandidateProviderReadPlan, text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    val prefix = "repos/ormastes/simple/actions/"
+    val artifact = prefix + "artifacts/" + approved.artifact_id
+    Ok(ArchivedCandidateProviderReadPlan(api_host: "api.github.com",
+        attempt_resource: prefix + "runs/" + approved.run_id + "/attempts/" + approved.run_attempt,
+        artifact_resource: artifact, archive_resource: artifact + "/zip",
+        archive_sha256: approved.archive_sha256, archive_bytes: approved.archive_bytes))
+
+# Materialize only the two independently pinned metadata resources. The caller
+# must obtain the dial address from approved provider configuration and use a
+# provider-scoped credential owner. No archive/redirect target is exposed here.
+pub struct ArchivedCandidateMetadataTargets:
+    attempt: BoundedHttpTargetV1
+    artifact: BoundedHttpTargetV1
+
+pub fn plan_archived_candidate_metadata_targets(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, api_address: text) -> Result<ArchivedCandidateMetadataTargets, text>:
+    val plan = plan_archived_candidate_provider_reads(candidate, approved)?
+    val attempt = bounded_http_target_v1("https://" + plan.api_host + "/" + plan.attempt_resource, api_address, false)?
+    val artifact = bounded_http_target_v1("https://" + plan.api_host + "/" + plan.artifact_resource, api_address, false)?
+    # An operator-configured production endpoint must not be loopback or unspecified.
+    if api_address.starts_with("127.") or api_address.starts_with("0."):
+        return Err("Provider metadata requires an approved non-loopback dial address")
+    Ok(ArchivedCandidateMetadataTargets(attempt: attempt, artifact: artifact))
+
+# Non-secret binding selected independently by the trusted configuration owner.
+# The slot identifies a configured credential, never the credential bytes. An
+# ordinary caller-supplied record cannot establish provider authorization.
+pub struct ArchivedCandidateMetadataAuthority:
+    credential_slot: text
+    repository: text
+    workflow: text
+    run_id: text
+    run_attempt: text
+    artifact_id: text
+    candidate_ref: text
+    commit_sha: text
+    api_address: text
+
+fn _credential_slot_valid(slot: text) -> bool:
+    if slot.byte_len() < 1 or slot.byte_len() > 64:
+        return false
+    for ch in slot.chars():
+        if not "abcdefghijklmnopqrstuvwxyz0123456789-".contains(ch):
+            return false
+    true
+
+# The configured credential authority and the selected candidate are separate
+# inputs. Only exact GitHub metadata GETs may proceed. No credential is loaded
+# or returned by this helper, and no archive or redirect target is authorized.
+pub fn plan_archived_candidate_scoped_metadata(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        selected_credential_slot: text) -> Result<ArchivedCandidateMetadataTargets, text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if not _credential_slot_valid(authority.credential_slot) or selected_credential_slot != authority.credential_slot:
+        return Err("Provider metadata credential binding refused")
+    if authority.repository != approved.repository or authority.workflow != approved.workflow or
+            authority.run_id != approved.run_id or authority.run_attempt != approved.run_attempt or
+            authority.artifact_id != approved.artifact_id or authority.candidate_ref != approved.candidate_ref or
+            authority.commit_sha != approved.commit_sha:
+        return Err("Provider credential authority does not match the approved candidate scope")
+    github_public_provider_address_v1(authority.api_address)?
+    plan_archived_candidate_metadata_targets(candidate, approved, authority.api_address)
+
+fn _metadata_target_equal(expected: BoundedHttpTargetV1, observed: BoundedHttpTargetV1) -> bool:
+    expected.tls == observed.tls and expected.host == observed.host and expected.port == observed.port and
+        expected.address == observed.address and expected.path == observed.path
+
+# Called by a future credential-owning transport before sending an authenticated
+# metadata GET. Recompute the scope, and reject even a syntactically valid HTTP
+# target unless it is precisely one of the approved resources.
+pub fn check_archived_candidate_scoped_metadata_target(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        selected_credential_slot: text, target: BoundedHttpTargetV1) -> Result<(), text>:
+    val targets = plan_archived_candidate_scoped_metadata(candidate, approved, authority, selected_credential_slot)?
+    if not _metadata_target_equal(targets.attempt, target) and not _metadata_target_equal(targets.artifact, target):
+        return Err("Provider credential target is outside the approved metadata scope")
+    Ok(())
+
+# Retained response association from the credential-owning exchange; wire
+# contains a bounded complete response, never a request or authorization header.
+pub struct ArchivedCandidateMetadataResponse:
+    target: BoundedHttpTargetV1
+    credential_slot: text
+    wire: [u8]
+
+fn _checked_metadata_response(response: ArchivedCandidateMetadataResponse, expected: BoundedHttpTargetV1,
+        credential_slot: text) -> Result<text, text>:
+    if response.credential_slot != credential_slot or not _metadata_target_equal(expected, response.target):
+        return Err("Provider response does not preserve its approved resource association")
+    var reader = BoundedHttpReadV1.create_for_media(1048576, "application/vnd.github+json")
+    reader.feed(response.wire)?
+    reader.finish()
+
+# Offline verification of the exact response pair; a matching result is not
+# proof of TLS/authentication. Only the credential-owning exchange can attest
+# that these responses came from its authenticated GETs.
+pub fn check_archived_candidate_scoped_metadata_pair(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        attempt: ArchivedCandidateMetadataResponse, artifact: ArchivedCandidateMetadataResponse) -> Result<(), text>:
+    val targets = plan_archived_candidate_scoped_metadata(candidate, approved, authority, attempt.credential_slot)?
+    val run = _checked_metadata_response(attempt, targets.attempt, authority.credential_slot)?
+    val archived = _checked_metadata_response(artifact, targets.artifact, authority.credential_slot)?
+    check_archived_candidate_provider_metadata(candidate, approved, run, archived)
+
+pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if acquisition.target != REQUIRED_WINDOWS_TARGET or acquisition.conclusion != "success":
+        return Err("Archive import requires a successful native Windows MSVC RC1 acquisition")
+    val observed = acquisition.observation
+    if observed.repository != approved.repository or observed.workflow != approved.workflow or
+            observed.run_id != approved.run_id or observed.run_attempt != approved.run_attempt or
+            observed.artifact_id != approved.artifact_id or observed.artifact_name != approved.artifact_name or
+            observed.candidate_ref != approved.candidate_ref or observed.commit_sha != approved.commit_sha or
+            observed.archive_sha256 != approved.archive_sha256 or observed.archive_bytes != approved.archive_bytes:
+        return Err("Observed archive identity differs from the approved provider acquisition")
+    if acquisition.extracted_archive_sha256 != approved.archive_sha256 or
+            not sha256_lower_hex_valid(acquisition.artifact_manifest_sha256) or
+            not sha256_lower_hex_valid(acquisition.qualification_sha256):
+        return Err("Acquisition evidence does not bind extraction and qualification to this archive")
+    Ok(())
+
+fn _receipt_text(record: JsonValue, key: text) -> text:
+    json_value_as_text(json_value_field(record, key)) ?? ""
+
+fn _provider_integer(record: JsonValue, key: text) -> text:
+    match json_value_field(record, key):
+        case JsonValue.Int(value):
+            if value > 0:
+                return str(value)
+        case _:
+            ()
+    ""
+
+# The caller must supply records from authenticated, repository-scoped requests.
+# A run record alone cannot establish the provenance of an artifact within a
+# particular rerun attempt. Check that separately before building an acquisition.
+pub fn check_archived_candidate_provider_metadata(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    val limits = JsonParseLimits(max_source_bytes: 1048576, max_tokens: 32768, max_depth: 20)
+    val run = json_parse_value_strict_bounded(run_record, limits)?
+    val artifact = json_parse_value_strict_bounded(artifact_record, limits)?
+    if _provider_integer(run, "id") != approved.run_id or _provider_integer(run, "run_attempt") != approved.run_attempt or
+            _receipt_text(run, "path") != approved.workflow or _receipt_text(run, "head_branch") != approved.candidate_ref or
+            _receipt_text(run, "head_sha") != approved.commit_sha:
+        return Err("Provider run differs from the approved candidate coordinates")
+    val event = _receipt_text(run, "event")
+    if _receipt_text(run, "status") != "completed" or _receipt_text(run, "conclusion") != "success" or
+            (event != "push" and event != "workflow_dispatch"):
+        return Err("Provider run did not complete successfully on an allowed producer event")
+    val repository = json_value_field(run, "repository")
+    val head_repository = json_value_field(run, "head_repository")
+    val repository_id = _provider_integer(repository, "id")
+    if repository_id == "" or _provider_integer(head_repository, "id") != repository_id or
+            _receipt_text(repository, "full_name") != approved.repository or _receipt_text(head_repository, "full_name") != approved.repository:
+        return Err("Provider run repository or source repository differs from the approved repository")
+    if _provider_integer(artifact, "id") != approved.artifact_id or _receipt_text(artifact, "name") != approved.artifact_name or
+            _provider_integer(artifact, "size_in_bytes") != str(approved.archive_bytes) or
+            _receipt_text(artifact, "digest") != "sha256:" + approved.archive_sha256 or
+            (json_value_as_bool(json_value_field(artifact, "expired")) ?? true):
+        return Err("Provider artifact identity, size, digest or expiry differs from the approved archive")
+    val artifact_run = json_value_field(artifact, "workflow_run")
+    if _provider_integer(artifact_run, "id") != approved.run_id or _provider_integer(artifact_run, "repository_id") != repository_id or
+            _provider_integer(artifact_run, "head_repository_id") != repository_id or
+            _receipt_text(artifact_run, "head_branch") != approved.candidate_ref or _receipt_text(artifact_run, "head_sha") != approved.commit_sha:
+        return Err("Provider artifact does not bind the exact approved run and source")
+    Ok(())
+
+# The reviewed producer emits this exact LF-terminated summary block from the
+# upload action outputs. The digest must be independently approved from the
+# authenticated attempt-scoped producer job and reviewed workflow revision.
+# A caller-provided digest does not by itself authenticate the job or summary.
+pub fn check_archived_candidate_attempt_summary(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        approved_summary_sha256: text, summary: [u8]) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if summary.len() == 0 or summary.len() > 4096 or not sha256_lower_hex_valid(approved_summary_sha256):
+        return Err("Attempt summary requires bounded bytes and an approved digest")
+    val digest = package_bytes_sha256(summary)?
+    if digest != approved_summary_sha256:
+        return Err("Attempt summary differs from the independently approved evidence")
+    val expected = "## Immutable candidate artifact identity\n\n" +
+        "- artifact-id: " + approved.artifact_id + "\n" +
+        "- artifact-digest: " + approved.archive_sha256 + "\n" +
+        "- artifact-name: " + approved.artifact_name + "\n" +
+        "- workflow-run-id: " + approved.run_id + "\n" +
+        "- workflow-run-attempt: " + approved.run_attempt + "\n"
+    if summary != text_to_bytes_linear(expected):
+        return Err("Producer summary does not bind the approved artifact to this exact attempt")
+    Ok(())
+
+pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admission: ReleaseAdmission,
+        acquisition: ArchivedCandidateAcquisition, support: [u8], qualification: [u8]) -> Result<(), text>:
+    if candidate.version != "1.0.0-rc.1" or acquisition.target != REQUIRED_WINDOWS_TARGET:
+        return Err("Archived qualification requires the Windows MSVC RC1 profile")
+    if qualification.len() == 0 or qualification.len() > QUALIFICATION_MAX_BYTES or support.len() == 0 or support.len() > 1048576:
+        return Err("Archived qualification or support policy exceeds its bounds")
+    val support_digest = package_bytes_sha256(support)?
+    val qualification_digest = package_bytes_sha256(qualification)?
+    if support_digest != candidate.support_manifest_sha256 or support_digest != admission.support_manifest_sha256 or
+            qualification_digest != admission.qualification_receipt_sha256 or
+            acquisition.qualification_sha256 != admission.qualification_receipt_sha256 or
+            acquisition.artifact_manifest_sha256 != admission.artifact_manifest_sha256:
+        return Err("Archive qualification, support or artifact inventory differs from persisted admission")
+    val policy = parse_support_policy(validated_utf8_bytes_to_text_linear(support)?)
+    val coverage = check_single_job_coverage(policy, "rc", acquisition.target)
+    if coverage != "":
+        return Err(coverage)
+    val record = match json_parse_value_strict_bounded(validated_utf8_bytes_to_text_linear(qualification)?,
+        JsonParseLimits(max_source_bytes: QUALIFICATION_MAX_BYTES, max_tokens: 4096, max_depth: 12)):
+        case Ok(value): value
+        case Err(_): return Err("Invalid archived qualification receipt")
+    if _receipt_text(record, "schema") != "simple-release-qualification/1":
+        return Err("Invalid archived qualification receipt")
+    if not (json_value_as_bool(json_value_field(record, "required_support_passed")) ?? false):
+        return Err("Archived qualification does not report required support passed")
+    val receipt = QualificationReceipt(candidate_identity: _receipt_text(record, "candidate_identity"),
+        candidate_commit_sha: _receipt_text(record, "candidate_commit_sha"),
+        build_graph_sha256: _receipt_text(record, "build_graph_sha256"),
+        artifact_manifest_sha256: _receipt_text(record, "artifact_manifest_sha256"),
+        evidence_manifest_sha256: _receipt_text(record, "evidence_manifest_sha256"),
+        required_support_sha256: _receipt_text(record, "required_support_sha256"), required_support_passed: true)
+    val check = check_qualification_receipt(candidate, receipt)
+    if not check.valid:
+        return Err(check.reason)
+    val required_support_digest = package_bytes_sha256(text_to_bytes_linear(required_support_json(policy, "rc")))?
+    if receipt.candidate_identity != admission.candidate_identity or
+            receipt.artifact_manifest_sha256 != admission.artifact_manifest_sha256 or
+            receipt.evidence_manifest_sha256 != admission.evidence_manifest_sha256 or
+            receipt.required_support_sha256 != required_support_digest:
+        return Err("Archived qualification names different admitted evidence")
+    val rows = json_value_as_array(json_value_field(record, "required_support")) ?? []
+    if rows.len() != 1:
+        return Err("Archived qualification requires precisely one policy-selected Windows row")
+    val row = rows[0]
+    val required_rows = required_support(policy, "rc")
+    val expected = required_rows[0]
+    if _receipt_text(row, "target") != expected.target or _receipt_text(row, "tier") != expected.tier or
+            _receipt_text(row, "runner") != expected.runner or _receipt_text(row, "bootstrap") != expected.bootstrap or
+            _receipt_text(row, "whole_tests") != expected.whole_tests or _receipt_text(row, "status") != "passed":
+        return Err("Archived qualification does not preserve the required Windows support row")
+    Ok(())
+
+fn _check_archive_bytes(file: RetainedFile, approved: ArchivedCandidateIdentity) -> Result<(), text>:
+    if file.size != approved.archive_bytes:
+        return Err("Retained candidate archive has a different byte count")
+    val header = retained_file_read_exact_at(file, 0u64, 4)?
+    if header != [80u8, 75u8, 3u8, 4u8]:
+        return Err("Retained candidate is not a nonempty ZIP archive")
+    var digest = sha256_stream_v1_new()
+    var offset = 0u64
+    while offset < file.size:
+        val remaining = file.size - offset
+        val count = if remaining < 65536u64: remaining as i64 else: 65536
+        val bytes = retained_file_read_exact_at(file, offset, count)?
+        if bytes.len() != count or not digest.update(bytes):
+            return Err("Cannot hash retained candidate archive bytes")
+        offset = offset + (count as u64)
+    retained_file_identity_unchanged(file)?
+    if (digest.finish_hex() ?? "") != approved.archive_sha256:
+        return Err("Retained candidate archive differs from the approved archive digest")
+    Ok(())
+
+# A transport owner can check its retained private ZIP before inventory or
+# extraction. Keep the descriptor open for the next stage. This checks bytes
+# and metadata only; independent artifact-to-attempt provenance is still
+# required, since the Actions artifact record does not name the run attempt.
+pub fn check_archived_candidate_provider_archive(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text, file: RetainedFile) -> Result<(), text>:
+    check_archived_candidate_provider_metadata(candidate, approved, run_record, artifact_record)?
+    _check_archive_bytes(file, approved)
+
+# Stronger read-only handoff: verify the independently approved attempt summary,
+# the authenticated metadata and the retained archive before extraction. A
+# producer without the reviewed summary step cannot use this profile.
+pub fn check_archived_candidate_attempt_archive(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text, approved_summary_sha256: text, summary: [u8],
+        file: RetainedFile) -> Result<(), text>:
+    check_archived_candidate_attempt_summary(candidate, approved, approved_summary_sha256, summary)?
+    check_archived_candidate_provider_archive(candidate, approved, run_record, artifact_record, file)
+
+fn _read_archived_candidate_status(root: text, version: text, attempt: i64, state_digest: text) -> Result<CandidateStatus, text>:
+    val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not promotion.valid:
+        return Err(promotion.reason)
+    val status = load_candidate_status(root, version, attempt)
+    if not status.valid or not status.admission_present or status.state_digest != state_digest:
+        return Err("Archived candidate does not bind current persisted release admission")
+    Ok(status)
+
+# Acquisition and extraction happen upstream in protected private roots. This
+# function inspects each supplied identity before any later promoter uses it.
+@allow(primitive_api) # reason: existing durable candidate attempt-number contract
+pub fn preflight_archived_windows_candidate(root: text, version: text, attempt: i64, state_digest: text,
+        archive_root: text, extracted_root: text, approved: ArchivedCandidateIdentity, acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
+    val status = _read_archived_candidate_status(root, version, attempt, state_digest)?
+    check_archived_candidate_identity(status.candidate, approved, acquisition)?
+    val support = file_read_regular_no_follow_bounded_bytes(root + "/release/support.sdn", 1048576)?
+    val qualification = file_read_regular_no_follow_bounded_bytes(extracted_root + "/qualification.json", QUALIFICATION_MAX_BYTES)?
+    check_archived_candidate_qualification(status.candidate, status.admission, acquisition, support, qualification)?
+    var file = retained_file_open_under_root_v1(archive_root, "candidate.zip", ARCHIVE_MAX_BYTES)?
+    val bytes = _check_archive_bytes(file, approved)
+    if not file.close():
+        return Err("Cannot close retained candidate archive")
+    bytes?
+    val assets = check_windows_rc1_packaged_local_artifacts(root, version, attempt, state_digest, acquisition.target, extracted_root)
+    if not assets.valid:
+        return Err(assets.reason)
+    Ok(())

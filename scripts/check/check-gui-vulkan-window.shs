@@ -27,13 +27,53 @@ set -eu
 # G1.2/G1.3/G1.5 specs.
 #
 # Env:
-#   SIMPLE_BIN                     compiler binary (default: bin/simple; use the
-#                                  seed for iteration, deployed binary for gate)
+#   SIMPLE_BIN                     Stage 4 CLI with its .provenance.env receipt
+#                                  (default: bin/simple)
 #   SIMPLE_GUI_VULKAN_W/H          render + window size (default 200x150)
 #   SIMPLE_GUI_VULKAN_APP_TIMEOUT  per-app wall budget seconds (default 240)
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+
+renderer_probe_passed() {
+    [ "$1" -eq 0 ] && [ "$(wc -l <"$2")" -eq 1 ] && \
+        grep -aq '^showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=.' "$2"
+}
+
+provenance_self_check() (
+    work=$(mktemp -d "${TMPDIR:-/tmp}/gui-vulkan-provenance.XXXXXX")
+    work=$(CDPATH= cd -- "$work" && pwd -P)
+    trap 'rm -f "$work/fake-simple" "$work/output" "$work/evidence.log" "$work/launch" "$work/renderer.log"; rmdir "$work"' EXIT
+    cat >"$work/fake-simple" <<'EOF'
+#!/bin/sh
+printf 'called\n' >"$SIMPLE_GUI_VULKAN_WORK_DIR/launch"
+exit 0
+EOF
+    chmod +x "$work/fake-simple"
+    printf 'prior evidence\n' >"$work/evidence.log"
+    status=0
+    SIMPLE_BIN="$work/fake-simple" SIMPLE_GUI_VULKAN_WORK_DIR="$work" \
+        sh "$0" >"$work/output" 2>&1 || status=$?
+    [ "$status" -eq 2 ]
+    grep -Fqx "error=unprovenanced-simple-bin:$work/fake-simple" "$work/output"
+    grep -Fqx 'prior evidence' "$work/evidence.log"
+    [ ! -e "$work/launch" ]
+
+    printf 'showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=fixture\n' >"$work/renderer.log"
+    renderer_probe_passed 0 "$work/renderer.log"
+    if renderer_probe_passed 7 "$work/renderer.log"; then exit 1; fi
+    printf 'showcase_renderer_backend=software;requested=vulkan;vulkan_device=\n' >>"$work/renderer.log"
+    if renderer_probe_passed 0 "$work/renderer.log"; then exit 1; fi
+    printf 'showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=\n' >"$work/renderer.log"
+    if renderer_probe_passed 0 "$work/renderer.log"; then exit 1; fi
+    echo "GUI Vulkan window provenance self-check: PASS"
+)
+
+case "${1:-}" in
+    --self-check) provenance_self_check; exit 0 ;;
+    "") ;;
+    *) echo "usage: $0 [--self-check]" >&2; exit 2 ;;
+esac
 
 SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 GUI_APP="${GUI_APP:-examples/06_io/ui/widget_showcase_gui.spl}"
@@ -46,6 +86,7 @@ APP_TIMEOUT="${SIMPLE_GUI_VULKAN_APP_TIMEOUT:-240}"
 EVIDENCE_LOG="$WORK_DIR/evidence.log"
 ENV_PATH="$WORK_DIR/evidence.env"
 APP_LOG="$WORK_DIR/app.log"
+RENDER_PROBE_LOG="$WORK_DIR/renderer-probe.log"
 RENDER_LOG="$WORK_DIR/showcase_vulkan_renderer_log.txt"
 WIN_PNG="$WORK_DIR/showcase_vulkan_window.png"
 WIN_PPM="$WORK_DIR/showcase_vulkan_window.ppm"
@@ -53,8 +94,32 @@ OFFSCREEN_PPM="$WORK_DIR/showcase_vulkan_offscreen.ppm"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+untestable() {
+    echo "overall=fail"
+    echo "error=$1"
+    exit 2
+}
+
+[ -x "$SIMPLE_BIN" ] || untestable "missing_executable:$SIMPLE_BIN"
+BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$STAGE4_PROVENANCE_HELPER_PATH"
+canonical_simple_bin=$(bootstrap_stage3_canonical_native_command "$SIMPLE_BIN") || \
+    untestable "unprovenanced-simple-bin:$SIMPLE_BIN"
+SIMPLE_BIN="$canonical_simple_bin"
+[ -f "$SIMPLE_BIN.provenance.env" ] && \
+    stage4_verify_candidate_provenance "$SIMPLE_BIN.provenance.env" "$SIMPLE_BIN" "$ROOT_DIR" || \
+    untestable "unprovenanced-simple-bin:$SIMPLE_BIN"
+[ -f "$GUI_APP" ] || untestable "missing_app:$GUI_APP"
+[ -f "$ORACLE" ] || untestable "missing_oracle:$ORACLE"
+for tool in Xvfb xwd convert timeout; do
+    have "$tool" || untestable "missing_tool:$tool"
+done
+
 mkdir -p "$WORK_DIR"
-rm -f "$EVIDENCE_LOG" "$ENV_PATH" "$APP_LOG" "$RENDER_LOG" "$WIN_PNG" "$WIN_PPM" "$OFFSCREEN_PPM" "$WORK_DIR/oracle.log"
+rm -f "$EVIDENCE_LOG" "$ENV_PATH" "$APP_LOG" "$RENDER_PROBE_LOG" "$RENDER_LOG" "$WIN_PNG" "$WIN_PPM" "$OFFSCREEN_PPM" "$WORK_DIR/oracle.log"
 
 app_pid=""
 vfb_pid=""
@@ -73,12 +138,6 @@ trap cleanup EXIT INT TERM
 
     fail() { echo "$1"; echo "overall=fail"; }
 
-    if [ ! -x "$SIMPLE_BIN" ]; then fail "error=missing_executable:$SIMPLE_BIN"; exit 0; fi
-    if [ ! -f "$GUI_APP" ];   then fail "error=missing_app:$GUI_APP";        exit 0; fi
-    for t in Xvfb xwd convert; do
-        have "$t" || { fail "error=missing_tool:$t"; exit 0; }
-    done
-
     # --- private Xvfb display (never the live desktop) ------------------------
     display_num=91
     while [ -e "/tmp/.X11-unix/X$display_num" ] || [ -e "/tmp/.X$display_num-lock" ]; do
@@ -89,22 +148,25 @@ trap cleanup EXIT INT TERM
     Xvfb "$DISPLAY" -screen 0 "1280x720x24" >/dev/null 2>&1 &
     vfb_pid=$!
     sleep 1
+    if ! kill -0 "$vfb_pid" 2>/dev/null; then
+        fail "error=xvfb_start_failed:$DISPLAY"
+        exit 1
+    fi
 
     # --- phase A: renderer provenance (fast, clean-exit run) ------------------
-    # The seed buffers stdout internally and only flushes on NORMAL process exit
-    # (not on the SIGTERM used to stop the window loop). So capture the
-    # renderer-provenance line from a quick offscreen run (SIMPLE_GUI=0) that
-    # returns from main and flushes. Backend selection is identical to the
-    # windowed run, so this line describes the same Vulkan device.
+    # Capture the renderer line from a short, normally exiting offscreen run
+    # using the same backend selection as the windowed run.
+    renderer_exit=0
     SIMPLE_LIB="${SIMPLE_LIB:-src}" \
     SIMPLE_GUI=0 \
     SIMPLE_GUI_BACKEND=vulkan \
     SIMPLE_TIMEOUT_SECONDS=60 \
     SHOWCASE_W=64 SHOWCASE_H=64 \
-    timeout 90 "$SIMPLE_BIN" run "$GUI_APP" 2>/dev/null \
-        | grep -a 'showcase_renderer_backend=' > "$RENDER_LOG" || true
+    timeout 90 "$SIMPLE_BIN" run "$GUI_APP" >"$RENDER_PROBE_LOG" 2>&1 || renderer_exit=$?
+    grep -a '^showcase_renderer_backend=' "$RENDER_PROBE_LOG" >"$RENDER_LOG" || true
     renderer_line="$(head -n 1 "$RENDER_LOG" 2>/dev/null || true)"
     echo "renderer_log_line=$renderer_line"
+    echo "renderer_probe_exit=$renderer_exit"
 
     # --- phase B: live window (Vulkan-rendered frame blitted into winit) ------
     # SHOWCASE_PPM is written to disk right after the offscreen render completes
@@ -258,10 +320,12 @@ trap cleanup EXIT INT TERM
     # xwd. Raise this to a HARD assert once a winit-linked binary lands and the
     # window surface is capturable (assert_window_capture below flips to pass).
     ok=true
-    case "$renderer_line" in
-        *showcase_renderer_backend=vulkan*) echo "assert_vulkan_backend=pass" ;;
-        *) echo "assert_vulkan_backend=fail"; ok=false ;;
-    esac
+    if renderer_probe_passed "$renderer_exit" "$RENDER_LOG"; then
+        echo "assert_vulkan_backend=pass"
+    else
+        echo "assert_vulkan_backend=fail"
+        ok=false
+    fi
     if [ "$off_bytes" -gt 1000 ]; then echo "assert_vulkan_frame=pass"; else echo "assert_vulkan_frame=fail"; ok=false; fi
     if [ "$oracle_status" = "pass" ]; then echo "assert_widget_content=pass"; else echo "assert_widget_content=fail"; ok=false; fi
     if [ "$win_status" = "captured" ]; then echo "assert_window_capture=pass"; else echo "assert_window_capture=$win_status"; fi
@@ -269,6 +333,6 @@ trap cleanup EXIT INT TERM
     if [ "$ok" = "true" ]; then echo "overall=pass"; else echo "overall=fail"; fi
 } 2>&1 | tee "$EVIDENCE_LOG"
 
-cp "$EVIDENCE_LOG" "$ENV_PATH" || true
+cp "$EVIDENCE_LOG" "$ENV_PATH"
 echo "evidence_log=$EVIDENCE_LOG"
 grep -q '^overall=pass$' "$EVIDENCE_LOG"

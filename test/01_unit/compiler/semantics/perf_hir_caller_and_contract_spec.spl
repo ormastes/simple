@@ -1,0 +1,69 @@
+"""
+## Purpose and audience
+Unit regression specification for typed-HIR single-parse lint collection,
+interprocedural caller-summary propagation (`C07`, `C14`), `@cost(...)`
+three-valued resource contract wiring (`C15`), and parse-failure bailout (`I05`).
+
+## Operator workflow
+Run `<runtime> test test/01_unit/compiler/semantics/perf_hir_caller_and_contract_spec.spl`.
+"""
+
+use std.spec.*
+use compiler.tools.lint._LintMain.config_and_model.{PerfLintProfile}
+use compiler.tools.lint.rules.perf_analysis_rule.{collect_perf_profile_findings_v1}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{PerfFixApplicability}
+
+describe "typed-HIR caller propagation and @cost wiring in perf_analysis_rule":
+    it "propagates callee linear scan across call edge into outer loop as PERF-COST-001 under Perf profile and suppresses under PerfFast":
+        val src = "fn has_item(records: [i64], key: i64) -> bool:\n    records.contains(key)\n\nfn check_all(queries: [i64], records: [i64]) -> i64:\n    var hits = 0\n    for q in queries:\n        if has_item(records, q):\n            hits = hits + 1\n    hits\n"
+        val perf_findings = collect_perf_profile_findings_v1("src/caller_scan_demo.spl", src, PerfLintProfile.Perf)
+        var cost_hits = 0
+        for f in perf_findings:
+            if f.rule_code == "PERF-COST-001" and f.function_id == "check_all":
+                cost_hits = cost_hits + 1
+        expect(cost_hits).to_equal(1)
+
+        val fast_findings = collect_perf_profile_findings_v1("src/caller_scan_demo.spl", src, PerfLintProfile.PerfFast)
+        var fast_cost_hits = 0
+        for f in fast_findings:
+            if f.rule_code == "PERF-COST-001":
+                fast_cost_hits = fast_cost_hits + 1
+        expect(fast_cost_hits).to_equal(0)
+
+    it "bounds mutually recursive SCC functions to PERF-ANALYSIS-001 without infinite recursion (C14)":
+        val rec_src = "fn ping(n: i64) -> i64:\n    if n <= 0:\n        0\n    else:\n        pong(n - 1)\n\nfn pong(n: i64) -> i64:\n    if n <= 0:\n        0\n    else:\n        ping(n - 1)\n"
+        val findings = collect_perf_profile_findings_v1("src/rec_scc_demo.spl", rec_src, PerfLintProfile.Perf)
+        var cycle_notes = 0
+        for f in findings:
+            if f.rule_code == "PERF-ANALYSIS-001" and f.message.contains("recursive"):
+                cycle_notes = cycle_notes + 1
+        expect(cycle_notes).to_be_greater_than(0)
+
+    it "wires @cost(work = \"O(1)\") contracts without refuting loose upper bounds as PERF-CONTRACT-001 (C15)":
+        val contract_src = "@cost(work = \"O(1)\")\nfn linear_scan(items: [i64], key: i64) -> bool:\n    items.contains(key)\n\n@cost(work = \"O(1)\")\nfn unconditional_sum(items: [i64]) -> i64:\n    var total: i64 = 0\n    for x in items:\n        total += x\n    total\n"
+        val findings = collect_perf_profile_findings_v1("src/contract_demo.spl", contract_src, PerfLintProfile.Perf)
+        var loose_refuted = 0
+        var loose_unproved = 0
+        var exact_refuted = 0
+        for f in findings:
+            if f.function_id == "linear_scan" and f.rule_code == "PERF-CONTRACT-001":
+                loose_refuted = loose_refuted + 1
+            if f.function_id == "linear_scan" and f.rule_code == "PERF-CONTRACT-002":
+                loose_unproved = loose_unproved + 1
+            if f.function_id == "unconditional_sum" and f.rule_code == "PERF-CONTRACT-001":
+                exact_refuted = exact_refuted + 1
+        expect(loose_refuted).to_equal(0)
+        expect(loose_unproved).to_equal(1)
+        expect(exact_refuted).to_equal(1)
+
+    it "emits partial analysis diagnostic and zero VerifiedSafe edits on parse failure (I05)":
+        val broken_src = "fn broken(items: [i64]) -> :\n    for x in items\n        items.len()\n"
+        val findings = collect_perf_profile_findings_v1("src/broken_demo.spl", broken_src, PerfLintProfile.Perf)
+        expect(findings.len()).to_be_greater_than(0)
+        expect(findings[0].rule_code).to_equal("PERF-ANALYSIS-001")
+        var safe_count = 0
+        for f in findings:
+            for c in f.fix_candidates:
+                if c.applicability == PerfFixApplicability.VerifiedSafe:
+                    safe_count = safe_count + 1
+        expect(safe_count).to_equal(0)

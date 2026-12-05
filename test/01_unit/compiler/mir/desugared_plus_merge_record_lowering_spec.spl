@@ -1,0 +1,81 @@
+# `x = x + y` with a non-literal addend is rewritten by collection_desugar
+# (Pattern B) into the compiler-reserved `x.__plus_merge__(y)`. Native lowering
+# must keep the meaning of `+` for every receiver type:
+#   - a class/struct with a user `__add__` calls `__add__`, never a user method
+#     that happens to be named `merge`, and never the array-extend builtin;
+#   - an array still extends in place (rt_array_extend_i64);
+#   - an i64 stays an integer add.
+# Source -> pure-Simple frontend -> HIR -> MIR -> LLVM text, in process.
+#
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/10.frontend/desugar/collection_desugar.spl
+#
+# doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn dpm_lower(src: text) -> MirModule:
+    val ast = parse_full_frontend(src, "dpm_case.spl", "dpm_case.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("dpm_case.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.lower_module(hir)
+
+fn dpm_emit(label: text, src: text) -> text:
+    MirToLlvm.create("test.dpm_case.{label}", CodegenTarget.X86_64, nil).translate_module(dpm_lower(src))
+
+fn dpm_call_lines(ir: text) -> text:
+    var out = ""
+    for line in ir.split("\n"):
+        if line.contains("call "):
+            out = out + line.trim() + "\n"
+    out
+
+val DPM_RECORD_SRC = "class V:\n    n: i64\n\nimpl V:\n    fn __add__(o: V) -> V:\n        V(n: self.n + o.n)\n    fn merge(o: V) -> V:\n        V(n: 999)\n\nfn bump(a0: V, b: V) -> i64:\n    var a = a0\n    a = a + b\n    a.n\n"
+
+describe "x = x + y on a record lowers through the user + (__add__)":
+    it "calls __add__ and neither the user merge nor the array builtin":
+        val calls = dpm_call_lines(dpm_emit("record", DPM_RECORD_SRC))
+        expect(calls.contains("V.__add__(")).to_equal(true)
+        expect(calls.contains("V.merge(")).to_equal(false)
+        expect(calls.contains("@rt_array_extend_i64")).to_equal(false)
+
+describe "x = x + y keeps array and scalar lowering":
+    it "extends an array receiver in place":
+        val calls = dpm_call_lines(dpm_emit("array", "fn grow(ys: [i64]) -> i64:\n    var xs = [1, 2]\n    xs = xs + ys\n    xs.len()\n"))
+        expect(calls.contains("@rt_array_extend_i64")).to_equal(true)
+
+    it "adds an i64 receiver arithmetically":
+        val calls = dpm_call_lines(dpm_emit("int", "fn total() -> i64:\n    var a = 1\n    var b = 2\n    a = a + b\n    a\n"))
+        expect(calls.contains("@rt_array_extend_i64")).to_equal(false)
+
+describe "x = x.merge(y) keeps its assignment":
+    it "stores a value-returning user merge result back into the variable":
+        val ir = dpm_emit("user_merge", "class V:\n    n: i64\n\nimpl V:\n    fn merge(o: V) -> V:\n        V(n: self.n + o.n)\n\nfn join(a0: V, b: V) -> i64:\n    var a = a0\n    a = a.merge(b)\n    a.n\n")
+        expect(dpm_call_lines(ir).contains("V.merge(")).to_equal(true)
+
+    it "still extends an array receiver for a user-written array merge":
+        val calls = dpm_call_lines(dpm_emit("array_merge", "fn grow(ys: [i64]) -> i64:\n    var xs = [1, 2]\n    xs = xs.merge(ys)\n    xs.len()\n"))
+        expect(calls.contains("@rt_array_extend_i64")).to_equal(true)
+
+fn dpm_errors(src: text) -> text:
+    val ast = parse_full_frontend(src, "dpm_case.spl", "dpm_case.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("dpm_case.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for error in mir_lowering.errors: errors = errors + error.message + "\n"
+    errors
+
+describe "x = x + y on a record without __add__ keeps the previous lowering":
+    it "does not turn into an operator-overload refusal":
+        val errors = dpm_errors("class P:\n    n: i64\n\nfn bump(a0: P, b: P) -> i64:\n    var a = a0\n    a = a + b\n    a.n\n")
+        expect(errors.contains("operator overload")).to_equal(false)

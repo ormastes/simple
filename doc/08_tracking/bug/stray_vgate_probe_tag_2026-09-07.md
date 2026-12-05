@@ -59,3 +59,11 @@ which deletes cleanly. The same trap applies to a mistyped real release tag —
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 tag deletion requires origin admin action (protected ref); not a code fix.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Live check:**
+  - `git tag -l 'vgate-probe*'` -> `vgate-probe-004312`
+  - `git ls-remote --tags origin 'vgate-probe*'` -> `3e434e55404689e2c735b0c7c22900245e039ff8	refs/tags/vgate-probe-004312` (`fd22bf49c053e92e806422210939ebbbea9e2b7e	refs/tags/vgate-probe-004312^{}`)
+- **Status:** `blocked` (stray tag still exists on `origin`; deletion requires GitHub repo-admin ruleset bypass on `spipe-vcs-v3-version-tags` [21573658]).

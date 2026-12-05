@@ -1,0 +1,90 @@
+"""
+## Purpose and audience
+Executable specification of PERF-LOOKUP-001 (`duplicate_lookup`), the
+duplicate associative lookup lint, for compiler-tooling maintainers. Scope:
+a membership probe followed by a read of the same key, two reads of the same
+key, and the look-alikes that must stay silent (probe then write, a lookup
+after the receiver or key changed, a read after the probe's block closed).
+Out of scope: CLI level mapping and table registration.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/lint/duplicate_lookup_spec.spl`. Each
+scenario feeds a short source text to `check_duplicate_lookup` and asserts the
+finding count, and for positives the code and line.
+## Compatibility and limitations
+Line-based source pattern: receiver and key are compared as text. The
+receiver's type (an array `contains(v)` then `xs[v]` is a different key
+space), lookup effects and aliasing are unresolved, and the message says so.
+A probe and a read on the SAME line are not paired.
+## Verification guidance and troubleshooting
+A failure names one contract: a repeated lookup was missed, a probe-then-write
+or an invalidated pair fired, or the finding lost its code, line or the
+unresolved-facts note.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: duplicate-lookup
+
+use std.spec.*
+use compiler.semantics.lint.duplicate_lookup.{check_duplicate_lookup, duplicate_lookup_probe_names, duplicate_lookup_mutator_names}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+fn found_in(lines: [text]) -> i64:
+    check_duplicate_lookup(src(lines), "f.spl").len()
+
+describe "PERF-LOOKUP-001 duplicate lookup":
+
+    context "Reported shapes":
+        it "reports has(k) followed by d[k] inside the probe's branch":
+            # @req REQ-010
+            # @capture(statistics): finding count, code and line for the probe-then-read fixture
+            step("Feed the probe-then-index idiom")
+            val found = check_duplicate_lookup(src(["fn f(d: Dict<text, i64>, k: text) -> i64:", "    if d.has(k):", "        return d[k]", "    0"]), "f.spl")
+            expect(found.len()).to_equal(1)  # oracle: one second lookup
+            expect(found[0].code).to_equal("PERF-LOOKUP-001")  # oracle: the rule's pinned code
+            expect(found[0].line_num).to_equal(3)  # oracle: the read sits on the third line
+            expect(found[0].message.contains("unresolved")).to_equal(true)  # oracle: the source-pattern limits are stated
+            expect(found[0].hint.contains("d.get(k)")).to_equal(true)  # oracle: the fix names the single lookup
+            expect(found[0].hint.contains("dict_native_pitfalls")).to_equal(true)  # oracle: the native f64 .get() caveat is pointed to
+
+        it "reports each probe spelling followed by get(), and two get() reads":
+            # @req REQ-010
+            # @capture(statistics): finding count for the four probes and the double read
+            step("Feed contains_key, has_key and contains probes, a guard-return probe, and two gets")
+            val n = found_in(["fn f(self, m: Dict<text, i64>, k: text):", "    if m.contains_key(k):", "        val a = m.get(k)", "    if self.m.has_key(k):", "        val b = self.m.get(k)", "    if not m.contains(k):", "        return", "    val c = m[k]", "fn g(m: Dict<text, i64>, k: text):", "    val x = m.get(k)", "    tmp = 3", "    val y = m.get(k)"])
+            expect(n).to_equal(4)  # oracle: three probe-then-read pairs and one get-then-get pair
+            expect(duplicate_lookup_probe_names().len()).to_equal(4)  # oracle: four probe spellings
+            expect(duplicate_lookup_mutator_names().len()).to_equal(4)  # oracle: four mutating methods invalidate
+
+    context "Silent shapes":
+        it "stays silent on probe-then-write and on a first-and-only lookup":
+            # @req REQ-010
+            # @capture(statistics): finding count for the insert idiom
+            step("Feed the probe-then-insert idiom and a lone get")
+            val n = found_in(["fn f(d: Dict<text, i64>, k: text):", "    if not d.has(k):", "        d[k] = 0", "    val v = d.get(other)", "    val u = d.get(k3)", "    val w = d[k2] == 1"])
+            expect(n).to_equal(0)  # oracle: the write is not a second read, and the other keys differ
+
+        it "stays silent after the receiver is mutated or the key is re-bound":
+            # @req REQ-010
+            # @capture(statistics): finding count for the invalidated pairs
+            step("Feed probes separated from their read by insert, remove, set, clear, a write, a reassignment and a key change")
+            val n = found_in(["fn f(d: Dict<text, i64>, k: text):", "    if d.has(k):", "        d.insert(k, 1)", "        val a = d[k]", "    if d.has(k):", "        d = {{}}", "        val b = d[k]", "    if d.has(k):", "        d[j] = 2", "        val c = d.get(k)", "    if d.has(k):", "        k = next(k)", "        val e = d[k]", "    if d.has(k):", "        var d = load()", "        val g = d[k]"])
+            expect(n).to_equal(0)  # oracle: each read may see different contents than its probe
+
+        it "stays silent once the probe's block has closed and across functions":
+            # @req REQ-010
+            # @capture(statistics): finding count across a dedent and a new function
+            step("Feed a probe inside a nested branch and a read after the branch, then a read in another function")
+            val n = found_in(["fn f(d: Dict<text, i64>, k: text, flag: bool):", "    if flag:", "        val p = d.has(k)", "    val q = d[k]", "fn g(d: Dict<text, i64>, k: text):", "    val r = d[k]"])
+            expect(n).to_equal(0)  # oracle: the probe's block closed before the read
+
+        it "stays silent on lookups in strings, comments, field chains and unclosed calls":
+            # @req REQ-010
+            # @capture(statistics): finding count for the non-code fixture
+            step("Feed probes and reads that are not real code lookups")
+            val n = found_in(["fn f(d: Dict<text, i64>, k: text):", "    print \"d.has(k) d[k]\"", "    # d.has(k)", "    val a = d[k]", "    if d.has(k):", "        val z = d[", "        val b = x.d[k]", "    val c = (", "        d.has(", "    val e = .has(k)"])
+            expect(n).to_equal(0)  # oracle: none of these is a probe followed by a same-key read

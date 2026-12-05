@@ -29,3 +29,10 @@ Re-inspected on release/1.0.0 @ 1980cba75de (Windows host):
   and executed Mach-O Stage-4 projection evidence (macOS-only). Status line
   above remains accurate; this note records that the COFF/Mach-O emission
   and pure-Simple-linker spec coverage have since landed in source.
+
+## 2026-11-29 macOS arm64 verification (`work/p3-mac-bugs-20261129`)
+
+- Executed on macOS arm64:
+  - `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl` via `_work_overlay_root`: passed **3/3 examples, 0 failures** (`SPEC FILE VERDICT: outcome=OK declared>=3 executed=3 passed=3 failed=0`), covering COFF `.text$` GC, Mach-O `-dead_strip` + `retained_symbols` wiring, and `objtaker_section_dead_strip_eligible`.
+  - Added and executed `sh test/01_unit/compiler/linker/macho_subsections_dead_strip_darwin_test.shs` with Apple `clang -Wl,-dead_strip` on an arm64 `.subsections_via_symbols` Mach-O alias fixture: `nm` confirmed `_compat_alias_dead` and `_nonexistent_missing_target` were stripped while binary ran `rc=0`.
+- Status updated to `fix-implemented-verification-pending` in BugDB shard (native-Windows C stub-body link/run still Windows-host-only).

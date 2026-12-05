@@ -4,7 +4,7 @@
 # task_gen in cli_passthrough.spl.
 
 use std.spec.{describe, it, expect}
-use app.mcp.cli_passthrough (_cli_args_for_name, _effective_cli_timeout_s)
+use app.mcp.cli_passthrough (_cli_args_for_name, _effective_cli_timeout_s, _cli_unsafe_field)
 
 describe "cli_passthrough: feature_gen":
     it "does not append a name arg when name is provided":
@@ -16,8 +16,8 @@ describe "cli_passthrough: feature_gen":
 
     it "builds empty args list for feature_gen with no props":
         step("Verify: builds empty args list for feature_gen with no props")
-        val args = _append_cli_args_for_name("", "{}", "simple_feature_gen")
-        expect(args).to_equal("")
+        val args = _cli_args_for_name("", "{}", "simple_feature_gen")
+        expect(args).to_equal([])
 
 describe "cli_passthrough: task_gen":
     it "does not append a name arg when name is provided":
@@ -28,14 +28,14 @@ describe "cli_passthrough: task_gen":
 
     it "builds empty args list for task_gen with no props":
         step("Verify: builds empty args list for task_gen with no props")
-        val args = _append_cli_args_for_name("", "{}", "simple_task_gen")
-        expect(args).to_equal("")
+        val args = _cli_args_for_name("", "{}", "simple_task_gen")
+        expect(args).to_equal([])
 
 describe "cli_passthrough: spec_gen still passes path":
     it "appends path value positionally for spec_gen":
         step("Verify: appends path value positionally for spec_gen")
-        val args = _cli_args_for_name("", "{\"path\":\"src/foo/bar.spl\"}", "simple_spec_gen")
-        expect(args.contains("src/foo/bar.spl")).to_equal(true)
+        val args = _cli_args_for_name("", "{\"path\":\"src/app/mcp/cli_passthrough.spl\"}", "simple_spec_gen")
+        expect(args.contains("src/app/mcp/cli_passthrough.spl")).to_equal(true)
 
 describe "cli_passthrough: simple_test timeout handling":
     it "keeps outer timeout above requested per-test timeout":
@@ -48,16 +48,36 @@ describe "cli_passthrough: simple_test timeout handling":
 
     it "ignores nonnumeric simple_test timeout values":
         step("Verify: ignores nonnumeric simple_test timeout values")
-        val cmd = _cli_args_for_name("timeout 120 bin/simple test", "{\"timeout\":\"60;rm -rf /\",\"path\":\"test/unit/foo.spl\"}", "simple_test")
-        expect(cmd).to_contain("test/unit/foo.spl")
-        expect(cmd).to_contain("--timeout 60")
-        expect(cmd.contains("60;rm")).to_equal(false)
+        val argv = _cli_args_for_name("test", "{\"timeout\":\"60;rm -rf /\",\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\"}", "simple_test")
+        expect(argv).to_equal(["test", "test/01_unit/app/mcp/cli_passthrough_spec.spl", "--timeout", "60"])
 
     it "preserves numeric simple_test timeout values":
         step("Verify: preserves numeric simple_test timeout values")
-        val cmd = _append_cli_args_for_name("timeout 270 bin/simple test", "{\"timeout\":\"240\",\"path\":\"test/unit/foo.spl\"}", "simple_test")
-        expect(cmd).to_contain("--timeout 240")
+        val argv = _cli_args_for_name("test", "{\"timeout\":\"240\",\"path\":\"test/01_unit/app/mcp/cli_passthrough_spec.spl\"}", "simple_test")
+        expect(argv).to_equal(["test", "test/01_unit/app/mcp/cli_passthrough_spec.spl", "--timeout", "240"])
 
     it "ignores oversized simple_test timeout values":
         val body = "{\"timeout\":\"999999999999999999999999999999999999999999\"}"
         expect(_effective_cli_timeout_s("simple_test", body, 120)).to_equal(120)
+
+describe "cli_passthrough shell injection":
+    it "keeps client values as literal argv elements without shell quoting":
+        val argv = _cli_args_for_name("check", "{\"path\":\"a.spl; touch pwned\"}", "simple_check")
+        expect(argv).to_equal(["check", "a.spl; touch pwned"])
+
+    it "refuses option-looking values, including inside a files list":
+        expect(_cli_unsafe_field("{\"path\":\"--output=/etc/x\"}")).to_equal("path")
+        expect(_cli_unsafe_field("{\"files\":\"a.spl -o b\"}")).to_equal("files")
+        expect(_cli_unsafe_field("{\"path\":\"src/a.spl\"}")).to_equal("")
+
+    it "allows a leading dash in flag values such as --filter":
+        expect(_cli_unsafe_field("{\"filter\":\"-slow\"}")).to_equal("")
+
+describe "cli_passthrough: simple_duplicate_check":
+    it "forwards path and typed options cleanly":
+        val argv = _cli_args_for_name(
+            "duplicate-check",
+            "{\"path\":\"src/app\",\"mode\":\"token\",\"format\":\"json\",\"min_lines\":\"5\",\"min_tokens\":\"20\",\"no_default_excludes\":true,\"no_cache\":true}",
+            "simple_duplicate_check"
+        )
+        expect(argv).to_equal(["duplicate-check", "src/app", "--mode", "token", "--format", "json", "--min-lines", "5", "--min-tokens", "20", "--no-default-excludes", "--no-cache"])

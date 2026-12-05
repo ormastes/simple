@@ -1,0 +1,252 @@
+"""Tail, alias, access and numeric contracts for the tile DSL, as plain data."""
+
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+
+pub val TILE_ACCESS_READ: i64 = 1
+pub val TILE_ACCESS_WRITE: i64 = 2
+pub val TILE_ACCESS_READ_WRITE: i64 = 3
+
+pub val TILE_NUMERIC_STANDARD: i64 = 1
+pub val TILE_NUMERIC_STRICT: i64 = 2
+pub val TILE_NUMERIC_APPROXIMATE: i64 = 3
+
+# The numeric contract of one operation. `accuracy` names the accepted
+# approximation and is required (only) for the approximate policy.
+# reason: plain value data carrier of enum discriminator and accuracy tag for tile numeric contracts
+# @allow(primitive_api)
+pub struct TileNumericPolicy:
+    kind: i64
+    accuracy: text
+
+# One axis of a tiled domain: `total` elements cut into tiles of `tile`.
+# reason: plain integer pair representing domain element total and tile stride
+# @allow(primitive_api)
+pub struct TileTailRule:
+    total: i64
+    tile: i64
+
+# A half-open element range `[start, end)` of one allocation.
+# reason: plain integer range `[start, end)` on allocation handle with access bitmask
+# @allow(primitive_api)
+pub struct TileSpan:
+    allocation: i64
+    start: i64
+    end: i64
+    access: i64
+
+# reason: validates non-negative total and positive tile stride predicates on TileTailRule
+# @allow(primitive_api)
+pub fn tile_tail_rule_valid(rule: TileTailRule) -> bool:
+    rule.total >= 0 and rule.tile > 0
+
+# Number of valid elements owned by tile `index`; 0 outside the tile grid.
+# reason: computes bounded element count (0..tile) for dimensionless tile index
+# @allow(primitive_api)
+pub fn tile_tail_valid_extent(rule: TileTailRule, index: i64) -> i64:
+    if not tile_tail_rule_valid(rule) or rule.total == 0 or index < 0:
+        return 0
+    # Compare against the last tile index so `index * tile` cannot overflow.
+    if index > (rule.total - 1) / rule.tile:
+        return 0
+    val remaining = rule.total - index * rule.tile
+    if remaining < rule.tile:
+        return remaining
+    rule.tile
+
+# True when tile `index` owns element `lane` (a position inside the tile).
+# reason: bounds predicate testing whether integer lane index falls inside tile extent
+# @allow(primitive_api)
+pub fn tile_tail_owns(rule: TileTailRule, index: i64, lane: i64) -> bool:
+    lane >= 0 and lane < tile_tail_valid_extent(rule, index)
+
+# reason: range-invariant predicate checking non-negative non-inverted TileSpan
+# @allow(primitive_api)
+pub fn tile_span_valid(span: TileSpan) -> bool:
+    span.start >= 0 and span.end >= span.start
+
+# reason: interval overlap predicate between two TileSpans
+# @allow(primitive_api)
+pub fn tile_spans_overlap(a: TileSpan, b: TileSpan) -> bool:
+    a.allocation == b.allocation and a.start < a.end and b.start < b.end and a.start < b.end and b.start < a.end
+
+# The output must be writable and must not overlap any input.
+pub fn tile_alias_validate(output: TileSpan, inputs: [TileSpan]) -> ProcessingIrValidation:
+    if not tile_span_valid(output):
+        return ProcessingIrValidation(valid: false, reason: "tile-alias-invalid-span")
+    if output.access != TILE_ACCESS_WRITE and output.access != TILE_ACCESS_READ_WRITE:
+        return ProcessingIrValidation(valid: false, reason: "tile-alias-output-not-writable")
+    for input in inputs:
+        if not tile_span_valid(input):
+            return ProcessingIrValidation(valid: false, reason: "tile-alias-invalid-span")
+        if tile_spans_overlap(output, input):
+            return ProcessingIrValidation(valid: false, reason: "tile-alias-output-overlaps-input")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+pub fn tile_numeric_policy_validate(policy: TileNumericPolicy) -> ProcessingIrValidation:
+    if policy.kind != TILE_NUMERIC_STANDARD and policy.kind != TILE_NUMERIC_STRICT and policy.kind != TILE_NUMERIC_APPROXIMATE:
+        return ProcessingIrValidation(valid: false, reason: "tile-numeric-unknown-policy")
+    if policy.kind == TILE_NUMERIC_APPROXIMATE and policy.accuracy == "":
+        return ProcessingIrValidation(valid: false, reason: "tile-numeric-approximate-needs-accuracy")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn tile_numeric_rank(kind: i64) -> i64:
+    if kind == TILE_NUMERIC_STRICT:
+        return 3
+    if kind == TILE_NUMERIC_STANDARD:
+        return 2
+    1
+
+# True when `offered` meets `required`; a backend may only strengthen a policy.
+# reason: boolean policy-refinement predicate comparing offered vs required TileNumericPolicy
+# @allow(primitive_api)
+pub fn tile_numeric_policy_satisfies(offered: TileNumericPolicy, required: TileNumericPolicy) -> bool:
+    if not tile_numeric_policy_validate(offered).valid or not tile_numeric_policy_validate(required).valid:
+        return false
+    if required.kind == TILE_NUMERIC_APPROXIMATE and offered.kind == TILE_NUMERIC_APPROXIMATE:
+        return offered.accuracy == required.accuracy
+    tile_numeric_rank(offered.kind) >= tile_numeric_rank(required.kind)
+
+pub val TILE_ARTIFACT_MANIFEST_VERSION: i64 = 1
+
+# Maps one generated operation or output line back to its Simple source span.
+# reason: plain data carrier for source-map entries inside TileArtifactManifest
+# @allow(primitive_api)
+pub struct TileArtifactSpanEntry:
+    generated_op: text
+    generated_line: i64
+    source_file: text
+    source_line: i64
+    source_column: i64
+
+# Artifact manifest binding a compiled tile artifact to its source digest,
+# producer identity, pinned dependency lock, and source span map (TL2-E).
+# reason: plain data carrier for manifest schema version i64 alongside text digests and span entries
+# @allow(primitive_api)
+pub struct TileArtifactManifest:
+    version: i64
+    source_digest: text
+    semantic_key: text
+    producer: text
+    producer_lock: text
+    target: text
+    span_map: [TileArtifactSpanEntry]
+
+pub fn tile_artifact_manifest_validate(manifest: TileArtifactManifest) -> ProcessingIrValidation:
+    if manifest.version != TILE_ARTIFACT_MANIFEST_VERSION:
+        return ProcessingIrValidation(valid: false, reason: "tile-manifest-version-mismatch")
+    if manifest.source_digest == "":
+        return ProcessingIrValidation(valid: false, reason: "tile-manifest-missing-source-digest")
+    if manifest.producer == "":
+        return ProcessingIrValidation(valid: false, reason: "tile-manifest-missing-producer")
+    if manifest.producer_lock == "":
+        return ProcessingIrValidation(valid: false, reason: "tile-manifest-missing-lock")
+    for entry in manifest.span_map:
+        if entry.generated_op == "" or entry.source_file == "":
+            return ProcessingIrValidation(valid: false, reason: "tile-manifest-invalid-span-entry")
+        if entry.generated_line < 0 or entry.source_line < 0 or entry.source_column < 0:
+            return ProcessingIrValidation(valid: false, reason: "tile-manifest-invalid-span-coords")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+# reason: boolean source-digest binding predicate on TileArtifactManifest
+# @allow(primitive_api)
+pub fn tile_artifact_manifest_binds_source(manifest: TileArtifactManifest, expected_source_digest: text) -> bool:
+    expected_source_digest != "" and
+        tile_artifact_manifest_validate(manifest).valid and
+        manifest.source_digest == expected_source_digest
+
+fn _manifest_span_to_sdn(entry: TileArtifactSpanEntry) -> SdnValue:
+    var d: Dict<text, SdnValue> = {}
+    d["generated_op"] = SdnValue.String(entry.generated_op)
+    d["generated_line"] = SdnValue.Int(entry.generated_line)
+    d["source_file"] = SdnValue.String(entry.source_file)
+    d["source_line"] = SdnValue.Int(entry.source_line)
+    d["source_column"] = SdnValue.Int(entry.source_column)
+    SdnValue.Dict(d)
+
+pub fn tile_artifact_manifest_to_sdn(manifest: TileArtifactManifest) -> Result<text, text>:
+    """Serialize a validated TileArtifactManifest into canonical SDN."""
+    val validation = tile_artifact_manifest_validate(manifest)
+    if not validation.valid:
+        return Err(validation.reason)
+    var spans: [SdnValue] = []
+    for entry in manifest.span_map:
+        spans.push(_manifest_span_to_sdn(entry))
+    var root: Dict<text, SdnValue> = {}
+    root["version"] = SdnValue.Int(manifest.version)
+    root["source_digest"] = SdnValue.String(manifest.source_digest)
+    root["semantic_key"] = SdnValue.String(manifest.semantic_key)
+    root["producer"] = SdnValue.String(manifest.producer)
+    root["producer_lock"] = SdnValue.String(manifest.producer_lock)
+    root["target"] = SdnValue.String(manifest.target)
+    root["span_map"] = SdnValue.Array(spans)
+    Ok(sdn_encode_canonical(SdnValue.Dict(root)))
+
+fn _sdn_req_str(node: SdnValue, key: text) -> Result<text, text>:
+    match node.get(key):
+        case Some(v):
+            match v.as_str():
+                case Some(s): Ok(s)
+                case None: Err("tile-manifest-sdn-invalid-string:" + key)
+        case None:
+            Err("tile-manifest-sdn-missing-field:" + key)
+
+fn _sdn_req_i64(node: SdnValue, key: text) -> Result<i64, text>:
+    match node.get(key):
+        case Some(v):
+            match v.as_i64():
+                case Some(n): Ok(n)
+                case None: Err("tile-manifest-sdn-invalid-int:" + key)
+        case None:
+            Err("tile-manifest-sdn-missing-field:" + key)
+
+fn _manifest_span_from_sdn(node: SdnValue) -> Result<TileArtifactSpanEntry, text>:
+    if not node.is_dict():
+        return Err("tile-manifest-sdn-span-not-dict")
+    val generated_op = _sdn_req_str(node, "generated_op")?
+    val generated_line = _sdn_req_i64(node, "generated_line")?
+    val source_file = _sdn_req_str(node, "source_file")?
+    val source_line = _sdn_req_i64(node, "source_line")?
+    val source_column = _sdn_req_i64(node, "source_column")?
+    Ok(TileArtifactSpanEntry(
+        generated_op: generated_op,
+        generated_line: generated_line,
+        source_file: source_file,
+        source_line: source_line,
+        source_column: source_column))
+
+pub fn tile_artifact_manifest_from_sdn(sdn_source: text) -> Result<TileArtifactManifest, text>:
+    """Parse and validate a TileArtifactManifest from canonical SDN."""
+    val root = parse(sdn_source)?
+    if not root.is_dict():
+        return Err("tile-manifest-sdn-root-not-dict")
+    val version = _sdn_req_i64(root, "version")?
+    val source_digest = _sdn_req_str(root, "source_digest")?
+    val semantic_key = _sdn_req_str(root, "semantic_key")?
+    val producer = _sdn_req_str(root, "producer")?
+    val producer_lock = _sdn_req_str(root, "producer_lock")?
+    val target = _sdn_req_str(root, "target")?
+    val span_items = match root.get("span_map"):
+        case Some(v):
+            match v.as_array():
+                case Some(arr): arr
+                case None: return Err("tile-manifest-sdn-invalid-span-map")
+        case None:
+            return Err("tile-manifest-sdn-missing-field:span_map")
+    var span_map: [TileArtifactSpanEntry] = []
+    for item in span_items:
+        span_map.push(_manifest_span_from_sdn(item)?)
+    val manifest = TileArtifactManifest(
+        version: version,
+        source_digest: source_digest,
+        semantic_key: semantic_key,
+        producer: producer,
+        producer_lock: producer_lock,
+        target: target,
+        span_map: span_map)
+    val validation = tile_artifact_manifest_validate(manifest)
+    if not validation.valid:
+        return Err(validation.reason)
+    Ok(manifest)

@@ -50,7 +50,9 @@ pub(crate) fn reject_callable_for_enum_param(value: &Value, ty: Option<&Type>, e
         },
         _ => return None,
     };
-    if matches!(enum_name.as_str(), "Option" | "Result") || !enums.contains_key(enum_name) {
+    let enum_known = enums.contains_key(enum_name)
+        || crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(enum_name));
+    if matches!(enum_name.as_str(), "Option" | "Result") || !enum_known {
         return None;
     }
     Some(format!(
@@ -337,6 +339,45 @@ pub(crate) fn present_value_as_bool_arg(value: &Value, ty: Option<&Type>) -> Opt
 /// native-build of the self-hosted compiler took a whole lane to place. Every
 /// binder call site holds the `FunctionDef`, so the name is free; the caller
 /// chain is populated only under `SIMPLE_DEBUG_FIELD_ACCESS=1`.
+/// Implicit `T -> T?` at the call boundary, SCALAR payloads only: a plain
+/// non-nil scalar bound to a scalar `T?` parameter becomes `Some(value)`. The pure-Simple MIR lowering does the
+/// same (`mir_lowering_stmts.spl` Optional arm -> `ensure_option_handle`) and
+/// `-> T?` returns are already Some-wrapped (`function_exec.rs`). Without it,
+/// `param?` on a scalar `T?` saw a raw scalar and failed with "? operator requires Result or
+/// Option type" while `match param: case Some(x)` accepted it.
+/// `nil` stays nil (the interpreter's None) and `any?` is left untouched,
+/// matching the return-side rule. `?` itself stays strict on non-Options.
+/// Bug: doc/08_tracking/bug/gzip_header_parse_optional_arg_question_op_2026-11-28.md
+pub(crate) fn wrap_plain_into_optional_param(value: Value, ty: Option<&Type>) -> Value {
+    let Some(Type::Optional(inner)) = ty else {
+        return value;
+    };
+    // Scalar payloads only, exactly MIR's `scalar_payload` gate
+    // (mir_lowering_stmts.spl Optional arm): a heap `T?` (array, text, record)
+    // is natively the same raw nullable pointer as `T`, and library code uses
+    // it directly (`for b in member` on a `[u8]?` field), so wrapping it here
+    // would diverge from native. `any?` is not scalar and stays untouched.
+    let scalar = matches!(
+        inner.as_ref(),
+        Type::Simple(name) if matches!(
+            name.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "uint" | "int" | "f32" | "f64" | "float" | "bool" | "char"
+        )
+    );
+    if !scalar {
+        return value;
+    }
+    match &value {
+        Value::Nil => value,
+        Value::Enum { enum_name, .. } if enum_name == "Option" => value,
+        _ => Value::Enum {
+            enum_name: "Option".to_string(),
+            variant: "Some".to_string(),
+            payload: Some(Box::new(value)),
+        },
+    }
+}
+
 pub(crate) fn name_callee(err: CompileError, func: &FunctionDef) -> CompileError {
     match err {
         CompileError::SemanticWithContext(mut e) => {
@@ -392,6 +433,53 @@ pub(crate) fn bind_args_with_injected(
     impl_methods: &ImplMethods,
     self_mode: SelfMode,
     injected: &HashMap<String, Value>,
+) -> Result<HashMap<String, Value>, CompileError> {
+    bind_args_impl(params, args, outer_env, functions, classes, enums, impl_methods, self_mode, injected, None)
+}
+
+/// `bind_args`, also returning the caller place of each argument for the
+/// post-call `mut` write-back. Each argument is evaluated exactly once, in
+/// source order, and its place is resolved at that same moment (see
+/// `evaluate_argument_with_place`).
+#[allow(clippy::too_many_arguments)] // reason: mirrors bind_args
+pub(crate) fn bind_args_with_places(
+    params: &[Parameter],
+    args: &[Argument],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    self_mode: SelfMode,
+) -> Result<(HashMap<String, Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
+    let mut places = Vec::with_capacity(args.len());
+    let bound = bind_args_impl(
+        params,
+        args,
+        outer_env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        self_mode,
+        &EMPTY_INJECTED,
+        Some(&mut places),
+    )?;
+    Ok((bound, places))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_args_impl(
+    params: &[Parameter],
+    args: &[Argument],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    self_mode: SelfMode,
+    injected: &HashMap<String, Value>,
+    mut places: Option<&mut Vec<Option<crate::interpreter::place::Place>>>,
 ) -> Result<HashMap<String, Value>, CompileError> {
     let params_to_bind: Vec<_> = params
         .iter()
@@ -470,7 +558,7 @@ pub(crate) fn bind_args_with_injected(
                 }
             }
         }
-        value
+        wrap_plain_into_optional_param(value, ty)
     };
 
     for arg in args {
@@ -478,6 +566,9 @@ pub(crate) fn bind_args_with_injected(
         if let Expr::Spread(inner) = &arg.value {
             // Evaluate the inner expression (should be variadic/array/tuple)
             let spread_val = evaluate_expr(inner, outer_env, functions, classes, enums, impl_methods)?;
+            if let Some(places) = places.as_deref_mut() {
+                places.push(None);
+            }
 
             // Extract values from spread
             let spread_values: Vec<Value> = match spread_val {
@@ -546,7 +637,21 @@ pub(crate) fn bind_args_with_injected(
             }
         } else {
             // Normal argument (not spread)
-            let val = evaluate_expr(&arg.value, outer_env, functions, classes, enums, impl_methods)?;
+            let val = match places.as_deref_mut() {
+                Some(places) => {
+                    let (val, place) = super::function_exec::evaluate_argument_with_place(
+                        &arg.value,
+                        outer_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
+                    places.push(place);
+                    val
+                }
+                None => evaluate_expr(&arg.value, outer_env, functions, classes, enums, impl_methods)?,
+            };
             // Automatically await Promise arguments
             let val = await_value(val)?;
 
@@ -848,7 +953,7 @@ pub(crate) fn bind_args_with_values_named(
                 }
             }
         }
-        value
+        wrap_plain_into_optional_param(value, ty)
     };
 
     let mut bound = HashMap::new();

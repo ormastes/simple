@@ -1,0 +1,138 @@
+"""Isolated BuildRunner data regions for per-run and per-profile artifact isolation (Wave 7, W8a)."""
+
+use std.common.crypto.sha256.{sha256_text}
+
+class TaskDataRegionV1:
+    run_id: text
+    profile_id: text
+    owner_token: text
+    attempt_id: i64
+    generation: i64
+    max_entries: i64
+    sealed: bool
+    closed: bool
+
+struct TaskRegionHandleV1:
+    run_id: text
+    profile_id: text
+    attempt_id: i64
+    generation: i64
+
+struct TaskRegionReceiptV1:
+    key: text
+    value_digest: text
+    validated: bool
+
+class TaskDataRegionStoreV1:
+    region: TaskDataRegionV1
+    entries: Dict<text, text>
+    entry_digests: Dict<text, text>
+    key_count: i64
+    rejected_count: i64
+
+fn _region_check_handle_v1(region: TaskDataRegionV1, handle: TaskRegionHandleV1) -> Result<bool, text>:
+    if region.closed:
+        return Err("region-closed")
+    if handle.run_id != region.run_id or handle.profile_id != region.profile_id:
+        return Err("cross-run-or-profile-leak-rejected")
+    if handle.attempt_id != region.attempt_id:
+        return Err("stale-attempt-rejected")
+    if handle.generation != region.generation:
+        return Err("stale-generation-rejected")
+    Ok(true)
+
+fn task_data_region_create_v1(
+    run_id: text, profile_id: text, owner_token: text,
+    attempt_id: i64, generation: i64, max_entries: i64
+) -> Result<TaskDataRegionStoreV1, text>:
+    if run_id == "" or profile_id == "" or owner_token == "" or attempt_id <= 0 or generation <= 0 or max_entries <= 0:
+        return Err("invalid-task-region-contract")
+    val reg = TaskDataRegionV1(
+        run_id: run_id,
+        profile_id: profile_id,
+        owner_token: owner_token,
+        attempt_id: attempt_id,
+        generation: generation,
+        max_entries: max_entries,
+        sealed: false,
+        closed: false
+    )
+    Ok(TaskDataRegionStoreV1(
+        region: reg,
+        entries: {},
+        entry_digests: {},
+        key_count: 0,
+        rejected_count: 0
+    ))
+
+fn task_data_region_handle_v1(store: TaskDataRegionStoreV1) -> TaskRegionHandleV1:
+    TaskRegionHandleV1(
+        run_id: store.region.run_id,
+        profile_id: store.region.profile_id,
+        attempt_id: store.region.attempt_id,
+        generation: store.region.generation
+    )
+
+fn task_data_region_put_v1(
+    store: TaskDataRegionStoreV1, handle: TaskRegionHandleV1,
+    owner_token: text, key: text, value: text, validated: bool
+) -> Result<TaskRegionReceiptV1, text>:
+    if owner_token != store.region.owner_token:
+        store.rejected_count = store.rejected_count + 1
+        return Err("owner-only-mutation-enforced")
+    if store.region.sealed:
+        store.rejected_count = store.rejected_count + 1
+        return Err("region-sealed")
+    val handle_ok = _region_check_handle_v1(store.region, handle)
+    if handle_ok.is_err():
+        store.rejected_count = store.rejected_count + 1
+        return Err(handle_ok.unwrap_err())
+    if not validated:
+        store.rejected_count = store.rejected_count + 1
+        return Err("unvalidated-output-rejected")
+    if key == "":
+        store.rejected_count = store.rejected_count + 1
+        return Err("empty-key-rejected")
+    if not store.entries.contains_key(key) and store.key_count >= store.region.max_entries:
+        store.rejected_count = store.rejected_count + 1
+        return Err("region-capacity-exhausted")
+    val digest = sha256_text("{key}\n{value}")
+    if not store.entries.contains_key(key):
+        store.key_count = store.key_count + 1
+    store.entries[key] = value
+    store.entry_digests[key] = digest
+    Ok(TaskRegionReceiptV1(key: key, value_digest: digest, validated: true))
+
+fn task_data_region_get_v1(
+    store: TaskDataRegionStoreV1, handle: TaskRegionHandleV1,
+    key: text, expected_digest: text
+) -> Result<text, text>:
+    _region_check_handle_v1(store.region, handle)?
+    if not store.entries.contains_key(key):
+        return Err("missing-region-entry")
+    val stored_digest = store.entry_digests[key]
+    if expected_digest != "" and stored_digest != expected_digest:
+        return Err("region-receipt-digest-mismatch")
+    Ok(store.entries[key])
+
+fn task_data_region_seal_v1(store: TaskDataRegionStoreV1, owner_token: text) -> Result<bool, text>:
+    if owner_token != store.region.owner_token:
+        return Err("owner-only-mutation-enforced")
+    if store.region.closed:
+        return Err("region-closed")
+    store.region.sealed = true
+    Ok(true)
+
+fn task_data_region_close_v1(store: TaskDataRegionStoreV1, owner_token: text) -> Result<bool, text>:
+    if owner_token != store.region.owner_token:
+        return Err("owner-only-mutation-enforced")
+    store.region.closed = true
+    store.entries = {}
+    store.entry_digests = {}
+    store.key_count = 0
+    Ok(true)
+
+export TaskDataRegionV1, TaskRegionHandleV1, TaskRegionReceiptV1, TaskDataRegionStoreV1
+export task_data_region_create_v1, task_data_region_handle_v1
+export task_data_region_put_v1, task_data_region_get_v1
+export task_data_region_seal_v1, task_data_region_close_v1

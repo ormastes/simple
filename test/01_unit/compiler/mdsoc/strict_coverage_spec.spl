@@ -1,0 +1,135 @@
+# Purpose and audience: executable specification for strict MDSOC+ managed-scope coverage, priority rules, and EADR checks.
+# @req REQ-DET-ARCH-ARCH-01 REQ-DET-ARCH-ARCH-02 REQ-DET-ARCH-ARCH-03 REQ-DET-ARCH-ARCH-04
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.mdsoc.types.layer_def.{LayerDef}
+use compiler.mdsoc.types.layer_direction.{LayerDirection}
+use compiler.mdsoc.layer_checker.{LayerChecker, check_numbered_layer_dep_strict}
+use compiler.mdsoc.strict_coverage.{
+    CoverageStatus, EdgeOrigin, StrictDependencyEdge, EadrException,
+    EadrRecord, StrictManagedScopePolicy, BaselineRatchetRequest,
+    check_strict_managed_scope, check_eadr_drift, check_baseline_ratchet
+}
+
+fn _sample_checker() -> LayerChecker:
+    val ldef = LayerDef.new(["driver", "semantics", "frontend", "common"], LayerDirection.UpperToLower)
+    var chk = LayerChecker.new(ldef)
+    chk.assign_module_layer("compiler.10.frontend.parser", "frontend")
+    chk.assign_module_layer("compiler.00.common.types", "common")
+    chk.assign_module_layer("plugins.backend_tla.adapter", "driver")
+    chk
+
+describe "Strict MDSOC+ managed coverage & priority rules (ARCH-01..ARCH-04)":
+    it "fails closed when a managed dependency endpoint is unassigned or numbered layer is unknown (ARCH-01)":
+        step("check edge with unassigned target endpoint")
+        val chk = _sample_checker()
+        val policy = StrictManagedScopePolicy("strict-core", false, 0, 10, [])
+        val edges = [StrictDependencyEdge("compiler.10.frontend.parser", "unassigned.helper", EdgeOrigin.DirectImport, true)]
+        val report = check_strict_managed_scope(chk, edges, policy)
+        expect(report.status.name()).to_equal("unknown_endpoint")
+        expect(report.status.is_green()).to_equal(false)
+        expect(report.unknown_endpoints).to_contain("unassigned.helper")
+
+        step("strict numbered layer checker rejects non-numbered dirs instead of silently returning nil")
+        val nv = check_numbered_layer_dep_strict("10.frontend", "arbitrary_unassigned")
+        expect(nv.is_some()).to_equal(true)
+
+    it "fails when a required rule selector is empty unless explicitly permitted (ARCH-02)":
+        step("empty edge list fails with EmptySelector when optional empty is disallowed")
+        val chk = _sample_checker()
+        val strict_policy = StrictManagedScopePolicy("strict-core", false, 0, 10, [])
+        val empty_rep = check_strict_managed_scope(chk, [], strict_policy)
+        expect(empty_rep.status.name()).to_equal("empty_selector")
+
+        step("explicitly optional empty scope permits NoViolation")
+        val opt_policy = StrictManagedScopePolicy("optional-scope", true, 0, 10, [])
+        val opt_rep = check_strict_managed_scope(chk, [], opt_policy)
+        expect(opt_rep.status.name()).to_equal("no_violation")
+
+    it "catches domain/SFFI/generated edges and enforces ARCH-BE-001, ARCH-OS-001, ARCH-HAL-001 (ARCH-03)":
+        step("report ExtractorMissing when a domain-generated edge lacks extractor attribution")
+        var chk = _sample_checker()
+        chk.assign_module_layer("os.drivers.nvme", "driver")
+        chk.assign_module_layer("os.services.audio", "driver")
+        chk.assign_module_layer("os.kernel.arch.arm64.entry", "common")
+        val policy = StrictManagedScopePolicy("strict-core", false, 0, 10, [])
+
+        val unattributed = [StrictDependencyEdge("compiler.10.frontend.parser", "compiler.00.common.types", EdgeOrigin.DomainGenerated, false)]
+        val r_missing = check_strict_managed_scope(chk, unattributed, policy)
+        expect(r_missing.status.name()).to_equal("extractor_missing")
+
+        step("reject frontend importing concrete provider via SFFI/domain edge (ARCH-BE-001)")
+        val fe_to_be = [StrictDependencyEdge("compiler.10.frontend.parser", "plugins.backend_tla.adapter", EdgeOrigin.SffiForeign, true)]
+        val r_be = check_strict_managed_scope(chk, fe_to_be, policy)
+        expect(r_be.status.name()).to_equal("violations_found")
+        expect(r_be.violations[0].rule_id).to_equal("ARCH-BE-001")
+
+        step("reject compiler pulling src/os (ARCH-OS-001) and non-HAL direct arch import (ARCH-HAL-001)")
+        val os_and_hal = [
+            StrictDependencyEdge("compiler.00.common.types", "os.drivers.nvme", EdgeOrigin.DirectImport, true),
+            StrictDependencyEdge("os.services.audio", "os.kernel.arch.arm64.entry", EdgeOrigin.DirectImport, true)
+        ]
+        val r_os = check_strict_managed_scope(chk, os_and_hal, policy)
+        expect(r_os.status.name()).to_equal("violations_found")
+        expect(r_os.violations.len()).to_be_greater_than(1)
+
+    it "blocks expired exceptions, baseline expansion, and detects EADR structural drift (ARCH-04)":
+        step("expired exception no longer suppresses ARCH-BE-001")
+        val chk = _sample_checker()
+        val expired = EadrException("EXC-1", "ARCH-BE-001", "compiler.10.frontend", "plugins.backend_tla", "owner", "temp", 5)
+        val policy = StrictManagedScopePolicy("strict-core", false, 0, 10, [expired])
+        val edges = [StrictDependencyEdge("compiler.10.frontend.parser", "plugins.backend_tla.adapter", EdgeOrigin.DirectImport, true)]
+        val rep = check_strict_managed_scope(chk, edges, policy)
+        expect(rep.status.name()).to_equal("violations_found")
+        expect(rep.expired_exceptions.len()).to_equal(1)
+        expect(rep.baseline_expanded).to_equal(true)
+
+        step("detect EADR structural fingerprint drift")
+        val a1 = EadrRecord("ADR-BACKEND-001", "compiler.backend", "frontend_isolated", ["ARCH-BE-001"], ["abi"], "fp-1")
+        val a2 = EadrRecord("ADR-BACKEND-001", "compiler.backend", "frontend_isolated", ["ARCH-BE-001"], ["abi"], "fp-2")
+        expect(check_eadr_drift(a1, a2)).to_equal(true)
+
+    it "enforces ARCH-04 baseline ratchet when observed count exceeds frozen baseline":
+        step("pass when observed count is below or equal to frozen baseline")
+        val below_req = BaselineRatchetRequest(
+            gate_name: "no_direct_rt_frozen_baseline",
+            frozen_baseline: 12,
+            observed_count: 10,
+            source_scope: "src/app"
+        )
+        val r_below = check_baseline_ratchet(below_req)
+        expect(r_below.status.name()).to_equal("no_violation")
+        expect(r_below.status.is_green()).to_equal(true)
+        expect(r_below.violations.len()).to_equal(0)
+        expect(r_below.baseline_expanded).to_equal(false)
+
+        val equal_req = BaselineRatchetRequest("no_direct_rt_frozen_baseline", 12, 12, "src/app")
+        val r_equal = check_baseline_ratchet(equal_req)
+        expect(r_equal.status.name()).to_equal("no_violation")
+        expect(r_equal.status.is_green()).to_equal(true)
+
+        step("fail with ARCH-RATCHET-001 when observed count exceeds frozen baseline")
+        val exceeded_req = BaselineRatchetRequest(
+            gate_name: "no_direct_rt_frozen_baseline",
+            frozen_baseline: 12,
+            observed_count: 13,
+            source_scope: "src/app"
+        )
+        val r_exceeded = check_baseline_ratchet(exceeded_req)
+        expect(r_exceeded.status.name()).to_equal("violations_found")
+        expect(r_exceeded.status.is_green()).to_equal(false)
+        expect(r_exceeded.baseline_expanded).to_equal(true)
+        expect(r_exceeded.violations.len()).to_equal(1)
+        expect(r_exceeded.violations[0].rule_id).to_equal("ARCH-RATCHET-001")
+        expect(r_exceeded.violations[0].from_module).to_equal("src/app")
+        expect(r_exceeded.violations[0].to_module).to_equal("no_direct_rt_frozen_baseline")
+        expect(r_exceeded.violations[0].reason).to_contain("13")
+        expect(r_exceeded.violations[0].reason).to_contain("12")
+
+        step("fail closed when frozen baseline is negative")
+        val neg_req = BaselineRatchetRequest("no_direct_rt_frozen_baseline", -1, 0, "src/app")
+        val r_neg = check_baseline_ratchet(neg_req)
+        expect(r_neg.status.name()).to_equal("violations_found")
+        expect(r_neg.violations[0].rule_id).to_equal("ARCH-RATCHET-001")

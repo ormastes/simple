@@ -1,0 +1,78 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SosixOperationId, SOSIX_OPERATION_COMPLETED}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket, ProcessingObservation}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_ring_sosix.{ProcessingVulkanSosixScan}
+
+describe "SOSIX observation of a leased Vulkan scan":
+    it "matches the provider-owned slot and publishes its physically retired output once":
+        expect(vulkan_init()).to_equal(true)
+        val device = vulkan_get_device()
+        val capability = SosixCapabilityRef(slot: 8, generation: 21)
+        val owner = ProcessingVulkanSosixScan.open(capability, 17).unwrap()
+        expect(owner.prepare(device).unwrap()).to_equal(true)
+        val filter = processing_ir_db_filter_u32([3u32, 0u32, 2u32, 3u32, 5u32], 2u32, 3u32)
+        val ticket = owner.submit(filter).unwrap()
+        expect(ticket.api_id).to_equal(SOSIX_ID_PROCESSING_EXECUTE)
+        expect(ticket.operation.slot).to_equal(17u32)
+        val wrong_api = ProcessingTicket(binding: ticket.binding, operation: ticket.operation, api_id: 1)
+        expect(owner.observe(wrong_api).unwrap_err()).to_equal("processing-ticket-mismatch")
+        val wrong_slot = ProcessingTicket(binding: ticket.binding,
+            operation: SosixOperationId(slot: 18, generation: ticket.operation.generation), api_id: ticket.api_id)
+        expect(owner.observe(wrong_slot).unwrap_err()).to_equal("processing-ticket-mismatch")
+        expect(owner.take_result(ticket).unwrap_err()).to_equal("vulkan-sosix-scan-result-unavailable")
+        var complete = false
+        var attempts = 0
+        while not complete and attempts < 200000:
+            match owner.observe(ticket).unwrap():
+                case ProcessingObservation.Terminal(value):
+                    expect(value.completion.terminal_state).to_equal(SOSIX_OPERATION_COMPLETED)
+                    expect(value.completion.transferred).to_equal(24u64)
+                    complete = true
+                case ProcessingObservation.Pending: pass
+                case _: fail("known scan completion became unknown")
+            attempts = attempts + 1
+        expect(complete).to_equal(true)
+        expect(owner.take_result(ticket).unwrap().row_ids).to_equal([0, 2, 3])
+        expect(owner.take_result(ticket).unwrap_err()).to_equal("processing-ticket-mismatch")
+        val abandoned = owner.submit(filter).unwrap()
+        expect(abandoned.operation.generation).to_equal(ticket.operation.generation + 1u32)
+        expect(owner.shutdown()).to_equal(true)
+        match owner.observe(abandoned).unwrap():
+            case ProcessingObservation.Unknown: expect(owner.take_result(abandoned).is_err()).to_equal(true)
+            case _: fail("quiescence synthesized a terminal completion")
+        val reopened = ProcessingVulkanSosixScan.open(capability, 17).unwrap()
+        expect(reopened.prepare(device).unwrap()).to_equal(true)
+        val fresh = reopened.submit(filter).unwrap()
+        expect(fresh.operation.generation).to_equal(ticket.operation.generation)
+        expect(reopened.observe(ticket).unwrap_err()).to_equal("processing-ticket-mismatch")
+        expect(reopened.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
+
+    it "rejects a live foreign provider ticket with the same SOSIX session, slot and generation":
+        # @req PX-04 PX-05 PX-07
+        expect(vulkan_init()).to_equal(true)
+        val capability = SosixCapabilityRef(slot: 3, generation: 7)
+        val filter = processing_ir_db_filter_u32([0u32, 2u32, 2u32], 2u32, 2u32)
+        val cpu = ProcessingSosixExecutor.open(capability, ProcessingBackendProfile.CpuReference, 1).unwrap()
+        val cpu_plan = cpu.prepare(ProcessingCpuOperation.FilterU32(filter)).unwrap()
+        val cpu_ticket = cpu.submit(cpu_plan).unwrap()
+        val vk = ProcessingVulkanSosixScan.open(capability, 1).unwrap()
+        expect(vk.prepare(vulkan_get_device()).unwrap()).to_equal(true)
+        val vk_ticket = vk.submit(filter).unwrap()
+        expect(cpu_ticket.operation.slot).to_equal(vk_ticket.operation.slot)
+        expect(cpu_ticket.operation.generation).to_equal(vk_ticket.operation.generation)
+        expect(cpu_ticket.binding.provider_generation == vk_ticket.binding.provider_generation).to_equal(false)
+        expect(vk.observe(cpu_ticket).unwrap_err()).to_equal("processing-ticket-mismatch")
+        expect(cpu.take_result(vk_ticket).unwrap_err()).to_equal("processing-ticket-mismatch")
+        expect(cpu.take_result(cpu_ticket).is_ok()).to_equal(true)
+        expect(cpu.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+        expect(vk.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)

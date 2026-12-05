@@ -1,13 +1,83 @@
-# @tag:in-development
-# TODO #434 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/08_tracking/todo/coverage_wave2_found_bugs_2026-11-02.md
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# TODO #434 - verify Option-returning nil-safe pruning and published template pruning.
 use std.spec.*
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.hir.hir_function_selection_v1.{hir_prune_published_templates_v1,
+    hir_prune_published_templates_checked_v1}
 
-describe "hir_function_selection_v1.spl:55 non-optional nil check":
-    context "bug":
-        it "returns an Option or an explicit error instead of a nil module from hir_prune_published_templates_v1":
-            fail("TODO #434: returns an Option or an explicit error instead of a nil module from hir_prune_published_templates_v1 is not implemented")
-        it "prunes published templates from a module that has them":
-            fail("TODO #434: prunes published templates from a module that has them is not implemented")
-        it "keeps a module without published templates intact":
-            fail("TODO #434: keeps a module without published templates intact is not implemented")
+fn nil_guard_fn(id: i64, name: text, type_params: [HirTypeParam],
+        is_generic_template: bool = false) -> HirFunction:
+    HirFunction(symbol: SymbolId(id: id), name: name,
+        type_params: type_params, params: [],
+        return_type: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+        body: HirBlock(stmts: [], has: false,
+            value: HirExpr(kind: HirExprKind.NilLit, has_type_: false,
+                type_: nil, span: Span.empty()), span: Span.empty()),
+        effects: [], visibility: Visibility.Public, is_async: false,
+        is_static: false, is_public: true, is_method: false, is_mutable: false,
+        is_const: false, is_extern: false, func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: Span.empty(),
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: is_generic_template)
+
+fn nil_guard_tp(id: i64) -> HirTypeParam:
+    HirTypeParam(symbol: SymbolId(id: id), name: "T", bounds: [],
+        has_default: false, default: nil, span: Span.empty())
+
+fn nil_guard_module(functions: [HirFunction]) -> HirModule:
+    var by_symbol: Dict<SymbolId, HirFunction> = {}
+    for function in functions:
+        by_symbol[function.symbol] = function
+    HirModule(name: "sel_nil", path: "sel_nil.spl", imports: [],
+        exports: [], domain_blocks: [], symbols: SymbolTable.new(),
+        functions: by_symbol, gpu_function_targets: {},
+        gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {},
+        bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
+        aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [],
+        types: [], extend_enums: [])
+
+fn nil_guard_has_named(module: HirModule, name: text) -> bool:
+    for symbol in module.functions.keys():
+        if module.functions[symbol] != nil and module.functions[symbol].name == name:
+            return true
+    false
+
+describe "hir_function_selection_v1.spl:55 nil-safe pruning contract":
+    it "returns None instead of a nil module from hir_prune_published_templates_checked_v1":
+        val res = hir_prune_published_templates_checked_v1(nil, ["gen"], [])
+        expect(res.?).to_equal(false)
+
+    it "prunes published templates from a module that has them":
+        val published = nil_guard_fn(1, "gen", [nil_guard_tp(10)])
+        val unresolved = nil_guard_fn(2, "pending", [nil_guard_tp(11)])
+        val plain = nil_guard_fn(3, "plain", [])
+        val m = nil_guard_module([published, unresolved, plain])
+
+        val checked = hir_prune_published_templates_checked_v1(Some(m), ["gen", "pending"], ["pending"])
+        expect(checked.?).to_equal(true)
+        val out = checked!
+        expect(nil_guard_has_named(out, "gen")).to_equal(false)
+        expect(nil_guard_has_named(out, "pending")).to_equal(true)
+        expect(nil_guard_has_named(out, "plain")).to_equal(true)
+        expect(out.functions.keys().len()).to_equal(2)
+
+    it "keeps a module without published templates intact":
+        val unused = nil_guard_fn(4, "unused", [nil_guard_tp(12)])
+        val plain = nil_guard_fn(5, "plain", [])
+        val m = nil_guard_module([unused, plain])
+
+        val out_empty = hir_prune_published_templates_v1(m, [], ["unused"])
+        expect(out_empty.functions.keys().len()).to_equal(2)
+        expect(nil_guard_has_named(out_empty, "unused")).to_equal(true)
+        expect(nil_guard_has_named(out_empty, "plain")).to_equal(true)
+
+        val out_unmatched = hir_prune_published_templates_v1(m, ["other"], [])
+        expect(out_unmatched.functions.keys().len()).to_equal(2)
+        expect(nil_guard_has_named(out_unmatched, "unused")).to_equal(true)
+        expect(nil_guard_has_named(out_unmatched, "plain")).to_equal(true)

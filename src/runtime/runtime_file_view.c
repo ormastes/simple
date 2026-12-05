@@ -72,16 +72,46 @@ static int valid_read_bounds(uint64_t offset, uint64_t length) {
         offset + length <= (uint64_t)INT64_MAX;
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+int64_t spl_file_view_array_bytes_basis_ptr_default(SplArray *array) {
+    (void)array;
+    return 0;
+}
+#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")
+#elif defined(__ELF__)
+extern int64_t rt_array_bytes_basis_ptr(SplArray *array) __attribute__((weak));
+#endif
+
 static int64_t bytes_array(const uint8_t *bytes, uint64_t length) {
     if (length > INT64_MAX) return 3;
+    if (length > 0 && !bytes) return 3;
     /* A [u8] must use the packed array ABI. Tagged i64 slots turn each
      * bounded read into eight times as much live storage. */
     SplArray *array = rt_byte_array_new_len(length);
     if (!array) return 3;
-    for (uint64_t i = 0; i < length; ++i) {
-        if (!rt_array_set(array, (int64_t)i, (int64_t)bytes[i] << 3)) {
-            rt_array_free(array);
-            return 3;
+    if (length > 0) {
+#if defined(__ELF__)
+        if (rt_array_bytes_basis_ptr) {
+            int64_t ptr = rt_array_bytes_basis_ptr(array);
+            if (ptr != 0) {
+                memcpy((void *)(uintptr_t)ptr, bytes, (size_t)length);
+                return (int64_t)(uintptr_t)array;
+            }
+        }
+#elif (defined(_MSC_VER) && !defined(__clang__)) || defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+        {
+            int64_t ptr = rt_array_bytes_basis_ptr(array);
+            if (ptr != 0) {
+                memcpy((void *)(uintptr_t)ptr, bytes, (size_t)length);
+                return (int64_t)(uintptr_t)array;
+            }
+        }
+#endif
+        for (uint64_t i = 0; i < length; ++i) {
+            if (!rt_array_set(array, (int64_t)i, (int64_t)bytes[i] << 3)) {
+                rt_array_free(array);
+                return 3;
+            }
         }
     }
     return (int64_t)(uintptr_t)array;

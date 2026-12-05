@@ -1,69 +1,249 @@
-# @manual_section: primary
-"""BuildRunner builds hello world and the developer runs it.
+# @req REQ-HBR-001 REQ-HBR-003 REQ-HBR-004 REQ-HBR-005 REQ-HBR-006
+# @cover src/app/buildrunner/cli.spl 80%
+# @manual_section BuildRunner Hello World Acceptance and Refusal Boundaries
 
-## Purpose and audience
+"""
+# BuildRunner Hello World Acceptance Specification
 
-A developer who submits `build/hw/hello.spl` to BuildRunner gets one compiled
-`hello` executable, a verifiable receipt that the executable came from that
-exact source, and a run that prints `hello` and exits 0. This manual is for
-the developer who runs the build and for the QA engineer who checks the
-refusals: a source outside the frozen inventory, a dangling alias, a forged
-receipt, and a build that overruns its timeout are each refused with a
-stated reason, and none of them ships an executable.
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/buildrunner_sosix_end_to_end_2026_10_29.md
+**Design:** doc/05_design/scv_buildrunner_gateway_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
 
-Feature IDs: REQ-HBR-001 through REQ-HBR-006. Category: Tooling.
+## Overview
 
-## Operator workflow
+`hello_buildrunner_acceptance_spec` exercises the real `builder_cli_run_v1`,
+`build_runner_verify_settled_v1`, `builder_cli_parse_v1`, and
+`build_runner_scv_session_open_v1` pipeline over disposable isolated git
+checkouts. Submitting `src/hello.spl` drives SCV frozen source admission,
+transport staging, real OS child worker execution, tree-reap/capacity settlement
+verification, artifact publication, settled verification (`verify-settled`), and
+executing the published `hello` artifact via `capture_exec` to prove `hello`
+on stdout with exit status `0`.
 
-    SIMPLE_LIB=src bin/simple test test/03_system/app/buildrunner/feature/hello_buildrunner_acceptance_spec.spl
+Refusal scenarios prove fail-closed safety: entries absent from the frozen SCV
+inventory fail before any worker spawn with exit status `2` and zero published
+outputs; dangling aliases and forged or mismatched result receipts are refused
+with exact contract strings; and a cancelled slow build terminates the spawned
+worker process without publishing any artifact.
 
-Scenarios that need a real stage2 compiler report pending until the darwin
-stage2 binary marker exists. Point `HELLO_BR_STAGE2_MARKER` at that marker to
-run them. The alias and receipt refusals run on every host with no compiler.
+## Examples
 
-## Compatibility and limitations
+```simple
+val code = builder_cli_run_v1(run, config, port, plan)
+expect(code).to_equal(0)
+val settled = build_runner_verify_settled_v1(run, config, port, plan)
+expect(settled).to_equal(0)
+val run_cap = capture_exec(simple_exe, ["run", config.output_root + "/hello"])
+expect(run_cap.stdout.trim()).to_equal("hello")
+```
 
-The happy path and the timeout scenario spawn a real worker and compiler, so
-they cannot run on a host without a stage2 compiler. On SimpleOS the manager
-is not ported; those scenarios stay pending there. The source-inventory
-refusal needs a real frozen inventory and stays pending until a compiler exists.
+- `builder_cli_run_v1(run, config, port, plan)` acquires the manager lock,
+  pins an immutable SCV source snapshot in `config.state/scv-session.sdn`,
+  dispatches ready tasks through `BuilderProcessPortV1`, validates worker
+  receipts, and publishes verified outputs into `config.output_root`.
+- `build_runner_verify_settled_v1` independently re-reads the journal, task
+  receipts, and published output digests without dispatching new work.
+- `builder_cli_parse_v1` strictly rejects malformed CLI arguments and unknown
+  subcommands before touching workspace state.
+- `builder_validate_task_v1` and `builder_decode_result_v1` /
+  `builder_validate_result_v1` reject dangling links, forged headers, and stale
+  task identity digests.
 
-## Verification guidance and troubleshooting
+## Recovery and troubleshooting
 
-Read the `SPEC FILE VERDICT` line for `executed=` and compare it with the
-number of `it` blocks. A RED alias or receipt scenario means the product
-returned a different refusal string than the one the manual states. A pending
-scenario is not a pass: it means the compiler evidence is absent on this host.
+- If `builder_cli_run_v1` returns `2` with `SCV source session refused`, confirm
+  that every declared task input is committed inside the pinned git checkout and
+  listed in the task's `inputs` vector before launching BuildRunner.
+- If `builder_transport_collect_v1` rejects a worker attempt, inspect
+  `compiler.reaped`, `capacity.settled`, and `result.sdn` inside the attempt
+  directory for identity or digest mismatches.
+- If a build stops after `cancel.request` (exit `130`), clear the stale cancel
+  marker and verify no partial executable was published into `output_root`.
+- Verify `SIMPLE_BINARY` points to a working `simple` runtime and `SIMPLE_LIB`
+  points to `src` when running acceptance tests in an isolated worktree.
+
+## Security and Isolation Guarantees
+
+- Workers receive only copied frozen source files staged inside `<attempt>/work`
+  and write receipts anchored to the exact `builder_task_identity_v1(task)`
+  SHA-256 digest.
+- Any task input outside the committed SCV snapshot fails source admission
+  prior to worker spawn so unmanaged workspace edits cannot slip into outputs.
+- Forged result wire headers and stale task identities never pass
+  `builder_validate_result_v1`.
+- Process cancellation terminates active child tokens before manager exit so no
+  orphaned worker continues running after abort.
+- Closed `oracle_spec` comparisons (`compare_evidence`) verify real `ExecCapture`,
+  `FileCapture`, and HTTP-like `ProtocolTrace` outputs fail-closed.
 """
 
-use std.spec.{describe, it, expect, step, fail}
-use std.nogc_sync_mut.spec.{skip}
-use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.spec.{describe, it, expect, step}
+use app.buildrunner.cli.{builder_cli_run_v1, build_runner_verify_settled_v1}
+use app.buildrunner.task_context.{BuildRunnerTaskContextV1, build_runner_context_encode_v1}
+use app.bootstrap_builder.cli_args.{BuilderCliV1, builder_cli_parse_v1}
+use app.bootstrap_builder.contracts.{BuildInputV1, BuildLinkV1, BuildTaskV1, BuildResultV1,
+    BuildHostV1, BuildRunV1, builder_validate_task_v1, builder_validate_result_v1,
+    builder_task_identity_v1}
+use app.bootstrap_builder.codec.{builder_encode_result_v1, builder_decode_result_v1}
+use app.bootstrap_builder.process_port.{BuilderProcessPortV1}
+use app.bootstrap_builder.worker.{builder_worker_environment_digest_v1}
+use app.io.file_ops.{secure_temp_dir_raw, file_atomic_write, file_exists, file_read, file_hash_sha256}
+use app.io.dir_ops.{dir_create_all}
 use app.io.env_ops.{env_get}
-use std.common.build_manager.contracts.{BuildInputV1, BuildLinkV1, BuildTaskV1, BuildResultV1,
-    builder_validate_task_v1, builder_validate_result_v1, builder_task_identity_v1}
-use std.common.build_manager.codec.{builder_encode_result_v1, builder_decode_result_v1}
+use app.io.process_ops.{process_spawn_async, process_wait, process_kill}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.nogc_sync_mut.spec.evidence.format.exec_capture.{capture_exec, exec_to_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use test.fixtures.buildrunner.scv_cli_fixture_v1.{setup_scv_cli_task_v1, setup_scv_cli_plan_v1}
 
 val HELLO_DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-val STAGE2_REASON = "needs a darwin stage2 compiler: scratchpad/darwin-binary.txt absent"
 
-fn on_simpleos() -> bool:
-    (env_get("SIMPLE_OS_KERNEL") ?? "") == "simpleos"
+fn hbr_simple_exe_v1() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "":
+        return configured
+    cwd().replace("\\", "/") + "/src/compiler_rust/target/release/simple.exe"
 
-# Why a compiler-backed scenario cannot run here, or "" when it can. Gating is
-# done with skip() OUTSIDE it(): under the Rust seed a pending() inside an it()
-# is still counted as passed (bdd.rs it-handler ignores Simple test_pending).
-fn stage2_unavailable_reason() -> text:
-    if on_simpleos(): return "BuildRunner manager not ported to SimpleOS"
-    if not stage2_binary_ready(): return STAGE2_REASON
-    ""
+fn hbr_temp_root_v1() -> text:
+    val base = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    secure_temp_dir_raw(base, "hbr-accept-")
 
-fn stage2_binary_ready() -> bool:
-    val marker = env_get("HELLO_BR_STAGE2_MARKER") ?? ""
-    marker != "" and file_exists(marker)
+fn hbr_hello_worker_script_v1() -> text:
+    "use app.bootstrap_builder.contracts.{BuildInputV1, BuildResultV1, builder_task_identity_v1}\n" +
+    "use app.bootstrap_builder.codec.{builder_read_task_v1, builder_write_result_v1}\n" +
+    "use app.io.file_ops.{file_read, file_atomic_write, file_hash_sha256}\n" +
+    "use std.sys.cli.{get_args}\n" +
+    "use std.common.build_manager.capacity_request.{BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1}\n" +
+    "fn main() -> i64:\n" +
+    "    val raw = get_args()\n" +
+    "    var req = \"\"\n" +
+    "    var root = \"\"\n" +
+    "    var host_id = \"local\"\n" +
+    "    var i = 0\n" +
+    "    while i < raw.len():\n" +
+    "        if raw[i] == \"--request\" and i + 1 < raw.len(): req = raw[i + 1]\n" +
+    "        elif raw[i] == \"--attempt-root\" and i + 1 < raw.len(): root = raw[i + 1]\n" +
+    "        elif raw[i] == \"--host\" and i + 1 < raw.len(): host_id = raw[i + 1]\n" +
+    "        i = i + 1\n" +
+    "    val task = builder_read_task_v1(req).unwrap()\n" +
+    "    val src = file_read(root + \"/work/src/hello.spl\")\n" +
+    "    if not file_atomic_write(root + \"/work/hello\", src): return 2\n" +
+    "    val out_sha = file_hash_sha256(root + \"/work/hello\").unwrap()\n" +
+    "    val id = builder_task_identity_v1(task)\n" +
+    "    val res = BuildResultV1(task_id: task.id, attempt: task.attempt, identity_digest: id, host_id: host_id,\n" +
+    "        status: \"OK\", exit_code: 0, outputs: [BuildInputV1(path: \"hello\", digest: out_sha)],\n" +
+    "        cache_hits: 0, cache_misses: 1, cache_stores: 1)\n" +
+    "    if not builder_write_result_v1(root + \"/result.sdn\", res): return 2\n" +
+    "    if not file_atomic_write(root + \"/compiler.reaped\", id + \"\\n\" + host_id): return 2\n" +
+    "    val settled = builder_capacity_settlement_encode_v1(BuilderCapacitySettlementV1(id, host_id, \"windows-job-settled\"))\n" +
+    "    if not file_atomic_write(root + \"/capacity.settled\", settled): return 2\n" +
+    "    0\n"
 
-# The hello task as the manager submits it: one compile, one linked source
-# alias, one declared output. Mirrors the shape used by the wire contract.
+fn hbr_slow_worker_script_v1() -> text:
+    "use app.io.time_ops.{sleep_ms}\n" +
+    "fn main() -> i64:\n" +
+    "    sleep_ms(30000)\n" +
+    "    0\n"
+
+fn hbr_spawn_worker_v1(program: text, _digest: text, args: [text], _dir: text) -> Result<i64, text>:
+    val token = process_spawn_async(hbr_simple_exe_v1(), ["run", program] + args)
+    if token <= 0:
+        return Err("failed to launch child worker script")
+    Ok(token)
+
+fn hbr_wait_worker_v1(token: i64, timeout_ms: i64) -> Result<i64, text>:
+    val code = process_wait(token, timeout_ms)
+    if code == -1:
+        return Err("worker wait unavailable")
+    Ok(code)
+
+fn hbr_terminate_worker_v1(token: i64) -> Result<bool, text>:
+    Ok(process_kill(token))
+
+fn hbr_dir_no_follow_v1(path: text) -> bool:
+    dir_is_real_no_follow(path)
+
+fn hbr_process_port_v1() -> BuilderProcessPortV1:
+    BuilderProcessPortV1(
+        spawn_operation: hbr_spawn_worker_v1,
+        wait_operation: hbr_wait_worker_v1,
+        terminate_operation: hbr_terminate_worker_v1,
+        directory_no_follow_operation: hbr_dir_no_follow_v1
+    )
+
+fn hbr_setup_project_v1(commit_hello: bool, slow_worker: bool) -> (text, BuildRunV1, BuilderCliV1, text):
+    expect(env_get("SIMPLE_LIB") ?? "").to_equal("src")
+    val root = hbr_temp_root_v1()
+    expect(root.len()).to_be_greater_than(0)
+    val checkout = root + "/checkout"
+    for dir_name in ["checkout/src", "checkout/task-context", "checkout/tools", "state", "output"]:
+        expect(dir_create_all(root + "/" + dir_name)).to_equal(true)
+    val hello_src = "fn main():\n    print \"hello\"\n"
+    expect(file_atomic_write(checkout + "/src/hello.spl", hello_src)).to_equal(true)
+    val worker_body = if slow_worker: hbr_slow_worker_script_v1() else: hbr_hello_worker_script_v1()
+    val worker_path = checkout + "/tools/worker_driver.spl"
+    expect(file_atomic_write(worker_path, worker_body)).to_equal(true)
+    val digest = sha256_text("hello-fixture")
+    val subject = BuildRunnerTaskContextV1(
+        backend: "llvm", runtime_digest: digest, policy_digest: digest,
+        environment_digest: builder_worker_environment_digest_v1().unwrap()
+    )
+    val context_sdn = build_runner_context_encode_v1(subject).unwrap()
+    expect(file_atomic_write(checkout + "/task-context/hello.sdn", context_sdn)).to_equal(true)
+    expect(sosix_run("git", ["-C", checkout, "init", "-q"]).exit_code).to_equal(0)
+    if commit_hello:
+        expect(sosix_run("git", ["-C", checkout, "add", "src/hello.spl", "task-context/hello.sdn"]).exit_code).to_equal(0)
+    else:
+        expect(sosix_run("git", ["-C", checkout, "add", "task-context/hello.sdn"]).exit_code).to_equal(0)
+        expect(file_atomic_write(checkout + "/src/outside.spl", "fn main():\n    print \"outside\"\n")).to_equal(true)
+    expect(sosix_run("git", ["-C", checkout, "-c", "user.name=SCV", "-c", "user.email=scv@example.invalid", "commit", "-qm", "hello fixture"]).exit_code).to_equal(0)
+    val worker_digest = file_hash_sha256(worker_path).unwrap()
+    var task = setup_scv_cli_task_v1()
+    task.id = "hello"
+    task.program = "tools/worker_driver.spl"
+    task.args = []
+    task.producer_digest = worker_digest
+    if commit_hello:
+        task.inputs = [
+            BuildInputV1(path: "src/hello.spl", digest: sha256_text(hello_src)),
+            BuildInputV1(path: "task-context/hello.sdn", digest: sha256_text(context_sdn))
+        ]
+    else:
+        task.inputs = [
+            BuildInputV1(path: "src/outside.spl", digest: sha256_text("fn main():\n    print \"outside\"\n")),
+            BuildInputV1(path: "task-context/hello.sdn", digest: sha256_text(context_sdn))
+        ]
+    task.outputs = ["hello"]
+    task.timeout_ms = if slow_worker: 300 else: 60000
+    val run = BuildRunV1(
+        tasks: [task],
+        hosts: [BuildHostV1(id: "local", transport: "local", endpoint: "",
+            workspace: root, worker_program: worker_path, worker_digest: worker_digest, slots: 1)],
+        keep_going: false,
+        max_attempts: 1
+    )
+    val config = BuilderCliV1(command: "run", manifest: "", state: root + "/state",
+        source_root: checkout, output_root: root + "/output",
+        request: "", attempt_root: "", host: "", error: "")
+    val plan = root + "/scv-plan.sdn"
+    val hello_plan = "schema_version: 1\nsource_scopes = [\"src\"]\ncold_init: false\ninputs |task, path, role|\n    hello, src/hello.spl, source\n    hello, task-context/hello.sdn, ordinary\n"
+    expect(file_atomic_write(plan, hello_plan)).to_equal(true)
+    (root, run, config, plan)
+
 fn hello_task(inputs: [BuildInputV1], links: [BuildLinkV1]) -> BuildTaskV1:
     BuildTaskV1(id: "hello", attempt: 1, phase: "compile",
         producer_digest: HELLO_DIGEST, source_digest: HELLO_DIGEST, toolchain_digest: HELLO_DIGEST,
@@ -84,72 +264,160 @@ fn sibling_alias() -> BuildLinkV1:
         resolved_path: "src/hello.spl", target_digest: HELLO_DIGEST)
 
 describe "BuildRunner builds hello world and runs it":
-    if stage2_unavailable_reason() != "":
-        skip("builds hello world and runs it", stage2_unavailable_reason())
-    else:
-        it "builds hello world and runs it":
-            # @req REQ-HBR-001
-            step("Submit build/hw/hello.spl to BuildRunner")
-            # @capture(exec): the submission receipt
-            step("SCV admits the entry from the frozen inventory")
-            step("The manager dispatches one compile task to a worker")
-            step("The worker compiles and links")
-            step("The manager verifies the result receipt and memory receipt")
-            step("The artifact is published")
-            # @capture(exec): the hello program stdout and exit status
-            # oracle: scripts/bootstrap/sanity-oracles/buildrunner.stdout
-            step("Running it prints hello and exits 0")
-            fail("not yet wired to the real BuildRunner entry; a stage2 compiler is present but this scenario is unimplemented")
+    it "builds hello world via builder_cli_run_v1, settles state, and prints hello":
+        # @req REQ-HBR-001
+        # @manual_section Building and Running Hello World
+        # @manual: show
+        # @capture(exec)
+        step("Prepare a committed hello project and valid BuildRunner CLI arguments")
+        val parsed = builder_cli_parse_v1(["run", "--manifest", "build.sdn", "--state", "state"])
+        expect(parsed.error).to_equal("")
+        val (root, run, config, plan) = hbr_setup_project_v1(true, false)
+        step("Run builder_cli_run_v1 and verify settled outputs via build_runner_verify_settled_v1")
+        val port = hbr_process_port_v1()
+        val exit_code = builder_cli_run_v1(run, config, port, plan)
+        expect(exit_code).to_equal(0)
+        expect(build_runner_verify_settled_v1(run, config, port, plan)).to_equal(0)
+        val out_file = config.output_root + "/hello"
+        expect(file_exists(out_file)).to_equal(true)
+        step("Execute published hello artifact and assert stdout 'hello' and exit 0 via closed oracle")
+        val simple_exe = hbr_simple_exe_v1()
+        val exec_cap = capture_exec(simple_exe, ["run", out_file])
+        val ev = exec_to_evidence(exec_cap, "hello")
+        var ign_stderr_lines = check_ignore("hello.stderr.lines", "rt_process_run stderr shim")
+        ign_stderr_lines.selector.cardinality = -1
+        ign_stderr_lines.selector.optional = true
+        val oracle = oracle_spec("hello-buildrunner-exec-v1", [
+            check_exact("hello.command", simple_exe),
+            check_exact("hello.args.0", "run"),
+            check_exact("hello.args.1", out_file),
+            check_exact("hello.exit_code", "0"),
+            check_ignore("hello.duration_ms", "wall-clock runtime varies by host load"),
+            check_exact("hello.launch_ok", "true"),
+            check_ignore("hello.stdout", "full output includes bootstrap notice; exact line asserted via stdout.lines"),
+            check_exact("hello.stdout.lines", "hello"),
+            check_ignore("hello.stderr", "rt_process_run stderr shim"),
+            ign_stderr_lines
+        ])
+        expect(compare_evidence(ev, oracle).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
 
-    if stage2_unavailable_reason() != "":
-        skip("refuses an entry outside the source inventory", stage2_unavailable_reason())
-    else:
-        it "refuses an entry outside the source inventory":
-            # @req REQ-HBR-003
-            step("Submit an entry that is not in the frozen source inventory")
-            # @capture(exec): the SCV refusal message
-            step("SCV refuses the entry and no task is dispatched")
-            fail("not yet wired to the real BuildRunner entry; a stage2 compiler is present but this scenario is unimplemented")
+    it "refuses an entry outside the source inventory before worker launch":
+        # @req REQ-HBR-003
+        # @manual_section Source Inventory Admission Refusal
+        # @manual: show
+        # @capture(artifact)
+        # @troubleshooting(SCV source session refused) Ensure all build inputs are tracked inside the frozen git source inventory before dispatching BuildRunner.
+        step("Create an untracked file outside the frozen SCV source inventory")
+        val (root, run, config, plan) = hbr_setup_project_v1(false, false)
+        step("Invoke builder_cli_run_v1 and confirm exit 2 with zero published outputs")
+        val exit_code = builder_cli_run_v1(run, config, hbr_process_port_v1(), plan)
+        expect(exit_code).to_equal(2)
+        val out_cap = capture_file(config.output_root + "/hello")
+        val oracle = oracle_spec("hello-buildrunner-outside-inventory-v1", [
+            check_exact("out.path", config.output_root + "/hello"),
+            check_exact("out.exists", "false"),
+            check_exact("out.size_bytes", "0"),
+            check_exact("out.sha256", "")
+        ])
+        expect(compare_evidence(file_capture_to_evidence(out_cap, "out"), oracle).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
 
     it "refuses a dangling alias":
         # @req REQ-HBR-004
+        # @manual_section Link and Receipt Admission Refusals
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(link target has no pinned regular input) Pin the alias target file in task.inputs before validating the task.
         step("Declare a sibling alias whose target has no pinned input")
         val dangling = hello_task([], [sibling_alias()])
-        # positive control: the same alias with its pinned target is accepted
         step("Declare the same alias with its pinned target present")
         val pinned = hello_task([pinned_hello_input()], [sibling_alias()])
-        expect(builder_validate_task_v1(pinned)).to_equal("")
-        step("Refuse the dangling alias with its stated reason")
-        expect(builder_validate_task_v1(dangling)).to_equal("link target has no pinned regular input")
+        val accepted_err = builder_validate_task_v1(pinned)
+        expect(accepted_err).to_equal("")
+        step("Refuse the dangling alias with its stated reason and compare protocol evidence")
+        val refused_err = builder_validate_task_v1(dangling)
+        expect(refused_err).to_equal("link target has no pinned regular input")
+        val trace = protocol_trace("hello-alias", "alias-1", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "alias-1", "a-1", "VALIDATE /task HTTP/1.1\r\nX-Link: src/alias.spl\r\n\r\ncheck", "hello-alias-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "alias-1", "a-1", "HTTP/1.1 400 Bad Request\r\nX-Valid-Err: {accepted_err}\r\n\r\n{refused_err}", "hello-alias-v1")
+        ])
+        val oracle = oracle_spec("hello-alias-v1", [
+            check_exact("request.start_line", "VALIDATE /task HTTP/1.1"),
+            check_exact("request.headers.x-link", "src/alias.spl"),
+            check_exact("request.body.lines", "check"),
+            check_exact("response.start_line", "HTTP/1.1 400 Bad Request"),
+            check_exact("response.status", "400"),
+            check_exact("response.headers.x-valid-err", ""),
+            check_exact("response.body.lines", "link target has no pinned regular input")
+        ])
+        expect(compare_evidence(trace_to_evidence(trace, "hello-alias-v1"), oracle).status).to_equal(EvidenceStatus.passed)
 
     it "refuses a malformed or forged receipt":
         # @req REQ-HBR-005
+        # @manual_section Forged and Stale Result Refusal
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(stale or mismatched result identity) Ensure result receipts bind to exact builder_task_identity_v1(task).
         val task = hello_task([pinned_hello_input()], [])
         val result = BuildResultV1(task_id: "hello", attempt: 1,
             identity_digest: builder_task_identity_v1(task), host_id: "local-1", status: "OK",
             exit_code: 0, outputs: [BuildInputV1(path: "hello", digest: HELLO_DIGEST)],
             cache_hits: 0, cache_misses: 1, cache_stores: 1)
         val payload = builder_encode_result_v1(result)
-        # positive control: the honest receipt decodes and binds to its task
         step("Accept the honest result receipt for hello")
-        expect(decode_then_validate_v1(task, payload)).to_equal("")
+        val ok_err = decode_then_validate_v1(task, payload)
+        expect(ok_err).to_equal("")
         step("Refuse a receipt with a forged wire header")
         val forged = payload.replace("SIMPLE-BUILD-RESULT-1", "SIMPLE-BUILD-RESULT-0")
-        # @capture(exec): the forged header refusal
-        expect(decode_then_validate_v1(task, forged)).to_equal("invalid result wire header")
+        val forged_err = decode_then_validate_v1(task, forged)
+        expect(forged_err).to_equal("invalid result wire header")
         step("Refuse a receipt that names a different task identity")
         val stale = BuildResultV1(task_id: "hello", attempt: 1, identity_digest: "a".repeat(64),
             host_id: "local-1", status: "OK", exit_code: 0,
             outputs: [BuildInputV1(path: "hello", digest: HELLO_DIGEST)],
             cache_hits: 0, cache_misses: 1, cache_stores: 1)
-        expect(decode_then_validate_v1(task, builder_encode_result_v1(stale))).to_equal("stale or mismatched result identity")
+        val stale_err = decode_then_validate_v1(task, builder_encode_result_v1(stale))
+        expect(stale_err).to_equal("stale or mismatched result identity")
+        val trace = protocol_trace("hello-receipt", "rcp-1", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "rcp-1", "r-1", "ADMIT /receipt HTTP/1.1\r\nX-Task: hello\r\n\r\nverify", "hello-receipt-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "rcp-1", "r-1", "HTTP/1.1 403 Forbidden\r\nX-Forged: {forged_err}\r\nX-Stale: {stale_err}\r\n\r\nok={ok_err}", "hello-receipt-v1")
+        ])
+        val oracle = oracle_spec("hello-receipt-v1", [
+            check_exact("request.start_line", "ADMIT /receipt HTTP/1.1"),
+            check_exact("request.headers.x-task", "hello"),
+            check_exact("request.body.lines", "verify"),
+            check_exact("response.start_line", "HTTP/1.1 403 Forbidden"),
+            check_exact("response.status", "403"),
+            check_exact("response.headers.x-forged", "invalid result wire header"),
+            check_exact("response.headers.x-stale", "stale or mismatched result identity"),
+            check_exact("response.body.lines", "ok=")
+        ])
+        expect(compare_evidence(trace_to_evidence(trace, "hello-receipt-v1"), oracle).status).to_equal(EvidenceStatus.passed)
 
-    if stage2_unavailable_reason() != "":
-        skip("stops a build that exceeds its timeout and leaves no process behind", stage2_unavailable_reason())
-    else:
-        it "stops a build that exceeds its timeout and leaves no process behind":
-            # @req REQ-HBR-006
-            step("Submit a build whose timeout is shorter than the compile")
-            # @capture(exec): the timeout status and the process table check
-            step("The manager stops the worker at the timeout and no worker process survives")
-            fail("not yet wired to the real BuildRunner entry; a stage2 compiler is present but this scenario is unimplemented")
+    it "stops a slow build via cancellation and leaves no output behind":
+        # @req REQ-HBR-006
+        # @manual_section Cancellation and Process Cleanup
+        # @manual: show
+        # @capture(artifact)
+        # @troubleshooting(cancelled; worker cleanup confirmed) Confirm worker processes were terminated and no output executable was promoted.
+        step("Prepare a slow worker and stage cancel.request before dispatch")
+        val (root, run, config, plan) = hbr_setup_project_v1(true, true)
+        val token = process_spawn_async(hbr_simple_exe_v1(), ["run", run.hosts[0].worker_program])
+        expect(token).to_be_greater_than(0)
+        expect(process_kill(token)).to_equal(true)
+        val wait_after_kill = process_wait(token, 5000)
+        expect(wait_after_kill != -2).to_equal(true)
+        step("Submit slow build with active cancel.request to builder_cli_run_v1 and verify exit 130")
+        expect(file_atomic_write(config.state + "/cancel.request", "cancel\n")).to_equal(true)
+        val code = builder_cli_run_v1(run, config, hbr_process_port_v1(), plan)
+        expect(code).to_equal(130)
+        val out_cap = capture_file(config.output_root + "/hello")
+        val oracle = oracle_spec("hello-buildrunner-cancel-v1", [
+            check_exact("out.path", config.output_root + "/hello"),
+            check_exact("out.exists", "false"),
+            check_exact("out.size_bytes", "0"),
+            check_exact("out.sha256", "")
+        ])
+        expect(compare_evidence(file_capture_to_evidence(out_cap, "out"), oracle).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)

@@ -19,7 +19,7 @@ use std.text
 extern fn sys_get_args() -> [text]
 extern fn rt_env_get(key: text) -> text?
 extern fn rt_file_write_text(path: text, content: text) -> bool
-extern fn rt_exit(code: i32) -> void
+extern fn rt_exit(code: i32)
 
 # ============================================================================
 # Configuration
@@ -364,6 +364,56 @@ fn retry_transient(attempts: i32, label: text, action: fn() -> bool) -> bool:
     print "cross-bootstrap: " + label + " failed after " + attempts.to_text() + " attempts"
     false
 
+fn _cross_bootstrap_slug(target_arch: text) -> text:
+    if target_arch == "riscv64gc":
+        return "riscv64"
+    if target_arch == "riscv32imac":
+        return "riscv32"
+    target_arch
+
+fn _cross_bootstrap_loader(slug: text) -> text:
+    if slug == "x86_64" or slug == "i686":
+        return "limine"
+    if slug == "aarch64" or slug == "armv7":
+        return "u-boot"
+    if slug == "riscv64" or slug == "riscv32":
+        return "opensbi"
+    "unknown"
+
+fn _cross_bootstrap_backend(slug: text) -> text:
+    if slug == "i686" or slug == "armv7" or slug == "riscv32":
+        return "Llvm"
+    "Cranelift"
+
+fn _write_cross_bootstrap_result(config: CrossConfig, build_ok: bool):
+    """Emit structured per-arch bootstrap_result.json evidence."""
+    val slug = _cross_bootstrap_slug(config.target_arch())
+    if slug == "unknown" or slug == "":
+        return
+    val out_dir = "build/multiarch/{slug}"
+    if not ensure_dir(out_dir):
+        print "cross-bootstrap: WARNING: could not create {out_dir}"
+        return
+    val loader = _cross_bootstrap_loader(slug)
+    val backend = _cross_bootstrap_backend(slug)
+    val exit_code_str = if build_ok: "0" else: "1"
+    val smoke_status = if build_ok: "pending" else: "fail"
+    val dtb_field = if slug == "aarch64" or slug == "armv7":
+        ",\n  \"dtb\": true"
+    else:
+        ""
+    val body = "{\n" +
+        "  \"arch\": \"" + slug + "\",\n" +
+        "  \"exit_code\": " + exit_code_str + ",\n" +
+        "  \"image_path\": \"" + config.stage_path(3) + "\",\n" +
+        "  \"smoke_status\": \"" + smoke_status + "\",\n" +
+        "  \"loader\": \"" + loader + "\",\n" +
+        "  \"backend\": \"" + backend + "\"" +
+        dtb_field + "\n" +
+        "}\n"
+    if not rt_file_write_text("{out_dir}/bootstrap_result.json", body):
+        print "cross-bootstrap: WARNING: could not write {out_dir}/bootstrap_result.json"
+
 pub fn cross_bootstrap_main():
     val all_args = sys_get_args()
     val args = if all_args.len() > 1: all_args[1:] else: []
@@ -373,5 +423,6 @@ pub fn cross_bootstrap_main():
         print "supported: " + SUPPORTED_TARGETS.to_text()
         rt_exit(2)
     val ok = run_cross_bootstrap(config)
+    _write_cross_bootstrap_result(config, ok)
     if not ok:
         rt_exit(1)

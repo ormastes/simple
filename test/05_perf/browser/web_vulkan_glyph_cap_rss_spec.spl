@@ -1,0 +1,95 @@
+# @jit_spec_entry
+# @tag: perf, web, rendering, engine2d, vulkan, cuda_vulkan, gpu_offload, rss
+"""A text-heavy page must not cost one whole frame of host memory per glyph.
+
+The Vulkan font lane records at most `VULKAN_FONT_FRAME_GLYPH_CAP` (4096)
+glyphs into one pending frame command. A page with more glyphs than that used
+to have every text run past the cap REJECTED (`font-frame-glyph-cap-exceeded`)
+and redrawn by the host composite, which reads the destination back once per
+glyph; on Vulkan each of those reads downloads the whole framebuffer, and the
+seed JIT keeps every one. Measured before the fix at 1920x1440 (120 list
+rows, about 80 visible, 58 glyphs each): +22.5 MB per glyph, +1.3 GB per frame;
+the same page at 3840x2160 was killed at 12 GB
+(doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md).
+
+The lane now submits the pending frame command when the cap is reached and
+keeps recording on the device. This spec renders the 120-row list at 640x1440
+(the visible rows, not the width, decide the glyph count) on `vulkan` and
+`cuda_vulkan` and requires, on every steady frame, `device_readback`, 0 px
+against the software frame, and RSS growth below 32 frames per frame (the
+defect is 127; after the fix 6-8 on `vulkan`, 9-10 on `cuda_vulkan`).
+
+The interpreter never retained those frames, so the spec requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/web_vulkan_glyph_cap_rss_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val PAGE_W: i32 = 640
+val PAGE_H: i32 = 1440
+val LIST_ROWS: i64 = 120
+val STEADY_FRAMES: i64 = 3
+val MAX_FRAMES_OF_GROWTH_PER_FRAME: i64 = 32
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn list_page_html(rows: i64) -> text:
+    var out = "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+        "<h1 style=\"color:#1d4ed8\">Inbox</h1><ul>"
+    var i: i64 = 0
+    while i < rows:
+        val bg = if (i % 2) == 0: "#e0e7ff" else: "#ffffff"
+        out = out + "<li style=\"background:" + bg + "\">Row " + i.to_string() +
+            " alpha beta gamma delta, the quick brown fox jumps over item " + (i * 37).to_string() + "</li>"
+        i = i + 1
+    out + "</ul></body></html>"
+
+describe "Simple Web text-heavy page past the Vulkan frame glyph cap":
+    it "stays on the device with bounded host memory per frame":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val html = list_page_html(LIST_ROWS)
+        val frame_kb = (PAGE_W.to_i64() * PAGE_H.to_i64() * 4) / 1024
+        step("Software frame: the parity oracle")
+        val oracle = simple_web_render_html_to_readback_with_engine2d_backend(
+            html, PAGE_W, PAGE_H, "software")
+        expect(oracle.pixels.len()).to_equal(PAGE_W.to_i64() * PAGE_H.to_i64())
+        for lane in ["vulkan", "cuda_vulkan"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[glyph-cap-rss] {lane}: not exercised (probe not initialized)"
+            else:
+                step("{lane}: one first frame, then steady frames")
+                val first = simple_web_render_html_to_readback_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, lane)
+                val rss0 = _rss_kb()
+                var mismatches: i64 = 0
+                var non_device: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    val rb = simple_web_render_html_to_readback_with_engine2d_backend(
+                        html, PAGE_W, PAGE_H, lane)
+                    if rb.source != "device_readback":
+                        non_device = non_device + 1
+                    mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle.pixels)
+                    n = n + 1
+                val rss1 = _rss_kb()
+                val per_frame_kb = (rss1 - rss0) / STEADY_FRAMES
+                print "[glyph-cap-rss] {lane}: first_source={first.source} rss_kb_per_frame={per_frame_kb} frame_kb={frame_kb} frames_of_growth={per_frame_kb / frame_kb} mismatches={mismatches} non_device_frames={non_device}"
+                expect(rss0 > 0).to_equal(true)
+                expect(non_device).to_equal(0)
+                expect(mismatches).to_equal(0)
+                expect(per_frame_kb < MAX_FRAMES_OF_GROWTH_PER_FRAME * frame_kb).to_equal(true)

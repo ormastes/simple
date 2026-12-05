@@ -292,6 +292,76 @@ Simple uses two codegen backends:
 - LLVM: release/native-focused builds.
 - Cranelift: fast debug/dev path.
 
+## STile (Simple Tile)
+
+Formerly 'Simple Tile DSL'.
+The backend-independent tile-programming surface of Simple: ordinary `@simd`
+functions, calls, and named arguments over typed tensor views; no tile-specific
+keyword, no backend name in `.spl` source. Design:
+`doc/05_design/compiler/simple_tile_dsl_2026-11-29.md`; plan:
+`doc/03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md`.
+Terms (2026-11-30):
+
+- **STile tile** — one logical rectangle of an output (or operand) view that a
+  cooperative worker group owns during an iteration of a tile domain. Its
+  *nominal* extent is the configured tile shape; its *valid* extent is clipped to
+  the view (tails).
+- **Tile domain** — the compiler-recognized cooperative iteration space formed
+  by `for t in gpu.tiles(rows, cols, tile_rows, tile_cols)`. Not a scalar loop: one iteration is
+  executed by a worker group with uniform control flow, and the compiler owns
+  the mapping of tiles to groups.
+- **Fragment** — `Fragment<T>` in `std.gc_async_mut.gpu.tile`: a logical local
+  accumulator or value (`values: [T]`, `rows`, `cols`, `len()`), not a promise of
+  register residency. Built as a plain struct literal; there is no
+  `gpu.fragment<T>(shape, fill: ...)` constructor in source. MMA and epilogues
+  produce/consume fragments; a *store* writes only its valid extent.
+- **TileDomain** — the `gpu.tiles(rows, cols, tile_rows: 64, tile_cols: 64)`
+  value; `tile_count()` counts a tail as one clipped tile and is 0 for any
+  non-positive extent or tile size. Implements the *Tile domain* above.
+- **PipelineRange** — the `gpu.pipeline(start, end, step: 32, stages: 2)` value
+  (`PipelineRange`); `iterations()` is `ceil((end - start) / step)`, 0 for an
+  empty or non-advancing range. Its `stages` is the *Pipeline slot* count.
+- **PendingCopy** — the token for one asynchronous copy (`resource`, `slot`,
+  `generation`); a concrete *Pending operation*. Consume/drain enforcement
+  arrives with the pipeline verifier; the struct alone does not enforce it.
+- **Tile contracts** — plain-data tail, alias, access and numeric contracts in
+  `std.common.processing.tile_contracts`: `TileTailRule` (`total` cut into
+  `tile`-sized tiles; `tile_tail_valid_extent`, `tile_tail_owns`), `TileSpan`
+  (half-open `[start, end)` of one allocation with a `TILE_ACCESS_*` mode;
+  `tile_alias_validate` requires a writable output that overlaps no input) and
+  `TileNumericPolicy` (`TILE_NUMERIC_STANDARD|STRICT|APPROXIMATE`; approximate
+  requires an `accuracy`; `tile_numeric_policy_satisfies` lets a backend only
+  strengthen a policy).
+- **One intent, target decides** — `@simd` is a single data-parallel intent
+  (owner decision 2026-11-30, design §2.2): inside a `gpu.tiles` domain it has
+  cooperative GPU (SIMT) semantics, elsewhere CPU SIMD vectorization. Same
+  annotation; the iteration domain resolves it.
+- **Arrow update** — `acc->mma(...)` means exactly `acc = acc.mma(...)`. The
+  seed accepts it on a value-returning method but silently drops the result
+  (no diagnostic): `doc/08_tracking/bug/arrow_update_seed_silent_noop_2026-12-01.md`.
+- **Pending operation** — a typed handle for device work that has been issued
+  but whose completion/visibility is not yet established (async copy, MMA in
+  flight). It lives under one submitted operation and never becomes a host
+  completion handle.
+- **Pipeline slot** — one rotating buffer stage of `gpu.pipeline(range, step,
+  stages: n)`. A slot is *ready* after its copy completes, *held* while a
+  consumer reads it, and may be reused only after consumer completion; the
+  canonical verifier rejects read-before-ready and stale-slot reuse.
+- **Producer API vs device API** — a *producer* turns tile IR into an artifact
+  (native Simple lowering, TileLang, CUTLASS AOT, CuTe); a *device API* runs an
+  artifact (CUDA, Vulkan, Metal, HIP provider). Selection of both is
+  configuration (`config/var.sdn` `processing.*`), never source.
+- **Tile IR** — the versioned, backend-neutral descriptor family under
+  `std.common.processing` (`tile_ir.spl`: views, GEMM descriptor, output
+  region; planned: regions, masks, effects) with a CPU reference oracle.
+- **Capability row** — a provider's declared support for one (operation, dtype,
+  layout, numeric policy) tuple with a level (reference / native / native +
+  optional acceleration / unsupported); a *required* row missing fails before
+  submission, a *preferred* one is recorded as provenance.
+- **Device-origin evidence** — readback proven to come from the selected device
+  (`ProcessingBackendOrigin`), as distinct from compile evidence or a host
+  fallback; compile and readback are separate gates.
+
 ## ExecTarget (Compute Target Mode)
 The config/env-selectable execution-target policy for the GPU/CPU stdlib. Modeled on SYCL
 `device_type` (tag the **device class**, runtime picks the backend) — NOT on backend-API-named
@@ -531,19 +601,62 @@ source -> shared lexer -> shared treesitter(CST) -> shared parser(AST/HIR)
 - Full compiler driver now calls `parse_full_frontend` instead of inlining phase 2 logic.
 
 
-## Boostrap
-Bootstrap made by 5 step. 
-1. seed: which is written in C++ and can compile Seed Simple Grammar with clang/LLVM.
-It impled with C++20 Clang-20.
-2. core: Pure simple implementation of simple. It can compile core grammar simple code.
-  2-1. core1: it is compiled by seed.
-  2-2. core2: it is compiled by core1
-It impled with seed simple grammar.
-3. full: It is simple with all feature. It can compile full grammar simple code.
-  3-1. full1: it is compiler by core2
-  3-2. full2: it is compiled by full1
-It impled with core simple grammar.
-Development is cmake/ninja based.
+## Bootstrap
+The 7-phase pure-Simple self-hosting build chain orchestrated by
+`scripts/bootstrap/bootstrap.shs` (with thin platform launchers
+`bootstrap.sh`, `bootstrap.ps1`, and `bootstrap.cmd`) over
+`scripts/bootstrap/phase1.shs`..`phase7.shs`. Writes `<output>/summary.sdn`
+(`simple-bootstrap-summary-v1`). Full bootstrap (`--full`) runs **Phase 1→5**;
+the default range runs **Phase 4→5** (reusing an existing compiler); `--from=N`
+and `--to=N` select any sub-range (`--with-p6` / `--with-p7` opt into optional
+phases). Windows defaults to GNU ABI (`--mingw` / `llvm-mingw` UCRT, never
+GCC); `--msvc` (`clang-cl`) is opt-in.
+
+**Stage N → Phase N terminology mapping:**
+- **Phase 1** (`phase1.shs`, formerly *Stage 1 / seed*): Builds the Rust seed
+  compiler (`src/compiler_rust`) and runtime archives (`phase1-seed.env`),
+  receipt-free.
+- **Phase 2** (`phase2.shs`, formerly *Stage 2* + *Stage 3* provenance tail):
+  Builds and admits the receipt-free Stage-2 trust root from a frozen source
+  packet, verifies Stage-2 compiler tests, and optionally runs the P2-tail
+  provenance-bound Stage-3 self-host check when `--produce-receipt=<typed-reason>`
+  (`//bootstrap:stage3`) is given.
+- **Phase 3** (`phase3.shs`, protected): Thin debug-only wrapper invoking
+  `phase4.shs --debug-only` with Phase 3 provenance (`SIMPLE_PHASE4_FROM_P3=1`).
+- **Phase 4** (`phase4.shs`, protected, formerly *Stage 4*): Runs **P4a**
+  (debug compiler `simple-debug`, debug backend dynlibs, `G-P4A-DYN-SPY-SANITY`,
+  and the P4a GPU provider dynload registry gate
+  `scripts/check/check-gpu-provider-dynload-registry.shs`, skipped on a
+  content-keyed cache hit when not invoked from P3) followed by **P4b** (static
+  host-CPU `simple` with `--link-mode=one-binary` and
+  `src/compositions/backends_host_only`, release backend dynlibs selected by
+  `--needed-backends=auto|all|none|csv`, Stage-5 tools including
+  `simple_test_runner`, and in-CLI `simple lint` check). Defaults to
+  `--build-mode=file` (`--build-mode=phased` maps to sharded HIR/MIR). Validates
+  `//bootstrap:stage4` receipts when supplied.
+- **Phase 5** (`phase5.shs`, protected, formerly *Stage 5 tools + essential apps*):
+  Verifies the 4 mandatory Stage-5 tools (`simple_test_runner`,
+  `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`) and
+  builds/checks the 4 base essential apps (`devhub`, `caret`,
+  `postgres_mimic_server`, `simple_web_server`; `t32`/`spipe`/`obsidian` MCP
+  servers excluded), owns the authoritative per-host backend dynlib list
+  (`--list-backends`), and writes `<output>/essentials/STATUS`
+  (`<name>: ok|failed|not-built: <reason>`).
+- **Phase 6** (`phase6.shs`, optional `--with-p6`): Advisory Cranelift backend
+  check via `scripts/check/check-cranelift-aot-aggregates.shs`; exits `75` with
+  `SKIP: <reason>` when host arch is unsupported or prerequisites are absent.
+- **Phase 7** (`phase7.shs`, optional `--with-p7`): Advisory pure-Simple linker
+  relink comparison; currently exits `75` with
+  `SKIP: pure-Simple linker not implemented (todo 804)`.
+
+**Compatibility status:** `scripts/bootstrap/bootstrap-from-scratch.sh` remains
+hash-sealed in `config/check/bootstrap_protected_scripts.sdn` as the
+transitional engine delegated to by `phase1.shs`/`phase2.shs` and existing
+callers until end-to-end verification and zero-caller retirement.
+(Historical note: an earlier C++20/CMake 5-step `seed -> core1/core2 -> full1/full2`
+concept was superseded by the Rust-seed to pure-Simple self-hosted chain above.)
+See `doc/07_guide/tooling/bootstrap_options.md`,
+`doc/07_guide/tooling/phase3_phase4_shared_build.md`, and `.claude/rules/bootstrap.md`.
 
 ## SStack
 SStack (Superpowers + GSD + GStack) is the unified development pipeline orchestrator.

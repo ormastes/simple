@@ -2,6 +2,34 @@
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
 # @req REQ-PSC-004
 # @cover src/app/io/_CliCompile/native_collection_profile.spl
+"""
+## Purpose and audience
+Executable spec of snapshot admission for native collection profiles. Owners
+are the maintainers of `src/app/io/_CliCompile/native_collection_profile.spl`;
+readers are native-build authors who must be sure that the profile body used to
+select container representations is the exact body whose digest keys the native
+cache.
+## Operator workflow
+Run: bin/simple test test/01_unit/app/io/_CliCompile/native_collection_profile_snapshot_spec.spl
+The helper `snapshot_profile_body` serializes one `.sprof` collection sample for
+the site `ast://module/hot#stable` on `x86_64-v3`; the scenario hashes it with
+`sha256_text` and passes body, digest, module, workload and target to
+`native_collection_profile_select_from_body`.
+## Compatibility and limitations
+The spec is tagged in-development: it tracks the merge fallout in the linked bug
+report and is skipped in whole-suite runs. It covers the in-memory selection
+function only; reading the file from disk is covered elsewhere.
+## Verification guidance and troubleshooting
+A failure means a profile body was admitted under a digest that does not
+describe it, so the native cache could serve objects built from different
+feedback, or a sample for another target was selected. Compare the digest
+mismatch message first.
+"""
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: native-collection-profile-snapshot
 
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
@@ -19,15 +47,19 @@ fn snapshot_profile_body(size: i64) -> text:
 
 describe "native collection profile snapshot admission":
     it "binds selected feedback to the digest used by the native cache":
+        # @req REQ-PSC-004
+        step("Serialize two profile bodies that differ only in the measured size and hash the first one")
         val first = snapshot_profile_body(8)
         val changed = snapshot_profile_body(64)
         val first_digest = sha256_text(first)
+        step("Select the sample from the first body under its own digest")
         val selected = native_collection_profile_select_from_body(
             first, first_digest, "module-hash", "lookup-workload", "x86_64-v3"
         ).unwrap()
-        expect(selected.len()).to_equal(1)
-        expect(selected[0].size_p95).to_equal(8)
+        expect(selected.len()).to_equal(1)  # oracle: the body holds exactly one collection sample for the requested site
+        expect(selected[0].size_p95).to_equal(8)  # oracle: snapshot_profile_body(8) serialized size_p95 = 8
 
+        step("Offer the changed body under the first digest and require a cache-identity mismatch")
         val stale = native_collection_profile_select_from_body(
             changed, first_digest, "module-hash", "lookup-workload", "x86_64-v3"
         )
@@ -36,6 +68,7 @@ describe "native collection profile snapshot admission":
             case Err(reason): expect(reason).to_contain("does not match the native cache identity")
             case Ok(_): panic("changed profile body was admitted under an earlier digest")
 
+        step("Offer the first body for a different target and require an error")
         val wrong_target = native_collection_profile_select_from_body(
             first, first_digest, "module-hash", "lookup-workload", "aarch64-neon"
         )

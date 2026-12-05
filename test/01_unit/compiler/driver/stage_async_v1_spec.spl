@@ -1,0 +1,276 @@
+"""
+# Async compile-stage node: parse as a Future
+
+## Purpose and audience
+Purpose: A compile stage hands its result back as a Future, so stages of
+different files can overlap inside one process. This manual states the contract
+of the first such node, the parse stage, and of the adapter that lets a
+scheduler fiber wait on any stage Future.
+Audience: compiler-driver and build-runner engineers who schedule compile
+stages on the fiber scheduler.
+
+## What the reader can rely on
+- `parse_async(source, path, module)` returns the same module the synchronous
+  frontend parse returns. The frontend parse is synchronous today, so the
+  Future is already resolved when it is returned.
+- The synchronous reader (`FileReader.read_src`) awaits that Future; its result
+  is unchanged.
+- `future_fiber_step_v1(future, when_pending)` is the scheduler step of a fiber
+  that waits on `future`: run again when the value is there, otherwise the
+  caller-supplied pending step, normally a park on the token the producer
+  wakes. A park without a positive token cannot strand the fiber: the
+  scheduler keeps it runnable, so it re-polls.
+- `await_polls(future, max_polls)` is the bounded wait under `await_now`: a
+  Future nobody completes ends the wait still pending instead of hanging.
+- `stage_await_lane_v1()` says which lane a production seam takes: under the
+  interpreter it awaits the stage Future; a natively compiled compiler calls
+  the stage directly until native code generation of the awaiting path is
+  verified. `SIMPLE_STAGE_FUTURES=0` forces direct; `=1` forces awaiting, but on
+  a natively compiled compiler only together with
+  `SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1`; otherwise the override is refused
+  and the seam stays direct. The environment is read once per process
+  (`stage_await_lane_reset_v1()` drops the cached lane).
+
+## Compatibility and limitations
+Design step: section 19, row S1-1, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md
+(design requirement R04, "stages are async tasks inside that process").
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md
+(a Future is completed once by one producer; no lock).
+Not covered here: the compiler driver default `compile_file` parse site is
+not yet routed through `parse_async`. The park and wake scenarios drive the
+real fiber scheduler with a Future the scenario completes itself, because no
+parse producer resolves late yet.
+"""
+use std.spec
+use std.async.future.{Future}
+use std.async.poll.{Poll, poll_is_ready}
+use std.common.task_runner.fiber_scheduler.{FIBER_STEP_YIELD, FIBER_STEP_PARK, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_all_done, fiber_sched_runnable_count, fiber_sched_parked_count, fiber_step_done, fiber_step_park}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now, await_polls,
+    StageAwaitLaneV1, StageAwaitDecisionV1, StageRuntimeKindV1, STAGE_FUTURES_ENV_V1,
+    stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1}
+use std.io_runtime.{env_set}
+use compiler.driver.cache.source_reader_v1.{file_source_reader_v1}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_dir_create_all(path: text) -> bool
+
+val FIXTURE_DIR: text = "build/test_tmp/stage_async_v1"
+
+# The fixture module declares one struct and exactly these two functions.
+val FIXTURE_SOURCE: text = "pub struct P:\n    x: i64\n\nfn one() -> i64:\n    1\n\nfn two() -> i64:\n    2\n"
+val FIXTURE_FUNCTION_COUNT: i64 = 2
+
+# Scheduler fixture: one worker on socket 0, one fiber, a budget the fiber fits.
+val ONE_WORKER: [i64] = [0]
+val WORKER: i64 = 0
+val FIBER: i64 = 0
+val BUDGET_BYTES: i64 = 100
+val FIBER_EST_BYTES: i64 = 10
+# The token the waiting fiber parks on; the producer wakes the same token.
+val PARSE_TOKEN: i64 = 41
+# The value the late producer publishes.
+val PUBLISHED_VALUE: i64 = 5
+
+# Stand-in reported when a poll result carries no value; differs from PUBLISHED_VALUE.
+val NO_VALUE: i64 = -1
+
+fn ready_value_or(polled: Poll<i64>, absent: i64) -> i64:
+    match polled:
+        case Poll.Ready(value): value
+        case Poll.Pending: absent
+
+fn lane_name(lane: StageAwaitLaneV1) -> text:
+    match lane:
+        case StageAwaitLaneV1.Awaited: "awaited"
+        case StageAwaitLaneV1.Direct: "direct"
+
+# Sets the lane override and drops the cached lane, so the next seam reads it.
+fn force_stage_lane(value: text):
+    env_set(STAGE_FUTURES_ENV_V1, value)
+    stage_await_lane_reset_v1()
+
+fn decision_name(decision: StageAwaitDecisionV1) -> text:
+    match decision:
+        case StageAwaitDecisionV1.Awaited: "awaited"
+        case StageAwaitDecisionV1.Direct: "direct"
+        case StageAwaitDecisionV1.DirectRefused: "direct refused"
+
+fn sync_parse(path: text, module_name: text) -> ParserModule:
+    parse_full_frontend(FIXTURE_SOURCE, path, module_name, Logger(level: 0))
+
+describe "Async parse stage":
+    # @manual_section("Parsing a module as a Future")
+    context "when a caller asks for the AST of a module":
+        it "parse_async returns the module the synchronous parse returns":
+            step("Request the AST of the fixture module with parse_async")
+            val future = parse_async(FIXTURE_SOURCE, "virtual/stage_async_a.spl", "stage_async_a")
+            step("Observe that the Future is already resolved")
+            expect(future.is_ready()).to_equal(true)
+            step("Await it and compare with the synchronous frontend parse of the same source")
+            val got: ParserModule = await_now(future)
+            val want = sync_parse("virtual/stage_async_a.spl", "stage_async_a")
+            expect(got.name).to_equal(want.name)
+            expect(got.function_order.len()).to_equal(FIXTURE_FUNCTION_COUNT)
+            expect(got.function_order).to_equal(want.function_order)
+            expect(got.structs.has("P")).to_equal(want.structs.has("P"))
+            expect(got.structs.has("P")).to_equal(true)
+
+        it "the synchronous reader awaits the async parse and returns the same module":
+            step("Write the fixture module to disk")
+            expect(rt_dir_create_all(FIXTURE_DIR)).to_equal(true)
+            val source_path = FIXTURE_DIR + "/m.spl"
+            expect(rt_file_write_text(source_path, FIXTURE_SOURCE)).to_equal(true)
+            step("Read it through the synchronous FileReader")
+            val reader = file_source_reader_v1(FIXTURE_DIR + "/tldr")
+            val parsed = reader.read_src(source_path)
+            step("Observe the parsed module with both fixture functions")
+            expect(parsed.is_some()).to_equal(true)
+            expect(parsed.unwrap().function_order).to_equal(["one", "two"])
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the source file does not exist":
+        it "the synchronous reader reports no module instead of parsing":
+            step("Read a path that was never written")
+            val reader = file_source_reader_v1(FIXTURE_DIR + "/tldr")
+            expect(reader.read_src(FIXTURE_DIR + "/missing.spl").is_none()).to_equal(true)
+
+describe "Waiting on a stage Future from a fiber":
+    # @manual_section("Parking a fiber on a pending stage")
+    context "when the stage result is not there yet":
+        it "the fiber parks on its token and resumes once the producer publishes and wakes it":
+            step("Admit one fiber on a one-worker scheduler")
+            var sched = fiber_sched_new(ONE_WORKER, BUDGET_BYTES)
+            sched = fiber_sched_submit(sched, FIBER_EST_BYTES)
+            sched = fiber_sched_admit(sched)
+            var future: Future<i64> = Future.pending()
+            step("Run the fiber: its stage Future is pending, so it parks on the parse token")
+            val first = fiber_sched_pick(sched, WORKER)
+            expect(first.fiber).to_equal(FIBER)
+            val parked_step = future_fiber_step_v1(future, fiber_step_park(PARSE_TOKEN))
+            expect(parked_step.kind).to_equal(FIBER_STEP_PARK)
+            expect(parked_step.token).to_equal(PARSE_TOKEN)
+            sched = fiber_sched_complete(first.sched, WORKER, FIBER, parked_step)
+            expect(fiber_sched_parked_count(sched)).to_equal(1)  # oracle: the only fiber is parked
+            expect(fiber_sched_runnable_count(sched)).to_equal(0)  # oracle: nothing else can run
+            step("The producer publishes the value once and wakes the token")
+            expect(future.complete(PUBLISHED_VALUE)).to_equal(true)
+            sched = fiber_sched_wake(sched, PARSE_TOKEN)
+            expect(fiber_sched_runnable_count(sched)).to_equal(1)  # oracle: the woken fiber is runnable again
+            step("Run the fiber again: the Future is ready, so it takes the value and finishes")
+            val second = fiber_sched_pick(sched, WORKER)
+            expect(second.fiber).to_equal(FIBER)
+            expect(future_fiber_step_v1(future, fiber_step_park(PARSE_TOKEN)).kind).to_equal(FIBER_STEP_YIELD)
+            expect(await_now(future)).to_equal(PUBLISHED_VALUE)
+            sched = fiber_sched_complete(second.sched, WORKER, FIBER, fiber_step_done())
+            expect(fiber_sched_all_done(sched)).to_equal(true)
+            expect(sched.error).to_equal("")
+
+    context "when the stage result is already there":
+        it "the fiber does not park and runs again to take the value":
+            step("Ask for the step of a fiber whose stage Future is resolved")
+            val ready: Future<i64> = Future.from_value(PUBLISHED_VALUE)
+            expect(future_fiber_step_v1(ready, fiber_step_park(PARSE_TOKEN)).kind).to_equal(FIBER_STEP_YIELD)
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the fiber has no token a producer could wake":
+        it "rejects a park without a positive token: the fiber stays runnable and re-polls":
+            step("Admit one fiber and run it on a pending Future with a park step that carries no token")
+            var sched = fiber_sched_new(ONE_WORKER, BUDGET_BYTES)
+            sched = fiber_sched_submit(sched, FIBER_EST_BYTES)
+            sched = fiber_sched_admit(sched)
+            val pending: Future<i64> = Future.pending()
+            val picked = fiber_sched_pick(sched, WORKER)
+            val no_token: i64 = 0
+            val tokenless = future_fiber_step_v1(pending, fiber_step_park(no_token))
+            sched = fiber_sched_complete(picked.sched, WORKER, FIBER, tokenless)
+            step("Observe that the scheduler did not park it")
+            expect(fiber_sched_parked_count(sched)).to_equal(0)  # oracle: no fiber is parked
+            expect(fiber_sched_runnable_count(sched)).to_equal(1)  # oracle: the fiber is queued to run again
+            expect(sched.error).to_equal("")
+
+describe "Bounded synchronous wait":
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when nobody completes the Future":
+        it "fails to resolve: the wait ends pending after the poll budget instead of hanging":
+            step("Wait on a Future that stays pending, with a small poll budget")
+            val never: Future<i64> = Future.pending()
+            val poll_budget: i64 = 3
+            expect(poll_is_ready(await_polls(never, poll_budget))).to_equal(false)
+
+    context "when the Future is completed before the budget runs out":
+        it "returns the published value":
+            step("Complete a pending Future, then wait on it")
+            var late: Future<i64> = Future.pending()
+            expect(late.complete(PUBLISHED_VALUE)).to_equal(true)
+            val poll_budget: i64 = 3
+            val got: Poll<i64> = await_polls(late, poll_budget)
+            expect(poll_is_ready(got)).to_equal(true)
+            expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)
+
+describe "Which lane a production seam takes":
+    # @manual_section("Awaiting lane and direct lane")
+    context "when nothing is forced and the compiler runs under the interpreter":
+        it "the seam awaits the stage Future":
+            step("Clear the override and ask which lane a seam takes")
+            force_stage_lane("")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+
+    context "when the direct lane is forced":
+        it "the seam calls the stage directly and the synchronous reader returns the same module":
+            step("Force the direct lane")
+            force_stage_lane("0")
+            expect(lane_name(stage_await_lane_v1())).to_equal("direct")
+            step("Read the fixture through the synchronous reader on the direct lane")
+            expect(rt_dir_create_all(FIXTURE_DIR)).to_equal(true)
+            val source_path = FIXTURE_DIR + "/direct.spl"
+            expect(rt_file_write_text(source_path, FIXTURE_SOURCE)).to_equal(true)
+            val direct = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
+            step("Force the awaiting lane and read it again")
+            force_stage_lane("1")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            val awaited = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
+            force_stage_lane("")
+            step("Observe the same module on both lanes")
+            expect(direct.unwrap().function_order).to_equal(awaited.unwrap().function_order)
+            expect(direct.unwrap().function_order).to_equal(["one", "two"])
+
+    context "when the override changes after a seam has asked":
+        it "keeps the lane it read first until the cached lane is dropped":
+            step("Ask once with nothing forced, then force the direct lane without dropping the cache")
+            force_stage_lane("")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            env_set(STAGE_FUTURES_ENV_V1, "0")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            step("Drop the cached lane and ask again")
+            stage_await_lane_reset_v1()
+            expect(lane_name(stage_await_lane_v1())).to_equal("direct")
+            force_stage_lane("")
+
+describe "Lane on a natively compiled compiler":
+    # @manual_section("Awaiting lane and direct lane")
+    context "when the compiler runs as an AOT-native image":
+        it "keeps the direct lane unless both overrides ask for the awaiting lane":
+            step("Decide the lane for an AOT-native runtime with each override")
+            expect(decision_name(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.AotNative))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("0", "1", StageRuntimeKindV1.AotNative))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("1", "1", StageRuntimeKindV1.AotNative))).to_equal("awaited")
+
+        it "refuses the awaiting override without the native verification override":
+            step("Force the awaiting lane on an AOT-native runtime, without and with a wrong verification value")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", StageRuntimeKindV1.AotNative))).to_equal("direct refused")
+            expect(decision_name(stage_await_lane_decide_v1("1", "0", StageRuntimeKindV1.AotNative))).to_equal("direct refused")
+
+    context "when the compiler does not run as an AOT-native image":
+        it "honours the awaiting override without the native verification override":
+            step("Decide the lane off an AOT-native runtime")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", StageRuntimeKindV1.Hosted))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.Hosted))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("0", "", StageRuntimeKindV1.Hosted))).to_equal("direct")

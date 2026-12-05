@@ -1,0 +1,587 @@
+#!/bin/sh
+# Trusted BASE-pinned gate runner (closes BASE-manifest vs HEAD-checker gap).
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §18.3
+# Runs the BASE gate programs and policy in a private physical worktree of the
+# checked-out candidate. The worktree shares Git objects and materializes only
+# the candidate index's selected paths, preserving receipt and containment checks.
+# The private-import baseline is candidate data that the BASE checker ratchets.
+#
+# Shrink-only ratchet baselines (bug trusted_base_gate_stale_baseline_row_catch22):
+# the baselines named in SHRINK_ONLY_BASELINES are rebuilt as the BASE rows the
+# candidate still carries. A PR that fixes a baselined site and deletes its row
+# no longer FAILs "STALE baseline row" against the BASE copy; a row the PR ADDS
+# is never installed, so the violation it would excuse stays NEW.
+#
+# Candidate scripts/**.{shs,sh,spl} and config/**.shs are exported as DATA to a scratch
+# directory named by TRUSTED_GATE_CANDIDATE_DATA_ROOT for BASE checkers that
+# opt in (check-shs-host-constructs.shs, check-no-global-git-config-write.shs,
+# stage2-build-input-app-dirs-check.shs); the executed programs stay BASE's.
+#
+# Usage:
+#   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
+#       [--tier local] [--range <B..H>] [--jobs 8] [--budget 240] [--repo <ROOT>]
+#   sh scripts/check/run-trusted-base-gate.shs --selftest
+
+set -eu
+
+BASE_SHA=""
+HEAD_SHA=""
+TIER="local"
+RANGE=""
+JOBS=8
+BUDGET=240
+REPO_ROOT=""
+SELFTEST=0
+
+die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
+
+# BASE-authored (this launcher is itself extracted from BASE). Only baselines
+# where every data row excuses one existing violation, that a row of the local
+# tier (local rows + push rows with push_blocking=true) reads from the overlaid
+# working tree, and whose gate FAILs on a stale row: push-text-len-unit-mix and
+# local-module-file-dir-ambiguity. Deleting a whole row can only tighten these.
+# Not listed: floors, counts, coverage or required lists; baselines whose gate
+# reads them from a commit (nil_option_reader_mix, lib_common_no_os_import,
+# continuity_proven_setter_allowlist, rt_dual_implementation), which the
+# overlay cannot reach; and baselines of rows outside the local tier. Add a
+# path here only after checking all three properties for its row.
+# private_import_baseline has its own exception below.
+SHRINK_ONLY_BASELINES="
+scripts/check/text_len_unit_mix_baseline.txt
+scripts/check/text_len_bounded_byte_scan_baseline.txt
+scripts/check/module_file_dir_ambiguity_baseline.txt
+"
+
+# overlay_shrink_only_baselines REPO BASE TROOT WORK PATH...
+# For each PATH present at BASE, write into TROOT the BASE lines that also occur
+# as exact whole lines in TROOT's stage-0 index blob (comment and blank lines of
+# BASE are always kept). The result is a subset of BASE by construction; no
+# candidate byte is installed. A path absent from the candidate keeps BASE.
+overlay_shrink_only_baselines() {
+    so_repo=$1 so_base=$2 so_troot=$3 so_work=$4
+    shift 4
+    for so_path in "$@"; do
+        case "$so_path" in
+            scripts/check/*|config/check/*) ;;
+            *) die "shrink-only baseline outside the overlay: $so_path" ;;
+        esac
+        case "$so_path" in *..*) die "noncanonical shrink-only baseline: $so_path" ;; esac
+        git -C "$so_repo" cat-file -e "$so_base:$so_path" 2>/dev/null || continue
+        so_entry=$(git -C "$so_troot" ls-files --stage -- "$so_path")
+        if [ -z "$so_entry" ]; then
+            echo "run-trusted-base-gate: NOTE — $so_path absent from candidate; BASE copy kept"
+            continue
+        fi
+        # shellcheck disable=SC2086
+        set -- $so_entry
+        [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$so_path" ] ||
+            die "candidate $so_path has no unique stage-0 entry"
+        case "$1" in 100644|100755) ;; *) die "candidate $so_path is not a regular file" ;; esac
+        [ ! -L "$so_troot/$so_path" ] || die "BASE $so_path is a symlink"
+        git -C "$so_troot" cat-file blob "$2" > "$so_work/cand" || die "cannot read candidate $so_path"
+        git -C "$so_repo" cat-file blob "$so_base:$so_path" > "$so_work/base" || die "cannot read BASE $so_path"
+        awk -v cand="$so_work/cand" '
+            BEGIN { while ((getline line < cand) > 0) keep[line] = 1; close(cand) }
+            /^[[:space:]]*(#|$)/ || ($0 in keep)
+        ' "$so_work/base" > "$so_work/kept" || die "cannot intersect $so_path"
+        so_removed=$(( $(wc -l < "$so_work/base") - $(wc -l < "$so_work/kept") ))
+        so_ignored=$(awk -v base="$so_work/base" '
+            BEGIN { while ((getline line < base) > 0) have[line] = 1; close(base) }
+            !($0 in have) { n++ } END { print n + 0 }
+        ' "$so_work/cand") || die "cannot count added rows of $so_path"
+        [ "$so_ignored" -eq 0 ] ||
+            echo "run-trusted-base-gate: NOTE — $so_path: $so_ignored candidate row(s) not in BASE ignored (shrink-only)"
+        if [ "$so_removed" -gt 0 ]; then
+            cp -- "$so_work/kept" "$so_troot/$so_path" || die "cannot write $so_path"
+            echo "run-trusted-base-gate: $so_path: $so_removed BASE row(s) the candidate removed are dropped (shrink-only)"
+        fi
+    done
+}
+
+# export_candidate_shs_data TROOT DEST
+# Candidate scripts as DATA (bug trusted_base_gate_new_scripts_check_file_unscanned):
+# the BASE overlay replaces the candidate's scripts/check, so a BASE checker that
+# scans scripts/ in its own tree never sees a script the candidate adds or
+# fixes there. This writes every stage-0 regular scripts/**.{shs,sh,spl} and
+# config/**.shs entry of TROOT's index (the candidate) under DEST. DEST is never
+# executed: the dispatcher still runs BASE's programs from TROOT, and only
+# checkers that read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against BASE.
+# Skip-worktree entries (outside the CI job's sparse cone) are not materialised
+# in the trusted tree either, so they are left out (checkout-index refuses them).
+export_candidate_shs_data() {
+    ec_troot=$1 ec_dest=$2
+    mkdir "$ec_dest" || die "cannot create $ec_dest"
+    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- \
+        'scripts/*.shs' 'scripts/*.sh' 'scripts/*.spl' 'config/*.shs' \
+        > "$ec_dest.idx" || die "cannot list candidate script data"
+    awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
+        m[4] != "0" { bad = 1; next }
+        m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print p }
+        END { exit bad }' "$ec_dest.idx" > "$ec_dest.list" ||
+        die "candidate script data has unmerged index entries"
+    [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ script data"
+    git -C "$ec_troot" checkout-index --prefix="$ec_dest/" --stdin < "$ec_dest.list" ||
+        die "cannot export candidate script data"
+    rm -f -- "$ec_dest.idx" "$ec_dest.list"
+}
+
+# selftest_ratchet ROOT BASELINE — toy ratchet with the real gates' verdict
+# shape: a src/ file containing BAD and absent from the baseline is NEW, a
+# baseline row with no such file is STALE; either one FAILs (exit 1).
+selftest_ratchet() {
+    st_hits=$(cd "$1" && grep -rl BAD src | LC_ALL=C sort)
+    st_rows=$(grep -v '^#' "$2" | LC_ALL=C sort)
+    printf '%s\n' "$st_rows" | grep . > "$3/rows" || :
+    printf '%s\n' "$st_hits" | grep . > "$3/hits" || :
+    st_new=$(LC_ALL=C comm -23 "$3/hits" "$3/rows")
+    st_stale=$(LC_ALL=C comm -13 "$3/hits" "$3/rows")
+    [ -z "$st_new" ] && [ -z "$st_stale" ]
+}
+
+run_selftest() {
+    st=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-selftest.XXXXXX")
+    st=$(CDPATH= cd -- "$st" && pwd -P)
+    r="$st/repo"
+    # A hook or caller may export GIT_DIR and friends; never let a fixture
+    # command reach a real repository.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
+        TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
+    g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
+    git init -q "$r"
+    printf 'BAD\n' > "$r/src/a.txt"; printf 'BAD\n' > "$r/src/b.txt"; printf 'fine\n' > "$r/src/ok.txt"
+    printf '# demo ratchet baseline\nsrc/a.txt\nsrc/b.txt\n' > "$r/scripts/check/demo_baseline.txt"
+    printf 'x\n' > "$r/config/check/keep.sdn"
+    g add -A >/dev/null && g commit -q -m base || { rm -rf "$st"; echo "selftest: ERROR — fixture base commit"; return 2; }
+    base=$(g rev-parse HEAD)
+    fails=0
+    # case NAME EXPECT_RC SETUP — SETUP edits the candidate tree; then the
+    # trusted tree is built the way the launcher builds it and ratcheted.
+    case_run() {
+        c_name=$1 c_expect=$2 c_setup=$3
+        g checkout -q --detach "$base" && g clean -qfdx || return 2
+        ( cd "$r" && eval "$c_setup" ) || return 2
+        g add -A >/dev/null && g commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/t-$c_name"; w="$st/w-$c_name"; mkdir -p "$w"
+        g worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$r" archive "$base" scripts/check config/check | tar -xf - -C "$t"
+        ( overlay_shrink_only_baselines "$r" "$base" "$t" "$w" scripts/check/demo_baseline.txt ) > "$w/log" 2>&1 || {
+            echo "selftest: $c_name: overlay errored: $(cat "$w/log")"; return 1; }
+        selftest_ratchet "$t" "$t/scripts/check/demo_baseline.txt" "$w"
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: ratchet rc=$c_rc, expected $c_expect ($(cat "$w/log"))"
+            return 1
+        fi
+        if grep -q 'src/c.txt' "$t/scripts/check/demo_baseline.txt"; then
+            echo "selftest: FAIL $c_name: a candidate-added row reached the trusted baseline"
+            return 1
+        fi
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    rmrow='grep -v "^src/b.txt$" scripts/check/demo_baseline.txt > .x; mv .x scripts/check/demo_baseline.txt'
+    addrow='printf "src/c.txt\n" >> scripts/check/demo_baseline.txt'
+    case_run remove-fixed-row 0 "printf 'fine\n' > src/b.txt; $rmrow" || fails=$((fails + 1))
+    case_run add-row-with-violation 1 "printf 'BAD\n' > src/c.txt; $addrow" || fails=$((fails + 1))
+    case_run violation-without-row 1 "printf 'BAD\n' > src/c.txt" || fails=$((fails + 1))
+    case_run swap-row 1 "printf 'fine\n' > src/b.txt; $rmrow; printf 'BAD\n' > src/c.txt; $addrow" || fails=$((fails + 1))
+    case_run fixed-but-row-kept 1 "printf 'fine\n' > src/b.txt" || fails=$((fails + 1))
+    case_run unchanged 0 ":" || fails=$((fails + 1))
+    case_run baseline-deleted 1 "printf 'fine\n' > src/b.txt; rm scripts/check/demo_baseline.txt" || fails=$((fails + 1))
+    for wt in "$st"/t-*; do [ -d "$wt" ] && git -C "$r" worktree remove --force "$wt" 2>/dev/null; done
+
+    # Candidate .shs files are scanned as DATA by the BASE host-constructs
+    # checker (the real one, copied from beside this launcher), while the
+    # executed checker stays BASE's. The inline host construct is assembled
+    # by printf so this launcher's own source does not carry one.
+    checker=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/check-shs-host-constructs.shs
+    [ -f "$checker" ] || { rm -rf "$st"; echo "selftest: ERROR — $checker missing"; return 2; }
+    d="$st/drepo"
+    gd() { git -C "$d" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$d/scripts/check" "$d/config/check"
+    git init -q "$d"
+    cp -- "$checker" "$d/scripts/check/check-shs-host-constructs.shs"
+    printf '# demo baseline\n' > "$d/scripts/check/shs_host_constructs_baseline.tsv"
+    printf '#!/bin/sh\necho ok\n' > "$d/scripts/check/ok.shs"
+    printf 'x\n' > "$d/config/check/keep.sdn"
+    gd add -A >/dev/null && gd commit -q -m clean-base || { rm -rf "$st"; echo "selftest: ERROR — data fixture base"; return 2; }
+    dbase=$(gd rev-parse HEAD)
+    printf '#!/bin/sh\n%s -%s\n' uname s > "$d/scripts/check/old.shs"
+    gd add -A >/dev/null && gd commit -q -m broken-base || { rm -rf "$st"; echo "selftest: ERROR — data fixture broken base"; return 2; }
+    dbroken=$(gd rev-parse HEAD)
+    # data_case NAME BASE EXPECT_RC SETUP — trusted tree built like the launcher
+    # builds it, then the BASE checker runs from it the way the dispatcher does.
+    data_case() {
+        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4 c_sparse=${5:-}
+        gd checkout -q --detach "$c_base" && gd clean -qfdx || return 2
+        ( cd "$d" && eval "$c_setup" ) || return 2
+        gd add -A >/dev/null && gd commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/dt-$c_name"
+        gd worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$d" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        # Emulate the CI job's sparse cone: a skip-worktree entry is not exported.
+        if [ -n "$c_sparse" ]; then
+            git -C "$t" update-index --skip-worktree -- "$c_sparse" && rm -f -- "$t/$c_sparse" || return 2
+        fi
+        ( export_candidate_shs_data "$t" "$st/data-$c_name" ) > "$st/dlog-$c_name" 2>&1 || {
+            echo "selftest: FAIL $c_name: export errored: $(cat "$st/dlog-$c_name")"; return 1; }
+        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/data-$c_name" \
+            sh scripts/check/check-shs-host-constructs.shs ) > "$st/dlog-$c_name" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: host-constructs rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/dlog-$c_name"))"
+            return 1
+        fi
+        git -C "$d" cat-file blob "$c_base:scripts/check/check-shs-host-constructs.shs" |
+            cmp -s - "$t/scripts/check/check-shs-host-constructs.shs" || {
+            echo "selftest: FAIL $c_name: executed checker is not BASE's"; return 1; }
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    addbad='printf "#!/bin/sh\n%s -%s\n" uname s > scripts/check/x.shs'
+    data_case data-unchanged "$dbase" 0 ":" || fails=$((fails + 1))
+    data_case data-new-script-violation "$dbase" 1 "$addbad" || fails=$((fails + 1))
+    data_case data-fix-base-broken-script "$dbroken" 0 "printf '#!/bin/sh\necho ok\n' > scripts/check/old.shs" ||
+        fails=$((fails + 1))
+    data_case data-neutered-checker-not-trusted "$dbase" 1 "$addbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-shs-host-constructs.shs; printf '1\tscripts/check/x.shs\n' >> scripts/check/shs_host_constructs_baseline.tsv" ||
+        fails=$((fails + 1))
+    data_case data-sparse-entry-skipped "$dbase" 0 "mkdir -p scripts/other; printf '#!/bin/sh\necho ok\n' > scripts/other/o.shs" scripts/other/o.shs ||
+        fails=$((fails + 1))
+    for wt in "$st"/dt-*; do [ -d "$wt" ] && git -C "$d" worktree remove --force "$wt" 2>/dev/null; done
+
+    # Candidate scripts/**.{shs,sh,spl} as DATA for BASE check-no-global-git-config-write.shs.
+    # The violating line is assembled by printf so this launcher's own source does not carry one.
+    gitcfg=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/check-no-global-git-config-write.shs
+    [ -f "$gitcfg" ] || { rm -rf "$st"; echo "selftest: ERROR — $gitcfg missing"; return 2; }
+    g2="$st/grepo"
+    gg() { git -C "$g2" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$g2/src" "$g2/scripts/check" "$g2/config/check"
+    git init -q "$g2"
+    cp -- "$gitcfg" "$g2/scripts/check/check-no-global-git-config-write.shs"
+    printf 'fn ok() -> i64:\n    0\n' > "$g2/src/ok.spl"
+    printf '#!/bin/sh\necho ok\n' > "$g2/scripts/check/ok.shs"
+    printf 'x\n' > "$g2/config/check/keep.sdn"
+    gg add -A >/dev/null && gg commit -q -m clean-base || { rm -rf "$st"; echo "selftest: ERROR — gitcfg fixture base"; return 2; }
+    gbase=$(gg rev-parse HEAD)
+    printf '#!/bin/sh\ngit %s --%s user.name x\n' config global > "$g2/scripts/check/old.shs"
+    gg add -A >/dev/null && gg commit -q -m broken-base || { rm -rf "$st"; echo "selftest: ERROR — gitcfg fixture broken base"; return 2; }
+    gbroken=$(gg rev-parse HEAD)
+    gitcfg_case() {
+        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4
+        gg checkout -q --detach "$c_base" && gg clean -qfdx || return 2
+        ( cd "$g2" && eval "$c_setup" ) || return 2
+        gg add -A >/dev/null && gg commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/gt-$c_name"
+        gg worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$g2" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        ( export_candidate_shs_data "$t" "$st/gdata-$c_name" ) > "$st/glog-$c_name" 2>&1 || {
+            echo "selftest: FAIL $c_name: export errored: $(cat "$st/glog-$c_name")"; return 1; }
+        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/gdata-$c_name" \
+            sh scripts/check/check-no-global-git-config-write.shs ) > "$st/glog-$c_name" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: git-config-write rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/glog-$c_name"))"
+            return 1
+        fi
+        git -C "$g2" cat-file blob "$c_base:scripts/check/check-no-global-git-config-write.shs" |
+            cmp -s - "$t/scripts/check/check-no-global-git-config-write.shs" || {
+            echo "selftest: FAIL $c_name: executed gitcfg checker is not BASE's"; return 1; }
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    addgitbad='printf "#!/bin/sh\ngit %s --%s user.name x\n" config global > scripts/check/x.shs'
+    addgitsh='printf "#!/bin/sh\ngit %s --%s user.name x\n" config global > scripts/check/x.sh'
+    addgitsrc='printf "val r = process_run(\"git\", [\"%s\", \"--%s\", \"user.name\", \"x\"])\n" config global > src/bad.spl'
+    gitcfg_case gitcfg-unchanged "$gbase" 0 ":" || fails=$((fails + 1))
+    gitcfg_case gitcfg-new-shs-violation "$gbase" 1 "$addgitbad" || fails=$((fails + 1))
+    gitcfg_case gitcfg-new-sh-violation "$gbase" 1 "$addgitsh" || fails=$((fails + 1))
+    gitcfg_case gitcfg-fix-base-broken-script "$gbroken" 0 "printf '#!/bin/sh\necho ok\n' > scripts/check/old.shs" ||
+        fails=$((fails + 1))
+    gitcfg_case gitcfg-neutered-checker-not-trusted "$gbase" 1 "$addgitbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-no-global-git-config-write.shs" ||
+        fails=$((fails + 1))
+    gitcfg_case gitcfg-src-still-scanned "$gbase" 1 "$addgitsrc" || fails=$((fails + 1))
+    for wt in "$st"/gt-*; do [ -d "$wt" ] && git -C "$g2" worktree remove --force "$wt" 2>/dev/null; done
+    rm -rf -- "$st"
+    if [ "$fails" -ne 0 ]; then
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 18 fixture(s) failed"
+        return 1
+    fi
+    echo "PASS — run-trusted-base-gate selftest: 18 fixture(s) checked"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest) SELFTEST=1; shift ;;
+        --base) BASE_SHA="$2"; shift 2 ;;
+        --ref) HEAD_SHA="$2"; shift 2 ;;
+        --tier) TIER="$2"; shift 2 ;;
+        --range) RANGE="$2"; shift 2 ;;
+        --jobs) JOBS="$2"; shift 2 ;;
+        --budget) BUDGET="$2"; shift 2 ;;
+        --repo) REPO_ROOT="$2"; shift 2 ;;
+        *)
+            echo "run-trusted-base-gate: ERROR — unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$SELFTEST" -eq 1 ]; then
+    if run_selftest; then exit 0; else exit 1; fi
+fi
+
+if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+    echo "run-trusted-base-gate: ERROR — --base and --ref are required" >&2
+    exit 2
+fi
+
+if [ -z "$REPO_ROOT" ]; then
+    REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+fi
+if [ -z "$RANGE" ]; then
+    RANGE="$BASE_SHA..$HEAD_SHA"
+fi
+
+# Verify BASE_SHA resolves and contains the trusted runner + manifest.
+if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:scripts/check/run-gate-tier.shs" 2>/dev/null; then
+    echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks scripts/check/run-gate-tier.shs" >&2
+    exit 2
+fi
+if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sdn" 2>/dev/null; then
+    echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks config/check/must_check_gates.sdn" >&2
+    exit 2
+fi
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+TRUSTED_ROOT="$scratch/worktree"
+cleanup() {
+    if [ -f "$TRUSTED_ROOT/.git" ]; then
+        git -C "$REPO_ROOT" worktree remove --force "$TRUSTED_ROOT" ||
+            { echo "run-trusted-base-gate: could not remove $TRUSTED_ROOT" >&2; return 1; }
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 2' INT TERM
+
+checkout_sha=$(git -C "$REPO_ROOT" rev-parse --verify HEAD)
+candidate_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path index)
+shared_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --shared-index-path)
+git -C "$REPO_ROOT" worktree add --no-checkout --quiet --detach "$TRUSTED_ROOT" "$checkout_sha"
+trusted_index=$(git -C "$TRUSTED_ROOT" rev-parse --path-format=absolute --git-path index)
+[ -z "$shared_index" ] || cp -- "$shared_index" "${trusted_index%/*}/"
+cp -- "$candidate_index" "$trusted_index"
+git -C "$TRUSTED_ROOT" checkout-index --all --prefix="$TRUSTED_ROOT/"
+
+# The one protected-script data exception is captured before the BASE overlay.
+# Never execute candidate validators or accept a worktree/index/ref mismatch.
+# Python is only the BASE-authored index/path parser; seal/hash/syntax authority
+# remains with the BASE shell owners below.
+command -v python3 >/dev/null 2>&1 || die "python3 required for protected data validation"
+candidate_root=$REPO_ROOT
+candidate_tree=$TRUSTED_ROOT
+protected_data=$scratch/protected-data
+if command -v cygpath >/dev/null 2>&1; then
+    candidate_root=$(cygpath -m "$candidate_root")
+    candidate_tree=$(cygpath -m "$candidate_tree")
+    protected_data=$(cygpath -m "$protected_data")
+fi
+protected_state=$(python3 -I - "$candidate_root" "$candidate_tree" "$BASE_SHA" "$HEAD_SHA" "$checkout_sha" "$protected_data" <<'PY'
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+
+repo, tree = map(Path, sys.argv[1:3])
+base, head, checkout, destination = sys.argv[3:]
+manifest = "config/check/bootstrap_protected_scripts.sdn"
+stem = "config/check/bootstrap_protected_scripts"
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit("run-trusted-base-gate: ERROR — " + message)
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(tree), *args])
+
+def physical(path):
+    # lstat also rejects Windows junction/reparse parents, not only symlinks.
+    for item in [*reversed(path.parents), path]:
+        info = item.lstat()
+        require(not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400),
+                "protected path has a linked/reparse component: " + str(item))
+    return path.lstat()
+
+def rows(data):
+    text = data.replace(b"\r", b"").decode("utf-8")
+    result = []
+    header = False
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        if line == "bootstrap_protected_scripts |path, banner_kind, sha256, syntax_shell|":
+            require(not header, "duplicate protected manifest table")
+            header = True
+            continue
+        match = re.fullmatch(r"    ([A-Za-z0-9_./-]+), (sh|bat), ([0-9a-f]{64}), (sh|bash|bat)", line)
+        require(header and match is not None, "malformed protected manifest row")
+        path, banner, digest, shell = match.groups()
+        require(not path.startswith("/") and str(PurePosixPath(path)) == path and ".." not in PurePosixPath(path).parts,
+                "noncanonical protected path")
+        require(path not in [item[0] for item in result], "duplicate protected path")
+        result.append((path, banner, digest, shell))
+    require(header and result, "empty protected manifest")
+    return text, result
+
+base_manifest = git("show", base + ":" + manifest)
+base_text, base_rows = rows(base_manifest)
+entries = {}
+for record in git("ls-files", "--stage", "-z", "--", stem + "*", *[row[0] for row in base_rows]).split(b"\0"):
+    if not record:
+        continue
+    metadata, name = record.split(b"\t", 1)
+    mode, oid, stage = metadata.decode("ascii").split()
+    entries.setdefault(name.decode("utf-8"), []).append((mode, oid, stage))
+
+def candidate(path, data=False):
+    found = entries.get(path, [])
+    require(len(found) == 1 and found[0][2] == "0", "protected input requires unique stage-0 entry: " + path)
+    mode, oid, _ = found[0]
+    require(mode in (("100644",) if data else ("100644", "100755")), "protected input is not ordinary regular data: " + path)
+    committed = git("ls-tree", "-z", checkout, "--", path).rstrip(b"\0")
+    require(committed == (mode + " blob " + oid + "\t" + path).encode(), "protected index differs from checkout ref: " + path)
+    limit = max(4096, 2 * len(base_manifest)) if path == manifest else (0 if data else 16 * 1024 * 1024)
+    require(int(git("cat-file", "-s", oid)) <= limit, "protected input exceeds its byte bound: " + path)
+    blob = git("cat-file", "blob", oid)
+    for root in (repo, tree):
+        source = root / path
+        info = physical(source)
+        require(stat.S_ISREG(info.st_mode), "protected input is not a physical regular file: " + path)
+        require(info.st_size <= 2 * limit, "protected physical input exceeds its byte bound: " + path)
+        with source.open("rb") as stream:
+            observed = stream.read(2 * limit + 1)
+        require(len(observed) <= 2 * limit, "protected physical input grew past its byte bound: " + path)
+        # The BASE protected manifest hashes known text after CR removal, and
+        # BASE .gitattributes checks out .bat/.cmd as CRLF. Keep Git mode/blob
+        # identity exact; normalize only these closed protected text bytes.
+        require(observed.replace(b"\r", b"") == blob.replace(b"\r", b""),
+                "protected worktree differs from index: " + path)
+    return blob
+
+candidate_manifest = candidate(manifest, True)
+candidate_text, candidate_rows = rows(candidate_manifest)
+require([(p, b, s) for p, b, _, s in candidate_rows] == [(p, b, s) for p, b, _, s in base_rows],
+        "protected path inventory, banner or syntax policy differs from BASE")
+require(re.sub(r"[0-9a-f]{64}", "DIGEST", candidate_text) == re.sub(r"[0-9a-f]{64}", "DIGEST", base_text),
+        "only protected digest changes may overlay BASE data")
+for path, _, _, _ in base_rows:
+    candidate(path)
+namespace = [name for name in entries if name.startswith(stem)]
+for root in (repo, tree):
+    physical_namespace = {"config/check/" + entry.name for entry in (root / "config/check").iterdir()
+                          if entry.name.startswith("bootstrap_protected_scripts")}
+    require(physical_namespace == set(namespace), "protected physical namespace differs from candidate index")
+seals = [name for name in namespace if re.fullmatch(re.escape(stem) + r"\.(?:xxh3_[0-9a-f]{16}|crc32_[0-9a-f]{8}|blake3_[0-9a-f]{64})\.csm", name)]
+require(len(seals) == 1 and set(namespace) == {manifest, seals[0]}, "protected data requires exactly one seal and no extra entries")
+seal = seals[0]
+require(candidate(seal, True) == b"", "protected seal must be empty regular data")
+base_namespace = git("ls-tree", "-rz", "--name-only", base, "--", "config/check/").decode().split("\0")
+base_seals = [name for name in base_namespace if name.startswith(stem + ".") and name.endswith(".csm")]
+require(len(base_seals) == 1, "BASE protected seal is ambiguous")
+changed = candidate_manifest != base_manifest or seals != base_seals
+if changed:
+    # --ref is the permission gate's explicit PR head, which can differ from
+    # the checkout's synthetic merge commit. Changed data must be in that head.
+    for path in (manifest, seal, *[row[0] for row in base_rows]):
+        mode, oid, _ = entries[path][0]
+        committed = git("ls-tree", "-z", head, "--", path).rstrip(b"\0")
+        require(committed == (mode + " blob " + oid + "\t" + path).encode(),
+                "changed protected inputs differ from explicit candidate ref: " + path)
+output = Path(destination)
+output.mkdir()
+(output / "manifest").write_bytes(candidate_manifest)
+(output / "seal-name").write_text(Path(seal).name, encoding="ascii")
+(output / "seal").write_bytes(b"")
+print("changed" if changed else "unchanged")
+PY
+) || die "protected candidate data validation failed"
+
+# The gate overlay owns these paths. Reject aliased parents before replacing
+# the directories, without dereferencing any candidate links.
+for parent in scripts config; do
+    path="$TRUSTED_ROOT/$parent"
+    if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        die "candidate $parent is not a physical directory"
+    fi
+done
+rm -rf -- "$TRUSTED_ROOT/scripts/check" "$TRUSTED_ROOT/config/check"
+git -C "$REPO_ROOT" archive -o "$scratch/base-gates.tar" "$BASE_SHA" scripts/check config/check
+tar -xf "$scratch/base-gates.tar" -C "$TRUSTED_ROOT"
+
+# Take only this named input from the candidate index as regular blob data.
+# The BASE scanner still validates its declarations and removal-only policy.
+baseline=scripts/check/private_import_baseline.txt
+baseline_entry=$(git -C "$TRUSTED_ROOT" ls-files --stage -- "$baseline")
+if [ -n "$baseline_entry" ]; then
+    set -- $baseline_entry
+    [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$baseline" ] ||
+        die "candidate private-import baseline has no unique stage-0 entry"
+    case "$1" in 100644|100755) ;; *) die "candidate private-import baseline is not a regular file" ;; esac
+    [ ! -L "$TRUSTED_ROOT/$baseline" ] || die "BASE private-import baseline is a symlink"
+    git -C "$TRUSTED_ROOT" cat-file blob "$2" > "$TRUSTED_ROOT/$baseline"
+elif [ -e "$TRUSTED_ROOT/$baseline" ] || [ -L "$TRUSTED_ROOT/$baseline" ]; then
+    die "candidate private-import baseline is missing"
+fi
+
+# Ratchet baselines a PR may only shrink: see SHRINK_ONLY_BASELINES above.
+mkdir "$scratch/shrink-only"
+# shellcheck disable=SC2086
+overlay_shrink_only_baselines "$REPO_ROOT" "$BASE_SHA" "$TRUSTED_ROOT" "$scratch/shrink-only" $SHRINK_ONLY_BASELINES
+
+# Only the manifest and its one empty seal cross the trust boundary. Everything
+# interpreting them (including permission, seal policy, tools and gate list)
+# has already been restored from BASE. No candidate approval flag is read.
+if [ "$protected_state" = changed ]; then
+    permission_log=$scratch/protected-permission.log
+    sh "$TRUSTED_ROOT/scripts/check/check-protected-bootstrap-user-permission.shs" \
+        --root "$REPO_ROOT" --base "$BASE_SHA" --head "$HEAD_SHA" --require-permission \
+        > "$permission_log" 2>&1 || { cat "$permission_log" >&2; die "protected data overlay is not authorized"; }
+    cat "$permission_log"
+    grep -Fq 'bootstrap script change(s) authorized (' "$permission_log" ||
+        die "permission gate did not authenticate a protected change"
+fi
+seal_name=$(cat "$protected_data/seal-name")
+for base_seal in "$TRUSTED_ROOT/config/check/bootstrap_protected_scripts".*.csm; do
+    [ ! -L "$base_seal" ] || die "BASE protected seal is a symlink"
+    [ ! -e "$base_seal" ] || rm -f -- "$base_seal"
+done
+cp -- "$protected_data/manifest" "$TRUSTED_ROOT/config/check/bootstrap_protected_scripts.sdn"
+cp -- "$protected_data/seal" "$TRUSTED_ROOT/config/check/$seal_name"
+if [ "$protected_state" = changed ]; then
+    # This BASE owner enforces its strict algorithm, actual script bytes,
+    # protected banners, syntax shells and path checks; authorization alone
+    # never admits a reseal. The ordinary BASE dispatcher still runs unchanged.
+    sh "$TRUSTED_ROOT/scripts/check/fast-verify-bootstrap-scripts.shs" --root "$TRUSTED_ROOT" ||
+        die "protected data does not pass BASE integrity/syntax/path validation"
+fi
+
+# Candidate scripts/config .shs files as DATA for BASE checkers that opt in;
+# see export_candidate_shs_data. Exported from the candidate index, never run.
+export_candidate_shs_data "$TRUSTED_ROOT" "$scratch/candidate-shs-data"
+
+TRUSTED_GATE_CANDIDATE_DATA_ROOT="$scratch/candidate-shs-data" \
+RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
+    sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
+    --tier "$TIER" \
+    --range "$RANGE" \
+    --ref "$HEAD_SHA" \
+    --base "$BASE_SHA" \
+    --manifest-rev "$BASE_SHA" \
+    --jobs "$JOBS" \
+    --budget "$BUDGET"

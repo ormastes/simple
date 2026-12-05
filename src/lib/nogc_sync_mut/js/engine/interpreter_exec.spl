@@ -8,30 +8,90 @@ use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
 use std.js.types.ast_types.SwitchCase
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
-use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, MAX_SCRIPT_EXECUTION_STEPS}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_script}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, _js_is_polyfilled_builtin}
+
+fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.LetDecl(_, _): true
+        JsStatement.ConstDecl(_, _): true
+        JsStatement.FnDecl(_, _, _): true
+        JsStatement.ClassDecl(_, _, _, _): true
+        JsStatement.DestructVarDecl(_, _, kind): kind != "var"
+        JsStatement.LabeledStmt(_, body): _stmt_is_lexical_decl(body)
+        _: false
+
+# A `for (var k in/of ...)` body: the parser starts it with VarHoist([k]).
+fn _js_for_var_head(binding: text, body: [JsStatement]) -> bool:
+    if body.len() == 0:
+        return false
+    match body[0]:
+        JsStatement.VarHoist(names): names.len() == 1 and names[0] == binding
+        _: false
+
+fn _stmts_have_lexical_decl(stmts: [JsStatement]) -> bool:
+    var i = 0
+    val n = stmts.len()
+    while i < n:
+        if _stmt_is_lexical_decl(stmts[i]):
+            return true
+        i = i + 1
+    false
 
 impl JsInterpreter:
+    # Start a task with a full step budget; scopes created before it are not
+    # charged to it.
+    me _begin_task_budget():
+        self.execution_steps_remaining = self.execution_step_budget
+        self.execution_env_seen = self.env_stack.next_id
+        self.execution_limit_hit = false
+
     # Execute a full program (list of statements)
     me execute(program: [JsStatement]) -> JsBrowserResult<JsValue>:
-        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
-        self.execution_limit_hit = false
+        self._begin_task_budget()
         self.control_return = false
         self.control_break = false
         self.control_continue = false
+        self.break_label = ""
+        self.pending_loop_label = ""
         self.control_thrown = false
         self.thrown_value = JsValue.Undefined
+        # A script that ended in Err may have skipped frame pops and nesting
+        # decrements; each script starts from an empty stack.
+        self.call_stack = []
+        self.bc_reg_top = 0
+        self.bc_stack_top = 0
+        self.bc_call_args_top = 0
+        self.js_nesting = 0
         var result = JsValue.Undefined
-        var i = 0
-        val len = program.len()
-        while i < len:
-            val stmt = program[i]
-            result = self.exec_statement(stmt, self.global_env)?
-            if self.control_return or self.control_thrown:
-                break
-            i = i + 1
+        var compiled_ran = false
+        if self.bytecode.enabled:
+            match js_compile_script(program):
+                Some(script_code):
+                    compiled_ran = true
+                    result = self._bytecode_run_script(script_code)?
+                None: pass_dn
+        if not compiled_ran:
+            var i = 0
+            val len = program.len()
+            while i < len:
+                val stmt = program[i]
+                result = self.exec_statement(stmt, self.global_env)?
+                if self.control_return or self.control_thrown:
+                    break
+                i = i + 1
+        # eval_expression returns Err at the limit and `?` carries it here; this
+        # catches a native helper that dropped that Err. A stopped script is
+        # an error, never a successful run.
+        if self.execution_limit_hit:
+            self.control_return = false
+            self.control_thrown = false
+            self.thrown_value = JsValue.Undefined
+            return Err(js_script_error("RangeError: Script execution step limit reached"))
         if self.control_thrown:
             val msg = js_to_string(self.thrown_value)
             self.control_thrown = false
@@ -45,74 +105,204 @@ impl JsInterpreter:
             self.logger.warn("Function recursion exceeded maximum depth")
             self.control_return = true
             return Ok(JsValue.Undefined)
+        if self.js_nesting >= JS_MAX_NESTING:
+            return self._js_nesting_range_error()
+        # Weight 2: each level is this frame plus the exec_* helper it calls.
+        self.js_nesting = self.js_nesting + 2
         match stmt:
             JsStatement.VarDecl(name, init):
-                return self.exec_var_decl(name, init, env)
+                return self._nest_out(self.exec_var_stmt(name, init, env), 2)
+            JsStatement.VarHoist(names):
+                self.exec_var_hoist(names, env)
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsStatement.ExprStmt(expr):
-                return self.eval_expression(expr, env)
+                return self._nest_out(self.eval_expression(expr, env), 2)
             JsStatement.Return(value):
-                return self.exec_return(value, env)
+                return self._nest_out(self.exec_return(value, env), 2)
             JsStatement.If(cond, then_body, else_body):
-                return self.exec_if(cond, then_body, else_body, env)
+                return self._nest_out(self.exec_if(cond, then_body, else_body, env), 2)
             JsStatement.While(cond, body):
-                return self.exec_while(cond, body, env)
+                return self._nest_out(self.exec_while(cond, body, env), 2)
             JsStatement.For(init, cond, update, body):
-                return self.exec_for(init, cond, update, body, env)
+                return self._nest_out(self.exec_for(init, cond, update, body, env), 2)
             JsStatement.Block(stmts):
-                val block_env = self.env_stack.create_env(env)
+                val block_env = if _stmts_have_lexical_decl(stmts): self.env_stack.create_block_env(env) else: env
                 var result = JsValue.Undefined
                 var idx = 0
                 val slen = stmts.len()
                 while idx < slen:
-                    result = self.exec_statement(stmts[idx], block_env)?
+                    val stmt_step = self.exec_statement(stmts[idx], block_env)
+                    if stmt_step.is_err():
+                        if block_env != env:
+                            self._release_call_frames(block_env)
+                        return self._nest_out(stmt_step, 2)
+                    result = stmt_step?
                     if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                         break
                     idx = idx + 1
-                return Ok(result)
+                if block_env != env:
+                    self._release_call_frames(block_env)
+                return self._nest_out(Ok(result), 2)
             JsStatement.FnDecl(name, params, body):
-                return self.exec_function_decl(name, params, body, env)
+                return self._nest_out(self.exec_function_decl(name, params, body, env), 2)
             JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
-                return self.exec_try_catch(try_body, catch_param, catch_body, finally_body, env)
+                return self._nest_out(self.exec_try_catch(try_body, catch_param, catch_body, finally_body, env), 2)
             JsStatement.Switch(discriminant, cases):
-                return self.exec_switch(discriminant, cases, env)
+                return self._nest_out(self.exec_switch(discriminant, cases, env), 2)
             JsStatement.ForIn(binding, object, body):
-                return self.exec_for_in(binding, object, body, env)
+                return self._nest_out(self.exec_for_in(binding, object, body, env), 2)
             JsStatement.ForOf(binding, iterable, body):
-                return self.exec_for_of(binding, iterable, body, env)
+                return self._nest_out(self.exec_for_of(binding, iterable, body, env), 2)
             JsStatement.ThrowStmt(expr):
-                return self.exec_throw(expr, env)
+                return self._nest_out(self.exec_throw(expr, env), 2)
             JsStatement.BreakStmt:
                 self.control_break = true
+                return self._nest_out(Ok(JsValue.Undefined), 2)
+            JsStatement.ContinueStmt:
+                self.control_continue = true
+                return self._nest_out(Ok(JsValue.Undefined), 2)
+            JsStatement.ClassDecl(name, parent_name, constructor, methods):
+                return self._nest_out(self.exec_class_decl(name, parent_name, constructor, methods, env), 2)
+            JsStatement.LetDecl(name, init):
+                return self._nest_out(self.exec_var_decl(name, init, false, env), 2)
+            JsStatement.ConstDecl(name, init):
+                return self._nest_out(self.exec_var_decl(name, init, true, env), 2)
+            JsStatement.DestructVarDecl(pattern, init, kind):
+                return self._nest_out(self.exec_destruct_decl(pattern, init, kind, env), 2)
+            JsStatement.DoWhile(cond, body):
+                return self._nest_out(self.exec_do_while(cond, body, env), 2)
+            JsStatement.LabeledStmt(label, body):
+                return self._nest_out(self.exec_labeled(label, body, env), 2)
+
+    # `L: stmt`. The parser encodes `break L` / `continue L` as a labeled
+    # BreakStmt / ContinueStmt. A loop learns its own label through
+    # pending_loop_label; a `break L` leaves every loop and is consumed here.
+    me exec_labeled(label: text, body: JsStatement, env: i64) -> JsBrowserResult<JsValue>:
+        match body:
+            JsStatement.BreakStmt:
+                self.control_break = true
+                self.break_label = label
                 return Ok(JsValue.Undefined)
             JsStatement.ContinueStmt:
                 self.control_continue = true
+                self.break_label = label
                 return Ok(JsValue.Undefined)
-            JsStatement.ClassDecl(name, parent_name, constructor, methods):
-                return self.exec_class_decl(name, parent_name, constructor, methods, env)
-            JsStatement.LetDecl(name, init):
-                return self.exec_var_decl(name, init, env)
-            JsStatement.ConstDecl(name, init):
-                return self.exec_var_decl(name, init, env)
-            JsStatement.DestructVarDecl(pattern, init, kind):
-                return self.exec_destruct_decl(pattern, init, env)
-            JsStatement.DoWhile(cond, body):
-                return self.exec_do_while(cond, body, env)
-            JsStatement.LabeledStmt(label, body):
-                return self.exec_statement(body, env)
+            JsStatement.For(_, _, _, _): self.pending_loop_label = label
+            JsStatement.While(_, _): self.pending_loop_label = label
+            JsStatement.DoWhile(_, _): self.pending_loop_label = label
+            JsStatement.ForIn(_, _, _): self.pending_loop_label = label
+            JsStatement.ForOf(_, _, _): self.pending_loop_label = label
+            _: pass_dn
+        val result = self.exec_statement(body, env)?
+        self.pending_loop_label = ""
+        if self.control_break and self.break_label == label:
+            self.control_break = false
+            self.break_label = ""
+        Ok(result)
 
-    # Variable declaration
-    me exec_var_decl(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+    # `var name = init`: the binding lives in the var scope (the function,
+    # module or global frame), already declared there by the VarHoist the
+    # parser put at the start of the body.
+    me exec_var_stmt(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self.env_stack.define_var(env, name, value)
+        val scope = self.env_stack.var_scope(env)
+        if scope == self.global_env:
+            self._define_global_var(name, value, true)
+        else:
+            self.env_stack.define_var(scope, name, value)
+        Ok(value)
+
+    # True when `name` is already bound in the global environment (an explicit
+    # script/global binding, a host object/property, or a lazy builtin).
+    me _global_already_bound(name: text) -> bool:
+        if self.lookup_global_value(name).is_some():
+            return true
+        if self.host_window_id >= 0:
+            if name == "window" or name == "self" or name == "globalThis":
+                return true
+            if self.object_store.find_prop_slot(self.host_window_id, name) >= 0:
+                return true
+        if name == "document" and self.host_document_id >= 0:
+            return true
+        if name == "location" and self.host_location_id >= 0:
+            return true
+        if name == "navigator" and self.host_navigator_id >= 0:
+            return true
+        if name == "chrome" and self.host_chrome_id >= 0:
+            return true
+        if name == "sessionStorage" and self.host_session_storage_id >= 0:
+            return true
+        if name == "localStorage" and self.host_local_storage_id >= 0:
+            return true
+        if name == "Promise" or name == "fetch":
+            return true
+        if self.node_compat_enabled and (name == "require" or name == "Buffer" or name == "process"):
+            return true
+        if name == "String" or name == "Number" or name == "Boolean" or name == "RegExp":
+            return true
+        if (name == "setImmediate" or name == "clearImmediate" or name == "setTimeout"
+            or name == "clearTimeout" or name == "requestAnimationFrame" or name == "cancelAnimationFrame"):
+            return true
+        if _js_is_polyfilled_builtin(name) or self._is_builtin_global_name(name):
+            return true
+        name == "Array" or name == "Object" or name == "Function"
+
+    # Declare each hoisted `var` name as undefined in the var scope unless it
+    # is already bound there: a parameter, an earlier value, or (in the
+    # global frame) a builtin or host global.
+    me exec_var_hoist(names: [text], env: i64):
+        val scope = self.env_stack.var_scope(env)
+        if scope != self.global_env:
+            self.env_stack.declare_absent(scope, names)
+            return
+        for name in names:
+            if not self._global_already_bound(name):
+                self._define_global_var(name, JsValue.Undefined, true)
+
+    # Bind a for-in/of loop variable for one iteration. A `var` head
+    # (var_head) also writes the function-scoped binding, which outlives the
+    # loop.
+    me _bind_loop_var(iter_env: i64, env: i64, binding: text, var_head: bool, value: JsValue):
+        self.env_stack.define_var(iter_env, binding, value)
+        if var_head:
+            val vscope = self.env_stack.var_scope(env)
+            if vscope == self.global_env:
+                self._define_global_var(binding, value, true)
+            else:
+                self.env_stack.define_var(vscope, binding, value)
+
+    me _bind_decl_name(name: text, value: JsValue, kind: text, env: i64):
+        if kind == "var":
+            val scope = self.env_stack.var_scope(env)
+            if scope == self.global_env:
+                self._define_global_var(name, value, true)
+            else:
+                self.env_stack.define_var(scope, name, value)
+        elif env == self.global_env:
+            self.env_stack.define_global_lexical(name, value, kind == "const")
+        else:
+            self.env_stack.define_var(env, name, value)
+
+    # let/const declaration (block-scoped: the current env; top-level goes into
+    # global_lexical so it does not leak onto window).
+    me exec_var_decl(name: text, init: JsExpression, is_const: bool, env: i64) -> JsBrowserResult<JsValue>:
+        val value = self.eval_expression(init, env)?
+        if env == self.global_env:
+            self.env_stack.define_global_lexical(name, value, is_const)
+        else:
+            self.env_stack.define_var(env, name, value)
         Ok(value)
 
     # Destructuring declaration: const {a, b} = obj; const [x, y] = arr
-    me exec_destruct_decl(pattern: JsExpression, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+    me exec_destruct_decl(pattern: JsExpression, init: JsExpression, kind: text, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self._bind_pattern(pattern, value, env)
+        self._bind_pattern_kind(pattern, value, kind, env)
         Ok(value)
 
     me _bind_pattern(pattern: JsExpression, value: JsValue, env: i64):
+        self._bind_pattern_kind(pattern, value, "let", env)
+
+    me _bind_pattern_kind(pattern: JsExpression, value: JsValue, kind: text, env: i64):
         match pattern:
             JsExpression.ObjectPattern(props):
                 match value:
@@ -121,13 +311,22 @@ impl JsInterpreter:
                         while i < props.len():
                             val dp = props[i]
                             val bound_val = self.get_object_property(id, dp.key)
-                            match dp.value:
-                                JsExpression.Identifier(name):
-                                    self.env_stack.define_var(env, name, bound_val)
-                                _: pass_dn
+                            self._bind_target_kind(dp.value, bound_val, kind, env)
                             i = i + 1
                     _: pass_dn
             JsExpression.ArrayPattern(elements):
+                # `var [a, b] = gen()` destructures any iterable, taking only
+                # one value per slot unless a rest element wants them all.
+                var want = elements.len()
+                for el in elements:
+                    match el:
+                        JsExpression.SpreadElement(_): want = -1
+                        _: pass_dn
+                match self.iterable_values_up_to(value, want):
+                    Ok(Some(values)):
+                        self._bind_pattern_kind(pattern, JsValue.Array(id: self.object_store.create_array_from(values)), kind, env)
+                        return
+                    _: pass_dn
                 match value:
                     JsValue.Array(id):
                         var i = 0
@@ -144,46 +343,75 @@ impl JsInterpreter:
                                                 rest.push(self.object_store.get_by_index(id, ri))
                                                 ri = ri + 1
                                             val rest_id = self.object_store.create_array_from(rest)
-                                            self.env_stack.define_var(env, name, JsValue.Array(id: rest_id))
+                                            self._bind_decl_name(name, JsValue.Array(id: rest_id), kind, env)
                                         _: pass_dn
-                                JsExpression.Identifier(name):
-                                    val elem_val = self.object_store.get_by_index(id, i)
-                                    self.env_stack.define_var(env, name, elem_val)
-                                _: pass_dn
+                                _:
+                                    self._bind_target_kind(elem, self.object_store.get_by_index(id, i), kind, env)
                             i = i + 1
                     _: pass_dn
             _: pass_dn
 
+    # One destructuring target: a name, a nested pattern, or `target = default`
+    # (the default is evaluated only when the value is undefined).
+    me _bind_target(target: JsExpression, value: JsValue, env: i64):
+        self._bind_target_kind(target, value, "let", env)
+
+    me _bind_target_kind(target: JsExpression, value: JsValue, kind: text, env: i64):
+        match target:
+            JsExpression.Identifier(name):
+                self._bind_decl_name(name, value, kind, env)
+            JsExpression.Assignment(inner, default_expr):
+                var v = value
+                match value:
+                    JsValue.Undefined:
+                        match self.eval_expression(default_expr, env):
+                            Ok(dv): v = dv
+                            Err(_): pass_dn
+                    _: pass_dn
+                self._bind_target_kind(inner, v, kind, env)
+            _:
+                self._bind_pattern_kind(target, value, kind, env)
+
     # Do-while loop
     me exec_do_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         var result = JsValue.Undefined
         var cont = true
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
-        while cont and iteration < max_iterations:
-            val loop_env = self.env_stack.create_env(env)
+        val needs_loop_env = _stmts_have_lexical_decl(body)
+        while cont:
+            val loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             var bi = 0
             while bi < body.len():
-                result = self.exec_statement(body[bi], loop_env)?
+                val step = self.exec_statement(body[bi], loop_env)
+                if step.is_err():
+                    if loop_env != env:
+                        self._release_call_frames(loop_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 bi = bi + 1
+            if loop_env != env:
+                self._release_call_frames(loop_env)
             if should_exit:
                 break
             val cond_val = self.eval_expression(cond, env)?
             cont = is_truthy(cond_val)
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("Do-while loop exceeded maximum iterations")
         Ok(result)
 
     # If / else
@@ -191,95 +419,149 @@ impl JsInterpreter:
         val cond_val = self.eval_expression(cond, env)?
         var result = JsValue.Undefined
         if is_truthy(cond_val):
-            val then_env = self.env_stack.create_env(env)
+            val then_env = if _stmts_have_lexical_decl(then_body): self.env_stack.create_block_env(env) else: env
             var i = 0
             val len = then_body.len()
             while i < len:
-                result = self.exec_statement(then_body[i], then_env)?
+                val step = self.exec_statement(then_body[i], then_env)
+                if step.is_err():
+                    if then_env != env:
+                        self._release_call_frames(then_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown or self.control_break or self.control_continue:
                     break
                 i = i + 1
+            if then_env != env:
+                self._release_call_frames(then_env)
         else:
             if else_body.len() > 0:
-                val else_env = self.env_stack.create_env(env)
+                val else_env = if _stmts_have_lexical_decl(else_body): self.env_stack.create_block_env(env) else: env
                 var i = 0
                 val len = else_body.len()
                 while i < len:
-                    result = self.exec_statement(else_body[i], else_env)?
+                    val step = self.exec_statement(else_body[i], else_env)
+                    if step.is_err():
+                        if else_env != env:
+                            self._release_call_frames(else_env)
+                        return step
+                    result = step?
                     if self.control_return or self.control_thrown or self.control_break or self.control_continue:
                         break
                     i = i + 1
+                if else_env != env:
+                    self._release_call_frames(else_env)
         Ok(result)
 
     # While loop
     me exec_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         var result = JsValue.Undefined
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
-        while iteration < max_iterations:
+        val needs_loop_env = _stmts_have_lexical_decl(body)
+        while true:
             val cond_val = self.eval_expression(cond, env)?
             if not is_truthy(cond_val):
                 break
-            val loop_env = self.env_stack.create_env(env)
+            val loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             var i = 0
             val len = body.len()
             while i < len:
-                result = self.exec_statement(body[i], loop_env)?
+                val step = self.exec_statement(body[i], loop_env)
+                if step.is_err():
+                    if loop_env != env:
+                        self._release_call_frames(loop_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 i = i + 1
+            if loop_env != env:
+                self._release_call_frames(loop_env)
             if should_exit:
                 break
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("While loop exceeded maximum iterations")
         Ok(result)
 
     # For loop
     # Note: var declarations in init execute in parent env (JS var is function-scoped)
     me exec_for(init: JsStatement, cond: JsExpression, update: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
-        self.exec_statement(init, env)?
-        val for_env = self.env_stack.create_env(env)
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
+        match init:
+            JsStatement.Block(stmts):
+                # Several declarators (`let i = 0, j = 1`) share the loop's
+                # scope; a Block would give lexical ones a throwaway env.
+                for s in stmts:
+                    self.exec_statement(s, env)?
+            _:
+                self.exec_statement(init, env)?
+        val for_env = if _stmt_is_lexical_decl(init): self.env_stack.create_block_env(env) else: env
+        val needs_iter_env = _stmts_have_lexical_decl(body)
 
         var result = JsValue.Undefined
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
-        while iteration < max_iterations:
-            val cond_val = self.eval_expression(cond, for_env)?
+        while true:
+            val cond_step = self.eval_expression(cond, for_env)
+            if cond_step.is_err():
+                if for_env != env:
+                    self._release_call_frames(for_env)
+                return cond_step
+            val cond_val = cond_step?
             if not is_truthy(cond_val):
                 break
-            val iter_env = self.env_stack.create_env(for_env)
+            val iter_env = if needs_iter_env: self.env_stack.create_block_env(for_env) else: for_env
             var i = 0
             val len = body.len()
             while i < len:
-                result = self.exec_statement(body[i], iter_env)?
+                val step = self.exec_statement(body[i], iter_env)
+                if step.is_err():
+                    if iter_env != for_env:
+                        self._release_call_frames(iter_env)
+                    if for_env != env:
+                        self._release_call_frames(for_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 i = i + 1
+            if iter_env != for_env:
+                self._release_call_frames(iter_env)
             if should_exit:
                 break
-            self.eval_expression(update, for_env)?
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("For loop exceeded maximum iterations")
+            val upd_step = self.eval_expression(update, for_env)
+            if upd_step.is_err():
+                if for_env != env:
+                    self._release_call_frames(for_env)
+                return upd_step
+        if for_env != env:
+            self._release_call_frames(for_env)
         Ok(result)
 
     # Return statement
@@ -291,103 +573,156 @@ impl JsInterpreter:
 
     # Function declaration — store in function registry
     me exec_function_decl(name: text, params: [text], body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        self.env_stack.mark_captured(env)
         val fn_id = self.functions.len()
-        val js_fn = JsFunction(name: name, params: params, body: body, closure_env: env, is_arrow: false)
+        val js_fn = JsFunction.make(name, params, body, env, false)
         self.functions.push(js_fn)
         val fn_val = JsValue.Function(id: fn_id)
-        self.env_stack.define_var(env, name, fn_val)
+        if env == self.global_env:
+            self._define_global_var(name, fn_val, true)
+        else:
+            self.env_stack.define_var(env, name, fn_val)
         Ok(fn_val)
 
     # Try/catch/finally
     me exec_try_catch(try_body: [JsStatement], catch_param: text, catch_body: [JsStatement], finally_body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
-        val try_env = self.env_stack.create_env(env)
+        val try_env = self.env_stack.create_block_env(env)
         var result = JsValue.Undefined
 
         # Execute try body
         var i = 0
         val tlen = try_body.len()
         while i < tlen:
-            result = self.exec_statement(try_body[i], try_env)?
+            val step = self.exec_statement(try_body[i], try_env)
+            if step.is_err():
+                self._release_call_frames(try_env)
+                return step
+            result = step?
             if self.control_return or self.control_break or self.control_continue:
                 break
             if self.control_thrown:
                 break
             i = i + 1
+        self._release_call_frames(try_env)
 
         # If exception was thrown, execute catch body
         if self.control_thrown and catch_body.len() > 0:
             self.control_thrown = false
-            val caught_value = self.thrown_value
+            val caught_value = self._caught_error_value(self.thrown_value)
             self.thrown_value = JsValue.Undefined
-            val catch_env = self.env_stack.create_env(env)
+            val catch_env = self.env_stack.create_block_env(env)
             if catch_param != "":
                 self.env_stack.define_var(catch_env, catch_param, caught_value)
             var ci = 0
             val clen = catch_body.len()
             while ci < clen:
-                result = self.exec_statement(catch_body[ci], catch_env)?
+                val cstep = self.exec_statement(catch_body[ci], catch_env)
+                if cstep.is_err():
+                    self._release_call_frames(catch_env)
+                    return cstep
+                result = cstep?
                 if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                     break
                 ci = ci + 1
+            self._release_call_frames(catch_env)
 
         # Always execute finally body
         if finally_body.len() > 0:
-            val finally_env = self.env_stack.create_env(env)
+            # The pending completion (throw, return, break, continue) waits
+            # while finally runs, and resumes unless finally ends abruptly.
+            val p_thrown = self.control_thrown
+            val p_value = self.thrown_value
+            val p_return = self.control_return
+            val p_return_value = self.return_value
+            val p_break = self.control_break
+            val p_continue = self.control_continue
+            self.control_thrown = false
+            self.control_return = false
+            self.control_break = false
+            self.control_continue = false
+            val finally_env = self.env_stack.create_block_env(env)
             var fi = 0
             val flen = finally_body.len()
             while fi < flen:
-                self.exec_statement(finally_body[fi], finally_env)?
+                val fstep = self.exec_statement(finally_body[fi], finally_env)
+                if fstep.is_err():
+                    self._release_call_frames(finally_env)
+                    return fstep
                 if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                     break
                 fi = fi + 1
+            self._release_call_frames(finally_env)
+            if not (self.control_return or self.control_break or self.control_continue or self.control_thrown):
+                self.control_thrown = p_thrown
+                self.thrown_value = p_value
+                self.control_return = p_return
+                self.return_value = p_return_value
+                self.control_break = p_break
+                self.control_continue = p_continue
 
         Ok(result)
 
-    # Switch statement
+    # Switch statement. Every `case` test runs first (in order); `default`
+    # is the entry point only when none matches, wherever it appears, and
+    # execution falls through from the entry clause onward.
     me exec_switch(discriminant: JsExpression, cases: [SwitchCase], env: i64) -> JsBrowserResult<JsValue>:
         val disc_val = self.eval_expression(discriminant, env)?
         var result = JsValue.Undefined
-        var matched = false
         var should_exit = false
-        var ci = 0
         val case_count = cases.len()
+        var start = -1
+        var default_index = -1
+        var ti = 0
+        while ti < case_count and start < 0:
+            if val Some(test) = cases[ti].test:
+                val test_val = self.eval_expression(test, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                if strict_equals(disc_val, test_val):
+                    start = ti
+            elif default_index < 0:
+                default_index = ti
+            ti = ti + 1
+        if start < 0:
+            start = default_index
+        if start < 0:
+            return Ok(result)
+        var ci = start
         while ci < case_count:
             val sc = cases[ci]
-            if not matched:
-                if val Some(test) = sc.test:
-                    val test_val = self.eval_expression(test, env)?
-                    if strict_equals(disc_val, test_val):
-                        matched = true
-                else:
-                    # default clause
-                    matched = true
-            if matched:
-                val case_env = self.env_stack.create_env(env)
-                var si = 0
-                val slen = sc.consequent.len()
-                while si < slen:
-                    val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
-                    if self.control_break:
+            val case_env = self.env_stack.create_block_env(env)
+            var si = 0
+            val slen = sc.consequent.len()
+            while si < slen:
+                val cstep = self.exec_statement(sc.consequent[si], case_env)
+                if cstep.is_err():
+                    self._release_call_frames(case_env)
+                    return cstep
+                val stmt_result = cstep?
+                if self.control_break:
+                    if self.break_label == "":
                         self.control_break = false
-                        should_exit = true
-                        break
-                    result = stmt_result
-                    if self.control_return or self.control_thrown:
-                        should_exit = true
-                        break
-                    if self.control_continue:
-                        should_exit = true
-                        break
-                    si = si + 1
-                if should_exit:
+                    should_exit = true
                     break
-            ci = ci + 1
+                result = stmt_result
+                if self.control_return or self.control_thrown:
+                    should_exit = true
+                    break
+                if self.control_continue:
+                    should_exit = true
+                    break
+                si = si + 1
+            self._release_call_frames(case_env)
             if should_exit:
                 break
+            ci = ci + 1
         Ok(result)
 
     # For-in loop: iterate object keys
     me exec_for_in(binding: text, object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val var_head = _js_for_var_head(binding, body)
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         val obj_val = self.eval_expression(object, env)?
         var result = JsValue.Undefined
         var should_exit = false
@@ -399,23 +734,33 @@ impl JsInterpreter:
                 while i < len:
                     val prop = obj.properties[i]
                     if prop.enumerable:
-                        val iter_env = self.env_stack.create_env(env)
-                        self.env_stack.define_var(iter_env, binding, JsValue.String(v: prop.key))
+                        val iter_env = self.env_stack.create_block_env(env)
+                        self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: prop.key))
                         var bi = 0
                         val blen = body.len()
                         while bi < blen:
-                            result = self.exec_statement(body[bi], iter_env)?
+                            val bstep = self.exec_statement(body[bi], iter_env)
+                            if bstep.is_err():
+                                self._release_call_frames(iter_env)
+                                return bstep
+                            result = bstep?
                             if self.control_return or self.control_thrown:
                                 should_exit = true
                                 break
                             if self.control_break:
-                                self.control_break = false
+                                if self.break_label == "":
+                                    self.control_break = false
                                 should_exit = true
                                 break
                             if self.control_continue:
+                                if self.break_label != "" and self.break_label != my_label:
+                                    should_exit = true
+                                    break
                                 self.control_continue = false
+                                self.break_label = ""
                                 break
                             bi = bi + 1
+                        self._release_call_frames(iter_env)
                         if should_exit:
                             break
                     i = i + 1
@@ -427,7 +772,17 @@ impl JsInterpreter:
 
     # For-of loop: iterate array elements
     me exec_for_of(binding: text, iterable: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
-        val iter_val = self.eval_expression(iterable, env)?
+        val var_head = _js_for_var_head(binding, body)
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
+        var iter_val = self.eval_expression(iterable, env)?
+        # Strings, Map and Set iterate through their iteration values.
+        match iter_val:
+            JsValue.Array(_): pass_dn
+            _:
+                val iter_items = self._js_iteration_values(iter_val, env)?
+                if val Some(items) = iter_items:
+                    iter_val = JsValue.Array(id: self._js_array_from(items))
         var result = JsValue.Undefined
         var should_exit = false
         match iter_val:
@@ -436,23 +791,33 @@ impl JsInterpreter:
                 var i = 0
                 while i < arr_len:
                     val elem_val = self.object_store.get_by_index(id, i)
-                    val iter_env = self.env_stack.create_env(env)
-                    self.env_stack.define_var(iter_env, binding, elem_val)
+                    val iter_env = self.env_stack.create_block_env(env)
+                    self._bind_loop_var(iter_env, env, binding, var_head, elem_val)
                     var bi = 0
                     val blen = body.len()
                     while bi < blen:
-                        result = self.exec_statement(body[bi], iter_env)?
+                        val bstep = self.exec_statement(body[bi], iter_env)
+                        if bstep.is_err():
+                            self._release_call_frames(iter_env)
+                            return bstep
+                        result = bstep?
                         if self.control_return or self.control_thrown:
                             should_exit = true
                             break
                         if self.control_break:
-                            self.control_break = false
+                            if self.break_label == "":
+                                self.control_break = false
                             should_exit = true
                             break
                         if self.control_continue:
+                            if self.break_label != "" and self.break_label != my_label:
+                                should_exit = true
+                                break
                             self.control_continue = false
+                            self.break_label = ""
                             break
                         bi = bi + 1
+                    self._release_call_frames(iter_env)
                     if should_exit:
                         break
                     i = i + 1
@@ -479,30 +844,40 @@ impl JsInterpreter:
                     while i < length:
                         val chunk_key = "__simple_stream_chunk_" + (cursor + i).to_text()
                         val elem_val = self.get_object_property(id, chunk_key)
-                        val iter_env = self.env_stack.create_env(env)
-                        self.env_stack.define_var(iter_env, binding, elem_val)
+                        val iter_env = self.env_stack.create_block_env(env)
+                        self._bind_loop_var(iter_env, env, binding, var_head, elem_val)
                         i = i + 1
                         var bi = 0
                         val blen = body.len()
                         while bi < blen:
-                            result = self.exec_statement(body[bi], iter_env)?
+                            val bstep = self.exec_statement(body[bi], iter_env)
+                            if bstep.is_err():
+                                self._release_call_frames(iter_env)
+                                return bstep
+                            result = bstep?
                             if self.control_return or self.control_thrown:
                                 should_exit = true
                                 break
                             if self.control_break:
-                                self.control_break = false
+                                if self.break_label == "":
+                                    self.control_break = false
                                 should_exit = true
                                 break
                             if self.control_continue:
+                                if self.break_label != "" and self.break_label != my_label:
+                                    should_exit = true
+                                    break
                                 self.control_continue = false
+                                self.break_label = ""
                                 break
                             bi = bi + 1
+                        self._release_call_frames(iter_env)
                         if should_exit:
                             break
                     self.set_object_property(id, "__simple_stream_cursor", JsValue.Number(v: (cursor + i).to_f64()))
                     self.set_object_property(id, "readableLength", JsValue.Number(v: (length - i).to_f64()))
                 else:
-                    self.logger.warn("for...of requires an iterable")
+                    return self.exec_for_of_iterator(binding, iter_val, body, env)
             _:
                 self.logger.warn("for...of requires an iterable")
         Ok(result)
@@ -515,21 +890,35 @@ impl JsInterpreter:
         Ok(value)
 
     # Class declaration — register constructor and methods as functions on a prototype object
+    # A class member: an accessor (`__simple_get_x` / `__simple_set_x`) is a
+    # hidden slot that turns accessor lookup on; a method is a hidden
+    # (non-enumerable) slot like any built-in prototype method.
+    me _define_class_member(target_id: i64, key: text, value: JsValue):
+        if key.starts_with("__simple_get_") or key.starts_with("__simple_set_"):
+            self.has_accessors = true
+        self._set_hidden_property(target_id, key, value)
+
     me exec_class_decl(name: text, parent_name: text, constructor: JsStatement, methods: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         # Create the prototype object
         val proto_id = self.create_object()
 
         # Set up prototype chain for extends
         if parent_name != "":
-            val parent_val = self.env_stack.get_var(env, parent_name)
+            var parent_val = self.env_stack.get_var(env, parent_name)
+            # Builtins (Error, TypeError ...) live in the global value table.
+            if parent_val.is_none():
+                parent_val = self.lookup_global_value(parent_name)
             if val Some(parent_fn) = parent_val:
                 val parent_fn_id = _get_fn_id(parent_fn)
                 if parent_fn_id >= 0:
-                    val parent_proto = self._find_class_proto(parent_fn_id)
+                    val parent_proto = self._fn_new_proto_id(parent_fn_id, parent_fn)
                     if parent_proto >= 0:
                         self.set_object_property(proto_id, "__proto__", JsValue.Object(id: parent_proto))
 
         # Register methods on the prototype
+        self.env_stack.mark_captured(env)
+        var static_keys: [text] = []
+        var static_fns: [i64] = []
         var mi = 0
         val mlen = methods.len()
         while mi < mlen:
@@ -537,25 +926,63 @@ impl JsInterpreter:
             match method:
                 JsStatement.FnDecl(mname, mparams, mbody):
                     val fn_id = self.functions.len()
-                    val js_fn = JsFunction(name: mname, params: mparams, body: mbody, closure_env: env, is_arrow: false)
+                    val js_fn = JsFunction.make(_js_class_member_base_name(mname), mparams, mbody, env, false)
                     self.functions.push(js_fn)
-                    self.set_object_property(proto_id, mname, JsValue.Function(id: fn_id))
+                    if mname.starts_with("__simple_sfield_"):
+                        static_keys.push("=" + mname.substring(16, mname.byte_len()))
+                        static_fns.push(fn_id)
+                    elif mname.starts_with("__simple_static_"):
+                        static_keys.push(mname.substring(16, mname.byte_len()))
+                        static_fns.push(fn_id)
+                    elif mname == "__simple_fields":
+                        # Instance field step, hidden on the class (_js_init_fields).
+                        static_keys.push(mname)
+                        static_fns.push(fn_id)
+                    else:
+                        self._define_class_member(proto_id, mname, JsValue.Function(id: fn_id))
                 _: pass_dn
             mi = mi + 1
 
         # Register constructor as the class function
         match constructor:
             JsStatement.FnDecl(cname, cparams, cbody):
+                self.env_stack.mark_captured(env)
                 val ctor_id = self.functions.len()
-                val ctor_fn = JsFunction(name: name, params: cparams, body: cbody, closure_env: env, is_arrow: false)
+                val ctor_fn = JsFunction.make(name, cparams, cbody, env, false)
                 self.functions.push(ctor_fn)
                 # Track constructor → prototype mapping for new operator
-                self.class_proto_fns.push(ctor_id)
-                self.class_proto_ids.push(proto_id)
+                self._register_class_proto(ctor_id, proto_id)
                 val class_val = JsValue.Function(id: ctor_id)
-                self.env_stack.define_var(env, name, class_val)
+                if env == self.global_env:
+                    self.env_stack.define_global_lexical(name, class_val, false)
+                else:
+                    self.env_stack.define_var(env, name, class_val)
+                # Static methods, accessors and fields live on the class itself.
+                val class_props_id = self._js_prop_id_w(class_val)
+                var si = 0
+                while si < static_keys.len():
+                    val skey = static_keys[si]
+                    if skey.starts_with("="):
+                        val init_val = self._invoke_function_with_this(static_fns[si], [], env, class_val)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+                        self.set_object_property(class_props_id, skey.substring(1, skey.byte_len()), init_val)
+                    else:
+                        self._define_class_member(class_props_id, skey, JsValue.Function(id: static_fns[si]))
+                    si = si + 1
                 return Ok(class_val)
             _: pass_dn
         Ok(JsValue.Undefined)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+
+# `__simple_static___simple_get_x` -> `x`: the name a member function reports.
+fn _js_class_member_base_name(key: text) -> text:
+    var k = key
+    if k.starts_with("__simple_sfield_"):
+        k = k.substring(16, k.byte_len())
+    if k.starts_with("__simple_static_"):
+        k = k.substring(16, k.byte_len())
+    if k.starts_with("__simple_get_") or k.starts_with("__simple_set_"):
+        k = k.substring(13, k.byte_len())
+    k

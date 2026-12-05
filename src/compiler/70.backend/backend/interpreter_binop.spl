@@ -5,16 +5,113 @@
 use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendError, Value}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
+    interp_hir_expr_unsigned,
     interp_int_to_f64,
+    interp_trace_enabled,
     itrace
 }
 use compiler.backend.interpreter_calls.{interp_binop_disc}
+use std.common.math.math.{math_pow}
+
+fn interp_pow_i64(base: i64, exp: i64) -> i64:
+    """Integer exponentiation by squaring for non-negative exponents."""
+    var acc: i64 = 1
+    var b = base
+    var e = exp
+    while e > 0:
+        if (e & 1) == 1:
+            acc = acc * b
+        e = e >> 1
+        if e > 0:
+            b = b * b
+    acc
+
+fn interp_repeat_text(s: text, count: i64) -> text:
+    """Repeat string `s` `count` times (empty string when `count <= 0`)."""
+    if count <= 0 or s == "":
+        return ""
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push(s)
+        i = i + 1
+    parts.join("")
 
 impl InterpreterBackendImpl:
+    fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, span: Span) -> Result<Value, BackendError>:
+        if interp_trace_enabled():
+            itrace("[EBO] eval_binop enter")
+        var op_t: HirBinOp = op
+        if interp_trace_enabled():
+            itrace("[EBO] op non-nil path disc={interp_binop_disc(op_t)}")
+        match left:
+            case Value.Int(l):
+                match right:
+                    case Value.Int(r):
+                        match op_t:
+                            case HirBinOp.Add:
+                                if interp_trace_enabled():
+                                    itrace("[EBO] Add arm")
+                                    itrace("[EBO] Add left=Int {l}")
+                                return Ok(Value.Int(l + r))
+                            case HirBinOp.Sub:
+                                return Ok(Value.Int(l - r))
+                            case HirBinOp.Mul:
+                                return Ok(Value.Int(l * r))
+                            case HirBinOp.Div:
+                                if r == 0:
+                                    return Err(BackendError.runtime_error("division by zero", Some(span)))
+                                return Ok(Value.Int(l / r))
+                            case HirBinOp.Mod:
+                                if r == 0:
+                                    return Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                return Ok(Value.Int(l % r))
+                            case HirBinOp.Pow:
+                                if r < 0:
+                                    return Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
+                                return Ok(Value.Int(interp_pow_i64(l, r)))
+                            case HirBinOp.Lt:
+                                return Ok(Value.Bool(l < r))
+                            case HirBinOp.LtEq:
+                                return Ok(Value.Bool(l <= r))
+                            case HirBinOp.Gt:
+                                return Ok(Value.Bool(l > r))
+                            case HirBinOp.GtEq:
+                                return Ok(Value.Bool(l >= r))
+                            case HirBinOp.Eq:
+                                return Ok(Value.Bool(l == r))
+                            case HirBinOp.NotEq:
+                                return Ok(Value.Bool(l != r))
+                            case HirBinOp.BitAnd:
+                                return Ok(Value.Int(l & r))
+                            case HirBinOp.BitOr:
+                                return Ok(Value.Int(l | r))
+                            case HirBinOp.BitXor:
+                                return Ok(Value.Int(l ^ r))
+                            case HirBinOp.Shl:
+                                return Ok(Value.Int(l << (r & 63)))
+                            case HirBinOp.Shr:
+                                val count = r & 63
+                                var out = l >> count
+                                if count > 0 and interp_hir_expr_unsigned(left_expr):
+                                    out = out & (0x7FFFFFFFFFFFFFFF >> (count - 1))
+                                return Ok(Value.Int(out))
+                            case _:
+                                return self.eval_binop(op_t, left, right, span, false, false)
+                    case _:
+                        pass
+            case _:
+                pass
+        val left_unsigned = if left.is_int(): interp_hir_expr_unsigned(left_expr) else: false
+        val right_unsigned = if right.is_int(): interp_hir_expr_unsigned(right_expr) else: false
+        self.eval_binop(op_t, left, right, span, left_unsigned, right_unsigned)
+
     fn eval_binop(op: HirBinOp, left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
-        itrace("[EBO] eval_binop enter")
+        if interp_trace_enabled():
+            itrace("[EBO] eval_binop enter")
         var op_t: HirBinOp = op
         if op_t == nil:
             return Err(BackendError(
@@ -23,13 +120,16 @@ impl InterpreterBackendImpl:
                 kind: BackendErrorKind.Internal,
                 ctl_value: None
             ))
-        itrace("[EBO] op non-nil path disc={interp_binop_disc(op_t)}")
+        if interp_trace_enabled():
+            itrace("[EBO] op non-nil path disc={interp_binop_disc(op_t)}")
         match op_t:
             case HirBinOp.Add:
-                itrace("[EBO] Add arm")
+                if interp_trace_enabled():
+                    itrace("[EBO] Add arm")
                 match left:
                     case Value.Int(l):
-                        itrace("[EBO] Add left=Int {l}")
+                        if interp_trace_enabled():
+                            itrace("[EBO] Add left=Int {l}")
                         match right:
                             case Value.Int(r):
                                 Ok(Value.Int(l + r))
@@ -90,6 +190,8 @@ impl InterpreterBackendImpl:
                                 Ok(Value.Int(l * r))
                             case Value.Float(r):
                                 Ok(Value.Float(interp_int_to_f64(l, left_unsigned) * r))
+                            case Value.String(r):
+                                Ok(Value.String(interp_repeat_text(r, l)))
                             case _:
                                 Err(BackendError.type_error("invalid operands for *", Some(span)))
                     case Value.Float(l):
@@ -98,6 +200,12 @@ impl InterpreterBackendImpl:
                                 Ok(Value.Float(l * r))
                             case Value.Int(r):
                                 Ok(Value.Float(l * interp_int_to_f64(r, right_unsigned)))
+                            case _:
+                                Err(BackendError.type_error("invalid operands for *", Some(span)))
+                    case Value.String(l):
+                        match right:
+                            case Value.Int(r):
+                                Ok(Value.String(interp_repeat_text(l, r)))
                             case _:
                                 Err(BackendError.type_error("invalid operands for *", Some(span)))
                     case _:
@@ -146,6 +254,30 @@ impl InterpreterBackendImpl:
                                 Err(BackendError.type_error("invalid operands for %", Some(span)))
                     case _:
                         Err(BackendError.type_error("invalid operands for %", Some(span)))
+
+            case HirBinOp.Pow:
+                match left:
+                    case Value.Int(l):
+                        match right:
+                            case Value.Int(r):
+                                if r < 0:
+                                    Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
+                                else:
+                                    Ok(Value.Int(interp_pow_i64(l, r)))
+                            case Value.Float(r):
+                                Ok(Value.Float(math_pow(interp_int_to_f64(l, left_unsigned), r)))
+                            case _:
+                                Err(BackendError.type_error("invalid operands for **", Some(span)))
+                    case Value.Float(l):
+                        match right:
+                            case Value.Float(r):
+                                Ok(Value.Float(math_pow(l, r)))
+                            case Value.Int(r):
+                                Ok(Value.Float(math_pow(l, interp_int_to_f64(r, right_unsigned))))
+                            case _:
+                                Err(BackendError.type_error("invalid operands for **", Some(span)))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for **", Some(span)))
 
             case HirBinOp.Eq:
                 match left:
@@ -246,8 +378,16 @@ impl InterpreterBackendImpl:
             case HirBinOp.Or:
                 Ok(Value.Bool(left.is_truthy() or right.is_truthy()))
 
-            case HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr:
-                self.eval_int_bitwise(interp_binop_disc(op_t), left, right, left_unsigned, span)
+            case HirBinOp.BitAnd:
+                self.eval_int_bitwise(15, left, right, left_unsigned, span)
+            case HirBinOp.BitOr:
+                self.eval_int_bitwise(16, left, right, left_unsigned, span)
+            case HirBinOp.BitXor:
+                self.eval_int_bitwise(17, left, right, left_unsigned, span)
+            case HirBinOp.Shl:
+                self.eval_int_bitwise(18, left, right, left_unsigned, span)
+            case HirBinOp.Shr:
+                self.eval_int_bitwise(19, left, right, left_unsigned, span)
 
             case HirBinOp.In:
                 match self.eval_membership(left, right, span):

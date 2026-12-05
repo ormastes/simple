@@ -19,11 +19,15 @@ mod import;
 mod mock;
 mod module_pass;
 mod nested_def_hoist;
+mod trait_impl_conformance;
 mod validation;
 
 // Re-export the main entry point
 pub use module_pass::*;
 pub use nested_def_hoist::module_with_hoisted_defs;
 pub(crate) use flatten_global_owner::{const_literal_census, flattened_global_symbol, ConstLiteralCensus};
-pub(crate) use flatten_struct_owner::{resolve_owned_struct, struct_scope_for, FlattenStructOwners, FlattenStructScope};
-pub(crate) use function::{ast_extern_runtime_target, ast_function_abi_override, block_uses_self, AstFnAbiOverride};
+pub(crate) use flatten_struct_owner::{
+    interpreter_class_collisions, qualify_flattened_classes_for_interpreter, resolve_owned_struct, struct_scope_for, FlattenStructOwners,
+    FlattenStructScope,
+};
+pub(crate) use function::{ast_extern_runtime_target, ast_function_abi_override, block_uses_self, node_any, AstFnAbiOverride, AstProbe};

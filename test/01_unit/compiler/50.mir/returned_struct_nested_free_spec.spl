@@ -1,0 +1,107 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Inline-literal inner free for fresh returned structs (#13846 twin)
+
+Pure-Simple MIR twin of `src/compiler_rust/compiler/tests/returned_struct_nested_free.rs`.
+When a fresh callee writes its result as a struct literal whose field is an inline
+value-struct literal, the inner block is owned by the outer block alone. The caller
+that drops the result (discarded call, or a `val r = f()` whose every mention is a
+field chain ending in a primitive scalar) frees outer + inner (2 `rt_free`).
+Shapes where the inner may be shared or escapes keep the outer-only count.
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val NESTED_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nclass CMemo:\n    n: i64\n    inner: Inner\n\nval G_INNER = Inner(v: 7)\n\nvar STASH_INNER: [Inner] = []\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn relay_leak(x: Memo) -> Memo:\n    STASH_INNER.push(x.inner)\n    x\n\nfn relay_reslot(x: Memo) -> Memo:\n    val k = x.inner\n    STASH_INNER.push(k)\n    x\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_leak(m)\n    0\n\nfn drop_relay_reslot(m: Memo) -> i64:\n    relay_reslot(m)\n    0\n\nfn make_from_param(i: Inner) -> Memo:\n    Memo(content: \"p\", length: 1, inner: i)\n\nfn make_from_global() -> Memo:\n    Memo(content: \"g\", length: 1, inner: G_INNER)\n\nfn make_from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"l\", length: n, inner: i)\n\nfn make_shared(n: i64) -> Memo:\n    val i = Inner(v: n)\n    STASH_INNER.push(i)\n    Memo(content: \"s\", length: n, inner: i)\n\nfn make_class(n: i64) -> CMemo:\n    CMemo(n: n, inner: Inner(v: n))\n\nfn drop_make() -> i64:\n    make(1)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay(m)\n    0\n\nfn drop_from_param(i: Inner) -> i64:\n    make_from_param(i)\n    0\n\nfn drop_from_global() -> i64:\n    make_from_global()\n    0\n\nfn drop_from_local() -> i64:\n    make_from_local(1)\n    0\n\nfn drop_shared() -> i64:\n    make_shared(1)\n    0\n\nfn read_scalar() -> i64:\n    val r = make(2)\n    r.inner.v + r.length\n\nfn inner_returned() -> Inner:\n    val r = make(3)\n    r.inner\n\nfn inner_stored() -> i64:\n    val r = make(4)\n    val k = r.inner\n    STASH_INNER.push(k)\n    0\n\nfn inner_passed() -> i64:\n    val r = make(5)\n    take_inner(r.inner)\n\nfn take_inner(i: Inner) -> i64:\n    STASH_INNER.push(i)\n    i.v\n\nfn two_outers_one_inner(i: Inner) -> i64:\n    make_from_param(i)\n    make_from_param(i)\n    0\n\nfn drop_class() -> i64:\n    make_class(1)\n    0\n"
+
+fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _NESTED_MIR_ON: MirModule? = nil
+
+fn nested_free_mir() -> MirModule:
+    if not _NESTED_MIR_ON.?:
+        _NESTED_MIR_ON = Some(lower_source_to_mir(NESTED_FREE_SOURCE, true))
+    _NESTED_MIR_ON.unwrap()
+
+fn rt_free_calls_in(mir: MirModule, mir_function_name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "inline-literal inner free of a dropped fresh struct":
+    it "frees outer + inline inner for a discarded literal result":
+        expect(rt_free_calls_in(nested_free_mir(), "drop_make")).to_equal(2)
+
+    it "frees outer + inline inner when only scalar field chains are read":
+        expect(rt_free_calls_in(nested_free_mir(), "read_scalar")).to_equal(2)
+
+    it "keeps outer-only free for inner from a param, global or local":
+        val mir = nested_free_mir()
+        expect(rt_free_calls_in(mir, "drop_from_param") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "drop_from_global") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "drop_from_local") <= 1).to_equal(true)
+
+    it "keeps outer-only free for an inner shared with a stash":
+        expect(rt_free_calls_in(nested_free_mir(), "drop_shared") <= 1).to_equal(true)
+
+    it "keeps outer-only free when the inner is read into an escaping local":
+        val mir = nested_free_mir()
+        expect(rt_free_calls_in(mir, "inner_returned") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "inner_stored") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "inner_passed") <= 1).to_equal(true)
+
+    it "keeps two outers sharing one inner at outer-only frees":
+        expect(rt_free_calls_in(nested_free_mir(), "two_outers_one_inner") <= 2).to_equal(true)
+
+    it "never frees a class outer":
+        expect(rt_free_calls_in(nested_free_mir(), "drop_class")).to_equal(0)
+
+    it "frees outer + deep-copied inner of a dropped relay result":
+        # relay returns its kept entry copy; the copy's inner is a block of its own.
+        expect(rt_free_calls_in(nested_free_mir(), "drop_relay")).to_equal(2)
+
+    it "never frees the inner of a relay whose param inner is read out":
+        val mir = nested_free_mir()
+        expect(rt_free_calls_in(mir, "drop_relay_leak") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "drop_relay_reslot") <= 1).to_equal(true)

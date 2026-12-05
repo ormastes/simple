@@ -14,7 +14,48 @@ use crate::value::collections::{
 };
 use crate::value::heap::{get_typed_ptr, HeapObjectType};
 use crate::value::{RuntimeString, RuntimeValue};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Once, OnceLock, RwLock};
+
+// ============================================================================
+// Environment-crossing diagnostic counter
+// ============================================================================
+//
+// Diagnostic counter for bug flat_ast_bridge_phase3_snapshot_throughput_
+// 2026-08-31 (acceptance #3 evidence): when SIMPLE_FLATBRIDGE_ENV_COUNT=1,
+// every rt_env_get / rt_env_get_i64 crossing is counted so a spec can prove
+// zero getter crossings while the flat-AST arena bridge scope is active.
+// This is the single choke point for every lane (interpreted hybrid calls,
+// Cranelift JIT, LLVM native): the compiler may also route the name through
+// its interpreter-extern registry, but that wrapper funnels into these
+// functions, so counting here counts each crossing exactly once.
+// Disabled by default; the enabled flag is latched once per process and the
+// hot-path cost when disabled is one relaxed atomic load.
+static ENV_GET_COUNTER_ENABLED: AtomicBool = AtomicBool::new(false);
+static ENV_GET_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ENV_GET_COUNTER_INIT: Once = Once::new();
+
+fn env_get_counter_note_call() {
+    ENV_GET_COUNTER_INIT.call_once(|| {
+        let enabled = std::env::var_os("SIMPLE_FLATBRIDGE_ENV_COUNT")
+            .map(|v| v.to_string_lossy() == "1")
+            .unwrap_or(false);
+        ENV_GET_COUNTER_ENABLED.store(enabled, Ordering::Relaxed);
+    });
+    if ENV_GET_COUNTER_ENABLED.load(Ordering::Relaxed) {
+        ENV_GET_COUNTER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Current crossing count (diagnostic; see `env_get_counter_note_call`).
+pub fn env_get_crossing_count() -> u64 {
+    ENV_GET_COUNTER.load(Ordering::Relaxed)
+}
+
+/// Reset the crossing count (diagnostic; see `env_get_counter_note_call`).
+pub fn env_get_crossing_count_reset() {
+    ENV_GET_COUNTER.store(0, Ordering::Relaxed);
+}
 
 #[cfg(windows)]
 #[path = "process_bytes_windows.rs"]
@@ -22,7 +63,7 @@ mod process_bytes_windows;
 
 #[path = "process_environment_v1.rs"]
 mod process_environment_v1;
-pub use process_environment_v1::{rt_process_run_bounded_environment_tuple_v1, rt_process_run_bounded_admitted_tuple_v1, rt_process_run_bounded_observed_tuple_v1, rt_process_spawn_async_environment_v1, rt_windows_pty_owner_thread_guard_v1, rt_windows_pipe_file_mode_v1};
+pub use process_environment_v1::{rt_process_run_bounded_environment_tuple_v1, rt_process_run_bounded_admitted_tuple_v1, rt_process_run_bounded_observed_tuple_v1, rt_process_spawn_async_environment_v1, rt_process_spawn_async_env_v1, rt_windows_pty_owner_thread_guard_v1, rt_windows_pipe_file_mode_v1};
 
 fn lexer_source_cache() -> &'static RwLock<String> {
     static CACHE: OnceLock<RwLock<String>> = OnceLock::new();
@@ -309,6 +350,7 @@ pub extern "C" fn sys_exit_alias(code: i32) -> ! {
 /// Get environment variable value
 #[no_mangle]
 pub unsafe extern "C" fn rt_env_get(name_ptr: *const u8, name_len: u64) -> RuntimeValue {
+    env_get_counter_note_call();
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
         return RuntimeValue::NIL;
     };
@@ -364,6 +406,7 @@ pub extern "C" fn rt_lexer_source_slice(start: i64, end: i64) -> RuntimeValue {
 /// Get environment variable parsed as i64, or return the supplied default.
 #[no_mangle]
 pub unsafe extern "C" fn rt_env_get_i64(name_ptr: *const u8, name_len: u64, default_value: i64) -> i64 {
+    env_get_counter_note_call();
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
         return default_value;
     };
@@ -681,6 +724,11 @@ fn finish_child_output_bounded_mode(
     let mut status = None;
     let mut stdout_bytes = None;
     let mut stderr_bytes = None;
+    // Poll interval backs off from 100 us to the old fixed 10 ms. A fixed
+    // 10 ms sleep made every short child (`true`, `git --version`) pay ~10 ms
+    // of pure latency: 100 bounded children took 1.1-1.3 s vs 0.22 s from sh
+    // (doc/08_tracking/bug/process_run_bounded_spawn_overhead_2026-11-27.md).
+    let mut pause = Duration::from_micros(100);
 
     loop {
         if status.is_none() {
@@ -764,7 +812,8 @@ fn finish_child_output_bounded_mode(
                 true,
             ));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
     }
 }
 
@@ -1883,6 +1932,72 @@ pub extern "C" fn rt_platform_name() -> RuntimeValue {
     rt_string_new(name.as_ptr(), name.len() as u64)
 }
 
+/// Native target evidence for package variant matching. Do not consult process
+/// environment variables or guess a Linux libc from an OS name.
+#[no_mangle]
+pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64",
+        _ => return rt_string_new(b"".as_ptr(), 0),
+    };
+    let platform = if cfg!(all(target_os = "windows", target_env = "msvc")) { "pc-windows-msvc" }
+        else if cfg!(all(target_os = "windows", target_env = "gnu")) { "pc-windows-gnu" }
+        else if cfg!(target_os = "macos") { "apple-darwin" }
+        else if cfg!(target_os = "freebsd") { "unknown-freebsd" }
+        else if cfg!(all(target_os = "linux", target_env = "gnu")) { "unknown-linux-gnu" }
+        else { return rt_string_new(b"".as_ptr(), 0); };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let (libc, version) = ("-", String::from("-"));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let (libc, version) = {
+        let pointer = unsafe { libc::gnu_get_libc_version() };
+        if pointer.is_null() { return rt_string_new(b"".as_ptr(), 0); }
+        let Ok(version) = unsafe { std::ffi::CStr::from_ptr(pointer) }.to_str() else {
+            return rt_string_new(b"".as_ptr(), 0);
+        };
+        ("glibc", version.to_owned())
+    };
+    let evidence = format!("{arch}-{platform}|{arch}|{libc}|{version}");
+    rt_string_new(evidence.as_ptr(), evidence.len() as u64)
+}
+
+#[cfg(test)]
+mod package_host_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn evidence_uses_the_compiled_target_and_real_libc_version() {
+        let value = rt_package_host_evidence();
+        let pointer = rt_string_data(value);
+        let length = rt_string_len(value);
+        assert!(length >= 0);
+        if length == 0 {
+            // Unknown ABI/libc is unsupported, never guessed from OS alone.
+            assert!(!cfg!(any(all(target_os = "windows", any(target_env = "msvc", target_env = "gnu")),
+                target_os = "macos", target_os = "freebsd", all(target_os = "linux", target_env = "gnu"))) ||
+                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64"));
+            return;
+        }
+        assert!(!pointer.is_null());
+        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(pointer, length as usize) }).unwrap();
+        let fields: Vec<_> = text.split('|').collect();
+        assert_eq!(fields.len(), 4);
+        let arch = if std::env::consts::ARCH == "x86" { "i686" } else { std::env::consts::ARCH };
+        assert_eq!(fields[1], arch);
+        assert!(fields[0].starts_with(&format!("{arch}-")));
+        #[cfg(all(target_os = "windows", target_env = "msvc"))]
+        assert_eq!(fields[0], format!("{arch}-pc-windows-msvc"));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            assert_eq!(fields[2], "glibc");
+            let native = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
+            assert_eq!(fields[3], native);
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        assert_eq!(&fields[2..], &["-", "-"]);
+    }
+}
+
 /// Pure mapping from a Rust `target_os` spelling to the runtime's platform
 /// name. Kept separate from the `#[no_mangle]` entry point so the test can
 /// pin every row of the table regardless of the host it runs on.
@@ -2319,7 +2434,7 @@ extern "C" fn restore_terminal_at_exit() {
 }
 
 #[no_mangle]
-pub extern "C" fn rt_terminal_enable_raw_mode() -> RuntimeValue {
+pub extern "C" fn rt_terminal_enable_raw_mode() -> bool {
     #[cfg(unix)]
     {
         use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
@@ -2327,12 +2442,12 @@ pub extern "C" fn rt_terminal_enable_raw_mode() -> RuntimeValue {
         let fd = unsafe { BorrowedFd::borrow_raw(0) };
         let orig = match tcgetattr(fd) {
             Ok(t) => t,
-            Err(_) => return RuntimeValue::from_bool(false),
+            Err(_) => return false,
         };
         let mut raw = orig.clone();
         cfmakeraw(&mut raw);
         if tcsetattr(fd, SetArg::TCSANOW, &raw).is_err() {
-            return RuntimeValue::from_bool(false);
+            return false;
         }
         let slot = SAVED_TERMIOS.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
@@ -2342,28 +2457,28 @@ pub extern "C" fn rt_terminal_enable_raw_mode() -> RuntimeValue {
         INSTALL_EXIT_RESTORE.call_once(|| unsafe {
             libc::atexit(restore_terminal_at_exit);
         });
-        RuntimeValue::from_bool(true)
+        true
     }
     #[cfg(not(unix))]
     {
-        RuntimeValue::from_bool(true)
+        true
     }
 }
 
 #[no_mangle]
-pub extern "C" fn rt_terminal_is_tty() -> RuntimeValue {
+pub extern "C" fn rt_terminal_is_tty() -> bool {
     use std::io::IsTerminal;
-    RuntimeValue::from_bool(std::io::stdin().is_terminal())
+    std::io::stdin().is_terminal()
 }
 
 #[no_mangle]
-pub extern "C" fn rt_terminal_stdout_is_tty() -> RuntimeValue {
+pub extern "C" fn rt_terminal_stdout_is_tty() -> bool {
     use std::io::IsTerminal;
-    RuntimeValue::from_bool(std::io::stdout().is_terminal())
+    std::io::stdout().is_terminal()
 }
 
 #[no_mangle]
-pub extern "C" fn rt_terminal_disable_raw_mode() -> RuntimeValue {
+pub extern "C" fn rt_terminal_disable_raw_mode() -> bool {
     #[cfg(unix)]
     {
         use nix::sys::termios::{tcsetattr, SetArg};
@@ -2375,13 +2490,13 @@ pub extern "C" fn rt_terminal_disable_raw_mode() -> RuntimeValue {
             Err(_) => None,
         };
         match saved {
-            Some(orig) => RuntimeValue::from_bool(tcsetattr(fd, SetArg::TCSANOW, &orig).is_ok()),
-            None => RuntimeValue::from_bool(true),
+            Some(orig) => tcsetattr(fd, SetArg::TCSANOW, &orig).is_ok(),
+            None => true,
         }
     }
     #[cfg(not(unix))]
     {
-        RuntimeValue::from_bool(true)
+        true
     }
 }
 
@@ -2591,6 +2706,51 @@ mod tests {
             assert!(stderr.ends_with("ERRTAIL"));
             assert!(stderr.contains("[output truncated: 198990 bytes omitted]"));
         }
+    }
+
+    /// The wait loop must not add a fixed poll quantum to a child that has
+    /// already exited: the reader threads start inside the loop, so the first
+    /// poll always misses and the old loop always slept a full 10 ms.
+    /// doc/08_tracking/bug/process_run_bounded_spawn_overhead_2026-11-27.md
+    #[test]
+    fn bounded_wait_adds_no_fixed_poll_quantum() {
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            #[cfg(unix)]
+            let mut cmd = std::process::Command::new("true");
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/c", "exit", "0"]);
+                c
+            };
+            let child = cmd
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Let it exit, so only the wait loop's own latency is timed.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let t0 = std::time::Instant::now();
+            let (_, _, code, timed_out) = finish_child_output_bounded_mode(
+                child,
+                10_000,
+                4096,
+                false,
+                #[cfg(windows)]
+                None,
+            )
+            .unwrap();
+            samples.push(t0.elapsed());
+            assert_eq!((code, timed_out), (0, false));
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        eprintln!("[perf] bounded wait latency median={median:?} all={samples:?}");
+        // The fixed-quantum loop can never finish under 10 ms (measured min
+        // 10.4 ms), so ONE fast sample proves the quantum is gone; using the
+        // minimum keeps the check stable on an oversubscribed host.
+        assert!(samples[0] < std::time::Duration::from_millis(9), "min {:?} all={samples:?}", samples[0]);
     }
 
     #[test]
@@ -3413,6 +3573,12 @@ pub extern "C" fn rt_process_acquire_pinned_executable(_handle: i64) -> i64 {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[no_mangle]
 pub extern "C" fn rt_process_pinned_executable_sha256_value(_handle: i64) -> RuntimeValue {
+    RuntimeValue::NIL
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[no_mangle]
+pub extern "C" fn rt_process_pinned_executable_producer_sha256_value(_handle: i64) -> RuntimeValue {
     RuntimeValue::NIL
 }
 

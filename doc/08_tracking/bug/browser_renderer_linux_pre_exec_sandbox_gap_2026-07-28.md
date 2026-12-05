@@ -211,3 +211,13 @@ change, 0 fix cycles. Old allocator candidate stays HOLD — not touched.
   substitute is claimed.
 - Verdict: source-level fix VERIFIED (host-limited); installed-artifact leg
   remains BLOCKED-host-limit. Evidence: `build/review/p1verify-rt-20261110.sdn`.
+
+## 2026-11-29 Linux x86_64 verification (release/1.0.0)
+
+Verified live on Linux x86_64 (`yoonnewxeon`, kernel `7.0.0-44-generic`):
+
+- `sh test/01_unit/runtime/run_process_piped_write_test.shs`: **PASS (exit 0)** (compiled clean with default `cc -Wall -Wextra -Werror`)
+- `sh scripts/check/check-browser-renderer-sandbox-seccomp.shs`: **PASS — 10 check(s) verified** (`namespaces=unavailable`, `uid=1000`, `gid=1000`, `net:[4026531833] -> net:[4026531833]`)
+- `P3B_BIN compile test/03_system/security/hosted_renderer_loader_environment_spec.spl --format=smf`: **exit 0** (`simple-bootstrap 1.0.0-rc.1`)
+
+Installed pure-Simple renderer READY/frame artifact execution remains pending (no full pure-Simple Stage 3 CLI / installed renderer binary in this worktree); status stays `fix-implemented-verification-pending`.

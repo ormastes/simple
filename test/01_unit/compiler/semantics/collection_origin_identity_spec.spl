@@ -24,6 +24,10 @@ kept and checked, never replaced. Plan:
   erase, value replacement or resize reinsert moved wrongly.
 """
 # @manual_section: collection-contracts
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
 
 use std.spec.*
 use compiler.semantics.perf_facts.collection_contracts.*
@@ -66,6 +70,7 @@ fn cc_counts_after(start: CollectionOperationCountsV1, op: CollectionSemanticOp,
 
 describe "collection semantic contracts":
     it "describes adaptive maps as key-sorted maps that report insert outcomes":
+        # @req REQ-PSC-002
         val contract = collection_semantic_contract_v1(ADAPTIVE_MAP) ?? panic("no contract")
         expect(contract.family == CollectionFamily.Map).to_equal(true)
         expect(contract.order == CollectionIterationOrder.KeySortedElseInsertion).to_equal(true)
@@ -88,6 +93,7 @@ describe "collection semantic contracts":
 
 describe "semantic operation IDs":
     it "maps differently spelled inserts of every map family to one operation":
+        # @req REQ-PSC-002
         expect(cc_op_name(collection_semantic_op_v1(ADAPTIVE_MAP, "put"))).to_equal("insert_or_replace")
         expect(cc_op_name(collection_semantic_op_v1(GENERIC_MAP, "insert"))).to_equal("insert_or_replace")
         expect(cc_op_name(collection_semantic_op_v1(BUILTIN_DICT, "index_set"))).to_equal("insert_or_replace")
@@ -109,6 +115,7 @@ describe "semantic operation IDs":
 
 describe "collection site IDs":
     it "keeps the exact legacy site ID strings":
+        # @req REQ-PSC-003
         expect(parser_collection_site_stem("app/probe.spl", "main", "hot", false)).to_equal("ast://app/probe.spl/main/local/hot")
         expect(parser_collection_site_stem("app/probe.spl", "", "hot", false)).to_equal("ast://app/probe.spl/local/hot")
         expect(parser_collection_site_stem("app/probe.spl", "Store", "values", true)).to_equal("ast://app/probe.spl/Store/values")
@@ -128,6 +135,7 @@ describe "collection site IDs":
 
 describe "Collection origin identity":
     it "keeps the same origin id across a whitespace-only edit of the enclosing function":
+        # @req REQ-PSC-003 REQ-PSC-004
         val a = cc_local_origin("var hot: AdaptiveMap<i64, text> = AdaptiveMap.new()")
         val b = cc_local_origin("var  hot :AdaptiveMap<i64,text>   =  AdaptiveMap.new(  )  # hot path")
         expect(a.origin_id).to_equal(b.origin_id)
@@ -200,6 +208,7 @@ describe "Collection origin identity":
 
 describe "origin remapping":
     it "keeps an exact match":
+        # @req REQ-PSC-004
         val old = cc_local_origin("var hot = AdaptiveMap.new()")
         val result = collection_origin_remap_v1(old, [old], [old])
         expect(collection_origin_remap_kind(result)).to_equal("exact")
@@ -246,47 +255,48 @@ describe "origin remapping":
 
 describe "operation accounting oracle":
     it "counts membership hits and misses without changing cardinality":
+        # @req REQ-PSC-003
         var c = collection_counts_new()
         c = cc_counts_after(c, CollectionSemanticOp.Contains, CollectionOpOutcome.Hit)
         c = cc_counts_after(c, CollectionSemanticOp.Contains, CollectionOpOutcome.Miss)
-        expect(c.lookup_hit).to_equal(1)
-        expect(c.lookup_miss).to_equal(1)
-        expect(c.cardinality).to_equal(0)
+        expect(c.lookup_hit).to_equal(1)  # oracle: one Contains call with a Hit outcome was recorded
+        expect(c.lookup_miss).to_equal(1)  # oracle: one Contains call with a Miss outcome was recorded
+        expect(c.cardinality).to_equal(0)  # oracle: membership tests never add or remove a key, so cardinality stays at its initial 0
 
     it "does not count a duplicate insert as a new key":
         var c = collection_counts_new()
         c = cc_counts_after(c, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.NewKey)
         c = cc_counts_after(c, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.Present)
-        expect(c.insert_attempt).to_equal(2)
-        expect(c.insert_new_key).to_equal(1)
-        expect(c.cardinality).to_equal(1)
+        expect(c.insert_attempt).to_equal(2)  # oracle: both insert calls count as attempts, the new key and the duplicate
+        expect(c.insert_new_key).to_equal(1)  # oracle: only the first insert created a key
+        expect(c.cardinality).to_equal(1)  # oracle: the duplicate insert must not grow the collection, so one key remains
 
     it "does not decrement cardinality on a failed erase":
         var c = collection_counts_new()
         c = cc_counts_after(c, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey)
         c = cc_counts_after(c, CollectionSemanticOp.Erase, CollectionOpOutcome.Absent)
-        expect(c.erase_attempt).to_equal(1)
-        expect(c.erase_existing_key).to_equal(0)
-        expect(c.cardinality).to_equal(1)
+        expect(c.erase_attempt).to_equal(1)  # oracle: one erase call was attempted
+        expect(c.erase_existing_key).to_equal(0)  # oracle: the erased key was absent, so no existing key was removed
+        expect(c.cardinality).to_equal(1)  # oracle: the failed erase must not decrement the one inserted key
 
     it "counts a value replacement without changing cardinality":
         var c = collection_counts_new()
         c = cc_counts_after(c, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey)
         c = cc_counts_after(c, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.Replaced)
-        expect(c.replace_value).to_equal(1)
-        expect(c.insert_new_key).to_equal(1)
-        expect(c.cardinality).to_equal(1)
+        expect(c.replace_value).to_equal(1)  # oracle: the second insert replaced the value of an existing key
+        expect(c.insert_new_key).to_equal(1)  # oracle: only the first insert created a key
+        expect(c.cardinality).to_equal(1)  # oracle: a replacement keeps the one existing key
 
     it "records a resize reinsert as maintenance, not as user insertions":
         var c = collection_counts_new()
         c = cc_counts_after(c, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey)
         c = cc_counts_after(c, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey)
         val resized = collection_counts_record_maintenance(c, 2) ?? panic("maintenance rejected")
-        expect(resized.maintenance_events).to_equal(1)
-        expect(resized.maintenance_reinserted).to_equal(2)
-        expect(resized.insert_attempt).to_equal(2)
-        expect(resized.insert_new_key).to_equal(2)
-        expect(resized.cardinality).to_equal(2)
+        expect(resized.maintenance_events).to_equal(1)  # oracle: one resize event was recorded as maintenance
+        expect(resized.maintenance_reinserted).to_equal(2)  # oracle: the resize reinserted both stored keys
+        expect(resized.insert_attempt).to_equal(2)  # oracle: reinserts are maintenance, so only the two user inserts count as attempts
+        expect(resized.insert_new_key).to_equal(2)  # oracle: both user inserts created a new key
+        expect(resized.cardinality).to_equal(2)  # oracle: two distinct keys remain after the resize
 
     it "rejects a maintenance reinsert larger than the collection":
         expect(collection_counts_record_maintenance(collection_counts_new(), 1).?).to_equal(false)

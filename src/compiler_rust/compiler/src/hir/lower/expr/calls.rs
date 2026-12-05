@@ -13,6 +13,140 @@ use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
 impl Lowerer {
+    /// Pick which of the two visible definitions of `name`
+    /// (`flatten_call_site_candidates`: [own, imported]) a call's arguments
+    /// select. Arity (declared defaults honoured) first, then each argument's
+    /// inferred type: an exact parameter match outranks an
+    /// untyped/`Any`/generic slot; named arguments do not rank. A unique best wins; identical signatures keep the
+    /// module's own definition (the documented own-wins tie-break); anything
+    /// else -- two distinct viable signatures, or none -- is a compile error,
+    /// never a silent wrong-body call. Bug: seed_same_name_fn_binding_2026-11-27.
+    fn select_flatten_call_candidate(
+        &mut self,
+        name: &str,
+        candidates: &[String; 2],
+        args: &[ast::Argument],
+        ctx: &FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        // `infer_type` types an argument without lowering it (the call's
+        // args are lowered once, after the callee); Any/unknown fits any slot.
+        // Named arguments can be reordered/defaulted, so they do not rank:
+        // two arity-fitting candidates with different signatures then tie.
+        let named = args.iter().any(|a| a.name.is_some());
+        let arg_tys: Vec<Option<TypeId>> = args
+            .iter()
+            .map(|a| self.infer_type(&a.value, ctx).ok().filter(|t| *t != TypeId::ANY))
+            .collect();
+        let mut scored: Vec<(usize, String, TypeId, Vec<TypeId>)> = Vec::new();
+        let mut sigs: Vec<String> = Vec::new();
+        for symbol in candidates {
+            let Some(fn_ty) = self.named_callable_value_type(symbol) else {
+                continue;
+            };
+            let Some(HirType::Function { params, .. }) = self.module.types.get(fn_ty).cloned() else {
+                continue;
+            };
+            sigs.push(format!("({})", params.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(", ")));
+            let required = self
+                .fn_param_defaults
+                .get(symbol)
+                .filter(|d| d.len() == params.len())
+                .map_or(params.len(), |d| d.iter().filter(|slot| slot.is_none()).count());
+            if args.len() < required || args.len() > params.len() {
+                continue;
+            }
+            let mut score = 0usize;
+            let mut fits = true;
+            if !named {
+                for (arg_ty, param) in arg_tys.iter().zip(params.iter()) {
+                    match arg_ty {
+                        Some(a) if a == param && !self.type_has_any(*param, 0) => score += 2,
+                        Some(a) if self.arg_fits_slot(*a, *param, 0) => score += 1,
+                        Some(_) => fits = false,
+                        None => score += 1,
+                    }
+                }
+            }
+            if fits {
+                scored.push((score, symbol.clone(), fn_ty, params));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let pick = match scored.as_slice() {
+            [] => None,
+            [only] => Some(only),
+            [best, next, ..] if best.0 > next.0 || best.3 == next.3 => {
+                // Equal signatures: [own, imported] order puts own first.
+                Some(if best.0 > next.0 { best } else if best.1 == candidates[0] { best } else { next })
+            }
+            _ => None,
+        };
+        let Some((_, symbol, ty, _)) = pick else {
+            let render = |t: &Option<TypeId>| t.map_or("?".to_string(), |t| format!("{t:?}"));
+            return Err(LowerError::AmbiguousCallable(format!(
+                "{} call to `{name}`: this module defines `{name}` and also imports one ({}); the argument types ({}) {}. Rename one definition or import the other under an alias. [compiler_cross_module_private_symbol_collision]",
+                if scored.is_empty() { "unresolvable" } else { "ambiguous" },
+                sigs.join(" vs "),
+                arg_tys.iter().map(render).collect::<Vec<_>>().join(", "),
+                if scored.is_empty() { "fit neither definition" } else { "fit both definitions equally" },
+            )));
+        };
+        self.gate_private_fn_ref(name);
+        Ok(HirExpr {
+            kind: HirExprKind::Global(symbol.clone()),
+            ty: *ty,
+        })
+    }
+
+    /// An argument of type `arg` can bind a parameter slot of type `param`
+    /// without being an exact match: Any/generic (generic params resolve to
+    /// Any, also inside `[T]`/tuples) or an int-to-int literal widening.
+    fn arg_fits_slot(&self, arg: TypeId, param: TypeId, depth: usize) -> bool {
+        if arg == param || param == TypeId::ANY || arg == TypeId::ANY {
+            return true;
+        }
+        if Self::is_int_type(arg) && Self::is_int_type(param) {
+            return true;
+        }
+        if depth > 8 {
+            return false;
+        }
+        match (self.module.types.get(arg), self.module.types.get(param)) {
+            (Some(HirType::Array { element: a, .. }), Some(HirType::Array { element: p, .. })) => {
+                let (a, p) = (*a, *p);
+                self.arg_fits_slot(a, p, depth + 1)
+            }
+            (Some(HirType::Tuple(a)), Some(HirType::Tuple(p))) if a.len() == p.len() => {
+                let pairs: Vec<(TypeId, TypeId)> = a.iter().copied().zip(p.iter().copied()).collect();
+                pairs.into_iter().all(|(a, p)| self.arg_fits_slot(a, p, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `ty` is, or contains, Any (a generic slot): such a slot
+    /// never counts as an exact match, so it ranks like Any.
+    fn type_has_any(&self, ty: TypeId, depth: usize) -> bool {
+        if ty == TypeId::ANY {
+            return true;
+        }
+        if depth > 8 {
+            return false;
+        }
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, .. }) => self.type_has_any(*element, depth + 1),
+            Some(HirType::Tuple(elems)) => elems.iter().any(|e| self.type_has_any(*e, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn is_int_type(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+        )
+    }
+
     /// Lower a function call expression to HIR
     ///
     /// Handles:
@@ -89,7 +223,14 @@ impl Lowerer {
                     };
                     let ty = match (name.as_str(), payload_ty) {
                         ("Some", Some(payload_ty))
-                            if matches!(self.module.types.get(payload_ty), Some(HirType::Function { .. } | HirType::Struct { .. })) =>
+                            // An array/dict LITERAL payload carries only a guessed element
+                            // type (`Some([0])` later reassigned `Some([1.5])`, mixed pushes),
+                            // so it stays erased; only a payload with a declared type (local,
+                            // call, field) is evidence for `Option<T>`.
+                            if !args_hir.first().is_some_and(|p| {
+                                matches!(p.kind, HirExprKind::Array(_) | HirExprKind::Dict(_))
+                                    || super::control::hir_value_is_weak_empty(p)
+                            }) && matches!(self.module.types.get(payload_ty), Some(HirType::Function { .. } | HirType::Struct { .. } | HirType::Array { .. } | HirType::Dict { .. })) =>
                         {
                             self.module.types.register(HirType::Enum {
                                 name: "Option".to_string(),
@@ -258,8 +399,19 @@ impl Lowerer {
             }
         }
 
-        // Regular function call
-        let func_hir = Box::new(self.lower_expr(callee, ctx)?);
+        // Regular function call. A bare name the module both declares and
+        // selectively imports is chosen by the arguments, not by name alone.
+        let call_site_pick = match callee {
+            Expr::Identifier(name) if ctx.lookup(name).is_none() => self
+                .flatten_call_site_candidates(name)
+                .map(|candidates| self.select_flatten_call_candidate(name, &candidates, args, ctx))
+                .transpose()?,
+            _ => None,
+        };
+        let func_hir = Box::new(match call_site_pick {
+            Some(picked) => picked,
+            None => self.lower_expr(callee, ctx)?,
+        });
         // Preserve the resolved symbol even before its body has been lowered:
         // forward and recursive callees can still carry a scalar return type.
         let ret_ty = match (&func_hir.kind, callee) {
@@ -278,7 +430,16 @@ impl Lowerer {
             Expr::Identifier(name) => self.owner_scoped_extern_return(name).unwrap_or(ret_ty),
             _ => ret_ty,
         };
-        let ret_ty = self.refine_generic_identity_return(orig_callee, resolved_callee_symbol, args, ret_ty, ctx);
+        let erased_ret_ty = ret_ty;
+        // Only a callee that resolved to a global function has a generic
+        // signature to instantiate: a local callable (lambda, fn-typed
+        // parameter) that shadows a same-named function does not.
+        let ret_ty = match &func_hir.kind {
+            HirExprKind::Global(symbol) => {
+                self.refine_generic_identity_return(orig_callee, Some(symbol.as_str()), args, ret_ty, ctx)
+            }
+            _ => ret_ty,
+        };
         // Check the RESOLVED symbol, not the bare callee name: in a flattened
         // unit with a cross-module same-named collision, `func_hir.kind` may
         // carry a different (owner-mangled) symbol than `callee`'s bare text,
@@ -288,6 +449,24 @@ impl Lowerer {
         let proven_nonescaping = resolved_callee_symbol
             .is_some_and(|symbol| self.proven_nonescaping_functions.contains(symbol))
             && !self.is_reference_type(ret_ty);
+        // Foreign-callee out-param borrows live only for the call itself (bug
+        // sffi_out_param_capability_violation_blocks_stage2_2026-08-27): a
+        // `&mut` argument handed to an `extern fn` out-slot must not stay in
+        // the capability env after the call, or the canonical retry/fallback
+        // idiom — sequential disjoint re-borrows of the same local at later
+        // extern calls — is rejected with "Aliasing violation: reference N
+        // already has Exclusive capability". The snapshot wraps argument
+        // lowering only: borrows acquired before the call remain active, and
+        // two `&mut` of the same local inside ONE call's argument list still
+        // conflict.
+        let extern_callee_capability_checkpoint = if resolved_callee_symbol
+            .is_some_and(|symbol| self.extern_fn_names.contains(symbol))
+            || matches!(callee, Expr::Identifier(name) if self.extern_fn_names.contains(name))
+        {
+            Some(self.capability_env.clone())
+        } else {
+            None
+        };
         // A lambda passed positionally to a fn-typed parameter takes that
         // parameter's declared callback param types. Without this, a
         // placeholder lambda (`apply(_1 + 1, 4)`) defaulted its params to ANY
@@ -343,6 +522,9 @@ impl Lowerer {
         } else {
             self.lower_call_args(args, ctx)?
         };
+        if let Some(checkpoint) = extern_callee_capability_checkpoint {
+            self.capability_env = checkpoint;
+        }
 
         // BOOL-ARG STATIC ADMISSION (doc/08_tracking/bug/bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04):
         // lowering-side mirror of the interpreter pre-scan in `bind_args`: a
@@ -519,18 +701,61 @@ impl Lowerer {
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
+            // Safe code never hands a value struct to a parameter declared
+            // `any`: the erased slot has no static type to copy by, so the
+            // JIT/native callee would alias the caller's block while the
+            // interpreter copies (inside `unsafe` the aliasing stays, by
+            // contract). Value-struct snapshots are made where the type is
+            // statically known; `any` is the one place it never is.
+            if ctx.unsafe_depth == 0 {
+                if let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &func_hir.kind) {
+                    if let Some(names) = self.fn_param_type_names.get(symbol) {
+                        for (i, arg) in args_hir.iter().enumerate() {
+                            if names.get(i).and_then(|n| n.as_deref()) != Some("any") {
+                                continue;
+                            }
+                            let Some(HirType::Struct { name: struct_name, .. }) = self.module.types.get(arg.ty) else {
+                                continue;
+                            };
+                            if self.module.type_is_value_kind(struct_name) != Some(true) {
+                                continue;
+                            }
+                            let message = format!(
+                                "call to `{name}` passes a value struct (`{struct_name}`) to argument {} declared `any`; \
+                                 an `any` slot cannot copy it, so the callee would alias the caller's value. Declare the parameter \
+                                 as `{struct_name}` or a generic `T`, or call from `unsafe` (`any` is allowed only inside `unsafe`)",
+                                i + 1
+                            );
+                            match any_value_struct_policy() {
+                                AnyValueStructPolicy::Error => return Err(LowerError::Unsupported(format!("E-ANY-VALUE-STRUCT: {message}"))),
+                                AnyValueStructPolicy::Warn => eprintln!("warning[E-ANY-VALUE-STRUCT]: {message}"),
+                            }
+                        }
+                    }
+                }
+            }
+            // A callee declared after the caller: its array parameter types
+            // are not in the name row above, so check the recorded elements.
+            if !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. })) {
+                if let (Expr::Identifier(_), HirExprKind::Global(symbol)) = (callee, &func_hir.kind) {
+                    if let Some(row) = self.fn_param_array_elems.get(symbol) {
+                        self.reject_u8_arrays_in_row(row, None, &args_hir, callee_name)?;
+                    }
+                }
+            }
         }
 
         // Prefer the declared return type for the named callee when we know it.
         // This keeps local variables initialized from imported/helper calls on a
         // concrete type path instead of degrading to ANY at the next field access.
-        Ok(HirExpr {
+        let call = HirExpr {
             kind: HirExprKind::Call {
                 func: func_hir,
                 args: args_hir,
             },
-            ty: ret_ty,
-        })
+            ty: erased_ret_ty,
+        };
+        Ok(self.instantiate_generic_call(call, ret_ty))
     }
 
     /// Reject a function or type (constructor) value bound to an enum-typed
@@ -606,44 +831,57 @@ impl Lowerer {
         args_hir: Vec<HirExpr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirExpr>> {
-        let mut slots: Vec<Option<HirExpr>> = (0..names.len()).map(|_| None).collect();
-        let mut next_positional = 0usize;
-        for (arg, hir) in args.iter().zip(args_hir) {
-            let index = match arg.name.as_deref() {
-                None => {
-                    // Positional arguments fill the lowest UNFILLED slots in
-                    // order: a named argument may precede them (the
-                    // interpreter binds `f(1, c: 3, 2, 4)` as a=1, b=2, c=3,
-                    // d=4), so the cursor must skip slots a named argument
-                    // already took. Advancing blindly from the argument
-                    // position collided with earlier named slots ("parameter
-                    // N more than once or beyond its arity",
-                    // seed_jit_hir_positional_after_named_arg_2026-11-04).
-                    while next_positional < slots.len() && slots[next_positional].is_some() {
-                        next_positional += 1;
-                    }
-                    let i = next_positional;
-                    next_positional += 1;
-                    i
-                }
-                Some(n) => names.iter().position(|p| p == n).ok_or_else(|| {
-                    LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
-                })?,
+        // Two passes, as the interpreter binds: every NAMED argument takes its
+        // declared slot first, then positional arguments fill the lowest
+        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
+        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
+        // argument claim slot 0 before a LATER `a:` collided ("parameter N
+        // more than once or beyond its arity") and demoted the whole module
+        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
+        // jit_named_method_args_bound_by_position_2026-12-02).
+        // Each slot keeps the SOURCE index of the argument that fills it.
+        let mut slots: Vec<Option<(usize, HirExpr)>> = (0..names.len()).map(|_| None).collect();
+        let mut positional: Vec<(usize, HirExpr)> = Vec::new();
+        for (src, (arg, hir)) in args.iter().zip(args_hir).enumerate() {
+            let hir = (src, hir);
+            let Some(n) = arg.name.as_deref() else {
+                positional.push(hir);
+                continue;
             };
+            let index = names.iter().position(|p| p == n).ok_or_else(|| {
+                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
+            })?;
             match slots.get_mut(index) {
                 Some(slot @ None) => *slot = Some(hir),
                 _ => {
                     return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes parameter {} more than once or beyond its arity",
-                        index + 1
+                        "call to `{callee}` passes parameter `{n}` more than once"
                     )));
                 }
             }
         }
+        let mut next_positional = 0usize;
+        for hir in positional {
+            while next_positional < slots.len() && slots[next_positional].is_some() {
+                next_positional += 1;
+            }
+            match slots.get_mut(next_positional) {
+                Some(slot) => *slot = Some(hir),
+                None => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes more arguments than its {} parameter(s)",
+                        names.len()
+                    )));
+                }
+            }
+            next_positional += 1;
+        }
         let mut out = Vec::with_capacity(slots.len());
+        let mut sources: Vec<Option<usize>> = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {
+            sources.push(slot.as_ref().map(|(src, _)| *src));
             match slot {
-                Some(hir) => out.push(hir),
+                Some((_, hir)) => out.push(hir),
                 None => match defaults.get(index).and_then(|d| d.as_ref()) {
                     Some(expr) if self.is_fillable_default(callee, expr) => {
                         out.push(self.lower_default_expr_in_callee_scope(callee, expr, ctx)?)
@@ -664,7 +902,161 @@ impl Lowerer {
                 },
             }
         }
-        Ok(out)
+        Ok(self.keep_source_evaluation_order(out, &sources, ctx))
+    }
+
+    /// The slot-ordered arguments of `bind_named_call_args` are EVALUATED in
+    /// slot order, but the interpreter evaluates them in SOURCE order before
+    /// binding by name (`w.m(b: next(), a: next())` is a=2, b=1). Where the
+    /// two orders could observe each other, bind the source-earlier
+    /// arguments to `LetIn` temporaries in source order first.
+    ///
+    /// Each argument is inert (literal, immutable local: nothing can change
+    /// it), pure (also a `var` local, global, field chain or literal
+    /// constructor of pure parts: reads, no effect) or impure. Two arguments
+    /// whose order flips conflict unless one is inert or both are pure.
+    /// With no conflict the call is returned unchanged (the common case, so
+    /// codegen is identical). Otherwise every non-inert argument up to the
+    /// last overtaken one is bound, in source order; the rest stay inline in
+    /// their slots, after the bound ones, already in source order.
+    ///
+    /// The bindings wrap slot 0, the first argument the call evaluates, so
+    /// they still run after the receiver of a method call. A constructor
+    /// literal (`Pt(x: next())`) binds its fields, not itself, so it stays
+    /// the direct argument the unbound-temporary release frees (todo 611);
+    /// bindings that land in a slot-0 literal or direct call go inside its
+    /// first operand for the same reason. Any other bound class value (an
+    /// overtaken fresh-factory call, an overtaken `var` class local) is a
+    /// `LetIn` local or mention, which no object release proof admits: it
+    /// leaks, it is never freed twice
+    /// (jit_named_method_args_bound_by_position_2026-12-02).
+    fn keep_source_evaluation_order(
+        &self,
+        mut out: Vec<HirExpr>,
+        sources: &[Option<usize>],
+        ctx: &mut FunctionContext,
+    ) -> Vec<HirExpr> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Effect {
+            Inert,
+            Pure,
+            Impure,
+        }
+        fn effect(e: &HirExpr, ctx: &FunctionContext) -> Effect {
+            match &e.kind {
+                HirExprKind::Integer(_)
+                | HirExprKind::Float(_)
+                | HirExprKind::String(_)
+                | HirExprKind::Bool(_)
+                | HirExprKind::Nil => Effect::Inert,
+                HirExprKind::Local(i) => match ctx.locals.get(*i) {
+                    Some(l) if !l.is_mutable() => Effect::Inert,
+                    _ => Effect::Pure,
+                },
+                // A closure value is built, never run, here.
+                HirExprKind::Global(_) | HirExprKind::Lambda { .. } => Effect::Pure,
+                HirExprKind::FieldAccess { receiver, .. } => match effect(receiver, ctx) {
+                    Effect::Impure => Effect::Impure,
+                    _ => Effect::Pure,
+                },
+                HirExprKind::StructInit { fields, .. } => {
+                    if fields.iter().all(|f| effect(f, ctx) != Effect::Impure) {
+                        Effect::Pure
+                    } else {
+                        Effect::Impure
+                    }
+                }
+                _ => Effect::Impure,
+            }
+        }
+        // (source index, slot) of every explicit argument.
+        let placed: Vec<(usize, usize)> =
+            sources.iter().enumerate().filter_map(|(slot, src)| src.map(|s| (s, slot))).collect();
+        let effects: Vec<Effect> = out.iter().map(|e| effect(e, ctx)).collect();
+        let conflict = |a: usize, b: usize| {
+            let (ea, eb) = (effects[a], effects[b]);
+            ea != Effect::Inert && eb != Effect::Inert && !(ea == Effect::Pure && eb == Effect::Pure)
+        };
+        // Highest source index overtaken by a conflicting later argument.
+        let mut last_overtaken: Option<usize> = None;
+        for &(si, slot_i) in &placed {
+            for &(sj, slot_j) in &placed {
+                if si < sj && slot_i > slot_j && conflict(slot_i, slot_j) {
+                    last_overtaken = Some(last_overtaken.map_or(si, |m: usize| m.max(si)));
+                }
+            }
+        }
+        let Some(last) = last_overtaken else {
+            return out;
+        };
+        let mut hoist: Vec<(usize, usize)> = placed
+            .into_iter()
+            .filter(|&(src, slot)| src <= last && effects[slot] != Effect::Inert)
+            .collect();
+        hoist.sort();
+        // Bind `e` (a constructor literal: its non-inert fields, so the
+        // literal itself stays a direct argument the todo 611 release
+        // still frees) and return what takes its place.
+        fn bind(e: HirExpr, ctx: &mut FunctionContext, bindings: &mut Vec<(usize, HirExpr)>) -> HirExpr {
+            if effect(&e, ctx) == Effect::Inert {
+                return e;
+            }
+            if let HirExprKind::StructInit { ty, fields } = e.kind {
+                let fields = fields.into_iter().map(|f| bind(f, ctx, bindings)).collect();
+                return HirExpr { kind: HirExprKind::StructInit { ty, fields }, ty: e.ty };
+            }
+            let ty = e.ty;
+            let local_idx = ctx.add_local(
+                format!("$named_arg_{}", ctx.locals.len()),
+                ty,
+                simple_parser::ast::Mutability::Immutable,
+            );
+            bindings.push((local_idx, e));
+            HirExpr { kind: HirExprKind::Local(local_idx), ty }
+        }
+        // Run the bindings before everything else `e` evaluates: inside
+        // the first field of a constructor literal (fields are evaluated
+        // before the allocation, which stays the literal's last
+        // instruction), else around `e`.
+        fn wrap_first(e: HirExpr, bindings: Vec<(usize, HirExpr)>) -> HirExpr {
+            match e.kind {
+                HirExprKind::StructInit { ty, mut fields } if !fields.is_empty() => {
+                    let head = fields.remove(0);
+                    fields.insert(0, wrap_first(head, bindings));
+                    HirExpr { kind: HirExprKind::StructInit { ty, fields }, ty: e.ty }
+                }
+                // Likewise the first argument of a direct call, so a
+                // fresh-factory call in slot 0 stays a direct argument.
+                HirExprKind::Call { func, mut args }
+                    if !args.is_empty() && matches!(func.kind, HirExprKind::Global(_)) =>
+                {
+                    let head = args.remove(0);
+                    args.insert(0, wrap_first(head, bindings));
+                    HirExpr { kind: HirExprKind::Call { func, args }, ty: e.ty }
+                }
+                kind => {
+                    let ty = e.ty;
+                    bindings.into_iter().rev().fold(HirExpr { kind, ty }, |body, (local_idx, value)| HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(value),
+                            body: Box::new(body),
+                        },
+                        ty,
+                    })
+                }
+            }
+        }
+        let mut bindings: Vec<(usize, HirExpr)> = Vec::with_capacity(hoist.len());
+        for (_, slot) in hoist {
+            let arg = std::mem::replace(&mut out[slot], HirExpr { kind: HirExprKind::Nil, ty: TypeId::NIL });
+            out[slot] = bind(arg, ctx, &mut bindings);
+        }
+        if !bindings.is_empty() {
+            let first = std::mem::replace(&mut out[0], HirExpr { kind: HirExprKind::Nil, ty: TypeId::NIL });
+            out[0] = wrap_first(first, bindings);
+        }
+        out
     }
 
     /// Append the callee's default for every omitted trailing positional
@@ -703,6 +1095,87 @@ impl Lowerer {
             }
         }
         Ok(())
+    }
+
+    /// Named arguments on a METHOD call (`q.m(b: p, a: o)`, `Q.s(b:, a:)`):
+    /// map them onto the declared slots exactly like a free function
+    /// (`bind_named_call_args`). Without this the arguments were passed in
+    /// SOURCE order: `p` bound to `a`
+    /// (jit_named_method_args_bound_by_position_2026-12-02).
+    ///
+    /// Names come from `method_param_names[Owner.method]`, trying the owner as
+    /// given and then bare (module path and generic arguments stripped). With
+    /// no row for the owner, another declaration's row is adopted ONLY when
+    /// nothing at all is recorded for the owner (a receiver typed by a trait
+    /// bound, a type parameter, or erased), every `*.method` row agrees, and
+    /// the call fills every slot (so no candidate's defaults are consulted).
+    /// Otherwise the source-order call is kept only if source order equals
+    /// declared order for EVERY candidate, else it is a lowering error (the
+    /// JIT runs the module interpreted, which binds by name) - never another
+    /// type's row re-binding a call. No visible declaration keeps source order.
+    /// The flag is true when the arguments were re-bound into slot order.
+    pub(super) fn bind_named_method_args(
+        &mut self,
+        owner: Option<&str>,
+        method: &str,
+        args: &[ast::Argument],
+        args_hir: Vec<HirExpr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(Vec<HirExpr>, bool)> {
+        let bare_owner = owner.map(|o| {
+            let o = o.split('<').next().unwrap_or(o);
+            o.rsplit('.').next().unwrap_or(o).to_string()
+        });
+        let owned_key = [owner.map(str::to_string), bare_owner.clone()]
+            .into_iter()
+            .flatten()
+            .map(|o| format!("{o}.{method}"))
+            .find(|k| self.method_param_names.get(k).is_some_and(|row| !row.is_empty()));
+        if let Some(key) = owned_key {
+            let names = self.method_param_names[&key].clone();
+            let defaults = self
+                .fn_param_defaults
+                .get(&key)
+                .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
+                .cloned()
+                .unwrap_or_else(|| vec![None; names.len()]);
+            return Ok((self.bind_named_call_args(&key, &names, &defaults, args, args_hir, ctx)?, true));
+        }
+        let mut rows: Vec<(String, Vec<String>)> = self
+            .method_param_names
+            .iter()
+            .filter(|(k, row)| !row.is_empty() && k.rsplit_once('.').is_some_and(|(_, m)| m == method))
+            .map(|(k, row)| (k.clone(), row.clone()))
+            .collect();
+        rows.sort();
+        // No declaration of `.method` is visible at all (builtin, extern,
+        // unresolved import): keep the source-order call, as before.
+        let Some((first_key, first_row)) = rows.first().cloned() else {
+            return Ok((args_hir, false));
+        };
+        let owner_unknown = bare_owner.as_deref().map_or(true, |o| {
+            let prefix = format!("{o}.");
+            !self.method_param_names.keys().any(|k| k.starts_with(&prefix))
+        });
+        if owner_unknown && args.len() == first_row.len() && rows.iter().all(|(_, row)| *row == first_row) {
+            let no_defaults = vec![None; first_row.len()];
+            return Ok((self.bind_named_call_args(&first_key, &first_row, &no_defaults, args, args_hir, ctx)?, true));
+        }
+        if rows.iter().all(|(_, row)| {
+            args.len() <= row.len()
+                && args.iter().enumerate().all(|(i, a)| a.name.as_ref().map_or(true, |n| row[i] == *n))
+        }) {
+            // Source order IS declared order for every candidate: the
+            // source-order call is the by-name binding whichever method runs.
+            return Ok((args_hir, false));
+        }
+        Err(LowerError::Unsupported(format!(
+            "method call `.{method}(...)` uses named arguments out of declared order, but the declared \
+             parameter names of `{}.{method}` are not known here ({} candidate declaration(s)); \
+             pass the arguments positionally",
+            owner.unwrap_or("?"),
+            rows.len()
+        )))
     }
 
     fn lower_default_expr_in_callee_scope(
@@ -1589,13 +2062,26 @@ mod some_record_payload_tests {
     }
 
     #[test]
-    fn scalar_dynamic_and_array_payloads_keep_the_existing_erased_route() {
-        for parameter in ["i64", "any", "[i64]"] {
+    fn scalar_and_dynamic_payloads_keep_the_existing_erased_route() {
+        for parameter in ["i64", "any"] {
             let source = format!("fn wrap(value: {parameter}) -> any:\n    return Some(value)\n");
             let module = parse_and_lower(&source).expect("unchanged Some fallback fixture");
             assert_eq!(returned_type(&module, "wrap"), TypeId::ANY,
                 "non-record/function payload {parameter} must not acquire a nominal owner");
         }
+    }
+
+    // #12253: `Some(<array with a declared type>)` is `Option<[T]>`, not erased.
+    #[test]
+    fn array_payload_with_a_declared_type_is_typed_option() {
+        let source = "fn wrap(value: [i64]) -> any:\n    return Some(value)\n";
+        let module = parse_and_lower(source).expect("typed array payload fixture");
+        let Some(HirType::Enum { name, type_bindings, .. }) = module.types.get(returned_type(&module, "wrap")) else {
+            panic!("Some([i64] local) must be an Option enum");
+        };
+        assert_eq!(name, "Option");
+        let payload = type_bindings.get("T").copied().expect("Option<T> binding");
+        assert!(matches!(module.types.get(payload), Some(HirType::Array { element, .. }) if *element == TypeId::I64));
     }
 
     #[test]
@@ -1628,5 +2114,21 @@ mod some_record_payload_tests {
             && diagnostic.contains("struct 'ANY'")
             && diagnostic.contains("field 'reducer'"),
             "expected the actual ambiguous dynamic-field diagnostic, got {diagnostic}");
+    }
+}
+
+/// What a safe-code call that hands a value struct to an `any` parameter
+/// does (`E-ANY-VALUE-STRUCT`). `SIMPLE_ANY_VALUE_STRUCT=warn` downgrades the
+/// error to a warning on stderr, to find the sites a codebase still has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnyValueStructPolicy {
+    Error,
+    Warn,
+}
+
+fn any_value_struct_policy() -> AnyValueStructPolicy {
+    match std::env::var("SIMPLE_ANY_VALUE_STRUCT").as_deref() {
+        Ok("warn") => AnyValueStructPolicy::Warn,
+        _ => AnyValueStructPolicy::Error,
     }
 }

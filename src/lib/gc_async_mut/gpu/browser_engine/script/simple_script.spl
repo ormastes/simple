@@ -16,7 +16,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
 }
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_node_for_route}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
-use std.gc_async_mut.gpu.browser_engine.script.event_loop.{EventLoop,
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop,
     EVENT_LOOP_MAX_PENDING_TASKS}
 use std.gc_async_mut.gpu.browser_engine.net.fetch_dispatch.{FetchDispatch}
 use std.gc_async_mut.gpu.browser_engine.script.event_api.{event_dispatch_route}
@@ -24,6 +24,7 @@ use std.gc_async_mut.gpu.browser_engine.script.script_runner.{ScriptRunner, run_
 use std.gc_async_mut.gpu.browser_engine.script.script_host.{
     script_host_apply_action_to_route
 }
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
 use std.gc_async_mut.gpu.browser_engine.script.network_api.{ScriptFetchRequest,
     ScriptFetchResponse, fetch_send, script_fetch_to_net_request,
     script_response_from_net}
@@ -41,11 +42,12 @@ pub class SimpleScriptExecutor:
         _dom_dirty      - true if Simple code mutated the DOM
         fetch_dispatch  - optional FetchDispatch for fetch() API
         _runner         - canonical browser Simple/JavaScript runner
+        dom_vm          - constrained in-process Simple DOM script VM
     """
     _dom_root: BeDomNode
     _dom_generation: DomDocumentGeneration?
     _dom_identity_index: DomIdentityIndex?
-    _event_loop: EventLoop
+    _event_loop: ScriptEventLoop
     _console_buf: ConsoleBuffer
     _dom_dirty: bool
     _callback_ids: [i64]
@@ -53,9 +55,11 @@ pub class SimpleScriptExecutor:
     _callback_count: i64
     fetch_dispatch: FetchDispatch?
     _runner: ScriptRunner
+    dom_vm: SimpleScriptDomVm
 
-    static fn new(event_loop: EventLoop, console_buf: ConsoleBuffer) -> SimpleScriptExecutor:
+    static fn new(event_loop: ScriptEventLoop, console_buf: ConsoleBuffer) -> SimpleScriptExecutor:
         """Create a SimpleScriptExecutor with empty DOM root."""
+        val vm = SimpleScriptDomVm.new(console_buf)
         SimpleScriptExecutor(
             _dom_root: BeDomNode.element("div"),
             _dom_generation: None,
@@ -67,7 +71,8 @@ pub class SimpleScriptExecutor:
             _callback_sources: [],
             _callback_count: 0,
             fetch_dispatch: None,
-            _runner: ScriptRunner.new()
+            _runner: ScriptRunner.new(),
+            dom_vm: vm
         )
 
     me install_document_state(
@@ -81,7 +86,7 @@ pub class SimpleScriptExecutor:
         if val Some(current) = self._dom_generation:
             replaces_document = current.value != generation.value
         if replaces_document:
-            self._event_loop = EventLoop.new()
+            self._event_loop = ScriptEventLoop.new()
             self._console_buf.clear()
             self._callback_ids = []
             self._callback_sources = []
@@ -89,6 +94,14 @@ pub class SimpleScriptExecutor:
         self._dom_root = dom_root
         self._dom_generation = Some(generation)
         self._dom_identity_index = Some(index)
+        # A same-generation commit does not touch the SimpleScript VM: the
+        # host re-installs it lazily before the next SimpleScript turn when
+        # its DOM revision moved (BrowserSession.ss_vm_dom_revision), so
+        # event turns that publish no change skip the tree walk and cache reset.
+        if replaces_document:
+            var vm = self.dom_vm
+            vm.install_document(dom_root, replaces_document)
+            self.dom_vm = vm
         # Assign on a local before storing back: chained field assignment
         # (self._runner.x = ...) fails under the interpreter with
         # "invalid assignment: cannot assign field on non-object value".
@@ -127,7 +140,7 @@ pub class SimpleScriptExecutor:
         false
 
     me schedule_timeout(callback_id: i64, now_micros: i64, delay_ms: i64) -> i64:
-        """Schedule a retained callback once on the canonical EventLoop."""
+        """Schedule a retained callback once on the canonical ScriptEventLoop."""
         if self._event_loop.pending_timer_count() >= EVENT_LOOP_MAX_PENDING_TASKS:
             return -1
         val delay = if delay_ms > 0: delay_ms else: 0
@@ -136,7 +149,7 @@ pub class SimpleScriptExecutor:
         )
 
     me schedule_interval(callback_id: i64, now_micros: i64, delay_ms: i64) -> i64:
-        """Schedule a retained callback repeatedly on the canonical EventLoop."""
+        """Schedule a retained callback repeatedly on the canonical ScriptEventLoop."""
         if (delay_ms <= 0 or
             self._event_loop.pending_timer_count() >=
                 EVENT_LOOP_MAX_PENDING_TASKS):
@@ -155,7 +168,7 @@ pub class SimpleScriptExecutor:
         true
 
     me cancel_timer(timer_id: i64):
-        """Cancel a timeout or interval by its canonical EventLoop identity."""
+        """Cancel a timeout or interval by its canonical ScriptEventLoop identity."""
         self._event_loop.cancel_timer(timer_id)
 
     fn _callback_source(callback_id: i64) -> text:
@@ -180,13 +193,17 @@ pub class SimpleScriptExecutor:
         self._dom_dirty = true
 
     me tick(now_micros: i64) -> [text]:
+        self.tick_until(now_micros, now_micros)
+
+    # @allow(primitive_api) -- clock micros, same shape as tick
+    me tick_until(bound_micros: i64, now_micros: i64) -> [text]:
         """Fire expired timers and drain microtasks from event loop.
 
-        Callback IDs are owned by the canonical EventLoop. Draining any timer
+        Callback IDs are owned by the canonical ScriptEventLoop. Draining any timer
         or animation-frame work invalidates the rendered DOM snapshot.
         """
-        val timers = self._event_loop.drain_expired(now_micros)
-        val raf = self._event_loop.drain_raf(now_micros)
+        val timers = self._event_loop.drain_expired_until(bound_micros, now_micros)
+        val raf = self._event_loop.drain_raf(bound_micros)
         var callbacks: [text] = []
         for callback_id in timers:
             val source = self._callback_source(callback_id)
@@ -209,6 +226,14 @@ pub class SimpleScriptExecutor:
     fn next_due_ms() -> i64:
         """Return the next callback deadline on the shared millisecond clock."""
         val due = self._event_loop.next_due_micros()
+        if due < 0:
+            return -1
+        due / 1000
+
+    # @allow(primitive_api) -- clock ms, -1 = none; same shape as next_due_ms
+    fn next_timer_due_ms() -> i64:
+        """Return the next timer deadline (animation frames excluded), in ms."""
+        val due = self._event_loop.next_timer_due_micros()
         if due < 0:
             return -1
         due / 1000
@@ -264,7 +289,7 @@ pub class SimpleScriptExecutor:
         """Read-only access to the shared console log buffer."""
         self._console_buf
 
-    me event_loop() -> EventLoop:
+    me event_loop() -> ScriptEventLoop:
         """Return the shared timer and animation-frame owner."""
         self._event_loop
 

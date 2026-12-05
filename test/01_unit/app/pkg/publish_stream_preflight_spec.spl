@@ -1,0 +1,208 @@
+# @platform: windows, linux
+# AUTHORED_UNRUN: real retained-file and >16MiB fixtures; no admission claim.
+use std.spec.*
+use app.pkg.publish_stream_preflight.{validate_package_publish_path_stream}
+use app.pkg.publish_preflight.{validate_package_publish_preflight, PackagePublicationReadiness}
+use app.pkg.publish_cli.{parse_package_publish_arguments, preflight_local_package_publication}
+use app.pkg.pack.{pack_package_archive}
+use app.pkg.archive.{inspect_package_archive, encode_package_archive, package_buffered_archive_limits, package_online_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256, INTEGRITY_SCHEMA}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveWriterV1, PackageStoredArchiveReceiptV1}
+use app.pkg.release_sidecar.{encode_packed_release_sidecar}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_write}
+use std.common.compress.gzip.{gzip_compress}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes, file_read_regular_no_follow_bounded_bytes}
+use std.io_runtime.{cwd, dir_create_all, file_exists}
+
+fn stream_publish_identity() -> PackageDescriptorIdentity:
+    PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/stream-publish", version: "1.2.3", kind: "library")
+
+fn stream_publish_descriptor() -> SdnValue:
+    SdnValue.Dict({"package": SdnValue.Dict({"schema": SdnValue.String("simple-package/1"),
+        "registry": SdnValue.String("simple.fixture"), "name": SdnValue.String("@fixture/stream-publish"),
+        "version": SdnValue.String("1.2.3"), "kind": SdnValue.String("library")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")}),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)}), "dependencies": SdnValue.Array([])})
+
+fn stream_publish_root() -> text:
+    val parent = cwd().replace("\\", "/") + "/build/test-artifacts/pkg-publish-stream"
+    assert(dir_create_all(parent))
+    secure_temp_dir(parent, "case-").unwrap()
+
+fn stream_publish_small_archive() -> [u8]:
+    encode_package_archive([UstarFile(path: "metadata/package.sdn", mode: 420,
+        data: text_to_bytes_linear(sdn_encode_canonical(stream_publish_descriptor()) + "\n")),
+        UstarFile(path: "share/data.bin", mode: 420, data: [0u8,255u8,128u8,1u8])], package_buffered_archive_limits()).unwrap()
+
+fn stream_publish_sidecar(archive: [u8], descriptor: SdnValue) -> [u8]:
+    text_to_bytes_linear(encode_packed_release_sidecar(stream_publish_identity(), descriptor,
+        package_bytes_sha256(archive).unwrap(), archive.len()).unwrap())
+
+fn stream_publish_write(file: RetainedFile, bytes: [u8]) -> Result<RetainedFile, text>:
+    var output = file
+    if bytes.len() == 0: return Ok(output)
+    val accepted = output.write(bytes)?
+    if not accepted: return Err("Fixture retained output write refused")
+    Ok(output)
+
+# Pure streaming fixture producer: neither source nor archive is one full array.
+fn stream_publish_large_fixture(root: text) -> Result<(), text>:
+    val limits = package_online_archive_limits()
+    var file: RetainedFile = retained_file_open(root + "/large.spk", limits.compressed_bytes as u64, true)?
+    val produced = stream_publish_large_contents(file)
+    if not file.close(): return Err("Fixture output close failed")
+    val receipt = produced?
+    val sidecar = encode_packed_release_sidecar(stream_publish_identity(), stream_publish_descriptor(),
+        receipt.sha256, receipt.length)?
+    if not file_write_bytes(root + "/large.sdn", text_to_bytes_linear(sidecar)): return Err("Fixture sidecar write failed")
+    Ok(())
+
+fn stream_publish_large_contents(file: RetainedFile) -> Result<PackageStoredArchiveReceiptV1, text>:
+    var sink = file
+    val length = 17 * 1024 * 1024
+    var chunk: [u8] = []
+    for index in 0..8192: chunk.push((index % 256) as u8)
+    var payload_hash = sha256_stream_v1_new()
+    for index in 0..(length / 8192):
+        if not payload_hash.update(chunk): return Err("Fixture payload hash refused")
+    val digest = match payload_hash.finish_hex():
+        case Some(value): value
+        case None: return Err("Fixture payload hash finalize refused")
+    val integrity = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String(INTEGRITY_SCHEMA), "files": SdnValue.Dict({"share/data.bin": SdnValue.String(digest)})})))
+    val descriptor = text_to_bytes_linear(sdn_encode_canonical(stream_publish_descriptor()) + "\n")
+    var writer: PackageStoredArchiveWriterV1 = PackageStoredArchiveWriterV1.create(package_online_archive_limits())?
+    sink = stream_publish_write(sink, writer.start()?)?
+    for entry in [UstarFile(path: "metadata/package.sdn", mode: 420, data: descriptor),
+            UstarFile(path: "metadata/integrity.sdn", mode: 420, data: integrity)]:
+        sink = stream_publish_write(sink, writer.begin_entry(UstarEntryHeader(path: entry.path, mode: entry.mode, size: entry.data.len()))?)?
+        sink = stream_publish_write(sink, writer.append(entry.data)?)?
+        sink = stream_publish_write(sink, writer.end_entry()?)?
+    sink = stream_publish_write(sink, writer.begin_entry(UstarEntryHeader(path: "share/data.bin", mode: 420, size: length))?)?
+    for index in 0..(length / 8192): sink = stream_publish_write(sink, writer.append(chunk)?)?
+    sink = stream_publish_write(sink, writer.end_entry()?)?
+    val end = writer.finish()?
+    sink = stream_publish_write(sink, end.before_footer)?
+    sink = stream_publish_write(sink, end.final_chunk)?
+    Ok(end.receipt)
+
+describe "local retained publication preflight":
+    it "matches the buffered report on a real small archive and never extracts payload files":
+        val root = stream_publish_root()
+        val bytes = stream_publish_small_archive()
+        val sidecar = stream_publish_sidecar(bytes, stream_publish_descriptor())
+        assert(file_write_bytes(root + "/small.spk", bytes))
+        val streamed = validate_package_publish_path_stream(root + "/small.spk", sidecar,
+            stream_publish_identity(), package_online_archive_limits()).unwrap()
+        val buffered = validate_package_publish_preflight(bytes, sidecar,
+            stream_publish_identity(), package_buffered_archive_limits()).unwrap()
+        expect(streamed.readiness).to_equal(PackagePublicationReadiness.LocalValidatedOnly)
+        expect(streamed.selection.artifact.sha256).to_equal(buffered.selection.artifact.sha256)
+        expect(streamed.selection.sidecar_sha256).to_equal(buffered.selection.sidecar_sha256)
+        expect(streamed.members).to_equal(buffered.members)
+        expect(streamed.dependencies).to_equal(0)
+        expect(file_exists(root + "/share/data.bin")).to_be(false)
+
+    it "validates a >16MiB disk archive through the actual CLI preflight selection":
+        val root = stream_publish_root()
+        stream_publish_large_fixture(root).unwrap()
+        val args = parse_package_publish_arguments(["--dry-run", "--archive=" + root + "/large.spk",
+            "--sidecar=" + root + "/large.sdn", "--registry=simple.fixture", "--package=@fixture/stream-publish",
+            "--version=1.2.3", "--kind=library"]).unwrap()
+        val report = preflight_local_package_publication(args).unwrap()
+        expect(report.selection.artifact.length).to_be_greater_than(16777216)
+        expect(report.members).to_equal(3)
+        expect(report.readiness).to_equal(PackagePublicationReadiness.LocalValidatedOnly)
+        expect(file_exists(root + "/share/data.bin")).to_be(false)
+
+    it "rejects malformed gzip even when the local sidecar binds its exact digest and length":
+        val root = stream_publish_root()
+        var bytes = stream_publish_small_archive()
+        bytes[bytes.len() - 8] = bytes[bytes.len() - 8] ^ 1u8
+        assert(file_write_bytes(root + "/corrupt.spk", bytes))
+        val sidecar = stream_publish_sidecar(bytes, stream_publish_descriptor())
+        expect(validate_package_publish_path_stream(root + "/corrupt.spk", sidecar,
+            stream_publish_identity(), package_online_archive_limits()).is_err()).to_be(true)
+
+    it "rejects missing expected payload hashes even with valid gzip, tar and local archive binding":
+        val root = stream_publish_root()
+        val descriptor = text_to_bytes_linear(sdn_encode_canonical(stream_publish_descriptor()) + "\n")
+        val integrity = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String(INTEGRITY_SCHEMA),
+            "files": SdnValue.Dict({"share/data.bin": SdnValue.String("0".repeat(64))})})))
+        val bytes = gzip_compress(ustar_write([UstarFile(path: "metadata/package.sdn", mode: 420, data: descriptor),
+            UstarFile(path: "metadata/integrity.sdn", mode: 420, data: integrity),
+            UstarFile(path: "share/data.bin", mode: 420, data: [1u8])], 65536).unwrap())
+        assert(file_write_bytes(root + "/payload.spk", bytes))
+        expect(validate_package_publish_path_stream(root + "/payload.spk", stream_publish_sidecar(bytes, stream_publish_descriptor()),
+            stream_publish_identity(), package_online_archive_limits()).is_err()).to_be(true)
+
+    it "rejects dependency drift after complete archive validation":
+        val root = stream_publish_root()
+        val bytes = stream_publish_small_archive()
+        assert(file_write_bytes(root + "/source.spk", bytes))
+        var descriptor = match stream_publish_descriptor():
+            case SdnValue.Dict(values): values
+            case _: panic("fixture mapping")
+        descriptor["dependencies"] = SdnValue.Array([SdnValue.Dict({"registry": SdnValue.String("simple.fixture"),
+            "name": SdnValue.String("@fixture/other"), "constraint": SdnValue.String("^1.0.0"),
+            "kind": SdnValue.String("library"), "role": SdnValue.String("distribution")})])
+        expect(validate_package_publish_path_stream(root + "/source.spk", stream_publish_sidecar(bytes, SdnValue.Dict(descriptor)),
+            stream_publish_identity(), package_online_archive_limits()).is_err()).to_be(true)
+
+    it "refuses two exact digest-length matches rather than selecting a sidecar variant arbitrarily":
+        val root = stream_publish_root()
+        val bytes = stream_publish_small_archive()
+        assert(file_write_bytes(root + "/ambiguous.spk", bytes))
+        val record = parse_config(encode_packed_release_sidecar(stream_publish_identity(), stream_publish_descriptor(),
+            package_bytes_sha256(bytes).unwrap(), bytes.len()).unwrap()).unwrap()
+        var fields = match record:
+            case SdnValue.Dict(values): values
+            case _: panic("fixture sidecar mapping")
+        val candidate = match fields["artifacts"]:
+            case SdnValue.Array(values): values[0]
+            case _: panic("fixture artifacts")
+        fields["artifacts"] = SdnValue.Array([candidate, candidate])
+        val sidecar = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict(fields)))
+        expect(validate_package_publish_path_stream(root + "/ambiguous.spk", sidecar,
+            stream_publish_identity(), package_online_archive_limits()).is_err()).to_be(true)
+
+    it "requires the embedded target to match the uniquely selected sidecar variant":
+        val root = stream_publish_root()
+        val bytes = stream_publish_small_archive()
+        assert(file_write_bytes(root + "/target.spk", bytes))
+        var descriptor = match stream_publish_descriptor():
+            case SdnValue.Dict(values): values
+            case _: panic("fixture descriptor mapping")
+        descriptor["platform"] = SdnValue.Dict({"host": SdnValue.String("x86_64-unknown-linux-gnu"), "profile": SdnValue.String("release")})
+        expect(validate_package_publish_path_stream(root + "/target.spk", stream_publish_sidecar(bytes, SdnValue.Dict(descriptor)),
+            stream_publish_identity(), package_online_archive_limits()).is_err()).to_be(true)
+
+    it "accepts real pack-produced descriptor bytes including exactly one terminal LF":
+        val root = stream_publish_root()
+        assert(dir_create_all(root + "/payload/share"))
+        assert(file_write_bytes(root + "/payload/share/data.bin", [0u8,255u8,128u8]))
+        val plan = SdnValue.Dict({"schema": SdnValue.String("simple-package-pack-plan/1"),
+            "descriptor": stream_publish_descriptor(), "entries": SdnValue.Array([SdnValue.Dict({
+                "path": SdnValue.String("share/data.bin"), "mode": SdnValue.Int(420)})])})
+        assert(file_write_bytes(root + "/plan.sdn", text_to_bytes_linear(sdn_encode_canonical(plan))))
+        val packed = pack_package_archive(root + "/plan.sdn", root + "/payload", root + "/packed.spk",
+            "x86_64-pc-windows-msvc", package_buffered_archive_limits(), true).unwrap()
+        val sidecar = match packed.release_sidecar:
+            case Some(value): text_to_bytes_linear(value)
+            case None: panic("real pack must return release sidecar")
+        val archive = file_read_regular_no_follow_bounded_bytes(root + "/packed.spk", 16777216).unwrap()
+        val files = inspect_package_archive(archive, package_buffered_archive_limits()).unwrap()
+        expect(files[0].data[files[0].data.len() - 1]).to_equal(10u8)
+        val report = validate_package_publish_path_stream(root + "/packed.spk", sidecar,
+            stream_publish_identity(), package_online_archive_limits()).unwrap()
+        expect(report.selection.artifact.sha256).to_equal(packed.sha256)
+        expect(report.selection.artifact.length).to_equal(packed.length)

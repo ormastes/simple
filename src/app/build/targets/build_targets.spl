@@ -35,9 +35,17 @@
 # driver-side target graph owned by another lane.
 
 use std.io_runtime.{file_exists, file_read, host_arch}
-use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendCapability}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1}
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, backend_provider_capability_names,
+    tile_op_capability_names, tile_dtype_capability_names,
+    tile_layout_capability_names, tile_route_capability_names,
+    tile_hw_capability_names, tile_capability_names,
+    all_backend_provider_capability_names, is_tile_capability,
+    is_known_backend_provider_capability, admit_backend_provider_abi
+}
 
-struct BuildTarget:
+pub struct BuildTarget:
     name: text
     kind: text
     entry: text
@@ -46,12 +54,13 @@ struct BuildTarget:
     cpu_tier: text
     triple: text
 
-struct BuildGroup:
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub struct BuildGroup:
     name: text
     is_default: bool
     members: [text]
 
-struct TargetSet:
+pub struct TargetSet:
     targets: [BuildTarget]
     errors: [text]
     groups: [BuildGroup]
@@ -85,7 +94,8 @@ fn _split_list(value: text) -> [text]:
         i = i + 1
     out
 
-fn is_valid_kind(kind: text) -> bool:
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub fn is_valid_kind(kind: text) -> bool:
     """Supported independently publishable target kinds."""
     kind == "binary" or kind == "library" or kind == "shared" or kind == "test"
 
@@ -279,7 +289,7 @@ pub fn find_target(ts: TargetSet, name: text) -> i64:
         i = i + 1
     -1
 
-fn find_cycle(ts: TargetSet) -> text:
+pub fn find_cycle(ts: TargetSet) -> text:
     """First dependency cycle in the set as `a -> b -> a`, or "" if acyclic.
 
     Iterative DFS with an explicit node stack plus a per-node state marker set:
@@ -548,53 +558,10 @@ pub fn default_group_targets(ts: TargetSet) -> [text]:
 # so both admission paths accept/refuse the same ABI and capability names.
 pub val BACKEND_PROVIDER_ABI_VERSION: i64 = BACKEND_PLUGIN_ABI_VERSION_V1
 
-pub struct BackendProviderDescriptor:
-    group: text
-    abi_version: i64
-    host_triple: text
-    capabilities: [text]
-
-pub fn backend_provider_capability_names() -> [text]:
-    [
-        BackendCapability.JitExecute.name(), BackendCapability.ObjectEmit.name(),
-        BackendCapability.DebugInfo.name(), BackendCapability.Optimization.name(),
-        BackendCapability.CrossTarget.name(), BackendCapability.IncrementalCompilation.name()
-    ]
-
-fn _unknown_capability(caps: [text]) -> text:
-    val known = backend_provider_capability_names()
-    for c in caps:
-        if not known.contains(c):
-            return c
-    ""
-
-fn _unknown_capability_refusal(group: text, cap: text) -> text:
-    "SPL-PROVIDER-ABI-001: backend-admission: unknown-capability: " + group + ": " + cap
-
 pub fn admit_backend_provider(d: BackendProviderDescriptor, host_triple: text, required_caps: [text]) -> text:
     """Empty text = admitted; otherwise the first stable refusal code."""
-    if d.abi_version != BACKEND_PROVIDER_ABI_VERSION:
-        return "SPL-PROVIDER-ABI-001: backend-admission: abi-mismatch: " + d.group + ": " + d.abi_version.to_string() + " != " + BACKEND_PROVIDER_ABI_VERSION.to_string()
-    if d.host_triple != host_triple:
-        return "SPL-PROVIDER-ABI-001: backend-admission: triple-mismatch: " + d.group + ": " + d.host_triple + " != " + host_triple
-    val bad_decl = _unknown_capability(d.capabilities)
-    if bad_decl.len() > 0:
-        return _unknown_capability_refusal(d.group, bad_decl)
-    val bad_req = _unknown_capability(required_caps)
-    if bad_req.len() > 0:
-        return _unknown_capability_refusal(d.group, bad_req)
-    var i = 0
-    while i < required_caps.len():
-        var found = false
-        var j = 0
-        while j < d.capabilities.len():
-            if d.capabilities[j] == required_caps[i]:
-                found = true
-            j = j + 1
-        if not found:
-            return "SPL-PROVIDER-ABI-001: backend-admission: missing-capability: " + d.group + ": " + required_caps[i]
-        i = i + 1
-    ""
+    admit_backend_provider_abi(d, BACKEND_PROVIDER_ABI_VERSION, host_triple, required_caps)
+
 
 pub fn select_backend_group(ts: TargetSet, group: text, d: BackendProviderDescriptor, host_triple: text, required_caps: [text]) -> [text]:
     """Members of an opt-in backend group, or empty when the descriptor is for

@@ -300,6 +300,7 @@ impl RuntimeFuncSpec {
 
 // Type aliases for readability
 const I8: types::Type = types::I8;
+const I16: types::Type = types::I16;
 const I32: types::Type = types::I32;
 const I64: types::Type = types::I64;
 const F64: types::Type = types::F64;
@@ -676,6 +677,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_string_to_float", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_to_int_dynamic", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_any_to_int", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_any_to_int_opt", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_any_cast_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_find", &[I64, I64], &[I64]),
@@ -728,6 +730,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_value_as_float", &[I64], &[F64]),
     RuntimeFuncSpec::new("rt_value_as_bool", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_nil", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_value_is_array", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_int", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_float", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_bool", &[I64], &[I8]),
@@ -742,6 +745,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_opt_i64_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_i64_to_hex", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_opt_value_to_string", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opt_f64_value_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_opt_bool_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_opt_f64_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_to_string", &[I64], &[I64]),
@@ -807,6 +811,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Enum operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_enum_new", &[I32, I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_enum_new_none", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_register_name", &[I32, I32, I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_enum_check_discriminant", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_enum_check_variant", &[I64, I64, I64], &[I8]),
@@ -814,11 +819,16 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_discriminant", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_payload", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_enum_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_self", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_option_float_bits", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_option_float_tag", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_option_float_pack", &[I64, I64, F64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_trap", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_expect_or_trap", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_is_none", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_is_none_variant", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_is_some", &[I64], &[I8]),
     // `.?` presence (nil/None OR empty array/dict/string) — see rt_is_present.
     RuntimeFuncSpec::new("rt_is_present", &[I64], &[I8]),
@@ -894,12 +904,16 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // =========================================================================
     // MMIO (memory-mapped I/O — Core tier for baremetal device drivers)
     // =========================================================================
-    RuntimeFuncSpec::new("rt_mmio_read_u8", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mmio_read_u8", &[I64], &[I8]), // uint8_t: narrow return, uextend at the call site
     RuntimeFuncSpec::new("rt_ptr_read_u8", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_mmio_write_u8", &[I64, I64], &[I64]),
-    RuntimeFuncSpec::new("rt_mmio_read_u16", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mmio_read_u16", &[I64], &[I16]), // uint16_t
     RuntimeFuncSpec::new("rt_mmio_write_u16", &[I64, I64], &[I64]),
-    RuntimeFuncSpec::new("rt_mmio_read_u32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mmio_read_u32", &[I64], &[I32]), // uint32_t
+    RuntimeFuncSpec::new("rt_volatile_read_u8", &[I64], &[I8]), // uint8_t (C, Rust and freestanding lanes agree)
+    RuntimeFuncSpec::new("rt_volatile_read_u16", &[I64], &[I16]), // uint16_t
+    RuntimeFuncSpec::new("rt_volatile_read_u32", &[I64], &[I32]), // uint32_t
+    RuntimeFuncSpec::new("rt_volatile_read_u64", &[I64], &[I64]), // uint64_t
     RuntimeFuncSpec::new("rt_mmio_write_u32", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_arm_virtio_blk_mmio_read_u32", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_arm_virtio_blk_mmio_read_u64", &[I64], &[I64]),
@@ -961,7 +975,15 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_words_i64_at", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_typed_words_i64_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_byte_write_trap", &[], &[]),
+    RuntimeFuncSpec::new("rt_trap_index_oob", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_trap_div_zero", &[I64], &[]),
     RuntimeFuncSpec::new("rt_typed_words_i64_push", &[I64, I64], &[I8]),
+    // Packed `[f64]` lane: raw doubles in and out, raw i64 index.
+    RuntimeFuncSpec::new("rt_array_new_with_cap_f64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_typed_f64_at", &[I64, I64], &[F64]),
+    RuntimeFuncSpec::new("rt_typed_f64_set", &[I64, I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_typed_f64_push", &[I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_typed_f64_store_type_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_memory_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_load_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_store_barrier", &[], &[]),
@@ -1114,6 +1136,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("spl_condvar_broadcast", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_condvar_destroy", &[I64], &[]),
     RuntimeFuncSpec::new("rt_thread_sleep", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_thread_sleep_ms", &[I64], &[]),
     RuntimeFuncSpec::new("rt_thread_yield", &[], &[]),
     // =========================================================================
     // Async I/O driver (epoll/kqueue/IOCP backend)
@@ -1140,10 +1163,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_driver_poll_flags", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_poll_data", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_poll_data_len", &[I64, I64], &[I64]),
-    RuntimeFuncSpec::new("rt_driver_cancel", &[I64, I64], &[I64]),
+    // extern "C" fn -> bool (Rust async_driver_sffi.rs and C runtime.h alike):
+    // I8, or the caller reads undefined RAX bits 8..63 (see
+    // runtime_h_bool_returns_use_i8_abi).
+    RuntimeFuncSpec::new("rt_driver_cancel", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_driver_backend_name", &[I64], &[I64]),
-    RuntimeFuncSpec::new("rt_driver_supports_sendfile", &[I64], &[I64]),
-    RuntimeFuncSpec::new("rt_driver_supports_zero_copy", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_driver_supports_sendfile", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_driver_supports_zero_copy", &[I64], &[I8]),
     // =========================================================================
     // Generator operations
     // =========================================================================
@@ -1167,6 +1193,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // =========================================================================
     RuntimeFuncSpec::new("rt_function_not_found", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_method_not_found", &[I64, I64, I64, I64], &[I64]),
+    // rt_value_not_callable(callee: RuntimeValue) -> RuntimeValue (never returns):
+    // runtime refusal emitted by compile_indirect_call when rt_closure_func_ptr
+    // answers NULL for the callee, instead of jumping through address zero.
+    RuntimeFuncSpec::new("rt_value_not_callable", &[I64], &[I64]),
     // =========================================================================
     // Contract checking (Design by Contract)
     // =========================================================================
@@ -1528,10 +1558,14 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_event_loop_create", &[], &[I64]),
     // rt_event_loop_register(epfd: i64, fd: i64, interest: i64, token: i64, edge: i64) -> ok: i64
     RuntimeFuncSpec::new("rt_event_loop_register", &[I64, I64, I64, I64, I64], &[I64]),
-    // rt_event_loop_poll(epfd: i64, max_events: i64, timeout_ms: i64) -> array_ptr: i64
+    // rt_event_loop_poll(epfd: i64, max_events: i64, timeout_ms: i64) -> ready count: i64 (fd/ready/token via rt_event_loop_poll_get_*)
     RuntimeFuncSpec::new("rt_event_loop_poll", &[I64, I64, I64], &[I64]),
     // rt_event_loop_poll_get_fd(index: i64) -> fd: i64
     RuntimeFuncSpec::new("rt_event_loop_poll_get_fd", &[I64], &[I64]),
+    // rt_event_loop_poll_get_ready(index: i64) -> ready: i64 (0=Read, 1=Write, 2=ReadWrite)
+    RuntimeFuncSpec::new("rt_event_loop_poll_get_ready", &[I64], &[I64]),
+    // rt_event_loop_poll_get_token(index: i64) -> token: i64
+    RuntimeFuncSpec::new("rt_event_loop_poll_get_token", &[I64], &[I64]),
     // =========================================================================
     // UDP networking operations
     // =========================================================================
@@ -1602,6 +1636,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("native_http_send", &[I64, I64], &[I64, I64]),
     // Lossless runtime-value tuple: status, reason, raw headers, body bytes, transport error.
     RuntimeFuncSpec::new("rt_http_request_v2", &[I64, I64, I64, I64, I64], &[I64]),
+    // Retained WinHTTP stream: raw tuple carriers, unboxed scalar lease/counts.
+    RuntimeFuncSpec::new("rt_win_https_stream_open_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_read_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_close_v1", &[I64], &[I8]),
     // =========================================================================
     // Coverage instrumentation operations
     // =========================================================================
@@ -1723,6 +1761,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_pin_executable_owned_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_close_pinned_executable_owned_value", &[I64], &[I32]),
     RuntimeFuncSpec::new("rt_process_pinned_executable_sha256_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_pinned_executable_producer_sha256_value", &[I64], &[I64]),
     RuntimeFuncSpec::new(
         "rt_process_owned_v3_start_pinned_value",
         &[I64, I64, I64, I64, I64, I64],
@@ -1730,6 +1769,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     ),
     RuntimeFuncSpec::new("rt_sosix_darwin_snapshot_v1_capabilities_value", &[], &[I64]),
     RuntimeFuncSpec::new("rt_sosix_darwin_snapshot_v1_start_value", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sosix_darwin_bound_image_v1_start_value", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_sosix_darwin_snapshot_v1_poll_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_sosix_darwin_snapshot_v1_cancel_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_sosix_darwin_snapshot_v1_output_value", &[I64, I64], &[I64]),
@@ -1742,6 +1782,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_observation_v4_reserve_value", &[], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_state_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_start_pinned_value", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_observation_v5_reserved_start_admitted_value", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_process_observation_v6_reserved_start_deferred_admitted_value",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_process_observation_v6_reserved_poll_launch_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_observe_value", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_ack_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_confirm_release_value", &[I64], &[I64]),
@@ -1751,6 +1798,18 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_observation_v4_cancel_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_collect_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_ack_collect_value", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_inspection_v1_start_pinned_value", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_inspection_v1_input_receipt_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_pin_executable", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_close_pinned_executable", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_process_spawn_pinned_piped", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sosix_directory_pair_open_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sosix_directory_pair_revalidate_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sosix_directory_pair_snapshot_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sosix_directory_pair_close_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_fork_parent_user_cpu_micros", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_fork_parent_system_cpu_micros", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_fork_parent_peak_rss_bytes", &[], &[I64]),
     // rt_process_is_running(pid) -> bool
     RuntimeFuncSpec::new("rt_process_is_running", &[I64], &[I8]),
     // rt_process_wait(pid, timeout_ms) -> exit_code
@@ -1986,8 +2045,19 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_device_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_get", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_identity", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_device_snapshot_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_begin_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_drain_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_name", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_compute_capability", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_vulkan_interop_supported", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_import_external_memory_fd", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_external_memory_devptr", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_destroy_external_memory", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_import_external_semaphore_fd", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_wait_external_semaphore", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_signal_external_semaphore", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_destroy_external_semaphore", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_is_available", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_device_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_create", &[I64], &[I64]),
@@ -2020,18 +2090,34 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity_hash", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_identity_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_core_api_versions_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_compute_queue_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_compute_limits_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_resource_bounds_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_async_session_static_origin_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_fp32_controls_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_type", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_fence_submission_supported", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_submit_and_wait_fence", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_submit_no_wait", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_submit_with_semaphores", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_submit_graphics_and_wait_fence", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_wait_fence", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_destroy_fence", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_external_semaphore", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_export_semaphore_fd", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_semaphore", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_device_uuid_identity", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_supports_external_interop", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_dispatch_nobarrier", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_cmd_compute_barrier", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_init", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_shutdown", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_select_device", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_get_device", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_alloc_buffer", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_alloc_external_buffer", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_export_buffer_fd", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_free_buffer", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_to_buffer", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_to_buffer_u32", &[I64, I64, I64], &[I64]),
@@ -2041,6 +2127,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // transient pointer inside the provider stack frame; codegen must not
     // split these back into pointer-producing and pointer-consuming calls.
     RuntimeFuncSpec::new("rt_vulkan_copy_to_buffer_array", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_copy_to_buffer_u32_array", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_from_buffer", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_from_buffer_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_from_buffer_array", &[I64, I64, I64, I64], &[I64]),
@@ -2207,9 +2294,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_term_enable_ansi", &[], &[I64]), // () -> RuntimeValue (bool)
     RuntimeFuncSpec::new("rt_term_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i32, i32)
     RuntimeFuncSpec::new("rt_terminal_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i64, i64)
-    RuntimeFuncSpec::new("rt_terminal_enable_raw_mode", &[], &[I64]), // () -> RuntimeValue (bool)
-    RuntimeFuncSpec::new("rt_terminal_disable_raw_mode", &[], &[I64]), // () -> RuntimeValue (bool)
-    RuntimeFuncSpec::new("rt_terminal_is_tty", &[], &[I64]), // () -> RuntimeValue (bool)
+    RuntimeFuncSpec::new("rt_terminal_enable_raw_mode", &[], &[I8]), // () -> C bool (C, Rust and simple_core lanes agree)
+    RuntimeFuncSpec::new("rt_terminal_disable_raw_mode", &[], &[I8]), // () -> C bool (C, Rust and simple_core lanes agree)
+    RuntimeFuncSpec::new("rt_terminal_is_tty", &[], &[I8]), // () -> C bool (C, Rust and simple_core lanes agree)
     RuntimeFuncSpec::new("rt_terminal_is_tty_handle", &[I64], &[I8]), // (fd) -> C bool
     RuntimeFuncSpec::new("rt_terminal_signal_scope_begin", &[], &[I64]), // () -> opaque handle
     RuntimeFuncSpec::new("rt_terminal_read_byte_interruptible", &[I64], &[I64]), // handle -> byte/outcome
@@ -2281,6 +2368,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dir_sync", &[I64, I64], &[I8]),                  // dir path -> bool (fsync the directory)
     RuntimeFuncSpec::new("rt_file_read_under_root_bytes", &[I64, I64, I64, I64, I64], &[I64]), // root_ptr, root_len, rel_ptr, rel_len, max_bytes -> RuntimeValue ([u8])
     RuntimeFuncSpec::new("rt_file_write_under_root_bytes", &[I64, I64, I64], &[I8]), // root/rel/data RuntimeValues -> bool
+    RuntimeFuncSpec::new("rt_file_apply_under_root_mode_tagged_v1", &[I64, I64, I64], &[I64]), // root/rel RuntimeValues + mode -> same receipt
     RuntimeFuncSpec::new("rt_file_create_excl", &[I64, I64, I64, I64], &[I8]), // path, content -> bool (O_EXCL)
     // Descriptor-pinned file views use tagged text values for root/path; they
     // are deliberately not part of the legacy ptr/len text-argument map.
@@ -2344,6 +2432,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64],
     ),
     RuntimeFuncSpec::new("rt_hosted_safe_artifact_bundle_finish_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hosted_safe_artifact_bundle3_identity_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hosted_safe_artifact_bundle_n_identity_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hosted_safe_artifact_bundle_n_finish_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_bytes_from_raw", &[I64, I64], &[I64]), // ptr, len -> RuntimeValue (byte array)
     RuntimeFuncSpec::new("rt_u32s_from_raw", &[I64, I64], &[I64]),  // ptr, count -> RuntimeValue (u32 array)
     RuntimeFuncSpec::new(
@@ -2355,6 +2446,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_file_write_bytes_array", &[I64, I64], &[I8]), // path/data RuntimeValues -> bool
     RuntimeFuncSpec::new("rt_file_atomic_write", &[I64, I64], &[I64]),     // path/content RuntimeValues -> i64 (0/1)
     RuntimeFuncSpec::new("rt_file_atomic_write_mode", &[I64, I64, I32], &[I64]), // path/content/mode -> i64 (0/1)
+    RuntimeFuncSpec::new("rt_file_atomic_write_last_error", &[], &[I64]), // -> packed domain<<40 | step<<32 | errno, 0 = none
     RuntimeFuncSpec::new("rt_file_atomic_write_bytes_array", &[I64, I64], &[I8]), // path/data RuntimeValues -> bool
     // SimpleOS syscall byte adapters. Every array occupies one RuntimeValue
     // slot so its owner stays live through the consuming runtime call. In
@@ -2423,6 +2515,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // doc/08_tracking/bug/seed_file_write_bytes_noop_and_timeout_directive_2026-10-24.md).
     RuntimeFuncSpec::new("rt_io_file_read", &[I64, I64], &[I64]),        // fd, size -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_read_all", &[I64], &[I64]),         // fd -> RuntimeValue (array)
+    RuntimeFuncSpec::new("rt_io_file_read_all_binary", &[I64], &[I64]),         // fd -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_close", &[I64], &[I8]),             // fd -> bool
     RuntimeFuncSpec::new("rt_io_file_seek", &[I64, I64, I64], &[I64]),   // fd, offset, whence -> pos
     RuntimeFuncSpec::new("rt_io_file_flush", &[I64], &[I8]),             // fd -> bool
@@ -2515,6 +2608,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_capability_bits", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_identity", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_generation", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_retain_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_release_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_selected_identity_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_scope_enter_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_scope_leave_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_create_detached_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_destroy_detached_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_artifact_digest_word", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_path", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_unload", &[I64], &[I64]),
@@ -2525,6 +2625,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_submit_raw", &[I64, I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_wait_raw", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_readback_raw", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_gpu_provider_device_identity_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_completion_release", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_quarantine_drain", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_session_authority_word", &[I64, I64, I64], &[I64]),
@@ -2533,6 +2634,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_device_image_authority_word", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_backend_plugin_run_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("spl_backend_plugin_describe_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym_checked", &[I64, I64, I64], &[I64]),
@@ -2637,7 +2739,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_string_trim_start_matches", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_zfill", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_take", &[I64, I64], &[I64]),
-    RuntimeFuncSpec::new("rt_terminal_stdout_is_tty", &[], &[I64]), // () -> RuntimeValue (bool)
+    RuntimeFuncSpec::new("rt_terminal_stdout_is_tty", &[], &[I8]), // () -> C bool (C, Rust and simple_core lanes agree)
     RuntimeFuncSpec::new("rt_tls13_sha256", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_unbox_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_xxh3_128_text", &[I64], &[I64]), // text -> 32-hex XXH3-128
@@ -2672,6 +2774,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_run_bounded_environment_tuple_v1", &[I64, I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_bounded_admitted_tuple_v1", &[I64, I64, I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_spawn_async_environment_v1", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_async_env_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pty_close", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_pty_exit_code_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_pty_hangup", &[I64], &[I8]),
@@ -2813,6 +2916,14 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_stdout_state", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_piped_exit_status_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_spawn_piped_generation_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_piped_environment_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_wait_readable_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_piped_split_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_read_stdout_bytes_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_read_stderr_bytes_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_read_stderr", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_stderr_state_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_write_stdin_bytes_some_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_piped_pid_for_generation_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_read_stdout_ref_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_stdout_state_ref_v1", &[I64, I64], &[I64]),
@@ -2824,6 +2935,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     ),
     RuntimeFuncSpec::new("rt_process_is_piped_alive_ref_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_close_piped_ref_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_validate_byte_endpoint_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_byte_endpoint_state_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_read_byte_endpoint_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_close_byte_endpoint_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_local_unix_connect_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_local_unix_read_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_local_unix_write_some_v1", &[I64, I64, I64, I64, I64], &[I64]),
@@ -2833,6 +2948,43 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64],
     ),
     RuntimeFuncSpec::new("rt_local_unix_close_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_listen_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_accept_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_poll_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_read_now_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_write_some_now_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_listener_close_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_peer_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_shutdown_write_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_claim_request_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_local_unix_stage_stdout_v1",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_local_unix_read_handoff_now_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_adopt_byte_endpoint_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_local_unix_handoff_state_v1", &[I64], &[I64]),
+    // Privilege drop + dropping spawn (runtime_privdrop_v1.h); text = (ptr, len).
+    RuntimeFuncSpec::new("rt_privcred_new_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_from_user_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_add_group_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_uid_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_gid_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_group_count_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_group_at_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_drop_self_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privcred_free_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_new_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_arg_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_env_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_cred_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_join_procs_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_new_session_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_run_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_free_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_privspawn_wait_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_open_under_root_read_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_open_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_state_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_error_v1", &[I64], &[I64]),
@@ -2909,6 +3061,93 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
         &[I64],
     ),
+    RuntimeFuncSpec::new(
+        "rt_linux_group_stream_verify_broker_profiled_v3",
+        &[I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_linux_group_parent_acquire_profiled_at_v3",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_linux_group_start_stream_profiled_v3",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_linux_group_start_stream_v2",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_linux_group_collected_stream_v2", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_linux_group_stream_no_child_scope_v2", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_linux_group_stream_collect_no_child_v2", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_linux_group_stream_recover_lease_v2", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_dispatch_compare_v3",
+        &[I64, I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_dispatch_direct_v3",
+        &[I64, I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_dispatch_configured_v3",
+        &[I64, I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_access_issue_v3",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_hal_buffer_access_owner_init_v3", &[I64, I64, I64], &[I32]),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_access_publish_v3",
+        &[I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_buffer_access_consume_v3",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new("rt_hal_process_socket_lifecycle_init_v4", &[I64], &[I32]),
+    RuntimeFuncSpec::new(
+        "rt_hal_process_socket_register_spawn_v4",
+        &[I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_process_socket_register_attempt_v4",
+        &[I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_process_wait_dispatch_direct_v4",
+        &[I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_process_wait_dispatch_compare_v4",
+        &[I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_socket_connect_dispatch_direct_v4",
+        &[I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_hal_socket_connect_dispatch_compare_v4",
+        &[I64, I32, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I32],
+    ),
+    RuntimeFuncSpec::new("rt_hal_process_socket_hot_allocation_count_v4", &[], &[I64]),
 ];
 
 #[cfg(test)]
@@ -3233,11 +3472,119 @@ mod tests {
         assert_eq!(start.returns, [I64]);
     }
 
+    /// A C runtime function declared `bool rt_x(...)` only defines AL; x86-64
+    /// SysV and Win64 leave RAX bits 8..63 undefined. Declaring such an import
+    /// with an I64 return makes the caller read those bits: clang's
+    /// `rt_process_is_running` ends `sete %bl; movl %ebx, %eax`, so the
+    /// caller's saved RBX bits 8..31 leaked into the result and
+    /// `not process_is_running(pid)` read false for an exited child
+    /// (doc/08_tracking/bug/seed_native_inline_if_else_or_chain_false_2026-11-27.md).
+    /// Every `bool` prototype in runtime.h with a spec must use I8, with no
+    /// exceptions: the Rust and simple_core twins return plain `bool` too.
+    /// Parser limit: only single-line prototypes that
+    /// START with `bool` are seen (no `extern`/`static inline`/macro prefix, no
+    /// split declarations) -- runtime.h has none of those forms today.
+    #[test]
+    fn runtime_h_bool_returns_use_i8_abi() {
+        let header_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/runtime.h");
+        let header = std::fs::read_to_string(&header_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", header_path.display()));
+        let mut checked = 0usize;
+        let mut wrong = Vec::new();
+        for line in header.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("bool") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(name) = rest.split(|c: char| c == '(' || c.is_whitespace()).next() else {
+                continue;
+            };
+            if !name.starts_with("rt_") {
+                continue;
+            }
+            let Some(spec) = spec_for(name) else { continue };
+            checked += 1;
+            if spec.returns != [I8] {
+                wrong.push(format!("{name} returns {:?}", spec.returns));
+            }
+        }
+        assert!(checked > 0, "no `bool rt_*` prototype in runtime.h matched a spec");
+        assert!(
+            wrong.is_empty(),
+            "C `bool` runtime imports must declare an I8 return: {wrong:?}"
+        );
+    }
+
+    /// Same garbage-high-bits class as the `bool` test above, for fixed-width
+    /// integer returns: a C `uint8_t`/`uint16_t`/`uint32_t` function only defines
+    /// the low bits of RAX, so its import must declare the narrow width and let
+    /// the call site `uextend`/`sextend` it. Covers every single-line
+    /// `[u]int{8,16,32}_t rt_*` prototype in runtime.h that has a spec (incl. the
+    /// `rt_volatile_read_u*` family; the MMIO reads live in the baremetal runtime
+    /// and are pinned by `mmio_and_volatile_reads_use_narrow_return_abi`).
+    #[test]
+    fn runtime_h_narrow_int_returns_use_narrow_abi() {
+        let header_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/runtime.h");
+        let header = std::fs::read_to_string(&header_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", header_path.display()));
+        let mut checked = 0usize;
+        let mut wrong = Vec::new();
+        for line in header.lines() {
+            let line = line.trim_start();
+            let Some((ty, rest)) = line.split_once(char::is_whitespace) else { continue };
+            let want = match ty {
+                "int8_t" | "uint8_t" => I8,
+                "int16_t" | "uint16_t" => I16,
+                "int32_t" | "uint32_t" => I32,
+                _ => continue,
+            };
+            let Some(name) = rest.trim_start().split(|c: char| c == '(' || c.is_whitespace()).next() else {
+                continue;
+            };
+            if !name.starts_with("rt_") {
+                continue;
+            }
+            let Some(spec) = spec_for(name) else { continue };
+            checked += 1;
+            if spec.returns != [want] {
+                wrong.push(format!("{name}: C {ty} but spec returns {:?}", spec.returns));
+            }
+        }
+        assert!(checked > 0, "no narrow-int `rt_*` prototype in runtime.h matched a spec");
+        assert!(wrong.is_empty(), "narrow C runtime returns must declare the narrow width: {wrong:?}");
+    }
+
+    #[test]
+    fn mmio_and_volatile_reads_use_narrow_return_abi() {
+        for (name, want) in [
+            ("rt_mmio_read_u8", I8),
+            ("rt_mmio_read_u16", I16),
+            ("rt_mmio_read_u32", I32),
+            ("rt_volatile_read_u8", I8),
+            ("rt_volatile_read_u16", I16),
+            ("rt_volatile_read_u32", I32),
+            ("rt_volatile_read_u64", I64),
+        ] {
+            let spec = spec_for(name).unwrap_or_else(|| panic!("missing spec {name}"));
+            assert_eq!(spec.params, [I64], "{name} params");
+            assert_eq!(spec.returns, [want], "{name} return width");
+        }
+    }
+
     #[test]
     fn process_bool_sffi_specs_use_i8_return_abi() {
-        for name in ["rt_process_is_running", "rt_process_kill", "rt_process_exists"] {
-            let spec = spec_for(name).unwrap_or_else(|| panic!("missing process bool spec: {name}"));
-            assert_eq!(spec.params, [I64], "{name} params");
+        let one: &[types::Type] = &[I64];
+        let two: &[types::Type] = &[I64, I64];
+        for (name, params) in [
+            ("rt_process_is_running", one),
+            ("rt_process_kill", one),
+            ("rt_process_exists", one),
+            ("rt_driver_cancel", two),
+            ("rt_driver_supports_sendfile", one),
+            ("rt_driver_supports_zero_copy", one),
+        ] {
+            let spec = spec_for(name).unwrap_or_else(|| panic!("missing bool-returning spec: {name}"));
+            assert_eq!(spec.params, params, "{name} params");
             assert_eq!(spec.returns, [I8], "{name} must use I8 to match extern \"C\" fn -> bool");
         }
     }
@@ -3258,6 +3605,7 @@ mod tests {
             ("rt_font_load_array", &[I64]),
             ("rt_metal_load_library_array", &[I64, I64]),
             ("rt_vulkan_copy_to_buffer_array", &[I64, I64, I64, I64]),
+            ("rt_vulkan_copy_to_buffer_u32_array", &[I64, I64, I64, I64]),
             ("rt_vulkan_copy_from_buffer_array", &[I64, I64, I64, I64]),
             ("rt_vulkan_copy_from_buffer_regions", &[I64, I64, I64]),
             ("rt_vulkan_copy_from_buffer_strided", &[I64, I64, I64, I64, I64, I64]),

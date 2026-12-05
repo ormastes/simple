@@ -1,0 +1,187 @@
+# Strict registry SemVer; legacy Git/path version APIs remain unchanged.
+# Core/numeric identifiers stay decimal text, avoiding machine-integer overflow.
+# Range grammar: exact or =, ^, ~, >, >=, <, <=, *, ASCII-space AND, || OR.
+# Bare versions are exact. Partial versions, component wildcards and hyphen
+# ranges are rejected explicitly. At most 16 alternatives / 32 comparators each.
+# A prerelease matches a comparator set only when that set explicitly mentions
+# a prerelease with the same core; each OR alternative applies this rule alone.
+use app.pkg.version.{is_exact_package_semver}
+
+pub struct RegistryVersion:
+    major: text
+    minor: text
+    patch: text
+    prerelease: text
+    build: text
+
+pub struct RegistryVersionComparator:
+    operator: text
+    version: RegistryVersion
+
+pub struct RegistryVersionClause:
+    comparators: [RegistryVersionComparator]
+
+pub struct RegistryVersionConstraint:
+    alternatives: [RegistryVersionClause]
+
+pub fn parse_registry_version(source: text) -> Result<RegistryVersion, text>:
+    """Parse a strict exact SemVer, bounded to 256 bytes; no numeric truncation."""
+    if source.byte_len() > 256 or not is_exact_package_semver(source):
+        return Err("Registry version requires a strict SemVer of at most 256 bytes")
+    val builds = source.split("+")
+    val release = builds[0]
+    val dash = release.index_of("-")
+    val core = if dash < 0: release else: release.substring(0, dash)
+    val identifiers = core.split(".")
+    val prerelease = if dash < 0: "" else: release.substring(dash + 1)
+    val build = if builds.len() == 1: "" else: builds[1]
+    Ok(RegistryVersion(major: identifiers[0], minor: identifiers[1], patch: identifiers[2],
+        prerelease: prerelease, build: build))
+
+# @allow(primitive_api) reason: integer ordering follows the existing comparison callback convention.
+pub fn compare_registry_versions(left: RegistryVersion, right: RegistryVersion) -> i64:
+    """SemVer precedence: numeric prereleases compare numerically; build is ignored."""
+    val major = _registry_decimal_compare(left.major, right.major)
+    if major != 0:
+        return major
+    val minor = _registry_decimal_compare(left.minor, right.minor)
+    if minor != 0:
+        return minor
+    val patch = _registry_decimal_compare(left.patch, right.patch)
+    if patch != 0:
+        return patch
+    if left.prerelease == right.prerelease:
+        return 0
+    if left.prerelease == "":
+        return 1
+    if right.prerelease == "":
+        return -1
+    val left_parts = left.prerelease.split(".")
+    val right_parts = right.prerelease.split(".")
+    var index = 0
+    while index < left_parts.len() and index < right_parts.len():
+        val a = left_parts[index]
+        val b = right_parts[index]
+        val a_numeric = _registry_decimal_identifier(a)
+        val b_numeric = _registry_decimal_identifier(b)
+        if a_numeric and not b_numeric:
+            return -1
+        if b_numeric and not a_numeric:
+            return 1
+        val order = if a_numeric: _registry_decimal_compare(a, b) else: _registry_ascii_compare(a, b)
+        if order != 0:
+            return order
+        index = index + 1
+    if left_parts.len() == right_parts.len():
+        return 0
+    if left_parts.len() < right_parts.len(): -1 else: 1
+
+pub fn parse_registry_version_constraint(source: text) -> Result<RegistryVersionConstraint, text>:
+    """Parse bounded disjunctive comparator sets; unsupported syntax fails closed."""
+    if source.byte_len() == 0 or source.byte_len() > 4096:
+        return Err("Registry constraint requires between 1 and 4096 bytes")
+    for index in 0..source.byte_len():
+        val ch = source.byte_at(index)
+        if ch < 32 or ch > 126:
+            return Err("Registry constraints require printable ASCII and space separators")
+    val parts = source.split("||")
+    if parts.len() > 16:
+        return Err("Registry constraint exceeds 16 alternatives")
+    var alternatives: [RegistryVersionClause] = []
+    for part in parts:
+        val clause = part.trim()
+        if clause == "":
+            return Err("Registry constraint contains an empty alternative")
+        var comparators: [RegistryVersionComparator] = []
+        for token in clause.split(" "):
+            if token == "":
+                continue
+            if comparators.len() >= 32:
+                return Err("Registry constraint exceeds 32 comparators in one alternative")
+            comparators.push(_parse_registry_comparator(token)?)
+        alternatives.push(RegistryVersionClause(comparators: comparators))
+    Ok(RegistryVersionConstraint(alternatives: alternatives))
+
+# @allow(primitive_api) reason: eligibility is a binary constraint predicate used by the resolver.
+pub fn registry_version_satisfies(version: RegistryVersion, constraint: RegistryVersionConstraint) -> bool:
+    """Match a parsed version with per-alternative prerelease opt-in."""
+    for alternative in constraint.alternatives:
+        var matches = true
+        var prerelease_allowed = version.prerelease == ""
+        for comparator in alternative.comparators:
+            if comparator.version.prerelease != "" and _registry_same_core(version, comparator.version):
+                prerelease_allowed = true
+            if not _registry_comparator_satisfies(version, comparator):
+                matches = false
+        if matches and prerelease_allowed:
+            return true
+    false
+
+fn _parse_registry_comparator(token: text) -> Result<RegistryVersionComparator, text>:
+    if token == "*":
+        return Ok(RegistryVersionComparator(operator: "*", version: parse_registry_version("0.0.0")?))
+    var operator = "="
+    var offset = 0
+    if token.starts_with(">=") or token.starts_with("<="):
+        operator = token.substring(0, 2)
+        offset = 2
+    elif token.starts_with("^") or token.starts_with("~") or token.starts_with(">") or token.starts_with("<") or token.starts_with("="):
+        operator = token.substring(0, 1)
+        offset = 1
+    val version = parse_registry_version(token.substring(offset))?
+    Ok(RegistryVersionComparator(operator: operator, version: version))
+
+fn _registry_comparator_satisfies(version: RegistryVersion, comparator: RegistryVersionComparator) -> bool:
+    val operator = comparator.operator
+    if operator == "*":
+        return true
+    val bound = comparator.version
+    val order = compare_registry_versions(version, bound)
+    if operator == "=":
+        return order == 0
+    if operator == ">":
+        return order > 0
+    if operator == ">=":
+        return order >= 0
+    if operator == "<":
+        return order < 0
+    if operator == "<=":
+        return order <= 0
+    if order < 0:
+        return false
+    if operator == "~":
+        return version.major == bound.major and version.minor == bound.minor
+    if operator == "^":
+        if bound.major != "0":
+            return version.major == bound.major
+        if bound.minor != "0":
+            return version.major == "0" and version.minor == bound.minor
+        return version.major == "0" and version.minor == "0" and version.patch == bound.patch
+    false
+
+fn _registry_same_core(left: RegistryVersion, right: RegistryVersion) -> bool:
+    left.major == right.major and left.minor == right.minor and left.patch == right.patch
+
+fn _registry_decimal_identifier(value: text) -> bool:
+    if value == "":
+        return false
+    for index in 0..value.byte_len():
+        val ch = value.byte_at(index)
+        if ch < 48 or ch > 57:
+            return false
+    true
+
+fn _registry_decimal_compare(left: text, right: text) -> i64:
+    if left.byte_len() != right.byte_len():
+        return if left.byte_len() < right.byte_len(): -1 else: 1
+    _registry_ascii_compare(left, right)
+
+fn _registry_ascii_compare(left: text, right: text) -> i64:
+    var index = 0
+    while index < left.byte_len() and index < right.byte_len():
+        if left.byte_at(index) != right.byte_at(index):
+            return if left.byte_at(index) < right.byte_at(index): -1 else: 1
+        index = index + 1
+    if left.byte_len() == right.byte_len():
+        return 0
+    if left.byte_len() < right.byte_len(): -1 else: 1

@@ -8,7 +8,9 @@ set -eu
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 POLICY_SH="$REPO_ROOT/scripts/bootstrap/stage3-native-host-link-policy.shs"
 POLICY_SDN="$REPO_ROOT/scripts/bootstrap/stage3-native-host-link-policy.sdn"
+UNIFIED_SHS="$REPO_ROOT/scripts/bootstrap/build-phase3-phase4.shs"
 UNIFIED_SH="$REPO_ROOT/scripts/bootstrap/build-phase3-phase4.sh"
+UNIFIED_WRAP="$UNIFIED_SH"
 UNIFIED_BAT="$REPO_ROOT/scripts/bootstrap/build-phase3-phase4.bat"
 
 fail() {
@@ -33,7 +35,7 @@ assert_not_contains() {
 }
 
 # 1. Protected Bootstrap Script header banners
-for f in "$POLICY_SH" "$UNIFIED_SH" "$UNIFIED_BAT"; do
+for f in "$POLICY_SH" "$UNIFIED_SHS" "$UNIFIED_SH" "$UNIFIED_BAT"; do
   [ -f "$f" ] || fail "missing $f"
   grep -Fq "PROTECTED BOOTSTRAP SCRIPT — DO NOT MODIFY UNLESS EXPLICITLY REQUESTED BY USER" "$f" || \
     fail "$f missing protected bootstrap banner"
@@ -74,7 +76,8 @@ assert_contains "$env_shard" 'export SIMPLE_NATIVE_LIBRARY_UNITS="1"' "dynlib un
 assert_contains "$env_shard" 'export SIMPLE_STAGE3_LIB_DYNLIB="1"' "stage3 dynlib enabled"
 assert_contains "$env_shard" 'export SIMPLE_STAGE3_BUILD_EXTRA_DYNLIBS="0"' "no extra dynlibs built"
 assert_contains "$env_shard" 'export SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS="1"' "existing dynlibs allowed"
-assert_contains "$env_shard" '--source src/compiler --source src/app --source src/lib' "canonical Stage 3 sources"
+assert_contains "$env_shard" '--source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib --source src/os' "canonical Stage 3 sources include the provider loader"
+assert_not_contains "$env_shard" '--source src/compositions/cuda_disabled' "host-only registry owns CUDA disablement"
 assert_not_contains "$env_shard" "src/plugins" "Stage 3 omits src/plugins"
 
 # Verify sourced file-mode unsets HIR/MIR sharding and sets SIMPLE_FILE_WORKERS=1
@@ -91,21 +94,36 @@ file_probe=$(
 )
 assert_contains "$file_probe" "fw=1|hir=UNSET|mir=UNSET|wp=UNSET|arch=libsimple-primitive-linux-x86_64.a" "sourced file mode env"
 
-# 5. Unified build-phase3-phase4.sh --dry-run across modes & Windows configs
-dry_shard=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SH" --dry-run --phase=p3)
+# 5. Unified build-phase3-phase4.shs --dry-run across modes & Windows configs
+dry_shard=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SHS" --dry-run --phase=p3)
 assert_contains "$dry_shard" "COMPILE_MODE=shard" "unified default shard mode"
+assert_contains "$dry_shard" "LINK_MODE=one-binary" "unified P3 default host-static one-binary mode"
+assert_contains "$dry_shard" '--source src/compiler --source src/app --source src/lib --source src/os --entry-closure' "Phase 3 dry-run uses the provider source inventory"
+assert_contains "$dry_shard" "HOST_SPY_SUPPORTED=1" "unified Darwin LLVM spy supported"
 assert_contains "$dry_shard" 'export SIMPLE_FILE_WORKERS="0"' "dry-run shard SIMPLE_FILE_WORKERS=0"
+assert_contains "$dry_shard" "--profile=dev --debug --no-strip --xray" "dry-run p3 spy-debug flags"
+assert_contains "$dry_shard" "src/compositions/backends_host_only" "dry-run p3 host-only backends"
 assert_not_contains "$dry_shard" "src/plugins" "dry-run p3 omits src/plugins"
 
-dry_file=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SH" --dry-run --phase=p3 --compile-mode=file)
+dry_file=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SHS" --dry-run --phase=p3 --compile-mode=file)
 assert_contains "$dry_file" "COMPILE_MODE=file" "unified file mode option"
 assert_contains "$dry_file" 'export SIMPLE_FILE_WORKERS="1"' "dry-run file SIMPLE_FILE_WORKERS=1"
 
-dry_p4=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SH" --dry-run --phase=p4)
-assert_contains "$dry_p4" "CMD_P4_RELEASE:" "P4 release command"
-assert_contains "$dry_p4" "--profile=prod --release --strip" "P4 release flags"
-assert_contains "$dry_p4" "CMD_P4_DEBUG_XRAY:" "P4 debug+xray command"
-assert_contains "$dry_p4" "--profile=dev --debug --no-strip --xray" "P4 xray flags"
+dry_p4=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SHS" --dry-run --phase=p4)
+assert_contains "$dry_p4" "P4_ORDER=p4a_then_p4b" "P4a before P4b order"
+assert_contains "$dry_p4" "P4_LINK_MODE=one-binary" "P4 default static link mode"
+assert_contains "$dry_p4" "P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,metal,lean,lua,vhdl" "P4 default Darwin needed backends"
+assert_contains "$dry_p4" "CMD_P4_DEBUG_XRAY:" "P4a debug+xray command"
+assert_contains "$dry_p4" "--profile=dev --debug --no-strip --xray" "P4a xray flags"
+assert_contains "$dry_p4" "CMD_P4_DEBUG_DYNLIBS:" "P4a debug dynlibs command"
+assert_contains "$dry_p4" "CMD_P4_DEBUG_SANITY:" "P4a debug sanity command"
+assert_contains "$dry_p4" "CMD_P4_RELEASE:" "P4b release command"
+assert_contains "$dry_p4" "--profile=prod --release --strip" "P4b release flags"
+
+p4a_fail_rc=0
+p4a_fail_out=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 sh "$UNIFIED_SHS" --dry-run --phase=p4 --simulate-p4a-fail 2>&1) || p4a_fail_rc=$?
+[ "$p4a_fail_rc" -ne 0 ] || fail "expected --simulate-p4a-fail to fail non-zero"
+assert_not_contains "$p4a_fail_out" "CMD_P4_RELEASE:" "P4a failure blocks P4b release"
 
 dry_win_mingw=$(sh "$UNIFIED_SH" --dry-run --simulate-host=windows-x86_64 --phase=p3)
 assert_contains "$dry_win_mingw" "WIN_CONFIG=mingw" "Windows default mingw config"
@@ -122,7 +140,7 @@ assert_contains "$dry_win_msvc" 'export MSYS2_ENV_CONV_EXCL="CL="' "Windows msvc
 # Windows .bat /msvc and /mingw slash-form forwarding (--path-check and --dry-run)
 pc_win_slash_msvc=$(sh "$UNIFIED_SH" --simulate-host=windows-x86_64 /msvc --path-check)
 assert_contains "$pc_win_slash_msvc" "|platform=windows|cpu=x86_64|win_config=msvc|" "Windows /msvc slash flag --path-check"
-assert_contains "$pc_win_slash_msvc" "PATH_SUMMARY|script=build-phase3-phase4.sh|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|" "Windows /msvc slash target summary"
+assert_contains "$pc_win_slash_msvc" "PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|" "Windows /msvc slash target summary"
 
 dry_win_slash_msvc=$(sh "$UNIFIED_SH" --simulate-host=windows-x86_64 /msvc --dry-run)
 assert_contains "$dry_win_slash_msvc" "WIN_CONFIG=msvc" "Windows /msvc slash flag --dry-run"
@@ -147,18 +165,22 @@ plug_err=$(STAGE3_HOST_UNAME_S=Darwin STAGE3_HOST_UNAME_M=arm64 SIMPLE_STAGE3_AL
 assert_contains "$plug_err" "STAGE3-E-DYNLIB-LOAD-DISABLED: SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS=0 forbids --backend-plugin" "dynlib load disabled error message"
 
 # 6. --path-check alive verification across platforms & phases (PATH_ACTION + PATH_SUMMARY)
-pc_all=$(sh "$UNIFIED_SH" --path-check --simulate-host=linux-x86_64 --phase=all)
-assert_contains "$pc_all" "PATH_ACTION|script=build-phase3-phase4.sh|platform=linux|cpu=x86_64|win_config=n/a|phase=init|step=native-host-match-check|compile_mode=shard|link_mode=dynlib|xray=0|release=0|status=ALIVE" "path-check init"
-assert_contains "$pc_all" "phase=p3a|step=compile-bootstrap-stage3|compile_mode=shard|link_mode=dynlib|xray=0|release=0|status=ALIVE" "path-check p3a"
-assert_contains "$pc_all" "phase=p3b|step=compile-bootstrap-stage3-selfhost|compile_mode=shard|link_mode=dynlib|xray=0|release=0|status=ALIVE" "path-check p3b"
-assert_contains "$pc_all" "phase=p4|step=cli-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|status=ALIVE" "path-check p4 release"
-assert_contains "$pc_all" "phase=p4|step=cli-debug-xray|compile_mode=shard|link_mode=dynlib|xray=1|release=0|status=ALIVE" "path-check p4 xray"
-assert_contains "$pc_all" "PATH_SUMMARY|script=build-phase3-phase4.sh|platform=linux|cpu=x86_64|target=x86_64-unknown-linux-gnu|actions=14|status=PASS" "path-check summary linux"
+pc_all=$(sh "$UNIFIED_SHS" --path-check --simulate-host=linux-x86_64 --phase=all)
+assert_contains "$pc_all" "PATH_ACTION|script=build-phase3-phase4.shs|platform=linux|cpu=x86_64|win_config=n/a|phase=init|step=native-host-match-check|compile_mode=shard|link_mode=one-binary|xray=1|release=0|status=ALIVE" "path-check init"
+assert_contains "$pc_all" "phase=p3a|step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|release=0|status=ALIVE" "path-check p3a"
+assert_contains "$pc_all" "phase=p3b|step=compile-bootstrap-stage3-selfhost|compile_mode=shard|link_mode=one-binary|xray=1|release=0|status=ALIVE" "path-check p3b"
+assert_contains "$pc_all" "phase=p4|step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|status=ALIVE" "path-check p4 xray"
+assert_contains "$pc_all" "phase=p4|step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|status=ALIVE" "path-check p4 dbg dynlibs"
+assert_contains "$pc_all" "phase=p4|step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=1|release=0|status=ALIVE" "path-check p4 dbg sanity"
+assert_contains "$pc_all" "phase=p4|step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|status=ALIVE" "path-check p4 release"
+assert_contains "$pc_all" "phase=p4|step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|status=ALIVE" "path-check p4 rel dynlibs"
+assert_contains "$pc_all" "PATH_SUMMARY|script=build-phase3-phase4.shs|platform=linux|cpu=x86_64|target=x86_64-unknown-linux-gnu|actions=" "path-check summary linux"
+assert_contains "$pc_all" "|status=PASS" "path-check summary linux status"
 
 for sos_cpu in x86_64 aarch64 riscv64; do
   pc_simpleos=$(sh "$UNIFIED_SH" --path-check --simulate-host="simpleos-${sos_cpu}" --phase=p3a --compile-mode=file)
-  assert_contains "$pc_simpleos" "platform=simpleos|cpu=${sos_cpu}|win_config=n/a|phase=p3a|step=compile-bootstrap-stage3|compile_mode=file|link_mode=dynlib|xray=0|release=0|status=ALIVE" "path-check simpleos-${sos_cpu}"
-  assert_contains "$pc_simpleos" "PATH_SUMMARY|script=build-phase3-phase4.sh|platform=simpleos|cpu=${sos_cpu}|" "path-check summary simpleos-${sos_cpu}"
+  assert_contains "$pc_simpleos" "platform=simpleos|cpu=${sos_cpu}|win_config=n/a|phase=p3a|step=compile-bootstrap-stage3|compile_mode=file|link_mode=one-binary|xray=0|release=0|status=ALIVE" "path-check simpleos-${sos_cpu}"
+  assert_contains "$pc_simpleos" "PATH_SUMMARY|script=build-phase3-phase4.shs|platform=simpleos|cpu=${sos_cpu}|" "path-check summary simpleos-${sos_cpu}"
 
   pol_pc=$(sh "$POLICY_SH" --path-check --simulate-host="simpleos-${sos_cpu}")
   assert_contains "$pol_pc" "PATH_ACTION|script=stage3-native-host-link-policy.shs|platform=simpleos|cpu=${sos_cpu}|win_config=n/a|phase=p3|step=native-host-match|compile_mode=shard|link_mode=dynlib|xray=0|release=0|status=ALIVE" "policy path-check simpleos-${sos_cpu}"
@@ -175,7 +197,7 @@ assert_contains "$menu_out" "[native_host_match=PASS]" "menu native_host_match s
 bat_text=$(cat "$UNIFIED_BAT")
 assert_contains "$bat_text" 'set "WIN_CFG=mingw"' "bat defaults to mingw"
 assert_contains "$bat_text" 'set "MSYS2_ARG_CONV_EXCL=/msvc;/mingw;--win-config=;CL="' "bat disables MSYS2 slash arg conversion"
-assert_contains "$bat_text" 'build-phase3-phase4.sh" --win-config=%WIN_CFG% %*' "bat delegates to shared .sh script"
+assert_contains "$bat_text" 'build-phase3-phase4.shs" --win-config=%WIN_CFG% %*' "bat delegates to shared .shs script"
 
 # 9. Deprecated old P3 scripts print phased shard/file commands and return 0
 for old_script in \
@@ -186,8 +208,8 @@ for old_script in \
   "$REPO_ROOT/scripts/bootstrap/p3-targeted-stage2-build.shs"; do
   dep_out=$(sh "$old_script" </dev/null 2>&1)
   assert_contains "$dep_out" "DEPRECATED: Do not use" "deprecation notice for $old_script"
-  assert_contains "$dep_out" "build-phase3-phase4.sh --phase=p3 --compile-mode=shard" "shard command hint in $old_script"
-  assert_contains "$dep_out" "build-phase3-phase4.sh --phase=p3 --compile-mode=file" "file command hint in $old_script"
+  assert_contains "$dep_out" "build-phase3-phase4.shs --phase=p3 --compile-mode=shard" "shard command hint in $old_script"
+  assert_contains "$dep_out" "build-phase3-phase4.shs --phase=p3 --compile-mode=file" "file command hint in $old_script"
 done
 
 echo "PASS: stage3_native_host_link_policy_test.shs (all checks green)"

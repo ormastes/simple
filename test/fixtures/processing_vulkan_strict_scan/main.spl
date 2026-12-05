@@ -1,0 +1,131 @@
+"""Qualify stable on-device U32 compaction through the selected SOSIX profile."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner, ProcessingU32ColumnRows}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+
+fn complete(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    for attempt in 0..200000:
+        match executor.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return executor.take_result(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("strict Vulkan completion unknown")
+    panic("strict Vulkan completion bound")
+
+fn complete_column(column: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> ProcessingU32ColumnRows:
+    for attempt in 0..200000:
+        match column.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return column.take_rows(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("strict Vulkan column completion unknown")
+    panic("strict Vulkan column completion bound")
+
+fn physical(origin: ProcessingBackendOrigin, device: ProcessingDeviceEvidence) -> bool:
+    if origin != ProcessingBackendOrigin.Vulkan:
+        return false
+    match device:
+        case ProcessingDeviceEvidence.Vulkan(identity): identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32
+        case _: false
+
+fn scan_matches(column: ProcessingU32ColumnScanOwner, values: [u32], offsets: [i64]) -> bool:
+    val first_row = 9000000000i64
+    val snapshot = column.publish(first_row, values).unwrap()
+    val plan = column.prepare(snapshot, 0xffffffffu32, 0xffffffffu32).unwrap()
+    val ticket = column.submit(plan).unwrap()
+    val result = complete_column(column, ticket)
+    val matches = offsets.len().to_u64()
+    if result.rows.len() != offsets.len() or result.completion.completion.transferred != matches * 8u64:
+        return false
+    if not result.device_readback_bytes.is_some():
+        return false
+    if values.len() == 0:
+        return result.origin == ProcessingBackendOrigin.NoWork and result.device_readback_bytes.unwrap() == 0u64
+    if not physical(result.origin, result.device) or result.device_readback_bytes.unwrap() != (matches + 1u64) * 4u64:
+        return false
+    for i in 0..offsets.len():
+        if result.rows[i] != first_row + offsets[i]:
+            return false
+    true
+
+fn main() -> i32:
+    if not vulkan_init():
+        return 1
+    val session = SosixCapabilityRef(slot: 55, generation: 1)
+    var executor = processing_open_configured_sosix(session, 7).unwrap()
+    var column = ProcessingU32ColumnScanOwner.attach(executor, "StrictRows", "key").unwrap()
+    if not scan_matches(column, [], []):
+        return 2
+
+    var missing: [u32] = []
+    var dense: [u32] = []
+    var dense_ids: [i64] = []
+    var mixed: [u32] = []
+    var mixed_ids: [i64] = []
+    for i in 0..385:
+        missing.push(7u32)
+        dense.push(0xffffffffu32)
+        dense_ids.push(i)
+        val selected = (i >= 100 and i < 180) or i == 255 or i == 256 or i == 384
+        mixed.push(if selected: 0xffffffffu32 else: 0x80000000u32)
+        if selected:
+            mixed_ids.push(i)
+    if not scan_matches(column, missing, []):
+        return 3
+    if not scan_matches(column, dense, dense_ids):
+        return 4
+    if not scan_matches(column, mixed, mixed_ids):
+        return 5
+
+    var boundary: [u32] = []
+    for i in 0..65536:
+        boundary.push(if i == 0 or i == 65535: 0xffffffffu32 else: 1u32)
+    if not scan_matches(column, boundary, [0, 65535]):
+        return 6
+    boundary.push(0xffffffffu32)
+    if not scan_matches(column, boundary, [0, 65535, 65536]):
+        return 7
+    var hierarchical: [u32] = []
+    var hierarchical_ids: [i64] = []
+    for i in 0..131073:
+        val selected = (i >= 65527 and i < 65679) or i == 131072
+        hierarchical.push(if selected: 0xffffffffu32 else: 1u32)
+        if selected:
+            hierarchical_ids.push(i)
+    if not scan_matches(column, hierarchical, hierarchical_ids):
+        return 16
+    if not column.shutdown():
+        return 8
+
+    val left = gpu.matrix_f16_bits([0x4000u16], rows: 1, cols: 1)
+    val right = gpu.matrix_f16_bits([0x3c00u16], rows: 1, cols: 1)
+    val tile = complete(executor, gpu.gemm(executor, left: left, right: right).unwrap())
+    match tile.output:
+        case ProcessingCpuOutput.TileGemm(result):
+            if result.values.len() != 1 or result.values[0] != 2.0 or not physical(tile.origin, tile.device):
+                return 9
+        case _: return 10
+    val legacy = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 9u32))
+    if executor.prepare(legacy).unwrap_err() != "processing-vulkan-strict-operation-unsupported":
+        return 11
+    if not executor.shutdown():
+        return 12
+
+    # The explicit hybrid regression exercises legacy behavior that precedes strict.
+    var hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 7).unwrap()
+    val legacy_result = complete(hybrid, hybrid.submit(hybrid.prepare(legacy).unwrap()).unwrap())
+    match legacy_result.output:
+        case ProcessingCpuOutput.Legacy(words):
+            if words.len() != 3 or words[0] != 9u32 or legacy_result.origin != ProcessingBackendOrigin.Host:
+                return 13
+        case _: return 14
+    if not hybrid.shutdown() or not vulkan_shutdown():
+        return 15
+    print("PASS strict Vulkan DataFrame compaction and leased Tile parity")
+    0

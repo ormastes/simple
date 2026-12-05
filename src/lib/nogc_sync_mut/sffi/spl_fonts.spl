@@ -36,7 +36,7 @@
 use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
 use std.common.encoding.sfnt.{font_runtime_ttf_default_supported, sfnt_face_blob, font_face_spec_path, font_face_spec_index, font_unmanaged_face_identity}
 use std.common.encoding.sfnt_glyf.{SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_glyf_void_transport_probe, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_blob_glyph_exists}
-use std.common.encoding.font_registry.{selected_font_asset_candidate_for_path, validate_selected_font_asset, load_selected_font_file, selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_candidate_for_path, validate_selected_font_asset_host, load_selected_font_file, selected_font_asset_identity_for_path}
 #
 # Usage:
 #   val maybe = FontRasterizer.load("build/libspl_fonts.dylib",
@@ -75,6 +75,20 @@ extern fn spl_fonts_call_init_path(fptr: i64, path: [u8]) -> i64
 @unsafe(reason: "raw layout address and output-slot lifetime remain caller-owned", capabilities: [ffi, raw_ptr])
 extern fn spl_fonts_call_layout_text(fptr: i64, text_bytes: [u8], size_px: i64, max_width: i64) -> i64
 
+var _pure_simple_font_identities: [text] = []
+var _pure_simple_font_generations: [i64] = []
+
+fn _pure_simple_font_generation_for_identity(identity: text) -> i64:
+    var i: i64 = 0
+    while i < _pure_simple_font_identities.len():
+        if _pure_simple_font_identities[i] == identity:
+            return _pure_simple_font_generations[i]
+        i = i + 1
+    val next_gen = _pure_simple_font_generations.len() + 1
+    _pure_simple_font_identities.push(identity)
+    _pure_simple_font_generations.push(next_gen)
+    next_gen
+
 fn _font_resolve_optional(handle: i64, name: text) -> i64:
     if handle <= 0 or name == "":
         return 0
@@ -90,9 +104,9 @@ fn font_rasterizer_void_transport_probe() -> bool:
     sfnt_glyf_void_transport_probe(meta, pixels)
     val meta_ok = (meta[0] == 20260727 and meta[1] == 4 and meta[2] == 8 and
         meta[3] == 12 and meta[4] == 4 and meta[5] == 909090 and
-        pixels[0] == 17u8)
-    val pixels_ok = (pixels[1] == 34u8 and pixels[2] == 51u8 and
-        pixels[3] == 68u8)
+        pixels[0].to_i64() == 17)
+    val pixels_ok = (pixels[1].to_i64() == 34 and pixels[2].to_i64() == 51 and
+        pixels[3].to_i64() == 68)
     meta_ok and pixels_ok
 
 # ============================================================================
@@ -251,10 +265,28 @@ impl FontRasterizer:
     # identities, which is what stops Helvetica Regular and Bold sharing a
     # metrics cache.
     static fn load_unmanaged(ttf_path: text) -> FontRasterizer:
+        if not FontRasterizer.unmanaged_admissible(ttf_path):
+            return FontRasterizer.invalid()
+        val base_path = font_face_spec_path(ttf_path)
+        val raw = file_read_bytes(base_path)
+        if raw == nil or raw.len() == 0:
+            return FontRasterizer.invalid()
+        val blob = sfnt_face_blob(raw, font_face_spec_index(ttf_path))
+        if blob.len() == 0:
+            return FontRasterizer.invalid()
+        if not font_runtime_ttf_default_supported(blob):
+            return FontRasterizer.invalid()
+        FontRasterizer.unmanaged_face(ttf_path, blob)
+
+    # The unmanaged lane's admission, without reading the file. Every load
+    # runs it, including one served from the renderer's per-face memo of
+    # validated bytes (`_unmanaged_face_load`), so a memo hit can never admit
+    # a path this gate refuses.
+    static fn unmanaged_admissible(ttf_path: text) -> bool:
         val base_path = font_face_spec_path(ttf_path)
         val face_index = font_face_spec_index(ttf_path)
         if base_path == "" or face_index < 0:
-            return FontRasterizer.invalid()
+            return false
         # A path the registry OWNS is not unmanaged, and the managed lane's
         # verdict on it is final. Without this, a registry asset that
         # `load_selected` refused — because `SIMPLE_ASSET_ROOT` did not resolve
@@ -264,25 +296,40 @@ impl FontRasterizer:
         # and load anyway. This lane exists for paths the registry does not
         # know at all, never as a second chance for one it rejected.
         if selected_font_asset_candidate_for_path(base_path).is_some():
-            return FontRasterizer.invalid()
-        if not file_exists(base_path):
-            return FontRasterizer.invalid()
-        val raw = file_read_bytes(base_path)
-        if raw == nil or raw.len() == 0:
-            return FontRasterizer.invalid()
-        val blob = sfnt_face_blob(raw, face_index)
-        if blob.len() == 0:
-            return FontRasterizer.invalid()
-        if not font_runtime_ttf_default_supported(blob):
-            return FontRasterizer.invalid()
+            return false
+        file_exists(base_path)
+
+    # An unmanaged face over `blob`, the face's bytes ALREADY cut out of the
+    # file and validated by `load_unmanaged`.
+    static fn unmanaged_face(ttf_path: text, blob: [u8]) -> FontRasterizer:
+        val base_path = font_face_spec_path(ttf_path)
+        val face_index = font_face_spec_index(ttf_path)
+        val identity = font_unmanaged_face_identity(base_path + "#" + face_index.to_text(), blob.len())
         FontRasterizer(
             lib_handle: 0, init_fp: 0, raster_fp: 0, subpixel_raster_fp: 0,
             metric_fp: 0, pixel_fp: 0, subpixel_pixel_fp: 0, kern_fp: 0,
             line_metric_fp: 0, layout_fp: 0, layout_glyph_metric_fp: 0,
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: base_path,
-            dylib_path: "", font_cache_identity: font_unmanaged_face_identity(base_path + "#" + face_index.to_text(), blob.len()),
-            loaded_generation: 1, selected_blob: blob,
+            dylib_path: "", font_cache_identity: identity,
+            loaded_generation: _pure_simple_font_generation_for_identity(identity), selected_blob: blob,
+        )
+
+    # A managed face over `blob`, bytes `load_selected` ALREADY read from the
+    # pinned asset and validated in this process (the renderer's per-face memo,
+    # `_managed_face_load`). Only the registry admission is re-checked.
+    static fn selected_face(ttf_path: text, blob: [u8]) -> FontRasterizer:
+        val cand_identity: text = selected_font_asset_identity_for_path(ttf_path)
+        if cand_identity == "" or blob.len() == 0:
+            return FontRasterizer.invalid()
+        FontRasterizer(
+            lib_handle: 0, init_fp: 0, raster_fp: 0, subpixel_raster_fp: 0,
+            metric_fp: 0, pixel_fp: 0, subpixel_pixel_fp: 0, kern_fp: 0,
+            line_metric_fp: 0, layout_fp: 0, layout_glyph_metric_fp: 0,
+            glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
+            has_glyph_fp: 0, generation_fp: 0, font_path: ttf_path,
+            dylib_path: "", font_cache_identity: cand_identity,
+            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), selected_blob: blob,
         )
 
     static fn _load_selected_bytes(ttf_path: text, blob: [u8], file_backed: bool) -> FontRasterizer:
@@ -293,7 +340,7 @@ impl FontRasterizer:
         val cand_identity: text = selected_font_asset_identity_for_path(ttf_path)
         if cand_identity == "":
             return FontRasterizer.invalid()
-        if not file_backed and not validate_selected_font_asset(ttf_path, blob).valid:
+        if not file_backed and not validate_selected_font_asset_host(ttf_path, blob).valid:
             return FontRasterizer.invalid()
         if not font_runtime_ttf_default_supported(blob):
             return FontRasterizer.invalid()
@@ -304,7 +351,7 @@ impl FontRasterizer:
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: ttf_path,
             dylib_path: "", font_cache_identity: cand_identity,
-            loaded_generation: 1, selected_blob: blob,
+            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), selected_blob: blob,
         )
 
     # Load libspl_fonts from `dylib_path` and initialize it with the TTF at
@@ -351,6 +398,10 @@ impl FontRasterizer:
         var font_cache_identity = ""
         if val candidate = selected:
             font_cache_identity = "sha256={candidate.sha256};axes={candidate.default_axes}"
+        else:
+            val base_path = font_face_spec_path(ttf_path)
+            val face_index = font_face_spec_index(ttf_path)
+            font_cache_identity = font_unmanaged_face_identity(base_path + "#" + face_index.to_text(), blob.len())
         if not font_runtime_ttf_default_supported(blob):
             spl_dlclose(h)
             return FontRasterizer.invalid()

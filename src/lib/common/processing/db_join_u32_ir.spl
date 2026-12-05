@@ -1,0 +1,117 @@
+"""Stable reference join for optional U32 columns in ProcessingIR."""
+
+pub enum ProcessingDbJoinKind:
+    Inner
+    Left
+    Right
+    Full
+    Semi
+    Anti
+
+pub struct ProcessingDbJoinU32Column:
+    values: [u32]
+    present: [bool]
+
+# @allow(primitive_api) Missing-key policy and pair cap are the portable join plan's raw control fields.
+pub struct ProcessingDbJoinU32Ir:
+    left: ProcessingDbJoinU32Column
+    right: ProcessingDbJoinU32Column
+    kind: ProcessingDbJoinKind
+    match_missing: bool
+    max_pairs: i64
+
+# @allow(primitive_api) Optional signed row ordinals use the existing typed scan and join indexing convention.
+pub struct ProcessingDbJoinPair:
+    left: i64?
+    right: i64?
+
+val _JOIN_MAX_ROWS: i64 = 16777216
+
+class _ProcessingDbJoinU32Index:
+    heads: Dict<i64, i64>
+    missing_head: i64
+    next_from_end: [i64]
+
+    fn first(column: ProcessingDbJoinU32Column, row: i64, match_missing: bool) -> i64:
+        if not column.present[row]:
+            return if match_missing: self.missing_head else: -1
+        val key = column.values[row].to_i64()
+        if self.heads.has(key): return self.heads[key]
+        -1
+
+    fn next(row: i64) -> i64:
+        self.next_from_end[self.next_from_end.len() - 1 - row]
+
+fn _processing_db_join_u32_index(column: ProcessingDbJoinU32Column,
+                                match_missing: bool) -> _ProcessingDbJoinU32Index:
+    var heads: Dict<i64, i64> = {}
+    var missing_head: i64 = -1
+    var next: [i64] = []
+    val n = column.values.len()
+    # Insert in reverse and prepend to each chain. Probe order stays ascending.
+    for offset in 0..n:
+        val row = n - 1 - offset
+        if column.present[row]:
+            val key = column.values[row].to_i64()
+            next.push(if heads.has(key): heads[key] else: -1)
+            heads[key] = row
+        elif match_missing:
+            next.push(missing_head)
+            missing_head = row
+        else:
+            next.push(-1)
+    _ProcessingDbJoinU32Index(heads: heads, missing_head: missing_head, next_from_end: next)
+
+fn _processing_db_join_pair(probe: i64?, build: i64?, mirror: bool) -> ProcessingDbJoinPair:
+    if mirror:
+        return ProcessingDbJoinPair(left: build, right: probe)
+    ProcessingDbJoinPair(left: probe, right: build)
+
+pub fn processing_db_join_u32_validation_reason(ir: ProcessingDbJoinU32Ir) -> text:
+    if ir.left.values.len() != ir.left.present.len() or ir.right.values.len() != ir.right.present.len():
+        return "db-join-validity-length-mismatch"
+    if ir.left.values.len() > _JOIN_MAX_ROWS or ir.right.values.len() > _JOIN_MAX_ROWS:
+        return "db-join-input-limit"
+    if ir.max_pairs < 0 or ir.max_pairs > _JOIN_MAX_ROWS:
+        return "db-join-invalid-output-limit"
+    "ok"
+
+pub fn processing_db_join_u32_cpu(ir: ProcessingDbJoinU32Ir) -> Result<[ProcessingDbJoinPair], text>:
+    val reason = processing_db_join_u32_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+
+    val mirror = ir.kind == ProcessingDbJoinKind.Right
+    val probe = if mirror: ir.right else: ir.left
+    val build = if mirror: ir.left else: ir.right
+    val keep_unmatched = ir.kind == ProcessingDbJoinKind.Left or mirror or ir.kind == ProcessingDbJoinKind.Full
+    val semi = ir.kind == ProcessingDbJoinKind.Semi
+    val anti = ir.kind == ProcessingDbJoinKind.Anti
+    val full = ir.kind == ProcessingDbJoinKind.Full
+    val index = _processing_db_join_u32_index(build, ir.match_missing)
+    var build_matched: [bool] = []
+    if full:
+        for row in 0..build.values.len():
+            build_matched.push(false)
+
+    var pairs: [ProcessingDbJoinPair] = []
+    for row in 0..probe.values.len():
+        var match_row = index.first(probe, row, ir.match_missing)
+        if semi or anti or match_row < 0:
+            val include = if semi: match_row >= 0 elif anti: match_row < 0 else: keep_unmatched
+            if include:
+                if pairs.len() == ir.max_pairs: return Err("db-join-output-limit")
+                pairs.push(_processing_db_join_pair(Some(row), None, mirror))
+            continue
+        while match_row >= 0:
+            if pairs.len() == ir.max_pairs: return Err("db-join-output-limit")
+            pairs.push(_processing_db_join_pair(Some(row), Some(match_row), mirror))
+            if full: build_matched[match_row] = true
+            match_row = index.next(match_row)
+
+    if full:
+        for row in 0..build.values.len():
+            if not build_matched[row]:
+                if pairs.len() == ir.max_pairs: return Err("db-join-output-limit")
+                pairs.push(ProcessingDbJoinPair(left: None, right: Some(row)))
+    Ok(pairs)

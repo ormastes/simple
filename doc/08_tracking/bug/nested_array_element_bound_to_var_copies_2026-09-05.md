@@ -130,3 +130,9 @@ the write). No error, no warning. Unblock condition unchanged: mutate through
 the binding OR make it a compile-time error. Not attempted in this lane
 (language-semantics change in both engines; needs an owner decision per the
 record's prior-art note).
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED (by design) on Linux
+
+Re-verified on Linux with `SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache` (seed `f43f68c218e`):
+- `test/01_unit/compiler/interpreter/nested_array_element_var_binding_cow_spec.spl`: 5/5 PASS (normative copy-on-write value-type array semantics per `doc/04_architecture/compiler/array_value_abi_contract.md` §3.1).
+- `test/01_unit/compiler/interpreter/core_array_cow_spec.spl`: 24/25 PASS (`detaches nested arrays and struct fields while retaining class identity` / `case_nested_arrays` passes; 1 unrelated failure on `isolates real ExprStoreState constructor getter and installed nested snapshots`).
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

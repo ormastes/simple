@@ -1,0 +1,69 @@
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+# @cover src/app/orchestrator/caret_session_protocol_v1.spl
+# @cover src/app/orchestrator/caret_session_codec_v1.spl
+# @req CARET-02
+# AUTHORED_NOT_RUN. Requires a supervised native standalone orchestrator.
+use std.spec.{describe, it, expect, fail, pending, step}
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.sosix.host.{env_get, sosix_file_exists}
+use std.nogc_sync_mut.sosix.process.sosix_process_run_bounded
+use std.sosix.time.sosix_sleep_ms
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
+
+fn wait_for_server_record(path: text, present: bool) -> bool:
+    for turn in 0..100:
+        if sosix_file_exists(path) == present: return true
+        sosix_sleep_ms(50)
+    false
+
+describe "Standalone orchestrator Caret loopback lifecycle":
+    it "inspects a supervised native server and proves shutdown through the native client":
+        val binary = env_get("SIMPLE_CARET_LOOPBACK_BINARY")
+        val config = env_get("SIMPLE_CARET_LOOPBACK_CONFIG")
+        val runtime = env_get("SIMPLE_CARET_LOOPBACK_ROOT")
+        val controller = env_get("SIMPLE_CARET_LOOPBACK_CONTROLLER")
+        if [binary, config, runtime, controller].contains(""):
+            pending("BLOCKED: supervised native orchestrator, same-host server SDN and isolated controller required")
+            return
+        if not host_path_is_absolute(binary) or not host_path_is_absolute(config) or not host_path_is_absolute(runtime):
+            fail("native Caret loopback paths must be absolute")
+            return
+        if not sosix_file_exists(binary) or not sosix_file_exists(config):
+            fail("native Caret loopback executable or config unavailable")
+            return
+        val server_record = runtime + "/server.sdn"
+
+        step("Observe the runtime record for the supervised native Caret server")
+        if not wait_for_server_record(server_record, true):
+            fail("native Caret server did not publish its runtime record")
+            return
+
+        step("Inspect the running server through the native client and verify its identity")
+        val client = ["caret-client", runtime, "--config", config]
+        val (status_output, _, status_code) = sosix_process_run_bounded(binary, client + ["status"], 10000, 16384)
+        val status = orchestrator_caret_parse_dict_v1(status_output)
+        if status_code != 0 or status.is_err():
+            fail("native Caret client did not return a status receipt")
+            return
+        val running = status.unwrap()
+        if orchestrator_caret_str_v1(running, "status") != "running" or
+                orchestrator_caret_str_v1(running, "controllerId") != controller:
+            fail("native Caret client did not identify the expected live fixture")
+            return
+        val address = orchestrator_caret_str_v1(running, "listenAddr")
+        expect(address).to_start_with("127.0.0.1:")
+        print "loopback status=running controller={controller} listener={address}"
+
+        step("Shut down the verified fixture and check that further access is refused")
+        val (stop_output, _, stop_code) = sosix_process_run_bounded(binary, client + ["shutdown"], 10000, 16384)
+        val stopped = orchestrator_caret_parse_dict_v1(stop_output)
+        if stop_code != 0 or stopped.is_err():
+            fail("native Caret client did not return a shutdown receipt")
+            return
+        val stop_status = orchestrator_caret_str_v1(stopped.unwrap(), "status")
+        expect(stop_status).to_equal("stopped")
+        expect(wait_for_server_record(server_record, false)).to_equal(true)
+        val (after_output, after_error, after_code) = sosix_process_run_bounded(binary, client + ["status"], 10000, 16384)
+        expect(after_code).to_be_greater_than(0)
+        expect(after_output + after_error).to_contain("orchestrator-caret-server-not-running")
+        print "loopback shutdown={stop_status} post_shutdown_exit={after_code}"

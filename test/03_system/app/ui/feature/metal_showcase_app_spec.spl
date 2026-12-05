@@ -1,0 +1,171 @@
+# @cover examples/06_io/ui/metal_gui_web_showcase.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/web_multi_script_engine.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl 80%
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read, file_exists}
+use std.nogc_sync_mut.env.platform.{is_macos}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{web_multi_script_run_and_render_html}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.dom.{be_dom_find_by_id, be_dom_query_selector}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_readback_engine2d_result
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_engine2d_renderer.{
+    simple_web_engine2d_resolved_backend_name_with_reason
+}
+use std.editor.core.session.{EditSession}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use nogc_sync_mut.ui.session.{UISession}
+use app.ui.browser.backend.{BrowserBackend}
+
+fn _spec_showcase_html(backend_label: text) -> text:
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>" +
+    "html,body{margin:0;padding:0;width:640px;height:420px;background:#080d17;color:#eef4ff;font-family:Helvetica,sans-serif;}" +
+    ".nav{display:flex;gap:8px;padding:10px;background:#101828;border-bottom:1px solid #334155;}" +
+    ".kpi{padding:8px 12px;margin:8px;border-radius:8px;background:#1e293b;border:1px solid #38bdf8;}" +
+    "</style></head><body>" +
+    "<div class=\"nav\"><span id=\"js-pill\">Booting</span><span id=\"ss-pill\">Pending</span><span>" + backend_label + "</span></div>" +
+    "<div id=\"kpi-grid\"></div>" +
+    "<div id=\"fw-body\">Initial Window</div>" +
+    "<script>document.getElementById('js-pill').textContent = 'JS ON (pure_simple)';" +
+    "var d = document.createElement('div'); d.className = 'kpi'; d.textContent = 'Backend: " + backend_label + "'; document.getElementById('kpi-grid').appendChild(d);</script>" +
+    "<script type=\"text/simple\">set_text #ss-pill \"SimpleScript + JS OK\"\nset_text #fw-body \"Win: (400, 260) - " + backend_label + "\"</script>" +
+    "</body></html>"
+
+fn _spec_count_non_bg(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    val bg = pixels[0]
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len():
+        if pixels[i] != bg:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "Metal GUI + Web Showcase App System Spec":
+    it "executes JS and SimpleScript DOM mutations and rasterizes Web mode with honest backend provenance":
+        step("Resolve backend for metal, execute multi-script DOM, and rasterize through simple_web_layout_render_html_readback_engine2d_result")
+        val (resolved, reason) = simple_web_engine2d_resolved_backend_name_with_reason(640, 420, "metal")
+        val html = _spec_showcase_html(resolved)
+        val parsed_dom = html_tree_builder_build(html)
+        val found_ss = be_dom_find_by_id(parsed_dom, "ss-pill").unwrap()
+        val found_fw = be_dom_query_selector(parsed_dom, "#fw-body").unwrap()
+        expect(found_ss.tag_name).to_equal("span")
+        expect(found_fw.tag_name).to_equal("div")
+
+        val ms = web_multi_script_run_and_render_html(html, 640, 420, [])
+        expect(ms.ok).to_equal(true)
+        expect(ms.js_scripts_run).to_equal(1)
+        expect(ms.simple_scripts_run).to_equal(1)
+        expect(ms.scripts_executed).to_equal(2)
+        expect(ms.render_html).to_contain("<style>html,body{margin:0;")
+        expect(ms.render_html).to_contain("JS ON (pure_simple)")
+        expect(ms.render_html).to_contain("id=\"ss-pill\">SimpleScript + JS OK</span>")
+        expect(ms.render_html).to_contain("id=\"fw-body\">Win: (400, 260) - " + resolved + "</div>")
+
+        val rb = simple_web_layout_render_html_readback_engine2d_result(ms.render_html, 640, 420, resolved)
+        expect(rb.readback.pixels.len()).to_equal(268800)
+        expect(_spec_count_non_bg(rb.readback.pixels)).to_be_greater_than(0)
+        expect(rb.readback.checksum).to_be_greater_than(0)
+        if is_macos() and resolved == "metal":
+            expect(reason).to_equal("")
+            expect(rb.resolved_backend).to_equal("metal")
+            expect(rb.readback.source).to_equal("device_readback")
+            expect(rb.readback.device_identity).to_be_greater_than(0)
+        else:
+            expect(rb.readback.source).to_start_with("cpu_")
+
+    it "renders GUI Kitchen-Sink and IDE panels via Engine2D and BrowserBackend with valid pixel readback":
+        step("Load demo_kitchen_sink.ui.sdn + EditSession and paint GPU-safe GUI widgets via Engine2D.create_with_backend_fast")
+        val tree = parse_ui_to_tree("examples/06_io/ui/demo_kitchen_sink.ui.sdn").unwrap()
+        var ui_sess = UISession.new(tree)
+        ui_sess.dispatch(UIEvent.Resize(640, 420))
+        expect(ui_sess.current_state().tree.title_text()).to_equal("Kitchen Sink - All Widgets")
+
+        var ed_sess = EditSession.new()
+        ed_sess.open_file("examples/06_io/ui/metal_gui_web_showcase.spl")
+        expect(ed_sess.documents.len()).to_equal(1)
+        expect(ed_sess.active_buffer().line_count()).to_be_greater_than(10)
+
+        val (resolved, _) = simple_web_engine2d_resolved_backend_name_with_reason(640, 420, "metal")
+        var eng = Engine2D.create_with_backend_fast(640, 420, resolved)
+        eng.clear(rgb(10, 15, 28))
+        eng.draw_gradient_rect(0, 0, 640, 420, rgb(10, 15, 28), rgb(18, 25, 44))
+        eng.draw_rounded_rect(16, 16, 608, 36, 8, rgba(22, 30, 48, 235))
+        eng.draw_rect_filled(16, 64, 180, 320, rgb(30, 41, 62))
+        eng.draw_rounded_rect(210, 64, 414, 320, 8, rgba(22, 30, 48, 235))
+        eng.draw_text(28, 28, "Kitchen Sink + IDE Metal Showcase", rgb(236, 242, 255), 10)
+        eng.present()
+        val rb = eng.read_pixels_with_source()
+        val actual_name = eng.backend_name()
+        eng.shutdown()
+
+        expect(rb.pixels.len()).to_equal(268800)
+        expect(_spec_count_non_bg(rb.pixels)).to_be_greater_than(0)
+        if is_macos() and resolved == "metal":
+            expect(actual_name).to_equal("metal")
+            expect(rb.source).to_equal("device_readback")
+            expect(rb.device_identity).to_be_greater_than(0)
+
+        val browser_gui = BrowserBackend.create(640, 420, "software", "pure_simple").unwrap()
+        browser_gui.render_frame(ui_sess.current_state().tree, ui_sess.current_state())
+        expect(browser_gui.last_artifact_pixels).to_equal(268800)
+        expect(browser_gui.content_height).to_be_greater_than(0)
+
+    it "reports honest backend provenance across metal, pure_simple, software, directx, and auto without silent spoofing":
+        step("Probe Engine2D and web backend resolution for software, directx, metal, and auto")
+        val sw_probe = Engine2D.probe_backend(320, 240, "software")
+        expect(sw_probe.status == BackendStatus.Initialized).to_equal(true)
+        expect(sw_probe.is_hardware()).to_equal(false)
+
+        val (sw_res, sw_reason) = simple_web_engine2d_resolved_backend_name_with_reason(320, 240, "software")
+        expect(sw_res).to_equal("software")
+        expect(sw_reason).to_equal("")
+
+        val dx_probe = Engine2D.probe_backend(320, 240, "directx")
+        val (dx_res, dx_reason) = simple_web_engine2d_resolved_backend_name_with_reason(320, 240, "directx")
+        if is_macos():
+            expect(dx_probe.is_hardware()).to_equal(false)
+            expect(dx_probe.reason.len()).to_be_greater_than(0)
+            expect(dx_res == "software" or dx_res == "directx").to_equal(true)
+            if dx_res == "software":
+                expect(dx_reason.len()).to_be_greater_than(0)
+            else:
+                expect(dx_probe.selected_name).to_equal("directx-software-emulation")
+
+        val metal_probe = Engine2D.probe_backend(320, 240, "metal")
+        if is_macos():
+            expect(metal_probe.is_hardware()).to_equal(true)
+        else:
+            expect(metal_probe.status != BackendStatus.Initialized).to_equal(true)
+
+        val (ps_res, ps_reason) = simple_web_engine2d_resolved_backend_name_with_reason(320, 240, "auto")
+        expect(ps_reason == "" or ps_res == "software").to_equal(true)
+
+        val (auto_res, _) = simple_web_engine2d_resolved_backend_name_with_reason(320, 240, "auto")
+        if is_macos():
+            expect(auto_res == "metal" or auto_res == "cpu_simd" or auto_res == "software" or auto_res == "cpu").to_equal(true)
+
+    it "exposes unified CLI modes, headless capture, and provenance telemetry in examples/06_io/ui/metal_gui_web_showcase.spl":
+        step("Verify tracked showcase entrypoint defines --mode, --backend, --headless-capture, and all provenance fields")
+        val path = "examples/06_io/ui/metal_gui_web_showcase.spl"
+        expect(file_exists(path)).to_equal(true)
+        val src = file_read(path)
+        expect(src).to_contain("--mode")
+        expect(src).to_contain("--backend")
+        expect(src).to_contain("--headless-capture")
+        expect(src).to_contain("requested_backend")
+        expect(src).to_contain("resolved_backend")
+        expect(src).to_contain("readback_source")
+        expect(src).to_contain("device_identity")
+        expect(src).to_contain("render_ms")
+        expect(src).to_contain("checksum")
+        expect(src).to_contain("GuiRenderer.create")
+        expect(src).to_contain("_web.png")
+        expect(src).to_contain("_gui.png")

@@ -1,0 +1,52 @@
+"""Trusted native Arrow C producer binding for the shared typed packet cursor."""
+
+use std.common.processing.arrow_owned_stream.{ProcessingArrowOwnedStream, ProcessingArrowPacketPort}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_ptr_read_i64, spl_bits_to_f64}
+use std.common.sffi.raw_bytes.{bytes_from_raw}
+
+@unsafe(reason: "Arrow C producer lease ABI", capabilities: [ffi, raw_ptr])
+extern fn simple_arrow_packet_cursor_open_v1(lease: i64) -> i64
+@unsafe(reason: "writes one owned packet address to a native slot", capabilities: [ffi, raw_ptr])
+extern fn simple_arrow_packet_cursor_next_v1(handle: i64, slot: i64) -> i64
+@unsafe(reason: "releases one owned packet address", capabilities: [ffi, raw_ptr])
+extern fn simple_arrow_packet_cursor_free_v1(packet: i64)
+@unsafe(reason: "releases the native Arrow cursor and producer lease", capabilities: [ffi, raw_ptr])
+extern fn simple_arrow_packet_cursor_close_v1(handle: i64)
+
+@representation_boundary(kind: "ffi", reason: "Acquires and copies an owned Arrow snapshot packet", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _next_packet(handle: i64) -> Result<[u8]?, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val slot = raw_alloc(8)
+        if slot == 0: return Err("arrow-native-packet-slot")
+        val size = simple_arrow_packet_cursor_next_v1(handle, slot)
+        val packet = rt_ptr_read_i64(slot, 0)
+        raw_free(slot, 8)
+        if size < 0: return Err("arrow-native-batch-copy")
+        if size == 0: return Ok(None)
+        if packet == 0: return Err("arrow-native-missing-packet")
+        val bytes = bytes_from_raw(packet, size)
+        simple_arrow_packet_cursor_free_v1(packet)
+        if bytes.len().to_i64() != size: return Err("arrow-native-packet-copy")
+        Ok(Some(bytes))
+
+@representation_boundary(kind: "ffi", reason: "Releases the owned Arrow producer lease", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _close_packet(handle: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        simple_arrow_packet_cursor_close_v1(handle)
+
+fn _decode_exact_f64(bits: u64) -> f64:
+    spl_bits_to_f64(bits as i64)
+
+# On success the returned cursor owns the lease. Call next through EOF or
+# explicitly close it. After a failed open the connector still owns the lease.
+# @allow(primitive_api) The foreign address identifies a trusted SimpleArrowCProducerLease descriptor.
+@representation_boundary(kind: "ffi", reason: "Adopts a live Arrow C producer lease", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "requires a trusted live descriptor and exclusive serialized producer access", capabilities: [ffi, raw_ptr])
+pub fn processing_arrow_open_native_stream(lease: i64) -> Result<ProcessingArrowOwnedStream, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val handle = simple_arrow_packet_cursor_open_v1(lease)
+        if handle == 0: return Err("arrow-native-stream-open")
+        val port = ProcessingArrowPacketPort(next_packet: _next_packet, release_stream: _close_packet)
+        ProcessingArrowOwnedStream.open_packet_with_f64_decoder(port, handle, _decode_exact_f64)
+
+export processing_arrow_open_native_stream

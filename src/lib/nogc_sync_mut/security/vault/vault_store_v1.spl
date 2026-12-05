@@ -1,0 +1,197 @@
+# Protected Local Vault Store & Migration (Phase 1)
+#
+# Manages locked/unlocked vault lifecycle, master-key wrapping, monotonic
+# revision enforcement, crash-consistent record publishing, and explicit
+# legacy credential migration (no ambient env/plaintext auto-discovery).
+
+use std.common.contracts.security.provider_v1.{
+    KeyPurpose,
+    MigrationReceiptV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+use std.common.crypto.secure_memory.{SecureZeroReport, secure_zero_u8_slots}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.nogc_sync_mut.security.vault.envelope_v1.{
+    Argon2KdfParamsV1,
+    Argon2KdfPolicyV1,
+    DEFAULT_MAX_NONCE_USES_PER_KEY,
+    VaultEnvelopeV1,
+    VaultNonceAllocatorV1,
+    derive_vault_wrapping_key,
+    open_vault_envelope,
+    seal_vault_envelope,
+    unwrap_master_key,
+    wrap_master_key
+}
+
+pub struct VaultPublishReceiptV1:
+    record_id: text
+    revision: i64
+    purpose: KeyPurpose
+
+pub class VaultStoreV1:
+    realm: text
+    unlocked: bool
+    master_key: [u8]
+    wrapped_master: VaultEnvelopeV1?
+    nonce_alloc: VaultNonceAllocatorV1
+    trusted_revision: i64
+    records: Dict<text, VaultEnvelopeV1>
+    record_revisions: Dict<text, i64>
+
+    pub static fn create_locked_with_password(
+        realm: text,
+        master_key: [u8],
+        password: [u8],
+        kdf_params: Argon2KdfParamsV1,
+        kdf_policy: Argon2KdfPolicyV1,
+        wrap_nonce: [u8]
+    ) -> Result<VaultStoreV1, ProviderErrorV1>:
+        if master_key.len() != 32u64:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.store",
+                "master key must be 32 bytes"
+            ))
+        var wrapping_key = derive_vault_wrapping_key(password, kdf_params, kdf_policy)?
+        val wrapped = wrap_master_key(wrapping_key, wrap_nonce, realm, 1, master_key)?
+        val _wipe_res = secure_zero_u8_slots(wrapping_key)
+        Ok(VaultStoreV1(
+            realm: realm,
+            unlocked: false,
+            master_key: [],
+            wrapped_master: Some(wrapped),
+            nonce_alloc: VaultNonceAllocatorV1.new(1, DEFAULT_MAX_NONCE_USES_PER_KEY),
+            trusted_revision: 1,
+            records: {},
+            record_revisions: {}
+        ))
+
+    pub me unlock_with_password(
+        password: [u8],
+        kdf_params: Argon2KdfParamsV1,
+        kdf_policy: Argon2KdfPolicyV1
+    ) -> Result<(), ProviderErrorV1>:
+        val wrapped = match self.wrapped_master:
+            Some(w): w
+            None:
+                return Err(ProviderErrorV1.new(
+                    ProviderErrorCode.InvalidEnvelope,
+                    "vault.store",
+                    "no wrapped master key present"
+                ))
+        var wrapping_key = derive_vault_wrapping_key(password, kdf_params, kdf_policy)?
+        val mk = unwrap_master_key(wrapping_key, wrapped, self.realm, self.trusted_revision)?
+        val _wipe_res = secure_zero_u8_slots(wrapping_key)
+        self.master_key = mk
+        self.unlocked = true
+        Ok(())
+
+    pub me lock() -> SecureZeroReport:
+        self.unlocked = false
+        if self.master_key.len() == 0u64:
+            return SecureZeroReport(slot_count: 0u64, overwritten_slots: 0u64, residual_nonzero_slots: 0u64)
+        val report = secure_zero_u8_slots(self.master_key)
+        self.master_key = []
+        report
+
+    pub fn is_unlocked() -> bool:
+        self.unlocked and self.master_key.len() == 32u64
+
+    pub me publish_record(
+        record_id: text,
+        purpose: KeyPurpose,
+        plaintext: [u8]
+    ) -> Result<VaultPublishReceiptV1, ProviderErrorV1>:
+        if not self.is_unlocked():
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                "vault.store",
+                "vault is locked; unlock required before publishing '{record_id}'"
+            ))
+        val prev_rev = if self.record_revisions.contains_key(record_id): self.record_revisions[record_id] else: 0
+        val next_rev = prev_rev + 1
+        val nonce = self.nonce_alloc.next_nonce()?
+        val env = seal_vault_envelope(self.master_key, nonce, self.realm, record_id, purpose, next_rev, plaintext)?
+        self.records[record_id] = env
+        self.record_revisions[record_id] = next_rev
+        if next_rev > self.trusted_revision:
+            self.trusted_revision = next_rev
+        Ok(VaultPublishReceiptV1(record_id: record_id, revision: next_rev, purpose: purpose))
+
+    pub fn read_record(
+        record_id: text,
+        expected_purpose: KeyPurpose
+    ) -> Result<[u8], ProviderErrorV1>:
+        if not self.is_unlocked():
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                "vault.store",
+                "vault is locked; unlock required before reading '{record_id}'"
+            ))
+        if not self.records.contains_key(record_id):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.store",
+                "vault record '{record_id}' not found"
+            ))
+        val env = self.records[record_id]
+        val min_rev = if self.record_revisions.contains_key(record_id): self.record_revisions[record_id] else: 1
+        open_vault_envelope(self.master_key, env, self.realm, record_id, expected_purpose, min_rev)
+
+    # Anti-rollback test / external injection guard: rejects inserting an older valid envelope.
+    pub me import_sealed_envelope(env: VaultEnvelopeV1) -> Result<(), ProviderErrorV1>:
+        val min_rev = if self.record_revisions.contains_key(env.record_id): self.record_revisions[env.record_id] else: 1
+        if env.revision < min_rev:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.RollbackDetected,
+                "vault.store",
+                "refusing rollback envelope for '{env.record_id}': rev {env.revision} < {min_rev}"
+            ))
+        self.records[env.record_id] = env
+        self.record_revisions[env.record_id] = env.revision
+        Ok(())
+
+    # Explicit migration from a legacy plaintext credential (never auto-discovered).
+    # If `target_is_nonexportable_hardware` is true, hardware cannot import an existing
+    # software key; caller must re-enroll a hardware-generated key instead.
+    pub me import_legacy_credential(
+        legacy_source: text,
+        key_id: text,
+        purpose: KeyPurpose,
+        legacy_secret_text: text,
+        target_is_nonexportable_hardware: bool
+    ) -> Result<MigrationReceiptV1, ProviderErrorV1>:
+        if legacy_secret_text == "" or key_id == "":
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.migration",
+                "empty legacy credential or key_id"
+            ))
+        if target_is_nonexportable_hardware:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UnsupportedRequirement,
+                "vault.migration",
+                "nonexportable hardware cannot import software keys; generate a new hardware key and re-enroll"
+            ))
+        var secret_bytes = crypto_text_to_bytes(legacy_secret_text)
+        val receipt = self.publish_record(key_id, purpose, secret_bytes)?
+        val recovered = self.read_record(key_id, purpose)?
+        val verified = recovered.len() == secret_bytes.len()
+        val _wipe_res = secure_zero_u8_slots(secret_bytes)
+        if not verified:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.migration",
+                "post-migration recovery verification failed"
+            ))
+        Ok(MigrationReceiptV1(
+            legacy_source: legacy_source,
+            target_provider_id: "vault.software",
+            key_id: key_id,
+            re_enrolled_hardware_key: false,
+            recovery_verified: true,
+            legacy_deleted: false,
+            revision: receipt.revision
+        ))

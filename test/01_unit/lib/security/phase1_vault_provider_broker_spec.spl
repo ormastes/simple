@@ -1,0 +1,253 @@
+# Purpose and audience: Phase 1 executable specification for local custody,
+# encrypted vault envelopes, qualified providers, algorithm selection, and ssecd.
+# @req REQ-SEC-PHASE1-CUSTODY
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderRequirementV1
+}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.security.algorithm_selector.{
+    AlgorithmPolicyV1,
+    check_provider_satisfies,
+    select_best_provider
+}
+use std.nogc_sync_mut.security.vault.envelope_v1.{
+    Argon2KdfParamsV1,
+    Argon2KdfPolicyV1,
+    VaultNonceAllocatorV1,
+    open_vault_envelope,
+    seal_vault_envelope
+}
+use std.nogc_sync_mut.security.vault.vault_store_v1.{VaultStoreV1}
+use std.nogc_sync_mut.security.providers.registry_v1.{
+    ProviderRegistryV1,
+    verify_purpose_signature
+}
+use std.nogc_sync_mut.security.providers.linux_provider_v1.{
+    LinuxPeerCredentialsV1,
+    linux_software_vault_capabilities,
+    verify_linux_ipc_caller
+}
+use std.nogc_sync_mut.security.providers.windows_provider_v1.{
+    WindowsPipeCallerV1,
+    windows_cng_tpm_capabilities,
+    windows_dpapi_vault_capabilities,
+    verify_windows_named_pipe_caller
+}
+use std.nogc_sync_mut.security.providers.macos_provider_v1.{
+    MacosXpcCallerV1,
+    macos_keychain_capabilities,
+    macos_secure_enclave_capabilities,
+    verify_macos_xpc_caller
+}
+use std.nogc_sync_mut.security.broker.ssecd_service_v1.{
+    BrokerLeaseRequestV1,
+    SsecdBrokerV1
+}
+
+fn _test_32_bytes(seed_byte: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((seed_byte as i64 + i) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _test_16_salt(seed_byte: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 16:
+        out.push(((seed_byte as i64 + i * 3) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Phase 1 algorithm selector and provider capability contracts":
+    it "refuses silent downgrade on mandatory-PQ and hardware requirements":
+        step("Verify mandatory PQ hybrid and hardware nonexportability fail closed")
+        val sw = linux_software_vault_capabilities(false)
+        val sw_req = ProviderRequirementV1.software_identity(KeyPurpose.SshUserAuth)
+        val ok_sw = check_provider_satisfies(sw, sw_req, AlgorithmPolicyV1.default_policy())
+        expect(ok_sw.is_ok()).to_equal(true)
+        expect(ok_sw.unwrap().hardware_nonexportable).to_equal(false)
+
+        var pq_policy = AlgorithmPolicyV1.default_policy()
+        pq_policy.mandatory_pq_hybrid = true
+        val fail_pq = check_provider_satisfies(sw, sw_req, pq_policy)
+        expect(fail_pq.is_err()).to_equal(true)
+
+        val hw_req = ProviderRequirementV1.hardware_identity(KeyPurpose.DeviceEnrollment)
+        val fail_hw = check_provider_satisfies(sw, hw_req, AlgorithmPolicyV1.default_policy())
+        expect(fail_hw.is_err()).to_equal(true)
+
+        val tpm = windows_cng_tpm_capabilities(true)
+        var tpm_req = ProviderRequirementV1.hardware_identity(KeyPurpose.DeviceEnrollment)
+        tpm_req.require_app_isolation = false
+        val best = select_best_provider([sw, tpm], tpm_req, AlgorithmPolicyV1.default_policy())
+        expect(best.is_ok()).to_equal(true)
+        expect(best.unwrap().provider_id).to_equal("windows.cng_pcp_tpm")
+        expect(best.unwrap().hardware_nonexportable).to_equal(true)
+
+describe "Phase 1 Argon2id KDF bounds, AEAD vault envelope, and VaultStoreV1":
+    it "enforces RFC 9106 KDF bounds before allocation and refuses silent downgrade":
+        step("Verify weak or oversized Argon2id parameters are rejected")
+        val floor = Argon2KdfPolicyV1.rfc9106_floor()
+        val weak_params = Argon2KdfParamsV1(
+            m_cost_kib: 8,
+            t_cost: 1,
+            parallelism: 1,
+            salt: _test_16_salt(7u8),
+            output_len: 32
+        )
+        expect(floor.validate(weak_params).is_err()).to_equal(true)
+
+        val huge_params = Argon2KdfParamsV1(
+            m_cost_kib: 9999999,
+            t_cost: 3,
+            parallelism: 4,
+            salt: _test_16_salt(7u8),
+            output_len: 32
+        )
+        expect(floor.validate(huge_params).is_err()).to_equal(true)
+
+    it "seals/opens AEAD envelopes, enforces nonce limits and anti-rollback, and wipes on lock":
+        step("Verify VaultStoreV1 lock/unlock, AAD tamper detection, nonce limit, and migration")
+        val master = _test_32_bytes(11u8)
+        val pw = crypto_text_to_bytes("correct-horse-battery-staple")
+        val kdf_params = Argon2KdfParamsV1(
+            m_cost_kib: 8,
+            t_cost: 1,
+            parallelism: 1,
+            salt: _test_16_salt(19u8),
+            output_len: 32
+        )
+        val cal_policy = Argon2KdfPolicyV1.test_calibrated()
+        var wrap_alloc = VaultNonceAllocatorV1.new(9, 4)
+        val wrap_nonce = wrap_alloc.next_nonce().unwrap()
+
+        var vault = VaultStoreV1.create_locked_with_password(
+            "corp.local",
+            master,
+            pw,
+            kdf_params,
+            cal_policy,
+            wrap_nonce
+        ).unwrap()
+        expect(vault.is_unlocked()).to_equal(false)
+
+        # Locked vault refuses publish/read with UserInteractionRequired
+        val locked_pub = vault.publish_record("ssh-key-1", KeyPurpose.SshUserAuth, crypto_text_to_bytes("secret"))
+        expect(locked_pub.is_err()).to_equal(true)
+
+        # Wrong password fails unwrap
+        expect(vault.unlock_with_password(crypto_text_to_bytes("wrong-pw"), kdf_params, cal_policy).is_err()).to_equal(true)
+        expect(vault.is_unlocked()).to_equal(false)
+
+        # Right password unlocks
+        expect(vault.unlock_with_password(pw, kdf_params, cal_policy).is_ok()).to_equal(true)
+        expect(vault.is_unlocked()).to_equal(true)
+
+        val r1 = vault.publish_record("ssh-key-1", KeyPurpose.SshUserAuth, crypto_text_to_bytes("key-payload-v1"))
+        expect(r1.is_ok()).to_equal(true)
+        expect(r1.unwrap().revision).to_equal(1)
+
+        val r2 = vault.publish_record("ssh-key-1", KeyPurpose.SshUserAuth, crypto_text_to_bytes("key-payload-v2"))
+        expect(r2.is_ok()).to_equal(true)
+        expect(r2.unwrap().revision).to_equal(2)
+
+        # Purpose mismatch fails open
+        expect(vault.read_record("ssh-key-1", KeyPurpose.OidcSigning).is_err()).to_equal(true)
+        expect(vault.read_record("ssh-key-1", KeyPurpose.SshUserAuth).is_ok()).to_equal(true)
+
+        # Rollback of older rev=1 envelope is rejected
+        val stale_nonce = wrap_alloc.next_nonce().unwrap()
+        val stale_env = seal_vault_envelope(master, stale_nonce, "corp.local", "ssh-key-1", KeyPurpose.SshUserAuth, 1, crypto_text_to_bytes("old")).unwrap()
+        expect(vault.import_sealed_envelope(stale_env).is_err()).to_equal(true)
+        expect(open_vault_envelope(master, stale_env, "corp.local", "ssh-key-1", KeyPurpose.SshUserAuth, 2).is_err()).to_equal(true)
+
+        # Explicit migration fails closed when claiming software import into nonexportable hardware
+        val hw_mig = vault.import_legacy_credential("env:LEGACY_KEY", "mig-1", KeyPurpose.SshUserAuth, "legacy-secret", true)
+        expect(hw_mig.is_err()).to_equal(true)
+        val sw_mig = vault.import_legacy_credential("sdn:legacy.sdn", "mig-1", KeyPurpose.SshUserAuth, "legacy-secret", false)
+        expect(sw_mig.is_ok()).to_equal(true)
+        expect(sw_mig.unwrap().recovery_verified).to_equal(true)
+
+        # Nonce limit exceeded fails closed
+        var small_alloc = VaultNonceAllocatorV1.new(1, 2)
+        expect(small_alloc.next_nonce().is_ok()).to_equal(true)
+        expect(small_alloc.next_nonce().is_ok()).to_equal(true)
+        expect(small_alloc.next_nonce().is_err()).to_equal(true)
+
+        # Lock wipes master key slots cleanly
+        val wipe_report = vault.lock()
+        expect(wipe_report.verified()).to_equal(true)
+        expect(vault.is_unlocked()).to_equal(false)
+
+describe "Phase 1 platform adapters, purpose-bound keys, and ssecd broker":
+    it "enforces platform caller identity checks across Linux, Windows, and macOS":
+        step("Verify IPC caller verification rejects remote/wrong-caller/locked states")
+        expect(verify_linux_ipc_caller(1000, LinuxPeerCredentialsV1(uid: 1000, gid: 1000, pid: 42)).is_ok()).to_equal(true)
+        expect(verify_linux_ipc_caller(1000, LinuxPeerCredentialsV1(uid: 1001, gid: 1001, pid: 43)).is_err()).to_equal(true)
+
+        expect(verify_windows_named_pipe_caller("S-1-5-21-1", "L1", WindowsPipeCallerV1(caller_sid: "S-1-5-21-1", logon_session_id: "L1", is_remote_client: false, has_dacl_match: true)).is_ok()).to_equal(true)
+        expect(verify_windows_named_pipe_caller("S-1-5-21-1", "L1", WindowsPipeCallerV1(caller_sid: "S-1-5-21-1", logon_session_id: "L1", is_remote_client: true, has_dacl_match: true)).is_err()).to_equal(true)
+        expect(verify_windows_named_pipe_caller("S-1-5-21-1", "L1", WindowsPipeCallerV1(caller_sid: "S-1-5-21-9", logon_session_id: "L1", is_remote_client: false, has_dacl_match: true)).is_err()).to_equal(true)
+
+        expect(verify_macos_xpc_caller("dev.simple.caret", "TEAM1", MacosXpcCallerV1(signing_identifier: "dev.simple.caret", team_id: "TEAM1", has_keychain_entitlement: true, device_locked: false)).is_ok()).to_equal(true)
+        expect(verify_macos_xpc_caller("dev.simple.caret", "TEAM1", MacosXpcCallerV1(signing_identifier: "dev.simple.caret", team_id: "TEAM1", has_keychain_entitlement: true, device_locked: true)).is_err()).to_equal(true)
+
+        val se_off = macos_secure_enclave_capabilities(false)
+        expect(se_off.hardware_nonexportable).to_equal(false)
+        val kc = macos_keychain_capabilities()
+        expect(kc.hardware_nonexportable).to_equal(false)
+
+    it "binds purpose-specific keys, enforces ssecd caller isolation, and wipes on lock":
+        step("Verify ssecd broker handle binding, single-flight refresh, purpose separation, and lock wipe")
+        var broker = SsecdBrokerV1.new(7, "corp.local", 16, 64)
+        broker.registry.register_provider(linux_software_vault_capabilities(false))
+
+        val handle = broker.open_session_handle("uid:1000", "alice", "dev-1", AssuranceLevel.SoftwareProtected, 1000, 60000).unwrap()
+        val seed = _test_32_bytes(42u8)
+        val key_handle = broker.bind_session_key("uid:1000", handle, "linux.software_vault_peercred", "k-ssh-1", KeyPurpose.SshUserAuth, seed, 1005).unwrap()
+
+        val payload = crypto_text_to_bytes("ssh-challenge-nonce-1")
+        val sig_res = broker.sign_with_bound_key("uid:1000", handle, "k-ssh-1", KeyPurpose.SshUserAuth, payload, 1010)
+        expect(sig_res.is_ok()).to_equal(true)
+        val sig = sig_res.unwrap()
+        expect(verify_purpose_signature(key_handle.public_key, KeyPurpose.SshUserAuth, payload, sig.signature)).to_equal(true)
+        # Domain separation: same signature must NOT verify under a different purpose
+        expect(verify_purpose_signature(key_handle.public_key, KeyPurpose.GrantIssuance, payload, sig.signature)).to_equal(false)
+
+        # Wrong purpose on signing request fails closed
+        expect(broker.sign_with_bound_key("uid:1000", handle, "k-ssh-1", KeyPurpose.OidcSigning, payload, 1010).is_err()).to_equal(true)
+        # Wrong caller identity fails closed
+        expect(broker.sign_with_bound_key("uid:2000", handle, "k-ssh-1", KeyPurpose.SshUserAuth, payload, 1010).is_err()).to_equal(true)
+        # Stale incarnation fails closed
+        var stale_handle = handle
+        stale_handle.incarnation = 6
+        expect(broker.sign_with_bound_key("uid:1000", stale_handle, "k-ssh-1", KeyPurpose.SshUserAuth, payload, 1010).is_err()).to_equal(true)
+
+        # Lease acquisition & single-flight refresh
+        val lease = broker.acquire_lease("uid:1000", handle, BrokerLeaseRequestV1(
+            target: "build-node-1",
+            purpose: "ssh-auth",
+            audience: "ssh://build-node-1",
+            scope: "build:run",
+            ttl_ms: 10000
+        ), 1020)
+        expect(lease.is_ok()).to_equal(true)
+        expect(broker.try_begin_single_flight_refresh(handle.session_id)).to_equal(true)
+        expect(broker.try_begin_single_flight_refresh(handle.session_id)).to_equal(false)
+        broker.finish_single_flight_refresh(handle.session_id)
+        expect(broker.try_begin_single_flight_refresh(handle.session_id)).to_equal(true)
+
+        # Lock wipes keys and revokes handles
+        broker.lock_and_revoke_all()
+        expect(broker.sign_with_bound_key("uid:1000", handle, "k-ssh-1", KeyPurpose.SshUserAuth, payload, 1030).is_err()).to_equal(true)

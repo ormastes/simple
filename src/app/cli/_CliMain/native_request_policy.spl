@@ -1,0 +1,228 @@
+# Private full-CLI request policy. Keep this dependency cut free of the
+# coordinator/backend and full command registry so source-policy tests execute
+# the same production functions without loading every CLI product.
+use app.cli._CliMain.startup_policy.{str_eq}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1, native_build_entry_and_sources_v1, native_build_is_value_consuming_flag}
+use app.io.file_ops.{path_absolute}
+use std.io_runtime.{dir_exists, dir_list_optional, file_exists, file_read_nullable}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+
+# reason: native admission transports raw argv and canonical source selectors
+@allow(primitive_api)
+fn cli_native_build_admission_roots_v1(args: [text], checkout_root: text,
+        profile_roots: [text]) -> Result<[text], text>:
+    """Select the native entry before the full CLI publishes source authority."""
+    if args.len() == 0 or not str_eq(args[0], "native-build"):
+        return Err("source-inventory-scope-unsupported: expected a native-build request")
+    val root = compile_source_inventory_plain_checkout_v1(checkout_root)
+    if root == "":
+        return Err("source-inventory-scope-unsupported: checkout root unavailable")
+    # Informational requests keep their existing CLI implementation cut. Values
+    # belonging to another option are never treated as help/inspection flags.
+    var informational = args.len() == 1
+    var index = 1
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--help" or arg == "-h" or arg == "--list-optimizations":
+            informational = true
+        if native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
+            index = index + 1
+        index = index + 1
+    if informational:
+        return Ok(if profile_roots.len() > 0: profile_roots else: ["src"])
+    val selected = native_build_authority_source_roots_v1(args[1:], root)
+    if selected.len() == 0:
+        return Err("source-inventory-scope-unsupported: native entry must be inside the checkout")
+    var roots: [text] = []
+    if profile_roots.len() == 0:
+        roots.push("src")
+    val requested = profile_roots + selected
+    for scope in requested:
+        val absolute = compile_source_inventory_plain_checkout_v1(path_absolute(scope))
+        if absolute == "" or not absolute.starts_with(root + "/"):
+            return Err("source-inventory-scope-unsupported: native source root must be inside the checkout")
+        val relative = absolute.substring(root.byte_len() + 1)
+        if not roots.contains(relative):
+            roots.push(relative)
+    Ok(roots)
+
+# reason: CLI dispatch checks raw argv and explicit worker/role flag strings
+@allow(primitive_api)
+fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, parse_shard: text,
+        hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
+    """Route parallel or ordinary refresh full-CLI native-build invocations through
+    the parallel shard coordinator instead of single-process serial compile."""
+    if worker_env == "1" or parse_shard != "" or hir_shard != "" or mir_shard != "" or args.len() <= 1:
+        return false
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--help" or a == "-h" or a == "--list-optimizations" or
+                a == "--emit-object" or a == "--emit-entry-object" or a.starts_with("--file-worker=") or
+                a.starts_with("--hir-shard=") or a.starts_with("--mir-shard=") or
+                a.starts_with("--parse-shard=") or a.starts_with("--parse-fibers="):
+            return false
+        i = i + 1
+    # Refresh is an ordinary coordinator operation even for one worker. Reuse
+    # the canonical value-flag predicate so an output value cannot request it.
+    var has_entry_closure = false
+    var wants_parallel_threads = false
+    var force_coordinator = false
+    var scan_index = 1
+    while scan_index < args.len():
+        val arg = args[scan_index]
+        if arg == "--refresh-source-authority":
+            return true
+        if arg == "--entry-closure":
+            has_entry_closure = true
+        elif arg == "--parse-shards" or arg == "--hir-shards" or arg == "--mir-parallel" or arg == "--var-profile" or arg == "--collection-profile" or arg == "--managed-build-phase" or arg.starts_with("--parse-shards=") or arg.starts_with("--hir-shards=") or arg.starts_with("--mir-parallel=") or arg.starts_with("--var-profile=") or arg.starts_with("--collection-profile=") or arg.starts_with("--managed-build-phase="):
+            force_coordinator = true
+        elif (arg == "--threads" or arg == "--jobs" or a_is_short_j(arg)) and scan_index + 1 < args.len():
+            if (args[scan_index + 1].to_i64() ?? 0) > 1:
+                wants_parallel_threads = true
+        elif arg.starts_with("--threads="):
+            if (arg.substring(10).to_i64() ?? 0) > 1:
+                wants_parallel_threads = true
+        elif arg.starts_with("--jobs="):
+            if (arg.substring(7).to_i64() ?? 0) > 1:
+                wants_parallel_threads = true
+        if native_build_is_value_consuming_flag(arg) and scan_index + 1 < args.len():
+            scan_index = scan_index + 1
+        scan_index = scan_index + 1
+    if hir_sharding == "1" or mir_sharding == "1" or force_coordinator:
+        return true
+    if has_entry_closure or wants_parallel_threads:
+        # Single-unit and tiny closures gain nothing from shard workers and pay
+        # child-spawn + double SCV admission when routed via the coordinator.
+        if _cli_native_build_is_small_direct_unit_v1(args, has_entry_closure):
+            return false
+        return true
+    false
+
+fn a_is_short_j(arg: text) -> bool:
+    arg == "-j"
+
+fn _cli_dir_of_path_v1(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.last_index_of("/")
+    if slash <= 0: "" else: norm.substring(0, slash)
+
+fn _cli_count_spl_capped_v1(root: text, cap: i64, acc: i64) -> i64:
+    if acc > cap or not dir_exists(root):
+        return acc
+    var total = acc
+    var dirs: [text] = [root]
+    var idx = 0
+    while idx < dirs.len():
+        val dir = dirs[idx]
+        idx = idx + 1
+        val listed = dir_list_optional(dir)
+        if not listed.?:
+            return cap + 1
+        for entry in listed.unwrap():
+            if entry == "." or entry == "..":
+                continue
+            val full = dir + "/" + entry
+            if dir_exists(full):
+                dirs.push(full)
+            elif entry.ends_with(".spl"):
+                total = total + 1
+                if total > cap:
+                    return total
+    total
+
+fn _cli_extract_import_module_v1(raw_line: text) -> text:
+    val line = raw_line.trim()
+    var rest = ""
+    if line.starts_with("use "):
+        rest = line.substring(4).trim()
+    elif line.starts_with("import "):
+        rest = line.substring(7).trim()
+    elif line.starts_with("export use "):
+        rest = line.substring(11).trim()
+    else:
+        return ""
+    if rest == "":
+        return ""
+    var end = 0
+    while end < rest.byte_len():
+        val ch = rest.substring(end, end + 1)
+        if ch == "{" or ch == "(" or ch == " " or ch == "\t" or ch == ":" or ch == ";":
+            break
+        end = end + 1
+    var mod_path = rest.substring(0, end)
+    while mod_path.ends_with("."):
+        mod_path = mod_path.substring(0, mod_path.byte_len() - 1)
+    mod_path
+
+fn _cli_resolve_local_module_v1(mod_path: text, importer_dir: text, source_dirs: [text]) -> text:
+    var clean = mod_path
+    if clean.starts_with("crate."):
+        clean = clean.substring(6)
+    val rel = clean.replace(".", "/")
+    var roots: [text] = []
+    if importer_dir != "":
+        roots.push(importer_dir)
+    for src_dir in source_dirs:
+        if src_dir != "" and not roots.contains(src_dir):
+            roots.push(src_dir)
+    for root in roots:
+        val file_cand = root + "/" + rel + ".spl"
+        if file_exists(file_cand):
+            return file_cand
+        val init_cand = root + "/" + rel + "/__init__.spl"
+        if file_exists(init_cand):
+            return init_cand
+    ""
+
+fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bool) -> bool:
+    val small_max: i64 = 4
+    var sub_start: i64 = 0
+    if args.len() > 1 and args[1] == "native-build":
+        sub_start = 2
+    elif args.len() > 0 and args[0] == "native-build":
+        sub_start = 1
+    elif args.len() > 1:
+        sub_start = 1
+    val picked = native_build_entry_and_sources_v1(args.slice(sub_start))
+    if picked.len() == 0:
+        return false
+    val entry = picked[0]
+    if entry == "" or not file_exists(entry):
+        return false
+    val source_dirs = picked.slice(1)
+    if not has_entry_closure:
+        var dirs = source_dirs
+        if dirs.len() == 0:
+            val parent = _cli_dir_of_path_v1(entry)
+            dirs = [if parent != "": parent else: "."]
+        var count = 0
+        for dir in dirs:
+            count = _cli_count_spl_capped_v1(dir, small_max, count)
+            if count > small_max:
+                return false
+        return count > 0
+    var queue: [text] = [entry]
+    var visited: {text: bool} = {}
+    visited[entry] = true
+    var q_idx = 0
+    while q_idx < queue.len():
+        val cur = queue[q_idx]
+        q_idx = q_idx + 1
+        val body = file_read_nullable(cur)
+        if not body.?:
+            return false
+        val cur_dir = _cli_dir_of_path_v1(cur)
+        for line in body.unwrap().split("\n"):
+            val mod_path = _cli_extract_import_module_v1(line)
+            if mod_path == "":
+                continue
+            val resolved = _cli_resolve_local_module_v1(mod_path, cur_dir, source_dirs)
+            if resolved == "":
+                return false
+            if not visited.contains_key(resolved):
+                if visited.len() >= small_max:
+                    return false
+                visited[resolved] = true
+                queue.push(resolved)
+    true

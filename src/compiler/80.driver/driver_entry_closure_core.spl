@@ -1,7 +1,7 @@
 # Shared source loading and entry-closure core. One owner for source scan
 # caches, resolver state and admitted-epoch reads; diagnostics stay in the facade.
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
-use std.io_runtime.{file_read_nullable, dir_exists, env_get_opt}
+use std.io_runtime.{file_read_nullable, file_read_result, dir_exists, env_get_opt}
 use compiler.common.driver_source_file.{SourceFile, source_file_coverage_identity}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name,
     module_numbered_compiler_candidates_v1}
@@ -21,6 +21,13 @@ use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
     driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
+use compiler.driver.driver_entry_closure_attribution_v1.{
+    ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
+    driver_closure_attribution_ledger_active_v1,
+    driver_closure_attribution_ledger_begin_v1,
+    driver_closure_attribution_ledger_record_resolved_v1,
+    driver_closure_attribution_ledger_take_sdn_v1
+}
 
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 @unsafe(reason: "bound epoch owner-check scratch to this worker", capabilities: [ffi])
@@ -288,7 +295,10 @@ pub fn driver_entry_scan_cache_release():
     _g_entry_scan_siblings_by_path = {}
     pp_strip_memo_release_v1()
     driver_entry_resolver_cache_release_v1()
-    driver_entry_sync_resolver_cwd_v1()
+    # Reset without inspecting prior pointers: native_build_parse_closure_finish_session_v1
+    # invokes this right after transient session retirement frees session-allocated strings.
+    _g_last_scv_snapshot_root = ""
+    _g_last_resolver_cwd = ""
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -381,20 +391,6 @@ fn _driver_byte_to_char_advance_v1(content: text, from_byte: i64, from_char: i64
             c = c + 1
         i = i + 1
     c
-
-fn _driver_triple_quote_byte_index_v1(content: text, start_byte: i64) -> i64:
-    """Byte index of the next `\"\"\"` at/after start_byte, else -1.
-
-    Scans bytes directly, so the answer stays in the same byte space as the
-    _driver_line_end cursor regardless of the runtime's substring policy (the
-    seed's text.index_of reports character offsets)."""
-    val n = content.byte_len()
-    var i = start_byte
-    while i + 2 < n:
-        if content.byte_at(i) == 34 and content.byte_at(i + 1) == 34 and content.byte_at(i + 2) == 34:
-            return i
-        i = i + 1
-    -1
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_resolver_path_exists_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_resolver_path_exists_v1(path: text) -> bool:
@@ -865,64 +861,89 @@ fn _driver_import_path_is_valid(path_text: text) -> bool:
     path_text != ""
 
 fn _driver_line_end(content: text, start: i64) -> i64:
-    """Return the exclusive byte end of one source line without splitting the file:
-    the byte index of the next newline at or after `start`, else `content.byte_len()`.
+    """Return the exclusive end of one source line: the index of the next newline
+    at or after `start`, else `content.byte_len()`.
 
-    Allocation-free forward `byte_at` scan in byte space so callers using
-    `content.byte_len()` and `_driver_byte_to_char_advance_v1` stay aligned on
-    multi-byte UTF-8 inputs across both native and seed-interpreter lanes."""
-    var i = start
-    val n = content.byte_len()
-    while i < n:
-        if content.byte_at(i) == 10:
-            return i
+    One native `index_of` per line (the extern ABI no longer copies the receiver
+    per call, see text_method_arg_extern_abi_no_copy_spec). Everything here is a
+    BYTE offset (`index_of`, `byte_len`); `_driver_line_slice_v1` converts to the
+    runtime substring policy when slicing."""
+    # index_of answers a raw -1 on a miss on every lane (never nil); do NOT add `??`
+    # (it would turn a hit at index 3 into a miss, see access_literal_assign_eval.spl).
+    val at = content.index_of("\n", start)
+    if at < 0: content.byte_len() else: at
+
+fn _driver_line_slice_v1(content: text, byte_start: i64, byte_end: i64, direct: bool, conv: [i64]) -> (text, i64):
+    """One line by BYTE offsets. `conv` = [byte, char] cursor, advanced forward only;
+    used only when the runtime substring is char-based and the source is non-ASCII."""
+    if direct:
+        return (content.substring(byte_start, byte_end), 0)
+    val char_start = _driver_byte_to_char_advance_v1(content, conv[0], conv[1], byte_start)
+    val char_end = _driver_byte_to_char_advance_v1(content, byte_start, char_start, byte_end)
+    (content.substring(char_start, char_end), char_end)
+
+fn _driver_needles_refresh_v1(content: text, needles: [text], next_at: [i64], from: i64) -> [i64]:
+    """Advance each needle's cached next-occurrence index past `from`. -2 = not yet
+    searched, -1 = no further occurrence. Each needle is searched forward only, so
+    the total native search work is linear in the source."""
+    var out: [i64] = []
+    var i = 0
+    while i < next_at.len():
+        var at = next_at[i]
+        if at != -1 and at < from:
+            at = content.index_of(needles[i], from)
+        out = out.push(at)
         i = i + 1
-    n
+    out
 
-fn _driver_text_range_starts_with(content: text, start: i64, end: i64, prefix: text) -> bool:
-    """Allocation-free prefix check for one source-line range."""
-    if start + prefix.byte_len() > end:
-        return false
-    var i: i64 = 0
-    while i < prefix.byte_len():
-        if content.byte_at(start + i) != prefix.byte_at(i):
-            return false
+fn _driver_needles_min_v1(next_at: [i64]) -> i64:
+    """Smallest cached occurrence, or -1 when no needle occurs again."""
+    var best = -1
+    var i = 0
+    while i < next_at.len():
+        if next_at[i] >= 0 and (best < 0 or next_at[i] < best):
+            best = next_at[i]
         i = i + 1
-    true
+    best
 
-fn _driver_entry_import_line_needs_materialization(content: text, start: i64, end: i64, in_doc: bool, has_triple_quote: bool) -> bool:
-    """Whether an import-scan line needs the allocating comment/docstring path.
+fn _driver_scan_doc_and_comment_v1(raw_line: text, in_doc: bool) -> (text, i64, bool):
+    """Strip `#` comments outside docstrings and count triple-quote toggles in a
+    single left-to-right pass so an opening triple-quote followed by `#` or a
+    single-line docstring containing `#` cannot truncate a closing delimiter or
+    asymmetrically latch `in_doc`.
 
-    Most closure lines are ordinary declarations. Scan their bytes in place so
-    the fallback does not allocate a source-sized substring and trimmed copy for
-    every one. A triple quote anywhere keeps the full path: comments can hide a
-    quote, and only that path owns the established docstring semantics. The
-    caller finds triple quotes with a single forward text cursor instead of
-    rescanning every line byte-by-byte."""
-    if in_doc:
-        return true
-    if has_triple_quote:
-        return true
-    var first = start
-    while first < end:
-        val code = content.byte_at(first)
-        if code == 32 or code == 9 or code == 13:
-            first = first + 1
-            continue
-        break
-    if first >= end:
-        return false
-    # Defer non-ASCII-leading whitespace/text to trim(), retaining its existing
-    # Unicode behaviour without placing it on the ASCII source hot path.
-    if content.byte_at(first) > 127:
-        return true
-    (_driver_text_range_starts_with(content, first, end, "use ") or
-        _driver_text_range_starts_with(content, first, end, "pub use ") or
-        _driver_text_range_starts_with(content, first, end, "export use ") or
-        _driver_text_range_starts_with(content, first, end, "import ") or
-        _driver_text_range_starts_with(content, first, end, "from ") or
-        # `export a, b from M`: a re-export facade depends on M (see below).
-        _driver_text_range_starts_with(content, first, end, "export "))
+    Returns `(scan_line, quote_count, next_in_doc)`."""
+    val has_triple = _driver_text_index_of(raw_line, "\"\"\"") >= 0
+    if not in_doc and not has_triple:
+        val comment_at = _driver_text_index_of(raw_line, "#")
+        if comment_at >= 0:
+            return (raw_line[0:comment_at], 0, false)
+        return (raw_line, 0, false)
+    var cur_in_doc = in_doc
+    var quote_count: i64 = 0
+    var rest = raw_line
+    while rest != "":
+        val triple_at = _driver_text_index_of(rest, "\"\"\"")
+        if not cur_in_doc:
+            val hash_at = _driver_text_index_of(rest, "#")
+            if hash_at >= 0 and (triple_at < 0 or hash_at < triple_at):
+                if quote_count == 0:
+                    return (raw_line[0:hash_at], 0, false)
+                return ("", quote_count, false)
+            if triple_at < 0:
+                break
+            quote_count = quote_count + 1
+            cur_in_doc = true
+            rest = rest.substring(triple_at + 3)
+        else:
+            if triple_at < 0:
+                break
+            quote_count = quote_count + 1
+            cur_in_doc = false
+            rest = rest.substring(triple_at + 3)
+    if quote_count > 0 or in_doc:
+        return ("", quote_count, cur_in_doc)
+    (raw_line, 0, cur_in_doc)
 
 fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
     # Whole-content early-out, mirroring the `mod `/`export ` gate in
@@ -935,53 +956,35 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         return []
     var result: [text] = []
     var in_doc = false
+    # Bounded forward cursor: one native newline search per line, and one cached
+    # native search per candidate needle (docstring delimiter included) instead
+    # of a per-byte interpreted scan. A line none of the needles fall in cannot
+    # change `in_doc` or contribute a path and is rejected without allocating.
+    val needles = ["\"\"\"", "use ", "import ", "from ", "export "]
+    var next_at: [i64] = [-2, -2, -2, -2, -2]
+    var cand_at: i64 = -2
+    val content_bytes = content.byte_len()
+    val direct_slice = content_bytes == content.len() or _driver_substring_is_byte_based_v1()
+    var conv: [i64] = [0, 0]
     var line_start: i64 = 0
-    # Keep the next docstring delimiter in a forward-only runtime-text search.
-    # Formula sources have thousands of ordinary lines; doing a Simple-level
-    # triple-quote byte scan on every one made closure discovery quadratic in
-    # dispatch overhead even though only the delimiter-bearing lines need the
-    # established allocating/docstring path.
-    var next_triple_quote = _driver_triple_quote_byte_index_v1(content, 0)
-    # Char-policy runtimes only: incremental byte->char conversion cursor for
-    # line slicing (see _driver_substring_is_byte_based_v1). Threaded through
-    # the loop so each line costs O(line bytes), not O(file).
-    var conv_byte: i64 = 0
-    var conv_char: i64 = 0
-    while line_start < content.byte_len():
+    while line_start < content_bytes:
+        if cand_at != -1 and cand_at < line_start:
+            next_at = _driver_needles_refresh_v1(content, needles, next_at, line_start)
+            cand_at = _driver_needles_min_v1(next_at)
+        # No needle left: nothing further can be an import or change `in_doc`.
+        if cand_at == -1:
+            break
+        val line_end = _driver_line_end(content, line_start)
+        val candidate = cand_at < line_end
         val current_start = line_start
-        val line_end = _driver_line_end(content, current_start)
-        val has_triple_quote = next_triple_quote >= current_start and next_triple_quote < line_end
-        # Advance before every fast-path continue.
-        val materialize_line = _driver_entry_import_line_needs_materialization(
-            content, current_start, line_end, in_doc, has_triple_quote)
         line_start = line_end + 1
-        if has_triple_quote:
-            next_triple_quote = _driver_triple_quote_byte_index_v1(content, line_start)
-        # PERF: keep ordinary lines allocation-free. The predicate scans for a
-        # triple quote before rejecting so commented/docstring quote semantics
-        # remain on the established slow path.
-        if not materialize_line:
+        if not in_doc and not candidate:
             continue
-        var raw_line: text = ""
-        if _driver_substring_is_byte_based_v1():
-            raw_line = content.substring(current_start, line_end)
-        else:
-            conv_char = _driver_byte_to_char_advance_v1(content, conv_byte, conv_char, current_start)
-            val char_start = conv_char
-            conv_char = _driver_byte_to_char_advance_v1(content, current_start, conv_char, line_end)
-            conv_byte = line_end
-            raw_line = content.substring(char_start, conv_char)
-        var scan_line = raw_line
-        if not in_doc:
-            val comment_at = _driver_text_index_of(scan_line, "#")
-            if comment_at >= 0:
-                scan_line = scan_line[0:comment_at]
-        var quote_count = 0
-        if scan_line.contains("\"\"\""):
-            quote_count = scan_line.split("\"\"\"").len() - 1
+        val (raw_line, line_char_end) = _driver_line_slice_v1(content, current_start, line_end, direct_slice, conv)
+        conv = [line_end, line_char_end]
         val was_in_doc = in_doc
-        if quote_count % 2 == 1:
-            in_doc = not in_doc
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        in_doc = next_in_doc
         if was_in_doc or quote_count > 0:
             continue
 
@@ -1126,6 +1129,13 @@ pub fn _driver_entry_import_module_paths(content: text) -> [text]:
     _g_closure_n_imports = _g_closure_n_imports + 1
     out
 
+pub fn driver_entry_source_read_v1(path: text) -> Result<text, text>:
+    # Nullable IO erases open/read/close/decoding errors. Empty platform source
+    # files are valid, so only the typed error may abort source admission.
+    match file_read_result(path):
+        case Ok(content): Ok(content)
+        case Err(reason): Err("explicit source read failed path='{path}': {reason}")
+
 pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bool):
     """Read and scan one physical source at most once during build phase 1."""
     driver_closure_scan_phase_trace("cached_scan:start", path)
@@ -1154,7 +1164,14 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
             true)
     var content = ""
     driver_closure_scan_phase_trace("read:start", path)
-    content = if epoch_active: epoch_content else: file_read_nullable(path) ?? ""
+    if epoch_active:
+        content = epoch_content
+    else:
+        match driver_entry_source_read_v1(path):
+            case Ok(read_content): content = read_content
+            # Preserve the compatibility tuple API, but never publish a failed
+            # read as a successful empty scan or keep building a partial graph.
+            case Err(read_error): panic(read_error)
     if _g_spec_prelude_entry_key != "" and key == _g_spec_prelude_entry_key:
         content = driver_spec_prelude_source(content)
     _g_entry_scan_read_count = _g_entry_scan_read_count + 1
@@ -1213,28 +1230,6 @@ fn _driver_entry_sibling_path(line: text) -> text:
             return "." + parts[0]
     ""
 
-fn _driver_entry_sibling_line_needs_materialization(content: text, start: i64, end: i64,
-        in_doc: bool, has_triple_quote: bool, generated_owner: text) -> bool:
-    # Ordinary declarations cannot affect the sibling walk. Keep them on the
-    # allocation-free path used by the import scanner above; only stateful
-    # generated-owner lines, docstrings, and candidate declarations need text.
-    if in_doc or has_triple_quote or generated_owner != "":
-        return true
-    var first = start
-    while first < end:
-        val code = content.byte_at(first)
-        if code == 32 or code == 9 or code == 13:
-            first = first + 1
-            continue
-        break
-    if first >= end:
-        return false
-    if content.byte_at(first) > 127:
-        return true
-    (_driver_text_range_starts_with(content, first, end, "mod ") or
-        _driver_text_range_starts_with(content, first, end, "export ") or
-        _driver_text_range_starts_with(content, first, end, "# Re-exported from "))
-
 pub fn _driver_entry_sibling_module_paths(content: text) -> [text]:
     """Relative sibling paths from top-level `mod` and `export member.*`
     declarations, and from generated facade export-origin comments. A frozen
@@ -1244,43 +1239,35 @@ pub fn _driver_entry_sibling_module_paths(content: text) -> [text]:
     var result: [text] = []
     var in_doc = false
     var generated_owner = ""
+    # Bounded forward cursor: one native newline search per line, and one cached
+    # native search per candidate needle (docstring delimiter included) instead
+    # of a per-byte interpreted scan. A line none of the needles fall in cannot
+    # change `in_doc`/`generated_owner` and is rejected without allocating.
+    val needles = ["\"\"\"", "mod ", "export ", "Re-exported from"]
+    var next_at: [i64] = [-2, -2, -2, -2]
+    var cand_at: i64 = -2
+    val content_bytes = content.byte_len()
+    val direct_slice = content_bytes == content.len() or _driver_substring_is_byte_based_v1()
+    var conv: [i64] = [0, 0]
     var line_start: i64 = 0
-    # Char-policy runtimes only: incremental byte->char conversion cursor for
-    # line slicing (see _driver_substring_is_byte_based_v1).
-    var next_triple_quote = _driver_triple_quote_byte_index_v1(content, 0)
-    var conv_byte: i64 = 0
-    var conv_char: i64 = 0
-    while line_start < content.byte_len():
+    while line_start < content_bytes:
+        if cand_at != -1 and cand_at < line_start:
+            next_at = _driver_needles_refresh_v1(content, needles, next_at, line_start)
+            cand_at = _driver_needles_min_v1(next_at)
+        # No needle left: nothing further can be a sibling or change `in_doc`.
+        if cand_at == -1:
+            break
+        val line_end = _driver_line_end(content, line_start)
+        val candidate = cand_at < line_end
         val current_start = line_start
-        val line_end = _driver_line_end(content, current_start)
-        val has_triple_quote = next_triple_quote >= current_start and next_triple_quote < line_end
-        val materialize_line = _driver_entry_sibling_line_needs_materialization(
-            content, current_start, line_end, in_doc, has_triple_quote, generated_owner)
         line_start = line_end + 1
-        if has_triple_quote:
-            next_triple_quote = _driver_triple_quote_byte_index_v1(content, line_start)
-        if not materialize_line:
+        if not in_doc and generated_owner == "" and not candidate:
             continue
-        var raw_line: text = ""
-        if _driver_substring_is_byte_based_v1():
-            raw_line = content.substring(current_start, line_end)
-        else:
-            conv_char = _driver_byte_to_char_advance_v1(content, conv_byte, conv_char, current_start)
-            val char_start = conv_char
-            conv_char = _driver_byte_to_char_advance_v1(content, current_start, conv_char, line_end)
-            conv_byte = line_end
-            raw_line = content.substring(char_start, conv_char)
-        var scan_line = raw_line
-        if not in_doc:
-            val comment_at = _driver_text_index_of(scan_line, "#")
-            if comment_at >= 0:
-                scan_line = scan_line[0:comment_at]
-        var quote_count = 0
-        if scan_line.contains("\"\"\""):
-            quote_count = scan_line.split("\"\"\"").len() - 1
+        val (raw_line, line_char_end) = _driver_line_slice_v1(content, current_start, line_end, direct_slice, conv)
+        conv = [line_end, line_char_end]
         val was_in_doc = in_doc
-        if quote_count % 2 == 1:
-            in_doc = not in_doc
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        in_doc = next_in_doc
         if was_in_doc or quote_count > 0:
             generated_owner = ""
             continue
@@ -1369,7 +1356,6 @@ pub fn driver_entry_resolver_index_prepare_v1(snapshot_root: text, snapshot_id: 
     if complete.len() == 0 or complete.len() > 100000:
         return Err("ENTRY_RESOLVER_INDEX_INVENTORY_LIMIT")
     var files: Dict<text, text> = {}
-    var seen_paths: Dict<text, bool> = {}
     var total_bytes: i64 = 0
     for path, digest in complete:
         total_bytes = total_bytes + path.byte_len() + digest.byte_len()
@@ -1382,9 +1368,8 @@ pub fn driver_entry_resolver_index_prepare_v1(snapshot_root: text, snapshot_id: 
             return Err("ENTRY_RESOLVER_INDEX_PATH_INVALID: " + path)
         if not builder_digest_valid_v1(digest):
             return Err("ENTRY_RESOLVER_INDEX_DIGEST_INVALID: " + path)
-        if seen_paths.contains_key(normalized):
-            return Err("ENTRY_RESOLVER_INDEX_PATH_ALIAS: " + path)
-        seen_paths[normalized] = true
+        # Validation preserves the exact input spelling, so the input dictionary
+        # already guarantees uniqueness for every accepted path.
         if normalized.ends_with(".spl"):
             files[normalized] = digest
     if files.len() == 0: return Err("ENTRY_RESOLVER_INDEX_NO_SOURCE_FILES")
@@ -2275,10 +2260,33 @@ pub fn driver_resolve_closure_import_v1(
         match tldr_closure_walk_check_v1(true, "driver_resolve_closure_import_v1"):
             case Err(msg): panic(msg)
             case Ok(_): pass
-    driver_closure_file_from_selection_v1(
+    val resolved = driver_closure_file_from_selection_v1(
         _driver_resolve_source_root_entry_import_from_v1(
             module_path, source_roots, importer_dir),
         module_path, importer_dir)
+    if driver_closure_attribution_ledger_active_v1():
+        match resolved:
+            case SourceRootResolutionV1.Found(path):
+                driver_closure_attribution_ledger_record_resolved_v1(
+                    importer_dir, path, module_path,
+                    ClosureAttributionReasonKindV1.ResolvedImport)
+            case SourceRootResolutionV1.Missing:
+                driver_closure_attribution_ledger_record_resolved_v1(
+                    importer_dir, "", module_path,
+                    ClosureAttributionReasonKindV1.ConservativeUnresolved)
+            case SourceRootResolutionV1.Ambiguous(_):
+                pass
+    resolved
+
+pub fn driver_closure_attribution_opt_in_begin_v1(
+    entry: text, composition_id: text, profile: text, host: text
+) -> ClosureAttributionActivationV1:
+    """Activate opt-in closure attribution when SIMPLE_CLOSURE_ATTRIBUTION=1."""
+    driver_closure_attribution_ledger_begin_v1(entry, composition_id, profile, host)
+
+pub fn driver_closure_attribution_opt_in_finish_sdn_v1() -> text:
+    """Drain any active opt-in closure attribution ledger as SDN ("" when disabled)."""
+    driver_closure_attribution_ledger_take_sdn_v1()
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_file_natively_owns_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_file_natively_owns_v1(path: text, module_name: text) -> bool:
@@ -2317,7 +2325,7 @@ fn _driver_file_natively_owns_v1(path: text, module_name: text) -> bool:
     # owning scratch; these process-retained values must outlive this lookup.
     val (content, _, _, _) = _driver_cached_entry_source_scan(path)
     if content == "":
-        eprint("[explicit-source] empty content path={path}")
+        # A successfully read zero-byte platform source owns no declarations.
         return false
     val _platform = host_is_windows_host()
     if transient_array_scope_state_v1() != 0:
@@ -2554,7 +2562,7 @@ pub fn _driver_collect_explicit_compiler_source(p: text) -> [SourceFile]:
         return []
     val (content, _, _, _) = _driver_cached_entry_source_scan(p)
     if content == "":
-        eprint("[explicit-source] empty content path={p}")
+        # Empty source was read successfully; read failures abort above.
         return []
     val aliases = _driver_module_aliases_with_closure(
         p, content, _driver_module_name_from_path(p), true)

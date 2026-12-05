@@ -1,3 +1,5 @@
+use compiler.common.data.collection_site_select_v1.{collection_site_selected_count_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS}
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_text_bool_open_v1, site_alt_text_text_open_v1, site_alt_text_text_get_v1}
 use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2, DirectoryAspectObjectV2}
 use compiler.common.cache_contract.directory_macro_projection_v2.{DirectoryMacroProjectionV2}
 use compiler.frontend.cache_artifact.macro_category_projection_v2.{MacroCategoryDraftV2}
@@ -15,7 +17,8 @@ use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenc
 # compiler graph.
 
 export use compiler.common.driver_core_types.*
-use compiler.common.driver_compile_options.{CompileOptions, compileoptions_normalize_mir_optimization}
+use compiler.common.driver_compile_options.{CompileOptions, TargetBuildProfileV1, compileoptions_normalize_mir_optimization}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.common.assurance.representation_context_v1.{RepresentationSourceContextV1, representation_contexts_identity_v1}
 use compiler.driver.native_aot_artifacts.{native_aot_object_path_v1}
 use compiler.driver.cache.native_object_source_key_v1.{native_object_source_key_v1}
@@ -26,11 +29,8 @@ use compiler.driver.cache.native_module_witness_facts.{NativeModuleCacheFactSetV
 use compiler.hir.hir.*
 use compiler.semantics.param_effects.ownership_source_authority.{OwnershipSourceAuthorityV1}
 use std.env.{env_get}
-use std.nogc_sync_mut.sffi.transient.{
-    transient_scope_begin, transient_scope_pause, transient_scope_end,
-    transient_promote}
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
-use compiler.driver.driver_xray_policy.{xray_policy_resolve, xray_observer_request_error_for_build, driver_target_profile_identity_v1, xray_startup_consumer_request_error_v1}
+use compiler.driver.driver_xray_policy.{xray_policy_resolve, spy_mode_resolve_v1, xray_observer_request_error_for_build, driver_target_profile_identity_v1, xray_startup_consumer_request_error_v1}
 use compiler.driver.session.build_session.{BuildSession, build_session_inactive}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.kernel_image_digest_v1.{
@@ -47,7 +47,6 @@ use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner}
 use compiler.hir.archive.tldr_function_header_v1.{AdmittedTldrFunctionImportV1}
 use compiler.driver.driver_native_objectless_proof.{driver_native_parser_impls_are_enum_templates_v1, driver_native_parser_classes_are_metadata_only_v1}
-use compiler.frontend.treesitter.*
 use compiler.common.config.*
 use compiler.common.config.{CompilerConfig}
 use compiler.backend.backend_port.{BackendPort}
@@ -61,7 +60,6 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.backend.sdn.{SdnBackendImpl}
 use compiler.common.attributes.{VhdlHardwareMetadataFlatRow}
 use compiler.common.di.{DiContainer}
-use compiler.common.compiler_services.{CompilerServices, create_default_services}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
 use compiler.common.api_signature_facts_v1.{ApiSignatureFactsV1}
@@ -161,6 +159,14 @@ fn driver_native_parsed_objectless_proof_valid_v1(proof: text, module_name: text
     expected != "" and proof == expected and mir.name == module_name and
         mir.functions.len() == 0 and mir.statics.len() == 0 and mir.constants.len() == 0
 
+# The objectless proof stored for `module_name`, read from the builtin Dict or
+# from the config-selected alternative map; None when no proof is stored.
+fn driver_native_parsed_objectless_proof_stored_v1(ctx: CompileContext, module_name: text) -> text?:
+    val alt = ctx.native_parsed_objectless_proofs_alt
+    if alt >= 0: return site_alt_text_text_get_v1(alt, module_name)
+    if not ctx.native_parsed_objectless_proofs.has(module_name): return None
+    Some(ctx.native_parsed_objectless_proofs[module_name])
+
 class FrozenNativeModuleCapsuleV1:
     ok: bool
     module_name: text
@@ -191,12 +197,15 @@ class FrozenNativeModuleCapsuleV1:
     fn expected_identity() -> text:
         "native-capsule-v1|{storage_identity_text_v1(self.module_name)}|{storage_identity_text_v1(self.mir_identity)}|{storage_identity_text_v1(self.storage_snapshot.module_identity)}|{storage_identity_text_v1(native_object_source_key_v1(self.cache_source))}|{storage_identity_text_v1(self.source_identity)}|{storage_identity_text_v1(self.module_witness)}|{storage_identity_text_v1(self.module_witness_reason)}|{storage_identity_text_v1(self.backend_name)}|{storage_identity_text_v1(self.provider_receipt_hash)}|{storage_identity_text_v1(self.target)}|{storage_identity_text_v1(self.target_cpu)}|{self.opt_level}|{self.is_release}|{storage_identity_text_v1(self.object_path)}"
 
-    fn identity_valid() -> bool:
+    fn metadata_identity_valid() -> bool:
         self.ok and self.mir_identity != ""
-            and self.mir_identity == native_capsule_mir_identity_v1(self.mir_module)
             and (self.cache_source == "" or self.source_identity != "")
             and self.storage_snapshot.identity_valid()
             and self.capsule_identity == self.expected_identity()
+
+    fn identity_valid() -> bool:
+        self.metadata_identity_valid()
+            and self.mir_identity == native_capsule_mir_identity_v1(self.mir_module)
 
     fn provider_receipt_valid(expected_hash: text) -> bool:
         "" != expected_hash and self.identity_valid()
@@ -282,16 +291,7 @@ fn frozen_storage_site_identity_v1(site: MirStorageViewSiteBindingV1,
     var field_rows: [text] = []
     for field in view.fields:
         field_rows.push("{field.field_id},{field.logical_offset},{field.field_size},{field.column_offset}")
-    var i = 0
-    while i < field_rows.len():
-        var j = i + 1
-        while j < field_rows.len():
-            if field_rows[j] < field_rows[i]:
-                val temporary = field_rows[i]
-                field_rows[i] = field_rows[j]
-                field_rows[j] = temporary
-            j = j + 1
-        i = i + 1
+    field_rows = canonical_identity_sort_texts(field_rows)
     val fields_identity = field_rows.join(":")
     "{site.function_symbol_id}|{site.base_local_id}|{site.index_bounds_proven}|{view.logical_type_id}|{view.revision}|{view.element_count}|{view.allocation_byte_len}|{view.logical_stride}|{view.address_observed}|{plan.contract_version}|{storage_layout_kind_to_u8(plan.layout)}|{plan.block_width}|{plan.alignment}|{plan.abi_pinned}|{storage_conversion_policy_to_u8(plan.conversion)}|{storage_identity_text_v1(plan.policy_hash)}|{storage_identity_text_v1(plan.decision_reason)}|{storage_identity_text_v1(fields_identity)}|{storage_identity_text_v1(evidence.allocation_identity)}|{storage_identity_text_v1(evidence.allocation_provenance)}|{storage_identity_text_v1(evidence.source_revision)}|{evidence.producer_contract_version}|{storage_identity_text_v1(evidence.producer_pattern)}|{storage_identity_text_v1(evidence.bounds_proof_kind)}|{evidence.produced_projection_count}"
 
@@ -305,23 +305,14 @@ fn frozen_storage_module_identity_v1(
     while index < sites.len():
         val site = sites[index]
         val row = evidence[index]
+        val site_id = frozen_storage_site_identity_v1(site, row)
         if site.function_symbol_id != row.site.function_symbol_id
             or site.base_local_id != row.site.base_local_id
-            or frozen_storage_site_identity_v1(site, row) !=
-                frozen_storage_site_identity_v1(row.site, row):
+            or site_id != frozen_storage_site_identity_v1(row.site, row):
             return "invalid"
-        rows.push(frozen_storage_site_identity_v1(site, row))
+        rows.push(site_id)
         index = index + 1
-    var i = 0
-    while i < rows.len():
-        var j = i + 1
-        while j < rows.len():
-            if rows[j] < rows[i]:
-                val temporary = rows[i]
-                rows[i] = rows[j]
-                rows[j] = temporary
-            j = j + 1
-        i = i + 1
+    rows = canonical_identity_sort_texts(rows)
     val joined = rows.join(";")
     "storage-module-v1|{storage_identity_text_v1(module_name)}|{storage_identity_text_v1(joined)}"
 
@@ -409,7 +400,7 @@ class CompileContext:
     config: Dict<text, text>  # Using dict instead of Config to avoid interpreter issues
     backend: BackendPort       # Typed port: visible contract, replaces extensions.resolve("Backend")
     extensions: DiContainer    # Dynamic extension point for plugins (Feature 5)
-    logger: BootLogger
+    logger: Logger
     sources: [SourceFile]
     # Scalar owner projection of sources. Native value-record lowering can
     # invalidate SourceFile field handles across transient parser scopes; these
@@ -438,7 +429,11 @@ class CompileContext:
     source_module_names_owner: [text]
     native_sources_fingerprint: text
     native_parsed_classifications: Dict<text, bool>
+    # Handles of the config-selected alternative maps (collection_site_alt_v1);
+    # -1 = not selected, the Dict beside it is the store. Default off.
+    native_parsed_classifications_alt: i64 = -1
     native_parsed_objectless_proofs: Dict<text, text>
+    native_parsed_objectless_proofs_alt: i64 = -1
     # Compact phase-1 source facts and phase-2 routed inputs survive eviction.
     # Raw body/surface owners are still released at their existing boundary.
     native_source_interface_index_v1: NativeSourceInterfaceIndexV1? = None
@@ -635,9 +630,18 @@ class CompileContext:
         match driver_target_profile_identity_v1(normalized_options):
             case Ok(identity): config["target_profile_identity_v1"] = identity
             case Err(reason): config["xray_config_error"] = reason
-        # XRay static switch: the single resolution point (driver_xray_policy).
+        # XRay / Spy static switch: the single resolution point (driver_xray_policy).
         # Off never writes a key, so the default config is unchanged.
-        if normalized_options.xray_enabled:
+        if normalized_options.spy_mode != "" and normalized_options.spy_mode != "off":
+            val spy_profile = if normalized_options.release: TargetBuildProfileV1.Release else: TargetBuildProfileV1.Development
+            match spy_mode_resolve_v1(normalized_options.spy_mode, selected_mode_text, normalized_options.backend, spy_profile, normalized_options.output_format.to_text()):
+                case Ok(policy):
+                    if policy.enabled:
+                        config["xray"] = "on"
+                        config["spy_mode"] = normalized_options.spy_mode
+                case Err(reason):
+                    config["xray_config_error"] = reason
+        elif normalized_options.xray_enabled:
             match xray_policy_resolve(true, selected_mode_text, normalized_options.backend, normalized_options.release, normalized_options.output_format.to_text()):
                 case Ok(_): config["xray"] = "on"
                 case Err(reason): config["xray_config_error"] = reason
@@ -699,9 +703,9 @@ class CompileContext:
 
         # Setup logger from env var (SIMPLE_LOG=debug|trace|info|warn|error)
         val logger = if normalized_options.verbose:
-            BootLogger(level: 10)  # verbose flag forces debug level
+            Logger(level: 10)  # verbose flag forces debug level
         else:
-            BootLogger.from_env()
+            Logger.from_env()
 
         CompileContext(
             session: build_session_inactive(),
@@ -730,7 +734,9 @@ class CompileContext:
             source_module_names_owner: [],
             native_sources_fingerprint: "",
             native_parsed_classifications: {},
+            native_parsed_classifications_alt: if collection_site_selected_count_v1() == 0: -1 else: site_alt_text_bool_open_v1(COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS),
             native_parsed_objectless_proofs: {},
+            native_parsed_objectless_proofs_alt: if collection_site_selected_count_v1() == 0: -1 else: site_alt_text_text_open_v1(COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS),
             modules: {},
             module_surfaces: None,
             hir_modules: {},
@@ -932,30 +938,12 @@ class CompileContext:
             var field_rows: [text] = []
             for field in view.fields:
                 field_rows.push("{field.field_id},{field.logical_offset},{field.field_size},{field.column_offset}")
-            var field_i = 0
-            while field_i < field_rows.len():
-                var field_j = field_i + 1
-                while field_j < field_rows.len():
-                    if field_rows[field_j] < field_rows[field_i]:
-                        val field_tmp = field_rows[field_i]
-                        field_rows[field_i] = field_rows[field_j]
-                        field_rows[field_j] = field_tmp
-                    field_j = field_j + 1
-                field_i = field_i + 1
+            field_rows = canonical_identity_sort_texts(field_rows)
             val fields = field_rows.join(":")
             rows.push("{storage_identity_text_v1(self.storage_binding_module_names[index])}|{site.function_symbol_id}|{site.base_local_id}|{site.index_bounds_proven}|{view.logical_type_id}|{view.revision}|{view.element_count}|{view.allocation_byte_len}|{view.logical_stride}|{view.address_observed}|{plan.contract_version}|{storage_layout_kind_to_u8(plan.layout)}|{plan.block_width}|{plan.alignment}|{plan.abi_pinned}|{storage_conversion_policy_to_u8(plan.conversion)}|{storage_identity_text_v1(plan.policy_hash)}|{storage_identity_text_v1(plan.decision_reason)}|{storage_identity_text_v1(fields)}")
             index = index + 1
         # Registration order is not semantic. Keep the cache identity stable.
-        var i = 0
-        while i < rows.len():
-            var j = i + 1
-            while j < rows.len():
-                if rows[j] < rows[i]:
-                    val tmp = rows[i]
-                    rows[i] = rows[j]
-                    rows[j] = tmp
-                j = j + 1
-            i = i + 1
+        rows = canonical_identity_sort_texts(rows)
         rows.join(";")
 
     fn storage_live_evidence_identity() -> text:
@@ -966,16 +954,7 @@ class CompileContext:
             val evidence = self.storage_view_evidence_rows[index]
             rows.push("{storage_identity_text_v1(self.storage_evidence_module_names[index])}|{evidence.site.function_symbol_id}|{evidence.site.base_local_id}|{storage_identity_text_v1(evidence.allocation_identity)}|{storage_identity_text_v1(evidence.allocation_provenance)}|{storage_identity_text_v1(evidence.source_revision)}|{evidence.producer_contract_version}|{storage_identity_text_v1(evidence.producer_pattern)}|{storage_identity_text_v1(evidence.bounds_proof_kind)}|{evidence.produced_projection_count}")
             index = index + 1
-        var i = 0
-        while i < rows.len():
-            var j = i + 1
-            while j < rows.len():
-                if rows[j] < rows[i]:
-                    val tmp = rows[i]
-                    rows[i] = rows[j]
-                    rows[j] = tmp
-                j = j + 1
-            i = i + 1
+        rows = canonical_identity_sort_texts(rows)
         rows.join(";")
 
     fn storage_binding_identity() -> text:
@@ -1132,11 +1111,12 @@ class CompileContext:
         var scheduled_on_path = 0
         var matched_self = false
         var expected_sha = ""
+        val empty_sha = sha256_text("")
         var i = 0
         while i < self.source_module_names_owner.len():
             if self.source_paths_owner[i] == candidate_path:
                 val row_sha = self.source_identities_owner[i]
-                if row_sha == "" or row_sha == sha256_text(""):
+                if row_sha == "" or row_sha == empty_sha:
                     return false
                 if expected_sha == "":
                     expected_sha = row_sha
@@ -1215,6 +1195,7 @@ class CompileContext:
         var owner_alias_hashes_consistent = true
         var owner_path = ""
         var owner_identity = ""
+        val empty_sha = sha256_text("")
         if owners_aligned:
             var index = 0
             while index < self.source_module_names_owner.len():
@@ -1230,7 +1211,7 @@ class CompileContext:
                     owner_path_matches = owner_path_matches + 1
                     val alias_identity = self.source_identities_owner[index]
                     if alias_identity == "" or
-                            alias_identity == sha256_text("") or
+                            alias_identity == empty_sha or
                             alias_identity != owner_identity:
                         owner_alias_hashes_consistent = false
                 index = index + 1
@@ -1241,7 +1222,7 @@ class CompileContext:
                 path_uniquely_selected and owner_module_matches == 1 and
                 owner_path == cache_source and owner_path_matches >= 1 and
                 owner_alias_hashes_consistent and
-                owner_identity != "" and owner_identity != sha256_text(""):
+                owner_identity != "" and owner_identity != empty_sha:
             # Full-inventory rows (and streaming-surface retained alias rows) may
             # alias this physical path only when the frozen lowering schedule
             # uniquely selects one module for it and all alias rows agree on SHA.
@@ -1253,7 +1234,8 @@ class CompileContext:
         target: text, target_cpu: text, opt_level: i64, is_release: bool,
         provider_receipt_hash: text = "",
         module_witnesses: {text: text} = {},
-        module_witness_reasons: {text: text} = {}
+        module_witness_reasons: {text: text} = {},
+        precomputed_mir_identities: {text: text} = {}
     ) -> FrozenNativeModuleCapsuleBatchV1:
         if not self.storage_registry_frozen
             or not self.frozen_storage_registry_well_formed():
@@ -1262,6 +1244,21 @@ class CompileContext:
                 capsule_index: {}, reason: "storage-registry-not-frozen")
         var capsules: [FrozenNativeModuleCapsuleV1] = []
         var capsule_index: {text: i64} = {}
+        var fast_mod_src_idx: {text: i64} = {}
+        var fast_mod_src_cnt: {text: i64} = {}
+        var fast_path_cnt: {text: i64} = {}
+        val use_fast_source_map = module_names.len() > 1
+        if use_fast_source_map:
+            var si = 0
+            while si < self.sources.len():
+                val src = self.sources[si]
+                fast_mod_src_idx[src.module_name] = si
+                val mc = if fast_mod_src_cnt.contains_key(src.module_name): fast_mod_src_cnt[src.module_name] else: 0
+                fast_mod_src_cnt[src.module_name] = mc + 1
+                if src.path != "":
+                    val pc = if fast_path_cnt.contains_key(src.path): fast_path_cnt[src.path] else: 0
+                    fast_path_cnt[src.path] = pc + 1
+                si = si + 1
         var index = 0
         while index < module_names.len():
             val module_name = module_names[index]
@@ -1298,8 +1295,19 @@ class CompileContext:
                 return FrozenNativeModuleCapsuleBatchV1(ok: false,
                     registry_identity: self.storage_binding_identity(), capsules: [],
                     capsule_index: {}, reason: "capsule-mir-module-name-mismatch")
-            val cache_source = self.frozen_native_cache_source_v1(module_name)
-            val source_identity = self.frozen_native_cache_source_identity_v1(module_name)
+            var cache_source = ""
+            var source_identity = ""
+            var fast_resolved = false
+            if use_fast_source_map and fast_mod_src_cnt.contains_key(module_name) and fast_mod_src_cnt[module_name] == 1:
+                val fidx = fast_mod_src_idx[module_name]
+                val fsrc = self.sources[fidx]
+                if fsrc.path != "" and fast_path_cnt.contains_key(fsrc.path) and fast_path_cnt[fsrc.path] == 1 and fsrc.content != "":
+                    cache_source = fsrc.path
+                    source_identity = sha256_text(fsrc.content)
+                    fast_resolved = true
+            if not fast_resolved:
+                cache_source = self.frozen_native_cache_source_v1(module_name)
+                source_identity = self.frozen_native_cache_source_identity_v1(module_name)
             val module_witness = if module_witnesses.contains_key(module_name):
                 module_witnesses[module_name]
             else:
@@ -1309,7 +1317,10 @@ class CompileContext:
             else:
                 "missing-witness-facts"
             val object_path = native_aot_object_path_v1(object_base, module_name)
-            val mir_identity = native_capsule_mir_identity_v1(module)
+            val has_precomputed_mir = (not (module_name == self.bootstrap_entry_mir_name and self.bootstrap_entry_mir.?)
+                and precomputed_mir_identities.contains_key(module_name))
+            val precomputed_mir = if has_precomputed_mir: precomputed_mir_identities[module_name] else: ""
+            val mir_identity = if precomputed_mir.len() == 64: precomputed_mir else: native_capsule_mir_identity_v1(module)
             if mir_identity == "":
                 return FrozenNativeModuleCapsuleBatchV1(ok: false,
                     registry_identity: self.storage_binding_identity(), capsules: [],
@@ -1633,7 +1644,7 @@ fn compute_options_hash(opts: CompileOptions) -> CompileOptionsHash:
     val normalized = compileoptions_normalize_mir_optimization(opts)
     val opt_level = compileoptions_effective_mir_opt_level(normalized)
     val target_identity = driver_target_profile_identity_v1(normalized).unwrap_or("invalid-target-profile-v1")
-    compile_options_hash_compute(normalized.backend, opt_level, normalized.release, normalized.debug_info, normalized.gc_off, normalized.profile, normalized.allowed_families, normalized.native_libraries, normalized.native_library_paths, normalized.native_linker_flags, normalized.collection_policy, normalized.collection_memory_budget_bytes, normalized.native_target, representation_contexts_identity_v1(normalized.representation_sources), normalized.library_mode, normalized.xray_enabled, target_identity)
+    compile_options_hash_compute(normalized.backend, opt_level, normalized.release, normalized.debug_info, normalized.gc_off, normalized.profile, normalized.allowed_families, normalized.native_libraries, normalized.native_library_paths, normalized.native_linker_flags, normalized.collection_policy, normalized.collection_memory_budget_bytes, normalized.native_target, representation_contexts_identity_v1(normalized.representation_sources), normalized.library_mode, normalized.xray_enabled, target_identity, "off", normalized.lto_mode, normalized.spy_mode, normalized.debug_info_level, normalized.debug_storage, normalized.linker_choice)
 
 # ============================================================================
 # Exports

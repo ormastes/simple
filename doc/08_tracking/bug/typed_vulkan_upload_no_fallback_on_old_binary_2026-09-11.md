@@ -104,3 +104,17 @@ way. Filing a general-purpose extern-availability probe is future work, not
 done here (`.claude/rules/commands.md`'s "NEVER over-engineer" applies -- this
 fix is scoped to the one regressed call site).
 
+
+## 2026-11-30 — font, image and readback defaults flipped to the typed/native lanes
+
+The opt-in no longer protected any binary: `_draw_shadow_rect_device` and
+`draw_gradient_layer_device` (`backend_vulkan.spl`) already called
+`vulkan_sffi_copy_to_buffer_u32` unconditionally on the default path, and the
+deployed interim seed (`f43f68c218e`) registers both `rt_vulkan_copy_to_buffer_u32`
+and `rt_vulkan_readback_u32_array`. The FONT and IMAGE uploads and the bulk
+READBACK are now on by default. The opt-outs are `SIMPLE_VK_FONT_UPLOAD=bytes`,
+`SIMPLE_VK_IMAGE_UPLOAD=bytes` and `SIMPLE_VK_READBACK=loop`. The RECT upload
+stays opt-in. The reasons and measurements are in the PR "perf(engine2d/vulkan):
+default the typed u32 font-atlas and image uploads" and in
+`test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_typed_upload_default_spec.spl`.
+Frames are byte-identical on web_catalog/html.html at 900x760.

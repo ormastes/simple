@@ -1,0 +1,84 @@
+# Shared parse fixture for the node-attribute specs that apply attribute
+# stores to the real compiler AST pool (ast_attr_apply_spec,
+# ast_attr_apply_sdn_spec, ast_attr_op_counters_spec).
+#
+# Two fingerprints, for two different questions:
+# - parse_fingerprint(): everything a node carries, including its raw span
+#   id. Use it for on/off parity inside one process: the same parse with a
+#   store on and off must match exactly, span ids included.
+# - parse_shape_fingerprint(): the same fields, but each span is hashed by its
+#   CONTENT (start, end, line, col) instead of its span-pool index. Use it for
+#   the pinned baseline. Span ids are positions in a shared pool, so a parser
+#   change that gives a statement its own span (commit 74b5b113e13 did this for
+#   `for` and `loop`) renumbers every later expression span without changing
+#   any expression. The pinned value must not move for that.
+
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.core.types.{reset_all_pools, span_start, span_end, span_line, span_col, span_is_valid}
+use compiler.core.parser.{parser_init_with_path}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.core.ast.{expr_count, expr_get_tag, expr_get_span, expr_get_int, expr_get_left, expr_get_right, expr_get_extra, expr_get_args, expr_get_str}
+
+val AST_ATTR_FIXED_INPUT = "src/compiler/00.common/data/data_schema_resolver.spl"
+
+# Shape fingerprint of the off-mode parse of AST_ATTR_FIXED_INPUT.
+# oracle: updated after Wave 2 commit 9c737230e49 modified
+# src/compiler/00.common/data/data_schema_resolver.spl (previously 423636374 on
+# 2c966eb8e79). It does not depend on span-pool numbering and moves only when
+# AST_ATTR_FIXED_INPUT or expression shape fields change.
+val AST_ATTR_BASELINE_SHAPE_FINGERPRINT = 995014071
+
+fn fp_mix(h: i64, v: i64) -> i64:
+    (h * 31 + v) % 1000000007
+
+fn fp_node_fields(h0: i64, i: i64) -> i64:
+    var h = fp_mix(h0, expr_get_tag(i))
+    h = fp_mix(h, expr_get_int(i))
+    h = fp_mix(h, expr_get_left(i))
+    h = fp_mix(h, expr_get_right(i))
+    h = fp_mix(h, expr_get_extra(i) + 2)
+    h = fp_mix(h, expr_get_args(i).len())
+    fp_mix(h, expr_get_str(i).len())
+
+fn parse_fingerprint() -> i64:
+    """All node fields plus the raw span id; for in-process on/off parity."""
+    var h = 7
+    var i = 0
+    val n = expr_count()
+    while i < n:
+        h = fp_mix(fp_node_fields(h, i), expr_get_span(i))
+        i = i + 1
+    h
+
+fn parse_shape_fingerprint() -> i64:
+    """All node fields plus span content, not span-pool index; for the pin."""
+    var h = 7
+    var i = 0
+    val n = expr_count()
+    while i < n:
+        h = fp_node_fields(h, i)
+        val span = expr_get_span(i)
+        if span_is_valid(span):
+            h = fp_mix(h, span_start(span))
+            h = fp_mix(h, span_end(span))
+            h = fp_mix(h, span_line(span))
+            h = fp_mix(h, span_col(span))
+        else:
+            h = fp_mix(h, -1)
+        i = i + 1
+    h
+
+fn parse_fixed_input():
+    reset_all_pools()
+    parser_init_with_path(file_read(AST_ATTR_FIXED_INPUT), AST_ATTR_FIXED_INPUT)
+    parse_module_body()
+
+fn parse_fixed_with(config: text) -> i64:
+    """Parse AST_ATTR_FIXED_INPUT under SIMPLE_NODE_ATTR=config; return parse_fingerprint."""
+    env_set("SIMPLE_NODE_ATTR", config)
+    parse_fixed_input()
+    parse_fingerprint()
+
+export AST_ATTR_FIXED_INPUT, AST_ATTR_BASELINE_SHAPE_FINGERPRINT
+export parse_fingerprint, parse_shape_fingerprint, parse_fixed_input, parse_fixed_with

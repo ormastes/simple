@@ -1,0 +1,151 @@
+# Explicit deterministic RFC1952/RFC1951 adaptive fixed-Huffman streaming profile.
+# Independent bounded LZ77 blocks; the original stored and buffered profiles are unchanged.
+# The caller owns every returned chunk and writes it exactly once to a private
+# sink; sink failures abandon this encoder. No callback or payload-wide buffer.
+use std.nogc_sync_mut.compression.gzip.header.{gzip_header_create, gzip_footer_create}
+use std.nogc_sync_mut.compression.gzip.lz77.{lz77_compress_bytes}
+use std.nogc_sync_mut.compression.gzip.deflate.{deflate_block_fixed_sync_flush}
+use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
+
+pub enum GzipFixedEncodeErrorV1:
+    InvalidLimits
+    NotStarted
+    AlreadyStarted
+    AlreadyFinished
+    Failed
+    ChunkLimit
+    InputLimit
+    OutputLimit
+
+pub enum GzipFixedEncodePhaseV1:
+    Initial
+    Encoding
+    Finished
+    Failed
+
+# reason: operator byte ceilings are explicit binary codec resource budgets.
+@allow(primitive_api)
+pub struct GzipFixedEncodeLimitsV1:
+    max_input_bytes: i64
+    max_output_bytes: i64
+    max_chunk_bytes: i64
+
+# reason: exact gzip wire and source byte counters form an encoding receipt.
+@allow(primitive_api)
+pub struct GzipFixedEncodeReceiptV1:
+    input_bytes: i64
+    output_bytes: i64
+
+# Fixed32768-byte blocks, including an empty final block after an exact full
+# block boundary, make output independent of update call boundaries.
+# reason: counters and CRC register are bounded binary-format state.
+@allow(primitive_api)
+pub class GzipFixedEncoderV1:
+    limits: GzipFixedEncodeLimitsV1
+    var phase: GzipFixedEncodePhaseV1
+    var pending: [u8]
+    var crc: u32
+    var input_bytes: i64
+    var output_bytes: i64
+
+    static fn create(limits: GzipFixedEncodeLimitsV1) -> Result<GzipFixedEncoderV1, GzipFixedEncodeErrorV1>:
+        if limits.max_input_bytes < 0 or limits.max_input_bytes > 1099511627776 or
+                limits.max_output_bytes < 23 or limits.max_output_bytes > 2199023255552 or
+                limits.max_chunk_bytes < 1 or limits.max_chunk_bytes > 8192:
+            return Err(GzipFixedEncodeErrorV1.InvalidLimits)
+        Ok(GzipFixedEncoderV1(limits: limits, phase: GzipFixedEncodePhaseV1.Initial,
+            pending: [], crc: crc32_init(), input_bytes: 0, output_bytes: 0))
+
+    me reject(issue: GzipFixedEncodeErrorV1) -> Result<[u8], GzipFixedEncodeErrorV1>:
+        self.phase = GzipFixedEncodePhaseV1.Failed
+        self.pending = []
+        Err(issue)
+
+    me start() -> Result<[u8], GzipFixedEncodeErrorV1>:
+        if self.phase == GzipFixedEncodePhaseV1.Failed: return Err(GzipFixedEncodeErrorV1.Failed)
+        if self.phase == GzipFixedEncodePhaseV1.Finished: return Err(GzipFixedEncodeErrorV1.AlreadyFinished)
+        if self.phase == GzipFixedEncodePhaseV1.Encoding: return self.reject(GzipFixedEncodeErrorV1.AlreadyStarted)
+        self.phase = GzipFixedEncodePhaseV1.Encoding
+        self.output_bytes = 10
+        # CM8,FLG0,MTIME0,XFL0,OS255: no wall clock or host identity.
+        Ok(gzip_header_create(None, 0, 0, 255))
+
+    me update(chunk: [u8]) -> Result<[u8], GzipFixedEncodeErrorV1>:
+        if self.phase == GzipFixedEncodePhaseV1.Failed: return Err(GzipFixedEncodeErrorV1.Failed)
+        if self.phase == GzipFixedEncodePhaseV1.Finished: return Err(GzipFixedEncodeErrorV1.AlreadyFinished)
+        if self.phase != GzipFixedEncodePhaseV1.Encoding: return self.reject(GzipFixedEncodeErrorV1.NotStarted)
+        val count = chunk.len() as i64
+        if count > self.limits.max_chunk_bytes: return self.reject(GzipFixedEncodeErrorV1.ChunkLimit)
+        if count > self.limits.max_input_bytes - self.input_bytes: return self.reject(GzipFixedEncodeErrorV1.InputLimit)
+        var output: [u8] = []
+        var block = self.pending
+        for byte in chunk:
+            block.push(byte)
+            if block.len() == 32768:
+                output = _gzip_fixed_adaptive_block_v1(block)
+                block = []
+        # Enforce the selected wire size. A pending block needs no output
+        # reservation until encoded, but the final block and footer always do.
+        if output.len() + 13 > self.limits.max_output_bytes - self.output_bytes:
+            return self.reject(GzipFixedEncodeErrorV1.OutputLimit)
+        self.pending = block
+        self.crc = crc32_update_portable(self.crc, chunk)
+        # @workaround collection_desugar_scalar_merge_rewrite_2026-07-29:
+        # RC71 predates the resolved scalar-addend gate; reverse commutative
+        # operands so that older diagnostic producer cannot rewrite to merge.
+        self.input_bytes = count + self.input_bytes
+        self.output_bytes = output.len() + self.output_bytes
+        Ok(output)
+
+    me finish() -> Result<[u8], GzipFixedEncodeErrorV1>:
+        if self.phase == GzipFixedEncodePhaseV1.Failed: return Err(GzipFixedEncodeErrorV1.Failed)
+        if self.phase == GzipFixedEncodePhaseV1.Finished: return Err(GzipFixedEncodeErrorV1.AlreadyFinished)
+        if self.phase != GzipFixedEncodePhaseV1.Encoding: return self.reject(GzipFixedEncodeErrorV1.NotStarted)
+        var output: [u8] = []
+        if self.pending.len() > 0:
+            output = _gzip_fixed_adaptive_block_v1(self.pending)
+        if output.len() + 13 > self.limits.max_output_bytes - self.output_bytes:
+            return self.reject(GzipFixedEncodeErrorV1.OutputLimit)
+        for byte in _gzip_fixed_stored_block_v1([], true): output.push(byte)
+        val checksum = crc32_finalize(self.crc) as i64
+        for byte in gzip_footer_create(checksum, self.input_bytes): output.push(byte)
+        self.output_bytes = output.len() + self.output_bytes
+        self.pending = []
+        self.phase = GzipFixedEncodePhaseV1.Finished
+        Ok(output)
+
+    fn receipt() -> Result<GzipFixedEncodeReceiptV1, GzipFixedEncodeErrorV1>:
+        if self.phase != GzipFixedEncodePhaseV1.Finished: return Err(GzipFixedEncodeErrorV1.Failed)
+        Ok(GzipFixedEncodeReceiptV1(input_bytes: self.input_bytes, output_bytes: self.output_bytes))
+
+# A sync-flush block includes an actual nonfinal empty stored block header
+# before alignment. Concatenating padded fixed-block byte arrays is invalid.
+# Resetting match history per block permits bounded ownership and valid local
+# distances; the decoder may retain its normal 32 KiB history.
+fn _gzip_fixed_adaptive_block_v1(payload: [u8]) -> [u8]:
+    val tokens = lz77_compress_bytes(payload, 1)
+    val compressed = deflate_block_fixed_sync_flush(Some(tokens))
+    if compressed.len() < payload.len() + 5: return compressed
+    _gzip_fixed_stored_block_v1(payload, false)
+
+# reason: LEN/NLEN and fixed block sizing are RFC1951 wire quantities.
+@allow(primitive_api)
+fn _gzip_fixed_stored_block_v1(payload: [u8], final_block: bool) -> [u8]:
+    val count = payload.len() as i64
+    val inverse = count ^ 65535
+    # Three block bits then five zero alignment bits, followed by little-endian
+    # LEN and one's-complement NLEN. Caller guarantees count <=32768.
+    var out: [u8] = [if final_block: 1u8 else: 0u8,
+        (count & 255) as u8, ((count >> 8) & 255) as u8,
+        (inverse & 255) as u8, ((inverse >> 8) & 255) as u8]
+    for byte in payload: out.push(byte)
+    out
+
+# Conservative stored-fallback bound; actual receipt length binds the archive.
+# reason: input/output are bounded gzip wire byte budgets.
+@allow(primitive_api)
+pub fn gzip_fixed_encoded_upper_bound_v1(input_bytes: i64) -> Result<i64, GzipFixedEncodeErrorV1>:
+    if input_bytes < 0 or input_bytes > 1099511627776: return Err(GzipFixedEncodeErrorV1.InvalidLimits)
+    Ok(input_bytes + 5 * (input_bytes / 32768 + 2) + 18)
+
+export GzipFixedEncodeErrorV1, GzipFixedEncodePhaseV1

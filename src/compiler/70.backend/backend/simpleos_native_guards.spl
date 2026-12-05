@@ -9,25 +9,18 @@
 # Usage:
 #   val result = link_llvm_native(user_objects, output, config, verbose)
 
-use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
-use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
-use compiler.backend.entry_point.{generate_entry_point_ir}
-use compiler.backend.llvm_target.{LlvmTargetConfig}
-use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, extract_symbols_nm_checked_v1, llc_available}
-use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
-use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
-use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
-use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
-use std.platform.{host_arch, host_os, is_macos}
-use std.common.crypto.sha256.{sha256_u8_hex}
+use compiler.backend.llvm_backend_tools.{extract_symbols_nm, extract_symbols_nm_checked_v1}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
 use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_profile, object_undefined_symbol_names}
 # Routed through the canonical std.nogc_sync_mut.io_runtime facade (same
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{env_get, file_exists, file_read, file_read_bytes_result}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
+use compiler.backend.linker.elf_inspect.{elf_parse_header, elf_read_u16_le, elf_read_u32_le, elf_read_u64_le, ELF32_SHDR_SIZE, ELF64_SHDR_SIZE, SHT_SYMTAB, SHT_STRTAB, ElfSectionHeader}
+use compiler.backend.linker.elf_parser.{elf_parse_string_table, elf_strtab_get, SHN_UNDEF, STB_WEAK, STT_SECTION, ELF32_SYM_SIZE, ELF64_SYM_SIZE}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_EXTERNAL}
 use compiler.backend.simpleos_native_symbols.{simpleos_rt_symbol_is_optional_backend, simpleos_undefined_rt_symbols, simpleos_undefined_simple_module_symbols, simpleos_defined_symbols_any_binding}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_trivial_body_rt_symbols}
 fn simpleos_entry_key(output: text) -> text:
@@ -155,8 +148,8 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
         if not trivial.has(name):
             real[name] = true
     for obj in user_objects:
-        for symbol in extract_symbols_nm(obj):
-            real[symbol.name] = true
+        for name in _extract_defined_strong_names_v1(obj):
+            real[name] = true
 
     val referenced_names = simpleos_undefined_rt_symbols(user_objects)
     var referenced: {text: bool} = {}
@@ -239,6 +232,123 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
     novel.sort()
     Err("SimpleOS freestanding link refused for entry '{entry_key}': {novel.len()} rt_* extern(s) are newly fabricated -- they resolve to a zero/nil-returning stub (auto_stubs.c's weak NIL_VALUE definition, or a hand-written constant-return body) and would silently return nil at runtime instead of failing here (task #97): {novel.join(\", \")}. This entry's fabricated set must stay a SUBSET of config/simpleos_fabricated_rt_baseline.sdn. Implement each in the arch's boot/baremetal_stubs.c, or add it to simpleos_rt_symbol_is_optional_backend with a written rationale naming the caller that treats nil as 'unavailable'. Do NOT add it to the baseline -- the baseline is shrink-only and records pre-existing debt, never new debt.")
 
+fn _elf_scan_symtab_names_v1(obj_path: text, want_weak_empty: bool) -> (bool, [text]):
+    """Scan ELF SHT_SYMTAB entries directly from object bytes without spawning nm.
+
+    Returns (true, names) for valid ELF files, or (false, []) for missing,
+    unreadable, non-ELF (archives/Mach-O/COFF), or malformed inputs so callers
+    can fall back to nm.
+    """
+    var names: [text] = []
+    if obj_path == "" or not file_exists(obj_path):
+        return (false, names)
+    val bytes_res = file_read_bytes_result(obj_path)
+    if bytes_res.is_err():
+        return (false, names)
+    val bytes = bytes_res.unwrap()
+    if bytes.len() < 16 or bytes[0] != 0x7f or bytes[1] != 69 or bytes[2] != 76 or bytes[3] != 70:
+        return (false, names)
+    val hdr_res = elf_parse_header(bytes)
+    if hdr_res.is_err():
+        return (false, names)
+    val hdr = hdr_res.unwrap()
+    val shoff = hdr.e_shoff
+    val shnum = hdr.e_shnum
+    val elf32 = bytes[4] == 1
+    val shdr_size = if elf32: ELF32_SHDR_SIZE else: ELF64_SHDR_SIZE
+    val sym_entry_size = if elf32: ELF32_SYM_SIZE else: ELF64_SYM_SIZE
+    if shoff < 0 or shnum <= 0 or shoff > bytes.len() or shnum > (bytes.len() - shoff) / shdr_size:
+        return (false, names)
+    var seen: {text: bool} = {}
+    var i: i64 = 0
+    while i < shnum:
+        val base = shoff + i * shdr_size
+        val sh_type = elf_read_u32_le(bytes, base + 4)
+        if sh_type == SHT_SYMTAB:
+            val sym_off = if elf32: elf_read_u32_le(bytes, base + 16) else: elf_read_u64_le(bytes, base + 24)
+            val sym_size = if elf32: elf_read_u32_le(bytes, base + 20) else: elf_read_u64_le(bytes, base + 32)
+            val link = if elf32: elf_read_u32_le(bytes, base + 24) else: elf_read_u32_le(bytes, base + 40)
+            if link > 0 and link < shnum and sym_off >= 0 and sym_size >= 0 and sym_off + sym_size <= bytes.len():
+                val str_base = shoff + link * shdr_size
+                if elf_read_u32_le(bytes, str_base + 4) == SHT_STRTAB:
+                    val str_off = if elf32: elf_read_u32_le(bytes, str_base + 16) else: elf_read_u64_le(bytes, str_base + 24)
+                    val str_size = if elf32: elf_read_u32_le(bytes, str_base + 20) else: elf_read_u64_le(bytes, str_base + 32)
+                    val str_sec = ElfSectionHeader(sh_name: 0, sh_type: SHT_STRTAB, sh_flags: 0, sh_addr: str_off, sh_size: str_size, sh_info: 0)
+                    val strtab = elf_parse_string_table(bytes, str_sec)
+                    val count = sym_size / sym_entry_size
+                    var si: i64 = 0
+                    while si < count:
+                        val sb = sym_off + si * sym_entry_size
+                        val st_shndx = if elf32: elf_read_u16_le(bytes, sb + 14) else: elf_read_u16_le(bytes, sb + 6)
+                        if st_shndx != SHN_UNDEF:
+                            val st_info = if elf32: (bytes[sb + 12] as i64) else: (bytes[sb + 4] as i64)
+                            val binding = (st_info >> 4) & 0xf
+                            val sym_type = st_info & 0xf
+                            val st_size = if elf32: elf_read_u32_le(bytes, sb + 8) else: elf_read_u64_le(bytes, sb + 16)
+                            val keep = if want_weak_empty:
+                                binding == STB_WEAK and st_size == 0
+                            else:
+                                binding != STB_WEAK and sym_type != STT_SECTION and sym_type != 4
+                            if keep:
+                                val st_name = elf_read_u32_le(bytes, sb)
+                                match elf_strtab_get(strtab, st_name):
+                                    case Ok(raw_name):
+                                        var name = raw_name
+                                        val vat = name.find("@@")
+                                        if vat > 0:
+                                            name = name.substring(0, vat)
+                                        if name != "" and not seen.has(name):
+                                            seen[name] = true
+                                            names.push(name)
+                                    case Err(_):
+                                        return (false, [])
+                        si = si + 1
+        i = i + 1
+    (true, names)
+
+pub fn simpleos_elf_weak_empty_names_v1(obj_path: text) -> [text]?:
+    val (ok, names) = _elf_scan_symtab_names_v1(obj_path, true)
+    if ok:
+        return Some(names)
+    None
+
+fn _coff_scan_symtab_names_v1(obj_path: text) -> (bool, [text]):
+    if obj_path == "" or not file_exists(obj_path):
+        return (false, [])
+    val bytes_res = file_read_bytes_result(obj_path)
+    val data = match bytes_res:
+        case Ok(v): v
+        case Err(_): return (false, [])
+    if data.len() < 20:
+        return (false, [])
+    if data[0] == 0x7F and data[1] == 0x45 and data[2] == 0x4C and data[3] == 0x46:
+        return (false, [])
+    match coff_scan_symbols_only(data):
+        case Err(_): (false, [])
+        case Ok(syms):
+            var seen: {text: bool} = {}
+            var names: [text] = []
+            for sym in syms:
+                if (sym.section_number > 0 and
+                        sym.storage_class == COFF_STORAGE_CLASS_EXTERNAL):
+                    val name = sym.name
+                    if name != "" and not seen.has(name):
+                        seen[name] = true
+                        names.push(name)
+            (true, names)
+
+fn _extract_defined_strong_names_v1(obj: text) -> [text]:
+    val (elf_ok, elf_names) = _elf_scan_symtab_names_v1(obj, false)
+    if elf_ok:
+        return elf_names
+    val (coff_ok, coff_names) = _coff_scan_symtab_names_v1(obj)
+    if coff_ok:
+        return coff_names
+    var out: [text] = []
+    for symbol in extract_symbols_nm(obj):
+        out.push(symbol.name)
+    out
+
 fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
     """Collect defined `__module_init` / `__module_init_<prefix>` symbols
     across the user's compiled objects, sorted + deduped by name.
@@ -261,8 +371,8 @@ fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
     var seen: {text: bool} = {}
     var names: [text] = []
     for obj in user_objects:
-        for symbol in extract_symbols_nm(obj):
-            var name = symbol.name
+        for sym_name in _extract_defined_strong_names_v1(obj):
+            var name = sym_name
             if name.starts_with("___module_init"):
                 name = name.substring(1)
             if name == "__module_init" or name.starts_with("__module_init_"):
@@ -276,14 +386,33 @@ pub fn simpleos_module_init_caller_source(init_names: [text]) -> text:
     simpleos_module_init_caller_source_for_symbol(init_names, "__simple_call_module_inits")
 
 pub fn simpleos_module_init_symbols_checked_v1(user_objects: [text]) -> Result<[text], text>:
+    var seen: {text: bool} = {}
     var names: [text] = []
+    val strict = native_tool_strict_requested_v1()
     for obj in user_objects:
-        val symbols = extract_symbols_nm_checked_v1(obj)?
-        for symbol in symbols:
-            var name = symbol.name
+        var obj_names: [text] = []
+        var used_elf = false
+        if not strict:
+            val (ok, elf_names) = _elf_scan_symtab_names_v1(obj, false)
+            if ok:
+                obj_names = elf_names
+                used_elf = true
+            else:
+                val (coff_ok, coff_names) = _coff_scan_symtab_names_v1(obj)
+                if coff_ok:
+                    obj_names = coff_names
+                    used_elf = true
+        if not used_elf:
+            val symbols = extract_symbols_nm_checked_v1(obj)?
+            for symbol in symbols:
+                obj_names.push(symbol.name)
+        for sym_name in obj_names:
+            var name = sym_name
             if name.starts_with("___module_init"): name = name.substring(1)
             if name == "__module_init" or name.starts_with("__module_init_"):
-                if not names.contains(name): names.push(name)
+                if not seen.has(name):
+                    seen[name] = true
+                    names.push(name)
     names.sort()
     Ok(names)
 
@@ -300,18 +429,18 @@ pub fn simpleos_module_init_caller_source_for_symbol(init_names: [text], caller_
     callee is itself declared `weak` inside this generated translation unit
     so a partial object set still links. Mirrors the non-clang-cl branch of
     generate_init_caller (linker.rs:844-855)."""
-    var code = "// Auto-generated: calls all __module_init_* functions\n"
+    var parts: [text] = ["// Auto-generated: calls all __module_init_* functions\n"]
     for name in init_names:
-        code = code + "extern void __attribute__((weak)) {name}(void);\n"
-    code = code + "void {caller_symbol}(void) {\n"
+        parts.push("extern void __attribute__((weak)) {name}(void);\n")
+    parts.push("void {caller_symbol}(void) {\n")
     # Startup owners currently call the aggregator once, but keeping the
     # generated boundary idempotent prevents a second handoff (or recursive
     # initializer) from replaying module-global side effects.  Set the guard
     # before dispatch so recursion also observes initialization in progress.
-    code = code + "    static unsigned char initialized;\n"
-    code = code + "    if (initialized) return;\n"
-    code = code + "    initialized = 1;\n"
+    parts.push("    static unsigned char initialized;\n")
+    parts.push("    if (initialized) return;\n")
+    parts.push("    initialized = 1;\n")
     for name in init_names:
-        code = code + "    if ({name}) {name}();\n"
-    code = code + "}\n"
-    code
+        parts.push("    if ({name}) {name}();\n")
+    parts.push("}\n")
+    parts.join("")

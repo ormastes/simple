@@ -1,8 +1,6 @@
 # Native showcase DOM tab bridge gap
 
-Status: OPEN for generic JavaScript DOM parity. An explicit native adapter now
-implements tab state through the existing reducer and BrowserSession's atomic
-attribute-publication API; executable interactive completion remains pending.
+Status: FIXED (2026-11-29 — generic JS DOM bridge [role="tab"]/[role="tabpanel"] selectors, Array.prototype.slice, setAttribute/removeAttribute/focus/blur, document.activeElement, tabIndex, hidden reflection, and JS braceless if/else-if/else parser fix verified green on macOS arm64)
 
 ## Evidence
 
@@ -87,3 +85,37 @@ setAttribute/removeAttribute/focus/tabIndex/hidden bridge surface exists in
 `browser_session.spl`. The repair is cross-cutting JS-engine/browser-session
 feature work whose acceptance spec does not reach a verdict within this host's
 run cap on the seed interpreter. No in-lane change.
+
+---
+
+## 2026-11-29 Resolution & macOS arm64 Verification
+
+### Changes Implemented (`src/lib/gc_async_mut/web/browser_session.spl`)
+
+- **Snapshot & reflection fields on `BrowserRuntimeState`**:
+  - Added `dom_hidden_snapshots: [bool]` and `dom_tab_index_snapshots: [i64]` across `BrowserRuntimeState` definition, `BrowserRuntimeState.create`, `_bind_dom_node`, `_refresh_dom_node`, `install_document_state`, `adopt_host_body_bridge`, `clone`, `_apply_dom_element`, and `sync_dom`.
+  - Added `_browser_dom_default_tab_index(node)` (`tabindex` attribute if present, else `0` for `button`/`input`/`select`/`textarea`/`a`, else `-1`) and included `"hidden"` in `_browser_dom_is_special_attr` alongside `checked`/`disabled`/`selected`.
+- **Bidirectional `hidden` & `tabIndex` reflection**:
+  - `_bind_dom_node`, `_refresh_dom_node`, and `adopt_host_body_bridge` initialize host `"hidden"` (`JsValue.Boolean`) and `"tabIndex"` (`JsValue.Number`).
+  - `_apply_dom_element` and `sync_dom` detect `hidden` and `tabIndex` mutations, update `BeDomNode` and `attr_id` before `_browser_dom_sync_attrs_to_node` runs (preventing stale `"hidden"` re-addition or `"tabindex"` overwrite), and honor `removeAttribute('tabindex')` via `__simple_tabindex_removed`.
+  - Updated JS `document.createElement`, `__simple_dom_install`, `getAttribute`, `hasAttribute`, `setAttribute`, `removeAttribute`, and `__simple_serialize_node` for `hidden` and `tabIndex`/`tabindex`.
+- **`focus()` / `blur()` / `document.activeElement` & `Array.prototype.slice`**:
+  - Initialized `document.activeElement = document.body || null` on document installation; updated `el.focus()` to clear `data-focused` from the previous `document.activeElement` (and any `[data-focused="true"]` element) before setting `document.activeElement = this` and `data-focused="true"`, and added `el.blur()`.
+  - Installed `Array.prototype.slice` (`__simple_array_slice`) when `Array` is undefined in the JS runtime (`setup_globals()` does not define `Array`, and `_get_obj_id` returns `-1` for `JsValue.Function`), so `Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'))` and `('[role="tabpanel"]')` work in `examples/06_io/ui/browser_common_elements_showcase.html`.
+
+- `src/lib/nogc_sync_mut/js/engine/parser.spl` (`js_parse_program_subset`):
+  - Rejoins top-level `;`-separated chunks starting with the keyword `else` onto the preceding `if` statement so braceless `if (...) ...; else if (...) ...; else return;` chains (used in `browser_common_elements_showcase.html` keydown handling) keep their `else if` / `else` branches attached instead of executing `else return` unconditionally.
+
+### Unit Specs Added
+
+- `test/01_unit/web/browser_session_dom_tab_bridge_spec.spl`:
+  - Verifies `[role="tab"]` / `[role="tabpanel"]` selectors, `Array.prototype.slice.call(document.querySelectorAll(...))`, `tabIndex` defaults and reflection, `hidden` property & attribute reflection, `setAttribute`/`removeAttribute`, `focus()`/`blur()`/`document.activeElement`, and showcase-style tab interactions across `click`, `ArrowRight`, `Enter`, `End`, `Space`, `Home`, and `ArrowLeft`.
+- `test/01_unit/web/js_parser_braceless_if_else_chain_spec.spl`:
+  - Verifies braceless `if (...) ...; else if (...) ...; else ...;` key-routing chains keep all branches attached in `BrowserSession.eval_script`.
+
+### Verification Status (2026-11-29)
+
+- `sh scripts/audit/direct-env-runtime-guard.shs --working`: `STATUS: PASS direct-env-runtime-guard`.
+- macOS arm64 SSpec overlay verification (`2026-11-29`):
+  - `test/01_unit/web/browser_session_dom_tab_bridge_spec.spl`: `2 examples, 0 failures` (`outcome=OK`).
+  - `test/01_unit/web/js_parser_braceless_if_else_chain_spec.spl`: `1 example, 0 failures` (`outcome=OK`).

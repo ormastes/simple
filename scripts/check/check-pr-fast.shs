@@ -118,6 +118,26 @@ MAX_ACCEPTED_BUDGET=60
 error_verdict() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
 fail_verdict()  { printf 'FAIL — %s\n' "$1"; exit 1; }
 
+_pr_fast_load_host_lib() {
+    [ "${HOST_SHS_LOADED:-0}" != 1 ] || return 0
+    _pf_hl=""
+    _pf_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ -r "$_pf_self_dir/../../scripts/lib/host.shs" ]; then
+        _pf_hl="$_pf_self_dir/../../scripts/lib/host.shs"
+    elif [ -n "${ROOT:-}" ] && [ -r "$ROOT/scripts/lib/host.shs" ]; then
+        _pf_hl="$ROOT/scripts/lib/host.shs"
+    else
+        _pf_top=$(git rev-parse --show-toplevel 2>/dev/null || :)
+        if [ -n "$_pf_top" ] && [ -r "$_pf_top/scripts/lib/host.shs" ]; then
+            _pf_hl="$_pf_top/scripts/lib/host.shs"
+        fi
+    fi
+    [ -n "$_pf_hl" ] && [ -r "$_pf_hl" ] || return 1
+    # shellcheck source=/dev/null
+    . "$_pf_hl"
+}
+_pr_fast_load_host_lib || :
+
 mktempdir() { mktemp -d 2>/dev/null || mktemp -d -t pr-fast; }
 
 now_s() { date +%s; }
@@ -144,25 +164,10 @@ resolve_gnu_timeout() {
     return 1
 }
 
-# Portable sha256 of a file's content: sha256sum (GNU/most Linux), else
-# shasum -a 256 (macOS/BSD), else openssl dgst -sha256 (near-universal
-# fallback). Prints 64 lowercase hex chars on success; prints nothing and
-# returns 1 if no tool is available, so a caller can name the requirement
-# rather than sign a receipt with a silently-blank identity.
+# Portable sha256 of a file's content via scripts/lib/host.shs.
 sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" 2>/dev/null | awk '{print $1}'
-        return 0
-    fi
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
-        return 0
-    fi
-    if command -v openssl >/dev/null 2>&1; then
-        openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'
-        return 0
-    fi
-    return 1
+    _pr_fast_load_host_lib || return 1
+    host_sha256_file "$1"
 }
 
 # ---------------------------------------------------------------- mapping --
@@ -368,6 +373,7 @@ main() {
 
     [ -n "$ROOT" ] || ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
     [ -n "$ROOT" ] && [ -d "$ROOT" ] || error_verdict "not inside a git repository"
+    _pr_fast_load_host_lib || error_verdict "missing scripts/lib/host.shs"
 
     if [ -z "$RANGE" ]; then
         _mb=$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)
@@ -644,9 +650,9 @@ receipt_tool() {
     # Git Bash's default `ln -s` makes a COPY, which fails the verifier's own
     # "(l) symlinked receipt ERRORs" case on Windows (measured: 24/25 without,
     # 25/25 with native symlinks). Linux/macOS ignore MSYS.
-    case "$(uname -s 2>/dev/null)" in
-        MINGW*|MSYS*|CYGWIN*) MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"; export MSYS ;;
-    esac
+    if _pr_fast_load_host_lib && [ "$(host_os 2>/dev/null || printf unknown)" = windows ]; then
+        MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"; export MSYS
+    fi
     ( unset SIMPLE_CI_RECEIPT_MANIFEST_REL SIMPLE_CI_RECEIPT_IN_SELFTEST; sh "$_tool" --selftest ) > "$W/tool_selftest.out" 2>&1
     _ts_rc=$?
     if [ "$_ts_rc" -ne 0 ]; then
@@ -728,6 +734,15 @@ verify_receipt() {
     command -v ssh-keygen >/dev/null 2>&1 || error_verdict "ssh-keygen (OpenSSH >= 8) is required and not installed"
     W=$(mktempdir) || error_verdict "cannot create a temp directory"
     trap 'rm -rf "$W"' EXIT
+    if [ "${HOST_SHS_LOADED:-0}" != 1 ]; then
+        mkdir -p "$W/base/scripts/lib" || error_verdict "cannot create the base lib directory"
+        if git -C "$ROOT" show "$V_BASE:scripts/lib/host.shs" > "$W/base/scripts/lib/host.shs" 2>/dev/null; then
+            # shellcheck source=/dev/null
+            . "$W/base/scripts/lib/host.shs"
+        else
+            _pr_fast_load_host_lib || error_verdict "missing scripts/lib/host.shs"
+        fi
+    fi
 
     git -C "$ROOT" fetch --no-tags --quiet "$NOTES_REMOTE" "+refs/notes/$NOTE_REF:refs/notes/$NOTE_REF" > "$W/fetch.out" 2>&1
     _f_rc=$?
@@ -1204,7 +1219,8 @@ _resolve_rc=$?
     error_verdict "a GNU coreutils timeout is required: neither gtimeout nor a timeout reporting \"GNU coreutils\" in --version was found on PATH (on Windows, C:\\Windows\\System32\\timeout.exe does not qualify and must not shadow a real one)"
 TIMEOUT_GRACE=5
 if [ -z "$JOBS" ]; then
-    JOBS=$(nproc 2>/dev/null) || JOBS=1
+    _pr_fast_load_host_lib || error_verdict "missing scripts/lib/host.shs"
+    JOBS=$(host_ncpu 2>/dev/null) || JOBS=1
     case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
     [ "$JOBS" -le 4 ] || JOBS=4
 fi
@@ -1240,7 +1256,7 @@ if [ -n "$SIGN_KEY" ]; then
         _bhs_rc=1
     fi
     [ "$_bhs_rc" -eq 0 ] ||
-        error_verdict "no sha256 tool (sha256sum, shasum -a 256 or openssl) produced a valid 64-hex digest of the simple binary for the receipt"
+        error_verdict "host_sha256_file did not produce a valid 64-hex digest of the simple binary for the receipt"
 fi
 
 main

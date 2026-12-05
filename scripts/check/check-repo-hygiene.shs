@@ -4,17 +4,6 @@
 # Exit 0 = clean, exit 1 = violations found.
 set -eu
 
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        echo "ERROR: SHA-256 tool unavailable (need sha256sum or shasum)" >&2
-        return 1
-    fi
-}
-
 sha256_symlink_target() {
     symlink_target=$(readlink "$1") || {
         echo "ERROR: cannot read symlink target: $1" >&2
@@ -49,6 +38,7 @@ scan_forbidden_extension_files() {
             -not -path '*/vendor/*' \
             -not -path '*/node_modules/*' \
             -not -path '*/build/*' \
+            -not -path './scripts/bootstrap/bootstrap.sh' \
             -not -path './scripts/bootstrap/bootstrap-from-scratch.sh' \
             -not -path './scripts/bootstrap/bootstrap-seed.sh' \
             -not -path './scripts/bootstrap/bootstrap-verify.sh' \
@@ -60,20 +50,56 @@ scan_forbidden_extension_files() {
     } 2>/dev/null | LC_ALL=C sort -u
 }
 
+# Regular files are hashed in ONE batched sha256 invocation (xargs), not one
+# subshell+hash+awk spawn per file: on hosts with slow process start (Windows
+# Git Bash, 2026-11-30) the per-file loop did not finish 170 files within a
+# 600 s budget, while one batched sha256sum over the same 170 took 3.6 s. Output is normalised to `file:<hex>  <path>`
+# (GNU sha256sum on Windows marks binary mode with `*`), and the batch is
+# fail-closed: every requested path must come back as exactly one valid row.
+sha256_files_batch() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        tr '\n' '\0' < "$1" | xargs -0 sha256sum --
+    elif command -v shasum >/dev/null 2>&1; then
+        tr '\n' '\0' < "$1" | xargs -0 shasum -a 256 --
+    else
+        echo "ERROR: SHA-256 tool unavailable (need sha256sum or shasum)" >&2
+        return 1
+    fi
+}
+
 fingerprint_forbidden_extension_files() {
+    fp_dir=$(mktemp -d) || return 1
+    : > "$fp_dir/regular"
     while IFS= read -r file; do
         [ -n "$file" ] || continue
         if [ -L "$file" ]; then
-            fingerprint=$(sha256_symlink_target "$file") || return 1
+            fingerprint=$(sha256_symlink_target "$file") || { rm -rf "$fp_dir"; return 1; }
             printf 'symlink:%s  %s\n' "$fingerprint" "$file"
         elif [ -f "$file" ]; then
-            fingerprint=$(sha256_file "$file") || return 1
-            printf 'file:%s  %s\n' "$fingerprint" "$file"
+            printf '%s\n' "$file" >> "$fp_dir/regular"
         else
             echo "ERROR: forbidden-extension path changed type during scan: $file" >&2
+            rm -rf "$fp_dir"
             return 1
         fi
     done
+    if [ -s "$fp_dir/regular" ]; then
+        sha256_files_batch "$fp_dir/regular" > "$fp_dir/raw" || {
+            echo "ERROR: batched SHA-256 failed over forbidden-extension files" >&2
+            rm -rf "$fp_dir"
+            return 1
+        }
+        sed -n 's/^\([0-9a-f]\{64\}\) [ *]\(.*\)$/file:\1  \2/p' "$fp_dir/raw" > "$fp_dir/rows"
+        sed 's/^file:[0-9a-f]*  //' "$fp_dir/rows" | LC_ALL=C sort > "$fp_dir/got"
+        LC_ALL=C sort "$fp_dir/regular" > "$fp_dir/want"
+        if ! cmp -s "$fp_dir/got" "$fp_dir/want"; then
+            echo "ERROR: batched SHA-256 rows do not match the requested forbidden-extension paths" >&2
+            rm -rf "$fp_dir"
+            return 1
+        fi
+        cat "$fp_dir/rows"
+    fi
+    rm -rf "$fp_dir"
 }
 
 classify_forbidden_extension_debt() {
@@ -122,6 +148,10 @@ selftest() {
     classify_forbidden_extension_debt "$fixture_dir/current" "$fixture_dir/baseline" \
         "$fixture_dir/new" "$fixture_dir/stale" "$fixture_dir/known"
     selftest_assert_equal "exact type/path/hash is known debt" 2 "$(wc -l < "$fixture_dir/known" | tr -d ' ')"
+    # The batched hash must emit the canonical baseline row shape (no
+    # sha256sum binary-mode `*` marker), or every baseline row goes stale.
+    selftest_assert_equal "batched regular-file row has canonical shape" 1 \
+        "$(grep -Ec '^file:[0-9a-f]{64}  \./known\.py$' "$fixture_dir/known")"
     selftest_assert_equal "symlink target has an explicit fingerprint type" symlink \
         "$(sed -n '/linked\.py$/s/:.*//p' "$fixture_dir/known")"
     selftest_assert_equal "new forbidden path is rejected" "./new.sh" \
@@ -198,7 +228,7 @@ selftest() {
         echo "check-repo-hygiene: SELFTEST FAILED ($SELFTEST_FAILURES assertion(s))"
         return 1
     fi
-    echo "check-repo-hygiene: selftest 18/18 fixtures correct"
+    echo "check-repo-hygiene: selftest 19/19 fixtures correct"
     return 0
 }
 
@@ -307,13 +337,12 @@ REPORT_CLUTTER=$(find doc/09_report/ -name '*.md' -newer doc/09_report/.gitkeep 
 # Note: .gitkeep may not exist; this check is best-effort
 
 # --- Check 4: Naming convention in src/lib — dirs should be snake_case ---
+# One grep over the whole listing (final path component only), not three
+# spawns per directory (~700 dirs x basename/echo/grep). On Windows Git Bash
+# (2026-11-30) the single grep runs in 7.9 s, and the full gate went from
+# rc=124 at 1200 s to a verdict in 974 s with this and the batched hashing.
 BAD_LIB_DIRS=$(find src/lib/ -mindepth 2 -maxdepth 2 -type d 2>/dev/null \
-    | while read -r d; do
-        base=$(basename "$d")
-        if echo "$base" | grep -qE '[A-Z]|-'; then
-            echo "$d"
-        fi
-    done || true)
+    | grep -E '/[^/]*([A-Z]|-)[^/]*$' || true)
 if [ -n "$BAD_LIB_DIRS" ]; then
     for d in $BAD_LIB_DIRS; do
         log_violation "non-snake_case dir in src/lib/: $d"

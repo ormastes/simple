@@ -9,7 +9,7 @@ use std.common.crypto.sha256.{sha256_text}
 use app.cli.environment_variant_policy_handoff_owner_v1.{
     environment_variant_policy_handoff_extract_v1,
     environment_variant_policy_handoff_owner_error_label_v1}
-use app.cli.native_build_output_plan.{native_build_entry_and_sources_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_entry_and_sources_v1}
 
 pub struct WorkerHirProfileV1:
     argv: [text]
@@ -29,7 +29,10 @@ pub fn worker_hir_argument_error_v1(args: [text]) -> text:
         "--library-units", "--library-units-dynlib", "--no-library-units",
         "--emit-object", "--emit-entry-object", "--emit-archive", "--emit-shared", "--emit-smf"]
     val values: [text] = ["--entry", "--source", "--output", "--cache-dir", "--backend",
-        "--target", "--cpu", "--opt-level", "--profile", "--managed-build-phase", "--jobs", "--threads", "--timeout",
+        "--backend-plugin",
+        "--target", "--cpu", "--opt-level", "--profile", "--managed-build-phase",
+        "--lto", "--spy", "--debug-info", "--debug-storage", "--linker",
+        "--jobs", "--threads", "--timeout",
         "--host-cpu-max", "--collection-policy", "--collection-memory-budget",
         "--collection-profile", "--collection-target", "--collection-workload",
         "--runtime-bundle", "--runtime-owner", "--runtime-path", "--log", "-o"]
@@ -113,9 +116,17 @@ pub fn worker_hir_base_environment_keys_v1() -> [text]:
         # by that gate, HIR workers inherit and ignore it. Unadmitted, it
         # refused the HIR pool of every coordinator build.
         "SIMPLE_NATIVE_CACHE_SCOPE_RETENTION_DONE",
+        # Latched by the same gate, before the HIR pool is admitted: the unix
+        # second the launch started (disk_bound_build_epoch_latch). Workers
+        # read it to keep the running build's cache entries out of a sweep.
+        # Per launch by design, like the deadline already in the digest.
+        "SPL_CACHE_BUILD_EPOCH_SECS",
         "SIMPLE_NATIVE_BUILD_WORKER", "SIMPLE_HIR_WORKER_PROFILE_V1", "SIMPLE_BUILD_PROGRESS_EVENTS",
         "SIMPLE_COMPILE_FAIL_FAST", "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_FRONTEND_CACHE_SCOPE",
         "SIMPLE_HIR_CACHE", "SIMPLE_HIR_CACHE_DIR", "SIMPLE_CACHE_SCOPE",
+        "SIMPLE_CACHE_MAX_BYTES", "SIMPLE_HOST_CACHE_STORAGE_MAX_BYTES",
+        "SIMPLE_CACHE_PER_SOURCE_MAX_DISK_BYTES", "SIMPLE_CACHE_VERSIONS_PER_SOURCE",
+        "SIMPLE_FILE_WORKER_BATCH", "SIMPLE_FILE_WORKER_INTERFACE_HIR", "SIMPLE_UNIT_TLDR_IMPORTS",
         "SIMPLE_USER_STORAGE_ROOT", "SIMPLE_GLOBAL_DATASET_MAX_BYTES",
         "SIMPLE_HIR_SHARD_QUEUE", "SIMPLE_HIR_SHARD_OWNER", "SIMPLE_HIR_SHARD_CLAIM_LIMIT",
         "SIMPLE_PARSE_CLOSURE_REQUEST", "SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST",
@@ -123,6 +134,18 @@ pub fn worker_hir_base_environment_keys_v1() -> [text]:
         "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION",
         "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_SOURCE_DRIFTED",
         "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_TREE_ID",
+        # Package-index authority env_set by compiler_entrypoint_admit_v1 on
+        # every full-CLI native-build (admission.spl, index_compatibility.spl),
+        # next to the SCV keys above. HIR lowering reads the three
+        # compatibility markers for its cold-init decision, so the worker must
+        # see the coordinator's exact values; stripping them would flip it
+        # cold. SIMPLE_CLOSURE_ATTRIBUTION is the Stage 3 script's opt-in
+        # attribution ledger switch (driver_entry_closure_attribution_v1).
+        # A full-CLI P3b coordinator refused its HIR pool on all six
+        # (P4rel lane, 2026-12-05).
+        "SIMPLE_PACKAGE_INDEX_DIGEST", "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING",
+        "SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "SIMPLE_PACKAGE_INDEX_ROOT_GENERATION",
+        "SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "SIMPLE_CLOSURE_ATTRIBUTION",
         "SIMPLE_COMPILER_PHASE_PROFILE_FILE", "SIMPLE_MEM_SNAPSHOT_FILE",
         "SIMPLE_PHASE_RSS", "SIMPLE_ICE_CRASH_RETRIES",
         "SIMPLE_NATIVE_BUILD_CACHE_DIR", "SIMPLE_RT_OBJ_CACHE_DIR", "SIMPLE_NO_STUB_FALLBACK",
@@ -136,7 +159,8 @@ pub fn worker_hir_base_environment_keys_v1() -> [text]:
 
 pub fn worker_hir_environment_key_admitted_v1(key: text) -> bool:
     worker_hir_base_environment_keys_v1().contains(key) or worker_hir_stage3_capsule_environment_keys_v1().contains(key) or
-        worker_hir_tool_build_environment_keys_v1().contains(key)
+        worker_hir_tool_build_environment_keys_v1().contains(key) or
+        worker_hir_phase4_host_environment_keys_v1().contains(key)
 
 # Exact launch environment of the Stage 3 capsule: the Stage 3 block of
 # bootstrap-from-scratch.sh / resume-stage3-from-admitted.sh, the transcribed
@@ -151,7 +175,7 @@ pub fn worker_hir_stage3_capsule_environment_keys_v1() -> [text]:
         "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256", "SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB",
         "SIMPLE_BOOTSTRAP_RSS_CAP_MODE", "SIMPLE_BOOTSTRAP_SESSION_ID", "SIMPLE_BOOTSTRAP_SESSION_EXEC",
         "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER", "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256",
-        "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB", "SIMPLE_FILE_WORKERS",
+        "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB", "SIMPLE_FILE_WORKERS", "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY",
         "SIMPLE_ABI_POLICY", "SIMPLE_ABI_ADMISSION_RECEIPT", "SIMPLE_PLUGIN_MANIFEST_POLICY",
         "SIMPLE_KERNEL_K1_POLICY", "SIMPLE_COVERAGE_CUTOVER_STATE", "SIMPLE_K1_COMPOSITION_SHA256_BEFORE",
         "SIMPLE_NO_DEPRECATED_WARNINGS", "SIMPLE_STAGE3_STREAMING_SURFACES",
@@ -200,8 +224,13 @@ pub fn worker_hir_stage3_capsule_environment_keys_v1() -> [text]:
         "SIMPLE_BUILD_MEMORY_RESERVE_BYTES", "SIMPLE_BUILD_MEMORY_ALLOW_COMMIT_WITNESS",
         "SIMPLE_PROCESS_TREE_RSS_CAP_KIB", "SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS",
         "LLVM_PREFIX", "LLVM_SYS_231_PREFIX", "SIMPLE_LLVM_PATH",
+        "SIMPLE_LLD", "SIMPLE_LLVM_MAJOR", "SIMPLE_LLVM_ROOT",
+        "SIMPLE_LLVM_WIN_ROOT_23", "SIMPLE_WINDOWS_C_COMPILER_VERSION",
         "HOMEBREW_PREFIX", "CPATH", "CFLAGS",
-        "SIMPLE_WINDOWS_ABI", "SIMPLE_LINKER_FLAVOR", "CC", "CL", "INCLUDE", "LIB", "LIBPATH", "OS"]
+        "SIMPLE_WINDOWS_ABI", "SIMPLE_LINKER_FLAVOR", "CC", "CL", "INCLUDE", "LIB", "LIBPATH", "OS",
+        "CommonProgramFiles(x86)", "ProgramFiles(x86)", "MSYSTEM",
+        "SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS", "SIMPLE_HOST_MAX_BUILD_JOBS",
+        "SIMPLE_MINGW_ROOT", "SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS"]
 
 # Exact launch environment of the Phase 4 direct product build (the `env -i`
 # block of build-phase4-direct-product.shs plus run-build.shs and
@@ -217,7 +246,7 @@ pub fn worker_hir_stage3_capsule_environment_keys_v1() -> [text]:
 # budget). The contract test of that script cross-checks its list against
 # these allowlists.
 pub fn worker_hir_tool_build_environment_keys_v1() -> [text]:
-    ["SIMPLE_FILE_WORKERS", "SIMPLE_MIR_SHARDING", "SIMPLE_MIR_SHARD_COUNT", "SIMPLE_MIR_RETRACT_PROVIDER_TYPES",
+    ["SIMPLE_FILE_WORKERS", "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "SIMPLE_MIR_SHARDING", "SIMPLE_MIR_SHARD_COUNT", "SIMPLE_MIR_RETRACT_PROVIDER_TYPES",
         "SIMPLE_MIR_SHARD_WORKER_KB", "SIMPLE_PARSE_SHARD_WORKER_KB",
         "SIMPLE_PARSE_SHARD_MAX", "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB",
         "SIMPLE_NATIVE_BUILD_RUST", "SIMPLE_BOOTSTRAP_STAGE3", "SIMPLE_BOOTSTRAP_STAGE4",
@@ -248,6 +277,30 @@ pub fn worker_hir_tool_build_environment_keys_v1() -> [text]:
         "SIMPLE_STAGE4_STREAMING_SURFACES", "SIMPLE_XRAY", "LDFLAGS",
         "SIMPLE_LINKER", "SIMPLE_VECTOR_PROVIDER_DEFAULT_SHA256", "CL"]
 
+# Phase 3/4 host-env keys exported when phase4.shs sources host-env.shs plus
+# phase3.shs provenance marker; HIR workers inherit and ignore link/host pins.
+pub fn worker_hir_phase4_host_environment_keys_v1() -> [text]:
+    ["SIMPLE_PHASE4_FROM_P3",
+        "SIMPLE_HOST_ENV_FILE", "SIMPLE_HOST_PATH_PREPEND",
+        "SIMPLE_HOST_RUSTUP_HOME", "SIMPLE_HOST_RUSTUP_FALLBACK_HOME",
+        "SIMPLE_HOST_RUSTUP_HOST_TRIPLE", "SIMPLE_HOST_TEMP_DEPLOY_ROOT",
+        "SIMPLE_HOST_LLVM_WIN_ROOT_23",
+        "SIMPLE_HOST_PROBE_MAX_MIB", "SIMPLE_HOST_PROBE_MAX_PARALLEL",
+        "SIMPLE_HOST_TREE_RSS_BASE_MIB", "SIMPLE_HOST_TREE_RSS_PER_JOB_MIB",
+        "SIMPLE_HOST_TREE_RSS_HOST_PCT",
+        "SIMPLE_HOST_CPU_FAMILY", "SIMPLE_HOST_CPU_FEATURES", "SIMPLE_HOST_OS",
+        "SIMPLE_HOST_LLVM_ROOT", "SIMPLE_HOST_LLVM_VERSION",
+        "SIMPLE_HOST_SERVER_CONFIG", "SIMPLE_HOST_GPU",
+        "SIMPLE_HOST_HWIR", "SIMPLE_HOST_ASSURANCE", "SIMPLE_HOST_ARM_BAREMETAL",
+        "SIMPLE_HOST_CACHE_MEMORY_MAX_BYTES", "SIMPLE_HOST_CACHE_MAX_BRANCHES",
+        "SIMPLE_HOST_CACHE_KEPT_BRANCHES", "SIMPLE_HOST_CACHE_VERSIONS_PER_SOURCE",
+        "SIMPLE_HOST_CACHE_PER_SOURCE_MAX_DISK_BYTES",
+        "SIMPLE_HOST_CACHE_PER_SOURCE_MAX_MEMORY_BYTES",
+        "SIMPLE_HOST_STAGE3_TREE_RSS_CAP_KIB", "SIMPLE_HOST_STAGE3_THREADS",
+        "SIMPLE_HOST_STAGE3_FILE_WORKERS", "SIMPLE_HOST_MIR_SHARDING",
+        "SIMPLE_HOST_MIR_SHARD_COUNT", "SIMPLE_HOST_MIR_SHARD_WORKER_KIB",
+        "SIMPLE_HOST_SANITY_BUILD_TIMEOUT_SECONDS"]
+
 fn _worker_hir_is_lower_hex_64_v1(s: text) -> bool:
     if s.byte_len() != 64:
         return false
@@ -268,10 +321,17 @@ pub fn worker_hir_environment_value_error_v1(key: text, value: text) -> text:
         return "HIR profile requires SIMPLE_RUNTIME_OWNER to be empty, c, or rust (case-insensitive)"
     if key == "SIMPLE_EXECUTION_MODE" and value != "" and value != "native":
         return "HIR profile requires compiled internal worker dispatch"
+    if ((key == "SIMPLE_CLOSURE_ATTRIBUTION" or key == "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING") and
+            value != "" and value != "0" and value != "1"):
+        return "HIR profile requires " + key + " to be empty, 0, or 1"
+    if key.starts_with("SIMPLE_PACKAGE_INDEX_") and (value.contains("\n") or value.contains("\r")):
+        return "HIR profile rejects multiline control characters in " + key
     # A HIR-profile worker belongs to the two-pass route; the per-file unit
     # lane spawns its own children and never comes through this profile.
     if key == "SIMPLE_FILE_WORKERS" and value != "0":
         return "HIR profile requires SIMPLE_FILE_WORKERS=0"
+    if key == "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY" and value != "0":
+        return "HIR profile cannot select the per-file single-unit diagnostic"
     if key == "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING" and value != "1":
         return "HIR profile requires the internal routing marker to be 1"
     if key == "SIMPLE_BOOTSTRAP_STAGE3_REQUESTED_ROUTE" and value != "direct" and value != "coordinator":
@@ -290,6 +350,8 @@ pub fn worker_hir_environment_value_error_v1(key: text, value: text) -> text:
         return "HIR profile requires SIMPLE_STAGE4_STREAMING_SURFACES to be empty, 0, or 1"
     if key == "SIMPLE_XRAY" and value != "" and value != "0" and value != "1":
         return "HIR profile requires SIMPLE_XRAY to be empty, 0, or 1"
+    if key == "SIMPLE_PHASE4_FROM_P3" and value != "" and value != "0" and value != "1":
+        return "HIR profile requires SIMPLE_PHASE4_FROM_P3 to be empty, 0, or 1"
     if key == "STAGE3_RESOLVED_COMPILE_MODE" and value != "" and value != "shard" and value != "phase" and value != "file":
         return "HIR profile requires STAGE3_RESOLVED_COMPILE_MODE to be empty, shard, phase, or file"
     if (key == "SIMPLE_LINKER" and value != "" and value != "internal" and value != "mold" and
@@ -302,6 +364,8 @@ pub fn worker_hir_environment_value_error_v1(key: text, value: text) -> text:
         return "HIR profile requires CL to be empty or /TC"
     if ((key == "LDFLAGS" or key == "STAGE3_POLICY_SDN" or key == "STAGE3_RESOLVED_TARGET" or
             key == "STAGE3_POLICY_SOURCE_ARGS") and (value.contains("\n") or value.contains("\r"))):
+        return "HIR profile rejects multiline control characters in " + key
+    if key.starts_with("SIMPLE_HOST_") and (value.contains("\n") or value.contains("\r")):
         return "HIR profile rejects multiline control characters in " + key
     ""
 

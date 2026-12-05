@@ -1,0 +1,158 @@
+"""
+## Purpose and audience
+Purpose: a `%` inset of an absolutely positioned (or fixed) box resolves
+against its containing block in Chrome 159: `right` / `left` against the
+padding-box width, `bottom` / `top` against the padding-box height (the
+final height when the block is auto-height), the viewport for
+`position:fixed`. Companion of `css_length_percent_insets_chrome159_spec.spl`
+(left/top only); pins the end sides, a negative `%`, the padding box, the
+logical end insets and the fixed viewport basis.
+Audience: layout (`simple_web_html_layout_renderer_layout_foundation.spl`,
+`style_with_resolved_percent_insets`).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu`, the page in a 400x250 `srcdoc` iframe (its viewport),
+`getBoundingClientRect` of each 40x20 box (all whole CSS px), measured
+2026-11-29. Device px = CSS px x K.
+
+| case | Chrome CSS rect (x, y) | Simple k=1 base (2026-11-29) |
+|------|------------------------|------------------------------|
+| R `right:10%;bottom:10%` in 200x50 at (50, 5) | 190, 30 | see AC |
+| B `right:-10%;bottom:-10%` in 200x50 at (50, 65) | 230, 100 | see AC |
+| R `left:10%;top:10%`, 100x50 + padding 10px 20px at (280, 5) | 294, 12 | see AC |
+| B `inset-inline-end:10%;inset-block-end:20%` in 100x50 at (280, 125) | 330, 145 | see AC |
+| R `left:10%;top:10%` in auto-height (60 px) 200 wide at (50, 125) | 70, 131 | see AC |
+| B fixed `left:10%;top:80%`, 400x250 viewport | 40, 200 | see AC |
+"""
+
+"""
+Traceability: REQ-WEB-001 — percentage insets resolve against the containing block (CSS Positioned Layout 3 3.1, CSS Logical 1 inset-*).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE_C: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.c{{position:absolute;width:200px;height:50px}}.d{{position:absolute;width:100px;height:50px}}.a{{position:absolute;width:40px;height:20px}}</style></head><body><div class=\"c\" style=\"left:50px;top:5px\"><div class=\"a\" style=\"right:10%;bottom:10%;background:#aa0000\"></div></div><div class=\"c\" style=\"left:50px;top:65px\"><div class=\"a\" style=\"right:-10%;bottom:-10%;background:#0000aa\"></div></div><div class=\"d\" style=\"left:280px;top:5px;padding:10px 20px\"><div class=\"a\" style=\"left:10%;top:10%;background:#aa0000\"></div></div><div class=\"d\" style=\"left:280px;top:125px\"><div class=\"a\" style=\"inset-inline-end:10%;inset-block-end:20%;background:#0000aa\"></div></div><div class=\"c\" style=\"left:50px;top:125px;height:auto\"><div style=\"height:60px\"></div><div class=\"a\" style=\"left:10%;top:10%;background:#aa0000\"></div></div><div class=\"a\" style=\"position:fixed;left:10%;top:80%;background:#0000aa\"></div></body></html>"
+
+var g_c4: [u32] = []
+var g_c1: [u32] = []
+
+fn _pc(k: i32) -> [u32]:
+    if k == 4:
+        if g_c4.len() == 0:
+            g_c4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_C, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_c4
+    if g_c1.len() == 0:
+        g_c1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_C, CSS_W, CSS_H, 1, "cpu_simd")
+    g_c1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+# "x0..x1 y0..y1" device bounding box of colour want in a CSS rect.
+fn _bbox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pc(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _cases(k: i32) -> text:
+    val end_sides = _bbox(k, 0, 0, 280, 60, "R")
+    val negative = _bbox(k, 0, 60, 280, 125, "B")
+    val padding_box = _bbox(k, 280, 0, 400, 60, "R")
+    val logical_end = _bbox(k, 280, 120, 400, 180, "B")
+    val auto_height = _bbox(k, 0, 125, 280, 190, "R")
+    val fixed = _bbox(k, 0, 190, 280, 250, "B")
+    "{end_sides} | {negative} | {padding_box} | {logical_end} | {auto_height} | {fixed}"
+
+describe "A percentage inset of an abspos box resolves against its containing block (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_cases(4)).to_equal("760..919 120..199 | 920..1079 400..479 | 1176..1335 48..127 | 1320..1479 580..659 | 280..439 524..603 | 160..319 800..879")
+    it "AC-2: k=1":
+        expect(_cases(1)).to_equal("190..229 30..49 | 230..269 100..119 | 294..333 12..31 | 330..369 145..164 | 70..109 131..150 | 40..79 200..219")
+
+# Auto-sized boxes (the abs width / height paths) and explicit `auto`
+# insets. Chrome 159 rects, same oracle: R `left:10%;right:10%;top:10%;
+# bottom:10%` in 200x50 at (50, 5) is (70, 10) 160x40; B `inset:10%` at
+# (50, 65) is (70, 70) 160x40; R 40x20 `left/right/top/bottom:auto` in
+# 100x50 at (280, 5) stays at the static position (280, 5); B 40x20
+# `inset:auto auto auto auto` at (280, 65) is (280, 65); R
+# `left:-10%;right:30%;top:20%;height:20px` at (50, 125) is (30, 135) 160x20.
+val PAGE_D: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.c{{position:absolute;width:200px;height:50px}}.d{{position:absolute;width:100px;height:50px}}.a{{position:absolute}}</style></head><body><div class=\"c\" style=\"left:50px;top:5px\"><div class=\"a\" style=\"left:10%;right:10%;top:10%;bottom:10%;background:#aa0000\"></div></div><div class=\"c\" style=\"left:50px;top:65px\"><div class=\"a\" style=\"inset:10%;background:#0000aa\"></div></div><div class=\"d\" style=\"left:280px;top:5px\"><div class=\"a\" style=\"width:40px;height:20px;left:auto;right:auto;top:auto;bottom:auto;background:#aa0000\"></div></div><div class=\"d\" style=\"left:280px;top:65px\"><div class=\"a\" style=\"width:40px;height:20px;inset:auto auto auto auto;background:#0000aa\"></div></div><div class=\"c\" style=\"left:50px;top:125px\"><div class=\"a\" style=\"left:-10%;right:30%;top:20%;height:20px;background:#aa0000\"></div></div></body></html>"
+
+var g_d4: [u32] = []
+var g_d1: [u32] = []
+
+fn _pd(k: i32) -> [u32]:
+    if k == 4:
+        if g_d4.len() == 0:
+            g_d4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_D, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_d4
+    if g_d1.len() == 0:
+        g_d1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_D, CSS_W, CSS_H, 1, "cpu_simd")
+    g_d1
+
+fn _bbox_d(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pd(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _auto_cases(k: i32) -> text:
+    val all_four = _bbox_d(k, 0, 0, 280, 60, "R")
+    val shorthand = _bbox_d(k, 0, 60, 280, 120, "B")
+    val auto_longhands = _bbox_d(k, 280, 0, 400, 60, "R")
+    val auto_shorthand = _bbox_d(k, 280, 60, 400, 120, "B")
+    val negative_start = _bbox_d(k, 0, 125, 280, 190, "R")
+    "{all_four} | {shorthand} | {auto_longhands} | {auto_shorthand} | {negative_start}"
+
+describe "Percentage insets size an auto box; explicit auto insets keep the static position (Chrome 159)":
+    it "AC-3: k=4":
+        expect(_auto_cases(4)).to_equal("280..919 40..199 | 280..919 280..439 | 1120..1279 20..99 | 1120..1279 260..339 | 120..759 540..619")
+    it "AC-4: k=1":
+        expect(_auto_cases(1)).to_equal("70..229 10..49 | 70..229 70..109 | 280..319 5..24 | 280..319 65..84 | 30..189 135..154")

@@ -4,8 +4,11 @@
 # MIR function blocks. Used by the driver's weave_aop() step.
 
 use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature}
-use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, JoinPointKind, AdviceForm}
+use compiler.hir.hir_types.{SymbolId, HirAttrAccessV1, hir_attr_access_kind_name_v1}
+use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, JoinPointKind, AdviceForm, WeavingConfig, WeavingDiagnostic, weavingconfig_all_rules, AopTargetContext, aop_pointcut_matches_target, aop_is_semantic_artifact_attr}
+use compiler.frontend.join_point_attr_registry.{join_point_attr_names_of}
 
 # ============================================================================
 # AOP Weave Accounting (W2-B)
@@ -268,6 +271,16 @@ pub fn aspect_static_placement_v1(call: AdviceCallInfo) -> Result<StaticAspectPl
                 return Err("AOP-E-PLACEMENT: instruction error outcome is unavailable")
             kind = AspectPlacementKindV1.AtInstruction
             before = call.form == AdviceForm.Before
+        case JoinPointKind.FieldGet:
+            if call.form == AdviceForm.AfterError:
+                return Err("AOP-E-PLACEMENT: instruction error outcome is unavailable")
+            kind = AspectPlacementKindV1.AtInstruction
+            before = call.form == AdviceForm.Before
+        case JoinPointKind.FieldSet:
+            if call.form == AdviceForm.AfterError:
+                return Err("AOP-E-PLACEMENT: instruction error outcome is unavailable")
+            kind = AspectPlacementKindV1.AtInstruction
+            before = call.form == AdviceForm.Before
         case JoinPointKind.Error:
             return Err("AOP-E-PLACEMENT: instruction error edge is unavailable")
         case _:
@@ -345,15 +358,111 @@ fn apply_weaving_result(func: MirFunction, result: WeavingResult) -> MirFunction
 
 fn make_advice_call_inst(advice_fn_name: text) -> MirInst:
     """Create a MIR Call instruction to an advice function (void -> void)."""
-    val func_operand = MirOperand(kind: MirOperandKind.Const(
-        MirConstValue.Str(advice_fn_name),
-        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-            params: [],
-            return_type: MirType.unit(),
-            is_variadic: false
-        )))
-    ))
+    val func_operand = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(advice_fn_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [],
+                return_type: MirType.unit(),
+                is_variadic: false
+            )))
+        ),
+        call_origin: MirCallOrigin.Source
+    )
     MirInst(
         kind: MirInstKind.Call(None, func_operand, []),
         span: None
     )
+
+# ============================================================================
+# Field-Access Attribute Site Weaving (MirModule.attr_sites -> get/set/attr)
+# ============================================================================
+
+fn _mir_find_attr_inst_slot(func: MirFunction, want_write: bool) -> (i64, i64):
+    for block in func.blocks:
+        var idx = 0
+        for inst in block.instructions:
+            val matches_kind = match inst.kind:
+                case MirInstKind.SetField(_, _, _): want_write
+                case MirInstKind.GetField(_, _, _): not want_write
+                case _: false
+            if matches_kind:
+                return (block.id.id, idx)
+            idx = idx + 1
+    if func.blocks.len() > 0 and func.blocks[0].instructions.len() > 0:
+        return (func.blocks[0].id.id, 0)
+    (-1, -1)
+
+fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sites: [HirAttrAccessV1], config: WeavingConfig) -> [AdviceCallInfo]:
+    if not config.enabled or attr_sites.len() == 0:
+        return []
+    val all_rules = weavingconfig_all_rules(config)
+    val fn_attrs = join_point_attr_names_of(module_name, func.name)
+    val is_sem = aop_is_semantic_artifact_attr(fn_attrs)
+    var calls: [AdviceCallInfo] = []
+    for site in attr_sites:
+        if site.function != func.name:
+            continue
+        val kind_name = hir_attr_access_kind_name_v1(site.kind)
+        if kind_name != "read" and kind_name != "write" and kind_name != "read_modify_write":
+            continue
+        val target = AopTargetContext(
+            fn_name: site.function,
+            module_path: module_name,
+            attributes: fn_attrs,
+            access_kind: kind_name,
+            field_target: "{site.class_name}.{site.attr}",
+            is_semantic_artifact: is_sem
+        )
+        for rule in all_rules:
+            val is_field_rule = rule.predicate_text.contains("get") or rule.predicate_text.contains("set")
+            if not is_field_rule:
+                continue
+            if aop_pointcut_matches_target(rule.predicate_text, target):
+                val want_write = kind_name == "write" or (kind_name == "read_modify_write" and rule.predicate_text.contains("set"))
+                val slot = _mir_find_attr_inst_slot(func, want_write)
+                if slot.0 >= 0:
+                    val jp_kind = if want_write: JoinPointKind.FieldSet else: JoinPointKind.FieldGet
+                    calls.push(AdviceCallInfo(
+                        join_point_kind: jp_kind,
+                        advice_function: rule.advice_function,
+                        form: rule.form,
+                        block_id: slot.0,
+                        instruction_index: slot.1
+                    ))
+    calls
+
+fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig) -> (MirModule, [WeavingDiagnostic]):
+    if not config.enabled or mir_mod.attr_sites.len() == 0:
+        return (mir_mod, [])
+    var woven_functions: Dict<SymbolId, MirFunction> = {}
+    var diags: [WeavingDiagnostic] = []
+    for func in mir_mod.functions.values():
+        val calls = mir_collect_attr_site_calls_v1(func, mir_mod.name, mir_mod.attr_sites, config)
+        if calls.len() == 0:
+            woven_functions[func.symbol] = func
+        else:
+            val wr = WeavingResult(join_points_woven: calls.len(), advices_inserted: calls.len(), advice_calls: calls, diagnostics: [])
+            match apply_weaving_result_checked_v1(func, wr):
+                case Ok(wf):
+                    woven_functions[func.symbol] = wf
+                    aop_weave_accounting_add(calls.len())
+                case Err(msg):
+                    diags.push(WeavingDiagnostic.error(msg))
+                    woven_functions[func.symbol] = func
+    val updated = MirModule(
+        mir_mod.name,
+        woven_functions,
+        mir_mod.statics,
+        mir_mod.constants,
+        mir_mod.types,
+        mir_mod.external_layout_traces,
+        mir_mod.collection_plan_explanations,
+        mir_mod.enum_semantic_declarations,
+        mir_mod.attr_sites,
+        mir_mod.initializer_plan_v1,
+        mir_mod.xray_ring_wrap
+    )
+    (updated, diags)
+
+export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1

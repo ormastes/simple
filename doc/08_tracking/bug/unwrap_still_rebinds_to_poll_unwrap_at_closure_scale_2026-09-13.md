@@ -273,3 +273,19 @@ Concur with the most recent in-record triage; no fresh reproduction attempted
 and owner unchanged.
 Residual rebind counting needs a rebuilt Stage 2 candidate and disassembly on
 the producer lane; none of that is constructible on this Windows seed lane.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Not attempted: leading hypothesis is in seed mangle.rs; acceptance needs a fresh Stage-2 candidate and bl-edge count.
+
+---
+
+## Addendum 2026-11-29 (p3-wk, `work/p3-seed-rebuild-20261129`) — STAYS OPEN, blocked (Cranelift 504-module closure clean; LLVM Stage-2 `bl`-edge count unavailable on Windows)
+
+1. **Seed resolver state verified:** `src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs`, `codegen/instr/closures_structs.rs`, and `codegen/llvm/functions.rs` already contain the four enum-helper guards listed in Runs 18/19 (`enum_helper_owner_matches`, `is_enum_helper_method`, `enum_helper_payload_qualifier`, Cranelift method-segment guard). `cargo test --release -p simple-compiler --lib mangle`: **48 passed, 0 failed**.
+2. **Cranelift closure-scale probe (`SIMPLE_NATIVE_BUILD_RUST=1 ... native-build --backend cranelift --entry-closure`, 504 compiler+stdlib modules):**
+   - Disassembly (`llvm-objdump -d`) of `compiler__common___Attributes__layout_attrs__parse_platform_attrs` (one of the 109 named survivor functions) shows every `.unwrap()` lowering to `rt_unwrap_or_self`, `rt_unwrap_or_trap`, and `rt_enum_payload`.
+   - Across all 504 compiled modules, **0** `*_dot_unwrap` references appear (`Poll.unwrap` itself was also replaced by free `fn poll_unwrap` in `src/lib/nogc_async_mut/async/poll.spl`).
+3. **Why still blocked:** Acceptance requires counting `bl` edges to `Poll.unwrap` (or replacement `*_dot_unwrap` methods such as `FailSafeResult.unwrap`) in a **full LLVM-backend Stage-2 bootstrap binary** (`--backend llvm`). On this Windows seed (`native backend 'llvm' is not available in this build; rebuild the Rust driver with --features llvm`), `--backend llvm` is unavailable, so the LLVM Stage-2 `bl`-edge emitter hypothesis from Runs 18/19 cannot be confirmed or retired here. Remains OPEN (`blocked`) for an LLVM-enabled Stage-2 bootstrap lane.

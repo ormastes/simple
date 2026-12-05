@@ -28,6 +28,8 @@
 #
 # Env: SEED, CLANG_BIN, SKIP_STAGE=1, SKIP_KERNEL=1, QEMU_MEM (2G), BOOT_WAIT.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
@@ -68,7 +70,7 @@ if [ "${SKIP_STAGE:-1}" != "1" ] || [ ! -f "$IMG" ]; then
     # lane C4, where the same object is linked and RUN in-guest.
     printf 'int puts(const char *);\nint main(void){ puts("hello, world"); return 7; }\n' \
         > build/os/elfexec/stageD/hello.c
-    SIZE="$(stat -c%s "$CLANG_BIN")"; echo "$SIZE" > build/os/elfexec/payload_size.txt
+    SIZE="$(host_stat_size "$CLANG_BIN")"; echo "$SIZE" > build/os/elfexec/payload_size.txt
     MKOUT="$(SIMPLE_LIB="${SIMPLE_LIB:-src}" "$SEED" run scripts/os/fsexec_mkimg_big.spl 2>&1)"
     TOTAL="$(echo "$MKOUT" | sed -n 's/.*total_bytes=\([0-9][0-9]*\).*/\1/p' | tail -1)"
     [ -n "$TOTAL" ] || { echo "[uefi-scp] could not parse total_bytes"; exit 1; }
@@ -113,7 +115,7 @@ if [ "${SKIP_KERNEL:-0}" != "1" ] || [ ! -f "$KERNEL" ]; then
         --linker-script "$LINKER" 2>&1 | tail -40
     [ -f "$KERNEL" ] || { echo "[uefi-scp] KERNEL BUILD FAILED"; exit 1; }
 fi
-echo "[uefi-scp] kernel=$KERNEL ($(stat -c%s "$KERNEL") bytes)"
+echo "[uefi-scp] kernel=$KERNEL ($(host_stat_size "$KERNEL") bytes)"
 if command -v readelf >/dev/null 2>&1; then
     KBASE="$(readelf -l "$KERNEL" 2>/dev/null | awk '/LOAD/{print $3; exit}')"
     echo "[uefi-scp] kernel first PT_LOAD vaddr = $KBASE (want 0x0000000008000000)"
@@ -238,7 +240,7 @@ if ! grep -qa "oo-nvme\] persist /hello.o -> OK" "$SERIAL" 2>/dev/null; then
     elif grep -qa "heap:stream-open-ok" "$SERIAL" 2>/dev/null \
        && ! grep -qa "ring3 program exited" "$SERIAL" 2>/dev/null; then
         echo "[uefi-scp] FAIL: clang image opened but never finished (accel=$ACCEL_MODE, waited ${j}s of ${CLANG_WAIT}s)"
-        echo "[uefi-scp]       payload is $(stat -c%s "$CLANG_BIN" 2>/dev/null) bytes; raise CLANG_WAIT or enable KVM"
+        echo "[uefi-scp]       payload is $(host_stat_size "$CLANG_BIN" 2>/dev/null) bytes; raise CLANG_WAIT or enable KVM"
     elif grep -qa "heap:stream-open-fail" "$SERIAL" 2>/dev/null; then
         echo "[uefi-scp] FAIL: guest could not open the clang image (stream-open-fail)"
     else
@@ -266,7 +268,7 @@ kill "$QEMU_PID" 2>/dev/null || true; sleep 1
 if [ ! -s "$SCRATCH/retrieved_uefi.o" ]; then
     echo "FAIL: $SCRATCH/retrieved_uefi.o missing or empty"; exit 1
 fi
-echo "[uefi-scp] retrieved_uefi.o size=$(stat -c%s "$SCRATCH/retrieved_uefi.o")"
+echo "[uefi-scp] retrieved_uefi.o size=$(host_stat_size "$SCRATCH/retrieved_uefi.o")"
 llvm-readobj -h "$SCRATCH/retrieved_uefi.o" 2>/dev/null | grep -E "Type|Machine" || true
 # NB: guard against `set -e` — a_uefi.out intentionally returns 7 (non-zero),
 # which would otherwise abort the script before the exit-code check prints.

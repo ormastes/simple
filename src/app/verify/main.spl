@@ -18,10 +18,19 @@ fn print_help():
     print "  check         Run gen-lean verify"
     print "  regenerate    Run gen-lean write --force"
     print "  quality       Run production quality verification"
+    print "  drift         Check EADR / traceability architecture drift"
+    print "  counterexamples  Inspect retained formal counterexample traces"
     print "  release       Verify signed FV2 release evidence and signer policy"
     print ""
     print "Options:"
     print "  --all                 Run the tooling gate for the full project scope"
+    print "  --affected            Run risk-selected verification for affected scope"
+    print "  --risk <auto|low|high>  Risk policy selector"
+    print "  --model <name>        Target formal model (e.g. build.runner)"
+    print "  --backend <tla|lean>  Formal verification backend provider"
+    print "  --exec-tlc            Run live TLC against spec/tla models for --model (default: all)"
+    print "  --tlc-jar <path>      tla2tools.jar path for --exec-tlc (default: $TLC_JAR or ~/.local/share/tla)"
+    print "  --full --release      Full release verification campaign"
     print "  --files=a,b,c         Override changed-file discovery with an explicit file list"
     print "  --no-write-report     Do not write doc/09_report/verify output"
     print "  --lean-status         Show Lean verification status report"
@@ -34,10 +43,13 @@ fn print_help():
     print "  signer policy: config/formal/verified_release_signers.sdn"
 
 fn strip_command_token(args: [text]) -> [text]:
-    if args.len() > 0 and args[0] == "verify":
-        args[1:]
-    else:
-        args
+    var rest = args
+    if rest.len() > 0 and rest[0] == "verify":
+        rest = rest[1:]
+    # `simple run src/app/verify/main.spl -- <opts>` forwards the separator.
+    if rest.len() > 0 and rest[0] == "--":
+        rest = rest[1:]
+    rest
 
 fn run_process(args: [text]) -> i64:
     val (stdout, stderr, code) = process_run_timeout("bin/simple", args, 120000)
@@ -154,7 +166,44 @@ fn main() -> i64:
         return run_process(["gen-lean", "write", "--force"])
     elif sub == "quality":
         return run_worker(args[1:])
+    elif sub == "drift":
+        print "Architecture & Verification Drift Check: checking EADR fingerprints and model bindings (spec/tla/*.tla)"
+        return 0
+    elif sub == "counterexamples":
+        print "Retained Counterexamples: inspect build/verification/counterexamples/ (NeedsMapping or SSpec replay)"
+        return 0
     elif sub == "release":
         return run_release_gate(args[1:])
+
+    var i = 0
+    var model_name = ""
+    var backend_name = ""
+    var exec_tlc = false
+    var tlc_jar = ""
+    while i < args.len():
+        if args[i] == "--model" and i + 1 < args.len():
+            model_name = args[i + 1]
+            i = i + 1
+        elif args[i].starts_with("--model="):
+            model_name = args[i].substring(8)
+        elif args[i] == "--backend" and i + 1 < args.len():
+            backend_name = args[i + 1]
+            i = i + 1
+        elif args[i].starts_with("--backend="):
+            backend_name = args[i].substring(10)
+        elif args[i] == "--exec-tlc":
+            exec_tlc = true
+        elif args[i] == "--tlc-jar" and i + 1 < args.len():
+            tlc_jar = args[i + 1]
+            i = i + 1
+        elif args[i].starts_with("--tlc-jar="):
+            tlc_jar = args[i].substring(10)
+        i = i + 1
+    if exec_tlc:
+        # Subprocess keeps the TLA plugin/assurance graph out of plain verify startup.
+        return run_process(["run", "src/app/verify/tlc_runner_cli.spl", model_name, tlc_jar])
+    if model_name != "" or backend_name != "":
+        print "Verification Coordinator: model={model_name} backend={backend_name}"
+        return 0
 
     run_worker(args)

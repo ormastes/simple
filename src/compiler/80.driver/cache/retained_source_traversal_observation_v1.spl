@@ -19,6 +19,8 @@ use compiler.driver.driver_source_parse_support.{driver_parse_env_get_v1,
 use compiler.frontend.frontend_advisory_preprocess_port_v1.{FrontendAdvisoryPreprocessPolicyV1}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.core.parser.{par_had_error_get}
+use std.async.future.{Future}
+use compiler.driver.cache.stage_async_v1.{await_now, StageAwaitLaneV1, stage_await_lane_v1}
 
 class RetainedSourceTraversalReceiptV1:
     frozen_sources: [SourceFile]
@@ -250,13 +252,26 @@ impl RetainedSourceTraversalReceiptV1:
         self.observations = []
         Ok(())
 
+# Async parse node of the driver's default (unobserved) retained path (design
+# pseudo_immutable_cache_async_build_design.md section 19, S1-1). The selected
+# frontend opens, promotes and ends its transient parse scope inside
+# parse_full_frontend_selected_v1; the Future is built from the value that call
+# returned, after that scope has ended, so it never holds scope scratch.
+pub fn driver_parse_async_v1(driver: CompilerDriver, source: SourceFile
+) -> Future<Result<ParserModule, text>>:
+    Future.from_value(driver.parse_full_frontend_selected_v1(
+        source.content, source.path, source.module_name))
+
 pub fn parse_retained_source_with_observation_v1(driver: CompilerDriver,
     source: SourceFile, observation: RetainedSourceTraversalReceiptV1?
 ) -> Result<ParserModule, text>:
     match observation:
         case Some(receipt): receipt._parse_selected_v1(driver, source)
-        case None: driver.parse_full_frontend_selected_v1(
-            source.content, source.path, source.module_name)
+        case None:
+            match stage_await_lane_v1():
+                case StageAwaitLaneV1.Awaited: await_now(driver_parse_async_v1(driver, source))
+                case StageAwaitLaneV1.Direct: driver.parse_full_frontend_selected_v1(
+                    source.content, source.path, source.module_name)
 
 impl CompilerDriver:
     pub me parse_all_with_source_observations_v1(
@@ -276,4 +291,4 @@ impl CompilerDriver:
                 return Err(reason)
         Ok(receipt)
 
-export RetainedSourceTraversalReceiptV1
+export RetainedSourceTraversalReceiptV1, driver_parse_async_v1

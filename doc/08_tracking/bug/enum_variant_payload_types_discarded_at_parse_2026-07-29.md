@@ -85,3 +85,13 @@ change (pre-empting the owner decision is explicitly out of scope).
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Source re-check at this base: the semantic API checker still has `case Enum(_): pass` and no wired walk of the now-available flat `variant_payload_*` lists. Per this record's disposition the lint integration requires a separately reviewed owner and acceptance scope; a P3 batch lane wiring it would pre-empt that decision. The remaining routing (payload types through `check_type_text` with MC-API-002 semantics) is mechanical for the owner lane.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **LIVE VERIFIED & CLOSED**.
+- **Source check:** `src/compiler/35.semantics/lint/semantic_api/checker.spl:267-274` wires `case Enum(enum_def):` through `check_enum_payload_texts` for unit, tuple, and struct enum variant payloads.
+- **Live tests (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --timeout 60`):**
+  - `test/01_unit/compiler/frontend/enum_payload_capture_spec.spl`: `8 total, 8 passed, 0 failed`
+  - `test/01_unit/compiler/lint/semantic_api_checker_spec.spl`: `19 total, 19 passed, 0 failed`
+  - `test/01_unit/compiler/lint/semantic_api_exported_graph_spec.spl`: `22 total, 22 passed, 0 failed`
+- **Status:** `fix-implemented-verification-pending` -> `closed` (shard `doc/08_tracking/bug/db/enum_variant_payload_types_discarded_at_parse_2026-07-29.sdn` updated and resealed).

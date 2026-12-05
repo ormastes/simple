@@ -117,3 +117,44 @@ repro under `<tmp>/dot.1/` still needs a rebuilt producer.
 - **Source & driver verification:** Confirmed `module_canonical_fold_name`, `module_surface_admitted_logical_id_v1` (`src/compiler/80.driver/driver_source_parse_streaming.spl`), `driver_entry_closure_core.spl`, and `core_codegen.spl` uniformly preserve canonical identity for dotted paths.
 - **Checks run on `release/1.0.0`:** `dotted_source_entry_identity_spec.spl` (9/9 pass), `module_canonical_fold_name_spec.spl` (4/4 pass), `scripts/check/check-stage-binaries-runnable.shs --selftest` (11/11 fixtures pass), `sh -n scripts/check/check-stage-binaries-runnable.shs` (pass).
 - **Script disposition:** Kept `scripts/check/check-stage-binaries-runnable.shs:339,712` (`# @workaround bug=native_build_entry_main_undefined_when_source_path_has_dot_2026_10_20`); historical/tracked stage binaries and host `$TMPDIR` probing still depend on it until Stage 3 native `<tmp>/dot.1/` verification qualifies rebuilt producers.
+
+## Windows Stage 3 native evidence (2026-11-29)
+
+The published Windows x86_64 MSVC `rc-1.0.0-rc.68` bootstrap compiler
+(`56ad7d154571ca125c7220dd6071a1843fba5731`, executable SHA256
+`35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`)
+contains the prior entry-closure fix. An isolated Git
+fixture supplied `plain/hello.spl`, `dot.1/hello.spl`, and `dot.2/hello.spl`.
+Each was outside the fixture's `src/` package roots. The process set
+`SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` and an isolated `SIMPLE_CACHE` and ran
+`native-build <entry> --emit-entry-object -o <object>` for each fixture.
+
+The plain case generated a cached x64 COFF object with a defined
+`__simple_main`; the explicit destination then refused publication with
+`entry-object-destination-root-unavailable`. Both dotted cases kept their
+distinct source names through HIR and reached MIR and native scheduling as
+`dot.hello`. Both refused with `entry-object dependency ObjectReady
+unavailable: dot.hello` before object generation. These outcomes establish the
+MIR owner regression and leave link/run verification pending.
+
+`driver_pipeline_lowering.spl` names the physical MIR module through
+`mir_layout_canonical_module_name`, which delegates to `hir_symbol_owner_module`.
+The older normalizer dropped all numeric segments after converting physical
+paths to dotted text. External source owners now keep the numeric segments of
+their path-derived names. Repository tier and bare logical alias normalization
+retain their existing rules. New unit cases cover both HIR owner names and the
+MIR physical schedule.
+
+A four-module rc.68 diagnostic linked and executed the original and repaired
+owners together on Windows. The repaired source SHA256 was
+`d4146c18eb6bd97bda4078dcc26806ca343013eed2302351eafd1501d7b8c1d8`.
+The diagnostic confirmed the old collapse, both repaired `.spl` directory
+names, a numeric filename suffix, and the compiler-tier, logical numeric,
+std and `.sdn` alias controls. The emitted x86-64 COFF entry references both
+owners. It built with local LLVM 23.1.2, pinned runtime source from
+`56ad7d154571`, and a 16 GiB diagnostic reserve. The build and executable
+both exited 0, with output `dotted-owner-final-pass`.
+
+Retirement still requires a rebuilt producer to link and execute the dotted
+fixtures and a compatibility check for the historical stage binaries covered
+by the runnable gate.

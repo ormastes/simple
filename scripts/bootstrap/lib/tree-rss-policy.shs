@@ -42,6 +42,13 @@
 # Explicit SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB is a separate compiler-only
 # opt-in, admitted by both owners under 75% of fresh real total AND available
 # memory. It requires enforced scope, declared workers and an explicit cap.
+# Because available memory moves with other sessions' load, an admission that
+# fails ONLY on the available bound first waits for the pressure to clear:
+# it re-reads /proc/meminfo every 5 s for up to
+# SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S seconds (default 120, 0 = refuse at
+# the first check as before, values above 3600 are refused) and fails closed
+# only when the request still does not fit. Every other bound (previous
+# ceiling, total bound, explicit cap) is time-invariant and refuses at once.
 #
 # Precedence per knob: SIMPLE_BOOTSTRAP_TREE_RSS_<KNOB> > SIMPLE_HOST_TREE_RSS_
 # <KNOB> / host config (scripts/setup/host-env.shs --get) > built-in default.
@@ -332,6 +339,61 @@ bootstrap_tree_rss_probe_host() {
   bootstrap_tree_rss_host_total_source=unknown
 }
 
+# Enclosing cgroup v2 memory limit (2026-12-01). /proc/meminfo is the HOST;
+# a lane that wraps the bootstrap in `systemd-run --user --scope -p
+# MemoryMax=18G` is bounded by the scope, which /proc/meminfo never shows.
+# Measured that day on the 121 GiB aarch64 host: the whole-build plan priced
+# a 41943040 KiB cap from host MemAvailable inside an 18 GiB scope, the
+# kernel memcg OOM killer killed compiler.snapshot at anon-rss 18.5 GiB
+# 7-20 min into stage2-compiler-tests, and systemd (DefaultOOMPolicy=stop)
+# then stopped the scope with SIGTERM, so the run ended as
+# "VERDICT - ABORTED ... exit=143 signal=TERM" with no RSS-cap receipt.
+# Four runs (three lanes) died that way. Sets bootstrap_tree_rss_cgroup_limit_kib
+# (smallest memory.max on the path from the process's cgroup to the root,
+# empty when unlimited or not cgroup v2), bootstrap_tree_rss_cgroup_current_kib
+# (memory.current minus memory.stat `file` of that cgroup: page cache from the
+# earlier cargo/Stage 2 build is reclaimable, as MemAvailable treats it) and
+# bootstrap_tree_rss_cgroup_limit_path. Test hooks, honoured only with
+# BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1: BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT (stands
+# in for /sys/fs/cgroup) and BOOTSTRAP_TREE_RSS_CGROUP_SELF (/proc/self/cgroup).
+bootstrap_tree_rss_probe_cgroup() {
+  bootstrap_tree_rss_cgroup_limit_kib=
+  bootstrap_tree_rss_cgroup_current_kib=
+  bootstrap_tree_rss_cgroup_limit_path=
+  btr_cg_fs=/sys/fs/cgroup
+  btr_cg_self=/proc/self/cgroup
+  if [ "${BOOTSTRAP_TREE_RSS_TEST_FIXTURE:-}" = 1 ]; then
+    btr_cg_fs=${BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT:-$btr_cg_fs}
+    btr_cg_self=${BOOTSTRAP_TREE_RSS_CGROUP_SELF:-$btr_cg_self}
+  fi
+  [ -r "$btr_cg_self" ] || return 0
+  btr_cg_path=$(sed -n 's/^0:://p' "$btr_cg_self" 2>/dev/null | head -n 1)
+  case "$btr_cg_path" in /*) ;; *) return 0 ;; esac
+  while :; do
+    btr_cg_max=
+    [ -r "$btr_cg_fs$btr_cg_path/memory.max" ] &&
+      btr_cg_max=$(cat "$btr_cg_fs$btr_cg_path/memory.max" 2>/dev/null)
+    if bootstrap_tree_rss_is_uint "$btr_cg_max" 18; then
+      btr_cg_kib=$((btr_cg_max / 1024))
+      if [ -z "$bootstrap_tree_rss_cgroup_limit_kib" ] ||
+         [ "$btr_cg_kib" -lt "$bootstrap_tree_rss_cgroup_limit_kib" ]; then
+        bootstrap_tree_rss_cgroup_limit_kib=$btr_cg_kib
+        bootstrap_tree_rss_cgroup_limit_path=$btr_cg_path
+        btr_cg_cur=$(cat "$btr_cg_fs$btr_cg_path/memory.current" 2>/dev/null) || btr_cg_cur=
+        btr_cg_file=$(sed -n 's/^file //p' "$btr_cg_fs$btr_cg_path/memory.stat" 2>/dev/null | head -n 1)
+        bootstrap_tree_rss_is_uint "$btr_cg_file" 18 || btr_cg_file=0
+        bootstrap_tree_rss_cgroup_current_kib=0
+        if bootstrap_tree_rss_is_uint "$btr_cg_cur" 18 && [ "$btr_cg_cur" -gt "$btr_cg_file" ]; then
+          bootstrap_tree_rss_cgroup_current_kib=$(((btr_cg_cur - btr_cg_file) / 1024))
+        fi
+      fi
+    fi
+    [ "$btr_cg_path" != / ] && [ -n "$btr_cg_path" ] || break
+    btr_cg_path=${btr_cg_path%/*}
+    [ -n "$btr_cg_path" ] || btr_cg_path=/
+  done
+}
+
 # bootstrap_tree_rss_ceiling_kib JOBS HOST_TOTAL_KIB -> hard ceiling. JOBS 0
 # (undeclared) or an empty HOST_TOTAL_KIB yields the static ceiling.
 bootstrap_tree_rss_ceiling_kib() {
@@ -400,6 +462,25 @@ bootstrap_tree_rss_headroom_facts() {
     }' "$1"
 }
 
+# SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S: how long an elevated-ceiling
+# admission may wait for transient host memory pressure to clear before it
+# refuses on the available bound alone. Default 120 s; 0 restores the
+# refuse-at-first-check behaviour; a non-decimal or over-3600 value is a
+# refusal, never clamped (a typo in a budget knob must not become a budget).
+# Sets bootstrap_tree_rss_admit_wait_s (not stdout: callers must see a
+# refusal, which a command-substitution subshell would swallow).
+bootstrap_tree_rss_admit_wait_budget() {
+  btr_aw=${SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S:-120}
+  case "$btr_aw" in
+    0) bootstrap_tree_rss_admit_wait_s=0; return 0 ;;
+  esac
+  bootstrap_tree_rss_is_uint "$btr_aw" 4 && [ "$btr_aw" -le 3600 ] || {
+    bootstrap_tree_rss_refusal="tree RSS policy: invalid SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=$btr_aw (want decimal 0..3600)"
+    return 1
+  }
+  bootstrap_tree_rss_admit_wait_s=$btr_aw
+}
+
 bootstrap_tree_rss_admit_ceiling() {
   bootstrap_tree_rss_ceiling_request_kib=0
   bootstrap_tree_rss_ceiling_previous_kib=$bootstrap_tree_rss_ceiling_kib
@@ -427,6 +508,8 @@ bootstrap_tree_rss_admit_ceiling() {
     [ -z "${SIMPLE_PROCESS_TREE_RSS_TEST_FIXTURE+x}" ] || {
       bootstrap_tree_rss_refusal='tree RSS policy: elevated ceiling requires real host memory, explicit workers and enforced compiler scope'; return 1;
     }
+  bootstrap_tree_rss_admit_wait_budget || return 1
+  btr_admit_wait=$bootstrap_tree_rss_admit_wait_s
   btr_facts=$(bootstrap_tree_rss_headroom_facts /proc/meminfo) || {
     bootstrap_tree_rss_refusal='tree RSS policy: real host headroom is unavailable or contradictory'; return 1;
   }
@@ -436,11 +519,31 @@ EOF
   bootstrap_tree_rss_host_total_source=proc-meminfo
   btr_total_bound=$((bootstrap_tree_rss_host_total_kib / 4 * 3))
   btr_available_bound=$((bootstrap_tree_rss_available_kib / 4 * 3))
+  btr_admit_waited=0
+  if [ "$btr_requested" -gt "$bootstrap_tree_rss_ceiling_previous_kib" ] &&
+    [ "$btr_requested" -le "$btr_total_bound" ] &&
+    [ "$btr_explicit" -le "$btr_requested" ] &&
+    [ "$btr_requested" -gt "$btr_available_bound" ] && [ "$btr_admit_wait" -gt 0 ]; then
+    # Every time-invariant bound admits and only available_bound refuses:
+    # that bound moves with other sessions' load, so a transient dip at the
+    # instant of admission must not fail the row closed. Poll for recovery
+    # inside the wait budget; genuine insufficiency still refuses below.
+    while [ "$btr_admit_waited" -lt "$btr_admit_wait" ]; do
+      sleep 5
+      btr_admit_waited=$((btr_admit_waited + 5))
+      btr_facts=$(bootstrap_tree_rss_headroom_facts /proc/meminfo) || break
+      read -r bootstrap_tree_rss_host_total_kib bootstrap_tree_rss_available_kib bootstrap_tree_rss_available_source <<EOF
+$btr_facts
+EOF
+      btr_available_bound=$((bootstrap_tree_rss_available_kib / 4 * 3))
+      [ "$btr_requested" -le "$btr_available_bound" ] && break
+    done
+  fi
   [ "$btr_requested" -gt "$bootstrap_tree_rss_ceiling_previous_kib" ] &&
     [ "$btr_requested" -le "$btr_total_bound" ] &&
     [ "$btr_requested" -le "$btr_available_bound" ] &&
     [ "$btr_explicit" -le "$btr_requested" ] || {
-      bootstrap_tree_rss_refusal="tree RSS policy: compiler ceiling $btr_requested refused (previous=$bootstrap_tree_rss_ceiling_previous_kib total_bound=$btr_total_bound available_bound=$btr_available_bound cap=$btr_explicit)"; return 1;
+      bootstrap_tree_rss_refusal="tree RSS policy: compiler ceiling $btr_requested refused (previous=$bootstrap_tree_rss_ceiling_previous_kib total_bound=$btr_total_bound available_bound=$btr_available_bound cap=$btr_explicit$(if [ "$btr_admit_waited" -gt 0 ]; then printf ' waited_s=%s' "$btr_admit_waited"; fi))"; return 1;
     }
   bootstrap_tree_rss_ceiling_kib=$btr_requested
   bootstrap_tree_rss_ceiling_admission=elevated
@@ -604,6 +707,15 @@ bootstrap_tree_rss_resolve() {
     if [ "$btr_cap" -gt "$bootstrap_tree_rss_ceiling_kib" ]; then
       btr_cap=$bootstrap_tree_rss_ceiling_kib
       bootstrap_tree_rss_bound=hard-ceiling
+    fi
+    if [ -z "${BOOTSTRAP_TREE_RSS_MEMINFO_PATH+x}" ] || [ -n "${BOOTSTRAP_TREE_RSS_CGROUP_SELF:-}${BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT:-}" ]; then
+      bootstrap_tree_rss_cgroup_limit_kib=
+      bootstrap_tree_rss_probe_cgroup
+      if [ -n "$bootstrap_tree_rss_cgroup_limit_kib" ] && [ "$btr_cap" -gt "$bootstrap_tree_rss_cgroup_limit_kib" ]; then
+        btr_cap=$bootstrap_tree_rss_cgroup_limit_kib
+        [ "$btr_cap" -ge "$BOOTSTRAP_TREE_RSS_FLOOR_KIB" ] || btr_cap=$BOOTSTRAP_TREE_RSS_FLOOR_KIB
+        bootstrap_tree_rss_bound=cgroup-limit
+      fi
     fi
     bootstrap_tree_rss_cap_kib=$btr_cap
   fi
@@ -922,6 +1034,29 @@ bootstrap_tree_rss_whole_build_plan() {
     bootstrap_tree_rss_refusal="tree RSS policy: whole-build phase needs host RAM evidence (host RAM unknown via ${bootstrap_tree_rss_host_total_source}): one full-CLI build worker requires ${btr_wb_one} KiB (${btr_wb_price}) and cannot be bounded without the host total"
     return 1
   }
+  # Enclosing cgroup limit (bootstrap_tree_rss_probe_cgroup). A host-memory
+  # fixture run probes it only with its own cgroup fixture, so selftests stay
+  # independent of the scope that runs them.
+  bootstrap_tree_rss_cgroup_limit_kib=
+  btr_wb_cg_note=
+  if [ -z "${BOOTSTRAP_TREE_RSS_MEMINFO_PATH+x}" ] || [ -n "${BOOTSTRAP_TREE_RSS_CGROUP_SELF:-}" ]; then
+    bootstrap_tree_rss_probe_cgroup
+  fi
+  if [ -n "$bootstrap_tree_rss_cgroup_limit_kib" ]; then
+    btr_wb_cg_need=$((BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB + BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB))
+    [ "$bootstrap_tree_rss_cgroup_limit_kib" -ge "$btr_wb_cg_need" ] || {
+      bootstrap_tree_rss_refusal="tree RSS policy: whole-build phase runs in cgroup ${bootstrap_tree_rss_cgroup_limit_path} with memory.max ${bootstrap_tree_rss_cgroup_limit_kib} KiB, below one full-CLI build worker's floor ${btr_wb_cg_need} KiB (base ${BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB} + worker floor ${BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB}); the memcg OOM killer would end the phase and systemd would report it as SIGTERM (exit 143). Raise the scope limit (systemd-run -p MemoryMax) well above ${btr_wb_one} KiB (one worker at floor x margin): the plan still keeps 3/4 of available and the host reserve inside the scope"
+      return 1
+    }
+    # Only AVAILABLE is clamped: every plan budget is already bounded by 3/4
+    # of it, and pricing host_pct off the scope would demote a dedicated
+    # scope to small-host mode.
+    btr_wb_cg_free=$((bootstrap_tree_rss_cgroup_limit_kib - bootstrap_tree_rss_cgroup_current_kib))
+    if [ -z "$bootstrap_tree_rss_host_available_kib" ] || [ "$btr_wb_cg_free" -lt "$bootstrap_tree_rss_host_available_kib" ]; then
+      bootstrap_tree_rss_host_available_kib=$btr_wb_cg_free
+    fi
+    btr_wb_cg_note="; bounded by cgroup ${bootstrap_tree_rss_cgroup_limit_path} memory.max ${bootstrap_tree_rss_cgroup_limit_kib} KiB (current ${bootstrap_tree_rss_cgroup_current_kib} KiB)"
+  fi
   bootstrap_tree_rss_knob HOST_PCT tree_rss_host_pct "$BOOTSTRAP_TREE_RSS_HOST_PCT_DEFAULT" 2 "$btr_wb_root" || return 1
   btr_wb_pct=$btr_k_value
   [ "$btr_wb_pct" -le "$BOOTSTRAP_TREE_RSS_HOST_PCT_MAX" ] || {
@@ -1083,7 +1218,7 @@ bootstrap_tree_rss_whole_build_plan() {
       return 1
     }
   fi
-  bootstrap_tree_rss_plan_summary="whole-build phase: workers ${bootstrap_tree_rss_plan_workers} (requested ${btr_wb_requested}, host budget fits ${btr_wb_fit}, timeout scale x${bootstrap_tree_rss_plan_timeout_scale}), cap ${bootstrap_tree_rss_plan_cap_kib} KiB = ${btr_wb_price}$([ "$btr_wb_small" = 1 ] || printf ' x %s' "$bootstrap_tree_rss_plan_workers"), host budget ${btr_wb_budget} KiB (${btr_wb_budget_bound}; host RAM via ${bootstrap_tree_rss_host_total_source}), default ceiling ${btr_wb_default_ceiling} KiB, elevated ceiling ${bootstrap_tree_rss_plan_ceiling_kib} KiB, bound ${bootstrap_tree_rss_plan_bound}${btr_wb_avail_note}${btr_wb_cli_note}${btr_wb_floor_note}"
+  bootstrap_tree_rss_plan_summary="whole-build phase: workers ${bootstrap_tree_rss_plan_workers} (requested ${btr_wb_requested}, host budget fits ${btr_wb_fit}, timeout scale x${bootstrap_tree_rss_plan_timeout_scale}), cap ${bootstrap_tree_rss_plan_cap_kib} KiB = ${btr_wb_price}$([ "$btr_wb_small" = 1 ] || printf ' x %s' "$bootstrap_tree_rss_plan_workers"), host budget ${btr_wb_budget} KiB (${btr_wb_budget_bound}; host RAM via ${bootstrap_tree_rss_host_total_source}), default ceiling ${btr_wb_default_ceiling} KiB, elevated ceiling ${bootstrap_tree_rss_plan_ceiling_kib} KiB, bound ${bootstrap_tree_rss_plan_bound}${btr_wb_avail_note}${btr_wb_cg_note}${btr_wb_cli_note}${btr_wb_floor_note}"
 }
 
 # bootstrap_tree_rss_whole_build_export REQUESTED_WORKERS [REPO_ROOT]
@@ -1612,6 +1747,34 @@ bootstrap_tree_rss__selftest() {
   # ceiling, so every two-worker plan needs the elevated-ceiling admission
   # (3/4 of available: 84033264 KiB here); one worker stays plain worker-floor.
   btr_st_plan aarch64-8-threads aarch64 8 2:60817408:60817408:worker-floor-elevated
+  # Enclosing cgroup (2026-12-01): an 18 GiB systemd-run scope on the same
+  # host planned 41943040 KiB from host MemAvailable and was memcg-OOM-killed
+  # (exit 143 TERM). Below base + floor it is refused before the phase runs;
+  # a larger scope bounds AVAILABLE, so the cap never exceeds the scope.
+  mkdir -p "$btr_st_dir/cg/user.slice/s18.scope" "$btr_st_dir/cg/user.slice/s48.scope"
+  printf 'max\n' >"$btr_st_dir/cg/user.slice/memory.max"
+  printf '19327352832\n' >"$btr_st_dir/cg/user.slice/s18.scope/memory.max"
+  printf '51539607552\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.max"
+  printf '1073741824\n' >"$btr_st_dir/cg/user.slice/s18.scope/memory.current"
+  # 9 GiB charged, 8 GiB of it page cache: only 1 GiB counts as used.
+  printf '9663676416\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.current"
+  printf 'anon 1073741824\nfile 8589934592\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.stat"
+  printf '0::/user.slice/s18.scope\n' >"$btr_st_dir/cg-self-18"
+  printf '0::/user.slice/s48.scope\n' >"$btr_st_dir/cg-self-48"
+  printf '0::/user.slice\n' >"$btr_st_dir/cg-self-unlimited"
+  btr_st_cg() { printf 'BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT=%s/cg BOOTSTRAP_TREE_RSS_CGROUP_SELF=%s/%s' "$btr_st_dir" "$btr_st_dir" "$1"; }
+  btr_st_plan cgroup-18g-refused aarch64 5 'REFUSED=memory.max 18874368 KiB, below one full-CLI build worker' "$(btr_st_cg cg-self-18)"
+  btr_st_plan cgroup-48g-bounds-available aarch64 5 1:32505856:0:worker-floor "$(btr_st_cg cg-self-48)"
+  btr_st_plan cgroup-unlimited-is-host aarch64 8 2:60817408:60817408:worker-floor-elevated "$(btr_st_cg cg-self-unlimited)"
+  # The hooks are test-only: without the fixture switch the real cgroup is read.
+  btr_st_n=$((btr_st_n + 1))
+  btr_st_got=$(
+    unset BOOTSTRAP_TREE_RSS_TEST_FIXTURE
+    BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT="$btr_st_dir/cg" BOOTSTRAP_TREE_RSS_CGROUP_SELF="$btr_st_dir/cg-self-18"
+    bootstrap_tree_rss_probe_cgroup
+    printf '%s' "$bootstrap_tree_rss_cgroup_limit_path"
+  )
+  case "$btr_st_got" in /user.slice/s18.scope) echo "selftest FAIL: cgroup hooks honoured without BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1" >&2; btr_st_fail=1 ;; esac
   # Runaway: the cap is base + workers x floor x margin, finite and strictly
   # below the host budget (63800400 KiB), never the host total or fraction.
   btr_st_n=$((btr_st_n + 1))
@@ -1971,6 +2134,84 @@ bootstrap_tree_rss__selftest() {
   # Attribution vars without an explicit cap change nothing (policy-priced).
   btr_st_expect attribution-without-cap-ignored big 8 '' 45088768:58720256:budget:default \
     'SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=worker-floor'
+  # Admission wait knob: default 120, 0 = refuse at the first check (the old
+  # behaviour), garbage / over-max / non-canonical spellings are refused.
+  btr_st_n=$((btr_st_n + 1))
+  btr_st_got=$(
+    unset SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S
+    bootstrap_tree_rss_admit_wait_budget && printf '%s ' "$bootstrap_tree_rss_admit_wait_s"
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=0; bootstrap_tree_rss_admit_wait_budget && printf '%s ' "$bootstrap_tree_rss_admit_wait_s"
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=3600; bootstrap_tree_rss_admit_wait_budget && printf '%s ' "$bootstrap_tree_rss_admit_wait_s"
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=abc; bootstrap_tree_rss_admit_wait_budget >/dev/null 2>&1 || printf 'abc-refused '
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=3601; bootstrap_tree_rss_admit_wait_budget >/dev/null 2>&1 || printf '3601-refused '
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=00; bootstrap_tree_rss_admit_wait_budget >/dev/null 2>&1 || printf '00-refused'
+  )
+  [ "$btr_st_got" = '120 0 3600 abc-refused 3601-refused 00-refused' ] || {
+    echo "selftest FAIL: admit-wait knob: $btr_st_got" >&2; btr_st_fail=1;
+  }
+  # Wait-path fixtures shadow the host probe and sleep, so they are
+  # deterministic and instant on any host. Admission requests ceiling
+  # 60000000 (previous 33554432, explicit cap 59000000, host total 100000000
+  # -> total_bound 75000000); only available_bound (3/4 of the probed
+  # MemAvailable) can refuse. WANT is a case glob.
+  # admit_case LABEL WAIT_S FIRST_AVAIL_KIB NEXT_AVAIL_KIB WANT
+  btr_st_admit_case() {
+    btr_st_n=$((btr_st_n + 1))
+    btr_st_got=$(
+      unset BOOTSTRAP_TREE_RSS_MEMINFO_PATH BOOTSTRAP_TREE_RSS_TEST_FIXTURE
+      unset SIMPLE_PROCESS_TREE_RSS_MEMINFO_PATH SIMPLE_PROCESS_TREE_RSS_TEST_FIXTURE
+      unset SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S
+      SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+      SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=60000000
+      [ -z "$2" ] || SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=$2
+      btr_explicit=59000000
+      btr_jobs=1
+      bootstrap_tree_rss_ceiling_kib=33554432
+      # Positional params and variable writes do not survive into the
+      # command-substitution subshell that calls the shadow: capture the
+      # availabilities up front and keep the probe count in a file.
+      btr_st_first_avail=$3
+      btr_st_next_avail=$4
+      btr_st_probe_file=$btr_st_dir/admit-probes
+      printf '0\n' >"$btr_st_probe_file"
+      bootstrap_tree_rss_headroom_facts() {
+        btr_st_p=$(($(cat "$btr_st_probe_file") + 1))
+        printf '%s\n' "$btr_st_p" >"$btr_st_probe_file"
+        if [ "$btr_st_p" -eq 1 ]; then
+          printf '%s\n' "100000000 $btr_st_first_avail proc-meminfo"
+        else
+          printf '%s\n' "100000000 $btr_st_next_avail proc-meminfo"
+        fi
+      }
+      sleep() { :; }
+      if bootstrap_tree_rss_admit_ceiling; then
+        btr_st_got="ADMITTED:$bootstrap_tree_rss_ceiling_admission"
+      else
+        btr_st_got="REFUSED=$bootstrap_tree_rss_refusal"
+      fi
+      printf '%s:probes=%s' "$btr_st_got" "$(cat "$btr_st_probe_file")"
+    )
+    # Quoted: a literal match, not a glob (WANT carries `(` and `)`).
+    case "$btr_st_got" in
+      ("$5") ;;
+      (*) echo "selftest FAIL: $1: want $5 got $btr_st_got" >&2; btr_st_fail=1 ;;
+    esac
+  }
+  # Memory frees mid-wait: the row is admitted instead of dying at the
+  # instant of another session's transient pressure.
+  btr_st_admit_case wait-recovers-admits 30 1000000 80000000 'ADMITTED:elevated:probes=2'
+  # The default budget (knob unset) also waits.
+  btr_st_admit_case default-wait-recovers '' 1000000 80000000 'ADMITTED:elevated:probes=2'
+  # Genuine insufficiency still fails closed, naming how long it waited.
+  btr_st_admit_case wait-exhausted-refuses 10 1000000 1000000 \
+    'REFUSED=tree RSS policy: compiler ceiling 60000000 refused (previous=33554432 total_bound=75000000 available_bound=750000 cap=59000000 waited_s=10):probes=3'
+  # wait=0 preserves the old refusal exactly: no wait, no re-probe, no
+  # waited_s suffix.
+  btr_st_admit_case wait-zero-refuses-at-once 0 1000000 80000000 \
+    'REFUSED=tree RSS policy: compiler ceiling 60000000 refused (previous=33554432 total_bound=75000000 available_bound=750000 cap=59000000):probes=1'
+  # A malformed knob refuses before the host is even probed (probes=0).
+  btr_st_admit_case knob-garbage-refused abc 80000000 80000000 \
+    'REFUSED=tree RSS policy: invalid SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=abc (want decimal 0..3600):probes=0'
   # The real host, enforce mode, no fixture: the published pair is admitted
   # by the policy's own elevated-ceiling admission (real /proc/meminfo) when
   # 3/4 of the host's current MemAvailable still covers the cap, and refused
@@ -1983,6 +2224,8 @@ bootstrap_tree_rss__selftest() {
     unset BOOTSTRAP_TREE_RSS_MEMINFO_PATH BOOTSTRAP_TREE_RSS_TEST_FIXTURE
     unset SIMPLE_PROCESS_TREE_RSS_MEMINFO_PATH SIMPLE_PROCESS_TREE_RSS_TEST_FIXTURE
     SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+    # Pin refuse-at-first-check so the selftest never waits on a busy host.
+    SIMPLE_BOOTSTRAP_TREE_RSS_ADMIT_WAIT_S=0
     btr_st_avail=$(bootstrap_tree_rss_meminfo_available /proc/meminfo)
     if bootstrap_tree_rss_whole_build_export 8 ''; then
       btr_st_per=$((bootstrap_tree_rss_cap_kib / BOOTSTRAP_VERIFY_BUILD_THREADS))
@@ -2017,10 +2260,16 @@ bootstrap_tree_rss__selftest() {
     else
       case "$bootstrap_tree_rss_refusal" in
         (*'cannot fit one full-CLI build worker'*"worker floor ${BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB} KiB"*) printf TOO-SMALL ;;
+        # The selftest itself running in a small systemd-run scope.
+        (*'runs in cgroup '*"below one full-CLI build worker's floor"*) printf TOO-SMALL ;;
         (*'compiler ceiling '*' refused (previous='*'available_bound='*)
           # Only a real headroom shortfall may refuse here: the plan was
           # within 3/4 of MemAvailable at plan time, admission re-read it.
-          [ -n "$btr_st_avail" ] && printf HEADROOM-REFUSED || printf 'refused-without-headroom-evidence' ;;
+          # wait=0 above pins refuse-at-first-check: no waited_s suffix.
+          case "$bootstrap_tree_rss_refusal" in
+            (*waited_s=*) printf 'refused-after-wait-with-wait-0' ;;
+            (*) [ -n "$btr_st_avail" ] && printf HEADROOM-REFUSED || printf 'refused-without-headroom-evidence' ;;
+          esac ;;
         (*) printf 'REFUSED=%s' "$bootstrap_tree_rss_refusal" ;;
       esac
     fi

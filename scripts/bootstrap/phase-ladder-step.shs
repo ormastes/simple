@@ -91,6 +91,7 @@ emit() { # <phase> <binary> <climbed>
 
 # <compiler> <handoff-dir>: build the essential binaries with that compiler.
 build_essentials() {
+  compiler_bin=$1
   mkdir -p "$2"
   ess=$(cd "$2" && pwd)/essentials
   mkdir -p "$ess"
@@ -106,10 +107,31 @@ build_essentials() {
     out=$ess/$name$exe
     total=$((total + 1))
     rc=0
-    RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
-      "$1" native-build --source src/compositions/kernel_llvm_cranelift --source src \
-      --entry-closure --entry "$entry" --mode dynload --threads "$selfhost_threads" \
-      --output "$out" > "$ess/$name.log" 2>&1 || rc=$?
+    (
+      case $selfhost_threads in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$selfhost_threads" -le 1 ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]; then
+            SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+            export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+          fi
+          ;;
+      esac
+      set --
+      case $platform in
+        windows-x86_64-msvc|x86_64-pc-windows-msvc|windows-msvc)
+          set -- --target x86_64-pc-windows-msvc --runtime-bundle "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}"
+          ;;
+      esac
+      RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        "$compiler_bin" native-build \
+        --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+        --source src/compiler --source src/app --source src/lib --source src/plugins \
+        --entry-closure --entry "$entry" --mode dynload --low-memory --threads "$selfhost_threads" \
+        "$@" \
+        --output "$out"
+    ) > "$ess/$name.log" 2>&1 || rc=$?
     result=failed
     if [ "$rc" -eq 0 ] && [ -s "$out" ] && [ -x "$out" ]; then
       result=ok
@@ -134,6 +156,25 @@ if [ "$have" -ge 4 ]; then
   exit 0
 fi
 
+run_riscv64_cross() {
+  (
+    cross_threads=${SIMPLE_CROSS_THREADS:-$selfhost_threads}
+    case $cross_threads in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$cross_threads" -le 1 ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]; then
+          SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+          export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+        fi
+        ;;
+    esac
+    SIMPLE_CROSS_THREADS="$cross_threads" \
+      SIMPLE_CROSS_FILE_TIMEOUT="${SIMPLE_CROSS_FILE_TIMEOUT:-10800}" \
+      SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+      sh scripts/bootstrap/cross-arch-bootstrap.shs "$@"
+  )
+}
+
 if [ "$platform" = linux-riscv64 ]; then
   set -- $(best_handoff linux-x86_64)
   host_phase=$1 host_dir=${2:-}
@@ -143,9 +184,7 @@ if [ "$platform" = linux-riscv64 ]; then
       emit "$have" "$have_dir/simple" false
       exit 0
     fi
-    SIMPLE_CROSS_THREADS=${SIMPLE_CROSS_THREADS:-$selfhost_threads} \
-      SIMPLE_CROSS_FILE_TIMEOUT=${SIMPLE_CROSS_FILE_TIMEOUT:-10800} \
-      sh scripts/bootstrap/cross-arch-bootstrap.shs --target linux-riscv64 \
+    run_riscv64_cross --target linux-riscv64 \
       --compiler "$host_dir/simple" --phase "$next" --sanity
   else
     # First rung: newest proven linux-x86_64 compiler (RC), else the seed.
@@ -155,7 +194,7 @@ if [ "$platform" = linux-riscv64 ]; then
         exit 1
       fi
     done
-    sh scripts/bootstrap/cross-arch-bootstrap.shs --target linux-riscv64 --compiler auto --sanity
+    run_riscv64_cross --target linux-riscv64 --compiler auto --sanity
   fi
   next=$(cat build/cross/linux-riscv64/PHASE)
   [ "$next" -gt "$have" ] || { echo "phase-ladder: riscv64 cross-build did not climb above $have" >&2; exit 1; }
@@ -173,13 +212,20 @@ if [ "$have" -gt 0 ]; then
   cp "$have_dir/simple$exe" "build/bootstrap/stage$have/simple$exe"
   chmod +x "build/bootstrap/stage$have/simple$exe"
 fi
-next_threads=$threads
-[ "$have" -gt 0 ] && next_threads=$selfhost_threads
-if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$next_threads"; then
+# build-next-phase-ci.shs only runs a pure-Simple compiler (local handoff or
+# released RC), never the Rust seed, so always pass the memory-sized
+# selfhost_threads count rather than the Rust seed thread count.
+if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$selfhost_threads"; then
   if [ -e "$in_dir/.resume-evidence/$platform.incomplete.sdn" ]; then
     echo "phase-ladder: $platform parent attempt failed after incomplete discovery; refusing cold seed fallback" >&2
     exit 1
   fi
+  case $platform in
+    windows-x86_64-msvc|x86_64-pc-windows-msvc|windows-msvc)
+      echo "phase-ladder: $platform requires phase >= 3 compiler (config/bootstrap/windows-msvc.sdn allow_seed_fallback=false); refusing Rust seed fallback" >&2
+      exit 1
+      ;;
+  esac
   # Nothing to climb from: phase 1 comes from the Rust seed (as release.yml).
   [ "$have" -eq 0 ] || { echo "phase-ladder: phase $((have + 1)) build failed" >&2; exit 1; }
   # An earlier rung's failed seed is not a qualified input. Do not cold-repeat
@@ -244,10 +290,14 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   case "$platform:${SIMPLE_WINDOWS_ABI:-gnu}" in
     windows-*:gnu) set -- --runtime-bundle core-c-bootstrap ;;
   esac
-  printf '%s\n' "native-build --source src/compositions/kernel_llvm_cranelift --source src --entry-closure --entry src/app/cli/bootstrap_main.spl --mode dynload --threads $threads --cache-dir $cache_root/seed-phase1 --timeout $seed_file_timeout --verbose $* --output build/bootstrap/stage1/simple$exe" > "$evidence_root/seed-argv-display.txt"
+  # Match build-next-phase-ci.shs: the loader walks source roots before entry
+  # closure pruning. The umbrella src root admits unrelated freestanding OS
+  # modules (and their port-I/O externs) into this hosted compiler build.
+  printf '%s\n' "native-build --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --entry src/app/cli/bootstrap_main.spl --mode dynload --threads $threads --cache-dir $cache_root/seed-phase1 --timeout $seed_file_timeout --verbose $* --output build/bootstrap/stage1/simple$exe" > "$evidence_root/seed-argv-display.txt"
   RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
     "src/compiler_rust/target/bootstrap/simple$exe" native-build \
-    --source src/compositions/kernel_llvm_cranelift --source src \
+    --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+    --source src/compiler --source src/app --source src/lib --source src/plugins \
     --entry-closure --entry src/app/cli/bootstrap_main.spl \
     --mode dynload --threads "$threads" --cache-dir "$cache_root/seed-phase1" --timeout "$seed_file_timeout" --verbose \
     "$@" \
@@ -281,13 +331,19 @@ printf 'fn main():\n    print "phase-ladder-%s-ok"\n' "$next" > "$probe/hello.sp
 # 9 GB estimate each, which a 16 GB hosted runner refuses even for one file
 # (Linux rung 2, run 43138682296: "per-file worker pool refused"); the
 # refusal names this variable as the explicit single-process build.
-if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe"; then
+if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+     SIMPLE_SCV_INVENTORY_COLD_INIT="${SIMPLE_SCV_INVENTORY_COLD_INIT:-1}" \
+     SIMPLE_SCV_FREEZE_FALLBACK="${SIMPLE_SCV_FREEZE_FALLBACK:-1}" \
+     SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+     "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe"; then
   # A crashing compiler leaves no core on hosted runners: replay under lldb
   # (macOS) or gdb for a backtrace, then fail.
   if command -v lldb >/dev/null 2>&1; then
-    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 lldb --batch -o run -o "bt 40" -o "register read" -- "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+      lldb --batch -o run -o "bt 40" -o "register read" -- "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
   elif command -v gdb >/dev/null 2>&1; then
-    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 gdb -q -batch -ex run -ex "bt 40" --args "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+      gdb -q -batch -ex run -ex "bt 40" --args "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
   fi
   # Keep the rejected compiler for offline analysis; no PHASE file, so no
   # later rung climbs from it.

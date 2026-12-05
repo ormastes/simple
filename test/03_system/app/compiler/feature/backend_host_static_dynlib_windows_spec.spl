@@ -1,0 +1,302 @@
+# @req REQ-HOST-DYN-WIN-001 REQ-HOST-DYN-WIN-002 REQ-HOST-DYN-WIN-003 REQ-HOST-DYN-WIN-004
+"""# Windows Host-Match Static-Primitives + Dynlib Backend Policy & Gate
+
+Verifies Windows host-only build, Stage 3 static-primitive + dynlib policy,
+Phase 3/4 dry-run & path-check contracts (mingw and msvc across x86_64 and
+aarch64), `.dll` provider sidecar/gate CRT and arch isolation, and Windows
+spy-debug / PE-DLL boundary contracts.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, process_run}
+use app.build.targets.build_targets.{parse_targets_text, find_target, BACKEND_PROVIDER_ABI_VERSION}
+use app.build.targets.provider_entry.{render_provider_descriptor, emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate, provider_sidecar_path, parse_provider_descriptor}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request, backend_plugin_receipt}
+use compiler.backend.static_backend_registry.{resolve_backend_composition_mode_v1, backend_composition_receipt_v1, format_backend_composition_receipt_v1}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+
+fn _run_sh(cmd_line: text) -> (text, text, i64):
+    process_run("sh", ["-c", cmd_line])
+
+fn _win_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
+fn _make_temp_dir(name: text) -> text:
+    val base = "build/tmp/" + name
+    val (rm_out, rm_err, rm_code) = process_run("rm", ["-rf", base])
+    expect(rm_code).to_equal(0)
+    expect(dir_create_all(base)).to_equal(true)
+    base
+
+fn _remove_temp_dir(path: text):
+    val (out, err, code) = process_run("rm", ["-rf", path])
+    expect(code).to_equal(0)
+
+fn _make_windows_target_set(declared_output: text) -> text:
+    "group backends_c:\n    default: false\n    members: //backend:c\n\ntarget //backend:c:\n    kind: shared\n    entry: src/plugins/backend_c/c_backend.spl\n    output: " + declared_output + "\n"
+
+describe "REQ-HOST-DYN-WIN-001 Stage 3 Windows host-match static-primitive + dynlib policy":
+    it "resolves all four Windows host and ABI matrix cells across x86_64 and aarch64":
+        step("Simulate windows-x86_64 with mingw and verify x86_64-pc-windows-gnu env")
+        val (out_x64_gnu, err_x64_gnu, code_x64_gnu) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=windows-x86_64 --win-config=mingw --print-env"
+        )
+        expect(code_x64_gnu).to_equal(0)
+        expect(out_x64_gnu).to_contain("SIMPLE_STAGE3_HOST_TAG=\"windows-x86_64\"")
+        expect(out_x64_gnu).to_contain("STAGE3_RESOLVED_TARGET=\"x86_64-pc-windows-gnu\"")
+        expect(out_x64_gnu).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-windows-x86_64.a\"")
+        expect(out_x64_gnu).to_contain("SIMPLE_WINDOWS_ABI=\"gnu\"")
+        expect(out_x64_gnu).to_contain("SIMPLE_LINKER_FLAVOR=\"gnu\"")
+        expect(out_x64_gnu).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+
+        step("Simulate windows-x86_64 with msvc and verify x86_64-pc-windows-msvc env")
+        val (out_x64_msvc, err_x64_msvc, code_x64_msvc) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=windows-x86_64 --win-config=msvc --print-env"
+        )
+        expect(code_x64_msvc).to_equal(0)
+        expect(out_x64_msvc).to_contain("SIMPLE_STAGE3_HOST_TAG=\"windows-x86_64\"")
+        expect(out_x64_msvc).to_contain("STAGE3_RESOLVED_TARGET=\"x86_64-pc-windows-msvc\"")
+        expect(out_x64_msvc).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-windows-x86_64.a\"")
+        expect(out_x64_msvc).to_contain("SIMPLE_WINDOWS_ABI=\"msvc\"")
+        expect(out_x64_msvc).to_contain("SIMPLE_LINKER_FLAVOR=\"msvc\"")
+
+        step("Simulate windows-aarch64 with mingw and verify aarch64-pc-windows-gnu env")
+        val (out_arm_gnu, err_arm_gnu, code_arm_gnu) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=windows-aarch64 --win-config=mingw --print-env"
+        )
+        expect(code_arm_gnu).to_equal(0)
+        expect(out_arm_gnu).to_contain("SIMPLE_STAGE3_HOST_TAG=\"windows-aarch64\"")
+        expect(out_arm_gnu).to_contain("STAGE3_RESOLVED_TARGET=\"aarch64-pc-windows-gnu\"")
+        expect(out_arm_gnu).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-windows-aarch64.a\"")
+        expect(out_arm_gnu).to_contain("SIMPLE_WINDOWS_ABI=\"gnu\"")
+        expect(out_arm_gnu).to_contain("SIMPLE_LINKER_FLAVOR=\"gnu\"")
+
+        step("Simulate windows-aarch64 with msvc and verify aarch64-pc-windows-msvc env")
+        val (out_arm_msvc, err_arm_msvc, code_arm_msvc) = _run_sh(
+            "sh scripts/bootstrap/stage3-native-host-link-policy.shs --simulate-host=windows-aarch64 --win-config=msvc --print-env"
+        )
+        expect(code_arm_msvc).to_equal(0)
+        expect(out_arm_msvc).to_contain("SIMPLE_STAGE3_HOST_TAG=\"windows-aarch64\"")
+        expect(out_arm_msvc).to_contain("STAGE3_RESOLVED_TARGET=\"aarch64-pc-windows-msvc\"")
+        expect(out_arm_msvc).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"libsimple-primitive-windows-aarch64.a\"")
+        expect(out_arm_msvc).to_contain("SIMPLE_WINDOWS_ABI=\"msvc\"")
+        expect(out_arm_msvc).to_contain("SIMPLE_LINKER_FLAVOR=\"msvc\"")
+
+        step("Verify Stage 3 host-only backend composition receipt contract")
+        expect(resolve_backend_composition_mode_v1("", "1")).to_equal("host-only")
+        val receipt = backend_composition_receipt_v1("host-only", "llvm-cranelift", false)
+        val formatted = format_backend_composition_receipt_v1(receipt)
+        expect(formatted).to_contain("composition_mode: host-only")
+        expect(formatted).to_contain("optional_static_backends_installed: false")
+
+describe "REQ-HOST-DYN-WIN-002 Phase 3/4 Windows path-check, dry-run, and cross-CPU refusal":
+    it "validates path-check and dry-run toolchain exports across build-phase3-phase4.shs (x86_64 spy vs aarch64 plain-debug) and refuses cross-CPU targets":
+        step("Run --path-check for windows-x86_64 mingw (Tier 1) and msvc with xray=1")
+        val (pc_x64_gnu, pc_err_1, pc_code_1) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
+        )
+        expect(pc_code_1).to_equal(0)
+        expect(pc_x64_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-gnu|actions=17|status=PASS")
+        expect(pc_x64_gnu).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+        expect(pc_x64_gnu).to_contain("step=verify-dynlib-units-no-extra-backends")
+        expect(pc_x64_gnu).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+
+        val idx_dbg = _win_line_index(pc_x64_gnu, "step=cli-debug-xray|")
+        val idx_dyn_dbg = _win_line_index(pc_x64_gnu, "step=dynlib-backends-debug|")
+        val idx_dyn_san = _win_line_index(pc_x64_gnu, "step=dynlib-backends-sanity|")
+        val idx_rel = _win_line_index(pc_x64_gnu, "step=cli-release|")
+        val idx_dyn_rel = _win_line_index(pc_x64_gnu, "step=dynlib-backends-release|")
+        expect(idx_dbg).to_be_greater_than(-1)
+        expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+        expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+        expect(idx_rel).to_be_greater_than(idx_dyn_san)
+        expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (pc_x64_msvc, pc_err_2, pc_code_2) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
+        )
+        expect(pc_code_2).to_equal(0)
+        expect(pc_x64_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|actions=17|status=PASS")
+        expect(pc_x64_msvc).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+
+        step("Run --path-check for windows-aarch64 mingw (Tier 1) and msvc (Tier 2) with plain-debug xray=0")
+        val (pc_arm_gnu, pc_err_3, pc_code_3) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-aarch64 --win-config=mingw"
+        )
+        expect(pc_code_3).to_equal(0)
+        expect(pc_arm_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=aarch64|target=aarch64-pc-windows-gnu|actions=17|status=PASS")
+        expect(pc_arm_gnu).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
+        expect(pc_arm_gnu).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|")
+        expect(pc_arm_gnu).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+        expect(pc_arm_gnu).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+
+        val (pc_arm_msvc, pc_err_4, pc_code_4) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
+        )
+        expect(pc_code_4).to_equal(0)
+        expect(pc_arm_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=aarch64|target=aarch64-pc-windows-msvc|actions=17|status=PASS")
+        expect(pc_arm_msvc).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
+
+        step("Verify --dry-run emits CL=/TC and MSYS2_ENV_CONV_EXCL on msvc only and build-phase3-phase4.bat forwards to .shs")
+        val (dr_x64_msvc, dr_err_1, dr_code_1) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
+        )
+        expect(dr_code_1).to_equal(0)
+        expect(dr_x64_msvc).to_contain("WIN_CONFIG=msvc")
+        expect(dr_x64_msvc).to_contain("export CL=\"/TC\"")
+        expect(dr_x64_msvc).to_contain("export MSYS2_ENV_CONV_EXCL=\"CL=\"")
+        expect(dr_x64_msvc).to_contain("TARGET=x86_64-pc-windows-msvc")
+
+        val (dr_x64_gnu, dr_err_2, dr_code_2) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
+        )
+        expect(dr_code_2).to_equal(0)
+        expect(dr_x64_gnu).to_contain("WIN_CONFIG=mingw")
+        expect(dr_x64_gnu).to_contain("TARGET=x86_64-pc-windows-gnu")
+        expect(dr_x64_gnu).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_x64_gnu).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl")
+        expect(dr_x64_gnu.contains("export CL=\"/TC\"")).to_equal(false)
+
+        val (dr_arm_msvc, dr_err_3, dr_code_3) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
+        )
+        expect(dr_code_3).to_equal(0)
+        expect(dr_arm_msvc).to_contain("export CL=\"/TC\"")
+        expect(dr_arm_msvc).to_contain("export MSYS2_ENV_CONV_EXCL=\"CL=\"")
+        expect(dr_arm_msvc).to_contain("TARGET=aarch64-pc-windows-msvc")
+
+        val bat_wrapper = file_read("scripts/bootstrap/build-phase3-phase4.bat")
+        expect(bat_wrapper).to_contain("build-phase3-phase4.shs")
+
+        step("Verify cross-CPU host-match refusal for aarch64-pc-windows-msvc on windows-x86_64")
+        val (mis_out, mis_err, mis_code) = _run_sh(
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --target=aarch64-pc-windows-msvc"
+        )
+        expect(mis_code).to_be_greater_than(0)
+        val combined_mis = mis_out + "\n" + mis_err
+        expect(combined_mis).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+describe "REQ-HOST-DYN-WIN-003 Windows .dll provider sidecar and CRT/arch isolation":
+    it "admits matching Windows .dll providers and fails closed across gnu/msvc CRT and x86_64/aarch64 boundaries":
+        val tmp_root = _make_temp_dir("win_provider_gate_spec")
+        val msvc_dll = tmp_root + "/backend_c-msvc-v1.dll"
+        val gnu_dll = tmp_root + "/backend_c-gnu-v1.dll"
+        val arm_dll = tmp_root + "/backend_c-arm64-v1.dll"
+        val arm_gnu_dll = tmp_root + "/backend_c-arm64-gnu-v1.dll"
+
+        step("Create temporary Windows .dll provider fixtures and TargetSet")
+        expect(file_write(msvc_dll, "MZ-stub-x64-msvc-provider")).to_equal(true)
+        expect(file_write(gnu_dll, "MZ-stub-x64-gnu-provider")).to_equal(true)
+        expect(file_write(arm_dll, "MZ-stub-arm64-msvc-provider")).to_equal(true)
+        expect(file_write(arm_gnu_dll, "MZ-stub-arm64-gnu-provider")).to_equal(true)
+
+        val ts = parse_targets_text(_make_windows_target_set(msvc_dll))
+        expect(ts.errors.len()).to_equal(0)
+        val idx = find_target(ts, "//backend:c")
+        expect(idx).to_be_greater_than(-1)
+        val target = ts.targets[idx]
+
+        step("Emit provider sidecars and validate ABI v1 descriptor schema")
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(BACKEND_PLUGIN_ABI_VERSION_V1)
+        expect(emit_provider_sidecar("backends_c", msvc_dll, "x86_64-pc-windows-msvc")).to_equal("")
+        expect(emit_provider_sidecar("backends_c", gnu_dll, "x86_64-pc-windows-gnu")).to_equal("")
+        expect(emit_provider_sidecar("backends_c", arm_dll, "aarch64-pc-windows-msvc")).to_equal("")
+        expect(emit_provider_sidecar("backends_c", arm_gnu_dll, "aarch64-pc-windows-gnu")).to_equal("")
+
+        val msvc_sidecar = provider_sidecar_path(msvc_dll)
+        expect(file_exists(msvc_sidecar)).to_equal(true)
+        val parsed_desc = parse_provider_descriptor(file_read(msvc_sidecar))
+        expect(parsed_desc.is_ok()).to_equal(true)
+
+        step("Admit matching x86_64-pc-windows-msvc and aarch64-pc-windows-gnu .dll providers")
+        val admit_msvc = provider_gate(
+            ts, target, msvc_dll, msvc_dll, "x86_64-pc-windows-msvc", tmp_root + "/receipts_x64_msvc"
+        )
+        expect(admit_msvc).to_equal("")
+
+        val admit_arm_gnu = provider_gate(
+            ts, target, arm_gnu_dll, arm_gnu_dll, "aarch64-pc-windows-gnu", tmp_root + "/receipts_arm_gnu"
+        )
+        expect(admit_arm_gnu).to_equal("")
+
+        step("Refuse gnu vs msvc CRT mismatch with SPL-PROVIDER-ABI-001")
+        val refuse_crt = provider_gate(
+            ts, target, gnu_dll, gnu_dll, "x86_64-pc-windows-msvc", tmp_root + "/receipts_crt_mismatch"
+        )
+        expect(refuse_crt).to_contain("SPL-PROVIDER-ABI-001")
+        expect(refuse_crt).to_contain("triple-mismatch")
+
+        step("Refuse x86_64 vs aarch64 architecture mismatch with SPL-PROVIDER-ABI-001")
+        val refuse_arch = provider_gate(
+            ts, target, arm_dll, arm_dll, "x86_64-pc-windows-msvc", tmp_root + "/receipts_arch_mismatch"
+        )
+        expect(refuse_arch).to_contain("SPL-PROVIDER-ABI-001")
+        expect(refuse_arch).to_contain("triple-mismatch")
+
+        step("Validate BackendPluginRequestV1 acceptance for Windows target")
+        val req = BackendPluginRequestV1(
+            role: BackendRole.CompilerAot,
+            backend_name: "c",
+            target: "x86_64-pc-windows-msvc",
+            cpu: "x86_64",
+            features: [],
+            optimization: "O2",
+            mir_abi_digest: "v1-digest",
+            required_capabilities: [BackendCapability.ObjectEmit],
+            plugin_path: msvc_dll,
+            has_plugin_path: true
+        )
+        val req_res = validate_backend_plugin_request(req)
+        expect(req_res.is_ok()).to_equal(true)
+
+        _remove_temp_dir(tmp_root)
+
+describe "REQ-HOST-DYN-WIN-004 Windows spy-debug routing and PE/DLL loader contracts":
+    it "checks trace_build_route_v1 Windows routes and PE/DLL/XRay source contracts":
+        step("Verify trace_build_route_v1 resolves WindowsLlvmFlagGuardCandidate for x86_64 Windows triples")
+        val r_gnu = trace_build_route_v1("x86_64-pc-windows-gnu", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)
+        expect(r_gnu.is_ok()).to_equal(true)
+        if r_gnu.is_ok():
+            val route_gnu = r_gnu.unwrap()
+            expect(route_gnu.kind).to_equal(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
+            expect(route_gnu.backend).to_equal(TraceBackendV1.Llvm)
+
+        val r_msvc = trace_build_route_v1("x86_64-pc-windows-msvc", TraceInstrumentationV1.Dynamic, TraceBackendV1.Auto)
+        expect(r_msvc.is_ok()).to_equal(true)
+        if r_msvc.is_ok():
+            val route_msvc = r_msvc.unwrap()
+            expect(route_msvc.kind).to_equal(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
+            expect(route_msvc.backend).to_equal(TraceBackendV1.Llvm)
+
+        step("Verify trace_build_route_v1 currently rejects aarch64-pc-windows-msvc fail-closed (windows-aarch64 runs plain debug until ARM64 spy lands)")
+        val r_arm = trace_build_route_v1("aarch64-pc-windows-msvc", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)
+        expect(r_arm.is_err()).to_equal(true)
+        if r_arm.is_err():
+            expect(r_arm.unwrap_err()).to_equal(TraceFailureV1.UnsupportedTarget)
+
+        step("Inspect xray_spy_v1.spl for XrayBackendV1.windows and XrayWinEdgeSourceV1")
+        val xray_spy_src = file_read("src/lib/nogc_sync_mut/trace/xray_spy_v1.spl")
+        expect(xray_spy_src).to_contain("class XrayWinEdgeSourceV1:")
+        expect(xray_spy_src).to_contain("static fn windows(")
+
+        step("Inspect runtime_dynload.c, dynamic_loader.spl, and simple_backend_plugin_v1.h for Windows PE/DLL boundary")
+        val dynload_src = file_read("src/runtime/runtime_dynload.c")
+        expect(dynload_src).to_contain("LoadLibraryW")
+
+        val loader_src = file_read("src/compiler/70.backend/backend_plugin/dynamic_loader.spl")
+        expect(loader_src).to_contain("/provider.dll")
+
+        val abi_hdr_src = file_read("src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h")
+        expect(abi_hdr_src).to_contain("__declspec(dllexport)")

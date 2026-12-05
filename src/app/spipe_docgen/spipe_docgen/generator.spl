@@ -10,8 +10,7 @@ use app.spipe_docgen.parser.{
     scenario_at_is_unconditional_pending_with_facts
 }
 use compiler.frontend.core.source_facts.{simple_string_continuation_lines}
-use app.spipe_docgen.semantic_links.{SemanticDocgenOptionsV1, prepare_semantic_docgen_links_v1, publish_semantic_docgen_v1}
-use app.spipe_docgen.evidence_loader.{load_evidence_fragment}
+use app.spipe_docgen.spipe_docgen.evidence_loader.{load_evidence_fragment}
 use std.common.spec.evidence.model.{EvidenceAudience}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.time_utils.{timestamp_get_year, timestamp_get_month, timestamp_get_day}
@@ -24,11 +23,13 @@ fn get_file_stem(path: text) -> text:
     # Extract filename without extension
     val normalized_path = path.replace("\\", "/")
     val parts = normalized_path.split("/")
-    val filename = parts[-1]
+    if parts.len() == 0:
+        return ""
+    val filename = parts[parts.len() - 1]
     if filename.ends_with(".spl"):
-        return filename[:-4]
+        return filename[:filename.len() - 4]
     if filename.ends_with(".md"):
-        return filename[:-3]
+        return filename[:filename.len() - 3]
     val name_parts = filename.split(".")
     if name_parts.len() > 1 and name_parts[0] != "":
         return name_parts[0]
@@ -37,7 +38,7 @@ fn get_file_stem(path: text) -> text:
 fn strip_markdown_ticks(value: text) -> text:
     val trimmed = value.trim()
     if trimmed.starts_with("`") and trimmed.ends_with("`") and trimmed.len() >= 2:
-        trimmed[1:-1]
+        trimmed[1:trimmed.len() - 1]
     else:
         trimmed
 
@@ -60,15 +61,16 @@ fn normalize_spec_relative_path(path: text) -> text:
         p = p[6:]
     elif p.contains("/test/"):
         val parts = p.split("/test/")
-        p = parts[-1]
+        p = parts[parts.len() - 1]
     elif p.contains("/tests/"):
         val parts = p.split("/tests/")
-        p = parts[-1]
+        p = parts[parts.len() - 1]
     elif p.starts_with("src/"):
         p = p[4:]
     p
 
-fn spec_path_is_safe(path: text) -> bool:
+@allow(primitive_api) # reason: path-validation predicate for both docgen publication routes.
+pub fn spec_path_is_safe(path: text) -> bool:
     val normalized_path = path.replace("\\", "/")
     val parts = normalized_path.split("/")
     for part in parts:
@@ -88,7 +90,7 @@ fn path_dirname(path: text) -> text:
         i = i + 1
     dirs.join("/")
 
-fn output_relative_dir(doc: SspecDoc) -> text:
+pub fn output_relative_dir(doc: SspecDoc) -> text:
     path_dirname(normalize_spec_relative_path(doc.file_path))
 
 fn output_relative_path(doc: SspecDoc) -> text:
@@ -99,7 +101,7 @@ fn output_relative_path(doc: SspecDoc) -> text:
     else:
         rel_dir + "/" + file_name
 
-fn output_path_for_doc(doc: SspecDoc, output_dir: text) -> text:
+pub fn output_path_for_doc(doc: SspecDoc, output_dir: text) -> text:
     output_dir + "/" + output_relative_path(doc)
 
 fn relative_path_from_output(output_dir: text, path: text) -> text:
@@ -114,7 +116,7 @@ fn humanize_filename(stem: text) -> text:
     var name = stem
     # Strip _spec suffix
     if name.ends_with("_spec"):
-        name = name[:-5]
+        name = name[:name.len() - 5]
     # Replace underscores with spaces and capitalize each word
     val words = name.split("_")
     var parts: [text] = []
@@ -319,7 +321,7 @@ fn evidence_item_name(item: text) -> text:
     if parts.len() == 0:
         item
     else:
-        parts[-1]
+        parts[parts.len() - 1]
 
 fn is_placeholder_evidence(item: text) -> bool:
     val lower = item.trim().lower()
@@ -702,12 +704,20 @@ fn _sdn_dep_in(arr: [text], item: text) -> bool:
     false
 
 fn generate_feature_doc(doc: SspecDoc, output_dir: text) -> Result<text, text>:
-    generate_feature_doc_semantic_v1(doc, output_dir, SemanticDocgenOptionsV1.empty())
+    if doc.raw_content.contains("spl:"):
+        return Err("Plain manual generation requires a spec without semantic declaration links")
+    val markdown = render_feature_doc_markdown(doc)?
+    val rel_dir = output_relative_dir(doc)
+    if rel_dir != "":
+        native_fs_create_dir(output_dir + "/" + rel_dir)
+    val output_path = output_path_for_doc(doc, output_dir)
+    if not native_fs_write_string(output_path, markdown):
+        return Err("Failed to write {output_path}")
+    Ok(output_path)
 
-fn generate_feature_doc_semantic_v1(doc: SspecDoc, output_dir: text, options: SemanticDocgenOptionsV1) -> Result<text, text>:
+pub fn render_feature_doc_markdown(doc: SspecDoc) -> Result<text, text>:
     if not spec_path_is_safe(doc.file_path):
         return Err("Spec path escapes the documentation root: {doc.file_path}")
-    val semantic_links = prepare_semantic_docgen_links_v1(doc, options)?
     val file_name = output_file_stem(doc)
     val has_docstring = doc.doc_blocks.len() > 0
 
@@ -855,13 +865,7 @@ fn generate_feature_doc_semantic_v1(doc: SspecDoc, output_dir: text, options: Se
     card_parts.push(md_parts.join(""))
     card_parts.push("\n</details>\n")
 
-    # Write to file
-    val md = redact_secret_like_tokens(strip_trailing_line_whitespace(card_parts.join(""))) + semantic_links
-    val rel_dir = output_relative_dir(doc)
-    if rel_dir != "":
-        native_fs_create_dir(output_dir + "/" + rel_dir)
-    val output_path = output_path_for_doc(doc, output_dir)
-    publish_semantic_docgen_v1(md, output_path, options)
+    Ok(redact_secret_like_tokens(strip_trailing_line_whitespace(card_parts.join(""))))
 
 # ============================================================================
 # INDEX MODULE

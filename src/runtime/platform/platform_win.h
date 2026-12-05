@@ -39,6 +39,7 @@
 
 #include "windows_raw_mapping.h"
 #include "runtime_win_long_path.h"
+#include "windows_program_resolve_private.h"
 
 /* ----------------------------------------------------------------
  * Directory Operations
@@ -348,17 +349,11 @@ static inline const char* rt_file_text_at_string_data(int64_t value, int64_t* le
     return rt__shared_file_text_at_string_data(value, len_out);
 }
 
-static inline int64_t rt_file_text_at_int(int64_t value) {
-    if ((((uint64_t)value) & 0x7ULL) == 0) return value >> 3;
-    return value;
-}
-
-int64_t rt_file_write_text_at(int64_t path_value, int64_t offset_value, int64_t data_value) {
+int64_t rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value) {
     int64_t path_len = 0;
     int64_t data_len = 0;
     const char* path = rt_file_text_at_string_data(path_value, &path_len);
     const char* data = rt_file_text_at_string_data(data_value, &data_len);
-    int64_t offset = rt_file_text_at_int(offset_value);
     (void)path_len;
     if (!path || !data || offset < 0 || data_len < 0) return -1;
 
@@ -641,18 +636,22 @@ char* rt_windows_build_command_line(const char* cmd, const char** args, int64_t 
 }
 
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
-    char* cmdline = rt_windows_build_command_line(cmd, args, arg_count);
-    if (!cmdline) return -1;
+    WCHAR* wide_app = NULL;
+    WCHAR* wide_line = NULL;
+    if (!win_resolve_command_wide(cmd, args, arg_count, &wide_app, &wide_line)) {
+        return -1;
+    }
 
-    STARTUPINFOA si = {0};
+    STARTUPINFOW si = {0};
     PROCESS_INFORMATION pi = {0};
     si.cb = sizeof(si);
 
-    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        free(cmdline);
+    BOOL started = CreateProcessW(wide_app, wide_line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(wide_app);
+    free(wide_line);
+    if (!started) {
         return -1;
     }
-    free(cmdline);
 
     CloseHandle(pi.hThread);
     int64_t pid = (int64_t)pi.hProcess;

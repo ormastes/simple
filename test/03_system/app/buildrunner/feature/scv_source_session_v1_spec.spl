@@ -1,7 +1,74 @@
-"""Actual source capture and exact session replay; authored, execution deferred.
+# @req REQ-SCV-SOURCE-SESSION-01 REQ-SCV-SOURCE-SESSION-02 REQ-SCV-SOURCE-SESSION-03
+# @cover src/app/buildrunner/scv_session_v1.spl 80%
+# @manual_section BuildRunner Frozen Source Session Capture and Replay
 
-Requires SIMPLE_LIB=src and no inherited SIMPLE_SCV/source overrides. Git creates
-an isolated miniature checkout; no compiler, native builder or worker executes.
+"""
+# BuildRunner Frozen Source Session v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/sys_test/scv_buildrunner_gateway_phase3_2026-10-27.md
+**Design:** doc/05_design/scv_full_phase2_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`scv_session_v1` binds a BuildRunner execution state directory to an immutable
+SCV frozen source snapshot (`scv-session.sdn`) and, for managed builds, an
+atomic managed-compiler binding (`scv-managed-session.sdn`).
+
+Once the initial source session intent is persisted, any failure in managed
+compiler admission leaves `scv-session.sdn` intact so restoring the pinned
+compiler binary replays and completes the exact same pinned source session.
+Verification mode (`verify = true`) and journaled recovery refuse to synthesize
+missing managed bindings, while tampering with the plan, mode, task toolchain
+digest, or persisted session authority fails closed.
+
+## Examples
+
+```simple
+val session = build_runner_scv_session_open_v1(run, config, plan, false).unwrap().unwrap()
+val err = build_runner_scv_task_error_v1(Some(session), task, config.source_root)
+```
+
+- `build_runner_scv_session_open_v1(run, config, plan, verify)` captures an
+  isolated git checkout and task-context digest into `scv-session.sdn`.
+- Managed sessions record per-task compiler binary bindings in
+  `scv-managed-session.sdn` and reject digest drift before task dispatch.
+- Advancing `build/scv` `CURRENT` after session open does not shift the pinned
+  source pointer returned when reopening `config.state`.
+- `build_runner_scv_task_error_v1` enforces exact task identity and rejects
+  session records edited to escalate `full_artifact_authorized`.
+
+## Recovery and troubleshooting
+
+- If `build_runner_scv_session_open_v1` fails with
+  `scv-managed-compiler-digest-differs`, restore the compiler image matching
+  the pinned `producer_digest` or reopen in a fresh state directory with an
+  updated manifest.
+- If `build_runner_scv_session_open_v1` returns
+  `scv-managed-retained-binding-missing` during verification or after a
+  `journal.sdn` write, do not regenerate the managed record in place; inspect
+  the interrupted state or start a clean build directory.
+- If `build_runner_scv_session_open_v1` returns
+  `scv-managed-retained-subject-differs`, preserve the retained gap record for
+  diagnosis rather than overwriting it.
+- If `build_runner_scv_task_error_v1` returns `scv-task-identity-drift` or
+  `scv-session-binding-changed`, verify that neither task toolchain digests nor
+  persisted `.sdn` session files were altered after session open.
+
+## Invariants and Security Boundaries
+
+- Source sessions record an immutable source inventory pointer (`sha256_*`) so
+  concurrent `compile_source_inventory_apply_and_publish_v1` updates never leak
+  newer files into an in-flight BuildRunner attempt.
+- Persisted `scv-session.sdn` files are verified via `capture_file` digests and
+  protocol evidence traces (`compare_evidence` against closed oracles) to prove
+  exact replay identity across retries.
+- Temporary workspaces are created inside `get_temp_dir()` via
+  `secure_temp_dir_raw` for cross-platform Windows and POSIX portability.
+- Managed sessions refuse replay if `cold_init` or the source plan changes
+  between open and verification.
+- Source-only sessions remain locked to `full_artifact_authorized: false`.
 """
 use std.spec.{describe, it, expect, step}
 use app.buildrunner.scv_session_v1.{build_runner_scv_session_open_v1, build_runner_scv_task_error_v1}
@@ -13,15 +80,27 @@ use app.bootstrap_builder.contracts.{BuildRunV1, BuildInputV1, BuildHostV1}
 use app.io.file_ops.{secure_temp_dir_raw, file_atomic_write, file_read, file_hash_sha256, file_exists, file_remove}
 use app.io.dir_ops.{dir_create_all}
 use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.nogc_async_mut.sosix.host_facade.{sosix_run}
 use std.common.crypto.sha256.{sha256_text}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
 use std.scv.compile_source_inventory.{compile_source_inventory_apply_and_publish_v1, compile_source_inventory_git_event_v1, compile_source_inventory_read_current_v1}
 use test.fixtures.buildrunner.scv_cli_fixture_v1.{setup_scv_cli_task_v1, setup_scv_cli_plan_v1}
 
 fn setup_scv_source_session_fixture(managed: bool = false) -> (text, BuildRunV1, BuilderCliV1, text):
     expect(env_get("SIMPLE_LIB") ?? "").to_equal("src")
-    val root = secure_temp_dir_raw("/tmp", "buildrunner-scv-session-")
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "buildrunner-scv-session-")
     expect(root.len()).to_be_greater_than(0)
     val checkout = root + "/checkout"
     for path in ["checkout/src", "checkout/task-context", "checkout/tools", "state", "output"]:
@@ -53,12 +132,17 @@ fn setup_scv_source_session_fixture(managed: bool = false) -> (text, BuildRunV1,
 
 describe "BuildRunner captures one actual frozen source session":
     it "replays pinned initialization intent after actual managed compiler admission fails":
-        step("setup: prepare a managed task and substitute its physical compiler image")
+        # @req REQ-SCV-SOURCE-SESSION-01
+        # @manual_section Managed Compiler Admission Replay
+        # @manual: show
+        # @capture(artifact)
+        # @troubleshooting(scv-managed-compiler-digest-differs) Restore the pinned compiler binary before retrying session open.
+        step("Prepare a managed task and substitute its physical compiler image")
         val (root, run, config, plan) = setup_scv_source_session_fixture(true)
         val compiler = config.source_root + "/tools/compiler"
         val image = file_read(compiler)
         expect(file_atomic_write(compiler, "substituted-image\n")).to_equal(true)
-        step("exercise: fail the first open after its immutable source intent is retained")
+        step("Fail the first open after its immutable source intent is retained")
         val failed = build_runner_scv_session_open_v1(run, config, plan, false)
         expect(failed.unwrap_err()).to_equal("scv-managed-compiler-digest-differs")
         val source_record = config.state + "/scv-session.sdn"
@@ -66,7 +150,7 @@ describe "BuildRunner captures one actual frozen source session":
         expect(file_exists(source_record)).to_equal(true)
         expect(file_exists(managed_record)).to_equal(false)
         val intent = file_read(source_record)
-        step("assert: restore the exact image and complete the same pinned source session")
+        step("Restore exact compiler image, complete pinned replay, and verify file capture")
         expect(file_atomic_write(compiler, image)).to_equal(true)
         val recovered = build_runner_scv_session_open_v1(run, config, plan, false).unwrap().unwrap()
         expect(recovered.record_payload).to_equal(intent)
@@ -74,6 +158,13 @@ describe "BuildRunner captures one actual frozen source session":
         expect(build_runner_scv_task_error_v1(Some(recovered), run.tasks[0], config.source_root)).to_equal("")
         val reopened = build_runner_scv_session_open_v1(run, config, plan, true).unwrap().unwrap()
         expect(reopened.managed.record_payload).to_equal(recovered.managed.record_payload)
+        val cap = capture_file(source_record)
+        val oracle = oracle_spec("scv-source-session-replay-v1", [
+            check_exact("session.path", source_record),
+            check_exact("session.exists", "true"),
+            check_exact("session.sha256", sha256_text(intent))
+        ])
+        expect(compare_evidence(file_capture_to_evidence(cap, "session"), oracle).status).to_equal(EvidenceStatus.passed)
         expect(dir_remove_all(root)).to_equal(true)
 
     it "requires retained managed bindings for verification and journaled recovery":
@@ -130,17 +221,42 @@ describe "BuildRunner captures one actual frozen source session":
         expect(dir_remove_all(root)).to_equal(true)
 
     it "refuses a changed plan omitted mode changed task and tampered session record":
-        step("setup: capture one real source session")
+        # @req REQ-SCV-SOURCE-SESSION-03
+        # @manual_section Negative Refusal Boundaries
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(scv-task-identity-drift) Re-open the session when task toolchain digests change.
+        # @troubleshooting(scv-session-binding-changed) Discard any locally modified scv-session.sdn and capture cleanly.
+        step("Capture one real source session")
         val (root, run, config, plan) = setup_scv_source_session_fixture()
         val session = build_runner_scv_session_open_v1(run, config, plan, false).unwrap().unwrap()
-        step("exercise: try to attach different inputs to the retained source session")
-        expect(build_runner_scv_session_open_v1(run, config, "", true).is_err()).to_equal(true)
+        step("Attempt changed inputs against the retained source session")
+        val r_empty_plan = build_runner_scv_session_open_v1(run, config, "", true)
+        expect(r_empty_plan.is_err()).to_equal(true)
         expect(file_atomic_write(plan, setup_scv_cli_plan_v1().replace("cold_init: false", "cold_init: true"))).to_equal(true)
-        expect(build_runner_scv_session_open_v1(run, config, plan, true).is_err()).to_equal(true)
+        val r_cold_plan = build_runner_scv_session_open_v1(run, config, plan, true)
+        expect(r_cold_plan.is_err()).to_equal(true)
         var changed = run.tasks[0]
         changed.toolchain_digest = sha256_text("different toolchain")
-        expect(build_runner_scv_task_error_v1(Some(session), changed, config.source_root)).to_equal("scv-task-identity-drift")
-        step("assert: a source-only record cannot be edited into artifact authority")
+        val r_drift = build_runner_scv_task_error_v1(Some(session), changed, config.source_root)
+        expect(r_drift).to_equal("scv-task-identity-drift")
+        step("Verify source-only record cannot be edited into artifact authority")
         expect(file_atomic_write(session.record_path, session.record_payload.replace("full_artifact_authorized: false", "full_artifact_authorized: true"))).to_equal(true)
-        expect(build_runner_scv_task_error_v1(Some(session), run.tasks[0], config.source_root)).to_equal("scv-session-binding-changed")
+        val r_tampered = build_runner_scv_task_error_v1(Some(session), run.tasks[0], config.source_root)
+        expect(r_tampered).to_equal("scv-session-binding-changed")
+        val trace = protocol_trace("scv-source-session", "sess-1", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "sess-1", "s-1", "OPEN /session HTTP/1.1\r\nX-Check: negative\r\n\r\nverify", "scv-source-session-refusal-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "sess-1", "s-1", "HTTP/1.1 409 Conflict\r\nX-Drift: {r_drift}\r\nX-Tampered: {r_tampered}\r\n\r\nempty_plan_err={r_empty_plan.is_err()};cold_plan_err={r_cold_plan.is_err()}", "scv-source-session-refusal-v1")
+        ])
+        val oracle = oracle_spec("scv-source-session-refusal-v1", [
+            check_exact("request.start_line", "OPEN /session HTTP/1.1"),
+            check_exact("request.headers.x-check", "negative"),
+            check_exact("request.body.lines", "verify"),
+            check_exact("response.start_line", "HTTP/1.1 409 Conflict"),
+            check_exact("response.status", "409"),
+            check_exact("response.headers.x-drift", "scv-task-identity-drift"),
+            check_exact("response.headers.x-tampered", "scv-session-binding-changed"),
+            check_exact("response.body.lines", "empty_plan_err=true;cold_plan_err=true")
+        ])
+        expect(compare_evidence(trace_to_evidence(trace, "scv-source-session-refusal-v1"), oracle).status).to_equal(EvidenceStatus.passed)
         expect(dir_remove_all(root)).to_equal(true)

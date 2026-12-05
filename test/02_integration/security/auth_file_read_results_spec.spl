@@ -1,0 +1,106 @@
+"""
+## Overview
+
+Auth file readers distinguish missing credentials from invalid environment
+templates while handling the fallible synchronous File read contract.
+
+## Purpose and audience
+
+Purpose: protect credential absence and environment-template read-error behavior.
+Audience: maintainers of the GC and no-GC auth providers and source-doctest runner.
+Scope: exact owner source, missing files, invalid UTF-8, and valid file contents.
+
+## Preconditions
+
+Run in the repository checkout with an exact SIMPLE_BINARY and writable private
+temporary directories. The child compiler must support the selected owner.
+Contract inputs use synthetic credentials; no real credential is required.
+
+## Operator workflow
+
+Run `simple test test/02_integration/security/auth_file_read_results_spec.spl`.
+Require four executed scenarios, zero failures, and the child completion markers.
+Each scenario prepends the exact owner source rather than substituting providers
+or changing the top-level example into a closure.
+
+## Failure and recovery
+
+A missing source, fixture, compiler, or completion marker is a failure. Inspect
+the child diagnostic before changing an assertion. Invalid UTF-8 must remain an
+unreadable-file case; optional credential lookup returns absence, while template
+loading returns Err. Fix the owner, then rerun only the affected failed scenario.
+
+## Limits and maintenance scope
+
+The synchronous File import is an explicit internal blocking boundary. It is
+the same one-shot File reexported by the GC facade, not a global family switch.
+Phase1 evidence does not prove MC/DC probes or production-runtime qualification.
+Requirement: REQ-SECURITY-AUTH-FILE-RESULT.
+Research: original strict-HIR failures and scoped source-prepend diagnostics.
+Design: preserve separate optional-lookup and fail-fast template contracts.
+Plan: localized repair of four existing auth owner read callsites.
+"""
+
+# @req REQ-SECURITY-AUTH-FILE-RESULT
+# Auth readers keep the selected owner and distinguish absence from read failure.
+# Owner source is prepended exactly as in build_spl_doctest_code, so private
+# helpers stay in their defining module and top-level examples gain no closure.
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.test_runner.doctest_child_execution.{execute_doctest_child_v1}
+
+fn verify_auth_file_contract(owner: text, fixture: text, completion: text):
+    val source = file_read(owner) ?? ""
+    val snippet = file_read(fixture) ?? ""
+    if source == "" or snippet == "":
+        fail("auth owner source or contract fixture is unavailable")
+    val binary = env_get("SIMPLE_BINARY") ?? ""
+    if binary == "":
+        fail("SIMPLE_BINARY must identify the exact child compiler")
+    val code = source + "\n\n# canonical owner-source prepend\nuse std.spec.*\n" + snippet
+    val child = execute_doctest_child_v1(code, binary, 120000)
+    expect(child.infrastructure_error).to_equal("")
+    if child.exit_code != 0:
+        fail(child.stderr)
+    expect(child.exit_code).to_equal(0)
+    expect(child.stdout).to_contain(completion)
+
+describe "Auth file read Result contracts":
+    it "GC credential lookup treats unreadable files as absent and loads valid credentials":
+        # @req REQ-SECURITY-AUTH-FILE-RESULT
+        step("Run the GC credential owner with missing, invalid UTF-8, and valid file inputs")
+        verify_auth_file_contract(
+            "src/lib/gc_async_mut/security/auth/credential_store.spl",
+            "test/fixtures/security/auth_file_read_results/credential_contract.spl",
+            "auth-credential-read-contract-ok"
+        )
+
+    it "no-GC credential lookup preserves the same optional read contract":
+        # @req REQ-SECURITY-AUTH-FILE-RESULT
+        step("Run the no-GC credential owner without replacing it with the GC provider")
+        verify_auth_file_contract(
+            "src/lib/nogc_sync_mut/security/auth/credential_store.spl",
+            "test/fixtures/security/auth_file_read_results/credential_contract.spl",
+            "auth-credential-read-contract-ok"
+        )
+
+    it "GC environment loading reports read errors and parses valid defaults":
+        # @req REQ-SECURITY-AUTH-FILE-RESULT
+        step("Run the GC environment owner with missing, invalid UTF-8, and valid templates")
+        verify_auth_file_contract(
+            "src/lib/gc_async_mut/security/auth/env_config.spl",
+            "test/fixtures/security/auth_file_read_results/env_contract.spl",
+            "auth-env-read-contract-ok"
+        )
+
+    it "no-GC environment loading preserves fail-fast read errors and defaults":
+        # @req REQ-SECURITY-AUTH-FILE-RESULT
+        step("Run the no-GC environment owner without substituting the GC provider")
+        verify_auth_file_contract(
+            "src/lib/nogc_sync_mut/security/auth/env_config.spl",
+            "test/fixtures/security/auth_file_read_results/env_contract.spl",
+            "auth-env-read-contract-ok"
+        )

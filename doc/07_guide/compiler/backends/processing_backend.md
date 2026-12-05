@@ -6,10 +6,19 @@ Use the [current Item 5 owner map](../../../05_design/compiler/perf/item5_shared
 
 Share operation semantics, legality and resource plans; retain API-specific emitters and synchronization. Compile-facet artifacts and runtime device sessions have separate admission/evidence. Generating PTX, SPIR-V or MSL does not establish device execution. Existing environment/SOSIX resource owners govern binding and retirement; do not duplicate a renderer/tensor scheduler or device manager to integrate a backend.
 
-**Status:** Partial — `FillU32` CPU/Vulkan slice available
+**Status:** Partial — `FillU32` CPU/Vulkan slice and STile (`ProcessingTileGemmIr`) CPU reference + SDN/capability/SFFI admission available; GB10/CUDA and `TL2-H` (`tile_provider_parity_spec.spl`) device parity remain deferred to GB10 Linux / Vulkan device qualification.
 
-The processing backend is the planned portable compute layer underneath
-`std.gpu`, draw APIs, and ML matops. It should use the current CUDA/Vulkan
+## 2026-12-02 STile and configuration-backed producer reconciliation
+
+Portable processing and STile (`std.gc_async_mut.gpu.tile`) keep backend and producer selection outside application/kernel `.spl` source:
+
+- **Configuration authority (`config/var.sdn` + `variants/__init__.spl`):** `processing.backend` selects `cuda_hybrid|cuda_strict|vulkan_hybrid|vulkan_strict` (default `CpuReference` in `src/lib/gc_async_mut/processing/backend_selection.spl`); `processing.producer` selects `native|cutlass_aot|tilelang` (default `native` in `src/lib/gc_async_mut/processing/producer_selection.spl`).
+- **Pre-submission admission (`configured_sosix.spl` + `prepared_backend.spl`):** `ConfiguredSosixProcessingExecutor` admits the configured backend and producer against `BackendProviderDescriptor` capabilities (`tile.route.cutlass_aot`, `tile.route.tilelang`, etc.) and required toolchain locks before submission. Missing lock or capability fails closed with `SPL-PROVIDER-ABI-001`.
+- **Negotiated capability rows & host-independent planning:** `contracts_v1.spl` / `target_codegen_profile_v1.spl` negotiate `tile.f16_gemm`, `tile.cooperative_matrix`, and `tile.async_copy` with required vs preferred provenance; `environment_variant_build_planner_v1.spl` (`environment_variant_tile_producer_plan_v1`) admits explicit output targets independently of build-host capabilities.
+- **Typed SFFI pre-mapping admission (`sffi/tile_aot.spl`):** `rt_tile_aot_gemm_*` struct-pointer signatures and Ed25519 signed deployments are verified before mapping on CPU (`ConfiguredSosixProcessingExecutor.admit_tile_aot_binding`). Execution of CUTLASS/TileLang AOT images remains **GB10 Linux AArch64 only**.
+
+The processing backend is the portable compute layer underneath
+`std.gpu`, draw APIs, and ML matops. It uses the current CUDA/Vulkan
 runtime hooks, RISC-V cross targets, and conservative VHDL backend without
 pretending that the repository already contains a full RISC-V64 mobile-style
 GPGPU.
@@ -17,12 +26,14 @@ GPGPU.
 ## Target Stack
 
 ```text
-Simple source
-  @kernel / @simd / @vulkan_kernel / @draw / @matops
+Simple source (backend-free portable kernel / library API)
+  @kernel / @simd / @vulkan_kernel / @draw / @matops   (@simd: CPU SIMD; cooperative GPU SIMT inside a gpu.tiles domain)
         |
-ProcessingIR
+ProcessingIR / Tile IR (ProcessingTileGemmIr, TileRegion)
         |
-CPU reference | Vulkan/SPIR-V | CUDA | LLVM RV64GCV | VHDL/RTL | simplegpu64
+config/var.sdn (processing.backend + processing.producer) -> ConfiguredSosixProcessingExecutor
+        |
+CPU reference | Vulkan/SPIR-V | CUDA (native / cutlass_aot / tilelang) | LLVM RV64GCV | VHDL/RTL | simplegpu64
 ```
 
 Use CPU first as the correctness oracle. Use Vulkan/SPIR-V first for real
@@ -32,21 +43,23 @@ queues, and blending.
 
 ## API Direction
 
-Prefer a device-neutral API:
+Keep backend and vendor names out of `.spl` kernel/application code. Select the
+profile and producer in `config/var.sdn` (or via `--var-profile`), then submit
+through the configured SOSIX executor:
 
 ```simple:skip
-val dev = processing.Device.select(
-    kind: "auto",
-    prefer: ["vulkan", "simplegpu", "cuda", "rv64v", "cpu"]
-)
-val q = dev.queue()
-val a = dev.buffer<f16>(m * k)
-val b = dev.buffer<f16>(k * n)
-val c = dev.buffer<f16>(m * n)
-q.dispatch(matmul_tile, grid: (ceil(m, 16), ceil(n, 16), 1),
-    local: (16, 16, 1), args: (a, b, c, m, n, k))
-q.wait()
+# Backend/producer selection lives in config/var.sdn (`processing.backend`, `processing.producer`),
+# never in portable .spl source.
+val executor = ConfiguredSosixProcessingExecutor.open(
+    session, processing_selected_backend(), slot_index
+)?
+val a = gpu.matrix_f16_bits(a_bits, m, k)
+val b = gpu.matrix_f16_bits(b_bits, k, n)
+val ticket = gpu.gemm(executor, left: a, right: b, relu: true, tile_rows: 16, tile_cols: 16, inner_step: 16)?
+val done = executor.take_result(ticket)?
 ```
+
+Historical 2026-06-14 note: an earlier draft sketched `processing.Device.select(prefer: ["vulkan", "simplegpu", "cuda", ...])`; that source-level vendor preference API is superseded by SDN variant selection (`config/var.sdn`).
 
 ## Kernel Subset
 
@@ -68,6 +81,29 @@ unsupported recursion.
 8. `simplegpu64` SIMT soft-GPGPU.
 
 ## Verification
+
+Run the compiler-produced FillRect qualification on a prepared physical Vulkan
+host:
+
+```text
+bin/simple test test/02_integration/rendering/vulkan_compiler_fill_rect_live_spec.spl --mode=interpreter
+```
+
+The test lowers a fixed 6×5 rectangle through frontend, HIR, MIR, and the
+Vulkan backend; runs `spirv-as` and `spirv-val --target-env vulkan1.3`; requires
+a discrete or integrated Vulkan device; submits the exact resulting binary;
+and compares all 256 raw pixels with the row-major CPU oracle. A software ICD,
+CPU mirror, missing device identity, or absent validator is not PASS evidence.
+
+The shared operator sequence is
+`processing_backend_host_probe` → `compile_processing_backend_artifact` →
+`validate_processing_backend_artifact` →
+`run_processing_backend_device_probe` →
+`check_processing_backend_oracle_parity`. Artifacts use a v2 semantic key over
+operation, target, value, count, dimensions, stride, and rectangle coordinates.
+Invalidate on any semantic, ABI, compiler, validator, driver, or device change.
+Compilation/validation are cold paths; submission/readback are hot paths and
+must not invoke external compilers or scan the tree.
 
 Every new backend lane needs the same golden scenarios:
 

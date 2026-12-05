@@ -6,14 +6,17 @@
 # `servers.sdn`) for request metadata. The TCP transport is same-host loopback.
 
 use std.nogc_sync_mut.sosix.host.{env_get, sosix_file_exists, file_read_regular_no_follow_bounded,
-    file_atomic_write, dir_create_all}
+    file_atomic_write, dir_create_all, sosix_platform_name}
 use std.nogc_sync_mut.sosix.host.{set_permissions}
-use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_canonical_for}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use app.orchestrator.validation.OrchestratorValidationReplyV1
 use app.orchestrator.server_command_v1.server_selection_v1
-use std.common.sdn.strict_v1.sdn_parse_strict_v1
-use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+# The pure field codec lives in a leaf so readers of a reply need not load
+# this module's server/validation closure (774 modules; see caret_session_codec_v1).
+pub use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_int_v1, orchestrator_caret_bool_v1,
+    orchestrator_caret_arr_v1}
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 
@@ -40,55 +43,35 @@ pub fn orchestrator_caret_error_reply_v1(code: text, exit_code: i64) -> Orchestr
     OrchestratorValidationReplyV1(exit_code: exit_code,
         output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
 
-pub fn orchestrator_caret_parse_dict_v1(source: text) -> Result<Dict<text, SdnValue>, text>:
-    val parsed = sdn_parse_strict_v1(source, SdnStrictLimitsV1(max_source_bytes: 262144,
-        max_depth: 8, max_nodes: 2048, max_rows: 0, max_cells: 0, max_columns: 64))
-    if parsed.is_err():
-        return Err("orchestrator-caret-sdn-invalid")
-    match parsed.unwrap().value:
-        case SdnValue.Dict(fields): Ok(fields)
-        case _: Err("orchestrator-caret-object-required")
+pub fn orchestrator_caret_join_path_for_v1(base: text, leaf: text, platform: text) -> text:
+    val plat_low = platform.trim().lower()
+    var norm = host_path_canonical_for(base, plat_low)
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if plat_low == "windows" and norm.byte_len() == 3 and norm.ends_with(":/"):
+            break
+        norm = norm.substring(0, norm.byte_len() - 1)
+    if leaf == "":
+        return norm
+    val clean_leaf = if leaf.starts_with("/"): leaf.substring(1, leaf.byte_len()) else: leaf
+    if norm == "" or norm.ends_with("/"):
+        return norm + clean_leaf
+    norm + "/" + clean_leaf
 
-pub fn orchestrator_caret_str_v1(fields: Dict<text, SdnValue>, key: text) -> text:
-    if not fields.contains_key(key): return ""
-    match fields[key]:
-        case SdnValue.String(v): v
-        case _: ""
-
-# Direct unwrapper for `SdnValue.Int(i64)` protocol fields.
-@allow(primitive_api)
-pub fn orchestrator_caret_int_v1(fields: Dict<text, SdnValue>, key: text, fallback: i64) -> i64:
-    if not fields.contains_key(key): return fallback
-    match fields[key]:
-        case SdnValue.Int(v): v
-        case _: fallback
-
-# Direct unwrapper for `SdnValue.Bool(bool)` protocol fields.
-@allow(primitive_api)
-pub fn orchestrator_caret_bool_v1(fields: Dict<text, SdnValue>, key: text) -> bool:
-    if not fields.contains_key(key): return false
-    match fields[key]:
-        case SdnValue.Bool(v): v
-        case _: false
-
-pub fn orchestrator_caret_arr_v1(fields: Dict<text, SdnValue>, key: text) -> [text]:
-    if not fields.contains_key(key): return []
-    match fields[key]:
-        case SdnValue.Array(items):
-            var out: [text] = []
-            for item in items:
-                match item:
-                    case SdnValue.String(s): out.push(s)
-                    case _: pass
-            out
-        case _: []
+pub fn orchestrator_caret_join_path_v1(base: text, leaf: text) -> text:
+    orchestrator_caret_join_path_for_v1(base, leaf, sosix_platform_name())
 
 pub fn orchestrator_caret_write_frame_v1(stream: TcpStream, payload: text) -> Result<bool, text>:
     val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
     var line_count = 0
+    var line_bytes = 0
     for idx in 0..normalized.byte_len():
         if normalized.byte_at(idx) == 10u8:
+            if line_bytes + 1 > 65536:
+                return Err("orchestrator-caret-frame-line-too-long")
             line_count = line_count + 1
+            line_bytes = 0
+        else:
+            line_bytes = line_bytes + 1
     if line_count <= 0 or line_count > 4096:
         return Err("orchestrator-caret-frame-lines-invalid")
     match stream.write_text(line_count.to_text() + "\n" + normalized):
@@ -113,8 +96,9 @@ pub fn orchestrator_caret_read_frame_v1(stream: TcpStream) -> Result<text, text>
 
 pub fn orchestrator_caret_server_info_save_v1(runtime_dir: text,
         info: OrchestratorCaretServerInfoV1) -> bool:
-    dir_create_all(runtime_dir)
-    val _pdir = set_permissions(runtime_dir, 0o700)
+    val clean_dir = orchestrator_caret_join_path_v1(runtime_dir, "")
+    dir_create_all(clean_dir)
+    val _pdir = set_permissions(clean_dir, 0o700)
     val fields: Dict<text, SdnValue> = {
         "version": SdnValue.Int(1),
         "kind": SdnValue.String("orchestrator-caret-server"),
@@ -127,7 +111,7 @@ pub fn orchestrator_caret_server_info_save_v1(runtime_dir: text,
         "serverName": SdnValue.String(info.server_name),
         "contextName": SdnValue.String(info.context_name)
     }
-    val path = runtime_dir + "/server.sdn"
+    val path = orchestrator_caret_join_path_v1(clean_dir, "server.sdn")
     val ok = file_atomic_write(path, sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
     val _pfile = set_permissions(path, 0o600)
     ok
@@ -144,7 +128,7 @@ fn _caret_loopback_addr_valid_v1(addr: text) -> bool:
 pub fn orchestrator_caret_server_info_load_v1(runtime_dir: text) -> Result<OrchestratorCaretServerInfoV1, text>:
     if not host_path_is_absolute(runtime_dir):
         return Err("orchestrator-caret-runtime-dir-invalid")
-    val path = runtime_dir + "/server.sdn"
+    val path = orchestrator_caret_join_path_v1(runtime_dir, "server.sdn")
     if not sosix_file_exists(path):
         return Err("orchestrator-caret-server-not-running")
     val raw = file_read_regular_no_follow_bounded(path, 16384)
@@ -248,6 +232,7 @@ export OrchestratorCaretServerInfoV1
 export orchestrator_caret_error_reply_v1, orchestrator_caret_parse_dict_v1
 export orchestrator_caret_str_v1, orchestrator_caret_int_v1
 export orchestrator_caret_bool_v1, orchestrator_caret_arr_v1
+export orchestrator_caret_join_path_for_v1, orchestrator_caret_join_path_v1
 export orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1
 export orchestrator_caret_server_info_save_v1, orchestrator_caret_server_info_load_v1
 export orchestrator_caret_client_call_v1, orchestrator_caret_client_command_v1

@@ -1,0 +1,109 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+
+"""
+## Purpose and audience
+
+Frames produced by the reference libzstd encoder are the oracle for the
+pure-Simple RFC 8878 decoder: every case compares the FULL decoded output
+byte-for-byte with the original payload. Audience: compression library
+maintainers. Fixtures and their generation recipe live in
+test/fixtures/compress/zstd (README lists sha256 per file). Pins
+doc/08_tracking/bug/zstd_fse_compressed_block_deferred_2026-06-15.md.
+
+# @manual_section: zstd-decoder
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{file_read_bytes}
+use std.common.compress.zstd.{zstd_decompress_frame, zstd_decompress_frame_with_dictionary, zstd_decompress_or_empty}
+use std.common.compress.types.{CompressionError}
+use std.common.compress.typed.zstd_typed.{zstd_decompress}
+
+val FX = "test/fixtures/compress/zstd/"
+val DICT_ID: i64 = 1986645960
+
+fn _compare(got: [u8], want: [u8]) -> text:
+    if want.len() == 0:
+        return "oracle missing"
+    if got.len() != want.len():
+        return "length {got.len()} != {want.len()}"
+    var i = 0
+    while i < want.len():
+        if got[i] != want[i]:
+            return "first difference at byte {i}"
+        i = i + 1
+    "identical"
+
+fn _prefix(data: [u8], n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n and i < data.len():
+        out.push(data[i])
+        i = i + 1
+    out
+
+fn _decode_vs(frame_name: text, want: [u8]) -> text:
+    match zstd_decompress_frame(file_read_bytes(FX + frame_name)):
+        case Ok(got): _compare(got, want)
+        case Err(reason): "decode error: {reason}"
+
+describe "Zstd decoder against libzstd-produced frames":
+    it "decodes a multi-block frame whose later blocks use treeless 4-stream literals":
+        step("lit_mb_l1.zst: fresh Huffman block then 4 Treeless_Literals blocks (Size_Format 1, 4 streams), checksum")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_decode_vs("lit_mb_l1.zst", file_read_bytes(FX + "lit.raw"))).to_equal("identical")
+
+    it "decodes treeless literals combined with a Repeat_Mode match-length table":
+        step("lit_mb_l19.zst: blocks 1-4 use Treeless literals and ML Repeat_Mode (modes byte 0xAC)")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_decode_vs("lit_mb_l19.zst", file_read_bytes(FX + "lit.raw"))).to_equal("identical")
+
+    it "decodes single-stream fresh and treeless Huffman literals":
+        step("lit_mb_tiny_l3.zst: Size_Format 0 (1 stream) for both type-2 and type-3 literals; payload is lit.raw[0..2400)")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_decode_vs("lit_mb_tiny_l3.zst", _prefix(file_read_bytes(FX + "lit.raw"), 2400))).to_equal("identical")
+
+    it "decodes RLE literal-length tables, raw literals and an empty final raw block":
+        step("text_mb_l3.zst: LL RLE_Mode after block 0, trailing zero-size raw block")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_decode_vs("text_mb_l3.zst", file_read_bytes(FX + "text.raw"))).to_equal("identical")
+
+    it "decodes a frame with a window descriptor and no content size":
+        step("text_mb_nosize_l5.zst: Single_Segment=0, no Frame_Content_Size")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_decode_vs("text_mb_nosize_l5.zst", file_read_bytes(FX + "text.raw"))).to_equal("identical")
+
+    it "decodes a frame compressed with a trained dictionary":
+        step("dict_msg.zst: Treeless literals seeded by the dictionary Huffman table + Repeat_Mode LL/OF/ML from the dictionary")
+        # @req REQ-ZSTD-DECODE-001
+        val frame = file_read_bytes(FX + "dict_msg.zst")
+        val dict = file_read_bytes(FX + "dict.raw")
+        val verdict = match zstd_decompress_frame_with_dictionary(frame, dict, DICT_ID):
+            case Ok(got): _compare(got, file_read_bytes(FX + "dict_msg.raw"))
+            case Err(reason): "decode error: {reason}"
+        expect(verdict).to_equal("identical")
+
+    it "fails closed when the content checksum is corrupted":
+        step("flip the last XXH64 checksum byte of lit_mb_l1.zst")
+        # @req REQ-ZSTD-DECODE-001
+        var frame = file_read_bytes(FX + "lit_mb_l1.zst")
+        val last = frame.len() - 1
+        frame[last] = (frame[last].to_i64() ^ 0x01).to_u8()
+        val rejected = match zstd_decompress_frame(frame):
+            case Err(CompressionError.ChecksumMismatch(_)): true
+            case _: false
+        expect(rejected).to_equal(true)
+
+    it "typed zstd_decompress decodes libzstd compressed blocks byte-exact":
+        step("common/compress/typed zstd_decompress on lit_mb_l1.zst")
+        # @req REQ-ZSTD-DECODE-001
+        val res = zstd_decompress(file_read_bytes(FX + "lit_mb_l1.zst"))
+        expect(res.ok).to_equal(true)
+        expect(_compare(res.data, file_read_bytes(FX + "lit.raw"))).to_equal("identical")
+
+    it "zstd_decompress_or_empty routes real frames through the verified decoder":
+        step("zstd_decompress_or_empty on lit_mb_l1.zst must not silently return []")
+        # @req REQ-ZSTD-DECODE-001
+        expect(_compare(zstd_decompress_or_empty(file_read_bytes(FX + "lit_mb_l1.zst")), file_read_bytes(FX + "lit.raw"))).to_equal("identical")

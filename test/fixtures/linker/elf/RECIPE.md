@@ -301,3 +301,17 @@ Rebuilt by `sh test/fixtures/linker/elf/rebuild_rv64_dynamic.shs [--oracle]` (cl
 
     for f in symver_def_a64 symver_use_a64 comdat_note_a_a64 comdat_note_b_a64; do
         clang --target=aarch64-linux-gnu -c $f.s -o $f.o; done
+
+### Constructor-only x86-64 DSO
+
+`libctor_x64.so.1` has an `INIT_ARRAY` entry which writes exactly
+`ctor-only\n` to stdout using the native Linux syscall ABI. Its exported
+sentinel is never referenced by the executable. Regenerate on Linux x86-64:
+
+```sh
+clang -c -fPIC ctor_x64.s -o ctor_x64.o
+ld.lld -shared --hash-style=both -soname libctor_x64.so.1 ctor_x64.o -o libctor_x64.so.1
+```
+
+The structural optional-provider specs must retain this explicitly requested
+DSO even though none of its exports is referenced.

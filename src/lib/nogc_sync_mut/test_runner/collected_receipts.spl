@@ -1,0 +1,180 @@
+# Parent-owned per-child journal: one manifest and one durable file per index.
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES, execution_mode_to_string, test_file_result_outcome_class}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_under_root_bytes, file_exists}
+use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for}
+
+pub struct CollectedCapturePaths:
+    policy: text
+    stdout_capture: text = ""
+    stderr_capture: text = ""
+    evidence_capture: text = ""
+    original_stdout: text = ""
+    original_stderr: text = ""
+    original_evidence: text = ""
+
+fn collected_receipt_quote(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
+
+# reason: Parent invocation SDN boundary: workers is the serialized selected-worker count, not a domain-policy result.
+@allow(primitive_api)
+pub fn begin_collected_receipts(files: [text], options: TestOptions, workers: i64, binary: text) -> Result<text, text>:
+    val parent_pid = getpid()
+    val started = time_now_unix_micros()
+    val directory = "tmp/.simple-test-collected/{parent_pid}-{started}"
+    if not dir_create_all(directory): return Err("cannot create child receipt directory")
+    # These request/identity reads belong to the parent once, never the hot
+    # per-child path. External qualification still verifies the pinned request.
+    val source_root = env_get("SIMPLE_PROJECT_ROOT") ?? "unavailable"
+    val request = env_get("SIMPLE_TEST_RECEIPT_REQUEST") ?? "unavailable"
+    var lines: [text] = ["parallel_child_invocation {", "  schema_version 1",
+        "  parent_pid {parent_pid}", "  started_unix_micros {started}",
+        "  directory {collected_receipt_quote(directory)}",
+        "  selected_runtime {collected_receipt_quote(binary)}",
+        "  source_root {collected_receipt_quote(source_root)}",
+        "  external_request_reference {collected_receipt_quote(request)}",
+        "  mode {collected_receipt_quote(execution_mode_to_string(options.mode))}",
+        "  workers {workers}", "  timeout_seconds {options.timeout}",
+        "  assert_ran {options.assert_ran}", "  resource_limit_pct {options.resource_limit_pct}",
+        "  worker_memory_mb {options.worker_memory_mb}", "}",
+        "inventory |index, path|"]
+    var index: i64 = 0
+    for path in files:
+        lines.push("    {index}, {collected_receipt_quote(path)}")
+        index = index + 1
+    if not file_atomic_write_bytes_durable(directory + "/invocation.sdn", text_to_utf8_bytes(lines.join("\n") + "\n")):
+        return Err("cannot persist child receipt invocation manifest")
+    print "[parallel] Durable child receipts: {directory}"
+    Ok(directory)
+
+fn collected_result_receipt(result: TestFileResult, index: i64, token: i64, observed_exit: i64, deadline_expired: bool, captures: Option<CollectedCapturePaths> = None) -> text:
+    var lines: [text] = ["collected_child_result {", "  schema_version 1",
+        "  inventory_index {index}", "  path {collected_receipt_quote(result.path)}",
+        "  child_token {token}", "  observed_exit_code {observed_exit}",
+        "  deadline_expired {deadline_expired}",
+        "  outcome_class {collected_receipt_quote(test_file_result_outcome_class(result))}",
+        "  passed {result.passed}", "  failed {result.failed}", "  skipped {result.skipped}",
+        "  pending {result.pending}", "  in_development {result.in_development}",
+        "  blocked {result.blocked}", "  unsupported {result.unsupported}",
+        "  timed_out {result.timed_out}", "  cached {result.cached}",
+        "  duration_ms {result.duration_ms}", "  error {collected_receipt_quote(result.error)}",
+        "  feature_gated {collected_receipt_quote(result.feature_gated)}",
+        "  mcdc_evidence_v1 {collected_receipt_quote(result.mcdc_evidence_v1)}",
+        "  mcdc_skip_reason {collected_receipt_quote(result.mcdc_skip_reason)}",
+        "  degraded_reason {collected_receipt_quote(result.degraded_reason)}",
+        "  trace_case_events_sdn {collected_receipt_quote(result.trace_case_events_sdn)}",
+        "  resource_class {collected_receipt_quote(result.resource_class)}",
+        "  budget_status {collected_receipt_quote(result.budget_status)}",
+        "  anomaly_status {collected_receipt_quote(result.anomaly_status)}",
+        "  omission_evidence_count {result.omission_evidence.len()}"]
+    match result.process_completion:
+        case Some(completion):
+            lines.push("  completion_available true")
+            lines.push("  process_generation {completion.process_generation}")
+            lines.push("  process_exit_code {completion.exit_code}")
+            lines.push("  process_signal {completion.signal_number}")
+            lines.push("  tree_reaped {completion.tree_reaped}")
+            lines.push("  process_timed_out {completion.timed_out}")
+            lines.push("  process_cancelled {completion.cancelled}")
+            lines.push("  stdout_digest {collected_receipt_quote(completion.stdout_digest)}")
+            lines.push("  stderr_digest {collected_receipt_quote(completion.stderr_digest)}")
+            lines.push("  transport_execution_digest {collected_receipt_quote(completion.transport_execution_digest)}")
+        case None:
+            lines.push("  completion_available false")
+    match captures:
+        case Some(paths):
+            lines.push("  capture_policy {collected_receipt_quote(paths.policy)}")
+            lines.push("  capture_paths_relative_to \"invocation_directory\"")
+            lines.push("  stdout_capture_path {collected_receipt_quote(paths.stdout_capture)}")
+            lines.push("  stderr_capture_path {collected_receipt_quote(paths.stderr_capture)}")
+            lines.push("  structured_evidence_path {collected_receipt_quote(paths.evidence_capture)}")
+            lines.push("  stdout_capture_available {paths.stdout_capture != \"\"}")
+            lines.push("  stderr_capture_available {paths.stderr_capture != \"\"}")
+            lines.push("  structured_evidence_available {paths.evidence_capture != \"\"}")
+            lines.push("  original_stdout_path {collected_receipt_quote(paths.original_stdout)}")
+            lines.push("  original_stderr_path {collected_receipt_quote(paths.original_stderr)}")
+            lines.push("  original_evidence_path {collected_receipt_quote(paths.original_evidence)}")
+        case None:
+            lines.push("  capture_policy \"unavailable\"")
+            lines.push("  stdout_capture_available false")
+            lines.push("  stderr_capture_available false")
+            lines.push("  structured_evidence_available false")
+    lines.push("  omission_evidence [")
+    for omission in result.omission_evidence:
+        val status = match omission.status:
+            case Blocked: "blocked"
+            case Unsupported: "unsupported"
+        lines.push("    {")
+        lines.push("      status {collected_receipt_quote(status)}")
+        lines.push("      scenario_id {collected_receipt_quote(omission.scenario_id)}")
+        lines.push("      reason {collected_receipt_quote(omission.reason)}")
+        lines.push("      prerequisite {collected_receipt_quote(omission.prerequisite)}")
+        lines.push("      owner {collected_receipt_quote(omission.owner)}")
+        lines.push("      tracking_id {collected_receipt_quote(omission.tracking_id)}")
+        lines.push("      resume_command {collected_receipt_quote(omission.resume_command)}")
+        lines.push("      artifact_paths [")
+        for path in omission.artifact_paths:
+            lines.push("        {collected_receipt_quote(path)}")
+        lines.push("      ]")
+        lines.push("    }")
+    lines.push("  ]")
+    lines.push("}")
+    lines.join("\n") + "\n"
+
+fn _capture_parent_and_leaf_for(source: text, windows: bool) -> (text, text):
+    val path = if windows: host_path_canonical_for(source, "windows") else: host_path_canonical(source)
+    val segments = path.split("/")
+    val leaf = segments[segments.len() - 1]
+    var parent = "."
+    if segments.len() > 1:
+        parent = segments[0:segments.len() - 1].join("/")
+        if parent == "":
+            parent = "/"
+        elif windows and parent.len() == 2 and parent[1:2] == ":":
+            parent = parent + "/"
+    (parent, leaf)
+
+fn retain_collected_capture(source: text, directory: text, relative: text) -> Result<text, text>:
+    if source == "" or not file_exists(source): return Ok("")
+    # One bounded extra read is necessary to escrow exact raw failure bytes.
+    # Keep these copies outside the runtime's disposable capture namespace.
+    val (parent, leaf) = _capture_parent_and_leaf_for(source, host_path_canonical("\\") == "/")
+    val capture_limit = TEST_OUTPUT_CAPTURE_BYTES + 4096
+    val data = match file_read_under_root_bytes(parent, leaf, capture_limit):
+        case Ok(bytes): bytes
+        case Err(reason):
+            if reason == "under-root-failed: larger than the read bound":
+                # file_read_under_root_bytes already verified no-follow/regular-file
+                # ownership before checking the size bound; retain a bounded prefix
+                # instead of aborting the parallel test runner.
+                match external_file_read_bytes_at(source, 0, capture_limit):
+                    case Ok(prefix): prefix
+                    case Err(_): return Err("cannot retain oversized child capture")
+            else:
+                return Err(reason)
+    if not file_atomic_write_bytes_durable(directory + "/" + relative, data):
+        return Err("cannot durably retain bounded child capture")
+    Ok(relative)
+
+# reason: Raw SDN publication boundary preserves native token/exit/deadline and inventory index; bool reports durability, never test success.
+@allow(primitive_api)
+pub fn persist_collected_result(directory: text, result: TestFileResult, index: i64, token: i64, observed_exit: i64, deadline_expired: bool, stdout_path: text = "", stderr_path: text = "", evidence_path: text = "") -> bool:
+    if directory == "" or index < 0: return false
+    var captures = CollectedCapturePaths(policy: "verified-cleanup", original_stdout: stdout_path, original_stderr: stderr_path, original_evidence: evidence_path)
+    if not result.is_ok():
+        captures.policy = "durable-non-ok"
+        match retain_collected_capture(stdout_path, directory, "{index}.stdout.bin"):
+            case Ok(path): captures.stdout_capture = path
+            case Err(_): return false
+        match retain_collected_capture(stderr_path, directory, "{index}.stderr.bin"):
+            case Ok(path): captures.stderr_capture = path
+            case Err(_): return false
+        match retain_collected_capture(evidence_path, directory, "{index}.bdd.sdn"):
+            case Ok(path): captures.evidence_capture = path
+            case Err(_): return false
+    file_atomic_write_bytes_durable(directory + "/{index}.sdn", text_to_utf8_bytes(collected_result_receipt(result, index, token, observed_exit, deadline_expired, Some(captures))))

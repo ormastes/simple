@@ -1,5 +1,72 @@
 # MCP Lazy Server - CLI tool handlers (Tier 1)
 # Handles: simple_test, simple_build, simple_format, simple_lint, simple_fix, simple_doc_coverage
+#
+# MCP fields are client-controlled: every child is spawned with a literal argv
+# (process_run_bounded), never through a shell string. stdout+stderr are
+# concatenated (what `2>&1` did). See
+# doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.mcp.main_lazy_json.{extract_field, make_tool_result, make_tool_error, mcp_is_safe_operand, _mcp_find_simple_binary}
+
+# Output bound for CLI passthrough tools (the old shell form was unbounded).
+val _CLI_TOOL_MAX_OUTPUT: i64 = 4194304
+
+fn _cli_tool_run(args: [text], timeout_ms: i64) -> (text, i64):
+    val (stdout, stderr, exit_code) = process_run_bounded(_mcp_find_simple_binary(), args, timeout_ms, _CLI_TOOL_MAX_OUTPUT)
+    (stdout + stderr, exit_code)
+
+fn _cli_test_argv(path: text, filter_str: text, only_slow: text, list_flag: text) -> [text]:
+    var args: [text] = ["test"]
+    if list_flag == "true":
+        args.push("--list")
+    elif path != "":
+        args.push(path)
+    if filter_str != "":
+        args.push("--filter")
+        args.push(filter_str)
+    if only_slow == "true":
+        args.push("--only-slow")
+    args
+
+fn _cli_build_argv(release: text, target: text, warn_docs: text) -> [text]:
+    var args: [text] = ["build"]
+    if release == "true":
+        args.push("--release")
+    if target != "":
+        args.push("--target")
+        args.push(target)
+    if warn_docs == "true":
+        args.push("--warn-docs")
+    args
+
+fn _cli_format_argv(path: text, check: text) -> [text]:
+    var args: [text] = ["fmt"]
+    if check == "true":
+        args.push("--check")
+    if path != "":
+        args.push(path)
+    args
+
+fn _cli_lint_argv(path: text) -> [text]:
+    var args: [text] = ["lint"]
+    if path != "":
+        args.push(path)
+    args
+
+fn _cli_fix_argv(path: text, dry_run: text) -> [text]:
+    var args: [text] = ["fix", path]
+    if dry_run == "true":
+        args.push("--dry-run")
+    args
+
+fn _cli_doc_coverage_argv(format_str: text, missing: text) -> [text]:
+    var args: [text] = ["doc-coverage"]
+    if format_str != "":
+        args.push("--format=" + format_str)
+    if missing == "true":
+        args.push("--missing")
+    args
 
 # ============================================================================
 # simple_test — Run tests
@@ -11,19 +78,10 @@ fn handle_simple_test(id: text, body: text) -> text:
     val only_slow = extract_field(body, "only_slow")
     val list_flag = extract_field(body, "list")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 120 " + _bin + " test"
-    if list_flag == "true":
-        cmd = cmd + " --list"
-    elif path != "":
-        cmd = cmd + " " + path
-    if filter_str != "":
-        cmd = cmd + " --filter " + filter_str
-    if only_slow == "true":
-        cmd = cmd + " --only-slow"
-    cmd = cmd + " 2>&1"
+    if not mcp_is_safe_operand(path) or not mcp_is_safe_operand(filter_str):
+        return make_tool_error(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
 
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_test_argv(path, filter_str, only_slow, list_flag), 120000)
     make_tool_result(id, "-- simple_test (exit: " + str(exit_code) + ") --\n" + out)
 
 # ============================================================================
@@ -35,17 +93,10 @@ fn handle_simple_build(id: text, body: text) -> text:
     val target = extract_field(body, "target")
     val warn_docs = extract_field(body, "warn_docs")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 300 " + _bin + " build"
-    if release == "true":
-        cmd = cmd + " --release"
-    if target != "":
-        cmd = cmd + " --target " + target
-    if warn_docs == "true":
-        cmd = cmd + " --warn-docs"
-    cmd = cmd + " 2>&1"
+    if not mcp_is_safe_operand(target):
+        return make_tool_error(id, -32602, "Invalid parameter target: leading '-' or NUL byte disallowed")
 
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_build_argv(release, target, warn_docs), 300000)
     make_tool_result(id, "-- simple_build (exit: " + str(exit_code) + ") --\n" + out)
 
 # ============================================================================
@@ -56,15 +107,10 @@ fn handle_simple_format(id: text, body: text) -> text:
     val path = extract_field(body, "path")
     val check = extract_field(body, "check")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 60 " + _bin + " fmt"
-    if check == "true":
-        cmd = cmd + " --check"
-    if path != "":
-        cmd = cmd + " " + path
-    cmd = cmd + " 2>&1"
+    if not mcp_is_safe_operand(path):
+        return make_tool_error(id, -32602, "Invalid parameter path: leading '-' or NUL byte disallowed")
 
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_format_argv(path, check), 60000)
     make_tool_result(id, "-- simple_format (exit: " + str(exit_code) + ") --\n" + out)
 
 # ============================================================================
@@ -74,13 +120,10 @@ fn handle_simple_format(id: text, body: text) -> text:
 fn handle_simple_lint(id: text, body: text) -> text:
     val path = extract_field(body, "path")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 60 " + _bin + " lint"
-    if path != "":
-        cmd = cmd + " " + path
-    cmd = cmd + " 2>&1"
+    if not mcp_is_safe_operand(path):
+        return make_tool_error(id, -32602, "Invalid parameter path: leading '-' or NUL byte disallowed")
 
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_lint_argv(path), 60000)
     make_tool_result(id, "-- simple_lint (exit: " + str(exit_code) + ") --\n" + out)
 
 # ============================================================================
@@ -93,14 +136,10 @@ fn handle_simple_fix(id: text, body: text) -> text:
 
     if path == "":
         return make_tool_error(id, -32602, "Missing required parameter: path")
+    if not mcp_is_safe_operand(path):
+        return make_tool_error(id, -32602, "Invalid parameter path: leading '-' or NUL byte disallowed")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 60 " + _bin + " fix " + path
-    if dry_run == "true":
-        cmd = cmd + " --dry-run"
-    cmd = cmd + " 2>&1"
-
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_fix_argv(path, dry_run), 60000)
     make_tool_result(id, "-- simple_fix (exit: " + str(exit_code) + ") --\n" + out)
 
 # ============================================================================
@@ -111,13 +150,8 @@ fn handle_simple_doc_coverage(id: text, body: text) -> text:
     val format_str = extract_field(body, "format")
     val missing = extract_field(body, "missing")
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout 60 " + _bin + " doc-coverage"
-    if format_str != "":
-        cmd = cmd + " --format=" + format_str
-    if missing == "true":
-        cmd = cmd + " --missing"
-    cmd = cmd + " 2>&1"
+    if not mcp_is_safe_operand(format_str):
+        return make_tool_error(id, -32602, "Invalid parameter format: leading '-' or NUL byte disallowed")
 
-    val (out, exit_code) = shell_cmd(cmd)
+    val (out, exit_code) = _cli_tool_run(_cli_doc_coverage_argv(format_str, missing), 60000)
     make_tool_result(id, "-- simple_doc_coverage (exit: " + str(exit_code) + ") --\n" + out)

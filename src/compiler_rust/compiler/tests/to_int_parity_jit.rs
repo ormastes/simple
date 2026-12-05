@@ -23,9 +23,9 @@ fn parse_int_none_takes_the_fallback() {
     assert_eq!(run(src), 7 * 10000 + 8 * 100 + 12);
 }
 
-/// `to_int` is total: numeric text parses, multi-character non-numeric text is 0.
+/// `to_int` returns `i64?` parity with `parse_int`: numeric text returns `Some`, non-numeric/empty returns `None`.
 #[test]
 fn to_int_is_total_on_agreed_inputs() {
-    let src = "fn main() -> i64:\n    val a = \"12\"\n    val b = \" 7 \"\n    val c = \"-5\"\n    val d = \"xy\"\n    val e = \"\"\n    val f = \"12x\"\n    a.to_int() * 1000000 + b.to_int() * 10000 + (c.to_int() + 5) * 100 + d.to_int() + e.to_int() + f.to_int()\n";
-    assert_eq!(run(src), 12 * 1_000_000 + 7 * 10_000);
+    let src = "fn main() -> i64:\n    val a = \"12\"\n    val b = \" 7 \"\n    val c = \"-5\"\n    val d = \"xy\"\n    val e = \"\"\n    val f = \"12x\"\n    (a.to_int() ?? 99) * 1000000 + (b.to_int() ?? 99) * 10000 + ((c.to_int() ?? 99) + 5) * 100 + (d.to_int() ?? 1) * 100 + (e.to_int() ?? 2) * 10 + (f.to_int() ?? 3)\n";
+    assert_eq!(run(src), 12 * 1_000_000 + 7 * 10_000 + 123);
 }

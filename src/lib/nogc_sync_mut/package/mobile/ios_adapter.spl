@@ -1,0 +1,171 @@
+#![allow(primitive_api)] # iOS Xcode 26+ project.yml and Metal/UIKit packaging adapter
+# iOS Packaging Adapter
+#
+# Generates Xcode 26+ XcodeGen project.yml, signed device .ipa or unsigned
+# simulator .app build plans, and minimal Swift/UIKit/MTKView bridge specs.
+
+use common.ui.embedded_runtime.{MobileGuiBackendKind}
+use std.nogc_sync_mut.package.mobile.planner.{MobileGuiChoice, MobilePackagePlan}
+
+val IOS_MIN_XCODE_MAJOR: i64 = 26
+val IOS_DEFAULT_DEPLOYMENT_TARGET: text = "14.0"
+
+struct IosPackagingPlan:
+    bundle_id: text
+    product_name: text
+    version: text
+    deployment_target: text
+    xcode_major: i64
+    architectures: [text]
+    package_format: text
+    sdk: text
+    signed: bool
+    code_signing_allowed: bool
+    code_signing_required: bool
+    development_team: text
+    signing_identity: text
+    use_tauri_shell: bool
+    use_metal_kit_view: bool
+    bridge_files: [text]
+    output_artifact: text
+    commands: [text]
+
+pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
+    """Construct an iOS Xcode 26+ packaging plan from a MobilePackagePlan."""
+    val ios = plan.manifest.ios
+    val use_tauri = plan.gui_choice == MobileGuiChoice.Tauri or plan.gui_backend == MobileGuiBackendKind.TauriWebView
+    val use_mtk = not use_tauri
+    val signed = plan.request.release and not plan.request.allow_unsigned_dev
+    val sdk = if plan.request.release then "iphoneos" else "iphonesimulator"
+
+    var format = "app"
+    if plan.request.release:
+        format = if ios.package_format == "xcarchive" then "xcarchive" else "ipa"
+
+    var bridge_files: [text] = []
+    if use_mtk:
+        bridge_files.push("Sources/SimpleMetalViewController.swift")
+        bridge_files.push("Sources/SimpleAppDelegate.swift")
+        bridge_files.push("Sources/simple_ios_bridge.h")
+    else:
+        bridge_files.push("tools/tauri-shell/src-tauri/gen/apple/project.yml")
+        bridge_files.push("Sources/SimpleTauriSceneDelegate.swift")
+
+    val scheme_name = _sanitize_scheme(plan.manifest.application.name)
+    var commands: [text] = []
+    commands.push("xcodegen generate --spec project.yml")
+    if signed:
+        commands.push("xcodebuild -project {scheme_name}.xcodeproj -scheme {scheme_name}_iOS -sdk iphoneos -configuration Release -archivePath build/{scheme_name}.xcarchive archive DEVELOPMENT_TEAM={ios.development_team}")
+        if format == "ipa":
+            commands.push("xcodebuild -exportArchive -archivePath build/{scheme_name}.xcarchive -exportOptionsPlist ExportOptions.plist -exportPath build/ipa")
+    else:
+        commands.push("xcodebuild -project {scheme_name}.xcodeproj -scheme {scheme_name}_iOS -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build")
+
+    IosPackagingPlan(
+        bundle_id: plan.manifest.application.id,
+        product_name: plan.manifest.application.name,
+        version: plan.manifest.application.version,
+        deployment_target: ios.deployment_target,
+        xcode_major: ios.xcode_major,
+        architectures: ios.architectures,
+        package_format: format,
+        sdk: sdk,
+        signed: signed,
+        code_signing_allowed: signed,
+        code_signing_required: signed,
+        development_team: ios.development_team,
+        signing_identity: ios.signing_identity,
+        use_tauri_shell: use_tauri,
+        use_metal_kit_view: use_mtk,
+        bridge_files: bridge_files,
+        output_artifact: plan.output_artifact,
+        commands: commands
+    )
+
+pub fn render_ios_project_yml(ios_plan: IosPackagingPlan) -> text:
+    """Render XcodeGen project.yml targeting Xcode 26+ with signed device vs unsigned simulator split."""
+    val scheme_name = _sanitize_scheme(ios_plan.product_name)
+    val arch_list = ios_plan.architectures.join(", ")
+    val sign_allowed = if ios_plan.code_signing_allowed then "YES" else "NO"
+    val sign_required = if ios_plan.code_signing_required then "YES" else "NO"
+    var sign_identity = ""
+    if ios_plan.signed:
+        sign_identity = if ios_plan.signing_identity != "" then ios_plan.signing_identity else "Apple Distribution"
+
+    var lines: [text] = []
+    lines.push("name: {scheme_name}")
+    lines.push("options:")
+    lines.push("  bundleIdPrefix: {ios_plan.bundle_id}")
+    lines.push("  minimumXcodeGenVersion: 2.40.0")
+    lines.push("  deploymentTarget:")
+    lines.push("    iOS: \"{ios_plan.deployment_target}\"")
+    lines.push("targets:")
+    lines.push("  {scheme_name}_iOS:")
+    lines.push("    type: application")
+    lines.push("    platform: iOS")
+    lines.push("    sources:")
+    lines.push("      - path: Sources")
+    lines.push("    info:")
+    lines.push("      path: Info.plist")
+    lines.push("      properties:")
+    lines.push("        LSRequiresIPhoneOS: true")
+    lines.push("        UIRequiredDeviceCapabilities: [arm64, metal]")
+    lines.push("        CFBundleShortVersionString: \"{ios_plan.version}\"")
+    lines.push("        CFBundleVersion: \"{ios_plan.version}\"")
+    lines.push("    settings:")
+    lines.push("      base:")
+    lines.push("        PRODUCT_NAME: \"{ios_plan.product_name}\"")
+    lines.push("        PRODUCT_BUNDLE_IDENTIFIER: \"{ios_plan.bundle_id}\"")
+    lines.push("        ARCHS: [{arch_list}]")
+    lines.push("        VALID_ARCHS: \"{ios_plan.architectures.join(\" \")}\"")
+    lines.push("        CODE_SIGNING_ALLOWED: {sign_allowed}")
+    lines.push("        CODE_SIGNING_REQUIRED: {sign_required}")
+    lines.push("        CODE_SIGN_IDENTITY: \"{sign_identity}\"")
+    if ios_plan.development_team != "":
+        lines.push("        DEVELOPMENT_TEAM: \"{ios_plan.development_team}\"")
+    lines.push("        ENABLE_BITCODE: false")
+    lines.push("    dependencies:")
+    lines.push("      - framework: libsimple_embedded_app.a")
+    lines.push("        embed: false")
+    lines.push("      - sdk: UIKit.framework")
+    lines.push("      - sdk: QuartzCore.framework")
+    lines.push("      - sdk: Metal.framework")
+    lines.push("      - sdk: MetalKit.framework")
+    if ios_plan.use_tauri_shell:
+        lines.push("      - sdk: WebKit.framework")
+    lines.join("\n") + "\n"
+
+pub fn render_ios_bridge_spec(ios_plan: IosPackagingPlan) -> text:
+    """Render minimal Swift/UIKit/MTKView or Tauri WKWebView bridge specification."""
+    if ios_plan.use_tauri_shell:
+        return """# iOS Tauri 2 In-Process Bridge Spec
+bundle_id: {ios_plan.bundle_id}
+host: WKWebView (Tauri 2)
+runtime_link: libsimple_embedded_app.a (static in-process embedded_app_abi v1; no subprocess)
+xcode_major_min: {ios_plan.xcode_major}
+deployment_target: {ios_plan.deployment_target}
+sdk: {ios_plan.sdk}
+"""
+
+    """# iOS Pure Simple Swift + UIKit + MTKView Bridge Spec
+# Bundle: {ios_plan.bundle_id} | Xcode {ios_plan.xcode_major}+ | Deployment Target: iOS {ios_plan.deployment_target}
+#
+# Swift UIViewController / MTKViewDelegate host (SimpleMetalViewController.swift):
+#   final class SimpleMetalViewController: UIViewController, MTKViewDelegate {{
+#       private var metalView: MTKView!
+#       // Passes CAMetalLayer / MTKView pointer (IOS_EXTERNAL_SURFACE_KIND = 3)
+#       // into embedded_app_abi (simple_embedded_init / dispatch / render / suspend / resume).
+#       // Forwards UITouch began/moved/ended/cancelled and UIWindow.safeAreaInsets.
+#   }}
+"""
+
+fn _sanitize_scheme(name: text) -> text:
+    var out = ""
+    for ch in name:
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_":
+            out = out + ch
+        elif ch == " " or ch == "-":
+            out = out + "_"
+    if out == "":
+        return "SimpleApp"
+    out

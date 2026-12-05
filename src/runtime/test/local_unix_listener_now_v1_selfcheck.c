@@ -17,7 +17,14 @@ static int64_t listener_owner(const char* path) {
 }
 static void rejected(SplArray* a,int expected){assert(lword(a,0)==expected);rt_array_free(a);}
 int main(void) {
-    alarm(15);char root[]="/tmp/simple-unix-listener-v1-XXXXXX";assert(mkdtemp(root));assert(chmod(root,0755)==0);
+    alarm(15);
+    char root[sizeof(((struct sockaddr_un *)0)->sun_path) - sizeof("/existing") + 1];
+    const char *temp_root = getenv("TMPDIR");
+    if (!temp_root || !*temp_root) temp_root = "/tmp";
+    int length = snprintf(root, sizeof(root), "%s/simple-unix-listener-v1-XXXXXX", temp_root);
+    assert(length > 0 && (size_t)length < sizeof(root));
+    assert(mkdtemp(root));
+    assert(chmod(root, 0755) == 0);
     char path[108],existing[108],raw_path[108],aside[108],child_path[108];
     snprintf(path,sizeof(path),"%s/service",root);snprintf(existing,sizeof(existing),"%s/existing",root);
     snprintf(raw_path,sizeof(raw_path),"%s/raw",root);snprintf(aside,sizeof(aside),"%s/aside",root);snprintf(child_path,sizeof(child_path),"%s/child",root);

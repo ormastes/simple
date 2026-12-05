@@ -2,12 +2,14 @@ use std.spec.*
 use std.io_runtime.{file_write, file_read, file_exists, file_delete, file_hash_sha256_or_empty, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
-use compiler.backend.runtime_object_cache.{runtime_object_cache_publish_v1}
+use compiler.backend.runtime_object_cache.{runtime_object_cache_publish_v1,
+    runtime_object_cache_material_v1, runtime_object_cache_key_v1, runtime_object_cache_lookup_v1}
 use compiler.backend.runtime_object_cache_windows.{
     runtime_windows_cache_driver_kind_v1,
     runtime_windows_cache_split_args_v1,
     runtime_windows_cache_toolchain_v1,
     runtime_windows_cache_publish_batch_v1,
+    runtime_windows_revalidate_cached_deps_v1,
     runtime_windows_cached_compile_with_runner_v1,
     runtime_windows_cached_compile_and_publish_v1,
     runtime_windows_normalize_dep_path_v1,
@@ -109,6 +111,27 @@ fn _win_gnu_spec_runner(compiler: text, args: [text]) -> (text, text, i64):
     ("", "", 0)
 
 describe "Windows runtime cache driver kind":
+    it "preserves the selected clang identity slot and still binds adjacent drivers":
+        val root = secure_temp_dir(".", "win-gnu-toolchain-").unwrap().replace("\\", "/")
+        val cache = root + "/cache"
+        val compiler = root + "/clang.exe"
+        val adjacent = root + "/clang-22.exe"
+        expect(dir_create_all(cache)).to_equal(true)
+        expect(file_write(compiler, "selected clang")).to_equal(true)
+        expect(file_write(adjacent, "adjacent clang")).to_equal(true)
+        val compiler_digest = file_hash_sha256_or_empty(compiler)
+        val adjacent_digest = file_hash_sha256_or_empty(adjacent)
+        val material = runtime_object_cache_material_v1(compiler_digest, compiler_digest,
+            compiler_digest, [compiler, compiler_digest, "clang-22.exe", adjacent_digest,
+                "clang.exe", compiler_digest]).unwrap()
+        val expected = runtime_object_cache_key_v1(cache, material).unwrap()
+        expect(runtime_windows_cache_toolchain_v1(cache, compiler)).to_equal(expected)
+        expect(file_write(adjacent, "changed adjacent clang")).to_equal(true)
+        val changed = runtime_windows_cache_toolchain_v1(cache, compiler)
+        expect(changed != "").to_equal(true)
+        expect(changed != expected).to_equal(true)
+        dir_remove(root, true)
+
     it "admits clang-cl and the llvm-mingw GNU clang driver":
         expect(runtime_windows_cache_driver_kind_v1("C:/LLVM/bin/clang-cl.exe")).to_equal("cl")
         expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe")).to_equal("gnu")
@@ -257,9 +280,15 @@ describe "Windows runtime direct header-manifest warm hit and invalidation":
         expect(_win_gnu_spec_count_calls("plan")).to_equal(0)
         expect(_win_gnu_spec_count_calls("compile")).to_equal(0)
         expect(file_read(obj2)).to_equal("OBJ:VAL=1|SUB=10|BODY=fn_a")
+        var verified: Dict<text, text> = {}
+        for dep in r2.cached_deps:
+            verified[dep.path] = dep.sha256
+        expect(verified.contains_key(runtime_windows_normalize_dep_path_v1(hdr_a))).to_be(true)
+        expect(runtime_windows_revalidate_cached_deps_v1(verified)).to_be(true)
 
         # Mutate header content (preprocessed bytes change): must invalidate and recompile.
         expect(file_write(hdr_a, "VAL=2\n")).to_be(true)
+        expect(runtime_windows_revalidate_cached_deps_v1(verified)).to_be(false)
         val obj3 = out_dir + "/run3_a.o"
         val args3 = ["-c", "--target=x86_64-w64-windows-gnu", "-O2", "-I", rt_dir, "-o", obj3, src]
         _win_gnu_spec_reset_calls()
@@ -366,6 +395,43 @@ describe "Windows runtime direct header-manifest warm hit and invalidation":
 fn _win_gnu_spec_failing_runner(compiler: text, args: [text]) -> (text, text, i64):
     _win_gnu_spec_calls.push("failed")
     ("", "compile error", 1)
+
+describe "Windows runtime cache checkpoints":
+    it "keeps accepted objects and rejects the next checkpoint after toolchain drift":
+        val root = secure_temp_dir(".", "win-runtime-checkpoint-").unwrap()
+        val cache = root + "/cache"
+        val compiler = root + "/clang.exe"
+        val source = root + "/a.c"
+        expect(dir_create_all(root + "/out")).to_equal(true)
+        expect(file_write(compiler, "clang-v1")).to_equal(true)
+        expect(file_write(source, "BODY=fn_a\n")).to_equal(true)
+        expect(file_write(root + "/a.h", "VAL=1\n")).to_equal(true)
+        val digest = file_hash_sha256_or_empty(compiler)
+        val toolchain = runtime_windows_cache_toolchain_v1(cache, compiler)
+        var keys: [text] = []
+        var objects: [text] = []
+        for index in 0..5:
+            val output = root + "/out/tu-{index}.o"
+            val args = ["-c", "--target=x86_64-w64-windows-gnu", "-O2", "-I", root, "-o", output, source]
+            val result = runtime_windows_cached_compile_with_runner_v1(cache, compiler,
+                digest, toolchain, args, source, output, ["target=host", "tu={index}"],
+                false, _win_gnu_spec_runner)
+            expect(result.exit_code).to_equal(0)
+            expect(result.pending_key != "").to_equal(true)
+            keys.push(result.pending_key)
+            objects.push(output)
+            if index == 3:
+                expect(runtime_windows_cache_publish_batch_v1(cache, compiler, toolchain,
+                    keys, objects)).to_equal(true)
+        expect(file_write(compiler, "clang-v2")).to_equal(true)
+        expect(runtime_windows_cache_publish_batch_v1(cache, compiler, toolchain,
+            [keys[4]], [objects[4]])).to_equal(false)
+        for index in 0..4:
+            val restored = root + "/out/restored-{index}.o"
+            expect(runtime_object_cache_lookup_v1(cache, keys[index], restored)).to_equal(true)
+            expect(file_read(restored)).to_equal("OBJ:VAL=1|BODY=fn_a")
+        expect(runtime_object_cache_lookup_v1(cache, keys[4], root + "/out/rejected.o")).to_equal(false)
+        expect(dir_remove(root, true)).to_equal(true)
 
 describe "Windows runtime cache per-TU publish (killed-run progress)":
     it "publishes a TU as soon as it compiles, so a later run hits it with zero spawns and no batch publish":

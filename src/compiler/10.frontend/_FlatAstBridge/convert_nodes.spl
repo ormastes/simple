@@ -65,6 +65,7 @@ use std.nogc_sync_mut.io_runtime.{env_get_nullable}
 # construction time to find where the stage4 flat-bridge Expr goes bad.
 
 use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{span_intern_file_str_v1}
 use compiler.common.dependency.visibility.{Visibility}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 # Keep the bridge's historical total, empty-for-unset contract while routing
@@ -77,6 +78,54 @@ fn flat_bridge_interpolated_string(value: text, parts: [Interpolation], span: Sp
 
 fn flat_bridge_env_get(key: text) -> text:
     env_get_nullable(key) ?? ""
+
+# Bridge-scoped control-flag cache (flat_ast_bridge_phase3_snapshot_throughput_
+# 2026-08-31, doc candidate step 3): the arena bridge scope freezes the
+# per-declaration control flags at their scope-entry values so the conversion
+# loop makes no environment crossings at all. Slots:
+#   [0] scope active (1/0), [1] SIMPLE_BOOTSTRAP=="1",
+#   [2] SIMPLEOS_FOCUSED_HIR_DIAG=="1", [3] SIMPLE_TRACE_AST_RESET=="1"
+# Same-call only: the cache is filled and consumed inside one
+# flat_ast_to_module call, so interpreter module-var persistence across calls
+# is never relied on. The owner MUST stay in this module: the consumers
+# (flat_bridge_*_enabled below and the bridge's per-decl loop) are defined
+# here, and a cross-module cache reads a different module copy in the
+# interpreted lane (measured: moving it to trace_policy silenced the active
+# flag and re-added ~8 env reads per declaration).
+var _flat_bridge_scope_flags: [i64] = [0, 0, 0, 0]
+
+fn flat_bridge_scope_active() -> bool:
+    if _flat_bridge_scope_flags == nil:
+        return false
+    _flat_bridge_scope_flags.len() == 4 and _flat_bridge_scope_flags[0] == 1
+
+pub fn flat_bridge_scope_control_enter():
+    _flat_bridge_scope_flags = [
+        1,
+        if (flat_bridge_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1": 1 else: 0,
+        if flat_bridge_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1": 1 else: 0,
+        if (env_get_nullable("SIMPLE_TRACE_AST_RESET") ?? "") == "1": 1 else: 0]
+
+pub fn flat_bridge_scope_control_exit():
+    _flat_bridge_scope_flags = [0, 0, 0, 0]
+
+# Scope-aware twins of the per-declaration control gates. Outside the scope
+# they read the process env exactly as before; inside the scope they answer
+# from the frozen cache.
+pub fn flat_bridge_bootstrap_enabled() -> bool:
+    if flat_bridge_scope_active():
+        return _flat_bridge_scope_flags[1] == 1
+    (flat_bridge_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+
+pub fn flat_bridge_focused_diag_enabled() -> bool:
+    if flat_bridge_scope_active():
+        return _flat_bridge_scope_flags[2] == 1
+    flat_bridge_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1"
+
+pub fn flat_bridge_trace_ast_reset_enabled() -> bool:
+    if flat_bridge_scope_active():
+        return _flat_bridge_scope_flags[3] == 1
+    (env_get_nullable("SIMPLE_TRACE_AST_RESET") ?? "") == "1"
 
 fn flat_bridge_trace_enabled() -> bool:
     frontend_compiler_trace_enabled()
@@ -176,10 +225,65 @@ pub fn flat_bootstrap_function_decl_at(index: i64) -> i64:
     -1
 
 fn flat_bootstrap_body_at(index: i64) -> Block:
-    Block(stmts: [], span: make_span())
+    val decl_idx = flat_bootstrap_function_decl_at(index)
+    if decl_idx < 0:
+        return Block(stmts: [], span: make_span())
+    convert_decl_fn(decl_idx).body
 
 fn make_span() -> Span:
     Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
+
+# Scoped source-view span origin state: shifts converted AST spans from
+# sub-range coordinates back to the enclosing snapshot coordinates.
+@allow(primitive_api)  # reason: internal flat-bridge span origin rebase coordinates
+pub struct FlatBridgeSpanOriginState:
+    active: bool
+    base_byte: i64
+    base_line: i64
+    base_col: i64
+    source_file: text
+
+var _fb_span_origin_active: bool = false
+var _fb_span_origin_base_byte: i64 = 0
+var _fb_span_origin_base_line: i64 = 1
+var _fb_span_origin_base_col: i64 = 1
+var _fb_span_origin_source_file: text = ""
+
+@allow(primitive_api)  # reason: internal flat-bridge span origin rebase coordinates
+pub fn flat_bridge_span_origin_enter(base_byte: i64, base_line: i64, base_col: i64, source_file: text) -> FlatBridgeSpanOriginState:
+    val prev = FlatBridgeSpanOriginState(
+        active: _fb_span_origin_active,
+        base_byte: _fb_span_origin_base_byte,
+        base_line: _fb_span_origin_base_line,
+        base_col: _fb_span_origin_base_col,
+        source_file: _fb_span_origin_source_file
+    )
+    _fb_span_origin_active = true
+    _fb_span_origin_base_byte = base_byte
+    _fb_span_origin_base_line = if base_line > 0: base_line else: 1
+    _fb_span_origin_base_col = if base_col > 0: base_col else: 1
+    _fb_span_origin_source_file = source_file
+    prev
+
+pub fn flat_bridge_span_origin_exit(prev: FlatBridgeSpanOriginState):
+    _fb_span_origin_active = prev.active
+    _fb_span_origin_base_byte = prev.base_byte
+    _fb_span_origin_base_line = prev.base_line
+    _fb_span_origin_base_col = prev.base_col
+    _fb_span_origin_source_file = prev.source_file
+
+pub fn flat_bridge_apply_span_origin(span: Span) -> Span:
+    if not _fb_span_origin_active:
+        return span
+    if span.line <= 0:
+        return span
+    val mapped_col = if span.line == 1: _fb_span_origin_base_col + span.col - 1 else: span.col
+    val mapped_line = _fb_span_origin_base_line + span.line - 1
+    val mapped_start = _fb_span_origin_base_byte + span.start
+    val mapped_end = _fb_span_origin_base_byte + span.end
+    val mapped_file = if span.file != "": span.file elif _fb_span_origin_source_file != "": span_intern_file_str_v1(_fb_span_origin_source_file) else: ""
+    Span(start: mapped_start, end: mapped_end, line: mapped_line, col: mapped_col,
+        file: mapped_file, length: mapped_end - mapped_start)
 
 fn flat_span_from_id(span_id: i64) -> Span:
     if not span_is_valid(span_id):
@@ -189,8 +293,8 @@ fn flat_span_from_id(span_id: i64) -> Span:
     # source lexer is still current.
     val start = lex_source_byte_offset(span_start(span_id))
     val end = lex_source_byte_offset(span_end(span_id))
-    Span(start: start, end: end, line: span_line(span_id), col: span_col(span_id),
-        file: module_get_path(), length: end - start)
+    flat_bridge_apply_span_origin(Span(start: start, end: end, line: span_line(span_id), col: span_col(span_id),
+        file: span_intern_file_str_v1(module_get_path()), length: end - start))
 
 fn flat_expr_span(idx: i64) -> Span:
     flat_span_from_id(expr_get_span(idx))
@@ -239,7 +343,7 @@ fn decl_span_for(idx: i64) -> Span:
         return make_span()
     val s = span_start(span_id)
     val e = span_end(span_id)
-    Span(start: s, end: e, line: span_line(span_id), col: span_col(span_id), file: "", length: e - s)
+    flat_bridge_apply_span_origin(Span(start: s, end: e, line: span_line(span_id), col: span_col(span_id), file: "", length: e - s))
 
 fn flat_empty_module(path: text) -> ParserModule:
     parser_module_new(
@@ -966,7 +1070,8 @@ fn flat_bridge_decode_brace_escapes(value: text) -> text:
 # value form.
 pub var flat_bridge_lexeme_float_literals: bool = false
 
-fn convert_flat_expr(idx: i64) -> Expr:
+@allow(primitive_api)  # reason: flat AST bridge expression index conversion
+pub fn convert_flat_expr(idx: i64) -> Expr:
     if idx < 0:
         return Expr(kind: ExprKind.NilLit, span: make_span())
     val tag = expr_get_tag(idx)
@@ -1284,13 +1389,17 @@ fn convert_flat_expr(idx: i64) -> Expr:
             Expr(kind: ExprKind.NilLit, span: span)
         var lambda_params: [LambdaParam] = []
         val lp_names = expr_get_args(idx)
+        val lp_types = expr_get_call_type_args(idx)
         var lpi = 0
         while lpi < lp_names.len():
             val lp_idx = lp_names[lpi]
+            val lp_type_tag = if lpi < lp_types.len(): lp_types[lpi] else: 0
+            val lp_has_type = lp_type_tag > 0
+            val lp_type = if lp_has_type: convert_flat_type(lp_type_tag) else: Type(kind: TypeKind.Infer, span: span)
             lambda_params.push(LambdaParam(
                 name: expr_get_str(lp_idx),
-                has_type_: false,
-                type_: Type(kind: TypeKind.Infer, span: span),
+                has_type_: lp_has_type,
+                type_: lp_type,
                 span: span
             ))
             lpi = lpi + 1
@@ -1910,7 +2019,8 @@ fn defer_return_replay(value: Expr?, statement_id: i64, span: Span) -> [Stmt]:
 # registers itself and contributes nothing at its own position) or more than
 # one (a `return` — at any nesting depth in this function — gets the current
 # pending defers spliced in LIFO order immediately before it).
-fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
+@allow(primitive_api)  # reason: flat AST bridge statement index conversion
+pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
     val tag = stmt_get_tag(idx)
     if tag == STMT_DEFER:
         if is_top_level:
@@ -2311,7 +2421,7 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
 
 fn convert_decl_fn(idx: i64) -> ParserFunction:
     val name = decl_get_name(idx)
-    if (flat_bridge_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1" and flat_bridge_trace_enabled():
+    if flat_bridge_bootstrap_enabled() and flat_bridge_trace_enabled():
         eprint("[flat-bridge] fn:start {name}")
     val p_names = decl_get_param_names(idx)
     val p_types = decl_get_param_types(idx)
@@ -2369,10 +2479,10 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
     # was declared. See the `has_ret` usage inside the `g_pending_defers`
     # fall-off-the-end block for why this matters.
     val has_ret = ret > 0
-    if flat_bridge_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1":
+    if flat_bridge_focused_diag_enabled():
         eprint("[simpleos-flat-ret] name={name} tag={ret}")
     val body = decl_get_body(idx)
-    val trace_reset = (env_get_nullable("SIMPLE_TRACE_AST_RESET") ?? "") == "1"
+    val trace_reset = flat_bridge_trace_ast_reset_enabled()
     if trace_reset and body.len() > 0 and body[body.len() - 1] >= stmt_count():
         print "[convert_decl_fn] STALE-BODY-SUSPECT name={name} body_len={body.len()} body_first={body[0]} body_last={body[body.len() - 1]} live_stmt_count={stmt_count()} reset_seq={ast_reset_seq_get()}"
     var stmts: [Stmt] = []
@@ -2552,7 +2662,9 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                 continue
             val attr_name = spelling[0:paren]
             val raw_arg = spelling[paren + 1:spelling.len() - 1]
-            if attr_name == "align":
+            if attr_name == "simd":
+                fn_attributes.push(flat_simd_attribute_v1(raw_arg, span))
+            elif attr_name == "align":
                 var n: i64 = 0
                 var digit_i = 0
                 var all_digits = raw_arg.len() > 0
@@ -2655,9 +2767,18 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         function_contract,
         span
     )
-    if (flat_bridge_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1" and flat_bridge_trace_enabled():
+    if flat_bridge_bootstrap_enabled() and flat_bridge_trace_enabled():
         eprint("[flat-bridge] fn:done {name}")
     converted
+
+# Decode modes in the same argument representation used by parse_function_attrs.
+fn flat_simd_attribute_v1(raw: text, span: Span) -> Attribute:
+    var args: [Expr] = []
+    if raw != "":
+        for mode in raw.split(","):
+            if mode != "":
+                args.push(Expr(kind: ExprKind.Ident(mode), span: span))
+    Attribute(name: "simd", args: args, span: span)
 
 fn convert_decl_method_fn(idx: i64, target_name: text) -> ParserFunction:
     # NOTE: must use field access, not a positional `case Function(...)`
@@ -2860,3 +2981,6 @@ pub fn pending_defer_state_install(s: PendingDeferState):
     g_pending_defer_base = s.g_pending_defer_base
 
 export PendingDeferState, pending_defer_state_take, pending_defer_state_install
+export flat_bridge_scope_control_enter, flat_bridge_scope_control_exit
+export flat_bridge_bootstrap_enabled, flat_bridge_focused_diag_enabled
+export flat_bridge_trace_ast_reset_enabled

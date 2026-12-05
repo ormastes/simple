@@ -29,15 +29,21 @@ rewrote a value. If the unsupported-pin scenario panics instead of failing, the
 adapter stopped checking the container profile before `set_attribute`.
 """
 # Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# Research: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md
+# Architecture: doc/04_architecture/compiler/profile_switchable_container_algorithms.md
+# Design: doc/05_design/compiler/profile_switchable_container_algorithms.md
+# Requirements: doc/02_requirements/feature/profile_switchable_container_algorithms.md
 # @manual_section: Adaptive collection policy adapter
 
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, adaptive_set_default_profile}
+use std.nogc_sync_mut.src.collections.adaptive_text_map.{AdaptiveTextMap}
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
+use std.nogc_sync_mut.src.collections.ordered_map.OrderedMap
 use compiler.common.data.data_schema_contracts.*
 use compiler.common.data.data_schema_resolver.*
-use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm}
+use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm, collection_plan_unproven_facts}
 use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1, CollectionCreationKind}
 use compiler.semantics.perf.resolved_collection_policy.*
 use compiler.semantics.perf.resolved_data_policy.{resolved_collection_token_v1}
@@ -82,8 +88,7 @@ fn adapter_text_set_with(start: text, values: [text]) -> AdaptiveTextSet:
 
 describe "Adaptive collection policy adapter":
     it "refuses unproved hard constraints before every active pin or automatic choice":
-        # @req REQ-COL-07
-        # @req REQ-COL-08
+        # @req REQ-PSC-005
         step("Construct valid policies carrying an opaque reference with no owner proof at this API")
         val allowed = [CollectionPlanAlgorithm.Original, CollectionPlanAlgorithm.Linear,
             CollectionPlanAlgorithm.Hash, CollectionPlanAlgorithm.Ordered]
@@ -97,8 +102,8 @@ describe "Adaptive collection policy adapter":
                 expect(result.unwrap_err()).to_contain("owner-proof:missing-lease-v1")
 
     it "reports unproved hard constraints without changing a populated container or its observations":
-        # @req REQ-COL-07
-        # @req REQ-COL-09
+        # @req REQ-PSC-005
+        # @req REQ-PSC-002
         step("Keep a populated hash-backed text set while reporting every possible choice")
         val allowed = [CollectionPlanAlgorithm.Original, CollectionPlanAlgorithm.Linear,
             CollectionPlanAlgorithm.Hash, CollectionPlanAlgorithm.Ordered]
@@ -129,7 +134,7 @@ describe "Adaptive collection policy adapter":
             expect(after.misses).to_equal(before.misses)
 
     it "never treats workload hints or a permissive profile as proof of opaque constraints":
-        # @req REQ-COL-07
+        # @req REQ-PSC-005
         step("Retain two independent hard references beside favorable workload hints")
         val policy = adapter_policy("auto", adapter_all_three(), "next_instance",
             ["ownership:unproved-lease-v1", "abi:unproved-fixed-v1"])
@@ -147,7 +152,7 @@ describe "Adaptive collection policy adapter":
         expect(hinted.canonical_policy_digest).to_equal(digest)
 
     it "preserves exact keys and values across every directed linear, hash and ordered transition":
-        # @req REQ-COL-01
+        # @req REQ-PSC-002
         step("Build a text set in each starting representation through the adapter and move it to each other one")
         val values = ["delta", "alpha", "charlie", "bravo", "echo"]
         val names = ["linear", "hash", "ordered"]
@@ -170,7 +175,7 @@ describe "Adaptive collection policy adapter":
         expect(transitions).to_equal(6)  # oracle: 3 x 2 directed pairs
 
     it "explains why an unsupported algorithm pin was rejected":
-        # @req REQ-COL-07
+        # @req REQ-PSC-005
         step("Pin hash on a container whose profile disables hash storage")
         val no_hash = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: false)
         val rejected = collection_policy_decide_v1(adapter_policy("hash", adapter_all_three(), "next_instance"), no_hash)
@@ -202,7 +207,7 @@ describe "Adaptive collection policy adapter":
         expect(explained.hash_rejection).to_equal("hash-disabled-by-container-profile")
 
     it "keeps the original representation when auto has no admitted evidence":
-        # @req REQ-COL-08
+        # @req REQ-PSC-005
         step("Construct a hash-attributed text set and apply an auto policy to it")
         var set = AdaptiveTextSet.with_attribute(adaptive_set_default_profile(), "", "", AdaptiveSetAttribute.Hash)
         set.insert("b")
@@ -221,7 +226,7 @@ describe "Adaptive collection policy adapter":
         expect(collection_policy_explain_v1(decision)).to_contain("selected=original")
 
     it "reports a pin without applying it under report-only and rejects auto over a restricted set":
-        # @req REQ-COL-08
+        # @req REQ-PSC-005
         step("Ask for ordered in report-only mode")
         var set = AdaptiveTextSet.with_attribute(adaptive_set_default_profile(), "", "", AdaptiveSetAttribute.Linear)
         set.insert("x")
@@ -239,7 +244,7 @@ describe "Adaptive collection policy adapter":
         expect(narrow.unwrap_err()).to_contain("ordered: not-allowed-by-policy")
 
     it "applies the same decision to empty generic maps and sets":
-        # @req REQ-COL-07
+        # @req REQ-PSC-005
         step("Apply a hash pin and an ordered pin to empty AdaptiveMap and AdaptiveSet instances")
         val hash_pin = collection_policy_decide_v1(adapter_policy("hash", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
         val ordered_pin = collection_policy_decide_v1(adapter_policy("ordered", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
@@ -255,12 +260,11 @@ describe "Adaptive collection policy adapter":
         step("Verify a frozen lookup over the empty hashed map answers absent without moving it")
         val hashed_view = hashed.frozen_lookup()
         expect(hashed_view.contains_key("a")).to_equal(false)
-        expect(hashed_view.len()).to_equal(0)
+        expect(hashed_view.len()).to_equal(0)  # oracle: an empty hashed map holds zero entries
         expect(adapter_algorithm_name(hashed_view.selected_algorithm())).to_equal("hash")
 
     it "preserves exact map keys and present optional values across every directed transition":
-        # @req REQ-COL-01
-        # @req REQ-COL-03
+        # @req REQ-PSC-002
         # Needs spl_ordered_key_cmp (AdaptiveMap.put); not runnable on the Rust seed interpreter.
         step("Fill a map from each starting representation, including a present key whose value is None")
         val names = ["linear", "hash", "ordered"]
@@ -287,7 +291,7 @@ describe "Adaptive collection policy adapter":
                     expect(entries[2].value).to_equal(Some(3))
 
     it "keeps set uniqueness across every directed transition":
-        # @req REQ-COL-02
+        # @req REQ-PSC-002
         step("Move a text set between every pair of representations and re-insert its members")
         val values = ["delta", "alpha", "charlie"]
         val names = ["linear", "hash", "ordered"]
@@ -301,10 +305,10 @@ describe "Adaptive collection policy adapter":
                     for value in values:
                         expect(set.insert(value)).to_equal(false)
                     expect(set.len()).to_equal(3)  # oracle: three distinct members
-                    expect(set.snapshot_values().len()).to_equal(3)
+                    expect(set.snapshot_values().len()).to_equal(3)  # oracle: the snapshot of a three-member set has three entries
 
     it "returns the same update results and iteration order under every representation":
-        # @req REQ-COL-04
+        # @req REQ-PSC-002
         step("Run one insert, duplicate, remove and re-insert sequence on each pinned representation")
         var results: [text] = []
         for name in ["linear", "hash", "ordered"]:
@@ -322,7 +326,7 @@ describe "Adaptive collection policy adapter":
         expect(results[2]).to_equal(results[0])
 
     it "never promotes or migrates on a frozen lookup":
-        # @req REQ-COL-09
+        # @req REQ-PSC-002
         step("Read an auto text set through its frozen lookup well past the promotion count")
         var set = AdaptiveTextSet.new()
         set = collection_policy_apply_text_set_v1(set,
@@ -337,9 +341,9 @@ describe "Adaptive collection policy adapter":
                 hits = hits + 1
         step("Verify the answers are exact and the storage and counters did not move")
         expect(hits).to_equal(40)  # oracle: 40 reads, each a hit and a miss
-        expect(frozen.len()).to_equal(3)
+        expect(frozen.len()).to_equal(3)  # oracle: three members were inserted and frozen reads never add any
         expect(adapter_algorithm_name(set.selected_algorithm())).to_equal("linear")
-        expect(set.observation().lookups).to_equal(0)
+        expect(set.observation().lookups).to_equal(0)  # oracle: a frozen lookup records no observation, so the owner counter stays zero
         step("Verify the ordinary owner lookup still promotes after the same number of reads")
         for i in 0..40:
             set.contains("a")
@@ -347,8 +351,7 @@ describe "Adaptive collection policy adapter":
         expect(set.frozen_lookup().contains("c")).to_equal(true)
 
     it "answers frozen map lookups exactly without changing storage":
-        # @req REQ-COL-09
-        # @req REQ-COL-03
+        # @req REQ-PSC-002
         # Needs spl_ordered_key_cmp (AdaptiveMap.put); not runnable on the Rust seed interpreter.
         step("Fill an auto map with a present None value and read it only through the frozen lookup")
         var map: AdaptiveMap<text, i64?> = AdaptiveMap.new()
@@ -363,8 +366,52 @@ describe "Adaptive collection policy adapter":
         expect(frozen.get("one").unwrap()).to_equal(Some(1))
         expect(frozen.get("absent")).to_equal(None)
         expect(adapter_algorithm_name(frozen.selected_algorithm())).to_equal("linear")
-        expect(frozen.len()).to_equal(2)
+        expect(frozen.len()).to_equal(2)  # oracle: two keys were put before freezing
         expect(adapter_algorithm_name(map.selected_algorithm())).to_equal("linear")
-        expect(map.observation().lookups).to_equal(0)
+        expect(map.observation().lookups).to_equal(0)  # oracle: frozen reads never reach the owner's lookup counter
         val set: AdaptiveSet<text> = AdaptiveSet.new()
         expect(set.frozen_lookup().contains("a")).to_equal(false)
+
+    it "handles adversarial equal-hash / ordered collisions and rejects unorderable aggregate keys":
+        # @req REQ-PSC-002
+        step("Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity")
+        var tmap = AdaptiveTextMap.new()
+        for k in ["k_alpha", "k_beta", "k_gamma", "k_delta"]:
+            tmap.put(k, k + "_val")
+        val tfrozen = tmap.frozen_lookup()
+        expect(tfrozen.contains_key("k_gamma")).to_equal(true)
+        expect(tfrozen.get("k_beta").unwrap()).to_equal("k_beta_val")
+        expect(tfrozen.len()).to_equal(4)  # oracle: four keys were put before freezing
+        expect(tmap.entries().len()).to_equal(4)  # oracle: four keys were put
+        expect(tmap.entries()[0].key).to_equal("k_alpha")
+        step("Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts")
+        var omap: OrderedMap<i64, text> = OrderedMap.new()
+        for idx in 0..16:
+            omap.put(idx * 3, "v_{idx}")
+        for idx in [0, 3, 5, 9, 12, 15]:
+            expect(omap.remove(idx * 3).is_some()).to_equal(true)
+        expect(omap.len()).to_equal(10)  # oracle: 16 inserted minus 6 removed
+        expect(omap.allocated_slots()).to_equal(10)  # oracle: swap-compaction releases removed slots, so slots equal live entries
+        expect(omap.get(4 * 3)).to_equal(Some("v_4"))
+        expect(omap.get(3 * 3)).to_equal(None)
+        expect(omap.get(0)).to_equal(None)
+        expect(omap.remove(999)).to_equal(None)
+        for rem in [1, 2, 4, 6, 7, 8, 10, 11, 13, 14]:
+            expect(omap.remove(rem * 3).is_some()).to_equal(true)
+        expect(omap.len()).to_equal(0)  # oracle: all 16 keys removed
+        expect(omap.allocated_slots()).to_equal(0)  # oracle: every slot released after removing all keys
+        step("Verify an ordered pin rejects unorderable key NaN/aggregate without native order")
+        var amap: AdaptiveMap<text, i64> = AdaptiveMap.new()
+        val ord_dec = collection_policy_decide_v1(adapter_policy("ordered", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
+        amap = collection_policy_apply_map_v1(amap, ord_dec).unwrap()
+        expect(adapter_algorithm_name(amap.selected_algorithm())).to_equal("ordered")
+        var facts = collection_plan_unproven_facts()
+        facts.key_orderable = true
+        facts.mutation_epoch_stable = true
+        facts.static_size = 64
+        val sa_ok = collection_policy_sorted_array_admit_v1(facts, [])
+        expect(sa_ok.is_ok()).to_equal(true)
+        facts.key_orderable = false
+        val sa_bad_key = collection_policy_sorted_array_admit_v1(facts, [])
+        expect(sa_bad_key.is_err()).to_equal(true)
+        expect(sa_bad_key.unwrap_err()).to_equal("key-without-native-order")

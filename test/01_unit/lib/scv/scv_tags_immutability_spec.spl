@@ -1,0 +1,96 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_read, file_write, file_delete, dir_create}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.core.{scv_meta_dir, scv_head_path, scv_line_set_contains}
+use std.scv.store.{scv_init_repo, scv_current_op, scv_write_tree_object, scv_write_commit, scv_write_operation, scv_write_text}
+use std.scv.refs.{scv_tags_path, scv_legacy_tags_path, scv_tag_set, scv_tag_get, scv_tag_list, scv_tag_verify_immutable}
+use std.scv.maintenance.{scv_gc_roots_reachable_checked}
+use std.scv.stabilize.{scv_checkpoint_rel_sources}
+
+fn _tag_fixture(label: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_tag_imm_{label}_{current_time_ms()}"
+    if file_exists(root):
+        dir_remove(root, true)
+    expect(dir_create(root, true)).to_equal(true)
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+fn _make_commit(root: text, label: text, parent: text) -> text:
+    val tree = scv_write_tree_object(root, [])
+    val commit = scv_write_commit(root, parent, tree, "private_dirty")
+    val op = scv_write_operation(root, scv_current_op(root), commit, "test-{label}")
+    expect(op.starts_with("ERROR")).to_equal(false)
+    commit
+
+describe "SCV tag immutability and path unification (T-1..T-4)":
+    it "refuses tag overwrite, records an op-log entry, and verifies immutability":
+        val root = _tag_fixture("immut")
+        val c1 = _make_commit(root, "c1", "")
+        val c2 = _make_commit(root, "c2", c1)
+        val res1 = scv_tag_set(root, "v1.0", c1)
+        expect(res1).to_start_with("tag v1.0 {c1} op_")
+        expect(scv_tag_get(root, "v1.0")).to_equal(c1)
+        expect(scv_tag_verify_immutable(root, "v1.0")).to_start_with("OK tag v1.0 {c1} op=")
+
+        val res_dup = scv_tag_set(root, "v1.0", c2)
+        expect(res_dup).to_equal("ERROR tag already exists: v1.0\n")
+        expect(scv_tag_get(root, "v1.0")).to_equal(c1)
+        dir_remove(root, true)
+
+    it "rolls back the tags file when scv_write_operation fails":
+        val root = _tag_fixture("rollback")
+        val c1 = _make_commit(root, "c1", "")
+        val c2 = _make_commit(root, "c2", c1)
+        expect(scv_tag_set(root, "v1.0", c1)).to_start_with("tag v1.0 ")
+        val before = file_read(scv_tags_path(root))
+        expect(scv_write_text(scv_head_path(root), "op_missing\n")).to_equal(true)
+
+        val err = scv_tag_set(root, "v2.0", c2)
+        expect(err).to_start_with("ERROR")
+        expect(file_read(scv_tags_path(root))).to_equal(before)
+        expect(scv_tag_get(root, "v2.0")).to_equal("")
+        dir_remove(root, true)
+
+    it "rolls back by removing newly created tags file on op failure":
+        val root = _tag_fixture("rollback_new")
+        val c1 = _make_commit(root, "c1", "")
+        expect(scv_write_text(scv_head_path(root), "op_missing\n")).to_equal(true)
+        val err = scv_tag_set(root, "v1.0", c1)
+        expect(err).to_start_with("ERROR")
+        expect(file_exists(scv_tags_path(root))).to_equal(false)
+        dir_remove(root, true)
+
+    it "detects duplicate tag rows and missing op-log records in scv_tag_verify_immutable":
+        val root = _tag_fixture("verify_errors")
+        val c1 = _make_commit(root, "c1", "")
+        expect(scv_tag_set(root, "v1", c1)).to_start_with("tag v1 ")
+        expect(scv_write_text(scv_tags_path(root), "v1|{c1}\nv1|{c1}\n")).to_equal(true)
+        expect(scv_tag_verify_immutable(root, "v1")).to_equal("ERROR duplicate tag: v1\n")
+
+        expect(scv_write_text(scv_tags_path(root), "manual|{c1}\n")).to_equal(true)
+        expect(scv_tag_verify_immutable(root, "manual")).to_equal("ERROR missing tag op-log record: manual\n")
+        dir_remove(root, true)
+
+    it "unifies tag path in GC roots and checkpoints with legacy meta/tags.sdn fallback":
+        val root = _tag_fixture("unified_path")
+        val tree = scv_write_tree_object(root, [])
+        val c_primary = scv_write_commit(root, "", tree, "private_dirty")
+        val c_legacy = scv_write_commit(root, c_primary, tree, "private_dirty")
+        expect(scv_write_text(scv_tags_path(root), "p1|{c_primary}\n")).to_equal(true)
+        expect(scv_write_text(scv_legacy_tags_path(root), "l1|{c_legacy}\n")).to_equal(true)
+
+        val reachable = scv_gc_roots_reachable_checked(root).unwrap()
+        expect(scv_line_set_contains(reachable, c_primary)).to_equal(true)
+        expect(scv_line_set_contains(reachable, c_legacy)).to_equal(true)
+
+        val ckpt_rels = scv_checkpoint_rel_sources(root)
+        expect(ckpt_rels.contains("meta/tags")).to_equal(true)
+        expect(ckpt_rels.contains("meta/tags.sdn")).to_equal(true)
+
+        expect(file_delete(scv_tags_path(root))).to_equal(true)
+        expect(scv_tag_get(root, "l1")).to_equal(c_legacy)
+        expect(scv_tag_list(root)).to_contain("l1|{c_legacy}")
+        dir_remove(root, true)

@@ -2,6 +2,25 @@
 # Shared RenderDoc evidence helpers for original renderdoccmd capture and the
 # Simple in-application rt_renderdoc_* capture path.
 
+if ! command -v host_os >/dev/null 2>&1; then
+    _rdoc_self="${BASH_SOURCE:-$0}"
+    _rdoc_dir=$(CDPATH= cd -- "$(dirname -- "${_rdoc_self}")" 2>/dev/null && pwd) || _rdoc_dir=""
+    for _rdoc_cand in \
+        "${SIMPLE_HOST_SHS_PATH:-}" \
+        "${_rdoc_dir:+${_rdoc_dir}/host.shs}" \
+        "${RDOC_ROOT:-}/scripts/lib/host.shs" \
+        "${ROOT_DIR:-}/scripts/lib/host.shs" \
+        "${ROOT:-}/scripts/lib/host.shs" \
+        "${REPO_ROOT:-}/scripts/lib/host.shs" \
+        "./scripts/lib/host.shs"; do
+        if [ -n "${_rdoc_cand}" ] && [ -r "${_rdoc_cand}" ]; then
+            . "${_rdoc_cand}"
+            break
+        fi
+    done
+    unset _rdoc_self _rdoc_dir _rdoc_cand
+fi
+
 rdoc_repo_root() {
     if [ "${RDOC_ROOT:-}" != "" ]; then
         printf '%s\n' "$RDOC_ROOT"
@@ -16,7 +35,8 @@ rdoc_find_renderdoc_home() {
         return 0
     fi
     root="$1"
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ] &&
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "linux" ] &&
         [ -x "$root/build/tools/renderdoc-linux-vulkan-only/bin/renderdoccmd" ]; then
         printf '%s\n' "$root/build/tools/renderdoc-linux-vulkan-only"
         return 0
@@ -44,8 +64,8 @@ rdoc_find_renderdoc_home() {
     done
     if command -v renderdoccmd >/dev/null 2>&1; then
         renderdoc_cmd_path="$(command -v renderdoccmd)"
-        if command -v readlink >/dev/null 2>&1; then
-            renderdoc_cmd_path="$(readlink -f "$renderdoc_cmd_path" 2>/dev/null || printf '%s\n' "$renderdoc_cmd_path")"
+        if _rdoc_rl=$(host_readlink_f "$renderdoc_cmd_path" 2>/dev/null); then
+            renderdoc_cmd_path="$_rdoc_rl"
         fi
         dirname -- "$(dirname -- "$renderdoc_cmd_path")"
         return 0
@@ -76,12 +96,12 @@ rdoc_missing_renderdoc_reason() {
 }
 
 rdoc_install_hint() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    case "$uname_s" in
-        Darwin)
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    case "$_rdoc_os" in
+        macos)
             printf '%s\n' "Homebrew installs Vulkan/MoltenVK but does not currently provide a RenderDoc formula or cask on this host. Use a project-approved macOS RenderDoc.app/fork or unpacked tree containing renderdoccmd, then set RDOC_HOME."
             ;;
-        Linux)
+        linux)
             printf '%s\n' "Install RenderDoc from the distro package, vendor package, or official AppImage/tree, then set RDOC_HOME if renderdoccmd is not on the standard search path."
             ;;
         *)
@@ -91,8 +111,8 @@ rdoc_install_hint() {
 }
 
 rdoc_macos_homebrew_package_status() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    if [ "$uname_s" != "Darwin" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" != "macos" ]; then
         printf '%s\n' "not-applicable"
         return 0
     fi
@@ -112,8 +132,8 @@ rdoc_macos_homebrew_package_status() {
 }
 
 rdoc_macos_upstream_support_status() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    if [ "$uname_s" = "Darwin" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "macos" ]; then
         printf '%s\n' "upstream-official-builds-list-windows-linux-android-not-macos"
     else
         printf '%s\n' "not-applicable"
@@ -155,6 +175,8 @@ rdoc_find_chrome() {
         "$HOME/Applications/Chromium.app/Contents/MacOS/Chromium" \
         "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux64/chrome \
         "$root/.cache/ms-playwright"/chromium-*/chrome-linux64/chrome \
+        "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux-arm64/chrome \
+        "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux/chrome \
         /usr/bin/google-chrome \
         /usr/bin/google-chrome-stable \
         /usr/bin/chromium \
@@ -231,20 +253,7 @@ rdoc_prepare_output_dir() {
 }
 
 rdoc_sha256_file() {
-    sha_file="$1"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha_output="$(sha256sum "$sha_file")" || return 1
-    elif command -v shasum >/dev/null 2>&1; then
-        sha_output="$(shasum -a 256 "$sha_file")" || return 1
-    else
-        return 1
-    fi
-    sha_digest="${sha_output%% *}"
-    case "$sha_digest" in
-        *[!0-9a-f]*|'') return 1 ;;
-    esac
-    [ "${#sha_digest}" -eq 64 ] || return 1
-    printf '%s\n' "$sha_digest"
+    host_sha256_file "$1"
 }
 
 rdoc_write_unavailable_capture() {
@@ -271,7 +280,8 @@ _rdoc_browser_gpu_flags() {
     is_electron="$1"
     in_process_gpu_flag="$2"
     extra_flags="$3"
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = "Darwin" ] && [ "${RDOC_FORCE_ANGLE_VULKAN:-0}" != "1" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "macos" ] && [ "${RDOC_FORCE_ANGLE_VULKAN:-0}" != "1" ]; then
         printf '%s\n' "--no-sandbox --disable-gpu-sandbox --disable-dev-shm-usage --use-angle=metal --enable-gpu-rasterization$in_process_gpu_flag$extra_flags"
     elif [ "$is_electron" = "1" ]; then
         printf '%s\n' "--no-sandbox --disable-gpu-sandbox --disable-dev-shm-usage --ozone-platform=x11 --enable-features=Vulkan --use-angle=vulkan$in_process_gpu_flag$extra_flags"
@@ -540,12 +550,22 @@ rdoc_validate_rdc_magic() {
 rdoc_validate_single_rdc() {
     scan_dir="$1"
     scan_env_path="${2:-}"
-    rdc_matches="$(find "$scan_dir" -type f -name '*.rdc' 2>/dev/null)"
-    rdc_count="$(printf '%s\n' "$rdc_matches" | sed '/^$/d' | wc -l | tr -d ' ')"
-    if [ "$rdc_count" -gt 1 ]; then
+    rdc_scan_failure=""
+    if rdc_matches="$(find "$scan_dir" -type f -name '*.rdc' 2>/dev/null)"; then
+        rdc_count="$(printf '%s\n' "$rdc_matches" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$rdc_count" -gt 1 ]; then
+            rdc_scan_failure="multiple-rdc-candidates"
+        fi
+    else
+        # The capture wrappers disable errexit to preserve evidence. A path
+        # found before a discovery error does not establish uniqueness.
+        rdc_count=""
+        rdc_scan_failure="rdc-discovery-failed"
+    fi
+    if [ "$rdc_scan_failure" != "" ]; then
         {
             echo "rdoc_capture_status=fail"
-            echo "rdoc_capture_reason=multiple-rdc-candidates"
+            echo "rdoc_capture_reason=$rdc_scan_failure"
             echo "rdoc_capture_file="
             echo "rdoc_capture_size=0"
             echo "rdoc_capture_magic="
@@ -559,6 +579,52 @@ rdoc_validate_single_rdc() {
     validate_code=$?
     echo "rdoc_capture_candidate_count=$rdc_count" | tee -a ${scan_env_path:+"$scan_env_path"}
     return "$validate_code"
+}
+
+# A magic-valid .rdc can still be an empty frame: with software compositing the
+# Chromium GPU process submits no Vulkan work and RenderDoc writes a ~3 KB file
+# holding only device-creation chunks. Require renderdoccmd to read the file
+# back, report the Vulkan driver, and contain at least one vkCmdDraw*.
+# Rewrites rdoc_capture_status/reason in $2 (which must already say pass).
+rdoc_validate_rdc_vulkan_draws() {
+    content_rdc_cmd="$1"
+    content_env_path="$2"
+    content_rdc_file="$(sed -n 's/^rdoc_capture_file=//p' "$content_env_path" | tail -n 1)"
+    content_xml="$(dirname -- "$content_rdc_file")/rdc-convert.xml"
+    content_reason=pass
+    content_driver=""
+    content_draws=0
+    content_chunks=0
+    rm -f "$content_xml"
+    "$content_rdc_cmd" convert -f "$content_rdc_file" -o "$content_xml" -c xml >"$content_xml.log" 2>&1
+    content_convert_code=$?
+    if [ "$content_convert_code" -ne 0 ] || [ ! -s "$content_xml" ]; then
+        content_reason=rdc-unreadable
+    else
+        content_driver="$(sed -n 's/.*<driver[^>]*>\([^<]*\)<\/driver>.*/\1/p' "$content_xml" | head -n 1)"
+        content_draws="$(grep -c '<chunk [^>]*name="vkCmdDraw' "$content_xml" || true)"
+        content_chunks="$(grep -c '<chunk ' "$content_xml" || true)"
+        if [ "$content_driver" != "Vulkan" ]; then
+            content_reason=rdc-not-vulkan
+        elif [ "${content_draws:-0}" -lt 1 ]; then
+            content_reason=rdc-no-draw-calls
+        fi
+    fi
+    {
+        echo "rdoc_capture_convert_exit_code=$content_convert_code"
+        echo "rdoc_capture_convert_xml=$content_xml"
+        echo "rdoc_capture_rdc_driver=$content_driver"
+        echo "rdoc_capture_rdc_chunk_count=${content_chunks:-0}"
+        echo "rdoc_capture_rdc_draw_count=${content_draws:-0}"
+        echo "rdoc_capture_content_reason=$content_reason"
+    } >>"$content_env_path"
+    if [ "$content_reason" != pass ]; then
+        sed -e 's/^rdoc_capture_status=.*/rdoc_capture_status=fail/' \
+            -e "s/^rdoc_capture_reason=.*/rdoc_capture_reason=$content_reason/" \
+            "$content_env_path" >"$content_env_path.tmp" && mv "$content_env_path.tmp" "$content_env_path"
+        return 1
+    fi
+    return 0
 }
 
 rdoc_emit_chromium_gpu_process_exit_metadata() {
@@ -879,16 +945,18 @@ rdoc_emit_simple_runtime_metadata() {
 
 rdoc_resolve_simple_interpreter() {
     root="$1"
-    case "$(uname -s):$(uname -m)" in
-        Linux:x86_64) set -- "$root/bin/release/x86_64-unknown-linux-gnu/simple" ;;
-        Linux:aarch64|Linux:arm64) set -- "$root/bin/release/aarch64-unknown-linux-gnu/simple" ;;
-        Linux:riscv64) set -- "$root/bin/release/riscv64-unknown-linux-gnu/simple" ;;
-        FreeBSD:x86_64) set -- "$root/bin/release/x86_64-unknown-freebsd/simple" ;;
-        FreeBSD:aarch64|FreeBSD:arm64) set -- "$root/bin/release/aarch64-unknown-freebsd/simple" ;;
-        Darwin:arm64|Darwin:aarch64) set -- "$root/bin/release/aarch64-apple-darwin/simple" "$root/bin/release/aarch64-apple-darwin-macho/simple" ;;
-        Darwin:x86_64) set -- "$root/bin/release/x86_64-apple-darwin/simple" "$root/bin/release/x86_64-apple-darwin-macho/simple" ;;
-        MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) set -- "$root/bin/release/x86_64-pc-windows-msvc/simple.exe" "$root/bin/release/x86_64-pc-windows-gnu/simple.exe" ;;
-        MINGW*:aarch64|MSYS*:aarch64|CYGWIN*:aarch64|MINGW*:arm64|MSYS*:arm64|CYGWIN*:arm64) set -- "$root/bin/release/aarch64-pc-windows-msvc/simple.exe" "$root/bin/release/aarch64-pc-windows-gnu/simple.exe" ;;
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    _rdoc_arch=$(host_arch 2>/dev/null) || _rdoc_arch=unknown
+    case "$_rdoc_os:$_rdoc_arch" in
+        linux:x86_64) set -- "$root/bin/release/x86_64-unknown-linux-gnu/simple" ;;
+        linux:aarch64) set -- "$root/bin/release/aarch64-unknown-linux-gnu/simple" ;;
+        linux:riscv64) set -- "$root/bin/release/riscv64-unknown-linux-gnu/simple" ;;
+        freebsd:x86_64) set -- "$root/bin/release/x86_64-unknown-freebsd/simple" ;;
+        freebsd:aarch64) set -- "$root/bin/release/aarch64-unknown-freebsd/simple" ;;
+        macos:aarch64) set -- "$root/bin/release/aarch64-apple-darwin/simple" "$root/bin/release/aarch64-apple-darwin-macho/simple" ;;
+        macos:x86_64) set -- "$root/bin/release/x86_64-apple-darwin/simple" "$root/bin/release/x86_64-apple-darwin-macho/simple" ;;
+        windows:x86_64) set -- "$root/bin/release/x86_64-pc-windows-msvc/simple.exe" "$root/bin/release/x86_64-pc-windows-gnu/simple.exe" ;;
+        windows:aarch64) set -- "$root/bin/release/aarch64-pc-windows-msvc/simple.exe" "$root/bin/release/aarch64-pc-windows-gnu/simple.exe" ;;
         *) return 1 ;;
     esac
     for release_bin in "$@"; do
@@ -1007,6 +1075,148 @@ rdoc_capture_simple_vulkan() {
     return "$validate_code"
 }
 
+# Build (or reuse) the RenderDoc target-control client used to trigger a
+# Chrome GPU-process capture. Prints the binary path; on failure prints a typed
+# reason and returns 1. clang++ only (never GCC); RDOC_CXX overrides.
+rdoc_chrome_target_control_client() {
+    tc_root="$1"
+    tc_home="$2"
+    tc_src_cpp="$tc_root/scripts/tool/renderdoc-target-control-client.cpp"
+    tc_cxx="${RDOC_CXX:-clang++}"
+    tc_src_dir=""
+    for tc_candidate in "${RDOC_SOURCE_DIR:-}" "$tc_home/../src" "$tc_root/build/tools/renderdoc-src"; do
+        if [ "$tc_candidate" != "" ] && [ -s "$tc_candidate/renderdoc/api/replay/renderdoc_replay.h" ]; then
+            tc_src_dir="$tc_candidate"
+            break
+        fi
+    done
+    if [ "$tc_src_dir" = "" ]; then
+        echo "missing-renderdoc-replay-headers"
+        return 1
+    fi
+    if ! command -v "$tc_cxx" >/dev/null 2>&1; then
+        echo "missing-clang++"
+        return 1
+    fi
+    tc_lib="$(rdoc_renderdoc_lib_path "$tc_home")"
+    tc_out_dir="$tc_root/build/renderdoc/target-control-client"
+    tc_bin="$tc_out_dir/renderdoc-target-control-client"
+    if [ -x "$tc_bin" ] && [ ! "$tc_src_cpp" -nt "$tc_bin" ] && [ ! "$tc_lib/librenderdoc.so" -nt "$tc_bin" ]; then
+        echo "$tc_bin"
+        return 0
+    fi
+    mkdir -p "$tc_out_dir"
+    if "$tc_cxx" -std=c++17 -DRENDERDOC_PLATFORM_LINUX \
+        -I"$tc_src_dir/renderdoc" -I"$tc_src_dir/renderdoc/api/replay" \
+        -L"$tc_lib" -Wl,-rpath,"$tc_lib" \
+        -o "$tc_bin.tmp.$$" "$tc_src_cpp" -lrenderdoc >"$tc_out_dir/build.log" 2>&1; then
+        mv -f "$tc_bin.tmp.$$" "$tc_bin"
+        echo "$tc_bin"
+        return 0
+    fi
+    rm -f "$tc_bin.tmp.$$"
+    echo "target-control-client-build-failed"
+    return 1
+}
+
+# Print the pid of the Chromium GPU process descended from $1 (Linux /proc).
+rdoc_chrome_find_gpu_pid() {
+    gp_ancestor="$1"
+    for gp_dir in /proc/[0-9]*; do
+        gp_pid="${gp_dir#/proc/}"
+        gp_cmd="$(tr '\0' ' ' <"$gp_dir/cmdline" 2>/dev/null || true)"
+        case "$gp_cmd" in
+            *--type=gpu-process*) ;;
+            *) continue ;;
+        esac
+        gp_walk="$gp_pid"
+        while [ "$gp_walk" != "" ] && [ "$gp_walk" != "0" ] && [ "$gp_walk" != "1" ]; do
+            if [ "$gp_walk" = "$gp_ancestor" ]; then
+                echo "$gp_pid"
+                return 0
+            fi
+            gp_walk="$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$gp_walk/status" 2>/dev/null || true)"
+        done
+    done
+    return 1
+}
+
+# Chrome under the RenderDoc Vulkan layer only (no renderdoccmd injection, which
+# makes ANGLE's Vulkan display init fail with VK_ERROR_INITIALIZATION_FAILED in
+# the GPU process), triggered over RenderDoc target control. A static page
+# presents nothing once loaded, so after arming the trigger an X Expose
+# (xrefresh) makes the compositor re-present the already-rendered page.
+rdoc_capture_html_target_control() {
+    tc_client="$1"
+    tc_chrome="$2"
+    tc_html="$3"
+    tc_out="$4"
+    tc_out_abs="$5"
+    tc_env="$6"
+    tc_timeout="$7"
+    tc_width="$8"
+    tc_height="$9"
+    tc_state="$tc_out/target-control.env"
+    tc_settle="${RDOC_CHROME_TARGET_CONTROL_SETTLE_SECS:-6}"
+    tc_wait="${RDOC_CHROME_TARGET_CONTROL_WAIT_SECS:-20}"
+    RENDERDOC_CAPFILE="$tc_out_abs/html_chrome" \
+    RENDERDOC_DEBUG_LOG_FILE="$tc_out_abs/renderdoc-layer.log" \
+        timeout "$tc_timeout" "$tc_chrome" \
+        $(rdoc_chrome_vulkan_flags) \
+        --disable-crash-reporter --disable-breakpad \
+        --no-first-run --no-default-browser-check --ignore-gpu-blocklist \
+        --user-data-dir="$tc_out_abs/chrome-profile" \
+        --window-size="${tc_width},${tc_height}" \
+        --app="file://$tc_html" >"$tc_out/renderdoc-html.log" 2>&1 &
+    tc_chrome_pid=$!
+    tc_gpu_pid=""
+    tc_i=0
+    while [ "$tc_i" -lt 20 ] && [ "$tc_gpu_pid" = "" ]; do
+        sleep 1
+        tc_gpu_pid="$(rdoc_chrome_find_gpu_pid "$tc_chrome_pid" || true)"
+        tc_i=$((tc_i + 1))
+    done
+    echo "rdoc_chrome_target_control_gpu_pid=$tc_gpu_pid" | tee -a "$tc_env"
+    tc_code=1
+    if [ "$tc_gpu_pid" = "" ]; then
+        echo "rdoc_chrome_target_control_status=fail" | tee -a "$tc_env"
+        echo "rdoc_chrome_target_control_reason=gpu-process-not-found" | tee -a "$tc_env"
+    else
+        sleep "$tc_settle"
+        # The client is a RenderDoc target itself; never let it load the layer
+        # or inherit the capture file template.
+        env -u ENABLE_VULKAN_RENDERDOC_CAPTURE -u VK_INSTANCE_LAYERS \
+            RDOC_TARGET_CONTROL_OUT="$tc_state" \
+            RDOC_TARGET_CONTROL_PID="$tc_gpu_pid" \
+            RDOC_TARGET_CONTROL_TIMEOUT_SECS="$tc_wait" \
+            timeout "$((tc_wait + 10))" "$tc_client" >"$tc_out/target-control.log" 2>&1 &
+        tc_client_pid=$!
+        tc_refresh="$(command -v xrefresh 2>/dev/null || true)"
+        echo "rdoc_chrome_target_control_repaint_tool=${tc_refresh:-none}" | tee -a "$tc_env"
+        tc_i=0
+        while [ "$tc_i" -lt "$tc_wait" ] && kill -0 "$tc_client_pid" 2>/dev/null; do
+            if grep -q '^rdoc_target_control_trigger=sent$' "$tc_state" 2>/dev/null && [ "$tc_refresh" != "" ]; then
+                "$tc_refresh" -d "$DISPLAY" >/dev/null 2>&1 || true
+            fi
+            sleep 1
+            tc_i=$((tc_i + 1))
+        done
+        wait "$tc_client_pid" && tc_code=0 || tc_code=$?
+        tc_status="$(sed -n 's/^rdoc_target_control_status=//p' "$tc_state" 2>/dev/null | tail -n 1)"
+        tc_reason="$(sed -n 's/^rdoc_target_control_reason=//p' "$tc_state" 2>/dev/null | tail -n 1)"
+        echo "rdoc_chrome_target_control_exit_code=$tc_code" | tee -a "$tc_env"
+        echo "rdoc_chrome_target_control_status=${tc_status:-fail}" | tee -a "$tc_env"
+        echo "rdoc_chrome_target_control_reason=${tc_reason:-missing-target-control-state}" | tee -a "$tc_env"
+        sed -n 's/^rdoc_target_control_\(chosen_pid\|chosen_api\|capture_api\|capture_path\)=/rdoc_chrome_target_control_\1=/p' \
+            "$tc_state" 2>/dev/null | tee -a "$tc_env"
+    fi
+    # Let RenderDoc finish writing the capture before Chrome is torn down.
+    sleep 2
+    kill "$tc_chrome_pid" 2>/dev/null || true
+    wait "$tc_chrome_pid" 2>/dev/null || true
+    return 0
+}
+
 rdoc_capture_html() {
     root="$1"
     renderdoc_home="$2"
@@ -1075,6 +1285,27 @@ rdoc_capture_html() {
         chrome_display_mode="xvfb"
     elif [ "${RDOC_CHROME_HEADLESS:-0}" != "1" ] && [ "${DISPLAY:-}" != "" ]; then
         chrome_display_mode="display"
+        # Linux default: layer-only capture triggered over target control.
+        # RDOC_CHROME_TARGET_CONTROL=0 keeps the renderdoccmd "display" path;
+        # =1 makes a missing client a typed failure instead of a fallback.
+        _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+        if [ "${RDOC_CHROME_TARGET_CONTROL:-auto}" != "0" ] &&
+            [ "$_rdoc_os" = "linux" ]; then
+            if tc_client_bin="$(rdoc_chrome_target_control_client "$root" "$renderdoc_home")"; then
+                chrome_display_mode="layer-target-control"
+                echo "rdoc_chrome_target_control_client=$tc_client_bin" | tee -a "$env_path"
+            else
+                echo "rdoc_chrome_target_control_client_reason=$tc_client_bin" | tee -a "$env_path"
+                if [ "${RDOC_CHROME_TARGET_CONTROL:-auto}" = "1" ]; then
+                    echo "rdoc_chrome_display_mode=layer-target-control" | tee -a "$env_path"
+                    {
+                        echo "rdoc_capture_status=unavailable"
+                        echo "rdoc_capture_reason=chrome-target-control-client:$tc_client_bin"
+                    } | tee -a "$env_path"
+                    return 1
+                fi
+            fi
+        fi
     fi
     echo "rdoc_chrome_display_mode=$chrome_display_mode" | tee -a "$env_path"
     echo "rdoc_renderdoc_hook_children=${RDOC_RENDERDOC_HOOK_CHILDREN:-1}" | tee -a "$env_path"
@@ -1178,6 +1409,9 @@ rdoc_capture_html() {
                     "file://$html_path" >"$out_dir/renderdoc-html.log" 2>&1 || true
             fi
         fi
+    elif [ "$chrome_display_mode" = "layer-target-control" ]; then
+        rdoc_capture_html_target_control "$tc_client_bin" "$chrome_bin" "$html_path" \
+            "$out_dir" "$out_dir_abs" "$env_path" "$timeout_secs" "$width" "$height"
     elif [ "$chrome_display_mode" = "display" ]; then
         if command -v timeout >/dev/null 2>&1; then
             timeout "$timeout_secs" "$rdoc_cmd" capture -w $child_hook_option \
@@ -1230,6 +1464,10 @@ rdoc_capture_html() {
     set +e
     rdoc_validate_single_rdc "$out_dir" "$tmp_env"
     validate_code=$?
+    if [ "$validate_code" -eq 0 ]; then
+        rdoc_validate_rdc_vulkan_draws "$rdoc_cmd" "$tmp_env"
+        validate_code=$?
+    fi
     set -e
     cat "$tmp_env" >> "$env_path"
     return "$validate_code"
@@ -1312,11 +1550,12 @@ rdoc_capture_electron_html() {
     export VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture
     export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
     electron_display_mode="display"
+    _rdoc_electron_os=$(host_os 2>/dev/null) || _rdoc_electron_os=unknown
     if [ "${RDOC_ELECTRON_GPU_AUTOCAPTURE:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
         electron_display_mode="gpu-autocapture"
     elif [ "${RDOC_ELECTRON_GPU_LAUNCHER:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
         electron_display_mode="gpu-launcher"
-    elif [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ] &&
+    elif [ "$_rdoc_electron_os" = "linux" ] &&
         [ "${DISPLAY:-}" != "" ] &&
         [ "$capture_script" = "$root/tools/electron-live-bitmap/renderdoc_display_html.js" ]; then
         electron_display_mode="gpu-autocapture"
@@ -1405,6 +1644,10 @@ rdoc_capture_electron_html() {
     set +e
     rdoc_validate_single_rdc "$out_dir" "$tmp_env"
     validate_code=$?
+    if [ "$validate_code" -eq 0 ]; then
+        rdoc_validate_rdc_vulkan_draws "$rdoc_cmd" "$tmp_env"
+        validate_code=$?
+    fi
     set -e
     cat "$tmp_env" >> "$env_path"
     return "$validate_code"

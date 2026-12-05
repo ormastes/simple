@@ -18,7 +18,14 @@
 use compiler.common.gpu_target_metadata.{
     normalize_gpu_target_metadata_name,
     gpu_target_metadata_backend_order_for_target,
-    gpu_target_metadata_is_supported_backend_name
+    gpu_target_metadata_is_supported_backend_name,
+    gpu_target_metadata_reason_for_target,
+    gpu_target_metadata_canonical_at,
+    gpu_target_metadata_canonical_index,
+    gpu_target_metadata_is_gpu_kernel_target
+}
+use compiler.semantics.target_semantic_hook.{
+    TargetSemanticDiagnostic, TargetSemanticCheckHook, TargetSemanticCheckRegistry
 }
 
 # ============================================================================
@@ -118,15 +125,30 @@ class GpuKernelTargetSelection:
     fn summary() -> text:
         "GpuKernelTargetSelection[target={self.normalized_target} backends={self.backend_order} valid={self.valid.to_text()} reason={self.reason}]"
 
+fn _gpu_kernel_target_slot_rows() -> [(GpuKernelTarget, i64)]:
+    [
+        (GpuKernelTarget.Auto, 0),
+        (GpuKernelTarget.Cuda, 1),
+        (GpuKernelTarget.OpenCl, 2),
+        (GpuKernelTarget.Hip, 3),
+        (GpuKernelTarget.Vulkan, 4),
+        (GpuKernelTarget.Metal, 5),
+        (GpuKernelTarget.WebGpu, 6)
+    ]
+
+fn _gpu_kernel_target_from_slot(slot: i64) -> GpuKernelTarget:
+    for row in _gpu_kernel_target_slot_rows():
+        if row.1 == slot:
+            return row.0
+    GpuKernelTarget.Auto
+
 fn gpu_kernel_target_name(target: GpuKernelTarget) -> text:
-    match target:
-        case Auto: "auto"
-        case Cuda: "cuda"
-        case Hip: "hip"
-        case OpenCl: "opencl"
-        case Vulkan: "vulkan"
-        case Metal: "metal"
-        case WebGpu: "webgpu"
+    for row in _gpu_kernel_target_slot_rows():
+        if row.0 == target:
+            val name = gpu_target_metadata_canonical_at(row.1)
+            if name != "":
+                return name
+    gpu_target_metadata_canonical_at(0)
 
 fn normalize_gpu_target_name(name: text) -> text:
     normalize_gpu_target_metadata_name(name)
@@ -136,20 +158,15 @@ fn is_supported_gpu_target_name(normalized: text) -> bool:
 
 fn parse_gpu_kernel_target(target_name: text) -> GpuKernelTargetSelection:
     val normalized = normalize_gpu_target_name(target_name)
-    if normalized == "auto":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.Auto, "auto", gpu_target_metadata_backend_order_for_target("auto"), true, "ready")
-    if normalized == "cuda":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.Cuda, "cuda", gpu_target_metadata_backend_order_for_target("cuda"), true, "ready")
-    if normalized == "hip":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.Hip, "hip", gpu_target_metadata_backend_order_for_target("hip"), true, "ready")
-    if normalized == "opencl":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.OpenCl, "opencl", gpu_target_metadata_backend_order_for_target("opencl"), true, "ready")
-    if normalized == "vulkan":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.Vulkan, "vulkan", gpu_target_metadata_backend_order_for_target("vulkan"), true, "ready")
-    if normalized == "metal":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.Metal, "metal", gpu_target_metadata_backend_order_for_target("metal"), true, "portable-source-target")
-    if normalized == "webgpu":
-        return GpuKernelTargetSelection.create(GpuKernelTarget.WebGpu, "webgpu", gpu_target_metadata_backend_order_for_target("webgpu"), true, "browser-wasm-bridge")
+    if gpu_target_metadata_is_gpu_kernel_target(normalized):
+        val slot = gpu_target_metadata_canonical_index(normalized)
+        return GpuKernelTargetSelection.create(
+            _gpu_kernel_target_from_slot(slot),
+            normalized,
+            gpu_target_metadata_backend_order_for_target(normalized),
+            true,
+            gpu_target_metadata_reason_for_target(normalized)
+        )
     GpuKernelTargetSelection.create(GpuKernelTarget.Auto, normalized, "", false, "unsupported-gpu-target")
 
 fn validate_gpu_backend_order(backends: text) -> GpuCheckError?:
@@ -417,3 +434,63 @@ fn is_gpu_safe_call(fn_name: text) -> bool:
     if fn_name == "floor" or fn_name == "ceil" or fn_name == "round":
         return true
     false
+
+# ============================================================================
+# TargetSemanticCheckHook Adapter (Registered Optional Seam)
+# ============================================================================
+
+fn _gpu_hook_check_kernel_target(target_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+    var checker = GpuKernelChecker.create("kernel")
+    checker.check_target(target_name, line)
+    var out: [TargetSemanticDiagnostic] = []
+    for err in checker.get_errors():
+        out.push(TargetSemanticDiagnostic(
+            code: "GPU-E-TARGET",
+            target_family: "gpu",
+            message: err.to_text(),
+            line: err.line()
+        ))
+    out
+
+fn _gpu_hook_check_kernel_param(param_name: text, type_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+    var checker = GpuKernelChecker.create("kernel")
+    checker.check_param_type(param_name, type_name, line)
+    var out: [TargetSemanticDiagnostic] = []
+    for err in checker.get_errors():
+        out.push(TargetSemanticDiagnostic(
+            code: "GPU-E-PARAM",
+            target_family: "gpu",
+            message: err.to_text(),
+            line: err.line()
+        ))
+    out
+
+fn _gpu_hook_check_backend_order(backends: text, line: i64) -> [TargetSemanticDiagnostic]:
+    var checker = GpuKernelChecker.create("kernel")
+    checker.check_backend_order(backends, line)
+    var out: [TargetSemanticDiagnostic] = []
+    for err in checker.get_errors():
+        out.push(TargetSemanticDiagnostic(
+            code: "GPU-E-BACKEND-ORDER",
+            target_family: "gpu",
+            message: err.to_text(),
+            line: err.line()
+        ))
+    out
+
+fn _gpu_hook_is_allowed_intrinsic(fn_name: text) -> bool:
+    is_gpu_safe_call(fn_name)
+
+fn gpu_target_semantic_check_hook() -> TargetSemanticCheckHook:
+    """Build the TargetSemanticCheckHook adapter for GPU targets."""
+    TargetSemanticCheckHook(
+        target_family_name: "gpu",
+        check_kernel_target_fn: _gpu_hook_check_kernel_target,
+        check_kernel_param_fn: _gpu_hook_check_kernel_param,
+        check_backend_order_fn: _gpu_hook_check_backend_order,
+        is_allowed_intrinsic_fn: _gpu_hook_is_allowed_intrinsic
+    )
+
+fn register_gpu_semantic_checks(registry: TargetSemanticCheckRegistry) -> bool:
+    """Register GPU target semantic checks into a generic TargetSemanticCheckRegistry."""
+    registry.register(gpu_target_semantic_check_hook())

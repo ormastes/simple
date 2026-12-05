@@ -168,6 +168,39 @@ fn value_type_matches_name(value: &Value, expected: &str) -> bool {
     matched
 }
 
+/// UFCS receiver gate: may `recv` be bound as `func`'s first argument?
+///
+/// `x.m()` falls back to a free `fn m(p0, ..)` found by NAME only, so an
+/// integer receiver used to bind to `to_hex(color: Color)` and fail later with
+/// "undefined field 'r'" (ufcs_to_hex_resolves_color_free_fn_2026-12-03.md).
+/// A primitive receiver (int/float/bool/text) is rejected when `p0` is
+/// declared as a class/struct or enum it is not; every other shape (untyped,
+/// generic, trait, alias, aggregate receiver) is accepted unchanged, so the
+/// gate only removes bindings that cannot type-check.
+pub(crate) fn ufcs_receiver_accepted(
+    func: &FunctionDef,
+    recv: &Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> bool {
+    if !matches!(
+        recv,
+        Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_) | Value::Bool(_) | Value::Str(_)
+    ) {
+        return true;
+    }
+    let Some(Type::Simple(name) | Type::Generic { name, .. }) = func.params.first().and_then(|p| p.ty.as_ref()) else {
+        return true;
+    };
+    if func.generic_params.iter().any(|g| g == name) {
+        return true;
+    }
+    if !classes.contains_key(name.as_str()) && !enums.contains_key(name.as_str()) {
+        return true;
+    }
+    value_type_matches_name(recv, name)
+}
+
 fn value_matches_type(value: &Value, ty: &Type) -> bool {
     match ty {
         Type::Simple(name) | Type::Generic { name, .. } => value_type_matches_name(value, name),
@@ -207,7 +240,257 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
     }
 }
 
-fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
+/// The generic class or enum whose static methods a mangled `Owner__m` call
+/// name denotes: just the two fields scoring reads, so a `ClassDef` and an
+/// `EnumDef` (enums are not in the `classes` table) share one path.
+#[derive(Clone, Copy)]
+struct StaticOwner<'a> {
+    generic_params: &'a [String],
+    methods: &'a [FunctionDef],
+}
+
+impl<'a> StaticOwner<'a> {
+    fn of_class(class: &'a ClassDef) -> Self {
+        Self { generic_params: &class.generic_params, methods: &class.methods }
+    }
+
+    fn of_enum(def: &'a EnumDef) -> Self {
+        Self { generic_params: &def.generic_params, methods: &def.methods }
+    }
+}
+
+/// The type parameters in scope for one candidate's parameter types: its own
+/// (`fn f<T>`) plus, for a static method reached by its mangled `Class__m`
+/// name, the owning class's (`class Box<T>: static fn make(v: T)`). The
+/// mangled registration is a clone of the method, so `own` alone lacks the
+/// class's parameters and `T` would be compared as a class name.
+#[derive(Clone, Copy)]
+struct ScopeParams<'a> {
+    own: &'a [String],
+    class: &'a [String],
+}
+
+impl<'a> ScopeParams<'a> {
+    fn of(func: &'a FunctionDef, owner: Option<StaticOwner<'a>>) -> Self {
+        Self {
+            own: &func.generic_params,
+            class: owner.map_or(&[][..], |owner| static_method_class_params(func, owner)),
+        }
+    }
+
+    fn names(self, name: &str) -> bool {
+        self.own.iter().chain(self.class).any(|p| p == name)
+    }
+
+    fn mentioned_in(self, ty: &Type) -> bool {
+        type_mentions_param(ty, self.own) || type_mentions_param(ty, self.class)
+    }
+
+    /// Type parameters the candidate is generic over, for the tie rule: its
+    /// own, plus the class's when a parameter type spells one of them.
+    fn generic_count(self, func: &FunctionDef) -> usize {
+        let class_used = func
+            .params
+            .iter()
+            .any(|p| p.ty.as_ref().is_some_and(|ty| type_mentions_param(ty, self.class)));
+        self.own.len() + if class_used { self.class.len() } else { 0 }
+    }
+}
+
+/// `class`'s type parameters when `func` is one of `class`'s own static
+/// methods (same name and declaration span), else none. Per candidate: the
+/// overload set of a mangled name is keyed process-wide, so another module's
+/// non-generic `Box` contributes its own `Box__make` to the same set.
+fn static_method_class_params<'a>(func: &FunctionDef, class: StaticOwner<'a>) -> &'a [String] {
+    let declared_here = class
+        .methods
+        .iter()
+        .any(|m| m.name == func.name && m.span == func.span);
+    if declared_here {
+        class.generic_params
+    } else {
+        &[]
+    }
+}
+
+/// The generic class or enum whose static method a mangled `Owner__m` call
+/// name denotes, resolved through the call site's `classes` / `enums` tables
+/// (the same tables the registration wrote). `None` for a plain name, a
+/// non-generic owner, or a prefix that names no owner declaring a static `m`.
+/// Every `__` position is tried, since an owner-mangled name itself contains
+/// `__`. `scoped` is the enum the calling module sees under the prefix's source
+/// name (`scoped_static_enum`): the flat `enums` table holds the LAST enum of a
+/// bare name, which may be another module's.
+fn mangled_static_owner<'a>(
+    name: &str,
+    classes: &'a HashMap<String, Arc<ClassDef>>,
+    enums: &'a HashMap<String, Arc<EnumDef>>,
+    scoped: Option<&'a EnumDef>,
+) -> Option<StaticOwner<'a>> {
+    name.match_indices("__").find_map(|(at, _)| {
+        let (prefix, method) = (&name[..at], &name[at + 2..]);
+        if prefix.is_empty() || method.is_empty() {
+            return None;
+        }
+        let owner = match classes.get(prefix) {
+            Some(class) => StaticOwner::of_class(class),
+            None => StaticOwner::of_enum(
+                scoped
+                    .filter(|def| def.name == crate::interpreter::flatten_owner_source_name(prefix))
+                    .or_else(|| enums.get(prefix).map(|def| &**def))?,
+            ),
+        };
+        let has_static = owner.methods.iter().any(|m| {
+            m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == METHOD_SELF))
+        });
+        (!owner.generic_params.is_empty() && has_static).then_some(owner)
+    })
+}
+
+/// The enum the calling module sees under the type part of a mangled static
+/// name (its own declaration or the one it imports), for names several modules
+/// declare. See `mangled_static_owner`.
+fn scoped_static_enum(name: &str) -> Option<Arc<EnumDef>> {
+    name.match_indices("__").find_map(|(at, _)| {
+        let prefix = &name[..at];
+        (!prefix.is_empty())
+            .then(|| crate::interpreter::owner_module_enum(crate::interpreter::flatten_owner_source_name(prefix)))
+            .flatten()
+    })
+}
+
+/// `(class, method)` for every `__` split of a `Class__method` name whose
+/// class name is declared by several modules.
+fn shared_class_splits(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.match_indices("__")
+        .map(|(at, _)| (&name[..at], &name[at + 2..]))
+        .filter(|(class, method)| {
+            !class.is_empty() && !method.is_empty() && crate::interpreter::class_name_is_shared(class)
+        })
+}
+
+/// Static method `Class__m` of a class whose name several modules declare.
+/// Registration stores every class after the first under its owner identity
+/// (`<identity>__m`); the first keeps the bare name. The class the calling
+/// module sees as `Class` (its own declaration, an import, a facade or glob
+/// re-export) picks the owner, so a bare `Class__m` that belongs to ANOTHER
+/// module's `Class` is not run in its place. `None` when `name` is not such a
+/// reference or the caller's `Class` is the bare-named first one.
+fn scoped_static_function(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<Arc<FunctionDef>> {
+    shared_class_splits(name)
+        .find_map(|(class, method)| scoped_static_name(class, method, functions))
+        .and_then(|scoped| functions.get(&scoped).cloned())
+}
+
+/// The registered name of static `method` of the `class` (or enum) the calling
+/// module sees, when that owner keyed its statics by identity. `None` for the
+/// first-loaded owner, which keeps the bare `class__method`.
+fn scoped_static_name(class: &str, method: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
+    crate::interpreter::owner_module_def(class, |owner, class| {
+        let scoped = format!("{}__{method}", crate::interpreter::flatten_owner_mangled_name(owner, class));
+        functions.contains_key(&scoped).then(|| Arc::new(scoped))
+    })
+    .map(|scoped| scoped.as_str().to_owned())
+}
+
+/// The registered mangled free function (`Type__m`) behind `Type.m(..)`, for a
+/// static of an enum (or a class registered only mangled). A type name several
+/// modules declare resolves to the `Type` the calling module sees. Dispatching
+/// that name through `evaluate_identifier_user_call` scores every overload, as
+/// `Type__m(..)` does. `None` when no such function is registered.
+pub(crate) fn mangled_static_name(type_name: &str, method_name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
+    let plain = format!("{type_name}__{method_name}");
+    let mangled = if crate::interpreter::enum_name_is_shared(type_name) || crate::interpreter::class_name_is_shared(type_name) {
+        scoped_static_name(type_name, method_name, functions).unwrap_or(plain)
+    } else {
+        plain
+    };
+    functions.contains_key(&mangled).then_some(mangled)
+}
+
+/// The error for `Class__m` when nothing is registered under that name, no
+/// scope binds `Class`, and two or more owner-mangled `Class__m` exist.
+fn ambiguous_static_reference(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<CompileError> {
+    let suffix = format!("__{name}");
+    let mut owners: Vec<&str> = functions
+        .keys()
+        .filter(|key| key.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) && key.ends_with(&suffix))
+        .map(String::as_str)
+        .collect();
+    if owners.len() < 2 {
+        return None;
+    }
+    owners.sort_unstable();
+    let (class, _) = shared_class_splits(name).next()?;
+    Some(CompileError::semantic_with_context(
+        format!("reference to `{name}` is ambiguous: {} modules declare class `{class}`", owners.len()),
+        ErrorContext::new()
+            .with_code(codes::UNDEFINED_FUNCTION)
+            .with_help(format!("import one `{class}` into this module, or qualify the call through the module that declares it"))
+            .with_note(format!("candidates: {}", owners.join(", "))),
+    ))
+}
+
+/// Score of `value` against a parameter type `ty` that mentions one of the
+/// type parameters in scope for the candidate (`params`), or `None` when the value's
+/// outer shape rejects it. The parameter itself matches anything; the shape
+/// around it is checked exactly as `value_matches_type` checks a concrete
+/// type, with the same per-shape scores as `overload_score_in_scope`:
+///  - bare `T` (or `T<..>`): any value, score 0;
+///  - `[E]`: an array-like value (first element checked against `E`), 4;
+///  - `Name<..>` (`Option<T>`, `Dict<K, V>`, ...): the outer name, 2;
+///  - anything else (`T?`, tuples, fn types): accepted, 1, as before.
+fn generic_position_score(value: &Value, ty: &Type, params: ScopeParams<'_>) -> Option<usize> {
+    match ty {
+        Type::Simple(name) | Type::Generic { name, .. } if params.names(name) => Some(0),
+        Type::Generic { name, .. } => value_type_matches_name(value, name).then_some(2),
+        Type::Array { element, .. } => {
+            let element_ok = |item: &Value| {
+                if params.mentioned_in(element) {
+                    generic_position_score(item, element, params).is_some()
+                } else {
+                    value_matches_type(item, element)
+                }
+            };
+            let fits = match value {
+                Value::Array(items) => items.get_value(0).is_none_or(|item| element_ok(&item)),
+                Value::FrozenArray(items) => items.first().is_none_or(element_ok),
+                Value::ByteArray(_) | Value::FrozenByteArray(_) => true,
+                Value::Tuple(items) => items.iter().all(element_ok),
+                _ => false,
+            };
+            fits.then_some(4)
+        }
+        _ => Some(1),
+    }
+}
+
+/// Exact score tie between two candidates: the one with fewer type
+/// parameters is the more specific and wins (`g(v)` over `g<T>(v: T)`), so
+/// the choice never depends on declaration order. A class-level parameter
+/// counts for a static method whose parameter types spell it
+/// (`static fn make(v)` over `static fn make(v: T)` in `class Box<T>`).
+fn fewer_type_params(new: &FunctionDef, best: &FunctionDef, class: Option<StaticOwner<'_>>) -> bool {
+    ScopeParams::of(new, class).generic_count(new) < ScopeParams::of(best, class).generic_count(best)
+}
+
+fn overload_score(func: &FunctionDef, class: Option<StaticOwner<'_>>, values: &[Value]) -> Option<usize> {
+    // A parameter type is spelled in the CANDIDATE's module: score an
+    // owner-exact class instance (`__spl_flat_...`) through that scope.
+    let owner_exact = crate::interpreter::renamed_classes_present()
+        && values.iter().any(|value| {
+        value
+            .aggregate_class()
+            .is_some_and(|class| class.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX))
+    });
+    if owner_exact {
+        let owner = self::core::function_exec::function_module_owner(func);
+        return crate::interpreter::with_exec_owner(owner, || overload_score_in_scope(func, class, values));
+    }
+    overload_score_in_scope(func, class, values)
+}
+
+fn overload_score_in_scope(func: &FunctionDef, class: Option<StaticOwner<'_>>, values: &[Value]) -> Option<usize> {
     // Defaulted parameters are optional at the call site: `fn f(a, b = 1)`
     // called with one value must still score, otherwise any overloaded fn
     // whose signature carries a default becomes uncallable with the defaults
@@ -218,6 +501,7 @@ fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
     }
 
     let debug_overloads = debug_overload_select();
+    let scope = ScopeParams::of(func, class);
     let mut score = 0usize;
     for (param, value) in func.params.iter().zip(values.iter()) {
         if debug_overloads {
@@ -231,6 +515,28 @@ fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
             );
         }
         if let Some(ty) = &param.ty {
+            // A position spelled with one of the candidate's type parameters
+            // (its own, or for a mangled `Class__m` static method its
+            // class's) keeps its outer shape check (`[T]` still needs an
+            // array, `Dict<K, V>` a Dict); only the parameter itself is not
+            // compared as a class name. A bare `T` accepts any value and
+            // ranks like an untyped one (score 0), so a concrete overload
+            // that matches still wins and the generic one is chosen
+            // otherwise. Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+            if scope.mentioned_in(ty) {
+                match generic_position_score(value, ty, scope) {
+                    Some(s) => {
+                        score += s;
+                        continue;
+                    }
+                    None => {
+                        if debug_overloads {
+                            println!("[overload]   -> no match (generic shape)");
+                        }
+                        return None;
+                    }
+                }
+            }
             if !value_matches_type(value, ty) {
                 if debug_overloads {
                     println!("[overload]   -> no match");
@@ -326,20 +632,34 @@ pub(crate) fn function_module_owner(func: &Arc<FunctionDef>) -> Option<Arc<str>>
     let key = Arc::as_ptr(func) as usize;
     FUNCTION_MODULE_OWNER
         .with(|cell| cell.borrow().get(&key).cloned())
-        .or_else(|| {
-            func.attributes.iter().find_map(|attribute| {
-                attribute
-                    .name
-                    .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
-                    .map(|raw| {
-                        Arc::from(
-                            crate::interpreter::normalize_path_key(Path::new(raw))
-                                .to_string_lossy()
-                                .as_ref(),
-                        )
-                    })
+        .or_else(|| attribute_module_owner(func))
+}
+
+/// The owner a candidate's flatten attribute names, for a candidate that
+/// `FUNCTION_MODULE_OWNER` never recorded.
+fn attribute_module_owner(func: &FunctionDef) -> Option<Arc<str>> {
+    func.attributes.iter().find_map(|attribute| {
+        attribute
+            .name
+            .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
+            .map(|raw| {
+                Arc::from(
+                    crate::interpreter::normalize_path_key(Path::new(raw))
+                        .to_string_lossy()
+                        .as_ref(),
+                )
             })
-        })
+    })
+}
+
+/// `function_module_owner(func) == owner`, read through an already-held
+/// borrow of `FUNCTION_MODULE_OWNER` without cloning the owner `Arc`: the
+/// per-call overload scans compare many candidates against one owner.
+fn owned_by(owners: &HashMap<usize, Arc<str>>, func: &Arc<FunctionDef>, owner: &str) -> bool {
+    match owners.get(&(Arc::as_ptr(func) as usize)) {
+        Some(recorded) => **recorded == *owner,
+        None => attribute_module_owner(func).is_some_and(|o| *o == *owner),
+    }
 }
 
 /// Every registered definition of `name`: the overload set plus the flat-map
@@ -525,16 +845,25 @@ fn import_bound_candidate(
     name: &str,
     functions: &HashMap<String, Arc<FunctionDef>>,
     values: &[Value],
-) -> Option<Arc<FunctionDef>> {
+    named: bool,
+    pool: &[Arc<FunctionDef>],
+) -> Result<Option<Arc<FunctionDef>>, CompileError> {
     // The loader records root imports under the same <entry> owner used
     // for root function declarations. Top-level execution has no active
     // function owner, but its explicit import bindings still apply.
     let current = CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));
-    if candidate_declared_by(&current, name, functions).is_some() {
-        return None;
-    }
+    // The caller's own declaration is ONE of the visible definitions, not a
+    // veto: when the module also imports `name`, the arguments choose
+    // (`own_vs_import_bound`). Bug: seed_same_name_fn_binding_2026-11-27.
+    let own = FUNCTION_MODULE_OWNER.with(|cell| {
+        let owners = cell.borrow();
+        pool.iter()
+            .chain(functions.get(name))
+            .find(|candidate| owned_by(&owners, candidate, &current))
+            .cloned()
+    });
     if debug_dupdispatch() {
         let b = crate::interpreter::owner_bindings(&current);
         eprintln!(
@@ -543,8 +872,11 @@ fn import_bound_candidate(
             b.as_ref().and_then(|t| t.get(name).map(std::borrow::Cow::into_owned))
         );
     }
-    let (mut source_owner, mut source_name) =
-        crate::interpreter::owner_bindings(&current).and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned))?;
+    let Some((mut source_owner, mut source_name)) =
+        crate::interpreter::owner_bindings(&current).and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned))
+    else {
+        return Ok(None);
+    };
     // Walk re-export facades to the module that actually DECLARES the
     // function, mirroring the bounded chain walk HIR lowering performs in
     // `collect_flattened_import_aliases`. At each hop, a candidate declared
@@ -583,15 +915,145 @@ fn import_bound_candidate(
             _ => break,
         }
     }
-    let target = target?;
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    // The binding names a module, and that module may declare several
+    // overloads of the name (`fn kind<T>(v: T)` beside `fn kind(o: Other)`):
+    // the arguments choose among ALL of them. The resolved `target` is only
+    // the first declaration found, so scoring it alone bound whichever one
+    // was registered first. This also changes non-generic sets: with
+    // `la.f(a: i64)` and `la.f(x)`, `use la.{f}` + `f("s")` now runs la's
+    // `f(x)` instead of falling through to another module's `f(s: text)`.
+    // `pool` is the call's own overload list (no per-call allocation);
+    // only an aliased import (`use m.{f as g}`) looks its source name up.
+    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+    let alias_pool;
+    let import_pool: &[Arc<FunctionDef>] = if source_name == name {
+        pool
+    } else {
+        alias_pool = all_candidates(&source_name, functions);
+        &alias_pool
+    };
+    if let Some(own) = own {
+        return own_vs_import_bound(name, &own, pool, &target, import_pool, values, named);
+    }
     if debug_dupdispatch() {
         eprintln!(
             "[dupdispatch] import-bound name={name} current={current} source_owner={source_owner} source_name={source_name} target_owner={:?}",
             function_module_owner(&target)
         );
     }
-    overload_score(&target, values)?;
-    Some(target)
+    Ok(best_declared(&target, import_pool, &|f| overload_score(f, None, values)).map(|(_, f)| f))
+}
+
+/// The best-scoring definition among `first` and every other definition in
+/// `pool` declared by `first`'s owning module (just `first` when its owner
+/// is unknown). Higher score wins; an exact tie goes to the candidate with
+/// fewer type parameters, then to the earlier one (`first` leads).
+fn best_declared(
+    first: &Arc<FunctionDef>,
+    pool: &[Arc<FunctionDef>],
+    score: &dyn Fn(&FunctionDef) -> Option<usize>,
+) -> Option<(usize, Arc<FunctionDef>)> {
+    let mut best: Option<(usize, &Arc<FunctionDef>)> = score(first).map(|s| (s, first));
+    // Fast path: a pool holding no definition besides `first` has no
+    // sibling to rank, so its owner is never looked up.
+    if pool.iter().all(|candidate| Arc::ptr_eq(candidate, first)) {
+        return best.map(|(s, f)| (s, Arc::clone(f)));
+    }
+    // Same-owner siblings of `first`, found under ONE borrow of the owner
+    // map with no `Arc` clone per candidate; scored after the borrow ends.
+    let siblings: smallvec::SmallVec<[bool; 8]> = FUNCTION_MODULE_OWNER.with(|cell| {
+        let owners = cell.borrow();
+        let owner = match owners.get(&(Arc::as_ptr(first) as usize)) {
+            Some(recorded) => Some(Arc::clone(recorded)),
+            None => attribute_module_owner(first),
+        };
+        pool.iter()
+            .map(|candidate| {
+                owner
+                    .as_deref()
+                    .is_some_and(|owner| !Arc::ptr_eq(candidate, first) && owned_by(&owners, candidate, owner))
+            })
+            .collect()
+    });
+    for (candidate, _) in pool.iter().zip(&siblings).filter(|(_, sibling)| **sibling) {
+        if let Some(s) = score(candidate) {
+            let better = match &best {
+                None => true,
+                Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current, None)),
+            };
+            if better {
+                best = Some((s, candidate));
+            }
+        }
+    }
+    best.map(|(s, f)| (s, Arc::clone(f)))
+}
+
+/// The caller declares `name` AND imports another module's `name`: both are
+/// visible, so the arguments choose. Each side is that module's whole
+/// overload set (`best_declared`), represented by its best-fitting
+/// definition. `Ok(None)` hands the call to the own-module-first selection
+/// (the own definition fits at least as well); `Ok(Some(import))` when only
+/// -- or best -- the import fits. Two distinct signatures that fit equally
+/// well are a compile error, the twin of the HIR lowerer's
+/// `select_flatten_call_candidate`.
+fn own_vs_import_bound(
+    name: &str,
+    own: &Arc<FunctionDef>,
+    own_pool: &[Arc<FunctionDef>],
+    import: &Arc<FunctionDef>,
+    import_pool: &[Arc<FunctionDef>],
+    values: &[Value],
+    named: bool,
+) -> Result<Option<Arc<FunctionDef>>, CompileError> {
+    if Arc::ptr_eq(own, import)
+        || function_module_owner(own).is_some_and(|o| function_module_owner(import).is_some_and(|i| i == o))
+    {
+        return Ok(None);
+    }
+    // Named arguments do not rank (positional `values` misorder them): fit
+    // is arity-only and any two fitting candidates tie, mirroring the HIR
+    // lowerer.
+    let score = |f: &FunctionDef| {
+        if named {
+            let required = f.params.iter().filter(|p| p.default.is_none()).count();
+            (values.len() >= required && values.len() <= f.params.len()).then_some(0)
+        } else {
+            overload_score(f, None, values)
+        }
+    };
+    let Some((import_score, import)) = best_declared(import, import_pool, &score) else {
+        return Ok(None);
+    };
+    match best_declared(own, own_pool, &score) {
+        None => Ok(Some(import)),
+        Some((own_score, _)) if own_score > import_score => Ok(None),
+        Some((own_score, _)) if own_score < import_score => Ok(Some(import)),
+        Some((_, own)) => {
+            // A position spelled with the definition's own type parameter
+            // accepts anything, exactly like an untyped one, so it renders
+            // as `_`: `fn f(x)` and `fn f<T>(x: T)` are the same signature
+            // and the own definition keeps winning the tie.
+            let sig = |f: &FunctionDef| {
+                f.params
+                    .iter()
+                    .map(|p| match &p.ty {
+                        Some(t) if !type_mentions_param(t, &f.generic_params) => format!("{t:?}"),
+                        _ => "_".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if sig(&own) == sig(&import) {
+                return Ok(None);
+            }
+            Err(CompileError::semantic(format!(
+                "ambiguous call to `{name}`: this module defines `{name}` and also imports one, and the arguments fit both definitions equally. Rename one definition or import the other under an alias. [compiler_cross_module_private_symbol_collision]"
+            )))
+        }
+    }
 }
 
 /// The extern an aliased import binds `name` to, if any: walk the calling
@@ -633,10 +1095,222 @@ fn is_current_module_candidate(func: &Arc<FunctionDef>) -> bool {
     }
 }
 
-fn select_overload(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<Arc<FunctionDef>> {
+/// Runtime-tier library directories. Each runtime tier of the standard
+/// library re-declares its shim modules under its own family
+/// (`src/lib/<tier>/engine/render/shader.spl` and friends), and those
+/// per-tier declarations of one struct are intended to be interchangeable:
+/// a `gc_async_mut` value handed to a parameter typed by another tier's
+/// byte-identical shim is the same type, not a wrong-owner argument.
+const RUNTIME_TIER_DIRS: [&str; 9] = [
+    "gc_async_immut",
+    "gc_async_mut",
+    "gc_sync_immut",
+    "gc_sync_mut",
+    "nogc_async_immut",
+    "nogc_async_mut",
+    "nogc_async_mut_noalloc",
+    "nogc_sync_immut",
+    "nogc_sync_mut",
+];
+
+/// Whether the class registry owner path lives inside a runtime-tier library
+/// directory (the `src/lib/<tier>/` component of a normalized module path).
+fn is_runtime_tier_owner(owner: &str) -> bool {
+    // Anchored to a src/lib/<tier-family> prefix (normalized to '/'): any
+    // single path component must not qualify, or a user directory literally
+    // named `gc_async_mut` would satisfy the tier-owner leg of the
+    // tier-shim exemption.
+    let normalized = owner.replace('\\', "/");
+    let mut parts = normalized.split('/');
+    let src = parts.next() == Some("src") && parts.next() == Some("lib");
+    src && parts.next().is_some_and(|family| RUNTIME_TIER_DIRS.contains(&family))
+}
+
+/// Structural layout identity: same value/reference kind and the same field
+/// names in the same order with the same declared types.
+fn same_class_layout(a: &ClassDef, b: &ClassDef) -> bool {
+    a.is_value_type == b.is_value_type
+        && a.fields.len() == b.fields.len()
+        && a.fields.iter().zip(&b.fields).all(|(x, y)| x.name == y.name && x.ty == y.ty)
+}
+
+/// Tier-shim exemption predicate for `provable_class_rejection`. True when
+/// the value's class is one of a same-named family whose EVERY definition is
+/// declared inside runtime-tier shim directories and is layout-identical to
+/// the value's own definition. Same-name classes from anywhere else (user
+/// modules, test fixtures) never qualify: a genuinely different owner of an
+/// identically-laid-out class keeps its E1003 rejection. The value carries
+/// an owner-exact (`__spl_flat_...`) identity here: owner-exact matching can
+/// never succeed across tiers even though the shim declarations are
+/// byte-identical, so without the exemption every legitimate cross-tier
+/// call of the family reports a spurious "selects none of the overloads"
+/// (doc/08_tracking/bug/provable_class_rejection_rejects_tier_shim_structs_2026-11-28.md).
+fn tier_shim_family_equivalent(instance_class: &str) -> bool {
+    let source = crate::interpreter::flatten_owner_source_name(instance_class);
+    let defs = crate::interpreter::owned_class_candidates(source);
+    if defs.len() < 2 {
+        return false;
+    }
+    let Some((_, instance_def)) = defs.iter().find(|(_, def)| def.name == instance_class) else {
+        return false;
+    };
+    defs.iter()
+        .all(|(owner, def)| is_runtime_tier_owner(owner) && same_class_layout(def, instance_def))
+}
+
+/// Whether `ty` names one of `params` (a function's own type parameters)
+/// anywhere inside it: `T`, `Option<T>`, `[T]`, `Dict<K, V>`, `T?`, `(T, i64)`,
+/// `fn(T) -> U`, ... Such a parameter cannot prove a class mismatch, since
+/// `value_matches_type` compares only the outer name. Exhaustive on purpose:
+/// a new `Type` variant must decide here whether it can carry a parameter.
+fn type_mentions_param(ty: &Type, params: &[String]) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let any = |types: &[Type]| types.iter().any(|t| type_mentions_param(t, params));
+    match ty {
+        Type::Simple(name) => params.iter().any(|p| p == name),
+        Type::Generic { name, args } => params.iter().any(|p| p == name) || any(args),
+        Type::Capability { inner, .. } | Type::Pointer { inner, .. } | Type::Optional(inner) => {
+            type_mentions_param(inner, params)
+        }
+        Type::Tuple(items) | Type::Union(items) => any(items),
+        Type::LabeledTuple(fields) => fields.iter().any(|f| type_mentions_param(&f.ty, params)),
+        Type::Array { element, .. } | Type::Simd { element, .. } => type_mentions_param(element, params),
+        Type::Function { params: fn_params, ret } => {
+            any(fn_params) || ret.as_deref().is_some_and(|r| type_mentions_param(r, params))
+        }
+        Type::Constructor { target, args } => {
+            type_mentions_param(target, params) || args.as_deref().is_some_and(any)
+        }
+        Type::TypeBinding { value, .. } => type_mentions_param(value, params),
+        Type::DynTrait(name) => params.iter().any(|p| p == name),
+        Type::UnitWithRepr { .. }
+        | Type::SelfType
+        | Type::ConstKeySet { .. }
+        | Type::DependentKeys { .. } => false,
+    }
+}
+
+/// A discriminating class-argument position where every arity-compatible
+/// candidate declares a typed parameter that rejects the value. Returns the
+/// demangled class name only when the mismatch is provable at runtime: the
+/// value carries a concrete class identity (an aggregate class, never an
+/// erased/untyped value) and no fallback dispatch could legitimately accept
+/// it. The per-candidate comparison mirrors `overload_score`'s owner-scoped
+/// walk, so a candidate can never disagree with the score that rejected it,
+/// except for the runtime-tier shim families above, whose owner-exact
+/// identity can never match across tiers (byte-identical per-tier
+/// re-declarations of one struct).
+/// Bug: interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
+fn provable_class_rejection(
+    candidates: &[Arc<FunctionDef>],
+    values: &[Value],
+    class: Option<StaticOwner<'_>>,
+) -> Option<String> {
+    let owner_exact = crate::interpreter::renamed_classes_present()
+        && values.iter().any(|value| {
+            value
+                .aggregate_class()
+                .is_some_and(|class| class.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX))
+        });
+    let arity_ok = |func: &FunctionDef| {
+        let required = func.params.iter().filter(|p| p.default.is_none()).count();
+        (required..=func.params.len()).contains(&values.len())
+    };
+    for (index, value) in values.iter().enumerate() {
+        let Some(class_name) = value.aggregate_class() else {
+            continue;
+        };
+        let value_source = crate::interpreter::flatten_owner_source_name(class_name);
+        let mut saw_typed = false;
+        let mut saw_same_name = false;
+        let mut accepted = false;
+        for func in candidates {
+            if !arity_ok(func) {
+                continue;
+            }
+            let Some(param) = func.params.get(index) else {
+                continue;
+            };
+            let Some(ty) = &param.ty else {
+                // An untyped parameter accepts every value; this position
+                // cannot prove a mismatch.
+                accepted = true;
+                break;
+            };
+            // A parameter whose type mentions one of the candidate's type
+            // parameters (`fn f<T>(value: T)`, `Option<T>`, `[T]`, ..., or a
+            // class-level `T` of a mangled `Class__m` static method) cannot
+            // prove a mismatch, exactly like an untyped one;
+            // `value_matches_type` compares `T` (or `Option`) as a class name
+            // and would turn every class argument into a rejection.
+            // Regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
+            if ScopeParams::of(func, class).mentioned_in(ty) {
+                accepted = true;
+                break;
+            }
+            saw_typed = true;
+            if !saw_same_name {
+                if let Type::Simple(ty_name) | Type::Generic { name: ty_name, .. } = ty {
+                    saw_same_name = crate::interpreter::flatten_owner_source_name(ty_name) == value_source;
+                }
+            }
+            let owner = self::core::function_exec::function_module_owner(func);
+            let matched = if owner_exact {
+                crate::interpreter::with_exec_owner(owner, || value_matches_type(value, ty))
+            } else {
+                value_matches_type(value, ty)
+            };
+            if matched {
+                accepted = true;
+                break;
+            }
+        }
+        if saw_typed && !accepted {
+            // A discriminating parameter spelled with the value's own class
+            // name may still be a runtime-tier shim declaration: the
+            // owner-exact walk above can never match across tiers, so the
+            // fall-through dispatch (pre-2026-11-27 behavior) resolves the
+            // call instead of reporting a spurious rejection.
+            if owner_exact && saw_same_name && tier_shim_family_equivalent(class_name) {
+                continue;
+            }
+            return Some(crate::interpreter::flatten_owner_source_name(class_name).to_string());
+        }
+    }
+    None
+}
+
+/// Error for a call whose discriminating class-typed argument no
+/// arity-compatible overload accepts. Owner decision 2026-11-09 (no
+/// last-definition fallback): the lowering lanes report the analogous
+/// `AmbiguousCallable` at HIR time; this is the interpreter's counterpart.
+/// The candidate count is deliberately omitted: the registered overload set
+/// holds both a definition and its mangled `$dupN` twin, so a raw count
+/// disagrees with the "N co-compiled definitions" collision warning.
+fn no_matching_overload_error(name: &str, rejected_class: &str) -> CompileError {
+    let ctx = ErrorContext::new()
+        .with_code(codes::TYPE_MISMATCH)
+        .with_help(
+            "the argument's class is not the one any overload's parameter declares \
+             (another module's same-named class is a different type); pass an argument \
+             the overload accepts, or import the intended definition selectively",
+        );
+    CompileError::semantic_with_context(
+        format!("ambiguous call to `{name}`: argument of class `{rejected_class}` selects none of the overloads"),
+        ctx,
+    )
+}
+
+fn select_overload(
+    candidates: &[Arc<FunctionDef>],
+    values: &[Value],
+    class: Option<StaticOwner<'_>>,
+) -> Option<Arc<FunctionDef>> {
     let mut best: Option<(usize, Arc<FunctionDef>)> = None;
     for func in candidates {
-        if let Some(score) = overload_score(func, values) {
+        if let Some(score) = overload_score(func, class, values) {
             match &best {
                 // Exact tie: keep the existing first-registered candidate
                 // UNLESS the new one is the candidate defined in the calling
@@ -648,8 +1322,12 @@ fn select_overload(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<
                 // When module ownership is unknown for either candidate,
                 // `is_current_module_candidate` is false for both and this
                 // arm is a no-op, so untagged call sites are unaffected.
+                // Within the same module standing, the candidate with fewer
+                // type parameters wins (`g(v)` over `g<T>(v: T)`), so a
+                // generic/untyped tie does not depend on declaration order.
                 Some((best_score, best_func)) if *best_score == score => {
-                    if !is_current_module_candidate(best_func) && is_current_module_candidate(func) {
+                    let (best_cur, new_cur) = (is_current_module_candidate(best_func), is_current_module_candidate(func));
+                    if (!best_cur && new_cur) || (best_cur == new_cur && fewer_type_params(func, best_func, class)) {
                         best = Some((score, Arc::clone(func)));
                     }
                 }
@@ -709,7 +1387,7 @@ where
     match named.len() {
         0 => None,
         1 => named.into_iter().next(),
-        _ => select_overload(&named, values),
+        _ => select_overload(&named, values, None),
     }
 }
 
@@ -786,17 +1464,41 @@ pub(crate) fn call_value_as_callable(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
+    call_value_as_callable_once(val, args, &mut None, env, functions, classes, enums, impl_methods)
+}
+
+/// `call_value_as_callable` that evaluates each argument expression AT MOST
+/// ONCE across a whole resolution chain. `pre` holds the argument values when
+/// an earlier stage already evaluated them (one per `args` entry); they are
+/// used instead of re-evaluating `args`, which then only supply names and
+/// write-back places. When this call evaluates the arguments itself and then
+/// declines (`Ok(None)`, e.g. an object without `__call__`), the values are
+/// left in `pre` so the caller's next stage reuses them.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+#[allow(clippy::too_many_arguments)] // reason: call_value_as_callable plus the shared pre-evaluated slot
+pub(crate) fn call_value_as_callable_once(
+    val: Value,
+    args: &[Argument],
+    pre: &mut Option<PreArgs>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
     // Callable objects use the `__call__` protocol and need `val` by reference,
     // so they are handled before the by-value match below takes ownership.
     if matches!(val, Value::Object { .. } | Value::ClassInstance(_)) {
-        let evaluated_args: Vec<Value> = args
-            .iter()
-            .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-            .collect::<Result<Vec<_>, _>>()?;
+        if pre.is_none() {
+            // Keep the places: if `__call__` declines, a later arm reuses them
+            // for `mut` write-back.
+            *pre = Some(core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?);
+        }
+        let evaluated_args = pre.as_ref().map(|(values, _)| values.as_slice()).unwrap_or(&[]);
         return super::interpreter_control::call_method_if_exists(
             &val,
             "__call__",
-            &evaluated_args,
+            evaluated_args,
             env,
             functions,
             classes,
@@ -834,16 +1536,30 @@ pub(crate) fn call_value_as_callable(
             if intercept {
                 core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?;
             }
-            let result = core::exec_function_with_captured_env(
-                &def,
-                args,
-                env,
-                &mut captured_env_clone,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?;
+            let result = match pre.take() {
+                Some((values, places)) => core::exec_function_with_values_and_captured_env(
+                    &def,
+                    values,
+                    places,
+                    args,
+                    env,
+                    &captured_env_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+                None => core::exec_function_with_captured_env(
+                    &def,
+                    args,
+                    env,
+                    &mut captured_env_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+            };
             if intercept {
                 core::aop_runtime::run_after(&def, &result, env, functions, classes, enums, impl_methods)?;
             }
@@ -855,45 +1571,59 @@ pub(crate) fn call_value_as_callable(
             env: captured,
         } => {
             let mut captured_clone = Env::clone(&captured);
-            Ok(Some(core::exec_lambda(
-                &params,
-                &body,
-                args,
-                env,
-                &mut captured_clone,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?))
+            let result = match pre.take() {
+                Some((values, _)) => core::exec_lambda_with_values(
+                    &params,
+                    &body,
+                    args,
+                    &values,
+                    env,
+                    &mut captured_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+                None => core::exec_lambda(
+                    &params,
+                    &body,
+                    args,
+                    env,
+                    &mut captured_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+            };
+            Ok(Some(result))
         }
-        Value::Constructor { class_name } => Ok(Some(core::instantiate_class(
-            &class_name,
-            args,
-            env,
-            functions,
-            classes,
-            enums,
-            impl_methods,
-        )?)),
+        // `instantiate_class` has no pre-evaluated-values entry; a constructor
+        // bound under a name that ALSO has module-fn overloads (the only way
+        // `pre` is set here) fails closed instead of re-evaluating `args`.
+        Value::Constructor { class_name } => {
+            refuse_reevaluation(&class_name, "constructor value", pre)?;
+            Ok(Some(core::instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods)?))
+        }
         // Calling a generator returns the next yielded value (or Nil if exhausted)
         Value::Generator(gen) => Ok(Some(gen.next().unwrap_or(Value::Nil))),
         Value::NativeFunction(native) => {
-            let evaluated: Vec<Value> = args
-                .iter()
-                .map(|a| {
-                    if a.name.is_some() {
-                        let ctx = ErrorContext::new()
-                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
-                            .with_help("native functions do not support named arguments");
-                        return Err(CompileError::semantic_with_context(
-                            "native function does not support named arguments".to_string(),
-                            ctx,
-                        ));
-                    }
-                    evaluate_expr(&a.value, env, functions, classes, enums, impl_methods)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            if args.iter().any(|a| a.name.is_some()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("native functions do not support named arguments");
+                return Err(CompileError::semantic_with_context(
+                    "native function does not support named arguments".to_string(),
+                    ctx,
+                ));
+            }
+            let evaluated: Vec<Value> = match pre.take() {
+                Some((values, _)) => values,
+                None => args
+                    .iter()
+                    .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
             Ok(Some((native.func)(&evaluated)?))
         }
         _ => Ok(None),
@@ -991,8 +1721,26 @@ impl Drop for PhaseGuard {
     }
 }
 
+/// Arguments the Priority-4 overload probe already evaluated (once, left to
+/// right), with the caller place each one was read from for `mut` write-back.
+pub(crate) type PreArgs = (Vec<Value>, Vec<Option<crate::interpreter::place::Place>>);
+
+/// Fail closed when a dispatch arm that only takes unevaluated `args` is
+/// reached after the Priority-4 overload probe already evaluated them:
+/// running the arm would evaluate every argument expression a second time.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+fn refuse_reevaluation(name: &str, arm: &str, pre: &Option<PreArgs>) -> Result<(), CompileError> {
+    debug_assert!(pre.is_none(), "call `{name}` reached the {arm} arm with pre-evaluated arguments");
+    if pre.is_some() {
+        return Err(CompileError::semantic(format!(
+            "internal: call `{name}` reached the {arm} dispatch arm after its arguments were already evaluated; refusing to evaluate them twice [seed_call_arg_double_eval_after_overload_probe]"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn evaluate_identifier_user_call(
+pub(crate) fn evaluate_identifier_user_call(
     name: &String,
     args: &[Argument],
     env: &mut Env,
@@ -1003,6 +1751,19 @@ fn evaluate_identifier_user_call(
 ) -> Result<Value, CompileError> {
     use crate::perf_counters::{self as pc, phase_end, phase_start};
     let t = phase_start();
+    // A pending `use lazy` of the calling module that binds `name` loads
+    // before lookup, so a same-named function cannot answer for it.
+    crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
+
+    // `Opt__make(..)` where another module also declares an enum `Opt` and the
+    // bare entry belongs to the first one loaded: follow the `Opt` the calling
+    // module sees.
+    if crate::interpreter::is_shared_enum_static(name) {
+        let splits = name.match_indices("__").map(|(at, _)| (&name[..at], &name[at + 2..]));
+        if let Some(scoped) = splits.filter(|(class, method)| !class.is_empty() && !method.is_empty()).find_map(|(class, method)| scoped_static_name(class, method, functions)) {
+            return evaluate_identifier_user_call(&scoped, args, env, functions, classes, enums, impl_methods);
+        }
+    }
 
     // Priority 3.9: a LEXICAL local bound to a callable (`val resolve =
     // loader.resolve_fn`, a fn-typed parameter) shadows every module-level
@@ -1022,17 +1783,26 @@ fn evaluate_identifier_user_call(
     phase_end(&pc::EVALCALL_NS_P39_LOCAL, t);
     let t = phase_start();
     // Priority 4: Check overloaded regular functions before the flat map fallback.
+    //
+    // Every argument expression is evaluated AT MOST ONCE for this call. The
+    // overload probe below has to evaluate the arguments to score candidates;
+    // when it selects nothing (e.g. a `u8` value offered to an `i64` param
+    // fails `value_matches_type`), the values are kept in `pre_evaluated` and
+    // every later priority consumes them instead of evaluating `args` again.
+    // Re-evaluating ran a side-effecting argument such as `reader.read_u8()`
+    // twice. Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+    let mut pre_evaluated: Option<PreArgs> = None;
     let overloads = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).cloned());
     if let Some(overloads) = overloads {
         if overloads.len() > 1 {
-            let evaluated_args: Vec<Value> = args
-                .iter()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .collect::<Result<Vec<_>, _>>()?;
+            // One left-to-right pass: each argument is evaluated once and its
+            // caller place recorded at that moment, for the `mut` write-back.
+            let (evaluated_args, arg_places) =
+                core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
             // An explicit `use m.{name}` in the calling module binds the
             // call to m's definition; only when no such binding resolves
             // does the historical score/tie selection below apply.
-            if let Some(func) = import_bound_candidate(name, functions, &evaluated_args) {
+            if let Some(func) = import_bound_candidate(name, functions, &evaluated_args, args.iter().any(|a| a.name.is_some()), &overloads)? {
                 // A glob import binds the name; it does not make it visible.
                 // Judge the definition the binding resolved to (its own
                 // name), not the call-site spelling.
@@ -1041,6 +1811,7 @@ fn evaluate_identifier_user_call(
                 let call_res = core::exec_function_with_values_and_writeback(
                     &func,
                     evaluated_args,
+                    arg_places,
                     args,
                     env,
                     functions,
@@ -1065,14 +1836,34 @@ fn evaluate_identifier_user_call(
             // When no candidate scores (untyped/erased argument values), the
             // flat map below is last-registration-wins across modules; the
             // calling module's own definition is what native lowering binds.
-            let selected = select_overload(&own, &evaluated_args)
-                .or_else(|| select_overload(&overloads, &evaluated_args))
+            // A class-typed argument rejected by every arity-compatible
+            // candidate is a provable mismatch, not an erased/untyped value:
+            // suppress the arity-only fallback below and report a type error
+            // instead of letting the Priority-5 flat map (last registration,
+            // no scoring) run some overload. Owner decision 2026-11-09 (no
+            // last-definition fallback); interpreter lane of
+            // interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
+            // A mangled `Class__m` static-method call scores the candidates the
+            // class declares with the class's type parameters in scope.
+            let scoped_enum = crate::interpreter::shared_enum_statics_present()
+                .then(|| scoped_static_enum(name))
+                .flatten();
+            let static_owner = mangled_static_owner(name, classes, enums, scoped_enum.as_deref());
+            let rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
+            let selected = select_overload(&own, &evaluated_args, static_owner)
+                .or_else(|| select_overload(&overloads, &evaluated_args, static_owner))
                 .or_else(|| {
+                    if rejected_class.is_some() {
+                        return None;
+                    }
                     candidate_declared_by(&caller, name, functions).filter(|own| {
                         let required = own.params.iter().filter(|p| p.default.is_none()).count();
                         (required..=own.params.len()).contains(&evaluated_args.len())
                     })
                 });
+            if let Some(rejected_class) = rejected_class {
+                return Err(no_matching_overload_error(name, &rejected_class));
+            }
             if let Some(func) = selected {
                 gate_private_call(name, &func)?;
                 if debug_dupdispatch() {
@@ -1086,6 +1877,7 @@ fn evaluate_identifier_user_call(
                 let call_res = core::exec_function_with_values_and_writeback(
                     &func,
                     evaluated_args,
+                    arg_places,
                     args,
                     env,
                     functions,
@@ -1095,6 +1887,7 @@ fn evaluate_identifier_user_call(
                 );
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
+            pre_evaluated = Some((evaluated_args, arg_places));
         }
     }
 
@@ -1112,7 +1905,7 @@ fn evaluate_identifier_user_call(
         && env.get(&crate::decorator_apply::decorated_fn_key(name)).is_some()
     {
         if let Some(val) = env.get(name).cloned() {
-            if let Some(result) = call_value_as_callable(val, args, env, functions, classes, enums, impl_methods)? {
+            if let Some(result) = call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
                 return Ok(result);
             }
         }
@@ -1171,7 +1964,7 @@ fn evaluate_identifier_user_call(
                     dsl = bdd::begin_spec_dsl_def(def);
                 }
             }
-            match call_value_as_callable(val, args, env, functions, classes, enums, impl_methods) {
+            match call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods) {
                 Ok(Some(result)) => return bdd::finish_spec_dsl_def(args, dsl, Ok(result)),
                 Ok(None) => {}
                 Err(err) => return bdd::finish_spec_dsl_def(args, dsl, Err(err)),
@@ -1195,18 +1988,44 @@ fn evaluate_identifier_user_call(
         let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
         // AOP join point. `has_advice()` is a thread-local emptiness check,
         // so a program with no `on pc{...}` declaration pays nothing.
-        let call_res = if core::aop_runtime::has_advice() {
+        // Arguments the Priority-4 overload probe already evaluated are reused,
+        // never evaluated a second time (see `pre_evaluated`).
+        let pre = pre_evaluated.take();
+        let has_advice = core::aop_runtime::has_advice();
+        if !has_advice && pre.is_none() && dsl.is_none() {
+            if let core::fast_fn::FastCallOutcome::Executed(fast_res) =
+                core::fast_fn::try_exec_fast_fn(&func, args, env, functions, classes, enums, impl_methods)?
+            {
+                return bdd::finish_spec_dsl_def(args, dsl, Ok(fast_res));
+            }
+        }
+        let run = |env: &mut Env, functions: &mut HashMap<String, Arc<FunctionDef>>, classes: &mut HashMap<String, Arc<ClassDef>>| match pre {
+            Some((values, places)) => core::exec_function_with_values_and_writeback(
+                &func, values, places, args, env, functions, classes, enums, impl_methods,
+            ),
+            None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
+        };
+        let call_res = if has_advice {
             core::aop_runtime::run_before(&func, env, functions, classes, enums, impl_methods)?;
-            let result = core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)?;
+            let result = run(env, functions, classes)?;
             core::aop_runtime::run_after(&func, &result, env, functions, classes, enums, impl_methods)?;
             Ok(result)
         } else {
-            core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+            run(env, functions, classes)
         };
         return bdd::finish_spec_dsl_def(args, dsl, call_res);
     }
 
+    // `pre_evaluated` can still be set below only when `name` has module-fn
+    // overloads but no flat-map entry; Priority 6 consumes it. The mock,
+    // bitfield, class-constructor, context and aliased-extern arms take the
+    // unevaluated `args`, so they fail closed if reached with it set rather
+    // than evaluating the arguments a second time.
+
     // Try mock library
+    if mock::MOCK_BUILTIN_NAMES.contains(&name.as_str()) {
+        refuse_reevaluation(name, "mock builtin", &pre_evaluated)?;
+    }
     if let Some(result) = mock::eval_mock_builtin(name, args, env, functions, classes, enums, impl_methods)? {
         return Ok(result);
     }
@@ -1220,7 +2039,7 @@ fn evaluate_identifier_user_call(
                 CURRENT_EXEC_MODULE.with(|c| c.borrow().clone())
             );
         }
-        if let Some(result) = call_value_as_callable(val, args, env, functions, classes, enums, impl_methods)? {
+        if let Some(result) = call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
             return Ok(result);
         }
     }
@@ -1228,6 +2047,7 @@ fn evaluate_identifier_user_call(
     // Check bitfield constructors (e.g., Flags(raw) instantiation)
     let is_bitfield = BITFIELDS.with(|cell| cell.borrow().contains_key(name));
     if is_bitfield {
+        refuse_reevaluation(name, "bitfield constructor", &pre_evaluated)?;
         return core::bitfield_support::instantiate_bitfield_from_args(
             name,
             args,
@@ -1241,12 +2061,14 @@ fn evaluate_identifier_user_call(
 
     // Check class constructors (e.g., MyClass() instantiation)
     if classes.contains_key(name) {
+        refuse_reevaluation(name, "class constructor", &pre_evaluated)?;
         return core::instantiate_class(name, args, env, functions, classes, enums, impl_methods);
     }
 
     // Check context object
     let context_obj = CONTEXT_OBJECT.with(|cell| cell.borrow().clone());
     if let Some(ctx) = context_obj {
+        refuse_reevaluation(name, "context method", &pre_evaluated)?;
         return dispatch_context_method(&ctx, name, args, env, functions, classes, enums, impl_methods);
     }
 
@@ -1255,7 +2077,37 @@ fn evaluate_identifier_user_call(
     // module's recorded import binding to the extern it names.
     // Bug: seed_interpreter_aliased_extern_import_not_found_2026_10_19.
     if let Some(target) = aliased_extern_target(name) {
+        refuse_reevaluation(name, "aliased extern", &pre_evaluated)?;
         return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // First use of a name bound by a pending `use lazy`: load that module now
+    // and dispatch again (interpreter_module/lazy_imports.rs). The re-dispatch
+    // evaluates `args` afresh, so it must not follow an overload probe that
+    // already evaluated them (each argument runs at most once).
+    if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
+        refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
+        return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // `Box__make(..)` where several modules declare `class Box`: no bare
+    // registration answered, so follow the `Box` the calling module sees.
+    if let Some(def) = scoped_static_function(name, functions) {
+        refuse_reevaluation(name, "owner-scoped static method", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
+    }
+
+    // `Box__make(..)` with no registration and no `Box` in scope while several
+    // modules declare it: say so instead of "not found".
+    if let Some(error) = ambiguous_static_reference(name, functions) {
+        return Err(error);
     }
 
     // If we reach here with an identifier name, the function is not found
@@ -1434,8 +2286,20 @@ pub(crate) fn evaluate_call(
         // short-circuits this by handling the DSL names directly and only returns
         // `Some` for names it actually recognizes, so non-DSL calls still fall
         // through to the user-function lookup unchanged.
-        if let Some(result) = bdd::eval_bdd_builtin(name, args, env, functions, classes, enums, impl_methods)? {
-            return Ok(result);
+        // A spec-DSL name the CALLING module declares itself (`fn context(v)`
+        // in a spec file) is that module's function, not the framework's: the
+        // DSL arm used to intercept it and evaluate to nil. `std.spec` defines
+        // the DSL names as real functions too, so "is user-defined" cannot be
+        // the test -- only the lexical caller's own declaration shadows.
+        // Bug: seed_same_name_fn_binding_2026-11-27 (form 2).
+        let caller_shadows_dsl = bdd::is_bdd_dsl_name(name) && {
+            let caller = lexical_caller_owner();
+            !bdd::is_spec_framework_owner(&caller) && candidate_declared_by(&caller, name, functions).is_some()
+        };
+        if !caller_shadows_dsl {
+            if let Some(result) = bdd::eval_bdd_builtin(name, args, env, functions, classes, enums, impl_methods)? {
+                return Ok(result);
+            }
         }
         phase_end(&pc::EVALCALL_NS_P3_BDD, t);
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
@@ -2167,9 +3031,8 @@ pub(crate) fn evaluate_call(
             }
 
             // Try the mangled free function name as a final fallback
-            let mangled_path_name = format!("{}__{}", type_name, method_name);
-            if let Some(func) = functions.get(&mangled_path_name).cloned() {
-                return core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+            if let Some(mangled) = mangled_static_name(type_name, method_name, functions) {
+                return evaluate_identifier_user_call(&mangled, args, env, functions, classes, enums, impl_methods);
             }
 
             // Builtin text static methods

@@ -1,0 +1,378 @@
+#!/bin/sh
+# check-protected-bootstrap-user-permission.shs
+#
+# CI user-permission gate preventing unauthorized edits to protected P3/P4
+# bootstrap scripts and manifest files without explicit user authorization.
+#
+# Modes:
+#   --base <rev> --head <rev>   Check git diff "$BASE..$HEAD" for protected paths
+#   --range <base..head>        Shorthand for --base/--head
+#   --require-permission        Fail closed unless PR label or env authorizes edit
+#   --root <dir>                Repository root (default: inferred)
+#   --selftest                  Run isolated temp git repo fixtures and exit
+#
+# Authorization (when protected files changed under --require-permission or PR CI):
+#   - ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1
+#   - PR_LABELS containing `allow-protected-bootstrap-change`
+#
+# Verdict (last stdout line):
+#   PASS — ...                                                          exit 0
+#   FAIL — PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED: ...          exit 1
+#   ERROR — nothing was checked (<reason>)                              exit 2
+
+set -u
+
+SELF_SCRIPT=$0
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || {
+  echo "ERROR — nothing was checked (cannot locate script directory)"
+  exit 2
+}
+DEFAULT_ROOT=$(CDPATH= cd -- "$HERE/../.." 2>/dev/null && pwd -P) || {
+  echo "ERROR — nothing was checked (cannot resolve repo root)"
+  exit 2
+}
+
+MODE="check"
+ROOT_DIR=""
+BASE_REV=""
+HEAD_REV=""
+REQUIRE_PERMISSION=0
+
+usage() {
+  echo "usage: sh scripts/check/check-protected-bootstrap-user-permission.shs [--selftest] [--base REV --head REV | --range BASE..HEAD] [--require-permission] [--root DIR]"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) MODE="selftest"; shift ;;
+    --require-permission) REQUIRE_PERMISSION=1; shift ;;
+    --base)
+      [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (--base requires a revision)"; exit 2; }
+      BASE_REV=$2; shift 2 ;;
+    --base=*) BASE_REV=${1#*=}; shift ;;
+    --head)
+      [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (--head requires a revision)"; exit 2; }
+      HEAD_REV=$2; shift 2 ;;
+    --head=*) HEAD_REV=${1#*=}; shift ;;
+    --range)
+      [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (--range requires base..head)"; exit 2; }
+      case "$2" in
+        *..*)
+          BASE_REV=${2%%..*}
+          HEAD_REV=${2#*..}
+          ;;
+        *)
+          echo "ERROR — nothing was checked (invalid --range '$2')"
+          exit 2
+          ;;
+      esac
+      shift 2 ;;
+    --range=*)
+      _rng=${1#*=}
+      case "$_rng" in
+        *..*)
+          BASE_REV=${_rng%%..*}
+          HEAD_REV=${_rng#*..}
+          ;;
+        *)
+          echo "ERROR — nothing was checked (invalid --range '$_rng')"
+          exit 2
+          ;;
+      esac
+      shift ;;
+    --root)
+      [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (--root requires a directory)"; exit 2; }
+      ROOT_DIR=$2; shift 2 ;;
+    --root=*) ROOT_DIR=${1#*=}; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *)
+      echo "ERROR — nothing was checked (unknown option '$1')"
+      exit 2 ;;
+  esac
+done
+
+if [ -z "$ROOT_DIR" ]; then
+  ROOT_DIR="$DEFAULT_ROOT"
+fi
+
+is_protected_bootstrap_path() {
+  case "$1" in
+    scripts/bootstrap/build-phase3-phase4.shs|\
+    scripts/bootstrap/build-phase3-phase4.sh|\
+    scripts/bootstrap/build-phase3-phase4.bat|\
+    scripts/bootstrap/stage3-native-host-link-policy.shs|\
+    scripts/bootstrap/stage3-native-host-link-policy.sdn|\
+    scripts/bootstrap/phase3.shs|\
+    scripts/bootstrap/phase4.shs|\
+    scripts/bootstrap/phase5.shs|\
+    config/check/bootstrap_protected_scripts.sdn|\
+    config/check/bootstrap_protected_scripts.xxh3_*.csm|\
+    scripts/check/check-protected-bootstrap-user-permission.shs)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+has_user_permission() {
+  if [ "${ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT:-0}" = "1" ]; then
+    PERM_SOURCE="env:ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1"
+    return 0
+  fi
+  if [ -n "${PR_LABELS:-}" ]; then
+    _matched=$(printf '%s\n' "$PR_LABELS" | tr ',\r' '\n\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -Fx 'allow-protected-bootstrap-change' || true)
+    if [ -n "$_matched" ]; then
+      PERM_SOURCE="label:allow-protected-bootstrap-change"
+      return 0
+    fi
+  fi
+  PERM_SOURCE=""
+  return 1
+}
+
+check_repo_range() {
+  _c_root=$1
+  _c_base=$2
+  _c_head=$3
+  _c_req=$4
+
+  if [ ! -d "$_c_root" ]; then
+    echo "ERROR — nothing was checked (missing root directory '$_c_root')"
+    return 2
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "ERROR — nothing was checked (git unavailable)"
+    return 2
+  fi
+
+  _changed_list=""
+  if [ -n "$_c_base" ] || [ -n "$_c_head" ]; then
+    if [ -z "$_c_base" ] || [ -z "$_c_head" ]; then
+      echo "ERROR — nothing was checked (both --base and --head are required)"
+      return 2
+    fi
+    if ! git -C "$_c_root" rev-parse --verify "${_c_base}^{commit}" >/dev/null 2>&1; then
+      echo "ERROR — nothing was checked (invalid --base revision '$_c_base')"
+      return 2
+    fi
+    if ! git -C "$_c_root" rev-parse --verify "${_c_head}^{commit}" >/dev/null 2>&1; then
+      echo "ERROR — nothing was checked (invalid --head revision '$_c_head')"
+      return 2
+    fi
+    _mb=$(git -C "$_c_root" merge-base "$_c_base" "$_c_head" 2>/dev/null || true)
+    if [ -n "$_mb" ]; then
+      _diff_spec="$_mb..$_c_head"
+    else
+      _diff_spec="$_c_base..$_c_head"
+    fi
+    _changed_list=$(git -C "$_c_root" diff --name-only "$_diff_spec") || {
+      echo "ERROR — nothing was checked (git diff failed for $_diff_spec)"
+      return 2
+    }
+  elif [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+    echo "ERROR — nothing was checked (missing --base/--head under pull_request event)"
+    return 2
+  else
+    _wt=$(git -C "$_c_root" diff --name-only HEAD 2>/dev/null || true)
+    _idx=$(git -C "$_c_root" diff --cached --name-only 2>/dev/null || true)
+    _changed_list=$(printf '%s\n%s\n' "$_wt" "$_idx" | sort -u)
+  fi
+
+  _prot_hits=""
+  _prot_count=0
+  _tmp_hits=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+  printf '%s\n' "$_changed_list" > "$_tmp_hits"
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if is_protected_bootstrap_path "$_p"; then
+      _prot_count=$((_prot_count + 1))
+      if [ -z "$_prot_hits" ]; then
+        _prot_hits="$_p"
+      else
+        _prot_hits="$_prot_hits, $_p"
+      fi
+    fi
+  done < "$_tmp_hits"
+  rm -f "$_tmp_hits"
+
+  if [ "$_prot_count" -eq 0 ]; then
+    echo "PASS — no protected P3/P4 bootstrap scripts modified"
+    return 0
+  fi
+
+  _enforce=0
+  if [ "$_c_req" -eq 1 ] || [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+    _enforce=1
+  fi
+
+  if [ "$_enforce" -eq 0 ]; then
+    echo "PASS — protected P3/P4 bootstrap script(s) modified on non-PR lane ($_prot_hits)"
+    return 0
+  fi
+
+  if has_user_permission; then
+    echo "PASS — protected P3/P4 bootstrap script change(s) authorized ($PERM_SOURCE): $_prot_hits"
+    return 0
+  fi
+
+  echo "FAIL — PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED: unauthorized modification of protected P3/P4 bootstrap script(s) [$_prot_hits]; add PR label 'allow-protected-bootstrap-change' or set ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1"
+  return 1
+}
+
+run_selftest() {
+  _st=$(mktemp -d) || {
+    echo "ERROR — nothing was checked (mktemp failed in selftest)"
+    return 2
+  }
+  _st_fails=0
+
+  git init -q "$_st/repo"
+  git -C "$_st/repo" config user.name "Selftest"
+  git -C "$_st/repo" config user.email "selftest@example.invalid"
+  mkdir -p "$_st/repo/scripts/bootstrap" "$_st/repo/config/check"
+  printf 'readme v1\n' > "$_st/repo/README.md"
+  printf '#!/bin/sh\necho v1\n' > "$_st/repo/scripts/bootstrap/build-phase3-phase4.shs"
+  printf '#!/bin/sh\necho wrapper v1\n' > "$_st/repo/scripts/bootstrap/build-phase3-phase4.sh"
+  printf '#!/bin/sh\necho p3 v1\n' > "$_st/repo/scripts/bootstrap/phase3.shs"
+  printf '#!/bin/sh\necho p4 v1\n' > "$_st/repo/scripts/bootstrap/phase4.shs"
+  printf '#!/bin/sh\necho p5 v1\n' > "$_st/repo/scripts/bootstrap/phase5.shs"
+  printf '# manifest v1\n' > "$_st/repo/config/check/bootstrap_protected_scripts.sdn"
+  git -C "$_st/repo" add -A
+  git -C "$_st/repo" commit -q -m "base"
+  _base=$(git -C "$_st/repo" rev-parse HEAD)
+
+  # Commit 1: unrelated file change
+  git -C "$_st/repo" checkout -q -b unrelated
+  printf 'readme v2\n' > "$_st/repo/README.md"
+  git -C "$_st/repo" commit -q -am "unrelated"
+  _h_unrel=$(git -C "$_st/repo" rev-parse HEAD)
+
+  # Commit 2: build-phase3-phase4.shs edit
+  git -C "$_st/repo" checkout -q -b edit-shs "$_base"
+  printf 'echo v2\n' >> "$_st/repo/scripts/bootstrap/build-phase3-phase4.shs"
+  git -C "$_st/repo" commit -q -am "edit shs"
+  _h_shs=$(git -C "$_st/repo" rev-parse HEAD)
+
+  # Commit 3: bootstrap_protected_scripts.sdn edit
+  git -C "$_st/repo" checkout -q -b edit-sdn "$_base"
+  printf '# manifest v2\n' >> "$_st/repo/config/check/bootstrap_protected_scripts.sdn"
+  git -C "$_st/repo" commit -q -am "edit sdn"
+  _h_sdn=$(git -C "$_st/repo" rev-parse HEAD)
+
+  # (a) Unrelated file change passes without label
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_unrel" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    echo "selftest FAIL (a-unrelated): expected rc=0, got $_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (b) build-phase3-phase4.shs edit under --require-permission WITHOUT label fails closed
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=push \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_shs" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 1 ] || ! printf '%s\n' "$_out" | grep -Fq "PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED"; then
+    echo "selftest FAIL (b-shs-denied): expected rc=1 + error code, got rc=$_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (b2) build-phase3-phase4.shs edit under GITHUB_EVENT_NAME=pull_request WITHOUT --require-permission fails closed
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_shs" 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 1 ] || ! printf '%s\n' "$_out" | grep -Fq "PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED"; then
+    echo "selftest FAIL (b2-pr-denied): expected rc=1 + error code, got rc=$_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (c) build-phase3-phase4.shs edit under --require-permission WITH PR_LABELS=allow-protected-bootstrap-change passes
+  _out=$(env -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT PR_LABELS="ci:full, allow-protected-bootstrap-change" GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_shs" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    echo "selftest FAIL (c-label-allowed): expected rc=0, got $_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (d) ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1 passes
+  _out=$(env -u PR_LABELS ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1 GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_shs" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    echo "selftest FAIL (d-env-allowed): expected rc=0, got $_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (e) Non-PR push lane without --require-permission allows informative PASS
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=push \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_shs" 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    echo "selftest FAIL (e-push-allowed): expected rc=0, got $_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (f) bootstrap_protected_scripts.sdn edit under --require-permission without label fails closed
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_sdn" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 1 ] || ! printf '%s\n' "$_out" | grep -Fq "PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED"; then
+    echo "selftest FAIL (f-sdn-denied): expected rc=1 + error code, got rc=$_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (g) Un-rebased PR whose moved base touched a protected script does NOT false-positive (merge-base diff)
+  _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+    sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_h_shs" --head "$_h_unrel" --require-permission 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    echo "selftest FAIL (g-unrebased-pr-allowed): expected rc=0, got $_rc: $_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+
+  # (h) phase3.shs, phase4.shs, and phase5.shs require permission and pass with label
+  for _p_name in phase3 phase4 phase5; do
+    git -C "$_st/repo" checkout -q -b "edit-${_p_name}" "$_base"
+    printf 'echo v2\n' >> "$_st/repo/scripts/bootstrap/${_p_name}.shs"
+    git -C "$_st/repo" commit -q -am "edit ${_p_name}"
+    _h_p=$(git -C "$_st/repo" rev-parse HEAD)
+
+    _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+      sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_p" --require-permission 2>&1)
+    _rc=$?
+    if [ "$_rc" -ne 1 ] || ! printf '%s\n' "$_out" | grep -Fq "PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED"; then
+      echo "selftest FAIL (h-${_p_name}-denied): expected rc=1 + error code, got rc=$_rc: $_out"
+      _st_fails=$((_st_fails + 1))
+    fi
+
+    _out=$(env -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT PR_LABELS="allow-protected-bootstrap-change" GITHUB_EVENT_NAME=pull_request \
+      sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_p" --require-permission 2>&1)
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+      echo "selftest FAIL (h-${_p_name}-allowed): expected rc=0, got rc=$_rc: $_out"
+      _st_fails=$((_st_fails + 1))
+    fi
+  done
+
+  rm -rf "$_st"
+  if [ "$_st_fails" -gt 0 ]; then
+    echo "FAIL — check-protected-bootstrap-user-permission selftest failed ($_st_fails/14 fixtures failed)"
+    return 1
+  fi
+  echo "PASS — check-protected-bootstrap-user-permission selftest verified (14/14 fixtures)"
+  return 0
+}
+
+case "$MODE" in
+  selftest)
+    run_selftest
+    exit $?
+    ;;
+  check)
+    check_repo_range "$ROOT_DIR" "$BASE_REV" "$HEAD_REV" "$REQUIRE_PERMISSION"
+    exit $?
+    ;;
+esac

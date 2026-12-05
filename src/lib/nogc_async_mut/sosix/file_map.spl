@@ -26,20 +26,31 @@ runtime has no sandbox and this facade adds no policy hook; a denied mapping is
 indistinguishable from a failed one at this seam.
 """
 
-use std.nogc_async_mut.io_runtime.{platform_name, file_exists, file_rename, file_delete, getpid}
-use std.nogc_async_mut.sffi.fs.{file_mmap_raw, file_munmap_raw, file_madvise_raw, file_mmap_create_raw, file_msync_raw}
+use std.nogc_async_mut.io_runtime.{platform_name, file_rename, file_delete, getpid}
+use std.nogc_async_mut.sffi.fs.{file_mmap_raw, file_munmap_raw, file_mmap_create_raw, file_msync_raw}
 use std.nogc_sync_mut.ptr.raw.{rt_ptr_write_u8, rt_ptr_write_i64}
 
+extern fn rt_madvise_raw(addr: i64, length: i64, advice: i64) -> i64
+
+@allow(primitive_api)
+pub val SOSIX_FILE_MAP_ADVICE_NORMAL: i64 = 0
+@allow(primitive_api)
+pub val SOSIX_FILE_MAP_ADVICE_RANDOM: i64 = 1
+@allow(primitive_api)
+pub val SOSIX_FILE_MAP_ADVICE_SEQUENTIAL: i64 = 2
 pub val SOSIX_FILE_MAP_ADVICE_WILLNEED: i64 = 3
+@allow(primitive_api)
+pub val SOSIX_FILE_MAP_ADVICE_DONTNEED: i64 = 4
 
 pub fn sosix_file_map(path: text, size: i64, offset: i64, readonly: bool) -> i64:
     """ACTUAL access: map `size` bytes of `path` at `offset`; address, or 0 on failure.
 
-    Arguments that can never name a mappable region (empty or missing path,
-    non-positive size, negative offset) are refused here so the 0 contract
-    holds without a raw call; everything else is the runtime's bounds contract.
+    Arguments that can never name a mappable region (empty path, non-positive
+    size, negative offset) are refused here so the 0 contract holds without a
+    raw call; file existence and bounds are validated by `file_mmap_raw` in a
+    single open+fstat without a redundant pre-stat syscall.
     """
-    if path == "" or size <= 0 or offset < 0 or not file_exists(path):
+    if path == "" or size <= 0 or offset < 0:
         return 0
     file_mmap_raw(path, size, offset, if readonly: 1 else: 0)
 
@@ -48,6 +59,35 @@ pub fn sosix_file_unmap(addr: i64, size: i64) -> bool:
     if addr <= 0 or size <= 0:
         return false
     file_munmap_raw(addr, size)
+
+@allow(primitive_api) # reason: raw mmap pointer/length/advice ABI boundary for POSIX madvise(2)
+pub fn sosix_file_map_advise(addr: i64, size: i64, advice: i64) -> bool:
+    """Apply `madvise` hint (NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED) to a live mapping."""
+    if addr <= 0 or size <= 0 or advice < 0 or advice > 4:
+        return false
+    if platform_name() == "windows":
+        return true
+    rt_madvise_raw(addr, size, advice) == 0
+
+@allow(primitive_api) # reason: raw mmap pointer/length ABI boundary for MADV_SEQUENTIAL
+pub fn sosix_file_map_advise_sequential(addr: i64, size: i64) -> bool:
+    """Hint sequential access over a live mapping (`MADV_SEQUENTIAL`)."""
+    sosix_file_map_advise(addr, size, SOSIX_FILE_MAP_ADVICE_SEQUENTIAL)
+
+@allow(primitive_api) # reason: raw mmap pointer/length ABI boundary for MADV_RANDOM
+pub fn sosix_file_map_advise_random(addr: i64, size: i64) -> bool:
+    """Hint random access over a live mapping (`MADV_RANDOM`)."""
+    sosix_file_map_advise(addr, size, SOSIX_FILE_MAP_ADVICE_RANDOM)
+
+@allow(primitive_api) # reason: raw mmap pointer/length ABI boundary for MADV_WILLNEED
+pub fn sosix_file_map_advise_willneed(addr: i64, size: i64) -> bool:
+    """Hint imminent read-ahead over a live mapping (`MADV_WILLNEED`)."""
+    sosix_file_map_advise(addr, size, SOSIX_FILE_MAP_ADVICE_WILLNEED)
+
+@allow(primitive_api) # reason: raw mmap pointer/length ABI boundary for MADV_DONTNEED
+pub fn sosix_file_map_advise_dontneed(addr: i64, size: i64) -> bool:
+    """Release pages backing a live mapping (`MADV_DONTNEED`)."""
+    sosix_file_map_advise(addr, size, SOSIX_FILE_MAP_ADVICE_DONTNEED)
 
 pub fn sosix_file_map_prefetch(path: text, size: i64, offset: i64) -> bool:
     """CACHING: warm the host page cache for a file region; true on success.
@@ -61,12 +101,15 @@ pub fn sosix_file_map_prefetch(path: text, size: i64, offset: i64) -> bool:
     val addr = sosix_file_map(path, size, offset, true)
     if addr <= 0:
         return false
-    val advised = file_madvise_raw(addr, size, SOSIX_FILE_MAP_ADVICE_WILLNEED)
+    val advised = rt_madvise_raw(addr, size, SOSIX_FILE_MAP_ADVICE_WILLNEED) == 0
     val released = file_munmap_raw(addr, size)
     advised and released
 
-export SOSIX_FILE_MAP_ADVICE_WILLNEED
+export SOSIX_FILE_MAP_ADVICE_NORMAL, SOSIX_FILE_MAP_ADVICE_RANDOM
+export SOSIX_FILE_MAP_ADVICE_SEQUENTIAL, SOSIX_FILE_MAP_ADVICE_WILLNEED, SOSIX_FILE_MAP_ADVICE_DONTNEED
 export sosix_file_map, sosix_file_unmap, sosix_file_map_prefetch
+export sosix_file_map_advise, sosix_file_map_advise_sequential
+export sosix_file_map_advise_random, sosix_file_map_advise_willneed, sosix_file_map_advise_dontneed
 
 # ---------------------------------------------------------------------------
 # Mapped WRITER (size known up front): create a temp file of exactly `size`
@@ -112,11 +155,22 @@ pub fn sosix_mapped_writer_put_i64(w: SosixMappedWriter, off: i64, value: i64) -
     true
 
 pub fn sosix_mapped_writer_put_bytes(w: SosixMappedWriter, off: i64, data: [u8]) -> bool:
-    """Bounds-checked copy of `data` into the mapped view at `off`."""
+    """Bounds-checked copy of `data` into the mapped view at `off` using 8-byte word stores."""
     val n = data.len() as i64
     if w.addr <= 0 or off < 0 or off + n > w.size:
         return false
     var i: i64 = 0
+    while i + 8 <= n:
+        val word: i64 = (data[i] as i64)
+            | ((data[i + 1] as i64) << 8)
+            | ((data[i + 2] as i64) << 16)
+            | ((data[i + 3] as i64) << 24)
+            | ((data[i + 4] as i64) << 32)
+            | ((data[i + 5] as i64) << 40)
+            | ((data[i + 6] as i64) << 48)
+            | ((data[i + 7] as i64) << 56)
+        rt_ptr_write_i64(w.addr, off + i, word)
+        i = i + 8
     while i < n:
         rt_ptr_write_u8(w.addr, off + i, data[i] as i64)
         i = i + 1

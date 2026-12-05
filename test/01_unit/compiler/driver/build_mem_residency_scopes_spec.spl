@@ -1,0 +1,99 @@
+# Purpose and audience: unit specs verifying build-memory residency & transient scope fixes.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl 0%
+# @cover src/compiler/80.driver/driver_hir_cache.spl 0%
+# @cover src/compiler/80.driver/driver_aot_native_output.spl 0%
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_key,
+    hir_cache_interface_only_bodies_dropped_v1,
+    hir_cache_note_interface_only_bodies_dropped_v1}
+
+describe "HIR cache stage4 streaming key & residency drop counters":
+    it "folds SIMPLE_STAGE4_STREAMING_SURFACES into hir_cache_key when set":
+        val saved_stage4 = env_get("SIMPLE_STAGE4_STREAMING_SURFACES")
+        val target_path = "src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl"
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+        val key_unset = hir_cache_key(target_path, "closure_digest_abc", false, "", "x86_64-unknown-linux-gnu")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "1")
+        val key_stage4 = hir_cache_key(target_path, "closure_digest_abc", false, "", "x86_64-unknown-linux-gnu")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", saved_stage4)
+        expect(key_unset != "").to_equal(true)
+        expect(key_stage4 != "").to_equal(true)
+        expect(key_unset != key_stage4).to_equal(true)
+
+    it "notes dropped bodies from cache-miss interface-only projection":
+        val before = hir_cache_interface_only_bodies_dropped_v1()
+        hir_cache_note_interface_only_bodies_dropped_v1(0)
+        hir_cache_note_interface_only_bodies_dropped_v1(-1)
+        expect(hir_cache_interface_only_bodies_dropped_v1()).to_equal(before)
+        hir_cache_note_interface_only_bodies_dropped_v1(5)
+        expect(hir_cache_interface_only_bodies_dropped_v1()).to_equal(before + 5)
+
+describe "streaming cache-miss interface-only & loop auxiliary scope contracts":
+    it "stores cache, binds representation, and strips ordinary bodies BEFORE promoting HIR on cache miss":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val fn_start = src.index_of("me lower_streaming_surface_source(")
+        val fn_end = src.index_of("me lower_and_check_streaming_surfaces_impl(", fn_start)
+        expect(fn_start).to_be_greater_than(0)
+        expect(fn_end).to_be_greater_than(fn_start)
+        val body = src.substring(fn_start, fn_end)
+        val store_idx = body.index_of("hir_cache_store_encoded_in_owned_scope(")
+        val rep_idx = body.index_of("collect_module_representation_receipt_v1(", store_idx)
+        val strip_idx = body.index_of("hir_module_interface_only_v1(hir_module, ", rep_idx)
+        val promote_idx = body.index_of("if not rt_transient_heap_promote(hir_module):", strip_idx)
+        expect(store_idx).to_be_greater_than(0)
+        expect(rep_idx).to_be_greater_than(store_idx)
+        expect(strip_idx).to_be_greater_than(rep_idx)
+        expect(promote_idx).to_be_greater_than(strip_idx)
+
+    it "checks both FILE_WORKER_INTERFACE_HIR and MIR_SHARD_INTERFACE_HIR on retained route":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val ret_start = src.index_of("val retained_residency_flag = file_worker_unit_interface_hir_flag_v1(")
+        expect(ret_start).to_be_greater_than(0)
+        val ret_slice = src.substring(ret_start, ret_start + 260)
+        expect(ret_slice).to_contain("FILE_WORKER_INTERFACE_HIR_ENV_V1")
+        expect(ret_slice).to_contain("MIR_SHARD_INTERFACE_HIR_ENV_V1")
+        expect(ret_slice).to_contain("mir_shard_hir_residency_retained_route_line_v1")
+
+    it "wraps streaming representation bind/receipt and layout projection in loop auxiliary transient scopes":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(src).to_contain("fn driver_streaming_representation_bind_scoped_v1(")
+        expect(src).to_contain("fn driver_streaming_representation_receipt_scoped_v1(")
+        expect(src).to_contain("fn driver_streaming_layout_projection_v1(")
+        val stream_start = src.index_of("me lower_and_check_streaming_surfaces_impl(")
+        val stream_end = src.index_of("me lower_and_check_retained_owner_impl(", stream_start)
+        val stream_body = src.substring(stream_start, stream_end)
+        expect(stream_body).to_contain("driver_streaming_representation_bind_scoped_v1(")
+        expect(stream_body).to_contain("driver_streaming_representation_receipt_scoped_v1(")
+        expect(stream_body).to_contain("driver_streaming_layout_projection_v1(")
+        expect(stream_body).to_contain("mir_shard_hir_residency_note_v1(")
+        expect(stream_body).to_contain("hir_cache_note_interface_only_bodies_dropped_v1(")
+
+describe "root HIR cache & native output transient scope contracts":
+    it "wraps _hir_cache_thir_source_digest in a transient scope":
+        val src = file_read("src/compiler/80.driver/driver_hir_cache.spl")
+        val fn_start = src.index_of("fn _hir_cache_thir_source_digest(")
+        val fn_end = src.index_of("fn _hir_cache_key_target_part(", fn_start)
+        expect(fn_start).to_be_greater_than(0)
+        expect(fn_end).to_be_greater_than(fn_start)
+        val body = src.substring(fn_start, fn_end)
+        expect(body).to_contain("transient_scope_begin()")
+        expect(body).to_contain("transient_promote(digest)")
+        expect(body).to_contain("transient_scope_end()")
+
+    it "wraps native shadow witness extraction in a transient scope and evicts objectless MIR entries":
+        val src = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        val w_start = src.index_of("fn driver_native_shadow_witness_with_mir_identity_v1(")
+        val w_end = src.index_of("fn driver_native_shadow_witness_v1(", w_start)
+        expect(w_start).to_be_greater_than(0)
+        expect(w_end).to_be_greater_than(w_start)
+        val w_body = src.substring(w_start, w_end)
+        expect(w_body).to_contain("transient_scope_begin()")
+        expect(w_body).to_contain("transient_promote(witness_text)")
+        expect(w_body).to_contain("transient_promote(reason_text)")
+        expect(w_body).to_contain("transient_scope_end()")
+        expect(src).to_contain("if low_memory:\n                    cache_hit_evict_names = cache_hit_evict_names.push(name)")

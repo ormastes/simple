@@ -4,8 +4,7 @@
 # Manages worker pool, stdout/stderr capture via temp files, and result collection.
 
 use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill, process_is_running}
-use std.nogc_sync_mut.io.process_ops.{shell_int}
-use std.nogc_sync_mut.io.file_shell.{shell_output}
+use std.nogc_sync_mut.io.process_ops.{shell_int, shell_output_default}
 use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_exists}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
@@ -13,7 +12,8 @@ use std.test_runner.test_runner_types.{TestFileResult, TestOptions}
 use std.test_runner.test_runner_execute.{find_simple_binary, build_child_args, make_result_from_output}
 use std.test_runner.test_runner_fork.{run_test_file_fork}
 use std.test_runner.runner_lifecycle.{spawn_tracked_process, untrack_process}
-use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_wait_until_ready}
+use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
 extern fn rt_thread_sleep(millis: i64)
 
@@ -29,11 +29,13 @@ struct AsyncTestRun:
     stderr_file: text
     timeout_ms: i64
 
-val _WAIT_POLL_INITIAL_MS = 10
-val _WAIT_POLL_MEDIUM_MS = 50
-val _WAIT_POLL_MAX_MS = 100
-val _WAIT_POLL_MAX_ITERATIONS = 6000
+val _WAIT_POLL_INITIAL_MS = 1
+val _WAIT_POLL_MEDIUM_MS = 5
+val _WAIT_POLL_MAX_MS = 25
+val _WAIT_POLL_MAX_ITERATIONS = 24000
 var _async_temp_seq: i64 = 0
+var _reaped_exit_pids: [i64] = []
+var _reaped_exit_codes: [i64] = []
 
 # ============================================================================
 # Temp File Management
@@ -43,10 +45,10 @@ fn _get_temp_dir() -> text:
     """Get platform-appropriate temp directory"""
     val os = _detect_os()
     if os == "windows":
-        val temp_env = shell_output("echo %TEMP%", "")
+        val temp_env = shell_output_default("echo %TEMP%", "")
         if temp_env != "" and temp_env.trim() != "%TEMP%":
             return temp_env.trim()
-        return "C:\\Temp"
+        return "C:/Temp"
     "/tmp"
 
 fn create_temp_files(file_path: text) -> (text, text):
@@ -100,18 +102,58 @@ fn cleanup_temp_files(stdout_file: text, stderr_file: text):
 
 fn _wait_poll_sleep_ms(poll_iteration: i64) -> i64:
     """Adaptive backoff for process polling."""
-    if poll_iteration >= 50:
+    if poll_iteration >= 30:
         return _WAIT_POLL_MAX_MS
     if poll_iteration >= 10:
+        return 10
+    if poll_iteration >= 3:
         return _WAIT_POLL_MEDIUM_MS
+    if poll_iteration >= 1:
+        return 2
     _WAIT_POLL_INITIAL_MS
+
+fn _poll_run_nonblocking(pid: i64) -> i64:
+    """Poll without losing exit status: process_wait(pid, 1) caches non-running exit codes."""
+    if pid <= 0:
+        return -1
+    var idx = 0
+    while idx < _reaped_exit_pids.len():
+        if _reaped_exit_pids[idx] == pid:
+            return _reaped_exit_codes[idx]
+        idx = idx + 1
+    var code = process_wait(pid, 1)
+    if code > 2147483647:
+        code = code - 4294967296
+    if code != -2:
+        _reaped_exit_pids.push(pid)
+        _reaped_exit_codes.push(code)
+    code
+
+fn _take_reaped_exit(pid: i64) -> i64:
+    var idx = 0
+    while idx < _reaped_exit_pids.len():
+        if _reaped_exit_pids[idx] == pid:
+            val code = _reaped_exit_codes[idx]
+            var next_pids: [i64] = []
+            var next_codes: [i64] = []
+            var j = 0
+            while j < _reaped_exit_pids.len():
+                if j != idx:
+                    next_pids.push(_reaped_exit_pids[j])
+                    next_codes.push(_reaped_exit_codes[j])
+                j = j + 1
+            _reaped_exit_pids = next_pids
+            _reaped_exit_codes = next_codes
+            return code
+        idx = idx + 1
+    -2
 
 fn _find_completed_run(runs: [AsyncTestRun]) -> i64:
     """Return the first run whose process has exited, or -1 if none have."""
     var idx = 0
     while idx < runs.len():
         val run = runs[idx]
-        if run.pid <= 0 or not process_is_running(run.pid):
+        if run.pid <= 0 or _poll_run_nonblocking(run.pid) != -2:
             return idx
         idx = idx + 1
     -1
@@ -165,25 +207,13 @@ fn spawn_async_test(file_path: text, options: TestOptions) -> AsyncTestRun:
 # Result Collection
 # ============================================================================
 
-fn collect_async_result(run: AsyncTestRun) -> TestFileResult:
-    """
-    Wait for async test to complete and collect results.
-
-    Args:
-        run: AsyncTestRun tracking structure
-
-    Returns: TestFileResult
-    """
-    # Wait for process to complete (with timeout)
-    val exit_code = if run.pid > 0: process_wait(run.pid, run.timeout_ms) else: -1
-    # Unregister from tracker now that the process has been reaped
+fn _build_collected_result(run: AsyncTestRun, exit_code: i64) -> TestFileResult:
     if run.pid > 0:
         untrack_process(run.pid)
 
     val end_time = time_now_unix_micros()
     val duration_ms = (end_time - run.start_time) / 1000
 
-    # Read stdout/stderr from temp files
     var stdout = ""
     var stderr = ""
 
@@ -193,10 +223,8 @@ fn collect_async_result(run: AsyncTestRun) -> TestFileResult:
     if file_exists(run.stderr_file):
         stderr = file_read(run.stderr_file)
 
-    # Cleanup temp files
     cleanup_temp_files(stdout_file: run.stdout_file, stderr_file: run.stderr_file)
 
-    # Build result using same logic as sync execution
     make_result_from_output(
         run.file_path,
         stdout,
@@ -205,6 +233,40 @@ fn collect_async_result(run: AsyncTestRun) -> TestFileResult:
         duration_ms,
         run.timeout_ms / 1000
     )
+
+fn collect_async_result(run: AsyncTestRun) -> TestFileResult:
+    """
+    Wait for async test to complete and collect results.
+
+    Args:
+        run: AsyncTestRun tracking structure
+
+    Returns: TestFileResult
+    """
+    val cached = if run.pid > 0: _take_reaped_exit(run.pid) else: -1
+    var exit_code = cached
+    if cached == -2:
+        exit_code = if run.pid > 0: process_wait(run.pid, run.timeout_ms) else: -1
+        if exit_code > 2147483647:
+            exit_code = exit_code - 4294967296
+    _build_collected_result(run, exit_code)
+
+fn _collect_expired_runs(expired: [AsyncTestRun]) -> [TestFileResult]:
+    """Signal all expired runs concurrently, then reap with a bounded post-kill wait."""
+    for run in expired:
+        if run.pid > 0:
+            val _ = _take_reaped_exit(run.pid)
+            process_kill(run.pid)
+    var out: [TestFileResult] = []
+    for run in expired:
+        var exit_code = -1
+        if run.pid > 0:
+            val waited = process_wait(run.pid, 5000)
+            exit_code = if waited == -2: -1 else: waited
+            if exit_code > 2147483647:
+                exit_code = exit_code - 4294967296
+        out.push(_build_collected_result(run, exit_code))
+    out
 
 # ============================================================================
 # Fork-based Test Execution (for parallel + fork mode)
@@ -222,20 +284,25 @@ fn spawn_fork_test(file_path: text, options: TestOptions) -> TestFileResult:
 
 fn wait_for_any_process(runs: [AsyncTestRun]) -> i64:
     """
-    Wait for any process to complete (polling-based).
+    Wait for any process to complete (polling-based), bounded by run timeouts.
 
     Args:
         runs: List of active AsyncTestRun structures
 
     Returns: Index of completed run, or -1 if timeout
-
-    NOTE: Uses polling (100ms interval) since rt_process_wait_any doesn't exist
     """
+    if runs.len() == 0:
+        return -1
     var poll_iteration = 0
     while poll_iteration < _WAIT_POLL_MAX_ITERATIONS:
         val completed_idx = _find_completed_run(runs)
         if completed_idx >= 0:
             return completed_idx
+
+        val now_us = time_now_unix_micros()
+        for run in runs:
+            if run.timeout_ms > 0 and (now_us - run.start_time) / 1000 >= run.timeout_ms:
+                return -1
 
         rt_thread_sleep(_wait_poll_sleep_ms(poll_iteration))
         poll_iteration = poll_iteration + 1
@@ -264,64 +331,46 @@ fn run_tests_parallel(
     var results: [TestFileResult] = []
     var active_runs: [AsyncTestRun] = []
     var next_file_idx = 0
+    val resolved_max = if max_workers > 0: max_workers else: get_cpu_count()
 
     while next_file_idx < files.len() or active_runs.len() > 0:
-        # Spawn new tests up to max_workers
-        while active_runs.len() < max_workers and next_file_idx < files.len():
+        # Spawn new tests up to resolved_max
+        while active_runs.len() < resolved_max and next_file_idx < files.len():
             val file_path = files[next_file_idx]
-
-            # Spawn async test
             val run = spawn_async_test(file_path, options)
             active_runs.push(run)
-
             next_file_idx = next_file_idx + 1
 
-        # Wait for any process to complete
         if active_runs.len() > 0:
             val completed_idx = wait_for_any_process(active_runs)
+            val now_us = time_now_unix_micros()
+            var remaining_runs: [AsyncTestRun] = []
+            var expired_runs: [AsyncTestRun] = []
 
-            if completed_idx >= 0:
-                # Collect result
-                val run = active_runs[completed_idx]
-                val result = collect_async_result(run)
-                results.push(result)
-
-                # Remove from active runs
-                var new_runs: [AsyncTestRun] = []
-                var idx = 0
-                while idx < active_runs.len():
-                    if idx != completed_idx:
-                        new_runs.push(active_runs[idx])
-                    idx = idx + 1
-                active_runs = new_runs
-            else:
-                # Poll timeout: terminate expired or stalled runs so active_runs
-                # cannot spin forever with completed_idx == -1.
-                val now_us = time_now_unix_micros()
-                var remaining_runs: [AsyncTestRun] = []
-                for run in active_runs:
-                    val elapsed_ms = (now_us - run.start_time) / 1000
-                    if run.pid <= 0 or not process_is_running(run.pid) or elapsed_ms >= run.timeout_ms:
-                        if run.pid > 0 and process_is_running(run.pid):
-                            process_kill(run.pid)
-                        val result = collect_async_result(run)
-                        results.push(result)
-                    else:
-                        remaining_runs.push(run)
-                if remaining_runs.len() == active_runs.len():
-                    val victim = active_runs[0]
-                    if victim.pid > 0:
-                        process_kill(victim.pid)
-                    val victim_result = collect_async_result(victim)
-                    results.push(victim_result)
-                    var trimmed: [AsyncTestRun] = []
-                    var idx = 1
-                    while idx < active_runs.len():
-                        trimmed.push(active_runs[idx])
-                        idx = idx + 1
-                    active_runs = trimmed
+            for run in active_runs:
+                if run.pid <= 0 or _poll_run_nonblocking(run.pid) != -2:
+                    results.push(collect_async_result(run))
+                elif run.timeout_ms > 0 and (now_us - run.start_time) / 1000 >= run.timeout_ms:
+                    expired_runs.push(run)
                 else:
-                    active_runs = remaining_runs
+                    remaining_runs.push(run)
+
+            if expired_runs.len() > 0:
+                for expired_result in _collect_expired_runs(expired_runs):
+                    results.push(expired_result)
+
+            if completed_idx < 0 and remaining_runs.len() == active_runs.len() and remaining_runs.len() > 0:
+                val victim = remaining_runs[0]
+                for victim_res in _collect_expired_runs([victim]):
+                    results.push(victim_res)
+                var trimmed: [AsyncTestRun] = []
+                var idx = 1
+                while idx < remaining_runs.len():
+                    trimmed.push(remaining_runs[idx])
+                    idx = idx + 1
+                active_runs = trimmed
+            else:
+                active_runs = remaining_runs
 
     results
 
@@ -356,47 +405,71 @@ fn run_tests_parallel_with_monitoring(
     # Subprocess parallelism with N workers is faster than sequential fork
     # even with the per-test startup overhead.
 
-    # Create resource governor (default 75%, overridable via options)
-    val gov = governor_create(options.resource_limit_pct)
+    if files.len() == 0:
+        return []
+    var gov = governor_create(options.resource_limit_pct)
+    var resolved_max_workers = max_workers
+    if resolved_max_workers <= 0:
+        resolved_max_workers = governor_effective_max_workers(gov, 0,
+            options.cpu_threshold, options.mem_threshold, 1, 512)
+    if resolved_max_workers < 1:
+        resolved_max_workers = 1
+    gov.max_cpu_cores = resolved_max_workers
+    var dynamic_max_workers = resolved_max_workers
+    var gov_next_probe_us: i64 = 0
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     while next_file_idx < files.len() or active_runs.len() > 0:
-        # Spawn new tests (respecting both max_workers and resource governor)
-        while active_runs.len() < max_workers and next_file_idx < files.len():
-            # Check resource governor before spawning
-            if not governor_can_spawn(gov, active_runs.len()):
-                governor_wait_until_ready(gov, active_runs.len())
+        var spawned_in_pass = false
+        val probe_now_us = time_now_unix_micros()
+        if probe_now_us >= gov_next_probe_us and next_file_idx < files.len():
+            dynamic_max_workers = governor_effective_max_workers(gov, resolved_max_workers,
+                options.cpu_threshold, options.mem_threshold, 1, 512)
+            if dynamic_max_workers < 1:
+                dynamic_max_workers = 1
+            gov.max_cpu_cores = dynamic_max_workers
+            gov_next_probe_us = probe_now_us + 2000000
+        # Spawn new tests (respecting dynamic_max_workers and resource governor)
+        while active_runs.len() < dynamic_max_workers and next_file_idx < files.len():
+            # Never starve the very first worker (active_runs.len() == 0); break
+            # instead of blocking when active workers exist so finished runs
+            # can be reaped and release CPU/memory immediately.
+            if active_runs.len() > 0 and not governor_can_spawn(gov, active_runs.len()):
+                break
 
             val file_path = files[next_file_idx]
             val run = spawn_async_test(file_path, options)
             active_runs.push(run)
             next_file_idx = next_file_idx + 1
+            spawned_in_pass = true
 
-        # Check for timeouts and completions
+        # Check for completions first, then timeouts
         var new_runs: [AsyncTestRun] = []
+        var expired_runs: [AsyncTestRun] = []
         val current_time = time_now_unix_micros()
         var had_completion = false
 
         for run in active_runs:
-            val elapsed_ms = (current_time - run.start_time) / 1000
-
-            if elapsed_ms > run.timeout_ms:
-                if run.pid > 0:
-                    process_kill(run.pid)
-                val result = collect_async_result(run)
-                results.push(result)
-                had_completion = true
-            elif run.pid <= 0 or not process_is_running(run.pid):
+            if run.pid <= 0 or _poll_run_nonblocking(run.pid) != -2:
                 val result = collect_async_result(run)
                 results.push(result)
                 had_completion = true
             else:
-                new_runs.push(run)
+                val elapsed_ms = (current_time - run.start_time) / 1000
+                if run.timeout_ms > 0 and elapsed_ms > run.timeout_ms:
+                    expired_runs.push(run)
+                    had_completion = true
+                else:
+                    new_runs.push(run)
+
+        if expired_runs.len() > 0:
+            for expired_result in _collect_expired_runs(expired_runs):
+                results.push(expired_result)
 
         active_runs = new_runs
 
-        # Only sleep after a full pass with no completion.
-        if had_completion:
+        # Only sleep after a full pass with no completion or new spawn.
+        if had_completion or spawned_in_pass:
             poll_iteration = 0
         else:
             rt_thread_sleep(_wait_poll_sleep_ms(poll_iteration))
@@ -410,17 +483,20 @@ fn run_tests_parallel_with_monitoring(
 
 fn get_cpu_count() -> i64:
     """
-    Detect number of CPU cores on Linux, macOS, FreeBSD, and Windows.
+    Detect number of effective CPU cores respecting Linux cgroup cpu.max quota.
 
     Returns: CPU count, or 4 if detection fails
     """
+    val cap = host_capacity_probe_v1()
+    if cap.cpus > 0:
+        return host_capacity_effective_cpus_v1(cap)
     val os = _detect_os()
     if os == "windows":
         # Windows: use NUMBER_OF_PROCESSORS env var or wmic
         val env_count = shell_int("echo %NUMBER_OF_PROCESSORS%", 0)
         if env_count > 0:
             return env_count
-        val wmic_out = shell_output("wmic cpu get NumberOfLogicalProcessors", "")
+        val wmic_out = shell_output_default("wmic cpu get NumberOfLogicalProcessors", "")
         if wmic_out != "":
             val lines = wmic_out.split("\n")
             if lines.len() >= 2:
@@ -437,7 +513,7 @@ fn get_cpu_count() -> i64:
 
 fn _detect_os() -> text:
     """Detect current OS for platform-specific logic"""
-    val uname = shell_output("uname -s 2>/dev/null", "")
+    val uname = shell_output_default("uname -s 2>/dev/null", "")
     if uname == "":
         return "windows"
     val trimmed = uname.trim()

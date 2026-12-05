@@ -22,6 +22,8 @@ use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_n
 use compiler.loader.module_loader.{lazymoduleloader_with_defaults, moduleloader_apply_relocations, moduleloader_pin_hot_swap_image, moduleloader_hot_swap_read_begin}
 use compiler.loader.hot_swap_pin.{hot_swap_read_end}
 use compiler.loader.smf_group_batch_load.{native_group_batch_host, native_group_batch_preflight, native_group_batch_identity_slot}
+use compiler.backend.linker.smf_enums.{Platform}
+use std.platform.{get_host_arch}
 
 fn ia_identity() -> UnitIdentity:
     UnitIdentity(
@@ -32,7 +34,7 @@ fn ia_identity() -> UnitIdentity:
         capabilities: ["io"])
 
 fn ia_image(id: UnitIdentity, code: u8) -> [u8]:
-    var opts = SmfBuildOptions.create(Target.host())
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
     opts.unit_identity_bytes = unit_identity_encode(id).bytes()
     generate_smf_with_options([code, 0xC3], opts)
 
@@ -48,7 +50,7 @@ describe "RB-LOAD-02: lazy path accepts identity-carrying SMF":
         val path = "build/test_tmp/hs_accept_id.smf"
         val v0 = ia_image(ia_identity(), 0x90)
         expect(write_fixture(path, v0)).to_equal(true)
-        val host = native_group_batch_host().unwrap()
+        val host = Platform.Linux
         val image = native_group_batch_preflight(path, host)
         if image.is_err():
             expect(image.unwrap_err()).to_equal("")
@@ -61,8 +63,8 @@ describe "RB-LOAD-02: lazy path accepts identity-carrying SMF":
 
     it "a legacy image without an identity record is accepted and not pinned":
         val path = "build/test_tmp/hs_accept_legacy.smf"
-        expect(write_fixture(path, generate_smf_with_options([0x90, 0xC3], SmfBuildOptions.create(Target.host())))).to_equal(true)
-        val image = native_group_batch_preflight(path, native_group_batch_host().unwrap())
+        expect(write_fixture(path, generate_smf_with_options([0x90, 0xC3], SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())))).to_equal(true)
+        val image = native_group_batch_preflight(path, Platform.Linux)
         expect(image.is_ok()).to_equal(true)
         expect(native_group_batch_identity_slot(image.unwrap()).unwrap().?).to_equal(false)
         file_delete(path)
@@ -88,3 +90,11 @@ describe "RB-LOAD-02: lazy path accepts identity-carrying SMF":
         if r.is_err():
             expect(r.unwrap_err()).to_equal("")
         expect(r.is_ok()).to_equal(true)
+
+    it "native_group_batch_host fails closed on non-x86_64 hosts":
+        val host_res = native_group_batch_host()
+        if get_host_arch() != "x86_64":
+            expect(host_res.is_err()).to_equal(true)
+            expect(host_res.unwrap_err().contains("requires a proven x86_64 host")).to_equal(true)
+        else:
+            expect(host_res.is_ok()).to_equal(true)

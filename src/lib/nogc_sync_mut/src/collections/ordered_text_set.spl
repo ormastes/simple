@@ -116,35 +116,45 @@ class OrderedTextSet:
             return self.rotate_left(idx)
         idx
 
-    me allocate_node(key: text, value: text) -> i64:
+    me ensure_values_storage():
+        val target = self.node_keys.len()
+        while self.node_values.len() < target:
+            self.node_values.push("")
+
+    me allocate_node(key: text, value: text, track_value: bool) -> i64:
         val packed = _ots_pack_meta(-1, -1, 1)
+        if track_value and self.node_values.len() < self.node_keys.len():
+            self.ensure_values_storage()
+        val has_values = self.node_values.len() == self.node_keys.len() and (self.node_values.len() > 0 or track_value)
         if self.free_nodes.len() > 0:
             val idx = self.free_nodes[self.free_nodes.len() - 1]
             self.free_nodes.pop()
             self.node_keys[idx] = key
-            self.node_values[idx] = value
+            if has_values:
+                self.node_values[idx] = value
             self.node_meta[idx] = packed
             return idx
         val idx = self.node_meta.len()
         if idx >= OTS_CHILD_MASK:
             panic("OrderedTextSet exceeded maximum 28-bit node capacity")
         self.node_keys.push(key)
-        self.node_values.push(value)
+        if has_values:
+            self.node_values.push(value)
         self.node_meta.push(packed)
         idx
 
-    me insert_at(idx: i64, key: text, value: text) -> i64:
+    me insert_at(idx: i64, key: text, value: text, track_value: bool) -> i64:
         if idx < 0:
-            return self.allocate_node(key, value)
+            return self.allocate_node(key, value, track_value)
         val cur_key = self.node_keys[idx]
         if key < cur_key:
             val cur_left = _ots_meta_left(self.node_meta[idx])
-            val new_left = self.insert_at(cur_left, key, value)
+            val new_left = self.insert_at(cur_left, key, value, track_value)
             val cur_m = self.node_meta[idx]
             self.node_meta[idx] = _ots_pack_meta(new_left, _ots_meta_right(cur_m), _ots_meta_height(cur_m))
         else:
             val cur_right = _ots_meta_right(self.node_meta[idx])
-            val new_right = self.insert_at(cur_right, key, value)
+            val new_right = self.insert_at(cur_right, key, value, track_value)
             val cur_m = self.node_meta[idx]
             self.node_meta[idx] = _ots_pack_meta(_ots_meta_left(cur_m), new_right, _ots_meta_height(cur_m))
         self.rebalance(idx)
@@ -163,14 +173,18 @@ class OrderedTextSet:
         false
 
     me insert(key: text) -> bool:
-        """Return false for an existing key; preserve sorted set semantics."""
-        self.insert_with_value(key, "")
+        """Return false for an existing key; preserve sorted set semantics without allocating dummy value slots."""
+        if self.contains_key(key):
+            return false
+        self.root = self.insert_at(self.root, key, "", false)
+        self.count = self.count + 1
+        true
 
     me insert_with_value(key: text, value: text) -> bool:
         """Insert one key with a payload; preserve the old value if it exists."""
         if self.contains_key(key):
             return false
-        self.root = self.insert_at(self.root, key, value)
+        self.root = self.insert_at(self.root, key, value, true)
         self.count = self.count + 1
         true
 
@@ -180,6 +194,7 @@ class OrderedTextSet:
         while idx >= 0:
             val cur_key = self.node_keys[idx]
             if key == cur_key:
+                self.ensure_values_storage()
                 self.node_keys[idx] = key
                 self.node_values[idx] = value
                 return false
@@ -188,7 +203,7 @@ class OrderedTextSet:
                 idx = _ots_meta_left(meta)
             else:
                 idx = _ots_meta_right(meta)
-        self.root = self.insert_at(self.root, key, value)
+        self.root = self.insert_at(self.root, key, value, true)
         self.count = self.count + 1
         true
 
@@ -197,7 +212,8 @@ class OrderedTextSet:
         while idx >= 0:
             val cur_key = self.node_keys[idx]
             if key == cur_key:
-                return Some(self.node_values[idx])
+                val v = if idx < self.node_values.len(): self.node_values[idx] else: ""
+                return Some(v)
             val meta = self.node_meta[idx]
             if key < cur_key:
                 idx = _ots_meta_left(meta)
@@ -231,16 +247,18 @@ class OrderedTextSet:
         if l < 0 or r < 0:
             val child = if l >= 0: l else: r
             self.node_keys[idx] = ""
-            self.node_values[idx] = ""
+            if idx < self.node_values.len():
+                self.node_values[idx] = ""
             self.node_meta[idx] = _ots_pack_meta(-1, -1, 0)
             self.free_nodes.push(idx)
             return child
         val succ_idx = self.min_index_at(r)
         val succ_key = self.node_keys[succ_idx]
-        val succ_val = self.node_values[succ_idx]
+        val succ_val = if succ_idx < self.node_values.len(): self.node_values[succ_idx] else: ""
         val new_r = self.remove_at(r, succ_key)
         self.node_keys[idx] = succ_key
-        self.node_values[idx] = succ_val
+        if idx < self.node_values.len():
+            self.node_values[idx] = succ_val
         val cur_m = self.node_meta[idx]
         self.node_meta[idx] = _ots_pack_meta(_ots_meta_left(cur_m), new_r, _ots_meta_height(cur_m))
         self.rebalance(idx)
@@ -250,6 +268,12 @@ class OrderedTextSet:
             return false
         self.root = self.remove_at(self.root, key)
         self.count = self.count - 1
+        if self.count == 0:
+            self.node_keys = []
+            self.node_values = []
+            self.node_meta = []
+            self.free_nodes = []
+            self.root = -1
         true
 
     fn keys() -> [text]:
@@ -278,7 +302,8 @@ class OrderedTextSet:
                 idx = _ots_meta_left(self.node_meta[idx])
             val next = stack[stack.len() - 1]
             stack.pop()
-            values.push(OrderedTextEntry(key: self.node_keys[next], value: self.node_values[next]))
+            val v = if next < self.node_values.len(): self.node_values[next] else: ""
+            values.push(OrderedTextEntry(key: self.node_keys[next], value: v))
             idx = _ots_meta_right(self.node_meta[next])
         values
 

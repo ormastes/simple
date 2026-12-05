@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::byte_kernels::{
     avx2_byte_find, avx2_byte_rfind, avx512_byte_find, avx512_byte_rfind, byte_split_ranges_for_tier, neon_byte_find,
@@ -34,6 +35,104 @@ thread_local! {
     static SESSION_HEAP: RefCell<Option<SessionHeap>> = const { RefCell::new(None) };
     /// Nodes the last `rt_transient_heap_adopt` visited (I2 pruning evidence).
     static SESSION_ADOPT_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Output buffer for `rt_interp_cstr`'s NUL-terminated copy of a runtime
+    /// string. Reused per thread so the C-ABI return stays borrowed (no leak
+    /// per call); the pointer is invalidated by the next `rt_interp_cstr`
+    /// call on the same thread, which every current consumer already honors
+    /// by reading the pointer immediately.
+    static INTERP_CSTR_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Number of active transient scopes/sessions owned by the current thread (0..=2).
+    static LOCAL_OPEN_OWNERS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Same-thread deferred untracks queued when `TRANSIENT_HEAP_SCOPE` was borrowed.
+    static HAS_PENDING_SCOPE_UNTRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_SCOPE_UNTRACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Same-thread deferred untracks queued when `SESSION_HEAP` was borrowed.
+    static HAS_PENDING_SESSION_UNTRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_SESSION_UNTRACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ForeignUntrackInbox {
+    has_pending: AtomicBool,
+    addrs: Mutex<Vec<usize>>,
+}
+
+impl ForeignUntrackInbox {
+    fn new() -> Self {
+        Self {
+            has_pending: AtomicBool::new(false),
+            addrs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, addr: usize) {
+        if let Ok(mut guard) = self.addrs.lock() {
+            guard.push(addr);
+            self.has_pending.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    fn drain(&self) -> Vec<usize> {
+        if !self.has_pending.load(AtomicOrdering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.addrs.lock() else {
+            return Vec::new();
+        };
+        self.has_pending.store(false, AtomicOrdering::Release);
+        std::mem::take(&mut *guard)
+    }
+}
+
+struct InboxRegistration {
+    tag: usize,
+}
+
+impl Drop for InboxRegistration {
+    fn drop(&mut self) {
+        unregister_foreign_untrack_inbox(self.tag);
+    }
+}
+
+static ACTIVE_SCOPE_OR_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_UNTRACK_INBOXES: OnceLock<Mutex<Vec<(std::thread::ThreadId, usize, Arc<ForeignUntrackInbox>)>>> =
+    OnceLock::new();
+static NEXT_INBOX_TAG: AtomicUsize = AtomicUsize::new(1);
+
+fn active_untrack_inboxes() -> &'static Mutex<Vec<(std::thread::ThreadId, usize, Arc<ForeignUntrackInbox>)>> {
+    ACTIVE_UNTRACK_INBOXES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_foreign_untrack_inbox(inbox: &Arc<ForeignUntrackInbox>) -> InboxRegistration {
+    let tag = NEXT_INBOX_TAG.fetch_add(1, AtomicOrdering::Relaxed);
+    let tid = std::thread::current().id();
+    if let Ok(mut guard) = active_untrack_inboxes().lock() {
+        guard.push((tid, tag, Arc::clone(inbox)));
+    }
+    ACTIVE_SCOPE_OR_SESSION_COUNT.fetch_add(1, AtomicOrdering::Release);
+    let _ = LOCAL_OPEN_OWNERS.try_with(|c| c.set(c.get().saturating_add(1)));
+    InboxRegistration { tag }
+}
+
+fn unregister_foreign_untrack_inbox(tag: usize) {
+    ACTIVE_SCOPE_OR_SESSION_COUNT.fetch_sub(1, AtomicOrdering::AcqRel);
+    let _ = LOCAL_OPEN_OWNERS.try_with(|c| c.set(c.get().saturating_sub(1)));
+    if let Ok(mut guard) = active_untrack_inboxes().lock() {
+        if let Some(pos) = guard.iter().position(|(_, t, _)| *t == tag) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
+fn enqueue_foreign_untrack(addr: usize) {
+    let tid = std::thread::current().id();
+    let Ok(guard) = active_untrack_inboxes().lock() else {
+        return;
+    };
+    for (owner_tid, _, inbox) in guard.iter() {
+        if *owner_tid != tid {
+            inbox.push(addr);
+        }
+    }
 }
 
 static SESSION_HEAP_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -47,10 +146,29 @@ struct SessionHeap {
     alloc_depth: i32,
     objects: Vec<RuntimeValue>,
     owned: super::heap::HeapPtrSet<usize>,
+    inbox: Arc<ForeignUntrackInbox>,
+    inbox_reg: Option<InboxRegistration>,
 }
 
 impl SessionHeap {
+    fn drain_pending(&mut self) {
+        if HAS_PENDING_SESSION_UNTRACK
+            .try_with(|f| f.replace(false))
+            .unwrap_or(false)
+        {
+            if let Ok(pending) = PENDING_SESSION_UNTRACK.try_with(|q| std::mem::take(&mut *q.borrow_mut())) {
+                for addr in pending {
+                    self.owned.remove(&addr);
+                }
+            }
+        }
+        for addr in self.inbox.drain() {
+            self.owned.remove(&addr);
+        }
+    }
+
     fn adopt(&mut self, value: RuntimeValue) {
+        self.drain_pending();
         if value.is_heap() && self.owned.insert(value.as_heap_ptr() as usize) {
             self.objects.push(value);
         }
@@ -88,9 +206,12 @@ pub fn session_adopt_visits_debug() -> u64 {
 pub fn session_heap_owns(value: RuntimeValue) -> bool {
     value.is_heap()
         && SESSION_HEAP.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|session| session.owned.contains(&(value.as_heap_ptr() as usize)))
+            let mut slot = slot.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return false;
+            };
+            session.drain_pending();
+            session.owned.contains(&(value.as_heap_ptr() as usize))
         })
 }
 
@@ -115,9 +236,27 @@ struct TransientHeapScope {
     /// per-promote `retain` (O(objects) per call -> O(N^2) for N promotes;
     /// doc/05_design/compiler/memory/build_session_memory_model_v1.md §6, BSM P0).
     promoted: super::heap::HeapPtrSet<u64>,
+    inbox: Arc<ForeignUntrackInbox>,
+    inbox_reg: Option<InboxRegistration>,
 }
 
 impl TransientHeapScope {
+    fn drain_pending(&mut self) {
+        if HAS_PENDING_SCOPE_UNTRACK
+            .try_with(|f| f.replace(false))
+            .unwrap_or(false)
+        {
+            if let Ok(pending) = PENDING_SCOPE_UNTRACK.try_with(|q| std::mem::take(&mut *q.borrow_mut())) {
+                for addr in pending {
+                    transient_untrack_in_scope(self, RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+                }
+            }
+        }
+        for addr in self.inbox.drain() {
+            transient_untrack_in_scope(self, RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+        }
+    }
+
     fn sync_index(&mut self) {
         while self.indexed < self.objects.len() {
             let object = self.objects[self.indexed];
@@ -132,6 +271,7 @@ impl TransientHeapScope {
     }
 
     fn owns_heap_ptr(&mut self, root_ptr: *mut super::heap::HeapHeader) -> bool {
+        self.drain_pending();
         self.sync_index();
         // A heap address has one canonical RuntimeValue representation (the
         // address plus TAG_HEAP). Duplicate tracking therefore does not make
@@ -153,6 +293,7 @@ impl TransientHeapScope {
         reachable: &super::heap::HeapPtrSet<u64>,
         mut released: Option<&mut Vec<RuntimeValue>>,
     ) {
+        self.drain_pending();
         self.sync_index();
         if self.index_ambiguous {
             // Deferred: rt_transient_array_scope_end filters once.
@@ -239,27 +380,49 @@ pub(crate) fn transient_untrack_freed_addr(addr: usize) {
 }
 
 /// Hot free path: one thread-local access per slot, inlined; the scope work
-/// runs out of line only when this thread has an open scope.
+/// runs out of line only when this thread has an open scope. Cross-thread frees
+/// and frees while a slot is borrowed are queued into the owner's inbox or
+/// same-thread pending list and drained before reuse/promotion/scope-end.
 #[inline]
 fn transient_untrack_freed(value: RuntimeValue) {
     let addr = value.as_heap_ptr() as usize;
-    let _ = SESSION_HEAP.try_with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
+    let _ = SESSION_HEAP.try_with(|slot| match slot.try_borrow_mut() {
+        Ok(mut slot) => {
             if let Some(session) = slot.as_mut() {
                 // `owned` is the membership truth; `rt_session_heap_end`
                 // frees only entries still in it.
                 session.owned.remove(&addr);
             }
         }
-    });
-    let _ = TRANSIENT_HEAP_SCOPE.try_with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return;
-        };
-        if let Some(scope) = slot.as_mut() {
-            transient_untrack_in_scope(scope, value);
+        Err(_) => {
+            let _ = PENDING_SESSION_UNTRACK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    q.push(addr);
+                    let _ = HAS_PENDING_SESSION_UNTRACK.try_with(|f| f.set(true));
+                }
+            });
         }
     });
+    let _ = TRANSIENT_HEAP_SCOPE.try_with(|slot| match slot.try_borrow_mut() {
+        Ok(mut slot) => {
+            if let Some(scope) = slot.as_mut() {
+                transient_untrack_in_scope(scope, value);
+            }
+        }
+        Err(_) => {
+            let _ = PENDING_SCOPE_UNTRACK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    q.push(addr);
+                    let _ = HAS_PENDING_SCOPE_UNTRACK.try_with(|f| f.set(true));
+                }
+            });
+        }
+    });
+    let global = ACTIVE_SCOPE_OR_SESSION_COUNT.load(AtomicOrdering::Acquire);
+    let local = LOCAL_OPEN_OWNERS.try_with(|c| c.get() as usize).unwrap_or(0);
+    if global > local {
+        enqueue_foreign_untrack(addr);
+    }
 }
 
 #[inline(never)]
@@ -304,11 +467,20 @@ pub fn transient_heap_scope_paused() -> bool {
     TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.paused))
 }
 
+/// A transient heap scope or a session heap exists on this thread, so a fresh
+/// heap object may be owned by it (`track_transient_heap`).
+pub(crate) fn transient_or_session_heap_live() -> bool {
+    TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().is_some()) || SESSION_HEAP.with(|slot| slot.borrow().is_some())
+}
+
 fn allocation_uses_session_v1(alloc_depth: i32, module_running: bool) -> bool {
     alloc_depth > 0 || !module_running
 }
 
 pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
+    // Both owners below grow under a `RefCell` borrow; the sandbox heap guard
+    // must not leave from inside that growth (it would stay borrowed).
+    let _hold = crate::sandbox_exit::hold_raise_if_armed();
     // A live session owns what a paused/absent module scope would have left
     // permanent, and everything inside rt_session_alloc_begin/end (I3).
     let to_session = SESSION_HEAP.with(|slot| {
@@ -330,6 +502,7 @@ pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
     TRANSIENT_HEAP_SCOPE.with(|slot| {
         if let Some(scope) = slot.borrow_mut().as_mut() {
             if !scope.paused {
+                scope.drain_pending();
                 scope.objects.push(value);
             }
         }
@@ -527,11 +700,32 @@ unsafe fn unpack_for_foreign_value(arr: *mut RuntimeArray, value: RuntimeValue) 
 /// The word a u64-packed array stores for `value`: integers (inline or
 /// heap-boxed wide) decode to their word; anything else keeps `as_int`.
 #[inline]
-unsafe fn packed_store_word(_arr: *mut RuntimeArray, value: RuntimeValue) -> u64 {
+unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 {
+    if (*arr).is_f64_packed() {
+        return f64_store_bits(value);
+    }
     if slot_is_int_like(value) {
         slot_word(value) as u64
     } else {
         value.as_int() as u64
+    }
+}
+
+/// The double a generic (type-erased) store may put into a packed `[f64]`
+/// array: `Some` for a float (heap-boxed or legacy inline), `None` for
+/// anything else, an integer included (no implicit int -> f64).
+#[inline]
+pub(crate) fn f64_store_value(value: RuntimeValue) -> Option<f64> {
+    value.is_float().then(|| value.as_float())
+}
+
+/// Raw bits a generic store writes into a packed `[f64]` array; a non-float
+/// value is a runtime type error and nothing is written.
+#[inline]
+fn f64_store_bits(value: RuntimeValue) -> u64 {
+    match f64_store_value(value) {
+        Some(d) => d.to_bits(),
+        None => typed_f64_store_type_trap(),
     }
 }
 
@@ -818,7 +1012,92 @@ fn sorted_text_bytes<'a>(value: RuntimeValue) -> Option<&'a [u8]> {
 }
 
 fn scalar_array_sort(values: &mut [RuntimeValue]) {
-    values.sort_by(rt_sorted_value_cmp);
+    if sorted_value_order_is_total(values) {
+        values.sort_by(rt_sorted_value_cmp);
+    } else {
+        stable_merge_sort(values, rt_sorted_value_cmp);
+    }
+}
+
+/// True when `rt_sorted_value_cmp` is a total order on `values`: all text,
+/// all integers, or all floats with no NaN. Then `sort_by` (faster, and as
+/// stable as the merge) cannot panic.
+fn sorted_value_order_is_total(values: &[RuntimeValue]) -> bool {
+    let kind = |value: &RuntimeValue| {
+        if value.is_int() || value.as_heap_u64().is_some() {
+            Some(0)
+        } else if value.is_float() {
+            (!value.as_float().is_nan()).then_some(1)
+        } else if sorted_text_bytes(*value).is_some() {
+            Some(2)
+        } else {
+            None
+        }
+    };
+    let Some(first) = values.first().map(kind) else {
+        return true;
+    };
+    first.is_some() && values.iter().all(|value| kind(value) == first)
+}
+
+/// Stable bottom-up merge sort, the twin of the C runtime's `rt_array_sorted`
+/// merge (`src/runtime/runtime_native.c`). `rt_sorted_value_cmp` is not a
+/// total order (NaN and values of different kinds compare equal), on purpose
+/// for C parity; `slice::sort_by` panics on such an order, and that panic at
+/// an `extern "C"` edge aborts the process. A merge only ever asks "is the
+/// right element smaller", so any comparator gives some permutation.
+fn stable_merge_sort<T: Copy>(values: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    let n = values.len();
+    if n < 2 {
+        return;
+    }
+    let mut scratch = values.to_vec();
+    let mut width = 1;
+    // `in_values`: the current run layout lives in `values`, else in `scratch`.
+    let mut in_values = true;
+    while width < n {
+        let (src, dst): (&[T], &mut [T]) = if in_values {
+            (&*values, &mut scratch[..])
+        } else {
+            (&scratch[..], &mut *values)
+        };
+        let mut left = 0;
+        while left < n {
+            let middle = (left + width).min(n);
+            let right = (middle + width).min(n);
+            let (mut i, mut j, mut out) = (left, middle, left);
+            while i < middle && j < right {
+                if cmp(&src[i], &src[j]) != Ordering::Greater {
+                    dst[out] = src[i];
+                    i += 1;
+                } else {
+                    dst[out] = src[j];
+                    j += 1;
+                }
+                out += 1;
+            }
+            dst[out..out + (middle - i)].copy_from_slice(&src[i..middle]);
+            out += middle - i;
+            dst[out..out + (right - j)].copy_from_slice(&src[j..right]);
+            left = right;
+        }
+        in_values = !in_values;
+        width *= 2;
+    }
+    if !in_values {
+        values.copy_from_slice(&scratch);
+    }
+}
+
+/// Sort for a thread running sandboxed code (`sandbox_exit::thread_armed`): the
+/// same order, with a deadline poll every `POLL_INTERVAL` comparisons. `cmp`
+/// must be a total order on `values` (`slice::sort_by` panics otherwise).
+fn sandbox_polled_sort<T>(values: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    let mut poller = crate::sandbox_exit::Poller::new();
+    values.sort_by(|a, b| {
+        poller.tick();
+        cmp(a, b)
+    });
 }
 
 /// Rust-lane twin of the C runtime's `rt_sorted_byte_cmp` static comparator
@@ -891,8 +1170,8 @@ impl RuntimeString {
 /// # Safety
 /// The caller must initialize the string data and hash.
 pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString> {
-    let size = std::mem::size_of::<RuntimeString>() + len as usize;
-    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+    let layout = crate::sandbox_exit::checked_layout(std::mem::size_of::<RuntimeString>().checked_add(len as usize), 8);
+    let size = layout.size();
     let ptr = std::alloc::alloc(layout) as *mut RuntimeString;
     if ptr.is_null() {
         return None;
@@ -1012,6 +1291,56 @@ impl RuntimeArray {
         self.header.gc_flags & gc_flags::U64_PACKED != 0
     }
 
+    /// True when `data` holds raw doubles (see `gc_flags::F64_PACKED`); such an
+    /// array also reports `is_u64_packed()`.
+    #[inline]
+    pub fn is_f64_packed(&self) -> bool {
+        self.header.gc_flags & gc_flags::F64_PACKED != 0
+    }
+
+    /// Word-packed integers: `is_u64_packed()` minus the packed `[f64]` lane.
+    #[inline]
+    pub fn is_int_word_packed(&self) -> bool {
+        self.header.gc_flags & (gc_flags::U64_PACKED | gc_flags::F64_PACKED) == gc_flags::U64_PACKED
+    }
+
+    /// Raw double `i` of a packed `[f64]` array (caller guarantees the flag
+    /// and `i < len`).
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    #[inline]
+    pub unsafe fn f64_at(&self, i: usize) -> f64 {
+        *(self.data as *const f64).add(i)
+    }
+
+    /// The raw doubles of a packed `[f64]` array, for allocation-free scans;
+    /// None for any other array.
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    unsafe fn packed_f64s(&self) -> Option<&[f64]> {
+        if !self.is_f64_packed() {
+            return None;
+        }
+        let len = self.len as usize;
+        Some(if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const f64, len) })
+    }
+
+    /// The elements as tagged values: borrowed for a tagged array, freshly
+    /// boxed floats for a packed `[f64]` one, so one scan serves both and
+    /// gives the boxed array's answer. Not for BYTES / integer-word arrays.
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    pub unsafe fn tagged_view(&self) -> std::borrow::Cow<'_, [RuntimeValue]> {
+        if self.is_f64_packed() {
+            std::borrow::Cow::Owned(self.elements().collect())
+        } else {
+            std::borrow::Cow::Borrowed(self.as_slice())
+        }
+    }
+
     /// True for a tagged array that a typed signed-word store packed in place
     /// (see `gc_flags::LAZY_WORDS`).
     #[inline]
@@ -1044,6 +1373,9 @@ impl RuntimeArray {
         if self.is_byte_packed() {
             return RuntimeValue::from_int(*(self.data as *const u8).add(i) as i64);
         }
+        if self.is_f64_packed() {
+            return RuntimeValue::from_float(self.f64_at(i));
+        }
         if self.is_u64_packed() {
             return RuntimeValue::from_int(*(self.data as *const u64).add(i) as i64);
         }
@@ -1072,10 +1404,12 @@ impl RuntimeArray {
             let bytes = if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const u8, len) };
             return Some(PackedWords::Bytes(bytes));
         }
-        if self.is_u64_packed() {
+        if self.is_int_word_packed() {
             let words = if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const u64, len) };
             return Some(PackedWords::Words(words));
         }
+        // A packed `[f64]` array is not an integer scan: callers go on to
+        // `tagged_view()`.
         None
     }
 
@@ -1319,7 +1653,7 @@ pub(crate) fn byte_array_write(value: RuntimeValue, bytes: &[u8]) -> bool {
         return false;
     };
     let array = unsafe { &mut *array };
-    if array.len > array.capacity || array.data.is_null() || bytes.len() > array.len as usize {
+    if array.len > array.capacity || array.data.is_null() || bytes.len() > array.len as usize || array.is_f64_packed() {
         return false;
     }
     if array.is_byte_packed() {
@@ -1415,11 +1749,12 @@ pub extern "C" fn rt_array_bytes_basis_ptr(raw: i64) -> i64 {
 /// requirement.
 fn array_data_layout(capacity: u64) -> std::alloc::Layout {
     let cap = capacity.max(1) as usize;
-    std::alloc::Layout::from_size_align(
-        cap * std::mem::size_of::<RuntimeValue>(),
+    // A guest-chosen capacity: an overflowing size is a memory trap in the
+    // sandbox, never a wrapped (short) buffer.
+    crate::sandbox_exit::checked_layout(
+        cap.checked_mul(std::mem::size_of::<RuntimeValue>()),
         std::mem::align_of::<RuntimeValue>(),
     )
-    .expect("valid array data layout")
 }
 
 /// Byte-packed element buffers are 8-aligned by contract: the hoisted-loop
@@ -1430,7 +1765,7 @@ const BYTE_ARRAY_DATA_ALIGN: usize = 8;
 
 fn byte_array_data_layout(capacity: u64) -> std::alloc::Layout {
     let cap = capacity.max(1) as usize;
-    std::alloc::Layout::from_size_align(cap, BYTE_ARRAY_DATA_ALIGN).expect("valid byte array data layout")
+    crate::sandbox_exit::checked_layout(Some(cap), BYTE_ARRAY_DATA_ALIGN)
 }
 
 /// Aux-byte accounting for an array element-buffer replacement (grow path).
@@ -1507,7 +1842,7 @@ pub extern "C" fn rt_array_new(capacity: u64) -> RuntimeValue {
 ///
 /// This matches `Vec::with_capacity`/`malloc` benchmark semantics: callers must
 /// write elements before publishing length or reading slots.
-fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
+pub(crate) fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
@@ -1538,11 +1873,16 @@ fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
 /// Packed-word array that inherits the signed-word semantics of `lazy_src`
 /// (`gc_flags::LAZY_WORDS`), so a copy/slice/concat of a packed `[i64]` is
 /// still ordered as signed by the generic consumers.
-fn array_new_uninit_u64_like(capacity: u64, lazy_src: bool) -> RuntimeValue {
+///
+/// `src_flags` are the source array's `gc_flags`: the result also inherits
+/// `F64_PACKED`, so a copy of a packed `[f64]` holds doubles under the f64
+/// flag, never under the plain word flag.
+fn array_new_uninit_u64_like(capacity: u64, src_flags: u8) -> RuntimeValue {
     let array = rt_array_new_uninit_u64(capacity);
-    if lazy_src && !array.is_nil() {
+    let inherit = src_flags & (gc_flags::LAZY_WORDS | gc_flags::F64_PACKED);
+    if inherit != 0 && !array.is_nil() {
         if let Some(ptr) = get_typed_ptr_mut_packed::<RuntimeArray>(array, HeapObjectType::Array) {
-            unsafe { (*ptr).header.gc_flags |= gc_flags::LAZY_WORDS };
+            unsafe { (*ptr).header.gc_flags |= inherit };
         }
     }
     array
@@ -1706,6 +2046,9 @@ pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue 
         if (*arr).is_byte_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u8).add(idx as usize) as i64);
         }
+        if (*arr).is_f64_packed() {
+            return RuntimeValue::from_float((*arr).f64_at(idx as usize));
+        }
         if (*arr).is_u64_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u64).add(idx as usize) as i64);
         }
@@ -1763,6 +2106,8 @@ pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
         }
         let elem = if (*arr).is_byte_packed() {
             RuntimeValue::from_int(*((*arr).data as *const u8).add(index as usize) as i64)
+        } else if (*arr).is_f64_packed() {
+            RuntimeValue::from_float((*arr).f64_at(index as usize))
         } else if (*arr).is_u64_packed() {
             RuntimeValue::from_int(*((*arr).data as *const u64).add(index as usize) as i64)
         } else {
@@ -1973,6 +2318,31 @@ pub extern "C" fn rt_typed_words_u32_data_at(data_ptr: i64, index: i64) -> i64 {
     }
 }
 
+/// Decode an unpacked `[u64]` RuntimeValue slot without losing bits 60..63 on boxed wide integers.
+#[inline]
+fn decode_typed_u64_slot(raw: RuntimeValue) -> i64 {
+    if let Some(value) = raw.as_heap_u64() {
+        return value as i64;
+    }
+    if let Some(value) = raw.as_heap_i64() {
+        return value;
+    }
+    if raw.is_int() {
+        return raw.as_int();
+    }
+    raw.to_raw() as i64
+}
+
+/// Encode a `u64` word for an unpacked `[u64]` RuntimeValue slot, preserving bits 60..63 via `HeapUInt`.
+#[inline]
+fn encode_unpacked_u64_slot(value: i64) -> RuntimeValue {
+    if RuntimeValue::fits_inline_int(value) {
+        RuntimeValue::from_int(value)
+    } else {
+        RuntimeValue::from_u64(value as u64)
+    }
+}
+
 /// Read a u64 element from a `[u64]`-style runtime array without generic index dispatch.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u64_at(array: RuntimeValue, index: i64) -> i64 {
@@ -1992,16 +2362,7 @@ pub extern "C" fn rt_typed_words_u64_at(array: RuntimeValue, index: i64) -> i64 
             return *((*arr).data as *const u64).add(idx as usize) as i64;
         }
         let raw = (*arr).as_slice()[idx as usize];
-        if let Some(value) = raw.as_heap_u64() {
-            return value as i64;
-        }
-        if let Some(value) = raw.as_heap_i64() {
-            return value;
-        }
-        if raw.is_int() {
-            return raw.as_int();
-        }
-        raw.to_raw() as i64
+        decode_typed_u64_slot(raw)
     }
 }
 
@@ -2017,10 +2378,7 @@ pub extern "C" fn rt_typed_words_u64_unchecked(array: RuntimeValue, index: i64) 
             return *((*arr).data as *const u64).add(index as usize) as i64;
         }
         let raw = (*arr).as_slice()[index as usize];
-        if raw.is_int() {
-            return raw.as_int();
-        }
-        raw.to_raw() as i64
+        decode_typed_u64_slot(raw)
     }
 }
 
@@ -2033,10 +2391,7 @@ pub extern "C" fn rt_typed_words_u64_data_at(data_ptr: i64, index: i64) -> i64 {
     }
     unsafe {
         let raw = *((data_ptr as *const RuntimeValue).add(index as usize));
-        if raw.is_int() {
-            return raw.as_int();
-        }
-        raw.to_raw() as i64
+        decode_typed_u64_slot(raw)
     }
 }
 
@@ -2143,6 +2498,9 @@ pub extern "C" fn rt_bytes_u8_set(array: RuntimeValue, index: i64, value: i64) -
         if idx < 0 || idx >= len {
             return false;
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).is_byte_packed() {
             *((*arr).data as *mut u8).add(idx as usize) = (value & 0xff) as u8;
             return true;
@@ -2163,6 +2521,7 @@ fn typed_words_byte_write_trap() -> ! {
     eprintln!(
         "PANIC: typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])"
     );
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -2172,6 +2531,66 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
     typed_words_byte_write_trap();
 }
 
+/// Cold-branch entry for the JIT's inlined `a[i]` read: an index outside the
+/// array is a runtime error, reported as the interpreter reports it
+/// (`interpreter/expr/collections.rs`), exit 1. The read used to yield nil
+/// and the program ran on.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[no_mangle]
+pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
+    let len = rt_array_len_safe(array);
+    eprintln!("error: semantic: array index out of bounds: index is {index} but length is {len}");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
+/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`)
+/// report the same error while seed-JIT code runs (`rt_is_jit_runtime`); every
+/// other lane keeps the reader's absent value.
+#[cold]
+fn report_index_oob_under_jit(array: RuntimeValue, index: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        rt_trap_index_oob(array, index);
+    }
+}
+
+/// `t[i]` outside a tuple, read through `rt_index_get`: the interpreter's error
+/// (`interpreter/expr/collections.rs`) and exit 1 while seed-JIT code runs; the
+/// read used to yield nil and the program ran on. Every other lane keeps nil.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 3)
+#[cold]
+fn report_tuple_index_oob_under_jit(index: i64, len: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        eprintln!("error: semantic: tuple index out of bounds: index is {index} but length is {len}");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(1);
+    }
+}
+
+/// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
+/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+#[cold]
+fn report_div_zero_under_jit(is_modulo: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        rt_trap_div_zero(is_modulo);
+    }
+}
+
+/// Cold-branch entry for the JIT's integer `/` and `%`: a zero divisor is a
+/// runtime error with the interpreter's report and exit 1. Compiled code used
+/// to answer 0 (aarch64 `sdiv`) or die on SIGILL/SIGFPE.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[no_mangle]
+pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
+    if is_modulo != 0 {
+        eprintln!("error: semantic: modulo by zero");
+    } else {
+        eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
+    }
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
 /// Write a u32 element into a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_set(array: RuntimeValue, index: i64, value: i64) -> bool {
@@ -2179,6 +2598,9 @@ pub extern "C" fn rt_typed_words_u32_set(array: RuntimeValue, index: i64, value:
     unsafe {
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
@@ -2198,6 +2620,9 @@ pub extern "C" fn rt_typed_words_u64_set(array: RuntimeValue, index: i64, value:
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
         if idx < 0 || idx >= len {
@@ -2206,7 +2631,7 @@ pub extern "C" fn rt_typed_words_u64_set(array: RuntimeValue, index: i64, value:
         if (*arr).is_u64_packed() {
             *((*arr).data as *mut u64).add(idx as usize) = value as u64;
         } else {
-            (*arr).as_mut_slice()[idx as usize] = RuntimeValue::from_int(value);
+            (*arr).as_mut_slice()[idx as usize] = encode_unpacked_u64_slot(value);
         }
         true
     }
@@ -2256,6 +2681,9 @@ pub extern "C" fn rt_typed_words_i64_set(array: RuntimeValue, index: i64, value:
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if !(*arr).is_u64_packed() && RuntimeValue::fits_inline_int(value) {
             *(*arr).data.add(idx as usize) = RuntimeValue::from_int(value);
             return true;
@@ -2271,7 +2699,7 @@ pub extern "C" fn rt_typed_words_i64_set(array: RuntimeValue, index: i64, value:
 
 /// Append a signed word to a `[i64]`-style runtime array (grows as needed).
 /// Packs the array in place on the first value outside the inline range, like
-/// `rt_typed_words_i64_set`.
+/// `rt_typed_words_i64_set`. When packing is unavailable, stores signed `HeapInt`.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_i64_push(array: RuntimeValue, value: i64) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
@@ -2279,14 +2707,108 @@ pub extern "C" fn rt_typed_words_i64_push(array: RuntimeValue, value: i64) -> bo
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if !(*arr).is_u64_packed() && !RuntimeValue::fits_inline_int(value) {
             pack_tagged_words_in_place(arr);
         }
     }
-    rt_typed_words_u64_push(array, value)
+    typed_words_push_word(array, value, RuntimeValue::from_int)
 }
 
 /// Push an element to an array (no grow, returns false if full)
+/// A non-float value stored into a packed `[f64]` array is a runtime type
+/// error (owner decision 2026-12-01): the array is never de-specialised and an
+/// integer is not converted. Report and exit status are the C lane's
+/// `rt_typed_f64_store_type_trap` (the `rt_refuse_*` shape: message, exit 70).
+fn typed_f64_store_type_trap() -> ! {
+    eprintln!(
+        "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type."
+    );
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// A packed `[f64]` source extended into a `[u64]` destination (reachable
+/// only through `any`/unsafe). Same report and exit status as the C lane's
+/// `spl_core_f64_into_words_trap`.
+fn f64_into_words_trap() -> ! {
+    eprintln!(
+        "Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy."
+    );
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// Entry for compiled code that detects a non-float store into a packed
+/// `[f64]` array itself.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_store_type_trap() {
+    typed_f64_store_type_trap();
+}
+
+/// Empty packed `[f64]` array: `data` holds raw doubles
+/// (`gc_flags::F64_PACKED`, always together with `U64_PACKED`).
+#[no_mangle]
+pub extern "C" fn rt_array_new_with_cap_f64(cap: i64) -> RuntimeValue {
+    array_new_uninit_u64_like(cap.max(0) as u64, gc_flags::F64_PACKED)
+}
+
+/// Read element `index` (raw i64, negative counts from the end) of an
+/// `[f64]`-typed array as a raw double. A packed array answers from `data`
+/// (0.0 out of bounds); any other value takes the boxed path
+/// `rt_value_as_float(rt_array_get(..))`, since the static type does not prove
+/// the representation.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
+    if let Some(arr) = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) {
+        unsafe {
+            if (*arr).is_f64_packed() {
+                let len = (*arr).len as i64;
+                let idx = normalize_index(index, len);
+                if idx < 0 || idx >= len {
+                    report_index_oob_under_jit(array, index);
+                    return 0.0;
+                }
+                return (*arr).f64_at(idx as usize);
+            }
+        }
+    }
+    rt_array_get(array, index).as_float()
+}
+
+/// Store a raw double at `index` of an `[f64]`-typed array: raw into a packed
+/// array, as a boxed float through `rt_array_set` otherwise. False when out of
+/// bounds or not an array.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_set(array: RuntimeValue, index: i64, value: f64) -> bool {
+    let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
+    unsafe {
+        if (*arr).is_f64_packed() {
+            let len = (*arr).len as i64;
+            let idx = normalize_index(index, len);
+            if idx < 0 || idx >= len {
+                return false;
+            }
+            *((*arr).data as *mut f64).add(idx as usize) = value;
+            return true;
+        }
+    }
+    rt_array_set(array, index, RuntimeValue::from_float(value))
+}
+
+/// Append a raw double to an `[f64]`-typed array: raw into a packed array, as
+/// a boxed float through `rt_array_push` otherwise.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_push(array: RuntimeValue, value: f64) -> bool {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, false);
+    if unsafe { (*arr).is_f64_packed() } {
+        return push_raw_word(array, value.to_bits() as i64, RuntimeValue::from_int);
+    }
+    rt_array_push(array, RuntimeValue::from_float(value))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_array_push(array: RuntimeValue, value: RuntimeValue) -> bool {
     rt_array_push_grow(array, value)
@@ -2302,6 +2824,9 @@ pub extern "C" fn rt_array_push_i64_raw(array: RuntimeValue, value: i64) -> bool
 pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> bool {
     let arr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).len >= (*arr).capacity {
             let old_cap = (*arr).capacity;
             let new_cap = (old_cap * 2).max(4);
@@ -2355,6 +2880,9 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).len >= (*arr).capacity {
             let old_cap = (*arr).capacity;
             let new_cap = (old_cap * 2).max(4);
@@ -2383,9 +2911,17 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
     }
 }
 
-/// Push a raw u64 into a `[u64]`-style runtime array without RuntimeValue boxing.
-#[no_mangle]
-pub extern "C" fn rt_typed_words_u64_push(array: RuntimeValue, value: i64) -> bool {
+fn typed_words_push_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> RuntimeValue) -> bool {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, false);
+    if unsafe { (*arr).is_f64_packed() } {
+        // an integer word is not a float
+        typed_f64_store_type_trap();
+    }
+    push_raw_word(array, value, encode_unpacked)
+}
+
+/// Append one raw 8-byte word (the caller owns the meaning of the bits).
+fn push_raw_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
         if (*arr).is_byte_packed() {
@@ -2416,11 +2952,17 @@ pub extern "C" fn rt_typed_words_u64_push(array: RuntimeValue, value: i64) -> bo
         if (*arr).is_u64_packed() {
             *((*arr).data as *mut u64).add((*arr).len as usize) = value as u64;
         } else {
-            *(*arr).data.add((*arr).len as usize) = RuntimeValue::from_int(value);
+            *(*arr).data.add((*arr).len as usize) = encode_unpacked(value);
         }
         (*arr).len += 1;
         true
     }
+}
+
+/// Push a raw u64 into a `[u64]`-style runtime array without signed RuntimeValue boxing.
+#[no_mangle]
+pub extern "C" fn rt_typed_words_u64_push(array: RuntimeValue, value: i64) -> bool {
+    typed_words_push_word(array, value, encode_unpacked_u64_slot)
 }
 
 /// Store a typed u32 at a caller-proven append slot and update length.
@@ -2430,6 +2972,9 @@ pub extern "C" fn rt_typed_words_u32_push_known_at(array: RuntimeValue, index: i
     unsafe {
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         if index < 0 || index as u64 >= (*arr).capacity {
             return false;
@@ -2448,13 +2993,16 @@ pub extern "C" fn rt_typed_words_u64_push_known_at(array: RuntimeValue, index: i
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if index < 0 || index as u64 >= (*arr).capacity {
             return false;
         }
         if (*arr).is_u64_packed() {
             *((*arr).data as *mut u64).add(index as usize) = value as u64;
         } else {
-            *(*arr).data.add(index as usize) = RuntimeValue::from_int(value);
+            *(*arr).data.add(index as usize) = encode_unpacked_u64_slot(value);
         }
         (*arr).len = (index as u64 + 1).max((*arr).len);
         true
@@ -2476,6 +3024,9 @@ pub extern "C" fn rt_typed_words_u32_push_known_data_at(
         let arr = header_ptr as *mut RuntimeArray;
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         if index as u64 >= (*arr).capacity {
             return false;
@@ -2502,13 +3053,16 @@ pub extern "C" fn rt_typed_words_u64_push_known_data_at(
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if index as u64 >= (*arr).capacity {
             return false;
         }
         if (*arr).is_u64_packed() {
             *((data_ptr as *mut u64).add(index as usize)) = value as u64;
         } else {
-            *((data_ptr as *mut RuntimeValue).add(index as usize)) = RuntimeValue::from_int(value);
+            *((data_ptr as *mut RuntimeValue).add(index as usize)) = encode_unpacked_u64_slot(value);
         }
         (*arr).len = (index as u64 + 1).max((*arr).len);
         true
@@ -2527,6 +3081,12 @@ pub extern "C" fn rt_typed_words_u32_store_known_data_at(
         return false;
     }
     unsafe {
+        // An integer word is not a float (owner decision 2026-12-01), as in
+        // the u64 twin below.
+        let arr = _header_ptr as *const RuntimeArray;
+        if _header_ptr != 0 && (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         *((data_ptr as *mut RuntimeValue).add(index as usize)) = RuntimeValue::from_int(value & 0xFFFF_FFFF);
         true
     }
@@ -2545,10 +3105,13 @@ pub extern "C" fn rt_typed_words_u64_store_known_data_at(
     }
     unsafe {
         let arr = _header_ptr as *const RuntimeArray;
+        if _header_ptr != 0 && (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if _header_ptr != 0 && (*arr).is_u64_packed() {
             *((data_ptr as *mut u64).add(index as usize)) = value as u64;
         } else {
-            *((data_ptr as *mut RuntimeValue).add(index as usize)) = RuntimeValue::from_int(value);
+            *((data_ptr as *mut RuntimeValue).add(index as usize)) = encode_unpacked_u64_slot(value);
         }
         true
     }
@@ -2670,6 +3233,28 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         let src_len = (*src_arr).len;
         if n > src_len {
             return false;
+        }
+        let dst_f64 = (*dst_arr).is_f64_packed();
+        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
+            // Exactly one side holds raw doubles: copy element by element
+            // through the generic accessors. A packed destination checks every
+            // source element first, so a non-float leaves it unchanged.
+            // A packed f64 source into a `[u64]` destination is a type error:
+            // no float is converted into an integer word.
+            if !dst_f64 && (*dst_arr).is_u64_packed() {
+                f64_into_words_trap();
+            }
+            if dst_f64 {
+                for i in 0..n as usize {
+                    f64_store_bits((*src_arr).element_at(i));
+                }
+            }
+            for i in 0..n as usize {
+                if !rt_array_push_grow(dst, (*src_arr).element_at(i)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
             if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
@@ -2806,6 +3391,9 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
         if (*arr).is_byte_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u8).add((*arr).len as usize) as i64);
         }
+        if (*arr).is_f64_packed() {
+            return RuntimeValue::from_float((*arr).f64_at((*arr).len as usize));
+        }
         if (*arr).is_u64_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u64).add((*arr).len as usize) as i64);
         }
@@ -2867,9 +3455,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
             let removed = *base.add(idx) as i64;
             std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
             (*arr).len -= 1;
+            if (*arr).is_f64_packed() {
+                return RuntimeValue::from_float(f64::from_bits(removed as u64));
+            }
             return RuntimeValue::from_int(removed);
         }
-
         let base = (*arr).data;
         let removed = *base.add(idx);
         std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
@@ -3231,6 +3821,8 @@ pub extern "C" fn rt_transient_array_scope_begin() -> bool {
         if unsafe { rt_transient_raw_scope_begin() } == 0 {
             return false;
         }
+        let inbox = Arc::new(ForeignUntrackInbox::new());
+        let inbox_reg = register_foreign_untrack_inbox(&inbox);
         *slot = Some(TransientHeapScope {
             id,
             paused: false,
@@ -3239,6 +3831,8 @@ pub extern "C" fn rt_transient_array_scope_begin() -> bool {
             indexed: 0,
             index_ambiguous: false,
             promoted: Default::default(),
+            inbox,
+            inbox_reg: Some(inbox_reg),
         });
         true
     })
@@ -3314,6 +3908,7 @@ pub extern "C" fn rt_transient_array_scope_pause() -> bool {
         if unsafe { rt_transient_raw_scope_pause() } == 0 {
             return false;
         }
+        scope.drain_pending();
         scope.paused = true;
         true
     })
@@ -3655,6 +4250,8 @@ pub extern "C" fn rt_transient_array_scope_end() -> bool {
     let Some(mut scope) = scope else {
         return false;
     };
+    scope.inbox_reg.take();
+    scope.drain_pending();
     // The ONE deferred compaction (BSM P0): drop objects promoted while the
     // index was ambiguous. The common path already tombstoned them to NIL.
     if !scope.promoted.is_empty() {
@@ -3756,7 +4353,16 @@ pub extern "C" fn rt_session_heap_begin() -> u32 {
         if id == 0 {
             return 0;
         }
-        *slot = Some(SessionHeap { id, alloc_depth: 0, objects: Vec::new(), owned: Default::default() });
+        let inbox = Arc::new(ForeignUntrackInbox::new());
+        let inbox_reg = register_foreign_untrack_inbox(&inbox);
+        *slot = Some(SessionHeap {
+            id,
+            alloc_depth: 0,
+            objects: Vec::new(),
+            owned: Default::default(),
+            inbox,
+            inbox_reg: Some(inbox_reg),
+        });
         id
     })
 }
@@ -3783,6 +4389,8 @@ pub extern "C" fn rt_session_heap_end(session: u32) -> bool {
     // (`transient_untrack_freed`); its address may now belong to an object
     // this session does not own.
     let mut heap = heap;
+    heap.inbox_reg.take();
+    heap.drain_pending();
     let owned = std::mem::take(&mut heap.owned);
     heap.objects
         .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
@@ -3828,6 +4436,67 @@ pub extern "C" fn rt_session_alloc_end() -> bool {
 #[no_mangle]
 pub extern "C" fn rt_session_heap_id() -> u32 {
     SESSION_HEAP.with(|slot| slot.borrow().as_ref().map_or(0, |session| session.id))
+}
+
+// ============================================================================
+// Sandbox heaps (JIT sandbox, compiler/src/interpreter_extern/jit_sandbox_native.rs)
+// ============================================================================
+
+/// A session heap that belongs to a JIT sandbox instance rather than to a
+/// thread. The instance installs it as this thread's session heap while its
+/// compiled code runs, so every object that code allocates is owned by the
+/// instance, and frees all of them when the instance is cleaned up.
+/// `alloc_depth` is 1, so objects go to it even inside a running module scope.
+pub struct SandboxHeap(SessionHeap);
+
+/// A new, empty sandbox heap; `None` when the session id space is exhausted.
+pub fn sandbox_heap_new() -> Option<SandboxHeap> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut id = SESSION_HEAP_NEXT_ID.load(Relaxed);
+    while id != 0 {
+        match SESSION_HEAP_NEXT_ID.compare_exchange_weak(id, id.wrapping_add(1), Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(current) => id = current,
+        }
+    }
+    if id == 0 {
+        return None;
+    }
+    let inbox = Arc::new(ForeignUntrackInbox::new());
+    let inbox_reg = register_foreign_untrack_inbox(&inbox);
+    Some(SandboxHeap(SessionHeap {
+        id,
+        alloc_depth: 1,
+        objects: Vec::new(),
+        owned: Default::default(),
+        inbox,
+        inbox_reg: Some(inbox_reg),
+    }))
+}
+
+/// Make `heap` this thread's session heap (or none) and return the one it
+/// replaces, which may be the host's own session or another instance's heap.
+/// Every install is undone by a later swap with the returned value.
+pub fn sandbox_heap_swap(heap: Option<SandboxHeap>) -> Option<SandboxHeap> {
+    SESSION_HEAP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        std::mem::replace(&mut *slot, heap.map(|heap| heap.0)).map(SandboxHeap)
+    })
+}
+
+/// Free every object `heap` still owns, in one sweep (like
+/// `rt_session_heap_end`). Strings shared with process-wide caches and pinned
+/// closures are left alone, as there.
+pub fn sandbox_heap_free(heap: SandboxHeap) {
+    let mut heap = heap.0;
+    heap.inbox_reg.take();
+    heap.drain_pending();
+    let owned = std::mem::take(&mut heap.owned);
+    heap.objects
+        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
+    drop(owned);
+    free_transient_objects(&heap.objects);
+    drop(heap);
 }
 
 /// Move the module-owned part of `value`'s graph to the live session: nodes
@@ -4343,8 +5012,7 @@ pub extern "C" fn rt_tuple_free(tuple: RuntimeValue) {
 /// same literal site can share a single boxed string. Callers MUST only pass
 /// static literal data (rodata) — never a reusable heap buffer, whose address
 /// could be recycled with different content.
-static STRING_LITERAL_INTERN: OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>> =
-    OnceLock::new();
+static STRING_LITERAL_INTERN: OnceLock<parking_lot::RwLock<ahash::AHashMap<(usize, u64), u64>>> = OnceLock::new();
 
 #[no_mangle]
 pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeValue {
@@ -4353,19 +5021,19 @@ pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeVa
         return rt_string_new(bytes, len);
     }
     let key = (bytes as usize, len);
-    let map = STRING_LITERAL_INTERN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(&raw) = guard.get(&key) {
-            return RuntimeValue::from_raw(raw);
-        }
+    let map = STRING_LITERAL_INTERN.get_or_init(|| parking_lot::RwLock::new(ahash::AHashMap::new()));
+    if let Some(&raw) = map.read().get(&key) {
+        return RuntimeValue::from_raw(raw);
+    }
+    let mut guard = map.write();
+    if let Some(&raw) = guard.get(&key) {
+        return RuntimeValue::from_raw(raw);
     }
     let value = rt_string_new_uncached_untracked(bytes, len);
     // Owned by the intern table from here on: every later evaluation of this
     // literal site returns this same object, so rt_string_free must refuse it.
     mark_string_shared(value);
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(key, value.to_raw());
-    }
+    guard.insert(key, value.to_raw());
     value
 }
 
@@ -4442,16 +5110,32 @@ pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
     unsafe { str_ptr.add(1) as *const u8 }
 }
 
-/// Return UTF-8 data for a tagged runtime string, or preserve an already-raw
-/// C string pointer used by bootstrap/interpreter call sites.
+/// Return a NUL-terminated view for a tagged runtime string, or preserve an
+/// already-raw C string pointer used by bootstrap/interpreter call sites.
+///
+/// RuntimeString storage is exactly `len` bytes with no trailing NUL (see
+/// `alloc_runtime_string`), so the string's own data pointer must never be
+/// handed to a C-string consumer: it would read heap slack past `len`
+/// whenever this Rust definition wins the link (the C runtime twin returns a
+/// terminated buffer instead). Copy the bytes into a per-thread buffer and
+/// terminate them. The returned pointer stays valid until the next
+/// `rt_interp_cstr` call on the same thread; every consumer (C supplement
+/// sites, GPU entry names, interpreter extern shims) reads it immediately.
+/// See doc/08_tracking/bug/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.md
 #[no_mangle]
 pub extern "C" fn rt_interp_cstr(value: RuntimeValue) -> *const u8 {
     let data = rt_string_data(value);
     if data.is_null() {
-        value.to_raw() as usize as *const u8
-    } else {
-        data
+        return value.to_raw() as usize as *const u8;
     }
+    let len = rt_string_len(value) as usize;
+    INTERP_CSTR_BUFFER.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        buffer.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+        buffer.push(0);
+        buffer.as_ptr()
+    })
 }
 
 #[cfg(test)]
@@ -4460,10 +5144,19 @@ mod interp_cstr_tests {
     use crate::value::RuntimeValue;
 
     #[test]
-    fn accepts_runtime_string_and_raw_pointer() {
+    fn returns_nul_terminated_copy_for_runtime_string() {
+        // Regression for rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26:
+        // a runtime-built string must read back through C-string consumers by
+        // its byte length exactly, never into heap slack past `len`.
         let bytes = b"Hello";
         let string = rt_string_new(bytes.as_ptr(), bytes.len() as u64);
-        assert_eq!(rt_interp_cstr(string), rt_string_data(string));
+        let ptr = rt_interp_cstr(string);
+        assert!(!ptr.is_null());
+        // The copy lives outside the string's exact-len storage, which carries
+        // no trailing NUL and must never be handed to a C-string consumer.
+        assert_ne!(ptr, rt_string_data(string));
+        let cstr = unsafe { std::ffi::CStr::from_ptr(ptr as *const std::ffi::c_char) };
+        assert_eq!(cstr.to_bytes(), bytes);
 
         let raw = RuntimeValue::from_raw(bytes.as_ptr() as usize as u64);
         assert_eq!(rt_interp_cstr(raw), bytes.as_ptr());
@@ -4481,6 +5174,19 @@ pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeV
     }
 
     let total_len = len_a as u64 + len_b as u64;
+    if total_len == 0 {
+        return short_string_cache()[0];
+    }
+    if total_len == 1 {
+        let byte = unsafe {
+            if len_a == 1 {
+                *rt_string_data(a)
+            } else {
+                *rt_string_data(b)
+            }
+        };
+        return short_string_cache()[byte as usize + 1];
+    }
 
     unsafe {
         let Some(ptr) = alloc_runtime_string(total_len) else {
@@ -4512,6 +5218,9 @@ pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeV
 /// Runtime dispatch for `any + any`.
 #[no_mangle]
 pub extern "C" fn rt_any_add(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_add(right.as_int()));
+    }
     if matches!(left.heap_type(), Some(HeapObjectType::String))
         || matches!(right.heap_type(), Some(HeapObjectType::String))
     {
@@ -4573,6 +5282,7 @@ pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> Runt
 
 fn tagged_add_fail(message: &str) -> ! {
     eprintln!("panic: {message}");
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1)
 }
 
@@ -4603,6 +5313,9 @@ fn any_as_f64(v: RuntimeValue) -> f64 {
 /// UnboxInt on a float box computes on raw bits).
 #[no_mangle]
 pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_sub(right.as_int()));
+    }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) - any_as_f64(right));
     }
@@ -4612,6 +5325,9 @@ pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> Runtime
 /// Runtime tag dispatch for `any * any`.
 #[no_mangle]
 pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_mul(right.as_int()));
+    }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) * any_as_f64(right));
     }
@@ -4620,11 +5336,16 @@ pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> Runtime
 
 /// Runtime tag dispatch for `any / any`. Int/int keeps integer division;
 /// any float operand promotes both sides to f64. Integer division by zero
-/// yields 0 rather than trapping (no diagnostic channel here).
+/// yields 0 on every lane (the three-lane contract pinned by
+/// test/01_unit/runtime/runtime_any_ops_contract_test.shs), except while
+/// seed-JIT code runs, where it is the interpreter's runtime error.
 #[no_mangle]
 pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) / any_as_f64(right));
+    }
+    if right.as_int() == 0 {
+        report_div_zero_under_jit(0);
     }
     RuntimeValue::from_int(left.as_int().checked_div(right.as_int()).unwrap_or(0))
 }
@@ -4634,6 +5355,9 @@ pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> Runtime
 pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) % any_as_f64(right));
+    }
+    if right.as_int() == 0 {
+        report_div_zero_under_jit(1);
     }
     RuntimeValue::from_int(left.as_int().checked_rem(right.as_int()).unwrap_or(0))
 }
@@ -4772,6 +5496,41 @@ fn string_as_str<'a>(string: RuntimeValue) -> Option<&'a str> {
 /// Allocate a new runtime string from a Rust `str`.
 fn new_string(s: &str) -> RuntimeValue {
     rt_string_new(s.as_ptr(), s.len() as u64)
+}
+
+/// Borrow a raw byte slice from `(data, len)` without dereferencing null on
+/// zero-length or missing buffers.
+unsafe fn raw_bytes_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
+    if len <= 0 || data.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, len as usize)
+    }
+}
+
+/// Count characters produced by lossy UTF-8 decoding (`utf8_chunks`), emitting
+/// one replacement character per maximal invalid subsequence.
+fn count_lossy_chars(bytes: &[u8]) -> usize {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
+        .sum()
+}
+
+/// Push single-character runtime strings for `bytes` decoded lossily via
+/// `utf8_chunks()`, substituting `'\u{FFFD}'` for each maximal invalid sequence.
+fn push_lossy_chars(result: RuntimeValue, bytes: &[u8]) {
+    let mut buf = [0u8; 4];
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let cs = c.encode_utf8(&mut buf);
+            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
+        }
+        if !chunk.invalid().is_empty() {
+            let cs = '\u{FFFD}'.encode_utf8(&mut buf);
+            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
+        }
+    }
 }
 
 /// Code-point count of UTF-8 `bytes` (ADR-005 item 5). ASCII fast path:
@@ -5248,6 +6007,7 @@ fn refuse_non_text_receiver(method: &str, receiver: RuntimeValue) -> ! {
              substitute a value. receiver={raw:#x}"
         );
     }
+    crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
 
@@ -5331,6 +6091,7 @@ fn refuse_non_array_sort_receiver() -> ! {
          type `str`\"), so there is no correct value to return. Refusing to \
          substitute one."
     );
+    crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
 
@@ -5539,7 +6300,11 @@ pub extern "C" fn rt_string_sorted(string: RuntimeValue) -> RuntimeValue {
         refuse_non_text_receiver("sorted", string);
     };
     let mut chars: Vec<char> = s.chars().collect();
-    chars.sort_unstable();
+    if crate::sandbox_exit::thread_armed() {
+        sandbox_polled_sort(&mut chars, char::cmp);
+    } else {
+        chars.sort_unstable();
+    }
     new_string(&chars.into_iter().collect::<String>())
 }
 
@@ -5851,9 +6616,10 @@ pub extern "C" fn rt_string_char_at(string: RuntimeValue, index: i64) -> Runtime
     }
 
     unsafe {
-        let bytes = std::slice::from_raw_parts(data, len as usize);
-        // Find the character at the given index (UTF-8 aware)
-        let s = std::str::from_utf8_unchecked(bytes);
+        let bytes = raw_bytes_slice(data, len);
+        // Find the character at the given index (lossily UTF-8 aware so raw
+        // byte-sliced fragments never trigger `from_utf8_unchecked` UB).
+        let s = String::from_utf8_lossy(bytes);
         // Negative index counts from the end in CHARACTERS (Python-style),
         // matching the tree-walking interpreter and the documented
         // negative-indexing family rule. Previously any negative index
@@ -5958,7 +6724,7 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
             return bytes[idx] as i64;
         }
 
-        let s = std::str::from_utf8_unchecked(bytes);
+        let s = String::from_utf8_lossy(bytes);
         s.chars().nth(idx).map_or(0, |c| c as i64)
     }
 }
@@ -5974,19 +6740,17 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
 /// O(1): straight buffer read, no codepoint walk needed.
 #[no_mangle]
 pub extern "C" fn rt_string_byte_at(string: RuntimeValue, index: i64) -> i64 {
-    let len = rt_string_len(string);
-    if len < 0 || index < 0 || index >= len {
+    if index < 0 {
         return 0;
     }
-
-    let data = rt_string_data(string);
-    if data.is_null() {
-        return 0;
-    }
-
+    // The validated string owns both the byte length and the inline buffer.
+    let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, 0);
     unsafe {
-        let bytes = std::slice::from_raw_parts(data, len as usize);
-        bytes[index as usize] as i64
+        let string = &*str_ptr;
+        if index >= string.len as i64 {
+            return 0;
+        }
+        i64::from(string.as_bytes()[index as usize])
     }
 }
 
@@ -6099,12 +6863,38 @@ pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue)
     }
 
     unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let d = std::str::from_utf8_unchecked(std::slice::from_raw_parts(del_data, del_len as usize));
-        let parts = (collection_providers().byte_split)(s, d);
-        let result = rt_array_new(parts.len() as u64);
-        for (start, end) in parts {
-            let part = &s[start..end];
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
+        if del_bytes.is_empty() {
+            if let Ok(s) = std::str::from_utf8(str_bytes) {
+                let parts = (collection_providers().byte_split)(s, "");
+                let result = rt_array_new(parts.len() as u64);
+                for (start, end) in parts {
+                    // Byte ranges: text is byte-sliced, so a delimiter can be part of
+                    // one UTF-8 character and `&s[start..end]` would panic.
+                    let part = &str_bytes[start..end];
+                    let part_rv = rt_string_new(part.as_ptr(), part.len() as u64);
+                    rt_array_push(result, part_rv);
+                }
+                return result;
+            }
+            let _ = collection_providers();
+            let result = rt_array_new((count_lossy_chars(str_bytes) + 1) as u64);
+            push_lossy_chars(result, str_bytes);
+            rt_array_push(result, rt_string_new(std::ptr::null(), 0));
+            return result;
+        }
+        let byte_find = collection_providers().byte_find;
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while let Some(found) = byte_find(str_bytes, del_bytes, start) {
+            ranges.push((start, found));
+            start = found + del_bytes.len();
+        }
+        ranges.push((start, str_bytes.len()));
+        let result = rt_array_new(ranges.len() as u64);
+        for (start, end) in ranges {
+            let part = &str_bytes[start..end];
             let part_rv = rt_string_new(part.as_ptr(), part.len() as u64);
             rt_array_push(result, part_rv);
         }
@@ -6129,19 +6919,19 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
         return rt_array_new(0);
     }
     unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let d = std::str::from_utf8_unchecked(std::slice::from_raw_parts(del_data, del_len as usize));
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
         let result = rt_array_new(limit.max(1) as u64);
         if limit == 1 {
             rt_array_push(result, string);
             return result;
         }
-        if d.is_empty() {
+        if del_bytes.is_empty() {
             // Codepoint units, matching the interpreter's bounded arm
             // (interpreter_method/string.rs "split"): the first `limit - 1`
-            // characters, then the remainder. Slicing single bytes here
-            // panicked on multibyte text inside this `extern "C"` fn and
-            // aborted the process.
+            // characters, then the remainder. Lossy decoding ensures byte-sliced
+            // fragments never violate `&str` invariants.
+            let s = String::from_utf8_lossy(str_bytes);
             let mut start = 0usize;
             for (taken, ch) in s.chars().enumerate() {
                 if taken as i64 >= limit - 1 {
@@ -6156,14 +6946,18 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
         }
         let mut start = 0usize;
         let mut count = 1i64;
+        // Byte offsets, as in `rt_string_split`: a byte-sliced delimiter can
+        // end inside a UTF-8 character, and `s[start..]` would panic there.
         while count < limit {
-            let Some(relative) = s[start..].find(d) else { break };
-            let end = start + relative;
-            rt_array_push(result, rt_string_new(s[start..end].as_ptr(), (end - start) as u64));
-            start = end + d.len();
+            let Some(end) = scalar_byte_find(str_bytes, del_bytes, start) else { break };
+            rt_array_push(result, rt_string_new(str_bytes.as_ptr().add(start), (end - start) as u64));
+            start = end + del_bytes.len();
             count += 1;
         }
-        rt_array_push(result, rt_string_new(s[start..].as_ptr(), (s.len() - start) as u64));
+        rt_array_push(
+            result,
+            rt_string_new(str_bytes.as_ptr().add(start), (str_bytes.len() - start) as u64),
+        );
         result
     }
 }
@@ -6222,19 +7016,19 @@ pub extern "C" fn rt_string_lines(string: RuntimeValue) -> RuntimeValue {
     if str_data.is_null() {
         return rt_array_new(0);
     }
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let result = rt_array_new(0);
-        for line in s.lines() {
-            let line_rv = rt_string_new(line.as_ptr(), line.len() as u64);
-            rt_array_push(result, line_rv);
-        }
-        result
+    let bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let s = String::from_utf8_lossy(bytes);
+    let result = rt_array_new(0);
+    for line in s.lines() {
+        let line_rv = rt_string_new(line.as_ptr(), line.len() as u64);
+        rt_array_push(result, line_rv);
     }
+    result
 }
 
 /// Return the characters of a string as an array of single-character strings.
-/// Mirrors the interpreter's `text.chars()` (`interpreter_method/string.rs`).
+/// Mirrors the interpreter's `text.chars()` (`interpreter_method/string.rs`
+/// and `interpreter_method/mod.rs`'s lossy `StrBytes` boundary).
 #[no_mangle]
 pub extern "C" fn rt_string_chars(string: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
@@ -6245,16 +7039,15 @@ pub extern "C" fn rt_string_chars(string: RuntimeValue) -> RuntimeValue {
     if str_data.is_null() {
         return rt_array_new(0);
     }
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let result = rt_array_new(s.chars().count() as u64);
-        for c in s.chars() {
-            let mut buf = [0u8; 4];
-            let cs = c.encode_utf8(&mut buf);
-            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
-        }
-        result
-    }
+    // Decode raw byte slices lossily via `utf8_chunks()` instead of
+    // `std::str::from_utf8_unchecked(...).chars()`: a byte slice ending inside
+    // a UTF-8 sequence (e.g. `"héllo".slice(2, 3)` == `[0xA9]`) violates
+    // `&str`'s invariant and triggers UB / unbounded allocation in optimized
+    // builds (TODO 705).
+    let bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let result = rt_array_new(count_lossy_chars(bytes) as u64);
+    push_lossy_chars(result, bytes);
+    result
 }
 
 /// Replace all occurrences of a pattern in a string
@@ -6275,13 +7068,32 @@ pub extern "C" fn rt_string_replace(
     let pat_data = rt_string_data(pattern);
     let rep_data = rt_string_data(replacement);
 
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let p = std::str::from_utf8_unchecked(std::slice::from_raw_parts(pat_data, pat_len as usize));
-        let r = std::str::from_utf8_unchecked(std::slice::from_raw_parts(rep_data, rep_len as usize));
+    let s_bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let p_bytes = unsafe { raw_bytes_slice(pat_data, pat_len) };
+    let r_bytes = unsafe { raw_bytes_slice(rep_data, rep_len) };
+    if let (Ok(s), Ok(p), Ok(r)) = (
+        std::str::from_utf8(s_bytes),
+        std::str::from_utf8(p_bytes),
+        std::str::from_utf8(r_bytes),
+    ) {
         let result = s.replace(p, r);
-        rt_string_new(result.as_ptr(), result.len() as u64)
+        return rt_string_new(result.as_ptr(), result.len() as u64);
     }
+    if p_bytes.is_empty() {
+        let s = String::from_utf8_lossy(s_bytes);
+        let r = String::from_utf8_lossy(r_bytes);
+        let result = s.replace("", &r);
+        return rt_string_new(result.as_ptr(), result.len() as u64);
+    }
+    let mut out = Vec::with_capacity(s_bytes.len());
+    let mut start = 0usize;
+    while let Some(found) = scalar_byte_find(s_bytes, p_bytes, start) {
+        out.extend_from_slice(&s_bytes[start..found]);
+        out.extend_from_slice(r_bytes);
+        start = found + p_bytes.len();
+    }
+    out.extend_from_slice(&s_bytes[start..]);
+    rt_string_new(out.as_ptr(), out.len() as u64)
 }
 
 /// Repeat a string `count` times.
@@ -6321,6 +7133,7 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
         Some(total) if total <= isize::MAX as u64 => total as usize,
         _ => {
             eprintln!("Runtime error: str.repeat overflow (len={str_len}, count={count})");
+            crate::sandbox_exit::before_fatal_memory();
             std::process::exit(70);
         }
     };
@@ -6328,56 +7141,46 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
     unsafe {
         let bytes = std::slice::from_raw_parts(data, str_len as usize);
         let mut out = Vec::with_capacity(total);
+        let mut poller = crate::sandbox_exit::Poller::new();
         for _ in 0..count {
             out.extend_from_slice(bytes);
+            poller.tick();
         }
         rt_string_new(out.as_ptr(), out.len() as u64)
     }
 }
 
-/// Trim whitespace from both ends of a string
-#[no_mangle]
-pub extern "C" fn rt_string_trim(string: RuntimeValue) -> RuntimeValue {
+fn trim_string_with(string: RuntimeValue, trim_fn: fn(&str) -> &str) -> RuntimeValue {
     let len = rt_string_len(string);
     if len <= 0 {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    let trimmed = trim_fn(&s);
+    rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
+}
+
+/// Trim whitespace from both ends of a string
+#[no_mangle]
+pub extern "C" fn rt_string_trim(string: RuntimeValue) -> RuntimeValue {
+    trim_string_with(string, str::trim)
 }
 
 /// Trim whitespace from the start of a string
 #[no_mangle]
 pub extern "C" fn rt_string_trim_start(string: RuntimeValue) -> RuntimeValue {
-    let len = rt_string_len(string);
-    if len <= 0 {
-        return string;
-    }
-    let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim_start();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
-    }
+    trim_string_with(string, str::trim_start)
 }
 
 /// Trim whitespace from the end of a string
 #[no_mangle]
 pub extern "C" fn rt_string_trim_end(string: RuntimeValue) -> RuntimeValue {
-    let len = rt_string_len(string);
-    if len <= 0 {
-        return string;
-    }
-    let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim_end();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
-    }
+    trim_string_with(string, str::trim_end)
 }
 
 /// Join an array of strings with a separator
@@ -6393,46 +7196,28 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
 
     let sep_len = rt_string_len(separator);
     let sep_data = rt_string_data(separator);
+    let sep_bytes = unsafe { raw_bytes_slice(sep_data, sep_len) };
 
-    let mut result = String::new();
+    let mut result = Vec::<u8>::new();
     for i in 0..arr_len {
-        if i > 0 && sep_len > 0 {
-            unsafe {
-                let sep = std::str::from_utf8_unchecked(std::slice::from_raw_parts(sep_data, sep_len as usize));
-                result.push_str(sep);
-            }
+        if i > 0 && !sep_bytes.is_empty() {
+            result.extend_from_slice(sep_bytes);
         }
         // Elements are not guaranteed to already be String RuntimeValues (they
         // may be tag-boxed ints/floats/bools/etc.). Render each element via
         // the same display formatter the print path uses (rt_value_to_string
-        // wraps value_to_display_string) before reading it as UTF-8, so
+        // wraps value_to_display_string) before reading it as bytes, so
         // `[1,2,3].join(",")` renders bare ints instead of empty strings.
         //
         // PERF (2026-09-06): an element that is ALREADY a heap String needs no
-        // rendering at all — its UTF-8 bytes are exactly what we append. The
-        // unconditional `rt_value_to_string` below cost TWO allocations per
-        // element (a Rust `String` inside `value_to_display_string`, then a
-        // fresh interned `RuntimeValue` string via `rt_string_new`) purely to
-        // read back bytes the element already owned. Measured on the codegen
-        // (Cranelift JIT) lane, `[text].join("")` cost ~237 ns PER ELEMENT
-        // regardless of element length, which made every accumulate-into-
-        // `[text]`-then-join loop in the stdlib (base64's `_bytes_to_text`,
-        // among others) two orders of magnitude slower than the equivalent
-        // `[u8]` loop at ~2 ns/element. Reading an already-String element
-        // directly removes both allocations and is byte-for-byte identical:
-        // `value_to_display_string` on a String value returns that string's
-        // own contents unchanged. Non-String elements keep the old path
-        // exactly, so `[1,2,3].join(",")` is unaffected.
-        // See doc/08_tracking/bug/codegen_lane_still_slow_base64url_utf8_time_utils_2026-08-18.md
+        // rendering at all — its bytes are appended directly (also keeping raw
+        // mid-codepoint fragments byte-transparent without UTF-8 UB).
         let elem = rt_array_get(array, i);
         if elem.heap_type() == Some(HeapObjectType::String) {
             let elem_len = rt_string_len(elem);
             if elem_len > 0 {
                 let elem_data = rt_string_data(elem);
-                unsafe {
-                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(elem_data, elem_len as usize));
-                    result.push_str(s);
-                }
+                result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
             }
             continue;
         }
@@ -6440,10 +7225,7 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
         let elem_len = rt_string_len(elem_str);
         if elem_len > 0 {
             let elem_data = rt_string_data(elem_str);
-            unsafe {
-                let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(elem_data, elem_len as usize));
-                result.push_str(s);
-            }
+            result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
         }
     }
     rt_string_new(result.as_ptr(), result.len() as u64)
@@ -6457,11 +7239,12 @@ pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let upper = s.to_uppercase();
-        rt_string_new(upper.as_ptr(), upper.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let upper = String::from_utf8_lossy(bytes).to_uppercase();
+    rt_string_new(upper.as_ptr(), upper.len() as u64)
 }
 
 /// Convert a string to lowercase
@@ -6472,11 +7255,12 @@ pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let lower = s.to_lowercase();
-        rt_string_new(lower.as_ptr(), lower.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let lower = String::from_utf8_lossy(bytes).to_lowercase();
+    rt_string_new(lower.as_ptr(), lower.len() as u64)
 }
 
 /// Convert a string to an integer, returns 0 on failure
@@ -6499,16 +7283,18 @@ pub extern "C" fn rt_string_to_int(string: RuntimeValue) -> i64 {
         return 0;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<i64>() {
-            Ok(n) => n,
-            Err(_) => {
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(only), None) => only as i64,
-                    _ => 0,
-                }
+    if data.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<i64>() {
+        Ok(n) => n,
+        Err(_) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(only), None) => only as i64,
+                _ => 0,
             }
         }
     }
@@ -6560,6 +7346,19 @@ pub extern "C" fn rt_any_to_int(value: RuntimeValue) -> i64 {
     crate::value::sffi::value_ops::rt_value_unbox_int(value)
 }
 
+/// Erased-receiver text-aware `.to_int()` (owner decision 2026-12-04): TAGGED
+/// result matching the interpreter. Text -> `Some(n)` (the tagged int) or NIL
+/// (`None`) exactly like `rt_string_parse_int`; every other tagged value ->
+/// its tagged int (a float truncates). `.to_i64()` keeps `rt_any_to_int`.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_to_int_opt(value: RuntimeValue) -> RuntimeValue {
+    if value.heap_type() == Some(HeapObjectType::String) {
+        return rt_string_parse_int(value);
+    }
+    RuntimeValue::from_int(rt_any_to_int(value))
+}
+
 /// `v as <int>` with `v: any` (MIR `lower_cast_expr`). Same as
 /// `rt_any_to_int` except TEXT, which takes the CAST contract of
 /// `rt_value_as_int` (one code point -> that code point, longer text ->
@@ -6601,7 +7400,11 @@ pub extern "C" fn rt_string_to_int_lenient(string: RuntimeValue) -> i64 {
         return 0;
     }
     let data = rt_string_data(string);
-    let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize)) };
+    if data.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
     let t = s.trim();
     let mut chars = t.chars().peekable();
     let mut negative = false;
@@ -6642,12 +7445,14 @@ pub extern "C" fn rt_string_to_float(string: RuntimeValue) -> RuntimeValue {
         return RuntimeValue::NIL;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<f64>() {
-            Ok(f) => RuntimeValue::from_float(f),
-            Err(_) => RuntimeValue::NIL,
-        }
+    if data.is_null() {
+        return RuntimeValue::NIL;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<f64>() {
+        Ok(f) => RuntimeValue::from_float(f),
+        Err(_) => RuntimeValue::NIL,
     }
 }
 
@@ -6674,14 +7479,16 @@ pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
         return RuntimeValue::NIL;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<i64>() {
-            // from_int, not a raw `<< 3`: wide values must heap-box rather
-            // than silently truncate to the 61-bit inline payload.
-            Ok(n) => RuntimeValue::from_int(n),
-            Err(_) => RuntimeValue::NIL,
-        }
+    if data.is_null() {
+        return RuntimeValue::NIL;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<i64>() {
+        // from_int, not a raw `<< 3`: wide values must heap-box rather
+        // than silently truncate to the 61-bit inline payload.
+        Ok(n) => RuntimeValue::from_int(n),
+        Err(_) => RuntimeValue::NIL,
     }
 }
 
@@ -6872,9 +7679,14 @@ pub extern "C" fn rt_string_index_of(string: RuntimeValue, needle: RuntimeValue)
     }
 
     unsafe {
-        let haystack = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let needle_str = std::str::from_utf8_unchecked(std::slice::from_raw_parts(needle_data, needle_len as usize));
-        match haystack.find(needle_str) {
+        let haystack = raw_bytes_slice(str_data, str_len);
+        let needle_bytes = raw_bytes_slice(needle_data, needle_len);
+        let found = if needle_bytes.len() == 1 {
+            haystack.iter().position(|byte| *byte == needle_bytes[0])
+        } else {
+            (collection_providers().byte_find)(haystack, needle_bytes, 0)
+        };
+        match found {
             Some(idx) => super::objects::rt_option_some(RuntimeValue::from_int(idx as i64)),
             None => super::objects::rt_option_none(),
         }
@@ -6947,12 +7759,35 @@ pub extern "C" fn rt_for_iterable(collection: RuntimeValue) -> RuntimeValue {
 pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
-            Some(idx) => rt_array_get(collection, idx),
+            Some(idx) => {
+                let value = rt_array_get(collection, idx);
+                if value.is_nil() {
+                    // A nil element is legal; an index outside the array is
+                    // the interpreter's runtime error on a JIT run.
+                    let len = rt_array_len(collection);
+                    let normalized = normalize_index(idx, len);
+                    if normalized < 0 || normalized >= len {
+                        report_index_oob_under_jit(collection, idx);
+                    }
+                }
+                value
+            }
             None => RuntimeValue::NIL,
         },
         Some(HeapObjectType::Tuple) => match index.as_index_i64() {
-            Some(idx) if idx >= 0 => rt_tuple_get(collection, idx as u64),
-            _ => RuntimeValue::NIL,
+            Some(idx) => {
+                // A negative index counts from the end, as on an array and in
+                // the interpreter. An index outside the tuple is the
+                // interpreter's runtime error on a JIT run, nil elsewhere.
+                let len = rt_tuple_len(collection);
+                let normalized = normalize_index(idx, len);
+                if normalized < 0 || normalized >= len {
+                    report_tuple_index_oob_under_jit(idx, len);
+                    return RuntimeValue::NIL;
+                }
+                rt_tuple_get(collection, normalized as u64)
+            }
+            None => RuntimeValue::NIL,
         },
         Some(HeapObjectType::String) => {
             // `s[i]` (ADR-005): per code point, negative from the end, and an
@@ -6966,6 +7801,7 @@ pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) ->
                     None => {
                         let msg = format!("error: string index {idx} out of bounds");
                         unsafe { super::sffi::contracts::rt_panic(msg.as_ptr(), msg.len() as u64) };
+                        crate::sandbox_exit::before_fatal();
                         std::process::abort();
                     }
                 },
@@ -6982,18 +7818,25 @@ pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) ->
 /// negative or past-the-end index), per the owner decision that `a.get(i)`
 /// returns `T?` on every lane while `a[i]` stays the direct form
 /// (doc/08_tracking/bug/array_get_contract_drift_crypto_2026-10-18.md).
-/// Every other receiver keeps `rt_index_get`'s answer, so dict/tuple/text
-/// `.get` is unchanged. The index arrives as a tagged RuntimeValue, exactly
-/// as for `rt_index_get`, so the codegen boxing rules are shared.
+/// Every other receiver keeps `rt_index_get`'s answer, so dict/text `.get`
+/// is unchanged. A TUPLE receiver keeps nil for an index outside the tuple
+/// or below zero, as on the interpreter: `t.get(i)` is not `t[i]`, whose
+/// out-of-range read `rt_index_get` reports on a JIT run. The index arrives
+/// as a tagged RuntimeValue, exactly as for `rt_index_get`, so the codegen
+/// boxing rules are shared.
 #[no_mangle]
 pub extern "C" fn rt_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
-    if collection.heap_type() == Some(HeapObjectType::Array) {
-        return match index.as_index_i64() {
+    match collection.heap_type() {
+        Some(HeapObjectType::Array) => match index.as_index_i64() {
             Some(idx) => rt_array_at(collection, idx),
             None => rt_option_none(),
-        };
+        },
+        Some(HeapObjectType::Tuple) => match index.as_index_i64() {
+            Some(idx) if idx >= 0 => rt_tuple_get(collection, idx as u64),
+            _ => RuntimeValue::NIL,
+        },
+        _ => rt_index_get(collection, index),
     }
-    rt_index_get(collection, index)
 }
 
 #[cfg(test)]
@@ -7056,6 +7899,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
         eprintln!(
             "error: negative slice step is not supported -- use .reversed() to reverse a string, array, or tuple"
         );
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
 
@@ -7099,7 +7943,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                     let result = if bytes {
                         rt_byte_array_new(result_len.max(1))
                     } else {
-                        array_new_uninit_u64_like(result_len.max(1), (*arr).is_lazy_words())
+                        array_new_uninit_u64_like(result_len.max(1), (*arr).header.gc_flags)
                     };
                     if result.is_nil() {
                         return result;
@@ -7318,18 +8162,50 @@ pub extern "C" fn rt_array_reversed(array: RuntimeValue) -> RuntimeValue {
 pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
+        let polled = crate::sandbox_exit::thread_armed();
         if (*arr).is_lazy_words() {
             // Packed `[i64]`: the raw words are signed, sort them as such.
             let len = (*arr).len as usize;
             if len > 1 && !(*arr).data.is_null() {
-                std::slice::from_raw_parts_mut((*arr).data as *mut i64, len).sort_unstable();
+                let words = std::slice::from_raw_parts_mut((*arr).data as *mut i64, len);
+                if polled {
+                    sandbox_polled_sort(words, i64::cmp);
+                } else {
+                    words.sort_unstable();
+                }
+            }
+            return true;
+        }
+        if (*arr).is_f64_packed() {
+            if polled {
+                // `total_cmp`, the order `primitive_sort::sort_f64` gives the
+                // boxed mirrors below, with deadline polls.
+                let len = (*arr).len as usize;
+                let doubles = std::slice::from_raw_parts_mut((*arr).data as *mut f64, len);
+                sandbox_polled_sort(doubles, f64::total_cmp);
+                return true;
+            }
+            // Order boxed mirrors with the boxed array's own sorter, then store
+            // the doubles back: the same order a boxed `[f64]` gets.
+            let mut boxed: Vec<RuntimeValue> = (*arr).elements().collect();
+            let providers = collection_providers();
+            let report = primitive_sort::sort_runtime_values(&mut boxed, providers.simd_tier);
+            if report.fallback.is_some() {
+                (providers.array_sort)(&mut boxed);
+            }
+            for (i, value) in boxed.iter().enumerate() {
+                *((*arr).data as *mut f64).add(i) = value.as_float();
             }
             return true;
         }
         if (*arr).is_byte_packed() {
             let len = (*arr).len as usize;
             let mut bytes: Vec<u8> = (0..len).map(|i| rt_array_get(array, i as i64).as_int() as u8).collect();
-            bytes.sort_by(rt_sorted_byte_cmp);
+            if polled {
+                sandbox_polled_sort(&mut bytes, rt_sorted_byte_cmp);
+            } else {
+                bytes.sort_by(rt_sorted_byte_cmp);
+            }
             for (i, b) in bytes.into_iter().enumerate() {
                 rt_array_set(array, i as i64, RuntimeValue::from_int(b as i64));
             }
@@ -7340,13 +8216,29 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
             let mut words: Vec<u64> = (0..len)
                 .map(|i| rt_array_get(array, i as i64).as_int() as u64)
                 .collect();
-            words.sort_by(rt_sorted_u64_cmp);
+            if polled {
+                sandbox_polled_sort(&mut words, rt_sorted_u64_cmp);
+            } else {
+                words.sort_by(rt_sorted_u64_cmp);
+            }
             for (i, w) in words.into_iter().enumerate() {
                 rt_array_set(array, i as i64, RuntimeValue::from_int(w as i64));
             }
             return true;
         }
         let slice = (*arr).as_mut_slice();
+        if polled {
+            if sorted_value_order_is_total(slice) {
+                sandbox_polled_sort(slice, rt_sorted_value_cmp);
+            } else {
+                let mut poller = crate::sandbox_exit::Poller::new();
+                stable_merge_sort(slice, |a, b| {
+                    poller.tick();
+                    rt_sorted_value_cmp(a, b)
+                });
+            }
+            return true;
+        }
         let providers = collection_providers();
         let report = primitive_sort::sort_runtime_values(slice, providers.simd_tier);
         if report.fallback.is_some() {
@@ -7679,11 +8571,16 @@ pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) ->
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return -1 };
+            return doubles.iter().position(|&d| d == want).map_or(-1, |i| i as i64);
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return -1 };
             return words.position(want, false).map_or(-1, |i| i as i64);
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for (i, item) in slice.iter().enumerate() {
             if rt_value_eq(*item, value) != 0 {
                 return i as i64;
@@ -7726,11 +8623,16 @@ pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValu
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return -1 };
+            return doubles.iter().rposition(|&d| d == want).map_or(-1, |i| i as i64);
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return -1 };
             return words.position(want, true).map_or(-1, |i| i as i64);
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for (i, item) in slice.iter().enumerate().rev() {
             if rt_value_eq(*item, value) != 0 {
                 return i as i64;
@@ -7781,9 +8683,11 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
             (*dst).len = total;
             return result;
         }
-        if a_words && b_words {
+        // Two word arrays share a raw copy only when both hold integers or both
+        // hold doubles; a mix is rebuilt element by element below.
+        if a_words && b_words && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed() {
             let total = len_a + len_b;
-            let result = array_new_uninit_u64_like(total.max(1), (*arr_a).is_lazy_words() || (*arr_b).is_lazy_words());
+            let result = array_new_uninit_u64_like(total.max(1), (*arr_a).header.gc_flags | (*arr_b).header.gc_flags);
             if result.is_nil() {
                 return result;
             }
@@ -7850,7 +8754,7 @@ pub extern "C" fn rt_array_copy(array: RuntimeValue) -> RuntimeValue {
         // are 8 bytes wide for both the packed-u64 and the generic layout, and
         // one byte wide for the byte-packed layout.
         if (*arr).is_u64_packed() {
-            let result = array_new_uninit_u64_like(len.max(1), (*arr).is_lazy_words());
+            let result = array_new_uninit_u64_like(len.max(1), (*arr).header.gc_flags);
             if result.is_nil() {
                 return result;
             }
@@ -7924,7 +8828,8 @@ pub extern "C" fn rt_array_sum(array: RuntimeValue) -> RuntimeValue {
             // non-wrapping `+=`.
             return RuntimeValue::from_int(words.sum());
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::from_int(0);
         }
@@ -7978,7 +8883,7 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
         // directly (`as_slice()` read a `[u8]` past its buffer, and a word of
         // 2^63 or more is negative once tagged).
         let len = (*arr).len as usize;
-        if (*arr).is_byte_packed() || (*arr).is_u64_packed() {
+        if (*arr).is_byte_packed() || (*arr).is_int_word_packed() {
             if len == 0 || (*arr).data.is_null() {
                 return RuntimeValue::NIL;
             }
@@ -7989,7 +8894,8 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
             };
             return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::NIL;
         }
@@ -8035,7 +8941,7 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
         // directly (`as_slice()` read a `[u8]` past its buffer, and a word of
         // 2^63 or more is negative once tagged).
         let len = (*arr).len as usize;
-        if (*arr).is_byte_packed() || (*arr).is_u64_packed() {
+        if (*arr).is_byte_packed() || (*arr).is_int_word_packed() {
             if len == 0 || (*arr).data.is_null() {
                 return RuntimeValue::NIL;
             }
@@ -8046,7 +8952,8 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
             };
             return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::NIL;
         }
@@ -8080,11 +8987,16 @@ pub extern "C" fn rt_array_count(array: RuntimeValue, value: RuntimeValue) -> i6
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return 0 };
+            return doubles.iter().filter(|&&d| d == want).count() as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return 0 };
             return words.count(want) as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         let mut count = 0i64;
         for item in slice {
             if rt_value_eq(*item, value) != 0 {
@@ -8205,8 +9117,10 @@ pub extern "C" fn rt_array_unique(array: RuntimeValue) -> RuntimeValue {
 
         let result_arr = get_typed_ptr::<RuntimeArray>(result, HeapObjectType::Array).unwrap();
 
+        // Quadratic: the sandbox deadline is read once per element.
         for item in (*arr).elements() {
             // Check if item already exists in result
+            crate::sandbox_exit::poll();
             let mut found = false;
             for existing in (*result_arr).as_slice() {
                 if rt_value_eq(*existing, item) != 0 {
@@ -8308,10 +9222,14 @@ pub extern "C" fn rt_array_all_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            return doubles.iter().all(|&d| d != 0.0) as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             return words.all_nonzero() as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for item in slice {
             // Check if falsy: nil, false, 0, 0.0
             if item.is_nil() {
@@ -8384,10 +9302,14 @@ pub extern "C" fn rt_array_any_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            return doubles.iter().any(|&d| d != 0.0) as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             return words.any_nonzero() as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for item in slice {
             // Check if truthy: not (nil, false, 0, 0.0)
             if item.is_nil() {
@@ -8505,6 +9427,13 @@ pub extern "C" fn rt_array_write_span(
         if let Err(message) = write_span_range_check(dst_off, src_off, count, dst_len, src_len) {
             write_span_fail(&message);
         }
+        let dst_f64 = (*dst_arr).is_f64_packed();
+        if dst_f64 != (*src_arr).is_f64_packed() {
+            // Exactly one side holds raw doubles: this word kernel cannot copy
+            // between the layouts (two packed `[f64]` arrays take the raw word
+            // copy below). Same rule as the C lane.
+            typed_f64_store_type_trap();
+        }
         let dst_bytes = (*dst_arr).is_byte_packed();
         let src_bytes = (*src_arr).is_byte_packed();
         let dst_words = (*dst_arr).is_u64_packed();
@@ -8583,6 +9512,7 @@ fn write_span_range_check(dst_off: i64, src_off: i64, count: i64, dst_len: i64, 
 /// `error: semantic: <message>` on stderr, exit status 1.
 fn write_span_fail(message: &str) -> ! {
     eprintln!("error: semantic: {message}");
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -8616,6 +9546,10 @@ pub extern "C" fn rt_array_fill_span(dst: RuntimeValue, dst_off: i64, count: i64
             write_span_fail(&format!(
                 "fill_span out of range: dst_off={dst_off} count={count} dst_len={dst_len}"
             ));
+        }
+        if (*dst_arr).is_f64_packed() {
+            // `value` is an integer word: a non-float store.
+            typed_f64_store_type_trap();
         }
         let (off, n) = (dst_off as usize, count as usize);
         if (*dst_arr).is_byte_packed() {
@@ -8850,11 +9784,16 @@ pub extern "C" fn rt_contains(collection: RuntimeValue, value: RuntimeValue) -> 
                 return 0;
             };
             unsafe {
+                if let Some(doubles) = (*arr).packed_f64s() {
+                    let Some(want) = f64_store_value(value) else { return 0 };
+                    return doubles.iter().any(|&d| d == want) as u8;
+                }
                 if let Some(words) = (*arr).packed_words() {
                     let Some(want) = words.needle(value) else { return 0 };
                     return words.position(want, false).is_some() as u8;
                 }
-                let slice = (*arr).as_slice();
+                let view = (*arr).tagged_view();
+                let slice = &view[..];
                 for item in slice {
                     if rt_value_eq(*item, value) != 0 {
                         return 1;
@@ -8914,6 +9853,7 @@ pub extern "C" fn rt_contains(collection: RuntimeValue, value: RuntimeValue) -> 
 pub extern "C" fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64 {
     if index < 0 || index >= len {
         eprintln!("PANIC: bounds_check intrinsic index={index} len={len}");
+        crate::sandbox_exit::before_fatal();
         std::process::exit(1);
     }
     0
@@ -10099,7 +11039,7 @@ pub(crate) fn string_index_checked(string: RuntimeValue, index: i64) -> Option<R
         }
         return Some(rt_string_new(unsafe { data.add(want as usize) }, 1));
     }
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+    let s = String::from_utf8_lossy(bytes);
     let c = if index >= 0 {
         s.chars().nth(index as usize)?
     } else {
@@ -10357,5 +11297,214 @@ mod transient_scope_stale_entry_tests {
         let survivor = alloc_at(addr, || rt_string_new(text.as_ptr(), text.len() as u64));
         assert!(rt_transient_array_scope_end());
         assert_eq!(survivor.heap_type(), Some(HeapObjectType::String), "persistent string freed by scope end");
+        assert_eq!(rt_string_free(survivor), 1);
+    }
+
+    #[test]
+    fn cross_thread_free_address_reused_while_paused_survives_scope_end() {
+        let text = "cross-thread-stale-probe";
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let addr = doomed.as_heap_ptr() as usize;
+        let raw_bits = doomed.0;
+        let handle = std::thread::spawn(move || {
+            assert_eq!(rt_string_free(RuntimeValue(raw_bits)), 1);
+        });
+        handle.join().expect("worker thread freed string");
+        assert!(rt_transient_array_scope_pause());
+        // Cross-thread free must have queued `addr` and pause must have drained it:
+        // zero stale entries remain in `scope.objects`, and `by_ptr` stays unambiguous.
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.index_ambiguous);
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn cross_thread_free_address_reused_survives_session_end() {
+        let text = "cross-thread-session-probe";
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let raw_bits = doomed.0;
+        let handle = std::thread::spawn(move || {
+            assert_eq!(rt_string_free(RuntimeValue(raw_bits)), 1);
+        });
+        handle.join().expect("worker thread freed session string");
+        assert!(!session_heap_owns(doomed), "session must untrack cross-thread free");
+        assert!(rt_session_heap_end(session));
+    }
+
+    #[test]
+    fn borrowed_scope_slot_free_address_reused_while_paused_survives_scope_end() {
+        let text = "borrowed-slot-stale-probe";
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let addr = doomed.as_heap_ptr() as usize;
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let _borrow = slot.borrow();
+            assert_eq!(rt_string_free(doomed), 1);
+        });
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.index_ambiguous);
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn borrowed_session_slot_free_no_longer_owns_freed_object() {
+        let text = "borrowed-session-stale-probe";
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        SESSION_HEAP.with(|slot| {
+            let _borrow = slot.borrow();
+            assert_eq!(rt_string_free(doomed), 1);
+        });
+        assert!(!session_heap_owns(doomed));
+        assert!(rt_session_heap_end(session));
+    }
+
+    #[test]
+    fn object_free_unregisters_and_untracks_from_scope() {
+        use super::super::objects::{rt_object_free, rt_object_new};
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_object_new(1, 2);
+        let addr = doomed.as_heap_ptr() as usize;
+        assert!(super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        rt_object_free(doomed);
+        assert!(!super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn closure_free_unregisters_and_untracks_from_scope() {
+        use super::super::objects::{rt_closure_free, rt_closure_new};
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_closure_new(std::ptr::null(), 1);
+        let addr = doomed.as_heap_ptr() as usize;
+        assert!(super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        rt_closure_free(doomed);
+        assert!(!super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+}
+
+#[cfg(test)]
+mod rt_string_chars_tests {
+    use super::*;
+
+    fn raw_str(bytes: &[u8]) -> RuntimeValue {
+        rt_string_new(bytes.as_ptr(), bytes.len() as u64)
+    }
+
+    fn chars_vec(value: RuntimeValue) -> Vec<String> {
+        let arr = rt_string_chars(value);
+        let len = rt_array_len(arr);
+        (0..len)
+            .map(|i| {
+                let item = rt_array_get(arr, i);
+                let item_len = rt_string_len(item) as usize;
+                let item_data = rt_string_data(item);
+                let slice = unsafe { std::slice::from_raw_parts(item_data, item_len) };
+                std::str::from_utf8(slice).expect("rt_string_chars must emit valid UTF-8 chars").to_string()
+            })
+            .collect()
+    }
+
+    fn text_string(value: RuntimeValue) -> String {
+        let len = rt_string_len(value) as usize;
+        let data = rt_string_data(value);
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        std::str::from_utf8(slice).expect("expected valid UTF-8 text").to_string()
+    }
+
+    #[test]
+    fn rt_string_chars_handles_empty_ascii_and_multibyte_utf8() {
+        assert!(chars_vec(raw_str(b"")).is_empty());
+        assert_eq!(chars_vec(raw_str(b"abc")), ["a", "b", "c"]);
+        assert_eq!(chars_vec(raw_str("h\u{e9}llo".as_bytes())), ["h", "\u{e9}", "l", "l", "o"]);
+        assert_eq!(chars_vec(raw_str("a\u{1F600}b".as_bytes())), ["a", "\u{1F600}", "b"]);
+        assert_eq!(rt_array_len(rt_string_chars(RuntimeValue::NIL)), 0);
+    }
+
+    #[test]
+    fn rt_string_chars_handles_mid_char_continuation_byte_from_slice() {
+        // Exact TODO 705 reproducer: "héllo".slice(2, 3) yields raw byte [0xA9].
+        let sliced = rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 3, 1);
+        assert_eq!(rt_string_len(sliced), 1);
+        assert_eq!(chars_vec(sliced), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xa9")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xa9\xa9")), ["\u{FFFD}", "\u{FFFD}"]);
+    }
+
+    #[test]
+    fn rt_string_chars_handles_truncated_and_mixed_invalid_utf8() {
+        assert_eq!(chars_vec(raw_str(b"\xc3")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xe2\x82")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"a\xc3\x28b")), ["a", "\u{FFFD}", "(", "b"]);
+        assert_eq!(chars_vec(raw_str(b"\xf0\x9f\x98")), ["\u{FFFD}"]);
+    }
+
+    #[test]
+    fn sibling_string_helpers_handle_invalid_utf8_slices_without_ub() {
+        let mid_slice = rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 3, 1);
+        let mixed = raw_str(b"a\xc3\x28b");
+        let empty = raw_str(b"");
+
+        assert_eq!(text_string(rt_string_char_at(mid_slice, 0)), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_char_at(mid_slice, -1)), "\u{FFFD}");
+        assert_eq!(rt_string_char_code_at(mid_slice, 0), '\u{FFFD}' as i64);
+        assert_eq!(text_string(string_index_checked(mid_slice, 0).expect("index 0")), "\u{FFFD}");
+        assert!(string_index_checked(mid_slice, 1).is_none());
+
+        assert_eq!(rt_array_len(rt_string_split(mid_slice, empty)), 2);
+        assert_eq!(rt_array_len(rt_string_split_limit(mixed, empty, 3)), 3);
+        assert_eq!(rt_array_len(rt_string_lines(mid_slice)), 1);
+
+        assert_eq!(text_string(rt_string_replace(mid_slice, empty, raw_str(b"x"))), "x\u{FFFD}x");
+        assert_eq!(text_string(rt_string_replace(mixed, raw_str(b"\xc3"), raw_str(b"?"))), "a?(b");
+        assert_eq!(text_string(rt_string_trim(raw_str(b" \xa9 "))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_trim_start(raw_str(b" \xa9"))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_trim_end(raw_str(b"\xa9 "))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_to_upper(mixed)), "A\u{FFFD}(B");
+        assert_eq!(text_string(rt_string_to_lower(raw_str(b"A\xa9B"))), "a\u{FFFD}b");
+
+        assert_eq!(rt_string_to_int(mid_slice), '\u{FFFD}' as i64);
+        assert_eq!(rt_string_to_int_lenient(raw_str(b" 42\xa9")), 42);
+        assert!(rt_string_to_float(mid_slice).is_nil());
+        assert!(rt_string_parse_int(mid_slice).is_nil());
+        assert_eq!(rt_string_is_alpha(mid_slice), 0);
+
+        let parts = rt_array_new(2);
+        rt_array_push(parts, rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 0, 2, 1));
+        rt_array_push(parts, rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 6, 1));
+        assert_eq!(text_string(rt_string_join(parts, empty)), "h\u{e9}llo");
+
+        let idx_opt = rt_string_index_of(raw_str(b"a\xa9b"), mid_slice);
+        assert_eq!(super::super::objects::rt_enum_payload(idx_opt).as_int(), 1);
     }
 }

@@ -1,3 +1,24 @@
+"""
+## Purpose and audience
+Coherent snapshot and immutable CAS acceptance for compiler-cache maintainers. The fixture
+uses canonical absolute, exclusively claimed roots while retaining the original
+positive and hostile-input oracles. This is test portability debt repair.
+
+## Operator workflow
+Review and admit a supported descriptor-bound cache host provider before running
+this spec. Inspect the original typed root/publication failure before any
+secondary digest or readback assertion. Preserve the owned fixture on failure.
+
+## Compatibility and limitations
+Functional status is UNVERIFIED. The selected P1 Windows producer6a34e043
+(recorded source156d68b87ed07d900f0ee4b354a390bd026bf5f0) has an explicitly
+unsupported cache-host authority seam. These known unsupported cases have not
+been rerun. NativeC Windows implementation presence is not RC71 qualification;
+a supported NativeC provider and immutable candidate binding remain pending.
+No permission bypass, fallback, production API change or in-development product
+tag is introduced. Current manual generation is source metadata, not testPASS.
+Tracking: doc/08_tracking/bug/cache_authority_fixture_roots_nonportable_2026_12_01.md
+"""
 # @req REQ-CSM-001 REQ-CSM-002 REQ-CSM-003 REQ-CSM-006
 # @cover src/compiler/10.frontend/snapshot/compile_snapshot_freezer.spl 85%
 # @cover src/compiler/10.frontend/snapshot/resolution_witness_v1.spl 85%
@@ -25,7 +46,22 @@ use compiler.driver.cache.cas.verified_cas_store (
     verified_cas_put_v1, verified_cas_get_v1, verified_cas_object_path_v1
 )
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+
 extern fn rt_getpid() -> i64
+
+# Own only a newly claimed absolute fixture root; preserve preexisting paths.
+fn coherent_cas_owned_root(suffix: text) -> Result<text, text>:
+    val root = path_absolute(get_temp_dir() + "/simple-coherent_cas-{rt_getpid()}-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root) or not file_create_exclusive(root + ".claim", "owned cache fixture\n"):
+        return Err("existing cache fixture must be preserved")
+    if not dir_create_all(root) or not dir_is_real_no_follow(root):
+        return Err("owned cache fixture root creation failed")
+    Ok(root)
+
 extern fn rt_package_create_symlink(target: text, link_path: text) -> i32
 
 fn logical(path: text) -> LogicalSourcePathV1:
@@ -166,8 +202,9 @@ describe "coherent snapshot freezer":
 describe "verified immutable CAS":
     it "shares identical envelopes across checkout-relative presentation roots":
         step("Verify content identity excludes checkout location")
-        val base = "build/test-artifacts/coherent-cas-{rt_getpid()}"
-        dir_remove_all(base)
+        val base = coherent_cas_owned_root("shared").unwrap()
+        expect(dir_create_all(base + "/worktree-a")).to_equal(true)
+        expect(dir_create_all(base + "/worktree-b")).to_equal(true)
         val envelope = canonical_cache_encode_envelope_v1(canonical_cache_kind_source_blob_v1(), 1, [1, 2, 3, 0, 255])
         val first = verified_cas_put_v1("{base}/worktree-a", "source_blob", envelope).unwrap()
         val second = verified_cas_put_v1("{base}/worktree-b", "source_blob", envelope).unwrap()
@@ -176,11 +213,11 @@ describe "verified immutable CAS":
         expect(loaded.present).to_equal(true)
         expect(loaded.canonical_envelope).to_equal(envelope)
         dir_remove_all(base)
+        expect(file_delete(base + ".claim")).to_equal(true)
 
     it "quarantines digest corruption instead of serving bytes":
         step("Reject and quarantine a corrupt immutable object")
-        val base = "build/test-artifacts/coherent-cas-corrupt-{rt_getpid()}"
-        dir_remove_all(base)
+        val base = coherent_cas_owned_root("corrupt").unwrap()
         val envelope = canonical_cache_encode_envelope_v1(canonical_cache_kind_source_blob_v1(), 1, [9, 8, 7])
         val digest = verified_cas_put_v1(base, "source_blob", envelope).unwrap()
         val path = verified_cas_object_path_v1(base, "source_blob", digest).unwrap()
@@ -188,11 +225,11 @@ describe "verified immutable CAS":
         expect(verified_cas_get_v1(base, "source_blob", digest, 1024).is_err()).to_equal(true)
         expect(file_exists(path)).to_equal(false)
         dir_remove_all(base)
+        expect(file_delete(base + ".claim")).to_equal(true)
 
     it "rejects a final-component symlink without reading its target":
         step("Reject CAS pathname substitution attacks")
-        val base = "build/test-artifacts/coherent-cas-symlink-{rt_getpid()}"
-        dir_remove_all(base)
+        val base = coherent_cas_owned_root("symlink").unwrap()
         val envelope = canonical_cache_encode_envelope_v1(canonical_cache_kind_source_blob_v1(), 1, [4, 5, 6])
         val digest = verified_cas_put_v1(base, "source_blob", envelope).unwrap()
         val path = verified_cas_object_path_v1(base, "source_blob", digest).unwrap()
@@ -203,3 +240,4 @@ describe "verified immutable CAS":
         expect(verified_cas_get_v1(base, "source_blob", digest, 1024).is_err()).to_equal(true)
         expect(file_exists(target)).to_equal(true)
         dir_remove_all(base)
+        expect(file_delete(base + ".claim")).to_equal(true)

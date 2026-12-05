@@ -1,0 +1,591 @@
+# Interpreter Backend - struct/object places, indexing, and string interpolation
+#
+# Split from interpreter.spl and interpreter_expr.spl to keep source 11 within
+# Stage3/Stage4 surface bounds.
+
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1}
+use compiler.backend.env.{EvalContext, ResolvedBinding}
+use compiler.backend.objects.{RefRecord}
+use compiler.backend.interpreter.{
+    InterpreterBackendImpl,
+    itrace,
+    resolve_sym_name,
+    interp_enum_discriminant_raw
+}
+
+fn interp_string_segments(value: text) -> [text]:
+    """Literal text around the top-level `{...}` regions of an interpolated
+    string, N+1 segments for N regions. Mirrors MIR's
+    split_interpolation_segments (including `{{`/`}}` escapes) so the
+    segments line up positionally with the interpolation list."""
+    var segments: [text] = []
+    var cur_parts: [text] = []
+    var cur_start: i64 = 0
+    var depth = 0
+    var i = 0
+    val n = value.len()
+    while i < n:
+        val ch = value[i:i + 1]
+        val ch_next = if i + 1 < n: value[i + 1:i + 2] else: ""
+        if depth == 0 and ch == "{" and ch_next == "{":
+            if i > cur_start:
+                cur_parts.push(value[cur_start:i])
+            cur_parts.push("{")
+            i = i + 2
+            cur_start = i
+            continue
+        elif depth == 0 and ch == "}" and ch_next == "}":
+            if i > cur_start:
+                cur_parts.push(value[cur_start:i])
+            cur_parts.push("}")
+            i = i + 2
+            cur_start = i
+            continue
+        elif depth == 0 and ch == "{":
+            if i > cur_start:
+                cur_parts.push(value[cur_start:i])
+            val seg = if cur_parts.len() == 0: "" elif cur_parts.len() == 1: cur_parts[0] else: cur_parts.join("")
+            segments.push(seg)
+            cur_parts = []
+            depth = 1
+            i = i + 1
+            cur_start = i
+            continue
+        elif depth > 0 and ch == "{":
+            depth = depth + 1
+        elif depth > 0 and ch == "}":
+            depth = depth - 1
+            if depth == 0:
+                cur_start = i + 1
+        i = i + 1
+    if depth == 0 and n > cur_start:
+        cur_parts.push(value[cur_start:n])
+    val tail = if cur_parts.len() == 0: "" elif cur_parts.len() == 1: cur_parts[0] else: cur_parts.join("")
+    segments.push(tail)
+    segments
+
+impl InterpreterBackendImpl:
+    fn eval_interpolated_string(value: text, interps: [HirInterpolation], ctx: EvalContext) -> Result<Value, BackendError>:
+        val segments = interp_string_segments(value)
+        var parts: [text] = [segments[0]]
+        var k = 0
+        while k < interps.len() and k + 1 < segments.len():
+            val item: HirInterpolation = interps[k]
+            val part = self.eval_expr(item.expr, ctx)?
+            parts.push(self.value_to_string(part))
+            parts.push(segments[k + 1])
+            k = k + 1
+        val out = if parts.len() == 1: parts[0] else: parts.join("")
+        val string_value: Value = Value.String(out)
+        Ok(string_value)
+
+    fn eval_index_expr(base: HirExpr, index: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+        # Task #112 (class-in-array): reading a CLASS element out of an array
+        # yields the element's `Value.Object(handle)` verbatim so reference
+        # semantics survive container extraction; structs stay inline copies.
+        # Typed rebinds: `base`/`index` erase to ANY on stage4.
+        val idx_base_e: HirExpr = base
+        val idx_key_e: HirExpr = index
+        val idx_base_v = self.deref_value(self.eval_expr(idx_base_e, ctx)?, ctx)
+        val idx_key_v = self.deref_value(self.eval_expr(idx_key_e, ctx)?, ctx)
+        match idx_base_v:
+            case Value.Array(arr_elems):
+                val ae: [Value] = arr_elems
+                match idx_key_v:
+                    case Value.Int(iv):
+                        val idx = if iv < 0: ae.len() + iv else: iv
+                        if idx < 0 or idx >= ae.len():
+                            Err(BackendError.runtime_error("array index out of bounds", Some(span)))
+                        else:
+                            Ok(ae[idx])
+                    case _:
+                        Err(BackendError.type_error("array index must be an integer", Some(span)))
+            case Value.Dict(dict_entries):
+                val de: Dict<text, Value> = dict_entries
+                match idx_key_v:
+                    case Value.String(dk):
+                        if de.has(dk):
+                            val dv: Value = de[dk]
+                            Ok(dv)
+                        else:
+                            Err(BackendError.runtime_error("dict key not found: {dk}", Some(span)))
+                    case _:
+                        Err(BackendError.type_error("dict key must be text", Some(span)))
+            case Value.Tuple(tup_elems):
+                val te: [Value] = tup_elems
+                match idx_key_v:
+                    case Value.Int(ti):
+                        val idx = if ti < 0: te.len() + ti else: ti
+                        if idx < 0 or idx >= te.len():
+                            Err(BackendError.runtime_error("tuple index out of bounds", Some(span)))
+                        else:
+                            Ok(te[idx])
+                    case _:
+                        Err(BackendError.type_error("tuple index must be an integer", Some(span)))
+            case Value.String(str_val):
+                match idx_key_v:
+                    case Value.Int(si):
+                        val idx = if si < 0: str_val.len() + si else: si
+                        if idx < 0 or idx >= str_val.len():
+                            Err(BackendError.runtime_error("string index out of bounds", Some(span)))
+                        else:
+                            Ok(backend_value_string_v1(str_val[idx:idx + 1]))
+                    case _:
+                        Err(BackendError.type_error("string index must be an integer", Some(span)))
+            case _:
+                Err(BackendError.type_error("indexing requires an array", Some(span)))
+
+    # Construct a Value.Struct when a Call's callee names a declared struct or
+    # class (bug doc iteration 21, target (b)). Returns nil when the name is not
+    # a type (so the caller falls through to ordinary call dispatch). Named args
+    # bind by `arg.name`; positional args bind in declared field order.
+    fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        var decl_fields: [HirField] = []
+        var found_type = false
+        # Task #112: classes get REFERENCE semantics (a store handle), structs
+        # keep VALUE semantics (inline Value.Struct). Track which we matched.
+        var is_class = false
+        if ctx.has_struct_index:
+            if ctx.struct_by_name.has(type_name):
+                val s: HirStruct = ctx.struct_by_name[type_name]
+                decl_fields = s.fields
+                found_type = true
+            elif ctx.class_by_name.has(type_name):
+                val c: HirClass = ctx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+                is_class = true
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            if idx.struct_by_name.has(type_name):
+                val s: HirStruct = idx.struct_by_name[type_name]
+                decl_fields = s.fields
+                found_type = true
+            elif idx.class_by_name.has(type_name):
+                val c: HirClass = idx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+                is_class = true
+        if not found_type:
+            # Imported struct/class: its declaration lives in the provider
+            # module. The calling module's scope binding decides which one,
+            # as it does for calls; first-provider `type_owner` (or `fn_owner`
+            # when a manual EvalContext omitted `type_owner`) is the fallback.
+            # When `has_type_owner` is set, a name absent from `type_owner`
+            # is defined by no loaded provider at all, so bail out in O(1)
+            # without touching scope caches or building a decoy module_context.
+            if not ctx.has_fn_owner:
+                return None
+            if ctx.has_type_owner and not ctx.type_owner.has(type_name):
+                return None
+            if val scoped = self.scoped_type_owner_module(type_name, ctx):
+                return self.try_construct_struct(type_name, args, arg_values, self.module_context(scoped, ctx))
+            if ctx.has_type_owner:
+                val owner: HirModule = ctx.type_owner[type_name]
+                if owner.name != ctx.module.name:
+                    return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+            elif ctx.fn_owner.has(type_name):
+                val owner: HirModule = ctx.fn_owner[type_name]
+                if owner.name != ctx.module.name:
+                    return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+            return None
+        var fields: Dict<text, Value> = {}
+        for i in 0..args.len():
+            val arg_t: HirCallArg = args[i]
+            val fname = if arg_t.has_name and arg_t.name != "":
+                arg_t.name
+            elif i < decl_fields.len():
+                val df: HirField = decl_fields[i]
+                df.name
+            else:
+                ""
+            if fname != "" and i < arg_values.len():
+                fields[fname] = arg_values[i]
+        # A field the call omits takes its declared default, evaluated in the
+        # declaring module (ctx is already that module's for an imported type).
+        # Without this, `LinuxOciRequestV1(...)` without `mounts:` built a value
+        # with no `mounts`, and P4 failed with "no such field: mounts".
+        for df in decl_fields:
+            val dfield: HirField = df
+            if dfield.has_default and not fields.has(dfield.name):
+                match self.eval_expr(dfield.default, ctx):
+                    case Ok(dv): fields[dfield.name] = dv
+                    case Err(e): return Some(Err(e))
+        if is_class:
+            # Allocate in the shared store; return a handle-carrying Value.Object.
+            # Copies of this Value copy the int handle, so all holders share the
+            # one record -> reference semantics (Task #112).
+            val handle = ctx.env.store.alloc(type_name, fields)
+            return Some(Ok(Value.Object(ObjectValue(class_name: type_name, handle: handle))))
+        Some(Ok(Value.Struct(type_name, fields)))
+
+    fn struct_with_field(stype: text, sf: Dict<text, Value>, field: text, value: Value) -> Value:
+        """Copy of a value-type struct with one field replaced (the original is untouched)."""
+        var out: Dict<text, Value> = {}
+        for k in sf.keys():
+            val key: text = k
+            out[key] = sf[key]
+        out[field] = value
+        Value.Struct(stype, out)
+
+    fn resolve_ref_id(value: Value) -> i64:
+        match value:
+            case Value.Ref(target, _):
+                val tgt: Value = target
+                match tgt:
+                    case Value.Int(rid): rid
+                    case _: -1
+            case _: -1
+
+    fn deref_value(value: Value, ctx: EvalContext) -> Value:
+        var cur = value
+        var hops: i64 = 0
+        while hops < 8:
+            match cur:
+                case Value.Ref(target, _):
+                    val tgt: Value = target
+                    match tgt:
+                        case Value.Int(rid):
+                            val rec_opt = ctx.env.refs.get_record(rid)
+                            if rec_opt.is_none():
+                                return tgt
+                            val rec: RefRecord = rec_opt.unwrap()
+                            var next_v: Value = rec.value
+                            if rec.var_name != "" and (rec.scope_idx >= 0 or rec.scope_idx == -2):
+                                if val live_v = ctx.env.read_at_scope(rec.scope_idx, rec.var_name):
+                                    if self.resolve_ref_id(live_v) != rid:
+                                        next_v = live_v
+                            cur = next_v
+                        case _:
+                            cur = tgt
+                    hops = hops + 1
+                case _:
+                    return cur
+        cur
+
+    fn write_ref_value(ref_val: Value, new_val: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        match ref_val:
+            case Value.Ref(target, is_mut):
+                if not is_mut:
+                    return Err(BackendError.runtime_error("cannot mutate through immutable reference", Some(span)))
+                val tgt: Value = target
+                match tgt:
+                    case Value.Int(rid):
+                        val rec_opt = ctx.env.refs.get_record(rid)
+                        if rec_opt.is_none():
+                            return Err(BackendError.runtime_error("dangling reference", Some(span)))
+                        val rec: RefRecord = rec_opt.unwrap()
+                        if not rec.mutable:
+                            return Err(BackendError.runtime_error("cannot mutate through immutable reference", Some(span)))
+                        ctx.env.refs.set_value(rid, new_val)
+                        if rec.var_name != "" and (rec.scope_idx >= 0 or rec.scope_idx == -2):
+                            ctx.env.write_at_scope(rec.scope_idx, rec.var_name, new_val)
+                        Ok(())
+                    case _:
+                        Err(BackendError.runtime_error("cannot write through non-place reference", Some(span)))
+            case _:
+                Err(BackendError.type_error("expected reference value", Some(span)))
+
+    fn eval_ref_expr(operand: HirExpr, mutable: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        var var_name: text = ""
+        var scope_idx: i64 = -1
+        val op_kind: HirExprKind = operand.kind
+        match op_kind:
+            case HirExprKind.NamedVar(_sym, n):
+                var_name = n
+            case HirExprKind.Var(sym):
+                var_name = resolve_sym_name(sym, ctx)
+            case _:
+                ()
+        if var_name != "":
+            val binding: ResolvedBinding = ctx.env.resolve_binding(var_name)
+            if binding.scope_index >= 0:
+                scope_idx = binding.scope_index
+            elif binding.value.is_some():
+                scope_idx = -2
+        val cur = self.eval_expr(operand, ctx)?
+        match cur:
+            case Value.Ref(target, existing_mut):
+                val tgt: Value = target
+                match tgt:
+                    case Value.Int(existing_id):
+                        if mutable and not existing_mut:
+                            return Err(BackendError.runtime_error("cannot borrow immutable reference as mutable", Some(span)))
+                        return Ok(Value.Ref(Value.Int(existing_id), mutable))
+                    case _:
+                        ()
+            case _:
+                ()
+        val rid = ctx.env.refs.alloc(cur, mutable, scope_idx, var_name)
+        Ok(Value.Ref(Value.Int(rid), mutable))
+
+    fn assign_compound_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        """Field (`a.f = v`) and index (`xs[i] = v`, `d[k] = v`) targets.
+        Reached after the name match, so it also serves native builds, whose
+        index discriminants never equal the hash("Field") fast path."""
+        match place.kind:
+            case HirExprKind.Field(fbase, ffield, _):
+                val fb: HirExpr = fbase
+                val fname: text = ffield
+                val owner = self.eval_expr(fb, ctx)?
+                match owner:
+                    case Value.Object(objv):
+                        val ov: ObjectValue = objv
+                        var fval = value
+                        if op.?:
+                            val cur = ctx.env.store.get_field(ov.handle, fname)
+                            if cur.is_none():
+                                return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                            fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span)?
+                        ctx.env.store.set_field(ov.handle, fname, fval)
+                        Ok(())
+                    case Value.Ref(_, _):
+                        val inner = self.deref_value(owner, ctx)
+                        match inner:
+                            case Value.Object(objv):
+                                val ov: ObjectValue = objv
+                                var fval = value
+                                if op.?:
+                                    val cur = ctx.env.store.get_field(ov.handle, fname)
+                                    if cur.is_none():
+                                        return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                                    fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span)?
+                                ctx.env.store.set_field(ov.handle, fname, fval)
+                                Ok(())
+                            case Value.Struct(stype, sfields):
+                                val sf: Dict<text, Value> = sfields
+                                if not sf.has(fname):
+                                    return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                                val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[fname], value, span)? else: value
+                                self.write_ref_value(owner, self.struct_with_field(stype, sf, fname, fval), ctx, span)
+                            case _:
+                                Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
+                    case Value.Struct(stype, sfields):
+                        val sf: Dict<text, Value> = sfields
+                        if not sf.has(fname):
+                            return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                        val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[fname], value, span)? else: value
+                        self.store_place(fb, self.struct_with_field(stype, sf, fname, fval), ctx, span)
+                    case _:
+                        Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
+            case HirExprKind.Index(ibase, iexpr):
+                val ib: HirExpr = ibase
+                val raw_container = self.eval_expr(ib, ctx)?
+                val container = self.deref_value(raw_container, ctx)
+                val key = self.deref_value(self.eval_expr(iexpr, ctx)?, ctx)
+                match container:
+                    case Value.Array(elements):
+                        match key:
+                            case Value.Int(i):
+                                val idx = if i < 0: elements.len() + i else: i
+                                if idx < 0 or idx >= elements.len():
+                                    return Err(BackendError.runtime_error("index out of bounds: {i}", Some(span)))
+                                var assigned: Value = value
+                                if op.?:
+                                    assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, span)?
+                                var updated: [Value] = elements
+                                updated[idx] = assigned
+                                val new_arr = backend_value_array_v1(updated)
+                                if self.resolve_ref_id(raw_container) >= 0:
+                                    self.write_ref_value(raw_container, new_arr, ctx, span)
+                                else:
+                                    self.store_place(ib, new_arr, ctx, span)
+                            case _:
+                                Err(BackendError.runtime_error("array index must be an integer", Some(span)))
+                    case Value.Dict(entries):
+                        match key:
+                            case Value.String(k):
+                                val de: Dict<text, Value> = entries
+                                var dval = value
+                                if op.?:
+                                    if not de.has(k):
+                                        return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
+                                    dval = self.apply_assign_op(op.unwrap(), de[k], value, span)?
+                                var out: Dict<text, Value> = de
+                                out[k] = dval
+                                val new_dict = Value.Dict(out)
+                                if self.resolve_ref_id(raw_container) >= 0:
+                                    self.write_ref_value(raw_container, new_dict, ctx, span)
+                                else:
+                                    self.store_place(ib, new_dict, ctx, span)
+                            case _:
+                                Err(BackendError.runtime_error("dict key must be text", Some(span)))
+                    case _:
+                        Err(BackendError.not_implemented("index assignment target must be an array or dict"))
+            case HirExprKind.Unary(uop, inner):
+                val uop_t: HirUnaryOp = uop
+                match uop_t:
+                    case HirUnaryOp.Deref:
+                        val ref_v = self.eval_expr(inner, ctx)?
+                        var new_v = value
+                        if op.?:
+                            val cur_v = self.deref_value(ref_v, ctx)
+                            new_v = self.apply_assign_op(op.unwrap(), cur_v, value, span)?
+                        self.write_ref_value(ref_v, new_v, ctx, span)
+                    case _:
+                        Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
+            case _:
+                Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
+
+    fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        """Write `value` to an assignable place: a variable, or a field of a
+        class instance / value-type struct (nested struct fields are rebuilt
+        outward until a variable or a class instance owns them)."""
+        val place_disc = interp_enum_discriminant_raw(place.kind)
+        if place_disc == 21232742 or place_disc == 14:  # hash("Field") | native index
+            match place.kind:
+                case HirExprKind.Field(pbase, pfield, _):
+                    val pb: HirExpr = pbase
+                    val pf: text = pfield
+                    val owner = self.eval_expr(pb, ctx)?
+                    match owner:
+                        case Value.Object(objv):
+                            val ov: ObjectValue = objv
+                            ctx.env.store.set_field(ov.handle, pf, value)
+                            return Ok(())
+                        case Value.Ref(_, _):
+                            val inner = self.deref_value(owner, ctx)
+                            match inner:
+                                case Value.Object(objv):
+                                    val ov: ObjectValue = objv
+                                    ctx.env.store.set_field(ov.handle, pf, value)
+                                    return Ok(())
+                                case Value.Struct(stype, sfields):
+                                    val sf: Dict<text, Value> = sfields
+                                    return self.write_ref_value(owner, self.struct_with_field(stype, sf, pf, value), ctx, span)
+                                case _:
+                                    return Err(BackendError.not_implemented("field assignment target must be a class instance"))
+                        case Value.Struct(stype, sfields):
+                            val sf: Dict<text, Value> = sfields
+                            return self.store_place(pb, self.struct_with_field(stype, sf, pf, value), ctx, span)
+                        case _:
+                            return Err(BackendError.not_implemented("field assignment target must be a class instance"))
+                case _:
+                    pass
+        val place_kind: HirExprKind = place.kind
+        var name: text = ""
+        match place_kind:
+            case HirExprKind.NamedVar(_psym, pname):
+                name = pname
+            case HirExprKind.Var(psym2):
+                name = resolve_sym_name(psym2, ctx)
+            case _:
+                name = ""
+        if name == "":
+            return self.assign_compound_place(place, None, value, ctx, span)
+        # A `me` method's struct receiver is not copied back to the caller, so
+        # a write through `self` would be silently lost: refuse it instead.
+        if name == "self":
+            return Err(BackendError.not_implemented("struct field assignment through self is not written back to the caller"))
+        if val cur_v = ctx.env.lookup(name):
+            match cur_v:
+                case Value.Ref(_, _):
+                    return self.write_ref_value(cur_v, value, ctx, span)
+                case _:
+                    ()
+        ctx.env.assign(name, value)
+        if ctx.strict_mem:
+            ctx.env.clear_uninit(name)
+        Ok(())
+
+    fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+        val new_value = self.eval_expr(value, ctx)?
+        # Task #112: field assignment on a CLASS instance (`c.x = v`).
+        # `target.kind` may be a struct-shadowed `Field` whose pattern
+        # test is always-true on stage4, so DISC-DISPATCH on the target's
+        # discriminant (hash("Field")=21232742) BEFORE the name match,
+        # mirroring the eval_expr Field pre-dispatch. The mutation goes
+        # through the shared store so every holder of the handle sees it.
+        val tgt_disc_c: i64 = interp_enum_discriminant_raw(target.kind)
+        if tgt_disc_c == 21232742 or tgt_disc_c == 14:  # hash("Field") | native index
+            match target.kind:
+                case HirExprKind.Field(fbase, ffield, _):
+                    val ab: HirExpr = fbase
+                    val afld: text = ffield
+                    val base_v = self.eval_expr(ab, ctx)?
+                    match base_v:
+                        case Value.Object(objv):
+                            val ov: ObjectValue = objv
+                            if op.?:
+                                val cur = ctx.env.store.get_field(ov.handle, afld)
+                                if cur.is_none():
+                                    return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
+                                val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span)?
+                                ctx.env.store.set_field(ov.handle, afld, combined)
+                            else:
+                                ctx.env.store.set_field(ov.handle, afld, new_value)
+                            return Ok(())
+                        case Value.Ref(_, _):
+                            val inner = self.deref_value(base_v, ctx)
+                            match inner:
+                                case Value.Object(objv):
+                                    val ov: ObjectValue = objv
+                                    if op.?:
+                                        val cur = ctx.env.store.get_field(ov.handle, afld)
+                                        if cur.is_none():
+                                            return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
+                                        val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span)?
+                                        ctx.env.store.set_field(ov.handle, afld, combined)
+                                    else:
+                                        ctx.env.store.set_field(ov.handle, afld, new_value)
+                                    return Ok(())
+                                case Value.Struct(stype, sfields):
+                                    val sf: Dict<text, Value> = sfields
+                                    if not sf.has(afld):
+                                        return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
+                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[afld], new_value, span)? else: new_value
+                                    return self.write_ref_value(base_v, self.struct_with_field(stype, sf, afld, fval), ctx, span)
+                                case _:
+                                    return Err(BackendError.not_implemented("field assignment target must be a class instance"))
+                        case Value.Struct(stype, sfields):
+                            # Value-type struct: rebuild it with the
+                            # field replaced and store it back into
+                            # the place it was read from.
+                            val sf: Dict<text, Value> = sfields
+                            if not sf.has(afld):
+                                return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
+                            val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[afld], new_value, span)? else: new_value
+                            return self.store_place(ab, self.struct_with_field(stype, sf, afld, fval), ctx, span)
+                        case _:
+                            return Err(BackendError.not_implemented("field assignment target must be a class instance"))
+                case _:
+                    pass
+        # Resolve the assignment target name. Idents lower to NamedVar
+        # (reliable `name`); a plain Var carries a SymbolId resolved via
+        # ctx.names (iteration 21, target (a)).
+        val tgt_kind_v: HirExprKind = target.kind
+        var tgt_name: text = ""
+        match tgt_kind_v:
+            case HirExprKind.NamedVar(_asym, aname):
+                tgt_name = aname
+            case HirExprKind.Var(asym2):
+                tgt_name = resolve_sym_name(asym2, ctx)
+            case _:
+                tgt_name = ""
+        if tgt_name == "":
+            self.assign_compound_place(target, op, new_value, ctx, span)
+        else:
+            if op.?:
+                val binding: ResolvedBinding = ctx.env.resolve_binding(tgt_name)
+                val old_value: Value? = binding.value
+                if old_value.is_none():
+                    return Err(BackendError.runtime_error("undefined variable", Some(span)))
+                # M5 strict-mem (SIMPLE_STRICT_MEM): a compound assign
+                # (`x += v`) reads the current value of `x` before
+                # combining, so it is a read like any other and traps
+                # the same way the Var/NamedVar eval_expr arms do.
+                if ctx.strict_mem and ctx.env.is_uninit(tgt_name):
+                    return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{tgt_name}'", Some(span)))
+                val combined = self.apply_assign_op(op.unwrap(), old_value.unwrap(), new_value, span)?
+                # Compound operators compute values without changing lexical scopes.
+                ctx.env.store_binding(binding.scope_index, tgt_name, combined)
+            else:
+                ctx.env.assign(tgt_name, new_value)
+            # First real write clears the strict-mem uninit mark
+            # (mirrors CowEnv::insert/assign in the Rust seed).
+            if ctx.strict_mem:
+                ctx.env.clear_uninit(tgt_name)
+            Ok(())

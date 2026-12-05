@@ -97,6 +97,7 @@ pub fn worker_hir_pool_pin_close_action_v1(all_stopped: bool, has_pin: bool,
 pub class WorkerHirSharedExecPinV1:
     var _executable: [OwnedExecutablePin]
     var _digest: [u8]
+    var _producer_digest: text
     var _capability_bits: i64
     var _reason: text
     var _uncertain_launch: bool
@@ -346,9 +347,18 @@ fn _worker_hir_owner_start_with_pin_v1(profile: WorkerHirProfileV1, binary: text
 
     owner
 
+# The source-closure receipt names the main image. Observation V4 instead
+# requires the process pin's complete identity, including any sealed libraries.
+fn worker_hir_launch_digest_v1(executable: OwnedExecutablePin,
+        producer_digest: text) -> Result<[u8], text>:
+    val admitted = executable.producer_digest()?
+    if worker_hir_digest_hex_v1(admitted) != producer_digest:
+        return Err("HIR worker launch pin differs from admitted closure producer")
+    executable.digest()
+
 pub fn worker_hir_shared_exec_pin_open_v1(profile: WorkerHirProfileV1,
         binary: text) -> WorkerHirSharedExecPinV1:
-    var shared = WorkerHirSharedExecPinV1(_executable: [], _digest: [],
+    var shared = WorkerHirSharedExecPinV1(_executable: [], _digest: [], _producer_digest: "",
         _capability_bits: 0, _reason: "", _uncertain_launch: false, _closed: false)
     if _worker_hir_has_unretired_authority_v1():
         shared._reason = "an earlier HIR owner still lacks retirement authority"
@@ -369,7 +379,7 @@ pub fn worker_hir_shared_exec_pin_open_v1(profile: WorkerHirProfileV1,
         case Err(message):
             shared._reason = message
             return shared
-    val digest = match executable.digest():
+    val digest = match worker_hir_launch_digest_v1(executable, profile.closure.binding.producer_digest):
         case Ok(value): value
         case Err(message):
             match executable.close():
@@ -380,17 +390,8 @@ pub fn worker_hir_shared_exec_pin_open_v1(profile: WorkerHirProfileV1,
                     shared._uncertain_launch = true
                     _worker_hir_retained_shared_pins_v1.push(shared)
             return shared
-    if worker_hir_digest_hex_v1(digest) != profile.closure.binding.producer_digest:
-        match executable.close():
-            case Ok(_):
-                shared._reason = "HIR worker launch pin differs from admitted closure producer"
-            case Err(close_message):
-                shared._executable = [executable]
-                shared._reason = close_message
-                shared._uncertain_launch = true
-                _worker_hir_retained_shared_pins_v1.push(shared)
-        return shared
     shared._executable = [executable]
+    shared._producer_digest = profile.closure.binding.producer_digest
     shared._digest = digest
     shared
 
@@ -417,7 +418,7 @@ pub fn worker_hir_owner_start_borrowed_v1(profile: WorkerHirProfileV1, binary: t
         else:
             owner.close_pins()
         return owner
-    if worker_hir_digest_hex_v1(shared_pin._digest) != profile.closure.binding.producer_digest:
+    if shared_pin._producer_digest != profile.closure.binding.producer_digest:
         owner.reason = "HIR worker launch pin differs from admitted closure producer"
         owner.close_pins()
         return owner
@@ -480,16 +481,12 @@ pub fn worker_hir_owner_start_v1(profile: WorkerHirProfileV1, binary: text,
             owner.close_pins()
             return owner
     owner.executable = [executable]
-    val digest = match executable.digest():
+    val digest = match worker_hir_launch_digest_v1(executable, profile.closure.binding.producer_digest):
         case Ok(value): value
         case Err(message):
             owner.reason = message
             owner.close_pins()
             return owner
-    if worker_hir_digest_hex_v1(digest) != profile.closure.binding.producer_digest:
-        owner.reason = "HIR worker launch pin differs from admitted closure producer"
-        owner.close_pins()
-        return owner
     _worker_hir_owner_start_with_pin_v1(profile, binary, shard,
         executable, digest, capabilities.capability_bits, true)
 

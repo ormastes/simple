@@ -54,6 +54,8 @@
 # from a pipeline: $? is the LAST command's.
 
 set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 # Byte-order collation for every sort/comm below. The scan sorts name lists with
 # `sort -u` and intersects them with `comm`, which is only correct when both
@@ -526,7 +528,7 @@ scan_installed_hooks() {
         [ -n "$_h" ] || continue
         _b=${_h##*/}
         if [ -L "$_h" ]; then
-            _target=$(readlink -f "$_h" 2>/dev/null || printf '')
+            _target=$(host_readlink_f "$_h" 2>/dev/null || printf '')
             case "$_target" in
                 "$_root_phys"/*)
                     _rel=${_target#"$_root_phys"/}
@@ -923,6 +925,26 @@ FIXTURE
         _assert "--rev does not read the working copy's baseline" no \
             "$(_seen 'stale_baseline_missing=st-rev-ghost.shs' "$_revout")"
 
+        # Keep the valid scripts and workflow trees but add a tracked source
+        # whose blob was never written. Archive must report the unreadable
+        # commit rather than classifying the partial tree as a PASS.
+        _broken_rev=$(
+            cd "$_rt" &&
+            _missing=$(printf 'guard wiring fixture missing blob\n' | git hash-object --stdin) &&
+            _src=$(printf '100644 blob %s\tevidence.spl\n' "$_missing" | git mktree --missing) &&
+            git ls-tree HEAD > .git/selftest-root-tree &&
+            printf '040000 tree %s\tsrc\n' "$_src" >> .git/selftest-root-tree &&
+            _tree=$(git mktree < .git/selftest-root-tree) &&
+            git commit-tree "$_tree" -p HEAD -m 'fixture with an unreadable scan root'
+        )
+        _brokenout=$(cd "$_rt" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+            GUARD_WIRING_SELFTEST_CHILD=1 sh "$_self" --rev "$_broken_rev" 2>&1)
+        _brokenrc=$?
+        _assert "--rev exits 2 when a tracked archive root is incomplete" 2 "$_brokenrc"
+        _assert "--rev identifies a failed archive or extraction" yes \
+            "$(_seen 'ERROR .*could not materialise committed scan roots' "$_brokenout")"
+
+
         # The SAME tree scanned as a working tree must DISAGREE on BOTH axes,
         # proving the two paths differ rather than both being blind.
         _wtout=$(cd "$_rt" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
@@ -941,7 +963,7 @@ FIXTURE
         echo "Fix the scan. Do NOT delete these fixtures."
         return 1
     fi
-    echo "check-guard-wiring: selftest 43/43 fixtures correct"
+    echo "check-guard-wiring: selftest 45/45 fixtures correct"
     return 0
 }
 
@@ -1048,24 +1070,38 @@ if [ -n "$REV" ]; then
         echo "check-guard-wiring: ERROR — nothing was checked: --generate-baseline is incompatible with --rev"
         exit 2
     fi
-    if ! git -C "$REPO_ROOT" rev-parse --verify --quiet "$REV^{commit}" >/dev/null 2>&1; then
+    if ! SCAN_REV=$(git -C "$REPO_ROOT" rev-parse --verify --quiet --end-of-options "$REV^{commit}"); then
         echo "check-guard-wiring: ERROR — nothing was checked: not a commit in $REPO_ROOT: $REV"
         exit 2
     fi
-    mkdir -p "$WD/rev"
-    # Exactly the trees scan_wiring reads: the guard directories, the roots
-    # (.github/workflows, scripts/hooks) and the searchdirs it greps for edges
-    # (scripts .github src bin tools config), minus the vendored trees named
-    # in CLAUDE.md's Owned-Code Scope. 312 MB / 1.2s with the exclusions
-    # against 2.0 GB / 19s without, and the exclusion was verified not to
-    # change the verdict. Separate tolerant invocations: `git archive` fails
-    # the WHOLE archive on a pathspec that matches nothing.
-    for _tree in scripts .github src bin tools config; do
-        ( cd "$REPO_ROOT" && git archive "$REV" -- "$_tree" \
+
+    # List the available roots first so legitimately absent roots do not
+    # invalidate the archive. A tracked root must be a directory.
+    if ! git -C "$REPO_ROOT" ls-tree --full-tree "$SCAN_REV" -- scripts .github src bin tools config > "$WD/rev-tree" ||
+        ! awk '$2 != "tree" { exit 2 } { print $4 }' "$WD/rev-tree" > "$WD/rev-roots"; then
+        echo "check-guard-wiring: ERROR — nothing was checked: could not enumerate scan roots at $SCAN_REV"
+        exit 2
+    fi
+    set --
+    while IFS= read -r _tree; do
+        set -- "$@" "$_tree"
+    done < "$WD/rev-roots"
+    if [ "$#" -eq 0 ] || ! mkdir -p "$WD/rev"; then
+        echo "check-guard-wiring: ERROR — nothing was checked: no scan roots could be prepared at $SCAN_REV"
+        exit 2
+    fi
+
+    # Keep the archive streamed. The marker records producer success so an
+    # extraction success cannot mask a failed git archive.
+    if ! (
+        git -C "$REPO_ROOT" archive "$SCAN_REV" -- "$@" \
             ':(exclude,glob)src/compiler_rust/vendor/**' \
-            ':(exclude,glob)src/runtime/vendor/**' ) 2>/dev/null \
-          | tar -x -C "$WD/rev" 2>/dev/null || true
-    done
+            ':(exclude,glob)src/runtime/vendor/**' &&
+        : > "$WD/rev-archive-ok"
+    ) | tar -x -C "$WD/rev" || [ ! -f "$WD/rev-archive-ok" ]; then
+        echo "check-guard-wiring: ERROR — nothing was checked: could not materialise committed scan roots at $SCAN_REV"
+        exit 2
+    fi
     if [ ! -d "$WD/rev/scripts/check" ]; then
         echo "check-guard-wiring: ERROR — nothing was checked: could not materialise $REV"
         exit 2

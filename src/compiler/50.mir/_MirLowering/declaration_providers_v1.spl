@@ -84,13 +84,18 @@ fn mir_provider_function_name_declaration_v1(owner: text, symbols: SymbolTable,
         function.is_extern, function.has_export_attr, function.func_attr, is_entry_module)
 
 fn native_trait_sorted_declaration_method_names_v1(trait_decl: MirHirTraitDeclarationV1) -> [text]:
+    var seen: Dict<text, bool> = {}
     var names: [text] = []
     for raw_method in trait_decl.methods:
         val method: MirHirFunctionDeclarationV1 = raw_method
-        if not names.contains(method.name): names.push(method.name)
+        if not seen.contains(method.name):
+            seen[method.name] = true
+            names.push(method.name)
     for raw_method in trait_decl.defaults:
         val method: MirHirFunctionDeclarationV1 = raw_method
-        if not names.contains(method.name): names.push(method.name)
+        if not seen.contains(method.name):
+            seen[method.name] = true
+            names.push(method.name)
     names.sort()
 
 impl MirLowering:
@@ -769,15 +774,18 @@ impl MirLowering:
                 var safe = declaration.assoc_types.len() == 0 and declaration.supertraits.len() == 0
                 val method_names = native_trait_sorted_declaration_method_names_v1(declaration)
                 if method_names.len() != declaration.methods.len() + declaration.defaults.len(): safe = false
+                var methods_by_name: Dict<text, MirHirFunctionDeclarationV1> = {}
+                for raw_method in declaration.defaults:
+                    val method: MirHirFunctionDeclarationV1 = raw_method
+                    methods_by_name[method.name] = method
+                for raw_method in declaration.methods:
+                    val method: MirHirFunctionDeclarationV1 = raw_method
+                    methods_by_name[method.name] = method
                 for method_name in method_names:
                     var selected: MirHirFunctionDeclarationV1? = None
-                    for raw_method in declaration.methods:
-                        val method: MirHirFunctionDeclarationV1 = raw_method
-                        if method.name == method_name: selected = method
-                    if selected == None:
-                        for raw_method in declaration.defaults:
-                            val method: MirHirFunctionDeclarationV1 = raw_method
-                            if method.name == method_name: selected = method
+                    if methods_by_name.contains(method_name):
+                        val resolved_method: MirHirFunctionDeclarationV1 = methods_by_name[method_name]
+                        selected = resolved_method
                     if val method = selected:
                         if method.is_static or method.type_params.len() != 0: safe = false
                         var params: [HirType] = []
@@ -807,7 +815,7 @@ impl MirLowering:
                     if not self.native_trait_layout_matches(self.native_trait_layouts[existing], layout):
                         self.error_fatal("conflicting native trait declaration ABI: {owner}", Some(declaration.span))
                 else:
-                    self.native_trait_layouts.push(layout)
+                    self.append_native_trait_layout_v1(layout)
 
     me register_native_trait_implementations_from_declarations_v1(module: MirHirModuleDeclarationsV1):
         # Preserve the no-op path for modules with only inherent impls.
@@ -878,7 +886,7 @@ impl MirLowering:
                             methods.push("")
                     else:
                         methods.push("")
-                self.native_trait_implementations.push(NativeTraitImplementation(
+                self.append_native_trait_implementation_v1(NativeTraitImplementation(
                     trait_owner: owner, concrete_owner: concrete_owner, methods: methods,
                     concrete_type: self.relocate_provider_type(implementation.type_, module.symbols),
                     concrete_name: concrete.name, reference_semantics: concrete.kind == SymbolKind.Class,

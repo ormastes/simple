@@ -160,38 +160,62 @@ struct WorkStealingQueue:
 
     Each scheduler has local queue + can steal from others.
     """
-    local: [usize]       # Task IDs - local push/pop
-    steal_end: usize     # Index for stealing
+    local: [usize]       # Backing storage for local push/pop
+    steal_end: usize     # Index for stealing (head)
+    local_tail: usize    # Logical end index (tail) for O(1) push/pop
 
     static fn new() -> WorkStealingQueue:
-        WorkStealingQueue(local: [], steal_end: 0)
+        WorkStealingQueue(local: [], steal_end: 0, local_tail: 0)
 
     me push(task_id: usize):
         """Push to local end."""
-        self.local = self.local.push(task_id)
+        if self.local_tail < self.local.len():
+            self.local[self.local_tail] = task_id
+        else:
+            self.local = self.local.push(task_id)
+        self.local_tail = self.local_tail + 1
 
     me pop() -> Option<usize>:
-        """Pop from local end (LIFO for locality)."""
-        if self.local.is_empty():
+        """Pop from local end (LIFO for locality) in amortized O(1)."""
+        if self.steal_end >= self.local_tail:
+            if not self.local.is_empty():
+                self.local = []
+                self.steal_end = 0
+                self.local_tail = 0
             return None
-        val last = self.local.len() - 1
-        val id = self.local[last]
-        self.local = self.local[0:last]
+        self.local_tail = self.local_tail - 1
+        val id = self.local[self.local_tail]
+        if self.steal_end >= self.local_tail:
+            self.local = []
+            self.steal_end = 0
+            self.local_tail = 0
+        elif self.steal_end >= 64 and self.steal_end >= self.local_tail - self.steal_end:
+            self.local = self.local[self.steal_end:self.local_tail]
+            self.local_tail = self.local_tail - self.steal_end
+            self.steal_end = 0
         Some(id)
 
     me steal() -> Option<usize>:
         """Steal from other end (FIFO)."""
-        if self.steal_end >= self.local.len():
+        if self.steal_end >= self.local_tail:
             return None
         val id = self.local[self.steal_end]
         self.steal_end = self.steal_end + 1
+        if self.steal_end >= self.local_tail:
+            self.local = []
+            self.steal_end = 0
+            self.local_tail = 0
+        elif self.steal_end >= 64 and self.steal_end >= self.local_tail - self.steal_end:
+            self.local = self.local[self.steal_end:self.local_tail]
+            self.local_tail = self.local_tail - self.steal_end
+            self.steal_end = 0
         Some(id)
 
     fn is_empty() -> bool:
-        self.local.is_empty()
+        self.steal_end >= self.local_tail
 
     fn len() -> usize:
-        self.local.len() - self.steal_end
+        if self.local_tail > self.steal_end: self.local_tail - self.steal_end else: 0
 
 # ============================================================================
 # HostScheduler - Work-Stealing Scheduler
@@ -474,7 +498,7 @@ impl HostScheduler:
             for other in 0..self.worker_count:
                 if other != worker_id:
                     val stolen = self.workers[other].steal()
-                    if stolen != nil:
+                    if stolen.is_some():
                         task_id = stolen
                         break
 

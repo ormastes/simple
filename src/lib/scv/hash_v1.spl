@@ -1,0 +1,81 @@
+# SCV Multi-Hash Facade v1 (SCVN-H01..H04).
+#
+# Computes purpose-separated SHA-256 (legacy compatibility), BLAKE3-256 (durable
+# native identity), and XXH3-128 (trusted fast lookup) digests through the
+# canonical hash_policy_v1 and std.common crypto/hash owners.
+#
+# Security invariant: fast non-cryptographic hashes (xxh3) never substitute for
+# cryptographic digests; alias verification requires valid 64-char lowercase
+# hex digests for both SHA-256 and BLAKE3 and fails closed on mismatch.
+
+use std.common.hash.hash_policy_v1.{
+    HASH_POLICY_V1_SHA256_LEGACY,
+    HASH_POLICY_V1_BLAKE3_256,
+    HASH_POLICY_V1_XXH3_128,
+    HASH_POLICY_V1_GXHASH_128,
+    HashDigestV1,
+    hash_policy_v1_digest
+}
+use std.common.text_bytes.{text_to_utf8_bytes}
+
+pub struct ScvMultiDigestV1:
+    sha256: text
+    blake3: text
+    xxh3: text
+
+fn _is_lowercase_hex_len_v1(value: text, expected_len: i64) -> bool:
+    if value.byte_len() != expected_len:
+        return false
+    for code in value.bytes():
+        val is_digit = code >= 48u8 and code <= 57u8
+        val is_lower_hex = code >= 97u8 and code <= 102u8
+        if not (is_digit or is_lower_hex):
+            return false
+    true
+
+pub fn scv_multi_hash_bytes_v1(bytes: [u8]) -> ScvMultiDigestV1:
+    val sha_res = hash_policy_v1_digest(HASH_POLICY_V1_SHA256_LEGACY, bytes)
+    val b3_res = hash_policy_v1_digest(HASH_POLICY_V1_BLAKE3_256, bytes)
+    val xxh_res = hash_policy_v1_digest(HASH_POLICY_V1_XXH3_128, bytes)
+    ScvMultiDigestV1(
+        sha256: if sha_res.status == "ok": sha_res.hex else: "",
+        blake3: if b3_res.status == "ok": b3_res.hex else: "",
+        xxh3: if xxh_res.status == "ok": xxh_res.hex else: ""
+    )
+
+pub fn scv_multi_hash_text_v1(content: text) -> ScvMultiDigestV1:
+    scv_multi_hash_bytes_v1(text_to_utf8_bytes(content))
+
+@allow(primitive_api)  # Digest verification boolean status
+pub fn scv_digest_alias_verify_bytes_v1(expected_sha256: text, expected_blake3: text, bytes: [u8]) -> bool:
+    if not _is_lowercase_hex_len_v1(expected_sha256, 64):
+        return false
+    if not _is_lowercase_hex_len_v1(expected_blake3, 64):
+        return false
+    val sha_res = hash_policy_v1_digest(HASH_POLICY_V1_SHA256_LEGACY, bytes)
+    if sha_res.status != "ok" or sha_res.hex != expected_sha256:
+        return false
+    val b3_res = hash_policy_v1_digest(HASH_POLICY_V1_BLAKE3_256, bytes)
+    if b3_res.status != "ok" or b3_res.hex != expected_blake3:
+        return false
+    true
+
+@allow(primitive_api)  # Digest verification boolean status
+pub fn scv_digest_alias_verify_v1(expected_sha256: text, expected_blake3: text, content: text) -> bool:
+    scv_digest_alias_verify_bytes_v1(expected_sha256, expected_blake3, text_to_utf8_bytes(content))
+
+pub fn scv_hash_for_purpose_v1(purpose: text, bytes: [u8]) -> HashDigestV1:
+    if purpose == "lookup" or purpose == "xxh3-128":
+        return hash_policy_v1_digest(HASH_POLICY_V1_XXH3_128, bytes)
+    if purpose == "lookup-gxhash" or purpose == "gxhash-128":
+        return hash_policy_v1_digest(HASH_POLICY_V1_GXHASH_128, bytes)
+    if purpose == "durable" or purpose == "secure" or purpose == "blake3-256":
+        return hash_policy_v1_digest(HASH_POLICY_V1_BLAKE3_256, bytes)
+    if purpose == "legacy" or purpose == "sha256":
+        return hash_policy_v1_digest(HASH_POLICY_V1_SHA256_LEGACY, bytes)
+    hash_policy_v1_digest(purpose, bytes)
+
+export ScvMultiDigestV1
+export scv_multi_hash_bytes_v1, scv_multi_hash_text_v1
+export scv_digest_alias_verify_bytes_v1, scv_digest_alias_verify_v1
+export scv_hash_for_purpose_v1

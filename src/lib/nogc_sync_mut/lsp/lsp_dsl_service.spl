@@ -1,0 +1,444 @@
+# LSP Shared DSL & Source-Profile Service Adapter (M5, LSP-01..LSP-10)
+#
+# Routes LSP completions, hover, semantic tokens, diagnostics, and block-to-file
+# extract preview through the compiler-owned `LanguageServiceSessionV1` and
+# `SessionBlockCatalog`, using editor overlays first (including external `.sql`
+# files) without executing application code or loading codegen backends.
+
+use compiler.blocks.session_catalog.{SessionBlockCatalog}
+use compiler.blocks.definition.{Completion, CompletionKind}
+use compiler.blocks.language_service.{
+    AnalysisCompletenessV1, LanguageSnapshotV1, SourcePositionIndexV1,
+    LanguageDiagnosticV1, LanguageDomainProviderV1, LanguageProviderSlotV1,
+    LanguageProviderRegistryV1, LanguageAnalysisResultV1,
+    LanguageCompletionResultV1, LanguageHoverResultV1,
+    LanguageSemanticTokensResultV1, LanguageExtractPreviewV1,
+    LanguageServiceSessionV1, is_external_dsl_file_v1,
+    has_potential_domain_region_v1
+}
+use lazy compiler.blocks.sql_language_provider.{
+    sql_language_provider_slot_v1, default_language_registry_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.lsp.lsp_json.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jo3}
+use std.nogc_sync_mut.lsp.lsp_document_sync.{
+    lsp_document_snapshot_for_client_v1,
+    lsp_document_snapshot_by_path_for_client_v1,
+    lsp_document_has_unsynchronized_path_for_client_v1,
+    lsp_document_overlay_generation_for_client_v1,
+    lsp_read_analyzed_source
+}
+
+var _LSP_DSL_SESSION_READY: bool = false
+var _LSP_DSL_SESSION: LanguageServiceSessionV1 = LanguageServiceSessionV1.create(
+    SessionBlockCatalog.empty(1),
+    LanguageProviderRegistryV1.empty(1),
+    64
+)
+
+fn _ensure_lsp_dsl_session() -> LanguageServiceSessionV1:
+    if not _LSP_DSL_SESSION_READY:
+        _LSP_DSL_SESSION = LanguageServiceSessionV1.create(
+            SessionBlockCatalog.empty(1),
+            default_language_registry_v1(),
+            64
+        )
+        _LSP_DSL_SESSION_READY = true
+    _LSP_DSL_SESSION
+
+pub fn lsp_dsl_set_catalog_v1(catalog: SessionBlockCatalog):
+    var s = _ensure_lsp_dsl_session()
+    s.set_catalog(catalog)
+    _LSP_DSL_SESSION = s
+
+pub fn lsp_dsl_register_slot_v1(slot: LanguageProviderSlotV1):
+    var s = _ensure_lsp_dsl_session()
+    s.register_slot(slot)
+    _LSP_DSL_SESSION = s
+
+pub fn lsp_dsl_reset_session_v1():
+    _LSP_DSL_SESSION = LanguageServiceSessionV1.create(
+        SessionBlockCatalog.empty(1),
+        default_language_registry_v1(),
+        64
+    )
+    _LSP_DSL_SESSION_READY = true
+
+@allow(primitive_api)  # returns current (catalog_generation, provider_generation) pair
+pub fn lsp_dsl_session_generations_v1() -> (i64, i64):
+    _ensure_lsp_dsl_session().generations()
+
+@allow(primitive_api)  # returns lazily loaded domain IDs for closure/lazy-load checks
+pub fn lsp_dsl_loaded_domains_v1() -> [text]:
+    _ensure_lsp_dsl_session().loaded_domain_ids()
+
+@allow(primitive_api)  # returns passive callback execution count (always 0 in LSP)
+pub fn lsp_dsl_passive_execution_count_v1() -> i64:
+    _ensure_lsp_dsl_session().passive_execution_count()
+
+@allow(primitive_api)  # returns bounded cache entry count
+pub fn lsp_dsl_cache_len_v1() -> i64:
+    _ensure_lsp_dsl_session().cache_len()
+
+@allow(primitive_api)  # invalidates cached DSL analysis when a document changes or closes
+pub fn lsp_dsl_invalidate_uri_v1(uri: text):
+    var s = _ensure_lsp_dsl_session()
+    s.invalidate_uri(uri)
+    _LSP_DSL_SESSION = s
+
+@allow(primitive_api)  # reads overlay-first source for client_id, URI, and file path
+pub fn lsp_dsl_read_source_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text
+) -> (bool, text, i64, text, text):
+    """Returns (ok, content, doc_version, source_kind, error_status)."""
+    if uri != "":
+        match lsp_document_snapshot_for_client_v1(client_id, uri):
+            case Some(doc):
+                return (true, doc.content, doc.version, "overlay", "")
+            case None:
+                pass
+    if file_path != "":
+        match lsp_document_snapshot_by_path_for_client_v1(client_id, file_path):
+            case Some(doc):
+                return (true, doc.content, doc.version, "overlay", "")
+            case None:
+                if lsp_document_has_unsynchronized_path_for_client_v1(client_id, file_path):
+                    return (false, "", -1, "overlay", "unsynchronized")
+                match lsp_read_analyzed_source(file_path):
+                    case Ok(disk_text):
+                        return (true, disk_text, -1, "disk", "")
+                    case Err(err):
+                        return (false, "", -1, "missing", err)
+    (false, "", -1, "missing", "source path is empty")
+
+@allow(primitive_api)  # constructs immutable snapshot bound to current document/catalog/provider/overlay generations
+pub fn lsp_dsl_snapshot_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text,
+    doc_version: i64,
+    source_kind: text,
+    content: text
+) -> LanguageSnapshotV1:
+    val session = _ensure_lsp_dsl_session()
+    val (cat_gen, prov_gen) = session.generations()
+    val ov_gen = lsp_document_overlay_generation_for_client_v1(client_id)
+    val profile = session.registry.domain_for_extension(file_path)
+    LanguageSnapshotV1.for_source(
+        uri, file_path, doc_version, content,
+        cat_gen, prov_gen, ov_gen, source_kind, profile
+    )
+
+fn _extract_external_sql_refs(source: text) -> [text]:
+    var refs: [text] = []
+    for marker in ["sql_query_file(\"", "sql_query_profile_file(\""]:
+        var pos: i64 = 0
+        while pos < source.byte_len():
+            val idx_opt = source.substring(pos, source.byte_len()).index_of(marker)
+            if idx_opt < 0:
+                break
+            val start_q = pos + idx_opt + marker.byte_len()
+            val tail = source.substring(start_q, source.byte_len())
+            val end_q = tail.index_of("\"")
+            if end_q <= 0:
+                break
+            val ref_path = tail.substring(0, end_q).trim()
+            if ref_path != "" and not refs.contains(ref_path):
+                refs.push(ref_path)
+            pos = start_q + end_q + 1
+    refs
+
+@allow(primitive_api)  # analyzes source buffer and referenced external SQL overlays for client_id
+pub fn lsp_dsl_analyze_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text
+) -> (LanguageAnalysisResultV1, bool):
+    val ov_before = lsp_document_overlay_generation_for_client_v1(client_id)
+    val (ok_read, content, doc_ver, src_kind, read_err) = lsp_dsl_read_source_for_client_v1(client_id, uri, file_path)
+    var session = _ensure_lsp_dsl_session()
+    val (cat_before, prov_before) = session.generations()
+    if not ok_read:
+        val fail_snap = LanguageSnapshotV1.for_source(
+            uri, file_path, doc_ver, "", cat_before, prov_before, ov_before, src_kind, ""
+        )
+        val diag = LanguageDiagnosticV1(
+            file: file_path, line: 1, col: 1, end_line: 1, end_col: 2,
+            severity: 1, code: "E1604",
+            message: if read_err != "": read_err else: "source unavailable",
+            source: "simple-dsl", domain_id: "simple.domain.file", region_alias: "file"
+        )
+        return (LanguageAnalysisResultV1(
+            snapshot: fail_snap,
+            completeness: AnalysisCompletenessV1.Unavailable,
+            diagnostics: [diag],
+            warnings: [],
+            regions: [],
+            normalized_payloads: [],
+            dependencies: [],
+            from_cache: false
+        ), false)
+
+    val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
+    val base_result = session.analyze_document(snap, content)
+
+    var out_diags: [LanguageDiagnosticV1] = []
+    for d in base_result.diagnostics:
+        out_diags.push(d)
+    var out_deps: [text] = []
+    for dep in base_result.dependencies:
+        out_deps.push(dep)
+    var out_completeness = base_result.completeness
+    var disk_ext_ok = true
+
+    if not is_external_dsl_file_v1(file_path):
+        for ext_ref in _extract_external_sql_refs(content):
+            val (ext_ok, ext_content, ext_ver, ext_kind, ext_err) = lsp_dsl_read_source_for_client_v1(client_id, "", ext_ref)
+            if not out_deps.contains(ext_ref):
+                out_deps.push(ext_ref)
+            if not ext_ok:
+                out_diags.push(LanguageDiagnosticV1(
+                    file: file_path, line: 1, col: 1, end_line: 1, end_col: 2,
+                    severity: 1, code: "E1604",
+                    message: "referenced external SQL source '" + ext_ref + "' unavailable: " + ext_err,
+                    source: "simple-sql", domain_id: "simple.domain.sql", region_alias: "file"
+                ))
+                if out_completeness != AnalysisCompletenessV1.Failed:
+                    out_completeness = AnalysisCompletenessV1.Unavailable
+            else:
+                val ext_snap = lsp_dsl_snapshot_for_client_v1(client_id, "", ext_ref, ext_ver, ext_kind, ext_content)
+                val ext_res = session.analyze_document(ext_snap, ext_content)
+                for ed in ext_res.diagnostics:
+                    out_diags.push(LanguageDiagnosticV1(
+                        file: ext_ref, line: ed.line, col: ed.col,
+                        end_line: ed.end_line, end_col: ed.end_col,
+                        severity: ed.severity, code: ed.code,
+                        message: ext_ref + ": " + ed.message,
+                        source: ed.source, domain_id: ed.domain_id, region_alias: "file"
+                    ))
+                if not ext_res.completeness.is_complete():
+                    if ext_res.completeness == AnalysisCompletenessV1.Failed:
+                        out_completeness = AnalysisCompletenessV1.Failed
+                    elif ext_res.completeness == AnalysisCompletenessV1.Unavailable and out_completeness != AnalysisCompletenessV1.Failed:
+                        out_completeness = AnalysisCompletenessV1.Unavailable
+                    elif ext_res.completeness == AnalysisCompletenessV1.Incomplete and (out_completeness == AnalysisCompletenessV1.Complete or out_completeness == AnalysisCompletenessV1.Partial):
+                        out_completeness = AnalysisCompletenessV1.Incomplete
+                    elif ext_res.completeness == AnalysisCompletenessV1.Partial and out_completeness == AnalysisCompletenessV1.Complete:
+                        out_completeness = AnalysisCompletenessV1.Partial
+                if ext_kind == "disk":
+                    val (ext_ok2, ext_content2, _ev2, _ek2, _ee2) = lsp_dsl_read_source_for_client_v1(client_id, "", ext_ref)
+                    if not ext_ok2 or sha256_text(ext_content2) != ext_snap.content_digest:
+                        disk_ext_ok = false
+
+    val result = LanguageAnalysisResultV1(
+        snapshot: base_result.snapshot,
+        completeness: out_completeness,
+        diagnostics: out_diags,
+        warnings: base_result.warnings,
+        regions: base_result.regions,
+        normalized_payloads: base_result.normalized_payloads,
+        dependencies: out_deps,
+        from_cache: base_result.from_cache
+    )
+    _LSP_DSL_SESSION = session
+    val ov_after = lsp_document_overlay_generation_for_client_v1(client_id)
+    val (cat_after, prov_after) = session.generations()
+    val current = (disk_ext_ok and ov_before == ov_after and cat_before == cat_after and prov_before == prov_after)
+    (result, current)
+
+@allow(primitive_api)  # formats LanguageDiagnosticV1 into LSP Diagnostic JSON
+pub fn lsp_dsl_diagnostic_to_json_v1(diag: LanguageDiagnosticV1) -> text:
+    val l0 = if diag.line > 0: diag.line - 1 else: 0
+    val c0 = if diag.col > 0: diag.col - 1 else: 0
+    val el0 = if diag.end_line > 0: diag.end_line - 1 else: l0
+    val ec0 = if diag.end_col > 0: diag.end_col - 1 else: c0 + 1
+    val range = jo2(
+        jp("start", jo2(jp("line", str(l0)), jp("character", str(c0)))),
+        jp("end", jo2(jp("line", str(el0)), jp("character", str(ec0))))
+    )
+    var parts: [text] = [
+        jp("range", range),
+        jp("severity", str(diag.severity)),
+        jp("message", js(diag.message)),
+        jp("source", js(if diag.source != "": diag.source else: "simple-dsl"))
+    ]
+    if diag.code != "":
+        parts.push(jp("code", js(diag.code)))
+    LB() + parts.join(",") + RB()
+
+fn _lsp_completion_kind_number(kind: CompletionKind) -> i64:
+    match kind:
+        case CompletionKind.Keyword: 14
+        case CompletionKind.Function: 3
+        case CompletionKind.Variable: 6
+        case CompletionKind.Field: 5
+        case CompletionKind.Type: 7
+        case CompletionKind.Constant: 21
+        case CompletionKind.Operator: 24
+        case CompletionKind.Snippet: 15
+
+fn _completion_to_lsp_json(c: Completion) -> text:
+    var parts: [text] = [
+        jp("label", js(c.label)),
+        jp("kind", str(_lsp_completion_kind_number(c.kind)))
+    ]
+    if c.has_detail and c.detail != "":
+        parts.push(jp("detail", js(c.detail)))
+    if c.has_insert_text and c.insert_text != "":
+        parts.push(jp("insertText", js(c.insert_text)))
+    if c.has_documentation and c.documentation != "":
+        parts.push(jp("documentation", js(c.documentation)))
+    LB() + parts.join(",") + RB()
+
+@allow(primitive_api)  # passive DSL completions routed through LanguageServiceSessionV1
+pub fn lsp_dsl_completion_response_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text,
+    line0: i64,
+    char0: i64
+) -> (bool, text, bool):
+    """Returns (handled_by_dsl, json_payload_or_error_msg, is_error)."""
+    val (ok_read, content, doc_ver, src_kind, _err) = lsp_dsl_read_source_for_client_v1(client_id, uri, file_path)
+    if not ok_read:
+        if is_external_dsl_file_v1(file_path):
+            return (true, "external DSL source unavailable", true)
+        return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
+    var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
+    val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
+    val res = session.completions_at(snap, content, line0, char0)
+    _LSP_DSL_SESSION = session
+    if not res.handled_by_domain:
+        return (false, "", false)
+    if res.completeness == AnalysisCompletenessV1.Unavailable or res.completeness == AnalysisCompletenessV1.Failed:
+        return (true, res.diagnostic, true)
+    var items_json: [text] = []
+    for item in res.items:
+        items_json.push(_completion_to_lsp_json(item))
+    (true, SB_L() + items_json.join(",") + SB_R(), false)
+
+@allow(primitive_api)  # passive DSL hover routed through LanguageServiceSessionV1
+pub fn lsp_dsl_hover_response_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text,
+    line0: i64,
+    char0: i64
+) -> (bool, text, bool):
+    val (ok_read, content, doc_ver, src_kind, _err) = lsp_dsl_read_source_for_client_v1(client_id, uri, file_path)
+    if not ok_read:
+        if is_external_dsl_file_v1(file_path):
+            return (true, "external DSL source unavailable", true)
+        return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
+    var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
+    val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
+    val res = session.hover_at(snap, content, line0, char0)
+    _LSP_DSL_SESSION = session
+    if not res.handled_by_domain:
+        return (false, "", false)
+    if res.completeness == AnalysisCompletenessV1.Unavailable or res.completeness == AnalysisCompletenessV1.Failed:
+        return (true, res.diagnostic, true)
+    if not res.has_hover:
+        return (true, "null", false)
+    val range = jo2(
+        jp("start", jo2(jp("line", str(res.start_line)), jp("character", str(res.start_col)))),
+        jp("end", jo2(jp("line", str(res.end_line)), jp("character", str(res.end_col))))
+    )
+    val contents = jo2(jp("kind", js("markdown")), jp("value", js(res.markdown)))
+    (true, jo2(jp("contents", contents), jp("range", range)), false)
+
+@allow(primitive_api)  # passive DSL semantic tokens delta-encoded per LSP spec
+pub fn lsp_dsl_semantic_tokens_response_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text
+) -> (bool, text, bool):
+    val (ok_read, content, doc_ver, src_kind, _err) = lsp_dsl_read_source_for_client_v1(client_id, uri, file_path)
+    if not ok_read:
+        if is_external_dsl_file_v1(file_path):
+            return (true, "external DSL source unavailable", true)
+        return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
+    var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
+    val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
+    val res = session.semantic_tokens_for(snap, content)
+    _LSP_DSL_SESSION = session
+    if not res.handled_by_domain:
+        return (false, "", false)
+    if res.completeness == AnalysisCompletenessV1.Unavailable or res.completeness == AnalysisCompletenessV1.Failed:
+        return (true, res.diagnostic, true)
+    var data: [text] = []
+    var prev_line: i64 = 0
+    var prev_col: i64 = 0
+    for tok in res.tokens:
+        val dl = tok.line - prev_line
+        val dc = if dl == 0: tok.col - prev_col else: tok.col
+        data.push(str(dl))
+        data.push(str(dc))
+        data.push(str(tok.length))
+        data.push(str(tok.token_type))
+        data.push(str(tok.modifiers))
+        prev_line = tok.line
+        prev_col = tok.col
+    (true, jo1(jp("data", SB_L() + data.join(",") + SB_R())), false)
+
+@allow(primitive_api)  # passive block-to-file extraction preview with snapshot precondition
+pub fn lsp_dsl_extract_preview_response_for_client_v1(
+    client_id: text,
+    uri: text,
+    file_path: text,
+    line0: i64,
+    char0: i64,
+    target_file: text
+) -> (bool, text, text):
+    """Returns (ok, json_result, error_msg)."""
+    val (ok_read, content, doc_ver, src_kind, err) = lsp_dsl_read_source_for_client_v1(client_id, uri, file_path)
+    if not ok_read:
+        return (false, "", "source unavailable: " + err)
+    var session = _ensure_lsp_dsl_session()
+    val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
+    val preview = session.extract_region_preview(snap, content, line0, char0, target_file)
+    _LSP_DSL_SESSION = session
+    var params_json: [text] = []
+    for p in preview.required_params:
+        params_json.push(js(p))
+    val range = jo2(
+        jp("start", jo2(jp("line", str(preview.start_line)), jp("character", str(preview.start_col)))),
+        jp("end", jo2(jp("line", str(preview.end_line)), jp("character", str(preview.end_col))))
+    )
+    val fields: [text] = [
+        jp("applicable", if preview.applicable: "true" else: "false"),
+        jp("completeness", js(preview.completeness.name())),
+        jp("reason", js(preview.reason)),
+        jp("domainId", js(preview.domain_id)),
+        jp("regionAlias", js(preview.region_alias)),
+        jp("targetFile", js(preview.target_file)),
+        jp("extractedContent", js(preview.extracted_content)),
+        jp("replacementText", js(preview.replacement_text)),
+        jp("requiredParams", SB_L() + params_json.join(",") + SB_R()),
+        jp("snapshotDigest", js(preview.snapshot_digest)),
+        jp("docVersion", str(preview.doc_version)),
+        jp("range", range)
+    ]
+    (true, LB() + fields.join(",") + RB(), "")
+
+export lsp_dsl_set_catalog_v1, lsp_dsl_register_slot_v1, lsp_dsl_reset_session_v1
+export lsp_dsl_session_generations_v1, lsp_dsl_loaded_domains_v1
+export lsp_dsl_passive_execution_count_v1, lsp_dsl_cache_len_v1, lsp_dsl_invalidate_uri_v1
+export lsp_dsl_read_source_for_client_v1, lsp_dsl_snapshot_for_client_v1
+export lsp_dsl_analyze_for_client_v1, lsp_dsl_diagnostic_to_json_v1
+export lsp_dsl_completion_response_for_client_v1, lsp_dsl_hover_response_for_client_v1
+export lsp_dsl_semantic_tokens_response_for_client_v1, lsp_dsl_extract_preview_response_for_client_v1

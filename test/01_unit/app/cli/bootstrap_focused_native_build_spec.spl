@@ -2,6 +2,7 @@ use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read}
 use app.cli.bootstrap_focused_native_build.{
     focused_native_build_error,
+    focused_native_build_stage4_error,
     focused_native_build_sources,
     focused_native_build_target,
     focused_native_build_linker_script,
@@ -22,7 +23,7 @@ use app.cli.bootstrap_focused_native_build.{
 }
 
 describe "focused bootstrap native-build plan":
-    it "accepts six ordered source roots and rejects seven":
+    it "accepts up to ten ordered source roots (including core-host-slim seven) and rejects eleven":
         val five = [
             "simple", "native-build",
             "--source", "src/compiler",
@@ -48,8 +49,46 @@ describe "focused bootstrap native-build plan":
         expect(six_sources.len()).to_equal(6)
         expect(six_sources[0]).to_equal("src/compiler")
         expect(six_sources[5]).to_equal("examples/09_embedded/simple_os")
-        val seven = six + ["--source=seventh-root"]
-        expect(focused_native_build_error(seven)).to_contain("at most six --source roots")
+
+        val core_host_slim_seven = [
+            "simple", "native-build",
+            "--source", "src/compositions/kernel_llvm_cranelift",
+            "--source", "src/compositions/cuda_disabled",
+            "--source", "src/compositions/core_host_slim",
+            "--source", "src/compositions/backends_host_only",
+            "--source", "src/compiler",
+            "--source", "src/app",
+            "--source", "src/lib",
+            "--entry", "src/app/cli/main.spl",
+            "-o", "build/p4-core-host-slim/bin/simple",
+        ]
+        val slim_sources = focused_native_build_sources(core_host_slim_seven)
+        expect(slim_sources.len()).to_equal(7)
+        expect(slim_sources[2]).to_equal("src/compositions/core_host_slim")
+        expect(slim_sources[6]).to_equal("src/lib")
+        expect(focused_native_build_error(core_host_slim_seven)).to_equal("")
+        expect(focused_native_build_stage4_error(core_host_slim_seven)).to_equal("")
+        # The exact Stage4 capsule keeps composition roots: dropping them links
+        # the fail-closed K1 stub (PLUG-E-K1-POLICY on every command).
+        val capsule_sources = focused_native_build_effective_sources(core_host_slim_seven, true)
+        expect(capsule_sources).to_equal(slim_sources)
+        expect(capsule_sources[0]).to_equal("src/compositions/kernel_llvm_cranelift")
+
+        val ten = core_host_slim_seven + [
+            "--source", "src/os",
+            "--source=examples/10_tooling",
+            "--source", "examples/09_embedded/simple_os",
+        ]
+        expect(focused_native_build_sources(ten).len()).to_equal(10)
+        expect(focused_native_build_error(ten)).to_equal("")
+
+        val eleven = ten + ["--source=eleventh-root"]
+        expect(focused_native_build_sources(eleven).len()).to_equal(11)
+        expect(focused_native_build_error(eleven)).to_contain("at most ten --source roots")
+        # Composition roots are honoured on Stage4, so the ten-root cap applies there too.
+        expect(focused_native_build_stage4_error(eleven)).to_contain("at most ten --source roots")
+        val plain_eleven = five + ["--source=a", "--source=b", "--source=c", "--source=d", "--source=e", "--source=f"]
+        expect(focused_native_build_stage4_error(plain_eleven)).to_equal("")
 
     it "preserves explicit target and linker-script ownership":
         val args = [
@@ -254,4 +293,22 @@ describe "focused bootstrap native-build plan":
         expect(focused_native_build_opt_level(["--opt-level", "aggressive"])).to_equal(3)
         val focused_src = file_read("src/app/cli/bootstrap_focused_native_build.spl")
         expect(focused_src).to_contain("elif backend == \"cranelift\":")
+
+    it "admits --profile=debug and --profile=release with isolated cache namespaces":
+        match focused_native_build_target_profile_v1(["--profile=debug"]):
+            case Ok(dbg):
+                expect(dbg.release).to_equal(false)
+                expect(dbg.profile).to_equal("debug")
+                expect(focused_native_build_strip(["--profile=debug"], true)).to_equal(false)
+                expect(focused_native_build_profile_cache_dir_v1(["--profile=debug"], "build/shared-cache", dbg)).to_equal("build/shared-cache/debug")
+            case Err(e):
+                expect(e).to_equal("")
+
+        match focused_native_build_target_profile_v1(["--profile=release"]):
+            case Ok(rel):
+                expect(rel.release).to_equal(true)
+                expect(rel.profile).to_equal("release")
+                expect(focused_native_build_profile_cache_dir_v1(["--profile=release"], "build/shared-cache", rel)).to_equal("build/shared-cache/release")
+            case Err(e):
+                expect(e).to_equal("")
 

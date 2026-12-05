@@ -1,0 +1,84 @@
+// Compact binary16 inputs followed by one binary32 word per nominal row.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TileRowWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TileRowParameters {
+    uint rows;
+    uint validRows;
+    uint validColumns;
+    uint minimum;
+    uint kind;
+    uint packedWords;
+} params;
+
+const uint absent = 0xffffffffu;
+const uint canonicalNaN = 0x7fc00000u;
+
+uint readHalfBits(uint index) {
+    uint packed = tile.words[index >> 1u];
+    return (packed >> (16u * (index & 1u))) & 0xffffu;
+}
+
+// Exact conversion using integer fields, including half subnormals and zeros.
+uint widenHalf(uint bits) {
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return sign;
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return sign | (uint(topBit + 103) << 23u) | ((normalized & 1023u) << 13u);
+    }
+    if (exponent == 31u) {
+        return fraction == 0u ? sign | 0x7f800000u : canonicalNaN;
+    }
+    return sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+}
+
+// Strict numeric order, including the equal -0/+0 case.
+bool strictlyGreater(uint candidate, uint carry) {
+    const uint sign = 0x80000000u;
+    if (((candidate | carry) & ~sign) == 0u) return false;
+    uint left = (candidate & sign) != 0u ? ~candidate : candidate ^ sign;
+    uint right = (carry & sign) != 0u ? ~carry : carry ^ sign;
+    return left > right;
+}
+
+bool validPacket() {
+    const uint maxInputLanes = 16777216u;
+    if (params.kind != 2u || params.rows == 0u || params.rows > 65536u ||
+        params.validRows > params.rows || gl_NumWorkGroups.x != (params.rows + 127u) / 128u ||
+        gl_NumWorkGroups.y != 1u || gl_NumWorkGroups.z != 1u) {
+        return false;
+    }
+    bool hasInput = params.validRows != 0u && params.validColumns != 0u && params.validColumns >= params.minimum;
+    uint packed = 0u;
+    if (hasInput) {
+        if (params.validColumns > 4096u || params.validRows > maxInputLanes / params.validColumns) {
+            return false;
+        }
+        packed = (params.validRows * params.validColumns + 1u) / 2u;
+    }
+    return params.packedWords == packed && packed + params.rows <= uint(tile.words.length());
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (!validPacket() || row >= params.rows) return;
+    uint outputWord = params.packedWords + row;
+    if (params.packedWords == 0u || row >= params.validRows) {
+        tile.words[outputWord] = absent;
+        return;
+    }
+    uint first = row * params.validColumns;
+    uint lowest = widenHalf(readHalfBits(first));
+    for (uint col = 1u; col < params.validColumns && lowest != canonicalNaN; ++col) {
+        uint next = widenHalf(readHalfBits(first + col));
+        if (next == canonicalNaN || strictlyGreater(lowest, next)) lowest = next;
+    }
+    tile.words[outputWord] = lowest;
+}

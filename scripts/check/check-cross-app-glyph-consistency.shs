@@ -4,7 +4,38 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-# Configuration
+cross_app_provenance_self_check() (
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/cross-app-glyph-provenance.XXXXXX")
+    fixture=$(CDPATH= cd -- "$fixture" && pwd -P)
+    fake_bin="$fixture/fake-simple"
+    output="$fixture/output"
+    prior="$fixture/evidence.log"
+    trap 'rm -f "$fake_bin" "$output" "$prior" "$fixture/launch"; rmdir "$fixture"' EXIT
+    cat >"$fake_bin" <<'FAKE'
+#!/bin/sh
+printf 'called\n' >"$SIMPLE_CROSS_APP_GLYPH_WORK_DIR/launch"
+printf 'capture_overall=pass\nglyph_consistency_status=identical\noverall=pass\n'
+exit 1
+FAKE
+    chmod +x "$fake_bin"
+    printf 'preserved-prior-evidence\n' >"$prior"
+
+    status=0
+    SIMPLE_BIN="$fake_bin" SIMPLE_CROSS_APP_GLYPH_WORK_DIR="$fixture" \
+        sh "$0" >"$output" 2>&1 || status=$?
+    [ "$status" -eq 2 ]
+    grep -Fqx "error=unprovenanced-simple-bin:$fake_bin" "$output"
+    grep -Fqx 'preserved-prior-evidence' "$prior"
+    [ ! -e "$fixture/launch" ]
+    echo "cross-app glyph provenance self-check: PASS"
+)
+
+case "${1:-}" in
+    --self-check) cross_app_provenance_self_check; exit 0 ;;
+    "") ;;
+    *) echo "usage: $0 [--self-check]" >&2; exit 2 ;;
+esac
+
 SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 DRIVER="src/app/test/cross_app_glyph_capture.spl"
 DRIVER_TIMEOUT_SECS="${SIMPLE_CROSS_APP_GLYPH_TIMEOUT_SECS:-180}"
@@ -12,19 +43,34 @@ WORK_DIR="${SIMPLE_CROSS_APP_GLYPH_WORK_DIR:-build/cross-app-glyph-consistency}"
 EVIDENCE_LOG="$WORK_DIR/evidence.log"
 ENV_PATH="$WORK_DIR/evidence.env"
 
-have() {
-    command -v "$1" >/dev/null 2>&1
+untestable() {
+    echo "overall=fail"
+    echo "error=$1"
+    exit 2
 }
 
-run_with_timeout() {
-    secs="$1"
-    shift
-    if have timeout; then
-        timeout "$secs" "$@"
-    else
-        "$@"
-    fi
-}
+[ -x "$SIMPLE_BIN" ] || untestable "missing_executable:$SIMPLE_BIN"
+[ -f "$DRIVER" ] || untestable "missing_driver:$DRIVER"
+BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$STAGE4_PROVENANCE_HELPER_PATH"
+canonical_simple_bin=$(bootstrap_stage3_canonical_native_command "$SIMPLE_BIN") || \
+    untestable "unprovenanced-simple-bin:$SIMPLE_BIN"
+SIMPLE_BIN="$canonical_simple_bin"
+[ -f "$SIMPLE_BIN.provenance.env" ] && \
+    stage4_verify_candidate_provenance "$SIMPLE_BIN.provenance.env" "$SIMPLE_BIN" "$ROOT_DIR" || \
+    untestable "unprovenanced-simple-bin:$SIMPLE_BIN"
+
+. "$ROOT_DIR/scripts/bootstrap/lib/run-timeout.shs"
+case "$(uname -s)" in
+    MSYS*|MINGW*|CYGWIN*) ;;
+    *)
+        command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || \
+            untestable "missing_timeout"
+        ;;
+esac
 
 mkdir -p "$WORK_DIR"
 rm -f "$EVIDENCE_LOG" "$ENV_PATH"
@@ -33,52 +79,29 @@ echo "check=cross_app_glyph_consistency"
 echo "simple_bin=$SIMPLE_BIN"
 echo "driver=$DRIVER"
 
-if [ ! -x "$SIMPLE_BIN" ]; then
-    echo "overall=fail"
-    echo "error=missing_executable:$SIMPLE_BIN"
-    exit 1
-fi
-if [ ! -f "$DRIVER" ]; then
-    echo "overall=fail"
-    echo "error=missing_driver:$DRIVER"
-    exit 1
-fi
-
 all_pass=true
 {
     echo "check=cross_app_glyph_consistency"
+    echo "simple_bin=$SIMPLE_BIN"
 
-    # Offscreen only — both text paths (Engine2D SoftwareBackend and the
-    # pure-Simple web layout renderer) never open a display.
-    set +e
-    run_with_timeout "$DRIVER_TIMEOUT_SECS" env \
-        DISPLAY="" \
-        SIMPLE_GUI=0 \
-        "$SIMPLE_BIN" run "$DRIVER" "$WORK_DIR" >"$WORK_DIR/capture.log" 2>&1
-    driver_exit=$?
-    set -e
+    # Both text paths render offscreen. Keep the driver's exit status even when
+    # it prints a success marker before a later failure.
+    driver_exit=0
+    run_timeout "$DRIVER_TIMEOUT_SECS" env DISPLAY="" SIMPLE_GUI=0 \
+        "$SIMPLE_BIN" run "$DRIVER" "$WORK_DIR" >"$WORK_DIR/capture.log" 2>&1 || driver_exit=$?
     echo "driver_exit=$driver_exit"
 
-    # Forward the driver's key=value evidence lines (drops compiler warnings).
-    grep -E '^[a-zA-Z0-9_]+=' "$WORK_DIR/capture.log" || true
-
-    if [ "$driver_exit" -ne 0 ]; then
-        all_pass=false
-        echo "driver_status=fail"
-    elif ! grep -q '^capture_overall=pass$' "$WORK_DIR/capture.log"; then
-        all_pass=false
-        echo "driver_status=fail"
-    else
+    # Reserve the wrapper's admission verdict and forward capture evidence.
+    sed -n '/^overall=/d; /^[a-zA-Z0-9_][a-zA-Z0-9_]*=/p' "$WORK_DIR/capture.log"
+    capture_status=$(sed -n 's/^capture_overall=//p' "$WORK_DIR/capture.log")
+    if [ "$driver_exit" -eq 0 ] && [ "$capture_status" = pass ]; then
         echo "driver_status=pass"
+    else
+        all_pass=false
+        echo "driver_status=fail"
     fi
 
-    # The gate this check exists to evaluate (G2.5: identical glyph
-    # rasterization across apps) is a SEPARATE verdict from whether the
-    # capture+compare infrastructure ran correctly. Today the two text paths
-    # use independently authored 5x7 bitmap tables (Engine2D glyph.spl vs the
-    # browser's simple_web_html_layout_renderer.spl FONT_ROWS_PACKED) that
-    # diverge for most letters — recorded honestly, not gated into overall,
-    # matching the link_click_status convention in check-browser-interaction.shs.
+    # Glyph equality is a separate verdict from whether capture ran correctly.
     if grep -q '^glyph_consistency_status=diverges$' "$WORK_DIR/capture.log"; then
         echo "glyph_consistency_gate=fail_recorded_not_gating_overall"
     elif grep -q '^glyph_consistency_status=identical$' "$WORK_DIR/capture.log"; then
@@ -92,8 +115,9 @@ all_pass=true
     else
         echo "overall=fail"
     fi
-} 2>&1 | tee "$EVIDENCE_LOG"
+} >"$EVIDENCE_LOG" 2>&1
 
-cp "$EVIDENCE_LOG" "$ENV_PATH" || true
+cp "$EVIDENCE_LOG" "$ENV_PATH"
+cat "$EVIDENCE_LOG"
 echo "evidence_log=$EVIDENCE_LOG"
-grep -q '^overall=pass$' "$EVIDENCE_LOG"
+[ "$all_pass" = "true" ]

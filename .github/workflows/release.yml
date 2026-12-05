@@ -70,40 +70,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux platforms
+          # Linux platforms (Stable: linux-x86_64, linux-aarch64)
           - os: ubuntu-latest
             platform: linux-x86_64
           # Native arm64 runner: builds the phase-1 compiler on the target
           # instead of a cross seed that cannot satisfy release.
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
-            experimental: true
 
-          # macOS platforms
+          # macOS platforms (Stable: darwin-arm64; Experimental: darwin-x86_64)
           - os: macos-latest
             platform: darwin-arm64
           - os: macos-15-intel  # Intel Mac (until Aug 2027)
             platform: darwin-x86_64
+            experimental: true
 
-          # FreeBSD (uses Linux binary via Linuxulator)
+          # FreeBSD (Experimental)
           - os: ubuntu-latest
             platform: freebsd-x86
             cross_compile: true
+            experimental: true
 
-          # Windows platforms
+          # Windows platforms (Stable: windows-x86_64; Experimental: windows-aarch64)
           - os: windows-latest
             platform: windows-x86_64
           - os: windows-latest
             platform: windows-aarch64
             cross_compile: true
+            experimental: true
 
     runs-on: ${{ matrix.os }}
-    # Beta support contract (doc/07_guide/infra/software_release.md): the only
-    # channel-blocking row is Linux x86_64. macOS is Tier 2 (visible, not
-    # blocking); FreeBSD is blocked; aarch64/riscv64 are experimental; and the
-    # cross/freebsd legs build bootstrap-only seeds that refuse release by
-    # design. Keep those rows visible without letting them hold the release.
-    continue-on-error: ${{ matrix.cross_compile == true || matrix.experimental == true || contains(matrix.platform, 'freebsd') || startsWith(matrix.os, 'macos') }}
+    # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
+    # Stable (CI-blocking): linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64.
+    # Experimental (continue-on-error: true): darwin-x86_64, windows-aarch64,
+    # freebsd-*, linux-riscv64, and simpleos-x86_64.
+    continue-on-error: ${{ matrix.cross_compile == true || matrix.experimental == true || contains(matrix.platform, 'freebsd') }}
     # Windows x86_64 C toolchain authority (same pin as windows-build.yml):
     # src/compiler_rust/lib/build.rs refuses cl.exe for the MSVC target.
     env:
@@ -644,15 +645,20 @@ jobs:
           # linked into an MSVC image, and stage1 SEGV'd on native-build
           # (run 39357315407). Pin the MSVC flavor for this row only.
           "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_SCV_FREEZE_FALLBACK=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Build next phase with configured previous compiler (config/bootstrap.sdn)
+      - name: Build next phase with configured previous compiler (config/bootstrap/windows-msvc.sdn)
         id: prevc_windows
         if: matrix.platform == 'windows-x86_64'
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/bootstrap/build-next-phase-ci.shs "${{ matrix.platform }}" 2
+        run: sh scripts/bootstrap/build-next-phase-ci.shs windows-x86_64-msvc 1
 
       - name: Build native Windows binary via bootstrap-only Rust seed
         if: runner.os == 'Windows' && steps.prevc_windows.outputs.built != 'true'
@@ -951,6 +957,10 @@ jobs:
                 mcp_bin="${mcp_name}"
               fi
               echo "Building native ${mcp_name} for bootstrap package"
+              EXTRA_WIN_ARGS=()
+              if [ "$PLATFORM" = windows-x86_64 ] && [ "${SIMPLE_WINDOWS_ABI:-}" = msvc ]; then
+                EXTRA_WIN_ARGS=(--target x86_64-pc-windows-msvc --runtime-bundle "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}")
+              fi
               if RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
                 "$BINARY_TO_PACKAGE" native-build \
                 --source src/compiler \
@@ -958,6 +968,7 @@ jobs:
                 --source src/lib \
                 --entry-closure \
                 --entry "${mcp_spl}" \
+                "${EXTRA_WIN_ARGS[@]}" \
                 --strip \
                 --output "${mcp_out}" \
                 2>&1; then
@@ -989,6 +1000,10 @@ jobs:
             RUNNER_OUT="build/bootstrap/test-runner/${RUNNER_BIN}"
             mkdir -p build/bootstrap/test-runner
             echo "Building native ${RUNNER_BIN} for bootstrap package"
+            EXTRA_RUNNER_ARGS=()
+            if [ "$PLATFORM" = windows-x86_64 ] && [ "${SIMPLE_WINDOWS_ABI:-}" = msvc ]; then
+              EXTRA_RUNNER_ARGS=(--target x86_64-pc-windows-msvc --runtime-bundle "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}")
+            fi
             if RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=0 \
               SIMPLE_BIN="$PRODUCER" SIMPLE_BINARY="$PRODUCER" \
               "$BINARY_TO_PACKAGE" native-build \
@@ -996,6 +1011,7 @@ jobs:
               --source src/lib --source src/os --source src/plugins --source src/package_ownership \
               --source src/compositions \
               --entry-closure --entry src/app/test_runner_new/main.spl \
+              "${EXTRA_RUNNER_ARGS[@]}" \
               --threads "$RUNNER_THREADS" --mode dynload \
               --output "$RUNNER_OUT" 2>&1; then
               RUNNER_PRODUCER="stage1"
@@ -1254,7 +1270,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --depends "libc6 >= 2.31" \
               --category devel \
@@ -1278,7 +1294,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture x86_64 \
               --depends "glibc >= 2.31" \
               --category "Development/Languages" \
@@ -1301,7 +1317,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --package build/installers/ \
               -C staging-deb . || echo "⚠ macOS .pkg build failed (expected on Linux)"
@@ -1318,7 +1334,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --package build/installers/ \
               -C staging-deb . || echo "⚠ FreeBSD .txz build failed"
@@ -1461,11 +1477,13 @@ jobs:
           retention-days: 90
 
   simpleos-build:
-    name: SimpleOS x86_64 Kernel Build
+    name: SimpleOS x86_64 Kernel Build (Experimental)
     needs: check-version
     if: needs.check-version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable release.
+    continue-on-error: true
 
     steps:
       - name: Checkout
@@ -1529,7 +1547,8 @@ jobs:
     # Ref gate: publishing is TAG-ONLY. Without this, a workflow_dispatch run on a
     # branch leaves VERSION=${GITHUB_REF#refs/tags/v} unsubstituted (it stays
     # "refs/heads/main") and the job publishes a garbage "vrefs/heads/main" release.
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-bootstrap.result == 'success' && needs.build-installers.result == 'success' && needs.simpleos-build.result == 'success' && needs.whole-tests.result == 'success'
+    # SimpleOS is experimental (config/ci_platform_tiers.sdn) and does not block release.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-bootstrap.result == 'success' && needs.build-installers.result == 'success' && needs.whole-tests.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1601,17 +1620,21 @@ jobs:
 
           ### Bootstrap Packages (Runtime + Source)
 
-          Choose the package for your platform:
+          #### Stable Platforms (Tier 1)
 
           - **Linux x86_64**: \`simple-bootstrap-${VERSION}-linux-x86_64.spk\` ✅
           - **Linux ARM64**: \`simple-bootstrap-${VERSION}-linux-aarch64.spk\` ✅
-          - **Linux RISC-V**: \`simple-bootstrap-${VERSION}-linux-riscv64.spk\` ✅
           - **macOS ARM64** (Apple Silicon): \`simple-bootstrap-${VERSION}-darwin-arm64.spk\` ✅
-          - **macOS x86_64** (Intel): \`simple-bootstrap-${VERSION}-darwin-x86_64.spk\` ✅
-          - **FreeBSD x86_64**: \`simple-bootstrap-${VERSION}-freebsd-x86_64.spk\` ✅
           - **Windows x86_64**: \`simple-bootstrap-${VERSION}-windows-x86_64.spk\` ✅
-          - **Windows ARM64**: \`simple-bootstrap-${VERSION}-windows-aarch64.spk\` ✅
-          Platforms marked with ✅ include pre-built binaries.
+
+          #### Experimental Binaries (Tier 2, Best-Effort)
+
+          - **macOS x86_64** (Intel, experimental): \`simple-bootstrap-${VERSION}-darwin-x86_64.spk\`
+          - **Windows ARM64** (experimental): \`simple-bootstrap-${VERSION}-windows-aarch64.spk\`
+          - **Linux RISC-V** (experimental): \`simple-bootstrap-${VERSION}-linux-riscv64.spk\`
+          - **FreeBSD x86_64** (experimental): \`simple-bootstrap-${VERSION}-freebsd-x86_64.spk\`
+          - **SimpleOS x86_64** (experimental kernel + disk images): \`simpleos-${VERSION}-x86_64.tar.gz\`
+          Platforms marked with ✅ are stable release-blocking platforms (see \`config/ci_platform_tiers.sdn\`).
 
           ### Native Installation Packages
 
@@ -1659,7 +1682,7 @@ jobs:
 
           ## 📄 Licensing
 
-          Simple is distributed under the MIT license. Release artifacts that
+          Simple is distributed under the Apache-2.0 license (see `LICENSE`). Release artifacts that
           bundle vendored runtime components also include
           \`THIRD_PARTY_NOTICES.md\` describing bundled third-party notices.
 
@@ -1698,14 +1721,22 @@ jobs:
 
           ---
 
-          **License**: MIT
+          **License**: Apache-2.0
           **Language**: 100% Simple (self-hosted)
           EOF
 
       - name: Create Release
         run: |
           VERSION="${{ steps.version.outputs.version }}"
+          RELEASE_FLAGS="--verify-tag"
+          case "$VERSION" in
+            *-alpha.*|*-beta.*|*-rc.*)
+              RELEASE_FLAGS="$RELEASE_FLAGS --prerelease --latest=false"
+              ;;
+          esac
+          # shellcheck disable=SC2086
           gh release create "v${VERSION}" \
+            $RELEASE_FLAGS \
             --repo="${{ github.repository }}" \
             --title="Simple Language v${VERSION}" \
             --notes-file=release-notes.md \
@@ -1810,14 +1841,12 @@ jobs:
             simple-bootstrap-*.spk.sha256
           retention-days: 90
 
-  # RC drop: publishes every platform package that DID build, without waiting
-  # for the whole matrix, so a phase-1 binary is downloadable as soon as one
-  # platform produces it. Each dispatch publishes the NEXT numbered prerelease
-  # (rc-<base>-rc.1, rc.2, ...); it is never the final release. The tag is
-  # deliberately not `v*`: version tags are owner-create-only and immutable
-  # (spipe-vcs-v3-version-tag-*).
+  # RC outputs are recoverable drafts only, not support/admission evidence.
+  # The immutable run ID identifies an attempt separately from product SemVer;
+  # retries compare exact bytes instead of replacing or renumbering the release.
+  # Publication must later consume the established candidate/admission authority.
   rc-drop:
-    name: Publish RC Drop (available platforms)
+    name: Stage RC Output Draft (not qualified)
     needs: [check-version, build-bootstrap, freebsd-phase1, linux-riscv64-phase1]
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -1828,45 +1857,52 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - name: Download available bootstrap packages
         uses: actions/download-artifact@v4
         with:
           pattern: bootstrap-*
           path: artifacts
-      - name: Create or update RC drop release
+      - name: Stage and verify exact RC output draft
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          mkdir -p release
-          find artifacts \( -name '*.spk' -o -name '*.spk.sha256' \) -exec cp {} release/ \;
-          if ! ls release/*.spk >/dev/null 2>&1; then
+          . scripts/lib/storage-roots.shs
+          storage_roots_init
+          STAGE_DIR=$(storage_roots_mktemp release-rc-drop)
+          trap 'rm -rf "$STAGE_DIR"' EXIT HUP INT TERM
+          mkdir -p "$STAGE_DIR/assets"
+          while IFS= read -r -d '' asset; do
+            name=${asset##*/}
+            test ! -e "$STAGE_DIR/assets/$name" || { echo "duplicate RC output name: $name" >&2; exit 1; }
+            cp -- "$asset" "$STAGE_DIR/assets/$name"
+          done < <(find artifacts \( -name '*.spk' -o -name '*.spk.sha256' \) -print0)
+          if ! ls "$STAGE_DIR/assets"/*.spk >/dev/null 2>&1; then
             echo "✗ No platform produced a package; nothing to publish" >&2
             exit 1
           fi
-          # Each run is the next numbered RC of the base version: rc.1, rc.2, ...
-          BASE="${VERSION%%-*}"
-          LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
-            | sed -n "s/^rc-${BASE//./\\.}-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-          RC_NUM=$(( ${LAST:-0} + 1 ))
-          RC_VERSION="${BASE}-rc.${RC_NUM}"
-          TAG="rc-${RC_VERSION}"
+          # Retry identity belongs to this candidate attempt, not a new SemVer.
+          TAG="rc-${VERSION}-run-${GITHUB_RUN_ID}"
           {
-            echo "Simple ${RC_VERSION} — prerelease candidate rc${RC_NUM}, not a final release."
+            echo "Simple ${VERSION} - unadmitted build-output draft (run ${GITHUB_RUN_ID})."
             echo
             echo "Built from \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA} (run ${GITHUB_RUN_ID})."
             echo
-            echo "Platforms in this RC:"
-            for f in release/*.spk; do
-              phase=$(tar -xzf "$f" -O --wildcards '*/PHASE' 2>/dev/null | head -1)
-              echo "- $(basename "$f") — bootstrap phase ${phase:-1}"
+            echo "Platforms in this RC (diagnostic draft; legacy PHASE translated under simple-bootstrap-phase/1):"
+            for f in "$STAGE_DIR/assets"/*.spk; do
+              phase=$(tar -xzf "$f" -O --wildcards '*/PHASE' 2>/dev/null | head -1 || true)
+              translated=$(sh scripts/release/phase-schema.shs translate-legacy "${phase:-1}" 2>/dev/null || echo "legacy-unverified")
+              echo "- $(basename "$f") — legacy PHASE=${phase:-1} (${translated})"
             done
             echo
-            echo "A platform missing here did not build in this run; the next RC adds it."
-          } > notes.md
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Simple ${RC_VERSION} (rc${RC_NUM})" --notes-file notes.md --prerelease
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release/*
+            echo "This draft does not establish support, qualification, admission or public availability."
+          } > "$STAGE_DIR/notes.md"
+          sh scripts/release/stage-immutable-draft-assets.shs \
+            "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA" "$STAGE_DIR/assets" \
+            "Simple $VERSION build outputs (unadmitted draft)" "$STAGE_DIR/notes.md"
 
   publish-ghcr:
     name: Publish to GHCR

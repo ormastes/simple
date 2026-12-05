@@ -1,15 +1,42 @@
 """Physical artifact validation through isolated persisted candidate authority.
 
-Fixture bytes are test data, not a qualified compiler or real release receipt.
+## Overview
+
+The synthetic compiler bytes and release receipts are fixtures. Admission,
+archive validation and independently staged promotion observations are checked
+without uploading, signing or changing a release.
+
+## Examples
+
+On the admitted source-matched FullCLI, execute this focused SSpec with
+`--mode=interpreter --assert-ran`. Scenario results must be recorded
+separately from the generated manual.
+
+**Requirements:** doc/02_requirements/feature/release_process_hardening.md
+**Plan:** doc/03_plan/sys_test/release_process_hardening.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** doc/01_research/local/release_process_hardening.md
 """
+# @req: REQ-012
 use std.spec.{describe, it, expect, step}
-use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, secure_temp_dir, file_remove, file_read_under_root_bytes, file_write_bytes}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.retained_file.{retained_file_read_exact_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.archive.zip.{ZipFile, zip_write_stored}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use app.io.mod.{process_run_bounded, dir_create_all, file_atomic_write, getpid}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, preflight_archived_windows_candidate}
 use app.release.policy.{ReleaseSession, CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.session_authority.{register_release_session}
+use app.release.main.{run_release}
 use app.release.candidate_authority.{create_candidate_plan, load_candidate_status, record_candidate_admission}
+use app.release.support_policy.{parse_support_policy, required_support_json}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_local_artifacts}
+use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names,
+    WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion,
+    windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact,
+    open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch, check_windows_rc1_packaged_local_artifacts}
 
 fn run_checked(command: text, arguments: [text]) -> text:
     val (stdout, _stderr, code) = process_run_bounded(command, arguments, 60000, 262144)
@@ -25,6 +52,12 @@ fn digest(letter: text) -> text:
 fn support_fixture() -> text:
     "support:\nschema: simple-release-support/2\nrc:\n- target: x86_64-pc-windows-msvc\n  tier: tier_1\n  runner: windows-local-phase4\n  required: true\n  availability: supported\n  bootstrap: full\n  whole_tests: required\n"
 
+fn fixture_version() -> text:
+    "version:\n  schema: simple-release-version/1\n  product: simple\n  semver: 1.0.0-rc.1\n  line: 1.0\n  channel: rc\n" +
+        "compatibility:\n  public_api_major: 1\n  compiler_abi: 7\n  bootstrap_protocol: 4\n  package_format: 3\n" +
+        "  scv_store_schema: 2\n  scv_wire_protocol: 1\n  devhub_provider_api: 1\n  spipe_skill_api: 1\n" +
+        "  release_manifest_schema: 1\n  bootstrap_receipt_schema: 1\nprojections:\n  - VERSION\n"
+
 fn fixture() -> (text, text, ReleaseSession, CandidateManifest):
     var parent = env_get("TMPDIR")
     if parent.len() <= 0: parent = env_get("TEMP")
@@ -37,6 +70,7 @@ fn fixture() -> (text, text, ReleaseSession, CandidateManifest):
     expect(dir_create_all(primary + "/release")).to_equal(true)
     expect(file_atomic_write(primary + "/.spipe/policy/vcs.sdn", "policy: fixture\n")).to_equal(true)
     expect(file_atomic_write(primary + "/release/support.sdn", support_fixture())).to_equal(true)
+    expect(file_atomic_write(primary + "/release/version.sdn", fixture_version())).to_equal(true)
     val _init = fixture_git(primary, ["init", "-b", "main"])
     val _email = fixture_git(primary, ["config", "user.email", "windows-rc1@example.invalid"])
     val _name = fixture_git(primary, ["config", "user.name", "Windows RC1 Artifact Spec"])
@@ -65,7 +99,7 @@ fn fixture() -> (text, text, ReleaseSession, CandidateManifest):
     val candidate = CandidateManifest(version: "1.0.0-rc.1", attempt: 1,
         candidate_ref: "candidate/v1.0.0-rc.1/a001", commit_sha: base,
         source_tree_sha256: digest("a"), policy_sha256: session.policy_sha256,
-        version_manifest_sha256: digest("b"), toolchain_manifest_sha256: digest("c"),
+        version_manifest_sha256: file_hash_sha256(root + "/release/version.sdn").unwrap(), toolchain_manifest_sha256: digest("c"),
         support_manifest_sha256: file_hash_sha256(root + "/release/support.sdn").unwrap(),
         build_graph_sha256: digest("d"), creator_identity: session.session_id,
         evidence_manifest_sha256: digest("e"))
@@ -83,7 +117,184 @@ fn fixture_admission(candidate: CandidateManifest, artifacts: text) -> ReleaseAd
         qualification_receipt_sha256: file_hash_sha256(artifacts + "/qualification.json").unwrap(),
         admission_receipt_schema: "spipe-review-admission/1", admission_receipt_sha256: digest("f"))
 
+fn fixture_packaged_artifacts(candidate: CandidateManifest, directory: text):
+    val archive = "fixture compiler package payload\n"
+    val archive_digest = package_bytes_sha256(text_to_bytes_linear(archive)).unwrap()
+    val sidecar = "schema: simple-registry-release/1\npackage:\n  registry: simple.official\n" +
+        "  name: \"@simple/compiler\"\n  version: 1.0.0-rc.1\n  kind: compiler\ndependencies: []\n" +
+        "artifacts:\n  - sha256: " + archive_digest + "\n    length: " + archive.byte_len().to_text() + "\n" +
+        "    artifact:\n      role: distribution\n      phase_schema: simple-bootstrap-phase/1\n      phase: 4\n" +
+        "    platform:\n      host: x86_64-pc-windows-msvc\n      profile: release\n      cpu_baseline: x86_64\n" +
+        "    compatibility:\n      package_epoch: 3\n      compiler_abi: 7\n"
+    expect(file_atomic_write(directory + "/" + WINDOWS_RC1_PACKAGE_NAME, archive)).to_equal(true)
+    expect(file_atomic_write(directory + "/" + WINDOWS_RC1_SIDECAR_NAME, sidecar)).to_equal(true)
+    var manifest = ""
+    for name in windows_rc1_package_artifact_names():
+        manifest = manifest + file_hash_sha256(directory + "/" + name).unwrap() + "  " + name + "\n"
+    expect(file_atomic_write(directory + "/artifacts.sha256", manifest)).to_equal(true)
+    val rows = required_support_json(parse_support_policy(support_fixture()), "rc")
+    val receipt = "{\"schema\":\"simple-release-qualification/1\",\"candidate_identity\":\"" + candidate_identity(candidate) +
+        "\",\"candidate_commit_sha\":\"" + candidate.commit_sha + "\",\"build_graph_sha256\":\"" + candidate.build_graph_sha256 +
+        "\",\"artifact_manifest_sha256\":\"" + package_bytes_sha256(text_to_bytes_linear(manifest)).unwrap() +
+        "\",\"evidence_manifest_sha256\":\"" + candidate.evidence_manifest_sha256 + "\",\"required_support_sha256\":\"" +
+        package_bytes_sha256(text_to_bytes_linear(rows)).unwrap() + "\",\"required_support_passed\":true,\"required_support\":" + rows + "}"
+    expect(file_atomic_write(directory + "/qualification.json", receipt)).to_equal(true)
+
+fn fixture_candidate_zip(directory: text, alternate_executable: [u8]?) -> [u8]:
+    var members: [ZipFile] = []
+    val names = windows_rc1_package_artifact_names() + ["artifacts.sha256", "qualification.json"]
+    for name in names:
+        val data = if name == "simple.exe" and alternate_executable.is_some():
+            alternate_executable.unwrap()
+        else:
+            file_read_under_root_bytes(directory, name, 65536).unwrap()
+        members.push(ZipFile(name: name, data: data))
+    zip_write_stored(members)
+
+fn preflight_error(value: Result<(), text>) -> text:
+    match value:
+        case Ok(_): ""
+        case Err(reason): reason
+
+describe "Windows RC1 archived candidate preflight":
+    it "requires exact retained ZIP bytes, durable admission, and the selected package files":
+        val (root, artifacts, session, candidate) = fixture()
+        fixture_packaged_artifacts(candidate, artifacts)
+        val archive_root = root + "/build/archive-fixture"
+        expect(dir_create_all(archive_root)).to_equal(true)
+        val zip_path = archive_root + "/candidate.zip"
+        val zip = fixture_candidate_zip(artifacts, None)
+        expect(file_write_bytes(zip_path, zip)).to_equal(true)
+        val zip_digest = package_bytes_sha256(zip).unwrap()
+        val approved = ArchivedCandidateIdentity(repository: "ormastes/simple",
+            workflow: ".github/workflows/windows-candidate.yml", run_id: "42", run_attempt: "2", artifact_id: "7",
+            artifact_name: "candidate-1.0.0-rc.1-a001-" + candidate.commit_sha, candidate_ref: candidate.candidate_ref,
+            commit_sha: candidate.commit_sha, archive_sha256: zip_digest, archive_bytes: zip.len() as u64)
+        val admission = fixture_admission(candidate, artifacts)
+        val acquisition = ArchivedCandidateAcquisition(observation: approved, conclusion: "success",
+            target: "x86_64-pc-windows-msvc", extracted_archive_sha256: zip_digest,
+            artifact_manifest_sha256: admission.artifact_manifest_sha256, qualification_sha256: admission.qualification_receipt_sha256)
+        expect(register_release_session(root, session).valid).to_equal(true)
+        val created = create_candidate_plan(root, session, candidate)
+        expect(created.valid).to_equal(true)
+        val before = load_candidate_status(root, candidate.version, candidate.attempt)
+        expect(preflight_error(preflight_archived_windows_candidate(root, candidate.version, candidate.attempt, before.state_digest,
+            archive_root, artifacts, approved, acquisition))).to_contain("no persisted release admission")
+        val recorded = record_candidate_admission(root, session, created.state_sha256, admission)
+        expect(recorded.valid).to_equal(true)
+        expect(preflight_error(preflight_archived_windows_candidate(root, candidate.version, candidate.attempt, before.state_digest,
+            archive_root, artifacts, approved, acquisition))).to_contain("stale")
+        step("Accept the selected ZIP and package inventory through the persisted candidate admission")
+        expect(preflight_error(preflight_archived_windows_candidate(root, candidate.version, candidate.attempt, recorded.state_digest,
+            archive_root, artifacts, approved, acquisition))).to_equal("")
+        step("Reject same-length ZIP changes while the pinned evidence is unchanged")
+        val changed = fixture_candidate_zip(artifacts, Some(text_to_bytes_linear("Isolated fixture simple.exe\n")))
+        expect(changed.len()).to_equal(zip.len())
+        expect(file_write_bytes(zip_path, changed)).to_equal(true)
+        expect(preflight_error(preflight_archived_windows_candidate(root, candidate.version, candidate.attempt, recorded.state_digest,
+            archive_root, artifacts, approved, acquisition))).to_contain("differs from the approved archive digest")
+        expect(file_write_bytes(zip_path, zip)).to_equal(true)
+        step("Reject changed extracted files while the approved transport stays unchanged")
+        expect(file_atomic_write(artifacts + "/simple.exe", "changed executable evidence\n")).to_equal(true)
+        expect(preflight_error(preflight_archived_windows_candidate(root, candidate.version, candidate.attempt, recorded.state_digest,
+            archive_root, artifacts, approved, acquisition))).to_contain("checksum records are stale")
+
 describe "Windows RC1 physical artifacts and persisted authority":
+    it "selects an exact admitted package inventory and verifies separately staged promotion bytes":
+        val (root, artifacts, session, candidate) = fixture()
+        fixture_packaged_artifacts(candidate, artifacts)
+        expect(register_release_session(root, session).valid).to_equal(true)
+        val created = create_candidate_plan(root, session, candidate)
+        expect(created.valid).to_equal(true)
+        val pending = load_candidate_status(root, candidate.version, candidate.attempt)
+        step("Require persisted admission before observing a promotion inventory")
+        expect(plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", artifacts).is_err()).to_equal(true)
+        val admission = fixture_admission(candidate, artifacts)
+        val recorded = record_candidate_admission(root, session, created.state_sha256, admission)
+        expect(recorded.valid).to_equal(true)
+        val plan = plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", artifacts).unwrap()
+        step("Bind all eight ordered artifacts and the two separately admitted receipt digests")
+        expect(plan.state_digest).to_equal(recorded.state_digest)
+        expect(plan.candidate_identity).to_equal(candidate_identity(candidate))
+        expect(plan.commit_sha).to_equal(candidate.commit_sha)
+        expect(plan.artifact_manifest_sha256).to_equal(admission.artifact_manifest_sha256)
+        expect(plan.qualification_sha256).to_equal(admission.qualification_receipt_sha256)
+        expect(plan.artifact_names).to_equal(windows_rc1_package_artifact_names())
+        expect(plan.artifact_sha256.len()).to_equal(8)
+        for index in 0..plan.artifact_names.len():
+            expect(plan.artifact_sha256[index]).to_equal(file_hash_sha256(artifacts + "/" + plan.artifact_names[index]).unwrap())
+        expect(plan.package_length).to_equal(file_read_under_root_bytes(artifacts, WINDOWS_RC1_PACKAGE_NAME, 65536).unwrap().len())
+        val staging_dir = root + "/build/independent-promotion-fixture"
+        expect(dir_create_all(staging_dir)).to_equal(true)
+        for name in plan.artifact_names + ["artifacts.sha256", "qualification.json"]:
+            expect(file_write_bytes(staging_dir + "/" + name, file_read_under_root_bytes(artifacts, name, 65536).unwrap())).to_equal(true)
+        step("Recheck the independently staged bytes against the exact same persisted authority")
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_equal("")
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("stale")
+        val incomplete = WindowsRc1PromotionEvidence(candidate_identity: plan.candidate_identity, state_digest: plan.state_digest,
+            commit_sha: plan.commit_sha, artifact_manifest_sha256: plan.artifact_manifest_sha256, qualification_sha256: plan.qualification_sha256,
+            artifact_names: plan.artifact_names, artifact_sha256: [], package_length: plan.package_length)
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, incomplete))).to_contain("inventory is incomplete")
+        step("Open only selected retained bytes including the two independently admitted receipts")
+        expect(windows_rc1_staged_promotion_names()).to_equal(plan.artifact_names + ["artifacts.sha256", "qualification.json"])
+        expect(file_write_bytes(staging_dir + "/unselected.txt", text_to_bytes_linear("unselected"))).to_equal(true)
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "unselected.txt").is_err()).to_equal(true)
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+        for name in [WINDOWS_RC1_PACKAGE_NAME, "artifacts.sha256", "qualification.json"]:
+            var owner = open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+                "x86_64-pc-windows-msvc", staging_dir, plan, name).unwrap()
+            val original = file_read_under_root_bytes(artifacts, name, 65536).unwrap()
+            expect(owner.size).to_equal(original.len() as u64)
+            expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
+            expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
+            expect(owner.close()).to_equal(true)
+        step("Run the read-only protected release command with distinct session and artifact targets")
+        val command = ["windows-local-check", "--root=" + root, "--session=" + session.session_id,
+            "--workspace=" + session.workspace_path, "--main-workspace=" + session.main_workspace_path,
+            "--branch=" + session.work_branch, "--target=" + session.target_ref, "--base-sha=" + session.base_sha,
+            "--target-sha=" + session.expected_target_sha, "--policy-sha256=" + session.policy_sha256,
+            "--version=" + candidate.version, "--attempt=" + candidate.attempt.to_text(),
+            "--state-digest=" + recorded.state_digest, "--artifact-dir=" + staging_dir, "--artifact-profile=canonical-spk-v1"]
+        val artifact_target = "--artifact-target=x86_64-pc-windows-msvc"
+        expect(run_release(command)).to_equal(1)
+        expect(run_release(command + [artifact_target, "--target=x86_64-pc-windows-msvc"])).to_equal(1)
+        expect(run_release(command + [artifact_target, artifact_target])).to_equal(1)
+        expect(run_release(command + [artifact_target])).to_equal(0)
+        expect(check_windows_rc1_packaged_local_artifacts(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir).valid).to_equal(true)
+        step("Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff")
+        var batch = open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan).unwrap()
+        expect(batch.names).to_equal(windows_rc1_staged_promotion_names())
+        expect(batch.owners.len()).to_equal(10)
+        for index in 0..batch.names.len():
+            val bytes = file_read_under_root_bytes(artifacts, batch.names[index], 65536).unwrap()
+            expect(retained_file_read_exact_at(batch.owners[index], 0u64, bytes.len()).unwrap()).to_equal(bytes)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_ok()).to_equal(true)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, pending.state_digest, plan, batch).is_err()).to_equal(true)
+        expect(batch.close()).to_equal(true)
+        expect(batch.close()).to_equal(false)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_err()).to_equal(true)
+        step("Reject a same-size staged artifact substitution without changing the selected source")
+        val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
+        val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
+        expect(substituted.len()).to_equal(selected.len())
+        expect(file_write_bytes(staging_dir + "/simple.exe", substituted)).to_equal(true)
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+        expect(open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan).is_err()).to_equal(true)
+        expect(run_release(command + [artifact_target])).to_equal(1)
+        expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
     it "rejects unadmitted and stale state, then validates exact physical files and rejects a missing file":
         val (root, artifacts, session, candidate) = fixture()
         expect(register_release_session(root, session).valid).to_equal(true)

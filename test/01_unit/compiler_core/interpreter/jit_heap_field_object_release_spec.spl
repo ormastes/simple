@@ -1,0 +1,620 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611, "Fix 5")
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (S1/S2 rules, extended to objects)
+#
+# Sibling of jit_factory_object_release_spec.spl. Two shapes todo 611 still
+# listed after the block, receiver, factory and temporary releases:
+#
+# 1. HEAP FIELD VALUES of a freed instance. `val b = Bag(items: [i, 2, 3, 4], n: 1)`
+#    freed the `Bag` block and kept the array. A literal-bound local now also
+#    frees the field values its own literal created (a scalar array literal,
+#    a fresh string, a nested class literal), when the local is never lent
+#    and every read of such a field is consumed in place.
+# 2. STATIC and METHOD FACTORIES: `Pt.make(i)`, `q.twin()`, `self.twin()`.
+#    Only free functions were summarized as fresh factories.
+#
+# Positive examples: 500,000 iterations stay under 16 MB of RSS growth (each
+# leak is 30 MB or more for that count). Negative examples: the field value
+# or the instance is kept somewhere. It must NOT be freed: after the loop,
+# fresh same-size values are allocated, and every kept value must still read
+# its own contents (a wrong free lets those reuse the block; with
+# SIMPLE_MEM_HARDEN=1 a double free exits 86).
+#
+# Run it three ways (bin/simple test <this file>):
+#   plain                             values and RSS budgets
+#   SIMPLE_MEM_HARDEN=1               a double rt_free of an instance block
+#                                     aborts with exit 86
+#   SIMPLE_ARRAY_FREE_QUARANTINE=1    a second rt_array_free of one buffer, or a
+#                                     read of a freed one, aborts (exit 134, an
+#                                     [array-free-quarantine] HIT line). The
+#                                     RSS budgets are skipped: the quarantine
+#                                     keeps freed buffers on purpose.
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read, env_get}
+
+class Pt:
+    x: i64
+    y: i64
+
+    static fn make(i: i64) -> Pt:
+        Pt(x: i, y: 1)
+
+    static fn make_local(i: i64) -> Pt:
+        var p = Pt(x: i, y: 0)
+        p.y = p.x + 1
+        p
+
+    static fn cached(i: i64) -> Pt:
+        g_cache
+
+    static fn registered(i: i64) -> Pt:
+        val p = Pt(x: i, y: 3)
+        g_kept.push(p)
+        p
+
+    fn sum() -> i64:
+        self.x + self.y
+
+    fn twin() -> Pt:
+        Pt(x: self.x, y: self.y + 1)
+
+    fn span() -> i64:
+        val t = self.twin()
+        t.x + t.y
+
+    fn ident() -> Pt:
+        self
+
+    fn kept_twin() -> Pt:
+        val t = Pt(x: self.x, y: 4)
+        g_kept.push(t)
+        t
+
+    fn wrap() -> Outer:
+        Outer(inner: self, n: 1)
+
+    fn keep():
+        g_kept.push(self)
+
+class Bag:
+    items: [i64]
+    n: i64
+
+class Named:
+    name: text
+    n: i64
+
+class Outer:
+    inner: Pt
+    n: i64
+
+# A frame-sized owner: two 4096-element buffers (64 KB) per instance.
+class Frame:
+    pixels: [i64]
+    depth: [i64]
+    w: i64
+
+class Deep:
+    bag: Bag
+    label: text
+    n: i64
+
+var g_kept: [Pt] = []
+var g_cache: Pt = Pt(x: 77, y: 88)
+var g_last: Pt = Pt(x: 0, y: 0)
+var g_items: [i64] = [0, 0, 0, 0]
+var g_shared: [i64] = [41, 42, 43, 44]
+var g_name: text = "none"
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# The RSS budget. The quarantine keeps every freed buffer on purpose, so
+# under SIMPLE_ARRAY_FREE_QUARANTINE=1 only the values and the absence of
+# a HIT are checked.
+fn _growth_ok(before: i64, after: i64) -> bool:
+    if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") == "1":
+        return true
+    after - before < 16384
+
+# Allocate fresh blocks, arrays and strings that would reuse a wrongly freed one.
+fn churn() -> i64:
+    var i = 0
+    var acc = 0
+    var junk: [Pt] = []
+    var arrs: [[i64]] = []
+    var strs: [text] = []
+    while i < 2000:
+        junk.push(Pt(x: -1, y: -1))
+        arrs.push([-5, -6, -7, -8])
+        strs.push("junk{i}")
+        i = i + 1
+    for j in junk:
+        acc = acc + j.x
+    acc + 2000
+
+# Kept instances in g_kept that still hold x == their index.
+fn intact_kept() -> i64:
+    var intact = 0
+    var j = 0
+    for k in g_kept:
+        if k.x == j:
+            intact = intact + 1
+        j = j + 1
+    intact
+
+# ---- heap fields: positive bodies ---------------------------------------------
+
+fn p_array_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val b = Bag(items: [i, 2, 3, 4], n: 1)
+        acc = acc + b.n + b.items[0] + b.items.len()
+        i = i + 1
+    acc
+
+fn p_string_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val b = Named(name: "n{i}", n: 1)
+        acc = acc + b.n + b.name.len()
+        i = i + 1
+    acc
+
+fn p_nested_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val o = Outer(inner: Pt(x: i, y: 1), n: 1)
+        acc = acc + o.n + o.inner.x + o.inner.y
+        i = i + 1
+    acc
+
+fn p_deep_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val d = Deep(bag: Bag(items: [i, 1], n: 2), label: "d{i}", n: 3)
+        acc = acc + d.n + d.bag.n + d.bag.items[1]
+        i = i + 1
+    acc
+
+# The per-frame shape behind the 4K kept-frame growth: a class with array
+# buffers created, written, read and dropped once per loop iteration.
+fn p_frame_buffers(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var f = Frame(pixels: [0; 4096], depth: [0; 4096], w: 64)
+        f.pixels[i % 4096] = i
+        f.depth[1] = 7
+        acc = acc + f.pixels[i % 4096] + f.depth[1] + f.w + f.pixels.len()
+        i = i + 1
+    acc
+
+fn p_field_early_exit(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val b = Bag(items: [i, 2, 3, 4], n: 1)
+        i = i + 1
+        if b.items[0] % 2 == 0:
+            continue
+        acc = acc + b.items[1]
+    acc
+
+# ---- heap fields: negative bodies ---------------------------------------------
+
+fn n_field_to_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val b = Bag(items: [i, 7, 8, 9], n: 1)
+        g_items = b.items
+        acc = acc + b.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn last_items(i: i64) -> [i64]:
+    val b = Bag(items: [i, 7, 8, 9], n: 1)
+    b.items
+
+fn n_field_returned() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        g_items = last_items(i)
+        acc = acc + 1
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn bag_of(xs: [i64], i: i64) -> i64:
+    val b = Bag(items: xs, n: i)
+    b.items[0] + b.n
+
+fn n_field_from_parameter() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + bag_of(g_shared, 1)
+        i = i + 1
+    acc + churn() + g_shared[0] + g_shared[3]
+
+fn named_of(name: text, i: i64) -> i64:
+    val b = Named(name: name, n: i)
+    b.name.len() + b.n
+
+fn n_string_from_parameter() -> i64:
+    var i = 0
+    var acc = 0
+    g_name = "kept-" + "name"
+    while i < 1000:
+        acc = acc + named_of(g_name, 1)
+        i = i + 1
+    acc + churn() + g_name.len()
+
+# String `+` is treated as always allocating (`is_fresh_string_expr`), so the
+# field below is dropped with its instance. If an empty-operand concat ever
+# returned its other operand unchanged, that drop would free `g_name`.
+fn named_concat_right(name: text, i: i64) -> i64:
+    val b = Named(name: name + "", n: i)
+    b.name.len() + b.n
+
+fn named_concat_left(name: text, i: i64) -> i64:
+    val b = Named(name: "" + name, n: i)
+    b.name.len() + b.n
+
+fn n_string_concat_empty() -> i64:
+    var i = 0
+    var acc = 0
+    g_name = "kept-" + "name"
+    while i < 1000:
+        acc = acc + named_concat_right(g_name, 1) + named_concat_left(g_name, 1)
+        i = i + 1
+    acc = acc + churn() + g_name.len()
+    if g_name == "kept-name":
+        acc = acc + 1
+    acc
+
+fn n_string_literal_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val b = Named(name: "const", n: 1)
+        acc = acc + b.n + b.name.len()
+        i = i + 1
+    val again = Named(name: "const", n: 2)
+    acc + churn() + again.name.len()
+
+fn n_nested_to_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val o = Outer(inner: Pt(x: i, y: 5), n: 1)
+        g_last = o.inner
+        acc = acc + o.n
+        i = i + 1
+    acc + churn() + g_last.x + g_last.y
+
+fn n_nested_kept_by_method() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val o = Outer(inner: Pt(x: i, y: 5), n: 1)
+        o.inner.keep()
+        acc = acc + o.n
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn park_items(b: Bag) -> i64:
+    g_items = b.items
+    b.n
+
+fn n_lent_instance_field_parked() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val b = Bag(items: [i, 7, 8, 9], n: 1)
+        acc = acc + park_items(b)
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_field_replaced_by_shared() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var b = Bag(items: [i, 2, 3, 4], n: 1)
+        b.items = g_shared
+        acc = acc + b.items[1]
+        i = i + 1
+    acc + churn() + g_shared[0] + g_shared[3]
+
+fn n_wrap_holds_receiver() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val q = Pt(x: i, y: 2)
+        g_kept.push(q)
+        val o = q.wrap()
+        acc = acc + o.n + o.inner.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+# ---- static and method factories: positive bodies -----------------------------
+
+fn p_static_factory(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Pt.make(i)
+        acc = acc + p.x + p.y
+        i = i + 1
+    acc
+
+fn p_static_factory_local(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Pt.make_local(i)
+        acc = acc + p.sum()
+        i = i + 1
+    acc
+
+fn p_method_factory(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    val q = Pt(x: 3, y: 4)
+    while i < n:
+        val p = q.twin()
+        acc = acc + p.x + p.y
+        i = i + 1
+    acc
+
+fn p_self_factory(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    val q = Pt(x: 3, y: 4)
+    while i < n:
+        acc = acc + q.span()
+        i = i + 1
+    acc
+
+fn p_static_temporary(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        acc = acc + Pt.make(i).x
+        i = i + 1
+    acc
+
+# ---- static and method factories: negative bodies -----------------------------
+
+fn n_static_cached() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt.cached(i)
+        acc = acc + p.x
+        i = i + 1
+    acc + churn() + g_cache.x + g_cache.y
+
+fn n_static_registered() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt.registered(i)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_method_returns_self() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val q = Pt(x: i, y: 2)
+        g_kept.push(q)
+        val p = q.ident()
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_method_keeps_result() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val q = Pt(x: i, y: 2)
+        val p = q.kept_twin()
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_static_result_kept_by_caller() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt.make(i)
+        g_kept.push(p)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+describe "seed JIT releases the heap field values of a freed instance":
+    it "array field: 1,000,000 instances stay under 16 MB of RSS growth":
+        step("Verify: the loop result is exact and RSS does not grow per instance")
+        var acc = p_array_field(1000)
+        val before = _rss_kb()
+        acc = acc + p_array_field(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 5000 + 499999500000 + 5000000)
+        expect(before > 0).to_equal(true)
+        print "[rss] array field x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "fresh string field: 500,000 instances stay under 16 MB of RSS growth":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_string_field(1000)
+        val before = _rss_kb()
+        acc = acc + p_string_field(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(1000 + 3890 + 500000 + 3388890)
+        print "[rss] string field x500000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "nested class literal field: 500,000 instances stay under 16 MB of RSS growth":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_nested_field(1000)
+        val before = _rss_kb()
+        acc = acc + p_nested_field(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 2000 + 124999750000 + 1000000)
+        print "[rss] nested field x500000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "two-level literal with an array and a string: 500,000 instances stay flat":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_deep_field(1000)
+        val before = _rss_kb()
+        acc = acc + p_deep_field(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(6000 + 3000000)
+        print "[rss] deep field x500000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "array field released on a continue edge":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_field_early_exit(1000)
+        val before = _rss_kb()
+        acc = acc + p_field_early_exit(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(1000 + 1000000)
+        print "[rss] field continue x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "class with array buffers created and released in a loop: 2,000 frames stay flat":
+        step("Verify: exact result; 2,000 x 64 KB of buffers would be 128 MB if kept")
+        var acc = p_frame_buffers(200)
+        val before = _rss_kb()
+        acc = acc + p_frame_buffers(2000)
+        val after = _rss_kb()
+        expect(acc).to_equal(19900 + 833400 + 1999000 + 8334000)
+        print "[rss] frame buffers x2000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+describe "seed JIT keeps a field value that something else holds":
+    it "a field value stored into a global":
+        expect(n_field_to_global()).to_equal(1000 + 0 + 999 + 7 + 9)
+
+    it "a field value returned from the function":
+        expect(n_field_returned()).to_equal(1000 + 0 + 999 + 7 + 9)
+
+    it "an instance built from a parameter array":
+        expect(n_field_from_parameter()).to_equal(42000 + 0 + 41 + 44)
+
+    it "an instance built from a parameter string":
+        expect(n_string_from_parameter()).to_equal(10000 + 0 + 9)
+
+    it "a field built by an empty concatenation of a kept string":
+        expect(n_string_concat_empty()).to_equal(20000 + 0 + 9 + 1)
+
+    it "a string literal field":
+        expect(n_string_literal_field()).to_equal(6000 + 0 + 5)
+
+    it "a nested instance stored into a global":
+        expect(n_nested_to_global()).to_equal(1000 + 0 + 999 + 5)
+
+    it "a nested instance kept by its own method":
+        expect(n_nested_kept_by_method()).to_equal(1000 + 0 + 1000)
+
+    it "a lent instance whose callee parks the field value":
+        expect(n_lent_instance_field_parked()).to_equal(1000 + 0 + 999 + 7 + 9)
+
+    it "a field replaced by a shared array":
+        expect(n_field_replaced_by_shared()).to_equal(42000 + 0 + 41 + 44)
+
+    it "a method factory result that holds its receiver":
+        expect(n_wrap_holds_receiver()).to_equal(3000 + 0 + 1000)
+
+describe "seed JIT releases a static or method factory result":
+    it "static factory: 500,000 results stay under 16 MB of RSS growth":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_static_factory(1000)
+        val before = _rss_kb()
+        acc = acc + p_static_factory(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
+        print "[rss] static factory x500000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "static factory returning a local, result lent to a borrowing receiver":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_static_factory_local(1000)
+        val before = _rss_kb()
+        acc = acc + p_static_factory_local(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(999000 + 1000 + 999999000000 + 1000000)
+        print "[rss] static factory local x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "method factory: 1,000,000 results stay under 16 MB of RSS growth":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_method_factory(1000)
+        val before = _rss_kb()
+        acc = acc + p_method_factory(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(8000 + 8000000)
+        print "[rss] method factory x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "method factory called on self":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_self_factory(1000)
+        val before = _rss_kb()
+        acc = acc + p_self_factory(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(8000 + 8000000)
+        print "[rss] self factory x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "static factory temporary consumed by a field read":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_static_temporary(1000)
+        val before = _rss_kb()
+        acc = acc + p_static_temporary(1000000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 499999500000)
+        print "[rss] static temporary x1000000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+describe "seed JIT keeps an instance a static or method factory lets escape":
+    it "a static factory returns a cached instance":
+        expect(n_static_cached()).to_equal(77000 + 0 + 77 + 88)
+
+    it "a static factory registers the instance":
+        expect(n_static_registered()).to_equal(3000 + 0 + 1000)
+
+    it "a method returns its receiver":
+        expect(n_method_returns_self()).to_equal(2000 + 0 + 1000)
+
+    it "a method factory keeps its result":
+        expect(n_method_keeps_result()).to_equal(4000 + 0 + 1000)
+
+    it "a static factory result pushed into an array is kept":
+        expect(n_static_result_kept_by_caller()).to_equal(1000 + 0 + 1000)

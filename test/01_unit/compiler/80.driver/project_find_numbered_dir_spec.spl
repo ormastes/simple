@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# ProjectContext._find_numbered_dir handles missing/unreadable parents safely
+
+Regression spec for `SPL-PAT-001` in `src/compiler/80.driver/project.spl`:
+`_find_numbered_dir` previously called `dir_list(parent)` (which returns `[text]`)
+and then checked `.is_none()` / `.unwrap()` as if it were `[text]?`.
+Switching to `dir_list_nullable(parent)` returns `[text]?` so missing or
+unreadable parent directories yield `None` cleanly instead of failing type
+checks or crashing.
+"""
+
+# @tag: unit, compiler, driver, project
+
+use std.spec.{describe, it, expect}
+use compiler.driver.project.{ProjectContext}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.fs.{file_write_text}
+
+fn test_root(tag: text) -> text:
+    get_temp_dir().replace("\\", "/") + "/simple_project_numbered_dir_" + tag
+
+describe "ProjectContext._find_numbered_dir":
+    it "returns None when the parent directory does not exist":
+        val root = test_root("missing")
+        dir_remove_all(root)
+        val ctx = ProjectContext.with_defaults(root)
+        val missing_parent = "{root}/does_not_exist"
+        val found = ctx._find_numbered_dir(missing_parent, "frontend")
+        expect(found.is_none()).to_equal(true)
+
+    it "finds an existing NN.segment directory":
+        val root = test_root("found")
+        dir_remove_all(root)
+        val numbered = "{root}/src/10.frontend"
+        expect(dir_create_all(numbered)).to_equal(true)
+
+        val ctx = ProjectContext.with_defaults(root)
+        val found = ctx._find_numbered_dir("{root}/src", "frontend")
+        expect(found.is_some()).to_equal(true)
+        expect(found ?? "").to_equal(numbered)
+
+        dir_remove_all(root)
+
+    it "ignores numbered entries that are files instead of directories":
+        val root = test_root("file_ignored")
+        dir_remove_all(root)
+        expect(dir_create_all("{root}/src")).to_equal(true)
+        expect(file_write_text("{root}/src/10.frontend", "not a directory")).to_equal(true)
+
+        val ctx = ProjectContext.with_defaults(root)
+        val found = ctx._find_numbered_dir("{root}/src", "frontend")
+        expect(found.is_none()).to_equal(true)
+
+        dir_remove_all(root)
+
+    it "returns None when no matching numbered directory exists":
+        val root = test_root("no_match")
+        dir_remove_all(root)
+        expect(dir_create_all("{root}/src/10.backend")).to_equal(true)
+        expect(dir_create_all("{root}/src/frontend")).to_equal(true)
+        expect(dir_create_all("{root}/src/1000.frontend")).to_equal(true)
+
+        val ctx = ProjectContext.with_defaults(root)
+        val found = ctx._find_numbered_dir("{root}/src", "frontend")
+        expect(found.is_none()).to_equal(true)
+
+        dir_remove_all(root)

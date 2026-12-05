@@ -240,35 +240,19 @@ fn _loop_body_is_safe(lines: [CodeLine], loop_start: i64, loop_indent: i64) -> b
             i = i + 1
             continue
         # Count leading spaces of raw line
-        var indent = 0
-        var j = 0
-        while j < cl.raw.len():
-            val ch = cl.raw.slice(j, j + 1)
-            if ch == " ":
-                indent = indent + 1
-                j = j + 1
-            elif ch == "\t":
-                indent = indent + 4
-                j = j + 1
-            else:
-                break
+        val indent = _loop_indent(cl.raw)
         # Back at or before loop's indent means we left the body
         if indent <= loop_indent:
             return true
-        # Unsafe patterns
-        if _has_io_call(t):
-            return false
-        if _has_sffi_call(t):
-            return false
-        if _has_break_return(t):
-            return false
-        if _has_simd_already(t):
-            return false
-        # Function calls (allowlisted: max, min, abs, clamp; .push( on array)
-        if _has_function_call(t):
+        if _line_is_unsafe(t):
             return false
         i = i + 1
     true
+
+fn _line_is_unsafe(t: text) -> bool:
+    """True when one trimmed body line has I/O, SFFI, early exit, vector types,
+    or a call outside the allowlist (max, min, abs, clamp; .push( on array)."""
+    _has_io_call(t) or _has_sffi_call(t) or _has_break_return(t) or _has_simd_already(t) or _has_function_call(t)
 
 fn _loop_indent(line: text) -> i64:
     """Count leading spaces of a raw line."""
@@ -318,3 +302,31 @@ fn _extract_range_n(line: text) -> text:
     if end == 0:
         return "n"
     rest.slice(0, end)
+
+struct _SimdLoopSite:
+    li: i64
+    line_num: i64
+    body: text
+    lvar: text
+    n: text
+    indent: i64
+
+fn _collect_simd_loop_sites(code_lines: [CodeLine], allow_while: bool) -> [_SimdLoopSite]:
+    """Collect candidate for/while range loops paired with their first body line."""
+    var sites: [_SimdLoopSite] = []
+    var li = 0
+    while li < code_lines.len():
+        val cl: CodeLine = code_lines[li]
+        val t = cl.trimmed
+        val is_loop = if allow_while:
+            not t.starts_with("#") and (_is_for_range_loop(t) or _is_while_range_loop(t))
+        else:
+            not t.starts_with("#") and _is_for_range_loop(t)
+        if is_loop and li + 1 < code_lines.len():
+            val lvar = if allow_while: _extract_loop_var_generic(t) else: _extract_loop_var(t)
+            val n = if allow_while: _extract_range_n_generic(t) else: _extract_range_n(t)
+            val indent = _loop_indent(cl.raw)
+            val body: text = code_lines[li + 1].trimmed
+            sites.push(_SimdLoopSite(li: li, line_num: cl.line_num, body: body, lvar: lvar, n: n, indent: indent))
+        li = li + 1
+    sites

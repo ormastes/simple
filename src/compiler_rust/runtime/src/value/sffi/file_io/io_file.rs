@@ -200,6 +200,12 @@ pub unsafe extern "C" fn rt_io_file_read_all(fd: i64) -> RuntimeValue {
     })
 }
 
+/// The Rust provider opens files in binary mode and uses its ordinary reader.
+#[no_mangle]
+pub unsafe extern "C" fn rt_io_file_read_all_binary(fd: i64) -> RuntimeValue {
+    unsafe { rt_io_file_read_all(fd) }
+}
+
 /// Read one newline-terminated line. Returns `nil` at EOF.
 ///
 /// Reads a byte at a time so the descriptor is left positioned exactly after

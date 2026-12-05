@@ -1,0 +1,44 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md
+#
+# Two modules each declare an enum `Jv`, so the JIT registers both under
+# flattened owner names (`__spl_flat_<module>__Jv`) and values carry the id of
+# that name. A pattern NESTED in a payload (`Ok(Jv.Str(v))`) used to test the
+# id of the bare name `Jv`, which no value carries: the arm missed and the
+# catch-all ran. A top-level `match x: Jv.Str(v)` and the interpreter were
+# always right.
+#
+# The fixture is test/fixtures/jit_nested_enum_pattern/ (main.spl imports the
+# enum the value really has; m2.spl only co-compiles a second `Jv`).
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _nested_enum_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _nested_enum_run(mode_env: text) -> text:
+    val seed = _nested_enum_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_nested_enum_pattern") ?? ""
+    shell("cd {dir} && SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run main.spl 2>&1").stdout
+
+describe "nested enum pattern with a co-compiled same-named enum":
+    it "matches the payload variant under the JIT":
+        step("Run the fixture on the default (JIT) lane")
+        val out = _nested_enum_run("SIMPLE_EXECUTION_MODE=jit")
+        expect(out).to_contain("str:ab num:7 err:neg 3")
+        expect(out.contains("MISS")).to_equal(false)
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val out = _nested_enum_run("SIMPLE_EXECUTION_MODE=interpret")
+        expect(out).to_contain("str:ab num:7 err:neg 3")

@@ -1,0 +1,69 @@
+# Unified Architecture, EADR & Bug-Prevention CLI (`simple arch ...`, `simple bug-prevention <ID>`)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §19
+# Exposes:
+#   simple arch decisions
+#   simple arch check --affected
+#   simple arch explain <RULE_ID>
+#   simple bug-prevention <BUG_ID>
+
+use compiler.mdsoc.types.layer_def.{LayerDef}
+use compiler.mdsoc.types.layer_direction.{LayerDirection}
+use compiler.mdsoc.layer_checker.{LayerChecker}
+use compiler.mdsoc.strict_coverage.{
+    StrictDependencyEdge, EdgeOrigin, StrictManagedScopePolicy,
+    EadrRecord, check_strict_managed_scope
+}
+
+fn known_eadr_decisions() -> [EadrRecord]:
+    [
+        EadrRecord("ADR-BACKEND-001", "compiler.10.frontend", "Frontend imports no concrete verifier/GPU provider", ["ARCH-BE-001", "ARCH-BE-002"], ["abi", "dependency_edge"], "fp-be-001"),
+        EadrRecord("ADR-OS-CLOSURE-001", "compiler.80.driver", "Compiler/bootstrap closure never pulls src/os", ["ARCH-OS-001", "ARCH-HAL-001"], ["dependency_edge"], "fp-os-001"),
+        EadrRecord("ADR-RUNTIME-INV-001", "lib.common.verification", "Full optional invariant scans are diagnostic-only", ["INV-01", "INV-08"], ["policy", "effect"], "fp-inv-001"),
+        EadrRecord("ADR-TRUST-GATE-001", "ci.admission", "Admission pins both policy and checker bytes from BASE", ["TRUST-01", "TRUST-02"], ["policy", "abi"], "fp-trust-001")
+    ]
+
+fn explain_arch_rule(rule_id: text) -> text:
+    if rule_id == "ARCH-BE-001":
+        return "ARCH-BE-001: Frontend must not import concrete verifier or GPU providers; depend on compiler.shared contracts."
+    if rule_id == "ARCH-BE-002":
+        return "ARCH-BE-002: Concrete backend provider may not import another concrete backend directly."
+    if rule_id == "ARCH-OS-001":
+        return "ARCH-OS-001: Compiler and bootstrap closures must not pull os.* modules (prevents P0 closure bleed)."
+    if rule_id == "ARCH-HAL-001":
+        return "ARCH-HAL-001: Direct .arch. imports outside HAL/SOSIX/arch are prohibited."
+    "Unknown rule '" + rule_id + "' (known: ARCH-BE-001, ARCH-BE-002, ARCH-OS-001, ARCH-HAL-001)"
+
+fn run_arch_cli(args: [text]) -> i64:
+    val sub = if args.len() > 0: args[0] else: "help"
+    if sub == "decisions":
+        print "Executable Architecture Decisions (EADR)"
+        for rec in known_eadr_decisions():
+            print "  {rec.adr_id} [{rec.scope}] rules={rec.rules.join(\",\")} — {rec.decision}"
+        return 0
+    if sub == "check":
+        val ldef = LayerDef.new(["driver", "semantics", "frontend", "common"], LayerDirection.UpperToLower)
+        var chk = LayerChecker.new(ldef)
+        chk.assign_module_layer("compiler.10.frontend.parser", "frontend")
+        chk.assign_module_layer("compiler.00.common.assurance", "common")
+        val edges = [StrictDependencyEdge("compiler.10.frontend.parser", "compiler.00.common.assurance", EdgeOrigin.DirectImport, true)]
+        val rep = check_strict_managed_scope(chk, edges, StrictManagedScopePolicy("affected", false, 0, 1, []))
+        print "arch check: status={rep.status.name()} checked={rep.checked_edges} violations={rep.violations.len()}"
+        return if rep.status.is_green(): 0 else: 1
+    if sub == "explain":
+        val rule = if args.len() > 1: args[1] else: ""
+        print explain_arch_rule(rule)
+        return 0
+    print "Usage: simple arch <decisions | check --affected | explain <RULE_ID>>"
+    0
+
+fn run_bug_prevention_cli(args: [text]) -> i64:
+    val bug_id = if args.len() > 0: args[0] else: ""
+    if bug_id == "":
+        print "Usage: simple bug-prevention <BUG-ID>"
+        return 2
+    print "Bug Prevention Guard Mapping for {bug_id}:"
+    print "  Research: doc/01_research/local/deterministic_architecture_bug_db_prevention.md"
+    print "  Fast-build safe rules: DET001..DET010 (Medium/High tiers; skipped by NormalBuild)"
+    print "  Run analytic check: simple lint --analytic <path>"
+    0

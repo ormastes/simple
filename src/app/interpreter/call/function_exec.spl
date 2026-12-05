@@ -22,10 +22,14 @@ fn exec_function(interp: Interpreter, func_def: FunctionDef, args: [Value],
         .map_err(\e: InterpreterError.StackOverflow(e))?
 
     # Save const/immutable state (prevent leaking from caller to callee)
-    val saved_consts = interp.const_names.clone()
-    val saved_immutables = interp.immutable_vars.clone()
-    interp.const_names = {}
-    interp.immutable_vars = {}
+    val had_consts = not interp.const_names.is_empty()
+    val had_immutables = not interp.immutable_vars.is_empty()
+    val saved_consts = if had_consts: interp.const_names.clone() else: {}
+    val saved_immutables = if had_immutables: interp.immutable_vars.clone() else: {}
+    if had_consts:
+        interp.const_names = {}
+    if had_immutables:
+        interp.immutable_vars = {}
 
     # Create new scope
     interp.env.push_scope()
@@ -40,10 +44,16 @@ fn exec_function(interp: Interpreter, func_def: FunctionDef, args: [Value],
                 interp.env.define(name, value)
 
     # Bind arguments to parameters
-    val bound = bind_args(interp, func_def.params, args, named_args)
-    if bound.is_err():
-        guard.drop()
-    bound?
+    match bind_args(interp, func_def.params, args, named_args):
+        case Ok(_): ()
+        case Err(e):
+            interp.env.pop_scope()
+            if had_consts or not interp.const_names.is_empty():
+                interp.const_names = saved_consts
+            if had_immutables or not interp.immutable_vars.is_empty():
+                interp.immutable_vars = saved_immutables
+            guard.drop()
+            return Err(e)
 
     # Execute body
     val result = interp.eval_block_fn(func_def.body)
@@ -52,8 +62,10 @@ fn exec_function(interp: Interpreter, func_def: FunctionDef, args: [Value],
     interp.env.pop_scope()
 
     # Restore const/immutable state
-    interp.const_names = saved_consts
-    interp.immutable_vars = saved_immutables
+    if had_consts or not interp.const_names.is_empty():
+        interp.const_names = saved_consts
+    if had_immutables or not interp.immutable_vars.is_empty():
+        interp.immutable_vars = saved_immutables
 
     # Release the recursion depth: scope exit does not call drop()
     guard.drop()
@@ -104,6 +116,10 @@ fn exec_lambda(interp: Interpreter, params: [text], body: Expr,
         return Err(InterpreterError.ArityError(
             "lambda expects {params.len()} arguments, got {args.len()}"))
 
+    # Stack overflow detection (configurable via fault_detection module)
+    val guard = push_call_depth("lambda")
+        .map_err(\e: InterpreterError.StackOverflow(e))?
+
     # Save current environment
     val saved_env = interp.env.clone()
 
@@ -123,5 +139,6 @@ fn exec_lambda(interp: Interpreter, params: [text], body: Expr,
     # Restore environment
     interp.env.pop_scope()
     interp.env = saved_env
+    guard.drop()
 
     result

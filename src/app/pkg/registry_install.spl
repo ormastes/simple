@@ -1,0 +1,178 @@
+# The metadata phase completes before the caller requests archive bytes.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive, _archive_phase_matches}
+use app.pkg.registry_graph_resolver.{_graph_same_identity, _graph_same_variant}
+use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
+    read_offline_registry_document, read_offline_registry_signature, read_offline_registry_bound_document}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, PackageReleaseShardCatalog, lookup_package_release_shard, package_release_archive_endpoint, verify_package_release_shard, verify_package_release_shard_catalog}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotReference, PackageSnapshotTrust, bind_package_snapshot_shard, verify_package_snapshot}
+use app.pkg.registry_state.{load_registry_snapshot_floor, record_verified_registry_snapshot}
+use app.pkg.registry_transport.{fetch_package_release_sidecar, fetch_registry_metadata_document, fetch_registry_metadata_signature,
+    fetch_registry_policy, registry_metadata_object_target, registry_snapshot_target}
+use app.pkg.release_sidecar.{PackageReleaseSidecar, decode_package_release_sidecar}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+
+pub struct PackageRegistryInstallMetadata:
+    snapshot: [u8]
+    snapshot_signature: [u8]
+    release_shard: [u8]
+    release_shard_signature: [u8]
+    release_sidecar: [u8]
+    policy: [u8]
+
+pub struct PackageRegistryInstallPlan:
+    selection: PackageArchiveSelection
+    policy_context: PackageInstallPolicyContext
+
+pub struct PackageRegistryHttpsMetadata:
+    base: BoundedHttpTargetV1
+    @allow(primitive_api) # reason: deadline passed unchanged to the bounded HTTPS metadata transport
+    timeout_ms: i64
+
+pub enum PackageRegistryMetadataSource:
+    Offline(text)
+    Https(PackageRegistryHttpsMetadata)
+
+pub struct PackageRegistryInstallRoot:
+    snapshot: PackageSnapshotReference
+    catalog: PackageReleaseShardCatalog
+    sidecar: PackageReleaseSidecar
+    plan: PackageRegistryInstallPlan
+
+pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
+        trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val snapshot = verify_package_snapshot(metadata.snapshot, metadata.snapshot_signature, trust)?
+    val shard_trust = bind_package_snapshot_shard(snapshot, shard)?
+    val policy = decode_package_registry_policy(metadata.policy, snapshot)?
+    val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, shard_trust, identity)?
+    val sidecar = decode_package_release_sidecar(metadata.release_sidecar, release.sidecar)?
+    _require_leaf_registry_install(sidecar, _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)?)
+
+# reason: timeout_ms is the bounded transport deadline and now_unix_seconds is the explicit signed-metadata freshness clock
+@allow(primitive_api)
+pub fn plan_https_registry_package_install(binding: PackageRegistryBinding, timeout_ms: i64,
+        now_unix_seconds: i64, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val source = PackageRegistryMetadataSource.Https(PackageRegistryHttpsMetadata(base: binding.metadata, timeout_ms: timeout_ms))
+    val root = open_registry_install_root(source, binding, now_unix_seconds, shard, identity, request, host)?
+    _require_leaf_registry_install(root.sidecar, root.plan)
+
+# reason: now_unix_seconds is the explicit input for signed metadata freshness
+@allow(primitive_api)
+pub fn plan_offline_registry_package_install(snapshot_directory: text, binding: PackageRegistryBinding,
+        now_unix_seconds: i64, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val directory = require_registry_snapshot_directory(snapshot_directory)?
+    val source = PackageRegistryMetadataSource.Offline(directory)
+    val root = open_registry_install_root(source, binding, now_unix_seconds, shard, identity, request, host)?
+    _require_leaf_registry_install(root.sidecar, root.plan)
+
+# reason: now_unix_seconds is the explicit input for signed metadata freshness
+@allow(primitive_api)
+pub fn open_registry_install_root(source: PackageRegistryMetadataSource, binding: PackageRegistryBinding,
+        now_unix_seconds: i64, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost,
+        locked_selection: PackageArchiveSelection? = None) -> Result<PackageRegistryInstallRoot, text>:
+    if identity.registry != binding.registry:
+        return Err("Requested package belongs to a different registry")
+    val floor = load_registry_snapshot_floor(binding.registry)?
+    val trust = PackageSnapshotTrust(registry: binding.registry, snapshot_key: binding.snapshot_key,
+        release_shard_key: binding.release_shard_key, now_unix_seconds: now_unix_seconds,
+        minimum_generation: floor.minimum_generation, previous_sha256: floor.previous_sha256,
+        minimum_policy_revision: floor.minimum_policy_revision)
+    val snapshot_bytes = _read_install_snapshot_document(source)?
+    val snapshot_signature = _read_install_snapshot_signature(source, binding.snapshot_signature_route, snapshot_bytes)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust)?
+    val policy_bytes = match source:
+        case PackageRegistryMetadataSource.Offline(root):
+            read_offline_registry_bound_document(root, snapshot.policy_sha256, snapshot.policy_length)
+        case PackageRegistryMetadataSource.Https(https):
+            fetch_registry_policy(registry_metadata_object_target(https.base, snapshot.policy_sha256, false)?, snapshot.policy_length, https.timeout_ms)
+    val policy = decode_package_registry_policy(policy_bytes?, snapshot)?
+    # Advance the verified floor before package-specific lookup. Missing
+    # metadata must not permit replay of an older signed policy.
+    record_verified_registry_snapshot(snapshot)?
+    val catalog = read_registry_install_catalog(source, snapshot, shard)?
+    val release = lookup_package_release_shard(catalog, identity)?
+    val sidecar = read_registry_install_sidecar(source, release)?
+    val plan = _plan_bound_registry_release(sidecar, release, policy, now_unix_seconds, request, host, locked_selection)?
+    Ok(PackageRegistryInstallRoot(snapshot: snapshot, catalog: catalog, sidecar: sidecar, plan: plan))
+
+fn _read_install_snapshot_document(source: PackageRegistryMetadataSource) -> Result<[u8], text>:
+    match source:
+        case PackageRegistryMetadataSource.Offline(root): read_offline_registry_snapshot(root, false)
+        case PackageRegistryMetadataSource.Https(https):
+            fetch_registry_metadata_document(registry_snapshot_target(https.base, false)?, https.timeout_ms)
+
+fn _read_install_snapshot_signature(source: PackageRegistryMetadataSource,
+        route: PackageSnapshotSignatureRoute, document: [u8]) -> Result<[u8], text>:
+    match source:
+        case PackageRegistryMetadataSource.Offline(root): read_offline_registry_snapshot(root, true)
+        case PackageRegistryMetadataSource.Https(https):
+            val target = match route:
+                case PackageSnapshotSignatureRoute.Fixed: registry_snapshot_target(https.base, true)?
+                case PackageSnapshotSignatureRoute.ContentAddressed:
+                    registry_metadata_object_target(https.base, package_bytes_sha256(document)?, true)?
+            fetch_registry_metadata_signature(target, https.timeout_ms)
+
+pub fn read_registry_install_catalog(source: PackageRegistryMetadataSource, snapshot: PackageSnapshotReference,
+        shard: PackageShardRequest) -> Result<PackageReleaseShardCatalog, text>:
+    val trust = bind_package_snapshot_shard(snapshot, shard)?
+    val digest = trust.expected_sha256
+    match source:
+        case PackageRegistryMetadataSource.Offline(root):
+            verify_package_release_shard_catalog(read_offline_registry_document(root, digest)?,
+                read_offline_registry_signature(root, digest)?, trust)
+        case PackageRegistryMetadataSource.Https(https):
+            val document = registry_metadata_object_target(https.base, digest, false)?
+            val signature = registry_metadata_object_target(https.base, digest, true)?
+            verify_package_release_shard_catalog(fetch_registry_metadata_document(document, https.timeout_ms)?,
+                fetch_registry_metadata_signature(signature, https.timeout_ms)?, trust)
+
+pub fn read_registry_install_sidecar(source: PackageRegistryMetadataSource, release: PackageReleaseShardReference) -> Result<PackageReleaseSidecar, text>:
+    val binding = release.sidecar
+    val bytes = match source:
+        case PackageRegistryMetadataSource.Offline(root):
+            read_offline_registry_bound_document(root, binding.sha256, binding.length)
+        case PackageRegistryMetadataSource.Https(https):
+            fetch_package_release_sidecar(registry_metadata_object_target(https.base, binding.sha256, false)?, binding, https.timeout_ms)
+    decode_package_release_sidecar(bytes?, binding)
+
+fn _require_leaf_registry_install(sidecar: PackageReleaseSidecar, plan: PackageRegistryInstallPlan) -> Result<PackageRegistryInstallPlan, text>:
+    if sidecar.dependencies.len() != 0:
+        return Err("Single-package install requires an empty dependency list")
+    Ok(plan)
+
+fn _plan_bound_registry_release(sidecar: PackageReleaseSidecar, release: PackageReleaseShardReference,
+        policy: PackageRegistryPolicy, now_unix_seconds: i64, request: PackageArchiveRequest,
+        host: PackageArchiveHost, locked_selection: PackageArchiveSelection? = None) -> Result<PackageRegistryInstallPlan, text>:
+    val selection = match locked_selection:
+        case None: select_package_archive(sidecar.artifacts, request, host)?
+        case Some(locked):
+            val variant = locked.artifact.variant
+            if variant.role != request.role or variant.profile != request.profile or not _archive_phase_matches(request.phase, variant.phase):
+                return Err("Locked root variant differs from the requested package inputs")
+            _bind_locked_registry_selection(sidecar.artifacts, locked, host)?
+    val context = PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: now_unix_seconds)
+    require_registry_install_policy(selection, context)?
+    package_release_archive_endpoint(release, selection)?
+    Ok(PackageRegistryInstallPlan(selection: selection, policy_context: context))
+
+fn _bind_locked_registry_selection(artifacts: PackageReleaseArtifacts, expected: PackageArchiveSelection,
+        host: PackageArchiveHost) -> Result<PackageArchiveSelection, text>:
+    if not _graph_same_identity(artifacts.identity, expected.identity) or artifacts.sidecar_sha256 != expected.sidecar_sha256:
+        return Err("Locked registry release identity or sidecar digest differs from authenticated metadata")
+    var matches = 0
+    for candidate in artifacts.candidates:
+        if candidate.sha256 == expected.artifact.sha256 and candidate.length == expected.artifact.length and
+                _graph_same_variant(candidate.variant, expected.artifact.variant):
+            matches = matches + 1
+    if matches != 1:
+        return Err("Locked registry artifact and variant must match exactly one authenticated candidate")
+    require_package_variant_host(expected.artifact.variant, host)?
+    Ok(expected)

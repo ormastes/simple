@@ -31,6 +31,16 @@ describe "JS engine Promise chaining":
     it "propagates rejection through thens without onRejected":
         expect(run_js_drained("var r = 0; Promise.reject('e1').then(v => { r = 'f'; }).then(v => { r = 'f2'; }).catch(e => { r = 'c:' + e; });")).to_equal("c:e1")
 
+    it "rejects the chain when a handler throws":
+        expect(run_js_drained("var r = 0; Promise.resolve(1).then(v => { throw 'boom'; }).then(v => { r = 'f'; }).catch(e => { r = 'c:' + e; });")).to_equal("c:boom")
+
+    it "stops a handler body at its throw":
+        expect(run_js_drained("var r = 0; Promise.resolve(1).then(v => { throw 'a'; r = 1; }).catch(e => { r = r + ':' + e; });")).to_equal("0:a")
+        expect(run_js_drained("var r = 0; Promise.resolve(1).then(v => { throw 'a'; try { r = 5; } catch (e) { r = 'caught'; } }).then(v => { r = r + ':f'; }).catch(e => { r = r + ':c' + e; });")).to_equal("0:ca")
+
+    it "runs later promise jobs after a handler throws":
+        expect(run_js_drained("var r = ''; Promise.resolve(1).then(v => { throw 'x'; }).catch(e => 0); Promise.resolve(2).then(v => { r = [1,2].map(x => x * v).join(); });")).to_equal("2,4")
+
     it "rejects the chain when a handler returns a rejected promise":
         expect(run_js_drained("var r = 0; Promise.resolve(1).then(v => Promise.reject('inner')).catch(e => { r = 'c:' + e; });")).to_equal("c:inner")
 
@@ -56,3 +66,24 @@ describe "JS engine Promise chaining":
         expect(run_js_drained("var r = 0; r = typeof Promise;")).to_equal("function")
         expect(run_js_drained("var r = 0; r = typeof Promise.resolve;")).to_equal("function")
         expect(run_js_drained("var r = 0; r = typeof Promise.prototype.then;")).to_equal("function")
+
+    it "clears throw and nesting state when the final promise handler throws":
+        val logger = JsLogger.new("promise-chain-spec", LogLevel.Error)
+        match JsParser.new("var r = 0; Promise.resolve(1).then(v => { throw 'final_boom'; });", logger).parse_program():
+            Ok(statements):
+                var interpreter = JsInterpreter.new(logger)
+                expect(interpreter.execute(statements).is_ok()).to_equal(true)
+                var rounds = 0
+                while rounds < 16 and interpreter.drain_pending_microtasks():
+                    rounds = rounds + 1
+                expect(interpreter.control_thrown).to_equal(false)
+                expect(interpreter.js_nesting).to_equal(0)
+                expect(interpreter.call_stack.len()).to_equal(0)
+                match JsParser.new("r = [1, 2].map(x => x * 3).join();", logger).parse_program():
+                    Ok(next_stmts):
+                        expect(interpreter.execute(next_stmts).is_ok()).to_equal(true)
+                        match interpreter.lookup_global_value("r"):
+                            Some(v): expect(js_to_string(v)).to_equal("3,6")
+                            nil: fail("expected r to be set")
+                    Err(e): fail("unexpected parse err: " + e.message)
+            Err(e): fail("unexpected parse err: " + e.message)

@@ -1,0 +1,103 @@
+use std.spec.*
+use std.scv.compile_source_inventory.{CompileSourceInventoryEntryV1,
+    CompileSourceInventoryV1, compile_source_inventory_encode_v1,
+    compile_source_inventory_decode_v1}
+
+fn decode_fixture_entry(path: text, size: i64) -> CompileSourceInventoryEntryV1:
+    CompileSourceInventoryEntryV1(path,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        "23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01",
+        "3456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012",
+        "456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123", size)
+
+fn decode_fixture_row() -> text:
+    val encoded = compile_source_inventory_encode_v1(
+        CompileSourceInventoryV1(1, 7, [decode_fixture_entry("src/a.spl", 17)]))
+    encoded.split("\n")[3]
+
+fn decode_fixture_wire(rows: [text]) -> text:
+    "simple-compile-source-inventory-v1\ngeneration=7\ncount={rows.len()}\n" + rows.join("\n")
+
+describe "compile inventory canonical row decoding":
+    it "roundtrips independently encoded fields without changing their boundaries":
+        val expected = CompileSourceInventoryV1(1, 7, [
+            decode_fixture_entry("src/a.spl", 0),
+            decode_fixture_entry("src/longer_name.spl", 9223372036854775807)])
+        val wire = compile_source_inventory_encode_v1(expected)
+        val decoded = compile_source_inventory_decode_v1(wire)
+        expect(decoded.valid).to_be(true)
+        if not decoded.valid: return
+        expect(decoded.inventory!.generation).to_equal(7)
+        expect(decoded.inventory!.entries.len()).to_equal(2)
+        val actual = decoded.inventory!.entries[1]
+        val entry = expected.entries[1]
+        expect(actual.source_identity).to_equal(entry.source_identity)
+        expect(actual.content_digest).to_equal(entry.content_digest)
+        expect(actual.semantic_digest).to_equal(entry.semantic_digest)
+        expect(actual.export_digest).to_equal(entry.export_digest)
+        expect(actual.initializer_digest).to_equal(entry.initializer_digest)
+        expect(actual.provider_digest).to_equal(entry.provider_digest)
+        expect(actual.byte_count).to_equal(entry.byte_count)
+        expect(compile_source_inventory_encode_v1(decoded.inventory!)).to_equal(wire)
+
+    it "retains noncanonical errors for seven-field rows with malformed digest widths":
+        val row = decode_fixture_row()
+        val first = row.index_of("|")
+        val short_digest = row.substring(0, first + 64) + row.substring(first + 65)
+        val long_digest = row.substring(0, first + 65) + "a" + row.substring(first + 65)
+        for malformed in [short_digest, long_digest]:
+            val decoded = compile_source_inventory_decode_v1(decode_fixture_wire([malformed]))
+            expect(decoded.valid).to_be(false)
+            expect(decoded.reason).to_equal("inventory-noncanonical")
+
+    it "keeps UTF-8 source identity byte offsets separate from the fixed digest fields":
+        val expected = decode_fixture_entry("src/한글.spl", 23)
+        val wire = compile_source_inventory_encode_v1(CompileSourceInventoryV1(1, 7, [expected]))
+        val decoded = compile_source_inventory_decode_v1(wire)
+        expect(decoded.valid).to_be(true)
+        if not decoded.valid: return
+        expect(decoded.inventory!.entries[0].source_identity).to_equal(expected.source_identity)
+        expect(decoded.inventory!.entries[0].content_digest).to_equal(expected.content_digest)
+        expect(decoded.inventory!.entries[0].provider_digest).to_equal(expected.provider_digest)
+        expect(decoded.inventory!.entries[0].byte_count).to_equal(23)
+
+    it "refuses invalid decimal counts before canonical-field validation":
+        val row = decode_fixture_row()
+        val prefix = row.substring(0, row.byte_len() - 2)
+        for spelling in ["", "01", "-1", "x", "9223372036854775808"]:
+            val decoded = compile_source_inventory_decode_v1(decode_fixture_wire([prefix + spelling]))
+            expect(decoded.valid).to_be(false)
+            expect(decoded.reason).to_equal("inventory-row-invalid")
+
+    it "rejects extra delimiters both after the size and within fixed digest offsets":
+        val row = decode_fixture_row()
+        val first = row.index_of("|")
+        val internal = row.substring(0, first + 2) + "|" + row.substring(first + 3)
+        val path_pipe = "s|rc" + row.substring(3)
+        for offset in [1, 66, 131, 196, 261]:
+            val extra = row.substring(0, first + offset) + "|" + row.substring(first + offset + 1)
+            val decoded = compile_source_inventory_decode_v1(decode_fixture_wire([extra]))
+            expect(decoded.reason).to_equal("inventory-row-invalid")
+        for malformed in [row + "|extra", path_pipe, internal]:
+            val decoded = compile_source_inventory_decode_v1(decode_fixture_wire([malformed]))
+            expect(decoded.valid).to_be(false)
+            expect(decoded.reason).to_equal("inventory-row-invalid")
+
+    it "preserves malformed-later-row precedence over earlier noncanonical fields":
+        val row = decode_fixture_row()
+        val first = row.index_of("|")
+        val invalid_hex = row.substring(0, first + 1) + "G" + row.substring(first + 2)
+        val decoded = compile_source_inventory_decode_v1(
+            decode_fixture_wire([invalid_hex, row + "|extra"]))
+        expect(decoded.valid).to_be(false)
+        expect(decoded.reason).to_equal("inventory-row-invalid")
+
+    it "keeps invalid fixed-width hex and duplicate source identities noncanonical":
+        val row = decode_fixture_row()
+        val first = row.index_of("|")
+        val invalid_hex = row.substring(0, first + 1) + "G" + row.substring(first + 2)
+        for wire in [decode_fixture_wire([invalid_hex]), decode_fixture_wire([row, row])]:
+            val decoded = compile_source_inventory_decode_v1(wire)
+            expect(decoded.valid).to_be(false)
+            expect(decoded.reason).to_equal("inventory-noncanonical")

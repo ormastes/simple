@@ -1,0 +1,106 @@
+# Optional successful-install timing; unavailable clock data does not invalidate
+# an already committed install. Durations are not internal work counters.
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+pub struct RegistryInstallObservation:
+    @allow(primitive_api) # reason: exact monotonic nanosecond duration emitted as a diagnostic wire integer
+    planning_ns: i64
+    @allow(primitive_api) # reason: exact monotonic nanosecond duration emitted as a diagnostic wire integer
+    apply_ns: i64
+
+@allow(primitive_api) # reason: raw monotonic-clock provider boundary in nanoseconds; negative sample denotes unavailable
+pub fn registry_install_observation(start_ns: i64, planning_end_ns: i64, apply_end_ns: i64) -> RegistryInstallObservation?:
+    if start_ns < 0 or planning_end_ns < start_ns or apply_end_ns < planning_end_ns:
+        return None
+    Some(RegistryInstallObservation(planning_ns: planning_end_ns - start_ns, apply_ns: apply_end_ns - planning_end_ns))
+
+# Apply-boundary completion counts, not physical I/O, decoder or solver counts.
+pub struct RegistryApplyWork:
+    @allow(primitive_api) # reason: bounded exact completed archive-stage invocation count
+    archive_stages: i64
+    @allow(primitive_api) # reason: exact member inventory cardinality from completed stages
+    staged_members: i64
+    @allow(primitive_api) # reason: exact completed leaf activation count
+    leaf_activations: i64
+    @allow(primitive_api) # reason: exact completed graph generation preparation count
+    graph_preparations: i64
+    @allow(primitive_api) # reason: exact completed graph activation count
+    graph_activations: i64
+    @allow(primitive_api) # reason: exact verified already-active replay count
+    active_replays: i64
+
+pub fn registry_apply_work_empty() -> RegistryApplyWork:
+    RegistryApplyWork(archive_stages: 0, staged_members: 0, leaf_activations: 0,
+        graph_preparations: 0, graph_activations: 0, active_replays: 0)
+
+@allow(primitive_api) # reason: exact staged inventory cardinality at the completed archive stage boundary
+pub fn registry_apply_record_stage(work: RegistryApplyWork, members: i64) -> RegistryApplyWork:
+    var next = work
+    next.archive_stages = next.archive_stages + 1
+    next.staged_members = next.staged_members + members
+    next
+
+pub fn registry_apply_record_leaf_activation(work: RegistryApplyWork) -> RegistryApplyWork:
+    var next = work
+    next.leaf_activations = next.leaf_activations + 1
+    next
+
+pub fn registry_apply_record_graph_preparation(work: RegistryApplyWork) -> RegistryApplyWork:
+    var next = work
+    next.graph_preparations = next.graph_preparations + 1
+    next
+
+pub fn registry_apply_record_graph_activation(work: RegistryApplyWork) -> RegistryApplyWork:
+    var next = work
+    next.graph_activations = next.graph_activations + 1
+    next
+
+pub fn registry_apply_record_active_replay(work: RegistryApplyWork) -> RegistryApplyWork:
+    var next = work
+    next.active_replays = next.active_replays + 1
+    next
+
+fn _registry_apply_work_pairs(work: RegistryApplyWork) -> [(text, i64)]:
+    [("archive_stages", work.archive_stages), ("staged_members", work.staged_members),
+        ("leaf_activations", work.leaf_activations), ("graph_preparations", work.graph_preparations),
+        ("graph_activations", work.graph_activations), ("active_replays", work.active_replays)]
+
+@allow(primitive_api) # reason: CLI display format and opt-in rendering flags only, not package identity or policy
+pub fn registry_install_summary(status: text, digest: text, as_json: bool, observe: bool,
+        stages: RegistryInstallObservation?) -> text:
+    registry_install_summary_with_work(status, digest, as_json, observe, stages, None)
+
+@allow(primitive_api) # reason: CLI display format and opt-in rendering flags only, not package identity or policy
+pub fn registry_install_summary_with_work(status: text, digest: text, as_json: bool, observe: bool,
+        stages: RegistryInstallObservation?, work: RegistryApplyWork?) -> text:
+    if as_json:
+        var fields = [("status", JsonValue.Str(status)), ("archive_sha256", JsonValue.Str(digest))]
+        if observe:
+            val observation = match stages:
+                case Some(stage): json_value_object_from([("planning_ns", JsonValue.Int(stage.planning_ns)), ("apply_ns", JsonValue.Int(stage.apply_ns))])
+                case None: JsonValue.Null
+            fields.push(("stage_observation", observation))
+        match work:
+            case Some(measured):
+                var counters: [(text, JsonValue)] = []
+                for pair in _registry_apply_work_pairs(measured):
+                    counters.push((pair.0, JsonValue.Int(pair.1)))
+                fields.push(("work_observation", json_value_object_from(counters)))
+            case None: ()
+        return json_value_serialize(json_value_object_from(fields))
+    var fields = {"status": SdnValue.String(status), "archive_sha256": SdnValue.String(digest)}
+    if observe:
+        val observation = match stages:
+            case Some(stage): SdnValue.Dict({"planning_ns": SdnValue.Int(stage.planning_ns), "apply_ns": SdnValue.Int(stage.apply_ns)})
+            case None: SdnValue.Null
+        fields["stage_observation"] = observation
+    match work:
+        case Some(measured):
+            var counters: Dict<text, SdnValue> = {}
+            for pair in _registry_apply_work_pairs(measured):
+                counters[pair.0] = SdnValue.Int(pair.1)
+            fields["work_observation"] = SdnValue.Dict(counters)
+        case None: ()
+    sdn_encode_canonical(SdnValue.Dict(fields))

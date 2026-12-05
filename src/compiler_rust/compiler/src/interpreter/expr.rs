@@ -137,7 +137,7 @@ mod collections;
 mod control;
 mod literals;
 mod ops;
-pub(crate) use ops::{static_int_width, wrap_signed, StaticIntWidth};
+pub(crate) use ops::{division_by_zero_error, static_int_width, wrap_signed, StaticIntWidth};
 pub(crate) use calls::try_eval_array_repeat_default;
 
 mod casting;

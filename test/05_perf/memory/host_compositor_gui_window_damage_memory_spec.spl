@@ -1,0 +1,154 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/os/compositor/host_compositor_core.spl 5%
+# @tag: perf, gui, compositor, wm, engine2d, vulkan, gpu_offload, rss
+"""Hosted compositor GUI frames are released when only the window is damaged.
+
+Same host, window and bounds as `host_compositor_gui_frame_memory_spec.spl`,
+but the damage is what replacing the window tree reports, as on a running
+host, so the retained-damage arms run with the releases in place. It is a
+separate file so each process stays inside a 12G cgroup under
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`, which never returns freed memory.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/host_compositor_gui_window_damage_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val DESK_W: i32 = 1280
+val DESK_H: i32 = 800
+val WIN_X: i32 = 660
+val WIN_Y: i32 = 40
+val WIN_W: i32 = 600
+val WIN_H: i32 = 500
+# Window 600x500 -> content 592x464 (8 px frame, 36 px title + border): one
+# JIT frame is 2,146 KB of array capacity.
+val CONTENT_W: i32 = 592
+val CONTENT_H: i32 = 464
+val WARM_FRAMES: i64 = 4
+val STEADY_FRAMES: i64 = 50
+# Direct lane: a quarter of one content frame (measured 216).
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 536
+# Draw IR on Vulkan: the clipped-image copy (measured 2,277-2,606; one GUI frame
+# kept again would be 4,423, the result frame 10,277).
+val MAX_DRAW_IR_VULKAN_KB_PER_FRAME: i64 = 3000
+# Draw IR on software: that plus one 8,000 KB desktop frame at the mirror
+# seed (measured 10,199; one GUI frame kept again would be 12,345).
+val MAX_DRAW_IR_SOFTWARE_KB_PER_FRAME: i64 = 10700
+
+fn scene_tree(checked: bool) -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ]))
+
+fn oracle_pixels(checked: bool, backend: text) -> [u32]:
+    var session = UISession.new(scene_tree(checked))
+    session.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+    gui_session_content_frame_on_backend(
+        session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], backend).frame.pixels
+
+fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(WIN_Y + 32 + row_i) * DESK_W + WIN_X + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
+fn new_host() -> HostCompositor:
+    var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+    comp.apply_bridge_request(
+        1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", WIN_X, WIN_Y, WIN_W, WIN_H,
+        "", 99, "wm.gui")
+    expect(comp.attach_window_gui_tree(1, scene_tree(true))).to_equal(true)
+    comp
+
+# [capacity KB per frame over the render calls, mismatched px, frames not rendered,
+#  frames whose GUI content receipt is not a device frame of `content_backend`]
+# `full_damage` false leaves the damage to what replacing the tree reports,
+# as a running host does; the retained-damage arms then run.
+# `content_backend` "" skips the per-frame receipt check.
+fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backend: text, full_damage: bool, content_backend: text) -> [i64]:
+    var c = comp
+    val oracle_on = oracle_pixels(true, oracle_backend)
+    val oracle_off = oracle_pixels(false, oracle_backend)
+    var executors: [Engine2dCompositorBackend] = []
+    if executor_backend != "":
+        executors.push(Engine2dCompositorBackend.create_named(DESK_W, DESK_H, executor_backend))
+    var grown: i64 = 0
+    var mismatches: i64 = 0
+    var refused: i64 = 0
+    var off_lane: i64 = 0
+    var n: i64 = 0
+    while n < WARM_FRAMES + STEADY_FRAMES:
+        val on = (n % 2) == 0
+        expect(c.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+        if full_damage:
+            c.dirty.add_full_screen(DESK_W, DESK_H)
+        val before = heap_array_capacity_bytes()
+        if executors.len() > 0:
+            if not c.render_frame_engine2d(executors[0]):
+                refused = refused + 1
+        else:
+            c.render_frame()
+        val after = heap_array_capacity_bytes()
+        if content_backend != "":
+            if c.gui_content_receipts.len() != 1:
+                off_lane = off_lane + 1
+            elif (c.gui_content_receipts[0].resolved_backend != content_backend or
+                  (c.gui_content_receipts[0].readback_source != "device_readback" and
+                   c.gui_content_receipts[0].readback_source != "device_resident") or
+                  c.gui_content_receipts[0].gpu_fallback_reason != ""):
+                off_lane = off_lane + 1
+        if n >= WARM_FRAMES:
+            grown = grown + (after - before)
+        mismatches = mismatches + content_mismatches(
+            c.pure_simple_pixel_buffer(), if on: oracle_on else: oracle_off)
+        n = n + 1
+    c.release_gui_content_engines()
+    if executors.len() > 0:
+        executors[0].shutdown()
+    val cap_kb = grown / 1024 / STEADY_FRAMES
+    val frame_kb = (CONTENT_W.to_i64() * CONTENT_H.to_i64() * 8) / 1024
+    print "[host-frame-memory] lane={lane} {CONTENT_W}x{CONTENT_H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} refused={refused} off_lane={off_lane}"
+    [cap_kb, mismatches, refused, off_lane]
+
+describe "Hosted compositor GUI-session frames, window damage":
+    it "releases frames at 0 px when only the window is damaged":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        step("50 frames per lane with the damage the tree replacement reports")
+        val direct = drive(new_host(), "direct-window-damage", "", "cpu", false, "")
+        expect(direct[1]).to_equal(0)
+        expect(direct[0] < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+        val software = drive(new_host(), "engine2d-software-window-damage", "software", "software", false, "")
+        expect(software[2]).to_equal(0)
+        expect(software[1]).to_equal(0)
+        expect(software[0] < MAX_DRAW_IR_SOFTWARE_KB_PER_FRAME).to_equal(true)
+        reset_wm_chrome_theme()

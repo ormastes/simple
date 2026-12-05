@@ -1,0 +1,125 @@
+# @cover src/lib/nogc_sync_mut/enterprise_support/support.spl 80%
+"""
+# Enterprise Support Vertical — helpdesk tickets, assignment, and SLA tracking over the durable store
+"""
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_store.records.{outbox_pending, audit_verify_chain}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope,
+    reason_allowed
+}
+use std.nogc_sync_mut.enterprise_support.support.{
+    sup_setup, sup_role_allows,
+    sup_ticket_open, sup_ticket_assign, sup_ticket_transition,
+    sup_ticket_status, sup_ticket_assignee, sup_open_count, sup_sla_breached_count
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/support_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn tenant_b() -> TenantContext:
+    TenantContext(tenant_id: "tenant-b", name: "Beta Retail")
+
+fn agent_a() -> ActorContext:
+    ActorContext(actor_id: "agent-1", role: "support")
+
+fn viewer_a() -> ActorContext:
+    ActorContext(actor_id: "viewer-1", role: "viewer")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sup_setup(store)
+    store
+
+describe "enterprise support vertical — end-to-end ticket and SLA lifecycle":
+    it "opens, assigns, resolves, and closes a ticket while tracking SLA breaches":
+        val store = fresh_store("e2e")
+        val t = tenant_a()
+        val ag = agent_a()
+        val s = session_for(ag, t)
+
+        val opened = sup_ticket_open(store, s, t, ag, envelope("so-1", "sup.ticket.open"), "tk-1", "Acme", "Checkout down", "critical", 1000, 3600)
+        expect(opened.reason).to_equal("accepted")
+        expect(reason_allowed(opened.reason)).to_be(true)
+        expect(sup_ticket_status(store, "tenant-a", "tk-1")).to_equal("open")
+        expect(sup_open_count(store, "tenant-a")).to_equal(1)
+        expect(sup_sla_breached_count(store, "tenant-a", 4000)).to_equal(0)
+        expect(sup_sla_breached_count(store, "tenant-a", 5000)).to_equal(1)
+
+        val assigned = sup_ticket_assign(store, s, t, ag, envelope("sa-1", "sup.ticket.assign"), "tk-1", "agent-2")
+        expect(assigned.reason).to_equal("accepted")
+        expect(sup_ticket_assignee(store, "tenant-a", "tk-1")).to_equal("agent-2")
+
+        expect(sup_ticket_transition(store, s, t, ag, envelope("st-1", "sup.ticket.transition"), "tk-1", "in_progress").reason).to_equal("accepted")
+        expect(sup_ticket_transition(store, s, t, ag, envelope("st-2", "sup.ticket.transition"), "tk-1", "resolved").reason).to_equal("accepted")
+        expect(sup_sla_breached_count(store, "tenant-a", 5000)).to_equal(0)
+
+        expect(sup_ticket_transition(store, s, t, ag, envelope("st-3", "sup.ticket.transition"), "tk-1", "closed").reason).to_equal("accepted")
+        expect(sup_ticket_status(store, "tenant-a", "tk-1")).to_equal("closed")
+        expect(sup_open_count(store, "tenant-a")).to_equal(0)
+        expect(audit_verify_chain(store, "tenant-a")).to_be(true)
+        store_close(store)
+
+describe "enterprise support vertical — guarded gates and invariants":
+    it "denies unauthorized roles with forbidden":
+        val store = fresh_store("rbac")
+        val t = tenant_a()
+        val v = viewer_a()
+        val s = session_for(v, t)
+        val res = sup_ticket_open(store, s, t, v, envelope("so-r", "sup.ticket.open"), "tk-1", "Acme", "Help", "low", 100, 600)
+        expect(res.ok).to_be(false)
+        expect(res.reason).to_equal("forbidden")
+        store_close(store)
+
+    it "rejects illegal direct open -> closed transition with invalid-transition":
+        val store = fresh_store("trans")
+        val t = tenant_a()
+        val ag = agent_a()
+        val s = session_for(ag, t)
+        sup_ticket_open(store, s, t, ag, envelope("so-t", "sup.ticket.open"), "tk-1", "Acme", "Help", "low", 100, 600)
+        val bad = sup_ticket_transition(store, s, t, ag, envelope("st-bad", "sup.ticket.transition"), "tk-1", "closed")
+        expect(bad.ok).to_be(false)
+        expect(bad.reason).to_equal("invalid-transition")
+        store_close(store)
+
+    it "replays commands idempotently with duplicate-key and a single effect":
+        val store = fresh_store("idem")
+        val t = tenant_a()
+        val ag = agent_a()
+        val s = session_for(ag, t)
+        sup_ticket_open(store, s, t, ag, envelope("so-i", "sup.ticket.open"), "tk-1", "Acme", "Help", "high", 100, 600)
+        expect(sup_ticket_transition(store, s, t, ag, envelope("st-i", "sup.ticket.transition"), "tk-1", "in_progress").reason).to_equal("accepted")
+        val outbox_before = outbox_pending(store, "tenant-a").len()
+        val replay = sup_ticket_transition(store, s, t, ag, envelope("st-i", "sup.ticket.transition"), "tk-1", "in_progress")
+        expect(replay.reason).to_equal("duplicate-key")
+        expect(outbox_pending(store, "tenant-a").len()).to_equal(outbox_before)
+        store_close(store)
+
+    it "rejects cross-tenant sessions with invalid-session":
+        val store = fresh_store("tenant")
+        val ta = tenant_a()
+        val tb = tenant_b()
+        val ag = agent_a()
+        val sa = session_for(ag, ta)
+        val sb = session_for(ag, tb)
+        sup_ticket_open(store, sa, ta, ag, envelope("so-ta", "sup.ticket.open"), "tk-1", "Acme", "Help", "high", 100, 600)
+        val bad = sup_ticket_assign(store, sb, ta, ag, envelope("sa-tb", "sup.ticket.assign"), "tk-1", "agent-x")
+        expect(bad.ok).to_be(false)
+        expect(bad.reason).to_equal("invalid-session")
+        expect(sup_ticket_status(store, "tenant-b", "tk-1")).to_equal("")
+        store_close(store)

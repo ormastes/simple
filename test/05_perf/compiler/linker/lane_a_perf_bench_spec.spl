@@ -1,0 +1,105 @@
+use std.spec.*
+use std.io_runtime.{
+    env_get_nullable, env_set, file_write, dir_create_all, dir_remove_all,
+    process_run, getpid, time_now_monotonic_ms, time_now_unix_micros
+}
+use compiler.backend.runtime_compiler.{compile_runtime_objects, find_c_compiler}
+use compiler.backend.llvm_native_link_hosted_support.{
+    compile_entry_point_c_with_receipt_v2, cleanup_entry_object_v1
+}
+use compiler.backend.llvm_native_link.{NativeLinkOptions}
+use compiler.backend.linker.mold.{find_linker_path}
+use compiler.backend.linker.crt_discovery.{find_crt_files}
+use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_link_with_receipt_v2}
+
+describe "lane A measured cold vs warm timings":
+    it "reports cold vs warm latencies across all optimized paths":
+        val pid = getpid()
+        val root = "/tmp/simple_lane_a_bench_{pid}_{time_now_unix_micros()}"
+        val rt_cache = "{root}/rt_cache"
+        val _mk = dir_create_all(rt_cache)
+
+        val saved_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
+        val saved_linker = env_get_nullable("SIMPLE_LINKER") ?? ""
+        val saved_receipt = env_get_nullable("SIMPLE_LINK_RECEIPT") ?? ""
+        val _sc = env_set("SIMPLE_RT_OBJ_CACHE_DIR", rt_cache)
+
+        # 1. Toolchain discovery cold vs warm (10x repeat)
+        val td0 = time_now_monotonic_ms()
+        val cc = find_c_compiler()
+        val _lk = find_linker_path()
+        val _cr = find_crt_files(true, false)
+        val td1 = time_now_monotonic_ms()
+        var ti = 0
+        while ti < 10:
+            val _c = find_c_compiler()
+            val _l = find_linker_path()
+            val _r = find_crt_files(true, false)
+            ti = ti + 1
+        val td2 = time_now_monotonic_ms()
+        print "BENCH toolchain_discovery cold_ms={td1 - td0} warm_10x_ms={td2 - td1}"
+
+        # 2. compile_runtime_objects cold vs warm
+        val rt0 = time_now_monotonic_ms()
+        val r_cold = compile_runtime_objects(false, 2, true, cc, false, "core-c")
+        val rt1 = time_now_monotonic_ms()
+        val r_warm = compile_runtime_objects(false, 2, true, cc, false, "core-c")
+        val rt2 = time_now_monotonic_ms()
+        expect(r_cold.is_ok()).to_equal(true)
+        expect(r_warm.is_ok()).to_equal(true)
+        print "BENCH compile_runtime_objects cold_ms={rt1 - rt0} warm_ms={rt2 - rt1}"
+
+        # 3. compile_entry_point_c_with_receipt_v2 cold vs warm
+        val ep0 = time_now_monotonic_ms()
+        val e_cold = compile_entry_point_c_with_receipt_v2([], pid, false, 2, cc)
+        val ep1 = time_now_monotonic_ms()
+        val e_warm = compile_entry_point_c_with_receipt_v2([], pid + 1, false, 2, cc)
+        val ep2 = time_now_monotonic_ms()
+        expect(e_cold.is_ok()).to_equal(true)
+        expect(e_warm.is_ok()).to_equal(true)
+        val _ce1 = cleanup_entry_object_v1(e_cold.unwrap().object_path)
+        val _ce2 = cleanup_entry_object_v1(e_warm.unwrap().object_path)
+        print "BENCH entry_point_c cold_ms={ep1 - ep0} warm_ms={ep2 - ep1}"
+
+        # 4. internal:elf link_to_native cold vs warm (reusing libc.so.6 parse + byte cache)
+        val _sl = env_set("SIMPLE_LINKER", "internal")
+        val ie0 = time_now_monotonic_ms()
+        val i_cold = link_to_native(["test/fixtures/linker/elf/hello_libc_a64.o"], "{root}/hello1", NativeLinkConfig.default())
+        val ie1 = time_now_monotonic_ms()
+        val i_warm = link_to_native(["test/fixtures/linker/elf/hello_libc_a64.o"], "{root}/hello2", NativeLinkConfig.default())
+        val ie2 = time_now_monotonic_ms()
+        expect(i_cold.is_ok()).to_equal(true)
+        expect(i_warm.is_ok()).to_equal(true)
+        print "BENCH internal_elf_hello cold_ms={ie1 - ie0} warm_ms={ie2 - ie1}"
+
+        # 5. native_link_with_receipt_v2 default vs shadow cold vs shadow warm
+        val _sl2 = env_set("SIMPLE_LINKER", "")
+        val src = "{root}/m.c"
+        val obj = "{root}/m.o"
+        val _wf = file_write(src, "long long __simple_main(void) {{ return 0; }}\n")
+        val (_co, _ce, cc_code) = process_run(cc, ["-c", src, "-o", obj])
+        expect(cc_code).to_equal(0)
+        var opts = NativeLinkOptions.default()
+        opts.runtime_bundle = "core-c"
+
+        val _sr0 = env_set("SIMPLE_LINK_RECEIPT", "")
+        val ld0 = time_now_monotonic_ms()
+        val lr_def = native_link_with_receipt_v2([obj], "{root}/app_def", opts)
+        val ld1 = time_now_monotonic_ms()
+        expect(lr_def.is_ok()).to_equal(true)
+
+        val _sr1 = env_set("SIMPLE_LINK_RECEIPT", "shadow")
+        val ls0 = time_now_monotonic_ms()
+        val lr_sc = native_link_with_receipt_v2([obj], "{root}/app_s1", opts)
+        val ls1 = time_now_monotonic_ms()
+        val lr_sw = native_link_with_receipt_v2([obj], "{root}/app_s2", opts)
+        val ls2 = time_now_monotonic_ms()
+        expect(lr_sc.is_ok()).to_equal(true)
+        expect(lr_sw.is_ok()).to_equal(true)
+        print "BENCH link_receipt default_ms={ld1 - ld0} shadow_cold_ms={ls1 - ls0} shadow_warm_ms={ls2 - ls1}"
+
+        val _rc = env_set("SIMPLE_RT_OBJ_CACHE_DIR", saved_cache)
+        val _rl = env_set("SIMPLE_LINKER", saved_linker)
+        val _rr = env_set("SIMPLE_LINK_RECEIPT", saved_receipt)
+        val _rm = dir_remove_all(root)

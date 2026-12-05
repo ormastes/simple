@@ -33,7 +33,7 @@ fn gzip_header_create(filename: text?, timestamp: i64, extra_flags: i64, os_type
 
     # Flags
     var flags = 0
-    if filename.is_some():
+    if val name = filename:
         flags = flags | FLAG_NAME
     header.push((flags).to_u8())
 
@@ -52,8 +52,11 @@ fn gzip_header_create(filename: text?, timestamp: i64, extra_flags: i64, os_type
 
     # Optional filename: raw bytes, zero-terminated (RFC 1952 2.3.1 FNAME)
     if val name = filename:
-        for b in name.bytes():
-            header.push(b)
+        var index = 0
+        val length = name.byte_len()
+        while index < length:
+            header.push(name.byte_at(index) as u8)
+            index = index + 1
         header.push(0u8)
 
     return header
@@ -67,8 +70,17 @@ fn gzip_header_parse(data: [u8]?) -> [i64]?:
 # file is a series of members). The last element is the ABSOLUTE offset of the
 # first byte after the header.
 fn gzip_header_parse_at(data: [u8]?, base: i64) -> [i64]?:
-    val input = data?
+    # `data?` rejected a plain [u8] argument ("? operator requires Result or
+    # Option type, got array"), so every gzip_decompress returned []. Bind it
+    # with the same Some/None match the footer helpers use.
+    val input: [u8] = match data:
+        case Some(bytes): bytes
+        case None: return None
+    gzip_header_parse_at_bytes(input, base)
 
+# reason: base and parsed values are RFC 1952 byte offsets and fixed wire fields.
+@allow(primitive_api)
+pub fn gzip_header_parse_at_bytes(input: [u8], base: i64) -> [i64]?:
     if base < 0 or input.len() < base + 10:
         return None
 
@@ -174,8 +186,12 @@ fn gzip_footer_create(crc32: i64, size: i64) -> [u8]:
 fn gzip_footer_parse(data: [u8]?, offset: i64) -> [i64]?:
     val input: [u8] = match data:
         case Some(bytes): bytes
-        case None: return nil
+        case None: return None
+    gzip_footer_parse_bytes(input, offset)
 
+# reason: offset locates the RFC 1952 CRC32/ISIZE trailer in the byte stream.
+@allow(primitive_api)
+pub fn gzip_footer_parse_bytes(input: [u8], offset: i64) -> [i64]?:
     if offset < 0:
         return None
 
@@ -197,7 +213,13 @@ fn gzip_footer_validate(footer_info: [i64]?, data: [u8]?, expected_size: i64) ->
     val input: [u8] = match data:
         case Some(bytes): bytes
         case None: return false
+    gzip_footer_validate_bytes(parsed, input, expected_size)
 
+# reason: parsed CRC32/ISIZE and expected_size are RFC 1952 wire checksum/byte counts.
+@allow(primitive_api)
+pub fn gzip_footer_validate_bytes(parsed: [i64], input: [u8], expected_size: i64) -> bool:
+    if parsed.len() < 2:
+        return false
     val crc = parsed[0]
     val size = parsed[1]
 

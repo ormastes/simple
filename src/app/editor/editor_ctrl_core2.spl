@@ -2,7 +2,7 @@
 #
 # Palette command execution (continued).
 
-use std.io_runtime.{read_file_text}
+use std.io_runtime.{read_file_text, time_now_monotonic_ms}
 use app.editor.editor_controller_types.*
 use app.editor.editor_controller.*
 use std.editor.buffer.buffer.*
@@ -17,6 +17,11 @@ use app.editor.commands.*
 use app.editor.editor_path_text_helpers.*
 use app.editor.editor_jit_helpers.*
 use app.editor.editor_ctrl_core.*
+use app.editor.ide_a2ui_shell_render.{
+    ide_a2ui_resolve_view_id,
+    ide_a2ui_poll_watcher_into_status,
+    ide_a2ui_execute_command
+}
 
 fn ctrl_open_palette(ctrl: EditorController):
     ctrl_activate_active_language(ctrl)
@@ -244,6 +249,19 @@ fn ctrl_execute_palette_command(ctrl: EditorController, command_name: text, comm
         return ctrl_markdown_table_cell_nav(ctrl, "next")
     if command_name == "markdown-table-cell-prev":
         return ctrl_markdown_table_cell_nav(ctrl, "prev")
+    if command_name == "a2ui":
+        var layout = ctrl.session.dock_layout
+        val res = ide_a2ui_execute_command(
+            ctrl.extension_host,
+            ctrl.a2ui_host,
+            ctrl.a2ui_watcher,
+            layout,
+            command_payload,
+            time_now_monotonic_ms()
+        )
+        ctrl.session.dock_layout = layout
+        ctrl.status_msg = res.1
+        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
     val parsed = editor_cmd_with(command_name, command_payload)
     val dispatch_result = editor_dispatch_session(ctrl.session, parsed)
     ctrl.status_msg = dispatch_result.message
@@ -526,11 +544,21 @@ fn ctrl_configure_file_watcher_policy(ctrl: EditorController, poll_interval_ms: 
 
 fn ctrl_poll_file_watcher(ctrl: EditorController) -> EditorAction:
     val events = ctrl.file_watcher.check_events()
-    ctrl_apply_file_watch_events(ctrl, events)
+    val doc_action = ctrl_apply_file_watch_events(ctrl, events)
+    val a2ui_res = ide_a2ui_poll_watcher_into_status(ctrl.a2ui_watcher, ctrl.a2ui_host, 0, false, time_now_monotonic_ms())
+    if a2ui_res.0:
+        ctrl.status_msg = a2ui_res.1
+        return EditorAction(redraw: true, quit: doc_action.quit, status_msg: ctrl.status_msg)
+    doc_action
 
 fn ctrl_poll_file_watcher_after(ctrl: EditorController, elapsed_ms: i64) -> EditorAction:
     val events = ctrl.file_watcher.check_events_debounced(elapsed_ms)
-    ctrl_apply_file_watch_events(ctrl, events)
+    val doc_action = ctrl_apply_file_watch_events(ctrl, events)
+    val a2ui_res = ide_a2ui_poll_watcher_into_status(ctrl.a2ui_watcher, ctrl.a2ui_host, elapsed_ms, true, time_now_monotonic_ms())
+    if a2ui_res.0:
+        ctrl.status_msg = a2ui_res.1
+        return EditorAction(redraw: true, quit: doc_action.quit, status_msg: ctrl.status_msg)
+    doc_action
 
 fn ctrl_apply_file_watch_events(ctrl: EditorController, events: [FileWatchEvent]) -> EditorAction:
     if events.len() == 0:

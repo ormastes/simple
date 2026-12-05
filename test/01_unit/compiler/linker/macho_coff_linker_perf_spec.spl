@@ -1,0 +1,447 @@
+# Regression contracts for Wave 2 Lane C Mach-O & COFF linker O(N^2) eliminations.
+
+use std.spec.*
+use compiler.backend.linker.coff.pe_base_relocation.{
+    pe_build_amd64_base_relocations, pe_build_base_relocations, PE_BASE_RELOCATION_HIGHLOW}
+use compiler.backend.linker.coff.coff_directives.{
+    CoffExportDirective, coff_parse_directives, coff_effective_default_libraries}
+use compiler.backend.linker.coff.pe_export_builder.{pe_build_amd64_exports}
+use compiler.backend.linker.coff.coff_import.{
+    CoffImportObject, COFF_IMPORT_CODE, COFF_IMPORT_NAME}
+use compiler.backend.linker.coff.pe_import_builder.{pe_build_amd64_imports}
+use compiler.backend.linker.coff.coff_link.{
+    coff_sort_amd64_exception_table, coff_validate_export_sections}
+use compiler.backend.linker.coff.coff_object.{coff_parse_object}
+use compiler.backend.linker.coff.archive_closure.{
+    coff_archive_closure, coff_archive_closure_retained_aliases}
+use compiler.backend.linker.coff.pe_image_writer.{
+    PeImageSection, PeImagePolicy, pe_write_amd64_console, PE_AMD64_IMAGE_BASE}
+use compiler.backend.linker.macho.hosted_link.{MachOHostedRequest, macho_hosted_link}
+use compiler.backend.linker.macho.macho_static_link.{macho_static_link}
+use compiler.backend.linker.macho.layout.{macho_layout}
+use compiler.backend.linker.macho.input.{MachOInput, macho_checked_object}
+use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.native.macho_writer.{
+    MachOReloc, macho_writer_x86_64, macho_add_section, macho_add_symbol,
+    new_macho_text_section, macho_section_add_reloc,
+    new_macho_func_symbol, new_macho_extern_symbol,
+    write_macho64, X86_64_RELOC_BRANCH}
+use compiler.backend.linker.linker_wrapper.{
+    internal_coff_flags, internal_coff_selected_default_libraries, internal_simpleos_flags}
+
+fn _u16_le(bytes: [u8], offset: i64) -> i64:
+    (bytes[offset] as i64) | ((bytes[offset + 1] as i64) << 8)
+
+fn _u32_le(bytes: [u8], offset: i64) -> i64:
+    _u16_le(bytes, offset) | (_u16_le(bytes, offset + 2) << 16)
+
+fn _push_u32_into(out: [u8], offset: i64, value: i64) -> [u8]:
+    var res = out
+    res[offset] = (value & 0xff) as u8
+    res[offset + 1] = ((value >> 8) & 0xff) as u8
+    res[offset + 2] = ((value >> 16) & 0xff) as u8
+    res[offset + 3] = ((value >> 24) & 0xff) as u8
+    res
+
+fn _i64_to_u8(values: [i64]) -> [u8]:
+    var out: [u8] = [0u8; values.len()]
+    var i: i64 = 0
+    while i < values.len():
+        out[i] = (values[i] & 0xff) as u8
+        i = i + 1
+    out
+
+fn _coff_u16(bytes: [u8], value: i64) -> [u8]:
+    var res = bytes
+    res.push((value & 0xff) as u8)
+    res.push(((value >> 8) & 0xff) as u8)
+    res
+
+fn _coff_u32(bytes: [u8], value: i64) -> [u8]:
+    var res = bytes
+    res.push((value & 0xff) as u8)
+    res.push(((value >> 8) & 0xff) as u8)
+    res.push(((value >> 16) & 0xff) as u8)
+    res.push(((value >> 24) & 0xff) as u8)
+    res
+
+fn _coff_name8(bytes: [u8], value: text) -> [u8]:
+    var res = bytes
+    var i: i64 = 0
+    while i < 8:
+        res.push((if i < value.byte_len(): value.byte_at(i) else: 0) as u8)
+        i = i + 1
+    res
+
+fn _coff_ascii(bytes: [u8], value: text, width: i64) -> [u8]:
+    var res = bytes
+    var i: i64 = 0
+    while i < width:
+        res.push((if i < value.byte_len(): value.byte_at(i) else: 0x20) as u8)
+        i = i + 1
+    res
+
+fn _coff_two_def_obj(sym1: text, sym2: text) -> [u8]:
+    var b: [u8] = []
+    b = _coff_u16(b, 0x8664)
+    b = _coff_u16(b, 1)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 61)
+    b = _coff_u32(b, 2)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_name8(b, ".text")
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 1)
+    b = _coff_u32(b, 60)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_u32(b, 0x60000020)
+    b.push(0xc3)
+    for sym in [sym1, sym2]:
+        b = _coff_name8(b, sym)
+        b = _coff_u32(b, 0)
+        b = _coff_u16(b, 1)
+        b = _coff_u16(b, 0x20)
+        b.push(2)
+        b.push(0)
+    _coff_u32(b, 4)
+
+fn _coff_two_undef_obj(sym1: text, sym2: text) -> [u8]:
+    var b: [u8] = []
+    b = _coff_u16(b, 0x8664)
+    b = _coff_u16(b, 0)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 20)
+    b = _coff_u32(b, 2)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    for sym in [sym1, sym2]:
+        b = _coff_name8(b, sym)
+        b = _coff_u32(b, 0)
+        b = _coff_u16(b, 0)
+        b = _coff_u16(b, 0)
+        b.push(2)
+        b.push(0)
+    _coff_u32(b, 4)
+
+fn _coff_weak_plus_undef_root(undef_sym: text, weak_sym: text, fallback_sym: text) -> [u8]:
+    # Symbol 0: undef_sym (external undef), 1-2: weak_sym -> idx 3, 3: fallback_sym (undef).
+    var b: [u8] = []
+    b = _coff_u16(b, 0x8664)
+    b = _coff_u16(b, 0)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 20)
+    b = _coff_u32(b, 4)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_name8(b, undef_sym)
+    b = _coff_u32(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b.push(2)
+    b.push(0)
+    b = _coff_name8(b, weak_sym)
+    b = _coff_u32(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b.push(105)
+    b.push(1)
+    b = _coff_u32(b, 3)
+    b = _coff_u32(b, 1)
+    b = _coff_name8(b, "").push(0).push(0)
+    b = _coff_name8(b, fallback_sym)
+    b = _coff_u32(b, 0)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    b.push(2)
+    b.push(0)
+    _coff_u32(b, 4)
+
+fn _coff_archive_one(name: text, member: [u8]) -> [u8]:
+    var b: [u8] = []
+    b = _coff_ascii(b, "!<arch>\n", 8)
+    b = _coff_ascii(b, name + "/", 16)
+    b = _coff_ascii(b, "0", 12)
+    b = _coff_ascii(b, "0", 6)
+    b = _coff_ascii(b, "0", 6)
+    b = _coff_ascii(b, "100644", 8)
+    b = _coff_ascii(b, member.len().to_text(), 10)
+    b.push(0x60)
+    b.push(0x0a)
+    for byte in member:
+        b.push(byte)
+    if member.len() % 2 != 0:
+        b.push(0x0a)
+    b
+
+fn _coff_short_import(public_name: text, dll: text) -> [u8]:
+    val payload_size = public_name.byte_len() + dll.byte_len() + 2
+    var b: [u8] = []
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0xffff)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0x8664)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, payload_size)
+    b = _coff_u16(b, 7)
+    b = _coff_u16(b, COFF_IMPORT_CODE | (COFF_IMPORT_NAME << 2))
+    var i: i64 = 0
+    while i < public_name.byte_len():
+        b.push(public_name.byte_at(i) as u8)
+        i = i + 1
+    b.push(0u8)
+    i = 0
+    while i < dll.byte_len():
+        b.push(dll.byte_at(i) as u8)
+        i = i + 1
+    b.push(0u8)
+    b
+
+fn _macho_caller_obj(fn_name: text, callee_name: text) -> [u8]:
+    var w = macho_writer_x86_64()
+    var sec = new_macho_text_section([0xe8, 0, 0, 0, 0, 0xc3])
+    sec = macho_section_add_reloc(sec, MachOReloc(
+        offset: 1,
+        symbol_index: 1,
+        reloc_type: X86_64_RELOC_BRANCH,
+        length: 2,
+        is_pc_relative: true,
+        is_extern: true
+    ))
+    w = macho_add_section(w, sec)
+    w = macho_add_symbol(w, new_macho_func_symbol(fn_name, 1, 0))
+    w = macho_add_symbol(w, new_macho_extern_symbol(callee_name))
+    _i64_to_u8(write_macho64(w))
+
+fn _macho_leaf_obj(fn_name: text) -> [u8]:
+    var w = macho_writer_x86_64()
+    val sec = new_macho_text_section([0xc3])
+    w = macho_add_section(w, sec)
+    w = macho_add_symbol(w, new_macho_func_symbol(fn_name, 1, 0))
+    _i64_to_u8(write_macho64(w))
+
+describe "Mach-O & COFF linker O(N log N) / O(N) performance & stability contracts":
+    it "sorts, deduplicates, and page-packs large PE base relocation tables":
+        var rvas: [i64] = []
+        var i: i64 = 239
+        while i >= 0:
+            val page = (i / 4) * 0x1000 + 0x1000
+            val off = (i % 4) * 16 + 8
+            rvas.push(page + off)
+            # Duplicate every fourth entry to verify deduplication preserves uniqueness.
+            if i % 4 == 0:
+                rvas.push(page + off)
+            i = i - 1
+        val built = pe_build_amd64_base_relocations(rvas).unwrap()
+        # 60 pages * (8-byte header + 4 * 2-byte entries = 16 bytes) = 960 bytes.
+        expect(built.len()).to_equal(960)
+        expect(_u32_le(built, 0)).to_equal(0x1000)
+        expect(_u32_le(built, 4)).to_equal(16)
+        expect(_u16_le(built, 8)).to_equal(0xa008)
+        expect(_u16_le(built, 10)).to_equal(0xa018)
+        expect(_u16_le(built, 12)).to_equal(0xa028)
+        expect(_u16_le(built, 14)).to_equal(0xa038)
+        val last_block = built.len() - 16
+        expect(_u32_le(built, last_block)).to_equal(60 * 0x1000)
+        expect(_u32_le(built, last_block + 4)).to_equal(16)
+
+        val highlow = pe_build_base_relocations([0x3020, 0x1010, 0x3020], PE_BASE_RELOCATION_HIGHLOW).unwrap()
+        expect(_u16_le(highlow, 8)).to_equal(0x3010)
+        expect(_u16_le(highlow, 20)).to_equal(0x3020)
+
+    it "sorts and emits large PE export and multi-DLL import tables":
+        var exports: [CoffExportDirective] = []
+        var sym_rvas: {text: i64} = {}
+        var ei: i64 = 120
+        while ei >= 1:
+            val tag = if ei < 10: "00{ei}" elif ei < 100: "0{ei}" else: "{ei}"
+            val pub_name = "exp_{tag}"
+            val int_name = "fn_{tag}"
+            exports.push(CoffExportDirective(
+                public_name: pub_name, internal_name: int_name,
+                ordinal: -1, noname: false, data: false, private_export: false))
+            sym_rvas[int_name] = 0x1000 + ei * 16
+            ei = ei - 1
+        val edata = pe_build_amd64_exports(exports, sym_rvas, 0x4000, "large.dll").unwrap()
+        expect(_u32_le(edata, 16)).to_equal(1)
+        expect(_u32_le(edata, 20)).to_equal(120)
+        expect(_u32_le(edata, 24)).to_equal(120)
+        val edata_sec = PeImageSection(name: ".edata", virtual_address: 0x4000,
+            virtual_size: edata.len(), data: edata, characteristics: 0x40000040)
+        expect(coff_validate_export_sections([edata_sec]).unwrap()).to_equal(true)
+
+        var imports: [CoffImportObject] = []
+        var ii: i64 = 0
+        while ii < 120:
+            val dll_id = ii % 12
+            val dll_name = if ii % 2 == 0: "LIB{dll_id}.dll" else: "lib{dll_id}.dll"
+            imports.push(CoffImportObject(
+                machine: 0x8664, public_name: "imp_{ii}", import_name: "imp_{ii}",
+                dll_name: dll_name, hint_or_ordinal: ii,
+                import_type: COFF_IMPORT_CODE, name_type: COFF_IMPORT_NAME))
+            ii = ii + 1
+        val imp_img = pe_build_amd64_imports(imports, 0x2000, 0x3000).unwrap()
+        expect(imp_img.descriptor_size).to_equal(13 * 20)
+        expect(imp_img.thunk_data.len()).to_equal(120 * 6)
+        expect(imp_img.symbol_rvas["imp_0"]).to_equal(0x2000)
+        expect(imp_img.symbol_rvas["__imp_imp_119"]).to_be_greater_than(0x3000)
+
+    it "sorts large COFF AMD64 exception tables stably and writes PE image cleanly":
+        val count = 128
+        var pdata_bytes: [u8] = [0u8; count * 12]
+        var idx: i64 = 0
+        while idx < count:
+            val rev = count - 1 - idx
+            val begin_rva = 0x1000 + rev * 0x20
+            val end_rva = begin_rva + 0x10
+            val unwind_rva = 0x5000 + rev * 4
+            pdata_bytes = _push_u32_into(pdata_bytes, idx * 12, begin_rva)
+            pdata_bytes = _push_u32_into(pdata_bytes, idx * 12 + 4, end_rva)
+            pdata_bytes = _push_u32_into(pdata_bytes, idx * 12 + 8, unwind_rva)
+            idx = idx + 1
+        val pdata_sec = PeImageSection(name: ".pdata", virtual_address: 0x2000,
+            virtual_size: pdata_bytes.len(), data: pdata_bytes, characteristics: 0x40000040)
+        val sorted_secs = coff_sort_amd64_exception_table([pdata_sec]).unwrap()
+        val out_pdata = sorted_secs[0].data
+        expect(_u32_le(out_pdata, 0)).to_equal(0x1000)
+        expect(_u32_le(out_pdata, 4)).to_equal(0x1010)
+        expect(_u32_le(out_pdata, 8)).to_equal(0x5000)
+        val last_row = (count - 1) * 12
+        expect(_u32_le(out_pdata, last_row)).to_equal(0x1000 + (count - 1) * 0x20)
+        expect(_u32_le(out_pdata, last_row + 8)).to_equal(0x5000 + (count - 1) * 4)
+
+        val text_sec = PeImageSection(name: ".text", virtual_address: 0x1000,
+            virtual_size: 4, data: [0xc3, 0x90, 0x90, 0x90], characteristics: 0x60000020)
+        val pe_img = pe_write_amd64_console([text_sec, sorted_secs[0]], 0x1000).unwrap()
+        expect(pe_img[0] as i64).to_equal(0x4d)
+        expect(pe_img[1] as i64).to_equal(0x5a)
+        expect(pe_img.len()).to_be_greater_than(0x200)
+
+    it "deduplicates large COFF directives and LinkerWrapper flags in O(N)":
+        var parts: [text] = []
+        var di: i64 = 0
+        while di < 60:
+            parts.push("/DEFAULTLIB:lib_{di % 20}.lib")
+            parts.push("/INCLUDE:_sym_{di % 15}")
+            parts.push("/ALTERNATENAME:w_{di % 10}=d_{di % 10}")
+            parts.push("/EXPORT:pub_{di % 12}=int_{di % 12}")
+            di = di + 1
+        parts.push("/NODEFAULTLIB:lib_0.lib")
+        val parsed = coff_parse_directives(parts.join(" ")).unwrap()
+        expect(parsed.default_libraries.len()).to_equal(20)
+        expect(parsed.includes.len()).to_equal(15)
+        expect(parsed.alternate_names.len()).to_equal(10)
+        expect(parsed.exports.len()).to_equal(12)
+        val eff = coff_effective_default_libraries(parsed)
+        expect(eff.len()).to_equal(19)
+        expect(eff[0]).to_equal("lib_1.lib")
+
+        var cli_flags: [text] = ["/MACHINE:X64"]
+        var fi: i64 = 0
+        while fi < 40:
+            cli_flags.push("/DEFAULTLIB:mylib_{fi % 10}.lib")
+            cli_flags.push("/INCLUDE:inc_{fi % 8}")
+            cli_flags.push("/EXPORT:ex_{fi % 6}=in_{fi % 6}")
+            fi = fi + 1
+        val cflags = internal_coff_flags(cli_flags, "x86_64").unwrap()
+        expect(cflags.default_libraries.len()).to_equal(10)
+        expect(cflags.include_symbols.len()).to_equal(8)
+        expect(cflags.exports.len()).to_equal(6)
+        expect(internal_coff_selected_default_libraries(cflags, ["EXTRA.lib", "mylib_0.lib"]).len()).to_equal(11)
+
+        var os_flags: [text] = []
+        var wi: i64 = 0
+        while wi < 30:
+            os_flags.push("--wrap=fn_{wi % 5}")
+            os_flags.push("--defsym=sym_{wi % 4}={wi % 4}")
+            wi = wi + 1
+        val sflags = internal_simpleos_flags(os_flags).unwrap()
+        expect(sflags.wraps.len()).to_equal(5)
+        expect(sflags.defsym_names.len()).to_equal(4)
+
+    it "populates O(1) Mach-O section lookup and dead-strips unreachable call chains via worklist":
+        var objs: [[u8]] = []
+        objs.push(_macho_caller_obj("main", "hop1"))
+        objs.push(_macho_caller_obj("hop1", "hop2"))
+        objs.push(_macho_caller_obj("hop2", "leaf"))
+        objs.push(_macho_leaf_obj("leaf"))
+        # Dead chain referencing a missing symbol that must be stripped cleanly.
+        objs.push(_macho_caller_obj("dead_entry", "missing_dead_target"))
+
+        var inputs: [MachOInput] = []
+        var oi: i64 = 0
+        while oi < objs.len():
+            inputs.push(MachOInput(name: "obj_{oi}", object: macho_checked_object(objs[oi]).unwrap()))
+            oi = oi + 1
+        val layout = macho_layout(inputs, 1048576).unwrap()
+        expect(layout.section_addrs["0:1"]).to_equal(0)
+        expect(layout.section_sizes["3:1"]).to_equal(1)
+
+        val hosted_req = MachOHostedRequest(
+            target: RelocArch.X86_64,
+            entry: "_main",
+            minimum_os: 0xb0000,
+            sdk: 0xb0000,
+            max_image_bytes: 1048576,
+            identifier: "test.macho.perf",
+            rpaths: [],
+            hosted_darwin_abi: true,
+            dead_strip: true,
+            retained_symbols: ["_main"]
+        )
+        val hosted = macho_hosted_link(objs, [], [], hosted_req)
+        expect(hosted.is_ok()).to_equal(true)
+        expect(_u32_le(hosted.unwrap(), 0)).to_equal(0xfeedfacf)
+
+        val static_img = macho_static_link(
+            [_macho_caller_obj("main", "leaf"), _macho_leaf_obj("leaf")],
+            [], "_main", RelocArch.X86_64, 1048576)
+        expect(static_img.is_ok()).to_equal(true)
+        expect(_u32_le(static_img.unwrap(), 0)).to_equal(0xfeedfacf)
+
+    it "rejects overlong UTF-8 PE section names, keeps caller export array intact, and prunes resolved weak fallbacks":
+        val text_sec = PeImageSection(name: ".text", virtual_address: 0x1000,
+            virtual_size: 4, data: [0xc3, 0x90, 0x90, 0x90], characteristics: 0x60000020)
+        val bad_utf8_sec = PeImageSection(name: "ééééé", virtual_address: 0x2000,
+            virtual_size: 4, data: [1, 2, 3, 4], characteristics: 0x40000040)
+        expect(pe_write_amd64_console([text_sec, bad_utf8_sec], 0x1000).is_err()).to_equal(true)
+
+        var caller_exports: [CoffExportDirective] = [
+            CoffExportDirective(public_name: "z_fn", internal_name: "z_fn",
+                ordinal: -1, noname: false, data: false, private_export: false),
+            CoffExportDirective(public_name: "a_fn", internal_name: "a_fn",
+                ordinal: -1, noname: false, data: false, private_export: false)
+        ]
+        val edata = pe_build_amd64_exports(caller_exports, {"z_fn": 0x1000, "a_fn": 0x1010}, 0x4000, "m.dll")
+        expect(edata.is_ok()).to_equal(true)
+        expect(caller_exports[0].public_name).to_equal("z_fn")
+
+        val root = coff_parse_object(_coff_weak_plus_undef_root("helper", "weak", "strong")).unwrap()
+        val closure = coff_archive_closure([root], [
+            _coff_archive_one("helper_weak.obj", _coff_two_def_obj("helper", "weak")),
+            _coff_archive_one("strong.imp", _coff_short_import("strong", "TEST.dll"))
+        ]).unwrap()
+        expect(closure.members.len()).to_equal(1)
+        expect(closure.members[0].name).to_equal("helper_weak.obj")
+        expect(closure.imports.len()).to_equal(0)
+
+        val alt_root = coff_parse_object(_coff_two_undef_obj("helper", "prim_req")).unwrap()
+        val alt_archives = [
+            _coff_archive_one("helper_prim.obj", _coff_two_def_obj("helper", "prim_req")),
+            _coff_archive_one("alt_fb.imp", _coff_short_import("alt_fb", "TEST.dll"))
+        ]
+        val alt_closure = coff_archive_closure_retained_aliases(
+            [alt_root], alt_archives, [], {"prim_req": "alt_fb"}).unwrap()
+        expect(alt_closure.members.len()).to_equal(1)
+        expect(alt_closure.members[0].name).to_equal("helper_prim.obj")
+        expect(alt_closure.imports.len()).to_equal(0)
+
+        val ret_alt_closure = coff_archive_closure_retained_aliases(
+            [], alt_archives, ["helper", "prim_req"], {"prim_req": "alt_fb"}).unwrap()
+        expect(ret_alt_closure.members.len()).to_equal(1)
+        expect(ret_alt_closure.members[0].name).to_equal("helper_prim.obj")
+        expect(ret_alt_closure.imports.len()).to_equal(0)

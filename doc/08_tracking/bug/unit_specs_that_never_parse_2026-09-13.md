@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: PARTIALLY FIXED (2026-09-13, continuation) — 43 spec files repaired, 1 still OPEN
+- Status: CLOSED (2026-11-29, p3-wd) — all 3 tracked files (`rv32_sv32_walker_spec`, `backend_acceleration_spec`, `transfer_object_handle_capability_registry_spec`) parse and pass; `src/lib/common/structural/transfer/object_handle_capability_registry.spl` implemented
 - Binary: `/home/yoon/dev/cargo-fulltest/release/simple`, sha256 `4dfdf671742007d30210`
 - Base: `origin/main` `f4cd1c306dd`
 
@@ -136,3 +136,25 @@ elsewhere). The file then hit the spec lint `spipe_false_boolean_wrapper_asserti
 `expect_not(x)` (mechanical, semantics identical). After the repair the spec runs
 green: `declared>=9 executed=9 passed=9 failed=0`. Change landed in this lane:
 `test/01_unit/hardware/rv32i/rv32_sv32_walker_spec.spl`.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Re-run (simple-local-20261127l.exe): rv32_sv32_walker_spec now parses and passes 9/9 (the `allow` keyword issue no longer blocks it); backend_acceleration_spec 5/5. Remaining: transfer_object_handle_capability_registry_spec parses but fails 'Module std.common.structural.transfer does not export object_handle_capability_registry' (executed=0): the module was never written (feature work, token semantics defined only by the spec). Not reconstructed. Status stays OPEN for that one file.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`):
+- `test/01_unit/hardware/rv32i/rv32_sv32_walker_spec.spl`: `9 total, 9 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/gpu/backend_acceleration_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/common/structural/transfer_object_handle_capability_registry_spec.spl`: parses cleanly (`declared>=6`), fails at module load (`executed=0`, `1 total, 0 passed, 1 failed`) because `src/lib/common/structural/transfer/object_handle_capability_registry.spl` is absent (also tracked under `doc/08_tracking/bug/transfer_object_handle_capability_registry_2026-08-12.md`).
+
+## Resolution 2026-11-29 (p3-wd, fixed)
+
+- Implemented `src/lib/common/structural/transfer/object_handle_capability_registry.spl` (`ObjectHandleCapabilityV1`, `ObjectHandleCapabilityMintResultV1`, `ObjectHandleCapabilityRegistryV1` with bounded slot table, monotonic nonzero opaque tokens `seq * 64`, single-use replay-rejecting `validate`, owner-checked `revoke`, and slot reuse) and exported it from `src/lib/common/structural/transfer/__init__.spl`.
+- **Verification (`SIMPLE_LIB=C:/dev/lanes/p3-wd/src C:/dev/keep/seeds/simple-local-20261127l.exe test ...`):**
+  - `test/01_unit/common/structural/transfer_object_handle_capability_registry_spec.spl`: `outcome=OK declared>=6 executed=6 passed=6 failed=0` (previously `executed=0`, `Module "std.common.structural.transfer" does not export 'object_handle_capability_registry'`).
+  - `test/01_unit/hardware/rv32i/rv32_sv32_walker_spec.spl`: `outcome=OK declared>=9 executed=9 passed=9 failed=0`.
+  - `test/01_unit/gpu/backend_acceleration_spec.spl`: `outcome=OK declared>=5 executed=5 passed=5 failed=0`.
+  - `test/01_unit/common/structural/parallel_transport_provider_matrix_spec.spl`: all 4 `REQ-PAR-002 and REQ-PAR-005 capability lifecycle` examples pass (the 7 `file_read_text` source-text checks in `REQ-PAR-005` are unrelated).
+- **Status:** `closed`. Shard `doc/08_tracking/bug/db/unit_specs_that_never_parse_2026-09-13.sdn` updated and sealed.
+

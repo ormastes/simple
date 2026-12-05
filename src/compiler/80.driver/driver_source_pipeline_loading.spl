@@ -1,3 +1,4 @@
+use compiler.driver.driver_log_helpers.{log_compiler_message_v1}
 use compiler.driver.driver_source_parse_selected.*
 use compiler.common.cache_contract.directory_source_epoch_v2.{directory_source_epoch_advance_v2}
 use compiler.common.cache.visibility_manifest_policy_v1.{VisibilityManifestPolicyV1}
@@ -9,8 +10,6 @@ use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestReadV1,
     VisibilityManifestEvidenceV1, visibility_manifest_reads_v1,
     visibility_manifest_roots_valid_v1, visibility_manifest_reads_prevalidated_v1}
 use compiler.common.driver_source_file.{source_file_with_manifest_evidence_v1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_visibility_maps_v1,
-    native_entry_closure_handoff_take_list_v1}
 # CompilerDriver phase-1 source loading.
 #
 # The main driver retains parsing, HIR, and later compilation phases.
@@ -55,7 +54,8 @@ use compiler.driver.driver_source_loading.{
     _driver_text_bucket_set_new,
     _driver_unique_physical_sources
 }
-use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1}
+use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_indexed_v1,
+    preclosed_alias_index_enabled_v1, PRECLOSED_ALIAS_INDEX_ENV_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_closure_digest_v1,
     library_mode_options_error_v1, library_mode_import_key_v1}
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_selected_v1, driver_library_mode_resolve_v1,
@@ -70,7 +70,8 @@ use compiler.driver.driver_build.native_full_inventory_sources.{
     native_full_inventory_requires_cold_index_v1,
     native_cold_entry_snapshot_path_v1, native_cold_source_roots_snapshot_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
-    NativeEntryClosureRequestV1, native_entry_closure_request_open_v1,
+    NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
+    NativeEntryClosureDriverInputsV1, native_entry_closure_handoff_take_prepared_v1,
     native_entry_closure_request_source_roots_v1,
     native_entry_closure_request_snapshot_root_v1,
     native_entry_closure_request_snapshot_id_v1}
@@ -82,7 +83,7 @@ use compiler.common.cache.phase_compatibility_path_io.{
 use compiler.driver.driver_log_helpers.{log_phase, log_build_progress}
 use compiler.common.driver_core_modes.{CompileMode}
 use compiler.common.attributes.{parse_function_attrs}
-use compiler.common.cache_contract.virtual_source_registration_v1.{VirtualSourceRegistrationStatusV1, compiler_virtual_source_read_registered_v1}
+use compiler.common.cache_contract.virtual_source_read_registry_v1.{VirtualSourceRegistrationStatusV1, compiler_virtual_source_read_registered_v1}
 use compiler.driver.cache.package_index_route.{
     package_index_route_admitted_current_v1, package_index_route_changed_modules_v1
 }
@@ -259,13 +260,13 @@ impl CompilerDriver:
             return true
         val raw_content = _pipeline_source_read_raw(path)
         if raw_content == nil:
-            print "[bootstrap_parse] source read failed: {path}"
+            log_compiler_message_v1("[bootstrap_parse] source read failed: {path}", self.ctx.options.diagnostics_to_stderr)
             return false
         val content = raw_content ?? ""
         if content == "":
             return true
         val module_name = _driver_module_name_from_path(path)
-        print "[bootstrap_parse] {path} as {module_name}"
+        log_compiler_message_v1("[bootstrap_parse] {path} as {module_name}", self.ctx.options.diagnostics_to_stderr)
         # Streamed scope: the parse's pool strings are scope-owned and promoted
         # with the module at scope end. The plain unscoped entry leaves them in
         # the ambient scope, which the delegated frontend worker's transient
@@ -276,7 +277,7 @@ impl CompilerDriver:
         self.ctx.sources = self.ctx.sources.push(SourceFile(path: path, content: content, module_name: module_name))
         if module_name.starts_with("compiler.10.frontend.core."):
             val core_alias = "compiler.core." + module_name.substring("compiler.10.frontend.core.".len())
-            print "[bootstrap_parse] alias {core_alias}"
+            log_compiler_message_v1("[bootstrap_parse] alias {core_alias}", self.ctx.options.diagnostics_to_stderr)
             self.ctx.modules[core_alias] = parse_full_frontend_stage4_streaming(content, path, core_alias, self.ctx.logger)
         true
 
@@ -285,7 +286,7 @@ impl CompilerDriver:
             return self.parse_bootstrap_default_file(root)
         val cmd = "find {root} -type f -name '*.spl' 2>/dev/null"
         val (stdout, _, code) = process_run("sh", ["-c", cmd])
-        print "[bootstrap_parse] root {root} code {code} stdout_len {stdout.len()}"
+        log_compiler_message_v1("[bootstrap_parse] root {root} code {code} stdout_len {stdout.len()}", self.ctx.options.diagnostics_to_stderr)
         if code != 0 or stdout == "":
             return true
         val lines = stdout.split("\n")
@@ -322,13 +323,16 @@ impl CompilerDriver:
             self.ctx.options.gc_off, self.ctx.options.allowed_families)
         if library_error != "":
             self.ctx.add_error(library_error)
-            log_phase(library_error)
+            log_phase(library_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             return (self.ctx, false)
         var handoff_list: [NativeEntryClosureRequestV1] = []
+        var prepared_inputs: [NativeEntryClosureDriverInputsV1] = []
         if val req_val = preclosed:
             handoff_list = [req_val]
         else:
-            handoff_list = native_entry_closure_handoff_take_list_v1()
+            val handoff = native_entry_closure_handoff_take_prepared_v1()
+            handoff_list = handoff.requests
+            prepared_inputs = handoff.inputs
         val admitted_task = driver_admitted_epoch_task_active_v1()
         if handoff_list.len() > 0 and driver_admitted_epoch_active_v1():
             self.ctx.add_error("preclosed parse selection cannot compose with admitted source epoch")
@@ -345,7 +349,7 @@ impl CompilerDriver:
         var i = 0
         var has_project_source = false
         var driver_inputs: [text] = []
-        if self.ctx.options.bootstrap_input_count > 0 and self.ctx.options.bootstrap_input_count <= 7:
+        if self.ctx.options.bootstrap_input_count > 0 and self.ctx.options.bootstrap_input_count <= 11:
             if self.ctx.options.bootstrap_input_count > 0:
                 driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_0]
             if self.ctx.options.bootstrap_input_count > 1:
@@ -360,6 +364,14 @@ impl CompilerDriver:
                 driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_5]
             if self.ctx.options.bootstrap_input_count > 6:
                 driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_6]
+            if self.ctx.options.bootstrap_input_count > 7:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_7]
+            if self.ctx.options.bootstrap_input_count > 8:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_8]
+            if self.ctx.options.bootstrap_input_count > 9:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_9]
+            if self.ctx.options.bootstrap_input_count > 10:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_10]
         else:
             driver_inputs = self.ctx.options.input_files
         var closure_source_roots = driver_inputs
@@ -380,16 +392,22 @@ impl CompilerDriver:
         var visibility_resolver_index: DriverEntryResolverIndexV1? = None
         var preclosed_row_by_identity: Dict<text, i64> = {}
         # Array handoff, not `Option<Struct>`: binding a struct-payload optional
-        # across compiled Stage 2 frames caused SEGV in native_entry_closure_request_open_v1.
+        # across compiled Stage 2 frames caused SEGV while opening the request.
         if handoff_list.len() > 0:
             val request: NativeEntryClosureRequestV1 = handoff_list[0]
-            val selected = native_entry_closure_request_open_v1(
-                request, library_mode_closure_digest_v1(self.ctx.environment_variant_policy_digest,
-                    self.ctx.options.library_mode))
-            if selected.is_err():
-                self.ctx.add_error("preclosed source request rejected: " + selected.unwrap_err())
+            val expected_policy = library_mode_closure_digest_v1(self.ctx.environment_variant_policy_digest,
+                self.ctx.options.library_mode)
+            val opened = if prepared_inputs.len() == 0:
+                native_entry_closure_request_driver_inputs_v1(request, expected_policy)
+            elif request.binding.policy_digest != expected_policy:
+                Err("entry-closure-policy-mismatch")
+            else:
+                Ok(prepared_inputs[0])
+            if opened.is_err():
+                self.ctx.add_error("preclosed source request rejected: " + opened.unwrap_err())
                 driver_entry_scan_cache_release()
                 return (self.ctx, false)
+            val inputs = opened.unwrap()
             match native_source_root_paths_v1(
                     native_entry_closure_request_source_roots_v1(request),
                     native_entry_closure_request_snapshot_root_v1(request)):
@@ -402,15 +420,10 @@ impl CompilerDriver:
                     self.ctx.add_error(reason)
                     driver_entry_scan_cache_release()
                     return (self.ctx, false)
-            admitted_preclosed = Some(selected.unwrap())
+            admitted_preclosed = Some(inputs.selection)
             preclosed_snapshot_root = native_entry_closure_request_snapshot_root_v1(request)
-            val manifest_maps = native_entry_closure_visibility_maps_v1(request)
-            if manifest_maps.is_err():
-                self.ctx.add_error(manifest_maps.unwrap_err())
-                driver_entry_scan_cache_release()
-                return (self.ctx, false)
-            visibility_inventory = manifest_maps.unwrap().0
-            visibility_snapshot_selected = manifest_maps.unwrap().1
+            visibility_inventory = inputs.visibility_inventory
+            visibility_snapshot_selected = inputs.visibility_snapshot_selected
             visibility_snapshot_id = native_entry_closure_request_snapshot_id_v1(request)
             val prepared_visibility_index = driver_entry_resolver_index_prepare_v1(
                 preclosed_snapshot_root, visibility_snapshot_id, visibility_inventory)
@@ -421,11 +434,11 @@ impl CompilerDriver:
             visibility_resolver_index = Some(prepared_visibility_index.unwrap())
             driver_inputs = []
             var selected_row = 0
-            for identity in selected.unwrap().identities:
+            for identity in inputs.selection.identities:
                 driver_inputs = driver_inputs.push(preclosed_snapshot_root + "/" + identity)
                 preclosed_row_by_identity[identity] = selected_row
                 selected_row = selected_row + 1
-            log_phase("phase1:load_sources:preclosed:admitted selected={driver_inputs.len()} closure_walks=0")
+            log_phase("phase1:load_sources:preclosed:admitted selected={driver_inputs.len()} closure_walks=0", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         val full_inventory_marker =
             sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_FULL_INVENTORY") ?? ""
         if full_inventory_marker != "" and full_inventory_marker != "1":
@@ -950,7 +963,7 @@ impl CompilerDriver:
         var full_physical_seen: Dict<text, bool> = {}
         val source_trace = (sosix_env_get_nullable("SIMPLE_COMPILER_TRACE") ?? "") == "1" or (sosix_env_get_nullable("SIMPLE_INTERP_TRACE") ?? "") == "1"
         if source_trace:
-            print "[load_sources] inputs {input_len}"
+            log_compiler_message_v1("[load_sources] inputs {input_len}", self.ctx.options.diagnostics_to_stderr)
         if input_len <= 0:
             if package_index_routed:
                 if self.ctx.archive_action_owner.archive_actions.len() == 0:
@@ -964,7 +977,7 @@ impl CompilerDriver:
                 driver_entry_scan_cache_release()
                 return (self.ctx, not self.ctx.has_errors())
             if source_trace:
-                print "[load_sources] bootstrap defaults"
+                log_compiler_message_v1("[load_sources] bootstrap defaults", self.ctx.options.diagnostics_to_stderr)
             self.parse_bootstrap_default_root("./src/compiler")
             self.parse_bootstrap_default_root("./src/lib/nogc_sync_mut")
             self.parse_bootstrap_default_root("./src/lib/common")
@@ -972,13 +985,13 @@ impl CompilerDriver:
             self.parse_bootstrap_default_root("./src/app/cli/bootstrap_main.spl")
             has_project_source = false
             if source_trace:
-                print "[load_sources] direct modules loaded"
+                log_compiler_message_v1("[load_sources] direct modules loaded", self.ctx.options.diagnostics_to_stderr)
             driver_entry_scan_cache_release()
             return (self.ctx, not self.ctx.has_errors())
         while i < input_len:
             val input_path = driver_inputs[i]
             log_phase(
-                "phase1:load_sources:input:start index={i} path={input_path}")
+                "phase1:load_sources:input:start index={i} path={input_path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             if input_path.starts_with("simple-summary://"):
                 val virtual = compiler_virtual_source_read_registered_v1(input_path, 65536)
                 if virtual.status == VirtualSourceRegistrationStatusV1.Unavailable:
@@ -1005,7 +1018,7 @@ impl CompilerDriver:
                 if not seen_sources.contains_key(virtual_key):
                     seen_sources[virtual_key] = true
                     all_sources.append(virtual_source)
-                log_phase("phase1:load_sources:input:done index={i} loaded=1 total={all_sources.len()}")
+                log_phase("phase1:load_sources:input:done index={i} loaded=1 total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 i = i + 1
                 continue
             # `_driver_collect_sources` owns bulk-lane exclusions (interpreter,
@@ -1120,10 +1133,10 @@ impl CompilerDriver:
             if input_path.starts_with("src/"):
                 has_project_source = true
             log_phase(
-                "phase1:load_sources:input:done index={i} loaded={loaded.len()} total={all_sources.len()}")
+                "phase1:load_sources:input:done index={i} loaded={loaded.len()} total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             i = i + 1
         log_phase(
-            "phase1:load_sources:seeded inputs={input_len} total={all_sources.len()}")
+            "phase1:load_sources:seeded inputs={input_len} total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         if full_inventory_mode and
                 (input_len != full_expected_count or
                     full_physical_seen.len() != full_expected_count):
@@ -1193,22 +1206,22 @@ impl CompilerDriver:
             val trace_closure_file =
                 (sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_TRACE_CLOSURE_FILE") ?? "") == "1"
             log_phase(
-                "phase1:load_sources:closure:start logical={all_sources.len()} physical={closure_scan_sources.len()}")
+                "phase1:load_sources:closure:start logical={all_sources.len()} physical={closure_scan_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             log_build_progress("source_closure", "files", 0,
-                closure_scan_sources.len(), "pending", 0, 6, 0, 0, "running")
+                closure_scan_sources.len(), "pending", 0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             while closure_idx < closure_scan_sources.len():
                 if closure_idx % 64 == 0:
                     log_phase(
-                        "phase1:load_sources:closure:progress index={closure_idx} physical={closure_scan_sources.len()} logical={all_sources.len()}")
+                        "phase1:load_sources:closure:progress index={closure_idx} physical={closure_scan_sources.len()} logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 val closure_src = closure_scan_sources[closure_idx]
                 if trace_closure_file:
                     log_build_progress("source_closure", "files", closure_idx,
                         closure_scan_sources.len(), closure_src.path,
-                        0, 6, 0, 0, "running")
+                        0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 if closure_idx % 64 == 0:
                     log_build_progress("source_closure", "files", closure_idx,
                         closure_scan_sources.len(), closure_src.path,
-                        0, 6, 0, 0, "running")
+                        0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 val closure_dir = _driver_entry_import_dirname(closure_src.path)
                 # Same import specs as the CLI coordinator walk.
                 var closure_imports = driver_closure_import_specs_v1(closure_src.path)
@@ -1245,9 +1258,9 @@ impl CompilerDriver:
                 elif mcdc_closure_mode == "on":
                     closure_imports.push("std.nogc_sync_mut.mcdc.static_probe")
                 log_phase(
-                    "phase1:load_sources:closure:scan path={closure_src.path} imports={closure_imports.len()} content_len={closure_src.content.len()}")
+                    "phase1:load_sources:closure:scan path={closure_src.path} imports={closure_imports.len()} content_len={closure_src.content.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 if source_trace:
-                    print "[load_sources] entry-closure scan {closure_src.path} imports {closure_imports.len()}"
+                    log_compiler_message_v1("[load_sources] entry-closure scan {closure_src.path} imports {closure_imports.len()}", self.ctx.options.diagnostics_to_stderr)
                 for closure_mp_input in closure_imports:
                     val authored_mp = if closure_mp_input.starts_with(".") and
                         not closure_mp_input.starts_with(".."):
@@ -1273,7 +1286,7 @@ impl CompilerDriver:
                         case Ok(value): value
                         case Err(reason):
                             self.ctx.add_error(reason)
-                            log_phase(reason)
+                            log_phase(reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                             driver_entry_scan_cache_release()
                             return (self.ctx, false)
                     # An alias registered from ANOTHER directory is an
@@ -1289,7 +1302,7 @@ impl CompilerDriver:
                         owner_selection, loaded_key)
                     if owner_error != "":
                         self.ctx.add_error(owner_error)
-                        log_phase(owner_error)
+                        log_phase(owner_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         driver_entry_scan_cache_release()
                         return (self.ctx, false)
                     # driver_resolve_closure_import_v1, split so the owner check
@@ -1302,7 +1315,7 @@ impl CompilerDriver:
                         case SourceRootResolutionV1.Ambiguous(directory):
                             val reason = "SOURCE_ROOT_AMBIGUOUS: import '{closure_mp}' has competing numbered directories under '{directory}'"
                             self.ctx.add_error(reason)
-                            log_phase(reason)
+                            log_phase(reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                             driver_entry_scan_cache_release()
                             return (self.ctx, false)
                     if closure_file == "":
@@ -1319,7 +1332,7 @@ impl CompilerDriver:
                         # inferred. log_phase IS captured. See
                         # doc/08_tracking/bug/stage3_closure_omits_definition_owner_modules_2026-09-01.md
                         log_phase(
-                            "phase1:load_sources:closure:unresolved module={closure_mp} used_in={closure_src.path} dir={closure_dir}")
+                            "phase1:load_sources:closure:unresolved module={closure_mp} used_in={closure_src.path} dir={closure_dir}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
                     closure_file = driver_library_mode_native_owner_v1(closure_file, closure_mp_input, closure_dir,
                         self.ctx.options.library_mode, closure_src.module_name)
@@ -1332,11 +1345,11 @@ impl CompilerDriver:
                         val loaded_owner = closure_loaded_paths.get(closure_mp) ?? ""
                         if loaded_owner == "" or _driver_physical_source_key(loaded_owner) == _driver_physical_source_key(closure_file):
                             log_phase(
-                                "phase1:load_sources:closure:already-loaded module={closure_mp} used_in={closure_src.path}")
+                                "phase1:load_sources:closure:already-loaded module={closure_mp} used_in={closure_src.path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                             continue
                         closure_name_collision = true
                         log_phase(
-                            "phase1:load_sources:closure:spelling-collision module={closure_mp} used_in={closure_src.path} loaded={loaded_owner} file={closure_file}")
+                            "phase1:load_sources:closure:spelling-collision module={closure_mp} used_in={closure_src.path} loaded={loaded_owner} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                     var closure_loaded = if explicit_entry_closure or native_group_inputs.len() > 0:
                         _driver_collect_explicit_compiler_source(closure_file)
                     else:
@@ -1348,7 +1361,7 @@ impl CompilerDriver:
                         # unresolved trace never fires, but the collect policy
                         # returns nothing and the module leaves the closure.
                         log_phase(
-                            "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}")
+                            "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
                     var closure_has_exact = false
                     for cs in closure_loaded:
@@ -1388,18 +1401,18 @@ impl CompilerDriver:
                             closure_alias_dir[closure_mp] = closure_dir
                 closure_idx = closure_idx + 1
             log_phase(
-                "phase1:load_sources:closure:done scanned={closure_idx} logical={all_sources.len()} added={closure_walk_added.len()}")
+                "phase1:load_sources:closure:done scanned={closure_idx} logical={all_sources.len()} added={closure_walk_added.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             # A group worker walks only its group's seeds: no coordinator parity.
             val closure_parity_reason = if native_group_inputs.len() > 0: "" else:
                 driver_closure_parity_error_v1(
                     closure_scan_sources, closure_parity_exempt, closure_walk_added)
             if closure_parity_reason != "":
                 self.ctx.add_error(closure_parity_reason)
-                log_phase(closure_parity_reason)
+                log_phase(closure_parity_reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 driver_entry_scan_cache_release()
                 return (self.ctx, false)
             log_build_progress("source_closure", "files", closure_idx,
-                closure_idx, "complete", 1, 6, 0, 0, "running")
+                closure_idx, "complete", 1, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             # Every entry walk is now a closure, including the compiler-owned
             # explicit-entry API.  Downstream parse/HIR/MIR gates consult this
             # environment channel (they do not receive the local
@@ -1414,8 +1427,13 @@ impl CompilerDriver:
         # closure, but the existing parser still needs closure mode to preserve
         # its entry-source semantics.
         if admitted_preclosed.is_some():
-            match driver_preclosed_source_aliases_v1(all_sources,
-                    closure_source_roots, preclosed_snapshot_root, self.ctx.options.library_mode):
+            # One alias walk per frozen selection, not per consumer process:
+            # later unit children replay the first walk's rows from the HIR
+            # queue (driver_preclosed_alias_index_v1.spl).
+            match driver_preclosed_source_aliases_indexed_v1(all_sources,
+                    closure_source_roots, preclosed_snapshot_root, self.ctx.options.library_mode,
+                    preclosed_alias_index_enabled_v1(sosix_env_get_nullable(PRECLOSED_ALIAS_INDEX_ENV_V1) ?? ""),
+                    sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? ""):
                 case Ok(sources): all_sources = sources
                 case Err(reason):
                     self.ctx.add_error(reason)
@@ -1457,7 +1475,7 @@ impl CompilerDriver:
                             seen_sources[source_key] = true
                             all_sources.append(s)
 
-        log_phase("phase1:load_sources:bulk:done logical={all_sources.len()}")
+        log_phase("phase1:load_sources:bulk:done logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         if admitted_task and driver_admitted_epoch_error_v1() != "":
             self.ctx.add_error("admitted source rejected: {driver_admitted_epoch_error_v1()}")
             driver_entry_scan_cache_release()
@@ -1472,7 +1490,7 @@ impl CompilerDriver:
         # The streaming compiler owns one canonical context. Commit source
         # inventory directly instead of reconstructing a whole CompileContext
         # value and transporting it through the phase-1 tuple boundary.
-        log_phase("phase1:load_sources:collision_check:done")
+        log_phase("phase1:load_sources:collision_check:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         self.ctx.sources = all_sources
         var owned_paths: [text] = []
         var owned_authored_paths: [text] = []
@@ -1519,7 +1537,7 @@ impl CompilerDriver:
             owned_identities = owned_identities.push(owned_identity)
             owned_module_names = owned_module_names.push(
                 driver_source_owner_text_copy(loaded_source.module_name))
-        log_phase("phase1:load_sources:owner_copy:done n={all_sources.len()}")
+        log_phase("phase1:load_sources:owner_copy:done n={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         self.ctx.native_objectless_decl_proofs = {}
         var owned_resolution_roots: [text] = []
         for root in closure_source_roots:
@@ -1624,7 +1642,7 @@ impl CompilerDriver:
         # duplicate scan payloads before parsing/lowering grows compiler RSS.
         driver_entry_scan_cache_release()
         if source_trace:
-            print "[load_sources] total {all_sources.len()}"
+            log_compiler_message_v1("[load_sources] total {all_sources.len()}", self.ctx.options.diagnostics_to_stderr)
 
         # The authenticated preclosed route skips the entry walk that normally
         # publishes this mode. Both the flat bridge and HIR import lowering

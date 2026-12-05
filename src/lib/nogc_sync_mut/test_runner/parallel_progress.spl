@@ -1,0 +1,34 @@
+# Parallel progress belongs to the parent before any subsequent QEMU admission.
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult}
+use std.nogc_sync_mut.test_runner.checkpoint.{checkpoint_owned_save, checkpoint_owned_receipts_save}
+
+fn parallel_result_is_completed(result: TestFileResult) -> bool:
+    # Only actual case outcomes, never transport failures or partial files.
+    result.error == "" and not result.timed_out and result.feature_gated == "" and result.blocked == 0 and result.unsupported == 0 and result.pending == 0 and result.in_development == 0 and result.passed + result.failed > 0
+
+fn progress_quote(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
+
+fn parallel_normal_receipts(results: [TestFileResult]) -> text:
+    var lines: [text] = ["normal_terminal_receipts |path, passed, failed, skipped, pending, timed_out, blocked, unsupported, error|"]
+    for result in results:
+        lines.push("    {progress_quote(result.path)}, {result.passed}, {result.failed}, {result.skipped}, {result.pending}, {result.timed_out}, {result.blocked}, {result.unsupported}, {progress_quote(result.error)}")
+    lines.join("\n") + "\n"
+
+# reason: Checkpoint/SDN boundary carries existing passed/failed/skipped counters; bool reports durable raw-receipt publication.
+@allow(primitive_api)
+pub fn persist_parallel_normal_progress(owner: text, results: [TestFileResult], previous: [text], passed: i64, failed: i64, skipped: i64) -> bool:
+    # Preserve every raw outcome, including unlaunched failures, before QEMU.
+    if not checkpoint_owned_receipts_save(owner, parallel_normal_receipts(results)):
+        return false
+    var completed = previous
+    var actual_passed = passed
+    var actual_failed = failed
+    var actual_skipped = skipped
+    for result in results:
+        if parallel_result_is_completed(result) and not completed.contains(result.path):
+            completed.push(result.path)
+            actual_passed = actual_passed + result.passed
+            actual_failed = actual_failed + result.failed
+            actual_skipped = actual_skipped + result.skipped
+    checkpoint_owned_save(owner, completed, actual_passed, actual_failed, actual_skipped, "parallel-normal-complete")

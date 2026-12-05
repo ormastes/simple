@@ -1,10 +1,54 @@
 """
-Typed HIR collection-chain extraction. The fixture registry admits exact
-resolved method symbols; the resulting logical plan still lacks rewrite
-proofs and must not trigger MIR substitution.
+## Purpose and audience
+Executable spec of typed HIR collection-chain extraction for the compiler
+engineers who own `src/compiler/35.semantics/perf/collection_plan_extractor.spl`
+and the region discovery in `collection_plan_analysis` (REQ-003 collection
+operation registry, REQ-007 logical CollectionPlan). The fixture registry admits
+exact resolved method symbols; the resulting logical plan still lacks rewrite
+proofs and must not trigger MIR substitution. The spec pins node ordering,
+unresolved or absent metadata handling, receiver and arity mismatch, the
+128-call chain bound, callback-derived distinct key types, source cardinality
+(Exact for typed array literal slots, Unknown for variables, calls, repeats,
+fixed-length variables, untyped and non-array inputs), and maximal-region
+discovery around opaque user calls.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/semantics/collection_plan_extractor_spec.spl`.
+The tests build resolved typed HIR (the cp_* helpers) and call production
+logical-plan extraction and analysis; they do not compile or execute a
+substituted plan. The enum frame-owner regression wraps admitted map and filter
+calls in one array expression and requires two plans in source order with exact
+operation ids and original source expressions, and a typed leaf must drain
+without a plan or blocker.
+
+## Compatibility and limitations
+Literal Exact facts are also checked for consistency after plan mutation:
+changing the retained literal length or forging Exact(99) must fail validation,
+while the correct count and Unknown remain accepted. An effectful literal
+element still gives one slot conditional on successful construction, and every
+independent effect, cost, allocation, and rewrite proof stays unknown or false.
+Structural validation does not authenticate arbitrary externally supplied
+facts, and facts never confer callback, alias, memory, profitability, or rewrite
+proofs. An unregistered receiver call terminates an already admitted chain
+without being classified as a collection operation or executed twice. This spec
+is not a measured performance claim.
+
+## Verification guidance and troubleshooting
+A cardinality failure means a literal slot count was forged, stale, or inferred
+from a non-literal. An ordering failure means a chain was reordered or a
+duplicate suffix plan appeared. A region failure means an opaque user call was
+charged against the bound, granted operation authority, or hid an admitted
+region, or an argument-owned region was dropped during pruning. A blocker
+failure means a malformed use or an invalid registry was swallowed instead of
+being reported with its function and source line.
 """
 # @req REQ-003 REQ-007
 # @cover src/compiler/35.semantics/perf/collection_plan_extractor.spl
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/sys_test/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner_source_cardinality.md
+# @manual_section: collection-plan-extraction
 
 use std.spec.*
 use compiler.common.diagnostics.span.{Span}
@@ -73,6 +117,8 @@ fn cp_registry() -> CollectionOperationRegistry:
 
 describe "typed CollectionPlan extraction":
     it "rejects stale literal counts and forged exact cardinality":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts for a mutated literal length and a forged Exact(99) cardinality
         step("Revalidate exact cardinality against the retained source literal")
         val item = HirExpr(kind: HirExprKind.IntLit(7, nil), has_type_: true, type_: cp_int_type(), span: cp_span(1))
         val literal = HirExpr(kind: HirExprKind.ArrayLit([item], Some(cp_int_type())), has_type_: true, type_: cp_array_type(), span: cp_span(1))
@@ -92,6 +138,8 @@ describe "typed CollectionPlan extraction":
         expect(validate_collection_plan(plan).is_err()).to_equal(true)
 
     it "allows unknown literal cardinality and preserves nonliteral evidence policy":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts for Unknown literal cardinality and for Exact(4) on a nonliteral source
         step("Check consistency without demanding or manufacturing exact evidence")
         val literal = HirExpr(kind: HirExprKind.ArrayLit([], Some(cp_int_type())), has_type_: true, type_: cp_array_type(), span: cp_span(1))
         var plan = extract_unary_collection_plan(cp_call(literal, "map", 40, 3), 20, cp_registry()).unwrap()
@@ -108,6 +156,8 @@ describe "typed CollectionPlan extraction":
         expect(validate_collection_plan(plan).is_ok()).to_equal(true)
 
     it "derives exact cardinality only from typed array literal slots":
+        # @req REQ-007
+        # @capture(statistics): Exact cardinality of an empty and a three-element typed literal source
         step("Extract empty and nonempty literal sources")
         val item = HirExpr(kind: HirExprKind.IntLit(7, nil), has_type_: true, type_: cp_int_type(), span: cp_span(1))
         val empty = HirExpr(kind: HirExprKind.ArrayLit([], Some(cp_int_type())), has_type_: true, type_: cp_array_type(), span: cp_span(1))
@@ -118,6 +168,8 @@ describe "typed CollectionPlan extraction":
         expect(full_plan.nodes[0].facts.cardinality).to_equal(HirPerfCardinality.Exact(3))
 
     it "does not infer cardinality from variables calls repeats or fixed array types":
+        # @req REQ-007
+        # @capture(statistics): Unknown cardinality for variable, call, repeat, and fixed-length sources
         step("Retain unknown source evidence outside ordinary array literals")
         val unknown = HirPerfCardinality.Unknown("source cardinality unavailable")
         expect(collection_plan_source_facts(cp_source()).cardinality).to_equal(unknown)
@@ -132,6 +184,8 @@ describe "typed CollectionPlan extraction":
         expect(collection_plan_source_facts(fixed_source).cardinality).to_equal(unknown)
 
     it "keeps all rewrite evidence unknown for literals with effectful elements":
+        # @req REQ-007
+        # @capture(statistics): cardinality, effect, cost, allocation, and proof flags of an effectful literal source
         step("Count slots conditional on successful construction without evaluating elements")
         var callee = cp_source()
         callee.type_ = HirType(kind: HirTypeKind.Function([], cp_int_type(), []), span: cp_span(1))
@@ -150,6 +204,8 @@ describe "typed CollectionPlan extraction":
         expect(facts.evidence_receipt).to_equal("")
 
     it "does not grant cardinality to untyped or non-array-typed literals":
+        # @req REQ-007
+        # @capture(statistics): cardinality for an untyped literal and for a literal typed as Unit
         step("Require typed array HIR before producing even a slot count")
         var literal = HirExpr(kind: HirExprKind.ArrayLit([], nil), has_type_: false, type_: cp_array_type(), span: cp_span(1))
         val unknown = HirPerfCardinality.Unknown("source cardinality unavailable")
@@ -159,22 +215,26 @@ describe "typed CollectionPlan extraction":
         expect(collection_plan_source_facts(literal).cardinality).to_equal(unknown)
 
     it "orders a resolved map-filter chain from source to result":
+        # @req REQ-007
+        # @capture(statistics): node count, node kinds, input edge, output id, callback argument count, and unproven facts
         step("Extract two admitted unary calls without granting rewrite proofs")
         val mapped = cp_call(cp_source(), "map", 40, 3)
         val filtered = cp_call(mapped, "filter", 41, 4)
         val plan = extract_unary_collection_plan(filtered, 20, cp_registry()).unwrap()
-        expect(plan.nodes.len()).to_equal(3)
+        expect(plan.nodes.len()).to_equal(3)  # oracle: a Source node plus the map and filter operation nodes
         expect(plan.nodes[0].kind).to_equal(CollectionPlanKind.Source)
         expect(plan.nodes[1].kind).to_equal(CollectionPlanKind.Map)
         expect(plan.nodes[2].kind).to_equal(CollectionPlanKind.Filter)
-        expect(plan.nodes[2].inputs[0]).to_equal(1)
-        expect(plan.output_id).to_equal(2)
+        expect(plan.nodes[2].inputs[0]).to_equal(1)  # oracle: the filter consumes node 1, the map result
+        expect(plan.output_id).to_equal(2)  # oracle: the last node, the filter, is the plan output
         expect(plan.nodes[0].source_expr.?).to_equal(true)
-        expect(plan.nodes[2].call_arguments.len()).to_equal(1)
+        expect(plan.nodes[2].call_arguments.len()).to_equal(1)  # oracle: the fixture call passes exactly one callback argument
         expect(validate_collection_plan(plan).is_ok()).to_equal(true)
         expect(collection_plan_unproven_facts(plan.nodes[2])).to_contain("callback purity")
 
     it "rejects missing metadata and unresolved call symbols":
+        # @req REQ-003 REQ-007
+        # @capture(statistics): extraction verdicts for an unregistered symbol and for an unresolved call
         step("Keep unregistered and unresolved calls out of the logical plan")
         val unregistered = cp_call(cp_source(), "map", 99, 3)
         expect(extract_unary_collection_plan(
@@ -186,6 +246,8 @@ describe "typed CollectionPlan extraction":
             unresolved, 20, cp_registry()).is_err()).to_equal(true)
 
     it "rejects receiver mismatch and operations without a plan mapping":
+        # @req REQ-007
+        # @capture(statistics): extraction verdicts for a scalar receiver and for an operation without a plan mapping
         step("Require a matching typed collection receiver and mapped semantics")
         val scalar = HirExpr(kind: HirExprKind.UnitLit,
             has_type_: true, type_: cp_unit_type(), span: cp_span(2))
@@ -198,6 +260,8 @@ describe "typed CollectionPlan extraction":
             cp_call(cp_source(), "materialize", 42, 3), 20, registry).is_err()).to_equal(true)
 
     it "retains missing key evidence for keyed operations":
+        # @req REQ-007
+        # @capture(statistics): validation verdict and unproven-fact text for DistinctBy without key evidence
         step("Return a valid logical plan with an explicit rewrite blocker")
         var registry = cp_registry()
         registry = cp_register(registry, 43, "Array.distinct_by",
@@ -208,6 +272,8 @@ describe "typed CollectionPlan extraction":
         expect(collection_plan_unproven_facts(plan.nodes[1])).to_contain("key type")
 
     it "derives a distinct key type from a resolved callback":
+        # @req REQ-007
+        # @capture(statistics): key type presence and absence of the key-type blocker for a callback-derived key
         step("Carry a typed callback return into the logical plan")
         var registry = cp_registry()
         registry = cp_register(registry, 43, "Array.distinct_by",
@@ -229,8 +295,10 @@ describe "typed CollectionPlan extraction":
         expect(missing.contains("key type")).to_equal(false)
 
 describe "collection analysis discovers maximal regions":
-    # REQ-ENUM-FRAME-OWNER: preserve the popped optional's payload owner.
+    # Enum frame-owner regression (doc/03_plan/sys_test/robust_any_enum_extension_2026-10-14.md): preserve the popped optional's payload owner.
     it "visits sibling expression frames once in source order through a transparent wrapper":
+        # @req REQ-007
+        # @capture(statistics): plan count, blocker count, operation symbol ids, and source expressions in source order
         step("Expand an array wrapper then unwrap each present HIR work frame")
         val first = cp_call(cp_source(), "map", 40, 3)
         val second = cp_call(cp_source(), "filter", 41, 4)
@@ -238,70 +306,82 @@ describe "collection analysis discovers maximal regions":
             has_type_: true, type_: HirType(kind: HirTypeKind.Array(cp_array_type(), nil), span: cp_span(2)),
             span: cp_span(2))
         val result = collect_collection_expr_plans_v1(wrapper, 20, cp_registry())
-        expect(result.blockers.len()).to_equal(0)
-        expect(result.plans.len()).to_equal(2)
-        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(40)
-        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(41)
+        expect(result.blockers.len()).to_equal(0)  # oracle: every call is admitted, so no blocker is reported
+        expect(result.plans.len()).to_equal(2)  # oracle: the wrapper holds two independent admitted calls, one plan each
+        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(40)  # oracle: 40 is the Array.map symbol id registered by cp_registry
+        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(41)  # oracle: 41 is the Array.filter symbol id registered by cp_registry
         expect(result.plans[0].nodes[0].source_expr.unwrap()).to_equal(cp_source())
         expect(result.plans[1].nodes[0].source_expr.unwrap()).to_equal(cp_source())
 
     it "drains leaf frames without manufacturing an optional payload or a plan":
+        # @req REQ-007
+        # @capture(statistics): plan count and blocker count after draining a typed leaf
         step("Drain the work stack after visiting a typed leaf")
         val result = collect_collection_expr_plans_v1(cp_source(), 20, cp_registry())
-        expect(result.plans.len()).to_equal(0)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(0)  # oracle: a typed leaf is not an operation, so no plan is produced
+        expect(result.blockers.len()).to_equal(0)  # oracle: a typed leaf is not a failure, so no blocker is reported
 
     it "keeps independent admitted regions on both sides of an opaque call":
+        # @req REQ-007
+        # @capture(statistics): plan count, blocker count, node counts, and operation symbol ids on both sides of the opaque call
         step("Separate inner map from outer filter across a user method")
         val inner = cp_call(cp_source(), "map", 40, 3)
         val opaque = cp_call(inner, "user_transform", 900, 4)
         val result = collect_collection_expr_plans_v1(
             cp_call(opaque, "filter", 41, 5), 20, cp_registry())
-        expect(result.plans.len()).to_equal(2)
-        expect(result.blockers.len()).to_equal(0)
-        expect(result.plans[0].nodes.len()).to_equal(2)
-        expect(result.plans[1].nodes.len()).to_equal(2)
-        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(41)
-        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(40)
+        expect(result.plans.len()).to_equal(2)  # oracle: the opaque user call splits the chain into two independent regions
+        expect(result.blockers.len()).to_equal(0)  # oracle: both regions are admitted, so no blocker is reported
+        expect(result.plans[0].nodes.len()).to_equal(2)  # oracle: each region is a Source node plus one operation node
+        expect(result.plans[1].nodes.len()).to_equal(2)  # oracle: each region is a Source node plus one operation node
+        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(41)  # oracle: the outer region is the filter, symbol 41
+        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(40)  # oracle: the inner region is the map, symbol 40
 
     it "counts admitted operations rather than an opaque source against the bound":
+        # @req REQ-007
+        # @capture(statistics): acceptance and node count for 128 admitted calls, and the verdict for a 129th call
         step("Accept 128 admitted calls above one opaque source and reject 129")
         var chain = cp_call(cp_source(), "load_rows", 900, 2)
         for i in 0..128:
             chain = cp_call(chain, "map", 40, i + 3)
         val accepted = extract_unary_collection_plan(chain, 20, cp_registry())
         expect(accepted.is_ok()).to_equal(true)
-        expect(accepted.unwrap().nodes.len()).to_equal(129)
+        expect(accepted.unwrap().nodes.len()).to_equal(129)  # oracle: 128 admitted map calls plus one opaque source node; the source is not charged against the 128-call bound
         val too_long = cp_call(chain, "map", 40, 131)
         expect(extract_unary_collection_plan(
             too_long, 20, cp_registry()).is_err()).to_equal(true)
 
     it "retains a user method as the opaque source of an admitted chain":
+        # @req REQ-007
+        # @capture(statistics): plan count, blocker count, node count, source expression, source effects, and operation symbol
         step("Extract map-filter above a typed user-produced collection")
         val produced = cp_call(cp_source(), "load_rows", 900, 2)
         val chain = cp_call(cp_call(produced, "map", 40, 3), "filter", 41, 4)
         val result = collect_collection_expr_plans_v1(chain, 20, cp_registry())
-        expect(result.plans.len()).to_equal(1)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(1)  # oracle: one chain above the opaque source yields one plan
+        expect(result.blockers.len()).to_equal(0)  # oracle: the region is admitted, so no blocker is reported
         val plan = result.plans[0]
-        expect(plan.nodes.len()).to_equal(3)
+        expect(plan.nodes.len()).to_equal(3)  # oracle: the opaque Source node plus the map and filter operation nodes
         expect(plan.nodes[0].source_expr.unwrap()).to_equal(produced)
         expect(plan.nodes[0].facts.effects.unknown).to_equal(true)
-        expect(plan.nodes[1].operation_symbol_id.unwrap()).to_equal(40)
+        expect(plan.nodes[1].operation_symbol_id.unwrap()).to_equal(40)  # oracle: node 1 is the map call, symbol 40
 
     it "keeps an unresolved source call opaque without granting operation authority":
+        # @req REQ-007
+        # @capture(statistics): node count, retained source expression, unproven effects, and absent operation symbol on the source node
         step("Preserve a typed source while admitting only the resolved outer map")
         val produced = HirExpr(kind: HirExprKind.MethodCall(
             cp_source(), "load_rows", [], MethodResolution.Unresolved),
             has_type_: true, type_: cp_array_type(), span: cp_span(2))
         val plan = extract_unary_collection_plan(
             cp_call(produced, "map", 40, 3), 20, cp_registry()).unwrap()
-        expect(plan.nodes.len()).to_equal(2)
+        expect(plan.nodes.len()).to_equal(2)  # oracle: the unresolved source stays a Source node and the map is the only operation node
         expect(plan.nodes[0].source_expr.unwrap()).to_equal(produced)
         expect(collection_plan_unproven_facts(plan.nodes[0])).to_contain("effects")
         expect(plan.nodes[0].operation_symbol_id.?).to_equal(false)
 
     it "still rejects an untyped opaque source":
+        # @req REQ-007
+        # @capture(statistics): extraction verdict for an untyped opaque source
         step("Require a source type even when source operation metadata is absent")
         var produced = cp_call(cp_source(), "load_rows", 900, 2)
         produced.has_type_ = false
@@ -310,35 +390,43 @@ describe "collection analysis discovers maximal regions":
         expect(result.is_err()).to_equal(true)
 
     it "discovers one maximal plan for a nested admitted chain":
+        # @req REQ-007
+        # @capture(statistics): plan count, node count, and blocker count for a nested map-filter chain
         step("Analyze a resolved map-filter region")
         val chain = cp_call(cp_call(cp_source(), "map", 40, 3), "filter", 41, 4)
         val result = collect_collection_expr_plans_v1(chain, 20, cp_registry())
-        expect(result.plans.len()).to_equal(1)
-        expect(result.plans[0].nodes.len()).to_equal(3)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(1)  # oracle: a nested map-filter chain is one maximal region, with no extra suffix plan
+        expect(result.plans[0].nodes.len()).to_equal(3)  # oracle: Source, map, and filter nodes
+        expect(result.blockers.len()).to_equal(0)  # oracle: the region is admitted, so no blocker is reported
 
     it "finds an admitted inner region beneath an unregistered user method":
+        # @req REQ-007
+        # @capture(statistics): plan count, node count, operation symbol, and blocker count beneath an unregistered user call
         step("Traverse a user call without attributing builtin meaning to its name")
         val mapped = cp_call(cp_source(), "map", 40, 3)
         val user_call = cp_call(mapped, "filter", 900, 4)
         val result = collect_collection_expr_plans_v1(user_call, 20, cp_registry())
-        expect(result.plans.len()).to_equal(1)
-        expect(result.plans[0].nodes.len()).to_equal(2)
-        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(40)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(1)  # oracle: only the inner map is admitted, because the user call is not a registered operation
+        expect(result.plans[0].nodes.len()).to_equal(2)  # oracle: the inner region is a Source node plus the map
+        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(40)  # oracle: 40 is the Array.map symbol id registered by cp_registry
+        expect(result.blockers.len()).to_equal(0)  # oracle: the admitted region produces no blocker
 
     it "retains a located blocker for malformed admitted metadata use":
+        # @req REQ-007
+        # @capture(statistics): plan count, blocker count, and the located blocker text for a call without a result type
         step("Reject an admitted operation whose result type is unavailable")
         var bad_call = cp_call(cp_source(), "map", 40, 8)
         bad_call.has_type_ = false
         val result = collect_collection_expr_plans_v1(bad_call, 20, cp_registry())
-        expect(result.plans.len()).to_equal(0)
-        expect(result.blockers.len()).to_equal(1)
+        expect(result.plans.len()).to_equal(0)  # oracle: the malformed call yields no plan
+        expect(result.blockers.len()).to_equal(1)  # oracle: exactly one located blocker is reported for the malformed call
         expect(result.blockers[0]).to_contain("function=20")
         expect(result.blockers[0]).to_contain("line=8")
         expect(result.blockers[0]).to_contain("no resolved result type")
 
     it "traverses argument-owned regions when pruning an extracted receiver chain":
+        # @req REQ-007
+        # @capture(statistics): plan count and operation symbols of the outer chain and the argument-owned chain
         step("Retain nested callback expression discovery after maximal extraction")
         val inner = cp_call(cp_source(), "map", 40, 7)
         val outer = HirExpr(kind: HirExprKind.MethodCall(
@@ -347,24 +435,28 @@ describe "collection analysis discovers maximal regions":
             MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: 41))),
             has_type_: true, type_: cp_array_type(), span: cp_span(8))
         val result = collect_collection_expr_plans_v1(outer, 20, cp_registry())
-        expect(result.plans.len()).to_equal(2)
-        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(41)
-        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(40)
+        expect(result.plans.len()).to_equal(2)  # oracle: the outer filter chain and the argument-owned map chain are two regions
+        expect(result.plans[0].nodes[1].operation_symbol_id.unwrap()).to_equal(41)  # oracle: plan 0 is the outer filter, symbol 41
+        expect(result.plans[1].nodes[1].operation_symbol_id.unwrap()).to_equal(40)  # oracle: plan 1 is the argument-owned map, symbol 40
 
     it "rejects an invalid registry before discovering regions":
+        # @req REQ-007
+        # @capture(statistics): plan count and blocker text for a registry that carries an error
         step("Preserve registry failure rather than publishing admitted plans")
         var registry = cp_registry()
         registry.errors.push("fixture registry failure")
         val result = collect_collection_expr_plans_v1(
             cp_call(cp_source(), "map", 40, 3), 20, registry)
-        expect(result.plans.len()).to_equal(0)
-        expect(result.blockers.len()).to_equal(1)
+        expect(result.plans.len()).to_equal(0)  # oracle: an invalid registry publishes no plan
+        expect(result.blockers.len()).to_equal(1)  # oracle: the registry failure is reported as exactly one blocker
         expect(result.blockers[0]).to_contain("registry is invalid")
 
     it "does not manufacture plans for an empty registry":
+        # @req REQ-007
+        # @capture(statistics): plan count and blocker count for an empty registry
         step("Analyze a call without any admitted operation contracts")
         val result = collect_collection_expr_plans_v1(
             cp_call(cp_source(), "map", 40, 3), 20,
             CollectionOperationRegistry.new("empty-v1"))
-        expect(result.plans.len()).to_equal(0)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(0)  # oracle: an empty registry admits no operation, so no plan is produced
+        expect(result.blockers.len()).to_equal(0)  # oracle: an empty registry is not an error, so no blocker is reported

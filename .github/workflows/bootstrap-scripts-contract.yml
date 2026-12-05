@@ -21,6 +21,7 @@ on:
       - '.github/workflows/bootstrap-scripts-contract.yml'
       - '.github/workflows/simpleos-build.yml'
   pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
     branches: [main, master, develop, release_windows, release_phase3, 'release/**']
     paths:
       - 'bin/**'
@@ -50,6 +51,7 @@ concurrency:
 
 jobs:
   bootstrap-scripts-contract:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
     name: Bootstrap Scripts Contract (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -130,7 +132,36 @@ jobs:
           command -v xxhsum
           xxhsum -V
 
+      - name: Install bounded-process utility for macOS contracts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v gtimeout >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils
+          fi
+          gtimeout --version
+
+      - name: Verify trusted BASE protected-manifest data overlay
+        id: trusted_base_overlay
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          mkdir -p build/trusted-base-protected-overlay
+          command -v xxhsum
+          xxhsum -V > build/trusted-base-protected-overlay/hasher.log 2>&1
+          perl scripts/resource/process-tree-rss-watchdog.pl --max-rss-kib=262144 --timeout-seconds=300 --receipt=build/trusted-base-protected-overlay/owner.env -- python3 -I scripts/check/test_trusted_base_protected_overlay.py -v > build/trusted-base-protected-overlay/result.log 2>&1
+
+      - name: Retain trusted BASE protected-overlay fixtures
+        if: always() && runner.os == 'Linux' && (steps.trusted_base_overlay.outcome == 'success' || steps.trusted_base_overlay.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-base-protected-overlay-${{ github.sha }}
+          path: build/trusted-base-protected-overlay/
+          if-no-files-found: error
+
       - name: Verify standalone P3b continuation
+        id: phase3b_contract
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -138,7 +169,7 @@ jobs:
           perl scripts/resource/process-tree-rss-watchdog.pl --max-rss-kib=131072 --timeout-seconds=120 --receipt=build/phase3b-contract/owner.env -- bash scripts/bootstrap/tests/phase3b-continuation-test.shs >build/phase3b-contract/result.log 2>&1
 
       - name: Retain standalone P3b contract evidence
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && (steps.phase3b_contract.outcome == 'success' || steps.phase3b_contract.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: phase3b-contract-${{ github.sha }}
@@ -146,6 +177,7 @@ jobs:
           if-no-files-found: error
 
       - name: Verify admitted scheduler resume contracts
+        id: scheduler_resume_contract
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -154,15 +186,59 @@ jobs:
           perl scripts/resource/process-tree-rss-watchdog.pl --max-rss-kib=131072 --timeout-seconds=120 --receipt=build/scheduler-resume-contract/binding.owner.env -- sh scripts/bootstrap/tests/stage4-binding-identity-test.shs --strategy-hook-only >build/scheduler-resume-contract/binding.log 2>&1
 
       - name: Retain scheduler contract evidence
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && (steps.scheduler_resume_contract.outcome == 'success' || steps.scheduler_resume_contract.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: scheduler-resume-contract-${{ github.sha }}
           path: build/scheduler-resume-contract/
           if-no-files-found: error
 
+      - name: Verify protected P3/P4 bootstrap script user-permission gate
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT: ${{ vars.ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT }}
+        run: |
+          sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            case "$PR_COMMITS" in ''|*[!0-9]*) PR_COMMITS=1 ;; esac
+            git fetch --no-tags --no-recurse-submodules --quiet --depth="$(( PR_COMMITS + 41 ))" origin "$BASE_SHA" "$HEAD_SHA"
+            sh scripts/check/pr-range-exact-fetch.shs "$BASE_SHA" "$HEAD_SHA" "$PR_COMMITS"
+            _perm_script="scripts/check/check-protected-bootstrap-user-permission.shs"
+            if git cat-file -e "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" 2>/dev/null; then
+              git show "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" > "$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+              _perm_script="$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+            fi
+            sh "$_perm_script" --root "$PWD" \
+              --base "$BASE_SHA" --head "$HEAD_SHA" --require-permission
+          fi
+
       - name: Run unified bootstrap scripts contract gate
         shell: bash
         run: |
           sh scripts/check/check-bootstrap-unified-scripts-contract.shs --selftest
           sh scripts/check/check-bootstrap-unified-scripts-contract.shs --require-unit-suites
+
+      - name: Verify bootstrap keep-going policy
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh scripts/check/check-bootstrap-keep-going-policy.shs
+
+      - name: Verify Stage 3 parent preflight context
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh scripts/bootstrap/tests/preflight-parent-context-test.shs
+
+      - name: Verify Linux ladder deadline and worker cleanup
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py
+
+      - name: Verify native receiver compiler identity guards
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh scripts/bootstrap/tests/native-receiver-compiler-identity-test.shs

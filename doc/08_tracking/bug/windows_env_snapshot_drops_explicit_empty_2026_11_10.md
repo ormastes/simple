@@ -46,3 +46,26 @@ The original native Simple normalization probe initially reported
 lane. Rebuilding that retained GNU runtime object, rerunning the normalized
 Simple probe, and qualifying the complete bootstrap/test runner remain separate
 integration gates. The C results above do not admit a compiler generation.
+
+## Windows GNU runtime verification, 2026-11-30
+
+The `llvm-mingw-20260922-ucrt-x86_64` build linked the existing fixture with
+all 44 configured core-C runtime objects. The runtime inputs match protected
+commit `36dab933161a298231cf39b2cc36bd8e38c725ec`. All 20 environment checks
+passed with exit 0. Executable SHA256
+`e1bffd0a33a34b94b112ae485e53652c22a78d62bc9417faf5ddc83c873e0384`.
+
+The failure-path build replaced only the native runtime object with one
+compiled using the existing fault header. It set the runtime's minimum
+Windows SDK version before the force-included header and reused the other
+43 objects. All eight acquisition and cleanup checks passed with exit 0.
+Executable SHA256
+`285ff588413456e080bab3295b6b5e0bb0811810eaf2544b1c9211d9ee5809a7`.
+
+The native Simple empty snapshot probe remains pending. The published
+Windows Phase 3 rc.68 producer, SHA256
+`35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`, admitted
+the diagnostic on source `29178d6bab75124b68f52dd440ce5711c55d5424`. Its MIR
+worker exited with status `0xC0000005` during frontend parsing before claiming
+a module or emitting the probe executable. The bounded compile log has SHA256
+`eab2fe2f08e4f4ca6a16ab595dcf1e5761661215897a2d390a5da942990d1901`.

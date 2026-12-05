@@ -14,7 +14,8 @@ use std.tui.style.*
 use std.tui.widget.{Rect, make_rect, pad_or_truncate}
 use std.tui.widgets.box_widget.{BoxWidget, make_box_widget_with_content, box_render}
 use std.tui.widgets.input.{
-    InputWidget, make_input_widget, input_clear, input_render
+    InputWidget, make_input_widget, input_clear, input_render,
+    input_cursor_screen_col
 }
 
 use app.llm_caret.types.{Message, new_user_message}
@@ -28,7 +29,7 @@ use app.llm_caret.tui_input.{
     step_raw_line_byte, RAW_LINE_SUBMIT, RAW_LINE_EXIT,
     RAW_LINE_PAGE_UP, RAW_LINE_PAGE_DOWN
 }
-use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, production_caret_io}
+use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, READ_BYTE_RESIZE, production_caret_io}
 
 # ============================================================================
 # Module-level session state
@@ -445,6 +446,21 @@ fn visible_window(len: i64, inner_h: i64, scroll_top: i64) -> (i64, i64):
         start = 0
     (start, start + inner_h)
 
+fn _max_scroll_start(len: i64, inner_h: i64) -> i64:
+    val m = len - inner_h
+    if m < 0:
+        return 0
+    m
+
+fn _clamp_scroll_top(len: i64, inner_h: i64):
+    if SCROLL_TOP < 0:
+        return
+    val max_start = _max_scroll_start(len, inner_h)
+    if max_start <= 0:
+        SCROLL_TOP = -1
+    elif SCROLL_TOP > max_start:
+        SCROLL_TOP = max_start
+
 pub fn is_scrolled() -> bool:
     SCROLL_TOP >= 0
 
@@ -453,10 +469,16 @@ pub fn is_scrolled() -> bool:
 # them needs a bounded-wait byte read to disambiguate a bare ESC from a
 # sequence prefix, and terminal_read_byte() has no timeout variant).
 fn scroll_page_up(len: i64, inner_h: i64):
+    val max_start = _max_scroll_start(len, inner_h)
+    if max_start <= 0:
+        SCROLL_TOP = -1
+        return
     var start = SCROLL_TOP
     if start < 0:
         val w = visible_window(len, inner_h, -1)
         start = w.0
+    elif start > max_start:
+        start = max_start
     start = start - inner_h
     if start < 0:
         start = 0
@@ -467,9 +489,10 @@ fn scroll_page_up(len: i64, inner_h: i64):
 fn scroll_page_down(len: i64, inner_h: i64):
     if SCROLL_TOP < 0:
         return
-    var max_start = len - inner_h
-    if max_start < 0:
-        max_start = 0
+    val max_start = _max_scroll_start(len, inner_h)
+    if max_start <= 0:
+        SCROLL_TOP = -1
+        return
     val start = SCROLL_TOP + inner_h
     if start >= max_start:
         SCROLL_TOP = -1
@@ -478,6 +501,7 @@ fn scroll_page_down(len: i64, inner_h: i64):
 
 fn _visible_content(inner_h: i64) -> [StyledLine]:
     val len = TUI_TRANSCRIPT.len()
+    _clamp_scroll_top(len, inner_h)
     val window = visible_window(len, inner_h, SCROLL_TOP)
     val start = window.0
     val end = window.1
@@ -533,12 +557,12 @@ pub fn _draw_frame(ui: ChatTui, io: CaretIo):
     val box = make_box_widget_with_content(ui.title, fg_style(COLOR_CYAN), content)
     val box_area = make_rect(0, 0, cols, box_h)
     val box_lines = box_render(box, box_area)
-    # Synchronized output (DEC 2026): the zero-width markers open on the first
-    # row and close after the last, so a terminal or multiplexer that supports
-    # the mode shows the whole frame at once; others ignore it.
+    # Synchronized output (DEC 2026): hide cursor while painting, open on the
+    # first row, and park/show the cursor on the input box at the end so the
+    # user sees where they are typing without cursor flicker.
     var i = 0
     while i < box_lines.len():
-        val sync_open = if i == 0: "\x1b[?2026h" else: ""
+        val sync_open = if i == 0: "\x1b[?2026h\x1b[?25l" else: ""
         _draw_if_visible(io, size.rows, i, 0, sync_open + render_line(box_lines[i]))
         i = i + 1
     val input_area = make_rect(0, box_h, cols, 1)
@@ -550,7 +574,14 @@ pub fn _draw_frame(ui: ChatTui, io: CaretIo):
     _draw_if_visible(io, size.rows, box_h + 1, 0, hint)
     val status = styled(pad_or_truncate(_status_line(ui, TURN_COUNT, AWAITING_RESPONSE), cols), hint_style)
     _draw_if_visible(io, size.rows, box_h + 2, 0, status)
-    if size.rows > 0:
+    if box_h >= 0 and box_h < size.rows:
+        var cursor_col = input_cursor_screen_col(ui.input, input_area)
+        if cols > 0 and cursor_col >= cols:
+            cursor_col = cols - 1
+        if cursor_col < 0:
+            cursor_col = 0
+        io.draw_at(box_h, cursor_col, "\x1b[?25h\x1b[?2026l")
+    elif size.rows > 0:
         io.draw_at(size.rows - 1, 0, "\x1b[?2026l")
     io.flush()
 
@@ -567,14 +598,17 @@ pub fn _read_line(ui0: ChatTui, io: CaretIo) -> (ChatTui, text, i64):
     var result_text = ""
     var status = 1
     var raw_line = make_raw_line_state(ui.input)
-    var first = true
+    var force_redraw = true
     while not done:
-        # Redraw only once the pending input is consumed: a frame per byte made
-        # a burst (an injected message plus its Enter) queue for seconds.
-        if first or not io.input_pending():
+        # Redraw only once the pending input is consumed (or after a resize):
+        # a frame per byte made a burst queue for seconds.
+        if force_redraw or not io.input_pending():
             _draw_frame(ui, io)
-        first = false
+            force_redraw = false
         val b = io.read_byte()
+        if b == READ_BYTE_RESIZE:
+            force_redraw = true
+            continue
         val next = step_raw_line_byte(raw_line, b)
         raw_line = next.state
         ui = _ui_set_input(ui, raw_line.input)

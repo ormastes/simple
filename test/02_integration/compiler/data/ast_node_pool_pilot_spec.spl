@@ -24,7 +24,10 @@ storage. A `column` attribute must not be `Option<T>` (use `sparse_hash`).
 A RED on the freshness scenario means the committed generated view differs
 from a fresh generation: regenerate it, never hand-edit it.
 """
-# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data/node_tree_storage.md
 # @manual_section: AST node pool pilot
 
 use std.spec.*
@@ -55,7 +58,7 @@ fn binary_schema_with_accessor(accessor: text) -> text:
 
 describe "AST node pool pilot":
     it "returns the same source span through direct, column and sparse-hash storage":
-        # @req REQ-ATTR-25
+        # @req REQ-006
         step("Build two binary expressions in the compiler AST pool")
         val inputs = build_nodes()
         step("Fill the reference column and hash-row stores, and the generated op column, from the same attribute values")
@@ -86,14 +89,14 @@ describe "AST node pool pilot":
             expect(columns.op(i)).to_equal(inputs.ops[i])
             expect(rows.op(node).unwrap()).to_equal(inputs.ops[i])
         expect(op_column.len()).to_equal(2)  # oracle: two nodes were stored
-        expect(left_store.len()).to_equal(2)
+        expect(left_store.len()).to_equal(2)  # oracle: two nodes were stored
         step("Verify overwriting a stored attribute replaces the value without growing the store")
         expect(op_column.set(inputs.nodes[0], 99).is_ok()).to_equal(true)
         left_store.set(inputs.nodes[0], 77)
-        expect(op_column.get(inputs.nodes[0]).unwrap()).to_equal(99)
-        expect(left_store.get(inputs.nodes[0]).unwrap()).to_equal(77)
+        expect(op_column.get(inputs.nodes[0]).unwrap()).to_equal(99)  # oracle: the value just written by op_column.set above
+        expect(left_store.get(inputs.nodes[0]).unwrap()).to_equal(77)  # oracle: the value just written by left_store.set above
         expect(op_column.len()).to_equal(2)  # oracle: overwrite, not a new slot
-        expect(left_store.len()).to_equal(2)
+        expect(left_store.len()).to_equal(2)  # oracle: overwrite, not a new slot
         expect(op_column.get(inputs.nodes[1]).unwrap()).to_equal(inputs.ops[1])  # oracle: the other node is untouched
         step("Verify a missing row, an unset column slot, an absent hash entry and a mismatched column fail instead of reading zero")
         expect("missing_row_err:{rows.op(999999).is_err()}").to_equal("missing_row_err:true")
@@ -103,7 +106,7 @@ describe "AST node pool pilot":
         expect("short_column_err:{binary_expr_columns_v1(inputs.nodes, [201], inputs.lefts, inputs.ops).is_err()}").to_equal("short_column_err:true")
 
     it "keeps a sparse absent entry distinct from an explicitly stored None":
-        # @req REQ-ATTR-26
+        # @req REQ-006
         step("Store a type for one node, an explicit None for another, and nothing for a third")
         var store = BinaryExprInferredTypeStore.create()
         store.set(1, Some("i64"))
@@ -121,7 +124,7 @@ describe "AST node pool pilot":
         expect(store.len()).to_equal(2)  # oracle: still two entries; the first is now an explicit None
 
     it "generates the committed view deterministically from the SPL+SDN schema":
-        # @req REQ-ATTR-25
+        # @req REQ-006
         step("Generate the view twice from the schema file and read the committed module")
         val schema = file_read(NODE_VIEW_SCHEMA_PATH)
         val first = node_view_generate_text(schema, NODE_VIEW_SCHEMA_PATH).unwrap()
@@ -136,7 +139,7 @@ describe "AST node pool pilot":
         expect(first).to_contain("AttrId compiler.ast#")
 
     it "rejects a schema whose accessor map names an undeclared attribute":
-        # @req REQ-ATTR-25
+        # @req REQ-006
         step("Generate from a schema that maps an accessor for an attribute it does not declare")
         val bad = "data_policy:\n    declarations:\n        binary_expr:\n            tree: \"compiler.ast\"\n            view: \"compiler.ast.BinaryExprView\"\n            attributes:\n                left:\n                    type: \"i64\"\n                    required: true\nnode_views:\n    binary_expr:\n        class: \"BinaryExprView\"\n        owner_import: \"compiler.core.ast\"\n        accessors:\n            left: \"expr_get_left\"\n            right: \"expr_get_right\"\n"
         # @capture(exec): generator diagnostic
@@ -151,7 +154,7 @@ describe "AST node pool pilot":
         expect(refused.unwrap_err()).to_contain("must name a function")
 
     it "leaves a semantic-artifact module alone in accessor cleanup":
-        # @req REQ-ATTR-25
+        # @req REQ-006
         step("Run the dummy-accessor cleanup over a generated module and over the same text without the marker")
         val body = "class V:\n    x: i64\n    fn get_x() -> i64:\n        self.x\nfn use_it(v: V) -> i64:\n    v.get_x()\n"
         val marked = "# GENERATED — fixture\n# @semantic_artifact node_tree compiler.ast view V\n# schema_digest 00\n" + body
@@ -171,7 +174,7 @@ describe "AST node pool pilot":
         expect(apply_accessor_fixes(forged, false).0["forged.spl"] == forged["forged.spl"]).to_equal(false)
 
     it "emits the storage mechanism selected by a source tag or an SDN rule for each attribute":
-        # @req REQ-ATTR-25
+        # @req REQ-006
         step("Declare the view in SPL with a class-level tag and per-field tags, and bind the owner accessors and stores in SDN")
         val spl = "@node_tree(\"compiler.ast\")\n@attr_storage(\"direct\")\nclass BinaryExprView:\n    source_span: i64\n    left: i64\n    @attr_storage(\"column\")\n    op: i64\n    @attr_storage(\"sparse_hash\")\n    inferred_type: text?\n"
         val bindings = "node_views:\n    binary_expr:\n        class: \"BinaryExprView\"\n        owner_import: \"compiler.core.ast\"\n        accessors:\n            source_span: \"expr_get_span\"\n            left: \"expr_get_left\"\n            op: \"expr_get_int\"\n        stores:\n            left: \"BinaryExprLeftStore\"\n            op: \"BinaryExprOpColumn\"\n            inferred_type: \"BinaryExprInferredTypeStore\"\n"
@@ -221,3 +224,29 @@ describe "AST node pool pilot":
         step("Verify a declaration source without a @node_tree class is refused")
         val untagged = node_view_generate_with_source_text(bindings, "views.sdn", "class Plain:\n    x: i64\n", "src/compiler/10.frontend/plain.spl")
         expect(untagged.unwrap_err()).to_contain("no @node_tree")
+
+describe "Generated BinaryExprViewBuilder & NotInit/Region integration":
+    it "enforces required pilot attributes via generated NotInitNodeV1 builder":
+        # @req REQ-003
+        step("Begin a builder and check its missing attributes and that early finish and scope exit are refused")
+        var builder = BinaryExprViewBuilder.begin()
+        expect(builder.missing_attrs()).to_equal(["left", "op", "source_span"])
+        expect(builder.check_scope_exit().is_err()).to_equal(true)
+        step("Set the required attributes one by one and finish with node id 7")
+        expect(builder.set_attr("left").unwrap()).to_equal(true)
+        expect(builder.try_finish(7).is_err()).to_equal(true)
+        expect(builder.is_attr_initialized("left")).to_equal(true)
+        expect(builder.set_attr("op").unwrap()).to_equal(true)
+        expect(builder.set_attr("source_span").unwrap()).to_equal(true)
+        val built = builder.try_finish(7).unwrap()
+        expect(built.node).to_equal(7)  # oracle: the node id passed to try_finish
+        expect(builder.check_scope_exit().unwrap()).to_equal(true)
+
+    it "supports discard on abandoned BinaryExprViewBuilder without leaks":
+        # @req REQ-003
+        step("Discard a half-initialized builder and verify it leaks nothing and refuses a later finish")
+        var abandoned = BinaryExprViewBuilder.begin()
+        expect(abandoned.set_attr("op").unwrap()).to_equal(true)
+        expect(abandoned.discard().unwrap()).to_equal(true)
+        expect(abandoned.check_scope_exit().unwrap()).to_equal(true)
+        expect(abandoned.try_finish(8).is_err()).to_equal(true)

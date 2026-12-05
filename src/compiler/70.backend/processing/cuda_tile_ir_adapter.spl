@@ -1,0 +1,135 @@
+"""CUDA Tile IR route adapter from ProcessingTileGemmIr (PL6, text emission only).
+
+Emits structured CUDA Tile IR text for `tile.route.cuda_tile_ir` after PL0
+capability gating (`std.common.processing.backend_provider_admission`).
+Never hardcodes syntax-level backend selection or invokes CUDA drivers.
+"""
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, processing_tile_gemm_validate
+}
+
+pub val CUDA_TILE_IR_PROVIDER_GROUP: text = "tile_cuda_tile_ir"
+
+pub struct CudaTileIrConfig:
+    kernel_name: text
+    target_arch: text
+    input_dtype: text
+    output_dtype: text
+
+# @allow(primitive_api) reason: Plain IR emission summary carrying dimensions and relu flag.
+pub struct CudaTileIrOutput:
+    kernel_name: text
+    ir_text: text
+    target_arch: text
+    required_capabilities: [text]
+    m: i64
+    n: i64
+    k: i64
+    relu: bool
+
+pub fn cuda_tile_ir_default_config(kernel_name: text) -> CudaTileIrConfig:
+    CudaTileIrConfig(
+        kernel_name: kernel_name,
+        target_arch: "sm121",
+        input_dtype: "f16",
+        output_dtype: "f32"
+    )
+
+fn _is_supported_hw(arch: text) -> bool:
+    arch == "" or arch == "sm80" or arch == "sm90" or arch == "sm121"
+
+pub fn cuda_tile_ir_required_capabilities(target_arch: text) -> [text]:
+    var caps: [text] = [
+        "tile.op.gemm",
+        "tile.dtype.f16f32",
+        "tile.layout.row_major",
+        "tile.route.cuda_tile_ir"
+    ]
+    if target_arch != "" and _is_supported_hw(target_arch):
+        caps.push("tile.hw." + target_arch)
+    caps
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cuda_tile_ir_admit_descriptor(
+    d: BackendProviderDescriptor,
+    expected_abi: i64,
+    host_triple: text,
+    target_arch: text
+) -> text:
+    if not _is_supported_hw(target_arch):
+        return "SPL-PROVIDER-ABI-001: backend-admission: unknown-capability: " + CUDA_TILE_IR_PROVIDER_GROUP + ": tile.hw." + target_arch
+    if d.group != CUDA_TILE_IR_PROVIDER_GROUP:
+        return "SPL-PROVIDER-ABI-001: provider-not-selected: " + CUDA_TILE_IR_PROVIDER_GROUP + ": descriptor group " + d.group
+    admit_backend_provider_abi(d, expected_abi, host_triple, cuda_tile_ir_required_capabilities(target_arch))
+
+fn _is_compact_row_major(ir: ProcessingTileGemmIr) -> bool:
+    if ir.left.offset != 0 or ir.right.offset != 0:
+        return false
+    if ir.left.column_stride != 1 or ir.right.column_stride != 1:
+        return false
+    if ir.left.row_stride != ir.left.cols or ir.right.row_stride != ir.right.cols:
+        return false
+    true
+
+pub fn cuda_tile_ir_emit_gemm(ir: ProcessingTileGemmIr, cfg: CudaTileIrConfig) -> Result<CudaTileIrOutput, text>:
+    """Validate `ProcessingTileGemmIr` and emit deterministic CUDA Tile IR text."""
+    val checked = processing_tile_gemm_validate(ir)
+    if not checked.valid:
+        return Err("cuda-tile-ir: " + checked.reason)
+    if cfg.kernel_name.trim() == "":
+        return Err("cuda-tile-ir: empty-kernel-name")
+    if cfg.input_dtype != "f16" or cfg.output_dtype != "f32":
+        return Err("cuda-tile-ir: unsupported-dtype: " + cfg.input_dtype + "->" + cfg.output_dtype)
+    if not _is_supported_hw(cfg.target_arch):
+        return Err("cuda-tile-ir: unsupported-hw: " + cfg.target_arch)
+    if not _is_compact_row_major(ir):
+        return Err("cuda-tile-ir: unsupported-noncompact-layout")
+
+    val m = ir.left.rows
+    val k = ir.left.cols
+    val n = ir.right.cols
+    val hw_attr = if cfg.target_arch != "": cfg.target_arch else: "portable"
+    var lines: [text] = [
+        "cuda_tile.module @" + cfg.kernel_name + " target(\"" + hw_attr + "\") {{",
+        "  cuda_tile.entry @" + cfg.kernel_name + "(%left: !tile.view<" + m.to_string() + "x" + k.to_string() + "xf16, row_major>, %right: !tile.view<" + k.to_string() + "x" + n.to_string() + "xf16, row_major>, %out: !tile.view<" + m.to_string() + "x" + n.to_string() + "xf32, row_major>) {{",
+        "    %tile_a = cuda_tile.load_view %left tile(" + ir.tile_rows.to_string() + ", " + ir.inner_step.to_string() + ") : !tile.loaded<f16>",
+        "    %tile_b = cuda_tile.load_view %right tile(" + ir.inner_step.to_string() + ", " + ir.tile_cols.to_string() + ") : !tile.loaded<f16>",
+        "    %acc0 = cuda_tile.zero_fragment<" + ir.tile_rows.to_string() + "x" + ir.tile_cols.to_string() + "xf32>",
+        "    %acc1 = cuda_tile.mma_f16_f32 %tile_a, %tile_b, %acc0 : !tile.fragment<f32>"
+    ]
+    if ir.relu:
+        lines.push("    %acc2 = cuda_tile.relu %acc1 : !tile.fragment<f32>")
+        lines.push("    cuda_tile.store_view %acc2, %out : !tile.view<" + m.to_string() + "x" + n.to_string() + "xf32, row_major>")
+    else:
+        lines.push("    cuda_tile.store_view %acc1, %out : !tile.view<" + m.to_string() + "x" + n.to_string() + "xf32, row_major>")
+    lines.push("  }}")
+    lines.push("}}")
+
+    Ok(CudaTileIrOutput(
+        kernel_name: cfg.kernel_name,
+        ir_text: lines.join("\n") + "\n",
+        target_arch: cfg.target_arch,
+        required_capabilities: cuda_tile_ir_required_capabilities(cfg.target_arch),
+        m: m,
+        n: n,
+        k: k,
+        relu: ir.relu
+    ))
+
+# @allow(primitive_api) reason: `expected_abi` matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn cuda_tile_ir_emit_admitted(
+    ir: ProcessingTileGemmIr,
+    cfg: CudaTileIrConfig,
+    d: BackendProviderDescriptor,
+    expected_abi: i64,
+    host_triple: text
+) -> Result<CudaTileIrOutput, text>:
+    """Fail-closed PL0 admission followed by CUDA Tile IR emission."""
+    val refusal = cuda_tile_ir_admit_descriptor(d, expected_abi, host_triple, cfg.target_arch)
+    if refusal != "":
+        return Err(refusal)
+    cuda_tile_ir_emit_gemm(ir, cfg)

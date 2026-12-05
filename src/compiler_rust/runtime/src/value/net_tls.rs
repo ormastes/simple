@@ -229,6 +229,99 @@ fn tls_client_connect_impl_with_timeout(
             return -1;
         }
     };
+    register_tls_client_and_handshake(conn, tcp_stream, timeout)
+}
+
+/// New client session for `sni_name` under `config`, or None with a diagnostic.
+fn tls_client_session(
+    config: std::sync::Arc<rustls::ClientConfig>,
+    sni_name: &str,
+) -> Option<rustls::ClientConnection> {
+    let server_name = match rustls::pki_types::ServerName::try_from(sni_name.to_string()) {
+        Ok(sn) => sn,
+        Err(e) => {
+            eprintln!("rt_tls_client_upgrade_tcp: invalid server name '{}': {}", sni_name, e);
+            return None;
+        }
+    };
+    match rustls::ClientConnection::new(config, server_name) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("rt_tls_client_upgrade_tcp: ClientConnection::new: {}", e);
+            None
+        }
+    }
+}
+
+/// STARTTLS client upgrade for a stream owned outside the runtime socket
+/// registry (the interpreter keeps its own TCP handle table). Runs the
+/// handshake eagerly, like `rt_tls_client_connect`. Returns the client
+/// connection handle, or -1 (dropping `stream`) on failure.
+pub fn tls_client_upgrade_stream(stream: std::net::TcpStream, sni_name: &str) -> i64 {
+    match platform_tls_client_config() {
+        Ok(config) => tls_client_upgrade_stream_with(config, stream, sni_name),
+        Err(error) => {
+            eprintln!("rt_tls_client_upgrade_tcp: {error}");
+            -1
+        }
+    }
+}
+
+fn tls_client_upgrade_stream_with(
+    config: std::sync::Arc<rustls::ClientConfig>,
+    stream: std::net::TcpStream,
+    sni_name: &str,
+) -> i64 {
+    match tls_client_session(config, sni_name) {
+        Some(conn) => register_tls_client_and_handshake(conn, stream, TLS_CLIENT_IO_TIMEOUT),
+        None => -1,
+    }
+}
+
+/// Registry-handle upgrade under an explicit trust config; the TCP handle is
+/// consumed only on success.
+fn tls_client_upgrade_registered(
+    tcp_handle: i64,
+    sni_name: &str,
+    config: Option<std::sync::Arc<rustls::ClientConfig>>,
+) -> i64 {
+    let stream = {
+        let registry = SOCKET_REGISTRY.lock().unwrap();
+        match registry.get(&tcp_handle) {
+            Some(SocketEntry::TcpStream(stream)) => match stream.try_clone() {
+                Ok(clone) => clone,
+                Err(_) => return -1,
+            },
+            _ => return -1,
+        }
+    };
+    let conn = match config {
+        Some(config) => tls_client_upgrade_stream_with(config, stream, sni_name),
+        None => tls_client_upgrade_stream(stream, sni_name),
+    };
+    if conn >= 0 {
+        SOCKET_REGISTRY.lock().unwrap().remove(&tcp_handle);
+    }
+    conn
+}
+
+/// Wrap an already-connected plaintext TCP stream (`rt_io_tcp_connect*` handle)
+/// in a TLS client session after a STARTTLS exchange. On success the TCP handle
+/// is consumed and the result is a handle for `rt_tls_client_*`. Returns -1,
+/// leaving the TCP handle open and caller-owned, when the handle is not an open
+/// TCP stream or the handshake fails.
+#[no_mangle]
+pub extern "C" fn rt_tls_client_upgrade_tcp(tcp_handle: i64, server_name: crate::value::RuntimeValue) -> i64 {
+    let Some((s_ptr, s_len)) = runtime_text_ptr_len(server_name) else { return -1; };
+    let sni_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s_ptr as *const u8, s_len as usize)) };
+    tls_client_upgrade_registered(tcp_handle, sni_str, None)
+}
+
+fn register_tls_client_and_handshake(
+    conn: rustls::ClientConnection,
+    tcp_stream: std::net::TcpStream,
+    timeout: std::time::Duration,
+) -> i64 {
     let handle = next_rustls_conn_handle();
     TLS_CLIENT_CONNS.lock().unwrap().insert(
         handle,
@@ -695,7 +788,14 @@ pub extern "C" fn rt_tls_server_upgrade_tcp(server: i64, tcp_handle: i64) -> i64
     let stream = {
         let mut registry = SOCKET_REGISTRY.lock().unwrap();
         match registry.remove(&tcp_handle) {
-            Some(SocketEntry::TcpStream(stream)) => stream,
+            // Unshared means no other thread is mid-operation on this stream.
+            Some(SocketEntry::TcpStream(shared)) => match Arc::try_unwrap(shared) {
+                Ok(stream) => stream,
+                Err(shared) => {
+                    registry.insert(tcp_handle, SocketEntry::TcpStream(shared));
+                    return -1;
+                }
+            },
             Some(other) => {
                 registry.insert(tcp_handle, other);
                 return -1;
@@ -1076,6 +1176,99 @@ mod server_upgrade_tests {
         assert!(rt_tls_server_close_connection(implicit));
         assert!(rt_tls_server_close_connection(conn));
         assert!(rt_tls_server_shutdown(server));
+        assert!(rt_io_tcp_close(listener));
+    }
+
+    /// Accept one plain connection on a std listener, run the SMTP-style
+    /// STARTTLS exchange, upgrade server-side, read one message and answer it.
+    fn starttls_echo_server(server: i64, listener: TcpListener) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            let mut command = [0u8; 10];
+            stream.read_exact(&mut command).unwrap();
+            assert_eq!(&command, b"STARTTLS\r\n");
+            stream.write_all(b"220 go\r\n").unwrap();
+            let conn = super::tls_server_upgrade_stream(server, stream);
+            assert!(conn > 0);
+            let got = text_out(rt_tls_server_read_checked(conn, 64));
+            assert_eq!(rt_tls_server_write(conn, text(&format!("pong:{got}"))), 9);
+            assert!(rt_tls_server_close_connection(conn));
+            got
+        })
+    }
+
+    #[test]
+    fn client_starttls_upgrade_wraps_the_registered_plain_stream() {
+        let server = identity_server(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let echo = starttls_echo_server(server, listener);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut greeting = [0u8; 11];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"220 ready\r\n");
+        stream.write_all(b"STARTTLS\r\n").unwrap();
+        let mut go_ahead = [0u8; 8];
+        stream.read_exact(&mut go_ahead).unwrap();
+        assert_eq!(&go_ahead, b"220 go\r\n");
+        let plain = super::register_tcp_stream(stream);
+
+        let conn = super::tls_client_upgrade_registered(plain, "localhost", Some(fixture_ca_client_config()));
+        assert!(conn > 0, "client upgrade must yield a TLS connection handle");
+        assert!(!rt_io_tcp_close(plain), "the plaintext handle is consumed by the upgrade");
+        assert_eq!(super::rt_tls_client_write(conn, text("ping")), 4);
+        assert_eq!(text_out(super::rt_tls_client_read_checked(conn, 64)), "pong:ping");
+        assert_eq!(echo.join().unwrap(), "ping");
+        assert!(super::rt_tls_client_close(conn));
+        assert!(rt_tls_server_shutdown(server));
+    }
+
+    #[test]
+    fn failed_client_upgrade_returns_minus_one_and_keeps_the_plain_stream() {
+        assert_eq!(super::rt_tls_client_upgrade_tcp(-1, text("localhost")), -1);
+        let (listener, addr) = plain_listener();
+        assert_eq!(super::rt_tls_client_upgrade_tcp(listener, text("localhost")), -1, "a listener is not a stream");
+        let peer = TcpStream::connect(addr).unwrap();
+        let plain = rt_io_tcp_accept(listener);
+        assert!(plain > 0);
+        drop(peer); // the peer never speaks TLS: the handshake hits EOF
+        assert_eq!(
+            super::tls_client_upgrade_registered(plain, "localhost", Some(fixture_ca_client_config())),
+            -1
+        );
+        assert!(rt_io_tcp_close(plain), "a failed upgrade leaves the plaintext stream open and caller-owned");
+        assert!(rt_io_tcp_close(listener));
+    }
+
+    fn wait_for_probe(handle: i64, want: i64) -> i64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = super::rt_io_tcp_probe_peer(handle);
+            if got == want || std::time::Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn tcp_peer_probe_reports_alive_pending_closed_without_consuming() {
+        assert_eq!(super::rt_io_tcp_probe_peer(-1), 3, "unknown handle is Unsupported");
+        let (listener, addr) = plain_listener();
+        assert_eq!(super::rt_io_tcp_probe_peer(listener), 3, "a listener is not a stream");
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let plain = rt_io_tcp_accept(listener);
+        assert!(plain > 0);
+        assert_eq!(super::rt_io_tcp_probe_peer(plain), 0, "idle open peer is Alive");
+        peer.write_all(b"x\n").unwrap();
+        assert_eq!(wait_for_probe(plain, 2), 2, "unread bytes are DataPending");
+        assert_eq!(super::rt_io_tcp_probe_peer(plain), 2, "probing again: the bytes were not consumed");
+        assert_eq!(text_out(rt_io_tcp_read_line(plain)), "x\n", "the probed bytes are still readable");
+        drop(peer);
+        assert_eq!(wait_for_probe(plain, 1), 1, "peer EOF is Closed");
+        assert!(rt_io_tcp_close(plain));
         assert!(rt_io_tcp_close(listener));
     }
 }

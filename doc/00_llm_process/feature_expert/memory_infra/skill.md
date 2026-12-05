@@ -54,7 +54,7 @@ foundation: CowEnv dirty-tracking, byte-level heap counters — see
 | Env | Layer | Default | Status |
 |---|---|---|---|
 | `SIMPLE_MEM_ATTR=1` | M1 attribution | off | Landed (b44b07cd2869); +36.6% measured overhead on alloc-heavy probe, target <15%, OPEN for sharding |
-| `SIMPLE_MEM_HARDEN=1` | M2 quarantine+poison (hosted); also gates GC-sweep poison | off | Landed hosted path (0917eee9b93d); GC-sweep poison not applicable — GC tier is vestigial (see Known limits) |
+| `SIMPLE_MEM_HARDEN=1` | M2 quarantine+poison (hosted); also gates GC-sweep poison | off | Landed hosted path (0917eee9b93d); GC-sweep poison not applicable — GC tier is vestigial (see Known limits). A second free of a still-quarantined block prints `SIMPLE_MEM_HARDEN: double free of block <addr>` and exits **86** (C `runtime_memory.c` = JIT lane, Rust `memory.rs` = interpreter; todo 704). C `rt_free`/`rt_realloc` also exit 86 on an untracked or foreign pointer instead of reading a bogus header at `ptr-8`. Not caught: a double free after ring eviction (todo 698) |
 | `SIMPLE_MEM_GUARD_RATE=N` | M2 sampled guard pages (hosted) | disabled (unset) | Landed hosted path (0917eee9b93d); native C `rt_alloc` (`runtime_memory.c`) mirror not yet ported |
 | `SIMPLE_AST_GEN_CHECK=1` | L6 arena generation diagnostic | off | Landed (stage-4 L6), diagnosis-only |
 | `SIMPLE_GEN_ARENA_CHECK=1` | M6 stdlib `GenArena<T>` diagnostic | off | Landed (0917eee9b93d) |
@@ -237,3 +237,60 @@ immediates. Object bytes from the unmodified binary also vary with process
 state: 43/84 changed when one diagnostic env var was added.
 What remains is runtime registry side tables, `mir_verify` scratch and backend
 session byte copies.
+
+## String temporaries in the pure-Simple twin (2026-12-01)
+
+Self-hosted native builds now free consumed concat temporaries (see
+`layer_expert/mir_lowering/skill.md`, 2026-12-01 entry). Measured on
+Stage 2 (aarch64, LLVM): `"k{i}_v"` x200k peak RSS 45.9 MB -> 14.6 MB;
+`terminal_ansi_throughput` 8.0 MB -> 2.2 MB. Outputs did not change.
+The rest of the probe's memory is probably named locals that are never
+released.
+
+## Dropped returned structs and Result/Option wrappers (seed, 2026-12-02)
+
+The seed frees the outer block of a returned struct, and the box plus outer
+payload block of a returned `Result<Struct, E>`/`Option<Struct>`, when the
+caller drops it (`compiler/src/mir/lower/returned_struct_free.rs`). Trap: an
+enum box is NOT private even when the callee builds it fresh. `rt_enum_new`
+interns by payload (first 4096 keys), shares unit-payload singletons, and
+registers every box. Never `rt_free` an enum box; use the fail-closed
+`rt_enum_release_fresh` (C + Rust twin), which refuses shared or scoped boxes.
+`descriptor_stat_snapshot_v1` went from 299 to 149 B/call. Record:
+`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries; RSS steps (seed, 2026-12-03)
+
+`f(g(x))` with `g` fresh and `f` taking its site-J entry copy: the caller
+frees the temporary after the call (`compute_entry_copy_params`,
+`release_struct_arg_temps`). `relay(make(i))` x2M: live blocks 6.0M -> 2.0M,
+577 -> 145 MB. Trap when measuring: native RSS is dominated by the `rt_alloc`
+registries (x2 growth at 0.7 load), so it is a STEP function of live blocks
+(steps near 2.9M / 5.9M / 11.7M). A correct free can leave RSS unchanged and
+an unrelated one can halve it. Count live blocks with a malloc-interposing
+shim and sweep the loop count before reading an RSS pair. Record: the
+"Fresh call argument temporary" section of
+`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## In-place literals, lent entry copies, heap-`Err` results (seed, 2026-12-03)
+
+Three per-call leaks closed in the seed: an inline struct-literal field is
+built in place (no site-F copy, no leaked source block); a by-value struct
+parameter passed only to copying parameters is freed on exit, with its
+deep-copied inner blocks when every other mention is a scalar read; and
+`Result<S, text>` results are released, the payload free gated on the `Ok`
+variant. 2M-iteration probes: `make(i)` 2.0M live blocks -> 10 (145 -> 1 MB),
+`drop_relay(make(i))` 6.0M -> 10 (577 -> 1 MB), text-`Err` `make_ok(i)` 8.0M
+-> 20 (702 -> 1 MB). Still leaking: a named literal local bound in a loop, an
+`Err` payload nobody else holds, blocks below the first inner level. Record:
+"Inline literal built in place", "Entry copy lent to a copying parameter" and
+"Heap `Err` payload" in
+`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+Seed, 2026-12-04: a callee's `var x = m` of a by-value struct parameter frees
+both the entry copy (#14205) and `x` (a confirmed `AggregateCopy` Let joins the
+literal-local release, `StructReturnReleases::bind_locals`), and a parameter
+whose only bare mention is that binding is a lendable entry-copy parameter, so
+the caller's literal is freed too: `l_copy` 8.0M live blocks -> 10 (577 -> 1
+MB). Trap: a lambda in the frame keeps everything (0 frees). Twin not ported.
+Record: "Bound local freed, literal lent to a bound-then-dead parameter".

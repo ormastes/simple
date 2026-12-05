@@ -51,6 +51,28 @@ and [`bootstrap_options.md`](../../../07_guide/tooling/bootstrap_options.md):
    `check-bootstrap-path-matrix-all.shs` across Unix/Windows/SimpleOS using extensible
    `PATH_ACTION|...|status=ALIVE` superset records without running actual compilation.
 
+### 2026-11-29 Owner Target Architecture (Landed Baseline & Rollout Tiers)
+
+**Landed baseline (`work/macos-spy-dynlib-unified-shs-ci-20261129`) & continuity rule:** `scripts/bootstrap/build-phase3-phase4.shs` (`#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner), thin `.sh`/`.bat` forwarding wrappers sealed in `config/check/bootstrap_protected_scripts.sdn`, CI user-permission guard `scripts/check/check-protected-bootstrap-user-permission.shs` (`.github/workflows/{required-gates,bootstrap-scripts-contract}.yml` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`), and full macOS spy + `.dylib`. **Continuity:** any already-running bootstrap (e.g., active `mac_rc` Stage-4 build) finishes undisturbed first; Tier 1 changes apply when each platform begins its **next new bootstrap**.
+
+1. **Unified `.shs` Cross-Platform Entrypoint (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - One portable POSIX `#!/bin/sh` (`set -eu`) `.shs` script across **Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`)**; `--path-check --phase=all` emits `actions=17` (non-Darwin) / `actions=19` (Darwin).
+2. **Phase 3 (`P3a -> P3b`) — `one-binary` Default + Spy-vs-Plain Debug (`G-P3-HOST-SPY`):**
+   - `LINK_MODE` defaults to `one-binary` (`libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins` backends). Builds in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) on spy-capable hosts (`darwin-{aarch64,x86_64}`, `linux-{x86_64,aarch64}-gnu`, `windows-x86_64`), and **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) on platforms without spy yet.
+3. **Phase 4a (`P4a`, FIRST in Phase 4, blocks `P4b`, `G-P4A-DYN-SPY-SANITY`):**
+   - Runs `cli-debug-xray` -> `dynlib-backends-debug` -> `dynlib-backends-sanity` with `--xray` when spy-capable else plain debug (`--profile=dev --debug --no-strip`); any mandatory failure blocks `P4b`.
+4. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):**
+   - Runs `cli-release` -> `dynlib-backends-release` -> Stage-5 essentials (`--profile=prod --release --strip`, zero `--xray`).
+5. **Shipped macOS & Priority Tiers:**
+   - **Shipped (macOS):** `DarwinLlvmFlagGuardCandidate`, `driver_xray_policy.spl` admission, `driver_xray_llvm_link.spl` + `driver_aot_native_output.spl` shared `.dylib` `--xray` linking, `xray_llvm_runtime_darwin.c` append-only segmented slot table + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1`, `XrayDarwinFlagLeafV1`, `XrayBackendV1.darwin*`.
+   - **Tier 1 (next new bootstrap):** (1) Linux `x86_64`/`aarch64` `gnu` `dynlib` plugins + `dl_iterate_phdr` DSO spy; (2) Windows `aarch64` `gnu` + `x86_64` `gnu` (plain debug on `windows-aarch64` until ARM64 spy); (3) SimpleOS complete `P3 -> P4` using **SMF role-2 `dynload`** (`simpleos_smf_dynload.spl`, `loader_api.spl` `loader_dynopen_smf_library_bytes_for_arch`, `dynsmf_session.spl`, `dynsmf_component_bridge.spl`, `smf_enums.spl`) in plain debug until `bm_spy_emitter` lowering lands.
+   - **Tier 2 (deferred after Tier 1):** Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD`), `linux-riscv64` in plain debug (`--profile=dev --debug --no-strip`).
+6. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§§9–10)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
 ## Host-config bootstrap settings (2026-11-22)
 
 Host tuning (reserve, Stage 3 tree RSS cap, Stage 3 direct threads, Stage 3
@@ -1037,3 +1059,30 @@ integ25 Stage 2 -> Stage 3 (go-to-end) failed HIR on
 class statically. Details: [lib](../lib/skill.md) § "`std.io_runtime` facade
 imports" and
 `doc/08_tracking/bug/io_runtime_facade_unexported_import_hir_unresolved_2026-11-22.md`.
+
+## Seed LLVM mangler: text builtin methods vs closure-wide free functions (2026-11-28)
+
+- `s.byte_len()` on a text reaches `mangle.rs` as `MethodCallStatic`
+  `str.byte_len`. The text-UFCS arm of `resolve_method_call_static` bound it to
+  the lone free `byte_len` in the closure-wide suffix index, imported or not;
+  `is_text_builtin_method_call` now keeps `byte_len` / `char_count` method calls
+  out of every closure-wide arm. Free calls (`MirInst::Call`) still bind
+  closure-wide by design (split-part facades have no use/import entry).
+- Reproduce on `--backend llvm` only: Cranelift and the JIT do not run
+  `mangle.rs`. A seed without `--features llvm` cannot show this class at all.
+- Cranelift has its own half in `codegen/instr/closures_structs.rs`: a bare
+  (untyped-receiver) `byte_len` / `char_count` takes the text builtin unless
+  the calling module defines or imports one.
+- The script lane (`simple main.spl`) is one flattened unit with no use map;
+  scope there comes from the flattener's owner tags and import markers
+  (`Lowerer::flatten_free_fn_out_of_scope`), applied in HIR method lowering.
+- "In the use map" is wider than "named in a `use`": `collect_use_imports`
+  also inserts bare names with several project candidates that the imported
+  module owns (not `byte_len` / `char_count` since 2026-11-28).
+- A copied seed binary stops linking Cranelift probes once the worktree it was
+  built from is deleted (`refusing to weak-stub core enum runtime symbols`);
+  measure baselines before removing the worktree.
+- A small reproducer needs the Rust handler and a runtime archive:
+  `SIMPLE_NATIVE_BUILD_RUST=1 <seed> native-build --source src --entry
+  src/main.spl --backend llvm --runtime-path <dir with libsimple_runtime.a>`.
+- Bug: `doc/08_tracking/bug/seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28.md`.

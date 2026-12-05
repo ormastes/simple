@@ -3,16 +3,54 @@
 Shared by every cache writer that lives outside the CAS store (HIR, warm
 artifacts, runtime objects): measure a directory and sweep its oldest files
 (by mtime, then path) down to a target. Files under `.by-source/` (per-source
-indexes) and `*.tmp` (in-flight publishes) are never counted or removed.
+indexes) and `*.tmp` / `*.tmp.*` (in-flight publishes) are never counted or removed.
+
+A sweep never removes an entry written or used since the running build started
+(`SPL_CACHE_BUILD_EPOCH_SECS`, latched by the top-level build and inherited
+by its workers). A build whose output exceeds the cap otherwise sweeps its own
+oldest entries to store its newest, and a relaunch, which asks for entries in
+the same order, then hits nothing.
 """
 
 use std.nogc_sync_mut.io_runtime.{dir_walk, dir_exists, file_size_signed, file_delete, env_get_opt,
-    file_exists, file_write, dir_create, dir_remove, dir_list_or_empty}
+    file_exists, file_write, dir_create, dir_remove, dir_list_or_empty, env_set_process}
 use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
 use std.nogc_sync_mut.io.file_ops.{file_modified_time}
 
 pub val DISK_BOUND_STALE_TMP_AGE_SECS: i64 = 3600
 pub val DISK_BOUND_STALE_CANDIDATE_AGE_SECS: i64 = 86400
+# Deliberately not a SIMPLE_* name: the native build environment fingerprint
+# folds every present SIMPLE_* key and value into cache scope identity
+# (native_build_environment_snapshot_fingerprint_v1), and this value differs
+# on every launch.
+pub val DISK_BOUND_BUILD_EPOCH_ENV: text = "SPL_CACHE_BUILD_EPOCH_SECS"
+pub val DISK_BOUND_BUILD_EPOCH_MAX_AGE_SECS: i64 = 259200
+
+# Unix second the running build started, or 0 outside a build (nothing is
+# protected then, the sweep is plain oldest-first).
+# reason: unix-second build start, matching disk_bound_dir_is_idle
+@allow(primitive_api)
+pub fn disk_bound_build_epoch_secs() -> i64:
+    val parsed = (env_get_opt(DISK_BOUND_BUILD_EPOCH_ENV) ?? "").trim().to_i64() ?? 0
+    if parsed <= 0:
+        return 0
+    # A value from the future or older than any build (a shell that exported
+    # it, a long-lived parent) would protect every entry forever.
+    val now_secs = time_now_seconds()
+    if parsed > now_secs or now_secs - parsed > DISK_BOUND_BUILD_EPOCH_MAX_AGE_SECS:
+        return 0
+    parsed
+
+# Called once by the top-level build. A process that inherited an epoch keeps
+# it, so every worker of one build protects the same entries.
+# reason: unix-second build start, matching disk_bound_build_epoch_secs
+@allow(primitive_api)
+pub fn disk_bound_build_epoch_latch() -> i64:
+    val inherited = disk_bound_build_epoch_secs()
+    if inherited > 0:
+        return inherited
+    val now_secs = time_now_seconds()
+    if env_set_process(DISK_BOUND_BUILD_EPOCH_ENV, "{now_secs}"): now_secs else: 0
 
 fn _disk_bound_basename(path: text) -> text:
     val canonical = path.replace("\\", "/")
@@ -72,6 +110,12 @@ fn _disk_bound_is_coordination_rel(rel: text) -> bool:
         i = i + 1
     false
 
+# Matches legacy `*.tmp` and `rt_file_atomic_write` / staging `*.tmp.<pid>.<seq>` or `*.tmp.<suffix>`.
+# reason: filename predicate matching disk_bound_keyed_hex_name_v1
+@allow(primitive_api)
+pub fn disk_bound_is_tmp_name_v1(name: text) -> bool:
+    name.ends_with(".tmp") or (name.contains(".tmp.") and not name.ends_with("."))
+
 fn _disk_bound_is_entry(dir: text, path: text) -> bool:
     val rel = _disk_bound_rel_path(dir, path)
     val name = _disk_bound_basename(rel)
@@ -79,7 +123,7 @@ fn _disk_bound_is_entry(dir: text, path: text) -> bool:
     # queue-*/mir-queue-*/closure-request-* and *.peak_kib/mir-run-latest
     # belong to active shard coordination with their own retention windows.
     not _disk_bound_is_coordination_rel(rel) and
-        not name.ends_with(".tmp") and
+        not disk_bound_is_tmp_name_v1(name) and
         not name.ends_with(".peak_kib") and
         name != "mir-run-latest" and
         not (name.starts_with("candidate-") and name.ends_with(".receipt"))
@@ -103,7 +147,7 @@ fn _disk_bound_maybe_reap_orphan_file(dir: text, path: text, now_secs: i64,
     if _disk_bound_is_coordination_rel(rel) or dir_exists(path):
         return false
     val name = _disk_bound_basename(rel)
-    val is_tmp = name.ends_with(".tmp")
+    val is_tmp = disk_bound_is_tmp_name_v1(name)
     val is_cand = name.starts_with("candidate-") and name.ends_with(".receipt")
     if not is_tmp and not is_cand:
         return false
@@ -118,7 +162,7 @@ fn _disk_bound_maybe_reap_orphan_file(dir: text, path: text, now_secs: i64,
         return true
     false
 
-# Reap dangling `.used/*` markers and stale crashed-worker `*.tmp` / `candidate-*.receipt`
+# Reap dangling `.used/*` markers and stale crashed-worker `*.tmp` / `*.tmp.*` / `candidate-*.receipt`
 # files older than the configured grace ages. Returns the number of orphans removed.
 # reason: directory path, unix-second timestamp, and age thresholds match disk_bound_keep_newest_dirs
 @allow(primitive_api)
@@ -167,7 +211,7 @@ pub fn disk_bound_dir_bytes(dir: text) -> i64:
                 total = total + size
     total
 
-fn _disk_bound_sweep_at(dir: text, target_bytes: i64, now_secs: i64) -> i64:
+fn _disk_bound_sweep_at(dir: text, target_bytes: i64, now_secs: i64, protect_since_secs: i64 = 0) -> i64:
     if not dir_exists(dir):
         return 0
     var rows: [text] = []
@@ -184,7 +228,9 @@ fn _disk_bound_sweep_at(dir: text, target_bytes: i64, now_secs: i64) -> i64:
                 val written = file_modified_time(path)
                 val last = if used > written: used else: written
                 val stamp = if written <= 0: "9999999999999" else: "{last * 2 + (if used > 0: 1 else: 0)}"
-                rows.push(_disk_bound_pad13(stamp) + "|{size}|" + path)
+                # Written or used by the running build: counted, never a victim.
+                if protect_since_secs <= 0 or last < protect_since_secs:
+                    rows.push(_disk_bound_pad13(stamp) + "|{size}|" + path)
                 total = total + size
         else:
             val _reaped = _disk_bound_maybe_reap_orphan_file(
@@ -211,12 +257,54 @@ fn _disk_bound_sweep_at(dir: text, target_bytes: i64, now_secs: i64) -> i64:
 # target_bytes. Returns the number of files removed. One sort, then delete
 # in (mtime, path) order.
 pub fn disk_bound_sweep(dir: text, target_bytes: i64) -> i64:
-    _disk_bound_sweep_at(dir, target_bytes, time_now_seconds())
+    _disk_bound_sweep_at(dir, target_bytes, time_now_seconds(), disk_bound_build_epoch_secs())
 
-# Cap from env_name (bytes) or fallback.
+# Parse a non-negative byte cap from text, supporting plain integer bytes or
+# case-insensitive binary unit suffixes (B, K/KB/KiB, M/MB/MiB, G/GB/GiB,
+# T/TB/TiB). Returns -1 on empty, negative, malformed, unknown-suffix, or
+# overflowing input so callers fail closed to their fallback.
+# reason: byte-cap parser returns a signed byte count or -1 sentinel matching disk_bound_cap_bytes
+@allow(primitive_api)
+pub fn disk_bound_parse_byte_cap_v1(raw: text) -> i64:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0:
+        return -1
+    var idx: i64 = 0
+    var value: i64 = 0
+    val max_i64: i64 = 9223372036854775807
+    while idx < n:
+        val b = trimmed.byte_at(idx)
+        if b < 48 or b > 57:
+            break
+        val digit: i64 = b - 48
+        if value > (max_i64 - digit) / 10:
+            return -1
+        value = value * 10 + digit
+        idx = idx + 1
+    if idx == 0:
+        return -1
+    val suffix = trimmed.substring(idx).trim().lower()
+    val mult: i64 = if suffix == "" or suffix == "b":
+        1
+    elif suffix == "k" or suffix == "kb" or suffix == "kib":
+        1024
+    elif suffix == "m" or suffix == "mb" or suffix == "mib":
+        1048576
+    elif suffix == "g" or suffix == "gb" or suffix == "gib":
+        1073741824
+    elif suffix == "t" or suffix == "tb" or suffix == "tib":
+        1099511627776
+    else:
+        return -1
+    if mult > 1 and value > max_i64 / mult:
+        return -1
+    value * mult
+
+# Cap from env_name (bytes, optionally with K/M/G/T suffix) or fallback.
 pub fn disk_bound_cap_bytes(env_name: text, fallback: i64) -> i64:
     val raw = (env_get_opt(env_name) ?? "").trim()
-    val parsed = if raw == "": 0 else: raw.to_i64() ?? 0
+    val parsed = if raw == "": -1 else: disk_bound_parse_byte_cap_v1(raw)
     if parsed > 0: parsed else: fallback
 
 # After a publish: if dir is over cap, sweep it to 75% of cap. Returns files
@@ -229,7 +317,7 @@ pub fn disk_bound_enforce(dir: text, cap: i64) -> i64:
         DISK_BOUND_STALE_TMP_AGE_SECS, DISK_BOUND_STALE_CANDIDATE_AGE_SECS)
     if total <= cap:
         return 0
-    _disk_bound_sweep_at(dir, cap * 3 / 4, now_secs)
+    _disk_bound_sweep_at(dir, cap * 3 / 4, now_secs, disk_bound_build_epoch_secs())
 
 # True when a keyed directory last used at `used` (unix seconds) is outside
 # the min_age_s protection window at `now` and may be removed. min_age_s <= 0

@@ -1,0 +1,359 @@
+#![allow(primitive_api)] # Browser bridge APIs expose URL strings, display flags, and file paths
+# Pure-Simple browser launch planning, safe URL checks, isolated browser
+# profiles, RemoteUserRelay OSC 8 formatting, SimpleWebBrowser slot, and
+# POSIX $BROWSER capture hook generation for multi-subscription CLI login.
+
+use std.common.contracts.provider_cli.subscription_profile_v1.{LoginBrowserBackendV1}
+use std.nogc_sync_mut.desktop.shell_open.{is_safe_open_url, open_url, open_url_command_for_platform}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_list}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.io_runtime.{platform_name}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{file_exists, file_write}
+use app.io.process_ops.{process_spawn_async}
+
+pub struct BrowserLaunchResultV1:
+    launched: bool = false
+    backend_used: LoginBrowserBackendV1 = LoginBrowserBackendV1.RemoteUserRelay
+    argv: [text] = []
+    display_message: text = ""
+    fallback_instructions: text = ""
+    error: text = ""
+
+pub fn browser_url_is_safe_v1(url: text) -> bool:
+    is_safe_open_url(url)
+
+pub fn browser_osc8_link_v1(url: text) -> text:
+    if not browser_url_is_safe_v1(url):
+        return ""
+    "\x1b]8;;" + url + "\x1b\\" + url + "\x1b]8;;\x1b\\"
+
+fn _is_safe_fs_path(path: text) -> bool:
+    if path == "" or path.byte_len() > 512:
+        return false
+    for byte in path.bytes():
+        if byte < 32 or byte == 127:
+            return false
+    true
+
+fn _is_executable_candidate(path: text) -> bool:
+    if path == "":
+        return false
+    file_exists(path) and not is_dir(path)
+
+fn _find_in_path(names: [text], sep: text) -> text:
+    val path_env = env_get("PATH")
+    if path_env == "":
+        return ""
+    val dirs = path_env.split(sep)
+    for name in names:
+        for dir in dirs:
+            val clean = dir.trim()
+            if clean == "":
+                continue
+            val joiner = if clean.ends_with("/") or clean.ends_with("\\"): "" else: "/"
+            val candidate = clean + joiner + name
+            if _is_executable_candidate(candidate):
+                return candidate
+    ""
+
+fn _detect_playwright_chrome(home_dir: text, pw_env: text) -> text:
+    var roots: [text] = []
+    if pw_env != "":
+        roots.push(pw_env)
+    if home_dir != "":
+        roots.push(home_dir + "/.cache/ms-playwright")
+        roots.push(home_dir + "/Library/Caches/ms-playwright")
+    val rel_binaries = [
+        "chrome-linux/chrome",
+        "chrome-linux64/chrome",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+        "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium",
+        "chrome-win/chrome.exe",
+    ]
+    for root in roots:
+        if not is_dir(root):
+            continue
+        val entries = dir_list(root)
+        for entry in entries:
+            if entry.starts_with("chromium-") and not entry.starts_with("chromium_headless"):
+                for rel in rel_binaries:
+                    val candidate = root + "/" + entry + "/" + rel
+                    if _is_executable_candidate(candidate):
+                        return candidate
+    ""
+
+pub fn detect_common_browser_binary_v1() -> text:
+    val platform = platform_name()
+    val path_sep = if platform == "windows": ";" else: ":"
+    val chromium_names = if platform == "windows":
+        ["chrome.exe", "msedge.exe"]
+    else:
+        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+
+    val found_chromium = _find_in_path(chromium_names, path_sep)
+    if found_chromium != "":
+        return found_chromium
+
+    val std_chromium = if platform == "macos":
+        [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    elif platform == "windows":
+        []
+    else:
+        [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+        ]
+    for candidate in std_chromium:
+        if _is_executable_candidate(candidate):
+            return candidate
+
+    val pw_chrome = _detect_playwright_chrome(env_get("HOME"), env_get("PLAYWRIGHT_BROWSERS_PATH"))
+    if pw_chrome != "":
+        return pw_chrome
+
+    val firefox_names = if platform == "windows": ["firefox.exe"] else: ["firefox"]
+    val found_firefox = _find_in_path(firefox_names, path_sep)
+    if found_firefox != "":
+        return found_firefox
+
+    val std_firefox = if platform == "macos":
+        ["/Applications/Firefox.app/Contents/MacOS/firefox"]
+    elif platform == "windows":
+        []
+    else:
+        ["/usr/bin/firefox", "/snap/bin/firefox"]
+    for candidate in std_firefox:
+        if _is_executable_candidate(candidate):
+            return candidate
+    ""
+
+pub fn browser_binary_is_firefox_v1(binary_path: text) -> bool:
+    val lower = binary_path.lower()
+    (lower == "firefox" or lower == "firefox.exe" or
+        lower.ends_with("/firefox") or lower.ends_with("/firefox.exe") or
+        lower.ends_with("\\firefox.exe"))
+
+fn _relay_result(url: text, note: text) -> BrowserLaunchResultV1:
+    val link = browser_osc8_link_v1(url)
+    val prefix = if note != "": note + "\n" else: ""
+    val display_msg = prefix + "Open this login URL in your browser:\n  " + link
+    val fallback = (
+        prefix +
+        "Manual login steps:\n" +
+        "  1. Copy and open URL: " + url + "\n" +
+        "  2. Complete OAuth / device-code / security-key verification in your browser.\n" +
+        "  3. Return here once authentication completes."
+    )
+    BrowserLaunchResultV1(
+        launched: false,
+        backend_used: LoginBrowserBackendV1.RemoteUserRelay,
+        argv: [],
+        display_message: display_msg,
+        fallback_instructions: fallback,
+        error: "",
+    )
+
+pub fn browser_launch_plan_with_binary_v1(
+    backend: LoginBrowserBackendV1,
+    url: text,
+    browser_profile_dir: text,
+    has_display: bool,
+    browser_binary: text,
+) -> BrowserLaunchResultV1:
+    if not browser_url_is_safe_v1(url):
+        return BrowserLaunchResultV1(
+            launched: false,
+            backend_used: backend,
+            argv: [],
+            display_message: "",
+            fallback_instructions: "",
+            error: "browser-unsafe-url",
+        )
+    if browser_profile_dir != "" and not _is_safe_fs_path(browser_profile_dir):
+        return BrowserLaunchResultV1(
+            launched: false,
+            backend_used: backend,
+            argv: [],
+            display_message: "",
+            fallback_instructions: "",
+            error: "browser-invalid-profile-dir",
+        )
+
+    val link = browser_osc8_link_v1(url)
+    match backend:
+        case LoginBrowserBackendV1.RemoteUserRelay:
+            return _relay_result(url, "")
+        case LoginBrowserBackendV1.SystemDefault:
+            if not has_display:
+                return _relay_result(url, "No graphical display detected; relaying login URL to user.")
+            match open_url_command_for_platform(platform_name(), url):
+                case Ok(cmd_spec):
+                    var argv: [text] = [cmd_spec.0]
+                    for arg in cmd_spec.1:
+                        argv.push(arg)
+                    return BrowserLaunchResultV1(
+                        launched: false,
+                        backend_used: LoginBrowserBackendV1.SystemDefault,
+                        argv: argv,
+                        display_message: "Opening system default browser:\n  " + link,
+                        fallback_instructions: "If the browser did not open, copy and open this URL:\n  " + url,
+                        error: "",
+                    )
+                case Err(_):
+                    return _relay_result(url, "System default opener unavailable on this platform; relaying login URL.")
+        case LoginBrowserBackendV1.IsolatedCommonBrowser:
+            if browser_profile_dir == "":
+                return BrowserLaunchResultV1(
+                    launched: false,
+                    backend_used: LoginBrowserBackendV1.IsolatedCommonBrowser,
+                    argv: [],
+                    display_message: "",
+                    fallback_instructions: "",
+                    error: "browser-profile-dir-required",
+                )
+            if not has_display:
+                return _relay_result(url, "No graphical display detected for isolated browser; relaying login URL.")
+            if browser_binary == "":
+                return _relay_result(url, "No Chrome/Chromium/Firefox binary detected; relaying login URL.")
+            var argv: [text] = []
+            if browser_binary_is_firefox_v1(browser_binary):
+                argv = [browser_binary, "-profile", browser_profile_dir, "--no-remote", url]
+            else:
+                argv = [
+                    browser_binary,
+                    "--user-data-dir=" + browser_profile_dir,
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    url,
+                ]
+            return BrowserLaunchResultV1(
+                launched: false,
+                backend_used: LoginBrowserBackendV1.IsolatedCommonBrowser,
+                argv: argv,
+                display_message: "Opening isolated browser (" + browser_binary + "):\n  " + link,
+                fallback_instructions: "If the isolated browser did not open, copy and open this URL in a clean profile:\n  " + url,
+                error: "",
+            )
+        case LoginBrowserBackendV1.SimpleWebBrowser:
+            val hw_note = "Note: SimpleWebBrowser does not support Google OAuth or WebAuthn/FIDO2 hardware security keys; use IsolatedCommonBrowser or SystemDefault when required."
+            if not has_display:
+                return _relay_result(url, "No graphical display detected for SimpleWebBrowser. " + hw_note)
+            val fallback_bin_note = if browser_binary != "":
+                "Fallback common browser available at: " + browser_binary + "\n"
+            else:
+                ""
+            return BrowserLaunchResultV1(
+                launched: false,
+                backend_used: LoginBrowserBackendV1.SimpleWebBrowser,
+                argv: ["simple", "run", "src/app/browser/main.spl", "--open", url],
+                display_message: "Opening SimpleWebBrowser:\n  " + link + "\n" + hw_note,
+                fallback_instructions: hw_note + "\n" + fallback_bin_note + "Manual URL:\n  " + url,
+                error: "",
+            )
+
+pub fn browser_launch_plan_v1(
+    backend: LoginBrowserBackendV1,
+    url: text,
+    browser_profile_dir: text,
+    has_display: bool,
+) -> BrowserLaunchResultV1:
+    val detected = detect_common_browser_binary_v1()
+    browser_launch_plan_with_binary_v1(backend, url, browser_profile_dir, has_display, detected)
+
+fn _slice_tail(items: [text], start: i64) -> [text]:
+    var out: [text] = []
+    var i = start
+    while i < items.len():
+        out.push(items[i])
+        i = i + 1
+    out
+
+pub fn browser_open_for_login_v1(
+    backend: LoginBrowserBackendV1,
+    url: text,
+    browser_profile_dir: text,
+    has_display: bool,
+) -> BrowserLaunchResultV1:
+    var plan = browser_launch_plan_v1(backend, url, browser_profile_dir, has_display)
+    if plan.error != "":
+        return plan
+    match plan.backend_used:
+        case LoginBrowserBackendV1.RemoteUserRelay:
+            return plan
+        case LoginBrowserBackendV1.SystemDefault:
+            match open_url(url):
+                case Ok(ok):
+                    if ok:
+                        plan.launched = true
+                        return plan
+                case Err(_):
+                    pass_do_nothing
+            return _relay_result(url, "System default browser launch did not succeed; relaying login URL.")
+        case LoginBrowserBackendV1.IsolatedCommonBrowser:
+            if not dir_create_all(browser_profile_dir):
+                return _relay_result(url, "Could not prepare isolated browser profile directory; relaying login URL.")
+            val _ = set_permissions(browser_profile_dir, 448)
+            if plan.argv.len() < 1:
+                return _relay_result(url, "No browser launch command available; relaying login URL.")
+            val pid = process_spawn_async(plan.argv[0], _slice_tail(plan.argv, 1))
+            if pid > 0:
+                plan.launched = true
+                return plan
+            return _relay_result(url, "Isolated browser spawn failed; relaying login URL.")
+        case LoginBrowserBackendV1.SimpleWebBrowser:
+            if plan.argv.len() < 1:
+                return _relay_result(url, "No SimpleWebBrowser command available; relaying login URL.")
+            val pid = process_spawn_async(plan.argv[0], _slice_tail(plan.argv, 1))
+            if pid > 0:
+                plan.launched = true
+                return plan
+            return _relay_result(url, "SimpleWebBrowser spawn failed; relaying login URL.")
+
+fn _posix_single_quote(value: text) -> text:
+    "'" + value.replace("'", "'\\''") + "'"
+
+pub fn login_browser_hook_script_v1(capture_file: text) -> Result<text, text>:
+    if not _is_safe_fs_path(capture_file):
+        return Err("browser-hook-invalid-capture-path")
+    val quoted_path = _posix_single_quote(capture_file)
+    val script = (
+        "#!/bin/sh\n" +
+        "set -eu\n" +
+        "if [ \"$#\" -lt 1 ] || [ -z \"$1\" ]; then\n" +
+        "    exit 1\n" +
+        "fi\n" +
+        "printf '%s\\n' \"$1\" >> " + quoted_path + "\n"
+    )
+    Ok(script)
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/") ?? -1
+    if idx <= 0:
+        return ""
+    path.substring(0, idx)
+
+pub fn login_browser_hook_create_v1(capture_file: text) -> Result<text, text>:
+    val script = login_browser_hook_script_v1(capture_file)?
+    val parent = _parent_dir(capture_file)
+    if parent != "" and not is_dir(parent):
+        if not dir_create_all(parent):
+            return Err("browser-hook-mkdir-failed")
+    val hook_path = capture_file + ".hook.sh"
+    if not file_write(hook_path, script):
+        return Err("browser-hook-write-failed")
+    if not set_permissions(hook_path, 448):
+        return Err("browser-hook-chmod-failed")
+    Ok(hook_path)
+
+export BrowserLaunchResultV1
+export browser_url_is_safe_v1, browser_osc8_link_v1, detect_common_browser_binary_v1
+export browser_binary_is_firefox_v1, browser_launch_plan_with_binary_v1
+export browser_launch_plan_v1, browser_open_for_login_v1
+export login_browser_hook_script_v1, login_browser_hook_create_v1

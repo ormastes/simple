@@ -1,0 +1,109 @@
+#!/bin/sh
+# Follow the canonical pin/storage owners; never invent a ladder handoff.
+set -eu
+root=$(pwd -P)
+target=x86_64-pc-windows-msvc
+case ${1:-} in
+  cargo)
+    mkdir -p build/msvc-producer-controller
+    (
+      . "$root/scripts/bootstrap/lib/centralized-storage.shs"
+      simple_bootstrap_storage_init "$root"
+      printf 'CARGO_HOME=%s\n' "$(cygpath -m "$CARGO_HOME")"
+      printf 'CARGO_TARGET_DIR=%s\n' "$(cygpath -m "$CARGO_TARGET_DIR")"
+    ) > build/msvc-producer-controller/cargo.env
+    cat build/msvc-producer-controller/cargo.env >> "${GITHUB_ENV:?}"
+    python scripts/check/retain-windows-msvc-bootstrap.py describe \
+      --projection build/msvc-producer-controller/cargo.env --scope workspace-cargo-only \
+      --workspace "$(cygpath -m "$root")" --source "${GITHUB_SHA:?}" \
+      --out build/msvc-producer-controller/cargo-retention-roots.sdn
+    ;;
+  prepare)
+    revision=$(git rev-parse HEAD)
+    [ "$revision" = "${GITHUB_SHA:?}" ] || exit 64
+    pinned=$(sh scripts/bootstrap/bootstrap-pin-archive.shs "$root" "$revision" "$root/build/bootstrap/pinned-src" --private-windows-gitlink)
+    [ "$(cat "$pinned/.bootstrap-pinned-sha")" = "$revision" ] || exit 64
+    [ "$(git -C "$pinned" rev-parse HEAD)" = "$revision" ] || exit 64
+    mkdir -p build/msvc-producer-controller
+    cp "$pinned/.git/private-windows-gitlink.sdn" build/msvc-producer-controller/private-gitlink.sdn
+    (
+      . "$pinned/scripts/bootstrap/lib/centralized-storage.shs"
+      simple_bootstrap_storage_init "$pinned"
+      printf 'pinned_root=%s\n' "$(cygpath -m "$pinned")"
+      printf 'build_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_BUILD_ROOT")"
+      printf 'worktree_storage_root=%s\n' "$(cygpath -m "$SIMPLE_WORKTREE_STORAGE_ROOT")"
+      printf 'evidence_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT")"
+      printf 'storage_receipt=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT/storage-authority.sdn")"
+      printf 'cargo_target_root=%s\n' "$(cygpath -m "$CARGO_TARGET_DIR")"
+      printf 'bootstrap_cache_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_CACHE_ROOT")"
+      printf 'native_cache_root=%s\n' "$(cygpath -m "$SIMPLE_NATIVE_BUILD_CACHE_DIR")"
+    ) > build/msvc-producer-controller/projection.env
+    # Persist exact failed-matrix discovery roots BEFORE strict execution.
+    python scripts/check/retain-windows-msvc-bootstrap.py describe \
+      --projection build/msvc-producer-controller/projection.env \
+      --workspace "$(cygpath -m "$root")" --source "$revision" \
+      --out build/msvc-producer-controller/retention-roots.sdn
+    field() { sed -n "s/^$1=//p" build/msvc-producer-controller/projection.env; }
+    {
+      printf 'MSVC_PINNED_ROOT=%s\n' "$(cygpath -m "$(field pinned_root)")"
+      printf 'MSVC_CANONICAL_BUILD_ROOT=%s\n' "$(cygpath -m "$(field build_root)")"
+      printf 'MSVC_CANONICAL_EVIDENCE_ROOT=%s\n' "$(cygpath -m "$(field evidence_root)")"
+      printf 'MSVC_CANONICAL_STORAGE_ROOT=%s\n' "$(cygpath -m "$(field worktree_storage_root)")"
+      printf 'MSVC_STORAGE_RECEIPT=%s\n' "$(cygpath -m "$(field storage_receipt)")"
+      printf 'MSVC_CARGO_TARGET_ROOT=%s\n' "$(cygpath -m "$(field cargo_target_root)")"
+      printf 'MSVC_BOOTSTRAP_CACHE_ROOT=%s\n' "$(cygpath -m "$(field bootstrap_cache_root)")"
+      printf 'MSVC_NATIVE_CACHE_ROOT=%s\n' "$(cygpath -m "$(field native_cache_root)")"
+    } >> "${GITHUB_ENV:?}"
+    ;;
+  build)
+    case "${MSVC_SINGLE_UNIT_DIAGNOSTIC:-0}" in 0|1) ;; *) exit 64 ;; esac
+    [ -z "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST+x}" ] &&
+      [ -z "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC+x}" ] &&
+      [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG+x}" ] &&
+      [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256+x}" ] || exit 64
+    if [ "${MSVC_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
+      [ "${SIMPLE_WINDOWS_BOOTSTRAP_JOBS:-}" = 1 ] || exit 64
+      [ -n "${MSVC_SINGLE_UNIT_REQUEST:-}" ] && [ -f "$MSVC_SINGLE_UNIT_REQUEST" ] || exit 64
+    else
+      [ -z "${MSVC_SINGLE_UNIT_REQUEST:-}" ] || exit 64
+    fi
+    run_canonical_bootstrap() (
+      if [ "${MSVC_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
+        # Read-only transport, not an execution selector. The verifier validates
+        # current source/parent actual-Hello evidence before activating it.
+        BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST=$MSVC_SINGLE_UNIT_REQUEST
+        export BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST
+      fi
+      bash scripts/bootstrap/bootstrap-windows.sh "$@"
+    )
+    controller=$root/scripts/check/package-windows-msvc-producer.py
+    pinned=$(cygpath -u "${MSVC_PINNED_ROOT:?}")
+    [ "$(cat "$pinned/.bootstrap-pinned-sha")" = "${GITHUB_SHA:?}" ] || exit 64
+    export SIMPLE_BOOTSTRAP_PINNED_ARCHIVE="$pinned"
+    export SIMPLE_BOOTSTRAP_HOST_REPO_ROOT="$root"
+    export SIMPLE_PROJECT_ROOT="$pinned"
+    cd "$pinned"
+    run_canonical_bootstrap --msvc --backend=cranelift --mode=dynload \
+      --full-bootstrap --stop-after-stage2 --no-mcp --verbose --jobs="${SIMPLE_WINDOWS_BOOTSTRAP_JOBS:?}"
+    if [ "${MSVC_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
+      # Defense in depth if a valid normal Stage2 receipt was already cached:
+      # this invocation is diagnostic and must never enter the P3 planner.
+      printf 'schema: "msvc-single-unit-admission-hold-v1"\nstatus: "HELD"\nsource: "%s"\nreason: "explicit-diagnostic-no-p3-continuation"\nmatrix_result: "see-canonical-summary"\n' \
+        "$GITHUB_SHA" > "$root/build/msvc-producer-controller/single-unit-diagnostic-hold.sdn"
+      echo 'MSVC single-unit diagnostic: formal admission/publication held; P3 planner not invoked' >&2
+      exit 95
+    fi
+    actual=$(python "$controller" --source-root "$MSVC_PINNED_ROOT" \
+      --storage-receipt "$MSVC_STORAGE_RECEIPT" --expected-build-root "$MSVC_CANONICAL_BUILD_ROOT" --resolve-storage)
+    output=$(cygpath -u "$actual")
+    stage2="$output/stage2/$target/simple.exe"
+    [ -x "$stage2" ] || exit 64
+    planner="$output/windows-stage3-planner-admission-v2.env"
+    sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
+      --target=//bootstrap:stage3 --reason=verify-landed-compiler-fix \
+      --root="$pinned" --bootstrap-output="$output" --parent-compiler="$stage2" --out="$planner"
+    run_canonical_bootstrap --msvc --bootstrap-receipt="$planner" \
+      --resume-stage3-from-admitted="$output"
+    ;;
+  *) echo 'usage: windows-msvc-producer-controller.shs cargo|prepare|build' >&2; exit 64 ;;
+esac

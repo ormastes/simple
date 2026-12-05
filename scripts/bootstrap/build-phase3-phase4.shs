@@ -1,0 +1,1968 @@
+#!/bin/sh
+# ==============================================================================
+# PROTECTED BOOTSTRAP SCRIPT — DO NOT MODIFY UNLESS EXPLICITLY REQUESTED BY USER
+# Guarded by: scripts/check/fast-verify-bootstrap-scripts.shs
+# ==============================================================================
+# Unified Shared Cross-Platform Phased Build Script (Phase 3 & Phase 4)
+# Enforces Carbon ordering:
+#   P3 (P3a -> P3b): host-static CPU backend ONLY (--mode one-binary) + spy-when-supported debug
+#   P4a (FIRST):     simple-debug CLI + needed debug spy backend dynlibs + P4a sanity gate
+#   P4b (SECOND):    release CLI + Stage-5 tools + needed release backend dynlibs (zero xray),
+#                    strictly blocked if P4a sanity gate fails.
+# Shared across Linux, macOS, FreeBSD, OpenBSD, NetBSD, SimpleOS, and Windows (MSYS2 / Git-Bash).
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+
+STAGE3_POLICY_SDN="$SCRIPT_DIR/stage3-native-host-link-policy.sdn"
+export STAGE3_POLICY_SDN
+. "$SCRIPT_DIR/stage3-native-host-link-policy.shs"
+. "$SCRIPT_DIR/lib/run-timeout.shs"
+
+PHASE=""
+FORCE_MENU=0
+COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-shard}"
+LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
+P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
+P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
+P4_COMPOSITION="${SIMPLE_P4_COMPOSITION:-auto}"
+P4_CLOSURE_BUDGET="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
+P4_SLIM_ACCEPTANCE="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
+P4_STAGE5_TOOLS="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+BUILD_LINKER="${SIMPLE_BUILD_LINKER:-auto}"
+WIN_CONFIG="${SIMPLE_WIN_CONFIG:-mingw}"
+TARGET_ARG=""
+BACKEND="llvm"
+BACKEND_PLUGIN="${SIMPLE_BACKEND_PLUGIN:-}"
+THREADS=""
+SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+BUILD_ROOT=""
+RUNTIME_PATH=""
+P2_BIN=""
+P3A_BIN=""
+P3A_EXPLICIT=0
+P3A_SHA256=""
+P3B_CACHE_FROM=""
+P3B_BIN=""
+MEM_GUARD_SCRIPT="${SIMPLE_MEM_GUARD_SCRIPT:-}"
+INTERNAL_LINKER_GATE="auto"
+NON_INTERACTIVE=0
+DRY_RUN=0
+PATH_CHECK=0
+SIMULATE_P4A_FAIL="${SIMPLE_SIMULATE_P4A_FAIL:-0}"
+SELFTEST=0
+HOST_SPY_SUPPORTED=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/bootstrap/build-phase3-phase4.shs [OPTIONS]
+
+Shared cross-platform Phase 3 & Phase 4 build script (Linux, macOS, BSD, SimpleOS, Windows).
+
+Options:
+  --menu                         Show interactive Phased Build Menu
+  --phase=p3a|p3b|p3|p4a|p4b|p4|all
+                                 Select phase non-interactively
+  --compile-mode=shard|file      Phase 3 compile mode (DEFAULT: shard; optional: file)
+  --p3-compile-mode=shard|file   Alias for --compile-mode
+  --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary; optional: dynlib + static primitive archive)
+  --p4-link-mode=one-binary|dynload
+                                 Phase 4 CLI link mode (DEFAULT: one-binary static link)
+  --needed-backends=<auto|all|none|csv>
+                                 Phase 4 backend dynlibs to build (DEFAULT: auto; alias: --p4-needed-backends)
+  --composition=default|core-host-slim
+                                 Phase 4 composition overlay (DEFAULT: default; core-host-slim uses src/compositions/core_host_slim without src/os)
+  --closure-budget=<N>           Fail Phase 4 if measured source_closure exceeds N (0 disables, DEFAULT: 0)
+  --with-slim-acceptance         Run scripts/check/check-slim-core-acceptance.shs after P4b (auto-enabled for core-host-slim)
+  --no-slim-acceptance           Skip scripts/check/check-slim-core-acceptance.shs after P4b
+  --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
+  --linker=auto|internal|external
+                                 Native linker engine for builds (DEFAULT: auto; internal exports SIMPLE_LINKER=internal)
+  --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
+  --target=<triple>              Target triple (checked against host via native_host_match tag)
+  --backend=llvm|cranelift       Compiler backend (default: llvm)
+  --backend-plugin=<FILE>        Optional pre-built backend plugin dynlib to load via --backend-plugin
+  --threads=<N>                  Parallel worker threads (default: host CPU count)
+  --source-root=<DIR>            Repository checkout root
+  --build-root=<DIR>             Build output directory (default: <source-root>/build/phased-selfhost)
+  --seed-dir=<DIR>               Runtime directory containing libsimple_runtime.a (alias: --runtime-path)
+  --runtime-path=<DIR>           Runtime directory containing libsimple_runtime.a
+  --p2-bin=<FILE>                Compatible minimal producer (Phase 2 or later; bind actual provenance)
+  --p3a-bin=<FILE>               Existing qualified P3a (required for --phase=p3b)
+  --p3b-cache-from=<DIR>         Reuse a stopped P3b cache in a fresh root (Windows verifies parser HIR)
+  --p3a-sha256=<HEX>             Exact P3a bytes; caller verifies source/runtime/Hello provenance
+  --p3b-bin=<FILE>               Existing Phase 3b compiler binary (when running --phase=p4|p4a|p4b)
+  --mem-guard=<FILE>             Optional mem-guard-watchdog.sh script to wrap builds
+  --with-internal-linker-gate    Force SIMPLE_LINKER=internal verification gate (DEFAULT: on, except Windows)
+  --no-internal-linker-gate      Skip SIMPLE_LINKER=internal verification gate
+  --non-interactive, --yes       Never prompt or pause
+  --dry-run                      Validate policy and print environment + commands without building
+  --path-check                   Verify alive action traversal without running heavy builds
+  --simulate-host=<plat>-<cpu>   Simulate host <linux|macos|freebsd|openbsd|netbsd|windows|simpleos>-<x86_64|aarch64|riscv64>
+  --simulate-p4a-fail            Simulate a P4a sanity gate failure and verify P4b is blocked
+  --selftest                     Run isolated fixture self-tests (dry-run, P3->P4a->P4b, P4a blocks P4b)
+  --help, -h                     Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --menu) FORCE_MENU=1; shift ;;
+    --phase) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; PHASE=$2; shift 2 ;;
+    --phase=*) PHASE=${1#*=}; shift ;;
+    --compile-mode|--p3-compile-mode) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; COMPILE_MODE=$2; shift 2 ;;
+    --compile-mode=*|--p3-compile-mode=*) COMPILE_MODE=${1#*=}; shift ;;
+    --link-mode) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; LINK_MODE=$2; shift 2 ;;
+    --link-mode=*) LINK_MODE=${1#*=}; shift ;;
+    --p4-link-mode) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_LINK_MODE=$2; shift 2 ;;
+    --p4-link-mode=*) P4_LINK_MODE=${1#*=}; shift ;;
+    --needed-backends|--p4-needed-backends)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      P4_NEEDED_BACKENDS=$2; shift 2 ;;
+    --needed-backends=*|--p4-needed-backends=*)
+      P4_NEEDED_BACKENDS=${1#*=}; shift ;;
+    --composition) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_COMPOSITION=$2; shift 2 ;;
+    --composition=*) P4_COMPOSITION=${1#*=}; shift ;;
+    --closure-budget) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_CLOSURE_BUDGET=$2; shift 2 ;;
+    --closure-budget=*) P4_CLOSURE_BUDGET=${1#*=}; shift ;;
+    --with-slim-acceptance) P4_SLIM_ACCEPTANCE="1"; shift ;;
+    --no-slim-acceptance) P4_SLIM_ACCEPTANCE="0"; shift ;;
+    --p4-stage5-tools) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_STAGE5_TOOLS=$2; shift 2 ;;
+    --p4-stage5-tools=*) P4_STAGE5_TOOLS=${1#*=}; shift ;;
+    --linker) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BUILD_LINKER=$2; shift 2 ;;
+    --linker=*) BUILD_LINKER=${1#*=}; shift ;;
+    --win-config) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; WIN_CONFIG=$2; shift 2 ;;
+    --win-config=*) WIN_CONFIG=${1#*=}; shift ;;
+    --mingw|/mingw|-mingw) WIN_CONFIG="mingw"; shift ;;
+    --msvc|/msvc|-msvc) WIN_CONFIG="msvc"; shift ;;
+    --target) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; TARGET_ARG=$2; shift 2 ;;
+    --target=*) TARGET_ARG=${1#*=}; shift ;;
+    --backend) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BACKEND=$2; shift 2 ;;
+    --backend=*) BACKEND=${1#*=}; shift ;;
+    --backend-plugin) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BACKEND_PLUGIN=$2; shift 2 ;;
+    --backend-plugin=*) BACKEND_PLUGIN=${1#*=}; shift ;;
+    --threads|--jobs) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; THREADS=$2; shift 2 ;;
+    --threads=*|--jobs=*) THREADS=${1#*=}; shift ;;
+    --source-root) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; SOURCE_ROOT=$2; shift 2 ;;
+    --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --build-root) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BUILD_ROOT=$2; shift 2 ;;
+    --build-root=*) BUILD_ROOT=${1#*=}; shift ;;
+    --seed-dir|--runtime-path) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; RUNTIME_PATH=$2; shift 2 ;;
+    --seed-dir=*|--runtime-path=*) RUNTIME_PATH=${1#*=}; shift ;;
+    --p2-bin) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P2_BIN=$2; shift 2 ;;
+    --p2-bin=*) P2_BIN=${1#*=}; shift ;;
+    --p3a-bin) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P3A_BIN=$2; P3A_EXPLICIT=1; shift 2 ;;
+    --p3a-bin=*) P3A_BIN=${1#*=}; P3A_EXPLICIT=1; shift ;;
+    --p3a-sha256) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P3A_SHA256=$2; shift 2 ;;
+    --p3a-sha256=*) P3A_SHA256=${1#*=}; shift ;;
+    --p3b-cache-from) [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }; P3B_CACHE_FROM=$2; shift 2 ;;
+    --p3b-cache-from=) usage >&2; exit 2 ;;
+    --p3b-cache-from=*) P3B_CACHE_FROM=${1#*=}; shift ;;
+    --p3b-bin) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P3B_BIN=$2; shift 2 ;;
+    --p3b-bin=*) P3B_BIN=${1#*=}; shift ;;
+    --mem-guard) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; MEM_GUARD_SCRIPT=$2; shift 2 ;;
+    --mem-guard=*) MEM_GUARD_SCRIPT=${1#*=}; shift ;;
+    --with-internal-linker-gate) INTERNAL_LINKER_GATE="1"; shift ;;
+    --no-internal-linker-gate) INTERNAL_LINKER_GATE="0"; shift ;;
+    --non-interactive|--yes) NON_INTERACTIVE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --path-check) PATH_CHECK=1; shift ;;
+    --simulate-host)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      STAGE3_SIMULATE_HOST=$2; export STAGE3_SIMULATE_HOST; shift 2 ;;
+    --simulate-host=*)
+      STAGE3_SIMULATE_HOST=${1#*=}; export STAGE3_SIMULATE_HOST; shift ;;
+    --simulate-p4a-fail) SIMULATE_P4A_FAIL=1; shift ;;
+    --selftest) SELFTEST=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+run_selftest() {
+  st_dir=$(mktemp -d "${TMPDIR:-/tmp}/build-p34-selftest.XXXXXX" 2>/dev/null) || st_dir=$(mktemp -d) || {
+    echo "ERROR: mktemp failed in --selftest" >&2
+    return 2
+  }
+  st_fails=0
+  st_ran=0
+  st_shs="$SCRIPT_DIR/build-phase3-phase4.shs"
+  st_sh="$SCRIPT_DIR/build-phase3-phase4.sh"
+  st_bat="$SCRIPT_DIR/build-phase3-phase4.bat"
+
+  # 1. POSIX sh -n syntax checks on .shs and .sh
+  st_ran=$((st_ran + 1))
+  if ! sh -n "$st_shs" || ! sh -n "$st_sh"; then
+    echo "SELFTEST FAIL (1): sh -n failed" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 2. --dry-run enforces P3 host-static + spy-debug, P4a before P4b, P4 static CLI + needed dynlibs, P4b zero xray
+  st_ran=$((st_ran + 1))
+  st_dry=$(sh "$st_shs" --dry-run --phase=all --simulate-host=linux-x86_64 2>&1) || {
+    echo "SELFTEST FAIL (2a): --dry-run failed: $st_dry" >&2
+    st_fails=$((st_fails + 1))
+  }
+  case "$st_dry" in
+    *"LINK_MODE=one-binary"*"P4_LINK_MODE=one-binary"*"P4_NEEDED_BACKENDS="*"P4_ORDER=p4a_then_p4b"*) ;;
+    *) echo "SELFTEST FAIL (2b): missing P3/P4 one-binary, P4_NEEDED_BACKENDS, or P4_ORDER header" >&2; st_fails=$((st_fails + 1)) ;;
+  esac
+  if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--mode one-binary' || \
+     ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--profile=dev --debug --no-strip --xray' || \
+     ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- 'src/compositions/backends_host_only'; then
+    echo "SELFTEST FAIL (2c): CMD_P3A missing host-static or spy-debug flags" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- 'src/plugins'; then
+    echo "SELFTEST FAIL (2d): CMD_P3A must not include src/plugins" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--entry src/app/cli/main.spl' || \
+     ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3B:' | grep -Fq -- '--entry src/app/cli/main.spl' || \
+     printf '%s\n' "$st_dry" | grep -F 'CMD_P3' | grep -Fq -- 'bootstrap_main'; then
+    echo "SELFTEST FAIL (2d2): P3A/P3B must build the single CLI entry src/app/cli/main.spl" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  st_l4a=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4_DEBUG_XRAY:/{print NR; exit}')
+  st_l4b=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4_RELEASE:/{print NR; exit}')
+  if [ -z "$st_l4a" ] || [ -z "$st_l4b" ] || [ "$st_l4a" -ge "$st_l4b" ]; then
+    echo "SELFTEST FAIL (2e): P4a must precede P4b in --dry-run (l4a=$st_l4a l4b=$st_l4b)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--mode one-binary' || \
+     printf '%s\n' "$st_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--xray'; then
+    echo "SELFTEST FAIL (2f): CMD_P4_RELEASE must use --mode one-binary without --xray" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  # 2g. Every P4 native-build carries the K1 composition root P3A used;
+  st_ran=$((st_ran + 1))
+  # without it the stub bootstrap_k1_selected.spl (policy "unselected")
+  # links and every command dies with PLUG-E-K1-POLICY.
+  st_k1=$(printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | sed -n 's/.* --source \(src\/compositions\/kernel_[a-z_]*\) .*/\1/p' | head -n 1)
+  st_p4n=$(printf '%s\n' "$st_dry" | grep -c '^CMD_P4_[A-Z_]*: .* native-build ' || true)
+  st_p4k=$(printf '%s\n' "$st_dry" | grep '^CMD_P4_[A-Z_]*: .* native-build ' | grep -Fc -- " --source $st_k1 " || true)
+  if [ -z "$st_k1" ] || [ "$st_p4n" -lt 4 ] || [ "$st_p4k" -ne "$st_p4n" ]; then
+    echo "SELFTEST FAIL (2g): every CMD_P4 native-build must carry the K1 root (k1=$st_k1 with=$st_p4k of $st_p4n)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 2h. Slim-core composition & linker options (--composition=core-host-slim, --closure-budget, --p4-stage5-tools=none, --linker=internal)
+  st_ran=$((st_ran + 1))
+  st_slim_dry=$(sh "$st_shs" --dry-run --phase=all --composition=core-host-slim --closure-budget=1200 --p4-stage5-tools=none --linker=internal --simulate-host=linux-x86_64 2>&1) || {
+    echo "SELFTEST FAIL (2h-a): slim-core --dry-run failed: $st_slim_dry" >&2
+    st_fails=$((st_fails + 1))
+  }
+  case "$st_slim_dry" in
+    *"P4_COMPOSITION=core-host-slim"*"P4_CLOSURE_BUDGET=1200"*"P4_SLIM_ACCEPTANCE=1"*"P4_STAGE5_TOOLS=none"*"BUILD_LINKER=internal"*) ;;
+    *) echo "SELFTEST FAIL (2h-b): slim-core --dry-run missing P4_COMPOSITION/P4_CLOSURE_BUDGET/P4_SLIM_ACCEPTANCE/P4_STAGE5_TOOLS/BUILD_LINKER headers" >&2; st_fails=$((st_fails + 1)) ;;
+  esac
+  if ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_DEBUG_XRAY:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+     ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+     printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--source src/os' || \
+     ! printf '%s\n' "$st_slim_dry" | grep -Fq 'CMD_P4_SLIM_ACCEPTANCE:'; then
+    echo "SELFTEST FAIL (2h-c): slim-core --dry-run P4 source roots or acceptance hook mismatch" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if [ -d src/compositions/core_host_slim ] && \
+     { ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3A:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+       ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--source src/os'; }; then
+    echo "SELFTEST FAIL (2h-c2): slim-core CMD_P3A must add core_host_slim and keep src/os" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if sh "$st_shs" --dry-run --composition=bogus --simulate-host=linux-x86_64 >/dev/null 2>&1 || \
+     sh "$st_shs" --dry-run --closure-budget=abc --simulate-host=linux-x86_64 >/dev/null 2>&1 || \
+     sh "$st_shs" --dry-run --linker=bogus --simulate-host=linux-x86_64 >/dev/null 2>&1; then
+    echo "SELFTEST FAIL (2h-d): invalid --composition, --closure-budget, or --linker did not fail closed" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  # 2h2. slim core is the default composition (budget stays 0 = report-only); --composition=default opts out
+  st_ran=$((st_ran + 1))
+  if [ -d src/compositions/core_host_slim ]; then
+    case "$st_dry" in
+      *"P4_COMPOSITION=core-host-slim"*"P4_CLOSURE_BUDGET=0"*) ;;
+      *) echo "SELFTEST FAIL (2h2-a): default composition must be core-host-slim with budget 0" >&2; st_fails=$((st_fails + 1)) ;;
+    esac
+    st_opt_out=$(sh "$st_shs" --dry-run --phase=all --composition=default --simulate-host=linux-x86_64 2>&1) || true
+    case "$st_opt_out" in
+      *"P4_COMPOSITION=default"*) ;;
+      *) echo "SELFTEST FAIL (2h2-b): --composition=default opt-out not honoured" >&2; st_fails=$((st_fails + 1)) ;;
+    esac
+  fi
+
+  # 2h3. pure-Simple linker gate is ON by default (non-Windows), opt-out works; cranelift reaches P3/P4/Stage-5 builds
+  st_ran=$((st_ran + 1))
+  case "$st_dry" in
+    *"INTERNAL_LINKER_GATE=1"*) ;;
+    *) echo "SELFTEST FAIL (2h3-a): internal linker gate must default on for linux" >&2; st_fails=$((st_fails + 1)) ;;
+  esac
+  if ! sh "$st_shs" --path-check --phase=all --simulate-host=linux-x86_64 2>&1 | grep -Fq '|step=cli-internal-linker|' || \
+     sh "$st_shs" --path-check --phase=all --no-internal-linker-gate --simulate-host=linux-x86_64 2>&1 | grep -Fq 'step=cli-internal-linker'; then
+    echo "SELFTEST FAIL (2h3-b): cli-internal-linker path action must follow the gate default/opt-out" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  st_cl=$(sh "$st_shs" --dry-run --phase=all --backend=cranelift --simulate-host=linux-x86_64 2>&1) || true
+  if [ "$(printf '%s\n' "$st_cl" | grep '^CMD_' | grep -c -- '--backend cranelift')" -lt 6 ] || \
+     printf '%s\n' "$st_cl" | grep '^CMD_' | grep -Fq -- '--backend llvm'; then
+    echo "SELFTEST FAIL (2h3-c): --backend=cranelift must reach every CMD_ native-build line" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  # 3. --simulate-p4a-fail blocks P4b in --dry-run
+  st_ran=$((st_ran + 1))
+  st_dry_fail_rc=0
+  st_dry_fail=$(sh "$st_shs" --dry-run --phase=all --simulate-host=linux-x86_64 --simulate-p4a-fail 2>&1) || st_dry_fail_rc=$?
+  if [ "$st_dry_fail_rc" -eq 0 ] || printf '%s\n' "$st_dry_fail" | grep -Fq 'CMD_P4_RELEASE:'; then
+    echo "SELFTEST FAIL (3): --simulate-p4a-fail did not block P4b in --dry-run (rc=$st_dry_fail_rc)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 4 & 5. Live mock execution: P3a -> P3b -> P4a -> P4b, and --simulate-p4a-fail blocks P4b
+  st_ran=$((st_ran + 1))
+  mkdir -p "$st_dir/src/test/04_smoke" "$st_dir/runtime"
+  for st_e in src/app/test_runner_new/main.spl src/app/buildrunner/main.spl src/app/mcp/main.spl \
+      src/app/simple_lsp_mcp/main.spl src/app/provider_cli/main.spl src/app/build_progress/main.spl \
+      src/app/startup/dynsmf_status_main.spl; do
+    mkdir -p "$st_dir/src/$(dirname -- "$st_e")" && : > "$st_dir/src/$st_e"
+  done
+  printf 'fn main():\n    print("hello")\n' > "$st_dir/src/test/04_smoke/bootstrap_hello_world.spl"
+  cat > "$st_dir/mock-p2" <<'EOF_MOCK'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  echo "Simple v1.0.0-mock"
+  exit 0
+fi
+[ "${1:-}" = "native-build" ] || exit 2
+shift
+out=""
+is_hello=0
+args_str="$*"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    test/04_smoke/bootstrap_hello_world.spl) is_hello=1; shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 3
+mkdir -p "$(dirname -- "$out")"
+if [ "$is_hello" -eq 1 ]; then
+  printf '#!/bin/sh\necho hello\n# %02048d\n' 0 > "$out"
+  chmod +x "$out"
+  exit 0
+fi
+if [ "${SIMPLE_LINKER:-}" = internal ]; then
+  # internal:elf rejects debug builds; the gate must pass --debug-info=none
+  case " $args_str " in *" --debug-info=none "*) ;; *) echo "mock: internal linker build missing --debug-info=none" >&2; exit 5 ;; esac
+fi
+if [ "${SIMPLE_LINKER:-}" = internal ] && [ -z "${SIMPLE_MOCK_NO_MARKER:-}" ]; then
+  echo "[linker] engine=internal:elf output=$out" >&2
+fi
+if [ -n "${SIMPLE_MOCK_TRACE:-}" ]; then
+  printf '%s|%s\n' "$out" "$args_str" >> "$SIMPLE_MOCK_TRACE"
+fi
+cp "$0" "$out"
+chmod +x "$out"
+EOF_MOCK
+  chmod +x "$st_dir/mock-p2"
+
+  # 4. Full pass trace
+  st_ran=$((st_ran + 1))
+  st_b_pass="$st_dir/build-pass"
+  SIMPLE_MOCK_TRACE="$st_dir/trace-pass.txt"
+  export SIMPLE_MOCK_TRACE
+  st_pass_rc=0
+  sh "$st_shs" --phase=all --simulate-host=linux-x86_64 --non-interactive \
+    --source-root="$st_dir/src" --build-root="$st_b_pass" --runtime-path="$st_dir/runtime" \
+    --p2-bin="$st_dir/mock-p2" --threads=1 --no-internal-linker-gate >"$st_dir/pass.log" 2>&1 || st_pass_rc=$?
+  if [ "$st_pass_rc" -ne 0 ]; then
+    echo "SELFTEST FAIL (4a): live mock --phase=all failed (rc=$st_pass_rc)" >&2
+    sed 's/^/  /' "$st_dir/pass.log" >&2
+    st_fails=$((st_fails + 1))
+  else
+    st_t1=$(awk '/phase3-a\/simple\|/{print NR; exit}' "$SIMPLE_MOCK_TRACE")
+    st_t2=$(awk '/phase3-b\/simple\|/{print NR; exit}' "$SIMPLE_MOCK_TRACE")
+    st_t3=$(awk '/bin\/simple-debug\|/{print NR; exit}' "$SIMPLE_MOCK_TRACE")
+    st_t4=$(awk '/bin\/simple\|/{print NR; exit}' "$SIMPLE_MOCK_TRACE")
+    if [ -z "$st_t1" ] || [ -z "$st_t2" ] || [ -z "$st_t3" ] || [ -z "$st_t4" ] || \
+       [ "$st_t1" -ge "$st_t2" ] || [ "$st_t2" -ge "$st_t3" ] || [ "$st_t3" -ge "$st_t4" ]; then
+      echo "SELFTEST FAIL (4b): live phase order violation ($st_t1,$st_t2,$st_t3,$st_t4)" >&2
+      st_fails=$((st_fails + 1))
+    fi
+    if ! grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--profile=prod --release --strip' || \
+       ! grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--mode one-binary' || \
+       grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--xray'; then
+      echo "SELFTEST FAIL (4c): P4b release CLI violated zero-xray / one-binary / prod flags" >&2
+      st_fails=$((st_fails + 1))
+    fi
+    st_lp4n=$(grep -c 'p4-from-p3b/' "$SIMPLE_MOCK_TRACE" || true)
+    st_lp4k=$(grep 'p4-from-p3b/' "$SIMPLE_MOCK_TRACE" | grep -Fc -- "--source $st_k1 " || true)
+    if [ -z "$st_k1" ] || [ "$st_lp4n" -lt 2 ] || [ "$st_lp4k" -ne "$st_lp4n" ]; then
+      echo "SELFTEST FAIL (4d): every live P4 native-build must carry the K1 root (k1=$st_k1 with=$st_lp4k of $st_lp4n)" >&2
+      st_fails=$((st_fails + 1))
+    fi
+  fi
+
+  # 4g. Internal-linker gate ON (default): marker present -> PASS; marker absent -> FAIL
+  st_ran=$((st_ran + 1))
+  SIMPLE_MOCK_TRACE="$st_dir/trace-gate-pass.txt"
+  export SIMPLE_MOCK_TRACE
+  st_g_rc=0
+  sh "$st_shs" --phase=all --simulate-host=linux-x86_64 --non-interactive \
+    --source-root="$st_dir/src" --build-root="$st_dir/build-gate-pass" --runtime-path="$st_dir/runtime" \
+    --p2-bin="$st_dir/mock-p2" --threads=1 >"$st_dir/gate-pass.log" 2>&1 || st_g_rc=$?
+  if [ "$st_g_rc" -ne 0 ] || ! grep -Fq 'internal-linker-gate] PASS' "$st_dir/gate-pass.log"; then
+    echo "SELFTEST FAIL (4g-a): internal-linker gate with marker did not PASS (rc=$st_g_rc)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  SIMPLE_MOCK_TRACE="$st_dir/trace-gate-fail.txt"
+  export SIMPLE_MOCK_TRACE
+  st_g_rc=0
+  SIMPLE_MOCK_NO_MARKER=1 sh "$st_shs" --phase=all --simulate-host=linux-x86_64 --non-interactive \
+    --source-root="$st_dir/src" --build-root="$st_dir/build-gate-fail" --runtime-path="$st_dir/runtime" \
+    --p2-bin="$st_dir/mock-p2" --threads=1 >"$st_dir/gate-fail.log" 2>&1 || st_g_rc=$?
+  if [ "$st_g_rc" -eq 0 ] || ! grep -Fq 'no pure-Simple linker marker' "$st_dir/gate-fail.log"; then
+    echo "SELFTEST FAIL (4g-b): internal-linker gate without marker did not FAIL (rc=$st_g_rc)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 5. Live --simulate-p4a-fail blocks P4b
+  st_ran=$((st_ran + 1))
+  st_b_fail="$st_dir/build-fail"
+  SIMPLE_MOCK_TRACE="$st_dir/trace-fail.txt"
+  export SIMPLE_MOCK_TRACE
+  st_fail_rc=0
+  sh "$st_shs" --phase=all --simulate-host=linux-x86_64 --non-interactive --simulate-p4a-fail \
+    --source-root="$st_dir/src" --build-root="$st_b_fail" --runtime-path="$st_dir/runtime" \
+    --p2-bin="$st_dir/mock-p2" --threads=1 --no-internal-linker-gate >"$st_dir/fail.log" 2>&1 || st_fail_rc=$?
+  if [ "$st_fail_rc" -eq 0 ] || [ -e "$st_b_fail/p4-from-p3b/bin/simple" ] || grep -Fq 'bin/simple|' "$SIMPLE_MOCK_TRACE" 2>/dev/null; then
+    echo "SELFTEST FAIL (5): live --simulate-p4a-fail allowed P4b to run (rc=$st_fail_rc)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 6. Standalone --phase=p4b blocked after P4a FAIL status
+  st_ran=$((st_ran + 1))
+  st_p4b_rc=0
+  sh "$st_shs" --phase=p4b --simulate-host=linux-x86_64 --non-interactive \
+    --source-root="$st_dir/src" --build-root="$st_b_fail" --runtime-path="$st_dir/runtime" \
+    --p3b-bin="$st_b_fail/phase3-b/simple" --threads=1 --no-internal-linker-gate >"$st_dir/p4b-block.log" 2>&1 || st_p4b_rc=$?
+  if [ "$st_p4b_rc" -eq 0 ]; then
+    echo "SELFTEST FAIL (6): standalone --phase=p4b ran after P4a failure" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 7. Native host mismatch refusal
+  st_ran=$((st_ran + 1))
+  st_mis_rc=0
+  st_mis=$(sh "$st_shs" --dry-run --simulate-host=darwin-aarch64 --target=x86_64-unknown-linux-gnu 2>&1) || st_mis_rc=$?
+  if [ "$st_mis_rc" -eq 0 ] || ! printf '%s\n' "$st_mis" | grep -Fq 'STAGE3-E-NATIVE-HOST-MISMATCH'; then
+    echo "SELFTEST FAIL (7): native host mismatch did not fail closed" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 8. Thin .sh and .bat wrappers forward to .shs
+  st_ran=$((st_ran + 1))
+  st_wrap=$(sh "$st_sh" --dry-run --phase=p3 --simulate-host=linux-x86_64 2>&1) || {
+    echo "SELFTEST FAIL (8a): build-phase3-phase4.sh wrapper failed" >&2
+    st_fails=$((st_fails + 1))
+  }
+  if ! printf '%s\n' "$st_wrap" | grep -Fq 'CMD_P3A:' || [ ! -f "$st_bat" ] || ! tr -d '\r' < "$st_bat" | grep -Fq 'build-phase3-phase4.shs'; then
+    echo "SELFTEST FAIL (8b): thin wrapper forwarding verification failed" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  unset SIMPLE_MOCK_TRACE || true
+  rm -rf "$st_dir"
+  if [ "$st_fails" -gt 0 ]; then
+    echo "FAIL — build-phase3-phase4.shs selftest failed ($st_fails fixture(s))" >&2
+    return 1
+  fi
+  echo "PASS — build-phase3-phase4.shs selftest verified ($st_ran check group(s) ran)"
+  return 0
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+  run_selftest
+  exit $?
+fi
+
+case "$WIN_CONFIG" in
+  mingw|gnu) WIN_CONFIG="mingw" ;;
+  msvc) WIN_CONFIG="msvc" ;;
+  *) echo "ERROR: invalid --win-config='$WIN_CONFIG' (expected mingw or msvc)" >&2; exit 2 ;;
+esac
+
+case "$COMPILE_MODE" in
+  shard|phase) COMPILE_MODE="shard" ;;
+  file) COMPILE_MODE="file" ;;
+  *) echo "ERROR: invalid --compile-mode='$COMPILE_MODE' (expected shard or file)" >&2; exit 2 ;;
+esac
+
+case "$LINK_MODE" in
+  one-binary|dynlib) ;;
+  *) echo "ERROR: invalid --link-mode='$LINK_MODE' (expected one-binary or dynlib)" >&2; exit 2 ;;
+esac
+
+case "$P4_LINK_MODE" in
+  dynload|one-binary) ;;
+  *) echo "ERROR: invalid --p4-link-mode='$P4_LINK_MODE' (expected dynload or one-binary)" >&2; exit 2 ;;
+esac
+
+case "$BACKEND" in
+  llvm|cranelift) ;;
+  *) echo "ERROR: invalid --backend='$BACKEND' (expected llvm or cranelift)" >&2; exit 2 ;;
+esac
+
+case "$P4_NEEDED_BACKENDS" in
+  ""|*[!A-Za-z0-9_,-]*)
+    echo "ERROR: invalid --needed-backends='$P4_NEEDED_BACKENDS' (expected auto, all, none, or comma-separated backend names)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_COMPOSITION" in
+  auto|default|core-host-slim) ;;
+  *)
+    echo "ERROR: invalid --composition='$P4_COMPOSITION' (expected auto, default or core-host-slim)" >&2
+    exit 2 ;;
+esac
+# Owner 2026-12-03: slim core is the default composition; --composition=default opts out.
+if [ "$P4_COMPOSITION" = "auto" ]; then
+  if [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    P4_COMPOSITION="core-host-slim"
+  else
+    P4_COMPOSITION="default"
+  fi
+fi
+
+
+case "$P4_CLOSURE_BUDGET" in
+  ""|*[!0-9]*)
+    echo "ERROR: invalid --closure-budget='$P4_CLOSURE_BUDGET' (expected non-negative integer)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_STAGE5_TOOLS" in
+  all|none) ;;
+  *)
+    echo "ERROR: invalid --p4-stage5-tools='$P4_STAGE5_TOOLS' (expected all or none)" >&2
+    exit 2 ;;
+esac
+case "$BUILD_LINKER" in
+  auto|internal|external) ;;
+  *)
+    echo "ERROR: invalid --linker='$BUILD_LINKER' (expected auto, internal, or external)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_SLIM_ACCEPTANCE" in
+  auto)
+    if [ "$P4_COMPOSITION" = "core-host-slim" ]; then
+      P4_SLIM_ACCEPTANCE="1"
+    else
+      P4_SLIM_ACCEPTANCE="0"
+    fi
+    ;;
+  1|true) P4_SLIM_ACCEPTANCE="1" ;;
+  0|false) P4_SLIM_ACCEPTANCE="0" ;;
+  *)
+    echo "ERROR: invalid slim acceptance setting '$P4_SLIM_ACCEPTANCE' (expected auto, 0, or 1)" >&2
+    exit 2 ;;
+esac
+
+if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions" ] && [ ! -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+  echo "ERROR: [P4] missing slim composition root src/compositions/core_host_slim under $SOURCE_ROOT" >&2
+  exit 2
+fi
+
+stage4_default_needed_backends() {
+  case "${STAGE3_HOST_PLATFORM:-}" in
+    darwin) printf 'c,wasm,vulkan,opencl,metal,lean,lua,vhdl\n' ;;
+    linux|windows) printf 'c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl\n' ;;
+    freebsd|openbsd|netbsd) printf 'c,wasm,vulkan,opencl,lean,lua,vhdl\n' ;;
+    simpleos) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
+    *) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
+  esac
+}
+
+stage4_resolve_needed_backends() {
+  case "$P4_NEEDED_BACKENDS" in
+    auto) stage4_default_needed_backends ;;
+    all) printf 'all\n' ;;
+    none) printf 'none\n' ;;
+    *) printf '%s\n' "$P4_NEEDED_BACKENDS" ;;
+  esac
+}
+
+stage4_backend_is_needed() {
+  _sbn_bdir=$1
+  _sbn_short=${_sbn_bdir#backend_}
+  _sbn_resolved=$(stage4_resolve_needed_backends)
+  case "$_sbn_resolved" in
+    none) return 1 ;;
+    all) return 0 ;;
+  esac
+  case ",$_sbn_resolved," in
+    *,"$_sbn_bdir",*|*,"$_sbn_short",*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Enforce platform/CPU policy and mandatory native_host_match tag check.
+stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
+
+# Spy debug (--xray) vs plain debug (--profile=dev --debug --no-strip without --xray):
+# Enabled (1) only on LLVM for darwin-{aarch64,x86_64}, non-musl linux-{x86_64,aarch64}, windows-x86_64.
+stage3_host_supports_spy() {
+  HOST_SPY_SUPPORTED=0
+  if [ "$BACKEND" != "llvm" ]; then
+    printf '0\n'
+    return 0
+  fi
+  case "${STAGE3_HOST_LIBC:-}" in
+    musl|*-musl)
+      printf '0\n'
+      return 0
+      ;;
+  esac
+  case "${STAGE3_RESOLVED_TARGET:-}" in
+    *-musl)
+      printf '0\n'
+      return 0
+      ;;
+  esac
+  case "${STAGE3_HOST_TAG:-}" in
+    *-musl)
+      printf '0\n'
+      return 0
+      ;;
+    darwin-aarch64|darwin-x86_64|linux-x86_64|linux-aarch64|windows-x86_64)
+      if [ -z "${STAGE3_SIMULATE_HOST:-}" ] && [ -z "${STAGE3_HOST_LIBC:-}" ] && [ "${STAGE3_HOST_PLATFORM:-}" = "linux" ]; then
+        if ldd --version 2>&1 | grep -qi musl; then
+          printf '0\n'
+          return 0
+        fi
+      fi
+      HOST_SPY_SUPPORTED=1
+      printf '1\n'
+      return 0
+      ;;
+    *)
+      HOST_SPY_SUPPORTED=0
+      printf '0\n'
+      return 0
+      ;;
+  esac
+}
+
+stage3_host_supports_spy >/dev/null
+if [ -n "$BACKEND_PLUGIN" ]; then
+  if [ "${SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS:-1}" = "0" ]; then
+    echo "STAGE3-E-DYNLIB-LOAD-DISABLED: SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS=0 forbids --backend-plugin" >&2
+    exit 2
+  fi
+  if [ "$PATH_CHECK" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ ! -f "$BACKEND_PLUGIN" ]; then
+    echo "STAGE3-E-BACKEND-PLUGIN-MISSING: --backend-plugin file does not exist: $BACKEND_PLUGIN" >&2
+    exit 2
+  fi
+fi
+
+case "$STAGE3_HOST_PLATFORM" in
+  windows)
+    WIN_DISPLAY="$WIN_CONFIG"
+    EXE_EXT=".exe"
+    DYN_EXT=".dll"
+    ;;
+  darwin)
+    WIN_DISPLAY="n/a"
+    EXE_EXT=""
+    DYN_EXT=".dylib"
+    ;;
+  *)
+    WIN_DISPLAY="n/a"
+    EXE_EXT=""
+    DYN_EXT=".so"
+    ;;
+esac
+
+if [ "$INTERNAL_LINKER_GATE" = "auto" ]; then
+  # ON by default (ELF + Mach-O hosts). Windows PE: the pure-Simple linker is not yet proven to emit PE, so OFF unless --with-internal-linker-gate.
+  if [ "$STAGE3_HOST_PLATFORM" != "windows" ]; then
+    INTERNAL_LINKER_GATE="1"
+  else
+    INTERNAL_LINKER_GATE="0"
+  fi
+elif [ "$INTERNAL_LINKER_GATE" = "1" ] && [ "$STAGE3_HOST_PLATFORM" = "windows" ]; then
+  echo "WARNING: --with-internal-linker-gate forced on windows; the pure-Simple linker is not proven to emit PE and the gate may fail" >&2
+fi
+
+detect_default_threads() {
+  if [ -n "$THREADS" ]; then
+    printf '%s\n' "$THREADS"
+    return 0
+  fi
+  t_cnt=""
+  case "$STAGE3_HOST_PLATFORM" in
+    darwin|freebsd|openbsd|netbsd)
+      if t_cnt=$(sysctl -n hw.ncpu 2>/dev/null); then :; else t_cnt=""; fi
+      ;;
+    linux)
+      if t_cnt=$(nproc 2>/dev/null); then :; elif t_cnt=$(getconf _NPROCESSORS_ONLN 2>/dev/null); then :; else t_cnt=""; fi
+      ;;
+    windows) t_cnt="${NUMBER_OF_PROCESSORS:-}" ;;
+    simpleos) t_cnt=4 ;;
+  esac
+  case "$t_cnt" in
+    ''|*[!0-9]*|0) t_cnt=4 ;;
+  esac
+  printf '%s\n' "$t_cnt"
+}
+
+resolve_abs_lexical() {
+  _ral_in=$1
+  case "$_ral_in" in
+    /*) _ral_abs=$_ral_in ;;
+    *) _ral_abs=$(pwd -P)/$_ral_in ;;
+  esac
+  if [ -d "$_ral_abs" ]; then
+    (CDPATH= cd -- "$_ral_abs" 2>/dev/null && pwd -P) && return 0
+  fi
+  _ral_tail=""
+  _ral_cur=$_ral_abs
+  while [ "$_ral_cur" != "/" ] && [ ! -d "$_ral_cur" ]; do
+    _ral_base=$(basename -- "$_ral_cur")
+    _ral_parent=$(dirname -- "$_ral_cur")
+    case "$_ral_base" in
+      ""|".") ;;
+      "..")
+        if [ -z "$_ral_tail" ]; then
+          _ral_tail=".."
+        else
+          _ral_tail="../$_ral_tail"
+        fi
+        ;;
+      *)
+        if [ -z "$_ral_tail" ]; then
+          _ral_tail=$_ral_base
+        else
+          _ral_tail="$_ral_base/$_ral_tail"
+        fi
+        ;;
+    esac
+    _ral_cur=$_ral_parent
+  done
+  if [ -d "$_ral_cur" ]; then
+    _ral_cur=$(CDPATH= cd -- "$_ral_cur" 2>/dev/null && pwd -P) || return 1
+  fi
+  _ral_old_ifs=$IFS
+  IFS='/'
+  set -f
+  for _ral_seg in $_ral_tail; do
+    case "$_ral_seg" in
+      ""|".") ;;
+      "..")
+        if [ "$_ral_cur" != "/" ]; then
+          _ral_cur=$(dirname -- "$_ral_cur")
+        fi
+        ;;
+      *)
+        if [ "$_ral_cur" = "/" ]; then
+          _ral_cur="/$_ral_seg"
+        else
+          _ral_cur="$_ral_cur/$_ral_seg"
+        fi
+        ;;
+    esac
+  done
+  set +f
+  IFS=$_ral_old_ifs
+  printf '%s\n' "$_ral_cur"
+}
+
+THREADS=$(detect_default_threads)
+BUILD_ROOT="${BUILD_ROOT:-$SOURCE_ROOT/build/phased-selfhost}"
+RUNTIME_PATH="${RUNTIME_PATH:-$BUILD_ROOT/seed/runtime}"
+P2_BIN="${P2_BIN:-$BUILD_ROOT/phase2/simple${EXE_EXT}}"
+P3A_DIR="$BUILD_ROOT/phase3-a"
+P3A_BIN="${P3A_BIN:-$P3A_DIR/simple${EXE_EXT}}"
+P3B_DIR="$BUILD_ROOT/phase3-b"
+P3B_BIN="${P3B_BIN:-$P3B_DIR/simple${EXE_EXT}}"
+P4_DIR="$BUILD_ROOT/p4-from-p3b"
+LOG_DIR="$BUILD_ROOT/logs"
+
+show_phased_menu() {
+  cat <<EOF
+============================================================
+  Simple Self-Hosted Phased Build (Phase 3 / Phase 4)
+  Host: ${STAGE3_HOST_TAG} | Target: ${STAGE3_RESOLVED_TARGET} [native_host_match=PASS]
+  Windows Config: ${WIN_DISPLAY} | P3 Compile: ${COMPILE_MODE} | Link: ${LINK_MODE} | Spy: ${HOST_SPY_SUPPORTED}
+============================================================
+  1) Phase 3a only          (P2 -> P3a, ${COMPILE_MODE} compile + ${LINK_MODE} link)
+  2) Phase 3a + 3b verify   (P2 -> P3a -> P3b)
+  3) Phase 4 only           (P3b -> P4a debug/dynlib/sanity -> P4b release + Stage 5 essentials)
+  4) Full Phase 3 + Phase 4 (P2 -> P3a -> P3b -> P4a -> P4b all)
+  5) Phase 3 (file-based parallel option: --compile-mode=file)
+  6) Phase 3 (phased HIR/MIR shard option: --compile-mode=shard)
+  0) Exit
+============================================================
+EOF
+  printf 'Select phased build option [0-6]: '
+  choice=""
+  read -r choice || choice="0"
+  case "$choice" in
+    1) PHASE="p3a" ;;
+    2) PHASE="p3" ;;
+    3) PHASE="p4" ;;
+    4) PHASE="all" ;;
+    5) PHASE="p3"; COMPILE_MODE="file"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
+    6) PHASE="p3"; COMPILE_MODE="shard"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
+    0|"") echo "Exiting phased build menu."; exit 0 ;;
+    *) echo "ERROR: invalid menu choice '$choice'" >&2; exit 2 ;;
+  esac
+}
+
+if [ "$FORCE_MENU" -eq 1 ]; then
+  show_phased_menu
+elif [ -z "$PHASE" ]; then
+  if [ "$PATH_CHECK" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
+    PHASE="all"
+  elif [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    show_phased_menu
+  else
+    echo "ERROR: --phase=p3a|p3b|p3|p4a|p4b|p4|all is required in non-interactive mode (or pass --menu / --path-check / --dry-run)." >&2
+    exit 2
+  fi
+fi
+
+case "$PHASE" in
+  p3a|p3b|p3|p4a|p4b|p4|all) ;;
+  *) echo "ERROR: invalid --phase='$PHASE' (expected p3a, p3b, p3, p4a, p4b, p4, or all)" >&2; exit 2 ;;
+esac
+
+# Only the standalone continuation may override the P3a producer. In p3/all
+# that path is an output and must retain its established build-root ownership.
+if [ "$PHASE" != p3b ] && { [ "$P3A_EXPLICIT" -eq 1 ] || [ -n "$P3A_SHA256" ]; }; then
+  echo "ERROR: --p3a-bin/--p3a-sha256 require --phase=p3b" >&2; exit 2
+fi
+if [ "$PHASE" = p3b ]; then
+  [ "$P3A_EXPLICIT" -eq 1 ] && [ -n "$P3A_BIN" ] || { echo 'ERROR: standalone P3b requires explicit --p3a-bin' >&2; exit 2; }
+  case "$P3A_SHA256" in ''|*[!0-9a-f]*) echo 'ERROR: P3b requires an exact lowercase P3a SHA-256' >&2; exit 2 ;; esac
+  [ "${#P3A_SHA256}" -eq 64 ] || { echo 'ERROR: P3a SHA-256 must have 64 digits' >&2; exit 2; }
+fi
+
+p3b_host=$(uname -s)
+if [ -n "$P3B_CACHE_FROM" ]; then
+  case "$p3b_host" in Linux|MINGW*|MSYS*|CYGWIN*) ;; *) echo "ERROR: unsupported P3b cache host" >&2; exit 2 ;; esac
+fi
+if [ -n "$P3B_CACHE_FROM" ] && [ "$PHASE" != p3b ]; then
+  echo 'ERROR: --p3b-cache-from requires --phase=p3b' >&2; exit 2
+fi
+
+PATH_ACTION_COUNT=0
+
+emit_path_action() {
+  pa_phase=$1
+  pa_step=$2
+  pa_cmode=$3
+  pa_lmode=$4
+  pa_xray=$5
+  pa_rel=$6
+  PATH_ACTION_COUNT=$((PATH_ACTION_COUNT + 1))
+  printf 'PATH_ACTION|script=build-phase3-phase4.shs|platform=%s|cpu=%s|win_config=%s|phase=%s|step=%s|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
+    "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$WIN_DISPLAY" "$pa_phase" "$pa_step" "$pa_cmode" "$pa_lmode" "$pa_xray" "$pa_rel"
+}
+
+run_path_check() {
+  PATH_ACTION_COUNT=0
+  p4_lmode_label="$LINK_MODE"
+  if [ "$P4_LINK_MODE" = "one-binary" ]; then
+    p4_lmode_label="one-binary"
+  else
+    p4_lmode_label="dynlib"
+  fi
+
+  emit_path_action "init" "native-host-match-check" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+
+  case "$PHASE" in
+    p3a|p3|all)
+      emit_path_action "p3a" "compile-bootstrap-stage3" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3a" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3a" "hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
+      ;;
+  esac
+
+  case "$PHASE" in
+    p3b|p3|all)
+      emit_path_action "p3b" "compile-bootstrap-stage3-selfhost" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3b" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3b" "hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
+      ;;
+  esac
+
+  case "$PHASE" in
+    p4|p4a|p4b)
+      emit_path_action "p4" "producer-hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
+      ;;
+  esac
+
+  case "$PHASE" in
+    p4a|p4|all)
+      emit_path_action "p4" "cli-debug-xray" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p4" "dynlib-backends-debug" "$COMPILE_MODE" "dynlib" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p4" "dynlib-backends-sanity" "$COMPILE_MODE" "dynlib" "$HOST_SPY_SUPPORTED" "0"
+      if [ "$PHASE" = "p4a" ]; then
+        emit_path_action "p4" "p4a-sanity-gate" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "0"
+      fi
+      if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
+        echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a failure; blocking Phase 4b" >&2
+        return 1
+      fi
+      ;;
+  esac
+
+  case "$PHASE" in
+    p4b|p4|all)
+      if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
+        echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a failure; blocking Phase 4b" >&2
+        return 1
+      fi
+      emit_path_action "p4" "cli-release" "$COMPILE_MODE" "$p4_lmode_label" "0" "1"
+      emit_path_action "p4" "dynlib-backends-release" "$COMPILE_MODE" "dynlib" "0" "1"
+      if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+        emit_path_action "p4" "stage5-simple_test_runner" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_build_runner" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_lsp_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_provider" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_build_progress" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_dynsmf_status" "$COMPILE_MODE" "one-binary" "0" "1"
+      fi
+      if [ "$INTERNAL_LINKER_GATE" = "1" ]; then
+        emit_path_action "p4" "cli-internal-linker" "$COMPILE_MODE" "one-binary" "0" "1"
+      fi
+      emit_path_action "p4" "smoke-gates" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "1"
+      ;;
+  esac
+
+  printf 'PATH_SUMMARY|script=build-phase3-phase4.shs|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
+    "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$STAGE3_RESOLVED_TARGET" "$PATH_ACTION_COUNT"
+}
+
+if [ "$PATH_CHECK" -eq 1 ]; then
+  run_path_check
+  exit $?
+fi
+
+# Every P4 native-build carries the K1 composition root that P3 used. Without
+# it the fail-closed stub src/compiler/80.driver/bootstrap_k1_selected.spl
+# (policy "unselected") links and every command dies with PLUG-E-K1-POLICY.
+p4_require_k1_root() {
+  case "${STAGE3_POLICY_K1_ROOT:-}" in
+    src/compositions/kernel_*) ;;
+    *)
+      echo "ERROR: [P4] invalid K1 composition root '${STAGE3_POLICY_K1_ROOT:-}' from stage3 policy" >&2
+      exit 1
+      ;;
+  esac
+}
+
+build_p3_sources_str() {
+  _bp3_out="$STAGE3_POLICY_SOURCE_ARGS"
+  if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    # P3 keeps src/os: main.spl's closure reaches os.* (e.g. app/cli/bootstrap_driver_provider_client_v1.spl)
+    # and core_host_slim provides no os.* modules, so only the slim root is added.
+    _bp3_out=$(printf '%s\n' "$_bp3_out" | sed -e 's#--source src/compiler#--source src/compositions/core_host_slim --source src/compiler#')
+  fi
+  printf '%s\n' "$_bp3_out"
+}
+
+build_p4_sources_str() {
+  _bps_out="--source $STAGE3_POLICY_K1_ROOT --source src/compositions/cuda_disabled"
+  if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    _bps_out="$_bps_out --source src/compositions/core_host_slim"
+  fi
+  if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+    _bps_out="$_bps_out --source src/compositions/backends_host_only"
+  fi
+  _bps_out="$_bps_out --source src/compiler --source src/app --source src/lib"
+  if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+    _bps_out="$_bps_out --source src/os"
+  fi
+  if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+    _bps_out="$_bps_out --source src/plugins"
+  fi
+  printf '%s\n' "$_bps_out"
+}
+
+case "$PHASE" in
+  p4a|p4b|p4|all) p4_require_k1_root ;;
+esac
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "# === DRY-RUN: scripts/bootstrap/build-phase3-phase4.shs ==="
+  echo "HOST_TAG=$STAGE3_HOST_TAG"
+  echo "TARGET=$STAGE3_RESOLVED_TARGET"
+  echo "NATIVE_HOST_MATCH=true"
+  echo "WIN_CONFIG=$WIN_DISPLAY"
+  echo "PHASE=$PHASE"
+  [ "$PHASE" != p3b ] || echo "P3B_CACHE_FROM=${P3B_CACHE_FROM:-fresh}"
+  echo "COMPILE_MODE=$COMPILE_MODE"
+  echo "LINK_MODE=$LINK_MODE"
+  echo "P4_LINK_MODE=$P4_LINK_MODE"
+  echo "P4_NEEDED_BACKENDS=$(stage4_resolve_needed_backends)"
+  echo "P4_COMPOSITION=$P4_COMPOSITION"
+  echo "P4_CLOSURE_BUDGET=$P4_CLOSURE_BUDGET"
+  echo "P4_SLIM_ACCEPTANCE=$P4_SLIM_ACCEPTANCE"
+  echo "P4_STAGE5_TOOLS=$P4_STAGE5_TOOLS"
+  echo "BUILD_LINKER=$BUILD_LINKER"
+  echo "INTERNAL_LINKER_GATE=$INTERNAL_LINKER_GATE"
+  echo "HOST_SPY_SUPPORTED=$HOST_SPY_SUPPORTED"
+  echo "THREADS=$THREADS"
+  if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
+    echo "P3_PROFILE=dev-spy-debug"
+  else
+    echo "P3_PROFILE=dev-plain-debug"
+  fi
+  echo "P4_ORDER=p4a_then_p4b"
+  echo "SIMULATE_P4A_FAIL=$SIMULATE_P4A_FAIL"
+  stage3_print_policy_env "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
+  if [ "$STAGE3_HOST_PLATFORM" = "windows" ] && [ "$WIN_CONFIG" = "msvc" ]; then
+    echo 'export CL="/TC"'
+    echo 'export MSYS2_ENV_CONV_EXCL="CL="'
+  fi
+  dry_p3_sources=$(build_p3_sources_str)
+  dry_plugin_arg=""
+  if [ -n "$BACKEND_PLUGIN" ]; then
+    dry_plugin_arg=" --backend-plugin $BACKEND_PLUGIN"
+  fi
+  dry_debug_flags="--profile=dev --debug --no-strip"
+  if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
+    dry_debug_flags="$dry_debug_flags --xray"
+  fi
+  case "$PHASE" in
+    p3a|p3|all)
+      p3_mode_flag="dynload"
+      [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
+      echo "CMD_P3A: $P2_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P3A_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/main.spl -o $P3A_BIN"
+      ;;
+  esac
+  case "$PHASE" in
+    p3b|p3|all)
+      p3_mode_flag="dynload"
+      [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
+      echo "CMD_P3B: $P3A_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P3B_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/main.spl -o $P3B_BIN"
+      ;;
+  esac
+  dry_p4_sources=$(build_p4_sources_str)
+  case "$PHASE" in
+    p4a|p4|all)
+      echo "CMD_P4_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
+      echo "CMD_P4_DEBUG_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/dynlibs-debug/cache --runtime-path $RUNTIME_PATH"
+      echo "CMD_P4_DEBUG_SANITY: $P4_DIR/bin/simple-debug${EXE_EXT} --version && run_stage3_hello P4a-debug"
+      if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
+        echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
+        exit 1
+      fi
+      ;;
+  esac
+  case "$PHASE" in
+    p4b|p4|all)
+      if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
+        echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
+        exit 1
+      fi
+      echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
+      echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
+      if [ "$P4_SLIM_ACCEPTANCE" = "1" ]; then
+        echo "CMD_P4_SLIM_ACCEPTANCE: sh $SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs --compiler $P4_DIR/bin/simple${EXE_EXT} --debug-compiler $P4_DIR/bin/simple-debug${EXE_EXT} --root $SOURCE_ROOT --results-dir $P4_DIR/slim-core-acceptance"
+      fi
+      ;;
+  esac
+  exit 0
+fi
+
+# Live execution helpers
+if [ -n "$MEM_GUARD_SCRIPT" ] && [ -f "$MEM_GUARD_SCRIPT" ]; then
+  . "$MEM_GUARD_SCRIPT"
+fi
+
+apply_windows_toolchain_env() {
+  if [ "$STAGE3_HOST_PLATFORM" = "windows" ]; then
+    export OS="${OS:-Windows_NT}"
+    if [ "$WIN_CONFIG" = "msvc" ]; then
+      export SIMPLE_WINDOWS_ABI="msvc"
+      export SIMPLE_LINKER_FLAVOR="msvc"
+      export CL="/TC"
+      case ";${MSYS2_ENV_CONV_EXCL:-};" in
+        *";CL="*) ;;
+        *) export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+${MSYS2_ENV_CONV_EXCL};}CL=" ;;
+      esac
+    else
+      export SIMPLE_WINDOWS_ABI="gnu"
+      export SIMPLE_LINKER_FLAVOR="gnu"
+    fi
+  fi
+}
+
+apply_build_linker_env() {
+  case "${BUILD_LINKER:-auto}" in
+    internal) export SIMPLE_LINKER="internal" ;;
+    auto|external|"")
+      if unset SIMPLE_LINKER 2>/dev/null; then :; fi
+      ;;
+  esac
+}
+
+run_guarded_cmd() {
+  rg_label=$1
+  rg_log=$2
+  shift 2
+  if command -v run_with_mem_guard >/dev/null 2>&1; then
+    run_with_mem_guard "$rg_label" "$rg_log" "$@"
+  else
+    (
+      for rg_k in $(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/{print $1}'); do
+        case "$rg_k" in
+          HOME|USER|LOGNAME|SHELL|PATH|TMPDIR|TMP|TEMP|LANG|LC_ALL|LC_CTYPE|TZ|TERM|CI|PWD|OLDPWD|SHLVL|_) ;;
+          CC|CXX|CFLAGS|CPATH|LIBRARY_PATH|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET|HOMEBREW_PREFIX) ;;
+          LLVM_PREFIX|LLVM_SYS_231_PREFIX|LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING|RUST_LOG) ;;
+          MALLOC_ARENA_MAX|MALLOC_TRIM_THRESHOLD_|XDG_CACHE_HOME) ;;
+          SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|OS|INCLUDE|LIB|LIBPATH|CL|MSYS2_ENV_CONV_EXCL|MSYS2_ARG_CONV_EXCL) ;;
+          SIMPLE_*) ;;
+          *)
+            if unset "$rg_k" 2>/dev/null; then
+              :
+            fi
+            ;;
+        esac
+      done
+      exec "$@"
+    ) >"$rg_log" 2>&1
+  fi
+}
+
+sign_stage_outputs() {
+  ss_dir=$1
+  ss_bin=$2
+  if [ "$STAGE3_HOST_PLATFORM" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+    if [ -d "$ss_dir/lib" ]; then
+      for dylib in "$ss_dir/lib/"*.dylib; do
+        [ -f "$dylib" ] || continue
+        codesign -s - --force "$dylib"
+      done
+    fi
+    codesign -s - --force "$ss_bin"
+  fi
+  if chmod 0755 "$ss_bin" 2>/dev/null; then :; fi
+}
+
+verify_stage3_dynlibs() {
+  vs_label=$1
+  vs_dir=$2
+  if [ "${SIMPLE_STAGE3_BUILD_EXTRA_DYNLIBS:-0}" = "1" ]; then
+    return 0
+  fi
+  for bad_lib in \
+    "$vs_dir"/lib/libbackend_* "$vs_dir"/lib/*cuda* "$vs_dir"/lib/*vulkan* \
+    "$vs_dir"/libbackend_* "$vs_dir"/*cuda* "$vs_dir"/*vulkan*; do
+    if [ -e "$bad_lib" ]; then
+      echo "ERROR: [$vs_label] Unneeded non-native dynlib built in Stage 3: $bad_lib" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Exact candidate execution gate: a banner alone cannot authorize a dependent phase.
+run_stage3_hello() (
+  s3h_label=$1
+  s3h_candidate=$2
+  s3h_dir=$3/hello
+  case "$(uname -s)" in
+    MSYS*|MINGW*|CYGWIN*) ;; # shared helper owns the native-child watchdog
+    *) command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || {
+      echo "ERROR: [$s3h_label] bounded Hello execution requires timeout or gtimeout" >&2
+      return 1
+    } ;;
+  esac
+  mkdir -p "$s3h_dir/cache" "$s3h_dir/tmp" || return $?
+  s3h_source="test/04_smoke/bootstrap_hello_world.spl"
+  s3h_out="$s3h_dir/hello${EXE_EXT}"
+  rm -f "$s3h_out" "$s3h_dir/stdout" "$s3h_dir/expected"
+  # Frozen tracked fixture is admitted by the source inventory; external generated
+  # entries are refused by the shard source-authority gate.
+  [ -f "$SOURCE_ROOT/$s3h_source" ] || return 1
+  printf 'hello\n' >"$s3h_dir/expected"
+  cd "$SOURCE_ROOT" || return $?
+  stage3_apply_native_host_link_policy "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" one-binary || return $?
+  apply_windows_toolchain_env || return $?
+  apply_build_linker_env
+  unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_FILE_WORKERS
+  export SIMPLE_BINARY="$s3h_candidate"
+  export SIMPLE_PROJECT_ROOT="$SOURCE_ROOT"
+  export SIMPLE_LIB="$SOURCE_ROOT/src"
+  export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+  export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+  export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+  export SIMPLE_NATIVE_BUILD_CACHE_DIR="$s3h_dir/cache"
+  export SIMPLE_FRONTEND_CACHE_DIR="$s3h_dir/cache/frontend"
+  export SIMPLE_HIR_CACHE_DIR="$s3h_dir/cache/hir"
+  export SIMPLE_CACHE_SCOPE="${s3h_label}-hello"
+  export TMPDIR="$s3h_dir/tmp"
+  set -- --target "$STAGE3_RESOLVED_TARGET" --backend "$BACKEND" \
+    --runtime-bundle core-c-bootstrap --runtime-path "$RUNTIME_PATH" \
+    --mode one-binary --threads 1 --cache-dir "$s3h_dir/cache" "$s3h_source" -o "$s3h_out"
+  if [ -n "$BACKEND_PLUGIN" ]; then
+    set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+  fi
+  # run_timeout is inherited by the guarded shell; no exported-function dependency.
+  run_guarded_cmd "$s3h_label-hello-compile" "$s3h_dir/compile.log" \
+    sh -c '. "$1"; shift; run_timeout 900 "$@"' _ \
+    "$SCRIPT_DIR/lib/run-timeout.shs" "$s3h_candidate" native-build "$@" || return $?
+  if [ ! -x "$s3h_out" ] || [ "$(wc -c <"$s3h_out" | tr -d ' ')" -le 1024 ]; then
+    echo "ERROR: [$s3h_label] Hello artifact missing, non-executable or vacuous" >&2
+    return 1
+  fi
+  sign_stage_outputs "$s3h_dir" "$s3h_out" || return $?
+  if [ "${STAGE3_HOST_PLATFORM:-}" = "simpleos" ] && [ -n "${SIMPLE_SIMPLEOS_QEMU_RUNNER:-}" ]; then
+    run_guarded_cmd "$s3h_label-hello-run" "$s3h_dir/stdout" \
+      sh -c '. "$1"; shift; run_timeout 60 "$@"' _ \
+      "$SCRIPT_DIR/lib/run-timeout.shs" "$SIMPLE_SIMPLEOS_QEMU_RUNNER" "$s3h_out" || return $?
+  else
+    run_guarded_cmd "$s3h_label-hello-run" "$s3h_dir/stdout" \
+      sh -c '. "$1"; shift; run_timeout 30 "$@"' _ \
+      "$SCRIPT_DIR/lib/run-timeout.shs" "$s3h_out" || return $?
+  fi
+  cmp "$s3h_dir/expected" "$s3h_dir/stdout" || return $?
+)
+
+run_stage3_step() {
+  s3_label=$1
+  s3_producer=$2
+  s3_dir=$3
+  s3_out=$4
+  s3_scope=$5
+
+  [ -x "$s3_producer" ] || { echo "ERROR: [$s3_label] producer binary missing or not executable: $s3_producer" >&2; exit 2; }
+  mkdir -p "$s3_dir/tmp" "$s3_dir/cache/frontend" "$s3_dir/cache/hir" "$s3_dir/hello/cache" "$LOG_DIR"
+  rm -rf "$s3_dir/lib"
+  rm -f "$s3_out" "${s3_out}.go-to-end.sdn"
+
+  p3_mode_flag="dynload"
+  [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
+
+  s3_log="$LOG_DIR/${s3_scope}.log"
+  echo "=== [$s3_label] Building Stage 3 ($COMPILE_MODE mode, link=$LINK_MODE, spy=${HOST_SPY_SUPPORTED:-0}, threads=$THREADS) -> $s3_out ==="
+
+  (
+    cd "$SOURCE_ROOT"
+    stage3_apply_native_host_link_policy "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE" || exit 1
+    apply_windows_toolchain_env
+    apply_build_linker_env
+    export TMPDIR="$s3_dir/tmp"
+    export SIMPLE_LIB="$SOURCE_ROOT/src"
+    export SIMPLE_CACHE_SCOPE="$s3_scope"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$s3_dir/cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$s3_dir/cache/hir"
+    export SIMPLE_NATIVE_ARENA_DECLS="1"
+    export SIMPLE_NO_STUB_FALLBACK="1"
+    export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+    export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+    export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+    export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+    export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+    export SIMPLE_NATIVE_BUILD_CACHE_DIR="$s3_dir/cache"
+    export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+    export SIMPLE_NATIVE_RUNTIME_BUNDLE="core-c-bootstrap"
+    export SIMPLE_BINARY="$s3_producer"
+    if [ "$P4_COMPOSITION" = "core-host-slim" ]; then
+      export SIMPLE_CLOSURE_ATTRIBUTION="1"
+    fi
+    # Keep all 6 SIMPLE_STAGE3_* host-match / primitive-archive / dynlib-policy vars exported in BOTH shard and file modes!
+    set -- \
+      --target "$STAGE3_RESOLVED_TARGET" \
+      --backend "$BACKEND" \
+      --runtime-bundle core-c-bootstrap \
+      $(build_p3_sources_str)
+    set -- "$@" --entry-closure
+    set -- "$@" --profile=dev --debug --no-strip
+    if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+      set -- "$@" --xray
+    fi
+    if [ "$COMPILE_MODE" = "shard" ]; then
+      set -- "$@" --go-to-end
+    fi
+    if [ -n "$BACKEND_PLUGIN" ]; then
+      set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+    fi
+    set -- "$@" \
+      --threads "$THREADS" \
+      --cache-dir "$s3_dir/cache" \
+      --mode "$p3_mode_flag" \
+      --runtime-path "$RUNTIME_PATH" \
+      --entry src/app/cli/main.spl \
+      -o "$s3_out"
+    run_guarded_cmd "$s3_label" "$s3_log" "$s3_producer" native-build "$@"
+  ) || return $?
+
+  # P3 is report-only for closure size regardless of --closure-budget (budget gates P4a/P4b only).
+  s3_saved_budget=$P4_CLOSURE_BUDGET
+  P4_CLOSURE_BUDGET=0
+  check_p4_closure_budget "p3-$s3_scope" "$s3_log" || { P4_CLOSURE_BUDGET=$s3_saved_budget; return 1; }
+  P4_CLOSURE_BUDGET=$s3_saved_budget
+  verify_stage3_dynlibs "$s3_label" "$s3_dir"
+  sign_stage_outputs "$s3_dir" "$s3_out"
+  s3_version_out=$("$s3_out" --version) || return $?
+  printf '%s\n' "$s3_version_out" | grep -Eq '^Simple v[^[:space:]]+$' || return $?
+  run_stage3_hello "$s3_label" "$s3_out" "$s3_dir" || return $?
+  echo "=== [$s3_label] PASS ($s3_out) ==="
+}
+
+run_stage4_backend_dynlibs() {
+  rsd_kind=$1
+  rsd_cache=$2
+  rsd_out_dir=$3
+
+  if [ "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}" = "0" ] || [ "${SIMPLE_P4_SKIP_PLUGIN_BUILDS:-0}" = "1" ]; then
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping plugin dynlib builds ==="
+    return 0
+  fi
+
+  rsd_needed_resolved=$(stage4_resolve_needed_backends)
+  if [ "$rsd_needed_resolved" = "none" ]; then
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping plugin dynlib builds (needed-backends=none) ==="
+    return 0
+  fi
+
+  rsd_has_entry=0
+  for rsd_pe in "$SOURCE_ROOT"/src/plugins/backend_*/provider_entry.spl; do
+    if [ -f "$rsd_pe" ]; then
+      rsd_has_entry=1
+      break
+    fi
+  done
+  if [ "$rsd_has_entry" -eq 0 ]; then
+    if [ "${SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS:-0}" = "1" ]; then
+      echo "ERROR: [P4:${rsd_kind}:dynlib-backends] no src/plugins/backend_*/provider_entry.spl entries present" >&2
+      return 1
+    fi
+    echo "=== [P4:${rsd_kind}:dynlib-backends] No src/plugins/backend_*/provider_entry.spl entries present; skipping ==="
+    return 0
+  fi
+
+  case "$STAGE3_HOST_PLATFORM" in
+    darwin) rsd_ext="dylib" ;;
+    windows) rsd_ext="dll" ;;
+    *) rsd_ext="so" ;;
+  esac
+
+  rsd_skip_norm=$(printf ',%s,' "${SIMPLE_P4_DYNLIB_SKIP_BUILTINS:-}" | tr ' \t' ',,')
+  rsd_built=0
+
+  for rsd_pe in "$SOURCE_ROOT"/src/plugins/backend_*/provider_entry.spl; do
+    [ -f "$rsd_pe" ] || continue
+    rsd_bdir=$(basename -- "$(dirname -- "$rsd_pe")")
+    rsd_bshort=${rsd_bdir#backend_}
+    if ! stage4_backend_is_needed "$rsd_bdir"; then
+      echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping $rsd_bdir (not in needed-backends=$rsd_needed_resolved) ==="
+      continue
+    fi
+    case "$rsd_skip_norm" in
+      *",$rsd_bdir,"*|*",$rsd_bshort,"*)
+        echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping $rsd_bdir (SIMPLE_P4_DYNLIB_SKIP_BUILTINS) ==="
+        continue
+        ;;
+    esac
+    rsd_entry_rel="src/plugins/$rsd_bdir/provider_entry.spl"
+    if [ "$rsd_kind" = "debug" ]; then
+      rsd_lib="$rsd_out_dir/lib${rsd_bdir}-${STAGE3_RESOLVED_TARGET}-v1-debug.${rsd_ext}"
+      rsd_scope="stage4-dynlib-debug"
+    else
+      rsd_lib="$rsd_out_dir/lib${rsd_bdir}-${STAGE3_RESOLVED_TARGET}-v1.${rsd_ext}"
+      rsd_scope="stage4-dynlib-release"
+    fi
+
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Building $rsd_lib ==="
+    (
+      cd "$SOURCE_ROOT"
+      if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
+      apply_windows_toolchain_env
+      apply_build_linker_env
+      export TMPDIR="$P4_DIR/dynlibs-${rsd_kind}/tmp"
+      export SIMPLE_LIB="$SOURCE_ROOT/src"
+      export SIMPLE_BOOTSTRAP="1"
+      export SIMPLE_BOOTSTRAP_STAGE4="1"
+      export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+      export SIMPLE_NATIVE_GO_TO_END="1"
+      export SIMPLE_CACHE_SCOPE="$rsd_scope"
+      export SIMPLE_FRONTEND_CACHE="1"
+      export SIMPLE_FRONTEND_CACHE_DIR="$rsd_cache/frontend"
+      export SIMPLE_HIR_CACHE="1"
+      export SIMPLE_HIR_CACHE_DIR="$rsd_cache/hir"
+      export SIMPLE_NATIVE_ARENA_DECLS="1"
+      export SIMPLE_NO_STUB_FALLBACK="1"
+      export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+      export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+      export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+      export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+      export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+      export SIMPLE_NATIVE_BUILD_CACHE_DIR="$rsd_cache"
+      export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+      export SIMPLE_BINARY="$P3B_BIN"
+      if [ "$COMPILE_MODE" = "shard" ]; then
+        export SIMPLE_FILE_WORKERS="0"
+        export SIMPLE_HIR_SHARDING="1"
+        export SIMPLE_MIR_SHARDING="1"
+      else
+        export SIMPLE_FILE_WORKERS="1"
+        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+      fi
+      set -- \
+        --target "$STAGE3_RESOLVED_TARGET" \
+        --backend "$BACKEND" \
+        --runtime-bundle core-c-bootstrap \
+        --source "$STAGE3_POLICY_K1_ROOT" \
+        --source src/compiler \
+        --source src/app \
+        --source src/lib \
+        --source src/plugins \
+        --entry-closure \
+        --emit-shared \
+        --timeout 14400
+      if [ "$rsd_kind" = "debug" ]; then
+        set -- "$@" --profile=dev --debug --no-strip
+        if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+          set -- "$@" --xray
+        fi
+      else
+        set -- "$@" --profile=prod --release --strip
+      fi
+      set -- "$@" \
+        --threads "$THREADS" \
+        --cache-dir "$rsd_cache" \
+        --entry "$rsd_entry_rel" \
+        --runtime-path "$RUNTIME_PATH" \
+        -o "$rsd_lib"
+      run_guarded_cmd "P4-${rsd_kind}-${rsd_bdir}" "$LOG_DIR/p4-${rsd_kind}-${rsd_bdir}.log" "$P3B_BIN" native-build "$@"
+    ) || return $?
+    [ -f "$rsd_lib" ] || { echo "ERROR: [P4:${rsd_kind}] missing dynlib artifact: $rsd_lib" >&2; return 1; }
+    if [ "$STAGE3_HOST_PLATFORM" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+      codesign -s - --force "$rsd_lib" || return $?
+    fi
+    rsd_built=$((rsd_built + 1))
+  done
+  if [ "${SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS:-0}" = "1" ] && [ "$rsd_built" -eq 0 ]; then
+    echo "ERROR: [P4:${rsd_kind}:dynlib-backends] zero backend dynlibs built" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_p4_closure_budget() {
+  _cpb_stage=$1
+  _cpb_log=$2
+  [ "$P4_CLOSURE_BUDGET" -gt 0 ] || [ "$P4_COMPOSITION" = "core-host-slim" ] || return 0
+  _cpb_measured=$(sed -n 's/.*phase=source_closure.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_cpb_log" 2>/dev/null | tail -n 1)
+  if [ -z "$_cpb_measured" ]; then
+    _cpb_measured=$(sed -n 's/.*selected_source[=:] *\([0-9][0-9]*\).*/\1/p' "$_cpb_log" 2>/dev/null | tail -n 1)
+  fi
+  mkdir -p "$P4_DIR"
+  _cpb_status="PASS"
+  [ "$P4_CLOSURE_BUDGET" -gt 0 ] || _cpb_status="REPORT"
+  if [ -z "$_cpb_measured" ]; then
+    _cpb_status="UNKNOWN"
+  elif [ "$P4_CLOSURE_BUDGET" -gt 0 ] && [ "$_cpb_measured" -gt "$P4_CLOSURE_BUDGET" ]; then
+    _cpb_status="FAIL"
+  fi
+  cat > "$P4_DIR/closure-budget-$_cpb_stage.sdn" <<EOF_CB
+closure_budget_v1:
+  composition: "$P4_COMPOSITION"
+  stage: "$_cpb_stage"
+  budget: $P4_CLOSURE_BUDGET
+  measured: "${_cpb_measured:-unknown}"
+  status: "$_cpb_status"
+EOF_CB
+  if [ "$_cpb_status" = "FAIL" ]; then
+    echo "ERROR: [G-P4-CLOSURE-BUDGET] $_cpb_stage closure ${_cpb_measured} exceeds budget ${P4_CLOSURE_BUDGET}" >&2
+    return 1
+  fi
+  echo "=== [G-P4-CLOSURE-BUDGET] $_cpb_stage closure=${_cpb_measured:-unknown} budget=$P4_CLOSURE_BUDGET status=$_cpb_status ==="
+}
+
+run_p4a_debug_spy() {
+  [ -x "$P3B_BIN" ] || { echo "ERROR: [P4a] Phase 3b compiler not executable: $P3B_BIN" >&2; exit 2; }
+  mkdir -p "$P4_DIR/bin" "$P4_DIR/bin/lib" "$P4_DIR/essentials" \
+    "$P4_DIR/cli-debug/tmp" "$P4_DIR/cli-debug/cache/frontend" "$P4_DIR/cli-debug/cache/hir" \
+    "$P4_DIR/dynlibs-debug/tmp" "$P4_DIR/dynlibs-debug/cache/frontend" "$P4_DIR/dynlibs-debug/cache/hir" \
+    "$LOG_DIR"
+
+  p4_dbg_bin="$P4_DIR/bin/simple-debug${EXE_EXT}"
+  p4a_status_file="$P4_DIR/p4a-sanity.status"
+  rm -f "$p4a_status_file"
+  printf 'RUNNING\n' > "$p4a_status_file"
+
+  echo "=== [P4a:cli-debug-xray] Building Stage 4 Debug CLI (spy=${HOST_SPY_SUPPORTED:-0}) ($p4_dbg_bin) ==="
+  (
+    cd "$SOURCE_ROOT"
+    if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
+    apply_windows_toolchain_env
+    apply_build_linker_env
+    export TMPDIR="$P4_DIR/cli-debug/tmp"
+    export SIMPLE_LIB="$SOURCE_ROOT/src"
+    export SIMPLE_BOOTSTRAP="1"
+    export SIMPLE_BOOTSTRAP_STAGE4="1"
+    export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+    export SIMPLE_NATIVE_GO_TO_END="1"
+    export SIMPLE_CACHE_SCOPE="stage4-debug"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$P4_DIR/cli-debug/cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$P4_DIR/cli-debug/cache/hir"
+    export SIMPLE_NATIVE_ARENA_DECLS="1"
+    export SIMPLE_NO_STUB_FALLBACK="1"
+    export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+    export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+    export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+    export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+    export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+    export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/cli-debug/cache"
+    export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+    export SIMPLE_BINARY="$P3B_BIN"
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
+      export SIMPLE_CLOSURE_ATTRIBUTION="1"
+    fi
+    if [ "$COMPILE_MODE" = "shard" ]; then
+      export SIMPLE_FILE_WORKERS="0"
+      export SIMPLE_HIR_SHARDING="1"
+      export SIMPLE_MIR_SHARDING="1"
+    else
+      export SIMPLE_FILE_WORKERS="1"
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+    fi
+
+    set -- \
+      --target "$STAGE3_RESOLVED_TARGET" \
+      --backend "$BACKEND" \
+      --runtime-bundle core-c-bootstrap \
+      --source "$STAGE3_POLICY_K1_ROOT" \
+      --source src/compositions/cuda_disabled
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+      set -- "$@" --source src/compositions/core_host_slim
+    fi
+    if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+      set -- "$@" --source src/compositions/backends_host_only
+    fi
+    set -- "$@" \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib
+    if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+      set -- "$@" --source src/os
+    fi
+    if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+      set -- "$@" --source src/plugins
+    fi
+    set -- "$@" --entry-closure
+    if [ -n "$BACKEND_PLUGIN" ]; then
+      set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+    fi
+    set -- "$@" \
+      --timeout 14400 \
+      --profile=dev --debug --no-strip
+    if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+      set -- "$@" --xray
+    fi
+    set -- "$@" \
+      --threads "$THREADS" \
+      --cache-dir "$P4_DIR/cli-debug/cache" \
+      --mode "$P4_LINK_MODE" \
+      --entry src/app/cli/main.spl \
+      --runtime-path "$RUNTIME_PATH" \
+      -o "$p4_dbg_bin"
+    run_guarded_cmd "P4-cli-debug-xray" "$LOG_DIR/p4-cli-debug-xray.log" "$P3B_BIN" native-build "$@"
+  ) || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] P4a cli-debug-xray build failed; blocking P4b" >&2
+    return 1
+  }
+  check_p4_closure_budget "p4a-cli-debug" "$LOG_DIR/p4-cli-debug-xray.log" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+  sign_stage_outputs "$P4_DIR/bin" "$p4_dbg_bin" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+
+  if [ "${SIMULATE_P4A_FAIL:-0}" -eq 1 ]; then
+    printf 'FAIL\n' > "$p4a_status_file"
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
+    return 1
+  fi
+
+  run_stage4_backend_dynlibs "debug" "$P4_DIR/dynlibs-debug/cache" "$P4_DIR/bin/lib" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] P4a debug backend dynlibs failed; blocking P4b" >&2
+    return 1
+  }
+
+  echo "=== [P4a:dynlib-backends-sanity] Verifying P4a debug CLI and dynlib sanity ==="
+  p4_dbg_ver=$("$p4_dbg_bin" --version) || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+  [ -n "$p4_dbg_ver" ] || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+  run_stage3_hello "P4a-debug" "$p4_dbg_bin" "$P4_DIR/cli-debug/sanity" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+
+  printf 'PASS\n' > "$p4a_status_file"
+  echo "=== [P4a] PASS (G-P4A-DYN-SPY-SANITY) ==="
+}
+
+run_p4b_release() {
+  [ -x "$P3B_BIN" ] || { echo "ERROR: [P4b] Phase 3b compiler not executable: $P3B_BIN" >&2; exit 2; }
+  p4a_status_file="$P4_DIR/p4a-sanity.status"
+  if [ "${SIMULATE_P4A_FAIL:-0}" -eq 1 ]; then
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity failure; blocking Phase 4b" >&2
+    return 1
+  fi
+  if [ "${SIMPLE_P4B_REQUIRE_P4A_PASS:-1}" = "1" ]; then
+    p4a_cur_status=""
+    if [ -f "$p4a_status_file" ]; then
+      p4a_cur_status=$(cat "$p4a_status_file" 2>/dev/null || true)
+    fi
+    if [ "$p4a_cur_status" != "PASS" ] && [ "${SIMPLE_P4A_SANITY_PASSED:-0}" != "1" ]; then
+      echo "ERROR: [G-P4A-DYN-SPY-SANITY] Phase 4a sanity gate has not passed (status=${p4a_cur_status:-MISSING}); blocking Phase 4b" >&2
+      return 1
+    fi
+  fi
+
+  mkdir -p "$P4_DIR/bin" "$P4_DIR/bin/lib" "$P4_DIR/essentials" \
+    "$P4_DIR/cli-release/tmp" "$P4_DIR/cli-release/cache/frontend" "$P4_DIR/cli-release/cache/hir" \
+    "$P4_DIR/dynlibs-release/tmp" "$P4_DIR/dynlibs-release/cache/frontend" "$P4_DIR/dynlibs-release/cache/hir" \
+    "$P4_DIR/tools-cache/frontend" "$P4_DIR/tools-cache/hir" "$LOG_DIR"
+
+  p4_rel_bin="$P4_DIR/bin/simple${EXE_EXT}"
+
+  echo "=== [P4b:cli-release] Building Stage 4 Release CLI ($p4_rel_bin) ==="
+  (
+    cd "$SOURCE_ROOT"
+    if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
+    apply_windows_toolchain_env
+    apply_build_linker_env
+    export TMPDIR="$P4_DIR/cli-release/tmp"
+    export SIMPLE_LIB="$SOURCE_ROOT/src"
+    export SIMPLE_BOOTSTRAP="1"
+    export SIMPLE_BOOTSTRAP_STAGE4="1"
+    export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+    export SIMPLE_NATIVE_GO_TO_END="1"
+    export SIMPLE_CACHE_SCOPE="stage4"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$P4_DIR/cli-release/cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$P4_DIR/cli-release/cache/hir"
+    export SIMPLE_NATIVE_ARENA_DECLS="1"
+    export SIMPLE_NO_STUB_FALLBACK="1"
+    export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+    export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+    export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+    export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+    export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+    export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/cli-release/cache"
+    export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+    export SIMPLE_BINARY="$P3B_BIN"
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
+      export SIMPLE_CLOSURE_ATTRIBUTION="1"
+    fi
+    if [ "$COMPILE_MODE" = "shard" ]; then
+      export SIMPLE_FILE_WORKERS="0"
+      export SIMPLE_HIR_SHARDING="1"
+      export SIMPLE_MIR_SHARDING="1"
+    else
+      export SIMPLE_FILE_WORKERS="1"
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+    fi
+
+    set -- \
+      --target "$STAGE3_RESOLVED_TARGET" \
+      --backend "$BACKEND" \
+      --runtime-bundle core-c-bootstrap \
+      --source "$STAGE3_POLICY_K1_ROOT" \
+      --source src/compositions/cuda_disabled
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+      set -- "$@" --source src/compositions/core_host_slim
+    fi
+    if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+      set -- "$@" --source src/compositions/backends_host_only
+    fi
+    set -- "$@" \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib
+    if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+      set -- "$@" --source src/os
+    fi
+    if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+      set -- "$@" --source src/plugins
+    fi
+    set -- "$@" --entry-closure
+    if [ -n "$BACKEND_PLUGIN" ]; then
+      set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+    fi
+    set -- "$@" \
+      --timeout 14400 \
+      --profile=prod --release --strip \
+      --threads "$THREADS" \
+      --cache-dir "$P4_DIR/cli-release/cache" \
+      --mode "$P4_LINK_MODE" \
+      --entry src/app/cli/main.spl \
+      --runtime-path "$RUNTIME_PATH" \
+      -o "$p4_rel_bin"
+    run_guarded_cmd "P4-cli-release" "$LOG_DIR/p4-cli-release.log" "$P3B_BIN" native-build "$@"
+  ) || return $?
+  check_p4_closure_budget "p4b-cli-release" "$LOG_DIR/p4-cli-release.log" || return $?
+  sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
+
+  run_stage4_backend_dynlibs "release" "$P4_DIR/dynlibs-release/cache" "$P4_DIR/bin/lib" || return $?
+
+  if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+    for tool_spec in \
+      "simple_test_runner:src/app/test_runner_new/main.spl" \
+      "simple_build_runner:src/app/buildrunner/main.spl" \
+      "simple_mcp_server:src/app/mcp/main.spl" \
+      "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl" \
+      "simple_provider:src/app/provider_cli/main.spl" \
+      "simple_build_progress:src/app/build_progress/main.spl" \
+      "simple_dynsmf_status:src/app/startup/dynsmf_status_main.spl"; do
+      t_name="${tool_spec%%:*}"
+      t_entry="${tool_spec#*:}"
+      if [ ! -f "$SOURCE_ROOT/$t_entry" ]; then
+        echo "ERROR: [P4b:$t_name] Stage-5 tool entry $t_entry is missing under $SOURCE_ROOT; the CLI command that dispatches to it would exit 2" >&2
+        return 1
+      fi
+      t_out="$P4_DIR/essentials/${t_name}${EXE_EXT}"
+      mkdir -p "$P4_DIR/$t_name/tmp"
+      echo "=== [P4b:$t_name] Building Stage 5 tool ($t_out) ==="
+      (
+        cd "$SOURCE_ROOT"
+        if unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 2>/dev/null; then :; fi
+        apply_windows_toolchain_env
+        apply_build_linker_env
+        export TMPDIR="$P4_DIR/$t_name/tmp"
+        export SIMPLE_LIB="$SOURCE_ROOT/src"
+        export SIMPLE_CACHE_SCOPE="stage5-tools"
+        export SIMPLE_FRONTEND_CACHE="1"
+        export SIMPLE_FRONTEND_CACHE_DIR="$P4_DIR/tools-cache/frontend"
+        export SIMPLE_HIR_CACHE="1"
+        export SIMPLE_HIR_CACHE_DIR="$P4_DIR/tools-cache/hir"
+        export SIMPLE_NATIVE_ARENA_DECLS="1"
+        export SIMPLE_NO_STUB_FALLBACK="1"
+        export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+        export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+        export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+        export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+        export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+        export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/tools-cache"
+        export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+        export SIMPLE_BINARY="$P3B_BIN"
+        if [ "$COMPILE_MODE" = "shard" ]; then
+          export SIMPLE_FILE_WORKERS="0"
+          export SIMPLE_HIR_SHARDING="1"
+          export SIMPLE_MIR_SHARDING="1"
+        else
+          export SIMPLE_FILE_WORKERS="1"
+          if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+        fi
+        set -- \
+          --target "$STAGE3_RESOLVED_TARGET" \
+          --backend "$BACKEND" \
+          --runtime-bundle core-c-bootstrap \
+          --source "$STAGE3_POLICY_K1_ROOT" \
+          --source src/compositions/cuda_disabled
+        if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+          set -- "$@" --source src/compositions/backends_host_only
+        fi
+        set -- "$@" \
+          --source src/compiler \
+          --source src/app \
+          --source src/lib
+        if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+          set -- "$@" --source src/plugins
+        fi
+        set -- "$@" --entry-closure
+        if [ -n "$BACKEND_PLUGIN" ]; then
+          set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+        fi
+        set -- "$@" \
+          --profile=prod --release --strip \
+          --threads "$THREADS" \
+          --cache-dir "$P4_DIR/tools-cache" \
+          --mode one-binary \
+          --entry "$t_entry" \
+          --runtime-path "$RUNTIME_PATH" \
+          --timeout 14400 \
+          -o "$t_out"
+        run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
+      ) || return $?
+      sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
+    done
+  fi
+
+  if [ "$P4_SLIM_ACCEPTANCE" = "1" ]; then
+    _p4b_rel_bytes=$(wc -c < "$p4_rel_bin" 2>/dev/null | tr -d ' \t\r\n')
+    _p4b_dbg_bin="$P4_DIR/bin/simple-debug${EXE_EXT}"
+    _p4b_dbg_bytes="0"
+    if [ -x "$_p4b_dbg_bin" ]; then
+      _p4b_dbg_bytes=$(wc -c < "$_p4b_dbg_bin" 2>/dev/null | tr -d ' \t\r\n')
+    fi
+    cat > "$P4_DIR/slim-core-size.sdn" <<EOF_SZ
+slim_core_size_v1:
+  composition: "$P4_COMPOSITION"
+  target: "$STAGE3_RESOLVED_TARGET"
+  backend: "$BACKEND"
+  phase4_release_bytes: ${_p4b_rel_bytes:-0}
+  phase4_debug_bytes: ${_p4b_dbg_bytes:-0}
+EOF_SZ
+    if [ -f "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" ]; then
+      echo "=== [P4b:slim-acceptance] Running check-slim-core-acceptance.shs ==="
+      if [ -x "$_p4b_dbg_bin" ]; then
+        sh "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" \
+          --compiler "$p4_rel_bin" --debug-compiler "$_p4b_dbg_bin" \
+          --root "$SOURCE_ROOT" --results-dir "$P4_DIR/slim-core-acceptance" || return $?
+      else
+        sh "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" \
+          --compiler "$p4_rel_bin" \
+          --root "$SOURCE_ROOT" --results-dir "$P4_DIR/slim-core-acceptance" || return $?
+      fi
+    fi
+  fi
+  run_p4_internal_linker_gate || return $?
+  echo "=== [P4b] PASS ==="
+}
+
+# Pure-Simple linker gate: link the core CLI (main.spl) with SIMPLE_LINKER=internal and
+# prove it runs. Shipped binaries keep the native lld link (--linker=auto -> external).
+run_p4_internal_linker_gate() {
+  if [ "$INTERNAL_LINKER_GATE" != "1" ]; then
+    if [ "$STAGE3_HOST_PLATFORM" = "windows" ]; then
+      echo "=== [P4b:internal-linker-gate] SKIP (windows PE unproven) ==="
+    else
+      echo "=== [P4b:internal-linker-gate] SKIP (opted out) ==="
+    fi
+    return 0
+  fi
+  ilg_dir="$P4_DIR/internal-linker"
+  ilg_out="$ilg_dir/simple${EXE_EXT}"
+  mkdir -p "$ilg_dir/tmp" "$ilg_dir/cache" "$LOG_DIR"
+  rm -f "$ilg_out"
+  echo "=== [P4b:internal-linker-gate] Linking core CLI with the pure-Simple linker (SIMPLE_LINKER=internal) ==="
+  (
+    cd "$SOURCE_ROOT"
+    stage3_apply_native_host_link_policy "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" one-binary || exit 1
+    apply_windows_toolchain_env
+    export SIMPLE_LINKER="internal"
+    export TMPDIR="$ilg_dir/tmp"
+    export SIMPLE_LIB="$SOURCE_ROOT/src"
+    export SIMPLE_CACHE_SCOPE="internal-linker-gate"
+    export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+    export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+    export SIMPLE_NATIVE_BUILD_CACHE_DIR="$ilg_dir/cache"
+    export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+    export SIMPLE_BINARY="$P3B_BIN"
+    set -- --target "$STAGE3_RESOLVED_TARGET" --backend "$BACKEND" --runtime-bundle core-c-bootstrap \
+      $(build_p4_sources_str) --entry-closure
+    if [ -n "$BACKEND_PLUGIN" ]; then
+      set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+    fi
+    set -- "$@" --profile=dev --debug-info=none --no-strip --threads "$THREADS" --cache-dir "$ilg_dir/cache" \
+      --mode one-binary --entry src/app/cli/main.spl --runtime-path "$RUNTIME_PATH" -o "$ilg_out"
+    run_guarded_cmd "P4-internal-linker-gate" "$LOG_DIR/p4-internal-linker-gate.log" "$P3B_BIN" native-build "$@"
+  ) || { echo "ERROR: [P4b:internal-linker-gate] pure-Simple linker failed to link the core CLI (see $LOG_DIR/p4-internal-linker-gate.log)" >&2; return 1; }
+  ilg_ver=$("$ilg_out" --version 2>&1) || return $?
+  printf '%s\n' "$ilg_ver" | grep -Eq '^Simple v[^[:space:]]+$' || { echo "ERROR: [P4b:internal-linker-gate] linked binary --version mismatch: $ilg_ver" >&2; return 1; }
+  # Evidence the pure-Simple linker (not external lld) produced the binary: its writer
+  # prints "[linker] engine=internal:<elf|macho>" (native_linking.spl internal_link_native*). Fail closed if absent.
+  grep -Fq "[linker] engine=internal:" "$LOG_DIR/p4-internal-linker-gate.log" || {
+    echo "ERROR: [P4b:internal-linker-gate] no pure-Simple linker marker in $LOG_DIR/p4-internal-linker-gate.log; binary may have been linked externally" >&2
+    return 1
+  }
+  run_stage3_hello "P4b-internal-linker" "$ilg_out" "$ilg_dir" || return $?
+  echo "=== [P4b:internal-linker-gate] PASS ($ilg_out) ==="
+}
+
+run_stage4_all() {
+  run_p4a_debug_spy || return $?
+  run_p4b_release || return $?
+  echo "=== [P4] PASS ==="
+}
+
+case "$PHASE" in
+  p3a)
+    run_stage3_step "P3a" "$P2_BIN" "$P3A_DIR" "$P3A_BIN" "stage3-a"
+    ;;
+  p3b)
+    # This is the same P3b operation used by p3/all, without rebuilding P3a.
+    # A fresh root prevents cleanup/cache writes from touching the prior product.
+    [ ! -e "$BUILD_ROOT" ] && [ ! -L "$BUILD_ROOT" ] || { echo 'ERROR: standalone P3b requires a fresh build root' >&2; exit 2; }
+    [ -x "$P3A_BIN" ] || { echo 'ERROR: standalone P3b requires an executable P3a' >&2; exit 2; }
+    . "$SCRIPT_DIR/../check/lib/bootstrap-stage3/authority.shs"
+    [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a digest mismatch before build' >&2; exit 2; }
+    # An explicit output outside the fresh root could overwrite the producer.
+    [ "$P3B_BIN" = "$P3B_DIR/simple${EXE_EXT}" ] || { echo 'ERROR: standalone P3b output must remain in its fresh build root' >&2; exit 2; }
+    case "$p3b_host" in MINGW*|MSYS*|CYGWIN*) p3b_windows=1 ;; *) p3b_windows=0 ;; esac
+    if [ "$p3b_windows" -eq 1 ]; then
+      if [ -z "$P3B_CACHE_FROM" ]; then
+        mkdir -p "$(dirname -- "$BUILD_ROOT")"
+        mkdir -- "$BUILD_ROOT"
+      fi
+      if ! python "$SCRIPT_DIR/p3b-windows-cache.py" "$P3B_DIR/cache" "$P3B_CACHE_FROM" "$SOURCE_ROOT" "$P3A_SHA256" "$STAGE3_RESOLVED_TARGET" "$BACKEND" "$LINK_MODE" "$COMPILE_MODE" "$WIN_CONFIG" "$P3A_BIN" "$BUILD_ROOT"; then
+        [ -z "$P3B_CACHE_FROM" ] || exit 2
+        echo "WARNING: could not record cache identity for future Windows P3b continuation" >&2
+      fi
+    elif [ -n "$P3B_CACHE_FROM" ]; then
+      [ -d "$P3B_CACHE_FROM" ] || { echo 'ERROR: P3b cache source must be a directory' >&2; exit 2; }
+      p3b_cache_source=$(resolve_abs_lexical "$P3B_CACHE_FROM") || exit 2
+      p3b_build_root=$(resolve_abs_lexical "$BUILD_ROOT") || exit 2
+      case "$p3b_build_root/" in
+        "${p3b_cache_source%/}/"*) echo 'ERROR: P3b build root must be outside the source cache' >&2; exit 2 ;;
+      esac
+      p3b_special=$(find "$p3b_cache_source" ! -type f ! -type d -print -quit) || exit 2
+      [ -z "$p3b_special" ] || { echo 'ERROR: P3b cache must contain only regular files and directories' >&2; exit 2; }
+      mkdir -p "$(dirname -- "$BUILD_ROOT")"
+      mkdir -- "$BUILD_ROOT"
+      mkdir -p "$P3B_DIR/cache"
+      cp -R -p "$p3b_cache_source/." "$P3B_DIR/cache/"
+    fi
+    run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
+    [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a changed during build' >&2; exit 2; }
+    ;;
+  p3)
+    run_stage3_step "P3a" "$P2_BIN" "$P3A_DIR" "$P3A_BIN" "stage3-a"
+    run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
+    ;;
+  p4a)
+    run_stage3_hello "P4a-producer" "$P3B_BIN" "$P4_DIR/producer" || exit $?
+    run_p4a_debug_spy
+    ;;
+  p4b)
+    run_stage3_hello "P4b-producer" "$P3B_BIN" "$P4_DIR/producer" || exit $?
+    run_p4b_release
+    ;;
+  p4)
+    # An externally supplied P3b has not passed this invocation's Hello gate.
+    run_stage3_hello "P4-producer" "$P3B_BIN" "$P4_DIR/producer" || exit $?
+    run_stage4_all
+    ;;
+  all)
+    run_stage3_step "P3a" "$P2_BIN" "$P3A_DIR" "$P3A_BIN" "stage3-a"
+    run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
+    run_stage4_all
+    ;;
+esac

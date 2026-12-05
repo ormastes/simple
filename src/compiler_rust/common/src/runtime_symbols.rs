@@ -481,6 +481,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // descriptor members below are the ones this change adds.
     "rt_io_file_read",
     "rt_io_file_read_all",
+    "rt_io_file_read_all_binary",
     "rt_io_file_close",
     "rt_io_file_seek",
     "rt_io_file_flush",
@@ -566,6 +567,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_len",
     "rt_to_int_dynamic",
     "rt_any_to_int",
+    "rt_any_to_int_opt",
     "rt_any_cast_int",
     // ANY+ANY dynamic add (tag-dispatched string-concat vs. integer add).
     // Emitted by MIR lowering (lowering_expr_ops.rs) whenever both operands are
@@ -745,6 +747,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_enum_check_variant",
     "rt_try_is_absent",
     "rt_enum_new",
+    "rt_enum_new_none",
     "rt_enum_register_name",
     "rt_enum_id",
     "rt_enum_discriminant",
@@ -822,6 +825,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_parser_lexical_mask_call_u8x32",
     "spl_thread_cpu_count",
     "rt_thread_sleep",
+    "rt_thread_sleep_ms",
     "rt_thread_yield",
     "rt_thread_spawn_limited",
     "rt_thread_spawn_limited_with_args",
@@ -866,6 +870,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // Error handling
     "rt_function_not_found",
     "rt_method_not_found",
+    "rt_value_not_callable",
     // I/O operations
     "rt_print_str",
     "rt_println_str",
@@ -961,15 +966,21 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_pin_executable_owned_value",
     "rt_process_close_pinned_executable_owned_value",
     "rt_process_pinned_executable_sha256_value",
+    "rt_process_pinned_executable_producer_sha256_value",
     "rt_process_owned_v3_start_pinned_value",
     // Process Observation V4: exact native provider; interpreter registers an
     // explicit unavailable capability receipt and rejects authority methods.
     "rt_sosix_darwin_snapshot_v1_capabilities_value",
     "rt_sosix_darwin_snapshot_v1_start_value",
+    "rt_sosix_darwin_bound_image_v1_start_value",
     "rt_sosix_darwin_snapshot_v1_poll_value",
     "rt_sosix_darwin_snapshot_v1_cancel_value",
     "rt_sosix_darwin_snapshot_v1_output_value",
     "rt_sosix_darwin_snapshot_v1_ack_value",
+    "rt_sosix_directory_pair_open_v1",
+    "rt_sosix_directory_pair_revalidate_v1",
+    "rt_sosix_directory_pair_snapshot_v1",
+    "rt_sosix_directory_pair_close_v1",
     "rt_process_observation_v4_capabilities_value",
     "rt_process_observation_v4_pin_cwd_value",
     "rt_process_observation_v4_cwd_digest_value",
@@ -978,6 +989,9 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_observation_v4_reserve_value",
     "rt_process_observation_v4_reserved_state_value",
     "rt_process_observation_v4_reserved_start_pinned_value",
+    "rt_process_observation_v5_reserved_start_admitted_value",
+    "rt_process_observation_v6_reserved_start_deferred_admitted_value",
+    "rt_process_observation_v6_reserved_poll_launch_value",
     "rt_process_observation_v4_reserved_observe_value",
     "rt_process_observation_v4_reserved_ack_value",
     "rt_process_observation_v4_reserved_confirm_release_value",
@@ -987,6 +1001,15 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_observation_v4_cancel_value",
     "rt_process_observation_v4_collect_value",
     "rt_process_observation_v4_ack_collect_value",
+    "rt_process_inspection_v1_start_pinned_value",
+    "rt_process_inspection_v1_input_receipt_value",
+    "rt_process_pin_executable",
+    "rt_process_close_pinned_executable",
+    "rt_process_spawn_pinned_piped",
+    "rt_process_validate_byte_endpoint_v1",
+    "rt_process_byte_endpoint_state_v1",
+    "rt_process_read_byte_endpoint_v1",
+    "rt_process_close_byte_endpoint_v1",
     "rt_process_execute",
     "rt_pty_open",
     "rt_pty_spawn",
@@ -1016,6 +1039,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_io_tcp_write_text",
     "rt_io_tcp_write_text_read_exact_len",
     "rt_io_tcp_flush",
+    "rt_io_tcp_probe_peer",
     "rt_io_tcp_close",
     "rt_io_tcp_local_addr",
     "rt_io_tcp_peer_addr",
@@ -1034,11 +1058,14 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_event_loop_deregister",
     "rt_event_loop_poll",
     "rt_event_loop_poll_get_fd",
+    "rt_event_loop_poll_get_ready",
+    "rt_event_loop_poll_get_token",
     "rt_event_loop_close",
     "rt_value_raw_i64",
     "rt_tls_client_connect",
     "rt_tls_client_connect_with_sni",
     "rt_tls_client_connect_address_with_sni_timeout",
+    "rt_tls_client_upgrade_tcp",
     "rt_tls_client_write",
     "rt_tls_client_read_checked",
     "rt_tls_client_write_timeout",
@@ -1670,6 +1697,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_new_with_cap_i64",
     "rt_array_new_with_cap_js_value",
     "rt_array_new_with_cap_text",
+    "rt_array_new_with_cap_f64",
     "rt_array_new_with_cap_u64",
     "rt_array_push_grow",
     "rt_array_push_no_grow",
@@ -1886,7 +1914,18 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_cuda_device_compute_capability",
     "rt_cuda_device_count",
     "rt_cuda_device_identity",
+    "rt_cuda_processing_device_snapshot_v1",
+    "rt_cuda_processing_buffer_probe_begin_v1",
+    "rt_cuda_processing_buffer_probe_drain_v1",
     "rt_cuda_device_name",
+    "rt_cuda_vulkan_interop_supported",
+    "rt_cuda_import_external_memory_fd",
+    "rt_cuda_external_memory_devptr",
+    "rt_cuda_destroy_external_memory",
+    "rt_cuda_import_external_semaphore_fd",
+    "rt_cuda_wait_external_semaphore",
+    "rt_cuda_signal_external_semaphore",
+    "rt_cuda_destroy_external_semaphore",
     "rt_cuda_f64_binary_op",
     "rt_cuda_f64_minmax",
     "rt_cuda_f64_scalar_div",
@@ -2034,6 +2073,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_handle_set",
     "rt_is_contract_violation",
     "rt_is_none",
+    "rt_is_none_variant",
     "rt_is_some",
     "rt_is_present",
     "rt_log_clear_scope_levels",
@@ -2086,8 +2126,6 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_mutex_new",
     "rt_mutex_try_lock",
     "rt_mutex_unlock",
-    "rt_native_profile_count",
-    "rt_native_profile_event",
     "rt_net_free_addr_string",
     "rt_object_class_id",
     "rt_object_field_count",
@@ -2097,6 +2135,9 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_once_is_completed",
     "rt_once_new",
     "rt_option_map",
+    "rt_option_float_bits",
+    "rt_option_float_pack",
+    "rt_option_float_tag",
     "rt_package_chmod",
     "rt_package_copy_file",
     "rt_package_create_symlink",
@@ -2298,6 +2339,10 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_typed_words_u32_push_known_data_at",
     "rt_typed_words_u32_store_known_data_at",
     "rt_typed_words_u32_unchecked",
+    "rt_typed_f64_at",
+    "rt_typed_f64_push",
+    "rt_typed_f64_set",
+    "rt_typed_f64_store_type_trap",
     "rt_typed_words_i64_at",
     "rt_typed_words_i64_push",
     "rt_typed_words_i64_set",
@@ -2386,6 +2431,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_async_session_retire",
     "rt_vulkan_async_session_submit",
     "rt_vulkan_alloc_buffer",
+    "rt_vulkan_alloc_external_buffer",
+    "rt_vulkan_export_buffer_fd",
     "rt_vulkan_begin_compute",
     "rt_vulkan_begin_render_pass_gfx",
     "rt_vulkan_bind_buffer",
@@ -2413,12 +2460,15 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_last_present_copy_rects",
     "rt_vulkan_copy_to_buffer",
     "rt_vulkan_copy_to_buffer_u32",
+    "rt_vulkan_copy_to_buffer_u32_array",
     "rt_vulkan_copy_to_buffer_raw",
     "rt_vulkan_copy_to_buffer_array",
     "rt_vulkan_copy_u32_slots",
+    "rt_vulkan_cmd_compute_barrier",
     "rt_vulkan_create_compute_pipeline",
     "rt_vulkan_create_compute_pipeline_raw",
     "rt_vulkan_create_descriptor_set",
+    "rt_vulkan_create_external_semaphore",
     "rt_vulkan_create_fence",
     "rt_vulkan_create_framebuffer",
     "rt_vulkan_create_graphics_pipeline",
@@ -2435,6 +2485,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_destroy_pipeline",
     "rt_vulkan_destroy_render_pass",
     "rt_vulkan_destroy_sampler",
+    "rt_vulkan_destroy_semaphore",
     "rt_vulkan_destroy_shader",
     "rt_vulkan_destroy_swapchain",
     "rt_vulkan_device_count",
@@ -2444,11 +2495,14 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_device_memory",
     "rt_vulkan_device_name",
     "rt_vulkan_device_type",
+    "rt_vulkan_device_uuid_identity",
     "rt_vulkan_dispatch",
+    "rt_vulkan_dispatch_nobarrier",
     "rt_vulkan_draw",
     "rt_vulkan_draw_indexed",
     "rt_vulkan_end_compute",
     "rt_vulkan_end_render_pass_gfx",
+    "rt_vulkan_export_semaphore_fd",
     "rt_vulkan_fence_submission_supported",
     "rt_vulkan_free_buffer",
     "rt_vulkan_get_device",
@@ -2479,6 +2533,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_submit_and_wait",
     "rt_vulkan_submit_and_wait_fence",
     "rt_vulkan_submit_no_wait",
+    "rt_vulkan_submit_with_semaphores",
+    "rt_vulkan_supports_external_interop",
     "rt_vulkan_unmap_memory",
     "rt_vulkan_wait_fence",
     "rt_vulkan_wait_idle",
@@ -2512,6 +2568,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_value_is_bool",
     "rt_value_is_int",
     "rt_value_is_nil",
+    "rt_value_is_array",
     // ---- Codegen aliases (resolved via #[export_name] wrappers in runtime/src) ----
     // The compiler emits these Simple-facing names; the AOT loader rewrites them, but the
     // Cranelift JIT registers symbols by exact name, so each is exported as a real symbol
@@ -2564,6 +2621,13 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_gpu_provider_capability_bits",
     "rt_gpu_provider_identity",
     "rt_gpu_provider_generation",
+    "rt_cuda_provider_mapping_retain_v1",
+    "rt_cuda_provider_mapping_release_v1",
+    "rt_cuda_provider_mapping_selected_identity_v1",
+    "rt_cuda_provider_context_scope_enter_v1",
+    "rt_cuda_provider_context_scope_leave_v1",
+    "rt_cuda_provider_context_create_detached_v1",
+    "rt_cuda_provider_context_destroy_detached_v1",
     "rt_gpu_provider_artifact_digest_word",
     "rt_gpu_provider_path",
     "rt_gpu_provider_unload",
@@ -2574,6 +2638,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_gpu_provider_submit_raw",
     "rt_gpu_provider_wait_raw",
     "rt_gpu_provider_readback_raw",
+    "rt_gpu_provider_device_identity_raw",
     "rt_gpu_provider_completion_release",
     "rt_gpu_provider_quarantine_drain",
     "rt_gpu_provider_session_authority_word",
@@ -2611,6 +2676,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_opt_i64_to_string",
     "rt_i64_to_hex",
     "rt_opt_value_to_string",
+    "rt_opt_f64_value_to_string",
     "rt_file_delete", // -> rt_file_remove
     "rt_neighbor_load",
     "rt_print",   // -> rt_print_value
@@ -2636,6 +2702,12 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_end_graphics",
     "rt_vulkan_selected_device_name",
     "rt_vulkan_selected_device_identity_v1",
+    "rt_vulkan_selected_device_core_api_versions_v1",
+    "rt_vulkan_selected_device_compute_queue_v1",
+    "rt_vulkan_selected_device_compute_limits_v1",
+    "rt_vulkan_selected_device_resource_bounds_v1",
+    "rt_vulkan_async_session_static_origin_v1",
+    "rt_vulkan_selected_device_fp32_controls_v1",
     "rt_vulkan_submit_graphics_and_wait_fence",
     "rt_write_file",
     // Native socket / HTTP externs. These use the no_mangle C ABI in
@@ -2711,10 +2783,12 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_arm_array_get_byte_u32",
     "rt_arm_array_len_u32",
     "rt_debug_exit_success",
+    "rt_perf_dump_sdn",
     "rt_fd_stat_snapshot_v1",
     "rt_file_atomic_write",
     "rt_file_atomic_write_mode",
     "rt_file_atomic_write_bytes_array",
+    "rt_file_atomic_write_last_error",
     "rt_file_mode",
     "rt_file_modified",
     "rt_file_modified_time",
@@ -2741,6 +2815,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_run_bounded_environment_tuple_v1",
     "rt_process_run_bounded_admitted_tuple_v1",
     "rt_process_spawn_async_environment_v1",
+    "rt_process_spawn_async_env_v1",
     "rt_pty_close",
     "rt_pty_exit_code_v1",
     "rt_pty_hangup",
@@ -2776,6 +2851,48 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_linux_group_cancel_v1",
     "rt_linux_group_parent_release_v1",
     "rt_linux_group_stream_release_inherited_v2",
+    "rt_linux_group_collected_stream_v2",
+    "rt_linux_group_parent_acquire_profiled_at_v3",
+    "rt_linux_group_start_stream_profiled_v3",
+    "rt_linux_group_start_stream_v2",
+    "rt_linux_group_stream_collect_no_child_v2",
+    "rt_linux_group_stream_no_child_scope_v2",
+    "rt_linux_group_stream_recover_lease_v2",
+    "rt_linux_group_stream_verify_broker_profiled_v3",
+    "rt_fork_parent_user_cpu_micros",
+    "rt_fork_parent_system_cpu_micros",
+    "rt_fork_parent_peak_rss_bytes",
+    "rt_hosted_safe_artifact_bundle3_identity_v1",
+    "rt_hosted_safe_artifact_bundle_n_finish_v1",
+    "rt_hosted_safe_artifact_bundle_n_identity_v1",
+    "rt_hal_buffer_dispatch_compare_v3",
+    "rt_hal_buffer_dispatch_direct_v3",
+    "rt_hal_buffer_dispatch_configured_v3",
+    "rt_hal_buffer_access_issue_v3",
+    "rt_hal_buffer_access_owner_init_v3",
+    "rt_hal_buffer_access_publish_v3",
+    "rt_hal_buffer_access_consume_v3",
+    "rt_hal_process_socket_lifecycle_init_v4",
+    "rt_hal_process_socket_register_spawn_v4",
+    "rt_hal_process_socket_register_attempt_v4",
+    "rt_hal_process_wait_dispatch_direct_v4",
+    "rt_hal_process_wait_dispatch_compare_v4",
+    "rt_hal_socket_connect_dispatch_direct_v4",
+    "rt_hal_socket_connect_dispatch_compare_v4",
+    "rt_hal_process_socket_hot_allocation_count_v4",
+    "rt_local_unix_listen_v1",
+    "rt_local_unix_accept_v1",
+    "rt_local_unix_poll_v1",
+    "rt_local_unix_read_now_v1",
+    "rt_local_unix_write_some_now_v1",
+    "rt_local_unix_listener_close_v1",
+    "rt_local_unix_peer_v1",
+    "rt_local_unix_shutdown_write_v1",
+    "rt_local_unix_claim_request_v1",
+    "rt_local_unix_stage_stdout_v1",
+    "rt_local_unix_read_handoff_now_v1",
+    "rt_local_unix_adopt_byte_endpoint_v1",
+    "rt_local_unix_handoff_state_v1",
     "rt_windows_private_alloc_v1",
     "rt_windows_private_free_v1",
     "rt_windows_private_root_open_v1",
@@ -2843,6 +2960,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_perf_dump_is_in_the_runtime_manifest() {
+        assert!(RUNTIME_SYMBOL_NAMES.contains(&"rt_perf_dump_sdn"));
+    }
+
+    #[test]
     fn struct_allocator_pair_is_present_in_core_and_full_manifests() {
         for symbol in ["rt_struct_alloc", "rt_struct_receiver_valid"] {
             assert!(CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol));
@@ -2870,17 +2992,21 @@ mod tests {
     }
 
     #[test]
-    fn realloc_is_exactly_once_and_adjacent_to_alloc_in_full_manifest() {
-        assert_eq!(
-            RUNTIME_SYMBOL_NAMES
-                .iter()
-                .filter(|&&symbol| symbol == "rt_realloc")
-                .count(),
-            1
-        );
-        assert!(RUNTIME_SYMBOL_NAMES
-            .windows(2)
-            .any(|pair| pair == ["rt_alloc", "rt_realloc"]));
+    fn raw_allocator_symbols_are_registered_once_and_required() {
+        for symbol in ["rt_alloc", "rt_realloc"] {
+            assert_eq!(
+                RUNTIME_SYMBOL_NAMES
+                    .iter()
+                    .filter(|&&name| name == symbol)
+                    .count(),
+                1,
+                "{symbol} must occur exactly once in the runtime manifest"
+            );
+            assert!(
+                CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol),
+                "{symbol} must be available in the core runtime"
+            );
+        }
     }
 
     /// REPRODUCING TEST for
@@ -3054,6 +3180,7 @@ mod tests {
             "rt_file_write_bytes_array",
             "rt_metal_load_library_array",
             "rt_vulkan_copy_to_buffer_array",
+            "rt_vulkan_copy_to_buffer_u32_array",
             "rt_vulkan_copy_from_buffer_array",
             "rt_vulkan_copy_from_buffer_regions",
             "rt_vulkan_copy_from_buffer_strided",

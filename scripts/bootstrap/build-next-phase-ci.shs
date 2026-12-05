@@ -12,7 +12,7 @@ set -u
 platform=${1:?platform}
 threads=${2:-4}
 exe=
-case $platform in windows-*) exe=.exe ;; esac
+case $platform in windows-*|*-windows-*) exe=.exe ;; esac
 
 picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform") || {
   echo "No previous compiler qualified; using the Rust seed"
@@ -36,7 +36,11 @@ out=build/bootstrap/stage$next/simple$exe
 cache=$(pwd)/build/ladder/cache/phase$next
 mkdir -p "build/bootstrap/stage$next"
 echo "Building phase $next with $compiler (phase $phase)"
-# The same source roots bootstrap-from-scratch.sh hands its stage builds:
+# Preserve the explicit source authority used by build-phase4-direct-product:
+# bootstrap_driver_provider_client_v1 imports os.smf/provider and os.posix,
+# and native_build_worker names its selected composition by its full namespace.
+# Keep selected composition roots first; their overrides precede general roots.
+# package_ownership carries the canonical SDN ownership authority, not SPL code.
 # --entry-closure does not prune --source before the loader walks it, and
 # `--source src` (all of src/) was the main difference from those stage
 # builds when phase 2 ran out of memory on hosted runners.
@@ -46,15 +50,49 @@ echo "Building phase $next with $compiler (phase $phase)"
 # Root discovery rewrites only reachable mono roots (-3.8 MB/module measured,
 # doc/08_tracking/bug/native_build_per_worker_baseline_rss_2026_10_24.md); it is
 # the default in current source but opt-in in older handed-over compilers.
+# Limited CI runners (7-16 GB RAM) select --threads 1; without
+# SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 the per-file worker pool refuses a
+# single worker and falls back to 36-40 GiB whole-program HIR/MIR.
+# Preserve any explicit caller value when already set in the environment.
+case $threads in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$threads" -le 1 ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]; then
+      SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+      export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+    fi
+    ;;
+esac
 # CI checkouts are fresh: SCV needs its one-time cold init.
 # Keep ordinary parse/HIR sharding enabled: the mandatory per-file pool
 # rejects a disabled HIR lane before compiling. --threads stays authoritative.
+# Default SIMPLE_CACHE_MAX_BYTES to 16 GiB so older RC binaries without the
+# disk_bound .tmp.* exclusion do not sweep live temp files mid-build.
+set --
+case $platform in
+  x86_64-pc-windows-msvc|windows-msvc|windows-x86_64-msvc)
+    SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc
+    SIMPLE_LINKER_FLAVOR=msvc
+    SIMPLE_WINDOWS_ABI=msvc
+    SIMPLE_NATIVE_RUNTIME_BUNDLE=${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}
+    SIMPLE_SCV_FREEZE_FALLBACK=1
+    export SIMPLE_NATIVE_BUILD_TARGET SIMPLE_LINKER_FLAVOR SIMPLE_WINDOWS_ABI SIMPLE_NATIVE_RUNTIME_BUNDLE SIMPLE_SCV_FREEZE_FALLBACK
+    case ";${MSYS2_ENV_CONV_EXCL:-};" in
+      *';CL=;'*) : ;;
+      *) MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+${MSYS2_ENV_CONV_EXCL};}CL="
+         export MSYS2_ENV_CONV_EXCL ;;
+    esac
+    set -- --target x86_64-pc-windows-msvc --runtime-bundle "$SIMPLE_NATIVE_RUNTIME_BUNDLE"
+    ;;
+esac
 RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
+  SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
   "$compiler" native-build \
   --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
-  --source src/compiler --source src/app --source src/lib --source src/plugins \
+  --source src/compiler --source src/app --source src/lib --source src/os \
+  --source src/plugins --source src/package_ownership --source src/compositions \
   --entry-closure --entry src/app/cli/bootstrap_main.spl \
-  --mode dynload --low-memory --threads "$threads" --cache-dir "$cache" --output "$out"
+  --mode dynload --low-memory --threads "$threads" --cache-dir "$cache" "$@" --output "$out"
 rc=$?
 if [ "$rc" -ne 0 ] || ! "./$out" --version; then
   echo "Phase $next build with $compiler failed (rc=$rc); falling back to the Rust seed"

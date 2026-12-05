@@ -6,12 +6,20 @@
 use compiler.interp.execution.tiered_jit.*
 use compiler.mir_opt.pattern.rules_clib_parity.{clib_parity_rule_table}
 use compiler.mir_opt.pattern.rule_engine.{get_eligible_rules_for_function}
+use std.common.exec_contract.host_operation.{HostOperation}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, FunctionUnit, RecoveryCapability, TierEligibility, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{ProfileKey}
+use std.common.exec_contract.hotspot_service.{
+    SharedExecTier, SharedHotspotDecision, HotspotService
+}
 
 # Native JIT externs — bridge to Rust LocalExecutionManager (Cranelift)
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
 extern fn rt_jit_create() -> i64
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_compile_source(handle: i64, source: text) -> text?
+extern fn rt_jit_compile_source(handle: i64, source: text) -> text
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
 extern fn rt_jit_call_i64(handle: i64, name: text, arg: i64) -> i64
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
@@ -29,7 +37,7 @@ fn _tiered_jit_create_raw() -> i64:
         rt_jit_create()
 
 @always_inline
-fn _tiered_jit_compile_source_raw(handle: i64, source: text) -> text?:
+fn _tiered_jit_compile_source_raw(handle: i64, source: text) -> text:
     unsafe(capabilities: [ffi]):
         rt_jit_compile_source(handle, source)
 
@@ -62,10 +70,26 @@ fn _tiered_jit_time_now_micros_raw() -> i64:
 # TieredJitManager
 # ============================================================================
 
+fn tiered_jit_baseline_compile_source(profile: FunctionProfile) -> text:
+    """Select original source for compiler validation, never an advisory rewrite.
+
+    This projection does not establish typed MIR or native execution. The
+    installed compile provider must parse, lower and reject invalid source.
+    A compiler-issued analysis handle is required before this manager can
+    admit optional source specialization; legacy Boolean hints cannot do so.
+    """
+    profile.source
+
 class TieredJitManager:
     config: TieredJitConfig
     profiles: Dict<text, FunctionProfile>
     compile_failed: Dict<text, text>
+    hot_call_counts: Dict<text, i64>
+    native_ready: Dict<text, bool>
+    fn_tiers: Dict<text, JitTier>
+    profile_keys: Dict<text, ProfileKey>
+    profile_slots: Dict<text, i64>
+    hotspot_service: HotspotService
     jit_handle: i64
     jit_creations: i64
     tier1_compilations: i64
@@ -79,7 +103,24 @@ class TieredJitManager:
     # promotion candidate is admitted (_compile_function -> _ensure_jit), so
     # cold/short interpreter programs never pay rt_jit_create().
     static fn create(config: TieredJitConfig) -> TieredJitManager:
-        TieredJitManager(config: config, profiles: {}, compile_failed: {}, jit_handle: 0, jit_creations: 0, tier1_compilations: 0, tier2_compilations: 0, compile_failures: 0, total_compile_time_ms: 0.0, hotspot_plans: 0)
+        TieredJitManager(
+            config: config,
+            profiles: {},
+            compile_failed: {},
+            hot_call_counts: {},
+            native_ready: {},
+            fn_tiers: {},
+            profile_keys: {},
+            profile_slots: {},
+            hotspot_service: jit_hotspot_shared_service_create(config),
+            jit_handle: 0,
+            jit_creations: 0,
+            tier1_compilations: 0,
+            tier2_compilations: 0,
+            compile_failures: 0,
+            total_compile_time_ms: 0.0,
+            hotspot_plans: 0
+        )
 
     fn jit_created() -> bool:
         self.jit_handle != 0
@@ -105,20 +146,41 @@ class TieredJitManager:
             self.jit_creations = self.jit_creations + 1
         self.jit_handle
 
+    me _register_in_hotspot_service(p: FunctionProfile):
+        if not self.profile_keys.has(p.name):
+            val idx = self.hotspot_service.keys.len()
+            val unit = jit_hotspot_profile_to_unit(p, idx)
+            val key = jit_hotspot_profile_key(p, idx, ExecLanguage.Simple, self.hotspot_service.current_epoch)
+            val adm = self.hotspot_service.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])
+            if adm == "":
+                self.profile_keys[p.name] = key
+                self.profile_slots[p.name] = self.hotspot_service.slot_of(key)
+
+    # Registration records observations and source, not completed analyses.
+    # Preserve legacy signatures while treating their Boolean claims as hints.
     me register_function(name: text, source: text):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: true, safe_deopt: true, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
             self.profiles[name] = p
+            self.hot_call_counts[name] = 0
+            self.fn_tiers[name] = JitTier.Interpreted
+            self._register_in_hotspot_service(p)
 
     me register_function_with_hotspot_facts(name: text, source: text, typed_mir: bool, safe_deopt: bool):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: typed_mir, safe_deopt: safe_deopt, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
             self.profiles[name] = p
+            self.hot_call_counts[name] = 0
+            self.fn_tiers[name] = JitTier.Interpreted
+            self._register_in_hotspot_service(p)
 
     me register_function_with_var_hotspot_facts(name: text, source: text, typed_mir: bool, safe_deopt: bool, var_facts: JitVarOptimizationFacts):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: typed_mir, safe_deopt: safe_deopt, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: var_facts)
+            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: var_facts)
             self.profiles[name] = p
+            self.hot_call_counts[name] = 0
+            self.fn_tiers[name] = JitTier.Interpreted
+            self._register_in_hotspot_service(p)
 
     me register_function_with_hotspot_specialization(
         name: text,
@@ -129,33 +191,105 @@ class TieredJitManager:
         semantic_proof: bool
     ):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: typed_mir, safe_deopt: safe_deopt, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: semantic_proof, var_facts: jit_var_optimization_facts_none())
+            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
             self.profiles[name] = p
+            self.hot_call_counts[name] = 0
+            self.fn_tiers[name] = JitTier.Interpreted
+            self._register_in_hotspot_service(p)
+
+    me register_exec_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability, bound: [HostOperation]) -> text:
+        val adm = self.hotspot_service.register_unit(unit, key, recovery, bound)
+        if adm == "" and unit.debug_name != "":
+            self.profile_keys[unit.debug_name] = key
+            self.profile_slots[unit.debug_name] = self.hotspot_service.slot_of(key)
+        adm
+
+    me record_key_call(key: ProfileKey) -> SharedHotspotDecision:
+        self.hotspot_service.record_call(key)
+
+    me record_key_backedge(key: ProfileKey, count: i64) -> SharedHotspotDecision:
+        self.hotspot_service.record_backedge(key, count)
+
+    me record_backedge(name: text, count: i64) -> SharedHotspotDecision:
+        if self.profile_slots.has(name):
+            val slot = self.profile_slots[name]
+            val decision = self.hotspot_service.record_backedge_slot(slot, count)
+            self.hot_call_counts[name] = decision.total_hotness
+            return decision
+        val fallback_p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+        val key = jit_hotspot_profile_key(fallback_p, 0, ExecLanguage.Simple, self.hotspot_service.current_epoch)
+        self.hotspot_service.record_backedge(key, count)
+
+    fn get_shared_tier(name: text) -> SharedExecTier:
+        if self.profile_keys.has(name):
+            return self.hotspot_service.get_tier(self.profile_keys[name])
+        SharedExecTier.Interpreted
+
+    fn get_shared_tier_for_key(key: ProfileKey) -> SharedExecTier:
+        self.hotspot_service.get_tier(key)
+
+    fn get_unit_eligibility(name: text, recovery: RecoveryCapability) -> TierEligibility:
+        if self.profile_keys.has(name):
+            return self.hotspot_service.eligibility_for_key(self.profile_keys[name])
+        if self.profiles.has(name):
+            val unit = jit_hotspot_profile_to_unit(self.profiles[name], 0)
+            return function_unit_eligibility(unit, recovery)
+        TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered")
+
+    me invalidate_key(key: ProfileKey, reason: text):
+        self.hotspot_service.invalidate(key, reason)
+
+    me invalidate_function(name: text, reason: text):
+        if self.profile_keys.has(name):
+            self.hotspot_service.invalidate(self.profile_keys[name], reason)
+        self.native_ready.remove(name)
+        self.fn_tiers[name] = JitTier.Interpreted
+
+    fn _synced_profile(name: text) -> FunctionProfile:
+        val p = self.profiles[name]
+        val count = if self.hot_call_counts.has(name): self.hot_call_counts[name] else: p.call_count
+        val tier = if self.fn_tiers.has(name): self.fn_tiers[name] else: p.tier
+        if count == p.call_count and tier == p.tier:
+            return p
+        FunctionProfile(name: p.name, call_count: count, tier: tier, compile_time_ms: p.compile_time_ms, source: p.source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: p.hotspot_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
+
+    fn get_call_count(name: text) -> i64:
+        if self.hot_call_counts.has(name):
+            self.hot_call_counts[name]
+        else:
+            0
+
+    fn get_profile(name: text) -> FunctionProfile?:
+        if self.profiles.has(name):
+            Some(self._synced_profile(name))
+        else:
+            None
 
     me record_call(name: text) -> JitTier:
-        if self.profiles.has(name):
+        if self.hot_call_counts.has(name):
+            val new_count = self.hot_call_counts[name] + 1
+            self.hot_call_counts[name] = new_count
+            if self.profile_slots.has(name):
+                self.hotspot_service.record_call_slot(self.profile_slots[name])
+            val cur_tier = if self.fn_tiers.has(name): self.fn_tiers[name] else: JitTier.Interpreted
+            if cur_tier != JitTier.Interpreted:
+                return cur_tier
+            if new_count < self.config.tier1_threshold or self.compile_failed.has(name):
+                return JitTier.Interpreted
             var p = self.profiles[name]
-            var new_count = p.call_count + 1
-            var new_tier = p.tier
+            var new_tier = cur_tier
             var compile_ms = p.compile_time_ms
-            var updated = FunctionProfile(name: name, call_count: new_count, tier: new_tier, compile_time_ms: compile_ms, source: p.source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: p.hotspot_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
-            if p.tier == JitTier.Interpreted:
-                if new_count >= self.config.tier1_threshold and not self.compile_failed.has(name):
-                    val plan = jit_hotspot_plan_from_profile_var_facts(updated, self.config, p.typed_mir, p.safe_deopt)
-                    val provider = if p.hotspot_semantic_proof:
-                        jit_hotspot_specialization_provider("tiered-jit-profile-specialization", p.hotspot_specialized_source, true)
-                    else:
-                        jit_hotspot_specialization_provider_from_analysis("tiered-jit-profile-analysis-specialization", p.hotspot_specialized_source, plan.facts)
-                    val decision = jit_hotspot_consume_plan_with_provider(plan, p.source, provider)
-                    if decision.provider_used:
-                        self.hotspot_plans = self.hotspot_plans + 1
-                    if jit_hotspot_compile_decision_allows_compile(decision):
-                        compile_ms = self._compile_function(name, decision.compile_source)
-                        if not self.compile_failed.has(name) and self.is_native(p.name):
-                            new_tier = JitTier.Fast
-                            self.tier1_compilations = self.tier1_compilations + 1
-                    elif decision.compile_source == "":
-                        val _ = self._compile_function(name, "")
+            # Hotness requests baseline compilation of the original source.
+            # The provider validates it; no observation or legacy proof flag
+            # can select a rewritten source before compiler-owned admission.
+            compile_ms = self._compile_function(name, tiered_jit_baseline_compile_source(p))
+            if not self.compile_failed.has(name) and self.is_native(p.name):
+                new_tier = JitTier.Fast
+                self.tier1_compilations = self.tier1_compilations + 1
+                if self.profile_keys.has(name):
+                    self.hotspot_service.publish(self.profile_keys[name], 1, self.profile_slots[name])
+            elif self.compile_failed.has(name) and self.profile_keys.has(name):
+                self.hotspot_service.record_failure(self.profile_keys[name], self.compile_failed[name])
             # Honest Tier-2 accounting: no Tier-2 compiler runs in TieredJitManager,
             # so JitTier.Fast remains Fast and tier2_compilations stays 0.
             # Clear specialized source on Fast promotion or failure; clear raw source
@@ -164,12 +298,17 @@ class TieredJitManager:
             val has_failed = self.compile_failed.has(name)
             val kept_source = if has_failed: "" else: p.source
             val kept_specialized_source = if new_tier == JitTier.Fast or has_failed: "" else: p.hotspot_specialized_source
-            updated = FunctionProfile(name: name, call_count: new_count, tier: new_tier, compile_time_ms: compile_ms, source: kept_source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: kept_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
-            self.profiles[name] = updated
+            self.fn_tiers[name] = new_tier
+            self.profiles[name] = FunctionProfile(name: name, call_count: new_count, tier: new_tier, compile_time_ms: compile_ms, source: kept_source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: kept_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
             new_tier
         else:
-            var p = FunctionProfile(name: name, call_count: 1, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: true, safe_deopt: true, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            var p = FunctionProfile(name: name, call_count: 1, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
             self.profiles[name] = p
+            self.hot_call_counts[name] = 1
+            self.fn_tiers[name] = JitTier.Interpreted
+            self._register_in_hotspot_service(p)
+            if self.profile_slots.has(name):
+                self.hotspot_service.record_call_slot(self.profile_slots[name])
             JitTier.Interpreted
 
     me _compile_function(name: text, source: text) -> f64:
@@ -186,8 +325,7 @@ class TieredJitManager:
             self.compile_failures = self.compile_failures + 1
             return 0.0
         val t0 = _tiered_jit_time_now_micros_raw()
-        val raw_err = _tiered_jit_compile_source_raw(handle, source)
-        var err = raw_err ?? "E-SFFI-017: JIT compile provider returned null"
+        var err = _tiered_jit_compile_source_raw(handle, source)
         val t1 = _tiered_jit_time_now_micros_raw()
         val ms = if t0 < 0 or t1 < 0 or t1 < t0:
             -1.0
@@ -207,6 +345,7 @@ class TieredJitManager:
             if self.config.debug_mode:
                 print("  [JIT] compile error: " + missing_err)
         else:
+            self.native_ready[name] = true
             if self.config.debug_mode:
                 if ms >= 0.0:
                     print("  [JIT] compiled in " + ms.to_string() + " ms")
@@ -237,11 +376,11 @@ class TieredJitManager:
         if self.jit_handle == 0:
             false
         else:
-            _tiered_jit_has_function_raw(self.jit_handle, name)
+            self.native_ready.has(name)
 
     fn get_tier(name: text) -> JitTier:
-        if self.profiles.has(name):
-            self.profiles[name].tier
+        if self.fn_tiers.has(name):
+            self.fn_tiers[name]
         else:
             JitTier.Interpreted
 
@@ -251,10 +390,11 @@ class TieredJitManager:
 
     fn get_hotspot_plan(name: text, typed_mir: bool, safe_deopt: bool) -> JitHotspotPlan:
         if self.profiles.has(name):
-            jit_hotspot_plan_from_profile_var_facts(self.profiles[name], self.config, typed_mir, safe_deopt)
+            val profile = self._synced_profile(name)
+            jit_hotspot_plan_from_profile_var_facts(profile, self.config, profile.typed_mir and typed_mir, profile.safe_deopt and safe_deopt)
         else:
-            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: true, safe_deopt: true, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            jit_hotspot_plan_from_profile_var_facts(profile, self.config, typed_mir, safe_deopt)
+            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            jit_hotspot_plan_from_profile_var_facts(profile, self.config, false, false)
 
     fn get_hotspot_rebuild_choice(
         name: text,
@@ -263,10 +403,18 @@ class TieredJitManager:
         max_cost_class: text
     ) -> JitHotspotRebuildChoice:
         if self.profiles.has(name):
-            jit_hotspot_rebuild_choice(self.profiles[name], self.config, cranelift_available, llvm_available, max_cost_class)
-        else:
-            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: true, safe_deopt: true, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            val profile = self._synced_profile(name)
+            if not profile.typed_mir or not profile.safe_deopt:
+                return JitHotspotRebuildChoice(
+                    function_name: name, selected_backend: "", eligible: false,
+                    reason: "missing compiler analysis handle", cost_class: "none",
+                    required_count: self.config.tier1_threshold, attempted_backends: [])
             jit_hotspot_rebuild_choice(profile, self.config, cranelift_available, llvm_available, max_cost_class)
+        else:
+            JitHotspotRebuildChoice(
+                function_name: name, selected_backend: "", eligible: false,
+                reason: "unknown function", cost_class: "none",
+                required_count: self.config.tier1_threshold, attempted_backends: [])
 
     fn get_hotspot_optimization_plan(
         name: text,
@@ -275,10 +423,22 @@ class TieredJitManager:
         max_cost_class: text
     ) -> JitHotspotOptimizationPlan:
         if self.profiles.has(name):
-            jit_hotspot_optimization_plan(self.profiles[name], self.config, cranelift_available, llvm_available, max_cost_class)
-        else:
-            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: true, safe_deopt: true, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            val profile = self._synced_profile(name)
+            if not profile.typed_mir or not profile.safe_deopt:
+                return JitHotspotOptimizationPlan(
+                    function_name: name, backend: "", eligible: false,
+                    reason: "missing compiler analysis handle", cost_class: "none",
+                    max_cost_class: max_cost_class, opt_level: "", passes: [],
+                    skipped_passes: [], plugin_recommendations: [],
+                    skipped_plugin_recommendations: [])
             jit_hotspot_optimization_plan(profile, self.config, cranelift_available, llvm_available, max_cost_class)
+        else:
+            JitHotspotOptimizationPlan(
+                function_name: name, backend: "", eligible: false,
+                reason: "unknown function", cost_class: "none",
+                max_cost_class: max_cost_class, opt_level: "", passes: [],
+                skipped_passes: [], plugin_recommendations: [],
+                skipped_plugin_recommendations: [])
 
     fn get_hotspot_plan_with_rules(
         name: text,
@@ -318,10 +478,10 @@ class TieredJitManager:
         var fast = 0
         var optimized = 0
         for name in self.profiles.keys():
-            var p = self.profiles[name]
-            if p.tier == JitTier.Interpreted:
+            val t = self.get_tier(name)
+            if t == JitTier.Interpreted:
                 interpreted = interpreted + 1
-            else if p.tier == JitTier.Fast:
+            else if t == JitTier.Fast:
                 fast = fast + 1
             else:
                 optimized = optimized + 1
@@ -333,3 +493,9 @@ class TieredJitManager:
             self.jit_handle = 0
         self.profiles = {}
         self.compile_failed = {}
+        self.hot_call_counts = {}
+        self.native_ready = {}
+        self.fn_tiers = {}
+        self.profile_keys = {}
+        self.profile_slots = {}
+        self.hotspot_service = jit_hotspot_shared_service_create(self.config)

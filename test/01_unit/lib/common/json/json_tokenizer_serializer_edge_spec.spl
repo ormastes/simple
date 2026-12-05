@@ -1,0 +1,141 @@
+# Thorough unit tests for std.common.json.tokenizer and std.common.json.serializer.
+# Covers quotes, backslashes, all C0 control chars (0x00..0x1f), unicode,
+# nested objects/arrays, round-trips, bounded tokenization, and malformed inputs.
+
+use std.spec.*
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded, json_token_depth_error, json_unescape_string, json_number_is_valid, json_string_escapes_are_valid, json_skip_whitespace}
+use std.common.json.serializer.{json_escape_string, json_serialize, json_pretty}
+use std.common.json.parser.{json_parse, json_parse_with_error}
+use std.common.json.types.{json_object, json_array, json_string, json_number, json_boolean, json_null}
+
+describe "std.common.json tokenizer and serializer edge cases":
+    context "json_escape_string":
+        it "returns clean ASCII and UTF-8 strings untouched (fast path)":
+            expect(json_escape_string("")).to_equal("")
+            val clean = "hello world 12345 café 中 😀"
+            expect(json_escape_string(clean)).to_equal(clean)
+
+        it "escapes quotes, backslashes, and whitespace controls":
+            expect(json_escape_string("a\"b\\c\nd\te\rf")).to_equal("a\\\"b\\\\c\\nd\\te\\rf")
+
+        it "escapes every C0 control character from 0x00 to 0x1f":
+            var code = 0
+            while code < 32:
+                val raw = code.chr()
+                val esc = json_escape_string(raw)
+                if code == 8:
+                    expect(esc).to_equal("\\b")
+                elif code == 9:
+                    expect(esc).to_equal("\\t")
+                elif code == 10:
+                    expect(esc).to_equal("\\n")
+                elif code == 12:
+                    expect(esc).to_equal("\\f")
+                elif code == 13:
+                    expect(esc).to_equal("\\r")
+                else:
+                    expect(esc.starts_with("\\u00")).to_equal(true)
+                    expect(esc.byte_len()).to_equal(6)
+                code = code + 1
+
+        it "escapes leading, middle, and trailing specials around UTF-8":
+            val s = "\"é\\中\n😀\t"
+            expect(json_escape_string(s)).to_equal("\\\"é\\\\中\\n😀\\t")
+
+    context "json_tokenize and json_tokenize_bounded":
+        it "skips all JSON whitespace variants":
+            expect(json_skip_whitespace(" \t\r\nabc", 0)).to_equal(4)
+            expect(json_skip_whitespace("   ", 0)).to_equal(3)
+
+        it "tokenizes nested objects, arrays, literals, and numbers":
+            val src = " {{ \"k\": [true, false, null, -0, 12.5e-2, 1E+3] }} "
+            val toks = json_tokenize(src)
+            expect(toks.len()).to_equal(17)
+            expect(toks[0].0).to_equal("LBRACE")
+            expect(toks[1]).to_equal(("STRING", "k"))
+            expect(toks[2].0).to_equal("COLON")
+            expect(toks[3].0).to_equal("LBRACKET")
+            expect(toks[4]).to_equal(("TRUE", "true"))
+            expect(toks[6]).to_equal(("FALSE", "false"))
+            expect(toks[8]).to_equal(("NULL", "null"))
+            expect(toks[10]).to_equal(("NUMBER", "-0"))
+            expect(toks[12]).to_equal(("NUMBER", "12.5e-2"))
+            expect(toks[14]).to_equal(("NUMBER", "1E+3"))
+            expect(toks[15].0).to_equal("RBRACKET")
+            expect(toks[16].0).to_equal("RBRACE")
+
+        it "tokenizes escaped quotes and backslashes inside strings":
+            val src = "[\"a\\\"b\\\\c\", \"\\u00e9😀\"]"
+            val toks = json_tokenize(src)
+            expect(toks.len()).to_equal(5)
+            expect(toks[1]).to_equal(("STRING", "a\\\"b\\\\c"))
+            expect(toks[3]).to_equal(("STRING", "\\u00e9😀"))
+
+        it "rejects malformed strings, escapes, numbers, and keywords":
+            val t_unterm = json_tokenize("\"unterminated")
+            expect(t_unterm[t_unterm.len() - 1].0).to_equal("INVALID")
+
+            val t_bad_esc = json_tokenize("\"bad\\qescape\"")
+            expect(t_bad_esc[t_bad_esc.len() - 1].0).to_equal("INVALID")
+
+            val t_short_u = json_tokenize("\"\\u12\"")
+            expect(t_short_u[t_short_u.len() - 1].0).to_equal("INVALID")
+
+            val t_bad_ctrl = json_tokenize("\"" + 1.chr() + "\"")
+            expect(t_bad_ctrl[t_bad_ctrl.len() - 1].0).to_equal("INVALID")
+
+            val t_bad_num = json_tokenize("01")
+            expect(t_bad_num[0].0).to_equal("INVALID")
+
+            val t_bad_kw = json_tokenize("trux")
+            expect(t_bad_kw[0].0).to_equal("INVALID")
+
+        it "enforces bounded source bytes and token counts":
+            val ok = json_tokenize_bounded("[1,2]", 64, 10)
+            expect(ok.0).to_equal(true)
+            expect(ok.1.len()).to_equal(5)
+
+            val over_bytes = json_tokenize_bounded("[1,2,3]", 4, 10)
+            expect(over_bytes.0).to_equal(false)
+
+            val over_toks = json_tokenize_bounded("[1,2,3]", 64, 3)
+            expect(over_toks.0).to_equal(false)
+
+            val bad_unterm = json_tokenize_bounded("\"abc", 64, 10)
+            expect(bad_unterm.0).to_equal(false)
+
+            expect(json_token_depth_error(json_tokenize("[[]]"), 2)).to_equal("")
+            expect(json_token_depth_error(json_tokenize("[[[]]]"), 2)).to_contain("max_depth")
+
+    context "json_unescape_string and nested round-trip":
+        it "handles fast path and all escape types including surrogates":
+            expect(json_unescape_string("plain_utf8_é中😀")).to_equal("plain_utf8_é中😀")
+            expect(json_unescape_string("\\\"\\\\\\/\\b\\f\\n\\r\\t")).to_equal("\"\\/" + 8.chr() + 12.chr() + "\n\r\t")
+            expect(json_unescape_string("\\u0041\\u00e9\\u4e2d\\ud83d\\ude00")).to_equal("Aé中😀")
+            expect(json_unescape_string("\\ud83d")).to_equal(0xFFFD.chr())
+            expect(json_unescape_string("\\udc00")).to_equal(0xFFFD.chr())
+
+        it "validates json_number_is_valid and json_string_escapes_are_valid edge cases":
+            expect(json_number_is_valid("0")).to_equal(true)
+            expect(json_number_is_valid("-123.456e-7")).to_equal(true)
+            expect(json_number_is_valid("01")).to_equal(false)
+            expect(json_number_is_valid("1.")).to_equal(false)
+            expect(json_number_is_valid("1e")).to_equal(false)
+            expect(json_number_is_valid("-")).to_equal(false)
+            expect(json_string_escapes_are_valid("ok\\n\\u0041")).to_equal(true)
+            expect(json_string_escapes_are_valid("bad\\x")).to_equal(false)
+            expect(json_string_escapes_are_valid("dangling\\")).to_equal(false)
+
+        it "round-trips nested objects and arrays with escapes and unicode":
+            val obj = json_object({
+                "quote": json_string("a\"b\\c"),
+                "ctrl": json_string(json_unescape_string("x\\u0001\\t\\n\\u001fy")),
+                "uni": json_string("café 中 😀"),
+                "arr": json_array([json_number(1), json_number(-2.5), json_boolean(true), json_null()])
+            })
+            val s = json_serialize(obj)
+            val parsed = json_parse_with_error(s)
+            expect(parsed.1).to_equal("")
+            expect(parsed.0 != nil).to_equal(true)
+            val p2 = json_parse(json_pretty(obj))
+            expect(p2 != nil).to_equal(true)

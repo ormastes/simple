@@ -1,0 +1,122 @@
+#![allow(primitive_api)] # Android lifecycle FSM tracks surface generations, trim levels, and render readiness flags
+# Pure Android Activity Lifecycle & Surface State Machine
+#
+# Models Android Activity lifecycle states (Created/Started/Resumed/Paused/
+# Stopped/Destroyed) alongside native ANativeWindow surface validity, swapchain
+# recreation tracking, memory trim levels, and back-press counters.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidLifecycleEvent,
+    AndroidLifecycleState,
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceRotation,
+    android_display_metrics_default,
+    android_surface_descriptor_new
+}
+
+# Android ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL threshold.
+pub val ANDROID_TRIM_MEMORY_RELEASE_THRESHOLD: i64 = 15
+
+# ============================================================================
+# Activity Lifecycle & Surface Model
+# ============================================================================
+
+pub class AndroidActivityModel:
+    state: AndroidLifecycleState
+    surface: AndroidSurfaceDescriptor
+    surface_generation: i64
+    pending_swapchain_recreate: bool
+    low_memory_trim_level: i64
+    back_press_count: i64
+    destroyed: bool
+    display_metrics: AndroidDisplayMetrics
+
+    me apply_event(ev: AndroidLifecycleEvent):
+        """Advance the lifecycle and surface state machine for an incoming Android event."""
+        match ev:
+            case AndroidLifecycleEvent.OnCreate:
+                self.state = AndroidLifecycleState.Created
+                self.destroyed = false
+            case AndroidLifecycleEvent.OnStart:
+                self.state = AndroidLifecycleState.Started
+            case AndroidLifecycleEvent.OnResume:
+                self.state = AndroidLifecycleState.Resumed
+            case AndroidLifecycleEvent.OnPause:
+                self.state = AndroidLifecycleState.Paused
+            case AndroidLifecycleEvent.OnStop:
+                self.state = AndroidLifecycleState.Stopped
+            case AndroidLifecycleEvent.OnDestroy:
+                self.state = AndroidLifecycleState.Destroyed
+                self.destroyed = true
+            case AndroidLifecycleEvent.OnSurfaceCreated(window, width, height):
+                self.surface = android_surface_descriptor_new(
+                    window,
+                    width,
+                    height,
+                    self.surface.rotation,
+                    self.surface.format_hint
+                )
+                self.surface_generation = self.surface_generation + 1
+                self.pending_swapchain_recreate = self.surface.valid
+            case AndroidLifecycleEvent.OnSurfaceChanged(width, height, rotation):
+                self.surface = android_surface_descriptor_new(
+                    self.surface.native_window_handle,
+                    width,
+                    height,
+                    rotation,
+                    self.surface.format_hint
+                )
+                self.surface_generation = self.surface_generation + 1
+                self.pending_swapchain_recreate = true
+            case AndroidLifecycleEvent.OnSurfaceDestroyed:
+                self.surface = android_surface_descriptor_new(
+                    0,
+                    0,
+                    0,
+                    self.surface.rotation,
+                    self.surface.format_hint
+                )
+                self.pending_swapchain_recreate = false
+            case AndroidLifecycleEvent.OnTrimMemory(level):
+                self.low_memory_trim_level = level
+            case AndroidLifecycleEvent.OnBackPressed:
+                self.back_press_count = self.back_press_count + 1
+            case AndroidLifecycleEvent.OnConfigurationChanged(metrics):
+                self.display_metrics = metrics
+
+    fn can_render() -> bool:
+        """True only when Resumed with a valid surface having positive dimensions."""
+        val is_resumed = match self.state:
+            case AndroidLifecycleState.Resumed: true
+            case _: false
+        is_resumed and self.surface.valid and self.surface.width > 0 and self.surface.height > 0
+
+    me consume_recreate_flag() -> bool:
+        """Read and clear the pending swapchain recreation flag."""
+        val pending = self.pending_swapchain_recreate
+        self.pending_swapchain_recreate = false
+        pending
+
+    fn should_release_caches() -> bool:
+        """True when Android trim level reaches RUNNING_CRITICAL (>= 15) or higher."""
+        self.low_memory_trim_level >= ANDROID_TRIM_MEMORY_RELEASE_THRESHOLD
+
+# ============================================================================
+# Constructor
+# ============================================================================
+
+pub fn android_lifecycle_new() -> AndroidActivityModel:
+    """Create a fresh AndroidActivityModel in Uninitialized state with no surface."""
+    AndroidActivityModel(
+        state: AndroidLifecycleState.Uninitialized,
+        surface: android_surface_descriptor_new(0, 0, 0, AndroidSurfaceRotation.Rot0, "RGBA_8888"),
+        surface_generation: 0,
+        pending_swapchain_recreate: false,
+        low_memory_trim_level: 0,
+        back_press_count: 0,
+        destroyed: false,
+        display_metrics: android_display_metrics_default()
+    )

@@ -1,0 +1,244 @@
+# Verify a release shard under a delegated key supplied by the trust provider.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, require_package_identity_fields}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.register.{validate_registration_package}
+use app.pkg.version.{is_exact_package_semver}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+# reason: numeric fields preserve signed generation/revision counters and Unix-second expiry/freshness inputs exactly
+@allow(primitive_api)
+pub struct PackageReleaseShardTrust:
+    registry: text
+    shard: text
+    expected_sha256: text
+    snapshot_sha256: text
+    snapshot_generation: i64
+    snapshot_policy_revision: i64
+    snapshot_expires_unix_seconds: i64
+    public_key: [u8]
+    minimum_generation: i64
+    previous_sha256: text?
+    minimum_policy_revision: i64
+    now_unix_seconds: i64
+
+# reason: generation, policy revision and Unix-second expiry are authenticated registry wire values
+@allow(primitive_api)
+pub struct PackageReleaseShardReference:
+    generation: i64
+    shard_sha256: text
+    snapshot_sha256: text
+    publisher_id: text
+    policy_revision: i64
+    expires_unix_seconds: i64
+    sidecar: PackageReleaseSidecarBinding
+    locations: SdnValue?
+
+# Constructed by the authenticated factory below. Each retained reference has
+# the same verified digest, parent snapshot, generation and policy envelope.
+# Reuse is operation-local; install policy still checks current expiry later.
+pub struct PackageReleaseShardCatalog:
+    registry: text
+    shard: text
+    sha256: text
+    snapshot_sha256: text
+    releases: [PackageReleaseShardReference]
+
+pub fn registry_release_shard_key(name: text) -> Result<text, text>:
+    validate_registration_package(name)?
+    val digest = package_bytes_sha256(text_to_bytes_linear(name))?
+    Ok(digest.substring(0, 2))
+
+pub fn package_release_archive_endpoint(release: PackageReleaseShardReference,
+        selection: PackageArchiveSelection) -> Result<text, text>:
+    if release.sidecar.sha256 != selection.sidecar_sha256:
+        return Err("Package artifact locations belong to a different release sidecar")
+    val locations = match release.locations:
+        case Some(value): value
+        case None: return Err("Signed release has no package artifact locations")
+    val location = _release_mapping(locations, selection.artifact.sha256)?
+    if _release_integer(location, "length")? != selection.artifact.length:
+        return Err("Signed artifact location length differs from the selected archive")
+    val endpoint = _release_text(location, "https")?
+    if not endpoint.starts_with("https://"):
+        return Err("Signed artifact location requires HTTPS")
+    Ok(endpoint)
+
+pub fn verify_package_release_shard(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    lookup_package_release_shard(verify_package_release_shard_catalog(data, signature, trust)?, expected)
+
+# Enumerate an authenticated package's versions for metadata-only resolution.
+# The solver orders these candidates by SemVer, independently of record order.
+pub fn verify_package_release_versions(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
+        name: text, kind: text) -> Result<[PackageReleaseShardReference], text>:
+    package_release_shard_versions(verify_package_release_shard_catalog(data, signature, trust)?, name, kind)
+
+# Authenticate, strict-parse and validate the complete bounded envelope once.
+# Consumers can then perform exact and version-list reads without rehashing,
+# reverifying signatures, reparsing SDN or changing the pinned snapshot.
+pub fn verify_package_release_shard_catalog(data: [u8], signature: [u8],
+        trust: PackageReleaseShardTrust) -> Result<PackageReleaseShardCatalog, text>:
+    val record = _authenticate_package_release_shard(data, signature, trust)?
+    _bind_release_shard_catalog(record, trust.expected_sha256, trust)
+
+pub fn lookup_package_release_shard(catalog: PackageReleaseShardCatalog,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    if expected.registry != catalog.registry:
+        return Err("Package release shard requires a trusted registry and shard binding")
+    var selected: PackageReleaseShardReference? = None
+    for release in catalog.releases:
+        val identity = release.sidecar.identity
+        if identity.name != expected.name or identity.version != expected.version:
+            continue
+        if selected.?:
+            return Err("Signed package release shard has multiple references for the requested release")
+        if identity.kind != expected.kind:
+            return Err("Package release shard 'package.kind' differs from the trusted identity")
+        selected = Some(release)
+    match selected:
+        case Some(release): Ok(release)
+        case None: Err("Signed package release shard does not contain the requested release")
+
+pub fn package_release_shard_versions(catalog: PackageReleaseShardCatalog,
+        name: text, kind: text) -> Result<[PackageReleaseShardReference], text>:
+    if name == "" or kind == "":
+        return Err("Package release versions require an exact package name and kind")
+    var versions: [PackageReleaseShardReference] = []
+    for release in catalog.releases:
+        val identity = release.sidecar.identity
+        if identity.name == name:
+            if identity.kind != kind:
+                return Err("Package release shard 'package.kind' differs from the trusted identity")
+            versions.push(release)
+    Ok(versions)
+
+fn _authenticate_package_release_shard(data: [u8], signature: [u8],
+        trust: PackageReleaseShardTrust) -> Result<SdnValue, text>:
+    if data.len() < 1 or data.len() > 1048576:
+        return Err("Package release shard exceeds its byte limit or is empty")
+    if trust.public_key.len() != 32 or signature.len() != 64:
+        return Err("Package release shard requires a delegated key and detached Ed25519 signature")
+    if not sha256_lower_hex_valid(trust.expected_sha256):
+        return Err("Package release shard requires a trusted parent snapshot digest binding")
+    if not pure_ed25519_verify(trust.public_key, data, signature):
+        return Err("Package release shard signature is invalid")
+    val digest = package_bytes_sha256(data)?
+    if digest != trust.expected_sha256:
+        return Err("Package release shard digest differs from its trusted snapshot reference")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 10, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid signed package shard ({issue.code}) at line {issue.line}: {issue.message}")
+
+struct PackageReleaseShardEnvelope:
+    generation: i64
+    policy_revision: i64
+    expires: i64
+
+fn _bind_release_shard_envelope(record: SdnValue, digest: text,
+        trust: PackageReleaseShardTrust) -> Result<PackageReleaseShardEnvelope, text>:
+    if trust.registry == "" or trust.shard == "":
+        return Err("Package release shard requires a trusted registry and shard binding")
+    if trust.now_unix_seconds <= 0 or trust.minimum_generation < 0 or trust.minimum_policy_revision < 0:
+        return Err("Package release shard requires a valid clock and stored revision bounds")
+    if _release_text(record, "schema")? != "simple-registry-release-shard/1":
+        return Err("Unsupported package release shard schema")
+    if _release_text(record, "registry")? != trust.registry or _release_text(record, "shard")? != trust.shard:
+        return Err("Signed package release shard has a different registry or shard identity")
+    val generation = _release_integer(record, "generation")?
+    val policy_revision = _release_integer(record, "policy_revision")?
+    if generation == 0 or generation < trust.minimum_generation or policy_revision < trust.minimum_policy_revision:
+        return Err("Signed package release shard rolls back accepted metadata or policy")
+    if generation == trust.minimum_generation:
+        val previous = trust.previous_sha256 ?? ""
+        if not sha256_lower_hex_valid(previous) or previous != digest:
+            return Err("Signed package release shard changes bytes at the accepted generation")
+    val issued = _release_integer(record, "issued_unix_seconds")?
+    val expires = _release_integer(record, "expires_unix_seconds")?
+    if issued == 0 or issued > trust.now_unix_seconds or expires <= trust.now_unix_seconds:
+        return Err("Signed package release shard is expired or outside its validity window")
+    if generation != trust.snapshot_generation or policy_revision != trust.snapshot_policy_revision or expires > trust.snapshot_expires_unix_seconds:
+        return Err("Signed package release shard differs from its parent snapshot generation or policy window")
+    Ok(PackageReleaseShardEnvelope(generation: generation, policy_revision: policy_revision, expires: expires))
+
+fn _release_shard_reference(release: ShardReleaseBinding, envelope: PackageReleaseShardEnvelope,
+        digest: text, trust: PackageReleaseShardTrust) -> PackageReleaseShardReference:
+    PackageReleaseShardReference(generation: envelope.generation, shard_sha256: digest, snapshot_sha256: trust.snapshot_sha256,
+        publisher_id: release.publisher_id, policy_revision: envelope.policy_revision, expires_unix_seconds: envelope.expires,
+        sidecar: release.sidecar, locations: release.locations)
+
+fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    lookup_package_release_shard(_bind_release_shard_catalog(record, digest, trust)?, expected)
+
+fn _bind_release_shard_versions(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
+        name: text, kind: text) -> Result<[PackageReleaseShardReference], text>:
+    package_release_shard_versions(_bind_release_shard_catalog(record, digest, trust)?, name, kind)
+
+# Field-only seam for executable negative fixtures; callers with bytes use the
+# authenticated public factory. Do not treat constructed SDN as signed evidence.
+fn _bind_release_shard_catalog(record: SdnValue, digest: text,
+        trust: PackageReleaseShardTrust) -> Result<PackageReleaseShardCatalog, text>:
+    val envelope = _bind_release_shard_envelope(record, digest, trust)?
+    val entries = _release_shard_entries(record)?
+    var seen: Dict<text, bool> = {}
+    var releases: [PackageReleaseShardReference] = []
+    for entry in entries:
+        val package = _release_mapping(entry, "package")?
+        val registry = _release_text(package, "registry")?
+        if registry != trust.registry:
+            return Err("Signed package release shard contains a foreign registry identity")
+        val name = _release_text(package, "name")?
+        validate_registration_package(name)?
+        val version = _release_text(package, "version")?
+        if not is_exact_package_semver(version):
+            return Err("Signed package release shard contains an invalid semantic version")
+        val key = name + "@" + version
+        if seen.contains_key(key):
+            return Err("Signed package release shard has multiple references for {key}")
+        val kind = _release_text(package, "kind")?
+        val identity = PackageDescriptorIdentity(registry: trust.registry, name: name, version: version, kind: kind)
+        val release = _bind_release_shard_entry(entry, package, identity)?
+        seen[key] = true
+        releases.push(_release_shard_reference(release, envelope, digest, trust))
+    Ok(PackageReleaseShardCatalog(registry: trust.registry, shard: trust.shard, sha256: digest,
+        snapshot_sha256: trust.snapshot_sha256, releases: releases))
+
+struct ShardReleaseBinding:
+    publisher_id: text
+    sidecar: PackageReleaseSidecarBinding
+    locations: SdnValue?
+
+fn _release_shard_entries(record: SdnValue) -> Result<[SdnValue], text>:
+    val releases = match record.get("releases"):
+        case Some(SdnValue.Array(entries)): entries
+        case _: return Err("Signed package release shard requires a release list")
+    if releases.len() > 512:
+        return Err("Signed package release shard exceeds its release count limit")
+    Ok(releases)
+
+fn _bind_release_shard_entry(entry: SdnValue, package: SdnValue,
+        expected: PackageDescriptorIdentity) -> Result<ShardReleaseBinding, text>:
+    require_package_identity_fields(package, expected)?
+    val sha256 = _release_text(entry, "sha256")?
+    val length = _release_integer(entry, "length")?
+    if not sha256_lower_hex_valid(sha256) or length < 1 or length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
+        return Err("Signed package release shard contains an invalid sidecar binding")
+    val publisher_id = _release_text(entry, "publisher_id")?
+    val sidecar = PackageReleaseSidecarBinding(identity: expected, sha256: sha256, length: length)
+    val locations = match entry.get("locations"):
+        case Some(SdnValue.Dict(values)):
+            if values.len() == 0 or values.len() > 256:
+                return Err("Signed package release shard has an invalid artifact location count")
+            Some(SdnValue.Dict(values))
+        case Some(_): return Err("Signed package release shard requires an artifact locations mapping")
+        case None: None
+    Ok(ShardReleaseBinding(publisher_id: publisher_id, sidecar: sidecar, locations: locations))

@@ -108,15 +108,14 @@ fn leading_comparison_continuation_builds_the_binary_node() {
 }
 
 #[test]
-fn same_indent_leading_comparison_is_not_glued() {
-    // Mirrors `leading_operator_indent_gate.rs`: the strictly-deeper-indent
-    // guard must hold for this family too. A `< b` at the SAME indent as the
-    // previous statement has no valid parse, and must NOT be absorbed into the
-    // previous expression to manufacture one.
-    let src = "fn f(a: i64, b: i64) -> i64:\n    a\n    < b\n";
+fn same_indent_leading_comparison_continues() {
+    // Owner decision 2026-11-29: a line starting with any binary operator at
+    // the same indent as the previous expression line continues that expression.
+    let src = "fn f(a: i64, b: i64) -> bool:\n    a\n    < b\n";
+    let ast = debug_ast(src);
     assert!(
-        !parses(src),
-        "same-indent leading `<` must not be glued into the previous statement:\n{src}"
+        ast.contains("Lt"),
+        "same-indent leading `<` must continue as `Lt`:\n{src}\nast:\n{ast}"
     );
 }
 

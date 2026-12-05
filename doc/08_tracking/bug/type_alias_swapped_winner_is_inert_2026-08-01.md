@@ -201,3 +201,17 @@ documented precondition of the alias-transparency work.
    and was left untouched; cross-module imported aliases in `20.hir` already
    guard with `if not already_bound:` in
    `src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl:1050-1059`.
+
+## Update 2026-11-29
+
+Completed the `20.hir` half of the fix on `work/p3-app-remainder-20261129`:
+1. Added `SymbolKind.TypeAlias` to `is_type_symbol` in `src/compiler/20.hir/hir_types.spl` (`SymbolTable.define_with_binding`) so `TypeAlias` is first-write-wins in `SymbolTable.define` just like `Class`, `Struct`, `Enum`, and `Trait`.
+2. Updated `declare_module_symbols_with_source_intents_v1` in `src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl` to declare local module type aliases via `self.define_own_module_type(..., SymbolKind.TypeAlias, ...)` so a module's own `type` alias continues to shadow foreign imports/siblings while competing imports and duplicate `define` calls preserve the first-registered winner.
+3. Updated the comment in `src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl` and added 2 regression examples in `test/01_unit/compiler/hir/type_alias_representation_spec.spl`.
+4. Verified via `SIMPLE_LIB=src bin/simple test ... --mode=interpreter`:
+   - `test/01_unit/compiler/hir/type_alias_representation_spec.spl`: 13/13 PASS
+   - `test/01_unit/compiler/20.hir/hir_import_registration_cov_kinds_spec.spl`: 22/22 PASS
+   - `test/01_unit/compiler/hir/nogc_alias_contract_spec.spl`: 4/4 PASS
+   - `test/01_unit/compiler/semantics/alias_registry_duplicate_winner_spec.spl`: 2/2 PASS
+   - `test/01_unit/compiler/semantics/semantic_alias_registry_spec.spl`: 10/10 PASS
+Status updated to `fixed`.

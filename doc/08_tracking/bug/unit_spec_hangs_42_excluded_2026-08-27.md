@@ -327,3 +327,65 @@ Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (full 42-spec re-sweep not run).
 - Budget specs: `test/01_unit/lib/{gc,nogc}_async_mut/js/engine/object_property_write_budget_spec.spl`
   (20k inserts over 2k objects + rewrites + reads; budget 40 s; old code >600 s timeout, new ~13 s).
 - Remaining: the 4096-timer specs run on the nogc_sync_mut family; re-sweep them to close.
+
+## Update 2026-11-29
+
+Re-verified **FIXING** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`):
+- `test/01_unit/lib/nogc_async_mut/js/engine/object_property_write_budget_spec.spl`: `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/lib/gc_async_mut/js/engine/object_property_write_budget_spec.spl`: `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/lib/common/completed_animation_handle_capacity_spec.spl`: now passes inside 60s (`1 total, 1 passed, 0 failed`, `outcome=OK`).
+- `test/01_unit/lib/nogc_sync_mut/concurrent/with_lock_guard_spec.spl` (§2c): now passes (`19 total, 19 passed, 0 failed`, `outcome=OK`).
+- `test/01_unit/os/drivers/framebuffer/fb_driver_spec.spl` (§2c): now executes all 36 cases (`30 passed, 6 failed`) instead of dying by signal.
+- Still timing out / failing: `js_timer_drain_limit_spec.spl` (90s timeout, rc=124), `browser_session_security_boundary_spec.spl` (45s timeout, rc=124), `browser_session_storage_spec.spl` (45s timeout, rc=124), `timer_test.spl` (`rc=5`, `child-died-by-signal`). Root causes C/D/E and full 42-spec re-sweep remain open.
+
+## Update 2026-11-29 — Lane p3-sweep1j2 (Windows): 2 more 900s-timeout specs fixed, 6 sampled
+
+- **Fixed & verified green on Windows (`SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`):**
+  1. `test/01_unit/lib/fs_driver/fat32_format_spec.spl`: **900s timeout -> `5 total, 5 passed, 0 failed` (`18.1s`, `outcome=OK`)**.
+     - Root cause in `src/lib/nogc_sync_mut/fs_driver/mem_block_device.spl`: `MemBlockDevice.new(70000u64, 512u32)` pre-allocated a flat 35.8 MB `[u8]` via 35.8M `push(0u8)` iterations, and `write_sector` COW-copied the full 35.8 MB array on every sector write (~40 GB copied during `fat32_format`).
+     - Fix: replaced `_mem_bd_bufs` with sparse per-sector `Dict<i64, [u8]>` storage (`_mem_bd_sectors`) + one prebuilt zero sector (`_mem_bd_zero_secs`). Also verified `test/02_integration/storage/fs_image_mount_roundtrip_spec.spl` (`7 total, 7 passed, 0 failed`) and `test/02_integration/storage/dbfs/mem_block_device_spec.spl` (`7 passed, 1 pre-existing typo failure 0xFSu8 at spec line 58; write_to_file 2/2 passed`).
+  2. `test/01_unit/compiler/parser_comparison_chain_not_generic_args_spec.spl`: **900s timeout / Windows 0/6 -> `6 total, 6 passed, 0 failed` (`outcome=OK`)**.
+     - Root cause 1: `WHILE_SOURCE` contained an infinite loop (`var a = 0; while a < 5 or a > (3 - 1): a = a + 1`, where `a = 5` satisfies `5 > 2` forever); changed to `var a = 3; while a < 0 or a > (b - c): a = a - 1` (preserves the exact comparison-chain-with-`> (b - c)` grammar shape while terminating cleanly).
+     - Root cause 2: `compile_source` hardcoded `bin/simple` and `sh -c` without creating `build/test-artifacts`; updated to `dir_create_all("build/test-artifacts")`, `find_simple_binary()`, and direct `process_run(bin, ["run", path])`.
+- **Windows sampled diagnoses (non-browser, remaining open):**
+  - `test/01_unit/os/kernel/timer_test.spl`: completes in `13.0s` (`3 total, 2 passed, 1 failed`: `TscCalSource` no longer defined in `src/os/kernel/arch/x86_64/timer.spl`).
+  - `test/01_unit/os/drivers/input/virtio_input_mmio_contract_spec.spl`: completes in `1.3s` (`8 total, 3 passed, 5 failed`: `unknown extern function: rt_dma_alloc` in hosted seed).
+  - `test/01_unit/lib/common/js_timer_drain_limit_spec.spl`: Example 1 fails (asserts `self.pending_timer_tasks.pop()` in `interpreter_async.spl`/`interpreter_native.spl`, refactored to `interpreter.spl:708`), Examples 2-3 pass, times out at 45s in 1000/4096 timer drain.
+  - `test/01_unit/app/office/sheets/access_controller_spec.spl`: first 7 examples pass, times out at 25s during `UISession` 20x30 viewport snapshot.
+  - `test/01_unit/lib/common/search/unicode_17_0_0_spec.spl`: times out at 25s (18k-line UCD `NormalizationTest.txt` corpus in interpreter).
+  - `test/01_unit/compiler/driver_provider_v1_spec.spl`: times out at 20s.
+- **Status:** `fixing` (partial fixes landed; remaining crypto/JS-timer/OS-extern/browser exclusions stay open).
+
+
+## Update 2026-11-30 — lane p3-x2 (Windows): timer_test root-caused and fixed, 4 more §2c rows re-diagnosed
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`.
+
+1. **`test/01_unit/os/kernel/timer_test.spl` — FIXED.** It went from `3 total, 2 passed, 1 failed` (rc=1, 41s,
+   6 of the file's 9 examples never reported) to **`9 total, 9 passed, 0 failed` (rc=0, 43s)**.
+   - Real cause: the test child died inside `describe "acpi_hpet_present (stub)"`. The log stops right after
+     that header, and the rest of the file gets no verdict. `src/os/kernel/acpi/clock_sources.spl` is no
+     longer a nil stub: FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk over
+     `os.kernel.boot.mmio`, so `acpi_set_rsdp(0xDEADBEEF); acpi_hpet_present()` read raw memory at
+     `phys_to_virt(0xDEADBEEF)`. The 3 ACPI examples are **kept** with the same `to_be(nil)` assertions. Each now
+     calls `mmio_reset_for_test()` first, which routes the walk through the hosted MMIO test table (all reads 0),
+     so it finds no HPET/FADT table and returns nil. The `(stub)` describe names were renamed to `(hosted MMIO)`.
+   - Secondary cause: `TscCalSource` and `tsc_calibration_source()` no longer exist. `timer.spl` now selects
+     through `_choose_clock_source(hpet, pmtmr) -> CLOCK_SRC_{HPET,PMTMR,PIT}`. The 2 examples were ported to that
+     API with fixtures, keeping the same assertions: all three sources are distinct, and no ACPI selects PIT.
+2. `test/01_unit/os/kernel/boot/mmio_test_backend_spec.spl` (§2c, rc=5 in 9s on 2026-08-27): **now passes**,
+   `1 total, 1 passed` (rc=0, 26s). It is stale as an exclusion.
+3. `test/01_unit/os/drivers/audio/hda_controller_spec.spl` (§2c): finishes in 33s, `0/8`.
+   `HdaController.create(bar0, irq, corb_dma, rirb_dma)` and the MMIO bring-up it asserts (GCTL CRST,
+   STATESTS, CORB/RIRB base programming) do not exist. The product `create(bar0, irq)` is still the documented
+   register-write stub. The spec came in with the 2026-08-30 share-history merge (`e274cd33719`); the matching
+   product side is not in the tree. This is a feature gap, not a hang. OPEN.
+4. `test/01_unit/os/services/audio/virtio_snd_service_contract_spec.spl` (§2c): finishes in 30s, `0/5`, all
+   `semantic: unknown extern function: rt_dma_alloc`. The hosted interpreter has no `rt_dma_alloc` backing. Same
+   class as `virtio_input_mmio_contract_spec` above. Not a hang. OPEN.
+5. `test/01_unit/os/arm64_desktop_arch_facade_spec.spl` (§2c): finishes in 26s, `1/3`. The failures are
+   `variable input_backend not found` and `variable PL011_FR_RXFE not found`, which is API drift in the arm64
+   desktop facade. Not a hang. OPEN.
+
+So none of the five §2c rows re-run here is a hang. One is fixed, one is stale-green, and three are ordinary
+failures with named causes.

@@ -48,6 +48,7 @@ class StyleProps:
     clear_css: text        # "none", "left", "right", "both"
     overflow_wrap: text    # "normal", "break-word", "anywhere"
     box_sizing: text       # "content-box" (initial), "border-box"
+    visibility: text = ""  # "", "visible", "hidden", "collapse"
 
 impl StyleProps:
     static fn empty() -> StyleProps:
@@ -94,7 +95,8 @@ impl StyleProps:
             float_css: "none",
             clear_css: "none",
             overflow_wrap: "normal",
-            box_sizing: "content-box"
+            box_sizing: "content-box",
+            visibility: ""
         )
 
     fn border_top() -> f64:
@@ -223,9 +225,97 @@ fn _dom_attr_hot_bit(attr_lower: text) -> u32:
     if attr_lower.starts_with("data-"): return DOM_ATTR_DATA_BIT
     0u32
 
+# Precomputed literal combined hot + Bloom masks for O(1) Tier 1 attribute tagging
+val _DOM_FULL_ID_MASK: u32 = 131073u32
+val _DOM_FULL_CLASS_MASK: u32 = 4194306u32
+val _DOM_FULL_STYLE_MASK: u32 = 8388612u32
+val _DOM_FULL_SRC_MASK: u32 = 2147487744u32
+val _DOM_FULL_ROLE_MASK: u32 = 1048832u32
+val _DOM_FULL_HREF_MASK: u32 = 1073743872u32
+val _DOM_FULL_TYPE_MASK: u32 = 8389120u32
+val _DOM_FULL_NAME_MASK: u32 = 263168u32
+val _DOM_FULL_VALUE_MASK: u32 = 4194304u32
+val _DOM_FULL_HIDDEN_MASK: u32 = 268435464u32
+val _DOM_FULL_DISABLED_MASK: u32 = 1073741840u32
+val _DOM_FULL_CHECKED_MASK: u32 = 67108896u32
+val _DOM_FULL_SELECTED_MASK: u32 = 16777280u32
+val _DOM_FULL_OPEN_MASK: u32 = 65664u32
+
+# Bit flags for `BeDomNode.extra_attr_mask`
+val DOM_EXTRA_HIDDEN_EMPTY: u32 = 1u32
+val DOM_EXTRA_HIDDEN_SAME: u32 = 2u32
+val DOM_EXTRA_DISABLED_EMPTY: u32 = 4u32
+val DOM_EXTRA_DISABLED_SAME: u32 = 8u32
+val DOM_EXTRA_CHECKED_EMPTY: u32 = 16u32
+val DOM_EXTRA_CHECKED_SAME: u32 = 32u32
+val DOM_EXTRA_SELECTED_EMPTY: u32 = 64u32
+val DOM_EXTRA_SELECTED_SAME: u32 = 128u32
+val DOM_EXTRA_OPEN_EMPTY: u32 = 256u32
+val DOM_EXTRA_OPEN_SAME: u32 = 512u32
+val DOM_EXTRA_VALUE_BIT: u32 = 1024u32
+val DOM_EXTRA_MANAGED_BIT: u32 = 2048u32
+
+val _DOM_SHARED_EMPTY_TEXTS: [text] = []
+val _DOM_SHARED_EMPTY_BOOLS: [bool] = []
+var _dom_attr_mask_cache: Dict<text, u32> = {}
+
 fn _dom_attr_mask_bits(name: text) -> u32:
+    if name == "id": return _DOM_FULL_ID_MASK
+    if name == "class": return _DOM_FULL_CLASS_MASK
+    if name == "style": return _DOM_FULL_STYLE_MASK
+    if name == "src": return _DOM_FULL_SRC_MASK
+    if name == "role": return _DOM_FULL_ROLE_MASK
+    if name == "href": return _DOM_FULL_HREF_MASK
+    if name == "type": return _DOM_FULL_TYPE_MASK
+    if name == "name": return _DOM_FULL_NAME_MASK
+    if name == "value": return _DOM_FULL_VALUE_MASK
+    if name == "hidden": return _DOM_FULL_HIDDEN_MASK
+    if name == "disabled": return _DOM_FULL_DISABLED_MASK
+    if name == "checked": return _DOM_FULL_CHECKED_MASK
+    if name == "selected": return _DOM_FULL_SELECTED_MASK
+    if name == "open": return _DOM_FULL_OPEN_MASK
+    if _dom_attr_mask_cache.contains_key(name):
+        return _dom_attr_mask_cache[name]
     val lower = name.lower()
-    _dom_attr_hot_bit(lower) | dom_attr_bloom_bit(lower)
+    val bits = _dom_attr_hot_bit(lower) | dom_attr_bloom_bit(lower)
+    if _dom_attr_mask_cache.len() < 512:
+        _dom_attr_mask_cache[name] = bits
+    bits
+
+fn _be_is_ws_ch(ch: text) -> bool:
+    ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "\u000c"
+
+fn be_dom_has_class_token(cls_str: text, want: text) -> bool:
+    if cls_str == "" or want == "":
+        return false
+    if cls_str == want:
+        return true
+    if not cls_str.contains(want):
+        return false
+    val clen = cls_str.byte_len() as i32
+    val wlen = want.byte_len() as i32
+    if wlen > clen:
+        return false
+    var i: i32 = 0
+    while i < clen:
+        while i < clen:
+            val wb = cls_str.byte_at(i)
+            if wb == 32 or wb == 9 or wb == 10 or wb == 13 or wb == 12:
+                i = i + 1
+            else:
+                break
+        if i >= clen:
+            return false
+        var j = i
+        while j < clen:
+            val cb = cls_str.byte_at(j)
+            if cb == 32 or cb == 9 or cb == 10 or cb == 13 or cb == 12:
+                break
+            j = j + 1
+        if j - i == wlen and cls_str.substring(i, j) == want:
+            return true
+        i = j
+    false
 
 fn _dom_css_decl_bit(prop: text) -> u32:
     if prop == "color": return DOM_CSS_DECL_COLOR
@@ -414,11 +504,16 @@ class BeDomNode:
     # Tier 1: embedded presence/bloom bitmasks + hot attribute slots
     attr_mask: u32 = 0u32
     css_declared_mask: u32 = 0u32
+    extra_attr_mask: u32 = 0u32
     id_attr: text = ""
     class_attr: text = ""
     style_attr: text = ""
     src_attr: text = ""
     role_attr: text = ""
+    href_attr: text = ""
+    type_attr: text = ""
+    name_attr: text = ""
+    value_attr: text = ""
     # Tier 2: bounded parallel arrays (<= DOM_INLINE_ATTR_CAP cold attrs) + rare custom CSS props
     attr_keys: [text] = []
     attr_vals: [text] = []
@@ -435,6 +530,11 @@ class BeDomNode:
     me add_event_listener_with_capture(event_type: text, action: text, capture: bool):
         """Register a listener, reusing a removed listener tombstone."""
         val normalized = normalize_dom_event_type(event_type)
+        if self.event_listener_types.len() == 0:
+            self.event_listener_types = [normalized]
+            self.event_listener_actions = [action]
+            self.event_listener_capture = [capture]
+            return
         var tombstone = -1
         var i = 0
         while i < self.event_listener_types.len():
@@ -501,6 +601,9 @@ class BeDomEvent:
     client_y: i32
     screen_x: i32
     screen_y: i32
+    delta_x: f64
+    delta_y: f64
+    delta_mode: i32
     button: i32
     buttons: i32
     pointer_id: i32
@@ -537,6 +640,9 @@ class BeDomEvent:
             client_y: 0,
             screen_x: 0,
             screen_y: 0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            delta_mode: 0,
             button: 0,
             buttons: 0,
             pointer_id: 0,
@@ -917,6 +1023,9 @@ fn _be_parse_selector_chains(selector: text) -> [_BeSelectorChain]:
         i = i + 1
     chains
 
+fn _be_allow_mask_reject(node: BeDomNode) -> bool:
+    (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32 or node.attributes.len() == 0 or (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
+
 fn _be_node_matches_compound(node: BeDomNode, sel: _BeCompoundSel) -> bool:
     if not sel.valid:
         return false
@@ -925,11 +1034,12 @@ fn _be_node_matches_compound(node: BeDomNode, sel: _BeCompoundSel) -> bool:
             return false
     elif not node.is_element():
         return false
-    val allow_mask_reject = node.attributes.len() == 0 or (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
+    val allow_mask_reject = _be_allow_mask_reject(node)
+    val fast_managed = (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) == 0u32 and (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32
     if sel.req_ids.len() > 0:
         if allow_mask_reject and (node.attr_mask & DOM_ATTR_ID_BIT) == 0u32:
             return false
-        val actual_id = node.get_attr("id")
+        val actual_id = if fast_managed: node.id_attr else: node.get_attr("id")
         var ii = 0
         while ii < sel.req_ids.len():
             if actual_id != sel.req_ids[ii]:
@@ -938,21 +1048,12 @@ fn _be_node_matches_compound(node: BeDomNode, sel: _BeCompoundSel) -> bool:
     if sel.req_classes.len() > 0:
         if allow_mask_reject and (node.attr_mask & DOM_ATTR_CLASS_BIT) == 0u32:
             return false
-        val cls_str = node.get_attr("class")
+        val cls_str = if fast_managed: node.class_attr else: node.get_attr("class")
         if cls_str == "":
             return false
-        val cls_words = css_split_ws(cls_str)
         var ci = 0
         while ci < sel.req_classes.len():
-            val want = sel.req_classes[ci]
-            var found_cls = false
-            var wi = 0
-            while wi < cls_words.len():
-                if cls_words[wi] == want:
-                    found_cls = true
-                    break
-                wi = wi + 1
-            if not found_cls:
+            if not be_dom_has_class_token(cls_str, sel.req_classes[ci]):
                 return false
             ci = ci + 1
     var ai = 0
@@ -963,18 +1064,15 @@ fn _be_node_matches_compound(node: BeDomNode, sel: _BeCompoundSel) -> bool:
                 return false
             if pred.presence_bit != 0u32 and (node.attr_mask & pred.presence_bit) == 0u32:
                 return false
-        var actual = ""
-        var present = false
-        if node.has_attr(pred.name):
-            present = true
-            actual = node.get_attr(pred.name)
-        elif pred.name != pred.name_lower and node.has_attr(pred.name_lower):
-            present = true
-            actual = node.get_attr(pred.name_lower)
-        if not present:
-            return false
-        if not _css_attr_op_matches(actual, pred.op, pred.expected, pred.case_insensitive):
-            return false
+        var opt_val = node.get_attr_opt(pred.name)
+        if not opt_val.? and pred.name != pred.name_lower:
+            opt_val = node.get_attr_opt(pred.name_lower)
+        match opt_val:
+            case Some(actual):
+                if not _css_attr_op_matches(actual, pred.op, pred.expected, pred.case_insensitive):
+                    return false
+            case None:
+                return false
         ai = ai + 1
     true
 
@@ -1017,42 +1115,248 @@ fn _be_node_matches_any_chain(node: BeDomNode, ancestors: [BeDomNode], chains: [
         i = i + 1
     false
 
-fn _be_walk_first_match(node: BeDomNode, ancestors: [BeDomNode], chains: [_BeSelectorChain]) -> BeDomNode?:
-    if _be_node_matches_any_chain(node, ancestors, chains):
-        return Some(node)
-    if node.children.len() == 0:
-        return None
-    var next_ancestors = ancestors
-    next_ancestors.push(node)
+fn _be_chains_need_ancestors(chains: [_BeSelectorChain]) -> bool:
     var i = 0
-    while i < node.children.len():
-        val found = _be_walk_first_match(node.children[i], next_ancestors, chains)
-        if found.?:
-            return found
+    while i < chains.len():
+        if chains[i].compounds.len() > 1:
+            return true
         i = i + 1
+    false
+
+fn _be_walk_first_match(root: BeDomNode, chains: [_BeSelectorChain]) -> BeDomNode?:
+    if not _be_chains_need_ancestors(chains):
+        val c0 = chains[0].compounds[0]
+        if chains.len() == 1 and c0.valid:
+            # Specialized ultra-fast iterative DFS paths for common selectors
+            if c0.tag == "" and c0.req_ids.len() == 1 and c0.req_classes.len() == 0 and c0.attr_preds.len() == 0:
+                return be_dom_find_by_id(root, c0.req_ids[0])
+            if c0.tag == "" and c0.req_ids.len() == 0 and c0.req_classes.len() == 1 and c0.attr_preds.len() == 0:
+                val want_cls = c0.req_classes[0]
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name != "#text":
+                        if cur.tag_name != "#document" and ((cur.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (not _be_allow_mask_reject(cur))):
+                            if be_dom_has_class_token(cur.get_attr("class"), want_cls):
+                                return Some(cur)
+                        var ci = cur.children.len() - 1
+                        while ci >= 0:
+                            val ch = cur.children[ci]
+                            if ch.tag_name != "#text":
+                                stack.push(ch)
+                            ci = ci - 1
+                return None
+            if c0.tag != "" and c0.tag != "*" and c0.req_ids.len() == 0 and c0.req_classes.len() == 0 and c0.attr_preds.len() == 0:
+                val want_tag = c0.tag
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name == want_tag:
+                        return Some(cur)
+                    var ci = cur.children.len() - 1
+                    while ci >= 0:
+                        val ch = cur.children[ci]
+                        if ch.tag_name != "#text":
+                            stack.push(ch)
+                        ci = ci - 1
+                return None
+            if c0.tag == "" and c0.req_ids.len() == 0 and c0.req_classes.len() == 0 and c0.attr_preds.len() == 1:
+                val p0 = c0.attr_preds[0]
+                val pbit = p0.presence_bit
+                val bbit = p0.bloom_bit
+                val op0 = p0.op
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name != "#text" and cur.tag_name != "#document":
+                        val m = cur.attr_mask
+                        val ok_mask = (not _be_allow_mask_reject(cur)) or ((m & bbit) != 0u32 and (pbit == 0u32 or (m & pbit) != 0u32))
+                        if ok_mask:
+                            if op0 == 0u32 and pbit != 0u32 and (m & DOM_ATTR_OVERFLOW_BIT) == 0u32 and (cur.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32:
+                                return Some(cur)
+                            var ov = cur.get_attr_opt(p0.name)
+                            if not ov.? and p0.name != p0.name_lower:
+                                ov = cur.get_attr_opt(p0.name_lower)
+                            if val Some(av) = ov:
+                                if _css_attr_op_matches(av, op0, p0.expected, p0.case_insensitive):
+                                    return Some(cur)
+                    var ci = cur.children.len() - 1
+                    while ci >= 0:
+                        val ch = cur.children[ci]
+                        if ch.tag_name != "#text":
+                            stack.push(ch)
+                        ci = ci - 1
+                return None
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val cur: BeDomNode = stack[stack.len() - 1]
+            val _ = stack.pop()
+            if cur.tag_name != "#text":
+                var j = 0
+                while j < chains.len():
+                    if _be_node_matches_compound(cur, chains[j].compounds[0]):
+                        return Some(cur)
+                    j = j + 1
+                var ci = cur.children.len() - 1
+                while ci >= 0:
+                    val ch = cur.children[ci]
+                    if ch.tag_name != "#text":
+                        stack.push(ch)
+                    ci = ci - 1
+        return None
+    var stack_nodes: [BeDomNode] = [root]
+    var stack_depths: [i64] = [0]
+    var ancestors: [BeDomNode] = []
+    while stack_nodes.len() > 0:
+        val cur: BeDomNode = stack_nodes[stack_nodes.len() - 1]
+        val _ = stack_nodes.pop()
+        val depth: i64 = stack_depths[stack_depths.len() - 1]
+        val _ = stack_depths.pop()
+        while ancestors.len() > depth:
+            val _ = ancestors.pop()
+        if cur.tag_name != "#text":
+            if _be_node_matches_any_chain(cur, ancestors, chains):
+                return Some(cur)
+            if cur.children.len() > 0:
+                ancestors.push(cur)
+                var ci = cur.children.len() - 1
+                while ci >= 0:
+                    val ch = cur.children[ci]
+                    if ch.tag_name != "#text":
+                        stack_nodes.push(ch)
+                        stack_depths.push(depth + 1)
+                    ci = ci - 1
     None
 
-fn _be_walk_all_matches(node: BeDomNode, ancestors: [BeDomNode], chains: [_BeSelectorChain], out: [BeDomNode]):
-    if _be_node_matches_any_chain(node, ancestors, chains):
-        out.push(node)
-    if node.children.len() == 0:
+fn _be_walk_all_matches(root: BeDomNode, chains: [_BeSelectorChain], mut out: [BeDomNode]):
+    if not _be_chains_need_ancestors(chains):
+        val c0 = chains[0].compounds[0]
+        if chains.len() == 1 and c0.valid:
+            if c0.tag == "" and c0.req_ids.len() == 0 and c0.req_classes.len() == 1 and c0.attr_preds.len() == 0:
+                val want_cls = c0.req_classes[0]
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name != "#text":
+                        if cur.tag_name != "#document" and ((cur.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (not _be_allow_mask_reject(cur))):
+                            if be_dom_has_class_token(cur.get_attr("class"), want_cls):
+                                out.push(cur)
+                        var ci = cur.children.len() - 1
+                        while ci >= 0:
+                            val ch = cur.children[ci]
+                            if ch.tag_name != "#text":
+                                stack.push(ch)
+                            ci = ci - 1
+                return
+            if c0.tag != "" and c0.tag != "*" and c0.req_ids.len() == 0 and c0.req_classes.len() == 0 and c0.attr_preds.len() == 0:
+                val want_tag = c0.tag
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name == want_tag:
+                        out.push(cur)
+                    var ci = cur.children.len() - 1
+                    while ci >= 0:
+                        val ch = cur.children[ci]
+                        if ch.tag_name != "#text":
+                            stack.push(ch)
+                        ci = ci - 1
+                return
+            if c0.tag == "" and c0.req_ids.len() == 0 and c0.req_classes.len() == 0 and c0.attr_preds.len() == 1:
+                val p0 = c0.attr_preds[0]
+                val pbit = p0.presence_bit
+                val bbit = p0.bloom_bit
+                val op0 = p0.op
+                var stack: [BeDomNode] = [root]
+                while stack.len() > 0:
+                    val cur: BeDomNode = stack[stack.len() - 1]
+                    val _ = stack.pop()
+                    if cur.tag_name != "#text" and cur.tag_name != "#document":
+                        val m = cur.attr_mask
+                        val ok_mask = (not _be_allow_mask_reject(cur)) or ((m & bbit) != 0u32 and (pbit == 0u32 or (m & pbit) != 0u32))
+                        if ok_mask:
+                            if op0 == 0u32 and pbit != 0u32 and (m & DOM_ATTR_OVERFLOW_BIT) == 0u32 and (cur.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32:
+                                out.push(cur)
+                            else:
+                                var ov = cur.get_attr_opt(p0.name)
+                                if not ov.? and p0.name != p0.name_lower:
+                                    ov = cur.get_attr_opt(p0.name_lower)
+                                if val Some(av) = ov:
+                                    if _css_attr_op_matches(av, op0, p0.expected, p0.case_insensitive):
+                                        out.push(cur)
+                    var ci = cur.children.len() - 1
+                    while ci >= 0:
+                        val ch = cur.children[ci]
+                        if ch.tag_name != "#text":
+                            stack.push(ch)
+                        ci = ci - 1
+                return
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val cur: BeDomNode = stack[stack.len() - 1]
+            val _ = stack.pop()
+            if cur.tag_name != "#text":
+                var j = 0
+                while j < chains.len():
+                    if _be_node_matches_compound(cur, chains[j].compounds[0]):
+                        out.push(cur)
+                        break
+                    j = j + 1
+                var ci = cur.children.len() - 1
+                while ci >= 0:
+                    val ch = cur.children[ci]
+                    if ch.tag_name != "#text":
+                        stack.push(ch)
+                    ci = ci - 1
         return
-    var next_ancestors = ancestors
-    next_ancestors.push(node)
-    var i = 0
-    while i < node.children.len():
-        _be_walk_all_matches(node.children[i], next_ancestors, chains, out)
-        i = i + 1
+    var stack_nodes: [BeDomNode] = [root]
+    var stack_depths: [i64] = [0]
+    var ancestors: [BeDomNode] = []
+    while stack_nodes.len() > 0:
+        val cur: BeDomNode = stack_nodes[stack_nodes.len() - 1]
+        val _ = stack_nodes.pop()
+        val depth: i64 = stack_depths[stack_depths.len() - 1]
+        val _ = stack_depths.pop()
+        while ancestors.len() > depth:
+            val _ = ancestors.pop()
+        if cur.tag_name != "#text":
+            if _be_node_matches_any_chain(cur, ancestors, chains):
+                out.push(cur)
+            if cur.children.len() > 0:
+                ancestors.push(cur)
+                var ci = cur.children.len() - 1
+                while ci >= 0:
+                    val ch = cur.children[ci]
+                    if ch.tag_name != "#text":
+                        stack_nodes.push(ch)
+                        stack_depths.push(depth + 1)
+                    ci = ci - 1
 
 fn be_dom_find_by_id(node: BeDomNode, id_value: text) -> BeDomNode?:
-    val allow_mask_reject = node.attributes.len() == 0 or (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
-    if not (allow_mask_reject and (node.attr_mask & DOM_ATTR_ID_BIT) == 0u32):
-        if node.get_attr("id") == id_value:
-            return Some(node)
-    for child in node.children:
-        val found = be_dom_find_by_id(child, id_value)
-        if found.?:
-            return found
+    if id_value == "":
+        return None
+    var stack: [BeDomNode] = [node]
+    while stack.len() > 0:
+        val cur: BeDomNode = stack[stack.len() - 1]
+        val _ = stack.pop()
+        if cur.tag_name != "#text":
+            if (cur.attr_mask & DOM_ATTR_ID_BIT) != 0u32:
+                if cur.get_attr("id") == id_value:
+                    return Some(cur)
+            elif not _be_allow_mask_reject(cur):
+                if cur.get_attr("id") == id_value:
+                    return Some(cur)
+            var ci = cur.children.len() - 1
+            while ci >= 0:
+                val ch = cur.children[ci]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+                ci = ci - 1
     None
 
 fn be_dom_query_selector(node: BeDomNode, selector: text) -> BeDomNode?:
@@ -1062,7 +1366,7 @@ fn be_dom_query_selector(node: BeDomNode, selector: text) -> BeDomNode?:
     val chains = _be_parse_selector_chains(trimmed)
     if chains.len() == 0:
         return None
-    _be_walk_first_match(node, [], chains)
+    _be_walk_first_match(node, chains)
 
 pub fn be_dom_query_selector_all(root: BeDomNode, selector: text) -> [BeDomNode]:
     val trimmed = selector.trim()
@@ -1072,8 +1376,157 @@ pub fn be_dom_query_selector_all(root: BeDomNode, selector: text) -> [BeDomNode]
     if chains.len() == 0:
         return []
     var out: [BeDomNode] = []
-    _be_walk_all_matches(root, [], chains, out)
+    _be_walk_all_matches(root, chains, out)
     out
+
+fn be_dom_selector_prefilter_hint(selector: text) -> [text]:
+    """Extract an optional [kind, value, extra] prefilter hint for index-assisted queries."""
+    val trimmed = selector.trim()
+    if trimmed == "":
+        return ["none", "", ""]
+    val chains = _be_parse_selector_chains(trimmed)
+    if chains.len() != 1:
+        return ["none", "", ""]
+    val chain = chains[0]
+    if chain.compounds.len() == 0:
+        return ["none", "", ""]
+    val last = chain.compounds[chain.compounds.len() - 1]
+    if not last.valid:
+        return ["none", "", ""]
+    if last.req_ids.len() > 0:
+        if chain.compounds.len() == 1 and last.tag == "" and last.req_ids.len() == 1 and last.req_classes.len() == 0 and last.attr_preds.len() == 0:
+            return ["exact_id", last.req_ids[0], ""]
+        return ["id", last.req_ids[0], ""]
+    if last.req_classes.len() > 0:
+        if chain.compounds.len() == 1 and last.tag == "" and last.req_classes.len() == 1 and last.attr_preds.len() == 0:
+            return ["exact_class", last.req_classes[0], ""]
+        return ["class", last.req_classes[0], ""]
+    if last.tag != "" and last.tag != "*":
+        if chain.compounds.len() == 1 and last.attr_preds.len() == 0:
+            return ["exact_tag", last.tag, ""]
+        return ["tag", last.tag, ""]
+    if last.attr_preds.len() > 0:
+        return ["attr", last.attr_preds[0].name_lower, ""]
+    ["none", "", ""]
+
+fn be_dom_node_matches_selector_chain_with_ancestors(node: BeDomNode, ancestors: [BeDomNode], selector: text) -> bool:
+    val trimmed = selector.trim()
+    if trimmed == "":
+        return false
+    val chains = _be_parse_selector_chains(trimmed)
+    if chains.len() == 0:
+        return false
+    _be_node_matches_any_chain(node, ancestors, chains)
+
+pub class DomSelectorSpec:
+    """Typed selector string wrapper for precompiled DOM selector matching."""
+    raw: text
+
+# reason: precompiled selector metadata and match predicates for zero-reparse DOM query loops
+@allow(primitive_api)
+pub class BeCompiledSelector:
+    """Precompiled selector AST + prefilter metadata reused across candidate nodes."""
+    chains: [_BeSelectorChain]
+    needs_ancestors: bool
+    single_valid: bool
+    exact_kind: text
+    exact_key: text
+    req_id: text
+    req_classes: [text]
+    req_tag: text
+    req_attrs: [text]
+    direct_parent_only: bool
+
+    static fn compile(spec: DomSelectorSpec) -> BeCompiledSelector:
+        val trimmed = spec.raw.trim()
+        if trimmed == "":
+            return BeCompiledSelector(
+                chains: [], needs_ancestors: false, single_valid: false,
+                exact_kind: "", exact_key: "", req_id: "",
+                req_classes: [], req_tag: "", req_attrs: [],
+                direct_parent_only: false
+            )
+        val chains = _be_parse_selector_chains(trimmed)
+        if chains.len() == 0:
+            return BeCompiledSelector(
+                chains: [], needs_ancestors: false, single_valid: false,
+                exact_kind: "", exact_key: "", req_id: "",
+                req_classes: [], req_tag: "", req_attrs: [],
+                direct_parent_only: false
+            )
+        val needs_anc = _be_chains_need_ancestors(chains)
+        if chains.len() != 1:
+            return BeCompiledSelector(
+                chains: chains, needs_ancestors: needs_anc, single_valid: false,
+                exact_kind: "", exact_key: "", req_id: "",
+                req_classes: [], req_tag: "", req_attrs: [],
+                direct_parent_only: false
+            )
+        val ch0 = chains[0]
+        if ch0.compounds.len() == 0:
+            return BeCompiledSelector(
+                chains: chains, needs_ancestors: needs_anc, single_valid: false,
+                exact_kind: "", exact_key: "", req_id: "",
+                req_classes: [], req_tag: "", req_attrs: [],
+                direct_parent_only: false
+            )
+        val last = ch0.compounds[ch0.compounds.len() - 1]
+        if not last.valid:
+            return BeCompiledSelector(
+                chains: chains, needs_ancestors: needs_anc, single_valid: false,
+                exact_kind: "", exact_key: "", req_id: "",
+                req_classes: [], req_tag: "", req_attrs: [],
+                direct_parent_only: false
+            )
+        var exact_k = ""
+        var exact_v = ""
+        if ch0.compounds.len() == 1:
+            if last.tag == "" and last.req_ids.len() == 1 and last.req_classes.len() == 0 and last.attr_preds.len() == 0:
+                exact_k = "id"
+                exact_v = last.req_ids[0]
+            elif last.tag == "" and last.req_ids.len() == 0 and last.req_classes.len() == 1 and last.attr_preds.len() == 0:
+                exact_k = "class"
+                exact_v = last.req_classes[0]
+            elif last.tag != "" and last.tag != "*" and last.req_ids.len() == 0 and last.req_classes.len() == 0 and last.attr_preds.len() == 0:
+                exact_k = "tag"
+                exact_v = last.tag
+        var attr_names: [text] = []
+        var ai = 0
+        while ai < last.attr_preds.len():
+            attr_names.push(last.attr_preds[ai].name_lower)
+            ai = ai + 1
+        val req_id_s = if last.req_ids.len() > 0: last.req_ids[0] else: ""
+        val req_tag_s = if last.tag != "" and last.tag != "*": last.tag else: ""
+        val direct_p = ch0.compounds.len() == 2 and ch0.combinators.len() == 1 and ch0.combinators[0] == ">"
+        BeCompiledSelector(
+            chains: chains,
+            needs_ancestors: needs_anc,
+            single_valid: true,
+            exact_kind: exact_k,
+            exact_key: exact_v,
+            req_id: req_id_s,
+            req_classes: last.req_classes,
+            req_tag: req_tag_s,
+            req_attrs: attr_names,
+            direct_parent_only: direct_p
+        )
+
+    fn matches_node_no_ancestors(node: BeDomNode) -> bool:
+        _be_node_matches_any_chain(node, [], self.chains)
+
+    fn matches_last_only(node: BeDomNode) -> bool:
+        if self.chains.len() != 1:
+            return false
+        val ch0 = self.chains[0]
+        _be_node_matches_compound(node, ch0.compounds[ch0.compounds.len() - 1])
+
+    fn matches_direct_parent(parent_node: BeDomNode) -> bool:
+        if self.chains.len() != 1 or self.chains[0].compounds.len() < 2:
+            return false
+        _be_node_matches_compound(parent_node, self.chains[0].compounds[0])
+
+    fn matches_with_ancestors(node: BeDomNode, ancestors: [BeDomNode]) -> bool:
+        _be_node_matches_any_chain(node, ancestors, self.chains)
 
 pub fn be_dom_debug_manual_tree_dump() -> text:
     """Permanent debug entry point: builds a tiny BeDomNode tree by hand
@@ -1122,21 +1575,26 @@ impl BeDomNode:
             data: "",
             attr_mask: 0u32,
             css_declared_mask: 0u32,
+            extra_attr_mask: DOM_EXTRA_MANAGED_BIT,
             id_attr: "",
             class_attr: "",
             style_attr: "",
             src_attr: "",
             role_attr: "",
-            attr_keys: [],
-            attr_vals: [],
-            css_declared_extra: [],
+            href_attr: "",
+            type_attr: "",
+            name_attr: "",
+            value_attr: "",
+            attr_keys: _DOM_SHARED_EMPTY_TEXTS,
+            attr_vals: _DOM_SHARED_EMPTY_TEXTS,
+            css_declared_extra: _DOM_SHARED_EMPTY_TEXTS,
             attributes: {},
             style: StyleProps.empty(),
             children: [],
             parent_id: -1,
-            event_listener_types: [],
-            event_listener_actions: [],
-            event_listener_capture: []
+            event_listener_types: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_actions: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_capture: _DOM_SHARED_EMPTY_BOOLS
         )
 
     # Named distinctly from `element(tag_name)` above rather than
@@ -1159,21 +1617,26 @@ impl BeDomNode:
             data: "",
             attr_mask: 0u32,
             css_declared_mask: 0u32,
+            extra_attr_mask: DOM_EXTRA_MANAGED_BIT,
             id_attr: "",
             class_attr: "",
             style_attr: "",
             src_attr: "",
             role_attr: "",
-            attr_keys: [],
-            attr_vals: [],
-            css_declared_extra: [],
+            href_attr: "",
+            type_attr: "",
+            name_attr: "",
+            value_attr: "",
+            attr_keys: _DOM_SHARED_EMPTY_TEXTS,
+            attr_vals: _DOM_SHARED_EMPTY_TEXTS,
+            css_declared_extra: _DOM_SHARED_EMPTY_TEXTS,
             attributes: {},
             style: StyleProps.empty(),
             children: [],
             parent_id: -1,
-            event_listener_types: [],
-            event_listener_actions: [],
-            event_listener_capture: []
+            event_listener_types: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_actions: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_capture: _DOM_SHARED_EMPTY_BOOLS
         )
 
     static fn text_node(node_id: i64, data: text) -> BeDomNode:
@@ -1184,21 +1647,26 @@ impl BeDomNode:
             data: data,
             attr_mask: 0u32,
             css_declared_mask: 0u32,
+            extra_attr_mask: DOM_EXTRA_MANAGED_BIT,
             id_attr: "",
             class_attr: "",
             style_attr: "",
             src_attr: "",
             role_attr: "",
-            attr_keys: [],
-            attr_vals: [],
-            css_declared_extra: [],
+            href_attr: "",
+            type_attr: "",
+            name_attr: "",
+            value_attr: "",
+            attr_keys: _DOM_SHARED_EMPTY_TEXTS,
+            attr_vals: _DOM_SHARED_EMPTY_TEXTS,
+            css_declared_extra: _DOM_SHARED_EMPTY_TEXTS,
             attributes: {},
             style: StyleProps.empty(),
             children: [],
             parent_id: -1,
-            event_listener_types: [],
-            event_listener_actions: [],
-            event_listener_capture: []
+            event_listener_types: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_actions: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_capture: _DOM_SHARED_EMPTY_BOOLS
         )
 
     static fn text(data: text) -> BeDomNode:
@@ -1213,21 +1681,26 @@ impl BeDomNode:
             data: "",
             attr_mask: 0u32,
             css_declared_mask: 0u32,
+            extra_attr_mask: DOM_EXTRA_MANAGED_BIT,
             id_attr: "",
             class_attr: "",
             style_attr: "",
             src_attr: "",
             role_attr: "",
-            attr_keys: [],
-            attr_vals: [],
-            css_declared_extra: [],
+            href_attr: "",
+            type_attr: "",
+            name_attr: "",
+            value_attr: "",
+            attr_keys: _DOM_SHARED_EMPTY_TEXTS,
+            attr_vals: _DOM_SHARED_EMPTY_TEXTS,
+            css_declared_extra: _DOM_SHARED_EMPTY_TEXTS,
             attributes: {},
             style: StyleProps.empty(),
             children: [],
             parent_id: -1,
-            event_listener_types: [],
-            event_listener_actions: [],
-            event_listener_capture: []
+            event_listener_types: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_actions: _DOM_SHARED_EMPTY_TEXTS,
+            event_listener_capture: _DOM_SHARED_EMPTY_BOOLS
         )
 
     fn is_element() -> bool:
@@ -1236,44 +1709,100 @@ impl BeDomNode:
     fn is_text() -> bool:
         self.tag_name == "#text"
 
-    fn get_attr(name: text) -> text:
-        if self.attributes.len() > 0 and self.attributes.contains_key(name):
-            return self.attributes[name]
+    fn get_attr_opt(name: text) -> text?:
+        if name.starts_with("\u0000"):
+            if self.attributes.len() > 0 and self.attributes.contains_key(name):
+                return Some(self.attributes[name])
+            return None
+        val is_managed = (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32
+        if not is_managed and self.attributes.len() > 0 and self.attributes.contains_key(name):
+            return Some(self.attributes[name])
+        if self.attr_mask == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return None
         if name == "id":
             if (self.attr_mask & DOM_ATTR_ID_BIT) != 0u32:
-                return self.id_attr
-            return ""
+                return Some(self.id_attr)
+            return None
         if name == "class":
             if (self.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32:
-                return self.class_attr
-            return ""
+                return Some(self.class_attr)
+            return None
         if name == "style":
             if (self.attr_mask & DOM_ATTR_STYLE_BIT) != 0u32:
-                return self.style_attr
-            return ""
+                return Some(self.style_attr)
+            return None
         if name == "src":
             if (self.attr_mask & DOM_ATTR_SRC_BIT) != 0u32:
-                return self.src_attr
-            return ""
+                return Some(self.src_attr)
+            return None
         if name == "role":
             if (self.attr_mask & DOM_ATTR_ROLE_BIT) != 0u32:
-                return self.role_attr
-            return ""
-        if self.attr_keys.len() == 0:
-            return ""
+                return Some(self.role_attr)
+            return None
+        if name == "href":
+            if (self.attr_mask & DOM_ATTR_HREF_BIT) != 0u32:
+                return Some(self.href_attr)
+            return None
+        if name == "type":
+            if (self.attr_mask & DOM_ATTR_TYPE_BIT) != 0u32:
+                return Some(self.type_attr)
+            return None
+        if name == "name":
+            if (self.attr_mask & DOM_ATTR_NAME_BIT) != 0u32:
+                return Some(self.name_attr)
+            return None
+        if name == "value":
+            if (self.extra_attr_mask & DOM_EXTRA_VALUE_BIT) != 0u32:
+                return Some(self.value_attr)
+            return None
+        if name == "hidden":
+            return self._get_bool_hot_attr_opt("hidden", DOM_ATTR_HIDDEN_BIT, DOM_EXTRA_HIDDEN_EMPTY, DOM_EXTRA_HIDDEN_SAME)
+        if name == "disabled":
+            return self._get_bool_hot_attr_opt("disabled", DOM_ATTR_DISABLED_BIT, DOM_EXTRA_DISABLED_EMPTY, DOM_EXTRA_DISABLED_SAME)
+        if name == "checked":
+            return self._get_bool_hot_attr_opt("checked", DOM_ATTR_CHECKED_BIT, DOM_EXTRA_CHECKED_EMPTY, DOM_EXTRA_CHECKED_SAME)
+        if name == "selected":
+            return self._get_bool_hot_attr_opt("selected", DOM_ATTR_SELECTED_BIT, DOM_EXTRA_SELECTED_EMPTY, DOM_EXTRA_SELECTED_SAME)
+        if name == "open":
+            return self._get_bool_hot_attr_opt("open", DOM_ATTR_OPEN_BIT, DOM_EXTRA_OPEN_EMPTY, DOM_EXTRA_OPEN_SAME)
+        if name.starts_with("aria-") and (self.attr_mask & DOM_ATTR_ARIA_BIT) == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return None
+        elif name.starts_with("data-") and (self.attr_mask & DOM_ATTR_DATA_BIT) == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return None
+        val has_overflow = (self.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
+        if self.attr_keys.len() == 0 and not has_overflow:
+            return None
         val need_bit = dom_attr_bloom_bit(name.lower())
         if (self.attr_mask & need_bit) == 0u32:
-            return ""
+            return None
         var i = 0
         while i < self.attr_keys.len():
             if self.attr_keys[i] == name:
-                return self.attr_vals[i]
+                return Some(self.attr_vals[i])
             i = i + 1
-        ""
+        if has_overflow and self.attributes.len() > 0 and self.attributes.contains_key(name):
+            return Some(self.attributes[name])
+        None
+
+    fn get_attr(name: text) -> text:
+        match self.get_attr_opt(name):
+            case Some(v):
+                v
+            case None:
+                ""
 
     fn has_attr(name: text) -> bool:
-        if self.attributes.len() > 0 and self.attributes.contains_key(name):
+        if name.starts_with("\u0000"):
+            return self.attributes.len() > 0 and self.attributes.contains_key(name)
+        val is_managed = (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32
+        if not is_managed and self.attributes.len() > 0 and self.attributes.contains_key(name):
             return true
+        if self.attr_mask == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return false
         if name == "id":
             return (self.attr_mask & DOM_ATTR_ID_BIT) != 0u32
         if name == "class":
@@ -1284,7 +1813,32 @@ impl BeDomNode:
             return (self.attr_mask & DOM_ATTR_SRC_BIT) != 0u32
         if name == "role":
             return (self.attr_mask & DOM_ATTR_ROLE_BIT) != 0u32
-        if self.attr_keys.len() == 0:
+        if name == "href":
+            return (self.attr_mask & DOM_ATTR_HREF_BIT) != 0u32
+        if name == "type":
+            return (self.attr_mask & DOM_ATTR_TYPE_BIT) != 0u32
+        if name == "name":
+            return (self.attr_mask & DOM_ATTR_NAME_BIT) != 0u32
+        if name == "value":
+            return (self.extra_attr_mask & DOM_EXTRA_VALUE_BIT) != 0u32
+        if name == "hidden":
+            return (self.attr_mask & DOM_ATTR_HIDDEN_BIT) != 0u32
+        if name == "disabled":
+            return (self.attr_mask & DOM_ATTR_DISABLED_BIT) != 0u32
+        if name == "checked":
+            return (self.attr_mask & DOM_ATTR_CHECKED_BIT) != 0u32
+        if name == "selected":
+            return (self.attr_mask & DOM_ATTR_SELECTED_BIT) != 0u32
+        if name == "open":
+            return (self.attr_mask & DOM_ATTR_OPEN_BIT) != 0u32
+        if name.starts_with("aria-") and (self.attr_mask & DOM_ATTR_ARIA_BIT) == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return false
+        elif name.starts_with("data-") and (self.attr_mask & DOM_ATTR_DATA_BIT) == 0u32:
+            if is_managed or self.attributes.len() == 0:
+                return false
+        val has_overflow = (self.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
+        if self.attr_keys.len() == 0 and not has_overflow:
             return false
         val need_bit = dom_attr_bloom_bit(name.lower())
         if (self.attr_mask & need_bit) == 0u32:
@@ -1294,7 +1848,7 @@ impl BeDomNode:
             if self.attr_keys[i] == name:
                 return true
             i = i + 1
-        false
+        has_overflow and self.attributes.len() > 0 and self.attributes.contains_key(name)
 
     fn attr_names() -> [text]:
         """Return all authored attribute names (excluding internal NUL-prefixed keys)."""
@@ -1309,6 +1863,24 @@ impl BeDomNode:
             names.push("src")
         if (self.attr_mask & DOM_ATTR_ROLE_BIT) != 0u32:
             names.push("role")
+        if (self.attr_mask & DOM_ATTR_HREF_BIT) != 0u32:
+            names.push("href")
+        if (self.attr_mask & DOM_ATTR_TYPE_BIT) != 0u32:
+            names.push("type")
+        if (self.attr_mask & DOM_ATTR_NAME_BIT) != 0u32:
+            names.push("name")
+        if (self.extra_attr_mask & DOM_EXTRA_VALUE_BIT) != 0u32:
+            names.push("value")
+        if (self.extra_attr_mask & (DOM_EXTRA_HIDDEN_EMPTY | DOM_EXTRA_HIDDEN_SAME)) != 0u32:
+            names.push("hidden")
+        if (self.extra_attr_mask & (DOM_EXTRA_DISABLED_EMPTY | DOM_EXTRA_DISABLED_SAME)) != 0u32:
+            names.push("disabled")
+        if (self.extra_attr_mask & (DOM_EXTRA_CHECKED_EMPTY | DOM_EXTRA_CHECKED_SAME)) != 0u32:
+            names.push("checked")
+        if (self.extra_attr_mask & (DOM_EXTRA_SELECTED_EMPTY | DOM_EXTRA_SELECTED_SAME)) != 0u32:
+            names.push("selected")
+        if (self.extra_attr_mask & (DOM_EXTRA_OPEN_EMPTY | DOM_EXTRA_OPEN_SAME)) != 0u32:
+            names.push("open")
         var i = 0
         while i < self.attr_keys.len():
             val k = self.attr_keys[i]
@@ -1332,15 +1904,33 @@ impl BeDomNode:
     me _recompute_attr_mask():
         var m: u32 = 0u32
         if (self.attr_mask & DOM_ATTR_ID_BIT) != 0u32:
-            m = m | DOM_ATTR_ID_BIT | dom_attr_bloom_bit("id")
+            m = m | _DOM_FULL_ID_MASK
         if (self.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32:
-            m = m | DOM_ATTR_CLASS_BIT | dom_attr_bloom_bit("class")
+            m = m | _DOM_FULL_CLASS_MASK
         if (self.attr_mask & DOM_ATTR_STYLE_BIT) != 0u32:
-            m = m | DOM_ATTR_STYLE_BIT | dom_attr_bloom_bit("style")
+            m = m | _DOM_FULL_STYLE_MASK
         if (self.attr_mask & DOM_ATTR_SRC_BIT) != 0u32:
-            m = m | DOM_ATTR_SRC_BIT | dom_attr_bloom_bit("src")
+            m = m | _DOM_FULL_SRC_MASK
         if (self.attr_mask & DOM_ATTR_ROLE_BIT) != 0u32:
-            m = m | DOM_ATTR_ROLE_BIT | dom_attr_bloom_bit("role")
+            m = m | _DOM_FULL_ROLE_MASK
+        if (self.attr_mask & DOM_ATTR_HREF_BIT) != 0u32:
+            m = m | _DOM_FULL_HREF_MASK
+        if (self.attr_mask & DOM_ATTR_TYPE_BIT) != 0u32:
+            m = m | _DOM_FULL_TYPE_MASK
+        if (self.attr_mask & DOM_ATTR_NAME_BIT) != 0u32:
+            m = m | _DOM_FULL_NAME_MASK
+        if (self.extra_attr_mask & DOM_EXTRA_VALUE_BIT) != 0u32:
+            m = m | _DOM_FULL_VALUE_MASK
+        if (self.extra_attr_mask & (DOM_EXTRA_HIDDEN_EMPTY | DOM_EXTRA_HIDDEN_SAME)) != 0u32:
+            m = m | _DOM_FULL_HIDDEN_MASK
+        if (self.extra_attr_mask & (DOM_EXTRA_DISABLED_EMPTY | DOM_EXTRA_DISABLED_SAME)) != 0u32:
+            m = m | _DOM_FULL_DISABLED_MASK
+        if (self.extra_attr_mask & (DOM_EXTRA_CHECKED_EMPTY | DOM_EXTRA_CHECKED_SAME)) != 0u32:
+            m = m | _DOM_FULL_CHECKED_MASK
+        if (self.extra_attr_mask & (DOM_EXTRA_SELECTED_EMPTY | DOM_EXTRA_SELECTED_SAME)) != 0u32:
+            m = m | _DOM_FULL_SELECTED_MASK
+        if (self.extra_attr_mask & (DOM_EXTRA_OPEN_EMPTY | DOM_EXTRA_OPEN_SAME)) != 0u32:
+            m = m | _DOM_FULL_OPEN_MASK
         var i = 0
         while i < self.attr_keys.len():
             m = m | _dom_attr_mask_bits(self.attr_keys[i])
@@ -1355,7 +1945,147 @@ impl BeDomNode:
                 m = m | DOM_ATTR_OVERFLOW_BIT
         self.attr_mask = m
 
+    me _migrate_legacy_unmanaged_attrs():
+        if (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32:
+            return
+        self.extra_attr_mask = self.extra_attr_mask | DOM_EXTRA_MANAGED_BIT
+        if self.attributes.len() == 0:
+            return
+        var keys_to_move: [text] = []
+        var vals_to_move: [text] = []
+        for k in self.attributes.keys():
+            if not k.starts_with("\u0000"):
+                keys_to_move.push(k)
+                vals_to_move.push(self.attributes[k])
+        var i = 0
+        while i < keys_to_move.len():
+            self.attributes.remove(keys_to_move[i])
+            i = i + 1
+        i = 0
+        while i < keys_to_move.len():
+            self.set_attr(keys_to_move[i], vals_to_move[i])
+            i = i + 1
+
+    me _remove_tier23_key(name: text) -> bool:
+        var removed = false
+        if self.attributes.len() > 0 and self.attributes.contains_key(name):
+            self.attributes.remove(name)
+            removed = true
+        var idx = -1
+        var i = 0
+        while i < self.attr_keys.len():
+            if self.attr_keys[i] == name:
+                idx = i
+                break
+            i = i + 1
+        if idx >= 0:
+            removed = true
+            val klen = self.attr_keys.len()
+            if klen == 1:
+                self.attr_keys = []
+                self.attr_vals = []
+            else:
+                var j = idx
+                while j + 1 < klen:
+                    self.attr_keys[j] = self.attr_keys[j + 1]
+                    self.attr_vals[j] = self.attr_vals[j + 1]
+                    j = j + 1
+                val _k = self.attr_keys.pop()
+                val _v = self.attr_vals.pop()
+        # Promote Tier 3 overflow entries back down to Tier 2 when inline capacity opens up
+        if self.attr_keys.len() < DOM_INLINE_ATTR_CAP and (self.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32 and self.attributes.len() > 0:
+            val cap_room = DOM_INLINE_ATTR_CAP - self.attr_keys.len()
+            var promote_keys: [text] = []
+            for k in self.attributes.keys():
+                if not k.starts_with("\u0000"):
+                    promote_keys.push(k)
+                    if promote_keys.len() >= cap_room:
+                        break
+            var pi = 0
+            while pi < promote_keys.len():
+                val pk = promote_keys[pi]
+                val pi_v = self.attributes[pk]
+                if self.attr_keys.len() == 0:
+                    self.attr_keys = [pk]
+                    self.attr_vals = [pi_v]
+                else:
+                    self.attr_keys.push(pk)
+                    self.attr_vals.push(pi_v)
+                self.attributes.remove(pk)
+                pi = pi + 1
+        removed
+
+    fn _get_bool_hot_attr_opt(name: text, presence_bit: u32, empty_bit: u32, same_bit: u32) -> text?:
+        if (self.attr_mask & presence_bit) == 0u32:
+            return None
+        val code = self.extra_attr_mask & (empty_bit | same_bit)
+        if code == empty_bit:
+            return Some("")
+        if code == same_bit:
+            return Some(name)
+        if code == (empty_bit | same_bit):
+            return Some("true")
+        val has_overflow = (self.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32
+        var i = 0
+        while i < self.attr_keys.len():
+            if self.attr_keys[i] == name:
+                return Some(self.attr_vals[i])
+            i = i + 1
+        if has_overflow and self.attributes.len() > 0 and self.attributes.contains_key(name):
+            return Some(self.attributes[name])
+        None
+
+    me _set_bool_hot_attr(name: text, value: text, full_mask: u32, presence_bit: u32, empty_bit: u32, same_bit: u32):
+        val was_custom = (self.attr_mask & presence_bit) != 0u32 and (self.extra_attr_mask & (empty_bit | same_bit)) == 0u32
+        self.attr_mask = self.attr_mask | full_mask
+        val mask_bits = empty_bit | same_bit
+        if value == "":
+            self.extra_attr_mask = (self.extra_attr_mask & ~mask_bits) | empty_bit
+            if was_custom:
+                val _ = self._remove_tier23_key(name)
+            return
+        if value == name:
+            self.extra_attr_mask = (self.extra_attr_mask & ~mask_bits) | same_bit
+            if was_custom:
+                val _ = self._remove_tier23_key(name)
+            return
+        if value == "true":
+            self.extra_attr_mask = self.extra_attr_mask | mask_bits
+            if was_custom:
+                val _ = self._remove_tier23_key(name)
+            return
+        self.extra_attr_mask = self.extra_attr_mask & ~mask_bits
+        self._set_tier23_attr(name, value)
+
+    me _remove_bool_hot_attr(name: text, presence_bit: u32, empty_bit: u32, same_bit: u32):
+        val was_inline = (self.extra_attr_mask & (empty_bit | same_bit)) != 0u32
+        self.extra_attr_mask = self.extra_attr_mask & ~(empty_bit | same_bit)
+        if not was_inline and (self.attr_mask & presence_bit) != 0u32:
+            val _ = self._remove_tier23_key(name)
+        if (self.attr_mask & presence_bit) != 0u32:
+            self.attr_mask = self.attr_mask ^ presence_bit
+
+    me _set_tier23_attr(name: text, value: text):
+        var i = 0
+        while i < self.attr_keys.len():
+            if self.attr_keys[i] == name:
+                self.attr_vals[i] = value
+                return
+            i = i + 1
+        if self.attr_keys.len() == 0:
+            self.attr_keys = [name]
+            self.attr_vals = [value]
+            return
+        if self.attr_keys.len() < DOM_INLINE_ATTR_CAP:
+            self.attr_keys.push(name)
+            self.attr_vals.push(value)
+            return
+        self.attr_mask = self.attr_mask | DOM_ATTR_OVERFLOW_BIT
+        self.attributes[name] = value
+
     me set_attr(name: text, value: text):
+        if (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+            self._migrate_legacy_unmanaged_attrs()
         if self.attributes.len() > 0:
             if name == "src":
                 self.attributes.remove("\u0000simple-render-image-src")
@@ -1366,44 +2096,137 @@ impl BeDomNode:
         if name.starts_with("\u0000"):
             self.attributes[name] = value
             return
-        if self.attributes.len() > 0 and self.attributes.contains_key(name):
-            self.attributes.remove(name)
-        self.attr_mask = self.attr_mask | _dom_attr_mask_bits(name)
+        if (self.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32 and self.attributes.len() > 0 and self.attributes.contains_key(name):
+            if name == "id" or name == "class" or name == "style" or name == "src" or name == "role" or name == "href" or name == "type" or name == "name" or name == "value":
+                self.attributes.remove(name)
+            else:
+                # Keep overflow update O(1) directly unless moving into Tier 1/bool
+                if name != "hidden" and name != "disabled" and name != "checked" and name != "selected" and name != "open":
+                    self.attr_mask = self.attr_mask | _dom_attr_mask_bits(name)
+                    self.attributes[name] = value
+                    return
         if name == "id":
+            self.attr_mask = self.attr_mask | _DOM_FULL_ID_MASK
             self.id_attr = value
             return
         if name == "class":
+            self.attr_mask = self.attr_mask | _DOM_FULL_CLASS_MASK
             self.class_attr = value
             return
         if name == "style":
+            self.attr_mask = self.attr_mask | _DOM_FULL_STYLE_MASK
             self.style_attr = value
             return
         if name == "src":
+            self.attr_mask = self.attr_mask | _DOM_FULL_SRC_MASK
             self.src_attr = value
             return
         if name == "role":
+            self.attr_mask = self.attr_mask | _DOM_FULL_ROLE_MASK
             self.role_attr = value
             return
-        var i = 0
-        while i < self.attr_keys.len():
-            if self.attr_keys[i] == name:
-                var vals = self.attr_vals
-                vals[i] = value
-                self.attr_vals = vals
-                return
-            i = i + 1
-        if self.attr_keys.len() < DOM_INLINE_ATTR_CAP:
-            var keys = self.attr_keys
-            keys.push(name)
-            self.attr_keys = keys
-            var vals = self.attr_vals
-            vals.push(value)
-            self.attr_vals = vals
+        if name == "href":
+            self.attr_mask = self.attr_mask | _DOM_FULL_HREF_MASK
+            self.href_attr = value
             return
-        self.attr_mask = self.attr_mask | DOM_ATTR_OVERFLOW_BIT
-        self.attributes[name] = value
+        if name == "type":
+            self.attr_mask = self.attr_mask | _DOM_FULL_TYPE_MASK
+            self.type_attr = value
+            return
+        if name == "name":
+            self.attr_mask = self.attr_mask | _DOM_FULL_NAME_MASK
+            self.name_attr = value
+            return
+        if name == "value":
+            self.attr_mask = self.attr_mask | _DOM_FULL_VALUE_MASK
+            self.extra_attr_mask = self.extra_attr_mask | DOM_EXTRA_VALUE_BIT
+            self.value_attr = value
+            return
+        if name == "hidden":
+            self._set_bool_hot_attr(name, value, _DOM_FULL_HIDDEN_MASK, DOM_ATTR_HIDDEN_BIT, DOM_EXTRA_HIDDEN_EMPTY, DOM_EXTRA_HIDDEN_SAME)
+            return
+        if name == "disabled":
+            self._set_bool_hot_attr(name, value, _DOM_FULL_DISABLED_MASK, DOM_ATTR_DISABLED_BIT, DOM_EXTRA_DISABLED_EMPTY, DOM_EXTRA_DISABLED_SAME)
+            return
+        if name == "checked":
+            self._set_bool_hot_attr(name, value, _DOM_FULL_CHECKED_MASK, DOM_ATTR_CHECKED_BIT, DOM_EXTRA_CHECKED_EMPTY, DOM_EXTRA_CHECKED_SAME)
+            return
+        if name == "selected":
+            self._set_bool_hot_attr(name, value, _DOM_FULL_SELECTED_MASK, DOM_ATTR_SELECTED_BIT, DOM_EXTRA_SELECTED_EMPTY, DOM_EXTRA_SELECTED_SAME)
+            return
+        if name == "open":
+            self._set_bool_hot_attr(name, value, _DOM_FULL_OPEN_MASK, DOM_ATTR_OPEN_BIT, DOM_EXTRA_OPEN_EMPTY, DOM_EXTRA_OPEN_SAME)
+            return
+        self.attr_mask = self.attr_mask | _dom_attr_mask_bits(name)
+        self._set_tier23_attr(name, value)
+
+    me set_parsed_attr_arrays(names: [text], values: [text]):
+        """Batch-apply pre-lowercased, deduplicated attribute name/value lists onto a node."""
+        val count = names.len()
+        if count == 0:
+            return
+        if self.attr_mask != 0u32 or self.attr_keys.len() > 0 or self.attributes.len() > 0:
+            var fi = 0
+            while fi < count:
+                self.set_attr(names[fi], values[fi])
+                fi = fi + 1
+            return
+        if (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+            self._migrate_legacy_unmanaged_attrs()
+        var mask = self.attr_mask
+        var i = 0
+        while i < count:
+            val name = names[i]
+            val value = values[i]
+            if name == "id":
+                mask = mask | _DOM_FULL_ID_MASK
+                self.id_attr = value
+            elif name == "class":
+                mask = mask | _DOM_FULL_CLASS_MASK
+                self.class_attr = value
+            elif name == "style":
+                mask = mask | _DOM_FULL_STYLE_MASK
+                self.style_attr = value
+            elif name == "src":
+                mask = mask | _DOM_FULL_SRC_MASK
+                self.src_attr = value
+            elif name == "role":
+                mask = mask | _DOM_FULL_ROLE_MASK
+                self.role_attr = value
+            elif name == "href":
+                mask = mask | _DOM_FULL_HREF_MASK
+                self.href_attr = value
+            elif name == "type":
+                mask = mask | _DOM_FULL_TYPE_MASK
+                self.type_attr = value
+            elif name == "name":
+                mask = mask | _DOM_FULL_NAME_MASK
+                self.name_attr = value
+            elif name == "value":
+                mask = mask | _DOM_FULL_VALUE_MASK
+                self.extra_attr_mask = self.extra_attr_mask | DOM_EXTRA_VALUE_BIT
+                self.value_attr = value
+            elif name == "hidden" or name == "disabled" or name == "checked" or name == "selected" or name == "open":
+                self.attr_mask = mask
+                self.set_attr(name, value)
+                mask = self.attr_mask
+            else:
+                mask = mask | _dom_attr_mask_bits(name)
+                if self.attr_keys.len() == 0:
+                    self.attr_keys = [name]
+                    self.attr_vals = [value]
+                elif self.attr_keys.len() < DOM_INLINE_ATTR_CAP:
+                    self.attr_keys.push(name)
+                    self.attr_vals.push(value)
+                else:
+                    mask = mask | DOM_ATTR_OVERFLOW_BIT
+                    self.attributes[name] = value
+            i = i + 1
+        self.attr_mask = mask
 
     me remove_attr(name: text):
+        if (self.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+            self._migrate_legacy_unmanaged_attrs()
         if self.attributes.len() > 0:
             if name == "src":
                 self.attributes.remove("\u0000simple-render-image-src")
@@ -1411,41 +2234,80 @@ impl BeDomNode:
                 self.attributes.remove("\u0000simple-render-image-poster")
             elif name == "style":
                 self.attributes.remove("\u0000simple-render-image-style")
-            if self.attributes.contains_key(name):
-                self.attributes.remove(name)
         if name.starts_with("\u0000"):
+            if self.attributes.len() > 0 and self.attributes.contains_key(name):
+                self.attributes.remove(name)
+            return
+        if self.attr_mask == 0u32:
             return
         if name == "id":
+            if (self.attr_mask & DOM_ATTR_ID_BIT) == 0u32:
+                return
             self.id_attr = ""
-            if (self.attr_mask & DOM_ATTR_ID_BIT) != 0u32:
-                self.attr_mask = self.attr_mask ^ DOM_ATTR_ID_BIT
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_ID_BIT
         elif name == "class":
+            if (self.attr_mask & DOM_ATTR_CLASS_BIT) == 0u32:
+                return
             self.class_attr = ""
-            if (self.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32:
-                self.attr_mask = self.attr_mask ^ DOM_ATTR_CLASS_BIT
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_CLASS_BIT
         elif name == "style":
+            if (self.attr_mask & DOM_ATTR_STYLE_BIT) == 0u32:
+                return
             self.style_attr = ""
-            if (self.attr_mask & DOM_ATTR_STYLE_BIT) != 0u32:
-                self.attr_mask = self.attr_mask ^ DOM_ATTR_STYLE_BIT
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_STYLE_BIT
         elif name == "src":
+            if (self.attr_mask & DOM_ATTR_SRC_BIT) == 0u32:
+                return
             self.src_attr = ""
-            if (self.attr_mask & DOM_ATTR_SRC_BIT) != 0u32:
-                self.attr_mask = self.attr_mask ^ DOM_ATTR_SRC_BIT
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_SRC_BIT
         elif name == "role":
+            if (self.attr_mask & DOM_ATTR_ROLE_BIT) == 0u32:
+                return
             self.role_attr = ""
-            if (self.attr_mask & DOM_ATTR_ROLE_BIT) != 0u32:
-                self.attr_mask = self.attr_mask ^ DOM_ATTR_ROLE_BIT
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_ROLE_BIT
+        elif name == "href":
+            if (self.attr_mask & DOM_ATTR_HREF_BIT) == 0u32:
+                return
+            self.href_attr = ""
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_HREF_BIT
+        elif name == "type":
+            if (self.attr_mask & DOM_ATTR_TYPE_BIT) == 0u32:
+                return
+            self.type_attr = ""
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_TYPE_BIT
+        elif name == "name":
+            if (self.attr_mask & DOM_ATTR_NAME_BIT) == 0u32:
+                return
+            self.name_attr = ""
+            self.attr_mask = self.attr_mask ^ DOM_ATTR_NAME_BIT
+        elif name == "value":
+            if (self.extra_attr_mask & DOM_EXTRA_VALUE_BIT) == 0u32:
+                return
+            self.value_attr = ""
+            self.extra_attr_mask = self.extra_attr_mask ^ DOM_EXTRA_VALUE_BIT
+        elif name == "hidden":
+            if (self.attr_mask & DOM_ATTR_HIDDEN_BIT) == 0u32:
+                return
+            self._remove_bool_hot_attr(name, DOM_ATTR_HIDDEN_BIT, DOM_EXTRA_HIDDEN_EMPTY, DOM_EXTRA_HIDDEN_SAME)
+        elif name == "disabled":
+            if (self.attr_mask & DOM_ATTR_DISABLED_BIT) == 0u32:
+                return
+            self._remove_bool_hot_attr(name, DOM_ATTR_DISABLED_BIT, DOM_EXTRA_DISABLED_EMPTY, DOM_EXTRA_DISABLED_SAME)
+        elif name == "checked":
+            if (self.attr_mask & DOM_ATTR_CHECKED_BIT) == 0u32:
+                return
+            self._remove_bool_hot_attr(name, DOM_ATTR_CHECKED_BIT, DOM_EXTRA_CHECKED_EMPTY, DOM_EXTRA_CHECKED_SAME)
+        elif name == "selected":
+            if (self.attr_mask & DOM_ATTR_SELECTED_BIT) == 0u32:
+                return
+            self._remove_bool_hot_attr(name, DOM_ATTR_SELECTED_BIT, DOM_EXTRA_SELECTED_EMPTY, DOM_EXTRA_SELECTED_SAME)
+        elif name == "open":
+            if (self.attr_mask & DOM_ATTR_OPEN_BIT) == 0u32:
+                return
+            self._remove_bool_hot_attr(name, DOM_ATTR_OPEN_BIT, DOM_EXTRA_OPEN_EMPTY, DOM_EXTRA_OPEN_SAME)
         else:
-            var new_keys: [text] = []
-            var new_vals: [text] = []
-            var i = 0
-            while i < self.attr_keys.len():
-                if self.attr_keys[i] != name:
-                    new_keys.push(self.attr_keys[i])
-                    new_vals.push(self.attr_vals[i])
-                i = i + 1
-            self.attr_keys = new_keys
-            self.attr_vals = new_vals
+            if not self._remove_tier23_key(name):
+                return
         self._recompute_attr_mask()
 
     me add_child(child: BeDomNode):
@@ -1460,14 +2322,15 @@ impl BeDomNode:
         if bit != 0u32:
             self.css_declared_mask = self.css_declared_mask | bit
             return
+        if self.css_declared_extra.len() == 0:
+            self.css_declared_extra = [p]
+            return
         var i = 0
         while i < self.css_declared_extra.len():
             if self.css_declared_extra[i] == p:
                 return
             i = i + 1
-        var extra = self.css_declared_extra
-        extra.push(p)
-        self.css_declared_extra = extra
+        self.css_declared_extra.push(p)
 
     fn css_declared(prop: text) -> bool:
         """True when `prop` was explicitly declared on this node."""
@@ -1497,6 +2360,8 @@ impl BeDomNode:
         # --- keyword / text-valued longhands -----------------------------
         if p == "display":
             self.style.display = v
+        elif p == "visibility":
+            self.style.visibility = v
         elif p == "float":
             self.style.float_css = v
         elif p == "clear":
@@ -1710,6 +2575,7 @@ export DOM_ATTR_SELECTED_BIT, DOM_ATTR_OPEN_BIT, DOM_ATTR_ROLE_BIT
 export DOM_ATTR_TYPE_BIT, DOM_ATTR_NAME_BIT, DOM_ATTR_HREF_BIT
 export DOM_ATTR_SRC_BIT, DOM_ATTR_ARIA_BIT, DOM_ATTR_DATA_BIT
 export DOM_ATTR_OVERFLOW_BIT, dom_attr_bloom_bit
+export DOM_EXTRA_VALUE_BIT, DOM_EXTRA_MANAGED_BIT
 export DOM_CSS_DECL_COLOR, DOM_CSS_DECL_FONT_FAMILY, DOM_CSS_DECL_FONT_SIZE
 export DOM_CSS_DECL_FONT_WEIGHT, DOM_CSS_DECL_LINE_HEIGHT, DOM_CSS_DECL_TEXT_ALIGN
 export DOM_CSS_DECL_DISPLAY, DOM_CSS_DECL_WIDTH, DOM_CSS_DECL_HEIGHT
@@ -1722,3 +2588,7 @@ export be_dom_find_by_id
 export be_dom_query_selector
 export be_dom_query_selector_all
 export be_dom_get_text_content
+export be_dom_has_class_token
+export be_dom_selector_prefilter_hint
+export be_dom_node_matches_selector_chain_with_ancestors
+export DomSelectorSpec, BeCompiledSelector

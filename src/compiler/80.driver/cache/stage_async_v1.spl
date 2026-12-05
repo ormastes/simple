@@ -1,0 +1,138 @@
+# Async compile-stage nodes (design
+# doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md
+# section 19, step S1-1): a stage returns a Future, and a fiber turns that
+# Future into its scheduler step.
+#
+#   parse_async(source, path, module)   the module's AST as a Future. Today the
+#                                       frontend parse is synchronous, so the
+#                                       Future is already resolved; a producer
+#                                       that resolves later returns the same
+#                                       type and no caller changes.
+#   future_fiber_step_v1(f, when_pending) what a fiber returns to FiberSchedV1
+#                                       while it waits on `f`.
+#
+# The Future is built after the frontend parse has returned, never inside a
+# borrowed transient parse scope: a Future created there would be scratch the
+# scope frees.
+#
+# No locks: a Future is completed once by its single producer and re-polled by
+# its consumer.
+use std.async.future.{Future}
+use std.async.poll.{Poll}
+use std.common.task_runner.fiber_scheduler.{FiberStepV1, fiber_step_yield}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.process_ops.{eprint, process_runtime_is_aot_native_v1}
+
+pub fn parse_async(source: text, file_path: text, module_name: text) -> Future<ParserModule>:
+    """The frontend parse of `source` (cached flat-pool AST restored, or parsed
+    and stored) as a Future."""
+    Future.from_value(parse_full_frontend(source, file_path, module_name, Logger(level: 0)))
+
+pub fn future_fiber_step_v1<T>(f: Future<T>, when_pending: FiberStepV1) -> FiberStepV1:
+    """Step of a fiber waiting on `f`: yield (run again and take the value) when
+    `f` is ready, else `when_pending` -- normally `fiber_step_park(token)`, with
+    the token the producer wakes."""
+    if f.is_ready():
+        return fiber_step_yield()
+    when_pending
+
+
+# Which lane a production seam takes for a stage: await the stage Future, or
+# call the stage directly.
+#
+# @workaround bug=native_generic_future_await_refused_2026-11-29
+# A natively compiled (AOT) compiler keeps the direct call: native code
+# generation of the generic Future / await_now path is unverified and a native
+# generic Future is known to return wrong values (see
+# doc/08_tracking/bug/native_generic_future_await_refused_2026-11-29.md).
+# Off an AOT-native runtime (interpreter, seed JIT) the seam awaits.
+# SIMPLE_STAGE_FUTURES=0 forces the direct lane. SIMPLE_STAGE_FUTURES=1 forces
+# the awaiting lane, but on an AOT-native runtime only together with
+# SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1 (the native verification run); without
+# it the override is refused, the seam stays direct, and the refusal is
+# reported once on stderr.
+pub enum StageAwaitLaneV1:
+    Awaited
+    Direct
+
+val STAGE_FUTURES_ENV_V1: text = "SIMPLE_STAGE_FUTURES"
+val STAGE_FUTURES_NATIVE_VERIFY_ENV_V1: text = "SIMPLE_STAGE_FUTURES_NATIVE_VERIFY"
+
+# The runtime the compiler runs on, as far as the lane is concerned.
+pub enum StageRuntimeKindV1:
+    AotNative
+    Hosted
+
+# The lane decided for a seam; DirectRefused is the direct lane taken because
+# an awaiting override was refused on an AOT-native runtime.
+pub enum StageAwaitDecisionV1:
+    Awaited
+    Direct
+    DirectRefused
+
+# The lane decided from the two override values and the runtime kind.
+pub fn stage_await_lane_decide_v1(forced: text, native_verify: text, runtime: StageRuntimeKindV1
+) -> StageAwaitDecisionV1:
+    if forced == "0":
+        return StageAwaitDecisionV1.Direct
+    val native = match runtime:
+        case StageRuntimeKindV1.AotNative: true
+        case StageRuntimeKindV1.Hosted: false
+    if forced == "1":
+        if not native or native_verify == "1":
+            return StageAwaitDecisionV1.Awaited
+        return StageAwaitDecisionV1.DirectRefused
+    if native: StageAwaitDecisionV1.Direct else: StageAwaitDecisionV1.Awaited
+
+# The environment is read once per process; stage_await_lane_reset_v1 drops
+# the cached lane so the next seam reads it again (a process that changes the
+# overrides, such as a spec).
+var _stage_await_lane_cached_v1: StageAwaitLaneV1? = None
+
+pub fn stage_await_lane_v1() -> StageAwaitLaneV1:
+    match _stage_await_lane_cached_v1:
+        case Some(lane): lane
+        case None:
+            val runtime = if process_runtime_is_aot_native_v1(): StageRuntimeKindV1.AotNative else: StageRuntimeKindV1.Hosted
+            val lane = match stage_await_lane_decide_v1(env_get_opt(STAGE_FUTURES_ENV_V1) ?? "",
+                    env_get_opt(STAGE_FUTURES_NATIVE_VERIFY_ENV_V1) ?? "", runtime):
+                case StageAwaitDecisionV1.Awaited: StageAwaitLaneV1.Awaited
+                case StageAwaitDecisionV1.Direct: StageAwaitLaneV1.Direct
+                case StageAwaitDecisionV1.DirectRefused:
+                    eprint("{STAGE_FUTURES_ENV_V1}=1 refused on a native runtime without " +
+                        "{STAGE_FUTURES_NATIVE_VERIFY_ENV_V1}=1; stage seams stay direct " +
+                        "(bug native_generic_future_await_refused_2026-11-29)")
+                    StageAwaitLaneV1.Direct
+            _stage_await_lane_cached_v1 = Some(lane)
+            lane
+
+pub fn stage_await_lane_reset_v1():
+    _stage_await_lane_cached_v1 = None
+
+val AWAIT_NOW_MAX_POLLS: i64 = 1000000
+
+fn await_polls<T>(f: Future<T>, max_polls: i64) -> Poll<T>:
+    """Poll `f` at most `max_polls` times; Pending when it has not resolved."""
+    var n = 0
+    while n < max_polls:
+        val p: Poll<T> = f.poll()
+        match p:
+            case Poll.Ready(v): return Poll.Ready(v)
+            case Poll.Pending: n = n + 1
+    Poll.Pending
+
+fn await_now<T>(f: Future<T>) -> T:
+    """Sync-caller bridge: poll `f` until Ready. A future nobody completes is a
+    bug, so the spin is bounded and panics instead of hanging."""
+    val p: Poll<T> = await_polls(f, AWAIT_NOW_MAX_POLLS)
+    match p:
+        case Poll.Ready(v): v
+        case Poll.Pending: panic("await_now: future still pending after {AWAIT_NOW_MAX_POLLS} polls")
+
+export parse_async, future_fiber_step_v1, await_now, await_polls
+export StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, STAGE_FUTURES_NATIVE_VERIFY_ENV_V1
+export StageRuntimeKindV1, StageAwaitDecisionV1
+export stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1

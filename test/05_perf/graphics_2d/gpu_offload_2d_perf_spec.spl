@@ -1,0 +1,127 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, engine2d, vulkan, cuda, gpu_offload
+"""Engine2D 2D per-frame perf: software vs GPU lanes, ratcheted.
+
+Draws the fixed 2D parity scene of
+`test/03_system/app/ui/feature/gpu_offload_2d_vulkan_cuda_spec.spl` (rects,
+rounded rects, clip, circles, triangle, gradient, images) on one retained
+engine per lane and reads every frame back with `read_pixels_with_source()`
+on every lane, software included (draw + submit_batch + readback;
+no present(): after present() the Vulkan readback is served as
+`host_cache_after_device_copy`, which is not `device_readback` provenance).
+For every GPU lane the host can
+run it asserts
+
+- device provenance and pixel parity: `device_readback`, 0 px vs software,
+  on every steady-state frame;
+- perf: the steady-state per-frame median (draw + readback) as permille of
+  the software median, measured in this process, must not exceed the
+  committed ratchet `engine2d_<lane>_permille` in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+
+Frame 1 is printed but not ratcheted. A lane the host cannot run prints
+`not exercised`; a missing budget row fails closed.
+
+Run: `bin/simple test test/05_perf/graphics_2d/gpu_offload_2d_perf_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_engine
+}
+
+val SIZE: i32 = 256
+val STEADY_FRAMES: i64 = 5
+
+fn make_2d_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | 0x88u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn draw_scene(eng: Engine2D, patch: [u32]):
+    var e = eng
+    e.clear(0xFF101824u32)
+    e.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+    e.draw_rect_filled(60, 40, 120, 72, 0x80EF4444u32)
+    e.draw_rounded_rect(20, 130, 110, 56, 12, 0xFF10B981u32)
+    e.draw_rounded_rect(80, 148, 120, 60, 14, 0xCC8B5CF6u32)
+    e.set_clip(40, 30, 170, 180)
+    e.draw_rect_filled(0, 0, 256, 48, 0x60F59E0Bu32)
+    e.draw_rounded_rect(30, 20, 90, 60, 10, 0xB0EC4899u32)
+    e.draw_circle_filled(190, 90, 28, 0xFF22D3EEu32)
+    e.draw_circle(190, 90, 32, 0xFFFACC15u32)
+    e.draw_triangle_filled(120, 110, 168, 172, 92, 178, 0xCC34D399u32)
+    e.clear_clip()
+    e.draw_gradient_rect(180, 170, 64, 64, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.draw_image(140, 16, 32, 32, patch)
+    e.draw_image_blend(156, 32, 32, 32, patch)
+    e.submit_batch()
+
+describe "Engine2D 2D per-frame perf, software vs GPU lanes":
+    it "keeps each GPU lane at software parity and within its per-frame ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        val patch = make_2d_patch(32, 32)
+        step("Software lane: one warm frame, then the steady-state median")
+        var sw = Engine2D.create_with_backend(SIZE, SIZE, "software")
+        draw_scene(sw, patch)
+        val oracle = sw.read_pixels_with_source().pixels
+        expect(oracle.len()).to_equal(65536)
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            draw_scene(sw, patch)
+            # Same readback as the GPU lanes and every product caller
+            # (pixels + source + checksum); read_pixels() skips the checksum.
+            val _rb = sw.read_pixels_with_source()
+            sw_samples.push(gpu_perf_now_us() - t0)
+            i = i + 1
+        sw.shutdown()
+        val sw_us = gpu_perf_median(sw_samples)
+        for lane in ["vulkan", "cuda", "cuda_vulkan", "directx"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] engine2d {lane}: not exercised (probe not initialized)"
+            else:
+                step("GPU lane on one retained engine, read back every frame")
+                val created = Engine2D.create_requested_backend(SIZE, SIZE, lane)
+                expect(created.is_ok()).to_equal(true)
+                if val Ok(live) = created:
+                    var eng = live
+                    val t1 = gpu_perf_now_us()
+                    draw_scene(eng, patch)
+                    val _first = eng.read_pixels_with_source()
+                    val first_us = gpu_perf_now_us() - t1
+                    var samples: [i64] = []
+                    var mismatches: i64 = 0
+                    var n: i64 = 0
+                    while n < STEADY_FRAMES:
+                        val t2 = gpu_perf_now_us()
+                        draw_scene(eng, patch)
+                        val rb = eng.read_pixels_with_source()
+                        samples.push(gpu_perf_now_us() - t2)
+                        expect(rb.source).to_equal("device_readback")
+                        mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle)
+                        n = n + 1
+                    eng.shutdown()
+                    val gpu_us = gpu_perf_median(samples)
+                    val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                    print "[perf] engine2d {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} mismatches={mismatches}"
+                    expect(mismatches).to_equal(0)
+                    val verdict = gpu_perf_judge(gpu_perf_budget_mode(), "engine2d_" + lane + "_permille", permille, gpu_us)
+                    if lane == "directx" and verdict.starts_with("budget-missing:"):
+                        print "[perf] engine2d directx: provisional (no ratchet row yet: {verdict})"
+                    else:
+                        expect(verdict).to_equal("")

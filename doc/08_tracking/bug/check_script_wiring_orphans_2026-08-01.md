@@ -506,3 +506,36 @@ base `origin/release/1.0.0`):
 Status stays OPEN: the remaining debt recorded above (orphan-list shrinkage,
 the 171 dangling references program) is real and explicitly owned; nothing in
 this note changes it.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) live wiring & orphan re-measurement:**
+  - Repaired the live `check-guard-wiring.shs` failures (10 NEW unwired, 3 stale opt-outs, 2 stale unwired-baseline entries) across `.github/workflows/repo-hygiene.yml`, `scripts/check/guard_wiring_optout.txt`, and `scripts/check/guard_wiring_unwired_baseline.txt`.
+  - `sh scripts/check/check-guard-wiring.shs` now passes: `PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (exit 0, selftest 43/43).
+  - Re-measured sibling backlogs: `sh scripts/check/check-extern-registration.shs` exits 0 in report-only mode (`extern_decl_total=14735`, `extern_registered=3615`, `extern_bare_exempt=29`, `extern_unregistered=1465`); `sh scripts/check/check-dangling-references.shs --quiet` reports `FAIL -- 1384 dangling reference(s) in 20148 file(s)` (exit 1).
+  - Status remains `open` for the 587 baselined orphan entries and 1384 dangling references.
+
+## Update 2026-11-30 (lane p3-x4, Windows host)
+
+- **Dead script deleted, not wired:** `scripts/check/stage4-diagnostic-two-phase.shs`
+  and its only caller, the fixture test
+  `test/02_integration/stage4_diagnostic_two_phase_test.shs`, were removed. It
+  needs caller-supplied runners that exist nowhere in the tree. Its opt-out line
+  and its three fail-open/non-vacuity baseline lines were removed too. Detail:
+  `verification_layer_orphans_and_dangling_refs_2026-08-02.md`.
+- **An advisory gate that no lane ran:** `check-no-direct-rt.shs` had a manifest
+  row and dispatch arm but no workflow invocation, so as an advisory row it ran
+  nowhere automatically. It is now a delta-ratchet `run_gate` in the
+  extended-CI "Push-tier core gates" step
+  (`rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18.md`). This class
+  is worth a mechanical check: `check-guard-wiring.shs` treats a script reached
+  from the pre-push hook root as "invoked". An advisory push row is skipped
+  unless `MUST_CHECK_ADVISORY=1`, so the guard can count as wired while it
+  never runs.
+- **Duplicate folded in:** `check_guard_wiring_48_unwired_triage_2026-08-08` is
+  closed as a duplicate. Of its 52 named guards, 37 (including its whole ranked
+  top-10) sit in `guard_wiring_unwired_baseline.txt` and are owned here.
+- Unchanged: the 587-entry unwired baseline and the 1384 dangling references
+  (2026-11-29 Linux figures). The full `check-guard-wiring.shs` scan was not
+  re-run on this host. Status stays **open**.

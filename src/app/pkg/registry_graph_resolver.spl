@@ -1,0 +1,395 @@
+# Bounded metadata-only resolution for one registry, host and linkage domain.
+# Inputs owe authenticated sidecar provenance. This module never fetches bytes,
+# writes locks, prepares archives or activates individual package generations.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveRequest, select_package_archive}
+use app.pkg.registry_dependency.{PackageRegistryDependency, registry_dependency_applies_to_host, _registry_dependency_record}
+use app.pkg.registry_version.{RegistryVersion, parse_registry_version, compare_registry_versions, registry_version_satisfies}
+use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+val REGISTRY_GRAPH_CATALOG_LIMIT = 512
+val REGISTRY_GRAPH_NODE_LIMIT = 128
+val REGISTRY_GRAPH_EDGE_LIMIT = 4096
+val REGISTRY_GRAPH_SEARCH_LIMIT = 4096
+val REGISTRY_GRAPH_WORK_LIMIT = 16777216
+
+pub struct PackageRegistryGraphEdge:
+    source: PackageDescriptorIdentity
+    dependency: PackageRegistryDependency
+
+pub struct PackageRegistryGraph:
+    root: PackageArchiveSelection
+    nodes: [PackageArchiveSelection]
+    edges: [PackageRegistryGraphEdge]
+
+struct RegistryGraphAvailable:
+    release: PackageReleaseSidecar
+    version: RegistryVersion
+
+struct RegistryGraphChoice:
+    index: i64
+    selection: PackageArchiveSelection
+
+struct RegistryGraphSearchState:
+    choices: [RegistryGraphChoice]
+
+pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release: PackageReleaseSidecar,
+        candidates: [PackageReleaseSidecar], host: PackageArchiveHost,
+        preferred: [PackageArchiveSelection] = []) -> Result<PackageRegistryGraph, text>:
+    val available = _graph_catalog(root, root_release, candidates, host)?
+    # Preferences are hints only: every selected version and artifact must
+    # still occur in the current validated catalog and satisfy current constraints.
+    if preferred.len() > REGISTRY_GRAPH_NODE_LIMIT:
+        return Err("Registry graph preferences exceed the 128-node limit")
+    var preferences: Dict<text, PackageArchiveSelection> = {}
+    for selection in preferred:
+        val name = selection.identity.name
+        if preferences.contains_key(name):
+            return Err("Registry graph contains duplicate preferences: " + name)
+        preferences[name] = selection
+    var pending = [RegistryGraphSearchState(choices: [RegistryGraphChoice(index: 0, selection: root)])]
+    var attempts = 0
+    var work = 0
+    var last_conflict = "Registry graph has no compatible solution"
+    while pending.len() > 0:
+        if attempts >= REGISTRY_GRAPH_SEARCH_LIMIT:
+            return Err("Registry graph search budget exceeded; last conflict: " + last_conflict)
+        attempts = attempts + 1
+        # The loop's nonempty guard authorizes this index. Keep retrieval
+        # separate from mutation so the stack never depends on a pop payload ABI.
+        val state = pending[pending.len() - 1]
+        pending.pop()
+        work = work + state.choices.len() * 256
+        if work > REGISTRY_GRAPH_WORK_LIMIT:
+            return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
+        val edges = match _graph_active_edges(state, available, root.identity.registry, host.triple):
+            case Ok(value): value
+            case Err(reason):
+                last_conflict = reason
+                continue
+        # Selected-version validation and unresolved-name discovery each scan
+        # the selected choices for every edge.
+        work = work + 2 * edges.len() * state.choices.len()
+        if work > REGISTRY_GRAPH_WORK_LIMIT:
+            return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
+        val verdict = _graph_check_selected(state, available, edges)
+        match verdict:
+            case Err(reason):
+                last_conflict = reason
+                continue
+            case Ok(_): ()
+        val unresolved = _graph_next_name(state, edges)
+        match unresolved:
+            case None: return Ok(_graph_result(root, state, edges))
+            case Some(name):
+                if state.choices.len() >= REGISTRY_GRAPH_NODE_LIMIT:
+                    # This selected prefix cannot fit the unresolved dependency,
+                    # but a different pending version may have a smaller closure.
+                    last_conflict = "Registry graph exceeds its 128-node limit"
+                    continue
+                work = work + _graph_candidate_work(name, available, edges.len(), state.choices.len())
+                if work > REGISTRY_GRAPH_WORK_LIMIT:
+                    return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
+                val options = _graph_options(name, edges, available, root.artifact.variant.profile, host, preferences.get(name))
+                match options:
+                    case Err(reason):
+                        last_conflict = reason
+                        continue
+                    case Ok(choices):
+                        if choices.len() + pending.len() > REGISTRY_GRAPH_SEARCH_LIMIT:
+                            return Err("Registry graph pending-state budget exceeded")
+                        # LIFO explores the highest preferred version first.
+                        var option_index = choices.len()
+                        while option_index > 0:
+                            option_index = option_index - 1
+                            var next: [RegistryGraphChoice] = []
+                            for chosen in state.choices:
+                                next.push(chosen)
+                            next.push(choices[option_index])
+                            pending.push(RegistryGraphSearchState(choices: next))
+    Err(last_conflict)
+
+fn _graph_catalog(root: PackageArchiveSelection, root_release: PackageReleaseSidecar,
+        candidates: [PackageReleaseSidecar], host: PackageArchiveHost) -> Result<[RegistryGraphAvailable], text>:
+    val identity = root.identity
+    if root_release.dependencies.len() > 256 or root_release.artifacts.candidates.len() > 256:
+        return Err("Registry graph root exceeds the validated sidecar bounds")
+    if not _graph_same_identity(identity, root_release.artifacts.identity) or root.sidecar_sha256 != root_release.artifacts.sidecar_sha256:
+        return Err("Root archive plan differs from its authenticated release sidecar")
+    require_package_variant_host(root.artifact.variant, host)?
+    val request = PackageArchiveRequest(role: root.artifact.variant.role, profile: root.artifact.variant.profile,
+        phase: root.artifact.variant.phase)
+    val selected = select_package_archive(root_release.artifacts, request, host)?
+    if selected.artifact.sha256 != root.artifact.sha256 or selected.artifact.length != root.artifact.length:
+        return Err("Root exact archive plan digest or byte length differs from sidecar selection")
+    if not _graph_same_variant(selected.artifact.variant, root.artifact.variant):
+        return Err("Root exact archive plan variant differs from sidecar selection")
+    if candidates.len() > REGISTRY_GRAPH_CATALOG_LIMIT:
+        return Err("Registry graph candidate catalog exceeds its 512-release limit")
+    var available = [RegistryGraphAvailable(release: root_release, version: parse_registry_version(identity.version)?)]
+    for release in candidates:
+        val candidate = release.artifacts.identity
+        if candidate.registry != identity.registry:
+            return Err("Registry graph candidate belongs to a foreign authority: " + candidate.registry)
+        if release.dependencies.len() > 256 or release.artifacts.candidates.len() > 256:
+            return Err("Registry graph candidate exceeds the validated sidecar bounds")
+        val version = parse_registry_version(candidate.version)?
+        var duplicate = false
+        for previous in available:
+            if _graph_same_identity(previous.release.artifacts.identity, candidate):
+                if previous.release.artifacts.sidecar_sha256 != release.artifacts.sidecar_sha256:
+                    return Err("Immutable registry release has conflicting sidecar digests: " + candidate.name + "@" + candidate.version)
+                duplicate = true
+        if not duplicate:
+            if available.len() >= REGISTRY_GRAPH_CATALOG_LIMIT:
+                return Err("Registry graph candidate catalog exceeds its 512-release limit")
+            available.push(RegistryGraphAvailable(release: release, version: version))
+    Ok(available)
+
+fn _graph_active_edges(state: RegistryGraphSearchState, available: [RegistryGraphAvailable],
+        registry: text, host: text) -> Result<[PackageRegistryGraphEdge], text>:
+    var edges: [PackageRegistryGraphEdge] = []
+    for choice in state.choices:
+        val release = available[choice.index].release
+        for dependency in release.dependencies:
+            if not registry_dependency_applies_to_host(dependency, host):
+                continue
+            if dependency.registry != registry:
+                return Err("Registry graph foreign authority refused: " + release.artifacts.identity.name + " requires " + dependency.registry + ":" + dependency.name)
+            if dependency.kind == "compiler":
+                return Err("Registry graph compiler dependency requires an explicit phase contract: " + dependency.name)
+            if edges.len() >= REGISTRY_GRAPH_EDGE_LIMIT:
+                return Err("Registry graph exceeds its 4096-edge limit")
+            edges.push(PackageRegistryGraphEdge(source: release.artifacts.identity, dependency: dependency))
+    Ok(edges)
+
+fn _graph_check_selected(state: RegistryGraphSearchState, available: [RegistryGraphAvailable],
+        edges: [PackageRegistryGraphEdge]) -> Result<(), text>:
+    var domains: Dict<text, text> = {}
+    for edge in edges:
+        val dependency = edge.dependency
+        val domain = dependency.kind + "/" + dependency.role
+        if domains.contains_key(dependency.name):
+            if domains[dependency.name] != domain:
+                return Err("Registry graph cannot express divergent kind/role variants in one linkage domain: " + dependency.name)
+        else:
+            domains[dependency.name] = domain
+        match _graph_selected(state, dependency.name):
+            case None: ()
+            case Some(choice):
+                val identity = choice.selection.identity
+                if identity.kind != dependency.kind or choice.selection.artifact.variant.role != dependency.role:
+                    return Err("Registry graph selected a divergent kind/role variant: " + dependency.name)
+                if not registry_version_satisfies(available[choice.index].version, dependency.parsed_constraint):
+                    return Err("Registry graph conflict: " + edge.source.name + "@" + edge.source.version +
+                        " requires " + dependency.name + " " + dependency.constraint + "; selected " + identity.version)
+    # Every active dependency name needs one node in this linkage domain.
+    # Count their union with already selected nodes (the root need not have an
+    # incoming edge). This is a branch-local lower bound, not a global search
+    # budget: another version may have fewer dependencies. Reject before
+    # materializing a large impossible prefix on the pending-state stack.
+    var required_nodes = domains.len()
+    for choice in state.choices:
+        if not domains.contains_key(choice.selection.identity.name):
+            required_nodes = required_nodes + 1
+    if required_nodes > REGISTRY_GRAPH_NODE_LIMIT:
+        return Err("Registry graph exceeds its 128-node limit")
+    Ok(())
+
+fn _graph_selected(state: RegistryGraphSearchState, name: text) -> RegistryGraphChoice?:
+    for choice in state.choices:
+        if choice.selection.identity.name == name:
+            return Some(choice)
+    None
+
+fn _graph_next_name(state: RegistryGraphSearchState, edges: [PackageRegistryGraphEdge]) -> text?:
+    var next: text? = None
+    for edge in edges:
+        val name = edge.dependency.name
+        val selected = match _graph_selected(state, name):
+            case Some(_): true
+            case None: false
+        if not selected:
+            match next:
+                case None: next = Some(name)
+                case Some(previous):
+                    if name < previous:
+                        next = Some(name)
+    next
+
+fn _graph_candidate_work(name: text, available: [RegistryGraphAvailable], edge_count: i64, selected_count: i64) -> i64:
+    # Option ordering only compares releases of this package. The estimate
+    # also charges both catalog scans, constraint checks, artifact selection
+    # and the potential copies of the selected prefix onto the search stack.
+    var releases = 0
+    var variants = 0
+    for candidate in available:
+        if candidate.release.artifacts.identity.name == name:
+            releases = releases + 1
+            variants = variants + candidate.release.artifacts.candidates.len()
+    2 * available.len() + edge_count + variants +
+        releases * (edge_count + selected_count + releases + 1)
+
+fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [RegistryGraphAvailable],
+        profile: text, host: PackageArchiveHost, preferred: PackageArchiveSelection?) -> Result<[RegistryGraphChoice], text>:
+    var required: PackageRegistryDependency? = None
+    for edge in edges:
+        if edge.dependency.name == name:
+            required = Some(edge.dependency)
+    val dependency = match required:
+        case Some(value): value
+        case None: return Err("Registry graph has no requirement for " + name)
+    var options: [RegistryGraphChoice] = []
+    var last_refusal = "No release matches the intersected version constraints"
+    var index = 0
+    while index < available.len():
+        val candidate = available[index]
+        val identity = candidate.release.artifacts.identity
+        if identity.name == name and identity.kind == dependency.kind:
+            var allowed = true
+            for edge in edges:
+                if edge.dependency.name == name and not registry_version_satisfies(candidate.version, edge.dependency.parsed_constraint):
+                    allowed = false
+            if allowed:
+                val request = PackageArchiveRequest(role: dependency.role, profile: profile, phase: None)
+                match select_package_archive(candidate.release.artifacts, request, host):
+                    case Ok(selection):
+                        options.push(RegistryGraphChoice(index: index, selection: selection))
+                    case Err(reason):
+                        if not reason.starts_with("No compatible package artifact"):
+                            return Err("Registry graph refused invalid or ambiguous variants for " + name + ": " + reason)
+                        last_refusal = reason
+        index = index + 1
+    if options.len() == 0:
+        var explanation = "Registry graph has no compatible candidate for " + name + ": " + last_refusal
+        for edge in edges:
+            if edge.dependency.name == name and explanation.byte_len() < 4096:
+                explanation = explanation + "; " + edge.source.name + "@" + edge.source.version + " requires " + edge.dependency.constraint
+        return Err(explanation)
+    var ordered: [RegistryGraphChoice] = []
+    var preferred_choice: RegistryGraphChoice? = None
+    for option in options:
+        if val selection = preferred:
+            if _graph_exact_preference(option.selection, selection):
+                preferred_choice = Some(option)
+                continue
+        var rebuilt: [RegistryGraphChoice] = []
+        var inserted = false
+        for previous in ordered:
+            if not inserted and _graph_preferred(option, previous, available):
+                rebuilt.push(option)
+                inserted = true
+            rebuilt.push(previous)
+        if not inserted:
+            rebuilt.push(option)
+        ordered = rebuilt
+    if val choice = preferred_choice:
+        var result = [choice]
+        for option in ordered:
+            result.push(option)
+        return Ok(result)
+    Ok(ordered)
+
+fn _graph_preferred(left: RegistryGraphChoice, right: RegistryGraphChoice, available: [RegistryGraphAvailable]) -> bool:
+    val precedence = compare_registry_versions(available[left.index].version, available[right.index].version)
+    if precedence != 0:
+        return precedence > 0
+    # Build metadata has no SemVer precedence; exact spelling breaks the tie.
+    return left.selection.identity.version < right.selection.identity.version
+
+fn _graph_exact_preference(candidate: PackageArchiveSelection, preferred: PackageArchiveSelection) -> bool:
+    _graph_same_identity(candidate.identity, preferred.identity) and
+        candidate.sidecar_sha256 == preferred.sidecar_sha256 and
+        candidate.artifact.sha256 == preferred.artifact.sha256 and
+        candidate.artifact.length == preferred.artifact.length and
+        _graph_same_variant(candidate.artifact.variant, preferred.artifact.variant)
+
+# Both solving and frozen replay validate the full active declaration list
+# before constructing a canonical edge set. The signed sidecar bytes and
+# their digest remain unchanged. One source name binds one selected identity.
+fn _graph_distinct_edges(edges: [PackageRegistryGraphEdge]) -> [PackageRegistryGraphEdge]:
+    if edges.len() < 2:
+        return edges
+    var seen: Dict<text, text> = {}
+    var distinct: [PackageRegistryGraphEdge] = []
+    for edge in edges:
+        val key = edge.source.name + "\n" + sdn_encode_canonical(_registry_dependency_record(edge.dependency))
+        if not seen.contains_key(key):
+            distinct.push(edge)
+            seen[key] = edge.source.name
+    distinct
+
+fn _graph_result(root: PackageArchiveSelection, state: RegistryGraphSearchState,
+        edges: [PackageRegistryGraphEdge]) -> PackageRegistryGraph:
+    var names: [text] = []
+    for choice in state.choices:
+        val name = choice.selection.identity.name
+        var inserted = false
+        var ordered_names: [text] = []
+        for previous in names:
+            if not inserted and name < previous:
+                ordered_names.push(name)
+                inserted = true
+            ordered_names.push(previous)
+        if not inserted:
+            ordered_names.push(name)
+        names = ordered_names
+    var nodes: [PackageArchiveSelection] = []
+    var ordered_edges: [PackageRegistryGraphEdge] = []
+    for name in names:
+        match _graph_selected(state, name):
+            case Some(choice): nodes.push(choice.selection)
+            case None: ()
+        # Preserve authenticated declaration order within each source package.
+        for edge in edges:
+            if edge.source.name == name:
+                ordered_edges.push(edge)
+    PackageRegistryGraph(root: root, nodes: nodes, edges: _graph_distinct_edges(ordered_edges))
+
+fn _graph_same_identity(left: PackageDescriptorIdentity, right: PackageDescriptorIdentity) -> bool:
+    left.registry == right.registry and left.name == right.name and left.version == right.version and left.kind == right.kind
+
+fn _graph_same_variant(left: PackageDescriptorVariant, right: PackageDescriptorVariant) -> bool:
+    if left.role != right.role or left.host != right.host or left.profile != right.profile or
+            left.package_epoch != right.package_epoch:
+        return false
+    if not _graph_same_optional_text(left.cpu_baseline, right.cpu_baseline) or
+            not _graph_same_optional_text(left.libc, right.libc) or
+            not _graph_same_optional_text(left.minimum_libc, right.minimum_libc) or
+            not _graph_same_optional_integer(left.compiler_abi, right.compiler_abi) or
+            not _graph_same_optional_integer(left.runtime_abi, right.runtime_abi) or
+            not _graph_same_optional_integer(left.plugin_abi, right.plugin_abi):
+        return false
+    match left.phase:
+        case None:
+            match right.phase:
+                case None: true
+                case Some(_): false
+        case Some(phase):
+            match right.phase:
+                case None: false
+                case Some(other): phase.schema == other.schema and phase.number == other.number
+
+fn _graph_same_optional_text(left: text?, right: text?) -> bool:
+    match left:
+        case None:
+            match right:
+                case None: true
+                case Some(_): false
+        case Some(value):
+            match right:
+                case None: false
+                case Some(other): value == other
+
+fn _graph_same_optional_integer(left: i64?, right: i64?) -> bool:
+    match left:
+        case None:
+            match right:
+                case None: true
+                case Some(_): false
+        case Some(value):
+            match right:
+                case None: false
+                case Some(other): value == other

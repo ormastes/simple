@@ -20,7 +20,12 @@ static int descriptor_count(void) {
 }
 int main(void) {
 #if defined(__linux__)
-    char parent[]="/tmp/simple-storage-native-XXXXXX";CHECK(mkdtemp(parent)!=NULL);
+    char parent[4096];
+    const char *temp_root = getenv("TMPDIR");
+    if (!temp_root || !*temp_root) temp_root = "/tmp";
+    int length = snprintf(parent, sizeof(parent), "%s/simple-storage-native-XXXXXX", temp_root);
+    CHECK(length > 0 && (size_t)length + sizeof("/workspace/keep") <= sizeof(parent));
+    CHECK(mkdtemp(parent) != NULL);
     char child[4096],sentinel[4096],link[4096];
     CHECK(snprintf(child,sizeof(child),"%s/workspace",parent)>0);
     CHECK(snprintf(sentinel,sizeof(sentinel),"%s/keep",child)>0);

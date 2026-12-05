@@ -64,7 +64,7 @@ bootstrap_phase_c_tool_row_environment_keys() {
     SIMPLE_CACHE_SCOPE SIMPLE_CACHE SIMPLE_NATIVE_ARENA_DECLS SIMPLE_FRONTEND_CACHE SIMPLE_HIR_CACHE \
     SIMPLE_MANAGED_NATIVE_TOOLS SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256 \
     SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH SIMPLE_MANAGED_RUNTIME_SNAPSHOT_SHA256 \
-    SIMPLE_FILE_WORKERS SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_RETRACT_PROVIDER_TYPES \
+    SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_RETRACT_PROVIDER_TYPES \
     SIMPLE_STAGE3_STREAMING_SURFACES SIMPLE_MIR_SHARD_INTERFACE_HIR \
     SIMPLE_SHARD_MEM_CLAMP SIMPLE_PARSE_SHARD_WORKER_KB SIMPLE_HIR_SHARD_WORKER_KB SIMPLE_MIR_SHARD_WORKER_KB SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB \
     SIMPLE_PROCESS_TREE_RSS_SCOPE_GROUP SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS SIMPLE_PROCESS_TREE_RSS_RECEIPT \
@@ -113,8 +113,57 @@ bootstrap_phase_c_frontend_policy_error() {
   return 1
 }
 
+# Bounded small-host single-unit per-file route: when the whole-build tree RSS
+# policy reduced a limited host (<= 12 GiB enforced cap, i.e. 16 GiB CI runners
+# where 3/4 of RAM is <= 12 GiB and raw_avail - reserve < 10 GiB so neither two
+# per-file workers nor a 9-26 GiB MIR shard worker can fit) to
+# small-host-one-worker (1 thread), use the compiler's bounded single-unit
+# per-file worker pool (SIMPLE_FILE_WORKERS=1 + SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1)
+# under the unchanged enforcing RSS watchdog, full closure, and sealed-ledger gates.
+bootstrap_phase_c_small_host_single_unit_active() {
+  pcb_sh_threads=$1
+  [ "$pcb_sh_threads" = 1 ] || return 1
+  [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 0 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE:-}" = phase-policy ] || return 1
+  case "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND:-}" in
+    small-host-one-worker*) ;;
+    *) return 1 ;;
+  esac
+  case "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" in
+    ''|0*|*[!0-9]*|??????????????????*) return 1 ;;
+  esac
+  [ "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB" -le 12582912 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] || return 1
+  [ "${SIMPLE_SHARD_MEM_CLAMP:-1}" != 0 ] || return 1
+  [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] || return 1
+  [ "${SIMPLE_MIR_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_HIR_CACHE:-1}" != 0 ] || return 1
+  [ "${SIMPLE_PARSE_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_HIR_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] || return 1
+  [ -z "${SIMPLE_FILE_WORKER_UNIT+x}" ] || return 1
+  return 0
+}
+
 bootstrap_phase_c_apply_frontend_policy() {
-  if [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pure_tool_threads" -lt 2 ]; then
+  pcb_single_diagnostic=0
+  pcb_small_host_single=0
+  if [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
+    [ "${SIMPLE_FILE_WORKERS:-}" = 1 ] &&
+      [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-}" = 1 ] &&
+      [ "$pure_tool_threads" = 1 ] &&
+      [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] &&
+      [ "${SIMPLE_SHARD_MEM_CLAMP:-1}" != 0 ] || {
+        bootstrap_phase_c_frontend_policy_error 'single-unit diagnostic requires one file worker and enforcing unchanged RSS/memory authorities'
+        return 1
+      }
+    pcb_single_diagnostic=1
+  elif [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] &&
+       [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" = 1 ] &&
+       bootstrap_phase_c_small_host_single_unit_active "$pure_tool_threads"; then
+    pcb_small_host_single=1
+  fi
+  if [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pure_tool_threads" -lt 2 ] && [ "$pcb_single_diagnostic" != 1 ] && [ "$pcb_small_host_single" != 1 ]; then
     bootstrap_phase_c_frontend_policy_error "per-file tool builds require at least 2 workers; requested $pure_tool_threads (no compiler launched)"
     return 1
   fi
@@ -138,9 +187,20 @@ bootstrap_phase_c_apply_frontend_policy() {
     return 1
   pcb_effective_budget=${pcb_frontend_rows##*=}
   if ! bootstrap_product_frontend_fanout_host &&
-     [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pcb_effective_budget" -lt 10485760 ]; then
+     [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pcb_single_diagnostic" != 1 ] && [ "$pcb_small_host_single" != 1 ] && [ "$pcb_effective_budget" -lt 10485760 ]; then
     bootstrap_phase_c_frontend_policy_error "per-file tool build budget $pcb_effective_budget KiB cannot fit the 10485760 KiB coordinator/two-worker floor (no compiler launched)"
     return 1
+  fi
+  if [ "$pcb_single_diagnostic" = 1 ]; then
+    # This is the existing monitored ONE-unit mode, not a smaller claimed
+    # two-worker floor. Compiler live-spawn admission and the unchanged RSS
+    # watchdog remain authoritative; this owner makes no static-fit claim.
+    printf '%s\n' 'verification_memory_mode=monitored-single-unit-diagnostic' \
+      'verification_static_memory_fit=unproven' \
+      'verification_current_normal_mir_admission=not-retried' \
+      'verification_full_closure_and_strict_gates=unchanged'
+  elif [ "$pcb_small_host_single" = 1 ]; then
+    printf '%s\n' 'verification_memory_mode=small-host-single-unit-low-memory'
   fi
   while IFS= read -r pcb_frontend_setting; do
     export "$pcb_frontend_setting" ||
@@ -155,6 +215,38 @@ bootstrap_phase_c_run_tool_build() {
   pcb_backend=$1 pcb_task=$2 pcb_compiler=$3 pcb_entry=$4 pcb_output=$5 pcb_cache=$6 pcb_threads=$7
   bootstrap_phase_c_backend_valid "$pcb_backend" || return 2
   case "$pcb_threads" in ''|*[!0-9]*) return 2 ;; esac
+  pcb_single_requested=${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}
+  case "$pcb_single_requested" in 0|1) ;; *) echo 'phase C single-unit diagnostic selector must be 0 or 1' >&2; return 2 ;; esac
+  if [ "$pcb_single_requested" = 1 ]; then
+    [ "$pcb_threads" = 1 ] &&
+      [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] &&
+      [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-1}" = 1 ] &&
+      [ "${SIMPLE_HIR_CACHE:-1}" != 0 ] &&
+      [ "${SIMPLE_PARSE_SHARDING:-1}" != 0 ] &&
+      [ "${SIMPLE_HIR_SHARDING:-1}" != 0 ] &&
+      [ "${SIMPLE_MIR_SHARDING:-1}" != 0 ] &&
+      [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] &&
+      [ -z "${SIMPLE_FILE_WORKER_UNIT+x}" ] || {
+        echo 'phase C single-unit diagnostic rejects contradictory threads/cache/route or child-role selectors' >&2
+        return 2
+      }
+    pcb_prior_log=${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG:-}
+    [ -n "$pcb_prior_log" ] && [ -f "$pcb_prior_log" ] && [ ! -L "$pcb_prior_log" ] &&
+      grep -Fq 'memory budget cannot fit an explicitly requested MIR worker alongside the coordinator' "$pcb_prior_log" || {
+        echo 'phase C single-unit diagnostic requires retained prior explicit MIR admission refusal evidence' >&2
+        return 2
+      }
+    printf 'verification_prior_normal_mir_refusal_sha256=%s\n' "$(hash_stream < "$pcb_prior_log")"
+    if [ -n "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256:-}" ] &&
+       [ "$(hash_stream < "$pcb_prior_log")" != "$BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256" ]; then
+      echo 'phase C pinned prior MIR refusal bytes changed' >&2
+      return 2
+    fi
+    printf '%s\n' 'verification_prior_normal_mir_admission=refused; historical evidence, not a current retry'
+  elif [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" != 0 ]; then
+    echo 'phase C single-unit selector requires the explicit diagnostic owner' >&2
+    return 2
+  fi
   bootstrap_phase_c_policy_refused=0
   # --entry is explicit: the Stage 3 dispatcher does not derive its focused
   # entry from a positional path. --mode dynload is also explicit because the
@@ -189,10 +281,22 @@ bootstrap_phase_c_run_tool_build() {
   fi
   pcb_fw_was_set=${SIMPLE_FILE_WORKERS+x}
   pcb_fw_previous=${SIMPLE_FILE_WORKERS-}
+  pcb_small_host_single=0
+  if bootstrap_phase_c_small_host_single_unit_active "$pcb_threads"; then
+    pcb_small_host_single=1
+  fi
   pcb_file_workers_default=1
   [ "$pcb_threads" -ne 1 ] || pcb_file_workers_default=0
+  [ "$pcb_single_requested" != 1 ] || pcb_file_workers_default=1
+  [ "$pcb_small_host_single" != 1 ] || pcb_file_workers_default=1
   SIMPLE_FILE_WORKERS=${SIMPLE_FILE_WORKERS:-$pcb_file_workers_default}
   export SIMPLE_FILE_WORKERS
+  pcb_single_was_set=${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}
+  pcb_single_previous=${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY-}
+  if [ "$pcb_single_requested" = 1 ] || [ "$pcb_small_host_single" = 1 ]; then
+    SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+    export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  fi
   # MIR shard pins, same per-invocation scoping. Enable the bounded route here,
   # in the row owner: an outer launcher's values are not guaranteed to survive
   # the managed verification environment. Explicit caller values still win.
@@ -247,6 +351,11 @@ bootstrap_phase_c_run_tool_build() {
   else
     unset SIMPLE_FILE_WORKERS
   fi
+  if [ -n "$pcb_single_was_set" ]; then
+    SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=$pcb_single_previous
+  else
+    unset SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  fi
   if [ -n "$pcb_ms_was_set" ]; then
     SIMPLE_MIR_SHARDING=$pcb_ms_previous
   else
@@ -263,6 +372,81 @@ bootstrap_phase_c_run_tool_build() {
     unset SIMPLE_MIR_SHARD_COUNT
   fi
   return "$pcb_status"
+}
+
+# Called ONLY by the canonical verifier after binding the current producer,
+# source/runtime/toolchain. Transporting a request is not activating a mode.
+bootstrap_phase_c_activate_single_unit_request() {
+  [ -n "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST:-}" ] || return 0
+  [ -z "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC+x}" ] &&
+    [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG+x}" ] &&
+    [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256+x}" ] || {
+      echo 'phase C request rejects inherited execution selectors' >&2; return 2;
+    }
+  case "$phase:$target_c_platform" in stage2:x86_64-pc-windows-msvc|stage3:x86_64-pc-windows-msvc) ;; *)
+    echo 'phase C single-unit request is not an MSVC Stage2/3 verifier request' >&2; return 2 ;;
+  esac
+  # Reuse the canonical actual-Hello evidence verifier; a status or version
+  # string alone cannot qualify this changed-source parent.
+  command -v bootstrap_stage3_verify_sanity_evidence_receipt >/dev/null 2>&1 ||
+    . "$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs" || return 2
+  case "$phase" in
+    stage2)
+      pcb_request_admission=$(dirname -- "$compiler")/admission.env
+      pcb_request_sanity=$(manifest_value sanity_evidence_path "$pcb_request_admission") || return 2
+      pcb_request_sanity_sha=$(manifest_value sanity_evidence_sha256 "$pcb_request_admission") || return 2
+      ;;
+    stage3)
+      validate_stage3_tool_binding || return 2
+      pcb_request_sanity=$(manifest_value stage3_sanity_evidence_path "$stage3_provenance") || return 2
+      pcb_request_sanity_sha=$(manifest_value stage3_sanity_evidence_sha256 "$stage3_provenance") || return 2
+      ;;
+  esac
+  [ "$(hash_file "$pcb_request_sanity")" = "$pcb_request_sanity_sha" ] || return 2
+  bootstrap_stage3_verify_sanity_evidence_receipt "$pcb_request_sanity" "$pcb_request_sanity" \
+    "$(dirname -- "$pcb_request_sanity")" "$compiler" "$source_root" || return 2
+  pcb_request_workspace=$(dirname -- "$(dirname -- "$BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST")")
+  pcb_request_source=$(git -C "$source_root" rev-parse HEAD) || return 2
+  pcb_request_activation=$(python "$source_root/scripts/check/prepare-msvc-single-unit-diagnostic.py" activate \
+    --request "$BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST" --workspace "$pcb_request_workspace" \
+    --current-source "$pcb_request_source" --source-root "$(cygpath -m "$source_root")" \
+    --compiler "$(cygpath -m "$compiler_snapshot")" --compiler-sha "$expected_sha" \
+    --phase "$phase" --platform "$target_c_platform") || return 2
+  pcb_request_count=0
+  while IFS= read -r pcb_request_setting; do
+    case "$pcb_request_setting" in
+      BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC=1|BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG=*|BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256=*) ;;
+      *)
+        echo 'phase C request returned an unexpected selector' >&2
+        # The existing stage2 test log owns stderr retention. Preserve only a
+        # bounded, explicitly labelled view of Bash's capture, never weaken the
+        # selector check or let secondary evidence/SIGPIPE failures mask it.
+        printf '%s' "$pcb_request_activation" |
+          python "$source_root/scripts/check/prepare-msvc-single-unit-diagnostic.py" \
+            capture-selector-failure >&2 || :
+        return 2 ;;
+    esac
+    export "$pcb_request_setting" || return 2
+    pcb_request_count=$((pcb_request_count + 1))
+  done <<EOF
+$pcb_request_activation
+EOF
+  [ "$pcb_request_count" = 3 ] || return 2
+  # Preserve every matrix check/deadline. This diagnostic may collect success
+  # evidence but cannot satisfy the normal publisher's overall=PASS gate.
+  verification_success_result=DIAGNOSTIC_PASS
+  printf '%s\n' 'phase_c_memory_mode=monitored-single-unit-diagnostic' \
+    'phase_c_static_memory_fit=unproven' 'phase_c_parent_hello=canonical-evidence-verified' \
+    'admission_hold=monitored-single-unit-diagnostic' >> "$summary"
+}
+
+bootstrap_phase_c_is_publication_hold() {
+  [ "$1" = 0 ] && [ -f "$2" ] && [ ! -L "$2" ] || return 1
+  awk -F= '
+    $1 == "overall" { n++; if (NF != 2) bad=1; result=$2 }
+    $1 == "admission_hold" { h++; if (NF != 2) bad=1; hold=$2 }
+    END { exit !(bad != 1 && n == 1 && result == "DIAGNOSTIC_PASS" && h == 1 && hold == "monitored-single-unit-diagnostic") }
+  ' "$2"
 }
 
 bootstrap_phase_c_run_module_build() {

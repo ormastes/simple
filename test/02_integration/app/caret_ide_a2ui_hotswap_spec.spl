@@ -1,0 +1,228 @@
+# @cover src/app/llm_caret/a2ui/cs_live_host.spl 80%
+# @cover src/app/llm_caret/a2ui/cs_session_store.spl 80%
+# @cover src/lib/editor/extensions/builtin/caret_workbench_ext.spl 80%
+# @req REQ-A2UI-009 REQ-A2UI-011 REQ-A2UI-012 REQ-CARET-EXT-003
+"""
+## Purpose and audience
+Purpose: Integration verification for Caret Suite A2UI hot-swap and generalized
+IDE infrastructure: `caret.workbench` extension activation -> mounting Caret
+A2UI view in `IdeA2uiHost` -> `cmd:caret.a2ui.*` command routing ->
+`/a2ui hotswap <variant> [abi_tag]` with real swappable action callbacks ->
+`/a2ui compose file <temp.screen.sdn>` and fail-closed rollback on invalid file.
+Audience: Caret, IDE extension, and A2UI integration engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write, file_delete}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.builtin.caret_workbench_ext.{
+    caret_workbench_ext_manifest,
+    caret_command_cs_line,
+    caret_quick_switch_handler,
+    caret_a2ui_hotswap_handler,
+    caret_a2ui_compose_handler
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.extensions.a2ui_bridge.{
+    extension_a2ui_can_mount,
+    extension_a2ui_route_action,
+    extension_a2ui_deactivate
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.a2ui.cs_commands.{CaretTransportDelivery}
+use app.llm_caret.a2ui.cs_live_host.{
+    cs_dashboard_session_views,
+    caret_extension_mount_into_ide_a2ui_host
+}
+use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
+
+fn _caret_v2_custom_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    val search_val = match a2ui_obj_get(args, "search"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("custom_v2:" + action_name + ":" + search_val)
+
+fn _caret_custom_screen_sdn() -> text:
+    var lines: [text] = [
+        "|id, parent, slot, order, region, repeat, key, expression|",
+        "root, null, null, 0, workspace, null, null, \"Column()\"",
+        "title, root, children, 0, workspace, null, null, \"Text(text=\\\"Caret Custom Hot-Reloaded Screen\\\")\"",
+        "status, root, children, 1, workspace, null, null, \"Text(text=$/view/status/summary)\"",
+        "agents, root, children, 2, roster, null, null, \"List()\"",
+        "agent, agents, children, 0, roster, \"/view/roster\", key, \"Column()\"",
+        "agent_label, agent, children, 0, roster, null, null, \"Text(text=$label)\"",
+        "composer, root, children, 3, composer, null, null, \"TextField(label=\\\"Msg\\\", value=$/draft/body, variant=\\\"longText\\\")\""
+    ]
+    lines.join("\n")
+
+fn _caret_invalid_screen_sdn() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "bad, root, children, 0, unauthorized_root_escalate, null, null, \"Text(text=\\\"Blocked\\\")\""
+
+describe "Caret Suite IDE A2UI Hot-Swap Integration":
+    it "REQ-CARET-EXT-003 REQ-A2UI-012: activates caret.workbench, mounts Caret surface in IdeA2uiHost, routes cmd:* and cleans up":
+        var ext_host = ExtensionHost.new()
+        ext_host.register_manifest(caret_workbench_ext_manifest(), "<builtin>")
+        ext_host.register_command_handler("caret.workbench", "caret.agent.quick_switch", "Switch Agent", caret_quick_switch_handler)
+        ext_host.register_command_handler("caret.workbench", "caret.a2ui.hotswap", "Hot-Swap Caret A2UI Handler", caret_a2ui_hotswap_handler)
+        ext_host.register_command_handler("caret.workbench", "caret.a2ui.compose", "Compose Caret A2UI Screen", caret_a2ui_compose_handler)
+
+        var ide_host = IdeA2uiHost.create()
+
+        step("Verify caret.agent_roster mount is denied before caret.workbench activation")
+        expect(extension_a2ui_can_mount(ext_host, "caret.workbench", "caret.agent_roster")).to_equal(false)
+        val denied = caret_extension_mount_into_ide_a2ui_host(
+            ext_host, ide_host, "caret.agent_roster", "alice", "caret_ide_secret_2026", false, 1000
+        )
+        expect(denied.is_err()).to_equal(true)
+        expect(ide_host.has_surface("caret.agent_roster")).to_equal(false)
+
+        step("Activate caret.workbench and mount Caret A2UI view in IdeA2uiHost")
+        expect(ext_host.activate("caret.workbench")).to_equal(true)
+        expect(extension_a2ui_can_mount(ext_host, "caret.workbench", "caret.agent_roster")).to_equal(true)
+        val mounted = caret_extension_mount_into_ide_a2ui_host(
+            ext_host, ide_host, "caret.agent_roster", "alice", "caret_ide_secret_2026", false, 1001
+        )
+        expect(mounted.is_ok()).to_equal(true)
+        expect(ide_host.has_surface("caret.agent_roster")).to_equal(true)
+
+        step("Route cmd:caret.a2ui.hotswap and cmd:caret.a2ui.compose through extension_a2ui_route_action")
+        val hs_cmd = extension_a2ui_route_action(
+            ext_host, ide_host, "caret.agent_roster", "cmd:caret.a2ui.hotswap",
+            [A2uiObjectEntry(key: "payload", value: A2uiValue.Text(value: "v2_custom"))],
+            1002
+        )
+        expect(hs_cmd.is_ok()).to_equal(true)
+        match hs_cmd:
+            case Ok(line): expect(line).to_equal("/a2ui hotswap v2_custom")
+            case Err(_): expect(false).to_equal(true)
+
+        val cmp_cmd = extension_a2ui_route_action(
+            ext_host, ide_host, "caret.agent_roster", "cmd:caret.a2ui.compose",
+            [A2uiObjectEntry(key: "payload", value: A2uiValue.Text(value: "readonly"))],
+            1003
+        )
+        expect(cmp_cmd.is_ok()).to_equal(true)
+        match cmp_cmd:
+            case Ok(line): expect(line).to_equal("/a2ui compose readonly")
+            case Err(_): expect(false).to_equal(true)
+        expect(caret_command_cs_line("caret.a2ui.hotswap", "v2_custom")).to_equal("/a2ui hotswap v2_custom")
+        expect(caret_command_cs_line("caret.a2ui.compose", "file /tmp/a.screen.sdn")).to_equal("/a2ui compose file /tmp/a.screen.sdn")
+
+        step("Route surface action to Caret handler and hot-swap variant on IdeA2uiHost")
+        val act_v1 = extension_a2ui_route_action(
+            ext_host, ide_host, "caret.agent_roster", "caret.refresh",
+            [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: "alpha"))],
+            1004
+        )
+        expect(act_v1.is_ok()).to_equal(true)
+        match act_v1:
+            case Ok(out): expect(out).to_equal("caret.refresh:alpha")
+            case Err(_): expect(false).to_equal(true)
+
+        val v2 = IdeA2uiHandlerVariant(
+            variant_label: "v2_custom",
+            abi_tag: "caret_handler_abi_v1",
+            handler: _caret_v2_custom_handler
+        )
+        expect(ide_host.register_handler_variant("caret.agent_roster", v2).is_ok()).to_equal(true)
+        expect(ide_host.hot_swap_handler("caret.agent_roster", "v2_custom", "caret_handler_abi_v1").is_ok()).to_equal(true)
+        val act_v2 = extension_a2ui_route_action(
+            ext_host, ide_host, "caret.agent_roster", "caret.refresh",
+            [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: "beta"))],
+            1005
+        )
+        expect(act_v2.is_ok()).to_equal(true)
+        match act_v2:
+            case Ok(out): expect(out).to_equal("custom_v2:caret.refresh:beta")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Deactivate caret.workbench and verify mounted surface cleanup")
+        expect(extension_a2ui_deactivate(ext_host, ide_host, "caret.workbench")).to_equal(1)
+        expect(ide_host.has_surface("caret.agent_roster")).to_equal(false)
+
+    it "REQ-A2UI-009 REQ-A2UI-011: supports /a2ui hotswap with real callbacks and /a2ui compose file with rollback":
+        val alpha = CsAgent(agent_id: "alpha", spec: "claude", status: "running", pid: 101, pane_id: "%1", cpu_pct: 1.0, rss_mb: 64, detail: "")
+        val dash = CsDashboard(
+            session: "ws_hs",
+            manager_status: "connected: smux",
+            agents: [alpha],
+            selected: 0,
+            input: "",
+            log: [],
+            screen: ["ready"],
+            pins: [],
+            mru: []
+        )
+        val views = cs_dashboard_session_views(dash)
+        var store = CaretA2uiSessionStore.new()
+
+        step("Preserve draft and register real swappable handler variant on CaretA2uiSessionStore")
+        expect(store.handle_slash(dash, views, "/a2ui draft keep_draft_body", 2000).is_ok()).to_equal(true)
+        expect(store.register_session_action_variant(
+            "ws_hs", "v2_custom", "caret_handler_abi_v1", _caret_v2_custom_handler, 2001
+        ).is_ok()).to_equal(true)
+
+        step("Fail closed on mismatched ABI tag via /a2ui hotswap <variant> <abi_tag>")
+        val bad_abi = store.handle_slash(dash, views, "/a2ui hotswap v2_custom wrong_abi_v9", 2002)
+        expect(bad_abi.is_err()).to_equal(true)
+        expect(store.session_code_generation("ws_hs")).to_equal(1)
+        expect(store.session_active_variant("ws_hs")).to_equal("v1_standard")
+
+        step("Hot-swap to v2_custom and confirm dispatch_action runs new callback while draft persists")
+        val hs_ok = store.handle_slash(dash, views, "/a2ui hotswap v2_custom caret_handler_abi_v1", 2003)
+        expect(hs_ok.is_ok()).to_equal(true)
+        expect(store.session_code_generation("ws_hs")).to_equal(2)
+        expect(store.session_active_variant("ws_hs")).to_equal("v2_custom")
+        expect(store.session_draft_text("ws_hs", "/draft/body")).to_equal("keep_draft_body")
+
+        var host = store.sessions[0]
+        val d_res = host.dispatch_action(
+            "caret.refresh",
+            [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: "needle"))],
+            true,
+            None,
+            CaretTransportDelivery.Sent,
+            "req_custom_1",
+            2004
+        )
+        store.sessions[0] = host
+        expect(d_res.is_ok()).to_equal(true)
+        match d_res:
+            case Ok(out): expect(out.summary).to_contain("custom_v2:caret.refresh:needle")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Hot-reload screen from temp .screen.sdn file via /a2ui compose file")
+        expect(dir_create_all("build/tmp")).to_equal(true)
+        val good_path = "build/tmp/caret_ide_hotswap_good.screen.sdn"
+        val bad_path = "build/tmp/caret_ide_hotswap_bad.screen.sdn"
+        expect(file_write(good_path, _caret_custom_screen_sdn())).to_equal(true)
+        expect(file_write(bad_path, _caret_invalid_screen_sdn())).to_equal(true)
+
+        val comp_ok = store.handle_slash(dash, views, "/a2ui compose file " + good_path, 2005)
+        expect(comp_ok.is_ok()).to_equal(true)
+        val rev_after_good = store.session_composition_revision("ws_hs")
+        expect(rev_after_good).to_equal(3)
+        expect(store.session_draft_text("ws_hs", "/draft/body")).to_equal("keep_draft_body")
+
+        val html_ok = store.handle_slash(dash, views, "/a2ui html", 2006)
+        expect(html_ok.is_ok()).to_equal(true)
+        match html_ok:
+            case Ok(html): expect(html).to_contain("Caret Custom Hot-Reloaded Screen")
+            case Err(_): expect(false).to_equal(true)
+
+        step("Verify invalid and missing .screen.sdn files roll back cleanly without clearing drafts")
+        val comp_bad = store.handle_slash(dash, views, "/a2ui compose file " + bad_path, 2007)
+        expect(comp_bad.is_err()).to_equal(true)
+        expect(store.session_composition_revision("ws_hs")).to_equal(3)
+        expect(store.session_draft_text("ws_hs", "/draft/body")).to_equal("keep_draft_body")
+
+        val comp_missing = store.handle_slash(dash, views, "/a2ui compose file build/tmp/does_not_exist.screen.sdn", 2008)
+        expect(comp_missing.is_err()).to_equal(true)
+        expect(store.session_composition_revision("ws_hs")).to_equal(3)
+
+        val _d1 = file_delete(good_path)
+        val _d2 = file_delete(bad_path)

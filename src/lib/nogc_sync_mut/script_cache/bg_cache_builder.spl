@@ -1,0 +1,672 @@
+# Background Script Cache Builder
+#
+# Implements run-counter gating, fail-closed hostile web-page gating, binary
+# magic verification, checked cache lookup against .meta.sdn sidecars,
+# single-flight inflight deduplication with worker-cap & stale-PID reclamation,
+# and atomic temp->verify->rename publishing for background script compiles.
+
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_is_running}
+use std.io_runtime.{
+    file_exists, file_delete, file_read_bytes, read_file_text,
+    getpid, time_now_unix_micros, host_os, host_arch, file_rename
+}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_atomic_write_bytes, file_create_exclusive,
+    file_lock, file_unlock
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list}
+
+# ============================================================================
+# Policy & Contract Types (compatible with script_compile_config / config_loader)
+# ============================================================================
+
+# @allow(primitive_api) reason: cache policy fields shared with script_compile_config
+pub struct ScriptCachePolicy:
+    """Policy governing script compilation caching and background workers."""
+    artifact_format: text        # "auto" | "smf" | "dynlib"
+    pack_libraries: bool
+    background: bool
+    cache_dir: text
+    leaf_script_bg_min_runs: i64
+    max_bg_workers: i64
+    web_hostile_format: text     # "jir_smf"
+
+# @allow(primitive_api) reason: default cache policy factory matching Lane A contract
+pub fn script_cache_default_policy(cache_dir: text) -> ScriptCachePolicy:
+    """Create the default script cache policy rooted at `cache_dir`."""
+    ScriptCachePolicy(
+        artifact_format: "auto",
+        pack_libraries: true,
+        background: true,
+        cache_dir: cache_dir,
+        leaf_script_bg_min_runs: 2,
+        max_bg_workers: 2,
+        web_hostile_format: "jir_smf"
+    )
+
+# @allow(primitive_api) reason: elapsed_ms is a millisecond runtime timing measurement
+pub struct ScriptCacheArtifactSpec:
+    """Identity and provenance specification for a cached script artifact."""
+    key: text
+    target_kind: text            # "leaf_script" | "trusted_library" | "hostile_web_page"
+    format: text                 # "" | "auto" | "smf" | "lsm" | "dynlib" | "jir_smf"
+    source_path: text
+    source_sha256: text
+    dep_digest: text
+    target_triple: text
+    abi_version: text
+    elapsed_ms: i64
+
+# @allow(primitive_api) reason: observed_runs count and boolean eligibility verdict
+pub struct ScriptCacheRunDecision:
+    """Result of recording a script execution and checking background eligibility."""
+    key: text
+    observed_runs: i64
+    eligible: bool
+    reason: text
+
+# @allow(primitive_api) reason: boolean cache hit verdict paired with explicit reason
+pub struct ScriptCacheLookupResult:
+    """Result of a checked cache lookup against artifact magic and .meta.sdn."""
+    hit: bool
+    reason: text
+    artifact_path: text
+    meta_path: text
+    resolved_format: text
+
+# @allow(primitive_api) reason: exposes spawned child pid and observed run count
+pub struct ScriptCacheBgDispatchResult:
+    """Result of publishing or dispatching a background script compilation."""
+    status: text
+    reason: text
+    pid: i64
+    artifact_path: text
+    meta_path: text
+    lock_path: text
+    resolved_format: text
+    observed_runs: i64
+
+# ============================================================================
+# Platform, Format, and Path Helpers
+# ============================================================================
+
+pub fn script_cache_host_triple() -> text:
+    """Return the canonical target triple string for the current host."""
+    val os_name = host_os()
+    val arch_name = host_arch()
+    if os_name == "macos":
+        return arch_name + "-apple-darwin"
+    if os_name == "windows":
+        return arch_name + "-pc-windows-msvc"
+    if os_name == "freebsd":
+        return arch_name + "-unknown-freebsd"
+    arch_name + "-unknown-linux-gnu"
+
+pub fn script_cache_dynlib_ext() -> text:
+    """Return the host native shared library file extension without leading dot."""
+    val os_name = host_os()
+    if os_name == "macos":
+        return "dylib"
+    if os_name == "windows":
+        return "dll"
+    "so"
+
+pub fn script_cache_format_ext(format: text) -> text:
+    """Return the artifact file extension for a resolved cache format."""
+    if format == "lsm":
+        return "lsm"
+    if format == "dynlib":
+        return script_cache_dynlib_ext()
+    "smf"
+
+fn _is_dynlib_capable_host() -> bool:
+    val os_name = host_os()
+    os_name == "linux" or os_name == "macos" or os_name == "windows" or os_name == "freebsd"
+
+pub fn script_cache_resolve_format_v1(policy: ScriptCachePolicy, target_kind: text, requested_format: text = "") -> text:
+    """Resolve effective artifact format while isolating hostile web pages from dynlib."""
+    val raw = if requested_format != "": requested_format else: policy.artifact_format
+    if target_kind == "hostile_web_page":
+        if raw == "auto" or raw == "":
+            if policy.web_hostile_format != "":
+                return policy.web_hostile_format
+            return "jir_smf"
+        return raw
+    if raw == "" or raw == "auto":
+        if target_kind == "trusted_library" and _is_dynlib_capable_host():
+            return "dynlib"
+        return "smf"
+    raw
+
+fn _is_hostile_dynlib_refused(target_kind: text, resolved_format: text) -> bool:
+    target_kind == "hostile_web_page" and resolved_format == "dynlib"
+
+pub fn script_cache_sanitize_key(raw: text) -> text:
+    """Sanitize a cache key or module identifier into a flat safe filename stem."""
+    val n = raw.byte_len()
+    if n == 0:
+        return "empty"
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        val ch = raw.substring(i, i + 1)
+        val b = raw.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45
+        if ok:
+            parts.push(ch)
+        else:
+            parts.push("_")
+        i = i + 1
+    parts.join("")
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/") ?? -1
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+pub fn script_cache_runs_path(cache_dir: text) -> text:
+    """Return path to the atomic run-counter file `<cache_dir>/runs.sdn`."""
+    cache_dir + "/runs.sdn"
+
+pub fn script_cache_inflight_lock_path(cache_dir: text, key: text) -> text:
+    """Return path to `<cache_dir>/inflight/<key>.lock`."""
+    cache_dir + "/inflight/" + script_cache_sanitize_key(key) + ".lock"
+
+pub fn script_cache_artifact_path(policy: ScriptCachePolicy, spec: ScriptCacheArtifactSpec) -> text:
+    """Return canonical final artifact path `<cache_dir>/artifacts/<key>.<ext>`."""
+    val resolved = script_cache_resolve_format_v1(policy, spec.target_kind, spec.format)
+    val ext = script_cache_format_ext(resolved)
+    policy.cache_dir + "/artifacts/" + script_cache_sanitize_key(spec.key) + "." + ext
+
+pub fn script_cache_meta_path(artifact_path: text) -> text:
+    """Return sidecar metadata path `<artifact_path>.meta.sdn`."""
+    artifact_path + ".meta.sdn"
+
+# ============================================================================
+# Magic Byte Verification
+# ============================================================================
+
+fn _bytes_match4(bytes: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> bool:
+    if bytes.len() < 4:
+        return false
+    val x0 = bytes.get(0) ?? 0u8
+    val x1 = bytes.get(1) ?? 0u8
+    val x2 = bytes.get(2) ?? 0u8
+    val x3 = bytes.get(3) ?? 0u8
+    x0 == b0 and x1 == b1 and x2 == b2 and x3 == b3
+
+fn _is_dynlib_magic(bytes: [u8]) -> bool:
+    if bytes.len() < 2:
+        return false
+    val x0 = bytes.get(0) ?? 0u8
+    val x1 = bytes.get(1) ?? 0u8
+    # PE: MZ
+    if x0 == 77u8 and x1 == 90u8:
+        return true
+    if bytes.len() < 4:
+        return false
+    # ELF: 0x7f E L F
+    if _bytes_match4(bytes, 127u8, 69u8, 76u8, 70u8):
+        return true
+    # Mach-O 64 LE (0xcffaedfe), 64 BE (0xfeedfacf), Fat (0xcafebabe / 0xbebafeca), 32 BE/LE
+    if _bytes_match4(bytes, 207u8, 250u8, 237u8, 254u8):
+        return true
+    if _bytes_match4(bytes, 254u8, 237u8, 250u8, 207u8):
+        return true
+    if _bytes_match4(bytes, 202u8, 254u8, 186u8, 190u8):
+        return true
+    if _bytes_match4(bytes, 190u8, 186u8, 254u8, 202u8):
+        return true
+    if _bytes_match4(bytes, 254u8, 237u8, 250u8, 206u8):
+        return true
+    if _bytes_match4(bytes, 206u8, 250u8, 237u8, 254u8):
+        return true
+    false
+
+# @allow(primitive_api) reason: boolean binary header validation predicate
+pub fn script_cache_verify_magic_bytes_v1(format: text, bytes: [u8]) -> bool:
+    """Verify binary magic header bytes for `smf`, `jir_smf`, `lsm`, or `dynlib`."""
+    if format == "smf" or format == "jir_smf":
+        return _bytes_match4(bytes, 83u8, 77u8, 70u8, 0u8)
+    if format == "lsm":
+        return _bytes_match4(bytes, 76u8, 83u8, 77u8, 70u8)
+    if format == "dynlib" or format == "so" or format == "dylib" or format == "dll":
+        return _is_dynlib_magic(bytes)
+    false
+
+# @allow(primitive_api) reason: boolean binary header validation predicate for file path
+pub fn script_cache_verify_magic_v1(format: text, path: text) -> bool:
+    """Read header bytes of `path` and verify format magic; returns false if missing or invalid."""
+    if path == "" or not file_exists(path):
+        return false
+    val head = file_read_bytes_at(path, 0, 16)
+    if val hdr = head:
+        if hdr.len() >= 2:
+            return script_cache_verify_magic_bytes_v1(format, hdr)
+    val full = file_read_bytes(path)
+    script_cache_verify_magic_bytes_v1(format, full)
+
+# ============================================================================
+# SDN Encoding/Parsing Helpers for runs.sdn and .meta.sdn
+# ============================================================================
+
+fn _sdn_quote(s: text) -> text:
+    val escaped_bs = s.replace("\\", "\\\\")
+    val escaped_q = escaped_bs.replace("\"", "\\\"")
+    "\"" + escaped_q + "\""
+
+fn _sdn_unquote(raw: text) -> text:
+    val t = raw.trim()
+    if t.byte_len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        val inner = t.substring(1, t.byte_len() - 1)
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    t
+
+fn _split_first_colon(line: text) -> (bool, text, text):
+    val idx = line.index_of(":") ?? -1
+    if idx <= 0:
+        return (false, "", "")
+    val k = line.substring(0, idx).trim()
+    val v = line.substring(idx + 1, line.byte_len()).trim()
+    (true, k, v)
+
+fn _parse_runs_sdn(content: text) -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    val lines = content.split("\n")
+    var in_runs = false
+    var li = 0
+    while li < lines.len():
+        val raw = lines.get(li) ?? ""
+        val trimmed = raw.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            val indented = raw.starts_with(" ") or raw.starts_with("\t")
+            if not indented:
+                in_runs = trimmed == "script_runs:"
+            elif in_runs:
+                val (ok, k, v) = _split_first_colon(trimmed)
+                if ok:
+                    val key_clean = _sdn_unquote(k)
+                    val count = v.to_i64() ?? 0
+                    if key_clean != "" and count > 0:
+                        out[key_clean] = count
+        li = li + 1
+    out
+
+fn _render_runs_sdn(counts: Dict<text, i64>) -> text:
+    var keys: [text] = []
+    for k in counts.keys():
+        keys.push(k)
+    keys.sort()
+    var lines: [text] = ["script_runs:"]
+    var i = 0
+    while i < keys.len():
+        val k = keys.get(i) ?? ""
+        val v = counts.get(k) ?? 0
+        lines.push("  " + _sdn_quote(k) + ": " + v.to_text())
+        i = i + 1
+    lines.join("\n") + "\n"
+
+pub fn script_cache_render_meta_sdn_v1(spec: ScriptCacheArtifactSpec, resolved_format: text) -> text:
+    """Render `.meta.sdn` sidecar text for a cache artifact."""
+    val lines: [text] = [
+        "script_cache_meta:",
+        "  schema_version: 1",
+        "  key: " + _sdn_quote(spec.key),
+        "  format: " + _sdn_quote(resolved_format),
+        "  target_kind: " + _sdn_quote(spec.target_kind),
+        "  source_sha256: " + _sdn_quote(spec.source_sha256),
+        "  dep_digest: " + _sdn_quote(spec.dep_digest),
+        "  target_triple: " + _sdn_quote(spec.target_triple),
+        "  abi_version: " + _sdn_quote(spec.abi_version),
+        "  published_at_us: " + time_now_unix_micros().to_text()
+    ]
+    lines.join("\n") + "\n"
+
+fn _parse_meta_sdn(content: text) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    val lines = content.split("\n")
+    var in_meta = false
+    var li = 0
+    while li < lines.len():
+        val raw = lines.get(li) ?? ""
+        val trimmed = raw.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            val indented = raw.starts_with(" ") or raw.starts_with("\t")
+            if not indented:
+                in_meta = trimmed == "script_cache_meta:"
+            elif in_meta:
+                val (ok, k, v) = _split_first_colon(trimmed)
+                if ok and k != "":
+                    out[k] = _sdn_unquote(v)
+        li = li + 1
+    out
+
+# ============================================================================
+# Run-Counter Tracking & Eligibility Gate
+# ============================================================================
+
+# @allow(primitive_api) reason: elapsed_ms is a millisecond timing input
+pub fn script_cache_record_run_v1(
+    policy: ScriptCachePolicy,
+    key: text,
+    target_kind: text,
+    elapsed_ms: i64
+) -> ScriptCacheRunDecision:
+    """Atomically increment run count in `<cache_dir>/runs.sdn` and evaluate bg eligibility."""
+    if key == "" or policy.cache_dir == "":
+        return ScriptCacheRunDecision(key: key, observed_runs: 0, eligible: false, reason: "invalid_spec")
+    val resolved = script_cache_resolve_format_v1(policy, target_kind, "")
+    if _is_hostile_dynlib_refused(target_kind, resolved):
+        return ScriptCacheRunDecision(
+            key: key, observed_runs: 0, eligible: false,
+            reason: "hostile_web_page_forbids_os_dynlib")
+
+    dir_create_all(policy.cache_dir)
+    val runs_path = script_cache_runs_path(policy.cache_dir)
+    val lock_handle = file_lock(runs_path + ".lock", 2)
+    var counts: Dict<text, i64> = {}
+    if file_exists(runs_path):
+        counts = _parse_runs_sdn(read_file_text(runs_path))
+    val prev = counts.get(key) ?? 0
+    val next_runs = prev + 1
+    counts[key] = next_runs
+    val ok_write = file_atomic_write(runs_path, _render_runs_sdn(counts))
+    if lock_handle >= 0:
+        file_unlock(lock_handle)
+    if not ok_write:
+        return ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: false, reason: "runs_write_failed")
+
+    if not policy.background:
+        return ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: false, reason: "background_disabled")
+    if target_kind == "trusted_library":
+        return ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: true, reason: "trusted_library")
+    if next_runs >= policy.leaf_script_bg_min_runs:
+        return ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: true, reason: "min_runs_reached")
+    if elapsed_ms >= 50:
+        return ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: true, reason: "elapsed_threshold_reached")
+    ScriptCacheRunDecision(key: key, observed_runs: next_runs, eligible: false, reason: "below_min_runs")
+
+# ============================================================================
+# Checked Lookup
+# ============================================================================
+
+pub fn script_cache_lookup_v1(policy: ScriptCachePolicy, spec: ScriptCacheArtifactSpec) -> ScriptCacheLookupResult:
+    """Verify artifact exists, passes magic header check, and matches .meta.sdn identity."""
+    val resolved = script_cache_resolve_format_v1(policy, spec.target_kind, spec.format)
+    val art_path = script_cache_artifact_path(policy, spec)
+    val meta_path = script_cache_meta_path(art_path)
+    if _is_hostile_dynlib_refused(spec.target_kind, resolved):
+        return ScriptCacheLookupResult(
+            hit: false, reason: "hostile_web_page_forbids_os_dynlib",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    if spec.key == "" or policy.cache_dir == "" or spec.source_sha256 == "" or spec.target_triple == "" or spec.abi_version == "":
+        return ScriptCacheLookupResult(
+            hit: false, reason: "invalid_spec",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    if not file_exists(art_path):
+        return ScriptCacheLookupResult(
+            hit: false, reason: "missing",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    if not script_cache_verify_magic_v1(resolved, art_path):
+        return ScriptCacheLookupResult(
+            hit: false, reason: "bad_magic",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    if not file_exists(meta_path):
+        return ScriptCacheLookupResult(
+            hit: false, reason: "missing_meta",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    val meta = _parse_meta_sdn(read_file_text(meta_path))
+    val m_key = meta.get("key") ?? ""
+    val m_fmt = meta.get("format") ?? ""
+    val m_sha = meta.get("source_sha256") ?? ""
+    val m_dep = meta.get("dep_digest") ?? ""
+    val m_triple = meta.get("target_triple") ?? ""
+    val m_abi = meta.get("abi_version") ?? ""
+    if (m_key != spec.key or m_fmt != resolved or m_sha != spec.source_sha256 or
+            m_dep != spec.dep_digest or m_triple != spec.target_triple or m_abi != spec.abi_version):
+        return ScriptCacheLookupResult(
+            hit: false, reason: "meta_mismatch",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    ScriptCacheLookupResult(
+        hit: true, reason: "ok",
+        artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+
+# ============================================================================
+# Single-Flight Inflight Locking & Worker Cap
+# ============================================================================
+
+fn _parse_lock_pid(content: text) -> i64:
+    val lines = content.split("\n")
+    var li = 0
+    while li < lines.len():
+        val line = (lines.get(li) ?? "").trim()
+        if line.starts_with("pid="):
+            return line.substring(4, line.byte_len()).trim().to_i64() ?? -1
+        li = li + 1
+    -1
+
+fn _is_lock_active(lock_path: text) -> bool:
+    if not file_exists(lock_path):
+        return false
+    val content = read_file_text(lock_path)
+    val pid = _parse_lock_pid(content)
+    pid > 0 and process_is_running(pid)
+
+fn _reclaim_if_stale_guarded(lock_path: text) -> bool:
+    val handle = file_lock(lock_path + ".break", 1)
+    if handle < 0:
+        return false
+    if not file_exists(lock_path):
+        file_unlock(handle)
+        return true
+    val judged = read_file_text(lock_path)
+    val pid = _parse_lock_pid(judged)
+    var freed = false
+    if (pid <= 0 or not process_is_running(pid)) and read_file_text(lock_path) == judged:
+        freed = file_delete(lock_path)
+    file_unlock(handle)
+    freed
+
+# @allow(primitive_api) reason: returns active inflight worker count after stale lock reclamation
+pub fn script_cache_active_inflight_count_v1(cache_dir: text) -> i64:
+    """Count active inflight locks under `<cache_dir>/inflight`, reclaiming dead-PID locks."""
+    val inflight_dir = cache_dir + "/inflight"
+    if not file_exists(inflight_dir):
+        return 0
+    val entries = dir_list(inflight_dir)
+    var active: i64 = 0
+    var i = 0
+    while i < entries.len():
+        val name = entries.get(i) ?? ""
+        if name.ends_with(".lock"):
+            val full = inflight_dir + "/" + name
+            if _is_lock_active(full):
+                active = active + 1
+            else:
+                _ = _reclaim_if_stale_guarded(full)
+        i = i + 1
+    active
+
+fn _try_acquire_inflight_lock(cache_dir: text, key: text) -> (bool, text, text):
+    val inflight_dir = cache_dir + "/inflight"
+    dir_create_all(inflight_dir)
+    val lock_path = script_cache_inflight_lock_path(cache_dir, key)
+    val payload = "pid=" + getpid().to_text() + "\nts=" + time_now_unix_micros().to_text() + "\n"
+    if file_create_exclusive(lock_path, payload):
+        return (true, "acquired", lock_path)
+    val handle = file_lock(lock_path + ".break", 1)
+    if handle < 0:
+        return (false, "already_inflight", lock_path)
+    var acquired = false
+    if not file_exists(lock_path):
+        acquired = file_create_exclusive(lock_path, payload)
+    else:
+        val judged = read_file_text(lock_path)
+        val pid = _parse_lock_pid(judged)
+        if (pid <= 0 or not process_is_running(pid)) and read_file_text(lock_path) == judged:
+            if file_delete(lock_path):
+                acquired = file_create_exclusive(lock_path, payload)
+    file_unlock(handle)
+    if acquired:
+        return (true, "acquired", lock_path)
+    (false, "already_inflight", lock_path)
+
+# ============================================================================
+# Atomic Publishing & Non-Blocking Background Dispatch
+# ============================================================================
+
+struct _DispatchTarget:
+    art_path: text
+    meta_path: text
+    lock_path: text
+    resolved: text
+
+fn _dispatch_target(policy: ScriptCachePolicy, spec: ScriptCacheArtifactSpec) -> _DispatchTarget:
+    val resolved = script_cache_resolve_format_v1(policy, spec.target_kind, spec.format)
+    val art_path = script_cache_artifact_path(policy, spec)
+    _DispatchTarget(
+        art_path: art_path,
+        meta_path: script_cache_meta_path(art_path),
+        lock_path: script_cache_inflight_lock_path(policy.cache_dir, spec.key),
+        resolved: resolved)
+
+fn _dispatch_result(status: text, reason: text, pid: i64, target: _DispatchTarget, runs: i64) -> ScriptCacheBgDispatchResult:
+    ScriptCacheBgDispatchResult(
+        status: status, reason: reason, pid: pid,
+        artifact_path: target.art_path, meta_path: target.meta_path, lock_path: target.lock_path,
+        resolved_format: target.resolved, observed_runs: runs)
+
+pub fn script_cache_publish_artifact_v1(
+    policy: ScriptCachePolicy,
+    spec: ScriptCacheArtifactSpec,
+    staged_bytes: [u8]
+) -> ScriptCacheBgDispatchResult:
+    """Validate magic on `staged_bytes`, write temp, publish .meta.sdn, then atomically rename."""
+    val t = _dispatch_target(policy, spec)
+    if _is_hostile_dynlib_refused(spec.target_kind, t.resolved):
+        return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
+    if spec.key == "" or policy.cache_dir == "":
+        return _dispatch_result("refused", "invalid_spec", 0, t, 0)
+    if not script_cache_verify_magic_bytes_v1(t.resolved, staged_bytes):
+        return _dispatch_result("invalid_artifact", "bad_magic", 0, t, 0)
+    dir_create_all(_parent_dir(t.art_path))
+    val tmp_path = t.art_path + ".tmp." + getpid().to_text()
+    if not file_atomic_write_bytes(tmp_path, staged_bytes):
+        file_delete(tmp_path)
+        return _dispatch_result("write_failed", "tmp_write_failed", 0, t, 0)
+    script_cache_promote_staged_v1(policy, spec, tmp_path, 0)
+
+# @allow(primitive_api) reason: compile_rc is the child process exit code gate (0 = success)
+pub fn script_cache_promote_staged_v1(
+    policy: ScriptCachePolicy,
+    spec: ScriptCacheArtifactSpec,
+    staged_tmp_path: text,
+    compile_rc: i64
+) -> ScriptCacheBgDispatchResult:
+    """Verify staged temp artifact and atomically publish .meta.sdn + final artifact only on rc=0."""
+    val t = _dispatch_target(policy, spec)
+    if _is_hostile_dynlib_refused(spec.target_kind, t.resolved):
+        file_delete(staged_tmp_path)
+        return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
+    if compile_rc != 0:
+        file_delete(staged_tmp_path)
+        file_delete(t.lock_path)
+        return _dispatch_result("compile_failed", "nonzero_exit_" + compile_rc.to_text(), 0, t, 0)
+    if not script_cache_verify_magic_v1(t.resolved, staged_tmp_path):
+        file_delete(staged_tmp_path)
+        file_delete(t.lock_path)
+        return _dispatch_result("invalid_artifact", "bad_magic", 0, t, 0)
+    dir_create_all(_parent_dir(t.art_path))
+    val meta_text = script_cache_render_meta_sdn_v1(spec, t.resolved)
+    if not file_atomic_write(t.meta_path, meta_text):
+        file_delete(staged_tmp_path)
+        file_delete(t.lock_path)
+        return _dispatch_result("write_failed", "meta_write_failed", 0, t, 0)
+    if not file_rename(staged_tmp_path, t.art_path):
+        file_delete(staged_tmp_path)
+        file_delete(t.meta_path)
+        file_delete(t.lock_path)
+        return _dispatch_result("write_failed", "rename_failed", 0, t, 0)
+    file_delete(t.lock_path)
+    _dispatch_result("published", "ok", 0, t, 0)
+
+fn _sh_quote(s: text) -> text:
+    "'" + s.replace("'", "'\"'\"'") + "'"
+
+fn _sh_magic_check_snippet(resolved_format: text) -> text:
+    if resolved_format == "dynlib":
+        return "MAGIC=$(dd if=\"$TMP_OUT\" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n\\r\\t'); " +
+            "case \"$MAGIC\" in " +
+            "7f454c46|cffaedfe|feedfacf|cafebabe|bebafeca|cefaedfe|feedface|4d5a*) ;; " +
+            "*) echo 'bad dynlib magic' >&2; exit 1 ;; esac"
+    if resolved_format == "lsm":
+        return "MAGIC=$(dd if=\"$TMP_OUT\" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n\\r\\t'); " +
+            "[ \"$MAGIC\" = \"4c534d46\" ]"
+    "MAGIC=$(dd if=\"$TMP_OUT\" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n\\r\\t'); " +
+        "[ \"$MAGIC\" = \"534d4600\" ]"
+
+fn _default_compile_cmd(source_path: text, resolved_format: text) -> text:
+    if resolved_format == "dynlib":
+        return "bin/simple native-build " + _sh_quote(source_path) + " --emit-shared -o \"$TMP_OUT\""
+    "bin/simple compile " + _sh_quote(source_path) + " -o \"$TMP_OUT\""
+
+pub fn script_cache_enqueue_bg_v1(
+    policy: ScriptCachePolicy,
+    spec: ScriptCacheArtifactSpec,
+    custom_build_cmd: text = ""
+) -> ScriptCacheBgDispatchResult:
+    """Gate, deduplicate, cap workers, and asynchronously dispatch background compilation."""
+    val t = _dispatch_target(policy, spec)
+    if _is_hostile_dynlib_refused(spec.target_kind, t.resolved):
+        return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
+    if spec.key == "" or policy.cache_dir == "":
+        return _dispatch_result("refused", "invalid_spec", 0, t, 0)
+    if not policy.background:
+        return _dispatch_result("background_disabled", "background_disabled", 0, t, 0)
+
+    if _is_lock_active(t.lock_path):
+        return _dispatch_result("already_inflight", "inflight_lock_active", 0, t, 0)
+
+    val existing = script_cache_lookup_v1(policy, spec)
+    if existing.hit:
+        return _dispatch_result("already_cached", "ok", 0, t, 0)
+
+    val run_decision = script_cache_record_run_v1(policy, spec.key, spec.target_kind, spec.elapsed_ms)
+    if not run_decision.eligible:
+        return _dispatch_result("below_threshold", run_decision.reason, 0, t, run_decision.observed_runs)
+
+    val active_workers = script_cache_active_inflight_count_v1(policy.cache_dir)
+    if policy.max_bg_workers <= 0 or active_workers >= policy.max_bg_workers:
+        return _dispatch_result("deferred_worker_cap", "max_bg_workers_reached", 0, t, run_decision.observed_runs)
+
+    val (locked, lock_reason, _) = _try_acquire_inflight_lock(policy.cache_dir, spec.key)
+    if not locked:
+        return _dispatch_result("already_inflight", lock_reason, 0, t, run_decision.observed_runs)
+
+    dir_create_all(_parent_dir(t.art_path))
+    val build_cmd = if custom_build_cmd != "":
+        custom_build_cmd.replace("{{out}}", "\"$TMP_OUT\"")
+    else:
+        _default_compile_cmd(spec.source_path, t.resolved)
+    val meta_text = script_cache_render_meta_sdn_v1(spec, t.resolved)
+    val magic_check = _sh_magic_check_snippet(t.resolved)
+
+    val shell_cmd = "LOCK_PATH=" + _sh_quote(t.lock_path) +
+        "; ART_PATH=" + _sh_quote(t.art_path) +
+        "; META_PATH=" + _sh_quote(t.meta_path) +
+        "; TMP_OUT=\"$ART_PATH.tmp.$$\"" +
+        "; META_TMP=\"$META_PATH.tmp.$$\"" +
+        "; SIMPLE_CACHE_OUT=\"$TMP_OUT\"; export SIMPLE_CACHE_OUT" +
+        "; trap 'rm -f \"$TMP_OUT\" \"$META_TMP\" \"$LOCK_PATH\"' EXIT" +
+        "; printf 'pid=%s\\nts=%s\\n' \"$$\" \"$(date +%s)000000\" > \"$LOCK_PATH.tmp.$$\" && mv -f \"$LOCK_PATH.tmp.$$\" \"$LOCK_PATH\"" +
+        "; (" + build_cmd + ") && " + magic_check +
+        " && printf '%s' " + _sh_quote(meta_text) + " > \"$META_TMP\" && mv -f \"$META_TMP\" \"$META_PATH\"" +
+        " && mv -f \"$TMP_OUT\" \"$ART_PATH\" && rm -f \"$LOCK_PATH\""
+
+    val pid = process_spawn_async("sh", ["-c", shell_cmd])
+    if pid <= 0:
+        file_delete(t.lock_path)
+        return _dispatch_result("spawn_failed", "process_spawn_async_failed", 0, t, run_decision.observed_runs)
+    _dispatch_result("dispatched", "spawned_pid:" + pid.to_text(), pid, t, run_decision.observed_runs)

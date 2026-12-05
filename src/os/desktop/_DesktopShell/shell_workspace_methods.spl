@@ -1,6 +1,42 @@
 #![allow(REQC004)]
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
+use common.window_protocol.geometry.{WindowId, Px}
+use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
+use os.userlib.ipc_protocol.{COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED}
+use os.userlib.syscall_raw.{syscall}
+use os.desktop.app_switcher.{AppCard}
+use os.desktop.notification_center.{Notification}
+
+extern fn unsafe_addr_of(ref: any) -> u64
+
+val _SHELL_SYS_IPC_SEND: u64 = 20u64
+val _SHELL_IPC_COPIED_SERVICE_TAG: u64 = 0xFFFFFFFFFFFFFFFFu64
+val _SHELL_MAX_OUTBOUND_TRACE: i64 = 256
+
+fn _shell_push_u32(buf: [u8], value: u32):
+    buf.push((value & 0xFFu32).to_u8())
+    buf.push(((value >> 8) & 0xFFu32).to_u8())
+    buf.push(((value >> 16) & 0xFFu32).to_u8())
+    buf.push(((value >> 24) & 0xFFu32).to_u8())
+
+fn _shell_push_i32(buf: [u8], value: i32):
+    _shell_push_u32(buf, value.to_u32())
+
+fn _shell_push_u64(buf: [u8], value: u64):
+    buf.push((value & 0xFFu64).to_u8())
+    buf.push(((value >> 8) & 0xFFu64).to_u8())
+    buf.push(((value >> 16) & 0xFFu64).to_u8())
+    buf.push(((value >> 24) & 0xFFu64).to_u8())
+    buf.push(((value >> 32) & 0xFFu64).to_u8())
+    buf.push(((value >> 40) & 0xFFu64).to_u8())
+    buf.push(((value >> 48) & 0xFFu64).to_u8())
+    buf.push(((value >> 56) & 0xFFu64).to_u8())
+
+fn _shell_ipc_send(dst_port: u64, src_port: u64, data: [u8]):
+    val data_ptr = unsafe_addr_of(data) + 16u64
+    val data_len = data.len().to_u64()
+    syscall(_SHELL_SYS_IPC_SEND, dst_port, src_port, data_ptr, data_len, _SHELL_IPC_COPIED_SERVICE_TAG)
 
 impl DesktopShell:
     me pin_app(app_id: text, display_name: text, icon: text) -> bool:
@@ -199,6 +235,7 @@ impl DesktopShell:
                 screen_w, TASKBAR_HEIGHT,
                 new_tree
             ).value
+        self._admit_wm_full_damage("taskbar-update")
 
     me set_clock(time_str: text):
         """Update the clock display."""
@@ -229,6 +266,7 @@ impl DesktopShell:
             tree
         ).value
         self.launcher_visible = true
+        self._admit_wm_full_damage("launcher-open")
 
     me close_launcher():
         """Close the app launcher window."""
@@ -237,6 +275,7 @@ impl DesktopShell:
         self.compositor.destroy_window(self.launcher_id)
         self.launcher_id = 0
         self.launcher_visible = false
+        self._admit_wm_full_damage("launcher-close")
 
     me launch_app(name: text):
         """Create a new window for an application.
@@ -440,17 +479,466 @@ impl DesktopShell:
                     self.terminate_selected_process()
                 elif action == "process_relaunch":
                     self.relaunch_selected_process(baremetal)
+                elif action == "app_switcher_next":
+                    val _unused = self.app_switcher_next()
+                elif action == "app_switcher_prev":
+                    val _unused = self.app_switcher_prev()
+                elif action == "app_switcher_commit":
+                    val _unused = self.commit_app_switcher_selection()
+                elif action == "notifications_toggle":
+                    self.toggle_notification_center()
                 return true
         false
+
+    fn _current_focused_window_id() -> u64:
+        val idx = self.compositor.focused_idx
+        if idx >= 0 and idx < self.compositor.surfaces.len():
+            return self.compositor.surfaces[idx].id.to_u64()
+        0u64
+
+    fn _resolve_owner_port(window_id: u64) -> u64:
+        if window_id == 0u64:
+            return 0u64
+        val wm_port = self.wm.find_owner(window_id)
+        if wm_port > 0u64:
+            return wm_port
+        self.compositor.window_owner_port(window_id)
+
+    fn _surface_size(window_id: u64) -> (i32, i32):
+        val idx = self.compositor.surface_index(window_id)
+        if idx >= 0:
+            val s = self.compositor.surfaces[idx]
+            return (s.width, s.height)
+        (0, 0)
+
+    me _record_outbound_wm_event(ev: ShellOutboundWmEvent):
+        if self.outbound_wm_events.len() >= _SHELL_MAX_OUTBOUND_TRACE:
+            var trimmed: [ShellOutboundWmEvent] = []
+            var i: i64 = 1
+            while i < self.outbound_wm_events.len():
+                trimmed.push(self.outbound_wm_events[i])
+                i = i + 1
+            self.outbound_wm_events = trimmed
+        self.outbound_wm_events.push(ev)
+
+    me clear_outbound_wm_events():
+        self.outbound_wm_events = []
+
+    fn get_outbound_wm_events() -> [ShellOutboundWmEvent]:
+        self.outbound_wm_events
+
+    me _ensure_wm_damage_revision():
+        if self.wm.scene_revision == 0u64:
+            val _rev = self.wm.next_scene_revision()
+
+    me _admit_wm_window_damage(first_window_id: u64, second_window_id: u64, reason: text) -> bool:
+        self._ensure_wm_damage_revision()
+        self.wm.admit_window_damage(first_window_id, second_window_id, reason)
+
+    me _admit_wm_full_damage(reason: text) -> bool:
+        self._ensure_wm_damage_revision()
+        self.wm.admit_full_damage(reason)
+
+    me _emit_close_request_for_port(window_id: u64, owner_port: u64):
+        if window_id == 0u64 or owner_port == 0u64:
+            return
+        self._record_outbound_wm_event(ShellOutboundWmEvent(
+            method: COMP_CLOSE_REQUEST,
+            window_id: window_id,
+            owner_port: owner_port,
+            focused: false,
+            width: 0,
+            height: 0
+        ))
+        if self.wm.initialized:
+            if self.wm.find_owner(window_id) == owner_port:
+                self.wm.send_close_request(window_id)
+            else:
+                var buf: [u8] = []
+                _shell_push_u32(buf, COMP_CLOSE_REQUEST)
+                _shell_push_u64(buf, window_id)
+                _shell_ipc_send(owner_port, self.wm.port_id, buf)
+
+    me _emit_focus_changed_for_port(window_id: u64, owner_port: u64, focused: bool):
+        if window_id == 0u64 or owner_port == 0u64:
+            return
+        self._record_outbound_wm_event(ShellOutboundWmEvent(
+            method: COMP_FOCUS_CHANGED,
+            window_id: window_id,
+            owner_port: owner_port,
+            focused: focused,
+            width: 0,
+            height: 0
+        ))
+        if self.wm.initialized:
+            if self.wm.find_owner(window_id) == owner_port:
+                self.wm.send_focus_changed(window_id, focused)
+            else:
+                var buf: [u8] = []
+                _shell_push_u32(buf, COMP_FOCUS_CHANGED)
+                _shell_push_u64(buf, window_id)
+                buf.push(if focused: 1u8 else: 0u8)
+                _shell_ipc_send(owner_port, self.wm.port_id, buf)
+
+    me _emit_resize_event_for_port(window_id: u64, owner_port: u64, width: i32, height: i32):
+        if window_id == 0u64 or owner_port == 0u64:
+            return
+        self._record_outbound_wm_event(ShellOutboundWmEvent(
+            method: COMP_RESIZE_EVENT,
+            window_id: window_id,
+            owner_port: owner_port,
+            focused: false,
+            width: width,
+            height: height
+        ))
+        if self.wm.initialized:
+            var buf: [u8] = []
+            _shell_push_u32(buf, COMP_RESIZE_EVENT)
+            _shell_push_u64(buf, window_id)
+            _shell_push_i32(buf, width)
+            _shell_push_i32(buf, height)
+            _shell_ipc_send(owner_port, self.wm.port_id, buf)
+
+    me _emit_resize_event(window_id: u64, width: i32, height: i32):
+        val owner_port = self._resolve_owner_port(window_id)
+        if owner_port > 0u64:
+            self._emit_resize_event_for_port(window_id, owner_port, width, height)
+
+    me _notify_focus_transition(prev_wid: u64, prev_owner_port: u64, new_wid: u64):
+        if prev_wid == new_wid:
+            if new_wid > 0u64:
+                val _ok = self.wm.commit_focus(new_wid)
+            return
+        if prev_wid > 0u64:
+            val eff_prev_port = if prev_owner_port > 0u64: prev_owner_port else: self._resolve_owner_port(prev_wid)
+            if eff_prev_port > 0u64:
+                self._emit_focus_changed_for_port(prev_wid, eff_prev_port, false)
+        if new_wid > 0u64:
+            val _committed = self.wm.commit_focus(new_wid)
+            val new_port = self._resolve_owner_port(new_wid)
+            if new_port > 0u64:
+                self._emit_focus_changed_for_port(new_wid, new_port, true)
+        self.last_focused_window_id = new_wid
+
+    me _snapshot_tracked_surfaces():
+        var ids: [u64] = []
+        var ports: [u64] = []
+        var pids: [u64] = []
+        var widths: [i32] = []
+        var heights: [i32] = []
+        for s in self.compositor.surfaces:
+            val wid = s.id.to_u64()
+            ids.push(wid)
+            val wm_port = self.wm.find_owner(wid)
+            ports.push(if wm_port > 0u64: wm_port else: s.owner_port)
+            val wm_pid = self.wm.window_owner_process_id(wid)
+            val s_pid = if s.process_id > 0: s.process_id.to_u64() else: 0u64
+            pids.push(if wm_pid > 0u64: wm_pid else: s_pid)
+            widths.push(s.width)
+            heights.push(s.height)
+        self.tracked_window_ids = ids
+        self.tracked_owner_ports = ports
+        self.tracked_process_ids = pids
+        self.tracked_widths = widths
+        self.tracked_heights = heights
+        self.last_focused_window_id = self._current_focused_window_id()
+
+    me _sync_compositor_transitions():
+        var i: i64 = 0
+        while i < self.tracked_window_ids.len():
+            val old_wid = self.tracked_window_ids[i]
+            val old_port = self.tracked_owner_ports[i]
+            val old_pid = self.tracked_process_ids[i]
+            val cur_idx = self.compositor.surface_index(old_wid)
+            if cur_idx < 0:
+                if old_port > 0u64:
+                    self._emit_close_request_for_port(old_wid, old_port)
+                self.wm.remove_owner(old_wid)
+                if old_pid > 0u64:
+                    launcher_note_window_closed(old_pid)
+                val _d = self._admit_wm_window_damage(old_wid, 0u64, "window-close")
+            else:
+                val s = self.compositor.surfaces[cur_idx]
+                if s.width != self.tracked_widths[i] or s.height != self.tracked_heights[i]:
+                    val eff_port = if old_port > 0u64: old_port else: self._resolve_owner_port(old_wid)
+                    if eff_port > 0u64:
+                        self._emit_resize_event_for_port(old_wid, eff_port, s.width, s.height)
+                    val _d = self._admit_wm_window_damage(old_wid, 0u64, "window-resize")
+            i = i + 1
+        val new_focused_wid = self._current_focused_window_id()
+        val prev_focused_wid = self.last_focused_window_id
+        if new_focused_wid != prev_focused_wid:
+            var prev_port: u64 = 0u64
+            var k: i64 = 0
+            while k < self.tracked_window_ids.len():
+                if self.tracked_window_ids[k] == prev_focused_wid:
+                    prev_port = self.tracked_owner_ports[k]
+                k = k + 1
+            self._notify_focus_transition(prev_focused_wid, prev_port, new_focused_wid)
+            val _d = self._admit_wm_window_damage(prev_focused_wid, new_focused_wid, "focus-change")
+        self._snapshot_tracked_surfaces()
+
+    me _focus_or_restore_window(window_id: u64) -> bool:
+        val idx = self.compositor.surface_index(window_id)
+        if idx < 0:
+            return false
+        val prev_wid = self._current_focused_window_id()
+        val prev_port = self._resolve_owner_port(prev_wid)
+        val was_minimized = not self.compositor.surfaces[idx].visible
+        val old_w = self.compositor.surfaces[idx].width
+        val old_h = self.compositor.surfaces[idx].height
+        var next_compositor = self.compositor
+        if was_minimized:
+            next_compositor.restore_window(window_id)
+        else:
+            next_compositor.focus_window(window_id.to_i32())
+        self.compositor = next_compositor
+        val (new_w, new_h) = self._surface_size(window_id)
+        if was_minimized and (new_w != old_w or new_h != old_h):
+            self._emit_resize_event(window_id, new_w, new_h)
+        self._notify_focus_transition(prev_wid, prev_port, window_id)
+        val _d = self._admit_wm_window_damage(prev_wid, window_id, if was_minimized: "window-restore-focus" else: "window-focus")
+        self._snapshot_tracked_surfaces()
+        true
+
+    me focus_window(window_id: u64) -> bool:
+        self._focus_or_restore_window(window_id)
+
+    me resize_window(window_id: u64, width: i32, height: i32) -> bool:
+        val idx = self.compositor.surface_index(window_id)
+        if idx < 0:
+            return false
+        val old_w = self.compositor.surfaces[idx].width
+        val old_h = self.compositor.surfaces[idx].height
+        var next_compositor = self.compositor
+        next_compositor.resize_window(window_id, width, height)
+        self.compositor = next_compositor
+        val (new_w, new_h) = self._surface_size(window_id)
+        if new_w != old_w or new_h != old_h:
+            self._emit_resize_event(window_id, new_w, new_h)
+            val _d = self._admit_wm_window_damage(window_id, 0u64, "window-resize")
+        self._snapshot_tracked_surfaces()
+        true
+
+    me maximize_window(window_id: u64) -> bool:
+        val idx = self.compositor.surface_index(window_id)
+        if idx < 0:
+            return false
+        val prev_wid = self._current_focused_window_id()
+        val prev_port = self._resolve_owner_port(prev_wid)
+        val old_w = self.compositor.surfaces[idx].width
+        val old_h = self.compositor.surfaces[idx].height
+        var next_compositor = self.compositor
+        next_compositor.maximize_window(window_id)
+        self.compositor = next_compositor
+        val (new_w, new_h) = self._surface_size(window_id)
+        self._notify_focus_transition(prev_wid, prev_port, window_id)
+        if new_w != old_w or new_h != old_h:
+            self._emit_resize_event(window_id, new_w, new_h)
+        val _d = self._admit_wm_window_damage(window_id, 0u64, "window-maximize")
+        self._snapshot_tracked_surfaces()
+        true
+
+    me restore_window(window_id: u64) -> bool:
+        val idx = self.compositor.surface_index(window_id)
+        if idx < 0:
+            return false
+        val prev_wid = self._current_focused_window_id()
+        val prev_port = self._resolve_owner_port(prev_wid)
+        val old_w = self.compositor.surfaces[idx].width
+        val old_h = self.compositor.surfaces[idx].height
+        var next_compositor = self.compositor
+        next_compositor.restore_window(window_id)
+        self.compositor = next_compositor
+        val (new_w, new_h) = self._surface_size(window_id)
+        self._notify_focus_transition(prev_wid, prev_port, window_id)
+        if new_w != old_w or new_h != old_h:
+            self._emit_resize_event(window_id, new_w, new_h)
+        val _d = self._admit_wm_window_damage(window_id, 0u64, "window-restore")
+        self._snapshot_tracked_surfaces()
+        true
+
+    me destroy_window(window_id: u64) -> bool:
+        val idx = self.compositor.surface_index(window_id)
+        if idx < 0:
+            return false
+        val prev_wid = self._current_focused_window_id()
+        val owner_port = self._resolve_owner_port(window_id)
+        var process_id = self.wm.window_owner_process_id(window_id)
+        if process_id == 0u64 and self.compositor.surfaces[idx].process_id > 0:
+            process_id = self.compositor.surfaces[idx].process_id.to_u64()
+        if owner_port > 0u64:
+            self._emit_close_request_for_port(window_id, owner_port)
+        var next_compositor = self.compositor
+        next_compositor.destroy_window(window_id.to_i32())
+        self.compositor = next_compositor
+        self._evict_baremetal_web_cache(window_id.to_i64())
+        self.wm.remove_owner(window_id)
+        if process_id > 0u64:
+            launcher_note_window_closed(process_id)
+        val new_focused_wid = self._current_focused_window_id()
+        if prev_wid == window_id:
+            self._notify_focus_transition(window_id, owner_port, new_focused_wid)
+        val _d = self._admit_wm_window_damage(window_id, new_focused_wid, "window-close")
+        self._snapshot_tracked_surfaces()
+        true
+
+    me close_focused_window() -> bool:
+        val focused_wid = self._current_focused_window_id()
+        if focused_wid == 0u64:
+            return false
+        self.destroy_window(focused_wid)
+
+    me show_app_switcher() -> bool:
+        var window_ids: [WindowId] = []
+        var titles: [text] = []
+        var scan = self.compositor.surfaces.len() - 1
+        while scan >= 0:
+            val s = self.compositor.surfaces[scan]
+            val wid_u64 = s.id.to_u64()
+            if wid_u64 != self.taskbar_id and wid_u64 != self.launcher_id:
+                window_ids.push(WindowId(value: wid_u64))
+                titles.push(s.title)
+            scan = scan - 1
+        if window_ids.len() == 0:
+            self.app_switcher.hide()
+            return false
+        self.app_switcher.show(window_ids, titles)
+        val _d = self._admit_wm_full_damage("app-switcher-show")
+        true
+
+    me app_switcher_next() -> WindowId?:
+        if not self.app_switcher.is_visible():
+            if not self.show_app_switcher():
+                return None
+            if self.app_switcher.cards.len() > 1:
+                self.app_switcher.select_next()
+        else:
+            self.app_switcher.select_next()
+        val _d = self._admit_wm_full_damage("app-switcher-next")
+        self.app_switcher.get_selected_window_id()
+
+    me app_switcher_prev() -> WindowId?:
+        if not self.app_switcher.is_visible():
+            if not self.show_app_switcher():
+                return None
+        self.app_switcher.select_prev()
+        val _d = self._admit_wm_full_damage("app-switcher-prev")
+        self.app_switcher.get_selected_window_id()
+
+    me commit_app_switcher_selection() -> u64:
+        val selected = self.app_switcher.get_selected_window_id()
+        self.app_switcher.hide()
+        val _d = self._admit_wm_full_damage("app-switcher-commit")
+        if val Some(wid) = selected:
+            val _ok = self._focus_or_restore_window(wid.value)
+            return wid.value
+        0u64
+
+    me cancel_app_switcher():
+        self.app_switcher.hide()
+        val _d = self._admit_wm_full_damage("app-switcher-cancel")
+
+    fn app_switcher_is_visible() -> bool:
+        self.app_switcher.is_visible()
+
+    fn app_switcher_selected_index() -> i64:
+        self.app_switcher.selected_index
+
+    fn app_switcher_overlay_cards() -> [AppCard]:
+        self.app_switcher.cards
+
+    me push_notification(title: text, body: text, app_name: text) -> i64:
+        self.notification_center.push(title, body, app_name)
+        val _d = self._admit_wm_full_damage("notification-push")
+        self.notification_center.next_id - 1
+
+    me dismiss_notification(notification_id: i64):
+        self.notification_center.dismiss(notification_id)
+        val _d = self._admit_wm_full_damage("notification-dismiss")
+
+    me clear_notifications():
+        self.notification_center.clear_all()
+        val _d = self._admit_wm_full_damage("notification-clear")
+
+    me show_notification_center():
+        self.notification_center.show()
+        val _d = self._admit_wm_full_damage("notification-show")
+
+    me hide_notification_center():
+        self.notification_center.hide()
+        val _d = self._admit_wm_full_damage("notification-hide")
+
+    me toggle_notification_center():
+        self.notification_center.toggle()
+        val _d = self._admit_wm_full_damage("notification-toggle")
+
+    fn notification_unread_count() -> i64:
+        self.notification_center.unread_count()
+
+    fn notification_center_visible() -> bool:
+        self.notification_center.is_visible()
+
+    fn visible_notifications() -> [Notification]:
+        self.notification_center.get_visible_notifications()
+
+    fn _find_target_window_id(target: text) -> u64:
+        if target == "":
+            return 0u64
+        var scan = self.compositor.surfaces.len() - 1
+        while scan >= 0:
+            val s = self.compositor.surfaces[scan]
+            val wid_u64 = s.id.to_u64()
+            if wid_u64 != self.taskbar_id and wid_u64 != self.launcher_id:
+                if "{s.id}" == target:
+                    return wid_u64
+            scan = scan - 1
+        scan = self.compositor.surfaces.len() - 1
+        while scan >= 0:
+            val s = self.compositor.surfaces[scan]
+            val wid_u64 = s.id.to_u64()
+            if wid_u64 != self.taskbar_id and wid_u64 != self.launcher_id:
+                if s.title == target or s.app_id == target:
+                    return wid_u64
+            scan = scan - 1
+        0u64
 
     me handle_taskbar_action(action: text):
         """Handle actions from the taskbar UI."""
         if action == "launcher":
             self.toggle_launcher()
+        elif action == "notifications" or action == "toggle_notifications":
+            self.toggle_notification_center()
+        elif action == "app_switcher_next":
+            val _unused = self.app_switcher_next()
+        elif action == "app_switcher_prev":
+            val _unused = self.app_switcher_prev()
+        elif action == "app_switcher_commit":
+            val _unused = self.commit_app_switcher_selection()
+        elif action == "app_switcher_cancel":
+            self.cancel_app_switcher()
         elif action.starts_with("focus_win_"):
-            # Native build cannot reliably infer surface element types here.
-            # Process-owned focus is handled through focus_selected_process().
-            return
+            val target = action.slice(10, action.len())
+            val wid = self._find_target_window_id(target)
+            if wid > 0u64:
+                val _ok = self._focus_or_restore_window(wid)
+        elif action.starts_with("focus:"):
+            val target = action.slice(6, action.len())
+            val wid = self._find_target_window_id(target)
+            if wid > 0u64:
+                val _ok = self._focus_or_restore_window(wid)
+        elif action.starts_with("launch:") or action.starts_with("launch_"):
+            val target = action.slice(7, action.len())
+            val existing_wid = self._find_target_window_id(target)
+            if existing_wid > 0u64:
+                val _ok = self._focus_or_restore_window(existing_wid)
+            else:
+                val display_name = self.pinned_display_name(target)
+                val target_name = if display_name != "": display_name else: target
+                if val Some(_session) = self.taskbar_session:
+                    self.launch_app(target_name)
+                else:
+                    self.launch_app_baremetal(target_name)
 
     me apply_wm_action(action: WmAction):
         """Apply a WmAction to the shell's compositor.
@@ -478,6 +966,8 @@ impl DesktopShell:
             return
         match action.kind:
             "create_window":
+                val prev_wid = self._current_focused_window_id()
+                val prev_port = self._resolve_owner_port(prev_wid)
                 var app_id = action.app_id
                 if action.process_id > 0:
                     val launcher_app_id = launcher_get_process_app_id_for_pid(action.process_id)
@@ -507,6 +997,13 @@ impl DesktopShell:
                     if action.title == "Simple Browser":
                         log_info("[desktop] " + "[shell] create_window:reply pid={action.process_id} wid={wid.value} dst_port={action.src_port}")
                     self.wm.send_create_reply(action.src_port, wid)
+                val new_wid = self._current_focused_window_id()
+                if new_wid != prev_wid and prev_wid > 0u64:
+                    self._notify_focus_transition(prev_wid, prev_port, new_wid)
+                else:
+                    self.last_focused_window_id = new_wid
+                val _d = self._admit_wm_window_damage(wid.value, 0u64, "create-window")
+                self._snapshot_tracked_surfaces()
                 log_info("[desktop] " + "[shell] Created window {wid} for port {action.src_port}: '{action.title}'")
             "create_web_window":
                 # Wave 3 apply-side: treat a web-window exactly like a
@@ -514,6 +1011,8 @@ impl DesktopShell:
                 # painted by render_into on the next repaint in a Wave 7
                 # follow-up. Landing the branch now closes the IPC contract
                 # end-to-end so COMP_CREATE_WEB_WINDOW doesn't drop silently.
+                val prev_wid = self._current_focused_window_id()
+                val prev_port = self._resolve_owner_port(prev_wid)
                 var web_app_id = action.app_id
                 if action.process_id > 0:
                     val l_app_id = launcher_get_process_app_id_for_pid(action.process_id)
@@ -533,12 +1032,22 @@ impl DesktopShell:
                     launcher_note_window_opened(action.process_id)
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_create_reply(action.src_port, web_wid)
+                val new_wid = self._current_focused_window_id()
+                if new_wid != prev_wid and prev_wid > 0u64:
+                    self._notify_focus_transition(prev_wid, prev_port, new_wid)
+                else:
+                    self.last_focused_window_id = new_wid
+                val _d = self._admit_wm_window_damage(web_wid.value, 0u64, "create-web-window")
+                self._snapshot_tracked_surfaces()
                 log_info("[desktop] " + "[shell] Created web window {web_wid} for port {action.src_port}: url='{action.content}'")
             "destroy_window":
                 val process_id = self.wm.window_owner_process_id(action.window_id)
+                val owner_port = self._resolve_owner_port(action.window_id)
                 val closed_had_focus = (
                     self.wm.focused_window() == action.window_id
                 )
+                if owner_port > 0u64:
+                    self._emit_close_request_for_port(action.window_id, owner_port)
                 val destroy_result = apply_wm_action_to_compositor(
                     self.compositor, action
                 )
@@ -563,54 +1072,87 @@ impl DesktopShell:
                 # owner it now has keyboard focus; otherwise it keeps an idle
                 # client-side focus state even though input is routed to it.
                 if closed_had_focus:
+                    if owner_port > 0u64:
+                        self._emit_focus_changed_for_port(action.window_id, owner_port, false)
                     val fallback_window_id = self.wm.focused_window()
                     if fallback_window_id > 0u64:
-                        self.wm.send_focus_changed(fallback_window_id, true)
+                        val fb_port = self._resolve_owner_port(fallback_window_id)
+                        if fb_port > 0u64:
+                            self._emit_focus_changed_for_port(fallback_window_id, fb_port, true)
+                        self.last_focused_window_id = fallback_window_id
+                    else:
+                        self.last_focused_window_id = 0u64
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "destroy-window")
+                self._snapshot_tracked_surfaces()
                 log_info("[desktop] " + "[shell] Destroyed window {action.window_id}")
             "focus":
+                val prev_wid = self._current_focused_window_id()
+                val prev_port = self._resolve_owner_port(prev_wid)
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
-                if self.wm.initialized and self.wm.commit_focus(action.window_id):
-                    self.wm.send_focus_changed(action.window_id, true)
+                self._notify_focus_transition(prev_wid, prev_port, action.window_id)
+                val _d = self._admit_wm_window_damage(prev_wid, action.window_id, "focus")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "resize":
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "resize")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "move":
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "move")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "set_title":
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "set-title")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "minimize":
+                val min_port = self._resolve_owner_port(action.window_id)
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
-                val f_idx = self.compositor.focused_idx
-                if (f_idx >= 0 and f_idx < self.compositor.surfaces.len() and
-                    self.wm.initialized):
-                    val next_wid = self.compositor.surfaces[f_idx].id.to_u64()
-                    if self.wm.commit_focus(next_wid):
-                        self.wm.send_focus_changed(next_wid, true)
+                val next_wid = self._current_focused_window_id()
+                self._notify_focus_transition(action.window_id, min_port, next_wid)
+                val _d = self._admit_wm_window_damage(action.window_id, next_wid, "minimize")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "maximize":
+                val prev_wid = self._current_focused_window_id()
+                val prev_port = self._resolve_owner_port(prev_wid)
+                val (old_w, old_h) = self._surface_size(action.window_id)
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
-                if self.wm.initialized and self.wm.commit_focus(action.window_id):
-                    self.wm.send_focus_changed(action.window_id, true)
+                val (new_w, new_h) = self._surface_size(action.window_id)
+                self._notify_focus_transition(prev_wid, prev_port, action.window_id)
+                if new_w != old_w or new_h != old_h:
+                    self._emit_resize_event(action.window_id, new_w, new_h)
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "maximize")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "restore":
+                val prev_wid = self._current_focused_window_id()
+                val prev_port = self._resolve_owner_port(prev_wid)
+                val (old_w, old_h) = self._surface_size(action.window_id)
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
-                if self.wm.initialized and self.wm.commit_focus(action.window_id):
-                    self.wm.send_focus_changed(action.window_id, true)
+                val (new_w, new_h) = self._surface_size(action.window_id)
+                self._notify_focus_transition(prev_wid, prev_port, action.window_id)
+                if new_w != old_w or new_h != old_h:
+                    self._emit_resize_event(action.window_id, new_w, new_h)
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "restore")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
             "update_tree":
                 self.compositor = apply_wm_action_to_compositor(self.compositor, action).compositor
+                val _d = self._admit_wm_window_damage(action.window_id, 0u64, "update-tree")
+                self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
                 log_info("[desktop] " + "[shell] Applied tree update for window {action.window_id}")

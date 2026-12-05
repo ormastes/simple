@@ -160,6 +160,9 @@ pub extern "C" fn rt_object_free(object: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeObject>(object, HeapObjectType::Object) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size =
             std::mem::size_of::<RuntimeObject>() + (*ptr).field_count as usize * std::mem::size_of::<RuntimeValue>();
@@ -235,6 +238,9 @@ pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size =
             std::mem::size_of::<RuntimeClosure>() + (*ptr).capture_count as usize * std::mem::size_of::<RuntimeValue>();
@@ -517,6 +523,59 @@ pub extern "C" fn rt_enum_register_name(enum_id: u32, discriminant: u32, name_pt
 /// Allocate a new enum value
 #[no_mangle]
 pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {
+    enum_new_with_flags(enum_id, discriminant, payload, 0)
+}
+
+/// Enum header flag (`HeapHeader.reserved`, per object type like the string
+/// flags): the value is a variant NAMED `None` of an enum other than the
+/// builtin Option. Written before the value is published, never after. The
+/// bit is disjoint from the string flags (`RT_STRING_FLAG_*`, bits 0-1), whose
+/// writers take any heap header.
+pub const RT_ENUM_FLAG_NONE_VARIANT: u16 = 1 << 15;
+
+/// `rt_enum_new` for a variant named `None` of a user enum. A bare `None` /
+/// `nil` arm over an untyped subject matches such a value by name (the
+/// interpreter rule); stamping the object lets `rt_is_none_variant` answer
+/// without knowing the enum.
+/// seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27
+#[no_mangle]
+pub extern "C" fn rt_enum_new_none(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {
+    enum_new_with_flags(enum_id, discriminant, payload, RT_ENUM_FLAG_NONE_VARIANT)
+}
+
+/// Free the box of an enum value the compiler proved the caller drops (a
+/// `Result`/`Option` a call returned). Twin of `rt_enum_release_fresh` in
+/// src/runtime/runtime_native.c, with the same fail-closed contract: returns
+/// 0 and frees nothing for an unregistered value (also a double release), a
+/// unit payload (the C runtime shares those as singletons), or while a
+/// transient scope or session heap that may own the box is live. Otherwise
+/// unregisters and frees the box, never its payload, and returns 1.
+/// Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+#[no_mangle]
+pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return 0;
+    };
+    let payload = unsafe { (*ptr).payload };
+    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+        return 0;
+    }
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return 0;
+    }
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeEnum>(), 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
+/// `rt_enum_new` with the header flags of the enum being copied.
+#[inline]
+pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: RuntimeValue, flags: u16) -> RuntimeValue {
     let size = std::mem::size_of::<RuntimeEnum>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
@@ -527,6 +586,7 @@ pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeV
         }
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Enum, size as u32);
+        (*ptr).header.reserved = flags;
         (*ptr).enum_id = enum_id;
         (*ptr).discriminant = discriminant;
         (*ptr).payload = payload;
@@ -585,6 +645,88 @@ pub extern "C" fn rt_unwrap_or_self(value: RuntimeValue) -> RuntimeValue {
         // Not an enum — return the value itself (could be a raw string, int, etc.)
         // (see below for the sibling `rt_unwrap_or_trap` used by `.unwrap()`)
         value
+    }
+}
+
+/// Exact IEEE-754 bits of the payload of a PRESENT typed float optional
+/// (`f64?` / `f32?` / `Option<f64>`), in one enum lookup.
+///
+/// The canonical Option enum holds either the RAW bits of the float (an
+/// explicit `Some(x)` of a typed float) or a tagged heap-boxed float (generic
+/// / untyped producers such as `[f64].at`, `fn pick<T>`); any other word is
+/// the flat tagged float form. A payload is read as a boxed float only when it
+/// is a registered `HeapFloat` (membership is checked before any dereference),
+/// so raw bits that alias a live boxed-float address are the one residual
+/// misread. Twin of `rt_option_float_bits` in src/runtime/runtime_native.c.
+/// seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
+#[no_mangle]
+pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
+        if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            let payload = unsafe { (*p).payload };
+            if let Some(f) = payload.as_heap_float_ptr() {
+                return unsafe { (*f).value }.to_bits() as i64;
+            }
+            return payload.to_raw() as i64;
+        }
+    }
+    value.as_float().to_bits() as i64
+}
+
+/// Tag of the inline (tag, bits) layout of a typed `f64?` for the one-word
+/// form `value`: `0` nil, `4` the `Option::None` enum, `1` `Some` holding the
+/// raw IEEE bits, `3` `Some` holding a boxed float, `2` any other word (the
+/// flat tagged float). Presence is `(tag & 3) != 0`; the sub-kind lets
+/// `rt_option_float_pack` rebuild the same one-word form. Never allocates.
+/// Twin of `rt_option_float_tag` in src/runtime/runtime_native.c.
+/// seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+#[no_mangle]
+pub extern "C" fn rt_option_float_tag(value: RuntimeValue) -> i64 {
+    if value.is_nil() {
+        return 0;
+    }
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
+        if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            if rt_is_none(value) {
+                return 4;
+            }
+            return if unsafe { (*p).payload }.as_heap_float_ptr().is_some() {
+                3
+            } else {
+                1
+            };
+        }
+    }
+    2
+}
+
+/// One-word form of an inline typed `f64?` (`tag` as `rt_option_float_tag`,
+/// `value` the exact payload): the box built where the pair escapes to a
+/// consumer that only knows the one-word form. `cached` is the word already
+/// built for this value (0 = none) and is returned as is, so a value is boxed
+/// once per assignment, not once per escaping read. Twin of `rt_option_float_pack`
+/// in src/runtime/runtime_native.c.
+/// seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+#[no_mangle]
+pub extern "C" fn rt_option_float_pack(cached: RuntimeValue, tag: i64, value: f64) -> RuntimeValue {
+    if cached.to_raw() != 0 {
+        return cached;
+    }
+    if tag & 8 != 0 {
+        // Erased payload form: what an `any` consumer of the payload decodes.
+        return if tag & 3 != 0 {
+            RuntimeValue::from_float(value)
+        } else {
+            RuntimeValue::NIL
+        };
+    }
+    let some = hash_variant_discriminant("Some");
+    match tag {
+        1 => rt_enum_new(OPTION_ENUM_ID, some, RuntimeValue::from_raw(value.to_bits())),
+        2 => RuntimeValue::from_float(value),
+        3 => rt_enum_new(OPTION_ENUM_ID, some, RuntimeValue::from_float(value)),
+        4 => rt_enum_new(OPTION_ENUM_ID, hash_variant_discriminant("None"), RuntimeValue::NIL),
+        _ => RuntimeValue::NIL,
     }
 }
 
@@ -670,6 +812,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
     // "called unwrap on None" for a runtime flat-nil receiver.
     if value.is_nil() {
         eprintln!("error: called unwrap on None");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
     let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
@@ -685,6 +828,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
         }
         if discriminant == hash_variant_discriminant("None") {
             eprintln!("error: called unwrap on None");
+            crate::sandbox_exit::before_fatal();
             std::process::abort();
         }
         return value;
@@ -696,6 +840,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
         }
         if discriminant == hash_variant_discriminant("Err") {
             eprintln!("error: called unwrap on Err");
+            crate::sandbox_exit::before_fatal();
             std::process::abort();
         }
     }
@@ -775,6 +920,7 @@ pub extern "C" fn rt_expect_or_trap(value: RuntimeValue, msg: RuntimeValue) -> R
             String::from_utf8_lossy(bytes).into_owned()
         };
         eprintln!("{message}");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     };
 
@@ -882,6 +1028,23 @@ pub extern "C" fn rt_is_none(value: RuntimeValue) -> bool {
         (*p).enum_id == OPTION_ENUM_ID
             && ((*p).discriminant == 1
                 || (*p).discriminant == *NONE_DISC.get_or_init(|| hash_variant_discriminant("None")))
+    })
+}
+
+/// `rt_is_none`, or a user enum variant named `None` (`rt_enum_new_none`): the
+/// test of a bare `None` / `nil` arm over an untyped subject. `rt_is_none`
+/// itself must keep ignoring the flag: a typed `Q?` holding `Q.None` is present.
+#[no_mangle]
+pub extern "C" fn rt_is_none_variant(value: RuntimeValue) -> bool {
+    if value.is_nil() {
+        return true;
+    }
+    static NONE_DISC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).is_some_and(|p| unsafe {
+        (*p).header.reserved & RT_ENUM_FLAG_NONE_VARIANT != 0
+            || ((*p).enum_id == OPTION_ENUM_ID
+                && ((*p).discriminant == 1
+                    || (*p).discriminant == *NONE_DISC.get_or_init(|| hash_variant_discriminant("None"))))
     })
 }
 
@@ -1071,6 +1234,9 @@ pub extern "C" fn rt_unique_free(unique: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeUnique>(unique, HeapObjectType::Unique) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         // Unregister from GC roots if it was registered
         if (*ptr).needs_trace != 0 {
@@ -1189,6 +1355,9 @@ pub extern "C" fn rt_shared_release(shared: RuntimeValue) -> RuntimeValue {
     unsafe {
         let old_count = (*ptr).ref_count.fetch_sub(1, Ordering::SeqCst);
         if old_count == 1 {
+            if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+                return RuntimeValue::from_bool(false);
+            }
             // Last reference, free the memory
             if (*ptr).needs_trace != 0 {
                 unregister_shared_root(ptr as *mut u8);
@@ -1330,6 +1499,9 @@ pub extern "C" fn rt_weak_free(weak: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeWeak>(weak, HeapObjectType::Borrow) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size = std::mem::size_of::<RuntimeWeak>();
         let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
@@ -1430,6 +1602,9 @@ pub extern "C" fn rt_handle_set(handle: RuntimeValue, new_value: RuntimeValue) -
 pub extern "C" fn rt_handle_free(handle: RuntimeValue) {
     let ptr = handle.as_heap_ptr();
     if ptr.is_null() {
+        return;
+    }
+    if !super::heap::unregister_heap_ptr_checked(ptr) {
         return;
     }
 

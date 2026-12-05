@@ -1,0 +1,70 @@
+# Provisional native diagnostic, not production capsule dispatch/admission.
+# Input archives must already have been reduced to the selected object closure.
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{file_read_bytes, file_write_bytes, file_exists}
+use compiler.backend.linker.coff.relocatable_capsule.{CoffCapsuleObjectV1, coff_capsule_merge_v1}
+use compiler.backend.linker.coff.coff_object.{coff_parse_object}
+
+fn capsule_probe_quote(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n") + "\""
+
+fn main() -> i64:
+    val args = get_cli_args()
+    var inputs: [CoffCapsuleObjectV1] = []
+    var publics: [text] = []
+    var output = ""
+    var i: i64 = 0
+    while i < args.len():
+        if args[i] == "--input" or args[i] == "--public" or args[i] == "--output":
+            if i + 1 >= args.len():
+                print "error: missing argument value"
+                return 2
+            if args[i] == "--input":
+                val bytes = file_read_bytes(args[i + 1])
+                if bytes.len() == 0:
+                    print "error: empty or unreadable input {capsule_probe_quote(args[i + 1])}"
+                    return 2
+                inputs = inputs.push(CoffCapsuleObjectV1(origin: args[i + 1], bytes: bytes))
+            elif args[i] == "--public": publics = publics.push(args[i + 1])
+            else: output = args[i + 1]
+            i = i + 2
+        else:
+            # Native argument adapters may include executable/entry paths.
+            if args[i].starts_with("--"):
+                print "error: unknown argument {capsule_probe_quote(args[i])}"
+                return 2
+            i = i + 1
+    if output == "" or inputs.len() == 0:
+        print "error: require --output NEW_PATH --input OBJ [--input OBJ] [--public SYMBOL]"
+        return 2
+    if file_exists(output):
+        print "error: diagnostic output must be a fresh path"
+        return 2
+    val merged = coff_capsule_merge_v1(inputs, publics)
+    if merged.is_err():
+        print "error: {capsule_probe_quote(merged.unwrap_err())}"
+        return 1
+    val bytes = merged.unwrap()
+    val checked = coff_parse_object(bytes)
+    if checked.is_err():
+        print "error: output parse failed: {capsule_probe_quote(checked.unwrap_err())}"
+        return 1
+    if not file_write_bytes(output, bytes):
+        print "error: output write failed"
+        return 1
+    val object = checked.unwrap()
+    var external_definitions: i64 = 0
+    var private_definitions: i64 = 0
+    for symbol in object.symbols:
+        if symbol.section_number != 0:
+            if symbol.storage_class == 2: external_definitions = external_definitions + 1
+            if symbol.storage_class == 3: private_definitions = private_definitions + 1
+    print "schema: coff-capsule-provisional-native-observation-v1"
+    print "output: {capsule_probe_quote(output)}"
+    print "bytes: {bytes.len()}"
+    print "sections: {object.sections.len()}"
+    print "symbol_slots: {object.symbol_table_count}"
+    print "external_definitions: {external_definitions}"
+    print "static_definitions: {private_definitions}"
+    print "admitted: false"
+    0

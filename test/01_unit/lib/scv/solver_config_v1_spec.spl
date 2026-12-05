@@ -1,0 +1,96 @@
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.scv.solver_contract_v1.*
+use std.scv.solver_host_v1.{solver_builtin_ids_v1}
+use std.scv.solver_config_v1.{ConfigSolveV1, solve_config_v1}
+use test.fixtures.scv.scv_config_fixture_v1.{scv_config_fixture_source_v1}
+
+fn make_config_request_v1(base_sdn: text, left_sdn: text, right_sdn: text) -> (SolveRequestV1, SolverHostPolicyV1):
+    val base_id = sha256_u8_hex(base_sdn.bytes())
+    val left_id = sha256_u8_hex(left_sdn.bytes())
+    val right_id = sha256_u8_hex(right_sdn.bytes())
+    val binding = SolveBindingV1(
+        repository: "repo-A",
+        namespace: "ns-A",
+        domain: "config.sdn",
+        base_revision: "cfg-base-r1",
+        left_revision: "cfg-left-r2",
+        right_revision: "cfg-right-r2",
+        base_model_id: base_id,
+        left_model_id: left_id,
+        right_model_id: right_id,
+        expected_root: base_id,
+        schema_revision: "scv-config-v1",
+        policy_revision: "policy-v1",
+        routing_revision: "route-v1",
+        identity_map_revision: "id-v1",
+        parser_lock_digest: "parser-lock-v1",
+        solver_lock_digest: "solver-lock-v1",
+        profile_digest: "profile-v1",
+        configuration_digest: base_id,
+        operation_bundle_digest: "config-ops-v1",
+        authorization_scope: "config-merge"
+    )
+    val ids = solver_builtin_ids_v1("config.sdn")
+    val policy = SolverHostPolicyV1(
+        expected: binding,
+        parser: ParserProvider(provider_id: ids[0], lock_digest: binding.parser_lock_digest),
+        model: DomainModelProvider(provider_id: ids[1], lock_digest: "model-lock-v1"),
+        solver: SolverProvider(provider_id: ids[2], lock_digest: binding.solver_lock_digest),
+        validators: [],
+        publisher: Publisher(provider_id: "unavailable", lock_digest: "")
+    )
+    (SolveRequestV1(request_id: "cfg-req-1", binding: binding, logical_work_budget: 10000000, memory_budget: 10000000, cancelled: false), policy)
+
+describe "SCVN-C05 SDN configuration 3-way solver":
+    it "merges disjoint non-protected preferences cleanly":
+        val base = scv_config_fixture_source_v1()
+        val left = base.replace("gateway_profile: \"team_gateway\"", "gateway_profile: \"edge_gateway\"")
+        val right = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 250")
+        val (req, pol) = make_config_request_v1(base, left, right)
+        val solved = solve_config_v1(req, pol, base, left, right)
+        expect(solved.result.conflicts).to_equal([])
+        expect(solved.candidate.is_some()).to_equal(true)
+        expect(solved.candidate_sdn).to_contain("edge_gateway")
+        expect(solved.candidate_sdn).to_contain("edit_debounce_ms: 250")
+        expect(solved.result.execution_status).to_equal("unqualified-builtin-execution")
+
+    it "emits CONFIG_KEY_CONFLICT on incompatible edits to the same key":
+        val base = scv_config_fixture_source_v1()
+        val left = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 200")
+        val right = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 300")
+        val (req, pol) = make_config_request_v1(base, left, right)
+        val solved = solve_config_v1(req, pol, base, left, right)
+        expect(solved.candidate.is_none()).to_equal(true)
+        expect(solved.candidate_sdn).to_equal("")
+        expect(solved.result.conflicts.len()).to_equal(1)
+        expect(solved.result.conflicts[0].code).to_equal("CONFIG_KEY_CONFLICT")
+        expect(solved.result.conflicts[0].subject).to_equal("scv.capture.edit_debounce_ms")
+
+    it "enforces protected-policy monotonicity against weakening security or privacy flags":
+        val base = scv_config_fixture_source_v1()
+        val downgrade_left = base.replace("allow_secure_downgrade: false", "allow_secure_downgrade: true")
+        val (req1, pol1) = make_config_request_v1(base, downgrade_left, base)
+        val solved1 = solve_config_v1(req1, pol1, base, downgrade_left, base)
+        expect(solved1.candidate.is_none()).to_equal(true)
+        expect(solved1.result.conflicts.len()).to_equal(1)
+        expect(solved1.result.conflicts[0].code).to_equal("CONFIG_POLICY_DOWNGRADE")
+        expect(solved1.result.conflicts[0].subject).to_contain("allow_secure_downgrade")
+
+        var left = base.replace("record_private_transcripts: false", "record_private_transcripts: true")
+        left = left.replace("llm_proposals: false", "llm_proposals: true")
+        var right = base.replace("mandatory_grammar_download: false", "mandatory_grammar_download: true")
+        right = right.replace("nested_thread_pools: false", "nested_thread_pools: true")
+        val (req2, pol2) = make_config_request_v1(base, left, right)
+        val solved2 = solve_config_v1(req2, pol2, base, left, right)
+        expect(solved2.candidate.is_none()).to_equal(true)
+        expect(solved2.result.conflicts.len()).to_equal(4)
+        var subjects: [text] = []
+        for c in solved2.result.conflicts:
+            expect(c.code).to_equal("CONFIG_POLICY_DOWNGRADE")
+            subjects.push(c.subject)
+        val joined = subjects.join(",")
+        expect(joined).to_contain("record_private_transcripts")
+        expect(joined).to_contain("llm_proposals")
+        expect(joined).to_contain("mandatory_grammar_download")
+        expect(joined).to_contain("nested_thread_pools")

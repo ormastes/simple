@@ -1,0 +1,92 @@
+#!/bin/sh
+# check-real-backend-provider-linux.shs — a REAL backend provider (LLVM / Cranelift plugin,
+# not the C fixture) answers `describe` and drives a `run` on Linux (DSL plugin plan M8 item 4).
+# The fixture-level bridge already runs on ubuntu/macOS CI (backend-plugin-bridge.yml); this gate
+# is the same dlopen bridge pointed at a provider the Simple build produced.
+#
+#   describe: builds the existing describe host (test/01_unit/compiler/backend_plugin/fixtures/
+#             backend_plugin_v1_describe_host.c + src/runtime/runtime_backend_plugin.c, clang only) and
+#             requires the provider's wire descriptor to equal --expect-* exactly.
+#   run:      `<simple> native-build <hello.spl> --backend-plugin <provider> -o <exe>` must produce an
+#             executable whose stdout is the expected line (the provider really generated the object).
+#
+# Usage: check-real-backend-provider-linux.shs --provider <so> --simple <bin/simple>
+#          --expect-id <id> --expect-version <v> --expect-build <b> --expect-digest <d>
+#          --expect-roles <n> --expect-caps <n> --expect-targets <wire>
+#        check-real-backend-provider-linux.shs --selftest
+# Verdict (last stdout line): PASS — describe + run checked for <provider> / FAIL — ... /
+#   ERROR — nothing was checked (<reason>)   (not Linux, no provider, no clang, no simple CLI)
+set -u
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+SELF=$ROOT/scripts/check/check-real-backend-provider-linux.shs
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
+err_exit() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+
+selftest() {
+    t=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$t"' EXIT HUP INT TERM
+    : > "$t/p.so"
+    # Stubs replace the clang-built describe host and the full CLI; they prove the gate's wiring, not the provider.
+    printf '#!/bin/sh\n[ "$7" = 2 ] || exit 9\necho "PASS describe real descriptor"\n' > "$t/describe"
+    cat > "$t/simple" <<'STUB'
+#!/bin/sh
+out=''; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+printf '#!/bin/sh
+echo %s
+' "$STUB_OUT" > "$out"; chmod +x "$out"
+STUB
+    chmod +x "$t/describe" "$t/simple"
+    run() { want=$1; label=$2; shift 2
+        out=$(STUB_OUT="${STUB_OUT:-provider-run-ok}" REAL_PROVIDER_OS=${OS_OVERRIDE:-linux} REAL_PROVIDER_DESCRIBE_HOST="$t/describe" sh "$SELF" --provider "$t/p.so" --simple "$t/simple" \
+            --expect-id llvm --expect-version 1 --expect-build b --expect-digest d --expect-roles 2 --expect-caps 10 --expect-targets '1:*' "$@" 2>&1); rc=$?
+        [ "$rc" = "$want" ] || { printf 'selftest FAIL: %s (rc=%s want %s): %s\n' "$label" "$rc" "$want" "$(printf '%s' "$out" | tail -1)"; exit 1; }; }
+    run 0 "real describe + run must PASS"
+    STUB_OUT=wrong run 1 "provider-built exe printing the wrong line must FAIL"
+    run 1 "describe mismatch (roles 3) must FAIL" --expect-roles 3
+    OS_OVERRIDE=macos run 2 "non-Linux host must be ERROR"
+    run 2 "missing provider must be ERROR" --provider "$t/none.so"
+    echo "selftest ok (5 fixtures)"
+}
+
+PROVIDER=''; SIMPLE=''; E_ID=''; E_VER=''; E_BUILD=''; E_DIG=''; E_ROLES=''; E_CAPS=''; E_TGT=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --provider) PROVIDER=${2:-}; shift ;;
+        --simple) SIMPLE=${2:-}; shift ;;
+        --expect-id) E_ID=${2:-}; shift ;;
+        --expect-version) E_VER=${2:-}; shift ;;
+        --expect-build) E_BUILD=${2:-}; shift ;;
+        --expect-digest) E_DIG=${2:-}; shift ;;
+        --expect-roles) E_ROLES=${2:-}; shift ;;
+        --expect-caps) E_CAPS=${2:-}; shift ;;
+        --expect-targets) E_TGT=${2:-}; shift ;;
+        --selftest) selftest || exit 1; printf 'PASS — selftest only, no provider checked\n'; exit 0 ;;
+        *) err_exit "unknown option $1" ;;
+    esac
+    shift
+done
+UN=${REAL_PROVIDER_OS:-$(host_os)}; [ "$UN" = linux ] || err_exit "Linux host required (running on $UN)"
+[ -f "$PROVIDER" ] || err_exit "provider '$PROVIDER' not found (build the LLVM/Cranelift provider first)"
+[ -x "$SIMPLE" ] || err_exit "full CLI '$SIMPLE' not executable"
+for v in "$E_ID" "$E_VER" "$E_BUILD" "$E_DIG" "$E_ROLES" "$E_CAPS" "$E_TGT"; do [ -n "$v" ] || err_exit "all --expect-* values are required"; done
+w=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$w"' EXIT HUP INT TERM
+
+HOST=${REAL_PROVIDER_DESCRIBE_HOST:-}
+if [ -z "$HOST" ]; then
+    CC=${CC:-clang}; command -v "$CC" >/dev/null 2>&1 || err_exit "$CC not installed (clang only; never GCC)"
+    abi=$ROOT/src/compiler/70.backend/backend_plugin/abi
+    "$CC" -std=c11 -Wall -Wextra -Werror -I"$ROOT/src/runtime" -I"$abi" "$ROOT/src/runtime/runtime_backend_plugin.c" \
+        "$ROOT/test/01_unit/compiler/backend_plugin/fixtures/backend_plugin_v1_describe_host.c" -ldl -o "$w/describe" >/dev/null 2>&1 || err_exit "cannot build the describe host"
+    HOST=$w/describe
+fi
+timeout 60 "$HOST" "$PROVIDER" 0 "$E_ID" "$E_VER" "$E_BUILD" "$E_DIG" "$E_ROLES" "$E_CAPS" "$E_TGT" > "$w/describe.out" 2>&1 \
+    || { printf 'FAIL — describe of %s did not match the expected descriptor: %s\n' "$PROVIDER" "$(tail -1 "$w/describe.out")"; exit 1; }
+
+printf 'fn main():\n    print "provider-run-ok"\n' > "$w/hello.spl"
+timeout 600 "$SIMPLE" native-build "$w/hello.spl" --backend-plugin "$PROVIDER" -o "$w/hello" > "$w/build.out" 2>&1 \
+    || { printf 'FAIL — native-build through %s failed: %s\n' "$PROVIDER" "$(tail -1 "$w/build.out")"; exit 1; }
+timeout 60 "$w/hello" > "$w/hello.out" 2>&1
+rc=$?
+[ "$rc" = 0 ] || { printf 'FAIL — provider-built executable exited rc=%s (124 = timed out)\n' "$rc"; exit 1; }
+got=$(tail -1 "$w/hello.out")
+[ "$got" = provider-run-ok ] || { printf 'FAIL — provider-built executable printed "%s", expected "provider-run-ok"\n' "$got"; exit 1; }
+printf 'PASS — describe + run checked for %s\n' "$PROVIDER"

@@ -19,7 +19,7 @@
 
 use common.ui.draw_ir.{
     DrawEdge, DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrPoint,
-    DrawIrRect, DrawIrStyleProp, draw_ir_next_composition_generation
+    DrawIrRect, DrawIrStyleProp, draw_ir_next_composition_generation, DRAW_IR_COMMAND_TEXT
 }
 use common.ui.draw_ir_v4_state.{DrawIrAffine2D, DrawIrFractionalGeometry}
 
@@ -192,16 +192,69 @@ fn _dir_scale_style_prop(prop: DrawIrStyleProp, k: i32) -> DrawIrStyleProp:
 # px, as the layout's device strut is: 14.4 px at k=4 is 58 (Chrome 57.6 px,
 # cap height 39 rows), not round(14.4) * 4 = 56. An exact .5 goes down as in
 # `font_milli_round_px`, which is the size layout assumes (`text_device_painter_dy`).
+# `font-size-nano` is Chrome's float (f32) size in nano-px, sent only when
+# milli-px cannot hold it (the UA control font 13.333333px, an authored
+# `13.333333px`, an em child of one). The device size is f32(size x k) as
+# Chrome multiplies the float size (zoom-for-DSF), floored to milli: the UA
+# font is 13333, 26666, 40000, 53333 (3x is 40.0 px; k x 13333 milli was
+# 39.999), `10.666667px` is 32000 at 3x. Stripped after scaling. An
+# authored `13.333px` is milli-exact, carries no nano and stays 39.999 at 3x.
+# bug=ua_control_font_size_milli_3x_2026-12-05
+# bug=authored_font_size_sub_milli_3x_2026-12-05
+# True when `nano` (Chrome's f32 font size, nano-px) is the size `css_milli`
+# stands for: its milli floor.
+fn _dir_font_nano_matches(css_milli: i64, nano: i64) -> bool:
+    if nano <= 0:
+        return false
+    val css_f32: f32 = ((nano as f64) / 1000000000.0) as f32
+    css_milli == ((css_f32 as f64) * 1000.0).floor() as i64
+
+# The device font size in milli-px at scale k: f32(size x k) floored to milli
+# when the run carries its float size (`font-size-nano`), else k x milli. The
+# glyph raster (`font-size-milli`) and the device advances
+# (`device-advance-widths`) both take it, so pens and outlines share one size:
+# 14.666666px is 44.0 px at 3x in Chrome (an f32 tie that rounds to even),
+# and the advances of a 43.998 px model put `a` one device px early.
+@allow(primitive_api)  # Draw IR font-size milli/nano prop wire values (raw i64 like the prop text)
+pub fn draw_ir_font_device_size_milli(css_milli: i64, nano: i64, k: i32) -> i64:
+    if _dir_font_nano_matches(css_milli, nano):
+        val css_f32: f32 = ((nano as f64) / 1000000000.0) as f32
+        val device_f32: f32 = css_f32 * (k as f32)
+        return ((device_f32 as f64) * 1000.0).floor() as i64
+    css_milli * (k as i64)
+
+# `outline-offset-milli` (a fractional offset) replaces the scaled whole px:
+# Chrome 159 truncates k x the exact offset to whole device px (2.5px is 10
+# at k=4, 2 at k=1).
 fn _dir_scale_style(style: [DrawIrStyleProp], k: i32) -> [DrawIrStyleProp]:
     var device_milli: i64 = 0
+    var css_milli: i64 = 0
+    var nano: i64 = 0
+    var outline_offset_milli: i64 = 0
+    var has_outline_offset_milli = false
     for prop in style:
         if prop.key == "font-size-milli" and _dir_is_int(prop.value):
-            device_milli = _dir_parse_int(prop.value) * (k as i64)
+            css_milli = _dir_parse_int(prop.value)
+            device_milli = css_milli * (k as i64)
+        elif prop.key == "font-size-nano" and _dir_is_int(prop.value):
+            nano = _dir_parse_int(prop.value)
+        elif prop.key == "outline-offset-milli" and _dir_is_int(prop.value):
+            outline_offset_milli = _dir_parse_int(prop.value)
+            has_outline_offset_milli = true
+    val exact_float = _dir_font_nano_matches(css_milli, nano)
+    if exact_float:
+        device_milli = draw_ir_font_device_size_milli(css_milli, nano, k)
     var out: [DrawIrStyleProp] = []
     for prop in style:
         if prop.key == "font-size" and device_milli > 0:
             val device_px: i64 = (device_milli + 499) / 1000
             out.push(DrawIrStyleProp(key: prop.key, value: "{device_px}"))
+        elif prop.key == "font-size-milli" and exact_float:
+            out.push(DrawIrStyleProp(key: prop.key, value: "{device_milli}"))
+        elif prop.key == "font-size-nano":
+            continue
+        elif prop.key == "outline-offset" and has_outline_offset_milli:
+            out.push(DrawIrStyleProp(key: prop.key, value: "{outline_offset_milli * (k as i64) / 1000}"))
         else:
             out.push(_dir_scale_style_prop(prop, k))
     out
@@ -246,6 +299,19 @@ fn _dir_device_rect(style: [DrawIrStyleProp]) -> [i32]:
 fn _dir_device_clip(style: [DrawIrStyleProp]) -> [i32]:
     for prop in style:
         if prop.key == "device-clip":
+            var out: [i32] = []
+            for part in prop.value.split(","):
+                out.push(_dir_parse_int(part) as i32)
+            return out
+    []
+
+# `device-clip-x` = "dl,dr": device px the clip's left and right edges move
+# on top of `device-clip`, for a clip whose own edge Chrome snaps in device
+# px (a select label's control clip). Never scaled, always stripped; [] when
+# the command has none.
+fn _dir_device_clip_x(style: [DrawIrStyleProp]) -> [i32]:
+    for prop in style:
+        if prop.key == "device-clip-x":
             var out: [i32] = []
             for part in prop.value.split(","):
                 out.push(_dir_parse_int(part) as i32)
@@ -323,7 +389,7 @@ fn _dir_without_key(style: [DrawIrStyleProp], key: text) -> [DrawIrStyleProp]:
     out
 
 fn _dir_is_device_prop(key: text) -> bool:
-    key == "device-y-offset" or key == "device-x-offset" or key == "device-rect" or key == "device-extra-height" or key == "device-extra-width" or key == "device-advance-widths" or key == "device-clip" or key == "device-glyph-xs" or key == "glyph-pen-q4"
+    key == "device-y-offset" or key == "device-x-offset" or key == "device-rect" or key == "device-extra-height" or key == "device-extra-width" or key == "device-advance-widths" or key == "device-clip" or key == "device-clip-x" or key == "device-glyph-xs" or key == "glyph-pen-q4"
 
 fn _dir_grow_rect(rect: DrawIrRect, extra_width: i32, extra_height: i32) -> DrawIrRect:
     if not rect.present:
@@ -368,6 +434,10 @@ fn _dir_scale_command(command: DrawIrCommand, k: i32) -> DrawIrCommand:
             scaled.clip_rect.y = scaled.clip_rect.y + device_clip[1]
             scaled.clip_rect.width = scaled.clip_rect.width + device_clip[2] - device_clip[0]
             scaled.clip_rect.height = scaled.clip_rect.height + device_clip[3] - device_clip[1]
+        val device_clip_x = _dir_device_clip_x(command.computed_style)
+        if device_clip_x.len() == 2 and scaled.clip_rect.present:
+            scaled.clip_rect.x = scaled.clip_rect.x + device_clip_x[0]
+            scaled.clip_rect.width = scaled.clip_rect.width + device_clip_x[1] - device_clip_x[0]
         val device_advances = _dir_device_advances(command.computed_style)
         if device_advances.len() > 0 and device_advances.len() == command.advance_widths.len():
             val anchored = _dir_anchor_device_advances(device_advances, scaled.width)
@@ -395,6 +465,13 @@ fn _dir_scale_command(command: DrawIrCommand, k: i32) -> DrawIrCommand:
             scaled.content_rect = _dir_grow_rect(scaled.content_rect, extra_width, extra_height)
             scaled.hit_rect = _dir_grow_rect(scaled.hit_rect, extra_width, extra_height)
     scaled.computed_style = _dir_scale_style(if has_device_prop: _dir_without_device_props(command.computed_style) else: command.computed_style, k)
+    # Chrome on Linux turns subpixel positioning on above device scale 1 and
+    # then drops hinting (gfx `font_render_params_linux.cc`): the LCD glyphs
+    # of a scaled text run are unhinted (`FontRenderer.set_lcd_hinting`).
+    if command.kind == DRAW_IR_COMMAND_TEXT:
+        var text_style = scaled.computed_style
+        text_style.push(DrawIrStyleProp(key: "text-hinting", value: "none"))
+        scaled.computed_style = text_style
     if device_pen_origin_folded:
         scaled.computed_style = _dir_without_key(scaled.computed_style, "pen-origin-milli")
         # The sub-device-px rest of k x origin stays with the run, now in

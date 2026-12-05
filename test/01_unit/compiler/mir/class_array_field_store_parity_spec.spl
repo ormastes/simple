@@ -1,0 +1,150 @@
+# Bug: jit_class_array_field_store_write_lost_2026-11-27
+#
+# A write through a class field whose value is an array (`self.nodes[i] = updated`
+# inside an impl `me` method) must be visible to subsequent reads (direct
+# `store.nodes[i]`, `store.get_node(i)`, and cross-function callers such as
+# `ForwardRenderer3D.render_scene`) on BOTH the interpreter and Cranelift JIT
+# lanes.
+#
+# Re-verify with a seed built from this tree:
+#   SIMPLE_BINARY=<seed> SIMPLE_LIB=$PWD/src <seed> test \
+#     test/01_unit/compiler/mir/class_array_field_store_parity_spec.spl --mode=interpreter
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.units.{Angle}
+use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
+use std.nogc_sync_mut.engine.component.registry3d.{ComponentRegistry3D, Component3D}
+use std.nogc_sync_mut.engine.component.mesh.{create_cube, directional_light}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.render.material3d.{unlit_material}
+use std.nogc_sync_mut.engine.render.renderer3d.{ForwardRenderer3D}
+
+class ItemEntry:
+    id: i64
+    x: f64
+    y: f64
+
+class EntryStore:
+    items: [ItemEntry?]
+
+impl EntryStore:
+    static fn create() -> EntryStore:
+        EntryStore(items: [])
+
+    me add_entry(id: i64, x: f64, y: f64) -> i64:
+        val idx = self.items.len()
+        self.items.push(Some(ItemEntry(id: id, x: x, y: y)))
+        idx
+
+    fn get_entry(idx: i64) -> ItemEntry?:
+        self.items[idx]
+
+    me set_pos(idx: i64, x: f64, y: f64) -> bool:
+        val cur = self.get_entry(idx)
+        if val Some(entry) = cur:
+            val updated = ItemEntry(id: entry.id, x: x, y: y)
+            self.items[idx] = Some(updated)
+            return true
+        false
+
+fn read_entry_x(store: EntryStore, idx: i64) -> f64:
+    val entry_opt = store.items[idx]
+    if val Some(entry) = entry_opt:
+        return entry.x
+    -999.0
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn run_src(tag: text, src: text, mode: text) -> (text, i64):
+    val file = get_temp_dir().replace("\\", "/") + "/class_arr_store_" + tag + ".spl"
+    val _w = write_file(file, src)
+    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
+    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
+    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
+    (out + err, rc)
+
+val PROBE =
+    "class Vec3P:\n" +
+    "    x: f64\n" +
+    "    y: f64\n" +
+    "    z: f64\n" +
+    "class NodeP:\n" +
+    "    id: i64\n" +
+    "    position: Vec3P\n" +
+    "class StoreP:\n" +
+    "    nodes: [NodeP?]\n" +
+    "impl StoreP:\n" +
+    "    static fn create() -> StoreP:\n" +
+    "        StoreP(nodes: [])\n" +
+    "    me add(x: f64) -> i64:\n" +
+    "        val idx = self.nodes.len()\n" +
+    "        self.nodes.push(Some(NodeP(id: idx, position: Vec3P(x: x, y: 0.0, z: 20.0))))\n" +
+    "        idx\n" +
+    "    fn get_node(idx: i64) -> NodeP?:\n" +
+    "        self.nodes[idx]\n" +
+    "    me set_position(idx: i64, pos: Vec3P) -> bool:\n" +
+    "        val cur = self.get_node(idx)\n" +
+    "        if val Some(n) = cur:\n" +
+    "            val updated = NodeP(id: n.id, position: pos)\n" +
+    "            self.nodes[idx] = Some(updated)\n" +
+    "            return true\n" +
+    "        false\n" +
+    "fn read_x(store: StoreP, idx: i64) -> f64:\n" +
+    "    val cur = store.nodes[idx]\n" +
+    "    if val Some(n) = cur:\n" +
+    "        return n.position.x\n" +
+    "    -1.0\n" +
+    "fn move_via_fn(store: StoreP, idx: i64, x: f64):\n" +
+    "    store.set_position(idx, Vec3P(x: x, y: 0.0, z: 20.0))\n" +
+    "fn main():\n" +
+    "    var s = StoreP.create()\n" +
+    "    val idx = s.add(0.0)\n" +
+    "    val x0 = read_x(s, idx)\n" +
+    "    s.set_position(idx, Vec3P(x: 5.0, y: 0.0, z: 20.0))\n" +
+    "    val x1 = read_x(s, idx)\n" +
+    "    move_via_fn(s, idx, 9.0)\n" +
+    "    val x2 = read_x(s, idx)\n" +
+    "    print(\"x0=\" + x0.to_string() + \" x1=\" + x1.to_string() + \" x2=\" + x2.to_string())\n" +
+    "main()\n"
+
+describe "class array field store across call boundaries":
+    it "observes store.items[i] = updated across helper reads":
+        var store = EntryStore.create()
+        val idx = store.add_entry(1, 0.0, 10.0)
+        expect(read_entry_x(store, idx)).to_equal(0.0)
+        expect(store.set_pos(idx, 5.0, 20.0)).to_equal(true)
+        expect(read_entry_x(store, idx)).to_equal(5.0)
+        val got = store.items[idx]
+        var direct_x = -1.0
+        if val Some(e) = got:
+            direct_x = e.x
+        expect(direct_x).to_equal(5.0)
+
+    it "observes NodeStore3D.set_position via direct store.nodes[i] and world transform":
+        var nodes = NodeStore3D.create()
+        val id = nodes.create_node("cube")
+        expect(nodes.set_position(id, Vec3(x: 0.0, y: 0.0, z: 20.0))).to_equal(true)
+        expect(nodes.set_position(id, Vec3(x: 5.0, y: 0.0, z: 20.0))).to_equal(true)
+        val slot = nodes.nodes[id.to_index()]
+        var direct_x = -1.0
+        if val Some(node) = slot:
+            direct_x = node.position.x
+        expect(direct_x).to_equal(5.0)
+        expect(get_world_transform_3d(nodes, id).position.x).to_equal(5.0)
+
+describe "interpreter and JIT agree on class array field stores":
+    it "produces identical position reads across method and helper call boundaries":
+        val (oi, rci) = run_src("nodestore", PROBE, "interpreter")
+        val (oj, rcj) = run_src("nodestore", PROBE, "jit")
+        expect(rci).to_equal(0)
+        expect(rcj).to_equal(0)
+        expect(oi.contains("x0=0.0 x1=5.0 x2=9.0")).to_equal(true)
+        expect(oj.contains("x0=0.0 x1=5.0 x2=9.0")).to_equal(true)

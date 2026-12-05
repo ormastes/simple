@@ -1,31 +1,158 @@
-# @cover src/app/io/mod.spl 0%
-use app.io.mod (process_run)
+# @cover src/lib/scv/pack.spl 60%
+# @cover src/lib/scv/fast_import.spl 50%
+"""# SCV Structural Storage, Pack Sync, and Git Interop Specification
 
-fn _scv_storage_doc_script(script: text) -> text:
-    val (out, err, code) = process_run("/bin/sh", ["-c", script])
-    "{out}{err}\nexit={code}\n"
+## Overview
 
+SCV retains byte-exact raw payloads alongside structural syntax roots, packages
+and verifies pack archives for private backup synchronization, and exports or
+imports manifests and Git fast-import streams losslessly.
+
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val pack_res = scv_pack_write(root)
+val sync_res = scv_private_sync(root, backup)
+val fi_res = scv_export_git_fast_import(root, stream, "main", "")
+```
+
+## Verification and Troubleshooting
+
+- All scenarios isolate temporary repositories under `get_temp_dir()` via
+  `secure_temp_dir` and check on-disk pack/export files via `capture_file` and
+  closed `oracle_spec` comparisons.
+- If `scv_private_sync` fails verification, confirm `test_ok` commit state was
+  marked before syncing.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{
+    file_write, file_read, dir_create, dir_walk, is_dir, dir_remove_all, secure_temp_dir
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.scv.core.{scv_status_index_path, scv_object_path, scv_state_test_ok}
+use std.scv.store.{scv_init_repo, scv_mark_current_state}
+use std.scv.working_copy.{scv_snapshot}
+use std.scv.integrity.{scv_fsck}
+use std.scv.pack.{scv_pack_write, scv_pack_status, scv_private_sync}
+use std.scv.maintenance.{scv_export_tree, scv_export_manifest, scv_import_manifest}
+use std.scv.fast_import.{scv_export_git_fast_import, scv_import_git_fast_import}
+
+fn _storage_repo(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-storage-{tag}-").unwrap()
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    root
+
+# @manual_section: Structural Roots and fsck Verification
 describe "Structural storage":
+    # @manual: show
+    # @req REQ-SCV-STORAGE-01
+    # @capture(text)
+    # @troubleshooting(symptom: "large file record missing syntax_node root or fails fsck", fix: "check scv_write_file_object_from_bytes and scv_fsck")
     it "records structural roots for large files while retaining raw bytes":
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-cdc.XXXXXX)\nhead -c 2300 /dev/zero | tr '\\000' A > \"$TMP/big.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nFILE=$(sed -n 's/.*|\\(file_[^|]*\\).*/\\1/p' .scv/meta/status_index.sdn | head -1)\nsed -n '1,16p' \".scv/objects/files/$FILE.sdn\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" fsck\n"
-        val out = _scv_storage_doc_script(script)
-        expect(out).to_contain("structure: syntax_node_")
-        expect(out.contains("chunks:")).to_equal(false)
-        expect(out).to_contain("OK checked=1")
+        step("Write a 2300-byte file, snapshot it, and inspect its file object and fsck result")
+        val root = _storage_repo("cdc")
+        expect(file_write("{root}/big.txt", "A".repeat(2300))).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        val index_row = file_read(scv_status_index_path(root)).trim()
+        val file_id = index_row.split("|")[1]
+        val obj_body = file_read(scv_object_path(root, "files", file_id))
+        val fsck_out = scv_fsck(root)
 
+        step("Verify structural root presence and clean fsck through closed oracle")
+        val ev = canonical_evidence("scv_structural", "scv.storage.cdc", [
+            evidence_node_at("scv.storage.cdc.has_syntax", if obj_body.contains("structure: syntax_node_"): "true" else: "false", 0),
+            evidence_node_at("scv.storage.cdc.has_chunks_list", if obj_body.contains("chunks:"): "true" else: "false", 1),
+            evidence_node_at("scv.storage.cdc.fsck_ok", if fsck_out.contains("OK checked=1"): "true" else: "false", 2)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.storage.cdc", [
+            check_exact("scv.storage.cdc.has_syntax", "true"),
+            check_exact("scv.storage.cdc.has_chunks_list", "false"),
+            check_exact("scv.storage.cdc.fsck_ok", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+# @manual_section: Pack Archives and Private Backup Sync
 describe "Pack and private sync":
+    # @manual: show
+    # @req REQ-SCV-STORAGE-02
+    # @capture(text)
+    # @troubleshooting(symptom: "private sync fails or backup pack count mismatches", fix: "check scv_pack_write and scv_private_sync_verify")
     it "writes, verifies, and privately syncs pack artifacts":
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-private-sync.XXXXXX)\nBACKUP=$(mktemp -d /tmp/scv-doc-private-backup.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" pack-write\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" pack-verify\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" test-gate true >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" private-sync \"$BACKUP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" private-sync-verify \"$BACKUP\"\nprintf 'backup_packs=%s\\n' \"$(find \"$BACKUP/packs\" -type f | wc -l | tr -d ' ')\"\n"
-        val out = _scv_storage_doc_script(script)
-        expect(out).to_contain("pack-verify packs=1")
-        expect(out).to_contain("private-sync /tmp/scv-doc-private-backup.")
-        expect(out).to_contain("private-sync-verify /tmp/scv-doc-private-backup.")
-        expect(out).to_contain("backup_packs=2")
+        step("Write and verify pack, mark commit test_ok, and run private sync to backup directory")
+        val root = _storage_repo("sync-src")
+        val backup = secure_temp_dir(get_temp_dir(), "scv-storage-backup-").unwrap()
+        expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        expect(scv_pack_write(root)).to_start_with("pack pack_")
+        val pstat = scv_pack_status(root)
+        expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+        val ps = scv_private_sync(root, backup)
+        val sync_cap = capture_file("{backup}/sync.sdn")
+        val sync_txt = file_read("{backup}/sync.sdn")
+        var pack_files = 0
+        for p in dir_walk("{backup}/packs"):
+            if not is_dir(p):
+                pack_files = pack_files + 1
 
+        step("Verify pack count and private-sync marker receipts via closed oracle")
+        val ev = canonical_evidence("scv_pack_sync", "scv.storage.sync", [
+            evidence_node_at("scv.storage.sync.pack_status", if pstat.contains("pack_files=2"): "true" else: "false", 0),
+            evidence_node_at("scv.storage.sync.synced", if ps.contains("private-sync {backup}"): "true" else: "false", 1),
+            evidence_node_at("scv.storage.sync.marker_fmt", if sync_txt.starts_with("format: scv-private-sync-v1\n") and sync_cap.exists: "true" else: "false", 2),
+            evidence_node_at("scv.storage.sync.backup_packs", "{pack_files}", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.storage.sync", [
+            check_exact("scv.storage.sync.pack_status", "true"),
+            check_exact("scv.storage.sync.synced", "true"),
+            check_exact("scv.storage.sync.marker_fmt", "true"),
+            check_exact("scv.storage.sync.backup_packs", "2")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+        dir_remove_all(backup)
+
+# @manual_section: Manifest and Git Fast-Import Interoperability
 describe "Git interoperability planning":
+    # @manual: show
+    # @req REQ-SCV-STORAGE-03
+    # @capture(text)
+    # @troubleshooting(symptom: "imported tree bytes differ from source bytes", fix: "check scv_export_manifest and scv_import_git_fast_import")
     it "exports and imports manifests and fast-import streams":
-        val script = "set -eu\nREPO=$(pwd)\nSRC=$(mktemp -d /tmp/scv-doc-import-src.XXXXXX)\nDST=$(mktemp -d /tmp/scv-doc-import-dst.XXXXXX)\nprintf 'payload\\n' > \"$SRC/a.txt\"\ncd \"$SRC\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" export-manifest \"$SRC/export.sdn\" >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" export-git-fast-import \"$SRC/export.fi\" main >/dev/null\ncd \"$DST\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" import-manifest \"$SRC/export.sdn\" \"$SRC\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" import-git-fast-import \"$SRC/export.fi\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/release/simple\" run \"$REPO/src/app/scv/main.spl\" export-tree out >/dev/null\ncmp \"$SRC/a.txt\" out/a.txt\nprintf 'imported=%s\\n' \"$(cat out/a.txt | tr '\\n' '|')\"\n"
-        val out = _scv_storage_doc_script(script)
-        expect(out).to_contain("import-manifest files=1")
-        expect(out).to_contain("import-git-fast-import files=1")
-        expect(out).to_contain("imported=payload|")
+        step("Export manifest and fast-import stream from source repo and import into destination repo")
+        val src = _storage_repo("interop-src")
+        val dst = _storage_repo("interop-dst")
+        expect(file_write("{src}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(src)).to_start_with("snapshot commit_")
+        expect(scv_export_manifest(src, "{src}/export.sdn")).to_contain("export-manifest ")
+        expect(scv_export_git_fast_import(src, "{src}/export.fi", "main", "")).to_contain("export-git-fast-import ")
+
+        val imp_m = scv_import_manifest(dst, "{src}/export.sdn", src)
+        val imp_fi = scv_import_git_fast_import(dst, "{src}/export.fi")
+        val out_dir = "{dst}/out"
+        expect(dir_create(out_dir, true)).to_equal(true)
+        expect(scv_export_tree(dst, out_dir)).to_contain("exported 1")
+
+        step("Verify exported tree file bytes via capture_file and closed oracle")
+        val cap = capture_file("{out_dir}/a.txt")
+        expect(compare_evidence(file_capture_to_evidence(cap, "scv.storage.interop"), oracle_spec("scv.storage.interop", [
+            check_exact("scv.storage.interop.path", "{out_dir}/a.txt"),
+            check_exact("scv.storage.interop.exists", "true"),
+            check_exact("scv.storage.interop.size_bytes", "8"),
+            check_exact("scv.storage.interop.sha256", sha256_text("payload\n"))
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(imp_m).to_contain("import-manifest files=1")
+        expect(imp_fi).to_contain("import-git-fast-import files=1")
+        dir_remove_all(src)
+        dir_remove_all(dst)

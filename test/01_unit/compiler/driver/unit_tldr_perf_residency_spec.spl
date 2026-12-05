@@ -1,0 +1,50 @@
+"""Regression specs for unit-mode bootstrap perf & cache sidecar fixes."""
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_plan_v1, unit_tldr_plan_with_sources_v1, unit_tldr_module_paths_v1}
+
+describe "unit_tldr_plan_with_sources_v1":
+    it "uses preloaded source text without re-reading disk when source_contents is provided":
+        val root = "build/unit_tldr_sources_{getpid()}_{time_now_unix_micros()}"
+        dir_create(root + "/tldr", true)
+        val dep_path = root + "/dep.spl"
+        val leaf_path = root + "/leaf.spl"
+        file_write(dep_path, "fn helper() -> i64:\n    7\n")
+        file_write(leaf_path, "use dep.{helper}\n\nfn main() -> i64:\n    helper()\n")
+        var mods: Dict<text, text> = {}
+        mods["dep"] = dep_path
+        mods["leaf"] = leaf_path
+        var in_mem: Dict<text, text> = {}
+        in_mem[leaf_path] = "use dep.{helper}\n\nfn main() -> i64:\n    helper()\n"
+        in_mem[dep_path] = "fn helper() -> i64:\n    7\n"
+        val via_disk = unit_tldr_plan_v1("u-disk", root + "/tldr", [leaf_path], mods)
+        val via_mem = unit_tldr_plan_with_sources_v1("u-mem", root + "/tldr", [leaf_path], mods, in_mem)
+        expect(via_mem.summaries).to_equal(via_disk.summaries)
+        expect(via_mem.fallbacks).to_equal(via_disk.fallbacks)
+        expect(via_mem.parse_paths).to_equal(via_disk.parse_paths)
+        expect(via_mem.surfaces.len()).to_equal(via_disk.surfaces.len())
+        dir_remove_all(root)
+
+describe "unit-mode HIR sidecar, residency, and build_cache save contracts":
+    it "records file_worker_unit_keep_full_record_v1 for both unit_tldr_on and closure routes":
+        val src = file_read("src/compiler/80.driver/driver_source_parse_streaming.spl")
+        val tldr_idx = src.index_of("if unit_tldr_on:")
+        val restrict_idx = src.index_of("worker_hir_restrict_loads_v1(load_paths)", tldr_idx)
+        val keep_idx = src.index_of("file_worker_unit_keep_full_record_v1(keep_full_paths)", tldr_idx)
+        expect(tldr_idx).to_be_greater_than(0)
+        expect(keep_idx).to_be_greater_than(tldr_idx)
+        expect(restrict_idx).to_be_greater_than(keep_idx)
+
+    it "defaults unit interface-HIR under unit_tldr and writes sidecars for cached fallback modules":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(src).to_contain("native_file_worker_unit_active_v1() and unit_tldr_imports_enabled_v1(true)")
+        expect(src).to_contain("not hir_shard_key_sidecar_published_v1(queue_dir, source.path)")
+        expect(src).to_contain("hir_shard_key_sidecar_write_v1(queue_dir, source.path, hir_stream_key, hir_stream_binding)")
+
+    it "uses save_entries instead of full build_cache.save in MIR/unit shard workers":
+        val src = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(src).to_contain("val mir_shard_worker = native_mir_shard_queue_v1() != \"\" and native_mir_shard_link_ledger_v1() == \"\"")
+        expect(src).to_contain("if staged_flushing or mir_shard_worker:")

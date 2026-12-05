@@ -1,0 +1,221 @@
+# Pure JIT cache witness, generation cap, and execution honesty contract (Plan §1, §5.2 & §5.3).
+#
+# Enforces:
+# - Exact cache witness matching across version, build_id, target_triple,
+#   abi_hash, source_digest, and opt_tier (fail-closed on empty/legacy fields)
+# - Proof-gated promotion (FastJit/OptimizedJit require TypedMirVerified;
+#   AdvisoryProfileOnly and None are rejected with RejectedInvalidProof)
+# - Bounded live JIT code generations via JitGenerationLedgerV1
+# - Receipt honesty: FastJit/OptimizedJit cannot be claimed alongside a
+#   fallback_reason or non-Admitted status, and any fallback requires an
+#   explicit non-empty fallback_reason
+#
+# Pure: value inputs only, zero extern fn, zero host I/O.
+
+pub struct JitWitnessVersionV1:
+    value: i64
+
+pub val JIT_CACHE_WITNESS_VERSION_V1: JitWitnessVersionV1 = JitWitnessVersionV1(value: 1)
+
+pub struct JitGenerationIdV1:
+    value: i64
+
+pub struct JitGenerationCapV1:
+    value: i64
+
+pub enum JitEngineKindV1:
+    Interpreter
+    ExecIr
+    FastJit
+    OptimizedJit
+    Aot
+
+pub enum JitIrProofKindV1:
+    None
+    AdvisoryProfileOnly
+    TypedMirVerified
+
+pub enum JitAdmissionStatusV1:
+    Admitted
+    FallbackInterpreter
+    RejectedInvalidProof
+    RejectedWitnessMismatch
+    RejectedGenerationCap
+
+pub struct JitCacheWitnessV1:
+    version: JitWitnessVersionV1
+    build_id: text
+    target_triple: text
+    abi_hash: text
+    source_digest: text
+    opt_tier: JitEngineKindV1
+    generation: JitGenerationIdV1
+
+pub struct JitGenerationLedgerV1:
+    active_generation: JitGenerationIdV1
+    live_count: JitGenerationCapV1
+    max_live_generations: JitGenerationCapV1
+    total_created: JitGenerationCapV1
+
+pub struct JitExecutionReceiptV1:
+    function_name: text
+    requested_engine: JitEngineKindV1
+    actual_engine: JitEngineKindV1
+    provider: text
+    admission: JitAdmissionStatusV1
+    witness_digest: text
+    fallback_reason: text
+
+pub fn jit_engine_name_v1(engine: JitEngineKindV1) -> text:
+    match engine:
+        case JitEngineKindV1.Interpreter: "interpreter"
+        case JitEngineKindV1.ExecIr: "exec_ir"
+        case JitEngineKindV1.FastJit: "fast_jit"
+        case JitEngineKindV1.OptimizedJit: "optimized_jit"
+        case JitEngineKindV1.Aot: "aot"
+
+pub fn jit_ir_proof_name_v1(proof: JitIrProofKindV1) -> text:
+    match proof:
+        case JitIrProofKindV1.None: "none"
+        case JitIrProofKindV1.AdvisoryProfileOnly: "advisory_profile_only"
+        case JitIrProofKindV1.TypedMirVerified: "typed_mir_verified"
+
+pub fn jit_admission_status_name_v1(status: JitAdmissionStatusV1) -> text:
+    match status:
+        case JitAdmissionStatusV1.Admitted: "admitted"
+        case JitAdmissionStatusV1.FallbackInterpreter: "fallback_interpreter"
+        case JitAdmissionStatusV1.RejectedInvalidProof: "rejected_invalid_proof"
+        case JitAdmissionStatusV1.RejectedWitnessMismatch: "rejected_witness_mismatch"
+        case JitAdmissionStatusV1.RejectedGenerationCap: "rejected_generation_cap"
+
+fn _witness_identity_populated(w: JitCacheWitnessV1) -> bool:
+    if w.version.value != JIT_CACHE_WITNESS_VERSION_V1.value:
+        return false
+    if w.build_id == "" or w.target_triple == "" or w.abi_hash == "" or w.source_digest == "":
+        return false
+    true
+
+pub fn jit_witness_matches_v1(
+    expected: JitCacheWitnessV1,
+    cached: JitCacheWitnessV1
+) -> JitAdmissionStatusV1:
+    if not _witness_identity_populated(expected):
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if not _witness_identity_populated(cached):
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.version.value != cached.version.value:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.build_id != cached.build_id:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.target_triple != cached.target_triple:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.abi_hash != cached.abi_hash:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.source_digest != cached.source_digest:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    if expected.opt_tier != cached.opt_tier:
+        return JitAdmissionStatusV1.RejectedWitnessMismatch
+    JitAdmissionStatusV1.Admitted
+
+pub fn jit_admit_promotion_v1(
+    requested: JitEngineKindV1,
+    proof: JitIrProofKindV1,
+    ledger: JitGenerationLedgerV1
+) -> JitAdmissionStatusV1:
+    val requires_jit_proof = (
+        requested == JitEngineKindV1.FastJit or
+        requested == JitEngineKindV1.OptimizedJit
+    )
+    if not requires_jit_proof:
+        return JitAdmissionStatusV1.Admitted
+    if proof != JitIrProofKindV1.TypedMirVerified:
+        return JitAdmissionStatusV1.RejectedInvalidProof
+    if ledger.live_count.value < 0 or ledger.max_live_generations.value <= 0 or ledger.live_count.value >= ledger.max_live_generations.value:
+        return JitAdmissionStatusV1.RejectedGenerationCap
+    JitAdmissionStatusV1.Admitted
+
+pub fn jit_ledger_advance_v1(
+    ledger: JitGenerationLedgerV1
+) -> Result<JitGenerationLedgerV1, text>:
+    if ledger.live_count.value < 0 or ledger.active_generation.value < 0 or ledger.total_created.value < 0:
+        return Err("JIT generation ledger counters must be non-negative")
+    if ledger.max_live_generations.value <= 0 or ledger.live_count.value >= ledger.max_live_generations.value:
+        return Err("JIT generation cap reached: {ledger.live_count.value}/{ledger.max_live_generations.value}")
+    if ledger.active_generation.value >= 9223372036854775807 or ledger.live_count.value >= 9223372036854775807 or ledger.total_created.value >= 9223372036854775807:
+        return Err("JIT generation ledger counter overflow")
+    Ok(JitGenerationLedgerV1(
+        active_generation: JitGenerationIdV1(value: ledger.active_generation.value + 1),
+        live_count: JitGenerationCapV1(value: ledger.live_count.value + 1),
+        max_live_generations: ledger.max_live_generations,
+        total_created: JitGenerationCapV1(value: ledger.total_created.value + 1)
+    ))
+
+pub fn jit_ledger_retire_v1(ledger: JitGenerationLedgerV1) -> JitGenerationLedgerV1:
+    val next_live = if ledger.live_count.value > 0: ledger.live_count.value - 1 else: 0
+    JitGenerationLedgerV1(
+        active_generation: ledger.active_generation,
+        live_count: JitGenerationCapV1(value: next_live),
+        max_live_generations: ledger.max_live_generations,
+        total_created: ledger.total_created
+    )
+
+pub fn jit_receipt_validate_v1(
+    receipt: JitExecutionReceiptV1
+) -> Result<JitExecutionReceiptV1, text>:
+    if receipt.function_name.trim() == "":
+        return Err("JIT execution receipt requires non-empty function_name")
+    if receipt.provider.trim() == "":
+        return Err("JIT execution receipt requires non-empty provider")
+
+    val actual_is_jit = (
+        receipt.actual_engine == JitEngineKindV1.FastJit or
+        receipt.actual_engine == JitEngineKindV1.OptimizedJit
+    )
+    if actual_is_jit:
+        if receipt.fallback_reason.trim() != "":
+            return Err("JIT execution receipt cannot claim FastJit/OptimizedJit with a fallback_reason")
+        if receipt.admission != JitAdmissionStatusV1.Admitted:
+            return Err("JIT execution receipt cannot claim FastJit/OptimizedJit when admission != Admitted")
+        if receipt.witness_digest.trim() == "":
+            return Err("JIT execution receipt claiming FastJit/OptimizedJit requires non-empty witness_digest")
+
+    if receipt.admission == JitAdmissionStatusV1.Admitted:
+        if receipt.fallback_reason.trim() != "":
+            return Err("Admitted JIT execution receipt cannot carry a fallback_reason")
+        if receipt.actual_engine != receipt.requested_engine:
+            return Err("Admitted JIT execution receipt cannot silently diverge from requested_engine")
+        if receipt.actual_engine == JitEngineKindV1.Aot and receipt.witness_digest.trim() == "":
+            return Err("Admitted Aot execution receipt requires non-empty witness_digest")
+    else:
+        if receipt.fallback_reason.trim() == "":
+            return Err("fallback or rejected JIT execution receipt requires non-empty fallback_reason")
+        if receipt.admission == JitAdmissionStatusV1.FallbackInterpreter and receipt.actual_engine != JitEngineKindV1.Interpreter:
+            return Err("FallbackInterpreter receipt must execute on Interpreter")
+        if receipt.actual_engine == receipt.requested_engine:
+            return Err("fallback or rejected receipt cannot report requested_engine as actual_engine")
+
+    Ok(receipt)
+
+fn _jit_sdn_quote(value: text) -> text:
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+pub fn jit_receipt_render_sdn_v1(receipt: JitExecutionReceiptV1) -> text:
+    var out = "jit_execution_receipt |function_name, requested_engine, actual_engine, provider, admission, witness_digest, fallback_reason|\n"
+    out = out + "    " + _jit_sdn_quote(receipt.function_name) + ", "
+    out = out + _jit_sdn_quote(jit_engine_name_v1(receipt.requested_engine)) + ", "
+    out = out + _jit_sdn_quote(jit_engine_name_v1(receipt.actual_engine)) + ", "
+    out = out + _jit_sdn_quote(receipt.provider) + ", "
+    out = out + _jit_sdn_quote(jit_admission_status_name_v1(receipt.admission)) + ", "
+    out = out + _jit_sdn_quote(receipt.witness_digest) + ", "
+    out = out + _jit_sdn_quote(receipt.fallback_reason) + "\n"
+    out
+
+export JitWitnessVersionV1, JIT_CACHE_WITNESS_VERSION_V1
+export JitGenerationIdV1, JitGenerationCapV1
+export JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1
+export JitCacheWitnessV1, JitGenerationLedgerV1, JitExecutionReceiptV1
+export jit_engine_name_v1, jit_ir_proof_name_v1, jit_admission_status_name_v1
+export jit_witness_matches_v1, jit_admit_promotion_v1
+export jit_ledger_advance_v1, jit_ledger_retire_v1
+export jit_receipt_validate_v1, jit_receipt_render_sdn_v1

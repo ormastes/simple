@@ -1,0 +1,157 @@
+# Cache Equivalence, Path Identity & Session Eviction Guards (C2)
+#
+# Prevents:
+#   - Windows path identity drift across backslash/dot/case variants
+#   - Empty custom/primitive symbol tables on .spab frontend cache hits (E-CACHE-002)
+#   - Evicting cache entries bound to the active build session (E-CACHE-003)
+
+# @allow(primitive_api): structured request DTO with explicit OS path normalization flag
+@allow(primitive_api)
+pub struct PathCanonicalRequest:
+    raw_path: text
+    is_windows: bool
+
+# @allow(primitive_api): structured canonicalization result DTO
+@allow(primitive_api)
+pub struct PathCanonicalResult:
+    canonical_path: text
+    changed: bool
+
+# @allow(primitive_api): structured cache equivalence input DTO with explicit symbol counts
+@allow(primitive_api)
+pub struct CacheEquivalenceInput:
+    module_name: text
+    clean_unit_symbols: [text]
+    cached_unit_symbols: [text]
+    clean_symbol_count: i64
+    cached_symbol_count: i64
+
+# @allow(primitive_api): structured cache equivalence report DTO
+@allow(primitive_api)
+pub struct CacheEquivalenceReport:
+    equivalent: bool
+    code: text
+    reason: text
+
+pub struct CacheEvictionCheck:
+    entry_session_id: text
+    active_session_id: text
+    entry_key: text
+
+# @allow(primitive_api): structured cache eviction decision DTO
+@allow(primitive_api)
+pub struct CacheEvictionDecision:
+    allow_evict: bool
+    code: text
+    reason: text
+
+fn _string_lists_equal(lhs: [text], rhs: [text]) -> bool:
+    if lhs.len() != rhs.len():
+        return false
+    var i: i64 = 0
+    while i < lhs.len():
+        if lhs[i] != rhs[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn canonicalize_cache_path_key(req: PathCanonicalRequest) -> PathCanonicalResult:
+    """Normalize separators, duplicate slashes, dot segments, trailing slash, and Windows case."""
+    if req.raw_path == "":
+        return PathCanonicalResult(canonical_path: "", changed: false)
+
+    val slashed = req.raw_path.replace("\\", "/")
+    val is_abs = slashed.starts_with("/")
+    val raw_segments = slashed.split("/")
+    val has_drive = (
+        req.is_windows and
+        (not is_abs) and
+        raw_segments.len() > 0 and
+        raw_segments[0].len() == 2 and
+        raw_segments[0].ends_with(":")
+    )
+
+    var stack: [text] = []
+    var i: i64 = 0
+    while i < raw_segments.len():
+        val seg = raw_segments[i]
+        i = i + 1
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if stack.len() > 0:
+                val last = stack[stack.len() - 1]
+                if has_drive and stack.len() == 1:
+                    continue
+                if last != "..":
+                    stack.pop()
+                else:
+                    stack.push("..")
+            else:
+                if (not is_abs) and (not has_drive):
+                    stack.push("..")
+        else:
+            stack.push(seg)
+
+    var joined = ""
+    if is_abs:
+        joined = "/" + stack.join("/")
+    elif stack.len() > 0:
+        joined = stack.join("/")
+    else:
+        joined = "."
+
+    if joined.len() > 1 and joined.ends_with("/"):
+        joined = joined.slice(0, joined.len() - 1)
+
+    if req.is_windows:
+        joined = joined.lower()
+
+    PathCanonicalResult(
+        canonical_path: joined,
+        changed: joined != req.raw_path
+    )
+
+pub fn check_frontend_cache_equivalence(req: CacheEquivalenceInput) -> CacheEquivalenceReport:
+    """Reject cached frontend units whose symbol table or symbol count diverges from clean build."""
+    if (not req.clean_unit_symbols.is_empty()) and req.cached_unit_symbols.is_empty():
+        return CacheEquivalenceReport(
+            equivalent: false,
+            code: "E-CACHE-002",
+            reason: "cached unit symbols empty for non-empty clean module " + req.module_name
+        )
+
+    if req.clean_symbol_count != req.cached_symbol_count:
+        return CacheEquivalenceReport(
+            equivalent: false,
+            code: "E-CACHE-002",
+            reason: "cached symbol count mismatch for module " + req.module_name
+        )
+
+    if not _string_lists_equal(req.clean_unit_symbols, req.cached_unit_symbols):
+        return CacheEquivalenceReport(
+            equivalent: false,
+            code: "E-CACHE-002",
+            reason: "cached unit symbol list mismatch for module " + req.module_name
+        )
+
+    CacheEquivalenceReport(
+        equivalent: true,
+        code: "OK",
+        reason: "frontend cache equivalent for module " + req.module_name
+    )
+
+pub fn evaluate_cache_eviction_guard(req: CacheEvictionCheck) -> CacheEvictionDecision:
+    """Refuse eviction of cache entries belonging to the active build session."""
+    if req.active_session_id != "" and req.entry_session_id == req.active_session_id:
+        return CacheEvictionDecision(
+            allow_evict: false,
+            code: "E-CACHE-003",
+            reason: "refusing to evict active session cache entry " + req.entry_key
+        )
+
+    CacheEvictionDecision(
+        allow_evict: true,
+        code: "OK",
+        reason: "cache entry " + req.entry_key + " is eligible for eviction"
+    )

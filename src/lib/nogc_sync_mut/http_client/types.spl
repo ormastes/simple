@@ -87,7 +87,7 @@ fn _url_is_digit(c: text) -> bool:
 
 fn _url_trim(raw: text) -> text:
     var start = 0
-    var stop = raw.length()
+    var stop = raw.byte_len()
     while start < stop:
         val c = raw.substring(start, start + 1)
         if c == " " or c == "\t" or c == "\n" or c == "\r":
@@ -119,11 +119,11 @@ fn _url_parse_port(s: text) -> i64:
     Port 0 is rejected deliberately: it is never connectable and would be
     indistinguishable from the "no port" sentinel used by `UrlParts.port`.
     """
-    if s.length() == 0: return -1
-    if s.length() > 5: return -1
+    if s.byte_len() == 0: return -1
+    if s.byte_len() > 5: return -1
     var acc = 0
     var i = 0
-    while i < s.length():
+    while i < s.byte_len():
         val c = s.substring(i, i + 1)
         val d = "0123456789".index_of(c)
         if d < 0:
@@ -136,10 +136,10 @@ fn _url_parse_port(s: text) -> i64:
 
 fn _url_valid_host(host: text) -> bool:
     """Reject the WHATWG forbidden-host code points."""
-    if host.length() == 0:
+    if host.byte_len() == 0:
         return false
     var i = 0
-    while i < host.length():
+    while i < host.byte_len():
         val c = host.substring(i, i + 1)
         if (c == " " or c == "\t" or c == "\n" or c == "\r" or c == "#"
                 or c == "/" or c == ":" or c == "?" or c == "@" or c == "["
@@ -158,9 +158,10 @@ fn _url_valid_ipv4(text: text) -> bool:
             return false
         var value = 0
         for ch in part:
-            if not _url_is_digit(ch):
+            val digit = "0123456789".index_of(ch)
+            if digit < 0:
                 return false
-            value = value * 10 + (ch.char_code_at(0) - 48)
+            value = value * 10 + digit
         if value > 255:
             return false
     true
@@ -214,21 +215,21 @@ fn parse_url(url: text) -> Option<UrlParts>:
     comparison, CORS, cookies) must treat `None` as "untrusted / opaque".
     """
     val trimmed = _url_strip_tabs(_url_trim(url))
-    if trimmed.length() == 0:
+    if trimmed.byte_len() == 0:
         return None
 
     # --- scheme ---------------------------------------------------------
     if not _url_is_alpha(trimmed.substring(0, 1)):
         return None
     var si = 0
-    while si < trimmed.length():
+    while si < trimmed.byte_len():
         val c = trimmed.substring(si, si + 1)
         if c == ":":
             break
         if not (_url_is_alpha(c) or _url_is_digit(c) or c == "+" or c == "-" or c == "."):
             return None
         si = si + 1
-    if si >= trimmed.length():
+    if si >= trimmed.byte_len():
         return None
     val scheme = trimmed.substring(0, si).to_lower()
     var rest = trimmed.substring(si + 1, trimmed.byte_len())
@@ -282,11 +283,11 @@ fn parse_url(url: text) -> Option<UrlParts>:
             return None
         host = "[" + inner.to_lower() + "]"
         val tail = authority.substring(close + 1, authority.byte_len())
-        if tail.length() > 0:
+        if tail.byte_len() > 0:
             if not tail.starts_with(":"):
                 return None
             val ptxt = tail.substring(1, tail.byte_len())
-            if ptxt.length() > 0:
+            if ptxt.byte_len() > 0:
                 val p = _url_parse_port(ptxt)
                 if p < 0:
                     return None
@@ -296,14 +297,14 @@ fn parse_url(url: text) -> Option<UrlParts>:
         if colon >= 0:
             host = authority.substring(0, colon).to_lower()
             val ptxt = authority.substring(colon + 1, authority.byte_len())
-            if ptxt.length() > 0:
+            if ptxt.byte_len() > 0:
                 val p = _url_parse_port(ptxt)
                 if p < 0:
                     return None
                 port = p
         else:
             host = authority.to_lower()
-        if host.length() == 0:
+        if host.byte_len() == 0:
             # "file://" legitimately has an empty host; nothing else may.
             if scheme != "file":
                 return None
@@ -315,23 +316,18 @@ fn parse_url(url: text) -> Option<UrlParts>:
         return None
     if port == 0:
         port = url_default_port(scheme)
-    if path.length() == 0 and special:
+    if path.byte_len() == 0 and special:
         path = "/"
     Some(UrlParts(
         scheme: scheme, host: host, port: port, path: path,
         query: query, fragment: fragment, opaque: false))
 
 fn build_url(scheme: text, host: text, port: i64, path: text, query: text, fragment: text) -> text:
-    var url = scheme + "://" + host
     val default_port = url_default_port(scheme)
-    if port != default_port and port != 0:
-        url = url + ":" + port.to_string()
-    url = url + path
-    if query.length() > 0:
-        url = url + "?" + query
-    if fragment.length() > 0:
-        url = url + "#" + fragment
-    url
+    val port_part = if port != default_port and port != 0: ":" + port.to_string() else: ""
+    val query_part = if query.byte_len() > 0: "?" + query else: ""
+    val frag_part = if fragment.byte_len() > 0: "#" + fragment else: ""
+    "{scheme}://{host}{port_part}{path}{query_part}{frag_part}"
 
 fn url_join(base: text, relative: text) -> Option<text>:
     """Resolve `relative` against `base`. `None` when `base` is unparseable."""
@@ -355,11 +351,11 @@ fn url_join(base: text, relative: text) -> Option<text>:
 
 fn parse_query_string(query: text) -> list:
     var params = []
-    if query.length() == 0:
+    if query.byte_len() == 0:
         return params
     var pairs = query.split("&")
     var i = 0
-    while i < pairs.length():
+    while i < pairs.len():
         var pair = pairs[i]
         var eq_pos = pair.index_of("=")
         if eq_pos >= 0:
@@ -367,23 +363,22 @@ fn parse_query_string(query: text) -> list:
             var value = pair.substring(eq_pos + 1, pair.byte_len())
             key = url_decode(key)
             value = url_decode(value)
-            params.append((key, value))
+            params.push((key, value))
         else:
             var key = url_decode(pair)
-            params.append((key, ""))
+            params.push((key, ""))
         i = i + 1
     params
 
 fn build_query_string(params: list) -> text:
     var parts: [text] = []
     var i = 0
-    while i < params.length():
+    while i < params.len():
         var param = params[i]
         var key = param.0
         var value = param.1
-        var entry = url_encode(text: key)
-        if value.length() > 0:
-            entry = entry + "=" + url_encode(text: value)
+        val encoded_key = url_encode(text: key)
+        val entry = if value.byte_len() > 0: encoded_key + "=" + url_encode(text: value) else: encoded_key
         parts.push(entry)
         i = i + 1
     parts.join("&")
@@ -397,7 +392,7 @@ fn add_query_param(url: text, key: text, value: text) -> Option<text>:
     if u.opaque:
         return None
     var params = parse_query_string(u.query)
-    params.append((key, value))
+    params.push((key, value))
     val new_query = build_query_string(params)
     Some(build_url(scheme: u.scheme, host: u.host, port: u.port, path: u.path,
                    query: new_query, fragment: u.fragment))
@@ -413,10 +408,10 @@ fn remove_query_param(url: text, key: text) -> Option<text>:
     var params = parse_query_string(u.query)
     var filtered = []
     var i = 0
-    while i < params.length():
+    while i < params.len():
         var param = params[i]
         if param.0 != key:
-            filtered.append(param)
+            filtered.push(param)
         i = i + 1
     val new_query = build_query_string(filtered)
     Some(build_url(scheme: u.scheme, host: u.host, port: u.port, path: u.path,

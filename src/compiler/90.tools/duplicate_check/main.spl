@@ -7,7 +7,7 @@ use compiler.tools.duplicate_check.cache.{new_token_cache_manager}
 use compiler.tools.duplicate_check.detector.{collect_files, find_duplicates_with_options}
 use compiler.tools.duplicate_check.formatter.{print_text_report, print_json_report, write_sdn_database}
 use lazy compiler.tools.duplicate_check.semantic.{run_semantic_analysis, run_semantic_analysis_local}
-use lazy compiler.tools.duplicate_check.semantic_formatter.{print_semantic_text_report, print_semantic_json_report}
+use lazy compiler.tools.duplicate_check.semantic_formatter.{print_semantic_text_report, print_semantic_json_report_for_mode}
 use std.nogc_sync_mut.sffi.cli_args.{cli_get_args, cli_exit}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.mod_stub.{is_dir}
@@ -122,6 +122,15 @@ fn lexical_runtime_config(config: DuplicationConfig, mode: text) -> DuplicationC
         runtime.similarity_threshold = 0.999
     runtime
 
+fn extract_flag_arg(args: [text], idx: i64) -> (text, text, i64):
+    val arg = args[idx]
+    val eq_idx = arg.index_of("=")
+    if eq_idx > 0:
+        return (arg.slice(0, eq_idx), arg.slice(eq_idx + 1, arg.byte_len()), idx + 1)
+    if idx + 1 < args.len():
+        return (arg, args[idx + 1], idx + 2)
+    (arg, "", idx + 1)
+
 pub fn parse_args(args: [text]) -> DuplicationConfig:
     var config = load_config()
     config = apply_analysis_mode(config, analysis_mode(config))
@@ -130,55 +139,7 @@ pub fn parse_args(args: [text]) -> DuplicationConfig:
     while i < args.len():
         val arg = args[i]
 
-        if arg == "--mode" and i + 1 < args.len():
-            config = apply_analysis_mode(config, args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--mode="):
-            config = apply_analysis_mode(config, arg.slice("--mode=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--min-tokens" and i + 1 < args.len():
-            config.min_tokens = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--min-tokens="):
-            config.min_tokens = int(arg.slice("--min-tokens=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--min-lines" and i + 1 < args.len():
-            config.min_lines = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--min-lines="):
-            config.min_lines = int(arg.slice("--min-lines=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--min-impact" and i + 1 < args.len():
-            config.min_impact = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--min-impact="):
-            config.min_impact = int(arg.slice("--min-impact=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--max-allowed" and i + 1 < args.len():
-            config.max_allowed = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--max-allowed="):
-            config.max_allowed = int(arg.slice("--max-allowed=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--format" and i + 1 < args.len():
-            config.output_format = args[i + 1]
-            i = i + 2
-        elif arg.starts_with("--format="):
-            config.output_format = arg.slice("--format=".len(), arg.byte_len())
-            i = i + 1
-        elif arg == "--similarity-threshold" and i + 1 < args.len():
-            config.similarity_threshold = float(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--similarity-threshold="):
-            config.similarity_threshold = float(arg.slice("--similarity-threshold=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--exclude" and i + 1 < args.len():
-            config.exclude_patterns.push(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--exclude="):
-            config.exclude_patterns.push(arg.slice("--exclude=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--include-vendored":
+        if arg == "--include-vendored":
             val vendored = vendored_exclude_patterns()
             var kept: [text] = []
             for p in config.exclude_patterns:
@@ -195,12 +156,6 @@ pub fn parse_args(args: [text]) -> DuplicationConfig:
         elif arg == "--progress":
             config.show_progress = true
             i = i + 1
-        elif arg == "--progress-interval-ms" and i + 1 < args.len():
-            config.progress_interval_ms = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--progress-interval-ms="):
-            config.progress_interval_ms = int(arg.slice("--progress-interval-ms=".len(), arg.byte_len()))
-            i = i + 1
         elif arg == "--include-c":
             config.include_c_sources = true
             i = i + 1
@@ -210,43 +165,8 @@ pub fn parse_args(args: [text]) -> DuplicationConfig:
         elif arg == "--parallel":
             config.use_parallel = true
             i = i + 1
-        elif arg == "--jobs" and i + 1 < args.len():
-            config.use_parallel = true
-            config.num_workers = int(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--jobs="):
-            config.use_parallel = true
-            config.num_workers = int(arg.slice("--jobs=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--cosine":
-            config = apply_analysis_mode(config, "cosine")
-            i = i + 1
-        elif arg == "--token":
-            config = apply_analysis_mode(config, "token")
-            i = i + 1
-        elif arg == "--semantic":
-            config = apply_analysis_mode(config, "semantic")
-            i = i + 1
-        elif arg == "--semantic-llm":
-            config = apply_analysis_mode(config, "semantic-llm")
-            i = i + 1
-        elif arg == "--semantic-threshold" and i + 1 < args.len():
-            config.semantic_threshold = float(args[i + 1])
-            i = i + 2
-        elif arg.starts_with("--semantic-threshold="):
-            config.semantic_threshold = float(arg.slice("--semantic-threshold=".len(), arg.byte_len()))
-            i = i + 1
-        elif arg == "--semantic-model" and i + 1 < args.len():
-            config.semantic_model = args[i + 1]
-            i = i + 2
-        elif arg.starts_with("--semantic-model="):
-            config.semantic_model = arg.slice("--semantic-model=".len(), arg.byte_len())
-            i = i + 1
-        elif arg == "--ollama-url" and i + 1 < args.len():
-            config.ollama_url = args[i + 1]
-            i = i + 2
-        elif arg.starts_with("--ollama-url="):
-            config.ollama_url = arg.slice("--ollama-url=".len(), arg.byte_len())
+        elif arg == "--cosine" or arg == "--token" or arg == "--semantic" or arg == "--semantic-llm":
+            config = apply_analysis_mode(config, arg.slice(2, arg.byte_len()))
             i = i + 1
         elif arg == "--rebuild-embeddings":
             config.rebuild_embeddings = true
@@ -260,21 +180,44 @@ pub fn parse_args(args: [text]) -> DuplicationConfig:
         elif arg == "--pass0":
             config.use_pass0_prefilter = true
             i = i + 1
-        elif arg == "--cache-path" and i + 1 < args.len():
-            config.use_incremental = true
-            config.incremental_cache_path = args[i + 1]
-            i = i + 2
-        elif arg.starts_with("--cache-path="):
-            config.use_incremental = true
-            config.incremental_cache_path = arg.slice("--cache-path=".len(), arg.byte_len())
-            i = i + 1
         elif arg == "--help" or arg == "-h":
             print_usage()
             cli_exit(0)
         elif not arg.starts_with("-"):
             i = i + 1
         else:
-            i = i + 1
+            val (flag, value, next_i) = extract_flag_arg(args, i)
+            if flag == "--mode" and value != "":
+                config = apply_analysis_mode(config, value)
+            elif flag == "--min-tokens" and value != "":
+                config.min_tokens = int(value)
+            elif flag == "--min-lines" and value != "":
+                config.min_lines = int(value)
+            elif flag == "--min-impact" and value != "":
+                config.min_impact = int(value)
+            elif flag == "--max-allowed" and value != "":
+                config.max_allowed = int(value)
+            elif flag == "--format" and value != "":
+                config.output_format = value
+            elif flag == "--similarity-threshold" and value != "":
+                config.similarity_threshold = float(value)
+            elif flag == "--exclude" and value != "":
+                config.exclude_patterns.push(value)
+            elif flag == "--progress-interval-ms" and value != "":
+                config.progress_interval_ms = int(value)
+            elif flag == "--jobs" and value != "":
+                config.use_parallel = true
+                config.num_workers = int(value)
+            elif flag == "--semantic-threshold" and value != "":
+                config.semantic_threshold = float(value)
+            elif flag == "--semantic-model" and value != "":
+                config.semantic_model = value
+            elif flag == "--ollama-url" and value != "":
+                config.ollama_url = value
+            elif flag == "--cache-path" and value != "":
+                config.use_incremental = true
+                config.incremental_cache_path = value
+            i = next_i
 
     config
 
@@ -326,19 +269,13 @@ fn run_duplicate_check(raw_args: [text]) -> i64:
     if config.output_format == "sdn" and (mode == "semantic" or mode == "semantic-llm"):
         eprint("duplicate-check: --format sdn requires token or cosine mode")
         return 2
-    if mode == "semantic":
-        val report = run_semantic_analysis_local(target_path, config)
-        if config.output_format == "json":
-            print_semantic_json_report(report)
+    if mode == "semantic" or mode == "semantic-llm":
+        val report = if mode == "semantic-llm":
+            run_semantic_analysis(target_path, config)
         else:
-            print_semantic_text_report(report, config)
-        val exit_code = if report.matches.len() > config.max_allowed: 1 else: 0
-        return exit_code
-
-    if mode == "semantic-llm":
-        val report = run_semantic_analysis(target_path, config)
+            run_semantic_analysis_local(target_path, config)
         if config.output_format == "json":
-            print_semantic_json_report(report)
+            print_semantic_json_report_for_mode(report, mode)
         else:
             print_semantic_text_report(report, config)
         val exit_code = if report.matches.len() > config.max_allowed: 1 else: 0

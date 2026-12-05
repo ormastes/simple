@@ -106,3 +106,14 @@ Verbatim grant to close this row:
 Expected if the owner holds: each grep matches exactly one line, and the parse-error
 fixture emits no receipt. Then flip Status to FIXED with the captured lines as
 evidence.
+
+
+## Update 2026-11-29
+
+Verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter` and shell contract test):
+- `test/01_unit/scripts/cross_language_execution_mode_receipt_contract_test.shs`: `PASS: execution-mode receipt ownership and fail-closed harness admission`
+- `test/01_unit/app/engine_differential_contract_spec.spl`: `14/14` passed (`outcome=OK`)
+- `test/03_system/check/interpreter_packed_byte_rss_gate_contract_spec.spl`: `3/3` passed (`outcome=OK`)
+- Live probe `SIMPLE_EXECUTION_MODE_RECEIPT=1 bin/simple run /tmp/p3_cli_hello.spl` printed `hi` with no receipt because `bin/simple` on this host is the Rust bootstrap seed (`f43f68c218e`).
+
+Status updated to `fix-implemented-verification-pending` in `doc/08_tracking/bug/db/cross_language_actual_execution_mode_receipt_missing_2026-08-12.sdn` (still waiting on a deployed self-hosted Stage 3/4 `bin/simple` binary for live runtime receipt proof).

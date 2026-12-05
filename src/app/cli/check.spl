@@ -15,14 +15,14 @@
 
 use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
 use compiler.core.ast.{ast_reset}
-use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_mmap_read_text}
 use std.nogc_sync_mut.io.file_discovery.{find_spl_files}
-use app.cli.query_rich_common.{query_file_read_rich}
 use app.cli.repo_hygiene_gate.{run_repo_hygiene_gate}
 use app.cli.check_options.{check_option_error}
 use app.check.sspec_source.{check_sspec_guidance}
 use app.check.concurrency_lint.{run_concurrency_api_lint}
-use compiler.tools.lint.semantic_check.{simple_semantic_check_source, simple_check_is_clean}
+use compiler.driver.driver_api_compile_single.{check_file}
+use compiler.common.driver_compile_result.{compile_result_is_success, compile_result_errors}
 
 class CheckLogOptions:
     log_mode: text
@@ -265,7 +265,7 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> i64:
             print "ERROR: {path}: file not found"
         return 1
 
-    val source = query_file_read_rich(path) ?? ""
+    val source = file_mmap_read_text(path) ?? ""
     val sspec_guidance = check_sspec_guidance(source, path)
     if sspec_guidance != "":
         if not as_json:
@@ -281,18 +281,15 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> i64:
     if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and not parser_has_errors():
         if not syntax_only:
             ast_reset()
-            val semantic_result = simple_semantic_check_source(source, path)
-            # Warn-first frontend findings: printed, never counted as failures.
-            if not as_json:
-                for warning in semantic_result.warnings:
-                    print warning
-            if not simple_check_is_clean(semantic_result):
+            val check_result = check_file(path)
+            if not compile_result_is_success(check_result):
+                val check_errors = compile_result_errors(check_result)
                 if not as_json:
-                    for diagnostic in semantic_result.diagnostics:
+                    for diagnostic in check_errors:
                         print diagnostic
-                    if semantic_result.diagnostics.len() == 0:
+                    if check_errors.len() == 0:
                         print "{path}: semantic check incomplete"
-                return if semantic_result.diagnostics.len() > 0: semantic_result.diagnostics.len() else: 1
+                return if check_errors.len() > 0: check_errors.len() else: 1
         if not as_json:
             for warning in host_gpu_warnings:
                 print "{path}: {warning}"

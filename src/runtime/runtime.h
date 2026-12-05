@@ -94,6 +94,16 @@ bool rt_is_debug_mode_enabled(void);
 bool rt_is_interpreter_runtime(void);
 bool rt_is_jit_runtime(void);
 
+/* Optional selected physical device controls v1. Bit 0 is FP32 RTE.
+ * Bit 1 is FP32 signed-zero, infinity and NaN preservation.
+ * Zero denotes unavailable or no reported capability. */
+int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token);
+int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expected_token);
+int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector);
+int64_t rt_vulkan_selected_device_resource_bounds_v1(int64_t expected_token, int64_t selector);
+int64_t rt_vulkan_async_session_static_origin_v1(int64_t session, int64_t expected_device_token);
+int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token);
+
 /* Runtime-owned gate for Simple's Vulkan dependency quarantine. */
 int64_t rt_vulkan_dependency_quarantine_lock(void);
 int64_t rt_vulkan_dependency_quarantine_unlock(void);
@@ -309,7 +319,8 @@ int64_t rt_file_lock_owned_release_v2(int64_t token);
  * use rt_file_read_text_at_checked instead. */
 const char* rt_file_read_text_at(const char* path, int64_t offset, int64_t size);
 int64_t  rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t size);
-int64_t     rt_file_write_text_at(int64_t path_value, int64_t offset_value, int64_t data_value);
+/* Tagged text handles and a raw byte offset. */
+int64_t     rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value);
 int         rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_file_fsync_cached(const uint8_t* path_ptr, uint64_t path_len);
 /* Nullable tagged RuntimeValue: nil on failure, owned byte array on success. */
@@ -332,7 +343,7 @@ uint64_t rt_read_cr3(void);
 void     rt_write_cr3(uint64_t value);
 uint64_t rt_read_cr3_raw(void);
 void     rt_write_cr3_raw(uint64_t value);
-int64_t  rt_volatile_read_u8(int64_t addr);
+uint8_t  rt_volatile_read_u8(int64_t addr);
 int64_t  rt_ptr_read_u8(int64_t addr, int64_t offset);
 void     rt_ptr_write_i16(int64_t addr, int64_t offset, int32_t value);
 int64_t  rt_ptr_write_bytes_raw(int64_t addr, int64_t offset, const void* src, int64_t len);
@@ -344,9 +355,9 @@ int64_t  rt_dyncall_3(int64_t fn_ptr, int64_t arg0, int64_t arg1, int64_t arg2);
 int64_t  rt_dyncall_4(int64_t fn_ptr, int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3);
 int64_t  rt_dyncall_5(int64_t fn_ptr, int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4);
 int64_t  rt_dyncall_6(int64_t fn_ptr, int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, int64_t arg5);
-int64_t  rt_volatile_read_u16(int64_t addr);
-int64_t  rt_volatile_read_u32(int64_t addr);
-int64_t  rt_volatile_read_u64(int64_t addr);
+uint16_t rt_volatile_read_u16(int64_t addr);
+uint32_t rt_volatile_read_u32(int64_t addr);
+uint64_t rt_volatile_read_u64(int64_t addr);
 void     rt_volatile_write_u8(int64_t addr, int64_t value);
 void     rt_volatile_write_u16(int64_t addr, int64_t value);
 void     rt_volatile_write_u32(int64_t addr, int64_t value);
@@ -430,6 +441,7 @@ int8_t   rt_value_as_bool(int64_t value);
 int8_t   rt_value_truthy(int64_t value);
 int64_t  rt_value_nil(void);
 int8_t   rt_value_is_nil(int64_t value);
+int8_t   rt_value_is_array(int64_t value);
 int8_t   rt_value_is_bool(int64_t value);
 int8_t   rt_value_is_int(int64_t value);
 void     rt_alloc_probe_reset_v1(void);
@@ -453,11 +465,45 @@ int64_t  rt_gpu_provider_backend_bits(int64_t backend_bit);
 int64_t  rt_gpu_provider_capability_bits(int64_t backend_bit);
 int64_t  rt_gpu_provider_identity(int64_t backend_bit);
 int64_t  rt_gpu_provider_generation(int64_t backend_bit);
+/* Retain the exact active authenticated CUDA mapping. No CUDA context or
+ * provider session is created. A positive token blocks mapping retirement.
+ * Release exactly once after the caller proves all dependent CUDA objects
+ * retired. These operations never load or select another provider. */
+int64_t  rt_cuda_provider_mapping_retain_v1(int64_t identity, int64_t generation);
+int64_t  rt_cuda_provider_mapping_release_v1(int64_t token, int64_t identity, int64_t generation);
+/* Observe the physical identity of the existing raw CUDA context route
+ * (ordinal and handle 0) through the exact retained authenticated mapping.
+ * With an owned detached context, only its creating thread can observe
+ * this witness while the context is outside a bracket. Returns 0 when
+ * unavailable. No mapping or CUDA context is created. */
+int64_t  rt_cuda_provider_mapping_selected_identity_v1(int64_t token, int64_t identity, int64_t generation);
+/* Bracket use of an exclusively owned, detached context from this mapping
+ * on the current thread. Enter returns a positive guard, 0 for unavailable,
+ * or a negative SIMPLE_GPU_STATUS_* error. A live or uncertain guard
+ * blocks mapping release and unload. Leave requires the same thread and
+ * guard. Success verifies exact restoration of the previous context. */
+int64_t  rt_cuda_provider_context_scope_enter_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context);
+int64_t  rt_cuda_provider_context_scope_leave_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t guard);
+/* Create one owned, detached Processing context on CUDA device handle 0.
+ * Its optional raw surface must be present before any context mutation.
+ * Returns a positive handle only after restoring the previous context.
+ * Destruction must use its exact mapping, context and creating thread with
+ * no bracket active. Uncertain mutation keeps the mapping quarantined. */
+int64_t  rt_cuda_provider_context_create_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation);
+int64_t  rt_cuda_provider_context_destroy_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context);
+
 int64_t  rt_gpu_provider_artifact_digest_word(int64_t backend_bit, int64_t word);
 /* Bounded thread-local copy; valid until the next path query on this thread. */
 const char* rt_gpu_provider_path(int64_t backend_bit);
 /* Returns 0 while pinned calls are draining; retry to perform the close. */
 int64_t  rt_gpu_provider_unload(int64_t backend_bit);
+int64_t  rt_cuda_processing_buffer_probe_begin_v1(
+    int64_t ordinal, int64_t bytes, int64_t packet, int64_t size);
+int64_t  rt_cuda_processing_buffer_probe_drain_v1(int64_t packet, int64_t size);
 int64_t  rt_gpu_provider_session_open(int64_t backend_bit, int64_t device);
 int64_t  rt_gpu_provider_session_close(int64_t backend_bit, int64_t session);
 int64_t  rt_gpu_provider_resource_alloc(int64_t backend_bit, int64_t session,
@@ -625,6 +671,8 @@ int64_t  rt_string_concat(int64_t left, int64_t right);
 int64_t  rt_tls_client_connect(int64_t host, int64_t port);
 int64_t  rt_tls_client_connect_with_sni(int64_t host, int64_t port, int64_t server_name);
 int64_t  rt_tls_client_connect_address_with_sni_timeout(int64_t address, int64_t port, int64_t server_name, int64_t timeout_ms);
+/* STARTTLS: wrap an already-connected rt_io_tcp fd; owns it only on success. */
+int64_t  rt_tls_client_upgrade_tcp(int64_t tcp_fd, int64_t server_name);
 int64_t  rt_tls_client_write(int64_t handle, int64_t data);
 int64_t  rt_tls_client_write_timeout(int64_t handle, int64_t data, int64_t timeout_ms);
 int64_t  rt_tls_client_read(int64_t handle, int64_t max_bytes);
@@ -647,10 +695,12 @@ int64_t  rt_opt_i64_to_string(int64_t raw);
 int64_t  rt_opt_value_to_string(int64_t v);
 int64_t  rt_opt_bool_to_string(int64_t raw);
 int64_t  rt_opt_f64_to_string(int64_t raw);
+int64_t  rt_opt_f64_value_to_string(int64_t v);
 int64_t  rt_value_to_string(int64_t value);
 int64_t  rt_function_not_found(const uint8_t* name, uint64_t len);
 int64_t  rt_method_not_found(const uint8_t* type_name, uint64_t type_len,
                              const uint8_t* method_name, uint64_t method_len);
+int64_t  rt_value_not_callable(int64_t callee);
 int64_t  rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const uint64_t* argv);
 SplArray* rt_array_new(int64_t cap);
 SplArray* rt_f64_array_alloc(int64_t len);
@@ -660,6 +710,7 @@ SplArray* rt_array_new_uninit(int64_t cap);
 /* 1 when the array is packed bytes ([u8]), 0 when tagged int64 slots. */
 int rt_array_is_byte_packed(SplArray* value);
 SplArray* rt_array_new_with_cap_u64(int64_t cap);
+SplArray* rt_array_new_with_cap_f64(int64_t cap);
 /* Capacity-reserving constructors (len 0), C twins of the Rust runtime family. */
 SplArray* rt_array_new_with_cap(int64_t cap);
 SplArray* rt_array_new_with_cap_text(int64_t cap);
@@ -839,6 +890,13 @@ int64_t  rt_typed_words_i64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_words_i64_push(SplArray* array, int64_t value);
 int8_t   rt_typed_words_i64_set(SplArray* array, int64_t idx, int64_t value);
 void     rt_typed_words_byte_write_trap(void);
+void     rt_trap_index_oob(int64_t array, int64_t index);
+void     rt_trap_div_zero(int64_t is_modulo);
+/* Packed [f64] lane (raw doubles in `data`); see runtime_native.c. */
+double   rt_typed_f64_at(SplArray* array, int64_t idx);
+int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
+int8_t   rt_typed_f64_push(SplArray* array, double value);
+void     rt_typed_f64_store_type_trap(void);
 int64_t  rt_typed_words_u64_raw_data_at(int64_t data_ptr, int64_t idx);
 int8_t   rt_typed_words_u64_store_known_data_at(
     int64_t header_ptr,
@@ -857,6 +915,8 @@ int64_t  rt_http_get(int64_t url);
 int64_t  rt_http_request(int64_t method, int64_t url, int64_t headers, int64_t body);
 int64_t  rt_http_request_v2(int64_t method, int64_t url, int64_t headers,
                             int64_t body, int64_t timeout_ms);
+int64_t  rt_win_https_get_bounded_v1(int64_t url, int64_t address, int64_t headers,
+                                    int64_t timeout_ms, int64_t max_body);
 int64_t  rt_http_download(int64_t url, int64_t output_path);
 int64_t  rt_io_tcp_socket_create(int64_t family);
 int64_t  rt_io_tcp_bind(int64_t addr);
@@ -874,6 +934,7 @@ int64_t  rt_io_socket_send_nosigpipe(int64_t fd, int64_t data);
 int64_t  rt_io_tcp_write_text(int64_t fd, int64_t text);
 int64_t  rt_io_tcp_write_bytes(int64_t fd, int64_t data);
 bool     rt_io_tcp_flush(int64_t fd);
+int64_t  rt_io_tcp_probe_peer(int64_t fd);  /* 0=Alive 1=Closed 2=DataPending 3=Unsupported */
 bool     rt_io_tcp_close(int64_t fd);
 int64_t  rt_io_tcp_local_addr(int64_t fd);
 int64_t  rt_io_tcp_peer_addr(int64_t fd);
@@ -906,9 +967,12 @@ void     rt_http_client_destroy(int64_t client);
 int64_t  rt_gui_get_glyph_8x16(int32_t codepoint);
 int64_t  rt_jit_cleanup(int64_t handle);
 int64_t  rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
+int64_t  rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload);
 int64_t  rt_enum_id(int64_t value);
 int64_t  rt_enum_discriminant(int64_t value);
 int64_t  rt_enum_payload(int64_t value);
+/* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
+int64_t  rt_enum_release_fresh(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
  * handoffs: 1 for a tagged or raw/untagged class reference outside the zero
  * page. This is a FORMATION check, not liveness -- see runtime_native.c. */
@@ -933,6 +997,7 @@ int64_t  rt_get(int64_t collection, int64_t idx);
 int8_t   rt_index_set(int64_t collection, int64_t idx, int64_t value);
 int64_t  rt_string_eq(int64_t left, int64_t right);
 int64_t  rt_native_eq(int64_t left, int64_t right);
+int64_t  rt_value_eq(int64_t left, int64_t right);
 int64_t  rt_native_neq(int64_t left, int64_t right);
 /* Ordering counterpart of rt_native_eq (strcmp-style signed result). Backs the
  * codegen `<`/`<=`/`>`/`>=` arm when neither operand is statically typed. */
@@ -967,6 +1032,9 @@ int64_t  rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit);
 int64_t  rt_string_join(int64_t array, int64_t separator);
 int8_t   rt_contains(int64_t collection, int64_t value);
 int64_t  rt_unwrap_or_self(int64_t value);
+int64_t  rt_option_float_bits(int64_t value);
+int64_t  rt_option_float_tag(int64_t value);
+int64_t  rt_option_float_pack(int64_t cached, int64_t tag, double value);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
 int64_t  rt_unwrap_or_trap(int64_t value);
 
@@ -1014,6 +1082,7 @@ int64_t  rt_gpu_atomic_exchange(int64_t a, int64_t b);  /* NAMED TRAP */
 int64_t  rt_gpu_atomic_xchg_i64(int64_t a, int64_t b);  /* NAMED TRAP */
 int64_t  rt_gpu_atomic_cmpxchg_i64(int64_t a, int64_t b, int64_t c);  /* NAMED TRAP */
 int8_t   rt_is_none(int64_t value);
+int8_t   rt_is_none_variant(int64_t value);
 int8_t   rt_is_some(int64_t value);
 /* `.?` presence: nil/None or an EMPTY array/dict/string is absent. */
 int8_t   rt_is_present(int64_t value);
@@ -1112,6 +1181,7 @@ int64_t  rt_string_to_int(int64_t value);
 int64_t  rt_string_to_int_lenient(int64_t value);
 int64_t  rt_to_int_dynamic(int64_t value);
 int64_t  rt_any_to_int(int64_t value);
+int64_t  rt_any_to_int_opt(int64_t value);
 void     rt_print_str(const uint8_t* ptr, uint64_t len);
 void     rt_println_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprint_str(const uint8_t* ptr, uint64_t len);
@@ -1375,6 +1445,16 @@ int64_t* rt_process_run_bounded_environment_tuple_v1(const char* cmd,uint64_t cm
 int64_t rt_process_spawn_async_environment_v1(const char* cmd,uint64_t cmd_len,
     SplArray* args,SplArray* environment,int64_t mode);
 #endif
+/* Text-ABI explicit child environment ("KEY=VALUE" entries; mode 0 overlay,
+ * 1 exact). PID > 0, -22 rejected request, -1 spawn failure. The piped form
+ * joins the rt_process_spawn_piped registry; the async form the wait registry. */
+int64_t rt_process_spawn_piped_environment_v1(const char* cmd, SplArray* args,
+    SplArray* environment, int64_t mode);
+int64_t rt_process_spawn_async_env_v1(const char* cmd, SplArray* args,
+    SplArray* environment, int64_t mode);
+/* Bounded readiness of a piped child stream (1 stdout, 2 stderr): 1 ready,
+ * 0 timeout, -2 unknown child, -3 stream not piped, -5 OS error, -22 invalid. */
+int64_t rt_process_wait_readable_v1(int64_t pid, int64_t stream, int64_t timeout_ms);
 int64_t  rt_process_spawn_guarded(const char* cmd, const char** args, int64_t arg_count);
 /* Spawn the installed MCP wrapper with inherited stdio; result is waitable. */
 int64_t  rt_process_spawn_inherit(void);
@@ -1597,6 +1677,17 @@ SplArray* rt_linux_group_collect_v1(int64_t token);
 /* ===== Process Piped (editor LSP transport) ===== */
 
 int64_t     rt_process_spawn_piped(const char* cmd, SplArray* args);
+/* Split-stderr / byte-safe piped family (runtime_process.c; Rust twin in
+ * compiler_rust/runtime/src/piped_process_observer.rs). Spawn gives stderr its
+ * own pipe (legacy spawn merges it into stdout on Windows, inherits on POSIX).
+ * Every read/write is one nonblocking step; byte reads return [] when idle.
+ * stderr state: -2 not separately piped, -1 error/unknown, 0 open, 1 EOF. */
+int64_t     rt_process_spawn_piped_split_v1(const char* cmd, int64_t cmd_len, SplArray* args);
+SplArray*   rt_process_read_stdout_bytes_v1(int64_t pid, int64_t max_bytes);
+SplArray*   rt_process_read_stderr_bytes_v1(int64_t pid, int64_t max_bytes);
+const char* rt_process_read_stderr(int64_t pid);
+int64_t     rt_process_stderr_state_v1(int64_t pid);
+int64_t     rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_t offset, int64_t max_bytes);
 /* Additive v1 receipt [version=1, state=-1/0/1, actual_exit_code, native_error].
  * Query only before close; success requires drained stdout and observed/reaped
  * leader status. No status is fabricated from ECHILD or close success. */
@@ -1654,6 +1745,7 @@ bool        rt_process_close_pinned_executable_owned(int64_t handle);
 int64_t     rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path_len);
 int         rt_process_close_pinned_executable_owned_value(int64_t handle);
 SplArray*   rt_process_pinned_executable_sha256_value(int64_t handle);
+SplArray*   rt_process_pinned_executable_producer_sha256_value(int64_t handle);
 /* Runtime-private borrow of an opaque owned pin.  Returns a CLOEXEC duplicate held
  * independently of the caller's handle, or -1; it is not a language ABI. */
 int64_t     rt_process_acquire_pinned_executable(int64_t handle);
@@ -1965,12 +2057,21 @@ int64_t spl_dlclose(int64_t handle);
 int64_t spl_wffi_try_call_i64_c(void* fptr, const int64_t* args, int64_t nargs, int64_t* out);
 int64_t spl_wffi_call_i64_c(void* fptr, int64_t* args, int64_t nargs);
 int64_t spl_wffi_call_i64(int64_t fptr, int64_t args_value, int64_t nargs);
+/* Raw addresses from a pinned, admitted CUTLASS V1 mapping and owned records. */
+int64_t spl_wffi_cutlass_gemm_inspect_v1(int64_t fptr, int64_t gemm, int64_t result);
+int64_t spl_wffi_cutlass_gemm_submit_v1(int64_t fptr, int64_t gemm,
+                                       int64_t submission, int64_t result);
+int64_t spl_wffi_tile_aot_executor_prepare_v1(int64_t fptr, int64_t prepare, int64_t result);
+int64_t spl_wffi_tile_aot_executor_retire_v1(int64_t fptr, int64_t context,
+                                            int64_t stream, int64_t result);
 int64_t spl_wffi_call_i32_i64_u32_u32_f64_bits(int64_t fptr, int64_t arg0,
                                                  int64_t arg1, int64_t arg2,
                                                  int64_t arg3_bits);
 int64_t rt_bytes_from_raw(int64_t ptr, int64_t len);
+int64_t spl_static_llvm_coff_baseline_object_v1(int64_t ir_bytes);
 int64_t spl_backend_plugin_run_v1(int64_t path_bytes, int64_t request_bytes,
                                   int64_t mir_bytes);
+int64_t spl_backend_plugin_describe_v1(int64_t provider_bytes);
 int64_t spl_backend_plugin_batch_open_v1(int64_t provider_bytes,
                                          int64_t request_bytes);
 int64_t spl_backend_plugin_batch_compile_v1(int64_t batch_handle,
@@ -2503,6 +2604,7 @@ void     rt_rank_select_free(int64_t handle);
 /* Workspace storage ABI: tagged text, scalar leases, no cleanup side effects. */
 #include "runtime_workspace_storage_v1.h"
 #include "runtime_retained_private_credential_v1.h"
+#include "runtime_privdrop_v1.h"
 
 /* Forward decl: RtCoreString is defined in runtime_native.c */
 struct RtCoreString;

@@ -1,0 +1,344 @@
+# Additive read-only RC1 package evidence profile. Does not build, extract,
+# qualify, admit, activate or publish. A prior trusted persisted admission must
+# already bind the exact physical manifest and Windows qualification receipt.
+use app.release.policy.{ReleaseCheck}
+use app.release.candidate_authority.{load_candidate_status, plan_persisted_candidate_promotion}
+use app.release.support_policy.{parse_support_policy, check_single_job_coverage}
+use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_checksum_records}
+use app.devhub.version_manifest.{VersionManifest, parse_version_manifest}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
+
+pub val WINDOWS_RC1_PACKAGE_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk"
+pub val WINDOWS_RC1_SIDECAR_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk.release.sdn"
+
+pub struct WindowsRc1PackageFileEvidence:
+    sha256: text
+    @allow(primitive_api) # reason: exact retained artifact byte length checked against the admitted release sidecar
+    length: i64
+
+# An observation of the selected bytes, not permission to publish. A later
+# consumer must check a private staging inventory against persisted admission.
+pub struct WindowsRc1PromotionEvidence:
+    candidate_identity: text
+    state_digest: text
+    commit_sha: text
+    artifact_manifest_sha256: text
+    qualification_sha256: text
+    artifact_names: [text]
+    artifact_sha256: [text]
+    @allow(primitive_api) # reason: exact observed package byte length without a new release identity
+    package_length: i64
+
+pub fn windows_rc1_package_artifact_names() -> [text]:
+    var names = windows_rc1_artifact_names()
+    names.push(WINDOWS_RC1_PACKAGE_NAME)
+    names.push(WINDOWS_RC1_SIDECAR_NAME)
+    names
+
+fn _package_check(validity: Result<(), text>) -> ReleaseCheck:
+    match validity:
+        case Ok(_): ReleaseCheck(valid: true, reason: "")
+        case Err(reason): ReleaseCheck(valid: false, reason: reason)
+
+pub fn check_windows_rc1_package_checksum_records(manifest: text, digests: [text]) -> ReleaseCheck:
+    _package_check(_check_package_records(manifest, digests))
+
+fn _check_package_records(manifest: text, digests: [text]) -> Result<(), text>:
+    val names = windows_rc1_package_artifact_names()
+    val rows = manifest.split("\n")
+    if digests.len() != 8 or rows.len() != 9:
+        return Err("Windows RC1 package profile requires exactly eight ordered checksum records")
+    if rows[8] != "":
+        return Err("Windows RC1 package profile requires exactly eight ordered checksum records")
+    var legacy_source = ""
+    var legacy_digests: [text] = []
+    for index in 0..6:
+        legacy_source = legacy_source + rows[index] + "\n"
+        legacy_digests.push(digests[index])
+    val legacy = check_windows_rc1_checksum_records(legacy_source, legacy_digests)
+    if not legacy.valid: return Err(legacy.reason)
+    for index in 6..8:
+        if not sha256_lower_hex_valid(digests[index]) or rows[index] != digests[index] + "  " + names[index]:
+            return Err("Windows RC1 package checksum records differ from the selected artifact bytes")
+    Ok(())
+
+# Binding-only pure seam for focused regressions. It does not establish that the
+# supplied bytes, version model or file evidence were admitted or runtime-tested.
+pub fn check_windows_rc1_package_sidecar_bytes(data: [u8], sidecar_sha256: text,
+        archive: WindowsRc1PackageFileEvidence, version: VersionManifest) -> ReleaseCheck:
+    _package_check(_check_package_sidecar(data, sidecar_sha256, archive, version))
+
+fn _check_package_sidecar(data: [u8], sidecar_sha256: text,
+        archive: WindowsRc1PackageFileEvidence, version: VersionManifest) -> Result<(), text>:
+    if not version.valid or version.schema != "simple-release-version/1" or version.product != "simple" or
+            version.semver != "1.0.0-rc.1" or version.channel != "rc" or
+            version.package_format < 1 or version.compiler_abi < 0:
+        return Err("Windows RC1 package requires the canonical RC1 version and compatibility authority")
+    if not sha256_lower_hex_valid(archive.sha256) or archive.length < 18 or archive.length > 1099511627776:
+        return Err("Windows RC1 package archive evidence is invalid")
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: version.semver, kind: "compiler")
+    val sidecar = decode_package_release_sidecar(data,
+        PackageReleaseSidecarBinding(identity: identity, sha256: sidecar_sha256, length: data.len()))?
+    if sidecar.artifacts.candidates.len() != 1:
+        return Err("Windows RC1 package sidecar must describe exactly its admitted Windows artifact")
+    val artifact = sidecar.artifacts.candidates[0]
+    if artifact.sha256 != archive.sha256 or artifact.length != archive.length:
+        return Err("Windows RC1 package sidecar differs from the admitted archive digest or length")
+    val variant = artifact.variant
+    if variant.role != "distribution" or variant.host != "x86_64-pc-windows-msvc" or variant.profile != "release" or
+            variant.package_epoch != version.package_format:
+        return Err("Windows RC1 package sidecar variant differs from the selected release profile")
+    match variant.compiler_abi:
+        case Some(value):
+            if value != version.compiler_abi: return Err("Windows RC1 package compiler ABI differs from version authority")
+        case None: return Err("Windows RC1 package sidecar requires the canonical compiler ABI")
+    match variant.cpu_baseline:
+        case Some(value):
+            if value != "x86_64": return Err("Windows RC1 package CPU baseline differs from its profile")
+        case None: return Err("Windows RC1 package requires an explicit x86_64 CPU baseline")
+    if variant.libc.? or variant.minimum_libc.? or variant.runtime_abi.? or variant.plugin_abi.?:
+        return Err("Windows RC1 package sidecar contains an unselected compatibility dimension")
+    match variant.phase:
+        case Some(phase):
+            if phase.schema != "simple-bootstrap-phase/1" or phase.number != 4:
+                return Err("Windows RC1 package requires the selected Phase4 schema and phase")
+        case None: return Err("Windows RC1 package sidecar requires Phase4")
+    Ok(())
+
+@allow(primitive_api) # reason: immutable candidate attempt number preserves existing persisted release lookup protocol
+pub fn check_windows_rc1_packaged_local_artifacts(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, artifact_dir: text) -> ReleaseCheck:
+    val planned = plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, artifact_dir)
+    match planned:
+        case Err(reason): return ReleaseCheck(valid: false, reason: reason)
+        case Ok(expected):
+            match _open_verified_windows_rc1_batch_after_plan(root, version, attempt, state_digest, artifact_dir, expected):
+                case Err(reason): ReleaseCheck(valid: false, reason: reason)
+                case Ok(opened):
+                    var batch = opened
+                    if not batch.close(): return ReleaseCheck(valid: false, reason: "Cannot close verified Windows promotion batch")
+                    ReleaseCheck(valid: true, reason: "")
+
+@allow(primitive_api) # reason: exact persisted candidate attempt counter, not new admission authority
+pub fn plan_windows_rc1_packaged_artifact_promotion(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, artifact_dir: text) -> Result<WindowsRc1PromotionEvidence, text>:
+    if version != "1.0.0-rc.1" or target != "x86_64-pc-windows-msvc" or artifact_dir == "":
+        return Err("Windows RC1 package profile requires RC1, Windows MSVC and an artifact directory")
+    val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not promotion.valid: return Err(promotion.reason)
+    val status = load_candidate_status(root, version, attempt)
+    if not status.valid or not status.admission_present or status.state_digest != state_digest:
+        return Err("Windows RC1 persisted admission changed during package preflight")
+    val support_path = root + "/release/support.sdn"
+    val support_bytes = file_read_regular_no_follow_bounded_bytes(support_path, 1048576)?
+    if package_bytes_sha256(support_bytes)? != status.admission.support_manifest_sha256:
+        return Err("Windows RC1 support policy differs from admitted policy")
+    val policy = parse_support_policy(validated_utf8_bytes_to_text_linear(support_bytes)?)
+    val coverage = check_single_job_coverage(policy, "rc", target)
+    if coverage != "": return Err(coverage)
+    val manifest_path = artifact_dir + "/artifacts.sha256"
+    val checksum_bytes = file_read_regular_no_follow_bounded_bytes(manifest_path, 16384)?
+    if package_bytes_sha256(checksum_bytes)? != status.admission.artifact_manifest_sha256:
+        return Err("Windows RC1 package manifest differs from persisted admission")
+    val checksum_source = validated_utf8_bytes_to_text_linear(checksum_bytes)?
+    var digests: [text] = []
+    for name in windows_rc1_artifact_names():
+        match file_hash_sha256(artifact_dir + "/" + name):
+            case Some(value): digests.push(value)
+            case None: return Err("Windows RC1 required artifact could not be hashed: " + name)
+    val archive = _observe_package_file(artifact_dir + "/" + WINDOWS_RC1_PACKAGE_NAME)?
+    digests.push(archive.sha256)
+    val sidecar = file_read_regular_no_follow_bounded_bytes(artifact_dir + "/" + WINDOWS_RC1_SIDECAR_NAME, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+    val sidecar_sha256 = package_bytes_sha256(sidecar)?
+    digests.push(sidecar_sha256)
+    _check_package_records(checksum_source, digests)?
+    if digests[3] != status.admission.support_manifest_sha256:
+        return Err("Windows RC1 packaged support policy differs from admission")
+    match file_hash_sha256(artifact_dir + "/qualification.json"):
+        case Some(value):
+            if value != status.admission.qualification_receipt_sha256:
+                return Err("Windows RC1 qualification receipt differs from admission")
+        case None: return Err("Windows RC1 qualification receipt could not be hashed")
+    # Read, hash and parse the SAME bounded version bytes through the existing
+    # version parser used by release.version_authority.load_repository_version.
+    val version_bytes = file_read_regular_no_follow_bounded_bytes(root + "/release/version.sdn", 1048576)?
+    if package_bytes_sha256(version_bytes)? != status.admission.version_manifest_sha256:
+        return Err("Windows RC1 version authority differs from persisted admission")
+    val manifest = parse_version_manifest(validated_utf8_bytes_to_text_linear(version_bytes)?)
+    _check_package_sidecar(sidecar, sidecar_sha256, archive, manifest)?
+    val final_plan = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not final_plan.valid: return Err(final_plan.reason)
+    Ok(WindowsRc1PromotionEvidence(candidate_identity: status.candidate_identity, state_digest: status.state_digest,
+        commit_sha: status.candidate.commit_sha, artifact_manifest_sha256: status.admission.artifact_manifest_sha256,
+        qualification_sha256: status.admission.qualification_receipt_sha256, artifact_names: windows_rc1_package_artifact_names(),
+        artifact_sha256: digests, package_length: archive.length))
+
+# Re-read the same persisted authority and observe the actual staging files.
+# This does not retain file handles or confer authorization to mutate a remote
+# release; a publishing owner must protect and consume the verified bytes.
+@allow(primitive_api) # reason: existing exact attempt lookup counter
+pub fn verify_windows_rc1_staged_promotion(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<(), text>:
+    val actual = plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, staging_dir)?
+    if expected.candidate_identity != actual.candidate_identity or expected.state_digest != actual.state_digest or
+            expected.commit_sha != actual.commit_sha or expected.artifact_manifest_sha256 != actual.artifact_manifest_sha256 or
+            expected.qualification_sha256 != actual.qualification_sha256 or expected.package_length != actual.package_length:
+        return Err("Windows RC1 staged promotion evidence differs from the selected admission or package")
+    if expected.artifact_names.len() != actual.artifact_names.len() or expected.artifact_sha256.len() != actual.artifact_sha256.len():
+        return Err("Windows RC1 staged promotion inventory is incomplete")
+    for index in 0..actual.artifact_names.len():
+        if expected.artifact_names[index] != actual.artifact_names[index] or expected.artifact_sha256[index] != actual.artifact_sha256[index]:
+            return Err("Windows RC1 staged promotion inventory differs from the selected artifact bytes")
+    Ok(())
+
+# The consumer's only eligible input names; no directory globbing or arbitrary
+# relative paths. These are distinct from the eight checksum-record names.
+pub fn windows_rc1_staged_promotion_names() -> [text]:
+    windows_rc1_package_artifact_names() + ["artifacts.sha256", "qualification.json"]
+
+# Retains the exact selected file after validating both the complete staging
+# evidence and the retained file's own digest. Caller owns close on every path.
+# The consumer must read this owner (not reopen a path), check identity at end,
+# and verify the complete uploaded draft before any separate publish operation.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn open_verified_windows_rc1_staged_artifact(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence,
+        name: text) -> Result<RetainedFile, text>:
+    val names = windows_rc1_staged_promotion_names()
+    var selected = -1
+    for index in 0..names.len():
+        if names[index] == name: selected = index
+    if selected < 0: return Err("Windows RC1 staged artifact name is not selected")
+    verify_windows_rc1_staged_promotion(root, version, attempt, state_digest, target, staging_dir, expected)?
+    val digests = expected.artifact_sha256 + [expected.artifact_manifest_sha256, expected.qualification_sha256]
+    var owner = retained_file_open_under_root_v1(staging_dir, name, 1099511627776u64)?
+    val verified = _verify_retained_staged_artifact(owner, digests[selected], name, expected, root, version, attempt, state_digest)
+    match verified:
+        case Ok(_): return Ok(owner)
+        case Err(reason):
+            if not owner.close(): return Err("Cannot close rejected retained Windows promotion artifact: " + reason)
+            return Err(reason)
+
+# One bounded owner for the complete selected promotion inventory. All ten
+# descriptors are retained before any consumer receives a successful result.
+# Consumers must not close individual descriptors or reopen their paths.
+class WindowsRc1RetainedPromotionBatch:
+    names: [text]
+    owners: [RetainedFile]
+    var closed: bool
+
+    me close() -> bool:
+        if self.closed: return false
+        self.closed = true
+        _close_promotion_owners(self.owners)
+
+fn _close_promotion_owners(owners: [RetainedFile]) -> bool:
+    var closed_all = true
+    for item in owners:
+        var owner = item
+        if not owner.close(): closed_all = false
+    closed_all
+
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn open_verified_windows_rc1_staged_batch(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<WindowsRc1RetainedPromotionBatch, text>:
+    verify_windows_rc1_staged_promotion(root, version, attempt, state_digest, target, staging_dir, expected)?
+    _open_verified_windows_rc1_batch_after_plan(root, version, attempt, state_digest, staging_dir, expected)
+
+# Private helper used only after full staged or local preflight. The retained
+# manifest and all descriptors are independently bound to persisted admission.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+fn _open_verified_windows_rc1_batch_after_plan(root: text, version: text, attempt: i64,
+        state_digest: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<WindowsRc1RetainedPromotionBatch, text>:
+    val names = windows_rc1_staged_promotion_names()
+    var owners: [RetainedFile] = []
+    for name in names:
+        val opened = retained_file_open_under_root_v1(staging_dir, name, 1099511627776u64)
+        match opened:
+            case Err(reason):
+                if not _close_promotion_owners(owners): return Err("Cannot close partial Windows promotion batch: " + reason)
+                return Err(reason)
+            case Ok(owner): owners.push(owner)
+    val batch = WindowsRc1RetainedPromotionBatch(names: names, owners: owners, closed: false)
+    match verify_windows_rc1_retained_batch(root, version, attempt, state_digest, expected, batch):
+        case Ok(_): Ok(batch)
+        case Err(reason):
+            if not _close_promotion_owners(owners): return Err("Cannot close rejected Windows promotion batch: " + reason)
+            Err(reason)
+
+# Revalidate the exact retained bytes and authority at the consumer boundary.
+# This does not attest the bytes received remotely or authorize publication.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn verify_windows_rc1_retained_batch(root: text, version: text, attempt: i64,
+        state_digest: text, expected: WindowsRc1PromotionEvidence, batch: WindowsRc1RetainedPromotionBatch) -> Result<(), text>:
+    val names = windows_rc1_staged_promotion_names()
+    val digests = expected.artifact_sha256 + [expected.artifact_manifest_sha256, expected.qualification_sha256]
+    if batch.closed or batch.names != names or batch.owners.len() != names.len() or digests.len() != names.len() or expected.artifact_names != windows_rc1_package_artifact_names() or expected.state_digest != state_digest:
+        return Err("Windows RC1 retained promotion batch does not match selected inventory")
+    val status = load_candidate_status(root, version, attempt)
+    if not status.valid or not status.admission_present or status.state_digest != state_digest or status.candidate_identity != expected.candidate_identity or status.candidate.commit_sha != expected.commit_sha or status.admission.artifact_manifest_sha256 != expected.artifact_manifest_sha256 or status.admission.qualification_receipt_sha256 != expected.qualification_sha256:
+        return Err("Windows RC1 retained promotion batch admission changed")
+    val manifest_owner = batch.owners[8]
+    if manifest_owner.size > 16384u64: return Err("Windows RC1 retained promotion manifest exceeds its bound")
+    val manifest_bytes = retained_file_read_exact_at(manifest_owner, 0u64, manifest_owner.size as i64)?
+    if package_bytes_sha256(manifest_bytes)? != status.admission.artifact_manifest_sha256:
+        return Err("Windows RC1 retained promotion manifest differs from admission")
+    _check_package_records(validated_utf8_bytes_to_text_linear(manifest_bytes)?, expected.artifact_sha256)?
+    for index in 0..names.len():
+        _verify_retained_staged_artifact(batch.owners[index], digests[index], names[index], expected, root, version, attempt, state_digest)?
+    for owner in batch.owners:
+        retained_file_identity_unchanged(owner)?
+    val final_plan = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not final_plan.valid: return Err(final_plan.reason)
+    Ok(())
+
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+fn _verify_retained_staged_artifact(owner: RetainedFile, digest: text, name: text,
+        expected: WindowsRc1PromotionEvidence, root: text, version: text, attempt: i64,
+        state_digest: text) -> Result<(), text>:
+    val actual = _hash_retained_artifact(owner)?
+    if actual.sha256 != digest: return Err("Windows RC1 retained promotion artifact differs from admission: " + name)
+    if name == WINDOWS_RC1_PACKAGE_NAME and actual.length != expected.package_length:
+        return Err("Windows RC1 retained promotion archive length differs from admission")
+    val current = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not current.valid: return Err(current.reason)
+    retained_file_identity_unchanged(owner)?
+    Ok(())
+
+fn _observe_package_file(path: text) -> Result<WindowsRc1PackageFileEvidence, text>:
+    var owner = retained_file_open(path, 1099511627776u64, false)?
+    val observed = _hash_package_file(owner)
+    if not owner.close(): return Err("Cannot close the retained Windows package archive")
+    observed
+
+fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEvidence, text>:
+    if owner.size < 18u64: return Err("Windows package archive is empty or truncated")
+    _hash_retained_artifact(owner)
+
+fn _hash_retained_artifact(owner: RetainedFile) -> Result<WindowsRc1PackageFileEvidence, text>:
+    var hash = sha256_stream_v1_new()
+    var offset = 0u64
+    while offset < owner.size:
+        val remaining = owner.size - offset
+        val count = if remaining < 65536u64: remaining as i64 else: 65536
+        val bytes = retained_file_read_exact_at(owner, offset, count)?
+        if bytes.len() != count or not hash.update(bytes): return Err("Cannot hash retained Windows package archive")
+        offset = offset + (count as u64)
+    retained_file_identity_unchanged(owner)?
+    match hash.finish_hex():
+        case Some(value): Ok(WindowsRc1PackageFileEvidence(sha256: value, length: owner.size as i64))
+        case None: Err("Cannot finalize Windows package archive SHA-256")
+
+export windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_records
+export check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts
+export WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion
+export windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact
+
+export WindowsRc1RetainedPromotionBatch, open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch

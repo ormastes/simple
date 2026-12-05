@@ -1,0 +1,149 @@
+# Backend-local COMDAT selection for the relocatable capsule transform.
+# No PE layout, archive extraction, filesystem IO or admission policy.
+use compiler.backend.linker.coff.coff_object.{CoffObject, CoffSection, coff_symbol_at_table_index}
+
+fn _capsule_u32(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) | ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+fn _capsule_gnu_unwind_parents(objects: [CoffObject]) -> Result<[[i64]], text>:
+    # Clang GNU uses ANY .pdata$FUNC/.xdata$FUNC rather than MSVC associative
+    # auxiliaries. Treat only this proven relocation-linked group as owned by
+    # FUNC; ordinary static COMDAT leaders remain independently object-local.
+    var result: [[i64]] = []
+    for object in objects:
+        var parents: [i64] = []
+        var unwind_sections: {text: i64} = {}
+        for si in 0..object.sections.len():
+            parents = parents.push(-1)
+            val name = object.sections[si].name
+            if name.starts_with(".pdata$") or name.starts_with(".xdata$"):
+                if unwind_sections.has(name): return Err("capsule duplicate named GNU unwind contribution")
+                unwind_sections[name] = si
+        var functions: {text: i64} = {}
+        for symbol in object.symbols:
+            if symbol.storage_class != 2 or symbol.section_number <= 0: continue
+            val si = symbol.section_number - 1
+            val section = object.sections[si]
+            if section.name != ".text$" + symbol.name or section.comdat_selection != 2 or (section.characteristics & 0x1000) == 0: continue
+            if symbol.value != 0: return Err("capsule GNU unwind function has a nonzero contribution offset")
+            if functions.has(symbol.name): return Err("capsule duplicate GNU unwind function key")
+            functions[symbol.name] = si
+        for name in functions.keys():
+            val pdata_name = ".pdata$" + name
+            val xdata_name = ".xdata$" + name
+            if not unwind_sections.has(pdata_name) and not unwind_sections.has(xdata_name): continue
+            if not unwind_sections.has(pdata_name) or not unwind_sections.has(xdata_name): return Err("capsule incomplete GNU unwind group")
+            val pi = unwind_sections[pdata_name]
+            val xi = unwind_sections[xdata_name]
+            val fi = functions[name]
+            val pdata = object.sections[pi]
+            val xdata = object.sections[xi]
+            if pdata.comdat_selection == 5 and xdata.comdat_selection == 5: continue
+            if pdata.comdat_selection != 2 or xdata.comdat_selection != 2 or (pdata.characteristics & 0x1000) == 0 or (xdata.characteristics & 0x1000) == 0 or pdata.comdat_key != "" or xdata.comdat_key != "":
+                return Err("capsule unsupported GNU unwind COMDAT ownership")
+            if pdata.data.len() != 12 or pdata.relocations.len() != 3 or xdata.data.len() < 4:
+                return Err("capsule unsupported GNU unwind record layout")
+            if _capsule_u32(pdata.data, 0) != 0 or _capsule_u32(pdata.data, 8) != 0 or _capsule_u32(pdata.data, 4) <= 0 or _capsule_u32(pdata.data, 4) > object.sections[fi].raw_size:
+                return Err("capsule invalid GNU unwind begin/end addends")
+            for ri in 0..3:
+                val relocation = pdata.relocations[ri]
+                if relocation.virtual_address != ri * 4 or relocation.relocation_type != 3: return Err("capsule unsupported GNU unwind relocation layout")
+                val target = coff_symbol_at_table_index(object, relocation.symbol_index)
+                if target.is_err(): return Err(target.unwrap_err())
+                val symbol = target.unwrap()
+                val expected = if ri == 2: xi else: fi
+                if symbol.section_number != expected + 1 or symbol.value != 0 or symbol.storage_class != 3 or symbol.name != object.sections[expected].name:
+                    return Err("capsule GNU unwind relocation targets a different contribution")
+            parents[pi] = fi
+            parents[xi] = fi
+        result = result.push(parents)
+    Ok(result)
+
+fn _capsule_exact_sections(left_object: CoffObject, left: CoffSection,
+        right_object: CoffObject, right: CoffSection) -> Result<bool, text>:
+    if left.raw_size != right.raw_size or left.data != right.data or left.relocations.len() != right.relocations.len(): return Ok(false)
+    for i in 0..left.relocations.len():
+        val a = left.relocations[i]
+        val b = right.relocations[i]
+        if a.virtual_address != b.virtual_address or a.relocation_type != b.relocation_type: return Ok(false)
+        val asymbol = coff_symbol_at_table_index(left_object, a.symbol_index)
+        val bsymbol = coff_symbol_at_table_index(right_object, b.symbol_index)
+        if asymbol.is_err() or bsymbol.is_err(): return Err("capsule EXACT_MATCH relocation targets auxiliary slot")
+        val av = asymbol.unwrap()
+        val bv = bsymbol.unwrap()
+        if av.storage_class != 2 or bv.storage_class != 2:
+            return Err("capsule EXACT_MATCH local relocation equivalence is unsupported")
+        if av.name != bv.name or av.value != bv.value or av.storage_class != bv.storage_class or av.symbol_type != bv.symbol_type:
+            return Ok(false)
+        if av.section_number > 0 and bv.section_number > 0:
+            if av.section_number > left_object.sections.len() or bv.section_number > right_object.sections.len(): return Err("capsule EXACT_MATCH invalid target section")
+            if left_object.sections[av.section_number - 1].name != right_object.sections[bv.section_number - 1].name: return Ok(false)
+        elif av.section_number != bv.section_number: return Ok(false)
+    Ok(true)
+
+fn coff_capsule_select_sections_v1(objects: [CoffObject]) -> Result<[[bool]], text>:
+    val gnu_result = _capsule_gnu_unwind_parents(objects)
+    if gnu_result.is_err(): return Err(gnu_result.unwrap_err())
+    val gnu_parents = gnu_result.unwrap()
+    var accepted: [[bool]] = []
+    for object in objects:
+        var row: [bool] = []
+        for section in object.sections: row = row.push(true)
+        accepted = accepted.push(row)
+    var chosen_object: {text: i64} = {}
+    var chosen_section: {text: i64} = {}
+    for oi in 0..objects.len():
+        for si in 0..objects[oi].sections.len():
+            val section = objects[oi].sections[si]
+            if (section.characteristics & 0x1000) == 0: continue
+            val selection = section.comdat_selection
+            if selection < 1 or selection > 7: return Err("capsule COMDAT invalid selection")
+            if selection == 5: continue
+            # No external key means an object-local COMDAT leader; do not
+            # conflate separate static functions with the same section name.
+            val key = section.comdat_key
+            if key == "": continue
+            if not chosen_object.has(key):
+                chosen_object[key] = oi
+                chosen_section[key] = si
+                continue
+            val old_oi = chosen_object[key]
+            val old_si = chosen_section[key]
+            val old = objects[old_oi].sections[old_si]
+            if old.comdat_selection != selection: return Err("capsule COMDAT mixes selection kinds for '{key}'")
+            if selection == 1: return Err("capsule duplicate NODUPLICATES COMDAT '{key}'")
+            if selection == 3 and old.raw_size != section.raw_size: return Err("capsule SAME_SIZE COMDAT differs for '{key}'")
+            if selection == 4:
+                val equal = _capsule_exact_sections(objects[old_oi], old, objects[oi], section)
+                if equal.is_err(): return Err(equal.unwrap_err())
+                if not equal.unwrap(): return Err("capsule EXACT_MATCH COMDAT differs for '{key}'")
+            val replace = (selection == 6 and section.raw_size > old.raw_size) or (selection == 7 and objects[oi].timestamp > objects[old_oi].timestamp)
+            if replace:
+                accepted[old_oi][old_si] = false
+                chosen_object[key] = oi
+                chosen_section[key] = si
+            else:
+                accepted[oi][si] = false
+    for oi in 0..objects.len():
+        for si in 0..objects[oi].sections.len():
+            val parent = gnu_parents[oi][si]
+            if parent >= 0: accepted[oi][si] = accepted[oi][parent]
+    # Walk each entire association chain. This handles child-before-parent
+    # ordering, multi-level association, invalid parents and cycles explicitly.
+    for oi in 0..objects.len():
+        val object = objects[oi]
+        for si in 0..object.sections.len():
+            if (object.sections[si].characteristics & 0x1000) == 0 or object.sections[si].comdat_selection != 5: continue
+            var current = si
+            var steps: i64 = 0
+            while (object.sections[current].characteristics & 0x1000) != 0 and object.sections[current].comdat_selection == 5:
+                if steps >= object.sections.len(): return Err("capsule associative COMDAT cycle")
+                val parent = object.sections[current].associative_section - 1
+                if parent < 0 or parent >= object.sections.len(): return Err("capsule associative COMDAT invalid parent")
+                if (object.sections[parent].characteristics & 0x1000) == 0: return Err("capsule associative COMDAT parent is not COMDAT")
+                current = parent
+                steps = steps + 1
+            accepted[oi][si] = accepted[oi][current]
+    Ok(accepted)
+
+export coff_capsule_select_sections_v1

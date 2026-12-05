@@ -213,3 +213,85 @@ runs) remains available today. This record is measurement-only; fixes (2)/(3)
 daemon warm-up — are an owner decision, not a bounded P3 lane fix. The
 content-bound `spirv_boundary_glslang_spec.spl` cost remains out of scope for
 the runner. No source change.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Confirmed `src/app/test_runner_new/test_runner_args.spl:112` still defaults `session_daemon = true` (`--no-session-daemon` / `--session-daemon` at lines 315-319).
+- Re-measured `test/fixtures/concurrency/conc_a_spec.spl`: `4.293s` default vs `0.446s` with `--no-session-daemon --no-session-share`.
+- Owner decision on changing the small-run default or adding a daemon lint cache remains pending; `spirv_boundary_glslang_spec.spl` content cost remains out of scope.
+
+## Update 2026-11-30 — lane p3-x3 (Windows x86_64, `work/p3-x3-20261129`)
+
+Binary: `C:/dev/keep/seeds/simple-local-20261127l.exe` (Rust seed; the only binary
+that runs `test` on this host). Spec: `test/fixtures/concurrency/conc_a_spec.spl`.
+Host loaded (cargo builds running for part of the window), so walls are envelopes;
+arms were interleaved.
+
+| pair | `--no-session-daemon --no-session-share` | default |
+|---|---|---|
+| 1 | 22.4s | 45.1s |
+| 2 | 40.6s | 41.6s |
+| 3 | 13.6s | 26.8s |
+
+- **The Linux "full-tree lint pass" shape does not reproduce here**: the default
+  run prints 158 lines (no-daemon: 133), not ~1,995.
+- **A different Windows shape is live**: the light daemon is statically bypassed
+  on every non-Linux host (`daemon_platform_bypass`, `src/app/test_runner_new/daemon_backlog.spl:57`),
+  but the seed driver still routes `test <spec>.spl` to the light-daemon CLIENT
+  (`test_should_use_light_daemon_client`, `src/compiler_rust/driver/src/main.rs:256`).
+  The client prints `test-daemon: light daemon requires Linux /proc; running directly on windows`
+  and then `run_one_direct` (`test_runner_client.spl:551`) spawns a full
+  `simple test --no-session-daemon --timeout N <spec>` per path. So the default
+  lane is 3 interpreter processes (seed banner count 3) where the explicit flag
+  is 2: one extra test-runner import closure (~1-23s on this host, paired
+  deltas +22.7s / +1.0s / +13.2s).
+- Fix sketch (not attempted — routing lives in the bootstrap-only seed driver
+  and the client also owns `--tag`, `--compiler`, dropped-flag and multi-path
+  validation that the single lane would have to absorb): on a host where
+  `daemon_platform_bypass(host_os())` is true, route `test <spec>` straight to
+  `test_runner_single.spl` with the client's validation, instead of client ->
+  nested `test --no-session-daemon`. Status stays **open**.
+
+## Update 2026-11-30 — lane p3-z3 (Windows): there is no lint pass to remove; the Windows tax is the client process itself
+
+**Attribution correction.** No lint or warm-up step exists in the daemon or the client:
+`grep -n -i "lint\|warm" src/app/test_daemon/*.spl` returns nothing. In `test_runner_client.spl` the only hits are
+comments about a warm daemon (lines 674-676). The extra lines on the default lane come from
+the extra client *process* compiling its own import closure. A saved output of each arm
+(`conc_a_spec.spl`, default = 158 lines, `--no-session-daemon --no-session-share` = 132 lines) differs by exactly
+these lines:
+- `test-daemon: light daemon requires Linux /proc; running directly on windows`
+- a second seed banner
+- the `compiler_cross_module_private_symbol_collision` summary
+- the `[memory-guard]` note
+- about 18 `[gc-warning] Higher-layer module ...` lines
+- the client's verdict recap
+
+**Inferred, not verified on Linux:** the "~1,995-line full-tree lint pass" in the Linux measurement is probably the same mechanism, compile/gc warnings emitted
+while loading each process's import closure. Nothing can be cached or removed from a daemon "pass" here, because
+none exists.
+
+**CPU-time measurement.** Per `perf_wall_clock_ratio_unmeasurable_on_loaded_host_2026-09-13`, this uses child CPU via
+`process_run_bounded` plus `process_last_child_cpu_ms`. On Windows that reads `GetProcessTimes` of the **direct
+child only**; grandchildren are not counted. Binary: `C:/dev/keep/seeds/simple-local-20261127l.exe`
+(39892480 bytes, 2026-11-27). Three interleaved reps:
+
+| arm | direct-child CPU (ms) | wall (ms) |
+|---|---|---|
+| default (`test <spec>`): the direct child is the **client** only | 2906 / 2437 / 2437 | 9014 / 6227 / 7327 |
+| `--no-session-daemon --no-session-share`: the direct child is the single runner | 3093 / 3000 / 2890 | 3641 / 3453 / 3457 |
+
+The single runner (~3.0 s CPU of its own) runs in both arms. In the default arm it runs as the client's grandchild,
+so it is not in the table. The client adds **~2.4–2.9 s of CPU per invocation** on top of it, which accounts for most of the
+~2.8–5.4 s wall gap. This is the extra hop described by the 2026-11-30 p3-x3 update, now measured in CPU time instead of wall time.
+
+**Why not fixed here.** The seed driver routes `test <spec>.spl` to the client
+(`test_should_use_light_daemon_client`, `src/compiler_rust/driver/src/main.rs:256`). The candidate fixes are:
+- a seed routing change on non-Linux hosts, which needs the seed build this lane may not do;
+- an in-process single-runner call inside the client, which drops the outer bounded-wait kill that `run_one_direct`
+  provides and would add the single runner's import closure to every Linux client;
+- trimming the client's import closure (`test_runner_modes`, `sdn_wrapper`, `test_config`, ...).
+
+None of these is a contained, verifiable P3 change on this host. Status: **open**.

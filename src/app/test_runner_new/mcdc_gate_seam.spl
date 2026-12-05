@@ -1,0 +1,109 @@
+# Lightweight MC/DC run gate seam for test_runner_main.
+#
+# Handles dormant and zero-evidence runs inline without importing
+# std.nogc_sync_mut.mcdc.* or test_runner_mcdc_report; delegates only
+# runs that collected runtime MC/DC evidence to test_mcdc_lane_main.spl.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+
+val TEST_MCDC_LANE_ENTRY: text = "src/app/test_runner_new/test_mcdc_lane_main.spl"
+var _mcdc_lane_seq_v1: i64 = 0
+
+# reason: slim-core seam mirroring TestRunnerMcdcRunGate from test_runner_mcdc_report
+@allow(primitive_api)
+pub struct TestRunnerMcdcRunGate:
+    required: bool
+    failed: bool
+    lines: [text]
+
+# reason: slim-core seam mirroring test_runner_mcdc_run_gate signature
+@allow(primitive_api)
+pub fn test_runner_mcdc_run_gate(
+    mode_text: text,
+    profile_text: text,
+    results: [TestFileResult]
+) -> TestRunnerMcdcRunGate:
+    if mode_text != "on" and mode_text != "dynamic":
+        return TestRunnerMcdcRunGate(required: false, failed: false, lines: [])
+    val below_normal = profile_text == "dev" or profile_text == "advisory"
+    val required = not below_normal
+    var lines: [text] = []
+    var degraded_count = 0
+    var missing_count = 0
+    var with_evidence: [TestFileResult] = []
+    for result in results:
+        val never_ran = result.passed == 0 and result.failed == 0 and
+            result.error == "" and result.mcdc_evidence_v1 == "" and
+            result.mcdc_skip_reason == "" and not result.timed_out
+        if never_ran:
+            continue
+        if result.mcdc_skip_reason != "":
+            degraded_count = degraded_count + 1
+            lines.push("MC/DC: DEGRADED {result.path}: {result.mcdc_skip_reason}")
+        elif result.mcdc_evidence_v1 == "":
+            missing_count = missing_count + 1
+            lines.push("MC/DC: NO EVIDENCE {result.path}")
+        else:
+            with_evidence.push(result)
+    lines.push("=== MC/DC decision report (mode={mode_text}) ===")
+    val not_instrumented = degraded_count + missing_count
+    if not_instrumented > 0:
+        lines.push("MC/DC: NOT COMPLIANT: {degraded_count} degraded, " +
+            "{missing_count} without evidence; test verdict unaffected")
+    if with_evidence.len() == 0:
+        lines.push("MC/DC: no runtime evidence collected; no decision report")
+        return TestRunnerMcdcRunGate(required: required, failed: false, lines: lines)
+
+    dir_create_all("build/test_runner")
+    _mcdc_lane_seq_v1 = _mcdc_lane_seq_v1 + 1
+    val tag = "{getpid()}_{time_now_unix_micros()}_{_mcdc_lane_seq_v1}"
+    val req_path = "build/test_runner/mcdc_req_{tag}.txt"
+    val resp_path = "build/test_runner/mcdc_resp_{tag}.txt"
+
+    var payload: [text] = []
+    payload.push(mode_text)
+    payload.push(profile_text)
+    payload.push("{not_instrumented}")
+    payload.push("{with_evidence.len()}")
+    for r in with_evidence:
+        payload.push(r.path)
+        val ev_lines = r.mcdc_evidence_v1.split("\n")
+        payload.push("{ev_lines.len()}")
+        for ev in ev_lines:
+            payload.push(ev)
+
+    if not file_atomic_write(req_path, payload.join("\n")):
+        lines.push("error: MC/DC report lane could not write transport {req_path}")
+        return TestRunnerMcdcRunGate(required: required, failed: required, lines: lines)
+
+    val child_args: [text] = [
+        "run", TEST_MCDC_LANE_ENTRY,
+        "--input={req_path}",
+        "--output={resp_path}"
+    ]
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    val resp_text = file_read(resp_path) ?? ""
+    file_remove(req_path)
+    file_remove(resp_path)
+
+    if code != 0 or resp_text == "":
+        if stdout.trim() != "":
+            lines.push(stdout.trim())
+        if stderr.trim() != "":
+            lines.push(stderr.trim())
+        lines.push("error: MC/DC report lane failed (exit {code})")
+        return TestRunnerMcdcRunGate(required: required, failed: required, lines: lines)
+
+    val resp_lines = resp_text.split("\n")
+    val failed = resp_lines.len() > 0 and resp_lines[0].trim() == "true"
+    var i = 1
+    while i < resp_lines.len():
+        lines.push(resp_lines[i])
+        i = i + 1
+    TestRunnerMcdcRunGate(required: required, failed: failed, lines: lines)

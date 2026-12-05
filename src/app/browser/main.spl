@@ -6,10 +6,18 @@ use std.cli.cli_util (get_cli_args)
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
 use app.ui.render.types.{RenderConfig}
-use app.browser.render_adapter.{render_browser, browser_engine_frame_at,
-    browser_viewport, browser_dump_png_if_requested}
-use app.browser.gui_window.{browser_window_open, browser_window_drawable,
-    browser_window_present, browser_window_wait}
+use app.browser.render_adapter.{render_browser}
+use app.browser.render_lane.{browser_backend_preference_from_text}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserPortNumber, BrowserShellConfig
+}
+use app.browser.bookmark_store.{
+    bookmark_store_default_path, bookmark_store_load_sdn,
+    bookmark_store_save_sdn, export_bookmarks_json_file,
+    import_bookmarks_json_file
+}
+use app.browser.navigation_controller.{BrowserNavigationController}
+use app.browser.interactive_shell.{browser_run_interactive_shell}
 use app.browser.sandbox_status.{browser_sandbox_status, browser_sandbox_status_line}
 use std.common.json.{json_escape_string}
 
@@ -59,11 +67,20 @@ fn main() -> i64:
         browser_print_error(log_opts.log_mode, message)
         return 1
 
-    val url = browser_first_positional(args)
-    if browser_has_option(args, "--open"):
-        val open_url = if url != "": url else: DEFAULT_URL
-        return browser_open_window(open_url)
+    val config_res = browser_parse_shell_config(args)
+    val shell_config = match config_res:
+        Ok(cfg): cfg
+        Err(reason):
+            browser_print_error(log_opts.log_mode, reason)
+            return 1
 
+    if shell_config.open_window == BrowserFlag.On:
+        return if browser_run_interactive_shell(shell_config) == BrowserFlag.On: 0 else: 1
+
+    if shell_config.import_bookmarks_json != "" or shell_config.export_bookmarks_json != "":
+        return browser_run_bookmark_cli(shell_config, log_opts.log_mode)
+
+    val url = shell_config.initial_url
     val display_url = if url != "": url else: DEFAULT_URL
     var config = RenderConfig.default()
     config.adapter_name = "browser"
@@ -84,32 +101,41 @@ fn main() -> i64:
         print result.text_output
     if load_failed: 1 else: 0
 
-fn browser_open_window(url: text) -> i64:
-    """Open the window, render the page at the window's real drawable size,
-    present it 1:1, and re-render on every settled resize. Rendering stays
-    HERE, not in gui_window.spl — see browser_window_wait's docstring."""
-    val vp = browser_viewport()
-    val created = browser_window_open(url, vp.width, vp.height)
-    match created:
-        case None:
+fn browser_run_bookmark_cli(cfg: BrowserShellConfig, log_mode: text) -> i64:
+    val bpath = if cfg.bookmarks_file != "": cfg.bookmarks_file else: bookmark_store_default_path()
+    var ctrl = BrowserNavigationController.create_headless(bpath)
+    match ctrl.load_persisted_bookmarks():
+        Ok(_): ()
+        Err(reason):
+            browser_print_error(log_mode, reason)
             return 1
-        case Some(gui):
-            var size = browser_window_drawable(gui, vp.width, vp.height)
-            while size[0] > 0:
-                val w = size[0]
-                val h = size[1]
-                val frame = browser_engine_frame_at(url, w, h)
-                val why = if frame.reason != "": " ({frame.reason})" else: ""
-                print "browser window: requested {vp.width}x{vp.height}px, drawable {w}x{h}px, backend={frame.backend}{why}"
-                val dump = browser_dump_png_if_requested(frame.pixels, w, h)
-                if dump != "":
-                    print dump
-                if not browser_window_present(gui, w, h, frame.pixels):
-                    gui.close()
-                    return 1
-                size = browser_window_wait(gui, w, h)
-            gui.close()
-            0
+    if cfg.import_bookmarks_json != "":
+        val imported = match import_bookmarks_json_file(cfg.import_bookmarks_json):
+            Ok(snap): snap
+            Err(reason):
+                browser_print_error(log_mode, reason)
+                return 1
+        val count = ctrl.load_bookmark_snapshot(imported)
+        match ctrl.persist_bookmarks():
+            Ok(_):
+                if log_mode == "json":
+                    print "{\"command\":\"browser\",\"status\":\"ok\",\"imported\":{count.value},\"bookmarks_file\":\"{json_escape_string(bpath)}\"}"
+                else:
+                    print "Imported {count.value} bookmark(s) into {bpath}"
+            Err(reason):
+                browser_print_error(log_mode, reason)
+                return 1
+    if cfg.export_bookmarks_json != "":
+        match export_bookmarks_json_file(cfg.export_bookmarks_json, ctrl.bookmark_snapshot()):
+            Ok(count):
+                if log_mode == "json":
+                    print "{\"command\":\"browser\",\"status\":\"ok\",\"exported\":{count.value},\"export_file\":\"{json_escape_string(cfg.export_bookmarks_json)}\"}"
+                else:
+                    print "Exported {count.value} bookmark(s) to {cfg.export_bookmarks_json}"
+            Err(reason):
+                browser_print_error(log_mode, reason)
+                return 1
+    0
 
 fn print_help():
     print "{TOOL_NAME}"
@@ -120,14 +146,20 @@ fn print_help():
     print "  url                 Page to open (default: {DEFAULT_URL})"
     print ""
     print "Options:"
-    print "  -h, --help          Show this help message"
-    print "  -v, --version       Show version information"
-    print "  --open              Launch the browser in a real GUI window (blocks until closed)"
-    print "  --sandbox-status    Report sandbox posture (jailed/unjailed) and exit"
+    print "  -h, --help                    Show this help message"
+    print "  -v, --version                 Show version information"
+    print "  --open                        Launch the browser in a real GUI window (blocks until closed)"
+    print "  --url=<url>                   Initial URL to open (default: {DEFAULT_URL})"
+    print "  --backend=vulkan|directx|cpu|auto  Select 2D/GPU render backend (default: auto)"
+    print "  --bookmarks-file=<path>       Path to bookmarks.sdn store"
+    print "  --export-bookmarks-json=<p>   Export bookmarks to JSON file"
+    print "  --import-bookmarks-json=<p>   Import bookmarks from JSON file into bookmarks.sdn"
+    print "  --ui-access-port=<port>       Enable UI access automation hook on port"
+    print "  --sandbox-status              Report sandbox posture (jailed/unjailed) and exit"
     print ""
     print "Environment:"
     print "  SIMPLE_BROWSER_VIEWPORT=WxH  Page/window size in device pixels (default 3840x2160)"
-    print "  SIMPLE_BROWSER_RENDER_LANE=vulkan|live|blink  Render lane (default vulkan)"
+    print "  SIMPLE_BROWSER_RENDER_LANE=vulkan|directx|live|blink  Render lane (default vulkan)"
     print "  SIMPLE_BROWSER_DUMP_PNG=path  Also write the rendered frame as a PNG"
     print "  SIMPLE_BROWSER_SANDBOX=1  Require jailed page rendering; refused (exit 1)"
     print "                            until renderer-worker routing lands"
@@ -144,7 +176,7 @@ fn print_help_with_progress(progress_mode: text):
 
 fn browser_print_error(log_mode: text, message: text):
     if log_mode == "json":
-        print "{\"command\":\"browser\",\"status\":\"error\",\"message\":\"{message}\"}"
+        print "{\"command\":\"browser\",\"status\":\"error\",\"message\":\"{json_escape_string(message)}\"}"
     else:
         error("browser", message)
 
@@ -169,26 +201,121 @@ fn browser_clean_log_args(args: [text]) -> [text]:
         i = i + 1
     cleaned
 
+fn browser_is_value_option(arg: text) -> bool:
+    arg == "--backend" or arg == "--bookmarks-file" or
+        arg == "--export-bookmarks-json" or arg == "--import-bookmarks-json" or
+        arg == "--url" or arg == "--ui-access-port"
+
+fn browser_is_eq_option(arg: text) -> bool:
+    arg.starts_with("--backend=") or arg.starts_with("--bookmarks-file=") or
+        arg.starts_with("--export-bookmarks-json=") or arg.starts_with("--import-bookmarks-json=") or
+        arg.starts_with("--url=") or arg.starts_with("--ui-access-port=")
+
 fn browser_first_unknown_option(args: [text]) -> text:
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if arg == "--open" or arg == "--sandbox-status":
+        if arg == "--open" or arg == "--sandbox-status" or browser_is_eq_option(arg):
             i = i + 1
+        elif browser_is_value_option(arg):
+            i = i + 2
         elif arg.starts_with("-"):
             return arg
         else:
             i = i + 1
     ""
 
+fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
+    var url = ""
+    var backend_raw = "auto"
+    var bookmarks_file = ""
+    var export_json = ""
+    var import_json = ""
+    var ui_access_port: i32 = 0
+    var open_window = BrowserFlag.Off
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--open":
+            open_window = BrowserFlag.On
+            i = i + 1
+        elif arg == "--sandbox-status":
+            i = i + 1
+        elif arg.starts_with("--backend="):
+            backend_raw = arg.slice(10, arg.byte_len())
+            i = i + 1
+        elif arg == "--backend":
+            if i + 1 >= args.len():
+                return Err("--backend requires a value (vulkan, directx, cpu, or auto)")
+            backend_raw = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--bookmarks-file="):
+            bookmarks_file = arg.slice(17, arg.byte_len())
+            i = i + 1
+        elif arg == "--bookmarks-file":
+            if i + 1 >= args.len():
+                return Err("--bookmarks-file requires a path")
+            bookmarks_file = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--export-bookmarks-json="):
+            export_json = arg.slice(24, arg.byte_len())
+            i = i + 1
+        elif arg == "--export-bookmarks-json":
+            if i + 1 >= args.len():
+                return Err("--export-bookmarks-json requires a path")
+            export_json = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--import-bookmarks-json="):
+            import_json = arg.slice(24, arg.byte_len())
+            i = i + 1
+        elif arg == "--import-bookmarks-json":
+            if i + 1 >= args.len():
+                return Err("--import-bookmarks-json requires a path")
+            import_json = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--url="):
+            url = arg.slice(6, arg.byte_len())
+            i = i + 1
+        elif arg == "--url":
+            if i + 1 >= args.len():
+                return Err("--url requires a URL")
+            url = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--ui-access-port="):
+            val p = arg.slice(17, arg.byte_len()).trim().to_i64() ?? -1
+            if p <= 0 or p > 65535:
+                return Err("invalid --ui-access-port value")
+            ui_access_port = p.to_i32()
+            i = i + 1
+        elif arg == "--ui-access-port":
+            if i + 1 >= args.len():
+                return Err("--ui-access-port requires a port number")
+            val p = args[i + 1].trim().to_i64() ?? -1
+            if p <= 0 or p > 65535:
+                return Err("invalid --ui-access-port value")
+            ui_access_port = p.to_i32()
+            i = i + 2
+        elif not arg.starts_with("-"):
+            if url == "":
+                url = arg
+            i = i + 1
+        else:
+            i = i + 1
+
+    val backend_pref = browser_backend_preference_from_text(backend_raw)?
+    Ok(BrowserShellConfig(
+        initial_url: url,
+        backend_preference: backend_pref,
+        bookmarks_file: bookmarks_file,
+        export_bookmarks_json: export_json,
+        import_bookmarks_json: import_json,
+        ui_access_port: BrowserPortNumber(value: ui_access_port),
+        open_window: open_window
+    ))
+
 fn browser_has_option(args: [text], name: text) -> bool:
     for arg in args:
         if arg == name:
             return true
     false
-
-fn browser_first_positional(args: [text]) -> text:
-    for arg in args:
-        if not arg.starts_with("-"):
-            return arg
-    ""

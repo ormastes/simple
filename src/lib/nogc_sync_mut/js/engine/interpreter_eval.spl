@@ -2,297 +2,949 @@
 
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.pair.{Pair}
+use std.common.binary_io.{f64_to_bits}
+use std.common.js.types.js_string.{js_string_compare, js_string_from_text}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, _js_is_number_like, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
+use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_CLOCK_NOW}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
-use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN}
+use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_TEXT_ENCODER_CONSTRUCTOR, NATIVE_TEXT_DECODER_CONSTRUCTOR}
 use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_BUILTIN_POLYFILL_SOURCE, _js_is_polyfilled_builtin}
+use std.js.engine.parser.{js_parse_program_subset}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE, js_body_is_strict}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
+
+# Binary operators whose operands go through ToNumber (so objects first
+# through ToPrimitive with the number hint).
+val _JS_EMPTY_ARG_VALS: [JsValue] = []
+
+fn _js_is_numeric_binary_op(op: text) -> bool:
+    op == "-" or op == "*" or op == "/" or op == "%" or op == "**" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == ">>>"
+# Names eval_expression answers from the host object ids when a host is
+# attached.
+fn _js_is_host_object_name(name: text) -> bool:
+    (name == "window" or name == "self" or name == "document" or name == "location"
+        or name == "navigator" or name == "chrome" or name == "sessionStorage"
+        or name == "localStorage")
+
+# Standard ECMAScript and web-platform global names. An unresolved read of
+# one of these is an engine gap (a builtin this interpreter, or this host
+# setup, does not provide): it stays a warning and reads undefined. Any
+# other unresolved name is undeclared script code and throws ReferenceError.
+val JS_KNOWN_GLOBAL_NAMES: [text] = [
+    "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError",
+    "Array", "Object", "Function", "String", "Number", "Boolean", "Symbol", "BigInt", "Math", "JSON", "Date",
+    "RegExp", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Proxy",
+    "Reflect", "Intl", "Atomics", "SharedArrayBuffer", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+    "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array",
+    "Float64Array", "BigInt64Array", "BigUint64Array", "globalThis", "eval", "parseInt", "parseFloat",
+    "isNaN", "isFinite", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "escape",
+    "unescape", "console", "window", "self", "document", "navigator", "location", "history", "screen",
+    "localStorage", "sessionStorage", "fetch", "XMLHttpRequest", "queueMicrotask", "structuredClone",
+    "setInterval", "clearInterval", "atob", "btoa", "performance", "crypto", "TextEncoder", "TextDecoder",
+    "URL", "URLSearchParams", "Blob", "File", "FileReader", "FormData", "Headers", "Request", "Response",
+    "AbortController", "AbortSignal", "Event", "CustomEvent", "EventTarget", "Node", "Element",
+    "HTMLElement", "Text", "DocumentFragment", "MutationObserver", "ResizeObserver", "IntersectionObserver",
+    "getComputedStyle", "matchMedia", "WebAssembly", "Worker", "MessageChannel", "BroadcastChannel",
+    "WebSocket", "Image", "Audio", "CSS", "alert", "confirm", "prompt", "postMessage", "addEventListener",
+    "removeEventListener", "dispatchEvent", "global", "module", "exports", "require", "process", "Buffer"
+]
+
+fn _js_is_known_global_name(name: text) -> bool:
+    for known in JS_KNOWN_GLOBAL_NAMES:
+        if known == name:
+            return true
+    false
+
+fn _js_canonical_index(key: text) -> i64:
+    """`key` as an index when it is the canonical decimal form of a
+    non-negative integer ("0", "17"; not "01", "1.0" or ""), else -1."""
+    val n = key.byte_len()
+    if n == 0 or n > 15:
+        return -1
+    if n > 1 and key.byte_at(0) == 48:
+        return -1
+    var v = 0
+    var i = 0
+    while i < n:
+        val b = key.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        v = (v * 10) + (b - 48)
+        i = i + 1
+    v
 
 impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
 
     me eval_expression(expr: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Inside a coroutine leaf, at the leaf's own call depth: memoize so a
+        # resumed statement does not evaluate its finished parts again.
+        if self.co_memo_stack == self.call_stack.len():
+            if not self.co_memo_reentry:
+                return self._co_memo_eval(expr, env)
+            self.co_memo_reentry = false
+        val env_count = self.env_stack.next_id
+        if env_count != self.execution_env_seen:
+            self._charge_new_scopes()
         if self.execution_steps_remaining <= 0:
             if not self.execution_limit_hit:
                 self.logger.warn("Script execution step limit reached")
                 self.execution_limit_hit = true
-            self.control_return = true
-            return Ok(JsValue.Undefined)
+            # Err, not a value: `?` unwinds every pending operation, so the
+            # stopped script stores nothing computed from a placeholder.
+            return Err(js_script_error("RangeError: Script execution step limit reached"))
         self.execution_steps_remaining = self.execution_steps_remaining - 1
+        # Backstop for deep expressions; calls throw earlier (JS_MAX_CALL_NESTING).
+        # Every return goes through _nest_out; an Err that propagates by `?`
+        # skips it, so execute() resets the counter (seed_defer_skipped_on_question_mark_2026-11-30).
+        if self.js_nesting >= JS_MAX_NESTING:
+            return self._js_nesting_range_error()
+        # Weight 2: each level is this frame plus the eval_* helper it calls.
+        self.js_nesting = self.js_nesting + 2
         match expr:
             JsExpression.Literal(value):
-                return Ok(value)
+                return self._nest_out(Ok(value), 2)
             JsExpression.Identifier(name):
-                # Check for 'this' binding
+                # `this`: the receiver of the running call. The engine has no
+                # strict mode, so an undefined receiver (top level, plain call)
+                # is the global object when a host window is attached, as in
+                # sloppy-mode Chromium.
                 if name == "this":
                     if self.call_stack.len() > 0:
                         val frame = self.call_stack[self.call_stack.len() - 1]
-                        return Ok(frame.this_value)
-                    return Ok(JsValue.Undefined)
-                if name == "window" and self.host_window_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_window_id))
-                if name == "self" and self.host_window_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_window_id))
-                if name == "document" and self.host_document_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_document_id))
-                if name == "location" and self.host_location_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_location_id))
-                if name == "navigator" and self.host_navigator_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_navigator_id))
-                if name == "chrome" and self.host_chrome_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_chrome_id))
-                if name == "sessionStorage" and self.host_session_storage_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_session_storage_id))
-                if name == "localStorage" and self.host_local_storage_id >= 0:
-                    return Ok(JsValue.Object(id: self.host_local_storage_id))
+                        return self._nest_out(Ok(self._sloppy_this(frame.this_value)), 2)
+                    return self._nest_out(Ok(self._sloppy_this(JsValue.Undefined)), 2)
+                # A binding the script declared shadows the host and lazily
+                # created globals below, and skips their name comparisons.
+                val script_binding = self._script_binding(name, env)
+                if val Some(bound) = script_binding:
+                    return self._nest_out(Ok(bound), 2)
+                if self.host_window_id >= 0:
+                    if name == "window" or name == "self":
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
+                    if name == "document" and self.host_document_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_document_id)), 2)
+                    if name == "location" and self.host_location_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_location_id)), 2)
+                    if name == "navigator" and self.host_navigator_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_navigator_id)), 2)
+                    if name == "chrome" and self.host_chrome_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_chrome_id)), 2)
+                    if name == "sessionStorage" and self.host_session_storage_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_session_storage_id)), 2)
+                    if name == "localStorage" and self.host_local_storage_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_local_storage_id)), 2)
                 if name == "Promise":
-                    return Ok(self._promise_global_object())
-                # Lazy fetch global: parity with the pre-split common runtime,
-                # which installed fetch unconditionally in JsRuntime.initialize().
-                # Without a host window the native handler fails closed.
+                    return self._nest_out(Ok(self._promise_global_object()), 2)
+                if self.node_compat_enabled:
+                    if name == "require":
+                        return self._nest_out(Ok(self._native_node_require_function()), 2)
+                    if name == "Buffer":
+                        return self._nest_out(Ok(self._native_node_buffer_global()), 2)
+                    if name == "process":
+                        return self._nest_out(Ok(self._native_node_process_object()), 2)
+                # O(1) lookup for builtins & previously registered lazy globals
+                # before probing lazy-native name branches.
+                if self.global_var_dict.has(name):
+                    return self._nest_out(Ok(self.global_var_dict[name]), 2)
+                # Lazy globals: registered once on first read via define_global_value.
                 if name == "fetch":
-                    val fetch_fn = JsValue.Function(id: self._register_native("fetch", NATIVE_FETCH))
-                    self.define_global_value("fetch", fetch_fn)
-                    return Ok(fetch_fn)
-                if name == "require" and self.node_compat_enabled:
-                    return Ok(self._native_node_require_function())
-                if name == "Buffer" and self.node_compat_enabled:
-                    return Ok(self._native_node_buffer_global())
-                if name == "process" and self.node_compat_enabled:
-                    return Ok(self._native_node_process_object())
+                    return self._nest_out(Ok(self._lazy_native_global("fetch", NATIVE_FETCH)), 2)
                 if name == "String":
-                    val string_fn = JsValue.Function(id: self._register_native("String", NATIVE_STRING_CONSTRUCTOR))
-                    self.define_global_value("String", string_fn)
-                    return Ok(string_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("String", NATIVE_STRING_CONSTRUCTOR)), 2)
                 if name == "Number":
-                    val number_fn = JsValue.Function(id: self._register_native("Number", NATIVE_NUMBER_CONSTRUCTOR))
-                    self.define_global_value("Number", number_fn)
-                    return Ok(number_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("Number", NATIVE_NUMBER_CONSTRUCTOR)), 2)
                 if name == "Boolean":
-                    val boolean_fn = JsValue.Function(id: self._register_native("Boolean", NATIVE_BOOLEAN_CONSTRUCTOR))
-                    self.define_global_value("Boolean", boolean_fn)
-                    return Ok(boolean_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("Boolean", NATIVE_BOOLEAN_CONSTRUCTOR)), 2)
                 if name == "RegExp":
-                    val regexp_fn = JsValue.Function(id: self._register_native("RegExp", NATIVE_REGEXP_CONSTRUCTOR))
-                    self.define_global_value("RegExp", regexp_fn)
-                    return Ok(regexp_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("RegExp", NATIVE_REGEXP_CONSTRUCTOR)), 2)
                 if name == "setImmediate":
-                    val immediate_fn = JsValue.Function(id: self._register_native("setImmediate", NATIVE_SET_IMMEDIATE))
-                    self.define_global_value("setImmediate", immediate_fn)
-                    return Ok(immediate_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("setImmediate", NATIVE_SET_IMMEDIATE)), 2)
                 if name == "clearImmediate":
-                    val clear_immediate_fn = JsValue.Function(id: self._register_native("clearImmediate", NATIVE_CLEAR_IMMEDIATE))
-                    self.define_global_value("clearImmediate", clear_immediate_fn)
-                    return Ok(clear_immediate_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("clearImmediate", NATIVE_CLEAR_IMMEDIATE)), 2)
                 if name == "setTimeout":
-                    val set_timeout_fn = JsValue.Function(id: self._register_native("setTimeout", NATIVE_SET_TIMEOUT))
-                    self.define_global_value("setTimeout", set_timeout_fn)
-                    return Ok(set_timeout_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("setTimeout", NATIVE_SET_TIMEOUT)), 2)
                 if name == "clearTimeout":
-                    val clear_timeout_fn = JsValue.Function(id: self._register_native("clearTimeout", NATIVE_CLEAR_TIMEOUT))
-                    self.define_global_value("clearTimeout", clear_timeout_fn)
-                    return Ok(clear_timeout_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("clearTimeout", NATIVE_CLEAR_TIMEOUT)), 2)
                 if name == "requestAnimationFrame":
-                    val animation_fn = JsValue.Function(id: self._register_native("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME))
-                    self.define_global_value("requestAnimationFrame", animation_fn)
-                    return Ok(animation_fn)
+                    return self._nest_out(Ok(self._lazy_native_global("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME)), 2)
                 if name == "cancelAnimationFrame":
-                    val cancel_animation_fn = JsValue.Function(id: self._register_native("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME))
-                    self.define_global_value("cancelAnimationFrame", cancel_animation_fn)
-                    return Ok(cancel_animation_fn)
-                if env == self.global_env:
-                    val cached = self.lookup_global_value(name)
-                    if val Some(v) = cached:
-                        return Ok(v)
+                    return self._nest_out(Ok(self._lazy_native_global("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME)), 2)
+                if name == "ArrayBuffer":
+                    return self._nest_out(Ok(self._lazy_native_global("ArrayBuffer", NATIVE_ARRAY_BUFFER_CONSTRUCTOR)), 2)
+                if name == "Uint8Array":
+                    return self._nest_out(Ok(self._lazy_native_global("Uint8Array", NATIVE_UINT8_ARRAY_CONSTRUCTOR)), 2)
+                if name == "TextEncoder":
+                    return self._nest_out(Ok(self._lazy_native_global("TextEncoder", NATIVE_TEXT_ENCODER_CONSTRUCTOR)), 2)
+                if name == "TextDecoder":
+                    return self._nest_out(Ok(self._lazy_native_global("TextDecoder", NATIVE_TEXT_DECODER_CONSTRUCTOR)), 2)
                 val lookup = self.env_stack.get_var(env, name)
                 if val Some(v) = lookup:
-                    return Ok(v)
+                    return self._nest_out(Ok(v), 2)
                 # Check global
                 val global_lookup = self.lookup_global_value(name)
                 if val Some(v) = global_lookup:
-                    return Ok(v)
+                    return self._nest_out(Ok(v), 2)
+                if not self.builtin_polyfills_installed and _js_is_polyfilled_builtin(name):
+                    self._install_builtin_polyfills()
+                    if val Some(v) = self.lookup_global_value(name):
+                        return self._nest_out(Ok(v), 2)
+                # Array/Object/Function calls dispatch by name at call sites;
+                # read as a value (`var C = Array`, `typeof Object`) each is a
+                # named function, so `x instanceof C` answers by its name.
+                if name == "Array" or name == "Object" or name == "Function":
+                    return self._nest_out(Ok(self._js_builtin_ctor(name)), 2)
+                if name == "Math" or name == "JSON":
+                    return self._nest_out(Ok(self._js_builtin_namespace(name)), 2)
                 if not self.node_compat_enabled and (name == "require" or name == "process" or name == "Buffer"):
-                    return Err(js_script_error("ReferenceError: {name} is not defined"))
-                self.logger.warn("ReferenceError: {name} is not defined")
-                return Ok(JsValue.Undefined)
+                    return self._nest_out(Err(js_script_error("ReferenceError: {name} is not defined")), 2)
+                # Global object and global scope are one namespace: a name
+                # set as `window.X` / `globalThis.X` (UMD bundles) resolves
+                # as a bare identifier. Cold path: only reached on a miss.
+                if self.host_window_id >= 0:
+                    val window_slot = self.object_store.find_prop_slot(self.host_window_id, name)
+                    if window_slot >= 0:
+                        return self._nest_out(Ok(self.object_store.prop_values[window_slot]), 2)
+                if _js_is_known_global_name(name):
+                    self.logger.warn("ReferenceError: {name} is not defined")
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                # Every `var` is hoisted, so an unresolvable name is undeclared:
+                # a catchable ReferenceError, as in Chromium (typeof excepted).
+                self.thrown_value = JsValue.String(v: "ReferenceError: {name} is not defined")
+                self.control_thrown = true
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.Binary(op, left, right):
-                return self.eval_binary(op, left, right, env)
+                return self._nest_out(self.eval_binary(op, left, right, env), 2)
             JsExpression.Unary(op, operand):
-                return self.eval_unary(op, operand, env)
+                return self._nest_out(self.eval_unary(op, operand, env), 2)
             JsExpression.Call(callee, args):
-                return self.eval_call(callee, args, env)
+                return self._nest_out(self.eval_call(callee, args, env), 2)
             JsExpression.Member(object, property):
-                return self.eval_member(object, property, env)
+                return self._nest_out(self.eval_member(object, property, env), 2)
             JsExpression.Assignment(target, value):
-                return self.eval_assignment(target, value, env)
+                return self._nest_out(self.eval_assignment(target, value, env), 2)
             JsExpression.Array(elements):
-                return self.eval_array(elements, env)
+                return self._nest_out(self.eval_array(elements, env), 2)
             JsExpression.ObjectExpr(properties):
-                return self.eval_object(properties, env)
+                return self._nest_out(self.eval_object(properties, env), 2)
             JsExpression.Ternary(condition, consequent, alternate):
                 val cond_val = self.eval_expression(condition, env)?
                 if is_truthy(cond_val):
-                    return self.eval_expression(consequent, env)
-                return self.eval_expression(alternate, env)
-            JsExpression.ArrowFunction(params, body):
-                # Register arrow as a function
+                    return self._nest_out(self.eval_expression(consequent, env), 2)
+                return self._nest_out(self.eval_expression(alternate, env), 2)
+            JsExpression.ArrowFunction(params, body, is_arrow):
+                # Register an arrow or function expression as a function;
+                # the parser sets is_arrow only for `=>` (no `prototype`).
+                self.env_stack.mark_captured(env)
                 val fn_id = self.functions.len()
-                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: false)
+                val js_fn = JsFunction.make("__arrow__", params, body, env, is_arrow)
                 self.functions.push(js_fn)
-                return Ok(JsValue.Function(id: fn_id))
+                return self._nest_out(Ok(JsValue.Function(id: fn_id)), 2)
             JsExpression.SpreadElement(argument):
                 # Spread is handled at call sites; evaluate the argument
-                return self.eval_expression(argument, env)
+                return self._nest_out(self.eval_expression(argument, env), 2)
             JsExpression.TemplateLiteral(quasis, expressions):
-                return self.eval_template_literal(quasis, expressions, env)
+                return self._nest_out(self.eval_template_literal(quasis, expressions, env), 2)
             JsExpression.Delete(del_expr):
-                return self.eval_delete(del_expr, env)
+                return self._nest_out(self.eval_delete(del_expr, env), 2)
             JsExpression.InstanceOf(left, right):
-                # Simplified instanceof: checks if right is a constructor function
                 val lv = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val rv = self.eval_expression(right, env)?
-                # Basic: check if left is an object
-                match lv:
-                    JsValue.Object(id):
-                        return Ok(JsValue.Boolean(v: true))
-                    _:
-                        return Ok(JsValue.Boolean(v: false))
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                if not self._js_instanceof_rhs_ok(rv, right):
+                    self.thrown_value = JsValue.String(v: "TypeError: Right-hand side of 'instanceof' is not callable")
+                    self.control_thrown = true
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                return self._nest_out(Ok(JsValue.Boolean(v: self._js_instance_of(lv, rv, right))), 2)
             JsExpression.InExpr(left, right):
                 val key = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val obj = self.eval_expression(right, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val key_str = js_to_string(key)
                 match obj:
                     JsValue.Object(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return Ok(JsValue.Boolean(v: false))
-                            _: return Ok(JsValue.Boolean(v: true))
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     JsValue.Array(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return Ok(JsValue.Boolean(v: false))
-                            _: return Ok(JsValue.Boolean(v: true))
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
+                    JsValue.Function(id):
+                        # The properties every function has, then its own
+                        # property object (never the object sharing its id).
+                        var has = (key_str == "length" or key_str == "name" or key_str == "call"
+                            or key_str == "apply" or key_str == "bind")
+                        if key_str == "prototype" and id >= 0 and id < self.functions.len():
+                            has = not self.functions[id].is_arrow
+                        if not has:
+                            val fn_prop_id = self._fn_prop_id(id, false)
+                            has = fn_prop_id >= 0 and self._js_has_property(fn_prop_id, key_str)
+                        return self._nest_out(Ok(JsValue.Boolean(v: has)), 2)
                     _:
-                        return Ok(JsValue.Boolean(v: false))
+                        self.thrown_value = JsValue.String(v: "TypeError: Cannot use 'in' operator to search for '" + key_str + "' in " + js_to_string(obj))
+                        self.control_thrown = true
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.NewExpr(callee, args):
-                return self.eval_new(callee, args, env)
+                return self._nest_out(self.eval_new(callee, args, env), 2)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val key_val = self.eval_expression(property, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 var key_str = js_to_string(key_val)
                 match key_val:
                     JsValue.Number(n):
                         key_str = "{f64_to_i64(n)}"
                     _:
                         pass_dn
+                if self.has_accessors:
+                    val acc_obj_id = self._js_prop_id(obj_val)
+                    if acc_obj_id >= 0:
+                        val acc_owner = self._accessor_owner(acc_obj_id, key_str)
+                        if acc_owner >= 0:
+                            return self._nest_out(self._accessor_call_get(acc_owner, key_str, obj_val), 2)
                 match obj_val:
                     JsValue.Object(id):
-                        return Ok(self.get_object_property(id, key_str))
+                        return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
                     JsValue.Array(id):
-                        return Ok(self.get_object_property(id, key_str))
+                        return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
+                    JsValue.String(sv):
+                        # `s[i]`: one UTF-16 code unit; `s["length"]`: the unit count.
+                        match key_val:
+                            JsValue.Number(n):
+                                val idx = f64_to_i64(n)
+                                if idx.to_f64() == n and idx >= 0 and idx < self.js_text_unit_len(sv):
+                                    return self._nest_out(Ok(JsValue.String(v: self.js_text_unit_char(sv, idx))), 2)
+                            _:
+                                if key_str == "length":
+                                    return self._nest_out(Ok(JsValue.Number(v: self.js_text_unit_len(sv).to_f64())), 2)
+                                val key_idx = _js_canonical_index(key_str)
+                                if key_idx >= 0 and key_idx < self.js_text_unit_len(sv):
+                                    return self._nest_out(Ok(JsValue.String(v: self.js_text_unit_char(sv, key_idx))), 2)
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
+                    JsValue.Function(id):
+                        if key_str == "prototype":
+                            val ctor_proto = self._fn_new_proto_id(id, obj_val)
+                            if ctor_proto >= 0:
+                                return self._nest_out(Ok(JsValue.Object(id: ctor_proto)), 2)
+                        val fn_prop_id = self._fn_prop_id(id, false)
+                        if fn_prop_id >= 0:
+                            return self._nest_out(Ok(self.get_object_property(fn_prop_id, key_str)), 2)
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
                     _:
-                        return Ok(JsValue.Undefined)
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.ObjectPattern(props):
-                return Ok(JsValue.Undefined)
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.ArrayPattern(elements):
+                return self._nest_out(Ok(JsValue.Undefined), 2)
+
+    # `key in obj`: an own slot (even one holding undefined), a computed
+    # property (array `length`), or a slot on the `__proto__` chain.
+    # The value of `name` when a scope the script created binds it, walking
+    # from `env` to the global frame; None sends the caller to the host and
+    # lazy-global chain. The global frame holds only script declarations
+    # (builtins live in global_var_names). Two global-frame cases stay with
+    # the chain: an undefined value (`var Number;` must not hide the builtin),
+    # and the host object names, which Chromium does not let a script replace.
+    # The function for a global the engine creates on first read (String,
+    # setTimeout, ...). It is registered and defined once; later reads
+    # return the same function, so identity and assigned properties hold.
+    me _lazy_native_global(name: text, native_id: i64) -> JsValue:
+        var i = 0
+        while i < self.lazy_native_ids.len():
+            if self.lazy_native_ids[i] == native_id:
+                return JsValue.Function(id: self.lazy_native_fn_ids[i])
+            i = i + 1
+        val fn_id = self._register_native(name, native_id)
+        self.lazy_native_ids.push(native_id)
+        self.lazy_native_fn_ids.push(fn_id)
+        val created = JsValue.Function(id: fn_id)
+        self.define_global_value(name, created)
+        created
+
+    me _sloppy_this(receiver: JsValue) -> JsValue:
+        if self.host_window_id < 0:
+            return receiver
+        match receiver:
+            JsValue.Undefined: JsValue.Object(id: self.host_window_id)
+            _: receiver
+
+    me _script_binding(name: text, env: i64) -> Option<JsValue>:
+        if name == "arguments":
+            self._materialize_arguments(env)
+        val local_holder = self.env_stack._resolve_above_global(env, name)
+        if local_holder > 0:
+            val frame = self.env_stack.frames[local_holder]
+            return Some(frame.bindings[name])
+        if self.env_stack.has_global_lexical(name):
+            return Some(self.env_stack.global_lexical[name])
+        if self.env_stack.frames.len() > 0:
+            val gframe = self.env_stack.frames[self.global_env]
+            if gframe.bindings.has(name):
+                val value = gframe.bindings[name]
+                match value:
+                    JsValue.Undefined: return None
+                    _: pass_dn
+                if _js_is_host_object_name(name):
+                    return None
+                return Some(value)
+        None
+
+    # Create the `arguments` object of the call that owns `env`, if that
+    # call has not had one yet, and bind it in the call's frame.
+    me _materialize_arguments(env: i64):
+        val holder = self.env_stack.pending_args_env(env)
+        if holder < 0:
+            return
+        val values = self.env_stack.frames[holder].pending_args
+        var params: [text] = []
+        if self.env_stack.mapped_params.has(holder):
+            params = self.env_stack.mapped_params[holder]
+        val args_obj_id = self.create_object()
+        var mapped_names: [text] = []
+        var ai = 0
+        while ai < values.len():
+            if ai < params.len():
+                # Sloppy mode: index ai aliases its parameter, whose current
+                # binding is the value (`a = 3; arguments[0]` is 3).
+                mapped_names.push(params[ai])
+                self.set_object_property(args_obj_id, ai.to_text(), self.env_stack.frames[holder].bindings[params[ai]])
+            else:
+                self.set_object_property(args_obj_id, ai.to_text(), values[ai])
+            ai = ai + 1
+        self.set_object_property(args_obj_id, "length", JsValue.Number(v: values.len().to_f64()))
+        self.env_stack.bind_arguments(holder, JsValue.Object(id: args_obj_id))
+        if mapped_names.len() > 0:
+            self.margs_obj.push(args_obj_id)
+            self.margs_env.push(holder)
+            self.margs_names.push(mapped_names)
+            self.margs_index[args_obj_id] = self.margs_obj.len() - 1
+
+    # The parameter `key` of live mapped arguments object `obj_id` aliases, as
+    # as record * 65536 + index; -1 when `key` is not a mapped index.
+    fn _margs_slot(obj_id: i64, key: text) -> i64:
+        if key.byte_len() == 0:
+            return -1
+        val b0 = key.byte_at(0)
+        if b0 < 48 or b0 > 57 or not self.margs_index.has(obj_id):
+            return -1
+        val r = self.margs_index[obj_id]
+        if r < 0:
+            return -1
+        val idx = key.parse_int() ?? -1
+        if idx >= 0 and idx < self.margs_names[r].len() and idx.to_text() == key and self.margs_names[r][idx] != "":
+            return r * 65536 + idx
+        -1
+
+    # Read / write the parameter behind a `_margs_slot` result.
+    fn _margs_read(slot: i64) -> JsValue:
+        val r = slot / 65536
+        val name = self.margs_names[r][slot % 65536]
+        self.env_stack.frames[self.margs_env[r]].bindings[name]
+
+    me _margs_write(slot: i64, value: JsValue):
+        val r = slot / 65536
+        self.env_stack.define_var(self.margs_env[r], self.margs_names[r][slot % 65536], value)
+
+    # `delete arguments[i]` ends the alias of index i.
+    me _margs_unmap(slot: i64):
+        val r = slot / 65536
+        var names = self.margs_names[r]
+        names[slot % 65536] = ""
+        self.margs_names[r] = names
+
+    # Frames from `fn_env` on are about to be released: for each record whose
+    # frame release_from will pop, copy the mapped parameters into the object
+    # and drop the record, so a reused frame id is never read through. A frame
+    # at or below the topmost captured one survives and keeps its record.
+    me _margs_detach_from(fn_env: i64):
+        var popped_from = fn_env
+        var top = self.env_stack.frames.len() - 1
+        while top >= fn_env:
+            if self.env_stack.env_captured[top]:
+                popped_from = top + 1
+                break
+            top = top - 1
+        var r = self.margs_obj.len() - 1
+        while r >= 0:
+            val env = self.margs_env[r]
+            if env >= popped_from:
+                val obj_id = self.margs_obj[r]
+                val names = self.margs_names[r]
+                self._margs_drop_at(r)
+                var i = 0
+                while i < names.len():
+                    if names[i] != "":
+                        val holder_frame = self.env_stack.frames[env]
+                        if holder_frame.bindings.has(names[i]):
+                            self.set_object_property(obj_id, i.to_text(), holder_frame.bindings[names[i]])
+                    i = i + 1
+            r = r - 1
+
+    me _js_has_property(obj_id: i64, key: text) -> bool:
+        var current_id = obj_id
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self.object_store.find_prop_slot(current_id, key) >= 0:
+                return true
+            match self.get_object_property(current_id, key):
+                JsValue.Undefined: pass_dn
+                _: return true
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                return false
+            current_id = proto_id
+            depth = depth + 1
+        false
+
+    # `value instanceof ctor`. A class constructor is checked against the
+    # value's `__proto__` chain; Array, Object and Function are identified by
+    # name, like the rest of this interpreter. Other constructors (plain
+    # functions, Promise, RegExp, Date, Map ...) carry no
+    # prototype link in this engine, so they keep the old answer: true for
+    # any object.
+    # The right-hand side of `instanceof` must be callable, else TypeError
+    # (`x instanceof 1`, `null`, `{}`). Compromise kept for this engine's
+    # gaps: the Promise global is a host object, and a builtin name this
+    # engine leaves undefined (`Date`, `Map`, the Error family ...) still
+    # answers by name instead of throwing.
+    # Runs JS_BUILTIN_POLYFILL_SOURCE into the global scope once, without
+    # disturbing the running script: its control flags, thrown value and
+    # step budget are restored afterwards.
+    me _install_builtin_polyfills():
+        self.builtin_polyfills_installed = true
+        # A private scope under the global one: helpers stay out of the page.
+        val poly_env = self.env_stack.create_env(self.global_env)
+        self.env_stack.mark_captured(poly_env)
+        self.env_stack.define_var(poly_env, "__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
+        val saved_steps = self.execution_steps_remaining
+        val saved_return = self.control_return
+        val saved_break = self.control_break
+        val saved_continue = self.control_continue
+        val saved_thrown = self.control_thrown
+        val saved_thrown_value = self.thrown_value
+        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
+        for stmt in js_parse_program_subset(JS_BUILTIN_POLYFILL_SOURCE):
+            # is_err(), not `Err(e)` + e.message: the untyped payload field
+            # fails HIR lowering and demotes the whole program off the JIT.
+            if self.exec_statement(stmt, poly_env).is_err():
+                self.logger.warn("builtin polyfill: a statement failed to install")
+        for ctor_name in ["Date", "Map", "Set", "WeakMap", "WeakSet"]:
+            if val Some(ctor) = self.env_stack.get_var(poly_env, ctor_name):
+                self.define_global_value(ctor_name, ctor)
+        self.execution_steps_remaining = saved_steps
+        self.control_return = saved_return
+        self.control_break = saved_break
+        self.control_continue = saved_continue
+        self.control_thrown = saved_thrown
+        self.thrown_value = saved_thrown_value
+
+    # A Date polyfill instance: it owns the hidden time-value slot `__simple_t`.
+    me _js_is_date_instance(obj_id: i64) -> bool:
+        self.builtin_polyfills_installed and self.object_store.find_prop_slot(obj_id, "__simple_t") >= 0
+
+    me _js_instanceof_rhs_ok(ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        match ctor:
+            JsValue.Function(_): return true
+            JsValue.Object(id): return id >= 0 and id == self.host_promise_id
+            JsValue.Undefined:
+                match ctor_expr:
+                    JsExpression.Identifier(n):
+                        # A bare JsInterpreter (no runtime globals) leaves
+                        # the Error family, Promise and RegExp undefined too.
+                        return (n == "Date" or n == "Map" or n == "Set" or n == "WeakMap"
+                            or n == "WeakSet" or n == "Symbol" or n == "Promise"
+                            or n == "RegExp" or n.ends_with("Error"))
+                    _: return false
+            _: return false
+
+    # The `Array` / `Object` / `Function` globals as named function values
+    # (created on first read). Calls to them dispatch by name at call sites;
+    # the value serves `var C = Array`, `typeof Object` and `.constructor`.
+    me _js_builtin_ctor(name: text) -> JsValue:
+        if val Some(v) = self.lookup_global_value(name):
+            return v
+        val builtin_fn = JsValue.Function(id: self._register_native(name, -1))
+        self.define_global_value(name, builtin_fn)
+        builtin_fn
+
+    me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        val ctor_fn_id = _get_fn_id(ctor)
+        val proto_id = if ctor_fn_id >= 0: self._ctor_proto_id(ctor_fn_id) else: -1
+        # A thrown runtime error is its message text ("TypeError: ..."), so a
+        # string still answers by name below.
+        if proto_id >= 0 and typeof_value(value) != "string":
+            var current_id = if _get_fn_id(value) >= 0: -1 else: _get_obj_id(value)
+            var depth = 0
+            while current_id >= 0 and depth < 64:
+                val next_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+                if next_id == proto_id:
+                    return true
+                if next_id == current_id:
+                    return false
+                current_id = next_id
+                depth = depth + 1
+            return false
+        var name = ""
+        match ctor_expr:
+            JsExpression.Identifier(n): name = n
+            _: pass_dn
+        # An alias (`var C = Array`) answers by the constructor's own name.
+        if ctor_fn_id >= 0 and ctor_fn_id < self.functions.len():
+            val fname = self.functions[ctor_fn_id].name
+            if (fname == "Array" or fname == "Function" or fname == "Object"
+                or (fname.ends_with("Error") and not name.ends_with("Error"))):
+                name = fname
+        match value:
+            JsValue.Array(_): return name == "Array" or name == "Object"
+            JsValue.Function(_): return name == "Function" or name == "Object"
+            JsValue.Object(_): return name != "Array" and name != "Function"
+            JsValue.String(s):
+                # A thrown runtime error is its message text ("TypeError: ...").
+                val colon = s.index_of(":")
+                if colon <= 0 or not name.ends_with("Error"):
+                    return false
+                val kind = s.substring(0, colon)
+                return kind == name or (name == "Error" and kind.ends_with("Error"))
+            _: return false
+
+    me _builtin_error_ctor_proto(fn_id: i64) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto < 0 or fn_id < 0 or fn_id >= self.functions.len():
+            return -1
+        val err_fn = self.functions[fn_id]
+        if err_fn.name.ends_with("Error") and err_fn.closure_env == -1 and err_fn.body.len() == 0:
+            return class_proto
+        -1
+
+    me _construct_builtin_error(fn_id: i64, proto_id: i64, arg_vals: [JsValue], err_name_override: text = "") -> JsValue:
+        val obj_id = self.create_object()
+        val err_fn = self.functions[fn_id]
+        val resolved_name = if err_name_override != "": err_name_override else: err_fn.name
+        var msg = ""
+        if arg_vals.len() > 0:
+            match arg_vals[0]:
+                JsValue.Undefined: pass_dn
+                _: msg = js_to_string(arg_vals[0])
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.append_hidden_slot(obj_id, "message", JsValue.String(v: msg))
+        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: resolved_name))
+        self.object_store.sync_prop_slots()
+        JsValue.Object(id: obj_id)
+
+    # An engine-raised error travels as its "<Kind>Error: <message>" text; a
+    # catch clause binds it as a real error object (`e.name`, `e.message`,
+    # `e instanceof TypeError`). Any other thrown value is bound unchanged.
+    me _caught_error_value(thrown: JsValue) -> JsValue:
+        match thrown:
+            JsValue.String(s):
+                val colon = s.index_of(": ")
+                if colon <= 0:
+                    return thrown
+                val kind = s.substring(0, colon)
+                if kind != "TypeError" and kind != "ReferenceError" and kind != "RangeError" and kind != "SyntaxError" and kind != "Error" and kind != "InvalidStateError":
+                    return thrown
+                val ctor_name = if kind == "InvalidStateError": "Error" else: kind
+                match self.lookup_global_value(ctor_name):
+                    Some(ctor):
+                        match ctor:
+                            JsValue.Function(fn_id):
+                                val proto_id = self._builtin_error_ctor_proto(fn_id)
+                                if proto_id < 0:
+                                    return thrown
+                                val msg = s.substring(colon + 2, s.byte_len())
+                                val name_override = if kind != ctor_name: kind else: ""
+                                return self._construct_builtin_error(fn_id, proto_id, [JsValue.String(v: msg)], name_override)
+                            _: return thrown
+                    None: return thrown
+            _: return thrown
+
+    # `Array(n)` / `new Array(n)`: n elements (stored as undefined, so
+    # `Array(3).join('0')` is "00"); `Array(a, b)` / `Array('x')`: those items.
+    me _js_array_ctor_call(args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
+        var items: [JsValue] = []
+        for a in args:
+            items.push(self.eval_expression(a, env)?)
+            if self.control_thrown:
                 return Ok(JsValue.Undefined)
+        if items.len() == 1:
+            match items[0]:
+                JsValue.Number(n):
+                    val count = f64_to_i64(n)
+                    if count.to_f64() != n or count < 0:
+                        return self._throw_range_error("Invalid array length")
+                    var filled: [JsValue] = []
+                    var k = 0
+                    while k < count:
+                        filled.push(JsValue.Undefined)
+                        k = k + 1
+                    items = filled
+                _: pass_dn
+        val arr_id = self._js_array_from(items)
+        Ok(JsValue.Array(id: arr_id))
+
+    me _throw_range_error(message: text) -> JsBrowserResult<JsValue>:
+        self.thrown_value = JsValue.String(v: "RangeError: " + message)
+        self.control_thrown = true
+        Ok(JsValue.Undefined)
+
+    me _is_non_constructor_fn(fn_id: i64) -> bool:
+        var cur_id = fn_id
+        var depth = 0
+        while depth < 64:
+            if cur_id < 0 or cur_id >= self.functions.len():
+                return true
+            val js_fn = self.functions[cur_id]
+            if js_fn.is_arrow:
+                return true
+            if js_fn.name != "__bound__":
+                return false
+            var next_id = -1
+            var bi = 0
+            while bi < self.bound_function_ids.len():
+                if self.bound_function_ids[bi] == cur_id:
+                    next_id = self.bound_function_target_ids[bi]
+                    break
+                bi = bi + 1
+            if next_id < 0 or next_id == cur_id:
+                return false
+            cur_id = next_id
+            depth = depth + 1
+        false
+
+    me _throw_not_constructor(callee_val: JsValue) -> JsBrowserResult<JsValue>:
+        self.thrown_value = JsValue.String(v: "TypeError: " + js_to_string(callee_val) + " is not a constructor")
+        self.control_thrown = true
+        Ok(JsValue.Undefined)
+
+    me _invoke_or_builtin_error(fn_id: i64, arg_vals: [JsValue], env: i64, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        var target_id = fn_id
+        var combined_args = arg_vals
+        var depth = 0
+        while depth < 64:
+            var matched_bound = false
+            var bi = 0
+            while bi < self.bound_function_ids.len():
+                if self.bound_function_ids[bi] == target_id:
+                    val bound_args_id = self.bound_function_arg_array_ids[bi]
+                    var prefix_args: [JsValue] = []
+                    var stored_len = 0
+                    match self.get_object_property(bound_args_id, "length"):
+                        JsValue.Number(v): stored_len = f64_to_i64(v)
+                        _: pass_dn
+                    var si = 0
+                    while si < stored_len:
+                        prefix_args.push(self.get_object_property(bound_args_id, si.to_text()))
+                        si = si + 1
+                    for av in combined_args:
+                        prefix_args.push(av)
+                    combined_args = prefix_args
+                    target_id = self.bound_function_target_ids[bi]
+                    matched_bound = true
+                    break
+                bi = bi + 1
+            if not matched_bound:
+                break
+            depth = depth + 1
+        val err_proto = self._builtin_error_ctor_proto(target_id)
+        if err_proto >= 0:
+            return Ok(self._construct_builtin_error(target_id, err_proto, combined_args))
+        self._invoke_function_with_this(fn_id, arg_vals, env, this_val)
 
     # new operator: new Foo(args)
     me eval_new(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
         val callee_val = self.eval_expression(callee, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
         var arg_vals: [JsValue] = []
         var i = 0
         while i < args.len():
             arg_vals.push(self.eval_expression(args[i], env)?)
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             i = i + 1
         match callee_val:
             JsValue.Function(fn_id):
+                if self._is_non_constructor_fn(fn_id):
+                    return self._throw_not_constructor(callee_val)
+                if self.functions[fn_id].name == "Array" and self.functions[fn_id].closure_env < 0:
+                    var lit_args: [JsExpression] = []
+                    for a in arg_vals:
+                        lit_args.push(JsExpression.Literal(value: a))
+                    return self._js_array_ctor_call(lit_args, env)
                 val eval_new_native_id = self._lookup_native_id(fn_id)
                 if eval_new_native_id != 0:
                     return Ok(self._dispatch_native_with_receiver(eval_new_native_id, JsValue.Undefined, arg_vals, env))
+                # The builtin Error family (setup_globals: body-less, no
+                # closure) gets own NON-enumerable `__proto__`, `message` and
+                # `name` (`name` is also on the type's prototype).
+                val err_proto = self._builtin_error_ctor_proto(fn_id)
+                if err_proto >= 0:
+                    return Ok(self._construct_builtin_error(fn_id, err_proto, arg_vals))
                 val obj_id = self.create_object()
                 val this_val = JsValue.Object(id: obj_id)
                 # Set __proto__ to the class prototype for method lookup
-                val proto_id = self._find_class_proto(fn_id)
+                val class_proto = self._find_class_proto(fn_id)
+                val proto_id = if class_proto >= 0: class_proto else: self._fn_plain_proto_id(fn_id, callee_val)
                 if proto_id >= 0:
-                    self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
+                    self._link_proto_hidden(obj_id, proto_id)
                 if fn_id >= 0 and fn_id < self.functions.len():
+                    if class_proto < 0 and self._class_parent_fn(fn_id) < 0:
+                        val bc_ctor_idx = self._bytecode_index(fn_id)
+                        if bc_ctor_idx >= 0:
+                            val _ = self._bytecode_run_with_this(bc_ctor_idx, fn_id, arg_vals, this_val)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            return Ok(this_val)
                     val js_fn = self.functions[fn_id]
                     val params = js_fn.params
-                    val fn_env = self.env_stack.create_env(js_fn.closure_env)
-                    var pi = 0
-                    while pi < params.len():
-                        var pv = JsValue.Undefined
-                        if pi < arg_vals.len():
-                            pv = arg_vals[pi]
-                        self.env_stack.define_var(fn_env, params[pi], pv)
-                        pi = pi + 1
-                    self.env_stack.define_var(fn_env, "this", this_val)
+                    val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
+                    val fn_env = self.env_stack.create_call_env(
+                        js_fn.closure_env,
+                        params,
+                        arg_vals,
+                        this_val,
+                        not js_fn.is_arrow and js_fn.uses_arguments,
+                        not js_fn.is_arrow and js_fn.uses_arguments and not js_body_is_strict(js_fn.body),
+                        super_fn,
+                        fn_id
+                    )
+                    if super_fn >= 0:
+                        if params.len() == 0 and js_fn.body.len() == 0:
+                            # No own constructor: the implicit one calls
+                            # super(...args), then initialises its fields.
+                            val sup_step = self._js_super_call(super_fn, arg_vals, env, this_val)
+                            if sup_step.is_err():
+                                self._release_call_frames(fn_env)
+                                return sup_step
+                            if self.control_thrown:
+                                self._release_call_frames(fn_env)
+                                return Ok(JsValue.Undefined)
+                            val fld_step = self._js_init_fields(fn_id, this_val, env)
+                            if fld_step.is_err():
+                                self._release_call_frames(fn_env)
+                                return fld_step
+                    elif class_proto >= 0:
+                        # A base class initialises its fields on entry.
+                        val fld_step = self._js_init_fields(fn_id, this_val, env)
+                        if fld_step.is_err():
+                            self._release_call_frames(fn_env)
+                            return fld_step
+                    if self.control_thrown:
+                        self._release_call_frames(fn_env)
+                        return Ok(JsValue.Undefined)
+                    if self.js_nesting >= JS_MAX_CALL_NESTING:
+                        self._release_call_frames(fn_env)
+                        return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
                     self.call_stack.push(frame)
                     val saved = self.control_return
                     self.control_return = false
                     var bi = 0
                     while bi < js_fn.body.len():
-                        self.exec_statement(js_fn.body[bi], fn_env)?
+                        val step = self.exec_statement(js_fn.body[bi], fn_env)
+                        if step.is_err():
+                            self.call_stack.pop()  # the frame must not leak on Err
+                            self.control_return = saved
+                            self._release_call_frames(fn_env)
+                            return step
+                        step?
                         if self.control_return:
                             break
                         bi = bi + 1
                     self.call_stack.pop()
                     self.control_return = saved
+                    self._release_call_frames(fn_env)
                 return Ok(this_val)
             JsValue.Object(id: ctor_id):
                 if ctor_id >= 0 and ctor_id == self.host_promise_id:
                     return self._construct_promise(arg_vals, env)
-                return Ok(JsValue.Undefined)
+                return self._throw_not_constructor(callee_val)
             _:
-                return Ok(JsValue.Undefined)
+                return self._throw_not_constructor(callee_val)
 
     # Binary operators
     me eval_binary(op: text, left: JsExpression, right: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         # Comma operator — evaluate left for side effects, return right
         if op == ",":
             self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             return self.eval_expression(right, env)
 
         # Short-circuit logical operators
         if op == "&&":
             val lv = self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             if not is_truthy(lv):
                 return Ok(lv)
             return self.eval_expression(right, env)
 
         if op == "||":
             val lv = self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             if is_truthy(lv):
                 return Ok(lv)
             return self.eval_expression(right, env)
 
         if op == "??":
             val lv = self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             match lv:
                 JsValue.Null: return self.eval_expression(right, env)
                 JsValue.Undefined: return self.eval_expression(right, env)
                 _: return Ok(lv)
 
-        val lv = self.eval_expression(left, env)?
-        val rv = self.eval_expression(right, env)?
+        var lv = self.eval_expression(left, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        var rv = self.eval_expression(right, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
 
         # String concatenation with +
         if op == "+":
-            val ls = typeof_value(lv)
-            val rs = typeof_value(rv)
-            if ls == "string" or rs == "string" or self._is_stringish(lv) or self._is_stringish(rv):
-                var left_text = js_to_string(lv)
-                var right_text = js_to_string(rv)
-                match lv:
+            # ToPrimitive (default hint) first: [1, 2] + 1 is "1,21". Only
+            # arrays and objects pay for the call. A Date's default hint is
+            # string (`'' + d` is the date text, `+d` stays numeric).
+            var lp = lv
+            match lv:
+                JsValue.Array(_): lp = self._js_to_primitive(lv, false, env)?
+                JsValue.Object(lid): lp = self._js_to_primitive(lv, self._js_is_date_instance(lid), env)?
+                _: pass_dn
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)  # the right operand's methods must not run
+            var rp = rv
+            match rv:
+                JsValue.Array(_): rp = self._js_to_primitive(rv, false, env)?
+                JsValue.Object(rid): rp = self._js_to_primitive(rv, self._js_is_date_instance(rid), env)?
+                _: pass_dn
+            val ls = typeof_value(lp)
+            val rs = typeof_value(rp)
+            if ls == "string" or rs == "string" or self._is_stringish(lp) or self._is_stringish(rp):
+                var left_text = self.js_value_text(lp)
+                var right_text = self.js_value_text(rp)
+                match lp:
                     JsValue.Object(obj_id):
                         match self.get_object_property(obj_id, "__simple_promise_host"):
                             JsValue.Boolean(is_host):
@@ -307,7 +959,7 @@ impl JsInterpreter:
                                 pass_dn
                     _:
                         pass_dn
-                match rv:
+                match rp:
                     JsValue.Object(obj_id):
                         match self.get_object_property(obj_id, "__simple_promise_host"):
                             JsValue.Boolean(is_host):
@@ -324,9 +976,21 @@ impl JsInterpreter:
                         pass_dn
                 val result = left_text + right_text
                 return Ok(JsValue.String(v: result))
-            val ln = to_number(lv)
-            val rn = to_number(rv)
+            val ln = to_number(lp)
+            val rn = to_number(rp)
             return Ok(JsValue.Number(v: ln + rn))
+
+        # ToPrimitive (number hint) for the arithmetic, bitwise and relational
+        # operators: `date - other`, `obj < 3` read valueOf. Only objects pay.
+        if (_get_obj_id(lv) >= 0 or _get_obj_id(rv) >= 0) and _js_is_numeric_binary_op(op):
+            if _get_obj_id(lv) >= 0:
+                lv = self._js_to_primitive(lv, false, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            if _get_obj_id(rv) >= 0:
+                rv = self._js_to_primitive(rv, false, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
 
         if op == "-":
             return Ok(JsValue.Number(v: to_number(lv) - to_number(rv)))
@@ -334,20 +998,41 @@ impl JsInterpreter:
             return Ok(JsValue.Number(v: to_number(lv) * to_number(rv)))
         if op == "/":
             val divisor = to_number(rv)
+            val dividend = to_number(lv)
             if divisor == 0.0:
-                return Ok(JsValue.Number(v: js_infinity()))  # Infinity
-            return Ok(JsValue.Number(v: to_number(lv) / divisor))
+                # A real f64 `x / 0.0` traps in the Simple runtime, so the
+                # IEEE result is spelled out, including the sign of a -0
+                # divisor (its sign bit is the only set bit).
+                if dividend != dividend or dividend == 0.0:
+                    return Ok(JsValue.Number(v: js_nan()))
+                if (dividend < 0.0) != (f64_to_bits(divisor) != 0):
+                    return Ok(JsValue.Number(v: js_neg_infinity()))
+                return Ok(JsValue.Number(v: js_infinity()))
+            return Ok(JsValue.Number(v: dividend / divisor))
         if op == "%":
-            val divisor = to_number(rv)
-            if divisor == 0.0:
-                return Ok(JsValue.Number(v: js_nan()))  # NaN
-            return Ok(JsValue.Number(v: to_number(lv) % divisor))
+            return Ok(JsValue.Number(v: js_remainder(to_number(lv), to_number(rv))))
         if op == "**":
             val base = to_number(lv)
             val exp = to_number(rv)
             return Ok(JsValue.Number(v: base ** exp))
 
-        # Comparison
+        # Comparison. Two strings compare by UTF-16 code units; any other
+        # pair compares as numbers.
+        if op == "<" or op == ">" or op == "<=" or op == ">=":
+            match lv:
+                JsValue.String(left_text):
+                    match rv:
+                        JsValue.String(right_text):
+                            val order = js_string_compare(js_string_from_text(left_text), js_string_from_text(right_text))
+                            if op == "<":
+                                return Ok(JsValue.Boolean(v: order < 0))
+                            if op == ">":
+                                return Ok(JsValue.Boolean(v: order > 0))
+                            if op == "<=":
+                                return Ok(JsValue.Boolean(v: order <= 0))
+                            return Ok(JsValue.Boolean(v: order >= 0))
+                        _: pass_dn
+                _: pass_dn
         if op == "<":
             return Ok(JsValue.Boolean(v: to_number(lv) < to_number(rv)))
         if op == ">":
@@ -358,28 +1043,36 @@ impl JsInterpreter:
             return Ok(JsValue.Boolean(v: to_number(lv) >= to_number(rv)))
 
         # Equality
-        if op == "==":
-            return Ok(JsValue.Boolean(v: abstract_equals(lv, rv)))
+        if op == "==" or op == "!=":
+            var la = lv
+            var ra = rv
+            # An object compared with a primitive compares its ToPrimitive.
+            if _get_obj_id(la) >= 0 and _get_obj_id(ra) < 0 and _js_is_number_like(ra):
+                la = self._js_to_primitive(la, false, env)?
+            elif _get_obj_id(ra) >= 0 and _get_obj_id(la) < 0 and _js_is_number_like(la):
+                ra = self._js_to_primitive(ra, false, env)?
+            val loose = abstract_equals(la, ra)
+            return Ok(JsValue.Boolean(v: if op == "==": loose else: not loose))
         if op == "===":
             return Ok(JsValue.Boolean(v: strict_equals(lv, rv)))
-        if op == "!=":
-            return Ok(JsValue.Boolean(v: not abstract_equals(lv, rv)))
         if op == "!==":
             return Ok(JsValue.Boolean(v: not strict_equals(lv, rv)))
 
-        # Bitwise
+        # Bitwise and shift: 32-bit operands (ToInt32 / ToUint32), shift
+        # counts mod 32. Sign-extended int32 operands keep & | ^ in int32.
         if op == "&":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li & ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) & js_to_int32(to_number(rv))).to_f64()))
         if op == "|":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li | ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) | js_to_int32(to_number(rv))).to_f64()))
         if op == "^":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li ^ ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) ^ js_to_int32(to_number(rv))).to_f64()))
+        if op == "<<" or op == ">>" or op == ">>>":
+            val count = js_to_uint32(to_number(rv)) & 31
+            if op == ">>>":
+                return Ok(JsValue.Number(v: (js_to_uint32(to_number(lv)) >> count).to_f64()))
+            if op == ">>":
+                return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) >> count).to_f64()))
+            return Ok(JsValue.Number(v: js_to_int32((js_to_uint32(to_number(lv)) << count).to_f64()).to_f64()))
 
         # Computed property access: obj[key]
         if op == "[]":
@@ -390,8 +1083,8 @@ impl JsInterpreter:
                     return Ok(self.get_object_property(id, js_to_string(rv)))
                 JsValue.String(sv):
                     val idx = f64_to_i64(to_number(rv))
-                    if idx >= 0 and idx < sv.len():
-                        return Ok(JsValue.String(v: sv[idx]))
+                    if idx >= 0 and idx < self.js_text_unit_len(sv):
+                        return Ok(JsValue.String(v: self.js_text_unit_char(sv, idx)))
                     return Ok(JsValue.Undefined)
                 _:
                     return Ok(JsValue.Undefined)
@@ -401,6 +1094,15 @@ impl JsInterpreter:
 
     # Unary operators
     me eval_unary(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Coroutine suspension points (jobs/coroutine.spl).
+        if op == "await":
+            return self.eval_await(operand, env)
+        if op == "yield":
+            return self.eval_yield(operand, env)
+        if op == "yield*":
+            return self.eval_yield_star(operand, env)
+        if op == "for-await":
+            return Err(js_script_error("SyntaxError: for await is only valid in async functions"))
         if op == "typeof":
             match operand:
                 JsExpression.Identifier(name):
@@ -417,29 +1119,62 @@ impl JsInterpreter:
                     # THROW a ReferenceError (see the Identifier arm above);
                     # typeof must suppress that throw too, otherwise browser
                     # runtime init (`typeof require + ...`) fails.
+                    val thrown_before = self.control_thrown
                     match self.eval_expression(operand, env):
                         Ok(v):
+                            if self.control_thrown and not thrown_before:
+                                # Unresolvable reference: typeof yields "undefined".
+                                self.control_thrown = false
+                                self.thrown_value = JsValue.Undefined
+                                return Ok(JsValue.String(v: "undefined"))
                             # Constructors modeled as namespace objects still
                             # report "function" per spec.
                             if name == "Promise" and typeof_value(v) == "object":
                                 return Ok(JsValue.String(v: "function"))
                             return Ok(JsValue.String(v: typeof_value(v)))
-                        Err(_):
+                        Err(e):
+                            if self.execution_limit_hit:
+                                return Err(e)
                             return Ok(JsValue.String(v: "undefined"))
                 _:
                     val v = self.eval_expression(operand, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     return Ok(JsValue.String(v: typeof_value(v)))
 
-        val v = self.eval_expression(operand, env)?
+        if op == "new":
+            # new Constructor(args) — delegate to eval_new so constructor
+            # guards, Error, natives, Promise and super stay unified.
+            match operand:
+                JsExpression.Call(callee, args):
+                    return self.eval_new(callee, args, env)
+                _:
+                    return self.eval_new(operand, [], env)
+
+        if op == "++post" or op == "++pre" or op == "--post" or op == "--pre":
+            match operand:
+                JsExpression.Member(_, _):
+                    return self._eval_member_update(op, operand, env)
+                JsExpression.ComputedMember(_, _):
+                    return self._eval_member_update(op, operand, env)
+                _: pass_dn
+        var v = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        if (op == "+" or op == "-" or op == "~") and _get_obj_id(v) >= 0:
+            # `+date` reads valueOf (ToPrimitive, number hint).
+            v = self._js_to_primitive(v, false, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
 
         if op == "!":
             return Ok(JsValue.Boolean(v: not is_truthy(v)))
         if op == "-":
-            return Ok(JsValue.Number(v: 0.0 - to_number(v)))
+            return Ok(JsValue.Number(v: to_number(v) * -1.0))  # -(0) is -0; 0.0 - x would give +0
         if op == "+":
             return Ok(JsValue.Number(v: to_number(v)))
         if op == "~":
-            val n = f64_to_i64(to_number(v))
+            val n = js_to_int32(to_number(v))
             return Ok(JsValue.Number(v: (0 - n - 1).to_f64()))
         if op == "void":
             return Ok(JsValue.Undefined)
@@ -450,7 +1185,9 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n + 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "++pre":
                 return Ok(new_val)
@@ -461,75 +1198,43 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n - 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "--pre":
                 return Ok(new_val)
             return Ok(v)
-
-        if op == "new":
-            # new Constructor(args) — allocate object, set prototype, call constructor, return
-            match operand:
-                JsExpression.Call(callee, args):
-                    val callee_val = self.eval_expression(callee, env)?
-                    var arg_vals: [JsValue] = []
-                    var ai = 0
-                    val alen = args.len()
-                    while ai < alen:
-                        val av = self.eval_expression(args[ai], env)?
-                        arg_vals.push(av)
-                        ai = ai + 1
-                    # Allocate new object
-                    val obj_id = self.create_object()
-                    val new_obj = JsValue.Object(id: obj_id)
-                    # Link prototype chain (for class methods)
-                    val ctor_fn_id = _get_fn_id(callee_val)
-                    if ctor_fn_id >= 0:
-                        val proto_id = self._find_class_proto(ctor_fn_id)
-                        if proto_id >= 0:
-                            self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
-                    # Call constructor with 'this' bound to new object
-                    match callee_val:
-                        JsValue.Function(fn_id):
-                            if fn_id >= 0 and fn_id < self.functions.len():
-                                val js_fn = self.functions[fn_id]
-                                val fn_env = self.env_stack.create_env(js_fn.closure_env)
-                                # Bind parameters
-                                var pi = 0
-                                val plen = js_fn.params.len()
-                                while pi < plen:
-                                    val pname = js_fn.params[pi]
-                                    var pval = JsValue.Undefined
-                                    if pi < arg_vals.len():
-                                        pval = arg_vals[pi]
-                                    self.env_stack.define_var(fn_env, pname, pval)
-                                    pi = pi + 1
-                                self.env_stack.define_var(fn_env, "this", new_obj)
-                                val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: new_obj)
-                                self.call_stack.push(frame)
-                                val saved = self.control_return
-                                self.control_return = false
-                                var bi = 0
-                                val blen = js_fn.body.len()
-                                while bi < blen:
-                                    self.exec_statement(js_fn.body[bi], fn_env)?
-                                    if self.control_return:
-                                        break
-                                    bi = bi + 1
-                                self.call_stack.pop()
-                                self.control_return = saved
-                        _: pass_dn
-                    return Ok(new_obj)
-                _:
-                    # Simple new without call
-                    val obj_id = self.create_object()
-                    return Ok(JsValue.Object(id: obj_id))
 
         self.logger.warn("Unknown unary operator: {op}")
         Ok(JsValue.Undefined)
 
     # Function call
     me eval_call(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
+        match callee:
+            JsExpression.Identifier(callee_name):
+                if callee_name == "super":
+                    var super_args: [JsValue] = []
+                    for super_arg in args:
+                        super_args.push(self.eval_expression(super_arg, env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+                    var super_fn = -1
+                    if val Some(sv) = self.env_stack.get_var(env, "__simple_super"):
+                        super_fn = _get_fn_id(sv)
+                    var super_this = JsValue.Undefined
+                    if val Some(tv) = self.env_stack.get_var(env, "this"):
+                        super_this = tv
+                    val super_out = self._js_super_call(super_fn, super_args, env, super_this)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    # The derived class's own fields are initialised once super() returns.
+                    if val Some(cv) = self.env_stack.get_var(env, "__simple_class"):
+                        self._js_init_fields(_get_fn_id(cv), super_this, env)?
+                    return Ok(super_out)
+                if callee_name == "Array":
+                    return self._js_array_ctor_call(args, env)
+            _: pass_dn
         # Array method dispatch — avoid nested match/return (interpreter mode issue)
         var is_member = false
         var member_method = ""
@@ -550,15 +1255,14 @@ impl JsInterpreter:
                                 member_method = js_to_string(value)
                     _:
                         member_method = js_to_string(self.eval_expression(prop_expr, env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
                 member_obj_expr = obj_expr
             _: pass_dn
-
-        if is_member and member_method == "cwd":
-            match member_obj_expr:
-                JsExpression.Identifier(obj_name):
-                    if obj_name == "process" and self.node_compat_enabled:
-                        return Ok(JsValue.String(v: "/"))
-                _: pass_dn
+        # The receiver is evaluated at most once, however many dispatch
+        # branches below inspect it: `q[i++].toString()` bumps i once.
+        var recv_ready = false
+        var recv_val = JsValue.Undefined
 
         if is_member and member_method == "byteLength":
             var byte_length_global = false
@@ -582,17 +1286,26 @@ impl JsInterpreter:
                 var ai_bl = 0
                 while ai_bl < args.len():
                     arg_vals.push(self.eval_expression(args[ai_bl], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     ai_bl = ai_bl + 1
                 return Ok(buffer_byteLength(arg_vals))
 
         if is_member and member_method == "slice":
-            val buffer_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val buffer_val = recv_val
             val buffer_id = _get_obj_id(buffer_val)
             if buffer_id >= 0 and to_boolean(self.get_object_property(buffer_id, "__simple_array_buffer")):
                 var slice_args: [JsValue] = []
                 var slice_ai = 0
                 while slice_ai < args.len():
                     slice_args.push(self.eval_expression(args[slice_ai], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     slice_ai = slice_ai + 1
                 return Ok(self._native_array_buffer_slice(buffer_val, slice_args))
             if buffer_id >= 0 and to_boolean(self.get_object_property(buffer_id, "__simple_typed_array")):
@@ -600,12 +1313,19 @@ impl JsInterpreter:
                 var uint8_slice_i = 0
                 while uint8_slice_i < args.len():
                     uint8_slice_args.push(self.eval_expression(args[uint8_slice_i], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     uint8_slice_i = uint8_slice_i + 1
                 uint8_slice_args.push(JsValue.String(v: "__simple_uint8_slice_copy"))
                 return Ok(self._native_uint8_array_subarray(buffer_val, uint8_slice_args))
 
-        if is_member and _is_array_method(member_method):
-            val obj_val = self.eval_expression(member_obj_expr, env)?
+        if is_member and (_is_array_method(member_method) or member_method == "toString"):
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val obj_val = recv_val
             var is_array = false
             var arr_id = 0
             match obj_val:
@@ -613,11 +1333,29 @@ impl JsInterpreter:
                     is_array = true
                     arr_id = id
                 _: pass_dn
+            # An own or inherited toString wins over the built-in; the
+            # generic member-call path below finds and calls it.
+            if is_array and member_method == "toString":
+                match self._proto_lookup(arr_id, "toString"):
+                    JsValue.Function(_): is_array = false
+                    _: pass_dn
             if is_array:
                 return self._dispatch_array_method(arr_id, member_method, args, env)
+            # String/Number/Boolean.prototype.toString() without a radix.
+            if member_method == "toString" and args.len() == 0:
+                match obj_val:
+                    JsValue.String(_): return Ok(JsValue.String(v: js_to_string(obj_val)))
+                    JsValue.Number(_): return Ok(JsValue.String(v: js_to_string(obj_val)))
+                    JsValue.Boolean(_): return Ok(JsValue.String(v: js_to_string(obj_val)))
+                    _: pass_dn
 
         if is_member and _is_string_method(member_method):
-            val obj_val_s = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val obj_val_s = recv_val
             var is_string = false
             var str_val = ""
             match obj_val_s:
@@ -629,18 +1367,30 @@ impl JsInterpreter:
                 return self._dispatch_string_method(str_val, member_method, args, env)
 
         if is_member and member_method == "set":
-            val dst_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val dst_val = recv_val
             val dst_id = _get_obj_id(dst_val)
             if dst_id >= 0 and to_boolean(self.get_object_property(dst_id, "__simple_typed_array")) and args.len() > 0:
                 var set_arg_vals: [JsValue] = []
                 var set_ai = 0
                 while set_ai < args.len():
                     set_arg_vals.push(self.eval_expression(args[set_ai], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     set_ai = set_ai + 1
                 return Ok(self._native_uint8_array_set(dst_val, set_arg_vals))
 
         if is_member and (member_method == "fill" or member_method == "includes" or member_method == "indexOf" or member_method == "join" or member_method == "reverse" or member_method == "toReversed" or member_method == "toSorted" or member_method == "with" or member_method == "lastIndexOf" or member_method == "toString" or member_method == "at" or member_method == "copyWithin" or member_method == "sort" or member_method == "some" or member_method == "every" or member_method == "forEach" or member_method == "find" or member_method == "findIndex" or member_method == "findLast" or member_method == "findLastIndex" or member_method == "reduce" or member_method == "reduceRight" or member_method == "map" or member_method == "filter"):
-            val typed_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val typed_val = recv_val
             val typed_id = _get_obj_id(typed_val)
             if typed_id >= 0 and to_boolean(self.get_object_property(typed_id, "__simple_typed_array")):
                 if member_method == "some" or member_method == "every" or member_method == "forEach" or member_method == "find" or member_method == "findIndex" or member_method == "findLast" or member_method == "findLastIndex" or member_method == "reduce" or member_method == "reduceRight" or member_method == "map" or member_method == "filter":
@@ -847,6 +1597,8 @@ impl JsInterpreter:
                 var typed_ai = 0
                 while typed_ai < args.len():
                     typed_arg_vals.push(self.eval_expression(args[typed_ai], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     typed_ai = typed_ai + 1
                 if member_method == "fill":
                     return Ok(self._native_uint8_array_fill(typed_val, typed_arg_vals))
@@ -879,10 +1631,14 @@ impl JsInterpreter:
             if uint8_method != "":
                 if args.len() > 0:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     var call_args: [JsValue] = []
                     var call_ai = 1
                     while call_ai < args.len():
                         call_args.push(self.eval_expression(args[call_ai], env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
                         call_ai = call_ai + 1
                     if uint8_method == "sort":
                         return self._dispatch_uint8_array_sort_method(dst_val, call_args, env)
@@ -915,41 +1671,62 @@ impl JsInterpreter:
             if data_view_method != "":
                 if args.len() > 0:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     var call_args: [JsValue] = []
                     var call_ai = 1
                     while call_ai < args.len():
                         call_args.push(self.eval_expression(args[call_ai], env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
                         call_ai = call_ai + 1
                     return Ok(self._dispatch_data_view_prototype_method(data_view_method, dst_val, call_args))
             val array_buffer_method = self._array_buffer_prototype_method_name(member_obj_expr)
             if array_buffer_method != "":
                 if args.len() > 0:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     var call_args: [JsValue] = []
                     var call_ai = 1
                     while call_ai < args.len():
                         call_args.push(self.eval_expression(args[call_ai], env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
                         call_ai = call_ai + 1
                     return Ok(self._dispatch_array_buffer_prototype_method(array_buffer_method, dst_val, call_args))
-            val call_fn_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val call_fn_val = recv_val
             val call_fn_id = _get_fn_id(call_fn_val)
             if call_fn_id >= 0:
                 var call_this = JsValue.Undefined
                 if args.len() > 0:
                     call_this = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 var call_args_general: [JsValue] = []
                 var call_general_i = 1
                 while call_general_i < args.len():
                     call_args_general.push(self.eval_expression(args[call_general_i], env)?)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     call_general_i = call_general_i + 1
-                return self._invoke_function_with_this(call_fn_id, call_args_general, env, call_this)
+                return self._invoke_or_builtin_error(call_fn_id, call_args_general, env, call_this)
 
         if is_member and member_method == "apply":
             val uint8_method_apply = self._uint8_array_prototype_method_name(member_obj_expr)
             if uint8_method_apply != "":
                 if args.len() > 1:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val args_val = self.eval_expression(args[1], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val apply_args = self._indexed_arg_values(args_val)
                     if uint8_method_apply == "sort":
                         return self._dispatch_uint8_array_sort_method(dst_val, apply_args, env)
@@ -982,46 +1759,73 @@ impl JsInterpreter:
             if data_view_method_apply != "":
                 if args.len() > 1:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val args_val = self.eval_expression(args[1], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val apply_args = self._indexed_arg_values(args_val)
                     return Ok(self._dispatch_data_view_prototype_method(data_view_method_apply, dst_val, apply_args))
             val array_buffer_method_apply = self._array_buffer_prototype_method_name(member_obj_expr)
             if array_buffer_method_apply != "":
                 if args.len() > 1:
                     val dst_val = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val args_val = self.eval_expression(args[1], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     val apply_args = self._indexed_arg_values(args_val)
                     return Ok(self._dispatch_array_buffer_prototype_method(array_buffer_method_apply, dst_val, apply_args))
-            val apply_fn_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val apply_fn_val = recv_val
             val apply_fn_id = _get_fn_id(apply_fn_val)
             if apply_fn_id >= 0:
                 var apply_this = JsValue.Undefined
                 if args.len() > 0:
                     apply_this = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 var apply_args_general: [JsValue] = []
                 if args.len() > 1:
                     val apply_args_val = self.eval_expression(args[1], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     apply_args_general = self._indexed_arg_values(apply_args_val)
-                return self._invoke_function_with_this(apply_fn_id, apply_args_general, env, apply_this)
+                return self._invoke_or_builtin_error(apply_fn_id, apply_args_general, env, apply_this)
 
         if is_member and member_method == "bind":
-            val bind_fn_val = self.eval_expression(member_obj_expr, env)?
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                recv_ready = true
+            val bind_fn_val = recv_val
             val bind_fn_id = _get_fn_id(bind_fn_val)
             if bind_fn_id >= 0:
                 var bind_this = JsValue.Undefined
                 if args.len() > 0:
                     bind_this = self.eval_expression(args[0], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 val bound_args_id = self.create_object()
                 var bind_arg_i = 1
                 var bind_out_i = 0
                 while bind_arg_i < args.len():
                     val bound_arg_value = self.eval_expression(args[bind_arg_i], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     self.set_object_property(bound_args_id, bind_out_i.to_text(), bound_arg_value)
                     bind_arg_i = bind_arg_i + 1
                     bind_out_i = bind_out_i + 1
                 self.set_object_property(bound_args_id, "length", JsValue.Number(v: bind_out_i.to_f64()))
+                self.env_stack.mark_captured(env)
                 val bound_fn_id = self.functions.len()
-                self.functions.push(JsFunction(name: "__bound__", params: [], body: [], closure_env: env, is_arrow: false))
+                self.functions.push(JsFunction(name: "__bound__", params: [], body: [], closure_env: env, is_arrow: false, uses_arguments: false))
                 self.bound_function_ids.push(bound_fn_id)
                 self.bound_function_target_ids.push(bind_fn_id)
                 self.bound_function_this_values.push(bind_this)
@@ -1034,9 +1838,9 @@ impl JsInterpreter:
             if callee_obj_name == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1052,14 +1856,14 @@ impl JsInterpreter:
             if callee_obj_name_v == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
                             val prop = obj.properties[ki]
-                            self.set_object_property(result_id, "{ki}", prop.value)
+                            self.set_object_property(result_id, "{ki}", self._own_slot_value(arg_id, prop.key, prop.value))
                             ki = ki + 1
                         self.set_object_property(result_id, "length", JsValue.Number(v: ki.to_f64()))
                         return Ok(JsValue.Array(id: result_id))
@@ -1070,16 +1874,16 @@ impl JsInterpreter:
             if callee_obj_name_e == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
                             val prop = obj.properties[ki]
                             val entry_id = self.create_object()
                             self.set_object_property(entry_id, "0", JsValue.String(v: prop.key))
-                            self.set_object_property(entry_id, "1", prop.value)
+                            self.set_object_property(entry_id, "1", self._own_slot_value(arg_id, prop.key, prop.value))
                             self.set_object_property(entry_id, "length", JsValue.Number(v: 2.0))
                             self.set_object_property(result_id, "{ki}", JsValue.Array(id: entry_id))
                             ki = ki + 1
@@ -1093,20 +1897,26 @@ impl JsInterpreter:
             if callee_obj_name_oa == "Object":
                 if args.len() >= 1:
                     val target = self.eval_expression(args[0], env)?
-                    val target_id = _get_obj_id(target)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    val target_id = self._js_prop_id_w(target)
                     if target_id >= 0:
                         var ai = 1
                         while ai < args.len():
                             val source = self.eval_expression(args[ai], env)?
-                            val source_id = _get_obj_id(source)
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            val source_id = self._js_prop_id(source)
                             if source_id >= 0:
-                                val src_obj = self.object_store.get_object(source_id)
+                                val src_obj = self.object_store.get_enumerable_object(source_id)
                                 var pi = 0
                                 while pi < src_obj.properties.len():
                                     val prop = src_obj.properties[pi]
                                     self._assign_object_property(
-                                        target_id, prop.key, prop.value
-                                    )
+                                        target_id, prop.key, self._own_slot_value(source_id, prop.key, prop.value)
+                                    )?
+                                    if self.control_thrown:
+                                        return Ok(JsValue.Undefined)
                                     pi = pi + 1
                             ai = ai + 1
                         return Ok(target)
@@ -1118,7 +1928,7 @@ impl JsInterpreter:
             if callee_obj_name_of == "Object":
                 if args.len() > 0:
                     val frozen_target = self.eval_expression(args[0], env)?
-                    val frozen_id = _get_obj_id(frozen_target)
+                    val frozen_id = self._js_prop_id_w(frozen_target)
                     if frozen_id >= 0:
                         self._mark_object_frozen(frozen_id)
                     return Ok(frozen_target)
@@ -1130,9 +1940,26 @@ impl JsInterpreter:
             if callee_obj_name_oif == "Object":
                 if args.len() > 0:
                     val frozen_check_target = self.eval_expression(args[0], env)?
-                    val frozen_check_id = _get_obj_id(frozen_check_target)
+                    val frozen_check_id = self._js_prop_id(frozen_check_target)
                     return Ok(JsValue.Boolean(v: frozen_check_id >= 0 and self._is_object_frozen(frozen_check_id)))
                 return Ok(JsValue.Boolean(v: false))
+
+        # Object.create(proto): a new object whose hidden __proto__ is proto
+        # (the property-descriptor argument is not supported).
+        if is_member and member_method == "create" and self.ident_name(member_obj_expr) == "Object":
+            val created_id = self.create_object()
+            if args.len() > 0:
+                val create_proto = self.eval_expression(args[0], env)?
+                val create_proto_id = self._js_prop_id(create_proto)
+                if create_proto_id >= 0:
+                    self.object_store.sync_prop_slots()
+                    self.object_store.append_hidden_slot(created_id, "__proto__", JsValue.Object(id: create_proto_id))
+                    self.object_store.sync_prop_slots()
+                elif strict_equals(create_proto, JsValue.Null):
+                    # A null-prototype object: a hidden null `__proto__` slot
+                    # ends every chain walk and getPrototypeOf reports null.
+                    self._set_hidden_property(created_id, "__proto__", JsValue.Null)
+            return Ok(JsValue.Object(id: created_id))
 
         # Number.isInteger / Number.isFinite / Number.isNaN / Number.parseInt / Number.parseFloat
         if is_member and (member_method == "isInteger" or member_method == "isFinite" or member_method == "isNaN" or member_method == "parseInt" or member_method == "parseFloat"):
@@ -1141,29 +1968,59 @@ impl JsInterpreter:
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
                     val n = to_number(arg)
+                    # Number.isX never coerce: a non-number is always false.
+                    val is_num = typeof_value(arg) == "number"
+                    val finite = is_num and n == n and n != js_infinity() and n != js_neg_infinity()
                     if member_method == "isInteger":
-                        val int_val = f64_to_i64(n)
-                        return Ok(JsValue.Boolean(v: int_val.to_f64() == n))
+                        return Ok(JsValue.Boolean(v: finite and f64_to_i64(n).to_f64() == n))
                     if member_method == "isFinite":
-                        val is_inf = n == 9999999999.0
-                        val is_neg_inf = n == -9999999999.0
-                        val is_nan_val = n == -9999999999.999
-                        return Ok(JsValue.Boolean(v: not is_inf and not is_neg_inf and not is_nan_val))
+                        return Ok(JsValue.Boolean(v: finite))
                     if member_method == "isNaN":
-                        return Ok(JsValue.Boolean(v: n == -9999999999.999))
+                        return Ok(JsValue.Boolean(v: is_num and n != n))
                     if member_method == "parseInt":
                         val s = js_to_string(arg)
-                        val parsed = s.parse_float()
-                        if val Some(pv) = parsed:
-                            return Ok(JsValue.Number(v: f64_to_i64(pv).to_f64()))
-                        return Ok(JsValue.Number(v: -9999999999.999))
+                        if args.len() > 1:
+                            val r = self.eval_expression(args[1], env)?
+                            return Ok(JsValue.Number(v: js_parse_int_str(s, true, to_number(r))))
+                        return Ok(JsValue.Number(v: js_parse_int_str(s, false, 10.0)))
                     if member_method == "parseFloat":
                         val s = js_to_string(arg)
-                        val parsed = s.parse_float()
-                        if val Some(pv) = parsed:
-                            return Ok(JsValue.Number(v: pv))
-                        return Ok(JsValue.Number(v: -9999999999.999))
+                        return Ok(JsValue.Number(v: js_parse_float_str(s)))
                 return Ok(JsValue.Boolean(v: false))
+
+        # Symbol.for(key): symbols are strings in this engine, so the shared
+        # registry is the key-derived string itself.
+        if is_member and member_method == "for":
+            val callee_obj_name_sf = self.ident_name(member_obj_expr)
+            if callee_obj_name_sf == "Symbol":
+                var sf_key = "undefined"
+                if args.len() > 0:
+                    sf_key = js_to_string(self.eval_expression(args[0], env)?)
+                return Ok(JsValue.String(v: "Symbol.for(" + sf_key + ")"))
+
+        # String.fromCharCode(...units): each argument is ToUint16'd; a
+        # high/low pair joins into one character.
+        if is_member and member_method == "fromCharCode":
+            val callee_obj_name_fc = self.ident_name(member_obj_expr)
+            if callee_obj_name_fc == "String":
+                var units: [i64] = []
+                for fc_arg in args:
+                    val fc_val = self.eval_expression(fc_arg, env)?
+                    units.push(js_to_uint32(to_number(fc_val)) % 65536)
+                var fc_text = ""
+                var fc_i = 0
+                while fc_i < units.len():
+                    val fc_u = units[fc_i]
+                    if fc_u >= 0xD800 and fc_u <= 0xDBFF and fc_i + 1 < units.len() and units[fc_i + 1] >= 0xDC00 and units[fc_i + 1] <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0x10000 + ((fc_u - 0xD800) * 1024) + (units[fc_i + 1] - 0xDC00))
+                        fc_i = fc_i + 2
+                    elif fc_u >= 0xD800 and fc_u <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0xFFFD)
+                        fc_i = fc_i + 1
+                    else:
+                        fc_text = fc_text + char_from_codepoint(fc_u)
+                        fc_i = fc_i + 1
+                return Ok(JsValue.String(v: fc_text))
 
         # JSON.stringify
         if is_member and member_method == "stringify":
@@ -1171,9 +2028,13 @@ impl JsInterpreter:
             if callee_obj_name_js == "JSON":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val json_str = self._json_stringify(arg)
-                    return Ok(JsValue.String(v: json_str))
-                return Ok(JsValue.String(v: "undefined"))
+                    # undefined / a function (after toJSON) has no JSON text.
+                    val applied = self._json_apply_to_json(arg, "")
+                    val applied_kind = typeof_value(applied)
+                    if applied_kind == "undefined" or applied_kind == "function":
+                        return Ok(JsValue.Undefined)
+                    return Ok(JsValue.String(v: self._json_serialize(applied)))
+                return Ok(JsValue.Undefined)
 
         # JSON.parse
         if is_member and member_method == "parse":
@@ -1209,7 +2070,7 @@ impl JsInterpreter:
             if callee_obj_name_ab == "ArrayBuffer":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         var is_view = false
                         match self.get_object_property(arg_id, "__simple_typed_array"):
@@ -1233,38 +2094,64 @@ impl JsInterpreter:
             if callee_obj_name_f == "Uint8Array":
                 if args.len() > 0:
                     val source = self.eval_expression(args[0], env)?
-                    val source_id = _get_obj_id(source)
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    val source_id = self._js_prop_id(source)
                     if source_id >= 0:
                         val source_len = self._native_indexed_length(source_id)
                         var bytes: [u8] = []
                         var map_fn_id = -1
                         if args.len() > 1:
                             val map_fn = self.eval_expression(args[1], env)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
                             map_fn_id = _get_fn_id(map_fn)
                         var ui = 0
                         while ui < source_len:
                             var elem = self.get_object_property(source_id, ui.to_text())
                             if map_fn_id >= 0:
                                 elem = self._invoke_function(map_fn_id, [elem, JsValue.Number(v: ui.to_f64())], env)?
+                                if self.control_thrown:
+                                    return Ok(JsValue.Undefined)
                             bytes.push(self._native_uint8_array_normalized_byte(elem))
                             ui = ui + 1
                         return Ok(self._native_uint8_array_from_bytes(bytes))
                 return Ok(self._native_uint8_array_from_bytes([]))
             if callee_obj_name_f == "Array":
+                var items: [JsValue] = []
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
-                    if arg_id >= 0:
-                        val arr_len = self.object_store.array_length(arg_id)
-                        val new_id = self.create_object()
-                        var ai = 0
-                        while ai < arr_len:
-                            val elem = self.object_store.get_by_index(arg_id, ai)
-                            self.set_object_property(new_id, "{ai}", elem)
-                            ai = ai + 1
-                        self.set_object_property(new_id, "length", JsValue.Number(v: arr_len.to_f64()))
-                        return Ok(JsValue.Array(id: new_id))
-                return Ok(JsValue.Array(id: self.create_object()))
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    var iterated_opt = self._js_iteration_values(arg, env)?
+                    if iterated_opt.is_none():
+                        iterated_opt = self.spread_iterable_values(arg)?
+                    if val Some(iterated) = iterated_opt:
+                        items = iterated
+                    else:
+                        val arg_id = self._js_prop_id(arg)
+                        if arg_id >= 0:
+                            val arr_len = self.object_store.array_length(arg_id)
+                            var ai = 0
+                            while ai < arr_len:
+                                items.push(self.get_object_property(arg_id, "{ai}"))
+                                ai = ai + 1
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                # Array.from(src, mapFn): mapFn(value, index).
+                if args.len() > 1:
+                    val map_fn_val = self.eval_expression(args[1], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    val map_fn_id = _get_fn_id(map_fn_val)
+                    if map_fn_id >= 0:
+                        var mi = 0
+                        while mi < items.len():
+                            items[mi] = self._invoke_function(map_fn_id, [items[mi], JsValue.Number(v: mi.to_f64())], env)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            mi = mi + 1
+                return Ok(JsValue.Array(id: self._js_array_from(items)))
 
         if is_member and member_method == "of":
             val callee_obj_name_o = self.ident_name(member_obj_expr)
@@ -1273,6 +2160,8 @@ impl JsInterpreter:
                 var oi = 0
                 while oi < args.len():
                     val elem = self.eval_expression(args[oi], env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     bytes.push(self._native_uint8_array_normalized_byte(elem))
                     oi = oi + 1
                 return Ok(self._native_uint8_array_from_bytes(bytes))
@@ -1280,24 +2169,45 @@ impl JsInterpreter:
         var callee_val = JsValue.Undefined
         var this_val_for_call = JsValue.Undefined
         if is_member:
-            this_val_for_call = self.eval_expression(member_obj_expr, env)?
-            val member_obj_id = _get_obj_id(this_val_for_call)
+            if not recv_ready:
+                recv_val = self.eval_expression(member_obj_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            this_val_for_call = recv_val
+            val member_obj_id = self._js_prop_id(this_val_for_call)
             if member_obj_id >= 0:
                 callee_val = self._proto_lookup(member_obj_id, member_method)
+                if self.has_accessors:
+                    val acc_owner = self._accessor_owner(member_obj_id, member_method)
+                    if acc_owner >= 0:
+                        callee_val = self._accessor_call_get(acc_owner, member_method, this_val_for_call)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
             else:
                 callee_val = JsValue.Undefined
         else:
             callee_val = self.eval_expression(callee, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
 
         # Evaluate arguments
-        var arg_vals: [JsValue] = []
-        var i = 0
         val alen = args.len()
+        if alen == 0:
+            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call)
+        var arg_vals = self._take_arg_vec()
+        var i = 0
         while i < alen:
             val arg_val = self.eval_expression(args[i], env)?
+            if self.control_thrown:
+                self._give_arg_vec(arg_vals)
+                return Ok(JsValue.Undefined)
             arg_vals.push(arg_val)
             i = i + 1
+        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call)
+        self._give_arg_vec(arg_vals)
+        call_res
 
+    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue) -> JsBrowserResult<JsValue>:
         # Look up function
         match callee_val:
             JsValue.Function(fn_id):
@@ -1305,12 +2215,17 @@ impl JsInterpreter:
                     var bound_direct_i = 0
                     while bound_direct_i < self.bound_function_ids.len():
                         if self.bound_function_ids[bound_direct_i] == fn_id:
-                            return self._invoke_function_with_this(fn_id, arg_vals, env, this_val_for_call)
+                            return self._invoke_or_builtin_error(fn_id, arg_vals, env, this_val_for_call)
                         bound_direct_i = bound_direct_i + 1
                     # Check if this function index maps to a native function
                     # (binary-searched; the former linear scan of native_id_map
                     # made every JS call O(registered natives)).
                     val call_native_id = self._lookup_native_id(fn_id)
+                    if call_native_id == NATIVE_PROTO_METHOD:
+                        val stub_this = if is_member: this_val_for_call else: JsValue.Undefined
+                        return self._invoke_proto_method(fn_id, stub_this, arg_vals, env)
+                    if call_native_id == NATIVE_STATIC_METHOD:
+                        return self._invoke_static_method(fn_id, arg_vals, env)
                     var ni = 0
                     while call_native_id != 0 and ni < 1:
                         val mapping = NativeIdMapping(first: fn_id, second: call_native_id)
@@ -1331,6 +2246,9 @@ impl JsInterpreter:
                                 if wasm_status != "instantiated" and arg_vals.len() > 1:
                                     wasm_callback_id = _get_fn_id(arg_vals[1])
                                 if wasm_callback_id >= 0 and wasm_callback_id < self.functions.len():
+                                    val bc_wasm_idx = self._bytecode_index(wasm_callback_id)
+                                    if bc_wasm_idx >= 0:
+                                        return self._bytecode_run_entry(bc_wasm_idx, wasm_callback_id, [this_val], JsValue.Undefined, false)
                                     val wasm_fn = self.functions[wasm_callback_id]
                                     val wasm_env = self.env_stack.create_env(wasm_fn.closure_env)
                                     var wpi = 0
@@ -1348,13 +2266,20 @@ impl JsInterpreter:
                                     var wasm_result = JsValue.Undefined
                                     var wbi = 0
                                     while wbi < wasm_fn.body.len():
-                                        wasm_result = self.exec_statement(wasm_fn.body[wbi], wasm_env)?
+                                        val wstep = self.exec_statement(wasm_fn.body[wbi], wasm_env)
+                                        if wstep.is_err():
+                                            self.call_stack.pop()
+                                            self.control_return = wasm_saved_return
+                                            self._release_call_frames(wasm_env)
+                                            return wstep
+                                        wasm_result = wstep?
                                         if self.control_return:
                                             wasm_result = self.return_value
                                             break
                                         wbi = wbi + 1
                                     self.call_stack.pop()
                                     self.control_return = wasm_saved_return
+                                    self._release_call_frames(wasm_env)
                                     return Ok(wasm_result)
                             if mapping.second == NATIVE_WEBASSEMBLY_COMPILE_THEN or mapping.second == NATIVE_WEBASSEMBLY_COMPILE_CATCH:
                                 var compile_status = ""
@@ -1373,6 +2298,10 @@ impl JsInterpreter:
                                     if compile_status != "compiled" and arg_vals.len() > 0:
                                         compile_callback_id = _get_fn_id(arg_vals[0])
                                 if compile_callback_id >= 0 and compile_callback_id < self.functions.len():
+                                    val bc_compile_idx = self._bytecode_index(compile_callback_id)
+                                    if bc_compile_idx >= 0:
+                                        val cpv_arg = if compile_status == "compiled": self.get_object_property(compile_result_id, "module") else: this_val
+                                        return self._bytecode_run_entry(bc_compile_idx, compile_callback_id, [cpv_arg], JsValue.Undefined, false)
                                     val compile_fn = self.functions[compile_callback_id]
                                     val compile_env = self.env_stack.create_env(compile_fn.closure_env)
                                     var cpi = 0
@@ -1393,16 +2322,27 @@ impl JsInterpreter:
                                     var compile_result = JsValue.Undefined
                                     var cbi = 0
                                     while cbi < compile_fn.body.len():
-                                        compile_result = self.exec_statement(compile_fn.body[cbi], compile_env)?
+                                        val cstep = self.exec_statement(compile_fn.body[cbi], compile_env)
+                                        if cstep.is_err():
+                                            self.call_stack.pop()
+                                            self.control_return = compile_saved_return
+                                            self._release_call_frames(compile_env)
+                                            return cstep
+                                        compile_result = cstep?
                                         if self.control_return:
                                             compile_result = self.return_value
                                             break
                                         cbi = cbi + 1
                                     self.call_stack.pop()
                                     self.control_return = compile_saved_return
+                                    self._release_call_frames(compile_env)
                                     return Ok(compile_result)
                             if mapping.second == NATIVE_WEBASSEMBLY_EXPORT_FUNCTION:
                                 return Ok(self._native_webassembly_export_function(this_val, arg_vals, fn_id))
+                            if mapping.second == NATIVE_STRING_CONSTRUCTOR and arg_vals.len() > 0:
+                                # String(x) is ToString(ToPrimitive(x, string)); a
+                                # user toString may throw, so it runs here.
+                                return Ok(JsValue.String(v: self.js_value_text_in(arg_vals[0], env)?))
                             if mapping.second == NATIVE_PROMISE_EXECUTOR_RESOLVE or mapping.second == NATIVE_PROMISE_EXECUTOR_REJECT:
                                 return Ok(self._native_promise_executor_settle(fn_id, mapping.second, arg_vals))
                             if mapping.second == NATIVE_UINT8_ARRAY_SUBARRAY:
@@ -1417,37 +2357,39 @@ impl JsInterpreter:
                                     return Ok(self._dispatch_native_with_receiver(mapping.second, this_val, uint8_slice_args, env))
                             return Ok(self._dispatch_native_with_receiver(mapping.second, this_val, arg_vals, env))
                         ni = ni + 1
+                    val err_proto = self._builtin_error_ctor_proto(fn_id)
+                    if err_proto >= 0:
+                        return Ok(self._construct_builtin_error(fn_id, err_proto, arg_vals))
                     val js_fn = self.functions[fn_id]
-                    # Create function scope from closure env
-                    val fn_env = self.env_stack.create_env(js_fn.closure_env)
-
-                    # Bind parameters
-                    var pi = 0
-                    val plen = js_fn.params.len()
-                    while pi < plen:
-                        val param_name = js_fn.params[pi]
-                        var param_val = JsValue.Undefined
-                        if pi < arg_vals.len():
-                            param_val = arg_vals[pi]
-                        self.env_stack.define_var(fn_env, param_name, param_val)
-                        pi = pi + 1
-
-                    # Bind 'arguments' object
-                    val args_obj_id = self.create_object()
-                    var ai = 0
-                    while ai < arg_vals.len():
-                        self.set_object_property(args_obj_id, "{ai}", arg_vals[ai])
-                        ai = ai + 1
-                    self.set_object_property(args_obj_id, "length", JsValue.Number(v: arg_vals.len().to_f64()))
-                    self.env_stack.define_var(fn_env, "arguments", JsValue.Object(id: args_obj_id))
-
-                    # Bind 'this' — for method calls, the receiver is tracked via callee
+                    # A compiled function runs on the bytecode tier (bytecode_tier.spl).
+                    if self._bytecode_index(fn_id) >= 0:
+                        return self._invoke_function_with_this(fn_id, arg_vals, env, this_val_for_call)
                     var this_val = JsValue.Undefined
                     if is_member:
                         this_val = this_val_for_call
-                    self.env_stack.define_var(fn_env, "this", this_val)
+                    if js_fn.is_arrow:
+                        this_val = self._arrow_lexical_this(js_fn.closure_env)
+                    val fn_env = self.env_stack.create_call_env(
+                        js_fn.closure_env,
+                        js_fn.params,
+                        arg_vals,
+                        this_val,
+                        not js_fn.is_arrow and js_fn.uses_arguments,
+                        not js_fn.is_arrow and js_fn.uses_arguments and not js_body_is_strict(js_fn.body),
+                        -1,
+                        -1
+                    )
+
+                    # async function / generator: the call returns a promise
+                    # or generator object; the body runs as a coroutine.
+                    val co_kind = js_coroutine_kind(js_fn.body)
+                    if co_kind != JS_CO_NONE:
+                        return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
 
                     # Push call frame
+                    if self.js_nesting >= JS_MAX_CALL_NESTING:
+                        self._release_call_frames(fn_env)
+                        return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
                     self.call_stack.push(frame)
 
@@ -1458,7 +2400,13 @@ impl JsInterpreter:
                     var bi = 0
                     val blen = js_fn.body.len()
                     while bi < blen:
-                        result = self.exec_statement(js_fn.body[bi], fn_env)?
+                        val step = self.exec_statement(js_fn.body[bi], fn_env)
+                        if step.is_err():
+                            self.call_stack.pop()  # the frame must not leak on Err
+                            self.control_return = saved_control_return
+                            self._release_call_frames(fn_env)
+                            return step
+                        result = step?
                         if self.control_return:
                             result = self.return_value
                             break
@@ -1468,13 +2416,18 @@ impl JsInterpreter:
                     self.call_stack.pop()
                     self.control_return = saved_control_return
 
+                    self._release_call_frames(fn_env)
                     return Ok(result)
                 self.logger.warn("Invalid function id: {fn_id}")
                 return Ok(JsValue.Undefined)
             _:
+                if is_member:
+                    if val Some(fallback_result) = self._member_call_fallback(this_val_for_call, member_method, arg_vals, env):
+                        return fallback_result
                 # Trying to call a non-function
-                self.logger.warn("TypeError: {js_to_string(callee_val)} is not a function")
-                return Ok(JsValue.Undefined)
+                if is_member:
+                    return self._throw_type_error(member_method + " is not a function")
+                return self._throw_type_error(js_to_string(callee_val) + " is not a function")
 
     me _uint8_array_prototype_method_name(expr: JsExpression) -> text:
         var resolved_method = ""
@@ -1524,6 +2477,28 @@ impl JsInterpreter:
             _:
                 pass_dn
         resolved_method
+
+    # The iterated values for Array.from / Object.fromEntries when the
+    # source is not array-like: a string's characters, or what a Map / Set
+    # polyfill's hidden `__simple_iter` method returns (entries / values).
+    # None means "read it as an array-like".
+    me _js_iteration_values(v: JsValue, env: i64) -> JsBrowserResult<Option<[JsValue]>>:
+        match v:
+            JsValue.String(s):
+                var chars: [JsValue] = []
+                var si = 0
+                val slen = s.len()
+                while si < slen:
+                    chars.push(JsValue.String(v: s[si]))
+                    si = si + 1
+                return Ok(Some(chars))
+            JsValue.Object(id):
+                val iter_fn = _get_fn_id(self._proto_lookup(id, "__simple_iter"))
+                if iter_fn >= 0 and iter_fn < self.functions.len() and self.functions[iter_fn].closure_env >= 0:
+                    val items = self._invoke_function_with_this(iter_fn, [], env, v)?
+                    return Ok(Some(self._indexed_arg_values(items)))
+            _: pass_dn
+        Ok(None)
 
     me _indexed_arg_values(args_val: JsValue) -> [JsValue]:
         val args_id = _get_obj_id(args_val)

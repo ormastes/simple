@@ -5,9 +5,13 @@
 # src/lib/editor so embedded and example IDEs consume the same reusable core.
 
 use std.cli.cli_util (get_cli_args)
+use std.io_runtime.{env_get}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_WORKLOAD_GUI, engine2d_backend_request_lane}
 use std.editor.core.launch.*
 use std.editor.core.session.{EditSession}
 use app.ide.feature_report.{ide_feature_check_report}
+use app.ide.gui_native_host.{run_ide_native_gui}
+use app.ui.native_gui_control.{parse_valid_tcp_port}
 use app.editor.gui_shell.{gui_shell_run_profile, gui_shell_run_sdl_profile}
 use app.editor.gui_shell_render.{IdeGuiFrame, ide_render_gui_frame}
 use app.editor.tui_shell.{editor_tui_run_profile}
@@ -15,12 +19,24 @@ use app.editor.profile_plan.{profile_activation_plan}
 
 struct IdeFrameCliFlags:
     frame_once: bool
+    gui_native: bool
+    gui_html: bool
+    access_port: i32
+    invalid_access_port: bool
+    capture_png: text
     backend: text
     remaining: [text]
 
 fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
     var frame_once = false
-    var backend = "software"
+    var gui_native = false
+    var gui_html = false
+    var access_port: i32 = 0
+    var invalid_access_port = false
+    var capture_png = ""
+    # SIMPLE_GUI_BACKEND (as the hosted compositor reads it) picks the default;
+    # --backend overrides. Unset and "auto" are resolved by the frame owner.
+    var backend = env_get("SIMPLE_GUI_BACKEND").trim().lower()
     var rest: [text] = []
     var i: i64 = 0
     while i < args.len():
@@ -30,6 +46,28 @@ fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
             continue
         if a == "--gui-frame-once":
             frame_once = true
+        elif a == "--gui-native":
+            gui_native = true
+        elif a == "--gui-html":
+            gui_html = true
+        elif a == "--ui-access-port" and i + 1 < args.len():
+            val parsed_port = parse_valid_tcp_port(args[i + 1])
+            if parsed_port < 0:
+                invalid_access_port = true
+            else:
+                access_port = parsed_port
+            i = i + 1
+        elif a.starts_with("--ui-access-port="):
+            val parsed_port = parse_valid_tcp_port(a[17:a.len()])
+            if parsed_port < 0:
+                invalid_access_port = true
+            else:
+                access_port = parsed_port
+        elif a == "--capture-png" and i + 1 < args.len():
+            capture_png = args[i + 1]
+            i = i + 1
+        elif a.starts_with("--capture-png="):
+            capture_png = a[14:a.len()]
         elif a == "--backend" and i + 1 < args.len():
             backend = args[i + 1]
             i = i + 1
@@ -38,7 +76,16 @@ fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
         else:
             rest.push(a)
         i = i + 1
-    IdeFrameCliFlags(frame_once: frame_once, backend: backend, remaining: rest)
+    IdeFrameCliFlags(
+        frame_once: frame_once,
+        gui_native: gui_native,
+        gui_html: gui_html,
+        access_port: access_port,
+        invalid_access_port: invalid_access_port,
+        capture_png: capture_png,
+        backend: backend,
+        remaining: rest
+    )
 
 fn main() -> i64:
     run_ide_cli(get_cli_args())
@@ -53,7 +100,7 @@ fn run_ide_cli(raw_args: [text]) -> i64:
     val cleaned = editor_launch_clean_log_args(raw_args)
     val frame_flags = _ide_strip_frame_args(cleaned)
     val args = frame_flags.remaining
-    if not frame_flags.frame_once and args.len() == 0:
+    if not frame_flags.frame_once and not frame_flags.gui_native and not frame_flags.gui_html and args.len() == 0:
         ide_print_help()
         return 0
     if args.len() > 0 and (args[0] == "--help" or args[0] == "-h"):
@@ -62,9 +109,15 @@ fn run_ide_cli(raw_args: [text]) -> i64:
     if args.len() > 0 and (args[0] == "--version" or args[0] == "-v"):
         print "Simple IDE v0.1.0"
         return 0
+    if frame_flags.invalid_access_port:
+        print "Error: --ui-access-port requires a valid TCP port (1..65535)"
+        return 1
     if args.len() > 0 and args[0] == "--feature-check":
-        val launch = editor_launch_parse(args.slice(1, args.len()))
-        for line in ide_feature_check_report(launch.mode):
+        val fc_mode = if frame_flags.gui_native or frame_flags.gui_html:
+            "gui"
+        else:
+            editor_launch_parse(args.slice(1, args.len())).mode
+        for line in ide_feature_check_report(fc_mode):
             print line
         return 0
     val launch = editor_launch_parse(args)
@@ -79,7 +132,11 @@ fn run_ide_cli(raw_args: [text]) -> i64:
         return 1
     if frame_flags.frame_once:
         val session = _ide_session_for(launch)
-        val frame = ide_render_gui_frame(session, launch.profile, 960, 600, frame_flags.backend)
+        # An explicit backend is used as given. Unpinned follows the measured
+        # lane rule: the IDE frame is a GUI workload, which stays on software.
+        val frame_backend = engine2d_backend_request_lane(
+            frame_flags.backend, ENGINE2D_AUTO_WORKLOAD_GUI, 960, 600)
+        val frame = ide_render_gui_frame(session, launch.profile, 960, 600, frame_backend)
         print "ide-gui-frame: profile={frame.profile} backend={frame.resolved_backend} source={frame.readback_source} cpu_fallback={frame.cpu_fallback_used} width={frame.width} height={frame.height} checksum={frame.checksum}"
         if frame.pixels.len() == 0:
             return 1
@@ -87,9 +144,19 @@ fn run_ide_cli(raw_args: [text]) -> i64:
     if args.contains("--gui-sdl"):
         gui_shell_run_sdl_profile(_ide_session_for(launch), launch.profile)
         return 0
-    if args.contains("--gui"):
+    if frame_flags.gui_html:
         gui_shell_run_profile(_ide_session_for(launch), launch.profile)
         return 0
+    if frame_flags.gui_native or args.contains("--gui"):
+        # The window host resolves an unpinned request: software first frame,
+        # then vulkan by default (owner decision 2026-12-01, fail-closed).
+        return run_ide_native_gui(
+            _ide_session_for(launch),
+            launch.profile,
+            frame_flags.backend,
+            frame_flags.access_port,
+            frame_flags.capture_png
+        )
     if args.contains("--tui"):
         editor_tui_run_profile(_ide_session_for(launch), launch.profile)
         return 0
@@ -114,10 +181,14 @@ fn ide_print_help():
     print "  -h, --help         Show this help message"
     print "  -v, --version      Show version information"
     print "  --tui              Select terminal IDE mode"
-    print "  --gui              Select GUI mode"
+    print "  --gui              Select native Engine2D GUI mode"
+    print "  --gui-native       Select native Engine2D GUI mode"
+    print "  --gui-html         Select legacy HTML GUI shell mode"
     print "  --gui-sdl          Select SDL GUI mode"
     print "  --gui-frame-once   Render one headless desktop Engine2D GUI frame"
-    print "  --backend <name>   Engine2D backend for --gui-frame-once (software|vulkan)"
+    print "  --ui-access-port N Enable HTTP/JSON control server on 127.0.0.1:N"
+    print "  --capture-png PATH Save initial rendered frame as lossless PNG"
+    print "  --backend <name>   Engine2D backend for GUI/--gui-frame-once (software|vulkan|cuda|cuda_vulkan|metal|directx|auto; default $SIMPLE_GUI_BACKEND, else auto: native window = software first frame then platform GPU, SIMPLE_GUI_AUTO_GPU=off keeps software; --gui-frame-once = software)"
     print "  --feature-check    Print IDE plugin/app capability checks"
     print "  --profile <name>   Narrow which apps/extensions activate (editor, caret)"
 

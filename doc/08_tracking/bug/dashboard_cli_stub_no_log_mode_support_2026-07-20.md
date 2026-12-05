@@ -93,3 +93,13 @@ Re-verified on Windows using `wa3_shared_bin\simple.exe` (`89b32c2e80d`, `SIMPLE
 - `test/02_integration/app/dashboard_log_modes_spec.spl`: `5/5` passed (`outcome=OK`)
 
 Status: `FIXED`.
+
+
+## Update 2026-11-29
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter`):
+- `test/01_unit/app/dashboard/dashboard_cli_dispatch_spec.spl`: `5/5` passed (`outcome=OK`)
+- `test/01_unit/app/dashboard/dashboard_cli_log_mode_spec.spl`: `4/4` passed (`outcome=OK`)
+- `test/02_integration/app/dashboard_log_modes_spec.spl`: `5/5` passed (`outcome=OK`)
+
+Status synced to `closed` in `doc/08_tracking/bug/db/dashboard_cli_stub_no_log_mode_support_2026-07-20.sdn`.

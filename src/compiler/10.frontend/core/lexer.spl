@@ -313,13 +313,12 @@ fn lex_init_with_path(source: text, source_path: text):
     # file's release replaces this slot, and mutating its retained backing on
     # the next init produced a deterministic native Stage-3 use-after-release.
     lex_inline_source_slot = [core_source]
-    # The env mirror is a legacy fallback. A source over the platform env
-    # limit (Windows: 32767 chars) is refused; clear it so the fallback can
-    # never hand back the previous file's text.
-    # Checked here too, not only in rt_env_set: runtimes predating that guard
-    # fail-fast inside the CRT (0xC0000409, silent rc=127).
-    if core_source.len() >= 32000 or not env_value_nul_free(core_source) or not env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", core_source):
-        env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", "")
+    # The env mirror is a legacy fallback enabled only when SIMPLE_BOOTSTRAP_LEX_ENV_SAVE=1.
+    # A source over the platform env limit (Windows: 32767 chars) is refused; clear it so
+    # the fallback can never hand back the previous file's text.
+    if lex_env_save_on():
+        if core_source.len() >= 32000 or not env_value_nul_free(core_source) or not env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", core_source):
+            env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", "")
     if env_value_nul_free(source_path):
         env_set("SIMPLE_BOOTSTRAP_LEX_PATH", source_path)
     lex_state_set("pos", "0")
@@ -361,17 +360,24 @@ fn lex_init_with_path(source: text, source_path: text):
 # rt_env_set panics on "\033" files (see lexer_struct.spl scan_string).
 fn env_value_nul_free(value: text) -> bool:
     var i: i64 = 0
-    val n: i64 = value.len()
+    val n: i64 = value.byte_len()
     while i < n:
-        if char_code(value[i:i + 1]) == 0:
+        if (value.byte_at(i) as i64) == 0:
             return false
         i = i + 1
     true
 
 fn lex_state_get(key: text, fallback: text) -> text:
+    if not lex_env_save_on():
+        if lex_state.contains_key(key):
+            return lex_state[key]
+        return fallback
     env_get_nullable("SIMPLE_BOOTSTRAP_STATE_{key}") ?? fallback
 
 fn lex_state_set(key: text, value: text):
+    if not lex_env_save_on():
+        lex_state[key] = value
+        return
     if env_value_nul_free(value):
         env_set("SIMPLE_BOOTSTRAP_STATE_{key}", value)
 
@@ -453,6 +459,10 @@ pub fn lexer_release_parse_source_globals():
     # the last non-ASCII module); the ASCII flag is per source too.
     lex_span_byte_prefix = []
     lex_span_all_ascii = []
+    lex_all_kinds = []
+    lex_all_texts = []
+    lex_all_lines = []
+    lex_all_cols = []
     env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", "")
     env_set("SIMPLE_BOOTSTRAP_LEX_PATH", "")
 
@@ -677,13 +687,14 @@ fn current_core_lexer_save(lexer: CoreLexer):
         env_set("SIMPLE_BOOTSTRAP_LEX_INDENT", "0")
 
 fn current_core_lexer_reset_file():
-    env_set("SIMPLE_BOOTSTRAP_LEX_POS", "0")
-    env_set("SIMPLE_BOOTSTRAP_LEX_LINE", "1")
-    env_set("SIMPLE_BOOTSTRAP_LEX_COL", "1")
-    env_set("SIMPLE_BOOTSTRAP_LEX_PENDING", "0")
-    env_set("SIMPLE_BOOTSTRAP_LEX_LINE_START", "1")
-    env_set("SIMPLE_BOOTSTRAP_LEX_PAREN", "0")
-    env_set("SIMPLE_BOOTSTRAP_LEX_INDENT", "0")
+    if lex_env_save_on():
+        env_set("SIMPLE_BOOTSTRAP_LEX_POS", "0")
+        env_set("SIMPLE_BOOTSTRAP_LEX_LINE", "1")
+        env_set("SIMPLE_BOOTSTRAP_LEX_COL", "1")
+        env_set("SIMPLE_BOOTSTRAP_LEX_PENDING", "0")
+        env_set("SIMPLE_BOOTSTRAP_LEX_LINE_START", "1")
+        env_set("SIMPLE_BOOTSTRAP_LEX_PAREN", "0")
+        env_set("SIMPLE_BOOTSTRAP_LEX_INDENT", "0")
 
 fn lex_next_token_record() -> Token:
     val kind = lex_next()

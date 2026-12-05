@@ -1,0 +1,51 @@
+use std.spec.*
+use app.pkg.add_manifest.{package_add_request, add_dependency_manifest_source}
+use app.pkg.manifest.{parse_manifest}
+
+fn path_add_source(source: text, name: text, path: text, dev: bool = false) -> Result<text, text>:
+    add_dependency_manifest_source(source, package_add_request(name, "", "", "", path, dev)?)
+
+describe "source-preserving explicit package add":
+    it "rejects unsupported identities and conflicting source options before making an edit":
+        for name in ["", "../other", "nested/name", "CON.txt", "example@1.0.0", "@alice/example"]:
+            expect(package_add_request(name, "", "", "", "/source", false).is_err()).to_be(true)
+        expect(package_add_request("a".repeat(256), "", "", "", "/source", false).is_err()).to_be(true)
+        expect(package_add_request("example", "", "", "", "", false).is_err()).to_be(true)
+        expect(package_add_request("example", "https://github.com/test/example", "", "", "/source", false).is_err()).to_be(true)
+        expect(package_add_request("example", "", "main", "", "/source", false).is_err()).to_be(true)
+        expect(package_add_request("example", "https://github.com/test/example", "main", "v1", "", false).is_err()).to_be(true)
+        expect(package_add_request("example", "", "", "", "/source\nversion: 9", false).is_err()).to_be(true)
+
+    it "encodes exact Git URL and tag values through canonical SDN scalars":
+        val url = "https://github.com/a/repo#quote\"and\\backslash"
+        val tag = "release#quoted\"tag"
+        val request = package_add_request("example", url, "", tag, "", false).unwrap()
+        val changed = add_dependency_manifest_source("name: consumer\nversion: 1.0.0\n", request).unwrap()
+        val dep = parse_manifest(changed, true).unwrap().find_dep("example").unwrap()
+        expect(dep.git_url).to_equal(url)
+        expect(dep.git_tag).to_equal(tag)
+        expect(dep.path).to_equal("")
+
+    it "keeps CRLF comments and all original bytes around a root dependency insertion":
+        val original = "# exact header\r\nname: consumer\r\ndependencies: # retain this comment\r\n  prior: {{path: /prior}}\r\n# exact tail\r\ncustom: \"literal dependencies: elsewhere\"\r\n"
+        val changed = path_add_source(original, "example", "D:/source # one").unwrap()
+        expect(changed).to_start_with("# exact header\r\nname: consumer\r\ndependencies: # retain this comment\r\n")
+        expect(changed).to_end_with("  prior: {{path: /prior}}\r\n# exact tail\r\ncustom: \"literal dependencies: elsewhere\"\r\n")
+        val parsed = parse_manifest(changed, true).unwrap()
+        expect(parsed.find_dep("prior").unwrap().path).to_equal("/prior")
+        expect(parsed.find_dep("example").unwrap().path).to_equal("D:/source # one")
+
+    it "edits nested project dependencies and creates nested development mappings safely":
+        val source = "# legacy\nproject:\n  name: consumer\n  dependencies:\n    prior: {{path: /prior}}\n  custom: keep\n# tail\nother: untouched\n"
+        val changed = path_add_source(source, "example", "/source").unwrap()
+        expect(changed).to_end_with("    prior: {{path: /prior}}\n  custom: keep\n# tail\nother: untouched\n")
+        expect(parse_manifest(changed, true).unwrap().find_dep("example").unwrap().path).to_equal("/source")
+        val dev = path_add_source(source, "dev-example", "/dev", true).unwrap()
+        expect(parse_manifest(dev, true).unwrap().find_dev_dep("dev-example").unwrap().path).to_equal("/dev")
+        expect(dev).to_end_with("  name: consumer\n  dependencies:\n    prior: {{path: /prior}}\n  custom: keep\n# tail\nother: untouched\n")
+
+    it "rejects duplicate aliases, inline mappings and conflicting declaration scopes":
+        expect(path_add_source("name: c\ndependencies:\n    example: {{path: /old}}\n", "example", "/new").is_err()).to_be(true)
+        expect(path_add_source("name: c\ndependencies: {{}}\n", "example", "/new").is_err()).to_be(true)
+        expect(path_add_source("project:\n    dependencies: {{}}\ndependencies: {{}}\n", "example", "/new").is_err()).to_be(true)
+        expect(path_add_source("name: c\nname: duplicate\n", "example", "/new").is_err()).to_be(true)

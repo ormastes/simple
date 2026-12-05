@@ -319,7 +319,7 @@ arrays, apart from the quarantine mode.
 | `defer`, generators, actors, `await` | Already poison the function (`:491`, `:558-567`). |
 | Runtime retains the handle | Only allowlisted builtin methods may read the local. |
 | Free inside an open transient scope (read from code, not reproduced) | `rt_array_new` records the handle in the open scope (`collections.rs:240-247`); `rt_array_free` does not remove that entry (`:3814-3830`). If the address is reused by an allocation the scope does not track (made while paused, or adopted by a session heap), scope end would free a live object. This already applies to the existing free site. The S1 change must make `rt_array_free` untrack the handle from the open scope and session, with a spec: free inside a scope, allocate under pause, end the scope, read the survivor. |
-| Module-level bindings | Not verified whether a top-level array can be a `Let` local of the module-init function while other functions read it as a global. S1 excludes module-init functions and any local that is also a global. |
+| Module-level bindings | Verified 2026-12-02 (todo 611): the synthesized module-init functions (`module_pass.rs`, `__module_init_*_dynamic` / `__dyninit_part_*`) hold only `Assign { Global }` statements, so a module-level binding is never a `Let` local there. Their `Let`s come from expressions inside a global's initializer (an `if`/block with a loop). Class/struct locals there now get the ordinary object proof (a store into a global is an escape); array and string locals keep the module-init exclusion. |
 | Scalar tail expression (`a[0]` as the block or function value) | The release is emitted after the tail value is computed and, at function level, before the `Return` terminator. |
 
 `emit_function_drops` is not a usable shortcut. It reloads every non-parameter slot once
@@ -501,7 +501,7 @@ Release at fall-through block end, for an array local when all hold:
 6. the local is not mentioned outside its declaring statement list. On this seed such a
    mention fails to compile on both lanes (measured: `val a` in one `if` body read in a
    sibling body), but the release must not depend on that;
-7. the function is not a module-init function and the local is not also a global.
+7. the function is not a module-init function (todo 611 Fix 4: object locals there are admitted, arrays and strings are not) and the local is not also a global.
 
 The same change makes `rt_array_free` remove the handle from any open transient scope or
 session (risk table, Option A).
@@ -530,6 +530,179 @@ A `@jit_spec_entry` spec plus an RSS check, on a recorded seed sha256:
 - Rust unit pins in `array_move_tests.rs` for each disqualifying context.
 - Transient-scope spec: free inside a scope, allocate under pause, end the scope, read
   the survivor.
+
+## 5a. Slice S2 as implemented (2026-12-01)
+
+Branch `work/seed-jit-s2-20261201`. S2 keeps the S1 proof (allowlist of
+mentions, one `Let`, scalar elements, JIT lane only) and removes two of its
+disqualifiers. It does not elide the copy and adds no reference count.
+
+**Call arguments.** Before lowering a module the JIT lane builds a callee
+summary (`BorrowSummary`, `array_move.rs`): the free functions whose
+scalar-array parameters are only borrowed.
+
+- A parameter is borrowed when every mention of it in the body is on the S1
+  allowlist (scalar index read, scalar index store, `len`) or passes it on to
+  a borrowing parameter of another summarized function. The set is the
+  greatest fixpoint, so a self-recursive reader qualifies.
+- A name qualifies only when every co-compiled definition of it qualifies
+  with the same arity and element types. A direct call can bind to any of
+  them (`$dupN` overload resolution; last-write-wins for equal signatures).
+- Never summarized: a name containing `.`, `:` or `$`; an extern; a function
+  value; a method alias; a name codegen can bind to a runtime builtin (`rt_*`,
+  `__*`, the SFFI alias table); a generic, injected, suspending, ghost,
+  contract-carrying or attribute-carrying definition (the flatten-owner
+  marker is allowed); a module with AOP advice.
+- Lowering refuses, with a lowering error, to specialize a call to a
+  summarized name, so the body that runs is one the summary analysed.
+
+A local passed to a borrowed parameter at its declared type is an allowed
+mention. Every other argument form disqualifies as in S1.
+
+**Exit edges.** The analysis walks the statement lists the block-end release
+understands and records, for each `return`, `break` and `continue`, the
+released locals declared before it in the lists that jump leaves
+(`exit_release_locals`, keyed by the statement's address). Lowering frees
+them after the returned value is computed. A `return` leaves every open
+list; `break` and `continue` leave the lists up to the innermost loop body.
+A statement the lowering does not find in the map releases nothing, which is
+a leak on that edge and never a wrong free. A `break` or `continue` in a loop
+header disqualifies the locals in scope. String locals keep the S1 rule.
+
+**Purity is not consulted.** A callee's `is_pure` flag is read only by the
+ghost checker, the HIR purity check and the GPU attribute pass. The seed has
+no memo table keyed by an argument handle and no MIR pass that moves a call
+past a later instruction, so a freed array cannot become a stale cache key and
+a call cannot cross the release. A pass of either kind must revisit S2.
+
+**Not in this slice.** `[text]` and nested arrays (the projection rule of
+section 4), methods as callees, and the field store `self.f = local`, which
+still copies when the local is not a proven hand-over (slice S3, section 5b,
+releases or hands over that local).
+
+**Not built: quarantine mode.** Section 4 asks for it as the acceptance tool;
+the runtime still has none. The negative examples below assert live-array
+counts and re-read every kept array, which catches a wrong free only when it
+changes a value or a count.
+
+**Evidence.** Seeds: base sha256 `b3286811f4c32916`; the measurements used
+the fixed build `eeef8af92b54ff69`. The specs below were re-run on a later
+build of the final Rust sources (the binary's hash changes per build).
+
+- `jit_block_array_release_s2_spec.spl`: 12 of 22 failed on the base seed, 22
+  pass. Seven positives for borrowing callees, six for exit edges, nine
+  negatives (callee returns, stores to a global, keeps transitively, pushes
+  into a global array, stores in a struct, captures; function value; method
+  argument; generic callee).
+- `jit_block_array_release_spec.spl` (S1): 35 pass. Its `call arg` and `break`
+  rows were negative examples and moved to the S2 spec as positives.
+- Repro of `2026-11-24_native_struct_array_field_read_leaks_copy.md`:
+  +1,573 KB/call to 0. `sfnt_parse_rss_spec` with the parsers folded back:
+  3,856 KB/call to at most 11.
+
+## 5b. Slice S3 as implemented (2026-12-01)
+
+Branch `work/seed-jit-s3-20261201`. S3 keeps the S1/S2 proof (allowlist of
+mentions, one `Let`, scalar elements, JIT lane only) and adds one initializer
+and one mention. It adds no reference count.
+
+**Fresh call results.** `BorrowSummary` gains `fresh_returns`: the free
+functions whose every result is a fresh scalar array.
+
+- Eligibility is the S2 one (same name filter, same per-definition filter,
+  every co-compiled definition, no AOP advice).
+- The results of a body are its trailing expression and every `return` value,
+  with an `if` expression split into its branches. A body whose results cannot
+  be enumerated (no trailing value, a bare `return`, an `if` without `else`,
+  a block as the trailing value) does not qualify.
+- Each result must be a scalar array literal or repeat, a direct call to
+  another function in the set (greatest fixpoint, so recursion qualifies), or
+  a local that: has one `Let` whose initializer is a literal, a repeat or such
+  a call (never a place, whose copy only lowering can confirm); has every
+  other mention on the S2 allowlist; is not captured; and is not the source of
+  a field store.
+- A `Let` whose initializer is a direct call to such a function is a fresh
+  initializer, like a literal. The local is then released by the S1/S2 rules.
+
+**Lowering confirms the call.** The plain `MirInst::Call` arm of
+`lower_call_expr` records the callee name and result register
+(`last_plain_call`). The `Let` marks the slot releasable only when the stored
+register is that result. `lower_call_expr` also refuses, with a lowering
+error, any call to a summarized name (S2 borrowers included) that did not
+come out of that arm.
+
+**Field stores.** `obj.f = x` into a scalar-array field of a struct or class
+is an allowed mention of a non-parameter local `x`. Lowering copies at such a
+store, so the field is not a second holder and `x` is still released. When
+the store is a direct member of the declaring statement list and the last
+mention of `x` there, the field takes the buffer over instead
+(`field_store_move_stmts`): no `rt_array_copy`, and `x` is released on no
+later edge of that list (exits lexically before the store still release it).
+
+- Lowering refuses, with a lowering error, a field store of a released local
+  that neither copies nor is the recorded hand-over.
+- The hand-over needs the slot to hold a confirmed fresh buffer
+  (`block_release_ready`); otherwise the store copies as before.
+- A `var` the older move pass hands over (`field_store_locals`) is never a
+  release candidate; the two sets are disjoint by construction.
+- A parameter stored to a field is copied too, but nothing confirms that copy
+  for the caller, so the callee is still not a borrower.
+
+**Not checked for a result local.** S1 rule 6 (every mention lies in the
+declaring list after the `Let`) is applied to the caller's local, not to the
+callee's result local. A mention outside that list does not compile on this
+seed (section 5, rule 6), and the result local is never released in the
+callee, so the rule has nothing to protect there today.
+
+**Not in this slice.**
+
+- The REPLACED field value. `self.f = x` through a parameter receiver (every
+  method) still leaks the buffer the field held: one array per store. Freeing
+  it needs a module-wide proof per (type, field) that the field is the only
+  holder, which `field_release_structs` gives only for a struct local built
+  in the same function.
+- Arrays held by a struct that a call returns (`val full = make_struct(n)`),
+  results of methods, externs and function values, `[text]` and nested
+  arrays, and a call result passed straight on as an argument.
+
+**Effect on the GPU offload frames: none.** Measured with
+`rt_heap_array_capacity_bytes` (RSS on these paths varies by 10 MB per frame
+between runs of one binary and is not a usable metric here):
+
+| workload (JIT, `vulkan`, NVIDIA ICD) | base | S3 |
+|---|---|---|
+| GUI retained frame 1280x800, array capacity per frame | 26,038 KB | 26,036 KB |
+| same, live arrays per frame / frees per frame | 9,554 / 1,068 | 9,500 / 1,122 |
+| web sparse page 3840x2160, array capacity per frame | 83,784 KB | 82,975 KB |
+| same, live arrays per frame / frees per frame | 823 / 1,190 | 729 / 1,284 |
+
+The frame arrays on those paths are returned by methods inside structs
+(`VulkanBackend.read_pixels_with_source` -> `Engine2D` -> `draw_ir_adv`), and
+`gui_content_renderer` puts one array into two structs (`frame.pixels` and
+`readback.pixels`). No allowlist proof makes such an array unique; that needs
+the owner decision on counted buffers (section 6.1) or a consumer-side
+release. GUI is 3.2 frame-sized arrays per frame, web 4K 1.26.
+
+**Evidence.** Seeds: base `00dcf451f1d4cf9e` (tree `26ef06d9e0c`), fixed
+`8ef66ef9979587d6`; the deployed seed `966cc231b23a79b8` gives the same red
+rows as the base.
+
+- `jit_block_array_release_s3_spec.spl`: 16 of 31 failed on the deployed
+  seed, 31 pass. Ten positives for fresh results (one is 20 calls of a
+  1,000,000-element `[u32]`: +137,992 and +142,768 KB before in two runs,
+  0 KB after), eleven
+  negatives (callee returns a parameter, a global, a field, a pushed local,
+  an aliased local, a global on one path, a non-fresh call, a captured local;
+  function value; caller returns or pushes the result), ten field-store rows
+  (hand-over, the move pass's own hand-over, copy and release, early return,
+  branch, two stores, stored then returned, store in a loop).
+- Field-store rows: 2 arrays per store before, 1 after (the replaced value).
+- Bug repro of `web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md`: the two
+  bare rows go from +5,454 / +8,192 KB per call to 0 (noise); the two struct
+  rows are unchanged.
+- `jit_block_array_release_spec.spl` (S1): its `tail expr` and `return` rows
+  asserted that 1,000 returned arrays stay live. The caller now releases
+  them, so the rows assert the values only.
 
 ## 6. Open owner decisions
 

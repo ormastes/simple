@@ -27,6 +27,41 @@ extern fn rt_http_request_v2(
     timeout_ms: i64
 ) -> (i64, text, text, [u8], text)
 
+@unsafe(reason: "bounded Windows HTTPS GET ABI with a pinned IPv4 connection address", capabilities: [ffi])
+extern fn rt_win_https_get_bounded_v1(url: text, address: text, headers: [text],
+        timeout_ms: i64, max_body: i64) -> i64
+
+# The C provider returns a registered runtime tuple, whose header is NOT a
+# native Simple tuple. Read only validated runtime slots, then construct the
+# language tuple. This also works with producers predating tuple-result facades.
+@unsafe(reason: "validate the runtime-owned WinHTTP response tuple arity", capabilities: [ffi])
+extern fn rt_tuple_len(tuple: i64) -> i64
+@unsafe(reason: "borrow an in-range typed slot from the validated WinHTTP response tuple", capabilities: [ffi])
+extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T
+@unsafe(reason: "decode the selected runtime's tagged integer response status", capabilities: [ffi])
+extern fn rt_value_unbox_int(value: i64) -> i64
+
+@representation_boundary(kind: "ffi", reason: "Materialize the native language tuple from the selected runtime WinHTTP carrier", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+fn win_https_response_from_runtime_v1(response: i64) -> (i64, text, text, [u8], text):
+    val arity = unsafe(capabilities: [ffi]): rt_tuple_len(response)
+    if arity != 5:
+        return (-1, "", "", [], "invalid Windows HTTPS response tuple")
+    val status_word = unsafe(capabilities: [ffi]): rt_tuple_get<i64>(response, 0)
+    val status = unsafe(capabilities: [ffi]): rt_value_unbox_int(status_word)
+    val reason = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 1)
+    val headers = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 2)
+    val body = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(response, 3)
+    val error = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 4)
+    (status, reason, headers, body, error)
+
+@representation_boundary(kind: "ffi", reason: "Windows bounded binary HTTPS owner", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+# @allow(primitive_api) reason: This WinHTTP boundary preserves the native status code, millisecond timeout and byte cap.
+pub fn win_https_get_bounded_raw_v1(url: text, address: text, headers: [text],
+        timeout_ms: i64, max_body: i64) -> (i64, text, text, [u8], text):
+    val response = unsafe(capabilities: [ffi]):
+        rt_win_https_get_bounded_v1(url, address, headers, timeout_ms, max_body)
+    win_https_response_from_runtime_v1(response)
+
 # Download file
 @unsafe(reason: "raw URL/path text and runtime-owned status/byte-count/error tuple ABI", capabilities: [ffi])
 extern fn rt_http_download(url: text, output_path: text) -> (i64, i64, text)  # (status, bytes, error)

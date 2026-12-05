@@ -9,11 +9,13 @@
 #   - Deterministic git `--porcelain` `.spl` path extraction for `--changed`
 
 use compiler.common.diagnostics.span.{Span}
-use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_with_scope_owner}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
-use compiler.semantics.perf.deep_analyzer_hook_v1.{default_deep_analyzer_hook_v1}
+use compiler.semantics.perf.cost_summary_v1.{
+    PerfSummaryResultV1, default_perf_summarizer_config_v1
+}
+use compiler.semantics.perf.deep_analyzer_hook_v1.{DeepAnalyzerPluginV1, default_deep_analyzer_hook_v1}
 use compiler.semantics.perf.loop_idiom_recognizer_v1.{RecognizedLoopIdiomV1}
 use compiler.semantics.perf.loop_refactor_safety_v1.{
     derive_hir_loop_safety_facts_v1, evaluate_loop_refactor_safety_v1
@@ -25,10 +27,13 @@ use compiler.semantics.perf.perf_analysis_contracts_v1.{
     ProvenanceEdgeV1, SafetyObligationKind, SafetyObligationStatusV1, SizeMeasureKind
 }
 use compiler.semantics.perf.perf_hir_pipeline_v1.{
-    HirPerfPipelineRequestV1, run_hir_perf_analysis_pipeline_v1
+    HirPerfPipelineRequestV1, run_hir_perf_analysis_pipeline_v1,
+    HirPerfModuleFunctionV1, HirPerfModuleRequestV1, HirPerfModuleSnapshotV1,
+    run_hir_perf_module_propagation_v1, hir_perf_module_summary_for_v1
 }
+use compiler.semantics.perf.resource_contract_verifier_v1.{DeclaredResourceContractV1}
 use compiler.semantics.perf_facts.types.{HirPerfCostClass}
-use compiler.tools.fix.node_view_walk.{source_parses}
+use compiler.semantics.lint.lint_text.{code_line_snapshot}
 use compiler.tools.lint._LintMain.config_and_model.{
     LintCategory, LintConfig, LintDiag, LintEvidenceTier, LintLevel,
     LintRunResult, PerfLintProfile, map_lint_code_to_config_name
@@ -72,6 +77,82 @@ pub fn register_perf_finding_provider_v1(provider: fn(PerfProfileScanRequestV1) 
 pub fn clear_perf_finding_providers_v1():
     _PERF_FINDING_PROVIDERS_V1 = []
 
+# Last module propagation snapshot per analysed file, kept for the life of the
+# process (I04). A second analysis of the same path recomputes only the
+# functions whose own text changed and the callers whose callee changed its
+# exported cost; everything else is reused. The command-line linter analyses
+# one file per process, so the reuse pays off in long-lived hosts (language
+# server, MCP agent operations, `--fix-safe` re-analysis). Nothing is written
+# to disk.
+val PERF_MODULE_SNAPSHOT_FILE_LIMIT_V1: i64 = 64
+# Process-wide mutable state, read and written only by the single thread that
+# runs the lint rule (the lockless rule's documented exception: no concurrent
+# caller exists). A host that lints in parallel must give each worker its own
+# process or clear the store per call.
+var _PERF_MODULE_SNAPSHOTS_V1: Dict<text, HirPerfModuleSnapshotV1> = {}
+var _PERF_LAST_MODULE_REUSED_IDS_V1: [text] = []
+var _PERF_LAST_MODULE_RECOMPUTED_IDS_V1: [text] = []
+
+pub fn clear_perf_module_snapshots_v1():
+    _PERF_MODULE_SNAPSHOTS_V1 = {}
+    _PERF_LAST_MODULE_REUSED_IDS_V1 = []
+    _PERF_LAST_MODULE_RECOMPUTED_IDS_V1 = []
+
+# reason: function names reused from the stored snapshot by the latest analysis
+@allow(primitive_api)
+pub fn perf_last_module_reused_ids_v1() -> [text]:
+    _PERF_LAST_MODULE_REUSED_IDS_V1
+
+# reason: function names recomputed by the latest analysis
+@allow(primitive_api)
+pub fn perf_last_module_recomputed_ids_v1() -> [text]:
+    _PERF_LAST_MODULE_RECOMPUTED_IDS_V1
+
+# The text that identifies one function for reuse: its own source slice, or
+# the whole file for the module-level function.
+# reason: content is the analysed source text; the result is a slice of it
+@allow(primitive_api)
+# The declarations outside function bodies: every top-level line that opens a
+# type, alias, global or import, with its indented lines, skipping nested
+# method bodies. Top-level statements are excluded; they belong to the
+# function built from them.
+# reason: content is the source text being linted; the result is the declaration text that keys the module cache
+@allow(primitive_api)
+pub fn perf_module_context_text_v1(content: text) -> text:
+    val decl_words = ["struct ", "class ", "enum ", "union ", "type ", "alias ", "val ", "var ", "const ", "use ", "import ", "extern ", "trait ", "impl "]
+    var out: [text] = []
+    var in_decl = false
+    var skip_indent = -1
+    for ln in content.split("\n"):
+        val tr = ln.trim()
+        if tr == "" or tr.starts_with("#"):
+            continue
+        val indent = ln.byte_len() - ln.trim_start().byte_len()
+        if indent == 0:
+            in_decl = false
+            skip_indent = -1
+            for w in decl_words:
+                if tr.starts_with(w):
+                    in_decl = true
+            if in_decl:
+                out.push(tr)
+        elif in_decl:
+            if skip_indent >= 0 and indent > skip_indent:
+                continue
+            skip_indent = -1
+            if tr.starts_with("fn ") or tr.starts_with("me ") or tr.starts_with("static fn "):
+                skip_indent = indent
+            else:
+                out.push(tr)
+    out.join("\n")
+
+pub fn perf_function_identity_text_v1(content: text, span: Span) -> text:
+    # The function synthesized from top-level statements has an empty span. Its
+    # identity is the whole file, so any edit recomputes it.
+    if span.start >= span.end:
+        return content
+    content.slice(span.start, span.end).trim()
+
 fn _tier_rank(tier: PerfAnalysisTier) -> i64:
     match tier:
         case PerfAnalysisTier.T0ExistingFacts: 0
@@ -104,12 +185,11 @@ fn _leading_indent(line: text) -> text:
 fn _is_ident_char_byte(b: i64) -> bool:
     (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
 
+# `s` is non-empty at every call site: a declared name, a loop variable or a
+# receiver, each cut from source that parsed.
 fn _is_valid_ident(s: text) -> bool:
-    if s == "":
-        return false
     val first = s.byte_at(0)
-    val first_ok = (first >= 97 and first <= 122) or (first >= 65 and first <= 90) or first == 95
-    if not first_ok:
+    if not _is_ident_char_byte(first) or first <= 57:
         return false
     var i = 1
     while i < s.byte_len():
@@ -118,9 +198,8 @@ fn _is_valid_ident(s: text) -> bool:
         i = i + 1
     true
 
+# Both arguments are non-empty at every call site.
 fn _contains_ident_token(haystack: text, ident: text) -> bool:
-    if ident == "" or haystack == "":
-        return false
     val n = haystack.byte_len()
     val m = ident.byte_len()
     if m > n:
@@ -161,7 +240,8 @@ fn _parse_for_in_header(trimmed: text) -> (text, text):
         return ("", "")
     val item = body.slice(0, in_idx).trim()
     val iter_src = body.slice(in_idx + 4, body.byte_len()).trim()
-    if not _is_valid_ident(item) or iter_src == "":
+    # `body` is trimmed and holds " in " before its end, so iter_src is never empty.
+    if not _is_valid_ident(item):
         return ("", "")
     (item, iter_src)
 
@@ -183,10 +263,12 @@ fn _declared_fn_name(trimmed: text) -> text:
         rest = trimmed.slice(7, trimmed.byte_len())
     else:
         return ""
-    val paren = rest.find("(")
-    if paren <= 0:
-        return ""
-    rest.slice(0, paren).trim()
+    # The name is the identifier run after the keyword, so `fn name -> T:`
+    # without parentheses and `fn name<T>(...)` both name their function.
+    var end = 0
+    while end < rest.byte_len() and _is_ident_char_byte(rest.byte_at(end)):
+        end = end + 1
+    rest.slice(0, end)
 
 fn _scan_repeated_lookup_receiver(trimmed: text, loop_var: text) -> text:
     val markers = [".contains(", ".index_of(", ".find("]
@@ -198,9 +280,90 @@ fn _scan_repeated_lookup_receiver(trimmed: text, loop_var: text) -> text:
                 start = start - 1
             if start < pos:
                 val recv = trimmed.slice(start, pos)
-                if recv != "" and recv != loop_var and _is_valid_ident(recv):
+                if recv != loop_var and _is_valid_ident(recv):
                     return recv
     ""
+
+# The lines of `content` as the text scan may read them: one entry per source
+# line, with every docstring line and every whole-line comment replaced by an
+# empty line. Prose and commented-out code are never judged as code. The
+# snapshot yields the line that closes a docstring (the only yielded line with
+# an odd number of `"""`); the text before its `"""` is prose, so it is blanked.
+# reason: content is the source text being linted; the result is its line list
+@allow(primitive_api)
+pub fn perf_scan_code_lines_v1(content: text) -> [text]:
+    var out: [text] = []
+    for _ln in content.split("\n"):
+        out.push("")
+    for code_line in code_line_snapshot(content).lines:
+        val closes_docstring = (code_line.raw.split("\"\"\"").len() - 1) % 2 == 1
+        if not code_line.trimmed.starts_with("#") and not code_line.trimmed.starts_with("\"\"\"") and not closes_docstring:
+            out[code_line.line_num - 1] = code_line.raw
+    out
+
+
+fn _parse_cost_spec_bound(spec: text) -> (CostExprV1, i64):
+    val compact = spec.trim().to_lower()
+    if compact == "o(1)" or compact == "1" or compact == "constant":
+        return (CostExprV1.Const(value: 1), 0)
+    if compact == "o(n^2)" or compact == "o(n*n)" or compact == "quadratic":
+        val n_sz = CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length)
+        return (CostExprV1.Multiply(factors: [n_sz, n_sz]), 2)
+    if compact == "o(n log n)" or compact == "o(n*log(n))" or compact == "nlogn":
+        val n_sz = CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length)
+        return (CostExprV1.Multiply(factors: [n_sz, CostExprV1.LogBound(inner: n_sz)]), 1)
+    if compact == "o(n)" or compact == "linear":
+        return (CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length), 1)
+    (CostExprV1.UnknownTerm(reason: "unparsed_cost_contract_" + compact), 0)
+
+fn _parse_cost_contracts_for_fn(attr_lines: [text], fn_name: text) -> [DeclaredResourceContractV1]:
+    var out: [DeclaredResourceContractV1] = []
+    for raw in attr_lines:
+        val tr = raw.trim()
+        val lower = tr.to_lower()
+        val strict_flag = lower.contains("strict = true") or lower.contains("strict: true") or lower.contains("strict=true")
+        val regime = if lower.contains("expected"): BoundRegime.Expected else: BoundRegime.WorstCase
+        var matched_any = false
+        val open_q = tr.find("\"")
+        if open_q >= 0:
+            val tail = tr.slice(open_q + 1, tr.byte_len())
+            val close_q = tail.find("\"")
+            if close_q >= 0:
+                val spec_str = tail.slice(0, close_q)
+                val (bound_expr, deg) = _parse_cost_spec_bound(spec_str)
+                val dim = if lower.contains("alloc_bytes"):
+                    PerfResourceDimension.AllocBytesTotal
+                elif lower.contains("alloc"):
+                    PerfResourceDimension.AllocCount
+                elif lower.contains("io"):
+                    PerfResourceDimension.IoCalls
+                else:
+                    PerfResourceDimension.Work
+                out.push(DeclaredResourceContractV1(
+                    function_id: fn_name,
+                    resource: dim,
+                    max_bound: bound_expr,
+                    max_degree: deg,
+                    concrete_op_limit: None,
+                    required_regime: regime,
+                    strict_verification: strict_flag
+                ))
+                matched_any = true
+        if not matched_any and lower.contains("max_degree"):
+            val deg_val = if lower.contains("0"): 0 elif lower.contains("1"): 1 elif lower.contains("2"): 2 else: 0
+            out.push(DeclaredResourceContractV1(
+                function_id: fn_name,
+                resource: PerfResourceDimension.Work,
+                max_bound: if deg_val == 0: CostExprV1.Const(value: 1) else: CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length),
+                max_degree: deg_val,
+                concrete_op_limit: None,
+                required_regime: regime,
+                strict_verification: strict_flag
+            ))
+    out
+
+fn _perf_finding_site_key(pf: PerfFindingRecordV1) -> text:
+    pf.function_id + "|" + pf.rule_code + "|" + pf.primary_span.line.to_text()
 
 # reason: path and content are canonical source inputs at the lint analysis boundary
 @allow(primitive_api)
@@ -209,13 +372,27 @@ pub fn collect_perf_profile_findings_v1(
     content: text,
     profile: PerfLintProfile
 ) -> [PerfFindingRecordV1]:
+    collect_perf_profile_findings_with_hook_v1(path, content, profile, default_deep_analyzer_hook_v1())
+
+# The same analysis with `deep_hook` given to every function's pipeline run.
+# The lint entry passes the default hook, which is none.
+# reason: path and content are canonical source inputs at the lint analysis boundary
+@allow(primitive_api)
+pub fn collect_perf_profile_findings_with_hook_v1(
+    path: text,
+    content: text,
+    profile: PerfLintProfile,
+    deep_hook: Option<DeepAnalyzerPluginV1>
+) -> [PerfFindingRecordV1]:
     val max_tier = max_tier_for_perf_profile_v1(profile)
     val max_rank = _tier_rank(max_tier)
-    val parse_ok = source_parses(path, content)
     val source_digest = sha256_text(content)
+    val parse_receipt = parse_and_build_module_with_scope_owner(content, path, false, false, true)
     var findings: [PerfFindingRecordV1] = []
+    var seen_occ: Dict<text, bool> = {}
+    var seen_site: Dict<text, bool> = {}
 
-    if not parse_ok:
+    if parse_receipt.had_errors:
         val partial_ev = BoundEvidenceV1(
             resource: PerfResourceDimension.Work, expression: CostExprV1.UnknownTerm(reason: "parse_failure"),
             rendered_expression: "unknown(parse_failure)", relation: BoundRelation.UpperBound,
@@ -232,36 +409,109 @@ pub fn collect_perf_profile_findings_v1(
         ))
         return findings
 
-    val lines = content.split("\n")
+    val raw_lines = content.split("\n")
     var line_starts: [i64] = []
     var offset = 0
-    for ln in lines:
+    for ln in raw_lines:
         line_starts.push(offset)
         offset = offset + ln.byte_len() + 1
+    val lines = perf_scan_code_lines_v1(content)
 
     var nogc_fn_names: Dict<text, bool> = {}
+    var contracts_by_fn: Dict<text, [DeclaredResourceContractV1]> = {}
     var pending_nogc = false
+    var pending_cost_attrs: [text] = []
     for ln in lines:
         val tr = ln.trim()
         if tr == "@nogc" or tr.starts_with("@nogc("):
             pending_nogc = true
-        elif tr != "" and not tr.starts_with("#") and not tr.starts_with("@"):
+        elif tr.starts_with("@cost("):
+            pending_cost_attrs.push(tr)
+        elif tr != "" and not tr.starts_with("@"):
             val dfn = _declared_fn_name(tr)
-            if dfn != "" and pending_nogc:
-                nogc_fn_names[dfn] = true
+            if dfn != "":
+                if pending_nogc:
+                    nogc_fn_names[dfn] = true
+                if pending_cost_attrs.len() > 0:
+                    contracts_by_fn[dfn] = _parse_cost_contracts_for_fn(pending_cost_attrs, dfn)
             pending_nogc = false
+            pending_cost_attrs = []
 
-    val parsed_mod = parse_and_build_module(content, path)
+    val parsed_mod = parse_receipt.module
     var lowering = HirLowering.with_filename(path)
     val hir_mod = lowering.lower_module(parsed_mod)
     val perf_reg = default_perf_lint_registry_v1()
     val sum_cfg = default_perf_summarizer_config_v1()
     var fn_contexts: Dict<text, HirFnPerfContextV1> = {}
+    var hir_sym_names: Dict<i64, text> = {}
+    for sym in hir_mod.symbols.symbols.values():
+        hir_sym_names[sym.id.id] = sym.name
+    for fn_h in hir_mod.functions.values():
+        if not fn_h.is_extern:
+            hir_sym_names[fn_h.symbol.id] = fn_h.name
+
+    # T2: one caller-propagation pass over the whole file, callee-first. The
+    # snapshot of the previous analysis of the same path is handed back, so
+    # only functions whose own text changed and callers of a callee whose
+    # exported cost changed are recomputed (I03, I04). Below T2 no propagated
+    # finding is kept, so the pass is skipped.
+    var prop_findings: [PerfFindingRecordV1] = []
+    var module_snapshot: Option<HirPerfModuleSnapshotV1> = None
+    if max_rank >= 2:
+        var module_fns: [HirPerfModuleFunctionV1] = []
+        for fn_h in hir_mod.functions.values():
+            if not fn_h.is_extern:
+                module_fns.push(HirPerfModuleFunctionV1(
+                    function: fn_h, source_text: perf_function_identity_text_v1(content, fn_h.span)))
+        val prev_snapshot: Option<HirPerfModuleSnapshotV1> = if _PERF_MODULE_SNAPSHOTS_V1.contains_key(path):
+            Some(_PERF_MODULE_SNAPSHOTS_V1[path])
+        else:
+            None
+        val module_prop = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
+            file: path,
+            functions: module_fns,
+            registry: perf_reg,
+            known_symbols: hir_sym_names,
+            context_text: perf_module_context_text_v1(content),
+            library_implementation_identity: perf_reg.metadata_version,
+            summarizer_config: sum_cfg,
+            analysis_profile: max_tier.name(),
+            previous: prev_snapshot
+        ))
+        if not _PERF_MODULE_SNAPSHOTS_V1.contains_key(path) and _PERF_MODULE_SNAPSHOTS_V1.keys().len() >= PERF_MODULE_SNAPSHOT_FILE_LIMIT_V1:
+            _PERF_MODULE_SNAPSHOTS_V1 = {}
+        _PERF_MODULE_SNAPSHOTS_V1[path] = module_prop.snapshot
+        _PERF_LAST_MODULE_REUSED_IDS_V1 = module_prop.reused_ids
+        _PERF_LAST_MODULE_RECOMPUTED_IDS_V1 = module_prop.recomputed_ids
+        prop_findings = module_prop.snapshot.propagation.findings
+        module_snapshot = Some(module_prop.snapshot)
+    var hir_cost001_fns: Dict<text, bool> = {}
+    for pf in prop_findings:
+        # The module pass yields PERF-COST-001 and PERF-ANALYSIS-001 only; of the
+        # second, the recursive-group finding is the one kept.
+        val keep_prop = pf.rule_code == "PERF-COST-001" or pf.stable_occurrence_id.ends_with(":recursive_scc")
+        # The module pass runs only at T2 and up and summarizes at T2, so no
+        # finding here is above the profile's tier. It yields at most one
+        # finding per rule per function, and the seen sets are still empty, so
+        # no finding here repeats another.
+        if keep_prop:
+            seen_occ[pf.stable_occurrence_id] = true
+            seen_site[_perf_finding_site_key(pf)] = true
+            if pf.rule_code == "PERF-COST-001":
+                hir_cost001_fns[pf.function_id] = true
+            findings.push(pf)
 
     for fn_hir in hir_mod.functions.values():
         if not fn_hir.is_extern:
             val src_nogc = nogc_fn_names.contains_key(fn_hir.name)
             fn_contexts[fn_hir.name] = build_hir_fn_perf_context_v1(hir_mod, fn_hir, src_nogc)
+            val fn_contracts: [DeclaredResourceContractV1] = if contracts_by_fn.contains_key(fn_hir.name):
+                contracts_by_fn[fn_hir.name]
+            else:
+                []
+            val propagated: Option<PerfSummaryResultV1> = match module_snapshot:
+                case Some(snap): hir_perf_module_summary_for_v1(snap, fn_hir.name)
+                case None: None
             val pipe_res = run_hir_perf_analysis_pipeline_v1(HirPerfPipelineRequestV1(
                 function: fn_hir,
                 file: path,
@@ -272,22 +522,33 @@ pub fn collect_perf_profile_findings_v1(
                 registry: perf_reg,
                 callee_summaries: {},
                 summarizer_config: sum_cfg,
-                contracts: [],
+                contracts: fn_contracts,
                 empirical_samples: [],
-                deep_hook: default_deep_analyzer_hook_v1(),
+                deep_hook: deep_hook,
                 deep_budget_ms: 25,
                 deep_max_steps: 16,
-                cancelled: false
+                cancelled: false,
+                propagated: propagated
             ))
             for pf in pipe_res.findings:
                 val keep_pf = (
+                    pf.rule_code == "PERF-COST-001" or
+                    pf.rule_code == "PERF-ALG-001" or
                     pf.rule_code == "PERF-ALLOC-001" or
                     pf.rule_code == "PERF-CONTRACT-001" or
                     pf.rule_code == "PERF-CONTRACT-002" or
                     (pf.rule_code == "PERF-ANALYSIS-001" and pipe_res.invoked_deep_plugin)
                 )
-                if keep_pf and _tier_rank(pf.tier) <= max_rank:
-                    findings.push(pf)
+                # The pipeline runs at the profile's tier and emits nothing above it.
+                if keep_pf:
+                    val f_occ = pf.stable_occurrence_id
+                    val f_site = _perf_finding_site_key(pf)
+                    if not seen_occ.contains_key(f_occ) and not seen_site.contains_key(f_site):
+                        seen_occ[f_occ] = true
+                        seen_site[f_site] = true
+                        if pf.rule_code == "PERF-COST-001":
+                            hir_cost001_fns[pf.function_id] = true
+                        findings.push(pf)
 
     var current_fn = "<module>"
     var idx = 0
@@ -304,12 +565,14 @@ pub fn collect_perf_profile_findings_v1(
             None
 
         # T1: Avoidable intermediate materialization (.collect().map / .collect().filter)
-        if trimmed != "" and not trimmed.starts_with("#"):
+        if trimmed != "":
             if trimmed.contains(".collect().map(") or trimmed.contains(".collect().filter("):
+                # `trimmed` holds `.collect().map(` or `.collect().filter(`, so the
+                # untrimmed line holds `.collect().` and the position is found.
                 val col_pos = raw_line.find(".collect().")
-                val c_start = line_starts[idx] + (if col_pos >= 0: col_pos else: 0)
+                val c_start = line_starts[idx] + col_pos
                 val c_end = line_starts[idx] + raw_line.byte_len()
-                val mat_span = Span.new(c_start, c_end, idx + 1, (if col_pos >= 0: col_pos + 1 else: 1))
+                val mat_span = Span.new(c_start, c_end, idx + 1, col_pos + 1)
                 val alloc_ev = BoundEvidenceV1(
                     resource: PerfResourceDimension.AllocCount,
                     expression: CostExprV1.Const(value: 1),
@@ -322,7 +585,7 @@ pub fn collect_perf_profile_findings_v1(
                     origin: BoundOrigin.Inferred,
                     provenance_id: "prov:alloc:" + (idx + 1).to_text()
                 )
-                findings.push(PerfFindingRecordV1(
+                val alloc_pf = PerfFindingRecordV1(
                     rule_code: "PERF-ALLOC-001",
                     stable_occurrence_id: "PERF-ALLOC-001@" + path + "#" + current_fn + "/" + (idx + 1).to_text(),
                     function_id: current_fn,
@@ -334,7 +597,13 @@ pub fn collect_perf_profile_findings_v1(
                     tier: PerfAnalysisTier.T1FastLocal,
                     semantic_fingerprint: source_digest,
                     fix_candidates: []
-                ))
+                )
+                # A line-scan id names its function, rule and line, so the same site is the same id.
+                val al_site = _perf_finding_site_key(alloc_pf)
+                if not seen_site.contains_key(al_site):
+                    seen_occ[alloc_pf.stable_occurrence_id] = true
+                    seen_site[al_site] = true
+                    findings.push(alloc_pf)
 
         # T1: Typed-HIR verified fresh-builder map idiom + 13-point safety evaluation
         if idx + 2 < lines.len():
@@ -349,7 +618,7 @@ pub fn collect_perf_profile_findings_v1(
                     var single_stmt_loop = push_expr != ""
                     if single_stmt_loop and idx + 3 < lines.len():
                         val next_trim = lines[idx + 3].trim()
-                        if next_trim != "" and not next_trim.starts_with("#"):
+                        if next_trim != "":
                             val indent3 = _leading_indent(lines[idx + 3])
                             if indent3.byte_len() > indent0.byte_len():
                                 single_stmt_loop = false
@@ -362,7 +631,7 @@ pub fn collect_perf_profile_findings_v1(
                         val lexical_aliases = (iter_src == builder) or _contains_ident_token(push_expr, builder)
 
                         val site_opt: Option<HirBuilderSiteCheckV1> = match active_fn_ctx:
-                            case Some(ctx): verify_hir_builder_in_block_v1(ctx.function.body, ctx, builder, loop_var, iter_src)
+                            case Some(ctx): verify_hir_builder_in_block_v1(ctx.function.body, ctx, builder, loop_var, iter_src, idx + 2)
                             case None: None
                         val fn_is_nogc = match active_fn_ctx:
                             case Some(ctx): ctx.is_nogc
@@ -446,6 +715,13 @@ pub fn collect_perf_profile_findings_v1(
                             )
                             finding_to_push.evidence = Some(idiom_ev)
                             finding_to_push.semantic_fingerprint = source_digest
+                        val st_occ = finding_to_push.stable_occurrence_id
+                        val st_site = _perf_finding_site_key(finding_to_push)
+                        # Every earlier finding is COST, ALG, ALLOC, CONTRACT or ANALYSIS
+                        # (the pipeline's STYLE and FIX findings are not kept), and each
+                        # loop is visited once at its own line, so the id and site are new.
+                        seen_occ[st_occ] = true
+                        seen_site[st_site] = true
                         findings.push(finding_to_push)
 
         # T2: Compositional repeated linear scan inside a traversal (verified Array/Slice receiver only)
@@ -457,7 +733,7 @@ pub fn collect_perf_profile_findings_v1(
                 while body_idx < lines.len():
                     val body_line = lines[body_idx]
                     val body_trim = body_line.trim()
-                    if body_trim != "" and not body_trim.starts_with("#"):
+                    if body_trim != "":
                         val b_indent = _leading_indent(body_line)
                         if b_indent.byte_len() <= loop_indent.byte_len():
                             break
@@ -502,24 +778,37 @@ pub fn collect_perf_profile_findings_v1(
                                 resource_tradeoff_note: "Prebuilding a lookup index reduces expected work to O(n+m) with O(distinct_keys) extra memory.",
                                 disabled_reason: None
                             )
-                            findings.push(PerfFindingRecordV1(
-                                rule_code: "PERF-COST-001", stable_occurrence_id: "PERF-COST-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
-                                function_id: current_fn, file: path, primary_span: scan_span,
-                                related_locations: [ProvenanceEdgeV1(
-                                    node_id: "outer:" + (idx + 1).to_text(), role: "outer_traversal", file: path,
-                                    span: outer_span, summary_line: "outer traversal over `" + outer_src + "`", child_ids: []
-                                )],
-                                message: "Modeled work bound is `length(" + outer_src + ") * length(" + scanned_recv + ")`: repeated linear lookup on `" + scanned_recv + "` inside traversal.",
-                                evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
-                                semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
-                            ))
-                            findings.push(PerfFindingRecordV1(
+                            if not hir_cost001_fns.contains_key(current_fn):
+                                val cost_pf = PerfFindingRecordV1(
+                                    rule_code: "PERF-COST-001", stable_occurrence_id: "PERF-COST-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
+                                    function_id: current_fn, file: path, primary_span: scan_span,
+                                    related_locations: [ProvenanceEdgeV1(
+                                        node_id: "outer:" + (idx + 1).to_text(), role: "outer_traversal", file: path,
+                                        span: outer_span, summary_line: "outer traversal over `" + outer_src + "`", child_ids: []
+                                    )],
+                                    message: "Modeled work bound is `length(" + outer_src + ") * length(" + scanned_recv + ")`: repeated linear lookup on `" + scanned_recv + "` inside traversal.",
+                                    evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
+                                    semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
+                                )
+                                # A line-scan id names its function, rule and line, so the same site is the same id.
+                                val c_site = _perf_finding_site_key(cost_pf)
+                                if not seen_site.contains_key(c_site):
+                                    seen_occ[cost_pf.stable_occurrence_id] = true
+                                    seen_site[c_site] = true
+                                    findings.push(cost_pf)
+                            val alg_pf = PerfFindingRecordV1(
                                 rule_code: "PERF-ALG-001", stable_occurrence_id: "PERF-ALG-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
                                 function_id: current_fn, file: path, primary_span: scan_span, related_locations: [],
                                 message: "Index or lookup-set redesign opportunity for repeated scan over `" + scanned_recv + "` (review-required memory tradeoff).",
                                 evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
                                 semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
-                            ))
+                            )
+                            # A line-scan id names its function, rule and line, so the same site is the same id.
+                            val a_site = _perf_finding_site_key(alg_pf)
+                            if not seen_site.contains_key(a_site):
+                                seen_occ[alg_pf.stable_occurrence_id] = true
+                                seen_site[a_site] = true
+                                findings.push(alg_pf)
                     body_idx = body_idx + 1
 
         idx = idx + 1
@@ -534,7 +823,13 @@ pub fn collect_perf_profile_findings_v1(
     for provider in _PERF_FINDING_PROVIDERS_V1:
         for extra in provider(req):
             if _tier_rank(extra.tier) <= max_rank:
-                findings.push(extra)
+                val e_occ = extra.stable_occurrence_id
+                val e_site = _perf_finding_site_key(extra)
+                if (e_occ == "" or not seen_occ.contains_key(e_occ)) and not seen_site.contains_key(e_site):
+                    if e_occ != "":
+                        seen_occ[e_occ] = true
+                    seen_site[e_site] = true
+                    findings.push(extra)
 
     findings
 
@@ -593,6 +888,8 @@ pub fn run_admitted_perf_analysis_lints_v1(
                         ev_lines.push("regime=" + ev.regime.name())
                     case None:
                         val _ = 0
+                for rel in finding.related_locations:
+                    ev_lines.push("cause=" + rel.role + "@" + rel.span.line.to_text() + ": " + rel.summary_line)
                 val ev_tier = if finding.rule_code.starts_with("PERF-CONTRACT-"):
                     LintEvidenceTier.TypedProven
                 else:
@@ -603,6 +900,10 @@ pub fn run_admitted_perf_analysis_lints_v1(
                 if finding.fix_candidates.len() > 0:
                     val first_c = finding.fix_candidates[0]
                     diag = diag.with_fix(first_c.resource_tradeoff_note + " (--fix-safe applicability: " + first_c.applicability.name() + ")")
+                # PERF-STYLE-001 is a hint (PA 9.2): printed, never counted as a
+                # warning, never promoted to an error by `--deny-all`.
+                if finding.rule_code == "PERF-STYLE-001":
+                    diag = diag.as_hint()
                 val line_no = if finding.primary_span.line > 0: finding.primary_span.line else: 1
                 val col_no = if finding.primary_span.col > 0: finding.primary_span.col else: 0
                 out.push(LintRunResult.new(path, line_no, col_no, diag))
@@ -776,7 +1077,10 @@ pub fn parse_git_status_changed_spl_files_v1(porcelain_output: text) -> [text]:
 
 export PerfProfileScanRequestV1, PerfRuleExplanationV1
 export register_perf_finding_provider_v1, clear_perf_finding_providers_v1
-export max_tier_for_perf_profile_v1, collect_perf_profile_findings_v1
+export clear_perf_module_snapshots_v1
+export perf_scan_code_lines_v1, perf_function_identity_text_v1, perf_module_context_text_v1
+export perf_last_module_reused_ids_v1, perf_last_module_recomputed_ids_v1
+export max_tier_for_perf_profile_v1, collect_perf_profile_findings_v1, collect_perf_profile_findings_with_hook_v1
 export run_admitted_perf_analysis_lints_v1
 export perf_rule_explanation_v1, format_perf_rule_explanation_text_v1, format_perf_rule_explanation_json_v1
 export parse_git_status_changed_spl_files_v1

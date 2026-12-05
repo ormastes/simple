@@ -26,7 +26,10 @@ Bytes per node count `AstPoolSnapshotV1.bytes` only; the retained parse source
 (`AstPoolSnapshotV1.source`, 13-26 B per node on these modules) is extra unless
 it is the same text the driver already holds.
 """
-# Lifecycle: doc/05_design/compiler/data/node_tree_storage.md
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data/node_tree_storage.md
 # @manual_section: AST pool snapshot
 
 use std.spec.*
@@ -84,25 +87,27 @@ fn snapshot_of(path: text) -> (ParserModule, AstPoolSnapshotV1):
 
 describe "AST pool snapshot (node storage phase C)":
     it "keeps the boxed tree by default and selects the snapshot only through a compiler.ast rule":
+        # @req REQ-001
         step("No rule: boxed tree, from the versioned default")
-        expect(ast_tree_storage_code_v1(ast_tree_storage_resolve_v1([]).unwrap())).to_equal(1)
+        expect(ast_tree_storage_code_v1(ast_tree_storage_resolve_v1([]).unwrap())).to_equal(1)  # oracle: ast_tree_storage_code_v1 maps Boxed to code 1
         step("SDN module rule for compiler.ast, layout column: pool snapshot")
         val snap_mode = ast_tree_storage_from_sdn_v1(sdn_rule("column", "compiler.ast"), "build.sdn").unwrap()
-        expect(ast_tree_storage_code_v1(snap_mode)).to_equal(2)
+        expect(ast_tree_storage_code_v1(snap_mode)).to_equal(2)  # oracle: ast_tree_storage_code_v1 maps PoolSnapshot to code 2
         step("The narrow site row (the recommended key) selects only the module storage")
         val site_rule = "data_policy:\n  rules:\n    ast_storage:\n      site: \"compiler.ast.Module.nodes\"\n      layout: column\n      pin: true\n"
-        expect(ast_tree_storage_code_v1(ast_tree_storage_from_sdn_v1(site_rule, "build.sdn").unwrap())).to_equal(2)
+        expect(ast_tree_storage_code_v1(ast_tree_storage_from_sdn_v1(site_rule, "build.sdn").unwrap())).to_equal(2)  # oracle: ast_tree_storage_code_v1 maps PoolSnapshot to code 2
         step("A rule for another tree does not apply")
         val other = ast_tree_storage_from_sdn_v1(sdn_rule("column", "compiler.hir"), "build.sdn").unwrap()
-        expect(ast_tree_storage_code_v1(other)).to_equal(1)
+        expect(ast_tree_storage_code_v1(other)).to_equal(1)  # oracle: ast_tree_storage_code_v1 maps Boxed to code 1
         step("A source class tag on the module view selects the snapshot too")
-        expect(ast_tree_storage_code_v1(ast_tree_storage_resolve_v1(source_tag("compiler.ast.Module")).unwrap())).to_equal(2)
+        expect(ast_tree_storage_code_v1(ast_tree_storage_resolve_v1(source_tag("compiler.ast.Module")).unwrap())).to_equal(2)  # oracle: ast_tree_storage_code_v1 maps PoolSnapshot to code 2
         step("An unsupported mechanism is an error naming the token, never a silent default")
         val bad = ast_tree_storage_from_sdn_v1(sdn_rule("sparse_hash", "compiler.ast"), "build.sdn")
         expect(bad.is_err()).to_equal(true)
         expect(bad.unwrap_err().contains("sparse_hash")).to_equal(true)
 
     it "materialises a ParserModule whose HIR equals the fresh parse and the cache-hit restore on real compiler files":
+        # @req REQ-006
         for path in ROUNDTRIP_MODULES:
             val oracle_hir = cache_hit_hir(path)
             val (fresh, snap) = snapshot_of(path)
@@ -111,7 +116,7 @@ describe "AST pool snapshot (node storage phase C)":
             expect(fresh_hir).to_equal(oracle_hir)
             expect(snap.node_count > 0).to_equal(true)
             expect(snap.bytes.len() > 0).to_equal(true)
-            expect(snap.digest.len()).to_equal(64)
+            expect(snap.digest.len()).to_equal(64)  # oracle: the digest is a SHA-256 hex string, 64 characters
             val t0 = time_now_unix_micros()
             val built = ast_pool_snapshot_materialise_v1(snap)
             val materialise_us = time_now_unix_micros() - t0
@@ -124,26 +129,34 @@ describe "AST pool snapshot (node storage phase C)":
             print "SNAPSHOT path={path} nodes={snap.node_count} bytes={snap.bytes.len()} bytes_per_node={snap.bytes.len() / snap.node_count} parse_us={snap.parse_us} encode_us={snap.encode_us} materialise_us={materialise_us}"
 
     it "keeps a materialised module self-contained after another snapshot is materialised":
+        # @req REQ-006
+        step("Snapshot two different compiler files and materialise the first one")
         val path_a = ROUNDTRIP_MODULES[0]
         val path_b = ROUNDTRIP_MODULES[1]
         val (fresh_a, snap_a) = snapshot_of(path_a)
         val fresh_a_hir = hir_blob(fresh_a, path_a)
         val (_fresh_b, snap_b) = snapshot_of(path_b)
+        step("Materialise both snapshots and check the first module still lowers to its original HIR")
         val module_a = ast_pool_snapshot_materialise_v1(snap_a).unwrap()
         val _module_b = ast_pool_snapshot_materialise_v1(snap_b).unwrap()
         expect(hir_blob(module_a, path_a)).to_equal(fresh_a_hir)
 
     it "refuses to materialise a snapshot over different source text":
+        # @req REQ-004
+        step("Snapshot one compiler file, then tamper with the retained source text")
         val (_fresh, snap) = snapshot_of(ROUNDTRIP_MODULES[1])
         val tampered = AstPoolSnapshotV1(module: snap.module, path: snap.path, source: snap.source + "\n# edit\n",
             source_key: snap.source_key, bytes: snap.bytes, node_count: snap.node_count, digest: snap.digest,
             parse_us: snap.parse_us, encode_us: snap.encode_us)
+        step("Materialise the tampered snapshot and check it is refused naming the source")
         val refused = ast_pool_snapshot_materialise_v1(tampered)
         expect(refused.is_err()).to_equal(true)
         expect(refused.unwrap_err().contains("source")).to_equal(true)
 
     it "publishes each module's snapshot once through a write-once phase cell":
+        # @req REQ-005
         val (_fresh, snap) = snapshot_of(ROUNDTRIP_MODULES[1])
+        step("Check an empty store has no entry for the module, then publish its snapshot")
         val store = ast_snapshot_store_new_v1()
         expect(ast_snapshot_store_get_v1(store, snap.module).is_err()).to_equal(true)
         val published = ast_snapshot_store_publish_v1(store, snap).unwrap()
@@ -154,6 +167,6 @@ describe "AST pool snapshot (node storage phase C)":
         expect(ast_snapshot_store_get_v1(published, snap.module).unwrap().digest).to_equal(snap.digest)
         step("A HIR consumer awaiting the module reads the frozen digest")
         val (_after, outcome) = ast_snapshot_store_await_v1(published, "hir:" + snap.module, snap.module).unwrap()
-        expect(phase_await_outcome_code_v1(outcome)).to_equal(2)
+        expect(phase_await_outcome_code_v1(outcome)).to_equal(2)  # oracle: phase_await_outcome_code_v1 maps Ready to code 2
         expect(phase_await_value_v1(outcome)).to_equal(snap.digest)
         expect(ast_snapshot_cell_key_v1(snap.module)).to_equal("ast:" + snap.module)

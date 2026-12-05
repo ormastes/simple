@@ -1,10 +1,10 @@
-# @cover src/lib/common/fault_detection.spl
+# @cover src/lib/nogc_sync_mut/fault_detection.spl
 # @cover src/app/interpreter/core/watchdog.spl
 # @cover src/app/interpreter/core/execution_guard.spl
 # @tag: unit, execution, fault_detection
 """
 ## Purpose and audience
-For interpreter-core maintainers. `std.common.fault_detection` is the
+For interpreter-core maintainers. `std.nogc_sync_mut.fault_detection` is the
 pure-Simple port of the seed's `simple_common::fault_detection`: the timeout
 flag and the recursion-depth counter that the pure-Simple interpreter's
 watchdog (`src/app/interpreter/core/watchdog.spl`) and execution guard
@@ -31,18 +31,25 @@ State is module-global, so every scenario resets what it changes.
 
 use std.spec.{describe, it, expect}
 use std.io_runtime.{read_file}
-use std.common.fault_detection.{
+use std.nogc_sync_mut.fault_detection.{
     is_timeout_exceeded, set_timeout_exceeded, reset_timeout,
     set_timeout_limit_secs, timeout_limit_secs, timeout_deadline_passed,
     timeout_poll_stride, timeout_poll_samples_clock,
+    loop_safety_fast_ok, set_fault_execution_limit, get_fault_execution_limit,
     increment_recursion_depth, decrement_recursion_depth, current_recursion_depth,
     get_max_recursion_depth, set_max_recursion_depth, reset_recursion_depth,
     set_stack_overflow_detection_enabled, is_stack_overflow_detection_enabled
 }
-use app.interpreter.core.watchdog.{check_timeout}
+use app.interpreter.core.watchdog.{check_timeout, stop_watchdog}
 use app.interpreter.core.execution_guard.{check_loop_safety, check_safety, push_call_depth}
+use app.io.cli_ops.{
+    fault_set_stack_overflow_detection,
+    fault_set_max_recursion_depth,
+    fault_set_timeout,
+    fault_set_execution_limit
+}
 
-describe "std.common.fault_detection timeout flag":
+describe "std.nogc_sync_mut.fault_detection timeout flag":
     it "starts clear, sets, and resets":
         # @req REQ-FAULT-DETECT-001
         step("Reset, then read the flag")
@@ -106,7 +113,7 @@ describe "std.common.fault_detection timeout flag":
         reset_timeout()
         expect(latched).to_equal(true)
 
-describe "std.common.fault_detection recursion depth":
+describe "std.nogc_sync_mut.fault_detection recursion depth":
     it "counts depth up and down and never goes below zero":
         # @req REQ-FAULT-DETECT-004
         step("Reset and nest two calls")
@@ -224,3 +231,55 @@ describe "pure-Simple interpreter guards load and read the shared flag":
         val source = read_file("src/app/interpreter/core/watchdog.spl")
         expect(source.contains("set_timeout_limit_secs(timeout_secs)")).to_equal(true)
         expect(source.contains("set_timeout_limit_secs(0)")).to_equal(true)
+        expect(source.contains("reset_timeout()")).to_equal(true)
+
+    it "reset_timeout and set_timeout_limit_secs clear latched timeout and cap signed overflow":
+        # @req REQ-FAULT-DETECT-012
+        set_timeout_exceeded()
+        expect(is_timeout_exceeded()).to_equal(true)
+        set_timeout_limit_secs(9_223_372_037_000)
+        expect(is_timeout_exceeded()).to_equal(false)
+        expect(timeout_limit_secs()).to_equal(9_223_372_036)
+        expect(timeout_deadline_passed(0, 1000, 9_223_372_037_000)).to_equal(false)
+        set_timeout_exceeded()
+        set_timeout_limit_secs(-3)
+        expect(is_timeout_exceeded()).to_equal(false)
+        expect(timeout_limit_secs()).to_equal(0)
+        set_timeout_exceeded()
+        reset_timeout()
+        expect(is_timeout_exceeded()).to_equal(false)
+        expect(timeout_limit_secs()).to_equal(0)
+
+    it "increment_recursion_depth skips incrementing when disabled and fast safepoint clears on stop_watchdog":
+        # @req REQ-FAULT-DETECT-013
+        reset_recursion_depth()
+        set_stack_overflow_detection_enabled(false)
+        expect(increment_recursion_depth()).to_equal(true)
+        expect(current_recursion_depth()).to_equal(0)
+        set_stack_overflow_detection_enabled(true)
+        reset_timeout()
+        expect(loop_safety_fast_ok()).to_equal(true)
+        set_timeout_exceeded()
+        expect(loop_safety_fast_ok()).to_equal(false)
+        stop_watchdog()
+        expect(loop_safety_fast_ok()).to_equal(true)
+
+    it "cli_ops fault_set_* handlers update fault_detection settings":
+        # @req REQ-FAULT-DETECT-014
+        fault_set_stack_overflow_detection(false)
+        fault_set_max_recursion_depth(42)
+        fault_set_timeout(15)
+        fault_set_execution_limit(5000)
+        val disabled_ok = not is_stack_overflow_detection_enabled()
+        val depth_val = get_max_recursion_depth()
+        val timeout_val = timeout_limit_secs()
+        val limit_val = get_fault_execution_limit()
+        fault_set_stack_overflow_detection(true)
+        fault_set_max_recursion_depth(1000)
+        fault_set_timeout(0)
+        fault_set_execution_limit(0)
+        reset_timeout()
+        expect(disabled_ok).to_equal(true)
+        expect(depth_val).to_equal(42)
+        expect(timeout_val).to_equal(15)
+        expect(limit_val).to_equal(5000)

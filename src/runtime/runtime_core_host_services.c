@@ -1520,7 +1520,11 @@ static int spl_topo_read_int(const char* path, int fallback) {
 }
 static void spl_topo_init(void) {
     int32_t n = 0;
+#if defined(__FreeBSD__)
+    long conf = (long)rt_cpu_count();
+#else
     long conf = sysconf(_SC_NPROCESSORS_CONF);
+#endif
     char path[160];
     for (long cpu = 0; cpu < conf && n < RT_TOPO_MAX; cpu++) {
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/online", cpu);
@@ -1645,3 +1649,23 @@ int64_t rt_uuid_v4(void) {
         bytes[12], bytes[13], bytes[14], bytes[15]);
     return rt_string_new((const uint8_t*)buf, 36u);
 }
+
+/* Hosted no-op stubs for x86 baremetal port I/O primitives.
+ * Placed here (NOT in runtime_native.c) so hosted Windows COFF whole-archive
+ * links resolve extern fn rt_port_* referenced from transitive os.kernel.arch.x86
+ * modules without colliding with SimpleOS baremetal (startup/baremetal/runtime_port_io.c),
+ * which never links runtime_core_host_services.c. */
+uint8_t rt_port_inb(uint16_t port) { (void)port; return 0; }
+void rt_port_outb(uint16_t port, uint8_t value) { (void)port; (void)value; }
+uint16_t rt_port_inw(uint16_t port) { (void)port; return 0; }
+void rt_port_outw(uint16_t port, uint16_t value) { (void)port; (void)value; }
+uint32_t rt_port_inl(uint16_t port) { (void)port; return 0; }
+void rt_port_outl(uint16_t port, uint32_t value) { (void)port; (void)value; }
+void rt_port_io_wait(void) {}
+
+/* Portable opt-in RDMA verbs provider (dlopen libibverbs on POSIX, software
+ * zero-copy loopback on Windows/non-HCA hosts). Owned by the core-C host
+ * services unit so every core-C bootstrap lane (Linux, macOS, Windows, and
+ * frozen bootstrap producers) resolves spl_rdma_* without duplicating a
+ * separate platform/rdma_verbs object. */
+#include "platform/rdma_verbs_impl.h"

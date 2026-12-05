@@ -19,6 +19,17 @@ resulting bitmap is verified with capture evidence:
     device_readback — see
     doc/08_tracking/bug/web_render_gpu_backend_provenance_fabricated_2026-06-17.md).
 
+WHICH LANE THE EVIDENCE EXAMPLES RUN ON (2026-12-01)
+----------------------------------------------------
+On hosted Linux an unpinned request follows the measured lane rule
+(`engine2d/auto_lane.spl`): a web page below 1280x720 stays on software, and
+this suite renders 96x72. Left on "auto" every receipt would be CPU LANE. So
+`_showcase_backend()` pins `vulkan` when "auto" names a CPU lane and Vulkan
+passes the deep viability probe; everywhere else (macOS Metal, a host with no
+device) it is still "auto". The "auto keeps a 96x72 page on the CPU pick"
+example covers the unpinned path itself; the in-band auto render is in
+`test/02_integration/gpu/engine2d_auto_lane_spec.spl`.
+
 READING THIS RUN'S OUTPUT (the receipt contract)
 ------------------------------------------------
 This suite is titled "full GPU offload", so a green here is read as "the GPU
@@ -46,14 +57,17 @@ greppable receipt on its own line prefix:
                                              swapchain_present) with real
                                              credentials, but the strict
                                              device_readback proof was not taken.
-    [showcase-lane] <label>: CPU LANE      — the auto profile found no viable
-                                             device on this host; this example
-                                             proves NOTHING about GPU offload.
+    [showcase-lane] <label>: CPU LANE      — the request resolved to a CPU lane
+                                             (no viable device on this host, or
+                                             the one unpinned 96x72 example on a
+                                             host where auto keeps small pages
+                                             on software); this example proves
+                                             NOTHING about GPU offload.
 
 Counting rule (ANCHORED — an unanchored grep counts the verdict's own prose and
 inflates the total; that is how the sibling gate misread 1 for 0):
 
-    grep -c '^.showcase-lane. '                  -> receipts emitted (expect 13)
+    grep -c '^.showcase-lane. '                  -> receipts emitted (expect 14)
     grep -c '^.showcase-lane. .*GPU-PROVEN'      -> strict device proofs
     grep -c '^.showcase-lane. .*DEVICE-SERVED'   -> device-presented frames
     grep -c '^.showcase-lane. .*CPU LANE'        -> examples that prove NOTHING
@@ -106,6 +120,12 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
     simple_web_render_html_to_readback_result_with_engine2d_backend,
     simple_web_render_html_to_readback_result_with_engine2d_backend_at_time
 }
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    engine2d_auto_lane_platform_measured, engine2d_backend_request_is_unpinned
+}
+use std.io_runtime.{env_get, platform_name}
 use std.gc_async_mut.gpu.browser_engine.backend_screenshot_capture.{
     backend_capture_ok
 }
@@ -210,7 +230,7 @@ val SHOW_PIXELS: i32 = SHOW_W * SHOW_H
 # Number of examples this spec DECLARES, so the closing verdict can state its
 # own denominator and adding an example without a receipt is a visible edit
 # rather than silent drift.
-val SHOWCASE_EXAMPLES_DECLARED: i32 = 13
+val SHOWCASE_EXAMPLES_DECLARED: i32 = 14
 
 # --------------------------------------------------------------------------
 # Honest lane vocabulary — identical to the sibling parity gate's, so the two
@@ -266,17 +286,28 @@ class _LaneEvidence:
     identity: i64
     pixel_count: i64
 
-fn _lane_evidence() -> _LaneEvidence:
+# The backend request the evidence examples render with. Derived per call: a
+# module `var` written in one example is not visible in the next (see above).
+fn _showcase_backend() -> text:
+    val auto_lane = simple_web_resolved_engine2d_backend_name(SHOW_W, SHOW_H, "auto")
+    if _is_cpu_family(auto_lane) and backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
+        return "vulkan"
+    "auto"
+
+fn _lane_evidence_for(request: text) -> _LaneEvidence:
     _arm_showcase_budget()
-    val lane = simple_web_resolved_engine2d_backend_name(SHOW_W, SHOW_H, "auto")
+    val lane = simple_web_resolved_engine2d_backend_name(SHOW_W, SHOW_H, request)
     val probe = simple_web_render_html_to_readback_result_with_engine2d_backend(
-        "<html><body></body></html>", SHOW_W, SHOW_H, "auto"
+        "<html><body></body></html>", SHOW_W, SHOW_H, request
     )
     val rb = probe.readback
     _LaneEvidence(
         lane: lane, source: rb.source, handle: rb.backend_handle,
         identity: rb.device_identity, pixel_count: rb.pixels.len().to_i64()
     )
+
+fn _lane_evidence() -> _LaneEvidence:
+    _lane_evidence_for(_showcase_backend())
 
 # Honest-provenance invariants. These hold for EVERY outcome on EVERY lane and
 # are asserted unconditionally — this is where the spec keeps its teeth. A
@@ -310,7 +341,7 @@ fn _report_lane(label: text, ev: _LaneEvidence) -> bool:
         print "[showcase-lane] {label}: DEVICE-SERVED — a device presented this frame but the strict device_readback proof was not taken (lane={ev.lane} source={ev.source} handle={ev.handle} identity={ev.identity} pixels={ev.pixel_count})"
         return true
     if _is_cpu_family(ev.lane):
-        print "[showcase-lane] {label}: CPU LANE — the auto profile found no viable device on this host (lane={ev.lane} source={ev.source}); this example proves NOTHING about GPU offload"
+        print "[showcase-lane] {label}: CPU LANE — the request resolved to a CPU lane: no viable device on this host, or an unpinned page below the size where auto picks a GPU (lane={ev.lane} source={ev.source}); this example proves NOTHING about GPU offload"
         return false
     # A GPU lane was NAMED and did not deliver. Not a host condition: the
     # resolver commits only to a provably working backend, so this is the
@@ -326,7 +357,7 @@ fn _render_showcase_pixels(html: text) -> [u32]:
     # 2026-08-05: on the resolved device lane this frame is bit-identical to
     # the software ground truth (checksum 413538218, unique=18, nonbg=5565),
     # so honest lane targeting costs no pixel evidence.
-    backend.render_html_to_pixels(html, "auto")
+    backend.render_html_to_pixels(html, _showcase_backend())
 
 fn _base_pixels() -> [u32]:
     _render_showcase_pixels(_showcase_html())
@@ -374,6 +405,20 @@ describe "Web showcase document under the full GPU offload profile":
         expect(names.len()).to_equal(2)
         expect(names[0]).to_equal("pure_simple")
         expect(names[1]).to_equal("chromium")
+
+    it "keeps a 96x72 auto page on the CPU pick where the lane rule applies":
+        # The one example that stays on "auto". Its receipt is CPU LANE on a
+        # measured platform by design, and whatever a platform without the
+        # rule resolves elsewhere.
+        val ev = _lane_evidence_for("auto")
+        _report_lane("auto-small-page", ev)
+        if (engine2d_auto_lane_platform_measured(platform_name())
+            and engine2d_backend_request_is_unpinned(env_get("SIMPLE_2D_BACKEND"))):
+            expect(ev.lane).to_equal("software")
+            expect(_source_is_cpu(ev.source)).to_equal(true)
+            expect(ev.pixel_count).to_equal(SHOW_PIXELS.to_i64())
+        else:
+            print "showcase_auto_small_page: lane rule not active here (lane={ev.lane})"
 
     it "renders the showcase to a non-empty bitmap of the expected dimensions":
         val ev = _lane_evidence()
@@ -429,10 +474,10 @@ describe "Web showcase document under the full GPU offload profile":
         _report_lane("animation", _lane_evidence())
         val html = _showcase_html()
         val at0 = simple_web_render_html_to_readback_result_with_engine2d_backend_at_time(
-            html, SHOW_W, SHOW_H, "auto", 0
+            html, SHOW_W, SHOW_H, _showcase_backend(), 0
         )
         val at500 = simple_web_render_html_to_readback_result_with_engine2d_backend_at_time(
-            html, SHOW_W, SHOW_H, "auto", 500
+            html, SHOW_W, SHOW_H, _showcase_backend(), 500
         )
         expect(at0.readback.pixels.len()).to_equal(SHOW_W * SHOW_H)
         expect(at500.readback.pixels.len()).to_equal(SHOW_W * SHOW_H)
@@ -446,7 +491,7 @@ describe "Web showcase document under the full GPU offload profile":
         _report_lane("provenance", ev)
         # The SHOWCASE document on the named lane — not a retargeted CPU copy.
         val result = simple_web_render_html_to_readback_result_with_engine2d_backend(
-            _showcase_html(), SHOW_W, SHOW_H, "auto"
+            _showcase_html(), SHOW_W, SHOW_H, _showcase_backend()
         )
         val rb = result.readback
         expect(rb.pixels.len()).to_equal(SHOW_W * SHOW_H)

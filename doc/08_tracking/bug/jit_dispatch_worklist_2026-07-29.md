@@ -184,3 +184,10 @@ follow-up lanes.
 ## JIT Verification (2026-11-26, BF-3)
 
 - `cargo test -p simple-compiler -j 2 --test jit_text_and_worklist_parity`: `bug5_dispatch_worklist_clean_lowering_methods_in_jit` passed via `lower_to_mir_jit` + `JitCompiler::new_static()`, verifying `[3, 1, 2].sort_desc()` (non-mutating), `sorted()`, `[1, 2].zip([10, 20, 30])`, `take(2)` / clamped `take(-1)`, `skip(1)`, `drop(1)`, `appended`, `prepended`, `substr(1, 3)`, `substring(1, 4)`, and `char_count()`.
+
+## Tip Re-verification (2026-11-29, p3-sweep2o)
+
+- Confirmed stale/fixed at tip (`ded8ea49b58`):
+  - `text.reverse()` / `text.reversed()` are wired in `src/compiler_rust/compiler/src/codegen/instr/methods.rs:750-760` and `calls.rs:4927,5016` to `rt_reverse` / `rt_reverse_mut` (`src/compiler_rust/runtime/src/value/collections.rs:5317,5357`).
+  - `cargo test --release -p simple-compiler -j 2 --test jit_text_and_worklist_parity`: `4 passed; 0 failed`.
+  - Differential probe under `SIMPLE_JIT_STRICT=1` vs `SIMPLE_EXECUTION_MODE=interpret` (`p3-wb-target/release/simple.exe`): `reverse=cba`, `reversed=cba`, `clear=`, `to_float=3.5`, `parse_int=42`, `parse_float=2.5`, `pop=c`, `push=abc`, `join=1,2,3`, `d_keys=[a, b]`, `d_clear={}` — exact parity, zero demotion.

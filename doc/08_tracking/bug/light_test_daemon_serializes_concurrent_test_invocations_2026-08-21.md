@@ -147,3 +147,51 @@ the light daemon is bypassed on non-Linux, so nothing on this Windows lane
 can exercise the code path. Routed to the test-runner owner. The
 high-queue-depth empty-read sub-question remains unexplained; do not close
 without it once the pool lands. No source change.
+
+
+## 2026-11-29 p3we lane — BLOCKED (Linux-only)
+
+Re-confirmed: worker pool is Linux-only code path (daemon bypassed on non-linux); cannot be
+authored or measured on this Windows host. Status unchanged: open.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Verified `src/app/test_daemon/light_daemon.spl:385-390` still executes one request per poll iteration serially (`handle_request` -> `process_run_bounded`).
+- Re-verified mitigation `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`: `13 total, 13 passed, 0 failed` (`182ms`).
+- Bounded worker pool (fix 1) and the unresolved high-queue-depth empty-read sub-question remain open.
+
+## Update 2026-11-30 — lane p3-z3 (Windows): the recorded symptom is structurally prevented; the worker pool is still Linux-blocked
+
+Source check at `c307391b76f` (origin/release/1.0.0). The fail shape this record measured cannot recur on the
+current client: a queued client waited ~596s and was then answered `missing test path`. Two mechanisms now
+bound the time any client spends behind a busy worker.
+1. **Backlog bypass** (`daemon_backlog.spl`). The threshold `LIGHT_DAEMON_BACKLOG_BYPASS_THRESHOLD = 1`, and
+   `count_pending_requests` counts both `.req` and `.req.inflight` (the request the single worker is running).
+   A client that sees any pending or running request therefore runs directly and never queues.
+2. **Claim-wait withdrawal** (`run_one_via_daemon`, `test_runner_client.spl:630-644`). This covers the race where two
+   clients both see an empty queue. A request the worker has not claimed within `LIGHT_DAEMON_CLAIM_WAIT_MS = 2000`
+   is withdrawn with an atomic rename (exactly one of claim and withdraw wins). The client returns
+   `LIGHT_DAEMON_WITHDRAWN_RESULT` and runs directly with its full budget. Queue delay is therefore at most about 2s,
+   not 600s.
+
+Net effect: concurrent clients get parallelism from direct children, and the daemon serves only the requests it is
+free to claim. Both mechanisms are pinned in `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`
+("counts a request the worker is running (.req.inflight) as backlog", "withdraws an unclaimed request only after
+the claim window", "uses the daemon only on Linux even from a POSIX-like shell").
+
+Still open, and not closable from this lane:
+- **Fix 1 (bounded worker pool) is not implemented.** The light daemon is bypassed on every non-Linux host
+  (`daemon_platform_bypass`), and this lane's one-heavy-process rule forbids a concurrent sweep, so it can be neither
+  exercised nor measured here. With the bypass at threshold 1, a pool would change throughput only if that
+  threshold were raised as well. That is a design decision for the test-runner owner.
+- **The high-queue-depth empty-read sub-question is still unexplained.** It needs a Linux concurrent reproduction on
+  a pre-bypass client.
+
+Status: **open**, unchanged. No source change in this lane.
+
+Evidence note for the update above: the "cannot recur" claim comes from reading the source, not from a concurrent run.
+The pinning spec was re-run on this lane:
+`SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl --mode=interpreter`
+gave `Results: 13 total, 13 passed, 0 failed`.

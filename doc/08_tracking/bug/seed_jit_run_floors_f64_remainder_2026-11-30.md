@@ -1,0 +1,59 @@
+# Seed `run` (JIT) floors f64 `%`; every `test` mode truncates (2026-11-30)
+
+Status: OPEN. Found while reviewing PR #13036 (JS engine `%`).
+
+## Symptom
+
+On seed `f43f68c218e`, the same function gives different answers depending on
+how it runs:
+
+```
+fn rem_of(a: f64, b: f64) -> f64:
+    a % b
+# rem_of(-17.0, 5.0)
+```
+
+Each `test` mode was measured with a two-sided spec, one `it` expecting
+`-2.0` and one expecting `3.0`. Exactly one must pass, so a vacuous run cannot
+look green.
+
+| path | result |
+|---|---|
+| `simple run` (JIT) | `3.0` (floored) |
+| `simple test` (interpreter) | `-2.0` (truncated) |
+| `simple test --mode smf` | `-2.0` |
+| `simple test --mode native` | `-2.0` |
+| `simple test --mode native --native-backend cranelift\|llvm` | not runnable: `test daemon does not support pinned native execution` |
+
+This made the web JS engine print `-17 % 5` as `3` (JS says `-2`) only under
+`simple run`. The engine now spells out the truncated remainder itself
+(`js_remainder`, `src/lib/nogc_sync_mut/js/engine/interpreter_types.spl`), so
+it no longer depends on how a backend lowers f64 `%`.
+
+Measured with the engine from before PR #13036 (`785f705113e`), under
+`simple run`: `String(-17 % 5)` = `3`, `String(7 % -3)` = `-2`. With the
+current engine under `simple run`: `-2` and `1`.
+
+## Why no spec guards it
+
+No spec-runnable path reproduces the floored result: the interpreter, smf and
+native test modes all truncate. So
+`test/01_unit/lib/nogc_sync_mut/js/engine/js_arith_sort_spec.spl` checks the JS
+semantics, but it passes on the pre-#13036 engine too and is not proof of the
+JIT fix. A spec that spawns `simple run` on a fixture would discriminate, but
+it would have to pin the child binary and fail closed when the child is
+demoted to the interpreter. That has not been built.
+
+## Related
+
+`doc/08_tracking/bug/seed_llvm_float_mod_unsupported_blocks_simple_core_archive_2026-11-22.md`,
+"Open" item 1: the seed Cranelift backend lowers float `%` as floored
+(`a - floor(a/b)*b`), while the interpreter, both `rt_any_mod` twins and LLVM
+truncate. That record leaves the canonical sign rule to the owner. This record
+adds the user-visible consequence and the per-mode measurements.
+
+## Fix direction
+
+Lower f64 `%` in the seed Cranelift/JIT path as truncated (`fmod`), matching
+the interpreter and LLVM, once the owner settles the sign rule. Then add a
+spec that runs the JIT tier and asserts `rem_of(-17.0, 5.0) == -2.0`.

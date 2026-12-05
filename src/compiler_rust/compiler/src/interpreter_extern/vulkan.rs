@@ -90,12 +90,16 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_async_session_submit", Ret::I, "ii"),
     ("rt_vulkan_acquire_next_image", Ret::I, "i"),
     ("rt_vulkan_alloc_buffer", Ret::I, "ii"),
+    ("rt_vulkan_alloc_external_buffer", Ret::I, "ii"),
+    ("rt_vulkan_export_buffer_fd", Ret::I, "i"),
     ("rt_vulkan_begin_compute", Ret::I, ""),
+    ("rt_vulkan_cmd_compute_barrier", Ret::I, "i"),
     ("rt_vulkan_compile_spirv_array", Ret::I, "v"),
     ("rt_vulkan_copy_from_buffer_array", Ret::I, "viii"),
     ("rt_vulkan_copy_from_buffer_regions", Ret::I, "viv"),
     ("rt_vulkan_copy_from_buffer_strided", Ret::I, "viiiii"),
     ("rt_vulkan_copy_to_buffer_array", Ret::I, "ivii"),
+    ("rt_vulkan_copy_to_buffer_u32_array", Ret::I, "ivii"),
     ("rt_vulkan_init_external_window_present", Ret::I, "iiiiii"),
     ("rt_vulkan_init_headless_present", Ret::I, "iii"),
     ("rt_vulkan_init_window_present", Ret::I, "iii"),
@@ -131,6 +135,7 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_create_compute_pipeline", Ret::I, "iii"),
     ("rt_vulkan_create_compute_pipeline_raw", Ret::I, "iiii"),
     ("rt_vulkan_create_descriptor_set", Ret::I, "i"),
+    ("rt_vulkan_create_external_semaphore", Ret::I, ""),
     ("rt_vulkan_create_fence", Ret::I, ""),
     ("rt_vulkan_create_font_graphics_pipeline", Ret::I, "iiii"),
     ("rt_vulkan_create_font_sampler", Ret::I, "i"),
@@ -152,6 +157,7 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_destroy_pipeline", Ret::I, "i"),
     ("rt_vulkan_destroy_render_pass", Ret::I, "i"),
     ("rt_vulkan_destroy_sampler", Ret::I, "i"),
+    ("rt_vulkan_destroy_semaphore", Ret::I, "i"),
     ("rt_vulkan_destroy_shader", Ret::I, "i"),
     ("rt_vulkan_destroy_swapchain", Ret::I, "i"),
     ("rt_vulkan_device_count", Ret::I, ""),
@@ -159,14 +165,17 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_device_memory", Ret::I, "i"),
     ("rt_vulkan_device_name", Ret::T, "i"),
     ("rt_vulkan_device_type", Ret::T, "i"),
+    ("rt_vulkan_device_uuid_identity", Ret::I, ""),
     ("rt_vulkan_discard_command", Ret::I, "i"),
     ("rt_vulkan_discard_graphics_command", Ret::I, "i"),
     ("rt_vulkan_dispatch", Ret::I, "iiii"),
+    ("rt_vulkan_dispatch_nobarrier", Ret::I, "iiii"),
     ("rt_vulkan_draw", Ret::I, "ii"),
     ("rt_vulkan_draw_indexed", Ret::I, "ii"),
     ("rt_vulkan_end_compute", Ret::I, "i"),
     ("rt_vulkan_end_graphics", Ret::I, "i"),
     ("rt_vulkan_end_render_pass_gfx", Ret::I, "i"),
+    ("rt_vulkan_export_semaphore_fd", Ret::I, "i"),
     ("rt_vulkan_fence_submission_supported", Ret::I, ""),
     ("rt_vulkan_free_buffer", Ret::I, "i"),
     ("rt_vulkan_get_device", Ret::I, ""),
@@ -189,6 +198,12 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_selected_device_driver_identity", Ret::T, ""),
     ("rt_vulkan_selected_device_driver_identity_hash", Ret::I, ""),
     ("rt_vulkan_selected_device_identity_v1", Ret::T, "i"),
+    ("rt_vulkan_selected_device_core_api_versions_v1", Ret::I, "i"),
+    ("rt_vulkan_selected_device_compute_queue_v1", Ret::I, "i"),
+    ("rt_vulkan_selected_device_compute_limits_v1", Ret::I, "ii"),
+    ("rt_vulkan_selected_device_resource_bounds_v1", Ret::I, "ii"),
+    ("rt_vulkan_async_session_static_origin_v1", Ret::I, "ii"),
+    ("rt_vulkan_selected_device_fp32_controls_v1", Ret::I, "i"),
     ("rt_vulkan_selected_device_name", Ret::T, ""),
     ("rt_vulkan_selected_device_type", Ret::T, ""),
     ("rt_vulkan_set_scissor", Ret::I, "iiiii"),
@@ -198,6 +213,8 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_submit_and_wait_fence", Ret::I, "i"),
     ("rt_vulkan_submit_graphics_and_wait_fence", Ret::I, "i"),
     ("rt_vulkan_submit_no_wait", Ret::I, "i"),
+    ("rt_vulkan_submit_with_semaphores", Ret::I, "iii"),
+    ("rt_vulkan_supports_external_interop", Ret::I, ""),
     ("rt_vulkan_unmap_memory", Ret::I, "i"),
     ("rt_vulkan_wait_fence", Ret::I, "ii"),
     ("rt_vulkan_wait_idle", Ret::I, ""),
@@ -495,7 +512,7 @@ mod tests {
     /// number so a silent drop is a failure.
     #[test]
     fn family_size_is_pinned() {
-        assert_eq!(VULKAN_FNS.len(), 132);
+        assert_eq!(VULKAN_FNS.len(), 144);
     }
 
     /// A duplicated registry row can satisfy source coverage while inflating
@@ -536,8 +553,8 @@ mod tests {
             .collect();
         assert_eq!(
             refused.len(),
-            18,
-            "expected 18 RuntimeValue entry points, got {refused:?}"
+            19,
+            "expected 19 RuntimeValue entry points, got {refused:?}"
         );
 
         for name in refused {

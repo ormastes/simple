@@ -351,6 +351,17 @@ impl WindowManager {
             .window_handle()
             .map_err(|e| VulkanError::SurfaceError(format!("Failed to get window handle: {:?}", e)))?;
 
+        // ash_window loads the platform surface entry point unconditionally and
+        // ash aborts the process (non-unwinding, on this event-loop thread) when
+        // that extension was not enabled. Refuse with an Err instead.
+        let required = ash_window::enumerate_required_extensions(display_handle.as_raw())
+            .map_err(|e| VulkanError::SurfaceError(format!("Unsupported display for Vulkan surface: {:?}", e)))?;
+        let required: Vec<&std::ffi::CStr> = required
+            .iter()
+            .map(|&p| unsafe { std::ffi::CStr::from_ptr(p) })
+            .collect();
+        instance.require_enabled_extensions(&required)?;
+
         let surface = unsafe {
             ash_window::create_surface(
                 instance.entry(),

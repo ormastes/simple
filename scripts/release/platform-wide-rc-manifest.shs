@@ -1,0 +1,451 @@
+#!/bin/sh
+# Qualify and bind a platform-wide RC manifest to one exact source commit,
+# numbered RC tag, packaged release/debug SPKs (simple bin + backend dynlibs),
+# standalone backend dynlib archives, and experimental SimpleOS OS images
+# across all supported GitHub-available platforms.
+#
+# Platform tiers (config/ci_platform_tiers.sdn):
+#   stable (CI-blocking):
+#     linux-x86_64, linux-aarch64, darwin-arm64,
+#     windows-x86_64, windows-x86_64-msvc
+#   experimental (non-blocking, continue-on-error):
+#     darwin-x86_64, windows-aarch64, linux-riscv64,
+#     freebsd-x86_64, freebsd-aarch64, freebsd-riscv64,
+#     simpleos-x86_64
+#
+# Usage:
+#   sh scripts/release/platform-wide-rc-manifest.shs \
+#     <rc-tag> <source-revision> <selected-platforms|all|stable> \
+#     <inputs-dir> <packages-dir> <manifest.sdn> [variants-csv]
+set -eu
+
+if [ "$#" -lt 6 ] || [ "$#" -gt 7 ]; then
+  echo "usage: $0 <rc-tag> <source-revision> <selected-platforms|all|stable> <inputs-dir> <packages-dir> <manifest.sdn> [variants-csv]" >&2
+  exit 2
+fi
+
+tag=$1
+source_revision=$2
+selected=$3
+inputs_dir=$4
+packages_dir=$5
+manifest=$6
+variants_csv=${7:-release}
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+verify_sha256_file() {
+  _vs_file=$1
+  _vs_sha_file=$2
+  [ -f "$_vs_file" ] && [ -s "$_vs_file" ] && [ -f "$_vs_sha_file" ] || return 1
+  _vs_expected=$(awk 'NR == 1 { print $1 }' "$_vs_sha_file")
+  _vs_recorded=$(awk 'NR == 1 { print $2 }' "$_vs_sha_file" | sed 's/^\*//')
+  printf '%s\n' "$_vs_expected" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  if [ -n "$_vs_recorded" ] && [ "$_vs_recorded" != "$(basename -- "$_vs_file")" ]; then
+    return 1
+  fi
+  _vs_actual=$(host_sha256_file "$_vs_file" 2>/dev/null || true)
+  [ "$_vs_actual" = "$_vs_expected" ]
+}
+
+platform_tier() {
+  case "$1" in
+    linux-x86_64|linux-aarch64|darwin-arm64|windows-x86_64|windows-x86_64-msvc)
+      echo "stable"
+      ;;
+    *)
+      echo "experimental"
+      ;;
+  esac
+}
+
+all_platforms="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64 simpleos-x86_64"
+
+printf '%s\n' "$tag" | grep -Eq '^rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' || {
+  echo "platform-wide-rc-manifest: tag must be a lowercase numbered RC: $tag" >&2
+  exit 2
+}
+version=$(printf '%s\n' "$tag" | sed 's/^rc-//')
+printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
+  echo "platform-wide-rc-manifest: source revision must be a full 40-hex commit SHA: $source_revision" >&2
+  exit 2
+}
+
+want_release=0
+want_debug=0
+case ",$variants_csv," in
+  *,both,*) want_release=1; want_debug=1 ;;
+  *)
+    case ",$variants_csv," in *,release,*) want_release=1 ;; esac
+    case ",$variants_csv," in *,debug,*) want_debug=1 ;; esac
+    ;;
+esac
+[ "$want_release" -eq 1 ] || [ "$want_debug" -eq 1 ] || {
+  echo "platform-wide-rc-manifest: variants must include release and/or debug: $variants_csv" >&2
+  exit 2
+}
+
+has_platform() {
+  [ "$selected" = "all" ] && return 0
+  if [ "$selected" = "stable" ]; then
+    [ "$(platform_tier "$1")" = "stable" ] && return 0
+    return 1
+  fi
+  case ",$selected," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+
+line_value() {
+  sed -n "s/^$2: //p" "$1" | tail -1
+}
+
+find_receipt() {
+  _fr_plat=$1
+  _fr_var=$2
+  for _cand in \
+    "$inputs_dir/platform-rc-${_fr_plat}-${_fr_var}/receipt.sdn" \
+    "$inputs_dir/platform-rc-${_fr_plat}/receipt.sdn" \
+    "$inputs_dir/${_fr_plat}-${_fr_var}/receipt.sdn" \
+    "$inputs_dir/${_fr_plat}/receipt.sdn"; do
+    if [ -f "$_cand" ] && [ ! -L "$_cand" ]; then
+      echo "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+manifest_dir=$(dirname -- "$manifest")
+mkdir -p "$manifest_dir"
+rows="$manifest.rows.$$"
+tmp="$manifest.tmp.$$"
+trap 'rm -f "$rows" "$tmp"' EXIT HUP INT TERM
+: > "$rows"
+
+qualified=0
+qualified_stable=0
+qualified_experimental=0
+qualified_release=0
+qualified_debug=0
+fatal=0
+
+for platform in $all_platforms; do
+  tier=$(platform_tier "$platform")
+  spk_name="simple-bootstrap-$version-$platform.spk"
+  spk_sha_name="$spk_name.sha256"
+  dbg_spk_name="simple-bootstrap-$version-$platform-debug.spk"
+  dbg_spk_sha_name="$dbg_spk_name.sha256"
+  dyn_name="simple-backends-$version-$platform.tar.gz"
+  dyn_sha_name="$dyn_name.sha256"
+  os_name="simple-os-$version-$platform.tar.gz"
+  os_sha_name="$os_name.sha256"
+  spk="$packages_dir/$spk_name"
+  spk_sha="$packages_dir/$spk_sha_name"
+  dbg_spk="$packages_dir/$dbg_spk_name"
+  dbg_spk_sha="$packages_dir/$dbg_spk_sha_name"
+  dyn="$packages_dir/$dyn_name"
+  dyn_sha="$packages_dir/$dyn_sha_name"
+  os_pkg="$packages_dir/$os_name"
+  os_sha="$packages_dir/$os_sha_name"
+
+  if ! has_platform "$platform"; then
+    {
+      echo "  - platform: $platform"
+      echo "    tier: $tier"
+      echo "    selection: not_selected"
+      echo "    status: not_selected"
+      echo "    source_revision: $source_revision"
+      echo "    bin_sha256: none"
+      echo "    debug_bin_sha256: none"
+      echo "    dynlib_ok_count: 0"
+      echo "    dynlib_total_count: 0"
+      echo "    spk: none"
+      echo "    spk_sha256: none"
+      echo "    debug_spk: none"
+      echo "    debug_spk_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
+      echo "    os_archive: none"
+      echo "    os_archive_sha256: none"
+    } >> "$rows"
+    continue
+  fi
+
+  # Experimental SimpleOS image archive qualification
+  if [ "$platform" = "simpleos-x86_64" ]; then
+    os_receipt=$(find_receipt "$platform" release 2>/dev/null || true)
+    if [ -z "$os_receipt" ]; then
+      {
+        echo "  - platform: $platform"
+        echo "    tier: $tier"
+        echo "    selection: selected"
+        echo "    status: missing"
+        echo "    source_revision: $source_revision"
+        echo "    bin_sha256: none"
+        echo "    debug_bin_sha256: none"
+        echo "    dynlib_ok_count: 0"
+        echo "    dynlib_total_count: 0"
+        echo "    spk: none"
+        echo "    spk_sha256: none"
+        echo "    debug_spk: none"
+        echo "    debug_spk_sha256: none"
+        echo "    backends_archive: none"
+        echo "    backends_archive_sha256: none"
+        echo "    os_archive: none"
+        echo "    os_archive_sha256: none"
+      } >> "$rows"
+      continue
+    fi
+    o_schema=$(line_value "$os_receipt" schema)
+    o_sha=$(line_value "$os_receipt" source_revision)
+    o_plat=$(line_value "$os_receipt" platform)
+    o_overall=$(line_value "$os_receipt" overall_status)
+    o_kernel_sha=$(line_value "$os_receipt" kernel_sha256)
+    o_status="failed"
+    out_os="none"
+    out_os_sha="none"
+    if [ "$o_schema" != "simple-simpleos-rc-receipt-v1" ] ||
+       [ "$o_sha" != "$source_revision" ] ||
+       [ "$o_plat" != "$platform" ]; then
+      o_status="failed_provenance"
+      fatal=1
+    elif [ "$o_overall" = "ok" ]; then
+      if [ -f "$os_pkg" ] && [ -s "$os_pkg" ] && [ -f "$os_sha" ] && verify_sha256_file "$os_pkg" "$os_sha"; then
+        out_os="$os_name"
+        out_os_sha=$(awk 'NR == 1 { print $1 }' "$os_sha")
+        o_status="qualified"
+        qualified=$((qualified + 1))
+        qualified_experimental=$((qualified_experimental + 1))
+        qualified_release=$((qualified_release + 1))
+      else
+        o_status="failed_integrity"
+        fatal=1
+      fi
+    fi
+    {
+      echo "  - platform: $platform"
+      echo "    tier: $tier"
+      echo "    selection: selected"
+      echo "    status: $o_status"
+      echo "    source_revision: $source_revision"
+      echo "    bin_sha256: ${o_kernel_sha:-none}"
+      echo "    debug_bin_sha256: none"
+      echo "    dynlib_ok_count: 0"
+      echo "    dynlib_total_count: 0"
+      echo "    spk: none"
+      echo "    spk_sha256: none"
+      echo "    debug_spk: none"
+      echo "    debug_spk_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
+      echo "    os_archive: $out_os"
+      echo "    os_archive_sha256: $out_os_sha"
+    } >> "$rows"
+    continue
+  fi
+
+  rel_receipt=""
+  dbg_receipt=""
+  if [ "$want_release" -eq 1 ]; then
+    rel_receipt=$(find_receipt "$platform" release 2>/dev/null || true)
+  fi
+  if [ "$want_debug" -eq 1 ]; then
+    dbg_receipt=$(find_receipt "$platform" debug 2>/dev/null || true)
+  fi
+
+  if [ -z "$rel_receipt" ] && [ -z "$dbg_receipt" ]; then
+    {
+      echo "  - platform: $platform"
+      echo "    tier: $tier"
+      echo "    selection: selected"
+      echo "    status: missing"
+      echo "    source_revision: $source_revision"
+      echo "    bin_sha256: none"
+      echo "    debug_bin_sha256: none"
+      echo "    dynlib_ok_count: 0"
+      echo "    dynlib_total_count: 0"
+      echo "    spk: none"
+      echo "    spk_sha256: none"
+      echo "    debug_spk: none"
+      echo "    debug_spk_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
+      echo "    os_archive: none"
+      echo "    os_archive_sha256: none"
+    } >> "$rows"
+    continue
+  fi
+
+  r_bin_sha="none"
+  r_dbg_sha="none"
+  r_dyn_ok=0
+  r_dyn_total=0
+  out_spk="none"
+  out_spk_sha="none"
+  out_dbg_spk="none"
+  out_dbg_spk_sha="none"
+  out_dyn="none"
+  out_dyn_sha="none"
+  rel_ok=0
+  dbg_ok=0
+  plat_fatal=0
+
+  if [ "$want_release" -eq 1 ] && [ -n "$rel_receipt" ]; then
+    r_schema=$(line_value "$rel_receipt" schema)
+    r_sha=$(line_value "$rel_receipt" source_revision)
+    r_plat=$(line_value "$rel_receipt" platform)
+    r_overall=$(line_value "$rel_receipt" overall_status)
+    r_bin_status=$(line_value "$rel_receipt" bin_status)
+    r_bin_sha=$(line_value "$rel_receipt" bin_sha256)
+    r_dyn_ok=$(line_value "$rel_receipt" dynlib_ok_count)
+    r_dyn_total=$(line_value "$rel_receipt" dynlib_total_count)
+
+    if [ "$r_schema" != "simple-cross-platform-rc-receipt-v1" ] ||
+       [ "$r_sha" != "$source_revision" ] ||
+       [ "$r_plat" != "$platform" ]; then
+      plat_fatal=1
+      fatal=1
+    elif [ "$r_bin_status" = "ok" ]; then
+      if [ -f "$spk" ] && [ -s "$spk" ] && [ -f "$spk_sha" ] && verify_sha256_file "$spk" "$spk_sha"; then
+        out_spk="$spk_name"
+        out_spk_sha=$(awk 'NR == 1 { print $1 }' "$spk_sha")
+        if [ -f "$dyn" ] && [ -s "$dyn" ] && [ -f "$dyn_sha" ]; then
+          if verify_sha256_file "$dyn" "$dyn_sha"; then
+            out_dyn="$dyn_name"
+            out_dyn_sha=$(awk 'NR == 1 { print $1 }' "$dyn_sha")
+          else
+            plat_fatal=2
+            fatal=1
+          fi
+        fi
+        if [ "$plat_fatal" -eq 0 ]; then
+          rel_ok=1
+          qualified_release=$((qualified_release + 1))
+        fi
+      else
+        plat_fatal=2
+        fatal=1
+      fi
+    elif [ "$r_overall" = "ok" ] || [ "$r_overall" = "partial" ]; then
+      if [ "$want_debug" -eq 0 ]; then
+        plat_fatal=2
+        fatal=1
+      fi
+    fi
+  fi
+
+  if [ "$want_debug" -eq 1 ] && [ -n "$dbg_receipt" ] && [ "$plat_fatal" -eq 0 ]; then
+    d_schema=$(line_value "$dbg_receipt" schema)
+    d_sha=$(line_value "$dbg_receipt" source_revision)
+    d_plat=$(line_value "$dbg_receipt" platform)
+    d_bin_status=$(line_value "$dbg_receipt" debug_bin_status)
+    r_dbg_sha=$(line_value "$dbg_receipt" debug_bin_sha256)
+
+    if [ "$d_schema" != "simple-cross-platform-rc-receipt-v1" ] ||
+       [ "$d_sha" != "$source_revision" ] ||
+       [ "$d_plat" != "$platform" ]; then
+      plat_fatal=1
+      fatal=1
+    elif [ "$d_bin_status" = "ok" ]; then
+      if [ -f "$dbg_spk" ] && [ -s "$dbg_spk" ] && [ -f "$dbg_spk_sha" ] && verify_sha256_file "$dbg_spk" "$dbg_spk_sha"; then
+        out_dbg_spk="$dbg_spk_name"
+        out_dbg_spk_sha=$(awk 'NR == 1 { print $1 }' "$dbg_spk_sha")
+        dbg_ok=1
+        qualified_debug=$((qualified_debug + 1))
+      else
+        plat_fatal=2
+        fatal=1
+      fi
+    fi
+  fi
+
+  status="failed"
+  if [ "$plat_fatal" -eq 1 ]; then
+    status="failed_provenance"
+  elif [ "$plat_fatal" -eq 2 ]; then
+    status="failed_integrity"
+  elif [ "$want_release" -eq 1 ] && [ "$want_debug" -eq 1 ]; then
+    if [ "$rel_ok" -eq 1 ] && [ "$dbg_ok" -eq 1 ]; then
+      status="qualified"
+      qualified=$((qualified + 1))
+      if [ "$tier" = "stable" ]; then
+        qualified_stable=$((qualified_stable + 1))
+      else
+        qualified_experimental=$((qualified_experimental + 1))
+      fi
+    elif [ "$rel_ok" -eq 1 ] || [ "$dbg_ok" -eq 1 ]; then
+      status="partial"
+      qualified=$((qualified + 1))
+      if [ "$tier" = "stable" ]; then
+        qualified_stable=$((qualified_stable + 1))
+      else
+        qualified_experimental=$((qualified_experimental + 1))
+      fi
+    fi
+  elif [ "$want_release" -eq 1 ] && [ "$rel_ok" -eq 1 ]; then
+    status="qualified"
+    qualified=$((qualified + 1))
+    if [ "$tier" = "stable" ]; then
+      qualified_stable=$((qualified_stable + 1))
+    else
+      qualified_experimental=$((qualified_experimental + 1))
+    fi
+  elif [ "$want_debug" -eq 1 ] && [ "$dbg_ok" -eq 1 ]; then
+    status="qualified"
+    qualified=$((qualified + 1))
+    if [ "$tier" = "stable" ]; then
+      qualified_stable=$((qualified_stable + 1))
+    else
+      qualified_experimental=$((qualified_experimental + 1))
+    fi
+  fi
+
+  {
+    echo "  - platform: $platform"
+    echo "    tier: $tier"
+    echo "    selection: selected"
+    echo "    status: $status"
+    echo "    source_revision: $source_revision"
+    echo "    bin_sha256: ${r_bin_sha:-none}"
+    echo "    debug_bin_sha256: ${r_dbg_sha:-none}"
+    echo "    dynlib_ok_count: ${r_dyn_ok:-0}"
+    echo "    dynlib_total_count: ${r_dyn_total:-0}"
+    echo "    spk: $out_spk"
+    echo "    spk_sha256: $out_spk_sha"
+    echo "    debug_spk: $out_dbg_spk"
+    echo "    debug_spk_sha256: $out_dbg_spk_sha"
+    echo "    backends_archive: $out_dyn"
+    echo "    backends_archive_sha256: $out_dyn_sha"
+    echo "    os_archive: none"
+    echo "    os_archive_sha256: none"
+  } >> "$rows"
+done
+
+release_status="ready"
+if [ "$qualified" -lt 1 ] || [ "$fatal" -ne 0 ]; then
+  release_status="blocked"
+fi
+
+{
+  echo "schema: simple-platform-wide-rc-manifest-v1"
+  echo "channel: rc"
+  echo "tag: $tag"
+  echo "version: $version"
+  echo "source_revision: $source_revision"
+  echo "variants: $variants_csv"
+  echo "qualified_platform_count: $qualified"
+  echo "stable_qualified_count: $qualified_stable"
+  echo "experimental_qualified_count: $qualified_experimental"
+  echo "qualified_release_count: $qualified_release"
+  echo "qualified_debug_count: $qualified_debug"
+  echo "release_status: $release_status"
+  echo "platforms:"
+  cat "$rows"
+} > "$tmp"
+mv "$tmp" "$manifest"
+cat "$manifest"
+if [ "$release_status" != "ready" ]; then
+  echo "platform-wide-rc-manifest: blocked (qualified=$qualified, fatal=$fatal)" >&2
+  exit 1
+fi

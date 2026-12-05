@@ -1,0 +1,238 @@
+# Bounded SARIF 2.1.0 import/export mapping SARIF runs/results <-> lifecycle review findings.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{
+    JsonValue,
+    json_parse_value,
+    json_value_type,
+    json_value_has,
+    json_value_field,
+    json_value_items,
+    json_value_text_or,
+    json_value_as_i64,
+    json_value_object_from,
+    json_value_serialize,
+    json_value_pretty
+}
+use std.scv.lifecycle.model.{Finding, SourceAnchor}
+use std.scv.lifecycle.review.{lifecycle_finding_create}
+use std.scv.lifecycle.store.{lifecycle_store_atom_valid}
+
+val SARIF_SCHEMA_2_1_0 = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/Schemata/sarif-schema-2.1.0.json"
+val SARIF_VERSION = "2.1.0"
+val SARIF_MAX_PAYLOAD_BYTES: i64 = 1048576
+val SARIF_MAX_RESULTS: i64 = 500
+
+struct SarifImportResult:
+    ok: bool
+    code: text
+    message: text
+    findings: [Finding]
+
+fn _sarif_safe_atom(value: text) -> text:
+    value.replace("|", "/").replace("\n", " ").replace("\r", " ").trim()
+
+fn _sarif_level_for_severity(severity: text) -> text:
+    val s = severity.to_lower().trim()
+    if s == "critical" or s == "high" or s == "error" or s == "p0":
+        return "error"
+    if s == "medium" or s == "warning" or s == "p1":
+        return "warning"
+    "note"
+
+fn _sarif_severity_for_level(level: text, prop_severity: text) -> text:
+    val prop = _sarif_safe_atom(prop_severity).to_lower()
+    if prop == "critical" or prop == "high" or prop == "medium" or prop == "low" or prop == "info":
+        return prop
+    val l = level.to_lower().trim()
+    if l == "error":
+        return "high"
+    if l == "warning":
+        return "medium"
+    if l == "none":
+        return "info"
+    "low"
+
+fn lifecycle_sarif_export(review_id: text, revision_id: text, tool_name: text, findings: [Finding]) -> text:
+    """Export lifecycle review findings into a bounded SARIF 2.1.0 JSON document."""
+    var results: [JsonValue] = []
+    var count = 0
+    for f in findings:
+        if count >= SARIF_MAX_RESULTS:
+            break
+        val line_num = if f.source_anchor.fallback_line > 0: f.source_anchor.fallback_line else: 1
+        val col_num = if f.source_anchor.fallback_column > 0: f.source_anchor.fallback_column else: 1
+        val region = json_value_object_from([
+            ("startLine", JsonValue.Int(line_num)),
+            ("startColumn", JsonValue.Int(col_num))
+        ])
+        val artifact = json_value_object_from([
+            ("uri", JsonValue.Str(f.source_anchor.path))
+        ])
+        val phys = json_value_object_from([
+            ("artifactLocation", artifact),
+            ("region", region)
+        ])
+        val location = json_value_object_from([
+            ("physicalLocation", phys)
+        ])
+        val partial_fps = json_value_object_from([
+            ("scv/finding/v1", JsonValue.Str(f.fingerprint))
+        ])
+        val props = json_value_object_from([
+            ("finding_id", JsonValue.Str(f.finding_id)),
+            ("review_id", JsonValue.Str(f.review_id)),
+            ("revision_id", JsonValue.Str(f.revision_id)),
+            ("producer_run_id", JsonValue.Str(f.producer_run_id)),
+            ("category", JsonValue.Str(f.category)),
+            ("severity", JsonValue.Str(f.severity)),
+            ("state", JsonValue.Str(f.state)),
+            ("confidence_evidence", JsonValue.Str(f.confidence_evidence)),
+            ("symbol_id", JsonValue.Str(f.source_anchor.symbol_id))
+        ])
+        val result_obj = json_value_object_from([
+            ("ruleId", JsonValue.Str(f.rule_id)),
+            ("level", JsonValue.Str(_sarif_level_for_severity(f.severity))),
+            ("message", json_value_object_from([("text", JsonValue.Str(f.message))])),
+            ("locations", JsonValue.Array([location])),
+            ("partialFingerprints", partial_fps),
+            ("properties", props)
+        ])
+        results.push(result_obj)
+        count = count + 1
+
+    val driver = json_value_object_from([
+        ("name", JsonValue.Str(if tool_name != "": tool_name else: "scv-review")),
+        ("version", JsonValue.Str("1.0.0"))
+    ])
+    val run_props = json_value_object_from([
+        ("review_id", JsonValue.Str(review_id)),
+        ("revision_id", JsonValue.Str(revision_id))
+    ])
+    val run_obj = json_value_object_from([
+        ("tool", json_value_object_from([("driver", driver)])),
+        ("results", JsonValue.Array(results)),
+        ("properties", run_props)
+    ])
+    val root = json_value_object_from([
+        ("$schema", JsonValue.Str(SARIF_SCHEMA_2_1_0)),
+        ("version", JsonValue.Str(SARIF_VERSION)),
+        ("runs", JsonValue.Array([run_obj]))
+    ])
+    json_value_pretty(root)
+
+fn lifecycle_sarif_import(payload: text, review_id: text, revision_id: text, producer_run_id: text) -> SarifImportResult:
+    """Import bounded SARIF 2.1.0 runs/results into typed lifecycle Finding values."""
+    if payload.trim() == "":
+        return SarifImportResult(ok: false, code: "SARIF_EMPTY", message: "SARIF payload is empty", findings: [])
+    if payload.byte_len() > SARIF_MAX_PAYLOAD_BYTES:
+        return SarifImportResult(ok: false, code: "SARIF_BOUND_EXCEEDED", message: "SARIF payload exceeds 1 MiB bound", findings: [])
+    if review_id.trim() == "" or revision_id.trim() == "":
+        return SarifImportResult(ok: false, code: "SARIF_CONTEXT_REQUIRED", message: "review_id and revision_id are required for SARIF import", findings: [])
+
+    val parsed = json_parse_value(payload)
+    if parsed.is_err():
+        return SarifImportResult(ok: false, code: "SARIF_INVALID_JSON", message: "invalid SARIF JSON", findings: [])
+    val root = parsed.unwrap()
+    if json_value_type(root) != "object":
+        return SarifImportResult(ok: false, code: "SARIF_INVALID_ROOT", message: "SARIF root must be a JSON object", findings: [])
+
+    val version = json_value_text_or(json_value_field(root, "version"), "")
+    if version != SARIF_VERSION:
+        return SarifImportResult(ok: false, code: "SARIF_UNSUPPORTED_VERSION", message: "SARIF version must be 2.1.0", findings: [])
+
+    if not json_value_has(root, "runs"):
+        return SarifImportResult(ok: false, code: "SARIF_RUNS_MISSING", message: "SARIF runs array is required", findings: [])
+    val runs_val = json_value_field(root, "runs")
+    if json_value_type(runs_val) != "array":
+        return SarifImportResult(ok: false, code: "SARIF_RUNS_INVALID", message: "SARIF runs must be an array", findings: [])
+
+    var findings: [Finding] = []
+    for run in json_value_items(runs_val):
+        if json_value_type(run) != "object":
+            return SarifImportResult(ok: false, code: "SARIF_RUN_INVALID", message: "SARIF run entry must be an object", findings: [])
+        val results_val = json_value_field(run, "results")
+        if json_value_has(run, "results") and json_value_type(results_val) != "array":
+            return SarifImportResult(ok: false, code: "SARIF_RESULTS_INVALID", message: "SARIF run results must be an array", findings: [])
+        val result_items = json_value_items(results_val)
+        if findings.len() + result_items.len() > SARIF_MAX_RESULTS:
+            return SarifImportResult(ok: false, code: "SARIF_BOUND_EXCEEDED", message: "SARIF results exceed 500-finding bound", findings: [])
+        for res in result_items:
+            if json_value_type(res) != "object":
+                return SarifImportResult(ok: false, code: "SARIF_RESULT_INVALID", message: "SARIF result entry must be an object", findings: [])
+            val raw_rule = _sarif_safe_atom(json_value_text_or(json_value_field(res, "ruleId"), ""))
+            val rule_id = if raw_rule != "": raw_rule else: "sarif-rule"
+            val msg = _sarif_safe_atom(json_value_text_or(json_value_field(json_value_field(res, "message"), "text"), ""))
+            if msg == "":
+                return SarifImportResult(ok: false, code: "SARIF_MESSAGE_MISSING", message: "SARIF result message.text is required", findings: [])
+            val props = json_value_field(res, "properties")
+            val level = json_value_text_or(json_value_field(res, "level"), "warning")
+            val severity = _sarif_severity_for_level(level, json_value_text_or(json_value_field(props, "severity"), ""))
+            val category = _sarif_safe_atom(json_value_text_or(json_value_field(props, "category"), "sarif"))
+            val state_raw = _sarif_safe_atom(json_value_text_or(json_value_field(props, "state"), "open"))
+            val state = if state_raw != "": state_raw else: "open"
+            val confidence = _sarif_safe_atom(json_value_text_or(json_value_field(props, "confidence_evidence"), "sarif-2.1.0"))
+            val symbol_id = _sarif_safe_atom(json_value_text_or(json_value_field(props, "symbol_id"), ""))
+
+            val locs = json_value_field(res, "locations")
+            val first_loc = json_value_items(locs)
+            var path = ""
+            var line: i64 = 1
+            var col: i64 = 1
+            if first_loc.len() > 0:
+                val phys = json_value_field(first_loc[0], "physicalLocation")
+                path = _sarif_safe_atom(json_value_text_or(json_value_field(json_value_field(phys, "artifactLocation"), "uri"), ""))
+                val region = json_value_field(phys, "region")
+                val parsed_line = json_value_as_i64(json_value_field(region, "startLine")) ?? 1
+                val parsed_col = json_value_as_i64(json_value_field(region, "startColumn")) ?? 1
+                line = if parsed_line > 0: parsed_line else: 1
+                col = if parsed_col > 0: parsed_col else: 1
+
+            val partial = json_value_field(res, "partialFingerprints")
+            val fp_raw = _sarif_safe_atom(json_value_text_or(json_value_field(partial, "scv/finding/v1"), ""))
+            val fp = if fp_raw != "": fp_raw else: sha256_text(rule_id + "|" + path + "|" + line.to_text() + "|" + msg)
+
+            val anchor = SourceAnchor(
+                path: path,
+                parser: "sarif",
+                symbol_id: symbol_id,
+                syntax_node_kind: "sarif_result",
+                syntax_node_fingerprint: fp,
+                surrounding_token_hash: "",
+                semantic_entity_id: "",
+                fallback_line: line,
+                fallback_column: col
+            )
+            var finding = lifecycle_finding_create(
+                _sarif_safe_atom(review_id),
+                _sarif_safe_atom(revision_id),
+                _sarif_safe_atom(producer_run_id),
+                rule_id,
+                if category != "": category else: "sarif",
+                severity,
+                anchor,
+                msg,
+                fp
+            )
+            val prop_id = _sarif_safe_atom(json_value_text_or(json_value_field(props, "finding_id"), ""))
+            if prop_id != "" and lifecycle_store_atom_valid(prop_id):
+                finding = Finding(
+                    finding_id: prop_id,
+                    review_id: finding.review_id,
+                    revision_id: finding.revision_id,
+                    producer_run_id: finding.producer_run_id,
+                    rule_id: finding.rule_id,
+                    category: finding.category,
+                    severity: finding.severity,
+                    confidence_evidence: confidence,
+                    source_anchor: finding.source_anchor,
+                    fingerprint: finding.fingerprint,
+                    message: finding.message,
+                    evidence_refs: [],
+                    state: state
+                )
+            findings.push(finding)
+
+    SarifImportResult(ok: true, code: "", message: "", findings: findings)
+
+export SarifImportResult, lifecycle_sarif_export, lifecycle_sarif_import

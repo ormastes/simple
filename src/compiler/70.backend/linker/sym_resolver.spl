@@ -6,7 +6,7 @@
 
 use compiler.backend.linker.elf_parser.{
     ElfObject, ElfSymbol, elf_symbol_binding, elf_symbol_type,
-    elf_defined_symbols, elf_undefined_symbols, elf_group_signature,
+    elf_defined_symbols, elf_undefined_symbols, elf_group_signature, elf_group_signatures,
     SHN_UNDEF, STB_LOCAL, STB_GLOBAL, STB_WEAK
 }
 
@@ -116,9 +116,16 @@ class SymResolveState:
     var errors: [text]
     var local_tables: [[SymEntry]]
     var grouped: {text: text}  # name -> COMDAT group signature of the winning definition
+    var allow_multiple_definitions: bool = false
 
     me add_object(obj: ElfObject, obj_idx: i64):
         var locals: [SymEntry] = []
+        var has_group_sections = false
+        for sec in obj.sections:
+            if (sec.sh_flags & 0x200) != 0:
+                has_group_sections = true
+                break
+        val group_sigs = if has_group_sections: elf_group_signatures(obj) else: {}
         for sym in obj.symbols:
             if sym.name == "":
                 continue
@@ -131,6 +138,12 @@ class SymResolveState:
 
             if not entry.is_defined:
                 continue
+
+            val sig = if has_group_sections and sym.st_shndx > 0 and sym.st_shndx < obj.sections.len() and
+                    (obj.sections[sym.st_shndx].sh_flags & 0x200) != 0 and group_sigs.has(sym.st_shndx):
+                group_sigs[sym.st_shndx]
+            else:
+                ""
 
             if self.defined.has(sym.name):
                 val existing = self.defined[sym.name]
@@ -145,17 +158,18 @@ class SymResolveState:
                     if is_weak(existing):
                         self.defined[sym.name] = entry
                 else if is_strong(existing) and is_strong(entry) and
-                        self.grouped.has(sym.name) and self.grouped[sym.name] == sym_group_sig(obj, sym):
+                        self.grouped.has(sym.name) and self.grouped[sym.name] == sig:
                     pass  # same COMDAT signature: first group's definition wins (ld.lld)
                 else if is_strong(existing) and is_strong(entry):
-                    self.errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
+                    if not self.allow_multiple_definitions:
+                        self.errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
                 else if is_strong(entry) and is_weak(existing):
                     self.defined[sym.name] = entry
-                    if sym_group_sig(obj, sym) != "": self.grouped[sym.name] = sym_group_sig(obj, sym)
+                    if sig != "": self.grouped[sym.name] = sig
                     else if self.grouped.has(sym.name): self.grouped.remove(sym.name)
             else:
                 self.defined[sym.name] = entry
-                if sym_group_sig(obj, sym) != "": self.grouped[sym.name] = sym_group_sig(obj, sym)
+                if sig != "": self.grouped[sym.name] = sig
 
         self.local_tables.push(locals)
 
@@ -177,7 +191,7 @@ fn sym_add_object(res: SymResolution, obj: ElfObject, obj_idx: i64) -> SymResolu
         val entry = sym_entry_from_elf(sym, obj_idx)
 
         if entry.binding == SymBinding.Local:
-            locals = locals.push(entry)
+            locals.push(entry)
             continue
 
         if not entry.is_defined:
@@ -196,13 +210,13 @@ fn sym_add_object(res: SymResolution, obj: ElfObject, obj_idx: i64) -> SymResolu
                 if is_weak(existing):
                     defined[sym.name] = entry
             else if is_strong(existing) and is_strong(entry):
-                errors = errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
+                errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
             else if is_strong(entry) and is_weak(existing):
                 defined[sym.name] = entry
         else:
             defined[sym.name] = entry
 
-    local_tables = local_tables.push(locals)
+    local_tables.push(locals)
 
     SymResolution(
         defined: defined,
@@ -216,14 +230,15 @@ fn sym_collect_undefined(res: SymResolution, objects: [ElfObject]) -> SymResolut
     var seen: {text: bool} = {}
 
     for obj in objects:
-        val undefs = elf_undefined_symbols(obj)
-        for sym in undefs:
+        for sym in obj.symbols:
+            if sym.st_shndx != SHN_UNDEF:
+                continue
             if sym.name == "":
                 continue
             if sym.name == "_GLOBAL_OFFSET_TABLE_":
                 continue
             if not res.defined.has(sym.name) and not seen.has(sym.name):
-                undef = undef.push(sym.name)
+                undef.push(sym.name)
                 seen[sym.name] = true
 
     SymResolution(
@@ -235,7 +250,12 @@ fn sym_collect_undefined(res: SymResolution, objects: [ElfObject]) -> SymResolut
 
 # reason: positional linker sym_resolver API
 fn sym_resolve_objects(objects: [ElfObject]) -> SymResolution:
-    var state = SymResolveState(defined: {}, errors: [], local_tables: [], grouped: {})
+    sym_resolve_objects_with_policy(objects, false)
+
+# reason: positional linker sym_resolver API
+fn sym_resolve_objects_with_policy(objects: [ElfObject], allow_multiple_definitions: bool) -> SymResolution:
+    var state = SymResolveState(defined: {}, errors: [], local_tables: [], grouped: {},
+        allow_multiple_definitions: allow_multiple_definitions)
     var idx: i64 = 0
     for obj in objects:
         state.add_object(obj, idx)
@@ -252,7 +272,7 @@ fn sym_is_resolved(res: SymResolution) -> bool:
     res.undefined.len() == 0 and res.errors.len() == 0
 
 fn sym_defined_count(res: SymResolution) -> i64:
-    res.defined.keys().len()
+    res.defined.len()
 
 fn sym_undefined_count(res: SymResolution) -> i64:
     res.undefined.len()
@@ -274,7 +294,7 @@ fn sym_local_count(res: SymResolution, obj_idx: i64) -> i64:
 
 export SymBinding, SymEntry, SymResolution
 export sym_resolution_new, sym_add_object, sym_collect_undefined
-export sym_resolve_objects, sym_get, sym_is_resolved
+export sym_resolve_objects, sym_resolve_objects_with_policy, sym_get, sym_is_resolved
 export sym_defined_count, sym_undefined_count, sym_error_count
 export sym_has_symbol, sym_local_count
 export elf_binding_to_sym, sym_entry_from_elf, is_strong, is_weak

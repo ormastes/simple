@@ -1,0 +1,166 @@
+# Interpreter Backend - comparison, equality, and unary operator helpers
+#
+# Split from interpreter.spl to keep source 11 within Stage3/Stage4 surface bounds.
+
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_int_to_f64}
+
+impl InterpreterBackendImpl:
+    # Helper functions for comparison operators
+    fn eval_gt(left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
+        match left:
+            case Value.Int(l):
+                match right:
+                    case Value.Int(r):
+                        Ok(Value.Bool(l > r))
+                    case Value.Float(r):
+                        Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) > r))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >", Some(span)))
+            case Value.Float(l):
+                match right:
+                    case Value.Float(r):
+                        Ok(Value.Bool(l > r))
+                    case Value.Int(r):
+                        Ok(Value.Bool(l > interp_int_to_f64(r, right_unsigned)))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >", Some(span)))
+            case Value.String(l):
+                match right:
+                    case Value.String(r):
+                        Ok(Value.Bool(l > r))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >", Some(span)))
+            case _:
+                Err(BackendError.type_error("invalid operands for >", Some(span)))
+
+    fn eval_gteq(left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
+        match left:
+            case Value.Int(l):
+                match right:
+                    case Value.Int(r):
+                        Ok(Value.Bool(l >= r))
+                    case Value.Float(r):
+                        Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) >= r))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
+            case Value.Float(l):
+                match right:
+                    case Value.Float(r):
+                        Ok(Value.Bool(l >= r))
+                    case Value.Int(r):
+                        Ok(Value.Bool(l >= interp_int_to_f64(r, right_unsigned)))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
+            case Value.String(l):
+                match right:
+                    case Value.String(r):
+                        Ok(Value.Bool(l >= r))
+                    case _:
+                        Err(BackendError.type_error("invalid operands for >=", Some(span)))
+            case _:
+                Err(BackendError.type_error("invalid operands for >=", Some(span)))
+
+    fn eval_unaryop(op: HirUnaryOp, operand: Value, span: Span) -> Result<Value, BackendError>:
+        val op_t: HirUnaryOp = op
+        match op_t:
+            case HirUnaryOp.Neg:
+                match operand:
+                    case Value.Int(i): Ok(Value.Int(-i))
+                    case Value.Float(f): Ok(Value.Float(-f))
+                    case _: Err(BackendError.type_error("invalid operand for -", Some(span)))
+
+            case HirUnaryOp.Not:
+                Ok(Value.Bool(not operand.is_truthy()))
+
+            case HirUnaryOp.BitNot:
+                match operand:
+                    case Value.Int(i): Ok(Value.Int(~i))
+                    case _: Err(BackendError.type_error("invalid operand for ~", Some(span)))
+
+            case HirUnaryOp.Deref:
+                match operand:
+                    case Value.Ref(inner, _): Ok(inner)
+                    case _: Err(BackendError.type_error("cannot dereference non-reference value", Some(span)))
+
+            case HirUnaryOp.Transpose:
+                Err(BackendError.not_implemented("transpose (') not implemented"))
+
+            case _:
+                Err(BackendError.not_implemented("unary operator not implemented"))
+
+    fn values_equal(left: Value, right: Value) -> bool:
+        match left:
+            case Value.Nil:
+                match right:
+                    case Value.Nil: true
+                    case _: false
+            case Value.Bool(l):
+                match right:
+                    case Value.Bool(r): l == r
+                    case _: false
+            case Value.Int(l):
+                match right:
+                    case Value.Int(r): l == r
+                    case _: false
+            case Value.Float(l):
+                match right:
+                    case Value.Float(r): l == r
+                    case _: false
+            case Value.String(l):
+                match right:
+                    case Value.String(r): l == r
+                    case _: false
+            case Value.Enum(lt, lv, lp):
+                val lt_t: text = lt
+                val lv_t: text = lv
+                val lp_t: EnumPayloadValue? = lp
+                match right:
+                    case Value.Enum(rt, rv, rp):
+                        val rt_t: text = rt
+                        val rv_t: text = rv
+                        val rp_t: EnumPayloadValue? = rp
+                        lt_t == rt_t and lv_t == rv_t and self.enum_payloads_equal(lp_t, rp_t)
+                    case _: false
+            case Value.Array(la):
+                match right:
+                    case Value.Array(ra):
+                        self.value_lists_equal(la, ra)
+                    case _: false
+            case Value.Tuple(lt):
+                match right:
+                    case Value.Tuple(rt):
+                        self.value_lists_equal(lt, rt)
+                    case _: false
+            case _:
+                false
+
+    fn value_lists_equal(lvals: [Value], rvals: [Value]) -> bool:
+        """Element-wise equality for Value lists (Array, Tuple, Enum tuple payloads)."""
+        if lvals.len() != rvals.len():
+            return false
+        var i = 0
+        while i < lvals.len():
+            if not self.values_equal(lvals[i], rvals[i]):
+                return false
+            i = i + 1
+        true
+
+    fn enum_payloads_equal(lp: EnumPayloadValue?, rp: EnumPayloadValue?) -> bool:
+        """Unit variants have no payload; tuple payloads compare element-wise."""
+        if not lp.? and not rp.?:
+            return true
+        if not lp.? or not rp.?:
+            return false
+        match lp.unwrap():
+            case EnumPayloadValue.Tuple(lvals):
+                val lvs: [Value] = lvals
+                match rp.unwrap():
+                    case EnumPayloadValue.Tuple(rvals):
+                        val rvs: [Value] = rvals
+                        self.value_lists_equal(lvs, rvs)
+                    case _: false
+            case _: false

@@ -20,5 +20,13 @@ int main(void)
     memset(slot, 0, sizeof(slot));
     memcpy(slot, "SIMPLEOS_QEMU_NONCE=bad!\n", 26U);
     assert(x86_64_nonce_slot_line_length(slot, sizeof(slot)) == 0);
+
+    const char *cline = "SOSIX_COLLECTOR_RUN_NONCE=collector-fixture-1\n";
+    memset(slot, 0, sizeof(slot));
+    memcpy(slot, cline, strlen(cline));
+    assert(x86_64_collector_nonce_slot_line_length(slot, sizeof(slot)) == strlen(cline));
+    assert(x86_64_nonce_slot_line_length(slot, sizeof(slot)) == 0);
+    slot[strlen(cline) + 2U] = 'Y';
+    assert(x86_64_collector_nonce_slot_line_length(slot, sizeof(slot)) == 0);
     return 0;
 }

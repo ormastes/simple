@@ -1,0 +1,105 @@
+# PERF-IO-001: synchronous file / process / network call inside a loop
+#
+# WHAT IT FLAGS: a call to one of the blocking stdlib I/O entry points listed
+# in `blocking_io_call_names` (std.nogc_sync_mut.io file and directory ops,
+# process and shell runners, plain HTTP/TCP helpers, and the raw `rt_file_*`,
+# `rt_dir_*`, `rt_process_*` externs) on a line inside a `for` / `while` body,
+# or in a `while` condition (re-evaluated every iteration).
+# Each iteration then waits on the operating system; a loop over n items pays
+# n system-call round trips (a process spawn is milliseconds each).
+#
+# WHAT IT DOES NOT FLAG:
+#   * the same call outside any loop, or in a `for` header (evaluated once);
+#   * a call to a longer name that merely ends with a listed name
+#     (`my_file_read(` is not `file_read(`), or a listed name used without a
+#     call;
+#   * text inside string literals and comments;
+#   * pure path helpers (`path_join`, `file_name`, ...), which are not listed.
+#
+# THE FIX: hoist the I/O out of the loop: read once and index the content,
+# build the whole output and write once, cache per-path results, or batch the
+# commands into one process. When the loop must touch many files, move it to
+# an async / actor path so the waits overlap.
+#
+# UNRESOLVED (source pattern): the callee is matched by NAME only, so a local
+# function shadowing a listed name is reported; whether the call reaches the
+# OS or a cache, and whether the trip count is small enough not to matter, are
+# not known.
+#
+# Severity: warning (owner decision 2026-11-28). One pass over the lines;
+# the loop stack resets at every function header.
+
+use compiler.semantics.lint.perf_loop_lines.{
+    PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
+    perf_line_is_fn_header, perf_line_opens_loop, perf_pop_closed_loops,
+    perf_call_sites, perf_find, perf_name_starts_at, perf_ident_end
+}
+
+# Exact blocking entry points. A short, named list: a perf lint that cries
+# wolf gets disabled, so add a name only when it really blocks on the OS.
+pub fn blocking_io_call_names() -> [text]:
+    [
+        "file_read", "file_read_text", "file_read_bytes", "file_read_lines",
+        "file_write", "file_write_bytes", "file_atomic_write", "file_append",
+        "file_exists", "file_stat", "file_size", "file_remove", "file_copy",
+        "file_rename", "file_modified_time", "file_hash_sha256", "file_lock",
+        "dir_list", "dir_create", "dir_exists", "dir_walk", "dir_remove",
+        "process_run", "process_spawn", "process_output", "shell",
+        "shell_output", "http_get", "http_post", "http_request", "tcp_connect"
+    ]
+
+# Raw-extern families: any call whose name starts with one of these.
+pub fn blocking_io_extern_prefixes() -> [text]:
+    ["rt_file_", "rt_dir_", "rt_process_"]
+
+# First blocking call name on the line, or "".
+fn blocking_io_call_on(code: text) -> text:
+    for name in blocking_io_call_names():
+        if perf_call_sites(code, name).len() > 0:
+            return name
+    for prefix in blocking_io_extern_prefixes():
+        var at = perf_find(code, prefix, 0)
+        while at >= 0:
+            if perf_name_starts_at(code, at):
+                val end = perf_ident_end(code, at + prefix.byte_len())
+                if end < code.byte_len() and code.byte_at(end) == 40:
+                    return code.substring(at, end)
+            at = perf_find(code, prefix, at + 1)
+    ""
+
+fn blocking_io_finding(name: text, line_num: i64) -> PerfLineFinding:
+    PerfLineFinding(
+        "PERF-IO-001",
+        "blocking I/O call `{name}(` inside a loop body: every iteration waits on the operating system (source pattern; callee matched by name, OS reach, caching and trip count unresolved)",
+        "hoist the I/O out of the loop: read once and index the content, build the output and write once, cache per-path results, or batch the commands; for many independent files use an async/actor path",
+        line_num)
+
+pub fn check_blocking_io_in_loop(source: text, file_path: text) -> [PerfLineFinding]:
+    """Report PERF-IO-001 for a listed blocking call inside a loop body."""
+    val _ = file_path
+    var findings: [PerfLineFinding] = []
+    var loop_indents: [i64] = []
+    for cl in perf_line_snapshot(source).lines:
+        val code = perf_line_code(cl.raw)
+        if code.trim() == "":
+            continue
+        if perf_line_is_fn_header(code):
+            loop_indents = []
+            continue
+        val indent = perf_line_indent(cl.raw)
+        loop_indents = perf_pop_closed_loops(loop_indents, indent)
+        if perf_line_opens_loop(code):
+            # A `while` condition is re-evaluated every iteration; a `for`
+            # header's iterable is evaluated once.
+            if code.trim().starts_with("while "):
+                val cond_name = blocking_io_call_on(code)
+                if cond_name != "":
+                    findings.push(blocking_io_finding(cond_name, cl.line_num))
+            loop_indents.push(indent)
+            continue
+        if loop_indents.len() == 0:
+            continue
+        val name = blocking_io_call_on(code)
+        if name != "":
+            findings.push(blocking_io_finding(name, cl.line_num))
+    findings

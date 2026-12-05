@@ -197,3 +197,22 @@ pattern from the 2026-08-18 body is gone in current source.
 Disposition unchanged: OPEN for the Linux-seed re-probe
 (`timeout 1800 bin/simple test test/fixtures/_accept_run --unstable`,
 watch the post-summary DB/report phase and the +693 s residual spin).
+
+
+## 2026-11-29 p3we lane — inconclusive on Windows
+
+`simple-local-20261127l.exe test test/fixtures/_accept_run --unstable`: pass_a/pass_b PASS, crash
+fixture produced `.crashed`; run was still inside timeout_spec (no summary) at ~10 min, so the
+post-summary phase was not reached. Linux re-probe still required. Status unchanged: open.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: `open` -> **`fix-implemented-verification-pending`**.
+- Verified structural fixes landed in tree:
+  - `src/app/test_runner_new/test_runner_main.spl:114, 1613` (`record_test_run_via_db_lane`) delegates DB update + `generate_test_result_md` to bounded child `src/app/test_runner_new/test_db_lane_main.spl` before `print_summary`.
+  - `src/lib/nogc_sync_mut/database/test_extended/database.spl` and `factory.spl` now implement `ensure_indexes()` (`_file_index`, `_suite_index`, `_test_index`, `_runs_by_test`).
+- Measured on Linux:
+  - `bin/simple test test/fixtures/_accept_run --unstable --timeout 15` exited cleanly on its own in `26.332s` with `EXIT=124` (no post-summary hang).
+  - Direct benchmark of `load_test_database_extended` + `update_test_result` + `cleanup_stale_runs` + `save` + `generate_test_result_md` on an unsealed `/tmp` copy of `doc/08_tracking/test/test_db.sdn` (1345 tests, 4900+ lines) completed in `load_ms=172`, `update_save_ms=64`, `gen_ms=587` (<1s total).
+- Remaining verification gap: in this checkout `doc/08_tracking/test/test_db.sdn` has no `.csm` sidecar while `config/check/sdn_seal_policy.sdn` lists `doc/08_tracking/test/test_db.sdn, xxh3`, so `test_db_lane_main.spl` fails closed at load (`Warning: Could not load test database`). Kept `fix-implemented-verification-pending` until an end-to-end sealed `test_db.sdn` run is verified.

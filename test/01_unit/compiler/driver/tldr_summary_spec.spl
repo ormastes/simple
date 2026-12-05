@@ -156,18 +156,56 @@ describe "TLDR interface summary":
                 has_after_decl = true
         expect(has_after_decl).to_equal(true)
 
-    it "preserves declarations after indented function-body triple-quoted strings closed at column 0":
+    it "preserves declarations after indented function-body triple-quoted strings closed at column 0 without poisoning":
         val src = "fn helper_tpl() -> text:\n    val s = \"\"\"\nline1\n\"\"\"\n    s\n\npub fn after2() -> i64:\n    2\n"
         val start = tldr_summary_fallback_count_v1()
         val e = tldr_summary_entries_v1("pkg.body_tpl", src)
-        expect(tldr_summary_fallback_count_v1() - start).to_equal(1)
-        expect(e.contains("fallback|multiline-string")).to_equal(true)
+        expect(tldr_summary_fallback_count_v1() - start).to_equal(0)
+        expect(e.contains("fallback|multiline-string")).to_equal(false)
         expect(e.contains("export|after2")).to_equal(true)
         var has_after2_decl = false
         for x in e:
             if x.starts_with("decl|fn after2 "):
                 has_after2_decl = true
         expect(has_after2_decl).to_equal(true)
+
+    it "allows cleanly closed indented triple-quoted docstrings inside fn, struct, and impl bodies":
+        val src = "pub struct Attr:\n    \"\"\"\n    Struct docstring.\n    \"\"\"\n    name: text\n\nimpl Attr:\n    fn label(self) -> text:\n        \"\"\"\n        Method docstring.\n        \"\"\"\n        self.name\n\npub fn make_attr(n: text) -> Attr:\n    \"\"\"\n    Function docstring.\n    \"\"\"\n    Attr(name: n)\n"
+        val start = tldr_summary_fallback_count_v1()
+        val e = tldr_summary_entries_v1("pkg.doc_bodies", src)
+        expect(tldr_summary_fallback_count_v1() - start).to_equal(0)
+        expect(count_prefix(e, "fallback|")).to_equal(0)
+        expect(e.contains("export|Attr")).to_equal(true)
+        expect(e.contains("export|make_attr")).to_equal(true)
+        expect(count_prefix(e, "impl|")).to_equal(1)
+
+    it "records multiline-string fallback for unclosed body triple-quoted strings and column-0 section breaks":
+        val unclosed = "pub fn broken() -> text:\n    val s = \"\"\"\n    unclosed at eof\n"
+        val start1 = tldr_summary_fallback_count_v1()
+        val e1 = tldr_summary_entries_v1("pkg.unclosed_body", unclosed)
+        expect(tldr_summary_fallback_count_v1() - start1).to_equal(1)
+        expect(e1.contains("fallback|multiline-string")).to_equal(true)
+
+        val sec_break = "val CFG: text =\n    \"\"\"\ncol0_breaks_section\n\"\"\"\n\npub fn after_sec() -> i64:\n    1\n"
+        val start2 = tldr_summary_fallback_count_v1()
+        val e2 = tldr_summary_entries_v1("pkg.sec_break", sec_break)
+        expect(tldr_summary_fallback_count_v1() - start2).to_equal(1)
+        expect(e2.contains("fallback|multiline-string")).to_equal(true)
+        expect(e2.contains("export|after_sec")).to_equal(true)
+
+    it "summarizes module_tldr_registration impl shape with multi-line use and multi-line me headers without fallback":
+        val src = "use compiler.hir.archive.tldr_function_header_v1.{TldrFunctionHeaderAuthorityV1,\n    tldr_function_header_admit_v1}\nuse compiler.frontend.parser_types.{ParserImport}\n\nimpl HirLowering:\n    me resolve_tldr_import_v1(importer_name: text, imported: ParserImport) -> bool:\n        false\n\n    me register_tldr_imported_function_v1(payload: text,\n            authority: TldrFunctionHeaderAuthorityV1,\n            local_name: text) -> Result<i64, text>:\n        Ok(0)\n\n    me register_admitted_tldr_function_v1(signatures: [text],\n            authority: TldrFunctionHeaderAuthorityV1,\n            local_name: text) -> Result<i64, text>:\n        Ok(0)\n"
+        val start = tldr_summary_fallback_count_v1()
+        val e = tldr_summary_entries_v1("compiler.hir.hir_lowering._Items.module_tldr_registration", src)
+        expect(tldr_summary_fallback_count_v1() - start).to_equal(0)
+        expect(count_prefix(e, "fallback|")).to_equal(0)
+        var impl_row = ""
+        for x in e:
+            if x.starts_with("impl|"):
+                impl_row = x
+        expect(impl_row.contains("me resolve_tldr_import_v1(importer_name: text, imported: ParserImport) -> bool:")).to_equal(true)
+        expect(impl_row.contains("local_name: text) -> Result<i64, text>:")).to_equal(true)
+        expect(impl_row.contains("Ok(0)")).to_equal(false)
 
     it "records unclosed-docstring fallback when EOF is reached inside top-level docstring":
         val src = "\"\"\"\nUnclosed module docstring\npub fn hidden_by_unclosed() -> i64:\n    1\n"
@@ -223,3 +261,21 @@ describe "TLDR interface summary":
             if x.starts_with("decl|fn after_sq_hash "):
                 has_after_sq_hash_decl = true
         expect(has_after_sq_hash_decl).to_equal(true)
+
+    # A summary whose rendered body carries non-ASCII text used to fail its own
+    # parse (char-count records, byte-offset slicing): ensure never read it back
+    # fresh, so every unit child re-produced it and fell back to parsing the
+    # module source (bug compiler_cli_build_row_repeated_full_unit_passes_2026-11-28).
+    it "reads back a published summary whose body carries non-ASCII text":
+        val root = root_of("utf8")
+        val src = "pub struct Point:\n    x: i64  # café — π ≥ 0\n\npub fn arrow(s: text = \"→\") -> i64:\n    0\n"
+        val produced = tldr_summary_produce_v1("pkg.utf8", src)
+        expect(tldr_summary_parse_v1(produced).is_some()).to_equal(true)
+        val first = tldr_summary_ensure_v1(root, "pkg.utf8", src)
+        expect(first.is_some()).to_equal(true)
+        expect(read_tldr(root, "pkg.utf8").is_some()).to_equal(true)
+        val start = tldr_summary_fallback_count_v1()
+        val again = tldr_summary_ensure_v1(root, "pkg.utf8", src)
+        expect(again.is_some()).to_equal(true)
+        expect(again.unwrap().contains("layout|pub struct Point:\n    x: i64  # café — π ≥ 0")).to_equal(true)
+        expect(tldr_summary_fallback_count_v1() - start).to_equal(0)

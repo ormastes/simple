@@ -105,10 +105,11 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
         var k = 0
         while k < pids.len():
             if codes[k] == -2:
+                val expired_now = deadline > 0 and time_now_monotonic_ms() >= deadline
                 # Sign-restore: a zero-extended -2 ("still running") must not
                 # be recorded as an exit status for a live child.
-                val code = if expired: -2 else: shard_exit_code_sign_restored_v1(process_wait(pids[k], per_child_wait))
-                if code != -2 or expired:
+                val code = if expired_now: -2 else: shard_exit_code_sign_restored_v1(process_wait(pids[k], per_child_wait))
+                if code != -2 or expired_now:
                     codes[k] = code
                     pending = pending - 1
                     reaped_in_round = true
@@ -122,7 +123,17 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
             idle_rounds = idle_rounds + 1
     var failed: [i64] = []
     var unconfirmed: [i64] = []
+    var kill_sent: [bool] = []
     var k = 0
+    while k < pids.len():
+        val pid = pids[k]
+        val code = codes[k]
+        if code != 0 and pid > 0 and code == -2:
+            kill_sent = kill_sent.push(process_kill(pid))
+        else:
+            kill_sent = kill_sent.push(false)
+        k = k + 1
+    k = 0
     while k < pids.len():
         val i = indices[k]
         val pid = pids[k]
@@ -138,7 +149,7 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
             # keeps writing claims into a queue the caller is about to reclaim
             # and remove. Kill, confirm, and report an unconfirmed death.
             if pid > 0 and code == -2:
-                val killed = process_kill(pid)
+                val killed = kill_sent[k]
                 val stopped = shard_worker_confirm_kill_v1(pid, killed)
                 if not stopped:
                     unconfirmed = unconfirmed.push(i)
@@ -208,22 +219,21 @@ pub fn shard_child_wait_bounded_v1(label: text, pid: i64, timeout_ms: i64) -> i6
     eprint("[{label}] pid={pid} exceeded timeout_ms={timeout_ms}; kill={killed} stopped={stopped}")
     NATIVE_FILE_WORKER_TIMEOUT_CODE_V1
 
-# Is a reaped pool worker really stopped? `code` is the pool's wait result
-# (-2 still running, -1 wait error), `running` the liveness probe after it.
+# A terminal wait proves that the worker stopped. Windows can consume the
+# identifier even on a wait error (-1), so only a timeout (-2) allows a retry
+# or a kill using the same identifier.
 # Plain statements on purpose: the seed native codegen evaluated the inline
 # `if ..: s else: pid <= 0 or (code != -2 and code != -1 and not running)`
 # form to false for a worker that exited 0 and was gone (ladder run
 # 45916738302 rung 2, every hello build BLOCKED "worker could not be reaped").
-# @workaround bug=seed_native_inline_if_else_or_chain_false_2026-11-27
-# reason: process pid, wait exit code and liveness flag are OS process primitives
+# reason: process pid and wait exit code are OS process primitives
+# @workaround bug=seed_native_inline_if_else_or_chain_false_2026-11-27 reason=ROOT-FIXED+SEED-GATED: C bool rt_process_is_running import ABI fixed (f63e2e35906d + PR #12278 / d4f41864e4a); keep statement form until redeployed Linux seed passes ladder rung 2 natively
 @allow(primitive_api)
-pub fn shard_worker_reaped_stopped_v1(pid: i64, code: i64, running: bool) -> bool:
+pub fn shard_worker_reaped_stopped_v1(pid: i64, code: i64) -> bool:
     if pid <= 0:
         return true
     if code == -2:
         return false
     if code == -1:
-        return false
-    if running:
         return false
     true

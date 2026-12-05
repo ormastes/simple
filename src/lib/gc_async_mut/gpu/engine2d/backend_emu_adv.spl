@@ -15,6 +15,7 @@ use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
 use std.gpu.engine2d.color.{color_r, color_g, color_b, color_a, rgba}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
 use std.gpu.engine2d.backend_emu_math.{_emu_min, _emu_max, _emu_overlay_ch, _emu_blend_over}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
 
 # ============================================================================
 # Scaled Image — Nearest-neighbor resample
@@ -30,16 +31,37 @@ fn _emu_scale_image_pixels(dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixel
         (dst_h.to_i64() - 1) * src_h.to_i64() > 2147483647):
         return []
     var result: [u32] = [0u32; dst_count]
+    # Nearest-neighbour column map, built once per call: the same
+    # `dx * src_w / dst_w` expression the per-pixel loop evaluated for every
+    # pixel, so every source index is unchanged. Removes one i64 division per
+    # destination pixel on the interpreter lane
+    # (doc/08_tracking/bug/engine2d_interp_cold_glyph_and_image_scale_cost_2026-11-13.md).
+    var col_map: [i64] = [0; dst_w.to_i64()]
+    var dx: i32 = 0
+    while dx < dst_w:  # cpu-lane-loop-ok: one map entry per destination column
+        col_map[dx] = dx.to_i64() * src_w.to_i64() / dst_w.to_i64()
+        dx = dx + 1
+    var prev_sy: i64 = -1
     var dy: i32 = 0
     while dy < dst_h:
         val sy = dy.to_i64() * src_h.to_i64() / dst_h.to_i64()
-        var dx: i32 = 0
-        while dx < dst_w:
-            val sx = dx.to_i64() * src_w.to_i64() / dst_w.to_i64()
-            val dst_index = dy.to_i64() * dst_w.to_i64() + dx.to_i64()
-            val src_index = sy * src_w.to_i64() + sx
-            result[dst_index] = pixels[src_index]
-            dx = dx + 1
+        val dst_row = dy.to_i64() * dst_w.to_i64()
+        if sy == prev_sy:
+            # Consecutive destination rows sharing one source row copy the
+            # previous result row instead of re-mapping every pixel; the copied
+            # values are exactly what the per-pixel expression produced for
+            # this `sy` (the same row, the same column map).
+            var cx: i32 = 0
+            while cx < dst_w:  # cpu-lane-loop-ok: row copy for a repeated source row; one element per destination column
+                result[dst_row + cx.to_i64()] = result[dst_row - dst_w.to_i64() + cx.to_i64()]
+                cx = cx + 1
+        else:
+            val src_row = sy * src_w.to_i64()
+            var mx: i32 = 0
+            while mx < dst_w:  # cpu-lane-loop-ok: one mapped pixel per destination column
+                result[dst_row + mx.to_i64()] = pixels[src_row + col_map[mx]]
+                mx = mx + 1
+            prev_sy = sy
         dy = dy + 1
     result
 
@@ -110,6 +132,15 @@ fn emu_draw_image_blend(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32,
             px = px + 1
         py = py + 1
     core.draw_image(x, y, w, h, result)
+    if use_region:
+        # Sole holders, software core only (`use_region` is set on no other
+        # route): `read_pixels_region_raw` builds a fresh `region`, `result`
+        # is this call's own array, and SoftwareBackend.draw_image only reads
+        # it. Without this the seed JIT kept both per blended text run
+        # (2 x run bitmap; ~40 MB per 1920x1080 IDE frame).
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(result)
+            heap_release_sole_u32_array(region)
 
 # ============================================================================
 # Box Blur — SEPARABLE sliding-window box blur over a framebuffer region.
@@ -247,11 +278,6 @@ fn emu_draw_blur_rect(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, r
 # A blur of an AXIS-ALIGNED rect is exactly separable, so the 2D coverage is
 # the outer product of the x and y profiles. That is why no 2D mask is ever
 # materialized: the cost is O(w + h) profile work plus one composite band.
-# One axis of the shadow coverage (0..255): the step [offset, offset + span) over n
-# samples, blurred with sigma = blur_r / 2 by Chrome 159's Skia kernel (the
-# raster painter shares it).
-fn _emu_shadow_profile(n: i32, offset: i32, span: i32, blur_r: i32) -> [i32]:
-    engine2d_blur_step_profile(offset, offset + span, 0, n, blur_r * 500)
 
 # Standard CSS drop shadow: rasterize the shadow rect as an ALPHA COVERAGE
 # field, blur that coverage, then composite the shadow colour through it.
@@ -389,6 +415,10 @@ fn _emu_shadow_band(mut core: RenderBackend, bx: i32, by: i32, bw: i32, bh: i32,
     val e0 = i0 - nz0
     val e1 = i1 - nz0
     val col_off = bx + nz0 - px0
+    if not heap_arrays_owned_by_value():
+        _emu_shadow_band_in_place(core, bx + nz0, by + r0, cw, rh,
+            prof_x, col_off, prof_y, by + r0 - py0, sr, sg, sb, shadow_a)
+        return
     # `src` is only ever read and `outp` only ever written: the interpreter
     # re-decodes an array's whole backing store when a slice/min/max read
     # follows a write to it, so mixing both on one array costs O(region) per
@@ -486,6 +516,51 @@ fn _emu_shadow_band(mut core: RenderBackend, bx: i32, by: i32, bw: i32, bh: i32,
             outp.write_span(line, row_base as i64, 0, cw as i64)
         row = row + 1
     core.draw_image(bx + nz0, by + r0, cw, rh, outp)
+
+fn _emu_shadow_band_in_place(mut core: RenderBackend, ox: i32, oy: i32, cw: i32, rh: i32, prof_x: [i32], col_off: i32, prof_y: [i32], row_off: i32, sr: i32, sg: i32, sb: i32, shadow_a: i32):
+    """Compiled-lane `_emu_shadow_band`: the same pixels, no per-row arrays.
+
+    Every shadow pixel becomes `_emu_shadow_px` at coverage
+    ((prof_x * cov_y + 127) / 255 * shadow_a + 127) / 255 and stays as it was
+    where that is 0; across the interior (prof_x == 255) this is the row's
+    `icov`. The row route reaches the same pixels by slicing each row,
+    comparing slices with fill literals and memoising edge segments, which
+    the interpreter needs (a pixel loop costs ~0.33 us there) but which the
+    seed JIT never frees: 21 MB per 800x600 glass-panel shadow. Here the
+    region is filtered in place in one pass.
+    """
+    val outp: [u32] = core.read_pixels_region_raw(ox, oy, cw, rh)
+    if outp.len() != (cw as i64) * (rh as i64):
+        # No readable region (e.g. device completion unknown): draw nothing,
+        # and release nothing this call did not get.
+        return
+    var memo_dst: [i64] = [-1; 256]
+    var memo_out: [u32] = [0u32; 256]
+    var row = 0
+    while row < rh:  # cpu-lane-loop-ok: compiled lane only; one pass over the shadow band
+        val cov_y = prof_y[row_off + row]
+        if cov_y > 0:
+            val base = row * cw
+            var c = 0
+            while c < cw:  # cpu-lane-loop-ok: compiled lane only; per-pixel coverage, no allocation
+                val cov = ((prof_x[c + col_off] * cov_y + 127) / 255 * shadow_a + 127) / 255
+                if cov > 0:
+                    val d = outp[base + c]
+                    if memo_dst[cov] != (d as i64):
+                        memo_dst[cov] = d as i64
+                        memo_out[cov] = _emu_shadow_px(sr, sg, sb, cov, d)
+                    outp[base + c] = memo_out[cov]
+                c = c + 1
+        row = row + 1
+    core.draw_image(ox, oy, cw, rh, outp)
+    # Sole holders. `read_pixels_region_raw` returns a fresh region on every
+    # route that reaches here (SoftwareBackend builds `region`, CpuBackend
+    # forwards to it, the RenderBackend default builds `cropped`), and each
+    # `draw_image` (software span copy, baremetal span blend, virtio pixel
+    # loop) only reads it. `memo_out` is this call's own table.
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(outp)
+        heap_release_sole_u32_array(memo_out)
 
 # ============================================================================
 # Affine Transform Image — Per-pixel inverse transform sample

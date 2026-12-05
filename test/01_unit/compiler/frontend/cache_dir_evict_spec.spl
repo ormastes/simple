@@ -30,6 +30,7 @@ and the memo latch keeps the scope empty after a late publish.
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
 use std.io.{file_exists}
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
 use std.nogc_sync_mut.io_runtime.{
     dir_create_all,
     env_set,
@@ -88,10 +89,22 @@ describe("cache dir default + eviction", fn():
 
     it("defaults the cap to 512 MiB and honours SIMPLE_CACHE_MAX_BYTES", fn():
         val _c = env_set("SIMPLE_CACHE_MAX_BYTES", "")
-        assert_equal(CACHE_DEFAULT_MAX_BYTES, 536870912, "default constant is 512 MiB")
-        assert_equal(cache_dir_max_bytes(), CACHE_DEFAULT_MAX_BYTES, "default cap is 512 MiB")
+        assert_equal(CACHE_DEFAULT_MAX_BYTES, 2147483648, "default constant is 2 GiB")
+        assert_equal(cache_dir_max_bytes(), CACHE_DEFAULT_MAX_BYTES, "default cap is 2 GiB")
         val _s = env_set("SIMPLE_CACHE_MAX_BYTES", "12345")
         assert_equal(cache_dir_max_bytes(), 12345, "env override wins")
+        val _s0 = env_set("SIMPLE_CACHE_MAX_BYTES", "0")
+        assert_equal(cache_dir_max_bytes(), 0, "zero disables eviction")
+        val _sg = env_set("SIMPLE_CACHE_MAX_BYTES", "200G")
+        assert_equal(cache_dir_max_bytes(), 214748364800, "200G parses as 200 GiB")
+        val _sm = env_set("SIMPLE_CACHE_MAX_BYTES", "512M")
+        assert_equal(cache_dir_max_bytes(), 536870912, "512M parses as 512 MiB")
+        val _sk = env_set("SIMPLE_CACHE_MAX_BYTES", "64kib")
+        assert_equal(cache_dir_max_bytes(), 65536, "lowercase kib suffix supported")
+        val _sbad = env_set("SIMPLE_CACHE_MAX_BYTES", "200X")
+        assert_equal(cache_dir_max_bytes(), CACHE_DEFAULT_MAX_BYTES, "invalid suffix falls back safely")
+        val _sovf = env_set("SIMPLE_CACHE_MAX_BYTES", "99999999T")
+        assert_equal(cache_dir_max_bytes(), CACHE_DEFAULT_MAX_BYTES, "overflow falls back safely")
         val _r = env_set("SIMPLE_CACHE_MAX_BYTES", "")
     )
 
@@ -256,17 +269,23 @@ describe("cache dir default + eviction", fn():
         assert_equal(frontend_parse_cache_load_unit_conflicts("k2").len(), 0, "cleared .u006 loads empty")
     )
 
-    it("reaps aged .tmp files in sharded tree and skips coordination subtrees", fn():
+    it("reaps aged .tmp and .tmp.<pid>.<seq> files in sharded tree and skips coordination subtrees", fn():
         val tree_dir = SCRATCH + "/reap-tree/artifacts/v1/xxh3/cc"
         val coord_dir = SCRATCH + "/reap-tree/queue-123-0"
         val _d = dir_create_all(tree_dir)
         val _dc = dir_create_all(coord_dir)
         val _w1 = file_write_exact(tree_dir + "/crashed.spab.tmp", "partial")
-        val _w2 = file_write_exact(coord_dir + "/inflight.claim.tmp", "keep-in-queue")
-        assert_equal(cache_dir_reap_stale_tmp_v1(SCRATCH + "/reap-tree"), 0, "fresh .tmp preserved on wall clock")
+        val _w2 = file_write_exact(tree_dir + "/crashed.spab.tmp.529858.42", "partial-atomic")
+        val _w3 = file_write_exact(SCRATCH + "/reap-tree/crashed.fpc.tmp.529858.43", "partial-fpc")
+        val _w4 = file_write_exact(coord_dir + "/inflight.claim.tmp", "keep-in-queue")
+        assert_equal(cache_dir_reap_stale_tmp_v1(SCRATCH + "/reap-tree"), 0, "fresh .tmp and .tmp.* preserved on wall clock")
         assert_true(file_exists(tree_dir + "/crashed.spab.tmp"), "fresh .tmp survives")
-        assert_equal(cache_dir_reap_stale_tmp_v1(SCRATCH + "/reap-tree", 4102444800), 1, "aged .tmp reaped")
+        assert_true(file_exists(tree_dir + "/crashed.spab.tmp.529858.42"), "fresh .tmp.<pid>.<seq> survives")
+        assert_true(file_exists(SCRATCH + "/reap-tree/crashed.fpc.tmp.529858.43"), "fresh top-level .fpc.tmp.<pid>.<seq> survives")
+        assert_equal(cache_dir_reap_stale_tmp_v1(SCRATCH + "/reap-tree", 4102444800), 3, "aged .tmp and .tmp.<pid>.<seq> reaped")
         assert_false(file_exists(tree_dir + "/crashed.spab.tmp"), "aged .tmp deleted")
+        assert_false(file_exists(tree_dir + "/crashed.spab.tmp.529858.42"), "aged .spab.tmp.<pid>.<seq> deleted")
+        assert_false(file_exists(SCRATCH + "/reap-tree/crashed.fpc.tmp.529858.43"), "aged .fpc.tmp.<pid>.<seq> deleted")
         assert_true(file_exists(coord_dir + "/inflight.claim.tmp"), "coordination subtree skipped by .tmp reaper")
     )
 
@@ -281,5 +300,44 @@ describe("cache dir default + eviction", fn():
         assert_equal(removed, 1, "long-path .spab entry evicted")
         assert_false(file_exists(spab_dir + "/entry-sha256-long.spab"), "long-path .spab deleted")
         assert_false(file_exists(spab_dir + "/entry-sha256-long.spab.seal"), "long-path .seal deleted")
+    )
+
+    it("never evicts front-end entries written since the running build started", fn():
+        # 2026-11-30 Stage 4 relaunch: the closure stores more than the cap and
+        # each launch evicted its own parse-phase entries (grace window only).
+        val fe_dir = SCRATCH + "/build-epoch-fe"
+        val spab_dir = fe_dir + "/artifacts/v1/xxh3/aa"
+        val _d = dir_create_all(spab_dir)
+        val _w1 = file_write_exact(fe_dir + "/live1.fpc", "01234567890123456789")
+        val _w2 = file_write_exact(spab_dir + "/live2-sha256-cdigest.spab", "01234567890123456789")
+        # The build started a minute before both entries were written.
+        val _epoch = env_set("SPL_CACHE_BUILD_EPOCH_SECS", "{time_now_seconds() - 60}")
+        val kept = _cache_dir_evict_frontend_to_cap_at(fe_dir, 5, 4102444800)
+        # Outside a build they are evicted as before.
+        val _later = env_set("SPL_CACHE_BUILD_EPOCH_SECS", "")
+        val live1_kept = file_exists(fe_dir + "/live1.fpc")
+        val live2_kept = file_exists(spab_dir + "/live2-sha256-cdigest.spab")
+        val evicted = _cache_dir_evict_frontend_to_cap_at(fe_dir, 5, 4102444800)
+        val _unset = env_set("SPL_CACHE_BUILD_EPOCH_SECS", "")
+        assert_equal(kept, 0, "running build's own entries are not candidates")
+        assert_true(live1_kept, "own .fpc kept over the cap")
+        assert_true(live2_kept, "own .spab kept over the cap")
+        assert_equal(evicted, 2, "without a running build the entries are evicted as before")
+    )
+
+    it("evicts aged .tldr and .tldrs entries under frontend tldr/ within the shared cap", fn():
+        val fe_dir = SCRATCH + "/combined-tldr"
+        val tldr_mod_dir = fe_dir + "/tldr/compiler/hir"
+        val _d = dir_create_all(tldr_mod_dir)
+        val _w1 = file_write_exact(tldr_mod_dir + "/a.tldr", "01234567890123456789")
+        val _w2 = file_write_exact(tldr_mod_dir + "/a.tldrs", "01234567890123456789")
+        val _w3 = file_write_exact(tldr_mod_dir + "/a.tldr.tmp", "inflight")
+        val kept = _cache_dir_evict_frontend_to_cap_at(fe_dir, 10, time_now_seconds())
+        assert_equal(kept, 0, "fresh .tldr/.tldrs entries within grace window survive")
+        val evicted = _cache_dir_evict_frontend_to_cap_at(fe_dir, 10, 4102444800)
+        assert_equal(evicted, 2, "aged .tldr and .tldrs entries are evicted under cap")
+        assert_false(file_exists(tldr_mod_dir + "/a.tldr"), "evicted .tldr removed")
+        assert_false(file_exists(tldr_mod_dir + "/a.tldrs"), "evicted .tldrs removed")
+        assert_true(file_exists(tldr_mod_dir + "/a.tldr.tmp"), "in-flight .tldr.tmp never evicted")
     )
 )

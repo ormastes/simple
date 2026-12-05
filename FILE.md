@@ -36,6 +36,7 @@ FILE.md files) are allowed.
 | `examples` | Example projects |
 | `doc` | Documentation |
 | `config` | Configuration files |
+| `registry` | Optional pinned Simple registry source snapshot; see registry/FILE.md |
 | `scripts` | Build and utility scripts |
 | `tools` | Developer tooling |
 | `vendor` | Vendored third-party prebuilt binaries (e.g. Limine UEFI bootloader EFI apps) |
@@ -74,6 +75,7 @@ FILE.md files) are allowed.
 | `doc/FILE.md` | `doc/` directory |
 | `doc/06_spec/FILE.md` | `doc/06_spec/` specs (generated vs manual) |
 | `config/FILE.md` | `config/` directory |
+| `config/workspace/FILE.md` | `config/workspace/` workspace policy |
 | `scripts/FILE.md` | `scripts/` directory |
 | `test/FILE.md` | `test/` directory |
 | `bin/FILE.md` | `bin/` directory |
@@ -82,6 +84,7 @@ FILE.md files) are allowed.
 | `vendor/FILE.md` | `vendor/` directory |
 | `variants/FILE.md` | `variants/` directory |
 | `release/FILE.md` | `release/` tracked policy/configuration authorities |
+| `registry/FILE.md` | `registry/` optional registry submodule |
 
 ## src/
 

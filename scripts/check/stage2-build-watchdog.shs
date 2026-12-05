@@ -40,17 +40,26 @@ Final line: VERDICT — PASS|FAIL|STALL|KILLED <reason> first_object_s=<n> wall_
 EOF
 }
 
+_wd_repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+_wd_host_lib="$_wd_repo_root/scripts/lib/host.shs"
+if [ ! -r "$_wd_host_lib" ]; then
+  echo "VERDICT — ERROR could not monitor: missing $_wd_host_lib first_object_s=none wall_s=0 peak_tree_rss_gb=0"
+  exit 2
+fi
+# shellcheck source=/dev/null
+. "$_wd_host_lib"
+
 now() { date +%s; }
 
 # kill -0 succeeds on an uncollected zombie, so also reject state Z.
 child_alive() {
-  kill -0 "$1" 2>/dev/null || return 1
+  host_kill_pid "$1" 0 2>/dev/null || return 1
   if [ -r "/proc/$1/status" ] && grep -q "^State:.*Z" "/proc/$1/status" 2>/dev/null; then return 1; fi
   return 0
 }
 
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) wd_windows=1 ;;
+case "$(host_os 2>/dev/null || printf unknown)" in
+  windows) wd_windows=1 ;;
   *) wd_windows=0 ;;
 esac
 
@@ -165,7 +174,7 @@ Get-CimInstance Win32_Process | ForEach-Object {
   '{0} {1} {2} {3} {4}|{5}' -f $_.ProcessId, $_.ParentProcessId, [int64](($_.KernelModeTime + $_.UserModeTime) / 100000), [int64]($_.WorkingSetSize / 1024), ($_.Name -replace ' ', '_'), $c
 }
 EOF
-  ps1_win=$(cygpath -w "$ps1")
+  ps1_win=$(host_path_native "$ps1" w) || die2 "host_path_native failed for $ps1"
 fi
 
 # Writes "$work/snap" : first line "MEM <kb>", then "pid ppid cpu_cs rss_kb name|cmdline".
@@ -176,8 +185,10 @@ take_snapshot() {
     if [ "$snap_rc" = 0 ]; then tr -d '\r' <"$work/snap.raw" >"$work/snap.new"; snap_rc=$?; fi
   else
     {
-      echo "MEM $(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
-      echo "COMMIT $(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+      _wd_mem_mib=$(host_mem_total 2>/dev/null) || _wd_mem_mib=0
+      _wd_commit_mib=$(host_mem_free 2>/dev/null) || _wd_commit_mib=0
+      echo "MEM $(( _wd_mem_mib * 1024 ))"
+      echo "COMMIT $(( _wd_commit_mib * 1024 ))"
       for d in /proc/[0-9]*; do
         p=${d#/proc/}
         read -r st <"$d/stat" 2>/dev/null || continue
@@ -219,7 +230,7 @@ compute_tree() {
 
 kill_tree() {
   grep '^P ' "$work/tree" | while read -r _ kp _; do
-    if [ "$wd_windows" = 1 ]; then taskkill //F //PID "$kp" >/dev/null 2>&1; else kill -9 "$kp" 2>/dev/null; fi
+    host_kill_pid "$kp" KILL >/dev/null 2>&1 || :
   done
   kill_child
 }
@@ -238,9 +249,9 @@ kill_child() {
   [ "$wrapped" = 1 ] && [ -n "$child" ] || return 0
   if [ "$wd_windows" = 1 ]; then
     wp=$(win_pid_of "$child"); [ -n "$wp" ] || wp=$last_wp
-    [ -n "$wp" ] && taskkill //F //T //PID "$wp" >/dev/null 2>&1
+    [ -n "$wp" ] && host_kill_pid "$wp" KILL >/dev/null 2>&1
   fi
-  kill -9 "$child" 2>/dev/null
+  host_kill_pid "$child" KILL >/dev/null 2>&1
   return 0
 }
 # ---------------------------------------------------------------- launch
@@ -297,7 +308,7 @@ while :; do
   else
     gone_retry=0
     set -- $(grep '^SUM ' "$work/tree")
-    nproc=$2; rss_kb=$4; dcpu=$5
+    tree_procs=$2; rss_kb=$4; dcpu=$5
     [ "$rss_kb" -gt "$peak_kb" ] && peak_kb=$rss_kb
     if [ -z "$cap_kb" ]; then
       ram_kb=$(awk '$1=="MEM"{print $2; exit}' "$work/snap")
@@ -315,7 +326,7 @@ while :; do
     if [ "$nobj" -eq 0 ] && grep -q -F '[native-build] compiled' "$log" 2>/dev/null; then nobj=1; fi
     if [ "$first_obj" -lt 0 ] && [ "$nobj" -gt 0 ]; then first_obj=$elapsed; fi
 
-    echo "[wd +${elapsed}s] procs=$nproc cpu=${cores100}%core rss=$(kb_to_gb "$rss_kb")GB log=+${grow}B objs=$nobj stall=${stall_acc}s"
+    echo "[wd +${elapsed}s] procs=$tree_procs cpu=${cores100}%core rss=$(kb_to_gb "$rss_kb")GB log=+${grow}B objs=$nobj stall=${stall_acc}s"
 
     busiest=$(grep '^P ' "$work/tree" | sort -k3,3nr -k4,4nr | head -n 1)
     if [ "$first_obj" -lt 0 ] && [ "$elapsed" -ge "$first_s" ] && [ "$slow_warned" = 0 ]; then
@@ -337,10 +348,10 @@ while :; do
     fi
 
     # serial
-    if [ "$nproc" -gt 4 ] && [ "$cores100" -lt 150 ]; then serial_acc=$((serial_acc + dt)); else serial_acc=0; fi
+    if [ "$tree_procs" -gt 4 ] && [ "$cores100" -lt 150 ]; then serial_acc=$((serial_acc + dt)); else serial_acc=0; fi
     if [ "$serial_acc" -ge "$serial_s" ] && [ "$serial_warned" = 0 ]; then
       serial_warned=1
-      echo "[wd] SERIAL: ${serial_acc}s with $nproc procs but only ${cores100}% of one core (low parallelism)"
+      echo "[wd] SERIAL: ${serial_acc}s with $tree_procs procs but only ${cores100}% of one core (low parallelism)"
     fi
 
     # rss

@@ -1,0 +1,84 @@
+# NetBSD Platform Security Provider Adapter (Phase 4)
+#
+# Independently qualified NetBSD provider:
+#   - Uses NetBSD LOCAL_PEEREID / retained directory checks
+#   - Explicitly refuses inherited FreeBSD/OpenBSD/Linux qualification claims
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct NetBsdPeerCredentialsV1:
+    uid: i64
+    gid: i64
+    pid: i64
+    unpriv_verified: bool
+    qualification_stamp: text
+
+pub fn netbsd_independent_capabilities() -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "netbsd.independent_vault",
+        platform: "netbsd",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.X25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: false,
+        user_verification_supported: false,
+        app_isolated: false,
+        attestation_supported: false,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 16,
+        crash_consistent_durability: true
+    )
+
+pub fn verify_netbsd_independent_qualification(
+    expected_uid: i64,
+    peer: NetBsdPeerCredentialsV1,
+    inherited_from_other_bsd: bool
+) -> Result<(), ProviderErrorV1>:
+    if inherited_from_other_bsd:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "netbsd.independent_vault",
+            "NetBSD qualification cannot be inherited from FreeBSD, OpenBSD, or Linux"
+        ))
+    if peer.uid < 0 or peer.pid <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "netbsd.independent_vault",
+            "missing NetBSD LOCAL_PEEREID caller identity"
+        ))
+    if peer.uid != expected_uid:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "netbsd.independent_vault",
+            "NetBSD caller UID {peer.uid} does not match expected UID {expected_uid}"
+        ))
+    if not peer.unpriv_verified or not peer.qualification_stamp.starts_with("netbsd-v1:"):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "netbsd.independent_vault",
+            "NetBSD independent qualification evidence missing"
+        ))
+    Ok(())

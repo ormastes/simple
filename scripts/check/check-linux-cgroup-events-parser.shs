@@ -1,10 +1,45 @@
 #!/bin/sh
 # Portable decoder evidence only; this does not execute Linux cgroup effects.
-set -eu
+# Verdict (last stdout line): PASS — <n> checked / FAIL — ... (1) /
+# ERROR — nothing was checked (2). The selfcheck's own summary line is the
+# oracle, not its exit code alone: a binary that ran zero fixtures is ERROR.
+set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/cgroup-events-parser.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/cgroup-events-parser.XXXXXX") || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
-"${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror \
+cc_bin=${CC:-cc}
+if ! command -v "$cc_bin" >/dev/null 2>&1; then
+    echo "ERROR — nothing was checked (C compiler '$cc_bin' not found; set CC)"
+    exit 2
+fi
+"$cc_bin" -std=c11 -O1 -Wall -Wextra -Werror \
     "$root/src/runtime/test/rt_linux_cgroup_events_parse_selfcheck.c" \
-    -o "$scratch/parser-selfcheck"
-"$scratch/parser-selfcheck"
+    -o "$scratch/parser-selfcheck" 2>"$scratch/cc.log"
+cc_rc=$?
+if [ "$cc_rc" -ne 0 ]; then
+    cat "$scratch/cc.log" >&2
+    echo "FAIL — cgroup.events parser selfcheck did not compile (rc=$cc_rc)"
+    exit 1
+fi
+"$scratch/parser-selfcheck" >"$scratch/run.log" 2>&1
+run_rc=$?
+cat "$scratch/run.log"
+summary=$(tr -d '\r' < "$scratch/run.log" | sed -n 's/^cgroup\.events parser: \([0-9][0-9]*\) checks, \([0-9][0-9]*\) failures$/\1 \2/p')
+checks=${summary% *}
+failures=${summary#* }
+if [ -z "$summary" ]; then
+    echo "ERROR — nothing was checked (selfcheck printed no summary line; rc=$run_rc)"
+    exit 2
+fi
+if [ "$checks" -eq 0 ]; then
+    echo "ERROR — nothing was checked (selfcheck ran 0 fixtures)"
+    exit 2
+fi
+if [ "$run_rc" -ne 0 ] || [ "$failures" -ne 0 ]; then
+    echo "FAIL — cgroup.events parser: $failures of $checks fixture(s) failed (rc=$run_rc)"
+    exit 1
+fi
+echo "PASS — $checks cgroup.events parser fixture(s) checked, 0 failures"

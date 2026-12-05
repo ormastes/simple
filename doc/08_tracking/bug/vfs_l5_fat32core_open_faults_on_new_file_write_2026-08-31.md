@@ -431,3 +431,9 @@ still reports `9 fixture(s) OK` on this run.
   (4 red before this change, 6 after, all with the same interpreter message and
   none on an assertion). The specs are committed anyway and will discriminate
   once that gap closes.
+
+
+## 2026-11-29 p3we lane — BLOCKED
+
+Repro needs the OVMF-pflash QEMU gate (`check-simpleos-vfs-server-roundtrip-ovmf.shs`) and a kernel
+build; not runnable on this host in the time box. Status unchanged: open.

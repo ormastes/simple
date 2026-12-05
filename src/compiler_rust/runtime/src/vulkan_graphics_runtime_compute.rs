@@ -502,6 +502,157 @@ pub extern "C" fn rt_vulkan_dispatch(_cmd: i64, _x: i64, _y: i64, _z: i64) -> i6
     0
 }
 
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_dispatch_nobarrier(cmd: i64, x: i64, y: i64, z: i64) -> i64 {
+    let state = STATE.lock();
+    if !state.compute_commands.contains_key(&cmd) {
+        return 0;
+    }
+    let device = match state.require_device() {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    let vk_cmd = vk::CommandBuffer::from_raw(cmd as u64);
+    unsafe {
+        device.handle().cmd_dispatch(vk_cmd, x as u32, y as u32, z as u32);
+    }
+    1
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_dispatch_nobarrier(_cmd: i64, _x: i64, _y: i64, _z: i64) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_cmd_compute_barrier(cmd: i64) -> i64 {
+    let state = STATE.lock();
+    if !state.compute_commands.contains_key(&cmd) {
+        return 0;
+    }
+    let device = match state.require_device() {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    let vk_cmd = vk::CommandBuffer::from_raw(cmd as u64);
+    unsafe {
+        let (src_stage, src_access, dst_stage, dst_access) = dispatch_memory_barrier();
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
+        device.handle().cmd_pipeline_barrier(
+            vk_cmd,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+    }
+    1
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_cmd_compute_barrier(_cmd: i64) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64 {
+    use super::vulkan_graphics_runtime_core::alloc_handle;
+    use crate::vulkan::device::FencedSubmitError;
+
+    if cmd == 0 {
+        return 0;
+    }
+    let mut state = STATE.lock();
+    if state.async_compute_session_active {
+        state.set_error("submit_with_semaphores: async compute session owns submission".to_string());
+        return 0;
+    }
+    if !state.compute_commands.contains_key(&cmd) {
+        state.set_error("submit_with_semaphores: unknown command handle".to_string());
+        return 0;
+    }
+    let wait_vk = if wait_sem > 0 {
+        match state.semaphores.get(&wait_sem) {
+            Some(s) => Some(s.handle()),
+            None => {
+                state.set_error(format!("submit_with_semaphores: unknown wait_sem {wait_sem}"));
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
+    let signal_vk = if signal_sem > 0 {
+        match state.semaphores.get(&signal_sem) {
+            Some(s) => Some(s.handle()),
+            None => {
+                state.set_error(format!("submit_with_semaphores: unknown signal_sem {signal_sem}"));
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
+    let device = match state.require_device() {
+        Ok(d) => d,
+        Err(e) => {
+            state.set_error(e);
+            return 0;
+        }
+    };
+    let fence = match device.acquire_fence() {
+        Ok(f) => f,
+        Err(e) => {
+            device.free_compute_command(vk::CommandBuffer::from_raw(cmd as u64));
+            state.compute_commands.remove(&cmd);
+            state.set_error(format!("submit_with_semaphores fence: {e}"));
+            return 0;
+        }
+    };
+    let vk_cmd = vk::CommandBuffer::from_raw(cmd as u64);
+    match device.submit_compute_command_with_semaphores(vk_cmd, &fence, wait_vk, signal_vk) {
+        Ok(()) => {
+            state.compute_commands.remove(&cmd);
+            state.accepted_compute_submit_count += 1;
+            let handle = alloc_handle();
+            state.fences.insert(handle, fence);
+            handle
+        }
+        Err(FencedSubmitError::NotSubmitted(e)) => {
+            state.compute_commands.remove(&cmd);
+            state.set_error(format!("submit_with_semaphores: {e}"));
+            0
+        }
+        Err(FencedSubmitError::CompletionUnknown(e)) => {
+            state.set_error(format!("submit_with_semaphores completion unknown: {e}"));
+            let owners = state.compute_commands.remove(&cmd).unwrap_or_default();
+            state.quarantined_compute.push(QuarantinedComputeSubmission {
+                device,
+                fence: Arc::new(fence),
+                command_buffer: vk_cmd,
+                owners,
+                wait_handle: 0,
+            });
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_submit_with_semaphores(_cmd: i64, _wait_sem: i64, _signal_sem: i64) -> i64 {
+    0
+}
+
 #[cfg(all(test, feature = "vulkan"))]
 mod dispatch_barrier_tests {
     use super::dispatch_memory_barrier;

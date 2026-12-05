@@ -21,6 +21,12 @@ use compiler.driver.driver_log_helpers.{log_debug, log_warn}
 # reason: source_module_names carries plain module-key text from CompileContext.source_module_names_owner
 @allow(primitive_api)
 pub fn ordered_jit_mir_modules_v1(mir_modules: Dict<text, MirModule>, source_module_names: [text]) -> [MirModule]:
+    if mir_modules.len() == 0:
+        return []
+    if mir_modules.len() == 1 and source_module_names.len() == 1:
+        val only_name = source_module_names[0]
+        if mir_modules.has(only_name):
+            return [mir_modules[only_name]]
     var modules: [MirModule] = []
     var seen: Dict<text, bool> = {}
     val has_entry = source_module_names.len() > 0
@@ -29,27 +35,24 @@ pub fn ordered_jit_mir_modules_v1(mir_modules: Dict<text, MirModule>, source_mod
     var i = 1
     while i < source_module_names.len():
         val name = source_module_names[i]
-        if (not has_entry or name != entry_name) and not seen.contains_key(name):
-            if mir_modules.contains_key(name):
+        if (not has_entry or name != entry_name) and not seen.has(name):
+            if mir_modules.has(name):
                 seen[name] = true
-                if mir_modules.has(name):
-                    val dep_mod: MirModule = mir_modules[name]
-                    modules.push(dep_mod)
+                val dep_mod: MirModule = mir_modules[name]
+                modules.push(dep_mod)
         i = i + 1
 
     for key in mir_modules.keys():
-        if (not has_entry or key != entry_name) and not seen.contains_key(key):
+        if (not has_entry or key != entry_name) and not seen.has(key):
             seen[key] = true
-            if mir_modules.has(key):
-                val extra_mod: MirModule = mir_modules[key]
-                modules.push(extra_mod)
+            val extra_mod: MirModule = mir_modules[key]
+            modules.push(extra_mod)
 
-    if has_entry and not seen.contains_key(entry_name):
-        if mir_modules.contains_key(entry_name):
+    if has_entry and not seen.has(entry_name):
+        if mir_modules.has(entry_name):
             seen[entry_name] = true
-            if mir_modules.has(entry_name):
-                val entry_mod: MirModule = mir_modules[entry_name]
-                modules.push(entry_mod)
+            val entry_mod: MirModule = mir_modules[entry_name]
+            modules.push(entry_mod)
 
     modules
 
@@ -78,6 +81,14 @@ impl CompilerDriver:
 
         val modules = ordered_jit_mir_modules_v1(
             self.ctx.mir_modules, self.ctx.source_module_names_owner)
+        if self.ctx.options.require_single_module_jit_entry:
+            if modules.len() != 1 or self.ctx.source_module_names_owner.len() != 1:
+                return CompileResult.CodegenError("strict JIT requires exactly one source and MIR module")
+            val execution = k1_jit_lane_run_modules_v1(modules)
+            match execution:
+                case CompileResult.Success(Some(value)):
+                    return CompileResult.Success("native-entry-returned=" + value)
+                case _: return execution
         k1_jit_lane_run_modules_v1(modules)
 
     me execute_smf() -> CompileResult:
@@ -87,7 +98,7 @@ impl CompilerDriver:
         val result = k1_jit_lane_execute_smf_v1(smf_path)
         match result:
             case RuntimeError(message):
-                log_warn("SMF exec failed: {message}")
+                log_warn("SMF exec failed: {message}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 result
             case _:
                 result

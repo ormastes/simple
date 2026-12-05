@@ -1,84 +1,174 @@
-# # Audit Unit Tests
-#
-# **Feature ID:** #APP-AUDIT-001
-# **Category:** App | Audit
-# **Status:** Implemented
+"""
+## Purpose and audience
+Actual FFI audit inventory and report checks for audit maintainers. These are
+textual FFI checks, not security, dependency, license, or whole-program audits.
 
-fn check(condition: bool):
-    expect(condition).to_equal(true)
+## Workflow and limits
+Each collector reads a fresh owned flat src/test fixture. The helper enters
+only that directory, restores the previous cwd, then removes its owned root.
+No main, audit_ffi_usage, or TODO-annotating analyzer is called. Recursive
+walking, alias analysis and full lexical analysis are outside these contracts.
 
-describe "Security Audit":
-    it "check for unsafe blocks":
-        val unsafe_count = 0
-        check(unsafe_count >= 0)
+## Verification and recovery
+Require eighteen actual criteria. Retain real records on failure; never guess
+counts or weaken exclusions. REQ-FFI-AUDIT-EXISTING-BOUNDARIES.
+"""
+use std.spec.*
+use std.spec.step
+use app.audit.ffi_usage.{AuditResults, find_extern_declarations, find_wrapper_functions, find_direct_ffi_calls, generate_report}
+use std.nogc_sync_mut.io.{dir_create_all, dir_remove_all, file_write}
+use std.nogc_sync_mut.io_runtime.{cwd, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
 
-    it "check for extern functions":
-        val extern_count = 5
-        check(extern_count >= 0)
+fn collect_audit_fixture(kind: text, files: [(text, text)]) -> [list]:
+    val previous = cwd()
+    val root = "{previous}/.simple/test/ffi-audit-{getpid()}-{time_now_unix_micros()}"
+    if not dir_create_all(root + "/src") or not dir_create_all(root + "/test"):
+        fail("cannot create owned FFI audit fixture")
+    for item in files:
+        if not file_write(root + "/" + item.0, item.1):
+            fail("cannot write owned FFI audit fixture")
+    var rows: [list] = []
+    if env_set_cwd_raw(root):
+        if kind == "extern":
+            rows = find_extern_declarations()
+        elif kind == "wrapper":
+            rows = find_wrapper_functions()
+        elif kind == "direct":
+            rows = find_direct_ffi_calls()
+        else:
+            if not env_set_cwd_raw(previous):
+                fail("cannot restore cwd after invalid request")
+            fail("unknown fixture collector")
+        if not env_set_cwd_raw(previous):
+            fail("cannot restore cwd after fixture")
+    else:
+        fail("cannot enter fixture; collector was not called")
+    if not dir_remove_all(root):
+        fail("cannot remove owned fixture")
+    rows
 
-    it "check for hardcoded credentials":
-        val found = false
-        check(not found)
+fn render_audit_fixture(wrappers: [list], calls: [list]) -> text:
+    generate_report(AuditResults(extern_fns: [], wrappers: wrappers, direct_calls: calls))
 
-    it "check for SQL injection":
-        val vulnerable = false
-        check(not vulnerable)
+describe "Actual FFI audit boundaries":
+    it "returns no externs from empty roots":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("returns no externs from empty roots")
+        expect(collect_audit_fixture("extern", []).len()).to_equal(0)
 
-    it "check for command injection":
-        val vulnerable = false
-        check(not vulnerable)
+    it "retains runtime declaration names and line locations":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("retains runtime declaration names and line locations")
+        val rows = collect_audit_fixture("extern", [("src/api.spl", "extern fn rt_one(path: text) -> bool\n\nextern fn rt_two() -> i64\n")])
+        expect(rows).to_equal([["src/api.spl", 1, "rt_one"], ["src/api.spl", 3, "rt_two"]])
 
-describe "Dependency Audit":
-    it "check outdated dependencies":
-        val outdated = 0
-        check(outdated >= 0)
+    it "filters comments quoted and non-runtime declarations":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("filters comments quoted and non-runtime declarations")
+        val source = "# extern fn rt_fake()\n\"extern fn rt_quoted()\"\nfn safe():\n    true\nextern fn foreign() -> i64\n"
+        expect(collect_audit_fixture("extern", [("src/api.spl", source)]).len()).to_equal(0)
 
-    it "check known vulnerabilities":
-        val vulns = 0
-        check(vulns == 0)
+    it "rejects a declaration missing its opening parenthesis":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("rejects a declaration missing its opening parenthesis")
+        val rows = collect_audit_fixture("extern", [("src/api.spl", "extern fn rt_missing\nextern fn rt_valid() -> i64\n")])
+        expect(rows).to_equal([["src/api.spl", 2, "rt_valid"]])
 
-    it "check license compatibility":
-        val compatible = true
-        check(compatible)
+    it "returns no wrappers from empty roots":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("returns no wrappers from empty roots")
+        expect(collect_audit_fixture("wrapper", []).len()).to_equal(0)
 
-    it "check unused dependencies":
-        val unused = 0
-        check(unused >= 0)
+    it "pairs a wrapper name with its runtime call":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("pairs a wrapper name with its runtime call")
+        val rows = collect_audit_fixture("wrapper", [("src/wrap.spl", "fn safe_read(path: text):\n    rt_file_read_text(path)\n")])
+        expect(rows).to_equal([["src/wrap.spl", "safe_read", "rt_file_read_text"]])
 
-describe "Code Quality Audit":
-    it "check dead code":
-        val dead_code_count = 0
-        check(dead_code_count >= 0)
+    it "keeps wrapper state local to each file":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("keeps wrapper state local to each file")
+        val rows = collect_audit_fixture("wrapper", [("src/ordinary.spl", "fn safe():\n    42\n"), ("src/stray.spl", "rt_stray()\n")])
+        expect(rows.len()).to_equal(0)
 
-    it "check unused imports":
-        val unused = 0
-        check(unused >= 0)
+    it "resets wrapper names between two runtime pairs":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("resets wrapper names between two runtime pairs")
+        val source = "fn safe_a():\n    rt_a()\nfn safe_b():\n    rt_b()\n"
+        expect(collect_audit_fixture("wrapper", [("src/wrap.spl", source)])).to_equal([["src/wrap.spl", "safe_a", "rt_a"], ["src/wrap.spl", "safe_b", "rt_b"]])
 
-    it "check complexity":
-        val max_complexity = 20
-        check(max_complexity > 0)
+    it "returns no direct calls from empty roots":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("returns no direct calls from empty roots")
+        expect(collect_audit_fixture("direct", []).len()).to_equal(0)
 
-    it "check line length":
-        val max_line = 120
-        check(max_line > 0)
+    it "reports actual source and test call locations":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("reports actual source and test call locations")
+        val rows = collect_audit_fixture("direct", [("src/client.spl", "# fixture\nrt_first(x)\n"), ("test/probe.spl", "# one\n# two\n# three\nrt_second(y)\n")])
+        expect(rows).to_equal([["src/client.spl", 2, "rt_first(x)"], ["test/probe.spl", 4, "rt_second(y)"]])
 
-    it "check function length":
-        val max_fn = 100
-        check(max_fn > 0)
+    it "filters comment extern and non-runtime call lines":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("filters comment extern and non-runtime call lines")
+        val source = "# rt_fake(x)\nextern fn rt_decl()\nsafe_call(x)\nrt_live(x)\n"
+        expect(collect_audit_fixture("direct", [("src/client.spl", source)])).to_equal([["src/client.spl", 4, "rt_live(x)"]])
 
-describe "Audit Report":
-    it "report has severity levels":
-        val levels = ["critical", "high", "medium", "low", "info"]
-        check(levels.len() == 5)
+    it "excludes the FFI wrapper owner and retains a client":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("excludes the FFI wrapper owner and retains a client")
+        val rows = collect_audit_fixture("direct", [("src/ffi.spl", "rt_wrapped()\n"), ("src/client.spl", "rt_client()\n")])
+        expect(rows).to_equal([["src/client.spl", 1, "rt_client()"]])
 
-    it "report has finding count":
-        val count = 0
-        check(count >= 0)
+    it "renders empty sections without phantom findings":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("renders empty sections without phantom findings")
+        val report = render_audit_fixture([], [])
+        expect(report).to_contain("Direct FFI Calls Without Wrappers - Audit Report")
+        expect(report).to_contain("Wrapper Functions Found")
+        expect(report.split("- **Line ").len()).to_equal(1)
 
-    it "report has file locations":
-        val has_locations = true
-        check(has_locations)
+    it "renders actual finding path line name and source":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("renders actual finding path line name and source")
+        val report = render_audit_fixture([], [["src/client.spl", 3, "val x = rt_file_exists(path)"]])
+        expect(report).to_contain("#### `src/client.spl`")
+        expect(report).to_contain("**Line 3**: `rt_file_exists()`")
+        expect(report).to_contain("val x = rt_file_exists(path)")
 
-    it "report has recommendations":
-        val has_recs = true
-        check(has_recs)
+    it "groups two findings under one file heading":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("groups two findings under one file heading")
+        val report = render_audit_fixture([], [["src/client.spl", 3, "rt_one()"], ["src/client.spl", 9, "rt_two()"]])
+        expect(report.split("#### `src/client.spl`").len()).to_equal(2)
+        expect(report.split("- **Line ").len()).to_equal(3)
+        expect(report).to_contain("**Line 3**")
+        expect(report).to_contain("**Line 9**")
+
+    it "keeps distinct files bound to their actual findings":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("keeps distinct files bound to their actual findings")
+        val report = render_audit_fixture([], [["src/first.spl", 2, "rt_first()"], ["src/second.spl", 7, "rt_second()"]])
+        expect(report).to_contain("#### `src/first.spl`")
+        expect(report).to_contain("#### `src/second.spl`")
+        expect(report).to_contain("**Line 2**: `rt_first()`")
+        expect(report).to_contain("**Line 7**: `rt_second()`")
+
+    it "renders wrapper to runtime function pairs":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("renders wrapper to runtime function pairs")
+        val report = render_audit_fixture([["src/wrap.spl", "safe_read", "rt_file_read_text"], ["src/wrap.spl", "safe_exists", "rt_file_exists"]], [])
+        expect(report).to_contain("`safe_read()` → wraps `rt_file_read_text()`")
+        expect(report).to_contain("`safe_exists()` → wraps `rt_file_exists()`")
+
+    it "renders supported recommendations and concrete examples":
+        # @req REQ-FFI-AUDIT-EXISTING-BOUNDARIES
+        step("renders supported recommendations and concrete examples")
+        val report = render_audit_fixture([], [])
+        expect(report).to_contain("Recommendations")
+        expect(report).to_contain("Pattern 1: Use Existing Wrapper")
+        expect(report).to_contain("Pattern 2: Create Missing Wrapper")
+        expect(report).to_contain("use app.io.\{file_exists}")
+        expect(report).to_contain("rt_new_function(arg)")
+

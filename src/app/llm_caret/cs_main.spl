@@ -9,16 +9,55 @@
 # Host access goes through the sosix facade, never through a native library
 # directly — see doc/02_requirements/nfr/cs_caret_suite.md NFR-1.
 
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, caret_terminal_ok}
 use std.nogc_sync_mut.io.pipe.{Stdin}
 use std.nogc_sync_mut.tui.terminal.{TerminalSize, terminal_stdin_is_tty,
     terminal_stdout_is_tty, terminal_enter_raw_mode, terminal_exit_raw_mode,
-    terminal_get_size}
+    terminal_get_size, terminal_install_recovery}
+use std.common.layout.text_metrics.{text_cell_width}
 use std.sosix.pty.{sosix_pty_read as pty_read}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_print_raw as print_raw}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refresh,
-    cs_render, cs_handle_command, cs_apply_action, cs_frame_rows,
-    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers}
+    cs_render, cs_handle_command, cs_help_text, cs_sub_help_text, cs_shell_words, cs_resolve_exe,
+    cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
+    cs_set_agent_smux_session, cs_frame_rows,
+    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
+    cs_roster_indices, cs_selected_position}
+use app.llm_caret.cs_gui_native_host.{run_cs_native_gui}
+use app.ui.native_gui_control.{parse_valid_tcp_port}
+use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session, pane_spawn_at_env}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    subscription_profile_new,
+    subscription_provider_name_v1,
+    login_env_plan_get_v1
+}
+use app.llm_caret.auth.browser_bridge_v1.{
+    browser_osc8_link_v1,
+    browser_launch_plan_v1,
+    browser_open_for_login_v1,
+    login_browser_hook_create_v1
+}
+use app.llm_caret.auth.ssh_callback_tunnel_v1.{ssh_callback_tunnel_plan_v1}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
+use app.llm_caret.auth.auth_a2ui_surface_v1.{
+    caret_auth_a2ui_mount_into_ide_host,
+    caret_auth_a2ui_sync
+}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{
+    RemoteHostSubscriptionTableV1,
+    remote_smux_env_command_v1
+}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
+use app.io.process_ops.{process_run_timeout}
 use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchestrator_remote_close_v1,
     cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
@@ -30,14 +69,13 @@ use app.llm_caret.workbench.leader_keys.{new_leader_state, LeaderState, LeaderAc
 use app.llm_caret.workbench.key_chunker.{split_complete_keys, flush_carry, terminal_key_step,
     toggle_focus, focus_label}
 use app.llm_caret.workbench.pane_binding.{PaneBinding, PaneBindingResult, resolve_pane_binding}
-use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views}
+use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event}
 use app.llm_caret.a2ui.cs_live_host.{CaretA2uiHost}
 use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
 use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
 use app.llm_caret.workbench.session_source.{select_live_session, live_selected,
     publish_pane_binding, live_pane_bindings, live_pane_generation, observe_agent_generation,
     publish_live_focus}
-use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.cli.cli_util.{get_cli_args}
 use std.io_runtime.{env_get, time_now_unix_micros, time_now_monotonic_ms}
@@ -71,6 +109,27 @@ fn cs_effective_size(cols: i64, rows: i64) -> (i64, i64):
         r = _CS_MIN_ROWS
     (c, r)
 
+fn cs_wants_help(args: [text]) -> bool:
+    for a in args:
+        if a == "-h" or a == "--help":
+            return true
+    false
+
+fn cs_cli_help_text() -> text:
+    "cs - Caret Suite multi-agent dashboard\n\n" +
+    "Usage: cs [session] [options]\n\n" +
+    "Options:\n" +
+    "  --gui               render GUI frame\n" +
+    "  --gui-native        open native Engine2D OS window\n" +
+    "  --demo-roster       populate demo agent roster\n" +
+    "  --ui-access-port N  enable HTTP/JSON control server on 127.0.0.1:N\n" +
+    "  --capture-png PATH  save initial rendered frame as PNG\n" +
+    "  --backend <name>    software | gpu (for GUI frame)\n" +
+    "  --a2ui              render A2UI summary\n" +
+    "  -h, --help          show this help\n\n" +
+    "Dashboard commands:\n" +
+    cs_help_text()
+
 # The session name is the first non-flag argument; flags are reserved for later
 # and are ignored rather than being mistaken for a session.
 fn cs_session_from_args(args: [text]) -> text:
@@ -80,7 +139,7 @@ fn cs_session_from_args(args: [text]) -> text:
         if skip_next:
             skip_next = false
             continue
-        if arg == "--backend":
+        if arg == "--backend" or arg == "--ui-access-port" or arg == "--capture-png":
             skip_next = true
             continue
         if not arg.starts_with("-") and arg != "":
@@ -90,27 +149,903 @@ fn cs_session_from_args(args: [text]) -> text:
 var _cs_a2ui_store_ready: bool = false
 var _cs_a2ui_store: CaretA2uiSessionStore = CaretA2uiSessionStore.new()
 
+fn _cs_ensure_a2ui_store():
+    if not _cs_a2ui_store_ready:
+        _cs_a2ui_store = CaretA2uiSessionStore.new()
+        _cs_a2ui_store_ready = true
+
+fn cs_a2ui_reset_store():
+    _cs_a2ui_store = CaretA2uiSessionStore.new()
+    _cs_a2ui_store_ready = true
+
+fn cs_a2ui_live_badge(session_name: text) -> text:
+    if not _cs_a2ui_store_ready:
+        return ""
+    _cs_a2ui_store.session_live_status_badge(session_name)
+
+fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
+    val badge = cs_a2ui_live_badge(d.session)
+    if badge == "":
+        return d
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status + " · " + badge,
+        agents: d.agents,
+        selected: d.selected,
+        input: d.input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru
+    )
+
+fn cs_a2ui_tick(d: CsDashboard, now_ms: i64) -> (CsDashboard, bool):
+    if not _cs_a2ui_store_ready:
+        return (d, false)
+    val views = cs_dashboard_session_views(d)
+    match _cs_a2ui_store.poll_watched_screen(d, views, now_ms):
+        case Ok(msg):
+            if msg == "":
+                return (d, false)
+            (_logged_outcome(d, msg), true)
+        case Err(err):
+            (_logged_outcome(d, err), true)
+
+fn cs_a2ui_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    _cs_step(d, line)
+
+# ---------------------------------------------------------------------------
+# Persistent Caret multi-subscription store, login handoff agent & A2UI auth
+# ---------------------------------------------------------------------------
+
+var _cs_sub_store_ready: bool = false
+var _cs_sub_store_path: text = ""
+var _cs_sub_store: CaretSubscriptionStoreV1 = CaretSubscriptionStoreV1.new("")
+var _cs_login_agent: CaretLoginAgentV1 = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
+var _cs_remote_sub_table: RemoteHostSubscriptionTableV1 = RemoteHostSubscriptionTableV1.new()
+var _cs_auth_ide_host: IdeA2uiHost? = None
+var _cs_auth_a2ui_mounted: bool = false
+var _cs_auth_scope: text = "local"
+var _cs_auth_selected_sub_id: text = ""
+
+fn _cs_resolve_sub_store_path() -> text:
+    if _cs_sub_store_path != "":
+        return _cs_sub_store_path
+    val from_env = env_get("CARET_SUB_STORE_PATH") ?? ""
+    if from_env != "":
+        return from_env
+    val home = env_get("HOME") ?? ""
+    if home != "":
+        return home + "/.caret/subscriptions.sdn"
+    "/tmp/caret-subscriptions.sdn"
+
+fn _cs_ensure_sub_store():
+    if _cs_sub_store_ready:
+        return
+    val path = _cs_resolve_sub_store_path()
+    _cs_sub_store = match CaretSubscriptionStoreV1.load_or_new(path):
+        case Ok(loaded): loaded
+        case Err(_): CaretSubscriptionStoreV1.new(path)
+    _cs_login_agent = CaretLoginAgentV1.new(_cs_sub_store)
+    _cs_sub_store_ready = true
+
+fn cs_sub_reset_store(store_path: text):
+    _cs_sub_store_path = store_path
+    _cs_sub_store_ready = false
+    _cs_remote_sub_table = RemoteHostSubscriptionTableV1.new()
+    _cs_auth_ide_host = None
+    _cs_auth_a2ui_mounted = false
+    _cs_auth_scope = "local"
+    _cs_auth_selected_sub_id = ""
+    _cs_ensure_sub_store()
+
+fn cs_sub_store_snapshot() -> CaretSubscriptionStoreV1:
+    _cs_ensure_sub_store()
+    _cs_sub_store
+
+fn cs_login_agent_snapshot() -> CaretLoginAgentV1:
+    _cs_ensure_sub_store()
+    _cs_login_agent
+
+fn cs_auth_a2ui_host_snapshot() -> IdeA2uiHost?:
+    _cs_auth_ide_host
+
+fn cs_sub_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    _cs_step(d, line)
+
+fn _cs_sub_sync_from_agent():
+    _cs_sub_store = _cs_login_agent.store
+
+fn _cs_sub_sync_to_agent():
+    _cs_login_agent.store = _cs_sub_store
+
+fn _cs_sub_save_quiet() -> text:
+    _cs_sub_sync_to_agent()
+    match _cs_sub_store.save():
+        case Ok(_): ""
+        case Err(err): err
+
+fn _cs_handoff_state_label(state: LoginHandoffStateV1) -> text:
+    match state:
+        case LoginHandoffStateV1.Idle: "idle"
+        case LoginHandoffStateV1.LaunchingCli: "launching_cli"
+        case LoginHandoffStateV1.CapturingChallenge: "capturing_challenge"
+        case LoginHandoffStateV1.AwaitingUserBrowser: "awaiting_user_browser"
+        case LoginHandoffStateV1.AwaitingUserInput: "awaiting_user_input"
+        case LoginHandoffStateV1.VerifyingStatus: "verifying_status"
+        case LoginHandoffStateV1.Authenticated: "authenticated"
+        case LoginHandoffStateV1.Failed: "failed"
+        case LoginHandoffStateV1.Cancelled: "cancelled"
+
+fn _cs_parse_auth_mode(raw: text) -> Result<SubscriptionAuthModeV1, text>:
+    match raw.trim().lower():
+        case "browser": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "browser_oauth": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "oauth": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "device": Ok(SubscriptionAuthModeV1.DeviceCode)
+        case "device_code": Ok(SubscriptionAuthModeV1.DeviceCode)
+        case "api-key": Ok(SubscriptionAuthModeV1.ApiKeyEnv)
+        case "api_key_env": Ok(SubscriptionAuthModeV1.ApiKeyEnv)
+        case "adc": Ok(SubscriptionAuthModeV1.AdcEnterprise)
+        case "adc_enterprise": Ok(SubscriptionAuthModeV1.AdcEnterprise)
+        case _: Err("unknown auth mode '" + raw + "' (expected browser|device|api-key|adc)")
+
+fn _cs_parse_browser_backend(raw: text) -> Result<LoginBrowserBackendV1, text>:
+    match raw.trim().lower():
+        case "system": Ok(LoginBrowserBackendV1.SystemDefault)
+        case "system_default": Ok(LoginBrowserBackendV1.SystemDefault)
+        case "isolated": Ok(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        case "isolated_common_browser": Ok(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        case "relay": Ok(LoginBrowserBackendV1.RemoteUserRelay)
+        case "remote_user_relay": Ok(LoginBrowserBackendV1.RemoteUserRelay)
+        case "simple": Ok(LoginBrowserBackendV1.SimpleWebBrowser)
+        case "simple_web_browser": Ok(LoginBrowserBackendV1.SimpleWebBrowser)
+        case _: Err("unknown browser backend '" + raw + "' (expected system|isolated|relay|simple)")
+
+fn _cs_has_graphical_display() -> bool:
+    (env_get("DISPLAY") ?? "") != "" or (env_get("WAYLAND_DISPLAY") ?? "") != ""
+
+fn _cs_ensure_auth_surface_synced(now_ms: i64) -> Result<IdeA2uiHost, text>:
+    _cs_ensure_sub_store()
+    var host = match _cs_auth_ide_host:
+        case Some(h): h
+        case None:
+            _cs_auth_a2ui_mounted = false
+            IdeA2uiHost.create()
+    if not _cs_auth_a2ui_mounted:
+        val _m = caret_auth_a2ui_mount_into_ide_host(
+            host, "caret.auth", "local_operator", "caret_auth_local_secret_2026", now_ms
+        )?
+        _cs_auth_a2ui_mounted = true
+    val _tree = caret_auth_a2ui_sync(host, "caret.auth", _cs_sub_store, _cs_login_agent, _cs_auth_scope)?
+    _cs_auth_ide_host = Some(host)
+    Ok(host)
+
+fn _cs_sync_auth_surface_if_mounted(now_ms: i64):
+    if not _cs_auth_a2ui_mounted:
+        return
+    val _res = _cs_ensure_auth_surface_synced(now_ms)
+
+fn _cs_format_login_handoff(profile: SubscriptionProfileV1, sess: CaretLoginSessionV1) -> text:
+    var lines: [text] = [
+        "login[" + sess.sub_id + "] provider=" + sess.env_plan.program +
+            " state=" + _cs_handoff_state_label(sess.state) +
+            " summary=" + sess.status_summary,
+        "  isolated_dir: " + sess.env_plan.isolated_dir,
+        "  smux_session: " + sess.smux_session
+    ]
+    if sess.env_plan.login_argv.len() > 0:
+        lines.push("  login_argv: " + sess.env_plan.program + " " + sess.env_plan.login_argv.join(" "))
+    val hook = login_env_plan_get_v1(sess.env_plan, "BROWSER")
+    if hook != "":
+        lines.push("  browser_hook: " + hook)
+    if sess.challenge.auth_url != "":
+        val bplan = browser_launch_plan_v1(
+            sess.env_plan.browser_backend,
+            sess.challenge.auth_url,
+            profile.browser_profile_dir,
+            _cs_has_graphical_display()
+        )
+        lines.push("  auth_url: " + sess.challenge.auth_url)
+        lines.push("  osc8_link: " + browser_osc8_link_v1(sess.challenge.auth_url))
+        if bplan.error != "":
+            lines.push("  browser_error: " + bplan.error)
+        elif bplan.display_message != "":
+            lines.push("  browser_launch: " + bplan.display_message.replace("\n", " | "))
+    if sess.challenge.is_google_oauth:
+        lines.push("  google_oauth: complete Google OAuth in your browser (SystemDefault or IsolatedCommonBrowser; never bypassed)")
+    if sess.challenge.hw_key_hint:
+        lines.push("  hw_key_prompt: tap your WebAuthn/FIDO2 security key in the browser to continue")
+    if sess.challenge.device_code != "":
+        lines.push("  device_code: " + sess.challenge.device_code)
+        lines.push("  next_step: /sub input " + sess.sub_id + " <code_or_confirm>  then  /sub confirm " + sess.sub_id)
+    if sess.is_remote:
+        val port = if sess.challenge.callback_port >= 1024: sess.challenge.callback_port else: sess.tunnel_local_port
+        if port >= 1024:
+            match ssh_callback_tunnel_plan_v1(sess.ssh_target, port, port):
+                case Ok(tplan):
+                    lines.push("  ssh_tunnel: " + tplan.user_command)
+                case Err(_):
+                    if sess.tunnel_suggestion != "":
+                        lines.push("  ssh_tunnel: " + sess.tunnel_suggestion)
+        elif sess.tunnel_suggestion != "":
+            lines.push("  ssh_tunnel: " + sess.tunnel_suggestion)
+    lines.join("\n")
+
+fn _cs_sub_handle_list(words: [text]) -> text:
+    var prov_filter: ProviderCliProviderV1? = None
+    if words.len() >= 3:
+        match decode_provider_cli_provider_v1(words[2]):
+            case Ok(p): prov_filter = Some(p)
+            case Err(_): return "sub error: unknown provider '" + words[2] + "'"
+    val profiles = _cs_sub_store.list_profiles(prov_filter)
+    if profiles.len() == 0:
+        return "(no subscriptions configured)\n"
+    var out = ""
+    for p in profiles:
+        val prov_name = subscription_provider_name_v1(p.provider)
+        val active_opt = _cs_sub_store.active_subscription(_cs_auth_scope, p.provider)
+        val is_active = match active_opt:
+            case Some(ap): ap.sub_id == p.sub_id
+            case None: false
+        val sess_opt = _cs_login_agent.find_session(p.sub_id)
+        val effective_state = match sess_opt:
+            case Some(s): s.state
+            case None: _cs_sub_store.profile_status(p.sub_id)
+        val marker = if is_active: "*" else: " "
+        out = out + marker + " " + p.sub_id + "  " + prov_name + "  " +
+            _cs_handoff_state_label(effective_state) + "  " + p.label +
+            "  dir=" + p.config_dir + "\n"
+    out
+
+fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
+    if words.len() < 5:
+        return "usage: /sub add <sub_id> <provider> <config_dir> [--label <text>] [--mode browser|device|api-key|adc] [--backend system|isolated|relay|simple] [--browser-dir <dir>] [--region <mainland-cn|global>] [--email <email>] [--api-key-env <NAME>] [--adc-path <path>] [--default] [--host <host_id>] [--smux-session <name>]"
+    val sub_id = words[2]
+    val prov = match decode_provider_cli_provider_v1(words[3]):
+        case Ok(p): p
+        case Err(err): return "sub add error: " + err
+    val config_dir = words[4]
+    var label = sub_id
+    var auth_mode = SubscriptionAuthModeV1.BrowserOAuth
+    var browser_backend = LoginBrowserBackendV1.SystemDefault
+    var browser_dir = ""
+    var region = ""
+    var email_hint = ""
+    var api_key_env_name = ""
+    var adc_path = ""
+    var is_default = false
+    var remote_host = ""
+    var smux_session = ""
+
+    var i: i64 = 5
+    while i < words.len():
+        val flag = words[i]
+        if flag == "--default":
+            is_default = true
+            i = i + 1
+            continue
+        if i + 1 >= words.len():
+            return "sub add error: missing value for " + flag
+        val v = words[i + 1]
+        if flag == "--label":
+            label = v
+        elif flag == "--mode":
+            auth_mode = match _cs_parse_auth_mode(v):
+                case Ok(m): m
+                case Err(e): return "sub add error: " + e
+        elif flag == "--backend":
+            browser_backend = match _cs_parse_browser_backend(v):
+                case Ok(b): b
+                case Err(e): return "sub add error: " + e
+        elif flag == "--browser-dir":
+            browser_dir = v
+        elif flag == "--region":
+            region = v
+        elif flag == "--email":
+            email_hint = v
+        elif flag == "--api-key-env":
+            api_key_env_name = v
+        elif flag == "--adc-path":
+            adc_path = v
+        elif flag == "--host" or flag == "--remote":
+            remote_host = v
+        elif flag == "--smux-session":
+            smux_session = v
+        else:
+            return "sub add error: unknown option " + flag
+        i = i + 2
+
+    var profile = match subscription_profile_new(sub_id, prov, label, config_dir, auth_mode):
+        case Ok(p): p
+        case Err(e): return "sub add error: " + e
+    profile.browser_backend = browser_backend
+    profile.browser_profile_dir = browser_dir
+    profile.region = region
+    profile.email_hint = email_hint
+    profile.api_key_env_name = api_key_env_name
+    profile.adc_credentials_path = adc_path
+    profile.is_default = is_default
+    profile.created_at_ms = now_ms
+
+    match _cs_sub_store.add_profile(profile):
+        case Err(e): return "sub add error: " + e
+        case Ok(_): ()
+    match _cs_sub_store.ensure_profile_dirs(sub_id):
+        case Err(e): return "sub add error: " + e
+        case Ok(_): ()
+    if is_default:
+        val _sw = _cs_sub_store.set_active_subscription(_cs_auth_scope, prov, sub_id)
+    if remote_host != "":
+        match _cs_remote_sub_table.register_remote_subscription(remote_host, profile, smux_session, true, now_ms):
+            case Err(e): return "sub add error (remote): " + e
+            case Ok(_): ()
+    val save_err = _cs_sub_save_quiet()
+    if save_err != "":
+        return "sub add error: " + save_err
+    _cs_sync_auth_surface_if_mounted(now_ms)
+    "added subscription " + sub_id + " (" + subscription_provider_name_v1(prov) + ", dir=" + config_dir + ")"
+
+fn _cs_sub_handle_login(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub login <sub_id> [--remote <ssh_target>] [--hook <path>] [--output <text>] [--open-browser] [--spawn]"
+    val sub_id = words[2]
+    val profile = match _cs_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return "sub login error: subscription not found: " + sub_id
+    match _cs_sub_store.ensure_profile_dirs(sub_id):
+        case Err(e): return "sub login error: " + e
+        case Ok(_): ()
+
+    var is_remote = false
+    var ssh_target = ""
+    var hook_path = ""
+    var output_chunk = ""
+    var open_browser = false
+    var spawn_login = false
+    var i: i64 = 3
+    while i < words.len():
+        val flag = words[i]
+        if flag == "--open-browser":
+            open_browser = true
+            i = i + 1
+            continue
+        if flag == "--spawn":
+            spawn_login = true
+            i = i + 1
+            continue
+        if i + 1 >= words.len():
+            return "sub login error: missing value for " + flag
+        val v = words[i + 1]
+        if flag == "--remote":
+            is_remote = true
+            ssh_target = v
+        elif flag == "--hook":
+            hook_path = v
+        elif flag == "--output":
+            output_chunk = v
+        else:
+            return "sub login error: unknown option " + flag
+        i = i + 2
+
+    val existing_opt = _cs_login_agent.find_session(sub_id)
+    val can_reuse_active = match existing_opt:
+        case Some(s):
+            (s.state != LoginHandoffStateV1.Authenticated and
+                s.state != LoginHandoffStateV1.Failed and
+                s.state != LoginHandoffStateV1.Cancelled and
+                output_chunk != "" and not is_remote and hook_path == "")
+        case None: false
+
+    var sess = if can_reuse_active:
+        existing_opt.unwrap()
+    else:
+        if hook_path == "" and profile.auth_mode == SubscriptionAuthModeV1.BrowserOAuth:
+            hook_path = login_browser_hook_create_v1(profile.config_dir + "/.login_browser_url.txt").unwrap_or("")
+        _cs_sub_sync_to_agent()
+        match _cs_login_agent.begin_login(profile, is_remote, ssh_target, hook_path, now_ms):
+            case Ok(s): s
+            case Err(e): return "sub login error: " + e
+
+    if output_chunk != "":
+        sess = match _cs_login_agent.ingest_cli_output(sub_id, output_chunk, now_ms):
+            case Ok(s): s
+            case Err(e): return "sub login error: " + e
+
+    var open_note = ""
+    if open_browser and sess.challenge.auth_url != "" and not sess.is_remote:
+        val bres = browser_open_for_login_v1(
+            sess.env_plan.browser_backend,
+            sess.challenge.auth_url,
+            profile.browser_profile_dir,
+            _cs_has_graphical_display()
+        )
+        if bres.error != "":
+            open_note = "\n  browser_open_error: " + bres.error
+        elif bres.launched:
+            open_note = "\n  browser_opened: true"
+        else:
+            open_note = "\n  browser_opened: false (relay shown above)"
+
+    var spawn_note = ""
+    if spawn_login:
+        val exe = cs_resolve_exe(sess.env_plan.program)
+        if exe == "":
+            spawn_note = "\n  spawn_error: '" + sess.env_plan.program + "' not found on PATH"
+        else:
+            val env_pairs = cs_subscription_env_pairs_v1(sess.env_plan, sess.smux_session)
+            match pane_spawn_at_env(sess.smux_session, "login-" + sub_id, exe, sess.env_plan.login_argv, env_pairs, 80, 24, ""):
+                case Ok(p):
+                    spawn_note = "\n  login_pane: " + p.pane_id + " (smux=" + sess.smux_session + ")"
+                case Err(e):
+                    spawn_note = "\n  spawn_error: " + e
+
+    _cs_sub_sync_from_agent()
+    val _save = _cs_sub_save_quiet()
+    _cs_sync_auth_surface_if_mounted(now_ms)
+    _cs_format_login_handoff(profile, sess) + open_note + spawn_note
+
+fn _cs_sub_handle_input(words: [text], now_ms: i64) -> text:
+    if words.len() < 4:
+        return "usage: /sub input <sub_id> <text>"
+    val sub_id = words[2]
+    var parts: [text] = []
+    var i: i64 = 3
+    while i < words.len():
+        parts.push(words[i])
+        i = i + 1
+    val input_text = parts.join(" ")
+    _cs_sub_sync_to_agent()
+    match _cs_login_agent.submit_user_input(sub_id, input_text, now_ms):
+        case Err(e): "sub input error: " + e
+        case Ok(sess):
+            _cs_sub_sync_from_agent()
+            _cs_sync_auth_surface_if_mounted(now_ms)
+            "queued user input for " + sub_id + " (state=" + _cs_handoff_state_label(sess.state) +
+                ", queue_len=" + sess.queued_inputs.len().to_text() + ")"
+
+fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub confirm <sub_id> [--exit-code <n>] [--status-output <text>]"
+    val sub_id = words[2]
+    var has_explicit_code = false
+    var exit_code: i64 = 0
+    var status_output = ""
+    var i: i64 = 3
+    while i < words.len():
+        val flag = words[i]
+        if i + 1 >= words.len():
+            return "sub confirm error: missing value for " + flag
+        val v = words[i + 1]
+        if flag == "--exit-code":
+            exit_code = v.to_i64() ?? -1
+            if exit_code < 0:
+                return "sub confirm error: invalid --exit-code " + v
+            has_explicit_code = true
+        elif flag == "--status-output":
+            status_output = v
+        else:
+            return "sub confirm error: unknown option " + flag
+        i = i + 2
+
+    _cs_sub_sync_to_agent()
+    val confirming = match _cs_login_agent.confirm_browser_complete(sub_id, now_ms):
+        case Ok(s): s
+        case Err(e): return "sub confirm error: " + e
+
+    if not has_explicit_code:
+        if confirming.env_plan.status_argv.len() == 0:
+            _cs_sub_sync_from_agent()
+            val _sv = _cs_sub_save_quiet()
+            _cs_sync_auth_surface_if_mounted(now_ms)
+            return "status check for " + sub_id + " awaiting confirmation: " + confirming.env_plan.program + " has no standalone status command (pass --exit-code 0 after completing browser auth)"
+        val exe = cs_resolve_exe(confirming.env_plan.program)
+        if exe == "":
+            _cs_sub_sync_from_agent()
+            val _sv = _cs_sub_save_quiet()
+            _cs_sync_auth_surface_if_mounted(now_ms)
+            return "cannot verify status for " + sub_id + ": '" + confirming.env_plan.program + "' not found on PATH (pass --exit-code <n>)"
+        val env_pairs = cs_subscription_env_pairs_v1(confirming.env_plan, confirming.smux_session)
+        val env_argv = env_pairs + [exe] + confirming.env_plan.status_argv
+        val res = process_run_timeout("env", env_argv, 10000)
+        exit_code = res.2 as i64
+        status_output = res.0 + "\n" + res.1
+
+    match _cs_login_agent.complete_status_check(sub_id, exit_code, status_output, now_ms):
+        case Err(e): "sub confirm error: " + e
+        case Ok(done_sess):
+            _cs_sub_sync_from_agent()
+            val save_err = _cs_sub_save_quiet()
+            _cs_sync_auth_surface_if_mounted(now_ms)
+            if save_err != "":
+                return "sub confirm save error: " + save_err
+            "confirm[" + sub_id + "] state=" + _cs_handoff_state_label(done_sess.state) +
+                " summary=" + done_sess.status_summary
+
+fn _cs_sub_handle_status(words: [text], now_ms: i64) -> text:
+    var target_sub = ""
+    var scope = _cs_auth_scope
+    var i: i64 = 2
+    while i < words.len():
+        val tok = words[i]
+        if tok == "--scope" and i + 1 < words.len():
+            scope = words[i + 1]
+            i = i + 2
+        elif target_sub == "" and not tok.starts_with("-"):
+            target_sub = tok
+            i = i + 1
+        else:
+            return "usage: /sub status [sub_id] [--scope <scope>]"
+    if target_sub != "":
+        val profile = match _cs_sub_store.find_profile(target_sub):
+            case Some(p): p
+            case None: return "sub status error: subscription not found: " + target_sub
+        match _cs_login_agent.find_session(target_sub):
+            case Some(sess):
+                return _cs_format_login_handoff(profile, sess)
+            case None:
+                val st = _cs_sub_store.profile_status(target_sub)
+                return "sub[" + target_sub + "] provider=" + subscription_provider_name_v1(profile.provider) +
+                    " state=" + _cs_handoff_state_label(st) + " dir=" + profile.config_dir
+    _cs_auth_scope = scope
+    val list_out = _cs_sub_handle_list(["/sub", "list"])
+    match _cs_ensure_auth_surface_synced(now_ms):
+        case Ok(host):
+            match host.render_surface_ui_tree("caret.auth"):
+                case Ok(_tree):
+                    return "scope=" + _cs_auth_scope + "\n" + list_out + "a2ui_surface: caret.auth (synced)"
+                case Err(e):
+                    return "scope=" + _cs_auth_scope + "\n" + list_out + "a2ui_surface_error: " + e
+        case Err(e):
+            return "scope=" + _cs_auth_scope + "\n" + list_out + "a2ui_surface_error: " + e
+
+fn _cs_sub_handle_switch(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub switch <sub_id> [--scope <scope>] [--host <host_id>]"
+    val sub_id = words[2]
+    val profile = match _cs_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return "sub switch error: subscription not found: " + sub_id
+    var scope = _cs_auth_scope
+    var host_id = ""
+    var i: i64 = 3
+    while i < words.len():
+        val flag = words[i]
+        if i + 1 >= words.len():
+            return "sub switch error: missing value for " + flag
+        if flag == "--scope":
+            scope = words[i + 1]
+        elif flag == "--host" or flag == "--remote":
+            host_id = words[i + 1]
+        else:
+            return "sub switch error: unknown option " + flag
+        i = i + 2
+    if host_id != "":
+        var already_reg = false
+        for b in _cs_remote_sub_table.list_remote_subscriptions(host_id, Some(profile.provider)):
+            if b.sub_id == sub_id:
+                already_reg = true
+                break
+        if not already_reg:
+            match _cs_remote_sub_table.register_remote_subscription(host_id, profile, "", true, now_ms):
+                case Err(e): return "sub switch error (remote): " + e
+                case Ok(_): ()
+        else:
+            match _cs_remote_sub_table.switch_remote_subscription(host_id, profile.provider, sub_id):
+                case Err(e): return "sub switch error (remote): " + e
+                case Ok(_): ()
+        match _cs_sub_store.set_active_subscription(host_id, profile.provider, sub_id):
+            case Err(e): return "sub switch error: " + e
+            case Ok(_): ()
+        val _sv = _cs_sub_save_quiet()
+        _cs_sync_auth_surface_if_mounted(now_ms)
+        return "switched " + subscription_provider_name_v1(profile.provider) + " (host=" + host_id + ") -> " + sub_id
+
+    _cs_auth_scope = scope
+    match _cs_sub_store.set_active_subscription(scope, profile.provider, sub_id):
+        case Err(e): return "sub switch error: " + e
+        case Ok(_): ()
+    val save_err = _cs_sub_save_quiet()
+    _cs_sync_auth_surface_if_mounted(now_ms)
+    if save_err != "":
+        return "sub switch save error: " + save_err
+    "switched " + subscription_provider_name_v1(profile.provider) + " (scope=" + scope + ") -> " + sub_id
+
+fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboard, text):
+    if words.len() < 3:
+        return (d, "usage: /sub open <sub_id> [--session <smux>] [--host <host_id>] [-- args...]")
+    val sub_id = words[2]
+    val profile = match _cs_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return (d, "sub open error: subscription not found: " + sub_id)
+    var smux_session = ""
+    var host_id = ""
+    var extra_args: [text] = []
+    var i: i64 = 3
+    var after_dash = false
+    while i < words.len():
+        val w = words[i]
+        if after_dash:
+            extra_args.push(w)
+            i = i + 1
+            continue
+        if w == "--":
+            after_dash = true
+            i = i + 1
+            continue
+        if w == "--session" and i + 1 < words.len():
+            smux_session = words[i + 1]
+            i = i + 2
+            continue
+        if (w == "--host" or w == "--remote") and i + 1 < words.len():
+            host_id = words[i + 1]
+            i = i + 2
+            continue
+        extra_args.push(w)
+        i = i + 1
+
+    if smux_session != "" and _cs_login_agent.find_session(sub_id).?:
+        val _set_s = _cs_login_agent.set_smux_session(sub_id, smux_session)
+
+    val plan = match _cs_login_agent.auto_open_session_plan(_cs_sub_store, sub_id, extra_args):
+        case Ok(p): p
+        case Err(e): return (d, "sub open error: " + e)
+    val target_smux = if smux_session != "": smux_session else: login_env_plan_get_v1(plan, "CARET_SMUX_SESSION")
+
+    if host_id != "":
+        val remote_cmd = match remote_smux_env_command_v1(profile, target_smux, extra_args):
+            case Ok(rc): rc
+            case Err(e): return (d, "sub open error (remote): " + e)
+        _cs_sync_auth_surface_if_mounted(now_ms)
+        return (d, "opened remote plan for " + sub_id + " host=" + host_id +
+            " smux=" + target_smux + "\n  cmd: " + remote_cmd)
+
+    match _cs_sub_store.ensure_profile_dirs(sub_id):
+        case Err(e): return (d, "sub open error: " + e)
+        case Ok(_): ()
+    val exe = cs_resolve_exe(plan.program)
+    if exe == "":
+        return (d, "sub open error: '" + plan.program + "' is not on PATH")
+    val env_pairs = cs_subscription_env_pairs_v1(plan, target_smux)
+    var next_id = d.agents.len() + 1
+    var aid = "a" + next_id.to_text()
+    var collision = true
+    while collision:
+        collision = false
+        for existing in d.agents:
+            if existing.agent_id == aid:
+                collision = true
+                next_id = next_id + 1
+                aid = "a" + next_id.to_text()
+                break
+    match pane_spawn_at_env(target_smux, aid, exe, plan.login_argv, env_pairs, 80, 24, ""):
+        case Err(e):
+            return (d, "sub open error: " + e)
+        case Ok(pane):
+            cs_set_agent_smux_session(d.session, aid, target_smux)
+            val agent = CsAgent(
+                agent_id: aid,
+                spec: plan.program + "@" + sub_id,
+                status: "running",
+                pid: pane.pid,
+                pane_id: pane.pane_id,
+                cpu_pct: -1.0,
+                rss_mb: -1,
+                detail: "smux " + target_smux,
+                subscription_id: sub_id
+            )
+            val next_agents = d.agents + [agent]
+            val next_d = CsDashboard(
+                session: d.session,
+                manager_status: d.manager_status,
+                agents: next_agents,
+                selected: next_agents.len() - 1,
+                input: d.input,
+                log: d.log + ["open " + sub_id + " in smux " + target_smux + " as " + aid],
+                screen: d.screen,
+                pins: d.pins,
+                mru: d.mru
+            )
+            _cs_sync_auth_surface_if_mounted(now_ms)
+            return (cs_refresh(next_d), "opened " + sub_id + " as " + aid + " in pane " + pane.pane_id + " (smux=" + target_smux + ")")
+
+fn _cs_sub_handle_logout(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub logout <sub_id>"
+    val sub_id = words[2]
+    val profile = match _cs_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return "sub logout error: subscription not found: " + sub_id
+    var kept_sessions: [CaretLoginSessionV1] = []
+    for s in _cs_login_agent.sessions:
+        if s.sub_id != sub_id:
+            kept_sessions.push(s)
+    _cs_login_agent.sessions = kept_sessions
+    var idx: i64 = 0
+    while idx < _cs_sub_store.profiles.len():
+        if _cs_sub_store.profiles[idx].sub_id == sub_id:
+            var p = _cs_sub_store.profiles[idx]
+            p.last_verified_at_ms = 0
+            _cs_sub_store.profiles[idx] = p
+            break
+        idx = idx + 1
+    val _st = _cs_sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
+    val save_err = _cs_sub_save_quiet()
+    _cs_sync_auth_surface_if_mounted(now_ms)
+    if save_err != "":
+        return "sub logout save error: " + save_err
+    "logged out " + sub_id + " (" + subscription_provider_name_v1(profile.provider) + ")"
+
+fn _cs_sub_handle_remove(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub remove <sub_id>"
+    val sub_id = words[2]
+    if _cs_login_agent.find_session(sub_id).?:
+        val _c = _cs_login_agent.cancel(sub_id)
+    match _cs_sub_store.remove_profile(sub_id):
+        case Err(e): return "sub remove error: " + e
+        case Ok(_): ()
+    val save_err = _cs_sub_save_quiet()
+    _cs_sync_auth_surface_if_mounted(now_ms)
+    if save_err != "":
+        return "sub remove save error: " + save_err
+    "removed subscription " + sub_id
+
+fn _cs_sub_handle_a2ui(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboard, text):
+    val host = match _cs_ensure_auth_surface_synced(now_ms):
+        case Ok(h): h
+        case Err(e): return (d, "sub a2ui error: " + e)
+    val op = if words.len() >= 3: words[2] else: "summary"
+    if op == "json":
+        match host.export_surface_wire_json("caret.auth"):
+            case Ok(msgs): return (d, msgs.join("\n"))
+            case Err(e): return (d, "sub a2ui error: " + e)
+    if op == "html":
+        match host.render_surface_html("caret.auth"):
+            case Ok(html): return (d, html)
+            case Err(e): return (d, "sub a2ui error: " + e)
+    if op == "draft":
+        if words.len() < 4:
+            return (d, "usage: /sub a2ui draft <text>")
+        var parts: [text] = []
+        var di: i64 = 3
+        while di < words.len():
+            parts.push(words[di])
+            di = di + 1
+        val draft_text = parts.join(" ")
+        match host.edit_surface_draft("caret.auth", "local_operator", "/draft/auth_input", draft_text):
+            case Ok(seq):
+                _cs_auth_ide_host = Some(host)
+                return (d, "auth draft_seq=" + seq.to_string() + " text=" + draft_text)
+            case Err(e):
+                return (d, "sub a2ui error: " + e)
+    if op == "dispatch":
+        if words.len() < 5:
+            return (d, "usage: /sub a2ui dispatch <action> <sub_id> [input]")
+        val action_name = words[3]
+        val sub_id = words[4]
+        var args: [A2uiObjectEntry] = [
+            A2uiObjectEntry(key: "sub_id", value: A2uiValue.Text(value: sub_id))
+        ]
+        var input_val = ""
+        if action_name == "auth.submit_input":
+            if words.len() >= 6:
+                var parts: [text] = []
+                var ii: i64 = 5
+                while ii < words.len():
+                    parts.push(words[ii])
+                    ii = ii + 1
+                input_val = parts.join(" ")
+            else:
+                input_val = host.surface_draft_text("caret.auth", "/draft/auth_input")
+            args.push(A2uiObjectEntry(key: "input", value: A2uiValue.Text(value: input_val)))
+        val dispatched = match host.dispatch_surface_action("caret.auth", action_name, args, now_ms):
+            case Ok(res): res
+            case Err(e): return (d, "sub a2ui dispatch error: " + e)
+        var next_d = d
+        var side_note = ""
+        if action_name == "auth.select":
+            _cs_auth_selected_sub_id = sub_id
+        elif action_name == "auth.login":
+            side_note = _cs_sub_handle_login(["/sub", "login", sub_id], now_ms)
+        elif action_name == "auth.submit_input":
+            side_note = _cs_sub_handle_input(["/sub", "input", sub_id, input_val], now_ms)
+        elif action_name == "auth.confirm":
+            side_note = _cs_sub_handle_confirm(["/sub", "confirm", sub_id], now_ms)
+        elif action_name == "auth.switch":
+            side_note = _cs_sub_handle_switch(["/sub", "switch", sub_id], now_ms)
+        elif action_name == "auth.open_session":
+            val (opened_d, opened_msg) = _cs_sub_handle_open(d, ["/sub", "open", sub_id], now_ms)
+            next_d = opened_d
+            side_note = opened_msg
+        elif action_name == "auth.cancel":
+            if _cs_login_agent.find_session(sub_id).?:
+                match _cs_login_agent.cancel(sub_id):
+                    case Ok(_):
+                        _cs_sub_sync_from_agent()
+                        val _sv = _cs_sub_save_quiet()
+                        side_note = "cancelled " + sub_id
+                    case Err(e):
+                        side_note = "cancel error: " + e
+        val _resync = _cs_ensure_auth_surface_synced(now_ms)
+        return (next_d, dispatched + (if side_note != "": "\n" + side_note else: ""))
+    if op == "summary":
+        val html = host.render_surface_html("caret.auth").unwrap_or("")
+        val draft = host.surface_draft_text("caret.auth", "/draft/auth_input")
+        return (d, "a2ui[caret.auth] scope=" + _cs_auth_scope +
+            " profiles=" + _cs_sub_store.profiles.len().to_string() +
+            " draft=" + draft + "\n" + html)
+    (d, "unknown /sub a2ui subcommand '" + op + "' (expected summary|json|html|draft|dispatch)")
+
+fn _cs_handle_sub_command(d: CsDashboard, trimmed: text, now_ms: i64) -> (CsDashboard, text, bool):
+    _cs_ensure_sub_store()
+    val words = cs_shell_words(trimmed)
+    if words.len() <= 1 or words[1] == "help":
+        return (d, cs_sub_help_text(), false)
+    val raw_sub = words[1]
+    val subcmd = if raw_sub == "use": "switch" else: raw_sub
+    if subcmd == "list":
+        return (d, _cs_sub_handle_list(words), false)
+    if subcmd == "add":
+        return (d, _cs_sub_handle_add(words, now_ms), false)
+    if subcmd == "login":
+        return (d, _cs_sub_handle_login(words, now_ms), false)
+    if subcmd == "input":
+        return (d, _cs_sub_handle_input(words, now_ms), false)
+    if subcmd == "confirm":
+        return (d, _cs_sub_handle_confirm(words, now_ms), false)
+    if subcmd == "status":
+        return (d, _cs_sub_handle_status(words, now_ms), false)
+    if subcmd == "switch":
+        return (d, _cs_sub_handle_switch(words, now_ms), false)
+    if subcmd == "open":
+        val (opened_d, msg) = _cs_sub_handle_open(d, words, now_ms)
+        return (opened_d, msg, false)
+    if subcmd == "logout":
+        return (d, _cs_sub_handle_logout(words, now_ms), false)
+    if subcmd == "remove":
+        return (d, _cs_sub_handle_remove(words, now_ms), false)
+    if subcmd == "a2ui":
+        val (next_d, msg) = _cs_sub_handle_a2ui(d, words, now_ms)
+        return (next_d, msg, false)
+    (d, "unknown /sub subcommand '" + raw_sub + "': /sub help for usage", false)
+
 # One submitted line: the command reducer, then its action. Returns the next
 # dashboard, the outcome to show, and whether the operator quit.
 fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     val trimmed = line.trim()
+    val now_ms = time_now_monotonic_ms()
     if trimmed == "/capabilities":
         return (d, capability_lines(capability_rows(capability_probes_live())).join("\n"), false)
+    if trimmed == "/sub" or trimmed.starts_with("/sub ") or trimmed == "/account" or trimmed.starts_with("/account "):
+        return _cs_handle_sub_command(d, trimmed, now_ms)
+    if trimmed == "/a2ui auth" or trimmed.starts_with("/a2ui auth "):
+        val suffix = if trimmed.byte_len() > 10: trimmed.substring(10, trimmed.byte_len()) else: ""
+        return _cs_handle_sub_command(d, "/sub a2ui" + suffix, now_ms)
     if trimmed == "/a2ui" or trimmed.starts_with("/a2ui "):
-        if not _cs_a2ui_store_ready:
-            _cs_a2ui_store = CaretA2uiSessionStore.new()
-            _cs_a2ui_store_ready = true
+        _cs_ensure_a2ui_store()
         val views = cs_dashboard_session_views(d)
-        val now_ms = time_now_monotonic_ms()
         match _cs_a2ui_store.handle_slash(d, views, trimmed, now_ms):
             case Err(err):
                 return (d, "cs-a2ui error: " + err, false)
             case Ok(out):
+                if trimmed == "/a2ui select" or trimmed.starts_with("/a2ui select "):
+                    val sel_id = _cs_a2ui_store.session_selected_agent_id(d.session)
+                    if sel_id != "":
+                        val (switched_d, _) = cs_handle_command(d, "/switch " + sel_id)
+                        return (switched_d, out, false)
                 return (d, out, false)
     val (after_cmd, action) = cs_handle_command(d, line)
     if action == "quit":
         return (after_cmd, "", true)
-    val (after_action, outcome) = cs_apply_action(after_cmd, action)
+    _cs_ensure_sub_store()
+    val (after_action, outcome) = cs_apply_action_with_subscriptions(
+        after_cmd,
+        action,
+        Some(_cs_sub_store),
+        Some(_cs_login_agent),
+        Some(_cs_remote_sub_table)
+    )
     # Re-poll so the next frame shows the real post-action state rather than
     # the optimistic one the reducer produced.
     (cs_refresh(after_action), outcome, false)
@@ -213,12 +1148,6 @@ fn _same_rows(a: [text], b: [text]) -> bool:
         i = i + 1
     true
 
-fn _char_count(s: text) -> i64:
-    var n = 0
-    for _ch in s.chars():
-        n = n + 1
-    n
-
 # The bytes that bring the screen from `prev` to `next`: only changed rows are
 # rewritten (all of them when `full`), with the cursor hidden while drawing and
 # then parked on the input line, inside one synchronized update (DEC 2026) so
@@ -254,17 +1183,26 @@ fn _cs_char_key(ch: text) -> KeyEvent:
 # Applies a resolved leader route to the dashboard. The live dashboard is a
 # command line (no raw-forward pane), so only agent selection is acted on;
 # every other bound action is reported as not available yet.
-fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
+# PinnedSlot / NextAgent / PrevAgent resolve against display roster order
+# (pinned first, then MRU, then launch order), not launch-index order.
+fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
     if route.kind != KeyRouteKind.Action:
         return d
-    val n = leader_switch_target(route.action, route.slot, d.selected, d.agents.len())
-    if n > 0:
-        val (next, outcome, _quit) = _cs_step(d, "/switch " + n.to_text())
+    val roster = cs_roster_indices(d)
+    val sel_pos = cs_selected_position(d)
+    val n = leader_switch_target(route.action, route.slot, sel_pos, roster.len())
+    if n > 0 and n <= roster.len():
+        val target_id = d.agents[roster[n - 1]].agent_id
+        val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
         return _logged_outcome(next, outcome)
     val status = key_route_status(route)
     if status != "":
         return _logged_outcome(d, status)
     _logged_outcome(d, "leader action not available yet")
+
+fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
+    _cs_leader_apply_via(d, route, _cs_step)
 
 # Pane id of the selected agent, "" when none or unlaunched.
 fn _cs_selected_pane(d: CsDashboard) -> text:
@@ -276,10 +1214,13 @@ fn _cs_focus_text(d: CsDashboard, focus: KeyFocus) -> text:
     focus_label(focus, _cs_selected_pane(d))
 
 # The dashboard as drawn: the focus mode rides on the header status line.
-fn _cs_show_focus(d: CsDashboard, focus: KeyFocus) -> CsDashboard:
+pub fn cs_show_focus(d: CsDashboard, focus: KeyFocus) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: d.manager_status + " · " + _cs_focus_text(d, focus),
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: d.screen)
+        screen: d.screen, pins: d.pins, mru: d.mru)
+
+fn _cs_show_focus(d: CsDashboard, focus: KeyFocus) -> CsDashboard:
+    cs_show_focus(d, focus)
 
 # Publishes the selected agent's (session, pane) binding through session_source
 # and resolves it back. An agent with no pane publishes nothing and selects a
@@ -354,6 +1295,109 @@ fn cs_terminal_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
             d = _cs_leader_apply(d, step.route)
     (d, state, focus, "")
 
+struct CsNativeStep:
+    dashboard: CsDashboard
+    state: LeaderState
+    focus: KeyFocus
+    running: bool
+    refreshed: bool
+    replay: text
+
+fn _cs_native_replay_text(keys: [[u8]], start: i64) -> text:
+    var rest: [u8] = []
+    var i = start
+    while i < keys.len():
+        for b in keys[i]:
+            rest.push(b)
+        i = i + 1
+    match bytes_to_text_checked(rest):
+        case Ok(t): t
+        case Err(_): ""
+
+fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+        keys: [[u8]], orchestrator_visible: bool,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsNativeStep:
+    var d = d0
+    var state = state0
+    var focus = focus0
+    var running = true
+    var refreshed = false
+    # Expand coalesced lone ESC + non-CSI/non-SS3 char (`[27, x]`) into `[27], [x]`.
+    var expanded: [[u8]] = []
+    for k in keys:
+        if k.len() == 2 and k[0] == 27 and k[1] != 91 and k[1] != 79:
+            expanded.push([27])
+            expanded.push([k[1]])
+        else:
+            expanded.push(k)
+    var i = 0
+    while i < expanded.len() and running:
+        val k = expanded[i]
+        i = i + 1
+        if k.len() == 5 and k[0] == 27 and k[1] == 91 and k[2] == 50 and k[3] == 49 and k[4] == 126:
+            val fr = route_workbench_key(state, key_event("f10", k), KeyFocus.NativeView)
+            state = fr.state
+            if fr.route.kind == KeyRouteKind.Action and fr.route.action == LeaderAction.ToggleComposerTerminal:
+                if orchestrator_visible:
+                    d = _logged_outcome(d, "remote pane is read-only")
+                else:
+                    focus = toggle_focus(focus)
+                    d = _logged_outcome(d, _cs_focus_text(d, focus))
+                    return CsNativeStep(dashboard: d, state: state, focus: focus,
+                        running: running, refreshed: refreshed,
+                        replay: _cs_native_replay_text(expanded, i))
+            else:
+                d = _cs_leader_apply_via(d, fr.route, exec_line)
+            continue
+        if k.len() > 1 and k[0] == 27:
+            state = new_leader_state()
+            continue
+        if k.len() == 1 and k[0] == 27:
+            val er = route_workbench_key(state, key_event("esc", k), KeyFocus.NativeView)
+            state = er.state
+            if er.route.kind == KeyRouteKind.Widget:
+                d = _with_input(d, "", d.log)
+            continue
+        match bytes_to_text_checked(k):
+            case Err(_): pass
+            case Ok(ch):
+                val kr = route_workbench_key(state, _cs_char_key(ch), KeyFocus.NativeView)
+                state = kr.state
+                if kr.route.kind != KeyRouteKind.Widget:
+                    if kr.route.kind == KeyRouteKind.Action and kr.route.action == LeaderAction.ToggleComposerTerminal:
+                        if orchestrator_visible:
+                            d = _logged_outcome(d, "remote pane is read-only")
+                            continue
+                        focus = toggle_focus(focus)
+                        d = _logged_outcome(d, _cs_focus_text(d, focus))
+                        return CsNativeStep(dashboard: d, state: state, focus: focus,
+                            running: running, refreshed: refreshed,
+                            replay: _cs_native_replay_text(expanded, i))
+                    d = _cs_leader_apply_via(d, kr.route, exec_line)
+                    continue
+                if ch == "\x03" or ch == "\x04":
+                    running = false
+                elif ch == "\r" or ch == "\n":
+                    val line = d.input
+                    d = _with_input(d, "", d.log)
+                    if line.trim() != "":
+                        val (next, outcome, quit) = exec_line(d, line)
+                        d = _logged_outcome(next, outcome)
+                        refreshed = true
+                        if quit:
+                            running = false
+                elif ch == "\x7f" or ch == "\x08":
+                    d = _with_input(d, _drop_last_char(d.input), d.log)
+                elif ch >= " ":
+                    d = _with_input(d, d.input + ch, d.log)
+    CsNativeStep(dashboard: d, state: state, focus: focus, running: running,
+        refreshed: refreshed, replay: "")
+
+fn _cs_native_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+        keys: [[u8]], session: text) -> CsNativeStep:
+    cs_native_keys_via(d0, state0, focus0, keys,
+        cs_orchestrator_pane_visible_v1(session), _cs_step)
+
 # Requires raw mode to be on already; always leaves it off and the alternate
 # screen closed, whichever way the loop ends.
 fn cs_run_live(session: text) -> CaretLoopResult:
@@ -394,6 +1438,10 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             if remote != "":
                 d = _logged_outcome(d, remote)
                 dirty = true
+            val (a2ui_d, a2ui_changed) = cs_a2ui_tick(d, now)
+            if a2ui_changed:
+                d = a2ui_d
+                dirty = true
         if now - last_refresh >= _CS_REFRESH_MS:
             d = cs_refresh(d)
             last_refresh = now
@@ -414,9 +1462,9 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             last_clock = clock
             dirty = true
         if dirty or full:
-            val frame = cs_frame_rows(_cs_show_focus(d, focus), cols, rows, clock, true,
+            val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
                 cs_orchestrator_pane_surface_v1(session) ?? [])
-            var cursor = 3 + _char_count(d.input)
+            var cursor = 3 + text_cell_width(d.input)
             if cursor > cols:
                 cursor = cols
             val paint = cs_live_paint(prev, frame, full, cursor)
@@ -430,15 +1478,25 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         if chunk == "":
             chunk = pty_read(0, 50)
         if chunk == "":
-            if carry.len() > 0 and focus == KeyFocus.TerminalSurface:
-                # Idle: nothing completed the carried tail (a lone Esc).
+            if carry.len() > 0:
+                # Idle: nothing completed the carried tail (e.g. a lone Esc).
                 val flushed = flush_carry(carry)
                 carry = []
-                val (fd, fs, ff, fr) = _cs_terminal_keys(d, leader_state, focus, flushed, session)
-                d = fd
-                leader_state = fs
-                focus = ff
-                replay = fr
+                if focus == KeyFocus.TerminalSurface:
+                    val (fd, fs, ff, fr) = _cs_terminal_keys(d, leader_state, focus, flushed, session)
+                    d = fd
+                    leader_state = fs
+                    focus = ff
+                    replay = fr
+                else:
+                    val nres = _cs_native_keys(d, leader_state, focus, flushed, session)
+                    d = nres.dashboard
+                    leader_state = nres.state
+                    focus = nres.focus
+                    running = nres.running
+                    replay = nres.replay
+                    if nres.refreshed:
+                        last_refresh = time_now_monotonic_ms()
                 dirty = true
             if time_now_monotonic_ms() - before < 5:
                 instant_empty = instant_empty + 1
@@ -448,57 +1506,29 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             continue
         instant_empty = 0
         dirty = true
+        # Tokenize both TerminalSurface and NativeView byte-safely so coalesced
+        # ESC sequences and trailing UTF-8 / ESC prefixes never drop or corrupt input.
+        val (keys, rest) = split_complete_keys(carry, chunk.bytes())
+        carry = rest
         if focus == KeyFocus.TerminalSurface:
-            # The whole chunk is resolved byte-safely; a split escape sequence
-            # or UTF-8 character waits in `carry` for the next read.
-            val (keys, rest) = split_complete_keys(carry, chunk.bytes())
-            carry = rest
             val (td, ts, tf, tr) = _cs_terminal_keys(d, leader_state, focus, keys, session)
             d = td
             leader_state = ts
             focus = tf
             replay = tr
-            continue
-        # An escape sequence (arrow, function key) is not text input; only an
-        # F10 leader (CARET_LEADER_KEY=f10) is routed through the resolver.
-        if chunk.starts_with("\x1b") and chunk != "\x1b":
-            if chunk == "\x1b[21~":
-                val fr = route_workbench_key(leader_state, key_event("f10", chunk.bytes()), KeyFocus.NativeView)
-                leader_state = fr.state
-                d = _cs_leader_apply(d, fr.route)
-            continue
-        for ch in chunk.chars():
-            if not running:
-                break
-            val kr = route_workbench_key(leader_state, _cs_char_key(ch), KeyFocus.NativeView)
-            leader_state = kr.state
-            if kr.route.kind != KeyRouteKind.Widget:
-                if kr.route.kind == KeyRouteKind.Action and kr.route.action == LeaderAction.ToggleComposerTerminal:
-                    if cs_orchestrator_pane_visible_v1(session):
-                        d = _logged_outcome(d, "remote pane is read-only")
-                        continue
-                    focus = toggle_focus(focus)
-                    d = _logged_outcome(d, _cs_focus_text(d, focus))
-                    continue
-                d = _cs_leader_apply(d, kr.route)
-                continue
-            if ch == "\x03" or ch == "\x04":
-                running = false
-            elif ch == "\r" or ch == "\n":
-                val line = d.input
-                d = _with_input(d, "", d.log)
-                if line.trim() != "":
-                    val (next, outcome, quit) = _cs_step(d, line)
-                    d = _logged_outcome(next, outcome)
-                    last_refresh = time_now_monotonic_ms()
-                    if quit:
-                        running = false
-            elif ch == "\x7f" or ch == "\x08":
-                d = _with_input(d, _drop_last_char(d.input), d.log)
-            elif ch == "\x1b":
-                d = _with_input(d, "", d.log)
-            elif ch >= " ":
-                d = _with_input(d, d.input + ch, d.log)
+            if tf != KeyFocus.TerminalSurface:
+                carry = []
+        else:
+            val nres = _cs_native_keys(d, leader_state, focus, keys, session)
+            d = nres.dashboard
+            leader_state = nres.state
+            focus = nres.focus
+            running = nres.running
+            replay = nres.replay
+            if nres.refreshed:
+                last_refresh = time_now_monotonic_ms()
+            if focus != KeyFocus.NativeView:
+                carry = []
     _live_end()
     val remote_cleanup = cs_orchestrator_remote_close_v1(session)
     if remote_cleanup != "": print_raw(remote_cleanup + "\n")
@@ -591,13 +1621,56 @@ fn _cs_backend_from_args(args: [text]) -> text:
         i = i + 1
     "software"
 
+fn _cs_port_from_args(args: [text]) -> i32:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ui-access-port":
+            if i + 1 >= args.len():
+                return -1
+            return parse_valid_tcp_port(args[i + 1])
+        if a.starts_with("--ui-access-port="):
+            return parse_valid_tcp_port(a[17:a.len()])
+        i = i + 1
+    0
+
+fn _cs_capture_png_from_args(args: [text]) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--capture-png" and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with("--capture-png="):
+            return a[14:a.len()]
+        i = i + 1
+    ""
+
+fn _cs_has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
 # A real terminal gets the live dashboard; a pipe, or a terminal that refuses
 # raw mode, gets the line loop, unless GUI mode is explicitly requested.
 fn main() -> i64:
     val args = get_cli_args()
+    if cs_wants_help(args):
+        print cs_cli_help_text()
+        return 0
     val session = cs_session_from_args(args)
     val ui_mode = cs_resolve_ui_mode(args)
-    if ui_mode == "gui_frame_once" or ui_mode == "gui":
+    val access_port = _cs_port_from_args(args)
+    if access_port < 0:
+        print "Error: --ui-access-port requires a valid TCP port (1..65535)"
+        return 1
+    val capture_png = _cs_capture_png_from_args(args)
+    val demo_roster = _cs_has_flag(args, "--demo-roster")
+    val frame_once = ui_mode == "gui_frame_once" or _cs_has_flag(args, "--frame-once")
+    if not frame_once and (_cs_has_flag(args, "--gui-native") or (ui_mode == "gui" and (access_port > 0 or capture_png != "" or demo_roster))):
+        val backend = _cs_backend_from_args(args)
+        return run_cs_native_gui(session, backend, demo_roster, access_port, capture_png)
+    if frame_once or ui_mode == "gui":
         val backend = _cs_backend_from_args(args)
         val dash = cs_refresh(cs_dashboard_new(session))
         val frame = cs_render_gui_frame(dash, 960, 600, backend)
@@ -605,7 +1678,7 @@ fn main() -> i64:
         if frame.pixels.len() == 0:
             return 1
         return 0
-    if ui_mode == "a2ui" or ui_mode == "a2ui_json":
+    if ui_mode == "a2ui" or ui_mode == "a2ui_json" or ui_mode == "a2ui_html":
         val dash = cs_refresh(cs_dashboard_new(session))
         val views = cs_dashboard_session_views(dash)
         val now_ms = time_now_monotonic_ms()
@@ -628,10 +1701,17 @@ fn main() -> i64:
                                 case Err(jerr):
                                     print "cs-a2ui-error: " + jerr
                                     return 1
+                        elif ui_mode == "a2ui_html":
+                            match host.render_live_html():
+                                case Ok(html):
+                                    print html
+                                case Err(herr):
+                                    print "cs-a2ui-error: " + herr
+                                    return 1
                         else:
                             print host.render_summary_line(tree)
                         return 0
-    if cs_live_input_supported(sosix_platform(), terminal_stdin_is_tty(), terminal_stdout_is_tty()) and terminal_enter_raw_mode():
+    if cs_live_input_supported(sosix_platform(), terminal_stdin_is_tty(), terminal_stdout_is_tty()) and terminal_install_recovery() and terminal_enter_raw_mode():
         if cs_run_live(session).ok:
             return 0
         return 1
@@ -640,4 +1720,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode
+export cs_terminal_keys_via, cs_native_keys_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step

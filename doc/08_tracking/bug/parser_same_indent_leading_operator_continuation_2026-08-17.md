@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-17
-**Status:** OPEN — **BLOCKED 2026-11-11 (lane compiler6): grammar-owner decision + Rust seed rebuild required; see the 2026-11-11 addendum at the end of this file.**
+**Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING (owner decision 2026-11-29; Rust seed updated & tested, pure-Simple frontend updated — full self-hosted rebuild pending)
 See "Why the obvious fix is wrong" below. Reproduced again 2026-08-17; reproduced once more on the fresh seed (build 46fe8f6b6def) by lane compiler6 on 2026-11-11.
 **Severity:** MEDIUM — `src/lib/nogc_async_mut/wm/wm_optimization.spl` (and every
 module importing it) fails to parse
@@ -221,3 +221,20 @@ pure-frontend change and the negative coverage this record already demands
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lane compiler6: OPEN/BLOCKED. Same-indent +/- continuation still fails on this lane binary (by seed design, binary.rs indent_required, citing this record cross_query.spl:137 hazard); the record itself demands a disambiguation rule, which is a grammar-owner decision, plus a seed rebuild. No in-lane change.
+
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Still OPEN, BLOCKED on a grammar-owner decision.** Repro still fails (`found Plus`). The seed rejects same-indent +/-/* deliberately because of the `-1` implicit-return hazard (cross_query.spl:137). No semantics invented here.
+
+## Resolution 2026-11-29 (owner decision 2026-11-29)
+
+Per owner decision 2026-11-29: a line starting with ANY binary operator (`+`, `-`, `*`, `/`, `%`, `**`, `|>`, `and`, `or`, comparison ops, `??`, `as`, bitwise/shift ops, etc.) at the SAME indent as the previous expression line continues that expression. A unary `-1` intended as a standalone/implicit-return line at the same indent must now be written `return -1` (and same-indent `*ptr = v` after an expression line is written `(*ptr) = v`).
+
+Implemented in both front ends:
+- **Rust seed parser** (`src/compiler_rust/parser/src/expressions/binary.rs`, `postfix.rs`, `parser_helpers.rs`): removed `indent_required` / `peek_indented_operator_continuation` restriction on `+`/`-`/`*`/comparison/`??`, added same-indent/leading continuation for `**` and `as`.
+- **Pure-Simple frontend** (`src/compiler/10.frontend/core/lexer_struct.spl`, `tokens.spl`): `leading_op_continues` now uses `indent_level < current_indent`, added `next_nonblank_line_from` so blank/comment lines agree with `handle_indentation`, routed `|>`/`||` through `leading_op_continues`, and added `TOK_KW_TRUE`/`TOK_KW_FALSE` to `token_can_end_expr`.
+- **Codebase audit**: rewrote standalone same-indent `-x` lines across `src/` and `test/` (including `cross_query.spl:140`, `core_process.spl:657`, `core_array.spl:791`, `pixel_format.spl:19`, etc.) to `return -x`, and `(*ptr) = ...` in `interrupt.spl` and `arena.spl`.
+- **Tests & docs**: updated `leading_operator_indent_gate.rs`, `leading_comparison_continuation.rs`, `multiline_shapes_test.rs`, added `test/01_unit/compiler/parser_same_indent_leading_operator_continuation_spec.spl`, updated `doc/07_guide/quick_reference/syntax_quick_reference.md`.
+
+Status is `fix-implemented-verification-pending` until a full self-hosted Stage-2/Stage-3 build verifies the pure-Simple frontend directly.

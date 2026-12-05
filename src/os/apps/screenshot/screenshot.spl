@@ -1,47 +1,433 @@
+# Screenshot App — Interactive Pure-Simple CutefishOS Capture Utility
+#
+# Supports full-screen, active-window, and region capture modes, delay
+# countdown (0s/3s/5s/10s), cursor inclusion toggle, countdown tick progression,
+# preview metadata, save path generation, copy-to-clipboard, and bounded history.
+
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
-use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, label, checkbox, statusbar,
+    build_tree_with_title
+}
+
+val MAX_CAPTURE_HISTORY: i32 = 16
+val DEFAULT_SCREEN_WIDTH: i32 = 1280
+val DEFAULT_SCREEN_HEIGHT: i32 = 720
+val DEFAULT_WINDOW_WIDTH: i32 = 800
+val DEFAULT_WINDOW_HEIGHT: i32 = 600
+val DEFAULT_REGION_WIDTH: i32 = 640
+val DEFAULT_REGION_HEIGHT: i32 = 480
+
+# ============================================================================
+# Capture Record Model
+# ============================================================================
+
+struct ScreenshotCapture:
+    id: i32
+    mode: text
+    width: i32
+    height: i32
+    include_cursor: bool
+    format: text
+    size_kb: i32
+    filename: text
+    save_path: text
+    copied_to_clipboard: bool
+    saved_to_disk: bool
+
+fn _pad_seq(n: i32) -> text:
+    val safe = if n < 0: 0 else: n
+    if safe < 10:
+        return "000{safe}"
+    if safe < 100:
+        return "00{safe}"
+    if safe < 1000:
+        return "0{safe}"
+    "{safe}"
+
+fn estimate_png_size_kb(width: i32, height: i32) -> i32:
+    """Estimate deterministic PNG capture size in KB from pixel dimensions."""
+    if width <= 0 or height <= 0:
+        return 1
+    val pixels: i64 = (width as i64) * (height as i64)
+    val kb64: i64 = (pixels / 10240) * 3 + ((pixels % 10240) * 3) / 10240
+    if kb64 < 1:
+        return 1
+    if kb64 > 2147483647:
+        return 2147483647
+    kb64 as i32
+
+# ============================================================================
+# ScreenshotApp
+# ============================================================================
 
 class ScreenshotApp:
+    mode: text
+    delay_seconds: i32
+    include_cursor: bool
+    save_dir: text
+    format: text
+    region_x: i32
+    region_y: i32
+    region_w: i32
+    region_h: i32
+    capture_state: text
+    countdown_remaining: i32
+    capture_seq: i32
+    last_capture: ScreenshotCapture?
+    history: [ScreenshotCapture]
+    clipboard_text: text
+    status_message: text
 
     static fn new() -> ScreenshotApp:
-        ScreenshotApp()
+        ScreenshotApp(
+            mode: "full",
+            delay_seconds: 0,
+            include_cursor: true,
+            save_dir: "~/Pictures/Screenshots",
+            format: "PNG",
+            region_x: 160,
+            region_y: 120,
+            region_w: DEFAULT_REGION_WIDTH,
+            region_h: DEFAULT_REGION_HEIGHT,
+            capture_state: "idle",
+            countdown_remaining: 0,
+            capture_seq: 0,
+            last_capture: None,
+            history: [],
+            clipboard_text: "",
+            status_message: "Ready to capture"
+        )
+
+    # ------------------------------------------------------------------------
+    # Configuration Methods
+    # ------------------------------------------------------------------------
+
+    me set_mode(new_mode: text) -> bool:
+        if new_mode == "full" or new_mode == "fullscreen":
+            self.mode = "full"
+            self.status_message = "Mode: Full Screen"
+            return true
+        if new_mode == "window":
+            self.mode = "window"
+            self.status_message = "Mode: Active Window"
+            return true
+        if new_mode == "region":
+            self.mode = "region"
+            self.status_message = "Mode: Selected Region ({self.region_w}x{self.region_h})"
+            return true
+        false
+
+    me set_delay(seconds: i32) -> bool:
+        if seconds == 0 or seconds == 3 or seconds == 5 or seconds == 10:
+            self.delay_seconds = seconds
+            self.status_message = "Delay set to {seconds}s"
+            return true
+        false
+
+    me set_region(x: i32, y: i32, w: i32, h: i32):
+        var cx = if x < 0: 0 else: x
+        var cy = if y < 0: 0 else: y
+        if cx > DEFAULT_SCREEN_WIDTH - 16: cx = DEFAULT_SCREEN_WIDTH - 16
+        if cy > DEFAULT_SCREEN_HEIGHT - 16: cy = DEFAULT_SCREEN_HEIGHT - 16
+        val max_w = DEFAULT_SCREEN_WIDTH - cx
+        val max_h = DEFAULT_SCREEN_HEIGHT - cy
+        self.region_x = cx
+        self.region_y = cy
+        self.region_w = if w < 16: 16 else if w > max_w: max_w else: w
+        self.region_h = if h < 16: 16 else if h > max_h: max_h else: h
+        self.status_message = "Region: {self.region_w}x{self.region_h} at ({self.region_x},{self.region_y})"
+
+    me toggle_cursor():
+        self.include_cursor = not self.include_cursor
+        val tag = if self.include_cursor: "ON" else: "OFF"
+        self.status_message = "Include cursor: {tag}"
+
+    # ------------------------------------------------------------------------
+    # Capture & Countdown State Machine
+    # ------------------------------------------------------------------------
+
+    me _complete_capture():
+        if self.capture_seq >= 2147483647:
+            self.capture_seq = 0
+        self.capture_seq = self.capture_seq + 1
+        var w = DEFAULT_SCREEN_WIDTH
+        var h = DEFAULT_SCREEN_HEIGHT
+        if self.mode == "window":
+            w = DEFAULT_WINDOW_WIDTH
+            h = DEFAULT_WINDOW_HEIGHT
+        else if self.mode == "region":
+            w = self.region_w
+            h = self.region_h
+        val seq_str = _pad_seq(self.capture_seq)
+        val filename = "screenshot_{self.mode}_{seq_str}.png"
+        val save_path = "{self.save_dir}/{filename}"
+        val cap = ScreenshotCapture(
+            id: self.capture_seq,
+            mode: self.mode,
+            width: w,
+            height: h,
+            include_cursor: self.include_cursor,
+            format: self.format,
+            size_kb: estimate_png_size_kb(w, h),
+            filename: filename,
+            save_path: save_path,
+            copied_to_clipboard: false,
+            saved_to_disk: false
+        )
+        self.last_capture = Some(cap)
+        val hlen = self.history.len()
+        if hlen >= MAX_CAPTURE_HISTORY:
+            var i: i64 = 0
+            while i + 1 < hlen:
+                self.history[i] = self.history[i + 1]
+                i = i + 1
+            self.history[hlen - 1] = cap
+        else:
+            self.history.push(cap)
+        self.capture_state = "captured"
+        self.countdown_remaining = 0
+        self.status_message = "Captured {w}x{h} ({self.mode}) -> {save_path}"
+
+    me trigger_capture():
+        """Start capture immediately (0s delay) or begin countdown (> 0s delay)."""
+        if self.delay_seconds <= 0:
+            self._complete_capture()
+        else:
+            self.capture_state = "countdown"
+            self.countdown_remaining = self.delay_seconds
+            self.status_message = "Capturing in {self.countdown_remaining}s..."
+
+    me tick(seconds: i32):
+        """Advance an active capture countdown by `seconds`."""
+        if self.capture_state != "countdown":
+            return
+        if seconds <= 0:
+            return
+        if seconds >= self.countdown_remaining:
+            self._complete_capture()
+        else:
+            self.countdown_remaining = self.countdown_remaining - seconds
+            self.status_message = "Capturing in {self.countdown_remaining}s..."
+
+    me cancel_countdown():
+        if self.capture_state == "countdown":
+            self.capture_state = "idle"
+            self.countdown_remaining = 0
+            self.status_message = "Capture cancelled"
+
+    me save_capture() -> bool:
+        """Mark the current capture as saved to its save_path."""
+        if self.capture_state == "countdown":
+            self.status_message = "Cannot save while countdown is active"
+            return false
+        if val c = self.last_capture:
+            val updated = ScreenshotCapture(
+                id: c.id,
+                mode: c.mode,
+                width: c.width,
+                height: c.height,
+                include_cursor: c.include_cursor,
+                format: c.format,
+                size_kb: c.size_kb,
+                filename: c.filename,
+                save_path: c.save_path,
+                copied_to_clipboard: c.copied_to_clipboard,
+                saved_to_disk: true
+            )
+            self.last_capture = Some(updated)
+            val hlen = self.history.len()
+            if hlen > 0 and self.history[hlen - 1].id == updated.id:
+                self.history[hlen - 1] = updated
+            self.capture_state = "saved"
+            self.status_message = "Saved to {updated.save_path}"
+            return true
+        self.status_message = "No screenshot to save"
+        false
+
+    me copy_to_clipboard() -> bool:
+        """Copy the current capture metadata/path to the clipboard state."""
+        if self.capture_state == "countdown":
+            self.status_message = "Cannot copy while countdown is active"
+            return false
+        if val c = self.last_capture:
+            val updated = ScreenshotCapture(
+                id: c.id,
+                mode: c.mode,
+                width: c.width,
+                height: c.height,
+                include_cursor: c.include_cursor,
+                format: c.format,
+                size_kb: c.size_kb,
+                filename: c.filename,
+                save_path: c.save_path,
+                copied_to_clipboard: true,
+                saved_to_disk: c.saved_to_disk
+            )
+            self.last_capture = Some(updated)
+            val hlen = self.history.len()
+            if hlen > 0 and self.history[hlen - 1].id == updated.id:
+                self.history[hlen - 1] = updated
+            self.clipboard_text = "image/png:{updated.save_path}:{updated.width}x{updated.height}"
+            self.status_message = "Copied {updated.filename} to clipboard"
+            return true
+        self.status_message = "No screenshot to copy"
+        false
+
+    me discard_capture():
+        """Discard the active screenshot preview and return to idle."""
+        self.last_capture = None
+        self.capture_state = "idle"
+        self.countdown_remaining = 0
+        self.status_message = "Preview discarded"
+
+    # ------------------------------------------------------------------------
+    # Action & Keyboard Dispatch
+    # ------------------------------------------------------------------------
+
+    me handle_action(action: text):
+        """Dispatch interactive Screenshot UI actions."""
+        if action == "screenshot.mode.full":
+            self.set_mode("full")
+        else if action == "screenshot.mode.window":
+            self.set_mode("window")
+        else if action == "screenshot.mode.region":
+            self.set_mode("region")
+        else if action == "screenshot.capture.fullscreen":
+            self.set_mode("full")
+            self.trigger_capture()
+        else if action == "screenshot.capture.window":
+            self.set_mode("window")
+            self.trigger_capture()
+        else if action == "screenshot.capture.region":
+            self.set_mode("region")
+            self.trigger_capture()
+        else if action == "screenshot.capture" or action == "screenshot.take":
+            self.trigger_capture()
+        else if action == "screenshot.delay.0":
+            self.set_delay(0)
+        else if action == "screenshot.delay.3":
+            self.set_delay(3)
+        else if action == "screenshot.delay.5":
+            self.set_delay(5)
+        else if action == "screenshot.delay.10":
+            self.set_delay(10)
+        else if action == "screenshot.toggle_cursor":
+            self.toggle_cursor()
+        else if action == "screenshot.cancel":
+            self.cancel_countdown()
+        else if action == "screenshot.save":
+            self.save_capture()
+        else if action == "screenshot.copy":
+            self.copy_to_clipboard()
+        else if action == "screenshot.discard":
+            self.discard_capture()
+
+    me handle_key(key: text):
+        """Dispatch keyboard shortcuts."""
+        match key:
+            "1": self.set_mode("full")
+            "2": self.set_mode("window")
+            "3": self.set_mode("region")
+            "0": self.set_delay(0)
+            "d":
+                if self.delay_seconds == 0: self.set_delay(3)
+                else if self.delay_seconds == 3: self.set_delay(5)
+                else if self.delay_seconds == 5: self.set_delay(10)
+                else: self.set_delay(0)
+            "c": self.toggle_cursor()
+            "enter": self.trigger_capture()
+            "Enter": self.trigger_capture()
+            "space": self.trigger_capture()
+            "Space": self.trigger_capture()
+            " ": self.trigger_capture()
+            "s": self.save_capture()
+            "y": self.copy_to_clipboard()
+            "escape":
+                if self.capture_state == "countdown":
+                    self.cancel_countdown()
+                else:
+                    self.discard_capture()
+            "Escape":
+                if self.capture_state == "countdown":
+                    self.cancel_countdown()
+                else:
+                    self.discard_capture()
+            _: pass_do_nothing
+
+    # ------------------------------------------------------------------------
+    # UI Builder
+    # ------------------------------------------------------------------------
 
     me build_ui() -> UISession:
+        """Build the interactive CutefishOS Screenshot widget tree."""
+        val lbl_full = if self.mode == "full": "[Full Screen]" else: "Full Screen"
+        val lbl_win = if self.mode == "window": "[Window]" else: "Window"
+        val lbl_reg = if self.mode == "region": "[Region]" else: "Region"
+
         val capture_modes = panel("capture_modes", "Capture Mode", [
             row("mode_row", [
-                button("btn_fullscreen", "Full Screen", "screenshot.capture.fullscreen"),
-                button("btn_window", "Window", "screenshot.capture.window"),
-                button("btn_region", "Region", "screenshot.capture.region")
+                button("btn_mode_full", lbl_full, "screenshot.mode.full"),
+                button("btn_mode_window", lbl_win, "screenshot.mode.window"),
+                button("btn_mode_region", lbl_reg, "screenshot.mode.region"),
+                button("btn_capture_now", "Capture", "screenshot.capture")
             ])
         ])
+
+        val d0 = if self.delay_seconds == 0: "[0s]" else: "0s"
+        val d3 = if self.delay_seconds == 3: "[3s]" else: "3s"
+        val d5 = if self.delay_seconds == 5: "[5s]" else: "5s"
+        val d10 = if self.delay_seconds == 10: "[10s]" else: "10s"
+        val cur_lbl = if self.include_cursor: "Include Cursor: ON" else: "Include Cursor: OFF"
 
         val capture_options = panel("capture_options", "Options", [
             row("delay_row", [
-                label("delay_label", "Delay (s):"),
-                button("btn_delay_0", "0", "screenshot.delay.0"),
-                button("btn_delay_3", "3", "screenshot.delay.3"),
-                button("btn_delay_5", "5", "screenshot.delay.5")
+                label("delay_label", "Delay:"),
+                button("btn_delay_0", d0, "screenshot.delay.0"),
+                button("btn_delay_3", d3, "screenshot.delay.3"),
+                button("btn_delay_5", d5, "screenshot.delay.5"),
+                button("btn_delay_10", d10, "screenshot.delay.10")
+            ]),
+            row("cursor_row", [
+                checkbox("chk_cursor", "Include Mouse Cursor", self.include_cursor),
+                button("btn_toggle_cursor", cur_lbl, "screenshot.toggle_cursor")
             ]),
             row("save_row", [
                 label("save_label", "Save to:"),
-                text_widget("save_location", "~/Pictures/Screenshots")
+                text_widget("save_location", self.save_dir)
             ])
         ])
 
-        val preview_area = panel("preview_area", "Preview", [
-            text_widget("preview_placeholder", "[Screenshot Preview]")
-        ])
+        var preview_children: [WidgetNode] = []
+        if self.capture_state == "countdown":
+            preview_children.push(text_widget("preview_countdown", "Capturing ({self.mode}) in {self.countdown_remaining}s..."))
+            preview_children.push(button("btn_cancel_countdown", "Cancel Countdown", "screenshot.cancel"))
+        else if val cap = self.last_capture:
+            val cur_txt = if cap.include_cursor: "Yes" else: "No"
+            val saved_txt = if cap.saved_to_disk: "Saved" else: "Unsaved"
+            val clip_txt = if cap.copied_to_clipboard: "Copied" else: "Not copied"
+            preview_children.push(text_widget("preview_meta", "Captured: {cap.filename} ({cap.width}x{cap.height} {cap.format}, ~{cap.size_kb} KB)"))
+            preview_children.push(text_widget("preview_details", "Mode: {cap.mode}  |  Cursor: {cur_txt}  |  Disk: {saved_txt}  |  Clipboard: {clip_txt}"))
+            preview_children.push(text_widget("preview_path", "Path: {cap.save_path}"))
+        else:
+            preview_children.push(text_widget("preview_placeholder", "[Ready — Mode: {self.mode}, Delay: {self.delay_seconds}s]"))
+
+        val preview_area = panel("preview_area", "Preview ({self.capture_state})", preview_children)
 
         val actions = panel("screenshot_actions", "Actions", [
             row("action_row", [
                 button("btn_save", "Save", "screenshot.save"),
-                button("btn_copy", "Copy", "screenshot.copy"),
+                button("btn_copy", "Copy to Clipboard", "screenshot.copy"),
                 button("btn_discard", "Discard", "screenshot.discard")
             ])
         ])
 
-        val status = statusbar("screenshot_status", "Ready", "PNG | ~/Pictures/Screenshots")
+        val status = statusbar(
+            "screenshot_status",
+            self.status_message,
+            "{self.format} | {self.save_dir} | {self.history.len()}/{MAX_CAPTURE_HISTORY} captures"
+        )
 
         val root = column("screenshot_root", [
             capture_modes,
@@ -53,3 +439,6 @@ class ScreenshotApp:
 
         val tree = build_tree_with_title(root, "Screenshot", "dark")
         UISession.new(tree)
+
+export ScreenshotApp, ScreenshotCapture
+export MAX_CAPTURE_HISTORY, estimate_png_size_kb

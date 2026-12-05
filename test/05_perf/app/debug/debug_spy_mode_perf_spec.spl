@@ -1,0 +1,224 @@
+# @req REQ-SSPEC-PERF NFR-005
+# @tag: perf, debug, spy, xray, trace
+# @manual_section: Debug Spy Mode Performance
+"""
+# Debug Spy Mode Performance Specification
+
+Measures throughput, scaling, and latency of Debug Spy Mode components:
+- `trace_profile_fold_v1` over nested multi-context raw-edge event streams
+- `XraySpyV1.ingest`, `lost`, `log_lines`, and `profile`
+- `BmSpyDrainV1` + `bm_spy_emit` ring drain and fold
+- `DebugServiceV1` `authorize_at` windowed rate limiting and receipt eviction
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.io.time_ops.{time_now_nanos}
+use std.common.trace.observer_contract_v1.{
+    TraceEventV1, TraceEventKindV1, TraceConfigV1, TraceSelectionV1,
+    TraceInstrumentationV1, TraceBackendV1, TraceConsistencyV1, TracePatchModeV1,
+    TraceSiteV1,
+}
+use std.common.trace.observer_profile_v1.{trace_profile_fold_v1}
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{
+    XrayLlvmLeafV1, XRAY_LLVM_STATUS_INVALID_ID_V1, XRAY_LLVM_STATUS_SUCCESS_V1
+}
+use std.nogc_sync_mut.trace.observer_native_channel_v1.{trace_native_channel_close_v1}
+use std.nogc_sync_mut.trace.xray_spy_v1.{XrayBackendV1, XraySpyV1}
+use std.spy.bm_spy_emitter.{bm_spy_init, bm_spy_emit}
+use std.nogc_sync_mut.trace.bm_spy_drain_v1.{BmSpyDrainV1}
+use std.common.debug.contracts_v1.{
+    DebugRootOperationV1, DebugPerturbationV1, debug_policy_development_v1
+}
+use std.common.debug.service_v1.{DebugServiceV1}
+
+class SpyPerfFakeLeaf:
+    slots: [i64]
+    arena: i64
+
+impl XrayLlvmLeafV1 for SpyPerfFakeLeaf:
+    fn sled_kind() -> TraceBackendV1:
+        TraceBackendV1.Llvm
+    fn max_function_id() -> i64:
+        self.slots.len()
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        self.arena = arena
+        1
+    me patch_function(id: i64) -> i64:
+        if id < 1 or id > self.slots.len():
+            return XRAY_LLVM_STATUS_INVALID_ID_V1
+        self.slots[id - 1] = 1
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me unpatch_function(id: i64) -> i64:
+        if id < 1 or id > self.slots.len():
+            return XRAY_LLVM_STATUS_INVALID_ID_V1
+        self.slots[id - 1] = 0
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me close(arena: i64) -> i64:
+        unsafe(capabilities: [ffi]): trace_native_channel_close_v1(arena)
+
+fn make_spy_names(n: i64) -> [text]:
+    var names: [text] = []
+    var i: i64 = 0
+    while i < n:
+        names.push("fn_{i}")
+        i = i + 1
+    names
+
+fn make_spy(num_sites: i64) -> XraySpyV1:
+    var slots: [i64] = []
+    var i: i64 = 0
+    while i < num_sites:
+        slots.push(0)
+        i = i + 1
+    val leaf = SpyPerfFakeLeaf(slots: slots, arena: 0)
+    XraySpyV1.create(XrayBackendV1.linux(leaf, make_spy_names(num_sites)), 1u64, 64)
+
+fn make_edge_event(kind: TraceEventKindV1, fn_id: u32, ctx: u64, seq: u64, ts: u64) -> TraceEventV1:
+    TraceEventV1(
+        kind: kind, flags: 0u16, generation: 1u64, module_instance: 1u64,
+        function_id: fn_id, site_id: fn_id, context_id: ctx,
+        sequence: seq, timestamp: ts, span_token: 0u64,
+        payload0: 0u64, payload1: 0u64, payload2: 0u64,
+    )
+
+fn make_loss_event(ctx: u64, seq: u64, lost: u64) -> TraceEventV1:
+    TraceEventV1(
+        kind: TraceEventKindV1.Loss, flags: 0u16, generation: 1u64, module_instance: 1u64,
+        function_id: 0u32, site_id: 0u32, context_id: ctx,
+        sequence: seq, timestamp: seq * 10u64, span_token: 0u64,
+        payload0: lost, payload1: 0u64, payload2: 0u64,
+    )
+
+fn build_nested_stream(rounds: i64, depth: i64, num_contexts: i64) -> [TraceEventV1]:
+    var events: [TraceEventV1] = []
+    var r: i64 = 0
+    var seqs: [u64] = []
+    var c: i64 = 0
+    while c < num_contexts:
+        seqs.push(0u64)
+        c = c + 1
+    var ts: u64 = 100u64
+    while r < rounds:
+        val ctx_idx = r % num_contexts
+        val ctx = (ctx_idx + 1) as u64
+        var d: i64 = 0
+        while d < depth:
+            seqs[ctx_idx] = seqs[ctx_idx] + 1u64
+            ts = ts + 10u64
+            val fn_id = ((d % 32) + 1) as u32
+            events.push(make_edge_event(TraceEventKindV1.Entry, fn_id, ctx, seqs[ctx_idx], ts))
+            d = d + 1
+        d = depth - 1
+        while d >= 0:
+            seqs[ctx_idx] = seqs[ctx_idx] + 1u64
+            ts = ts + 10u64
+            val fn_id = ((d % 32) + 1) as u32
+            events.push(make_edge_event(TraceEventKindV1.Exit, fn_id, ctx, seqs[ctx_idx], ts))
+            d = d - 1
+        r = r + 1
+    events
+
+describe "Debug Spy Mode performance":
+    it "folds deep nested multi-context edge streams quickly":
+        step("Build 2000-event nested stream (depth 20, 4 contexts)")
+        val events = build_nested_stream(50, 20, 4)
+        expect(events.len()).to_equal(2000)
+        val t0 = time_now_nanos()
+        val profile = trace_profile_fold_v1(events)
+        val elapsed_us = (time_now_nanos() - t0) / 1000
+        print "[spy-bench] trace_profile_fold_v1_2000_d20: {elapsed_us} us (funcs={profile.functions.len()})"
+        expect(profile.events).to_equal(2000u64)
+        expect(profile.unmatched_exits).to_equal(0u64)
+        expect(profile.open_entries).to_equal(0u64)
+        expect(elapsed_us).to_be_less_than(15000000)
+
+    it "ingests multi-batch multi-context streams and formats log_lines without redundant overhead":
+        step("Create XraySpyV1 with 32 sites and ingest 40 batches across 8 contexts")
+        var spy = make_spy(32)
+        var seqs: [u64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        val t0 = time_now_nanos()
+        var batch_i: i64 = 0
+        while batch_i < 40:
+            var batch: [TraceEventV1] = []
+            var j: i64 = 0
+            while j < 48:
+                val cidx = j % 8
+                val ctx = (cidx + 1) as u64
+                seqs[cidx] = seqs[cidx] + 1u64
+                val fn_id = ((j % 32) + 1) as u32
+                batch.push(make_edge_event(TraceEventKindV1.Entry, fn_id, ctx, seqs[cidx], seqs[cidx] * 10u64))
+                seqs[cidx] = seqs[cidx] + 1u64
+                batch.push(make_edge_event(TraceEventKindV1.Exit, fn_id, ctx, seqs[cidx], seqs[cidx] * 10u64 + 5u64))
+                j = j + 1
+            if batch_i % 5 == 0:
+                seqs[0] = seqs[0] + 1u64
+                batch.push(make_loss_event(1u64, seqs[0], 1u64))
+            val res = spy.ingest(batch)
+            expect(res.is_ok()).to_equal(true)
+            batch_i = batch_i + 1
+        val ingest_us = (time_now_nanos() - t0) / 1000
+
+        val t1 = time_now_nanos()
+        var lost_sum: u64 = 0u64
+        var k: i64 = 0
+        while k < 50:
+            lost_sum = lost_sum + spy.lost()
+            k = k + 1
+        val lost_us = (time_now_nanos() - t1) / 1000
+
+        val t2 = time_now_nanos()
+        val lines = spy.log_lines()
+        val lines_us = (time_now_nanos() - t2) / 1000
+
+        val t3 = time_now_nanos()
+        val prof = spy.profile()
+        val prof_us = (time_now_nanos() - t3) / 1000
+
+        print "[spy-bench] xray_spy_ingest_3848: {ingest_us} us"
+        print "[spy-bench] xray_spy_lost_50x: {lost_us} us (lost_sum={lost_sum})"
+        print "[spy-bench] xray_spy_log_lines_3840: {lines_us} us (lines={lines.len()})"
+        print "[spy-bench] xray_spy_profile_3848: {prof_us} us (events={prof.events})"
+
+        expect(lost_sum).to_equal(400u64)
+        expect(lines.len()).to_equal(3840)
+        expect(prof.events).to_equal(3848u64)
+        expect(ingest_us).to_be_less_than(15000000)
+
+    it "drains bare-metal spy ring and folds into observer profile cleanly":
+        bm_spy_init()
+        var i: i64 = 0
+        while i < 120:
+            bm_spy_emit(1, 1, 1000 + i * 10)
+            bm_spy_emit(2, 1, 1005 + i * 10)
+            i = i + 1
+        var drain = BmSpyDrainV1(generation: 1u64, module_instance: 1u64, context_id: 1u64, next_sequence: 1u64)
+        val t0 = time_now_nanos()
+        val drained = drain.drain()
+        val drain_us = (time_now_nanos() - t0) / 1000
+        expect(drained.is_ok()).to_equal(true)
+        val events = drained.unwrap()
+        val prof = trace_profile_fold_v1(events)
+        print "[spy-bench] bm_spy_drain_240: {drain_us} us (events={events.len()}, funcs={prof.functions.len()})"
+        expect(events.len()).to_equal(240)
+        expect(prof.unmatched_exits).to_equal(0u64)
+
+    it "executes windowed DebugServiceV1 authorize_at past max_receipts capacity":
+        var service = DebugServiceV1.create()
+        var policy = debug_policy_development_v1()
+        policy.ttl_ms = -1
+        policy.rate_limit_per_minute = 100000
+        val session_id = service.open_session("sha256:spy-service-bench", policy)?
+        val t0 = time_now_nanos()
+        var i: i64 = 0
+        while i < 4500:
+            val now_ns = (i + 1) * 100000000
+            val r = service.authorize_at(
+                session_id, DebugRootOperationV1.Observe,
+                DebugPerturbationV1.Passive, "spy.edge", now_ns,
+            )
+            expect(r.allowed).to_equal(true)
+            i = i + 1
+        val auth_us = (time_now_nanos() - t0) / 1000
+        print "[spy-bench] debug_service_authorize_at_4500: {auth_us} us (receipts={service.receipt_count()})"
+        expect(service.receipt_count()).to_equal(4096)
+        expect(auth_us).to_be_less_than(60000000)

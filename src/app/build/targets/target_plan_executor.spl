@@ -1,0 +1,131 @@
+# Named-target plan execution (compiler driver invocation).
+#
+# Separated from `target_executor.spl` so pure planning, validation,
+# CLI parsing, and change classification do not drag `app.io.cli_compile`
+# (and the full compiler driver graph) into lightweight callers and unit specs.
+
+use app.build.targets.build_targets.{TargetSet, find_target, validate_targets}
+use app.build.targets.target_resolve.{resolve_target}
+use app.build.targets.target_executor.{
+    TargetAction, TargetExecutionSummary, target_name_valid, target_action,
+    target_action_error, target_action_args_with_manifest,
+    target_candidate_output_path, target_dependency_manifest_path,
+    target_action_reusable, target_output_collision, target_provider_admission
+}
+use app.io.cli_compile.{cli_native_build}
+use std.io_runtime.{file_exists}
+use app.io.mod.{file_delete, file_hash_sha256, file_size_raw, getpid, file_rename}
+
+pub fn execute_target_plan(repo_root: text, ts: TargetSet, name: text) -> TargetExecutionSummary:
+    val validation = validate_targets(ts, repo_root)
+    if validation.len() > 0:
+        return TargetExecutionSummary(0, 0, 0, 0, 0, "", validation[0])
+    val collision = target_output_collision(repo_root, ts)
+    if collision.len() > 0:
+        return TargetExecutionSummary(0, 0, 0, 0, 0, "", collision)
+    val plan = resolve_target(ts, name)
+    if plan.error.len() > 0:
+        return TargetExecutionSummary(0, 0, 0, 0, 0, "", plan.error)
+    # Preflight the entire selected closure before any side effect. The typed
+    # linker bridge currently supports archive providers for executables only.
+    var preflight = 0
+    while preflight < plan.order.len():
+        val preflight_index = find_target(ts, plan.order[preflight])
+        if preflight_index >= 0:
+            val field_error = target_action_error(ts.targets[preflight_index])
+            if field_error.len() > 0:
+                return TargetExecutionSummary(plan.order.len(), 0, 0, 0, 0,
+                    ts.targets[preflight_index].name, field_error)
+        if preflight_index >= 0 and ts.targets[preflight_index].deps.len() > 0:
+            val blocked = ts.targets[preflight_index]
+            # The canonical manifest sorts producer names. Link order is
+            # meaningful for static archives, so admit only one provider until
+            # a separate ordered link list has an explicit contract.
+            if blocked.deps.len() > 1:
+                return TargetExecutionSummary(plan.order.len(), 0, 0, 0, 0, blocked.name,
+                    "target-error: multiple-link-dependencies-unsupported: " + blocked.name)
+            if blocked.kind != "binary" and blocked.kind != "test":
+                return TargetExecutionSummary(plan.order.len(), 0, 0, 0, 0, blocked.name,
+                    "target-error: dependent-kind-unsupported: " + blocked.name)
+            for dep_name in blocked.deps:
+                val dep_index = find_target(ts, dep_name)
+                if dep_index < 0 or ts.targets[dep_index].kind != "library":
+                    return TargetExecutionSummary(plan.order.len(), 0, 0, 0, 0, blocked.name,
+                        "target-error: dependency-kind-unsupported: " + dep_name)
+        preflight = preflight + 1
+
+    var executed: i64 = 0
+    var rebuilt: i64 = 0
+    var reused: i64 = 0
+    var unknown: i64 = 0
+    var i = 0
+    while i < plan.order.len():
+        val index = find_target(ts, plan.order[i])
+        if index < 0:
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, plan.order[i],
+                "target-error: unknown-target-in-plan: " + plan.order[i])
+        val target = ts.targets[index]
+        if not target_name_valid(target.name):
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                "target-error: unsafe-name: " + target.name)
+        val action = target_action(repo_root, ts, target)
+        if action.action_digest.len() == 0:
+            unknown = unknown + 1
+        if target_action_reusable(repo_root, target, action):
+            reused = reused + 1
+            i = i + 1
+            continue
+        # Empty means Unknown evidence. It must rebuild, never count as reuse.
+        # Build to a freshly removed, process-qualified candidate so a stale
+        # declared output can never masquerade as this invocation's result.
+        val candidate_path = target_candidate_output_path(action.output, getpid())
+        file_delete(candidate_path)
+        val candidate_action = TargetAction(
+            target: action.target,
+            entry: action.entry,
+            output: candidate_path,
+            cache_dir: action.cache_dir,
+            emit_archive: action.emit_archive,
+            emit_shared: action.emit_shared,
+            action_digest: action.action_digest,
+            triple: action.triple,
+            cpu_policy: action.cpu_policy
+        )
+        val manifest_path = target_dependency_manifest_path(
+            repo_root, ts, target, action.cache_dir)
+        if target.deps.len() > 0 and not manifest_path.starts_with(action.cache_dir + "/manifests/"):
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                manifest_path)
+        val rc = cli_native_build(target_action_args_with_manifest(
+            repo_root, candidate_action, manifest_path))
+        executed = executed + 1
+        rebuilt = rebuilt + 1
+        if rc != 0:
+            file_delete(candidate_path)
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                "target-error: action-failed: " + target.name + ": exit=" + rc.to_text())
+        # A successful action without a fresh nonempty candidate and SHA-256
+        # identity is not success. Publish only after these checks pass.
+        if not file_exists(candidate_path) or file_size_raw(candidate_path) <= 0 or not _file_sha256_present_v1(candidate_path):
+            file_delete(candidate_path)
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                "target-error: fresh-output-invalid: " + target.name + ": " + candidate_path)
+        # Opt-in backend group members publish only after provider admission.
+        # The executor only READS the provider-owned sidecar; it never emits one.
+        val gate_error = target_provider_admission(ts, target, candidate_path, action.output, repo_root)
+        if gate_error.len() > 0:
+            file_delete(candidate_path)
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                gate_error)
+        if not file_rename(candidate_path, action.output):
+            file_delete(candidate_path)
+            return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
+                "target-error: output-publish-failed: " + target.name + ": " + action.output)
+        i = i + 1
+    TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, "", "")
+
+# Absent/unreadable file == no identity: nil never counts as a digest.
+fn _file_sha256_present_v1(path: text) -> bool:
+    if val digest = file_hash_sha256(path):
+        return digest.len() == 64
+    false

@@ -17,7 +17,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
 }
 use std.gpu.engine2d.backend_metal_font.{MetalFontBackendState}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
-use std.gc_async_mut.env.platform.{is_macos}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
 use std.env.variables.{env_get}
 use std.gc_async_mut.io.metal_sffi.{
     metal_sffi_alloc_buffer, metal_sffi_free_buffer,
@@ -274,44 +274,11 @@ fn _metal_status_message(code: i64) -> text:
 fn _metal_i64(v: i32) -> i64:
     v as i64
 
-fn _metal_i32_to_u8(v: i32) -> u8:
-    v as u8
-
-fn _metal_pack_i32_le(mut buf: [u8], offset: i32, v: i32) -> i32:
-    buf[offset] = _metal_i32_to_u8(v & 0xFF)
-    buf[offset + 1] = _metal_i32_to_u8((v >> 8) & 0xFF)
-    buf[offset + 2] = _metal_i32_to_u8((v >> 16) & 0xFF)
-    buf[offset + 3] = _metal_i32_to_u8((v >> 24) & 0xFF)
-    offset + 4
-
-fn _metal_pack_u32_le(mut buf: [u8], offset: i32, v: u32) -> i32:
-    _metal_pack_i32_le(buf, offset, v as i32)
-
-fn _metal_pack_clear_params(color: u32, fb_w: i32, fb_h: i32) -> [u8]:
-    var buf: [u8] = [0u8; 12]
-    var off = 0
-    off = _metal_pack_u32_le(buf, off, color)
-    off = _metal_pack_i32_le(buf, off, fb_w)
-    off = _metal_pack_i32_le(buf, off, fb_h)
-    buf
-
-fn _metal_pack_rect_params(x: i32, y: i32, w: i32, h: i32, color: u32, fb_w: i32, fb_h: i32) -> [u8]:
-    var buf: [u8] = [0u8; 28]
-    var off = 0
-    off = _metal_pack_i32_le(buf, off, x)
-    off = _metal_pack_i32_le(buf, off, y)
-    off = _metal_pack_i32_le(buf, off, w)
-    off = _metal_pack_i32_le(buf, off, h)
-    off = _metal_pack_u32_le(buf, off, color)
-    off = _metal_pack_i32_le(buf, off, fb_w)
-    off = _metal_pack_i32_le(buf, off, fb_h)
-    buf
-
 fn probe_metal() -> BackendProbeResult:
-    if not is_macos():
-        var r = BackendProbeResult.unavailable("metal", "Metal requires macOS")
+    if not is_apple_metal_platform():
+        var r = BackendProbeResult.unavailable("metal", "Metal requires macOS or iOS")
         r.api_name = "metal"
-        r.feature_gate = "macos"
+        r.feature_gate = "apple_metal"
         r.shader_format = "msl"
         return r
     var session = MetalSession.create("legacy_no_session")
@@ -373,6 +340,12 @@ class MetalBackend:
     # Non-empty when CPU-mirror rasterization mutated the current gpu_only frame;
     # prevents read_pixels_with_source() from mislabelling it as device_readback.
     cpu_composite_reason: text
+    batch_cmd: i64
+    batch_encoder: i64
+    batch_dispatch_count: i64
+    frame_cmd_buffer_count: i64
+    last_frame_cmd_buffer_count: i64
+    frame_batching_enabled: bool
 
     static fn create() -> MetalBackend:
         val backend = make_metal_backend()
@@ -399,6 +372,12 @@ fn make_metal_backend() -> MetalBackend:
         device_identity: 0,
         last_image_blend_target: "",
         cpu_composite_reason: "",
+        batch_cmd: 0,
+        batch_encoder: 0,
+        batch_dispatch_count: 0,
+        frame_cmd_buffer_count: 0,
+        last_frame_cmd_buffer_count: 0,
+        frame_batching_enabled: not _metal_env_flag("SIMPLE_METAL_NO_BATCH"),
         dirty: false,
         initialized: false,
         gpu_frame_complete: false,
@@ -420,11 +399,11 @@ impl RenderBackend for MetalBackend:
         "metal"
 
     me init(width: i32, height: i32) -> bool:
-        if not is_macos():
+        if not is_apple_metal_platform():
             self.last_probe = probe_metal()
             self.initialized = false
             self.gpu_frame_complete = false
-            self.last_error = "Metal requires macOS"
+            self.last_error = "Metal requires macOS or iOS"
             return false
         if not metal_sffi_reap_submission_quarantine():
             self.last_error = "deferred Metal submission cleanup is still pending"
@@ -482,14 +461,23 @@ impl RenderBackend for MetalBackend:
         self.clip_enabled = false
         self.gpu_only = false
         self.cpu_composite_reason = ""
+        self.batch_cmd = 0
+        self.batch_encoder = 0
+        self.batch_dispatch_count = 0
+        self.frame_cmd_buffer_count = 0
+        self.last_frame_cmd_buffer_count = 0
+        self.frame_batching_enabled = not _metal_env_flag("SIMPLE_METAL_NO_BATCH")
         self.dirty = false
         self.initialized = true
         self.gpu_frame_complete = false
         self.mirror.clear(0x00000000u32)
-        if not self._dispatch_metal_clear(0x00000000u32):
+        val cleared = self._dispatch_metal_clear(0x00000000u32)
+        val flushed = if cleared: self._flush_metal_shape_batch() else: false
+        if not cleared or not flushed:
             self.last_error = "Metal transparent surface initialization failed"
             self.shutdown()
             return false
+        self.frame_cmd_buffer_count = 0
         self.gpu_frame_complete = true
         self.dirty = true
         self.last_error = ""
@@ -556,15 +544,23 @@ impl RenderBackend for MetalBackend:
             self.last_error = "Metal mirror surface allocation failed"
             return false
 
+        self.batch_cmd = 0
+        self.batch_encoder = 0
+        self.batch_dispatch_count = 0
+        self.frame_cmd_buffer_count = 0
+        self.last_frame_cmd_buffer_count = 0
+        self.frame_batching_enabled = not _metal_env_flag("SIMPLE_METAL_NO_BATCH")
         self.initialized = true
         self.dirty = false
         self.gpu_frame_complete = false
         self.mirror.clear(0x00000000u32)
         val cleared = self._dispatch_metal_clear(0x00000000u32)
-        if not cleared:
+        val flushed = if cleared: self._flush_metal_shape_batch() else: false
+        if not cleared or not flushed:
             self.last_error = "Metal transparent surface initialization failed"
             self.shutdown()
             return false
+        self.frame_cmd_buffer_count = 0
         self.gpu_frame_complete = true
         self.dirty = true
         self.last_error = ""
@@ -577,6 +573,7 @@ impl RenderBackend for MetalBackend:
         true
 
     me shutdown():
+        self._discard_metal_shape_batch()
         if self.pending_composite_command != 0:
             if not metal_sffi_wait_completed(self.pending_composite_command):
                 if not metal_sffi_quarantine_submission(
@@ -623,20 +620,26 @@ impl RenderBackend for MetalBackend:
         self.h = 0
         self.gpu_only = false
         self.cpu_composite_reason = ""
+        self.frame_cmd_buffer_count = 0
         self.dirty = false
         self.initialized = false
         self.gpu_frame_complete = false
 
     me clear(color: u32):
-        # Frame boundary. Submit the previous frame's deferred text before the
-        # counters are reset, so the reset never discards a submission the
-        # frame contract still has to account for. _dispatch_metal_clear also
-        # flushes, but by then there is nothing left pending.
-        self.font.flush()
+        # Frame boundary. Flush any pending shape batch and deferred text
+        # before the counters are reset, so the reset never discards a
+        # submission the frame contract still has to account for.
+        val shape_flushed = self._flush_metal_shape_batch()
+        val font_flushed = self.font.flush() >= 0
+        self.last_frame_cmd_buffer_count = self.frame_cmd_buffer_count
+        self.frame_cmd_buffer_count = 0
         self.font.begin_frame()
         self.cpu_composite_reason = ""
         if not self.gpu_only:
             self.mirror.clear(color)
+        if not shape_flushed or not font_flushed:
+            self.gpu_frame_complete = false
+            return
         if self.initialized and self.d_framebuffer != 0 and self.session.pipe_clear != 0:
             self.gpu_frame_complete = self._dispatch_metal_clear(color)
             self.dirty = true
@@ -815,9 +818,14 @@ impl RenderBackend for MetalBackend:
             self.mirror.clear_mask()
         self.gpu_frame_complete = false
     me submit_batch() -> bool:
-        # Font work is the one thing this backend defers: a frame's text rides
-        # in a single command buffer that is committed here.
-        val flushed = self.font.flush() >= 0
+        val shape_flushed = self._flush_metal_shape_batch()
+        if not shape_flushed:
+            self.gpu_frame_complete = false
+        # Font work is the one thing this backend defers beyond shape batching:
+        # a frame's text rides in a single command buffer committed here.
+        val font_flushed = self.font.flush() >= 0
+        self.last_frame_cmd_buffer_count = self.frame_cmd_buffer_count
+        val flushed = shape_flushed and font_flushed
         if self.font.frame_text_count == 0:
             # No text this frame, so the per-frame batch contract has nothing
             # to say; the flush verdict is the whole answer.
@@ -832,7 +840,11 @@ impl RenderBackend for MetalBackend:
     # inventory hits the RSS guard near 1 GB before fixture compilation.
 
     me present():
-        self.font.flush()
+        if not self._flush_metal_shape_batch():
+            self.gpu_frame_complete = false
+        if self.font.flush() < 0:
+            self.gpu_frame_complete = false
+        self.last_frame_cmd_buffer_count = self.frame_cmd_buffer_count
         if not self.gpu_only:
             self.mirror.present()
     me read_pixels() -> [u32]:
@@ -840,6 +852,8 @@ impl RenderBackend for MetalBackend:
         # checksum loop (engine2d_readback_with_identity) — ~8.8s at 1024x768 and
         # ~80s at Retina physical. Pixel-only callers skip it; evidence rows
         # that need the checksum call read_pixels_with_source() explicitly.
+        if self.font.completion_unknown:
+            self.gpu_frame_complete = false
         if self.gpu_frame_complete:
             val gpu_pixels = self.read_pixels_gpu_only()
             if gpu_pixels.len() == (self.w * self.h):
@@ -854,6 +868,10 @@ impl RenderBackend for MetalBackend:
         self.cpu_composite_reason
 
     me read_pixels_with_source() -> Engine2DReadback:
+        if self.font.completion_unknown:
+            self.gpu_frame_complete = false
+            if self.gpu_only:
+                return engine2d_readback([], "completion_unknown")
         if self.gpu_frame_complete:
             val gpu_pixels = self.read_pixels_gpu_only()
             if gpu_pixels.len() == (self.w * self.h):
@@ -865,7 +883,7 @@ impl RenderBackend for MetalBackend:
                     self.device_identity)
                 return readback
         if self.gpu_only:
-            if not self.initialized:
+            if not self.initialized or self.font.completion_unknown:
                 return engine2d_readback([], "completion_unknown")
             return engine2d_readback([], "readback_failed")
         val mirror_pixels = self.mirror.read_pixels()
@@ -907,11 +925,31 @@ impl MetalBackend:
     me invalidate_font_atlas():
         self.font.invalidate()
 
-    me draw_font_batch(origin_x: i32, origin_y: i32, batch: FontRenderBatch) -> i64:
+    me enable_frame_batching():
+        self.set_frame_batching(true)
+
+    me set_frame_batching(enabled: bool):
+        if self.frame_batching_enabled != enabled:
+            if not self._flush_metal_shape_batch():
+                self.gpu_frame_complete = false
+            self.frame_batching_enabled = enabled
+
+    fn current_frame_cmd_buffers() -> i64:
+        """Return uncommitted/in-frame non-font compute command buffers recorded so far (`self.font` tracks deferred text commits separately)."""
+        self.frame_cmd_buffer_count
+
+    fn last_submitted_cmd_buffers() -> i64:
+        """Return total non-font compute command buffers submitted in the previous frame."""
+        self.last_frame_cmd_buffer_count
+
+    me draw_font_batch(origin_x: i32, origin_y: i32, batch: FontRenderBatch, gray_preblend: bool = true) -> i64:
         if not self.initialized or not self.gpu_frame_complete:
             return 0
+        if not self._flush_metal_shape_batch():
+            self.gpu_frame_complete = false
+            return 0
         val done = self.font.draw_font_batch(self.session, self.d_framebuffer, self.mirror,
-            not self.gpu_only, self.w, self.h, origin_x, origin_y, batch)
+            not self.gpu_only, self.w, self.h, origin_x, origin_y, batch, gray_preblend)
         if done > 0:
             self.dirty = true
         done
@@ -1110,7 +1148,11 @@ impl MetalBackend:
         ok
 
     me read_pixels_gpu_only() -> [u32]:
-        if self.font.flush() < 0:
+        if not self._flush_metal_shape_batch():
+            self.gpu_frame_complete = false
+            return []
+        if self.font.flush() < 0 or self.font.completion_unknown:
+            self.gpu_frame_complete = false
             self.last_error = "Metal deferred font batch failed to submit before readback"
             return []
         if not self.initialized or self.d_framebuffer == 0:
@@ -1243,9 +1285,20 @@ impl MetalBackend:
         metal_host_write_i32(glass_params, 52, self.w.to_i64())
         metal_host_write_i32(glass_params, 56, self.h.to_i64())
 
-        # Deferred font work targets the same framebuffer from its own command
-        # buffer. Submit it before this one is recorded or the frame paints out
-        # of order.
+        # Flush batched shape draws and deferred font work targeting the same
+        # framebuffer before this command buffer is recorded, so the frame paints
+        # in order.
+        if not self._flush_metal_shape_batch():
+            metal_host_free(snapshot_params)
+            metal_host_free(glass_params)
+            metal_sffi_free_buffer(snapshot)
+            return false
+        if self.pending_composite_command != 0:
+            metal_host_free(snapshot_params)
+            metal_host_free(glass_params)
+            metal_sffi_free_buffer(snapshot)
+            self.last_error = "Metal device glass unavailable"
+            return false
         if self.font.flush() < 0:
             metal_host_free(snapshot_params)
             metal_host_free(glass_params)
@@ -1276,9 +1329,7 @@ impl MetalBackend:
         snapshot_encoded = snapshot_encoded and metal_sffi_set_buffer(
             snapshot_encoder, self.d_framebuffer, 0, 2)
         val snapshot_block = 256
-        val snapshot_grid = (
-            (pixel_count + snapshot_block - 1) / snapshot_block
-        ) * snapshot_block
+        val snapshot_grid = if pixel_count > 0: (pixel_count + snapshot_block - 1) / snapshot_block else: 1
         if snapshot_encoded:
             snapshot_encoded = metal_sffi_dispatch_compute(
                 snapshot_encoder, self.session.pipe_glass_snapshot,
@@ -1312,12 +1363,8 @@ impl MetalBackend:
         encoded = encoded and self._bind_metal_clip(encoder)
         val block_x = 16
         val block_y = 16
-        val grid_x = (
-            (config.width.to_i64() + block_x - 1) / block_x
-        ) * block_x
-        val grid_y = (
-            (config.height.to_i64() + block_y - 1) / block_y
-        ) * block_y
+        val grid_x = if config.width > 0: (config.width.to_i64() + block_x - 1) / block_x else: 1
+        val grid_y = if config.height > 0: (config.height.to_i64() + block_y - 1) / block_y else: 1
         if encoded:
             encoded = metal_sffi_dispatch_compute(
                 encoder, self.session.pipe_glass_material,
@@ -1346,6 +1393,7 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = "Metal device glass commit failed"
             return false
+        self.frame_cmd_buffer_count = self.frame_cmd_buffer_count + 1
         if not metal_sffi_wait_completed(cmd):
             self.initialized = false
             self.gpu_frame_complete = false
@@ -1390,7 +1438,7 @@ impl MetalBackend:
         val pixels = self.read_pixels_gpu_only()
         if pixels.len() != self.w * self.h:
             return false
-        self.mirror.buf = pixels
+        self.mirror.adopt_framebuffer(pixels)
         self.cpu_composite_reason = "gpu-only-cpu-composite"
         true
 
@@ -1425,9 +1473,11 @@ impl MetalBackend:
     # device buffer + one dispatch: the pixels land in d_framebuffer so the
     # GPU-only readback shows them (no CPU-mirror dependence).
     me _dispatch_metal_blit(x: i32, y: i32, block_w: i32, block_h: i32, host_ptr: i64, byte_size: i64) -> bool:
-        # Deferred font work targets the same framebuffer from its own
-        # command buffer. Submit it before this one is recorded or the
-        # frame paints out of order.
+        # Flush batched shape draws and deferred font work targeting the same
+        # framebuffer before this command buffer is recorded, so the frame paints
+        # in order.
+        if not self._flush_metal_shape_batch():
+            return false
         if self.font.flush() < 0:
             return false
         if block_w <= 0 or block_h <= 0:
@@ -1470,8 +1520,8 @@ impl MetalBackend:
         encoded = encoded and self._bind_metal_clip(encoder)
         val bx = 16
         val by = 16
-        val gx = ((_metal_i64(block_w) + bx - 1) / bx) * bx
-        val gy = ((_metal_i64(block_h) + by - 1) / by) * by
+        val gx = if block_w > 0: (_metal_i64(block_w) + bx - 1) / bx else: 1
+        val gy = if block_h > 0: (_metal_i64(block_h) + by - 1) / by else: 1
         if encoded:
             encoded = metal_sffi_dispatch_compute(encoder, pipeline, gx, gy, 1, bx, by, 1)
         encoded = encoded and metal_sffi_end_compute_encoder(encoder)
@@ -1494,6 +1544,7 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = "Metal image blit commit failed"
             return false
+        self.frame_cmd_buffer_count = self.frame_cmd_buffer_count + 1
         if not metal_sffi_wait_completed(cmd):
             self.initialized = false
             self.gpu_frame_complete = false
@@ -1508,10 +1559,14 @@ impl MetalBackend:
         true
 
     me _dispatch_metal_image_composite(x: i32, y: i32, w: i32, h: i32, pixels: [u32], opacity_milli: i32) -> bool:
-        # Deferred font work targets the same framebuffer from its own
-        # command buffer. Submit it before this one is recorded or the
-        # frame paints out of order.
+        # Flush batched shape draws and deferred font work targeting the same
+        # framebuffer before this command buffer is recorded, so the frame paints
+        # in order.
+        if not self._flush_metal_shape_batch():
+            return false
         if self.font.flush() < 0:
+            return false
+        if self.pending_composite_command != 0:
             return false
         val total_pixels = w.to_i64() * h.to_i64()
         val byte_size = total_pixels * 4
@@ -1572,8 +1627,8 @@ impl MetalBackend:
         if encoded:
             val bx = 16
             val by = 16
-            val gx = ((w.to_i64() + bx - 1) / bx) * bx
-            val gy = ((h.to_i64() + by - 1) / by) * by
+            val gx = if w > 0: (w.to_i64() + bx - 1) / bx else: 1
+            val gy = if h > 0: (h.to_i64() + by - 1) / by else: 1
             encoded = metal_sffi_dispatch_compute(encoder, self.session.pipe_image_composite, gx, gy, 1, bx, by, 1)
         encoded = encoded and metal_sffi_end_compute_encoder(encoder)
         metal_host_free(params)
@@ -1598,6 +1653,7 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = "Metal image composite commit failed"
             return false
+        self.frame_cmd_buffer_count = self.frame_cmd_buffer_count + 1
         if not metal_sffi_wait_completed(cmd):
             self.initialized = false
             self.gpu_frame_complete = false
@@ -1946,6 +2002,43 @@ impl MetalBackend:
         metal_host_free(params)
         ok
 
+    me _dispatch_metal_gradient_rect_h(x: i32, y: i32, w: i32, h: i32, left_color: u32, right_color: u32) -> bool:
+        if w <= 0 or h <= 0:
+            return true
+        val params = metal_host_alloc(32)
+        if params == 0:
+            return false
+        metal_host_write_i32(params, 0, x as i64)
+        metal_host_write_i32(params, 4, y as i64)
+        metal_host_write_i32(params, 8, w as i64)
+        metal_host_write_i32(params, 12, h as i64)
+        metal_host_write_i32(params, 16, left_color as i64)
+        metal_host_write_i32(params, 20, right_color as i64)
+        metal_host_write_i32(params, 24, self.w as i64)
+        metal_host_write_i32(params, 28, self.h as i64)
+        val pipeline = self.session.pipe_gradient_h
+        val ok = self._dispatch_metal_2d(pipeline, w, h, params, 32)
+        metal_host_free(params)
+        ok
+
+    me _dispatch_metal_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32) -> bool:
+        if w <= 0 or h <= 0:
+            return true
+        val params = metal_host_alloc(28)
+        if params == 0:
+            return false
+        metal_host_write_i32(params, 0, x as i64)
+        metal_host_write_i32(params, 4, y as i64)
+        metal_host_write_i32(params, 8, w as i64)
+        metal_host_write_i32(params, 12, h as i64)
+        metal_host_write_i32(params, 16, color as i64)
+        metal_host_write_i32(params, 20, self.w as i64)
+        metal_host_write_i32(params, 24, self.h as i64)
+        val pipeline = self.session.pipe_rect_blend
+        val ok = self._dispatch_metal_2d(pipeline, w, h, params, 28)
+        metal_host_free(params)
+        ok
+
     # GPU-dict use case #2 (design W4): ONE kernel_glyph_atlas_blit dispatch
     # for the whole string, replacing the former N-dispatch (one
     # kernel_draw_rect_filled per lit glyph pixel) path. Uploads the small
@@ -2005,9 +2098,13 @@ impl MetalBackend:
         ok
 
     me _dispatch_metal_aux_image_checked(pipeline: i64, source: i64, auxiliary: i64, params: i64, params_len: i64, w: i32, h: i32) -> bool:
-        # Deferred font work targets the same framebuffer from its own
-        # command buffer. Submit it before this one is recorded or the
-        # frame paints out of order.
+        # Flush batched shape draws and deferred font work targeting the same
+        # framebuffer before this command buffer is recorded, so the frame paints
+        # in order.
+        if not self._flush_metal_shape_batch():
+            metal_sffi_free_buffer(source)
+            self.gpu_frame_complete = false
+            return false
         if self.font.flush() < 0:
             # This call owns source already; no auxiliary command references it
             # yet. The caller still owns params and the persistent auxiliary LUT.
@@ -2034,8 +2131,8 @@ impl MetalBackend:
         encoded = encoded and self._bind_metal_clip(encoder)
         val block_x = 16
         val block_y = 16
-        val grid_x = ((_metal_i64(w) + block_x - 1) / block_x) * block_x
-        val grid_y = ((_metal_i64(h) + block_y - 1) / block_y) * block_y
+        val grid_x = if w > 0: (_metal_i64(w) + block_x - 1) / block_x else: 1
+        val grid_y = if h > 0: (_metal_i64(h) + block_y - 1) / block_y else: 1
         if encoded:
             encoded = metal_sffi_dispatch_compute(encoder, pipeline, grid_x, grid_y, 1, block_x, block_y, 1)
         encoded = encoded and metal_sffi_end_compute_encoder(encoder)
@@ -2057,6 +2154,7 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = "Metal auxiliary image commit failed"
             return false
+        self.frame_cmd_buffer_count = self.frame_cmd_buffer_count + 1
         if not metal_sffi_wait_completed(cmd):
             self.initialized = false
             self.gpu_frame_complete = false
@@ -2084,7 +2182,120 @@ impl MetalBackend:
         metal_host_free(params)
         bound
 
+    me _submit_and_wait_metal_command(cmd: i64, encoder: i64, source: i64, commit_err: text, wait_err: text) -> bool:
+        self.pending_composite_command = cmd
+        self.pending_composite_encoder = encoder
+        self.pending_composite_source = source
+        val committed = metal_sffi_commit_command_buffer(cmd)
+        if not committed:
+            metal_sffi_release_uncommitted_submission(cmd, encoder, source)
+            self.pending_composite_command = 0
+            self.pending_composite_encoder = 0
+            self.pending_composite_source = 0
+            self.initialized = false
+            self.gpu_frame_complete = false
+            self.last_error = commit_err
+            return false
+        self.frame_cmd_buffer_count = self.frame_cmd_buffer_count + 1
+        if not metal_sffi_wait_completed(cmd):
+            self.initialized = false
+            self.gpu_frame_complete = false
+            self.last_error = wait_err
+            return false
+        if source != 0:
+            metal_sffi_free_buffer(source)
+        metal_sffi_destroy_compute_encoder(encoder)
+        metal_sffi_destroy_command_buffer(cmd)
+        self.pending_composite_command = 0
+        self.pending_composite_encoder = 0
+        self.pending_composite_source = 0
+        true
+
+    me _ensure_metal_shape_batch() -> bool:
+        if self.font.flush() < 0:
+            return false
+        if self.pending_composite_command != 0:
+            return false
+        if self.batch_dispatch_count >= 512:
+            if not self._flush_metal_shape_batch():
+                return false
+        if self.batch_cmd != 0:
+            if self.batch_encoder != 0:
+                return true
+            metal_sffi_destroy_command_buffer(self.batch_cmd)
+            self.batch_cmd = 0
+            self.batch_dispatch_count = 0
+        val cmd = metal_sffi_create_command_buffer(self.command_queue)
+        if cmd == 0:
+            return false
+        val encoder = metal_sffi_create_compute_encoder(cmd)
+        if encoder == 0:
+            metal_sffi_destroy_command_buffer(cmd)
+            return false
+        self.batch_cmd = cmd
+        self.batch_encoder = encoder
+        self.batch_dispatch_count = 0
+        true
+
+    me _discard_metal_shape_batch():
+        """End any uncommitted encoder before destroying its batch command buffer."""
+        if self.batch_cmd == 0:
+            self.batch_encoder = 0
+            self.batch_dispatch_count = 0
+            return
+        if self.batch_encoder != 0:
+            val _ended = metal_sffi_end_compute_encoder(self.batch_encoder)
+            metal_sffi_destroy_compute_encoder(self.batch_encoder)
+        metal_sffi_destroy_command_buffer(self.batch_cmd)
+        self.batch_encoder = 0
+        self.batch_cmd = 0
+        self.batch_dispatch_count = 0
+
+    me _flush_metal_shape_batch() -> bool:
+        if self.batch_cmd == 0:
+            return true
+        if self.pending_composite_command != 0:
+            self._discard_metal_shape_batch()
+            self.gpu_frame_complete = false
+            return false
+        val cmd = self.batch_cmd
+        val encoder = self.batch_encoder
+        self.batch_cmd = 0
+        self.batch_encoder = 0
+        self.batch_dispatch_count = 0
+        val ended = if encoder != 0: metal_sffi_end_compute_encoder(encoder) else: false
+        if not ended:
+            if encoder != 0:
+                metal_sffi_destroy_compute_encoder(encoder)
+            metal_sffi_destroy_command_buffer(cmd)
+            self.gpu_frame_complete = false
+            self.last_error = "Metal shape batch end encoder failed"
+            return false
+        self._submit_and_wait_metal_command(
+            cmd, encoder, 0,
+            "Metal shape batch commit failed",
+            "Metal shape batch completion unknown")
+
     me _dispatch_metal_1d(pipeline: i64, threads: i64, block_x: i64, params: i64, params_len: i64) -> bool:
+        if self.frame_batching_enabled:
+            if not self._ensure_metal_shape_batch():
+                return false
+            val encoder = self.batch_encoder
+            val fb = self.d_framebuffer
+            var encoded = metal_sffi_set_buffer(encoder, fb, 0, 0)
+            encoded = encoded and (metal_set_bytes_ptr(encoder, params, params_len, 1) != 0)
+            encoded = encoded and self._bind_metal_clip(encoder)
+            if encoded:
+                val safe_block = if block_x <= 0: 1 else: block_x
+                val grid_x = if threads > 0: (threads + safe_block - 1) / safe_block else: 1
+                encoded = metal_sffi_dispatch_compute(encoder, pipeline, grid_x, 1, 1, safe_block, 1, 1)
+            if not encoded:
+                self._discard_metal_shape_batch()
+                return false
+            self.batch_dispatch_count = self.batch_dispatch_count + 1
+            return true
+        if not self._flush_metal_shape_batch():
+            return false
         # Deferred font work targets the same framebuffer from its own
         # command buffer. Submit it before this one is recorded or the
         # frame paints out of order.
@@ -2107,37 +2318,41 @@ impl MetalBackend:
         encoded = encoded and (metal_set_bytes_ptr(encoder, params, params_len, 1) != 0)
         encoded = encoded and self._bind_metal_clip(encoder)
         if encoded:
-            encoded = metal_sffi_dispatch_compute(encoder, pipeline, threads, 1, 1, block_x, 1, 1)
+            val safe_block = if block_x <= 0: 1 else: block_x
+            val grid_x = if threads > 0: (threads + safe_block - 1) / safe_block else: 1
+            encoded = metal_sffi_dispatch_compute(encoder, pipeline, grid_x, 1, 1, safe_block, 1, 1)
         encoded = encoded and metal_sffi_end_compute_encoder(encoder)
         if not encoded:
             metal_sffi_destroy_compute_encoder(encoder)
             metal_sffi_destroy_command_buffer(cmd)
             return false
-        self.pending_composite_command = cmd
-        self.pending_composite_encoder = encoder
-        self.pending_composite_source = 0
-        val committed = metal_sffi_commit_command_buffer(cmd)
-        if not committed:
-            metal_sffi_release_uncommitted_submission(cmd, encoder, 0)
-            self.pending_composite_command = 0
-            self.pending_composite_encoder = 0
-            self.pending_composite_source = 0
-            self.initialized = false
-            self.gpu_frame_complete = false
-            self.last_error = "Metal 1D dispatch commit failed"
-            return false
-        if not metal_sffi_wait_completed(cmd):
-            self.initialized = false
-            self.gpu_frame_complete = false
-            self.last_error = "Metal 1D dispatch completion unknown"
-            return false
-        metal_sffi_destroy_compute_encoder(encoder)
-        metal_sffi_destroy_command_buffer(cmd)
-        self.pending_composite_command = 0
-        self.pending_composite_encoder = 0
-        true
+        self._submit_and_wait_metal_command(
+            cmd, encoder, 0,
+            "Metal 1D dispatch commit failed",
+            "Metal 1D dispatch completion unknown")
 
     me _dispatch_metal_2d(pipeline: i64, w: i32, h: i32, params: i64, params_len: i64) -> bool:
+        if self.frame_batching_enabled:
+            if not self._ensure_metal_shape_batch():
+                return false
+            val encoder = self.batch_encoder
+            val fb = self.d_framebuffer
+            var encoded = metal_sffi_set_buffer(encoder, fb, 0, 0)
+            encoded = encoded and (metal_set_bytes_ptr(encoder, params, params_len, 1) != 0)
+            encoded = encoded and self._bind_metal_clip(encoder)
+            val block_x = 16
+            val block_y = 16
+            val grid_x = if w > 0: (_metal_i64(w) + block_x - 1) / block_x else: 1
+            val grid_y = if h > 0: (_metal_i64(h) + block_y - 1) / block_y else: 1
+            if encoded:
+                encoded = metal_sffi_dispatch_compute(encoder, pipeline, grid_x, grid_y, 1, block_x, block_y, 1)
+            if not encoded:
+                self._discard_metal_shape_batch()
+                return false
+            self.batch_dispatch_count = self.batch_dispatch_count + 1
+            return true
+        if not self._flush_metal_shape_batch():
+            return false
         # Deferred font work targets the same framebuffer from its own
         # command buffer. Submit it before this one is recorded or the
         # frame paints out of order.
@@ -2159,8 +2374,8 @@ impl MetalBackend:
         encoded = encoded and self._bind_metal_clip(encoder)
         val block_x = 16
         val block_y = 16
-        val grid_x = ((_metal_i64(w) + block_x - 1) / block_x) * block_x
-        val grid_y = ((_metal_i64(h) + block_y - 1) / block_y) * block_y
+        val grid_x = if w > 0: (_metal_i64(w) + block_x - 1) / block_x else: 1
+        val grid_y = if h > 0: (_metal_i64(h) + block_y - 1) / block_y else: 1
         if encoded:
             encoded = metal_sffi_dispatch_compute(encoder, pipeline, grid_x, grid_y, 1, block_x, block_y, 1)
         encoded = encoded and metal_sffi_end_compute_encoder(encoder)
@@ -2168,29 +2383,10 @@ impl MetalBackend:
             metal_sffi_destroy_compute_encoder(encoder)
             metal_sffi_destroy_command_buffer(cmd)
             return false
-        self.pending_composite_command = cmd
-        self.pending_composite_encoder = encoder
-        self.pending_composite_source = 0
-        val committed = metal_sffi_commit_command_buffer(cmd)
-        if not committed:
-            metal_sffi_release_uncommitted_submission(cmd, encoder, 0)
-            self.pending_composite_command = 0
-            self.pending_composite_encoder = 0
-            self.pending_composite_source = 0
-            self.initialized = false
-            self.gpu_frame_complete = false
-            self.last_error = "Metal 2D dispatch commit failed"
-            return false
-        if not metal_sffi_wait_completed(cmd):
-            self.initialized = false
-            self.gpu_frame_complete = false
-            self.last_error = "Metal 2D dispatch completion unknown"
-            return false
-        metal_sffi_destroy_compute_encoder(encoder)
-        metal_sffi_destroy_command_buffer(cmd)
-        self.pending_composite_command = 0
-        self.pending_composite_encoder = 0
-        true
+        self._submit_and_wait_metal_command(
+            cmd, encoder, 0,
+            "Metal 2D dispatch commit failed",
+            "Metal 2D dispatch completion unknown")
 
 impl MetalBackend:
     me draw_text_bg(x: i32, y: i32, text_val: text, fg: u32, bg: u32, font_size: i32):
@@ -2278,16 +2474,31 @@ impl MetalBackend:
         self.gpu_frame_complete = false
 
     me draw_rect_thick(x: i32, y: i32, w: i32, h: i32, color: u32, thickness: i32):
-        if self.gpu_only:
-            if not self._begin_gpu_only_cpu_composite():
-                self.gpu_frame_complete = false
-                return
+        if self._gpu_only_mask_emulation_active():
             self.mirror.draw_rect_thick(x, y, w, h, color, thickness)
-            self.gpu_frame_complete = self._commit_gpu_only_cpu_composite()
+            self.cpu_composite_reason = "gpu-only-mask-emulation"
+            self.dirty = true
             return
         if not self.gpu_only:
             self.mirror.draw_rect_thick(x, y, w, h, color, thickness)
-        self.gpu_frame_complete = false
+        if self.initialized and self.d_framebuffer != 0 and self.session.pipe_rect_filled != 0:
+            if w <= 0 or h <= 0:
+                return
+            var t = thickness
+            if w / 2 < t:
+                t = w / 2
+            if h / 2 < t:
+                t = h / 2
+            if t <= 0:
+                return
+            var ok = self._dispatch_metal_rect_filled(x, y, w, t, color)
+            ok = ok and self._dispatch_metal_rect_filled(x, y + h - t, w, t, color)
+            ok = ok and self._dispatch_metal_rect_filled(x, y + t, t, h - 2 * t, color)
+            ok = ok and self._dispatch_metal_rect_filled(x + w - t, y + t, t, h - 2 * t, color)
+            self.gpu_frame_complete = self.gpu_frame_complete and ok
+            self.dirty = true
+        else:
+            self.gpu_frame_complete = false
 
     me draw_circle_thick(cx: i32, cy: i32, r: i32, color: u32, thickness: i32):
         if self.gpu_only:
@@ -2311,16 +2522,18 @@ impl MetalBackend:
             self.gpu_frame_complete = false
 
     me draw_gradient_rect_h(x: i32, y: i32, w: i32, h: i32, left_color: u32, right_color: u32):
-        if self.gpu_only:
-            if not self._begin_gpu_only_cpu_composite():
-                self.gpu_frame_complete = false
-                return
+        if self._gpu_only_mask_emulation_active():
             self.mirror.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
-            self.gpu_frame_complete = self._commit_gpu_only_cpu_composite()
+            self.cpu_composite_reason = "gpu-only-mask-emulation"
+            self.dirty = true
             return
         if not self.gpu_only:
             self.mirror.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
-        self.gpu_frame_complete = false
+        if self.initialized and self.d_framebuffer != 0 and self.session.pipe_gradient_h != 0:
+            self.gpu_frame_complete = self.gpu_frame_complete and self._dispatch_metal_gradient_rect_h(x, y, w, h, left_color, right_color)
+            self.dirty = true
+        else:
+            self.gpu_frame_complete = false
 
     me draw_radial_gradient(cx: i32, cy: i32, r: i32, center_color: u32, edge_color: u32):
         if self.gpu_only:
@@ -2335,16 +2548,20 @@ impl MetalBackend:
         self.gpu_frame_complete = false
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
-        if self.gpu_only:
-            if not self._begin_gpu_only_cpu_composite():
-                self.gpu_frame_complete = false
-                return
+        if self._gpu_only_mask_emulation_active():
             self.mirror.draw_rect_blend(x, y, w, h, color)
-            self.gpu_frame_complete = self._commit_gpu_only_cpu_composite()
+            self.cpu_composite_reason = "gpu-only-mask-emulation"
+            self.dirty = true
             return
         if not self.gpu_only:
             self.mirror.draw_rect_blend(x, y, w, h, color)
-        self.gpu_frame_complete = false
+        if self.initialized and self.d_framebuffer != 0 and self.session.pipe_rect_blend != 0:
+            if w <= 0 or h <= 0 or ((color >> 24) & 0xFFu32) == 0u32:
+                return
+            self.gpu_frame_complete = self.gpu_frame_complete and self._dispatch_metal_rect_blend(x, y, w, h, color)
+            self.dirty = true
+        else:
+            self.gpu_frame_complete = false
 
     me draw_image_scaled(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
         if self.gpu_only:

@@ -1,0 +1,1226 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the interpreter hot loop.
+#![allow(primitive_api)]
+# WebAssembly instance + executor.
+#
+# One run loop (`_wasm_run`) with an explicit frame stack: a wasm call never
+# recurses on the host stack. The value stack, current code array, pc, sp and
+# fp live in locals of the loop; locals of every frame live in the shared
+# value stack (`stack[fp .. fp+local_count)`), the operand stack follows.
+#
+# Status protocol (WASM_STATUS_*):
+#   OK         results are in `inst.results`
+#   TRAP       `inst.trap` holds the RuntimeError message
+#   HOST_CALL  an imported function must be called by the embedder:
+#              `inst.pending_import` is the function index, the arguments are
+#              `inst.host_args()`. Push the results with `host_return` and call
+#              `wasm_resume(inst)`.
+
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_u32}
+use std.nogc_sync_mut.js.wasm.wasm_numeric_ops.{wasm_numeric_unary, wasm_numeric_binary}
+
+pub val WASM_STATUS_OK: i64 = 0
+pub val WASM_STATUS_TRAP: i64 = 1
+pub val WASM_STATUS_HOST_CALL: i64 = 2
+
+pub val WASM_PAGE_SIZE: i64 = 65536
+# Engine cap on linear memory growth (pages). 16384 pages = 1 GiB.
+pub val WASM_MAX_PAGES: i64 = 16384
+# Engine cap on table entries (prevents OOM on malicious table min/grow).
+pub val WASM_MAX_TABLE_ENTRIES: i64 = 100000
+pub val WASM_MAX_CALL_DEPTH: i64 = 12000
+pub val WASM_MAX_STACK_SLOTS: i64 = 4194304
+# Step budget per top-level invocation (matches JS MAX_SCRIPT_EXECUTION_STEPS).
+pub val WASM_MAX_STEPS: i64 = 20000000
+
+# Superinstruction opcodes (todo 723); must match wasm_decode.spl.
+val WASM_SOP_LGET2_IADD: i64 = 0x200
+val WASM_SOP_LGET2_ISUB: i64 = 0x201
+val WASM_SOP_LGET2_IMUL: i64 = 0x202
+val WASM_SOP_LGET2_IADD_LSET: i64 = 0x203
+val WASM_SOP_LGET2_ISUB_LSET: i64 = 0x204
+val WASM_SOP_LGET2_IMUL_LSET: i64 = 0x205
+val WASM_SOP_LGET_ICONST_IADD: i64 = 0x206
+val WASM_SOP_LGET_ICONST_ISUB: i64 = 0x207
+val WASM_SOP_LGET_ICONST_IADD_LSET: i64 = 0x208
+val WASM_SOP_LGET_ICONST_ISUB_LSET: i64 = 0x209
+val WASM_SOP_CMP2_BR_IF: i64 = 0x20A
+val WASM_SOP_CMP_CONST_BR_IF: i64 = 0x20B
+
+class WasmInstance:
+    module: WasmModule
+    memory: [u8]
+    mem_words: [i64]
+    mem_pages: i64
+    mem_max: i64
+    globals: [i64]
+    tables: [[i64]]
+    table_max: [i64]
+    data_dropped: [bool]
+    elem_dropped: [bool]
+    canon_types: [i64]
+    stack: [i64]
+    frame_func: [i64]
+    frame_pc: [i64]
+    frame_fp: [i64]
+    # suspended / resumable machine state
+    fsp: i64
+    s_func: i64
+    s_pc: i64
+    s_sp: i64
+    s_fp: i64
+    entry_fsp: i64
+    running: bool
+    pending_import: i64
+    host_arg_base: i64
+    results: [i64]
+    trap: text
+    # memory write range since the last `take_dirty` (embedder mirroring)
+    dirty_lo: i64
+    dirty_hi: i64
+    # nested invocations saved while a host call is outstanding
+    saved: [i64]
+    steps: i64
+    max_steps: i64
+
+    fn host_args() -> [i64]:
+        val ft = self.module.func_type(self.pending_import)
+        var out: [i64] = []
+        var i = 0
+        while i < ft.params.len():
+            out.push(self.stack[self.host_arg_base + i])
+            i = i + 1
+        out
+
+    me host_return(values: [i64]):
+        var sp = self.host_arg_base
+        self.ensure_stack(sp + values.len() + 1)
+        var i = 0
+        while i < values.len():
+            self.stack[sp] = values[i]
+            sp = sp + 1
+            i = i + 1
+        self.s_sp = sp
+        self.pending_import = -1
+
+    me ensure_stack(need: i64) -> bool:
+        if need <= self.stack.len():
+            return true
+        if need > WASM_MAX_STACK_SLOTS:
+            return false
+        var s = self.stack
+        var target = s.len() * 2
+        if target < need:
+            target = need
+        while s.len() < target:
+            s.push(0)
+        self.stack = s
+        true
+
+    # grow linear memory by `delta` pages; returns old page count or -1
+    me grow_memory(delta: i64) -> i64:
+        val old = self.mem_pages
+        if delta < 0:
+            return -1
+        var limit = WASM_MAX_PAGES
+        if self.mem_max >= 0 and self.mem_max < limit:
+            limit = self.mem_max
+        if old + delta > limit:
+            return -1
+        var mem = self.memory
+        var words = self.mem_words
+        var n = delta * WASM_PAGE_SIZE
+        while n > 0:
+            mem.push(0u8)
+            n = n - 1
+        var nw = delta * 8192
+        while nw > 0:
+            words.push(0)
+            nw = nw - 1
+        self.memory = mem
+        self.mem_words = words
+        self.mem_pages = old + delta
+        old
+
+    me take_dirty() -> [i64]:
+        val out = [self.dirty_lo, self.dirty_hi]
+        self.dirty_lo = -1
+        self.dirty_hi = -1
+        out
+
+    me mark_dirty(lo: i64, hi: i64):
+        if self.dirty_lo < 0 or lo < self.dirty_lo:
+            self.dirty_lo = lo
+        if hi > self.dirty_hi:
+            self.dirty_hi = hi
+
+fn _canon_types(m: WasmModule) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < m.types.len():
+        var canon = i
+        var j = 0
+        while j < i:
+            if _same_type(m.types[i], m.types[j]):
+                canon = out[j]
+                break
+            j = j + 1
+        out.push(canon)
+        i = i + 1
+    out
+
+fn _same_type(a: WasmFuncType, b: WasmFuncType) -> bool:
+    if a.params.len() != b.params.len() or a.results.len() != b.results.len():
+        return false
+    var i = 0
+    while i < a.params.len():
+        if a.params[i] != b.params[i]:
+            return false
+        i = i + 1
+    i = 0
+    while i < a.results.len():
+        if a.results[i] != b.results[i]:
+            return false
+        i = i + 1
+    true
+
+fn _zeros(n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(0)
+        i = i + 1
+    out
+
+fn _filled(n: i64, v: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(v)
+        i = i + 1
+    out
+
+# Create an instance; imported globals/memory sizes may be adjusted by the
+# embedder before calling wasm_instance_initialize.
+pub fn wasm_instance_new(m: WasmModule) -> WasmInstance:
+    if m.error != "":
+        return WasmInstance(module: m, memory: [], mem_words: [], mem_pages: 0, mem_max: -1, globals: [],
+            tables: [], table_max: [], data_dropped: [], elem_dropped: [],
+            canon_types: [], stack: [], frame_func: [], frame_pc: [],
+            frame_fp: [], fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
+            pending_import: -1, host_arg_base: 0, results: [], trap: "decode: " + m.error, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
+    var globals: [i64] = _zeros(m.globals.len())
+    var tables: [[i64]] = []
+    var table_max: [i64] = []
+    var init_trap = ""
+    var ti = 0
+    while ti < m.tables.len():
+        val tmin = m.tables[ti].limit_min
+        if tmin < 0 or tmin > WASM_MAX_TABLE_ENTRIES:
+            init_trap = "table size exceeds engine limit"
+            tables.push([])
+        else:
+            tables.push(_filled(tmin, -1))
+        table_max.push(m.tables[ti].limit_max)
+        ti = ti + 1
+    var data_dropped: [bool] = []
+    var di = 0
+    while di < m.datas.len():
+        data_dropped.push(false)
+        di = di + 1
+    var elem_dropped: [bool] = []
+    var ei = 0
+    while ei < m.elems.len():
+        elem_dropped.push(false)
+        ei = ei + 1
+    var inst = WasmInstance(module: m, memory: [], mem_words: [], mem_pages: 0, mem_max: m.memory_max, globals: globals,
+        tables: tables, table_max: table_max, data_dropped: data_dropped, elem_dropped: elem_dropped,
+        canon_types: _canon_types(m), stack: _zeros(4096), frame_func: _zeros(256), frame_pc: _zeros(256),
+        frame_fp: _zeros(256), fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
+        pending_import: -1, host_arg_base: 0, results: [], trap: init_trap, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
+    if init_trap == "" and m.has_memory:
+        if inst.grow_memory(m.memory_min) < 0:
+            inst.trap = "memory size exceeds engine limit"
+    inst
+
+fn _const_value(inst: WasmInstance, op: i64, imm: i64) -> i64:
+    if op == 0x23:
+        if imm >= 0 and imm < inst.globals.len():
+            return inst.globals[imm]
+        return 0
+    imm
+
+# Evaluate global initialisers and apply active element/data segments.
+# Returns "" on success or the trap/link message.
+pub fn wasm_instance_initialize(inst: WasmInstance) -> text:
+    if inst.trap != "":
+        return inst.trap
+    val m = inst.module
+    var gi = m.global_import_count
+    while gi < m.globals.len():
+        val g = m.globals[gi]
+        inst.globals[gi] = _const_value(inst, g.init_op, g.init_imm)
+        gi = gi + 1
+    var ei = 0
+    while ei < m.elems.len():
+        val seg = m.elems[ei]
+        if seg.mode == 0:
+            val offset = wasm_u32(_const_value(inst, seg.offset_op, seg.offset_imm))
+            if seg.table_index >= inst.tables.len():
+                return "unknown table"
+            var table = inst.tables[seg.table_index]
+            if offset + seg.items.len() > table.len():
+                return "out of bounds table access"
+            var k = 0
+            while k < seg.items.len():
+                table[offset + k] = seg.items[k]
+                k = k + 1
+            inst.tables[seg.table_index] = table
+            inst.elem_dropped[ei] = true
+        elif seg.mode == 2:
+            inst.elem_dropped[ei] = true
+        ei = ei + 1
+    var di = 0
+    while di < m.datas.len():
+        val seg = m.datas[di]
+        if seg.mode == 0:
+            val offset = wasm_u32(_const_value(inst, seg.offset_op, seg.offset_imm))
+            if offset + seg.bytes.len() > inst.memory.len():
+                return "out of bounds memory access"
+            var mem = inst.memory
+            var k = 0
+            while k < seg.bytes.len():
+                mem[offset + k] = seg.bytes[k].to_u8()
+                k = k + 1
+            inst.memory = mem
+            if seg.bytes.len() > 0:
+                inst.mem_words = _sync_words_for_range(mem, inst.mem_words, offset, offset + seg.bytes.len())
+                inst.mark_dirty(offset, offset + seg.bytes.len())
+            inst.data_dropped[di] = true
+        di = di + 1
+    ""
+
+# Call function `func_index` with `args` (already in slot encoding).
+pub fn wasm_invoke(inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
+    val m = inst.module
+    if func_index < 0 or func_index >= m.func_type_indices.len():
+        inst.trap = "unknown function"
+        return WASM_STATUS_TRAP
+    # nested call while a host call is outstanding: stack above it
+    var base = 0
+    if inst.running:
+        inst.saved.push(inst.fsp)
+        inst.saved.push(inst.s_func)
+        inst.saved.push(inst.s_pc)
+        inst.saved.push(inst.s_sp)
+        inst.saved.push(inst.s_fp)
+        inst.saved.push(inst.entry_fsp)
+        inst.saved.push(inst.pending_import)
+        inst.saved.push(inst.host_arg_base)
+        base = inst.s_sp
+    else:
+        inst.steps = 0
+    if not inst.ensure_stack(base + args.len() + 16):
+        inst.trap = "call stack exhausted"
+        return WASM_STATUS_TRAP
+    var i = 0
+    while i < args.len():
+        inst.stack[base + i] = args[i]
+        i = i + 1
+    inst.trap = ""
+    inst.results = []
+    inst.running = true
+    inst.entry_fsp = inst.fsp
+    if func_index < m.func_import_count:
+        inst.pending_import = func_index
+        inst.host_arg_base = base
+        # resume point: a pseudo frame that returns straight to the caller
+        inst.s_func = -1
+        inst.s_pc = func_index
+        inst.s_sp = base
+        inst.s_fp = base
+        return WASM_STATUS_HOST_CALL
+    val f = m.funcs[func_index - m.func_import_count]
+    if not inst.ensure_stack(base + f.local_count + f.max_height + 16):
+        inst.trap = "call stack exhausted"
+        return _finish(inst, WASM_STATUS_TRAP)
+    var li = f.param_count
+    while li < f.local_count:
+        inst.stack[base + li] = 0
+        li = li + 1
+    inst.s_func = func_index
+    inst.s_pc = 0
+    inst.s_fp = base
+    inst.s_sp = base + f.local_count
+    _finish(inst, _wasm_run(inst))
+
+# Continue after the embedder answered a HOST_CALL via host_return.
+pub fn wasm_resume(inst: WasmInstance) -> i64:
+    if inst.s_func < 0:
+        # the invoked function itself was an import: its results are the results
+        val ft = inst.module.func_type(_pending_entry_import(inst))
+        var out: [i64] = []
+        var i = 0
+        while i < ft.results.len():
+            out.push(inst.stack[inst.s_fp + i])
+            i = i + 1
+        inst.results = out
+        return _finish(inst, WASM_STATUS_OK)
+    _finish(inst, _wasm_run(inst))
+
+# Abort a suspended HOST_CALL invocation (e.g. when the host callback threw)
+# so the instance returns to a clean state for subsequent calls.
+pub fn wasm_abort(inst: WasmInstance, reason: text) -> i64:
+    inst.pending_import = -1
+    inst.trap = reason
+    _finish(inst, WASM_STATUS_TRAP)
+
+fn _pending_entry_import(inst: WasmInstance) -> i64:
+    inst.s_pc
+
+fn _finish(inst: WasmInstance, status: i64) -> i64:
+    if status == WASM_STATUS_HOST_CALL:
+        return status
+    if status == WASM_STATUS_TRAP:
+        inst.fsp = inst.entry_fsp
+    inst.running = false
+    val n = inst.saved.len()
+    if n >= 8:
+        inst.host_arg_base = inst.saved[n - 1]
+        inst.pending_import = inst.saved[n - 2]
+        inst.entry_fsp = inst.saved[n - 3]
+        inst.s_fp = inst.saved[n - 4]
+        inst.s_sp = inst.saved[n - 5]
+        inst.s_pc = inst.saved[n - 6]
+        inst.s_func = inst.saved[n - 7]
+        inst.fsp = inst.saved[n - 8]
+        var k = 0
+        while k < 8:
+            inst.saved.pop()
+            k = k + 1
+        inst.running = true
+    status
+
+fn _ensure_frames(inst: WasmInstance, fsp: i64):
+    if fsp < inst.frame_func.len():
+        return
+    var a = inst.frame_func
+    var b = inst.frame_pc
+    var c = inst.frame_fp
+    var n = a.len()
+    while n <= fsp * 2:
+        a.push(0)
+        b.push(0)
+        c.push(0)
+        n = n + 1
+    inst.frame_func = a
+    inst.frame_pc = b
+    inst.frame_fp = c
+
+fn _icmp32(op: i64, a: i64, b: i64) -> bool:
+    if op == 0x46:
+        return a == b
+    if op == 0x47:
+        return a != b
+    if op == 0x48:
+        return a < b
+    if op == 0x49:
+        return (a & 0xFFFFFFFF) < (b & 0xFFFFFFFF)
+    if op == 0x4A:
+        return a > b
+    if op == 0x4B:
+        return (a & 0xFFFFFFFF) > (b & 0xFFFFFFFF)
+    if op == 0x4C:
+        return a <= b
+    if op == 0x4D:
+        return (a & 0xFFFFFFFF) <= (b & 0xFFFFFFFF)
+    if op == 0x4E:
+        return a >= b
+    (a & 0xFFFFFFFF) >= (b & 0xFFFFFFFF)
+
+fn _pack_word64(mem: [u8], base: i64) -> i64:
+    val lo = mem[base].to_i64() | (mem[base + 1].to_i64() << 8) | (mem[base + 2].to_i64() << 16) | (mem[base + 3].to_i64() << 24)
+    val hi = mem[base + 4].to_i64() | (mem[base + 5].to_i64() << 8) | (mem[base + 6].to_i64() << 16) | (mem[base + 7].to_i64() << 24)
+    lo | (hi << 32)
+
+fn _sync_words_for_range(mem: [u8], words: [i64], lo: i64, hi: i64) -> [i64]:
+    if lo < 0 or hi <= lo:
+        return words
+    var w = words
+    var wi = lo >> 3
+    val end_wi = (hi - 1) >> 3
+    while wi <= end_wi and wi < w.len():
+        w[wi] = _pack_word64(mem, wi * 8)
+        wi = wi + 1
+    w
+
+fn _load8_unaligned(mem: [u8], a: i64) -> i64:
+    val lo = mem[a].to_i64() | (mem[a + 1].to_i64() << 8) | (mem[a + 2].to_i64() << 16) | (mem[a + 3].to_i64() << 24)
+    val hi = mem[a + 4].to_i64() | (mem[a + 5].to_i64() << 8) | (mem[a + 6].to_i64() << 16) | (mem[a + 7].to_i64() << 24)
+    lo | (hi << 32)
+
+fn _load_cold(mem: [u8], a: i64, op: i64) -> i64:
+    if op == 0x2C or op == 0x30:
+        val b = mem[a].to_i64()
+        return ((b & 0xFF) ^ 0x80) - 0x80
+    val v = mem[a].to_i64() | (mem[a + 1].to_i64() << 8)
+    if op == 0x2E or op == 0x32:
+        return ((v & 0xFFFF) ^ 0x8000) - 0x8000
+    v
+
+# The interpreter loop. Hot ops are inline; cold numeric ops go to wasm_numeric_ops.
+fn _wasm_run(inst: WasmInstance) -> i64:
+    val m = inst.module
+    val nimp = m.func_import_count
+    var stack = inst.stack
+    var mem = inst.memory
+    var mem_words = inst.mem_words
+    var mem_len = mem.len()
+    var globals = inst.globals
+    var fi = inst.s_func
+    var cur = m.funcs[fi - nimp]
+    var code = cur.code
+    var nres = cur.result_count
+    var pc = inst.s_pc
+    var sp = inst.s_sp
+    var fp = inst.s_fp
+    var fsp = inst.fsp
+    val entry_fsp = inst.entry_fsp
+    var dirty_lo = inst.dirty_lo
+    var dirty_hi = inst.dirty_hi
+    var trap_out: [text] = [""]
+    var status = WASM_STATUS_OK
+    var steps = inst.steps
+    val max_steps = inst.max_steps
+    var running = true
+    while running:
+        steps = steps + 1
+        if steps > max_steps:
+            trap_out[0] = "step budget exceeded"
+            status = WASM_STATUS_TRAP
+            running = false
+            break
+        val op = code[pc]
+        if op == 0x20:
+            stack[sp] = stack[fp + code[pc + 1]]
+            sp = sp + 1
+            pc = pc + 2
+        elif op == 0x41:
+            stack[sp] = code[pc + 1]
+            sp = sp + 1
+            pc = pc + 2
+        elif op == 0x21:
+            sp = sp - 1
+            stack[fp + code[pc + 1]] = stack[sp]
+            pc = pc + 2
+        elif op == 0x6A:
+            sp = sp - 1
+            val s = stack[sp - 1] + stack[sp]
+            stack[sp - 1] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 1
+        elif op == 0x22:
+            stack[fp + code[pc + 1]] = stack[sp - 1]
+            pc = pc + 2
+        elif op >= WASM_SOP_LGET2_IADD and op <= WASM_SOP_LGET2_IMUL:
+            if steps + 2 > max_steps:
+                steps = steps + 2
+                trap_out[0] = "step budget exceeded"
+                status = WASM_STATUS_TRAP
+                running = false
+                break
+            steps = steps + 2
+            val va = stack[fp + code[pc + 1]]
+            val vb = stack[fp + code[pc + 2]]
+            val s = if op == WASM_SOP_LGET2_IADD: va + vb elif op == WASM_SOP_LGET2_ISUB: va - vb else: va * vb
+            stack[sp] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            sp = sp + 1
+            pc = pc + 3
+        elif op >= WASM_SOP_LGET2_IADD_LSET and op <= WASM_SOP_LGET2_IMUL_LSET:
+            if steps + 3 > max_steps:
+                steps = steps + 3
+                trap_out[0] = "step budget exceeded"
+                status = WASM_STATUS_TRAP
+                running = false
+                break
+            steps = steps + 3
+            val va = stack[fp + code[pc + 1]]
+            val vb = stack[fp + code[pc + 2]]
+            val s = if op == WASM_SOP_LGET2_IADD_LSET: va + vb elif op == WASM_SOP_LGET2_ISUB_LSET: va - vb else: va * vb
+            stack[fp + code[pc + 3]] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 4
+        elif op == WASM_SOP_LGET_ICONST_IADD or op == WASM_SOP_LGET_ICONST_ISUB:
+            if steps + 2 > max_steps:
+                steps = steps + 2
+                trap_out[0] = "step budget exceeded"
+                status = WASM_STATUS_TRAP
+                running = false
+                break
+            steps = steps + 2
+            val va = stack[fp + code[pc + 1]]
+            val k = code[pc + 2]
+            val s = if op == WASM_SOP_LGET_ICONST_IADD: va + k else: va - k
+            stack[sp] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            sp = sp + 1
+            pc = pc + 3
+        elif op == WASM_SOP_LGET_ICONST_IADD_LSET or op == WASM_SOP_LGET_ICONST_ISUB_LSET:
+            if steps + 3 > max_steps:
+                steps = steps + 3
+                trap_out[0] = "step budget exceeded"
+                status = WASM_STATUS_TRAP
+                running = false
+                break
+            steps = steps + 3
+            val va = stack[fp + code[pc + 1]]
+            val k = code[pc + 2]
+            val s = if op == WASM_SOP_LGET_ICONST_IADD_LSET: va + k else: va - k
+            stack[fp + code[pc + 3]] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 4
+        elif op == WASM_SOP_CMP2_BR_IF or op == WASM_SOP_CMP_CONST_BR_IF:
+            if steps + 3 > max_steps:
+                steps = steps + 3
+                trap_out[0] = "step budget exceeded"
+                status = WASM_STATUS_TRAP
+                running = false
+                break
+            steps = steps + 3
+            val va = stack[fp + code[pc + 2]]
+            val vb = if op == WASM_SOP_CMP2_BR_IF: stack[fp + code[pc + 3]] else: code[pc + 3]
+            if _icmp32(code[pc + 1], va, vb):
+                val arity = code[pc + 5]
+                val dst = fp + code[pc + 6]
+                if arity > 0 and dst + arity != sp:
+                    var k = 0
+                    while k < arity:
+                        stack[dst + k] = stack[sp - arity + k]
+                        k = k + 1
+                sp = dst + arity
+                pc = code[pc + 4]
+            else:
+                pc = pc + 7
+        elif op == 0x0D:
+            sp = sp - 1
+            if stack[sp] != 0:
+                val arity = code[pc + 2]
+                val dst = fp + code[pc + 3]
+                if arity > 0 and dst + arity != sp:
+                    var k = 0
+                    while k < arity:
+                        stack[dst + k] = stack[sp - arity + k]
+                        k = k + 1
+                sp = dst + arity
+                pc = code[pc + 1]
+            else:
+                pc = pc + 4
+        elif op == 0x0C:
+            val arity = code[pc + 2]
+            val dst = fp + code[pc + 3]
+            if arity > 0 and dst + arity != sp:
+                var k = 0
+                while k < arity:
+                    stack[dst + k] = stack[sp - arity + k]
+                    k = k + 1
+            sp = dst + arity
+            pc = code[pc + 1]
+        elif op >= 0x28 and op <= 0x35:
+            val base_addr = stack[sp - 1] & 0xFFFFFFFF
+            val off = code[pc + 1]
+            val a = base_addr + off
+            val width = if op == 0x28 or op == 0x2A or op == 0x34 or op == 0x35: 4 elif op == 0x29 or op == 0x2B: 8 elif op <= 0x2D or op == 0x30 or op == 0x31: 1 else: 2
+            val end_a = a + width
+            if off < 0 or a < 0 or end_a < a or end_a > mem_len:
+                trap_out[0] = "out of bounds memory access"
+                status = WASM_STATUS_TRAP
+                running = false
+            else:
+                if op == 0x28 or op == 0x2A or op == 0x34:
+                    var raw32 = 0
+                    if (a & 3) == 0:
+                        val w = mem_words[a >> 3]
+                        raw32 = if (a & 4) == 0: w & 0xFFFFFFFF else: (w >> 32) & 0xFFFFFFFF
+                    else:
+                        raw32 = mem[a].to_i64() | (mem[a + 1].to_i64() << 8) | (mem[a + 2].to_i64() << 16) | (mem[a + 3].to_i64() << 24)
+                    stack[sp - 1] = (raw32 ^ 0x80000000) - 0x80000000
+                elif op == 0x35:
+                    if (a & 3) == 0:
+                        val w = mem_words[a >> 3]
+                        stack[sp - 1] = if (a & 4) == 0: w & 0xFFFFFFFF else: (w >> 32) & 0xFFFFFFFF
+                    else:
+                        stack[sp - 1] = mem[a].to_i64() | (mem[a + 1].to_i64() << 8) | (mem[a + 2].to_i64() << 16) | (mem[a + 3].to_i64() << 24)
+                elif op == 0x29 or op == 0x2B:
+                    if (a & 7) == 0:
+                        stack[sp - 1] = mem_words[a >> 3]
+                    else:
+                        stack[sp - 1] = _load8_unaligned(mem, a)
+                elif op == 0x2D or op == 0x31:
+                    stack[sp - 1] = mem[a].to_i64()
+                else:
+                    stack[sp - 1] = _load_cold(mem, a, op)
+                pc = pc + 2
+        elif op >= 0x36 and op <= 0x3E:
+            val base_addr = stack[sp - 2] & 0xFFFFFFFF
+            val off = code[pc + 1]
+            val a = base_addr + off
+            val width = if op == 0x36 or op == 0x38 or op == 0x3E: 4 elif op == 0x37 or op == 0x39: 8 elif op == 0x3A or op == 0x3C: 1 else: 2
+            val end_a = a + width
+            if off < 0 or a < 0 or end_a < a or end_a > mem_len:
+                trap_out[0] = "out of bounds memory access"
+                status = WASM_STATUS_TRAP
+                running = false
+            else:
+                val v = stack[sp - 1]
+                if op == 0x36 or op == 0x38 or op == 0x3E:
+                    mem[a] = (v & 0xFF).to_u8()
+                    mem[a + 1] = ((v >> 8) & 0xFF).to_u8()
+                    mem[a + 2] = ((v >> 16) & 0xFF).to_u8()
+                    mem[a + 3] = ((v >> 24) & 0xFF).to_u8()
+                    if (a & 3) == 0:
+                        val wi = a >> 3
+                        if (a & 4) == 0:
+                            mem_words[wi] = (mem_words[wi] & (-4294967296)) | (v & 0xFFFFFFFF)
+                        else:
+                            mem_words[wi] = (mem_words[wi] & 0xFFFFFFFF) | (v << 32)
+                    else:
+                        val w0 = a >> 3
+                        val w1 = (a + 3) >> 3
+                        mem_words[w0] = _pack_word64(mem, w0 * 8)
+                        if w1 != w0:
+                            mem_words[w1] = _pack_word64(mem, w1 * 8)
+                elif op == 0x37 or op == 0x39:
+                    mem[a] = (v & 0xFF).to_u8()
+                    mem[a + 1] = ((v >> 8) & 0xFF).to_u8()
+                    mem[a + 2] = ((v >> 16) & 0xFF).to_u8()
+                    mem[a + 3] = ((v >> 24) & 0xFF).to_u8()
+                    mem[a + 4] = ((v >> 32) & 0xFF).to_u8()
+                    mem[a + 5] = ((v >> 40) & 0xFF).to_u8()
+                    mem[a + 6] = ((v >> 48) & 0xFF).to_u8()
+                    mem[a + 7] = ((v >> 56) & 0xFF).to_u8()
+                    if (a & 7) == 0:
+                        mem_words[a >> 3] = v
+                    else:
+                        val w0 = a >> 3
+                        mem_words[w0] = _pack_word64(mem, w0 * 8)
+                        mem_words[w0 + 1] = _pack_word64(mem, (w0 + 1) * 8)
+                elif op == 0x3A or op == 0x3C:
+                    mem[a] = (v & 0xFF).to_u8()
+                    val wi = a >> 3
+                    val sh = (a & 7) * 8
+                    mem_words[wi] = (mem_words[wi] & ((-1) ^ (0xFF << sh))) | ((v & 0xFF) << sh)
+                else:
+                    mem[a] = (v & 0xFF).to_u8()
+                    mem[a + 1] = ((v >> 8) & 0xFF).to_u8()
+                    val w0 = a >> 3
+                    val w1 = (a + 1) >> 3
+                    mem_words[w0] = _pack_word64(mem, w0 * 8)
+                    if w1 != w0:
+                        mem_words[w1] = _pack_word64(mem, w1 * 8)
+                if dirty_lo < 0 or a < dirty_lo:
+                    dirty_lo = a
+                if end_a > dirty_hi:
+                    dirty_hi = end_a
+                sp = sp - 2
+                pc = pc + 2
+        elif op == 0x6B:
+            sp = sp - 1
+            val s = stack[sp - 1] - stack[sp]
+            stack[sp - 1] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 1
+        elif op == 0x6C:
+            sp = sp - 1
+            val s = stack[sp - 1] * stack[sp]
+            stack[sp - 1] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 1
+        elif op == 0x71:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] & stack[sp]
+            pc = pc + 1
+        elif op == 0x72:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] | stack[sp]
+            pc = pc + 1
+        elif op == 0x73:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] ^ stack[sp]
+            pc = pc + 1
+        elif op == 0x74:
+            sp = sp - 1
+            val s = stack[sp - 1] << (stack[sp] & 31)
+            stack[sp - 1] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 1
+        elif op == 0x75:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] >> (stack[sp] & 31)
+            pc = pc + 1
+        elif op == 0x76:
+            sp = sp - 1
+            val s = (stack[sp - 1] & 0xFFFFFFFF) >> (stack[sp] & 31)
+            stack[sp - 1] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            pc = pc + 1
+        elif op == 0x45:
+            stack[sp - 1] = if stack[sp - 1] == 0: 1 else: 0
+            pc = pc + 1
+        elif op == 0x46:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] == stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x47:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] != stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x48:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] < stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x4A:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] > stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x4C:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] <= stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x4E:
+            sp = sp - 1
+            stack[sp - 1] = if stack[sp - 1] >= stack[sp]: 1 else: 0
+            pc = pc + 1
+        elif op == 0x49:
+            sp = sp - 1
+            stack[sp - 1] = if (stack[sp - 1] & 0xFFFFFFFF) < (stack[sp] & 0xFFFFFFFF): 1 else: 0
+            pc = pc + 1
+        elif op == 0x4B:
+            sp = sp - 1
+            stack[sp - 1] = if (stack[sp - 1] & 0xFFFFFFFF) > (stack[sp] & 0xFFFFFFFF): 1 else: 0
+            pc = pc + 1
+        elif op == 0x4D:
+            sp = sp - 1
+            stack[sp - 1] = if (stack[sp - 1] & 0xFFFFFFFF) <= (stack[sp] & 0xFFFFFFFF): 1 else: 0
+            pc = pc + 1
+        elif op == 0x4F:
+            sp = sp - 1
+            stack[sp - 1] = if (stack[sp - 1] & 0xFFFFFFFF) >= (stack[sp] & 0xFFFFFFFF): 1 else: 0
+            pc = pc + 1
+        elif op == 0x42:
+            stack[sp] = code[pc + 1]
+            sp = sp + 1
+            pc = pc + 2
+        elif op == 0x7C:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] + stack[sp]
+            pc = pc + 1
+        elif op == 0x7D:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] - stack[sp]
+            pc = pc + 1
+        elif op == 0x7E:
+            sp = sp - 1
+            stack[sp - 1] = stack[sp - 1] * stack[sp]
+            pc = pc + 1
+        elif op == 0x04:
+            sp = sp - 1
+            if stack[sp] == 0:
+                pc = code[pc + 1]
+            else:
+                pc = pc + 2
+        elif op == 0x05:
+            pc = code[pc + 1]
+        elif op == 0x1A:
+            sp = sp - 1
+            pc = pc + 1
+        elif op == 0x1B:
+            sp = sp - 2
+            if stack[sp + 1] == 0:
+                stack[sp - 1] = stack[sp]
+            pc = pc + 1
+        elif op == 0x23:
+            stack[sp] = globals[code[pc + 1]]
+            sp = sp + 1
+            pc = pc + 2
+        elif op == 0x24:
+            sp = sp - 1
+            globals[code[pc + 1]] = stack[sp]
+            pc = pc + 2
+        elif op == 0x10 or op == 0x11:
+            var callee = 0
+            var next_pc = pc + 2
+            if op == 0x10:
+                callee = code[pc + 1]
+            else:
+                next_pc = pc + 3
+                sp = sp - 1
+                val idx = stack[sp] & 0xFFFFFFFF
+                val tab = code[pc + 2]
+                callee = -2
+                if tab >= 0 and tab < inst.tables.len():
+                    val table = inst.tables[tab]
+                    if idx >= 0 and idx < table.len():
+                        callee = table[idx]
+                    else:
+                        trap_out[0] = "undefined element"
+                if callee == -1:
+                    trap_out[0] = "uninitialized element"
+                if callee >= 0:
+                    if callee >= m.func_type_indices.len():
+                        trap_out[0] = "undefined element"
+                        callee = -3
+                    elif inst.canon_types[m.func_type_indices[callee]] != inst.canon_types[code[pc + 1]]:
+                        trap_out[0] = "indirect call type mismatch"
+                        callee = -3
+                if callee < 0:
+                    if trap_out[0] == "":
+                        trap_out[0] = "undefined element"
+                    status = WASM_STATUS_TRAP
+                    running = false
+            if running:
+                if callee < nimp:
+                    # suspend for the embedder
+                    inst.pending_import = callee
+                    inst.host_arg_base = sp - m.func_type(callee).params.len()
+                    pc = next_pc
+                    status = WASM_STATUS_HOST_CALL
+                    running = false
+                else:
+                    val f = m.funcs[callee - nimp]
+                    val nfp = sp - f.param_count
+                    if fsp - entry_fsp >= WASM_MAX_CALL_DEPTH:
+                        trap_out[0] = "call stack exhausted"
+                        status = WASM_STATUS_TRAP
+                        running = false
+                    else:
+                        val need = nfp + f.local_count + f.max_height
+                        if need >= stack.len():
+                            inst.stack = stack
+                            if not inst.ensure_stack(need + 1):
+                                trap_out[0] = "call stack exhausted"
+                                status = WASM_STATUS_TRAP
+                                running = false
+                            stack = inst.stack
+                        if running:
+                            if fsp >= inst.frame_func.len():
+                                _ensure_frames(inst, fsp)
+                            inst.frame_func[fsp] = fi
+                            inst.frame_pc[fsp] = next_pc
+                            inst.frame_fp[fsp] = fp
+                            fsp = fsp + 1
+                            var li = nfp + f.param_count
+                            val lend = nfp + f.local_count
+                            while li < lend:
+                                stack[li] = 0
+                                li = li + 1
+                            fi = callee
+                            cur = f
+                            code = f.code
+                            nres = f.result_count
+                            fp = nfp
+                            sp = lend
+                            pc = 0
+        elif op == 0x0F:
+            if nres > 0 and fp + nres != sp:
+                var k = 0
+                while k < nres:
+                    stack[fp + k] = stack[sp - nres + k]
+                    k = k + 1
+            sp = fp + nres
+            if fsp == entry_fsp:
+                var out: [i64] = []
+                var k = 0
+                while k < nres:
+                    out.push(stack[fp + k])
+                    k = k + 1
+                inst.results = out
+                status = WASM_STATUS_OK
+                running = false
+            else:
+                fsp = fsp - 1
+                fi = inst.frame_func[fsp]
+                pc = inst.frame_pc[fsp]
+                fp = inst.frame_fp[fsp]
+                cur = m.funcs[fi - nimp]
+                code = cur.code
+                nres = cur.result_count
+        elif op == 0x0E:
+            sp = sp - 1
+            val n = code[pc + 1]
+            var i = stack[sp] & 0xFFFFFFFF
+            if i > n:
+                i = n
+            val base = pc + 2 + i * 3
+            val arity = code[base + 1]
+            val dst = fp + code[base + 2]
+            if arity > 0 and dst + arity != sp:
+                var k = 0
+                while k < arity:
+                    stack[dst + k] = stack[sp - arity + k]
+                    k = k + 1
+            sp = dst + arity
+            pc = code[base]
+        elif op == 0x00:
+            trap_out[0] = "unreachable"
+            status = WASM_STATUS_TRAP
+            running = false
+        elif op == 0x3F:
+            stack[sp] = inst.mem_pages
+            sp = sp + 1
+            pc = pc + 1
+        elif op == 0x40:
+            val delta = stack[sp - 1] & 0xFFFFFFFF
+            inst.memory = mem
+            inst.mem_words = mem_words
+            stack[sp - 1] = inst.grow_memory(delta)
+            mem = inst.memory
+            mem_words = inst.mem_words
+            mem_len = mem.len()
+            pc = pc + 1
+        elif op >= 0x45 and op <= 0xC4:
+            if (op >= 0x46 and op <= 0x4F) or (op >= 0x51 and op <= 0x66) or (op >= 0x6A and op <= 0x78) or (op >= 0x7C and op <= 0x8A) or (op >= 0x92 and op <= 0x98) or (op >= 0xA0 and op <= 0xA6):
+                sp = sp - 1
+                stack[sp - 1] = wasm_numeric_binary(op, stack[sp - 1], stack[sp], trap_out)
+            else:
+                stack[sp - 1] = wasm_numeric_unary(op, stack[sp - 1], trap_out)
+            if trap_out[0] != "":
+                status = WASM_STATUS_TRAP
+                running = false
+            else:
+                pc = pc + 1
+        elif op == 0xD1:
+            stack[sp - 1] = if stack[sp - 1] == -1: 1 else: 0
+            pc = pc + 1
+        elif op >= 0x100 and op <= 0x107:
+            stack[sp - 1] = wasm_numeric_unary(op, stack[sp - 1], trap_out)
+            pc = pc + 1
+        else:
+            # bulk memory / table ops
+            inst.memory = mem
+            inst.mem_words = mem_words
+            inst.dirty_lo = dirty_lo
+            inst.dirty_hi = dirty_hi
+            val new_sp = _wasm_exec_ext(inst, op, code, pc, sp, stack, trap_out)
+            mem = inst.memory
+            mem_words = inst.mem_words
+            mem_len = mem.len()
+            dirty_lo = inst.dirty_lo
+            dirty_hi = inst.dirty_hi
+            if new_sp < 0:
+                status = WASM_STATUS_TRAP
+                running = false
+            else:
+                sp = new_sp
+                pc = pc + _ext_width(op)
+    inst.stack = stack
+    inst.memory = mem
+    inst.mem_words = mem_words
+    inst.globals = globals
+    inst.dirty_lo = dirty_lo
+    inst.dirty_hi = dirty_hi
+    inst.s_func = fi
+    inst.s_pc = pc
+    inst.s_sp = sp
+    inst.s_fp = fp
+    inst.fsp = fsp
+    inst.steps = steps
+    if status == WASM_STATUS_TRAP:
+        inst.trap = trap_out[0]
+    status
+
+fn _ext_width(op: i64) -> i64:
+    if op == 0x108 or op == 0x109 or op == 0x10D or op == 0x10F or op == 0x110 or op == 0x111 or op == 0x25 or op == 0x26:
+        return 2
+    if op == 0x10C or op == 0x10E:
+        return 3
+    1
+
+fn _oob(trap_out: [text], msg: text) -> i64:
+    trap_out[0] = msg
+    return -1
+
+# Bulk memory + reference-type table ops. Returns new sp, or -1 on trap.
+fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, stack: [i64], trap_out: [text]) -> i64:
+    if op == 0x25:
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val i = stack[sp - 1] & 0xFFFFFFFF
+        val table = inst.tables[t]
+        if i >= table.len():
+            return _oob(trap_out, "out of bounds table access")
+        stack[sp - 1] = table[i]
+        return sp
+    if op == 0x26:
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val i = stack[sp - 2] & 0xFFFFFFFF
+        var table = inst.tables[t]
+        if i >= table.len():
+            return _oob(trap_out, "out of bounds table access")
+        table[i] = stack[sp - 1]
+        inst.tables[t] = table
+        return sp - 2
+    if op == 0x108:
+        val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.module.datas.len() or seg >= inst.data_dropped.len():
+            return _oob(trap_out, "unknown data segment")
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val s = stack[sp - 2] & 0xFFFFFFFF
+        val d = stack[sp - 3] & 0xFFFFFFFF
+        val bytes = inst.module.datas[seg].bytes
+        val seg_len = if inst.data_dropped[seg]: 0 else: bytes.len()
+        if s + n > seg_len or d + n > inst.memory.len():
+            return _oob(trap_out, "out of bounds memory access")
+        var mem = inst.memory
+        var k = 0
+        while k < n:
+            mem[d + k] = bytes[s + k].to_u8()
+            k = k + 1
+        inst.memory = mem
+        if n > 0:
+            inst.mem_words = _sync_words_for_range(mem, inst.mem_words, d, d + n)
+            inst.mark_dirty(d, d + n)
+        return sp - 3
+    if op == 0x109:
+        val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.data_dropped.len():
+            return _oob(trap_out, "unknown data segment")
+        inst.data_dropped[seg] = true
+        return sp
+    if op == 0x10A:
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val s = stack[sp - 2] & 0xFFFFFFFF
+        val d = stack[sp - 3] & 0xFFFFFFFF
+        val len = inst.memory.len()
+        if s + n > len or d + n > len:
+            return _oob(trap_out, "out of bounds memory access")
+        var mem = inst.memory
+        if d <= s:
+            var k = 0
+            while k < n:
+                mem[d + k] = mem[s + k]
+                k = k + 1
+        else:
+            var k = n - 1
+            while k >= 0:
+                mem[d + k] = mem[s + k]
+                k = k - 1
+        inst.memory = mem
+        if n > 0:
+            inst.mem_words = _sync_words_for_range(mem, inst.mem_words, d, d + n)
+            inst.mark_dirty(d, d + n)
+        return sp - 3
+    if op == 0x10B:
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val v = (stack[sp - 2] & 0xFF).to_u8()
+        val d = stack[sp - 3] & 0xFFFFFFFF
+        if d + n > inst.memory.len():
+            return _oob(trap_out, "out of bounds memory access")
+        var mem = inst.memory
+        var k = 0
+        while k < n:
+            mem[d + k] = v
+            k = k + 1
+        inst.memory = mem
+        if n > 0:
+            inst.mem_words = _sync_words_for_range(mem, inst.mem_words, d, d + n)
+            inst.mark_dirty(d, d + n)
+        return sp - 3
+    if op == 0x10C:
+        val seg = code[pc + 1]
+        val t = code[pc + 2]
+        if seg < 0 or seg >= inst.module.elems.len() or seg >= inst.elem_dropped.len():
+            return _oob(trap_out, "unknown elem segment")
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val s = stack[sp - 2] & 0xFFFFFFFF
+        val d = stack[sp - 3] & 0xFFFFFFFF
+        val items = inst.module.elems[seg].items
+        val seg_len = if inst.elem_dropped[seg]: 0 else: items.len()
+        var table = inst.tables[t]
+        if s + n > seg_len or d + n > table.len():
+            return _oob(trap_out, "out of bounds table access")
+        var k = 0
+        while k < n:
+            table[d + k] = items[s + k]
+            k = k + 1
+        inst.tables[t] = table
+        return sp - 3
+    if op == 0x10D:
+        val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.elem_dropped.len():
+            return _oob(trap_out, "unknown elem segment")
+        inst.elem_dropped[seg] = true
+        return sp
+    if op == 0x10E:
+        val dt = code[pc + 1]
+        val st = code[pc + 2]
+        if dt < 0 or dt >= inst.tables.len() or st < 0 or st >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val s = stack[sp - 2] & 0xFFFFFFFF
+        val d = stack[sp - 3] & 0xFFFFFFFF
+        var dst = inst.tables[dt]
+        val src = inst.tables[st]
+        if s + n > src.len() or d + n > dst.len():
+            return _oob(trap_out, "out of bounds table access")
+        var tmp: [i64] = []
+        var k = 0
+        while k < n:
+            tmp.push(src[s + k])
+            k = k + 1
+        k = 0
+        while k < n:
+            dst[d + k] = tmp[k]
+            k = k + 1
+        inst.tables[dt] = dst
+        return sp - 3
+    if op == 0x10F:
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val init = stack[sp - 2]
+        stack[sp - 2] = wasm_table_grow(inst, t, n, init)
+        return sp - 1
+    if op == 0x110:
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        stack[sp] = inst.tables[t].len()
+        return sp + 1
+    if op == 0x111:
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        val n = stack[sp - 1] & 0xFFFFFFFF
+        val v = stack[sp - 2]
+        val i = stack[sp - 3] & 0xFFFFFFFF
+        var table = inst.tables[t]
+        if i + n > table.len():
+            return _oob(trap_out, "out of bounds table access")
+        var k = 0
+        while k < n:
+            table[i + k] = v
+            k = k + 1
+        inst.tables[t] = table
+        return sp - 3
+    _oob(trap_out, "unsupported opcode {op}")
+
+pub fn wasm_table_grow(inst: WasmInstance, t: i64, n: i64, init: i64) -> i64:
+    if t < 0 or t >= inst.tables.len() or n < 0:
+        return -1
+    var table = inst.tables[t]
+    val old = table.len()
+    var limit = WASM_MAX_TABLE_ENTRIES
+    val mx = inst.table_max[t]
+    if mx >= 0 and mx < limit:
+        limit = mx
+    if old + n > limit:
+        return -1
+    var k = 0
+    while k < n:
+        table.push(init)
+        k = k + 1
+    inst.tables[t] = table
+    old
+
+export WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, wasm_resume, wasm_abort, wasm_table_grow
+export WASM_STATUS_OK, WASM_STATUS_TRAP, WASM_STATUS_HOST_CALL, WASM_PAGE_SIZE, WASM_MAX_PAGES, WASM_MAX_TABLE_ENTRIES, WASM_MAX_STEPS

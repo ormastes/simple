@@ -1,0 +1,38 @@
+#!/bin/sh
+# Unit contract test for setup_shs_pipefail_dash_abort_before_windows_guard_2026-09-13.
+# Verifies materialize-symlinks-windows.shs exits 0 cleanly on POSIX/macOS before
+# enabling bash-only `set -o pipefail`.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+SCRIPT="$ROOT_DIR/scripts/setup/materialize-symlinks-windows.shs"
+
+[ -f "$SCRIPT" ] || { echo "FAIL: missing $SCRIPT" >&2; exit 1; }
+
+guard_exit_line=$(grep -n "^[[:space:]]*exit 0$" "$SCRIPT" | head -n 1 | cut -d: -f1 || true)
+pipefail_line=$(grep -n "^[[:space:]]*set -o pipefail" "$SCRIPT" | head -n 1 | cut -d: -f1 || true)
+
+[ -n "$guard_exit_line" ] && [ -n "$pipefail_line" ] || {
+    echo "FAIL: expected non-Windows early exit and set -o pipefail markers in $SCRIPT" >&2
+    exit 1
+}
+
+if [ "$guard_exit_line" -ge "$pipefail_line" ]; then
+    echo "FAIL: non-Windows exit 0 ($guard_exit_line) does not precede set -o pipefail ($pipefail_line)" >&2
+    exit 1
+fi
+
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "PASS (Windows host; static guard order verified: exit0@$guard_exit_line < pipefail@$pipefail_line)"
+        ;;
+    *)
+        rc=0
+        sh "$SCRIPT" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 0 ] || {
+            echo "FAIL: sh $SCRIPT exited rc=$rc on POSIX/macOS host" >&2
+            exit 1
+        }
+        echo "PASS: sh materialize-symlinks-windows.shs rc=0 on $(uname -s) (exit0@$guard_exit_line < pipefail@$pipefail_line)"
+        ;;
+esac

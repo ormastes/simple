@@ -1,0 +1,335 @@
+"""
+## Purpose and audience
+Unit and integration regression spec for Lane P-CLI-Interp optimizations:
+1. Exact full-byte FNV-1a `hm_hash_text` preserved, plus `O(1)` bounded-sample
+   `hm_hash_text_fast` and power-of-2 bitmask indexing in `hashmap.spl`.
+2. Single-hash `env_lookup`/`env_assign`, empty-scope skip, shadowing isolation,
+   and O(dirty) `env_pop_scope` bucket cleanup in `env.spl`.
+3. Shared `StructShape` layout deduplication, diverging copy-on-transition
+   safety, duplicate-field upsert, and `val_reset()` cleanup in `value.spl`.
+4. Fast `__dict` string-key/non-text-key/polymorphic/compound indexing and
+   `VAL_ARRAY` bounds/type errors in `access_literal_assign_eval.spl`.
+5. Fused `strict_mem` checked variable lookup (initialized + uninitialized +
+   assigned + `NamedVar` fallback) in `70.backend/backend/interpreter_expr.spl`.
+"""
+# @req REQ-CLI-INTERP-OPT-001
+# @cover src/compiler/10.frontend/core/interpreter/hashmap.spl 80%
+# @cover src/compiler/10.frontend/core/interpreter/env.spl 80%
+# @cover src/compiler/10.frontend/core/interpreter/value.spl 80%
+# @cover src/compiler/10.frontend/core/interpreter/resolve.spl 80%
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/access_literal_assign_eval.spl 70%
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl 60%
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.interpreter.hashmap.{
+    HM_SIZE, SCOPE_HM_SIZE, GLOBAL_HM_SIZE,
+    hm_hash_text, hm_hash_text_fast, hm_bucket_index
+}
+use compiler.core.interpreter.env.{
+    env_init, env_push_scope, env_pop_scope, env_scope_depth,
+    env_define, env_assign, env_lookup, env_define_global, env_lookup_global
+}
+use compiler.core.interpreter.value.{
+    val_reset, val_init_cache, val_free,
+    val_make_int, val_make_struct, val_get_int,
+    val_struct_get_field, val_struct_get_field_idx,
+    val_struct_find_field_idx, val_struct_upsert_field,
+    val_get_struct_fields, val_struct_get_fields,
+    val_struct_shape_id, val_struct_shape_count
+}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.backend_types.{Value}
+use compiler.hir.hir.{HirExpr, HirExprKind, HirModule, HirStmt, HirStmtKind, HirType, HirTypeKind, SymbolTable}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+
+fn find_scope_bucket_collision(prefix: text) -> (text, text):
+    var seen: [text] = []
+    var i: i64 = 0
+    while i < SCOPE_HM_SIZE:
+        seen.push("")
+        i = i + 1
+    var k: i64 = 0
+    while k <= SCOPE_HM_SIZE * 3:
+        val key = "{prefix}_long_identifier_key_{k}"
+        val b = hm_bucket_index(hm_hash_text_fast(key), SCOPE_HM_SIZE)
+        if seen[b] != "":
+            return (seen[b], key)
+        seen[b] = key
+        k = k + 1
+    ("", "")
+
+fn make_strict_ctx(backend: InterpreterBackendImpl, strict_mem: bool) -> EvalContext:
+    var names: Dict<i64, text> = {}
+    names[1] = "x"
+    names[2] = "y"
+    val mod = HirModule(name: "cli_interp_opt_fixture", path: "cli_interp_opt_fixture.spl", symbols: SymbolTable.new())
+    EvalContext(env: Environment.new(), module: mod, backend: backend, names: names, fn_by_name: {}, has_fn_index: false, strict_mem: strict_mem)
+
+describe "CLI interpreter performance optimizations":
+    describe "1. hashmap power-of-2 bitmask, exact FNV-1a hm_hash_text, and O(1) hm_hash_text_fast":
+        it "masks power-of-2 bucket sizes in range and distinguishes mid-string differences in hm_hash_text":
+            step("Verify power-of-2 table constants and hm_bucket_index bounds")
+            expect(SCOPE_HM_SIZE).to_equal(64)
+            expect(GLOBAL_HM_SIZE).to_equal(4096)
+            expect(HM_SIZE).to_equal(1024)
+            expect(hm_bucket_index(129, 64)).to_equal(1)
+            expect(hm_bucket_index(4099, 4096)).to_equal(3)
+            expect(hm_bucket_index(-1, 64)).to_equal(63)
+
+            step("Verify hm_hash_text hashes full bytes for long keys while hm_hash_text_fast matches on <= 8 bytes")
+            expect(hm_hash_text("")).to_equal(0)
+            expect(hm_hash_text_fast("")).to_equal(0)
+            expect(hm_hash_text_fast("alpha")).to_equal(hm_hash_text("alpha"))
+            expect(hm_hash_text("alpha") != hm_hash_text("alphb")).to_equal(true)
+            val mid_a = "aaaaaaaaaa_mid_1_aaaaaaaaaa"
+            val mid_b = "aaaaaaaaaa_mid_2_aaaaaaaaaa"
+            expect(hm_hash_text(mid_a) != hm_hash_text(mid_b)).to_equal(true)
+
+            val long_a = "prefix_" + "x".repeat(64) + "_tail_a"
+            val long_b = "prefix_" + "x".repeat(64) + "_tail_b"
+            val long_c = "prefix_" + "x".repeat(65) + "_tail_a"
+            expect(hm_hash_text_fast(long_a) >= 0).to_equal(true)
+            expect(hm_hash_text_fast(long_a) != hm_hash_text_fast(long_b)).to_equal(true)
+            expect(hm_hash_text_fast(long_a) != hm_hash_text_fast(long_c)).to_equal(true)
+
+    describe "2. env single-hash, empty-scope skip, shadowing, and O(dirty) pop cleanup":
+        it "clears colliding scope bindings on env_pop_scope and assigns/lookups across empty scopes":
+            step("Find two long keys colliding in the same SCOPE_HM_SIZE bucket")
+            val coll = find_scope_bucket_collision("env_opt")
+            expect(coll.0 != "" and coll.1 != "").to_equal(true)
+            expect(hm_bucket_index(hm_hash_text_fast(coll.0), SCOPE_HM_SIZE)).to_equal(hm_bucket_index(hm_hash_text_fast(coll.1), SCOPE_HM_SIZE))
+
+            val_reset()
+            val_init_cache()
+            env_init()
+
+            step("Define globals and outer binding, then push empty intermediate scopes before inner scope")
+            env_define_global("g_shared", val_make_int(77))
+            env_push_scope()
+            env_define("outer_v", val_make_int(11))
+            env_push_scope()
+            env_push_scope()
+            env_define(coll.0, val_make_int(101))
+            env_define(coll.1, val_make_int(202))
+            env_define("outer_v", val_make_int(999))
+
+            expect(val_get_int(env_lookup(coll.0))).to_equal(101)
+            expect(val_get_int(env_lookup(coll.1))).to_equal(202)
+            expect(val_get_int(env_lookup("outer_v"))).to_equal(999)
+            expect(val_get_int(env_lookup("g_shared"))).to_equal(77)
+            expect(env_assign("g_shared", val_make_int(88))).to_equal(true)
+            expect(val_get_int(env_lookup_global("g_shared"))).to_equal(88)
+
+            step("Pop innermost shadowed scope and verify outer binding and dirty buckets reset cleanly")
+            env_pop_scope()
+            expect(env_lookup(coll.0)).to_equal(-1)
+            expect(env_lookup(coll.1)).to_equal(-1)
+            expect(val_get_int(env_lookup("outer_v"))).to_equal(11)
+            expect(env_assign("outer_v", val_make_int(22))).to_equal(true)
+            expect(val_get_int(env_lookup("outer_v"))).to_equal(22)
+
+            step("Push fresh scope at same slot and verify zero stale collision entries")
+            env_push_scope()
+            expect(env_lookup(coll.0)).to_equal(-1)
+            expect(env_lookup(coll.1)).to_equal(-1)
+            env_define(coll.1, val_make_int(303))
+            expect(env_lookup(coll.0)).to_equal(-1)
+            expect(val_get_int(env_lookup(coll.1))).to_equal(303)
+            env_pop_scope()
+            env_pop_scope()
+            env_pop_scope()
+            expect(env_scope_depth()).to_equal(1)
+
+    describe "3. StructShape layout sharing, diverging transitions, duplicate upsert, and reset":
+        it "deduplicates shapes and isolates diverging transitions and duplicate field updates":
+            val_reset()
+            val_init_cache()
+
+            step("Allocate two instances with identical layout and verify shared shape_id")
+            val a = val_make_struct("Point", ["x", "y"], [val_make_int(10), val_make_int(20)])
+            val shapes_after_a = val_struct_shape_count()
+            val b = val_make_struct("Point", ["x", "y"], [val_make_int(30), val_make_int(40)])
+            val shapes_after_b = val_struct_shape_count()
+
+            expect(val_struct_shape_id(a)).to_equal(val_struct_shape_id(b))
+            expect(shapes_after_b).to_equal(shapes_after_a)
+
+            step("Diverge shared shape: a inserts w while b inserts z and updates existing x")
+            val_struct_upsert_field(a, "w", val_make_int(1))
+            val_struct_upsert_field(b, "z", val_make_int(50))
+            val_struct_upsert_field(b, "x", val_make_int(35))
+
+            expect(val_struct_shape_id(a) != val_struct_shape_id(b)).to_equal(true)
+            expect(val_struct_get_fields(a).len()).to_equal(3)
+            expect(val_struct_find_field_idx(a, "z")).to_equal(-1)
+            expect(val_get_int(val_struct_get_field(a, "w"))).to_equal(1)
+            expect(val_get_int(val_struct_get_field(a, "x"))).to_equal(10)
+
+            expect(val_get_struct_fields(b).len()).to_equal(3)
+            expect(val_struct_find_field_idx(b, "w")).to_equal(-1)
+            expect(val_get_int(val_struct_get_field(b, "x"))).to_equal(35)
+            expect(val_get_int(val_struct_get_field(b, "y"))).to_equal(40)
+            expect(val_get_int(val_struct_get_field(b, "z"))).to_equal(50)
+
+            step("Verify val_reset clears shape table to zero")
+            val_reset()
+            expect(val_struct_shape_count()).to_equal(0)
+
+        it "handles duplicate field names via private-shape fallback without corrupting shared shapes":
+            val_reset()
+            val_init_cache()
+
+            val unique = val_make_struct("Unique", ["x"], [val_make_int(7)])
+            val dup = val_make_struct("Dup", ["x", "x"], [val_make_int(11), val_make_int(22)])
+
+            expect(val_struct_shape_id(unique) != val_struct_shape_id(dup)).to_equal(true)
+            expect(val_struct_get_fields(unique).len()).to_equal(1)
+            expect(val_struct_get_fields(dup).len()).to_equal(2)
+            expect(val_get_int(val_struct_get_field(unique, "x"))).to_equal(7)
+            expect(val_get_int(val_struct_get_field(dup, "x"))).to_equal(11)
+            expect(val_get_int(val_struct_get_field_idx(dup, 1))).to_equal(22)
+
+            val_struct_upsert_field(dup, "y", val_make_int(33))
+            expect(val_struct_find_field_idx(unique, "y")).to_equal(-1)
+            expect(val_get_int(val_struct_get_field(dup, "y"))).to_equal(33)
+
+        it "preserves copy-on-transition safety across >= 16-field shared shapes":
+            val_reset()
+            val_init_cache()
+
+            var fnames: [text] = []
+            var vals_a: [i64] = []
+            var vals_b: [i64] = []
+            var i: i64 = 0
+            while i < 20:
+                fnames.push("f_{i}")
+                vals_a.push(val_make_int(i))
+                vals_b.push(val_make_int(i * 10))
+                i = i + 1
+
+            val big_a = val_make_struct("__dict", fnames, vals_a)
+            val big_b = val_make_struct("__dict", fnames, vals_b)
+            expect(val_struct_shape_id(big_a)).to_equal(val_struct_shape_id(big_b))
+
+            val_struct_upsert_field(big_b, "extra_20", val_make_int(999))
+            val_struct_upsert_field(big_b, "extra_21", val_make_int(1001))
+            val_struct_upsert_field(big_b, "extra_20", val_make_int(888))
+
+            expect(val_struct_find_field_idx(big_a, "extra_20")).to_equal(-1)
+            expect(val_struct_get_fields(big_a).len()).to_equal(20)
+            expect(val_get_int(val_struct_get_field(big_a, "f_19"))).to_equal(19)
+
+            expect(val_struct_get_fields(big_b).len()).to_equal(22)
+            expect(val_get_int(val_struct_get_field(big_b, "extra_20"))).to_equal(888)
+            expect(val_get_int(val_struct_get_field(big_b, "extra_21"))).to_equal(1001)
+            expect(val_get_int(val_struct_get_field_idx(big_b, 5))).to_equal(50)
+            val_free(big_b)
+            expect(val_get_int(val_struct_get_field(big_a, "f_10"))).to_equal(10)
+
+    describe "4. __dict polymorphic/compound/non-text access and array index errors":
+        it "evaluates polymorphic __dict key switching, non-text keys, and compound index assign":
+            val src = """
+fn pick(d, k):
+    d[k]
+
+fn main() -> i64:
+    var d = {"alpha": 10, "beta": 20}
+    d["gamma"] = 30
+    d["alpha"] = 15
+    d["alpha"] += 5
+    d[42] = 7
+    var keys = ["alpha", "beta", "gamma"]
+    var total = 0
+    for k in keys:
+        total += pick(d, k)
+    var missing = d["none_key"]
+    var bonus = if missing == nil: 5 else: 0
+    total + d[42] + bonus
+"""
+            val res = core_interpret(src, "cli_interp_dict_poly_fast.spl")
+            expect(eval_has_error()).to_equal(false)
+            # total = (15 + 5) + 20 + 30 = 70; + d[42](7) + bonus(5) = 82
+            expect(val_get_int(res)).to_equal(82)
+
+        it "reports bounds and type errors for invalid array indices":
+            val neg_res = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[-1]\n", "arr_neg_idx.spl")
+            expect(neg_res).to_equal(-1)
+            expect(eval_has_error()).to_equal(true)
+            expect(eval_get_error()).to_contain("out of bounds")
+
+            val oob_res = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[5]\n", "arr_oob_idx.spl")
+            expect(oob_res).to_equal(-1)
+            expect(eval_has_error()).to_equal(true)
+            expect(eval_get_error()).to_contain("out of bounds")
+
+            val type_res = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[\"bad\"]\n", "arr_bad_idx.spl")
+            expect(type_res).to_equal(-1)
+            expect(eval_has_error()).to_equal(true)
+            expect(eval_get_error()).to_contain("must be int")
+
+    describe "5. fused strict_mem lookup in 70.backend":
+        it "traps uninit reads when strict_mem=true, succeeds for initialized vars, and allows NamedVar fallback":
+            val backend = InterpreterBackendImpl.new()
+            val sp = Span.default()
+            val uninit_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp, is_uninit_marker: true)
+            val let_uninit = HirStmt(kind: HirStmtKind.Let(SymbolId.new(1), nil, uninit_expr), span: sp)
+            val let_init = HirStmt(kind: HirStmtKind.Let(SymbolId.new(2), nil, HirExpr(kind: HirExprKind.IntLit(42, nil), type_: nil, span: sp)), span: sp)
+            val read_var_x = HirExpr(kind: HirExprKind.Var(SymbolId.new(1)), type_: nil, span: sp)
+            val read_var_y = HirExpr(kind: HirExprKind.Var(SymbolId.new(2)), type_: nil, span: sp)
+            val read_named_x = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "x"), type_: nil, span: sp)
+            val read_named_y = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(2), "y"), type_: nil, span: sp)
+            val read_unbound = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(3), "some_fn"), type_: nil, span: sp)
+
+            val ctx_off = make_strict_ctx(backend, false)
+            val _ = backend.exec_stmt(let_uninit, ctx_off)
+            var off_is_nil = false
+            match backend.eval_expr(read_var_x, ctx_off):
+                case Ok(Value.Nil): off_is_nil = true
+                case _: off_is_nil = false
+            expect(off_is_nil).to_equal(true)
+
+            val ctx_on = make_strict_ctx(backend, true)
+            val _ = backend.exec_stmt(let_uninit, ctx_on)
+            val _ = backend.exec_stmt(let_init, ctx_on)
+
+            var var_trapped = false
+            match backend.eval_expr(read_var_x, ctx_on):
+                case Err(e): var_trapped = e.message.contains("strict-mem") and e.message.contains("uninitialized")
+                case _: var_trapped = false
+            expect(var_trapped).to_equal(true)
+
+            var named_trapped = false
+            match backend.eval_expr(read_named_x, ctx_on):
+                case Err(e): named_trapped = e.message.contains("strict-mem") and e.message.contains("'x'")
+                case _: named_trapped = false
+            expect(named_trapped).to_equal(true)
+
+            var var_y_val: i64 = -1
+            match backend.eval_expr(read_var_y, ctx_on):
+                case Ok(Value.Int(v)): var_y_val = v
+                case _: var_y_val = -1
+            expect(var_y_val).to_equal(42)
+
+            var named_y_val: i64 = -1
+            match backend.eval_expr(read_named_y, ctx_on):
+                case Ok(Value.Int(v)): named_y_val = v
+                case _: named_y_val = -1
+            expect(named_y_val).to_equal(42)
+
+            val assign_x = HirStmt(kind: HirStmtKind.Assign(read_var_x, nil, HirExpr(kind: HirExprKind.IntLit(77, nil), type_: nil, span: sp)), span: sp)
+            val _ = backend.exec_stmt(assign_x, ctx_on)
+            var assigned_x_val: i64 = -1
+            match backend.eval_expr(read_var_x, ctx_on):
+                case Ok(Value.Int(v)): assigned_x_val = v
+                case _: assigned_x_val = -1
+            expect(assigned_x_val).to_equal(77)
+
+            var unbound_is_fn = false
+            match backend.eval_expr(read_unbound, ctx_on):
+                case Ok(Value.Function(fv)): unbound_is_fn = fv.name == "some_fn"
+                case _: unbound_is_fn = false
+            expect(unbound_is_fn).to_equal(true)

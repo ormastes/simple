@@ -92,7 +92,8 @@ fn lex_cmm_line(line: text, line_number: i64) -> [CmmToken]:
 
         # Macro references: && (recursive) or & (simple)
         if not handled and ch == "&":
-            val macro_result = lex_macro_ref(line, pos, line_number, col)
+            val left_operand = has_left_operand_before_ampersand(line, pos, tokens)
+            val macro_result = lex_macro_ref(line, pos, line_number, col, left_operand)
             tokens.push(macro_result.token)
             pos = macro_result.new_pos
             handled = true
@@ -211,10 +212,43 @@ fn prev_non_whitespace_char(line: text, pos: i64) -> text:
         i = i - 1
     ""
 
-fn has_left_operand_before_ampersand(line: text, pos: i64) -> bool:
+fn has_left_operand_before_ampersand(line: text, pos: i64, tokens: [CmmToken]) -> bool:
     val prev = prev_non_whitespace_char(line, pos)
     if prev == "":
         return false
+    # This is a statement-line lexer: the parser dispatches a leading
+    # Identifier/DotCommand as a command, not a bare expression. Its head is
+    # not a left operand. Keep adjacent identifier operators unchanged, and
+    # distinguish real operands after a head, assignment, call or delimiter.
+    val separated = pos > 0 and (line[pos - 1:pos] == " " or line[pos - 1:pos] == "\t" or line[pos - 1:pos] == "\r")
+    if separated:
+        var head_index = 0
+        var prefix = true
+        # The statement grammar admits at most a label and one device prefix.
+        while head_index < tokens.len() and head_index < 2 and prefix:
+            match tokens[head_index].kind:
+                case CmmTokenKind.Label(_): head_index = head_index + 1
+                case CmmTokenKind.DeviceSelector(_): head_index = head_index + 1
+                case _: prefix = false
+        if head_index < tokens.len():
+            var head_name = ""
+            match tokens[head_index].kind:
+                case CmmTokenKind.Identifier(name): head_name = name
+                case CmmTokenKind.DotCommand(name): head_name = name
+                case _: ()
+            if head_name != "":
+                if tokens.len() == head_index + 1:
+                    return false
+                # These statement forms consume a list of macro names, not
+                # an infix expression. Preserve each whitespace-separated name.
+                # PARAMETERS is the longest declaration head. Avoid copying
+                # an arbitrary command name for every subsequent ampersand.
+                val upper = if head_name.len() <= 10: head_name.to_upper() else: ""
+                if upper == "LOCAL" or upper == "GLOBAL" or upper == "PRIVATE" or upper == "ENTRY" or upper == "PARAMETERS":
+                    # The parser's declaration grammar has no expression
+                    # operands here. Do not rescan an ever-growing name list
+                    # for every ampersand in a large declaration.
+                    return false
     if is_ident_char(prev) or is_digit(prev):
         return true
     if prev == "\"" or prev == "'" or prev == ")" or prev == "]":
@@ -257,7 +291,7 @@ fn try_lex_label(line: text, line_number: i64) -> CmmToken?:
 
 # --- Macro reference lexing ---
 
-fn lex_macro_ref(line: text, pos: i64, line_num: i64, col: i64) -> LexResult:
+fn lex_macro_ref(line: text, pos: i64, line_num: i64, col: i64, left_operand: bool) -> LexResult:
     val length = line.len()
     var i = pos + 1  # skip first &
 
@@ -270,12 +304,12 @@ fn lex_macro_ref(line: text, pos: i64, line_num: i64, col: i64) -> LexResult:
     # When there is already a left operand, &&name is an infix logical operator,
     # not a recursive macro reference. Recursive macros remain valid at expression
     # starts, after assignments, and after delimiters such as '('.
-    if is_recursive and i < length and is_ident_char(line[i:i + 1]) and has_left_operand_before_ampersand(line, pos):
+    if is_recursive and i < length and is_ident_char(line[i:i + 1]) and left_operand:
         return LexResult(token: CmmToken(kind: CmmTokenKind.LogicalAnd, line: line_num, column: col, text: "&&"), new_pos: pos + 2)
 
     # Likewise, &name after an existing left operand is a binary AND followed by
     # an identifier or dot-command operand, not a macro reference.
-    if not is_recursive and i < length and is_ident_char(line[i:i + 1]) and has_left_operand_before_ampersand(line, pos):
+    if not is_recursive and i < length and is_ident_char(line[i:i + 1]) and left_operand:
         return LexResult(token: CmmToken(kind: CmmTokenKind.Ampersand, line: line_num, column: col, text: "&"), new_pos: pos + 1)
 
     # Special case: && as logical AND operator (no identifier follows, or digit follows)

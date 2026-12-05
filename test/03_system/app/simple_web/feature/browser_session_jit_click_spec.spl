@@ -1,0 +1,54 @@
+# @req REQ-WEB-008
+# @cover src/lib/gc_async_mut/web/browser_session.spl 5%
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 5%
+# @tag: system, simple_web, jit, unix
+"""
+## Purpose and audience
+A `BrowserSession` that opens a scripted page and receives a click must work
+when it runs JIT-compiled, not only under the interpreter. Two faults broke
+this path under JIT only:
+
+1. The session built its `JsLogger` from the common JS engine while the
+   runtime ranks the logger against the nogc engine's `LogLevel`. A `match`
+   then exhausted its arms and aborted the process.
+2. The runtime-initialization check matched `Ok(JsValue.String(..))` as one
+   nested pattern. While several `JsValue` enums are compiled together, the
+   seed JIT fails that nested pattern even when the value is a string. The
+   session then reported "browser runtime initialization returned invalid
+   result" and rendered `about:blank`.
+
+Category: Testing.
+
+## Operator workflow
+`<seed> test --no-session-daemon test/03_system/app/simple_web/feature/browser_session_jit_click_spec.spl`
+
+The spec runs the compare app's `events` suite on the software lane in a
+child process through `run`, so it is JIT-compiled. The test runner itself
+interprets specs, so an in-process check would never reach the JIT path.
+"""
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "BrowserSession under JIT":
+    it "opens a scripted page and a click mutates the document":
+        step("Run the ev01 click on the software lane in a JIT child")
+        val (out, err, rc) = process_run_bounded("/usr/bin/env", [
+            "-u", "SIMPLE_EXECUTION_MODE", "-u", "SIMPLE_RUNTIME_MODE", "-u", "SIMPLE_MCDC_MODE",
+            simple_binary(), "run", "src/app/html_layout_compare/main.spl", "--",
+            "--suite", "events", "--compare-backends", "software",
+            "--out-dir", "build/browser_session_jit_click"
+        ], 900000, 8388608)
+        for line in out.split("\n"):
+            if line.contains("[html_layout_compare]") or line.contains("jit-fallback"):
+                print line
+        if rc != 0:
+            print err
+        expect(err).not_to_contain("match expression exhausted")
+        expect(out).not_to_contain("no page_button found")
+        expect(out).not_to_contain("click did not change the frame")
+        expect(out).to_contain("VERDICT: PASS")
+        expect(rc).to_equal(0)

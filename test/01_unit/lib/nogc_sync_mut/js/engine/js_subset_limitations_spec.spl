@@ -1,0 +1,66 @@
+# Browser-session JS subset: the four engine defects once worked around in the
+# ES-module transform, plus the undefined-guard the transform now emits for
+# `export * from` (falsy local exports must win over star re-exports).
+# Bug: doc/08_tracking/bug/js_subset_interpreter_limitations_2026-06-30.md
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-subset-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS subset engine defects (fixed in the engine)":
+    it "persists member assignment made inside an if block":
+        expect(run_js("var o = {}; if (true) { o.a = 9; } var r = o.a;")).to_equal("9")
+        expect(run_js("var o = {}; if (true) o.a = 9; var r = o.a;")).to_equal("9")
+
+    it "binds this members for a class declaration under new":
+        expect(run_js("class C { constructor(){ this.k = 7; } } var c = new C(); var r = c.k;")).to_equal("7")
+
+    it "binds this members for a class expression under new":
+        expect(run_js("var B = class { constructor(){ this.k = 7; } }; var r = new B().k;")).to_equal("7")
+        expect(run_js("var B = class { constructor(){ this.k = 7; } }; var b = new B(); var r = b.k;")).to_equal("7")
+
+    it "supports named and extending class expressions with methods":
+        expect(run_js("var B = class Inner { constructor(){ this.k = 3; } get(){ return this.k * 2; } }; var r = new B().get();")).to_equal("6")
+        expect(run_js("class P { hi(){ return 'p'; } } var Q = class extends P { constructor(){ this.k = 1; } }; var r = new Q().hi();")).to_equal("p")
+        expect(run_js("var B = class Inner { constructor(){ this.k = 1; } }; var r = typeof Inner;")).to_equal("undefined")
+
+    it "uses declared function names as first-class values":
+        expect(run_js("function g(n){ return n+1; } var x = g; var r = x(4);")).to_equal("5")
+        expect(run_js("function greet(n){ return 'hi ' + n; } var m = {}; m.default = greet; var r = m.default('x');")).to_equal("hi x")
+
+    it "assigns the selected ternary branch to a member":
+        expect(run_js("var t = {}; t.x = true ? 5 : 9; var r = t.x;")).to_equal("5")
+
+describe "export-star undefined guard emitted by the module transform":
+    it "fills an absent export from the dependency":
+        expect(run_js("var m = {}; var dep = \{v: 'dep'\}; if (m.v === undefined) m.v = dep.v; var r = m.v;")).to_equal("dep")
+
+    it "keeps a 0 local export":
+        expect(run_js("var m = {}; m.v = 0; var dep = \{v: 5\}; if (m.v === undefined) m.v = dep.v; var r = m.v;")).to_equal("0")
+
+    it "keeps an empty-string local export":
+        expect(run_js("var m = {}; m.v = ''; var dep = \{v: 5\}; if (m.v === undefined) m.v = dep.v; var r = '[' + m.v + ']';")).to_equal("[]")
+
+    it "keeps a false local export":
+        expect(run_js("var m = {}; m.v = false; var dep = \{v: 5\}; if (m.v === undefined) m.v = dep.v; var r = m.v;")).to_equal("false")
+
+    it "keeps a null local export":
+        expect(run_js("var m = {}; m.v = null; var dep = \{v: 5\}; if (m.v === undefined) m.v = dep.v; var r = m.v;")).to_equal("null")

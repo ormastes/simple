@@ -36,6 +36,18 @@ LLVM/Cranelift execution. The regression spec is
 authored manual explicitly records TEST_BLOCKED. Do not infer native provider
 execution from parsed flags or generated compiler arguments.
 
+## Parallel progress and resume
+
+Parallel runs write invocation-owned checkpoint and receipt files before QEMU
+admission. A terminal run retires only its own files; an interrupted run leaves
+them as diagnostic evidence. These files do not establish reusable test credit.
+
+`--parallel --resume` refuses with `PARALLEL_RESUME_UNSUPPORTED`. Start a fresh
+parallel run without `--resume`. Sequential resume remains supported for genuine
+sequential checkpoints, but refuses a legacy global checkpoint whose reason is
+`parallel-normal-complete` with `UNBOUND_PARALLEL_CHECKPOINT`, preserving its
+bytes for inspection. Run without `--resume` to execute the selected tests anew.
+
 ## Build and run with the existing feature
 
 Implement and qualify features with an admitted Phase 2 compiler before Phase 3

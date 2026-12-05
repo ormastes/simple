@@ -1,12 +1,30 @@
-# Tiered JIT Manager
+#![allow(primitive_api)] # Tiered JIT Manager converged onto Shared Hotspot Execution Service
 #
-# Tracks function call counts and promotes hot functions to native code
-# via the JIT compiler. Supports multi-architecture targets.
+# Tracks call + backedge counters keyed by `ProfileKey`, runs the shared
+# `Interpreted -> Bytecode -> SandboxedJit` transition policy from
+# `std.common.exec_contract.hotspot_service`, and promotes JIR v1 units via
+# fuelled `SandboxedJitModule.compile_jir(...)` (or Simple trusted source via
+# the native JIT backend).
 #
 # Usage:
 #   use std.jit.tiered_jit.{TieredJitManager}
 
 use std.io
+use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior}
+use std.common.exec_contract.host_operation.{HostOperation}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
+    RecoveryCapability, TierEligibility, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, PROFILE_SITE_WHOLE_FUNCTION, profile_key_for_unit
+}
+use std.common.exec_contract.jir_v1.{JirModule, JirImport, JirLimits}
+use std.common.exec_contract.hotspot_service.{
+    SharedExecTier, HotspotServiceConfig, SharedHotspotDecision, HotspotService,
+    hotspot_service_config
+}
+use std.jit.sandboxed_jit.{SandboxedJitModule}
 
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
 extern fn rt_jit_create() -> i64
@@ -61,6 +79,33 @@ fn _lib_jit_cleanup_raw(handle: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_jit_cleanup(handle)
 
+fn _default_unit_for_name(name: text, idx: i64, source_len: i64) -> FunctionUnit:
+    val ir_ok = source_len > 0
+    FunctionUnit(
+        module_id: 1u64,
+        language: ExecLanguage.Simple,
+        semantic_version: 1u32,
+        function_index: idx as u32,
+        site_count: 1u32,
+        ir: IrHandle(id: (idx + 1) as u64, validated: ir_ok),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: [],
+        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        debug_name: name,
+        source_map: 0u64
+    )
+
+fn _default_key_for_unit(unit: FunctionUnit, epoch: u64) -> ProfileKey:
+    profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, epoch)
+
 class HotFunction:
     name: text
     source: text
@@ -70,8 +115,12 @@ class HotFunction:
     compile_failed: bool
     last_error: text
     jit_handle: i64
+    profile_key: ProfileKey
+    tier: SharedExecTier
 
     static fn create(name: text, source: text, threshold: i64) -> HotFunction:
+        val unit = _default_unit_for_name(name, 0, source.len())
+        val key = _default_key_for_unit(unit, 1u64)
         HotFunction(
             name: name,
             source: source,
@@ -80,7 +129,9 @@ class HotFunction:
             compiled: false,
             compile_failed: false,
             last_error: "",
-            jit_handle: 0
+            jit_handle: 0,
+            profile_key: key,
+            tier: SharedExecTier.Interpreted
         )
 
 class TieredJitManager:
@@ -91,6 +142,8 @@ class TieredJitManager:
     compile_count: i64
     compile_failures: i64
     total_compile_us: i64
+    hotspot_service: HotspotService
+    sandboxed_modules: [SandboxedJitModule]
 
     static fn create() -> TieredJitManager:
         val h = _lib_jit_create_raw()
@@ -102,7 +155,9 @@ class TieredJitManager:
             functions: [],
             compile_count: 0,
             compile_failures: 0,
-            total_compile_us: 0
+            total_compile_us: 0,
+            hotspot_service: HotspotService.create(hotspot_service_config(8, 64)),
+            sandboxed_modules: []
         )
 
     static fn create_for_target(arch: text) -> TieredJitManager:
@@ -115,12 +170,77 @@ class TieredJitManager:
             functions: [],
             compile_count: 0,
             compile_failures: 0,
-            total_compile_us: 0
+            total_compile_us: 0,
+            hotspot_service: HotspotService.create(hotspot_service_config(8, 64)),
+            sandboxed_modules: []
         )
 
     me register(name: text, source: text, threshold: i64):
-        val hf = HotFunction.create(name, source, threshold)
+        val idx = self.functions.length()
+        val unit = _default_unit_for_name(name, idx, source.len())
+        val key = _default_key_for_unit(unit, self.hotspot_service.current_epoch)
+        self.hotspot_service.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])
+        var hf = HotFunction.create(name, source, threshold)
+        hf.profile_key = key
         self.functions.push(hf)
+
+    me register_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability, bound: [HostOperation]) -> text:
+        self.hotspot_service.register_unit(unit, key, recovery, bound)
+
+    me record_call_for_key(key: ProfileKey) -> SharedHotspotDecision:
+        self.hotspot_service.record_call(key)
+
+    me record_backedge_for_key(key: ProfileKey, count: i64) -> SharedHotspotDecision:
+        self.hotspot_service.record_backedge(key, count)
+
+    fn get_shared_tier(key: ProfileKey) -> SharedExecTier:
+        self.hotspot_service.get_tier(key)
+
+    fn eligibility_for(unit: FunctionUnit, recovery: RecoveryCapability) -> TierEligibility:
+        function_unit_eligibility(unit, recovery)
+
+    me invalidate_key(key: ProfileKey, reason: text):
+        self.hotspot_service.invalidate(key, reason)
+
+    me compile_jir_for_unit(
+        unit: FunctionUnit,
+        key: ProfileKey,
+        recovery: RecoveryCapability,
+        imports_allowlist: text,
+        host_ops: [HostOperation],
+        host_imports: [JirImport],
+        module: JirModule,
+        limits: JirLimits,
+        steps: i64,
+        task_micros: i64,
+        memory_bytes: i64
+    ) -> Result<i64, text>:
+        """Admit, check eligibility (no `safe_deopt`), and compile a JIR v1 unit into
+        a fuelled `SandboxedJitModule`. Returns the module slot index on success."""
+        val adm = self.hotspot_service.register_unit(unit, key, recovery, host_ops)
+        if adm != "":
+            return Err(adm)
+        val elig = function_unit_eligibility(unit, recovery)
+        if exec_tier_code(elig.max_tier) < exec_tier_code(ExecTier.BaselineNative):
+            self.hotspot_service.record_failure(key, elig.reason)
+            return Err(elig.reason)
+        val sb = SandboxedJitModule.compile_jir_module(
+            imports_allowlist, unit.module_id as i64, module, host_imports, limits, steps, task_micros, memory_bytes
+        )
+        if not sb.is_ready():
+            self.hotspot_service.record_failure(key, sb.error)
+            self.compile_failures = self.compile_failures + 1
+            return Err(sb.error)
+        val slot = self.sandboxed_modules.length()
+        self.sandboxed_modules.push(sb)
+        self.hotspot_service.publish(key, unit.module_id as i64, unit.function_index as i64)
+        self.compile_count = self.compile_count + 1
+        Ok(slot)
+
+    fn call_jir(slot: i64, module_id: i64, function_index: i64, desc: [u8], args: [i64]) -> [i64]:
+        if slot < 0 or slot >= self.sandboxed_modules.length():
+            return [-1, 0]
+        self.sandboxed_modules[slot].call_desc(module_id, function_index, desc, args)
 
     me try_compile(idx: i64) -> text:
         var hf = self.functions[idx]
@@ -137,7 +257,9 @@ class TieredJitManager:
                 hf.compile_failed = false
                 hf.last_error = ""
                 hf.jit_handle = self.jit_handle
+                hf.tier = SharedExecTier.SandboxedJit
                 self.functions[idx] = hf
+                self.hotspot_service.publish(hf.profile_key, 1, idx)
                 self.compile_count = self.compile_count + 1
                 self.total_compile_us = self.total_compile_us + (t1 - t0)
                 return ""
@@ -145,11 +267,13 @@ class TieredJitManager:
             hf.compile_failed = true
             hf.last_error = missing_err
             self.functions[idx] = hf
+            self.hotspot_service.record_failure(hf.profile_key, missing_err)
             self.compile_failures = self.compile_failures + 1
             return missing_err
         hf.compile_failed = true
         hf.last_error = err
         self.functions[idx] = hf
+        self.hotspot_service.record_failure(hf.profile_key, err)
         self.compile_failures = self.compile_failures + 1
         return err
 
@@ -157,7 +281,10 @@ class TieredJitManager:
         val idx = self.find_function(name)
         if idx >= 0:
             var hf = self.functions[idx]
-            hf.call_count = hf.call_count + 1
+            val decision = self.hotspot_service.record_call(hf.profile_key)
+            hf.call_count = decision.total_hotness
+            if not hf.compiled:
+                hf.tier = decision.to_tier
             self.functions[idx] = hf
             if hf.compiled == false and hf.compile_failed == false:
                 if hf.call_count >= hf.threshold:
@@ -166,6 +293,7 @@ class TieredJitManager:
                     if err != "":
                         print("JIT compile failed for " + name + ": " + err)
             if hf.compiled:
+                self.hotspot_service.record_native_entry(hf.profile_key)
                 return _lib_jit_call_i64_raw(self.jit_handle, name, arg)
         return -1
 
@@ -174,7 +302,10 @@ class TieredJitManager:
         if idx < 0:
             return Err("E-JIT-UNREGISTERED: function '" + name + "' is not registered")
         var hf = self.functions[idx]
-        hf.call_count = hf.call_count + 1
+        val decision = self.hotspot_service.record_call(hf.profile_key)
+        hf.call_count = decision.total_hotness
+        if not hf.compiled:
+            hf.tier = decision.to_tier
         self.functions[idx] = hf
         if hf.compiled == false and hf.compile_failed == false:
             if hf.call_count >= hf.threshold:
@@ -186,6 +317,7 @@ class TieredJitManager:
             return Err("E-JIT-COMPILE-FAILED: " + hf.last_error)
         if not hf.compiled:
             return Err("E-JIT-NOT-NATIVE: function '" + name + "' is below threshold")
+        self.hotspot_service.record_native_entry(hf.profile_key)
         Ok(_lib_jit_call_i64_raw(self.jit_handle, name, arg))
 
     me find_function(name: text) -> i64:
@@ -208,6 +340,11 @@ class TieredJitManager:
         return msg
 
     me cleanup():
+        for i in 0..self.sandboxed_modules.length():
+            var sb = self.sandboxed_modules[i]
+            sb.close()
+            self.sandboxed_modules[i] = sb
+        self.sandboxed_modules = []
         _lib_jit_cleanup_raw(self.jit_handle)
 
 fn std_tiered_jit_manager_create() -> TieredJitManager:

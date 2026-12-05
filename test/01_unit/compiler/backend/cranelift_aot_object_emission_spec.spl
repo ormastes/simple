@@ -12,9 +12,10 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir.*
 use compiler.backend.backend.backend_types.{compileoptions_default_options}
-use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct, cranelift_sanitize_module_name, cranelift_temp_object_path}
+use compiler.backend.cranelift_codegen_adapter.{CraneliftCodegenAdapter, cranelift_compile_module_direct, cranelift_aot_module_name, cranelift_sanitize_module_name, cranelift_temp_object_path}
 use compiler.backend.runtime_compiler.{_get_temp_dir}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.platform.{host_os, host_arch}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
 
 fn aot_fn(id: i64, name: text, insts: [MirInst], ret: MirOperand) -> MirFunction:
@@ -26,8 +27,8 @@ fn aot_fn(id: i64, name: text, insts: [MirInst], ret: MirOperand) -> MirFunction
         entry_block: BlockId(id: 0), span: Span.default(),
         generic_params: [], is_generic_template: false, specialization_of: nil,
         type_bindings: {}, layout_phase: nil, is_kernel: false, is_export_c: false,
-        export_name: "", has_driver_manifest_attr: false, driver_manifest_attr: nil,
-        has_vhdl_metadata: false, vhdl_metadata: vhdl_hardware_metadata_default(), has_fast_math: false
+        export_name: "",
+        has_fast_math: false
     )
 
 fn aot_int(value: i64) -> MirOperand:
@@ -39,7 +40,7 @@ fn aot_object_size(module: MirModule) -> i64:
             if output.has_object_code: output.object_code.len() else: -1
         case Err(error):
             print "aot error: {error.message}"
-            -2
+            return -2
 
 describe "Cranelift AOT lane emits an object through the shared lowering":
 
@@ -47,7 +48,28 @@ describe "Cranelift AOT lane emits an object through the shared lowering":
         val module = MirModule(name: "aot_const_probe",
             functions: {SymbolId(id: 1): aot_fn(1, "main", [], aot_int(42))},
             statics: {}, constants: {}, types: {})
-        expect(aot_object_size(module) > 0).to_equal(true)
+        match cranelift_compile_module_direct(compileoptions_default_options(), module):
+            case Err(error): fail(error.message)
+            case Ok(output):
+                expect(output.has_object_code).to_equal(true)
+                val payload = output.object_code
+                expect(payload.len() > 0).to_equal(true)
+                val system = host_os()
+                if system == "linux" or system == "freebsd":
+                    val expected_machine = match host_arch():
+                        case "x86_64": 62
+                        case "arm64" | "aarch64": 183
+                        case "riscv64": 243
+                        case _: -1
+                    expect(expected_machine > 0).to_equal(true)
+                    expect(payload.len() >= 20).to_equal(true)
+                    if payload.len() >= 20:
+                        expect(payload[0] as i64).to_equal(127)
+                        expect(payload[1] as i64).to_equal(69)
+                        expect(payload[2] as i64).to_equal(76)
+                        expect(payload[3] as i64).to_equal(70)
+                        val machine = (payload[18] as i64) + 256 * (payload[19] as i64)
+                        expect(machine).to_equal(expected_machine)
 
     it "emits a non-empty object for a local call and a runtime import":
         val local_callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("seven"), MirType.i64()),
@@ -109,3 +131,45 @@ describe "Cranelift AOT lane emits an object through the shared lowering":
             },
             statics: {}, constants: {}, types: {})
         expect(aot_object_size(module) > 0).to_equal(true)
+
+    it "bounds long (>256-byte) module names for v2 AOT module creation and temp object filenames":
+        val long_a = ".home.yoon.worktrees.ed01ab12_58c3_4df8_89a5_9170800376c0.subagent_ARM64_Cranelift_and_Linker_Engineer_self_8c1e7b53.build.scv.snapshots.scv_revision_v2_80e047f9bde7f615dcd627217906f6505a9f110bd44d3f072ea32ea287c88253.build.tmp_arm64_cranelift.hello_probe_a"
+        val long_b = ".home.yoon.worktrees.ffffffff_58c3_4df8_89a5_9170800376c0.subagent_ARM64_Cranelift_and_Linker_Engineer_self_8c1e7b53.build.scv.snapshots.scv_revision_v2_80e047f9bde7f615dcd627217906f6505a9f110bd44d3f072ea32ea287c88253.build.tmp_arm64_cranelift.hello_probe_a"
+        expect(long_a.len() > 256).to_equal(true)
+        expect(cranelift_aot_module_name("short_mod")).to_equal("short_mod")
+        expect(cranelift_aot_module_name("")).to_equal("module")
+
+        val bounded_a = cranelift_aot_module_name(long_a)
+        val bounded_b = cranelift_aot_module_name(long_b)
+        expect(bounded_a.len() <= 200).to_equal(true)
+        expect(bounded_b.len() <= 200).to_equal(true)
+        expect(bounded_a == bounded_b).to_equal(false)
+        expect(bounded_a).to_end_with("hello_probe_a")
+
+        val temp_path = cranelift_temp_object_path(long_a)
+        val temp_file = temp_path.substring(temp_path.rfind("/") + 1)
+        expect(temp_file.len() < 255).to_equal(true)
+        expect(temp_file).to_end_with(".o")
+
+        val adapter = CraneliftCodegenAdapter(
+            options: compileoptions_default_options(),
+            retained_target_triple: Some("aarch64-unknown-linux-gnu"),
+            retained_cpu_v2: Some("generic"),
+            retained_features_v2: []
+        )
+        val module = MirModule(name: long_a,
+            functions: {SymbolId(id: 1): aot_fn(1, "main", [], aot_int(42))},
+            statics: {}, constants: {}, types: {})
+        match adapter.compile_module(module):
+            case Err(error): fail(error.message)
+            case Ok(output):
+                expect(output.name).to_equal(long_a)
+                expect(output.has_object_code).to_equal(true)
+                val payload = output.object_code
+                expect(payload.len() >= 20).to_equal(true)
+                expect(payload[0] as i64).to_equal(127)
+                expect(payload[1] as i64).to_equal(69)
+                expect(payload[2] as i64).to_equal(76)
+                expect(payload[3] as i64).to_equal(70)
+                val machine = (payload[18] as i64) + 256 * (payload[19] as i64)
+                expect(machine).to_equal(183)

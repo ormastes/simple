@@ -1,5 +1,38 @@
-# REQ-003: construction facts over the one canonical data-schema resolver.
-# These tests do not establish owned cleanup or compiler must-resolve enforcement.
+"""
+## Purpose and audience
+Contract for whole-node construction facts over the one canonical data-schema
+resolver, and for the per-module phase cells that publish frozen results. A node
+under construction starts Pending, records each attribute as initialized exactly
+once, and may finish only when every attribute of the selected view has been
+committed; a declared default is not an executed initializer. An unresolved drop
+is diagnosed and an explicit discard is recorded once. Stale or mismatched
+schemas, non-canonical ids and truncated bitmaps are refused. Phase cells are
+write-once and awaitable: a waiter registered before publication is released in
+registration order, a failure releases waiters with the failure, and an await
+cycle is reported with its path. Readers are the compiler authors who own
+`src/compiler/00.common/data/node_lifecycle_contracts.spl` and the build-runner
+authors who consume the phase cells.
+## Operator workflow
+Run `bin/simple test test/01_unit/compiler/data/node_lifecycle_contracts_spec.spl`.
+Construction scenarios resolve a two-attribute `Binary` schema with
+`node_lifecycle_test_schema` and drive the `node_construction_*_v1` transitions;
+phase-cell scenarios drive `phase_cell_*_v1` on an immutable table value.
+## Compatibility and limitations
+These tests do not establish owned cleanup or compiler must-resolve enforcement:
+they pin the construction facts and the cell table only. Phase cells here are an
+in-memory value; publishing across processes is out of scope.
+## Verification guidance and troubleshooting
+A failing construction scenario means a node finished with a missing attribute,
+accepted a repeated or out-of-range initialization, or accepted a schema other
+than the one it began with. A failing phase-cell scenario means a second publish
+was accepted, waiters were lost or reordered, or an await cycle was registered.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_lifetime_owner_v1.md
+# Requirements: doc/02_requirements/feature/node_attributes.md
+# @manual_section: node-lifecycle-contracts
 use std.spec
 use std.spec.step
 use compiler.common.data.data_schema_contracts.{
@@ -20,6 +53,7 @@ fn node_lifecycle_test_schema(default_left: text = "") -> DataSchemaSurfaceV1:
 
 describe "Whole-node construction facts":
     it "retains pending state and assigned slots when finish fails":
+        # @req REQ-003
         step("Build and finalize a typed node")
         val schema = node_lifecycle_test_schema()
         val begin = node_construction_begin_v1(schema, "Binary")
@@ -29,11 +63,13 @@ describe "Whole-node construction facts":
         expect(begin.facts.initialized[0]).to_equal(false)
         val failed = node_construction_try_finish_v1(schema, left.facts)
         expect(failed.ok).to_equal(false)
-        expect(failed.attribute_id).to_equal(2)
+        expect(failed.attribute_id).to_equal(2)  # oracle: left is ordinal 1 and was set, so right (ordinal 2) is the first missing attribute
         expect(failed.facts.initialized).to_equal([true, false])
-        expect(node_construction_state_code_v1(failed.facts.state)).to_equal(0)
+        expect(node_construction_state_code_v1(failed.facts.state)).to_equal(0)  # oracle: state code 0 is Pending, the state a failed finish must keep
 
     it "does not treat a declared default as an executed initializer":
+        # @req REQ-003
+        step("Initialize only left, try to finish, then initialize right and finish again")
         val schema = node_lifecycle_test_schema()
         val begin = node_construction_begin_v1(schema, "Binary")
         val left = node_construction_record_initialized_v1(schema, begin.facts, 1)
@@ -43,12 +79,13 @@ describe "Whole-node construction facts":
         expect(right.ok).to_equal(true)
         val ready = node_construction_try_finish_v1(schema, right.facts)
         expect(ready.ok).to_equal(true)
-        expect(node_construction_state_code_v1(ready.facts.state)).to_equal(1)
+        expect(node_construction_state_code_v1(ready.facts.state)).to_equal(1)  # oracle: state code 1 is Ready
         expect(node_construction_scope_exit_error_v1(ready.facts)).to_equal("")
         expect(node_construction_record_discard_v1(schema, ready.facts).ok).to_equal(false)
         expect(node_construction_record_initialized_v1(schema, ready.facts, 1).ok).to_equal(false)
 
     it "rejects duplicate initialization before replacing an owned slot":
+        step("Initialize attribute 1, then initialize it a second time")
         val schema = node_lifecycle_test_schema()
         val begin = node_construction_begin_v1(schema, "Binary")
         val first = node_construction_record_initialized_v1(schema, begin.facts, 1)
@@ -58,6 +95,7 @@ describe "Whole-node construction facts":
         expect(duplicate.facts.initialized).to_equal([true, false])
 
     it "diagnoses unresolved drop and records explicit discard only once":
+        step("Leave a node pending at scope exit, discard it, then discard and finish it again")
         val schema = node_lifecycle_test_schema()
         val pending = node_construction_begin_v1(schema, "Binary")
         expect(node_construction_scope_exit_error_v1(pending.facts)).to_contain("explicitly discarded")
@@ -68,6 +106,7 @@ describe "Whole-node construction facts":
         expect(node_construction_try_finish_v1(schema, discarded.facts).ok).to_equal(false)
 
     it "rejects a changed schema even when attribute counts match":
+        step("Resume construction against a second schema that has the same attribute count but a different default")
         val schema = node_lifecycle_test_schema()
         val pending = node_construction_begin_v1(schema, "Binary")
         val other = node_lifecycle_test_schema("changed_default")
@@ -76,6 +115,7 @@ describe "Whole-node construction facts":
         expect(result.reason).to_equal("construction schema mismatch")
 
     it "rejects zero and out-of-bounds canonical IDs and unknown views":
+        step("Begin a construction for a missing view, then record attribute ids 0, -1 and 3 on a two-attribute schema")
         val schema = node_lifecycle_test_schema()
         expect(node_construction_begin_v1(schema, "Missing").ok).to_equal(false)
         val pending = node_construction_begin_v1(schema, "Binary")
@@ -84,6 +124,7 @@ describe "Whole-node construction facts":
         expect(node_construction_record_initialized_v1(schema, pending.facts, 3).ok).to_equal(false)
 
     it "rejects stale surface digests and unsupported versions":
+        step("Corrupt the schema digest, then the contract version, and begin a construction")
         var schema = node_lifecycle_test_schema()
         schema.schema_digest = "stale"
         val stale = node_construction_begin_v1(schema, "Binary")
@@ -94,12 +135,14 @@ describe "Whole-node construction facts":
         expect(node_construction_begin_v1(schema, "Binary").ok).to_equal(false)
 
     it "does not invent a declared view for an empty V1 surface":
+        step("Resolve an empty V1 surface and begin a construction for a view that was never declared")
         val schema = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), [], []).unwrap()
         val begin = node_construction_begin_v1(schema, "Empty")
         expect(begin.ok).to_equal(false)
         expect(begin.reason).to_contain("view is not declared")
 
     it "checks applicability and finishes only the selected view":
+        step("Declare left on Binary and right on Unary, begin Binary, then record the Unary attribute and finish")
         val left = node_lifecycle_test_field("left", "")
         var right = node_lifecycle_test_field("right", "")
         right.view = "Unary"
@@ -115,6 +158,7 @@ describe "Whole-node construction facts":
         expect(finished.facts.initialized).to_equal([true, false])
 
     it "requires an actual optional-absence initializer commit":
+        step("Declare an optional attribute, finish without initializing it, then record the commit and finish")
         var field = node_lifecycle_test_field("left", "")
         field.requiredness = DataRequirednessV1.Optional
         val schema = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), [field], []).unwrap()
@@ -124,6 +168,7 @@ describe "Whole-node construction facts":
         expect(node_construction_try_finish_v1(schema, initialized.facts).ok).to_equal(true)
 
     it "rejects noncanonical IDs and truncated initialization bitmaps":
+        step("Zero a canonical attribute ordinal and begin a construction, then truncate the initialization bitmap and record an attribute")
         var schema = node_lifecycle_test_schema()
         var first = schema.attrs[0]
         first.id.ordinal = 0
@@ -140,7 +185,7 @@ describe "Whole-node construction facts":
 
 describe "Per-module phase cells (write-once, awaitable, cycle-checked)":
     it "publishes a frozen module exactly once and serves waiters regardless of order":
-        # @req REQ-ATTR-28
+        # @req REQ-003
         step("Declare the HIR cells of two modules and await B's HIR from A before B is published")
         var table = phase_cell_table_new_v1()
         table = phase_cell_declare_v1(table, "hir", "a").unwrap()
@@ -166,7 +211,7 @@ describe "Per-module phase cells (write-once, awaitable, cycle-checked)":
         expect(phase_cell_declare_v1(after.0, "hir", "b").is_err()).to_equal(true)  # oracle: one cell per (phase, module)
 
     it "reports an await cycle as a diagnostic with its path and never registers the wait":
-        # @req REQ-ATTR-28
+        # @req REQ-003
         step("Make module A's HIR wait on B's HIR, B's on C's, then let C wait on A")
         var table = phase_cell_table_new_v1()
         for m in ["a", "b", "c"]:
@@ -191,7 +236,7 @@ describe "Per-module phase cells (write-once, awaitable, cycle-checked)":
         expect(phase_cell_await_v1(released, phase_cell_key_v1("hir", "a"), phase_cell_key_v1("hir", "c")).is_ok()).to_equal(true)
 
     it "publishes a producer failure so waiters are excluded instead of blocked":
-        # @req REQ-ATTR-28
+        # @req REQ-003
         step("Register two waiters on module B, then fail B's HIR")
         var table = phase_cell_table_new_v1()
         table = phase_cell_declare_v1(table, "hir", "b").unwrap()

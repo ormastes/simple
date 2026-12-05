@@ -1,0 +1,423 @@
+# Stat memo for the per-file sha256 digests behind
+# native_build_spl_tree_fingerprint (incremental.spl).
+#
+# Every warm native-build re-hashed all ~12,900 .spl files under src/lib and
+# src/compiler: ~1.6 s of a 1.84 s hello build (perf wave 2026-11-30). The
+# fingerprint VALUE does not change: the walker still emits the same
+# "path|size|sha256" manifest lines; only where each per-file sha256 comes
+# from changes.
+#
+# A memo digest is reused only when ALL of these hold (the git index "racy"
+# rule):
+#   - the memo parses completely: schema, root, reference time, entry count,
+#     a sidecar sha256 seal over the whole file, eight well-formed fields per
+#     line. Any defect discards the WHOLE memo and every file is hashed
+#     (fail closed);
+#   - the path matches and the descriptor snapshot (device, inode, size,
+#     mtime_ns, ctime_ns) is byte-identical;
+#   - both mtime and ctime are older than the memo's reference time minus
+#     spl_fp_memo_racy_margin_ns_v1(). The reference is taken BEFORE the walk that
+#     wrote the memo, so a file written in the same timestamp tick as its hash
+#     read is never trusted. ctime cannot be set from userspace, so an
+#     mtime-preserving rewrite (touch -r, cp -p, rsync -t) still misses.
+# Everything else is rehashed.
+#
+# The descriptor snapshot is JIT/AOT-native only, so the memo is used only by
+# an AOT-native process (the deployed compiler); the interpreter keeps the
+# full hash. The memo is per tree (cwd-relative build/) and replaced through a
+# pid-unique temp file + rename, so concurrent builds never lock.
+
+#
+# Memory (native builds never free returned structs, Results or temporary
+# strings): a load keeps the memo text and nothing per row. Rows are
+# validated and read in place by byte offset (no split, no per-row strings or
+# structs); a hit allocates only its 64-byte digest. Stats go through ONE
+# caller-owned descriptor buffer (descriptor_stat_snapshot_into_v1).
+#
+# ponytail: offsets and byte_at, not `.parse_i64()` or `lines.slice(n)`.
+# Inside the Stage 2 compiler `.parse_i64()` bound to the co-compiled free
+# function lib.common.text.parse_i64 (text -> i64) and `lines.slice(4)`
+# lowered to a text slice, so every memo read as malformed. Bug record:
+# doc/08_tracking/bug/text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01.md
+
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_rename, file_delete,
+    dir_create_all, getpid, file_hash_sha256_or_empty, file_size}
+
+# Regular file only (no symlink), at most max_bytes; nil otherwise.
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
+
+val SPL_FP_MEMO_SCHEMA_V1 = "simple-spl-tree-fp-memo-v2"
+
+# A validated memo: the sealed text plus where its rows start. Rows are
+# `path TAB device TAB inode_low TAB inode_high TAB size TAB mtime_ns TAB
+# ctime_ns TAB sha256`, LF-separated, in walk order.
+# reason: stat-memo snapshot record storing POSIX stat word fields and byte offsets
+# @allow(primitive_api)
+pub struct SplFpMemoV1:
+    root: text
+    ref_ns: i64
+    content: text
+    length: i64
+    body_start: i64
+    count: i64
+
+pub fn spl_fp_memo_path_v1(root: text) -> text:
+    "build/.spl_tree_fp_memo/" + root.replace("/", "_") + ".memo"
+
+pub fn spl_fp_memo_seal_path_v1(root: text) -> text:
+    spl_fp_memo_path_v1(root) + ".sha256"
+
+# reason: nanosecond filesystem timestamp racy-window margin
+# @allow(primitive_api)
+pub fn spl_fp_memo_racy_margin_ns_v1() -> i64:
+    2000000000
+
+# How far the memo cursor may skip forward (in rows) to re-align after files
+# were deleted; an insertion needs no skip (the new path simply misses).
+fn _spl_fp_resync_window_v1() -> i64:
+    64
+
+# ---- stat through one reused buffer ------------------------------------
+
+# reason: allocates raw descriptor stat scratch buffer handle
+# @allow(primitive_api)
+pub fn spl_fp_stat_buffer_new_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+
+# reason: frees raw descriptor stat scratch buffer handle
+# @allow(primitive_api)
+pub fn spl_fp_stat_buffer_free_v1(buffer: i64):
+    if buffer != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buffer)
+
+# Fill `buffer` with the descriptor snapshot of `path`; false on any failure
+# (the caller then hashes the file and records no memo row for it).
+# reason: populates raw descriptor stat buffer handle for a path
+# @allow(primitive_api)
+pub fn spl_fp_stat_into_v1(path: text, buffer: i64) -> bool:
+    if buffer == 0:
+        return false
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return false
+    val status = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buffer)
+    file_close(fd)
+    status == 0
+
+# Stat words used by the memo, in row order: 0 device, 1 inode low,
+# 2 inode high, 3 size, 4 mtime_ns, 5 ctime_ns.
+# reason: reads indexed stat field from raw descriptor stat buffer handle
+# @allow(primitive_api)
+pub fn spl_fp_stat_field_v1(buffer: i64, field: i64) -> i64:
+    val word = if field < 4: field else: field + 3
+    unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_word_v1(buffer, word) as i64
+
+# ---- byte-offset scanning ----------------------------------------------
+
+# Index of the next TAB or LF at or after `start`, else `n`.
+fn _spl_fp_field_end_v1(s: text, start: i64, n: i64) -> i64:
+    var i = start
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 9 or b == 10:
+            return i
+        i = i + 1
+    n
+
+# Index of the next LF at or after `start`, else `n`.
+fn _spl_fp_line_end_v1(s: text, start: i64, n: i64) -> i64:
+    var i = start
+    while i < n:
+        if (s.byte_at(i) as i64) == 10:
+            return i
+        i = i + 1
+    n
+
+# Canonical non-negative decimal in s[start, end) (no sign, no leading zero,
+# at most i64 max), else -1.
+fn _spl_fp_decimal_at_v1(s: text, start: i64, end: i64) -> i64:
+    val len = end - start
+    if len <= 0 or len > 19:
+        return -1
+    if len > 1 and (s.byte_at(start) as i64) == 48:
+        return -1
+    var value: i64 = 0
+    var i = start
+    while i < end:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        val d = b - 48
+        # i64 max is 9223372036854775807; bounding the 18-digit prefix keeps
+        # every literal here below 2^60.
+        if value > 922337203685477580 or (value == 922337203685477580 and d > 7):
+            return -1
+        value = value * 10 + d
+        i = i + 1
+    value
+
+fn _spl_fp_decimal_v1(digits: text) -> i64:
+    _spl_fp_decimal_at_v1(digits, 0, digits.byte_len())
+
+fn _spl_fp_field_name_v1(field: i64) -> text:
+    if field == 0:
+        return "device"
+    if field == 1:
+        return "inode-low"
+    if field == 2:
+        return "inode-high"
+    if field == 3:
+        return "size"
+    if field == 4:
+        return "mtime"
+    "ctime"
+
+# Validate the row at `pos`. Returns the index of its terminating LF (or
+# `n`), or -1 - k where k names the failed part: 0 path, 1..6 a stat field
+# (field k - 1), 7 the digest, 8 the field count.
+fn _spl_fp_row_check_v1(s: text, pos: i64, n: i64) -> i64:
+    var e = _spl_fp_field_end_v1(s, pos, n)
+    if e == pos or e >= n or (s.byte_at(e) as i64) != 9:
+        return -1
+    var f = 0
+    while f < 6:
+        val p = e + 1
+        e = _spl_fp_field_end_v1(s, p, n)
+        if e >= n or (s.byte_at(e) as i64) != 9:
+            return -9
+        if _spl_fp_decimal_at_v1(s, p, e) < 0:
+            return -2 - f
+        f = f + 1
+    val d = e + 1
+    e = _spl_fp_field_end_v1(s, d, n)
+    if e < n and (s.byte_at(e) as i64) != 10:
+        return -9
+    # Shape only: the sha256 seal already covers the bytes.
+    if e - d != 64:
+        return -8
+    e
+
+fn _spl_fp_row_reason_v1(code: i64, line_no: i64) -> text:
+    val k = -1 - code
+    if k == 0:
+        return "row-path line={line_no}"
+    if k <= 6:
+        return "row-{_spl_fp_field_name_v1(k - 1)} line={line_no}"
+    if k == 7:
+        return "row-digest line={line_no}"
+    "row-fields line={line_no}"
+
+# ---- render / parse ----------------------------------------------------
+
+# reason: formats stat-memo row with raw POSIX stat fields
+# @allow(primitive_api)
+pub fn spl_fp_memo_row_v1(path: text, device: i64, inode_low: i64, inode_high: i64, size: i64,
+        mtime_ns: i64, ctime_ns: i64, digest: text) -> text:
+    "{path}\t{device}\t{inode_low}\t{inode_high}\t{size}\t{mtime_ns}\t{ctime_ns}\t{digest}"
+
+# reason: renders stat-memo payload with nanosecond reference timestamp
+# @allow(primitive_api)
+pub fn spl_fp_memo_render_v1(root: text, ref_ns: i64, rows: [text]) -> text:
+    val body = rows.join("\n")
+    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={rows.len()}\n{body}"
+
+# Validate a memo. Err names the first check that failed and its 1-based file
+# line whenever ANY part is malformed or belongs to another root; the caller
+# then hashes every file. Allocates the four header lines only.
+pub fn spl_fp_memo_parse_v1(content: text, root: text) -> Result<SplFpMemoV1, text>:
+    val n = content.byte_len()
+    val e0 = _spl_fp_line_end_v1(content, 0, n)
+    if e0 >= n:
+        return Err("short-lines n=1")
+    val e1 = _spl_fp_line_end_v1(content, e0 + 1, n)
+    if e1 >= n:
+        return Err("short-lines n=2")
+    val e2 = _spl_fp_line_end_v1(content, e1 + 1, n)
+    if e2 >= n:
+        return Err("short-lines n=3")
+    val e3 = _spl_fp_line_end_v1(content, e2 + 1, n)
+    if e3 >= n:
+        return Err("short-lines n=4")
+    if content.substring(0, e0) != SPL_FP_MEMO_SCHEMA_V1:
+        return Err("schema line=1")
+    if content.substring(e0 + 1, e1) != "root=" + root:
+        return Err("root line=2")
+    val ref_line = content.substring(e1 + 1, e2)
+    if not ref_line.starts_with("ref_ns="):
+        return Err("ref_ns line=3")
+    val ref_ns = _spl_fp_decimal_at_v1(content, e1 + 8, e2)
+    if ref_ns <= 0:
+        return Err("ref_ns line=3 value={content.substring(e1 + 8, e2)}")
+    val count_line = content.substring(e2 + 1, e3)
+    if not count_line.starts_with("count="):
+        return Err("count line=4")
+    val count = _spl_fp_decimal_at_v1(content, e2 + 7, e3)
+    if count < 0:
+        return Err("count line=4 value={content.substring(e2 + 7, e3)}")
+    val body_start = e3 + 1
+    var rows = 0
+    var p = body_start
+    while p < n and rows < count:
+        val end = _spl_fp_row_check_v1(content, p, n)
+        if end < 0:
+            return Err(_spl_fp_row_reason_v1(end, rows + 5))
+        rows = rows + 1
+        p = end + 1
+    if rows != count or (count > 0 and p != n + 1) or (count == 0 and body_start != n):
+        val more = if p < n: "+" else: ""
+        return Err("body-lines count={count} rows={rows}{more}")
+    Ok(SplFpMemoV1(root: root, ref_ns: ref_ns, content: content, length: n,
+        body_start: body_start, count: count))
+
+# Load a memo only when its sidecar seal (sha256 of the memo file, written
+# after it) matches. Err carries the reason: a missing, stale or torn seal,
+# an unreadable file or a malformed memo all mean no memo.
+pub fn spl_fp_memo_load_v1(root: text) -> Result<SplFpMemoV1, text>:
+    val path = spl_fp_memo_path_v1(root)
+    val seal = file_read_nullable(spl_fp_memo_seal_path_v1(root))
+    if seal.is_none():
+        return Err("no-seal")
+    val digest = file_hash_sha256_or_empty(path)
+    if digest == "":
+        return Err("no-memo")
+    if digest != seal.unwrap():
+        return Err("seal-mismatch")
+    # One direct read: file_read_nullable (codec session) retained ~4x the
+    # memo size in a native build, this read ~2x (Lane G RSS probe).
+    val size = file_size(path)
+    if size <= 0 or size > 268435456:
+        return Err("size")
+    val content = rt_file_read_regular_no_follow_bounded(path, size)
+    if content.is_none():
+        return Err("unreadable")
+    val parsed = spl_fp_memo_parse_v1(content.unwrap(), root)
+    if parsed.is_err():
+        return Err("malformed:" + parsed.unwrap_err())
+    Ok(parsed.unwrap())
+
+# ---- lookup on a validated memo ----------------------------------------
+
+fn _spl_fp_path_at_v1(s: text, pos: i64, n: i64, path: text) -> bool:
+    val m = path.byte_len()
+    if pos + m >= n or (s.byte_at(pos + m) as i64) != 9:
+        return false
+    var k = 0
+    while k < m:
+        if (s.byte_at(pos + k) as i64) != (path.byte_at(k) as i64):
+            return false
+        k = k + 1
+    true
+
+# Lookups take the memo text and its byte length, not SplFpMemoV1: a struct
+# argument cost ~175-240 retained bytes per call in a native build (Lane G
+# RSS probe, 2026-12-01), i.e. several MB over a 10k-file walk.
+
+# Byte offset of the row after the row at `row` in `content` (length `n`).
+# reason: byte offset scanner into sealed stat-memo buffer
+# @allow(primitive_api)
+pub fn spl_fp_memo_next_row_v1(content: text, n: i64, row: i64) -> i64:
+    _spl_fp_line_end_v1(content, row, n) + 1
+
+# Byte offset of the row for `path` at or after the row offset `cursor`
+# (rows are in walk order), or -1 when it is not within the resync window.
+# reason: byte offset row lookup in sealed stat-memo buffer
+# @allow(primitive_api)
+pub fn spl_fp_memo_find_v1(content: text, n: i64, cursor: i64, path: text) -> i64:
+    var p = cursor
+    var seen = 0
+    while p < n and seen < _spl_fp_resync_window_v1():
+        if _spl_fp_path_at_v1(content, p, n, path):
+            return p
+        p = spl_fp_memo_next_row_v1(content, n, p)
+        seen = seen + 1
+    -1
+
+fn _spl_fp_pick_v1(f: i64, a: i64, b: i64, c: i64, d: i64, e: i64, g: i64) -> i64:
+    if f == 0:
+        return a
+    if f == 1:
+        return b
+    if f == 2:
+        return c
+    if f == 3:
+        return d
+    if f == 4:
+        return e
+    g
+
+# Why the row at `row` cannot be trusted for this stat, or 0 when it can:
+# 1 stat-changed, 2 racy-mtime, 3 racy-ctime. Identity and timestamps must
+# match exactly, and the row must not be racy against the reference time of
+# the walk that recorded it (`ref_ns`).
+# reason: returns distrust code comparing stat-memo row integers against raw stat fields
+# @allow(primitive_api)
+pub fn spl_fp_memo_distrust_v1(s: text, n: i64, ref_ns: i64, row: i64, device: i64, inode_low: i64,
+        inode_high: i64, size: i64, mtime_ns: i64, ctime_ns: i64) -> i64:
+    var p = _spl_fp_field_end_v1(s, row, n) + 1
+    var f = 0
+    while f < 6:
+        val e = _spl_fp_field_end_v1(s, p, n)
+        val want = _spl_fp_pick_v1(f, device, inode_low, inode_high, size, mtime_ns, ctime_ns)
+        if _spl_fp_decimal_at_v1(s, p, e) != want:
+            return 1
+        p = e + 1
+        f = f + 1
+    val horizon = ref_ns - spl_fp_memo_racy_margin_ns_v1()
+    if mtime_ns >= horizon:
+        return 2
+    if ctime_ns >= horizon:
+        return 3
+    0
+
+# reason: decodes numeric distrust code into human-readable label
+# @allow(primitive_api)
+pub fn spl_fp_memo_distrust_name_v1(code: i64) -> text:
+    if code == 0:
+        return ""
+    if code == 1:
+        return "stat-changed"
+    if code == 2:
+        return "racy-mtime"
+    "racy-ctime"
+
+# The sha256 of the row at `row` (the last 64 bytes of its line).
+# reason: extracts sha256 substring from byte offset in sealed stat-memo buffer
+# @allow(primitive_api)
+pub fn spl_fp_memo_digest_v1(content: text, n: i64, row: i64) -> text:
+    val end = _spl_fp_line_end_v1(content, row, n)
+    content.substring(end - 64, end)
+
+# Persist memo `rows` for the next walk: memo first, then its seal, each via a
+# pid-unique temp file + rename. A reader between the two renames sees a
+# seal mismatch and hashes everything. Best effort: any failure only means
+# the next build hashes more files.
+# reason: persists stat-memo rows with nanosecond reference timestamp
+# @allow(primitive_api)
+pub fn spl_fp_memo_store_v1(root: text, ref_ns: i64, rows: [text]):
+    val path = spl_fp_memo_path_v1(root)
+    val seal_path = spl_fp_memo_seal_path_v1(root)
+    dir_create_all("build/.spl_tree_fp_memo")
+    val tmp = "{path}.{getpid()}.tmp"
+    val seal_tmp = "{seal_path}.{getpid()}.tmp"
+    if not file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, rows)):
+        file_delete(tmp)
+        return
+    val digest = file_hash_sha256_or_empty(tmp)
+    if digest == "" or not file_write(seal_tmp, digest):
+        file_delete(tmp)
+        file_delete(seal_tmp)
+        return
+    if not file_rename(tmp, path):
+        file_delete(tmp)
+        file_delete(seal_tmp)
+        return
+    if not file_rename(seal_tmp, seal_path):
+        file_delete(seal_tmp)

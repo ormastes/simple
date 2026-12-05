@@ -11,6 +11,8 @@
 # - _build_request: build a BrowserRequest with cookie header attached
 
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer, BeRenderResult}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_resources_from_snapshot}
 
 pub struct BrowserDomPresentationAttribute:
     route: DomNodeRoute
@@ -30,9 +32,10 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
 }
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_find_by_tag,
+    be_dom_find_by_node_id,
     be_dom_get_attr, be_dom_get_text_content,
     be_dom_has_attr,
-    be_dom_serialize_children, be_dom_serialize_html_for_render,
+    be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
     be_dom_set_children,
     be_dom_keyboard_activation_event_for_target,
     be_dom_input_blocks_implicit_submission
@@ -40,6 +43,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     BeDomRouteEventDispatch, _be_dom_default_listener_executor,
     be_dom_focused_route, be_dom_node_for_route,
+    be_dom_find_by_tag_indexed,
     be_dom_path_for_route, be_dom_dispatch_event_to_route,
     be_dom_dispatch_keyboard_event_to_route,
     be_dom_dispatch_input_event_to_route, be_dom_next_focus_route,
@@ -56,21 +60,30 @@ use std.gc_async_mut.gpu.browser_engine.script.script_host.{
 use std.gc_async_mut.gpu.browser_engine.script.simple_script.{
     SimpleScriptExecutor
 }
+use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
+    agent_script_is_type, execute_agent_script
+}
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
-    EventLoop, event_loop_clock_micros
+    ScriptEventLoop, event_loop_clock_micros
 }
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.script.form_api.{
     form_capture_defaults, form_reset
 }
 use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
-use std.common.js.engine.js_error.{JsError}
+use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use lib.js.types.js_types.{JsValue}
 
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
-use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text}
+
+fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
+    for b in blocks:
+        if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
+            return true
+    false
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
     resolve_relative_url,
@@ -88,7 +101,7 @@ use std.gc_async_mut.web.browser_session_html.{
 }
 use std.gc_async_mut.web.browser_session_form.{
     browser_form_submission, browser_select_has_value,
-    browser_select_update
+    browser_select_update, browser_select_value
 }
 use std.gc_async_mut.web.browser_session_context.{
     browser_csp_header_sandbox, browser_csp_allows, browser_session_is_loopback_http,
@@ -100,10 +113,560 @@ use std.common.encoding.utf8.{
 use std.common.convert.{digit_value}
 
 use std.common.string_core.{text_to_bytes}
+use std.gc_async_mut.web.browser_session.{BrowserCookie}
 
 val BROWSER_STORAGE_MAX_ORIGINS: i32 = 64
 val BROWSER_STORAGE_MAX_RETAINED_BYTES: i64 = 16777216
+val _BROWSER_STORAGE_ORIGIN_MAX_BYTES: i64 = 5 * 1024 * 1024
 val BROWSER_INLINE_STYLE_MAX_DEPTH: i32 = 256
+# Timer deadlines one advance_time call steps through (see advance_time).
+val BROWSER_PUMP_MAX_STEPS: i64 = 256
+val _BROWSER_PUMP_FLUSH_ROUND_LIMIT: i32 = 8
+val _BROWSER_AGENT_RECEIPT_MAX: i32 = 64
+val _BROWSER_VM_LOG_MAX: i32 = 64
+val _BROWSER_ELEMENT_SCROLL_MAX: i32 = 256
+
+fn _simple_callback_is_dom_independent(source: text) -> bool:
+    """True when a Simple callback only schedules or cancels timers.
+
+    Such a callback neither reads nor rewrites the DOM, so pending JS DOM
+    edits need not be published before it runs.
+    """
+    for raw_line in source.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if (line.starts_with("timeout ") or
+            line.starts_with("interval ") or line.starts_with("cancel_timer ") or
+            line.starts_with("animation_frame ")):
+            continue
+        return false
+    true
+
+fn _browser_append_bounded_logs(existing: [text], incoming: [text], max_entries: i32) -> [text]:
+    if incoming.len() == 0:
+        return existing
+    var combined: [text] = []
+    for line in existing:
+        combined.push(line)
+    for line in incoming:
+        combined.push(line)
+    if combined.len() <= max_entries:
+        return combined
+    val start = combined.len() - max_entries
+    var out: [text] = []
+    var i = start
+    while i < combined.len():
+        out.push(combined[i])
+        i = i + 1
+    out
+
+fn _browser_push_bounded_text(items: [text], item: text, max_entries: i32) -> [text]:
+    var next: [text] = []
+    val start = if items.len() >= max_entries:
+        items.len() - max_entries + 1
+    else:
+        0
+    var i = start
+    while i < items.len():
+        next.push(items[i])
+        i = i + 1
+    next.push(item)
+    next
+
+class _BrowserRuntimeTxSnapshot:
+    runtime_state: BrowserRuntimeState?
+    pending_requests: [BrowserRequest]
+    pending_request_head: i32
+    inflight_requests: [BrowserRequest]
+    next_request_seq: i64
+    warnings: [text]
+    pending_history_delta: i32
+    pending_cookie_writes: [text]
+    cookies: [BrowserCookie]
+    cookie_overflow: bool
+    current_title: text
+    current_url: text
+    document_url: text
+    history: [BrowserHistoryEntry]
+    current_index: i32
+    history_action: text
+    history_url_kind: text
+    history_raw_url: text
+    session_storage: [Pair<text, text>]
+    local_storage: [Pair<text, text>]
+    session_storage_by_origin: [BrowserOriginStorage]
+    local_storage_by_origin: [BrowserOriginStorage]
+    body_html: text
+    history_pump_active: bool
+    monotonic_time_ms: i64
+
+fn _bsr_dom_js_text(value: JsValue) -> text:
+    match value:
+        JsValue.String(v): v
+        JsValue.Number(v): "{v}"
+        JsValue.Boolean(v):
+            if v: "true"
+            else: "false"
+        JsValue.Null: ""
+        _: ""
+
+fn _bsr_dom_is_open_tag(tag_name: text) -> bool:
+    val upper = tag_name.upper()
+    upper == "DETAILS" or upper == "DIALOG"
+
+fn _bsr_dom_is_special_attr_for_tag(name: text, skip_open: bool) -> bool:
+    if skip_open and name == "open":
+        return true
+    (name == "id" or name == "class" or name == "value" or name == "style" or
+     name == "checked" or name == "disabled" or name == "selected" or
+     name == "hidden" or name.starts_with("\u0000"))
+
+fn _bsr_dom_default_tab_index(node: BeDomNode) -> i64:
+    if be_dom_has_attr(node, "tabindex"):
+        return be_dom_get_attr(node, "tabindex").trim().parse_i64() ?? -1
+    if (
+        node.tag_name == "button" or
+        node.tag_name == "input" or
+        node.tag_name == "select" or
+        node.tag_name == "textarea" or
+        node.tag_name == "a"
+    ):
+        return 0
+    -1
+
+fn _bsr_dom_select_index(node: BeDomNode) -> i64:
+    var idx: i64 = 0
+    var fallback: i64 = -1
+    for child in node.children:
+        if child.tag_name == "option":
+            if fallback < 0:
+                fallback = idx
+            if be_dom_has_attr(child, "selected"):
+                return idx
+            idx = idx + 1
+    fallback
+
+fn _bsr_dom_attr_snapshot(runtime: JsRuntime, attr_obj_id: i64, skip_open: bool) -> text:
+    if attr_obj_id < 0:
+        return ""
+    val obj = runtime.get_host_object(attr_obj_id)
+    var parts: [text] = []
+    for prop in obj.properties:
+        if not prop.key.starts_with("__") and not _bsr_dom_is_special_attr_for_tag(prop.key, skip_open):
+            match prop.value:
+                JsValue.Undefined: pass_dn
+                JsValue.Null: pass_dn
+                _:
+                    parts.push(prop.key)
+                    parts.push("=")
+                    parts.push(_bsr_dom_js_text(prop.value))
+                    parts.push(";")
+    parts.join("")
+
+fn _bsr_serialize_html_with_body(html_node: BeDomNode, body_inner_html: text) -> text:
+    var parts: [text] = []
+    for child in html_node.children:
+        if child.tag_name == "body":
+            parts.push("<body")
+            for aname in child.attr_names():
+                if not aname.starts_with("\u0000"):
+                    val aval = child.get_attr(aname)
+                    parts.push(" ")
+                    parts.push(aname)
+                    parts.push("=\"")
+                    parts.push(escape_html_text(aval))
+                    parts.push("\"")
+            parts.push(">")
+            parts.push(body_inner_html)
+            parts.push("</body>")
+        else:
+            parts.push(be_dom_serialize_html(child))
+    parts.join("")
+
+class _BsrPreNodeSnapshot:
+    route: DomNodeRoute
+    tag_name: text
+    author_id: text
+    simple_leaf: bool
+    old_frag: text
+
+fn _bsr_is_void_html_tag(tag: text) -> bool:
+    (tag == "area" or tag == "base" or tag == "br" or tag == "col" or
+     tag == "embed" or tag == "hr" or tag == "img" or tag == "input" or
+     tag == "link" or tag == "meta" or tag == "param" or tag == "source" or
+     tag == "track" or tag == "wbr")
+
+fn _bsr_is_simple_leaf(node: BeDomNode) -> bool:
+    if node.children.len() > 2:
+        return false
+    for ch in node.children:
+        if not ch.is_text():
+            return false
+    true
+
+fn _bsr_filter_outermost_snaps(
+    index: DomIdentityIndex, snaps: [_BsrPreNodeSnapshot]
+) -> [_BsrPreNodeSnapshot]:
+    if snaps.len() <= 1:
+        return snaps
+    var selected: Dict<text, bool> = {}
+    for snap in snaps:
+        selected[_browser_dom_route_key(snap.route)] = true
+    var out: [_BsrPreNodeSnapshot] = []
+    var kept: Dict<text, bool> = {}
+    for snap in snaps:
+        val key = _browser_dom_route_key(snap.route)
+        if kept.get(key) ?? false:
+            continue
+        var has_selected_ancestor = false
+        for anc in index.event_path_for_route(snap.route):
+            if not _browser_session_same_route(anc, snap.route):
+                if selected.get(_browser_dom_route_key(anc)) ?? false:
+                    has_selected_ancestor = true
+                    break
+        if not has_selected_ancestor:
+            kept[key] = true
+            out.push(snap)
+    out
+
+fn _bsr_capture_pre_snapshots(
+    dom: BeDomNode, index: DomIdentityIndex, routes: [DomNodeRoute]
+) -> [_BsrPreNodeSnapshot]:
+    var snaps: [_BsrPreNodeSnapshot] = []
+    var seen: Dict<text, bool> = {}
+    for r in routes:
+        val key = _browser_dom_route_key(r)
+        if not (seen.get(key) ?? false):
+            seen[key] = true
+            if val Some(node) = be_dom_node_for_route(dom, index, r):
+                val tag = node.tag_name
+                if (tag != "body" and tag != "html" and tag != "#document" and
+                    tag != "#text" and tag != "script" and tag != "style" and
+                    tag != "template"):
+                    val frag = be_dom_serialize_html(node)
+                    if frag != "":
+                        snaps.push(_BsrPreNodeSnapshot(
+                            route: r,
+                            tag_name: tag,
+                            author_id: be_dom_get_attr(node, "id"),
+                            simple_leaf: _bsr_is_simple_leaf(node),
+                            old_frag: frag
+                        ))
+    _bsr_filter_outermost_snaps(index, snaps)
+
+fn _bsr_ascii_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90:
+        return b + 32
+    b
+
+fn _bsr_bytes_match_ascii_ci(bytes: [u8], offset: i64, pat_bytes: [u8]) -> bool:
+    val plen = pat_bytes.len()
+    if offset < 0 or offset + plen > bytes.len():
+        return false
+    var i = 0
+    while i < plen:
+        val b = _bsr_ascii_lower_byte(bytes[offset + i] as i64)
+        val p = pat_bytes[i] as i64
+        if b != p:
+            return false
+        i = i + 1
+    true
+
+fn _bsr_splice_node_html(
+    html: text, pre: _BsrPreNodeSnapshot, new_n: BeDomNode
+) -> text?:
+    val tag = pre.tag_name
+    val old_frag = pre.old_frag
+    val new_frag = be_dom_serialize_html(new_n)
+    if old_frag == "" or new_frag == "":
+        return None
+    if old_frag == new_frag:
+        return Some(html)
+    val html_blen = html.byte_len()
+    val old_frag_blen = old_frag.byte_len()
+    val pos = html.index_of(old_frag)
+    if pos >= 0:
+        val tail = html.substring(pos + old_frag_blen, html_blen)
+        if tail.index_of(old_frag) < 0:
+            return Some(html.substring(0, pos) + new_frag + tail)
+        return None
+    # Raw HTML after open_html may use single-quoted attrs (e.g. id='btn').
+    # For compact leaf elements with a unique id, match the exact raw tag span
+    # and verify it parses to pre.old_frag before splicing.
+    val aid = pre.author_id
+    if aid == "" or aid.contains("'") or aid.contains("\"") or not pre.simple_leaf:
+        return None
+    val sq_pat = "id='" + aid + "'"
+    val dq_pat = "id=\"" + aid + "\""
+    var pat = sq_pat
+    var id_pos = html.index_of(sq_pat)
+    if id_pos < 0:
+        pat = dq_pat
+        id_pos = html.index_of(dq_pat)
+    else:
+        if html.index_of(dq_pat) >= 0:
+            return None
+    if id_pos < 0:
+        return None
+    val pat_blen = pat.byte_len()
+    if html.substring(id_pos + pat_blen, html_blen).index_of(pat) >= 0:
+        return None
+    var win_start = if id_pos > 256: id_pos - 256 else: 0
+    while win_start < id_pos and (html.byte_at(win_start) & 0xC0) == 0x80:
+        win_start = win_start + 1
+    var win_end = if id_pos + 4096 < html_blen: id_pos + 4096 else: html_blen
+    while win_end < html_blen and (html.byte_at(win_end) & 0xC0) == 0x80:
+        win_end = win_end + 1
+    val win = html.substring(win_start, win_end)
+    val win_blen = win.byte_len()
+    val win_bytes: [u8] = text_to_bytes(win)
+    val win_bytes_len = win_bytes.len()
+    val rel = id_pos - win_start
+    var start_rel = rel
+    var found_open = false
+    while start_rel >= 0 and start_rel < win_bytes_len:
+        val b = win_bytes[start_rel] as i64
+        if b == 62:
+            return None
+        if b == 60:
+            found_open = true
+            break
+        start_rel = start_rel - 1
+    if not found_open:
+        return None
+    val tag_prefix = "<" + tag
+    val tag_prefix_blen = tag_prefix.byte_len()
+    val tag_prefix_bytes: [u8] = text_to_bytes(tag_prefix)
+    if start_rel + tag_prefix_blen >= win_blen:
+        return None
+    if not _bsr_bytes_match_ascii_ci(win_bytes, start_rel, tag_prefix_bytes):
+        return None
+    val after_b = if start_rel + tag_prefix_blen < win_bytes_len:
+        win_bytes[start_rel + tag_prefix_blen] as i64
+    else:
+        -1
+    if (after_b != 32 and after_b != 9 and after_b != 10 and
+        after_b != 13 and after_b != 47 and after_b != 62):
+        return None
+    var cur = start_rel + tag_prefix_blen
+    var quote_b = 0
+    var tag_end = -1
+    while cur < win_bytes_len:
+        val b = win_bytes[cur] as i64
+        if quote_b != 0:
+            if b == quote_b:
+                quote_b = 0
+        elif b == 39 or b == 34:
+            quote_b = b
+        elif b == 62:
+            tag_end = cur
+            break
+        cur = cur + 1
+    if tag_end < 0:
+        return None
+    val is_void = _bsr_is_void_html_tag(tag) or (tag_end > start_rel and (win_bytes[tag_end - 1] as i64) == 47)
+    var span_end = tag_end + 1
+    if not is_void:
+        val close_tag = "</" + tag + ">"
+        val close_tag_blen = close_tag.byte_len()
+        val close_tag_bytes: [u8] = text_to_bytes(close_tag)
+        var search_pos = tag_end + 1
+        var close_abs = -1
+        while search_pos + close_tag_blen <= win_bytes_len:
+            if (win_bytes[search_pos] as i64) == 60 and _bsr_bytes_match_ascii_ci(win_bytes, search_pos, close_tag_bytes):
+                close_abs = search_pos
+                break
+            search_pos = search_pos + 1
+        if close_abs < 0:
+            return None
+        span_end = close_abs + close_tag_blen
+    val raw_slice = win.substring(start_rel, span_end)
+    val check_dom = html_tree_builder_build("<html><body>" + raw_slice + "</body></html>")
+    val check_bodies = be_dom_find_by_tag(check_dom, "body")
+    if check_bodies.len() == 0:
+        return None
+    if be_dom_serialize_children(check_bodies[0]) != old_frag:
+        return None
+    val abs_start = win_start + start_rel
+    val abs_end = win_start + span_end
+    Some(html.substring(0, abs_start) + new_frag + html.substring(abs_end, html_blen))
+
+fn _bsr_incremental_body_html(
+    next_dom: BeDomNode, index: DomIdentityIndex,
+    old_body_html: text, pre_snaps: [_BsrPreNodeSnapshot]
+) -> text?:
+    if old_body_html == "" or pre_snaps.len() == 0:
+        return None
+    val disjoint_snaps = _bsr_filter_outermost_snaps(index, pre_snaps)
+    var html = old_body_html
+    for pre in disjoint_snaps:
+        val new_n = match be_dom_node_for_route(next_dom, index, pre.route):
+            Some(n): n
+            None: return None
+        html = match _bsr_splice_node_html(html, pre, new_n):
+            Some(updated): updated
+            None: return None
+    Some(html)
+
+fn _bsr_refresh_single_runtime_element(
+    mut state: BrowserRuntimeState, node: BeDomNode, route: DomNodeRoute,
+    precomputed_inner_html: text?, skip_text_content: bool
+) -> (BrowserRuntimeState, bool):
+    if node.tag_name == "#document" or node.tag_name == "#text":
+        return (state, true)
+    val old_index = state.dom_element_index_by_route.get(
+        _browser_dom_route_key(route)
+    ) ?? -1
+    if (
+        old_index < 0 or old_index >= state.dom_element_ids.len() or
+        old_index >= state.dom_style_ids.len()
+    ):
+        return (state, false)
+    val old_style_snap = if old_index < state.dom_style_snapshots.len():
+        state.dom_style_snapshots[old_index]
+    else:
+        ""
+    val style_text = be_dom_get_attr(node, "style")
+    if style_text != old_style_snap:
+        return (state, false)
+    val element_id = state.dom_element_ids[old_index]
+    var runtime = state.runtime
+    val attr_id = if old_index < state.dom_attr_ids.len():
+        state.dom_attr_ids[old_index]
+    else:
+        -1
+    if attr_id < 0:
+        return (state, false)
+    val author_id = be_dom_get_attr(node, "id")
+    val class_name = be_dom_get_attr(node, "class")
+    val has_children = node.children.len() > 0
+    val old_text_snap = if old_index < state.dom_text_snapshots.len():
+        state.dom_text_snapshots[old_index]
+    else:
+        ""
+    val text_content = if skip_text_content:
+        old_text_snap
+    elif has_children:
+        be_dom_get_text_content(node)
+    else:
+        ""
+    val inner_html = match precomputed_inner_html:
+        Some(v): v
+        None:
+            if has_children:
+                be_dom_serialize_children(node)
+            else:
+                ""
+    val value = if node.tag_name == "select":
+        browser_select_value(node)
+    elif node.tag_name == "textarea":
+        text_content
+    else:
+        be_dom_get_attr(node, "value")
+    val is_checked = be_dom_has_attr(node, "checked")
+    val is_disabled = be_dom_has_attr(node, "disabled")
+    val is_selected = be_dom_has_attr(node, "selected")
+    val is_hidden = be_dom_has_attr(node, "hidden")
+    val is_open = be_dom_has_attr(node, "open")
+    val tab_idx = _bsr_dom_default_tab_index(node)
+    val sel_idx = if node.tag_name == "select": _bsr_dom_select_index(node) else: -1
+    var any_attr_written = false
+    for aname in node.attr_names():
+        if not aname.starts_with("\u0000"):
+            val aval = node.get_attr(aname)
+            val cur_host_attr = runtime.get_host_property(attr_id, aname)
+            val same_attr = match cur_host_attr:
+                JsValue.String(s): s == aval
+                _: false
+            if not same_attr:
+                runtime.set_host_property(attr_id, aname, JsValue.String(v: aval))
+                any_attr_written = true
+    val skip_open = _bsr_dom_is_open_tag(node.tag_name)
+    val attr_obj = runtime.get_host_object(attr_id)
+    for prop in attr_obj.properties:
+        if not prop.key.starts_with("__") and not be_dom_has_attr(node, prop.key):
+            match prop.value:
+                JsValue.Undefined: pass_dn
+                _:
+                    runtime.set_host_property(attr_id, prop.key, JsValue.Undefined)
+                    any_attr_written = true
+    val old_id_snap = if old_index < state.dom_id_snapshots.len(): state.dom_id_snapshots[old_index] else: ""
+    if author_id != old_id_snap:
+        runtime.set_host_property(element_id, "id", JsValue.String(v: author_id))
+        var arr = state.dom_id_snapshots
+        arr[old_index] = author_id
+        state.dom_id_snapshots = arr
+    val old_class_snap = if old_index < state.dom_class_snapshots.len(): state.dom_class_snapshots[old_index] else: ""
+    if class_name != old_class_snap:
+        runtime.set_host_property(element_id, "className", JsValue.String(v: class_name))
+        var arr = state.dom_class_snapshots
+        arr[old_index] = class_name
+        state.dom_class_snapshots = arr
+    val old_val_snap = if old_index < state.dom_value_snapshots.len(): state.dom_value_snapshots[old_index] else: ""
+    if value != old_val_snap:
+        runtime.set_host_property(element_id, "value", JsValue.String(v: value))
+        var arr = state.dom_value_snapshots
+        arr[old_index] = value
+        state.dom_value_snapshots = arr
+    if old_index < state.dom_checked_snapshots.len() and is_checked != state.dom_checked_snapshots[old_index]:
+        runtime.set_host_property(element_id, "checked", JsValue.Boolean(v: is_checked))
+        var arr = state.dom_checked_snapshots
+        arr[old_index] = is_checked
+        state.dom_checked_snapshots = arr
+    if old_index < state.dom_disabled_snapshots.len() and is_disabled != state.dom_disabled_snapshots[old_index]:
+        runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: is_disabled))
+        var arr = state.dom_disabled_snapshots
+        arr[old_index] = is_disabled
+        state.dom_disabled_snapshots = arr
+    if old_index < state.dom_selected_snapshots.len() and is_selected != state.dom_selected_snapshots[old_index]:
+        runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
+        var arr = state.dom_selected_snapshots
+        arr[old_index] = is_selected
+        state.dom_selected_snapshots = arr
+    if old_index < state.dom_hidden_snapshots.len() and is_hidden != state.dom_hidden_snapshots[old_index]:
+        runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        var arr = state.dom_hidden_snapshots
+        arr[old_index] = is_hidden
+        state.dom_hidden_snapshots = arr
+    if skip_open and old_index < state.dom_open_snapshots.len() and is_open != state.dom_open_snapshots[old_index]:
+        runtime.set_host_property(element_id, "open", JsValue.Boolean(v: is_open))
+        var arr = state.dom_open_snapshots
+        arr[old_index] = is_open
+        state.dom_open_snapshots = arr
+    if old_index < state.dom_tab_index_snapshots.len() and tab_idx != state.dom_tab_index_snapshots[old_index]:
+        runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
+        var arr = state.dom_tab_index_snapshots
+        arr[old_index] = tab_idx
+        state.dom_tab_index_snapshots = arr
+    if node.tag_name == "select" and old_index < state.dom_selected_index_snapshots.len() and sel_idx != state.dom_selected_index_snapshots[old_index]:
+        runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx.to_f64()))
+        var arr = state.dom_selected_index_snapshots
+        arr[old_index] = sel_idx
+        state.dom_selected_index_snapshots = arr
+    if not skip_text_content and text_content != old_text_snap:
+        runtime.set_host_property(element_id, "textContent", JsValue.String(v: text_content))
+        runtime.set_host_property(element_id, "innerText", JsValue.String(v: text_content))
+        var tarr = state.dom_text_snapshots
+        tarr[old_index] = text_content
+        state.dom_text_snapshots = tarr
+        var itarr = state.dom_inner_text_snapshots
+        itarr[old_index] = text_content
+        state.dom_inner_text_snapshots = itarr
+    val old_ih_snap = if old_index < state.dom_inner_html_snapshots.len(): state.dom_inner_html_snapshots[old_index] else: ""
+    if inner_html != old_ih_snap:
+        runtime.set_host_property(element_id, "innerHTML", JsValue.String(v: inner_html))
+        var iharr = state.dom_inner_html_snapshots
+        iharr[old_index] = inner_html
+        state.dom_inner_html_snapshots = iharr
+    if any_attr_written or author_id != old_id_snap or class_name != old_class_snap or value != old_val_snap:
+        val attr_snap = _bsr_dom_attr_snapshot(runtime, attr_id, skip_open)
+        if old_index < state.dom_attr_snapshots.len():
+            var aarr = state.dom_attr_snapshots
+            aarr[old_index] = attr_snap
+            state.dom_attr_snapshots = aarr
+    state.runtime = runtime
+    (state, true)
 
 fn _queue_inline_style_background_images(
     node: BeDomNode, load: BrowserLoadState, document_url: text, depth: i32,
@@ -123,6 +686,37 @@ fn _queue_inline_style_background_images(
         _queue_inline_style_background_images(
             child, load, document_url, depth + 1, csp_policy
         )
+
+fn _image_binding_retirable(source: BrowserImageSource) -> bool:
+    source.load_state != BROWSER_IMAGE_ADMITTED and
+        source.render_node_id >= 0 and
+        source.render_node_kind == "background"
+
+fn _inline_background_binding_key(node_id: i64, resolved_url: text) -> text:
+    node_id.to_text() + "\u0000" + resolved_url
+
+# Every (node, resolved URL) inline-background pair in the DOM, uncapped and
+# resolved exactly as `_queue_inline_style_background_images` resolves them.
+fn _collect_inline_background_bindings(
+    node: BeDomNode, document_url: text, depth: i32, found: [text]
+) -> [text]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    val inline_style = be_dom_get_attr(node, "style").trim()
+    if inline_style != "":
+        for authored in _css_background_image_urls(inline_style):
+            out.push(_inline_background_binding_key(
+                node.node_id,
+                collapse_url_dot_segments(
+                    resolve_relative_url(document_url, authored)
+                )
+            ))
+    for child in node.children:
+        out = _collect_inline_background_bindings(
+            child, document_url, depth + 1, out
+        )
+    out
 
 fn _bind_next_body_image_source(
     mut sources: [BrowserImageSource], source_index: i64,
@@ -174,9 +768,28 @@ fn _bind_body_image_source_nodes(
         )
     next_index
 
+# Ids of nodes whose authored inline style names a background `url()` but
+# whose hidden render style is gone: a `style` write clears
+# `\u0000simple-render-image-style`, so their bindings must be re-applied.
+fn _nodes_missing_render_style(
+    node: BeDomNode, depth: i32, found: [i64]
+) -> [i64]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    if (
+        be_dom_get_attr(node, "\u0000simple-render-image-style") == "" and
+        _css_background_image_urls(be_dom_get_attr(node, "style")).len() > 0
+    ):
+        out.push(node.node_id)
+    for child in node.children:
+        out = _nodes_missing_render_style(child, depth + 1, out)
+    out
+
 fn _set_node_image_render_key(
     node: BeDomNode, target_node_id: i64, node_kind: text,
-    resolved_url: text, render_resource_key: text, document_url: text
+    resolved_url: text, render_resource_key: text, document_url: text,
+    previous_key: text
 ) -> BeDomNode:
     var next = node
     if next.node_id == target_node_id:
@@ -201,7 +814,7 @@ fn _set_node_image_render_key(
                 "\u0000simple-render-image-style",
                 bind_render_background_url(
                     render_style, document_url, resolved_url,
-                    render_resource_key
+                    render_resource_key, previous_key
                 )
             )
         return next
@@ -209,7 +822,7 @@ fn _set_node_image_render_key(
     for child in next.children:
         children.push(_set_node_image_render_key(
             child, target_node_id, node_kind, resolved_url,
-            render_resource_key, document_url
+            render_resource_key, document_url, previous_key
         ))
     next.children = children
     next
@@ -362,12 +975,20 @@ fn browser_storage_entries_for_origin(
             return bucket.entries
     []
 
+fn _browser_storage_has_origin(
+    buckets: [BrowserOriginStorage], origin: text
+) -> bool:
+    for bucket in buckets:
+        if bucket.origin == origin:
+            return true
+    false
+
 fn browser_storage_bucket_retained_bytes(
     bucket: BrowserOriginStorage
 ) -> i64:
-    var retained = bucket.origin.len()
+    var retained = bucket.origin.byte_len()
     for entry in bucket.entries:
-        val entry_bytes = entry.first.len() + entry.second.len()
+        val entry_bytes = entry.first.byte_len() + entry.second.byte_len()
         if entry_bytes > BROWSER_STORAGE_MAX_RETAINED_BYTES - retained:
             return BROWSER_STORAGE_MAX_RETAINED_BYTES + 1
         retained = retained + entry_bytes
@@ -378,6 +999,8 @@ fn browser_storage_replace_origin(
     origin: text,
     entries: [Pair<text, text>]
 ) -> [BrowserOriginStorage]:
+    if entries.len() == 0 and not _browser_storage_has_origin(buckets, origin):
+        return buckets
     var candidates: [BrowserOriginStorage] = []
     for bucket in buckets:
         if bucket.origin != origin and bucket.entries.len() > 0:
@@ -484,6 +1107,25 @@ fn _browser_session_add_callable_bucket(
             )
     next
 
+# Callable tokens belong to one dispatch. BeDomNode is a class, so writing
+# them onto the path node itself would leave them in the live DOM, and a
+# later dispatch would report retired (once/removed) listeners as actions.
+fn _browser_session_dispatch_local_node(node: BeDomNode) -> BeDomNode:
+    var copy = be_dom_set_children(node, node.children)
+    var types: [text] = []
+    var actions: [text] = []
+    var captures: [bool] = []
+    var i = 0
+    while i < node.event_listener_types.len():
+        types.push(node.event_listener_types[i])
+        actions.push(node.event_listener_actions[i])
+        captures.push(node.event_listener_capture[i])
+        i = i + 1
+    copy.event_listener_types = types
+    copy.event_listener_actions = actions
+    copy.event_listener_capture = captures
+    copy
+
 fn _browser_session_add_callable_tokens(
     node: BeDomNode, state: BrowserRuntimeState, event_type: text
 ) -> BeDomNode:
@@ -496,7 +1138,7 @@ fn _browser_session_add_callable_tokens(
     val route_indices = state.listener_indices_for_target_event(
         Some(route), -1, event_type
     )
-    var next = node
+    var next = _browser_session_dispatch_local_node(node)
     if node.tag_name == "#document":
         val window_indices = state.listener_indices_for_target_event(
             nil, state.window_id, event_type
@@ -561,7 +1203,11 @@ fn _browser_session_is_pointer_or_mouse_event(event_type: text) -> bool:
         normalized == "pointerdown" or normalized == "pointerup" or
         normalized == "pointermove" or normalized == "pointerenter" or
         normalized == "pointerleave" or normalized == "pointerover" or
-        normalized == "pointerout"
+        normalized == "pointerout" or normalized == "dragstart" or
+        normalized == "drag" or normalized == "dragenter" or
+        normalized == "dragover" or normalized == "dragleave" or
+        normalized == "drop" or normalized == "dragend" or
+        normalized == "wheel"
     )
 
 fn _browser_session_default_listener_control(
@@ -611,6 +1257,9 @@ class BrowserDomEventExecutor:
     event_prevent_default_fn_id: i64
     event_stop_propagation_fn_id: i64
     event_stop_immediate_propagation_fn_id: i64
+    dt_set_data_fn_id: i64
+    dt_get_data_fn_id: i64
+    dt_clear_data_fn_id: i64
     budget_remaining: i32
     document_replacement_requested: bool
     has_pointer_payload: bool
@@ -624,6 +1273,14 @@ class BrowserDomEventExecutor:
     offset_y: i32
     button: i32
     buttons: i32
+    delta_x: f64
+    delta_y: f64
+    delta_mode: i32
+    data_transfer_keys: [text]
+    data_transfer_vals: [text]
+    data_transfer_map_id: i64
+    wheel_delta_x: f64
+    wheel_delta_y: f64
     error: text
 
     fn route_for_object_id(object_id: i64) -> DomNodeRoute?:
@@ -643,7 +1300,7 @@ class BrowserDomEventExecutor:
             _browser_dom_listener_bucket_key(route, object_id, event_type)
         ) ?? []
 
-    me rebuild_listener_buckets():
+    me _rebuild_listener_index_map():
         var buckets: Dict<text, [i32]> = {}
         var index = 0
         while index < self.listeners.len():
@@ -659,9 +1316,17 @@ class BrowserDomEventExecutor:
             index = index + 1
         self.listener_indices_by_target_event = buckets
 
+    me rebuild_listener_buckets():
+        self._rebuild_listener_index_map()
+        self.runtime = _browser_dom_listener_view(
+            self.runtime, self.listeners
+        )
+
     me drain_listener_ops():
         var interpreter = self.runtime.interpreter
         val count = interpreter.pending_host_event_ops.len()
+        if count == 0:
+            return
         var op_index = 0
         while op_index < count:
             val operation = interpreter.pending_host_event_ops[op_index]
@@ -701,6 +1366,7 @@ class BrowserDomEventExecutor:
                 self.listeners[matching].event_type = ""
                 self.listeners[matching].callback = JsValue.Undefined
                 self.dispatch_active[matching] = false
+                self._rebuild_listener_index_map()
             elif operation == "add" and matching < 0:
                 val added = BrowserDomCallableListener(
                     target_object_id: target_id,
@@ -714,11 +1380,13 @@ class BrowserDomEventExecutor:
                     self.listeners[tombstone] = added
                     # This slot was not active in the frozen token snapshot.
                     self.dispatch_active[tombstone] = false
+                    self._rebuild_listener_index_map()
                 elif (
                     self.listeners.len() < BROWSER_DOM_DISPATCH_LISTENER_MAX
                 ):
                     self.listeners.push(added)
                     self.dispatch_active.push(false)
+                    self._rebuild_listener_index_map()
             op_index = op_index + 1
         interpreter.pending_host_event_ops = []
         interpreter.pending_host_event_target_ids = []
@@ -732,12 +1400,51 @@ class BrowserDomEventExecutor:
     me finish_event():
         if self.event_object_id < 0:
             return
+        var resolved_map_id = self.data_transfer_map_id
+        match self.runtime.get_host_property(self.event_object_id, "dataTransfer"):
+            JsValue.Object(dt_id):
+                match self.runtime.get_host_property(dt_id, "__map"):
+                    JsValue.Object(actual_map_id):
+                        resolved_map_id = actual_map_id
+                    _:
+                        pass_dn
+            _:
+                pass_dn
+        if resolved_map_id >= 0:
+            val map_obj = self.runtime.get_host_object(resolved_map_id)
+            var next_keys: [text] = []
+            var next_vals: [text] = []
+            for prop in map_obj.properties:
+                if not prop.key.starts_with("__"):
+                    match prop.value:
+                        JsValue.String(s):
+                            next_keys.push(prop.key)
+                            next_vals.push(s)
+                        JsValue.Number(n):
+                            next_keys.push(prop.key)
+                            next_vals.push("{n}")
+                        JsValue.Boolean(b):
+                            next_keys.push(prop.key)
+                            next_vals.push(if b: "true" else: "false")
+                        _:
+                            pass_dn
+            self.data_transfer_keys = next_keys
+            self.data_transfer_vals = next_vals
         self.runtime.set_host_property(
             self.event_object_id, "currentTarget", JsValue.Null
         )
         self.runtime.set_host_property(
             self.event_object_id, "eventPhase", JsValue.Number(v: 0.0)
         )
+        var interpreter = self.runtime.interpreter
+        val dispatching_len = interpreter.host_event_dispatching_ids.len()
+        if (
+            dispatching_len > 0 and
+            interpreter.host_event_dispatching_ids[dispatching_len - 1] ==
+                self.event_object_id
+        ):
+            interpreter.host_event_dispatching_ids.pop()
+        self.runtime.interpreter = interpreter
 
     me object_id_for_node(node: BeDomNode) -> i64:
         if node.tag_name == "window":
@@ -795,6 +1502,10 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(
             event_id, "repeat", JsValue.Boolean(v: event.repeat)
         )
+        # Host (user) events are trusted; script dispatch sets false.
+        self.runtime.set_host_property(
+            event_id, "isTrusted", JsValue.Boolean(v: true)
+        )
         if event.input_type != "":
             val input_data = match event.input_data:
                 Some(value): JsValue.String(v: value)
@@ -851,6 +1562,21 @@ class BrowserDomEventExecutor:
             self.runtime.set_host_property(
                 event_id, "buttons", JsValue.Number(v: btns.to_f64())
             )
+        if event.event_type == "wheel":
+            val dx = if self.delta_x != 0.0: self.delta_x else: self.wheel_delta_x
+            val dy = if self.delta_y != 0.0: self.delta_y else: self.wheel_delta_y
+            self.runtime.set_host_property(
+                event_id, "deltaX", JsValue.Number(v: dx)
+            )
+            self.runtime.set_host_property(
+                event_id, "deltaY", JsValue.Number(v: dy)
+            )
+            self.runtime.set_host_property(
+                event_id, "deltaZ", JsValue.Number(v: 0.0)
+            )
+            self.runtime.set_host_property(
+                event_id, "deltaMode", JsValue.Number(v: self.delta_mode.to_f64())
+            )
         self.runtime.set_host_property(
             event_id, "defaultPrevented",
             JsValue.Boolean(v: event.default_prevented)
@@ -874,7 +1600,34 @@ class BrowserDomEventExecutor:
             event_id, "stopImmediatePropagation",
             JsValue.Function(id: self.event_stop_immediate_propagation_fn_id)
         )
+        val dt_id = self.runtime.create_host_object()
+        val dt_map_id = self.runtime.create_host_object()
+        var dti: i64 = 0
+        while dti < self.data_transfer_keys.len() and dti < self.data_transfer_vals.len():
+            self.runtime.set_host_property(
+                dt_map_id, self.data_transfer_keys[dti],
+                JsValue.String(v: self.data_transfer_vals[dti])
+            )
+            dti = dti + 1
+        self.runtime.set_host_property(dt_id, "__map", JsValue.Object(id: dt_map_id))
+        self.runtime.set_host_property(dt_id, "dropEffect", JsValue.String(v: "move"))
+        self.runtime.set_host_property(dt_id, "effectAllowed", JsValue.String(v: "all"))
+        if self.dt_set_data_fn_id >= 0:
+            self.runtime.set_host_property(
+                dt_id, "setData", JsValue.Function(id: self.dt_set_data_fn_id)
+            )
+        if self.dt_get_data_fn_id >= 0:
+            self.runtime.set_host_property(
+                dt_id, "getData", JsValue.Function(id: self.dt_get_data_fn_id)
+            )
+        if self.dt_clear_data_fn_id >= 0:
+            self.runtime.set_host_property(
+                dt_id, "clearData", JsValue.Function(id: self.dt_clear_data_fn_id)
+            )
+        self.runtime.set_host_property(event_id, "dataTransfer", JsValue.Object(id: dt_id))
+        self.data_transfer_map_id = dt_map_id
         var interpreter = self.runtime.interpreter
+        interpreter.host_event_dispatching_ids.push(event_id)
         interpreter.define_global_value(
             "event", JsValue.Object(id: event_id)
         )
@@ -946,6 +1699,15 @@ class BrowserDomEventExecutor:
                         self.listeners[index].callback = JsValue.Undefined
                         self.listeners[index].once = false
                         self.dispatch_active[index] = false
+                        # Hide it from a nested script dispatch too; the
+                        # drain below finds it already retired (a no-op).
+                        var retiring = self.runtime.interpreter
+                        retiring.queue_host_listener_op(
+                            "remove", listener.target_object_id,
+                            next.event_type, callback, listener.capture,
+                            false
+                        )
+                        self.runtime.interpreter = retiring
                     val invoked = self.runtime.invoke_callable_with_this(
                         callback,
                         [JsValue.Object(id: self.event_object_id)],
@@ -1089,12 +1851,40 @@ fn _browser_session_accepts_implicit_submit(target: BeDomNode) -> bool:
 fn storage_pairs_from_object(state: BrowserRuntimeState, object_id: i64) -> [Pair<text, text>]:
     val obj = state.runtime.get_host_object(object_id)
     var out: [Pair<text, text>] = []
+    var idx_by_key: Dict<text, i32> = {}
     for prop in obj.properties:
+        var pub_key = ""
+        var keep = false
         if is_storage_internal_property(prop.key):
-            out = upsert_pair(out, storage_public_key_from_internal(prop.key), js_value_to_storage_text(prop.value))
+            pub_key = storage_public_key_from_internal(prop.key)
+            keep = true
         else if not is_storage_api_property(prop.key):
-            out = upsert_pair(out, prop.key, js_value_to_storage_text(prop.value))
+            pub_key = prop.key
+            keep = true
+        if keep:
+            val text_val = js_value_to_storage_text(prop.value)
+            val existing_idx = idx_by_key.get(pub_key) ?? -1
+            if existing_idx >= 0:
+                out[existing_idx] = Pair(first: pub_key, second: text_val)
+            else:
+                idx_by_key[pub_key] = out.len()
+                out.push(Pair(first: pub_key, second: text_val))
     out
+
+# US layout Shift+digit. A bare trailing `match` inside an `if` body is a
+# discarded statement value, so this lives in its own function.
+fn _browser_dom_shifted_digit_key(key_code: i64) -> text:
+    match key_code:
+        48: ")"
+        49: "!"
+        50: "@"
+        51: "#"
+        52: "$"
+        53: "%"
+        54: "^"
+        55: "&"
+        56: "*"
+        _: "("
 
 fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 65 and key_code <= 90:
@@ -1105,17 +1895,7 @@ fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 48 and key_code <= 57:
         if not shift_key:
             return key_code.to_char()
-        match key_code:
-            48: ")"
-            49: "!"
-            50: "@"
-            51: "#"
-            52: "$"
-            53: "%"
-            54: "^"
-            55: "&"
-            56: "*"
-            _: "("
+        return _browser_dom_shifted_digit_key(key_code)
     if key_code >= 112 and key_code <= 123:
         return "F" + (key_code - 111).to_text()
     match key_code:
@@ -1350,6 +2130,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, form_route)
         if path.len() == 0:
             return Ok(false)
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(
             path, form_reset(path[path.len() - 1])
         )
@@ -1367,8 +2148,8 @@ impl BrowserSession:
             ) or
             self.text_selection_anchor_byte < 0 or
             self.text_selection_focus_byte < 0 or
-            self.text_selection_anchor_byte > value.len() or
-            self.text_selection_focus_byte > value.len() or
+            self.text_selection_anchor_byte > value.byte_len() or
+            self.text_selection_focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(
                 value, self.text_selection_anchor_byte
             ) or
@@ -1377,7 +2158,7 @@ impl BrowserSession:
             )
         ):
             val _ = self.set_dom_text_selection_route(
-                route, value.len(), value.len()
+                route, value.byte_len(), value.byte_len()
             )
         value
 
@@ -1395,7 +2176,7 @@ impl BrowserSession:
         val value = _browser_session_text_control_value(target)
         if (
             anchor_byte < 0 or focus_byte < 0 or
-            anchor_byte > value.len() or focus_byte > value.len() or
+            anchor_byte > value.byte_len() or focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(value, anchor_byte) or
             not _browser_session_is_utf8_boundary(value, focus_byte)
         ):
@@ -1471,7 +2252,7 @@ impl BrowserSession:
                 anchor_number != anchor.to_f64() or
                 focus_number != focus.to_f64() or
                 anchor < 0 or focus < 0 or
-                anchor > value.len() or focus > value.len() or
+                anchor > value.byte_len() or focus > value.byte_len() or
                 not _browser_session_is_utf8_boundary(value, anchor) or
                 not _browser_session_is_utf8_boundary(value, focus)
             ):
@@ -1497,12 +2278,14 @@ impl BrowserSession:
         if url == "" or not self.csp_sandbox_policy.allow_same_origin:
             return
         val origin = browser_storage_origin_key(url)
-        self.session_storage_by_origin = browser_storage_replace_origin(
-            self.session_storage_by_origin, origin, self.session_storage
-        )
-        self.local_storage_by_origin = browser_storage_replace_origin(
-            self.local_storage_by_origin, origin, self.local_storage
-        )
+        if self.session_storage.len() > 0 or _browser_storage_has_origin(self.session_storage_by_origin, origin):
+            self.session_storage_by_origin = browser_storage_replace_origin(
+                self.session_storage_by_origin, origin, self.session_storage
+            )
+        if self.local_storage.len() > 0 or _browser_storage_has_origin(self.local_storage_by_origin, origin):
+            self.local_storage_by_origin = browser_storage_replace_origin(
+                self.local_storage_by_origin, origin, self.local_storage
+            )
 
     me _activate_storage_for_url(url: text):
         if not self.csp_sandbox_policy.allow_same_origin:
@@ -1526,7 +2309,7 @@ impl BrowserSession:
             # Evaluation is tentative until its runtime/DOM mirrors publish as
             # one transaction.  Preserve the externally visible pre-eval state
             # so a rejected DOM candidate cannot leak runtime side effects.
-            val previous_runtime_state = self.runtime_state
+            val previous_runtime_state = Some(state.clone())
             val previous_pending_requests = self.pending_requests
             val previous_pending_request_head = self.pending_request_head
             val previous_inflight_requests = self.inflight_requests
@@ -1538,12 +2321,17 @@ impl BrowserSession:
             val previous_pending_cookie_writes = (
                 self.pending_script_cookie_writes
             )
+            val previous_cookies = self.cookies
+            val previous_cookie_overflow = self.script_cookie_write_overflow
+            val previous_current_title = self.current_title
+            val previous_current_body_html = self.current_body_html
             var runtime = state.runtime
             val result = runtime.eval(script)
             state.runtime = runtime
             self.runtime_state = Some(state)
             val flushed = self._flush_runtime_side_effects_and_pump_history()
             if val Err(error) = flushed:
+                runtime.close()
                 self.runtime_state = previous_runtime_state
                 self.pending_requests = previous_pending_requests
                 self.pending_request_head = previous_pending_request_head
@@ -1556,6 +2344,10 @@ impl BrowserSession:
                 self.pending_script_cookie_writes = (
                     previous_pending_cookie_writes
                 )
+                self.cookies = previous_cookies
+                self.script_cookie_write_overflow = previous_cookie_overflow
+                self.current_title = previous_current_title
+                self.current_body_html = previous_current_body_html
                 return Err(error)
             match result:
                 Ok(value):
@@ -1564,40 +2356,333 @@ impl BrowserSession:
                     return Err(_browser_js_err_msg(e))
         Err("no active page runtime")
 
+    me _record_agent_script_result(
+        next_dom: BeDomNode, errors: [text], logs: [text],
+        mutations: i64, structural_mutations: i64, sdn: text,
+        load: BrowserLoadState?
+    ) -> Result<bool, text>:
+        self.agent_receipts = _browser_push_bounded_text(
+            self.agent_receipts, sdn, _BROWSER_AGENT_RECEIPT_MAX
+        )
+        for err in errors:
+            if load.is_some():
+                self._simple_script_warning(load, "agent script error: {err}")
+            else:
+                self._append_warning("agent script error: {err}")
+        if mutations > 0:
+            val prior_logs = self.simple_script_executor.dom_vm.logs
+            val force_structural = structural_mutations > 0
+            var used_structural = force_structural
+            if force_structural:
+                self._publish_runtime_body_candidate(next_dom, true)?
+            else:
+                if self._publish_runtime_body_candidate(next_dom, false).is_err():
+                    used_structural = true
+                    self._publish_runtime_body_candidate(next_dom, true)?
+            if used_structural and prior_logs.len() > 0:
+                var vm_restored = self.simple_script_executor.dom_vm
+                vm_restored.logs = _browser_append_bounded_logs(
+                    vm_restored.logs, prior_logs, _BROWSER_VM_LOG_MAX
+                )
+                self.simple_script_executor.dom_vm = vm_restored
+        var vm = self.simple_script_executor.dom_vm
+        vm.logs = _browser_append_bounded_logs(
+            vm.logs, logs, _BROWSER_VM_LOG_MAX
+        )
+        self.simple_script_executor.dom_vm = vm
+        Ok(true)
+
+    me eval_agent_script(script: text) -> Result<text, text>:
+        if not self.csp_sandbox_policy.allow_scripts:
+            return Err("CSP sandbox blocked script execution")
+        val res = execute_agent_script(self.current_dom, script)
+        val receipt = res.receipt
+        val sdn = receipt.to_sdn()
+        self._record_agent_script_result(
+            res.dom, receipt.errors, receipt.logs,
+            receipt.mutations, receipt.structural_mutations, sdn, None
+        )?
+        Ok(sdn)
+
+    me _capture_runtime_tx_snapshot() -> _BrowserRuntimeTxSnapshot:
+        var rt_copy: BrowserRuntimeState? = None
+        if val Some(state) = self.runtime_state:
+            rt_copy = Some(state.clone())
+        _BrowserRuntimeTxSnapshot(
+            runtime_state: rt_copy,
+            pending_requests: self.pending_requests,
+            pending_request_head: self.pending_request_head,
+            inflight_requests: self.inflight_requests,
+            next_request_seq: self.next_request_seq,
+            warnings: self.warnings,
+            pending_history_delta: self.pending_history_traversal_delta,
+            pending_cookie_writes: self.pending_script_cookie_writes,
+            cookies: self.cookies,
+            cookie_overflow: self.script_cookie_write_overflow,
+            current_title: self.current_title,
+            current_url: self.current_url,
+            document_url: self.document_url,
+            history: self.history,
+            current_index: self.current_index,
+            history_action: self.history_proposal_action,
+            history_url_kind: self.history_proposal_url_kind,
+            history_raw_url: self.history_proposal_raw_url,
+            session_storage: self.session_storage,
+            local_storage: self.local_storage,
+            session_storage_by_origin: self.session_storage_by_origin,
+            local_storage_by_origin: self.local_storage_by_origin,
+            body_html: self.current_body_html,
+            history_pump_active: self.history_traversal_pump_active,
+            monotonic_time_ms: self.monotonic_time_ms
+        )
+
+    me _restore_runtime_tx_snapshot(snap: _BrowserRuntimeTxSnapshot):
+        if val Some(discarded_state) = self.runtime_state:
+            var discarded = discarded_state
+            discarded.close()
+        self.runtime_state = snap.runtime_state
+        self.pending_requests = snap.pending_requests
+        self.pending_request_head = snap.pending_request_head
+        self.inflight_requests = snap.inflight_requests
+        self.next_request_seq = snap.next_request_seq
+        self.warnings = snap.warnings
+        self.pending_history_traversal_delta = snap.pending_history_delta
+        self.pending_script_cookie_writes = snap.pending_cookie_writes
+        self.cookies = snap.cookies
+        self.script_cookie_write_overflow = snap.cookie_overflow
+        self.current_title = snap.current_title
+        self.current_url = snap.current_url
+        self.document_url = snap.document_url
+        self.history = snap.history
+        self.current_index = snap.current_index
+        self.history_proposal_action = snap.history_action
+        self.history_proposal_url_kind = snap.history_url_kind
+        self.history_proposal_raw_url = snap.history_raw_url
+        self.session_storage = snap.session_storage
+        self.local_storage = snap.local_storage
+        self.session_storage_by_origin = snap.session_storage_by_origin
+        self.local_storage_by_origin = snap.local_storage_by_origin
+        self.current_body_html = snap.body_html
+        self.history_traversal_pump_active = snap.history_pump_active
+        self.monotonic_time_ms = snap.monotonic_time_ms
+
+    me _drain_runtime_microtasks_and_async_rounds():
+        var progress = true
+        var drain_rounds: i32 = 0
+        while progress and drain_rounds < _BROWSER_PUMP_FLUSH_ROUND_LIMIT:
+            drain_rounds = drain_rounds + 1
+            progress = false
+            if val Some(event_state) = self.runtime_state:
+                if event_state.drain_dom_callable_listener_ops():
+                    self.runtime_state = Some(event_state)
+                    progress = true
+            if self._drain_runtime_async_requests():
+                progress = true
+            if val Some(loop_state) = self.runtime_state:
+                var runtime = loop_state.runtime
+                var interpreter = runtime.interpreter
+                if interpreter.drain_pending_microtasks():
+                    runtime.interpreter = interpreter
+                    loop_state.runtime = runtime
+                    self.runtime_state = Some(loop_state)
+                    progress = true
+            if val Some(timer_state) = self.runtime_state:
+                var runtime = timer_state.runtime
+                if runtime.drain_due_timers(0) > 0:
+                    timer_state.runtime = runtime
+                    self.runtime_state = Some(timer_state)
+                    progress = true
+
+    fn _runtime_requires_immediate_sync(state: BrowserRuntimeState) -> bool:
+        val interp = state.runtime.interpreter
+        if (interp.host_body_inner_html_dirty or
+            interp.host_body_text_content_dirty or
+            interp.pending_host_document_cookie_writes.len() > 0 or
+            interp.host_document_cookie_write_overflow):
+            return true
+        match state.runtime.get_host_property(state.location_id, "__simple_navigation_mode"):
+            JsValue.String(mode):
+                if mode != "":
+                    return true
+            _:
+                pass_dn
+        match state.runtime.get_host_property(state.history_id, "__simple_navigation_mode"):
+            JsValue.String(mode):
+                if mode != "":
+                    return true
+            _:
+                pass_dn
+        match state.runtime.get_host_property(state.history_id, "__simple_traversal_delta"):
+            JsValue.Number(delta):
+                if delta != 0.0:
+                    return true
+            _:
+                pass_dn
+        match state.runtime.get_host_property(state.location_id, "href"):
+            JsValue.String(href):
+                if href != "" and href != self.current_url:
+                    return true
+            _:
+                pass_dn
+        false
+
+    me _flush_deferred_runtime_sync() -> Result<bool, text>:
+        if val Some(final_state) = self.runtime_state:
+            var history_traversal_delta: i32 = 0
+            match final_state.runtime.get_host_property(
+                final_state.history_id, "__simple_traversal_delta"
+            ):
+                JsValue.Number(delta):
+                    if delta == -1.0:
+                        history_traversal_delta = -1
+                    elif delta == 1.0:
+                        history_traversal_delta = 1
+                _:
+                    pass_dn
+            final_state.runtime.set_host_property(
+                final_state.history_id, "__simple_traversal_delta",
+                JsValue.Number(v: 0.0)
+            )
+            self._sync_from_runtime(final_state)?
+            self._refresh_current_history()
+            if history_traversal_delta != 0:
+                self.pending_history_traversal_delta = history_traversal_delta
+            self._pump_pending_history_traversal()
+        Ok(true)
+
     me advance_time(current_time_ms: i64) -> i64:
-        """Advance browser time, then run admitted page timers that are due."""
+        """Advance browser time, then run admitted page timers that are due.
+
+        Time moves through each JS / Simple-script timer deadline before
+        `current_time_ms` while coalescing intermediate non-structural DOM
+        publications into one publish transaction at the end (TODO 640).
+        Navigation, history mutations, body-bridge replacements, or
+        interleaved Simple-script callbacks flush immediately so timer/DOM
+        semantics remain identical to single-step pumping. A turn runs at
+        most BROWSER_PUMP_MAX_STEPS deadline steps; timers still due then stay
+        due and run in deadline order on the next turn (TODO 639).
+        """
         if current_time_ms < 0:
             return 0
+        if not self.csp_sandbox_policy.allow_scripts:
+            if current_time_ms > self.monotonic_time_ms:
+                self.monotonic_time_ms = current_time_ms
+            return 0
+        val has_runtime = self.runtime_state.is_some()
+        var tx_snap: _BrowserRuntimeTxSnapshot? = if has_runtime:
+            Some(self._capture_runtime_tx_snapshot())
+        else:
+            None
+        var pending_js_flush = false
+        var ran: i64 = 0
+        var committed_ran: i64 = 0
+        var steps = 0
+        while steps < BROWSER_PUMP_MAX_STEPS:
+            var step_ms = current_time_ms
+            val due = self._next_timer_step_ms()
+            if due >= 0 and due < current_time_ms:
+                step_ms = due
+                if step_ms > self.monotonic_time_ms:
+                    self.monotonic_time_ms = step_ms
+            else:
+                if current_time_ms > self.monotonic_time_ms:
+                    self.monotonic_time_ms = current_time_ms
+                step_ms = self.monotonic_time_ms
+            val is_final_step = step_ms >= current_time_ms
+            var step_ran: i64 = 0
+            if val Some(state) = self.runtime_state:
+                var runtime = state.runtime
+                val js_ran = runtime.drain_due_timers_until(
+                    step_ms, self.monotonic_time_ms
+                )
+                state.runtime = runtime
+                self.runtime_state = Some(state)
+                if js_ran > 0:
+                    self._drain_runtime_microtasks_and_async_rounds()
+                    pending_js_flush = true
+                    if val Some(cur_state) = self.runtime_state:
+                        if self._runtime_requires_immediate_sync(cur_state):
+                            if val Err(_) = self._flush_deferred_runtime_sync():
+                                if val Some(snap) = tx_snap:
+                                    self._restore_runtime_tx_snapshot(snap)
+                                return committed_ran
+                            pending_js_flush = false
+                            committed_ran = ran + js_ran
+                            tx_snap = if self.runtime_state.is_some():
+                                Some(self._capture_runtime_tx_snapshot())
+                            else:
+                                None
+                step_ran = step_ran + js_ran
+            val simple_now = event_loop_clock_micros(self.monotonic_time_ms)
+            val simple_bound = if step_ms < self.monotonic_time_ms:
+                val step_us = event_loop_clock_micros(step_ms)
+                if step_us > 9223372036854775807 - 999:
+                    9223372036854775807
+                else:
+                    step_us + 999
+            else:
+                simple_now
+            val simple_callbacks = self.simple_script_executor.tick_until(
+                simple_bound, simple_now
+            )
+            if simple_callbacks.len() > 0:
+                # Publish pending JS DOM edits only before a callback that can
+                # read or rewrite the DOM or the title; timer-only callbacks leave the
+                # publish to the end of the turn (TODO 640).
+                var needs_flush = false
+                for callback_source in simple_callbacks:
+                    if not _simple_callback_is_dom_independent(callback_source):
+                        needs_flush = true
+                if pending_js_flush and needs_flush:
+                    if val Err(_) = self._flush_deferred_runtime_sync():
+                        if val Some(snap) = tx_snap:
+                            self._restore_runtime_tx_snapshot(snap)
+                        return committed_ran
+                    pending_js_flush = false
+                    committed_ran = ran + step_ran
+                    tx_snap = if self.runtime_state.is_some():
+                        Some(self._capture_runtime_tx_snapshot())
+                    else:
+                        None
+                val simple_generation = self.dom_generation
+                for callback_source in simple_callbacks:
+                    if self.dom_generation.value != simple_generation.value:
+                        break
+                    self._execute_simple_script(callback_source, None)
+                    step_ran = step_ran + 1
+                if not pending_js_flush:
+                    committed_ran = ran + step_ran
+                    tx_snap = if self.runtime_state.is_some():
+                        Some(self._capture_runtime_tx_snapshot())
+                    else:
+                        None
+            ran = ran + step_ran
+            if is_final_step or step_ran <= 0:
+                break
+            steps = steps + 1
+        if pending_js_flush:
+            if val Err(_) = self._flush_deferred_runtime_sync():
+                if val Some(snap) = tx_snap:
+                    self._restore_runtime_tx_snapshot(snap)
+                return committed_ran
+            pending_js_flush = false
         if current_time_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = current_time_ms
-        if not self.csp_sandbox_policy.allow_scripts:
-            return 0
+            # Past the step cap the rest of the backlog stays due: the next
+            # turn drains it in deadline order, so nothing is dropped and no
+            # catch-all runs inside this turn (TODO 639).
+            if steps < BROWSER_PUMP_MAX_STEPS:
+                val tail_ran = self.pump_script_turn(self.monotonic_time_ms)
+                ran = ran + tail_ran
+        ran
+
+    me pump_script_turn(now_ms: i64) -> i64:
+        """Run one script turn at `now_ms` (async plan step 6, design S3)."""
         var ran: i64 = 0
         if val Some(state) = self.runtime_state:
-            # A due timer's effects are tentative until its runtime/DOM mirrors
-            # publish as one transaction, exactly as in eval_script above.
-            # This path used to restore ONLY runtime_state, so a rejected DOM
-            # candidate leaked the timer's cookie writes, request queue and
-            # warnings into the session — the timer's
-            # `document.cookie='timer=leak'` stayed visible after the rollback.
-            # The restore set below is deliberately the same one eval_script
-            # uses; the two must not drift apart. See
-            # doc/08_tracking/bug/browser_session_fetch_body_not_disturbed_and_timer_rollback_2026-08-21.md
-            val previous_runtime_state = self.runtime_state
-            val previous_pending_requests = self.pending_requests
-            val previous_pending_request_head = self.pending_request_head
-            val previous_inflight_requests = self.inflight_requests
-            val previous_next_request_seq = self.next_request_seq
-            val previous_warnings = self.warnings
-            val previous_pending_history_delta = (
-                self.pending_history_traversal_delta
-            )
-            val previous_pending_cookie_writes = (
-                self.pending_script_cookie_writes
-            )
-            val previous_body_html = self.current_body_html
+            val tx_snap = self._capture_runtime_tx_snapshot()
             var runtime = state.runtime
-            val js_ran = runtime.drain_due_timers(self.monotonic_time_ms)
+            val js_ran = runtime.drain_due_timers(now_ms)
             state.runtime = runtime
             self.runtime_state = Some(state)
             if js_ran > 0:
@@ -1605,31 +2690,30 @@ impl BrowserSession:
                     self._flush_runtime_side_effects_and_pump_history()
                 )
                 if val Err(_) = flushed:
-                    self.runtime_state = previous_runtime_state
-                    self.pending_requests = previous_pending_requests
-                    self.pending_request_head = previous_pending_request_head
-                    self.inflight_requests = previous_inflight_requests
-                    self.next_request_seq = previous_next_request_seq
-                    self.warnings = previous_warnings
-                    self.pending_history_traversal_delta = (
-                        previous_pending_history_delta
-                    )
-                    self.pending_script_cookie_writes = (
-                        previous_pending_cookie_writes
-                    )
-                    self.current_body_html = previous_body_html
+                    self._restore_runtime_tx_snapshot(tx_snap)
                     return 0
             ran = ran + js_ran
         val simple_callbacks = self.simple_script_executor.tick(
-            event_loop_clock_micros(self.monotonic_time_ms)
+            event_loop_clock_micros(now_ms)
         )
         val simple_generation = self.dom_generation
         for callback_source in simple_callbacks:
             if self.dom_generation.value != simple_generation.value:
                 break
-            self._execute_simple_script(callback_source, nil)
+            self._execute_simple_script(callback_source, None)
             ran = ran + 1
         ran
+
+    # Earliest JS or Simple-script timer deadline in ms, animation frames
+    # excluded; -1 when none is queued.
+    fn _next_timer_step_ms() -> i64:
+        var earliest = self.simple_script_executor.next_timer_due_ms()
+        if val Some(state) = self.runtime_state:
+            for task in state.runtime.interpreter.pending_timer_tasks:
+                val due = task.due_at_ms()
+                if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
+                    earliest = due
+        earliest
 
     fn next_script_timer_due_ms() -> i64:
         val simple_due = self.simple_script_executor.next_due_ms()
@@ -1655,8 +2739,27 @@ impl BrowserSession:
     fn focused_dom_route() -> DomNodeRoute?:
         """Return a live focus route; never project a legacy node identity."""
         if val Some(index) = self.current_dom_identity_index():
-            return be_dom_focused_route(self.current_dom, index)
-        nil
+            return self._fast_focused_route(index)
+        None
+
+    fn _fast_focused_route(index: DomIdentityIndex) -> DomNodeRoute?:
+        if (self.current_body_html != "" and
+            not self.current_body_html.contains("data-focused") and
+            not self.current_body_html.contains("DATA-FOCUSED") and
+            not be_dom_has_attr(self.current_dom, "data-focused")):
+            var root_focused = false
+            for html_node in be_dom_find_by_tag_indexed(self.current_dom, index, "html"):
+                if be_dom_has_attr(html_node, "data-focused"):
+                    root_focused = true
+                    break
+            if not root_focused:
+                for body_node in be_dom_find_by_tag_indexed(self.current_dom, index, "body"):
+                    if be_dom_has_attr(body_node, "data-focused"):
+                        root_focused = true
+                        break
+            if not root_focused:
+                return None
+        be_dom_focused_route(self.current_dom, index)
 
     fn _body_html_for_dom(root: BeDomNode) -> text:
         var body_html = self.current_body_html
@@ -1708,20 +2811,320 @@ impl BrowserSession:
         ):
             self._append_warning("DOM identity publication failed")
 
+    me _publish_nonstructural_candidate(
+        next_dom: BeDomNode, affected_routes: [DomNodeRoute],
+        skip_text_content: bool = false,
+        pre_snaps: [_BsrPreNodeSnapshot] = []
+    ) -> Result<bool, text>:
+        val index = match self.current_dom_identity_index():
+            Some(current): current
+            None: return Err("invalid_document")
+        if affected_routes.len() == 0:
+            return self._publish_runtime_body_candidate(next_dom, false)
+        var next_script = self.simple_script_executor
+        if not next_script.install_document_state(
+            next_dom, index, self.dom_generation
+        ):
+            return Err("invalid_document")
+        val spliced_body_html = if pre_snaps.len() > 0:
+            _bsr_incremental_body_html(
+                next_dom, index, self.current_body_html, pre_snaps
+            )
+        else:
+            None
+        val next_body_html = match spliced_body_html:
+            Some(cached_body): cached_body
+            None: self._body_html_for_dom(next_dom)
+        var next_runtime_state = self.runtime_state
+        if val Some(init_state) = self.runtime_state:
+            var state = init_state
+            var runtime = state.runtime
+            val body_text = if skip_text_content:
+                match runtime.interpreter.host_body_text_content_value:
+                    JsValue.String(cached): cached
+                    _: html_to_text(next_body_html)
+            else:
+                html_to_text(next_body_html)
+            runtime.set_host_property(
+                state.body_id, "innerHTML",
+                JsValue.String(v: next_body_html)
+            )
+            runtime.set_host_property(
+                state.body_id, "textContent",
+                JsValue.String(v: body_text)
+            )
+            var interpreter = runtime.interpreter
+            interpreter.host_body_inner_html_value = JsValue.String(
+                v: next_body_html
+            )
+            interpreter.host_body_text_content_value = JsValue.String(
+                v: body_text
+            )
+            interpreter.host_body_inner_html_dirty = false
+            interpreter.host_body_text_content_dirty = false
+            runtime.interpreter = interpreter
+            state.runtime = runtime
+            var seen: Dict<text, bool> = {}
+            var fallback_needed = false
+            for r in affected_routes:
+                val key = _browser_dom_route_key(r)
+                if not (seen.get(key) ?? false):
+                    seen[key] = true
+                    if val Some(node) = be_dom_node_for_route(next_dom, index, r):
+                        val pre_ih: text? = if node.tag_name == "body":
+                            Some(next_body_html)
+                        elif node.tag_name == "html":
+                            Some(_bsr_serialize_html_with_body(node, next_body_html))
+                        else:
+                            None
+                        val refreshed = _bsr_refresh_single_runtime_element(
+                            state, node, r, pre_ih, skip_text_content
+                        )
+                        state = refreshed.0
+                        if not refreshed.1:
+                            fallback_needed = true
+                            break
+            if fallback_needed:
+                return self._publish_runtime_body_candidate(next_dom, false)
+            next_runtime_state = Some(state)
+        self.current_dom = next_dom
+        self.dom_revision = self.dom_revision + 1
+        self.simple_script_executor = next_script
+        self.runtime_state = next_runtime_state
+        self.current_body_html = next_body_html
+        self._mark_css_animation_reconcile(false)
+        Ok(true)
+
+    me _publish_nonstructural_runtime_sync(
+        next_dom: BeDomNode, mut state: BrowserRuntimeState,
+        candidate_body_html: text, changed_routes: [DomNodeRoute] = []
+    ) -> Result<bool, text>:
+        val index = match self.current_dom_identity_index():
+            Some(current): current
+            None: return Err("invalid_document")
+        if index.generation.value != self.dom_generation.value:
+            return Err("invalid_document")
+        val root_route = DomNodeRoute(
+            generation: self.dom_generation, node_id: next_dom.node_id
+        )
+        if not index.contains_route(root_route):
+            return Err("invalid_document")
+        val state_gen_matches = match state.dom_generation:
+            Some(g): g.value == self.dom_generation.value
+            None: false
+        if not state_gen_matches or state.dom_element_list_id < 0:
+            return self.publish_dom_snapshot(next_dom, false, Some(state))
+        var next_script = self.simple_script_executor
+        if not next_script.install_document_state(
+            next_dom, index, self.dom_generation
+        ):
+            return Err("invalid_document")
+        var fallback_needed = false
+        var seen: Dict<text, bool> = {}
+        for r in changed_routes:
+            if fallback_needed:
+                break
+            for anc_route in index.event_path_for_route(r):
+                val key = _browser_dom_route_key(anc_route)
+                if not (seen.get(key) ?? false):
+                    seen[key] = true
+                    if val Some(node) = be_dom_node_for_route(next_dom, index, anc_route):
+                        val pre_ih: text? = if node.tag_name == "body":
+                            Some(candidate_body_html)
+                        elif node.tag_name == "html":
+                            Some(_bsr_serialize_html_with_body(node, candidate_body_html))
+                        else:
+                            None
+                        val refreshed = _bsr_refresh_single_runtime_element(
+                            state, node, anc_route, pre_ih, false
+                        )
+                        state = refreshed.0
+                        if not refreshed.1:
+                            fallback_needed = true
+                            break
+        if not fallback_needed:
+            val bodies = be_dom_find_by_tag_indexed(next_dom, index, "body")
+            if bodies.len() > 0:
+                val body_node = bodies[0]
+                val body_route = DomNodeRoute(
+                    generation: self.dom_generation, node_id: body_node.node_id
+                )
+                val body_key = _browser_dom_route_key(body_route)
+                if not (seen.get(body_key) ?? false):
+                    seen[body_key] = true
+                    val refreshed_body = _bsr_refresh_single_runtime_element(
+                        state, body_node, body_route, Some(candidate_body_html), false
+                    )
+                    state = refreshed_body.0
+                    if not refreshed_body.1:
+                        fallback_needed = true
+        if not fallback_needed:
+            val htmls = be_dom_find_by_tag_indexed(next_dom, index, "html")
+            if htmls.len() > 0:
+                val html_node = htmls[0]
+                val html_route = DomNodeRoute(
+                    generation: self.dom_generation, node_id: html_node.node_id
+                )
+                val html_key = _browser_dom_route_key(html_route)
+                if not (seen.get(html_key) ?? false):
+                    seen[html_key] = true
+                    val pre_html = _bsr_serialize_html_with_body(
+                        html_node, candidate_body_html
+                    )
+                    val refreshed_html = _bsr_refresh_single_runtime_element(
+                        state, html_node, html_route, Some(pre_html), false
+                    )
+                    state = refreshed_html.0
+                    if not refreshed_html.1:
+                        fallback_needed = true
+        if fallback_needed:
+            return self.publish_dom_snapshot(next_dom, false, Some(state))
+        self.current_dom = next_dom
+        self.dom_revision = self.dom_revision + 1
+        self.dom_identity_index = Some(index)
+        self.simple_script_executor = next_script
+        self.runtime_state = Some(state)
+        Ok(true)
+
+    me _collect_affected_routes_with_focus(
+        index: DomIdentityIndex, route: DomNodeRoute, action: text,
+        default_action: bool, allow_focus: bool,
+        focused_opt: DomNodeRoute?
+    ) -> [DomNodeRoute]:
+        var affected: [DomNodeRoute] = []
+        for r in index.event_path_for_route(route):
+            affected.push(r)
+        if default_action and allow_focus:
+            if val Some(focused) = focused_opt:
+                if not _browser_session_same_route(focused, route):
+                    for r in index.event_path_for_route(focused):
+                        affected.push(r)
+        if action == "input-radio-select":
+            if val Some(group) = index.radio_group_for_route(route):
+                for member in index.radio_members(group):
+                    for r in index.event_path_for_route(member):
+                        affected.push(r)
+        affected
+
+    me _collect_affected_routes(
+        index: DomIdentityIndex, route: DomNodeRoute, action: text,
+        default_action: bool, allow_focus: bool
+    ) -> [DomNodeRoute]:
+        val focused_opt = if default_action and allow_focus:
+            self._fast_focused_route(index)
+        else:
+            None
+        self._collect_affected_routes_with_focus(
+            index, route, action, default_action, allow_focus, focused_opt
+        )
+
     me _publish_dom_action(
         index: DomIdentityIndex, route: DomNodeRoute, action: text,
         default_action: bool, allow_focus: bool
     ) -> Result<bool, text>:
         val structural = _browser_session_dom_action_replaces_document(action)
+        if not structural:
+            val focused_opt = if (
+                (default_action and (action == "button-activate" or action == "focus-element")) or
+                (default_action and allow_focus) or
+                (allow_focus and (
+                    action == "focus-element" or action == "button-activate" or
+                    action == "input-checkbox-toggle" or action == "input-radio-select"
+                ))
+            ):
+                self._fast_focused_route(index)
+            else:
+                None
+            if default_action and (action == "button-activate" or action == "focus-element"):
+                if val Some(target_before) = be_dom_node_for_route(self.current_dom, index, route):
+                    val already_activated = (
+                        action == "focus-element" or
+                        be_dom_get_attr(target_before, "data-activated") == "true"
+                    )
+                    if already_activated and be_dom_has_attr(target_before, "data-focused"):
+                        if val Some(focused) = focused_opt:
+                            if _browser_session_same_route(focused, route):
+                                return Ok(false)
+            val affected = self._collect_affected_routes_with_focus(
+                index, route, action, default_action, allow_focus, focused_opt
+            )
+            var changed_leaves: [DomNodeRoute] = []
+            if val Some(prev_f) = focused_opt:
+                if default_action and allow_focus and not _browser_session_same_route(prev_f, route):
+                    changed_leaves.push(prev_f)
+            if action == "input-radio-select":
+                if val Some(group) = index.radio_group_for_route(route):
+                    for member in index.radio_members(group):
+                        changed_leaves.push(member)
+            var has_ancestor_owner = false
+            for p_route in index.event_path_for_route(route):
+                if not _browser_session_same_route(p_route, route):
+                    if val Some(pn) = be_dom_node_for_route(self.current_dom, index, p_route):
+                        val pt = pn.tag_name
+                        if (pt == "a" or pt == "button" or pt == "input" or
+                            pt == "select" or pt == "textarea" or pt == "summary"):
+                            has_ancestor_owner = true
+                            break
+            if not has_ancestor_owner:
+                changed_leaves.push(route)
+            val pre_snaps = _bsr_capture_pre_snapshots(
+                self.current_dom, index, changed_leaves
+            )
+            val use_direct_focus = (
+                allow_focus and not has_ancestor_owner and (
+                    action == "focus-element" or action == "button-activate" or
+                    action == "input-checkbox-toggle" or action == "input-radio-select"
+                )
+            )
+            val candidate = if use_direct_focus:
+                var next_cand = self.current_dom
+                if val Some(prev_focus) = focused_opt:
+                    if not _browser_session_same_route(prev_focus, route):
+                        next_cand = script_host_apply_action_to_route(
+                            next_cand, index, prev_focus,
+                            "remove-attr:data-focused", false, false
+                        )
+                val same_focus = match focused_opt:
+                    Some(prev_focus): _browser_session_same_route(prev_focus, route)
+                    None: false
+                if not same_focus:
+                    next_cand = script_host_apply_action_to_route(
+                        next_cand, index, route,
+                        "set-attr:data-focused=true", false, false
+                    )
+                if action != "focus-element":
+                    next_cand = script_host_apply_action_to_route(
+                        next_cand, index, route, action, default_action, false
+                    )
+                next_cand
+            else:
+                script_host_apply_action_to_route(
+                    self.current_dom, index, route, action,
+                    default_action, allow_focus
+                )
+            val skip_text = (
+                action == "button-activate" or
+                action == "focus-element" or
+                action == "input-checkbox-toggle" or
+                action == "input-radio-select" or
+                action == "details-toggle" or
+                action.starts_with("set-attr:") or
+                action.starts_with("remove-attr:") or
+                action.starts_with("add-class:") or
+                action.starts_with("remove-class:") or
+                action.starts_with("toggle-class:")
+            )
+            return self._publish_nonstructural_candidate(
+                candidate, affected, skip_text, pre_snaps
+            )
         var candidate = script_host_apply_action_to_route(
             self.current_dom, index, route, action,
             default_action, allow_focus
         )
-        if structural:
-            candidate = _browser_session_repair_candidate_ids(
-                self.current_dom, candidate
-            )
-        self._publish_runtime_body_candidate(candidate, structural)
+        candidate = _browser_session_repair_candidate_ids(
+            self.current_dom, candidate
+        )
+        self._publish_runtime_body_candidate(candidate, true)
 
     me apply_dom_presentation_attributes(
         updates: [BrowserDomPresentationAttribute]
@@ -1743,14 +3146,17 @@ impl BrowserSession:
                 if (value != "true" and value != "false" and value != "0" and
                     value != "-1" and value != "hidden"):
                     return Err("invalid-presentation-attribute-value")
+        var affected: [DomNodeRoute] = []
         var candidate = self.current_dom
         for update in updates:
+            for r in index.event_path_for_route(update.route):
+                affected.push(r)
             val action = match update.value:
                 Some(value): "set-attr:" + update.name + "=" + value
                 nil: "remove-attr:" + update.name
             candidate = script_host_apply_action_to_route(
                 candidate, index, update.route, action, false, false)
-        self._publish_runtime_body_candidate(candidate, false)
+        self._publish_nonstructural_candidate(candidate, affected, true)
 
     me _rollback_checkable_preactivation(
         route: DomNodeRoute, checked_before: bool,
@@ -1761,16 +3167,26 @@ impl BrowserSession:
             "set-attr:checked=checked"
         else:
             "remove-attr:checked"
+        var affected = index.event_path_for_route(route)
+        var rollback_leaves: [DomNodeRoute] = [route]
+        if val Some(previous_radio) = checked_radio_before:
+            if not _browser_session_same_route(previous_radio, route):
+                rollback_leaves.push(previous_radio)
+        val pre_rollback = _bsr_capture_pre_snapshots(
+            self.current_dom, index, rollback_leaves
+        )
         var rollback_dom = script_host_apply_action_to_route(
             self.current_dom, index, route, restore_action, false, false
         )
         if val Some(previous_radio) = checked_radio_before:
             if not _browser_session_same_route(previous_radio, route):
+                for r in index.event_path_for_route(previous_radio):
+                    affected.push(r)
                 rollback_dom = script_host_apply_action_to_route(
                     rollback_dom, index, previous_radio,
                     "set-attr:checked=checked", false, false
                 )
-        self._publish_runtime_body_candidate(rollback_dom, false)
+        self._publish_nonstructural_candidate(rollback_dom, affected, true, pre_rollback)
 
     me _append_dynamic_image_warning(
         load: BrowserLoadState?, warning: text
@@ -1785,21 +3201,92 @@ impl BrowserSession:
     ):
         if source.render_node_id < 0:
             return
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _set_node_image_render_key(
             self.current_dom, source.render_node_id,
             source.render_node_kind, source.resolved_url,
-            render_resource_key, self.document_url
+            render_resource_key, self.document_url,
+            source.render_resource_key
         )
 
+    # A `style` write drops the node's hidden render style, so its bindings
+    # are re-applied from the authored style: an admitted image keeps its
+    # render key and an unadmitted one its blocked paint, instead of the
+    # node falling back to its authored (never-resolving) URL.
+    me _reapply_cleared_background_bindings():
+        val cleared = _nodes_missing_render_style(self.current_dom, 0, [])
+        if cleared.len() == 0:
+            return
+        for source in self.admitted_image_sources:
+            if source.render_node_id < 0 or source.render_node_kind != "background":
+                continue
+            var hit = false
+            for node_id in cleared:
+                if node_id == source.render_node_id:
+                    hit = true
+            if not hit:
+                continue
+            val key = if source.load_state == BROWSER_IMAGE_ADMITTED:
+                source.render_resource_key
+            elif source.load_state == BROWSER_IMAGE_FAILED:
+                "simple-blocked-image:load-error"
+            elif source.load_state == BROWSER_IMAGE_LIMIT:
+                "simple-blocked-image:resource-limit"
+            else:
+                "simple-blocked-image:" + self._issue_image_key_id()
+            self._record_node_image_render_key(
+                source.with_binding(source.load_state, ""), key
+            )
+
+    # Retire a blocked, limit or failed inline-background binding once its
+    # node no longer carries that URL (node removed, URL changed or cleared),
+    # so the next discovery of the URL issues a fresh request. Until then the
+    # binding keeps the node's blocked / load-error paint and suppresses a
+    # retry storm. Stylesheet bindings (`render_node_id < 0`) are positional
+    # (`bind_render_stylesheet_image_urls`) and `src`/`poster` bindings are
+    # not rediscovered here, so both are left alone.
+    me _retire_stale_unadmitted_image_bindings():
+        var candidates = 0
+        for source in self.admitted_image_sources:
+            if _image_binding_retirable(source):
+                candidates = candidates + 1
+        if candidates == 0:
+            return
+        val live = _collect_inline_background_bindings(
+            self.current_dom, self.document_url, 0, []
+        )
+        var retained: [BrowserImageSource] = []
+        for source in self.admitted_image_sources:
+            var keep = not _image_binding_retirable(source)
+            if not keep:
+                val binding = _inline_background_binding_key(
+                    source.render_node_id, source.resolved_url
+                )
+                for current in live:
+                    if current == binding:
+                        keep = true
+            if keep:
+                retained.push(source)
+        self.admitted_image_sources = retained
+
     me _reconcile_dynamic_image_sources(load: BrowserLoadState?):
+        self._retire_stale_unadmitted_image_bindings()
+        self._reapply_cleared_background_bindings()
         val admitted_count = self.admitted_image_sources.len()
         var known_sources: [BrowserImageSource] = []
+        var claims: [text] = []
         for source in self.admitted_image_sources:
             known_sources.push(source)
+            if source.render_node_id < 0:
+                claims.push(source.resolved_url)
         var discovered = BrowserLoadState.create(
             self.document_url, "", "GET", "", "", -1, false, [], [],
             known_sources
         )
+        # Stylesheet `url()`s already bound keep their bindings (and their
+        # source-position CSP decision); only occurrences beyond them, e.g.
+        # a `<style>` a script inserted, are bound under the final policy.
+        discovered.stylesheet_claims = claims
         _queue_inline_style_background_images(
             self.current_dom, discovered, self.document_url, 0,
             self.content_security_policy
@@ -1985,6 +3472,120 @@ impl BrowserSession:
         )?
         Ok(true)
 
+    # @allow(primitive_api)
+    me dispatch_dom_select_index(
+        route: DomNodeRoute, selected_idx: i64
+    ) -> Result<bool, text>:
+        """Select option at `selected_idx` on a <select> route and dispatch input/change."""
+        val index = self._live_dom_index_for_route(route)?
+        val target = match be_dom_node_for_route(self.current_dom, index, route):
+            Some(node): node
+            None: return Err("stale_target")
+        if target.tag_name != "select":
+            return Err("DOM target is not a <select> element")
+        var opt_i: i64 = 0
+        var chosen_val = ""
+        var new_children: [BeDomNode] = []
+        var found = false
+        for c in target.children:
+            var child = c
+            if child.tag_name == "option":
+                if opt_i == selected_idx and not be_dom_has_attr(child, "disabled"):
+                    child.set_attr("selected", "selected")
+                    chosen_val = if be_dom_has_attr(child, "value"): be_dom_get_attr(child, "value") else: be_dom_get_text_content(child)
+                    found = true
+                else:
+                    child.remove_attr("selected")
+                opt_i = opt_i + 1
+            new_children.push(child)
+        if not found:
+            return Ok(false)
+        var next_target = target
+        next_target.children = new_children
+        next_target.set_attr("value", chosen_val)
+        val path = be_dom_path_for_route(self.current_dom, index, route)
+        if path.len() == 0:
+            return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
+        self.current_dom = _browser_session_replace_dom_path(path, next_target)
+        self._sync_runtime_body_from_dom()
+        val _ = self.dispatch_dom_event_route(route, "input", true, false)?
+        val _ = self.dispatch_dom_event_route(route, "change", true, false)?
+        Ok(true)
+
+    # @allow(primitive_api)
+    me dispatch_dom_wheel_at(
+        route: DomNodeRoute, client_x: i32, client_y: i32,
+        delta_x: i32, delta_y: i32, max_scroll_top: i32 = -1
+    ) -> Result<i32, text>:
+        """Dispatch wheel at (client_x, client_y), clamp scrollTop to [0, max], and fire scroll."""
+        self.wheel_delta_x = delta_x.to_f64()
+        self.wheel_delta_y = delta_y.to_f64()
+        self.pending_wheel_delta_x = self.wheel_delta_x
+        self.pending_wheel_delta_y = self.wheel_delta_y
+        self.pending_wheel_delta_mode = 0
+        val wheel_res = self.dispatch_dom_event_route_with_pointer(
+            route, "wheel", true, true,
+            client_x, client_y, client_x, client_y,
+            client_x, client_y, client_x, client_y, 0, 0, false
+        )
+        self.wheel_delta_x = 0.0
+        self.wheel_delta_y = 0.0
+        self.pending_wheel_delta_x = 0.0
+        self.pending_wheel_delta_y = 0.0
+        self.pending_wheel_delta_mode = 0
+        val dispatched = wheel_res?
+        val index = self._live_dom_index_for_route(route)?
+        var target = match be_dom_node_for_route(self.current_dom, index, route):
+            Some(node): node
+            None: return Err("stale_target")
+        val cur_top = (be_dom_get_attr(target, "data-scroll-top").trim().parse_i64() ?? 0).to_i32()
+        if dispatched.event.default_prevented:
+            return Ok(cur_top)
+        var next_top = cur_top + delta_y
+        if next_top < 0:
+            next_top = 0
+        var bound = max_scroll_top
+        if bound < 0:
+            val sh = (be_dom_get_attr(target, "data-scroll-height").trim().parse_i64() ?? -1).to_i32()
+            val ch = (be_dom_get_attr(target, "data-client-height").trim().parse_i64() ?? -1).to_i32()
+            if sh >= 0 and ch >= 0:
+                bound = if sh > ch: sh - ch else: 0
+        if bound >= 0 and next_top > bound:
+            next_top = bound
+        target.set_attr("data-scroll-top", "{next_top}")
+        val target_id = be_dom_get_attr(target, "id")
+        if target_id != "":
+            self._set_element_scroll_top_by_id(target_id, next_top)
+        val path = be_dom_path_for_route(self.current_dom, index, route)
+        if path.len() == 0:
+            return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
+        self.current_dom = _browser_session_replace_dom_path(path, target)
+        self._sync_runtime_body_from_dom()
+        val _ = self.dispatch_dom_event_route(route, "scroll", false, false)?
+        Ok(next_top)
+
+    # reason: matches pointer event dispatch scalar parameters plus float wheel deltas
+    # @allow(primitive_api)
+    me dispatch_dom_wheel_event_at(
+        route: DomNodeRoute, client_x: i32, client_y: i32,
+        offset_x: i32, offset_y: i32, delta_x: f64, delta_y: f64
+    ) -> Result<BeDomRouteEventDispatch, text>:
+        """Dispatch a wheel event with explicit client/offset coordinates and wheel deltas."""
+        self.pending_wheel_delta_x = delta_x
+        self.pending_wheel_delta_y = delta_y
+        self.pending_wheel_delta_mode = 0
+        val res = self.dispatch_dom_event_route_with_pointer(
+            route, "wheel", true, true,
+            client_x, client_y, client_x, client_y,
+            client_x, client_y, offset_x, offset_y, 0, 0, false
+        )
+        self.pending_wheel_delta_x = 0.0
+        self.pending_wheel_delta_y = 0.0
+        self.pending_wheel_delta_mode = 0
+        res
+
     me dispatch_dom_context_menu_at(
         route: DomNodeRoute, client_x: i32, client_y: i32,
         offset_x: i32, offset_y: i32
@@ -1995,6 +3596,91 @@ impl BrowserSession:
             client_x, client_y, client_x, client_y,
             client_x, client_y, offset_x, offset_y, 2, 2, true
         )
+
+    me dispatch_dom_hover_route(
+        route: DomNodeRoute, client_x: i32, client_y: i32,
+        offset_x: i32, offset_y: i32
+    ) -> Result<bool, text>:
+        """Dispatch pointerover/mouseover/mouseenter hover events on route."""
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            route, "pointerover", true, true,
+            client_x, client_y, client_x, client_y,
+            client_x, client_y, offset_x, offset_y, 0, 0, false
+        )?
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            route, "mouseover", true, true,
+            client_x, client_y, client_x, client_y,
+            client_x, client_y, offset_x, offset_y, 0, 0, false
+        )?
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            route, "mouseenter", false, false,
+            client_x, client_y, client_x, client_y,
+            client_x, client_y, offset_x, offset_y, 0, 0, false
+        )?
+        Ok(true)
+
+    me dispatch_dom_drag_and_drop_route(
+        source_route: DomNodeRoute, target_route: DomNodeRoute,
+        source_x: i32, source_y: i32, target_x: i32, target_y: i32
+    ) -> Result<bool, text>:
+        """Dispatch HTML5 dragstart -> dragenter -> dragover -> drop -> dragend carrying DataTransfer."""
+        self.drag_data_transfer_keys = []
+        self.drag_data_transfer_vals = []
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            source_route, "mousedown", true, true,
+            source_x, source_y, source_x, source_y,
+            source_x, source_y, 12, 12, 0, 1, true
+        )?
+        val drag_start = self.dispatch_dom_event_route_with_pointer(
+            source_route, "dragstart", true, true,
+            source_x, source_y, source_x, source_y,
+            source_x, source_y, 12, 12, 0, 1, false
+        )?
+        if drag_start.event.default_prevented:
+            return Ok(false)
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            target_route, "dragenter", true, true,
+            target_x, target_y, target_x, target_y,
+            target_x, target_y, 16, 16, 0, 1, false
+        )?
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            target_route, "dragover", true, true,
+            target_x, target_y, target_x, target_y,
+            target_x, target_y, 16, 16, 0, 1, false
+        )?
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            target_route, "drop", true, true,
+            target_x, target_y, target_x, target_y,
+            target_x, target_y, 16, 16, 0, 0, false
+        )?
+        val _ = self.dispatch_dom_event_route_with_pointer(
+            source_route, "dragend", true, false,
+            target_x, target_y, target_x, target_y,
+            target_x, target_y, 16, 16, 0, 0, false
+        )?
+        Ok(true)
+
+    me console_logs() -> [text]:
+        """Return captured console.log/warn/error entries from both SimpleScript and JS."""
+        var out: [text] = []
+        for l in self.simple_script_executor.dom_vm.logs:
+            out.push(l)
+        if val Some(state) = self.runtime_state:
+            var rt = state.runtime
+            val res = rt.eval("typeof window !== 'undefined' && window.__simple_console_logs ? window.__simple_console_logs.join('\\n') : ''")
+            match res:
+                Ok(v):
+                    match v:
+                        JsValue.String(s):
+                            if s != "":
+                                for line in s.split("\n"):
+                                    if line != "":
+                                        out.push(line)
+                        _:
+                            pass_dn
+                _:
+                    pass_dn
+        out
 
     me _dispatch_dom_input_event_route(
         route: DomNodeRoute, event_type: text, bubbles: bool,
@@ -2048,6 +3734,7 @@ impl BrowserSession:
             self.dom_dispatch_budget_remaining = (
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
+            self.last_dispatch_ran_js = false
         self.dom_dispatch_depth = self.dom_dispatch_depth + 1
         val result = self._dispatch_dom_event_route_with_payload_inner(
             route, event_type, bubbles, cancelable, key, code, shift_key,
@@ -2058,7 +3745,8 @@ impl BrowserSession:
         self.dom_dispatch_depth = self.dom_dispatch_depth - 1
         if outermost:
             self.dom_dispatch_budget_remaining = 0
-            self._reclaim_unreachable_event_objects()
+            if self.last_dispatch_ran_js:
+                self._reclaim_unreachable_event_objects()
         result
 
     me _reclaim_unreachable_event_objects():
@@ -2105,9 +3793,7 @@ impl BrowserSession:
             # before changing checked state.
             self._consume_dom_dispatch_budget(3)?
             if allow_focus_default:
-                if val Some(focused) = be_dom_focused_route(
-                    self.current_dom, index
-                ):
+                if val Some(focused) = self._fast_focused_route(index):
                     if not _browser_session_same_route(focused, route):
                         val _ = self._blur_dom_focus_route(focused)?
                         index = self._live_dom_index_for_route(route)?
@@ -2134,9 +3820,7 @@ impl BrowserSession:
                 nil: return Err("stale_target")
             if not be_dom_has_attr(target, "disabled"):
                 var should_focus = true
-                if val Some(focused) = be_dom_focused_route(
-                    self.current_dom, index
-                ):
+                if val Some(focused) = self._fast_focused_route(index):
                     if _browser_session_same_route(focused, route):
                         should_focus = false
                     else:
@@ -2174,124 +3858,213 @@ impl BrowserSession:
             )
         var callable_executor_used = false
         var dispatch_budget_exhausted = false
-        var dispatch = if input_type != "":
-            be_dom_dispatch_input_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, input_data, input_type, is_composing,
-                inline_allowed, _browser_session_default_listener_control
-            )
-        elif key == "" and code == "":
-            be_dom_dispatch_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, inline_allowed,
-                _browser_session_default_listener_control
-            )
-        else:
-            be_dom_dispatch_keyboard_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, key, code, shift_key, inline_allowed,
-                _browser_session_default_listener_control
-            )
-        dispatch.event = _browser_session_apply_pointer_payload(
-            dispatch.event, has_pointer_payload,
-            client_x, client_y, screen_x, screen_y, button, buttons
+        var ran_js_executor = false
+        var dispatch = BeDomRouteEventDispatch(
+            event: BeDomEvent.create(event_type, "", bubbles, cancelable),
+            target_route: route,
+            related_target_route: None,
+            actions: [],
+            phases: [],
+            current_targets: [],
+            default_action: "",
+            default_action_allowed: true
         )
         if val Some(state) = self.runtime_state:
             val _ = state.drain_dom_callable_listener_ops()
-            val callable_root = _browser_session_callable_dispatch_root(
-                self.current_dom, dispatch_path, state,
-                normalized_event_type
-            )
-            val target_object_id = _browser_session_object_id_for_node(
-                state, dispatch_path[dispatch_path.len() - 1]
-            )
-            var dispatch_active: [bool] = []
-            for listener in state.dom_callable_listeners:
-                dispatch_active.push(listener.event_type != "")
-            var executor = BrowserDomEventExecutor(
-                runtime: state.runtime,
-                listeners: state.dom_callable_listeners,
-                dispatch_active: dispatch_active,
-                document_route: state.document_route,
-                routes: state.dom_routes,
-                element_ids: state.dom_element_ids,
-                route_index_by_object_id:
-                    state.dom_route_index_by_object_id,
-                element_index_by_route: state.dom_element_index_by_route,
-                listener_indices_by_target_event:
-                    state.dom_listener_indices_by_target_event,
-                window_id: state.window_id,
-                document_id: state.document_id,
-                target_object_id: target_object_id,
-                event_object_id: -1,
-                event_prevent_default_fn_id:
-                    state.event_prevent_default_fn_id,
-                event_stop_propagation_fn_id:
-                    state.event_stop_propagation_fn_id,
-                event_stop_immediate_propagation_fn_id:
-                    state.event_stop_immediate_propagation_fn_id,
-                budget_remaining: self.dom_dispatch_budget_remaining,
-                document_replacement_requested: false,
-                has_pointer_payload: has_pointer_payload,
-                client_x: client_x,
-                client_y: client_y,
-                page_x: page_x,
-                page_y: page_y,
-                screen_x: screen_x,
-                screen_y: screen_y,
-                offset_x: offset_x,
-                offset_y: offset_y,
-                button: button,
-                buttons: buttons,
-                error: ""
-            )
+            self.runtime_state = Some(state)
+            if state.has_event_type_listener(normalized_event_type) or (inline_action != "" and inline_allowed):
+                ran_js_executor = true
+                val callable_root = _browser_session_callable_dispatch_root(
+                    self.current_dom, dispatch_path, state,
+                    normalized_event_type
+                )
+                val target_object_id = _browser_session_object_id_for_node(
+                    state, dispatch_path[dispatch_path.len() - 1]
+                )
+                var dispatch_active: [bool] = []
+                for listener in state.dom_callable_listeners:
+                    dispatch_active.push(listener.event_type != "")
+                var executor = BrowserDomEventExecutor(
+                    runtime: state.runtime,
+                    listeners: state.dom_callable_listeners,
+                    dispatch_active: dispatch_active,
+                    document_route: state.document_route,
+                    routes: state.dom_routes,
+                    element_ids: state.dom_element_ids,
+                    route_index_by_object_id:
+                        state.dom_route_index_by_object_id,
+                    element_index_by_route: state.dom_element_index_by_route,
+                    listener_indices_by_target_event:
+                        state.dom_listener_indices_by_target_event,
+                    window_id: state.window_id,
+                    document_id: state.document_id,
+                    target_object_id: target_object_id,
+                    event_object_id: -1,
+                    event_prevent_default_fn_id:
+                        state.event_prevent_default_fn_id,
+                    event_stop_propagation_fn_id:
+                        state.event_stop_propagation_fn_id,
+                    event_stop_immediate_propagation_fn_id:
+                        state.event_stop_immediate_propagation_fn_id,
+                    dt_set_data_fn_id: state.dt_set_data_fn_id,
+                    dt_get_data_fn_id: state.dt_get_data_fn_id,
+                    dt_clear_data_fn_id: state.dt_clear_data_fn_id,
+                    budget_remaining: self.dom_dispatch_budget_remaining,
+                    document_replacement_requested: false,
+                    has_pointer_payload: has_pointer_payload,
+                    client_x: client_x,
+                    client_y: client_y,
+                    page_x: page_x,
+                    page_y: page_y,
+                    screen_x: screen_x,
+                    screen_y: screen_y,
+                    offset_x: offset_x,
+                    offset_y: offset_y,
+                    button: button,
+                    buttons: buttons,
+                    delta_x: self.pending_wheel_delta_x,
+                    delta_y: self.pending_wheel_delta_y,
+                    delta_mode: self.pending_wheel_delta_mode,
+                    data_transfer_keys: self.drag_data_transfer_keys,
+                    data_transfer_vals: self.drag_data_transfer_vals,
+                    data_transfer_map_id: -1,
+                    wheel_delta_x: self.wheel_delta_x,
+                    wheel_delta_y: self.wheel_delta_y,
+                    error: ""
+                )
+                dispatch = if input_type != "":
+                    be_dom_dispatch_input_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, input_data, input_type, is_composing,
+                        inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                elif key == "" and code == "":
+                    be_dom_dispatch_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                else:
+                    be_dom_dispatch_keyboard_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, key, code, shift_key, inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                dispatch.event = _browser_session_apply_pointer_payload(
+                    dispatch.event, has_pointer_payload,
+                    client_x, client_y, screen_x, screen_y, button, buttons
+                )
+                executor.finish_event()
+                self.drag_data_transfer_keys = executor.data_transfer_keys
+                self.drag_data_transfer_vals = executor.data_transfer_vals
+                state.runtime = executor.runtime
+                state.dom_callable_listeners = executor.listeners
+                state.dom_listener_indices_by_target_event = (
+                    executor.listener_indices_by_target_event
+                )
+                state.rebuild_listener_buckets()
+                self.runtime_state = Some(state)
+                self.dom_dispatch_budget_remaining = executor.budget_remaining
+                callable_executor_used = true
+                self.last_dispatch_ran_js = true
+                if executor.error != "":
+                    self._append_warning(
+                        "DOM event listener failed: {executor.error}"
+                    )
+                    dispatch_budget_exhausted = (
+                        executor.error == "DOM event dispatch budget exceeded"
+                    )
+                self._flush_runtime_side_effects_and_pump_history()?
+                if self.dom_generation.value != dispatch_generation.value:
+                    return Ok(dispatch)
+        if not ran_js_executor:
             dispatch = if input_type != "":
                 be_dom_dispatch_input_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, input_data, input_type, is_composing,
-                    inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    inline_allowed, _browser_session_default_listener_control
                 )
             elif key == "" and code == "":
                 be_dom_dispatch_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    _browser_session_default_listener_control
                 )
             else:
                 be_dom_dispatch_keyboard_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, key, code, shift_key, inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    _browser_session_default_listener_control
                 )
             dispatch.event = _browser_session_apply_pointer_payload(
                 dispatch.event, has_pointer_payload,
                 client_x, client_y, screen_x, screen_y, button, buttons
             )
-            executor.finish_event()
-            state.runtime = executor.runtime
-            state.dom_callable_listeners = executor.listeners
-            state.dom_listener_indices_by_target_event = (
-                executor.listener_indices_by_target_event
+
+        var has_ss_listener = false
+        for s_lst in self.simple_script_executor.dom_vm.listeners:
+            if s_lst.event_type == normalized_event_type:
+                has_ss_listener = true
+                break
+        if has_ss_listener:
+            var path_ids: [i64] = []
+            for pnode in dispatch_path:
+                path_ids.push(pnode.node_id)
+            var vm = self.simple_script_executor.dom_vm
+            # Document-wide setup only when current_dom changed since the VM
+            # last saw it (design §2.1 "SS event setup").
+            if self.ss_vm_dom_revision != self.dom_revision:
+                vm.install_document(self.current_dom, false)
+                self.ss_vm_dom_revision = self.dom_revision
+            vm.data_transfer_keys = self.drag_data_transfer_keys
+            vm.data_transfer_vals = self.drag_data_transfer_vals
+            vm.current_delta_x = if self.pending_wheel_delta_x != 0.0: self.pending_wheel_delta_x else: self.wheel_delta_x
+            vm.current_delta_y = if self.pending_wheel_delta_y != 0.0: self.pending_wheel_delta_y else: self.wheel_delta_y
+            vm.current_delta_mode = self.pending_wheel_delta_mode.to_i64()
+            val vm_ev_res = vm.dispatch_event(
+                normalized_event_type,
+                target.node_id,
+                path_ids,
+                bubbles,
+                if has_pointer_payload: client_x else: dispatch.event.client_x,
+                if has_pointer_payload: client_y else: dispatch.event.client_y,
+                if has_pointer_payload: offset_x else: 0,
+                if has_pointer_payload: offset_y else: 0,
+                key,
+                code,
+                input_data ?? "",
+                dispatch.event.default_prevented,
+                dispatch.event.propagation_stopped
             )
-            state.rebuild_listener_buckets()
-            self.runtime_state = Some(state)
-            self.dom_dispatch_budget_remaining = executor.budget_remaining
-            callable_executor_used = true
-            if executor.error != "":
-                self._append_warning(
-                    "DOM event listener failed: {executor.error}"
-                )
-                dispatch_budget_exhausted = (
-                    executor.error == "DOM event dispatch budget exceeded"
-                )
-            self._flush_runtime_side_effects_and_pump_history()?
+            if vm_ev_res.0:
+                dispatch.event.prevent_default()
+                dispatch.default_action_allowed = false
+            if vm_ev_res.1:
+                dispatch.event.stop_propagation()
+            self.drag_data_transfer_keys = vm.data_transfer_keys
+            self.drag_data_transfer_vals = vm.data_transfer_vals
+            if vm.title_dirty:
+                self.current_title = vm.title
+                vm.title_dirty = false
+            if vm.dom_dirty:
+                val next_vm_dom = vm.dom
+                val vm_structural = vm.structural_dirty
+                vm.dom_dirty = false
+                vm.structural_dirty = false
+                self.simple_script_executor.dom_vm = vm
+                if self._publish_runtime_body_candidate(next_vm_dom, vm_structural).is_err():
+                    # The VM holds an unpublished DOM: force a re-install next turn.
+                    self.ss_vm_dom_revision = -1
+            else:
+                self.simple_script_executor.dom_vm = vm
+            self._sync_simple_script_scroll_tops()
             if self.dom_generation.value != dispatch_generation.value:
                 return Ok(dispatch)
 
@@ -2395,6 +4168,22 @@ impl BrowserSession:
             return Err("DOM event dispatch budget exceeded")
 
         if dispatch.default_action_allowed:
+            if (
+                (event_type == "click" and
+                 dispatch.default_action == "button-activate" and
+                 be_dom_submit_form_owner_route(
+                     self.current_dom, index, route
+                 ).is_some()) or
+                dispatch.default_action == "form-submit"
+            ):
+                if (
+                    self.csp_sandbox_policy.allow_forms and
+                    not self.csp_sandbox_policy.allow_top_navigation
+                ):
+                    self._append_warning(
+                        "CSP sandbox blocked top navigation"
+                    )
+                    return Ok(dispatch)
             if checkable_action == "":
                 self._consume_dom_dispatch_budget(1)?
             var focus_changed = focus_transitioned
@@ -2402,9 +4191,7 @@ impl BrowserSession:
                 _browser_session_focus_default(dispatch.default_action) and
                 not focus_transitioned and allow_focus_default
             ):
-                if val Some(focused) = be_dom_focused_route(
-                    self.current_dom, index
-                ):
+                if val Some(focused) = self._fast_focused_route(index):
                     focus_changed = not _browser_session_same_route(
                         focused, route
                     )
@@ -2447,7 +4234,6 @@ impl BrowserSession:
                     true, allow_focus_default
                 )?
             if live_checkable_action != "":
-                self._sync_runtime_body_from_dom()
                 val input_dispatch = self.dispatch_dom_event_route(
                     route, "input", true, false
                 )
@@ -2492,7 +4278,6 @@ impl BrowserSession:
                     self.current_dom, index, route
                 ):
                     val _ = self._reset_dom_form_route(form_route)?
-        self._sync_runtime_body_from_dom()
         Ok(dispatch)
 
     me dispatch_dom_keyboard_code_event(
@@ -2606,7 +4391,7 @@ impl BrowserSession:
                 elif is_home:
                     next_focus = 0
                 else:
-                    next_focus = value.len()
+                    next_focus = value.byte_len()
                 self.text_selection_focus_byte = next_focus
                 if not shift_key:
                     self.text_selection_anchor_byte = next_focus
@@ -2708,12 +4493,12 @@ impl BrowserSession:
             return Err("DOM select target is disabled")
         if not browser_select_has_value(target, value):
             return Err("DOM select value is unavailable")
-        if val Some(focused) = be_dom_focused_route(self.current_dom, index):
+        if val Some(focused) = self._fast_focused_route(index):
             if not _browser_session_same_route(focused, route):
                 val _ = self._blur_dom_focus_route(focused)?
                 index = self._live_dom_index_for_route(route)?
         if not _browser_session_optional_route_matches(
-            be_dom_focused_route(self.current_dom, index), route
+            self._fast_focused_route(index), route
         ):
             val _ = self.dispatch_dom_event_route(
                 route, "focus", false, false
@@ -2732,6 +4517,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, update.node)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
@@ -2765,7 +4551,7 @@ impl BrowserSession:
         if not text_is_valid_utf8(insertion):
             return Err("DOM input value is not valid UTF-8")
         if not _browser_session_optional_route_matches(
-            be_dom_focused_route(self.current_dom, index), route
+            self._fast_focused_route(index), route
         ):
             val _ = self.dispatch_dom_event_route(
                 route, "focus", false, false
@@ -2814,7 +4600,7 @@ impl BrowserSession:
         if not self._read_dom_text_runtime_selection(route, current_value):
             return Err("DOM input selection is not valid UTF-8")
         var start = 0
-        var end = current_value.len()
+        var end = current_value.byte_len()
         if not replace_all:
             start = self.text_selection_anchor_byte
             end = self.text_selection_focus_byte
@@ -2861,14 +4647,16 @@ impl BrowserSession:
             "set-attr:value=" + next_value
         else:
             "set-text:" + next_value
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route, value_action, false, false
         )
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "set-attr:data-input-dirty=true", false, false
         )
-        val caret = prefix.len() + accepted_insertion.len()
+        val caret = prefix.byte_len() + accepted_insertion.byte_len()
         self.text_selection_route = Some(route)
         self.text_selection_anchor_byte = caret
         self.text_selection_focus_byte = caret
@@ -2897,16 +4685,29 @@ impl BrowserSession:
             index = match self._live_dom_index_for_route(route):
                 Ok(value): value
                 Err(_): return Ok(change_dispatch)
-            self.current_dom = script_host_apply_action_to_route(
+            val pre_dirty = _bsr_capture_pre_snapshots(
+                self.current_dom, index, [route]
+            )
+            val dirty_dom = script_host_apply_action_to_route(
                 self.current_dom, index, route,
                 "remove-attr:data-input-dirty", false, false
             )
+            if val Err(_) = self._publish_nonstructural_candidate(
+                dirty_dom, index.event_path_for_route(route), true, pre_dirty
+            ):
+                self._append_warning("DOM identity publication failed")
         index = self._live_dom_index_for_route(route)?
-        self.current_dom = script_host_apply_action_to_route(
+        val pre_blur = _bsr_capture_pre_snapshots(
+            self.current_dom, index, [route]
+        )
+        val unfocused_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "remove-attr:data-focused", false, false
         )
-        self._sync_runtime_body_from_dom()
+        if val Err(_) = self._publish_nonstructural_candidate(
+            unfocused_dom, index.event_path_for_route(route), true, pre_blur
+        ):
+            self._append_warning("DOM identity publication failed")
         val blur_dispatch = self.dispatch_dom_event_route(
             route, "blur", false, false
         )?
@@ -2940,10 +4741,12 @@ impl BrowserSession:
     me discard_dom_focus_for_navigation():
         if val Some(route) = self.focused_dom_route():
             if val Ok(index) = self._live_dom_index_for_route(route):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-focused", false, false
                 )
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-input-dirty", false, false
@@ -2958,22 +4761,96 @@ impl BrowserSession:
         val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
         var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
             html, animation_time_ms, self.css_animation_instances,
-            self.image_resources
+            self.render_image_resources(html, 1)
         )
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
+
+    me _set_element_scroll_top_by_id(id_attr: text, scroll_top: i32):
+        if id_attr == "":
+            return
+        val clamped = if scroll_top < 0: 0 else: scroll_top
+        var i: i64 = 0
+        while i < self.element_scroll_ids.len():
+            if self.element_scroll_ids[i] == id_attr:
+                self.element_scroll_tops[i] = clamped
+                return
+            i = i + 1
+        if self.element_scroll_ids.len() >= _BROWSER_ELEMENT_SCROLL_MAX:
+            return
+        self.element_scroll_ids.push(id_attr)
+        self.element_scroll_tops.push(clamped)
+
+    me _sync_simple_script_scroll_tops():
+        val vm = self.simple_script_executor.dom_vm
+        var i: i64 = 0
+        while i < vm.scroll_node_ids.len() and i < vm.scroll_tops.len():
+            val nid = vm.scroll_node_ids[i]
+            val stop = vm.scroll_tops[i]
+            if val Some(node) = be_dom_find_by_node_id(self.current_dom, nid):
+                val id_attr = be_dom_get_attr(node, "id")
+                if id_attr != "":
+                    self._set_element_scroll_top_by_id(id_attr, stop)
+            i = i + 1
+
+    me _sync_element_scroll_tops_from_js():
+        if val Some(state) = self.runtime_state:
+            var idx: i64 = 0
+            while idx < state.dom_element_ids.len():
+                val id_snap = if idx < state.dom_id_snapshots.len(): state.dom_id_snapshots[idx] else: ""
+                if id_snap != "":
+                    val st_prop = state.runtime.get_host_property(state.dom_element_ids[idx], "scrollTop")
+                    match st_prop:
+                        JsValue.Number(n):
+                            val st_i32 = n.to_i32()
+                            if st_i32 != 0:
+                                self._set_element_scroll_top_by_id(id_snap, st_i32)
+                        _:
+                            pass_dn
+                idx = idx + 1
 
     me render_to_pixels(width: i32, height: i32) -> BeRenderResult:
         var renderer = BrowserRenderer.create(width, height)
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
         val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
-        var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
-            html, animation_time_ms, self.css_animation_instances,
-            self.image_resources
-        )
+        var active_scroll_id = ""
+        var active_scroll_top: i32 = 0
+        var si: i64 = 0
+        while si < self.element_scroll_ids.len() and si < self.element_scroll_tops.len():
+            if self.element_scroll_tops[si] > 0:
+                active_scroll_id = self.element_scroll_ids[si]
+                active_scroll_top = self.element_scroll_tops[si]
+                break
+            si = si + 1
+        var result = if active_scroll_id != "":
+            renderer.render_html_to_pixels_at_time_with_animations_with_images_with_element_scroll(
+                html, animation_time_ms, self.css_animation_instances,
+                self.render_image_resources(html, 1), active_scroll_id, active_scroll_top
+            )
+        else:
+            renderer.render_html_to_pixels_at_time_with_animations_with_images(
+                html, animation_time_ms, self.css_animation_instances,
+                self.render_image_resources(html, 1)
+            )
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
+
+    # Every <canvas> the shim recorded, in document order (page_canvas_replay.spl).
+    me page_canvas_snapshot_text() -> text:
+        match self.eval_script("typeof __simple_canvas_snapshot === 'function' ? __simple_canvas_snapshot() : ''"):
+            Ok(JsValue.String(t)): t
+            _: ""
+
+    # Image resources for a render of `html` at device scale k: the loaded
+    # images plus one per drawn <canvas>. Without "<canvas" no JS runs and the
+    # list is the loaded images alone, so canvas-free pages render as before.
+    # reason: html is the document text render() already holds; k is the device pixel ratio
+    # @allow(primitive_api)
+    me render_image_resources(html: text, k: i32) -> [SimpleOsHostGpuImageResource]:
+        if not html.contains("<canvas"):
+            return self.image_resources
+        self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
     me render_html_document() -> text:
         val title = if self.current_title != "": self.current_title else: self.current_url
@@ -3017,6 +4894,9 @@ impl BrowserSession:
         )
 
     me close():
+        if val Some(old_state) = self.runtime_state:
+            var st = old_state
+            st.close()
         self.runtime_state = nil
         self.active_load = nil
         self.is_loading = false
@@ -3035,10 +4915,31 @@ impl BrowserSession:
         self.loaded_module_urls = []
         self.module_eval_stack = []
         self.wasm_modules = []
+        self.agent_receipts = []
         self.image_resources = []
         self.admitted_image_sources = []
         self.resource_overrides = []
         self.pending_script_cookie_writes = []
+        self.script_cookie_write_overflow = false
+        self.session_storage = []
+        self.local_storage = []
+        self.session_storage_by_origin = []
+        self.local_storage_by_origin = []
+        self.element_scroll_ids = []
+        self.element_scroll_tops = []
+        self.drag_data_transfer_keys = []
+        self.drag_data_transfer_vals = []
+        self.wheel_delta_x = 0.0
+        self.wheel_delta_y = 0.0
+        self.pending_wheel_delta_x = 0.0
+        self.pending_wheel_delta_y = 0.0
+        self.pending_wheel_delta_mode = 0
+        self.address_draft = ""
+        self.address_draft_active = false
+        self.history_proposal_action = ""
+        self.history_proposal_url_kind = "O"
+        self.history_proposal_raw_url = ""
+        self.last_dispatch_ran_js = false
         self.css_animation_instances = []
         self.css_animation_reconcile_pending = false
         self.current_body_html = ""
@@ -3052,14 +4953,18 @@ impl BrowserSession:
         ))
         match dom_identity_index_build(closed_dom, closed_generation):
             Ok(index):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = closed_dom
                 self.dom_generation = closed_generation
                 self.dom_identity_index = Some(index)
             Err(_):
                 self._append_warning("DOM identity publication failed")
+        var old_ss_vm = self.simple_script_executor.dom_vm
+        old_ss_vm.close()
         self.simple_script_executor = SimpleScriptExecutor.new(
-            EventLoop.new(), ConsoleBuffer.new()
+            ScriptEventLoop.new(), ConsoleBuffer.new()
         )
+        self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0
@@ -3089,7 +4994,10 @@ impl BrowserSession:
 
     me prepare_css_animation_instances_with_html(width: i32, html: text):
         if width != self.css_animation_viewport_width:
-            self._mark_css_animation_reconcile(false)
+            if self.css_animation_viewport_width >= 0:
+                self._mark_css_animation_reconcile(false)
+            else:
+                self.css_animation_reconcile_pending = true
             self.css_animation_viewport_width = width
         if not self.css_animation_reconcile_pending:
             return
@@ -3182,7 +5090,8 @@ impl BrowserSession:
         staged_storage._activate_storage_for_url(url)
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
-        if self.runtime_enabled and admitted_script_blocks.len() > 0:
+        val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
+        if self.runtime_enabled and has_js_scripts:
             val cookie_text = staged_storage._script_cookie_for_url(url)
             var state = BrowserRuntimeState.create(
                 own_text(url),
@@ -3203,10 +5112,16 @@ impl BrowserSession:
                 "typeof require + ':' + typeof process + ':' + typeof Buffer"
             ):
                 Ok(JsValue.String(value)):
-                    native_globals_diagnostic = "browser native globals: {value}"
+                    # A browser page has no Node globals; only a leaked one is
+                    # worth a warning. The healthy all-undefined result stays
+                    # silent so a clean scripted load reports zero warnings.
+                    if value != "undefined:undefined:undefined":
+                        native_globals_diagnostic = "browser native globals: {value}"
                 Ok(_):
+                    state.close()
                     return Err("browser runtime initialization returned invalid result")
                 Err(error):
+                    state.close()
                     return Err(
                         "browser runtime initialization failed: " +
                         _browser_js_err_msg(error)
@@ -3215,8 +5130,17 @@ impl BrowserSession:
             next_runtime_state = Some(state)
             if url.starts_with("https://guest.runtime/"):
                 print "[BRS] runtime state created"
+        val previous_committed_runtime = self.runtime_state
         val next_dom = form_capture_defaults(visible_parse.doc)
-        self.publish_dom_snapshot(next_dom, true, next_runtime_state)?
+        val pub_res = self.publish_dom_snapshot(next_dom, true, next_runtime_state)
+        if val Err(pub_err) = pub_res:
+            if val Some(next_rt) = next_runtime_state:
+                var unused_rt = next_rt
+                unused_rt.close()
+            return Err(pub_err)
+        if val Some(prev_rt) = previous_committed_runtime:
+            var old_rt = prev_rt
+            old_rt.close()
         self.next_request_seq = next_request_seq
         self.session_storage = staged_storage.session_storage
         self.local_storage = staged_storage.local_storage
@@ -3239,8 +5163,21 @@ impl BrowserSession:
         self.loaded_module_urls = []
         self.module_eval_stack = []
         self.wasm_modules = []
+        self.agent_receipts = []
         self.image_resources = []
         self.admitted_image_sources = []
+        self.drag_data_transfer_keys = []
+        self.drag_data_transfer_vals = []
+        self.wheel_delta_x = 0.0
+        self.wheel_delta_y = 0.0
+        self.pending_wheel_delta_x = 0.0
+        self.pending_wheel_delta_y = 0.0
+        self.pending_wheel_delta_mode = 0
+        self.script_cookie_write_overflow = false
+        self.history_proposal_action = ""
+        self.history_proposal_url_kind = "O"
+        self.history_proposal_raw_url = ""
+        self.last_dispatch_ran_js = false
         self.current_url = own_text(url)
         self.document_url = own_text(url)
         self.animation_start_time_ms = self.monotonic_time_ms
@@ -3553,7 +5490,8 @@ impl BrowserSession:
                         self._push_runtime_history_entry()
                     else if navigation_mode == "pushState":
                         self._push_runtime_history_entry()
-                    else if (navigation_mode == "replaceState" and
+                    else if ((navigation_mode == "replaceState" or
+                        navigation_mode == "replace") and
                         self.current_index >= 0 and
                         self.current_index < self.history.len()):
                         val current_entry = self.history[self.current_index]
@@ -3611,6 +5549,7 @@ impl BrowserSession:
         val body_changed = next_body_html != self.current_body_html
         val bridge_changed = inner_html_dirty or text_content_dirty
         val dom_mutation_changed = (
+            state.runtime.interpreter.host_dom_mutation_dirty or
             state.runtime.interpreter.host_dom_mutation_generation > 0
         )
         val structural_changed = body_changed or bridge_changed
@@ -3622,16 +5561,55 @@ impl BrowserSession:
             root: candidate_dom,
             changed: false,
             identity_changed: false,
-            image_source_changed: false
+            image_source_changed: false,
+            changed_routes: []
         )
-        # Attribute mutations (id/class/value/style) must publish even in the
-        # same task as a structural body.innerHTML/textContent write; the
-        # structural path only replaces body children, so sync_dom still has
-        # to apply per-element attribute diffs onto the candidate.
-        if dom_mutation_changed:
-            if val Some(index) = self.current_dom_identity_index():
-                dom_sync = state.sync_dom(candidate_dom, index)
-                candidate_dom = dom_sync.root
+        var sync_index = self.current_dom_identity_index()
+        if structural_changed:
+            if val Some(_) = sync_index:
+                val adopted_generation = self.dom_generation.next()?
+                val adopted_index = dom_identity_index_build(
+                    candidate_dom, adopted_generation
+                )?
+                if state.adopt_host_body_bridge(candidate_dom, adopted_generation):
+                    sync_index = Some(adopted_index)
+                    # Keep pre-body/body host text & innerHTML aligned with the
+                    # newly adopted snapshots so sync_dom does not see stale
+                    # html.innerHTML and overwrite candidate_dom with old nodes.
+                    var pre_idx = 0
+                    while pre_idx < state.dom_element_ids.len():
+                        val pre_el_id = state.dom_element_ids[pre_idx]
+                        if pre_idx < state.dom_text_snapshots.len():
+                            val tc_snap = state.dom_text_snapshots[pre_idx]
+                            state.runtime.set_host_property(
+                                pre_el_id, "textContent",
+                                JsValue.String(v: tc_snap)
+                            )
+                            state.runtime.set_host_property(
+                                pre_el_id, "innerText",
+                                JsValue.String(v: tc_snap)
+                            )
+                        if pre_idx < state.dom_inner_html_snapshots.len():
+                            state.runtime.set_host_property(
+                                pre_el_id, "innerHTML",
+                                JsValue.String(
+                                    v: state.dom_inner_html_snapshots[pre_idx]
+                                )
+                            )
+                        if pre_el_id == state.body_id:
+                            break
+                        pre_idx = pre_idx + 1
+        # Attribute/property/child mutations (id/class/value/style/textContent/
+        # checked/disabled/selectedIndex/attrs/innerHTML) must always be checked
+        # after runtime script or event execution, even for properties not
+        # tracked by interpreter host_dom_mutation_dirty.
+        if val Some(index) = sync_index:
+            dom_sync = state.sync_dom(candidate_dom, index)
+            candidate_dom = dom_sync.root
+            if dom_mutation_changed:
+                var mutation_cleared = state.runtime.interpreter
+                mutation_cleared.host_dom_mutation_dirty = false
+                state.runtime.interpreter = mutation_cleared
         val document_changed = structural_changed or dom_sync.changed
         var candidate_body_html = next_body_html
         if dom_sync.changed:
@@ -3661,11 +5639,13 @@ impl BrowserSession:
             synced_interpreter.host_body_text_content_dirty = false
             state.runtime.interpreter = synced_interpreter
         if self.csp_sandbox_policy.allow_same_origin:
-            self.session_storage = storage_pairs_from_object(
-                state, state.session_storage_id
+            self.session_storage = storage_pairs_enforce_quota(
+                storage_pairs_from_object(state, state.session_storage_id),
+                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
             )
-            self.local_storage = storage_pairs_from_object(
-                state, state.local_storage_id
+            self.local_storage = storage_pairs_enforce_quota(
+                storage_pairs_from_object(state, state.local_storage_id),
+                _BROWSER_STORAGE_ORIGIN_MAX_BYTES
             )
             self._persist_storage_for_url(active_document_url)
             state.runtime = sync_storage_runtime_state(
@@ -3735,12 +5715,18 @@ impl BrowserSession:
             # mint a fresh index and launder the invalid state into a commit.
             # The rollback below then restores every mirror. See
             # doc/08_tracking/bug/browser_session_fetch_body_not_disturbed_and_timer_rollback_2026-08-21.md
-            val published = match self.current_dom_identity_index():
-                Some(_):
-                    self.publish_dom_snapshot(
-                        candidate_dom, replace_document, Some(state)
-                    )
-                nil: Err("invalid_document")
+            val published = if not replace_document and state.dom_element_ids.len() > 64:
+                self._publish_nonstructural_runtime_sync(
+                    candidate_dom, state, candidate_body_html,
+                    dom_sync.changed_routes
+                )
+            else:
+                match self.current_dom_identity_index():
+                    Some(_):
+                        self.publish_dom_snapshot(
+                            candidate_dom, replace_document, Some(state)
+                        )
+                    None: Err("invalid_document")
             if val Err(error) = published:
                 self.current_title = previous_title
                 self.current_url = previous_url
@@ -3779,6 +5765,7 @@ impl BrowserSession:
                 self._reconcile_dynamic_image_sources(nil)
         else:
             self.runtime_state = Some(state)
+        self._sync_element_scroll_tops_from_js()
         Ok(true)
 
     me _push_runtime_history_entry():

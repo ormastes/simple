@@ -1,0 +1,124 @@
+"""Unit specs for host-independent tile producer admission in the build planner (TL2-D)."""
+
+use std.spec.*
+use std.spec.step
+use compiler.driver.environment_variant_build_planner_v1.{
+    TileArtifactPlacementV1, TileBuildProducerKindV1,
+    TileProducerBuildPlanErrorV1, TileProducerBuildRequestV1,
+    environment_variant_tile_producer_plan_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
+    ENV_ARCH_AARCH64_V1, ENV_ARCH_X86_64_V1,
+    EnvironmentArenaRangeV1, EnvironmentDigest256V1, EnvironmentFeatureSetV1
+}
+use std.nogc_sync_mut.composition.environment_variants.target_codegen_profile_v1.{
+    TARGET_CODEGEN_PROFILE_DESCRIPTOR_BYTES_V1, TARGET_CODEGEN_PROFILE_SCHEMA_V1,
+    TargetCodegenProfileV1
+}
+
+fn _d(value: u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
+
+fn _profile(arch: u16, identity: u64) -> TargetCodegenProfileV1:
+    TargetCodegenProfileV1(
+        descriptor_size: TARGET_CODEGEN_PROFILE_DESCRIPTOR_BYTES_V1,
+        schema_version: TARGET_CODEGEN_PROFILE_SCHEMA_V1,
+        profile_identity: _d(identity),
+        target_identity: _d(identity + 100u64),
+        target_architecture: arch,
+        target_abi_id: 1u32,
+        target_object_format_id: 1u32,
+        target_endian_id: 1u16,
+        target_pointer_width_bits: 64u16,
+        requested_features: EnvironmentFeatureSetV1(
+            architecture: arch,
+            words: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)),
+        strict_requested_features: true,
+        backend_identity: _d(identity + 200u64),
+        semantic_identity: _d(identity + 300u64),
+        numerical_contract_id: 1u32
+    )
+
+fn _request(variant_id: u64, producer: TileBuildProducerKindV1,
+        output_arch: u16, lock_id: u64, toolchain_id: u64) -> TileProducerBuildRequestV1:
+    TileProducerBuildRequestV1(
+        variant_identity: _d(variant_id),
+        producer: producer,
+        placement: TileArtifactPlacementV1.NativeDynlib,
+        target_profile: _profile(output_arch, 10u64 + variant_id),
+        source_or_ir_digest: _d(500u64),
+        compiler_digest: _d(501u64),
+        toolchain_lock_digest: _d(lock_id),
+        producer_toolchain_digest: _d(toolchain_id),
+        optimization_policy_digest: _d(502u64),
+        artifact_format_digest: _d(503u64)
+    )
+
+describe "Tile producer build planner admission (TL2-D)":
+    it "admits an explicit AArch64 output target regardless of an x86_64 baseline host":
+        # @req REQ-TILE-014 REQ-TILE-011
+        step("Plan an AArch64 CUTLASS AOT and TileLang output target against an x86_64 host baseline")
+        val x86_baseline = _profile(ENV_ARCH_X86_64_V1, 1u64)
+        val req_cutlass = _request(1u64, TileBuildProducerKindV1.CutlassAot, ENV_ARCH_AARCH64_V1, 700u64, 800u64)
+        val req_tilelang = _request(2u64, TileBuildProducerKindV1.TileLang, ENV_ARCH_AARCH64_V1, 701u64, 801u64)
+        val aarch64_feats = EnvironmentFeatureSetV1(
+            architecture: ENV_ARCH_AARCH64_V1,
+            words: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32))
+
+        val plan_on_x86 = environment_variant_tile_producer_plan_v1(
+            _d(99u64), x86_baseline, [1u64],
+            [req_cutlass, req_tilelang], [[1u64], [1u64]],
+            [aarch64_feats, aarch64_feats], [[3u64], [3u64]]
+        ).unwrap()
+
+        expect(plan_on_x86.artifacts.len()).to_equal(2)
+        expect(plan_on_x86.artifacts[0].target_profile.target_architecture).to_equal(ENV_ARCH_AARCH64_V1)
+        expect(plan_on_x86.artifacts[0].producer).to_equal(TileBuildProducerKindV1.CutlassAot)
+        expect(plan_on_x86.artifacts[1].producer).to_equal(TileBuildProducerKindV1.TileLang)
+        expect(plan_on_x86.artifacts[0].cache_key == plan_on_x86.artifacts[1].cache_key).to_equal(false)
+
+        step("Verify identical output artifact and cache identities when the baseline core features change")
+        val plan_with_richer_host = environment_variant_tile_producer_plan_v1(
+            _d(99u64), x86_baseline, [0xffffu64],
+            [req_cutlass, req_tilelang], [[1u64], [1u64]],
+            [aarch64_feats, aarch64_feats], [[3u64], [3u64]]
+        ).unwrap()
+        expect(plan_with_richer_host.artifacts[0].artifact_identity).to_equal(
+            plan_on_x86.artifacts[0].artifact_identity)
+        expect(plan_with_richer_host.artifacts[0].cache_key).to_equal(
+            plan_on_x86.artifacts[0].cache_key)
+
+    it "rejects missing toolchain lock or missing producer toolchain for external producers":
+        # @req REQ-TILE-009 REQ-TILE-014
+        val host = _profile(ENV_ARCH_X86_64_V1, 1u64)
+        val aarch64_feats = EnvironmentFeatureSetV1(
+            architecture: ENV_ARCH_AARCH64_V1,
+            words: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32))
+
+        val missing_lock = _request(1u64, TileBuildProducerKindV1.CutlassAot, ENV_ARCH_AARCH64_V1, 0u64, 800u64)
+        expect(environment_variant_tile_producer_plan_v1(
+            _d(99u64), host, [1u64], [missing_lock], [[1u64]], [aarch64_feats], [[1u64]]
+        )).to_equal(Err(TileProducerBuildPlanErrorV1.MissingToolchainLock))
+
+        val missing_tool = _request(1u64, TileBuildProducerKindV1.TileLang, ENV_ARCH_AARCH64_V1, 700u64, 0u64)
+        expect(environment_variant_tile_producer_plan_v1(
+            _d(99u64), host, [1u64], [missing_tool], [[1u64]], [aarch64_feats], [[1u64]]
+        )).to_equal(Err(TileProducerBuildPlanErrorV1.MissingProducerToolchain))
+
+    it "rejects unsupported output target features and non-canonical request ordering":
+        # @req REQ-TILE-009
+        val host = _profile(ENV_ARCH_X86_64_V1, 1u64)
+        val req1 = _request(10u64, TileBuildProducerKindV1.CutlassAot, ENV_ARCH_AARCH64_V1, 700u64, 800u64)
+        val req2 = _request(5u64, TileBuildProducerKindV1.TileLang, ENV_ARCH_AARCH64_V1, 701u64, 801u64)
+        val aarch64_feats = EnvironmentFeatureSetV1(
+            architecture: ENV_ARCH_AARCH64_V1,
+            words: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32))
+
+        expect(environment_variant_tile_producer_plan_v1(
+            _d(99u64), host, [1u64], [req1], [[3u64]], [aarch64_feats], [[1u64]]
+        )).to_equal(Err(TileProducerBuildPlanErrorV1.UnsupportedBackendFeatures))
+
+        expect(environment_variant_tile_producer_plan_v1(
+            _d(99u64), host, [1u64], [req1, req2], [[1u64], [1u64]],
+            [aarch64_feats, aarch64_feats], [[1u64], [1u64]]
+        )).to_equal(Err(TileProducerBuildPlanErrorV1.NonCanonicalRequestOrder))

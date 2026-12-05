@@ -1,0 +1,180 @@
+"""
+# Support / Helpdesk Vertical — tickets, assignment, and SLA tracking over the enterprise store
+
+Every write runs the FROZEN guarded sequence (foundation.spl):
+
+    session -> rbac -> domain validation -> idempotency -> effects in one UoW
+
+Storage model is insert-only + derive: ticket statuses and assignments are
+appended, never updated in place. Tenant isolation: the SESSION tenant is
+authority; payload tenant ids are never trusted.
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_migrate, store_rows, store_insert_row,
+    uow_begin, uow_commit
+}
+use std.nogc_sync_mut.enterprise_store.records.{
+    idempotency_seen, idempotency_result, idempotency_record,
+    outbox_append, audit_append
+}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext,
+    CommandEnvelope, CommandResult,
+    accepted, denied, session_valid
+}
+
+# =============================================================================
+# Schema
+# =============================================================================
+
+fn sup_setup(store: EnterpriseStore) -> bool:
+    var ok = store_migrate(store, "sup_001_tickets",
+        "CREATE TABLE IF NOT EXISTS sup_tickets (id INTEGER PRIMARY KEY, tenant_id TEXT, ticket_id TEXT, customer TEXT, subject TEXT, priority TEXT, created_epoch TEXT, sla_seconds TEXT)")
+    ok = ok and store_migrate(store, "sup_002_ticket_events",
+        "CREATE TABLE IF NOT EXISTS sup_ticket_events (id INTEGER PRIMARY KEY, tenant_id TEXT, ticket_id TEXT, status TEXT, assignee TEXT)")
+    ok
+
+# =============================================================================
+# RBAC — local 'support' role policy (does not mutate frozen foundation)
+# =============================================================================
+
+fn sup_role_allows(role: text, action: text) -> bool:
+    if role == "admin":
+        return true
+    if role == "support":
+        return (action == "sup.ticket.open" or action == "sup.ticket.assign" or action == "sup.ticket.transition")
+    false
+
+fn ticket_transition_allowed(cur: text, nxt: text) -> bool:
+    (cur == "open" and nxt == "in_progress") or (cur == "in_progress" and nxt == "resolved") or (cur == "resolved" and nxt == "closed")
+
+# =============================================================================
+# Derived reads
+# =============================================================================
+
+fn sup_ticket_status(store: EnterpriseStore, tenant_id: text, ticket_id: text) -> text:
+    var status = ""
+    val rows = store_rows(store, "sup_ticket_events", "id, tenant_id, ticket_id, status, assignee")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "ticket_id") == ticket_id:
+            val s = sqlite_row_get(row, "status")
+            if s != "":
+                status = s
+    status
+
+fn sup_ticket_assignee(store: EnterpriseStore, tenant_id: text, ticket_id: text) -> text:
+    var assignee = ""
+    val rows = store_rows(store, "sup_ticket_events", "id, tenant_id, ticket_id, status, assignee")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "ticket_id") == ticket_id:
+            val a = sqlite_row_get(row, "assignee")
+            if a != "":
+                assignee = a
+    assignee
+
+fn sup_open_count(store: EnterpriseStore, tenant_id: text) -> i64:
+    var count: i64 = 0
+    val rows = store_rows(store, "sup_tickets", "id, tenant_id, ticket_id, customer, subject, priority, created_epoch, sla_seconds")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") != tenant_id:
+            continue
+        val tid = sqlite_row_get(row, "ticket_id")
+        val st = sup_ticket_status(store, tenant_id, tid)
+        if st == "open" or st == "in_progress":
+            count = count + 1
+    count
+
+fn sup_sla_breached_count(store: EnterpriseStore, tenant_id: text, now_epoch: i64) -> i64:
+    var count: i64 = 0
+    val rows = store_rows(store, "sup_tickets", "id, tenant_id, ticket_id, customer, subject, priority, created_epoch, sla_seconds")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") != tenant_id:
+            continue
+        val tid = sqlite_row_get(row, "ticket_id")
+        val st = sup_ticket_status(store, tenant_id, tid)
+        if st != "resolved" and st != "closed":
+            val created = int(sqlite_row_get(row, "created_epoch"))
+            val sla = int(sqlite_row_get(row, "sla_seconds"))
+            if now_epoch > created + sla:
+                count = count + 1
+    count
+
+# =============================================================================
+# Guarded commands
+# =============================================================================
+
+fn sup_ticket_open(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ticket_id: text, customer: text, subject: text, priority: text, created_epoch: i64, sla_seconds: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", ticket_id)
+    if not sup_role_allows(who.role, "sup.ticket.open"):
+        return denied("forbidden", ticket_id)
+    if ticket_id == "" or customer == "" or subject == "" or priority == "" or sla_seconds <= 0:
+        return denied("invalid-record", ticket_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and sup_ticket_status(store, tenant.tenant_id, ticket_id) != "":
+        return denied("invalid-record", ticket_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO sup_tickets (tenant_id, ticket_id, customer, subject, priority, created_epoch, sla_seconds) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [tenant.tenant_id, ticket_id, customer, subject, priority, "{created_epoch}", "{sla_seconds}"])
+    store_insert_row(store,
+        "INSERT INTO sup_ticket_events (tenant_id, ticket_id, status, assignee) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, ticket_id, "open", ""])
+    outbox_append(store, tenant.tenant_id, "sup.ticket.opened", ticket_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "sup.ticket.open", ticket_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ticket_id)
+    uow_commit(store)
+    accepted(ticket_id)
+
+fn sup_ticket_assign(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ticket_id: text, assignee: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", ticket_id)
+    if not sup_role_allows(who.role, "sup.ticket.assign"):
+        return denied("forbidden", ticket_id)
+    if ticket_id == "" or assignee == "":
+        return denied("invalid-record", ticket_id)
+    if sup_ticket_status(store, tenant.tenant_id, ticket_id) == "":
+        return denied("not-found", ticket_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO sup_ticket_events (tenant_id, ticket_id, status, assignee) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, ticket_id, "", assignee])
+    outbox_append(store, tenant.tenant_id, "sup.ticket.assigned", ticket_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "sup.ticket.assign", ticket_id + ":" + assignee)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ticket_id)
+    uow_commit(store)
+    accepted(ticket_id)
+
+fn sup_ticket_transition(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ticket_id: text, target: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", ticket_id)
+    if not sup_role_allows(who.role, "sup.ticket.transition"):
+        return denied("forbidden", ticket_id)
+    val cur = sup_ticket_status(store, tenant.tenant_id, ticket_id)
+    if cur == "":
+        return denied("not-found", ticket_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and not ticket_transition_allowed(cur, target):
+        return denied("invalid-transition", ticket_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO sup_ticket_events (tenant_id, ticket_id, status, assignee) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, ticket_id, target, ""])
+    outbox_append(store, tenant.tenant_id, "sup.ticket." + target, ticket_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "sup.ticket.transition", ticket_id + ":" + target)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ticket_id)
+    uow_commit(store)
+    accepted(ticket_id)
+
+export sup_setup, sup_role_allows
+export sup_ticket_open, sup_ticket_assign, sup_ticket_transition
+export sup_ticket_status, sup_ticket_assignee, sup_open_count, sup_sla_breached_count

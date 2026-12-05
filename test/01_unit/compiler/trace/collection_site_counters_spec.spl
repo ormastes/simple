@@ -1,0 +1,112 @@
+"""
+## Purpose and audience
+Verifies XRay per-worker data shard deduplication, monotonic loss/overflow
+dominance, session policy gating, and unified sprof-v2 collection counter
+ingestion.
+Category: Tracing / Profiling.
+"""
+# @cover src/lib/common/trace/data/data_observation_aggregator_v1.spl
+# @req REQ-XR-07 REQ-XR-08 REQ-XR-09 REQ-XR-10 REQ-XR-11 REQ-XR-12
+
+use std.spec.*
+use std.common.plugin.aspect_params.{AspectParamsV1}
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_observation_aggregator_v1.*
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.{
+    XrayDataProfilingModeV1, XrayDataProfilingV1,
+    xray_merge_worker_drains_v1, xray_export_sprof_data_lines_v1
+}
+use app.optimize.sprof_collection_profile.{sprof_ingest_data_observations_to_collection_metrics}
+
+fn _worker_manifest() -> DataSiteManifestV1:
+    DataSiteManifestV1(module_instance: 9, manifest_incarnation: 2, sites: [
+        DataSiteV1(site_id: 201, kind: DataObservationKindV1.CollectionOp, schema_index: 1, attr_ordinal: 0, op: DataCollectionOpV1.Lookup),
+        DataSiteV1(site_id: 202, kind: DataObservationKindV1.FieldWrite, schema_index: 1, attr_ordinal: 2, op: DataCollectionOpV1.None)
+    ])
+
+fn _worker_config() -> TraceConfigV1:
+    TraceConfigV1(instrumentation: TraceInstrumentationV1.Dynamic, backend: TraceBackendV1.Simple,
+        consistency: TraceConsistencyV1.RawEdges, patch_mode: TracePatchModeV1.Quiescent,
+        abi_profile: "", event_mask: 7, buffer_bytes: 4096, max_contexts: 4, max_depth: 8,
+        max_resident_generations: 2)
+
+fn _worker_sel() -> TraceSelectionV1:
+    TraceSelectionV1(manifest_incarnation: 2, sites: [
+        TraceSiteV1(module_instance: 9, site_id: 201),
+        TraceSiteV1(module_instance: 9, site_id: 202)
+    ])
+
+describe "XRay shard deduplication and sprof-v2 collection ingestion":
+    it "deduplicates repeated collection-site counters across worker drains monotonically":
+        # @req REQ-XR-07 REQ-XR-08
+        step("Run two worker aggregators under the same generation and merge their drained shards")
+        var w1 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        var w2 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        w1.prepare(_worker_config(), _worker_sel()).unwrap()
+        w2.prepare(_worker_config(), _worker_sel()).unwrap()
+        w1.start(11).unwrap()
+        w2.start(11).unwrap()
+        w1.record(201, 4u64)
+        w1.record(202, 2u64)
+        w2.record(201, 7u64)
+        w2.record(202, 3u64)
+        val d1 = w1.drain().unwrap()
+        val d2 = w2.drain().unwrap()
+        val merged = data_merge_worker_drains_v1([d1, d2]).unwrap()
+        expect(merged.complete).to_equal(true)
+        expect(merged.records.len()).to_equal(2)
+        expect(merged.stats.recorded).to_equal(4u64)
+        expect(data_metric_value_v1(merged.records[0].count).unwrap()).to_equal(11u64)
+        expect(data_metric_value_v1(merged.records[1].count).unwrap()).to_equal(5u64)
+
+    it "marks merged drains incomplete and preserves Dropped dominance when one worker loses events":
+        # @req REQ-XR-07 REQ-XR-09 REQ-XR-10
+        step("Drop an observation in worker 2 and merge with worker 1")
+        var w1 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        var w2 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        w1.prepare(_worker_config(), _worker_sel()).unwrap()
+        w2.prepare(_worker_config(), _worker_sel()).unwrap()
+        w1.start(12).unwrap()
+        w2.start(12).unwrap()
+        w1.record(201, 8u64)
+        w2.record_dropped(201)
+        val merged = data_merge_worker_drains_v1([w1.drain().unwrap(), w2.drain().unwrap()]).unwrap()
+        expect(merged.complete).to_equal(false)
+        expect(merged.stats.lost).to_equal(1u64)
+        expect(data_metric_state_code_v1(merged.records[0].count.state)).to_equal(4)
+
+    it "rejects merging shards from different generations and disabled XRay policies":
+        # @req REQ-XR-08 REQ-XR-11 REQ-XR-12
+        step("Attempt cross-generation merge and Never-policy XRay merge")
+        var w1 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        var w2 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        w1.prepare(_worker_config(), _worker_sel()).unwrap()
+        w2.prepare(_worker_config(), _worker_sel()).unwrap()
+        w1.start(21).unwrap()
+        w2.start(22).unwrap()
+        val drained1 = w1.drain().unwrap()
+        val drained2 = w2.drain().unwrap()
+        val gen_err = data_merge_worker_drains_v1([drained1, drained2])
+        expect(gen_err.is_err()).to_equal(true)
+        val disabled = XrayDataProfilingV1(mode: XrayDataProfilingModeV1.Never, config: None)
+        expect(xray_merge_worker_drains_v1(disabled, [drained1]).is_err()).to_equal(true)
+
+    it "exports sprof-v2 ext;data_minor=1 lines and ingests collection site metrics":
+        # @req REQ-XR-11 REQ-XR-12
+        step("Serialize XRay worker merge into sprof-v2 and ingest collection metrics")
+        var w1 = DataObservationAggregatorV1.create(_worker_manifest()).unwrap()
+        w1.prepare(_worker_config(), _worker_sel()).unwrap()
+        w1.start(15).unwrap()
+        w1.record(201, 25u64)
+        w1.record(202, 3u64)
+        val policy = XrayDataProfilingV1.from_aspect(AspectParamsV1.defaults())
+        val merged = xray_merge_worker_drains_v1(policy, [w1.drain().unwrap()]).unwrap()
+        val sprof_text = xray_export_sprof_data_lines_v1("demo_mod", "bench", merged.records).unwrap()
+        expect(sprof_text).to_contain("header;schema=sprof-v2")
+        expect(sprof_text).to_contain("ext;data_minor=1")
+        val ingested = sprof_ingest_data_observations_to_collection_metrics(sprof_text, "x86_64-v3")
+        expect(ingested.len()).to_equal(1)
+        expect(ingested[0].site_id).to_equal("ast://site/201")
+        expect(ingested[0].name).to_equal("lookup_count")
+        expect(ingested[0].value).to_equal(25)

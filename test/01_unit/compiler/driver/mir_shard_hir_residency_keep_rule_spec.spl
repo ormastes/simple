@@ -84,7 +84,7 @@ fn run21_keeps_body(function: HirFunction) -> bool:
     function.is_extern or function.type_params.len() > 0 or function.is_const
 
 fn keeps_in_module(module: HirModule, function: HirFunction) -> bool:
-    hir_function_keeps_body_in_module_v1(function, module, hir_module_generic_owner_methods_v1(module))
+    hir_function_keeps_body_in_module_v1(function, module, hir_module_generic_owner_methods_v1(module), false)
 
 # Same neutralization as mir_shard_hir_residency_spec.spl: the lambda-lift
 # counter is process-global, so the second lowering renames the closure.
@@ -138,7 +138,7 @@ describe "MIR shard interface-only HIR keeps what other shards need":
         # red witness: the run-21 rule emptied generic class/impl method bodies
         expect(run21_keeps_body(first_full)).to_equal(false)
         expect(run21_keeps_body(peek_full)).to_equal(false)
-        val (projected, stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (projected, stripped) = hir_module_interface_only_v1(fixture.provider, false)
         expect(stripped > 0).to_equal(true)
         expect(body_is_empty(function_ending(projected, "first"))).to_equal(false)
         expect(body_is_empty(function_ending(projected, "peek"))).to_equal(false)
@@ -150,13 +150,13 @@ describe "MIR shard interface-only HIR keeps what other shards need":
         # red witness: the function-local rule alone empties it
         expect(hir_function_keeps_body_v1(described_full)).to_equal(false)
         expect(keeps_in_module(fixture.provider, described_full)).to_equal(true)
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, false)
         expect(body_is_empty(function_ending(projected, "described"))).to_equal(false)
         expect(body_is_empty(function_ending(projected, "tag"))).to_equal(false)
 
     it "keeps trait default bodies in HirTrait.defaults":
         val fixture = keep_fixture()
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, false)
         var defaults_seen = 0
         for key in fixture.provider.traits.keys():
             val before: HirTrait = fixture.provider.traits[key]
@@ -174,19 +174,19 @@ describe "MIR shard interface-only HIR keeps what other shards need":
         val fast_full = function_ending(fixture.provider, "fast")
         expect(fast_full.func_attr.is_inline).to_equal(true)
         expect(run21_keeps_body(fast_full)).to_equal(false)
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, false)
         expect(body_is_empty(function_ending(projected, "fast"))).to_equal(false)
 
     it "still drops an ordinary body":
         val fixture = keep_fixture()
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, false)
         expect(body_is_empty(function_ending(fixture.provider, "plain"))).to_equal(false)
         expect(body_is_empty(function_ending(projected, "plain"))).to_equal(true)
 
     it "lowers shard A's module to byte-identical MIR against a full or interface-only shard B":
         val fixture = keep_fixture()
         val full_text = lower_user_text(fixture.consumer, fixture.provider)
-        val (interface_provider, stripped) = hir_module_interface_only_v1(fixture.provider)
+        val (interface_provider, stripped) = hir_module_interface_only_v1(fixture.provider, false)
         expect(stripped > 0).to_equal(true)
         val interface_text = lower_user_text(fixture.consumer, interface_provider)
         var missing_markers: [text] = []
@@ -205,7 +205,7 @@ describe "interface-only HIR saves bytes on real modules":
         for path in paths:
             val module_name = path.replace("src/lib/", "std.").replace(".spl", "").replace("/", ".")
             val full = lower_real_module(path, module_name)
-            val (projected, stripped) = hir_module_interface_only_v1(full)
+            val (projected, stripped) = hir_module_interface_only_v1(full, false)
             val full_encoded = hir_module_encode(full)
             val interface_encoded = hir_module_encode(projected)
             expect(full_encoded != "").to_equal(true)
@@ -228,8 +228,8 @@ fn surfaces_of(source: text, path: text, module_name: text) -> [ModuleSurface]:
 
 describe "MIR shard HIR residency arming refuses unsafe lanes":
     it "refuses when any module surface is @no_gc(strict) (reload would drop its effect rows)":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, true)).to_equal("nogc-strict-module")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, true, false)).to_equal("nogc-strict-module")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("")
 
     it "detects a @no_gc(strict) surface and ignores an ordinary one":
         val strict = surfaces_of("@no_gc(strict)\npub fn one() -> i64:\n    1\n", "app/probe/strict.spl", "app.probe.strict")
@@ -238,17 +238,38 @@ describe "MIR shard HIR residency arming refuses unsafe lanes":
         expect(hir_residency_any_nogc_strict_v1(plain)).to_equal(false)
 
     it "arms only in AOT compile mode":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, false, false)).to_equal("not-aot-compile")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, false, false, false)).to_equal("not-aot-compile")
 
     it "names the retained route instead of ignoring the flag silently":
         expect(mir_shard_hir_residency_retained_route_line_v1("")).to_equal("")
         expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("reason=retained-route")).to_equal(true)
         expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("SIMPLE_STAGE3_STREAMING_SURFACES=1")).to_equal(true)
+        expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("SIMPLE_STAGE4_STREAMING_SURFACES=1")).to_equal(true)
 
 describe "type-parameter walker fails closed":
-    it "counts an unresolved inference variable as generic and the erased top type as not":
+    it "counts an unresolved inference variable as generic and nil/Any/Int as not":
         val fixture = keep_fixture()
         val span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Infer(1, 0), span: span), fixture.provider)).to_equal(true)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Any, span: span), fixture.provider)).to_equal(false)
+        expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Nil, span: span), fixture.provider)).to_equal(false)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Int(64, true), span: span), fixture.provider)).to_equal(false)
+
+    it "strips ordinary non-generic class and impl method bodies while keeping generic owners":
+        val src = "pub class PlainBox:\n    x: i64\n    fn get_x() -> i64:\n        self.x + 1\n\npub struct PlainStruct:\n    y: i64\n\nimpl PlainStruct:\n    fn get_y() -> i64:\n        self.y + 2\n"
+        val log = Logger(level: 0)
+        val ast = parse_full_frontend(src, "app/probe/nongeneric.spl", "app.probe.nongeneric", log)
+        var modules: Dict<text, Module> = {}
+        modules["app.probe.nongeneric"] = ast
+        val files = [SourceFile(path: "app/probe/nongeneric.spl", content: src, module_name: "app.probe.nongeneric")]
+        match module_surfaces_from_modules(modules, files):
+            case Err(reason): fail("module surface construction failed: {reason}")
+            case Ok(surfaces):
+                var lowering = hirlowering_for_module("app/probe/nongeneric.spl", surfaces)
+                val lowered = lowering.lower_module(ast)
+                expect(lowering.errors.len()).to_equal(0)
+                val (projected, stripped) = hir_module_interface_only_v1(lowered, false)
+                expect(stripped).to_be_greater_than(1)
+                for key in projected.functions.keys():
+                    val f = projected.functions[key]
+                    expect(body_is_empty(f)).to_equal(true)

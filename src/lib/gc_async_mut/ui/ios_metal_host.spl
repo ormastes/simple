@@ -1,0 +1,481 @@
+#![allow(primitive_api)] # iOS Metal GUI host exposes safe-area viewport coordinates, device scale, touch/IME counters, and frame receipts
+# iOS Metal / UIKit GUI Host
+#
+# Bridges UISession / UITree / A2uiSurfaceState ->
+# widget_tree_to_draw_ir_with_theme -> draw_ir_composition_at_device_scale ->
+# IosMetalSurfaceHost -> IosMetalFrameReceipt, with UIKit safe-area & keyboard
+# insets, UIScenePhase/IosLifecycleState handling, UITouch & UITextInput IME
+# dispatch, dirty/damage frame tracking, and deterministic Linux CI fallback
+# with honest HostSimulatedNoMetal provenance.
+#
+# Layering invariant: no compiler.* or app.* imports.
+
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosImeEvent,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceDescriptor,
+    IosSurfaceProvenance,
+    IosTouchPhase,
+    IosTouchPoint,
+    ios_display_metrics_default,
+    ios_safe_area_insets_zero,
+    ios_surface_descriptor_new
+}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DrawEdge,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrGlyphRunPayload,
+    DrawIrPoint,
+    DrawIrRect,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_source_gui_ast
+}
+use std.common.ui.widget.{UITree, UIEvent}
+use std.common.ui.a2ui.surface_state.{A2uiSurfaceState, a2ui_surface_to_ui_tree}
+use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_with_theme_font}
+use std.common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
+use std.common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use std.common.ui.theme_draw_ir_material.{theme_draw_ir_surface_initializer_color}
+use std.common.ui.wm_chrome_theme.{active_wm_theme_id, active_wm_theme_snapshot_unchecked}
+use std.nogc_sync_mut.ui.theme_package.{resolve_theme_alias, theme_package_render_snapshot}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.ios_metal_surface.{
+    IosMetalFrameReceipt,
+    IosMetalSurfaceHost
+}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+fn _resolve_session_theme_snapshot(session: UISession) -> ThemeRenderSnapshot:
+    val requested_theme = session.state.tree.theme_name()
+    val resolved_theme = resolve_theme_alias(requested_theme)
+    val active_id = active_wm_theme_id()
+    if active_id != "" and active_id == resolved_theme:
+        return active_wm_theme_snapshot_unchecked()
+    theme_package_render_snapshot(requested_theme)
+
+fn _translate_rect(rect: DrawIrRect, dx: i32, dy: i32) -> DrawIrRect:
+    if not rect.present:
+        return rect
+    DrawIrRect(
+        present: true,
+        x: rect.x + dx,
+        y: rect.y + dy,
+        width: rect.width,
+        height: rect.height
+    )
+
+fn _translate_points(points: [DrawIrPoint], dx: i32, dy: i32) -> [DrawIrPoint]:
+    var out: [DrawIrPoint] = []
+    for p in points:
+        out.push(DrawIrPoint(x: p.x + dx, y: p.y + dy))
+    out
+
+fn _translate_i32s(values: [i32], delta: i32) -> [i32]:
+    if delta == 0:
+        return values
+    var out: [i32] = []
+    for v in values:
+        out.push(v + delta)
+    out
+
+fn _translate_command(command: DrawIrCommand, dx: i32, dy: i32) -> DrawIrCommand:
+    if dx == 0 and dy == 0:
+        return command
+    var moved = command
+    moved.x = command.x + dx
+    moved.y = command.y + dy
+    moved.border_rect = _translate_rect(command.border_rect, dx, dy)
+    moved.content_rect = _translate_rect(command.content_rect, dx, dy)
+    moved.hit_rect = _translate_rect(command.hit_rect, dx, dy)
+    moved.clip_rect = _translate_rect(command.clip_rect, dx, dy)
+    moved.points = _translate_points(command.points, dx, dy)
+    var run: DrawIrGlyphRunPayload = command.glyph_run
+    run.xs = _translate_i32s(command.glyph_run.xs, dx)
+    run.ys = _translate_i32s(command.glyph_run.ys, dy)
+    moved.glyph_run = run
+    if val edge = command.edge:
+        var moved_edge: DrawEdge = edge
+        moved_edge.points = _translate_points(edge.points, dx, dy)
+        moved.edge = moved_edge
+    moved
+
+fn _translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
+    if dx == 0 and dy == 0:
+        return batch
+    var moved = batch
+    var emb = batch.embedding
+    emb.x = emb.x + dx
+    emb.y = emb.y + dy
+    moved.embedding = emb
+    var cmds: [DrawIrCommand] = []
+    for cmd in batch.commands:
+        cmds.push(_translate_command(cmd, dx, dy))
+    moved.commands = cmds
+    moved
+
+pub class IosMetalGuiHost:
+    surface_host: IosMetalSurfaceHost
+    insets: IosSafeAreaInsets
+    metrics: IosDisplayMetrics
+    lifecycle_state: IosLifecycleState
+    scene_phase: IosScenePhase
+    device_scale: i32
+    safe_x: i32
+    safe_y: i32
+    safe_w: i32
+    safe_h: i32
+    surface_w: i32
+    surface_h: i32
+    dirty: bool
+    pending_damage: [DamageRect]
+    rendered_frames: i64
+    skipped_frames: i64
+    touch_events_processed: i64
+    ime_events_processed: i64
+    ime_visible: bool
+    ime_marked_text: text
+    last_receipt: IosMetalFrameReceipt?
+    last_composition: DrawIrComposition?
+
+    static fn create(allow_software_fallback: bool = false, production_no_readback: bool = false) -> IosMetalGuiHost:
+        """Create an iOS Metal GUI host bridging UISession/UITree/A2UI to Engine2D."""
+        IosMetalGuiHost(
+            surface_host: IosMetalSurfaceHost.create(allow_software_fallback, production_no_readback),
+            insets: ios_safe_area_insets_zero(),
+            metrics: ios_display_metrics_default(),
+            lifecycle_state: IosLifecycleState.Uninitialized,
+            scene_phase: IosScenePhase.Inactive,
+            device_scale: 1,
+            safe_x: 0,
+            safe_y: 0,
+            safe_w: 0,
+            safe_h: 0,
+            surface_w: 0,
+            surface_h: 0,
+            dirty: true,
+            pending_damage: [],
+            rendered_frames: 0,
+            skipped_frames: 0,
+            touch_events_processed: 0,
+            ime_events_processed: 0,
+            ime_visible: false,
+            ime_marked_text: "",
+            last_receipt: None,
+            last_composition: None
+        )
+
+    static fn create_simulated_fallback() -> IosMetalGuiHost:
+        """Create a GUI host that prefers Metal and falls back to HostSimulatedNoMetal on Linux CI."""
+        IosMetalGuiHost.create(true, false)
+
+    static fn create_production_gpu_only() -> IosMetalGuiHost:
+        """Create a strict production iOS Metal host with GPU-only no-readback mode."""
+        IosMetalGuiHost.create(false, true)
+
+    me _recompute_safe_viewport():
+        if self.surface_w <= 0 or self.surface_h <= 0:
+            self.safe_x = 0
+            self.safe_y = 0
+            self.safe_w = 0
+            self.safe_h = 0
+            return
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val bottom_pt = if self.insets.keyboard_bottom > self.insets.bottom: self.insets.keyboard_bottom else: self.insets.bottom
+        val left_px = if self.insets.left > 0: (self.insets.left.to_i32() * k) else: 0
+        val right_px = if self.insets.right > 0: (self.insets.right.to_i32() * k) else: 0
+        val top_px = if self.insets.top > 0: (self.insets.top.to_i32() * k) else: 0
+        val bottom_px = if bottom_pt > 0: (bottom_pt.to_i32() * k) else: 0
+        val clamped_x = if left_px < self.surface_w: left_px else: self.surface_w
+        val clamped_y = if top_px < self.surface_h: top_px else: self.surface_h
+        val avail_w = self.surface_w - clamped_x - right_px
+        val avail_h = self.surface_h - clamped_y - bottom_px
+        self.safe_x = clamped_x
+        self.safe_y = clamped_y
+        self.safe_w = if avail_w > 1: avail_w else: 1
+        self.safe_h = if avail_h > 1: avail_h else: 1
+
+    me set_insets(insets: IosSafeAreaInsets):
+        """Apply UIKit safe-area and keyboard insets (in logical points) and mark full dirty."""
+        self.insets = insets
+        self._recompute_safe_viewport()
+        self.mark_full_damage()
+
+    me set_display_metrics(metrics: IosDisplayMetrics):
+        """Update display metrics and recompute integer device scale from scale_factor."""
+        self.metrics = metrics
+        self.surface_host.set_display_metrics(metrics)
+        val computed = metrics.scale_factor.to_i32()
+        self.device_scale = if computed >= 1: computed else: 1
+        self._recompute_safe_viewport()
+        self.mark_full_damage()
+
+    me set_device_scale(scale: i32):
+        """Override integer device-pixel ratio (clamped >= 1) and mark full dirty."""
+        self.device_scale = if scale >= 1: scale else: 1
+        self._recompute_safe_viewport()
+        self.mark_full_damage()
+
+    me attach_surface(descriptor: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Attach an IosSurfaceDescriptor (MTKView/CAMetalLayer) to the underlying surface host."""
+        val res = self.surface_host.attach_surface(descriptor)
+        if res.is_ok():
+            self.surface_w = descriptor.width_px.to_i32()
+            self.surface_h = descriptor.height_px.to_i32()
+            self.device_scale = if descriptor.scale_factor > 0: descriptor.scale_factor.to_i32() else: 1
+            self.lifecycle_state = IosLifecycleState.Active
+            self.scene_phase = IosScenePhase.Active
+            self._recompute_safe_viewport()
+            self.mark_full_damage()
+        res
+
+    me resize_surface(descriptor: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Handle rotation or UIKit bounds/scale changes on the active CAMetalLayer."""
+        val res = self.surface_host.resize_surface(descriptor)
+        if res.is_ok():
+            self.surface_w = descriptor.width_px.to_i32()
+            self.surface_h = descriptor.height_px.to_i32()
+            self.device_scale = if descriptor.scale_factor > 0: descriptor.scale_factor.to_i32() else: 1
+            self._recompute_safe_viewport()
+            self.mark_full_damage()
+        res
+
+    me detach_surface():
+        """Detach the CAMetalLayer/MTKView surface and pause rendering cleanly."""
+        self.surface_host.detach_surface()
+        self.scene_phase = IosScenePhase.Inactive
+
+    me suspend():
+        self.surface_host.suspend()
+
+    me resume():
+        self.surface_host.resume()
+        self.mark_full_damage()
+
+    me handle_memory_pressure():
+        """Handle iOS UIApplicationDidReceiveMemoryWarning."""
+        self.surface_host.handle_memory_pressure()
+        self.mark_full_damage()
+
+    me handle_scene_phase(phase: IosScenePhase) -> Result<text, text>:
+        """Apply UIScenePhase Active/Inactive/Background lifecycle transition."""
+        self.scene_phase = phase
+        match phase:
+            case IosScenePhase.Active:
+                self.lifecycle_state = IosLifecycleState.Active
+                self.resume()
+                Ok("scene-active")
+            case IosScenePhase.Inactive:
+                self.lifecycle_state = IosLifecycleState.Inactive
+                self.suspend()
+                Ok("scene-inactive")
+            case IosScenePhase.Background:
+                self.lifecycle_state = IosLifecycleState.Background
+                self.suspend()
+                self.handle_memory_pressure()
+                Ok("scene-background")
+
+    me handle_lifecycle_state(state: IosLifecycleState) -> Result<text, text>:
+        """Apply UIApplication lifecycle state transition."""
+        self.lifecycle_state = state
+        match state:
+            case IosLifecycleState.Active:
+                self.scene_phase = IosScenePhase.Active
+                self.resume()
+                Ok("app-active")
+            case IosLifecycleState.Inactive:
+                self.scene_phase = IosScenePhase.Inactive
+                self.suspend()
+                Ok("app-inactive")
+            case IosLifecycleState.Background:
+                self.scene_phase = IosScenePhase.Background
+                self.suspend()
+                self.handle_memory_pressure()
+                Ok("app-background")
+            case IosLifecycleState.Terminated:
+                self.scene_phase = IosScenePhase.Background
+                self.detach_surface()
+                Ok("app-terminated")
+            case _:
+                Ok("app-lifecycle-noted")
+
+    me dispatch_touch(session: UISession, touch: IosTouchPoint) -> Result<bool, text>:
+        """Translate a UITouch point (logical pts) into a UIEvent and mark dirty."""
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val px_x = (touch.x_pt.to_i32() * k) - self.safe_x
+        val px_y = (touch.y_pt.to_i32() * k) - self.safe_y
+        val lx = if px_x / k >= 0: px_x / k else: 0
+        val ly = if px_y / k >= 0: px_y / k else: 0
+        match touch.phase:
+            case IosTouchPhase.Began:
+                session.dispatch(UIEvent.TouchPress(x: lx, y: ly))
+            case IosTouchPhase.Moved:
+                session.dispatch(UIEvent.TouchMove(x: lx, y: ly))
+            case IosTouchPhase.Stationary:
+                return Ok(false)
+            case IosTouchPhase.Ended:
+                session.dispatch(UIEvent.TouchRelease(x: lx, y: ly))
+            case IosTouchPhase.Cancelled:
+                session.dispatch(UIEvent.TouchRelease(x: lx, y: ly))
+        self.touch_events_processed = self.touch_events_processed + 1
+        self.mark_full_damage()
+        Ok(true)
+
+    me dispatch_ime(session: UISession, ime: IosImeEvent) -> Result<bool, text>:
+        """Translate a UITextInput IME event into UISession updates and mark dirty."""
+        match ime:
+            case IosImeEvent.Show:
+                self.ime_visible = true
+            case IosImeEvent.Hide:
+                self.ime_visible = false
+            case IosImeEvent.InsertText(text_val):
+                val target = if session.state.focused_id != "": session.state.focused_id else: "ime-input"
+                session.dispatch(UIEvent.InputChange(target_id: target, value: text_val))
+                self.ime_marked_text = ""
+            case IosImeEvent.SetMarkedText(text_val, _, _):
+                self.ime_marked_text = text_val
+            case IosImeEvent.UnmarkText:
+                self.ime_marked_text = ""
+            case IosImeEvent.DeleteBackward:
+                session.dispatch(UIEvent.KeyPress(key: "Backspace"))
+        self.ime_events_processed = self.ime_events_processed + 1
+        self.mark_full_damage()
+        Ok(true)
+
+    me sync_a2ui_surface(session: UISession, surface: A2uiSurfaceState) -> Result<UITree, text>:
+        """Lower an A2uiSurfaceState into UITree, update the shared UISession, and mark dirty."""
+        val tree = match a2ui_surface_to_ui_tree(surface):
+            case Ok(t): t
+            case Err(e): return Err(e)
+        session.update_tree(tree)
+        self.mark_full_damage()
+        Ok(tree)
+
+    me render_a2ui_surface(
+        session: UISession,
+        surface: A2uiSurfaceState,
+        timestamp_ns: i64 = 0
+    ) -> Result<IosMetalFrameReceipt, text>:
+        """Lower an A2uiSurfaceState onto UISession and render it to the iOS Metal surface."""
+        match self.sync_a2ui_surface(session, surface):
+            case Ok(_): pass_do_nothing
+            case Err(e): return Err(e)
+        self.render_session(session, timestamp_ns)
+
+    me mark_dirty(rect: DamageRect):
+        """Record a damaged surface region for the next frame."""
+        self.dirty = true
+        self.pending_damage.push(rect)
+
+    me mark_full_damage():
+        """Mark the entire active surface as damaged."""
+        self.dirty = true
+        if self.surface_w > 0 and self.surface_h > 0:
+            self.pending_damage = [DamageRect(x: 0u32, y: 0u32, width: self.surface_w.to_u32(), height: self.surface_h.to_u32())]
+        else:
+            self.pending_damage = []
+
+    me clear_dirty():
+        self.dirty = false
+        self.pending_damage = []
+
+    me build_composition(session: UISession) -> DrawIrComposition:
+        """Lower UISession widget tree via widget_tree_to_draw_ir_with_theme and scale by device_scale."""
+        val root = session.state.tree.root_node()
+        val snapshot = _resolve_session_theme_snapshot(session)
+        val backend_target = if self.surface_host.is_gpu_backed():
+            DRAW_IR_BACKEND_GPU
+        else:
+            DRAW_IR_BACKEND_CPU
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val sw = if self.safe_w > 0: self.safe_w else: 1
+        val sh = if self.safe_h > 0: self.safe_h else: 1
+        val logical_w = if sw / k >= 1: sw / k else: 1
+        val logical_h = if sh / k >= 1: sh / k else: 1
+        val raw = widget_tree_to_draw_ir_with_theme_font(root, logical_w, logical_h, backend_target, snapshot)
+        val scaled = draw_ir_composition_at_device_scale(raw, k)
+        val covers_full = (self.safe_x == 0 and self.safe_y == 0 and
+            logical_w * k == self.surface_w and logical_h * k == self.surface_h)
+        if covers_full or self.surface_w <= 0 or self.surface_h <= 0:
+            self.last_composition = Some(scaled)
+            return scaled
+        val bg_color = theme_draw_ir_surface_initializer_color(snapshot)
+        val bg_emb = draw_ir_embedding_config(
+            "ios-safe-bg", "safe-bg", 0, 0, self.surface_w, self.surface_h, 0, 1000, false
+        )
+        val bg_cmd = draw_ir_rect("ios-safe-viewport-bg", 0, 0, self.surface_w, self.surface_h, bg_color)
+        val bg_src = draw_ir_source_gui_ast("safe-bg", "ios-safe-area", "1")
+        val bg_batch = draw_ir_batch_with_source("ios-safe-bg", backend_target, bg_emb, [bg_cmd], bg_src)
+        var out_batches: [DrawIrBatch] = [bg_batch]
+        for b in scaled.batches:
+            out_batches.push(_translate_batch(b, self.safe_x, self.safe_y))
+        val composed = draw_ir_composition(
+            scaled.composition_id,
+            scaled.scene_key,
+            scaled.backend_target,
+            out_batches
+        )
+        self.last_composition = Some(composed)
+        composed
+
+    me render_session(session: UISession, timestamp_ns: i64 = 0) -> Result<IosMetalFrameReceipt, text>:
+        """Render the current UISession onto the attached iOS Metal surface, skipping if detached/paused."""
+        if not self.surface_host.is_ready():
+            self.skipped_frames = self.skipped_frames + 1
+            return Err("surface-detached-or-paused")
+        val composition = self.build_composition(session)
+        val damage = self.pending_damage
+        match self.surface_host.render_composition(composition, damage, timestamp_ns):
+            Ok(receipt):
+                self.rendered_frames = self.rendered_frames + 1
+                self.last_receipt = Some(receipt)
+                self.clear_dirty()
+                Ok(receipt)
+            Err(err):
+                Err(err)
+
+    me render_if_dirty(session: UISession, timestamp_ns: i64 = 0) -> Result<IosMetalFrameReceipt?, text>:
+        """Render only when dirty and surface is ready; skips cleanly while detached/paused."""
+        if not self.surface_host.is_ready():
+            self.skipped_frames = self.skipped_frames + 1
+            return Ok(None)
+        if not self.dirty:
+            return Ok(None)
+        match self.render_session(session, timestamp_ns):
+            Ok(receipt): Ok(Some(receipt))
+            Err(err): Err(err)
+
+    fn read_pixels() -> [u32]:
+        self.surface_host.read_pixels()
+
+    fn pixel_checksum() -> u64:
+        val px = self.read_pixels()
+        if px.len() == 0:
+            return 0u64
+        val cs = engine2d_pixel_checksum(px, self.surface_w.to_i64())
+        if cs > 0: cs.to_u64() else: 0u64
+
+    fn is_attached() -> bool:
+        self.surface_host.is_attached()
+
+    fn is_paused() -> bool:
+        self.surface_host.is_paused()
+
+    fn provenance() -> IosSurfaceProvenance:
+        self.surface_host.current_provenance()
+
+    me shutdown():
+        self.surface_host.shutdown()
+
+export IosMetalGuiHost

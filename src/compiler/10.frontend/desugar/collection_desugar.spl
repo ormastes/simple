@@ -7,7 +7,6 @@
 # Patterns handled:
 #   Pattern A:  x = x + [item]           →  x.push(item)
 #   Pattern A2: x = x + [a, b, c]        →  (no rewrite — multi-element literal)
-#   Pattern B:  x = x + other_arr        →  x.merge(other_arr)
 #   Pattern C:  x += [item]              →  x.push(item)   (other `+=` is left alone)
 #   Pattern D:  dict[k] = dict[k] + [x]  →  dict[k].push(x)
 #   Pattern E:  x = x.push(item)         →  x.push(item)  (drop redundant assign)
@@ -15,7 +14,6 @@
 #
 # Safety: The rewrite is valid because:
 #   - .push(item) mutates the array in-place (O(1) amortized)
-#   - .merge(arr) extends the array in-place (O(m))
 #   - x = x + [item] creates a NEW array each time (O(n) per call → O(n²) in loop)
 #   - The patterns only match when LHS target == LHS of + (same variable)
 
@@ -25,8 +23,6 @@ use compiler.frontend.core._AstExpr.nodes.{
     EXPR_ASSIGN, EXPR_BINARY, EXPR_ARRAY_LIT, EXPR_IDENT,
     EXPR_METHOD_CALL, EXPR_COMPOUND_ASSIGN, EXPR_INDEX,
     EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_LIST_COMP,
-    EXPR_INT_LIT, EXPR_FLOAT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT,
-    EXPR_UNARY, EXPR_INTERPOLATED_STRING, EXPR_SUFFIXED_LIT,
     expr_count
 }
 use compiler.core.ast_stmt.{STMT_FOR, STMT_ASSIGN, STMT_EXPR, stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_set_expr, stmt_set_tag, stmt_count}
@@ -44,7 +40,8 @@ fn collection_desugar_rewrite_count() -> i64:
 # Main Entry Point
 # ============================================================================
 
-fn desugar_collections(start_from: i64, stmt_start: i64):
+@allow(primitive_api)  # reason: flat AST pool start indices for collection desugaring
+pub fn desugar_collections(start_from: i64, stmt_start: i64):
     """Scan expression and statement arenas from start_from/stmt_start and rewrite
     collection anti-patterns. Called after parsing each file so only new nodes
     are processed.
@@ -132,54 +129,7 @@ fn desugar_collections_static(start_from: i64, stmt_start: i64):
         j = j + 1
 
 # ============================================================================
-# Scalar-addend gate (bug: collection_desugar_scalar_merge_rewrite_2026-07-29)
-# ============================================================================
-#
-# This pass runs at the AST level, BEFORE type-checking, so it has no type
-# oracle: it cannot ask "is this addend a collection?". What it CAN honestly
-# know is the addend's *syntactic shape*. A handful of shapes are provably
-# NOT a collection value under any type-checked program, because Simple has
-# no `+` overload that takes a bare int/float/bool/string literal, a unary
-# expression, or a nested arithmetic (`Binary`) expression on one side and a
-# collection on the other:
-#   - int/float/bool literal addend  -> can only be scalar arithmetic
-#   - string literal / interpolated-string addend -> can only be text
-#     concatenation (there is no `list.merge("literal")` single-item form;
-#     that sugar is spelled `list = list + [item]`, i.e. Pattern A)
-#   - unary (`-x`, `not x`) or binary (`a + b`) addend -> can only be a
-#     scalar/text arithmetic sub-expression
-# Pattern B is gated on NOT matching any of these shapes. It still fires for
-# identifier / field-access / index / call-result addends (e.g.
-# `a = a + d1`, `buf = buf + mock_u32_to_bytes(...)`) because those shapes
-# are genuinely ambiguous without type info and real collection-merge code
-# in this codebase (e.g. archive_parser_spec.spl byte-array concatenation)
-# depends on the rewrite firing there. That ambiguity is a pre-existing,
-# separate, out-of-scope concern -- this gate only removes the *provably*
-# wrong cases.
-fn is_definite_scalar_addend(e: i64) -> bool:
-    """True when `e`'s AST shape can only ever be a scalar/text value, never
-    a collection -- so rewriting `target = target + e` into a `.merge(e)`
-    MethodCall would be wrong regardless of `target`'s (unknown) type."""
-    val tag = expr_owner_tag(e)
-    # EXPR_SUFFIXED_LIT (`1i64`, `2u8`, `1.5f32`) is a DISTINCT arena tag from
-    # EXPR_INT_LIT/EXPR_FLOAT_LIT -- a suffixed literal is NOT tagged as a
-    # plain int/float literal. Omitting it let `c.n = c.n + 1i64` fall through
-    # this gate, so Pattern B below rewrote it into `c.n.merge(1i64)`; `merge`
-    # has no MIR lowering, so EVERY native/AOT build of a program that
-    # increments a scalar by a suffixed literal died with
-    # `unresolved method call: merge`. Proven by an A/B pair that differs in
-    # exactly one character: `c.n = c.n + 1i64` failed to native-build while
-    # `c.n = c.n + 1` built fine. A suffixed numeric literal can no more be a
-    # collection than a bare one. EXPR_CAST is deliberately NOT listed here:
-    # `x as [i64]` casts to a COLLECTION, so gating on it would wrongly
-    # suppress a legitimate Pattern B rewrite.
-    tag == EXPR_INT_LIT or tag == EXPR_FLOAT_LIT or tag == EXPR_BOOL_LIT or
-        tag == EXPR_STRING_LIT or tag == EXPR_INTERPOLATED_STRING or
-        tag == EXPR_SUFFIXED_LIT or
-        tag == EXPR_UNARY or tag == EXPR_BINARY
-
-# ============================================================================
-# Pattern A/B/D/E: x = x + [item] / x = x + arr / dict[k] / x = x.push()
+# Patterns A/D/E: x = x + [item] / dict[k] / x = x.push()
 # ============================================================================
 
 fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: i64):
@@ -189,11 +139,13 @@ fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: 
         return
 
     # Pattern E: x = x.push(item) → x.push(item)
-    # Drop redundant assignment wrapping an in-place mutation
+    # Drop redundant assignment wrapping an in-place mutation.
+    # A value-returning user merge (for example Rect2.merge) still needs the
+    # assignment so the caller retains its result.
     if expr_owner_tag(value) == EXPR_METHOD_CALL:
         val method = expr_owner_str(value)
         val receiver = expr_owner_left(value)
-        if method == "push" or method == "merge":
+        if method == "push":
             if exprs_refer_same(target, receiver):
                 if assign_stmt >= 0:
                     stmt_set_expr(assign_stmt, value)
@@ -240,21 +192,7 @@ fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: 
         # Multi-element array literal [a, b, c] — don't rewrite
         return
 
-    # Scalar-addend gate: leave plain Assign(Binary(+, ...)) alone.
-    if is_definite_scalar_addend(rhs_right):
-        return
-
-    # Pattern B: x = x + other_arr → x.merge(other_arr)
-    expr_owner_tag_set(out_expr, EXPR_METHOD_CALL)
-    expr_owner_left_set(out_expr, target)
-    expr_owner_str_set(out_expr, "merge")
-    expr_owner_args_set(out_expr, [rhs_right])
-    expr_owner_right_set(out_expr, -1)
-    if assign_stmt >= 0:
-        expr_set_span(out_expr, expr_get_span(target))
-        stmt_set_expr(assign_stmt, out_expr)
-        stmt_set_tag(assign_stmt, STMT_EXPR)
-    _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+    # Keep ambiguous addition intact for the type-aware lowering paths.
 
 fn try_rewrite_assign(e: i64):
     try_rewrite_assign_pair(expr_owner_left(e), expr_owner_right(e), e, -1)

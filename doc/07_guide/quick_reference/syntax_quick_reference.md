@@ -14,6 +14,7 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 - [Ownership Capabilities (`iso`/`mut`)](#ownership-capabilities-isomut)
 - [Short Grammar](#short-grammar)
 - [Type & Function Aliases](#type--function-aliases)
+- [Lazy Imports (`use lazy`)](#lazy-imports-use-lazy)
 - [Strings](#strings)
 - [Numbers](#numbers)
 - [Collections](#collections)
@@ -69,10 +70,57 @@ val count = 42
 var total = 0
 var items = []
 
-# Type annotations (optional in interpreter, required in compiler mode)
+# Type annotations (optional on locals; see "Type Annotations, Inference and `any`" below)
 val name: text = "Alice"
 var count: i64 = 0
 ```
+
+### Type Annotations, Inference and `any`
+
+Owner decision 2026-11-27, **staged: warning first, then error**. Design:
+`doc/05_design/language/type_system/no_any_inference_generics.md`.
+
+```simple
+val name: text = "Alice"            # locals: annotation optional, type inferred
+var count = 0                        # i64
+
+pub fn area(w: f64, h: f64) -> f64:  # pub / cross-module: annotate params + return
+    w * h
+
+fn half(x):                          # private: inferred from body + same-module calls
+    x / 2.0                          # -> one copy, f64 -> f64
+
+fn first(xs):                        # private, called with [i64] and [text]:
+    xs[0]                            # implicit generic (capped number of instances)
+```
+
+| Where | Rule |
+|-------|------|
+| Body locals | inferred |
+| `pub` / exported / cross-module functions, fields, `extern fn` | must be annotated |
+| Private function, call sites agree | inferred, one monomorphic copy |
+| Private function, call sites disagree | implicit generic, instances capped and deduplicated |
+| Over the cap, polymorphic recursion, higher-rank | compile error: annotate |
+| `if`/`match` arms of different types | compile error naming both arms (int/float arms widen to float); lands with plan stage S1 |
+| Type cannot be determined | compile error, never a fallback to `any` |
+| `any`, `[any]` | only inside `unsafe` and in script mode |
+
+An unannotated parameter is a type variable, **not** `any`. For mixed data use
+an `enum` (closed set of cases). Trait objects (`dyn Trait`) are the intended
+answer for an open set, but the self-hosted compiler cannot yet dispatch a
+trait call with several implementors, so do not migrate onto `dyn Trait` yet.
+`unsafe` means any `unsafe:` block or `@unsafe` function; no extra capability
+is needed. **Script mode is a property of the source file, set by file kind
+and config, not by how the file is run:** `.shs` and `.sscript` are script by
+default, `.spl` is compiled (even with top-level statements); a file-header
+attribute, CLI flag or `simple.sdn` row can change it, most local wins. The
+interpreter also runs compiled-mode source, as `bin/simple test` does, and
+applies the compiled rules to it. A module a script imports is still checked
+as safe code. Generics are being moved to per-type copies (monomorphization).
+Precedence: `@source_mode(...)` in the file header, then `--source-mode`, then
+`simple.sdn` `[source_mode]`, then file kind. Spec files (`*_spec.spl`) and
+examples are compiled mode. None of this is enforced in default builds yet
+(the arm rule lands with plan stage S1); see the design doc §3.2, §6 and §12.
 
 ---
 
@@ -198,6 +246,55 @@ fn new_func = old_func  # Non-deprecated alias
 ```
 
 **Note:** Aliases are resolved at compile-time to their targets. No runtime overhead.
+
+---
+
+## Lazy Imports (`use lazy`)
+
+```simple
+use lazy app.tools.heavy.{heavy_fn, HeavyType}
+use lazy app.tools.heavy            # namespace: heavy.f()
+use lazy app.tools.heavy.*          # glob
+```
+
+- Interpreted lanes (the seed with `SIMPLE_EXECUTION_MODE=interpret`, and the
+  pure-Simple interpreter): the module is **not opened, parsed or evaluated**
+  at import time. It loads on the first use of a name the import binds: a
+  call, a constructor, `Type.new()`, `Enum.Variant`, a constant read, or
+  `ns.f()`.
+- Its top-level code (initializers and statements such as `print`) runs once,
+  at that first use, exactly as an eager import would run it. Before first use
+  it costs nothing (no parse, no RSS), and an unused lazy import of a broken
+  module never fails.
+- A load failure (missing file, parse error, unprovided name, a failing
+  top-level initializer) is reported at first use, and the same error is
+  reported at every later use; the failed initialization is never re-run.
+- Name visibility matches the eager `use`: a bare call resolves through the
+  module's own named, namespace (`use lazy pkg.m`) and glob imports, and
+  through another module's named import of exactly that name. An unknown name
+  never loads another module's pending glob or namespace import.
+- An importer's use-list error (a private or unprovided name) is reported to
+  that importer only; other importers of the module are unaffected.
+- An isolated worker thread (`thread_spawn`) gets a copy of the pending lazy
+  imports and loads the module on its own first use, into its own copy of the
+  module state: a module first used on several workers runs its top-level side
+  effects once per worker.
+- Once loaded it behaves like an eager `use` (same bindings, same globals).
+- JIT lane (the seed's default `run`): the JIT compiles before `main` runs and
+  cannot load a module at runtime first use. A `use lazy` whose importing module
+  names a name it binds anywhere outside its `use` lines (code, comment or
+  string; a glob, including the single-segment `use lazy m`, always counts) is
+  loaded at startup, as an eager `use` is. One the importer never names is
+  not flattened, lowered or compiled, unless
+  another module's code that `main` can reach names it (then the closure is
+  loaded eagerly). A nested module's lazy target is still read for signature
+  types. A deferred module's top-level initializers do not run, as on the
+  interpreter lane.
+- Native and compile lanes need the whole closure up front and still load
+  `use lazy` eagerly.
+- Seed limits: the load is triggered by a failed name lookup, so a local or
+  eager definition with the same name wins. A lazy name first used only as an
+  assignment target or in a pattern does not trigger the load.
 
 ---
 
@@ -482,9 +579,13 @@ s.char_at(99)                       # "" (char_at keeps its over-run policy)
   (`177e47d13d9`). Spec: `test/01_unit/lib/text/text_len_units_spec.spl`.
 - A `char` is not a condition: `if c:` / `while c:` is a type error. Write
   `c != '\0'`.
-- Staged warnings (non-exhaustive match, `Any` outside `unsafe:`, char used as
+- Staged warnings (non-exhaustive match, `any` outside `unsafe:` or script mode,
+  unannotated `pub` functions, char used as
   `i64`, char-vs-text compare, new `'...'` raw strings) become errors once
-  Windows, macOS and Linux all have a working self-hosted Simple binary.
+  Windows, macOS and Linux all have a working self-hosted Simple binary. For
+  the `any` and annotation rules the flip additionally needs empty migration
+  baselines for `src/`; the one exception proposed is disagreeing `if`/`match`
+  arms, an error from the start (design doc §12).
 - **Lexer switch is staged:** until it lands (after the stage3 self-build
   passes) the old multi-scalar `'...'` raw-string form still lexes; do not
   write new ones (`scripts/check/check-no-single-quoted-raw-string.shs`).
@@ -767,6 +868,27 @@ fn greet(name: text):
     print "Hello, {name}!"
 ```
 
+Only a function body's FINAL expression is its implicit return. A `match` or `if/else`
+used as a statement (e.g. at the end of an `if` body followed by more code) has its value
+dropped, so it needs an explicit `return`. Lint `DISCARDED-VALUE-001` warns on the
+literal-arm case.
+
+```text
+fn label(ok: bool, k: i64) -> text:
+    if ok:
+        match k:                    # WRONG: value dropped, falls through
+            1: "one"
+            _: "other"
+    "fallback"
+
+fn label(ok: bool, k: i64) -> text:
+    if ok:
+        return match k:             # RIGHT: explicit return
+            1: "one"
+            _: "other"
+    "fallback"
+```
+
 ### Multi-Return Tuples
 
 ```text
@@ -812,6 +934,15 @@ fn sum(numbers...):
 sum(1, 2, 3, 4, 5)                  # 15
 ```
 
+### text.to_int() is Option (2026-12-04)
+
+`text.to_int()` returns `i64?`: `Some(n)` for a valid integer (surrounding
+whitespace and a sign are accepted), `None` for empty/invalid/overflowing
+text. Use `s.to_int() ?? default` or `match`. It is the same parse as
+`parse_int`. Numeric `to_int` (`f64`, `i32`, enum, bool) still returns `i64`,
+and `to_i64`/`to_i32` on text keep their lenient raw behaviour. For a character
+code use `ch.char_code_at(0)`, not `ch.to_int()`.
+
 ### Lambda Syntax
 
 ```text
@@ -820,7 +951,7 @@ val double = \x: x * 2
 val add = \a, b: a + b
 
 # With type annotations
-val parse = \s: text: s.to_int()
+val parse = \s: text: s.to_int() ?? 0   # text.to_int() is i64?
 
 # Block form
 val process = \x:
@@ -1109,6 +1240,12 @@ match result:
 
 They compile to identical code. Use `()` for expression contexts, `pass` for clarity in statement contexts.
 
+**`pass` is reserved as a free-function and parameter name.** `pass(message)` is the
+pass-with-message statement, so a bare call can never reach a user function:
+`fn pass(x: i64)` at module level is a compile error (`reserved keyword 'pass' cannot
+be used as a function name`). Members stay legal because they are reached through
+`.`: `static fn pass(..)` / `fn pass(self)` called as `T.pass(..)` / `obj.pass()`.
+
 ---
 
 ## Operators
@@ -1176,6 +1313,27 @@ data->filter(min: 0)->sort()    # Chainable
 x?.y        # Safe navigation
 x ?? y      # Null coalescing
 x.?         # Existence check (is present/non-empty)
+```
+
+### Multi-line Operator Continuation
+
+Owner decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`):
+a line starting with ANY binary operator (`+`, `-`, `*`, `/`, `%`, `**`, `|>`, `and`, `or`, comparison/equality ops, `??`, `as`, bitwise/shift ops, etc.) at the **same indent** (or deeper indent) as the previous expression line continues that expression.
+
+```text
+val msg = "DirtyRect(sid=" + r.surface_id.to_text()
++ " x=" + r.x.to_text()
++ " y=" + r.y.to_text()
+
+# Standalone negative return at the same indent must use `return -1`
+# (otherwise `-1` continues the previous expression line):
+fn find_idx(c: text) -> i64:
+    if c == "f": return 15
+    return -1
+
+# Deref assignment immediately after an expression line at the same indent
+# must be parenthesized so `*` is not parsed as binary multiplication:
+(*ptr) = value
 ```
 
 ---
@@ -1303,6 +1461,17 @@ val formula = m{ x^2 + 2*x*y + y^2 }
 ```text
 val result = 5 xor 3    # Bitwise XOR: 6
 ```
+
+### `@simd` (data-parallel kernel intent)
+
+```text
+@simd                       # one intent; the iteration domain decides
+fn scale(xs: [f32]): ...    # outside gpu.tiles: CPU SIMD vectorization
+# for t in gpu.tiles(c):    # inside a tile domain: cooperative GPU (SIMT)
+```
+
+Owner decision 2026-11-30 ("One intent, target decides"): same annotation,
+domain resolves semantics. See `doc/05_design/compiler/simple_tile_dsl_2026-11-29.md` section 2.2.
 
 ---
 

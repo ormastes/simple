@@ -1,5 +1,34 @@
 # @tag:in-development
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+# @req REQ-PSC-004
+"""
+## Purpose and audience
+Executable spec of the collection-profile identity that the native-build warm
+receipt carries. Owners are the maintainers of
+`src/app/cli/native_build_collection_profile_digest.spl`; readers are build and
+cache authors who need to know that a warm receipt cannot be reused after the
+`.sprof` feedback file changes, even when its path stays the same.
+## Operator workflow
+Run: bin/simple test test/01_unit/app/cli/native_build_warm_collection_profile_spec.spl
+The scenario writes a temporary `.sprof` file under the platform temp directory,
+digests it through `--collection-profile <path>` and the equals spelling,
+rewrites the bytes, digests again, and deletes the file.
+## Compatibility and limitations
+The spec is tagged in-development: it tracks the merge fallout recorded in the
+linked bug report and is skipped in whole-suite runs. It pins only the digest
+function, not the warm-receipt store that consumes it. The digest is a
+SHA-256 hex string, so its text length is fixed.
+## Verification guidance and troubleshooting
+A failure means a missing profile is treated as present, an option without a
+path is accepted, two different byte contents map to one identity, or a deleted
+profile still yields a digest. Check the digest helper before the receipt code.
+"""
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: native-build-warm-profile-identity
+
 use std.spec.*
 use std.io.{file_write, file_delete, time_now_unix_micros}
 use std.env.platform.{get_temp_dir}
@@ -9,21 +38,26 @@ extern fn rt_getpid() -> i64
 
 describe "native-build warm receipt collection profile identity":
     it "rejects a missing profile and changes identity when bytes change at one path":
+        # @req REQ-PSC-004
+        step("Digest a build with no profile option and then with a profile option that has no path")
         val absent = native_build_warm_collection_profile_digest(["--entry=probe.spl"])
         expect(absent[0]).to_be(true)
         expect(absent[1]).to_equal("")
         expect(native_build_warm_collection_profile_digest(["--collection-profile"])[0]).to_be(false)
+        step("Write a first profile file and digest it through the separated option form")
         val path = get_temp_dir() + "/simple_warm_collection_{rt_getpid()}_{time_now_unix_micros()}.sprof"
         expect(file_write(path, "first profile bytes")).to_be(true)
         val first = native_build_warm_collection_profile_digest([
             "--collection-profile", path])
         expect(first[0]).to_be(true)
-        expect(first[1].len()).to_equal(64)
+        expect(first[1].len()).to_equal(64)  # oracle: SHA-256 hex digest is 64 characters
+        step("Overwrite the same path with different bytes and digest through the equals option form")
         expect(file_write(path, "different profile bytes")).to_be(true)
         val second = native_build_warm_collection_profile_digest([
             "--collection-profile=" + path])
         expect(second[0]).to_be(true)
-        expect(second[1].len()).to_equal(64)
+        expect(second[1].len()).to_equal(64)  # oracle: SHA-256 hex digest is 64 characters
+        step("Check the identity changed, then delete the file and require the digest to fail")
         expect(second[1] == first[1]).to_be(false)
         expect(file_delete(path)).to_be(true)
         expect(native_build_warm_collection_profile_digest([

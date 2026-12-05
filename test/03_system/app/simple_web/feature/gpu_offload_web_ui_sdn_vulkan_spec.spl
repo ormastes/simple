@@ -1,0 +1,75 @@
+# @req REQ-WEB-OFFLOAD-001 REQ-WEB-OFFLOAD-002
+# @cover src/app/html_layout_compare/main.spl 10%
+# @tag: system, simple_web, vulkan, gpu_offload
+"""
+## Purpose and audience
+The compare app renders the `.ui.sdn` page v14 (UI kitchen sink, fluid_dark)
+through the same engine2d HTML entry as every HTML page, so its vulkan lane is
+judged against the engine2d-software CPU oracle with device readback
+provenance. This manual is for anyone reading the layout suite verdict.
+Category: Testing.
+## Operator workflow
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json <vulkan seed> test test/03_system/app/simple_web/feature/gpu_offload_web_ui_sdn_vulkan_spec.spl
+<vulkan seed> run src/app/html_layout_compare/main.spl -- --suite layout --compare-backends software,vulkan --filter v14
+## Compatibility and limitations
+Needs a runtime built with the vulkan feature and a Vulkan device. A host
+without one prints `[lane] v14 vulkan: not exercised` and asserts nothing, like
+the other GPU offload specs; the compare app's own gate still counts such a
+lane as not exercised and fails its VERDICT, never a pass. v02 is rendered on vulkan
+first so the v14 frame is not the process's first Vulkan frame.
+## Verification guidance and troubleshooting
+A RED here means v14's vulkan frame lacks device readback provenance (for
+example `no_readback_api_ui_sdn`) or differs from the CPU oracle.
+"""
+# @manual_section: primary
+
+use std.spec.{describe, slow_it, expect}
+use std.spec.step
+use app.html_layout_compare.main.{
+    CompareVariationSpec, compare_default_resources, _compare_render_variation_with_backend
+}
+use app.html_layout_compare.parity_gate.{gate_lane_verdict, gate_pixel_mismatches}
+use std.io_runtime.{dir_create_all}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+
+fn v02_spec() -> CompareVariationSpec:
+    CompareVariationSpec(
+        id: "v02", title: "warm-up", width: 520, height: 340, category: "Images & Float",
+        tags: ["Float"], html_path: "examples/browser/html_layout_compare/pages/v02.html"
+    )
+
+fn v14_spec() -> CompareVariationSpec:
+    CompareVariationSpec(
+        id: "v14", title: "UI Kitchen Sink App Window", width: 960, height: 640, category: "Full App",
+        tags: ["Full App", "Kitchen Sink", "960x640"], html_path: "examples/06_io/ui/demo_kitchen_sink.ui.sdn"
+    )
+
+describe "Simple Web .ui.sdn page on Vulkan":
+    slow_it "renders v14 on vulkan with device readback and matches the CPU oracle":
+        # @req REQ-WEB-OFFLOAD-001
+        val vk_gate = Engine2D.probe_backend_viable("vulkan")
+        if not backend_probe_initialized_or_note(vk_gate):
+            print "[lane] v14 vulkan: not exercised (probe not initialized: {vk_gate.reason})"
+        else:
+            val out_dir = "build/test_out/gpu_offload_web_ui_sdn_vulkan"
+            _ = dir_create_all(out_dir)
+            val resources = compare_default_resources()
+            step("Warm the Vulkan device with v02 so v14 is not the first frame")
+            val (_w_rec, _w_frame) = _compare_render_variation_with_backend(
+                v02_spec(), resources, out_dir, "{out_dir}/chrome", "vulkan", false
+            )
+            step("Render the v14 CPU oracle (engine2d software)")
+            val (_c_rec, cpu) = _compare_render_variation_with_backend(
+                v14_spec(), resources, out_dir, "{out_dir}/chrome", "software", false
+            )
+            expect(cpu.pixels.len()).to_equal(960 * 640)
+            step("Render v14 on vulkan: exercised with device readback provenance")
+            val (_g_rec, gpu) = _compare_render_variation_with_backend(
+                v14_spec(), resources, out_dir, "{out_dir}/chrome", "vulkan", false
+            )
+            val v = gate_lane_verdict(gpu.provenance)
+            expect(v.exercised).to_equal(true)
+            expect(v.source).to_equal("device_readback")
+            step("v14 vulkan matches the CPU oracle bit-exactly")
+            expect(gate_pixel_mismatches(cpu.pixels, gpu.pixels)).to_equal(0)

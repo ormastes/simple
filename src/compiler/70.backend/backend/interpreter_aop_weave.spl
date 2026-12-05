@@ -1,4 +1,6 @@
 use compiler.frontend.core.aop_predicate_parser.{aop_predicate_tokens, validate_predicate_tokens}
+use compiler.frontend.join_point_attr_registry.{join_point_attr_names_of}
+use compiler.hir.hir_types.{HirAttrAccessV1, hir_attr_access_kind_name_v1}
 
 # Interpreter AOP Weaving (task #31)
 #
@@ -89,7 +91,48 @@ fn interp_aop_skip_balanced(tokens: [text], open_idx: i64) -> i64:
         i = i + 1
     i
 
-fn interp_aop_eval_selector(tokens: [text], pos: i64, fn_name: text) -> InterpAopBoolResult:
+struct InterpAopTargetContext:
+    fn_name: text
+    module_path: text
+    attributes: [text]
+    access_kind: text
+    field_target: text
+    is_semantic_artifact: bool
+
+fn interp_aop_is_semantic_artifact_attr(attributes: [text]) -> bool:
+    for a in attributes:
+        if a == "semantic_artifact" or a.starts_with("semantic_artifact"):
+            return true
+    false
+
+fn _interp_aop_join_inner_tokens(tokens: [text], open_idx: i64, close_idx: i64) -> text:
+    var out = ""
+    var idx = open_idx + 1
+    val end_idx = close_idx - 1
+    while idx < end_idx:
+        out = out + tokens[idx]
+        idx = idx + 1
+    out
+
+fn _interp_aop_field_tail(field_target: text) -> text:
+    if field_target == "":
+        return ""
+    val parts = field_target.split(".")
+    if parts.len() == 0:
+        return field_target
+    parts[parts.len() - 1]
+
+fn _interp_aop_match_field_pattern(pattern: text, field_target: text) -> bool:
+    if field_target == "":
+        return false
+    if interp_aop_glob(pattern, field_target):
+        return true
+    val tail = _interp_aop_field_tail(field_target)
+    if tail != "" and interp_aop_glob(pattern, tail):
+        return true
+    false
+
+fn interp_aop_eval_selector_target(tokens: [text], pos: i64, ctx: InterpAopTargetContext) -> InterpAopBoolResult:
     val name = tokens[pos]
     val p = pos + 1
     if p >= tokens.len() or tokens[p] != "(":
@@ -97,66 +140,86 @@ fn interp_aop_eval_selector(tokens: [text], pos: i64, fn_name: text) -> InterpAo
     val open_idx = p
     val close_idx = interp_aop_skip_balanced(tokens, open_idx)
     if name == "execution":
-        # inner tokens: [RET, QNAME, "(", ...args..., ")"] — only QNAME (the
-        # function-name glob) is matched; return type and arg patterns are
-        # accepted but not filtered (core scope).
+        if ctx.access_kind != "" or ctx.is_semantic_artifact or interp_aop_is_semantic_artifact_attr(ctx.attributes):
+            return InterpAopBoolResult(pos: close_idx, matched: false)
         if open_idx + 2 < close_idx:
             var qname = ""
             var name_idx = open_idx + 2
             while name_idx < close_idx and tokens[name_idx] != "(":
                 qname = qname + tokens[name_idx]
                 name_idx = name_idx + 1
-            return InterpAopBoolResult(pos: close_idx, matched: interp_aop_glob(qname, fn_name))
+            return InterpAopBoolResult(pos: close_idx, matched: interp_aop_glob(qname, ctx.fn_name))
         return InterpAopBoolResult(pos: close_idx, matched: false)
-    # attr(...) / within(...) / other selectors: parsed (so combinators still
-    # work) but never match — see follow-ups above.
+    if name == "within":
+        if ctx.module_path == "":
+            return InterpAopBoolResult(pos: close_idx, matched: false)
+        val pat = _interp_aop_join_inner_tokens(tokens, open_idx, close_idx)
+        return InterpAopBoolResult(pos: close_idx, matched: interp_aop_glob(pat, ctx.module_path))
+    if name == "attr":
+        val attr_name = _interp_aop_join_inner_tokens(tokens, open_idx, close_idx)
+        var has_attr = false
+        for a in ctx.attributes:
+            if a == attr_name:
+                has_attr = true
+        return InterpAopBoolResult(pos: close_idx, matched: has_attr)
+    if name == "get":
+        val pat = _interp_aop_join_inner_tokens(tokens, open_idx, close_idx)
+        val is_get = ctx.access_kind == "read" or ctx.access_kind == "read_modify_write"
+        return InterpAopBoolResult(pos: close_idx, matched: is_get and _interp_aop_match_field_pattern(pat, ctx.field_target))
+    if name == "set":
+        val pat = _interp_aop_join_inner_tokens(tokens, open_idx, close_idx)
+        val is_set = ctx.access_kind == "write" or ctx.access_kind == "read_modify_write"
+        return InterpAopBoolResult(pos: close_idx, matched: is_set and _interp_aop_match_field_pattern(pat, ctx.field_target))
     InterpAopBoolResult(pos: close_idx, matched: false)
 
-fn interp_aop_eval_or(tokens: [text], pos: i64, fn_name: text) -> InterpAopBoolResult:
-    var r = interp_aop_eval_and(tokens, pos, fn_name)
+fn interp_aop_eval_or_target(tokens: [text], pos: i64, ctx: InterpAopTargetContext) -> InterpAopBoolResult:
+    var r = interp_aop_eval_and_target(tokens, pos, ctx)
     var result = r.matched
     var p = r.pos
     while p < tokens.len() and tokens[p] == "|":
-        val r2 = interp_aop_eval_and(tokens, p + 1, fn_name)
+        val r2 = interp_aop_eval_and_target(tokens, p + 1, ctx)
         result = result or r2.matched
         p = r2.pos
     InterpAopBoolResult(pos: p, matched: result)
 
-fn interp_aop_eval_and(tokens: [text], pos: i64, fn_name: text) -> InterpAopBoolResult:
-    var r = interp_aop_eval_not(tokens, pos, fn_name)
+fn interp_aop_eval_and_target(tokens: [text], pos: i64, ctx: InterpAopTargetContext) -> InterpAopBoolResult:
+    var r = interp_aop_eval_not_target(tokens, pos, ctx)
     var result = r.matched
     var p = r.pos
     while p < tokens.len() and tokens[p] == "&":
-        val r2 = interp_aop_eval_not(tokens, p + 1, fn_name)
+        val r2 = interp_aop_eval_not_target(tokens, p + 1, ctx)
         result = result and r2.matched
         p = r2.pos
     InterpAopBoolResult(pos: p, matched: result)
 
-fn interp_aop_eval_not(tokens: [text], pos: i64, fn_name: text) -> InterpAopBoolResult:
+fn interp_aop_eval_not_target(tokens: [text], pos: i64, ctx: InterpAopTargetContext) -> InterpAopBoolResult:
     if pos < tokens.len() and tokens[pos] == "!":
-        val r = interp_aop_eval_not(tokens, pos + 1, fn_name)
+        val r = interp_aop_eval_not_target(tokens, pos + 1, ctx)
         return InterpAopBoolResult(pos: r.pos, matched: not r.matched)
-    interp_aop_eval_primary(tokens, pos, fn_name)
+    interp_aop_eval_primary_target(tokens, pos, ctx)
 
-fn interp_aop_eval_primary(tokens: [text], pos: i64, fn_name: text) -> InterpAopBoolResult:
+fn interp_aop_eval_primary_target(tokens: [text], pos: i64, ctx: InterpAopTargetContext) -> InterpAopBoolResult:
     if pos >= tokens.len():
         return InterpAopBoolResult(pos: pos, matched: false)
     if tokens[pos] == "(":
-        val r = interp_aop_eval_or(tokens, pos + 1, fn_name)
+        val r = interp_aop_eval_or_target(tokens, pos + 1, ctx)
         var p = r.pos
         if p < tokens.len() and tokens[p] == ")":
             p = p + 1
         return InterpAopBoolResult(pos: p, matched: r.matched)
-    interp_aop_eval_selector(tokens, pos, fn_name)
+    interp_aop_eval_selector_target(tokens, pos, ctx)
 
-pub fn interp_aop_predicate_matches(predicate_text: text, fn_name: text) -> bool:
+fn interp_aop_matches_target(predicate_text: text, target: InterpAopTargetContext) -> bool:
     val tokens = interp_aop_tokenize(predicate_text)
     if validate_predicate_tokens(tokens) != "":
         return false
     if tokens.len() == 0:
         return false
-    val r = interp_aop_eval_or(tokens, 0, fn_name)
+    val r = interp_aop_eval_or_target(tokens, 0, target)
     r.matched
+
+pub fn interp_aop_predicate_matches(predicate_text: text, fn_name: text) -> bool:
+    interp_aop_matches_target(predicate_text, InterpAopTargetContext(fn_name: fn_name, module_path: "", attributes: [], access_kind: "", field_target: "", is_semantic_artifact: false))
 
 # ============================================================================
 # Advice selection — filter ctx.module.aop_advices by form + pointcut match,
@@ -170,6 +233,25 @@ pub fn interp_aop_collect(advices: [HirAopAdvice], form: text, fn_name: text) ->
         if adv.form == form and interp_aop_predicate_matches(adv.predicate_text, fn_name):
             out.push(adv)
     out
+
+fn interp_aop_collect_for_target(advices: [HirAopAdvice], form: text, target: InterpAopTargetContext) -> [HirAopAdvice]:
+    var out: [HirAopAdvice] = []
+    for adv in advices:
+        if adv.form == form and interp_aop_matches_target(adv.predicate_text, target):
+            out.push(adv)
+    out
+
+fn interp_aop_collect_field_advices(advices: [HirAopAdvice], form: text, site: HirAttrAccessV1, module_path: text, fn_attrs: [text]) -> [HirAopAdvice]:
+    val kind_name = hir_attr_access_kind_name_v1(site.kind)
+    val target = InterpAopTargetContext(
+        fn_name: site.function,
+        module_path: module_path,
+        attributes: fn_attrs,
+        access_kind: kind_name,
+        field_target: "{site.class_name}.{site.attr}",
+        is_semantic_artifact: interp_aop_is_semantic_artifact_attr(fn_attrs)
+    )
+    interp_aop_collect_for_target(advices, form, target)
 
 pub fn interp_aop_sort_by_priority(advices: [HirAopAdvice], highest_first: bool) -> [HirAopAdvice]:
     """Stable selection sort — the advice lists here are tiny (few rules per join point)."""
@@ -223,7 +305,16 @@ impl InterpreterBackendImpl:
     fn interp_aop_run_before(fn_: HirFunction, ctx: EvalContext):
         if _interp_aop_running or ctx.module.aop_advices.len() == 0:
             return
-        val matched = interp_aop_collect(ctx.module.aop_advices, "before", fn_.name)
+        val fn_attrs = join_point_attr_names_of(ctx.module.path, fn_.name)
+        val target = InterpAopTargetContext(
+            fn_name: fn_.name,
+            module_path: ctx.module.name,
+            attributes: fn_attrs,
+            access_kind: "",
+            field_target: "",
+            is_semantic_artifact: interp_aop_is_semantic_artifact_attr(fn_attrs)
+        )
+        val matched = interp_aop_collect_for_target(ctx.module.aop_advices, "before", target)
         if matched.len() == 0:
             return
         val ordered = interp_aop_sort_by_priority(matched, true)
@@ -237,9 +328,21 @@ impl InterpreterBackendImpl:
             case Value.Result(ok, err): err.?
             case _: false
         val form = if is_err: "after_error" else: "after_success"
-        val matched = interp_aop_collect(ctx.module.aop_advices, form, fn_.name)
+        val fn_attrs = join_point_attr_names_of(ctx.module.path, fn_.name)
+        val target = InterpAopTargetContext(
+            fn_name: fn_.name,
+            module_path: ctx.module.name,
+            attributes: fn_attrs,
+            access_kind: "",
+            field_target: "",
+            is_semantic_artifact: interp_aop_is_semantic_artifact_attr(fn_attrs)
+        )
+        val matched = interp_aop_collect_for_target(ctx.module.aop_advices, form, target)
         if matched.len() == 0:
             return
         val ordered = interp_aop_sort_by_priority(matched, false)
         for adv in ordered:
             self.interp_aop_invoke(adv.advice_function, ctx)
+
+export InterpAopTargetContext, interp_aop_is_semantic_artifact_attr, interp_aop_matches_target
+export interp_aop_collect_for_target, interp_aop_collect_field_advices

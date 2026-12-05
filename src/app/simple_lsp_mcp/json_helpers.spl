@@ -6,28 +6,67 @@
 # This file provides equivalent functions using only inline code
 # and extern fn declarations.
 
-use app.io.minimal_runtime_ops.{env_get, file_exists, process_run}
-use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload}
+use app.io.minimal_runtime_ops.{env_get, file_exists, report_error}
+use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload, frame_content_length_of, FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES}
 
 extern fn stdin_read_char() -> text
 use std.nogc_sync_mut.sffi.diag.{stdout_flush as sosix_stdout_flush}
-use std.nogc_sync_mut.sffi.fs.{io_file_write_all}
+use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write_all}
 use std.nogc_sync_mut.io.external_text_io.{io_text_encode, io_text_error_message}
 use std.common.encoding.external_text.{utf8_format}
 use std.nogc_async_mut.sosix.text_boundary.{sosix_text_check_size}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
 
-# MCP stdout is a byte-framed transport, including on Windows. The ordinary
-# SOSIX console provider rejects Windows; the checked descriptor-write owner
-# already supports its binary CRT descriptors without charset inference.
-fn print_raw(value: text):
+var _LSP_FRAMING_ERROR: i64 = 0
+var _LSP_TRANSPORT_WRITE_FAILED: i64 = 0
+
+fn _lsp_framing_error_flag() -> i64:
+    _LSP_FRAMING_ERROR
+
+fn _lsp_set_framing_error_flag(v: i64):
+    _LSP_FRAMING_ERROR = v
+
+fn _lsp_write_failed_flag() -> i64:
+    _LSP_TRANSPORT_WRITE_FAILED
+
+fn _lsp_set_write_failed_flag(v: i64):
+    _LSP_TRANSPORT_WRITE_FAILED = v
+
+fn _lsp_fail_framing(msg: text) -> text:
+    _lsp_set_framing_error_flag(1)
+    report_error("simple-lsp-mcp", msg)
+    ""
+
+fn lsp_framing_error() -> bool:
+    _lsp_framing_error_flag() == 1
+
+fn lsp_transport_write_failed() -> bool:
+    _lsp_write_failed_flag() == 1
+
+fn lsp_reset_transport_state():
+    _lsp_set_framing_error_flag(0)
+    _lsp_set_write_failed_flag(0)
+
+# MCP stdout is a byte-framed transport, including on Windows. Avoid panicking
+# on EPIPE / broken pipe when a client disconnects mid-write.
+fn print_raw(value: text) -> bool:
     match sosix_text_check_size(value):
-        case Err(error): panic(io_text_error_message(error))
+        case Err(error):
+            _lsp_set_write_failed_flag(1)
+            report_error("simple-lsp-mcp", "stdout size check failed: " + io_text_error_message(error))
+            return false
         case Ok(_): ()
     val bytes = match io_text_encode(value, utf8_format()):
         case Ok(encoded): encoded
-        case Err(error): panic(io_text_error_message(error))
+        case Err(error):
+            _lsp_set_write_failed_flag(1)
+            report_error("simple-lsp-mcp", "stdout UTF-8 encode failed: " + io_text_error_message(error))
+            return false
     if not io_file_write_all(1, bytes):
-        panic("LSP MCP stdout transport write failed; output may be partial")
+        _lsp_set_write_failed_flag(1)
+        report_error("simple-lsp-mcp", "LSP MCP stdout transport write failed; closing")
+        return false
+    true
 
 # --- JSON building helpers ---
 
@@ -473,25 +512,33 @@ var _TRANSPORT_MODE = "framed"
 
 fn _read_line() -> text:
     var parts: [text] = []
+    var byte_count: i64 = 0
     while true:
         val ch = stdin_read_char()
-        if ch.byte_len() == 0:
+        val ch_bytes = ch.byte_len()
+        if ch_bytes == 0:
             if parts.len() == 0:
                 return ""
             return parts.join("")
+        byte_count = byte_count + ch_bytes
+        if byte_count > FRAME_MAX_CONTENT_LENGTH + 1:
+            return _lsp_fail_framing("stdin line exceeded 64 MiB limit")
         parts.push(ch)
         if ch.starts_with("\n"):
             return parts.join("")
 
 fn _read_chars(count: i64) -> text:
+    if count <= 0 or count > FRAME_MAX_CONTENT_LENGTH:
+        return ""
     var parts: [text] = []
-    var i = 0
-    while i < count:
+    var byte_count: i64 = 0
+    while byte_count < count:
         val ch = stdin_read_char()
-        if ch.byte_len() == 0:
+        val ch_bytes = ch.byte_len()
+        if ch_bytes == 0:
             break
         parts.push(ch)
-        i = i + 1
+        byte_count = byte_count + ch_bytes
     parts.join("")
 
 # Delegates to the canonical framing primitives in app.protocol.framing.
@@ -503,24 +550,44 @@ fn _parse_decimal_raw(s: text) -> i64:
     frame_parse_decimal(s)
 
 fn read_stdin_message() -> text:
-    var content_length = 0
+    _lsp_set_framing_error_flag(0)
+    var content_length: i64 = 0
+    var saw_content_length: i64 = 0
+    var header_lines: i64 = 0
     while true:
         val raw_line = _read_line()
-        if raw_line.len() == 0:
+        if _lsp_framing_error_flag() == 1:
+            return ""
+        if raw_line.byte_len() == 0:
+            if header_lines > 0 or saw_content_length == 1:
+                return _lsp_fail_framing("unexpected EOF while reading headers")
             return ""
         val line = _strip_line_end(raw_line)
-        if line.trim().len() == 0:
-            if content_length > 0:
+        if line.trim().byte_len() == 0:
+            if saw_content_length == 1:
                 break
+            if header_lines > 0:
+                return _lsp_fail_framing("header block missing Content-Length")
             continue
+        if line.byte_len() > FRAME_MAX_CONTENT_LENGTH:
+            return _lsp_fail_framing("JSONL line exceeded 64 MiB limit")
         if frame_line_is_jsonl_payload(line):
             _TRANSPORT_MODE = "jsonl"
             return line
-        if line.starts_with("Content-Length:"):
-            val len_str = line.replace("Content-Length:", "").trim()
-            content_length = _parse_decimal_raw(len_str)
+        header_lines = header_lines + 1
+        if header_lines > FRAME_MAX_HEADER_LINES:
+            return _lsp_fail_framing("header line count exceeded 64")
+        val cl = frame_content_length_of(line)
+        if cl >= 0:
+            content_length = cl
+            saw_content_length = 1
+    if content_length <= 0 or content_length > FRAME_MAX_CONTENT_LENGTH:
+        return _lsp_fail_framing("invalid or oversized Content-Length")
     _TRANSPORT_MODE = "framed"
-    _read_chars(content_length)
+    val body = _read_chars(content_length)
+    if body.byte_len() < content_length:
+        return _lsp_fail_framing("truncated frame body on EOF")
+    body
 
 # Content-Length framing header for a stdio (Content-Length framed) message
 # body. The count MUST be the UTF-8 byte length: JSON bodies carrying
@@ -533,9 +600,12 @@ pub fn content_length_header(body: text) -> text:
 
 fn write_stdout_message(body: text):
     if _TRANSPORT_MODE.len() == 5 and _TRANSPORT_MODE.starts_with("jsonl"):
-        print_raw(body + "\n")
-        sosix_stdout_flush()
+        if print_raw(body + "\n"):
+            sosix_stdout_flush()
         return
-    print_raw(content_length_header(body))
-    print_raw(body)
-    sosix_stdout_flush()
+    if print_raw(content_length_header(body)):
+        if print_raw(body):
+            sosix_stdout_flush()
+
+fn lsp_transport_promote():
+    val _p = transient_promote(_TRANSPORT_MODE)

@@ -1,0 +1,948 @@
+# 2D Engine — CUDA ordered font batch (gray + LCD subpixel) in one launch.
+#
+# The CUDA font kernel (`simple_font_atlas_composite_v1_u32`) blends one
+# coverage alpha per cell and runs one launch + one sync per quad, so an LCD
+# batch used to go through the host composite: a device region readback per
+# glyph, the LCD blend on the host and an image upload back. This kernel is
+# the CPU lane's `_draw_font_batch_cpu_suffix` (engine.spl) on the device:
+# one block walks the quads in painter order (an overlapping quad sees what
+# the previous one wrote), clips each quad to the surface, takes the LCD
+# composite (`engine2d_lcd_quad_composite`, s32 tables from
+# `engine2d_lcd_s32_tables`) when the quad holds an LCD cell and every
+# destination pixel under it is opaque, else the gray subrect
+# (`font_atlas_subrect_pixels`) blended with color.spl `blend()`. Writes stay
+# inside the clip, the opacity gate reads the whole on-surface quad, as on the
+# CPU. The host packs 8 words per quad and uploads them in one copy; s32
+# tables are uploaded once per colour and kept on the device.
+#
+# PTX below: nvcc 13.0.88 `--ptx -arch=compute_75 -ccbin clang-18` of this CUDA C source
+# (nvcc 13.0 refuses clang >= 21 as host compiler; never gcc).
+#
+#   // engine2d_gray_preblend: Skia canonical 3-bit channel.
+#   __device__ __forceinline__ unsigned canon3(unsigned v) { unsigned b = v >> 5; return (b << 5) | (b << 2) | (b >> 1); }
+#
+#   extern "C" __global__ void simple_font_lcd_batch_v1_u32(
+#       const unsigned* __restrict__ atlas, unsigned* dst,
+#       const int* __restrict__ quads, const int* __restrict__ tables,
+#       unsigned aw, unsigned ah, unsigned dw, unsigned dh, unsigned quad_count,
+#       int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+#       const int* __restrict__ gray)
+#   {
+#       __shared__ int s_has;
+#       __shared__ int s_opaque;
+#       unsigned lid = threadIdx.x, nt = blockDim.x;
+#       for (unsigned q = 0; q < quad_count; q++) {
+#           const int* r = quads + q * 8u;
+#           long long qw = r[2], qh = r[3];
+#           long long x0 = r[4], y0 = r[5];
+#           unsigned color = (unsigned)r[6];
+#           int slot = r[7];
+#           if (qw <= 0 || qh <= 0) continue;
+#           // engine2d_font_quad_clip_to_surface
+#           long long x1 = x0 + qw, y1 = y0 + qh;
+#           long long cx0 = x0 < 0 ? 0 : x0, cy0 = y0 < 0 ? 0 : y0;
+#           long long cx1 = x1 > (long long)dw ? (long long)dw : x1;
+#           long long cy1 = y1 > (long long)dh ? (long long)dh : y1;
+#           if (cx1 <= cx0 || cy1 <= cy0) continue;
+#           long long w = cx1 - cx0, h = cy1 - cy0;
+#           long long ax = (long long)r[0] + (cx0 - x0), ay = (long long)r[1] + (cy0 - y0);
+#           // font_atlas_subrect_pixels / LCD gate: subrect inside the atlas
+#           if (ax < 0 || ay < 0 || ax + w > (long long)aw || ay + h > (long long)ah) continue;
+#           long long count = w * h;
+#           bool lcd = false;
+#           if (slot >= 0) {
+#               // engine2d_lcd_quad_has_lcd_cell + the composite's opaque gate
+#               if (lid == 0) { s_has = 0; s_opaque = 1; }
+#               __syncthreads();
+#               int has = 0, opq = 1;
+#               for (long long k = lid; k < count; k += nt) {
+#                   long long ky = k / w, kx = k - ky * w;
+#                   unsigned cell = atlas[(ay + ky) * aw + ax + kx];
+#                   if ((((unsigned long long)cell + 1ull) & 0xFFFFFFull) > 1ull) has = 1;
+#                   if ((dst[(cy0 + ky) * dw + cx0 + kx] >> 24) != 255u) opq = 0;
+#               }
+#               if (has) atomicOr(&s_has, 1);
+#               if (!opq) atomicAnd(&s_opaque, 0);
+#               __syncthreads();
+#               lcd = s_has != 0 && s_opaque != 0;
+#               __syncthreads();
+#           }
+#           const int* tbl = tables + (long long)(slot < 0 ? 0 : slot) * 768;
+#           int sr = (int)((color >> 16) & 255u), sg = (int)((color >> 8) & 255u), sb = (int)(color & 255u);
+#           unsigned ca = color >> 24, rgb = color & 0xFFFFFFu;
+#           // Gray preblend table of the colour's luminance bucket (null = bare coverage).
+#           const int* gtbl = 0;
+#           if (gray) {
+#               unsigned lum = (canon3((color >> 16) & 255u) * 54u + canon3((color >> 8) & 255u) * 183u + canon3(color & 255u) * 19u) >> 8;
+#               gtbl = gray + (lum >> 5) * 256u;
+#           }
+#           for (long long k = lid; k < count; k += nt) {
+#               long long ky = k / w, kx = k - ky * w;
+#               unsigned cell = atlas[(ay + ky) * aw + ax + kx];
+#               long long px = cx0 + kx, py = cy0 + ky;
+#               // draw_image_blend clip: the LCD gate above reads the whole quad,
+#               // only the writes are clipped.
+#               if (px < clip_x0 || px >= clip_x1 || py < clip_y0 || py >= clip_y1) continue;
+#               unsigned* p = dst + py * dw + px;
+#               unsigned d = *p;
+#               if (lcd) {
+#                   // engine2d_lcd_quad_composite (Skia blend_lcd16)
+#                   unsigned a = cell >> 24, cr = a, cg = a, cb = a;
+#                   if ((cell & 0xFFFFFFu) != 0xFFFFFFu) { cr = (cell >> 16) & 255u; cg = (cell >> 8) & 255u; cb = cell & 255u; }
+#                   int dr = (int)((d >> 16) & 255u), dg = (int)((d >> 8) & 255u), db = (int)(d & 255u);
+#                   int rr = dr + (((sr - dr) * tbl[cr]) >> 5);
+#                   int gg = dg + (((sg - dg) * tbl[256 + cg]) >> 5);
+#                   int bb = db + (((sb - db) * tbl[512 + cb]) >> 5);
+#                   *p = 0xFF000000u | ((unsigned)rr << 16) | ((unsigned)gg << 8) | (unsigned)bb;
+#               } else {
+#                   // font_atlas_subrect_pixels_preblended, then color.spl blend()
+#                   unsigned cov = cell >> 24;
+#                   if (gtbl && cov) cov = (unsigned)gtbl[cov];
+#                   unsigned sa = (cov * ca + 127u) / 255u;
+#                   if (sa == 0u) continue;
+#                   unsigned da = d >> 24, inv = 255u - sa;
+#                   if (sa == 255u || da == 0u) { *p = (sa << 24) | rgb; continue; }
+#                   unsigned cr = (color >> 16) & 255u, cg = (color >> 8) & 255u, cb = color & 255u;
+#                   unsigned dr = (d >> 16) & 255u, dg = (d >> 8) & 255u, db = d & 255u;
+#                   if (da != 255u) {
+#                       unsigned oa = sa + (da * inv + 127u) / 255u, ho = oa / 2u;
+#                       unsigned pr = (cr * sa + 127u) / 255u + (((dr * da + 127u) / 255u) * inv + 127u) / 255u;
+#                       unsigned pg = (cg * sa + 127u) / 255u + (((dg * da + 127u) / 255u) * inv + 127u) / 255u;
+#                       unsigned pb = (cb * sa + 127u) / 255u + (((db * da + 127u) / 255u) * inv + 127u) / 255u;
+#                       *p = (oa << 24) | (min((pr * 255u + ho) / oa, 255u) << 16) | (min((pg * 255u + ho) / oa, 255u) << 8) | min((pb * 255u + ho) / oa, 255u);
+#                       continue;
+#                   }
+#                   unsigned vr = dr * inv + 128u, vg = dg * inv + 128u, vb = db * inv + 128u;
+#                   unsigned ro = (cr * sa + 127u) / 255u + ((vr + (vr >> 8)) >> 8);
+#                   unsigned go = (cg * sa + 127u) / 255u + ((vg + (vg >> 8)) >> 8);
+#                   unsigned bo = (cb * sa + 127u) / 255u + ((vb + (vb >> 8)) >> 8);
+#                   *p = 0xFF000000u | (ro << 16) | (go << 8) | bo;
+#               }
+#           }
+#           // The next quad reads what this one wrote.
+#           __syncthreads();
+#       }
+#   }
+
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.common.crypto.sha256.{sha256_text}
+use std.gc_async_mut.cuda.{cuda_memcpy_htod, cuda_module_load_data, cuda_module_unload, cuda_launch_kernel, CUDA_SUCCESS}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend_bucket_tables}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
+use std.gpu.engine2d.backend_cuda_launch_args.{cuda_launch_args_write_i64, cuda_write_u32s_to_host}
+
+@unsafe(reason: "raw host staging allocation sized for CUDA HtoD font upload; caller frees on every exit", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "frees caller-owned host staging buffer allocated by rt_alloc", capabilities: [ffi, raw_ptr])
+extern fn rt_free(ptr: i64)
+
+val CUDA_FONT_LCD_BATCH_ENTRY: text = "simple_font_lcd_batch_v1_u32"
+# sha256 of cuda_font_lcd_batch_ptx(); a PTX that does not hash to it is never loaded.
+val CUDA_FONT_LCD_PTX_SHA256: text = "3cf67d1f8bfd65c954a0ee069025ede39eac173ee7aa7bf951c3b9542774c4ea"
+# Names the module in the device atlas cache identity.
+val CUDA_FONT_LCD_ARTIFACT_IDENTITY: text = "simple_font_lcd_batch_v1_u32|ptx-sha256=" + CUDA_FONT_LCD_PTX_SHA256
+val CUDA_FONT_LCD_QUAD_WORDS: i64 = 8
+val CUDA_FONT_LCD_TABLE_WORDS: i64 = 768
+# Distinct text colours whose s32 tables stay resident (3 KB each).
+val CUDA_FONT_LCD_TABLE_SLOTS: i64 = 256
+val CUDA_FONT_LCD_BLOCK: i64 = 256
+val CUDA_FONT_LCD_ARG_COUNT: i64 = 14
+val CUDA_FONT_GRAY_PREBLEND_WORDS: i64 = 2048
+
+# Batches composited by the kernel in this process (spec evidence).
+var _cuda_font_lcd_batch_launches: i64 = 0
+
+fn cuda_font_lcd_batch_launch_count() -> i64:
+    _cuda_font_lcd_batch_launches
+
+fn cuda_font_lcd_batch_ptx_trusted(ptx: text) -> bool:
+    """Pinned like cuda_font_atlas_composite_ptx_trusted: the exact bytes the
+    header source compiled to, carrying the expected entry."""
+    sha256_text(ptx) == CUDA_FONT_LCD_PTX_SHA256 and ptx.contains(".entry " + CUDA_FONT_LCD_BATCH_ENTRY + "(")
+
+class CudaFontLcdState:
+    module: i64
+    module_ctx: i64
+    module_generation: i64
+    load_failed: bool
+    d_quads: i64
+    quads_bytes: i64
+    d_tables: i64
+    # The 8 gray preblend tables (engine2d_gray_preblend_bucket_tables),
+    # uploaded once per context; 0 = not uploaded yet.
+    d_gray: i64
+    table_slots: Dict<i64, i64>
+    table_count: i64
+    # Why the last batch did not take the kernel ("" after a launch).
+    decline_reason: text
+
+    static fn create() -> CudaFontLcdState:
+        CudaFontLcdState(module: 0, module_ctx: 0, module_generation: 0, load_failed: false,
+            d_quads: 0, quads_bytes: 0, d_tables: 0, d_gray: 0, table_slots: {}, table_count: 0,
+            decline_reason: "")
+
+    me release(session: CudaSession):
+        """Free the device buffers and the module (surface cleanup)."""
+        # Launches are not synced one by one; drain them before freeing.
+        if (self.d_quads != 0 or self.d_tables != 0 or self.d_gray != 0 or self.module != 0) and session.is_valid():
+            _ = session.sync()
+        if self.d_quads != 0:
+            session.free(self.d_quads)
+        if self.d_tables != 0:
+            session.free(self.d_tables)
+        if self.d_gray != 0:
+            session.free(self.d_gray)
+        if self.module != 0 and session.is_valid() and session.ctx == self.module_ctx:
+            cuda_module_unload(self.module)
+        self.module = 0
+        self.module_ctx = 0
+        self.module_generation = 0
+        self.load_failed = false
+        self.d_quads = 0
+        self.quads_bytes = 0
+        self.d_tables = 0
+        self.d_gray = 0
+        self.table_slots = {}
+        self.table_count = 0
+
+    me ensure_module(session: CudaSession) -> bool:
+        self.ensure_module_ptx(session, cuda_font_lcd_batch_ptx())
+
+    me ensure_module_ptx(session: CudaSession, ptx: text) -> bool:
+        """Load the pinned PTX once per context. A PTX off the pin is declined
+        before any load; an injected CudaFfi (test fakes) keeps the per-quad
+        path."""
+        if (self.module != 0 and self.module_ctx == session.ctx and
+                self.module_generation == session.generation and session.ffi.is_none() and session.is_valid()):
+            return true
+        if not cuda_font_lcd_batch_ptx_trusted(ptx):
+            self.decline_reason = "untrusted-ptx"
+            return false
+        if session.ffi.is_some():
+            self.decline_reason = "injected-ffi"
+            return false
+        if not session.is_valid():
+            self.decline_reason = "session-invalid"
+            return false
+        if self.load_failed:
+            self.decline_reason = "module-load-failed"
+            return false
+        if self.module != 0:
+            # The old context took the module and these buffers with it;
+            # its handles mean nothing in the new one, so drop them unfreed.
+            self.module = 0
+            self.d_quads = 0
+            self.quads_bytes = 0
+            self.d_tables = 0
+            self.d_gray = 0
+        val module = cuda_module_load_data(ptx)
+        if module <= 0:
+            self.load_failed = true
+            self.decline_reason = "module-load-failed"
+            return false
+        self.module = module
+        self.module_ctx = session.ctx
+        self.module_generation = session.generation
+        # Tables live in this context's buffers; a new module means a new context.
+        self.table_slots = {}
+        self.table_count = 0
+        true
+
+    me table_slots_for(session: CudaSession, batch: FontRenderBatch) -> [i64]:
+        """s32 table slot per quad, uploading each new colour's table once.
+        [] when the batch needs more colours than fit."""
+        var fresh: [i64] = []
+        for quad in batch.quads:
+            val key = quad.color.to_i64()
+            if not self.table_slots.contains_key(key) and not fresh.contains(key):
+                fresh.push(key)
+        if fresh.len() > 0:
+            if self.table_count + fresh.len() > CUDA_FONT_LCD_TABLE_SLOTS:
+                self.table_slots = {}
+                self.table_count = 0
+                fresh = []
+                for quad in batch.quads:
+                    if not fresh.contains(quad.color.to_i64()):
+                        fresh.push(quad.color.to_i64())
+                if fresh.len() > CUDA_FONT_LCD_TABLE_SLOTS:
+                    return []
+            if self.d_tables == 0:
+                self.d_tables = session.alloc(CUDA_FONT_LCD_TABLE_SLOTS * CUDA_FONT_LCD_TABLE_WORDS * 4)
+                if self.d_tables == 0:
+                    return []
+            for key in fresh:
+                val table = engine2d_lcd_s32_tables(key as u32)
+                if table.len() != CUDA_FONT_LCD_TABLE_WORDS:
+                    return []
+                var words: [u32] = []
+                for v in table:
+                    words.push(v as u32)
+                val slot = self.table_count
+                if not _cuda_font_lcd_upload(self.d_tables + slot * CUDA_FONT_LCD_TABLE_WORDS * 4, words):
+                    self.table_slots = {}
+                    self.table_count = 0
+                    return []
+                self.table_slots[key] = slot
+                self.table_count = slot + 1
+        var slots: [i64] = []
+        for quad in batch.quads:
+            if val Some(slot) = self.table_slots.get(quad.color.to_i64()):
+                slots.push(slot)
+            else:
+                return []
+        slots
+
+    me ensure_gray_tables(session: CudaSession) -> bool:
+        """Upload the 8 gray preblend tables once per context."""
+        if self.d_gray != 0:
+            return true
+        val tables = engine2d_gray_preblend_bucket_tables()
+        if tables.len() != CUDA_FONT_GRAY_PREBLEND_WORDS:
+            return false
+        var words: [u32] = []
+        for v in tables:
+            words.push(v as u32)
+        val d = session.alloc(CUDA_FONT_GRAY_PREBLEND_WORDS * 4)
+        if d == 0:
+            return false
+        if not _cuda_font_lcd_upload(d, words):
+            session.free(d)
+            return false
+        self.d_gray = d
+        true
+
+    me launch(session: CudaSession, batch: FontRenderBatch, origin_x: i32, origin_y: i32,
+              d_atlas: i64, d_framebuffer: i64, dst_w: i32, dst_h: i32,
+              clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32,
+              val_ptr: i64, args_ptr: i64, lcd: bool = true,
+              gray_preblend: bool = true) -> bool:
+        """Pack, upload and launch the whole batch (no sync). False = nothing
+        was launched; the caller keeps its other path. Without `lcd` every
+        quad takes the gray branch (no s32 tables); `gray_preblend` maps gray
+        coverage through Skia's A8 preblend, as the CPU lane does."""
+        val n = batch.quads.len()
+        if n <= 0 or n > 4194304:
+            return self.decline("quad-count")
+        if not self.ensure_module(session):
+            return false
+        var slots: [i64] = []
+        if lcd:
+            slots = self.table_slots_for(session, batch)
+        else:
+            slots = [-1; n]
+        if slots.len() != n:
+            return self.decline("lcd-tables")
+        val words = cuda_font_lcd_quad_words(batch, origin_x, origin_y, slots)
+        if words.len() != n * CUDA_FONT_LCD_QUAD_WORDS:
+            return self.decline("quad-pack")
+        val bytes = n * CUDA_FONT_LCD_QUAD_WORDS * 4
+        if self.d_quads == 0 or self.quads_bytes < bytes:
+            if self.d_quads != 0:
+                _ = session.sync()
+                session.free(self.d_quads)
+            var cap: i64 = 4096
+            while cap < bytes:
+                cap = cap * 2
+            self.d_quads = session.alloc(cap)
+            self.quads_bytes = if self.d_quads == 0: 0 else: cap
+            if self.d_quads == 0:
+                return self.decline("quad-alloc")
+        if not _cuda_font_lcd_upload(self.d_quads, words):
+            return self.decline("quad-upload")
+        if gray_preblend and not self.ensure_gray_tables(session):
+            return self.decline("gray-tables")
+        cuda_launch_args_write_i64(val_ptr, 0, d_atlas)
+        cuda_launch_args_write_i64(val_ptr, 8, d_framebuffer)
+        cuda_launch_args_write_i64(val_ptr, 16, self.d_quads)
+        cuda_launch_args_write_i64(val_ptr, 24, self.d_tables)
+        cuda_launch_args_write_i64(val_ptr, 32, batch.atlas_width.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 40, batch.atlas_height.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 48, dst_w.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 56, dst_h.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 64, n)
+        cuda_launch_args_write_i64(val_ptr, 72, clip_x0.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 80, clip_y0.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 88, clip_x1.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 96, clip_y1.to_i64())
+        cuda_launch_args_write_i64(val_ptr, 104, if gray_preblend: self.d_gray else: 0)
+        var slot: i64 = 0
+        while slot < CUDA_FONT_LCD_ARG_COUNT:
+            cuda_launch_args_write_i64(args_ptr, slot * 8, val_ptr + slot * 8)
+            slot = slot + 1
+        val rc = cuda_launch_kernel(self.module, CUDA_FONT_LCD_BATCH_ENTRY, 1, 1, 1, CUDA_FONT_LCD_BLOCK, 1, 1, args_ptr)
+        if rc != CUDA_SUCCESS:
+            return self.decline("launch-rc-" + rc.to_text())
+        _cuda_font_lcd_batch_launches = _cuda_font_lcd_batch_launches + 1
+        self.decline_reason = ""
+        true
+
+    me decline(reason: text) -> bool:
+        self.decline_reason = reason
+        false
+
+fn _cuda_font_lcd_upload(d_dst: i64, words: [u32]) -> bool:
+    val bytes = words.len() * 4
+    val host = rt_alloc(bytes)
+    if host == 0:
+        return false
+    val ok = cuda_write_u32s_to_host(host, words) and cuda_memcpy_htod(d_dst, host, bytes) == CUDA_SUCCESS
+    rt_free(host)
+    ok
+
+fn cuda_font_lcd_quad_words(batch: FontRenderBatch, origin_x: i32, origin_y: i32, slots: [i64]) -> [u32]:
+    """8 words per quad: atlas x/y, size, destination x/y, colour, s32 table
+    slot. A destination outside i32 (the CPU lane's
+    `dst_in_range`) is packed as an empty quad, which the kernel skips."""
+    var words: [u32] = []
+    var i: i64 = 0
+    for quad in batch.quads:
+        val dx = origin_x.to_i64() + quad.dst_x.to_i64()
+        val dy = origin_y.to_i64() + quad.dst_y.to_i64()
+        val in_range = (dx >= -2147483648 and dx + quad.width.to_i64() - 1 <= 2147483647 and
+            dy >= -2147483648 and dy + quad.height.to_i64() - 1 <= 2147483647)
+        val w = if in_range: quad.width.to_i64() else: 0
+        words.push((quad.atlas_x.to_i64() & 0xFFFFFFFF) as u32)
+        words.push((quad.atlas_y.to_i64() & 0xFFFFFFFF) as u32)
+        words.push((w & 0xFFFFFFFF) as u32)
+        words.push((quad.height.to_i64() & 0xFFFFFFFF) as u32)
+        words.push((dx & 0xFFFFFFFF) as u32)
+        words.push((dy & 0xFFFFFFFF) as u32)
+        words.push(quad.color)
+        words.push((slots[i] & 0xFFFFFFFF) as u32)
+        i = i + 1
+    words
+
+fn cuda_font_lcd_batch_ptx() -> text:
+    """//
+// Generated by NVIDIA NVVM Compiler
+//
+// Compiler Build ID: CL-36424714
+// Cuda compilation tools, release 13.0, V13.0.88
+// Based on NVVM 7.0.1
+//
+
+.version 9.0
+.target sm_75
+.address_size 64
+
+	// .globl	simple_font_lcd_batch_v1_u32
+// _ZZ28simple_font_lcd_batch_v1_u32E5s_has has been demoted
+// _ZZ28simple_font_lcd_batch_v1_u32E8s_opaque has been demoted
+
+.visible .entry simple_font_lcd_batch_v1_u32(
+	.param .u64 simple_font_lcd_batch_v1_u32_param_0,
+	.param .u64 simple_font_lcd_batch_v1_u32_param_1,
+	.param .u64 simple_font_lcd_batch_v1_u32_param_2,
+	.param .u64 simple_font_lcd_batch_v1_u32_param_3,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_4,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_5,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_6,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_7,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_8,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_9,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_10,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_11,
+	.param .u32 simple_font_lcd_batch_v1_u32_param_12,
+	.param .u64 simple_font_lcd_batch_v1_u32_param_13
+)
+{
+	.reg .pred 	%p<47>;
+	.reg .b16 	%rs<5>;
+	.reg .b32 	%r<217>;
+	.reg .b64 	%rd<144>;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ28simple_font_lcd_batch_v1_u32E5s_has;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ28simple_font_lcd_batch_v1_u32E8s_opaque;
+
+	ld.param.u64 	%rd49, [simple_font_lcd_batch_v1_u32_param_0];
+	ld.param.u64 	%rd50, [simple_font_lcd_batch_v1_u32_param_1];
+	ld.param.u64 	%rd46, [simple_font_lcd_batch_v1_u32_param_2];
+	ld.param.u64 	%rd47, [simple_font_lcd_batch_v1_u32_param_3];
+	ld.param.u32 	%r39, [simple_font_lcd_batch_v1_u32_param_4];
+	ld.param.u32 	%r40, [simple_font_lcd_batch_v1_u32_param_5];
+	ld.param.u32 	%r41, [simple_font_lcd_batch_v1_u32_param_6];
+	ld.param.u32 	%r42, [simple_font_lcd_batch_v1_u32_param_7];
+	ld.param.u32 	%r43, [simple_font_lcd_batch_v1_u32_param_8];
+	ld.param.u32 	%r44, [simple_font_lcd_batch_v1_u32_param_9];
+	ld.param.u32 	%r45, [simple_font_lcd_batch_v1_u32_param_10];
+	ld.param.u32 	%r46, [simple_font_lcd_batch_v1_u32_param_11];
+	ld.param.u32 	%r47, [simple_font_lcd_batch_v1_u32_param_12];
+	ld.param.u64 	%rd48, [simple_font_lcd_batch_v1_u32_param_13];
+	cvta.to.global.u64 	%rd1, %rd50;
+	cvta.to.global.u64 	%rd2, %rd49;
+	mov.u32 	%r1, %tid.x;
+	setp.eq.s32 	%p1, %r43, 0;
+	@%p1 bra 	$L__BB0_41;
+
+	cvta.to.global.u64 	%rd3, %rd47;
+	mov.u32 	%r49, %ntid.x;
+	cvt.u64.u32 	%rd4, %r41;
+	cvt.u64.u32 	%rd5, %r42;
+	cvt.u64.u32 	%rd6, %r39;
+	cvt.u64.u32 	%rd7, %r40;
+	cvt.u64.u32 	%rd8, %r1;
+	cvt.u64.u32 	%rd9, %r49;
+	cvt.s64.s32 	%rd10, %r44;
+	cvt.s64.s32 	%rd11, %r46;
+	cvt.s64.s32 	%rd12, %r45;
+	cvt.s64.s32 	%rd13, %r47;
+	cvta.to.global.u64 	%rd14, %rd46;
+	mov.u32 	%r210, 0;
+
+$L__BB0_2:
+	shl.b32 	%r50, %r210, 3;
+	mul.wide.u32 	%rd51, %r50, 4;
+	add.s64 	%rd16, %rd14, %rd51;
+	ld.global.nc.u32 	%r3, [%rd16+8];
+	ld.global.nc.u32 	%r4, [%rd16+12];
+	ld.global.nc.u32 	%r51, [%rd16+16];
+	cvt.s64.s32 	%rd17, %r51;
+	ld.global.nc.u32 	%r52, [%rd16+20];
+	cvt.s64.s32 	%rd18, %r52;
+	ld.global.nc.u32 	%r5, [%rd16+24];
+	ld.global.nc.u32 	%r6, [%rd16+28];
+	setp.lt.s32 	%p2, %r3, 1;
+	setp.lt.s32 	%p3, %r4, 1;
+	or.pred  	%p4, %p2, %p3;
+	@%p4 bra 	$L__BB0_40;
+
+	cvt.s64.s32 	%rd52, %r3;
+	add.s64 	%rd53, %rd17, %rd52;
+	max.s64 	%rd19, %rd17, 0;
+	max.s64 	%rd20, %rd18, 0;
+	min.s64 	%rd21, %rd53, %rd4;
+	cvt.s64.s32 	%rd54, %r4;
+	add.s64 	%rd55, %rd18, %rd54;
+	min.s64 	%rd22, %rd55, %rd5;
+	setp.le.s64 	%p5, %rd21, %rd19;
+	setp.le.s64 	%p6, %rd22, %rd20;
+	or.pred  	%p7, %p5, %p6;
+	@%p7 bra 	$L__BB0_40;
+
+	sub.s64 	%rd23, %rd21, %rd19;
+	ld.global.nc.u32 	%r53, [%rd16];
+	cvt.s64.s32 	%rd56, %r53;
+	sub.s64 	%rd57, %rd19, %rd17;
+	add.s64 	%rd24, %rd57, %rd56;
+	ld.global.nc.u32 	%r54, [%rd16+4];
+	cvt.s64.s32 	%rd58, %r54;
+	sub.s64 	%rd59, %rd20, %rd18;
+	add.s64 	%rd25, %rd59, %rd58;
+	or.b64  	%rd60, %rd25, %rd24;
+	setp.lt.s64 	%p8, %rd60, 0;
+	add.s64 	%rd61, %rd24, %rd23;
+	setp.gt.s64 	%p9, %rd61, %rd6;
+	or.pred  	%p10, %p9, %p8;
+	sub.s64 	%rd26, %rd22, %rd20;
+	add.s64 	%rd62, %rd25, %rd26;
+	setp.gt.s64 	%p11, %rd62, %rd7;
+	or.pred  	%p12, %p11, %p10;
+	@%p12 bra 	$L__BB0_40;
+
+	mul.lo.s64 	%rd27, %rd26, %rd23;
+	setp.lt.s32 	%p13, %r6, 0;
+	mov.u16 	%rs4, 0;
+	@%p13 bra 	$L__BB0_18;
+
+	mov.u32 	%r206, %tid.x;
+	setp.ne.s32 	%p14, %r206, 0;
+	@%p14 bra 	$L__BB0_8;
+
+	mov.u32 	%r55, 0;
+	st.shared.u32 	[_ZZ28simple_font_lcd_batch_v1_u32E5s_has], %r55;
+	mov.u32 	%r56, 1;
+	st.shared.u32 	[_ZZ28simple_font_lcd_batch_v1_u32E8s_opaque], %r56;
+
+$L__BB0_8:
+	bar.sync 	0;
+	setp.le.s64 	%p15, %rd27, %rd8;
+	mov.u32 	%r211, 1;
+	mov.u32 	%r212, 0;
+	mov.u64 	%rd138, %rd8;
+	@%p15 bra 	$L__BB0_13;
+
+$L__BB0_9:
+	or.b64  	%rd63, %rd138, %rd23;
+	and.b64  	%rd64, %rd63, -4294967296;
+	setp.eq.s64 	%p16, %rd64, 0;
+	@%p16 bra 	$L__BB0_11;
+
+	div.s64 	%rd139, %rd138, %rd23;
+	bra.uni 	$L__BB0_12;
+
+$L__BB0_11:
+	cvt.u32.u64 	%r61, %rd23;
+	cvt.u32.u64 	%r62, %rd138;
+	div.u32 	%r63, %r62, %r61;
+	cvt.u64.u32 	%rd139, %r63;
+
+$L__BB0_12:
+	mul.lo.s64 	%rd65, %rd139, %rd23;
+	sub.s64 	%rd66, %rd138, %rd65;
+	add.s64 	%rd67, %rd139, %rd25;
+	mul.lo.s64 	%rd68, %rd67, %rd6;
+	add.s64 	%rd69, %rd68, %rd24;
+	add.s64 	%rd70, %rd69, %rd66;
+	shl.b64 	%rd71, %rd70, 2;
+	add.s64 	%rd72, %rd2, %rd71;
+	ld.global.nc.u32 	%r64, [%rd72];
+	add.s32 	%r65, %r64, 1;
+	and.b32  	%r66, %r65, 16777214;
+	setp.eq.s32 	%p17, %r66, 0;
+	selp.b32 	%r212, %r212, 1, %p17;
+	add.s64 	%rd73, %rd139, %rd20;
+	mul.lo.s64 	%rd74, %rd73, %rd4;
+	add.s64 	%rd75, %rd74, %rd19;
+	add.s64 	%rd76, %rd75, %rd66;
+	shl.b64 	%rd77, %rd76, 2;
+	add.s64 	%rd78, %rd1, %rd77;
+	ld.global.u32 	%r67, [%rd78];
+	setp.lt.u32 	%p18, %r67, -16777216;
+	selp.b32 	%r211, 0, %r211, %p18;
+	add.s64 	%rd138, %rd138, %rd9;
+	setp.lt.s64 	%p19, %rd138, %rd27;
+	@%p19 bra 	$L__BB0_9;
+
+$L__BB0_13:
+	setp.eq.s32 	%p20, %r212, 0;
+	@%p20 bra 	$L__BB0_15;
+
+	mov.u32 	%r68, _ZZ28simple_font_lcd_batch_v1_u32E5s_has;
+	atom.shared.or.b32 	%r69, [%r68], 1;
+
+$L__BB0_15:
+	setp.ne.s32 	%p21, %r211, 0;
+	@%p21 bra 	$L__BB0_17;
+
+	mov.u32 	%r70, _ZZ28simple_font_lcd_batch_v1_u32E8s_opaque;
+	atom.shared.and.b32 	%r71, [%r70], 0;
+
+$L__BB0_17:
+	bar.sync 	0;
+	ld.shared.u32 	%r72, [_ZZ28simple_font_lcd_batch_v1_u32E5s_has];
+	setp.ne.s32 	%p22, %r72, 0;
+	ld.shared.u32 	%r73, [_ZZ28simple_font_lcd_batch_v1_u32E8s_opaque];
+	setp.ne.s32 	%p23, %r73, 0;
+	and.pred  	%p24, %p22, %p23;
+	selp.u16 	%rs4, 1, 0, %p24;
+	bar.sync 	0;
+
+$L__BB0_18:
+	shr.u32 	%r13, %r5, 16;
+	and.b32  	%r14, %r13, 255;
+	shr.u32 	%r15, %r5, 8;
+	and.b32  	%r16, %r15, 255;
+	and.b32  	%r17, %r5, 255;
+	setp.eq.s64 	%p25, %rd48, 0;
+	mov.u64 	%rd140, 0;
+	mov.u64 	%rd141, %rd140;
+	@%p25 bra 	$L__BB0_20;
+
+	cvta.to.global.u64 	%rd137, %rd48;
+	shr.u32 	%r74, %r14, 3;
+	and.b32  	%r75, %r74, 28;
+	shr.u32 	%r76, %r14, 6;
+	and.b32  	%r77, %r13, 224;
+	or.b32  	%r78, %r76, %r77;
+	or.b32  	%r79, %r78, %r75;
+	shr.u32 	%r80, %r16, 3;
+	and.b32  	%r81, %r80, 28;
+	shr.u32 	%r82, %r16, 6;
+	and.b32  	%r83, %r15, 224;
+	or.b32  	%r84, %r82, %r83;
+	or.b32  	%r85, %r84, %r81;
+	shr.u32 	%r86, %r17, 3;
+	and.b32  	%r87, %r86, 28;
+	shr.u32 	%r88, %r17, 6;
+	and.b32  	%r89, %r5, 224;
+	or.b32  	%r90, %r88, %r89;
+	or.b32  	%r91, %r90, %r87;
+	mul.lo.s32 	%r92, %r91, 19;
+	mad.lo.s32 	%r93, %r85, 183, %r92;
+	mad.lo.s32 	%r94, %r79, 54, %r93;
+	shr.u32 	%r95, %r94, 5;
+	and.b32  	%r96, %r95, 134217472;
+	mul.wide.u32 	%rd81, %r96, 4;
+	add.s64 	%rd140, %rd137, %rd81;
+	add.s64 	%rd141, %rd48, %rd81;
+
+$L__BB0_20:
+	setp.le.s64 	%p26, %rd27, %rd8;
+	@%p26 bra 	$L__BB0_39;
+
+	max.s32 	%r97, %r6, 0;
+	mul.wide.s32 	%rd37, %r97, 768;
+	shr.u32 	%r18, %r5, 24;
+	and.b32  	%r19, %r5, 16777215;
+	mov.u64 	%rd142, %rd8;
+
+$L__BB0_22:
+	or.b64  	%rd82, %rd142, %rd23;
+	and.b64  	%rd83, %rd82, -4294967296;
+	setp.eq.s64 	%p27, %rd83, 0;
+	@%p27 bra 	$L__BB0_24;
+
+	div.s64 	%rd143, %rd142, %rd23;
+	bra.uni 	$L__BB0_25;
+
+$L__BB0_24:
+	cvt.u32.u64 	%r98, %rd23;
+	cvt.u32.u64 	%r99, %rd142;
+	div.u32 	%r100, %r99, %r98;
+	cvt.u64.u32 	%rd143, %r100;
+
+$L__BB0_25:
+	mul.lo.s64 	%rd84, %rd143, %rd23;
+	sub.s64 	%rd85, %rd142, %rd84;
+	add.s64 	%rd86, %rd143, %rd25;
+	mul.lo.s64 	%rd87, %rd86, %rd6;
+	add.s64 	%rd88, %rd87, %rd24;
+	add.s64 	%rd89, %rd88, %rd85;
+	shl.b64 	%rd90, %rd89, 2;
+	add.s64 	%rd91, %rd2, %rd90;
+	ld.global.nc.u32 	%r20, [%rd91];
+	add.s64 	%rd42, %rd85, %rd19;
+	setp.lt.s64 	%p28, %rd42, %rd10;
+	setp.ge.s64 	%p29, %rd42, %rd11;
+	or.pred  	%p30, %p28, %p29;
+	add.s64 	%rd43, %rd143, %rd20;
+	setp.lt.s64 	%p31, %rd43, %rd12;
+	or.pred  	%p32, %p31, %p30;
+	setp.ge.s64 	%p33, %rd43, %rd13;
+	or.pred  	%p34, %p33, %p32;
+	@%p34 bra 	$L__BB0_38;
+
+	setp.eq.s16 	%p35, %rs4, 0;
+	mul.lo.s64 	%rd92, %rd43, %rd4;
+	add.s64 	%rd93, %rd42, %rd92;
+	shl.b64 	%rd94, %rd93, 2;
+	add.s64 	%rd44, %rd1, %rd94;
+	ld.global.u32 	%r21, [%rd44];
+	@%p35 bra 	$L__BB0_30;
+
+	shr.u32 	%r213, %r20, 24;
+	and.b32  	%r101, %r20, 16777215;
+	setp.eq.s32 	%p36, %r101, 16777215;
+	mov.u32 	%r214, %r213;
+	mov.u32 	%r215, %r213;
+	@%p36 bra 	$L__BB0_29;
+
+	shr.u32 	%r102, %r20, 16;
+	and.b32  	%r213, %r102, 255;
+	shr.u32 	%r103, %r20, 8;
+	and.b32  	%r214, %r103, 255;
+	and.b32  	%r215, %r20, 255;
+
+$L__BB0_29:
+	shr.u32 	%r104, %r21, 16;
+	and.b32  	%r105, %r104, 255;
+	shr.u32 	%r106, %r21, 8;
+	and.b32  	%r107, %r106, 255;
+	sub.s32 	%r108, %r14, %r105;
+	cvt.u64.u32 	%rd95, %r213;
+	add.s64 	%rd96, %rd37, %rd95;
+	shl.b64 	%rd97, %rd96, 2;
+	add.s64 	%rd98, %rd3, %rd97;
+	ld.global.nc.u32 	%r109, [%rd98];
+	mul.lo.s32 	%r110, %r109, %r108;
+	shr.u32 	%r111, %r110, 5;
+	add.s32 	%r112, %r111, %r104;
+	sub.s32 	%r113, %r16, %r107;
+	or.b32  	%r114, %r214, 256;
+	cvt.u64.u32 	%rd99, %r114;
+	add.s64 	%rd100, %rd37, %rd99;
+	shl.b64 	%rd101, %rd100, 2;
+	add.s64 	%rd102, %rd3, %rd101;
+	ld.global.nc.u32 	%r115, [%rd102];
+	mul.lo.s32 	%r116, %r115, %r113;
+	shr.u32 	%r117, %r116, 5;
+	add.s32 	%r118, %r117, %r107;
+	and.b32  	%r119, %r21, 255;
+	sub.s32 	%r120, %r17, %r119;
+	or.b32  	%r121, %r215, 512;
+	cvt.u64.u32 	%rd103, %r121;
+	add.s64 	%rd104, %rd37, %rd103;
+	shl.b64 	%rd105, %rd104, 2;
+	add.s64 	%rd106, %rd3, %rd105;
+	ld.global.nc.u32 	%r122, [%rd106];
+	mul.lo.s32 	%r123, %r122, %r120;
+	shr.u32 	%r124, %r123, 5;
+	add.s32 	%r125, %r124, %r119;
+	shl.b32 	%r126, %r112, 16;
+	shl.b32 	%r127, %r118, 8;
+	or.b32  	%r128, %r126, %r127;
+	or.b32  	%r129, %r128, %r125;
+	or.b32  	%r130, %r129, -16777216;
+	st.global.u32 	[%rd44], %r130;
+	bra.uni 	$L__BB0_38;
+
+$L__BB0_30:
+	shr.u32 	%r216, %r20, 24;
+	setp.eq.s64 	%p37, %rd141, 0;
+	setp.eq.s32 	%p38, %r216, 0;
+	or.pred  	%p39, %p37, %p38;
+	@%p39 bra 	$L__BB0_32;
+
+	shr.u32 	%r209, %r20, 24;
+	mul.wide.u32 	%rd107, %r209, 4;
+	add.s64 	%rd108, %rd140, %rd107;
+	ld.global.nc.u32 	%r216, [%rd108];
+
+$L__BB0_32:
+	mul.lo.s32 	%r31, %r216, %r18;
+	add.s32 	%r131, %r31, 127;
+	mul.wide.u32 	%rd109, %r131, -2139062143;
+	shr.u64 	%rd110, %rd109, 39;
+	cvt.u32.u64 	%r32, %rd110;
+	setp.lt.u32 	%p40, %r131, 255;
+	@%p40 bra 	$L__BB0_38;
+
+	shr.u32 	%r33, %r21, 24;
+	mov.u32 	%r132, 255;
+	sub.s32 	%r34, %r132, %r32;
+	add.s32 	%r133, %r31, -64898;
+	setp.lt.u32 	%p41, %r133, 255;
+	setp.eq.s32 	%p42, %r33, 0;
+	or.pred  	%p43, %p42, %p41;
+	@%p43 bra 	$L__BB0_37;
+	bra.uni 	$L__BB0_34;
+
+$L__BB0_37:
+	shl.b32 	%r203, %r32, 24;
+	or.b32  	%r204, %r203, %r19;
+	st.global.u32 	[%rd44], %r204;
+	bra.uni 	$L__BB0_38;
+
+$L__BB0_34:
+	shr.u32 	%r134, %r21, 16;
+	and.b32  	%r35, %r134, 255;
+	shr.u32 	%r135, %r21, 8;
+	and.b32  	%r36, %r135, 255;
+	and.b32  	%r37, %r21, 255;
+	setp.eq.s32 	%p44, %r33, 255;
+	@%p44 bra 	$L__BB0_36;
+	bra.uni 	$L__BB0_35;
+
+$L__BB0_36:
+	mad.lo.s32 	%r176, %r34, %r35, 128;
+	mad.lo.s32 	%r177, %r34, %r36, 128;
+	mad.lo.s32 	%r178, %r34, %r37, 128;
+	mad.lo.s32 	%r179, %r32, %r14, 127;
+	mul.wide.u32 	%rd131, %r179, -2139062143;
+	shr.u64 	%rd132, %rd131, 39;
+	cvt.u32.u64 	%r180, %rd132;
+	shr.u32 	%r181, %r176, 8;
+	add.s32 	%r182, %r181, %r176;
+	shr.u32 	%r183, %r182, 8;
+	add.s32 	%r184, %r183, %r180;
+	mad.lo.s32 	%r185, %r32, %r16, 127;
+	mul.wide.u32 	%rd133, %r185, -2139062143;
+	shr.u64 	%rd134, %rd133, 32;
+	cvt.u32.u64 	%r186, %rd134;
+	shr.u32 	%r187, %r177, 8;
+	add.s32 	%r188, %r187, %r177;
+	mad.lo.s32 	%r189, %r32, %r17, 127;
+	mul.wide.u32 	%rd135, %r189, -2139062143;
+	shr.u64 	%rd136, %rd135, 39;
+	cvt.u32.u64 	%r190, %rd136;
+	shr.u32 	%r191, %r178, 8;
+	add.s32 	%r192, %r191, %r178;
+	shr.u32 	%r193, %r192, 8;
+	add.s32 	%r194, %r193, %r190;
+	shl.b32 	%r195, %r184, 16;
+	shl.b32 	%r196, %r186, 1;
+	and.b32  	%r197, %r196, 16776960;
+	add.s32 	%r198, %r188, %r197;
+	and.b32  	%r199, %r198, 16776960;
+	or.b32  	%r200, %r199, %r194;
+	or.b32  	%r201, %r200, %r195;
+	or.b32  	%r202, %r201, -16777216;
+	st.global.u32 	[%rd44], %r202;
+	bra.uni 	$L__BB0_38;
+
+$L__BB0_35:
+	mad.lo.s32 	%r136, %r34, %r33, 127;
+	mul.wide.u32 	%rd111, %r136, -2139062143;
+	shr.u64 	%rd112, %rd111, 39;
+	cvt.u32.u64 	%r137, %rd112;
+	add.s32 	%r138, %r137, %r32;
+	shr.u32 	%r139, %r138, 1;
+	mad.lo.s32 	%r140, %r32, %r14, 127;
+	mul.wide.u32 	%rd113, %r140, -2139062143;
+	shr.u64 	%rd114, %rd113, 39;
+	cvt.u32.u64 	%r141, %rd114;
+	mad.lo.s32 	%r142, %r35, %r33, 127;
+	mul.wide.u32 	%rd115, %r142, -2139062143;
+	shr.u64 	%rd116, %rd115, 39;
+	cvt.u32.u64 	%r143, %rd116;
+	mad.lo.s32 	%r144, %r34, %r143, 127;
+	mul.wide.u32 	%rd117, %r144, -2139062143;
+	shr.u64 	%rd118, %rd117, 39;
+	cvt.u32.u64 	%r145, %rd118;
+	add.s32 	%r146, %r145, %r141;
+	mad.lo.s32 	%r147, %r32, %r16, 127;
+	mul.wide.u32 	%rd119, %r147, -2139062143;
+	shr.u64 	%rd120, %rd119, 39;
+	cvt.u32.u64 	%r148, %rd120;
+	mad.lo.s32 	%r149, %r36, %r33, 127;
+	mul.wide.u32 	%rd121, %r149, -2139062143;
+	shr.u64 	%rd122, %rd121, 39;
+	cvt.u32.u64 	%r150, %rd122;
+	mad.lo.s32 	%r151, %r34, %r150, 127;
+	mul.wide.u32 	%rd123, %r151, -2139062143;
+	shr.u64 	%rd124, %rd123, 39;
+	cvt.u32.u64 	%r152, %rd124;
+	add.s32 	%r153, %r152, %r148;
+	mad.lo.s32 	%r154, %r32, %r17, 127;
+	mul.wide.u32 	%rd125, %r154, -2139062143;
+	shr.u64 	%rd126, %rd125, 39;
+	cvt.u32.u64 	%r155, %rd126;
+	mad.lo.s32 	%r156, %r37, %r33, 127;
+	mul.wide.u32 	%rd127, %r156, -2139062143;
+	shr.u64 	%rd128, %rd127, 39;
+	cvt.u32.u64 	%r157, %rd128;
+	mad.lo.s32 	%r158, %r34, %r157, 127;
+	mul.wide.u32 	%rd129, %r158, -2139062143;
+	shr.u64 	%rd130, %rd129, 39;
+	cvt.u32.u64 	%r159, %rd130;
+	add.s32 	%r160, %r159, %r155;
+	shl.b32 	%r161, %r138, 24;
+	mad.lo.s32 	%r162, %r146, 255, %r139;
+	div.u32 	%r163, %r162, %r138;
+	min.u32 	%r164, %r163, 255;
+	shl.b32 	%r165, %r164, 16;
+	or.b32  	%r166, %r165, %r161;
+	mad.lo.s32 	%r167, %r153, 255, %r139;
+	div.u32 	%r168, %r167, %r138;
+	min.u32 	%r169, %r168, 255;
+	shl.b32 	%r170, %r169, 8;
+	or.b32  	%r171, %r166, %r170;
+	mad.lo.s32 	%r172, %r160, 255, %r139;
+	div.u32 	%r173, %r172, %r138;
+	min.u32 	%r174, %r173, 255;
+	or.b32  	%r175, %r171, %r174;
+	st.global.u32 	[%rd44], %r175;
+
+$L__BB0_38:
+	add.s64 	%rd142, %rd142, %rd9;
+	setp.lt.s64 	%p45, %rd142, %rd27;
+	@%p45 bra 	$L__BB0_22;
+
+$L__BB0_39:
+	bar.sync 	0;
+
+$L__BB0_40:
+	ld.param.u32 	%r205, [simple_font_lcd_batch_v1_u32_param_8];
+	add.s32 	%r210, %r210, 1;
+	setp.lt.u32 	%p46, %r210, %r205;
+	@%p46 bra 	$L__BB0_2;
+
+$L__BB0_41:
+	ret;
+
+}
+
+"""
+
+export CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY, cuda_font_lcd_batch_ptx_trusted, cuda_font_lcd_batch_launch_count, cuda_font_lcd_quad_words, cuda_font_lcd_batch_ptx

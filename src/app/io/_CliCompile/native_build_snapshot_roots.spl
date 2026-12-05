@@ -1,6 +1,63 @@
 # Source roots shared by positional native-build snapshot selection and lookup.
 use std.nogc_sync_mut.io.dir_ops.{is_dir}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+
+# reason: CLI argv protocol predicate classifies whether this textual flag
+# consumes the next token; callers preserve the original argv representation.
+@allow(primitive_api)
+pub fn native_build_is_value_consuming_flag(arg: text) -> bool:
+    arg == "--library-mode" or arg == "--backend" or arg == "--backend-plugin" or arg == "--runtime-bundle" or arg == "--runtime-owner" or arg == "--runtime-path"
+        or arg == "--linker-script" or arg == "--entry" or arg == "--source"
+        or arg == "-o" or arg == "--output" or arg == "--mode" or arg == "--build-mode"
+        or arg == "--cache-dir" or arg == "--input-manifest"
+        or arg == "--target" or arg == "--cpu"
+        or arg == "--profile" or arg == "--managed-build-phase" or arg == "--opt-level" or arg == "--timeout" or arg == "--threads"
+        or arg == "--lto" or arg == "--spy" or arg == "--debug-info" or arg == "--debug-storage" or arg == "--linker"
+        or arg == "--jobs" or arg == "-j" or arg == "--log"
+        or arg == "--parser-impl" or arg == "--parser-prefer"
+        or arg == "--parser-require" or arg == "--host-cpu-max"
+        or arg == "--frontend-offload"
+        or arg == "--frontend-offload-fallback"
+        or arg == "--collection-profile" or arg == "--collection-workload"
+        or arg == "--collection-target"
+        or arg == "--collection-policy" or arg == "--collection-memory-budget"
+
+# The one entry/source derivation for a native-build argv: `--entry X` /
+# `--entry=X`, `--source` likewise, or the first positional non-flag argument
+# that no value-consuming flag claimed. `[]` when no entry is named; otherwise
+# `[entry, source...]`. The coordinator resolves the HIR profile's frozen
+# closure through this, and the HIR shard child's profile pre-check
+# (worker_hir_child_validate_v1) must see the same entry -- deriving it from
+# `--entry` alone refused every positional phase C tool build
+# (bootstrap-fable-21, 2026-11-13).
+pub fn native_build_entry_and_sources_v1(args: [text]) -> [text]:
+    var entry = ""
+    var sources: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--entry" or arg == "--source":
+            if index + 1 >= args.len(): return []
+            index = index + 1
+            if arg == "--entry": entry = args[index]
+            else: sources.push(args[index])
+        elif arg.starts_with("--entry="):
+            entry = arg.substring(8)
+        elif arg.starts_with("--source="):
+            sources.push(arg.substring(9))
+        elif native_build_is_value_consuming_flag(arg):
+            index = index + 1
+        elif not arg.starts_with("-") and entry == "":
+            entry = arg
+        index = index + 1
+    if entry == "": return []
+    var out: [text] = [entry]
+    for source in sources:
+        out.push(source)
+    out
+
 
 pub fn native_build_snapshot_source_roots_v1(
     entry_relative: text, source_dirs: [text]
@@ -25,7 +82,12 @@ pub fn native_build_snapshot_source_roots_v1(
     # Every workspace import namespace the CLI closure reaches (`os.`, `plugins.`
     # included). A root missing here resolves those imports in the LIVE tree,
     # whose own std imports then collide with the snapshot copies.
+    # The verification FullCLI is a distinct entry from the slim main wrapper.
+    # Its ordered source authority must select the in-process tools provider,
+    # without forcing a seventh explicit root through the fixed capsule ABI.
     var roots: [text] = ["src/app", "src/lib", "src/compiler", "src/os", "src/plugins"]
+    if entry_relative == "src/app/cli/_CliMain/main_and_help.spl":
+        roots = ["src/compositions/tools_full"] + roots
     val parent = entry_relative[0:separator]
     var covered = false
     for root in roots:
@@ -44,7 +106,10 @@ pub fn native_build_snapshot_drop_missing_default_roots_v1(
     """
     var kept: [text] = []
     for relative in roots:
-        if is_dir(root + "/" + relative):
+        # A named composition root is mandatory: dropping it silently selects
+        # a different provider. The existing source-admission owner refuses
+        # the missing/empty root rather than publishing a slim CLI as FullCLI.
+        if relative == "src/compositions/tools_full" or is_dir(root + "/" + relative):
             kept = kept.push(relative)
         else:
             eprint "SCV-W-ADMISSION: default source root '" + relative + "' not present under " + root + "; skipped"
@@ -61,11 +126,9 @@ pub fn native_build_selected_snapshot_source_roots_v1(root: text,
     if source_dirs.len() == 0:
         roots = native_build_snapshot_drop_missing_default_roots_v1(root, roots)
     elif roots.contains("src/app"):
-        # src/app imports plugins.* in full CLI builds (and cli/main.spl +
-        # os/main.spl reach os.*), so an explicit cut holding src/app freezes
-        # those companion roots unless Stage 3 / host-only / kernel bootstrap
-        # overrides them. Publisher and consumer both build their cut here, so
-        # signed request identity stays identical.
+        # Full CLI builds import plugins.*. CLI entry points also import os.*,
+        # including the Stage 3 driver's provider client. Publisher and
+        # consumer use this same ordered cut for their signed identity.
         val skip_auto_plugins = (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
             entry_relative == "src/app/cli/bootstrap_main.spl" or
             roots.contains("src/compositions/backends_host_only") or
@@ -73,8 +136,24 @@ pub fn native_build_selected_snapshot_source_roots_v1(root: text,
             roots.contains("src/compositions/kernel_llvm_cranelift")
         if not skip_auto_plugins and not roots.contains("src/plugins") and is_dir(root + "/src/plugins"):
             roots = roots.push("src/plugins")
-        if (entry_relative == "src/app/cli/main.spl" or entry_relative == "src/app/os/main.spl") and
+        val entry_uses_os = entry_relative == "src/app/cli/main.spl" or
+            entry_relative == "src/app/os/main.spl" or
+            entry_relative == "src/app/cli/bootstrap_main.spl"
+        if entry_uses_os and
                 not roots.contains("src/os") and is_dir(root + "/src/os"):
             roots = roots.push("src/os")
     if not roots.contains(entry_relative): roots = roots.push(entry_relative)
     roots
+
+pub fn native_build_authority_source_roots_v1(args: [text], root: text) -> [text]:
+    # Extract only source selection; the worker remains the CLI validator.
+    # Reuse its default root policy and this coordinator's value-flag table,
+    # so an output path or backend value cannot become a positional entry.
+    val selection = native_build_entry_and_sources_v1(args)
+    if selection.len() == 0 or root == "": return []
+    val entry = selection[0]
+    val sources = selection[1:]
+    val absolute = compile_source_inventory_plain_checkout_v1(path_absolute(entry))
+    if not absolute.starts_with(root + "/"): return []
+    val relative = absolute.substring(root.byte_len() + 1)
+    native_build_selected_snapshot_source_roots_v1(root, relative, sources)

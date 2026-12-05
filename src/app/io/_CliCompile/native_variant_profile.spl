@@ -1,0 +1,153 @@
+# An explicit user-facing variant profile is expanded into native source roots
+# before source admission. Child processes consume the resulting selectors.
+use app.io._CliCompile.native_build_snapshot_roots.{
+    native_build_entry_and_sources_v1, native_build_is_value_consuming_flag,
+    native_build_selected_snapshot_source_roots_v1
+}
+use app.io.file_ops.{file_exists, file_read, path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.env_ops.{host_arch, host_os}
+use compiler.loader.module_resolver.var_resolution.{
+    VarSelection, VarSources, var_candidate_roots, var_config_named_profile_v1,
+    var_parse_manifest, var_resolve_selections, var_selected_overlay_root, var_selection_for, var_validate
+}
+
+struct NativeVariantRequestV1:
+    profile: text
+    args: [text]
+
+fn native_variant_request_v1(args: [text]) -> Result<NativeVariantRequestV1, text>:
+    var profile = ""
+    var retained: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--var-profile" or arg.starts_with("--var-profile="):
+            if profile != "":
+                return Err("native-build accepts only one --var-profile")
+            if arg == "--var-profile":
+                index = index + 1
+                if index >= args.len():
+                    return Err("--var-profile requires a name")
+                profile = args[index]
+            else:
+                profile = arg.substring(14)
+            if profile == "" or profile.starts_with("-"):
+                return Err("--var-profile requires a name")
+        else:
+            retained.push(arg)
+            if native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
+                index = index + 1
+                retained.push(args[index])
+        index = index + 1
+    Ok(NativeVariantRequestV1(profile: profile, args: retained))
+
+fn native_variant_validate_values_v1(selections: [VarSelection]) -> [VarSelection]:
+    var concrete: [VarSelection] = []
+    for selection in selections:
+        if selection.value != "auto" or (selection.group != "platform" and selection.group != "hw"):
+            concrete.push(selection)
+    concrete
+
+pub struct NativeVariantProfilePlanV1:
+    args: [text]
+    admission_roots: [text]
+
+fn native_variant_relative_v1(root: text, path: text) -> Result<text, text>:
+    val absolute = path_absolute(path).replace("\\", "/")
+    val prefix = root + "/"
+    if not absolute.starts_with(prefix):
+        return Err("--var-profile requires sources inside the native build root: " + path)
+    Ok(absolute.substring(prefix.byte_len()))
+
+pub fn native_build_variant_profile_plan_v1(args: [text]) -> Result<NativeVariantProfilePlanV1, text>:
+    val request = native_variant_request_v1(args)?
+    if request.profile == "":
+        return Ok(NativeVariantProfilePlanV1(args: args, admission_roots: []))
+    if (env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != "":
+        return Err("--var-profile must be selected before native source admission")
+
+    val root = path_absolute(".").replace("\\", "/")
+    val config = root + "/config/var.sdn"
+    val manifest_path = root + "/variants/__init__.spl"
+    if not file_exists(config) or not file_exists(manifest_path):
+        return Err("--var-profile requires config/var.sdn and variants/__init__.spl at the build root")
+    val manifest = var_parse_manifest(file_read(manifest_path))
+    if manifest.groups.len() == 0 or manifest.order.len() == 0:
+        return Err("invalid variant manifest at {manifest_path}")
+    val profile = var_config_named_profile_v1(file_read(config), request.profile)?
+    var environment: [VarSelection] = []
+    for group in manifest.groups:
+        val key = "SIMPLE_VAR_" + group.name.replace(".", "_").upper()
+        val value = env_get(key) ?? ""
+        if value != "":
+            environment.push(VarSelection(group: group.name, value: value))
+    val concrete_requests = native_variant_validate_values_v1(profile + environment)
+    val errors = var_validate(manifest, concrete_requests)
+    if errors.len() > 0:
+        return Err("invalid variant profile '{request.profile}': " + errors.join(","))
+
+    val platform = host_os()
+    val arch = host_arch()
+    val sources = VarSources(cli: [], env: environment, config_profile: profile,
+        host_platform: if platform == "macos": "mac" else: platform,
+        host_arch: if arch == "aarch64": "arm64" else: arch)
+    val selected = var_resolve_selections(manifest, sources)
+    val requested_tile_provider = var_selection_for(profile, "processing.tile_provider", manifest.global_default)
+    val selected_tile_provider = var_selection_for(selected, "processing.tile_provider", manifest.global_default)
+    val selected_backend = var_selection_for(selected, "processing.backend", manifest.global_default)
+    val requested_backend = var_selection_for(profile, "processing.backend", manifest.global_default)
+    val requested_live = var_selection_for(profile, "processing.live_services", manifest.global_default)
+    if requested_live != manifest.global_default:
+        val selected_live = var_selection_for(selected, "processing.live_services", manifest.global_default)
+        if selected_live != requested_live or selected_backend != requested_backend or selected_tile_provider != requested_tile_provider:
+            return Err("named live processing profile '{request.profile}' conflicts with the effective processing route")
+    if requested_tile_provider == "required_aot":
+        if selected_tile_provider != requested_tile_provider or selected_backend != requested_backend:
+            return Err("required Tile provider profile '{request.profile}' conflicts with the effective processing route")
+    # The named strict target applies to authored DataFrame and Tile operations alike.
+    if (requested_backend == "cuda_strict" or requested_backend == "vulkan_strict") and selected_backend != requested_backend:
+        return Err("strict processing profile '{request.profile}' conflicts with the effective processing route")
+    if selected_tile_provider == "required_aot" and selected_backend != "cuda_strict" and selected_backend != "cuda_hybrid":
+        return Err("required Tile AOT provider needs a CUDA processing backend")
+    for selection in selected:
+        if selection.value == manifest.global_default:
+            continue
+        val overlay = var_selected_overlay_root("variants", selection)
+        for requested in concrete_requests:
+            if requested.group == selection.group and requested.value == selection.value and
+                    not is_dir(root + "/" + overlay):
+                return Err("variant overlay missing: " + overlay)
+
+    val has_command = request.args.len() > 0 and request.args[0] == "native-build"
+    val start = if has_command: 1 else: 0
+    val selection = native_build_entry_and_sources_v1(request.args[start:])
+    if selection.len() == 0:
+        return Err("--var-profile requires a native-build entry")
+    var expanded: [text] = []
+    var admission_roots: [text] = ["src"]
+    if has_command:
+        expanded.push("native-build")
+    for overlay in var_candidate_roots("variants", manifest, selected):
+        if is_dir(root + "/" + overlay):
+            expanded.push("--source=" + overlay)
+            admission_roots.push(overlay)
+    for source in selection[1:]:
+        val relative = native_variant_relative_v1(root, source)?
+        if relative == "variants" or relative.starts_with("variants/"):
+            return Err("--var-profile conflicts with explicit variant source root '{source}'")
+        if relative != "src" and not relative.starts_with("src/") and not admission_roots.contains(relative):
+            admission_roots.push(relative)
+    val entry = native_variant_relative_v1(root, selection[0])?
+    if not entry.starts_with("src/") and not admission_roots.contains(entry):
+        admission_roots.push(entry)
+    if selection.len() == 1 and expanded.len() > start:
+        val base = native_build_selected_snapshot_source_roots_v1(root, entry, [])
+        if base.len() == 0:
+            return Err("--var-profile requires explicit source roots for this entry")
+        for path in base:
+            expanded.push("--source=" + path)
+    for arg in request.args[start:]:
+        expanded.push(arg)
+    Ok(NativeVariantProfilePlanV1(args: expanded, admission_roots: admission_roots))

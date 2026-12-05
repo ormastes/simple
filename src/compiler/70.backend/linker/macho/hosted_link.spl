@@ -22,6 +22,8 @@ struct MachOHostedRequest:
     hosted_darwin_abi: bool = false
     dead_strip: bool = false
     retained_symbols: [text] = []
+    stack_size: i64 = 0
+    weak_undefined_symbols: [text] = []
 
 fn macho_hosted_link(objects: [[u8]], archives: [[u8]], providers: [[u8]], request: MachOHostedRequest) -> Result<[u8], text>:
     """Validate actual binary providers before using the shared metadata path."""
@@ -67,9 +69,13 @@ fn _macho_hosted_darwin_section_allowed(segname: text, sectname: text) -> bool:
     if segname != "__TEXT" and segname != "__DATA" and segname != "__DATA_CONST":
         return false
     sectname == "__text" or sectname == "__stubs" or sectname == "__stub_helper" or
+        sectname == "__init_offsets" or sectname == "xray_fn_idx" or sectname == "__xray_fn_idx" or
         sectname == "__const" or sectname == "__cstring" or sectname == "__ustring" or
         sectname == "__literal4" or sectname == "__literal8" or sectname == "__literal16" or
         sectname == "__data" or sectname == "__bss" or sectname == "__common" or
+        sectname == "__xray_fn_slots" or sectname == "xray_instr_map" or sectname == "__xray_instr_map" or
+        sectname == "__got" or sectname == "__objc_imageinfo" or sectname == "__objc_classrefs" or
+        sectname == "__objc_selrefs" or
         sectname == "__thread_vars" or sectname == "__thread_data" or sectname == "__thread_bss" or
         sectname == "__mod_init_func" or sectname == "__nl_symbol_ptr" or sectname == "__la_symbol_ptr"
 
@@ -119,26 +125,53 @@ fn macho_hosted_link_selected_v1(objects: [[u8]], archives: [[u8]], providers: [
                     if (esym.n_type & 14) != 0 or esym.n_value != 0:
                         known_defined[esym.name] = true
         var selected: {i64: bool} = {}
-        var changed = true
-        while changed:
-            changed = false
-            var unresolved = macho_unresolved(inputs, request.entry, request.allow_duplicate_definitions)?
-            index = 0
-            for member in members:
-                if not selected.has(index) and macho_member_needed(member, unresolved):
-                    selected[index] = true
-                    inputs.push(member)
-                    for msym in member.object.symbols:
-                        if (msym.n_type & 0xe0) == 0 and (msym.n_type & 1) != 0 and msym.name != "":
-                            val mkind = msym.n_type & 14
-                            if mkind != 0 or msym.n_value != 0:
-                                known_defined[msym.name] = true
-                                if unresolved.has(msym.name):
-                                    unresolved.remove(msym.name)
-                            elif (msym.n_desc & 0x40) == 0 and not known_defined.has(msym.name):
-                                unresolved[msym.name] = true
-                    changed = true
-                index = index + 1
+        var unresolved = macho_unresolved(inputs, request.entry, request.allow_duplicate_definitions)?
+        for retained in request.retained_symbols:
+            if retained != "" and not known_defined.has(retained):
+                unresolved[retained] = true
+        var member_providers: {text: [i64]} = {}
+        var member_defs: [[text]] = []
+        var member_undefs: [[text]] = []
+        var m_idx: i64 = 0
+        for member in members:
+            var defs_list: [text] = []
+            var undef_list: [text] = []
+            for msym in member.object.symbols:
+                if (msym.n_type & 0xe0) == 0 and (msym.n_type & 1) != 0 and msym.name != "":
+                    val mkind = msym.n_type & 14
+                    if mkind != 0 or msym.n_value != 0:
+                        defs_list.push(msym.name)
+                        var providers_list = member_providers[msym.name] ?? []
+                        providers_list.push(m_idx)
+                        member_providers[msym.name] = providers_list
+                    elif (msym.n_desc & 0x40) == 0:
+                        undef_list.push(msym.name)
+            member_defs.push(defs_list)
+            member_undefs.push(undef_list)
+            m_idx = m_idx + 1
+        var pending_syms: [text] = []
+        for u_name in unresolved.keys():
+            pending_syms.push(u_name)
+        var sym_cursor: i64 = 0
+        while sym_cursor < pending_syms.len() and unresolved.len() > 0:
+            val sym_name = pending_syms[sym_cursor]
+            sym_cursor = sym_cursor + 1
+            if not unresolved.has(sym_name):
+                continue
+            val providers_list = member_providers[sym_name] ?? []
+            for cand_idx in providers_list:
+                if not selected.has(cand_idx):
+                    selected[cand_idx] = true
+                    inputs.push(members[cand_idx])
+                    for d_sym in member_defs[cand_idx]:
+                        known_defined[d_sym] = true
+                        if unresolved.has(d_sym):
+                            unresolved.remove(d_sym)
+                    for u_sym in member_undefs[cand_idx]:
+                        if not known_defined.has(u_sym) and not unresolved.has(u_sym):
+                            unresolved[u_sym] = true
+                            pending_syms.push(u_sym)
+                    break
     for input in inputs:
         if input.object.header.filetype != 1 or input.object.header.cputype != cpu or input.object.header.cpusubtype != (if arm: 0 else: 3):
             return Err("hosted input must be matching baseline CPU MH_OBJECT")
@@ -164,7 +197,7 @@ fn macho_hosted_link_selected_v1(objects: [[u8]], archives: [[u8]], providers: [
         macho_hosted_dead_strip_live(inputs, definitions, request.entry, request.retained_symbols, arm, request.hosted_darwin_abi)?
     else:
         []
-    val slots = macho_hosted_slots(inputs, definitions, providers, arm, closure, request.hosted_darwin_abi, request.entry, live)?
+    val slots = macho_hosted_slots(inputs, definitions, providers, arm, closure, request.hosted_darwin_abi, request.entry, live, request.weak_undefined_symbols)?
     val text_reserve = macho_align(slots.len() * 16, 0x4000)
     val got_bytes = slots.len() * 8
     val layout = macho_layout(inputs, limit, text_reserve, request.hosted_darwin_abi, if request.hosted_darwin_abi: got_bytes else: 0, live)?
@@ -191,6 +224,18 @@ fn macho_hosted_link_selected_v1(objects: [[u8]], archives: [[u8]], providers: [
                 bytes[placement.offset + byte] = inputs[placement.owner].object.raw[placement.source_offset + byte]
     bytes = macho_relocate(bytes, inputs, definitions, layout, arm, fixups.targets, fixups.bound_sites)?
     bytes = macho_hosted_stubs(bytes, got, stubs, fixups.slot_values, arm, fixups.weak_slots)?
-    macho_hosted_image(bytes, layout, providers, fixups, entry, arm, request.minimum_os, request.sdk, request.identifier, request.rpaths, limit)
+    var exported_symbols: [(text, i64)] = []
+    if request.hosted_darwin_abi:
+        var export_names: [text] = ["___simple_darwin_xray_host_edge_v1", "___simple_darwin_xray_edge_v1"]
+        for retained in request.retained_symbols:
+            if retained != "" and not export_names.contains(retained):
+                export_names.push(retained)
+        for ename in export_names:
+            if definitions.has(ename):
+                val exp_def = definitions[ename]
+                val exp_addr = macho_symbol_address(inputs[exp_def.owner], exp_def.owner, exp_def.symbol, layout)?
+                if exp_addr >= 0x100000000:
+                    exported_symbols.push((ename, exp_addr - 0x100000000))
+    macho_hosted_image(bytes, layout, providers, fixups, entry, arm, request.minimum_os, request.sdk, request.identifier, request.rpaths, limit, request.stack_size, exported_symbols, request.hosted_darwin_abi, request.entry)
 
 export MachOHostedRequest, macho_hosted_link, macho_hosted_link_with_providers, macho_hosted_link_with_closure

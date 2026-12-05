@@ -1,0 +1,107 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Wave targets for the self-hosted (pure-simple) compiler's hello build that are
+red on 2026-11-30, measured on the current Stage 2 built from release/1.0.0
+3c31accdba09 (sha256 7f05eeac...4891b4, two receipts, load 9-12). When a
+target goes green it moves into `compile_pipeline_peer_spec.spl` as a ratchet.
+Category: Testing. Audience: compiler and driver maintainers.
+
+Measured: cold 3.45 / 3.76 s, warm 1.94 / 1.90 s; 498 child processes (242
+`sh`, 179 `uname`, 59 `clang`; no GCC since PR #13021's driver changes); the
+`[build] phase=` trace ends at 1.76 / 2.06 s of the cold wall and 0.22 / 0.19 s
+of the warm wall, so most of a warm build is outside every traced phase.
+Waits on the P3 follow-ups: the ~0.8 s before the driver reports, and the
+`sh -c test` / `uname` forks (replace with `rt_file_exists` / one cached
+`uname`).
+
+## Operator workflow
+`FULL_MATRIX_RECEIPT=<receipt> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/compiler/compile_pipeline_wave_targets_spec.spl`
+
+## Compatibility and limitations
+Whole-suite runs skip this file by its line-1 tag and count it as pending.
+
+## Verification guidance and troubleshooting
+Each scenario reads the `simple_native` rows of the full-matrix receipt's
+`compile_profile`, `phases` and `children` tables.
+"""
+# @manual_section: Compile pipeline wave targets
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{peer_table_rows, peer_parse_i64}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/cross_language_full_matrix/receipt.sdn"
+
+fn content() -> text:
+    var path = env_get("FULL_MATRIX_RECEIPT")
+    if path == "":
+        path = DEFAULT_RECEIPT
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn wall_us(mode: text) -> i64:
+    for row in peer_table_rows(content(), "compile_profile"):
+        if row.len() >= 8 and row[1] == "simple_native" and row[3] == mode and row[4] == "complete":
+            return peer_parse_i64(row[5])
+    -1
+
+fn children(exe_names: [text]) -> i64:
+    var n: i64 = 0
+    var seen = false
+    for row in peer_table_rows(content(), "children"):
+        if row.len() >= 4 and row[1] == "simple_native":
+            seen = true
+            if exe_names.contains(row[2]):
+                n = n + peer_parse_i64(row[3])
+    if not seen:
+        return -1
+    n
+
+fn traced_end_ms(mode: text) -> i64:
+    var last: i64 = -1
+    for row in peer_table_rows(content(), "phases"):
+        if row.len() >= 6 and row[1] == "simple_native" and row[2] == mode:
+            val stop = peer_parse_i64(row[5])
+            if stop > last:
+                last = stop
+    last
+
+# "" when 0 <= value <= max, else a message naming the measured value; the
+# readers return -1 for a missing or unusable row.
+fn at_most(name: text, value: i64, max: i64) -> text:
+    if value < 0:
+        return name + ": no usable sample in the receipt"
+    if value > max:
+        return name + "=" + value.to_string() + " exceeds target " + max.to_string()
+    ""
+
+# Untraced share of wall in per-mille; -1 when either input is missing.
+fn untraced_permille(wall_ms: i64, traced_ms: i64) -> i64:
+    if wall_ms <= 0 or traced_ms < 0:
+        return -1
+    ((wall_ms - traced_ms) * 1000) / wall_ms
+
+describe "Self-hosted compiler hello-build targets (current Stage 2)":
+    it "builds hello cold in at most 3 s":
+        val us = wall_us("cold")
+        expect(at_most("cold hello wall us", us, 3000000)).to_equal("")
+
+    it "rebuilds hello warm in at most 1 s":
+        val us = wall_us("warm")
+        expect(at_most("warm hello wall us", us, 1000000)).to_equal("")
+
+    it "spawns at most 20 child processes in total":
+        val total = children(["total"])
+        expect(at_most("child processes", total, 20)).to_equal("")
+
+    it "accounts for the cold build's wall time in traced phases within 10%":
+        val wall_ms = wall_us("cold") / 1000
+        val traced = traced_end_ms("cold")
+        expect(at_most("cold untraced permille of wall", untraced_permille(wall_ms, traced), 100)).to_equal("")
+
+    it "accounts for the warm build's wall time in traced phases within 10%":
+        val wall_ms = wall_us("warm") / 1000
+        val traced = traced_end_ms("warm")
+        expect(at_most("warm untraced permille of wall", untraced_permille(wall_ms, traced), 100)).to_equal("")

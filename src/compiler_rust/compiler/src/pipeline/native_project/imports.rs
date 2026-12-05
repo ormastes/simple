@@ -303,23 +303,33 @@ pub(crate) fn resolve_name_variants(
 }
 
 pub(crate) fn suffix_of(name: &str) -> Option<&str> {
-    if let Some(pos) = name.rfind("__") {
+    let bytes = name.as_bytes();
+    let mut search_end = name.len();
+    while let Some(pos) = name[..search_end].rfind("__") {
         // The module/name separator is the FIRST `__` of the trailing
         // underscore run: `mod___u64` is `mod` + `__` + `_u64`. Splitting at
         // the last `__` indexed a private `_u64` helper as `u64`, and
         // `resolve_by_suffix("to_u64")` -> ("to", "u64") then bound every
         // erased-receiver `.to_u64()` to that helper (Stage 2 SIGSEGV in
         // xxh3 via elf_artifact_gate::_u64, 2026-11-04).
-        let bytes = name.as_bytes();
         let mut start = pos;
         while start > 0 && bytes[start - 1] == b'_' {
             start -= 1;
         }
+        // Similarly, `<Owner>_dot__<priv>` puts `__` right after `_dot`: the
+        // trailing `_` of `_dot_` plus the leading `_` of `_<priv>`. Splitting
+        // there strips both the owner and the leading `_`, indexing a private
+        // method like `ProfileTable_dot__index_of` under bare `index_of`.
+        if name[..start].ends_with("_dot") {
+            search_end = start - 4;
+            continue;
+        }
         if start == 0 {
             return Some(&name[pos + 2..]);
         }
-        Some(&name[start + 2..])
-    } else if let Some((_, suffix)) = name.rsplit_once('.') {
+        return Some(&name[start + 2..]);
+    }
+    if let Some((_, suffix)) = name.rsplit_once('.') {
         Some(suffix)
     } else {
         None
@@ -1746,6 +1756,16 @@ fn collect_use_imports(
             for (raw_name, candidates) in bare_names.into_iter().flatten() {
                 // Skip dotted names (already handled above) and names already resolved.
                 if raw_name.contains('.') || use_map.contains_key(raw_name) {
+                    continue;
+                }
+                // This scan brings in names the `use` did not write. A
+                // text-only builtin must be imported BY NAME to shadow the
+                // builtin: with a free `byte_len` in the imported module and
+                // any second `byte_len` in the project, `use m.{other}` put a
+                // bare `byte_len` in this module's use map and an untyped
+                // `x.byte_len()` bound to it
+                // (seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28).
+                if matches!(raw_name.as_str(), "byte_len" | "char_count") {
                     continue;
                 }
                 // Only act when there are multiple candidates — single-candidate names

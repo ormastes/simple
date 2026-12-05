@@ -1,0 +1,38 @@
+use app.pkg.github_registration.{_github_registration_identity, _github_registration_record}
+use std.common.json.value.{JsonValue, json_value_object_from}
+
+fn main() -> i64:
+    val source = "https://github.com/alice/greeting"
+    val actor = json_value_object_from([("id", JsonValue.Int(20))])
+    val owner = json_value_object_from([("id", JsonValue.Int(20)), ("type", JsonValue.Str("User")), ("login", JsonValue.Str("Alice"))])
+    val repo = _fixture_registration_repo(owner, source, true)
+    val identity = match _github_registration_identity(actor, repo, source, "@alice/greeting"):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refused a matching GitHub owner: {reason}"
+            return 1
+    if identity.repository_id != 70 or identity.owner_id != 20 or identity.repository != source:
+        print "FAIL lost stable provider IDs"
+        return 1
+    val outsider = json_value_object_from([("id", JsonValue.Int(21))])
+    val declined = [_github_registration_identity(outsider, repo, source, "@alice/greeting"),
+        _github_registration_identity(actor, repo, source, "@someone/greeting"),
+        _github_registration_identity(actor, repo, "https://github.com/alice/old-name", "@alice/greeting"),
+        _github_registration_identity(actor, _fixture_registration_repo(owner, source, false), source, "@alice/greeting")]
+    for result in declined:
+        match result:
+            case Ok(_):
+                print "FAIL accepted mismatched GitHub identity, stale URL or missing permissions"
+                return 1
+            case Err(_): ()
+    val record = _github_registration_record("simple.official", "@alice/greeting", identity)
+    val expected = "{{github_owner_id: 20, github_repository_id: 70, package_id: \"@alice/greeting\", registry_id: simple.official, repository: \"https://github.com/alice/greeting\", schema: simple-registry-github-registration/1}}\n"
+    if record != expected:
+        print "FAIL GitHub request differs from the registry intake format: {record}"
+        return 1
+    print "PASS GitHub submission binds actor, repository owner, canonical URL and package namespace without claiming admission"
+    0
+
+fn _fixture_registration_repo(owner: JsonValue, source: text, admin: bool) -> JsonValue:
+    json_value_object_from([("id", JsonValue.Int(70)), ("html_url", JsonValue.Str(source)), ("owner", owner),
+        ("visibility", JsonValue.Str("public")), ("permissions", json_value_object_from([("admin", JsonValue.Bool(admin))]))])

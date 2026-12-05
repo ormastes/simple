@@ -1,0 +1,2 @@
+fn parse(s:&str,max:u64)->u64{match s.parse::<u64>(){Ok(v) if v<=max&&v.to_string()==s=>v,_=>std::process::exit(2)}}
+fn main(){let args:Vec<String>=std::env::args().collect();if args.len()!=3{std::process::exit(2)}let seed=parse(&args[1],255);let n=parse(&args[2],8388608);let mut bytes=vec![0u8;n as usize];for i in 0..n{bytes[i as usize]=((seed+i*17)%256) as u8;}let(mut a,mut b)=(1u64,0u64);for v in bytes{a=(a+v as u64)%65521;b=(b+a)%65521;}println!("adler32={}",b*65536+a);}

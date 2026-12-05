@@ -1,0 +1,114 @@
+"""
+# Host-native Markdown discovery paths
+
+**Requirements:** doc/08_tracking/bug/sdoctest_windows_ignore_separator_normalization_2026_11_30.md
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+Configured Markdown exclusions must match native Windows directory entries.
+The canonical runner must retain ordinary guide files and apply custom basename
+patterns while leaving the existing ignore configuration unchanged.
+
+## Purpose and audience
+
+Test-runner maintainers can verify host-aware path and pattern normalization
+at both glob entrypoints and the real configured-directory discovery boundary.
+
+## Scope and requirements
+
+The existing discovery contract REQ-TESTRUNNER-DISCOVERY-COVERAGE
+applies to this regression. It does not add ignore patterns or classify
+excluded research files as development failures.
+
+## Preconditions and operator workflow
+
+Run from the repository root with the selected compiler and its source library.
+The repository sdoctest configuration and a writable temporary directory are
+required. Run `test test/01_unit/app/test_runner_new/sdoctest_windows_ignore_paths_spec.spl --no-db --no-session-daemon --mode=interpreter`.
+
+## Examples and expected outcome and evidence
+
+Slash paths match the configured research glob. Windows-native path or pattern
+spellings match on Windows; off Windows a literal backslash remains a filename
+character. Unrelated guides and similarly prefixed research sibling folders
+remain nonignored. One actual temporary tree is discovered once using the
+repository's ignore patterns and a custom basename pattern, retaining exactly
+the eligible guide.
+
+## Compatibility and limitations
+
+The existing cached host-path facade owns conversion; this spec does not spoof
+the host platform or execute Markdown fences. Its scope is file selection,
+not a claim that every selected document or every supported host passes.
+
+## Troubleshooting and generation history
+
+A selected research file or a missing eligible guide is a selection regression.
+A missing configuration or unwritable temporary directory is a harness error.
+Authored for sdoctest_windows_ignore_separator_normalization_2026_11_30 on 2026-11-30.
+"""
+# @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+# @manual-file: folded
+use std.spec.*
+use std.nogc_sync_mut.test_runner.sdoctest.glob.{glob_match_path}
+use app.test_runner_new.sdoctest.glob.{glob_match_path as app_glob_match_path}
+use std.nogc_sync_mut.test_runner.sdoctest.discovery.{discover_sdoctest_files}
+use std.test_runner.sdoctest.config.{load_sdoctest_config}
+use std.test_runner.sdoctest.types.{SdoctestSource, SdoctestIgnore}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_is_windows_host}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+
+fn check_both_matchers(path: text, pattern: text, expected: bool):
+    expect(glob_match_path(path, pattern)).to_equal(expected)
+    expect(app_glob_match_path(path, pattern)).to_equal(expected)
+
+describe "Markdown glob host path identity":
+    it "matches slash research paths in both entrypoints":
+        # @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+        check_both_matchers("doc/01_research/topic/guide.md", "doc/01_research/**", true)
+
+    it "matches native Windows paths without rewriting POSIX filename bytes":
+        # @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+        check_both_matchers(r"doc\01_research\topic\guide.md", "doc/01_research/**", host_is_windows_host())
+
+    it "matches native Windows patterns on the same host boundary":
+        # @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+        check_both_matchers("doc/01_research/topic/guide.md", r"doc\01_research\**", host_is_windows_host())
+
+    it "retains nonignored guides and distinct research sibling segments":
+        # @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+        check_both_matchers("doc/07_guide/guide.md", "doc/01_research/**", false)
+        check_both_matchers(r"doc\07_guide\guide.md", "doc/01_research/**", false)
+        check_both_matchers("doc/01_research_extra/guide.md", "doc/01_research/**", false)
+        check_both_matchers("guide-1.md", "guide-?.md", true)
+        check_both_matchers("guide-long.md", "guide-?.md", false)
+
+describe "Configured Markdown directory selection":
+    it "discovers one real tree once with configured exclusions and basename filtering":
+        # @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+        var config = load_sdoctest_config("config/sdoctest.sdn")
+        expect(config.ignore.paths).to_contain("doc/01_research/**")
+        expect(config.ignore.paths).to_contain("doc/05_design/**")
+        val root = host_path_canonical(secure_temp_dir(get_temp_dir(), "sdoctest-ignore-path-").unwrap())
+        val docs = root + "/doc"
+        expect(dir_create_all(docs + "/01_research")).to_equal(true)
+        expect(dir_create_all(docs + "/05_design")).to_equal(true)
+        val body = "```simple\nval actual = 40 + 1\nexpect(actual).to_equal(41)\n```\n"
+        expect(file_write(docs + "/01_research/guide-r.md", body)).to_equal(true)
+        expect(file_write(docs + "/05_design/guide-d.md", body)).to_equal(true)
+        expect(file_write(docs + "/guide-1.md", body)).to_equal(true)
+        expect(file_write(docs + "/guide-long.md", body)).to_equal(true)
+        expect(file_write(docs + "/guide-2.txt", body)).to_equal(true)
+        var scoped_ignores: [text] = []
+        for pattern in config.ignore.paths:
+            scoped_ignores.push(root + "/" + pattern)
+        config.sources = [SdoctestSource(path: docs, is_dir: true, pattern: "guide-?.md", init: "", env: "")]
+        config.ignore = SdoctestIgnore(paths: scoped_ignores, tags: config.ignore.tags)
+        val selected = discover_sdoctest_files(config, "")
+        expect(selected).to_equal([docs + "/guide-1.md"])
+        expect(dir_remove_all(root)).to_equal(true)

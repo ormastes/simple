@@ -13,10 +13,19 @@ use std.common.math.math.{math_pow}
 # with the exact-area 4x-wide raster and Skia's 12-tap LCD FIR (sfnt_glyf.spl):
 # the `l` stem at four phases and the `n` stems match to the LCD16 step. The
 # fitted exponent / cubic lift used here before compensated the old raster.
+# Both constants go through SkScalerContextRec's byte encoding before the
+# tables are built: gamma is a truncated 2.6 fixed point
+# ((uint8_t)(1.2f * 64) = 76, so 76/64 = 1.1875) and contrast is
+# round(0.2 * 255) / 255 = 51/255. The earlier 1.2 / 0.2125 pair was a fit
+# that hid the truncation. It left entries one LCD16 step off in all eight
+# luminance tables: tables 0 / 1 moved 4 / 1 entries (#172033 text
+# on the html catalog page), tables 2..7 moved 2, 5, 9, 11, 14 and 23 (white
+# text the most). Both ends are pinned to Chrome 159 raster pixels in
+# lcd_preblend_quantized_gamma_chrome159_spec.
 var _engine2d_lcd_preblend_tables: Dict<i64, [i64]> = {}
 
-val _LCD_GAMMA: f64 = 1.2
-val _LCD_CONTRAST: f64 = 0.2125
+val _LCD_GAMMA: f64 = 76.0 / 64.0
+val _LCD_CONTRAST: f64 = 51.0 / 255.0
 
 fn _engine2d_lcd_contrast(a: f64, contrast: f64) -> f64:
     a + (1.0 - a) * contrast * a
@@ -50,6 +59,69 @@ fn _engine2d_lcd_preblend(level: i64) -> [i64]:
         i = i + 1
     _engine2d_lcd_preblend_tables[bits] = table
     table
+
+# Gray (A8) glyph coverage preblend for one text colour: Skia applies the same
+# SkMaskGamma tables to A8 masks (SkScalerContext.cpp applyLUTToA8Mask with
+# fPreBlend.fG), selected by the colour's luminance instead of per channel.
+# MakeRecAndEffects stores CanonicalColor(paint colour) (3 bits per channel),
+# PreprocessRec turns it into gray SkComputeLuminance(r, g, b) =
+# (54 r + 183 g + 19 b) >> 8 of those canonical channels, and the table is
+# picked by its top 3 bits. Light text is lifted (white: a^(64/76)), dark text
+# is near identity (table 0's contrast offsets its gamma). Without it white
+# 64 px text on #4f46e5 / black drew every edge 10-15 levels lighter than
+# Chrome 159 (gray_glyph_light_text_preblend_k4_chrome159_spec).
+fn _engine2d_canonical_channel(v: i64) -> i64:
+    val bits = v >> 5
+    (bits << 5) | (bits << 2) | (bits >> 1)
+
+# reason: colour is a packed 0xAARRGGBB word and the result is a 256-entry coverage table indexed by an A8 coverage byte
+# @allow(primitive_api)
+pub fn engine2d_gray_preblend(color: u32) -> [i64]:
+    val r = _engine2d_canonical_channel(((color >> 16) & 0xFFu32).to_i64())
+    val g = _engine2d_canonical_channel(((color >> 8) & 0xFFu32).to_i64())
+    val b = _engine2d_canonical_channel((color & 0xFFu32).to_i64())
+    _engine2d_lcd_preblend((r * 54 + g * 183 + b * 19) >> 8)
+
+# The identity table, for text Skia draws without a preblend (mask filter).
+var _engine2d_linear_coverage: [i64] = []
+
+# reason: colour is a packed 0xAARRGGBB word and the result is a 256-entry coverage table indexed by an A8 coverage byte
+# @allow(primitive_api)
+pub fn engine2d_gray_preblend_for(color: u32, enabled: bool) -> [i64]:
+    if enabled:
+        return engine2d_gray_preblend(color)
+    if _engine2d_linear_coverage.len() != 256:
+        var table: [i64] = [0; 256]
+        var i: i64 = 0
+        while i < 256:
+            table[i] = i
+            i = i + 1
+        _engine2d_linear_coverage = table
+    _engine2d_linear_coverage
+
+# The 8 gray preblend tables in luminance-bucket order (bucket b at b * 256),
+# for the GPU font kernels: they pick the bucket from the text colour with the
+# same integer maths as `engine2d_gray_preblend` (canonical channels, then
+# (54 r + 183 g + 19 b) >> 8 >> 5) and index the coverage byte, so the device
+# blend is byte-identical to the CPU one.
+var _engine2d_gray_preblend_buckets: [i64] = []
+
+# reason: the result is the kernels' 8 x 256 coverage table, shipped verbatim to the GPU
+# @allow(primitive_api)
+pub fn engine2d_gray_preblend_bucket_tables() -> [i64]:
+    if _engine2d_gray_preblend_buckets.len() == 2048:
+        return _engine2d_gray_preblend_buckets
+    var all: [i64] = [0; 2048]
+    var bucket: i64 = 0
+    while bucket < 8:
+        val table = _engine2d_lcd_preblend(bucket << 5)
+        var i: i64 = 0
+        while i < 256:
+            all[bucket * 256 + i] = table[i]
+            i = i + 1
+        bucket = bucket + 1
+    _engine2d_gray_preblend_buckets = all
+    all
 
 # Per text colour: coverage -> Skia s32 for R (0..255), G (256..511) and B
 # (512..767), preblend and text alpha folded in.

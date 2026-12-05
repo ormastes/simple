@@ -87,3 +87,14 @@ decode. `test/01_unit/lib/skia/raw_rgba_spec.spl` passes 7/7 on the Rust seed
 built from `release/1.0.0` @ `c541817df822` (Linux aarch64). Its magic-byte
 example pins `expect(RAW_RGBA_MAGIC).to_equal(1380077633)` and the header bytes,
 so no new spec is needed.
+
+## Addendum 2026-11-29 — macOS arm64 verification & BugDB closure
+
+Added prevention spec `test/01_unit/lib/skia/raw_rgba_magic_roundtrip_prevention_spec.spl`
+alongside `test/01_unit/lib/skia/raw_rgba_spec.spl` as distinct second close-evidence
+for `skia_raw_rgba_magic_constant_wrong_value_2026-09-06`.
+
+- macOS arm64 SSpec overlay verification (`2026-11-29`):
+  - `test/01_unit/lib/skia/raw_rgba_spec.spl`: `7 examples, 0 failures` (`outcome=OK`).
+  - `test/01_unit/lib/skia/raw_rgba_magic_roundtrip_prevention_spec.spl`: `3 examples, 0 failures` (`outcome=OK`).
+- Stale `bug_fix_claims` row (`p3c-1114`) closed and BugDB shard updated to `status=closed`.

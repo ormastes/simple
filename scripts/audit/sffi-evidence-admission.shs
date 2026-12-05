@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 status_output=${SFFI_ADMISSION_STATUS_OUTPUT:-}
 
@@ -227,7 +229,7 @@ check_hash() {
     code=$1
     expected=$2
     path=$3
-    actual=$(sha256sum "$path" | awk '{ print $1 }')
+    actual=$(host_sha256_file "$path" || :)
     test "$actual" = "$expected" || {
         reject "$code" "digest mismatch: $path"
     }
@@ -246,17 +248,31 @@ if grep -q "$(printf '\r')" "$verification_report" ||
     echo 'sffi evidence admission: verification report is not canonical LF text' >&2
     exit 1
 fi
-report_kind=$(awk -F '\t' -v provider="$provider_id" -v artifact="$artifact_hash" \
+report_kind=$(LC_ALL=C awk -F '\t' -v provider="$provider_id" -v target="$target" -v artifact="$artifact_hash" \
     -v abi="$abi_hash" '
-    NR == 1 { schema = $2; good = (NF == 2 && (schema == "simple.sffi-verification-report.v1" || schema == "simple.sffi-verification-report.v2")) }
+    function is_descriptor(value, words, n, i) {
+        n = split(value, words, "/")
+        if (n != 4) return 0
+        for (i = 1; i <= n; ++i) {
+            if (words[i] !~ /^(0|[1-9][0-9]*)$/ || length(words[i]) > 20) return 0
+            if (length(words[i]) == 20 && ("u" words[i]) > "u18446744073709551615") return 0
+        }
+        return 1
+    }
+    BEGIN { strict_vulkan = provider == "simple.processing.vulkan-strict.v1" }
+    NR == 1 { schema_key = $1; schema = $2; good = (NF == 2 && (schema == "simple.sffi-verification-report.v1" || schema == "simple.sffi-verification-report.v2" || schema == "simple.sffi-verification-report.v3")) }
     NR == 2 { good = good && NF == 2 && $1 == "provider_id" && $2 == provider }
     NR == 3 { good = good && NF == 2 && $1 == "artifact_sha256" && $2 == artifact }
     NR == 4 { good = good && NF == 2 && $1 == "abi_registry_sha256" && $2 == abi }
     NR == 5 { good = good && NF == 2 && $1 == "result"; result = $2 }
-    NR == 6 { reason = (NF == 2 && $1 == "reason") ? $2 : "" }
+    NR == 6 { reason = (NF == 2 && $1 == "reason") ? $2 : ""; target_ok = NF == 2 && $1 == "target" && $2 == target }
+    NR == 7 { descriptor_ok = NF == 2 && $1 == "processing_descriptor" && is_descriptor($2) }
     END {
         if (!good) exit 1
-        if (schema == "simple.sffi-verification-report.v1" && NR == 5 && result == "pass") { print "pass"; exit 0 }
+        if (schema == "simple.sffi-verification-report.v1" && !strict_vulkan && NR == 5 && result == "pass") { print "pass"; exit 0 }
+        if (schema == "simple.sffi-verification-report.v3" && schema_key == "schema" &&
+                (provider == "simple.processing.cpu-reference.v1" || strict_vulkan) &&
+                NR == 7 && result == "pass" && target_ok && descriptor_ok) { print "pass"; exit 0 }
         if (schema == "simple.sffi-verification-report.v2" && NR == 6 && result == "fail" && reason == "null-contract") { print "null-contract"; exit 0 }
         exit 1
     }
@@ -268,7 +284,7 @@ fi
 
 umask 077
 stage=${output}.part.$$
-manifest_hash=$(sha256sum "$manifest" | awk '{ print $1 }')
+manifest_hash=$(host_sha256_file "$manifest" || :)
 {
     printf 'schema\tsimple.sffi-admission.v1\n'
     printf 'provider_id\t%s\n' "$provider_id"

@@ -50,10 +50,49 @@ pub fn disk_admission_decide_free(free: FreeBytes?, write_bytes: i64, reserve: i
         case Some(f): disk_admission_decide_present(f, write_bytes, reserve)
         case None: true
 
+# @allow(primitive_api): structured disk admission check DTO with byte counts and fail-closed flag
+@allow(primitive_api)
+pub struct DiskAdmissionCheck:
+    free: FreeBytes?
+    write_bytes: i64
+    reserve: i64
+    fail_closed: bool
+
+# @allow(primitive_api): structured disk admission decision DTO
+@allow(primitive_api)
+pub struct DiskAdmissionVerdict:
+    admitted: bool
+    unmeasured: bool
+    reason: text
+
+pub fn disk_admission_evaluate(req: DiskAdmissionCheck) -> DiskAdmissionVerdict:
+    match req.free:
+        case Some(f):
+            val ok = disk_admission_decide_present(f, req.write_bytes, req.reserve)
+            val reason = if ok: "within headroom" else: "insufficient free headroom"
+            return DiskAdmissionVerdict(admitted: ok, unmeasured: false, reason: reason)
+        case None:
+            if req.fail_closed:
+                return DiskAdmissionVerdict(
+                    admitted: false,
+                    unmeasured: true,
+                    reason: "disk headroom probe returned 0/unmeasurable (fail-closed)"
+                )
+            return DiskAdmissionVerdict(
+                admitted: true,
+                unmeasured: true,
+                reason: "disk headroom unmeasured (legacy fail-open)"
+            )
+
 val DISK_ADMISSION_DEFAULT_RESERVE_BYTES: i64 = 2 * 1024 * 1024 * 1024
 
 var _disk_admission_reserve_memo: i64 = -1
 var _disk_admission_refusals: i64 = 0
+var _disk_admission_unmeasured_warns: i64 = 0
+
+fn _disk_admission_fail_closed() -> bool:
+    val raw = env_get_opt("SIMPLE_CACHE_FAIL_CLOSED") ?? ""
+    raw == "1" or raw == "true"
 
 pub fn disk_admission_reserve_bytes() -> i64:
     if _disk_admission_reserve_memo < 0:
@@ -74,12 +113,24 @@ pub fn disk_admission_decide(available: i64, write_bytes: i64, reserve: i64) -> 
 pub fn disk_publish_admitted(dir: text, write_bytes: i64) -> bool:
     val raw = rt_host_disk_headroom_bytes_v1(dir)
     val free = disk_headroom_from_raw(raw)
-    val admitted = disk_admission_decide_free(free, write_bytes, disk_admission_reserve_bytes())
-    if not admitted:
+    val verdict = disk_admission_evaluate(DiskAdmissionCheck(
+        free: free,
+        write_bytes: write_bytes,
+        reserve: disk_admission_reserve_bytes(),
+        fail_closed: _disk_admission_fail_closed()
+    ))
+    if verdict.unmeasured:
+        if _disk_admission_unmeasured_warns == 0:
+            if verdict.admitted:
+                print "[cache-admission] unmeasured headroom under {dir}: legacy fail-open admit (set SIMPLE_CACHE_FAIL_CLOSED=1 to refuse)"
+            else:
+                print "[cache-admission] unmeasured headroom under {dir}: publish refused (SIMPLE_CACHE_FAIL_CLOSED=1)"
+        _disk_admission_unmeasured_warns = _disk_admission_unmeasured_warns + 1
+    if not verdict.admitted and not verdict.unmeasured:
         if _disk_admission_refusals == 0:
-            # Refusal implies free is Some (None admits). A plain local keeps
-            # the interpolation a real expression; an inline lambda here was
-            # mis-escaped into a form-feed byte and printed as literal text.
+            # Refusal implies free is Some (None is handled by verdict.unmeasured).
+            # A plain local keeps the interpolation a real expression; an inline
+            # lambda here was mis-escaped into a form-feed byte and printed as literal text.
             var free_shown: i64 = 0
             match free:
                 case Some(f):
@@ -88,7 +139,7 @@ pub fn disk_publish_admitted(dir: text, write_bytes: i64) -> bool:
                 case None: free_shown = 0
             print "[cache-admission] publish refused: {free_shown} bytes free under {dir}, reserve {disk_admission_reserve_bytes()} (SIMPLE_CACHE_MIN_FREE_BYTES); cache writes are skipped, the build continues uncached"
         _disk_admission_refusals = _disk_admission_refusals + 1
-    admitted
+    verdict.admitted
 
 pub fn disk_admission_refusals() -> i64:
     _disk_admission_refusals

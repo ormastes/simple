@@ -1,9 +1,34 @@
 # GZIP member decompression, separated from compression and analysis dependencies.
 
 use std.nogc_sync_mut.compression.gzip.header.{
-    gzip_header_parse_at, gzip_header_size, gzip_footer_parse, gzip_footer_validate
+    gzip_header_parse_at, gzip_header_size, gzip_footer_parse, gzip_footer_validate,
+    gzip_header_parse_at_bytes, gzip_footer_parse_bytes, gzip_footer_validate_bytes
 }
-use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member, InflateOut}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member, inflate_member_bounded, InflateOut}
+
+# The package profile admits exactly one gzip member. Enforce its expanded
+# size while decoding rather than trusting the untrusted trailer's ISIZE.
+# reason: max_output is an expanded-byte budget enforced by the RFC 1952 decoder.
+@allow(primitive_api)
+pub fn gzip_decompress_single_bounded(data: [u8], max_output: i64) -> Result<[u8], text>:
+    if data.len() < 18 or max_output < 0:
+        return Err("Invalid gzip member bounds")
+    val header: [i64] = gzip_header_parse_at_bytes(data, 0) ?? []
+    if header.len() != 5:
+        return Err("Invalid gzip header")
+    val body_start = header[4]
+    if body_start < 10 or body_start > data.len() - 8:
+        return Err("Invalid gzip body offset")
+    val body: InflateOut = inflate_member_bounded(data, body_start, max_output) ?? InflateOut(output: [], end: -1)
+    if body.end < 0:
+        return Err("Invalid, truncated, or oversized DEFLATE stream")
+    if body.end != data.len() - 8:
+        return Err("Gzip member has a truncated trailer or trailing bytes")
+    val footer: [i64] = gzip_footer_parse_bytes(data, body.end) ?? []
+    val output: [u8] = body.output
+    if not gzip_footer_validate_bytes(footer, output, output.len()):
+        return Err("Gzip CRC or ISIZE mismatch")
+    Ok(output)
 
 # Decompress a GZIP file: a series of one or more members (RFC 1952 2.2), each
 # with its own header, DEFLATE stream and CRC-32 + ISIZE trailer. The output is the

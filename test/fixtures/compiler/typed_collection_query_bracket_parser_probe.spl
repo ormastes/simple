@@ -1,0 +1,77 @@
+use compiler.core.ast.{
+    ast_reset, expr_count, expr_get_args, expr_get_left, expr_get_right, expr_get_int, EXPR_EXISTS_CHECK, EXPR_BINARY, EXPR_UNARY, EXPR_NIL_LIT, expr_get_span, expr_get_stmts, expr_get_str, expr_get_tag
+}
+use compiler.core.parser.{parse_module_silent_checked}
+
+fn accepted(source: text) -> bool:
+    ast_reset()
+    not parse_module_silent_checked(source, "query-probe.spl")
+
+fn named_projection_ast_matches() -> bool:
+    var matches = 0
+    for id in 0..expr_count():
+        if expr_get_tag(id) != 12 or expr_get_str(id) != ":collection:project": continue
+        if expr_get_str(expr_get_left(id)) != "rows": return false
+        val arguments = expr_get_args(id)
+        if arguments.len() != 1 or expr_get_tag(arguments[0]) != 26: return false
+        val binders = expr_get_args(arguments[0])
+        val body = expr_get_stmts(arguments[0])
+        if binders.len() != 1 or body.len() != 1 or expr_get_tag(body[0]) != 28: return false
+        val fields = expr_get_args(body[0])
+        if fields.len() != 2 or expr_get_str(fields[0]) != "active" or expr_get_str(fields[1]) != "region": return false
+        val address = expr_get_left(fields[1])
+        val row = expr_get_str(binders[0])
+        if expr_get_str(address) != "address": return false
+        if expr_get_str(expr_get_left(fields[0])) != row or expr_get_str(expr_get_left(address)) != row: return false
+        if expr_get_span(fields[0]) == expr_get_span(fields[1]): return false
+        matches += 1
+    matches == 1
+
+fn presence_leaf(node: i64, name: text) -> bool:
+    expr_get_tag(node) == EXPR_BINARY and expr_get_int(node) == 81 and
+        expr_get_str(expr_get_left(node)) == name and expr_get_tag(expr_get_right(node)) == EXPR_NIL_LIT
+
+fn filter_body() -> i64:
+    for id in 0..expr_count():
+        if expr_get_tag(id) == 12 and expr_get_str(id) == ":collection:filter":
+            val args = expr_get_args(id)
+            return expr_get_stmts(args[0])[0]
+    -1
+
+fn main() -> i64:
+    val prefix = "fn select(rows: [Rec], minimum: i64):\n    "
+    if not accepted(prefix + "rows[(.age >= minimum) and .active][.address.region]\n"):
+        print("FAIL chained typed query parse")
+        return 1
+    if not accepted(prefix + "rows[1 + 1][0:2]\n"):
+        print("FAIL ordinary bracket parse")
+        return 2
+    if accepted(prefix + "rows[1 == 2]\n"):
+        print("FAIL ordinary comparison accepted as index")
+        return 3
+    if not accepted(prefix + "rows[.active, .address.region,]\n") or not named_projection_ast_matches():
+        print("FAIL named projection did not preserve ordered paths and one row binder")
+        return 4
+    if accepted(prefix + "rows[.home.region, .work.region]\n"):
+        print("FAIL named projection accepted duplicate output names")
+        return 5
+    if accepted(prefix + "rows[.age, .active == true]\n") or accepted(prefix + "rows[.age > 18, .active]\n"):
+        print("FAIL named projection accepted a predicate in its selector list")
+        return 6
+    if accepted(prefix + "rows[.age,]\n"):
+        print("FAIL named projection accepted one selector with a comma")
+        return 7
+    if accepted(prefix + ".age\n"):
+        print("FAIL query row scope escaped brackets")
+        return 8
+    if not accepted(prefix + "rows[.score.? and not .note.?]\n"): return 9
+    val body = filter_body()
+    if body < 0 or expr_get_tag(body) != EXPR_BINARY or expr_get_int(body) != 55: return 10
+    if not presence_leaf(expr_get_left(body), "score"): return 11
+    val negated = expr_get_right(body)
+    if expr_get_tag(negated) != EXPR_UNARY or expr_get_int(negated) != 57 or not presence_leaf(expr_get_left(negated), "note"): return 12
+    if not accepted(prefix + "rows[.score.? == nil]\n"): return 13
+    val compared = filter_body()
+    if compared < 0 or expr_get_tag(expr_get_left(compared)) != EXPR_EXISTS_CHECK: return 14
+    print("PASS typed query parser and positional bracket controls")
+    0

@@ -108,3 +108,5 @@ through views reports few lookups and `auto` feedback never promotes its next
 instances. Capturing them needs the lockless capture runtime (adaptive lane).
 
 Static selection (2026-11-14): `src/compiler/35.semantics/perf/collection_static_select_v1.spl` composes SDN `data_policy.rules` -> `resolved_collection_policy_for_site_v1` -> `collection_policy_decide_v1` -> `collection_policy_apply_{map,set}_v1` at a creation site (`collection_static_select_{map,set}_v1`); empty SDN = untouched container. No product construction site calls it yet, and the `.sprof` leg is not wired (see PR).
+
+Status 2026-11-29: S0 landed (#12479); P2/P7/P8/P1/P3/P4/P6 in review, not landed. See doc/03_plan/compiler/container/container_attr_profile_collection_status_2026-11-29.md.

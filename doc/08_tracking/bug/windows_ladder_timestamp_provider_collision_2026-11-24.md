@@ -71,3 +71,19 @@ Hello executable SHA-256:
 6f1593ce515339425e861f6b7c2f896b7b6cb5659f9a042f60ba280bafe0d6d8.
 The recorded admission remains `none`: this is a real diagnostic compiler,
 not a formally admitted handoff or a published release.
+
+## Hosted Windows GNU Rust cross-link, 2026-11-30
+
+The Rust bootstrap driver link had a separate failure where GNU BFD left
+six calendar accessors undefined. PR #12948 exports those accessors
+strongly for the Rust Windows GNU bootstrap target. Its focused controls
+also verified that the standalone override configuration keeps weak
+calendar exports.
+
+Hosted Cargo build finished in 3m 34s for x86_64-pc-windows-gnu, including
+the simple-runtime build and the simple-driver link. The build used the
+same two source blobs that landed in #12948. The retained job log SHA-256
+is 8b5a9d5ca93096bd866aea2728350de4e0f1c17bd1623a349c82f4a6a452d899.
+[Hosted Windows GNU job](https://github.com/ormastes/simple/actions/runs/46340784938/job/141591673521)
+
+Formal ladder admission remains pending.

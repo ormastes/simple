@@ -1,0 +1,153 @@
+# Internal payload hashes complement the trusted hash of the whole archive.
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_canonical_key_order, sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
+
+val INTEGRITY_METADATA_PATH = "metadata/integrity.sdn"
+val INTEGRITY_SCHEMA = "simple-package-integrity/1"
+val INTEGRITY_MAX_BYTES = 4194304
+val INTEGRITY_MAX_PAYLOAD_FILES = 8192
+
+# Shared canonical regular-member production contract. Established v1 readers
+# continue to accept historical member modes and ordering.
+@allow(primitive_api) # reason: exact bounded regular USTAR member ordinal
+fn require_package_writer_member_layout_v1(entry: UstarEntryHeader, ordinal: i64, previous_payload: text) -> Result<(), text>:
+    if ordinal < 0 or ordinal >= INTEGRITY_MAX_PAYLOAD_FILES + 2:
+        return Err("Package payload member limit exceeded")
+    if ordinal == 0 and entry.path != "metadata/package.sdn":
+        return Err("Package descriptor must be first")
+    if ordinal == 1 and entry.path != INTEGRITY_METADATA_PATH:
+        return Err("Package integrity table must be second")
+    if entry.size < 0: return Err("Negative package member length")
+    if ordinal < 2:
+        if entry.mode != 420 or entry.size < 1:
+            return Err("Package metadata must be a nonempty regular file with mode 0644")
+        val cap = if ordinal == 0: 65536 else: INTEGRITY_MAX_BYTES
+        if entry.size > cap: return Err("Package metadata byte limit exceeded")
+    else:
+        val folded = str_to_lower(entry.path)
+        if folded == "metadata" or folded.starts_with("metadata/"):
+            return Err("Package payload cannot use the reserved metadata directory")
+        if previous_payload != "":
+            val ordered = sdn_canonical_key_order([previous_payload, entry.path])
+            if ordered[0] != previous_payload or previous_payload == entry.path:
+                return Err("Package payload members must be in canonical path order")
+    Ok(())
+
+fn validate_package_writer_member_layout_v1(files: [UstarFile]) -> Result<(), text>:
+    if files.len() < 2:
+        return Err("Package archive requires descriptor and integrity members")
+    var previous_payload = ""
+    for index in 0..files.len():
+        val file = files[index]
+        require_package_writer_member_layout_v1(UstarEntryHeader(path: file.path, mode: file.mode,
+            size: file.data.len()), index, previous_payload)?
+        if index >= 2: previous_payload = file.path
+    Ok(())
+
+fn package_bytes_sha256(data: [u8]) -> Result<text, text>:
+    var hash = sha256_stream_v1_new()
+    if not hash.update(data):
+        return Err("Cannot hash exact package bytes")
+    match hash.finish_hex():
+        case Some(digest):
+            if sha256_lower_hex_valid(digest):
+                return Ok(digest)
+        case None: ()
+    Err("Cannot finalize package SHA-256")
+
+# Call with the descriptor followed by the path-validated payload.
+fn package_members_with_integrity(files: [UstarFile]) -> Result<[UstarFile], text>:
+    if files.len() < 1 or files.len() - 1 > INTEGRITY_MAX_PAYLOAD_FILES:
+        return Err("Package integrity payload member limit exceeded")
+    val payload = package_payload_in_canonical_order(files)?
+    var entries: Dict<text, SdnValue> = {}
+    for file in payload:
+        entries[file.path] = SdnValue.String(package_bytes_sha256(file.data)?)
+    val table = SdnValue.Dict({"schema": SdnValue.String(INTEGRITY_SCHEMA), "files": SdnValue.Dict(entries)})
+    val source = sdn_encode_canonical(table)
+    if source.byte_len() > INTEGRITY_MAX_BYTES:
+        return Err("Package integrity metadata exceeds its byte limit")
+    val metadata = UstarFile(path: INTEGRITY_METADATA_PATH, mode: 420, data: text_to_bytes_linear(source))
+    var result = [files[0], metadata]
+    for file in payload:
+        result.push(file)
+    validate_package_writer_member_layout_v1(result)?
+    Ok(result)
+
+fn package_payload_in_canonical_order(files: [UstarFile]) -> Result<[UstarFile], text>:
+    var by_path: Dict<text, UstarFile> = {}
+    var index = 1
+    while index < files.len():
+        val file = files[index]
+        if file.path == INTEGRITY_METADATA_PATH:
+            return Err("Package payload cannot supply its own integrity metadata")
+        if by_path.contains_key(file.path):
+            return Err("Duplicate package payload path '{file.path}'")
+        by_path[file.path] = file
+        index = index + 1
+    var payload: [UstarFile] = []
+    for path in sdn_canonical_key_order(by_path.keys()):
+        payload.push(by_path[path])
+    Ok(payload)
+
+fn validate_package_archive_integrity(files: [UstarFile]) -> Result<(), text>:
+    verified_package_payload_digests(files)?
+    Ok(())
+
+# Exact verified payload hashes in input order, excluding the metadata files.
+# Staging can retain this evidence without hashing the same bytes again.
+fn verified_package_payload_digests(files: [UstarFile]) -> Result<[text], text>:
+    if files.len() < 2:
+        return Err("Package archive requires metadata/integrity.sdn as its second member")
+    if files[1].path != INTEGRITY_METADATA_PATH:
+        return Err("Package archive requires metadata/integrity.sdn as its second member")
+    if files.len() - 2 > INTEGRITY_MAX_PAYLOAD_FILES:
+        return Err("Package integrity payload member limit exceeded")
+    val limits = SdnStrictLimitsV1(max_source_bytes: INTEGRITY_MAX_BYTES, max_depth: 4, max_nodes: 65536,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val table = match sdn_parse_strict_bytes_v1(files[1].data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid package integrity table ({issue.code}) at line {issue.line}: {issue.message}")
+    val digests = _package_integrity_digests(files, table)?
+    var index = 2
+    while index < files.len():
+        val file = files[index]
+        val observed = package_bytes_sha256(file.data)?
+        if observed != digests[index - 2]:
+            return Err("Package payload SHA-256 mismatch for '{file.path}'")
+        index = index + 1
+    Ok(digests)
+
+# Called with path-validated archive members, including the two metadata files.
+fn _package_integrity_digests(files: [UstarFile], table: SdnValue) -> Result<[text], text>:
+    match table.get("schema"):
+        case Some(SdnValue.String(schema)):
+            if schema != INTEGRITY_SCHEMA:
+                return Err("Unsupported package integrity schema")
+        case _: return Err("Package integrity table requires a schema")
+    val entries = match table.get("files"):
+        case Some(SdnValue.Dict(values)): values
+        case _: return Err("Package integrity table requires a files mapping")
+    if files.len() < 2 or entries.keys().len() != files.len() - 2:
+        return Err("Package integrity table must cover exactly the payload members")
+    var digests: [text] = []
+    var index = 2
+    while index < files.len():
+        val path = files[index].path
+        if not entries.contains_key(path):
+            return Err("Package integrity table is missing '{path}'")
+        match entries[path]:
+            case SdnValue.String(digest):
+                if not sha256_lower_hex_valid(digest):
+                    return Err("Invalid SHA-256 for package member '{path}'")
+                digests.push(digest)
+            case _: return Err("Package integrity table requires a SHA-256 string for '{path}'")
+        index = index + 1
+    Ok(digests)

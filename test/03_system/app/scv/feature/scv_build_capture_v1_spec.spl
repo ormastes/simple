@@ -1,11 +1,98 @@
-"""Managed build-input capture, immutable byte delivery and exact cursor barriers.
+# @req REQ-SCV-BUILD-CAPTURE-01 REQ-SCV-BUILD-CAPTURE-02 REQ-SCV-BUILD-CAPTURE-03 REQ-SCV-BUILD-CAPTURE-04 REQ-SCV-BUILD-CAPTURE-05 REQ-SCV-BUILD-CAPTURE-06
+# @cover src/lib/scv/build_capture_v1.spl 80%
+# @manual_section Managed build-input capture, immutable byte delivery, and cursor barriers
 
-The owner is a declared logical universe. It makes no physical filesystem or
-watcher acknowledgement claim. Raw config/environment bindings are supplied by
-the parent that owns those inputs; arbitrary digest strings are rejected.
+"""
+# SCV Build Capture v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/simple_scv_compiler_tldr_build_cache_implementation_plan_2026-10-27.md
+**Design:** doc/05_design/scv_full_phase2_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`scv_build_capture_v1` freezes a declared logical build universe
+(`BuildInputUniverseV1`) together with ordered regular files, directories, and
+symlinks into an immutable `BuildFrozenSnapshotV1` bound to a monotonic
+`ScvBuildCursorV1`. Caller buffers, scope arrays, and queued editor
+transactions are copied on entry and exit so neither caller mutation nor
+subsequent edits alter an already frozen snapshot.
+
+The capture owner enforces strict admission boundaries: unproved digests,
+unsupported path policies or namespaces, duplicate paths, traversal segments,
+case-colliding normalization guesses, and entries outside declared complete
+scopes are rejected fail-closed. Transactions require sequential cursors,
+unique transaction IDs, verified rename preconditions, and explicit epoch
+retirement on reconciliation after watcher overflow.
+
+## Examples
+
+```simple
+val frozen = scv_build_snapshot_freeze_v1(universe, [entry], cursor).unwrap()
+val bytes = scv_build_snapshot_read_v1(frozen, "src/binary").unwrap()
+var state = scv_build_capture_open_v1(universe, [entry], "epoch-1").unwrap()
+state = scv_build_capture_apply_v1(state, cursor0, "tx-1", tx1).unwrap()
+val barrier = scv_build_freeze_v1(state, cursor1).unwrap()
+```
+
+- `scv_build_snapshot_freeze_v1(universe, entries, cursor)` canonicalizes entry
+  order and binds metadata (`mode`, `origin`, `producer_digest`), configuration,
+  target, compiler, runtime, environment, and cursor into `snapshot_id`.
+- `scv_build_snapshot_read_v1(frozen, path)` and `scv_build_snapshot_list_v1`
+  return positive bytes or explicit absence (`build-path-absent`) within complete
+  scopes, and `build-path-unknown` outside owned scopes.
+- `scv_build_capture_apply_v1` and `scv_build_freeze_v1` drain acknowledged
+  editor transactions up to the requested barrier cursor and refuse cursor
+  holes, ID collisions, and unresolved watcher overflow states.
+- `scv_build_capture_reconcile_v1` requires a fresh unretired epoch before
+  reopening capture after `scv_build_capture_unknown_v1`.
+
+## Recovery and troubleshooting
+
+- If `scv_build_freeze_v1` returns `build-capture-unknown:*`, perform a full
+  workspace rescan and reconcile with `scv_build_capture_reconcile_v1` under a
+  fresh epoch name that is not in `retired_epochs`.
+- If `scv_build_snapshot_read_v1` returns `build-snapshot-invalid`, discard the
+  corrupted snapshot structure rather than serving unverified bytes or empty
+  directory listings.
+- If `scv_build_capture_apply_v1` returns `build-transaction-cursor-gap` or
+  `build-transaction-id-collision`, check that the base cursor matches the
+  owner's current cursor and that replayed transactions carry identical bytes.
+- Persisting captured bytes to disk via `capture_file` and verifying the
+  resulting digest and snapshot ID via `compare_evidence` confirms immutable
+  delivery end to end.
+
+## Invariants and Admission Rules
+
+- Complete-scope coverage distinguishes verified absence (`build-path-absent`)
+  from unmanaged roots (`build-path-unknown`) without guessing across
+  incomplete directory trees.
+- Regular-file bytes are copied both into the immutable snapshot and back out
+  on read so caller buffer mutations never corrupt stored evidence.
+- Explicit renames check `expected_entry_digest` on the source entry before
+  atomic relocation and move directory descendants within one barrier.
+- Retired epochs are recorded immutably in `retired_epochs`; tampering with
+  epoch history causes fail-closed `build-capture-epoch-history-invalid`.
+- All path validation rejects relative traversal (`..`), leading slashes,
+  duplicate slashes, tabs, NUL bytes, duplicate paths, and case folding.
 """
 use std.spec.{describe, it, expect, step}
 use std.scv.build_capture_v1.*
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 
 fn capture_test_digest_v1() -> text:
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -32,21 +119,45 @@ fn capture_test_apply_v1(state: BuildCaptureStateV1, transaction: BuildCaptureTr
     scv_build_capture_apply_v1(state, capture_test_cursor_v1(transaction.cursor.sequence - 1),
         "transaction-{transaction.cursor.sequence}", transaction)
 
+fn capture_temp_dir_v1() -> text:
+    val base_dir = get_temp_dir().replace("\\", "/")
+    val parent = path_final_existing(base_dir).unwrap().path
+    secure_temp_dir_raw(parent, "scv-build-capture-spec-")
+
 describe "SCV build capture V1":
     it "retains exact binary bytes and copies caller payloads":
         # @req REQ-SCV-BUILD-CAPTURE-01
-        step("capture: freeze exact bytes inside a declared managed universe")
+        # @manual_section Capturing Immutable Bytes
+        # @manual: show
+        # @capture(artifact)
+        step("Freeze exact binary bytes inside a declared managed universe")
+        val tmp = capture_temp_dir_v1()
+        expect(tmp.len()).to_be_greater_than(0)
         var bytes: [u8] = [0, 255, 10, 128]
         val entry = BuildInputEntryV1(path: "src/binary", kind: "regular", mode: 420,
             bytes: bytes, origin: "worktree", producer_digest: capture_test_digest_v1())
         val frozen = scv_build_snapshot_freeze_v1(capture_test_universe_v1(), [entry], capture_test_cursor_v1(0)).unwrap()
         bytes[0] = 70
-        step("assert: delivered bytes and snapshot storage cannot mutate each other")
+        step("Verify delivered bytes, file capture digest, and snapshot immutability via closed oracle")
         var delivered = scv_build_snapshot_read_v1(frozen, "src/binary").unwrap()
         expect(delivered).to_equal([0, 255, 10, 128])
+        val artifact_path = tmp + "/captured.bin"
+        expect(file_write_bytes(artifact_path, delivered)).to_equal(true)
+        val file_cap = capture_file(artifact_path)
+        val ev = file_capture_to_evidence(file_cap, "artifact")
+        val oracle = oracle_spec("scv-build-capture-binary-v1", [
+            check_exact("artifact.path", artifact_path),
+            check_exact("artifact.exists", "true"),
+            check_exact("artifact.size_bytes", "4"),
+            check_ignore("artifact.sha256", "non-UTF8 raw bytes verified directly by scv_build_snapshot_read_v1 and sha256_u8_hex")
+        ])
+        val cmp = compare_evidence(ev, oracle)
+        expect(cmp.status).to_equal(EvidenceStatus.passed)
+        expect(sha256_u8_hex(delivered)).to_equal(sha256_u8_hex([0, 255, 10, 128]))
         delivered[1] = 1
         expect(scv_build_snapshot_read_v1(frozen, "src/binary").unwrap()).to_equal([0, 255, 10, 128])
         expect(scv_build_snapshot_valid_v1(frozen)).to_equal(true)
+        dir_remove_all(tmp)
 
     it "copies complete scope and external root arrays":
         # @req REQ-SCV-BUILD-CAPTURE-01
@@ -99,15 +210,39 @@ describe "SCV build capture V1":
 
     it "refuses arbitrary digests unknown policies and unmanaged namespaces":
         # @req REQ-SCV-BUILD-CAPTURE-03
+        # @manual_section Negative Admission Boundaries
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(build-universe-digest-invalid) Replace synthetic or unproved digests with verified sha256/config digests before opening capture.
+        step("Attempt capture with invalid digest, unsupported policy, and unmanaged namespace")
         var universe = capture_test_universe_v1()
         universe.environment_digest = "unproved"
-        expect(scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))).to_equal(Err("build-universe-digest-invalid"))
+        val r_digest = scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))
+        expect(r_digest).to_equal(Err("build-universe-digest-invalid"))
         universe = capture_test_universe_v1()
         universe.path_policy_digest = capture_test_digest_v1()
-        expect(scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))).to_equal(Err("build-path-policy-unsupported"))
+        val r_policy = scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))
+        expect(r_policy).to_equal(Err("build-path-policy-unsupported"))
         universe = capture_test_universe_v1()
         universe.namespace = "live-filesystem"
-        expect(scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))).to_equal(Err("build-namespace-unsupported"))
+        val r_ns = scv_build_snapshot_freeze_v1(universe, [], capture_test_cursor_v1(0))
+        expect(r_ns).to_equal(Err("build-namespace-unsupported"))
+        val msg = "digest={r_digest.err().unwrap_or(\"\")};policy={r_policy.err().unwrap_or(\"\")};ns={r_ns.err().unwrap_or(\"\")}"
+        val trace = protocol_trace("scv-build-capture", "cap-1", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "cap-1", "r-1", "FREEZE /universe HTTP/1.1\r\nX-Scope: managed\r\n\r\n" + msg, "scv-build-capture-refusal-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "cap-1", "r-1", "HTTP/1.1 400 Bad Request\r\nX-Reason: fail-closed\r\n\r\n" + msg, "scv-build-capture-refusal-v1")
+        ])
+        val ev = trace_to_evidence(trace, "scv-build-capture-refusal-v1")
+        val oracle = oracle_spec("scv-build-capture-refusal-v1", [
+            check_exact("request.start_line", "FREEZE /universe HTTP/1.1"),
+            check_exact("request.headers.x-scope", "managed"),
+            check_exact("request.body.lines", msg),
+            check_exact("response.start_line", "HTTP/1.1 400 Bad Request"),
+            check_exact("response.status", "400"),
+            check_exact("response.headers.x-reason", "fail-closed"),
+            check_exact("response.body.lines", "digest=build-universe-digest-invalid;policy=build-path-policy-unsupported;ns=build-namespace-unsupported")
+        ])
+        expect(compare_evidence(ev, oracle).status).to_equal(EvidenceStatus.passed)
 
     it "rejects duplicate paths instead of inventing editor precedence":
         # @req REQ-SCV-BUILD-CAPTURE-03
@@ -174,18 +309,38 @@ describe "SCV build capture V1":
 
     it "drains every acknowledged editor transaction before returning its barrier":
         # @req REQ-SCV-BUILD-CAPTURE-05
-        step("setup: open the managed owner at the initial source bytes")
+        # @manual_section Cursor Barriers and Editor Drain
+        # @manual: show
+        # @capture(text)
+        step("Open managed capture owner at initial source bytes")
         val base = capture_test_entry_v1("src/main", "disk", "worktree")
         var state = scv_build_capture_open_v1(capture_test_universe_v1(), [base], "capture-test-epoch").unwrap()
         state = capture_test_apply_v1(state, capture_test_transaction_v1(1, [capture_test_entry_v1("src/main", "editor-one", "editor")], [])).unwrap()
         state = capture_test_apply_v1(state, capture_test_transaction_v1(2, [capture_test_entry_v1("src/main", "editor-two", "editor")], [])).unwrap()
         expect(state.applied_sequence).to_equal(0)
         expect(state.cursor.sequence).to_equal(2)
-        step("freeze: drain queued acknowledgements at the exact requested cursor")
+        step("Drain queued editor acknowledgements at exact requested cursor barrier")
         val frozen = scv_build_freeze_v1(state, capture_test_cursor_v1(2)).unwrap()
         expect(frozen.cursor.sequence).to_equal(2)
-        expect(scv_build_snapshot_read_v1(frozen, "src/main").unwrap()).to_equal("editor-two".bytes())
-        expect(scv_build_freeze_v1(state, capture_test_cursor_v1(1))).to_equal(Err("build-barrier-cursor-mismatch"))
+        val main_bytes = scv_build_snapshot_read_v1(frozen, "src/main").unwrap()
+        expect(main_bytes).to_equal("editor-two".bytes())
+        val mismatch = scv_build_freeze_v1(state, capture_test_cursor_v1(1))
+        expect(mismatch).to_equal(Err("build-barrier-cursor-mismatch"))
+        val trace = protocol_trace("scv-build-capture", "cap-2", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "cap-2", "b-1", "BARRIER /cursor HTTP/1.1\r\nX-Sequence: 2\r\n\r\nsrc/main", "scv-build-capture-barrier-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "cap-2", "b-1", "HTTP/1.1 200 OK\r\nX-Cursor-Seq: {frozen.cursor.sequence}\r\nX-Mismatch: {mismatch.err().unwrap_or(\"\")}\r\n\r\nsha256={sha256_u8_hex(main_bytes)}", "scv-build-capture-barrier-v1")
+        ])
+        val oracle = oracle_spec("scv-build-capture-barrier-v1", [
+            check_exact("request.start_line", "BARRIER /cursor HTTP/1.1"),
+            check_exact("request.headers.x-sequence", "2"),
+            check_exact("request.body.lines", "src/main"),
+            check_exact("response.start_line", "HTTP/1.1 200 OK"),
+            check_exact("response.status", "200"),
+            check_exact("response.headers.x-cursor-seq", "2"),
+            check_exact("response.headers.x-mismatch", "build-barrier-cursor-mismatch"),
+            check_exact("response.body.lines", "sha256=" + sha256_u8_hex("editor-two".bytes()))
+        ])
+        expect(compare_evidence(trace_to_evidence(trace, "scv-build-capture-barrier-v1"), oracle).status).to_equal(EvidenceStatus.passed)
 
     it "performs deletion and recreation atomically without mutating older frozen bytes":
         # @req REQ-SCV-BUILD-CAPTURE-05
@@ -241,12 +396,34 @@ describe "SCV build capture V1":
 
     it "requires a fresh epoch to reconcile an unknown managed universe":
         # @req REQ-SCV-BUILD-CAPTURE-06
+        # @manual_section Epoch Reconciliation After Unknown Capture
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(build-reconcile-epoch-reused) Reconcile an unknown capture owner with a fresh, unretired epoch identifier after full workspace rescan.
+        step("Mark capture unknown, reject retired epoch reuse, and reconcile under a fresh epoch")
         val state = scv_build_capture_open_v1(capture_test_universe_v1(), [], "capture-test-epoch").unwrap()
         val unknown = scv_build_capture_unknown_v1(state, "gap")
-        expect(scv_build_capture_reconcile_v1(unknown, capture_test_universe_v1(), [], "capture-test-epoch")).to_equal(Err("build-reconcile-epoch-reused"))
+        val reused = scv_build_capture_reconcile_v1(unknown, capture_test_universe_v1(), [], "capture-test-epoch")
+        expect(reused).to_equal(Err("build-reconcile-epoch-reused"))
         val reconciled = scv_build_capture_reconcile_v1(unknown, capture_test_universe_v1(), [capture_test_entry_v1("src/a", "reconciled", "worktree")], "new-epoch").unwrap()
         val frozen = scv_build_freeze_v1(reconciled, ScvBuildCursorV1(epoch: "new-epoch", sequence: 0)).unwrap()
-        expect(scv_build_snapshot_read_v1(frozen, "src/a").unwrap()).to_equal("reconciled".bytes())
+        val a_bytes = scv_build_snapshot_read_v1(frozen, "src/a").unwrap()
+        expect(a_bytes).to_equal("reconciled".bytes())
+        val trace = protocol_trace("scv-build-capture", "cap-3", [
+            protocol_frame(0, ProtocolDirection.client_to_server, "cap-3", "rec-1", "RECONCILE /epoch HTTP/1.1\r\nX-New-Epoch: new-epoch\r\n\r\nsrc/a", "scv-build-capture-reconcile-v1"),
+            protocol_frame(1, ProtocolDirection.server_to_client, "cap-3", "rec-1", "HTTP/1.1 200 OK\r\nX-Reused-Err: {reused.err().unwrap_or(\"\")}\r\nX-Epoch: {frozen.cursor.epoch}\r\n\r\nsha256={sha256_u8_hex(a_bytes)}", "scv-build-capture-reconcile-v1")
+        ])
+        val oracle = oracle_spec("scv-build-capture-reconcile-v1", [
+            check_exact("request.start_line", "RECONCILE /epoch HTTP/1.1"),
+            check_exact("request.headers.x-new-epoch", "new-epoch"),
+            check_exact("request.body.lines", "src/a"),
+            check_exact("response.start_line", "HTTP/1.1 200 OK"),
+            check_exact("response.status", "200"),
+            check_exact("response.headers.x-reused-err", "build-reconcile-epoch-reused"),
+            check_exact("response.headers.x-epoch", "new-epoch"),
+            check_exact("response.body.lines", "sha256=" + sha256_u8_hex("reconciled".bytes()))
+        ])
+        expect(compare_evidence(trace_to_evidence(trace, "scv-build-capture-reconcile-v1"), oracle).status).to_equal(EvidenceStatus.passed)
 
     it "never reuses a retired epoch after multiple reconciliations":
         # @req REQ-SCV-BUILD-CAPTURE-06

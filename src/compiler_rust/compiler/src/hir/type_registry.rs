@@ -180,6 +180,24 @@ impl TypeRegistry {
         registry
     }
 
+    /// Returns `true` if `name` is a built-in language type name derived from
+    /// `TypeRegistry::new()` plus the built-in semantic type names resolved
+    /// directly by HIR lowering (`unit`, `usize`, `isize`, `u128`, `i128`,
+    /// `Option`, `Result`, `Dict`, `Self`).
+    pub fn is_builtin_type_name(name: &str) -> bool {
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+        static BUILTINS: OnceLock<HashSet<String>> = OnceLock::new();
+        let builtins = BUILTINS.get_or_init(|| {
+            let mut names: HashSet<String> = Self::new().name_to_id.into_keys().collect();
+            for extra in ["unit", "usize", "isize", "u128", "i128", "Option", "Result", "Dict", "Self"] {
+                names.insert(extra.to_string());
+            }
+            names
+        });
+        builtins.contains(name)
+    }
+
     /// Feed enum declarations to the runtime's positional discriminant
     /// registry so variant-name-only sites use the declaration index.
     fn note_enum_positions(ty: &HirType) {

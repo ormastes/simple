@@ -1,0 +1,365 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# Instances lent to methods, lent on by a callee, or built by a forwarding factory are released (todo 611, slice 3)
+
+Pure-Simple MIR twin of the seed's Fix 2 (receiver half), Fix 3 (method
+arguments) and the forwarding half of the factory rule,
+`doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+Slice 2 admitted a lend only as a positional argument of a free function that
+field-accesses the parameter. This slice adds:
+
+- **Method receivers and arguments.** `p.m(..)` and `q.m(.., p, ..)` are lends
+  when the call resolves statically to one method (`InstanceMethod`) whose
+  `self` / parameter is only borrowed. `me` methods are included.
+- **Transitive lends.** A parameter is borrowed when every bare mention of it
+  is itself a lend to a borrowing parameter (greatest fixpoint, so direct and
+  mutual recursion are admitted).
+- **Forwarding factories.** A function whose result is the call of another
+  factory, or a local bound once to one and only field-accessed or lent, is a
+  factory.
+- **Same names.** A method no longer disables a free function of the same
+  name; two methods of one name in different classes are judged separately.
+
+Everything else keeps the instance: a method that returns, stores, boxes,
+aliases or captures `self` or its argument, at any forwarding depth; named or
+defaulted arguments; overloads and generics; trait-typed parameters; static
+and conditional factories.
+
+This spec checks MIR shape only. The executed twin is
+`test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+# Same program as the executed twin (churn count 10).
+val METHOD_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump():\n        self.x = self.x + 1\n\n    fn add(o: Pt) -> i64:\n        self.x + o.x\n\n    me absorb(o: Pt):\n        self.x = self.x + o.y\n\n    fn total() -> i64:\n        self.sum() + self.x\n\n    fn depth(n: i64) -> i64:\n        if n <= 0:\n            return self.x\n        self.depth(n - 1) + 1\n\n    fn keep() -> Pt:\n        self\n\n    fn into(b: Box) -> i64:\n        b.held = self\n        self.y\n\n    fn deep_keep(n: i64) -> Pt:\n        if n <= 0:\n            return self\n        self.deep_keep(n - 1)\n\nstruct Sv:\n    a: i64\n    b: i64\n\n    fn tot() -> i64:\n        self.a + self.b\n\nclass Box:\n    var held: Pt\n\n    me hold(o: Pt):\n        self.held = o\n\n    me add(o: Pt) -> i64:\n        self.held = o\n        o.x\n\n    fn peek() -> i64:\n        self.held.sum()\n\nfn sum(p: Pt) -> i64:\n    p.x * 2 + p.y\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn fwd(p: Pt) -> i64:\n    take(p) + 1\n\nfn fwd2(p: Pt) -> i64:\n    fwd(p) + p.sum()\n\nfn ping(p: Pt, n: i64) -> i64:\n    if n <= 0:\n        return p.x\n    pong(p, n - 1)\n\nfn pong(p: Pt, n: i64) -> i64:\n    ping(p, n - 1) + 1\n\nfn stash_rec(p: Pt, b: Box, n: i64) -> i64:\n    if n <= 0:\n        b.held = p\n        return p.x\n    stash_rec(p, b, n - 1)\n\nfn fwd_stash(p: Pt, b: Box) -> i64:\n    stash_rec(p, b, 2) + 1\n\nfn fwd_keep(p: Pt) -> Pt:\n    p.keep()\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn make_fwd(v: i64) -> Pt:\n    make(v + 1)\n\nfn make_bound(v: i64) -> Pt:\n    val p = make(v)\n    p.bump()\n    p\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val a = Pt(x: i, y: 1)\n        val b = make(i)\n        b.bump()\n        val c = Pt(x: i, y: 3)\n        val d = Pt(x: 1, y: i)\n        val r3 = c.add(d)\n        d.absorb(c)\n        val s = Sv(a: i, b: 5)\n        val e = make_fwd(i)\n        val f = Pt(x: i, y: 0)\n        val g = make_bound(i)\n        total = total + a.sum() + b.total() + r3 + d.x + s.tot() + fwd2(e) + sum(f) + ping(f, 4) + f.depth(3) + g.x\n        i = i + 1\n    total\n\nfn skip(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        i = i + 1\n        val p = make(i)\n        if p.sum() % 2 == 0:\n            continue\n        if p.total() > 150:\n            break\n        p.bump()\n        total = total + p.x\n    total\n\nfn kept(n: i64) -> i64:\n    val k1 = Pt(x: 11, y: 22)\n    val k1r = k1.keep()\n    val k2 = Pt(x: 5, y: 6)\n    val k2r = fwd_keep(k2)\n    val k3 = Pt(x: 7, y: 70)\n    val bx = Box(held: k1)\n    val r3 = k3.into(bx)\n    val k4 = Pt(x: 60, y: 1)\n    val hb = Box(held: k1)\n    hb.hold(k4)\n    val k5 = make(9)\n    val hb2 = Box(held: k1)\n    val r5 = hb2.add(k5)\n    val k6 = make_fwd(30)\n    val hb3 = Box(held: k1)\n    val r6 = fwd_stash(k6, hb3)\n    val k7 = make_bound(80)\n    val k7r = k7.deep_keep(3)\n    val mid = churn(n)\n    mid + k1r.sum() + k2r.sum() + r3 + bx.held.sum() + hb.peek() + r5 + hb2.held.x + r6 + hb3.held.sum() + k7r.sum() + k1.x + k4.y\nfn main() -> i64:\n    val lone = Pt(x: 7, y: 9)\n    val t = kept(10)\n    t + skip(1000) + lone.total()\n"
+
+# Shapes that must keep the instance; closures and arrays do not run on the JIT lane.
+val ADVERSARIAL_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    fn add(o: Pt) -> i64:\n        self.x + o.x\n\n    fn lam() -> i64:\n        val f = \\k: k + self.x\n        f(1)\n\n    fn park() -> i64:\n        G_PT = self\n        1\n\n    fn push_self() -> i64:\n        G_LIST = G_LIST.push(self)\n        1\n\n    fn arr() -> i64:\n        val items = [self]\n        items.len()\n\n    fn opt() -> i64:\n        val o: Pt? = Some(self)\n        if o.?:\n            return 1\n        0\n\n    fn alias() -> i64:\n        val q = self\n        q.x\n\n    fn dflt(o: Pt, k: i64 = 3) -> i64:\n        self.x + o.x + k\n\n    fn store_arg(o: Pt) -> i64:\n        G_PT = o\n        self.x\n\n    fn lam_arg(o: Pt) -> i64:\n        val f = \\k: k + o.x\n        f(1) + self.x\n\n    static fn origin() -> Pt:\n        Pt(x: 0, y: 0)\n\ntrait Area:\n    fn area() -> i64\n\nimpl Area for Pt:\n    fn area() -> i64:\n        self.x * self.y\n\nvar G_PT = Pt(x: 1, y: 1)\nvar G_LIST: [Pt] = []\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn gid<T>(p: T) -> i64:\n    1\n\nfn area_of(a: Area) -> i64:\n    a.area()\n\nfn mutp(mut p: Pt) -> i64:\n    p.x = 3\n    p.x\n\nfn fwd_park(p: Pt) -> i64:\n    p.park()\n\nfn fwd_fwd_park(p: Pt) -> i64:\n    fwd_park(p) + 1\n\nfn cond_make(v: i64) -> Pt:\n    if v > 1: Pt(x: v, y: 1) else: Pt(x: 0, y: 1)\n\nfn fwd_global(v: i64) -> Pt:\n    stale(v)\n\nfn stale(v: i64) -> Pt:\n    G_PT\n\nfn k_lam(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.lam()\n\nfn k_park(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.park()\n\nfn k_push(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.push_self()\n\nfn k_arr(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.arr()\n\nfn k_opt(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.opt()\n\nfn k_alias(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.alias()\n\nfn k_dflt(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.dflt(p)\n\nfn k_named(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val q = Pt(x: n, y: 2)\n    q.add(o: p) + q.x\n\nfn k_store_arg(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val q = Pt(x: n, y: 2)\n    q.store_arg(p)\n\nfn k_lam_arg(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val q = Pt(x: n, y: 2)\n    q.lam_arg(p)\n\nfn k_static(n: i64) -> i64:\n    val p = Pt.origin()\n    p.x + n\n\nfn k_trait_param(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    area_of(p)\n\nfn k_gid(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    gid(p)\n\nfn k_mutp(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    mutp(p)\n\nfn k_fwd_park(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    fwd_fwd_park(p)\n\nfn k_cond_make(n: i64) -> i64:\n    val p = cond_make(n)\n    p.x\n\nfn k_fwd_global(n: i64) -> i64:\n    val p = fwd_global(n)\n    p.x\n\nfn k_ret_recv(n: i64) -> Pt:\n    val p = Pt(x: n, y: 1)\n    val s = p.sum()\n    p\n\nfn k_closure_recv(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val f = \\k: k + p.sum()\n    f(1)\n\nfn k_list_recv(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val items = [p]\n    p.sum() + items.len()\n\nfn k_trait_recv(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.area()\n\nfn main() -> i64:\n    k_lam(1) + k_park(1) + k_push(1) + k_arr(1) + k_opt(1) + k_alias(1) + k_dflt(1) + k_named(1) + k_store_arg(1) + k_lam_arg(1) + k_static(1) + k_trait_param(1) + k_gid(1) + k_mutp(1) + k_fwd_park(1) + k_cond_make(1) + k_fwd_global(1) + k_closure_recv(1) + k_list_recv(1) + k_trait_recv(1)\n"
+
+# Overloads, generics and a method call without a receiver, lowered apart so a
+# frontend refusal cannot hide the other fixtures.
+val OVERLOAD_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn ovm(a: i64) -> i64:\n        self.x + a\n\n    fn ovm(a: i64, b: i64) -> i64:\n        G_PT = self\n        a + b\n\n    fn gen<T>(v: T) -> i64:\n        self.x\n\nclass Imp:\n    var v: i64\n\n    fn stash() -> i64:\n        G_IMP = self\n        1\n\n    fn indirect() -> i64:\n        stash()\n\nvar G_PT = Pt(x: 1, y: 1)\nvar G_IMP = Imp(v: 0)\n\nfn ov(p: Pt) -> i64:\n    p.x\n\nfn ov(p: Pt, k: i64) -> i64:\n    G_PT = p\n    k\n\nfn k_ovm(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.ovm(1)\n\nfn k_ovm2(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.ovm(1, 2)\n\nfn k_gen(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.gen(1)\n\nfn k_ov(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    ov(p)\n\nfn k_ov2(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    ov(p, 2)\n\nfn k_implicit(n: i64) -> i64:\n    val p = Imp(v: n)\n    p.indirect()\n\nfn main() -> i64:\n    k_ovm(1) + k_ovm2(1) + k_gen(1) + k_ov(1) + k_ov2(1) + k_implicit(1)\n"
+
+# Methods named like builtin collection methods, and a lend in dead code.
+val NAMES_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\nclass Bag:\n    var n: i64\n\n    fn len() -> i64:\n        self.n\n\n    fn is_empty() -> bool:\n        self.n == 0\n\n    fn get(i: i64) -> i64:\n        self.n + i\n\n    fn contains(v: i64) -> bool:\n        self.n == v\n\n    fn push(v: i64) -> i64:\n        self.n + v\n\n    fn first() -> i64:\n        self.n\n\n    fn slice(a: i64, b: i64) -> i64:\n        self.n + a + b\n\n    fn map(v: i64) -> i64:\n        self.n * v\n\n    fn unwrap() -> i64:\n        self.n\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn via_len(b: Bag) -> i64:\n    b.len()\n\nfn via_is_empty(b: Bag) -> bool:\n    b.is_empty()\n\nfn via_get(b: Bag) -> i64:\n    b.get(1)\n\nfn via_contains(b: Bag) -> bool:\n    b.contains(4)\n\nfn via_push(b: Bag) -> i64:\n    b.push(2)\n\nfn via_first(b: Bag) -> i64:\n    b.first()\n\nfn via_slice(b: Bag) -> i64:\n    b.slice(1, 2)\n\nfn via_map(b: Bag) -> i64:\n    b.map(3)\n\nfn via_unwrap(b: Bag) -> i64:\n    b.unwrap()\n\nfn k_names(n: i64) -> i64:\n    val b1 = Bag(n: n)\n    val b2 = Bag(n: n)\n    val b3 = Bag(n: n)\n    val b4 = Bag(n: n)\n    val b5 = Bag(n: n)\n    val b6 = Bag(n: n)\n    val b7 = Bag(n: n)\n    val b8 = Bag(n: n)\n    val b9 = Bag(n: n)\n    var t = via_len(b1) + via_get(b3) + via_push(b5) + via_first(b6) + via_slice(b7) + via_map(b8) + via_unwrap(b9)\n    if via_is_empty(b2):\n        t = t + 1\n    if via_contains(b4):\n        t = t + 1\n    t\n\nfn dead(p: Pt) -> i64:\n    return p.x\n    take(p)\n\nfn k_dead(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    dead(p)\n\nfn k_dead_local(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    return take(p)\n    take(p)\n\nfn k_bag_list(n: i64) -> i64:\n    val b = Bag(n: n)\n    val c = Bag(n: n)\n    val xs = [b]\n    val s = \"abc\"\n    xs.len() + s.len() + b.len() + c.len()\n\nfn main() -> i64:\n    k_names(1) + k_dead(1) + k_dead_local(1) + k_bag_list(1)\n"
+
+# `len` methods (and an implicit-self call from a `me` method) that keep the
+# receiver: the slice 3 reviewer's adversarial cases. `k_bag_len` is the
+# borrowing control, so the kept zeros cannot come from a blocked module.
+val LEN_KEEP_SOURCE = "class Bag:\n    var n: i64\n\n    fn len() -> i64:\n        self.n\n\nclass PushLen:\n    var n: i64\n\n    fn len() -> i64:\n        G_PUSH = G_PUSH.push(self)\n        self.n\n\nclass MeLen:\n    var n: i64\n\n    me len() -> i64:\n        G_ME = self\n        self.n\n\nclass Hold:\n    var held: FieldLen\n\nclass FieldLen:\n    var n: i64\n\n    me len() -> i64:\n        G_HOLD.held = self\n        self.n\n\ntrait Counted:\n    fn len() -> i64\n\nclass TrLen:\n    var n: i64\n\nimpl Counted for TrLen:\n    fn len() -> i64:\n        G_TR = self\n        self.n\n\nclass Imp:\n    var v: i64\n\n    fn stash() -> i64:\n        G_IMP = self\n        1\n\n    me indirect_me() -> i64:\n        stash()\n\nvar G_PUSH: [PushLen] = []\nvar G_ME = MeLen(n: 0)\nvar G_HOLD = Hold(held: FieldLen(n: 0))\nvar G_TR = TrLen(n: 0)\nvar G_IMP = Imp(v: 0)\n\nfn count_of(c: Counted) -> i64:\n    c.len()\n\nfn k_bag_len(n: i64) -> i64:\n    val b = Bag(n: n)\n    b.len()\n\nfn k_push_len(n: i64) -> i64:\n    val b = PushLen(n: n)\n    b.len()\n\nfn k_me_len(n: i64) -> i64:\n    val b = MeLen(n: n)\n    b.len()\n\nfn k_field_len(n: i64) -> i64:\n    val b = FieldLen(n: n)\n    b.len()\n\nfn k_trait_len(n: i64) -> i64:\n    val b = TrLen(n: n)\n    b.len()\n\nfn k_trait_param_len(n: i64) -> i64:\n    val b = TrLen(n: n)\n    count_of(b)\n\nfn k_some_len(n: i64) -> i64:\n    val b = Bag(n: n)\n    Some(b).unwrap().len()\n\nfn k_free_len(n: i64) -> i64:\n    val b = Bag(n: n)\n    len(b)\n\nfn k_implicit_me(n: i64) -> i64:\n    val p = Imp(v: n)\n    p.indirect_me()\n\nfn main() -> i64:\n    k_bag_len(1) + k_push_len(1) + k_me_len(1) + k_field_len(1) + k_trait_len(1) + k_trait_param_len(1) + k_some_len(1) + k_free_len(1) + k_implicit_me(1)\n"
+
+# Fatal MIR lowering errors of the executed fixture (must stay empty: the
+# todo 611 proof re-checks report through `error_fatal`).
+var _METHOD_FATALS = ""
+# Fatal `internal:` errors of any fixture: a proof re-check that fired.
+var _METHOD_PROOF_FATALS = ""
+
+fn method_lower(src: text, enabled: bool, strict: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            if strict:
+                _METHOD_FATALS = _METHOD_FATALS + lowering_error.message + "; "
+            if lowering_error.message.contains("todo 611"):
+                _METHOD_PROOF_FATALS = _METHOD_PROOF_FATALS + lowering_error.message + "; "
+    lowered
+
+var _METHOD_MIR_ON: MirModule? = None
+var _METHOD_MIR_OFF: MirModule? = None
+var _ADVERSARIAL_MIR: MirModule? = None
+var _OVERLOAD_MIR: MirModule? = None
+var _NAMES_MIR: MirModule? = None
+var _LEN_KEEP_MIR: MirModule? = None
+
+fn method_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _METHOD_MIR_ON.?:
+            _METHOD_MIR_ON = Some(method_lower(METHOD_SOURCE, true, true))
+        return _METHOD_MIR_ON.unwrap()
+    if not _METHOD_MIR_OFF.?:
+        _METHOD_MIR_OFF = Some(method_lower(METHOD_SOURCE, false, true))
+    _METHOD_MIR_OFF.unwrap()
+
+fn adversarial_mir() -> MirModule:
+    if not _ADVERSARIAL_MIR.?:
+        _ADVERSARIAL_MIR = Some(method_lower(ADVERSARIAL_SOURCE, true, false))
+    _ADVERSARIAL_MIR.unwrap()
+
+fn overload_mir() -> MirModule:
+    if not _OVERLOAD_MIR.?:
+        _OVERLOAD_MIR = Some(method_lower(OVERLOAD_SOURCE, true, false))
+    _OVERLOAD_MIR.unwrap()
+
+fn names_mir() -> MirModule:
+    if not _NAMES_MIR.?:
+        _NAMES_MIR = Some(method_lower(NAMES_SOURCE, true, true))
+    _NAMES_MIR.unwrap()
+
+fn len_keep_mir() -> MirModule:
+    if not _LEN_KEEP_MIR.?:
+        _LEN_KEEP_MIR = Some(method_lower(LEN_KEEP_SOURCE, true, false))
+    _LEN_KEEP_MIR.unwrap()
+
+fn proof_backstop_lowering() -> MirLowering:
+    val src = "fn main() -> i64:\n    0\n"
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    MirLowering.new(hir.symbols)
+
+fn proof_backstop_fatals(lowering: MirLowering) -> i64:
+    var count = 0
+    for lowering_error in lowering.errors:
+        if lowering_error.fatal and lowering_error.message.contains("todo 611"):
+            count = count + 1
+    count
+
+fn method_function_matches(function_name: text, wanted: text) -> bool:
+    function_name == wanted or function_name.ends_with(".{wanted}") or function_name.ends_with("__{wanted}")
+
+fn method_frees(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the functions named `wanted` (a bare name, or
+    `Owner.name` for a method); -1 when there is none."""
+    var count = -1
+    for function in mir.functions.values():
+        if method_function_matches(function.name, wanted):
+            if count < 0:
+                count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn method_total_frees(mir: MirModule) -> i64:
+    var total = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name == "rt_free":
+                                    total = total + 1
+                            case _: ()
+                    case _: ()
+    total
+
+describe "instances lent to methods are released":
+    it "frees every short-lived instance of the churn loop once":
+        val mir = method_mir(true)
+        # a (fn receiver), b (factory result, me + transitive receiver),
+        # c and d (receiver and argument of fn and me methods), s (struct fn
+        # receiver), e (forwarding factory, lent on twice), f (same-name free
+        # function, mutual recursion, recursive method), g (binding factory)
+        expect(method_frees(mir, "churn")).to_equal(8)
+
+    it "frees on continue, on break and on fall-through after method calls":
+        val mir = method_mir(true)
+        expect(method_frees(mir, "skip")).to_equal(3)
+
+    it "frees a receiver whose only other use is a method that borrows it transitively":
+        val mir = method_mir(true)
+        expect(method_frees(mir, "main")).to_equal(1)
+
+    it "never frees inside a borrowing method, a borrowing callee or a factory":
+        val mir = method_mir(true)
+        expect(method_frees(mir, "Pt.sum")).to_equal(0)
+        expect(method_frees(mir, "Pt.bump")).to_equal(0)
+        expect(method_frees(mir, "Pt.add")).to_equal(0)
+        expect(method_frees(mir, "Pt.absorb")).to_equal(0)
+        expect(method_frees(mir, "Pt.total")).to_equal(0)
+        expect(method_frees(mir, "Pt.depth")).to_equal(0)
+        expect(method_frees(mir, "fwd")).to_equal(0)
+        expect(method_frees(mir, "fwd2")).to_equal(0)
+        expect(method_frees(mir, "ping")).to_equal(0)
+        expect(method_frees(mir, "pong")).to_equal(0)
+        expect(method_frees(mir, "make_fwd")).to_equal(0)
+        expect(method_frees(mir, "make_bound")).to_equal(0)
+
+describe "an instance a method may keep is never released":
+    it "keeps the seven stored or returned instances and frees only the four holders":
+        val mir = method_mir(true)
+        # kept: k1 (returned by keep, boxed), k2 (returned through a forwarding
+        # callee), k3 (stores itself), k4 and k5 (stored by `me` methods, one
+        # of them named like the borrowing Pt.add), k6 (stored at the bottom
+        # of a recursion, behind a forwarding callee), k7 (returned at the
+        # bottom of a recursive method). Freed: bx, hb, hb2, hb3.
+        expect(method_frees(mir, "kept")).to_equal(4)
+
+    it "emits exactly the releases listed above, and none with the opt-in off":
+        expect(method_total_frees(method_mir(true))).to_equal(16)
+        expect(method_total_frees(method_mir(false))).to_equal(0)
+
+    it "a method that captures, parks, pushes, boxes or aliases self":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_lam")).to_equal(0)
+        expect(method_frees(mir, "k_park")).to_equal(0)
+        expect(method_frees(mir, "k_push")).to_equal(0)
+        expect(method_frees(mir, "k_arr")).to_equal(0)
+        expect(method_frees(mir, "k_opt")).to_equal(0)
+        expect(method_frees(mir, "k_alias")).to_equal(0)
+
+    it "a method that stores or captures its argument keeps the argument, not the receiver":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_store_arg")).to_equal(1)
+        expect(method_frees(mir, "k_lam_arg")).to_equal(1)
+
+    it "defaulted and named arguments are not lends":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_dflt")).to_equal(0)
+        expect(method_frees(mir, "k_named")).to_equal(0)
+
+    it "trait-typed, generic and `mut` parameters are not lends":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_trait_param")).to_equal(0)
+        expect(method_frees(mir, "k_gid")).to_equal(0)
+        expect(method_frees(mir, "k_mutp")).to_equal(0)
+
+    it "a store two forwarding calls away keeps the instance":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_fwd_park")).to_equal(0)
+
+    it "static and conditional factories release on slice 4 while global-forwarding stays kept":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_static")).to_equal(1)
+        expect(method_frees(mir, "k_cond_make")).to_equal(1)
+        expect(method_frees(mir, "k_fwd_global")).to_equal(0)
+
+    it "a receiver that is also returned, captured or put in a list is kept":
+        val mir = adversarial_mir()
+        expect(method_frees(mir, "k_ret_recv")).to_equal(0)
+        expect(method_frees(mir, "k_closure_recv")).to_equal(0)
+        expect(method_frees(mir, "k_list_recv")).to_equal(0)
+
+    it "a trait method called on the concrete class is the direct call of that body":
+        val mir = adversarial_mir()
+        # `p.area()` resolves to Pt.area and lowers as its plain call: a lend.
+        # The same instance behind a trait-typed parameter is kept (above).
+        expect(method_frees(mir, "k_trait_recv")).to_equal(1)
+
+    it "overloaded and generic methods and functions are not lends":
+        val mir = overload_mir()
+        expect(method_frees(mir, "k_ovm")).to_equal(0)
+        expect(method_frees(mir, "k_ovm2")).to_equal(0)
+        expect(method_frees(mir, "k_gen")).to_equal(0)
+        expect(method_frees(mir, "k_ov")).to_equal(0)
+        expect(method_frees(mir, "k_ov2")).to_equal(0)
+        # A receiver-less call `stash()` in a method lowers to an HIR Error
+        # callee, a body hazard: the method is never summarized.
+        expect(method_frees(mir, "k_implicit")).to_equal(0)
+        expect(method_frees(mir, "Imp.indirect")).to_equal(0)
+        expect(method_frees(mir, "Pt.ovm")).to_equal(0)
+        expect(method_total_frees(mir)).to_equal(0)
+
+    it "methods named like builtin collection methods never trip the proof":
+        val mir = names_mir()
+        expect(_METHOD_PROOF_FATALS).to_equal("")
+        # One Bag per name, each lent through its own forwarding function,
+        # including a user-class `len` (only the free call `len(x)` is
+        # intercepted by name); none may raise a proof error.
+        expect(method_frees(mir, "k_names")).to_equal(9)
+        expect(method_frees(mir, "via_len")).to_equal(0)
+        expect(method_frees(mir, "via_push")).to_equal(0)
+
+    it "builtin len on a list or text is not a lend, a user-class len is":
+        val mir = names_mir()
+        expect(_METHOD_PROOF_FATALS).to_equal("")
+        # `b` is put in a list (kept); `c` is only receiver of Bag.len (freed);
+        # `xs.len()` and `s.len()` stay builtin.
+        expect(method_frees(mir, "k_bag_list")).to_equal(1)
+
+    it "a len method or implicit-self call that keeps the receiver keeps the instance":
+        val mir = len_keep_mir()
+        # Control: a borrowing user-class `len` is a lend.
+        expect(method_frees(mir, "k_bag_len")).to_equal(1)
+        # `fn len` pushing self, `me len` storing self into a global or a
+        # global's field, a trait-impl `len` storing self (direct and through
+        # a trait-typed parameter), a receiver wrapped in `Some(..)`, the free
+        # builtin `len(b)`, and a `me` method calling a receiver-less `stash()`.
+        expect(method_frees(mir, "k_push_len")).to_equal(0)
+        expect(method_frees(mir, "k_me_len")).to_equal(0)
+        expect(method_frees(mir, "k_field_len")).to_equal(0)
+        expect(method_frees(mir, "k_trait_len")).to_equal(0)
+        expect(method_frees(mir, "k_trait_param_len")).to_equal(0)
+        expect(method_frees(mir, "k_some_len")).to_equal(0)
+        expect(method_frees(mir, "k_free_len")).to_equal(0)
+        expect(method_frees(mir, "k_implicit_me")).to_equal(0)
+        expect(method_frees(mir, "Imp.indirect_me")).to_equal(0)
+        expect(method_total_frees(mir)).to_equal(1)
+        expect(_METHOD_PROOF_FATALS).to_equal("")
+
+    it "a lend in dead code neither frees early nor trips the proof":
+        val mir = names_mir()
+        expect(_METHOD_PROOF_FATALS).to_equal("")
+        expect(method_frees(mir, "k_dead")).to_equal(1)
+        expect(method_frees(mir, "k_dead_local")).to_equal(1)
+        expect(method_frees(mir, "dead")).to_equal(0)
+
+    it "a lend skipped in one symbol's dead suffix does not excuse another symbol":
+        # sid 5: released, 2 lends counted, 1 confirmed; the only skipped lend
+        # belongs to sid 7. The end-of-function backstop must still fire for 5.
+        var other = proof_backstop_lowering()
+        other.object_lend_expected = {5: 2, 7: 1}
+        other.object_lend_confirmed = {5: 1, 7: 0}
+        other.object_release_emitted_syms = {5: true, 7: true}
+        other.object_lend_skipped = {7: 1}
+        other.check_object_release_proofs_v1()
+        expect(proof_backstop_fatals(other)).to_equal(1)
+        # The same shortfall excused by sid 5's own skipped lend.
+        var own = proof_backstop_lowering()
+        own.object_lend_expected = {5: 2}
+        own.object_lend_confirmed = {5: 1}
+        own.object_release_emitted_syms = {5: true}
+        own.object_lend_skipped = {5: 1}
+        own.check_object_release_proofs_v1()
+        expect(proof_backstop_fatals(own)).to_equal(0)
+
+    it "no fixture raises a fatal lowering error (the proof re-checks stay silent)":
+        val on = method_mir(true)
+        val off = method_mir(false)
+        val adversarial = adversarial_mir()
+        val overloads = overload_mir()
+        val names = names_mir()
+        val len_keep = len_keep_mir()
+        expect(_METHOD_FATALS).to_equal("")
+        expect(_METHOD_PROOF_FATALS).to_equal("")

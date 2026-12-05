@@ -272,3 +272,52 @@ unaffordable per this doc's own measurement section, and the residual
 Not re-measured here; the 2026-11-04 open question (warn-level vs deny once
 under 100 firings) remains for the lint-infra owner. Left OPEN as a tracked
 program, not an actionable single bug.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **SCANNER DEFECTS (A) & (B) FIXED; RESIDUAL BURN-DOWN OPEN**.
+- **Changes:**
+  - `src/compiler/90.tools/lint/_LintMain/traceability_and_assertions.spl`: added `_next_triple_quote_state` and tracked `"""..."""` state across `check_spipe_example_bodies` and `collect_asserting_helpers`. This resolves scanner defect (A) (multiline strings with column-0 lines no longer truncate `it` bodies early; 221 firings / 36 files in the baseline) and scanner defect (B) (`it "..."` illustrations inside triple-quoted module docstrings are no longer linted as empty examples; 11 firings / 7 files in the baseline), while keeping string interiors excluded from assertion matching.
+  - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: added 6 regression tests covering (A), (B), unasserted multiline string control, single-line `"""..."""` balance, helper docstring tracking, and real affected specs (`test/03_system/feature/usage/minimal_spec.spl` and `src/lib/nogc_async_mut_noalloc/baremetal/riscv_common/test/riscv_common_pmp_spec.spl`).
+- **Verification (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --timeout 60`):**
+  - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: `6 total, 6 passed, 0 failed`
+- **Status:** `fixing` -> `open` (scanner slice fixed and verified; remaining ~1,520 `pass`/setup-only/truncated-spec firings remain an open repo-wide burn-down program per 2026-11-25 triage; shard `doc/08_tracking/bug/db/spipe005_residual_assertion_free_examples_2026-08-01.sdn` updated and resealed).
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`)
+
+- Burned down one `pass`-skeleton file: `test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl`
+  (12 `pass` examples -> 0). Each example now drives the real `AsyncBufferedReader` /
+  `AsyncBufferedWriter` (`src/lib/nogc_async_mut/io/buffer.spl`) through the spec's
+  in-memory stand-ins and asserts observable behaviour: refill bounded by capacity,
+  `read_text` / `read_line` / `read_all`, reader `close`, buffered vs flushed writes,
+  overflow flush of the earlier prefix, `flush` and `close` delivering bytes in order,
+  `read_line` delegation when no newline is buffered.
+- The stand-ins referenced `_spec_text_to_bytes` / `_spec_bytes_to_text`, which were
+  defined nowhere (latent: never called before); added them in the spec.
+- Verification (binary `C:/dev/keep/seeds/simple-local-20261127l.exe`):
+  `test test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl` -> `18 total, 18 passed, 0 failed`
+  (was 18/18 with 12 vacuous). Sabotage of 6 oracles -> `12 passed, 6 failed`, each failure
+  naming the sabotaged example. `lint` on the file (exit 0): 0 SPIPE005; remaining warnings are
+  13 docstring advisories, 1 COLL006, and 1 PERF-RESERVE-001 on the new `_ready_bytes` test
+  helper (advisory; 2 SPIPE006 hits from this change were fixed with `assert_true`).
+- Repo-wide residual (other `pass` skeletons, e.g. `quickcheck_spec.spl` 61,
+  `ast_convert_expr_spec.spl` 61, `macro_check_spec.spl` 41) remains open.
+
+## Update 2026-12-01 — app/interpreter literal conversion batch
+
+`test/01_unit/app/interpreter/ast_convert_expr_spec.spl`, describe
+"convert_expression Entry Point": 6 `pass` examples now assert real behavior
+(integer, float, string, boolean true+false, nil, identifier). Each builds a leaf
+`Node` via `Node.create` and checks `convert_expression` returns the matching
+`Expr.Literal(...)` / `Expr.Identifier(...)` with the right value (else `fail`).
+
+- Spec result (seed `simple-local-20261127l.exe`): 61 total, 61 passed, 0 failed
+  before and after (remaining 55 examples are still `pass` skeletons).
+- Flip probe: expected int 42 -> 43 gave `expected 42 to equal 43`, 60/61; reverted.
+
+Reviewed and NOT fixable now (subject code absent from the tree, so no assertion
+can be meaningful): `test/01_unit/app/test_runner/quickcheck_spec.spl` (Rng/IntGen/
+...: no implementation in src/lib) and `test/01_unit/app/test_runner/integration_spec.spl`
+(ExpectedResult etc.: no implementation in src). Decision stays implement-or-delete.
+Remaining ast_convert_expr examples (operators, calls, collections, lambda, match)
+can follow the same `Node.create` + `TreeSitterParser` tree approach.

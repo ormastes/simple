@@ -29,6 +29,7 @@ pub const BINDING_RUNTIME_PROVIDER_UNAVAILABLE_V1: i32 = 4
 pub const BINDING_RUNTIME_SESSION_UNKNOWN_V1: i32 = 5
 pub const BINDING_RUNTIME_CAPACITY_EXCEEDED_V1: i32 = 6
 pub const BINDING_RUNTIME_COUNTER_OVERFLOW_V1: i32 = 7
+pub const BINDING_RUNTIME_STAGE_BUSY_V1: i32 = 8
 
 pub const BINDING_RUNTIME_MAX_SESSIONS_V1: u64 = 256u64
 pub const BINDING_RUNTIME_MAX_FACETS_V1: u64 = 256u64
@@ -58,6 +59,15 @@ class _BindingRuntimeSessionRecordV1:
     facet_bindings: [VariantFacetBindingV1]
     provider_handles: [u64]
 
+class _BindingRuntimeStagedPlanV1:
+    base_publication: u64
+    session_id: u64
+    plan: BindingPlanV1
+    bindings: [VariantFacetBindingV1]
+    selected: [EnvironmentDigest256V1]
+    rejections: [VariantRejectionV1]
+    handles: [u64]
+
 class BindingRuntimeV1:
     var active_plan: BindingPlanV1
     var active_bindings: [VariantFacetBindingV1]
@@ -68,6 +78,7 @@ class BindingRuntimeV1:
     var active_publication_generation: u64
     var next_session_id: u64
     var sessions: [_BindingRuntimeSessionRecordV1]
+    var staged: _BindingRuntimeStagedPlanV1?
 
     static fn create() -> BindingRuntimeV1:
         BindingRuntimeV1(
@@ -84,7 +95,7 @@ class BindingRuntimeV1:
                 rejections: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32)),
             active_bindings: [], active_selected_variant_identities: [], active_rejections: [],
             active_provider_handles: [], has_active_plan: false,
-            active_publication_generation: 0u64, next_session_id: 1u64, sessions: [])
+            active_publication_generation: 0u64, next_session_id: 1u64, sessions: [], staged: None)
 
 fn _digest_equal_v1(left: EnvironmentDigest256V1, right: EnvironmentDigest256V1) -> bool:
     left.w0 == right.w0 and left.w1 == right.w1 and
@@ -99,11 +110,32 @@ fn _receipt(status: i32, publication: u64, previous: u64, session_id: u64, reaso
 fn _empty_digest_v1() -> EnvironmentDigest256V1:
     EnvironmentDigest256V1(w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64)
 
+# Copy the nested records at public boundaries. A separate outer array alone
+# still lets a caller edit a record shared with the admitted or pinned plan.
+fn _copy_digest_v1(d: EnvironmentDigest256V1) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: d.w0, w1: d.w1, w2: d.w2, w3: d.w3)
+
+fn _copy_range_v1(r: EnvironmentArenaRangeV1) -> EnvironmentArenaRangeV1:
+    EnvironmentArenaRangeV1(offset: r.offset, count: r.count)
+
+fn _copy_plan_v1(p: BindingPlanV1) -> BindingPlanV1:
+    BindingPlanV1(descriptor_size: p.descriptor_size, schema_version: p.schema_version,
+        plan_digest: _copy_digest_v1(p.plan_digest), environment_identity: _copy_digest_v1(p.environment_identity),
+        environment_generation: p.environment_generation, catalog_digest: _copy_digest_v1(p.catalog_digest),
+        catalog_generation: p.catalog_generation, policy_digest: _copy_digest_v1(p.policy_digest),
+        dependency_lock_digest: _copy_digest_v1(p.dependency_lock_digest), publication_generation: p.publication_generation,
+        facet_bindings: _copy_range_v1(p.facet_bindings), selected_variant_identities: _copy_range_v1(p.selected_variant_identities),
+        rejections: _copy_range_v1(p.rejections))
+
 fn _copy_bindings_v1(bindings: [VariantFacetBindingV1]) -> [VariantFacetBindingV1]:
     var copied: [VariantFacetBindingV1] = []
     var i = 0
     while i < bindings.len():
-        copied.push(bindings[i])
+        val row = bindings[i]
+        copied.push(VariantFacetBindingV1(facet_id: row.facet_id, interface_major: row.interface_major,
+            interface_minor: row.interface_minor, slot_index: row.slot_index, provider_identity: _copy_digest_v1(row.provider_identity),
+            variant_identity: _copy_digest_v1(row.variant_identity), provider_generation: row.provider_generation,
+            interface_handle: row.interface_handle, provider_context: row.provider_context))
         i = i + 1
     copied
 
@@ -119,7 +151,7 @@ fn _copy_digests_v1(values: [EnvironmentDigest256V1]) -> [EnvironmentDigest256V1
     var copied: [EnvironmentDigest256V1] = []
     var i = 0
     while i < values.len():
-        copied.push(values[i])
+        copied.push(_copy_digest_v1(values[i]))
         i = i + 1
     copied
 
@@ -127,11 +159,14 @@ fn _copy_rejections_v1(values: [VariantRejectionV1]) -> [VariantRejectionV1]:
     var copied: [VariantRejectionV1] = []
     var i = 0
     while i < values.len():
-        copied.push(values[i])
+        val row = values[i]
+        copied.push(VariantRejectionV1(provider_identity: _copy_digest_v1(row.provider_identity),
+            variant_identity: _copy_digest_v1(row.variant_identity), reason_code: row.reason_code, phase_code: row.phase_code))
         i = i + 1
     copied
 
-fn _binding_equal_v1(left: VariantFacetBindingV1, right: VariantFacetBindingV1) -> bool:
+# @allow(primitive_api): exact descriptor equality is a predicate used during binding revalidation
+pub fn environment_facet_binding_equal_v1(left: VariantFacetBindingV1, right: VariantFacetBindingV1) -> bool:
     left.facet_id == right.facet_id and left.interface_major == right.interface_major and
         left.interface_minor == right.interface_minor and left.slot_index == right.slot_index and
         _digest_equal_v1(left.provider_identity, right.provider_identity) and
@@ -230,12 +265,18 @@ fn _session_handle_v1(
     publication: u64, bindings: [VariantFacetBindingV1], handles: [u64], reason: text
 ) -> BindingRuntimeSessionV1:
     BindingRuntimeSessionV1(
-        status: status, session_id: session_id, plan_digest: plan_digest,
+        status: status, session_id: session_id, plan_digest: _copy_digest_v1(plan_digest),
         publication_generation: publication,
         facet_bindings: _copy_bindings_v1(bindings),
         provider_handles: _copy_handles_v1(handles), reason: reason)
 
-pub fn binding_runtime_publish_plan_v1(
+# Preserve an adopted session handle independently of the caller's mutable
+# digest, facet or handle projections. This copy confers no new pin.
+pub fn binding_runtime_session_snapshot_v1(session: BindingRuntimeSessionV1) -> BindingRuntimeSessionV1:
+    _session_handle_v1(session.status, session.session_id, session.plan_digest, session.publication_generation,
+        session.facet_bindings, session.provider_handles, session.reason)
+
+fn _check_plan_publication_v1(
     runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
     plan: BindingPlanV1, bindings: [VariantFacetBindingV1],
     selected_variant_identities: [EnvironmentDigest256V1],
@@ -252,8 +293,26 @@ pub fn binding_runtime_publish_plan_v1(
     if generation_check != BINDING_RUNTIME_OK_V1:
         return _receipt(generation_check, runtime.active_publication_generation,
             runtime.active_publication_generation, 0u64, "provider-generation-stale")
+    _receipt(BINDING_RUNTIME_OK_V1, plan.publication_generation,
+        runtime.active_publication_generation, 0u64, "plan-ready")
+
+pub fn binding_runtime_publish_plan_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+    plan: BindingPlanV1, bindings: [VariantFacetBindingV1],
+    selected_variant_identities: [EnvironmentDigest256V1],
+    rejections: [VariantRejectionV1], handles: [u64]
+) -> BindingRuntimeReceiptV1:
+    val check = _check_plan_publication_v1(runtime, manager, plan, bindings,
+        selected_variant_identities, rejections, handles)
+    if check.status != BINDING_RUNTIME_OK_V1:
+        return check
+    _install_validated_plan_v1(runtime, plan, bindings, selected_variant_identities, rejections, handles)
+
+fn _install_validated_plan_v1(runtime: BindingRuntimeV1, plan: BindingPlanV1,
+        bindings: [VariantFacetBindingV1], selected_variant_identities: [EnvironmentDigest256V1],
+        rejections: [VariantRejectionV1], handles: [u64]) -> BindingRuntimeReceiptV1:
     val previous = runtime.active_publication_generation
-    runtime.active_plan = plan
+    runtime.active_plan = _copy_plan_v1(plan)
     runtime.active_bindings = _copy_bindings_v1(bindings)
     runtime.active_selected_variant_identities = _copy_digests_v1(selected_variant_identities)
     runtime.active_rejections = _copy_rejections_v1(rejections)
@@ -274,8 +333,13 @@ pub fn binding_runtime_open_session_v1(
         return _session_handle_v1(
             BINDING_RUNTIME_INVALID_PLAN_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
             "no-active-plan")
-    if runtime.active_bindings.len() as u64 > BINDING_RUNTIME_MAX_FACETS_V1 or
-       runtime.active_provider_handles.len() != runtime.active_bindings.len() or
+    _pin_session_plan_v1(runtime, manager, runtime.active_plan,
+        runtime.active_bindings, runtime.active_provider_handles)
+
+fn _pin_session_plan_v1(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+        plan: BindingPlanV1, bindings: [VariantFacetBindingV1], handles: [u64]) -> BindingRuntimeSessionV1:
+    if bindings.len() as u64 > BINDING_RUNTIME_MAX_FACETS_V1 or
+       handles.len() != bindings.len() or
        runtime.sessions.len() as u64 >= BINDING_RUNTIME_MAX_SESSIONS_V1:
         return _session_handle_v1(
             BINDING_RUNTIME_CAPACITY_EXCEEDED_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
@@ -285,14 +349,14 @@ pub fn binding_runtime_open_session_v1(
         return _session_handle_v1(
             BINDING_RUNTIME_COUNTER_OVERFLOW_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
             "session-counter-exhausted")
-    if manager.pins.len() as u64 > SIMPLE_GENERATION_MAX_PINS_V1 - runtime.active_bindings.len() as u64:
+    if manager.pins.len() as u64 > SIMPLE_GENERATION_MAX_PINS_V1 - bindings.len() as u64:
         return _session_handle_v1(
             BINDING_RUNTIME_CAPACITY_EXCEEDED_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
             "provider-pin-capacity-exceeded")
     var preflight_i = 0
-    while preflight_i < runtime.active_bindings.len():
+    while preflight_i < bindings.len():
         val preflight = provider_generation_pin_active_preflight_v1(
-            manager, runtime.active_provider_handles[preflight_i])
+            manager, handles[preflight_i])
         if preflight == SIMPLE_GENERATION_NOT_ACTIVE:
             return _session_handle_v1(
                 BINDING_RUNTIME_PROVIDER_UNAVAILABLE_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
@@ -308,8 +372,8 @@ pub fn binding_runtime_open_session_v1(
         preflight_i = preflight_i + 1
     var i = 0
     var pins: [ProviderGenerationPinV1] = []
-    while i < runtime.active_bindings.len():
-        val pin = provider_generation_pin_active_v1(manager, runtime.active_provider_handles[i])
+    while i < bindings.len():
+        val pin = provider_generation_pin_active_v1(manager, handles[i])
         if pin.status != SIMPLE_GENERATION_OK:
             var p = 0
             while p < pins.len():
@@ -318,7 +382,7 @@ pub fn binding_runtime_open_session_v1(
             return _session_handle_v1(
                 BINDING_RUNTIME_PROVIDER_UNAVAILABLE_V1, 0u64, _empty_digest_v1(), 0u64, [], [],
                 "provider-not-active")
-        if pin.generation != runtime.active_bindings[i].provider_generation:
+        if pin.generation != bindings[i].provider_generation:
             provider_generation_release_v1(manager, pin)
             var stale_p = 0
             while stale_p < pins.len():
@@ -331,18 +395,103 @@ pub fn binding_runtime_open_session_v1(
         i = i + 1
     val session_id = runtime.next_session_id
     val record = _BindingRuntimeSessionRecordV1(
-        session_id: session_id, plan_digest: runtime.active_plan.plan_digest,
-        publication_generation: runtime.active_publication_generation, pins: pins,
-        facet_bindings: _copy_bindings_v1(runtime.active_bindings),
-        provider_handles: _copy_handles_v1(runtime.active_provider_handles))
+        session_id: session_id, plan_digest: _copy_digest_v1(plan.plan_digest),
+        publication_generation: plan.publication_generation, pins: pins,
+        facet_bindings: _copy_bindings_v1(bindings),
+        provider_handles: _copy_handles_v1(handles))
     var updated_sessions = _copy_session_records_v1(runtime.sessions)
     updated_sessions.push(record)
     runtime.sessions = updated_sessions
     runtime.next_session_id = session_id + 1u64
     _session_handle_v1(
-        BINDING_RUNTIME_OK_V1, session_id, runtime.active_plan.plan_digest,
-        runtime.active_publication_generation, runtime.active_bindings,
-        runtime.active_provider_handles, "session-pinned")
+        BINDING_RUNTIME_OK_V1, session_id, plan.plan_digest,
+        plan.publication_generation, bindings,
+        handles, "session-pinned")
+
+# Reserve one exact candidate session against the ordinary session and pin
+# limits. This changes neither the active plan nor provider activation. A
+# replacement that overlaps the active plan uses distinct provider handles.
+pub fn binding_runtime_stage_plan_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+    plan: BindingPlanV1, bindings: [VariantFacetBindingV1],
+    selected_variant_identities: [EnvironmentDigest256V1],
+    rejections: [VariantRejectionV1], handles: [u64]
+) -> BindingRuntimeSessionV1:
+    if runtime.staged.is_some():
+        return _session_handle_v1(BINDING_RUNTIME_STAGE_BUSY_V1, 0u64, _empty_digest_v1(),
+            0u64, [], [], "staged-plan-outstanding")
+    val check = _check_plan_publication_v1(runtime, manager, plan, bindings,
+        selected_variant_identities, rejections, handles)
+    if check.status != BINDING_RUNTIME_OK_V1:
+        return _session_handle_v1(check.status, 0u64, _empty_digest_v1(), 0u64, [], [], check.reason)
+    if runtime.has_active_plan and _validate_active_generations_v1(
+            manager, runtime.active_bindings, runtime.active_provider_handles) != BINDING_RUNTIME_OK_V1:
+        return _session_handle_v1(BINDING_RUNTIME_STALE_GENERATION_V1, 0u64, _empty_digest_v1(),
+            0u64, [], [], "active-plan-generation-stale")
+    val pinned = _pin_session_plan_v1(runtime, manager, plan, bindings, handles)
+    if pinned.status == BINDING_RUNTIME_OK_V1:
+        runtime.staged = Some(_BindingRuntimeStagedPlanV1(
+            base_publication: runtime.active_publication_generation,
+            session_id: pinned.session_id, plan: _copy_plan_v1(plan), bindings: _copy_bindings_v1(bindings),
+            selected: _copy_digests_v1(selected_variant_identities),
+            rejections: _copy_rejections_v1(rejections), handles: _copy_handles_v1(handles)))
+    pinned
+
+# Shared by the real commit and non-mutating preflight. A preflight result
+# is an observation. Commit must run the predicate again in its owner turn.
+fn _staged_plan_for_commit_v1(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+        session: BindingRuntimeSessionV1) -> Result<_BindingRuntimeStagedPlanV1, BindingRuntimeReceiptV1>:
+    val active = runtime.active_publication_generation
+    val staged = match runtime.staged:
+        case Some(value): value
+        case None:
+            return Err(_receipt(BINDING_RUNTIME_STALE_PLAN_V1, active, active, 0u64, "no-staged-plan"))
+    if session.session_id != staged.session_id:
+        return Err(_receipt(BINDING_RUNTIME_SESSION_UNKNOWN_V1, active, active, 0u64, "staged-session-mismatch"))
+    val live = binding_runtime_validate_session_v1(runtime, manager, session)
+    if live != BINDING_RUNTIME_OK_V1:
+        return Err(_receipt(live, active, active, staged.session_id, "staged-session-invalid"))
+    if active != staged.base_publication:
+        return Err(_receipt(BINDING_RUNTIME_STALE_PLAN_V1, active, active, staged.session_id, "staged-base-plan-changed"))
+    if runtime.has_active_plan and _validate_active_generations_v1(
+            manager, runtime.active_bindings, runtime.active_provider_handles) != BINDING_RUNTIME_OK_V1:
+        return Err(_receipt(BINDING_RUNTIME_STALE_GENERATION_V1, active, active, staged.session_id, "staged-base-provider-changed"))
+    val check = _check_plan_publication_v1(runtime, manager, staged.plan, staged.bindings,
+        staged.selected, staged.rejections, staged.handles)
+    if check.status != BINDING_RUNTIME_OK_V1:
+        return Err(check)
+    Ok(staged)
+
+pub fn binding_runtime_preflight_staged_plan_v1(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+        session: BindingRuntimeSessionV1) -> BindingRuntimeReceiptV1:
+    match _staged_plan_for_commit_v1(runtime, manager, session):
+        case Err(refusal): refusal
+        case Ok(staged):
+            _receipt(BINDING_RUNTIME_OK_V1, staged.plan.publication_generation,
+                runtime.active_publication_generation, staged.session_id, "staged-plan-ready")
+
+pub fn binding_runtime_commit_staged_plan_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1, session: BindingRuntimeSessionV1
+) -> BindingRuntimeReceiptV1:
+    val staged = match _staged_plan_for_commit_v1(runtime, manager, session):
+        case Err(refusal): return refusal
+        case Ok(plan): plan
+    val published = _install_validated_plan_v1(runtime, staged.plan, staged.bindings,
+        staged.selected, staged.rejections, staged.handles)
+    runtime.staged = None
+    _receipt(BINDING_RUNTIME_OK_V1, published.publication_generation,
+        published.previous_publication_generation, staged.session_id, "staged-plan-published")
+
+# Candidate release uses the same exact pin prevalidation as ordinary release.
+# Only the stage reservation is cancelled, even if its base plan has changed.
+pub fn binding_runtime_rollback_staged_plan_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1, session: BindingRuntimeSessionV1
+) -> BindingRuntimeReceiptV1:
+    if val staged = runtime.staged:
+        if session.session_id == staged.session_id:
+            return binding_runtime_release_session_v1(runtime, manager, session)
+    _receipt(BINDING_RUNTIME_SESSION_UNKNOWN_V1, runtime.active_publication_generation,
+        runtime.active_publication_generation, 0u64, "staged-session-mismatch")
 
 pub fn binding_runtime_validate_session_v1(
     runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
@@ -361,7 +510,7 @@ pub fn binding_runtime_validate_session_v1(
         return BINDING_RUNTIME_STALE_PLAN_V1
     var metadata_i = 0
     while metadata_i < record.facet_bindings.len():
-        if not _binding_equal_v1(record.facet_bindings[metadata_i], session.facet_bindings[metadata_i]) or
+        if not environment_facet_binding_equal_v1(record.facet_bindings[metadata_i], session.facet_bindings[metadata_i]) or
            record.provider_handles[metadata_i] != session.provider_handles[metadata_i]:
             return BINDING_RUNTIME_STALE_PLAN_V1
         metadata_i = metadata_i + 1
@@ -416,6 +565,9 @@ pub fn binding_runtime_release_session_v1(
             retained.push(runtime.sessions[i])
         i = i + 1
     runtime.sessions = retained
+    if val staged = runtime.staged:
+        if staged.session_id == session.session_id:
+            runtime.staged = None
     _receipt(BINDING_RUNTIME_OK_V1, runtime.active_publication_generation,
         runtime.active_publication_generation, session.session_id, "session-released")
 
@@ -429,10 +581,12 @@ pub fn binding_runtime_drain_v1(
 export BINDING_RUNTIME_OK_V1, BINDING_RUNTIME_INVALID_PLAN_V1
 export BINDING_RUNTIME_STALE_PLAN_V1, BINDING_RUNTIME_STALE_GENERATION_V1
 export BINDING_RUNTIME_PROVIDER_UNAVAILABLE_V1, BINDING_RUNTIME_SESSION_UNKNOWN_V1
-export BINDING_RUNTIME_CAPACITY_EXCEEDED_V1, BINDING_RUNTIME_COUNTER_OVERFLOW_V1
+export BINDING_RUNTIME_CAPACITY_EXCEEDED_V1, BINDING_RUNTIME_COUNTER_OVERFLOW_V1, BINDING_RUNTIME_STAGE_BUSY_V1
 export BINDING_RUNTIME_MAX_SESSIONS_V1, BINDING_RUNTIME_MAX_FACETS_V1
 export BINDING_RUNTIME_MAX_COUNTER_V1
 export BindingRuntimeReceiptV1, BindingRuntimeSessionV1, BindingRuntimeV1
 export binding_runtime_publish_plan_v1, binding_runtime_plan_is_current_v1
-export binding_runtime_open_session_v1, binding_runtime_validate_session_v1
+export binding_runtime_open_session_v1, binding_runtime_validate_session_v1, binding_runtime_session_snapshot_v1
 export binding_runtime_release_session_v1, binding_runtime_drain_v1
+export binding_runtime_stage_plan_v1, binding_runtime_commit_staged_plan_v1, binding_runtime_rollback_staged_plan_v1
+export binding_runtime_preflight_staged_plan_v1

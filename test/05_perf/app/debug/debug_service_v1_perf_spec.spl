@@ -32,6 +32,11 @@ fn debug_perf_p95_v1(values: [i64]) -> i64:
         index = sorted.len() - 1
     sorted[index]
 
+fn debug_perf_session_present(session: Option<Any>) -> bool:
+    match session:
+        case Some(_): true
+        case None: false
+
 describe "NFR-005 DebugServiceV1 hot-path performance":
     it "keeps warm session lookup p95 at or below one millisecond":
         var service = DebugServiceV1.create()
@@ -40,13 +45,13 @@ describe "NFR-005 DebugServiceV1 hot-path performance":
         policy.rate_limit_per_minute = -1
         val session_id = service.open_session("sha256:debug-perf-lookup", policy)?
         # Warm the exact path before measuring it.
-        expect(service.session(session_id).nil?).to_equal(false)
+        expect(debug_perf_session_present(service.session(session_id))).to_equal(true)
         var samples: [i64] = []
         for _ in 0..1000:
             val started = time_now_nanos()
             val session = service.session(session_id)
             samples.push(time_now_nanos() - started)
-            expect(session.nil?).to_equal(false)
+            expect(debug_perf_session_present(session)).to_equal(true)
         val p95_ns = debug_perf_p95_v1(samples)
         expect(samples.len()).to_equal(1000)
         expect(p95_ns).to_be_less_than(1000001)
@@ -70,4 +75,26 @@ describe "NFR-005 DebugServiceV1 hot-path performance":
         val p95_ns = debug_perf_p95_v1(samples)
         expect(samples.len()).to_equal(1000)
         # The shared NFR sets passive event handling at 5 ms/event.
+        expect(p95_ns).to_be_less_than(5000001)
+
+    it "keeps windowed authorize_at and receipt eviction bounded past max_receipts":
+        var service = DebugServiceV1.create()
+        var policy = debug_policy_development_v1()
+        policy.ttl_ms = -1
+        policy.rate_limit_per_minute = 100000
+        val session_id = service.open_session("sha256:debug-perf-window", policy)?
+        var samples: [i64] = []
+        var i: i64 = 0
+        while i < 4300:
+            val now_ns = (i + 1) * 100000000
+            val started = time_now_nanos()
+            val receipt = service.authorize_at(
+                session_id, DebugRootOperationV1.Observe,
+                DebugPerturbationV1.Passive, "perf.window", now_ns,
+            )
+            samples.push(time_now_nanos() - started)
+            expect(receipt.allowed).to_equal(true)
+            i = i + 1
+        val p95_ns = debug_perf_p95_v1(samples)
+        expect(service.receipt_count()).to_equal(4096)
         expect(p95_ns).to_be_less_than(5000001)

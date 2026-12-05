@@ -24,7 +24,7 @@ use common.plugin.aspect_params.{AspectParamsV1}
 use common.trace.observer_contract_v1.{TraceFailureV1, TraceConfigV1, TraceInstrumentationV1, trace_failure_code_v1}
 use common.trace.observer_aspect_config_v1.{trace_aspect_config_v1}
 use common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
-use compiler.common.driver_compile_options.{CompileOptions, TargetTraceCapabilityV1, TargetDebugRequestV1,
+use compiler.common.driver_compile_options.{CompileOptions, TargetBuildProfileV1, TargetTraceCapabilityV1, TargetDebugRequestV1,
     compileoptions_target_profile_v1, target_profile_identity_text_v1}
 
 # The current bootstrap index has no admitted debug-observer receipt. A route
@@ -48,13 +48,17 @@ val XRAY_MODE_ENTRY_EXIT_TAIL: i64 = 2
 struct XrayBuildPolicy:
     enabled: bool
     include_tail_exit: bool
+    balanced: bool = false
 
 impl XrayBuildPolicy:
     static fn off() -> XrayBuildPolicy:
-        XrayBuildPolicy(enabled: false, include_tail_exit: true)
+        XrayBuildPolicy(enabled: false, include_tail_exit: true, balanced: false)
 
     static fn on() -> XrayBuildPolicy:
-        XrayBuildPolicy(enabled: true, include_tail_exit: true)
+        XrayBuildPolicy(enabled: true, include_tail_exit: true, balanced: false)
+
+    static fn balanced() -> XrayBuildPolicy:
+        XrayBuildPolicy(enabled: true, include_tail_exit: false, balanced: true)
 
 fn xray_unsupported(what: text) -> text:
     "XRAY-E-UNSUPPORTED-TARGET: --xray is not supported {what}"
@@ -86,6 +90,22 @@ fn xray_policy_resolve(enabled: bool, compile_mode_text: text, backend: text, re
         return Err(xray_unsupported("with backend '{backend}'"))
     Ok(XrayBuildPolicy.on())
 
+pub fn spy_mode_resolve_v1(spy_mode: text, compile_mode_text: text, backend: text,
+        profile: TargetBuildProfileV1, output_format: text) -> Result<XrayBuildPolicy, text>:
+    """Resolve `--spy=off|balanced|full_functions` through XRay policy."""
+    val mode = spy_mode.trim().to_lower()
+    if mode == "" or mode == "off" or mode == "none":
+        return Ok(XrayBuildPolicy.off())
+    if mode != "balanced" and mode != "selected" and mode != "full_functions" and mode != "full" and mode != "functions":
+        return Err("BUILD-MODE-E-SPY: invalid --spy '{spy_mode}' (expected off, balanced, or full_functions)")
+    match xray_policy_resolve(true, compile_mode_text, backend, profile == TargetBuildProfileV1.Release, output_format):
+        case Err(reason): Err(reason)
+        case Ok(_):
+            if mode == "balanced" or mode == "selected":
+                Ok(XrayBuildPolicy.balanced())
+            else:
+                Ok(XrayBuildPolicy.on())
+
 # The single compile-time gate for the `simple.trace/observer-v1` aspect-param
 # extension, decided once in CompileContext.create. Absent or explicit-Off is
 # admitted; a malformed request is rejected. A Dynamic request is admitted
@@ -115,6 +135,14 @@ fn xray_observer_request_admit(params: AspectParamsV1, target: text, sleds_on: b
             if not sleds_on:
                 return Err(TraceFailureV1.InstrumentationAbsent)
             if backend.trim().lower() != "llvm":
+                return Err(TraceFailureV1.UnsupportedTarget)
+            return Ok(true)
+        # Darwin arm64/x86_64 flag-guard sleds come from the LLVM translator only.
+        if route.kind == TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate:
+            if not sleds_on:
+                return Err(TraceFailureV1.InstrumentationAbsent)
+            val norm_backend = backend.trim().lower()
+            if norm_backend != "llvm" and norm_backend != "llvm-lib" and norm_backend != "llvmlib":
                 return Err(TraceFailureV1.UnsupportedTarget)
             return Ok(true)
         return Err(TraceFailureV1.UnsupportedProfile)
@@ -241,6 +269,15 @@ fn xray_function_never_instrumented(module_name: text, func: MirFunction) -> boo
             return true
     false
 
+fn _xray_balanced_skip(func: MirFunction) -> bool:
+    # Balanced Spy instruments multi-block or non-trivial functions and skips
+    # tiny single-block leaves (< 4 instructions) to cut dev sled/ring volume.
+    if func.blocks.len() > 1:
+        return false
+    if func.blocks.len() == 0:
+        return true
+    func.blocks[0].instructions.len() < 4
+
 fn xray_policy_apply(module: MirModule, policy: XrayBuildPolicy) -> MirModule:
     if not policy.enabled:
         return module
@@ -248,7 +285,8 @@ fn xray_policy_apply(module: MirModule, policy: XrayBuildPolicy) -> MirModule:
     var functions: Dict<SymbolId, MirFunction> = {}
     for symbol in module.functions.keys():
         var func = module.functions[symbol]
-        func.xray_mode = if xray_function_never_instrumented(module.name, func): XRAY_MODE_NONE else: sled_mode
+        val skip = xray_function_never_instrumented(module.name, func) or (policy.balanced and _xray_balanced_skip(func))
+        func.xray_mode = if skip: XRAY_MODE_NONE else: sled_mode
         functions[symbol] = func
     MirModule(
         module.name,
@@ -265,7 +303,7 @@ fn xray_policy_apply(module: MirModule, policy: XrayBuildPolicy) -> MirModule:
     )
 
 export XrayBuildPolicy, XRAY_MODE_NONE, XRAY_MODE_ENTRY_EXIT, XRAY_MODE_ENTRY_EXIT_TAIL
-export xray_policy_resolve, xray_policy_apply, xray_option_identity_suffix, xray_function_never_instrumented
+export xray_policy_resolve, spy_mode_resolve_v1, xray_policy_apply, xray_option_identity_suffix, xray_function_never_instrumented
 export xray_observer_request_check, xray_observer_request_admit, xray_observer_request_error, xray_observer_request_error_for_build
 export xray_trace_instrumentation_enabled, xray_sdn_trace_instrumentation
 

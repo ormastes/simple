@@ -1,0 +1,68 @@
+#!/bin/sh
+# Contract & selftest verifying per-run collector/workload nonce ordering and
+# clean-source lineage enforcement across x86_64, x86_32, arm32, and riscv64.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT"
+
+fail() {
+    echo "FAIL check-multiarch-qemu-nonce-lineage-contract: $*" >&2
+    exit 1
+}
+
+check_entry_nonce_order() {
+    arch=$1
+    entry=$2
+    workload_fn=$3
+    c_line=$(awk '/if rt_sosix_collector_nonce_echo\(\) != 1:/ { print NR; exit }' "$entry")
+    g_line=$(awk '/(serial_println\("guest-entry"\)|print "guest-entry")/ { print NR; exit }' "$entry")
+    w_line=$(awk -v fn="$workload_fn" 'index($0, fn "() != 1") { print NR; exit }' "$entry")
+    [ -n "$c_line" ] || fail "$arch missing collector nonce gate in $entry"
+    [ -n "$g_line" ] || fail "$arch missing guest-entry marker in $entry"
+    [ -n "$w_line" ] || fail "$arch missing workload nonce gate $workload_fn in $entry"
+    [ "$c_line" -lt "$g_line" ] || fail "$arch collector nonce must precede guest-entry in $entry"
+    [ "$g_line" -lt "$w_line" ] || fail "$arch workload nonce must follow guest-entry in $entry"
+}
+
+check_entry_nonce_order x86_64 examples/09_embedded/simple_os/arch/x86_64/fs_exec_entry.spl rt_qemu_nonce_echo
+check_entry_nonce_order x86_32 examples/09_embedded/simple_os/arch/x86_32/initrd_fs_exec_probe_entry.spl rt_qemu_nonce_echo
+check_entry_nonce_order arm32 examples/09_embedded/simple_os/arch/arm32/fs_exec_entry.spl rt_arm32_qemu_nonce_echo
+check_entry_nonce_order riscv64 examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl rt_qemu_nonce_echo
+check_entry_nonce_order riscv32 examples/09_embedded/simple_os/arch/riscv32/smoke_entry.spl rt_qemu_nonce_echo
+
+sh scripts/check/check-x86-64-qemu-nonce-slot.shs >/dev/null || fail "check-x86-64-qemu-nonce-slot failed"
+sh scripts/check/check-x86-64-collector-nonce.shs >/dev/null || fail "check-x86-64-collector-nonce failed"
+sh scripts/check/check-sosix-collector-nonce-readers.shs --self-test >/dev/null || fail "check-sosix-collector-nonce-readers failed"
+sh scripts/check/check-arm32-qemu-real-exec-markers.shs >/dev/null || fail "check-arm32-qemu-real-exec-markers failed"
+sh scripts/check/check-arm32-user-lifecycle-contract.shs >/dev/null || fail "check-arm32-user-lifecycle-contract failed"
+
+# Negative clean-source & nonce validation selftest for sosix_qemu_validate_lineage.
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/multiarch-lineage-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+. "$ROOT/scripts/check/lib/sosix-qemu-lineage.shs"
+
+printf 'nonce=multiarch-nonce-123456\n' > "$tmp/transcript.log"
+t_hash=$(host_sha256_file "$tmp/transcript.log" || :)
+cat > "$tmp/clean.env" <<EOF
+source_identity=git:0123456789abcdef0123456789abcdef01234567:tree:0123456789abcdef0123456789abcdef01234567:clean
+run_nonce=multiarch-nonce-123456
+transcript_identity=sha256:${t_hash}
+artifact_count=1
+artifact_1_path=transcript.log
+EOF
+sosix_qemu_validate_lineage "$tmp/clean.env" "$tmp" || fail "clean lineage fixture rejected"
+
+sed 's/:clean$/:dirty/' "$tmp/clean.env" > "$tmp/dirty.env"
+if sosix_qemu_validate_lineage "$tmp/dirty.env" "$tmp" 2>/dev/null; then
+    fail "dirty source_identity was accepted"
+fi
+
+sed 's/run_nonce=.*/run_nonce=short/' "$tmp/clean.env" > "$tmp/short_nonce.env"
+if sosix_qemu_validate_lineage "$tmp/short_nonce.env" "$tmp" 2>/dev/null; then
+    fail "short/weak run_nonce was accepted"
+fi
+
+echo "PASS check-multiarch-qemu-nonce-lineage-contract"

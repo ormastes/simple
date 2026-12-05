@@ -1,0 +1,140 @@
+# @cover src/lib/nogc_sync_mut/enterprise_project/project.spl 80%
+"""
+# Enterprise Project Vertical — projects, tasks, and billable time over the durable store
+"""
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_store.records.{outbox_pending, audit_verify_chain}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, Money,
+    reason_allowed
+}
+use std.nogc_sync_mut.enterprise_project.project.{
+    ProjectSummary, proj_setup, proj_role_allows,
+    proj_create, proj_task_add, proj_task_transition, proj_log_time,
+    proj_status, proj_task_status, proj_logged_hours, proj_cost_cents, proj_summary
+}
+
+fn usd(amount_cents: i64) -> Money:
+    Money(amount_cents: amount_cents, currency: "USD")
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/project_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn tenant_b() -> TenantContext:
+    TenantContext(tenant_id: "tenant-b", name: "Beta Retail")
+
+fn pm_a() -> ActorContext:
+    ActorContext(actor_id: "pm-1", role: "project")
+
+fn viewer_a() -> ActorContext:
+    ActorContext(actor_id: "viewer-1", role: "viewer")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    proj_setup(store)
+    store
+
+describe "enterprise project vertical — end-to-end flow":
+    it "creates a project, adds and completes a task, logs time, and computes budget summary":
+        val store = fresh_store("e2e")
+        val t = tenant_a()
+        val pm = pm_a()
+        val s = session_for(pm, t)
+
+        val c = proj_create(store, s, t, pm, envelope("p-1", "proj.create"), "proj-1", "ERP Rollout", usd(100000))
+        expect(c.reason).to_equal("accepted")
+        expect(reason_allowed(c.reason)).to_be(true)
+        expect(proj_status(store, "tenant-a", "proj-1")).to_equal("active")
+
+        val ta = proj_task_add(store, s, t, pm, envelope("t-1", "proj.task.add"), "task-1", "proj-1", "Migrate GL", 10)
+        expect(ta.reason).to_equal("accepted")
+        expect(proj_task_status(store, "tenant-a", "task-1")).to_equal("todo")
+
+        expect(proj_task_transition(store, s, t, pm, envelope("tt-1", "proj.task.transition"), "task-1", "in_progress").reason).to_equal("accepted")
+        expect(proj_task_status(store, "tenant-a", "task-1")).to_equal("in_progress")
+
+        val lt1 = proj_log_time(store, s, t, pm, envelope("lt-1", "proj.time.log"), "te-1", "proj-1", "task-1", 4, 15000)
+        expect(lt1.reason).to_equal("accepted")
+        expect(proj_logged_hours(store, "tenant-a", "proj-1")).to_equal(4)
+        expect(proj_cost_cents(store, "tenant-a", "proj-1")).to_equal(60000)
+
+        expect(proj_task_transition(store, s, t, pm, envelope("tt-2", "proj.task.transition"), "task-1", "done").reason).to_equal("accepted")
+        expect(proj_task_status(store, "tenant-a", "task-1")).to_equal("done")
+
+        val sum = proj_summary(store, "tenant-a", "proj-1")
+        expect(sum.budget_cents).to_equal(100000)
+        expect(sum.cost_cents).to_equal(60000)
+        expect(sum.remaining_cents).to_equal(40000)
+        expect(sum.logged_hours).to_equal(4)
+        expect(sum.over_budget).to_be(false)
+        expect(sum.currency).to_equal("USD")
+        expect(audit_verify_chain(store, "tenant-a")).to_be(true)
+        store_close(store)
+
+describe "enterprise project vertical — guarded gates and invariants":
+    it "denies unauthorized roles with forbidden":
+        val store = fresh_store("rbac")
+        val t = tenant_a()
+        val v = viewer_a()
+        val s = session_for(v, t)
+        val res = proj_create(store, s, t, v, envelope("p-r", "proj.create"), "proj-1", "Rollout", usd(10000))
+        expect(res.ok).to_be(false)
+        expect(res.reason).to_equal("forbidden")
+        expect(reason_allowed(res.reason)).to_be(true)
+        store_close(store)
+
+    it "denies invalid task transitions with invalid-transition":
+        val store = fresh_store("trans")
+        val t = tenant_a()
+        val pm = pm_a()
+        val s = session_for(pm, t)
+        proj_create(store, s, t, pm, envelope("p-t", "proj.create"), "proj-1", "Rollout", usd(10000))
+        proj_task_add(store, s, t, pm, envelope("t-t", "proj.task.add"), "task-1", "proj-1", "Setup", 5)
+        val bad = proj_task_transition(store, s, t, pm, envelope("tt-bad", "proj.task.transition"), "task-1", "done")
+        expect(bad.ok).to_be(false)
+        expect(bad.reason).to_equal("invalid-transition")
+        expect(reason_allowed(bad.reason)).to_be(true)
+        store_close(store)
+
+    it "replays commands idempotently with duplicate-key and a single effect":
+        val store = fresh_store("idem")
+        val t = tenant_a()
+        val pm = pm_a()
+        val s = session_for(pm, t)
+        proj_create(store, s, t, pm, envelope("p-i", "proj.create"), "proj-1", "Rollout", usd(50000))
+        proj_task_add(store, s, t, pm, envelope("t-i", "proj.task.add"), "task-1", "proj-1", "Setup", 5)
+        expect(proj_task_transition(store, s, t, pm, envelope("tt-i", "proj.task.transition"), "task-1", "in_progress").reason).to_equal("accepted")
+        val outbox_before = outbox_pending(store, "tenant-a").len()
+        val replay = proj_task_transition(store, s, t, pm, envelope("tt-i", "proj.task.transition"), "task-1", "in_progress")
+        expect(replay.reason).to_equal("duplicate-key")
+        expect(outbox_pending(store, "tenant-a").len()).to_equal(outbox_before)
+        store_close(store)
+
+    it "rejects cross-tenant sessions with invalid-session":
+        val store = fresh_store("tenant")
+        val ta = tenant_a()
+        val tb = tenant_b()
+        val pm = pm_a()
+        val sa = session_for(pm, ta)
+        val sb = session_for(pm, tb)
+        proj_create(store, sa, ta, pm, envelope("p-ta", "proj.create"), "proj-1", "Rollout", usd(50000))
+        val bad = proj_task_add(store, sb, ta, pm, envelope("t-tb", "proj.task.add"), "task-x", "proj-1", "Intrude", 1)
+        expect(bad.ok).to_be(false)
+        expect(bad.reason).to_equal("invalid-session")
+        expect(proj_status(store, "tenant-b", "proj-1")).to_equal("")
+        store_close(store)

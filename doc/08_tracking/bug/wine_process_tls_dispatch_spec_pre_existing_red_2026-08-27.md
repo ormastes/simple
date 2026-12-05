@@ -53,3 +53,7 @@ record. The spec runs green: `declared>=2 executed=2 passed=2 failed=0`, both
 scenarios including "should require PEB/TEB VM byte-write readback before TLS
 callback dispatch record". Unblock condition met; no in-lane change.
 
+
+
+## Addendum 2026-11-28 — lane p3-we
+Re-verified (seed simple-local-20261127l.exe): test/03_system/app/simpleos/feature/simpleos_wine_process_tls_dispatch_spec.spl executed=2 passed=2 failed=0. Closed.

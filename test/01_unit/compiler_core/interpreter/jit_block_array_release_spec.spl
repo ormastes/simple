@@ -12,6 +12,12 @@
 # at least 1,000 frees. Negative examples: 1,000 iterations still leak at least
 # 1,000 arrays (the release did not fire) and compute the same value as before.
 #
+# Slice S2 (jit_block_array_release_s2_spec.spl) releases two shapes that were
+# negative examples here: a local passed to a callee that only borrows it, and
+# a block with `break` after the declaration. Those rows moved to that spec.
+# Todo 878 releases a `var` overwritten only by fresh literals (`a = [i, 2]`);
+# that row moved to jit_block_array_release_overwrite_spec.spl.
+#
 # @jit_spec_entry
 # The heap counters only observe runtime heap objects, i.e. the JIT lane.
 
@@ -35,9 +41,6 @@ fn live_arrays() -> i64:
 
 fn ident(x: [i64]) -> [i64]:
     x
-
-fn take_len(x: [i64]) -> i64:
-    x.len()
 
 fn mut_index(x: [i64]) -> i64:
     x[0] = 9
@@ -306,15 +309,6 @@ fn n_A20_some() -> i64:
         i = i + 1
     acc
 
-fn n_call_arg() -> i64:
-    var i = 0
-    var acc = 0
-    while i < 1000:
-        val a = [i, 1, 2]
-        acc = acc + take_len(a)
-        i = i + 1
-    acc
-
 fn n_tail_expr() -> i64:
     var i = 0
     var acc = 0
@@ -351,27 +345,6 @@ fn n_move_source() -> i64:
         var o = s
         o.push(1)
         acc = acc + o.len()
-        i = i + 1
-    acc
-
-fn n_reassign() -> i64:
-    var i = 0
-    var acc = 0
-    while i < 1000:
-        var a = [i]
-        a = [i, 2]
-        acc = acc + a[0]
-        i = i + 1
-    acc
-
-fn n_break() -> i64:
-    var i = 0
-    var acc = 0
-    while i < 1000:
-        val a = [i, 1]
-        if i == 5000:
-            break
-        acc = acc + a[0]
         i = i + 1
     acc
 
@@ -422,6 +395,88 @@ fn n_slice() -> i64:
         acc = acc + s[0]
         i = i + 1
     acc
+
+# ---- todo 878: type-annotated locals ------------------------------------------
+# A `[T]` annotation registers its own TypeId, distinct from the literal's, so
+# the exact-type admission never released `val a: [T] = ...`.
+
+fn ann_take_len(x: [i64]) -> i64:
+    x.len()
+
+fn p_ann_literal() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a: [i64] = [i, i]
+        acc = acc + a[0]
+        i = i + 1
+    acc
+
+fn p_ann_empty() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a: [i64] = []
+        acc = acc + a.len() + 1
+        i = i + 1
+    acc
+
+fn p_ann_repeat_u32() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a: [u32] = [0u32; 46]
+        acc = acc + a.len()
+        i = i + 1
+    acc
+
+fn p_ann_lent(i0: i64) -> i64:
+    var i = i0
+    var acc = 0
+    while i < 1000:
+        val a: [i64] = [i, i]
+        acc = acc + ann_take_len(a)
+        i = i + 1
+    acc
+
+fn p_ann_copy_then_store(src: [i64]) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var c: [i64] = src
+        c[0] = i
+        acc = acc + c[0] + src[0]
+        i = i + 1
+    acc
+
+fn n_ann_returned() -> i64:
+    var keep: [[i64]] = []
+    var i = 0
+    while i < 1000:
+        val a: [i64] = [i, 9]
+        keep.push(ident(a))
+        i = i + 1
+    keep[999][0] + keep[0][1]
+
+fn n_ann_stored() -> i64:
+    var keep: [Holder] = []
+    var i = 0
+    while i < 1000:
+        val a: [i64] = [i, 9]
+        keep.push(Holder(xs: a, n: 1))
+        i = i + 1
+    keep[999].xs[0] + keep[0].xs[1]
+
+fn n_ann_alias() -> i64:
+    var i = 0
+    var acc = 0
+    var b: [i64] = [0]
+    while i < 1000:
+        val a: [i64] = [i, 9]
+        b = a
+        acc = acc + a[1]
+        i = i + 1
+    acc + b[0]
 
 # ---- transient scope: frees inside an open scope ------------------------------
 
@@ -627,23 +682,19 @@ describe "seed JIT does not release an array that may have a second holder":
         expect(n_A20_some()).to_equal(9000)
         expect(live_arrays() - before >= 1000).to_equal(true)
 
-    it "escape form: call arg":
-        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
-        val before = live_arrays()
-        expect(n_call_arg()).to_equal(3000)
-        expect(live_arrays() - before >= 1000).to_equal(true)
-
     it "escape form: tail expr":
-        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
-        val before = live_arrays()
+        # The callee must not release the local it returns. Since slice S3 the
+        # CALLER releases the fresh result (jit_block_array_release_s3_spec.spl),
+        # so the live count is no longer part of this row.
+        step("Verify: every returned array still reads its own value")
         expect(n_tail_expr()).to_equal(499500)
-        expect(live_arrays() - before >= 1000).to_equal(true)
 
     it "escape form: return":
-        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
-        val before = live_arrays()
+        # The callee must not release the local it returns. Since slice S3 the
+        # CALLER releases the fresh result (jit_block_array_release_s3_spec.spl),
+        # so the live count is no longer part of this row.
+        step("Verify: every returned array still reads its own value")
         expect(n_return()).to_equal(499500)
-        expect(live_arrays() - before >= 1000).to_equal(true)
 
     it "escape form: struct handover":
         step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
@@ -655,18 +706,6 @@ describe "seed JIT does not release an array that may have a second holder":
         step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
         val before = live_arrays()
         expect(n_move_source()).to_equal(3000)
-        expect(live_arrays() - before >= 1000).to_equal(true)
-
-    it "escape form: reassign":
-        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
-        val before = live_arrays()
-        expect(n_reassign()).to_equal(499500)
-        expect(live_arrays() - before >= 1000).to_equal(true)
-
-    it "escape form: break":
-        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
-        val before = live_arrays()
-        expect(n_break()).to_equal(499500)
         expect(live_arrays() - before >= 1000).to_equal(true)
 
     it "escape form: text":
@@ -705,3 +744,60 @@ describe "seed JIT release inside an open transient scope":
         val frees = rt_heap_free_count()
         expect(scope_churn_then_survivors()).to_equal(502644)
         expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+describe "seed JIT releases type-annotated scalar array locals (todo 878)":
+    it "val a: [i64] = [i, i]":
+        step("Verify: 1,000 iterations leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_ann_literal()).to_equal(499500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "val a: [i64] = []":
+        step("Verify: 1,000 iterations leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_ann_empty()).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "val a: [u32] = [0u32; 46]":
+        step("Verify: 1,000 iterations leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_ann_repeat_u32()).to_equal(46000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "annotated local lent to a borrowing callee":
+        step("Verify: 1,000 iterations leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_ann_lent(0)).to_equal(2000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "annotated copy keeps value semantics: var c: [i64] = src; c[0] = i":
+        step("Verify: the private copy is released and the source is unchanged")
+        val src = [1, 2, 3]
+        val before = live_arrays()
+        expect(p_ann_copy_then_store(src)).to_equal(500500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(src[0]).to_equal(1)
+
+    it "escape: annotated local returned through a call is not released":
+        step("Verify: every kept array still reads its own value")
+        expect(n_ann_returned()).to_equal(1008)
+
+    it "escape: annotated local stored in a struct is not released":
+        step("Verify: every stored array still reads its own value")
+        val before = live_arrays()
+        expect(n_ann_stored()).to_equal(1008)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "alias: annotated local assigned to another binding is not released":
+        step("Verify: the alias still reads the last array")
+        val before = live_arrays()
+        expect(n_ann_alias()).to_equal(9999)
+        expect(live_arrays() - before >= 1000).to_equal(true)

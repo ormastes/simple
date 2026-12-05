@@ -1,0 +1,366 @@
+# @jit_spec_entry
+# @req REQ-PERF-INTERP-JIT-001
+# @tag: unit, compiler, interpreter, execir, regression
+# @manual_section: HIR Interpreter and ExecIR Hotpath Regression Contract
+"""
+## Purpose and audience
+Purpose: Regression contract for HIR interpreter and ExecIR hotpath optimizations:
+1. Trace-off vs trace-on (`SIMPLE_INTERP_TRACE=1`) evaluation parity and guarded `itrace`.
+2. O(1) `try_construct_struct` for structs (value semantics) and classes (reference semantics), plus missing-type error handling.
+3. `Environment` nested scope shadowing (including `Value.Nil` shadowing), `define`, `assign`, `truncate_scopes`, and globals.
+4. `ExecIR` vs `MirInterpreter` differential parity, div/mod-by-zero parity, and collision-free `_execir_key` fingerprinting.
+Audience: compiler, interpreter, and runtime maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_set_process, file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{
+    InterpreterBackendImpl,
+    interp_trace_enabled,
+    interp_refresh_trace_cache
+}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn reg_lower_module(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn reg_mir_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn reg_mir_fn_entry(name: text, locals: [MirLocal], blocks: [MirBlock], entry_id: i64) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(-1),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId.new(entry_id),
+        span: nil,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn reg_mir_fn(name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    reg_mir_fn_entry(name, locals, blocks, 0)
+
+fn reg_mir_inst(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: nil)
+
+fn reg_mir_blk(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: nil, instructions: insts, terminator: term)
+
+fn reg_mir_lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn reg_sum_loop_fn(n: i64) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var), reg_mir_local(1, LocalKind.Var), reg_mir_local(2, LocalKind.Temp)]
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(0), MirConstValue.Int(0), MirType.i64())),
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(1), MirConstValue.Int(0), MirType.i64()))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b1 = reg_mir_blk(1, [
+        reg_mir_inst(MirInstKind.BinOp(reg_mir_lid(2), MirBinOp.Lt, mir_operand_copy(reg_mir_lid(0)), mir_operand_const_int(n)))
+    ], MirTerminator.If(mir_operand_copy(reg_mir_lid(2)), BlockId.new(2), BlockId.new(3)))
+    val b2 = reg_mir_blk(2, [
+        reg_mir_inst(MirInstKind.BinOp(reg_mir_lid(1), MirBinOp.Add, mir_operand_copy(reg_mir_lid(1)), mir_operand_copy(reg_mir_lid(0)))),
+        reg_mir_inst(MirInstKind.BinOp(reg_mir_lid(0), MirBinOp.Add, mir_operand_copy(reg_mir_lid(0)), mir_operand_const_int(1)))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b3 = reg_mir_blk(3, [], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(1)))))
+    reg_mir_fn("sum_loop", locals, [b0, b1, b2, b3])
+
+fn reg_twin_const_fn(k: i64) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(0), MirConstValue.Int(k), MirType.i64()))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    reg_mir_fn("twin", locals, [b0])
+
+fn reg_middle_entry_fn(k: i64) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val b0 = reg_mir_blk(0, [], MirTerminator.Ret(Some(mir_operand_const_int(-1))))
+    val b1 = reg_mir_blk(1, [
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(0), MirConstValue.Int(k), MirType.i64()))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    val b2 = reg_mir_blk(2, [], MirTerminator.Ret(Some(mir_operand_const_int(-2))))
+    reg_mir_fn_entry("middle_entry", locals, [b0, b1, b2], 1)
+
+fn reg_transfer_fn(use_move: bool) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var), reg_mir_local(1, LocalKind.Var)]
+    val xfer = if use_move:
+        reg_mir_inst(MirInstKind.Move(reg_mir_lid(1), reg_mir_lid(0)))
+    else:
+        reg_mir_inst(MirInstKind.Copy(reg_mir_lid(1), reg_mir_lid(0)))
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(0), MirConstValue.Int(19), MirType.i64())),
+        xfer
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(1)))))
+    reg_mir_fn("xfer", locals, [b0])
+
+fn reg_bool_fn(v: bool) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.Const(reg_mir_lid(0), MirConstValue.Bool(v), MirType.i64()))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    reg_mir_fn("bool_fn", locals, [b0])
+
+fn reg_div_zero_fn() -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.BinOp(reg_mir_lid(0), MirBinOp.Div, mir_operand_const_int(10), mir_operand_const_int(0)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    reg_mir_fn("dz", locals, [b0])
+
+fn reg_mod_zero_fn() -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.BinOp(reg_mir_lid(0), MirBinOp.Rem, mir_operand_const_int(10), mir_operand_const_int(0)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    reg_mir_fn("mz", locals, [b0])
+
+fn reg_origin_call_fn(origin: MirCallOrigin) -> MirFunction:
+    val locals = [reg_mir_local(0, LocalKind.Var)]
+    val target = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_len"), MirType.i64()), call_origin: origin)
+    val b0 = reg_mir_blk(0, [
+        reg_mir_inst(MirInstKind.Call(Some(reg_mir_lid(0)), target, [mir_operand_const_int(0)]))
+    ], MirTerminator.Ret(Some(mir_operand_copy(reg_mir_lid(0)))))
+    reg_mir_fn("origin_caller", locals, [b0])
+
+describe "HIR Interpreter and ExecIR hotpath regressions":
+    it "preserves identical results with SIMPLE_INTERP_TRACE off vs on and guards hot itrace":
+        step("Verify trace-off vs trace-on evaluation parity and guarded itrace call sites")
+        val src = (
+            "struct Pair:\n    a: i64\n    b: i64\n\n" +
+            "fn add_mul(x: i64, y: i64) -> i64:\n    (x + y) * 3 - 2\n\n" +
+            "fn main() -> i64:\n    val p = Pair(a: 4, b: 5)\n    add_mul(p.a, p.b)\n"
+        )
+        val hir = reg_lower_module(src, "reg_trace.spl", "reg_trace")
+        val backend = InterpreterBackendImpl.new()
+
+        env_set_process("SIMPLE_INTERP_TRACE", "0")
+        interp_refresh_trace_cache()
+        expect(interp_trace_enabled()).to_equal(false)
+        var off_val: i64 = -1
+        match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.Int(v))): off_val = v
+            case _: expect(false).to_equal(true)
+
+        env_set_process("SIMPLE_INTERP_TRACE", "1")
+        interp_refresh_trace_cache()
+        expect(interp_trace_enabled()).to_equal(true)
+        var on_val: i64 = -2
+        match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.Int(v))): on_val = v
+            case _: expect(false).to_equal(true)
+
+        # Restore trace off so subsequent tests stay quiet.
+        env_set_process("SIMPLE_INTERP_TRACE", "0")
+        interp_refresh_trace_cache()
+        expect(off_val).to_equal(25)  # oracle: (4 + 5) * 3 - 2 == 25
+        expect(on_val).to_equal(off_val)
+
+        val binop_src = file_read("src/compiler/70.backend/backend/interpreter_binop.spl")
+        expect(binop_src).to_contain("if interp_trace_enabled():\n            itrace(\"[EBO] op non-nil path disc=")
+        expect(binop_src).to_contain("if interp_trace_enabled():\n                            itrace(\"[EBO] Add left=Int {{l}}\")")
+
+    it "constructs structs and classes in O(1) and errors cleanly on missing types":
+        step("Verify try_construct_struct for structs, classes, positional/named fields, and missing types")
+        val src = (
+            "struct RegPt:\n    x: i64\n    y: i64\n\n" +
+            "class RegBox:\n    val_a: i64\n    val_b: i64\n\n" +
+            "fn main() -> i64:\n" +
+            "    val p = RegPt(x: 10, y: 20)\n" +
+            "    var b1 = RegBox(100, 200)\n" +
+            "    var b2 = b1\n" +
+            "    b2.val_a = 333\n" +
+            "    p.x + p.y + b1.val_a + b1.val_b\n"
+        )
+        val hir = reg_lower_module(src, "reg_struct_class.spl", "reg_struct_class")
+        val backend = InterpreterBackendImpl.new()
+        var total_val: i64 = -1
+        var run_err: text = ""
+        match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.Int(v))): total_val = v
+            case Ok(other): run_err = "unexpected ok variant"
+            case Err(e): run_err = "err: {e.message}"
+        expect(run_err).to_equal("")
+        # p.x + p.y + b1.val_a (shared class mutation) + b1.val_b = 10 + 20 + 333 + 200 = 563
+        expect(total_val).to_equal(563)  # oracle: 563 proves struct value + class ref semantics
+
+        val env = Environment.new()
+        val ctx = backend.module_context(hir, EvalContext(env: env, module: hir, backend: backend))
+        val dummy = HirExpr(
+            kind: HirExprKind.IntLit(0, nil),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+            span: Span.empty()
+        )
+        val pos_args = [
+            HirCallArg(has_name: false, name: "", value: dummy, span: Span.empty()),
+            HirCallArg(has_name: false, name: "", value: dummy, span: Span.empty())
+        ]
+        val named_args = [
+            HirCallArg(has_name: true, name: "y", value: dummy, span: Span.empty()),
+            HirCallArg(has_name: true, name: "x", value: dummy, span: Span.empty())
+        ]
+        val pt_pos = backend.try_construct_struct("RegPt", pos_args, [Value.Int(3), Value.Int(7)], ctx)
+        expect(pt_pos.is_some()).to_equal(true)
+        match pt_pos.unwrap():
+            case Value.Struct(sname, sfields):
+                expect(sname).to_equal("RegPt")
+                match sfields["x"]:
+                    case Value.Int(vx): expect(vx).to_equal(3)
+                    case _: expect(false).to_equal(true)
+                match sfields["y"]:
+                    case Value.Int(vy): expect(vy).to_equal(7)
+                    case _: expect(false).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+        val pt_named = backend.try_construct_struct("RegPt", named_args, [Value.Int(9), Value.Int(4)], ctx)
+        expect(pt_named.is_some()).to_equal(true)
+        match pt_named.unwrap():
+            case Value.Struct(_, sfields2):
+                match sfields2["x"]:
+                    case Value.Int(vx): expect(vx).to_equal(4)
+                    case _: expect(false).to_equal(true)
+                match sfields2["y"]:
+                    case Value.Int(vy): expect(vy).to_equal(9)
+                    case _: expect(false).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+        val missing_res = backend.try_construct_struct("NoSuchStruct", pos_args, [Value.Int(1), Value.Int(2)], ctx)
+        expect(missing_res.is_none()).to_equal(true)
+
+        val missing_callee = HirExpr(
+            kind: HirExprKind.NamedVar(SymbolId.new(-1), "NoSuchStruct"),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+            span: Span.empty()
+        )
+        val missing_call = HirExpr(
+            kind: HirExprKind.Call(missing_callee, pos_args, []),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+            span: Span.empty()
+        )
+        var missing_msg = ""
+        match backend.eval_expr(missing_call, ctx):
+            case Err(err):
+                missing_msg = err.message
+            case Ok(_):
+                missing_msg = "unexpected_ok"
+        expect(missing_msg).to_equal("function 'NoSuchStruct' not found")
+
+    it "supports Environment nested scope shadowing, nil shadowing, define, assign, and truncate_scopes":
+        step("Verify Environment scoping, Value.Nil shadowing, assign, globals, and truncate_scopes")
+        var env = Environment.new()
+        env.define_global("g", Value.Int(99))
+        env.define("x", Value.Int(10))
+        env.define("y", Value.Int(20))
+        expect(env.scope_depth()).to_equal(1)
+
+        env.push_scope()
+        expect(env.scope_depth()).to_equal(2)
+        # Shadow x with Value.Nil — lookup must return Some(Value.Nil), not fall through to 10!
+        env.define("x", Value.Nil)
+        val x_inner = env.lookup("x")
+        expect(x_inner.is_some()).to_equal(true)
+        match x_inner.unwrap():
+            case Value.Nil: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+        # assign("y", 25) updates outer scope's y; assign("g", 101) updates global
+        expect(env.assign("y", Value.Int(25))).to_equal(true)
+        expect(env.assign("g", Value.Int(101))).to_equal(true)
+        expect(env.assign("missing", Value.Int(1))).to_equal(false)
+
+        env.push_scope()
+        env.push_scope()
+        expect(env.scope_depth()).to_equal(4)
+        env.define("deep", Value.Int(777))
+        env.truncate_scopes(1)
+        expect(env.scope_depth()).to_equal(1)
+        expect(env.lookup("deep").is_none()).to_equal(true)
+
+        match env.lookup("x").unwrap():
+            case Value.Int(vx): expect(vx).to_equal(10)  # oracle: outer x=10 preserved
+            case _: expect(false).to_equal(true)
+        match env.lookup("y").unwrap():
+            case Value.Int(vy): expect(vy).to_equal(25)  # oracle: outer y=25 updated
+            case _: expect(false).to_equal(true)
+        match env.lookup("g").unwrap():
+            case Value.Int(vg): expect(vg).to_equal(101)  # oracle: global g=101 updated
+            case _: expect(false).to_equal(true)
+
+    it "maintains ExecIR vs MirInterpreter differential parity, div/mod-by-zero, and collision-free memo keys":
+        step("Verify ExecIR vs MirInterpreter parity on loops, div/mod zero, and same-name variants")
+        rt_env_set("SIMPLE_EXECIR", "1")
+        var on = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "0")
+        var off = MirInterpreter.create()
+        rt_env_set("SIMPLE_EXECIR", "1")
+
+        val loop_fn = reg_sum_loop_fn(50)
+        val loop_on = on.execute_function(loop_fn)
+        val loop_off = off.execute_function(loop_fn)
+        expect(loop_on[0] ?? -1).to_equal(1225)
+        expect(loop_off[0] ?? -1).to_equal(1225)
+        expect(loop_on[1].is_none()).to_equal(true)
+        expect(loop_off[1].is_none()).to_equal(true)
+
+        val dz_on = on.execute_function(reg_div_zero_fn())
+        val dz_off = off.execute_function(reg_div_zero_fn())
+        expect(dz_on[0].is_none()).to_equal(true)
+        expect(dz_off[0].is_none()).to_equal(true)
+        expect(dz_on[1].unwrap().message()).to_equal(dz_off[1].unwrap().message())
+        expect(dz_on[1].unwrap().message()).to_equal("Division by zero: Integer division")
+
+        val mz_on = on.execute_function(reg_mod_zero_fn())
+        val mz_off = off.execute_function(reg_mod_zero_fn())
+        expect(mz_on[1].unwrap().message()).to_equal(mz_off[1].unwrap().message())
+        expect(mz_on[1].unwrap().message()).to_equal("Division by zero: Integer modulo")
+
+        # Twin same-name functions, middle entry, Copy vs Move, Bool false vs true, Source vs Runtime call origin
+        expect(on.execute_function(reg_twin_const_fn(11))[0] ?? -1).to_equal(11)
+        expect(on.execute_function(reg_twin_const_fn(22))[0] ?? -1).to_equal(22)
+        expect(on.execute_function(reg_middle_entry_fn(31))[0] ?? -1).to_equal(31)
+        expect(on.execute_function(reg_middle_entry_fn(47))[0] ?? -1).to_equal(47)
+        expect(on.execute_function(reg_transfer_fn(false))[0] ?? -1).to_equal(19)
+        expect(on.execute_function(reg_transfer_fn(true))[0] ?? -1).to_equal(19)
+        expect(on.execute_function(reg_bool_fn(false))[0] ?? -1).to_equal(0)
+        expect(on.execute_function(reg_bool_fn(true))[0] ?? -1).to_equal(1)
+
+        on.set_function_table({"rt_array_len": reg_twin_const_fn(73)})
+        val src_res = on.execute_function(reg_origin_call_fn(MirCallOrigin.Source))
+        val foreign_res = on.execute_function(reg_origin_call_fn(MirCallOrigin.Foreign))
+        expect(src_res[0] ?? -1).to_equal(73)
+        expect(src_res[1].is_none()).to_equal(true)
+        expect(foreign_res[0].is_none()).to_equal(true)
+        expect(foreign_res[1].is_some()).to_equal(true)
+        expect(foreign_res[1].unwrap().message()).to_contain("E-INTERP-CALL-Foreign")

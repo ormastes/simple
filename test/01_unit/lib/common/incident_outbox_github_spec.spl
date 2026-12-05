@@ -1,0 +1,326 @@
+"""
+# Incident Outbox, GitHub Adapter, and Bug Token Pure Helpers Specification
+
+**Requirements:** REPORT-03, REPORT-04 (crash-tolerant offline outbox, deterministic backoff, fail-closed SDN codec, disabled-by-default GitHub adapter, zero-array BugTokenReading addition)
+"""
+
+# @feature incident_outbox_github
+# tag: unit
+
+use std.spec.*
+use std.common.database.bug_tokens.{
+    BugTokenCount, BugTokenReading,
+    bug_token_add_reading_v1, bug_token_total_four_v1
+}
+use std.common.incident.model_v1.{
+    FingerprintV1, IncidentComponentV1, IncidentSeverity, OccurrenceIdV1
+}
+use std.common.incident.outbox_v1.{
+    OUTBOX_MAX_ENTRY_BYTES_V1, OUTBOX_MAX_TEXT_FIELD_BYTES_V1,
+    IdempotencyKeyV1, OutboxAttemptCountV1, OutboxBackoffPolicyV1,
+    OutboxDelayMsV1, OutboxEntryIdV1, OutboxJitterPctV1,
+    OutboxMaxRetriesV1, OutboxReconcileDecisionV1, OutboxStatusV1,
+    OutboxTimestampUsV1,
+    default_outbox_backoff_policy_v1, outbox_decide_v1,
+    outbox_decode_sdn_v1, outbox_encode_sdn_v1,
+    outbox_mark_acked_v1, outbox_mark_in_flight_v1,
+    outbox_mark_retryable_failure_v1, outbox_mark_uncertain_v1,
+    outbox_new_pending_v1, outbox_next_delay_ms_v1,
+    outbox_status_parse, outbox_status_to_text
+}
+use std.common.incident.github_adapter_v1.{
+    GitHubIssueNumberV1, GitHubIssueRefV1, GitHubOutboxUncertaintyV1,
+    GitHubPolicyV1, GitHubPublicationInputV1, GitHubPublishModeV1, GitHubReconcileActionV1,
+    GitHubRepoSlugV1, GitHubTargetStateV1,
+    github_default_policy_v1, github_idempotency_key_v1,
+    github_plan_publication_v1, github_target_state_parse,
+    github_target_state_to_text
+}
+
+fn _make_input(target_state: GitHubTargetStateV1, regression_test_id: text) -> GitHubPublicationInputV1:
+    GitHubPublicationInputV1(
+        bug_id: "bug_exec_42",
+        fingerprint: FingerprintV1(value: "fp-v1:0123456789abcdef01234567"),
+        title: "Timeout with token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        summary: "DB_PASSWORD=hunter2 caused stall in dispatch",
+        component: IncidentComponentV1(value: "compiler.execir"),
+        severity: IncidentSeverity.High,
+        target_state: target_state,
+        regression_test_id: regression_test_id,
+        normalized_frames: ["frame_0 DB_PASSWORD=secretpass", "frame_1"],
+        evidence_lines: ["Authorization: Bearer supersecretvalue123"],
+        existing_issue: None,
+        outbox_uncertainty: GitHubOutboxUncertaintyV1.Clear,
+        outbox_status: None,
+        reconcile_note: ""
+    )
+
+describe "BugTokenReading pure four-reading helpers":
+    it "adds four known readings without array allocation and propagates Unavailable":
+        # @req REPORT-03
+        step("Sum four known BugTokenReading counts")
+        val r_in = BugTokenReading.Count(BugTokenCount(value: 100))
+        val r_out = BugTokenReading.Count(BugTokenCount(value: 50))
+        val r_cr = BugTokenReading.Count(BugTokenCount(value: 25))
+        val r_cc = BugTokenReading.Count(BugTokenCount(value: 5))
+        match bug_token_total_four_v1(r_in, r_out, r_cr, r_cc).unwrap():
+            case BugTokenReading.Count(c):
+                expect(c.value).to_equal(180)
+            case BugTokenReading.Unavailable:
+                expect("unavailable").to_equal("count")
+
+        step("Propagate Unavailable when any reading is Unavailable")
+        match bug_token_total_four_v1(r_in, BugTokenReading.Unavailable, r_cr, r_cc).unwrap():
+            case BugTokenReading.Unavailable:
+                expect("unavailable").to_equal("unavailable")
+            case BugTokenReading.Count(_):
+                expect("count").to_equal("unavailable")
+
+        step("Reject i64 overflow and negative counts")
+        val max_r = BugTokenReading.Count(BugTokenCount(value: 9223372036854775807))
+        val one_r = BugTokenReading.Count(BugTokenCount(value: 1))
+        expect(bug_token_add_reading_v1(max_r, one_r).is_err()).to_equal(true)
+        val neg_r = BugTokenReading.Count(BugTokenCount(value: -1))
+        expect(bug_token_add_reading_v1(one_r, neg_r).is_err()).to_equal(true)
+
+describe "outbox_v1 backoff, reconciliation, and bounded SDN codec":
+    it "computes deterministic exponential backoff with FNV-1a jitter bounded by max_delay_ms":
+        # @req REPORT-03
+        step("Verify default policy and deterministic backoff bounds")
+        val policy = default_outbox_backoff_policy_v1()
+        expect(policy.base_delay_ms.value).to_equal(1000)
+        expect(policy.max_delay_ms.value).to_equal(300000)
+        expect(policy.max_retries.value).to_equal(5)
+        expect(policy.jitter_pct.value).to_equal(25)
+
+        val key_a = IdempotencyKeyV1(value: "gh:org/repo:bug-1")
+        val key_b = IdempotencyKeyV1(value: "gh:org/repo:bug-2")
+        val d0_a1 = outbox_next_delay_ms_v1(policy, OutboxAttemptCountV1(value: 0), key_a)
+        val d0_a2 = outbox_next_delay_ms_v1(policy, OutboxAttemptCountV1(value: 0), key_a)
+        expect(d0_a1.value).to_equal(d0_a2.value)
+        expect(d0_a1.value >= 1000 and d0_a1.value <= 1250).to_equal(true)
+
+        val d2_b = outbox_next_delay_ms_v1(policy, OutboxAttemptCountV1(value: 2), key_b)
+        expect(d2_b.value >= 4000 and d2_b.value <= 5000).to_equal(true)
+
+        val d_cap = outbox_next_delay_ms_v1(policy, OutboxAttemptCountV1(value: 20), key_a)
+        expect(d_cap.value <= 300000).to_equal(true)
+        expect(d_cap.value).to_equal(300000)
+
+    it "enforces InFlightUncertain manual reconcile, backoff, exhaustion, and ack transitions":
+        # @req REPORT-03
+        step("Create pending entry and check ReadyToSend")
+        val policy = default_outbox_backoff_policy_v1()
+        val entry0 = outbox_new_pending_v1(
+            OutboxEntryIdV1(value: "obx-1"),
+            IdempotencyKeyV1(value: "gh:org/repo:bug-1"),
+            OccurrenceIdV1(value: "occ-1"),
+            "github:org/repo",
+            "incident_v1 |a|\n    \"x\"",
+            OutboxTimestampUsV1(value: 1000),
+            OutboxMaxRetriesV1(value: 2)
+        ).unwrap()
+        expect(outbox_decide_v1(entry0, OutboxTimestampUsV1(value: 1000)) == OutboxReconcileDecisionV1.ReadyToSend).to_equal(true)
+
+        step("InFlightUncertain always requires manual reconcile and blocks double send")
+        val inflight = outbox_mark_in_flight_v1(entry0, OutboxTimestampUsV1(value: 2000)).unwrap()
+        expect(inflight.status == OutboxStatusV1.InFlightUncertain).to_equal(true)
+        expect(inflight.attempts.value).to_equal(1)
+        expect(outbox_decide_v1(inflight, OutboxTimestampUsV1(value: 999999999)) == OutboxReconcileDecisionV1.RequiresManualReconcile).to_equal(true)
+        expect(outbox_mark_in_flight_v1(inflight, OutboxTimestampUsV1(value: 3000)).is_err()).to_equal(true)
+
+        step("Retryable failure moves back to Pending with WaitBackoff, masking secrets in reason")
+        val retry1 = outbox_mark_retryable_failure_v1(
+            inflight,
+            policy,
+            "503 Authorization: Bearer secret_token_123456",
+            OutboxTimestampUsV1(value: 3000)
+        ).unwrap()
+        expect(retry1.status == OutboxStatusV1.Pending).to_equal(true)
+        expect(retry1.attempts.value).to_equal(1)
+        expect(retry1.last_error.contains("secret_token_123456")).to_equal(false)
+        expect(retry1.last_error).to_contain("[REDACTED]")
+        expect(outbox_decide_v1(retry1, OutboxTimestampUsV1(value: 3001)) == OutboxReconcileDecisionV1.WaitBackoff).to_equal(true)
+        expect(outbox_decide_v1(retry1, retry1.next_attempt_at_us) == OutboxReconcileDecisionV1.ReadyToSend).to_equal(true)
+
+        step("Second failure reaches max_retries=2 and transitions to Exhausted")
+        val exhausted = outbox_mark_retryable_failure_v1(
+            retry1,
+            policy,
+            "still failing",
+            OutboxTimestampUsV1(value: 5000000)
+        ).unwrap()
+        expect(exhausted.status == OutboxStatusV1.Exhausted).to_equal(true)
+        expect(exhausted.attempts.value).to_equal(2)
+        expect(outbox_decide_v1(exhausted, OutboxTimestampUsV1(value: 9000000)) == OutboxReconcileDecisionV1.AlreadyTerminal).to_equal(true)
+        expect(outbox_mark_acked_v1(exhausted, "issue#1", OutboxTimestampUsV1(value: 9000001)).is_err()).to_equal(true)
+
+        step("Uncertain and Acked transitions")
+        val unc = outbox_mark_uncertain_v1(entry0, "socket reset DB_PASSWORD=pw", OutboxTimestampUsV1(value: 1500)).unwrap()
+        expect(unc.status == OutboxStatusV1.InFlightUncertain).to_equal(true)
+        expect(unc.last_error.contains("pw")).to_equal(false)
+        val acked = outbox_mark_acked_v1(unc, "issue#99", OutboxTimestampUsV1(value: 2500)).unwrap()
+        expect(acked.status == OutboxStatusV1.Acked).to_equal(true)
+        expect(acked.external_ref).to_equal("issue#99")
+        expect(outbox_decide_v1(acked, OutboxTimestampUsV1(value: 3000)) == OutboxReconcileDecisionV1.AlreadyTerminal).to_equal(true)
+
+    it "round-trips valid outbox entries and fails closed on malformed or oversized SDN":
+        # @req REPORT-03
+        step("Encode and decode multiline payload with quotes and escapes")
+        val entry = outbox_new_pending_v1(
+            OutboxEntryIdV1(value: "obx-rt"),
+            IdempotencyKeyV1(value: "gh:org/repo:bug-rt"),
+            OccurrenceIdV1(value: "occ-rt"),
+            "github:org/repo",
+            "line1 \"quoted\"\nline2\ttab",
+            OutboxTimestampUsV1(value: 42000),
+            OutboxMaxRetriesV1(value: 5)
+        ).unwrap()
+        val encoded = outbox_encode_sdn_v1(entry).unwrap()
+        expect(encoded).to_contain("outbox_v1 |")
+        expect(encoded).to_contain("outbox_payload_v1 |")
+        val decoded = outbox_decode_sdn_v1(encoded).unwrap()
+        expect(decoded.entry_id.value).to_equal("obx-rt")
+        expect(decoded.idempotency_key.value).to_equal("gh:org/repo:bug-rt")
+        expect(decoded.occurrence_id.value).to_equal("occ-rt")
+        expect(decoded.status == OutboxStatusV1.Pending).to_equal(true)
+        expect(decoded.payload_sdn).to_equal("line1 \"quoted\"\nline2\ttab")
+
+        step("Adverse: reject empty, unknown status, missing payload section, and oversized fields")
+        expect(outbox_decode_sdn_v1("").is_err()).to_equal(true)
+        expect(outbox_decode_sdn_v1("bad_header |x|\n    1\n").is_err()).to_equal(true)
+        expect(outbox_decode_sdn_v1(encoded.replace("\"pending\"", "\"bogus_state\"")).is_err()).to_equal(true)
+        expect(outbox_status_parse("unknown").is_none()).to_equal(true)
+        expect(outbox_status_to_text(OutboxStatusV1.InFlightUncertain)).to_equal("in_flight_uncertain")
+
+        var big = ""
+        var i = 0
+        while i < OUTBOX_MAX_TEXT_FIELD_BYTES_V1.value + 10:
+            big = big + "z"
+            i = i + 1
+        expect(outbox_new_pending_v1(
+            OutboxEntryIdV1(value: "obx-big"),
+            IdempotencyKeyV1(value: "k"),
+            OccurrenceIdV1(value: "occ"),
+            big,
+            "ok",
+            OutboxTimestampUsV1(value: 1),
+            OutboxMaxRetriesV1(value: 1)
+        ).is_err()).to_equal(true)
+        expect(OUTBOX_MAX_ENTRY_BYTES_V1.value).to_equal(32768)
+
+describe "github_adapter_v1 disabled-by-default curated publication":
+    it "defaults to Disabled policy and blocks invalid or unverified Closed transitions":
+        # @req REPORT-04
+        step("Default policy is strictly Disabled")
+        val def_policy = github_default_policy_v1("org/simple")
+        expect(def_policy.mode == GitHubPublishModeV1.Disabled).to_equal(true)
+        expect(github_idempotency_key_v1(def_policy.repo, "bug_exec_42")).to_equal("gh:org/simple:bug_exec_42")
+        val input_open = _make_input(GitHubTargetStateV1.Open, "")
+        match github_plan_publication_v1(def_policy, input_open):
+            case GitHubReconcileActionV1.BlockedPolicy(reason):
+                expect(reason).to_contain("disabled")
+            case _:
+                expect("not_blocked").to_equal("BlockedPolicy")
+
+        step("Reject invalid repo slug, empty bug_id, and VerifiedClosed without regression_test_id")
+        val auth_policy = GitHubPolicyV1(
+            mode: GitHubPublishModeV1.AuthorizedPrivate,
+            repo: GitHubRepoSlugV1(value: "org/simple"),
+            label_prefix: "simple-incident"
+        )
+        val bad_repo_policy = GitHubPolicyV1(
+            mode: GitHubPublishModeV1.AuthorizedPrivate,
+            repo: GitHubRepoSlugV1(value: "not-a-slug"),
+            label_prefix: "simple-incident"
+        )
+        match github_plan_publication_v1(bad_repo_policy, input_open):
+            case GitHubReconcileActionV1.BlockedPolicy(_):
+                expect("blocked").to_equal("blocked")
+            case _:
+                expect("not_blocked").to_equal("BlockedPolicy")
+
+        var empty_bug = _make_input(GitHubTargetStateV1.Open, "")
+        empty_bug.bug_id = ""
+        match github_plan_publication_v1(auth_policy, empty_bug):
+            case GitHubReconcileActionV1.BlockedPolicy(_):
+                expect("blocked").to_equal("blocked")
+            case _:
+                expect("not_blocked").to_equal("BlockedPolicy")
+
+        val closed_no_test = _make_input(GitHubTargetStateV1.VerifiedClosed, "")
+        match github_plan_publication_v1(auth_policy, closed_no_test):
+            case GitHubReconcileActionV1.BlockedPolicy(reason):
+                expect(reason).to_contain("regression_test_id")
+            case _:
+                expect("not_blocked").to_equal("BlockedPolicy")
+
+    it "holds uncertain outbox entries, masks secrets in DryRun, and plans Create/Link/Update":
+        # @req REPORT-04
+        step("Hold when outbox is uncertain to avoid duplicate issues")
+        val auth_policy = GitHubPolicyV1(
+            mode: GitHubPublishModeV1.AuthorizedHumanApproved,
+            repo: GitHubRepoSlugV1(value: "org/simple"),
+            label_prefix: "simple-incident"
+        )
+        var uncertain_input = _make_input(GitHubTargetStateV1.Open, "")
+        uncertain_input.outbox_status = Some(OutboxStatusV1.InFlightUncertain)
+        match github_plan_publication_v1(auth_policy, uncertain_input):
+            case GitHubReconcileActionV1.HoldUncertain(reason):
+                expect(reason).to_contain("in_flight_uncertain")
+            case _:
+                expect("not_held").to_equal("HoldUncertain")
+
+        step("DryRunPreview masks secrets and embeds canonical markers")
+        val dry_policy = GitHubPolicyV1(
+            mode: GitHubPublishModeV1.DryRun,
+            repo: GitHubRepoSlugV1(value: "org/simple"),
+            label_prefix: "simple-incident"
+        )
+        val open_input = _make_input(GitHubTargetStateV1.Open, "")
+        match github_plan_publication_v1(dry_policy, open_input):
+            case GitHubReconcileActionV1.DryRunPreview(draft):
+                expect(draft.title.contains("ghp_")).to_equal(false)
+                expect(draft.body.contains("hunter2")).to_equal(false)
+                expect(draft.body.contains("supersecretvalue123")).to_equal(false)
+                expect(draft.body).to_contain("[REDACTED]")
+                expect(draft.body).to_contain("<!-- simple-bug-id:bug_exec_42 -->")
+                expect(draft.body).to_contain("<!-- simple-fp:fp-v1:0123456789abcdef01234567 -->")
+                expect(draft.idempotency_key).to_equal("gh:org/simple:bug_exec_42")
+            case _:
+                expect("not_dry_run").to_equal("DryRunPreview")
+
+        step("Authorized CreateNew, LinkExisting, and UpdateTransition")
+        match github_plan_publication_v1(auth_policy, open_input):
+            case GitHubReconcileActionV1.CreateNew(draft, idem_key):
+                expect(idem_key).to_equal("gh:org/simple:bug_exec_42")
+                expect(draft.repo.value).to_equal("org/simple")
+            case _:
+                expect("not_create").to_equal("CreateNew")
+
+        val existing = GitHubIssueRefV1(
+            repo: GitHubRepoSlugV1(value: "org/simple"),
+            issue_number: GitHubIssueNumberV1(value: 77),
+            url: "https://github.com/org/simple/issues/77"
+        )
+        var link_input = _make_input(GitHubTargetStateV1.Open, "")
+        link_input.existing_issue = Some(existing)
+        link_input.reconcile_note = "Saw recurrence DB_PASSWORD=secretpw"
+        match github_plan_publication_v1(auth_policy, link_input):
+            case GitHubReconcileActionV1.LinkExisting(issue, note):
+                expect(issue.issue_number.value).to_equal(77)
+                expect(note.contains("secretpw")).to_equal(false)
+                expect(note).to_contain("[REDACTED]")
+            case _:
+                expect("not_link").to_equal("LinkExisting")
+
+        var close_input = _make_input(GitHubTargetStateV1.VerifiedClosed, "test/01_unit/exec_spec.spl")
+        close_input.existing_issue = Some(existing)
+        match github_plan_publication_v1(auth_policy, close_input):
+            case GitHubReconcileActionV1.UpdateTransition(issue, draft):
+                expect(issue.issue_number.value).to_equal(77)
+                expect(draft.target_state == GitHubTargetStateV1.VerifiedClosed).to_equal(true)
+                expect(github_target_state_to_text(draft.target_state)).to_equal("closed")
+                expect(github_target_state_parse("verified_closed").unwrap() == GitHubTargetStateV1.VerifiedClosed).to_equal(true)
+            case _:
+                expect("not_update").to_equal("UpdateTransition")

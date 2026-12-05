@@ -20,7 +20,8 @@ use app.llm_caret.types.{Message}
 use app.llm_caret.tools.{
     ModelResponse, PermissionPolicy, default_policy, new_model_text
 }
-use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult}
+use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, READ_BYTE_RESIZE}
+use std.tui.widgets.input.{input_insert_char}
 use app.llm_caret.chat_tui.{
     ChatTui, ProviderSwitchResult, SessionResumeResult, SessionHooks,
     make_chat_tui, tui_transcript_reset, render_turn, is_scrolled,
@@ -45,6 +46,8 @@ var IO_SIZE_CALLS = 0
 var IO_FLUSH_CALLS = 0
 var IO_DRAW_CALLS = 0
 var IO_DRAW_ROWS: [i64] = []
+var IO_DRAW_COLS: [i64] = []
+var IO_DRAW_TEXTS: [text] = []
 var IO_BYTES: [i64] = []
 var IO_BYTE_INDEX = 0
 var IO_LINES: [text] = []
@@ -102,6 +105,8 @@ fn _fake_clear_screen():
 fn _fake_draw_at(row: i64, col: i64, content: text):
     IO_DRAW_CALLS = IO_DRAW_CALLS + 1
     IO_DRAW_ROWS = IO_DRAW_ROWS + [row]
+    IO_DRAW_COLS = IO_DRAW_COLS + [col]
+    IO_DRAW_TEXTS = IO_DRAW_TEXTS + [content]
 
 fn _fake_flush():
     IO_FLUSH_CALLS = IO_FLUSH_CALLS + 1
@@ -181,6 +186,8 @@ fn _reset_fakes():
     IO_FLUSH_CALLS = 0
     IO_DRAW_CALLS = 0
     IO_DRAW_ROWS = []
+    IO_DRAW_COLS = []
+    IO_DRAW_TEXTS = []
     IO_BYTES = []
     IO_BYTE_INDEX = 0
     IO_LINES = []
@@ -705,3 +712,30 @@ describe "REQ-LLM-CARET-TUI-HARDEN-007: lifecycle and routing":
         expect(IO_EVENTS).to_start_with("is_tty|emit|")
         expect(IO_BEGIN_CALLS).to_equal(0)  # oracle: 0 — named expected value from the requirement
         expect(IO_END_CALLS).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+    it "shows cursor on the input box at display-cell column and redraws on READ_BYTE_RESIZE":
+        _reset_fakes()
+        IO_COLS = 50
+        IO_ROWS = 14
+        var ui = make_chat_tui("Caret")
+        ui = ChatTui(
+            title: ui.title,
+            hint: ui.hint,
+            input: input_insert_char(input_insert_char(input_insert_char(ui.input, "한"), "글"), "🚀"),
+            status: ui.status
+        )
+        _draw_frame(ui, _fake_io())
+        val last_idx = IO_DRAW_ROWS.len() - 1
+        # box_h = (14 - 3) = 11 -> input row is 11; "> " (2) + "한글🚀" (6) = col 8.
+        expect(IO_DRAW_ROWS[last_idx]).to_equal(11)
+        expect(IO_DRAW_COLS[last_idx]).to_equal(8)
+        expect(IO_DRAW_TEXTS[last_idx]).to_contain("\x1b[?25h")
+
+        _reset_fakes()
+        IO_COLS = 60
+        IO_ROWS = 20
+        IO_BYTES = [READ_BYTE_RESIZE, 13]
+        val rl = _read_line(make_chat_tui("Caret"), _fake_io())
+        expect(rl.2).to_equal(0)
+        # First draw + resize redraw = at least 2 size probes.
+        expect(IO_SIZE_CALLS).to_be_greater_than(1)

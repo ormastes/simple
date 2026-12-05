@@ -1,0 +1,307 @@
+# @cover src/compiler/10.frontend/core/collection_feedback.spl 95%
+"""
+## Purpose and audience
+collection_feedback turns an attributed collection declaration into stable site
+identities and rewrites its initializer so a run-scoped prior can reach the
+container. Readers are parser and collection-profile authors who must keep site
+identities stable across whitespace, comments and unrelated edits.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/frontend/coverage/collection_feedback_mcdc_spec.spl
+## Compatibility and limitations
+Unknown sites answer nothing (see doc/08_tracking/bug/text_to_i64_empty_returns_zero_unknown_site_matches_first_profile_2026-11-29.md).
+## Verification guidance and troubleshooting
+A RED rewrite scenario names the constructor shape it feeds; a RED identity scenario
+means normalisation changed what counts as the same declaration.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Collection feedback and site identity
+
+use std.spec.*
+use std.io_runtime.{cwd_process}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetWorkloadProfile}
+use compiler.core.ast.{expr_method_call, expr_ident, expr_string_lit, expr_int_lit,
+    expr_get_tag, expr_get_left, expr_get_str, expr_get_args, EXPR_METHOD_CALL}
+use compiler.frontend.core.collection_feedback.*
+
+fn prior(site: text, target: text) -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: site, target_profile_id: target, sample_count: 1, size_p95: 4,
+        lookup_count_p95: 40, hit_count_p95: 40, miss_count_p95: 0)
+
+fn broken(site: text, target: text, count: i64, size: i64, lookups: i64, hits: i64, misses: i64) -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: site, target_profile_id: target, sample_count: count, size_p95: size,
+        lookup_count_p95: lookups, hit_count_p95: hits, miss_count_p95: misses)
+
+fn measured(probes: i64, collisions: i64) -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: "ast://m.spl/local/xs#n1.aa", target_profile_id: "t", sample_count: 1, size_p95: 1,
+        lookup_count_p95: 1, hit_count_p95: 1, miss_count_p95: 0,
+        hash_probe_count_p95: probes, hash_collision_count_p95: collisions)
+
+fn call_on(receiver: text, method: text, args: [i64]) -> i64:
+    expr_method_call(expr_ident(receiver, 0), method, args, 0)
+
+fn site_arg(site: text) -> i64:
+    expr_string_lit(site, 0)
+
+describe "Collection declaration normalisation":
+    it "drops comments and insignificant whitespace but keeps string contents":
+        # @req REQ-PSC-001
+        step("Normalise declarations that differ only in spacing and comments")
+        val tight = parser_collection_normalize_declaration("a=1 b")
+        val spaced = parser_collection_normalize_declaration("a  =  1 # note\nb")
+        val words = parser_collection_normalize_declaration("val   x")
+        val quoted = parser_collection_normalize_declaration("s = \"a  b\"  # tail")
+        val escaped = parser_collection_normalize_declaration("s = \"a\\\"  b\"")
+        val raw = parser_collection_normalize_declaration("s = r\"a\\  b\"")
+        val single = parser_collection_normalize_declaration("c = 'x y'")
+        val tabbed = parser_collection_normalize_declaration("a\t=\r\n1")
+        step("Verify the canonical forms")
+        # @capture(exec): canonical text for each input
+        expect(spaced).to_equal(tight)  # oracle: spacing and the comment do not change identity
+        expect(words).to_equal("val x")  # oracle: one space survives between two words
+        expect(quoted).to_equal("s=\"a  b\"")  # oracle: string contents keep their spaces
+        expect(escaped).to_equal("s=\"a\\\"  b\"")
+        expect(raw).to_equal("s=r\"a\\  b\"")
+        expect(single).to_equal("c='x y'")
+        expect(tabbed).to_equal("a=1")
+
+    it "hashes equivalent declarations identically and different ones differently":
+        # @req REQ-PSC-001
+        step("Hash two spellings and a different declaration")
+        val first = parser_collection_declaration_hash("var xs = AdaptiveSet.new()")
+        val second = parser_collection_declaration_hash("var  xs   =  AdaptiveSet.new()  # note")
+        val other = parser_collection_declaration_hash("var ys = AdaptiveSet.new()")
+        step("Verify the versioned prefix and the equality")
+        # @capture(exec): hash text for each spelling
+        expect(first.starts_with("n1.")).to_be(true)
+        expect(first).to_equal(second)
+        expect(first).to_not_equal(other)
+
+describe "Collection site identity":
+    it "validates labels":
+        # @req REQ-PSC-001
+        step("Offer empty, overlong, punctuated, non-ASCII and valid labels")
+        val overlong = "a".repeat(129)
+        val longest = "a".repeat(128)
+        step("Verify only word characters, dot and dash up to 128 pass")
+        # @capture(exec): validity per label
+        expect(parser_collection_label_valid("")).to_be(false)
+        expect(parser_collection_label_valid(overlong)).to_be(false)
+        expect(parser_collection_label_valid(longest)).to_be(true)  # oracle: 128 is the inclusive limit
+        expect(parser_collection_label_valid("a b")).to_be(false)
+        expect(parser_collection_label_valid("caf\u00e9")).to_be(false)
+        expect(parser_collection_label_valid("set-1.v_2")).to_be(true)
+
+    it "issues each label once per module":
+        # @req REQ-PSC-001
+        step("Reset, then claim a label twice and an invalid label")
+        parser_collection_site_reset()
+        val first = parser_collection_label_site_id("m.spl", "sym.table")
+        val again = parser_collection_label_site_id("m.spl", "sym.table")
+        val invalid = parser_collection_label_site_id("m.spl", "bad label")
+        val other = parser_collection_label_site_id("m.spl", "other")
+        step("Verify the first claim wins and the rest are refused or independent")
+        # @capture(exec): site id per claim
+        expect(first).to_equal("ast://m.spl/label/sym.table")
+        expect(again).to_equal("")  # oracle: a label has one namespace per module
+        expect(invalid).to_equal("")
+        expect(other).to_equal("ast://m.spl/label/other")
+
+    it "numbers repeated local declarations and keeps field ids positional":
+        # @req REQ-PSC-001
+        step("Reset, push an owner, and name the same local twice and a field once")
+        parser_collection_site_reset()
+        val before = parser_collection_site_owner_push("Outer")
+        val inner = parser_collection_site_owner_push("run")
+        val first = parser_collection_local_site_id("m.spl", "xs", "n1.aa")
+        val second = parser_collection_local_site_id("m.spl", "xs", "n1.aa")
+        val field = parser_collection_field_site_id("m.spl", "items", "n1.bb")
+        parser_collection_site_owner_restore(inner)
+        parser_collection_site_owner_restore(before)
+        val top = parser_collection_site_stem("m.spl", "", "xs", false)
+        val top_field = parser_collection_site_stem("m.spl", "", "xs", true)
+        step("Verify ordinals, owner scoping and stems")
+        # @capture(exec): site ids and stems
+        expect(first).to_equal("ast://m.spl/Outer/run/local/xs#n1.aa")
+        expect(second).to_equal("ast://m.spl/Outer/run/local/xs#n1.aa:1")  # oracle: the second identical declaration gets ordinal 1
+        expect(field).to_equal("ast://m.spl/Outer/run/items#n1.bb")
+        expect(before).to_equal("")
+        expect(inner).to_equal("Outer")
+        expect(top).to_equal("ast://m.spl/local/xs")
+        expect(top_field).to_equal("ast://m.spl/xs")
+
+    it "normalises paths into module keys":
+        # @req REQ-PSC-001
+        step("Normalise separators, separators in keys, and a path under the working directory")
+        val root = cwd_process().replace("\\", "/")
+        val under = collection_project_relative_path(root + "/app/x.spl")
+        val outside = collection_project_relative_path("C:\\elsewhere\\y.spl")
+        val key = parser_collection_module_key("a;b\nc\rd.spl")
+        step("Verify the relative form, the slash form and the cleaned key")
+        # @capture(exec): normalised paths
+        expect(under).to_equal("app/x.spl")
+        expect(outside).to_equal("C:/elsewhere/y.spl")
+        expect(key).to_equal("a_b_c_d.spl")
+
+describe "Collection feedback catalogue":
+    it "installs a valid slice and answers for its sites":
+        # @req REQ-PSC-004
+        step("Clear, check inactivity, install one profile and ask for it")
+        parser_collection_feedback_clear()
+        val inactive = parser_collection_feedback_active()
+        val before = parser_collection_feedback_for_site("ast://m.spl/local/xs#n1.aa")
+        val installed = parser_collection_feedback_install("t", [prior("ast://m.spl/local/xs#n1.aa", "t")])
+        val hit = parser_collection_feedback_for_site("ast://m.spl/local/xs#n1.aa")
+        val unknown = parser_collection_feedback_for_site("ast://m.spl/local/other#n1.zz")
+        val active = parser_collection_feedback_active()
+        parser_collection_feedback_clear()
+        step("Verify the lifecycle")
+        # @capture(exec): catalogue state at each point
+        expect(inactive).to_be(false)
+        expect(before.is_none()).to_be(true)
+        expect(installed).to_be(true)
+        expect(hit.unwrap().lookup_count_p95).to_equal(40)
+        expect(unknown.is_none()).to_be(true)  # oracle: an unknown site has no profile, not the first one
+        expect(active).to_be(true)
+        expect(parser_collection_feedback_active()).to_be(false)
+
+    it "refuses each malformed target or profile":
+        # @req REQ-PSC-004
+        step("Install with bad targets and with one broken field per profile")
+        val ok_site = "ast://m.spl/local/xs#n1.aa"
+        val bad_targets = ["", "a;b", "a\nb", "a\rb"]
+        step("Verify every one is refused")
+        # @capture(exec): refusal per broken input
+        for target in bad_targets:
+            expect(parser_collection_feedback_install(target, [prior(ok_site, "t")])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken("file://x", "t", 1, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken("ast://a;b", "t", 1, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken("ast://a\nb", "t", 1, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken("ast://a\rb", "t", 1, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "x", 1, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 0, 1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 1, -1, 1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 1, 1, -1, 1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 1, 1, 1, -1, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 1, 1, 1, 1, -1)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 2, 1, 1, 2, 0)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 2, 1, 1, 0, 2)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [broken(ok_site, "t", 1, 1, 10, 8, 1)])).to_be(false)
+        step("Verify the probe and collision rules and a duplicate site")
+        expect(parser_collection_feedback_install("t", [measured(-2, -1)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [measured(-1, -2)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [measured(3, -1)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [measured(3, 5)])).to_be(false)
+        expect(parser_collection_feedback_install("t", [prior(ok_site, "t"), prior(ok_site, "t")])).to_be(false)
+        expect(parser_collection_feedback_install("t", [measured(5, 3)])).to_be(true)
+        parser_collection_feedback_clear()
+
+    it "saves and restores the whole parser state":
+        # @req REQ-PSC-004
+        step("Install a profile and a label, take the state, then install it back")
+        parser_collection_site_reset()
+        parser_collection_feedback_install("t", [prior("ast://m.spl/local/xs#n1.aa", "t")])
+        parser_collection_label_site_id("m.spl", "kept")
+        val saved = collection_feedback_state_take()
+        val emptied = parser_collection_feedback_active()
+        collection_feedback_state_install(saved)
+        val restored = parser_collection_feedback_active()
+        val relabel = parser_collection_label_site_id("m.spl", "kept")
+        parser_collection_feedback_clear()
+        parser_collection_site_reset()
+        step("Verify take empties and install restores both catalogue and labels")
+        # @capture(exec): state before and after the round trip
+        expect(emptied).to_be(false)
+        expect(restored).to_be(true)
+        expect(relabel).to_equal("")  # oracle: the claimed label came back with the state
+
+describe "Attributed initializer rewrite":
+    it "rewrites a plain constructor to attributed_at_site":
+        # @req REQ-PSC-001
+        step("Rewrite each supported family's plain constructors")
+        parser_collection_feedback_clear()
+        val text_set = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "new", []), "hash", "ast://m.spl/local/xs#n1.aa", "")
+        val text_map = parser_collection_attributed_expr(call_on("AdaptiveTextMap", "with_profile", []), "linear", "ast://m.spl/local/ys#n1.bb", "")
+        val generic_set = parser_collection_attributed_expr(call_on("AdaptiveSet", "with_site_and_target", [expr_int_lit(0, 0), site_arg("ast://m.spl/local/zs#n1.cc"), site_arg("")]), "ordered", "ast://m.spl/local/zs#n1.cc", "")
+        step("Verify the rewritten call shape")
+        # @capture(exec): method name, argument count and receiver per rewrite
+        expect(expr_get_tag(text_set)).to_equal(EXPR_METHOD_CALL)
+        expect(expr_get_str(text_set)).to_equal("attributed_at_site")
+        expect(expr_get_args(text_set).len()).to_equal(3)  # oracle: source, algorithm and site
+        expect(expr_get_str(expr_get_left(text_set))).to_equal("AdaptiveTextSet")
+        expect(expr_get_str(text_map)).to_equal("attributed_at_site")
+        expect(expr_get_str(expr_get_left(generic_set))).to_equal("AdaptiveSet")
+
+    it "embeds an admitted prior when one exists for the effective site":
+        # @req REQ-PSC-004
+        step("Install a prior and rewrite the matching site, and one with an explicit site")
+        parser_collection_feedback_install("t", [prior("ast://m.spl/local/xs#n1.aa", "t"), prior("ast://explicit#1", "t")])
+        val matched = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "new", []), "auto", "ast://m.spl/local/xs#n1.aa", "")
+        val explicit = parser_collection_attributed_expr(
+            call_on("AdaptiveTextSet", "with_site", [expr_int_lit(0, 0), site_arg("ast://explicit#1")]), "auto", "ast://other", "")
+        parser_collection_feedback_clear()
+        step("Verify the embedded form and its eleven arguments")
+        # @capture(exec): method name and argument count per rewrite
+        expect(expr_get_str(matched)).to_equal("attributed_with_prior_at_site")
+        expect(expr_get_args(matched).len()).to_equal(11)  # oracle: source, algorithm, site, target and seven counts
+        expect(expr_get_str(explicit)).to_equal("attributed_with_prior_at_site")
+
+    it "refuses an explicit site that is missing, computed or not a parser site":
+        # @req REQ-PSC-001
+        step("Rewrite with_site over a text family with too few, a computed and a non-AST site argument")
+        parser_collection_feedback_clear()
+        val few = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site", [expr_int_lit(0, 0)]), "hash", "ast://s", "")
+        val computed = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site", [expr_int_lit(0, 0), expr_int_lit(1, 0)]), "hash", "ast://s", "")
+        val plain = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site", [expr_int_lit(0, 0), site_arg("plain")]), "hash", "ast://s", "")
+        val good = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site", [expr_int_lit(0, 0), site_arg("ast://given")]), "hash", "ast://s", "")
+        step("Verify only the literal parser site is accepted")
+        # @capture(exec): result per site argument
+        expect(few).to_equal(-1)
+        expect(computed).to_equal(-1)
+        expect(plain).to_equal(-1)
+        expect(expr_get_str(good)).to_equal("attributed_at_site")
+
+    it "checks the explicit target against the installed catalogue":
+        # @req REQ-PSC-004
+        step("Install a catalogue for target t and rewrite with_site_and_target with missing, computed, foreign, empty and matching targets")
+        parser_collection_feedback_install("t", [prior("ast://m.spl/local/xs#n1.aa", "t")])
+        val site = site_arg("ast://m.spl/local/xs#n1.aa")
+        val missing = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site_and_target", [expr_int_lit(0, 0), site]), "hash", "ast://s", "")
+        val computed = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site_and_target", [expr_int_lit(0, 0), site, expr_int_lit(1, 0)]), "hash", "ast://s", "")
+        val foreign = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site_and_target", [expr_int_lit(0, 0), site, site_arg("other")]), "hash", "ast://s", "")
+        val empty = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site_and_target", [expr_int_lit(0, 0), site, site_arg("")]), "hash", "ast://s", "")
+        val same = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_attribute", [expr_int_lit(0, 0), site, site_arg("t")]), "hash", "ast://s", "")
+        parser_collection_feedback_clear()
+        val no_catalogue = parser_collection_attributed_expr(call_on("AdaptiveTextSet", "with_site_and_target", [expr_int_lit(0, 0), site]), "hash", "ast://s", "")
+        step("Verify the refusals, and that no catalogue skips the target check")
+        # @capture(exec): result per target argument
+        expect(missing).to_equal(-1)
+        expect(computed).to_equal(-1)
+        expect(foreign).to_equal(-1)
+        expect(expr_get_str(empty)).to_equal("attributed_with_prior_at_site")
+        expect(expr_get_str(same)).to_equal("attributed_with_prior_at_site")
+        expect(expr_get_str(no_catalogue)).to_equal("attributed_at_site")
+
+    it "uses the declared family when the source is not a recognised constructor":
+        # @req REQ-PSC-001
+        step("Rewrite with a declared family over an identifier, a mismatched receiver, an unknown receiver and a text-only constructor on a generic type")
+        parser_collection_feedback_clear()
+        val declared = parser_collection_attributed_expr(expr_ident("make", 0), "hash", "ast://s", "AdaptiveMap")
+        val mismatch = parser_collection_attributed_expr(call_on("AdaptiveSet", "new", []), "hash", "ast://s", "AdaptiveMap")
+        val agree = parser_collection_attributed_expr(call_on("AdaptiveMap", "new", []), "hash", "ast://s", "AdaptiveMap")
+        val unknown_receiver = parser_collection_attributed_expr(call_on("Other", "new", []), "hash", "ast://s", "AdaptiveSet")
+        val no_family = parser_collection_attributed_expr(expr_ident("make", 0), "hash", "ast://s", "")
+        val text_only_on_generic = parser_collection_attributed_expr(call_on("AdaptiveSet", "with_site", [expr_int_lit(0, 0), site_arg("ast://given")]), "hash", "ast://s", "AdaptiveSet")
+        val text_only_mismatch = parser_collection_attributed_expr(call_on("AdaptiveSet", "with_site", [expr_int_lit(0, 0), site_arg("ast://given")]), "hash", "ast://s", "AdaptiveMap")
+        val not_ident_receiver = parser_collection_attributed_expr(expr_method_call(expr_string_lit("x", 0), "new", [], 0), "hash", "ast://s", "AdaptiveSet")
+        step("Verify which of them are rewritten")
+        # @capture(exec): result per source shape
+        expect(expr_get_str(expr_get_left(declared))).to_equal("AdaptiveMap")
+        expect(mismatch).to_equal(-1)
+        expect(expr_get_str(agree)).to_equal("attributed_at_site")
+        expect(expr_get_str(unknown_receiver)).to_equal("attributed_at_site")
+        expect(no_family).to_equal(-1)
+        expect(expr_get_str(text_only_on_generic)).to_equal("attributed_at_site")
+        expect(text_only_mismatch).to_equal(-1)
+        expect(expr_get_str(not_ident_receiver)).to_equal("attributed_at_site")

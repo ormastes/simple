@@ -1,0 +1,432 @@
+# Linux first rollout: cooperative writer under protected, stable owned roots.
+# Path lock/rename/fsync do NOT protect against the operator replacing roots.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_snapshot_export.{PackageUnsignedSnapshotExport}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignatures, PackageSnapshotSigningScope, _signing_bytes_equal}
+use app.pkg.registry_binding.{PackageRegistryBinding}
+use app.pkg.registry_hosted_readback.{_hosted_publication_binding, verify_hosted_package_snapshot_dependencies_v1,
+    verify_hosted_package_snapshot_pointer_v1}
+use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationHeadV1,
+    PackageRegistryPublicationStateV1, PackageRegistrySnapshotPublicationPlanV1,
+    PackageRegistryPublicationDispositionV1, plan_package_snapshot_publication_v1}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.retained_file.{RetainedDirectoryOwnerV1, retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, directory_fsync, secure_temp_dir,
+    file_publish_noreplace, file_write_bytes_under_root, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_validate_v1}
+
+pub struct PackageLocalPublicationRootsV1:
+    public_root: text
+    private_root: text
+
+@allow(primitive_api) # reason: operator approval contains explicit UTC second validity bounds, never publisher authority flags
+pub struct PackageLocalPublicationWindowV1:
+    not_before_unix_seconds: i64
+    expires_unix_seconds: i64
+
+@allow(primitive_api) # reason: explicitly approved maximum readback time in the bounded transport's millisecond unit
+pub struct PackageHostedLocalReadbackV1:
+    binding: PackageRegistryBinding
+    timeout_ms: i64
+
+pub enum PackageLocalPublicationOutcomeV1:
+    Activated(PackageRegistryPublicationHeadV1)
+    AlreadyCurrent(PackageRegistryPublicationHeadV1)
+    CommittedNeedsRecovery(PackageRegistryPublicationHeadV1, text)
+
+struct LocalPublicationOwners:
+    public_owner: RetainedDirectoryOwnerV1
+    private_owner: RetainedDirectoryOwnerV1
+    object_parent: RetainedDirectoryOwnerV1
+    objects: RetainedDirectoryOwnerV1
+    approvals: RetainedDirectoryOwnerV1
+    receipts: RetainedDirectoryOwnerV1
+
+# An operator can generate these bytes offline, independently review their
+# meaning, and provision approvals/<SHA256(bytes)>.sdn in the private root.
+# This function neither writes the approval nor grants authority to its caller.
+pub fn package_local_publication_approval_bytes_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, public_identity: [u8], private_identity: [u8],
+        immutable_set_sha256: text) -> Result<[u8], text>:
+    if public_identity.len() == 0 or private_identity.len() == 0 or _signing_bytes_equal(public_identity, private_identity):
+        return Err("local_root_identities_invalid_or_equal")
+    val scope = approval.signing_scope
+    val binding = SdnValue.Dict({"schema": SdnValue.String("simple-registry-local-publication-approval/1"),
+        "public_root": SdnValue.String(roots.public_root), "private_root": SdnValue.String(roots.private_root),
+        "public_identity_sha256": SdnValue.String(package_bytes_sha256(public_identity)?),
+        "private_identity_sha256": SdnValue.String(package_bytes_sha256(private_identity)?),
+        "registry": SdnValue.String(scope.registry), "generation": SdnValue.Int(scope.generation),
+        "policy_revision": SdnValue.Int(scope.policy_revision), "snapshot_sha256": SdnValue.String(scope.snapshot_sha256),
+        "denial_content_sha256": SdnValue.String(scope.denial_content_sha256),
+        "immutable_set_sha256": SdnValue.String(immutable_set_sha256),
+        "snapshot_key_sha256": SdnValue.String(package_bytes_sha256(scope.snapshot_public_key)?),
+        "release_shard_key_sha256": SdnValue.String(package_bytes_sha256(scope.release_shard_public_key)?),
+        "reviewed_unix_seconds": SdnValue.Int(scope.now_unix_seconds),
+        "not_before_unix_seconds": SdnValue.Int(window.not_before_unix_seconds),
+        "expires_unix_seconds": SdnValue.Int(window.expires_unix_seconds), "expected": _local_state(expected)})
+    Ok(text_to_bytes_linear(sdn_encode_canonical(binding) + "\n"))
+
+# Reuse the private approvals directory and bind the existing local agreement
+# plus an exact HTTPS destination/provider profile. Local-only approval bytes
+# stay unchanged and cannot authorize this additional mode (or vice versa).
+pub fn package_hosted_local_publication_approval_bytes_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, public_identity: [u8], private_identity: [u8],
+        immutable_set_sha256: text, hosted: PackageHostedLocalReadbackV1) -> Result<[u8], text>:
+    _hosted_publication_binding(approval, hosted.binding)?
+    val target = hosted.binding.metadata
+    bounded_http_target_validate_v1(target)?
+    if hosted.timeout_ms < 1 or hosted.timeout_ms > 600000: return Err("hosted_publication_timeout_invalid")
+    val local = package_local_publication_approval_bytes_v1(roots, window, approval, expected,
+        public_identity, private_identity, immutable_set_sha256)?
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-local-hosted-publication-approval/1"),
+        "provider": SdnValue.String("linux-protected-local-tree-v1"),
+        "local_approval_sha256": SdnValue.String(package_bytes_sha256(local)?),
+        "https_host": SdnValue.String(target.host), "https_port": SdnValue.Int(target.port),
+        "connection_ipv4": SdnValue.String(target.address), "metadata_path": SdnValue.String(target.path),
+        "signature_route": SdnValue.String("content-addressed"), "timeout_ms": SdnValue.Int(hosted.timeout_ms)})
+    Ok(text_to_bytes_linear(sdn_encode_canonical(record) + "\n"))
+
+# No seeds, network, root provisioning, recursive cleanup or buffered fallback.
+pub fn publish_package_snapshot_locally_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    _publish_package_snapshot_local_mode(roots, window, unsigned, signed, approval, expected, None)
+
+# The caller independently provisions the exact hosted approval under the same
+# trusted private root before invoking this operation. Never guess a host.
+pub fn publish_package_snapshot_locally_hosted_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, hosted: PackageHostedLocalReadbackV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    _publish_package_snapshot_local_mode(roots, window, unsigned, signed, approval, expected, Some(hosted))
+
+fn _publish_package_snapshot_local_mode(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    @when(os="linux"):
+    _local_paths(roots)?
+    val public_owner = _local_private_root(roots.public_root)?
+    val outcome = _local_with_public(roots, window, unsigned, signed, approval, expected, public_owner, hosted)
+    var close_public = public_owner
+    val closed = close_public.close()
+    _local_after_cleanup(outcome, closed, "local_public_root_close_failed")
+    @else:
+    Err("local_publication_host_unsupported")
+    @end
+
+fn _local_with_public(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
+        approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
+        public_owner: RetainedDirectoryOwnerV1, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    val private_owner = _local_private_root(roots.private_root)?
+    val outcome = _local_with_private(roots, window, unsigned, signed, approval, expected, public_owner, private_owner, hosted)
+    var closing = private_owner
+    _local_after_cleanup(outcome, closing.close(), "local_private_root_close_failed")
+
+# Acquire one child at a time; each acquired handle has one outer close path.
+fn _local_with_private(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
+        approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
+        public_owner: RetainedDirectoryOwnerV1, private_owner: RetainedDirectoryOwnerV1,
+        hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    var held: [RetainedDirectoryOwnerV1] = []
+    val acquired = _local_children(public_owner, private_owner, held)
+    # Acquisition returns its live prefix even on error; no discarded fd copies.
+    val (children, diagnostic) = acquired
+    val result = if diagnostic != "": Err(diagnostic) else:
+        _local_locked(roots, window, unsigned, signed, approval, expected,
+            LocalPublicationOwners(public_owner: public_owner, private_owner: private_owner,
+                object_parent: children[0], objects: children[1], approvals: children[2], receipts: children[3]), hosted)
+    var closed = true
+    for child in children:
+        var closing = child
+        if not closing.close(): closed = false
+    _local_after_cleanup(result, closed, "local_child_close_failed")
+
+fn _local_children(public_owner: RetainedDirectoryOwnerV1, private_owner: RetainedDirectoryOwnerV1,
+        initial: [RetainedDirectoryOwnerV1]) -> ([RetainedDirectoryOwnerV1], text):
+    var held = initial
+    val objects = match public_owner.stage_directory_v1("objects", false):
+        case Ok(value): value
+        case Err(error): return (held, error)
+    held.push(objects)
+    val digests = match objects.stage_directory_v1("sha256", false):
+        case Ok(value): value
+        case Err(error): return (held, error)
+    held.push(digests)
+    val approvals = match private_owner.stage_directory_v1("approvals", false):
+        case Ok(value): value
+        case Err(error): return (held, error)
+    held.push(approvals)
+    val receipts = match private_owner.stage_directory_v1("receipts", false):
+        case Ok(value): value
+        case Err(error): return (held, error)
+    held.push(receipts)
+    (held, "")
+
+fn _local_locked(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
+        approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
+        owners: LocalPublicationOwners, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    val before = time_now_unix_micros() / 1000000
+    val plan = _local_fresh_plan(window, unsigned, signed, approval, expected, before)?
+    _local_authorize(roots, window, approval, expected, plan, owners, hosted)?
+    _local_current(expected, owners)?
+    # Pre-owned plain empty file in the mode-0700 publication root. All operators must
+    # use this same lock and must never replace it while any writer can run.
+    if _local_read(owners.public_owner, ".publication.lock")?.len() != 0:
+        return Err("local_lock_leaf_invalid")
+    val lock = file_lock(roots.public_root + "/.publication.lock", 0)
+    if lock < 0: return Err("local_publication_busy")
+    val result = _local_under_lock(roots, window, unsigned, signed, approval, expected, owners, before, hosted)
+    _local_after_cleanup(result, file_unlock(lock), "local_publication_unlock_failed")
+
+fn _local_under_lock(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
+        approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
+        owners: LocalPublicationOwners, before: i64, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    val now = time_now_unix_micros() / 1000000
+    if now < before: return Err("local_clock_rollback")
+    val plan = _local_fresh_plan(window, unsigned, signed, approval, expected, now)?
+    _local_authorize(roots, window, approval, expected, plan, owners, hosted)?
+    _local_current(expected, owners)?
+    # Test directory-sync support before any publication mutation.
+    if not directory_fsync(roots.public_root) or not directory_fsync(roots.private_root):
+        return Err("local_directory_sync_unavailable")
+    for put in plan.immutable_puts:
+        val prefix = "objects/sha256/"
+        if not put.object.relative_path.starts_with(prefix): return Err("local_object_path_invalid")
+        val leaf = put.object.relative_path.substring(prefix.byte_len(), put.object.relative_path.byte_len())
+        _local_leaf(leaf)?
+        _local_put(owners.objects, roots.public_root + "/objects/sha256", leaf, put.object.bytes)?
+    match hosted:
+        case Some(configuration):
+            val readback = verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval, expected,
+                configuration.binding, configuration.timeout_ms)?
+            if readback.immutable_set_sha256 != plan.immutable_set_sha256: return Err("hosted_publication_plan_changed")
+        case None: ()
+    val next = PackageRegistryPublicationHeadV1(registry: approval.signing_scope.registry,
+        generation: approval.signing_scope.generation, policy_revision: approval.signing_scope.policy_revision,
+        snapshot_sha256: approval.signing_scope.snapshot_sha256, denial_content_sha256: approval.signing_scope.denial_content_sha256,
+        immutable_set_sha256: plan.immutable_set_sha256)
+    _local_put(owners.receipts, roots.private_root + "/receipts", next.snapshot_sha256 + ".sdn", _local_receipt(next))?
+    val final_clock = time_now_unix_micros() / 1000000
+    if final_clock < now: return Err("local_clock_rollback")
+    val final_plan = _local_fresh_plan(window, unsigned, signed, approval, expected, final_clock)?
+    _local_authorize(roots, window, approval, expected, final_plan, owners, hosted)?
+    _local_current(expected, owners)?
+    if final_plan.disposition == PackageRegistryPublicationDispositionV1.AlreadyCurrentExactBytes:
+        match hosted:
+            case Some(configuration):
+                verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval, expected,
+                    configuration.binding, configuration.timeout_ms)?
+            case None: ()
+        return Ok(PackageLocalPublicationOutcomeV1.AlreadyCurrent(next))
+    val activation = match final_plan.activation:
+        case Some(value): value
+        case None: return Err("local_snapshot_activation_missing")
+    val commit_clock = time_now_unix_micros() / 1000000
+    if commit_clock < final_clock or commit_clock >= window.expires_unix_seconds or
+            commit_clock >= activation.expires_unix_seconds:
+        return Err("local_snapshot_expired_before_commit")
+    # Atomic pointer is the sole commit. No fallible ? after successful rename:
+    # every later failure reports that committed state may require recovery.
+    val committed = match expected:
+        case PackageRegistryPublicationStateV1.Uninitialized:
+            _local_create_pointer(owners.public_owner, roots.public_root, activation.snapshot.bytes)?
+        case PackageRegistryPublicationStateV1.Published(_):
+            file_write_bytes_under_root(roots.public_root, "snapshot.sdn", activation.snapshot.bytes)
+    if not committed: return Err("local_snapshot_compare_exchange_failed")
+    match _local_read(owners.public_owner, "snapshot.sdn"):
+        case Err(_): return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, "local_pointer_readback_failed"))
+        case Ok(bytes):
+            if not _signing_bytes_equal(bytes, unsigned.snapshot.bytes):
+                return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, "local_pointer_readback_mismatch"))
+    if not directory_fsync(roots.public_root):
+        return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, "local_pointer_directory_sync_failed"))
+    match hosted:
+        case Some(configuration):
+            val readback = verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval,
+                PackageRegistryPublicationStateV1.Published(next), configuration.binding, configuration.timeout_ms)
+            match readback:
+                case Err(reason): return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, reason))
+                case Ok(_): ()
+        case None: ()
+    Ok(PackageLocalPublicationOutcomeV1.Activated(next))
+
+fn _local_fresh_plan(window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, now: i64) -> Result<PackageRegistrySnapshotPublicationPlanV1, text>:
+    val scope = approval.signing_scope
+    if now < scope.now_unix_seconds or now < window.not_before_unix_seconds or now >= window.expires_unix_seconds or
+            window.not_before_unix_seconds < 1 or window.expires_unix_seconds <= window.not_before_unix_seconds:
+        return Err("local_operator_approval_expired_or_clock_invalid")
+    val fresh = PackageSnapshotSigningScope(registry: scope.registry, generation: scope.generation, policy_revision: scope.policy_revision,
+        now_unix_seconds: now, snapshot_sha256: scope.snapshot_sha256, denial_content_sha256: scope.denial_content_sha256,
+        snapshot_public_key: scope.snapshot_public_key, release_shard_public_key: scope.release_shard_public_key)
+    plan_package_snapshot_publication_v1(unsigned, signed, PackageSnapshotPublicationApprovalV1(signing_scope: fresh,
+        approval_receipt_sha256: approval.approval_receipt_sha256, signature_route: approval.signature_route), expected)
+
+fn _local_authorize(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
+        plan: PackageRegistrySnapshotPublicationPlanV1, owners: LocalPublicationOwners,
+        hosted: PackageHostedLocalReadbackV1?) -> Result<(), text>:
+    _local_root_match(roots.public_root, owners.public_owner)?
+    _local_root_match(roots.private_root, owners.private_owner)?
+    owners.public_owner.stage_child_match_v1("objects", owners.object_parent)?
+    owners.object_parent.stage_child_match_v1("sha256", owners.objects)?
+    owners.private_owner.stage_child_match_v1("approvals", owners.approvals)?
+    owners.private_owner.stage_child_match_v1("receipts", owners.receipts)?
+    val public_identity = owners.public_owner.stage_identity_v1()?
+    val private_identity = owners.private_owner.stage_identity_v1()?
+    val canonical = match hosted:
+        case Some(value): package_hosted_local_publication_approval_bytes_v1(roots, window, approval, expected,
+            public_identity, private_identity, plan.immutable_set_sha256, value)?
+        case None: package_local_publication_approval_bytes_v1(roots, window, approval, expected,
+            public_identity, private_identity, plan.immutable_set_sha256)?
+    val bytes = _local_read(owners.approvals, approval.approval_receipt_sha256 + ".sdn")?
+    if package_bytes_sha256(bytes)? != approval.approval_receipt_sha256 or not _signing_bytes_equal(bytes, canonical):
+        return Err("local_operator_approval_binding_mismatch")
+    Ok(())
+
+fn _local_current(expected: PackageRegistryPublicationStateV1, owners: LocalPublicationOwners) -> Result<(), text>:
+    val absent = owners.public_owner.child_absent_v1("snapshot.sdn")?
+    match expected:
+        case PackageRegistryPublicationStateV1.Uninitialized:
+            if not absent: return Err("local_expected_uninitialized_conflict")
+        case PackageRegistryPublicationStateV1.Published(head):
+            if absent: return Err("local_expected_snapshot_missing")
+            if package_bytes_sha256(_local_read(owners.public_owner, "snapshot.sdn")?)? != head.snapshot_sha256:
+                return Err("local_current_snapshot_corrupt_or_stale")
+            if not _signing_bytes_equal(_local_read(owners.receipts, head.snapshot_sha256 + ".sdn")?, _local_receipt(head)):
+                return Err("local_current_receipt_corrupt_or_stale")
+    Ok(())
+
+fn _local_receipt(head: PackageRegistryPublicationHeadV1) -> [u8]:
+    text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-local-publication-head/1"),
+        "head": _local_state(PackageRegistryPublicationStateV1.Published(head))})) + "\n")
+
+fn _local_state(state: PackageRegistryPublicationStateV1) -> SdnValue:
+    match state:
+        case PackageRegistryPublicationStateV1.Uninitialized: SdnValue.String("uninitialized")
+        case PackageRegistryPublicationStateV1.Published(head):
+            SdnValue.Dict({"registry": SdnValue.String(head.registry), "generation": SdnValue.Int(head.generation),
+                "policy_revision": SdnValue.Int(head.policy_revision), "snapshot_sha256": SdnValue.String(head.snapshot_sha256),
+                "denial_content_sha256": SdnValue.String(head.denial_content_sha256), "immutable_set_sha256": SdnValue.String(head.immutable_set_sha256)})
+
+fn _local_read(owner: RetainedDirectoryOwnerV1, leaf: text) -> Result<[u8], text>:
+    _local_leaf(leaf)?
+    var file = owner.open_file(leaf, 1048576u64)?
+    val result = file.read_stage_input_v1(1048576)
+    val closed = file.close()
+    if not closed: return Err("local_retained_read_close_failed")
+    result
+
+fn _local_put(owner: RetainedDirectoryOwnerV1, path: text, leaf: text, bytes: [u8]) -> Result<(), text>:
+    _local_leaf(leaf)?
+    if owner.child_absent_v1(leaf)?:
+        val scratch = secure_temp_dir(path, ".registry-publish-")?
+        val staged = _local_stage_publish(owner, path, scratch, leaf, bytes)
+        file_delete(scratch + "/object")
+        dir_remove(scratch, false)
+        staged?
+    if not _signing_bytes_equal(_local_read(owner, leaf)?, bytes): return Err("local_immutable_object_conflict")
+    if not directory_fsync(path): return Err("local_immutable_directory_sync_failed")
+    Ok(())
+
+fn _local_stage_publish(owner: RetainedDirectoryOwnerV1, path: text, scratch: text, leaf: text, bytes: [u8]) -> Result<(), text>:
+    if not scratch.starts_with(path + "/"): return Err("local_scratch_parent_invalid")
+    val child = scratch.substring(path.byte_len() + 1, scratch.byte_len())
+    _local_leaf(child)?
+    var stage = owner.stage_directory_v1(child, false)?
+    val staged = stage.stage_file_identified_v1("object", bytes)
+    val closed = stage.close()
+    if not closed: return Err("local_stage_close_failed")
+    staged?
+    # Existing final name is never replaced; readback below verifies the winner.
+    file_publish_noreplace(scratch + "/object", path + "/" + leaf)?
+    Ok(())
+
+fn _local_create_pointer(owner: RetainedDirectoryOwnerV1, path: text, bytes: [u8]) -> Result<bool, text>:
+    val scratch = secure_temp_dir(path, ".registry-publish-")?
+    val child = scratch.substring(path.byte_len() + 1, scratch.byte_len())
+    val result = _local_pointer_stage(owner, path, scratch, child, bytes)
+    file_delete(scratch + "/object")
+    dir_remove(scratch, false)
+    result
+
+fn _local_pointer_stage(owner: RetainedDirectoryOwnerV1, path: text, scratch: text, child: text, bytes: [u8]) -> Result<bool, text>:
+    if not scratch.starts_with(path + "/"): return Err("local_scratch_parent_invalid")
+    _local_leaf(child)?
+    var stage = owner.stage_directory_v1(child, false)?
+    val staged = stage.stage_file_identified_v1("object", bytes)
+    val closed = stage.close()
+    if not closed: return Err("local_stage_close_failed")
+    staged?
+    file_publish_noreplace(scratch + "/object", path + "/snapshot.sdn")
+
+fn _local_private_root(path: text) -> Result<RetainedDirectoryOwnerV1, text>:
+    val parts = path.split("/")
+    val leaf = parts[parts.len() - 1]
+    val parent_path = path.substring(0, path.byte_len() - leaf.byte_len() - 1)
+    var parent = retained_directory_open_trusted_v1(if parent_path == "": "/" else: parent_path)?
+    val result = parent.stage_directory_v1(leaf, false)
+    val closed = parent.close()
+    if not closed:
+        match result:
+            case Ok(child):
+                var closing = child
+                closing.close()
+            case Err(_): ()
+        return Err("local_root_parent_close_failed")
+    result
+
+fn _local_root_match(path: text, expected: RetainedDirectoryOwnerV1) -> Result<(), text>:
+    var actual = _local_private_root(path)?
+    val identity = actual.stage_identity_v1()
+    val closed = actual.close()
+    if not closed: return Err("local_root_check_close_failed")
+    if not _signing_bytes_equal(identity?, expected.stage_identity_v1()?): return Err("local_root_identity_changed")
+    Ok(())
+
+fn _local_paths(roots: PackageLocalPublicationRootsV1) -> Result<(), text>:
+    for path in [roots.public_root, roots.private_root]:
+        if not path.starts_with("/") or path == "/" or path.ends_with("/") or path.len() > 4096:
+            return Err("local_root_path_invalid")
+        val parts = path.split("/")
+        # The retained-directory API requires a parent below '/'.
+        if parts.len() < 3: return Err("local_root_path_invalid")
+        for index in 1..parts.len(): _local_leaf(parts[index])?
+    if roots.public_root == roots.private_root or roots.public_root.starts_with(roots.private_root + "/") or
+            roots.private_root.starts_with(roots.public_root + "/"): return Err("local_roots_overlap")
+    Ok(())
+
+fn _local_leaf(leaf: text) -> Result<(), text>:
+    if leaf == "" or leaf == "." or leaf == ".." or leaf.len() > 255 or leaf.contains("/") or
+            leaf.contains("\\") or leaf.contains("\0") or leaf.contains("\n") or leaf.contains("\r"):
+        return Err("local_leaf_invalid")
+    # Initial Linux operational profile has ASCII root/object names. This makes
+    # component slicing byte-exact without a second Unicode path normalizer.
+    for byte in text_to_bytes_linear(leaf):
+        if byte < 32 or byte > 126: return Err("local_ascii_path_profile_required")
+    Ok(())
+
+fn _local_after_cleanup(result: Result<PackageLocalPublicationOutcomeV1, text>, closed: bool,
+        diagnostic: text) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    if closed: return result
+    match result:
+        case Ok(PackageLocalPublicationOutcomeV1.Activated(head)):
+            Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, diagnostic))
+        case Ok(PackageLocalPublicationOutcomeV1.AlreadyCurrent(head)):
+            Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, diagnostic))
+        case Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, previous)):
+            Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(head, previous + ";" + diagnostic))
+        case Err(error): Err(error + ";" + diagnostic)

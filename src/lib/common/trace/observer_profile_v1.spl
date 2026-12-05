@@ -1,13 +1,7 @@
-# MDSOC: feature dimension
-# Observer profile fold V1 — "profile mode" over the V1 raw-edge event stream.
-#
-# Log mode is the event stream itself (TraceEventV1 records drained from the
-# collector). Profile mode folds that SAME stream — no second instrumentation
-# path and no backend knowledge — into per-function call counts and
-# inclusive/exclusive time, using one stack per context (plan §12.4: raw edges
-# are the baseline; nesting is reconstructed by the consumer, never promised
-# by the producer). An Exit without a matching Entry, or an Entry that never
-# exits, is counted as unmatched rather than guessed.
+# Observer profile folds. V1 layouts remain compatibility projections only.
+# V1 inclusive_ns/exclusive_ns historically contain PRODUCER TICKS, never a
+# verified nanosecond conversion. New consumers must use the V2 clock/identity
+# result. The 96-byte observer wire and provider lifetime contract are unchanged.
 use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
 
 pub struct TraceFunctionProfileV1:
@@ -23,76 +17,293 @@ pub struct TraceProfileV1:
     open_entries: u64
     events: u64
 
-struct _TraceOpenFrameV1:
-    context_id: u64
+# Empty domain or zero frequency means conversion is unknown. The event wire
+# does not supply either: callers must obtain them from the exact capture owner.
+# reason: Producer ticks per second uses the full u64 range, with zero encoding an unknown rate.
+@allow(primitive_api)
+pub struct TraceProfileClockV2:
+    domain: text
+    ticks_per_second: u64
+
+# reason: Module, generation and function IDs retain their observer wire widths. Counts and raw ticks saturate at u64 maximum.
+@allow(primitive_api)
+pub struct TraceFunctionProfileV2:
+    module_instance: u64
+    generation: u64
     function_id: u32
+    entries: u64
+    calls: u64
+    inclusive_ticks: u64
+    exclusive_ticks: u64
+    max_depth: u64
+    incomplete_calls: u64
+
+# reason: Aggregate event and loss counters share the u64 range of wire-reported loss and saturate on addition.
+@allow(primitive_api)
+pub struct TraceProfileV2:
+    functions: [TraceFunctionProfileV2]
+    unmatched_exits: u64
+    open_entries: u64
+    events: u64
+    lost_events: u64
+    discontinuities: u64
+    invalid_time_spans: u64
+    unsequenced_events: u64
+    capacity_drops: u64
+    unsupported_records: u64
+    invalid_edges: u64
+    clock: TraceProfileClockV2
+
+# reason: Each bound is compared directly with the corresponding signed collection length before an append.
+@allow(primitive_api)
+pub struct TraceProfileLimitsV2:
+    max_functions: i64
+    max_contexts: i64
+    max_depth: i64
+
+# reason: A frame holds an array index, two raw u64 tick values and a validity flag used when computing elapsed ticks.
+@allow(primitive_api)
+pub struct TraceProfileFrameV2:
+    row: i64
     entered_at: u64
-    child_ns: u64
+    child_ticks: u64
+    timing_valid: bool
 
-fn _trace_profile_index_v1(profile: TraceProfileV1, function_id: u32) -> i64:
-    for index in 0..profile.functions.len():
-        if profile.functions[index].function_id == function_id: return index
-    -1
+# reason: Sequence and timestamp retain their u64 wire widths. Each validity bit distinguishes an observed value from startup state.
+@allow(primitive_api)
+pub struct TraceProfileContextV2:
+    stack: [TraceProfileFrameV2]
+    sequence_known: bool
+    last_sequence: u64
+    timestamp_known: bool
+    last_timestamp: u64
 
-# Fold raw edges into a profile. Events must be in record order; contexts are
-# independent (one stack each). Entry/Exit/TailExit are consumed, every
-# other kind is counted in `events` only.
-pub fn trace_profile_fold_v1(events: [TraceEventV1]) -> TraceProfileV1:
-    var profile = TraceProfileV1(functions: [], unmatched_exits: 0, open_entries: 0, events: 0)
-    var open: [_TraceOpenFrameV1] = []
+# Bounded streaming state: append consumes a chunk and retains no event history.
+# Arrays/maps are bounded by limits. Exhaustion is disclosed, never silently
+# merged with another identity or permitted to close an older recursive frame.
+pub struct TraceProfileFoldV2:
+    profile: TraceProfileV2
+    limits: TraceProfileLimitsV2
+    functions: Dict<text, i64>
+    contexts: Dict<i64, i64>
+    context_states: [TraceProfileContextV2]
+
+fn _trace_profile_add_v2(left: u64, right: u64) -> u64:
+    if left > 18446744073709551615u64 - right: 18446744073709551615u64 else: left + right
+
+fn _trace_profile_key_v2(module_instance: u64, generation: u64, function_id: u32) -> text:
+    "{module_instance}:{generation}:{function_id}"
+
+pub fn trace_profile_clock_unknown_v2() -> TraceProfileClockV2:
+    TraceProfileClockV2(domain: "", ticks_per_second: 0)
+
+pub fn trace_profile_start_v2(limits: TraceProfileLimitsV2, clock: TraceProfileClockV2) -> TraceProfileFoldV2:
+    TraceProfileFoldV2(profile: TraceProfileV2(functions: [], unmatched_exits: 0,
+        open_entries: 0, events: 0, lost_events: 0, discontinuities: 0,
+        invalid_time_spans: 0, unsequenced_events: 0, capacity_drops: 0, unsupported_records: 0, invalid_edges: 0, clock: clock),
+        limits: limits, functions: {}, contexts: {}, context_states: [])
+
+fn _trace_profile_clear_context_v2(input: TraceProfileFoldV2, context: i64) -> TraceProfileFoldV2:
+    var state = input
+    for frame in state.context_states[context].stack:
+        state.profile.open_entries = _trace_profile_add_v2(state.profile.open_entries, 1u64)
+        state.profile.functions[frame.row].incomplete_calls = _trace_profile_add_v2(
+            state.profile.functions[frame.row].incomplete_calls, 1u64)
+    state.context_states[context].stack = []
+    state.context_states[context].timestamp_known = false
+    state
+
+fn _trace_profile_boundary_v2(input: TraceProfileFoldV2, context_id: u64) -> TraceProfileFoldV2:
+    var state = input
+    if context_id == 0u64:
+        for context in 0..state.context_states.len():
+            state = _trace_profile_clear_context_v2(state, context)
+    else:
+        val context = state.contexts.get(context_id as i64) ?? -1
+        if context >= 0: state = _trace_profile_clear_context_v2(state, context)
+    state
+
+# A decoder/transport gap has no valid event to fold. Explicitly invalidate
+# every open context before accepting subsequent records.
+pub fn trace_profile_interrupt_v2(input: TraceProfileFoldV2) -> TraceProfileFoldV2:
+    var state = _trace_profile_boundary_v2(input, 0u64)
+    state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+    state
+
+pub fn trace_profile_append_v2(input: TraceProfileFoldV2, events: [TraceEventV1]) -> TraceProfileFoldV2:
+    _trace_profile_append_v2(input, events, false)
+
+# Only the V1 projection selects synthetic legacy input. It does not rewrite
+# retained events or issue valid manifest/context IDs for them.
+fn _trace_profile_append_v2(input: TraceProfileFoldV2, events: [TraceEventV1], legacy: bool) -> TraceProfileFoldV2:
+    var state = input
     for event in events:
-        profile.events = profile.events + 1u64
+        state.profile.events = _trace_profile_add_v2(state.profile.events, 1u64)
+        if event.kind == TraceEventKindV1.Loss:
+            state.profile.lost_events = _trace_profile_add_v2(state.profile.lost_events, event.payload0)
+        val boundary = event.kind == TraceEventKindV1.Loss or event.kind == TraceEventKindV1.Transition or event.kind == TraceEventKindV1.Completion or event.kind == TraceEventKindV1.UnmatchedEdge or event.kind == TraceEventKindV1.TruncatedSpan or event.kind == TraceEventKindV1.UnsupportedSite
+        val raw_edge = event.kind == TraceEventKindV1.Entry or event.kind == TraceEventKindV1.Exit or event.kind == TraceEventKindV1.TailExit
+        if raw_edge and not legacy and (event.module_instance == 0u64 or event.function_id == 0u32 or event.site_id == 0u32 or event.context_id == 0u64):
+            state.profile.invalid_edges = _trace_profile_add_v2(state.profile.invalid_edges, 1u64)
+            state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+            state = _trace_profile_boundary_v2(state, event.context_id)
+            continue
+        if boundary and event.context_id == 0u64:
+            # Synthetic/global controls cannot advance one context's sequence.
+            # Preserve existing sequence evidence while clearing every stack.
+            if event.kind != TraceEventKindV1.Transition and event.kind != TraceEventKindV1.Completion:
+                state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+            if event.sequence != 0u64:
+                state.profile.unsupported_records = _trace_profile_add_v2(state.profile.unsupported_records, 1u64)
+            state = _trace_profile_boundary_v2(state, event.context_id)
+            continue
+        if event.kind == TraceEventKindV1.PairedSpan:
+            state.profile.unsupported_records = _trace_profile_add_v2(state.profile.unsupported_records, 1u64)
+            state = _trace_profile_boundary_v2(state, event.context_id)
+        if not raw_edge and not boundary:
+            continue
+        val context_key = event.context_id as i64
+        var context = state.contexts.get(context_key) ?? -1
+        if context < 0:
+            if state.context_states.len() >= state.limits.max_contexts:
+                state.profile.capacity_drops = _trace_profile_add_v2(state.profile.capacity_drops, 1u64)
+                continue
+            context = state.context_states.len()
+            state.contexts[context_key] = context
+            state.context_states.push(TraceProfileContextV2(stack: [], sequence_known: false, last_sequence: 0, timestamp_known: false, last_timestamp: 0))
+        if event.sequence == 0u64:
+            state.profile.unsequenced_events = _trace_profile_add_v2(state.profile.unsequenced_events, 1u64)
+        else:
+            val prior = state.context_states[context]
+            if prior.sequence_known and (prior.last_sequence == 18446744073709551615u64 or event.sequence != prior.last_sequence + 1u64):
+                state = _trace_profile_clear_context_v2(state, context)
+                state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+            state.context_states[context].sequence_known = true
+            state.context_states[context].last_sequence = event.sequence
+        if boundary:
+            if event.kind != TraceEventKindV1.Transition and event.kind != TraceEventKindV1.Completion:
+                state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+            state = _trace_profile_clear_context_v2(state, context)
+            continue
+        if state.context_states[context].timestamp_known and event.timestamp < state.context_states[context].last_timestamp:
+            state.profile.discontinuities = _trace_profile_add_v2(state.profile.discontinuities, 1u64)
+            for frame in 0..state.context_states[context].stack.len():
+                state.context_states[context].stack[frame].timing_valid = false
+        state.context_states[context].timestamp_known = true
+        state.context_states[context].last_timestamp = event.timestamp
+        val key = _trace_profile_key_v2(event.module_instance, event.generation, event.function_id)
         if event.kind == TraceEventKindV1.Entry:
-            open.push(_TraceOpenFrameV1(context_id: event.context_id, function_id: event.function_id,
-                entered_at: event.timestamp, child_ns: 0))
-            var depth: u64 = 0
-            for frame in open:
-                if frame.context_id == event.context_id: depth = depth + 1u64
-            val index = _trace_profile_index_v1(profile, event.function_id)
-            if index < 0:
-                profile.functions.push(TraceFunctionProfileV1(function_id: event.function_id, calls: 0,
-                    inclusive_ns: 0, exclusive_ns: 0, max_depth: depth))
-            elif profile.functions[index].max_depth < depth:
-                profile.functions[index].max_depth = depth
+            var row = state.functions.get(key) ?? -1
+            if row < 0:
+                if state.profile.functions.len() >= state.limits.max_functions:
+                    state.profile.capacity_drops = _trace_profile_add_v2(state.profile.capacity_drops, 1u64)
+                    state = _trace_profile_clear_context_v2(state, context)
+                    continue
+                row = state.profile.functions.len()
+                state.functions[key] = row
+                state.profile.functions.push(TraceFunctionProfileV2(module_instance: event.module_instance,
+                    generation: event.generation, function_id: event.function_id, entries: 0,
+                    calls: 0, inclusive_ticks: 0, exclusive_ticks: 0, max_depth: 0, incomplete_calls: 0))
+            state.profile.functions[row].entries = _trace_profile_add_v2(state.profile.functions[row].entries, 1u64)
+            if state.context_states[context].stack.len() >= state.limits.max_depth:
+                state.profile.capacity_drops = _trace_profile_add_v2(state.profile.capacity_drops, 1u64)
+                state.profile.functions[row].incomplete_calls = _trace_profile_add_v2(state.profile.functions[row].incomplete_calls, 1u64)
+                state = _trace_profile_clear_context_v2(state, context)
+                continue
+            state.context_states[context].stack.push(TraceProfileFrameV2(row: row,
+                entered_at: event.timestamp, child_ticks: 0, timing_valid: true))
+            val depth = state.context_states[context].stack.len() as u64
+            if state.profile.functions[row].max_depth < depth: state.profile.functions[row].max_depth = depth
             continue
-        if event.kind != TraceEventKindV1.Exit and event.kind != TraceEventKindV1.TailExit:
-            continue
-        # Innermost open frame of this context and function.
-        var frame_index = open.len() - 1
+        var stack = state.context_states[context].stack
+        var frame_index = stack.len() - 1
         while frame_index >= 0:
-            val frame = open[frame_index]
-            if frame.context_id == event.context_id and frame.function_id == event.function_id: break
+            val row = state.profile.functions[stack[frame_index].row]
+            if row.module_instance == event.module_instance and row.generation == event.generation and row.function_id == event.function_id: break
             frame_index = frame_index - 1
         if frame_index < 0:
-            profile.unmatched_exits = profile.unmatched_exits + 1u64
+            state.profile.unmatched_exits = _trace_profile_add_v2(state.profile.unmatched_exits, 1u64)
+            state = _trace_profile_clear_context_v2(state, context)
             continue
-        val frame = open[frame_index]
+        val frame = stack[frame_index]
+        val abandoned = stack.len() - frame_index - 1
+        while stack.len() > frame_index + 1:
+            val dropped = stack.pop()
+            state.profile.open_entries = _trace_profile_add_v2(state.profile.open_entries, 1u64)
+            state.profile.functions[dropped.row].incomplete_calls = _trace_profile_add_v2(state.profile.functions[dropped.row].incomplete_calls, 1u64)
+        stack.pop()
         val inclusive: u64 = if event.timestamp >= frame.entered_at: event.timestamp - frame.entered_at else: 0
-        val exclusive: u64 = if inclusive >= frame.child_ns: inclusive - frame.child_ns else: 0
-        # Frames opened above this one in the same context never closed.
-        var kept: [_TraceOpenFrameV1] = []
-        for index in 0..open.len():
-            if index == frame_index: continue
-            if index > frame_index and open[index].context_id == event.context_id:
-                profile.open_entries = profile.open_entries + 1u64
-                continue
-            kept.push(open[index])
-        open = kept
-        # Charge inclusive time to the nearest enclosing frame of this context.
-        var parent = open.len() - 1
-        while parent >= 0:
-            if open[parent].context_id == event.context_id:
-                open[parent].child_ns = open[parent].child_ns + inclusive
-                break
-            parent = parent - 1
-        val index = _trace_profile_index_v1(profile, event.function_id)
-        profile.functions[index].calls = profile.functions[index].calls + 1u64
-        profile.functions[index].inclusive_ns = profile.functions[index].inclusive_ns + inclusive
-        profile.functions[index].exclusive_ns = profile.functions[index].exclusive_ns + exclusive
-    profile.open_entries = profile.open_entries + (open.len() as u64)
+        val valid = frame.timing_valid and abandoned == 0 and event.timestamp >= frame.entered_at and inclusive >= frame.child_ticks
+        state.profile.functions[frame.row].calls = _trace_profile_add_v2(state.profile.functions[frame.row].calls, 1u64)
+        if valid:
+            state.profile.functions[frame.row].inclusive_ticks = _trace_profile_add_v2(state.profile.functions[frame.row].inclusive_ticks, inclusive)
+            state.profile.functions[frame.row].exclusive_ticks = _trace_profile_add_v2(state.profile.functions[frame.row].exclusive_ticks, inclusive - frame.child_ticks)
+        else:
+            state.profile.invalid_time_spans = _trace_profile_add_v2(state.profile.invalid_time_spans, 1u64)
+            state.profile.functions[frame.row].incomplete_calls = _trace_profile_add_v2(state.profile.functions[frame.row].incomplete_calls, 1u64)
+        if stack.len() > 0:
+            val parent = stack.len() - 1
+            if valid:
+                stack[parent].child_ticks = _trace_profile_add_v2(stack[parent].child_ticks, inclusive)
+            else:
+                stack[parent].timing_valid = false
+        state.context_states[context].stack = stack
+    state
+
+# Snapshot does not finish or mutate a stream; appending another chunk can
+# close frames that this snapshot correctly reports as open.
+pub fn trace_profile_snapshot_v2(state: TraceProfileFoldV2) -> TraceProfileV2:
+    var profile = state.profile
+    var rows: [TraceFunctionProfileV2] = []
+    for row in state.profile.functions:
+        rows.push(row)
+    profile.functions = rows
+    for context in state.context_states:
+        for frame in context.stack:
+            profile.open_entries = _trace_profile_add_v2(profile.open_entries, 1u64)
+            profile.functions[frame.row].incomplete_calls = _trace_profile_add_v2(profile.functions[frame.row].incomplete_calls, 1u64)
+    profile
+
+pub fn trace_profile_fold_v2(events: [TraceEventV1], limits: TraceProfileLimitsV2, clock: TraceProfileClockV2) -> TraceProfileV2:
+    trace_profile_snapshot_v2(trace_profile_append_v2(trace_profile_start_v2(limits, clock), events))
+
+# reason: This predicate tests whether the fold recorded any incomplete observations.
+@allow(primitive_api)
+pub fn trace_profile_complete_v2(profile: TraceProfileV2) -> bool:
+    profile.unmatched_exits == 0u64 and profile.open_entries == 0u64 and profile.lost_events == 0u64 and profile.discontinuities == 0u64 and profile.invalid_time_spans == 0u64 and profile.capacity_drops == 0u64 and profile.unsequenced_events == 0u64 and profile.unsupported_records == 0u64 and profile.invalid_edges == 0u64
+
+# reason: Lookup matches the module, generation and function fields at their original observer wire widths.
+@allow(primitive_api)
+pub fn trace_profile_function_v2(profile: TraceProfileV2, module_instance: u64, generation: u64, function_id: u32) -> TraceFunctionProfileV2?:
+    for row in profile.functions:
+        if row.module_instance == module_instance and row.generation == generation and row.function_id == function_id: return Some(row)
+    None
+
+# Legacy compatibility projection. Ambiguous function IDs are omitted rather
+# than conflating modules/generations. The historical *_ns names remain ticks;
+# V1 has no clock/completeness slots and is not sufficient for new evidence.
+pub fn trace_profile_fold_v1(events: [TraceEventV1]) -> TraceProfileV1:
+    val bound = events.len()
+    val initial = trace_profile_start_v2(TraceProfileLimitsV2(max_functions: bound,
+        max_contexts: bound, max_depth: bound), trace_profile_clock_unknown_v2())
+    val current = trace_profile_snapshot_v2(_trace_profile_append_v2(initial, events, true))
+    var profile = TraceProfileV1(functions: [], unmatched_exits: current.unmatched_exits,
+        open_entries: current.open_entries, events: current.events)
+    var counts: Dict<i64, i64> = {}
+    for row in current.functions:
+        val key = row.function_id as i64
+        counts[key] = (counts.get(key) ?? 0) + 1
+    for row in current.functions:
+        if (counts.get(row.function_id as i64) ?? 0) != 1: continue
+        profile.functions.push(TraceFunctionProfileV1(function_id: row.function_id,
+            calls: row.calls, inclusive_ns: row.inclusive_ticks,
+            exclusive_ns: row.exclusive_ticks, max_depth: row.max_depth))
     profile
 
 pub fn trace_profile_function_v1(profile: TraceProfileV1, function_id: u32) -> TraceFunctionProfileV1?:
-    val index = _trace_profile_index_v1(profile, function_id)
-    if index < 0: return None
-    Some(profile.functions[index])
+    var found: TraceFunctionProfileV1? = None
+    for row in profile.functions:
+        if row.function_id == function_id:
+            if found.is_some(): return None
+            found = Some(row)
+    found

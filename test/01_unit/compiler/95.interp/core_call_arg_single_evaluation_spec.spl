@@ -1,0 +1,49 @@
+# @tag:compiler
+# @tag:interpreter
+"""
+# The pure-Simple core interpreter evaluates call arguments once
+
+Twin of `call_arg_single_evaluation_spec.spl` for the self-hosted tree-walking
+interpreter (`compiler.frontend.core.interpreter`). A side-effecting `me`
+method call passed straight to a free function runs exactly once, and several
+such arguments run once each, left to right. The core interpreter picks the
+callee from its declaration tables before evaluating arguments, so it never
+had the seed's probe-then-re-evaluate defect; this spec pins that.
+
+Bug: doc/08_tracking/bug/seed_call_arg_double_eval_after_overload_probe_2026-11-28.md
+"""
+use std.spec.step
+use std.spec.*
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+
+val CORE_CURSOR_PROGRAM: text = """
+class ByteCursor:
+    data: [i64]
+    offset: i64
+    calls: i64
+    me fn read_u8() -> i64:
+        self.calls = self.calls + 1
+        val value = self.data[self.offset]
+        self.offset = self.offset + 1
+        value
+fn identity_tag(tag: i64) -> i64:
+    tag
+fn tag_sum(first: i64, second: i64) -> i64:
+    first * 10 + second
+val cursor = ByteCursor(data: [1, 2, 3], offset: 0, calls: 0)
+"""
+
+fn core_result(tail: text) -> i64:
+    val result = core_interpret(CORE_CURSOR_PROGRAM + tail + "\n", "call_arg_single_evaluation_core.spl")
+    if eval_get_error() != "": return -1
+    val_get_int(result)
+
+describe "the pure-Simple core interpreter evaluates call arguments once":
+    it "runs a side-effecting argument once":
+        step("Run the same call shape through compiler.frontend.core.interpreter")
+        expect(core_result("val tag = identity_tag(cursor.read_u8())\ncursor.calls * 100 + cursor.offset * 10 + tag")).to_equal(111)
+
+    it "evaluates two such arguments once each, left to right":
+        expect(core_result("val sum = tag_sum(cursor.read_u8(), cursor.read_u8())\ncursor.calls * 100 + sum")).to_equal(212)

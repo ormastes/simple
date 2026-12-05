@@ -1,0 +1,146 @@
+# Prepare a data-only request for registry review using authenticated GitHub reads.
+use app.pkg.register.{registration_registry_path, registration_descriptor_id, registration_hash_text,
+    validate_registration_package, validate_registration_repository, registration_component}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_field, json_value_as_bool,
+    json_value_as_i64, json_value_as_text}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+
+pub struct GithubReleaseReviewObservationsV1:
+    release: JsonValue
+    reference: JsonValue
+    annotated_tags: [JsonValue]
+
+# Only exact GET endpoints constructed from an already reviewed repository/tag.
+# This collector reports provider observations, never downloaded archive bytes.
+pub fn observe_github_release_for_review_v1(github_cli: text, repository: text,
+        tag: text) -> Result<GithubReleaseReviewObservationsV1, text>:
+    validate_registration_repository(repository)?
+    if not is_absolute_path(github_cli): return Err("Review requires an absolute operator-selected GitHub CLI")
+    if not registration_component(tag, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-", 128) or
+            tag.starts_with(".") or tag.starts_with("-") or tag.contains(".."):
+        return Err("Review requires an exact canonical release tag")
+    val resource = "repos/" + repository.substring(19)
+    val api = "https://api.github.com/" + resource
+    val release = _github_registration_get(github_cli, resource + "/releases/tags/" + tag)?
+    val reference = _github_registration_get(github_cli, resource + "/git/ref/tags/" + tag)?
+    if (json_value_as_text(json_value_field(reference, "ref")) ?? "") != "refs/tags/" + tag or
+            (json_value_as_text(json_value_field(reference, "url")) ?? "") != api + "/git/refs/tags/" + tag:
+        return Err("Exact reviewed tag reference observation required")
+    var object = json_value_field(reference, "object")
+    var tags: [JsonValue] = []
+    var seen: Dict<text, bool> = {}
+    while (json_value_as_text(json_value_field(object, "type")) ?? "") == "tag":
+        if tags.len() >= 8: return Err("Annotated tag observation depth exceeded")
+        val sha = json_value_as_text(json_value_field(object, "sha")) ?? ""
+        if (sha.byte_len() != 40 and sha.byte_len() != 64) or not registration_component(sha, "0123456789abcdef", 64):
+            return Err("Invalid annotated tag object identity")
+        if seen.contains_key(sha) or (json_value_as_text(json_value_field(object, "url")) ?? "") != api + "/git/tags/" + sha:
+            return Err("Cyclic or foreign annotated tag observation")
+        seen[sha] = true
+        val observed = _github_registration_get(github_cli, resource + "/git/tags/" + sha)?
+        if (json_value_as_text(json_value_field(observed, "sha")) ?? "") != sha or
+                (json_value_as_text(json_value_field(observed, "url")) ?? "") != api + "/git/tags/" + sha:
+            return Err("Annotated tag response differs from requested object")
+        tags.push(observed)
+        object = json_value_field(observed, "object")
+    if (json_value_as_text(json_value_field(object, "type")) ?? "") != "commit":
+        return Err("Observed tag must resolve to a commit")
+    Ok(GithubReleaseReviewObservationsV1(release: release, reference: reference, annotated_tags: tags))
+
+pub struct GithubPublicRepositoryReviewV1:
+    identity: GithubRegistrationIdentity
+    response: JsonValue
+
+# Read-only provider observation. Public repository metadata is not proof that
+# the requester owns a package or authored a release request.
+pub fn observe_github_public_repository_for_review(github_cli: text, repository: text) -> Result<GithubPublicRepositoryReviewV1, text>:
+    validate_registration_repository(repository)?
+    if not is_absolute_path(github_cli): return Err("Review requires an absolute operator-selected GitHub CLI")
+    val repo = _github_registration_get(github_cli, "repos/" + repository.substring(19))?
+    val identity = github_repository_review_identity(repo, repository)?
+    Ok(GithubPublicRepositoryReviewV1(identity: identity, response: repo))
+
+pub fn github_repository_review_identity(repo: JsonValue, requested_repository: text) -> Result<GithubRegistrationIdentity, text>:
+    val owner = json_value_field(repo, "owner")
+    val owner_id = json_value_as_i64(json_value_field(owner, "id")) ?? 0
+    val repository_id = json_value_as_i64(json_value_field(repo, "id")) ?? 0
+    val repository = json_value_as_text(json_value_field(repo, "html_url")) ?? ""
+    val visibility = json_value_as_text(json_value_field(repo, "visibility")) ?? ""
+    if owner_id < 1 or repository_id < 1 or repository != requested_repository or visibility != "public":
+        return Err("GitHub observation requires the exact canonical public repository and stable IDs")
+    validate_registration_repository(repository)?
+    Ok(GithubRegistrationIdentity(repository: repository, owner_id: owner_id, repository_id: repository_id))
+
+pub struct GithubRegistrationIdentity:
+    @allow(primitive_api) # reason: exact numeric GitHub repository ID from authenticated provider metadata
+    repository_id: i64
+    @allow(primitive_api) # reason: exact numeric GitHub owner ID from authenticated provider metadata
+    owner_id: i64
+    repository: text
+
+struct PreparedGithubRegistration:
+    request_id: text
+    record_path: text
+
+fn prepare_github_registration(registry_path: text, package_id: text, repository: text,
+        github_cli: text) -> Result<PreparedGithubRegistration, text>:
+    validate_registration_package(package_id)?
+    validate_registration_repository(repository)?
+    if not is_absolute_path(github_cli):
+        return Err("GitHub registration requires the absolute path to an operator-selected GitHub CLI")
+    val root = registration_registry_path(registry_path)?
+    val registry_id = registration_descriptor_id(root)?
+    val actor = _github_registration_get(github_cli, "user")?
+    val repo = _github_registration_get(github_cli, "repos/" + repository.substring(19))?
+    val identity = _github_registration_identity(actor, repo, repository, package_id)?
+    val content = _github_registration_record(registry_id, package_id, identity)
+    val request = registration_hash_text(content)?
+    val directory = "{root}/submissions"
+    if not dir_is_real_no_follow(directory):
+        if not dir_create_all(directory) or not dir_is_real_no_follow(directory):
+            return Err("Cannot create the registry submissions directory")
+    val path = "{directory}/{request}.sdn"
+    file_create_exclusive(path, content)
+    if file_read_regular_no_follow_bounded(path, 4096)? != content:
+        return Err("Conflicting GitHub registration request already exists")
+    Ok(PreparedGithubRegistration(request_id: request, record_path: path))
+
+fn _github_registration_get(github_cli: text, resource: text) -> Result<JsonValue, text>:
+    val (stdout, _, status) = process_run_bounded(github_cli,
+        ["api", "--hostname", "github.com", "--method", "GET", resource], 15000, 262144)
+    if status != 0:
+        return Err("GitHub API request failed. Verify the GitHub CLI login and repository access.")
+    json_parse_value_strict(stdout)
+
+fn _github_registration_identity(actor_json: JsonValue, repo: JsonValue, requested_repository: text,
+        package_id: text) -> Result<GithubRegistrationIdentity, text>:
+    val owner = json_value_field(repo, "owner")
+    val actor_id = json_value_as_i64(json_value_field(actor_json, "id")) ?? 0
+    val owner_id = json_value_as_i64(json_value_field(owner, "id")) ?? 0
+    val repository_id = json_value_as_i64(json_value_field(repo, "id")) ?? 0
+    val repository = json_value_as_text(json_value_field(repo, "html_url")) ?? ""
+    val login = json_value_as_text(json_value_field(owner, "login")) ?? ""
+    val owner_kind = json_value_as_text(json_value_field(owner, "type")) ?? ""
+    val visibility = json_value_as_text(json_value_field(repo, "visibility")) ?? ""
+    if repository_id < 1 or actor_id < 1 or actor_id != owner_id or owner_kind != "User":
+        return Err("GitHub registration requires the authenticated personal repository owner")
+    if visibility != "public" or repository != requested_repository:
+        return Err("GitHub registration requires the canonical URL of a public publisher repository")
+    if login == "" or not package_id.starts_with("@" + str_to_lower(login) + "/"):
+        return Err("Package namespace must match the current GitHub owner login for initial registration")
+    val permissions = json_value_field(repo, "permissions")
+    if not (json_value_as_bool(json_value_field(permissions, "admin")) ?? false):
+        return Err("GitHub CLI did not establish administrator access to the publisher repository")
+    Ok(GithubRegistrationIdentity(repository_id: repository_id, owner_id: owner_id, repository: repository))
+
+fn _github_registration_record(registry_id: text, package_id: text, identity: GithubRegistrationIdentity) -> text:
+    sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-github-registration/1"),
+        "registry_id": SdnValue.String(registry_id), "package_id": SdnValue.String(package_id),
+        "github_repository_id": SdnValue.Int(identity.repository_id), "github_owner_id": SdnValue.Int(identity.owner_id),
+        "repository": SdnValue.String(identity.repository)})) + "\n"

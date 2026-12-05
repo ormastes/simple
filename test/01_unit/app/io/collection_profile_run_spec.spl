@@ -1,3 +1,36 @@
+# @req REQ-PSC-003
+"""
+## Purpose and audience
+Executable spec of the `run` command's collection capture lifecycle. Owners are
+the maintainers of `src/app/io/collection_profile_run.spl`; readers are tooling
+authors who rely on `--collection-profile-out`, `--collection-profile-append`,
+`--collection-workload`, `--collection-target` and `--collection-profile` to
+record or replay measured container load without damaging earlier profiles or
+the program's own arguments.
+## Operator workflow
+Run: bin/simple test test/01_unit/app/io/collection_profile_run_spec.spl
+Scenarios parse option vectors with `collection_run_options`, drive the shared
+capture channel through `collection_capture_*`, and publish through
+`collection_run_finish` / `collection_run_publish` into temporary `.sprof` files
+under the platform temp directory, which each scenario deletes.
+## Compatibility and limitations
+Only the capture and publish layer is pinned; the interpreter that produces the
+real measurements is exercised by integration specs. GC overrides are refused
+rather than emulated, and an output path may not alias the source file.
+## Verification guidance and troubleshooting
+A failure in an option scenario means an argument was swallowed, reordered or
+accepted without its required partner. A failure in a publish scenario means an
+earlier profile was overwritten after a failed run, a corrupt append was
+accepted, a profile for a wrong target was published, or parser feedback
+ownership leaked after a source error. Read the profile text left at the
+temporary path to see which.
+"""
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: collection-profile-run-capture
+
 use std.spec.*
 use app.io.collection_profile_run.{
     collection_run_options, collection_run_publish, collection_run_finish, collection_run_file
@@ -17,6 +50,8 @@ use compiler.frontend.core.collection_feedback.{
 
 describe "collection run capture lifecycle":
     it "parses both option forms while preserving application arguments after the separator":
+        # @req REQ-PSC-003
+        step("Parse separated and equals option spellings followed by a separator and application arguments")
         val options = collection_run_options([
             "--collection-profile-out=out.sprof", "app.spl",
             "--collection-workload", "sample", "--collection-target=test-target",
@@ -29,11 +64,13 @@ describe "collection run capture lifecycle":
         expect(options.args).to_equal(["app.spl", "--", "--collection-target=application-value"])
 
     it "rejects missing values and append without capture output":
+        step("Parse option vectors that omit a value or the capture output and read each error")
         expect(collection_run_options(["app.spl", "--collection-profile-out"]).error != "").to_be(true)
         expect(collection_run_options(["app.spl", "--collection-profile-append"]).error != "").to_be(true)
         expect(collection_run_options(["app.spl", "--collection-profile-out=a", "--collection-workload=w"]).error != "").to_be(true)
 
     it "accepts replay with or without simultaneous capture and retains explicit module identity":
+        step("Parse a replay vector, then the same vector with a capture output added")
         val replay = collection_run_options(["app.spl", "--collection-profile=p.sprof", "--collection-module=m", "--collection-workload=w", "--collection-target=t"])
         expect(replay.error).to_equal("")
         expect(replay.input).to_equal("p.sprof")
@@ -43,64 +80,74 @@ describe "collection run capture lifecycle":
         expect(both.output).to_equal("q.sprof")
 
     it "rejects unsupported GC overrides explicitly instead of ignoring them":
+        step("Run with a GC override flag set in each position and read the exit status")
         val options = collection_run_options(["app.spl", "--collection-profile-out=p.sprof", "--collection-workload=w", "--collection-target=t"])
-        expect(collection_run_file(options, true, false)).to_equal(1)
-        expect(collection_run_file(options, false, true)).to_equal(1)
+        expect(collection_run_file(options, true, false)).to_equal(1)  # oracle: exit status 1 is the refusal status of the run command
+        expect(collection_run_file(options, false, true)).to_equal(1)  # oracle: exit status 1 is the refusal status of the run command
 
     it "activates cache bypass with an empty target catalog and clears it":
+        step("Install capture feedback with an empty catalog, observe it active, then clear it")
         expect(parser_collection_feedback_install("capture-target", [])).to_be(true)
         expect(parser_collection_feedback_active()).to_be(true)
         parser_collection_feedback_clear()
         expect(parser_collection_feedback_active()).to_be(false)
 
     it "rejects output aliasing the source before interpretation":
+        step("Write a source file and name its own absolute path as the capture output")
         val path = get_temp_dir() + "/simple_capture_source_{time_now_unix_micros()}.spl"
         val source = "fn main():\n    print 1\n"
         expect(file_write(path, source)).to_be(true)
         val output = path_absolute(path)
         val options = collection_run_options([path, "--collection-profile-out={output}", "--collection-workload=w", "--collection-target=t"])
-        expect(collection_run_file(options)).to_equal(1)
+        step("Run it and require refusal with the source left unchanged")
+        expect(collection_run_file(options)).to_equal(1)  # oracle: exit status 1 is the refusal status of the run command
         expect(file_read(path)).to_equal(source)
         expect(file_delete(path)).to_be(true)
 
     it "publishes the real shared-channel snapshot with admitted identity":
+        step("Begin a capture and note one size, one lookup hit and one materialization for a site")
         val path = get_temp_dir() + "/simple_capture_{time_now_unix_micros()}.sprof"
         val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t"])
         expect(collection_capture_begin("t")).to_be(true)
         expect(collection_capture_note_size("ast://capture/site#1", "t", 3)).to_be(true)
         expect(collection_capture_note_lookup("ast://capture/site#1", "t", true)).to_be(true)
         expect(collection_capture_note_materialization("ast://capture/site#1", "t")).to_be(true)
-        expect(collection_run_finish(options, "module", 0)).to_equal(0)
+        step("Finish a successful run, then load the published profile for the same module and workload")
+        expect(collection_run_finish(options, "module", 0)).to_equal(0)  # oracle: a successful program exit status of 0 is passed through unchanged
         val loaded = sprof_load_collection_profile_text(file_read(path), "module", "w")
         expect(file_delete(path)).to_be(true)
         expect(loaded.status).to_equal("loaded")
-        expect(loaded.samples.len()).to_equal(1)
-        expect(loaded.metrics.len()).to_equal(4)
+        expect(loaded.samples.len()).to_equal(1)  # oracle: one site was noted, so exactly one collection sample is published
+        expect(loaded.metrics.len()).to_equal(4)  # oracle: the shared capture channel publishes four metric rows for a site that noted a size, a lookup and a materialization
 
     it "aborts failed execution and leaves the previous output intact":
+        step("Seed an earlier profile, capture a size, and finish with a failing program exit status")
         val path = get_temp_dir() + "/simple_capture_failure_{time_now_unix_micros()}.sprof"
         expect(file_write(path, "previous")).to_be(true)
         val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t"])
         expect(collection_capture_begin("t")).to_be(true)
         expect(collection_capture_note_size("ast://capture/fail#1", "t", 2)).to_be(true)
-        expect(collection_run_finish(options, "module", 7)).to_equal(7)
+        expect(collection_run_finish(options, "module", 7)).to_equal(7)  # oracle: the failing program exit status 7 is passed through, and nothing is published
         expect(file_read(path)).to_equal("previous")
         expect(file_delete(path)).to_be(true)
 
     it "clears parser ownership and preserves output after a real source error":
+        step("Write a source file with a syntax error beside a profile that already holds earlier output")
         val stem = get_temp_dir() + "/simple_capture_parse_{time_now_unix_micros()}"
         val source_path = "{stem}.spl"
         val output_path = "{stem}.sprof"
         expect(file_write(source_path, "fn broken(\n")).to_be(true)
         expect(file_write(output_path, "previous")).to_be(true)
         val options = collection_run_options([source_path, "--collection-profile-out={output_path}", "--collection-workload=w", "--collection-target=t"])
-        expect(collection_run_file(options)).to_equal(1)
+        step("Run it and require refusal, released parser feedback, and the earlier profile intact")
+        expect(collection_run_file(options)).to_equal(1)  # oracle: exit status 1 is the refusal status of the run command
         expect(parser_collection_feedback_active()).to_be(false)
         expect(file_read(output_path)).to_equal("previous")
         expect(file_delete(source_path)).to_be(true)
         expect(file_delete(output_path)).to_be(true)
 
     it "rejects malformed capture and corrupt append before replacing output":
+        step("Publish malformed and empty capture text in append mode over a corrupt profile")
         val path = get_temp_dir() + "/simple_capture_append_{time_now_unix_micros()}.sprof"
         expect(file_write(path, "corrupt")).to_be(true)
         val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t", "--collection-profile-append"])
@@ -110,6 +157,7 @@ describe "collection run capture lifecycle":
         expect(file_delete(path)).to_be(true)
 
     it "appends distinct observations and rejects a wrong target before publication":
+        step("Append the same observation twice, then load the profile and count its samples")
         val path = get_temp_dir() + "/simple_capture_distribution_{time_now_unix_micros()}.sprof"
         val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t", "--collection-profile-append"])
         val sample = "collection;sample=0;site=ast://capture/site#1;target=t;samples=1;size_p95=3;lookup_p95=1;hits_p95=1;misses_p95=0"
@@ -117,7 +165,7 @@ describe "collection run capture lifecycle":
         expect(collection_run_publish(options, "module", sample)).to_be(true)
         val previous = file_read(path)
         val loaded = sprof_load_collection_profile_text(previous, "module", "w")
-        expect(loaded.samples.len()).to_equal(2)
+        expect(loaded.samples.len()).to_equal(2)  # oracle: two appended observations yield two distinct samples
         expect(collection_run_publish(options, "module", sample.replace("target=t", "target=other"))).to_be(false)
         expect(file_read(path)).to_equal(previous)
         expect(file_delete(path)).to_be(true)

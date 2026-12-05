@@ -1,4 +1,5 @@
 # Read-only bounded HIR traversal. No canonical keys, registration or rewrites.
+use compiler.hir.function_cold_attrs_v1.{cold_export_attr_v1, cold_has_driver_manifest_attr_v1, cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_verification_contract_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
@@ -193,7 +194,7 @@ class SourceUnionPreflightV1:
             self.block(value.body, depth + 1)?
         elif not value.is_extern and not allow_absent_body:
             return Err(self.ledger.fail("UNION-E-TYPE", "absent required function body", value.span))
-        if val contract = value.verification_contract:
+        if val contract = cold_verification_contract_v1(value.cold):
             if contract == nil: return Err(self.ledger.fail("UNION-E-TYPE", "absent contract payload", value.span))
             self.slots(source_union_array_count_v1(contract.clauses), value.span)?
             self.text(contract.proof_uses, value.span)?
@@ -210,13 +211,12 @@ class SourceUnionPreflightV1:
         self.text(value.func_attr.gpu_backends, value.span)?
         self.text(value.func_attr.rt_hal_error, value.span)?
         self.text(value.func_attr.placement_error, value.span)?
-        if value.export_attr != nil: self.text(value.export_attr.export_name, value.span)?
-        elif value.has_export_attr: return Err(self.ledger.fail("UNION-E-TYPE", "absent export attributes", value.span))
+        if cold_has_export_attr_v1(value.cold): self.text(cold_export_attr_v1(value.cold).export_name, value.span)?
         self.text(value.gpu_target, value.span)?
         self.text(value.gpu_backend_order, value.span)?
         if (source_union_array_count_v1(value.type_params) > 0 or value.is_generic_template or value.is_extern) and before != self.union_sites:
             return Err(self.ledger.fail("UNION-E-POSITION", "generic or external function boundary", value.span))
-        if value.has_vhdl_metadata or value.has_driver_manifest_attr:
+        if cold_has_vhdl_metadata_v1(value.cold) or cold_has_driver_manifest_attr_v1(value.cold):
             self.opaque("hardware or driver metadata", value.span)
         Ok(())
 
@@ -403,7 +403,9 @@ class SourceUnionPreflightV1:
                 self.expr(body, depth + 1)?
                 if self.union_sites != before:
                     return Err(self.ledger.fail("UNION-E-POSITION", "closure body or capture", value.span))
-            case HirExprKind.Block(body) | HirExprKind.LossBlock(body) | HirExprKind.NogradBlock(body) | HirExprKind.UnsafeBlock(body):
+            case HirExprKind.Block(body):
+                self.block(body, depth + 1)?
+            case HirExprKind.LossBlock(body) | HirExprKind.NogradBlock(body) | HirExprKind.UnsafeBlock(body):
                 self.block(body, depth + 1)?
             case HirExprKind.HostGpuLane(_, _, marker, body):
                 self.expr(marker, depth + 1)?

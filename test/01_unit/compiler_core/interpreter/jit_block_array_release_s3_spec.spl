@@ -1,0 +1,766 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S3)
+# bug: doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md (Open, item 1)
+# bug: doc/08_tracking/bug/seed_jit_field_store_array_copy_never_freed_2026-11-04.md
+#
+# Slice S3 of the seed JIT's proven-unique array release adds two things to
+# slices S1 and S2 (jit_block_array_release_spec.spl, ..._s2_spec.spl):
+#
+# - A local bound to the result of a free function is released when every
+#   co-compiled definition of that function returns a FRESH scalar array on
+#   every path: a literal or repeat, a local holding one that no other name
+#   can reach, or the result of another such function.
+# - A field store `obj.f = local` no longer disqualifies the local. The store
+#   copies, so the local is still released; when the store is the last
+#   mention of the local in its declaring statement list the field takes the
+#   buffer over instead (no copy, no release).
+#
+# Positive examples: 1,000 iterations leave at most 2 live arrays (fresh
+# results) or at most 1,002 (field stores: the REPLACED field value is not
+# released by this slice, one array per store). Negative examples: the
+# function's result has another holder, so nothing may be freed and every
+# kept array still reads its own values afterwards.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_free_count() -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+struct Holder:
+    xs: [i64]
+    n: i64
+
+class Back:
+    host_buf: [u32]
+    other_buf: [u32]
+    w: i64
+
+    me store_last(n: i64) -> i64:
+        val px = [7u32; n]
+        self.host_buf = px
+        n
+
+    me store_last_filled(n: i64) -> i64:
+        var px = [7u32; n]
+        px[1] = 9u32
+        val k = rd32(px, 1)
+        self.host_buf = px
+        k
+
+    me store_var_index_only(n: i64) -> i64:
+        var px = [7u32; n]
+        px[0] = 9u32
+        self.host_buf = px
+        n
+
+    me store_fresh_call(n: i64) -> i64:
+        val px = make_bare(n)
+        self.host_buf = px
+        n
+
+    me store_then_read(n: i64) -> i64:
+        var px = [7u32; n]
+        self.host_buf = px
+        px[0] = 99u32
+        rd32(px, 0)
+
+    me store_after_early_return(n: i64) -> i64:
+        val px = [7u32; n]
+        if n > 1000000:
+            return -1
+        self.host_buf = px
+        n
+
+    me store_in_branch(n: i64, on: bool) -> i64:
+        val px = [7u32; n]
+        if on:
+            self.host_buf = px
+        n
+
+    me store_twice(n: i64) -> i64:
+        val px = [7u32; n]
+        self.host_buf = px
+        self.other_buf = px
+        n
+
+    me store_and_return(n: i64) -> [u32]:
+        val px = [7u32; n]
+        self.host_buf = px
+        px
+
+    me store_in_loop(n: i64) -> i64:
+        val px = [7u32; n]
+        var i = 0
+        while i < 3:
+            self.host_buf = px
+            self.host_buf[0] = 50u32
+            i = i + 1
+        n
+
+var g_arr: [i64] = [1, 2, 3]
+var g_rows: [[i64]] = []
+
+fn live_arrays() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+
+fn rd(b: [i64], i: i64) -> i64:
+    b[i]
+
+fn rd32(b: [u32], i: i64) -> i64:
+    b[i] as i64
+
+# ---- functions that return a fresh array ---------------------------------------
+
+fn make_bare(n: i64) -> [u32]:
+    [7u32; n]
+
+fn make_lit(n: i64) -> [i64]:
+    [n, n + 1, n + 2]
+
+fn make_lit_fv(n: i64) -> [i64]:
+    [n, n + 1, n + 2]
+
+fn make_chain(n: i64) -> [u32]:
+    make_bare(n)
+
+fn make_filled(n: i64) -> [i64]:
+    var a = [0; 4]
+    a[0] = n
+    a[3] = rd(a, 0) + 1
+    a
+
+fn make_from_call(n: i64) -> [i64]:
+    val a = make_lit(n)
+    a[1] = 40
+    a
+
+fn make_either(n: i64) -> [i64]:
+    if n % 2 == 0:
+        return [n, 2, 2]
+    [n, 3, 3]
+
+fn make_empty_or(n: i64) -> [i64]:
+    if n % 2 == 0:
+        return []
+    [n, 1]
+
+fn make_rec(n: i64) -> [i64]:
+    if n <= 0:
+        return [7, 8, 9]
+    make_rec(n - 1)
+
+# ---- functions whose result has another holder ---------------------------------
+
+fn ident(x: [i64]) -> [i64]:
+    x
+
+fn get_global() -> [i64]:
+    g_arr
+
+fn get_field(h: Holder) -> [i64]:
+    h.xs
+
+fn make_kept(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    g_rows.push(a)
+    a
+
+fn make_aliased(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    val b = a
+    g_rows.push(b)
+    a
+
+fn make_maybe_global(n: i64) -> [i64]:
+    if n % 2 == 0:
+        return g_arr
+    [n, 5, 5]
+
+fn make_via_ident(n: i64) -> [i64]:
+    ident(g_arr)
+
+fn make_captured(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    val f = \k: k + a[0]
+    g_arr[2] = f(0)
+    a
+
+# ---- positive bodies -----------------------------------------------------------
+
+fn p_fresh_index() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val px = make_bare(8)
+        acc = acc + (px[5] as i64)
+        i = i + 1
+    acc
+
+fn p_fresh_borrowed() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val px = make_bare(8)
+        acc = acc + rd32(px, 5)
+        i = i + 1
+    acc
+
+fn p_fresh_annotated() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val px: [u32] = make_bare(8)
+        acc = acc + (px[5] as i64)
+        i = i + 1
+    acc
+
+fn p_fresh_chain() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val px = make_chain(8)
+        acc = acc + (px[5] as i64)
+        i = i + 1
+    acc
+
+fn p_fresh_filled() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_filled(i)
+        acc = acc + a[3] - a[0]
+        i = i + 1
+    acc
+
+fn p_fresh_from_call() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_from_call(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc
+
+fn p_fresh_either() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_either(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc
+
+fn p_fresh_empty_or() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_empty_or(i)
+        acc = acc + a.len()
+        i = i + 1
+    acc
+
+fn p_fresh_rec() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_rec(3)
+        acc = acc + a[2]
+        i = i + 1
+    acc
+
+fn use_big(n: i64) -> i64:
+    val px = make_bare(n)
+    px[5] as i64
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# ---- negative bodies -----------------------------------------------------------
+
+fn n_ident() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = ident(g_arr)
+        acc = acc + a[0]
+        i = i + 1
+    acc + g_arr[0] + g_arr[1]
+
+fn n_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = get_global()
+        acc = acc + a[1]
+        i = i + 1
+    acc + g_arr[0] + g_arr[1]
+
+fn n_field(h: Holder) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = get_field(h)
+        acc = acc + a[1]
+        i = i + 1
+    acc + h.xs[0] + h.xs[2]
+
+fn n_kept() -> i64:
+    g_rows = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_kept(i)
+        acc = acc + a[1]
+        i = i + 1
+    var j = 0
+    while j < g_rows.len():
+        acc = acc + g_rows[j][0]
+        j = j + 1
+    acc
+
+fn n_aliased() -> i64:
+    g_rows = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_aliased(i)
+        acc = acc + a[1]
+        i = i + 1
+    var j = 0
+    while j < g_rows.len():
+        acc = acc + g_rows[j][0]
+        j = j + 1
+    acc
+
+fn n_maybe_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_maybe_global(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc + g_arr[0] + g_arr[1]
+
+fn n_via_ident() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_via_ident(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc + g_arr[0] + g_arr[1]
+
+fn n_captured() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_captured(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc
+
+fn n_function_value() -> i64:
+    val f = make_lit_fv
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = f(i)
+        acc = acc + a[1] - a[0]
+        i = i + 1
+    acc
+
+fn n_result_returned(n: i64) -> [i64]:
+    val a = make_lit(n)
+    a
+
+fn n_result_stored_global() -> i64:
+    g_rows = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_lit(i)
+        g_rows.push(a)
+        acc = acc + a[1] - a[0]
+        i = i + 1
+    var j = 0
+    while j < g_rows.len():
+        acc = acc + g_rows[j][0]
+        j = j + 1
+    acc
+
+# ---- todo 878: the character array of a text loop ------------------------------
+# `for ch in s.chars()` and `for ch in s` walk a fresh `rt_string_chars` array
+# no other binding can reach; the loop releases it where it exits.
+
+fn chars_len_sum(s: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        n = n + ch.len()
+    n
+
+fn text_len_sum(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        n = n + ch.len()
+    n
+
+fn chars_until(s: text, stop: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        if ch == stop:
+            break
+        n = n + 1
+    n
+
+fn chars_find(s: text, want: text) -> i64:
+    var i = 0
+    for ch in s.chars():
+        if ch == want:
+            return i
+        i = i + 1
+    -1
+
+fn chars_kept(s: text) -> [text]:
+    var out: [text] = []
+    for ch in s.chars():
+        out.push(ch)
+    out
+
+fn chars_loop(n: i64, s: text, mode: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        if mode == 0:
+            acc = acc + chars_len_sum(s)
+        elif mode == 1:
+            acc = acc + text_len_sum(s)
+        elif mode == 2:
+            acc = acc + chars_until(s, "e")
+        else:
+            acc = acc + chars_find(s, "c")
+        i = i + 1
+    acc
+
+describe "seed JIT releases a local bound to a fresh call result":
+    it "indexed: val px = make_bare(n); px[5]":
+        step("Verify: 1,000 calls leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_index()).to_equal(7000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "lent to a borrowing callee: rd32(px, 5)":
+        step("Verify: the result is released after the borrowing call")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_borrowed()).to_equal(7000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "annotated local: val px: [u32] = make_bare(n)":
+        step("Verify: the annotation does not block the release")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_annotated()).to_equal(7000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee returns another fresh call":
+        step("Verify: freshness carries through a forwarding function")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_chain()).to_equal(7000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee fills a local and returns it":
+        step("Verify: a result local that is only indexed and lent is fresh")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_filled()).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee returns a local bound to a fresh call":
+        step("Verify: the inner result is handed out, not released in the callee")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_from_call()).to_equal(40000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee returns a literal on every path":
+        step("Verify: an early return and the tail are both fresh")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_either()).to_equal(2500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee returns an empty literal on one path":
+        step("Verify: `return []` is a fresh array like any other literal")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_empty_or()).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "recursive callee":
+        step("Verify: recursion bottoms out in a literal")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_rec()).to_equal(9000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "a 1,000,000-element result does not grow RSS per call":
+        step("Verify: 20 calls of 8 MB each stay under 16 MB of growth")
+        var acc = use_big(1000000) + use_big(1000000)
+        val before = _rss_kb()
+        var i = 0
+        while i < 20:
+            acc = acc + use_big(1000000)
+            i = i + 1
+        val after = _rss_kb()
+        expect(acc).to_equal(154)
+        expect(before > 0).to_equal(true)
+        print "[rss] fresh call result 1M u32 x20: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+describe "seed JIT keeps a call result that has another holder":
+    it "callee returns its parameter":
+        step("Verify: the global the result aliases still reads its values")
+        g_arr = [1, 2, 3]
+        val frees = rt_heap_free_count()
+        expect(n_ident()).to_equal(1003)
+        expect(rt_heap_free_count() - frees <= 2).to_equal(true)
+        expect(g_arr[2]).to_equal(3)
+
+    it "callee returns a global":
+        step("Verify: the global survives 1,000 calls")
+        g_arr = [1, 2, 3]
+        expect(n_global()).to_equal(2003)
+        expect(g_arr[2]).to_equal(3)
+
+    it "callee returns a field of its parameter":
+        step("Verify: the field survives 1,000 calls")
+        val h = Holder(xs: [5, 6, 7], n: 0)
+        expect(n_field(h)).to_equal(6012)
+        expect(h.xs[1]).to_equal(6)
+
+    it "callee pushes the result into a global first":
+        step("Verify: every kept row still reads its own value")
+        val before = live_arrays()
+        expect(n_kept()).to_equal(500500)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "callee aliases the result local before returning it":
+        step("Verify: every aliased row still reads its own value")
+        expect(n_aliased()).to_equal(500500)
+
+    it "callee returns a global on one path":
+        step("Verify: one non-fresh path keeps every result")
+        g_arr = [1, 2, 3]
+        expect(n_maybe_global()).to_equal(3503)
+        expect(g_arr[2]).to_equal(3)
+
+    it "callee returns the result of a non-fresh call":
+        step("Verify: freshness does not carry through ident")
+        g_arr = [1, 2, 3]
+        expect(n_via_ident()).to_equal(2003)
+        expect(g_arr[2]).to_equal(3)
+
+    it "callee captures the result local":
+        step("Verify: a captured result is kept")
+        val before = live_arrays()
+        expect(n_captured()).to_equal(1000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "function value call":
+        step("Verify: a call through a function value is not summarized")
+        val before = live_arrays()
+        expect(n_function_value()).to_equal(1000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "caller returns the result":
+        step("Verify: a returned result reaches the caller intact")
+        val a = n_result_returned(4)
+        expect(a[0] + a[1] + a[2]).to_equal(15)
+
+    it "caller pushes the result into a global":
+        step("Verify: every kept row still reads its own value")
+        expect(n_result_stored_global()).to_equal(500500)
+
+describe "seed JIT field store of an array local":
+    it "last mention: the field takes the buffer over":
+        step("Verify: one array per store stays (the replaced value), not two")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_last(4)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf.len()).to_equal(4)
+        expect(b.host_buf[3] as i64).to_equal(7)
+
+    it "last mention after index stores and a borrowing call":
+        step("Verify: the filled buffer reaches the field")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_last_filled(4)
+            i = i + 1
+        expect(acc).to_equal(9000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf[1] as i64).to_equal(9)
+        expect(b.host_buf[0] as i64).to_equal(7)
+
+    it "var with index stores only, dead after the store":
+        step("Verify: the move pass hands the buffer over and nothing releases it")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_var_index_only(4)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf.len()).to_equal(4)
+        expect(b.host_buf[0] as i64).to_equal(9)
+        expect(b.host_buf[1] as i64).to_equal(7)
+
+    it "last mention of a fresh call result":
+        step("Verify: a call result is handed to the field")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_fresh_call(4)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf[2] as i64).to_equal(7)
+
+    it "local used after the store: the store copies and the local is released":
+        step("Verify: a later write to the local does not reach the field")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_then_read(4)
+            i = i + 1
+        expect(acc).to_equal(99000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(b.host_buf[0] as i64).to_equal(7)
+
+    it "early return before the store":
+        step("Verify: the return edge releases, the store edge hands over")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_after_early_return(4)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf[3] as i64).to_equal(7)
+
+    it "store inside a branch: copy, then release at block end":
+        step("Verify: both branches leave at most the replaced value")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_in_branch(4, i % 2 == 0)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 502).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(b.host_buf[3] as i64).to_equal(7)
+
+    it "two stores of one local give two buffers":
+        step("Verify: a write through one field does not reach the other")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        expect(b.store_twice(4)).to_equal(4)
+        b.host_buf[0] = 1u32
+        b.other_buf[1] = 2u32
+        expect(b.host_buf[0] as i64).to_equal(1)
+        expect(b.host_buf[1] as i64).to_equal(7)
+        expect(b.other_buf[0] as i64).to_equal(7)
+        expect(b.other_buf[1] as i64).to_equal(2)
+
+    it "stored then returned: the result and the field are two buffers":
+        step("Verify: a write to the returned array does not reach the field")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        var got = b.store_and_return(4)
+        got[0] = 3u32
+        expect(got[0] as i64).to_equal(3)
+        expect(b.host_buf[0] as i64).to_equal(7)
+        expect(b.host_buf.len()).to_equal(4)
+
+    it "store inside a loop copies on every iteration":
+        step("Verify: the field's own write never reaches the local")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        expect(b.store_in_loop(4)).to_equal(4)
+        expect(b.host_buf[0] as i64).to_equal(50)
+        expect(b.host_buf[1] as i64).to_equal(7)
+
+describe "seed JIT releases the character array of a text loop (todo 878)":
+    it "for ch in s.chars() falls through":
+        step("Verify: 1,000 loops leave the live-array count flat")
+        val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+        val frees = rt_heap_free_count()
+        expect(chars_loop(1000, "abcdefghij", 0)).to_equal(10000)
+        expect(rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "for ch in s falls through":
+        step("Verify: 1,000 loops leave the live-array count flat")
+        val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+        expect(chars_loop(1000, "abcdefghij", 1)).to_equal(10000)
+        expect(rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before <= 2).to_equal(true)
+
+    it "break out of for ch in s.chars()":
+        step("Verify: 1,000 loops leave the live-array count flat")
+        val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+        expect(chars_loop(1000, "abcdefghij", 2)).to_equal(4000)
+        expect(rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before <= 2).to_equal(true)
+
+    it "return out of for ch in s.chars()":
+        step("Verify: 1,000 loops leave the live-array count flat")
+        val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+        expect(chars_loop(1000, "abcdefghij", 3)).to_equal(2000)
+        expect(rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before <= 2).to_equal(true)
+
+    it "characters kept from the loop outlive its array":
+        step("Verify: the stored characters still read their own values")
+        val kept = chars_kept("héllo")
+        expect(kept.len()).to_equal(5)
+        expect(kept[1]).to_equal("é")
+        expect(kept[4]).to_equal("o")

@@ -1,0 +1,41 @@
+"""
+Guard against the external process dependencies behind the Windows ponytail
+hook timeouts. The fixture makes external commands unavailable to each hook
+while the launcher retains its normal tools for setup and cleanup.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv, process_run_bounded}
+
+fn fork_dependency_fixture() -> text:
+    val lines: [text] = [
+        "set -eu",
+        "root=$(mktemp -d)",
+        "trap 'rm -rf \"$root\"' EXIT",
+        "mkdir \"$root/empty-path\"",
+        "launcher=$(command -v sh)",
+        "CLAUDE_PROJECT_DIR=$(pwd -P)",
+        "PONYTAIL_LEVEL_FILE=\"$root/level\"",
+        "export CLAUDE_PROJECT_DIR PONYTAIL_LEVEL_FILE",
+        "printf 'lite\\n' > \"$PONYTAIL_LEVEL_FILE\"",
+        "PATH=\"$root/empty-path\" \"$launcher\" -c '. \"$CLAUDE_PROJECT_DIR/.claude/hooks/ponytail-session-start.shs\"'",
+        "printf '\\173\"prompt\":\"Ordinary verification fixture\"\\175\\n' | PATH=\"$root/empty-path\" \"$launcher\" -c '. \"$CLAUDE_PROJECT_DIR/.claude/hooks/ponytail-prompt.shs\"' > \"$root/prompt.stdout\"",
+        "test ! -s \"$root/prompt.stdout\"",
+        "IFS= read -r level < \"$PONYTAIL_LEVEL_FILE\"",
+        "printf 'ordinary-level=%s\\n' \"$level\""
+    ]
+    lines.join("\n")
+
+describe "ponytail hook external command dependency":
+    it "starts in lite mode and handles an ordinary prompt with an empty PATH":
+        step("Source each release hook with external commands unavailable")
+        val (shell_bin, shell_args) = resolve_shell_argv(fork_dependency_fixture())
+        if not is_posix_shell_argv(shell_bin):
+            fail("A POSIX shell is required for the ponytail hook fixture")
+        else:
+            val (out, err, code) = process_run_bounded(shell_bin, shell_args, 60000, 65536)
+            expect(code).to_equal(0)
+            expect(err).to_equal("")
+            expect(out).to_contain("PONYTAIL MODE ACTIVE — level: lite")
+            expect(out).to_contain("ordinary-level=lite")

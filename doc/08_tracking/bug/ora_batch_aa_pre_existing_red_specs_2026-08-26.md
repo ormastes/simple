@@ -134,3 +134,108 @@ field_dict_method, index_obj_mutate_big) observe a mutated receiver through a
 previously-taken alias on the current seed. This live interpreter-semantics
 divergence is NOT one of this record's listed rows; if it is not already owned
 by the nested_array / module_var family it deserves its own record.
+
+## 2026-11-29 macOS arm64 Metal spec repair (`work/p3-mac-bugs-20261129`)
+
+- Restored stripped symbols in `test/03_system/gpu/metal_backend_mac_host_spec.spl` (`MetalBackend`, `rgb`, `MSL_MICRO_DIAGNOSTIC`, `MSL_MICRO_CHECK`, `receipt_value`) and fixed the unescaped string interpolation `{name}` -> `{{name}}` on line 68.
+- Executed on macOS arm64 via `_work_overlay_root`: **2/4 examples passed** (Metal source-emission markers + windowless MSL micro diagnostic boundedness); **2/4 examples failed** honestly without a Stage-4 admitted `trusted-build.env` / compiled Metal runtime (`requires the canonical native compile and readback receipt` exited 1 without `trusted-build.env`; `renders exact pixels through production Metal without a CPU mirror` returned empty `read_pixels_with_source().pixels` in interpreter mode).
+- `ora_batch_aa_pre_existing_red_specs_2026-08-26` remains `open` (tracks ~35 other lanes' red specs).
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`, 12-spec sample):
+- Now passing: `test/03_system/app/lib/feature/common_compression_framework_spec.spl` (6/6 OK), `test/03_system/app/ui/feature/backend_isolation_gate_spec.spl` (9/9 OK).
+- Removed/missing: `test/unit/lib/std/ml/tracking/run_spec.spl` (not on disk).
+- Blocked: `test/03_system/app/mcp_cmdline/mcp_cmdline_handshake_spec.spl` (`outcome=BLOCKED`, 3/3).
+- Still failing: `dma_driver_spec.spl` (0/1), `scheduler_isolation_spec.spl` (0/1), `legacy_web_gui_wm_font_route_spec.spl` (1/2), `fileio_protection_spec.spl` (24/27), `host_cpu_runtime_variants_spec.spl` (10/11), `js_vm_reclamation_spec.spl` (0/4), `error_recovery_spec.spl` (2/44), `simple_wm_render_provenance_spec.spl` (`parse-error`).
+
+
+## Update 2026-11-30 — lane p3-x2 (Windows): 3 rows fixed, 9 rows re-pathed
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`.
+
+**Fixed (root cause, no assertion weakened):**
+- `test/01_unit/app/mcp_unit/fileio_protection_spec.spl`: 24/27 -> **27/27 PASS**.
+  A merge splice in `src/lib/nogc_async_mut/mcp/fileio_protection.spl` had moved the last four
+  `engine.add_rule(...)` lines of `add_default_rules` (`*.lock`, `src/`, `test/`, `doc/`) to the
+  end of `workspace_root_allowed_entry(name)`. That broke two things:
+  - The function no longer returned `allowed.contains(name)`.
+  - Its trailing statement referenced an unbound `engine`, so the 3 root-policy examples died with
+    `variable engine not found`. The defaults engine was also missing its four rules.
+
+  The lines were moved back. `nogc_sync_mut` re-exports this file.
+- `test/01_unit/os/dma_driver_spec.spl` and `test/01_unit/os/scheduler_isolation_spec.spl`: 0/1 -> **1/1 PASS**.
+  The "Module Suite" example asserts `g_failures == 0`, but the counter was never declared. It was
+  lost when the `print("PASS/FAIL: ...")` suites were wrapped in sspec. `var g_failures = 0` is now
+  declared and incremented on every `FAIL:` branch (20 per file). All 40 sub-suites print `PASS:`, and none print `FAIL:`.
+
+**Rows whose paths no longer exist, with their current paths** (rows retired from `test/unit` and
+`test/system` by the 2026-11 tree consolidations):
+
+| listed | current |
+|---|---|
+| `test/system/app/compiler/feature/all_regions_spec.spl` | `test/03_system/app/compiler/feature/all_regions_spec.spl` |
+| `test/system/app/simpleos/feature/simpleos_proton_substrate_spec.spl` | `test/03_system/app/simpleos/feature/simpleos_proton_substrate_spec.spl` |
+| `test/system/app/tooling/feature/warning_allow_root_cause_cleanup_spec.spl` | `test/03_system/app/tooling/feature/...` (+ `test/03_system/quality/code_quality/...`) |
+| `test/system/os_network_spec.spl` | `test/03_system/os/os_network_spec.spl` |
+| `test/system/t32_tools/qemu_manual_spec.spl` | `test/03_system/hardware/t32_tools/qemu_manual_spec.spl` |
+| `test/unit/app/test_runner/driver_spec.spl` | `test/01_unit/app/test_runner/driver_spec.spl` |
+| `test/unit/compiler/common/config_spec.spl` | `test/01_unit/compiler/common/config_spec.spl` |
+| `test/unit/lib/std/ml/tracking/run_spec.spl` | `test/01_unit/lib/std/ml/tracking/run_spec.spl` (now `@tag:in-development`, see `lib_specs_import_133_modules_that_do_not_exist_2026-08-04`) |
+| `test/01_unit/os/services/vfs/.spipe_wrapped_entry_vfs_boot_nvme_lease_spec.spl` | transient spipe wrapper, not a tracked spec, so the row is invalid |
+
+**Re-checked, still red:** `js_vm_reclamation_spec` stays at 0/4. Every example fails with the deliberate
+`RED: generation-safe JS VM reclamation is not implemented` (REQ-WEB-BROWSER-016..018), so this is a
+feature gap owned by the browser lane.
+
+Status stays **open**: many other rows remain, and most need lanes other than this one
+(macOS, board, QEMU, browser).
+
+## Update 2026-11-30 — lane p3-z3 (Windows): 1 row fixed, 1 fix unverified, 1 unblocked to execution, 10 rows now green, causes for the rest
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`
+(base `c307391b76f`, origin/release/1.0.0).
+
+**Fixed (root cause, no assertion weakened):**
+- `test/01_unit/os/kernel/arch/syscall_dispatch_spec.spl`: 0/11 -> **11/11 PASS**. Every example died with
+  `semantic: function expect_eq not found` / `expect_true not found`. The spec imported
+  `std.spec.{describe, it, expect_eq, expect_true}`, and neither helper exists in `std.spec`. The 59 calls now
+  use the std matcher (`expect(X).to_equal(N)`, `expect(cond).to_equal(true)`). Every value and comparison is unchanged.
+  Flip probe: setting `SYS_DEBUG_WRITE` to 61 turns the spec 9/11 (2 failed), so the assertions are live.
+- **Fix implemented, NOT verified:** `test/03_system/app/compiler/feature/host_cpu_runtime_variants_spec.spl` (10/11): the red example ran
+  `cd <repo root> && cargo test -p simple-simd ...`. There is no `Cargo.toml` at the repo root (the workspace
+  lives at `src/compiler_rust/`), so cargo exited **101**. Measured: `cargo test -p simple-simd --lib --offline`
+  at the root gives `error: could not find Cargo.toml in C:\dev\lanes\p3-z3`, rc=101. `cargo pkgid -p simple-simd` in
+  `src/compiler_rust` resolves `simple-simd@1.0.0-rc.1`. The command now `cd`s to `src/compiler_rust`.
+  **Not re-run:** the example cold-builds the simd crate, and this lane is barred from native builds
+  (low host memory). Verification is pending on a build-capable host.
+- `test/03_system/os/wm/simple_wm_render_provenance_spec.spl`: parse-error -> **executes 5 examples** (still 0/5).
+  A stray unterminated `"""` at line 8 made the file unparseable. With it removed, the remaining causes are honest:
+  - 3 examples call the spec's own deliberate `fail("runtime helper must ...")` scaffolds.
+  - 2 examples call helpers that are not defined anywhere: `demo_scene`, `provenance_frame`,
+    `frame_matches_scene`, and the variable `restored`.
+  - `shared_wm_scene_chrome` and `simple_gui_internal_window_scene` exist in `src/lib/common/ui/window_scene.spl`
+    but are not imported.
+  This is half-authored test content, owned by the WM lane.
+
+**Now green at tip (no change by this lane; rows are stale):** `quickcheck_spec` 61/61,
+`bootstrap_expr_args_source_spec` 1/1, `test_runner/driver_spec` 1/1, `compiler/common/config_spec` 6/6,
+`qemu_runner_tool_validator_spec` 2/2, `usage/actors_spec` 3/3, `winit_ordered_committed_text_spec` 3/3,
+`all_regions_spec` 4/4, `simpleos_wine_process_tls_dispatch_spec` 2/2, `simpleos_arm64_evidence_tooling_spec` 1/1.
+
+**Still red, with precise causes:**
+- `error_recovery_spec` 2/44: the spec has no imports and targets an API that does not exist. These types are absent
+  from `src/`: `ContextualSyntaxError`, `FixSuggestion(s)` and `ErrorBuilder`. `CommonMistake` lives in
+  `src/compiler/10.frontend/parser/recovery.spl`, but it has no `message()`/`suggestion()` methods and no
+  `MissingCommaInDict`/`MissingCommaInStruct`/`PythonNone` variants. This is the stale-API shape, so it needs an owner
+  decision (implement the API or retire the spec).
+- `spipe_knowledge_compiler_spec` 0/5 and `spipe_knowledge_compiler_refactor_spec` 0/3: deliberate
+  `fail("DESIGN-SCAFFOLD: ...")` bodies. The refactor spec also calls `setup_spipe_knowledge_fixture`, which is defined
+  only in the sibling specs. This is a feature gap.
+- `nvfs_hosted_no_regression_spec` 2/5 has two causes:
+  - The shared fixture's `assert_mount_root_slash_is_dir` stats `"/nvfs/"`. `mount_path_canonical`
+    (`mount_table_support.spl:37`) deliberately rejects a trailing slash with `InvalidArg`.
+  - The open/read rows expect `/nvfs/README.TXT` on a freshly formatted NVFS volume, where it does not exist (`NotFound`).
+
+  The spec and the product policy disagree, which is an owner call. The assertions were not changed.
+- `legacy_web_gui_wm_font_route_spec` 1/2: browser/CSS route, postponed by lane policy.

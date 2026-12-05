@@ -305,3 +305,64 @@ The only genuine remainder stays the ~22-site `src/compiler/**`
 refactor-damage family owned by the `b0c98541d2a` / `9d4d16b106e2c` lane —
 out of scope for this record's `src/lib`/`src/app` metadata. Status: audit
 complete for the release branch; no code change made by this lane.
+
+## Fix 2026-11-30 (lane p3-z1, Windows) — `src/compiler/**` remainder fixed
+
+Fresh line-based classifier over all of `src/` on `origin/release/1.0.0`
+@`c307391b76f` (injection-tested both directions: planted `-> text` with
+`return Err`/`Ok` tail flagged, `-> Result<...>` and `Ok(v):` match arms not
+flagged, and a multi-line signature `fn f(\n a: i64\n) -> text:` flagged
+after fixing a skip bug that had hidden all multi-line signatures). 65 raw
+line hits, every one reviewed at source. **Genuine: 10 functions in 4 files,
+all fixed** (declared type changed to the Result the body already builds;
+every in-tree caller already did `is_ok()`/`unwrap()`/`match Ok`):
+
+| file | fn | new return type |
+|---|---|---|
+| `src/compiler/30.types/type_system/effects.spl` | `validate_sync_constraint`, `validate_suspension_context` | `Result<(), text>` |
+| `src/compiler/35.semantics/macro_contracts.spl` | `process_macro_contract` | `Result<MacroContractResult, text>` |
+| `src/compiler/70.backend/arch_rules.spl` | `parse_arch_rules_block` | `Result<[ArchRule], text>` |
+| `src/compiler/70.backend/linker/linker_wrapper_lib_support.spl` | `scan_libraries`, `scan_libraries_with_provider` | `Result<[LibraryInfo], text>` |
+| same | `resolve_symbols_from_libraries` | `Result<[ResolvedModule], text>` |
+| same | `extract_undefined_symbols` | `Result<[UndefinedSymbol], text>` |
+| same | `link_with_libraries` | `Result<text, text>` (tail is `link_to_native`'s `Result<text, text>`) |
+| same | `extract_objects_from_resolved` | `Result<[text], text>` |
+
+Earlier-named sites now gone or already correct: `predicate_parser.spl`,
+`dim_constraints.spl`, `blocks/*`, `linker_context.spl`, `vulkan_backend.spl`,
+`95.interp/execution/mod.spl` produced no hit. `99.loader/module_resolver/*`
+use `T | CompileError` unions (a distinct shape, excluded, not changed).
+
+False positives (all reviewed): `val x: Result<..> = if ... else: Err(..)`
+sub-expressions (`incremental.spl:710`, `driver_hir_pipeline_lowering.spl`
+x3, `driver_pipeline_lowering.spl:755`, `tmux_panel.spl`, `wire_dispatch.spl`,
+`ssod_server_v1.spl`), `Result`-typed lambdas inside the fn
+(`a2ui_hot_swap_bridge.spl:115`, `host_*_v3.spl`, `host_policy_installation_owner_v1.spl`),
+`Ok(rows)` as a constructor argument (`pure_database.spl:3791`), custom enum
+`_DerTlv.Err(msg:)` (`rsa_fallback.spl`), and `extern fn` lines that the
+classifier joined to the next lines (`upx.spl` x12, `registry_client.spl`,
+`compiler_rust/lib/std/**`).
+
+Verification (`C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>
+--mode=interpreter`, `SIMPLE_LIB=src`):
+- `test/01_unit/compiler/semantics/macro_contracts_spec.spl` 10/10
+- `test/01_unit/compiler/linker/linker_wrapper_lib_support_spec.spl` 3/3
+- new `test/01_unit/compiler/types/effect_validation_result_spec.spl` 4/4
+
+Not verified: the interpreter does not enforce declared return types, so
+these specs pass with or without the signature change — they pin behaviour,
+not the type. A typed check (HIR/native compile of these modules) was not
+run (no native builds on this host). `arch_rules.spl` has no spec that loads
+it (its `Token` / `parse_predicate` deps are local stubs). Status
+`fix-implemented-verification-pending`.
+
+Direct re-check of the earlier-named sites (not relying on a classifier miss):
+`00.common/predicate_parser.spl` has no `return Ok/Err` or bare tail in a
+non-Result fn. `30.types/dim_constraints.spl:585 generate_code -> text` only
+holds `return Err(...)` inside generated-code string literals.
+`15.blocks/blocks/error_helpers.spl:29` is a docstring example.
+`70.backend/backend/vulkan_backend.spl:530 compile_instruction` has a 16-line
+signature that ends `-> Result<(), CompileError>`. `95.interp/execution/mod.spl`
+is clean, and no `linker_context.spl` exists any more. Classifier limits: it
+skips signatures longer than 15 lines and `fn` lines it cannot match to a
+`-> T:` return type.

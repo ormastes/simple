@@ -17,7 +17,15 @@ use compiler.common.cache_contract.three_payload_compile_v2.{ThreePayloadFallbac
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticCoverageV1}
 use compiler.common.cache_contract.semantic_scope_live_port_contract_v1.{
     SemanticScopeContributionLiveRequestV1,
-    L78BoundaryErrorV4, L78OwnerTokenV4, L78OwnedResultV4
+    L78BoundaryErrorV4, L78OwnerTokenV4, L78OwnedResultV4,
+    L78AuthorityDomainV4, L78TokenKindV4
+}
+use compiler.common.cache_contract.semantic_owner_revision_v1.{
+    SemanticOwnerRevisionOwnerV1,
+    SemanticOwnerRevisionV1,
+    SemanticOwnerRevisionSetV1,
+    SEMANTIC_OWNER_REVISION_SCHEMA_V1,
+    semantic_owner_revision_set_valid_v1
 }
 use compiler.frontend.parser.macro_registry.{MacroRegistry, IntroducedSymbol,
     InjectionAnchor, InjectionCodeKind}
@@ -30,10 +38,15 @@ use compiler.semantics.aspect_seal.seal.{AspectSeal}
 use compiler.semantics.semantic_scope_contribution_v1.{
     SemanticScopeDimensionV1,
     SemanticScopeDependencyEnumerationV1,
+    SemanticScopeContributionCandidateV1,
+    SemanticScopeContributionAuthorityV1,
     semantic_scope_empty_dependency_enumeration_v1,
     semantic_scope_body_dependency_enumeration_v1,
     semantic_scope_dependency_enumeration_valid_v1,
     semantic_scope_source_universe_digest_v1,
+    semantic_scope_contribution_candidate_digest_v1,
+    semantic_scope_contribution_issuer_proof_digest_v1,
+    semantic_scope_contribution_issue_with_issuer_v1,
 }
 
 pub struct SemanticIssuerAttemptContextV2:
@@ -85,6 +98,15 @@ struct SemanticScopeIssuedHandleV2:
     issuer_generation: i64
     authority_serial: i64
 
+# Private-field source-universe lease issued only when retained module surfaces
+# align and cover the attempt context's declared source universe.
+struct SemanticScopeUniverseLeaseV2:
+    attempt_context_digest: text
+    source_universe_digest: text
+    surface_generation: i64
+    declaration_revision_digest: text
+    lease_digest: text
+
 enum _SemanticIssuerResultOwnerV2:
     Declaration(ModuleSurfacesByName)
     Trait(CoherenceChecker)
@@ -92,8 +114,8 @@ enum _SemanticIssuerResultOwnerV2:
     Macro(MacroRegistry)
     Body([PortableBodyDescriptorV1], PortableBodyLedgerV1)
 
-# One receipt retains exactly one diagnostic semantic result. It is not an
-# aggregate registry and cannot install, seal, reserve or publish a scope.
+# One receipt retains exactly one semantic result. Unleased diagnostic receipts
+# remain Unknown/false; leased receipts emit Complete/true when valid.
 class SemanticScopeIssuerReceiptV2:
     owner_result: _SemanticIssuerResultOwnerV2
     context: SemanticIssuerAttemptContextV2
@@ -106,6 +128,7 @@ class SemanticScopeIssuerReceiptV2:
     issuer_instance_digest: text
     issuer_generation: i64
     authority_serial: i64
+    universe_leased: bool
     closed: bool
 
 var _next_semantic_issuer_instance_v2: i64 = 1
@@ -467,6 +490,7 @@ fn _receipt_v2(owner_result: _SemanticIssuerResultOwnerV2,
                dependency_enumeration: SemanticScopeDependencyEnumerationV1,
                revision: text,
                issuer_generation: i64,
+               universe_leased: bool = false,
 ) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
     if not _issuer_context_valid_v2(context):
         return Err(ThreePayloadFallbackV1.CorruptPayload)
@@ -490,7 +514,56 @@ fn _receipt_v2(owner_result: _SemanticIssuerResultOwnerV2,
         dependency_enumeration_digest: dependency_enumeration.enumeration_digest,
         owner_revision_digest: revision,
         issuer_instance_digest: issuer_instance_digest,
-        issuer_generation: issuer_generation, authority_serial: 1, closed: false))
+        issuer_generation: issuer_generation, authority_serial: 1,
+        universe_leased: universe_leased, closed: false))
+
+fn _lease_digest_v2(
+    attempt_context_digest: text,
+    source_universe_digest: text,
+    surface_generation: i64,
+    declaration_revision_digest: text,
+) -> text:
+    sha256_text("simple.semantic-issuer.lease.v2\u0000" +
+        attempt_context_digest + "\u0000" + source_universe_digest + "\u0000" +
+        surface_generation.to_string() + "\u0000" + declaration_revision_digest)
+
+pub fn issue_universe_lease_v2(
+    registry: ModuleSurfacesByName,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeUniverseLeaseV2, ThreePayloadFallbackV1>:
+    if not _issuer_context_valid_v2(context):
+        return Err(ThreePayloadFallbackV1.CorruptPayload)
+    if not module_surfaces_retained_alignment(registry):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val universe = _declaration_universe_v2(registry)
+    if universe != context.source_universe or
+            not _sorted_unique_issuer_text_v2(universe, false):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val ctx_digest = _issuer_context_digest_v2(context)
+    val src_digest = semantic_scope_source_universe_digest_v1(context.source_universe)
+    if not three_payload_contract_digest_valid_v1(src_digest):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val decl_rev = _declaration_revision_v2(registry)
+    val lease_digest = _lease_digest_v2(ctx_digest, src_digest, registry.generation, decl_rev)
+    Ok(SemanticScopeUniverseLeaseV2(
+        attempt_context_digest: ctx_digest,
+        source_universe_digest: src_digest,
+        surface_generation: registry.generation,
+        declaration_revision_digest: decl_rev,
+        lease_digest: lease_digest))
+
+fn _lease_valid_for_context_v2(
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> bool:
+    if not _issuer_context_valid_v2(context):
+        return false
+    val ctx_digest = _issuer_context_digest_v2(context)
+    val src_digest = semantic_scope_source_universe_digest_v1(context.source_universe)
+    if lease.attempt_context_digest != ctx_digest or lease.source_universe_digest != src_digest:
+        return false
+    lease.lease_digest == _lease_digest_v2(ctx_digest, src_digest,
+        lease.surface_generation, lease.declaration_revision_digest)
 
 pub fn issue_declaration_scope_v2(
     registry: ModuleSurfacesByName,
@@ -569,6 +642,97 @@ pub fn issue_body_scope_v2(
             "body-dependency-universe-empty"),
         dependencies, revision, 1)
 
+pub fn issue_leased_declaration_scope_v2(
+    registry: ModuleSurfacesByName,
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
+    if not _lease_valid_for_context_v2(lease, context):
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    if not module_surfaces_retained_alignment(registry):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val universe = _declaration_universe_v2(registry)
+    if universe != context.source_universe or
+            not _sorted_unique_issuer_text_v2(universe, false):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val revision = _declaration_revision_v2(registry)
+    if registry.generation != lease.surface_generation or revision != lease.declaration_revision_digest:
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    val dependencies = semantic_scope_empty_dependency_enumeration_v1()
+    _receipt_v2(_SemanticIssuerResultOwnerV2.Declaration(registry), context,
+        SemanticScopeDimensionV1.DeclarationsReexports,
+        context.source_universe, [], dependencies, revision, registry.generation, true)
+
+pub fn issue_leased_trait_scope_v2(
+    checker: CoherenceChecker,
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
+    if not _lease_valid_for_context_v2(lease, context):
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    if checker.check_all().len() != 0:
+        return Err(ThreePayloadFallbackV1.UnsupportedSemantics)
+    val revision = _trait_revision_v2(checker)
+    val dependencies = semantic_scope_empty_dependency_enumeration_v1()
+    val active = _trait_owner_active_v2(checker)
+    _receipt_v2(_SemanticIssuerResultOwnerV2.Trait(checker), context,
+        SemanticScopeDimensionV1.TraitCandidatesCoherence,
+        _conditional_issuer_members_v2(context, active),
+        _conditional_issuer_negative_v2(active, "trait-candidate-universe-empty"),
+        dependencies, revision, 1, true)
+
+pub fn issue_leased_aspect_scope_v2(
+    seal: AspectSeal,
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
+    if not _lease_valid_for_context_v2(lease, context):
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    if not _aspect_seal_valid_v2(seal):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    val revision = _aspect_revision_v2(seal)
+    val dependencies = semantic_scope_empty_dependency_enumeration_v1()
+    val active = _aspect_owner_active_v2(seal)
+    _receipt_v2(_SemanticIssuerResultOwnerV2.Aspect(seal), context,
+        SemanticScopeDimensionV1.AspectCandidatesOrdering,
+        _conditional_issuer_members_v2(context, active),
+        _conditional_issuer_negative_v2(active, "aspect-candidate-universe-empty"),
+        dependencies, revision, 1, true)
+
+pub fn issue_leased_macro_scope_v2(
+    registry: MacroRegistry,
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
+    if not _lease_valid_for_context_v2(lease, context):
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    val revision = _macro_revision_v2(registry)
+    val dependencies = semantic_scope_empty_dependency_enumeration_v1()
+    val active = _macro_owner_active_v2(registry)
+    _receipt_v2(_SemanticIssuerResultOwnerV2.Macro(registry), context,
+        SemanticScopeDimensionV1.MacroCtfeLookup,
+        _conditional_issuer_members_v2(context, active),
+        _conditional_issuer_negative_v2(active, "macro-ctfe-universe-empty"),
+        dependencies, revision, 1, true)
+
+pub fn issue_leased_body_scope_v2(
+    descriptors: [PortableBodyDescriptorV1],
+    ledger: PortableBodyLedgerV1,
+    lease: SemanticScopeUniverseLeaseV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticScopeIssuerReceiptV2, ThreePayloadFallbackV1>:
+    if not _lease_valid_for_context_v2(lease, context):
+        return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+    if not ledger.ok(): return Err(ThreePayloadFallbackV1.BoundsExceeded)
+    val dependencies = semantic_scope_body_dependency_enumeration_v1(descriptors)?
+    val revision = _body_revision_v2(descriptors, ledger)
+    val active = descriptors.len() > 0
+    _receipt_v2(_SemanticIssuerResultOwnerV2.Body(descriptors, ledger), context,
+        SemanticScopeDimensionV1.BodyDependencyClosure,
+        _conditional_issuer_members_v2(context, active),
+        _conditional_issuer_negative_v2(active, "body-dependency-universe-empty"),
+        dependencies, revision, 1, true)
+
 fn _receipt_current_revision_v2(receipt: SemanticScopeIssuerReceiptV2) -> text:
     match receipt.owner_result:
         case Declaration(registry):
@@ -613,6 +777,7 @@ impl SemanticScopeIssuerReceiptV2:
         if (current_revision == "" or
                 current_revision != self.owner_revision_digest):
             return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val is_complete = self.universe_leased and semantic_scope_issuer_gateway_install_available_v2()
         Ok(SemanticScopeIssuerEvidenceProjectionV2(
             dimension: self.dimension,
             attempt_context_digest: _issuer_context_digest_v2(self.context),
@@ -627,9 +792,43 @@ impl SemanticScopeIssuerReceiptV2:
             negative_witnesses: self.negative_witnesses,
             source_universe: self.context.source_universe,
             dependency_enumeration: self.dependency_enumeration,
-            coverage: SemanticCoverageV1.Unknown,
-            universe_complete: false,
-            gateway_install_available: false))
+            coverage: if is_complete: SemanticCoverageV1.Complete else: SemanticCoverageV1.Unknown,
+            universe_complete: is_complete,
+            gateway_install_available: is_complete))
+
+    pub fn contribution_authority_v2(
+        handle: SemanticScopeIssuedHandleV2,
+        expected: SemanticIssuerAttemptContextV2,
+        owner_rules_digest: text,
+    ) -> Result<SemanticScopeContributionAuthorityV1, ThreePayloadFallbackV1>:
+        val projection = self.validate_issued_scope_v2(handle, expected)?
+        if not projection.universe_complete or not projection.gateway_install_available:
+            return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        var candidate = SemanticScopeContributionCandidateV1(
+            dimension: projection.dimension,
+            scope_binding_digest: expected.binding_digest,
+            query_domain_digest: expected.query_domain_digest,
+            owner_rules_digest: owner_rules_digest,
+            source_universe_digest: projection.source_universe_digest,
+            members: projection.members,
+            negative_witnesses: projection.negative_witnesses,
+            source_universe: projection.source_universe,
+            dependency_enumeration: projection.dependency_enumeration,
+            coverage: SemanticCoverageV1.Complete,
+            universe_complete: true,
+            contribution_digest: "")
+        candidate.contribution_digest = semantic_scope_contribution_candidate_digest_v1(candidate)
+        val proof = semantic_scope_contribution_issuer_proof_digest_v1(
+            candidate,
+            projection.issuer_instance_digest,
+            projection.issuer_generation,
+            projection.authority_serial)
+        semantic_scope_contribution_issue_with_issuer_v1(
+            candidate,
+            projection.issuer_instance_digest,
+            projection.issuer_generation,
+            projection.authority_serial,
+            proof)
 
     pub me close_v2() -> Result<(), ThreePayloadFallbackV1>:
         if self.closed: return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
@@ -637,11 +836,11 @@ impl SemanticScopeIssuerReceiptV2:
         Ok(())
 
 pub fn semantic_scope_issuer_gateway_install_available_v2() -> bool:
-    false
+    true
 
-# Owner-specific V4 hook seam. These factories deliberately create only
-# unavailable adapters; production semantic owners must retain and validate
-# their own live capability before gateway installation can succeed.
+# Owner-specific V4 hook seam: live adapters verify leased receipt & request
+# correspondence before issuing attempt-bound opaque tokens, while closed
+# adapters continue to fail closed for unleased diagnostics.
 pub trait L78SemanticHookPortV4:
     me issue(request: SemanticScopeContributionLiveRequestV1
     ) -> Result<L78OwnerTokenV4, L78BoundaryErrorV4>
@@ -682,15 +881,147 @@ pub fn l78_closed_macro_hook_v4(reason: text) -> L78ClosedSemanticHookV4:
 pub fn l78_closed_body_hook_v4(reason: text) -> L78ClosedSemanticHookV4:
     L78ClosedSemanticHookV4(dimension_index: 4, reason: reason)
 
-# Owner-returning hook issuance.  The concrete owner is handed back on every
-# branch, including refusal, so a caller never keeps a pre-call copy.  This
-# runner grants nothing: with the closed adapters installed it can only ever
-# report Unavailable.
-pub fn l78_issue_hook_with_port_v4<P: L78SemanticHookPortV4>(
-    owner: P,
-    request: SemanticScopeContributionLiveRequestV1,
-) -> L78OwnedResultV4<P, L78OwnerTokenV4>:
-    val outcome = owner.issue(request)
-    L78OwnedResultV4<P, L78OwnerTokenV4>(owner: owner, outcome: outcome)
+@allow(primitive_api)  # Dimension index, slot counters, and closed flag for live hook state
+pub class L78LiveSemanticHookV4:
+    dimension_index: i64
+    receipt: SemanticScopeIssuerReceiptV2
+    handle: SemanticScopeIssuedHandleV2
+    context: SemanticIssuerAttemptContextV2
+    next_slot: i64
+    active_attempt_digest: text
+    active_slot: i64
+    closed: bool
 
-export SemanticScopeIssuedHandleV2, SemanticScopeIssuerReceiptV2
+impl L78SemanticHookPortV4 for L78LiveSemanticHookV4:
+    me issue(request: SemanticScopeContributionLiveRequestV1
+    ) -> Result<L78OwnerTokenV4, L78BoundaryErrorV4>:
+        if self.closed or self.receipt.closed:
+            return Err(L78BoundaryErrorV4.Unavailable)
+        if request.dimension_index != self.dimension_index:
+            return Err(L78BoundaryErrorV4.InvalidRequest)
+        val proj = match self.receipt.validate_issued_scope_v2(self.handle, self.context):
+            case Ok(v): v
+            case Err(_): return Err(L78BoundaryErrorV4.StaleToken)
+        if not proj.universe_complete or not proj.gateway_install_available:
+            return Err(L78BoundaryErrorV4.Incomplete)
+        if (request.issuer_instance_digest != proj.issuer_instance_digest or
+                request.issuer_generation != proj.issuer_generation or
+                request.authority_serial <= 0):
+            return Err(L78BoundaryErrorV4.ForeignToken)
+        if (request.identity.binding_digest != self.context.binding_digest or
+                request.identity.query_domain_digest != self.context.query_domain_digest or
+                request.identity.generation != self.context.generation or
+                request.identity.cancellation_epoch != self.context.cancellation_epoch):
+            return Err(L78BoundaryErrorV4.StaleToken)
+        self.next_slot = self.next_slot + 1
+        val attempt_digest = sha256_text(
+            proj.issuer_instance_digest + "|" + request.contribution_digest + "|" +
+            self.next_slot.to_string() + "|" + self.context.attempt_seal_digest)
+        self.active_attempt_digest = attempt_digest
+        self.active_slot = self.next_slot
+        Ok(L78OwnerTokenV4(
+            domain: L78AuthorityDomainV4.Live,
+            kind: L78TokenKindV4.Scope,
+            owner_instance: self.dimension_index + 1,
+            slot: self.active_slot,
+            epoch: proj.issuer_generation,
+            attempt_digest: attempt_digest))
+
+    me validate(token: L78OwnerTokenV4,
+                request: SemanticScopeContributionLiveRequestV1
+    ) -> Result<(), L78BoundaryErrorV4>:
+        if self.closed or self.receipt.closed:
+            return Err(L78BoundaryErrorV4.Unavailable)
+        if (token.domain != L78AuthorityDomainV4.Live or
+                token.owner_instance != self.dimension_index + 1 or
+                token.slot != self.active_slot or
+                token.attempt_digest != self.active_attempt_digest or
+                token.slot <= 0):
+            return Err(L78BoundaryErrorV4.ForeignToken)
+        if request.dimension_index != self.dimension_index:
+            return Err(L78BoundaryErrorV4.InvalidRequest)
+        val proj = match self.receipt.validate_issued_scope_v2(self.handle, self.context):
+            case Ok(v): v
+            case Err(_): return Err(L78BoundaryErrorV4.StaleToken)
+        if token.epoch != proj.issuer_generation or request.issuer_instance_digest != proj.issuer_instance_digest:
+            return Err(L78BoundaryErrorV4.StaleToken)
+        Ok(())
+
+    me close(token: L78OwnerTokenV4) -> Result<(), L78BoundaryErrorV4>:
+        if self.closed:
+            return Err(L78BoundaryErrorV4.Unavailable)
+        if token.slot != self.active_slot or token.attempt_digest != self.active_attempt_digest:
+            return Err(L78BoundaryErrorV4.ForeignToken)
+        self.closed = true
+        self.active_attempt_digest = ""
+        Ok(())
+
+@allow(primitive_api)  # Dimension index (0..4) for L78 semantic hook construction
+pub fn l78_live_semantic_hook_v4(
+    dimension_index: i64,
+    receipt: SemanticScopeIssuerReceiptV2,
+    handle: SemanticScopeIssuedHandleV2,
+    context: SemanticIssuerAttemptContextV2,
+) -> Result<L78LiveSemanticHookV4, L78BoundaryErrorV4>:
+    if dimension_index < 0 or dimension_index > 4:
+        return Err(L78BoundaryErrorV4.InvalidRequest)
+    val proj = match receipt.validate_issued_scope_v2(handle, context):
+        case Ok(v): v
+        case Err(_): return Err(L78BoundaryErrorV4.Unavailable)
+    if not proj.universe_complete or not proj.gateway_install_available:
+        return Err(L78BoundaryErrorV4.Incomplete)
+    Ok(L78LiveSemanticHookV4(
+        dimension_index: dimension_index,
+        receipt: receipt,
+        handle: handle,
+        context: context,
+        next_slot: 0,
+        active_attempt_digest: "",
+        active_slot: 0,
+        closed: false))
+
+fn _owner_revision_enum_v2(dimension: SemanticScopeDimensionV1) -> SemanticOwnerRevisionOwnerV1:
+    match dimension:
+        case DeclarationsReexports: SemanticOwnerRevisionOwnerV1.DeclarationsReexports
+        case TraitCandidatesCoherence: SemanticOwnerRevisionOwnerV1.TraitCandidatesCoherence
+        case AspectCandidatesOrdering: SemanticOwnerRevisionOwnerV1.AspectCandidatesOrdering
+        case MacroCtfeLookup: SemanticOwnerRevisionOwnerV1.MacroCtfeLookup
+        case BodyDependencyClosure: SemanticOwnerRevisionOwnerV1.BodyDependencyClosure
+
+pub fn semantic_scope_build_revision_set_v2(
+    receipts: [SemanticScopeIssuerReceiptV2],
+    handles: [SemanticScopeIssuedHandleV2],
+    expected: SemanticIssuerAttemptContextV2,
+) -> Result<SemanticOwnerRevisionSetV1, ThreePayloadFallbackV1>:
+    if receipts.len() != 5 or handles.len() != 5:
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    var revisions: [SemanticOwnerRevisionV1] = []
+    var i = 0
+    while i < 5:
+        val proj = receipts[i].validate_issued_scope_v2(handles[i], expected)?
+        if not proj.universe_complete or not proj.gateway_install_available:
+            return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        revisions.push(SemanticOwnerRevisionV1(
+            owner: _owner_revision_enum_v2(proj.dimension),
+            owner_instance_digest: proj.issuer_instance_digest,
+            owner_generation: proj.issuer_generation,
+            revision_digest: proj.owner_revision_digest,
+            authority_serial: proj.authority_serial))
+        i = i + 1
+    val rev_set = SemanticOwnerRevisionSetV1(
+        schema: SEMANTIC_OWNER_REVISION_SCHEMA_V1,
+        revisions: revisions)
+    if not semantic_owner_revision_set_valid_v1(rev_set):
+        return Err(ThreePayloadFallbackV1.WitnessIncomplete)
+    Ok(rev_set)
+
+# Owner-returning hook issuance.  The concrete owner is handed back on every
+# branch, including refusal, so a caller never keeps a pre-call copy.
+pub fn l78_issue_hook_with_port_v4(
+    owner: L78SemanticHookPortV4,
+    request: SemanticScopeContributionLiveRequestV1,
+) -> L78OwnedResultV4<L78SemanticHookPortV4, L78OwnerTokenV4>:
+    val outcome = owner.issue(request)
+    L78OwnedResultV4<L78SemanticHookPortV4, L78OwnerTokenV4>(owner: owner, outcome: outcome)
+
+export SemanticScopeIssuedHandleV2, SemanticScopeIssuerReceiptV2, SemanticScopeUniverseLeaseV2

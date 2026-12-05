@@ -1,0 +1,155 @@
+# Resolution/preparation only. Caller must hold the project writer lock and
+# retain old lock/view witnesses before invoking this owner. No view/lock writes.
+use app.pkg.manifest.{Dependency, parse_manifest}
+use app.pkg.lock.{LockEntry, LockFile, parse_lock, generate_lock_content}
+use app.pkg.install.{lock_input_source, valid_package_view_name}
+use app.pkg.resolver.{ResolvedDep, git_commit_at, confirm_git_origin, confirm_clean_git_checkout, locked_git_dependency}
+use app.pkg.storage.{resolve_package_storage_root, resolve_package_storage}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+pub enum GitUpdateDevSelection:
+    Include
+    Exclude
+
+pub enum GitUpdateMode:
+    FollowBranches
+    Frozen
+    Offline
+
+pub struct GitUpdateInputs:
+    manifest_source: text
+    lock_source: text
+    dev_selection: GitUpdateDevSelection
+    targets: [text]
+    prior_lock: LockFile
+    dependencies: [Dependency]
+
+pub struct GitUpdateReplacement:
+    prior: LockEntry
+    candidate: ResolvedDep
+
+pub struct GitUpdateResolutionPlan:
+    inputs: GitUpdateInputs
+    replacements: [GitUpdateReplacement]
+    merged_entries: [LockEntry]
+    proposed_lock_source: text
+    retained_scratch: [text]
+
+# Reject invalid requests before storage lookup, Git invocation or filesystem IO.
+pub fn prepare_git_update_inputs(manifest_source: text, lock_source: text,
+        targets: [text], dev_selection: GitUpdateDevSelection, mode: GitUpdateMode) -> Result<GitUpdateInputs, text>:
+    if mode == GitUpdateMode.Frozen: return Err("Frozen update cannot follow a Git branch")
+    if mode == GitUpdateMode.Offline: return Err("Offline branch update has no authenticated fresh-ref policy")
+    if manifest_source.byte_len() > 1048576 or lock_source.byte_len() > 4194304:
+        return Err("Git update input byte limit exceeded")
+    if targets.len() == 0 or targets.len() > 1024: return Err("Select explicit Git branch dependency aliases")
+    val manifest = parse_manifest(manifest_source, true)?
+    val lock = parse_lock(lock_source)?
+    val include_dev = dev_selection == GitUpdateDevSelection.Include
+    if lock.version != 2 or lock.input_source != lock_input_source(manifest_source, include_dev):
+        return Err("Git update requires the exact prior manifest and dev-selection lock snapshot")
+    var available: Dict<text, Dependency> = {}
+    for dep in manifest.dependencies:
+        if available.contains_key(dep.name): return Err("Conflicting dependency alias in manifest")
+        available[dep.name] = dep
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            if available.contains_key(dep.name): return Err("Conflicting dependency alias across dependency sections")
+            available[dep.name] = dep
+    # Every selected manifest input must still have its exact source witness.
+    for name in available.keys():
+        val dep = available[name]
+        val entry = match lock.find_entry(name):
+            case Some(value): value
+            case None: return Err("Prior lock is missing manifest dependency: " + name)
+        if dep.is_git(): locked_git_dependency(dep, entry)?
+        elif dep.is_path():
+            if entry.source_type != "path" or entry.path != dep.path: return Err("Prior path source differs from manifest")
+        elif entry.source_type != "registry": return Err("Prior registry source differs from manifest")
+    var selected: [Dependency] = []
+    var seen: Dict<text, bool> = {}
+    for name in targets:
+        if seen.contains_key(name): return Err("Duplicate Git update target: " + name)
+        seen[name] = true
+        if not available.contains_key(name): return Err("Unknown or excluded-dev Git update target: " + name)
+        val dep = available[name]
+        if not valid_package_view_name(name): return Err("Invalid Git update view alias: " + name)
+        if not dep.is_git() or dep.is_path() or dep.git_tag != "" or dep.git_rev != "" or dep.git_branch == "":
+            return Err("Only explicit branch-tracking Git dependencies may be updated: " + name)
+        selected.push(dep)
+    Ok(GitUpdateInputs(manifest_source: manifest_source, lock_source: lock_source, dev_selection: dev_selection,
+        targets: targets, prior_lock: lock, dependencies: selected))
+
+fn _git_update_checked(args: [text]) -> Result<(), text>:
+    val (_, _, status) = process_run_bounded("git", args, 60000, 1048576)
+    if status != 0: return Err("Isolated Git update operation failed; prior view and lock are unchanged")
+    Ok(())
+
+fn _git_update_pin(dep: Dependency, scratch: text, source: text, commit: text) -> Result<ResolvedDep, text>:
+    val manifest_source = file_read_regular_no_follow_bounded(source + "/package.sdn", 1048576)?
+    val manifest = parse_manifest(manifest_source)?
+    if manifest.version == "": return Err("Git update candidate requires a declared package version")
+    val pinned = Dependency(name: dep.name, version_constraint: dep.version_constraint, git_url: dep.git_url,
+        git_branch: "", git_tag: "", git_rev: commit, path: "")
+    val destination = resolve_package_storage(pinned.cache_key())?
+    val target = destination.path.value
+    if not dir_is_real_no_follow(target):
+        # Publication is atomic/no-replace. A concurrent winner is validated,
+        # never fetched, checked out, cleaned or otherwise mutated here.
+        match file_publish_noreplace(source, target):
+            case Err(reason): return Err("Cannot publish immutable update candidate: " + reason)
+            case Ok(_): ()
+    if not dir_is_real_no_follow(target) or not dir_is_real_no_follow(target + "/.git"):
+        return Err("Git update candidate cache is not a real owned checkout")
+    confirm_git_origin(target, dep.git_url)?
+    if git_commit_at(target, "HEAD")? != commit: return Err("Commit-key candidate cache has different bytes")
+    confirm_clean_git_checkout(target)?
+    # Removing only an empty scratch directory is safe; a losing stage remains
+    # private diagnostic evidence, never recursively deleted by this owner.
+    dir_remove(scratch, false)
+    Ok(ResolvedDep(name: dep.name, version: manifest.version, git_url: dep.git_url, git_commit: commit,
+        path: "", cache_path: target, source_type: "git", storage_receipts: destination.receipts))
+
+fn _git_update_resolve_source(dep: Dependency, scratch: text) -> Result<ResolvedDep, text>:
+    val source = scratch + "/source"
+    _git_update_checked(["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", dep.git_url, source])?
+    confirm_git_origin(source, dep.git_url)?
+    val commit = git_commit_at(source, "refs/remotes/origin/" + dep.git_branch)?
+    _git_update_checked(["-C", source, "checkout", "--quiet", "--detach", commit, "--"])?
+    if git_commit_at(source, "HEAD")? != commit: return Err("Isolated update source checkout mismatch")
+    confirm_clean_git_checkout(source)?
+    _git_update_pin(dep, scratch, source, commit)
+
+pub fn resolve_git_update_plan(inputs: GitUpdateInputs) -> Result<GitUpdateResolutionPlan, text>:
+    # Public structs are not validated input evidence; rebuild the pure snapshot.
+    val checked = prepare_git_update_inputs(inputs.manifest_source, inputs.lock_source,
+        inputs.targets, inputs.dev_selection, GitUpdateMode.FollowBranches)?
+    val root = resolve_package_storage_root()?
+    if not dir_is_real_no_follow(root.path.value):
+        if not dir_create_all(root.path.value) or not dir_is_real_no_follow(root.path.value):
+            return Err("Git update requires a real package-owned storage root")
+    var replacements: [GitUpdateReplacement] = []
+    var retained: [text] = []
+    for dep in checked.dependencies:
+        val scratch = secure_temp_dir(root.path.value, ".simple-git-update-")?
+        val candidate = match _git_update_resolve_source(dep, scratch):
+            case Err(reason): return Err(reason + "; isolated source/cleanup evidence: " + scratch)
+            case Ok(value): value
+        if dir_is_real_no_follow(scratch): retained.push(scratch)
+        val prior = match checked.prior_lock.find_entry(dep.name):
+            case Some(value): value
+            case None: return Err("Validated prior Git lock entry disappeared")
+        replacements.push(GitUpdateReplacement(prior: prior, candidate: candidate))
+    var merged: [LockEntry] = []
+    for prior in checked.prior_lock.entries:
+        var next = prior
+        for replacement in replacements:
+            if replacement.prior.name == prior.name:
+                val candidate = replacement.candidate
+                next = LockEntry(name: prior.name, version: candidate.version, source_type: "git", git_url: prior.git_url,
+                    git_commit: candidate.git_commit, path: "")
+        merged.push(next)
+    Ok(GitUpdateResolutionPlan(inputs: checked, replacements: replacements, merged_entries: merged,
+        proposed_lock_source: generate_lock_content(merged, checked.prior_lock.input_source), retained_scratch: retained))

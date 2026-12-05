@@ -1,16 +1,77 @@
 # Bootstrap options, shard knobs and cache protocol state
 
 Dated 2026-10-25 against `release/1.0.0`, reconciled 2026-11-22 for the unified
-Phase 3 / Phase 4 build architecture. Each item names the PR or file it was
-checked against:
+Phase 3 / Phase 4 build architecture, Stage 3 route notes updated 2026-11-29,
+and updated 2026-12-03 for the landed 7-phase bootstrap architecture (`bootstrap.shs`
++ `phase1.shs`..`phase7.shs`).
 
-- **Bootstrap scripts (`scripts/bootstrap/build-phase3-phase4.sh`, `.bat`, and `config/bootstrap.sdn`):**
-  **`--compile-mode=shard` is DEFAULT** (`SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`,
-  `SIMPLE_MIR_SHARDING=1`); **`--compile-mode=file` is optional** (`SIMPLE_FILE_WORKERS=1`).
+- **7-phase main entrypoint (`scripts/bootstrap/bootstrap.shs` + `.sh`/`.ps1`/`.cmd` launchers):**
+  **`--build-mode=file` is DEFAULT** (one process per file; `--build-mode=phased` maps to
+  sharded HIR/MIR). Default range is **P4→P5** (`--from=4 --to=5`); full bootstrap is
+  **P1→P5** (`--full`).
+- **Legacy shared Phase 3/4 builder (`scripts/bootstrap/build-phase3-phase4.shs`, `.sh`, `.bat`):**
+  When invoked directly, **`--compile-mode=shard` remains DEFAULT** (`SIMPLE_FILE_WORKERS=0`,
+  `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); **`--compile-mode=file` is optional**
+  (`SIMPLE_FILE_WORKERS=1`). `phase4.shs` delegates to `build-phase3-phase4.shs` with
+  `--compile-mode=file` by default (`--build-mode=file`) or `--compile-mode=shard` under
+  `--build-mode=phased`.
+- **Tracked Stage 3 route:** `config/bootstrap.sdn` sets `stage3_file_workers: 1` for the native Stage 3
+  path in `bootstrap-from-scratch.sh` and `resume-stage3-from-admitted.sh`.
 - **Standalone direct `simple native-build` (outside bootstrap scripts):** when
   `SIMPLE_FILE_WORKERS` is left unset in the environment, the internal driver constant
   `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (2026-11-04) selects the per-file worker
   pool; `SIMPLE_FILE_WORKERS=0` opts out. See the standalone driver section below.
+
+## 7-Phase Bootstrap Architecture (`scripts/bootstrap/bootstrap.shs`, 2026-12-03)
+
+Plan: `doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md`.
+A single POSIX main entrypoint (`scripts/bootstrap/bootstrap.shs`) with thin platform
+launchers (`bootstrap.sh`, `bootstrap.ps1`, `bootstrap.cmd`) plans and executes
+`scripts/bootstrap/phase1.shs`..`phase7.shs`, writing `<output>/summary.sdn`
+(`schema: simple-bootstrap-summary-v1`).
+
+| Phase | Script | Role & key gates |
+|---|---|---|
+| Main | `scripts/bootstrap/bootstrap.shs` (+ `.sh`/`.ps1`/`.cmd`) | Parses phase range & flags, validates `--bootstrap-receipt` once, dispatches `phase1.shs`..`phase7.shs`, writes `<output>/summary.sdn`. Default range = **4..5**; `--full` = **1..5**. |
+| P1 | `scripts/bootstrap/phase1.shs` | Builds Rust seed + runtime archives (`phase1-seed.env`), receipt-free (`--cargo-features`, `--seed-dir`, `--fresh-cache`). Windows defaults to GNU (`--mingw` / `llvm-mingw` UCRT); `--msvc` (`clang-cl`) is opt-in. |
+| P2 | `scripts/bootstrap/phase2.shs` | Builds & admits the receipt-free Stage-2 trust root (`--refresh-source-cache=<dir>`), runs Stage-2 compiler tests, and optionally runs the P2-tail provenance-bound Stage-3 self-host check when `--produce-receipt=<typed-reason>` (`//bootstrap:stage3`) is given. |
+| P3 *(protected)* | `scripts/bootstrap/phase3.shs` | Thin debug-only wrapper invoking `phase4.shs --debug-only` with `SIMPLE_PHASE4_FROM_P3=1`. |
+| P4 *(protected)* | `scripts/bootstrap/phase4.shs` | **P4a** debug compiler (`simple-debug`) + debug backend dynlibs + `G-P4A-DYN-SPY-SANITY` + **P4a GPU provider dynload registry gate** (`scripts/check/check-gpu-provider-dynload-registry.shs`; runs on Linux when `cc` + `src/runtime/runtime_native.c` exist or `SIMPLE_P4_FORCE_GPU_DYNLOAD_CHECK=1`, otherwise logs `SKIP`) + content-keyed debug-build skip (`simple-phase4-debug-cache-v1` when not from P3). **P4b** static host-CPU `simple` (`src/compositions/backends_host_only`, fixed `--link-mode=one-binary`) + release backend dynlibs (`--needed-backends=auto|all|none|csv`) + Stage-5 tools (`simple_test_runner`, etc.) + in-CLI lint check (`src/app/cli/lint_entry.spl`). Validates `//bootstrap:stage4` receipts when supplied. |
+| P5 *(protected)* | `scripts/bootstrap/phase5.shs` | Verifies the 4 mandatory Stage-5 tools (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server` via `check-bootstrap-essential-tools-smoke.shs`; no opt-out) and builds/checks the 4 base essential apps (`devhub`, `caret`, `postgres_mimic_server`, `simple_web_server` via `check-bootstrap-essential-apps.shs`; `t32`/`spipe`/`obsidian` MCP servers excluded). Owns the **authoritative per-host backend dynlib list** (`--list-backends`) and writes `<output>/essentials/STATUS` (`<name>: ok|failed|not-built: <reason>`). |
+| P6 *(optional)* | `scripts/bootstrap/phase6.shs` | Opt-in (`--with-p6`) advisory Cranelift check via `scripts/check/check-cranelift-aot-aggregates.shs`. Exits `75` (`SKIP: <reason>`) on unsupported host arch (non-`x86_64`/`aarch64`), missing check script, or absent P4 release compiler. |
+| P7 *(optional)* | `scripts/bootstrap/phase7.shs` | Opt-in (`--with-p7`) advisory pure-Simple linker relink check. Currently always exits `75` with `SKIP: pure-Simple linker not implemented (todo 804)`. |
+
+### Key 7-Phase CLI Flags
+
+- **Range & optional phases:** `--full` (P1→P5), default (P4→P5), `--from=N`, `--to=N` (`1..7`; `6`/`7` require `--with-p6` / `--with-p7`), `--debug-only`, `--release-only`.
+- **Verification without building:** `--dry-run` (prints `PHASE_PLAN|phase=N|<argv>`), `--path-check` (zero-compile alive action traversal across all planned phases; supports `--simulate-host=<plat-cpu>`).
+- **Build mode & dynlibs:** `--build-mode=file|phased` (**`file` default**, mapping to `--compile-mode=file|shard`; legacy `--compile-mode` accepted with deprecation note), `--needed-backends=auto|all|none|csv` (default `auto`: darwin `c wasm vulkan opencl metal lean lua vhdl`; linux/windows `c wasm vulkan cuda hip opencl lean lua vhdl`; bsd `c wasm vulkan opencl lean lua vhdl`; simpleos `c wasm vulkan lean lua vhdl`; host CPU backend is always static in the CLI and never listed).
+- **Cache invalidation:** `--invalidate=<N>` / `--invalidate-cache=<phase>` (`stage4|p4|debug|all` removes the P4 content-keyed debug cache stamp), `--fresh-cache` / `--clean`, `--clean-release`.
+- **Phase 5 filtering:** `--only=<csv>` filters P5 essential apps (Stage-5 tools cannot be dropped); `--skip-apps` skips essential apps (refused under `--full`).
+- **Windows toolchain:** `--mingw` / `/mingw` / `--win-config=mingw` selects **GNU ABI (`llvm-mingw` UCRT, DEFAULT; never GCC)**; `--msvc` / `/msvc` / `--win-config=msvc` opts into MSVC (`clang-cl`).
+- **Receipts & admission (unchanged):** `--bootstrap-receipt=<path>`, `--validate-bootstrap-receipt`, `--produce-receipt=<typed-reason>` (preserving `//bootstrap:stage3` and `//bootstrap:stage4` typed-reason admission).
+- **Protected script guards:** `phase3.shs`, `phase4.shs`, and `phase5.shs` all carry the top-12 `PROTECTED BOOTSTRAP SCRIPT` banner and are guarded in CI by `scripts/check/check-protected-bootstrap-user-permission.shs` (`allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`).
+
+### `bootstrap-from-scratch.sh` Compatibility Status & Migration Mapping
+
+`scripts/bootstrap/bootstrap-from-scratch.sh` remains **hash-sealed** in
+`config/check/bootstrap_protected_scripts.sdn` (checked by
+`sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only`) and is NOT
+rewritten in place yet: `phase1.shs` (`--stop-after-seed`), `phase2.shs`
+(`--stop-after-stage2` + `--resume-stage3-from-admitted`), and existing path-matrix /
+contract callers still delegate to it until end-to-end 7-phase proof (PR-G) and
+zero-caller retirement (PR-H). Use `scripts/bootstrap/bootstrap.shs` (or `.sh`/`.ps1`/`.cmd`)
+for new invocations:
+
+| Legacy `bootstrap-from-scratch.sh` / `build-phase3-phase4.sh` | 7-phase `bootstrap.shs` equivalent |
+|---|---|
+| `--full-bootstrap` / `--from-seed` / `--cold-bootstrap` | `--full` (P1→P5) |
+| `--skip-seed` / `--pure-simple` / `--full-cli` | default (P4→P5) |
+| `--stop-after-seed` / `--stop-after-stage2` / `--stop-after-stage3` | `--to=1` / `--to=2` / `--to=3` |
+| `--compile-mode=file` / `--compile-mode=shard` | `--build-mode=file` (default) / `--build-mode=phased` |
+| `--stage4-dual-mode` / `--no-stage4-dual-mode` | P4 default (debug+release) / `--release-only` |
+| `--produce-stage3-receipt=<r>` / `--produce-managed-receipt=<r>` | `--produce-receipt=<r>` |
+| `--invalidate-cache=<phase>` | `--invalidate=<N>` |
 
 ## Shared Cross-Platform Phase 3 & Phase 4 Script (`scripts/bootstrap/build-phase3-phase4.sh`)
 
@@ -32,8 +93,6 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
 
 ## Standalone `native-build` driver mode: file-based src → obj + library link (historical 2026-11-04 note; bootstrap scripts default to `--compile-mode=shard`)
 
-> **Reconciliation note (2026-11-22):** `build-phase3-phase4.sh` and `config/bootstrap.sdn` (`stage3_file_workers: 0`) default Phase 3/4 bootstrap builds to `--compile-mode=shard` (`SIMPLE_FILE_WORKERS=0`), with `--compile-mode=file` (`SIMPLE_FILE_WORKERS=1`) available as an explicit option. The `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` constant below applies only when invoking standalone `simple native-build` directly with `SIMPLE_FILE_WORKERS` unset.
-
 - **Standalone driver default (no flag, no env, outside bootstrap scripts):** each source file goes src → obj in ONE
   process (parse → HIR → MIR → object, like cc1) via the per-file worker
   pool; objects are then linked into the binary. Selected by
@@ -53,14 +112,11 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
   non-default mode passes the option at its own call site with a comment
   saying why (note: historical `scripts/bootstrap/p3-entry-groups.shs` is now
   deprecated and delegates migration instructions to `build-phase3-phase4.sh`).
-- **Exception (2026-11-13, owner request): Stage 3 route in tracked config.**
-  While the per-file route still fails on importing units (bug #8504 layers
-  2-3; layer 1 fixed by #8746), `config/bootstrap.sdn` sets
-  `stage3_file_workers: 0`. Precedence: non-empty `SIMPLE_FILE_WORKERS` env >
-  that key > compiler default. Read by `resume-stage3-from-admitted.sh` and
-  the `bootstrap-from-scratch.sh` Stage 3 (`bootstrap_select_stage3_file_workers`,
-  `scripts/bootstrap/bootstrap-jobs.shs`). It is in git so a clean clone
-  behaves like the owner's runs; delete the key once per-file builds Stage 3.
+- **Tracked Stage 3 route:** `bootstrap_select_stage3_file_workers` in
+  `scripts/bootstrap/bootstrap-jobs.shs` checks non-empty `SIMPLE_FILE_WORKERS`,
+  then host config, then `config/bootstrap.sdn`, then leaves the choice to the
+  compiler. The tracked value is `1` (per-file). Set `SIMPLE_FILE_WORKERS=0`
+  to select the two-pass route for a single native Stage 3 invocation.
 - **Gap (not yet default):** per-package/per-layer library archives
   (`.a`) linked into the binary. Today the pool's per-module objects are
   linked from the sealed ledger in one link; package archives exist only on
@@ -84,7 +140,7 @@ sh scripts/build/run-build.shs --executor=direct --program="$compiler" -- \
   --target aarch64-unknown-linux-gnu --backend cranelift \
   --runtime-bundle core-c-bootstrap --runtime-path "$runtime" \
   --source src/compiler --source src/app --source src/lib --source src/plugins \
-  --entry-closure --entry src/app/cli/bootstrap_main.spl \
+  --entry-closure --entry src/app/cli/main.spl \
   --threads 2 --cache-dir "$private_cache" --mode dynload --output "$candidate"
 
 # The existing BuildRunner owns manifest validation, admission and execution.
@@ -118,7 +174,7 @@ high-level `bootstrap-from-scratch.sh` managed phase pipeline is unchanged;
 direct candidate remains unadmitted until its required gates pass. Do not put
 it in `bin/release` or substitute it for an admitted producer.
 
-Selector process contracts: `python3 scripts/build/tests/run-build-test.py`.
+Selector process contracts: `bin/simple test test/01_unit/scripts/run_build_selector_spec.spl`.
 These tests use an argv-reporting process to check routing, precedence, exact
 arguments, PID ownership, failures and rejection. They do not qualify native
 BuildRunner execution. A real direct Cranelift Hello compile/run was also
@@ -237,13 +293,13 @@ Detail and open items:
 
 ### Repo-tracked bootstrap settings (`config/bootstrap.sdn`)
 
-Precedence for every key: CLI flag (where one exists) > env > config > built-in default.
+For `stage3_file_workers`, the native Stage 3 selectors check the environment, host configuration, tracked configuration, then the compiler default. The shared builder resolves its compile mode from `--compile-mode`, `SIMPLE_P3_COMPILE_MODE`, then its shard default.
 
 | Key | Env override | Meaning |
 |---|---|---|
 | `jobs` | `--jobs`, `SIMPLE_NATIVE_BUILD_THREADS` | Build parallelism (`bootstrap-jobs.shs`) |
 | `compiler`, `compiler_release` | `SIMPLE_BOOTSTRAP_COMPILER` | Next-phase compiler (`resolve-bootstrap-compiler.shs`) |
-| `stage3_file_workers` | `SIMPLE_FILE_WORKERS` | Stage 3 route: `0` two-pass phase route (pinned, bug #8504), `1` per-file; absent = compiler default |
+| `stage3_file_workers` | `SIMPLE_FILE_WORKERS` | Stage 3 route: `0` two-pass phase route, `1` per-file (tracked value). If unset at every level, the compiler chooses. |
 
 ### Host settings (`config/host/<hostname>.sdn`, 2026-11-22)
 
@@ -322,7 +378,7 @@ See `doc/08_tracking/bug/hir_cache_selfcheck_nil_in_non_optional_scalar_2026-10-
 Target design: `doc/05_design/compiler/incremental_build/src_based_tldr_build_v1.md`.
 Landed pieces: FileFiber v1 per-file read + TLDR publish (#4453), single-flight
 leaders (#4441), and #4525, which makes per-module lowering the standalone driver default
-(while `scripts/bootstrap/build-phase3-phase4.sh` and `config/bootstrap.sdn` set `--compile-mode=shard` / `SIMPLE_FILE_WORKERS=0` by default and expose per-file workers via `--compile-mode=file`).
+(the shared `scripts/bootstrap/build-phase3-phase4.sh` builder defaults to `--compile-mode=shard` and exposes per-file workers via `--compile-mode=file`).
 
 - `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is the only way into the whole-program
   bootstrap-fixed lane (one MirLowering over the closure, flat MIR passes
@@ -332,7 +388,7 @@ leaders (#4441), and #4525, which makes per-module lowering the standalone drive
 - #4525 is in compiler source, so it only applies once Stage 2 is rebuilt. With
   the frozen Stage 2 today, the per-file lane is reached by running the Stage 3
   native-build with `SIMPLE_BOOTSTRAP` and `SIMPLE_BOOTSTRAP_STAGE3` unset
-  (entry `src/app/cli/bootstrap_main.spl`, `--entry-closure`, `--threads 80`).
+  (entry `src/app/cli/main.spl`, `--entry-closure`, `--threads 80`).
 - Measured 2026-10-25 (frozen Stage 2, 9-module closure, 8 threads): 9 objects,
   first at 160 s, last at 174 s, binary runs correctly.
 - Under `SIMPLE_BOOTSTRAP=1` without `SIMPLE_BOOTSTRAP_STAGE3`, HIR sharding

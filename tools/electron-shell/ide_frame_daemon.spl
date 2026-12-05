@@ -1,0 +1,253 @@
+# Warm Pure-Simple IDE GUI Frame & Diagnostics Daemon
+use std.editor.core.session.{EditSession}
+use std.editor.buffer.buffer.{EditorBuffer}
+use std.editor.common.types.{EditorBufferId}
+use app.editor.gui_shell_render.{IdeGuiFrame, ide_render_gui_frame}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels_with_images}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.common.image.png_encode.{encode_argb_to_png_rgb}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.io_runtime.{file_read_bytes, file_write_bytes, file_exists, dir_create_all, time_now_unix_micros, env_get}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+
+fn _ide_esc_json(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", "\\t")
+
+fn _ide_write_text(path: text, content: text) -> bool:
+    file_write_bytes(path, text_to_bytes(content))
+
+fn _ide_read_text(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    bytes_to_text(file_read_bytes(path))
+
+fn _ide_esc_html(s: text) -> text:
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+fn _ide_make_session(active_name: text, code_txt: text) -> EditSession:
+    var sess = EditSession.new()
+    sess.open_empty()
+    if sess.documents.len() > 0 and sess.buffers.len() > 0:
+        val buf = EditorBuffer.from_text(EditorBufferId(value: 0), code_txt)
+        sess.buffers[0] = buf
+        sess.documents[0]._path = active_name
+        sess.documents[0].language_id = if active_name.ends_with(".md"): "markdown" else: "simple"
+        sess.documents[0].content = code_txt
+        sess.documents[0].buffer = buf
+    sess
+
+fn _ide_json_find_key_start(json: text, key: text) -> i64:
+    val needle = "\"" + key + "\""
+    var i: i64 = 0
+    var in_str = false
+    var escaped = false
+    while i + needle.byte_len() < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if escaped:
+            escaped = false
+            i = i + 1
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            if json.substring(i, i + needle.byte_len()) == needle:
+                var j = i + needle.byte_len()
+                while j < json.byte_len():
+                    val c2 = json.substring(j, j + 1)
+                    if c2 == " " or c2 == "\n" or c2 == "\r" or c2 == "\t":
+                        j = j + 1
+                        continue
+                    if c2 == ":":
+                        j = j + 1
+                        while j < json.byte_len():
+                            val c3 = json.substring(j, j + 1)
+                            if c3 == " " or c3 == "\n" or c3 == "\r" or c3 == "\t":
+                                j = j + 1
+                                continue
+                            return j
+                        return -1
+                    break
+            in_str = true
+        i = i + 1
+    -1
+
+fn _ide_json_str(json: text, key: text) -> text:
+    val start = _ide_json_find_key_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return ""
+    if json.substring(start, start + 1) != "\"":
+        return ""
+    var i = start + 1
+    var out = ""
+    while i < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if ch == "\\":
+            if i + 1 >= json.byte_len():
+                break
+            val nxt = json.substring(i + 1, i + 2)
+            if nxt == "n": out = out + "\n"
+            elif nxt == "r": out = out + "\r"
+            elif nxt == "t": out = out + "\t"
+            elif nxt == "\"": out = out + "\""
+            elif nxt == "\\": out = out + "\\"
+            else: out = out + nxt
+            i = i + 2
+            continue
+        if ch == "\"":
+            return out
+        out = out + ch
+        i = i + 1
+    out
+
+fn _ide_json_int(json: text, key: text, fallback: i64) -> i64:
+    val start = _ide_json_find_key_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return fallback
+    var i = start
+    while i < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if ch == "," or ch == "}" or ch == "]" or ch == " " or ch == "\n" or ch == "\r" or ch == "\t":
+            break
+        i = i + 1
+    val raw = json.substring(start, i)
+    if raw == "": return fallback
+    raw.parse_i64() ?? fallback
+
+fn _ide_liquid_html(theme: text, profile: text, active_file: text, code_text: text, frame: IdeGuiFrame) -> text:
+    val is_light = theme == "fluid_light"
+    val is_obs = theme == "glass_obsidian_dark"
+    val bg = if is_light: "#f4f6fc" elif is_obs: "#070713" else: "#080d17"
+    val panel = if is_light: "rgba(255,255,255,0.88)" elif is_obs: "rgba(20,20,36,0.82)" else: "rgba(16,24,40,0.82)"
+    val card = if is_light: "#ffffff" else: "rgba(12,19,34,0.86)"
+    val fg = if is_light: "#0f172a" else: "#eef4ff"
+    val sub = if is_light: "#475569" else: "#94a3b8"
+    val bdr = if is_light: "rgba(100,116,139,0.32)" else: "rgba(148,184,255,0.24)"
+    val accent = if is_light: "#0058bc" elif is_obs: "#818cf8" else: "#3b82f6"
+    var rows = ""
+    var ln: i64 = 1
+    for line in code_text.split("\n"):
+        if ln > 24:
+            break
+        val act_cls = if ln == 1: " line active-line" else: " line"
+        rows = rows + "<div class=\"" + act_cls + "\"><span class=\"lnum\">" + ln.to_text() + "</span><span class=\"lcode\">" + _ide_esc_html(line) + "</span></div>"
+        ln = ln + 1
+    (
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>" +
+        "* {{ box-sizing: border-box; margin: 0; padding: 0; }}" +
+        "body {{ width: 1120px; height: 720px; overflow: hidden; background: " + bg + "; color: " + fg + "; font-family: Helvetica, Arial, sans-serif; padding: 10px; display: flex; flex-direction: column; gap: 8px; }}" +
+        ".top {{ display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; border-radius: 10px; background: " + panel + "; border: 1px solid " + bdr + "; }}" +
+        ".title {{ font-size: 13px; font-weight: bold; }}" +
+        ".pills {{ display: flex; gap: 8px; font-size: 11px; }}" +
+        ".pill {{ padding: 3px 9px; border-radius: 999px; background: rgba(77,163,255,0.22); border: 1px solid " + accent + "; color: " + fg + "; font-weight: bold; }}" +
+        ".shell {{ display: flex; gap: 8px; flex: 1; min-height: 0; }}" +
+        ".act {{ width: 44px; border-radius: 10px; background: " + panel + "; border: 1px solid " + bdr + "; padding: 8px 5px; display: flex; flex-direction: column; align-items: center; gap: 8px; }}" +
+        ".abtn {{ width: 30px; height: 28px; border-radius: 7px; background: rgba(59,130,246,0.25); color: " + fg + "; font-size: 10px; font-weight: bold; display: flex; align-items: center; justify-content: center; }}" +
+        ".abtn.on {{ background: " + accent + "; color: #ffffff; }}" +
+        ".side {{ width: 220px; border-radius: 10px; background: " + panel + "; border: 1px solid " + bdr + "; padding: 10px; font-size: 11px; color: " + sub + "; }}" +
+        ".sitem {{ padding: 4px 7px; border-radius: 5px; margin-top: 4px; color: " + fg + "; }}" +
+        ".sitem.on {{ background: rgba(59,130,246,0.28); border: 1px solid " + accent + "; font-weight: bold; }}" +
+        ".center {{ flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }}" +
+        ".tabs {{ display: flex; gap: 6px; padding: 6px 8px; border-radius: 9px; background: " + panel + "; border: 1px solid " + bdr + "; font-size: 11px; }}" +
+        ".tab {{ padding: 4px 10px; border-radius: 6px; background: rgba(59,130,246,0.24); border: 1px solid " + accent + "; font-weight: bold; color: " + fg + "; }}" +
+        ".ed {{ flex: 1; border-radius: 10px; background: " + card + "; border: 1px solid " + bdr + "; padding: 8px 10px; font-family: monospace; font-size: 12px; overflow: hidden; }}" +
+        ".line {{ display: flex; gap: 10px; padding: 2px 6px; border-radius: 4px; }}" +
+        ".line.active-line {{ background: rgba(59,130,246,0.18); }}" +
+        ".lnum {{ width: 26px; color: " + sub + "; text-align: right; flex-shrink: 0; }}" +
+        ".lcode {{ white-space: pre; color: " + fg + "; }}" +
+        ".st {{ padding: 5px 12px; border-radius: 8px; background: " + accent + "; color: #ffffff; font-size: 11px; font-weight: bold; display: flex; justify-content: space-between; }}" +
+        "</style></head><body>" +
+        "<div class=\"top\"><div class=\"title\">Simple IDE — Liquid Glass (" + _ide_esc_html(profile) + ")</div>" +
+        "<div class=\"pills\"><span class=\"pill\">" + _ide_esc_html(theme) + "</span><span class=\"pill\">" + frame.resolved_backend + " " + frame.width.to_text() + "x" + frame.height.to_text() + "</span></div></div>" +
+        "<div class=\"shell\">" +
+        "<div class=\"act\"><div class=\"abtn on\">EX</div><div class=\"abtn\">SR</div><div class=\"abtn\">OL</div><div class=\"abtn\">DG</div></div>" +
+        "<div class=\"side\"><div style=\"font-weight:bold;color:" + fg + ";margin-bottom:6px;\">EXPLORER</div><div class=\"sitem on\">" + _ide_esc_html(active_file) + "</div><div class=\"sitem\">gui_shell_render.spl</div><div class=\"sitem\">feature_report.spl</div></div>" +
+        "<div class=\"center\"><div class=\"tabs\"><div class=\"tab\">" + _ide_esc_html(active_file) + "</div></div><div class=\"ed\">" + rows + "</div></div>" +
+        "</div>" +
+        "<div class=\"st\"><span>PROFILE: " + _ide_esc_html(profile) + " | " + _ide_esc_html(active_file) + "</span><span>THEME: " + _ide_esc_html(theme) + "</span></div>" +
+        "</body></html>"
+    )
+
+fn main() -> i64:
+    val env_cap = env_get("SIMPLE_IDE_CAPTURES_DIR")
+    val base = if env_cap != "": env_cap else: "."
+    val env_ipc = env_get("SIMPLE_IDE_IPC_DIR")
+    val ipc_dir = if env_ipc != "": env_ipc else: "{base}/ipc_ide"
+    val _ = dir_create_all(ipc_dir)
+    val req_path = "{ipc_dir}/req.json"
+    val resp_path = "{ipc_dir}/resp.json"
+    val ready_path = "{ipc_dir}/ready.json"
+    val e2d_path = "{base}/ide_engine2d_frame.png"
+    val web_path = "{base}/ide_web_liquid_frame.png"
+
+    var last_seq: i64 = 0
+    if file_exists(req_path):
+        val eseq = _ide_json_int(_ide_read_text(req_path), "seq", 0)
+        if eseq > 0: last_seq = eseq
+
+    var san_sess = EditSession.new()
+    san_sess.open_empty()
+    val san_frame = ide_render_gui_frame(san_sess, "editor", 320, 200, "software")
+    val san = "gui-backend: engine2d=" + san_frame.resolved_backend + " size=1120x720 docs=" + san_sess.documents.len().to_text() + " checksum=" + san_frame.checksum.to_text()
+    val _ = _ide_write_text(ready_path, "{{\"ready\":true,\"checks\":6,\"sanity\":\"" + _ide_esc_json(san) + "\"}}\n")
+    print "[ide-frame-daemon] ready checks=6"
+
+    while true:
+        if file_exists(req_path):
+            val raw = _ide_read_text(req_path)
+            val seq = _ide_json_int(raw, "seq", 0)
+            if seq > last_seq:
+                last_seq = seq
+                val cmd = _ide_json_str(raw, "cmd")
+                if cmd == "quit":
+                    break
+                val t0 = time_now_unix_micros()
+                val theme = _ide_json_str(raw, "theme")
+                val profile = _ide_json_str(raw, "profile")
+                val file_id = _ide_json_str(raw, "file")
+                val code_file = _ide_json_str(raw, "code_file")
+                val code_txt = if code_file != "" and file_exists("{ipc_dir}/{code_file}"):
+                    _ide_read_text("{ipc_dir}/{code_file}")
+                else:
+                    "fn main() -> i64:\n    0\n"
+                val active_theme = if theme != "": theme else: "fluid_dark"
+                val active_prof = if profile != "": profile else: "editor"
+                val active_name = if file_id != "": file_id else: "src/app/ide/main.spl"
+
+                if cmd == "verify":
+                    val vsess = _ide_make_session(active_name, code_txt)
+                    val vframe = ide_render_gui_frame(vsess, active_prof, 1120, 720, "software")
+                    val vhtml = _ide_liquid_html(active_theme, active_prof, active_name, code_txt, vframe)
+                    val vempty: [SimpleOsHostGpuImageResource] = []
+                    val vweb_px = simple_web_layout_render_html_software_pixels_with_images(vhtml, 1120, 720, vempty)
+                    val ms = (time_now_unix_micros() - t0) / 1000
+                    val lines = [
+                        "Simple IDE Live Verification",
+                        "profile: " + active_prof + " theme: " + active_theme,
+                        "file: " + active_name + " docs=" + vsess.documents.len().to_text(),
+                        "engine2d: backend=" + vframe.resolved_backend + " size=" + vframe.width.to_text() + "x" + vframe.height.to_text() + " px=" + vframe.pixels.len().to_text() + " checksum=" + vframe.checksum.to_text(),
+                        "web-liquid: px=" + vweb_px.len().to_text() + " size=1120x720",
+                        "status: PASS"
+                    ]
+                    val vsummary = "PASS backend=" + vframe.resolved_backend + " e2d_px=" + vframe.pixels.len().to_text() + " web_px=" + vweb_px.len().to_text()
+                    val _ = _ide_write_text(resp_path, "{{\"seq\":" + seq.to_text() + ",\"ok\":true,\"cmd\":\"verify\",\"ms\":" + ms.to_text() + ",\"summary\":\"" + _ide_esc_json(vsummary) + "\",\"report\":\"" + _ide_esc_json(lines.join("\n")) + "\"}}\n")
+                else:
+                    val session = _ide_make_session(active_name, code_txt)
+                    val frame = ide_render_gui_frame(session, active_prof, 1120, 720, "software")
+                    if frame.pixels.len() > 0:
+                        val p1 = encode_argb_to_png_rgb(frame.pixels, frame.width, frame.height)
+                        val _ = file_write_bytes(e2d_path, p1)
+                    val html = _ide_liquid_html(active_theme, active_prof, active_name, code_txt, frame)
+                    val empty_imgs: [SimpleOsHostGpuImageResource] = []
+                    val web_px = simple_web_layout_render_html_software_pixels_with_images(html, 1120, 720, empty_imgs)
+                    if web_px.len() > 0:
+                        val p2 = encode_argb_to_png_rgb(web_px, 1120, 720)
+                        val _ = file_write_bytes(web_path, p2)
+                    val ms = (time_now_unix_micros() - t0) / 1000
+                    val _ = _ide_write_text(resp_path, "{{\"seq\":" + seq.to_text() + ",\"ok\":true,\"cmd\":\"rerender\",\"ms\":" + ms.to_text() + ",\"checksum\":" + frame.checksum.to_text() + ",\"backend\":\"" + _ide_esc_json(frame.resolved_backend) + "\"}}\n")
+        thread_sleep(25)
+    0

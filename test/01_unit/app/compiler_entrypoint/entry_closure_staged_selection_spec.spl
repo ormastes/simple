@@ -4,34 +4,110 @@ use std.scv.compile_source_inventory.*
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
 use app.compiler_entrypoint.entry_closure_selection.{compiler_entry_closure_prepare_v1, compiler_entry_closure_select_v1}
-use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1, native_entry_closure_publish_records_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_v1,
+    NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
+    native_entry_closure_handoff_clear_v1, native_entry_closure_handoff_prepare_v1,
+    native_entry_closure_handoff_take_prepared_v1}
 use std.io_runtime.{dir_create_all, file_write, getpid}
 use app.io.file_ops.{path_absolute}
 
-fn staged_selection_fixture(label: text) -> (text, CompilerSourceAuthorityV1, NativeEntryClosureBindingV1):
+fn staged_selection_fixture(label: text, source: text = "src/main.spl", broad: bool = false) -> (text, CompilerSourceAuthorityV1, NativeEntryClosureBindingV1):
     val root = path_absolute("build/test-artifacts/staged-selection-{label}-{getpid()}")
     val cache = root + "/build/scv"
     val code = "fn main() -> i64: 42"
-    val event = compile_source_inventory_git_event_v1("create", "src/main.spl", code)
-    val inventory = CompileSourceInventoryV1(1, 1, [CompileSourceInventoryEntryV1(
+    val event = compile_source_inventory_git_event_v1("create", source, code)
+    var entries: [CompileSourceInventoryEntryV1] = []
+    if broad:
+        val extra = compile_source_inventory_git_event_v1("create", "src/a.spl", "val a = 1")
+        entries = entries.push(CompileSourceInventoryEntryV1(extra.source_identity, extra.content_digest,
+            extra.semantic_digest, extra.export_digest, extra.initializer_digest, extra.provider_digest, extra.byte_count))
+    entries = entries.push(CompileSourceInventoryEntryV1(
         event.source_identity, event.content_digest, event.semantic_digest,
-        event.export_digest, event.initializer_digest, event.provider_digest, event.byte_count)])
+        event.export_digest, event.initializer_digest, event.provider_digest, event.byte_count))
+    val inventory = CompileSourceInventoryV1(1, 1, entries)
     val digest = compile_source_inventory_publish_v1(cache, inventory)
     expect(digest.len()).to_equal(64)
     val revision = "scv-revision-v1-" + sha256_text(label)
     val frozen = cache + "/snapshots/" + revision
-    val manifest = "src/main.spl|sha256_{event.content_digest}|{event.byte_count}"
+    val manifest = "{source}|sha256_{event.content_digest}|{event.byte_count}"
     expect(dir_create_all(frozen)).to_equal(true)
     expect(file_write(frozen + "/SCV_COMPILE_INVENTORY", manifest)).to_equal(true)
     val snapshot = ScvCompileSnapshotV1(true, "ok", revision, "commit", "tree",
         sha256_text(manifest), 1, frozen, "", "", false)
     val authority = CompilerSourceAuthorityV1(true, "ok", snapshot, digest, 1)
     val binding = NativeEntryClosureBindingV1(revision, "commit", "tree", snapshot.inventory_digest,
-        "src/main.spl", ["src"], sha256_text("policy"), sha256_text("producer"))
+        source, ["src"], sha256_text("policy"), sha256_text("producer"))
     (root, authority, binding)
 
+fn staged_driver_request(label: text) -> (NativeEntryClosureRequestV1, text):
+    val (root, authority, binding) = staged_selection_fixture(label)
+    val selected_path = authority.snapshot.snapshot_root + "/src/main.spl"
+    val prepared = compiler_entry_closure_prepare_v1(root, authority, binding, [selected_path])
+    expect(prepared.is_ok()).to_equal(true)
+    val receipt_path = root + "/selection.v1"
+    val receipt = native_entry_closure_publish_records_v1(receipt_path, prepared.unwrap())
+    expect(receipt.is_ok()).to_equal(true)
+    (NativeEntryClosureRequestV1(root, authority.snapshot,
+        authority.source_inventory_digest, authority.inventory_generation, binding,
+        receipt_path, receipt.unwrap()), selected_path)
+
 describe "staged closure preparation retains final physical authentication":
+    it "projects requested rows from a broader inventory and preserves first path errors":
+        val (root, authority, binding) = staged_selection_fixture("넓은-projection", "src/main.spl", true)
+        val path = authority.snapshot.snapshot_root + "/src/main.spl"
+        val selected = compiler_entry_closure_prepare_v1(root, authority, binding, [path])
+        expect(selected.unwrap().identities).to_equal(["src/main.spl"])
+        val missing = authority.snapshot.snapshot_root + "/src/missing.spl"
+        val missing_first = compiler_entry_closure_prepare_v1(root, authority, binding, [missing, "outside"])
+        expect(missing_first.unwrap_err()).to_equal("entry-closure-source-not-admitted")
+        val outside_first = compiler_entry_closure_prepare_v1(root, authority, binding, ["outside", missing])
+        expect(outside_first.unwrap_err()).to_equal("entry-closure-source-outside-snapshot")
+        val duplicate = compiler_entry_closure_prepare_v1(root, authority, binding, [path, path])
+        expect(duplicate.unwrap_err()).to_equal("entry-closure-source-invalid")
+
+    it "builds driver selection and visibility from the same authenticated inventory":
+        val (request, selected_path) = staged_driver_request("driver-inputs")
+        val result = native_entry_closure_request_driver_inputs_v1(request, request.binding.policy_digest)
+        expect(result.is_ok()).to_equal(true)
+        val inputs = result.unwrap()
+        expect(inputs.selection.identities).to_equal(["src/main.spl"])
+        expect(inputs.visibility_inventory[selected_path]).to_equal(inputs.selection.digests[0])
+        expect(inputs.visibility_snapshot_selected[selected_path]).to_equal(inputs.selection.digests[0])
+        val rejected = native_entry_closure_request_driver_inputs_v1(request, sha256_text("changed-policy"))
+        expect(rejected.unwrap_err()).to_equal("entry-closure-policy-mismatch")
+
+    it "consumes prepared inputs with their request exactly once":
+        val (request, selected_path) = staged_driver_request("prepared-handoff")
+        native_entry_closure_handoff_clear_v1()
+        val rejected = native_entry_closure_handoff_prepare_v1(request, sha256_text("changed-policy"))
+        expect(rejected.unwrap_err()).to_equal("entry-closure-policy-mismatch")
+        val empty = native_entry_closure_handoff_take_prepared_v1()
+        expect(empty.requests.len()).to_equal(0)
+        expect(empty.inputs.len()).to_equal(0)
+        val prepared = native_entry_closure_handoff_prepare_v1(request, request.binding.policy_digest)
+        expect(prepared.is_ok()).to_equal(true)
+        val duplicate = native_entry_closure_handoff_prepare_v1(request, request.binding.policy_digest)
+        expect(duplicate.unwrap_err()).to_equal("entry-closure-handoff-already-installed")
+        val handoff = native_entry_closure_handoff_take_prepared_v1()
+        expect(handoff.requests[0].receipt_digest).to_equal(request.receipt_digest)
+        expect(handoff.inputs[0].selection.identities).to_equal(prepared.unwrap().identities)
+        expect(handoff.inputs[0].visibility_snapshot_selected[selected_path]).to_equal(prepared.unwrap().digests[0])
+        val consumed = native_entry_closure_handoff_take_prepared_v1()
+        expect(consumed.requests.len()).to_equal(0)
+        expect(consumed.inputs.len()).to_equal(0)
+
+    it "admits a frozen source with a UTF-8 identity":
+        val source = "src/한글.spl"
+        val (root, authority, binding) = staged_selection_fixture("utf8", source)
+        val prepared = compiler_entry_closure_prepare_v1(root, authority, binding,
+            [authority.snapshot.snapshot_root + "/" + source])
+        expect(prepared.is_ok()).to_equal(true)
+        val admitted = native_entry_closure_admit_v1(root, authority.snapshot,
+            authority.source_inventory_digest, authority.inventory_generation, binding, prepared.unwrap())
+        expect(admitted.is_ok()).to_equal(true)
+        expect(admitted.unwrap().identities).to_equal([source])
+
     it "matches the existing complete selection for authentic bytes":
         val (root, authority, binding) = staged_selection_fixture("valid")
         val paths = [authority.snapshot.snapshot_root + "/src/main.spl"]

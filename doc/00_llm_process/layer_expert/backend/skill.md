@@ -423,3 +423,332 @@ reads a boxed float as an int
 - **Scope.** The `cranelift_sffi` JIT modules keep their runtime-table-only contract: `register_seed_jit_runtime_symbols` is unchanged.
 - **Test.** `elf_utils::tests::declared_externs_with_a_runtime_definition_resolve_for_the_jit_without_dlsym`.
 - **Open.** The web catalog still splices 67 externs on both seeds. None of them is an elf_utils name: they are `rt_opengl_*`, `rt_oneapi_*`, `rt_intel_engine2d_*`, `rt_webgpu_*`, `rt_font_*`, `rt_fb_*`, `rt_bytes_alloc`, `spl_str_ptr`, `rt_text_count_codepoints_cached` and `rt_engine2d_blend_*`.
+
+## 2026-11-29 Owner Target Architecture: Host-Static P3 & P4a -> P4b Backend Dynlibs (Landed macOS + Tiers 1–2)
+
+**Landed baseline (`work/macos-spy-dynlib-unified-shs-ci-20261129`) & continuity rule:** `scripts/bootstrap/build-phase3-phase4.shs` (`#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner), thin `.sh`/`.bat` wrappers sealed in `config/check/bootstrap_protected_scripts.sdn`, CI user-permission guard `scripts/check/check-protected-bootstrap-user-permission.shs` (`.github/workflows/{required-gates,bootstrap-scripts-contract}.yml` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`), and full macOS spy + `.dylib`. **Continuity:** any already-running bootstrap (e.g., active `mac_rc` Stage-4 build) finishes undisturbed first; Tier 1 changes apply when each platform begins its **next new bootstrap**.
+
+1. **Phase 3 (`P3a -> P3b`) — `one-binary` Default + Spy-vs-Plain Debug (`G-P3-HOST-SPY`):**
+   - `LINK_MODE` defaults to `one-binary` (`libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins` backends, `@when(arch = ...)` ISA gating in `native/mod.spl`). Builds in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) on spy-capable hosts (`darwin-{aarch64,x86_64}`, `linux-{x86_64,aarch64}-gnu`, `windows-x86_64`), and **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) on platforms without spy yet.
+2. **Phase 4a (`P4a`, FIRST in Phase 4, blocks `P4b`, `G-P4A-DYN-SPY-SANITY`):**
+   - Runs `cli-debug-xray` -> `dynlib-backends-debug` -> `dynlib-backends-sanity` with `--xray` when spy-capable else plain debug (`--profile=dev --debug --no-strip`), forwarding `simple_backend_plugin_v1` via `spl_provider_*_v1` (`provider_entry_v1.c` <-> `provider_shim.spl`) and returning `SBP1` descriptor (`spl_backend_plugin_descriptor_v1`). Any mandatory failure blocks `P4b`.
+3. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):**
+   - Runs `cli-release` -> `dynlib-backends-release` -> Stage-5 essentials (`--profile=prod --release --strip`, zero `--xray`). `--path-check --phase=all` emits `actions=17` (non-Darwin) / `actions=19` (Darwin).
+4. **Shipped macOS & Priority Tiers 1–2:**
+   - **Shipped — macOS (`arm64`, `x86_64`):** `DarwinLlvmFlagGuardCandidate` (`observer_build_route_v1.spl`), `driver_xray_policy.spl` admission, `driver_xray_llvm_link.spl` + `driver_aot_native_output.spl` shared `.dylib` `--xray` linking, `xray_llvm_runtime_darwin.c` append-only segmented slot table + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1`, `XrayDarwinFlagLeafV1`, `XrayBackendV1.darwin*` (`xray_spy_v1.spl`), plus `codesign -s - --force`.
+   - **Priority Tier 1 (next new bootstrap):**
+     - **Linux `x86_64` & `aarch64` (`gnu`):** Complete `dynlib` backend plugins (`provider_entry_v1.c` `spl_provider_*_v1` + `SBP1` + per-backend `provider_entry.spl` + `plugin_search.spl` + lift Linux `shared == true` block + `dl_iterate_phdr` DSO spy in `xray_llvm_image_linux.c`) into `P3 -> P4a -> P4b`.
+     - **Windows `aarch64` (`gnu` / `llvm-mingw` UCRT) + `x86_64` (`gnu`):** Complete `aarch64-pc-windows-gnu` primitive archive + `.dll` backend `dynlib` (`windows_abi: gnu` CRT isolation gate); plain debug (`xray=0`) on `windows-aarch64` until ARM64 spy lands.
+     - **SimpleOS Complete + SMF `dynload` (`x86_64`, `aarch64`, `riscv64`):** Complete `P3 -> P4` using **SMF (role-2 library envelope) dynamic loading** (`simpleos_smf_dynload.spl`, `loader_api.spl` `loader_dynopen_smf_library_bytes_for_arch`/`loader_dynsym`/`loader_dynclose`, `dynsmf_session.spl`, `dynsmf_component_bridge.spl`, `smf_enums.spl`) in plain debug (`xray=0`) until `bm_spy_emitter` lowering lands.
+   - **Priority Tier 2 (deferred after Tier 1):** Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD` W^X `xray_llvm_runtime_bsd.c`), and `linux-riscv64` — run plain debug (`--profile=dev --debug --no-strip`, no `--xray`).
+5. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§§9–10)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+## 2026-12-01 — seed JIT sandbox (`rt_jit_sandbox_*`)
+
+Seed-only externs for compiling page-script source in process:
+`src/compiler_rust/compiler/src/interpreter_extern/jit_sandbox_native.rs`
+(policy, marshalling, externs), `codegen/jit_sandbox.rs` (lowering helpers and
+the budget cell), `compiler/csrc/jit_sandbox_trampoline.c` (entry and non-local
+exit). Consumer design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`.
+Spec: `test/01_unit/lib/nogc_sync_mut/jit/jit_sandbox_seed_spec.spl` (fails on
+any seed older than this change, so the merge and a seed swap go together).
+
+How it is wired, and the traps:
+
+- **Opt-in per function.** `CodegenBackend.sandbox_state_addr` marks every
+  function AFTER inlining and cold outlining with the attribute
+  `__jit_sandbox_state=<addr>`; `compile_function_body`, `compile_binop` and
+  the trap sites read it. Nothing else sets it, so `simple run`, AOT and
+  `rt_jit_*` lowering are unchanged. Mark after the MIR transforms, or an
+  outlined helper escapes the fuel checks.
+- **Imports fail closed at link level.** `JitCompiler::new_sandboxed` registers
+  only allowed runtime symbols and host thunks, then a lookup function that
+  answers every other name with a stub that leaves the sandbox. The codegen
+  "root" imports (`runtime_symbol_is_codegen_root`) are declared whether or not
+  the MIR names them, so a compile-time name check alone cannot see them:
+  `print` links and then traps with status 7.
+- **A declared `extern fn` must be named by the host.** The language runtime
+  subset (`LANGUAGE_RUNTIME`, 273 reviewed names) is for codegen's own calls.
+  Letting source declare one would hand it `rt_alloc` or `rt_cstring_to_text`
+  with its own arguments.
+- **`rt_panic`, `rt_function_not_found`, `rt_method_not_found` and
+  `rt_value_not_callable` end the process.** A sandboxed module links a
+  replacement that returns status 6.
+- **Non-local exit is `_setjmp`/`_longjmp` in C**, not a signal handler and
+  not Rust `setjmp`. clang has no `__builtin_setjmp` on aarch64. The frames
+  skipped are Cranelift frames; a Rust runtime frame between two compiled
+  frames (a closure called by `rt_array_map`) is skipped too and leaks what it
+  owned.
+- **Fuel is a memory cell at a baked address.** A load-decrement-store per
+  loop iteration is a loop-carried dependency through memory, so a function
+  with no call-capable instruction keeps the fuel in a register and only
+  stores it (`fuel_in_register`). Function entries always use the cell.
+- **`rt_pool_safepoint` is stripped** from sandboxed loops; the fuel tick is
+  the per-back-edge check.
+- **Heap guard lives in the tracking allocator** (`mem_trace.rs`,
+  `sandbox_guard_set`). It unwinds from inside `alloc` before the inner
+  allocator runs, only for requests of 64 KiB or more, only while compiled
+  code runs (disarmed around host functions). Cargo tests cannot reach it:
+  `TrackingAlloc` is the global allocator of the driver binary only.
+- **Host functions resolve by name in the calling interpreter's function
+  table.** Under the spec runner that is the spec's own functions. Host code
+  compiled by the hybrid JIT (`simple run`) reaches the extern through the
+  interpreter splice with an empty table, and the call returns status 8.
+
+Added after review (same PR):
+
+- **Trust input.** `rt_jit_sandbox_compile(handle, source, trust)` refuses
+  `"hostile_page"` and any unknown value. Only `"trusted_bundle"` compiles
+  until TODO 588 and 589 close, so no consumer can admit hostile source
+  through the extern by accident.
+- **Process-ending runtime sites.** `"ab".repeat(1 << 62)` reached
+  `std::process::exit(70)`. Every `exit`/`abort` in the runtime value code
+  (21 sites) now calls `sandbox_exit::before_fatal()` first; the compiler's
+  hook leaves the sandbox with status 6 when compiled code is running on the
+  thread. A Rust `panic!` inside a runtime function still aborts.
+- **Fault guard** (`jit_sandbox_trampoline.c`): SIGSEGV/SIGBUS on an armed
+  thread `_longjmp` to the innermost entry, status 5 when the fault address
+  is at the thread's stack guard and 6 otherwise. This is what stops runtime
+  recursion on guest data (formatting a 400,000-deep nested array) and a
+  faulting dereference. `SA_NODEFER` is required because `_longjmp` restores
+  no signal mask. The thread is armed only while compiled code (or the
+  sandbox compile) runs; host functions run disarmed. An unarmed thread gets
+  the previous handler, so `mem_guard.rs` and Rust's own overflow report
+  still work.
+- **Compile** runs below the same guard and without the instance lock (a
+  trap would never release it), and refuses source over 256 KiB.
+- **Deadline at runtime-call boundaries.** Allow-listed runtime functions
+  with an integer-only ABI of at most six parameters are linked through
+  `runtime_thunk`, which reads `CNTVCT_EL0` (aarch64; `Instant` elsewhere)
+  when the call returns. Fuel alone never saw 400 calls of `contains` on
+  64 MB.
+- **Memory is charged for the lifetime of the instance and of the process.**
+  The seed runtime never frees what a task allocated, not even at
+  `cleanup`, so a per-task budget let 30 tasks of 64 MB reach 4 GB.
+  `rt_jit_sandbox_set_process_memory` sets the process cap (default 1 GiB).
+- The stack limit fails closed where the thread's stack floor is unknown
+  (only Linux and macOS report it).
+
+Added in the second round (same PR, 2026-12-02):
+
+- **Type guard** (`hir/analysis/sandbox_type_guard.rs`, sandbox compile
+  only): a value may not enter a slot of another representation (an integer
+  or `any` into a struct, text, array, dict, tuple, enum, optional or
+  function slot; a struct into another struct). The forges in
+  `jit_sandbox_native_tests.rs::FORGES` are compile errors.
+- **Guest-sized allocations are memory traps (status 3).** `[0; 1 << 62]`
+  wrapped `cap * 8` to a short buffer and filled past it (heap corruption,
+  then SIGSEGV that the fault guard could not contain). `array_data_layout`,
+  the byte-array layout and `alloc_runtime_string` now go through
+  `sandbox_exit::checked_layout`, which calls `before_fatal_memory()`; the
+  `str.repeat` overflow does the same. Sizes that fit `isize` are stopped by
+  the heap guard before the allocator runs.
+- **Results are copied with a depth bound.** `runtime_to_value` ran after
+  `enter` returned, outside the fault guard, so returning a 400,000-deep
+  `any` aborted the host. `runtime_bridge::runtime_to_value_bounded` stops at
+  1024 levels; the call returns status 5 ("result nests deeper than 1024
+  levels"). Host-function arguments use the same bound.
+- **The deadline is read inside long runtime calls.** `runtime_thunk` checks
+  before the call as well as after. Runtime code whose cost is not one pass
+  over the memory budget polls `sandbox_exit::poll()` while the thread runs
+  sandboxed code (`set_thread_armed`, toggled by `enter_compiled` /
+  `suspend_compiled` / `leave_compiled`): `value_eq` / `value_compare` charge
+  the bytes (texts) or elements (arrays) they compare through
+  `sandbox_exit::charge` and poll every `POLL_WORK` (1M) units, so millions
+  of mid-sized comparisons in one `contains` stop too; each element of
+  `rt_array_unique`, every
+  4096 comparisons of `rt_array_sort` / `sorted` / `rt_string_sorted` (a
+  polled `sort_by` replaces the unpolled kernels only while armed), and
+  every 4096 rounds of the `repeat` loop. A poll site must hold no lock.
+  Allow-listed functions the thunk cannot carry (no `RUNTIME_FUNCS` entry or
+  a float ABI) get no boundary check; their list is pinned by
+  `runtime_functions_linked_without_the_deadline_thunk`.
+- **The heap guard does not raise while `track_transient_heap` grows its
+  owner** (`sandbox_exit::hold_raise_if_armed`): leaving from inside that
+  growth would keep the session `RefCell` borrowed. The per-slice check
+  still sees the growth.
+- **Cleanup frees the instance's objects.** Each instance owns a
+  `SandboxHeap` (a session heap with `alloc_depth` 1, `collections.rs`),
+  installed as the thread's session heap for the whole `invoke` (staged text
+  arguments included) and swapped back to the host's around every host
+  function; a nested `invoke` of the same instance finds it in `inner.heap`.
+  `rt_jit_sandbox_cleanup` frees it in one sweep (shared strings and pinned
+  closures excluded, as `rt_session_heap_end`) and returns the freed bytes,
+  at most what the instance was charged, to the process budget. Thirty
+  create / 64 MiB / cleanup rounds now all succeed under a 512 MiB cap.
+
+Added in the third round (re-review FIX-FIRST, 2026-12-02):
+
+- **A Rust panic in sandboxed code is status 6, not a host abort.** A panic
+  in a runtime function cannot unwind through its `extern "C"` edge; Rust
+  calls `abort()` there. `jit_sandbox::install_panic_hook` (chained before
+  the driver's hook) only records the message and marks the thread
+  (`spl_jit_sandbox_set_panic_pending`) while the thread is armed and a
+  sandbox entry is live, then *returns*. Leaving from inside the hook is
+  wrong: std holds its hook lock while a hook runs, so a longjmp there left
+  it read-locked and the next `set_hook` (libtest's, at exit) blocked
+  forever. The `abort()` that follows raises SIGABRT, and
+  `spl_sandbox_abort` (csrc/jit_sandbox_trampoline.c) leaves the innermost
+  entry with status 6; with no panic pending it forwards to the previous
+  handler. `invoke` poisons the instance ("runtime panic in compiled code:
+  <message>"); a compiler panic is a compile error. The compiler runs armed
+  (`run_guarded`), and a trap restores the `hold_raise` depth the exit
+  skipped. Pinned by `a_runtime_panic_is_a_code_trap_and_the_host_survives`
+  (two panics on one thread, then host `catch_unwind` and a fresh module
+  still work) and `a_compiler_panic_is_an_error_and_the_host_survives`.
+  Traps: std still prints "thread caused non-unwinding panic. aborting."
+  before the exit; the thread's panic count stays raised
+  (`std::thread::panicking()` is true on it); Windows has no SIGABRT exit.
+- **Sorting tagged values no longer panics.** `rt_sorted_value_cmp` is not a
+  total order on purpose (NaN and values of different kinds compare equal,
+  as in the C runtime, pinned by
+  `test_array_sorted_text_mixed_pairs_preserve_existing_ordering`), and
+  `slice::sort_by` panics on such an order. `stable_merge_sort` is the Rust
+  twin of C's bottom-up merge in `rt_array_sorted`, so the order matches C
+  and no input panics. Do not make the comparator total to fix a panic: that
+  breaks Rust / C parity. `rt_string_split` and `rt_string_split_limit` cut
+  at byte offsets: a byte-sliced delimiter can end inside a UTF-8 character.
+- **Type guard, more doors closed:** a heap value may not enter a scalar
+  slot (`val a: i64 = q` leaked the address); a method on an enum receiver
+  checks its arguments like a struct method; a module method called on a
+  receiver of unknown type is refused; arrays and dicts of scalars check
+  their arguments too. New forges: `heap to scalar`, `enum method read`,
+  `enum method write`, `leak and peek`, `heap into a scalar array`,
+  `heap cast to scalar`, `method through any`.
+  A method of a type the module does not declare (`impl i64:`,
+  `impl text:`) is refused (`method on i64`, `method on text`). Scalar
+  element containers check only the storing methods (`push`, `insert`,
+  `set`, ...): `[1, 2].join(",")` and a closure result pushed to `[i64]`
+  stay admitted (corpus `cjoin`, `cpush`, `cmap`).
+- **Packed `[f64]` (release/1.0.0) in the sandbox.** New codegen runtime
+  symbols must be added to `LANGUAGE_RUNTIME` in `jit_sandbox_native.rs`
+  (and a float-ABI one to `REVIEWED` in
+  `runtime_functions_linked_without_the_deadline_thunk`), or every module
+  using them fails to compile in the sandbox: the release merge did exactly
+  that to every `[f64]` program. New runtime exit sites must call
+  `sandbox_exit::before_fatal()` (`typed_f64_store_type_trap` did not). The
+  packed-`[f64]` branch of `rt_array_sort` polls while armed
+  (`a_long_packed_f64_sort_stops_at_the_deadline`).
+- **Packed `[f64]` vs other array kinds (2026-12-02).** Every inlined
+  Cranelift typed-word writer (`[u32]`/`[u64]` set, push, known-slot store)
+  branches cold to `rt_typed_f64_store_type_trap` on flag 0x80 through
+  `trap_typed_word_store_into_packed_f64`; add that call to any new inline
+  word writer. `+` of packed f64 with another kind boxes both sides in both
+  runtimes; extending a `[u64]` from a packed f64 traps (both runtimes, exit
+  70). Seed `insert` converts an int literal into a `[f64]` like push/index
+  store. Plan: `doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md` § 9-10.
+
+- **Enum identity on a match.** `rt_enum_check_variant(v, id, disc)` with
+  `id == 0` compares the index only. Lowering takes `id` from the SUBJECT's
+  static type, so a match on `any` passes 0 and a `B.Num(..)` value matched
+  `case A.Hold(b)`, binding B's payload as A's; with the `any` address leak
+  that was arbitrary read and write. The guard refuses an id-0 variant test
+  whose subject is not statically an enum (`enum confusion`,
+  `enum confusion read`, `enum confusion write`). Do not "fix" it by taking
+  the id from the pattern: co-compiled enums carry their flattened owner
+  name's id and the bare pattern name would miss them
+  (`enum_runtime_id_for_slot_pattern`).
+
+Open, measured on the seed built from this change:
+
+- Hostile trust stays refused: the type guard closes the forges it knows,
+  but `val` reassignment, `i64 == text`, a non-bool condition and an
+  untyped value (`any`, a closure result) entering a scalar slot still
+  compile (TODO 589; the last discloses an address laundered through
+  `any`, pinned in `type_checker_runs_and_its_known_gaps_are_pinned`), and
+  the guard has not been fuzzed.
+- Trust is a caller-chosen string. Nothing under `src/` calls
+  `rt_jit_sandbox_*` yet; the wrapper that does must derive trust from
+  provenance, never from page text.
+- A trap that skips a Rust frame (the heap guard inside `alloc`, a fault,
+  fatal or poll hook inside a runtime function, a trap in a closure called by
+  `rt_array_map`, a compiler cut off by the stack guard) leaks what that
+  frame owned, and a `Mutex` guard or `RefCell` borrow it held stays taken
+  for the process. Poll sites hold none; the rest is not audited. A
+  contained panic is the same: under `panic=unwind` a `Mutex` its frame held
+  is poisoned, under `panic=abort` it stays locked (not demonstrated in the
+  binary: no reachable panic in an allow-listed function is known).
+- A runtime call linear in its input still runs to completion past the
+  deadline: `replace` on a 64 MiB text returned status 2 after 129 ms
+  against a 20 ms deadline.
+- 28 runtime text functions view text bytes as `str` without validation;
+  a byte-sliced text is not UTF-8, so that is undefined behaviour, bounded
+  only by the panic and fault exits. `"héllo".slice(2,3).chars()` loops
+  allocating to the memory budget (TODO 705).
+- Objects allocated outside `track_transient_heap` (and code pages) are not
+  freed at cleanup; the refund is measured, so they stay charged.
+- The compile-time stack overflow (a 60,000-term chain) is stopped by the
+  guard page, not by a depth bound.
+- Function-entry fuel misses the 5 percent overhead target on call-heavy
+  recursion (see the PR for the table).
+- No f64 or function values across the boundary; at most 6 arguments and 64
+  host functions per module.
+- Windows and non-aarch64 hosts are unbuilt and untested. There is no fault
+  guard on Windows, and the stack limit refuses every call there.
+
+## Shared hotspot / JIT execution service (2026-12-01, design only)
+
+Design: `doc/05_design/compiler/jit/shared_hotspot_execution_service.md`.
+Nothing in it is implemented yet. Pointers that save a search:
+
+- Stateful owner of tiering is `src/compiler/95.interp/execution`
+  (`tiered_jit.spl` planner structs, `tiered_jit_manager.spl:65`
+  `TieredJitManager`). Two other managers exist
+  (`src/lib/nogc_sync_mut/jit/tiered_jit.spl:86`,
+  `src/lib/common/js/engine/jit.spl:21`); do not add a fourth.
+- `JitTier.Fast` is the top tier that really runs: no Tier-2 compiler exists
+  (`tiered_jit_manager.spl:194`). `safe_deopt` is a caller-supplied boolean, not
+  a deoptimizer; no OSR, frame-state or stack-map code exists.
+- Seed JIT externs are `rt_jit_*` in
+  `src/compiler_rust/compiler/src/interpreter_extern/jit_native.rs`. The only
+  compile entry is `rt_jit_compile_source` (`:128`): parse -> HIR -> MIR ->
+  `compile_module`. Calls are by name string and `i64` only. `MirModule` has no
+  serialized form, so the IR entry is a new validated container (JIR v1, design
+  §8), not a `MirModule` dump.
+- `src/app/io/jit_sffi.spl` has no externs; it is a soft interpreter fallback
+  and `rt_exec_manager_compile_mir` (`:357`) refuses serialized MIR.
+- Publish code through the loader's existing mechanisms, not a new one:
+  `src/compiler/99.loader/joinpoint_slots.spl` (`patch_cell` `:289`,
+  `drain_retired` `:321`), `hot_swap_pin.spl` (`hot_swap_try` `:126`),
+  `smf_mmap_native.spl` (RW -> RX, icache flush). `rt_mmap_raw` refuses W+X.
+- "Compiled" is not "entered" (owner decision D14): report evidence level E0-E3
+  (design §9) with any native-tier claim.
+
+## 2026-12-04 — pure-Simple interpreter: unbound extern is an error, not nil
+
+Owner decision 2026-12-04. `call_hir_function`
+(`src/compiler/70.backend/backend/interpreter_calls.spl`) routes an
+`fn_.is_extern` call to `interpreter_run_abi_typed`; when that has no binding it
+used to fall through to the extern's empty body and return `Value.Nil`
+(`unregistered_extern_silent_nil` class). It now returns
+`Err(runtime_error("unbound extern function: <name> (no runtime binding)"))`.
+Externs never carry a Simple body (both parsers and `convert_decl_extern_fn`
+build an empty block; the `@extern` decorator does not set `is_extern`), so no
+body path is lost. When the symbol lookup misses, the ABI table is still tried
+with owner `""` — many bindings match by name only. Spec:
+`test/01_unit/compiler/backend/interpreter_unbound_extern_error_spec.spl`.
+Fix for a newly surfaced error: bind the extern in `interpreter_run_abi.spl`
+(pass-through to the std raw facade, pattern `interpreter_io_runtime_abi`),
+never restore the nil fall-through.
+
+## 2026-12-05 — interpreter extern owner is a source PATH, not a module name
+
+`call_hir_function` hands `interpreter_run_abi` the extern's
+`HirSymbol.defining_module`, which HIR lowering fills from `module_filename`:
+the declaring file's path (`src/lib/common/text_bytes.spl`, or an absolute
+workspace path). Module-gated ABI arms compare dotted names, so before
+`interpreter_abi_owner_module` (folds `.spl` owners through
+`hir_symbol_owner_module`) every gated arm missed. That was nil on the P4
+interpreter (N1 `rt_bytes_to_text`, N3 `invalid operands for + at :0:0`) and an
+unbound-extern error after 61005e7ef69. Trap: specs that call
+`interpreter_run_abi` with a hand-typed dotted owner prove nothing about the
+live path. Use the path spelling, as in
+`test/01_unit/compiler/backend/interpreter_abi_path_owner_spec.spl`. The Rust
+seed does not run this dispatch, so a seed control does not rule it out.
+To see the real owner, use gdb with a breakpoint on
+`compiler.backend.interpreter_run_abi.interpreter_run_abi` and
+`write(1, rt_string_data($x1), rt_string_len($x1))`.

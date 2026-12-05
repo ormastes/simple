@@ -129,3 +129,83 @@ candidates for the stale category, and each still needs its own reason recorded.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 reclassification recorded in-file; no spec deleted or weakened per rules. Left as recorded.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- Symbol presence in `src/`: `lower_module` (111 files), `TreeSitter` (65 files), `MirLowering` (138 files). Of the 6 previously-absent symbols, 3 now match in `src/` (`first_unemitted_call_destination`, `ptx_mir_kind_to_primitive`, `sffi_in_verified_error`), while `is_model_complete`, `resolve_flat_methods`, and `simpleos_forbidden_allocator_symbols_from_names` remain 0.
+- Worked case `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl --mode=interpreter` passes (`4 total, 4 passed, 0 failed`, now importing `compiler.mir.mir_lowering.{MirLowering}`), though `src/compiler/50.mir/mir.spl` / `mir_lowering.spl` / `mir_lowering_types.spl` still do not re-export `MirLowering` directly.
+- Full 148-row cluster (`B-spec-api-drift` / `B-spec-source-text-drift`) re-triage remains open.
+
+## Update 2026-11-29 (p3-sweep1j2 — BLOCKED on missing external 148-row artifact & `resolve_flat_methods` implementation)
+
+- **Windows tip verification (`95e491fe797`, `SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe`):**
+  - `test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl --mode=interpreter`: `4 total, 4 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/compiler/70.backend/aggregate_return_backend_spec.spl --mode=interpreter` (uses `use compiler.mir.mir.*` alone for `MirLowering`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+  - Direct seed probe (`use compiler.mir.mir.*` -> `MirLowering.new(SymbolTable.new())`): exits 0 (`ok`). Note: `mir_lowering_types.spl` has no `export` list so all structs remain visible by default; adding a partial `export` list would hide sibling types in `mir_lowering_types.spl`.
+  - Remaining 3 absent-in-`src/` symbols checked across `src/` and `test/`:
+    - `is_model_complete`: 0 matches in `src/` and `test/` (migrated to `is_fully_proven()`).
+    - `simpleos_forbidden_allocator_symbols_from_names`: 0 matches in `src/` and `test/`.
+    - `resolve_flat_methods`: 0 matches in `src/` (tracked separately in `doc/08_tracking/bug/undeclared_imported_symbols_census.md`); `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl --mode=interpreter` fails `1 total, 0 passed, 1 failed` (`semantic: function \`resolve_flat_methods\` not found`).
+- **Blocker:** The 148-row cluster tables (`B-spec-api-drift` / `B-spec-source-text-drift`) from the 2026-08-23 triage brief are not committed anywhere in the repository (`rg` finds zero occurrences outside `simple_hardening_plan_2026-08-21.md` and this doc), so the full 148-row re-triage cannot be re-executed from in-tree artifacts. Kept `open`.
+
+## Update 2026-11-30 — lane p3-z3 (Windows): symbol-derived 30-spec batch, 2 fixed, causes for the rest
+
+The 148-row table is still not in-tree, so this lane built the batch from the symbols this record names. It ran
+`git grep -l -e ptx_mir_kind_to_primitive -e first_unemitted_call_destination -e sffi_in_verified_error
+-e ffi_in_verified_error -e header_target -e translate_terminator -e "TreeSitter."` over
+`test/01_unit test/02_integration test/03_system`, which matched **30 specs**. Each was run once in sequence:
+`SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`
+(base `c307391b76f`).
+
+**26/30 green at tip with no change.** That confirms the premise refutation: these APIs are alive and reachable.
+
+**Fixed (2):**
+- `test/01_unit/compiler/parser/treesitter_visibility_spec.spl` 1/2 -> **2/2**. This was a real product defect.
+  `pri` is a contextual identifier, and no lexer emits `TokenKind.KwPri`. `TreeSitter.parse_visibility` only matched
+  `KwPri`, so `pri fn local_fn()` was dropped from the outline entirely: a probe showed `only-pri functions=0`. The
+  example then indexed `functions[1]` out of bounds. `parse_top_level_item`
+  (`src/compiler/10.frontend/treesitter/outline.spl`) now consumes an identifier `pri` as the private modifier, the
+  same way the module-item parser does (`enum_module_body.spl:914`). Regression check after the change: the
+  treesitter suite is unchanged-green (`treesitter_spec` 11/11, `treesitter_parser_spec` 3/3,
+  `treesitter_tree_real_spec` 5/5, `parser_outline_spec` 1/1, `usage/treesitter_parser_spec` 13/13,
+  `usage/treesitter_tree_spec` 14/14).
+- `test/01_unit/compiler/backend/wasm_mir_to_wat_spec.spl` 47/48 -> **48/48**. This was spec drift. The DecisionProbe
+  example built `MirInstKind.DecisionProbe` with 10 payload values (`payload arity mismatch: expected 6, got 10`), but
+  the variant (`mir_instruction_kinds.spl:116`), its JSON codec, the portable decoder and the coverage admission all
+  carry 6. The constructor now uses the 6-field shape. The assertions on the `unlowered DecisionProbe` WAT text are unchanged.
+
+**Still red, with precise causes (not fixed):**
+- `test/01_unit/compiler/driver/bootstrap_mir_to_llvm_owner_mutation_source_spec.spl` 12/21 is the
+  `B-spec-source-text-drift` shape. It pins source text that a refactor removed: `translator.select_bootstrap_module(`
+  and `me select_bootstrap_module` now occur nowhere in `src/`, and `driver_bootstrap.spl` has none of the three pinned
+  call strings. Re-pinning requires the owner of the bootstrap MIR->LLVM path to say what the invariant now is.
+- `test/03_system/feature/usage/treesitter_error_recovery_spec.spl` 13/15: the two doc-comment examples. A probe shows:
+  - `## doc` lines never reach the outline: `doc_comment` is empty for both functions and structs.
+  - `FunctionOutline.has_doc_comment` (built as `doc.?` in `outline_decls.spl:216`) reads back as an error/nil value
+    under the interpreter rather than `false`.
+
+  The doc-comment capture path in `TreeSitter.advance` (which accumulates `Ident` tokens starting with `##`)
+  apparently never sees those tokens from the core lexer. Not fixed in this lane.
+- `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl` 0/1: `resolve_flat_methods` does not
+  exist in `src/`. As a probe only (reverted, not committed), a thin wrapper over `MethodResolver.resolve_function` got
+  past the missing-name error. The example then failed `expected 4 to equal 0` on one of its two error-count assertions (lowering errors or resolver errors; which one was not determined), and every
+  owner resolution came back empty. The spec asserts a flat entry-closure owner-resolution feature that is not delivered.
+  Owner decision: implement it or retire the spec.
+
+Status: **open**. The full 148-row re-triage still needs the original table.
+
+Scope note on the `pri` fix: it covers top-level items only. Member-level `pri` is **not** covered. A probe of
+`class X:\n    pri fn m():\n        0\n    pub fn n():\n        1` on the fixed tree gives `methods=0 fields=1`:
+the member parser (`outline_decls.spl:405`/`:488`, via `parse_visibility`, whose `KwPri` branch no lexer reaches)
+reads `pri` as a field name and loses both methods. Fixing it needs one token of lookahead to separate `pri fn`
+from a field named `pri`, which the real parser gets from `parser_class_member_followed_by_colon`. Left open.
+
+**Update 2026-11-30 (p3-v3): member-level `pri` fixed.** `TreeSitter.peek_next_kind` (`outline_lexer.spl`) scans
+one token ahead on a copy of the value-struct lexer; `parse_visibility` (`outline_decls.spl`) now consumes an
+identifier `pri` as `Visibility.Private` unless the next token is `:`. Every member parser (class, actor, struct,
+trait, impl) goes through `parse_visibility`, and the top-level special case in `outline.spl` now just delegates.
+`treesitter_visibility_spec.spl` gained two examples (`pri fn`/`pri me` in a class body give 3 methods and 0
+fields; a field named `pri` stays a field): 3/4 with the fix stashed, 4/4 with it
+(`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/compiler/parser/treesitter_visibility_spec.spl`).
+The cluster as a whole stays open.

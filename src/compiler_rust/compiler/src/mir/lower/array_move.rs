@@ -52,49 +52,90 @@ pub(crate) struct ArrayMoveSites {
     /// `Analysis::block_release_locals`; lowering additionally requires
     /// that it stored a fresh buffer raw into the slot.
     pub block_release_locals: HashSet<usize>,
+    /// S2 exit-edge release: for a `return` / `break` / `continue` statement
+    /// (keyed by its address in the analysed function body), the
+    /// `block_release_locals` whose declaration lexically dominates it and
+    /// whose statement list the exit leaves. Lowering frees those before the
+    /// jump. A statement that is not a key releases nothing (a leak on that
+    /// edge, never a wrong free).
+    pub exit_release_locals: HashMap<usize, Vec<usize>>,
+    /// S3 field-store hand-over: an `obj.f = x` statement (keyed by its
+    /// address) that is a direct member of the declaring list of the
+    /// `block_release_locals` member `x` and the last mention of `x` there.
+    /// The field takes the buffer over (no `rt_array_copy`) and `x` is not
+    /// released afterwards. Every other field store of a released local
+    /// copies, and the local is still released.
+    pub field_store_move_stmts: HashMap<usize, usize>,
     /// Uniquely-owned `String` locals whose writes are all literals or fresh
     /// concatenations and never escape; non-self-referential `Assign`s may
     /// drop the replaced value immediately after storing the new one.
     pub string_overwrite_locals: HashSet<usize>,
+    /// Todo 611 (heap fields): for a `block_release_locals` object local
+    /// bound to a constructor literal and never lent, the field values that
+    /// literal created and nothing else can hold
+    /// (`object_borrow::owned_fields_of_local`). They are freed with the
+    /// block, once lowering confirmed each was stored raw.
+    pub block_release_owned_fields: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
+    /// Locals captured by any lambda in the enclosing function (`a.closure_locals`).
+    /// Used by `for` entry-snapshot analysis to detect calls that may invoke a
+    /// pre-existing closure over the iterated array or its owner.
+    pub captured_locals: HashSet<usize>,
 }
 
 /// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
 /// not shared with any other slot or literal table.
+///
+/// DEPENDENCY: the `Binary Add` arm assumes string `+` ALWAYS allocates a
+/// new string, also for an empty operand (`name + ""`, `"" + name`). A local
+/// or an object field initialised from such an expression is dropped as
+/// its only holder (S1 string release; todo 611 owned string fields). A
+/// runtime fast path that returns an operand unchanged would turn those
+/// drops into frees of a string someone else holds. Pinned by
+/// jit_heap_field_object_release_spec.spl ("a field built by an empty
+/// concatenation of a kept string").
 pub(super) fn is_fresh_string_expr(e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } => {
             e.ty == TypeId::STRING && (left.ty == TypeId::STRING || right.ty == TypeId::STRING)
         }
-        HirExprKind::BuiltinCall { name, .. } => matches!(
-            name.as_str(),
-            "rt_value_to_string"
-                | "rt_value_format_string"
-                | "rt_raw_i64_to_string"
-                | "rt_raw_u64_to_string"
-                | "rt_string_concat"
-        ),
+        // A generic conversion is fresh only for a scalar source: the C
+        // runtime's `rt_to_string` returns a string argument unchanged, so
+        // converting an ANY / optional / union / generic piece may yield the
+        // caller's own string, which must not be dropped.
+        HirExprKind::BuiltinCall { name, args } => match name.as_str() {
+            "rt_value_to_string" | "rt_value_format_string" => {
+                args.first().is_some_and(|a| is_scalar_text_source(a.ty))
+            }
+            "rt_raw_i64_to_string" | "rt_raw_u64_to_string" | "rt_string_concat" => true,
+            _ => false,
+        },
         HirExprKind::MethodCall { receiver, method, args, .. } => {
             e.ty == TypeId::STRING
                 && args.is_empty()
                 && matches!(method.as_str(), "to_text" | "to_string")
-                && matches!(
-                    receiver.ty,
-                    TypeId::BOOL
-                        | TypeId::CHAR
-                        | TypeId::I8
-                        | TypeId::I16
-                        | TypeId::I32
-                        | TypeId::I64
-                        | TypeId::U8
-                        | TypeId::U16
-                        | TypeId::U32
-                        | TypeId::U64
-                        | TypeId::F32
-                        | TypeId::F64
-                )
+                && is_scalar_text_source(receiver.ty)
         }
         _ => false,
     }
+}
+
+/// Scalar types whose text conversion always allocates a new string.
+fn is_scalar_text_source(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL
+            | TypeId::CHAR
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
 }
 
 /// True if `e` mentions `HirExprKind::Local(target_idx)` anywhere.
@@ -107,6 +148,309 @@ pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
     let mut children = Vec::new();
     expr_children(e, &mut children);
     children.into_iter().any(|c| expr_mentions_local(c, target_idx))
+}
+
+/// The local a storage place is rooted at: `xs` for `xs`, `self` for
+/// `self.a.items`. None for a global-rooted path or anything that is not a
+/// place (a call result, a literal).
+fn place_root_local(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(idx) => Some(*idx),
+        HirExprKind::FieldAccess { receiver, .. } => place_root_local(receiver),
+        _ => None,
+    }
+}
+
+/// True when `a` and `b` name the same storage place: the same local, the
+/// same global, or the same field path on the same place. Types are ignored.
+fn same_place(a: &HirExpr, b: &HirExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (HirExprKind::Local(x), HirExprKind::Local(y)) => x == y,
+        (HirExprKind::Global(x), HirExprKind::Global(y)) => x == y,
+        (
+            HirExprKind::FieldAccess {
+                receiver: ra,
+                field_index: fa,
+            },
+            HirExprKind::FieldAccess {
+                receiver: rb,
+                field_index: fb,
+            },
+        ) => fa == fb && same_place(ra, rb),
+        _ => false,
+    }
+}
+
+/// True when `candidate` is `place` or an ancestor prefix of `place`
+/// (for example `self` or `self.a` when `place` is `self.a.items`).
+fn is_place_prefix(candidate: &HirExpr, place: &HirExpr) -> bool {
+    if same_place(candidate, place) {
+        return true;
+    }
+    match &place.kind {
+        HirExprKind::FieldAccess { receiver, .. } => is_place_prefix(candidate, receiver),
+        _ => false,
+    }
+}
+
+/// True when any ancestor owner of `place` has static type `ty`.
+fn place_owner_has_type(place: &HirExpr, ty: TypeId) -> bool {
+    match &place.kind {
+        HirExprKind::FieldAccess { receiver, .. } => receiver.ty == ty || place_owner_has_type(receiver, ty),
+        _ => false,
+    }
+}
+
+/// True when the assignment target `e` names `place` or an ancestor prefix of it.
+fn expr_mentions_place(e: &HirExpr, place: &HirExpr, root: Option<usize>) -> bool {
+    if is_place_prefix(e, place) {
+        return true;
+    }
+    match &e.kind {
+        // Not a shape an assignment target takes; count it.
+        HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => true,
+        HirExprKind::Lambda { captures, .. } if root.is_some_and(|r| captures.contains(&r)) => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_mentions_place(c, place, root))
+        }
+    }
+}
+
+/// Builtin array methods that read their receiver and neither change nor
+/// keep it.
+const READ_ONLY_ARRAY_METHODS: &[&str] = &["len", "size", "is_empty", "contains", "first", "last", "index_of", "get"];
+
+/// `(callee, position, argument count)`: the callee only reads the array it
+/// is given at that position (`BorrowSummary::reads_param_only`).
+pub(super) type ReadsParamOnly<'a> = &'a dyn Fn(&str, usize, usize) -> bool;
+
+/// True when evaluating `e` may change the array held in `place` or hand it
+/// to code that may. A read leaves it alone: `place[i]` as a value, a
+/// `READ_ONLY_ARRAY_METHODS` call on `place`, and `place` as the argument of
+/// a function that only reads that parameter, when `place` is a local. Every
+/// other mention counts (a mutating method, a method on an owner of a field
+/// place such as `self.drop_last()`, an indirect closure call, a call taking a
+/// closure/object/prefix, a capture, a bare read that may alias).
+fn expr_may_change_place(
+    e: &HirExpr,
+    place: &HirExpr,
+    root: Option<usize>,
+    ro: ReadsParamOnly<'_>,
+    root_captured: bool,
+) -> bool {
+    if same_place(e, place) {
+        return true;
+    }
+    match &e.kind {
+        // Reading a sibling field on an ancestor of a field place (`h.n` while
+        // iterating `h.xs`) does not mutate `place`.
+        HirExprKind::FieldAccess { receiver, .. } => {
+            if is_place_prefix(receiver, place)
+                && matches!(
+                    receiver.kind,
+                    HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. }
+                )
+            {
+                false
+            } else {
+                expr_may_change_place(receiver, place, root, ro, root_captured)
+            }
+        }
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if same_place(receiver, place) && READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) => args
+            .iter()
+            .any(|a| expr_may_change_place(a, place, root, ro, root_captured)),
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            if is_place_prefix(receiver, place) {
+                return true;
+            }
+            if matches!(place.kind, HirExprKind::FieldAccess { .. })
+                && (receiver.ty == TypeId::ANY || place_owner_has_type(place, receiver.ty))
+            {
+                return true;
+            }
+            if matches!(place.kind, HirExprKind::Global(_)) && !READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) {
+                return true;
+            }
+            if root_captured && !READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) {
+                return true;
+            }
+            expr_may_change_place(receiver, place, root, ro, root_captured)
+                || args
+                    .iter()
+                    .any(|a| is_place_prefix(a, place) || expr_may_change_place(a, place, root, ro, root_captured))
+        }
+        HirExprKind::Index { receiver, index } if same_place(receiver, place) => {
+            expr_may_change_place(index, place, root, ro, root_captured)
+        }
+        HirExprKind::Call { func, args } => {
+            // An indirect / closure call (`f()`) can invoke a closure that
+            // captured `place` or its owner without naming either in the body.
+            let HirExprKind::Global(callee) = &func.kind else {
+                return true;
+            };
+            if matches!(place.kind, HirExprKind::Global(_)) || root_captured {
+                return true;
+            }
+            if matches!(callee.as_str(), "Some" | "Ok" | "Err") {
+                return args
+                    .iter()
+                    .any(|a| is_place_prefix(a, place) || expr_may_change_place(a, place, root, ro, root_captured));
+            }
+            // The callee reaches a caller's local only through its
+            // parameter, unless another argument carries a second route to
+            // the same array: a closure that captured it, an object that
+            // holds it, the array again. So the shortcut needs a local place
+            // and every other argument a scalar. A global, or a field, the
+            // callee can change by name or through its owner.
+            let reader_shortcut = |pos: usize| {
+                matches!(place.kind, HirExprKind::Local(_))
+                    && args.iter().enumerate().all(|(j, other)| j == pos || is_primitive(other.ty))
+                    && ro(callee, pos, args.len())
+            };
+            args.iter().enumerate().any(|(pos, a)| {
+                if same_place(a, place) {
+                    !reader_shortcut(pos)
+                } else {
+                    is_place_prefix(a, place)
+                        || !is_primitive(a.ty)
+                        || expr_may_change_place(a, place, root, ro, root_captured)
+                }
+            })
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_may_change_place_with_captures(stmts, place, ro, root_captured)
+        }
+        // A closure that captures the place's root can reach the place.
+        HirExprKind::Lambda { captures, .. } if root.is_some_and(|r| captures.contains(&r)) => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_may_change_place(c, place, root, ro, root_captured))
+        }
+    }
+}
+
+/// True when running `stmts` may change the array held in the storage place
+/// `place` (a local, a global or a field path on one), or hand it to code
+/// that may: nested statement lists, block expressions and lambda bodies
+/// included. False when `place` is not a place.
+pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: ReadsParamOnly<'_>) -> bool {
+    stmts_may_change_place_with_captures(stmts, place, ro, false)
+}
+
+/// [`stmts_may_change_place`] with `root_captured` indicating whether `place`'s
+/// root local was captured by a closure anywhere in the enclosing function.
+pub(super) fn stmts_may_change_place_with_captures(
+    stmts: &[HirStmt],
+    place: &HirExpr,
+    ro: ReadsParamOnly<'_>,
+    root_captured: bool,
+) -> bool {
+    if !matches!(
+        place.kind,
+        HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. }
+    ) {
+        return false;
+    }
+    let root = place_root_local(place);
+    stmts.iter().any(|stmt| match stmt {
+        // Any mention in an assignment target writes the place or into it.
+        HirStmt::Assign { target, value } => {
+            expr_mentions_place(target, place, root) || expr_may_change_place(value, place, root, ro, root_captured)
+        }
+        // A nested loop over the same array reads it.
+        HirStmt::For { iterable, body, .. } => {
+            (!same_place(iterable, place) && expr_may_change_place(iterable, place, root, ro, root_captured))
+                || stmts_may_change_place_with_captures(body, place, ro, root_captured)
+        }
+        _ => {
+            child_stmt_lists(stmt)
+                .into_iter()
+                .any(|list| stmts_may_change_place_with_captures(list, place, ro, root_captured))
+                || stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .any(|e| expr_may_change_place(e, place, root, ro, root_captured))
+        }
+    })
+}
+
+pub(super) fn place_root_local_pub(e: &HirExpr) -> Option<usize> {
+    place_root_local(e)
+}
+
+/// For every function in `summary` (free functions whose array parameters
+/// are only borrowed, with the dispatch caveats that summary already
+/// excludes): which of those parameters the body only READS. A borrowed
+/// parameter may still be written through indexing or `push`; a read-only one
+/// is not, so a caller iterating that array need not copy it first.
+///
+/// Greatest fixpoint: every borrowed parameter starts read-only and loses the
+/// mark when its body may change it, where handing it to another function
+/// counts as a read only while that function's parameter still holds the
+/// mark. Recursion therefore does not disqualify a function by itself.
+pub(super) fn compute_read_only_params(
+    functions: &[HirFunction],
+    summary: &BorrowSummary,
+) -> HashMap<String, Vec<bool>> {
+    let mut table: HashMap<String, Vec<bool>> = summary
+        .params
+        .iter()
+        .map(|(name, params)| (name.clone(), params.iter().map(Option::is_some).collect()))
+        .collect();
+    loop {
+        let mut next = table.clone();
+        for func in functions {
+            let Some(marks) = next.get_mut(&func.name) else {
+                continue;
+            };
+            if marks.len() != func.params.len() {
+                marks.iter_mut().for_each(|m| *m = false);
+                continue;
+            }
+            for (pos, mark) in marks.iter_mut().enumerate() {
+                if !*mark {
+                    continue;
+                }
+                // Every other parameter must be declared a scalar: a closure
+                // or an object parameter can carry a second route to the
+                // same array (it captured it, or holds it), and an untyped
+                // one can be either.
+                let others_scalar = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == pos || is_primitive(other.ty));
+                if !others_scalar {
+                    *mark = false;
+                    continue;
+                }
+                let place = HirExpr {
+                    kind: HirExprKind::Local(pos),
+                    ty: func.params[pos].ty,
+                };
+                let ro = |name: &str, p: usize, nargs: usize| {
+                    table
+                        .get(name)
+                        .is_some_and(|m| m.len() == nargs && m.get(p).copied().unwrap_or(false))
+                };
+                if stmts_may_change_place(&func.body, &place, &ro) {
+                    *mark = false;
+                }
+            }
+        }
+        if next == table {
+            return table;
+        }
+        table = next;
+    }
 }
 
 /// `obj.f = Local(o)` field store of an array value: the hand-over candidate.
@@ -199,6 +543,546 @@ struct Analysis<'a> {
     /// reachable from the field alone, so freeing it on overwrite is exact.
     release_bad: HashSet<usize>,
     poisoned: bool,
+    /// S2: which free-function parameters only borrow their array argument.
+    /// `None` (every lane but the JIT) disqualifies any call argument.
+    borrow: Option<&'a BorrowSummary>,
+}
+
+/// S2 callee summary: free functions whose array parameters are only
+/// BORROWED -- read or written through scalar indexing, measured with `len`,
+/// or passed on to another borrowing parameter -- so the callee leaves no
+/// second holder behind and a caller may still release its private buffer.
+///
+/// Keyed by the bare function name. A name is present only when EVERY
+/// co-compiled definition of it qualifies with the same arity and parameter
+/// types: a direct call may bind to any of them (`$dupN` overload
+/// resolution, last-write-wins for identical signatures).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BorrowSummary {
+    /// `Some(elem)` at a position: every definition declares that parameter
+    /// as an array of the scalar type `elem` and only borrows it. Keyed by
+    /// element because each `[T]` annotation registers its own `TypeId`.
+    params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Todo 878: the same verdict for statically bound `T.m` methods
+    /// (`self` at 0), keyed like `object_borrow::receiver_method_key`. Kept
+    /// apart from `params` so `contains` (direct calls) is unchanged. Only a
+    /// caller's own local is lent here, and lowering confirms that call
+    /// (`MirLowerer::check_array_method_lend`); a summarized body never
+    /// passes a borrowed parameter on to a method.
+    method_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// S3: free functions whose every result is a FRESH array of the scalar
+    /// element type recorded here -- a literal or repeat, a local holding one
+    /// that no other name can reach, or the result of another such function.
+    /// The caller is the buffer's only holder. Same eligibility as `params`.
+    fresh_returns: HashMap<String, TypeId>,
+    /// Todo 611: functions and `T.m` methods whose struct/class parameter
+    /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
+    /// Kept apart from `params`: no array verdict and no `contains` answer
+    /// depends on it.
+    obj_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Todo 611: class factories whose every result is a fresh block of the
+    /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
+    /// `contains`: a call that does not lower plain is simply not released.
+    fresh_objects: HashMap<String, TypeId>,
+    /// Which borrowed array parameters (`params`) the body only reads
+    /// (`compute_read_only_params`). Empty until `set_read_only_params`.
+    read_only: HashMap<String, Vec<bool>>,
+    /// Todo 611: for a borrowed object parameter (name, position), the
+    /// top-level fields whose value the body or a callee it lends to may
+    /// hold or replace (`object_borrow::compute_field_dirty`). No entry:
+    /// every field counts as held.
+    obj_field_dirty: HashMap<(String, usize), HashSet<usize>>,
+    /// Todo 611: the fields a fresh-object factory fills with fresh values
+    /// nothing else holds (`object_borrow::compute_fresh_owned`).
+    fresh_owned: HashMap<String, Vec<super::object_borrow::OwnedField>>,
+}
+
+impl BorrowSummary {
+    /// A name whose definitions were analysed: lowering must not redirect a
+    /// call to it to any other body.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.params.contains_key(name) || self.fresh_returns.contains_key(name)
+    }
+
+    /// Element type of the fresh scalar array every call to `name` returns.
+    pub(crate) fn returns_fresh(&self, name: &str) -> Option<TypeId> {
+        self.fresh_returns.get(name).copied()
+    }
+
+    /// Todo 611: parameter `pos` of every definition of `name` (a function, or
+    /// a `T.m` method with `self` at 0) is a struct/class of exactly `ty` that
+    /// the body only borrows.
+    pub(crate) fn object_param_borrows(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> bool {
+        super::object_borrow::borrows(&self.obj_params, name, pos, nargs, ty)
+    }
+
+    /// Class type of the fresh block every call to `name` returns (todo 611).
+    pub(crate) fn returns_fresh_object(&self, name: &str) -> Option<TypeId> {
+        self.fresh_objects.get(name).copied()
+    }
+
+    /// Every definition of the free function `name` takes `nargs` arguments
+    /// and only reads the array it is given at `pos`.
+    pub(crate) fn reads_param_only(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.read_only
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_read_only_params(&mut self, read_only: HashMap<String, Vec<bool>>) {
+        self.read_only = read_only;
+    }
+
+    pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
+        self.fresh_objects = fresh;
+    }
+
+    /// Every class factory with its fresh result type (todo 611).
+    pub(crate) fn fresh_objects(&self) -> &HashMap<String, TypeId> {
+        &self.fresh_objects
+    }
+
+    /// Todo 611: fields parameter `pos` of `name` may hold or replace, when
+    /// that parameter is a borrowed object of exactly `ty`. `None`: unknown.
+    pub(crate) fn object_param_field_dirty(
+        &self,
+        name: &str,
+        pos: usize,
+        nargs: usize,
+        ty: TypeId,
+    ) -> Option<&HashSet<usize>> {
+        if !self.object_param_borrows(name, pos, nargs, ty) {
+            return None;
+        }
+        self.obj_field_dirty.get(&(name.to_string(), pos))
+    }
+
+    /// Todo 611: fields every result of fresh factory `name` owns.
+    pub(crate) fn fresh_object_owned_fields(&self, name: &str) -> &[super::object_borrow::OwnedField] {
+        self.fresh_owned.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(crate) fn set_fresh_owned(&mut self, owned: HashMap<String, Vec<super::object_borrow::OwnedField>>) {
+        self.fresh_owned = owned;
+    }
+
+    /// Borrowed object parameter positions of `name` (todo 611).
+    pub(crate) fn object_params_of(&self, name: &str) -> Option<&[Option<TypeId>]> {
+        self.obj_params.get(name).map(Vec::as_slice)
+    }
+
+    fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+        self.params
+            .get(name)
+            .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
+    }
+
+    /// Todo 878: argument `pos` (`self` at 0) of every definition of the
+    /// statically bound method `T.m` is an array of `elem` it only borrows.
+    /// Asked only for a `recv.m(..)` lend, never for a direct call: a direct
+    /// `Global("T.m")` call is not confirmed by lowering (`contains`).
+    pub(crate) fn method_param_borrows(&self, key: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+        self.method_params
+            .get(key)
+            .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
+    }
+}
+
+/// Names a direct call can only reach through the plain `MirInst::Call`
+/// path of `lower_call_expr`: no method/enum qualification, no `$dupN`
+/// spelling, no option/result constructor.
+pub(super) fn borrow_summary_name_ok(name: &str) -> bool {
+    !name.contains(['.', ':', '$']) && !matches!(name, "Some" | "None" | "Ok" | "Err")
+}
+
+/// A definition whose call is an ordinary synchronous call of exactly this
+/// body: not generic (never specialized), no injected parameters, no
+/// suspension, no contract or attribute that could wrap or defer it (the
+/// flatten-owner marker only records which module an import came from).
+pub(super) fn borrow_summary_def_ok(func: &HirFunction) -> bool {
+    borrow_summary_def_ok_with(func, &|_| false)
+}
+
+/// [`borrow_summary_def_ok`], also admitting the attributes `extra_attr_ok`
+/// accepts (directives that never wrap or defer a call).
+pub(super) fn borrow_summary_def_ok_with(func: &HirFunction, extra_attr_ok: &dyn Fn(&str) -> bool) -> bool {
+    func.generic_params.is_empty()
+        && func.generic_bounds.is_empty()
+        && !func.inject
+        && !func.has_suspension
+        && !func.is_ghost
+        && func.contract.is_none()
+        && func
+            .attributes
+            .iter()
+            .all(|attr| attr.starts_with("__simple_flatten_module_owner__=") || extra_attr_ok(attr))
+        && func.effects.is_empty()
+        && !is_module_init_function(&func.name)
+        && func.params.iter().all(|p| !p.inject)
+}
+
+/// Build the S2 callee summary for one co-compiled module. `excluded` names
+/// the functions lowering may dispatch some other way (externs, function
+/// values, compatibility aliases).
+pub(crate) fn compute_borrow_summary(
+    functions: &[HirFunction],
+    registry: Option<&TypeRegistry>,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    excluded: &dyn Fn(&str) -> bool,
+    method_static: &dyn Fn(&str, &str, usize) -> bool,
+) -> BorrowSummary {
+    let mut summary = BorrowSummary::default();
+    let Some(registry) = registry else {
+        return summary;
+    };
+    let scalar_array = |ty: TypeId| match registry.get(ty) {
+        Some(HirType::Array { element, .. }) if is_release_scalar(*element) => Some(*element),
+        _ => None,
+    };
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        let defs = by_name.entry(func.name.as_str()).or_default();
+        if defs.is_empty() {
+            order.push(func.name.as_str());
+        }
+        defs.push(func);
+    }
+    // (function, parameter) -> the calls it passes that parameter on to.
+    let mut deps: HashMap<(&str, usize), Vec<(String, usize, usize)>> = HashMap::new();
+    let tails = super::object_borrow::QualifiedTails::new(functions);
+    for name in order {
+        let defs = &by_name[name];
+        // Todo 878: a `T.m` method qualifies under the same gates as the
+        // object summary (`object_borrow::compute_object_borrows`): `self`
+        // first, of exactly the owner type, under the key a caller computes,
+        // bound statically, and no other definition codegen could pick.
+        let is_method = match name.split_once('.') {
+            None => false,
+            Some((owner, method)) => {
+                let first = defs[0];
+                let self_ok = !owner.is_empty()
+                    && !owner.contains(['.', ':', '$'])
+                    && !method.contains(['.', ':', '$'])
+                    && first.params.first().is_some_and(|p| {
+                        p.name == "self"
+                            && super::object_borrow::object_type_name(registry, p.ty) == Some(owner)
+                            && super::object_borrow::receiver_method_key(registry, p.ty, method).as_deref() == Some(name)
+                    })
+                    && method_static(owner, method, first.params.len() - 1)
+                    && !tails.conflicts(name)
+                    && defs
+                        .iter()
+                        .all(|def| !super::returned_struct_free::has_transient_scope_control(&def.body));
+                if !self_ok {
+                    continue;
+                }
+                true
+            }
+        };
+        if (!is_method && !borrow_summary_name_ok(name)) || excluded(name) {
+            continue;
+        }
+        let mut params: Vec<Option<TypeId>> = defs[0].params.iter().map(|p| scalar_array(p.ty)).collect();
+        if params.iter().all(Option::is_none) {
+            continue;
+        }
+        for def in defs {
+            if !borrow_summary_def_ok(def)
+                || def.params.len() != params.len()
+                || def.params.iter().zip(&params).any(|(p, want)| want.is_some() && scalar_array(p.ty) != *want)
+            {
+                params.iter_mut().for_each(|p| *p = None);
+                break;
+            }
+            let mut a = Analysis {
+                registry,
+                inject_functions,
+                type_value_kinds,
+                nparams: def.params.len(),
+                local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
+                disqualified: HashSet::new(),
+                let_counts: HashMap::new(),
+                struct_arg_counts: HashMap::new(),
+                field_store_counts: HashMap::new(),
+                closure_locals: HashSet::new(),
+                handed_over: HashSet::new(),
+                release_bad: HashSet::new(),
+                poisoned: false,
+                borrow: None,
+            };
+            // `poisoned`: defer, generator, future, actor, yield, await.
+            a.scan_stmts(&def.body);
+            if a.poisoned {
+                params.iter_mut().for_each(|p| *p = None);
+                break;
+            }
+            let mut scan = ReleaseScan {
+                a: &a,
+                bad: HashSet::new(),
+                init_ok: HashSet::new(),
+                obj_init_ok: HashSet::new(),
+                deps: Some(Vec::new()),
+                fresh: None,
+            };
+            scan.stmts(&def.body);
+            for (idx, slot) in params.iter_mut().enumerate() {
+                if scan.bad.contains(&idx) || a.closure_locals.contains(&idx) {
+                    *slot = None;
+                }
+            }
+            for (idx, callee, pos, nargs) in scan.deps.unwrap_or_default() {
+                if idx < params.len() {
+                    deps.entry((name, idx)).or_default().push((callee, pos, nargs));
+                }
+            }
+        }
+        if params.iter().any(Option::is_some) {
+            if is_method {
+                summary.method_params.insert(name.to_string(), params);
+            } else {
+                summary.params.insert(name.to_string(), params);
+            }
+        }
+    }
+    // Greatest fixpoint: drop a parameter passed on to a parameter that is not
+    // (or no longer) borrowed. What remains reaches no keeping use through
+    // any chain of calls, recursion included.
+    loop {
+        let mut dropped: Vec<(&str, usize)> = Vec::new();
+        for ((name, idx), calls) in &deps {
+            let Some(Some(elem)) = summary
+                .params
+                .get(*name)
+                .or_else(|| summary.method_params.get(*name))
+                .and_then(|p| p.get(*idx)).copied() else {
+                continue;
+            };
+            if calls
+                .iter()
+                .any(|(callee, pos, nargs)| !summary.param_borrows(callee, *pos, *nargs, elem))
+            {
+                dropped.push((*name, *idx));
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        for (name, idx) in dropped {
+            if let Some(params) = summary.params.get_mut(name) {
+                params[idx] = None;
+            } else if let Some(params) = summary.method_params.get_mut(name) {
+                params[idx] = None;
+            }
+        }
+    }
+    summary.params.retain(|_, params| params.iter().any(Option::is_some));
+    summary.method_params.retain(|_, params| params.iter().any(Option::is_some));
+    summary.fresh_returns =
+        compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
+    // A class handle: one `rt_alloc` block stored by reference, never a
+    // value struct (copied on store) and no `@inject` constructor.
+    let class_ok = |ty: TypeId| {
+        registry.get_type_name(ty).is_some_and(|name| {
+            type_value_kinds.get(name) != Some(&true) && !inject_functions.contains_key(&format!("{name}.new"))
+        })
+    };
+    summary.obj_params =
+        super::object_borrow::compute_object_borrows(functions, registry, excluded, method_static, &class_ok);
+    summary.obj_field_dirty =
+        super::object_borrow::compute_field_dirty(functions, registry, &summary.obj_params, &class_ok);
+    summary
+}
+
+/// Result expressions of a function body: the trailing expression and every
+/// `return` value, with an `if` expression split into its branches. `None`
+/// when a result cannot be enumerated (no trailing value, a bare `return`,
+/// an `if` without `else`).
+pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+    fn split<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
+        match &e.kind {
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => split(then_branch, out) && split(else_branch, out),
+            HirExprKind::If { else_branch: None, .. } => false,
+            _ => {
+                out.push(e);
+                true
+            }
+        }
+    }
+    fn in_stmts<'e>(stmts: &'e [HirStmt], out: &mut Vec<&'e HirExpr>) -> bool {
+        stmts.iter().all(|stmt| match stmt {
+            HirStmt::Return(Some(e)) => split(e, out) && in_expr(e, out),
+            HirStmt::Return(None) => false,
+            _ => {
+                child_stmt_lists(stmt).into_iter().all(|list| in_stmts(list, out))
+                    && stmt_direct_exprs(stmt).into_iter().all(|e| in_expr(e, out))
+            }
+        })
+    }
+    // `return` statements nested in block expressions (the lowered `?`).
+    fn in_expr<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => in_stmts(stmts, out),
+            // A lambda's `return` leaves the lambda.
+            HirExprKind::Lambda { .. } => true,
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| in_expr(c, out))
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match body.split_last()? {
+        (HirStmt::Expr(tail), rest) => {
+            if !(in_stmts(rest, &mut out) && in_expr(tail, &mut out) && split(tail, &mut out)) {
+                return None;
+            }
+        }
+        (HirStmt::Return(Some(_)), _) => {
+            if !in_stmts(body, &mut out) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// S3 "returns a fresh array" summary (see `BorrowSummary::fresh_returns`).
+/// `borrow` is the finished parameter summary: a result local may have been
+/// lent to a borrowing callee.
+fn compute_fresh_returns(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    excluded: &dyn Fn(&str) -> bool,
+    borrow: &BorrowSummary,
+) -> HashMap<String, TypeId> {
+    let scalar_array = |ty: TypeId| match registry.get(ty) {
+        Some(HirType::Array { element, .. }) if is_release_scalar(*element) => Some(*element),
+        _ => None,
+    };
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh: HashMap<String, TypeId> = HashMap::new();
+    // name -> the functions whose results it returns or binds to a result local.
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let Some(elem) = scalar_array(defs[0].return_type) else {
+            continue;
+        };
+        let mut calls: Vec<String> = Vec::new();
+        for def in defs {
+            if !borrow_summary_def_ok(def) || scalar_array(def.return_type) != Some(elem) {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves(&def.body) else {
+                continue 'names;
+            };
+            let mut a = Analysis {
+                registry,
+                inject_functions,
+                type_value_kinds,
+                nparams: def.params.len(),
+                local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
+                disqualified: HashSet::new(),
+                let_counts: HashMap::new(),
+                struct_arg_counts: HashMap::new(),
+                field_store_counts: HashMap::new(),
+                closure_locals: HashSet::new(),
+                handed_over: HashSet::new(),
+                release_bad: HashSet::new(),
+                poisoned: false,
+                borrow: Some(borrow),
+            };
+            a.scan_stmts(&def.body);
+            if a.poisoned {
+                continue 'names;
+            }
+            let mut result_locals: Vec<usize> = Vec::new();
+            let mut exempt: HashSet<*const HirExpr> = HashSet::new();
+            for leaf in leaves {
+                if scalar_array(leaf.ty) != Some(elem) {
+                    continue 'names;
+                }
+                match &leaf.kind {
+                    HirExprKind::Array(items) if items.iter().all(|it| is_release_scalar(it.ty)) => {}
+                    HirExprKind::ArrayRepeat { value, .. } if is_release_scalar(value.ty) => {}
+                    HirExprKind::Call { func, .. } => match &func.kind {
+                        HirExprKind::Global(callee) => calls.push(callee.clone()),
+                        _ => continue 'names,
+                    },
+                    HirExprKind::Local(idx) => {
+                        result_locals.push(*idx);
+                        exempt.insert(leaf as *const HirExpr);
+                    }
+                    _ => continue 'names,
+                }
+            }
+            let mut scan = ReleaseScan {
+                a: &a,
+                bad: HashSet::new(),
+                init_ok: HashSet::new(),
+                obj_init_ok: HashSet::new(),
+                deps: None,
+                fresh: Some(FreshScan {
+                    exempt,
+                    init: HashMap::new(),
+                    stored: HashSet::new(),
+                }),
+            };
+            scan.stmts(&def.body);
+            let fresh_scan = scan.fresh.take().unwrap_or_default();
+            for idx in result_locals {
+                // The local must hold a buffer made right here (a literal, a
+                // repeat or a fresh call -- never a place, whose copy only
+                // lowering can confirm), reach no other holder, and never be
+                // the source of a field store, which may hand it over.
+                let ok = idx >= a.nparams
+                    && scalar_array(a.local_ty(idx)) == Some(elem)
+                    && !scan.bad.contains(&idx)
+                    && !a.closure_locals.contains(&idx)
+                    && !fresh_scan.stored.contains(&idx)
+                    && a.let_counts.get(&idx) == Some(&1);
+                match fresh_scan.init.get(&idx) {
+                    Some(None) if ok => {}
+                    Some(Some(callee)) if ok => calls.push(callee.clone()),
+                    _ => continue 'names,
+                }
+            }
+        }
+        fresh.insert(name.to_string(), elem);
+        deps.insert(name.to_string(), calls);
+    }
+    // Greatest fixpoint: a function whose result comes from a call that is
+    // not (or no longer) fresh is dropped. Whatever remains bottoms out in
+    // literals on every path, recursion included.
+    loop {
+        let dropped: Vec<String> = fresh
+            .iter()
+            .filter(|(name, elem)| deps[*name].iter().any(|callee| fresh.get(callee) != Some(*elem)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for name in dropped {
+            fresh.remove(&name);
+        }
+    }
+    fresh
 }
 
 pub(crate) fn compute_array_move_sites(
@@ -206,6 +1090,7 @@ pub(crate) fn compute_array_move_sites(
     registry: Option<&TypeRegistry>,
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    borrow: Option<&BorrowSummary>,
 ) -> ArrayMoveSites {
     let Some(registry) = registry else {
         return ArrayMoveSites::default();
@@ -230,6 +1115,7 @@ pub(crate) fn compute_array_move_sites(
             handed_over: handed_over.clone(),
             release_bad: HashSet::new(),
             poisoned: false,
+            borrow,
         };
         // The body's trailing expression statement is the implicit return value.
         match func.body.split_last() {
@@ -240,9 +1126,13 @@ pub(crate) fn compute_array_move_sites(
             _ => a.scan_stmts(&func.body),
         }
         if a.poisoned {
-            return ArrayMoveSites::default();
+            return ArrayMoveSites {
+                captured_locals: a.closure_locals,
+                ..ArrayMoveSites::default()
+            };
         }
         let mut sites = ArrayMoveSites::default();
+        sites.captured_locals = a.closure_locals.clone();
         let mut proven: HashMap<usize, usize> = HashMap::new();
         a.find_sites(&func.body, &mut sites, &mut proven);
         // A hand-over is keyed by the local, so EVERY struct-literal use of it
@@ -264,7 +1154,12 @@ pub(crate) fn compute_array_move_sites(
                 })
                 .collect();
             collect_take_sites(&a, &func.body, &mut sites);
-            sites.block_release_locals = a.block_release_locals(func, &sites.let_locals);
+            (
+                sites.block_release_locals,
+                sites.exit_release_locals,
+                sites.field_store_move_stmts,
+            ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals);
+            sites.block_release_owned_fields = a.owned_field_plans(func, &sites.block_release_locals);
             sites.string_overwrite_locals = a.string_overwrite_locals(func);
             return sites;
         }
@@ -441,7 +1336,7 @@ fn scan_take_uses(
 }
 
 /// Statement lists nested directly in `stmt` (not expression-embedded blocks).
-fn child_stmt_lists(stmt: &HirStmt) -> Vec<&[HirStmt]> {
+pub(super) fn child_stmt_lists(stmt: &HirStmt) -> Vec<&[HirStmt]> {
     match stmt {
         HirStmt::If {
             then_block, else_block, ..
@@ -898,6 +1793,17 @@ impl<'a> Analysis<'a> {
                 self.scan_expr(value, Ctx::Bare);
                 self.scan_expr(body, Ctx::Bare);
             }
+            HirExprKind::Call { func, args, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if super::returned_struct_free::is_transient_scope_call(name) {
+                        self.poisoned = true;
+                    }
+                }
+                self.scan_expr(func, Ctx::Bare);
+                for arg in args {
+                    self.scan_expr(arg, Ctx::Bare);
+                }
+            }
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
@@ -1024,6 +1930,10 @@ impl<'a> Analysis<'a> {
 // The `owned` predicate above is a move-source predicate and stays true for
 // uses that leave a second holder (function result, struct-literal hand-over,
 // move source), so it is deliberately not reused here.
+//
+// Slice S2 (design section 5a) widens the allowlist by one mention -- the
+// local as an argument of a callee that only borrows it (`BorrowSummary`) --
+// and releases on `return` / `break` / `continue` too (`ExitReleaseWalk`).
 
 /// Element types whose arrays hold no heap values: a shallow free is exact.
 /// `F32`/`F64` and `U64` are excluded: a float or u64 entering an array is
@@ -1031,7 +1941,7 @@ impl<'a> Analysis<'a> {
 /// shallow free would leak every box. Measured: a 2,000,000-iteration
 /// `[1.5, 2.5, 3.5]` loop peaks at 212 MB with the release against 39 MB for
 /// the empty loop.
-fn is_release_scalar(ty: TypeId) -> bool {
+pub(super) fn is_release_scalar(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::BOOL
@@ -1045,7 +1955,7 @@ fn is_release_scalar(ty: TypeId) -> bool {
     )
 }
 
-fn is_release_index_ty(ty: TypeId) -> bool {
+pub(super) fn is_release_index_ty(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
@@ -1161,6 +2071,93 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
     }
 }
 
+/// Todo 878: the text-typed loop variable `var` of a text loop is only READ
+/// in `body` -- every mention is a pure string consumer
+/// (`scan_pure_string_consumer`: scalar methods, comparisons, `+`, print),
+/// so no binding, field, container, closure or result can still hold the
+/// iteration's character string once the iteration ends. A `defer` in the
+/// body is replayed after the iteration (the seed's defer stack is
+/// function-wide), so any `defer` makes the answer false. `seen == total`
+/// rejects a mention the statement walk does not reach.
+pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
+    if stmts_have_defer(body) {
+        return false;
+    }
+    struct Scan {
+        var: usize,
+        bad: bool,
+        seen: usize,
+    }
+    impl StringReadScan for Scan {
+        fn local_ty(&self, idx: usize) -> TypeId {
+            if idx == self.var {
+                TypeId::STRING
+            } else {
+                TypeId::ANY
+            }
+        }
+        fn mark_bad(&mut self, idx: usize) {
+            if idx == self.var {
+                self.bad = true;
+            }
+        }
+        fn visit_expr(&mut self, e: &HirExpr) {
+            self.expr(e);
+        }
+    }
+    impl Scan {
+        fn expr(&mut self, e: &HirExpr) {
+            // `rt_value_to_string` hands a string argument back unchanged.
+            let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
+            if !identity && scan_pure_string_consumer(self, e) {
+                return;
+            }
+            match &e.kind {
+                HirExprKind::Local(idx) => self.mark_bad(*idx),
+                HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => {
+                    if count_mentions_expr(e, self.var) > 0 {
+                        self.bad = true;
+                    }
+                }
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts, false),
+                _ => {
+                    let mut children = Vec::new();
+                    expr_children(e, &mut children);
+                    for child in children {
+                        self.expr(child);
+                    }
+                }
+            }
+        }
+        /// `count`: a top-level list; a block expression's mentions were
+        /// already counted with the expression that holds it.
+        fn stmts(&mut self, stmts: &[HirStmt], count: bool) {
+            for stmt in stmts {
+                for e in stmt_direct_exprs(stmt) {
+                    if count {
+                        self.seen += count_mentions_expr(e, self.var);
+                    }
+                    self.expr(e);
+                }
+                for child in child_stmt_lists(stmt) {
+                    self.stmts(child, count);
+                }
+            }
+        }
+    }
+    let mut scan = Scan {
+        var,
+        bad: false,
+        seen: 0,
+    };
+    scan.stmts(body, true);
+    let total: usize = body.iter().map(|s| count_mentions_stmt(s, var)).sum();
+    !scan.bad && scan.seen == total
+}
+
 fn stmts_have_defer(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| match s {
         HirStmt::Defer { .. } => true,
@@ -1183,6 +2180,29 @@ struct ReleaseScan<'x, 'a> {
     bad: HashSet<usize>,
     /// Locals whose (single) `Let` initializer is a fresh literal or a place.
     init_ok: HashSet<usize>,
+    /// Struct/class locals whose `Let` initializer is a constructor literal
+    /// of exactly the slot's type (`release_object_fields`). Kept apart from
+    /// `init_ok` so no array verdict depends on them.
+    obj_init_ok: HashSet<usize>,
+    /// Summary mode (`compute_borrow_summary`): instead of consulting the
+    /// summary, record each array local passed as a direct-call argument as
+    /// `(local, callee, position, argument count)` and allow the mention.
+    deps: Option<Vec<(usize, String, usize, usize)>>,
+    /// Fresh-return summary mode (`compute_fresh_returns`).
+    fresh: Option<FreshScan>,
+}
+
+/// State of a `ReleaseScan` that analyses a function for
+/// `BorrowSummary::fresh_returns`.
+#[derive(Default)]
+struct FreshScan {
+    /// The function's result expressions that are a bare local: allowed.
+    exempt: HashSet<*const HirExpr>,
+    /// Locals whose `Let` initializer is a literal or repeat (`None`) or a
+    /// direct call (`Some(callee)`, assumed fresh until the fixpoint).
+    init: HashMap<usize, Option<String>>,
+    /// Locals that are the source of a field store.
+    stored: HashSet<usize>,
 }
 
 impl StringReadScan for ReleaseScan<'_, '_> {
@@ -1205,6 +2225,58 @@ impl ReleaseScan<'_, '_> {
         receiver.ty == self.a.local_ty(idx)
     }
 
+    /// Declared fields of a struct/class type whose literal lowers to one
+    /// `rt_alloc` block (`MirInst::StructInit`), else `None`. Generic
+    /// templates and `#[snapshot]` types are excluded.
+    fn release_object_fields(&self, ty: TypeId) -> Option<&[(String, TypeId)]> {
+        if matches!(ty, TypeId::STRING | TypeId::I64 | TypeId::ANY) {
+            return None;
+        }
+        match self.a.registry.get(ty) {
+            Some(HirType::Struct {
+                fields,
+                has_snapshot: false,
+                is_generic_template: false,
+                ..
+            }) => Some(fields.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Object release runs only in the plain release scan: the summary modes
+    /// (`deps`, `fresh`) keep their exact pre-existing verdicts.
+    fn object_mode(&self) -> bool {
+        self.deps.is_none() && self.fresh.is_none()
+    }
+
+    /// A struct/class-typed local: none of the array/string allowances
+    /// (`len`, scalar index) applies to it, since a user method or operator
+    /// can retain `self`.
+    fn is_object_local(&self, idx: usize) -> bool {
+        self.release_object_fields(self.a.local_ty(idx)).is_some()
+    }
+
+    /// `p.f` read or written on a struct/class local at its declared type,
+    /// with `f` a declared field of that exact type: the only mention an
+    /// object release candidate may have besides its `Let`. Freeing the
+    /// block later cannot invalidate the value read (fields are 8-byte
+    /// slots; a heap field value is its own allocation).
+    fn object_field_access(&self, e: &HirExpr) -> bool {
+        let HirExprKind::FieldAccess { receiver, field_index } = &e.kind else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let ty = self.a.local_ty(*idx);
+        self.object_mode()
+            && receiver.ty == ty
+            && self
+                .release_object_fields(ty)
+                .and_then(|fields| fields.get(*field_index))
+                .is_some_and(|(_, field_ty)| *field_ty == e.ty)
+    }
+
     /// Loop invariants are not lowered today; a local they mention is
     /// disqualified so a future lowering cannot read a released slot.
     fn poison_clauses(&mut self, clauses: &[HirContractClause]) {
@@ -1225,13 +2297,185 @@ impl ReleaseScan<'_, '_> {
         }
     }
 
+    /// S2: `Local(idx)` as argument `pos` of a direct call to `name` is an
+    /// allowed mention when the argument is the local at its declared
+    /// scalar-array type and every definition of `name` only borrows that
+    /// parameter (`BorrowSummary`).
+    fn borrowed_call_arg(&mut self, name: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        // Todo 611: a struct/class local lent to a parameter every definition
+        // only borrows (`object_borrow`). Lowering re-checks the call
+        // (`MirLowerer::check_object_lend`).
+        if self.is_object_local(idx) {
+            return self.object_mode()
+                && arg.ty == ty
+                && self.a.borrow.is_some_and(|b| b.object_param_borrows(name, pos, nargs, ty));
+        }
+        let Some(elem) = self.scalar_array_elem(ty).filter(|_| arg.ty == ty) else {
+            return false;
+        };
+        if let Some(deps) = self.deps.as_mut() {
+            deps.push((idx, name.to_string(), pos, nargs));
+            return true;
+        }
+        self.a.borrow.is_some_and(|b| b.param_borrows(name, pos, nargs, elem))
+    }
+
+    /// Todo 611: `Local(idx).method(..)` on a struct/class local whose
+    /// statically bound `T.method` only borrows `self` (`object_borrow`).
+    /// Lowering re-checks the dispatch (`MirLowerer::check_object_lend`).
+    fn lent_receiver(&self, receiver: &HirExpr, method: &str, nargs: usize, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.typed_as_local(receiver, idx)
+            && super::object_borrow::receiver_method_key(self.a.registry, ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, 0, nargs + 1, ty)))
+    }
+
+    /// Todo 611: `q.method(.., Local(idx), ..)` with a struct/class local as
+    /// argument `pos`, where the receiver's static type binds `Q.method`
+    /// statically and that parameter (`pos + 1`, after `self`) is only
+    /// borrowed. Lowering re-checks the dispatch (`check_object_lend`).
+    fn lent_method_arg(&self, receiver: &HirExpr, method: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.is_object_local(idx)
+            && arg.ty == ty
+            && super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, pos + 1, nargs + 1, ty)))
+    }
+
+    /// Todo 878: a scalar-array local of its declared type as argument `pos`
+    /// of `recv.m(..)` whose statically bound `T.m` only borrows that
+    /// parameter (`BorrowSummary::method_params`, `self` at 0). A caller's
+    /// own lend only: while summarizing a body (`deps`) a parameter passed on
+    /// to a method stays a keeping use. Lowering confirms the call
+    /// (`MirLowerer::check_array_method_lend`).
+    fn borrowed_method_array_arg(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        pos: usize,
+        nargs: usize,
+        arg: &HirExpr,
+        idx: usize,
+    ) -> bool {
+        let ty = self.a.local_ty(idx);
+        if self.deps.is_some() || self.is_object_local(idx) || arg.ty != ty {
+            return false;
+        }
+        let Some(elem) = self.scalar_array_elem(ty) else {
+            return false;
+        };
+        super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
+            .is_some_and(|key| self.a.borrow.is_some_and(|b| b.method_param_borrows(&key, pos + 1, nargs + 1, elem)))
+    }
+
+    /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
+    /// class. Lowering stores a private `rt_array_copy` there (and refuses to
+    /// lower the store any other way for a released local), so the field is
+    /// not a second holder of the local's buffer. Parameters are excluded:
+    /// nothing confirms the copy for them. A `var` the move pass hands over
+    /// (`field_store_source`) is excluded: that store does not copy.
+    fn copied_field_store(&self, target: &HirExpr, value: &HirExpr, idx: usize) -> bool {
+        let HirExprKind::FieldAccess { receiver, .. } = &target.kind else {
+            return false;
+        };
+        let ty = self.a.local_ty(idx);
+        let elem = self.scalar_array_elem(ty);
+        idx >= self.a.nparams
+            && elem.is_some()
+            && value.ty == ty
+            && self.scalar_array_elem(target.ty) == elem
+            && matches!(self.a.registry.get(receiver.ty), Some(HirType::Struct { .. }))
+            && field_store_source(self.a, target, value).is_none()
+            && count_mentions_expr(target, idx) == 0
+    }
+
+    /// Todo 878: `x = [..]` / `x = [v; n]` overwriting a scalar-array local
+    /// at its declared type with a literal of scalars of the same element
+    /// type. Every such write leaves the slot holding a fresh buffer; lowering
+    /// frees the replaced one right after the store (`release_old_array` in
+    /// the `Assign` arm), so the local stays the only holder. Plain release
+    /// scan only: the summary modes keep their verdicts.
+    fn fresh_array_overwrite(&self, target: &HirExpr, value: &HirExpr, idx: usize) -> bool {
+        let Some(elem) = self.scalar_array_elem(self.a.local_ty(idx)) else {
+            return false;
+        };
+        let literal = match &value.kind {
+            HirExprKind::Array(items) => items.iter().all(|it| is_release_scalar(it.ty)),
+            HirExprKind::ArrayRepeat { value: item, .. } => is_release_scalar(item.ty),
+            _ => false,
+        };
+        self.object_mode()
+            && literal
+            && self.typed_as_local(target, idx)
+            && self.scalar_array_elem(value.ty) == Some(elem)
+    }
+
+    /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
+    /// declared type, with a scalar `v`. The push grows the local's own
+    /// buffer in place (or stores the relocated header back into the slot),
+    /// so the slot still holds the only handle. The statement leaves the
+    /// array itself as the list value (`last_expr_value`), which flows out of
+    /// `if` arms and loop bodies into a block value or a function's implicit
+    /// return, so `stmt_list` admits a push only where that value is dead.
+    fn statement_push(&mut self, stmt: &HirStmt) -> bool {
+        let HirStmt::Expr(e) = stmt else {
+            return false;
+        };
+        let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let admitted = self.object_mode()
+            && method == "push"
+            && args.len() == 1
+            && is_release_scalar(args[0].ty)
+            && self.typed_as_local(receiver, *idx)
+            && self.scalar_array_elem(self.a.local_ty(*idx)).is_some();
+        if admitted {
+            self.expr(&args[0]);
+        }
+        admitted
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
-        for stmt in stmts {
-            self.stmt(stmt);
+        self.stmt_list(stmts, false, false);
+    }
+
+    /// Which statement values (`last_expr_value`) are never read. A value
+    /// reaches the next `Expr` statement of its list (every `Expr` arm of
+    /// lowering replaces it) or `return` (which leaves with its own value),
+    /// or else the list end (`end_dead`: that value is never read); a
+    /// `break` / `continue` before either carries it out of the innermost
+    /// loop (`loop_dead`: that loop statement's value is never read).
+    /// Function bodies and block expressions are read.
+    fn stmt_list(&mut self, stmts: &[HirStmt], end_dead: bool, loop_dead: bool) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            let rest = &stmts[i + 1..];
+            let reset = rest
+                .iter()
+                .position(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+            let before_reset = &rest[..reset.unwrap_or(rest.len())];
+            let exits_loop = before_reset.iter().any(stmt_has_loop_exit);
+            let dead = (reset.is_some() || end_dead) && (!exits_loop || loop_dead);
+            if dead && self.statement_push(stmt) {
+                continue;
+            }
+            self.stmt(stmt, dead, loop_dead);
         }
     }
 
-    fn stmt(&mut self, stmt: &HirStmt) {
+    /// `dead` / `loop_dead`: see `stmt_list`. An `if` arm's end value is the
+    /// statement's value; a loop body's end value and its exits are the loop
+    /// statement's.
+    fn stmt(&mut self, stmt: &HirStmt, dead: bool, loop_dead: bool) {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
                 let Some(value) = value else {
@@ -1248,29 +2492,115 @@ impl ReleaseScan<'_, '_> {
                 let fresh_string = slot_ty == TypeId::STRING
                     && value.ty == TypeId::STRING
                     && is_fresh_string_expr(value);
-                // The initializer must be exactly the slot's type: no union,
-                // optional or `Any` wrapping between the buffer and the slot.
-                if (elem.is_some() && fresh && value.ty == slot_ty) || fresh_string {
+                // S3: the result of a function that returns a fresh array of
+                // the slot's element type. Slot and result are both plain
+                // arrays, so nothing wraps the buffer on the way in.
+                let callee = match &value.kind {
+                    HirExprKind::Call { func, .. } => match &func.kind {
+                        HirExprKind::Global(name) => Some(name),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .filter(|_| elem.is_some() && self.scalar_array_elem(value.ty) == elem);
+                let fresh_call = callee.is_some_and(|name| {
+                    self.fresh.is_some() || self.a.borrow.and_then(|b| b.returns_fresh(name)) == elem
+                });
+                // The initializer must be a plain array of the slot's element
+                // type: no union, optional or `Any` wrapping between the
+                // buffer and the slot. Compared by element, not `TypeId`:
+                // each `[T]` annotation registers its own id, distinct from
+                // the literal's (`size: Some(n)`), so `val a: [T] = [..]`
+                // was never released (todo 878).
+                let literal = elem.is_some() && fresh && self.scalar_array_elem(value.ty) == elem;
+                if literal || fresh_call || fresh_string {
                     self.init_ok.insert(*local_index);
+                }
+                // A constructor literal of exactly the slot's type. Lowering
+                // additionally confirms the stored register is that
+                // `StructInit`'s result (not an `@inject` constructor call).
+                if self.object_mode()
+                    && matches!(&value.kind, HirExprKind::StructInit { ty, .. } if *ty == slot_ty)
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
+                // Todo 611: the result of a class factory every definition of
+                // which returns a fresh block of exactly the slot's type
+                // (`object_borrow::compute_fresh_objects`). Lowering confirms
+                // the stored register is that plain call's result.
+                if self.object_mode()
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                    && matches!(&value.kind, HirExprKind::Call { func, .. }
+                        if matches!(&func.kind, HirExprKind::Global(name)
+                            if self.a.borrow.and_then(|b| b.returns_fresh_object(name)) == Some(slot_ty)))
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
+                // Todo 611: the result of a METHOD factory `recv.m(..)` whose
+                // statically bound `T.m` returns a fresh block of exactly the
+                // slot's type. Lowering confirms the stored register is the
+                // `MethodCallStatic` of that name (`last_method_result`).
+                if self.object_mode()
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                    && super::object_borrow::method_factory_key(self.a.registry, value)
+                        .is_some_and(|key| self.a.borrow.and_then(|b| b.returns_fresh_object(&key)) == Some(slot_ty))
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
+                if let Some(fresh_scan) = self.fresh.as_mut() {
+                    if literal && !is_place(&value.kind) {
+                        fresh_scan.init.insert(*local_index, None);
+                    } else if let Some(name) = callee {
+                        fresh_scan.init.insert(*local_index, Some(name.clone()));
+                    }
                 }
                 self.expr(value);
             }
             HirStmt::Assign { target, value } => {
+                if let HirExprKind::Local(idx) = &target.kind {
+                    if self.fresh_array_overwrite(target, value, *idx) {
+                        self.expr(value);
+                        return;
+                    }
+                }
                 match &target.kind {
                     // `a[i] = scalar`
                     HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(_)) => {
                         if let HirExprKind::Local(idx) = &receiver.kind {
-                            if !(is_release_scalar(target.ty)
-                                && is_release_scalar(value.ty)
-                                && is_release_index_ty(index.ty)
-                                && self.typed_as_local(receiver, *idx))
+                            if self.is_object_local(*idx)
+                                || !(is_release_scalar(target.ty)
+                                    && is_release_scalar(value.ty)
+                                    && is_release_index_ty(index.ty)
+                                    && self.typed_as_local(receiver, *idx))
                             {
                                 self.bad.insert(*idx);
                             }
                         }
                         self.expr(index);
                     }
+                    // A property-setter target (`p.m = v` kept as a `MethodCall`)
+                    // lowers through a by-name store, not a summarized call.
+                    HirExprKind::MethodCall { receiver, .. }
+                        if matches!(receiver.kind, HirExprKind::Local(idx) if self.is_object_local(idx)) =>
+                    {
+                        if let HirExprKind::Local(idx) = &receiver.kind {
+                            self.bad.insert(*idx);
+                        }
+                        self.expr(target);
+                    }
                     _ => self.expr(target),
+                }
+                if let HirExprKind::Local(idx) = &value.kind {
+                    if self.copied_field_store(target, value, *idx) {
+                        if let Some(fresh_scan) = self.fresh.as_mut() {
+                            fresh_scan.stored.insert(*idx);
+                        }
+                        return;
+                    }
                 }
                 self.expr(value);
             }
@@ -1281,9 +2611,9 @@ impl ReleaseScan<'_, '_> {
                 ..
             } => {
                 self.expr(condition);
-                self.stmts(then_block);
+                self.stmt_list(then_block, dead, loop_dead);
                 if let Some(else_block) = else_block {
-                    self.stmts(else_block);
+                    self.stmt_list(else_block, dead, loop_dead);
                 }
             }
             HirStmt::While {
@@ -1294,9 +2624,10 @@ impl ReleaseScan<'_, '_> {
             } => {
                 self.poison_clauses(invariants);
                 self.expr(condition);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
-            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => self.stmts(body),
+            HirStmt::Loop { body, .. } => self.stmt_list(body, dead, dead),
+            HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
                 iterable,
@@ -1309,7 +2640,7 @@ impl ReleaseScan<'_, '_> {
                     self.bad.insert(*idx);
                 }
                 self.expr(iterable);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
             _ => {
                 for e in stmt_direct_exprs(stmt) {
@@ -1323,14 +2654,39 @@ impl ReleaseScan<'_, '_> {
         if scan_pure_string_consumer(self, e) {
             return;
         }
+        // A place taken by reference (`&p.f`, `new &T(p.f)`) may point into
+        // the block and outlive its release.
+        if let HirExprKind::Ref(inner) | HirExprKind::PointerNew { value: inner, .. } = &e.kind {
+            if self.object_mode() {
+                let mut locals = HashSet::new();
+                collect_locals_expr(inner, &mut locals);
+                for idx in locals {
+                    if self.is_object_local(idx) {
+                        self.bad.insert(idx);
+                    }
+                }
+            }
+        }
+        if self.object_field_access(e) {
+            return;
+        }
         match &e.kind {
             HirExprKind::Local(idx) => {
-                self.bad.insert(*idx);
+                let result = self
+                    .fresh
+                    .as_ref()
+                    .is_some_and(|f| f.exempt.contains(&(e as *const HirExpr)));
+                if !result {
+                    self.bad.insert(*idx);
+                }
             }
             // `a[i]` read yielding a scalar.
             HirExprKind::Index { receiver, index } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
-                    if !(is_release_scalar(e.ty) && is_release_index_ty(index.ty) && self.typed_as_local(receiver, *idx))
+                    if self.is_object_local(*idx)
+                        || !(is_release_scalar(e.ty)
+                            && is_release_index_ty(index.ty)
+                            && self.typed_as_local(receiver, *idx))
                     {
                         self.bad.insert(*idx);
                     }
@@ -1348,17 +2704,45 @@ impl ReleaseScan<'_, '_> {
             } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
                     let read_only_method = matches!(method.as_str(), "len" | "char_count" | "byte_len");
-                    if !(read_only_method
-                        && args.is_empty()
-                        && is_release_index_ty(e.ty)
-                        && self.typed_as_local(receiver, *idx))
+                    if self.is_object_local(*idx) {
+                        if !self.lent_receiver(receiver, method, args.len(), *idx) {
+                            self.bad.insert(*idx);
+                        }
+                    } else if !(read_only_method
+                            && args.is_empty()
+                            && is_release_index_ty(e.ty)
+                            && self.typed_as_local(receiver, *idx))
                     {
                         self.bad.insert(*idx);
                     }
                 } else {
                     self.expr(receiver);
                 }
-                for arg in args {
+                for (pos, arg) in args.iter().enumerate() {
+                    if let HirExprKind::Local(idx) = &arg.kind {
+                        if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx)
+                            || self.borrowed_method_array_arg(receiver, method, pos, args.len(), arg, *idx)
+                        {
+                            continue;
+                        }
+                    }
+                    self.expr(arg);
+                }
+            }
+            // S2: a direct call may borrow an array local (see
+            // `borrowed_call_arg`); every other argument is scanned as usual.
+            HirExprKind::Call { func, args } => {
+                let callee = match &func.kind {
+                    HirExprKind::Global(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.expr(func);
+                for (pos, arg) in args.iter().enumerate() {
+                    if let (Some(name), HirExprKind::Local(idx)) = (callee, &arg.kind) {
+                        if self.borrowed_call_arg(name, pos, args.len(), arg, *idx) {
+                            continue;
+                        }
+                    }
                     self.expr(arg);
                 }
             }
@@ -1425,18 +2809,259 @@ fn expr_has_exit(e: &HirExpr) -> bool {
     }
 }
 
+/// S2 exit-edge release sites. Walks the statement lists the block-end
+/// release understands (`release_sites_in_stmts`: `if`/loop bodies and block
+/// expressions; never a lambda body, whose `return` leaves the lambda) with a
+/// stack of open lists, and records for each exit statement the released
+/// locals already declared in the lists that exit leaves:
+///
+/// - `return` (also the lowered form of `?`): every open list;
+/// - `break` / `continue`: the open lists up to and including the innermost
+///   loop body.
+///
+/// A local joins its list only after its own `Let` (initializer included) has
+/// been walked, so an exit that runs before the declaration never names it.
+struct ExitReleaseWalk<'x> {
+    released: &'x HashSet<usize>,
+    /// The array locals among `released` (strings never release on an exit).
+    exit_ok: &'x HashSet<usize>,
+    /// S3 field-store hand-overs (statement address -> local): from that
+    /// statement on the field owns the buffer, so no later exit releases it.
+    moves: &'x HashMap<usize, usize>,
+    /// Open lists, innermost last: (is a loop body, released locals declared so far).
+    scopes: Vec<(bool, Vec<usize>)>,
+    exits: HashMap<usize, Vec<usize>>,
+    /// Locals in scope at an exit this walk cannot attribute to a loop.
+    denied: HashSet<usize>,
+}
+
+impl ExitReleaseWalk<'_> {
+    fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
+        // An inlined sspec example (`rt_bdd_it_start_rv` .. `rt_bdd_it_end`
+        // spliced into this list): a `return` in its body jumps forward to
+        // `rt_bdd_it_end` (MIR `lower_example_return`), past `Let`s this walk
+        // assumes ran, so the list's block-end release would free a slot
+        // that still holds an earlier iteration's (already freed) instance.
+        // Deny the `Let`s declared directly in such a list: they are then
+        // never released (they leak, as before S1). A `Let` in a nested list
+        // is released at that list's own end or exits, which the jump skips,
+        // so it can only leak, never be freed without having run.
+        if stmts.iter().any(is_bdd_example_start) {
+            for stmt in stmts {
+                if let HirStmt::Let { local_index, .. } = stmt {
+                    self.denied.insert(*local_index);
+                }
+            }
+        }
+        self.scopes.push((loop_body, Vec::new()));
+        for stmt in stmts {
+            self.stmt(stmt);
+        }
+        self.scopes.pop();
+    }
+
+    fn record(&mut self, stmt: &HirStmt, loop_exit: bool) {
+        let mut locals = Vec::new();
+        let mut found_loop = false;
+        for (is_loop, declared) in self.scopes.iter().rev() {
+            locals.extend(declared.iter().copied());
+            if loop_exit && *is_loop {
+                found_loop = true;
+                break;
+            }
+        }
+        if loop_exit && !found_loop {
+            // A `break`/`continue` outside any walked loop body (a loop
+            // condition or iterable): which loop it leaves is not modelled.
+            self.denied.extend(locals);
+            return;
+        }
+        if !locals.is_empty() {
+            self.exits.insert(stmt as *const HirStmt as usize, locals);
+        }
+    }
+
+    /// A loop header (`while` condition, `for` iterable) runs outside the
+    /// loop's body list; a `break`/`continue` inside it is not attributed.
+    fn header(&mut self, e: &HirExpr) {
+        if expr_has_loop_exit(e) {
+            for (_, declared) in &self.scopes {
+                self.denied.extend(declared.iter().copied());
+            }
+        }
+        self.expr(e);
+    }
+
+    fn stmt(&mut self, stmt: &HirStmt) {
+        if let Some(moved) = self.moves.get(&(stmt as *const HirStmt as usize)) {
+            // The statement is a member of the local's declaring list, which
+            // is the innermost open one, and contains no exit itself.
+            if let Some((_, declared)) = self.scopes.last_mut() {
+                declared.retain(|idx| idx != moved);
+            }
+            return;
+        }
+        match stmt {
+            HirStmt::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+                self.record(stmt, false);
+            }
+            HirStmt::Break | HirStmt::Continue => self.record(stmt, true),
+            HirStmt::Let { local_index, value, .. } => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+                if self.released.contains(local_index) && self.exit_ok.contains(local_index) {
+                    if let Some((_, declared)) = self.scopes.last_mut() {
+                        declared.push(*local_index);
+                    }
+                }
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr(condition);
+                self.list(then_block, false);
+                if let Some(else_block) = else_block {
+                    self.list(else_block, false);
+                }
+            }
+            HirStmt::While { condition, body, .. } => {
+                self.header(condition);
+                self.list(body, true);
+            }
+            HirStmt::Loop { body, .. } => self.list(body, true),
+            HirStmt::For { iterable, body, .. } => {
+                self.header(iterable);
+                self.list(body, true);
+            }
+            // A function with `defer` is poisoned as a whole.
+            HirStmt::Defer { .. } => {}
+            _ => {
+                for e in stmt_direct_exprs(stmt) {
+                    self.expr(e);
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &HirExpr) {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.list(stmts, false),
+            HirExprKind::Lambda { .. } => {}
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for child in children {
+                    self.expr(child);
+                }
+            }
+        }
+    }
+}
+
+/// `break` / `continue` inside `e` that is not owned by a loop nested in `e`.
+fn expr_has_loop_exit(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(stmt_has_loop_exit)
+        }
+        HirExprKind::Lambda { .. } => false,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(expr_has_loop_exit)
+        }
+    }
+}
+
+fn stmt_has_loop_exit(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Break | HirStmt::Continue => true,
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_has_loop_exit(condition)
+                || then_block.iter().any(stmt_has_loop_exit)
+                || else_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_loop_exit))
+        }
+        // A nested loop owns the exits of its body; its header is conservative.
+        HirStmt::While { condition, .. } => expr_has_loop_exit(condition),
+        HirStmt::For { iterable, .. } => expr_has_loop_exit(iterable),
+        HirStmt::Loop { .. } | HirStmt::Defer { .. } => false,
+        _ => stmt_direct_exprs(stmt).into_iter().any(expr_has_loop_exit),
+    }
+}
+
 impl Analysis<'_> {
+    /// Todo 611 (heap fields): the owned-field plan of every released
+    /// object local (see `ArrayMoveSites::block_release_owned_fields`).
+    fn owned_field_plans(
+        &self,
+        func: &HirFunction,
+        released: &HashSet<usize>,
+    ) -> HashMap<usize, Vec<super::object_borrow::OwnedField>> {
+        let mut plans = HashMap::new();
+        if released.is_empty() {
+            return plans;
+        }
+        let mut uses = Vec::new();
+        for stmt in &func.body {
+            collect_local_uses_stmt(stmt, &mut uses);
+        }
+        let gates = super::object_borrow::OwnedFieldGates {
+            registry: self.registry,
+            class_ok: &|ty| !self.is_value_struct(ty) && !self.has_inject_ctor(ty),
+        };
+        for &idx in released {
+            let mentions = uses.iter().filter(|u| **u == idx).count();
+            let fields = super::object_borrow::owned_fields_of_local(
+                &func.body,
+                idx,
+                self.local_ty(idx),
+                mentions,
+                &gates,
+                self.borrow,
+            );
+            if !fields.is_empty() {
+                plans.insert(idx, fields);
+            }
+        }
+        plans
+    }
+
     /// S1 result set: see the section comment above. `moved` are the `Let`s
     /// lowering turns into moves (their slot does not hold a private copy).
-    fn block_release_locals(&self, func: &HirFunction, moved: &HashSet<usize>) -> HashSet<usize> {
+    fn block_release_locals(
+        &self,
+        func: &HirFunction,
+        moved: &HashSet<usize>,
+        handed_over_stores: &HashSet<usize>,
+    ) -> (HashSet<usize>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
         let mut out = HashSet::new();
-        if is_module_init_function(&func.name) {
-            return out;
-        }
+        // A module-init function only ASSIGNS globals (`module_pass.rs`
+        // `lower_dynamic_init`: every module-level binding is an
+        // `Assign { Global }`, never a `Let`), so its `Let`s come from
+        // expressions inside a global's initializer (an `if`/block with a
+        // loop). Object locals there get the ordinary proof, where storing
+        // into a global is an escape (todo 611); array and string locals
+        // keep the old gate.
+        let module_init = is_module_init_function(&func.name);
         let mut scan = ReleaseScan {
             a: self,
             bad: HashSet::new(),
             init_ok: HashSet::new(),
+            obj_init_ok: HashSet::new(),
+            deps: None,
+            fresh: None,
         };
         scan.stmts(&func.body);
         let mut total: HashMap<usize, usize> = HashMap::new();
@@ -1447,22 +3072,61 @@ impl Analysis<'_> {
         for idx in uses {
             *total.entry(idx).or_insert(0) += 1;
         }
+        // Object candidates (`obj_init_ok`) join the same proof: one `Let`,
+        // no closure capture, and every other mention a field access
+        // (`ReleaseScan::object_field_access`); any escape marks them `bad`.
         let candidates: HashSet<usize> = scan
             .init_ok
             .iter()
+            .chain(scan.obj_init_ok.iter())
             .copied()
             .filter(|idx| {
                 *idx >= self.nparams
+                    && (!module_init || (scan.obj_init_ok.contains(idx) && !scan.init_ok.contains(idx)))
                     && !scan.bad.contains(idx)
                     && !moved.contains(idx)
+                    // A local the move pass hands to a field (no copy) is
+                    // owned by that field afterwards.
+                    && !handed_over_stores.contains(idx)
                     && !self.closure_locals.contains(idx)
                     && self.let_counts.get(idx) == Some(&1)
             })
             .collect();
+        // Exit-edge release is an array rule; a string local keeps the S1
+        // rule (no early exit from its `Let` onward).
+        let exit_ok: HashSet<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|idx| self.local_ty(*idx) != TypeId::STRING)
+            .collect();
         if !candidates.is_empty() {
-            release_sites_in_stmts(&func.body, &candidates, &total, &mut out);
+            release_sites_in_stmts(&func.body, &candidates, &exit_ok, &total, &mut out);
         }
-        out
+        let mut moves = HashMap::new();
+        field_store_moves_in_stmts(&func.body, &out, &exit_ok, &mut moves);
+        let mut exits = ExitReleaseWalk {
+            released: &out,
+            exit_ok: &exit_ok,
+            moves: &moves,
+            scopes: Vec::new(),
+            exits: HashMap::new(),
+            denied: HashSet::new(),
+        };
+        exits.list(&func.body, false);
+        let ExitReleaseWalk {
+            exits: mut exit_sites,
+            denied,
+            ..
+        } = exits;
+        if !denied.is_empty() {
+            out.retain(|idx| !denied.contains(idx));
+            for locals in exit_sites.values_mut() {
+                locals.retain(|idx| !denied.contains(idx));
+            }
+        }
+        exit_sites.retain(|_, locals| !locals.is_empty());
+        moves.retain(|_, idx| out.contains(idx));
+        (out, exit_sites, moves)
     }
 
     fn string_overwrite_locals(&self, func: &HirFunction) -> HashSet<usize> {
@@ -1698,10 +3362,13 @@ impl Analysis<'_> {
 }
 
 /// Keep the candidates whose every mention lies in the declaring statement
-/// list strictly after the `Let`, with no early exit from the `Let` onward.
+/// list strictly after the `Let`. Early exits from the `Let` onward are
+/// released on their own edge (`ExitReleaseWalk`) for the `exit_ok` locals
+/// and disqualify the others.
 fn release_sites_in_stmts(
     stmts: &[HirStmt],
     candidates: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
     total: &HashMap<usize, usize>,
     out: &mut HashSet<usize>,
 ) {
@@ -1718,7 +3385,9 @@ fn release_sites_in_stmts(
                 // initializer or any mention outside `stmts[i + 1..]` (an
                 // earlier statement of a loop body, a sibling list) breaks
                 // the equality.
-                if total.get(local_index) == Some(&(later + 1)) && !stmts[i..].iter().any(stmt_has_exit) {
+                if total.get(local_index) == Some(&(later + 1))
+                    && (exit_ok.contains(local_index) || !stmts[i..].iter().any(stmt_has_exit))
+                {
                     out.insert(*local_index);
                 }
             }
@@ -1727,18 +3396,77 @@ fn release_sites_in_stmts(
             HirStmt::If {
                 then_block, else_block, ..
             } => {
-                release_sites_in_stmts(then_block, candidates, total, out);
+                release_sites_in_stmts(then_block, candidates, exit_ok, total, out);
                 if let Some(else_block) = else_block {
-                    release_sites_in_stmts(else_block, candidates, total, out);
+                    release_sites_in_stmts(else_block, candidates, exit_ok, total, out);
                 }
             }
             HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
-                release_sites_in_stmts(body, candidates, total, out)
+                release_sites_in_stmts(body, candidates, exit_ok, total, out)
             }
             _ => {}
         }
         for e in stmt_direct_exprs(stmt) {
-            release_sites_in_expr(e, candidates, total, out);
+            release_sites_in_expr(e, candidates, exit_ok, total, out);
+        }
+    }
+}
+
+/// S3: for each released array local, the `obj.f = x` statement that is a
+/// direct member of its declaring list and after which the list never
+/// mentions `x` again. The scan already proved that store is one lowering
+/// copies (`ReleaseScan::copied_field_store`); handing the buffer over there
+/// is indistinguishable from copying it and then releasing the local.
+fn field_store_moves_in_stmts(
+    stmts: &[HirStmt],
+    released: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
+    out: &mut HashMap<usize, usize>,
+) {
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let HirStmt::Let { local_index, .. } = stmt {
+            if released.contains(local_index) && exit_ok.contains(local_index) {
+                let last = stmts[i + 1..]
+                    .iter()
+                    .rposition(|s| count_mentions_stmt(s, *local_index) > 0)
+                    .map(|pos| &stmts[i + 1 + pos]);
+                if let Some(store @ HirStmt::Assign { target, value }) = last {
+                    if matches!(target.kind, HirExprKind::FieldAccess { .. })
+                        && matches!(value.kind, HirExprKind::Local(x) if x == *local_index)
+                        && count_mentions_stmt(store, *local_index) == 1
+                        && !stmt_has_exit(store)
+                    {
+                        out.insert(store as *const HirStmt as usize, *local_index);
+                    }
+                }
+            }
+        }
+        for child in child_stmt_lists(stmt) {
+            field_store_moves_in_stmts(child, released, exit_ok, out);
+        }
+        for e in stmt_direct_exprs(stmt) {
+            field_store_moves_in_expr(e, released, exit_ok, out);
+        }
+    }
+}
+
+fn field_store_moves_in_expr(
+    e: &HirExpr,
+    released: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
+    out: &mut HashMap<usize, usize>,
+) {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            field_store_moves_in_stmts(stmts, released, exit_ok, out)
+        }
+        HirExprKind::Lambda { .. } => {}
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for child in children {
+                field_store_moves_in_expr(child, released, exit_ok, out);
+            }
         }
     }
 }
@@ -1746,19 +3474,20 @@ fn release_sites_in_stmts(
 fn release_sites_in_expr(
     e: &HirExpr,
     candidates: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
     total: &HashMap<usize, usize>,
     out: &mut HashSet<usize>,
 ) {
     match &e.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            release_sites_in_stmts(stmts, candidates, total, out)
+            release_sites_in_stmts(stmts, candidates, exit_ok, total, out)
         }
         HirExprKind::Lambda { .. } => {}
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             for child in children {
-                release_sites_in_expr(child, candidates, total, out);
+                release_sites_in_expr(child, candidates, exit_ok, total, out);
             }
         }
     }
@@ -1850,7 +3579,7 @@ fn root_local(e: &HirExpr) -> Option<usize> {
     }
 }
 
-fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
+pub(super) fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
     match stmt {
         HirStmt::Let { value: Some(v), .. } => vec![v],
         HirStmt::Assign { target, value } => vec![target, value],
@@ -1866,7 +3595,7 @@ fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
     }
 }
 
-fn count_mentions_stmt(stmt: &HirStmt, s: usize) -> usize {
+pub(super) fn count_mentions_stmt(stmt: &HirStmt, s: usize) -> usize {
     let mut locals = Vec::new();
     collect_local_uses_stmt(stmt, &mut locals);
     locals.into_iter().filter(|l| *l == s).count()
@@ -1885,7 +3614,7 @@ fn collect_locals_expr(e: &HirExpr, out: &mut HashSet<usize>) {
 }
 
 /// Every local mentioned (read, written, captured, bound) by `stmt`.
-fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
             out.push(*local_index);
@@ -1977,7 +3706,7 @@ fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
 
 /// Direct sub-expressions of `e` (statement-list and lambda bodies excluded;
 /// callers that need them handle those variants first).
-fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
+pub(super) fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
     match &e.kind {
         HirExprKind::Binary { left, right, .. } => {
             out.push(left);
@@ -2053,4 +3782,118 @@ fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
         | HirExprKind::ContractResult
         | HirExprKind::ConstGeneric(_) => {}
     }
+}
+
+/// Mentions [`local_escapes_except`] does not count as escapes: listed
+/// expression nodes (a callee's own result leaves) and the one `Let` that
+/// binds the local (`returned_struct_free`).
+#[derive(Debug, Default)]
+pub(super) struct EscapeExempt {
+    pub exprs: HashSet<*const HirExpr>,
+    pub let_stmt: Option<*const HirStmt>,
+}
+
+/// Free-on-exit / release gate: `true` unless every mention of local `p` is
+/// the root of a pure `FieldAccess` chain or listed in `ex`. A bare mention
+/// (returned, bound, passed, stored, method receiver, array element), a
+/// lambda capture, any mention inside a deferred body (lambda, generator,
+/// future, actor) or any suspension point (`yield` / `await`) means the outer
+/// block may outlive the frame, so it must not be freed. Field reads only
+/// hand out inner words (text, arrays, nested blocks), never the outer block.
+/// Any other `Let`, `for` binding or `LetIn` of the local is an escape, so
+/// with `ex.let_stmt` set the local is bound exactly once.
+pub(super) fn local_escapes_except(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
+    body.iter().any(|s| stmt_param_escapes(s, p, ex))
+}
+
+fn stmt_param_escapes(stmt: &HirStmt, p: usize, ex: &EscapeExempt) -> bool {
+    match stmt {
+        HirStmt::Let { local_index, value, .. } => {
+            (*local_index == p && ex.let_stmt != Some(stmt as *const HirStmt))
+                || value.as_ref().is_some_and(|v| expr_param_escapes(v, p, ex))
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_param_escapes(condition, p, ex)
+                || then_block.iter().any(|s| stmt_param_escapes(s, p, ex))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_param_escapes(s, p, ex)))
+        }
+        HirStmt::While { condition, body, .. } => {
+            expr_param_escapes(condition, p, ex) || body.iter().any(|s| stmt_param_escapes(s, p, ex))
+        }
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => body.iter().any(|s| stmt_param_escapes(s, p, ex)),
+        HirStmt::For {
+            pattern_local,
+            iterable,
+            body,
+            ..
+        } => {
+            *pattern_local == Some(p)
+                || expr_param_escapes(iterable, p, ex)
+                || body.iter().any(|s| stmt_param_escapes(s, p, ex))
+        }
+        HirStmt::Assign { .. }
+        | HirStmt::Return(_)
+        | HirStmt::Expr(_)
+        | HirStmt::Assert { .. }
+        | HirStmt::Assume { .. }
+        | HirStmt::Admit { .. }
+        | HirStmt::Calc { .. }
+        | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt)
+            .into_iter()
+            .any(|e| expr_param_escapes(e, p, ex)),
+        HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => false,
+    }
+}
+
+fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
+    if ex.exprs.contains(&(e as *const HirExpr)) {
+        return false;
+    }
+    match &e.kind {
+        HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
+        HirExprKind::Local(idx) => *idx == p,
+        HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
+        // An address, raw pointer or cast may point INTO the outer block; a
+        // deferred body (lambda, generator, future, actor) may outlive the frame.
+        HirExprKind::Ref(_)
+        | HirExprKind::Deref(_)
+        | HirExprKind::PointerNew { .. }
+        | HirExprKind::Cast { .. }
+        | HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => count_mentions_expr(e, p) > 0,
+        HirExprKind::LetIn { local_idx, value, body } => {
+            *local_idx == p || expr_param_escapes(value, p, ex) || expr_param_escapes(body, p, ex)
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(|s| stmt_param_escapes(s, p, ex))
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_param_escapes(c, p, ex))
+        }
+    }
+}
+
+/// The local at the root of a chain made only of `FieldAccess` nodes.
+fn field_chain_root(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(idx) => Some(*idx),
+        HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
+        _ => None,
+    }
+}
+
+/// The statement the HIR emits to open an inlined sspec example.
+pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
+    matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
 }

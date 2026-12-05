@@ -134,7 +134,8 @@ pub use channels::RuntimeChannel;
 
 // Re-export collection SFFI functions
 pub use collections::{
-    rt_array_clear, rt_array_data_ptr, rt_array_data_ptr_text, rt_array_extend_i64, rt_array_free, rt_array_free_deep,
+    rt_array_clear, rt_array_data_ptr, rt_array_data_ptr_text, rt_array_extend_i64, rt_array_fill_span, rt_array_free,
+    rt_array_free_deep,
     rt_array_first, rt_array_get, rt_array_get_i64_raw, rt_array_get_text, rt_array_header_ptr, rt_array_len,
     rt_array_len_safe, rt_arm_array_get_byte_u32, rt_arm_array_len_u32, rt_array_new, rt_array_new_with_cap_u64, rt_array_pop, rt_array_push, rt_array_push_i64_raw,
     rt_array_reserve, rt_array_set, rt_array_set_len_known, rt_array_set_len_known_text, rt_array_set_text,
@@ -154,7 +155,7 @@ pub use collections::{
     rt_string_rfind, rt_string_squeeze, rt_string_swapcase, rt_string_title, rt_string_trim_end_matches,
     rt_string_trim_start_matches, rt_string_center, rt_string_find_all, rt_string_pad_left, rt_string_pad_right,
     rt_string_substr, rt_string_substr_from, rt_string_zfill, rt_drop, rt_reverse, rt_reverse_mut, rt_sort,
-    rt_string_partition, rt_string_rpartition, rt_string_sorted, rt_take, rt_string_parse_int, rt_string_split,
+    rt_string_partition, rt_string_rpartition, rt_string_sorted, rt_take, rt_string_parse_int, rt_any_to_int_opt, rt_string_split,
     rt_string_split_limit, rt_string_starts_with, rt_string_to_float, rt_string_to_int, rt_string_to_int_lenient,
     rt_string_to_lower, rt_string_to_upper, rt_string_trim, rt_string_trim_end, rt_string_trim_start, rt_to_string,
     rt_tuple_get, rt_tuple_len, rt_tuple_new, rt_tuple_set, rt_typed_bytes_u8_data_at, rt_array_is_byte_packed, rt_typed_bytes_u8_push,
@@ -164,10 +165,12 @@ pub use collections::{
     rt_typed_words_u64_data_at_checked, rt_typed_words_u64_push, rt_typed_words_u64_push_known_at,
     rt_typed_words_u64_push_known_data_at, rt_typed_words_u64_raw_data_at, rt_typed_words_u64_set,
     rt_typed_words_u64_store_known_data_at, rt_typed_words_u64_unchecked, rt_typed_words_i64_at,
-    rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap,
+    rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap, rt_trap_index_oob, rt_trap_div_zero,
+    rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
-pub(crate) use collections::{byte_array_bytes, byte_array_write, word_array_le_bytes};
+pub use collections::{sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, SandboxHeap};
+pub(crate) use collections::{byte_array_bytes, byte_array_write, rt_array_new_uninit, word_array_le_bytes};
 pub use collections::{
     rt_any_add, rt_tagged_add, rt_array_all, rt_array_any, rt_array_each, rt_array_filter, rt_array_find, rt_array_map,
     rt_array_reduce, rt_map,
@@ -255,10 +258,13 @@ pub use hpcollections::{
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_func_ptr, rt_closure_get_capture, rt_closure_new, rt_closure_release,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
-    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_payload, rt_enum_register_name,
+    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_release_fresh, rt_is_none_variant, rt_enum_register_name,
     rt_try_is_absent,
     rt_option_map,
     rt_object_class_id, rt_object_field_count, rt_object_field_get, rt_object_field_set, rt_object_new, rt_is_some,
+    rt_option_float_bits,
+    rt_option_float_pack,
+    rt_option_float_tag,
     rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
@@ -348,8 +354,8 @@ pub use sffi::{
     rt_method_not_found, rt_ptr_read_i64, rt_ptr_read_u8, rt_ptr_to_value, rt_ptr_write_bytes_raw_shim,
     rt_ptr_write_i32, rt_ptr_write_i64, rt_ptr_write_u8, rt_value_as_bool, rt_value_as_float, rt_value_as_int,
     rt_value_as_u64, rt_value_u64, rt_value_bool, rt_value_compare, rt_value_eq, rt_value_float, rt_value_int,
-    rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil, rt_value_nil,
-    rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
+    rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
+    rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
 
 // Re-export interpreter bridge handler setters (for compiler crate)
@@ -377,7 +383,7 @@ pub use sffi::{
     rt_stdout_write, rt_value_format_string, rt_value_to_string, rt_opt_bool_to_string, rt_opt_f64_to_string,
     rt_opt_i64_to_string,
     rt_i64_to_hex,
-    rt_opt_value_to_string,
+    rt_opt_value_to_string, rt_opt_f64_value_to_string,
 };
 
 // Re-export log SFFI functions
@@ -392,8 +398,11 @@ pub use log_sffi::{
 pub use sffi::{fractional_seconds_to_millis, rt_time_now_seconds, rt_time_now_seconds_f64};
 
 // Re-export environment & process SFFI functions
+pub use sffi::bounded_win_https::rt_win_https_get_bounded_v1;
+pub use sffi::bounded_win_https::{rt_win_https_stream_open_v1, rt_win_https_stream_read_v1, rt_win_https_stream_close_v1};
 pub use sffi::{
     rt_condition_probe, rt_decision_probe, rt_env_all, rt_env_cwd, rt_env_exists, rt_env_get, rt_env_get_i64, rt_env_get_raw,
+    rt_package_host_evidence,
     rt_env_home, rt_env_remove, rt_env_set, rt_env_temp, rt_env_vars, rt_exit, rt_get_env, rt_lexer_source_set,
     rt_lexer_source_slice, rt_path_probe, rt_platform_name, rt_process_execute, rt_process_is_running, rt_process_kill,
     rt_process_run, rt_process_run_bounded, rt_process_run_bounded_bytes, rt_process_run_inherit, rt_process_run_timeout, rt_process_spawn,
@@ -421,7 +430,7 @@ pub use cli_sffi::{
 #[cfg(any(unix, windows))]
 pub use wsffi_native::{
     rt_host_dynlib_close, rt_host_dynlib_open, rt_host_dynlib_symbol, spl_dlclose, spl_dlopen,
-    spl_backend_plugin_run_v1, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked,
+    spl_backend_plugin_describe_v1, spl_backend_plugin_run_v1, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked,
     spl_dynlib_snapshot_linux, dynlib_snapshot_linux_path,
     spl_fonts_call_init_blob, spl_fonts_call_init_path, spl_fonts_call_layout_text, spl_wffi_call_bool0_checked,
     spl_wffi_call_bool1_checked, spl_wffi_call_f64, spl_wffi_call_f64_checked, spl_wffi_call_i64,
@@ -456,8 +465,10 @@ pub use sffi::{
     rt_file_hash_sha256,
     rt_file_fsync,
     rt_dir_sync,
-    rt_file_read_under_root_bytes,
+    rt_file_read_under_root_bytes, rt_file_open_under_root_read_v1,
     rt_file_write_under_root_bytes,
+    rt_file_apply_under_root_posix_mode,
+    rt_file_apply_under_root_mode_tagged_v1,
     rt_file_fsync_cached,
     rt_file_lock,
     rt_file_unlock,
@@ -493,6 +504,7 @@ pub use sffi::{
     rt_file_write_bytes_array,
     rt_file_atomic_write,
     rt_file_atomic_write_mode,
+    rt_file_atomic_write_last_error,
     rt_file_atomic_write_bytes_array,
     rt_file_wrap_smf_dynlib,
     rt_file_extract_smf_dynlib,
@@ -878,6 +890,8 @@ pub use net::{
     rt_event_loop_deregister,
     rt_event_loop_poll,
     rt_event_loop_poll_get_fd,
+    rt_event_loop_poll_get_ready,
+    rt_event_loop_poll_get_token,
     rt_event_loop_register,
     // HTTP functions
     native_http_send,
@@ -916,6 +930,7 @@ pub use net::{
     rt_io_tcp_connect_timeout,
     rt_io_tcp_drain_line,
     rt_io_tcp_flush,
+    rt_io_tcp_probe_peer,
     rt_io_tcp_listen,
     rt_io_tcp_local_addr,
     rt_io_tcp_peer_addr,
@@ -983,7 +998,7 @@ pub use net::{
     rt_tls_client_write, rt_tls_client_write_timeout, rt_tls_get_cipher_suite, rt_tls_get_negotiated_alpn,
     rt_tls_get_protocol_version, rt_tls_is_handshake_complete, rt_tls_server_accept, rt_tls_server_close_connection,
     rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_create_on, rt_tls_server_read_checked,
-    rt_tls_server_shutdown, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
+    rt_tls_client_upgrade_tcp, rt_tls_server_shutdown, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
 };
 
 // Re-export file I/O SFFI functions - Mold-inspired optimizations

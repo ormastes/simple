@@ -35,6 +35,18 @@ fn record_function_owner(function: &Arc<FunctionDef>, owner: Option<&Arc<str>>) 
     }
 }
 
+/// Track a type's mangled static (`Type__m`) in `FUNCTION_OVERLOADS` so every
+/// overload stays a scoring candidate (the export table keeps only the last).
+fn track_static_overload(mangled: &str, method: &Arc<FunctionDef>) {
+    FUNCTION_OVERLOADS.with(|cell| {
+        let mut overloads = cell.borrow_mut();
+        let entry = overloads.entry(mangled.to_string()).or_default();
+        if !entry.iter().any(|existing| Arc::ptr_eq(existing, method)) {
+            entry.push(Arc::clone(method));
+        }
+    });
+}
+
 fn tag_methods_owner(methods: &mut [FunctionDef], owner: Option<&Arc<str>>) {
     if let Some(owner) = owner {
         for method in methods {
@@ -167,6 +179,46 @@ pub(super) fn add_builtin_types(env: &mut Env) {
     );
 }
 
+/// Identity of a class `name` declared by a lazily evaluated module: its bare
+/// name, unless another module already declared a class of that name -- then
+/// the owner-exact symbol the flattened lanes use (owner decision 2026-11-27:
+/// a class is identified by its owner module). The module's own table keeps
+/// the bare key, so its code still names the class `name`; instances, exports
+/// and the global tables carry the identity.
+fn lazy_class_identity(name: &str, module_ident: Option<&Arc<str>>) -> String {
+    match module_ident {
+        Some(owner) if crate::interpreter::class_name_owned_elsewhere(name, owner) => {
+            crate::interpreter::note_renamed_class();
+            crate::interpreter::flatten_owner_mangled_name(owner, name)
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Prefix the statics of a class (or struct) `name` with identity `identity`
+/// register under: the identity, except that a class keeping its bare name
+/// after another module's enum of that name took the bare `name__m` keys its
+/// statics by its owner identity. The class itself is not renamed (the enum
+/// and class censuses stay independent); only the static keys separate.
+fn class_static_key(identity: &str, name: &str, module_ident: Option<&Arc<str>>) -> String {
+    match module_ident {
+        Some(owner) if identity == name && crate::interpreter::enum_name_owned_elsewhere(name, owner) => {
+            crate::interpreter::flatten_owner_mangled_name(owner, name)
+        }
+        _ => identity.to_string(),
+    }
+}
+
+/// `<static_key>__<method>`; when the key is not the type's identity, the bare
+/// `<name>__<method>` is recorded as shared so a caller resolves it through
+/// the `name` it sees (`SHARED_ENUM_STATICS`).
+fn static_mangled_name(static_key: &str, identity: &str, name: &str, method: &str) -> String {
+    if static_key != identity {
+        crate::interpreter::note_shared_enum_static(format!("{name}__{method}"));
+    }
+    format!("{static_key}__{method}")
+}
+
 /// First pass: register functions and types
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(super) fn register_definitions(
@@ -192,7 +244,21 @@ pub(super) fn register_definitions(
         crate::interpreter::register_module_sites(items, module_ident.as_deref());
     }
 
-    for item in items.iter() {
+    // Owner identity each enum of this module keys its statics by
+    // (`enum_static_key`); the enum itself stays registered by bare name.
+    // Every enum of the module is recorded before any item registers, and
+    // enums register first, so an `impl Opt:` written above `enum Opt` keys
+    // its statics like the enum's own and enriches the enum's definition.
+    let is_enum = |item: &&Node| matches!(item, Node::Enum(_));
+    let mut enum_identities: HashMap<String, String> = HashMap::new();
+    for item in items.iter().filter(is_enum) {
+        if let (Node::Enum(e), Some(owner)) = (item, module_ident.as_ref()) {
+            crate::interpreter::note_enum_owner(&e.name, owner);
+            enum_identities.insert(e.name.clone(), crate::interpreter::enum_static_key(&e.name, owner));
+        }
+    }
+
+    for item in items.iter().filter(is_enum).chain(items.iter().filter(|item| !is_enum(item))) {
         match item {
             Node::Function(f) => {
                 let arc_f = Arc::new(f.clone());
@@ -213,24 +279,28 @@ pub(super) fn register_definitions(
             Node::Class(c) => {
                 let mut class = c.clone();
                 tag_methods_owner(&mut class.methods, module_ident.as_ref());
+                let identity = lazy_class_identity(&c.name, module_ident.as_ref());
+                class.name = identity.clone();
                 let arc_c = Arc::new(class);
                 local_classes.insert(c.name.clone(), Arc::clone(&arc_c));
-                global_classes.insert(c.name.clone(), Arc::clone(&arc_c));
+                global_classes.insert(identity.clone(), Arc::clone(&arc_c));
                 exports.insert(
                     c.name.clone(),
                     Value::Constructor {
-                        class_name: c.name.clone(),
+                        class_name: identity.clone(),
                     },
                 );
                 // Register static methods as mangled free functions (ClassName__method)
+                let static_key = class_static_key(&identity, &c.name, module_ident.as_ref());
                 for method in &arc_c.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", c.name, method.name);
+                        let mangled = static_mangled_name(&static_key, &identity, &c.name, &method.name);
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {
@@ -247,24 +317,28 @@ pub(super) fn register_definitions(
                 // Include struct methods so they're available for method calls
                 let mut class_def = crate::interpreter::core_types::struct_def_to_class_def(s);
                 tag_methods_owner(&mut class_def.methods, module_ident.as_ref());
+                let identity = lazy_class_identity(&s.name, module_ident.as_ref());
+                class_def.name = identity.clone();
                 let arc_class_def = Arc::new(class_def);
                 local_classes.insert(s.name.clone(), Arc::clone(&arc_class_def));
-                global_classes.insert(s.name.clone(), Arc::clone(&arc_class_def));
+                global_classes.insert(identity.clone(), Arc::clone(&arc_class_def));
                 exports.insert(
                     s.name.clone(),
                     Value::Constructor {
-                        class_name: s.name.clone(),
+                        class_name: identity.clone(),
                     },
                 );
                 // Register static methods as mangled free functions (StructName__method)
+                let static_key = class_static_key(&identity, &s.name, module_ident.as_ref());
                 for method in &arc_class_def.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", s.name, method.name);
+                        let mangled = static_mangled_name(&static_key, &identity, &s.name, &method.name);
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {
@@ -274,6 +348,31 @@ pub(super) fn register_definitions(
                             },
                         );
                     }
+                }
+            }
+            // `unit Name: T [as sfx]` is a constructible `Name { value: T }` record
+            // (same registration as the entry path, interpreter_eval.rs `Node::Unit`).
+            // Without this arm a lazily loaded module never exported its unit
+            // constructor, so `Name(value: x)` in a transitively imported module
+            // failed "function `Name` not found" unless the entry flattened it
+            // (brace import). Bug: seed_dotted_use_transitive_unit_ctor_capacity_not_found_2026-11-28.
+            Node::Unit(u) => {
+                crate::interpreter_unit::register_standalone_unit_locals(u);
+                if let Some(mut class) = crate::interpreter_unit::unit_constructor_class(u) {
+                    // Same owner identity as the Class/Struct arms: a same-named
+                    // class/struct of another module must not be overwritten in
+                    // the flat table or treated as an auto-unwrapping record unit.
+                    let identity = lazy_class_identity(&u.name, module_ident.as_ref());
+                    class.name = identity.clone();
+                    crate::interpreter_unit::register_record_unit_class(&identity);
+                    let arc_class = Arc::new(class);
+                    local_classes.insert(u.name.clone(), Arc::clone(&arc_class));
+                    global_classes.insert(identity.clone(), arc_class);
+                    let ctor = Value::Constructor { class_name: identity };
+                    exports.insert(u.name.clone(), ctor.clone());
+                    env.insert(u.name.clone(), ctor);
+                } else {
+                    env.insert(u.name.clone(), Value::Nil);
                 }
             }
             Node::Impl(impl_block) => {
@@ -287,6 +386,15 @@ pub(super) fn register_definitions(
                         }
                         method
                     };
+                    // A class this module declares under an owner-exact identity
+                    // (`lazy_class_identity`) is keyed by that identity in the
+                    // global tables.
+                    let global_type_name = local_classes
+                        .get(&type_name)
+                        .map(|class_def| class_def.name.clone())
+                        .unwrap_or_else(|| type_name.clone());
+                    // Statics of an enum this module declares use its owner identity.
+                    let static_owner_name = enum_identities.get(&type_name).unwrap_or(&global_type_name).clone();
                     let mut methods_to_register: Vec<FunctionDef> =
                         impl_block.methods.iter().map(tagged_method).collect();
                     if let Some(ref trait_name) = impl_block.trait_name {
@@ -304,7 +412,7 @@ pub(super) fn register_definitions(
                             methods_to_register.iter().cloned().map(Arc::new).collect();
                         TRAIT_IMPLS.with(|cell| {
                             cell.borrow_mut()
-                                .insert((trait_name.clone(), type_name.clone()), trait_arcs);
+                                .insert((trait_name.clone(), global_type_name.clone()), trait_arcs);
                         });
                     }
                     // Handle classes
@@ -313,8 +421,8 @@ pub(super) fn register_definitions(
                             .methods
                             .extend(methods_to_register.iter().cloned());
                     }
-                    let prior_global_class = global_classes.get(&type_name).cloned();
-                    if let Some(class_def) = global_classes.get_mut(&type_name) {
+                    let prior_global_class = global_classes.get(&global_type_name).cloned();
+                    if let Some(class_def) = global_classes.get_mut(&global_type_name) {
                         Arc::make_mut(class_def)
                             .methods
                             .extend(methods_to_register.iter().cloned());
@@ -334,11 +442,15 @@ pub(super) fn register_definitions(
                     for method in &methods_to_register {
                         let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                         if is_static {
-                            let mangled = format!("{}__{}", type_name, method.name);
+                            let mangled = format!("{}__{}", static_owner_name, method.name);
+                            if static_owner_name != global_type_name && enum_identities.contains_key(&type_name) {
+                                crate::interpreter::note_shared_enum_static(format!("{type_name}__{}", method.name));
+                            }
                             let arc_method = Arc::new(method.clone());
                             record_function_owner(&arc_method, module_ident.as_ref());
                             local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                             global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                            track_static_overload(&mangled, &arc_method);
                             exports.insert(
                                 mangled.clone(),
                                 Value::Function {
@@ -353,7 +465,7 @@ pub(super) fn register_definitions(
                     // (mirrors GLOBAL_ENUMS pattern for enum definitions)
                     GLOBAL_IMPL_METHODS.with(|cell| {
                         let mut global_impls = cell.borrow_mut();
-                        let methods = global_impls.entry(type_name.clone()).or_default();
+                        let methods = global_impls.entry(global_type_name.clone()).or_default();
                         methods.extend(methods_to_register.into_iter().map(Arc::new));
                     });
                     // Point the owner-keyed slots that held the PRE-enrichment
@@ -361,7 +473,7 @@ pub(super) fn register_definitions(
                     // class another module declares). Keyed by allocation, not
                     // by bare name: module A's cached `Config` must survive
                     // module B's `impl Config:`.
-                    if let (Some(prior), Some(enriched)) = (prior_global_class.as_ref(), global_classes.get(&type_name)) {
+                    if let (Some(prior), Some(enriched)) = (prior_global_class.as_ref(), global_classes.get(&global_type_name)) {
                         crate::interpreter::refresh_cached_class(prior, enriched);
                     }
                 }
@@ -373,6 +485,15 @@ pub(super) fn register_definitions(
                 local_enums.insert(e.name.clone(), Arc::clone(&arc_e));
                 warn_on_ambiguous_bare_enum_name(global_enums.get(&e.name), &arc_e);
                 global_enums.insert(e.name.clone(), Arc::clone(&arc_e));
+                // Statics key by an owner identity (as a class's do), from the enum census: a second module
+                // declaring an enum of this name must not pool its statics under
+                // the first one's `Name__m`. The identity also names the enum in
+                // the flat tables so scoring finds its type parameters.
+                let identity = enum_identities.get(&e.name).cloned().unwrap_or_else(|| e.name.clone());
+                if identity != e.name {
+                    local_enums.insert(identity.clone(), Arc::clone(&arc_e));
+                    global_enums.insert(identity.clone(), Arc::clone(&arc_e));
+                }
                 // Export enum as EnumType so EnumName.VariantName syntax works
                 let enum_type = Value::EnumType {
                     enum_name: e.name.clone(),
@@ -384,11 +505,15 @@ pub(super) fn register_definitions(
                 for method in &arc_e.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", e.name, method.name);
+                        let mangled = format!("{}__{}", identity, method.name);
+                        if identity != e.name {
+                            crate::interpreter::note_shared_enum_static(format!("{}__{}", e.name, method.name));
+                        }
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {
@@ -484,7 +609,24 @@ pub(super) fn process_imports_and_assignments(
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
+    // A lazy first-use load runs top-level code like the eager (flattened)
+    // lane: initializer errors propagate and top-level statements execute.
+    // Otherwise this per-module path keeps its historical lenient behaviour.
+    let strict = crate::interpreter::interpreter_module::lazy_init_strict();
+    // Errors raised while evaluating a top-level item are positioned at that
+    // item (as the eager module loop does, interpreter_eval.rs); the caller's
+    // statement span is restored afterwards, on error returns too.
+    struct RestoreSpan(Option<simple_parser::Span>);
+    impl Drop for RestoreSpan {
+        fn drop(&mut self) {
+            crate::interpreter::set_current_node_span(self.0.take());
+        }
+    }
+    let _restore_span = strict.then(|| RestoreSpan(crate::interpreter::get_current_node_span()));
     for item in items.iter() {
+        if strict {
+            crate::interpreter::set_current_node_span(item.span().map(Into::into));
+        }
         match item {
             Node::UseStmt(use_stmt) => {
                 init_classes_cache = None;
@@ -503,8 +645,13 @@ pub(super) fn process_imports_and_assignments(
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    if let Ok(value) =
-                        evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods)
+                    let evaluated = evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated
                     {
                         // Apply the declared type exactly as a local `val` does:
                         // an imported `val K: u64 = 0xFFFF_8000_0000_0000` must
@@ -597,21 +744,40 @@ pub(super) fn process_imports_and_assignments(
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
-                    if let Ok(value) = evaluate_expr(
-                        &stmt.value,
-                        env,
-                        local_functions,
-                        local_classes,
-                        local_enums,
-                        impl_methods,
-                    ) {
+                    let evaluated =
+                        evaluate_expr(&stmt.value, env, local_functions, local_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated {
                         env.insert(name.clone(), value.clone());
                         // Export vars so they're visible after import
                         exports.insert(name.clone(), value.clone());
                         // Sync to MODULE_GLOBALS for the same reason as Node::Let above
                         record_owned_global(module_path, name, &value);
                     }
+                } else if strict {
+                    let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                    crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
                 }
+            }
+            // Top-level statements (`print ...`, `if`, loops): the eager lane runs
+            // them in source order (interpreter_eval.rs module loop); so does a
+            // lazy first-use load. An imported `main()` call never runs.
+            Node::Expression(_)
+            | Node::If(_)
+            | Node::For(_)
+            | Node::While(_)
+            | Node::Loop(_)
+            | Node::Match(_)
+            | Node::Context(_)
+            | Node::With(_)
+                if strict && !is_main_call(item) =>
+            {
+                let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
             }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
@@ -680,6 +846,13 @@ pub(super) fn process_imports_and_assignments(
 /// var stayed unbound, so the module's own functions later reported
 /// "variable not found" (interp_transitive_import_private_globals_not_linked_2026-11-23).
 /// Local classes win over same-named imported ones.
+fn is_main_call(item: &Node) -> bool {
+    matches!(
+        item,
+        Node::Expression(Expr::Call { callee, .. }) if matches!(callee.as_ref(), Expr::Identifier(name) if name == "main")
+    )
+}
+
 fn init_classes_view<'a>(
     cache: &'a mut Option<HashMap<String, Arc<ClassDef>>>,
     local_classes: &HashMap<String, Arc<ClassDef>>,
@@ -708,11 +881,13 @@ fn process_use_stmt(
         return Ok(());
     }
 
-    // Note: `use lazy` is parsed but loaded eagerly in the Rust bootstrap interpreter.
-    // Actual lazy/deferred loading is implemented in the Simple interpreter
-    // (src/compiler/10.frontend/core/interpreter/eval_stmts.spl).
+    // `use lazy`: register only; the module is loaded on first use of a name
+    // it binds (interpreter_module/lazy_imports.rs). Parity with the
+    // pure-Simple interpreter's register_deferred_module (eval_decls.spl).
     if use_stmt.is_lazy {
-        trace!("Loading lazy import eagerly (Rust bootstrap): {:?}", use_stmt.path);
+        trace!("Deferring lazy import: {:?}", use_stmt.path);
+        crate::interpreter::interpreter_module::register_lazy_import(use_stmt, module_path, module_owner(module_path));
+        return Ok(());
     }
 
     // Recursively load imported modules
@@ -727,6 +902,7 @@ fn process_use_stmt(
             .unwrap_or_else(|| "module".to_string()),
     };
 
+    let failures_before = crate::interpreter::interpreter_module::lazy_init_failure_events();
     match crate::interpreter::interpreter_module::module_loader::load_and_merge_module(
         use_stmt,
         module_path,
@@ -826,6 +1002,18 @@ fn process_use_stmt(
             }
         }
         Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
+        Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
+        // Under a lazy first-use load, a dependency whose OWN evaluation failed
+        // (now, or refused as already failed) fails this module too, as it
+        // fails the whole run on the eager lane: a half-initialized module must
+        // not be usable. Resolution and use-list errors stay lenient (empty
+        // dict below), exactly as the eager per-module path tolerates them.
+        Err(e)
+            if crate::interpreter::interpreter_module::lazy_init_strict()
+                && crate::interpreter::interpreter_module::lazy_init_failure_events() != failures_before =>
+        {
+            return Err(e)
+        }
         Err(_e) => {
             // Module loading failed - use empty dict
             env.insert(binding_name.clone(), Value::Dict(Arc::new(crate::value::DictMap::new())));

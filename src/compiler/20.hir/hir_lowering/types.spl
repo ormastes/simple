@@ -11,6 +11,7 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.frontend.core.types.{custom_primitive_bind_symbol, custom_primitive_is_name}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.required_field_init_v1.{RequiredInitClassV1}
 use compiler.hir.archive.tldr_function_header_v1.{AdmittedTldrFunctionImportV1}
 use compiler.hir.hir_lowering.module_surface_export_index.{module_surface_declares_item}
 use compiler.hir.hir_lowering.phase_memo_ownership.{
@@ -19,6 +20,11 @@ use compiler.hir.hir_lowering.phase_memo_ownership.{
     hir_phase_memo_promote_global_caches,
     hir_phase_memo_promote_share_begin,
     hir_phase_memo_promote_share_end
+}
+use compiler.hir.exhaustiveness.value_match_coverage.{
+    vm_desugar_verdicts_dirty,
+    vm_desugar_verdicts_table,
+    vm_desugar_verdicts_mark_promoted
 }
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{env_get_opt}
@@ -51,6 +57,12 @@ fn hir_type_env_get(key: text) -> text?:
 # live view, `RevisionImmutable<T>` pinned revision, `FrozenImmutable<T>` permanent.
 pub fn is_read_only_handle_name(name: text) -> bool:
     name == "Immutable" or name == "RevisionImmutable" or name == "FrozenImmutable"
+
+pub fn read_only_handle_inner_type_name(kind: TypeKind) -> text:
+    val args = parser_type_kind_named_args(kind)
+    if args.len() > 0:
+        return parser_type_kind_named_name(args[0].kind)
+    ""
 
 fn _seed_parity_is_ascii_upper(name: text) -> bool:
     val code = name.char_code_at(0)
@@ -92,6 +104,9 @@ class HirLowering:
     # write whose place roots at one is E_IMMUTABLE_WRITE; a mutable alias derived
     # from a revision/frozen handle is E_FROZEN_ALIAS.
     immutable_view_symbols: Dict<i64, text> = {}
+    immutable_view_inner_types: Dict<i64, text> = {}
+    mutable_method_symbols: Dict<i64, bool> = {}
+    mutable_method_keys: Dict<text, bool> = {}
     # Diagnostic-only: unannotated locals whose initialiser is a call of a
     # function declared to return `T?` but whose symbol type stayed unknown
     # (a generic `T?` is never substituted into the symbol slot). Read only
@@ -303,9 +318,12 @@ class HirLowering:
     # by a constructor call settles to the record type only for these; a
     # generic or imported record stays Infer so MIR fails closed.
     nongeneric_record_owners: {i64: bool}
+    # Private records synthesized by this module's collection projections.
+    projection_records: Dict<text, HirStruct>
     # Non-owning imported struct rows (HirModule.imported_layouts): identity
     # only, `fields` is always empty (imported_layout_row_v1.spl).
     imported_layouts: Dict<SymbolId, HirStruct>
+    imported_required_init: Dict<i64, RequiredInitClassV1>
     # True while registering IMPORTED/sibling symbols: signature diagnostics
     # (untyped returns, unlowerable param types) belong to the DEFINING
     # module's own lowering pass, not the importer's — errors here are
@@ -676,6 +694,9 @@ class HirLowering:
     # symbol id -> "name|p1,?p2" where a `?` prefix marks a defaulted param.
     call_arity_symbol_ids: [i64] = []
     call_arity_rows: [text] = []
+    # Checked from the original callable header, since imported symbols can
+    # otherwise be published with broader visibility than their declarations.
+    ordered_query_row_methods_v1: Dict<i64,bool> = {}
     # Declaration facts precede field/signature lowering, including forward
     # references. Callable-only HirSymbol.generic_param_count is not authority
     # for a nominal type's arity or declaration-scoped defaults.
@@ -728,6 +749,8 @@ class HirLowering:
     reexport_root_memo_promoted_keys_len_v1: i64 = -1
     reexport_root_memo_promoted_index_len_v1: i64 = -1
     reexport_root_memo_promoted_item_len_v1: i64 = -1
+    imported_const_inferred_ids: [i64] = []
+    imported_const_inferred_types: [HirType] = []
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -859,6 +882,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         imported_type_methods_in_progress: empty_imported_type_methods_in_progress,
         materialized_payload_in_progress: empty_materialized_payload_in_progress,
         prescan_type_parameters: {},
+        projection_records: {},
         struct_field_types_by_name: empty_struct_field_types,
         enforce_member_visibility: (hir_type_env_get("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY") ?? "") == "1",
         member_field_denied: {},
@@ -873,6 +897,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         generic_enum_constructor_owners: {},
         nongeneric_record_owners: {},
         imported_layouts: {},
+        imported_required_init: {},
         registering_import_symbols: false,
         registering_lexical_import: false,
         registering_sibling_symbols: false,
@@ -994,7 +1019,9 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         reexport_chase_calls: 0,
         reexport_chase_memo_hits: 0,
         declared_pattern_enum_slots: {},
-        enum_payload_slot_rows: {}
+        enum_payload_slot_rows: {},
+        imported_const_inferred_ids: [],
+        imported_const_inferred_types: []
     )
 
 fn hirlowering_new() -> HirLowering:
@@ -1030,6 +1057,24 @@ impl HirLowering:
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
+
+    me record_imported_const_inferred_type(symbol_id: i64, type_: HirType):
+        var i = 0
+        while i < self.imported_const_inferred_ids.len():
+            if self.imported_const_inferred_ids[i] == symbol_id:
+                self.imported_const_inferred_types[i] = type_
+                return
+            i = i + 1
+        self.imported_const_inferred_ids = self.imported_const_inferred_ids.push(symbol_id)
+        self.imported_const_inferred_types = self.imported_const_inferred_types.push(type_)
+
+    fn lookup_imported_const_inferred_type(symbol_id: i64) -> HirType?:
+        var i = 0
+        while i < self.imported_const_inferred_ids.len():
+            if self.imported_const_inferred_ids[i] == symbol_id:
+                return Some(self.imported_const_inferred_types[i])
+            i = i + 1
+        None
 
     me invalidate_impl_index():
         # IMPLIDX lifetime: the impl_index_* projections are positions into
@@ -1322,9 +1367,16 @@ impl HirLowering:
             self.package_sibling_promoted_names_len_v1 = self.package_sibling_names.len()
             self.package_sibling_promoted_canons_len_v1 = self.package_sibling_canons.len()
             self.package_sibling_promote_calls_v1 = self.package_sibling_promote_calls_v1 + 1
+        val vm_verdicts_ok = if vm_desugar_verdicts_dirty():
+            val ok = hir_phase_memo_promote_roots([HirPhaseMemoRoot.TextMap(vm_desugar_verdicts_table())])
+            if ok:
+                vm_desugar_verdicts_mark_promoted()
+            ok
+        else:
+            true
         val globals_ok = hir_phase_memo_promote_global_caches()
         val _memo_share_closed = hir_phase_memo_promote_share_end()
-        memos_ok and glob_importer_owner_ok and match_guard_level_ok and decl_ok and sibling_ok and globals_ok
+        memos_ok and glob_importer_owner_ok and match_guard_level_ok and decl_ok and sibling_ok and vm_verdicts_ok and globals_ok
 
     me lower_type(t: Type) -> HirType:
         # Streaming-surface/unstub modules present nil type annotations at

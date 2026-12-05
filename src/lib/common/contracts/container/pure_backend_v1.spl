@@ -20,12 +20,14 @@ use std.common.contracts.sosix.containment_v1.{SosixContainSupportV1, SosixConta
     SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1}
 use std.common.crypto.sha256.{sha256_text}
 
-# @workaround bug=p3_cold_hir_unresolved_public_interfaces_2026-10-05 reason=cold HIR
-# receipt capture cannot infer a public constant that aliases an imported
-# constant (cold-hir-abi-unresolved:unresolved-inference), so the type is stated.
+# Explicit ': text' kept for frozen Stage 2/3 cold HIR receipt capture
+# (cold-hir-abi-unresolved:unresolved-inference on aliased imported constants).
+# @workaround bug=p3_cold_hir_unresolved_public_interfaces_2026-10-05 reason=ROOT-FIXED+STAGE3-GATED: pure-Simple surface const inference fixed (w8-2); keep explicit ': text' until Stage 3 native rebuild completes
 pub const PURE_CONTAINER_BACKEND_V1: text = CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1
 pub const PURE_CONTAINER_ENGINE_V1: text = CONTAINER_ENGINE_SIMPLE_PURE_CONTAINER_V1
 pub const PURE_CONTAINER_ROOT_VIEW_SPLIT_V1 = "hardlink-lower-split-upper"
+
+pub unit PureContainerProbeDigestV1: text
 
 pub struct PureContainerEvidenceV1:
     host_os: text
@@ -39,6 +41,7 @@ pub struct PureContainerEvidenceV1:
     cleanup_observed: ContainerCapabilityFlagV1
     roots_digest: text
     evidence_revision: text
+    read_confinement_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
 # The support contract has no availability field: a variant that enforces no
 # axis at all (sosix_contain_support_none_v1, whatever mechanism name it
 # carries) is unavailable.
@@ -59,7 +62,8 @@ pub fn pure_container_capability_report_v1(support: SosixContainSupportV1,
     var report = container_capability_report_v1_empty()
     val confined_write = support.write_confinement.value
     val confined_read = support.read_confinement.value
-    val full = confined_write and confined_read and support.network_isolation.value and
+    val confined_read_measured = confined_read and evidence.read_confinement_observed.value
+    val full = confined_write and confined_read_measured and support.network_isolation.value and
         support.pid_isolation.value and support.root_remap.value
     report.host_os = evidence.host_os
     report.host_arch = evidence.host_arch
@@ -67,7 +71,7 @@ pub fn pure_container_capability_report_v1(support: SosixContainSupportV1,
     report.isolation_kind = if full: CONTAINER_ISOLATION_KIND_NATIVE_V1 else: CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
     report.client_authority = _pure_client_authority_v1(support)
     report.launch_qualified = ContainerCapabilityFlagV1(evidence.launch_observed.value)
-    report.filesystem_confinement = ContainerCapabilityFlagV1(confined_write and confined_read)
+    report.filesystem_confinement = ContainerCapabilityFlagV1(confined_write and confined_read_measured)
     report.root_view_kind = evidence.root_view_kind
     report.ephemeral_cleanup = ContainerCapabilityFlagV1(evidence.cleanup_observed.value)
     report.memory_accounting = support.memory_accounting
@@ -105,8 +109,33 @@ pub fn pure_container_evidence_from_qualify_v1(qualify: SosixContainQualifyResul
         base_fully_linked: ContainerCapabilityFlagV1(false),
         launch_observed: ContainerCapabilityFlagV1(launch),
         cleanup_observed: ContainerCapabilityFlagV1(cleanup),
-        roots_digest: roots_digest, evidence_revision: revision)
+        roots_digest: roots_digest, evidence_revision: revision,
+        read_confinement_observed: ContainerCapabilityFlagV1(false))
 
+pub fn pure_container_evidence_with_read_confinement_v1(
+        evidence: PureContainerEvidenceV1,
+        observed: ContainerCapabilityFlagV1,
+        probe_digest: PureContainerProbeDigestV1) -> PureContainerEvidenceV1:
+    val measured = observed.value and probe_digest.value != ""
+    val revision = if measured:
+        "pure:" + sha256_text(evidence.evidence_revision + "\n" + probe_digest.value)
+    else:
+        evidence.evidence_revision
+    PureContainerEvidenceV1(
+        host_os: evidence.host_os,
+        host_arch: evidence.host_arch,
+        guest_abi: evidence.guest_abi,
+        root_view_kind: evidence.root_view_kind,
+        memory_cap_enforced: evidence.memory_cap_enforced,
+        write_confinement_observed: evidence.write_confinement_observed,
+        base_fully_linked: evidence.base_fully_linked,
+        launch_observed: evidence.launch_observed,
+        cleanup_observed: evidence.cleanup_observed,
+        roots_digest: evidence.roots_digest,
+        evidence_revision: revision,
+        read_confinement_observed: ContainerCapabilityFlagV1(measured))
 
 export PURE_CONTAINER_BACKEND_V1, PURE_CONTAINER_ENGINE_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
-export PureContainerEvidenceV1, pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1
+export PureContainerProbeDigestV1, PureContainerEvidenceV1
+export pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1
+export pure_container_evidence_with_read_confinement_v1

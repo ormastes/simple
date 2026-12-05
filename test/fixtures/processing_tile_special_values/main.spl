@@ -1,0 +1,115 @@
+"""Native special-value parity for prepared binary16 GEMM with binary32 output."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+val POSITIVE_SUBNORMAL_WIDENED: u32 = 0x33800000u32
+val NEGATIVE_SUBNORMAL_WIDENED: u32 = 0xb3800000u32
+val POSITIVE_INFINITY: u32 = 0x7f800000u32
+val NEGATIVE_INFINITY: u32 = 0xff800000u32
+val ANY_NAN: u32 = 0x7fc00000u32
+
+fn complete(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    for attempt in 0..200000:
+        match executor.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return executor.take_result(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("special-value Tile completion unknown")
+    panic("special-value Tile completion bound")
+
+fn expected_origin(result: ProcessingSosixResult, profile: ProcessingBackendProfile) -> bool:
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice:
+            profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
+        case ProcessingDeviceEvidence.Cuda(identity):
+            profile == ProcessingBackendProfile.CudaStrict and
+                result.origin == ProcessingBackendOrigin.Cuda and identity > 0
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            profile == ProcessingBackendProfile.VulkanStrict and result.origin == ProcessingBackendOrigin.Vulkan and
+                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32
+
+fn expected_values(result: ProcessingSosixResult, expected: [u32]) -> bool:
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if tile.rows != 7 or tile.cols != 2 or tile.values.len() != expected.len():
+                return false
+            for i in 0..expected.len():
+                val bits = f32_to_bits(tile.values[i])
+                val wanted = expected[i]
+                val matches = if wanted == ANY_NAN: (bits & 0x7fffffffu32) > POSITIVE_INFINITY else: bits == wanted
+                if not matches:
+                    print("Tile cell {i}: expected class/bits {wanted}, observed bits {bits}")
+                    return false
+            true
+        case _: false
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
+    val left = gpu.matrix_f16_bits(
+        [0x0001u16, 0x8001u16, 0x7c00u16, 0xfc00u16, 0x7e35u16, 0x0000u16, 0x8000u16],
+        rows: 7, cols: 1)
+    val right = gpu.matrix_f16_bits([0x3c00u16, 0x7c00u16], rows: 1, cols: 2)
+    # The dot product begins at +0. Adding either sign of zero under
+    # round-to-nearest produces +0. A zero times infinity yields NaN.
+    val plain: [u32] = [
+        POSITIVE_SUBNORMAL_WIDENED, POSITIVE_INFINITY,
+        NEGATIVE_SUBNORMAL_WIDENED, NEGATIVE_INFINITY,
+        POSITIVE_INFINITY, POSITIVE_INFINITY,
+        NEGATIVE_INFINITY, NEGATIVE_INFINITY,
+        ANY_NAN, ANY_NAN,
+        0u32, ANY_NAN,
+        0u32, ANY_NAN
+    ]
+    val after_relu: [u32] = [
+        POSITIVE_SUBNORMAL_WIDENED, POSITIVE_INFINITY,
+        0u32, 0u32,
+        POSITIVE_INFINITY, POSITIVE_INFINITY,
+        0u32, 0u32,
+        ANY_NAN, ANY_NAN,
+        0u32, ANY_NAN,
+        0u32, ANY_NAN
+    ]
+
+    val first = complete(executor, gpu.gemm(executor, left: left, right: right).unwrap())
+    if not expected_origin(first, profile) or first.completion.completion.transferred != 56u64:
+        return 2
+    if not expected_values(first, plain):
+        return 3
+    val second = complete(executor, gpu.gemm(executor, left: left, right: right, relu: true).unwrap())
+    if not expected_origin(second, profile) or second.completion.completion.transferred != 56u64:
+        return 4
+    if not expected_values(second, after_relu):
+        return 5
+    0
+
+fn main() -> i32:
+    val args = cli_get_args()
+    val cuda = args.contains("--cuda-strict")
+    val vulkan = args.contains("--vulkan-strict")
+    if cuda and vulkan:
+        return 6
+    if vulkan and not vulkan_init():
+        return 1
+    val profile = if cuda: ProcessingBackendProfile.CudaStrict
+        elif vulkan: ProcessingBackendProfile.VulkanStrict
+        else: ProcessingBackendProfile.CpuReference
+    val session = SosixCapabilityRef(slot: 57, generation: 1)
+    var executor = ConfiguredSosixProcessingExecutor.open(session, profile, 7).unwrap()
+    val status = exercise(executor, profile)
+    val retired = executor.shutdown()
+    if vulkan and not vulkan_shutdown():
+        return 7
+    if not retired:
+        return 8
+    if status == 0:
+        print("PASS prepared Tile binary16/binary32 special-value parity")
+    status

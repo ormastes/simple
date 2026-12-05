@@ -60,6 +60,14 @@ Test files follow these patterns:
 - `*_spec.spl` -- BDD spec files (preferred)
 - `*_test.spl` -- Test files
 
+Directory discovery excludes files below a directory named `fixtures` unless
+the requested directory is itself inside that fixture tree. Fixtures may
+contain deliberately failing controls used by another test; those controls are
+not independent suite failures or in-development tests. The runner reports the
+number excluded by this convention. Explicitly naming a fixture directory or
+source file keeps its normal execution and failure behavior. This rule applies
+to both filesystem walks and cached manifests, including on Windows.
+
 Directory layout:
 
 ```
@@ -222,6 +230,48 @@ Use `to_equal(true)` -- not `to_be_true()`.
 ```text
 expect(user.is_valid()).to_equal(true)
 ```
+
+### Panics
+
+`expect_panic(block)` runs the block, catches a `panic(...)` raised anywhere
+below it, and returns the panic message (without the `panic: ` prefix); the
+example then continues. `expect_panic_with(block, fragment)` also requires
+the message to contain `fragment`. Use them for panic-only branches
+(capacity and invariant panics in containers) so those branches get a real
+test and stay in the coverage denominator.
+
+```text
+use std.spec.{expect_panic, expect_panic_with}
+
+it "rejects an unknown algorithm":
+    val base: AdaptiveMap<i64, text> = AdaptiveMap.new()
+    val msg = expect_panic(fn(): AdaptiveMap.attributed(base, "bogus"))
+    expect(msg).to_equal("unknown collection algorithm: bogus")
+    expect_panic_with(fn(): probe(0), "invariant broken")
+```
+
+- A block that completes normally fails the example
+  (`expected the block to panic, but it completed normally`).
+- Only panics are caught. Any other error inside the block, such as an
+  undefined name, still fails the example, so a typo cannot pass as a panic.
+- A caught panic leaks no harness state: later expectations in the same
+  example, `after_each`, later examples and nested groups run normally, and a
+  failure recorded before the panic still fails the example. Side effects the
+  block made before panicking are kept for class instances; a `me` mutation
+  of a value-type (struct) receiver made before the panic is lost, because
+  the panic skips the write-back of the receiver copy.
+- A panic raised while evaluating a call argument (`map.insert(make_key())`)
+  is caught too: panics are matched by their error code (seed `E3017`,
+  `codes::PANIC`) or the `panic_message` field (self-hosted), never by
+  message text, so an error that only says `panic:` is not caught.
+- Not covered: actor, fiber or async-task state after a caught panic. A panic
+  inside an actor or scheduled task is not routed through the boundary.
+- Lanes: the catch is `spec_catch_panic`, intercepted by the seed interpreter
+  (`interpreter_call/bdd.rs`) and the self-hosted HIR interpreter
+  (`interpreter_calls.spl`). A natively compiled spec has no catch boundary:
+  the panic still exits the process, which fails the run instead of passing
+  it. There is no new `rt_*` symbol.
+- Spec: `test/01_unit/lib/std/spec/expect_panic_spec.spl`.
 
 ---
 
@@ -1507,3 +1557,43 @@ Every symbolic complexity, resource-contract, or collection-refactoring rule req
    Tests validate the rule implementation; passing tests alone never promote an unproved patch to `VerifiedSafe` (`D10`).
 4. **Cardinality, duplicate-key, and memory-growth validation (`C10`, `C12`, `S16`, `S17`):** Algorithmic redesign fixtures (`PERF-ALG-001`, `PERF-ALLOC-001`) must test duplicate-heavy and collision-sensitive keys (where all-pairs matches yield `k = n*m`), verify `group_join` per-key collection shape vs flat `join`, and track auxiliary memory growth separately from unique-key happy paths.
 5. **Revision, cache, and analyzer overhead guards (`I01..I12`):** Exercise stale `EditTransaction` rejection (`StaleVersion`, `StaleHash`, `OverlappingEdits`), callee/plugin `implementation_digest` invalidation, CLI/LSP/MCP agreement on the same snapshot, single-pass linear `nodes_scanned` scaling on nested HIR without subtree re-walking (`I11`), and `T0` feature-off zero-side-table isolation (`D11`, `D12`, `I10`).
+
+### Parallel results before QEMU and bounded admission
+
+The parallel parent prints normal-file results and atomically persists raw SDN
+receipts at `tmp/.simple-test-parallel-normal-receipts.sdn` before QEMU admission.
+The receipt file uses the durable fsync-and-rename owner. The final authoritative
+`SPEC FILE VERDICT` emission and summary retain their existing single owner.
+The resume checkpoint carries prior progress and completed files with actual
+passed or failed case outcomes; admission failures, transport errors, timeouts,
+crashes, pending, blocked, unsupported, and in-development files remain eligible
+for a later attempt. A failed assertion can be carried as failed progress.
+
+Positive `process_run_bounded` deadlines include waiting for a process slot and
+deduct that elapsed time from child execution. An expired admission returns
+`NOT_RUN: process admission deadline expired; no child launched`; it does not
+reset counters or release another owner's slot. Windows tagged child tokens must
+be registered until verified completion, then untracked exactly once. Never use
+a fresh helper process's counter to reset a live parent's private reservations.
+
+The parallel pool also prints a unique `tmp/.simple-test-collected/<pid>-<time>`
+invocation directory before launching children. Its durable `invocation.sdn`
+records selected runtime, request options, external request reference and indexed
+inventory once. Set `SIMPLE_TEST_RECEIPT_REQUEST` to the externally pinned request
+artifact when collecting a campaign. Each collected child writes `<index>.sdn`
+with its actual counts, class, timeout state and available owned completion
+proof before verified capture cleanup. These independent files survive a global
+campaign deadline; writing each child does not rewrite earlier receipts.
+
+An absent completion proof is recorded unavailable. Receipt failure preserves
+captures and blocks further admission; quarantine preserves its existing lease.
+Per-child journals carry failures and timeouts as observed, and do not themselves
+authorize automatic resume or turn unlaunched work into checkpoint progress.
+
+Non-OK child results retain bounded raw stdout/stderr and available BDD bytes
+as durable copies inside the invocation directory. Indexed receipts record
+archive paths relative to that directory, original capture paths, availability,
+and retention policy; missing evidence is unavailable. Copies commit before the
+indexed receipt. Originals remain retained too. Verified OK results alone may
+clean disposable captures after their receipt commits. Full omission records
+retain reasons, prerequisites, owners, tracking, artifacts and resume commands.

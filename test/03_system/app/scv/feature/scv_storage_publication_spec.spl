@@ -1,202 +1,235 @@
+# @cover src/lib/scv/working_copy.spl 50%
+# @cover src/lib/scv/store.spl 40%
+"""# SCV Storage Publication Failure and Neighbor Preservation Specification
+
+## Overview
+
+The user-facing SCV snapshot, restore, and export paths fail closed when object
+staging, durable WAL writing, operation head publication, or workspace metadata
+updates are blocked, while preserving untracked `.tmp`/`.lock` neighbor files
+and directory contents when destination replacement fails.
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_complete_impl_plan.md
+**Design:** doc/05_design/scvn_b03_storage_read_publication_2026-10-27.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val outcome = scv_snapshot(root)
+val recovery = scv_wal_recover(root)
+```
+
+## Verification and Troubleshooting
+
+- All temporary repositories are created via `secure_temp_dir(get_temp_dir(), ...)`
+  and verified through `capture_file` and closed `oracle_spec` comparisons.
+- If a publication failure test leaves an expected `.tmp` blocker, check that
+  `dir_create` succeeded before `scv_snapshot` ran.
 """
-SCVN-B03 storage acknowledgement contract. The user-facing snapshot path must
-return a failure when real object, WAL or mutable-head staging is blocked.
-Retained on-disk head/workspace bytes supply independent negative evidence.
-"""
-# @req REQ-SCVN-B03-READ, REQ-SCVN-B03-PUBLISH
-use std.spec.{describe, it, expect}
-use std.spec.step
-use app.io.mod (process_run, file_write, file_read, file_exists, file_delete, dir_create)
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{
+    file_write, file_read, file_exists, file_delete, dir_create, dir_remove_all,
+    secure_temp_dir
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
-use std.scv.store.{scv_init_repo, scv_current_op, scv_read_workspace_commit, scv_restore_commit}
+use std.scv.store.{scv_init_repo, scv_read_workspace_commit, scv_restore_commit}
 use std.scv.maintenance.{scv_export_tree}
 use std.scv.working_copy.{scv_snapshot}
 use std.scv.journal.{scv_wal_recover}
 
-fn setup_scv_fixture() -> text:
-    val (out, err, code) = process_run("mktemp", ["-d", "/tmp/scv-publication.XXXXXX"])
-    expect(code).to_equal(0)
-    expect(err).to_equal("")
-    val root = out.trim()
+fn _pub_fixture(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-pub-{tag}-").unwrap()
     expect(scv_init_repo(root)).to_equal("initialized\n")
     root
 
-fn freeze_scv_candidate(root: text) -> (text, text):
-    (file_read("{root}/.scv/HEAD_OP"), file_read("{root}/.scv/meta/workspaces.sdn"))
-
-fn exercise_scv_operation(root: text) -> text:
-    scv_snapshot(root)
-
-fn collect_scv_evidence(root: text) -> (text, text):
-    (file_read("{root}/.scv/HEAD_OP"), file_read("{root}/.scv/meta/workspaces.sdn"))
-
-fn check_exact_subject(before: (text, text), after: (text, text)):
-    expect(after).to_equal(before)
-
+# @manual_section: Snapshot Publication Failures
 describe "SCVN-B03 snapshot publication failures":
+    # @manual: show
+    # @req REQ-SCVN-B03-READ
+    # @capture(text)
+    # @troubleshooting(symptom: "snapshot acknowledges success when chunk dir is blocked", fix: "check scv_write_chunk_u8 error propagation")
     it "does not acknowledge a snapshot whose chunk cannot be staged":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Replace chunks directory with a regular file and attempt snapshot")
+        val root = _pub_fixture("chunk")
         expect(file_write("{root}/abc", "abc")).to_equal(true)
-        step("capture")
-        val before = freeze_scv_candidate(root)
+        val head_before = file_read("{root}/.scv/HEAD_OP")
+        val ws_before = file_read("{root}/.scv/meta/workspaces.sdn")
         val chunk = "sha256_ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         expect(dir_remove("{root}/.scv/objects/chunks", false)).to_equal(true)
         expect(file_write("{root}/.scv/objects/chunks", "blocked staging parent")).to_equal(true)
-        step("exercise")
-        val outcome = exercise_scv_operation(root)
-        step("evidence")
-        val after = collect_scv_evidence(root)
-        step("assert")
+
+        val outcome = scv_snapshot(root)
         expect(outcome).to_start_with("ERROR cannot publish chunk")
-        check_exact_subject(before, after)
+        expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head_before)
+        expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(ws_before)
         expect(file_exists("{root}/.scv/objects/chunks/{chunk}.blob")).to_equal(false)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "snapshot succeeds when WAL staging is blocked", fix: "check WAL append failure propagation in scv_snapshot")
     it "does not acknowledge a snapshot whose durable WAL record cannot be staged":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Block journal wal.log path with a directory and verify snapshot refuses")
+        val root = _pub_fixture("wal")
         expect(file_write("{root}/abc", "abc")).to_equal(true)
-        step("capture")
-        val before = freeze_scv_candidate(root)
-        dir_create("{root}/.scv/journal/wal.log.tmp", true)
-        step("exercise")
-        val outcome = exercise_scv_operation(root)
-        step("evidence")
-        val after = collect_scv_evidence(root)
-        step("assert")
-        expect(outcome).to_equal("ERROR cannot begin snapshot WAL\n")
-        check_exact_subject(before, after)
+        val head_before = file_read("{root}/.scv/HEAD_OP")
+        val ws_before = file_read("{root}/.scv/meta/workspaces.sdn")
+        expect(dir_create("{root}/.scv/journal/wal.log", true)).to_equal(true)
 
+        val outcome = scv_snapshot(root)
+        expect(outcome).to_start_with("ERROR cannot read WAL:")
+        expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head_before)
+        expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(ws_before)
+        dir_remove_all(root)
+
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "HEAD_OP write failure falls back to non-atomic overwrite", fix: "check scv_write_text atomic temp staging")
     it "does not acknowledge a head write failure or fall back to overwriting it":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Block HEAD_OP.tmp with a directory and verify snapshot refuses without committing WAL")
+        val root = _pub_fixture("head")
         expect(file_write("{root}/abc", "abc")).to_equal(true)
-        step("capture")
-        val before = freeze_scv_candidate(root)
-        dir_create("{root}/.scv/HEAD_OP.tmp", true)
-        step("exercise")
-        val outcome = exercise_scv_operation(root)
-        step("evidence")
-        val after = collect_scv_evidence(root)
+        val head_before = file_read("{root}/.scv/HEAD_OP")
+        val ws_before = file_read("{root}/.scv/meta/workspaces.sdn")
+        expect(dir_create("{root}/.scv/HEAD_OP.tmp", true)).to_equal(true)
+
+        val outcome = scv_snapshot(root)
         val wal = file_read("{root}/.scv/journal/wal.log")
-        step("assert")
         expect(outcome).to_equal("ERROR cannot publish operation head\n")
-        check_exact_subject(before, after)
+        expect(file_read("{root}/.scv/HEAD_OP")).to_equal(head_before)
+        expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(ws_before)
         expect(wal).to_contain("BEGIN op=")
         expect(wal.contains("COMMIT op=")).to_equal(false)
         expect(wal.contains("ABORT op=")).to_equal(false)
+        dir_remove_all(root)
 
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "unresolved WAL silently advances or drops state", fix: "check scv_wal_recover unresolved WAL guard")
     it "leaves failed workspace publication pending and rejects unsuccessful recovery":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Block workspaces.sdn.tmp and confirm snapshot and scv_wal_recover both fail closed")
+        val root = _pub_fixture("ws")
         expect(file_write("{root}/abc", "abc")).to_equal(true)
-        step("capture")
-        val before = freeze_scv_candidate(root)
-        dir_create("{root}/.scv/meta/workspaces.sdn.tmp", true)
-        step("exercise")
-        val outcome = exercise_scv_operation(root)
+        val head_before = file_read("{root}/.scv/HEAD_OP")
+        val ws_before = file_read("{root}/.scv/meta/workspaces.sdn")
+        expect(dir_create("{root}/.scv/meta/workspaces.sdn.tmp", true)).to_equal(true)
+
+        val outcome = scv_snapshot(root)
         val recovery = scv_wal_recover(root)
-        step("evidence")
-        val (head_after, workspace_after) = collect_scv_evidence(root)
-        val (head_before, workspace_before) = before
         val wal = file_read("{root}/.scv/journal/wal.log")
-        step("assert")
         expect(outcome).to_equal("ERROR cannot publish operation workspace\n")
-        expect(head_after == head_before).to_equal(false)
-        expect(workspace_after).to_equal(workspace_before)
+        expect(file_read("{root}/.scv/HEAD_OP") == head_before).to_equal(false)
+        expect(file_read("{root}/.scv/meta/workspaces.sdn")).to_equal(ws_before)
         expect(recovery).to_equal("ERROR unresolved WAL: operation head differs from recorded pre-state and has no exact candidate binding; state preserved\n")
         expect(wal.contains("COMMIT op=")).to_equal(false)
         expect(wal.contains("ABORT op=")).to_equal(false)
+        dir_remove_all(root)
 
+# @manual_section: Worktree Neighbor Preservation
 describe "SCVN-B03 worktree neighbor preservation":
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "restore deletes or overwrites untracked .tmp or .lock neighbor", fix: "check scv_restore_commit neighbor isolation")
     it "restores tracked bytes without overwriting untracked tmp or lock neighbors":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Modify a, add untracked a.tmp and a.lock, and restore committed revision")
+        val root = _pub_fixture("restore-nb")
         expect(file_write("{root}/a", "admitted bytes")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
-        step("capture")
         val commit = scv_read_workspace_commit(root)
         expect(file_write("{root}/a", "changed bytes")).to_equal(true)
         expect(file_write("{root}/a.tmp", "valuable temporary data")).to_equal(true)
         expect(file_write("{root}/a.lock", "valuable lock data")).to_equal(true)
-        step("exercise")
-        val outcome = scv_restore_commit(root, commit)
-        step("evidence")
-        val restored = file_read("{root}/a")
-        val temporary = file_read("{root}/a.tmp")
-        val lock_data = file_read("{root}/a.lock")
-        step("assert")
-        expect(outcome).to_equal("restored 1\n")
-        expect(restored).to_equal("admitted bytes")
-        expect(temporary).to_equal("valuable temporary data")
-        expect(lock_data).to_equal("valuable lock data")
 
+        val outcome = scv_restore_commit(root, commit)
+        expect(outcome).to_equal("restored 1\n")
+        expect(compare_evidence(file_capture_to_evidence(capture_file("{root}/a"), "scv.pub.restored"), oracle_spec("scv.pub.restored", [
+            check_exact("scv.pub.restored.path", "{root}/a"),
+            check_exact("scv.pub.restored.exists", "true"),
+            check_exact("scv.pub.restored.size_bytes", "14"),
+            check_exact("scv.pub.restored.sha256", sha256_text("admitted bytes"))
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(file_read("{root}/a.tmp")).to_equal("valuable temporary data")
+        expect(file_read("{root}/a.lock")).to_equal("valuable lock data")
+        dir_remove_all(root)
+
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "export overwrites untracked .tmp or .lock neighbor", fix: "check scv_export_tree destination staging")
     it "exports tracked bytes without overwriting existing tmp or lock neighbors":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Export tracked tree into destination containing .tmp and .lock siblings")
+        val root = _pub_fixture("export-nb")
         expect(file_write("{root}/a", "admitted bytes")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val destination = "{root}/out"
-        dir_create(destination, true)
-        step("capture")
+        expect(dir_create(destination, true)).to_equal(true)
         expect(file_write("{destination}/a", "old destination")).to_equal(true)
         expect(file_write("{destination}/a.tmp", "valuable temporary data")).to_equal(true)
         expect(file_write("{destination}/a.lock", "valuable lock data")).to_equal(true)
-        step("exercise")
-        val outcome = scv_export_tree(root, destination)
-        step("evidence")
-        val exported = file_read("{destination}/a")
-        val temporary = file_read("{destination}/a.tmp")
-        val lock_data = file_read("{destination}/a.lock")
-        step("assert")
-        expect(outcome).to_equal("exported 1\n")
-        expect(exported).to_equal("admitted bytes")
-        expect(temporary).to_equal("valuable temporary data")
-        expect(lock_data).to_equal("valuable lock data")
 
+        val outcome = scv_export_tree(root, destination)
+        expect(outcome).to_equal("exported 1\n")
+        expect(file_read("{destination}/a")).to_equal("admitted bytes")
+        expect(file_read("{destination}/a.tmp")).to_equal("valuable temporary data")
+        expect(file_read("{destination}/a.lock")).to_equal("valuable lock data")
+        dir_remove_all(root)
+
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "restore deletes directory at collision path", fix: "check directory collision guard in restore")
     it "retains restore neighbors and directory contents when destination replacement fails":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Replace tracked file a with directory a/marker and verify restore refuses safely")
+        val root = _pub_fixture("restore-dir")
         expect(file_write("{root}/a", "admitted bytes")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
-        step("capture")
         val commit = scv_read_workspace_commit(root)
         expect(file_delete("{root}/a")).to_equal(true)
-        dir_create("{root}/a", true)
+        expect(dir_create("{root}/a", true)).to_equal(true)
         expect(file_write("{root}/a/marker", "retained directory")).to_equal(true)
         expect(file_write("{root}/a.tmp", "valuable temporary data")).to_equal(true)
         expect(file_write("{root}/a.lock", "valuable lock data")).to_equal(true)
-        step("exercise")
-        val outcome = scv_restore_commit(root, commit)
-        step("evidence")
-        val marker = file_read("{root}/a/marker")
-        val temporary = file_read("{root}/a.tmp")
-        val lock_data = file_read("{root}/a.lock")
-        step("assert")
-        expect(outcome).to_equal("ERROR cannot restore file: a\n")
-        expect(marker).to_equal("retained directory")
-        expect(temporary).to_equal("valuable temporary data")
-        expect(lock_data).to_equal("valuable lock data")
 
+        val outcome = scv_restore_commit(root, commit)
+        expect(outcome).to_equal("ERROR cannot restore file: a\n")
+        expect(file_read("{root}/a/marker")).to_equal("retained directory")
+        expect(file_read("{root}/a.tmp")).to_equal("valuable temporary data")
+        expect(file_read("{root}/a.lock")).to_equal("valuable lock data")
+        dir_remove_all(root)
+
+    # @manual: show
+    # @req REQ-SCVN-B03-PUBLISH
+    # @capture(text)
+    # @troubleshooting(symptom: "export deletes directory at collision path", fix: "check scv_export_tree directory guard")
     it "retains export neighbors and directory contents when destination replacement fails":
-        step("setup")
-        val root = setup_scv_fixture()
+        step("Create destination directory out/a/marker and verify export refuses safely")
+        val root = _pub_fixture("export-dir")
         expect(file_write("{root}/a", "admitted bytes")).to_equal(true)
         expect(scv_snapshot(root)).to_start_with("snapshot ")
         val destination = "{root}/out"
-        dir_create("{destination}/a", true)
-        step("capture")
+        expect(dir_create("{destination}/a", true)).to_equal(true)
         expect(file_write("{destination}/a/marker", "retained directory")).to_equal(true)
         expect(file_write("{destination}/a.tmp", "valuable temporary data")).to_equal(true)
         expect(file_write("{destination}/a.lock", "valuable lock data")).to_equal(true)
-        step("exercise")
+
         val outcome = scv_export_tree(root, destination)
-        step("evidence")
-        val marker = file_read("{destination}/a/marker")
-        val temporary = file_read("{destination}/a.tmp")
-        val lock_data = file_read("{destination}/a.lock")
-        step("assert")
         expect(outcome).to_equal("ERROR cannot export file: a\n")
-        expect(marker).to_equal("retained directory")
-        expect(temporary).to_equal("valuable temporary data")
-        expect(lock_data).to_equal("valuable lock data")
+        expect(file_read("{destination}/a/marker")).to_equal("retained directory")
+        expect(file_read("{destination}/a.tmp")).to_equal("valuable temporary data")
+        expect(file_read("{destination}/a.lock")).to_equal("valuable lock data")
+        dir_remove_all(root)

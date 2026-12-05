@@ -1,0 +1,112 @@
+# COLL013: sort inside a loop
+#
+# WHAT IT FLAGS: a sort call (`.sort(`, `.sorted(`, `.sort_by(`,
+# `.sort_by_key(`) on a line inside a `for` / `while` body, when the sorted
+# receiver was NOT declared inside that loop. Sorting the same long-lived
+# collection on every iteration costs O(k * n log n) for k iterations where
+# one sort (or keeping the collection ordered as it grows) costs O(n log n).
+#
+# WHAT IT DOES NOT FLAG:
+#   * a sort outside any loop;
+#   * a sort whose receiver is the loop's own bound name (`for row in rows:`)
+#     or is declared (`val` / `var`) inside the loop body,
+#     i.e. fresh per-iteration data such as `val row = ...; row.sort()`;
+#   * a sort that appears only inside a string literal or a comment.
+#
+# THE FIX: sort once before the loop; if the loop also inserts, keep the
+# collection ordered on insert (binary-search insert) or sort once after the
+# loop finishes inserting.
+#
+# UNRESOLVED (source pattern, no types): the receiver's type, whether the
+# loop mutates the receiver between sorts (if it never does, the repeat is
+# pure waste; if it does, an ordered insert is still cheaper), the
+# comparator's effects, and aliasing of the receiver are not known.
+#
+# Severity: warning (owner decision 2026-11-28, stage 11 rule list). One linear
+# pass over the file's lines; the loop stack resets at every function header.
+
+use compiler.semantics.lint.perf_loop_lines.{
+    PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
+    perf_line_is_fn_header, perf_line_opens_loop, perf_pop_closed_loops,
+    perf_ident_before, perf_first_segment, perf_declared_name, perf_find,
+    perf_ident_end
+}
+
+pub fn sort_in_loop_method_names() -> [text]:
+    [".sort(", ".sorted(", ".sort_by(", ".sort_by_key("]
+
+# Receiver chain of the first sort call on the line, or "" when none.
+fn sort_in_loop_receiver(code: text) -> text:
+    for name in sort_in_loop_method_names():
+        val at = perf_find(code, name, 0)
+        if at >= 0:
+            return perf_ident_before(code, at)
+    ""
+
+# Names bound by a `for` header: `x` in `for x in xs:`, `k` and `v` in
+# `for (k, v) in pairs:`. A `while` header binds nothing.
+fn sort_in_loop_for_names(code: text) -> [text]:
+    var names: [text] = []
+    val t = code.trim()
+    val in_at = perf_find(t, " in ", 0)
+    if not t.starts_with("for ") or in_at < 0:
+        return names
+    var i = 4
+    while i < in_at:
+        val end = perf_ident_end(t, i)
+        if end > i:
+            names.push(t.substring(i, end))
+            i = end
+        else:
+            i = i + 1
+    names
+
+fn sort_in_loop_finding(receiver: text, line_num: i64) -> PerfLineFinding:
+    PerfLineFinding(
+        "COLL013",
+        "`{receiver}` is sorted inside a loop body, once per iteration: O(k * n log n) where one sort is O(n log n) (source pattern; receiver type, mutation between iterations, comparator effects and aliasing unresolved)",
+        "sort once before the loop; if the loop inserts, keep the collection ordered on insert or sort once after the inserts",
+        line_num)
+
+pub fn check_sort_in_loop(source: text, file_path: text) -> [PerfLineFinding]:
+    """Report COLL013 for a sort of a collection not declared in the loop."""
+    val _ = file_path
+    var findings: [PerfLineFinding] = []
+    var loop_indents: [i64] = []
+    # Names declared inside the open loops, with the indent of the loop that
+    # owns them; dropped when that loop closes.
+    var local_names: [text] = []
+    var local_owner: [i64] = []
+    for cl in perf_line_snapshot(source).lines:
+        val code = perf_line_code(cl.raw)
+        if code.trim() == "":
+            continue
+        if perf_line_is_fn_header(code):
+            loop_indents = []
+            local_names = []
+            local_owner = []
+            continue
+        val indent = perf_line_indent(cl.raw)
+        loop_indents = perf_pop_closed_loops(loop_indents, indent)
+        var keep = 0
+        while keep < local_owner.len() and loop_indents.len() > 0 and local_owner[keep] <= loop_indents[loop_indents.len() - 1]:
+            keep = keep + 1
+        local_names = local_names[0:keep]
+        local_owner = local_owner[0:keep]
+        if perf_line_opens_loop(code):
+            loop_indents.push(indent)
+            # The loop's own bound names are fresh data every iteration.
+            for bound in sort_in_loop_for_names(code):
+                local_names.push(bound)
+                local_owner.push(indent)
+            continue
+        if loop_indents.len() == 0:
+            continue
+        val declared = perf_declared_name(code)
+        if declared != "":
+            local_names.push(declared)
+            local_owner.push(loop_indents[loop_indents.len() - 1])
+        val receiver = sort_in_loop_receiver(code)
+        if receiver != "" and not local_names.contains(perf_first_segment(receiver)):
+            findings.push(sort_in_loop_finding(receiver, cl.line_num))
+    findings

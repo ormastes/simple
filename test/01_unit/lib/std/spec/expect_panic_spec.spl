@@ -1,0 +1,159 @@
+# Purpose and audience: executable spec of `std.spec`'s panic expectations,
+# `expect_panic(block)` and `expect_panic_with(block, fragment)`, for spec
+# authors who test panic-only branches (capacity and invariant panics in
+# containers) and for test-framework maintainers.
+# Scope: the block runs, a `panic(...)` inside it is caught and its message
+# returned, the example continues; a block that does not panic, a panic with
+# the wrong message, and a non-panic error each fail the example; a caught
+# panic leaks no state into later expectations, `after_each`, later examples,
+# or nested groups.
+# Assumptions: the in-process examples run on an interpreter lane (seed
+# `interpreter_call/bdd.rs` or the self-hosted 70.backend interpreter), both of
+# which intercept `spec_catch_panic`. A natively compiled spec has no panic
+# catch boundary; there a panic still exits the process (fail closed). The
+# failing paths are observed through a REAL child process running
+# test/fixture/spec/expect_panic_negative_fixture.spl, because a failing
+# example inside this file would turn this file red.
+# @cover src/lib/nogc_sync_mut/spec.spl
+# @req REQ-SSPEC-COMPILER
+use std.spec.*
+use std.spec.{expect_panic, expect_panic_with, spec_catch_panic}
+use std.io_runtime.{process_run, env_get}
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+
+val NEGATIVE_FIXTURE: text = "test/fixture/spec/expect_panic_negative_fixture.spl"
+
+class PanicProbe:
+    steps: i64
+
+    me add(k: i64):
+        self.steps = self.steps + k
+
+fn probe_bad_key() -> i64:
+    panic("bad key")
+    0
+
+fn probe_take(k: i64) -> i64:
+    k
+
+fn probe_panic_at(depth: i64, limit: i64) -> i64:
+    if depth >= limit:
+        panic("invariant broken at depth {depth}")
+    probe_panic_at(depth + 1, limit)
+
+fn probe_add(a: i64, b: i64) -> i64:
+    a + b
+
+fn simple_binary() -> text:
+    # The runner publishes its child binary as SIMPLE_TEST_BINARY /
+    # SIMPLE_BINARY; SIMPLE_BIN is the manual override; bin/simple the fallback.
+    for name in ["SIMPLE_TEST_BINARY", "SIMPLE_BINARY", "SIMPLE_BIN"]:
+        val configured = env_get(name) ?? ""
+        if configured != "":
+            return configured
+    "bin/simple"
+
+fn run_negative_fixture() -> text:
+    val out = process_run(simple_binary(), ["run", NEGATIVE_FIXTURE])
+    out.0 + out.1
+
+var after_each_runs: i64 = 0
+
+describe "expect_panic":
+    after_each:
+        after_each_runs = after_each_runs + 1
+
+    it "returns the panic message and lets the example continue":
+        step("a block that panics is caught and its message returned")
+        val message = expect_panic(fn(): panic("capacity exceeded: 8 of 8"))
+        expect(message).to_equal("capacity exceeded: 8 of 8")
+        step("the example keeps running after the caught panic")
+        expect(probe_add(2, 3)).to_equal(5)
+
+    it "catches a panic raised several calls below the block":
+        val message = expect_panic(fn(): probe_panic_at(0, 3))
+        expect(message).to_equal("invariant broken at depth 3")
+        step("the unwound call frames do not disturb a later call")
+        expect(probe_add(40, 2)).to_equal(42)
+
+    it "keeps side effects made before the panic":
+        val probe = PanicProbe(steps: 0)
+        val message = expect_panic(fn():
+            probe.steps = 2
+            panic("stopped after two steps")
+        )
+        expect(message).to_equal("stopped after two steps")
+        expect(probe.steps).to_equal(2)
+
+    it "catches the panic-only branch of a container":
+        step("AdaptiveMap.attributed panics on an unknown algorithm name")
+        val base: AdaptiveMap<i64, text> = AdaptiveMap.new()
+        val message = expect_panic(fn(): AdaptiveMap.attributed(base, "bogus"))
+        expect(message).to_equal("unknown collection algorithm: bogus")
+
+    it "catches a panic raised while evaluating a call argument":
+        step("make_key() panics before take() binds its parameter")
+        val message = expect_panic(fn(): probe_take(probe_bad_key()))
+        expect(message).to_equal("bad key")
+
+    it "catches a panic in a method argument (the map.insert(make_key()) shape)":
+        val store = PanicProbe(steps: 0)
+        val message = expect_panic(fn(): store.add(probe_bad_key()))
+        expect(message).to_equal("bad key")
+        expect(store.steps).to_equal(0)
+
+    it "supports a nested expect_panic inside the block":
+        val outer = expect_panic(fn():
+            val inner = expect_panic(fn(): panic("inner"))
+            panic("outer saw " + inner)
+        )
+        expect(outer).to_equal("outer saw inner")
+
+    it "observes after_each from the earlier examples":
+        step("seven earlier examples each ran after_each despite their caught panics")
+        expect(after_each_runs).to_equal(7)
+
+    context "expect_panic_with":
+        it "passes when the panic message contains the fragment":
+            val message = expect_panic_with(fn(): probe_panic_at(0, 1), "invariant broken")
+            expect(message).to_equal("invariant broken at depth 1")
+
+        it "returns the full message for a whole-message fragment":
+            val message = expect_panic_with(fn(): panic("exact"), "exact")
+            expect(message).to_equal("exact")
+
+    context "spec_catch_panic boundary":
+        it "returns None when the block completes":
+            val result = spec_catch_panic(fn(): probe_add(1, 1))
+            expect(result.is_none()).to_equal(true)
+
+        it "returns Some(message) when the block panics":
+            val result = spec_catch_panic(fn(): panic("boundary"))
+            expect(result ?? "").to_equal("boundary")
+
+describe "expect_panic failure reporting (child process)":
+    it "fails an example whose block completes without panicking":
+        val out = run_negative_fixture()
+        expect(out).to_contain("NO PANIC MUST FAIL")
+        expect(out).to_contain("expected the block to panic, but it completed normally")
+
+    it "fails expect_panic_with when the block does not panic":
+        val out = run_negative_fixture()
+        expect(out).to_contain("expected the block to panic with \"capacity\", but it completed normally")
+
+    it "fails expect_panic_with when the message lacks the fragment":
+        val out = run_negative_fixture()
+        expect(out).to_contain("expected a panic containing \"beta\", got panic \"alpha overflow\"")
+
+    it "does not swallow a non-panic error inside the block":
+        val out = run_negative_fixture()
+        expect(out).to_contain("NON PANIC ERROR MUST FAIL")
+        expect(out).to_contain("fixture_name_that_does_not_exist")
+
+    it "keeps a failure recorded before a caught panic":
+        val out = run_negative_fixture()
+        expect(out).to_contain("expected 1 to equal 2")
+
+    it "still passes the example after the failing ones":
+        val out = run_negative_fixture()
+        expect(out).to_contain("6 examples, 5 failures")

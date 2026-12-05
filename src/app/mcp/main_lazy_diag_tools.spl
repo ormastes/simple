@@ -5,7 +5,8 @@
 #       are now handled by cli_passthrough via tool_table.spl
 
 use .main_session_state
-use .main_lazy_json.{extract_field, first_n_chars, jo2, jo4, jp, js, make_json_result, make_tool_error, make_tool_result, mcp_run_argv, shell_cmd}
+use .main_lazy_json.{extract_field, first_n_chars, jo2, jo4, jp, js, make_json_result, make_tool_error, make_tool_result, mcp_parse_int_or, mcp_run_argv, shell_cmd, strip_ansi}
+export strip_ansi
 use std.io_runtime.{file_read, file_read_result, file_write, process_run_bounded}
 # Module-level, not function-local: a braced function-local `use` segfaults the
 # seed JIT on first call (doc/08_tracking/bug/seed_jit_function_local_use_segfaults_2026-09-13.md).
@@ -17,37 +18,6 @@ val _DIAG_NL = "\n"
 # ============================================================================
 # Structured diagnostics helpers
 # ============================================================================
-
-fn _diag_to_int_or(s: text, default_val: i64) -> i64:
-    # Inline int parser — MCP servers avoid stdlib imports to prevent OOM
-    val t = s.trim()
-    if t == "" or t == "-":
-        return default_val
-    var i = 0
-    for ch in t:
-        if ch >= "0" and ch <= "9":
-            i = i + 1
-            continue
-        if i == 0 and ch == "-":
-            i = i + 1
-            continue
-        return default_val
-    int(t)
-
-pub fn strip_ansi(s: text) -> text:
-    # Strip ANSI escape codes: \033[...m patterns
-    var parts: [text] = []
-    var in_escape = false
-    for ch in s:
-        if in_escape:
-            if ch == "m":
-                in_escape = false
-            continue
-        if ch == "\033" or ch == "\x1b":
-            in_escape = true
-            continue
-        parts.push(ch)
-    parts.join("")
 
 # Compatibility text locations may contain drive letters or URI/path colons.
 # Select the first adjacent numeric line/column pair, never the first colon.
@@ -62,8 +32,8 @@ fn _diag_location_colons(line: text) -> (i64, i64, i64):
         val first = colons[index]
         val second = colons[index + 1]
         val third = colons[index + 2]
-        val row = _diag_to_int_or(line.substring(first + 1, second).trim(), -1)
-        val column = _diag_to_int_or(line.substring(second + 1, third).trim(), -1)
+        val row = mcp_parse_int_or(line.substring(first + 1, second).trim(), -1)
+        val column = mcp_parse_int_or(line.substring(second + 1, third).trim(), -1)
         val tail = line.substring(third + 1, line.byte_len()).trim()
         if row >= 0 and column >= 0:
             for severity in ["error", "warning", "info", "hint"]:
@@ -114,8 +84,8 @@ pub fn parse_diag_text_line(line: text) -> text:
     val col_str = trimmed.substring(colon2 + 1, colon3)
 
     # Check these are numbers
-    val line_num = _diag_to_int_or(line_str.trim(), 0)
-    val col_num = _diag_to_int_or(col_str.trim(), 0)
+    val line_num = mcp_parse_int_or(line_str.trim(), 0)
+    val col_num = mcp_parse_int_or(col_str.trim(), 0)
     if line_num == 0 and line_str.trim() != "0":
         return ""
 
@@ -226,8 +196,8 @@ fn _parse_diag_json_line(line: text) -> text:
 
     val line_str = trimmed.substring(colon1 + 1, colon2).trim()
     val col_str = trimmed.substring(colon2 + 1, colon3).trim()
-    val line_num = _diag_to_int_or(line_str, -1)
-    val col_num = _diag_to_int_or(col_str, -1)
+    val line_num = mcp_parse_int_or(line_str, -1)
+    val col_num = mcp_parse_int_or(col_str, -1)
     if line_num < 0 or col_num < 0:
         return ""
 
@@ -327,6 +297,7 @@ fn handle_simple_diagnostics(id: text, body: text) -> text:
 # simple_status — Project diagnostic overview
 # ============================================================================
 
+# mcp-perf: cli-passthrough -- jj working-copy diff stat; jj has no in-process API
 fn handle_simple_status(id: text, body: text) -> text:
     val paths_str = extract_field(body, "paths")
 

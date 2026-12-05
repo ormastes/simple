@@ -34,6 +34,7 @@ use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKin
 use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.semantics.join_point_model.{join_point_is_forwarder}
 
 pub const MIR_SHARD_INTERFACE_HIR_ENV_V1: text = "SIMPLE_MIR_SHARD_INTERFACE_HIR"
 
@@ -47,11 +48,14 @@ pub const MIR_SHARD_INTERFACE_HIR_ENV_V1: text = "SIMPLE_MIR_SHARD_INTERFACE_HIR
 # SIMPLE_MIR_FORK_WORKERS, `file_worker_queue` SIMPLE_FILE_WORKER_HIR_QUEUE,
 # `loads_restricted` worker_hir_loads_restricted_v1(), `aot_mode` the compile
 # mode is AOT (check / interpret never shard MIR), `any_nogc_strict` some
-# module surface is @no_gc(strict).
+# module surface is @no_gc(strict), `any_aspect_claim` the aspect registry holds
+# at least one `@advice` claim.
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
 pub fn mir_shard_hir_residency_refusal_v1(flag: text, shard_spec: text, link_ledger: text,
         export_dir: text, fork_workers: text, file_worker_queue: text,
         loads_restricted: bool, bootstrap_flat_rows: bool, entry_closure_flat: bool,
-        aot_mode: bool, any_nogc_strict: bool) -> text:
+        aot_mode: bool, any_nogc_strict: bool, any_aspect_claim: bool) -> text:
     if flag != "1": return "flag-off"
     if shard_spec == "": return "not-mir-shard-worker"
     if not aot_mode: return "not-aot-compile"
@@ -60,16 +64,23 @@ pub fn mir_shard_hir_residency_refusal_v1(flag: text, shard_spec: text, link_led
     # from the cache would lose its effect rows (NOGC-POLICY-002). Refuse until
     # the reload carries them.
     if any_nogc_strict: return "nogc-strict-module"
+    # HIR forward-advice weaving (aop_weave_forward_advice_cached_v1) rewrites
+    # ctx.hir_modules after the HIR cache was written, so a claimed module
+    # reloaded from the cache would silently lose its woven body. Same hazard
+    # and same answer as the NoGC rewrite above
+    # (bug mir_shard_interface_hir_drops_forward_advice_2026-11-29).
+    if any_aspect_claim: return "aspect-advice"
     if link_ledger != "": return "link-worker"
     if export_dir != "": return "export-writer"
     if fork_workers == "auto" or (fork_workers.to_i64() ?? 0) > 1: return "fork-workers"
     if file_worker_queue != "": return "file-worker-unit"
     if loads_restricted: return "module-scoped-unit"
-    # The bootstrap flat-row store (_bootstrap_hir_store, adopted when
-    # SIMPLE_BOOTSTRAP=1 and not STAGE4) copies rows from the HIR module at load
-    # time; a body reload at claim does not refresh them. Its rows' bodies are only
-    # read by the flat lowering path (bootstrap_globals.spl) behind
-    # SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1, so refuse exactly that combination.
+    # The bootstrap flat-row store (_bootstrap_hir_store) is only adopted and
+    # lowered by the flat lowering path (bootstrap_globals.spl) when
+    # SIMPLE_BOOTSTRAP=1, SIMPLE_BOOTSTRAP_STAGE4!=1,
+    # SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1, and SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1;
+    # a body reload at claim does not refresh those rows, so refuse exactly that
+    # combination.
     if bootstrap_flat_rows and entry_closure_flat: return "bootstrap-flat-rows"
     ""
 
@@ -78,6 +89,16 @@ pub fn hir_residency_any_nogc_strict_v1(surfaces: [ModuleSurface]) -> bool:
     for surface in surfaces:
         if surface.nogc_strict: return true
     false
+
+# The arm is decided before the first HIR load, and the aspect registry is
+# filled at parse time, so a claim can appear after the arm. "" when the
+# post-HIR forward weave may run; otherwise the fatal reason: the weave's
+# output would be dropped by the claim-time body reload.
+# reason: driver-internal arm state and a registry row count, rendered as a diagnostic line
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_weave_violation_v1(shard_armed: bool, aspect_claim_count: i64) -> text:
+    if not shard_armed or aspect_claim_count <= 0: return ""
+    "error[aspect]: {aspect_claim_count} @advice claim(s) were declared after the MIR shard armed interface-only HIR; a claimed module's woven body would be dropped by its cache reload. Rebuild with SIMPLE_MIR_SHARD_INTERFACE_HIR unset"
 
 # ===== per-file unit residency (pure) =======================================
 #
@@ -137,12 +158,12 @@ pub fn file_worker_unit_row_interface_only_v1(armed: bool, is_entry: bool,
     if canonical_path != "" and keep_full.contains_key(canonical_path): return false
     true
 
-# The retained-owner HIR route (SIMPLE_STAGE3_STREAMING_SURFACES unset/0) has
+# The retained-owner HIR route (streaming-surfaces unset/0) has
 # no interface-only load: "" when the flag is unset, else the one refusal line
 # that route prints so the flag is never silently ignored.
 pub fn mir_shard_hir_residency_retained_route_line_v1(flag: text) -> text:
     if flag == "": return ""
-    "[mir-shard] hir-residency refused reason=retained-route: only the streaming-surfaces HIR route (SIMPLE_STAGE3_STREAMING_SURFACES=1) loads interface-only HIR"
+    "[mir-shard] hir-residency refused reason=retained-route: only the streaming-surfaces HIR route (SIMPLE_STAGE3_STREAMING_SURFACES=1 or SIMPLE_STAGE4_STREAMING_SURFACES=1) loads interface-only HIR"
 
 # ===== interface-only projection (pure) =====================================
 
@@ -177,6 +198,7 @@ pub fn hir_type_mentions_type_param_v1(ty: HirType, module: HirModule) -> bool:
         # variable may still stand for one: fail closed and keep the body.
         case HirTypeKind.Infer(_, _): true
         case HirTypeKind.Any: false
+        case HirTypeKind.Nil: false
         case HirTypeKind.Tuple(elements): hir_types_mention_type_param_v1(elements, module)
         case HirTypeKind.Array(element, _): hir_type_mentions_type_param_v1(element, module)
         case HirTypeKind.Slice(element): hir_type_mentions_type_param_v1(element, module)
@@ -224,13 +246,25 @@ pub fn hir_module_generic_owner_methods_v1(module: HirModule) -> Dict<i64, bool>
     owned
 
 # Module-aware keep rule: the function-local rule, a type parameter anywhere
-# in the signature, or membership in a generic owner.
+# in the signature, membership in a generic owner, or -- when `keep_forwarders`
+# -- a pure forwarder body.
+#
+# A forwarder is a forward join point judged FROM ITS BODY
+# (35.semantics/join_point_model.spl), and aspect validation runs closure-wide
+# over interface copies, so stripping one hides the join point an `@advice`
+# claim names. Only the per-file unit arm needs that: a MIR shard worker that
+# armed has no aspect claim (the `aspect-advice` refusal and the weave guard),
+# so it passes false and keeps nothing extra. The flag is the arm, never the
+# registry count: a claim can register after a module was projected.
+# reason: driver-internal arm state selecting the projection keep rule
+@allow(primitive_api)
 pub fn hir_function_keeps_body_in_module_v1(function: HirFunction, module: HirModule,
-        generic_owner_methods: Dict<i64, bool>) -> bool:
+        generic_owner_methods: Dict<i64, bool>, keep_forwarders: bool) -> bool:
     module.nogc_strict or
         hir_function_keeps_body_v1(function) or
         generic_owner_methods.contains_key(function.symbol.id) or
-        hir_signature_mentions_type_param_v1(function, module)
+        hir_signature_mentions_type_param_v1(function, module) or
+        (keep_forwarders and join_point_is_forwarder(function))
 
 fn hir_interface_placeholder_block_v1() -> HirBlock:
     val span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
@@ -247,13 +281,16 @@ fn hir_function_body_present_v1(function: HirFunction) -> bool:
 # block; returns the projection and the number of bodies it dropped. Every
 # other field is carried by value, so declarations, parameter defaults,
 # constants, trait default bodies and AOP advices are untouched. Idempotent.
-pub fn hir_module_interface_only_v1(module: HirModule) -> (HirModule, i64):
+# `keep_forwarders`: see hir_function_keeps_body_in_module_v1.
+# reason: driver-internal arm state selecting the projection keep rule
+@allow(primitive_api)
+pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) -> (HirModule, i64):
     var functions: Dict<SymbolId, HirFunction> = {}
     var stripped = 0
     val generic_owner_methods = hir_module_generic_owner_methods_v1(module)
     for key in module.functions.keys():
         val function: HirFunction = module.functions[key]
-        if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods) or
+        if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods, keep_forwarders) or
                 not hir_function_body_present_v1(function):
             functions[key] = function
         else:

@@ -1,0 +1,266 @@
+# @cover src/compiler/35.semantics/perf_facts/collection_contracts.spl 95%
+"""
+## Purpose and audience
+collection_contracts declares what each supported collection type promises (family,
+iteration order, key contract), maps method names to semantic operations, builds
+stable creation-origin identities, and counts operations with an invariant that only
+committed changes move cardinality. Readers are compiler and profile authors who
+consume those contracts.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/collection_contracts_mcdc_spec.spl
+## Compatibility and limitations
+Origins are built only for sites that collection_feedback itself would produce for the
+same declaration; a foreign site is refused rather than adopted.
+## Verification guidance and troubleshooting
+A RED mapping scenario names the type and method; a RED origin scenario means the site
+stem or declaration hash shape changed in collection_feedback.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Collection contracts
+
+use std.spec.*
+use compiler.frontend.core.collection_feedback.{parser_collection_site_stem, parser_collection_declaration_hash}
+use compiler.semantics.perf_facts.collection_contracts.*
+
+val DECL: text = "var xs = AdaptiveSet.new()"
+
+fn local_site(module: text, owner: text, name: text) -> text:
+    parser_collection_site_stem(module, owner, name, false) + "#" + parser_collection_declaration_hash(DECL)
+
+fn origin_with(id: text, binding: text) -> CollectionOriginV1:
+    CollectionOriginV1(legacy_site_id: "ast://m/local/" + binding, module_key: "m", owner_path: "f", binding_name: binding,
+        creation_kind: CollectionCreationKind.Local, token_fingerprint: "t", type_fingerprint: "ty", origin_id: id)
+
+describe "Collection semantic contracts":
+    it "describes each supported type and refuses an unknown one":
+        # @req REQ-PSC-007
+        step("Look up every supported type and an unsupported one")
+        val map = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_MAP).unwrap()
+        val set = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_SET).unwrap()
+        val text_map = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_MAP).unwrap()
+        val text_set = collection_semantic_contract_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_SET).unwrap()
+        val generic = collection_semantic_contract_v1(COLLECTION_TYPE_GENERIC_MAP).unwrap()
+        val dict = collection_semantic_contract_v1(COLLECTION_TYPE_BUILTIN_DICT).unwrap()
+        step("Verify family, order and key contract of each")
+        # @capture(exec): contract fields per type
+        expect(map.family).to_equal(CollectionFamily.Map)
+        expect(map.order).to_equal(CollectionIterationOrder.KeySortedElseInsertion)
+        expect(set.family).to_equal(CollectionFamily.Set)
+        expect(text_map.key_contract).to_equal(CollectionKeyContract.TextKey)
+        expect(text_set.order).to_equal(CollectionIterationOrder.KeySorted)
+        expect(generic.key_contract).to_equal(CollectionKeyContract.HashEq)
+        expect(generic.reports_insert_outcome).to_be(false)  # oracle: Map.insert returns nothing
+        expect(dict.order).to_equal(CollectionIterationOrder.BackendDependent)
+        expect(dict.reports_erase_outcome).to_be(false)
+        expect(map.duplicates).to_be(false)
+        expect(collection_semantic_contract_v1("other.Type").is_none()).to_be(true)
+
+    it "maps methods to semantic operations per family":
+        # @req REQ-PSC-007
+        step("Map every known method of each type and some unknown ones")
+        val map_cases = [("get", "lookup"), ("contains_key", "contains"), ("put", "insert_or_replace"),
+            ("remove", "erase"), ("clear", "clear"), ("len", "len"), ("keys", "iterate"), ("entries", "iterate")]
+        val set_cases = [("contains", "contains"), ("insert", "insert_if_absent"), ("remove", "erase"),
+            ("clear", "clear"), ("len", "len"), ("snapshot_values", "iterate")]
+        val generic_cases = [("get", "lookup"), ("get_or_default", "lookup"), ("has", "contains"), ("insert", "insert_or_replace"),
+            ("insert_if_absent", "insert_if_absent"), ("remove", "erase"), ("clear", "clear"), ("len", "len"),
+            ("is_empty", "len"), ("keys", "iterate"), ("values", "iterate"), ("entries", "iterate"), ("for_each", "iterate")]
+        val dict_cases = [("get", "lookup"), ("get_or", "lookup"), ("index_get", "lookup"), ("has", "contains"),
+            ("contains", "contains"), ("contains_key", "contains"), ("set", "insert_or_replace"), ("insert", "insert_or_replace"),
+            ("index_set", "insert_or_replace"), ("setdefault", "insert_if_absent"), ("remove", "erase"), ("delete", "erase"),
+            ("clear", "clear"), ("len", "len"), ("length", "len"), ("is_empty", "len"), ("keys", "iterate"),
+            ("values", "iterate"), ("entries", "iterate"), ("items", "iterate"), ("for_each", "iterate"), ("each", "iterate")]
+        step("Verify the operation name of each pair")
+        # @capture(exec): operation name per type and method
+        for pair in map_cases:
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_MAP, pair.0).unwrap())).to_equal(pair.1)
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_MAP, pair.0).unwrap())).to_equal(pair.1)
+        for pair in set_cases:
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_SET, pair.0).unwrap())).to_equal(pair.1)
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_TEXT_SET, pair.0).unwrap())).to_equal(pair.1)
+        for pair in generic_cases:
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_GENERIC_MAP, pair.0).unwrap())).to_equal(pair.1)
+        for pair in dict_cases:
+            expect(collection_semantic_op_name(collection_semantic_op_v1(COLLECTION_TYPE_BUILTIN_DICT, pair.0).unwrap())).to_equal(pair.1)
+        step("Verify unknown methods and unknown types map to nothing")
+        expect(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_MAP, "frobnicate").is_none()).to_be(true)
+        expect(collection_semantic_op_v1(COLLECTION_TYPE_ADAPTIVE_SET, "frobnicate").is_none()).to_be(true)
+        expect(collection_semantic_op_v1(COLLECTION_TYPE_GENERIC_MAP, "frobnicate").is_none()).to_be(true)
+        expect(collection_semantic_op_v1(COLLECTION_TYPE_BUILTIN_DICT, "frobnicate").is_none()).to_be(true)
+        expect(collection_semantic_op_v1("other.Type", "get").is_none()).to_be(true)
+
+describe "Collection creation origins":
+    it "fingerprints declarations and types independent of spacing":
+        # @req REQ-PSC-007
+        step("Fingerprint a declaration twice with different spacing and a type with and without spaces")
+        val one = collection_declaration_token_fingerprint("var xs = AdaptiveSet.new()")
+        val two = collection_declaration_token_fingerprint("var  xs  =  AdaptiveSet.new()")
+        val three = collection_declaration_token_fingerprint("var ys = AdaptiveSet.new()")
+        val tight = collection_type_fingerprint_v1("AdaptiveMap", ["i64", "text"])
+        val loose = collection_type_fingerprint_v1("AdaptiveMap", ["i64 ", "\ttext"])
+        step("Verify equality and prefixes")
+        # @capture(exec): fingerprints
+        expect(one).to_equal(two)
+        expect(one).to_not_equal(three)
+        expect(one.starts_with("tok-v1-fnv64:")).to_be(true)
+        expect(tight).to_equal(loose)
+        expect(tight.starts_with("ctype-fnv64:")).to_be(true)
+
+    it "builds an origin only for a site this declaration produced":
+        # @req REQ-PSC-007
+        step("Build origins for a local, a field, a label and several foreign or malformed sites")
+        val good = collection_origin_v1(local_site("m", "f", "xs"), "m", "f", "xs", CollectionCreationKind.Local, DECL, "ty").unwrap()
+        val field_site = parser_collection_site_stem("m", "f", "xs", true) + "#" + parser_collection_declaration_hash(DECL)
+        val field = collection_origin_v1(field_site, "m", "f", "xs", CollectionCreationKind.Field, DECL, "ty").unwrap()
+        val repeated = collection_origin_v1(local_site("m", "f", "xs") + ":1", "m", "f", "xs", CollectionCreationKind.Local, DECL, "ty").unwrap()
+        val labelled = collection_origin_v1("ast://m/label/sym.table", "m", "f", "xs", CollectionCreationKind.Local, DECL, "ty").unwrap()
+        val no_binding = collection_origin_v1(local_site("m", "f", "xs"), "m", "f", "", CollectionCreationKind.Local, DECL, "ty")
+        val no_type = collection_origin_v1(local_site("m", "f", "xs"), "m", "f", "xs", CollectionCreationKind.Local, DECL, "")
+        val bad_label = collection_origin_v1("ast://m/label/bad label", "m", "f", "xs", CollectionCreationKind.Local, DECL, "ty")
+        val foreign = collection_origin_v1(local_site("other", "f", "xs"), "m", "f", "xs", CollectionCreationKind.Local, DECL, "ty")
+        val edited = collection_origin_v1(local_site("m", "f", "xs"), "m", "f", "xs", CollectionCreationKind.Local, "var xs = AdaptiveMap.new()", "ty")
+        step("Verify identities and refusals")
+        # @capture(exec): origin ids and refusal messages
+        expect(good.origin_id.starts_with("corigin-v1:")).to_be(true)
+        expect(field.origin_id).to_not_equal(good.origin_id)  # oracle: creation kind is part of the identity
+        expect(repeated.origin_id).to_equal(good.origin_id)  # oracle: the ordinal suffix is not part of the identity
+        expect(labelled.origin_id.starts_with("corigin-v1:label:")).to_be(true)
+        expect(no_binding.unwrap_err()).to_contain("binding name")
+        expect(no_type.unwrap_err()).to_contain("type fingerprint")
+        expect(bad_label.unwrap_err()).to_contain("invalid label")
+        expect(foreign.unwrap_err()).to_contain("does not belong")
+        expect(edited.unwrap_err()).to_contain("not hashed from this declaration")
+
+    it "numbers repeated origin ids in parse order":
+        # @req REQ-PSC-007
+        step("Number three origins where the first two share an id")
+        val numbered = collection_origins_v1_number([origin_with("a", "x"), origin_with("a", "y"), origin_with("b", "z")])
+        step("Verify only the repeat gets an ordinal")
+        # @capture(exec): ids after numbering
+        expect(numbered[0].origin_id).to_equal("a")
+        expect(numbered[1].origin_id).to_equal("a:1")  # oracle: second use of the id gets ordinal 1
+        expect(numbered[2].origin_id).to_equal("b")
+
+    it "remaps an origin across a source edit and says when it cannot":
+        # @req REQ-PSC-007
+        step("Remap with an exact match, a duplicate exact match, a renamed id, a claimed sibling, ambiguity and a vanished origin")
+        val old = origin_with("old", "xs")
+        val exact = collection_origin_remap_v1(old, [old], [origin_with("old", "xs")])
+        val dup = collection_origin_remap_v1(old, [old], [origin_with("old", "xs"), origin_with("old", "xs")])
+        val renamed = collection_origin_remap_v1(old, [old], [origin_with("new", "xs")])
+        val sibling = origin_with("sib", "xs")
+        val claimed = collection_origin_remap_v1(old, [old, sibling], [origin_with("sib", "xs")])
+        val twin = collection_origin_remap_v1(old, [old], [origin_with("n1", "xs"), origin_with("n2", "xs")])
+        val gone = collection_origin_remap_v1(old, [old], [origin_with("zzz", "different")])
+        step("Verify the kind of each outcome")
+        # @capture(exec): remap kind per case
+        expect(collection_origin_remap_kind(exact)).to_equal("exact")
+        expect(collection_origin_remap_kind(dup)).to_equal("ambiguous")
+        expect(collection_origin_remap_kind(renamed)).to_equal("remapped")
+        expect(collection_origin_remap_kind(claimed)).to_equal("lost")  # oracle: the only candidate belongs to a surviving sibling
+        expect(collection_origin_remap_kind(twin)).to_equal("ambiguous")
+        expect(collection_origin_remap_kind(gone)).to_equal("lost")
+        match renamed:
+            case CollectionOriginRemapV1.Remapped(_, new_id): expect(new_id).to_equal("new")
+            case _: fail("expected a remapped origin")
+
+    it "keeps a different module, owner, binding, kind or type apart when remapping":
+        # @req REQ-PSC-007
+        step("Remap against candidates that differ in exactly one identity field")
+        val old = origin_with("old", "xs")
+        var other_module = origin_with("c1", "xs")
+        other_module.module_key = "other"
+        var other_owner = origin_with("c2", "xs")
+        other_owner.owner_path = "g"
+        var other_kind = origin_with("c3", "xs")
+        other_kind.creation_kind = CollectionCreationKind.Field
+        var other_type = origin_with("c4", "xs")
+        other_type.type_fingerprint = "different"
+        val none = collection_origin_remap_v1(old, [old], [other_module, other_owner, other_kind, other_type, origin_with("c5", "ys")])
+        step("Verify nothing matched")
+        # @capture(exec): remap kind
+        expect(collection_origin_remap_kind(none)).to_equal("lost")
+
+describe "Collection operation counts":
+    it "counts lookups and rejects an outcome the operation cannot produce":
+        # @req REQ-PSC-003
+        step("Record hits and misses for lookup and contains, then an impossible outcome")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Lookup, CollectionOpOutcome.Hit).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Contains, CollectionOpOutcome.Miss).unwrap()
+        val bad = collection_counts_record(counts, CollectionSemanticOp.Lookup, CollectionOpOutcome.NewKey)
+        step("Verify the counters and the refusal")
+        # @capture(exec): counters and refusal message
+        expect(counts.lookup_hit).to_equal(1)
+        expect(counts.lookup_miss).to_equal(1)
+        expect(bad.unwrap_err()).to_contain("cannot produce outcome")
+
+    it "moves cardinality only on committed inserts and erases":
+        # @req REQ-PSC-003
+        step("Insert a new key, replace it, insert-if-absent a present and a new key, then erase")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.Replaced).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.Present).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Erase, CollectionOpOutcome.Absent).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Erase, CollectionOpOutcome.Removed).unwrap()
+        step("Verify the counters")
+        # @capture(exec): counters after the sequence
+        expect(counts.insert_attempt).to_equal(4)  # oracle: four insert operations
+        expect(counts.insert_new_key).to_equal(2)
+        expect(counts.replace_value).to_equal(1)
+        expect(counts.erase_attempt).to_equal(2)
+        expect(counts.erase_existing_key).to_equal(1)
+        expect(counts.cardinality).to_equal(1)  # oracle: two new keys minus one removal
+
+    it "rejects impossible outcomes for inserts and erases":
+        # @req REQ-PSC-003
+        step("Offer a lookup outcome to every mutating operation and erase from an empty collection")
+        val empty = collection_counts_new()
+        val replace_bad = collection_counts_record(empty, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.Hit)
+        val absent_bad = collection_counts_record(empty, CollectionSemanticOp.InsertIfAbsent, CollectionOpOutcome.Replaced)
+        val erase_bad = collection_counts_record(empty, CollectionSemanticOp.Erase, CollectionOpOutcome.Hit)
+        val erase_empty = collection_counts_record(empty, CollectionSemanticOp.Erase, CollectionOpOutcome.Removed)
+        step("Verify each refusal")
+        # @capture(exec): refusal messages
+        expect(replace_bad.is_err()).to_be(true)
+        expect(absent_bad.is_err()).to_be(true)
+        expect(erase_bad.is_err()).to_be(true)
+        expect(erase_empty.unwrap_err()).to_contain("empty collection")
+
+    it "counts clear, len and iterate and refuses anything but Done":
+        # @req REQ-PSC-003
+        step("Fill, then clear, take a length and iterate; then offer wrong outcomes")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Len, CollectionOpOutcome.Done).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Iterate, CollectionOpOutcome.Done).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.Clear, CollectionOpOutcome.Done).unwrap()
+        step("Verify the counters and the refusals")
+        # @capture(exec): counters and refusals
+        expect(counts.clear_count).to_equal(1)
+        expect(counts.scan_start).to_equal(1)
+        expect(counts.cardinality).to_equal(0)  # oracle: clear empties the collection
+        expect(collection_counts_record(counts, CollectionSemanticOp.Clear, CollectionOpOutcome.Hit).is_err()).to_be(true)
+        expect(collection_counts_record(counts, CollectionSemanticOp.Len, CollectionOpOutcome.Hit).is_err()).to_be(true)
+        expect(collection_counts_record(counts, CollectionSemanticOp.Iterate, CollectionOpOutcome.Hit).is_err()).to_be(true)
+
+    it "counts maintenance without changing cardinality and refuses impossible re-insert counts":
+        # @req REQ-PSC-003
+        step("Record maintenance for a collection of two keys with valid and invalid re-insert counts")
+        var counts = collection_counts_new()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+        counts = collection_counts_record(counts, CollectionSemanticOp.InsertOrReplace, CollectionOpOutcome.NewKey).unwrap()
+        val rebuilt = collection_counts_record_maintenance(counts, 2).unwrap()
+        val negative = collection_counts_record_maintenance(counts, -1)
+        val too_many = collection_counts_record_maintenance(counts, 3)
+        step("Verify the counters and the refusals")
+        # @capture(exec): maintenance counters
+        expect(rebuilt.maintenance_events).to_equal(1)
+        expect(rebuilt.maintenance_reinserted).to_equal(2)
+        expect(rebuilt.cardinality).to_equal(2)  # oracle: maintenance is not a user insertion
+        expect(negative.is_none()).to_be(true)
+        expect(too_many.is_none()).to_be(true)

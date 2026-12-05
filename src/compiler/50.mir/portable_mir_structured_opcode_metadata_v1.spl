@@ -1,0 +1,149 @@
+# Structured metadata carried by portable MIR instruction records.
+use compiler.common.attributes.{VhdlResetPolarity, VhdlResetSynchrony}
+use compiler.frontend.parser_types_expr.{AsmLocation}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instruction_support.{AggregateKind, MirAsmOperand, VhdlClockDomain, VhdlProcessKind}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_opcode_metadata_v1.{
+    portable_mir_asm_constraint_kind_decode_v1, portable_mir_asm_constraint_kind_encode_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_operand_decode_v1, portable_mir_operand_encode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{
+    portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1,
+    portable_mir_type_decode_v1, portable_mir_type_encode_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub fn portable_mir_texts_encode_v1(values: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for value in values:
+        out.push(SdnValue.String(value))
+    SdnValue.Array(out)
+
+pub fn portable_mir_texts_decode_v1(value: SdnValue) -> Result<[text], text>:
+    val fields = portable_mir_array_v1(value)?
+    var values: [text] = []
+    for field in fields:
+        values.push(portable_mir_text_v1(field)?)
+    Ok(values)
+
+pub fn portable_mir_aggregate_encode_v1(kind: AggregateKind) -> Result<SdnValue, text>:
+    match kind:
+        case AggregateKind.Array(type_):
+            Ok(SdnValue.Array([SdnValue.String("array"), portable_mir_type_encode_v1(type_)?]))
+        case AggregateKind.Tuple: Ok(SdnValue.Array([SdnValue.String("tuple")]))
+        case AggregateKind.Struct(symbol):
+            Ok(SdnValue.Array([SdnValue.String("struct"), SdnValue.Int(symbol.id)]))
+        case AggregateKind.Enum(symbol, variant):
+            Ok(SdnValue.Array([SdnValue.String("enum"), SdnValue.Int(symbol.id), SdnValue.Int(variant)]))
+
+pub fn portable_mir_aggregate_decode_v1(value: SdnValue) -> Result<AggregateKind, text>:
+    val fields = portable_mir_array_v1(value)?
+    if fields.len() == 0: return Err("missing portable MIR aggregate tag")
+    val tag = portable_mir_text_v1(fields[0])?
+    match tag:
+        case "array":
+            if fields.len() != 2: return Err("invalid portable MIR array aggregate")
+            Ok(AggregateKind.Array(portable_mir_type_decode_v1(fields[1])?))
+        case "tuple":
+            if fields.len() != 1: return Err("invalid portable MIR tuple aggregate")
+            Ok(AggregateKind.Tuple)
+        case "struct":
+            if fields.len() != 2: return Err("invalid portable MIR struct aggregate")
+            Ok(AggregateKind.Struct(SymbolId(id: portable_mir_int_v1(fields[1])?)))
+        case "enum":
+            if fields.len() != 3: return Err("invalid portable MIR enum aggregate")
+            Ok(AggregateKind.Enum(SymbolId(id: portable_mir_int_v1(fields[1])?), portable_mir_int_v1(fields[2])?))
+        case _: Err("unknown portable MIR aggregate")
+
+fn portable_mir_asm_location_encode_v1(location: AsmLocation) -> SdnValue:
+    match location:
+        case AsmLocation.Reg: SdnValue.String("register")
+        case AsmLocation.RegSpec(name): SdnValue.Array([SdnValue.String("named_register"), SdnValue.String(name)])
+        case AsmLocation.Mem: SdnValue.String("memory")
+        case AsmLocation.Imm: SdnValue.String("immediate")
+
+fn portable_mir_asm_location_decode_v1(value: SdnValue) -> Result<AsmLocation, text>:
+    match value:
+        case SdnValue.String(tag):
+            match tag:
+                case "register": Ok(AsmLocation.Reg)
+                case "memory": Ok(AsmLocation.Mem)
+                case "immediate": Ok(AsmLocation.Imm)
+                case _: Err("unknown portable MIR assembly location")
+        case SdnValue.Array(fields):
+            if fields.len() != 2 or portable_mir_text_v1(fields[0])? != "named_register":
+                return Err("invalid portable MIR named register")
+            Ok(AsmLocation.RegSpec(portable_mir_text_v1(fields[1])?))
+        case _: Err("invalid portable MIR assembly location")
+
+pub fn portable_mir_asm_operands_encode_v1(operands: [MirAsmOperand]) -> Result<SdnValue, text>:
+    var rows: [SdnValue] = []
+    for operand in operands:
+        rows.push(SdnValue.Array([SdnValue.String(operand.name),
+            portable_mir_asm_constraint_kind_encode_v1(operand.kind),
+            portable_mir_asm_location_encode_v1(operand.location),
+            portable_mir_operand_encode_v1(operand.operand)?, SdnValue.Int(operand.constraint_index)]))
+    Ok(SdnValue.Array(rows))
+
+pub fn portable_mir_asm_operands_decode_v1(value: SdnValue) -> Result<[MirAsmOperand], text>:
+    val rows = portable_mir_array_v1(value)?
+    var operands: [MirAsmOperand] = []
+    for row in rows:
+        val fields = portable_mir_fields_v1(row, 5, "assembly operand")?
+        operands.push(MirAsmOperand(name: portable_mir_text_v1(fields[0])?,
+            kind: portable_mir_asm_constraint_kind_decode_v1(fields[1])?,
+            location: portable_mir_asm_location_decode_v1(fields[2])?,
+            operand: portable_mir_operand_decode_v1(fields[3])?,
+            constraint_index: portable_mir_int_v1(fields[4])?))
+    Ok(operands)
+
+fn portable_mir_vhdl_domain_encode_v1(domain: VhdlClockDomain) -> SdnValue:
+    val reset = match domain.reset_signal:
+        case Some(name): SdnValue.String(name)
+        case None: SdnValue.Null
+    val polarity = match domain.reset_polarity:
+        case VhdlResetPolarity.ActiveLow: "active_low"
+        case VhdlResetPolarity.ActiveHigh: "active_high"
+    val synchrony = match domain.reset_synchrony:
+        case VhdlResetSynchrony.Async: "async"
+        case VhdlResetSynchrony.Sync: "sync"
+        case VhdlResetSynchrony.None_: "none"
+    SdnValue.Array([SdnValue.String(domain.name), SdnValue.String(domain.clock_signal),
+        reset, SdnValue.String(polarity), SdnValue.String(synchrony)])
+
+fn portable_mir_vhdl_domain_decode_v1(value: SdnValue) -> Result<VhdlClockDomain, text>:
+    val fields = portable_mir_fields_v1(value, 5, "VHDL clock domain")?
+    val reset: text? = match fields[2]:
+        case SdnValue.Null: None
+        case _: Some(portable_mir_text_v1(fields[2])?)
+    val polarity_tag = portable_mir_text_v1(fields[3])?
+    val polarity = match polarity_tag:
+        case "active_low": VhdlResetPolarity.ActiveLow
+        case "active_high": VhdlResetPolarity.ActiveHigh
+        case _: return Err("unknown portable MIR VHDL reset polarity")
+    val synchrony_tag = portable_mir_text_v1(fields[4])?
+    val synchrony = match synchrony_tag:
+        case "async": VhdlResetSynchrony.Async
+        case "sync": VhdlResetSynchrony.Sync
+        case "none": VhdlResetSynchrony.None_
+        case _: return Err("unknown portable MIR VHDL reset synchrony")
+    Ok(VhdlClockDomain(name: portable_mir_text_v1(fields[0])?,
+        clock_signal: portable_mir_text_v1(fields[1])?, reset_signal: reset,
+        reset_polarity: polarity, reset_synchrony: synchrony))
+
+pub fn portable_mir_vhdl_process_encode_v1(kind: VhdlProcessKind) -> SdnValue:
+    match kind:
+        case VhdlProcessKind.Combinational(sensitivity):
+            SdnValue.Array([SdnValue.String("combinational"), portable_mir_texts_encode_v1(sensitivity)])
+        case VhdlProcessKind.Clocked(domain):
+            SdnValue.Array([SdnValue.String("clocked"), portable_mir_vhdl_domain_encode_v1(domain)])
+        case VhdlProcessKind.AsyncReset(domain):
+            SdnValue.Array([SdnValue.String("async_reset"), portable_mir_vhdl_domain_encode_v1(domain)])
+
+pub fn portable_mir_vhdl_process_decode_v1(value: SdnValue) -> Result<VhdlProcessKind, text>:
+    val fields = portable_mir_fields_v1(value, 2, "VHDL process")?
+    val tag = portable_mir_text_v1(fields[0])?
+    match tag:
+        case "combinational": Ok(VhdlProcessKind.Combinational(portable_mir_texts_decode_v1(fields[1])?))
+        case "clocked": Ok(VhdlProcessKind.Clocked(portable_mir_vhdl_domain_decode_v1(fields[1])?))
+        case "async_reset": Ok(VhdlProcessKind.AsyncReset(portable_mir_vhdl_domain_decode_v1(fields[1])?))
+        case _: Err("unknown portable MIR VHDL process")

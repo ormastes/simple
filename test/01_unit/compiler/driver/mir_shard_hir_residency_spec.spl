@@ -16,6 +16,7 @@
 #   4. the held set: after the claim loop a worker holds full bodies for
 #      exactly {entry} + claimed and interface-only HIR for every other module.
 use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
@@ -160,33 +161,33 @@ fn lower_consumer_text(consumer: HirModule, provider: HirModule) -> text:
 
 describe "MIR shard HIR residency arming predicate":
     it "arms only a spawned MIR shard worker that opted in":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false)).to_equal("")
-        expect(mir_shard_hir_residency_refusal_v1("1", "1/2", "", "", "0", "", false, false, false, true, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "1/2", "", "", "0", "", false, false, false, true, false, false)).to_equal("")
 
     it "refuses without the opt-in flag (default off)":
-        expect(mir_shard_hir_residency_refusal_v1("", "0/2", "", "", "", "", false, false, false, true, false)).to_equal("flag-off")
-        expect(mir_shard_hir_residency_refusal_v1("0", "0/2", "", "", "", "", false, false, false, true, false)).to_equal("flag-off")
+        expect(mir_shard_hir_residency_refusal_v1("", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("flag-off")
+        expect(mir_shard_hir_residency_refusal_v1("0", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("flag-off")
 
     it "refuses outside a MIR shard worker":
-        expect(mir_shard_hir_residency_refusal_v1("1", "", "", "", "", "", false, false, false, true, false)).to_equal("not-mir-shard-worker")
+        expect(mir_shard_hir_residency_refusal_v1("1", "", "", "", "", "", false, false, false, true, false, false)).to_equal("not-mir-shard-worker")
 
     it "refuses the link child, the export writer and the fork root":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "/tmp/ledger", "", "", "", false, false, false, true, false)).to_equal("link-worker")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "/tmp/export", "", "", false, false, false, true, false)).to_equal("export-writer")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "3", "", false, false, false, true, false)).to_equal("fork-workers")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "auto", "", false, false, false, true, false)).to_equal("fork-workers")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "/tmp/ledger", "", "", "", false, false, false, true, false, false)).to_equal("link-worker")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "/tmp/export", "", "", false, false, false, true, false, false)).to_equal("export-writer")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "3", "", false, false, false, true, false, false)).to_equal("fork-workers")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "auto", "", false, false, false, true, false, false)).to_equal("fork-workers")
 
     it "refuses a per-file unit child and a module-scoped child":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "/tmp/hir-queue", false, false, false, true, false)).to_equal("file-worker-unit")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", true, false, false, true, false)).to_equal("module-scoped-unit")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "/tmp/hir-queue", false, false, false, true, false, false)).to_equal("file-worker-unit")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", true, false, false, true, false, false)).to_equal("module-scoped-unit")
 
     it "refuses the bootstrap flat-row store only when its rows would be lowered":
         # SIMPLE_BOOTSTRAP=1 && STAGE4!=1 adopts _bootstrap_hir_store rows at load; a
         # claim reload does not refresh them, and ENTRY_CLOSURE=1 lowers from them.
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, true, true, false)).to_equal("bootstrap-flat-rows")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, true, true, false, false)).to_equal("bootstrap-flat-rows")
         # rows adopted but never lowered (managed stages set ENTRY_CLOSURE=0): armed
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, false, true, false)).to_equal("")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, false, true, true, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, false, true, false, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, false, true, true, false, false)).to_equal("")
 
 describe "per-file unit HIR residency selection":
     it "resolves unit flag over shared shard flag and refuses unsafe contexts":
@@ -243,7 +244,7 @@ describe "interface-only HIR projection":
     it "keeps every function key, name and signature and empties only ordinary bodies":
         val fixture = residency_fixture()
         val full = fixture.records
-        val (projected, stripped) = hir_module_interface_only_v1(full)
+        val (projected, stripped) = hir_module_interface_only_v1(full, false)
         expect(projected.name).to_equal(full.name)
         expect(projected.path).to_equal(full.path)
         expect(projected.functions.len()).to_equal(full.functions.len())
@@ -265,7 +266,7 @@ describe "interface-only HIR projection":
 
     it "empties ordinary bodies but keeps generic templates and externs whole":
         val fixture = residency_fixture()
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(body_is_empty(function_named(fixture.records, "make"))).to_equal(false)
         expect(body_is_empty(function_named(projected, "make"))).to_equal(true)
         expect(body_is_empty(function_named(projected, "scale"))).to_equal(true)
@@ -280,7 +281,7 @@ describe "interface-only HIR projection":
         expect(get_full.type_params.len()).to_equal(0)
         expect(body_is_empty(get_full)).to_equal(false)
         expect(hir_function_keeps_body_v1(get_full)).to_equal(true)
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(body_is_empty(function_ending(projected, "get"))).to_equal(false)
         # ordinary impl methods and closure-bearing bodies are still dropped
         expect(body_is_empty(function_ending(projected, "area"))).to_equal(true)
@@ -289,7 +290,7 @@ describe "interface-only HIR projection":
     it "keeps parameter defaults, constants, structs, traits with default bodies and the symbol table":
         val fixture = residency_fixture()
         val full = fixture.records
-        val (projected, _stripped) = hir_module_interface_only_v1(full)
+        val (projected, _stripped) = hir_module_interface_only_v1(full, false)
         val make_after = function_named(projected, "make")
         expect(make_after.params[1].has_default).to_equal(true)
         expect(projected.constants.len()).to_equal(full.constants.len())
@@ -313,8 +314,8 @@ describe "interface-only HIR projection":
 
     it "is idempotent: projecting a projection strips nothing":
         val fixture = residency_fixture()
-        val (once, first) = hir_module_interface_only_v1(fixture.records)
-        val (_twice, second) = hir_module_interface_only_v1(once)
+        val (once, first) = hir_module_interface_only_v1(fixture.records, false)
+        val (_twice, second) = hir_module_interface_only_v1(once, false)
         expect(first > 0).to_equal(true)
         expect(second).to_equal(0)
 
@@ -322,7 +323,7 @@ describe "value semantics: consumer MIR is identical with a full or interface-on
     it "lowers the consumer to byte-identical MIR text":
         val fixture = residency_fixture()
         val full_text = lower_consumer_text(fixture.consumer, fixture.records)
-        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(stripped > 0).to_equal(true)
         val interface_text = lower_consumer_text(fixture.consumer, interface_records)
         expect(full_text != "").to_equal(true)
@@ -339,7 +340,7 @@ describe "cross-module struct prescan reads declarations only":
     it "registers identical struct facts from a full and an interface-only provider":
         val fixture = residency_fixture()
         val full_facts = prescan_struct_facts(fixture.consumer, fixture.records)
-        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(stripped > 0).to_equal(true)
         val interface_facts = prescan_struct_facts(fixture.consumer, interface_records)
         expect(full_facts.contains("Point")).to_equal(true)
@@ -354,7 +355,7 @@ describe "cross-module struct prescan reads declarations only":
         full_lowering.prescan_module_struct_names(full_mods, "consumer")
         full_lowering.prescan_module_struct_names(full_mods, "records")
         val _full_mir = full_lowering.lower_module(fixture.consumer, [fixture.consumer, fixture.records])
-        val (interface_records, _stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, _stripped) = hir_module_interface_only_v1(fixture.records, false)
         var iface_lowering = MirLowering.new(fixture.consumer.symbols)
         var iface_mods: Dict<text, HirModule> = {}
         iface_mods["consumer"] = fixture.consumer
@@ -378,7 +379,7 @@ describe "claim-time body reload":
         val key = sha256_text("hir-residency-reload-records")
         val binding = hir_cache_parser_binding_v1(key, "app.probe.records", "app/probe/records.spl", sha256_text(RES_RECORDS_SOURCE))
         expect(hir_cache_store(key, fixture.records, ["records: unused import"], "bodyful:" + binding)).to_equal(true)
-        val iface_only = hir_cache_load_parsed_v1(key, binding, "app/probe/records.spl", "", true)
+        val iface_only = hir_cache_load_parsed_v1(key, binding, "app/probe/records.spl", "", true, false)
         expect(iface_only.is_some()).to_equal(true)
         expect(body_is_empty(function_named(iface_only.unwrap(), "make"))).to_equal(true)
         # the first (interface-only) load replays the entry's warnings, as the HIR stage drains them
@@ -436,3 +437,17 @@ describe "held module set after the claim loop":
         expect(mir_shard_hir_residency_arm_v1("not-mir-shard-worker")).to_equal(false)
         expect(mir_shard_hir_residency_armed_v1()).to_equal(false)
         mir_shard_hir_residency_reset_v1()
+
+    it "gates bootstrap_flat_rows and skips flat store copy outside whole-program mode while clamping mir shard count":
+        val lowering_src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val helpers_src = file_read("src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl")
+        val build_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_build.spl")
+        val cli_src = file_read("src/app/cli/native_build_main.spl")
+
+        expect(lowering_src).to_contain("env_get(\"SIMPLE_BOOTSTRAP\") == \"1\" and env_get(\"SIMPLE_BOOTSTRAP_STAGE4\") != \"1\" and (env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") == \"1\"")
+        expect(helpers_src).to_contain("(_sffi_env_get(\"SIMPLE_MIR_SHARD\") ?? \"\") != \"\" or")
+        expect(helpers_src).to_contain("(_sffi_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
+        expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_MIR_SHARD\") ?? \"\") != \"\" or")
+        expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
+        expect(cli_src).to_contain("val closure = native_build_closure_selected_count_v1()")
+        expect(cli_src).to_contain("if closure > 0 and raw > closure: closure else: raw")

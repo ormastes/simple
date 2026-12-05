@@ -1,0 +1,627 @@
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, DomNodeRoute, be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_text_content, be_dom_get_attr, be_dom_has_attr, be_dom_find_by_tag
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_hit_test_target_at_time
+}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{
+    web_multi_script_run_and_render_html
+}
+use std.common.image.png_encode.{encode_argb_to_png_rgb}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.io_runtime.{file_read_bytes, file_write_bytes, file_exists, dir_create_all, time_now_unix_micros, env_get}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+
+fn _psbd_esc_json(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", "\\t")
+
+fn _psbd_write_text(path: text, content: text) -> bool:
+    file_write_bytes(path, text_to_bytes(content))
+
+fn _psbd_read_text(path: text) -> text:
+    val bs = file_read_bytes(path)
+    bytes_to_text(bs)
+
+fn _json_str_array(items: [text]) -> text:
+    var parts: [text] = []
+    for it in items:
+        parts.push("\"" + _psbd_esc_json(it) + "\"")
+    "[" + parts.join(",") + "]"
+
+fn _json_int_array(items: [i32]) -> text:
+    var parts: [text] = []
+    for it in items:
+        parts.push(it.to_text())
+    "[" + parts.join(",") + "]"
+
+fn _json_find_key_start(json: text, key: text) -> i64:
+    val needle = "\"" + key + "\""
+    var i: i64 = 0
+    var in_str = false
+    var escaped = false
+    while i + needle.byte_len() < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if escaped:
+            escaped = false
+            i = i + 1
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            if json.substring(i, i + needle.byte_len()) == needle:
+                var j = i + needle.byte_len()
+                while j < json.byte_len():
+                    val c2 = json.substring(j, j + 1)
+                    if c2 == " " or c2 == "\n" or c2 == "\r" or c2 == "\t":
+                        j = j + 1
+                        continue
+                    if c2 == ":":
+                        j = j + 1
+                        while j < json.byte_len():
+                            val c3 = json.substring(j, j + 1)
+                            if c3 == " " or c3 == "\n" or c3 == "\r" or c3 == "\t":
+                                j = j + 1
+                                continue
+                            return j
+                        return -1
+                    break
+            in_str = true
+        i = i + 1
+    -1
+
+fn _json_get_str(json: text, key: text) -> text:
+    val start = _json_find_key_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return ""
+    if json.substring(start, start + 1) != "\"":
+        return ""
+    var i = start + 1
+    var out = ""
+    while i < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if ch == "\\":
+            if i + 1 >= json.byte_len():
+                break
+            val nxt = json.substring(i + 1, i + 2)
+            if nxt == "n":
+                out = out + "\n"
+            elif nxt == "r":
+                out = out + "\r"
+            elif nxt == "t":
+                out = out + "\t"
+            elif nxt == "\"":
+                out = out + "\""
+            elif nxt == "\\":
+                out = out + "\\"
+            elif nxt == "/":
+                out = out + "/"
+            else:
+                out = out + nxt
+            i = i + 2
+            continue
+        if ch == "\"":
+            return out
+        out = out + ch
+        i = i + 1
+    out
+
+fn _json_get_raw(json: text, key: text) -> text:
+    val start = _json_find_key_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return ""
+    var i = start
+    while i < json.byte_len():
+        val ch = json.substring(i, i + 1)
+        if ch == "," or ch == "}" or ch == "]" or ch == " " or ch == "\n" or ch == "\r" or ch == "\t":
+            break
+        i = i + 1
+    json.substring(start, i)
+
+fn _json_get_int(json: text, key: text, fallback: i64) -> i64:
+    val raw = _json_get_raw(json, key)
+    if raw == "":
+        return fallback
+    val parsed = raw.parse_i64()
+    parsed ?? fallback
+
+fn _json_get_float(json: text, key: text, fallback: f64) -> f64:
+    val raw = _json_get_raw(json, key)
+    if raw == "":
+        return fallback
+    val parsed = raw.parse_f64()
+    parsed ?? fallback
+
+fn _is_layout_element_tag(tag: text) -> bool:
+    (
+        tag != "#text" and tag != "#comment" and tag != "#document" and
+        tag != "#root" and tag != "style" and tag != "script" and
+        tag != "title" and tag != "head" and tag != "meta" and
+        tag != "link" and tag != "base" and not tag.starts_with("::")
+    )
+
+fn _split_hit_ordinals(key: text) -> [i64]:
+    var out: [i64] = []
+    if not key.starts_with("path:"):
+        return out
+    val tail = key.substring(5)
+    if tail == "":
+        return out
+    for part in tail.split("/"):
+        if part != "":
+            out.push(part.parse_i64() ?? -1)
+    out
+
+fn _nth_layout_child(node: BeDomNode, ordinal: i64) -> BeDomNode?:
+    if ordinal < 0:
+        return None
+    var cur: i64 = 0
+    for c in node.children:
+        if _is_layout_element_tag(c.tag_name):
+            if cur == ordinal:
+                return Some(c)
+            cur = cur + 1
+    None
+
+fn _find_dom_hit_chain(dom: BeDomNode, html: text, w: i32, h: i32, x: i32, y: i32) -> [BeDomNode]:
+    var chain: [BeDomNode] = []
+    val bodies = be_dom_find_by_tag(dom, "body")
+    if bodies.len() == 0:
+        return chain
+    var cur = bodies[0]
+    chain.push(cur)
+    val key = simple_web_layout_hit_test_target_at_time(html, w, h, x, y, -1)
+    if key == "":
+        return chain
+    val ords = _split_hit_ordinals(key)
+    for ord in ords:
+        match _nth_layout_child(cur, ord):
+            Some(nxt):
+                chain.push(nxt)
+                cur = nxt
+            None:
+                break
+    chain
+
+fn _select_options_json(node: BeDomNode) -> text:
+    var items: [text] = []
+    var idx: i64 = 0
+    for c in node.children:
+        if c.tag_name == "option":
+            val v = if be_dom_has_attr(c, "value"): be_dom_get_attr(c, "value") else: be_dom_get_text_content(c)
+            val lbl = be_dom_get_text_content(c)
+            val sel = if be_dom_has_attr(c, "selected"): "true" else: "false"
+            items.push("{{\"index\":" + idx.to_text() + ",\"value\":\"" + _psbd_esc_json(v) + "\",\"label\":\"" + _psbd_esc_json(lbl) + "\",\"selected\":" + sel + "}}")
+            idx = idx + 1
+    "[" + items.join(",") + "]"
+
+fn _route_for_node(session: BrowserSession, node: BeDomNode) -> DomNodeRoute:
+    DomNodeRoute(generation: session.document_generation(), node_id: node.node_id)
+
+fn _pick_scrollable_node(session: BrowserSession, chain: [BeDomNode]) -> BeDomNode?:
+    var i = chain.len() - 1
+    while i >= 0:
+        val n = chain[i]
+        val nid = be_dom_get_attr(n, "id")
+        if nid != "":
+            for sid in session.element_scroll_ids:
+                if sid == nid:
+                    return Some(n)
+            if nid.contains("scroll") or be_dom_has_attr(n, "data-scroll-height"):
+                return Some(n)
+        val st = be_dom_get_attr(n, "style")
+        if st.contains("overflow"):
+            return Some(n)
+        i = i - 1
+    None
+
+fn _pick_drag_or_click_node(chain: [BeDomNode]) -> BeDomNode?:
+    if chain.len() == 0:
+        return None
+    # Prefer deepest element with id or form/link tag
+    var i = chain.len() - 1
+    while i >= 0:
+        val n = chain[i]
+        if n.tag_name == "select" or n.tag_name == "button" or n.tag_name == "input" or n.tag_name == "a":
+            return Some(n)
+        i = i - 1
+    i = chain.len() - 1
+    while i >= 0:
+        val n = chain[i]
+        if be_dom_get_attr(n, "id") != "":
+            return Some(n)
+        i = i - 1
+    Some(chain[chain.len() - 1])
+
+fn _find_select_ancestor(chain: [BeDomNode]) -> BeDomNode?:
+    var i = chain.len() - 1
+    while i >= 0:
+        if chain[i].tag_name == "select":
+            return Some(chain[i])
+        i = i - 1
+    None
+
+fn _build_response_json(
+    seq: i64, ok: bool, cmd: text, exec_ms: i64, render_ms: i64, w: i32, h: i32,
+    hit_tag: text, hit_id: text,
+    select_id: text, select_opts_json: text,
+    session: BrowserSession, mutated_html: text, extra_err: text
+) -> text:
+    val logs = session.console_logs()
+    var warns: [text] = []
+    for witem in session.warnings:
+        if not witem.starts_with("browser native globals:"):
+            warns.push(witem)
+    if extra_err != "":
+        warns.push(extra_err)
+    (
+        "{{\n" +
+        "  \"seq\": " + seq.to_text() + ",\n" +
+        "  \"ok\": " + (if ok: "true" else: "false") + ",\n" +
+        "  \"cmd\": \"" + _psbd_esc_json(cmd) + "\",\n" +
+        "  \"exec_ms\": " + exec_ms.to_text() + ",\n" +
+        "  \"render_ms\": " + render_ms.to_text() + ",\n" +
+        "  \"width\": " + w.to_text() + ",\n" +
+        "  \"height\": " + h.to_text() + ",\n" +
+        "  \"hit_tag\": \"" + _psbd_esc_json(hit_tag) + "\",\n" +
+        "  \"hit_id\": \"" + _psbd_esc_json(hit_id) + "\",\n" +
+        "  \"select_id\": \"" + _psbd_esc_json(select_id) + "\",\n" +
+        "  \"select_options\": " + select_opts_json + ",\n" +
+        "  \"scroll_ids\": " + _json_str_array(session.element_scroll_ids) + ",\n" +
+        "  \"scroll_tops\": " + _json_int_array(session.element_scroll_tops) + ",\n" +
+        "  \"logs\": " + _json_str_array(logs) + ",\n" +
+        "  \"agent_receipts\": " + _json_str_array(session.agent_receipts) + ",\n" +
+        "  \"errors\": " + _json_str_array(warns) + ",\n" +
+        "  \"mutated_html\": \"" + _psbd_esc_json(mutated_html) + "\"\n" +
+        "}\n"
+    )
+
+fn _initial_interactive_html() -> text:
+    """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 480px; height: 320px; overflow: hidden;
+  background: #0b1120; color: #f1f5f9;
+  font-family: Helvetica, Arial, sans-serif;
+}
+.page { position: relative; width: 480px; height: 320px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.hdr { display: flex; justify-content: space-between; align-items: center; background: #162033; border: 1px solid #334155; border-radius: 7px; padding: 6px 10px; }
+.hdr-title { font-size: 12px; font-weight: bold; color: #f8fafc; }
+.badges { display: flex; gap: 6px; }
+.pill { padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: bold; }
+.pill-js { background: #065f46; border: 1px solid #10b981; color: #ecfdf5; }
+.pill-ss { background: #1e3a8a; border: 1px solid #60a5fa; color: #dbeafe; }
+.grid { display: flex; gap: 8px; flex: 1; min-height: 0; }
+.col { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+.card { background: #162033; border: 1px solid #334155; border-radius: 7px; padding: 8px; }
+.lbl { font-size: 10px; color: #94a3b8; margin-bottom: 5px; }
+.btn { display: inline-block; padding: 6px 12px; background: #2563eb; border: 1px solid #60a5fa; border-radius: 6px; color: #ffffff; font-size: 11px; font-weight: bold; }
+select { width: 100%; padding: 5px 7px; background: #0f172a; color: #f8fafc; border: 1px solid #38bdf8; border-radius: 5px; font-size: 11px; }
+.status { margin-top: 5px; padding: 4px 7px; background: #0f172a; border: 1px solid #334155; border-radius: 4px; font-size: 10px; color: #7dd3fc; }
+.scrollbox { height: 82px; overflow: hidden; border: 1px solid #38bdf8; border-radius: 5px; background: #0f172a; padding: 5px; }
+.srow { height: 22px; line-height: 22px; padding: 0 7px; margin-bottom: 4px; background: #1e3a8a; border-radius: 4px; font-size: 10px; color: #e2e8f0; }
+.srow.alt { background: #065f46; }
+.win { position: fixed; left: 244px; top: 196px; width: 224px; height: 110px; background: #1e293b; border: 2px solid #38bdf8; border-radius: 7px; z-index: 20; overflow: hidden; }
+.win-bar { position: relative; z-index: 21; padding: 5px 9px; background: #1d4ed8; color: #ffffff; font-size: 11px; font-weight: bold; }
+.win-body { position: relative; z-index: 21; padding: 7px 9px; font-size: 10px; color: #cbd5e1; line-height: 1.4; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="hdr">
+    <div class="hdr-title">Pure-Simple Browser (JS + SimpleScript)</div>
+    <div class="badges">
+      <span id="js-pill" class="pill pill-js">JS: ON</span>
+      <span id="ss-pill" class="pill pill-ss">SS: Sync</span>
+    </div>
+  </div>
+  <div class="grid">
+    <div class="col">
+      <div class="card">
+        <div class="lbl">1. Click Button</div>
+        <button id="action-btn" class="btn">Click Action (0)</button>
+        <div id="btn-status" class="status">click: 0 | ready</div>
+      </div>
+      <div id="drop-card" class="card">
+        <div class="lbl">2. Select Dropdown</div>
+        <select id="mode-select">
+          <option value="slate" selected>Slate Blue</option>
+          <option value="emerald">Emerald Green</option>
+          <option value="amber">Amber Gold</option>
+        </select>
+        <div id="drop-status" class="status">selected: slate</div>
+      </div>
+    </div>
+    <div class="col">
+      <div class="card">
+        <div class="lbl">3. Wheel Scroll Container</div>
+        <div id="scroll-box" class="scrollbox" data-scroll-height="190" data-client-height="82">
+          <div class="srow">Row 1 — Header Item</div>
+          <div class="srow">Row 2 — Active DOM Node</div>
+          <div class="srow">Row 3 — Scrollable Item</div>
+          <div class="srow alt">Row 4 — Scrolled Region</div>
+          <div class="srow alt">Row 5 — Wheel Target</div>
+          <div class="srow alt">Row 6 — Clamped Bottom</div>
+        </div>
+        <div id="scroll-status" class="status">scrollTop: 0px</div>
+      </div>
+    </div>
+  </div>
+  <div id="float-win" class="win" style="left:244px;top:196px;">
+    <div id="float-bar" class="win-bar">4. Drag Window Titlebar</div>
+    <div class="win-body">
+      <div id="win-pos">pos: (244, 196)</div>
+      <div id="math-line" style="margin-top:4px;color:#5eead4;">2.6 * 4 = ...</div>
+    </div>
+  </div>
+</div>
+<script>
+var clicks = 0;
+document.getElementById('math-line').textContent = 'Math: 2.6*4=' + (2.6 * 4) + ' | clamp=' + Math.clamp(150, 0, 100);
+var btn = document.getElementById('action-btn');
+btn.addEventListener('click', function(ev) {
+  clicks = clicks + 1;
+  btn.textContent = 'Clicked (' + clicks + ')';
+  btn.style.backgroundColor = '#10b981';
+  document.getElementById('btn-status').textContent = 'click:' + clicks + ' at (' + ev.clientX + ',' + ev.clientY + ')';
+  console.log('click:' + clicks);
+});
+var sel = document.getElementById('mode-select');
+var dropCard = document.getElementById('drop-card');
+sel.addEventListener('change', function(ev) {
+  var v = sel.value;
+  document.getElementById('drop-status').textContent = 'selected: ' + v;
+  if (v === 'emerald') { dropCard.style.backgroundColor = '#064e3b'; dropCard.style.borderColor = '#34d399'; }
+  else if (v === 'amber') { dropCard.style.backgroundColor = '#78350f'; dropCard.style.borderColor = '#fbbf24'; }
+  else { dropCard.style.backgroundColor = '#162033'; dropCard.style.borderColor = '#334155'; }
+  console.log('change:' + v);
+});
+var sc = document.getElementById('scroll-box');
+sc.addEventListener('wheel', function(ev) {
+  ev.preventDefault();
+  var dy = ev.deltaY || 48;
+  var nxt = Math.clamp((sc.scrollTop || 0) + dy, 0, 108);
+  sc.scrollTop = nxt;
+  document.getElementById('scroll-status').textContent = 'scrollTop: ' + nxt + 'px';
+  console.log('wheel:' + nxt);
+});
+var fw = document.getElementById('float-win');
+var bar = document.getElementById('float-bar');
+var dragging = false; var ox = 0; var oy = 0; var bx = 244; var by = 196;
+function _startDrag(ev) {
+  dragging = true; ox = ev.clientX; oy = ev.clientY;
+  bar.style.backgroundColor = '#0284c7';
+  console.log('down:' + ox + ',' + oy);
+}
+bar.addEventListener('mousedown', _startDrag);
+fw.addEventListener('mousedown', function(ev) { if (!dragging) { _startDrag(ev); } });
+document.addEventListener('mousemove', function(ev) {
+  if (dragging) {
+    var nx = Math.clamp(bx + (ev.clientX - ox), 10, 248);
+    var ny = Math.clamp(by + (ev.clientY - oy), 44, 200);
+    fw.style.left = nx + 'px';
+    fw.style.top = ny + 'px';
+    document.getElementById('win-pos').textContent = 'pos: (' + nx + ', ' + ny + ')';
+  }
+});
+window.addEventListener('mouseup', function(ev) {
+  if (dragging) {
+    bx = Math.clamp(bx + (ev.clientX - ox), 10, 248);
+    by = Math.clamp(by + (ev.clientY - oy), 44, 200);
+    dragging = false;
+    bar.style.backgroundColor = '#1d4ed8';
+    console.log('up:' + bx + ',' + by);
+  }
+});
+</script>
+<script type="text/simple">
+val ss = document.getElementById("ss-pill")
+ss.textContent = "JS + SimpleScript"
+</script>
+</body>
+</html>"""
+
+fn main() -> i64:
+    val env_cap = env_get("SIMPLE_BROWSER_CAPTURES_DIR")
+    val base = if env_cap != "": env_cap else: "."
+    val env_ipc = env_get("SIMPLE_BROWSER_IPC_DIR")
+    val ipc_dir = if env_ipc != "": env_ipc else: "{base}/ipc_browser"
+    val _ = dir_create_all(ipc_dir)
+    val req_path = "{ipc_dir}/req.json"
+    val resp_path = "{ipc_dir}/resp.json"
+    val frame_path = "{ipc_dir}/frame.png"
+    val ready_path = "{ipc_dir}/ready.json"
+
+    var session = BrowserSession.new()
+    var vp_w: i32 = 480
+    var vp_h: i32 = 320
+    var current_url = "pure://interactive-playground"
+    var current_source = _initial_interactive_html()
+    var last_seq: i64 = 0
+
+    if file_exists(req_path):
+        val existing = _psbd_read_text(req_path)
+        val eseq = _json_get_int(existing, "seq", 0)
+        if eseq > 0:
+            last_seq = eseq
+
+    val t_boot0 = time_now_unix_micros()
+    val _ = session.open_html(current_url, current_source)
+    val boot_res = session.render_to_pixels(vp_w, vp_h)
+    val boot_png = encode_argb_to_png_rgb(boot_res.pixel_data, vp_w, vp_h)
+    val _ = file_write_bytes(frame_path, boot_png)
+    val _ = file_write_bytes("{base}/live_js_output.png", boot_png)
+    val boot_ms = (time_now_unix_micros() - t_boot0) / 1000
+    val boot_html = session.render_html_document()
+    val _ = _psbd_write_text(resp_path, _build_response_json(0, true, "boot", boot_ms, boot_ms, vp_w, vp_h, "body", "", "", "[]", session, boot_html, ""))
+    val _ = _psbd_write_text(ready_path, "{{\"ready\":true,\"boot_ms\":" + boot_ms.to_text() + "}}\n")
+    print "[pure-simple-daemon] ready boot_ms={boot_ms} px={boot_res.pixel_data.len()}"
+
+    while true:
+        if file_exists(req_path):
+            val raw = _psbd_read_text(req_path)
+            val seq = _json_get_int(raw, "seq", 0)
+            if seq > last_seq:
+                last_seq = seq
+                val cmd = _json_get_str(raw, "cmd")
+                if cmd == "quit":
+                    break
+                val t0 = time_now_unix_micros()
+                var ok = true
+                var err_msg = ""
+                var hit_tag = ""
+                var hit_id = ""
+                var sel_id = ""
+                var sel_opts = "[]"
+                val req_w = _json_get_int(raw, "w", vp_w.to_i64()).to_i32()
+                val req_h = _json_get_int(raw, "h", vp_h.to_i64()).to_i32()
+                if req_w >= 160 and req_w <= 1280 and req_h >= 120 and req_h <= 960:
+                    vp_w = req_w
+                    vp_h = req_h
+
+                if cmd == "load_html":
+                    val next_url = _json_get_str(raw, "url")
+                    val html_file = _json_get_str(raw, "html_file")
+                    val next_html = if html_file != "" and file_exists("{ipc_dir}/{html_file}"):
+                        _psbd_read_text("{ipc_dir}/{html_file}")
+                    else:
+                        _json_get_str(raw, "html")
+                    if next_url != "":
+                        current_url = next_url
+                    if next_html != "":
+                        current_source = next_html
+                    session = BrowserSession.new()
+                    match session.open_html(current_url, current_source):
+                        Ok(_): pass_dn
+                        Err(e):
+                            ok = false
+                            err_msg = e
+                elif cmd == "click":
+                    val x = _json_get_int(raw, "x", 0).to_i32()
+                    val y = _json_get_int(raw, "y", 0).to_i32()
+                    val doc_html = session.render_html_document()
+                    val chain = _find_dom_hit_chain(session.current_dom, doc_html, vp_w, vp_h, x, y)
+                    match _pick_drag_or_click_node(chain):
+                        Some(target):
+                            hit_tag = target.tag_name
+                            hit_id = be_dom_get_attr(target, "id")
+                            val route = _route_for_node(session, target)
+                            val _ = session.dispatch_dom_primary_pointer_down_at(route, x, y, x, y)
+                            val _ = session.dispatch_dom_primary_pointer_up_at(route, x, y, x, y, false, true)
+                            match _find_select_ancestor(chain):
+                                Some(sel_node):
+                                    sel_id = be_dom_get_attr(sel_node, "id")
+                                    sel_opts = _select_options_json(sel_node)
+                                None:
+                                    pass_dn
+                        None:
+                            ok = false
+                            err_msg = "no hit target"
+                elif cmd == "drag":
+                    val x0 = _json_get_int(raw, "x", 0).to_i32()
+                    val y0 = _json_get_int(raw, "y", 0).to_i32()
+                    val x1 = _json_get_int(raw, "x2", x0.to_i64()).to_i32()
+                    val y1 = _json_get_int(raw, "y2", y0.to_i64()).to_i32()
+                    val doc_html = session.render_html_document()
+                    val chain = _find_dom_hit_chain(session.current_dom, doc_html, vp_w, vp_h, x0, y0)
+                    match _pick_drag_or_click_node(chain):
+                        Some(target):
+                            hit_tag = target.tag_name
+                            hit_id = be_dom_get_attr(target, "id")
+                            val route = _route_for_node(session, target)
+                            val _ = session.dispatch_dom_primary_pointer_down_at(route, x0, y0, x0, y0)
+                            val _ = session.dispatch_dom_pointer_move_at(route, x1, y1, x1, y1, 1)
+                            val _ = session.dispatch_dom_primary_pointer_up_at(route, x1, y1, x1, y1, false, false)
+                        None:
+                            ok = false
+                            err_msg = "no drag target"
+                elif cmd == "select_value":
+                    val sid = _json_get_str(raw, "id")
+                    val sval = _json_get_str(raw, "value")
+                    val sidx = _json_get_int(raw, "index", -1)
+                    if sid != "":
+                        match be_dom_find_by_id(session.current_dom, sid):
+                            Some(sel_node):
+                                hit_tag = sel_node.tag_name
+                                hit_id = sid
+                                val route = _route_for_node(session, sel_node)
+                                if sval != "":
+                                    val _ = session.set_dom_select_value_route(route, sval)
+                                elif sidx >= 0:
+                                    val _ = session.dispatch_dom_select_index(route, sidx)
+                            None:
+                                ok = false
+                                err_msg = "select not found: " + sid
+                    else:
+                        ok = false
+                        err_msg = "missing select id"
+                elif cmd == "wheel":
+                    val x = _json_get_int(raw, "x", 280).to_i32()
+                    val y = _json_get_int(raw, "y", 190).to_i32()
+                    val dx = _json_get_float(raw, "dx", 0.0)
+                    val dy = _json_get_float(raw, "dy", 60.0)
+                    val doc_html = session.render_html_document()
+                    val chain = _find_dom_hit_chain(session.current_dom, doc_html, vp_w, vp_h, x, y)
+                    val scroll_node = _pick_scrollable_node(session, chain)
+                    match scroll_node:
+                        Some(sn):
+                            hit_tag = sn.tag_name
+                            hit_id = be_dom_get_attr(sn, "id")
+                            val route = _route_for_node(session, sn)
+                            val prev_len = session.element_scroll_tops.len()
+                            val prev_top: i32 = if prev_len > 0: session.element_scroll_tops[0] else: 0
+                            val _ = session.dispatch_dom_wheel_event_at(route, x, y, 10, 10, dx, dy)
+                            val after_top: i32 = if session.element_scroll_tops.len() > 0: session.element_scroll_tops[0] else: 0
+                            if after_top == prev_top and be_dom_has_attr(sn, "data-scroll-height"):
+                                val _ = session.dispatch_dom_wheel_at(route, x, y, dx.to_i32(), dy.to_i32())
+                        None:
+                            ok = false
+                            err_msg = "no scrollable node at cursor"
+                elif cmd == "eval_js":
+                    val code = _json_get_str(raw, "code")
+                    if code != "":
+                        match session.eval_script(code):
+                            Ok(_): pass_dn
+                            Err(e):
+                                ok = false
+                                err_msg = e
+                elif cmd == "eval_ss":
+                    val code = _json_get_str(raw, "code")
+                    if code != "":
+                        session._execute_simple_script(code, None)
+                elif cmd == "eval_agent":
+                    val code = _json_get_str(raw, "code")
+                    if code != "":
+                        match session.eval_agent_script(code):
+                            Ok(_): pass_dn
+                            Err(e):
+                                ok = false
+                                err_msg = e
+
+                val exec_ms = (time_now_unix_micros() - t0) / 1000
+                val t_render0 = time_now_unix_micros()
+                val res = session.render_to_pixels(vp_w, vp_h)
+                val png = encode_argb_to_png_rgb(res.pixel_data, vp_w, vp_h)
+                val _ = file_write_bytes(frame_path, png)
+                val _ = file_write_bytes("{base}/live_js_output.png", png)
+                val render_ms = (time_now_unix_micros() - t_render0) / 1000
+                val mutated = session.render_html_document()
+                val resp_json = _build_response_json(
+                    seq, ok, cmd, exec_ms, render_ms, vp_w, vp_h, hit_tag, hit_id,
+                    sel_id, sel_opts, session, mutated, err_msg
+                )
+                val _ = _psbd_write_text(resp_path, resp_json)
+        thread_sleep(20)
+    0

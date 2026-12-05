@@ -1,0 +1,76 @@
+"""
+## Purpose and audience
+Executable specification of PERF-ENUM-001 (`multiple_enumeration`), the lint
+for a deferred iterator/generator value enumerated more than once, for
+compiler-tooling maintainers. Scope: a local bound to a std deferred producer
+and consumed twice (`for .. in`, `iter_collect`, `take`), and the look-alikes
+that must stay silent (an eager array iterated twice, a single consumption, a
+re-binding between consumptions). Out of scope: CLI level mapping and table
+registration.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/lint/multiple_enumeration_spec.spl`.
+Each scenario feeds a short source text to `check_multiple_enumeration` and
+asserts the finding count, and for positives the code and line.
+## Compatibility and limitations
+Line-based source pattern: a binding is deferred when its line calls a
+producer NAME, so a shadowing local function is reported; step-function cost
+and effects are unresolved, and the message says so.
+## Verification guidance and troubleshooting
+A failure names one contract: a second pass over a deferred value was missed,
+an eager or re-bound value fired, or the finding lost its code, line or the
+unresolved-facts note.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: multiple-enumeration
+
+use std.spec.*
+use compiler.semantics.lint.multiple_enumeration.{check_multiple_enumeration, multiple_enumeration_consumes, multiple_enumeration_producers}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+fn found_in(lines: [text]) -> i64:
+    check_multiple_enumeration(src(lines), "f.spl").len()
+
+describe "PERF-ENUM-001 multiple enumeration":
+
+    context "Reported shapes":
+        it "reports a generator iterated by two for loops":
+            # @req REQ-010
+            # @capture(statistics): finding count, code and line for the two-pass fixture
+            step("Feed a range generator consumed by two loops")
+            val found = check_multiple_enumeration(src(["fn f(n: i64):", "    val seq = generate_range(0, n)", "    for x in seq:", "        print x", "    for y in seq:", "        print y"]), "f.spl")
+            expect(found.len()).to_equal(1)  # oracle: one finding on the second pass
+            expect(found[0].code).to_equal("PERF-ENUM-001")  # oracle: the rule's pinned code
+            expect(found[0].line_num).to_equal(5)  # oracle: the second loop header is line five
+            expect(found[0].message.contains("unresolved")).to_equal(true)  # oracle: the source-pattern limits are stated
+            expect(found[0].hint.contains("iter_collect(seq)")).to_equal(true)  # oracle: the fix materialises once
+
+        it "reports iter_collect and take consumptions and every producer name":
+            # @req REQ-010
+            # @capture(statistics): finding count for mixed consumers and a third pass
+            step("Feed a stepped iterator collected, taken and iterated, and a reassigned generator consumed twice")
+            val n = found_in(["fn f():", "    val it = iter_from_function(0, step)", "    val e = take(xs, 2)", "    for z in xs:", "        print z", "    val a = iter_collect(it)", "    val b = take(it, 3)", "    for x in it:", "        print x", "    var g = generate_repeat(1)", "    g = iter_take(g, 2)", "    val c = iter_collect(g)", "    val d = iter_collect(g)"])
+            expect(n).to_equal(2)  # oracle: `it` reports once (on its second use), and the re-bound `g` reports once
+            expect(multiple_enumeration_producers().len()).to_equal(7)  # oracle: seven std deferred producers
+            expect(multiple_enumeration_consumes("for x in seq:", "seq")).to_equal(true)  # oracle: a for loop consumes
+            expect(multiple_enumeration_consumes("take(seq)", "seq")).to_equal(false)  # oracle: take without a count is not the std form
+
+    context "Silent shapes":
+        it "stays silent on an eager array iterated twice and a deferred value consumed once":
+            # @req REQ-010
+            # @capture(statistics): finding count for the eager and single-pass fixture
+            step("Feed an array literal iterated twice and a generator collected once")
+            val n = found_in(["fn f():", "    val xs = [1, 2, 3]", "    for x in xs:", "        print x", "    for x in xs:", "        print x", "    val g = generator(0, step)", "    val items = iter_collect(g)"])
+            expect(n).to_equal(0)  # oracle: stored elements are not recomputed, and g is consumed once
+
+        it "stays silent after a re-binding to an eager value and across functions":
+            # @req REQ-010
+            # @capture(statistics): finding count for re-bound and cross-function names
+            step("Feed a generator re-bound to its collected array, then a same-named generator in another function")
+            val n = found_in(["fn f():", "    var g = generator_from_step(0, step)", "    for x in g:", "        print x", "    g = iter_collect(generator_from_coroutine(co))", "    g = [1]", "    for x in g:", "        print x", "fn h():", "    for x in g:", "        print x", "    print \"for x in g:\""])
+            expect(n).to_equal(0)  # oracle: the second pass reads an eager array, and h never bound a deferred g

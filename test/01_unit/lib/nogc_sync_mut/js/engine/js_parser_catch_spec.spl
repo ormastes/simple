@@ -1,0 +1,112 @@
+# Parser and exception-path fixes, checked against Chromium as the oracle:
+# multi-declarator var/let/const, an empty catch body, a pending throw kept
+# over a member-read TypeError, no assignment from a throwing right-hand side,
+# a throwing sort comparator leaving the array untouched, and a nesting limit
+# that turns very deep source into a SyntaxError instead of a host abort.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-parser-catch-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `source`, then every due timer, and return global `r` as text.
+fn run_js_with_timers(source: text) -> text:
+    val logger = JsLogger.new("js-parser-catch-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    val ran = interpreter.drain_due_timers(1000000000)
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): "{ran}:{js_to_string(v)}"
+                        None: "{ran}:<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS parser and exception paths":
+    it "declares every declarator of var, let and const":
+        expect(run_js(r"var a = 0, b = 5; var r = a + ',' + b;")).to_equal("0,5")
+        expect(run_js(r"let a = 1, b = 2; const c = 3, d = 4; var r = a + b + c + d;")).to_equal("10")
+        expect(run_js(r"var a, b = 2, c; var r = typeof a + ',' + b + ',' + typeof c;")).to_equal("undefined,2,undefined")
+
+    it "catches with an empty catch body":
+        expect(run_js(r"var r = 'start'; try { throw 'x'; } catch (e) {} r = r + '|after';")).to_equal("start|after")
+        expect(run_js(r"var r = 'start'; try { throw 'x'; } catch {} r = r + '|after';")).to_equal("start|after")
+
+    it "keeps a pending RangeError over a member-read TypeError":
+        expect(run_js(r"function f(n) { return f(n + 1).v; } var r; try { f(0); } catch (e) { r = String(e).slice(0, 10); }")).to_equal("RangeError")
+
+    it "does not assign when the right-hand side throws":
+        expect(run_js(r"function t() { throw 'boom'; } var x = 1; try { x = t(); } catch (e) { x = x; } var r = String(x);")).to_equal("1")
+
+    it "leaves the array untouched when the sort comparator throws":
+        expect(run_js(r"var a = [6, 5, 4, 3, 2, 1]; var calls = 0; try { a.sort(function(p, q) { calls++; if (calls == 3) { throw 'stop'; } return p - q; }); } catch (e) { calls = calls; } var r = a.join(',');")).to_equal("6,5,4,3,2,1")
+
+    it "reports very deep nesting as a SyntaxError instead of aborting the host":
+        val deep = "var r = " + repeat_text("[", 500) + repeat_text("]", 500) + ";"
+        expect(run_js(deep)).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js(r"var r = String([[[[[1]]]]][0][0][0][0][0]);")).to_equal("1")
+
+    it "starts each timer callback with no throw pending from the previous one":
+        val src = r"var r = 'unset'; setTimeout(function(){ throw 'x' }, 0); setTimeout(function(){ r = [1,2].map(function(v){ return v*2 }).join() }, 0);"
+        expect(run_js_with_timers(src)).to_equal("2:2,4")
+
+    it "turns a throwing invoke_callable_with_this into Err without poisoning subsequent calls":
+        var runtime = JsRuntime.new(JsLogger.new("js-parser-catch-spec", LogLevel.Error))
+        expect(runtime.eval("function boom() { throw 'cb_boom'; } function ok(x) { return [1, 2].map(function(v) { return v * x; }).join(); }").is_ok()).to_equal(true)
+        if val Some(boom_fn) = runtime.interpreter.lookup_global_value("boom"):
+            match runtime.invoke_callable_with_this(boom_fn, [], JsValue.Undefined):
+                Ok(_): fail("expected throwing callable to return Err")
+                Err(err): expect(err.message).to_contain("cb_boom")
+        else:
+            fail("missing boom function")
+        expect(runtime.interpreter.control_thrown).to_equal(false)
+        expect(runtime.interpreter.js_nesting).to_equal(0)
+        expect(runtime.interpreter.call_stack.len()).to_equal(0)
+        if val Some(ok_fn) = runtime.interpreter.lookup_global_value("ok"):
+            match runtime.invoke_callable_with_this(ok_fn, [JsValue.Number(v: 21.0)], JsValue.Undefined):
+                Ok(v): expect(js_to_string(v)).to_equal("21,42")
+                Err(err): fail("expected subsequent invoke_callable_with_this to succeed: " + err.message)
+        else:
+            fail("missing ok function")
+
+    it "leaves no thrown or nesting state after a final throwing timer":
+        var runtime = JsRuntime.new(JsLogger.new("js-parser-catch-spec", LogLevel.Error))
+        expect(runtime.eval("function ok(x) { return [1, 2].map(function(v) { return v * x; }).join(); } setTimeout(function() { throw 'timer_boom'; }, 0);").is_ok()).to_equal(true)
+        expect(runtime.drain_due_timers(1000)).to_equal(1)
+        expect(runtime.interpreter.control_thrown).to_equal(false)
+        expect(runtime.interpreter.js_nesting).to_equal(0)
+        expect(runtime.interpreter.call_stack.len()).to_equal(0)
+        if val Some(ok_fn) = runtime.interpreter.lookup_global_value("ok"):
+            match runtime.invoke_callable_with_this(ok_fn, [JsValue.Number(v: 3.0)], JsValue.Undefined):
+                Ok(v): expect(js_to_string(v)).to_equal("3,6")
+                Err(err): fail("expected invoke_callable_with_this after throwing timer to succeed: " + err.message)
+        else:
+            fail("missing ok function")
+
+fn repeat_text(s: text, n: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < n:
+        out = out + s
+        i = i + 1
+    out

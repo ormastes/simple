@@ -3,6 +3,7 @@ use compiler.core.parser.{parser_lexical_scope_enter, parser_lexical_scope_leave
 use compiler.core.ast.{expr_get_str}
 # Primary parsing: parse_primary_expr (literals, identifiers, keywords).
 use compiler.frontend.core.parser_primary.*
+use compiler.frontend.core.region_kinds.{is_custom_block_kind}
 use compiler.frontend.core._ParserPrimary.asm_match_suffix.{parser_validate_unit_suffix}
 # Parser — Primary Expression & ASM Parsing
 #
@@ -39,7 +40,7 @@ use compiler.core.tokens.{TOK_KW_FOR, TOK_KW_IF, TOK_KW_IN}
 use compiler.core.tokens.{TOK_IDENT, TOK_UNDERSCORE}
 use compiler.core.ast.{expr_int_lit, expr_float_lit, expr_raw_string_lit}
 use compiler.core.ast.{expr_bool_lit, expr_nil_lit, expr_custom_block}
-use compiler.frontend.core._AstExpr.nodes.{expr_ident, expr_string_lit, expr_call_named, expr_owner_str_set}
+use compiler.frontend.core._AstExpr.nodes.{expr_ident, expr_string_lit, expr_call_named, expr_owner_str_set, expr_set_call_type_args}
 use compiler.core.ast.{expr_unary, expr_call, expr_array_lit, expr_array_repeat, expr_method_call, expr_lambda}
 use compiler.core.ast.{expr_block, expr_tuple}
 use compiler.core.ast.{expr_return_expr, expr_break_expr, expr_continue_expr}
@@ -80,16 +81,6 @@ fn parser_primary_trace_enabled() -> bool:
 
 fn parser_primary_trace_line_enabled() -> bool:
     parser_primary_trace_enabled() and par_line_get() >= 60
-
-fn parser_is_canonical_custom_block_kind(kind: text) -> bool:
-    # Keep this list in parity with the canonical Rust lexer
-    # try_scan_custom_block(). Adjacency is checked separately, so ordinary
-    # identifiers followed by a spaced struct/dict brace remain untouched.
-    (kind == "m" or kind == "sh" or kind == "sql" or kind == "re" or
-        kind == "md" or kind == "html" or kind == "graph" or kind == "img" or
-        kind == "schema" or kind == "style" or kind == "ui" or kind == "music" or
-        kind == "bim" or kind == "cad" or kind == "city" or kind == "rtl" or
-        kind == "loss" or kind == "lean" or kind == "nograd")
 
 # `_path` is a construction suffix, not an interpolation operator.  Keep the
 # accepted grammar aligned with the Rust bootstrap lexer: escaped/empty braces
@@ -135,14 +126,20 @@ fn parse_fn_lambda_after_kw() -> i64:
     # Parse parameter list
     parser_expect(140)
     var fn_param_names: [i64] = []
+    var fn_param_types: [i64] = []
+    var fn_has_param_types = false
     if par_kind_get() != 141:
         val fn_p0 = par_text_get()
         if par_kind_get() == 6 or par_kind_get() == 169:
             parser_advance()
             fn_param_names.push(expr_ident(fn_p0, 0))
+            var fn_p0_ty = 0
             if par_kind_get() == 161:
                 parser_advance()
-                parser_parse_type()
+                fn_p0_ty = parser_parse_type()
+                if fn_p0_ty > 0:
+                    fn_has_param_types = true
+            fn_param_types.push(fn_p0_ty)
             while true:
                 if par_kind_get() != 160:
                     break
@@ -150,12 +147,19 @@ fn parse_fn_lambda_after_kw() -> i64:
                 if par_kind_get() == 141:
                     break
                 val fn_pn = par_text_get()
+                var fn_pn_added = false
                 if par_kind_get() == 6 or par_kind_get() == 169:
                     parser_advance()
                     fn_param_names.push(expr_ident(fn_pn, 0))
+                    fn_pn_added = true
+                var fn_pn_ty = 0
                 if par_kind_get() == 161:
                     parser_advance()
-                    parser_parse_type()
+                    fn_pn_ty = parser_parse_type()
+                    if fn_pn_ty > 0:
+                        fn_has_param_types = true
+                if fn_pn_added:
+                    fn_param_types.push(fn_pn_ty)
     parser_expect(141)
     # Optional return type: -> Type
     if par_kind_get() == 167:
@@ -201,7 +205,10 @@ fn parse_fn_lambda_after_kw() -> i64:
         lex_disable_forced_indentation()
     parser_lexical_scope_leave()
     representation_declaration_end_v1(representation_owner, -1, "")
-    expr_lambda(fn_param_names, fn_lam_stmts, 0)
+    val lam_eid = expr_lambda(fn_param_names, fn_lam_stmts, 0)
+    if fn_has_param_types:
+        expr_set_call_type_args(lam_eid, fn_param_types)
+    lam_eid
 
 fn unsuffixed_decimal_needs_u64_word(int_text: text) -> bool:
     if int_text.byte_len() >= 2 and int_text.byte_at(0) == 48:
@@ -234,13 +241,16 @@ fn parse_int_literal_text(int_text: text) -> i64:
                 val hc = hex_digits[hi:hi+1]
                 if hc != "_":
                     var hd = 0
-                    val lower = "0123456789abcdef"
-                    val upper = "0123456789ABCDEF"
-                    var k = 0
-                    while k < 16:
-                        if lower[k:k+1] == hc or upper[k:k+1] == hc:
-                            hd = k
-                        k = k + 1
+                    # Only one-byte ASCII digits matched the old tables.
+                    # Keep the zero contribution for an unrecognized character.
+                    if hc.byte_len() == 1:
+                        val ch = hc.byte_at(0)
+                        if ch >= 48 and ch <= 57:
+                            hd = ch - 48
+                        elif ch >= 97 and ch <= 102:
+                            hd = ch - 87
+                        elif ch >= 65 and ch <= 70:
+                            hd = ch - 55
                     hex_val = hex_val * 16 + hd
                 hi = hi + 1
             return hex_val
@@ -269,12 +279,10 @@ fn parse_int_literal_text(int_text: text) -> i64:
                 # past the end of a non-NUL-terminated slice view, so
                 # int("600"[0:1]) gave 600 and 0o600 became 38400
                 # (bug phase2_octal_permission_mode_lowering_2026_10_27).
-                val oct_table = "01234567"
-                var ok = 0
-                while ok < 8:
-                    if oct_table[ok:ok+1] == oc:
-                        oct_val = oct_val * 8 + ok
-                    ok = ok + 1
+                if oc.byte_len() == 1:
+                    val ch = oc.byte_at(0)
+                    if ch >= 48 and ch <= 55:
+                        oct_val = oct_val * 8 + (ch - 48)
                 oi = oi + 1
             return oct_val
     # Decimal -- strip _ separators then parse
@@ -581,8 +589,8 @@ pub fn parse_primary_expr() -> i64:
         val id_name = par_text_get()
         if parser_primary_trace_line_enabled():
             eprint("[parser-primary] ident:start name={id_name}")
-        val custom_block_adjacent = parser_is_canonical_custom_block_kind(id_name) and
-            lex_source_char_at(lex_token_end_get()) == "{{"
+        val custom_block_adjacent = lex_source_char_at(lex_token_end_get()) == "{{" and
+            is_custom_block_kind(id_name)
         # Capture the identifier's own token span BEFORE advancing. The node
         # used to be allocated with span id 0, which is not "no span" but the
         # FIRST span registered for the file (a module-level `extern fn` /

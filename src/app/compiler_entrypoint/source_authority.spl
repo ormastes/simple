@@ -3,7 +3,7 @@ use compiler.common.cache.visibility_manifest_inventory_v1.{visibility_manifest_
 # This seam does not import the driver or the package-module index.
 use app.io.env_ops.{env_get, env_set, env_unset}
 use app.io.file_ops.{path_absolute}
-use app.io.mod.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_traced_cost_v1,
     compiler_inventory_admit_extra_roots_v1, compiler_inventory_cursor_present_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
@@ -18,7 +18,7 @@ use app.compiler_entrypoint.derived_composition.{compiler_source_authority_selec
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin,
-    transient_scope_pause, transient_scope_end, transient_promote}
+    transient_scope_pause, transient_scope_end, transient_promote, transient_session_heap_live_v1}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1,
     scv_compile_snapshot_acquire_cost_v2, scv_compile_snapshot_open_v1}
 use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
@@ -26,7 +26,7 @@ use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
 use std.scv.compile_source_inventory.{CompileSourceInventoryReadV1,
     CompileSourceInventoryBindingV1, compile_source_inventory_binding_reason_v1,
     compile_source_inventory_read_admitted_digest_v1,
-    compile_source_inventory_seed_admitted_digest_v1,
+    compile_source_inventory_seed_admitted_digest_v1, compile_source_inventory_admitted_bytes_match_v1,
     compile_source_inventory_plain_checkout_v1, compile_source_inventory_checkout_cache_root_v1,
     compile_source_inventory_snapshot_cache_root_v1}
 
@@ -37,27 +37,191 @@ struct CompilerSourceAuthorityV1:
     source_inventory_digest: text
     inventory_generation: i64
 
-fn compiler_source_authority_inventory_manifest_v1(root: text,
-        authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, text), text>:
+val SOURCE_AUTHORITY_READ_CACHE_CAPACITY_V1: i64 = 16
+
+struct CompilerSourceAuthorityCacheStatsV1:
+    hits: i64
+    misses: i64
+    invalidations: i64
+    disk_reads: i64
+
+struct _SourceAuthorityReadCacheEntryV1:
+    root: text
+    snapshot_root: text
+    revision_id: text
+    inventory_digest: text
+    source_inventory_digest: text
+    inventory_generation: i64
+    inventory_count: i64
+    inventory: CompileSourceInventoryV1
+    rows: [text]
+
+var _source_authority_read_cache_v1: [_SourceAuthorityReadCacheEntryV1] = []
+var _source_authority_cache_hits_v1: i64 = 0
+var _source_authority_cache_misses_v1: i64 = 0
+var _source_authority_cache_invalidations_v1: i64 = 0
+var _source_authority_cache_disk_reads_v1: i64 = 0
+
+pub fn compiler_source_authority_cache_reset_v1():
+    _source_authority_read_cache_v1 = []
+    _source_authority_cache_hits_v1 = 0
+    _source_authority_cache_misses_v1 = 0
+    _source_authority_cache_invalidations_v1 = 0
+    _source_authority_cache_disk_reads_v1 = 0
+
+pub fn compiler_source_authority_cache_stats_v1() -> CompilerSourceAuthorityCacheStatsV1:
+    CompilerSourceAuthorityCacheStatsV1(
+        hits: _source_authority_cache_hits_v1,
+        misses: _source_authority_cache_misses_v1,
+        invalidations: _source_authority_cache_invalidations_v1,
+        disk_reads: _source_authority_cache_disk_reads_v1)
+
+fn _source_authority_cache_key_cacheable_v1(authority: CompilerSourceAuthorityV1) -> bool:
+    authority.valid and
+        authority.snapshot.valid and
+        authority.source_inventory_digest != "" and
+        authority.inventory_generation >= 0 and
+        authority.snapshot.inventory_digest != "" and
+        authority.snapshot.snapshot_root != "" and
+        authority.snapshot.revision_id != "" and
+        authority.snapshot.inventory_count >= 0
+
+fn _source_authority_cache_entry_matches_v1(
+    entry: _SourceAuthorityReadCacheEntryV1, root: text,
+    authority: CompilerSourceAuthorityV1
+) -> bool:
+    entry.root == root and
+        entry.snapshot_root == authority.snapshot.snapshot_root and
+        entry.revision_id == authority.snapshot.revision_id and
+        entry.inventory_digest == authority.snapshot.inventory_digest and
+        entry.source_inventory_digest == authority.source_inventory_digest and
+        entry.inventory_generation == authority.inventory_generation and
+        entry.inventory_count == authority.snapshot.inventory_count
+
+fn _source_authority_cache_entry_consistent_v1(
+    entry: _SourceAuthorityReadCacheEntryV1, authority: CompilerSourceAuthorityV1
+) -> bool:
+    entry.inventory.generation == authority.inventory_generation and
+        entry.rows.len() == authority.snapshot.inventory_count
+
+# The read cache is a process-lifetime global: rebinding it to an array built
+# inside a transient scope leaves it dangling once the scope frees that array
+# (Stage 2 SEGV in _source_authority_cache_entry_matches_v1, 2026-12-05).
+# Entries are only stored outside a scope, so in-scope reads stay valid; the
+# in-scope paths below only read, never reorder or drop.
+fn _source_authority_cache_mutable_v1() -> bool:
+    transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+
+fn _source_authority_cache_lookup_v1(
+    root: text, authority: CompilerSourceAuthorityV1
+) -> _SourceAuthorityReadCacheEntryV1?:
+    var match_idx: i64 = -1
+    var idx = 0
+    while idx < _source_authority_read_cache_v1.len():
+        if _source_authority_cache_entry_matches_v1(
+                _source_authority_read_cache_v1[idx], root, authority):
+            match_idx = idx
+            break
+        idx = idx + 1
+    if match_idx < 0:
+        return None
+    val matched = _source_authority_read_cache_v1[match_idx]
+    if not _source_authority_cache_mutable_v1():
+        if _source_authority_cache_entry_consistent_v1(matched, authority):
+            return Some(matched)
+        return None
+    var updated: [_SourceAuthorityReadCacheEntryV1] = []
+    idx = 0
+    while idx < _source_authority_read_cache_v1.len():
+        if idx != match_idx:
+            updated.push(_source_authority_read_cache_v1[idx])
+        idx = idx + 1
+    if not _source_authority_cache_entry_consistent_v1(matched, authority):
+        _source_authority_read_cache_v1 = updated
+        _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+        return None
+    updated.push(matched)
+    _source_authority_read_cache_v1 = updated
+    Some(matched)
+
+fn _source_authority_cache_invalidate_stale_v1(
+    root: text, authority: CompilerSourceAuthorityV1
+):
+    if not _source_authority_cache_mutable_v1():
+        return
+    var retained: [_SourceAuthorityReadCacheEntryV1] = []
+    for entry in _source_authority_read_cache_v1:
+        val stale_for_snapshot = entry.root == root and
+            entry.snapshot_root == authority.snapshot.snapshot_root
+        val stale_for_generation = entry.root == root and (
+            entry.inventory_generation != authority.inventory_generation or
+            entry.source_inventory_digest != authority.source_inventory_digest)
+        if stale_for_snapshot or stale_for_generation:
+            _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+        else:
+            retained.push(entry)
+    _source_authority_read_cache_v1 = retained
+
+fn _source_authority_cache_store_v1(
+    root: text, authority: CompilerSourceAuthorityV1,
+    inventory: CompileSourceInventoryV1, rows: [text]
+):
+    if not _source_authority_cache_key_cacheable_v1(authority):
+        return
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return
+    if inventory.generation != authority.inventory_generation or
+            rows.len() != authority.snapshot.inventory_count:
+        return
+    if _source_authority_read_cache_v1.len() >= SOURCE_AUTHORITY_READ_CACHE_CAPACITY_V1:
+        _source_authority_read_cache_v1 = _source_authority_read_cache_v1.slice(
+            1, _source_authority_read_cache_v1.len())
+        _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+    _source_authority_read_cache_v1 = _source_authority_read_cache_v1.push(
+        _SourceAuthorityReadCacheEntryV1(
+            root: root,
+            snapshot_root: authority.snapshot.snapshot_root,
+            revision_id: authority.snapshot.revision_id,
+            inventory_digest: authority.snapshot.inventory_digest,
+            source_inventory_digest: authority.source_inventory_digest,
+            inventory_generation: authority.inventory_generation,
+            inventory_count: authority.snapshot.inventory_count,
+            inventory: inventory,
+            rows: rows))
+
+fn compiler_source_authority_inventory_rows_v1(root: text,
+        authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, [text]), text>:
     if not authority.valid: return Err(authority.reason)
+    if not authority.snapshot.valid: return Err(authority.snapshot.reason)
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
     if cache_root == "": return Err("snapshot-source-owner-mismatch")
+    if _source_authority_cache_key_cacheable_v1(authority):
+        val cached = _source_authority_cache_lookup_v1(root, authority)
+        if cached.is_some():
+            _source_authority_cache_hits_v1 = _source_authority_cache_hits_v1 + 1
+            return Ok((cached!.inventory, cached!.rows))
+    _source_authority_cache_misses_v1 = _source_authority_cache_misses_v1 + 1
+    _source_authority_cache_invalidate_stale_v1(root, authority)
     val admitted = compile_source_inventory_read_admitted_digest_v1(
         cache_root, authority.source_inventory_digest)
+    _source_authority_cache_disk_reads_v1 = _source_authority_cache_disk_reads_v1 + 1
     val manifest = file_read_regular_no_follow_bounded(
         authority.snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if manifest.is_err(): return Err("snapshot-source-manifest-unreadable")
-    val reason = compiler_source_authority_binding_reason_v1(
+    val rows = compiler_source_authority_bound_rows_v1(
         authority.snapshot, authority.source_inventory_digest,
         authority.inventory_generation, admitted, manifest.unwrap())
-    if reason != "ok": return Err(reason)
-    Ok((admitted.inventory!, manifest.unwrap()))
+    if rows.is_err(): return Err(rows.unwrap_err())
+    val validated_rows = rows.unwrap()
+    val validated_inventory = admitted.inventory!
+    _source_authority_cache_store_v1(root, authority, validated_inventory, validated_rows)
+    Ok((validated_inventory, validated_rows))
 
 # Return precisely the generation admitted by the inherited snapshot, not
 # CURRENT. Receiving selection owners still check their request and every row.
 pub fn compiler_source_authority_inventory_v1(root: text, authority: CompilerSourceAuthorityV1) -> Result<CompileSourceInventoryV1, text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
     Ok(validated.unwrap().0)
 
@@ -67,44 +231,28 @@ pub fn compiler_source_authority_inventory_v1(root: text, authority: CompilerSou
 # this projection returns only rows named by SCV_COMPILE_INVENTORY.
 pub fn compiler_source_authority_selected_scope_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<([text], Dict<text, text>, text, text), text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
-    val (inventory, manifest) = validated.unwrap()
+    val (_, rows) = validated.unwrap()
     var selected: [text] = []
-    var seen: Dict<text, bool> = {}
-    var admitted_rows: Dict<text, text> = {}
-    var admitted_digests: Dict<text, text> = {}
-    for entry in inventory.entries:
-        if admitted_rows.contains_key(entry.source_identity):
-            return Err("source-inventory-duplicate-identity")
-        admitted_rows[entry.source_identity] =
-            "{entry.source_identity}|sha256_{entry.content_digest}|{entry.byte_count}"
-        admitted_digests[entry.source_identity] = entry.content_digest
+    var selected_digests: Dict<text, text> = {}
     var previous = ""
-    val rows = if manifest == "": [] else: manifest.split("\n")
-    if rows.len() != authority.snapshot.inventory_count:
-        return Err("snapshot-source-count-mismatch")
     for row in rows:
-        if row == "": return Err("snapshot-source-manifest-row-empty")
-        val separator = row.index_of("|")
-        if separator <= 0: return Err("snapshot-source-manifest-row-malformed")
-        val identity = row.substring(0, separator)
-        if seen.contains_key(identity) or (previous != "" and
-                compile_source_inventory_identity_cmp_v1(previous, identity) >= 0):
+        # Membership above verified each exact three-field row against the
+        # decoded canonical inventory. Project the digest from those bytes.
+        val fields = row.split("|")
+        if fields.len() != 3 or fields[0] == "":
+            return Err("snapshot-source-manifest-row-malformed")
+        val identity = fields[0]
+        if previous != "" and compile_source_inventory_identity_cmp_v1(previous, identity) >= 0:
             return Err("snapshot-source-manifest-order-or-duplicate")
-        if not admitted_rows.contains_key(identity) or admitted_rows[identity] != row:
-            return Err("snapshot-source-manifest-membership-mismatch")
-        seen[identity] = true
         previous = identity
         if identity.ends_with(".spl"):
             if not compile_source_inventory_path_valid_v1(identity):
                 return Err("snapshot-source-identity-invalid")
             val worker_path = authority.snapshot.snapshot_root + "/" + identity
             selected.push(worker_path)
-            admitted_digests[worker_path] = admitted_digests[identity]
-    var selected_digests: Dict<text, text> = {}
-    for path in selected:
-        selected_digests[path] = admitted_digests[path]
+            selected_digests[worker_path] = fields[1].substring(7)
     Ok((selected, selected_digests, authority.snapshot.inventory_digest,
         authority.source_inventory_digest))
 
@@ -131,45 +279,54 @@ fn compiler_source_authority_clear_v1() -> bool:
             cleared = false
     cleared
 
-fn compiler_source_authority_binding_reason_v1(
+fn compiler_source_authority_bound_rows_v1(
     snapshot: ScvCompileSnapshotV1, expected_digest: text, expected_generation: i64,
     actual: CompileSourceInventoryReadV1, manifest: text
-) -> text:
-    if not snapshot.valid: return snapshot.reason
-    if not actual.valid or actual.inventory.is_none(): return actual.reason
+) -> Result<[text], text>:
+    if not snapshot.valid: return Err(snapshot.reason)
+    if not actual.valid or actual.inventory.is_none(): return Err(actual.reason)
     val binding = CompileSourceInventoryBindingV1(snapshot.inventory_digest, expected_digest)
     val reason = compile_source_inventory_binding_reason_v1(binding, actual.digest)
-    if reason != "ok": return reason
+    if reason != "ok": return Err(reason)
     if expected_generation < 0 or actual.inventory!.generation != expected_generation:
-        return "source-inventory-generation-mismatch"
+        return Err("source-inventory-generation-mismatch")
     if sha256_text(manifest) != snapshot.inventory_digest:
-        return "snapshot-source-manifest-mismatch"
+        return Err("snapshot-source-manifest-mismatch")
     val rows = if manifest == "": [] else: manifest.split("\n")
     if rows.len() != snapshot.inventory_count:
-        return "snapshot-source-count-mismatch"
-    if not compiler_source_manifest_membership_v1(actual.inventory!.entries, rows):
-        return "snapshot-source-membership-mismatch"
-    "ok"
+        return Err("snapshot-source-count-mismatch")
+    # The admitted-generation decoder checked every identity and its order.
+    if not compiler_source_manifest_membership_v1(actual.inventory!.entries, rows, true):
+        return Err("snapshot-source-membership-mismatch")
+    Ok(rows)
 
 fn compiler_source_authority_validate_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
     expected_digest: text, expected_generation: i64, inherited: bool
+) -> CompilerSourceAuthorityV1:
+    compiler_source_authority_validate_scoped_v1(
+        root, cache_root, snapshot, expected_digest, expected_generation, false)
+
+fn compiler_source_authority_validate_scoped_v1(
+    root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
+    expected_digest: text, expected_generation: i64, acquired: bool
 ) -> CompilerSourceAuthorityV1:
     # Decoded inventory, manifest rows and membership scratch do not escape.
     # An existing active OR paused scope remains entirely caller-owned. A
     # refused begin keeps the original validation behavior without retirement.
     if transient_array_scope_state_v1() != 0:
         return compiler_source_authority_validate_unscoped_v1(
-            root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+            root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     # No scope is active here. Verify the admitted generation once now so the
     # scoped read below (and every later scoped admitted read in this process)
     # is a memo hit instead of another full read/hash/decode of the blob.
-    val seeded = compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
+    if not acquired:
+        val seeded = compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
     if not transient_scope_begin():
         return compiler_source_authority_validate_unscoped_v1(
-            root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+            root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     val result = compiler_source_authority_validate_unscoped_v1(
-        root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+        root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     # The validation call graph contains no unconditional pause/end. Its only
     # nested begin (entry validation) ends scratch only when it owns that begin.
     val scope_state = transient_array_scope_state_v1()
@@ -193,7 +350,7 @@ fn compiler_source_authority_validate_v1(
 
 fn compiler_source_authority_validate_unscoped_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
-    expected_digest: text, expected_generation: i64, inherited: bool
+    expected_digest: text, expected_generation: i64, acquired: bool
 ) -> CompilerSourceAuthorityV1:
     # Read only the generation the parent admitted; CURRENT may have advanced.
     # Both fresh and inherited snapshots must remain owned by this checkout.
@@ -203,14 +360,25 @@ fn compiler_source_authority_validate_unscoped_v1(
     # A competing invocation can advance CURRENT after either a fresh refresh
     # or an inherited admission. Validate the exact admitted immutable record
     # in both cases; all digest/generation/manifest/membership checks remain.
-    val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
+    if acquired:
+        if expected_generation < 0:
+            return compiler_source_authority_invalid_v1("source-inventory-generation-mismatch")
+        if not compile_source_inventory_admitted_bytes_match_v1(cache_root, expected_digest):
+            return compiler_source_authority_invalid_v1("inventory-generation-invalid")
     val manifest = match file_read_regular_no_follow_bounded(
             snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
         case Ok(content): content
         case Err(_): return compiler_source_authority_invalid_v1("snapshot-source-manifest-unreadable")
-    val reason = compiler_source_authority_binding_reason_v1(
+    if acquired:
+        # Generation-bound acquisition already matched the frozen rows to the
+        # decoded inventory. Recheck both files without decoding the graph again.
+        if sha256_text(manifest) != snapshot.inventory_digest:
+            return compiler_source_authority_invalid_v1("snapshot-source-manifest-mismatch")
+        return CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
+    val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
+    val rows = compiler_source_authority_bound_rows_v1(
         snapshot, expected_digest, expected_generation, actual, manifest)
-    if reason != "ok": return compiler_source_authority_invalid_v1(reason)
+    if rows.is_err(): return compiler_source_authority_invalid_v1(rows.unwrap_err())
     CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
 
 pub fn compiler_source_authority_acquire_v1(
@@ -254,7 +422,7 @@ pub fn compiler_source_authority_acquire_v1(
     val cost = inventory_trace_cost_create_v1(trace_token)
     val inventory_started = scv_cost_now_v1(cost)
     var refresh = compiler_inventory_refresh_traced_cost_v1(
-        root, cache_root, inventory_roots, cold, trace_token, cost)
+        root, cache_root, inventory_roots, cold, trace_token, cost, extra_roots.len() == 0)
     if refresh.valid and extra_roots.len() > 0:
         refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
     if cost.is_some(): cost!.inventory_ns = scv_cost_elapsed_v1(cost, inventory_started)
@@ -262,15 +430,12 @@ pub fn compiler_source_authority_acquire_v1(
         inventory_trace_cost_emit_v1(trace_token, cost)
         return compiler_source_authority_invalid_v1(refresh.reason)
     val snapshot_started = scv_cost_now_v1(cost)
-    # Ancestor metadata above narrow routing selectors is part of the frozen
-    # input, while the original source_roots retain their routing identity.
-    # Read the already sealed generation; never probe live existence here.
-    val manifest_selectors = compiler_source_authority_manifest_selectors_admit_v1(
-        cache_root, selectors, refresh.inventory_digest, refresh.inventory_generation)
-    if manifest_selectors.is_err():
-        inventory_trace_cost_emit_v1(trace_token, cost)
-        return compiler_source_authority_invalid_v1(manifest_selectors.unwrap_err())
-    val snapshot = scv_compile_snapshot_acquire_cost_v2(root, cache_root, manifest_selectors.unwrap(), cost)
+    # Freeze existing ancestor manifests alongside the narrow routing selectors.
+    # Selection and snapshot creation use one authenticated inventory generation.
+    val snapshot = scv_compile_snapshot_acquire_cost_v2(
+        root, cache_root, selectors, cost, refresh.inventory_digest,
+        refresh.inventory_generation, compiler_source_authority_manifest_candidates_v1(selectors),
+        refresh.reason == "snapshot-decode-pending")
     if cost.is_some(): cost!.snapshot_ns = scv_cost_elapsed_v1(cost, snapshot_started)
     if not snapshot.valid:
         inventory_trace_cost_emit_v1(trace_token, cost)
@@ -287,8 +452,8 @@ pub fn compiler_source_authority_acquire_v1(
             "' has no .spl/simple.sdn rows in the frozen snapshot (root has no " +
             "compilable files, or the inventory listing was truncated/stale; for " +
             "the latter delete build/scv/source-inventory and build/scv/snapshots and rerun)")
-    val result = compiler_source_authority_validate_v1(root, cache_root, snapshot,
-        refresh.inventory_digest, refresh.inventory_generation, false)
+    val result = compiler_source_authority_validate_scoped_v1(root, cache_root, snapshot,
+        refresh.inventory_digest, refresh.inventory_generation, true)
     inventory_trace_cost_emit_v1(trace_token, cost)
     result
 
@@ -362,6 +527,30 @@ fn compiler_source_authority_open_published_v1(root: text) -> CompilerSourceAuth
         env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
         (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1, true)
 
+# Preseed only while allocations can have persistent process lifetime. The
+# existing published-authority validator pins the inherited immutable digest,
+# not CURRENT; its full snapshot/membership/generation checks remain mandatory.
+# This is a cache preparation hint, never an authority grant to later callers.
+# reason: optional cache-preparation verdict only; canonical authority remains the typed CompilerSourceAuthorityV1
+@allow(primitive_api)
+pub fn compiler_source_authority_preseed_published_inventory_v1(root: text) -> bool:
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return false
+    if (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "" or
+            (env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") == "":
+        return false
+    val authority = compiler_source_authority_open_published_v1(root)
+    if not authority.valid:
+        return false
+    compile_source_inventory_seed_admitted_digest_v1(
+        compile_source_inventory_checkout_cache_root_v1(root), authority.source_inventory_digest)
+
+# reason: inherited worker convenience returns the same optional preparation verdict, not an authority token
+@allow(primitive_api)
+pub fn compiler_source_authority_preseed_inherited_inventory_v1() -> bool:
+    compiler_source_authority_preseed_published_inventory_v1(
+        compile_source_inventory_plain_checkout_v1(path_absolute(".")))
+
 fn compiler_source_authority_publish_v1(authority: CompilerSourceAuthorityV1) -> bool:
     # The root is the permission marker. Stage every check before calling this
     # function, clear old bindings, and publish root last. Any failed setter
@@ -385,21 +574,28 @@ fn compiler_source_authority_publish_v1(authority: CompilerSourceAuthorityV1) ->
 # proves absence; the selected snapshot map proves each positive is frozen.
 pub fn compiler_source_authority_visibility_maps_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<(Dict<text, text>, Dict<text, text>), text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
-    val (inventory, manifest) = validated.unwrap()
-    visibility_manifest_inventory_maps_v1(authority.snapshot.snapshot_root, inventory, manifest)
+    val (inventory, rows) = validated.unwrap()
+    visibility_manifest_inventory_maps_v1(authority.snapshot.snapshot_root, inventory, rows)
 
 export compiler_source_authority_visibility_maps_v1
 
-# Only canonical directory-complete event families can supply negative sibling
-# observations today. Extra-family selectors need a durable coverage receipt.
 pub fn compiler_source_authority_manifest_selectors_v1(selectors: [text],
         inventory: CompileSourceInventoryV1) -> [text]:
     var present: Dict<text, bool> = {}
     for entry in inventory.entries: present[entry.source_identity] = true
     var selected: [text] = []
     for selector in selectors: selected.push(selector)
+    for candidate in compiler_source_authority_manifest_candidates_v1(selectors):
+        if present.contains_key(candidate) and not selected.contains(candidate):
+            selected.push(candidate)
+    selected
+
+# Only canonical directory-complete event families can supply negative sibling
+# observations today. Extra-family selectors need a durable coverage receipt.
+fn compiler_source_authority_manifest_candidates_v1(selectors: [text]) -> [text]:
+    var candidates: [text] = []
     for selector in selectors:
         val family = compiler_inventory_family_v1(selector)
         if family == "": continue
@@ -409,23 +605,12 @@ pub fn compiler_source_authority_manifest_selectors_v1(selectors: [text],
         while parts.len() > 0:
             val directory = parts.join("/")
             val candidate = directory + "/__init__.spl"
-            if present.contains_key(candidate) and not selected.contains(candidate):
-                selected.push(candidate)
+            if not candidates.contains(candidate): candidates.push(candidate)
             if directory == family: break
             parts = parts.slice(0, parts.len() - 1)
-    selected
-
-fn compiler_source_authority_manifest_selectors_admit_v1(cache_root: text, selectors: [text],
-        digest: text, generation: i64) -> Result<[text], text>:
-    var needs_manifest = false
-    for selector in selectors:
-        if compiler_inventory_family_v1(selector) != "":
-            needs_manifest = true
-    if not needs_manifest: return Ok(selectors)
-    val opened = compile_source_inventory_read_at_pointer_v1(cache_root, digest)
-    if not opened.valid or not opened.inventory.? or opened.digest != digest or
-            opened.inventory!.generation != generation:
-        return Err("visibility-manifest-selector-generation-invalid")
-    Ok(compiler_source_authority_manifest_selectors_v1(selectors, opened.inventory!))
+    candidates
 
 export compiler_source_authority_manifest_selectors_v1
+export CompilerSourceAuthorityCacheStatsV1
+export compiler_source_authority_cache_reset_v1
+export compiler_source_authority_cache_stats_v1

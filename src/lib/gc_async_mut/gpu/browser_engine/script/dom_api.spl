@@ -32,40 +32,128 @@ JS Equivalent → Simple Function:
 
 #![allow(REQC001)]
 
-use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, DOM_ATTR_ID_BIT, DOM_ATTR_CLASS_BIT, DOM_ATTR_OVERFLOW_BIT,
+    DOM_EXTRA_MANAGED_BIT, be_dom_has_class_token,
+    be_dom_find_by_id, be_dom_query_selector, be_dom_query_selector_all
+}
+use std.common.js.types.js_string.{
+    JsString, JsStringShape, js_string_from_text, js_string_from_units,
+    js_string_length, js_string_unit_at, js_string_concat, js_string_slice,
+    js_string_equals, js_string_index_of, js_string_to_text_lossy,
+    js_string_is_well_formed, js_string_to_text, js_string_units,
+    js_string_byte_len, js_string_scalar_len
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomIdentityIndex, DomNodeRoute}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_tag, be_dom_get_text_content, be_dom_get_children,
-    be_dom_get_attr, be_dom_get_id, be_dom_get_classes
+    be_dom_get_attr, be_dom_has_attr, be_dom_get_id, be_dom_get_classes,
+    be_dom_find_by_id_indexed, be_dom_query_selector_indexed,
+    be_dom_query_selector_all_indexed, be_dom_node_for_route,
+    be_dom_replace_node_at_route
 }
 
 # =========================================================================
 # Query Functions
 # =========================================================================
 
-pub fn document_query_selector(root: BeDomNode, sel: text) -> BeDomNode?:
-    """Return the first node matching a simple selector (tag, #id, .class)."""
-    if _node_matches_selector(root, sel):
-        return Some(root)
-    var i = 0
-    while i < root.children.len():
-        val found = document_query_selector(root.children[i], sel)
-        if found.?:
-            return found
-        i = i + 1
-    None
+fn _api_sel_is_complex(sel: text) -> bool:
+    sel.contains(" ") or sel.contains(">") or sel.contains(",") or sel.contains("[")
 
-pub fn document_query_selector_all(root: BeDomNode, sel: text) -> [BeDomNode]:
-    """Return all nodes matching a simple selector in document order."""
-    var results: [BeDomNode] = []
+pub fn document_query_selector(root: BeDomNode, sel: text) -> BeDomNode?:
+    """Return the first node matching a simple selector (tag, #id, .class) or CSS selector."""
+    if sel == "":
+        return None
+    if _api_sel_is_complex(sel):
+        return be_dom_query_selector(root, sel)
+    if sel.starts_with("#"):
+        if sel.contains(".") or sel.contains(":") or sel.slice(1, sel.byte_len()).contains("#"):
+            return be_dom_query_selector(root, sel)
+        val key = sel.slice(1, sel.byte_len())
+        if key == "":
+            return None
+        return be_dom_find_by_id(root, key)
+    if sel.starts_with("."):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if be_dom_has_class_token(node.get_attr("class"), key):
+                    return Some(node)
+            var ci = node.children.len() - 1
+            while ci >= 0:
+                val ch = node.children[ci]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+                ci = ci - 1
+        return None
+    val skip_text = sel != "#text"
     var stack: [BeDomNode] = [root]
     while stack.len() > 0:
         val node = stack.pop()
-        if _node_matches_selector(node, sel):
+        if node.tag_name == sel:
+            return Some(node)
+        var ci = node.children.len() - 1
+        while ci >= 0:
+            val ch = node.children[ci]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
+            ci = ci - 1
+    None
+
+pub fn document_query_selector_all(root: BeDomNode, sel: text) -> [BeDomNode]:
+    """Return all nodes matching a selector in document order."""
+    if sel == "":
+        return []
+    if _api_sel_is_complex(sel):
+        return be_dom_query_selector_all(root, sel)
+    var results: [BeDomNode] = []
+    if sel.starts_with("#"):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack[stack.len() - 1]
+            val _pop_node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_ID_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if node.get_attr("id") == key:
+                    results.push(node)
+            var child_i = node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val ch = node.children[child_i]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+        return results
+    if sel.starts_with("."):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack[stack.len() - 1]
+            val _pop_node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if be_dom_has_class_token(node.get_attr("class"), key):
+                    results.push(node)
+            var child_i = node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val ch = node.children[child_i]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+        return results
+    val skip_text = sel != "#text"
+    var stack: [BeDomNode] = [root]
+    while stack.len() > 0:
+        val node = stack[stack.len() - 1]
+        val _pop_node = stack.pop()
+        if node.tag_name == sel:
             results.push(node)
         var child_i = node.children.len()
         while child_i > 0:
             child_i = child_i - 1
-            stack.push(node.children[child_i])
+            val ch = node.children[child_i]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
     results
 
 fn _node_matches_selector(node: BeDomNode, sel: text) -> bool:
@@ -75,18 +163,45 @@ fn _node_matches_selector(node: BeDomNode, sel: text) -> bool:
         return be_dom_get_id(node) == id
     if sel.starts_with("."):
         val cls = sel.slice(1, sel.byte_len())
-        val classes = be_dom_get_classes(node)
-        var j = 0
-        while j < classes.len():
-            if classes[j] == cls:
-                return true
-            j = j + 1
-        return false
+        return be_dom_has_class_token(node.get_attr("class"), cls)
     node.tag_name == sel
 
 pub fn document_get_element_by_id(root: BeDomNode, id: text) -> BeDomNode?:
     """Return the first node with the given id, or nil."""
-    document_query_selector(root, "#" + id)
+    if id == "":
+        return None
+    be_dom_find_by_id(root, id)
+
+pub fn document_get_element_by_id_indexed(root: BeDomNode, index: DomIdentityIndex, id: text) -> BeDomNode?:
+    """O(1)-index + O(depth)-route lookup for element ID."""
+    be_dom_find_by_id_indexed(root, index, id)
+
+pub fn document_query_selector_indexed(root: BeDomNode, index: DomIdentityIndex, sel: text) -> BeDomNode?:
+    """Index-backed document.querySelector avoiding O(N) full-tree scans."""
+    if sel == "":
+        return None
+    if sel.starts_with("#") and not _api_sel_is_complex(sel) and not sel.contains(".") and not sel.contains(":") and not sel.slice(1, sel.byte_len()).contains("#"):
+        val key = sel.slice(1, sel.byte_len())
+        if key == "":
+            return None
+        return be_dom_find_by_id_indexed(root, index, key)
+    be_dom_query_selector_indexed(root, index, sel)
+
+pub fn document_query_selector_all_indexed(root: BeDomNode, index: DomIdentityIndex, sel: text) -> [BeDomNode]:
+    """Index-backed document.querySelectorAll in document order."""
+    be_dom_query_selector_all_indexed(root, index, sel)
+
+pub fn node_parent_indexed(root: BeDomNode, index: DomIdentityIndex, target: BeDomNode) -> BeDomNode?:
+    """O(depth) parent lookup via DomIdentityIndex."""
+    val route = DomNodeRoute(generation: index.generation, node_id: target.node_id)
+    match index.parent_route_for_route(route):
+        Some(parent_route): be_dom_node_for_route(root, index, parent_route)
+        None: None
+
+pub fn node_replace_indexed(root: BeDomNode, index: DomIdentityIndex, updated: BeDomNode) -> BeDomNode:
+    """O(depth) path-copy node replacement via DomIdentityIndex."""
+    val route = DomNodeRoute(generation: index.generation, node_id: updated.node_id)
+    be_dom_replace_node_at_route(root, index, route, updated)
 
 # =========================================================================
 # Node Creation
@@ -117,30 +232,43 @@ pub fn node_append_child(parent: BeDomNode, child: BeDomNode) -> BeDomNode:
 pub fn node_remove_child(parent: BeDomNode, idx: i32) -> BeDomNode:
     """Remove child at the given index from the parent. Returns the parent."""
     var next = parent
-    var new_children: [BeDomNode] = []
-    var i = 0
-    while i < next.children.len():
-        if i != idx:
-            new_children.push(next.children[i])
+    val n = next.children.len()
+    val idx_i64 = idx.to_i64()
+    if idx_i64 < 0 or idx_i64 >= n:
+        return next
+    var kids = next.children
+    if n == 1:
+        next.children = []
+        return next
+    if idx_i64 == n - 1:
+        val _ = kids.pop()
+        next.children = kids
+        return next
+    var i = idx_i64
+    while i + 1 < n:
+        kids[i] = kids[i + 1]
         i = i + 1
-    next.children = new_children
+    val _ = kids.pop()
+    next.children = kids
     next
 
 pub fn node_insert_before(parent: BeDomNode, child: BeDomNode, ref_idx: i32) -> BeDomNode:
     """Insert a child before the node at ref_idx. Returns the parent."""
     var next = parent
-    var new_children: [BeDomNode] = []
-    var i = 0
-    var inserted = false
-    while i < next.children.len():
-        if i == ref_idx and not inserted:
-            new_children.push(child)
-            inserted = true
-        new_children.push(next.children[i])
-        i = i + 1
-    if not inserted:
-        new_children.push(child)
-    next.children = new_children
+    var kids = next.children
+    val n = kids.len()
+    val ref_i64 = ref_idx.to_i64()
+    if ref_i64 < 0 or ref_i64 >= n:
+        kids.push(child)
+        next.children = kids
+        return next
+    kids.push(child)
+    var k = n
+    while k > ref_i64:
+        kids[k] = kids[k - 1]
+        k = k - 1
+    kids[ref_i64] = child
+    next.children = kids
     next
 
 # =========================================================================
@@ -154,16 +282,19 @@ pub fn node_set_attribute(node: BeDomNode, name: text, value: text) -> BeDomNode
     next
 
 pub fn node_get_attribute(node: BeDomNode, name: text) -> text?:
-    """Get an attribute value. Returns nil if not present."""
-    val v = be_dom_get_attr(node, name)
-    if v == "":
+    """Get an attribute value. Returns None only when the attribute is absent;
+    a present attribute with an empty value (`disabled=""`) is `Some("")`."""
+    if not be_dom_has_attr(node, name):
         return None
-    Some(v)
+    Some(be_dom_get_attr(node, name))
 
 pub fn node_remove_attribute(node: BeDomNode, name: text) -> BeDomNode:
     """Remove an attribute from the node. Returns the mutated node."""
     var next = node
     next.remove_attr(name)
+    val side_key = _dom_attr_units_key(name)
+    if next.has_attr(side_key):
+        next.remove_attr(side_key)
     next
 
 # =========================================================================
@@ -211,23 +342,37 @@ fn _write_classes(node: BeDomNode, classes: [text]) -> BeDomNode:
 
 pub fn node_class_list_add(node: BeDomNode, cls: text) -> BeDomNode:
     """Add a CSS class to the node if not already present. Returns the node."""
-    val classes = be_dom_get_classes(node)
-    var j = 0
-    while j < classes.len():
-        if classes[j] == cls:
-            return node
-        j = j + 1
-    var updated = classes
-    updated.push(cls)
-    _write_classes(node, updated)
+    if cls == "":
+        return node
+    val raw = node.get_attr("class")
+    if raw == "":
+        var next = node
+        next.set_attr("class", cls)
+        return next
+    if be_dom_has_class_token(raw, cls):
+        return node
+    var next = node
+    val trimmed = raw.trim()
+    val updated = if trimmed == "": cls else: trimmed + " " + cls
+    next.set_attr("class", updated)
+    next
 
 pub fn node_class_list_remove(node: BeDomNode, cls: text) -> BeDomNode:
     """Remove a CSS class from the node. Returns the node."""
+    if cls == "":
+        return node
+    val raw = node.get_attr("class")
+    if raw == "" or not be_dom_has_class_token(raw, cls):
+        return node
+    if raw == cls:
+        var next = node
+        next.set_attr("class", "")
+        return next
     val classes = be_dom_get_classes(node)
     var new_classes: [text] = []
     var j = 0
     while j < classes.len():
-        if classes[j] != cls:
+        if classes[j] != cls and classes[j] != "":
             new_classes.push(classes[j])
         j = j + 1
     _write_classes(node, new_classes)
@@ -237,19 +382,20 @@ pub fn node_class_list_toggle(node: BeDomNode, cls: text) -> bool:
 
     NOTE: This returns the toggle *result* (whether the class was absent) but
     cannot return the mutated node, so it does not persist the class change.
-    Callers that need the mutated node should use node_class_list_add /
-    node_class_list_remove (which return the node) based on this result."""
+    Callers that need the mutated node should use node_class_list_toggle_node."""
     not node_class_list_contains(node, cls)
+
+pub fn node_class_list_toggle_node(node: BeDomNode, cls: text) -> BeDomNode:
+    """Toggle CSS class `cls` on `node` and return the mutated BeDomNode."""
+    if node_class_list_contains(node, cls):
+        return node_class_list_remove(node, cls)
+    node_class_list_add(node, cls)
 
 pub fn node_class_list_contains(node: BeDomNode, cls: text) -> bool:
     """Check if the node has a CSS class."""
-    val classes = be_dom_get_classes(node)
-    var j = 0
-    while j < classes.len():
-        if classes[j] == cls:
-            return true
-        j = j + 1
-    false
+    if (node.attr_mask & DOM_ATTR_CLASS_BIT) == 0u32 and (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32 and (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) == 0u32:
+        return false
+    be_dom_has_class_token(node.get_attr("class"), cls)
 
 # =========================================================================
 # Style Properties
@@ -262,13 +408,27 @@ pub fn node_set_style_property(node: BeDomNode, prop: text, value: text) -> BeDo
     next
 
 pub fn node_get_style_property(node: BeDomNode, prop: text) -> text:
-    """Get an inline style property value. Returns empty string if not set.
-
-    NOTE: Currently returns the display property only; extend as needed.
-    """
+    """Get an inline style property value. Returns empty string if not set."""
+    val target = prop.trim().lower()
+    val raw_style = be_dom_get_attr(node, "style")
+    var matched = ""
+    for decl in raw_style.split(";"):
+        val colon = decl.index_of(":")
+        if colon > 0:
+            val key = decl.substring(0, colon).trim().lower()
+            if key == target:
+                matched = decl.substring(colon + 1, decl.byte_len()).trim()
+    if matched != "":
+        return matched
     val s = node.style
-    if prop == "display":
+    if target == "display":
         return s.display
+    if target == "color":
+        return s.color
+    if target == "background" or target == "background-color":
+        return s.background_color
+    if target == "visibility":
+        return s.visibility
     ""
 
 # =========================================================================
@@ -316,3 +476,326 @@ pub fn node_children(node: BeDomNode) -> [BeDomNode]:
 pub fn node_tag_name(node: BeDomNode) -> text:
     """Return the tag name of the node."""
     be_dom_get_tag(node)
+
+# =========================================================================
+# Lossless UTF-8 / UTF-16 JsString <-> DOMString Boundary
+# =========================================================================
+
+val DOM_JS_TEXT_UNITS_KEY: text = "\u0000simple-dom-js-units"
+val DOM_JS_ATTR_UNITS_PREFIX: text = "\u0000simple-dom-attr-units:"
+
+fn _dom_attr_units_key(name: text) -> text:
+    DOM_JS_ATTR_UNITS_PREFIX + name
+
+pub struct DOMString:
+    value: JsString
+
+# reason: DOM/JS boundary byte, UTF-16 code-unit, and Unicode scalar lengths
+# @allow(primitive_api)
+pub struct DomStringLengths:
+    byte_len: i64
+    unit_len: i64
+    scalar_len: i64
+    well_formed: bool
+
+pub fn dom_string_from_js(js: JsString) -> DOMString:
+    """Zero-copy wrap of JsString as DOMString."""
+    DOMString(value: js)
+
+pub fn dom_string_to_js(ds: DOMString) -> JsString:
+    """Zero-copy unwrap of DOMString to JsString."""
+    ds.value
+
+pub fn dom_string_from_text(t: text) -> DOMString:
+    """Wrap validated UTF-8 text as DOMString without copying well-formed bytes."""
+    DOMString(value: js_string_from_text(t))
+
+# reason: UTF-16 code units are the ECMAScript/DOMString element type
+# @allow(primitive_api)
+pub fn dom_string_from_units(units: [u16]) -> DOMString:
+    """Build DOMString from exact UTF-16 code units (preserving lone surrogates)."""
+    DOMString(value: js_string_from_units(units))
+
+pub fn dom_string_to_text_lossy(ds: DOMString) -> text:
+    """Zero-copy text when well-formed; U+FFFD replacement on lone surrogates."""
+    js_string_to_text_lossy(ds.value)
+
+pub fn dom_string_to_text(ds: DOMString) -> Result<text, text>:
+    """Return exact text when well-formed, or Err when ill-formed."""
+    js_string_to_text(ds.value)
+
+# reason: DOMString well-formedness predicate
+# @allow(primitive_api)
+pub fn dom_string_is_well_formed(ds: DOMString) -> bool:
+    js_string_is_well_formed(ds.value)
+
+# reason: DOMString code-unit equality predicate
+# @allow(primitive_api)
+pub fn dom_string_equals(a: DOMString, b: DOMString) -> bool:
+    js_string_equals(a.value, b.value)
+
+# reason: UTF-16 code units are the ECMAScript/DOMString element type
+# @allow(primitive_api)
+pub fn dom_string_units(ds: DOMString) -> [u16]:
+    js_string_units(ds.value)
+
+# reason: UTF-16 code-unit indexed access
+# @allow(primitive_api)
+pub fn dom_string_unit_at(ds: DOMString, index: i64) -> i64:
+    js_string_unit_at(ds.value, index)
+
+# reason: byte length at the UTF-8/UTF-16 DOM boundary
+# @allow(primitive_api)
+pub fn dom_string_byte_len(ds: DOMString) -> i64:
+    js_string_byte_len(ds.value)
+
+# reason: UTF-16 code-unit length at the DOMString boundary
+# @allow(primitive_api)
+pub fn dom_string_unit_len(ds: DOMString) -> i64:
+    js_string_length(ds.value)
+
+# reason: Unicode scalar count at the DOMString boundary
+# @allow(primitive_api)
+pub fn dom_string_scalar_len(ds: DOMString) -> i64:
+    js_string_scalar_len(ds.value)
+
+pub fn dom_string_lengths(ds: DOMString) -> DomStringLengths:
+    """Expose byte, UTF-16 code-unit, and Unicode scalar lengths without redundant copies."""
+    DomStringLengths(
+        byte_len: js_string_byte_len(ds.value),
+        unit_len: js_string_length(ds.value),
+        scalar_len: js_string_scalar_len(ds.value),
+        well_formed: js_string_is_well_formed(ds.value)
+    )
+
+pub fn dom_string_concat(a: DOMString, b: DOMString) -> DOMString:
+    """Concatenate two DOMStrings, rejoining split surrogate pairs automatically."""
+    DOMString(value: js_string_concat(a.value, b.value))
+
+# reason: UTF-16 code-unit slice
+# @allow(primitive_api)
+pub fn dom_string_slice(ds: DOMString, start_unit: i64, end_unit: i64) -> DOMString:
+    DOMString(value: js_string_slice(ds.value, start_unit, end_unit))
+
+# reason: splits DOMString at a UTF-16 code-unit offset
+# @allow(primitive_api)
+pub fn dom_string_split_at(ds: DOMString, offset_units: i64) -> [DOMString]:
+    """Split DOMString at a UTF-16 code-unit offset, preserving lone surrogates."""
+    val total = js_string_length(ds.value)
+    var cut = offset_units
+    if cut < 0:
+        cut = 0
+    if cut > total:
+        cut = total
+    [
+        DOMString(value: js_string_slice(ds.value, 0, cut)),
+        DOMString(value: js_string_slice(ds.value, cut, total))
+    ]
+
+pub fn dom_string_split(ds: DOMString, sep: DOMString) -> [DOMString]:
+    """Split DOMString by code-unit separator, preserving lone surrogates in every piece."""
+    val total = js_string_length(ds.value)
+    val sep_len = js_string_length(sep.value)
+    if sep_len == 0:
+        var chars: [DOMString] = []
+        var i: i64 = 0
+        while i < total:
+            chars.push(DOMString(value: js_string_slice(ds.value, i, i + 1)))
+            i = i + 1
+        return chars
+    var parts: [DOMString] = []
+    var pos: i64 = 0
+    while pos <= total:
+        val hit = js_string_index_of(ds.value, sep.value, pos)
+        if hit < 0:
+            parts.push(DOMString(value: js_string_slice(ds.value, pos, total)))
+            break
+        parts.push(DOMString(value: js_string_slice(ds.value, pos, hit)))
+        pos = hit + sep_len
+    parts
+
+pub fn dom_string_normalize(ds: DOMString) -> DOMString:
+    """Canonicalize DOMString representation (rejoining any adjacent surrogate pairs)."""
+    match ds.value.shape:
+        JsStringShape.IllFormed:
+            DOMString(value: js_string_from_units(ds.value.units))
+        _:
+            ds
+
+fn _hex_digit(n: i64) -> text:
+    if n == 0: return "0"
+    if n == 1: return "1"
+    if n == 2: return "2"
+    if n == 3: return "3"
+    if n == 4: return "4"
+    if n == 5: return "5"
+    if n == 6: return "6"
+    if n == 7: return "7"
+    if n == 8: return "8"
+    if n == 9: return "9"
+    if n == 10: return "A"
+    if n == 11: return "B"
+    if n == 12: return "C"
+    if n == 13: return "D"
+    if n == 14: return "E"
+    "F"
+
+fn _hex_val_byte(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 65 and b <= 70: return b - 65 + 10
+    if b >= 97 and b <= 102: return b - 97 + 10
+    -1
+
+fn _encode_u16_units(units: [u16]) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < units.len():
+        val u = units[i] as i64
+        val d0 = (u >> 12) & 0xF
+        val d1 = (u >> 8) & 0xF
+        val d2 = (u >> 4) & 0xF
+        val d3 = u & 0xF
+        parts.push(_hex_digit(d0) + _hex_digit(d1) + _hex_digit(d2) + _hex_digit(d3))
+        i = i + 1
+    parts.join(",")
+
+fn _decode_u16_units(raw: text) -> [u16]:
+    if raw == "":
+        return []
+    val parts = raw.split(",")
+    var out: [u16] = []
+    var i = 0
+    while i < parts.len():
+        val tok = parts[i]
+        if tok.byte_len() > 0:
+            var acc: i64 = 0
+            var j = 0
+            while j < tok.byte_len():
+                val d = _hex_val_byte(tok.byte_at(j))
+                if d >= 0:
+                    acc = (acc * 16) + d
+                j = j + 1
+            out.push(acc as u16)
+        i = i + 1
+    out
+
+pub fn document_create_text_node_dom(content: DOMString) -> BeDomNode:
+    """Create a #text node preserving exact UTF-16 code units (including lone surrogates)."""
+    if js_string_is_well_formed(content.value):
+        return BeDomNode.text(content.value.wf)
+    var node = BeDomNode.text(js_string_to_text_lossy(content.value))
+    node.set_attr(DOM_JS_TEXT_UNITS_KEY, _encode_u16_units(content.value.units))
+    node
+
+pub fn node_set_text_content_dom(node: BeDomNode, content: DOMString) -> BeDomNode:
+    """Set text content from DOMString without lossy UTF-8 re-encoding on unpaired surrogates."""
+    var next = node
+    val text_node = document_create_text_node_dom(content)
+    next.children = [text_node]
+    next
+
+pub fn node_get_text_content_dom(node: BeDomNode) -> DOMString:
+    """Read concatenated DOMString across node/descendants, preserving lone surrogates."""
+    if node.tag_name == "#text":
+        val units_opt = node.get_attr_opt(DOM_JS_TEXT_UNITS_KEY)
+        match units_opt:
+            Some(encoded):
+                return DOMString(value: js_string_from_units(_decode_u16_units(encoded)))
+            None:
+                return DOMString(value: js_string_from_text(node.data))
+    var acc = js_string_from_text("")
+    var i = 0
+    while i < node.children.len():
+        val child_ds = node_get_text_content_dom(node.children[i])
+        acc = js_string_concat(acc, child_ds.value)
+        i = i + 1
+    DOMString(value: acc)
+
+pub fn node_set_attribute_dom(node: BeDomNode, name: text, value: DOMString) -> BeDomNode:
+    """Set an attribute from DOMString without losing unpaired surrogates."""
+    var next = node
+    val side_key = _dom_attr_units_key(name)
+    if js_string_is_well_formed(value.value):
+        next.set_attr(name, value.value.wf)
+        if next.has_attr(side_key):
+            next.remove_attr(side_key)
+        return next
+    next.set_attr(name, js_string_to_text_lossy(value.value))
+    next.set_attr(side_key, _encode_u16_units(value.value.units))
+    next
+
+pub fn node_get_attribute_dom(node: BeDomNode, name: text) -> DOMString?:
+    """Get an attribute as DOMString, preserving exact UTF-16 code units."""
+    if not be_dom_has_attr(node, name):
+        return None
+    val side_key = _dom_attr_units_key(name)
+    val units_opt = node.get_attr_opt(side_key)
+    match units_opt:
+        Some(encoded):
+            return Some(DOMString(value: js_string_from_units(_decode_u16_units(encoded))))
+        None:
+            return Some(DOMString(value: js_string_from_text(be_dom_get_attr(node, name))))
+
+# reason: UTF-16 code-unit offset for DOM Text.splitText
+# @allow(primitive_api)
+pub fn node_split_text_dom(parent: BeDomNode, child_idx: i32, offset_units: i64) -> BeDomNode:
+    """Split a #text child at `offset_units` UTF-16 code units into two #text children."""
+    var next = parent
+    val idx_i64 = child_idx.to_i64()
+    if idx_i64 < 0 or idx_i64 >= next.children.len():
+        return next
+    val target = next.children[idx_i64]
+    if target.tag_name != "#text":
+        return next
+    val ds = node_get_text_content_dom(target)
+    val halves = dom_string_split_at(ds, offset_units)
+    var left_node = document_create_text_node_dom(halves[0])
+    var right_node = document_create_text_node_dom(halves[1])
+    left_node.parent_id = next.node_id
+    right_node.parent_id = next.node_id
+    var new_kids: [BeDomNode] = []
+    var i: i64 = 0
+    while i < next.children.len():
+        if i == idx_i64:
+            new_kids.push(left_node)
+            new_kids.push(right_node)
+        else:
+            new_kids.push(next.children[i])
+        i = i + 1
+    next.children = new_kids
+    next
+
+pub fn node_normalize_dom(node: BeDomNode) -> BeDomNode:
+    """Merge adjacent #text children (rejoining split surrogate pairs) and drop empty #text nodes."""
+    var next = node
+    var out_kids: [BeDomNode] = []
+    var has_pending = false
+    var pending = js_string_from_text("")
+    var i = 0
+    while i < next.children.len():
+        val ch = next.children[i]
+        if ch.tag_name == "#text":
+            val ch_ds = node_get_text_content_dom(ch)
+            if js_string_length(ch_ds.value) > 0:
+                if has_pending:
+                    pending = js_string_concat(pending, ch_ds.value)
+                else:
+                    pending = ch_ds.value
+                    has_pending = true
+        else:
+            if has_pending:
+                var merged = document_create_text_node_dom(DOMString(value: pending))
+                merged.parent_id = next.node_id
+                out_kids.push(merged)
+                has_pending = false
+                pending = js_string_from_text("")
+            var norm_child = node_normalize_dom(ch)
+            norm_child.parent_id = next.node_id
+            out_kids.push(norm_child)
+        i = i + 1
+    if has_pending:
+        var merged = document_create_text_node_dom(DOMString(value: pending))
+        merged.parent_id = next.node_id
+        out_kids.push(merged)
+    next.children = out_kids
+    next

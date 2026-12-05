@@ -1,0 +1,117 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, mir, enum, av_fix
+"""
+# Multi-field & generic enum array payload lowering + DictLit typed rebind
+
+Regression lock for 0xC0000005 AV clusters caused by un-decoded array slots
+extracted from multi-field or instantiated enum payloads (where `.len()`
+consulted HIR type -> `rt_array_len`, while `[i]` consulted
+`local_is_runtime_array` -> raw GEP+load off the SplArray header):
+
+1. `HirExprKind.DictLit(entries, _, _)` in `interpreter_expr.spl` (`entries_t`)
+2. Multi-field enum variant `[Struct]` / `[(i64, i64)]` payloads (`Call`, `DictLit`)
+3. Annotated `val xs: [T] = payload` / `var xs: [T] = payload` over erased slots
+4. Generic `Box<T>` enum payloads instantiated to `[T]` / `Dict<K, V>`
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+struct PayloadArg:
+    name: text?
+    value_id: i64
+
+enum ExprPayloadShape:
+    Unit
+    Call(i64, [PayloadArg])
+    DictLit(entries: [(i64, i64)], a: i64, b: i64)
+
+enum DictPayloadShape:
+    Empty
+    Pair(i64, i64)
+
+fn sum_generic_result_array(res: Result<[i64], text>, bonus: i64) -> i64:
+    match res:
+        case Ok(xs):
+            var acc = bonus
+            for i in 0..xs.len():
+                acc = acc + xs[i]
+            acc
+        case Err(_):
+            0
+
+fn sum_call_args_val(shape: ExprPayloadShape) -> i64:
+    match shape:
+        case ExprPayloadShape.Call(_, raw_args):
+            val typed_args: [PayloadArg] = raw_args
+            var acc = 0
+            var i = 0
+            while i < typed_args.len():
+                val item: PayloadArg = typed_args[i]
+                acc = acc + item.value_id
+                i = i + 1
+            acc
+        case _:
+            -1
+
+fn sum_call_args_var(shape: ExprPayloadShape) -> i64:
+    match shape:
+        case ExprPayloadShape.Call(_, raw_args):
+            var typed_args: [PayloadArg] = raw_args
+            var acc = 0
+            for item in typed_args:
+                acc = acc + item.value_id
+            acc
+        case _:
+            -1
+
+fn sum_dict_entries(shape: ExprPayloadShape) -> i64:
+    match shape:
+        case ExprPayloadShape.DictLit(entries, _, _):
+            var acc = 0
+            for i in 0..entries.len():
+                val entry = entries[i]
+                acc = acc + entry[0] + entry[1]
+            acc
+        case _:
+            -1
+
+fn sum_unused_dict_shape(shape: DictPayloadShape) -> i64:
+    match shape:
+        case DictPayloadShape.Pair(a, b): a + b
+        case DictPayloadShape.Empty: 0
+
+describe "enum tuple array payload AV regressions":
+    it "indexes multi-field Call array payload via val typed rebind":
+        val node = ExprPayloadShape.Call(7, [
+            PayloadArg(name: Some("first"), value_id: 11),
+            PayloadArg(name: None, value_id: 31)
+        ])
+        expect(sum_call_args_val(node)).to_equal(42)
+
+    it "iterates multi-field Call array payload via var typed rebind":
+        val node = ExprPayloadShape.Call(9, [
+            PayloadArg(name: None, value_id: 15),
+            PayloadArg(name: Some("second"), value_id: 25)
+        ])
+        expect(sum_call_args_var(node)).to_equal(40)
+
+    it "indexes multi-field DictLit-style tuple array payload directly":
+        val node = ExprPayloadShape.DictLit(entries: [(3, 4), (10, 20)], a: 1, b: 2)
+        expect(sum_dict_entries(node)).to_equal(37)
+
+    it "indexes generic Result enum payload instantiated to an array":
+        val res: Result<[i64], text> = Ok([5, 6, 7])
+        expect(sum_generic_result_array(res, 2)).to_equal(20)
+
+    it "pins DictLit typed rebind and MIR array container guards in source":
+        val interp_src = file_read("src/compiler/70.backend/backend/interpreter_expr.spl")
+        expect(interp_src).to_contain("val entries_t: [(HirExpr, HirExpr)] = entries")
+        val fn_lower_src = file_read("src/compiler/50.mir/_MirLowering/function_lowering.spl")
+        expect(fn_lower_src).to_contain("array_type_disc = _sffi_hir_type_discriminant(HirTypeKind.Array(")
+        val stmts_src = file_read("src/compiler/50.mir/mir_lowering_stmts.spl")
+        expect(stmts_src).to_contain("me stamp_declared_container_flags_v1(")
+        val payload_src = file_read("src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl")
+        expect(payload_src).to_contain("HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _)")
+        val switch_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(switch_src).to_contain("elif not self.is_generic_enum_constructor_owner(tuple_owner_key):")

@@ -1,42 +1,146 @@
 """
 # sj plan entry
 
-Separate entry point for `sj plan <legacy-argv...>`. This exists as its own
-binary entry rather than an arm inside `src/app/sj/main.spl` because Simple
-resolves `use` eagerly: measured 2026-09-05 with `strace -e trace=openat`, a
-single `use app.sj.integrate_plan` in `main.spl` caused `sj --help` to open
-`src/app/sj/integrate_plan.spl`, `src/app/sj/lifecycle_policy.spl` and
-`src/lib/scv/lifecycle/**` 4 times each, where the unmodified file opened them
-zero times. `src/app/sj/main.spl` is the landing path (`scripts/check/land.shs`
-runs `sj git push --bookmark main` through it), so a parse break anywhere in the
-lifecycle modules would have broken every push. Keeping that import graph off
-`main.spl` confines the blast radius to this subcommand.
-
-Dry-run only: this entry prints a typed plan and exits. It mutates nothing.
+Separate entry point for `sj plan <legacy-argv...>` and `sj integrate --dry-run`.
+Dry-run only: this entry prints a typed plan, persists an audit record, and exits.
+It mutates no refs.
 """
 
 use std.io_runtime
 use std.io.{file_read}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.env_ops.{env_get}
+use app.io.process_ops.{process_run}
+use std.scv.lifecycle.audit.{OperationAuditInput, lifecycle_operation_audit, lifecycle_operation_record}
+use std.scv.lifecycle.store.{lifecycle_store_write, lifecycle_store_path}
+use std.scv.lifecycle.identity.{scv_change_id_trailer_parse, scv_change_id_trailer_format, lifecycle_identity_fsck}
 use app.sj.integrate_plan.{
+    IntegratePlanContext,
+    IntegrateRequest,
+    LegacyPlanReport,
+    empty_integrate_plan_context,
+    plan_integrate_with_context,
     legacy_argv_integrate_plan_with_policy,
+    parse_integrate_root_flag,
     PROTECTED_REF_POLICY_PATH,
     PROTECTED_GATE_MANIFEST_PATH
 }
 
 extern fn rt_cli_get_args() -> [text]
 
-fn main() -> i64:
-    # The entry reads the committed authority sources; the planner itself stays
-    # pure. `file_read` yields "" for an absent or unreadable path, which the
-    # planner treats as fail-closed ERROR rather than a silent admission.
-    val report = legacy_argv_integrate_plan_with_policy(
-        sj_plan_legacy_args(),
-        file_read(PROTECTED_REF_POLICY_PATH),
-        file_read(PROTECTED_GATE_MANIFEST_PATH)
+fn _git_trimmed(args: [text]) -> text:
+    val (stdout, _stderr, code) = process_run("git", args)
+    if code == 0:
+        return stdout.trim()
+    ""
+
+fn discover_integrate_plan_context(argv: [text]) -> IntegratePlanContext:
+    val env_rev = env_get("SJ_REV")
+    val rev = if env_rev != "": env_rev else: _git_trimmed(["rev-parse", "HEAD"])
+    val env_base = env_get("SJ_BASE")
+    val upstream = _git_trimmed(["rev-parse", '@{u}'])
+    var base = env_base
+    if base == "":
+        base = _git_trimmed(["merge-base", "HEAD", '@{u}'])
+    if base == "" and upstream != "":
+        base = upstream
+    if base == "":
+        base = _git_trimmed(["rev-parse", "HEAD~1"])
+
+    val env_expected = env_get("SJ_EXPECTED_REMOTE")
+    val expected = if env_expected != "": env_expected elif upstream != "": upstream else: base
+    val observed = if upstream != "": upstream else: expected
+
+    var change_id = env_get("SJ_CHANGE_ID")
+    if change_id == "" and rev != "":
+        val (msg_out, _msg_err, msg_code) = process_run("git", ["log", "-1", "--format=%B", "HEAD"])
+        if msg_code == 0:
+            val trailer = scv_change_id_trailer_parse(msg_out)
+            if trailer.is_some():
+                change_id = trailer.unwrap()
+
+    var actor_name = env_get("SJ_ACTOR")
+    if actor_name == "":
+        actor_name = env_get("GIT_AUTHOR_NAME")
+    if actor_name == "":
+        actor_name = _git_trimmed(["config", "user.name"])
+    if actor_name == "":
+        actor_name = env_get("USER")
+    if actor_name == "":
+        actor_name = env_get("USERNAME")
+
+    val env_auth = env_get("SJ_AUTHORITY")
+    val authority = if env_auth != "": env_auth else: "sj.integrate"
+
+    var gates: [text] = []
+    val env_gate = env_get("SJ_GATE")
+    if env_gate != "":
+        for g in env_gate.split(","):
+            val trimmed = g.trim()
+            if trimmed != "":
+                gates.push(trimmed)
+
+    val tree_digest = if rev != "": _git_trimmed(["rev-parse", 'HEAD^{tree}']) else: ""
+    IntegratePlanContext(
+        change_id: change_id,
+        revision_id: rev,
+        base_revision_id: base,
+        expected_remote_revision: expected,
+        observed_remote_revision: observed,
+        actor: actor_name,
+        authority: authority,
+        gates: gates,
+        reviewer: actor_name,
+        tree_digest: tree_digest,
+        created_at: "dry-run"
+    )
+
+fn sj_plan_run(argv: [text]) -> i64:
+    val policy_payload = file_read(PROTECTED_REF_POLICY_PATH)
+    val manifest_payload = file_read(PROTECTED_GATE_MANIFEST_PATH)
+    if argv.contains("--legacy-only"):
+        val legacy_report = legacy_argv_integrate_plan_with_policy(argv, policy_payload, manifest_payload)
+        for line in legacy_report.lines:
+            print(line)
+        return legacy_report.exit_code
+    val ctx = discover_integrate_plan_context(argv)
+    val root = parse_integrate_root_flag(argv)
+    val (report, request) = plan_integrate_with_context(
+        argv,
+        ctx,
+        policy_payload,
+        manifest_payload
     )
     for line in report.lines:
         print(line)
+    if request.dry_run and report.operation_kind != "":
+        val actor_name = if request.actor != "": request.actor else: "sj-cli"
+        val authority = if request.authority != "": request.authority else: "sj.observe"
+        val entity_id = if report.entity_id != "": report.entity_id else: "unknown"
+        val input_payload = report.operation_kind + "|" + entity_id + "|" + request.revision_id + "|" + request.base_revision_id + "|" + request.target_ref
+        val audit = lifecycle_operation_audit(OperationAuditInput(
+            operation_kind: report.operation_kind,
+            entity_id: entity_id,
+            actor_id: actor_name,
+            authority: authority,
+            policy_digest: request.policy_digest,
+            input_digest: sha256_text(input_payload),
+            output_digest: sha256_text(report.lines.join("\n")),
+            state: report.verdict
+        ))
+        val audit_rec = lifecycle_operation_record(audit)
+        val audit_path = lifecycle_store_path(root, audit_rec)
+        if lifecycle_store_write(root, audit_rec):
+            print("  audit record    : " + audit.operation_id + " (" + audit_path + ")")
+        val trailer = scv_change_id_trailer_format(entity_id)
+        if trailer != "":
+            print("  change trailer  : " + trailer)
+        if argv.contains("--fsck"):
+            print("  identity fsck   : " + lifecycle_identity_fsck(root))
     report.exit_code
+
+fn main() -> i64:
+    sj_plan_run(sj_plan_legacy_args())
 
 fn sj_plan_legacy_args() -> [text]:
     sj_plan_legacy_args_from(rt_cli_get_args())
@@ -61,4 +165,4 @@ fn sj_plan_legacy_args_from(all_args: [text]) -> [text]:
         i = i + 1i64
     args
 
-export sj_plan_legacy_args_from
+export sj_plan_legacy_args_from, sj_plan_run, discover_integrate_plan_context

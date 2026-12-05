@@ -582,13 +582,24 @@ pub fn shard_threads_tree_cap_for(requested: i64, budget_kb: i64,
 # live worker yields [] so admission keeps the static cap.
 pub fn shard_commit_live_footprint_v1(base_headroom_kib: i64, now_headroom_kib: i64, live: i64) -> [i64]:
     var out: [i64] = []
-    if base_headroom_kib < 0 or now_headroom_kib < 0 or live <= 0: return out
-    val used = if base_headroom_kib > now_headroom_kib: base_headroom_kib - now_headroom_kib else: 0
+    val per_worker = shard_commit_live_per_worker_kib_v1(base_headroom_kib, now_headroom_kib, live)
+    if per_worker < 0: return out
     var i = 0
     while i < live:
-        out = out.push(used / live)
+        out = out.push(per_worker)
         i = i + 1
     out
+
+# Every entry of shard_commit_live_footprint_v1, or -1 when that array is
+# empty (unknown headroom or no live worker). run_ledger_shards refills its
+# live_private array in place with it: a fresh array per probe is never
+# reclaimed in the native coordinator.
+# reason: pure KiB split of the pool's commit use, sibling of shard_commit_live_footprint_v1
+@allow(primitive_api)
+pub fn shard_commit_live_per_worker_kib_v1(base_headroom_kib: i64, now_headroom_kib: i64, live: i64) -> i64:
+    if base_headroom_kib < 0 or now_headroom_kib < 0 or live <= 0: return -1
+    val used = if base_headroom_kib > now_headroom_kib: base_headroom_kib - now_headroom_kib else: 0
+    used / live
 
 pub fn shard_commit_estimate_kib_v1(static_kib: i64, observed_peak_kib: i64) -> i64:
     if observed_peak_kib > static_kib: observed_peak_kib else: static_kib
@@ -733,6 +744,45 @@ pub fn shard_pool_spawn_admit_v1(headroom_kib: i64, reserve_kib: i64,
         return false
     shard_pool_tree_admit_v1(tree_worker_budget_kib, est_kib, live_private_kib, live_count)
 
+# Live per-worker estimate (KiB) during a `run_ledger_shards` loop.
+# Before any worker completes (and with no prior persisted peak), keeps the
+# conservative `static_kib * 2` warmup guard so unmeasured cold waves do not
+# over-admit. Once at least one worker completes cleanly in this run
+# (`completed_peak_kib > 0`), its measured full-lifecycle peak (plus the 25%
+# margin in `shard_commit_unmeasured_estimate_kib_v1`) replaces the blind 2x
+# fallback so subsequent workers unlock full multi-core parallelism instead of
+# staying trapped at 1 core for the entire run.
+# reason: live KiB worker estimate combining recorded, completed, and live peaks
+@allow(primitive_api)
+pub fn shard_pool_live_estimate_kib_v1(static_kib: i64, recorded_peak_kib: i64,
+        completed_peak_kib: i64, observed_peak_kib: i64,
+        override_kib: i64, est_cap_kib: i64) -> i64:
+    val effective_recorded = if completed_peak_kib > recorded_peak_kib:
+        completed_peak_kib
+    else:
+        recorded_peak_kib
+    val base = shard_commit_unmeasured_estimate_kib_v1(static_kib, effective_recorded, override_kib)
+    shard_worker_estimate_clamped_kib_v1(shard_commit_estimate_kib_v1(base, observed_peak_kib), est_cap_kib)
+
+# Actual concurrent peer-shard count that admission can currently hold for
+# `SIMPLE_NATIVE_FILE_WORKERS` inside a spawned MIR worker. Prevents a worker
+# from dividing `--threads` across ghost peer shards that live admission
+# refused to launch.
+# reason: pure peer-shard count simulation over KiB memory admission bounds
+@allow(primitive_api)
+pub fn shard_pool_admitted_peer_count_v1(configured_peers: i64, dynamic_window: i64,
+        headroom_kib: i64, reserve_kib: i64, tree_worker_budget_kib: i64,
+        est_kib: i64) -> i64:
+    var limit = if configured_peers > 0: configured_peers else: 1
+    if dynamic_window > 0 and dynamic_window < limit:
+        limit = dynamic_window
+    var live: [i64] = []
+    while live.len() < limit and
+            shard_pool_spawn_admit_v1(headroom_kib, reserve_kib,
+                tree_worker_budget_kib, est_kib, live, live.len()):
+        live = live.push(0)
+    if live.len() < 1: 1 else: live.len()
+
 # Pure model of wave-0 initial pool admission (`run_ledger_shards`): counts how
 # many workers wave 0 admits at startup given window, headroom, tree worker
 # budget, static estimate, recorded peak, and override.
@@ -752,20 +802,67 @@ pub fn shard_pool_wave0_admitted_count_v1(window_size: i64, pending_count: i64,
         live = live.push(0)
     live.len()
 
+# Live host/cgroup headroom (KiB): min(max(0, MemAvailable - reserve), cgroup spare).
+# Returns -1 when neither host memory nor cgroup spare is known.
+@allow(primitive_api) # reason: KiB spare arithmetic over host/cgroup probes
+pub fn shard_pool_live_headroom_kib_v1(avail_kib: i64, cgroup_spare_kib: i64, reserve_kib: i64) -> i64:
+    val host_spare = if avail_kib > 0:
+        if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
+    else:
+        -1
+    if cgroup_spare_kib >= 0 and host_spare >= 0:
+        if cgroup_spare_kib < host_spare: cgroup_spare_kib else: host_spare
+    elif cgroup_spare_kib >= 0:
+        cgroup_spare_kib
+    else:
+        host_spare
+
+# Live dynamic dispatch window for shard pools: scales down when host
+# MemAvailable, cgroup spare, or idle CPUs drop, and recovers up toward
+# `configured_window` bounded by `host_max_threads` and `effective_cpus`.
+@allow(primitive_api) # reason: KiB memory headroom and CPU slot scaling for shard dispatch loop
+pub fn shard_pool_live_window_target_v1(configured_window: i64, host_max_threads: i64,
+        effective_cpus: i64, idle_cpu: i64, current_live: i64,
+        avail_kib: i64, cgroup_spare_kib: i64, reserve_kib: i64, est_kib: i64) -> i64:
+    var target = if configured_window > 0: configured_window else: 1
+    if host_max_threads > 0 and host_max_threads < target:
+        target = host_max_threads
+    if effective_cpus > 0 and effective_cpus < target:
+        target = effective_cpus
+    if idle_cpu >= 0:
+        val live_now = if current_live > 0: current_live else: 0
+        val cpu_room = idle_cpu + live_now
+        val clamped_cpu = if cpu_room > 0: cpu_room else: 1
+        if clamped_cpu < target:
+            target = clamped_cpu
+    val live_headroom = shard_pool_live_headroom_kib_v1(avail_kib, cgroup_spare_kib, reserve_kib)
+    if live_headroom >= 0 and est_kib > 0:
+        val mem_fit = live_headroom / est_kib
+        val clamped_mem = if mem_fit > 0: mem_fit else: 1
+        if clamped_mem < target:
+            target = clamped_mem
+    if target < 1: 1 else: target
+
 # ===== per-worker estimate and tree-budget clamp (phase 4) ===================
 #
 # 2026-10-27 phase 3 (stage2 e4746b05): 21 per-file workers peaked at 72.2 GB
 # (~3.4 GB mean, >= 5.6 GB max) while admission priced them at 2.5 GB, and the
 # declared 90 GB tree budget exceeded the 64 GB cap. The coordinator's peak is
-# never a worker estimate. Precedence: a deliberate override, else
-# max(default SHARD_*_WORKER_KB_V1, max recorded worker peak): measurement can
+# never a worker estimate. Precedence: an explicit override is honored as-is
+# when no worker peak is recorded; once a worker peak IS recorded, keep its 25%
+# margin with the override as a floor (matching
+# shard_commit_unmeasured_estimate_kib_v1) so an override does not hide a
+# higher recorded peak at start-time worker logging. Without an override:
+# max(default SHARD_*_WORKER_KB_V1, max recorded worker peak) — measurement can
 # only raise the estimate, never lower it (a light-lane record must not
 # loosen the next heavy run).
 pub fn shard_worker_estimate_kib_v1(default_kb: i64, worker_peaks_kib: [i64], override_kb: i64 = 0) -> i64:
-    if override_kb > 0: return override_kb
     var best: i64 = 0
     for p in worker_peaks_kib:
         if p > best: best = p
+    if override_kb > 0:
+        if best <= 0: return override_kb
+        return shard_commit_estimate_kib_v1(override_kb, shard_measured_estimate_kib_v1(best))
     if best > default_kb: best else: default_kb
 
 # Built-in default of the free RAM/commit floor (24 GiB); the live value is
@@ -1086,11 +1183,14 @@ pub fn shard_tree_budget_kb_for(declared_kb: i64, cgroup_kb: i64) -> i64:
 # spawn (its peak_live_workers line reports what really ran).
 pub const SHARD_FLOOR_UNKNOWN_PARENT_KB_V1: i64 = 4194304
 
+fn shard_floor_needs_host_measurements_v1(requested: i64, cap: i64, tree_kb: i64, budget_kb: i64) -> bool:
+    requested >= 2 and cap < 2 and tree_kb > 0 and budget_kb > 0
+
 pub fn shard_threads_guarded_floor_v1(requested: i64, cap: i64, tree_kb: i64,
         avail_kb: i64, headroom_kb: i64, budget_kb: i64, parent_peak_kb: i64,
         rss_mode: text) -> i64:
-    if requested < 2 or cap >= 2: return cap
-    if rss_mode != "enforce" or tree_kb <= 0 or budget_kb <= 0: return cap
+    if not shard_floor_needs_host_measurements_v1(requested, cap, tree_kb, budget_kb): return cap
+    if rss_mode != "enforce": return cap
     if avail_kb <= 0 or headroom_kb < 0 or tree_kb > avail_kb - headroom_kb: return cap
     val parent_kb = if parent_peak_kb >= 0: parent_peak_kb else: SHARD_FLOOR_UNKNOWN_PARENT_KB_V1
     if budget_kb > (tree_kb - parent_kb) / 2: return cap
@@ -1120,6 +1220,57 @@ pub fn shard_standalone_host_cap_v1(requested: i64, budget_kb: i64,
     if slots >= requested: return requested
     slots
 
+# Standalone and calibrated-tree admission cap after resolving host/tree probes:
+# - Never double-deducts host reserve (`headroom_kb`) from `pct_ceiling_kb`:
+#   free RAM reserves `max(headroom_kb, parent_peak_kb)`, while `pct_ceiling_kb`
+#   and `tree_kb` reserve only `max(0, parent_peak_kb)`.
+# - Treats `host_pct > 60` consistently as lifting the legacy 60% haircut.
+# reason: deterministic unit-testable admission arithmetic over KiB memory limits
+@allow(primitive_api)
+pub fn shard_threads_mem_cap_for_v1(bounded: i64, budget_kb: i64, parent_peak_kb: i64,
+        avail_kb: i64, declared_kb: i64, cgroup_kb: i64, rss_cap: i64,
+        headroom_kb: i64, host_pct: i64, total_kib: i64, host_clamp: bool) -> i64:
+    val cap_kb = shard_pool_cap_kb_for_v1(rss_cap, cgroup_kb)
+    val tree_kb = shard_tree_budget_kb_for(declared_kb, if parent_peak_kb >= 0: cap_kb else: cgroup_kb)
+    val pct_ceiling_kb = if host_pct > 0: shard_host_ram_ceiling_kib_v1(total_kib, host_pct) else: 0
+    val pct_worker_budget = if pct_ceiling_kb > 0:
+        if parent_peak_kb > 0:
+            if pct_ceiling_kb > parent_peak_kb: pct_ceiling_kb - parent_peak_kb else: 0
+        else:
+            pct_ceiling_kb
+    else:
+        0
+    val standalone_calibrated = host_clamp and tree_kb <= 0 and cap_kb <= 0 and headroom_kb > 0
+    val effective = shard_pool_effective_budget_for_v1(avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb)
+    val use_calibrated_tree = (host_pct > 60 or
+        (headroom_kb > 0 and headroom_kb < BUILD_MEMORY_RESERVE_CAP_KIB_V1 and
+            (parent_peak_kb < 0 or tree_kb > 2 * SHARD_FLOOR_UNKNOWN_PARENT_KB_V1))) and
+        effective >= 0 and (tree_kb > 0 or cap_kb > 0)
+    if standalone_calibrated:
+        var cap = shard_standalone_host_cap_v1(bounded, budget_kb, avail_kb, headroom_kb, parent_peak_kb)
+        if pct_ceiling_kb > 0:
+            var pct_slots = shard_pool_workers_v1(pct_worker_budget, budget_kb)
+            if parent_peak_kb < 0 and pct_slots < 1 and pct_worker_budget > 0:
+                pct_slots = 1
+            if pct_slots < cap:
+                cap = pct_slots
+        return cap
+    if use_calibrated_tree:
+        var budget_for_workers = effective
+        if pct_ceiling_kb > 0 and pct_worker_budget < budget_for_workers:
+            budget_for_workers = pct_worker_budget
+        if parent_peak_kb >= 0 and tree_kb > 0:
+            val tree_rem = if tree_kb > parent_peak_kb: tree_kb - parent_peak_kb else: 0
+            if tree_rem < budget_for_workers:
+                budget_for_workers = tree_rem
+        var slots = shard_pool_workers_v1(budget_for_workers, budget_kb)
+        if parent_peak_kb < 0 and slots < 1 and budget_for_workers > 0:
+            slots = 1
+        return if slots > bounded: bounded else: slots
+    if parent_peak_kb >= 0:
+        return shard_threads_parent_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp, parent_peak_kb)
+    shard_threads_tree_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp)
+
 pub fn shard_threads_mem_cap(requested: i64, budget_kb: i64, parent_peak_kb: i64 = -1) -> i64:
     if requested <= 1 and parent_peak_kb < 0:
         return requested
@@ -1136,32 +1287,10 @@ pub fn shard_threads_mem_cap(requested: i64, budget_kb: i64, parent_peak_kb: i64
     val tree_kb = shard_tree_budget_kb_for(declared_kb, if parent_peak_kb >= 0: cap_kb else: cgroup_kb)
     val headroom_kb = shard_tree_headroom_kib_v1()
     val host_pct = host_limit_i64("tree_rss_host_pct", 0)
-    val pct_ceiling_kb = if host_pct > 0: shard_host_ram_ceiling_kib_v1(build_host_memory_total_kib(), host_pct) else: 0
-    val standalone_calibrated = host_clamp and tree_kb <= 0 and cap_kb <= 0 and headroom_kb > 0
-    val standalone_avail_kb = if pct_ceiling_kb > 0 and avail_kb > pct_ceiling_kb: pct_ceiling_kb else: avail_kb
+    val total_kib = if host_pct > 0: build_host_memory_total_kib() else: 0
     val effective = shard_pool_effective_budget_for_v1(avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb)
-    val use_calibrated_tree = (host_pct > 75 or
-        (headroom_kb > 0 and headroom_kb < BUILD_MEMORY_RESERVE_CAP_KIB_V1 and
-            (parent_peak_kb < 0 or tree_kb > 2 * SHARD_FLOOR_UNKNOWN_PARENT_KB_V1))) and
-        effective >= 0 and (tree_kb > 0 or cap_kb > 0)
-    val cap0 = if standalone_calibrated:
-        shard_standalone_host_cap_v1(bounded, budget_kb, standalone_avail_kb, headroom_kb, parent_peak_kb)
-    elif use_calibrated_tree:
-        var budget_for_workers = effective
-        if pct_ceiling_kb > 0 and budget_for_workers > pct_ceiling_kb:
-            budget_for_workers = pct_ceiling_kb
-        if parent_peak_kb >= 0 and tree_kb > 0:
-            val tree_rem = if tree_kb > parent_peak_kb: tree_kb - parent_peak_kb else: 0
-            if tree_rem < budget_for_workers:
-                budget_for_workers = tree_rem
-        var slots = shard_pool_workers_v1(budget_for_workers, budget_kb)
-        if parent_peak_kb < 0 and slots < 1 and budget_for_workers > 0:
-            slots = 1
-        if slots > bounded: bounded else: slots
-    elif parent_peak_kb >= 0:
-        shard_threads_parent_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp, parent_peak_kb)
-    else:
-        shard_threads_tree_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp)
+    val cap0 = shard_threads_mem_cap_for_v1(bounded, budget_kb, parent_peak_kb,
+        avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb, host_pct, total_kib, host_clamp)
     var cap = cap0
     if parent_peak_kb >= 0:
         if effective >= 0:
@@ -1170,14 +1299,15 @@ pub fn shard_threads_mem_cap(requested: i64, budget_kb: i64, parent_peak_kb: i64
             val clamp_workers = shard_pool_workers_v1(effective, budget_kb)
             if clamp_workers < cap: cap = clamp_workers
         print "[hir-shard] admission worker estimate={budget_kb} kB (coordinator peak {parent_peak_kb} kB reserved for the coordinator only); warmup pool only, RSS guard authoritative"
-    # The floor needs measured host free memory even when the host clamp is off.
-    val floor_avail_kb = if avail_kb > 0: avail_kb else: shard_mem_available_kb()
-    val floor_headroom_kb = shard_tree_headroom_kib_v1()
-    val floored = shard_threads_guarded_floor_v1(bounded, cap, tree_kb, floor_avail_kb,
-        floor_headroom_kb, budget_kb, parent_peak_kb, env_get("SIMPLE_BOOTSTRAP_RSS_CAP_MODE") ?? "")
-    if floored != cap:
-        print "[shard] parallel floor: admission cap {cap} -> {floored} under the enforcing RSS guard (tree {tree_kb} kB <= free {floor_avail_kb} - headroom {floor_headroom_kb} kB, fits 2 x {budget_kb} kB); live commit admission still gates each spawn"
-        cap = floored
+    if shard_floor_needs_host_measurements_v1(bounded, cap, tree_kb, budget_kb):
+        # The floor needs measured host free memory even when the host clamp is off.
+        val floor_avail_kb = if avail_kb > 0: avail_kb else: shard_mem_available_kb()
+        val floor_headroom_kb = shard_tree_headroom_kib_v1()
+        val floored = shard_threads_guarded_floor_v1(bounded, cap, tree_kb, floor_avail_kb,
+            floor_headroom_kb, budget_kb, parent_peak_kb, env_get("SIMPLE_BOOTSTRAP_RSS_CAP_MODE") ?? "")
+        if floored != cap:
+            print "[shard] parallel floor: admission cap {cap} -> {floored} under the enforcing RSS guard (tree {tree_kb} kB <= free {floor_avail_kb} - headroom {floor_headroom_kb} kB, fits 2 x {budget_kb} kB); live commit admission still gates each spawn"
+            cap = floored
     if cap < requested:
         print "[shard] threads={cap} (requested {requested}, host max_threads bound={bounded}, available={avail_kb} kB, tree budget={tree_kb} kB (declared {declared_kb} kB, cgroup memory.max {cgroup_kb} kB), worker budget={budget_kb} kB, parent peak={parent_peak_kb} kB)"
     cap
@@ -1235,6 +1365,19 @@ pub fn build_memory_reserve_kib() -> i64:
     if host_kib > 0:
         return build_memory_reserve_kib_for(field, 0, host_kib)
     build_memory_reserve_kib_for(field, build_host_memory_total_kib())
+
+# Fast start-gate admit when available RAM already meets the 24 GiB cap and no
+# explicit reserve override is configured (avoids spawning Windows PowerShell).
+@allow(primitive_api)
+pub fn build_memory_start_admits_without_total_probe_v1(
+        available_kib: i64, reserve_bytes_field: text, host_reserve_kib: i64) -> bool:
+    if available_kib <= 0:
+        return true
+    if shard_mem_available_kb_from_field(reserve_bytes_field) > 0:
+        return false
+    if host_reserve_kib > 0:
+        return false
+    available_kib >= BUILD_MEMORY_RESERVE_CAP_KIB_V1
 
 # "" admits; otherwise the refusal message. Headroom <= 0 means it could not
 # be measured, which admits (same rule as disk admission).

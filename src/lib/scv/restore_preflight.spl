@@ -6,9 +6,11 @@
 # claim.
 
 use app.io.mod.{file_exists, file_size}
-use std.common.io.read_only_file_view.{read_only_file_view_read_beneath_bounded_v1}
+use std.nogc_sync_mut.io.read_only_file_view.{read_only_file_view_read_beneath_bounded_v1}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io.path_identity.{path_entry_present, path_final_existing, path_identity_contains}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional}
 use std.scv.core.{scv_object_path, scv_chunk_path, scv_object_ref_safe, scv_worktree_path_safe, scv_rel_path}
 use std.scv.store.{scv_repo_exists, scv_hash_text, scv_restore_bookmarks_error,
     scv_content_id_for_u8}
@@ -159,7 +161,26 @@ fn _restore_preflight_bookmarks_v1(root: text, rows: text) -> text:
     ""
 
 fn _restore_preflight_pending_wal_v1(root: text) -> text:
-    val path = "{root}/.scv/journal/wal.log"
+    val journal_dir = "{root}/.scv/journal"
+    val j_entries = dir_list_optional("{root}/.scv")
+    if j_entries.is_some():
+        var has_journal = false
+        for name in j_entries!:
+            if name == "journal":
+                has_journal = true
+        if not has_journal:
+            return ""
+    if not dir_is_real_no_follow(journal_dir):
+        return "ERROR repository WAL path unreadable\n"
+    val wal_entries = dir_list_optional(journal_dir)
+    if wal_entries.is_some():
+        var has_wal = false
+        for name in wal_entries!:
+            if name == "wal.log":
+                has_wal = true
+        if not has_wal:
+            return ""
+    val path = "{journal_dir}/wal.log"
     val present = match path_entry_present(path):
         Ok(value): value
         Err(_): return "ERROR repository WAL path unreadable\n"
@@ -478,6 +499,6 @@ fn scv_restore_preflight(root: text, op: text) -> text:
         val rel = trimmed.split("|")[0]
         if not target_paths.contains_key(rel):
             deleted_count = deleted_count + 1
-    "preflight complete target={op} current={head} writes={target_count} deletes={deleted_count} operation_id_integrity=unavailable mutation=unsupported recovery=unsupported atomicity=unclaimed\n"
+    "preflight complete target={op} current={head} writes={target_count} deletes={deleted_count} operation_id_integrity=unavailable mutation=staged-journal-v1 recovery=supported dirfd_openat2=host-dependent\n"
 
 export scv_restore_preflight

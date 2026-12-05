@@ -620,3 +620,350 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 - The pooled census `submits=`/`fences=` still read 0 against real submits. That is
   documented at `gpu_boundary_audit.spl:154-156` as unusable; the gate reads the
   `sffi_submit_and_wait` timing bucket. Do not re-report this as a new finding.
+
+## cuda_vulkan hybrid lane provenance and the two-device split (2026-11-30)
+
+- **present() then read reported `host_cache_after_device_copy handle=0`.**
+  `CudaVulkanBackend.present()` drains both APIs and calls `vk.present()`,
+  which downloads the shared `vk_ext_fb` into the Vulkan host cache and clears
+  `dirty`; the next read took Vulkan's clean arm and `_contract_readback`
+  zeroed handle/identity, so `probe_backend_viable("cuda_vulkan")` failed
+  `readback_unproven handle=0`. Fix: `present_device_copy` latch (set only when
+  that present completed the download; cleared by every acquire and every
+  poison) keeps the `host_cache_after_device_copy` label but carries
+  `vk_ext_fb` and the Vulkan device, exactly as plain `vulkan` carries
+  `d_framebuffer`. Never relabel it `device_readback`: that source is a
+  distinct contract (`backend.spl`, parity gate). An unlatched clean mirror is
+  re-downloaded from the device. Contract cases:
+  `gpu_offload_cuda_vulkan_poison_router_spec.spl`.
+- **JIT web numbers need the compare app to stay JIT.** Two lowering errors
+  dropped `html_layout_compare` to the interpreter (where cuda_vulkan cannot
+  init, below): `Some(JsValue...)` arms on a `Dict<text, JsValue>` index
+  (`interpreter_object.spl` collect_garbage) and an `Err(e)` payload of the
+  defaulted alias `JsBrowserResult<T, E = JsError>` read as struct `ANY`
+  (`web_multi_script_engine.spl`; bind `val js_err: JsError = e`). Check every
+  compare log for `[jit-fallback]` before quoting `render_ms`.
+- **`simple test` exercises cuda_vulkan (fixed 2026-12-01).** The interpreter
+  used to serve part of `rt_vulkan_*` from its own `vulkan_dlopen` bridge device
+  (`interpreter_extern/gpu.rs`, `VK_STATE`) and the FD-interop family from the
+  runtime's device (`interpreter_extern/vulkan.rs`), so the probe read "FD
+  interop unavailable" and handles crossed two VkDevices. Under the `vulkan`
+  feature `gpu_vulkan_runtime_device.rs::install()` (last in
+  `init_dispatch_table`) re-registers every handle-bound row onto the runtime
+  device; default builds keep the bridge. Pinned by the Rust test
+  `vulkan_registered_rows_share_the_runtime_device`. Left on the bridge:
+  `is_available`, the dependency quarantine lock/unlock, and
+  `get_renderdoc_device_pointer` (now returns 0). Interpreter budget rows:
+  `engine2d_cuda_vulkan_permille`, `web_cuda_vulkan_permille`.
+- **CUDA context refusals on this shared host are intermittent** ("CUDA context
+  creation failed before 2D render kernel load"): measured 1 of 2 web-perf runs
+  on BOTH the old and the new seed. A single `not exercised` cuda row is not a
+  regression signal; alternate old/new seeds in one window before calling one.
+
+## Follow-up todos and small fixes (2026-12-01)
+
+- Open follow-ups live in `todo_db.sdn` rows 511-526 with one curated doc,
+  `doc/08_tracking/todo/gpu_offload_followups_2026-12-01.md` (owner lane per row).
+- `CudaBackend.read_pixels()` no longer computes the Simple checksum it
+  dropped (JIT 1280x720 cuda `Engine2D.read_pixels()`: median 25.4 ms ->
+  8.0 ms, 8 runs each); `read_pixels_with_source()` keeps it.
+  `cuda_readback_checksum_count()` pins it.
+- Trap: `Engine2D.create_with_backend(w, h, "cuda")` can come back with
+  `selected_backend_name == "cpu"` on the shared GB10 (intermittent, cause
+  not isolated; see todo 512). Print
+  `selected_backend_name` in any cuda timing probe, or the A/B compares CPU
+  against CPU.
+- Trap: `CudaBackend.create()` + `mirror.init()` alone leaves `w`/`h` at 0,
+  so `read_pixels()` is empty (todo 526); a device-free spec must also set
+  `w`, `h`, `mirror_initialized`, `mirror_current`.
+- Vulkan window surface creation now returns `Err` when the instance lacks
+  the window-system extension (seed change, needs a redeploy); before it
+  aborted rc 134.
+- `build-seed.shs --check` matches the recorded feature set: run it as
+  `SEED_FEATURES=vulkan,cuda sh scripts/setup/build-seed.shs --check`.
+
+## Trap: "CUDA context creation failed" on GB10 is the driver, not the probe (2026-12-01)
+
+`cuCtxCreate` returns `CUDA_ERROR_OUT_OF_MEMORY` (-2) when the NVIDIA kernel driver
+cannot allocate a graphics-context buffer (`NVRM ... kgrctxAllocMainCtxBuffer
+NV_ERR_NO_MEMORY` in `journalctl -k`). It tracks host memory fragmentation:
+check for 0 free order-9 and order-10 blocks in `/proc/buddyinfo` (columns 14 and 15 of zone Normal). A plain C program fails
+the same way, so it is not a seed or lib bug. `CudaSession.init` retries -2
+every 50, 100, then 200 ms up to a 10 s wall ceiling (each attempt is an independent draw, so the ceiling goes to attempts, not sleep; 2026-12-03), and the probe reason names the
+CUresult, attempt count and backoff. Before calling a lane red, read the reason
+and `buddyinfo`. Do not switch to `cuDevicePrimaryCtxRetain`: it fails as
+often. Record: `doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md`.
+
+## Trap: 4K software GUI cost is the window glass, not engine creation (2026-12-01)
+
+`GuiContentEngineCache.render_selected` keeps one CPU engine per window
+(`engines_created == 1` over N 4K frames); every production caller goes
+through it, so "a fresh 4K engine per frame" is not the cause. Profile the
+Draw IR commands one at a time before guessing: at 3840x2160 the single
+full-surface glass rect took ~1,060 of ~1,090 ms, almost all in
+`engine2d_draw_ir_glass_material_pixels` (box-blur average/pack ~670 ms).
+A plain 8.3 M-pixel read loop is 14 ms in the seed JIT, so per-pixel helper
+calls were the cost. Fixed by exact reuse (equal inputs reuse the result); the
+oracle is the old filter, kept verbatim in
+`test/05_perf/gui/gui_cpu_glass_material_4k_perf_spec.spl`. 4K software GUI
+1.1-1.7 s -> 0.31-0.62 s. `auto` 2D band now ends at 3840x2160; web stays at
+1920x1080 (4K pages split); compositor GUI `auto` stays CPU by contract (owner
+decision to change). Record:
+`doc/10_metrics/ui/gpu_offload/gui_4k_software_glass_2026-12-01.md`.
+
+## Releasing a frame a host is done with (2026-12-03)
+
+Measured on the seed JIT (`a02ac5ab` and `35d215c0`), 1M-element `[u32]`:
+
+- a struct literal, a struct copy, a list push and a list index **alias** the
+  array (0 KB);
+- `val p = frame.pixels` (field read into a local), `self.f = arr` and
+  `s.f = arr` **copy** it (+7,812 KB), and the old field value is not freed;
+- passing `frame.pixels` or `list[i].pixels` straight to a call does not copy.
+
+So release with `heap_release_sole_u32_array(frame.pixels)`, never through a
+local: the local is a copy and the frame stays allocated.
+
+Rules that came out of R5 (PR #13865):
+
+- A readback is the caller's only on backends listed by
+  `engine2d_readback_pixels_are_callers` (`engine2d/backend.spl`): software,
+  cpu, vulkan. DirectX hands out its cached field. Gate every release on it
+  and add a backend only after a `SIMPLE_ARRAY_FREE_QUARANTINE=1` run.
+- A pure state function (`ide_native_type(state, ..)`) must not release
+  `state.last_frame`: specs apply it to one state twice. Release where the
+  single holder replaces its state (`*_native_host_adopt`).
+- A frame pushed into a per-frame input is released when the NEXT input is
+  built (`HostCompositor._release_gui_content_frames`), which covers every
+  early return of the render path.
+- Measure capacity around the product call only; a spec's own pixel-buffer
+  read is a frame-sized copy.
+- What is left after the frames are released is in
+  `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`.
+
+## Decision: unpinned web pages stay on software at every size (2026-12-04)
+
+Owner decision for todo 860: after the software text and readback cuts the
+1280x720..1920x1080 web band had no clear vulkan win (sparse page loses at
+1920x1080, text page ties, list page ties or loses), so `engine2d_auto_lane`
+has no web branch any more and `ENGINE2D_AUTO_WEB_MIN/MAX_PIXELS` are gone.
+`simple_web_resolved_engine2d_backend_name*(w, h, "" | "auto")` returns
+`("software", "")` at every size and probes no GPU on Linux. A pinned page
+(`"vulkan"` request, or `SIMPLE_2D_BACKEND=vulkan`) still gets vulkan. The 2D
+band (512x512..3840x2160) and the GUI window band are unchanged. Pinned by
+`test/01_unit/lib/gc_async_mut/gpu/engine2d/auto_lane_spec.spl` and
+`test/02_integration/gpu/engine2d_auto_lane_spec.spl`. Re-opening a web band
+needs new evidence on every page and an owner decision.
+
+## Trap: a host cut moves the software denominator, re-take every GPU verdict (2026-12-03)
+
+R6 (`doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md`). Before
+two host cuts vulkan won all three web pages at 3840x2160 (23 of 24 alternated
+rounds); with them the software frame is 20-30 % faster, the vulkan frame is
+not, and only the text page still wins. The web `auto` band was therefore NOT
+raised, although the cap raise was measured green an hour earlier on the same
+seed. Rules that follow:
+
+- Any change to shared host code (text, readback, checksum) invalidates the
+  lane comparison taken before it. Re-run the band evidence on the final
+  tree before touching `auto_lane.spl`.
+- The in-process software oracle moves with the tree, so "0 px" inside one
+  process does not prove "0 px against before". The sweep probe prints a
+  position-sensitive `frame_hash`; compare it across two worktrees pinned to
+  the two shas.
+- Profile before believing an older split. The recorded "text commands
+  3.1-5.3 ms, checksum 28 ms" were both stale; the real cost was one line, an
+  interpolated text used as a dict key (2.9 us per glyph under the seed JIT
+  against 0.15 us for an integer key). Seed-JIT string interpolation in a
+  per-glyph or per-pixel path is always a suspect.
+- The seed JIT pays per loop iteration: eight array reads per iteration
+  summed 921,600 pixels in 725 us against 1,340 us one per iteration.
+  `for p in pixels` was slower still (2,587 us).
+- Vulkan splits a font batch whose quads overlap into overlap-free
+  dispatches, so a probe of "one batch above the 4096-glyph cap" needs glyphs
+  that do not overlap (advance larger than the glyph box), or it never
+  reaches the cap.
+- Under device contention `vkCreateDevice` fails after 5 attempts (todo 801)
+  and a spec with `SIMPLE_GPU_REQUIRED=1` then fails closed on its probe: a
+  rerun is the remedy, not a code change.
+
+## On-device present hop for GUI content (2026-12-03)
+
+With a Vulkan `Engine2dCompositorBackend` (offscreen, CPU presenter),
+`HostCompositor.render_frame_engine2d` leaves each GUI window on its retained
+engine and the Draw IR executor composites the device layer: one readback per
+frame (the desktop) instead of one more per window (R8;
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Traps met
+while wiring it:
+
+- **Vulkan `present()` is a readback** (host-cache refresh) that
+  `vulkan_readback_count()` does not count. Assert a device-only hop with both
+  `vulkan_readback_count()` and `vulkan_host_mirror_refresh_count()`, against
+  a control host with `gui_content_device_hop_off` set.
+- The public composition owner entry always presents and reads back; the
+  producer uses
+  `engine2d_draw_ir_adv_composition_owner_device_resident_with_images`.
+- A device-resident `WmContentFrame` has no pixels and its `checksum` is a
+  frame token. Only `wm_content_frame_device_resident_valid` admits it; do not
+  relax `shared_wm_content_frame_for_window`, which also feeds pixel blits.
+- WM content batches are embeddings, so the image command runs on a pooled
+  offscreen engine, not the desktop engine. A device image is declared opaque
+  by its producer; a translucent producer must not use it (SRC_OVER would
+  differ from the pixel path's replace).
+- `read_pixels_with_source()` hands the host mirror to the caller, so the next
+  frame allocates a new one. Measure array capacity on a readback-free churn.
+- This compositor lane grows about 2.3 MB of array capacity and about 8.5 MB of
+  RSS per frame over its render calls, on the pixel hop and on the device hop
+  alike (capacity is recorded in
+  `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`);
+  re-creating a content engine grows about 59 MB
+  (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
+- The window swapchain executor is not switched over (todo row 518).
+
+## Metal on a non-Apple host keeps its reason (2026-12-04)
+
+Linux-side Metal prep: `MetalBackend` already reports Unavailable
+"Metal requires macOS or iOS" (`probe_metal`), but Engine2D dropped it —
+`create_requested_backend("metal")` said only `backend unavailable: metal` and
+`probe_backend_viable("metal")` said Failed `init_failed: fell back to cpu`.
+Both now carry Metal's own result (`backend unavailable: metal: <reason>`;
+the viability probe returns `probe_metal()` off Apple hosts), so a
+GUI `backend-unavailable:` frame and a perf spec's "not exercised" note name
+the OS. Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_unavailable_reason_spec.spl`.
+Prep already on release before this: 16 MSL kernels whose param structs
+match every dispatch's `metal_host_alloc` size (census 2026-12-04), metal
+first in the probe order, the Carbon MTL-W0..L4 lanes, and WM alpha (#9850).
+Mac-only follow-up (device run of the Ok branch, a measured metal perf lane):
+todo 871.
+
+## Decision: the GUI window band ships on (2026-12-04, todo 863)
+
+With the readback fixes of `64946615c81` in the deployed seed (sha256
+`1d9d1ae141b9cf55`), the D1 bar is met at 3840x2160: retained IDE frame
+vulkan 7.7-8.2 ms vs software 22.5-25.0 ms (~0.34x), both GUI forms
+0.17-0.18x, 5 alternated rounds, 0 px. `engine2d_gui_window_auto_gpu_min_pixels("")`
+now returns the 4K output gate (`SIMPLE_GUI_AUTO_GPU=off` turns it off); the
+window floor stays at a maximized window (7,372,800 px). Traps:
+
+- Check the seed, not its rev file: `strings bin/local/simple | grep -c
+  download_staging_buffer` must be 1, or the IDE frame is 0.8-0.9x again.
+- "First frame" on the band is the CPU frame (unchanged by the band); the
+  device start (316-334 ms) runs on the compositor loop after present and
+  recurs after every settled resize, which is why the floor was not lowered
+  to the 2560x1440 0.5x crossover.
+- `engine2d_auto_lane`'s GUI workload and the web workload stay software.
+
+## Decision: the native IDE window renders on Vulkan (2026-12-05)
+
+Owner decision 2026-12-01. `run_ide_native_gui` presents an unpinned window's
+first frame on software, then `ide_native_upgrade_backend` moves it to
+`ide_native_auto_gpu_lane` (vulkan while the D1 band setting is on, hosted
+Linux only; a pinned backend passes through). The 4K output floor is not
+applied: the IDE window is fixed at 960x600 and starts its device once.
+At 960x600 steady vulkan is 2.3-2.6 ms vs software 2.9-5.6 ms (5 alternated
+rounds, 0 px); device start 336-476 ms after present. Fail-closed: a frame
+that did not render on the lane (no ICD -> `cpu` demotion, or a CPU fallback)
+puts the window back on a software engine (`ide_native_gpu_default_spec`).
+`--gui-frame-once` stays software (a fresh engine per call would pay the
+device start every time).
+
+## Trap: a one-shot vulkan frame re-uploads keyed images (2026-12-05, todo 800)
+
+`ide_render_gui_frame` builds a fresh engine per frame. The cost the ratio spec
+saw at 1120x720 was not fixed GPU overhead: engine create and shutdown are
+about 30 us, because the shared `VulkanSession` survives. The cost was 57
+keyed text-image uploads a frame, about 53 us each, which the previous engine
+had already uploaded. The per-surface image-source pool died at `shutdown()`.
+
+The keyed sources now park on the shared session after the frame fence, and
+the next backend on the same shared session instance adopts them
+(`vulkan_shared_session_park_image_source` / `_adopt_image_sources` in
+`vulkan_session.spl`). Measured: ide_vulkan_jit went from 1101-1653 to
+353-389 permille, at 0 px.
+
+- To profile, run `SIMPLE_VK_TIMING=1` with `vulkan_timing_count` /
+  `vulkan_timing_total_us`. Bucket 21 (`upload`) now also times the typed u32
+  image upload.
+- `vulkan_image_source_upload_total()` is the process-wide upload count. The
+  per-backend counters die with the backend.
+- An image key must stay process-wide: same key, same pixels. Never key on
+  per-backend state.
+
+## Trap: interpreter GUI lanes pay host loops, not the device (2026-12-05, todo 800)
+
+`gui_vulkan` / `gui_cuda_vulkan` in interpreter ratio mode (152x84 settings
+form) were over budget because of host work redone every steady frame, not
+device time. `sffi_submit_and_wait` was about 0.5 ms a frame. To find the cost, use
+`SIMPLE_INTERP_SAMPLE=1 SIMPLE_INTERP_SAMPLE_OUT=<file>`. Profile N=1 and N=16
+steady frames and subtract: the difference is per-frame cost without startup.
+The four costs, per frame, before the fix:
+
+- font evidence walk, 70-150 ms: `vulkan_font_promote_flushed_batch_for`
+  folds a checksum over every readback pixel. The GUI frame never returns font
+  evidence, so `_gui_render_content_on_engine` now calls
+  `set_vulkan_font_frame_evidence(false)`, as the web lane already did. Counter:
+  `vulkan_font_evidence_pixels_walked`.
+- `wm_content_frame_checksum`, 50 ms (shared with software): the index term
+  is now a running u64 sum, 27 ms, same value.
+- device-shadow profiles, about 33 ms: `engine2d_blur_step_profile` box blurs
+  per shadow. Memoised per backend (`_shadow_profile_words`, 16 entries).
+  Counter: `vulkan_shadow_profile_builds`.
+- atlas identity digest, about 17 ms: an interpreted SHA-256 per text run on a
+  reused atlas slot. Last-input memo. Counter:
+  `vulkan_font_identity_digests_computed`.
+
+Pinned by `test/05_perf/gui/gui_vulkan_steady_host_work_spec.spl`. Under the
+interpreter, a u64 loop costs about 2-4 us per element. Look for per-pixel
+evidence or checksum loops before you suspect the device.
+
+## Trap: an opaque circle outline was 80 dispatches (2026-12-05, todo 800)
+
+`engine2d_vulkan_jit` was over budget because the 2D scene recorded 90
+compute dispatches for 11 framebuffer draws. `draw_circle` (outline) painted
+the midpoint spans one `draw_rect_filled` each: 80 dispatches for r = 32.
+Rounded rects, filled circles and triangles already had one kernel each.
+
+- An opaque outline now goes through `draw_rect_list_filled` as one
+  rect-batch dispatch. The spans come from `emu_circle_outline_spans`
+  (`backend_emu.spl`), which `emu_draw_circle` paints too, so there is one
+  geometry source. A translucent outline keeps the per-span path: its
+  overlapping spans blend twice and the list lane is opaque-only.
+- Unkeyed images above `VK_IMAGE_INLINE_KEY_MAX_PIXELS` (64) were uploaded
+  on every draw. Up to `VK_IMAGE_REUSE_MAX_PIXELS` (16384) they are now
+  matched against owned copies of the last 4 uploads (`_image_reuse_key`).
+  A native `==` on `[u32]` is about 6.5 us for 1024 px; the typed upload it
+  saves was about 43 us. The copy is owned (`clone`), so an in-place change
+  to the caller's array uploads again. Reuse keys come from a process-wide
+  serial and are never parked.
+- Counters: `Engine2D.vulkan_last_frame_dispatch_count()` (framebuffer and
+  rect-batch dispatches; image composites are not counted) and
+  `vulkan_image_source_upload_total()`. Spec:
+  `test/05_perf/graphics_2d/engine2d_vulkan_frame_batch_spec.spl`.
+- The JIT perf lane needs `SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`; plain
+  `simple run` on a spec reports `engine=interp`.
+- Known divergences that are not this lane: r = 0 (software draws nothing,
+  emu stamps the centre) and a translucent outline (508 px at r = 90) differ
+  from software on base too.
+
+`engine2d_cuda_vulkan_jit` was re-baselined on 2026-12-05 from 456 to 1158
+permille (todo 800, owner decision).
+
+- The rect batching above does not reach the 2D scene. With no mask set,
+  `CudaVulkanBackend` sends clear, filled and rounded rects, circles and the
+  triangle to CUDA kernels.
+- Some draws always go to Vulkan: outline `draw_rect`, text, blend-mode
+  rects and `draw_rect_list_filled`. Lines and gradients also go to Vulkan
+  while a clip is set.
+- A clear-only frame costs 0.40-0.43 ms and the full scene 0.47-0.56 ms.
+  - The base cost is the one CUDA->Vulkan hand-off: semaphore, waiting
+    submit, fence and CUDA sync. It adds about 150 us over the vulkan lane's
+    clear. The readback drain forces it, because clear runs on CUDA.
+  - The device readback adds 135-203 us.
+- Before calling a hybrid lane fixed overhead, time clear-only against the
+  full scene on one retained engine.
+- Count hand-offs with the delta of `cuda_vulkan_frame_handoffs()`. The
+  counter is per-frame and resets when `present()` or
+  `finalize_compute_frame_no_readback()` latches it into
+  `cuda_vulkan_last_frame_handoffs()`.
+- Derivation: the row comment in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.

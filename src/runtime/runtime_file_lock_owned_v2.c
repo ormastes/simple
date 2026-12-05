@@ -239,9 +239,9 @@ int64_t rt_file_lock_owned_acquire_v2(const uint8_t *path_ptr, uint64_t path_len
     int opened = native >= 0;
     struct stat metadata;
     int eligible = opened && fstat(native, &metadata) == 0 && S_ISREG(metadata.st_mode);
+    int64_t waited_ms = 0;
 #endif
     int locked = 0;
-    int64_t waited_ms = 0;
     while (eligible) {
 #if defined(_WIN32)
         OVERLAPPED overlapped;

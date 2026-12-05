@@ -1,3 +1,24 @@
+"""
+## Purpose and audience
+Reverse-reference coordinator persistence acceptance for compiler-cache maintainers. The fixture
+uses canonical absolute, exclusively claimed roots while retaining the original
+positive and hostile-input oracles. This is test portability debt repair.
+
+## Operator workflow
+Review and admit a supported descriptor-bound cache host provider before running
+this spec. Inspect the original typed root/publication failure before any
+secondary digest or readback assertion. Preserve the owned fixture on failure.
+
+## Compatibility and limitations
+Functional status is UNVERIFIED. The selected P1 Windows producer6a34e043
+(recorded source156d68b87ed07d900f0ee4b354a390bd026bf5f0) has an explicitly
+unsupported cache-host authority seam. These known unsupported cases have not
+been rerun. NativeC Windows implementation presence is not RC71 qualification;
+a supported NativeC provider and immutable candidate binding remain pending.
+No permission bypass, fallback, production API change or in-development product
+tag is introduced. Current manual generation is source metadata, not testPASS.
+Tracking: doc/08_tracking/bug/cache_authority_fixture_roots_nonportable_2026_12_01.md
+"""
 # Purpose: L7 P5 coordinator-owned RR persistence and reevaluation transition.
 # @req REQ-CSM-016 REQ-CSM-017 REQ-CSM-023 REQ-CSM-024
 
@@ -22,7 +43,22 @@ use compiler.driver.cache.reference.reverse_reference_coordinator_v1.{
 }
 use compiler.driver.cache.cas.verified_cas_store.{verified_cas_object_path_v1}
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete}
+
 extern fn rt_getpid() -> i64
+
+# Own only a newly claimed absolute fixture root; preserve preexisting paths.
+fn rr_coordinator_owned_root(suffix: text) -> Result<text, text>:
+    val root = path_absolute(get_temp_dir() + "/simple-rr_coordinator-{rt_getpid()}-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root) or not file_create_exclusive(root + ".claim", "owned cache fixture\n"):
+        return Err("existing cache fixture must be preserved")
+    if not dir_create_all(root) or not dir_is_real_no_follow(root):
+        return Err("owned cache fixture root creation failed")
+    Ok(root)
+
 
 fn digest(label: text) -> text: sha256_text(label)
 
@@ -171,9 +207,7 @@ describe "L7 P5 reverse-reference coordinator persistence":
 
     it "persists a canonical shard through verified CAS and reads the typed shard back":
         step("Persist and read a real reverse-reference shard through existing CAS owners")
-        val root = "/tmp/simple-l7-p5-rr-{rt_getpid()}"
-        dir_remove_all(root)
-        expect(dir_create_all(root)).to_be(true)
+        val root = rr_coordinator_owned_root("persist").unwrap()
         val producer = query("producer")
         val consumer = query("consumer")
         val old_manifest = manifest(consumer,
@@ -185,6 +219,9 @@ describe "L7 P5 reverse-reference coordinator persistence":
         expect(staged.shards.len()).to_equal(1)
 
         val persisted = persist_reverse_reference_shard_v1(root, staged.shards[0])
+        if not persisted.ok:
+            fail(persisted.error)
+            return
         expect(persisted.ok).to_be(true)
         expect(persisted.digest.len()).to_equal(64)
         val loaded = read_reverse_reference_shard_v1(root, persisted.digest)
@@ -200,6 +237,7 @@ describe "L7 P5 reverse-reference coordinator persistence":
         expect(replaced.shards[0].sorted_edges.len()).to_equal(1)
         expect(replaced.shards[0].sorted_edges[0].consumed_fingerprint).to_equal(digest("new"))
         dir_remove_all(root)
+        expect(file_delete(root + ".claim")).to_equal(true)
 
     it "preserves old admitted edges when reevaluation fails":
         step("Retain the old RR shard until reevaluation and publication both succeed")
@@ -300,26 +338,26 @@ describe "L7 P5 reverse-reference coordinator persistence":
 
     it "reports an absent digest as a typed cache miss":
         step("Keep a missing RR object distinct from a corrupt or rejected read")
-        val root = "/tmp/simple-l7-p5-rr-miss-{rt_getpid()}"
-        dir_remove_all(root)
-        expect(dir_create_all(root)).to_be(true)
+        val root = rr_coordinator_owned_root("miss").unwrap()
         val loaded = read_reverse_reference_shard_v1(root, digest("not-persisted"))
         expect(loaded.ok).to_be(true)
         expect(loaded.present).to_be(false)
         expect(loaded.shard).to_be_nil()
         dir_remove_all(root)
+        expect(file_delete(root + ".claim")).to_equal(true)
 
     it "rejects a corrupt persisted RR object through the verified CAS owner":
         step("Treat a changed canonical object as corruption, not a typed cache miss")
-        val root = "/tmp/simple-l7-p5-rr-corrupt-{rt_getpid()}"
-        dir_remove_all(root)
-        expect(dir_create_all(root)).to_be(true)
+        val root = rr_coordinator_owned_root("corrupt").unwrap()
         val producer = query("producer-corrupt")
         val consumer = query("consumer-corrupt")
         val staged = seed_reverse_shards_v1(manifest(consumer,
             [read(producer, consumer, "membership", digest("corrupt"), 0)]))
         expect(staged.accepted).to_be(true)
         val persisted = persist_reverse_reference_shard_v1(root, staged.shards[0])
+        if not persisted.ok:
+            fail(persisted.error)
+            return
         expect(persisted.ok).to_be(true)
         val path = verified_cas_object_path_v1(root, "reverse_reference_shard",
             persisted.digest).unwrap()
@@ -329,3 +367,4 @@ describe "L7 P5 reverse-reference coordinator persistence":
         expect(loaded.present).to_be(false)
         expect(loaded.error).to_equal("rr_shard_read_rejected")
         dir_remove_all(root)
+        expect(file_delete(root + ".claim")).to_equal(true)

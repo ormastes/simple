@@ -16,6 +16,7 @@ use std.test_runner.test_manifest.{
 }
 use std.test_runner.test_manifest_scanner.{manifest_full_scan, manifest_incremental_update}
 use std.nogc_sync_mut.test_runner.{test_level_of_path}
+use std.test_runner.fixture_discovery.{fixture_directory_is_selected, fixture_path_is_excluded}
 
 # =========================================================================
 # ANSI Stripping
@@ -160,11 +161,55 @@ fn file_has_ignored_test(file_path: text) -> bool:
     val content = read_file_content(file_path)
     content.contains("tag: \"skip\"") or content.contains("tag: 'skip'") or content.contains("# @pending") or content.contains("tag: \"pending\"") or content.contains("tag: 'pending'")
 
+fn content_has_tag(content: text, tag: text) -> bool:
+    """True when the spec source carries `tag` via `tag: "x"`, `tag("x")`,
+    `# @x`, or `# @tag: ...` / `@tag: ...` header directives (exact name, not a prefix)."""
+    if content.contains("tag: \"{tag}\"") or content.contains("tag: '{tag}'"):
+        return true
+    if content.contains("tag(\"{tag}\")"):
+        return true
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "# @{tag}" or t == "# @tag:{tag}" or t.starts_with("# @{tag} ") or t.starts_with("# @tag:{tag} "):
+            return true
+        var rest = ""
+        if t.starts_with("# @tag:"):
+            rest = t[7:].trim()
+        elif t.starts_with("@tag:"):
+            rest = t[5:].trim()
+        if rest != "":
+            for part in rest.split(","):
+                var inner = part.trim()
+                if inner.starts_with("["):
+                    inner = inner[1:].trim()
+                if inner.ends_with("]"):
+                    inner = inner[0:inner.len() - 1].trim()
+                if inner.len() >= 2:
+                    val q = inner[0:1]
+                    val last = inner[inner.len() - 1:inner.len()]
+                    if (q == "\"" or q == "'") and last == q:
+                        inner = inner[1:inner.len() - 1]
+                if inner == tag:
+                    return true
+    false
+
 fn file_has_tag(file_path: text, tag: text) -> bool:
     if tag == "":
         return true
-    val content = read_file_content(file_path)
-    content.contains("tag: \"{tag}\"") or content.contains("tag: '{tag}'")
+    content_has_tag(read_file_content(file_path), tag)
+
+fn file_has_serial_tag(file_path: text) -> bool:
+    content_has_tag(read_file_content(file_path), "serial")
+
+fn partition_serial_test_files(files: [text]) -> ([text], [text]):
+    var parallel_files: [text] = []
+    var serial_files: [text] = []
+    for f in files:
+        if file_has_serial_tag(f):
+            serial_files.push(f)
+        else:
+            parallel_files.push(f)
+    (parallel_files, serial_files)
 
 fn file_has_di_test_tag(file_path: text) -> bool:
     """Check if file has # @di_test tag, allowing DI modifications in system tests."""
@@ -290,7 +335,9 @@ pub fn discover_test_files_fast_with_manifest_path(
 
     # Fast path: filter manifest entries in-memory
     val start = time_now_unix_micros()
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
 
     for entry in manifest.entries:
         # Path prefix filter
@@ -299,6 +346,10 @@ pub fn discover_test_files_fast_with_manifest_path(
 
         # Level filter
         if not manifest_entry_matches_level(entry, options.level):
+            continue
+
+        if fixture_path_is_excluded(entry.path, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
 
         # Skip @skip/@pending unless --only-skipped
@@ -366,6 +417,8 @@ pub fn discover_test_files_fast_with_manifest_path(
     val elapsed = time_now_unix_micros() - start
     val elapsed_ms = elapsed / 1000
     print "  Discovery: {elapsed_ms}ms (from manifest, {manifest.entries.len()} indexed)"
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
 
     test_files
 
@@ -415,11 +468,16 @@ fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]:
     # Check if we need content-based filtering at all
     # Always need content if filtering slow tests (default behavior)
     val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     for f in all_files:
         if not is_test_file(f):
             continue
         if not matches_level(f, options.level):
+            continue
+        if fixture_path_is_excluded(f, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
         # Read file content once for @skip check and content-based filters
         val content = read_file_content(f)
@@ -495,6 +553,8 @@ fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]:
     if options.seed_set:
         test_files = shuffle_files(test_files, options.seed)
 
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     test_files
 
 # =========================================================================

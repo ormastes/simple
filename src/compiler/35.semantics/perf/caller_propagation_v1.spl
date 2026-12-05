@@ -53,11 +53,13 @@ pub fn substitute_callee_cost_expr_v1(
 pub fn collect_direct_callees_v1(body: PerfBodyNodeV1) -> [text]:
     var work: [PerfBodyNodeV1] = [body]
     var callees: [text] = []
+    var callee_seen: Dict<text, bool> = {}
     while work.len() > 0:
         val curr = work.pop()
         match curr:
             case PerfBodyNodeV1.CalleeCall(callee_id, _, _, _, _, _):
-                if callee_id != "" and not callees.contains(callee_id):
+                if callee_id != "" and not callee_seen.contains_key(callee_id):
+                    callee_seen[callee_id] = true
                     callees.push(callee_id)
             case PerfBodyNodeV1.Seq(children, _):
                 var idx = children.len() - 1
@@ -118,13 +120,13 @@ fn _compute_tarjan_sccs(models: [PerfFunctionModelV1]) -> [SccGroupV1]:
                     scc_stack.push(v)
                     on_stack[v] = true
                     frames.push(TarjanFrameV1(node_id: v, edge_idx: 0))
-                elif on_stack.contains_key(v) and on_stack[v]:
+                elif on_stack[v]:
                     if index_map[v] < lowlink_map[u]:
                         lowlink_map[u] = index_map[v]
             else:
                 if lowlink_map[u] == index_map[u]:
                     var members: [text] = []
-                    while scc_stack.len() > 0:
+                    loop:
                         val w = scc_stack.pop()
                         on_stack[w] = false
                         members.push(w)
@@ -272,6 +274,7 @@ pub fn propagate_incremental_update_v1(
 ) -> IncrementalPropagationResultV1:
     var model_map: Dict<text, PerfFunctionModelV1> = {}
     var reverse_callers: Dict<text, [text]> = {}
+    var reverse_caller_seen: Dict<text, bool> = {}
     for m in all_models:
         model_map[m.function_id] = m
         reverse_callers[m.function_id] = []
@@ -280,17 +283,30 @@ pub fn propagate_incremental_update_v1(
         val callees = collect_direct_callees_v1(m.body)
         for c in callees:
             if reverse_callers.contains_key(c):
-                var rlist = reverse_callers[c]
-                if not rlist.contains(m.function_id):
+                val edge_key = c + "\u0000" + m.function_id
+                if not reverse_caller_seen.contains_key(edge_key):
+                    reverse_caller_seen[edge_key] = true
+                    var rlist = reverse_callers[c]
                     rlist.push(m.function_id)
-                reverse_callers[c] = rlist
+                    reverse_callers[c] = rlist
 
     var dirty: Dict<text, bool> = {}
+    var edited_set: Dict<text, bool> = {}
     for eid in edited_function_ids:
         dirty[eid] = true
+        edited_set[eid] = true
     for m in all_models:
         if not previous.summaries.contains_key(m.function_id):
             dirty[m.function_id] = true
+
+    var prev_findings_by_fn: Dict<text, [PerfFindingRecordV1]> = {}
+    for pf in previous.findings:
+        if not prev_findings_by_fn.contains_key(pf.function_id):
+            prev_findings_by_fn[pf.function_id] = [pf]
+        else:
+            var existing = prev_findings_by_fn[pf.function_id]
+            existing.push(pf)
+            prev_findings_by_fn[pf.function_id] = existing
 
     val groups = _compute_tarjan_sccs(all_models)
     var summaries: Dict<text, FunctionCostSummaryV1> = {}
@@ -301,17 +317,18 @@ pub fn propagate_incremental_update_v1(
     var recomputed_ids: [text] = []
     var reused_ids: [text] = []
     var invalidated_caller_ids: [text] = []
+    var invalidated_set: Dict<text, bool> = {}
 
     for g in groups:
         if g.is_recursive:
             recursive_sccs.push(g.members)
             var group_dirty = false
             for fn_id in g.members:
-                if dirty.contains_key(fn_id) and dirty[fn_id]:
+                if dirty.contains_key(fn_id):
                     group_dirty = true
             for fn_id in g.members:
                 eval_order.push(fn_id)
-                if group_dirty or not previous.summaries.contains_key(fn_id):
+                if group_dirty:
                     val m = model_map[fn_id]
                     val pair = _build_recursive_scc_summary(m, g.members, config)
                     val sum = pair.0
@@ -327,19 +344,20 @@ pub fn propagate_incremental_update_v1(
                     if prev_dig != sum.implementation_digest:
                         for caller_id in reverse_callers[fn_id]:
                             dirty[caller_id] = true
-                            if not edited_function_ids.contains(caller_id) and not invalidated_caller_ids.contains(caller_id):
+                            if not edited_set.contains_key(caller_id) and not invalidated_set.contains_key(caller_id):
+                                invalidated_set[caller_id] = true
                                 invalidated_caller_ids.push(caller_id)
                 else:
                     summaries[fn_id] = previous.summaries[fn_id]
                     exported_digests[fn_id] = previous.exported_digests[fn_id]
-                    for pf in previous.findings:
-                        if pf.function_id == fn_id:
+                    if prev_findings_by_fn.contains_key(fn_id):
+                        for pf in prev_findings_by_fn[fn_id]:
                             findings.push(pf)
                     reused_ids.push(fn_id)
         else:
             val fn_id = g.members[0]
             eval_order.push(fn_id)
-            if (dirty.contains_key(fn_id) and dirty[fn_id]) or not previous.summaries.contains_key(fn_id):
+            if dirty.contains_key(fn_id):
                 val m = model_map[fn_id]
                 val res = summarize_function_model_v1(m, summaries, config)
                 val new_dig = res.summary.implementation_digest
@@ -355,13 +373,14 @@ pub fn propagate_incremental_update_v1(
                 if prev_dig != new_dig:
                     for caller_id in reverse_callers[fn_id]:
                         dirty[caller_id] = true
-                        if not edited_function_ids.contains(caller_id) and not invalidated_caller_ids.contains(caller_id):
+                        if not edited_set.contains_key(caller_id) and not invalidated_set.contains_key(caller_id):
+                            invalidated_set[caller_id] = true
                             invalidated_caller_ids.push(caller_id)
             else:
                 summaries[fn_id] = previous.summaries[fn_id]
                 exported_digests[fn_id] = previous.exported_digests[fn_id]
-                for pf in previous.findings:
-                    if pf.function_id == fn_id:
+                if prev_findings_by_fn.contains_key(fn_id):
+                    for pf in prev_findings_by_fn[fn_id]:
                         findings.push(pf)
                 reused_ids.push(fn_id)
 

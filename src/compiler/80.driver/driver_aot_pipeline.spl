@@ -3,7 +3,11 @@ use compiler.driver.driver_pipeline.*
 use compiler.driver.driver_aot_output.*
 # VHDL is plugin-owned and reached only through the install-once lane slot;
 # the kernel driver never imports plugins.backend_vhdl or the HWIR closure.
-use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1}
+use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1, installed_driver_vhdl_lane_name_v1}
+use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_v1, driver_non_table_plugin_request_error_v1, driver_aot_non_host_canonical_plugin_name_v1}
+use compiler.backend.backend_plugin.plugin_search.{resolve_backend_plugin_path_v1}
+use compiler.backend.static_backend_registry.{active_static_backend_table_v1, select_static_backend_v1}
+use std.io_runtime.{host_os}
 use compiler.driver.driver_log_helpers.{log_debug, log_error, log_phase, log_bootstrap_flat_warning, log_build_progress, log_build_progress_failure}
 use compiler.driver.driver_ice_boundary.{ice_boundary_finalize}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_reset}
@@ -21,6 +25,7 @@ use compiler.driver.bootstrap_k1_selected.{
 }
 use compiler.common.driver_core_types.{
     CompileResult,
+    compileoptions_effective_mir_opt_level,
     driver_output_format_is_smf,
     driver_output_format_is_both,
     driver_output_format_is_self_contained
@@ -34,6 +39,7 @@ use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenState
 use compiler.driver.driver_build.native_mir_shard.{NATIVE_MIR_SHARD_QUEUE_ENV_V1,
     native_mir_shard_spec_v1, native_mir_shard_queue_v1, native_mir_shard_owner_v1,
     native_mir_shard_link_ledger_v1, native_mir_shard_publish_pass_v1,
+    native_mir_shard_publish_batch_v1, native_mir_shard_batch_publish_due_v1,
     native_mir_shard_link_inputs_v1, native_mir_shard_module_passed_v1,
     native_mir_shard_smf_part_write_v1, native_mir_shard_smf_part_read_v1}
 use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
@@ -64,6 +70,8 @@ use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_smf_sidecar_supported_for_target_v1}
 use std.io_runtime.{time_now_monotonic_ms}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
+use std.async.future.{Future}
+use compiler.driver.cache.stage_async_v1.{await_now}
 
 fn native_build_cache_dir() -> text:
     val dir = env_get_opt("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
@@ -101,6 +109,9 @@ fn _driver_default_output(input_files: [text]) -> text:
 # the read failed closed (ec19563b735), turned every default native-build into
 # a CodegenError.
 
+fn _driver_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
+    driver_aot_non_host_canonical_plugin_name_v1(backend_name)
+
 impl CompilerDriver:
     fn mir_shard_link_only_v1(compile_mode_text: text) -> bool:
         """True when this invocation only links a pre-sealed MIR-shard ledger
@@ -126,6 +137,24 @@ impl CompilerDriver:
             case Some(stop): return stop
             case None: pass
         self.stage_emit_object()
+
+    # Async stage nodes (design pseudo_immutable_cache_async_build_design.md
+    # section 19, S1-2), beside the synchronous composition above, which stays
+    # the default path. Both stages are synchronous today, so each Future is
+    # resolved when it is returned.
+    me lower_mir_async() -> Future<Option<CompileResult>>:
+        Future.from_value(self.stage_lower_mir())
+
+    me emit_object_async() -> Future<CompileResult>:
+        Future.from_value(self.stage_emit_object())
+
+    # MIR then object, chained in this process: object emission is requested
+    # only once the MIR stage has resolved without a stop result.
+    me stage_mir_object_chain_async_v1() -> Future<CompileResult>:
+        val mir_stop: Option<CompileResult> = await_now(self.lower_mir_async())
+        match mir_stop:
+            case Some(stop): Future.from_value(stop)
+            case None: self.emit_object_async()
 
     # PR2a stage: lower HIR to MIR. The target is chosen here
     # (driver_mir_target_context from options); HIR stays target-neutral.
@@ -352,18 +381,64 @@ impl CompilerDriver:
         log_phase("aot:backend_name:start")
         val backend_name = self.ctx.options.backend
         log_phase("aot:backend_name:done")
+        val canonical_non_host = _driver_non_host_canonical_plugin_name_v1(backend_name)
+        if canonical_non_host != "":
+            if self.ctx.options.backend_plugin_path != "":
+                if canonical_non_host == "vhdl":
+                    return driver_vhdl_lane_compile_v1(self, output)
+                if driver_portable_mir_backend_v1(backend_name) == "":
+                    return CompileResult.CodegenError(
+                        "BACKEND_PLUGIN_PROVIDER_REJECTED: {backend_name} does not support dynamic portable MIR --backend-plugin loading")
+                return self.compile_portable_mir_backend_v1(canonical_non_host, output)
+            val static_installed = if canonical_non_host == "vhdl":
+                installed_driver_vhdl_lane_name_v1() != ""
+            else:
+                select_static_backend_v1(canonical_non_host, active_static_backend_table_v1()).is_ok()
+            if not static_installed:
+                if canonical_non_host != "vhdl" and driver_portable_mir_backend_v1(backend_name) == "":
+                    return CompileResult.CodegenError(
+                        "PLUG-E-NOTFOUND: non-host backend '{backend_name}' (plugin '{canonical_non_host}') is not built into the host-only binary; install a static provider or use a portable MIR alias")
+                match resolve_backend_plugin_path_v1(
+                        canonical_non_host, self.ctx.native_target, host_os(), "", "1.0.0-rc.1", false):
+                    case Ok(plugin_path):
+                        var plugin_options = self.ctx.options
+                        plugin_options.backend_plugin_path = plugin_path
+                        self.ctx.options = plugin_options
+                        if canonical_non_host == "vhdl":
+                            return driver_vhdl_lane_compile_v1(self, output)
+                        return self.compile_portable_mir_backend_v1(canonical_non_host, output)
+                    case Err(search_error):
+                        return CompileResult.CodegenError(
+                            "PLUG-E-NOTFOUND: non-host backend '{backend_name}' (plugin '{canonical_non_host}') is not built into the host-only binary ({search_error.diagnostic()}); install a BackendPortV1 (simple_backend_plugin_v1) plugin or pass --backend-plugin=<path>")
+        if self.ctx.options.backend_plugin_path != "":
+            if backend_name == "opencl-spirv":
+                return CompileResult.CodegenError(
+                    "BACKEND_PLUGIN_PROVIDER_REJECTED: opencl-spirv does not support dynamic portable MIR --backend-plugin loading")
+            val portable_backend = driver_portable_mir_backend_v1(backend_name)
+            if portable_backend != "":
+                return self.compile_portable_mir_backend_v1(portable_backend, output)
+        val non_table_error = driver_non_table_plugin_request_error_v1(
+            backend_name, self.ctx.native_target,
+            compileoptions_effective_mir_opt_level(self.ctx.options),
+            self.ctx.options.backend_plugin_path)
+        if non_table_error != "":
+            return CompileResult.CodegenError(non_table_error)
         if backend_name == "c" or backend_name == "cpp" or backend_name == "ccodegen":
             return self.compile_to_c(output)
         if backend_name == "cuda" or backend_name == "ptx":
             return self.compile_to_cuda(output)
+        if backend_name == "hip" or backend_name == "hip-cpp" or backend_name == "hsaco" or backend_name == "rocm":
+            return self.compile_hip_source_with_provider_v1(output, None)
         if backend_name == "opencl" or backend_name == "opencl-c" or backend_name == "opencl-spirv" or backend_name == "cl":
             return self.compile_to_opencl(output)
         if backend_name == "vulkan" or backend_name == "spirv":
             return self.compile_to_vulkan(output)
         if backend_name == "vhdl":
             return driver_vhdl_lane_compile_v1(self, output)
-        if backend_name == "wasm" or backend_name == "wasm32":
+        if backend_name == "wasm" or backend_name == "wasm32" or backend_name == "wasm64":
             return self.compile_to_wasm(output)
+        if backend_name == "lua" or backend_name == "lean" or backend_name == "byl":
+            return self.compile_portable_text_file_v1(backend_name, output, None)
 
         if (env_get_opt("SIMPLE_BOOTSTRAP_DIRECT_IR") ?? "") == "1":
             log_phase("aot:bootstrap_native_dispatch")
@@ -579,12 +654,17 @@ impl CompilerDriver:
         compile_to_native lane with nothing re-reading the whole MIR set
         afterwards. Every other dispatch keeps the unstaged order."""
         val backend_name = self.ctx.options.backend
+        if self.ctx.options.backend_plugin_path != "" and driver_portable_mir_backend_v1(backend_name) != "":
+            return "portable MIR output backend {backend_name}"
         if backend_name == "c" or backend_name == "cpp" or backend_name == "ccodegen" or
                 backend_name == "cuda" or backend_name == "ptx" or
+                backend_name == "hip" or backend_name == "hip-cpp" or backend_name == "hsaco" or backend_name == "rocm" or
                 backend_name == "opencl" or backend_name == "opencl-c" or
                 backend_name == "opencl-spirv" or backend_name == "cl" or
                 backend_name == "vulkan" or backend_name == "spirv" or
-                backend_name == "vhdl" or backend_name == "wasm" or backend_name == "wasm32":
+                backend_name == "metal" or backend_name == "msl" or backend_name == "metal-shading-language" or
+                backend_name == "vhdl" or backend_name == "wasm" or backend_name == "wasm32" or backend_name == "wasm64" or
+                backend_name == "lua" or backend_name == "lean" or backend_name == "byl":
             return "non-native backend {backend_name}"
         if (env_get_opt("SIMPLE_BOOTSTRAP_DIRECT_IR") ?? "") == "1":
             return "SIMPLE_BOOTSTRAP_DIRECT_IR=1"
@@ -638,6 +718,15 @@ impl CompilerDriver:
             self.native_staged_codegen.module_statics[held_name] = self.ctx.mir_modules[held_name].statics.keys().len()
         self.native_staged_codegen.record_batch_lowering_v1(lowering_failed)
         val flushed_before_batch = self.native_staged_codegen.modules_flushed
+        # Window start for shard_publish_flushed_batch_v1. It assumes a batch's
+        # outcomes are recorded only inside compile_to_native below (append
+        # only). An outcome recorded earlier falls outside the window and reads
+        # as label "". With an object that is not a PASS shape, so the module
+        # is not published here and the end-of-run loop takes it. Without an
+        # object it is the facade shape, which native_mir_shard_module_passed_v1
+        # accepts: only the `withheld_in_batch == 0` gate keeps a module that
+        # emitted nothing from being published as a facade.
+        val outcomes_before_batch = self.native_staged_codegen.module_outcomes.records.len()
         val batch_index = self.native_staged_codegen.batches_flushed + 1
         log_phase("aot:staged_codegen:batch:start index={batch_index} modules={batch_names.len()}")
         val go_to_end = go_to_end_enabled_v1()
@@ -729,6 +818,15 @@ impl CompilerDriver:
             # A lowering/verify gate withheld the whole batch: say so, the
             # progress line alone used to report it as failed=0.
             print "[staged-codegen] batch {batch_index} withheld {withheld_in_batch} module(s) (lowering_failed={self.native_staged_codegen.lowering_failed} verify_failed={self.native_staged_codegen.verify_failed}); build will fail at end"
+        # MIR shard worker: this batch's objects are in the cache, so publish
+        # its PASS terminals now. Published only at the end, a worker killed in
+        # a later batch left every claim bare and the coordinator sealed its
+        # finished modules CRASH. Both-output keeps the end-of-run publication:
+        # the SMF parts are written to the ledger only there.
+        if native_mir_shard_batch_publish_due_v1(self.native_staged_codegen.shard_queue, batch_failed,
+                withheld_in_batch, smf_effective_output_is_both_v1(self.ctx.options.output_format)):
+            if not self.shard_publish_flushed_batch_v1(batch_names, outcomes_before_batch):
+                self.ctx.add_error("MIR shard ledger refused a staged PASS in batch {batch_index}")
         self.ctx.evict_mir_modules(batch_names)
         if go_to_end:
             # The verify verdict is per batch under go-to-end (the batch was
@@ -742,6 +840,29 @@ impl CompilerDriver:
             self.native_staged_codegen.cache_hit_count, "running")
         log_phase("aot:staged_codegen:batch:done index={batch_index} released={batch_names.len()}")
         true
+
+    me shard_publish_flushed_batch_v1(batch_names: [text], outcomes_before: i64) -> bool:
+        """Publish the PASS terminals of one cleanly flushed staged batch of a
+        MIR shard worker (native_mir_shard_publish_batch_v1). The end-of-run
+        publication repeats the same records and still decides the verdict.
+        Only the outcomes this batch appended (from `outcomes_before`) are
+        read, so the work and the allocation are bounded by the batch size."""
+        var outcome_labels: Dict<text, text> = {}
+        val records = self.native_staged_codegen.module_outcomes.records
+        var outcome_index = outcomes_before
+        while outcome_index < records.len():
+            outcome_labels[records[outcome_index].source_path] = records[outcome_index].label()
+            outcome_index = outcome_index + 1
+        var excluded: [text] = []
+        if go_to_end_enabled_v1():
+            for name in batch_names:
+                if self.go_to_end.is_excluded(name):
+                    excluded = excluded.push(name)
+        native_mir_shard_publish_batch_v1(self.native_staged_codegen.shard_queue, batch_names,
+            self.native_staged_codegen.shard_claimed_names, outcome_labels,
+            self.native_staged_codegen.module_objects, self.native_staged_codegen.module_functions,
+            self.native_staged_codegen.module_statics, self.ctx.cold_hir_native_capsule_identities,
+            excluded, true) >= 0
 
     me go_to_end_withhold_staged_batch_v1(batch_names: [text], batch_index: i64):
         """go-to-end after a MIR verify failure inside a staged batch. The

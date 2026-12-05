@@ -17,7 +17,7 @@
 # REMAINING COPY (open, P-C part 2): that pool rebuild -- a hit is NOT yet fully
 # zero-copy; consumers do not read the pools from the mapping in place.
 # Eviction (cache_dir_evict_frontend_tick_v1) caps `<dir>` (`.fpc` + `artifacts/v1` `.spab`) to
-# `cache_dir_max_bytes()` (512 MiB default) and deletes each `<entry>.seal`
+# `cache_dir_max_bytes()` (2 GiB default) and deletes each `<entry>.seal`
 # sidecar alongside its evicted `.spab` (plus aged orphan `.seal` sidecars).
 #
 # Identity (§8): source = (xxh3-128, the cache key the line cache already uses),
@@ -84,14 +84,16 @@ fn _identity(key: text, scope_digest: text, source_sha: text) -> [SpabDigestV1]:
      SpabDigestV1(subject: 1, algo: HASH_ALGO_SHA256_V1, hex: source_sha),
      SpabDigestV1(subject: 2, algo: HASH_ALGO_SHA256_V1, hex: scope_digest)]
 
+fn _spab_path_for_scope(key: text, scope_digest: text) -> text:
+    if key.len() != 32 or scope_digest == "":
+        return ""
+    val ids = _identity(key, scope_digest, "")
+    module_artifact_path_v1(frontend_parse_cache_dir(), ids[0], ids[2])
+
 pub fn frontend_spab_path_v1(key: text) -> text:
     if key.len() != 32:
         return ""
-    val sd = _scope_digest()
-    if sd == "":
-        return ""
-    val ids = _identity(key, sd, "")
-    module_artifact_path_v1(frontend_parse_cache_dir(), ids[0], ids[2])
+    _spab_path_for_scope(key, _scope_digest())
 
 var _spab_stores_v1: i64 = 0
 # Static-literal refusal reason for the last `frontend_spab_store_v1` call
@@ -104,7 +106,8 @@ pub fn frontend_spab_last_store_refusal_reason_v1() -> text:
 pub fn frontend_spab_store_v1(key: text, file_path: text, blob: text, trace: [i64],
         refs: [SpabImportRefV1], source_sha: text) -> bool:
     _spab_last_store_refusal_reason = ""
-    val path = frontend_spab_path_v1(key)
+    val sd = _scope_digest()
+    val path = _spab_path_for_scope(key, sd)
     if path == "":
         _spab_last_store_refusal_reason = "bad-key-or-scope"
         return false
@@ -117,7 +120,7 @@ pub fn frontend_spab_store_v1(key: text, file_path: text, blob: text, trace: [i6
     if source_sha == "":
         _spab_last_store_refusal_reason = "native-digest-unavailable"
         return false
-    val packed = flat_packed_encode_refs_v1(blob, trace, refs, _identity(key, _scope_digest(), source_sha), xxh3_128_text(file_path))
+    val packed = flat_packed_encode_refs_v1(blob, trace, refs, _identity(key, sd, source_sha), xxh3_128_text(file_path))
     if packed.len() == 0:
         val encode_reason = flat_packed_last_encode_refusal_v1()
         _spab_last_store_refusal_reason = if encode_reason != "": encode_reason else: "encode-refused"
@@ -153,10 +156,11 @@ fn _now_us() -> i64:
 pub fn frontend_spab_load_v1(key: text, source: text, source_sha: text, file_path: text) -> ParserModule?:
     _spab_last_verify_us = 0
     _spab_last_build_us = 0
-    if key.len() == 32 and _scope_digest() == "":
+    val sd = _scope_digest()
+    if key.len() == 32 and sd == "":
         frontend_cache_note_native_digest_unavailable()
         return None
-    val path = frontend_spab_path_v1(key)
+    val path = _spab_path_for_scope(key, sd)
     if path == "":
         return None
     val t0 = _now_us()
@@ -169,7 +173,7 @@ pub fn frontend_spab_load_v1(key: text, source: text, source_sha: text, file_pat
             frontend_cache_note_native_digest_unavailable()
         val _closed = flat_packed_close_v1(view)
         return None
-    if flat_packed_admit_view_strict_v1(view, _identity(key, _scope_digest(), source_sha)) != "":
+    if flat_packed_admit_view_strict_v1(view, _identity(key, sd, source_sha)) != "":
         val _closed = flat_packed_close_v1(view)
         return None
     val t1 = _now_us()

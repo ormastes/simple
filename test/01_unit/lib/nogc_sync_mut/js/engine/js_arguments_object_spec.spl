@@ -1,0 +1,74 @@
+# JS engine `arguments` object, checked against Chromium as the oracle for
+# its values. The engine creates the object on first use: a call that never
+# reads `arguments` allocates no object.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` on `interpreter`: "ok" or the error text.
+fn exec_js(interpreter: JsInterpreter, logger: JsLogger, source: text) -> text:
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): "ok"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-arguments-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    val outcome = exec_js(interpreter, logger, source)
+    if outcome != "ok":
+        return outcome
+    match interpreter.lookup_global_value("r"):
+        Some(v): js_to_string(v)
+        None: "<no r>"
+
+# Objects allocated by `loop_source` after `setup` ran.
+fn objects_allocated(setup: text, loop_source: text) -> i64:
+    val logger = JsLogger.new("js-arguments-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    val prepared = exec_js(interpreter, logger, setup)
+    val before = interpreter.object_store.next_id
+    val ran = exec_js(interpreter, logger, loop_source)
+    if prepared != "ok" or ran != "ok":
+        return -1
+    interpreter.object_store.next_id - before
+
+describe "JS arguments object":
+    it "holds every argument and the count, including extras":
+        expect(run_js("function f(a) { return arguments.length + ':' + arguments[0] + ':' + arguments[1] + ':' + arguments[2]; } var r = f(4, 5, 6);")).to_equal("3:4:5:6")
+        expect(run_js("function f(a, b) { return arguments.length + ':' + typeof arguments[1]; } var r = f(1);")).to_equal("1:undefined")
+
+    it "is the same object on every read within one call":
+        expect(run_js("function f() { var x = arguments; arguments[0] = 9; return (x === arguments) + ':' + x[0]; } var r = f(1);")).to_equal("true:9")
+
+    it "belongs to the innermost function":
+        expect(run_js("function outer() { function inner() { return arguments[0]; } return inner('in') + ':' + arguments[0]; } var r = outer('out');")).to_equal("in:out")
+
+    it "is visible from a block inside the function":
+        expect(run_js("function f() { var t = 0; for (var i = 0; i < arguments.length; i++) { let k = arguments[i]; t = t + k; } return t; } var r = '' + f(1, 2, 3);")).to_equal("6")
+
+    it "works for methods, constructors and callbacks":
+        expect(run_js("var o = { m: function() { return arguments.length; } }; function P() { this.n = arguments.length; } var c = [7].map(function() { return arguments.length; }); var r = o.m(1, 2) + ':' + new P(1, 2, 3).n + ':' + (c[0] > 0);")).to_equal("2:3:true")
+
+    it "keeps objects passed only as extra arguments alive":
+        expect(run_js("function f() { var junk = []; for (var i = 0; i < 50; i++) { junk.push({ i: i }); } return arguments[1].tag; } var r = f(0, { tag: 'kept' });")).to_equal("kept")
+
+    it "allocates no object for a call that never reads arguments":
+        expect(objects_allocated("function g(a) { return a; } var s = 0;", "for (var i = 0; i < 200; i++) { s = s + g(i); }")).to_equal(0)
+
+    it "allocates one object per call that reads arguments":
+        expect(objects_allocated("function h() { return arguments.length + arguments.length; } var s = 0;", "for (var i = 0; i < 200; i++) { s = s + h(i); }")).to_equal(200)
+
+    it "inherits enclosing arguments inside arrow functions when read":
+        expect(run_js("function outer(a, b) { var f = () => arguments[0] + arguments[1] + arguments.length; return f(); } var r = '' + outer(3, 4);")).to_equal("9")
+        expect(objects_allocated("function g(a) { var f = (x) => a + x; return f(1); } var s = 0;", "for (var i = 0; i < 200; i++) { s = s + g(i); }")).to_equal(0)
+
+    it "allocates no object for functions that never read arguments":
+        expect(objects_allocated("function P(a) { return a + 1; }", "var n = 0; for (var i = 0; i < 100; i++) { n = n + P(i); }")).to_equal(0)

@@ -1,0 +1,136 @@
+# Compare the selected variant with explicit evidence from the host provider.
+use app.pkg.archive_descriptor.{PackageDescriptorVariant}
+use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw}
+
+pub struct PackageArchiveHost:
+    triple: text
+    cpu_baselines: [text]
+    libc: text?
+    libc_version: text?
+    @allow(primitive_api) # reason: package compatibility epoch crosses the installed-toolchain SDN to host-evidence boundary unchanged
+    package_epoch: i64
+    @allow(primitive_api) # reason: optional compiler ABI integer is compared exactly with the admitted package descriptor wire field
+    compiler_abi: i64?
+    @allow(primitive_api) # reason: optional runtime ABI integer is compared exactly with the admitted package descriptor wire field
+    runtime_abi: i64?
+    @allow(primitive_api) # reason: optional plugin ABI integer is compared exactly with the admitted package descriptor wire field
+    plugin_abi: i64?
+
+# Supplied by the installed toolchain's compatibility authority, never by
+# the workspace or the incoming package.
+pub struct PackageHostCompatibility:
+    @allow(primitive_api) # reason: package epoch is supplied by the installed toolchain version manifest integer field
+    package_epoch: i64
+    @allow(primitive_api) # reason: optional compiler ABI preserves absent versus integer values from the toolchain manifest
+    compiler_abi: i64?
+    @allow(primitive_api) # reason: optional runtime ABI preserves absent versus integer values from the toolchain manifest
+    runtime_abi: i64?
+    @allow(primitive_api) # reason: optional plugin ABI preserves absent versus integer values from the toolchain manifest
+    plugin_abi: i64?
+
+pub fn collect_package_archive_host(compatibility: PackageHostCompatibility) -> Result<PackageArchiveHost, text>:
+    val evidence = package_host_evidence_raw()
+    if evidence == "":
+        return Err("Native package host evidence is unavailable")
+    _package_archive_host_from_evidence(evidence, compatibility)
+
+fn _package_archive_host_from_evidence(evidence: text, compatibility: PackageHostCompatibility) -> Result<PackageArchiveHost, text>:
+    val fields = evidence.split("|")
+    if fields.len() != 4 or compatibility.package_epoch < 1:
+        return Err("Native package target or package compatibility epoch is unavailable")
+    val host = fields[0]
+    val baseline = fields[1]
+    if not _package_native_target_matches(host, baseline):
+        return Err("Native package host evidence has an unsupported or inconsistent architecture or platform")
+    var libc: text? = None
+    var libc_version: text? = None
+    if fields[2] == "-" and fields[3] == "-":
+        if host.ends_with("-linux-gnu"):
+            return Err("Linux GNU package host evidence requires glibc")
+    elif fields[2] == "glibc" and host.ends_with("-linux-gnu"):
+        _package_libc_version(fields[3])?
+        libc = Some(fields[2])
+        libc_version = Some(fields[3])
+    else:
+        return Err("Native package host evidence has an inconsistent libc identity")
+    Ok(PackageArchiveHost(triple: host, cpu_baselines: [baseline], libc: libc, libc_version: libc_version,
+        package_epoch: compatibility.package_epoch, compiler_abi: compatibility.compiler_abi,
+        runtime_abi: compatibility.runtime_abi, plugin_abi: compatibility.plugin_abi))
+
+# Keep this wire vocabulary aligned with the native C and Rust evidence
+# providers. Acceptance of a spelling does not establish product support.
+fn _package_native_target_matches(host: text, baseline: text) -> bool:
+    if not ["x86_64", "aarch64", "i686", "riscv64"].contains(baseline):
+        return false
+    for platform in ["pc-windows-msvc", "pc-windows-gnu", "apple-darwin", "unknown-freebsd", "unknown-linux-gnu"]:
+        if host == baseline + "-" + platform:
+            return true
+    false
+
+pub fn require_package_variant_host(variant: PackageDescriptorVariant, host: PackageArchiveHost) -> Result<(), text>:
+    if host.triple == "" or variant.host != host.triple:
+        return Err("Package variant requires host '{variant.host}', observed '{host.triple}'")
+    if variant.package_epoch < 0 or variant.package_epoch != host.package_epoch:
+        return Err("Package variant requires a different package compatibility epoch")
+    match variant.cpu_baseline:
+        case Some(baseline):
+            if baseline == "" or not host.cpu_baselines.contains(baseline):
+                return Err("Package variant requires unavailable CPU baseline '{baseline}'")
+        case None: ()
+    match variant.libc:
+        case Some(libc):
+            val observed = host.libc ?? ""
+            if libc == "" or observed != libc:
+                return Err("Package variant requires libc '{libc}'")
+        case None:
+            if variant.minimum_libc.?:
+                return Err("Package variant specifies a minimum version without a libc family")
+    match variant.minimum_libc:
+        case Some(required):
+            val observed = host.libc_version ?? ""
+            val minimum = _package_libc_version(required)?
+            val actual = _package_libc_version(observed)?
+            var index = 0
+            while index < 3:
+                if actual[index] < minimum[index]:
+                    return Err("Package variant requires libc {required} or later, observed {observed}")
+                if actual[index] > minimum[index]:
+                    break
+                index = index + 1
+        case None: ()
+    _require_package_host_abi("compiler", variant.compiler_abi, host.compiler_abi)?
+    _require_package_host_abi("runtime", variant.runtime_abi, host.runtime_abi)?
+    _require_package_host_abi("plugin", variant.plugin_abi, host.plugin_abi)
+
+fn _require_package_host_abi(kind: text, required: i64?, observed: i64?) -> Result<(), text>:
+    match required:
+        case Some(abi):
+            val actual = observed ?? -1
+            if abi < 0 or actual != abi:
+                return Err("Package variant requires unavailable {kind} ABI {abi}")
+        case None: ()
+    Ok(())
+
+# libc releases are numeric version tuples, independent of package SemVer.
+fn _package_libc_version(version: text) -> Result<[i64], text>:
+    if version.byte_len() < 3 or version.byte_len() > 26 or version.starts_with(".") or version.ends_with("."):
+        return Err("Missing or invalid numeric libc version '{version}'")
+    val components = version.split(".")
+    if components.len() < 2 or components.len() > 3:
+        return Err("Missing or invalid numeric libc version '{version}'")
+    var numbers: [i64] = []
+    for component in components:
+        if component.byte_len() == 0 or component.byte_len() > 8:
+            return Err("Invalid libc version component in '{version}'")
+        var value = 0
+        var index = 0
+        while index < component.byte_len():
+            val digit = component.byte_at(index) - 48
+            if digit < 0 or digit > 9:
+                return Err("Invalid libc version component in '{version}'")
+            value = value * 10 + digit
+            index = index + 1
+        numbers.push(value)
+    if numbers.len() == 2:
+        numbers.push(0)
+    Ok(numbers)

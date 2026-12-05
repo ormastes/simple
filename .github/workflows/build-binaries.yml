@@ -9,6 +9,15 @@ on:
       - 'src/app/**'
       - 'src/lib/**'
       - 'scripts/check/check-seed-new-stdlib-function-dispatch.shs'
+      - 'scripts/check/check-bootstrap-owner-fixtures.shs'
+      - 'src/runtime/test/bootstrap_linux_provider_selfcheck.c'
+      - 'src/runtime/test/bootstrap_tools_sqlite_owner_selfcheck.c'
+      - 'src/runtime/runtime_bootstrap_linux_provider.c'
+      - 'src/runtime/runtime_secure_staging.c'
+      - 'src/runtime/runtime_shared_parse_cell_private.h'
+      - 'src/runtime/runtime_sqlite.c'
+      - 'src/runtime/runtime_sqlite_provider_abi_v1.h'
+      - 'src/runtime/runtime.h'
       - 'scripts/check/check-seed-startup*.py'
       - 'scripts/check/check-windows-gnu-runtime-authority*.py'
       - '.github/workflows/build-binaries.yml'
@@ -20,6 +29,15 @@ on:
       - 'src/app/**'
       - 'src/lib/**'
       - 'scripts/check/check-seed-new-stdlib-function-dispatch.shs'
+      - 'scripts/check/check-bootstrap-owner-fixtures.shs'
+      - 'src/runtime/test/bootstrap_linux_provider_selfcheck.c'
+      - 'src/runtime/test/bootstrap_tools_sqlite_owner_selfcheck.c'
+      - 'src/runtime/runtime_bootstrap_linux_provider.c'
+      - 'src/runtime/runtime_secure_staging.c'
+      - 'src/runtime/runtime_shared_parse_cell_private.h'
+      - 'src/runtime/runtime_sqlite.c'
+      - 'src/runtime/runtime_sqlite_provider_abi_v1.h'
+      - 'src/runtime/runtime.h'
       - 'scripts/check/check-seed-startup*.py'
       - 'scripts/check/check-windows-gnu-runtime-authority*.py'
       - '.github/workflows/build-binaries.yml'
@@ -167,6 +185,17 @@ jobs:
           cd target/x86_64-unknown-linux-gnu/bootstrap
           sha256sum libsimple_native_all.a libsimple_compiler_backfill.a > runtime-authority.sha256
 
+      - name: Verify bootstrap tools with the native runtime authority (Linux only)
+        if: matrix.target == 'linux'
+        run: |
+          if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null || ! pkg-config --exists sqlite3; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq --no-install-recommends clang lld libsqlite3-dev
+          fi
+          authority=src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap
+          (cd "$authority" && sha256sum --check runtime-authority.sha256)
+          sh scripts/check/check-bootstrap-owner-fixtures.shs --rust-archive "$authority/libsimple_native_all.a"
+
       - name: Upload native runtime authority (Linux only)
         if: matrix.target == 'linux'
         uses: actions/upload-artifact@v6
@@ -311,7 +340,7 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: seed-linux-x86_64-${{ github.sha }}
-          path: seed-download
+          path: ${{ runner.temp }}/stage2-seed
 
       - name: Install build tools (Linux)
         if: matrix.target == 'linux'
@@ -345,13 +374,13 @@ jobs:
       - name: Build Stage 2 (Linux)
         if: matrix.target == 'linux'
         run: |
-          SEED="seed-download/simple"
+          SEED="$RUNNER_TEMP/stage2-seed/simple"
           chmod +x "$SEED"
           echo "Seed binary:"
           "$SEED" --version
           ls -lh "$SEED"
 
-          mkdir -p bin
+          candidate="$RUNNER_TEMP/simple_stage2"
           echo "Building Stage 2 self-hosted binary..."
           # SIMPLE_PARSE_SHARDING=0: cache-warming shards never complete on
           # GitHub runners and leak memory that starves the worker (beta.9).
@@ -364,53 +393,103 @@ jobs:
             --source src/compiler --source src/app --source src/lib \
             --entry-closure \
             --entry src/app/cli/bootstrap_main.spl \
-            --output bin/simple_stage2 \
+            --output "$candidate" \
             2>&1
 
-          if [ ! -f bin/simple_stage2 ]; then
+          if [ ! -f "$candidate" ]; then
             echo "::error::Stage 2 binary not produced"
             exit 1
           fi
 
-          chmod +x bin/simple_stage2
+          chmod +x "$candidate"
           echo "Stage 2 binary built:"
-          file bin/simple_stage2
-          ls -lh bin/simple_stage2
+          file "$candidate"
+          ls -lh "$candidate"
 
       - name: Download native runtime authority (Linux)
         if: matrix.target == 'linux'
         uses: actions/download-artifact@v7
         with:
           name: runtime-linux-x86_64-${{ github.sha }}
-          path: runtime-authority
+          path: ${{ runner.temp }}/stage2-runtime-authority
 
       - name: Verify native runtime authority (Linux)
         if: matrix.target == 'linux'
-        working-directory: runtime-authority
+        working-directory: ${{ runner.temp }}/stage2-runtime-authority
         run: sha256sum --check runtime-authority.sha256
 
       - name: Qualify Stage 2 Hello compilation and execution (Linux)
+        id: linux-stage2-hello
         if: matrix.target == 'linux'
         run: |
+          candidate="$RUNNER_TEMP/simple_stage2"
+          runtime="$RUNNER_TEMP/stage2-runtime-authority"
+          evidence=$(mktemp -d "$RUNNER_TEMP/stage2-hello.XXXXXX")
+          source_commit=$(git rev-parse HEAD)
+          source_tree=$(git rev-parse 'HEAD^{tree}')
           echo "=== --version ==="
-          ./bin/simple_stage2 --version
+          "$candidate" --version
+
+          python3 - "$candidate" "$runtime/libsimple_native_all.a" "$evidence/producer-identity.json" "$source_commit" "$source_tree" <<'PY'
+          import hashlib
+          import json
+          import sys
+
+          candidate, runtime, identity, source_commit, source_tree = sys.argv[1:]
+
+          def sha256(path):
+              with open(path, "rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          with open(identity, "w", encoding="utf-8") as output:
+              json.dump({
+                  "schema": "item5-phase2-producer-identity-v1",
+                  "compiler_sha256": sha256(candidate),
+                  "source_commit": source_commit,
+                  "source_tree_oid": source_tree,
+                  "runtime_archive_sha256": sha256(runtime),
+                  "backend": "llvm",
+                  "target": "x86_64-unknown-linux-gnu",
+              }, output, sort_keys=True)
+              output.write("\n")
+          PY
 
           # The core-C bootstrap runtime has named Cranelift bridge traps.
           # Exercise the produced compiler's LLVM backend, independently of
           # the Rust seed's Cranelift backend used to produce this executable.
           # This gate must succeed before the binary is uploaded: --version
           # alone does not prove that the selected K1 composition can compile.
-          SIMPLE_RUNTIME_PATH="$PWD/runtime-authority" SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
-            HW_BACKEND=llvm HW_THREADS=1 HW_BUILD_TIMEOUT_SECONDS=300 \
-            sh scripts/check/check-stage2-hello-world-native-build.shs \
-              --candidate "$PWD/bin/simple_stage2"
+          SIMPLE_RUNTIME_PATH="$runtime" SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
+            HW_BACKEND=llvm HW_TARGET=x86_64-unknown-linux-gnu HW_THREADS=1 HW_BUILD_TIMEOUT_SECONDS=300 \
+            HW_PRODUCER_SOURCE_ROOT="$PWD" HW_RUNTIME_ARCHIVE="$runtime/libsimple_native_all.a" \
+            HW_PRODUCER_IDENTITY_JSON="$evidence/producer-identity.json" HW_ARTIFACT_DIR="$evidence" \
+            HW_RECEIPT_JSON="$evidence/item5-phase2-hello.json" \
+            sh scripts/check/check-stage2-hello-world-native-build.shs --candidate "$candidate"
+          printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
 
       - name: Upload Stage 2 (Linux)
         if: matrix.target == 'linux'
         uses: actions/upload-artifact@v6
         with:
           name: binary-linux-x86_64-${{ github.sha }}
-          path: bin/simple_stage2
+          path: ${{ runner.temp }}/simple_stage2
+          retention-days: 14
+
+      - name: Upload Stage 2 producer Hello receipt (Linux)
+        if: matrix.target == 'linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: stage2-linux-producer-hello-${{ github.sha }}
+          path: |
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/producer-identity.json
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/item5-phase2-hello.json
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/out-entry.bin
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/*.status
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/*.stdout
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/*.stderr
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/*.argv
+            ${{ steps.linux-stage2-hello.outputs.evidence }}/hw-native-build.*/*.log
+          if-no-files-found: error
           retention-days: 14
 
       # ── Windows MinGW Stage 2 (cross-compile from Linux) ──

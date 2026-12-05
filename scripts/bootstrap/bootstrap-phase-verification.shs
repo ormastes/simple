@@ -16,6 +16,7 @@ native_sanity_helper=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/run-reviewe
 . "$(dirname -- "$0")/bootstrap-scv-prime.shs"
 . "$(dirname -- "$0")/phase-c-backend-commands.shs"
 . "$(dirname -- "$0")/bootstrap-verification-resource-policy.shs"
+. "$(dirname -- "$0")/lib/stage3-hir-parallelism.shs"
 bootstrap_windows_preserve_cl_mode
 
 die() {
@@ -756,8 +757,9 @@ echo "max_rss_sample_interval_ms=$rss_sample_interval_ms" >>"$summary"
 echo "max_rss_sampling_overhead_scope=$rss_sampling_overhead_scope" >>"$summary"
 
 proc_tree_rss_kib() {
+  [ -r "$source_root/scripts/bootstrap/windows-process-group-rss.awk" ] || return 1
   ps -l | awk -v root="$1" -v proc_root="${2:-/proc}" \
-    -f "$source_root/scripts/bootstrap/windows-process-group-rss.awk"
+    -f "$source_root/scripts/bootstrap/windows-process-group-rss.awk" 2>/dev/null
 }
 
 run_measured_timeout() {
@@ -870,6 +872,20 @@ validate_test_runner_json_log() {
   [ "$validated_status" -eq 0 ]
 }
 
+# The native suite wrapper validates its own text transcript and retained
+# objects before publishing this receipt. Only consume positive counts from
+# that fresh receipt; native runner output never has a terminal JSON verdict.
+native_aot_assertion_count() {
+  native_receipt=$1
+  [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] || return 91
+  awk '
+    /^schema=/ { schemas++; if ($0 != "schema=simple-native-aot-suite-evidence-v1") invalid=1 }
+    /^file_count=/ { files++; sub(/^file_count=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; file_count=$0 }
+    /^assertions_passed=/ { counts++; sub(/^assertions_passed=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; passed=$0 }
+    END { if (invalid || schemas != 1 || files != 1 || counts != 1 || passed+0 < file_count+0) exit 91; print passed }
+  ' "$native_receipt"
+}
+
 run_task() {
   task=$1
   shift
@@ -877,6 +893,7 @@ run_task() {
   task_command_owner_receipt=""
   task_stage4_tooling_receipt=""
   require_test_json=0
+  task_native_aot_evidence=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --verification-expect-executable=*)
@@ -889,6 +906,10 @@ run_task() {
         ;;
       --verification-stage4-tooling-receipt=*)
         task_stage4_tooling_receipt=${1#*=}
+        shift
+        ;;
+      --verification-native-aot-evidence=*)
+        task_native_aot_evidence=${1#*=}
         shift
         ;;
       --verification-require-test-json)
@@ -959,7 +980,7 @@ run_task() {
   test_passed=not-applicable
   test_failed=not-applicable
   test_skipped=not-applicable
-  if [ "$require_test_json" -eq 1 ]; then
+  if [ "$require_test_json" -eq 1 ] || [ -n "$task_native_aot_evidence" ]; then
     executed=0
     test_passed=0
     test_failed=0
@@ -1159,6 +1180,19 @@ run_task() {
       bootstrap_phase1_validate_invocation "${1:-}" "$task" "$log.phase1-after.env" >>"$log" 2>&1 || status=89
     fi
   fi
+  if [ -n "$task_native_aot_evidence" ]; then
+    test_executed=0
+    if [ "$status" -eq 0 ]; then
+      native_assertions=$(native_aot_assertion_count "$task_native_aot_evidence") || status=$?
+      if [ "$status" -eq 0 ]; then
+        test_executed=$native_assertions
+        test_passed=$native_assertions
+      else
+        printf 'bootstrap-phase-verification: native AOT verdict receipt missing or invalid: %s\n' \
+          "$task_native_aot_evidence" >>"$log"
+      fi
+    fi
+  fi
   if [ "$status" -eq 0 ] && [ "$require_test_json" -eq 1 ]; then
     test_json_status=0
     test_counts=$(perl "$source_root/scripts/bootstrap/validate-test-runner-json.pl" \
@@ -1248,6 +1282,9 @@ run_task() {
       fi
       ;;
   esac
+  if [ "$status" -eq 0 ]; then
+    bootstrap_stage3_require_parallel_hir "$phase" "$task" "$log" || status=$?
+  fi
   artifact_status=not-applicable
   artifact_sha256=-
   if [ -n "$expected_executable" ]; then
@@ -1951,26 +1988,36 @@ run_failed_binary_module_inventory() (
   # Resume only an exact admitted source/runtime/tool/producer/target lineage.
   # Source admission snapshots cover transitive imports and compiler sources.
   case "$phase:${target_c_platform:-}" in
-    stage2:*-linux-*|stage3:*-linux-*) ;;
-    *) printf 'task=module_compile_progress|result=BLOCKED|status=resumable-target-unsupported|log=-\n' >>"$summary"; return 1 ;;
+    stage2:*-linux-*|stage3:*-linux-*)
+      MODULE_PROGRESS_HELPER="$source_root/scripts/bootstrap/bootstrap-module-progress.py"
+      [ -f "$MODULE_PROGRESS_HELPER" ] && command -v python3 >/dev/null 2>&1 || return 1
+      MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites || return 1
+      MODULE_PROGRESS_CONTEXT=$(printf '%s\n' module-progress-v1 "$phase" \
+        "$(hash_file "$module_manifest")" "$target_c_source_sha" "$snapshot_sha" \
+        "$runtime_cache_identity" "$tool_input_identity" "$target_c_platform" \
+        "$(hash_file "$MODULE_PROGRESS_HELPER")" | hash_stream) || return 1
+      MODULE_PROGRESS_STATE="$cache_root/module-progress/$MODULE_PROGRESS_CONTEXT"
+      MODULE_PROGRESS_TARGET="$target_c_platform"
+      mkdir -p "$MODULE_PROGRESS_STATE" || return 1
+      # POSIX flock on inherited FD9: the kernel releases it after the campaign and
+      # all workers exit. No PID guessing or stale lock deletion. env-i only resets
+      # environment, not this inherited descriptor; competing writers refuse.
+      [ ! -L "$MODULE_PROGRESS_STATE/writer.lock" ] || return 1
+      exec 9>"$MODULE_PROGRESS_STATE/writer.lock" || return 1
+      python3 "$MODULE_PROGRESS_HELPER" lock 9 || return 1
+      export MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      ;;
+    stage4:*)
+      # The admitted Stage 4 snapshot supports bounded diagnostics without
+      # publishing Stage 2/3 Linux resumable seals.
+      unset MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      printf 'module_compile_resume=non-resumable\n' >>"$summary"
+      ;;
+    *)
+      printf 'task=module_compile_progress|result=BLOCKED|status=resumable-target-unsupported|log=-\n' >>"$summary"
+      return 1
+      ;;
   esac
-  MODULE_PROGRESS_HELPER="$source_root/scripts/bootstrap/bootstrap-module-progress.py"
-  [ -f "$MODULE_PROGRESS_HELPER" ] && command -v python3 >/dev/null 2>&1 || return 1
-  MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites || return 1
-  MODULE_PROGRESS_CONTEXT=$(printf '%s\n' module-progress-v1 "$phase" \
-    "$(hash_file "$module_manifest")" "$target_c_source_sha" "$snapshot_sha" \
-    "$runtime_cache_identity" "$tool_input_identity" "$target_c_platform" \
-    "$(hash_file "$MODULE_PROGRESS_HELPER")" | hash_stream) || return 1
-  MODULE_PROGRESS_STATE="$cache_root/module-progress/$MODULE_PROGRESS_CONTEXT"
-  MODULE_PROGRESS_TARGET="$target_c_platform"
-  mkdir -p "$MODULE_PROGRESS_STATE" || return 1
-  # POSIX flock on inherited FD9: the kernel releases it after the campaign and
-  # all workers exit. No PID guessing or stale lock deletion. env-i only resets
-  # environment, not this inherited descriptor; competing writers refuse.
-  [ ! -L "$MODULE_PROGRESS_STATE/writer.lock" ] || return 1
-  exec 9>"$MODULE_PROGRESS_STATE/writer.lock" || return 1
-  python3 "$MODULE_PROGRESS_HELPER" lock 9 || return 1
-  export MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
   module_selected="$work_root/module-compile-selected.txt"
   module_selection_status=0
   bootstrap_verification_select_modules "$module_manifest" "$module_selected" \
@@ -2013,9 +2060,12 @@ run_failed_binary_module_inventory() (
   unset MODULE_COMPILE_PREREQUISITE_BLOCKED
   # Re-read every seal after the full boundary; pending scope and retained
   # failures remain nonzero even if this particular batch compiled cleanly.
-  module_final_selected="$module_selected.remaining"
-  python3 "$MODULE_PROGRESS_HELPER" select "$module_manifest" "$module_final_selected" "$MODULE_PROGRESS_STATE" "$MODULE_PROGRESS_CONTEXT" "$MODULE_PROGRESS_TARGET" 0 "$summary" || return 1
-  [ ! -s "$module_final_selected" ] && [ "$matrix_failed" = 0 ]
+  if [ -n "${MODULE_PROGRESS_STATE:-}" ]; then
+    module_final_selected="$module_selected.remaining"
+    python3 "$MODULE_PROGRESS_HELPER" select "$module_manifest" "$module_final_selected" "$MODULE_PROGRESS_STATE" "$MODULE_PROGRESS_CONTEXT" "$MODULE_PROGRESS_TARGET" 0 "$summary" || return 1
+    [ ! -s "$module_final_selected" ] || return 1
+  fi
+  [ "$matrix_failed" = 0 ]
 )
 
 matrix_should_skip() {
@@ -2590,7 +2640,7 @@ run_native_aot_suite() {
     die "cannot create fresh native AOT suite directory"
   native_status=0
   run_matrix_task "$native_task" --verification-command-owner-receipt="$command_owner_receipt" \
-    --verification-require-test-json \
+    --verification-native-aot-evidence="$native_dir/evidence.tsv" \
     sh "$source_root/scripts/bootstrap/run-native-aot-suite.shs" \
       "$source_root" "$verification_backend" "$compiler_cli" "$compiler_cli_sha" \
       "$test_runner" "$native_suite" "$native_dir" "$build_threads" "$runtime_path" \
@@ -2663,6 +2713,10 @@ else
      if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
        prepare_phase_c_tool_binding || die "cannot bind target C source/profile/tool inputs"
      fi
+     # Only this canonical verifier may activate a transported diagnostic
+     # request. The outer bootstrap, parent Hello and planner see no mode pin.
+     bootstrap_phase_c_activate_single_unit_request ||
+       die "cannot activate source-bound single-unit diagnostic request"
      tool_cache="$cache_root/compiler-tools/$phase/$snapshot_sha/$tool_input_identity"
      # Bounded: SIMPLE_TOOL_CACHE_KEEP (default 2) source snapshots per phase,
      # the current one included (~730 MB each on Windows).
@@ -2675,8 +2729,11 @@ else
     # full hashes recorded in the command-owner receipt.
      tool_outputs="$outputs/compiler-tools/$phase/$(printf %.16s "$snapshot_sha")/$(printf %.16s "$tool_input_identity")"
      bootstrap_prune_lru_dirs "$outputs/compiler-tools/$phase" "$(printf %.16s "$snapshot_sha")"        "${SIMPLE_TOOL_CACHE_KEEP:-2}" "compiler-tools outputs" || die "invalid SIMPLE_TOOL_CACHE_KEEP"
-    compiler_cli="$tool_outputs/simple_cli"
-    test_runner="$tool_outputs/simple_test_runner"
+    # Isolate each tool binary in its own short sibling directory (`cli`, `tr`)
+    # so `--mode dynload` `$ORIGIN/lib/libsimple-*.so` staging for
+    # simple_test_runner cannot overwrite (or race with) simple_cli's dynlibs.
+    compiler_cli="$tool_outputs/cli/simple_cli"
+    test_runner="$tool_outputs/tr/simple_test_runner"
     # Concurrent producers own separate object/cache and temporary state,
     # including the slim Phase2 profile.
     tool_cache_cli="$tool_cache/full-cli"
@@ -2685,7 +2742,7 @@ else
     fi
     tool_cache_runner="$tool_cache/test-runner"
     mkdir -p "$tool_cache_cli" "$tool_cache_runner"
-    mkdir -p "$tool_outputs"
+    mkdir -p "$tool_outputs/cli" "$tool_outputs/tr"
     rm -f "$compiler_cli" "$test_runner"
      if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
        if [ "$tool_build_concurrency" -eq 2 ] && [ "$build_threads" -gt 1 ] && [ "${SIMPLE_COMPILE_FAIL_FAST:-0}" != 1 ]; then
@@ -2722,10 +2779,13 @@ else
         test_runner_ready=$matrix_task_passed
       fi
     else
+    # The retained Stage4 producer uses the dynamic native-build route. Its
+    # explicit root list must select the full command owner before src/app;
+    # preserve the independent K1 backend overlay and all existing base roots.
     run_matrix_task compiler_cli_build --verification-expect-executable="$compiler_cli" \
       "$compiler_snapshot" native-build \
       --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
-      --source src/compositions/kernel_llvm_cranelift \
+      --source src/compositions/tools_full --source src/compositions/kernel_llvm_cranelift \
       --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --entry-closure \
       --entry src/app/cli/_CliMain/main_and_help.spl --threads "$build_threads" \
       --cache-dir "$tool_cache_cli" --output "$compiler_cli"
@@ -2738,6 +2798,19 @@ else
       --entry src/app/test_runner_new/main.spl --threads "$build_threads" \
       --cache-dir "$tool_cache_runner" --output "$test_runner"
     test_runner_ready=$matrix_task_passed
+    fi
+  fi
+
+  # FullCLI must execute a linked optional command before any command-owner
+  # receipt is issued. The slim Stage2 verification profile does not promise
+  # this surface. A successful native build alone is not FullCLI evidence.
+  if [ "$compiler_cli_ready" -eq 1 ] && [ "$compiler_cli_cache_name" = full-cli ] && [ -x "$compiler_cli" ]; then
+    full_cli_before_sha=$(hash_file "$compiler_cli")
+    run_matrix_task full_cli_dispatch_probe sh "$source_root/scripts/bootstrap/phase-c-fullcli-dispatch-probe.shs" "$compiler_cli"
+    if [ "$matrix_task_passed" != 1 ] || [ -z "$full_cli_before_sha" ] ||
+       [ "$(hash_file "$compiler_cli")" != "$full_cli_before_sha" ]; then
+      compiler_cli_ready=0
+      matrix_failed=1
     fi
   fi
 

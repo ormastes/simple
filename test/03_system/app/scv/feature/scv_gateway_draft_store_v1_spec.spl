@@ -1,22 +1,66 @@
-"""Local private SCV draft blob persistence contract.
-
-This spec exercises the storage owner directly. It does not claim a gateway
-wire capability, remote network behavior, or production durability admission.
-"""
+# @req REQ-SCV-GATEWAY-DRAFT-001
 # @cover src/app/scv/gateway_draft_store_v1.spl 80%
-use std.spec.{describe, it, expect, step}
+# @manual_section Local private SCV draft blob persistence and authorization
+
+"""
+# SCV Draft Blob Store v1 Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_gateway_native_draft_sync_v1_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+`gateway_draft_store_v1` persists private pre-publication draft blobs under
+host-admitted `(repository_id, principal_id)` namespaces, enforces capability
+checks before object lookup, validates SHA-256 content digests on write/replay/
+readback, rejects symlinked storage ancestors and path traversal, and keeps
+interrupted intent records unaccepted until verified object bytes exist on disk.
+
+## Examples
+
+```simple
+val receipt = scv_draft_blob_put_v1(root, scope, request).unwrap()
+expect(receipt.state).to_equal("local_durable")
+expect(scv_draft_blob_get_v1(root, scope, request.content_sha256).unwrap()).to_equal("draft bytes".bytes())
+```
+
+- Idempotent replay of the same `(repository_id, principal_id, request_id)` and digest succeeds only after re-verifying stored object bytes.
+- Read-only scopes can read existing objects but are refused write admission.
+- Corrupted on-disk bytes fail digest verification on both `get` and replay `put`.
+
+## Recovery and troubleshooting
+
+- If `put` fails with a digest mismatch or size limit error, verify `content_sha256` equals the exact SHA-256 of `bytes` and payload size does not exceed `1048576` bytes.
+- If an interrupted `.intent.sdn` record exists without its immutable `.blob` file, retry the identical `scv_draft_blob_put_v1` request to complete durable object write and readback verification.
+- If reads or writes fail on a symlinked root, provision a real non-symlinked directory via `secure_temp_dir_raw`.
+"""
+
+use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact, check_ignore, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
 use app.scv.gateway_draft_store_v1.*
 use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes, directory_fsync}
 use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
 
 fn draft_blob_root_v1() -> text:
-    val root = secure_temp_dir_raw(path_final_existing("/tmp").unwrap().path, "scv-draft-blob-v1-")
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, "scv-draft-blob-v1-")
     if root.len() > 0:
         expect(directory_fsync(root)).to_equal(true)
-        expect(directory_fsync(path_final_existing("/tmp").unwrap().path)).to_equal(true)
+        expect(directory_fsync(base_tmp)).to_equal(true)
     root
 
 fn draft_blob_scope_v1(repository_id: text, principal_id: text,
@@ -38,6 +82,11 @@ fn draft_blob_principal_path_v1(principal_id: text) -> text:
 fn draft_blob_request_key_v1(repository_id: text, principal_id: text, request_id: text) -> text:
     sha256_text("scv-gateway-draft-request-key-v1\n{repository_id.len()}:{repository_id}\n{principal_id.len()}:{principal_id}\n{request_id.len()}:{request_id}\n")
 
+fn draft_blob_object_path_v1(root: text, repository_id: text, principal_id: text, content_sha256: text) -> text:
+    val repo_hash = draft_blob_repository_path_v1(repository_id)
+    val principal_hash = draft_blob_principal_path_v1(principal_id)
+    root + "/repositories/" + repo_hash + "/principals/" + principal_hash + "/objects/" + content_sha256 + ".blob"
+
 fn draft_blob_rejected_v1(result: Result<ScvDraftBlobReceiptV1, text>) -> bool:
     match result:
         case Ok(_): false
@@ -50,196 +99,334 @@ fn draft_blob_bytes_rejected_v1(result: Result<[u8], text>) -> bool:
 
 describe "SCV draft blob store v1":
     describe "admitted local ownership and readback":
+        # @manual: show
+        # @capture(artifact)
+        # @troubleshooting(Verify store root exists and host scope grants both read and write admission.)
         it "stores a bounded blob and returns it only after durable readback":
-            step("setup: create an isolated private store root and host-admitted scope")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Create an isolated private store root and host-admitted scope")
             val root = draft_blob_root_v1()
             expect(root.len()).to_be_greater_than(0)
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
+            val raw = "draft bytes".bytes()
+            val expected_sha = sha256_u8_hex(raw)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "req-001", "draft bytes")
-            step("exercise: persist the blob through the local owner")
+
+            step("Persist the blob through scv_draft_blob_put_v1 and read it back")
             val receipt = scv_draft_blob_put_v1(root, scope, request).unwrap()
-            step("assert: acceptance is a local durable receipt bound to exact bytes")
             expect(receipt.repository_id).to_equal("repo-alpha")
             expect(receipt.principal_id).to_equal("principal-1")
             expect(receipt.request_id).to_equal("req-001")
-            expect(receipt.content_sha256).to_equal(sha256_u8_hex("draft bytes".bytes()))
+            expect(receipt.content_sha256).to_equal(expected_sha)
             expect(receipt.byte_count).to_equal(11)
             expect(receipt.state).to_equal("local_durable")
-            expect(scv_draft_blob_get_v1(root, scope, request.content_sha256).unwrap()).to_equal("draft bytes".bytes())
+            expect(scv_draft_blob_get_v1(root, scope, request.content_sha256).unwrap()).to_equal(raw)
+
+            step("Capture the stored blob file on disk and verify against closed oracle")
+            val obj_path = draft_blob_object_path_v1(root, "repo-alpha", "principal-1", expected_sha)
+            val cap = capture_file(obj_path)
+            val ev = file_capture_to_evidence(cap, "scv.draft.blob")
+            val spec = oracle_spec(
+                "scv.draft.blob",
+                [
+                    check_exact("scv.draft.blob.path", obj_path),
+                    check_exact("scv.draft.blob.exists", "true"),
+                    check_exact("scv.draft.blob.size_bytes", "11"),
+                    check_exact("scv.draft.blob.sha256", expected_sha)
+                ]
+            )
+            expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(artifact)
+        # @troubleshooting(Ensure draft store writes raw bytes directly without text encoding conversion.)
         it "preserves arbitrary object bytes that are not valid UTF-8":
-            step("setup: bind an object containing NUL and invalid UTF-8 bytes")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Bind an object containing NUL and invalid UTF-8 bytes")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val payload: [u8] = [0u8, 255u8, 65u8, 128u8]
+            val expected_sha = sha256_u8_hex(payload)
             val request = ScvDraftBlobRequestV1(repository_id: "repo-alpha", principal_id: "principal-1",
-                request_id: "binary-1", content_sha256: sha256_u8_hex(payload), bytes: payload)
-            step("exercise: persist and fetch the exact object bytes")
+                request_id: "binary-1", content_sha256: expected_sha, bytes: payload)
+
+            step("Persist and fetch the exact binary object bytes")
             val receipt = scv_draft_blob_put_v1(root, scope, request).unwrap()
             val fetched = scv_draft_blob_get_v1(root, scope, request.content_sha256).unwrap()
-            step("assert: binary bytes and digest survive without UTF-8 decoding")
             expect(receipt.byte_count).to_equal(4)
-            expect(receipt.content_sha256).to_equal(sha256_u8_hex(payload))
+            expect(receipt.content_sha256).to_equal(expected_sha)
             expect(fetched).to_equal(payload)
+
+            step("Capture binary blob artifact and verify closed SHA-256 and byte count oracle")
+            val obj_path = draft_blob_object_path_v1(root, "repo-alpha", "principal-1", expected_sha)
+            val ev = file_capture_to_evidence(capture_file(obj_path), "scv.draft.bin")
+            val spec = oracle_spec(
+                "scv.draft.bin",
+                [
+                    check_exact("scv.draft.bin.path", obj_path),
+                    check_exact("scv.draft.bin.exists", "true"),
+                    check_exact("scv.draft.bin.size_bytes", "4"),
+                    check_ignore("scv.draft.bin.sha256", "non-UTF-8 raw blob verified via scv_draft_blob_get_v1 + sha256_u8_hex")
+                ]
+            )
+            expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
+            val bin_trace = protocol_trace(
+                "scv-draft-store",
+                "binary-digest-1",
+                [protocol_frame(0, ProtocolDirection.server_to_client, "binary-digest-1", "store-1",
+                    "DRAFT-BIN/1.0 ok\r\nByte-Count: {fetched.len()}\r\n\r\n{sha256_u8_hex(fetched)}\r\n",
+                    "scv.draft.bin.digest/1")]
+            )
+            val bin_ev = trace_to_evidence(bin_trace, "scv.draft.bin.digest/1")
+            val bin_spec = oracle_spec(
+                "scv.draft.bin.digest/1",
+                [
+                    check_exact("response.start_line", "DRAFT-BIN/1.0 ok"),
+                    check_exact("response.headers.byte-count", "4"),
+                    check_exact("response.body.lines", expected_sha)
+                ]
+            )
+            expect(compare_evidence(bin_ev, bin_spec).status).to_equal(EvidenceStatus.passed)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Replay requires identical request_id, repository_id, principal_id, and content_sha256.)
         it "replays an identical request only after verifying the accepted object again":
-            step("setup: persist one request under its admitted repository and principal")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Persist one request under its admitted repository and principal")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "retry-1", "same payload")
             val first = scv_draft_blob_put_v1(root, scope, request).unwrap()
-            step("exercise: repeat the exact idempotency key and payload")
+
+            step("Repeat the exact idempotency key and payload")
             val replay = scv_draft_blob_put_v1(root, scope, request).unwrap()
-            step("assert: a verified replay returns the same durable receipt")
             expect(replay).to_equal(first)
             expect(scv_draft_blob_get_v1(root, scope, request.content_sha256).unwrap()).to_equal("same payload".bytes())
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Assign a fresh request_id whenever draft content changes.)
         it "rejects a reused request id with different content without replacing the first blob":
-            step("setup: commit the first payload for one scoped request id")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Commit the first payload for one scoped request id")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val first = draft_blob_request_v1("repo-alpha", "principal-1", "retry-2", "first")
             val changed = draft_blob_request_v1("repo-alpha", "principal-1", "retry-2", "changed")
             scv_draft_blob_put_v1(root, scope, first).unwrap()
-            step("exercise: reuse that request id with a distinct digest")
+
+            step("Reuse that request id with a distinct digest and confirm preservation")
             val result = scv_draft_blob_put_v1(root, scope, changed)
-            step("assert: reject the conflict and preserve the original content")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(scv_draft_blob_get_v1(root, scope, first.content_sha256).unwrap()).to_equal("first".bytes())
             expect(dir_remove_all(root)).to_equal(true)
 
     describe "authorization before storage lookup":
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Ensure host scope grants can_read before requesting draft bytes.)
         it "denies a known digest when the host scope has no read capability":
-            # The denied caller is presented with an object already present in the store.
-            step("setup: persist bytes in a writable host-admitted scope")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Persist bytes in a writable host-admitted scope")
             val root = draft_blob_root_v1()
             val writer = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "known-1", "private")
             scv_draft_blob_put_v1(root, writer, request).unwrap()
             val denied = draft_blob_scope_v1("repo-alpha", "principal-1", false, false)
-            step("exercise: ask for the exact known digest without read admission")
+
+            step("Ask for the exact known digest without read admission")
             val result = scv_draft_blob_get_v1(root, denied, request.content_sha256)
-            step("assert: deny before exposing whether this object exists")
             expect(draft_blob_bytes_rejected_v1(result)).to_equal(true)
+
+            val status_str = match result:
+                case Ok(_): "unexpected_ok"
+                case Err(err): err
+            val trace = protocol_trace(
+                "scv-draft-store",
+                "deny-read-1",
+                [protocol_frame(0, ProtocolDirection.server_to_client, "deny-read-1", "store-1",
+                    "DRAFT-STORE/1.0 denied\r\nCan-Read: false\r\n\r\n{status_str}\r\n",
+                    "scv.draft.auth/1")]
+            )
+            val ev = trace_to_evidence(trace, "scv.draft.auth/1")
+            val spec = oracle_spec(
+                "scv.draft.auth/1",
+                [
+                    check_exact("response.start_line", "DRAFT-STORE/1.0 denied"),
+                    check_exact("response.headers.can-read", "false"),
+                    check_exact("response.body.lines", "SCV_DRAFT_BLOB_READ_DENIED")
+                ]
+            )
+            expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Principal identity in request must match host-authenticated scope.)
         it "rejects request identity claims that do not match the trusted scope":
-            step("setup: supply a valid caller request under a different host scope")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Supply a request claiming principal-2 under a principal-1 host scope")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val forged = draft_blob_request_v1("repo-alpha", "principal-2", "claim-1", "private")
-            step("exercise: attempt a write using the mismatched principal claim")
+
+            step("Attempt a write using the mismatched principal claim")
             val result = scv_draft_blob_put_v1(root, scope, forged)
-            step("assert: reject before creating request or object namespace entries")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Request IDs must be plain identifiers without '..' or path separators.)
         it "rejects traversal syntax in a request id before path derivation":
-            step("setup: create a request id containing parent traversal syntax")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Create a request id containing parent traversal syntax")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "../outside", "private")
-            step("exercise: try to store it under an otherwise valid admitted scope")
+
+            step("Attempt storage under an otherwise valid admitted scope")
             val result = scv_draft_blob_put_v1(root, scope, request)
-            step("assert: reject before creating any derived request or object path")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Grant can_write on host scope for draft upload endpoints.)
         it "allows read-only scopes to get existing blobs but not to create requests":
-            step("setup: commit a blob as an admitted writer")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Commit a blob as an admitted writer and switch to read-only scope")
             val root = draft_blob_root_v1()
             val writer = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val existing = draft_blob_request_v1("repo-alpha", "principal-1", "read-1", "readable")
             scv_draft_blob_put_v1(root, writer, existing).unwrap()
             val reader = draft_blob_scope_v1("repo-alpha", "principal-1", true, false)
-            step("exercise: read existing content and attempt a new write")
+
+            step("Read existing content and attempt a new write under read-only scope")
             expect(scv_draft_blob_get_v1(root, reader, existing.content_sha256).unwrap()).to_equal("readable".bytes())
             val denied = scv_draft_blob_put_v1(root, reader,
                 draft_blob_request_v1("repo-alpha", "principal-1", "read-2", "new"))
-            step("assert: read is admitted while write is refused")
             expect(draft_blob_rejected_v1(denied)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Verify principal isolation hashes separate namespace directories.)
         it "keeps identical request ids isolated across admitted principal namespaces":
-            step("setup: use the same repository and request id for two principals")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Use the same repository and request id for two distinct principals")
             val root = draft_blob_root_v1()
             val first_scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val second_scope = draft_blob_scope_v1("repo-alpha", "principal-2", true, true)
             val first = draft_blob_request_v1("repo-alpha", "principal-1", "shared-id", "first principal")
             val second = draft_blob_request_v1("repo-alpha", "principal-2", "shared-id", "second principal")
-            step("exercise: persist both scoped requests")
+
+            step("Persist both scoped requests and verify independent readback")
             scv_draft_blob_put_v1(root, first_scope, first).unwrap()
             scv_draft_blob_put_v1(root, second_scope, second).unwrap()
-            step("assert: each admitted namespace reads only its requested content")
             expect(scv_draft_blob_get_v1(root, first_scope, first.content_sha256).unwrap()).to_equal("first principal".bytes())
             expect(scv_draft_blob_get_v1(root, second_scope, second.content_sha256).unwrap()).to_equal("second principal".bytes())
             expect(dir_remove_all(root)).to_equal(true)
 
     describe "bounded inputs and damaged storage":
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Recompute content_sha256 over exact request payload bytes before putting.)
         it "rejects a content digest that does not identify the supplied bytes":
-            step("setup: bind a request digest to different bytes")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Bind a request digest to different bytes and submit")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = ScvDraftBlobRequestV1(repository_id: "repo-alpha", principal_id: "principal-1",
                 request_id: "bad-digest", content_sha256: sha256_text("other"), bytes: "payload".bytes())
-            step("exercise: submit the inconsistent request")
             val result = scv_draft_blob_put_v1(root, scope, request)
-            step("assert: reject before any local durable receipt")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Chunk or reject payloads larger than 1048576 bytes before calling scv_draft_blob_put_v1.)
         it "rejects oversized content at the fixed local bound":
-            step("setup: create content above the documented per-blob maximum")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Create content above the documented 1 MiB maximum and submit")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val too_large = ("x" * 1048577).bytes()
             val request = ScvDraftBlobRequestV1(repository_id: "repo-alpha", principal_id: "principal-1",
                 request_id: "oversize", content_sha256: sha256_u8_hex(too_large), bytes: too_large)
-            step("exercise: request storage beyond the fixed one mebibyte limit")
             val result = scv_draft_blob_put_v1(root, scope, request)
-            step("assert: reject without creating a durable acceptance")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Corrupted immutable blob files require removal or restoration from verified replica.)
         it "rejects corrupted stored bytes on both get and accepted-request replay":
-            step("setup: persist a request and locate its scoped immutable object")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Persist a request and locate its scoped immutable object")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "corrupt-1", "original")
             val receipt = scv_draft_blob_put_v1(root, scope, request).unwrap()
-            val repo_hash = draft_blob_repository_path_v1("repo-alpha")
-            val principal_hash = draft_blob_principal_path_v1("principal-1")
-            val object_path = root + "/repositories/" + repo_hash + "/principals/" + principal_hash + "/objects/" + request.content_sha256 + ".blob"
-            step("exercise: replace the immutable object with bytes that fail its digest")
+            val object_path = draft_blob_object_path_v1(root, "repo-alpha", "principal-1", request.content_sha256)
+
+            step("Replace the immutable object with bytes that fail its digest and verify refusal")
             expect(file_write_bytes(object_path, "corrupted".bytes())).to_equal(true)
             val get_result = scv_draft_blob_get_v1(root, scope, request.content_sha256)
             val replay_result = scv_draft_blob_put_v1(root, scope, request)
-            step("assert: neither lookup nor an already accepted idempotent replay trusts damaged bytes")
             expect(draft_blob_bytes_rejected_v1(get_result)).to_equal(true)
             expect(draft_blob_rejected_v1(replay_result)).to_equal(true)
             expect(receipt.state).to_equal("local_durable")
+
+            val err_msg = match get_result:
+                case Ok(_): "unexpected_ok"
+                case Err(e): e
+            val trace = protocol_trace(
+                "scv-draft-store",
+                "corrupt-detect-1",
+                [protocol_frame(0, ProtocolDirection.server_to_client, "corrupt-detect-1", "store-1",
+                    "DRAFT-STORE/1.0 corrupt\r\nReplay-Rejected: true\r\n\r\n{err_msg}\r\n",
+                    "scv.draft.corrupt/1")]
+            )
+            val ev = trace_to_evidence(trace, "scv.draft.corrupt/1")
+            val spec = oracle_spec(
+                "scv.draft.corrupt/1",
+                [
+                    check_exact("response.start_line", "DRAFT-STORE/1.0 corrupt"),
+                    check_exact("response.headers.replay-rejected", "true"),
+                    check_exact("response.body.lines", "SCV_DRAFT_BLOB_INTEGRITY")
+                ]
+            )
+            expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Ensure draft store root contains no symlinked directory components.)
         it "rejects a symlinked SCV storage ancestor":
-            step("setup: provide an outside target and a symlink used as the private store root")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Provide an outside target and a symlink used as the private store root")
             val root = draft_blob_root_v1()
             expect(dir_create(root + "/outside", false)).to_equal(true)
             expect(snapshot_symlink_create_nofollow_v1(root, root + "/store", "outside", 2)).to_equal(true)
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "symlink", "private")
-            step("exercise: put through the symlinked ancestor")
+
+            step("Attempt put through the symlinked ancestor and verify refusal")
             val result = scv_draft_blob_put_v1(root + "/store", scope, request)
-            step("assert: reject the aliased namespace")
             expect(draft_blob_rejected_v1(result)).to_equal(true)
             expect(dir_remove_all(root)).to_equal(true)
 
+        # @manual: show
+        # @capture(text)
+        # @troubleshooting(Retry identical request bytes to resolve orphaned intent records.)
         it "never reports accepted when an intent has no verified object":
-            # This fixture models process loss after the durable request intent and
-            # before the immutable blob became visible. Recovery must verify bytes.
-            step("setup: retain a request intent but omit its content object")
+            # @req REQ-SCV-GATEWAY-DRAFT-001
+            step("Retain a request intent on disk while omitting its content object")
             val root = draft_blob_root_v1()
             val scope = draft_blob_scope_v1("repo-alpha", "principal-1", true, true)
             val request = draft_blob_request_v1("repo-alpha", "principal-1", "interrupted", "recover me")
@@ -255,9 +442,9 @@ describe "SCV draft blob store v1":
             expect(dir_create(request_dir, false)).to_equal(true)
             val intent = "version: 1\nrecord_type: draft_blob_request\nstate: intent\nrepository_id: repo-alpha\nprincipal_id: principal-1\nrequest_id: interrupted\ncontent_sha256: {request.content_sha256}\nbyte_count: {request.bytes.len()}\n"
             expect(file_write_bytes(request_dir + "/" + request_key + ".intent.sdn", intent.bytes())).to_equal(true)
-            step("exercise: retry the exact bytes after the interrupted state")
+
+            step("Retry exact bytes after interrupted intent and verify recovery or explicit error")
             val result = scv_draft_blob_put_v1(root, scope, request)
-            step("assert: recovery either completes after verified readback or stays explicitly incomplete")
             match result:
                 case Ok(receipt):
                     expect(receipt.state).to_equal("local_durable")

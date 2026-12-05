@@ -1,6 +1,15 @@
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{unquote_css_attr_value, attr_selector_matches, attr_name_present, class_words_has, base_selector_matches, simple_match, class_has_all, class_contains, simple_match_ctx, PSEUDO_NOT, PSEUDO_ANY, PSEUDO_ROOT, PSEUDO_EMPTY, PSEUDO_FIRST_CHILD, PSEUDO_LAST_CHILD, PSEUDO_ONLY_CHILD, PSEUDO_NTH_CHILD, PSEUDO_HAS, ATTR_OP_PRESENT, ATTR_OP_EXACT, ATTR_OP_PREFIX, ATTR_OP_SUFFIX, ATTR_OP_SUBSTR, ATTR_OP_TOKEN, ATTR_OP_DASH, parsed_attr_matches, parse_selector_part, parse_selector_group, simple_match_parsed, simple_match_ctx_parsed, selector_group_matches_node_parsed, selector_group_ancestor_keys, selector_node_feature_keys, selector_ancestor_keys_present, split_selector_groups, normalize_child_combinators, selector_group_parts, selector_group_matches_node_parts, Rules, CssWrapperKind, CssRuleScan, CSS_SCAN_CANDIDATE_CAP, CSS_VAR_SUBSTITUTION_BUDGET, CSS_SELECTOR_GROUP_CAP, CSS_SELECTOR_PART_CAP, CssVarResolution, CssVarResolutionState, ParsedAttr, ParsedSel, RuleBuckets, sticky_top_inset_value, border_spacing_px, css_cascade_viewport_set, BackgroundShorthand, parse_supported_nonnegative_px, decl_tbl_get_last_valid_nonnegative_px, parse_supported_outline_shorthand_width_px, resolve_writing_mode_decls, normalized_grid_positive_int, grid_matching_paren, grid_top_level_comma, grid_expand_track_functions, normalized_grid_track_list, normalized_grid_placement, normalized_grid_area, normalized_grid_auto_flow, normalized_grid_template_areas, apply_grid_decls, apply_authored_style_metadata, apply_decls_on_writing_mode, apply_decls_without_display_on_writing_mode, apply_decls, FORM_CONTROL_UA_FONT_SIZE_PX, FORM_CONTROL_UA_LINE_HEIGHT_RATIO, tag_defaults, SIMPLE_WEB_STICKY_TOP_AUTO, Style, renderer_default_style, inherit_style_legacy, inherit_style, is_inline_tag, is_heading, is_non_rendered_tag, parse_font_shorthand_number, parse_font_shorthand_size_milli, parse_font_shorthand_family, BoxShadowAgg, text_list_prefix, split_top_level_commas, parse_float_to_255, shadow_layer_alpha, shadow_length_prefix, paren_matching_close, BgLayers, parse_background_layers, parse_box_shadow_agg, CssDeclarationPrioritySplit, css_important_marker_start, css_declaration_priority_split, ComputedStyleHot, computed_style_hot_from, simple_web_style_hot_is_display_none, css_math_fn_name, css_math_args, css_math_primary, css_math_implied_max_px, css_math_implied_min_px, WEB_STYLE_CASCADE_MEMO_LIMIT, web_style_cascade_memo_reset, web_style_cascade_memo_hits, web_style_cascade_memo_misses, web_style_cascade_memo_lookup, web_style_cascade_memo_store, CSS_INTEGER_PX_INVALID, CSS_INTEGER_PX_ABS_MAX, CssCornerRadii, WebBoxShadowLayer, WebBoxShadowParseResult, parse_border_radius_shorthand, resolve_authored_border_radii, parse_box_shadow_layers, CSS_PROP_UNKNOWN, CSS_PROP_BOX_SIZING, CSS_PROP_COLOR, CSS_PROP_WIDTH, CSS_PROP_HEIGHT, CSS_PROP_MIN_HEIGHT, CSS_PROP_MARGIN_LEFT, CSS_PROP_Z_INDEX, CSS_PROP_DISPLAY, CSS_PROP_GRID_TEMPLATE_COLUMNS, CSS_PROP_GRID_TEMPLATE_ROWS, CSS_PROP_GRID_COLUMN, CSS_PROP_GRID_ROW, CSS_PROP_BORDER_COLLAPSE, CSS_PROP_JUSTIFY_CONTENT, CSS_PROP_ALIGN_ITEMS, CSS_PROP_GAP, CSS_PROP_FLEX_BASIS, CSS_PROP_TEXT_ALIGN, CSS_PROP_FONT_STYLE, CSS_PROP_CURSOR, CSS_PROP_OUTLINE, CSS_PROP_OVERFLOW, CSS_PROP_BOX_SHADOW, CSS_PROP_PADDING, CSS_PROP_MARGIN, CSS_PROP_BORDER_RADIUS, CSS_PROP_RADIUS_TL, CSS_PROP_RADIUS_TR, CSS_PROP_RADIUS_BR, CSS_PROP_RADIUS_BL, CSS_PROP_RADIUS_SS, CSS_PROP_RADIUS_SE, CSS_PROP_RADIUS_ES, CSS_PROP_RADIUS_EE, css_prop_id, css_prop_mask, css_prop_mask_has, css_prop_mask_has_radius_family, css_probe_reset, css_probe_note, css_probe_count}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{_compound_base_tokens, _nth_of_offset, _comb_code_of_part, PSEUDO_NTH_LAST_CHILD, _parse_attr_test, _first_top_level_colon, _find_unquoted_char, _find_attr_close, _find_paren_close}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{hnode_attr_bloom_bit, hnode_hot_bit_for_name}
+use common.ui.render_opt.damage_tiles.DirtyTilePyramid
+use common.ui.render_opt.retained_damage_plan.{
+    RenderDamageClass, RenderMutationFlag, RenderBounds, RetainedMutationInput,
+    RetainedDamagePlanReceipt, retained_damage_plan_for_mutation, render_bounds
+}
+use common.ui.render_opt.retained_frame_schedule.{
+    StageExecutionCounters, RetainedFrameSchedule,
+    retained_frame_schedule_with_counters
+}
 
 # Selector rule indexing and cascade ordering, split out of
 # simple_web_html_layout_renderer_core_selectors.spl to keep each parser input
@@ -1085,3 +1094,589 @@ fn _sort_style_order_indices(indices: [i32], count: i32, styles: [Style]) -> [i3
 # Map legacy HTML presentational attributes (bgcolor/width/height/align) to CSS
 # declarations. Applied with lowest priority: after tag defaults but before
 # matched CSS rules and inline style.
+
+# ---------------------------------------------------------------------------
+# Incremental style invalidation & conservative selector fallback
+# ---------------------------------------------------------------------------
+
+pub enum DomMutationKind:
+    Attr
+    Class
+    Id
+    Text
+    StyleOpacity
+    StylePaint
+    StyleLayout
+    Topology
+
+# reason: rule-bucket sensitivity summary for conservative selector fallbacks
+# @allow(primitive_api)
+pub class RuleIndexSensitivity:
+    has_relational_has: bool
+    has_nth_child: bool
+    has_sibling_combinator: bool
+    has_empty_pseudo: bool
+    requires_conservative_fallback: bool
+    fallback_reason: text
+
+# reason: typed DOM/style mutation descriptor connecting edits to rule index & damage
+# @allow(primitive_api)
+pub class DomMutationDescriptor:
+    kind: DomMutationKind
+    attr_name: text
+    old_value: text
+    new_value: text
+    isolated_opacity_layer: bool
+    bounds_moved: bool
+    text_metrics_unchanged: bool
+    paint_only_style: bool
+    old_bounds: RenderBounds
+    new_bounds: RenderBounds
+    style_revision: i64
+    document_revision: i64
+
+    # reason: factory for class attribute mutation
+    # @allow(primitive_api)
+    static fn class_edit(
+        old_cls: text, new_cls: text,
+        old_bounds: RenderBounds, new_bounds: RenderBounds,
+        paint_only_style: bool = false,
+        style_revision: i64 = 1
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.Class,
+            attr_name: "class",
+            old_value: old_cls,
+            new_value: new_cls,
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: paint_only_style,
+            paint_only_style: paint_only_style,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds,
+            style_revision: style_revision,
+            document_revision: 1
+        )
+
+    # reason: factory for id attribute mutation
+    # @allow(primitive_api)
+    static fn id_edit(
+        old_id: text, new_id: text,
+        old_bounds: RenderBounds, new_bounds: RenderBounds,
+        paint_only_style: bool = false,
+        style_revision: i64 = 1
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.Id,
+            attr_name: "id",
+            old_value: old_id,
+            new_value: new_id,
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: paint_only_style,
+            paint_only_style: paint_only_style,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds,
+            style_revision: style_revision,
+            document_revision: 1
+        )
+
+    # reason: factory for generic attribute mutation
+    # @allow(primitive_api)
+    static fn attr_edit(
+        attr_name: text, old_val: text, new_val: text,
+        old_bounds: RenderBounds, new_bounds: RenderBounds,
+        paint_only_style: bool = false,
+        style_revision: i64 = 1
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.Attr,
+            attr_name: attr_name,
+            old_value: old_val,
+            new_value: new_val,
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: paint_only_style,
+            paint_only_style: paint_only_style,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds,
+            style_revision: style_revision,
+            document_revision: 1
+        )
+
+    # reason: factory for isolated or non-isolated opacity mutation
+    # @allow(primitive_api)
+    static fn opacity_edit(
+        isolated_layer: bool,
+        old_bounds: RenderBounds, new_bounds: RenderBounds,
+        bounds_moved: bool,
+        style_revision: i64 = 1
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.StyleOpacity,
+            attr_name: "opacity",
+            old_value: "",
+            new_value: "",
+            isolated_opacity_layer: isolated_layer,
+            bounds_moved: bounds_moved,
+            text_metrics_unchanged: true,
+            paint_only_style: true,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds,
+            style_revision: style_revision,
+            document_revision: 0
+        )
+
+    # reason: factory for paint-only inline style mutation
+    # @allow(primitive_api)
+    static fn paint_style_edit(
+        bounds: RenderBounds,
+        style_revision: i64 = 1
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.StylePaint,
+            attr_name: "style",
+            old_value: "",
+            new_value: "",
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: true,
+            paint_only_style: true,
+            old_bounds: bounds,
+            new_bounds: bounds,
+            style_revision: style_revision,
+            document_revision: 0
+        )
+
+    # reason: factory for text mutation
+    # @allow(primitive_api)
+    static fn text_edit(
+        old_text: text, new_text: text,
+        metrics_unchanged: bool,
+        old_bounds: RenderBounds, new_bounds: RenderBounds
+    ) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.Text,
+            attr_name: "#text",
+            old_value: old_text,
+            new_value: new_text,
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: metrics_unchanged,
+            paint_only_style: metrics_unchanged,
+            old_bounds: old_bounds,
+            new_bounds: new_bounds,
+            style_revision: 0,
+            document_revision: 1
+        )
+
+    # reason: factory for DOM topology mutation
+    # @allow(primitive_api)
+    static fn topology_edit(bounds: RenderBounds, document_revision: i64 = 1) -> DomMutationDescriptor:
+        DomMutationDescriptor(
+            kind: DomMutationKind.Topology,
+            attr_name: "",
+            old_value: "",
+            new_value: "",
+            isolated_opacity_layer: false,
+            bounds_moved: false,
+            text_metrics_unchanged: false,
+            paint_only_style: false,
+            old_bounds: bounds,
+            new_bounds: bounds,
+            style_revision: 1,
+            document_revision: document_revision
+        )
+
+# reason: result of incremental rule candidate selection and evaluation
+# @allow(primitive_api)
+pub class IncrementalRuleInvalidationResult:
+    candidate_rules: [i32]
+    matched_rules: [i32]
+    conservative_fallback: bool
+    fallback_reason: text
+    rules_tested: i64
+
+fn _is_nth_or_structural_pseudo(code: i32) -> bool:
+    (
+        code == PSEUDO_NTH_CHILD or
+        code == PSEUDO_NTH_LAST_CHILD or
+        code == PSEUDO_FIRST_CHILD or
+        code == PSEUDO_LAST_CHILD or
+        code == PSEUDO_ONLY_CHILD or
+        code == 13 or code == 14 or code == 16 or code == 17 or code == 18
+    )
+
+fn _opt_has_sibling_combinator(opt: text) -> bool:
+    opt.contains("+") or opt.contains("~")
+
+pub fn analyze_rule_buckets_sensitivity(buckets: RuleBuckets) -> RuleIndexSensitivity:
+    var has_has = false
+    var has_nth = false
+    var has_sibling = false
+    var has_empty = false
+    var ri = 0
+    while ri < buckets.parsed_groups.len():
+        val rule_groups = buckets.parsed_groups[ri]
+        var gi = 0
+        while gi < rule_groups.len():
+            val parts = rule_groups[gi]
+            var pi = 0
+            while pi < parts.len():
+                val p = parts[pi]
+                if p.kind == 3 or p.kind == 4:
+                    has_sibling = true
+                var pci = 0
+                while pci < p.pseudo_codes.len():
+                    val code = p.pseudo_codes[pci]
+                    if code == PSEUDO_HAS:
+                        has_has = true
+                    elif _is_nth_or_structural_pseudo(code):
+                        has_nth = true
+                    elif code == PSEUDO_EMPTY:
+                        has_empty = true
+                    pci = pci + 1
+                var poi = 0
+                while poi < p.pseudo_opts.len():
+                    val opts = p.pseudo_opts[poi]
+                    var oi = 0
+                    while oi < opts.len():
+                        val opt = opts[oi].lower()
+                        if opt.contains(":has("):
+                            has_has = true
+                        if (
+                            opt.contains(":nth-") or opt.contains(":first-child") or
+                            opt.contains(":last-child") or opt.contains(":only-child") or
+                            opt.contains(":first-of-type") or opt.contains(":last-of-type") or
+                            opt.contains(":only-of-type")
+                        ):
+                            has_nth = true
+                        if opt.contains(":empty"):
+                            has_empty = true
+                        if _opt_has_sibling_combinator(opt):
+                            has_sibling = true
+                        oi = oi + 1
+                    poi = poi + 1
+                pi = pi + 1
+            gi = gi + 1
+        ri = ri + 1
+    val reason = if has_has:
+        "has-pseudo"
+    elif has_nth:
+        "nth-child-pseudo"
+    elif has_sibling:
+        "sibling-combinator"
+    else:
+        ""
+    RuleIndexSensitivity(
+        has_relational_has: has_has,
+        has_nth_child: has_nth,
+        has_sibling_combinator: has_sibling,
+        has_empty_pseudo: has_empty,
+        requires_conservative_fallback: has_has or has_nth or has_sibling,
+        fallback_reason: reason
+    )
+
+fn _all_rule_indices(rule_count: i32) -> [i32]:
+    var out: [i32] = [0; rule_count]
+    var i = 0
+    while i < rule_count:
+        out[i] = i
+        i = i + 1
+    out
+
+fn _tokens_have(tokens: [text], want: text) -> bool:
+    var i = 0
+    while i < tokens.len():
+        if tokens[i] == want:
+            return true
+        i = i + 1
+    false
+
+fn _changed_class_tokens(old_cls: text, new_cls: text) -> [text]:
+    val old_tokens = split_class_words_trimmed(old_cls)
+    val new_tokens = split_class_words_trimmed(new_cls)
+    var changed: [text] = []
+    var i = 0
+    while i < old_tokens.len():
+        val t = old_tokens[i]
+        if t.len() > 0 and not _tokens_have(new_tokens, t) and not _tokens_have(changed, t):
+            changed.push(t)
+        i = i + 1
+    var j = 0
+    while j < new_tokens.len():
+        val t = new_tokens[j]
+        if t.len() > 0 and not _tokens_have(old_tokens, t) and not _tokens_have(changed, t):
+            changed.push(t)
+        j = j + 1
+    changed
+
+fn _collect_attr_bucket(buckets: RuleBuckets, attr_lower: text, mut lists: [[i32]]):
+    val aidx = _dict_key_index_i64(buckets.attr_key_dict, buckets.attr_keys, attr_lower, buckets.attr_keys.len() as i32)
+    if aidx >= 0:
+        lists.push(_i64_rule_list_to_i32(buckets.attr_rules[aidx]))
+
+fn _collect_id_candidates(buckets: RuleBuckets, old_id: text, new_id: text) -> [i32]:
+    var lists: [[i32]] = []
+    if old_id.len() > 0:
+        val old_idx = dict_key_index(buckets.id_key_dict, buckets.id_keys, old_id)
+        if old_idx >= 0:
+            lists.push(buckets.id_rules[old_idx])
+    if new_id.len() > 0 and new_id != old_id:
+        val new_idx = dict_key_index(buckets.id_key_dict, buckets.id_keys, new_id)
+        if new_idx >= 0:
+            lists.push(buckets.id_rules[new_idx])
+    _collect_attr_bucket(buckets, "id", lists)
+    merge_sorted_rule_lists_unique_count(lists, lists.len() as i32)
+
+fn _collect_class_candidates(buckets: RuleBuckets, old_cls: text, new_cls: text) -> [i32]:
+    val changed = _changed_class_tokens(old_cls, new_cls)
+    var lists: [[i32]] = []
+    var i = 0
+    while i < changed.len():
+        val cidx = dict_key_index(buckets.class_key_dict, buckets.class_keys, changed[i])
+        if cidx >= 0:
+            lists.push(buckets.class_rules[cidx])
+        i = i + 1
+    if changed.len() > 0:
+        _collect_attr_bucket(buckets, "class", lists)
+    merge_sorted_rule_lists_unique_count(lists, lists.len() as i32)
+
+pub fn incremental_rule_candidates_for_mutation(
+    node: HNode,
+    buckets: RuleBuckets,
+    sensitivity: RuleIndexSensitivity,
+    mutation: DomMutationDescriptor
+) -> IncrementalRuleInvalidationResult:
+    val total_rules = buckets.parsed_groups.len() as i32
+    match mutation.kind:
+        DomMutationKind.StyleOpacity:
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: [], matched_rules: [],
+                conservative_fallback: false, fallback_reason: "", rules_tested: 0
+            )
+        DomMutationKind.StylePaint:
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: [], matched_rules: [],
+                conservative_fallback: false, fallback_reason: "", rules_tested: 0
+            )
+        DomMutationKind.StyleLayout:
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: [], matched_rules: [],
+                conservative_fallback: false, fallback_reason: "", rules_tested: 0
+            )
+        DomMutationKind.Text:
+            if sensitivity.has_empty_pseudo:
+                val cands = style_rule_candidates(node, buckets)
+                return IncrementalRuleInvalidationResult(
+                    candidate_rules: cands, matched_rules: [],
+                    conservative_fallback: true, fallback_reason: "empty-pseudo",
+                    rules_tested: cands.len() as i64
+                )
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: [], matched_rules: [],
+                conservative_fallback: false, fallback_reason: "", rules_tested: 0
+            )
+        DomMutationKind.Topology:
+            if sensitivity.requires_conservative_fallback:
+                val all_rules = _all_rule_indices(total_rules)
+                return IncrementalRuleInvalidationResult(
+                    candidate_rules: all_rules, matched_rules: [],
+                    conservative_fallback: true, fallback_reason: sensitivity.fallback_reason,
+                    rules_tested: all_rules.len() as i64
+                )
+            val cands = style_rule_candidates(node, buckets)
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: cands, matched_rules: [],
+                conservative_fallback: false, fallback_reason: "",
+                rules_tested: cands.len() as i64
+            )
+        _:
+            if sensitivity.requires_conservative_fallback:
+                val all_rules = _all_rule_indices(total_rules)
+                return IncrementalRuleInvalidationResult(
+                    candidate_rules: all_rules, matched_rules: [],
+                    conservative_fallback: true, fallback_reason: sensitivity.fallback_reason,
+                    rules_tested: all_rules.len() as i64
+                )
+            val attr_lower = mutation.attr_name.trim().lower()
+            val cands = if mutation.kind == DomMutationKind.Id or attr_lower == "id":
+                _collect_id_candidates(buckets, mutation.old_value, mutation.new_value)
+            elif mutation.kind == DomMutationKind.Class or attr_lower == "class":
+                _collect_class_candidates(buckets, mutation.old_value, mutation.new_value)
+            else:
+                var lists: [[i32]] = []
+                if attr_lower.len() > 0:
+                    _collect_attr_bucket(buckets, attr_lower, lists)
+                merge_sorted_rule_lists_unique_count(lists, lists.len() as i32)
+            return IncrementalRuleInvalidationResult(
+                candidate_rules: cands, matched_rules: [],
+                conservative_fallback: false, fallback_reason: "",
+                rules_tested: cands.len() as i64
+            )
+
+fn _rule_matches_node(
+    nodes: [HNode], ctx: SelectorContext, node_idx: i32,
+    buckets: RuleBuckets, rule_idx: i32
+) -> bool:
+    val groups = buckets.parsed_groups[rule_idx]
+    var gi = 0
+    while gi < groups.len():
+        if selector_group_matches_node_parsed(nodes, ctx, node_idx, groups[gi]):
+            return true
+        gi = gi + 1
+    false
+
+# reason: evaluates affected rule candidates for a DOM mutation and updates StageExecutionCounters
+# @allow(primitive_api)
+pub fn evaluate_incremental_style_invalidation(
+    nodes: [HNode],
+    ctx: SelectorContext,
+    target_idx: i32,
+    buckets: RuleBuckets,
+    mutation: DomMutationDescriptor,
+    mut counters: StageExecutionCounters
+) -> IncrementalRuleInvalidationResult:
+    if target_idx < 0 or target_idx >= (nodes.len() as i32):
+        return IncrementalRuleInvalidationResult(
+            candidate_rules: [], matched_rules: [],
+            conservative_fallback: false, fallback_reason: "", rules_tested: 0
+        )
+    val sensitivity = analyze_rule_buckets_sensitivity(buckets)
+    val plan = incremental_rule_candidates_for_mutation(nodes[target_idx], buckets, sensitivity, mutation)
+    var matched: [i32] = []
+    var tested: i64 = 0
+    if plan.conservative_fallback:
+        counters.conservative_fallbacks = counters.conservative_fallbacks + 1
+        var ni: i32 = 0
+        val ncount = nodes.len() as i32
+        while ni < ncount:
+            if nodes[ni].tag != "#text":
+                val node_cands = style_rule_candidates(nodes[ni], buckets)
+                var ci = 0
+                while ci < node_cands.len():
+                    val ri = node_cands[ci]
+                    tested = tested + 1
+                    if _rule_matches_node(nodes, ctx, ni, buckets, ri) and ni == target_idx:
+                        matched.push(ri)
+                    ci = ci + 1
+            ni = ni + 1
+    else:
+        var ci = 0
+        while ci < plan.candidate_rules.len():
+            val ri = plan.candidate_rules[ci]
+            tested = tested + 1
+            if _rule_matches_node(nodes, ctx, target_idx, buckets, ri):
+                matched.push(ri)
+            ci = ci + 1
+    counters.style_rules_tested = counters.style_rules_tested + tested
+    IncrementalRuleInvalidationResult(
+        candidate_rules: plan.candidate_rules,
+        matched_rules: matched,
+        conservative_fallback: plan.conservative_fallback,
+        fallback_reason: plan.fallback_reason,
+        rules_tested: tested
+    )
+
+fn _to_render_mutation_flag(kind: DomMutationKind) -> RenderMutationFlag:
+    match kind:
+        DomMutationKind.Attr: RenderMutationFlag.Attr
+        DomMutationKind.Class: RenderMutationFlag.Class
+        DomMutationKind.Id: RenderMutationFlag.Id
+        DomMutationKind.Text: RenderMutationFlag.Text
+        DomMutationKind.StyleOpacity: RenderMutationFlag.StyleOpacity
+        DomMutationKind.StylePaint: RenderMutationFlag.StylePaint
+        DomMutationKind.StyleLayout: RenderMutationFlag.StyleLayout
+        DomMutationKind.Topology: RenderMutationFlag.Topology
+
+pub fn mutation_to_retained_input(
+    mutation: DomMutationDescriptor,
+    invalidation: IncrementalRuleInvalidationResult
+) -> RetainedMutationInput:
+    val flag = _to_render_mutation_flag(mutation.kind)
+    match mutation.kind:
+        DomMutationKind.StyleOpacity:
+            return RetainedMutationInput.opacity_only(
+                mutation.isolated_opacity_layer,
+                mutation.old_bounds,
+                mutation.new_bounds,
+                mutation.bounds_moved,
+                mutation.style_revision
+            )
+        DomMutationKind.StylePaint:
+            return RetainedMutationInput.paint_only(
+                mutation.new_bounds, mutation.style_revision
+            )
+        DomMutationKind.Text:
+            return RetainedMutationInput.text_edit(
+                mutation.text_metrics_unchanged,
+                mutation.old_bounds,
+                mutation.new_bounds
+            )
+        DomMutationKind.Topology:
+            return RetainedMutationInput.topology_edit(
+                invalidation.conservative_fallback,
+                invalidation.rules_tested,
+                mutation.new_bounds
+            )
+        DomMutationKind.StyleLayout:
+            return RetainedMutationInput(
+                kind: RenderMutationFlag.StyleLayout,
+                style_revision: mutation.style_revision,
+                layout_revision: 1,
+                paint_revision: 1,
+                compositor_revision: 0,
+                isolated_layer: false,
+                bounds_moved: mutation.bounds_moved,
+                text_metrics_unchanged: false,
+                paint_only_style_effect: false,
+                conservative_fallback: invalidation.conservative_fallback,
+                style_rules_tested: invalidation.rules_tested,
+                old_bounds: mutation.old_bounds,
+                new_bounds: mutation.new_bounds
+            )
+        _:
+            return RetainedMutationInput.attr_edit(
+                flag,
+                mutation.paint_only_style,
+                invalidation.conservative_fallback,
+                invalidation.rules_tested,
+                mutation.old_bounds,
+                mutation.new_bounds,
+                mutation.style_revision
+            )
+
+# reason: end-to-end incremental style invalidation + retained damage scheduling step
+# @allow(primitive_api)
+pub fn schedule_dom_mutation_frame(
+    pyramid: DirtyTilePyramid,
+    nodes: [HNode],
+    ctx: SelectorContext,
+    target_idx: i32,
+    buckets: RuleBuckets,
+    mutation: DomMutationDescriptor,
+    level: i64,
+    max_rects: i64,
+    full_threshold_percent: i64,
+    frame_budget_ns: i64,
+    measured_row_width: i64,
+    measured_row_p95_ns: i64,
+    budget_basis: text,
+    mut counters: StageExecutionCounters
+) -> RetainedFrameSchedule:
+    val invalidation = evaluate_incremental_style_invalidation(
+        nodes, ctx, target_idx, buckets, mutation, counters
+    )
+    var input = mutation_to_retained_input(mutation, invalidation)
+    # style_rules_tested and conservative_fallbacks were already accumulated into
+    # `counters` by evaluate_incremental_style_invalidation; zero them on the
+    # hand-off receipt so retained_frame_schedule_with_counters does not double-count.
+    input.style_rules_tested = 0
+    input.conservative_fallback = false
+    val dmg = retained_damage_plan_for_mutation(
+        pyramid, input, level, max_rects, full_threshold_percent
+    )
+    retained_frame_schedule_with_counters(
+        dmg, frame_budget_ns, measured_row_width,
+        measured_row_p95_ns, budget_basis, counters
+    )

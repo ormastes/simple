@@ -82,12 +82,17 @@ static void simple_tls_sigpipe_end(SimpleTlsSigpipeMask *mask) {
     if (!mask->was_pending && sigpending(&pending) == 0 &&
         sigismember(&pending, SIGPIPE) == 1) {
         sigset_t only_sigpipe;
-        struct timespec no_wait;
         sigemptyset(&only_sigpipe);
         sigaddset(&only_sigpipe, SIGPIPE);
+#if defined(__APPLE__)
+        int caught_sig = 0;
+        (void)sigwait(&only_sigpipe, &caught_sig);
+#else
+        struct timespec no_wait;
         no_wait.tv_sec = 0;
         no_wait.tv_nsec = 0;
         (void)sigtimedwait(&only_sigpipe, NULL, &no_wait);
+#endif
     }
     (void)pthread_sigmask(SIG_SETMASK, &mask->previous, NULL);
 }
@@ -320,8 +325,11 @@ static int simple_tls_identity(SSL *ssl, const char *server_name) {
 
 static int64_t simple_tls_connect_impl(
     int64_t host_value, int64_t port, int64_t server_name_value,
-    int64_t timeout_ms, int numeric_only
+    int64_t timeout_ms, int numeric_only, int existing_fd
 ) {
+    /* existing_fd >= 0: wrap that already-connected socket (STARTTLS) instead
+     * of connecting. Ownership moves to the TLS handle only on success; on
+     * failure the caller still owns and must close existing_fd. */
     char *host = NULL;
     char *server_name = NULL;
     SimpleTlsConnection *connection = NULL;
@@ -329,11 +337,15 @@ static int64_t simple_tls_connect_impl(
     int64_t deadline_ms;
     int64_t started_ms;
 
-    if (port <= 0 || port > 65535 || timeout_ms <= 0) return -1;
+    if (timeout_ms <= 0) return -1;
+    if (existing_fd < 0 && (port <= 0 || port > 65535)) return -1;
     if (timeout_ms > SIMPLE_TLS_TIMEOUT_MS) timeout_ms = SIMPLE_TLS_TIMEOUT_MS;
-    host = simple_tls_copy_text(host_value, SIMPLE_TLS_HOST_MAX);
+    if (existing_fd < 0) {
+        host = simple_tls_copy_text(host_value, SIMPLE_TLS_HOST_MAX);
+        if (!host) goto cleanup;
+    }
     server_name = simple_tls_copy_text(server_name_value, SIMPLE_TLS_HOST_MAX);
-    if (!host || !server_name) goto cleanup;
+    if (!server_name) goto cleanup;
     pthread_once(&simple_tls_ctx_once, simple_tls_init_ctx);
     if (!simple_tls_client_ctx) goto cleanup;
     started_ms = simple_tls_now_ms();
@@ -355,10 +367,19 @@ static int64_t simple_tls_connect_impl(
         connection = NULL;
         goto cleanup;
     }
-    connection->fd = simple_tls_connect_socket(
-        host, port, deadline_ms, numeric_only
-    );
+    connection->fd = existing_fd >= 0
+        ? existing_fd
+        : simple_tls_connect_socket(host, port, deadline_ms, numeric_only);
     if (connection->fd < 0) goto cleanup;
+#ifdef SO_NOSIGPIPE
+    {
+        int nosigpipe_enabled = 1;
+        (void)setsockopt(
+            connection->fd, SOL_SOCKET, SO_NOSIGPIPE,
+            &nosigpipe_enabled, sizeof(nosigpipe_enabled)
+        );
+    }
+#endif
     connection->ssl = SSL_new(simple_tls_client_ctx);
     if (!connection->ssl ||
         simple_tls_identity(connection->ssl, server_name) == 0 ||
@@ -410,13 +431,15 @@ static int64_t simple_tls_connect_impl(
 cleanup:
     free(host);
     free(server_name);
+    /* A failed upgrade leaves the caller's socket open and caller-owned. */
+    if (connection && existing_fd >= 0) connection->fd = -1;
     simple_tls_connection_free(connection);
     return handle;
 }
 
 int64_t rt_tls_client_connect(int64_t host, int64_t port) {
     return simple_tls_connect_impl(
-        host, port, host, SIMPLE_TLS_TIMEOUT_MS, 0
+        host, port, host, SIMPLE_TLS_TIMEOUT_MS, 0, -1
     );
 }
 
@@ -424,7 +447,7 @@ int64_t rt_tls_client_connect_with_sni(
     int64_t host, int64_t port, int64_t server_name
 ) {
     return simple_tls_connect_impl(
-        host, port, server_name, SIMPLE_TLS_TIMEOUT_MS, 0
+        host, port, server_name, SIMPLE_TLS_TIMEOUT_MS, 0, -1
     );
 }
 
@@ -432,8 +455,25 @@ int64_t rt_tls_client_connect_address_with_sni_timeout(
     int64_t address, int64_t port, int64_t server_name, int64_t timeout_ms
 ) {
     return simple_tls_connect_impl(
-        address, port, server_name, timeout_ms, 1
+        address, port, server_name, timeout_ms, 1, -1
     );
+}
+
+int64_t rt_tls_client_upgrade_tcp(int64_t tcp_fd, int64_t server_name) {
+    int flags;
+    int64_t handle;
+    if (tcp_fd < 0 || tcp_fd > INT_MAX) return -1;
+    /* TLS I/O here is deadline-polled on non-blocking sockets, exactly like
+     * the sockets simple_tls_connect_socket creates. Restore the caller's
+     * mode if the upgrade fails, since the socket stays theirs. */
+    flags = fcntl((int)tcp_fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (fcntl((int)tcp_fd, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
+    handle = simple_tls_connect_impl(
+        0, 0, server_name, SIMPLE_TLS_TIMEOUT_MS, 0, (int)tcp_fd
+    );
+    if (handle < 0) (void)fcntl((int)tcp_fd, F_SETFL, flags);
+    return handle;
 }
 
 static int64_t simple_tls_write(
@@ -670,6 +710,9 @@ int64_t rt_tls_client_connect_with_sni(int64_t host, int64_t port, int64_t serve
 }
 int64_t rt_tls_client_connect_address_with_sni_timeout(int64_t address, int64_t port, int64_t server_name, int64_t timeout_ms) {
     (void)address; (void)port; (void)server_name; (void)timeout_ms; return -1;
+}
+int64_t rt_tls_client_upgrade_tcp(int64_t tcp_fd, int64_t server_name) {
+    (void)tcp_fd; (void)server_name; return -1;
 }
 int64_t rt_tls_client_write(int64_t handle, int64_t data) {
     (void)handle; (void)data; return -1;

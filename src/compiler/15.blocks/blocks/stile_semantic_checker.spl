@@ -1,0 +1,1170 @@
+# STile Semantic Checker Plugin (TL0-A / TL1-H / TL1-I, M4/M7 pattern)
+#
+# Reuses the compiler's authoritative Simple parser (`ParserModule` / `Expr` /
+# `Stmt`) and declared DSL profile `simple.domain.stile` with ZERO changes to
+# `10.frontend` parser grammar or `20.hir` AST/IR definitions.
+#
+# Responsibilities:
+# - `@simd` + `gpu.tiles(...)` tier classification (TL0-A / TL1-H):
+#   - `@simd` fn with `gpu.tiles(...)` -> `cooperative_gpu_tile`
+#   - `@simd` fn without `gpu.tiles(...)` -> `cpu_simd`
+#   - `gpu.tiles(...)` outside `@simd` -> `STILE-E-TILES-OUTSIDE-SIMD`
+# - Uniform-control check inside `gpu.tiles(...)` loop bodies (TL1-I):
+#   - Divergent / forbidden `break` -> `STILE-E-DIVERGENT-BREAK`
+#   - Divergent / forbidden `return` -> `STILE-E-DIVERGENT-RETURN`
+# - Optional `stile{...}` domain scope validation over the shared Simple parser
+# - Zero-cost fast path when source/module contains no `gpu.tiles` / `stile` marker
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.parser_types.{ParserModule, ParserImport, ImportItem, ParserFunction, ParserConst, DomainBlock, Attribute}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind, EnumPayload}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.core.parser.{par_had_error_mirror_clear, par_had_error_mirror_get, parser_first_error_get}
+use compiler.blocks.value.{BlockValue}
+
+pub enum StileFunctionTier:
+    Ordinary
+    CpuSimd
+    CooperativeGpuTile
+
+impl StileFunctionTier:
+    @allow(primitive_api)  # stable canonical tier string identifier
+    pub fn tier_name(self) -> text:
+        match self:
+            case StileFunctionTier.Ordinary: "ordinary"
+            case StileFunctionTier.CpuSimd: "cpu_simd"
+            case StileFunctionTier.CooperativeGpuTile: "cooperative_gpu_tile"
+
+pub enum StileDiagnosticCode:
+    TilesOutsideSimd
+    DivergentBreak
+    DivergentReturn
+    EmptyStileBlock
+    ParseError
+
+impl StileDiagnosticCode:
+    @allow(primitive_api)  # stable typed diagnostic code identifier
+    pub fn code_str(self) -> text:
+        match self:
+            case StileDiagnosticCode.TilesOutsideSimd: "STILE-E-TILES-OUTSIDE-SIMD"
+            case StileDiagnosticCode.DivergentBreak: "STILE-E-DIVERGENT-BREAK"
+            case StileDiagnosticCode.DivergentReturn: "STILE-E-DIVERGENT-RETURN"
+            case StileDiagnosticCode.EmptyStileBlock: "STILE-E-EMPTY-BLOCK"
+            case StileDiagnosticCode.ParseError: "STILE-E-PARSE-ERROR"
+
+pub struct StileDiagnostic:
+    code: StileDiagnosticCode
+    code_text: text
+    severity: text
+    message: text
+    help: text
+    span: Span
+    function_name: text
+    surface: text
+
+@allow(primitive_api)  # per-function STile tier classification record
+pub struct StileFunctionClassification:
+    function_name: text
+    has_simd: bool
+    has_gpu_tiles: bool
+    tier: StileFunctionTier
+    tier_name: text
+    span: Span
+
+@allow(primitive_api)  # STile semantic validation summary result
+pub struct StileCheckResult:
+    diagnostics: [StileDiagnostic]
+    classifications: [StileFunctionClassification]
+    stile_blocks_checked: i64
+    tile_loops_checked: i64
+    fast_path_skipped: bool
+
+struct _StileScope:
+    gpu_qualifiers: Dict<text, bool>
+    tile_fn_bindings: Dict<text, bool>
+    shadowed_names: Dict<text, bool>
+
+struct _StileControlCtx:
+    function_name: text
+    surface: text
+    in_simd: bool
+    in_tile_loop: bool
+    in_inner_loop: bool
+    in_conditional: bool
+
+class _StileFnState:
+    has_gpu_tiles: bool
+
+class _StileWalkState:
+    diagnostics: [StileDiagnostic]
+    classifications: [StileFunctionClassification]
+    stile_blocks_checked: i64
+    tile_loops_checked: i64
+
+fn _stile_mk_diag(
+    code: StileDiagnosticCode,
+    message: text,
+    help: text,
+    span: Span,
+    function_name: text,
+    surface: text
+) -> StileDiagnostic:
+    StileDiagnostic(
+        code: code,
+        code_text: code.code_str(),
+        severity: "error",
+        message: message,
+        help: help,
+        span: span,
+        function_name: function_name,
+        surface: surface
+    )
+
+fn _stile_pick_span(primary: Span, fallback: Span) -> Span:
+    if primary.line > 0:
+        return primary
+    if fallback.line > 0:
+        return fallback
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn _stile_remap_span(inner: Span, host_span: Span, line_offset: i64) -> Span:
+    val base_line = if host_span.line > 0: host_span.line else: 1
+    val adj_line = if inner.line > line_offset: base_line + (inner.line - line_offset - 1) else: base_line
+    Span(
+        start: inner.start,
+        end: inner.end,
+        line: adj_line,
+        col: if inner.col > 0: inner.col else: 1,
+        file: if host_span.file != "": host_span.file else: inner.file,
+        length: inner.length
+    )
+
+fn _stile_parse_simple_view(source: text, path: text) -> Result<ParserModule, text>:
+    par_had_error_mirror_clear()
+    val res = parse_and_build_module_checked_reference_v1(source, path)
+    if res.is_err():
+        return res
+    if par_had_error_mirror_get():
+        val first_err = parser_first_error_get()
+        return Err(if first_err != "": first_err else: "parse error in Simple source view")
+    res
+
+fn _stile_is_tile_domain_module(mod_path: text) -> bool:
+    (mod_path == "std.gc_async_mut.gpu.tile_domain" or
+     mod_path == "lib.gc_async_mut.gpu.tile_domain" or
+     mod_path == "gc_async_mut.gpu.tile_domain" or
+     mod_path == "gpu.tile_domain" or
+     mod_path.ends_with(".gpu.tile_domain"))
+
+fn _stile_last_segment(mod_path: text) -> text:
+    val parts = mod_path.split(".")
+    if parts.len() == 0:
+        return mod_path
+    parts[parts.len() - 1]
+
+fn _stile_scope_default() -> _StileScope:
+    var qualifiers: Dict<text, bool> = {}
+    qualifiers["gpu"] = true
+    _StileScope(gpu_qualifiers: qualifiers, tile_fn_bindings: {}, shadowed_names: {})
+
+fn _stile_scope_clone(s: _StileScope) -> _StileScope:
+    var qualifiers: Dict<text, bool> = {}
+    for k in s.gpu_qualifiers.keys():
+        qualifiers[k] = s.gpu_qualifiers[k]
+    var bindings: Dict<text, bool> = {}
+    for k in s.tile_fn_bindings.keys():
+        bindings[k] = s.tile_fn_bindings[k]
+    var shadowed: Dict<text, bool> = {}
+    for k in s.shadowed_names.keys():
+        shadowed[k] = s.shadowed_names[k]
+    _StileScope(gpu_qualifiers: qualifiers, tile_fn_bindings: bindings, shadowed_names: shadowed)
+
+fn _stile_scope_shadow(s: _StileScope, name: text) -> _StileScope:
+    if name == "" or name == "_":
+        return s
+    var next = _stile_scope_clone(s)
+    next.shadowed_names[name] = true
+    next.gpu_qualifiers[name] = false
+    next.tile_fn_bindings[name] = false
+    next
+
+fn _stile_scope_bind_import(s: _StileScope, mod_path: text, items: [ImportItem]) -> _StileScope:
+    var next = _stile_scope_clone(s)
+    val is_td = _stile_is_tile_domain_module(mod_path)
+    if items.len() == 0:
+        if mod_path.ends_with(".*"):
+            val base = mod_path.substring(0, mod_path.byte_len() - 2)
+            if _stile_is_tile_domain_module(base):
+                next.tile_fn_bindings["tiles"] = true
+                next.shadowed_names["tiles"] = false
+        elif is_td:
+            val seg = _stile_last_segment(mod_path)
+            next.gpu_qualifiers[seg] = true
+            next.shadowed_names[seg] = false
+        elif mod_path.ends_with(".tiles"):
+            val base = mod_path.substring(0, mod_path.byte_len() - 6)
+            if _stile_is_tile_domain_module(base):
+                next.tile_fn_bindings["tiles"] = true
+                next.shadowed_names["tiles"] = false
+        return next
+
+    for item in items:
+        val local_name = if item.has_alias and item.alias != "": item.alias else: item.name
+        if item.name == "*":
+            if is_td:
+                next.tile_fn_bindings["tiles"] = true
+                next.shadowed_names["tiles"] = false
+        elif is_td and item.name == "tiles":
+            next.tile_fn_bindings[local_name] = true
+            next.shadowed_names[local_name] = false
+        elif local_name != "":
+            next = _stile_scope_shadow(next, local_name)
+    next
+
+fn _stile_scope_from_module(module: ParserModule) -> _StileScope:
+    var scope = _stile_scope_default()
+    for imp in module.imports:
+        scope = _stile_scope_bind_import(scope, imp.module, imp.items)
+    for fname in module.functions.keys():
+        if fname != "main":
+            scope = _stile_scope_shadow(scope, fname)
+    for cname in module.constants.keys():
+        scope = _stile_scope_shadow(scope, cname)
+    scope
+
+fn _stile_is_qualifier_active(scope: _StileScope, name: text) -> bool:
+    if scope.shadowed_names.contains_key(name) and scope.shadowed_names[name]:
+        return false
+    scope.gpu_qualifiers.contains_key(name) and scope.gpu_qualifiers[name]
+
+fn _stile_is_bound_tiles_fn(scope: _StileScope, name: text) -> bool:
+    if name == "gpu.tiles":
+        return true
+    if scope.shadowed_names.contains_key(name) and scope.shadowed_names[name]:
+        return false
+    scope.tile_fn_bindings.contains_key(name) and scope.tile_fn_bindings[name]
+
+fn _stile_is_gpu_tiles_method(recv: Expr, method_name: text, scope: _StileScope) -> bool:
+    if method_name != "tiles":
+        return false
+    match recv.kind:
+        case ExprKind.Ident(name): _stile_is_qualifier_active(scope, name)
+        case _: false
+
+fn _stile_is_gpu_tiles_callee(callee: Expr, scope: _StileScope) -> bool:
+    match callee.kind:
+        case ExprKind.Ident(name):
+            _stile_is_bound_tiles_fn(scope, name)
+        case ExprKind.Field(recv, field_name):
+            if field_name != "tiles":
+                return false
+            match recv.kind:
+                case ExprKind.Ident(name): _stile_is_qualifier_active(scope, name)
+                case _: false
+        case _:
+            false
+
+fn _stile_is_gpu_tiles_expr(expr: Expr, scope: _StileScope) -> bool:
+    match expr.kind:
+        case ExprKind.MethodCall(recv, method_name, _):
+            _stile_is_gpu_tiles_method(recv, method_name, scope)
+        case ExprKind.Call(callee, _):
+            _stile_is_gpu_tiles_callee(callee, scope)
+        case _:
+            false
+
+fn _stile_attr_arg_text(arg: Expr) -> text:
+    match arg.kind:
+        case ExprKind.Ident(name): name
+        case ExprKind.StringLit(s, _): s
+        case _: ""
+
+fn _stile_fn_has_simd(fn_: ParserFunction) -> bool:
+    var enabled = false
+    var disabled = false
+    for attr in fn_.attributes:
+        if attr.name == "simd":
+            if attr.args.len() == 0:
+                enabled = true
+            else:
+                var saw_disable = false
+                for arg in attr.args:
+                    if _stile_attr_arg_text(arg) == "disable":
+                        saw_disable = true
+                if saw_disable:
+                    disabled = true
+                else:
+                    enabled = true
+    enabled and not disabled
+
+fn _stile_expr_has_marker(expr: Expr) -> bool:
+    match expr.kind:
+        case ExprKind.CustomBlock(kind, _):
+            kind == "stile"
+        case ExprKind.MethodCall(recv, method_name, args):
+            if method_name == "tiles":
+                match recv.kind:
+                    case ExprKind.Ident(q):
+                        if q == "gpu":
+                            return true
+                    case _: pass
+            if _stile_expr_has_marker(recv):
+                return true
+            for a in args:
+                if _stile_expr_has_marker(a.value):
+                    return true
+            false
+        case ExprKind.Call(callee, args):
+            match callee.kind:
+                case ExprKind.Ident(name):
+                    if name == "gpu.tiles" or name == "tiles":
+                        return true
+                case ExprKind.Field(recv, field_name):
+                    if field_name == "tiles":
+                        return true
+                    if _stile_expr_has_marker(recv):
+                        return true
+                case _:
+                    if _stile_expr_has_marker(callee):
+                        return true
+            for a in args:
+                if _stile_expr_has_marker(a.value):
+                    return true
+            false
+        case ExprKind.Binary(_, l, r):
+            _stile_expr_has_marker(l) or _stile_expr_has_marker(r)
+        case ExprKind.Unary(_, inner):
+            _stile_expr_has_marker(inner)
+        case ExprKind.Assign(lhs, _, rhs):
+            _stile_expr_has_marker(lhs) or _stile_expr_has_marker(rhs)
+        case ExprKind.ArrayLit(items):
+            for it in items:
+                if _stile_expr_has_marker(it):
+                    return true
+            false
+        case ExprKind.TupleLit(items):
+            for it in items:
+                if _stile_expr_has_marker(it):
+                    return true
+            false
+        case ExprKind.DictLit(entries):
+            for e in entries:
+                if _stile_expr_has_marker(e.0) or _stile_expr_has_marker(e.1):
+                    return true
+            false
+        case ExprKind.If(cond, then_b, else_opt):
+            if _stile_expr_has_marker(cond) or _stile_block_has_marker(then_b):
+                return true
+            match else_opt:
+                case Some(eb): _stile_block_has_marker(eb)
+                case None: false
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                if _stile_expr_has_marker(arm.cond) or _stile_block_has_marker(arm.then_):
+                    return true
+            match else_opt:
+                case Some(eb): _stile_block_has_marker(eb)
+                case None: false
+        case ExprKind.MatchCase(scrutinee, arms):
+            if _stile_expr_has_marker(scrutinee):
+                return true
+            for arm in arms:
+                if arm.has_guard and _stile_expr_has_marker(arm.guard):
+                    return true
+                if _stile_block_has_marker(arm.body):
+                    return true
+            false
+        case ExprKind.Block(b):
+            _stile_block_has_marker(b)
+        case ExprKind.Lambda(_, body):
+            _stile_expr_has_marker(body)
+        case ExprKind.Return(e_opt):
+            match e_opt:
+                case Some(e): _stile_expr_has_marker(e)
+                case None: false
+        case _:
+            false
+
+fn _stile_block_has_marker(blk: Block) -> bool:
+    for stmt in blk.stmts:
+        match stmt.kind:
+            case StmtKind.Expr(e):
+                if _stile_expr_has_marker(e):
+                    return true
+            case StmtKind.Val(_, _, e):
+                if _stile_expr_has_marker(e):
+                    return true
+            case StmtKind.Var(_, _, e_opt):
+                match e_opt:
+                    case Some(e):
+                        if _stile_expr_has_marker(e):
+                            return true
+                    case None: pass
+            case StmtKind.Assign(l, _, r):
+                if _stile_expr_has_marker(l) or _stile_expr_has_marker(r):
+                    return true
+            case StmtKind.Return(e_opt):
+                match e_opt:
+                    case Some(e):
+                        if _stile_expr_has_marker(e):
+                            return true
+                    case None: pass
+            case StmtKind.For(_, it, b):
+                if _stile_expr_has_marker(it) or _stile_block_has_marker(b):
+                    return true
+            case StmtKind.While(c, b):
+                if _stile_expr_has_marker(c) or _stile_block_has_marker(b):
+                    return true
+            case StmtKind.Loop(b):
+                if _stile_block_has_marker(b):
+                    return true
+            case _:
+                pass
+    false
+
+@allow(primitive_api)  # zero-cost source text pre-check before any AST walk or allocation
+pub fn stile_source_may_have_markers(source: text) -> bool:
+    """Return true only when `source` mentions `gpu.tiles`, `stile`, or `tile_domain`."""
+    source.contains("gpu.tiles") or source.contains("stile") or source.contains("tile_domain")
+
+@allow(primitive_api)  # zero-allocation AST marker pre-check for semantic_check fast path
+pub fn stile_module_has_markers(module: ParserModule) -> bool:
+    """Return true when `module` contains `stile{}` blocks, `tile_domain` imports, or `gpu.tiles` calls."""
+    for db in module.domain_blocks:
+        if db.kind == "stile":
+            return true
+    for imp in module.imports:
+        if _stile_is_tile_domain_module(imp.module):
+            return true
+    for cname in module.constants.keys():
+        if _stile_expr_has_marker(module.constants[cname].value):
+            return true
+    for fname in module.functions.keys():
+        if _stile_block_has_marker(module.functions[fname].body):
+            return true
+    for imp_blk in module.impls:
+        for mname in imp_blk.methods.keys():
+            if _stile_block_has_marker(imp_blk.methods[mname].body):
+                return true
+    for tname in module.traits.keys():
+        for tm in module.traits[tname].methods:
+            if _stile_block_has_marker(tm.body):
+                return true
+    for aname in module.actors.keys():
+        for mname in module.actors[aname].methods.keys():
+            if _stile_block_has_marker(module.actors[aname].methods[mname].body):
+                return true
+    false
+
+fn _stile_record_tiles_use(
+    span: Span,
+    ctx: _StileControlCtx,
+    fn_state: _StileFnState,
+    state: _StileWalkState
+):
+    fn_state.has_gpu_tiles = true
+    if not ctx.in_simd:
+        state.diagnostics.push(_stile_mk_diag(
+            StileDiagnosticCode.TilesOutsideSimd,
+            "`gpu.tiles(...)` requires an enclosing `@simd` function",
+            "annotate the enclosing kernel function with `@simd` (e.g. `@simd\\nfn kernel(...):`)",
+            span,
+            ctx.function_name,
+            ctx.surface
+        ))
+
+fn _stile_walk_expr(
+    expr: Expr,
+    fallback_span: Span,
+    scope: _StileScope,
+    ctx: _StileControlCtx,
+    fn_state: _StileFnState,
+    state: _StileWalkState
+):
+    val span = _stile_pick_span(expr.span, fallback_span)
+    match expr.kind:
+        case ExprKind.CustomBlock(kind, bval):
+            if kind == "stile":
+                match bval:
+                    case BlockValue.Raw(payload):
+                        _stile_validate_stile_payload(payload, span, scope, state)
+                    case _:
+                        pass
+        case ExprKind.MethodCall(recv, method_name, args):
+            if _stile_is_gpu_tiles_method(recv, method_name, scope):
+                _stile_record_tiles_use(span, ctx, fn_state, state)
+            else:
+                _stile_walk_expr(recv, span, scope, ctx, fn_state, state)
+            for arg in args:
+                _stile_walk_expr(arg.value, _stile_pick_span(arg.span, span), scope, ctx, fn_state, state)
+        case ExprKind.Call(callee, args):
+            if _stile_is_gpu_tiles_callee(callee, scope):
+                _stile_record_tiles_use(span, ctx, fn_state, state)
+            else:
+                _stile_walk_expr(callee, span, scope, ctx, fn_state, state)
+            for arg in args:
+                _stile_walk_expr(arg.value, _stile_pick_span(arg.span, span), scope, ctx, fn_state, state)
+        case ExprKind.Field(base, _):
+            _stile_walk_expr(base, span, scope, ctx, fn_state, state)
+        case ExprKind.Index(base, idx):
+            _stile_walk_expr(base, span, scope, ctx, fn_state, state)
+            _stile_walk_expr(idx, span, scope, ctx, fn_state, state)
+        case ExprKind.OptionalChain(base, _):
+            _stile_walk_expr(base, span, scope, ctx, fn_state, state)
+        case ExprKind.NullCoalesce(l, r):
+            _stile_walk_expr(l, span, scope, ctx, fn_state, state)
+            _stile_walk_expr(r, span, scope, ctx, fn_state, state)
+        case ExprKind.ExistsCheck(inner) | ExprKind.ForceUnwrap(inner) | ExprKind.Cast(inner, _) | ExprKind.Try(inner) | ExprKind.Await(inner) | ExprKind.Spawn(inner) | ExprKind.Throw(inner) | ExprKind.New(_, inner):
+            _stile_walk_expr(inner, span, scope, ctx, fn_state, state)
+        case ExprKind.Binary(_, l, r):
+            _stile_walk_expr(l, span, scope, ctx, fn_state, state)
+            _stile_walk_expr(r, span, scope, ctx, fn_state, state)
+        case ExprKind.Unary(_, inner):
+            _stile_walk_expr(inner, span, scope, ctx, fn_state, state)
+        case ExprKind.Assign(lhs, _, rhs):
+            _stile_walk_expr(lhs, span, scope, ctx, fn_state, state)
+            _stile_walk_expr(rhs, span, scope, ctx, fn_state, state)
+        case ExprKind.Range(start_opt, end_opt, _, step_opt):
+            match start_opt:
+                case Some(s): _stile_walk_expr(s, span, scope, ctx, fn_state, state)
+                case None: pass
+            match end_opt:
+                case Some(e): _stile_walk_expr(e, span, scope, ctx, fn_state, state)
+                case None: pass
+            match step_opt:
+                case Some(st): _stile_walk_expr(st, span, scope, ctx, fn_state, state)
+                case None: pass
+        case ExprKind.If(cond, then_b, else_opt):
+            _stile_walk_expr(cond, span, scope, ctx, fn_state, state)
+            val branch_ctx = _StileControlCtx(
+                function_name: ctx.function_name,
+                surface: ctx.surface,
+                in_simd: ctx.in_simd,
+                in_tile_loop: ctx.in_tile_loop,
+                in_inner_loop: ctx.in_inner_loop,
+                in_conditional: true
+            )
+            _stile_walk_block(then_b, span, scope, branch_ctx, fn_state, state)
+            match else_opt:
+                case Some(eb): _stile_walk_block(eb, span, scope, branch_ctx, fn_state, state)
+                case None: pass
+        case ExprKind.IfChain(arms, else_opt):
+            val branch_ctx = _StileControlCtx(
+                function_name: ctx.function_name,
+                surface: ctx.surface,
+                in_simd: ctx.in_simd,
+                in_tile_loop: ctx.in_tile_loop,
+                in_inner_loop: ctx.in_inner_loop,
+                in_conditional: true
+            )
+            for arm in arms:
+                _stile_walk_expr(arm.cond, _stile_pick_span(arm.span, span), scope, ctx, fn_state, state)
+                _stile_walk_block(arm.then_, _stile_pick_span(arm.span, span), scope, branch_ctx, fn_state, state)
+            match else_opt:
+                case Some(eb): _stile_walk_block(eb, span, scope, branch_ctx, fn_state, state)
+                case None: pass
+        case ExprKind.MatchCase(scrutinee, arms):
+            _stile_walk_expr(scrutinee, span, scope, ctx, fn_state, state)
+            val branch_ctx = _StileControlCtx(
+                function_name: ctx.function_name,
+                surface: ctx.surface,
+                in_simd: ctx.in_simd,
+                in_tile_loop: ctx.in_tile_loop,
+                in_inner_loop: ctx.in_inner_loop,
+                in_conditional: true
+            )
+            for arm in arms:
+                if arm.has_guard:
+                    _stile_walk_expr(arm.guard, _stile_pick_span(arm.span, span), scope, branch_ctx, fn_state, state)
+                _stile_walk_block(arm.body, _stile_pick_span(arm.span, span), scope, branch_ctx, fn_state, state)
+        case ExprKind.TryCatch(try_b, catches, fin_opt):
+            _stile_walk_block(try_b, span, scope, ctx, fn_state, state)
+            for c in catches:
+                _stile_walk_block(c.body, _stile_pick_span(c.span, span), scope, ctx, fn_state, state)
+            match fin_opt:
+                case Some(fb): _stile_walk_block(fb, span, scope, ctx, fn_state, state)
+                case None: pass
+        case ExprKind.Block(b):
+            _stile_walk_block(b, span, scope, ctx, fn_state, state)
+        case ExprKind.Lambda(params, body):
+            var inner_scope = scope
+            for p in params:
+                inner_scope = _stile_scope_shadow(inner_scope, p.name)
+            val lambda_ctx = _StileControlCtx(
+                function_name: ctx.function_name,
+                surface: ctx.surface,
+                in_simd: false,
+                in_tile_loop: false,
+                in_inner_loop: false,
+                in_conditional: false
+            )
+            _stile_walk_expr(body, span, inner_scope, lambda_ctx, fn_state, state)
+        case ExprKind.Return(e_opt):
+            match e_opt:
+                case Some(e): _stile_walk_expr(e, span, scope, ctx, fn_state, state)
+                case None: pass
+            if ctx.in_tile_loop:
+                state.diagnostics.push(_stile_mk_diag(
+                    StileDiagnosticCode.DivergentReturn,
+                    "divergent `return` inside `gpu.tiles(...)` loop body is forbidden",
+                    "move `return` outside the `gpu.tiles(...)` loop so all tiles complete uniformly",
+                    span,
+                    ctx.function_name,
+                    ctx.surface
+                ))
+        case ExprKind.Break(_):
+            if ctx.in_tile_loop and (not ctx.in_inner_loop or ctx.in_conditional):
+                state.diagnostics.push(_stile_mk_diag(
+                    StileDiagnosticCode.DivergentBreak,
+                    "divergent `break` inside `gpu.tiles(...)` loop body is forbidden",
+                    "remove early `break` inside the tile domain or use bounded uniform iteration",
+                    span,
+                    ctx.function_name,
+                    ctx.surface
+                ))
+        case ExprKind.Yield(e_opt):
+            match e_opt:
+                case Some(e): _stile_walk_expr(e, span, scope, ctx, fn_state, state)
+                case None: pass
+        case ExprKind.ArrayLit(items) | ExprKind.TupleLit(items) | ExprKind.SetLit(items):
+            for it in items:
+                _stile_walk_expr(it, span, scope, ctx, fn_state, state)
+        case ExprKind.ArrayRepeat(val_e, cnt_e):
+            _stile_walk_expr(val_e, span, scope, ctx, fn_state, state)
+            _stile_walk_expr(cnt_e, span, scope, ctx, fn_state, state)
+        case ExprKind.DictLit(entries):
+            for e in entries:
+                _stile_walk_expr(e.0, span, scope, ctx, fn_state, state)
+                _stile_walk_expr(e.1, span, scope, ctx, fn_state, state)
+        case ExprKind.StructLit(_, fields):
+            for f_entry in fields:
+                _stile_walk_expr(f_entry.1, span, scope, ctx, fn_state, state)
+        case ExprKind.EnumLit(_, _, payload_opt):
+            match payload_opt:
+                case Some(ep):
+                    match ep:
+                        case EnumPayload.Tuple(exprs):
+                            for ev in exprs:
+                                _stile_walk_expr(ev, span, scope, ctx, fn_state, state)
+                        case EnumPayload.Struct(fields):
+                            for f_entry in fields:
+                                _stile_walk_expr(f_entry.1, span, scope, ctx, fn_state, state)
+                case None: pass
+        case ExprKind.LossBlock(b) | ExprKind.NogradBlock(b) | ExprKind.UnsafeBlock(b, _):
+            _stile_walk_block(b, span, scope, ctx, fn_state, state)
+        case _:
+            pass
+
+fn _stile_walk_block(
+    blk: Block,
+    fallback_span: Span,
+    scope: _StileScope,
+    ctx: _StileControlCtx,
+    fn_state: _StileFnState,
+    state: _StileWalkState
+):
+    var cur_scope = _stile_scope_clone(scope)
+    val bspan = _stile_pick_span(blk.span, fallback_span)
+    for stmt in blk.stmts:
+        val sspan = _stile_pick_span(stmt.span, bspan)
+        match stmt.kind:
+            case StmtKind.Expr(e):
+                _stile_walk_expr(e, sspan, cur_scope, ctx, fn_state, state)
+            case StmtKind.Val(name, _, init_e):
+                _stile_walk_expr(init_e, sspan, cur_scope, ctx, fn_state, state)
+                cur_scope = _stile_scope_shadow(cur_scope, name)
+            case StmtKind.Var(name, _, init_opt):
+                match init_opt:
+                    case Some(init_e):
+                        _stile_walk_expr(init_e, sspan, cur_scope, ctx, fn_state, state)
+                    case None: pass
+                cur_scope = _stile_scope_shadow(cur_scope, name)
+            case StmtKind.SharedVal(name, _, init_opt):
+                match init_opt:
+                    case Some(init_e):
+                        _stile_walk_expr(init_e, sspan, cur_scope, ctx, fn_state, state)
+                    case None: pass
+                cur_scope = _stile_scope_shadow(cur_scope, name)
+            case StmtKind.SharedVar(name, _, init_opt):
+                match init_opt:
+                    case Some(init_e):
+                        _stile_walk_expr(init_e, sspan, cur_scope, ctx, fn_state, state)
+                    case None: pass
+                cur_scope = _stile_scope_shadow(cur_scope, name)
+            case StmtKind.Assign(lhs, _, rhs):
+                _stile_walk_expr(lhs, sspan, cur_scope, ctx, fn_state, state)
+                _stile_walk_expr(rhs, sspan, cur_scope, ctx, fn_state, state)
+            case StmtKind.For(var_name, iter_e, body):
+                val is_tile_loop = _stile_is_gpu_tiles_expr(iter_e, cur_scope)
+                _stile_walk_expr(iter_e, sspan, cur_scope, ctx, fn_state, state)
+                val loop_scope = _stile_scope_shadow(cur_scope, var_name)
+                if is_tile_loop:
+                    state.tile_loops_checked = state.tile_loops_checked + 1
+                    val tile_ctx = _StileControlCtx(
+                        function_name: ctx.function_name,
+                        surface: ctx.surface,
+                        in_simd: ctx.in_simd,
+                        in_tile_loop: true,
+                        in_inner_loop: false,
+                        in_conditional: false
+                    )
+                    _stile_walk_block(body, sspan, loop_scope, tile_ctx, fn_state, state)
+                else:
+                    val inner_ctx = _StileControlCtx(
+                        function_name: ctx.function_name,
+                        surface: ctx.surface,
+                        in_simd: ctx.in_simd,
+                        in_tile_loop: ctx.in_tile_loop,
+                        in_inner_loop: if ctx.in_tile_loop: true else: ctx.in_inner_loop,
+                        in_conditional: ctx.in_conditional
+                    )
+                    _stile_walk_block(body, sspan, loop_scope, inner_ctx, fn_state, state)
+            case StmtKind.While(cond_e, body):
+                _stile_walk_expr(cond_e, sspan, cur_scope, ctx, fn_state, state)
+                val inner_ctx = _StileControlCtx(
+                    function_name: ctx.function_name,
+                    surface: ctx.surface,
+                    in_simd: ctx.in_simd,
+                    in_tile_loop: ctx.in_tile_loop,
+                    in_inner_loop: if ctx.in_tile_loop: true else: ctx.in_inner_loop,
+                    in_conditional: ctx.in_conditional
+                )
+                _stile_walk_block(body, sspan, cur_scope, inner_ctx, fn_state, state)
+            case StmtKind.Loop(body):
+                val inner_ctx = _StileControlCtx(
+                    function_name: ctx.function_name,
+                    surface: ctx.surface,
+                    in_simd: ctx.in_simd,
+                    in_tile_loop: ctx.in_tile_loop,
+                    in_inner_loop: if ctx.in_tile_loop: true else: ctx.in_inner_loop,
+                    in_conditional: ctx.in_conditional
+                )
+                _stile_walk_block(body, sspan, cur_scope, inner_ctx, fn_state, state)
+            case StmtKind.Break(_):
+                if ctx.in_tile_loop and (not ctx.in_inner_loop or ctx.in_conditional):
+                    state.diagnostics.push(_stile_mk_diag(
+                        StileDiagnosticCode.DivergentBreak,
+                        "divergent `break` inside `gpu.tiles(...)` loop body is forbidden",
+                        "remove early `break` inside the tile domain or use bounded uniform iteration",
+                        sspan,
+                        ctx.function_name,
+                        ctx.surface
+                    ))
+            case StmtKind.Return(e_opt):
+                match e_opt:
+                    case Some(e): _stile_walk_expr(e, sspan, cur_scope, ctx, fn_state, state)
+                    case None: pass
+                if ctx.in_tile_loop:
+                    state.diagnostics.push(_stile_mk_diag(
+                        StileDiagnosticCode.DivergentReturn,
+                        "divergent `return` inside `gpu.tiles(...)` loop body is forbidden",
+                        "move `return` outside the `gpu.tiles(...)` loop so all tiles complete uniformly",
+                        sspan,
+                        ctx.function_name,
+                        ctx.surface
+                    ))
+            case StmtKind.Yield(e_opt):
+                match e_opt:
+                    case Some(e): _stile_walk_expr(e, sspan, cur_scope, ctx, fn_state, state)
+                    case None: pass
+            case StmtKind.Throw(e):
+                _stile_walk_expr(e, sspan, cur_scope, ctx, fn_state, state)
+            case StmtKind.With(items, body):
+                var with_scope = _stile_scope_clone(cur_scope)
+                for item in items:
+                    _stile_walk_expr(item.context_expr, _stile_pick_span(item.span, sspan), cur_scope, ctx, fn_state, state)
+                    if item.has_target:
+                        with_scope = _stile_scope_shadow(with_scope, item.target)
+                _stile_walk_block(body, sspan, with_scope, ctx, fn_state, state)
+            case StmtKind.GpuLaunch(_, body):
+                _stile_walk_block(body, sspan, cur_scope, ctx, fn_state, state)
+            case StmtKind.TargetLater(_, body):
+                _stile_walk_block(body, sspan, cur_scope, ctx, fn_state, state)
+            case StmtKind.Import(mod_path, raw_items, _):
+                var imp_items: [ImportItem] = []
+                for raw_item in raw_items:
+                    val parts = raw_item.split(":")
+                    val iname = if parts.len() == 2: parts[0] else: raw_item
+                    val ialias = if parts.len() == 2: parts[1] else: ""
+                    imp_items.push(ImportItem(name: iname, has_alias: parts.len() == 2, alias: ialias))
+                cur_scope = _stile_scope_bind_import(cur_scope, mod_path, imp_items)
+            case _:
+                pass
+
+fn _stile_check_function(
+    fn_: ParserFunction,
+    display_name: text,
+    base_scope: _StileScope,
+    surface: text,
+    skip_const_names: Dict<text, bool>?,
+    state: _StileWalkState
+):
+    var fn_scope = _stile_scope_clone(base_scope)
+    for p in fn_.params:
+        fn_scope = _stile_scope_shadow(fn_scope, p.name)
+    val has_simd = _stile_fn_has_simd(fn_)
+    var fn_state = _StileFnState(has_gpu_tiles: false)
+    val ctx = _StileControlCtx(
+        function_name: display_name,
+        surface: surface,
+        in_simd: has_simd,
+        in_tile_loop: false,
+        in_inner_loop: false,
+        in_conditional: false
+    )
+    match skip_const_names:
+        case Some(const_map):
+            var filtered: [Stmt] = []
+            for st in fn_.body.stmts:
+                var skip_dup = false
+                match st.kind:
+                    case StmtKind.Val(vname, _, _):
+                        if const_map.contains_key(vname):
+                            skip_dup = true
+                    case StmtKind.Var(vname, _, _):
+                        if const_map.contains_key(vname):
+                            skip_dup = true
+                    case _: pass
+                if not skip_dup:
+                    filtered.push(st)
+            _stile_walk_block(Block(stmts: filtered, span: fn_.body.span), fn_.span, fn_scope, ctx, fn_state, state)
+        case None:
+            _stile_walk_block(fn_.body, fn_.span, fn_scope, ctx, fn_state, state)
+
+    val tier = if has_simd and fn_state.has_gpu_tiles:
+        StileFunctionTier.CooperativeGpuTile
+    elif has_simd:
+        StileFunctionTier.CpuSimd
+    else:
+        StileFunctionTier.Ordinary
+
+    val is_synthetic_main = display_name == "main" and fn_.span.line == 0
+    if not is_synthetic_main:
+        state.classifications.push(StileFunctionClassification(
+            function_name: display_name,
+            has_simd: has_simd,
+            has_gpu_tiles: fn_state.has_gpu_tiles,
+            tier: tier,
+            tier_name: tier.tier_name(),
+            span: fn_.span
+        ))
+
+fn _stile_validate_stile_payload(
+    payload: text,
+    host_span: Span,
+    parent_scope: _StileScope,
+    state: _StileWalkState
+):
+    state.stile_blocks_checked = state.stile_blocks_checked + 1
+    if payload.trim() == "":
+        state.diagnostics.push(_stile_mk_diag(
+            StileDiagnosticCode.EmptyStileBlock,
+            "stile{{...}} block cannot be empty",
+            "provide Simple functions or tile operations inside stile{{...}}",
+            host_span,
+            "",
+            "stile_block"
+        ))
+        return
+
+    val vpath = if host_span.file != "": host_span.file + "#stile_block" else: "<stile_block>"
+    var line_offset: i64 = 0
+    var parsed_res = _stile_parse_simple_view(payload, vpath)
+    if parsed_res.is_err():
+        val wrapped = "val __stile_block_root = (\n" + payload + "\n)\n"
+        val expr_res = _stile_parse_simple_view(wrapped, vpath)
+        if expr_res.is_ok():
+            parsed_res = expr_res
+            line_offset = 1
+
+    match parsed_res:
+        case Err(msg):
+            state.diagnostics.push(_stile_mk_diag(
+                StileDiagnosticCode.ParseError,
+                "stile{{...}} syntax error: " + msg,
+                "stile{{...}} contents must be valid Simple syntax",
+                host_span,
+                "",
+                "stile_block"
+            ))
+        case Ok(inner_mod):
+            val before_diags = state.diagnostics.len()
+            val inner_res = _stile_check_module_with_surface(inner_mod, [], parent_scope, "stile_block")
+            var idx = 0
+            while idx < inner_res.diagnostics.len():
+                val d = inner_res.diagnostics[idx]
+                state.diagnostics.push(StileDiagnostic(
+                    code: d.code,
+                    code_text: d.code_text,
+                    severity: d.severity,
+                    message: d.message,
+                    help: d.help,
+                    span: _stile_remap_span(d.span, host_span, line_offset),
+                    function_name: d.function_name,
+                    surface: "stile_block"
+                ))
+                idx = idx + 1
+            for cl in inner_res.classifications:
+                state.classifications.push(StileFunctionClassification(
+                    function_name: cl.function_name,
+                    has_simd: cl.has_simd,
+                    has_gpu_tiles: cl.has_gpu_tiles,
+                    tier: cl.tier,
+                    tier_name: cl.tier_name,
+                    span: _stile_remap_span(cl.span, host_span, line_offset)
+                ))
+            state.tile_loops_checked = state.tile_loops_checked + inner_res.tile_loops_checked
+            val _after_diags = before_diags
+
+fn _stile_check_module_with_surface(
+    module: ParserModule,
+    extra_blocks: [DomainBlock],
+    inherited_scope: _StileScope?,
+    surface: text
+) -> StileCheckResult:
+    val base_scope = match inherited_scope:
+        case Some(parent_s):
+            var merged = _stile_scope_clone(parent_s)
+            for imp in module.imports:
+                merged = _stile_scope_bind_import(merged, imp.module, imp.items)
+            merged
+        case None:
+            _stile_scope_from_module(module)
+
+    var state = _StileWalkState(
+        diagnostics: [],
+        classifications: [],
+        stile_blocks_checked: 0,
+        tile_loops_checked: 0
+    )
+
+    var const_names: Dict<text, bool> = {}
+    for cname in module.constants.keys():
+        const_names[cname] = true
+        val c = module.constants[cname]
+        if cname != "__stile_block_root":
+            val c_ctx = _StileControlCtx(
+                function_name: cname,
+                surface: surface,
+                in_simd: false,
+                in_tile_loop: false,
+                in_inner_loop: false,
+                in_conditional: false
+            )
+            var c_state = _StileFnState(has_gpu_tiles: false)
+            _stile_walk_expr(c.value, c.value.span, base_scope, c_ctx, c_state, state)
+        else:
+            val root_ctx = _StileControlCtx(
+                function_name: "",
+                surface: surface,
+                in_simd: false,
+                in_tile_loop: false,
+                in_inner_loop: false,
+                in_conditional: false
+            )
+            var root_state = _StileFnState(has_gpu_tiles: false)
+            _stile_walk_expr(c.value, c.value.span, base_scope, root_ctx, root_state, state)
+
+    for fname in module.functions.keys():
+        val f = module.functions[fname]
+        val is_synthetic_main = fname == "main" and f.span.line == 0
+        val skip_map: Dict<text, bool>? = if is_synthetic_main: Some(const_names) else: None
+        _stile_check_function(f, fname, base_scope, surface, skip_map, state)
+
+    for imp_blk in module.impls:
+        for mname in imp_blk.methods.keys():
+            val m = imp_blk.methods[mname]
+            var m_scope = _stile_scope_shadow(base_scope, "self")
+            _stile_check_function(m, mname, m_scope, surface, None, state)
+
+    for tname in module.traits.keys():
+        for tm in module.traits[tname].methods:
+            var tm_scope = _stile_scope_shadow(base_scope, "self")
+            _stile_check_function(tm, tname + "." + tm.name, tm_scope, surface, None, state)
+
+    for aname in module.actors.keys():
+        val act = module.actors[aname]
+        for mname in act.methods.keys():
+            val am = act.methods[mname]
+            var am_scope = _stile_scope_shadow(base_scope, "self")
+            _stile_check_function(am, aname + "." + mname, am_scope, surface, None, state)
+
+    for db in module.domain_blocks:
+        if db.kind == "stile":
+            _stile_validate_stile_payload(db.payload, db.span, base_scope, state)
+
+    for eb in extra_blocks:
+        if eb.kind == "stile":
+            _stile_validate_stile_payload(eb.payload, eb.span, base_scope, state)
+
+    StileCheckResult(
+        diagnostics: state.diagnostics,
+        classifications: state.classifications,
+        stile_blocks_checked: state.stile_blocks_checked,
+        tile_loops_checked: state.tile_loops_checked,
+        fast_path_skipped: false
+    )
+
+pub fn stile_check_module(module: ParserModule) -> StileCheckResult:
+    """Validate STile rules and classify `@simd` / `gpu.tiles` functions in `module`."""
+    _stile_check_module_with_surface(module, [], None, "ordinary")
+
+pub fn stile_validate_module_if_active(module: ParserModule) -> StileCheckResult?:
+    """Zero-cost fast path: return `None` when `module` has no STile / `gpu.tiles` markers."""
+    if not stile_module_has_markers(module):
+        return None
+    Some(stile_check_module(module))
+
+struct _StileExtractedSource:
+    host_source: text
+    blocks: [DomainBlock]
+
+fn _stile_dedent_if_indented(payload: text) -> text:
+    val lines = payload.split("\n")
+    var min_indent: i64 = -1
+    for line in lines:
+        if line.trim() == "":
+            continue
+        var spaces: i64 = 0
+        val n = line.len()
+        while spaces < n and line.slice(spaces, spaces + 1) == " ":
+            spaces = spaces + 1
+        if min_indent < 0 or spaces < min_indent:
+            min_indent = spaces
+    if min_indent <= 0:
+        return payload
+    var out: [text] = []
+    for line in lines:
+        if line.trim() == "":
+            out.push("")
+        else:
+            out.push(line.slice(min_indent, line.len()))
+    out.join("\n")
+
+fn _stile_extract_domain_blocks_from_source(source: text, path: text) -> _StileExtractedSource:
+    """Extract top-level `stile{...}` scopes without altering Simple grammar."""
+    var blocks: [DomainBlock] = []
+    var host_lines: [text] = []
+    val lines = source.split("\n")
+    var li: i64 = 0
+    val n_lines = lines.len()
+    while li < n_lines:
+        val raw = lines[li]
+        val trimmed = raw.trim()
+        if trimmed.starts_with("stile{{"):
+            val start_line = li + 1
+            val open_idx = raw.index_of("stile{{") ?? 0
+            var after_open = raw.substring(open_idx + 6, raw.byte_len())
+            var payload_parts: [text] = []
+            var depth: i64 = 1
+            var in_dq = false
+            var in_sq = false
+            var esc = false
+            var closed = false
+            var cur = after_open
+            while not closed:
+                var ci: i64 = 0
+                val cur_len = cur.len()
+                var end_slice: i64 = -1
+                var in_comment = false
+                while ci < cur_len:
+                    val ch = cur.slice(ci, ci + 1)
+                    if in_comment:
+                        pass
+                    elif esc:
+                        esc = false
+                    elif in_dq:
+                        if ch == "\\": esc = true
+                        elif ch == "\"": in_dq = false
+                    elif in_sq:
+                        if ch == "\\": esc = true
+                        elif ch == "'": in_sq = false
+                    else:
+                        if ch == "#":
+                            in_comment = true
+                        elif ch == "\"":
+                            in_dq = true
+                        elif ch == "'":
+                            in_sq = true
+                        elif ch == "{{":
+                            depth = depth + 1
+                        elif ch == "}}":
+                            depth = depth - 1
+                            if depth == 0:
+                                end_slice = ci
+                                closed = true
+                                break
+                    ci = ci + 1
+                if closed:
+                    payload_parts.push(cur.slice(0, end_slice))
+                    host_lines.push("")
+                else:
+                    payload_parts.push(cur)
+                    host_lines.push("")
+                    li = li + 1
+                    if li >= n_lines:
+                        break
+                    cur = lines[li]
+            val payload = _stile_dedent_if_indented(payload_parts.join("\n"))
+            blocks.push(DomainBlock(
+                kind: "stile",
+                payload: payload,
+                context: "module",
+                span: Span(start: 0, end: 0, line: start_line, col: 1, file: path, length: 0)
+            ))
+        else:
+            host_lines.push(raw)
+        li = li + 1
+    _StileExtractedSource(host_source: host_lines.join("\n"), blocks: blocks)
+
+@allow(primitive_api)  # validate raw Simple source text using shared Simple parser + STile rules
+pub fn stile_check_source(source: text, path: text) -> StileCheckResult:
+    """Parse `source` with the shared Simple parser and run STile classification and checks."""
+    var parse_source = source
+    var extracted_blocks: [DomainBlock] = []
+    if source.contains("stile{{"):
+        val ex = _stile_extract_domain_blocks_from_source(source, path)
+        if ex.blocks.len() > 0:
+            parse_source = ex.host_source
+            extracted_blocks = ex.blocks
+
+    match _stile_parse_simple_view(parse_source, path):
+        case Err(msg):
+            val diag = _stile_mk_diag(
+                StileDiagnosticCode.ParseError,
+                msg,
+                "fix Simple syntax errors before STile semantic validation",
+                Span(start: 0, end: 0, line: 1, col: 1, file: path, length: 0),
+                "",
+                "ordinary"
+            )
+            StileCheckResult(
+                diagnostics: [diag],
+                classifications: [],
+                stile_blocks_checked: 0,
+                tile_loops_checked: 0,
+                fast_path_skipped: false
+            )
+        case Ok(module):
+            _stile_check_module_with_surface(module, extracted_blocks, None, "ordinary")
+
+@allow(primitive_api)  # zero-cost fast-path source check returning None when no STile/gpu.tiles marker exists
+pub fn stile_validate_source_if_active(source: text, path: text) -> StileCheckResult?:
+    """Zero-cost fast path: return `None` before parsing when source lacks STile/`gpu.tiles` markers."""
+    if not stile_source_may_have_markers(source):
+        return None
+    val res = stile_check_source(source, path)
+    if res.diagnostics.len() == 0 and res.stile_blocks_checked == 0 and res.tile_loops_checked == 0:
+        var any_tile = false
+        for cl in res.classifications:
+            if cl.has_gpu_tiles:
+                any_tile = true
+        if not any_tile:
+            return None
+    Some(res)
+
+export StileFunctionTier, StileDiagnosticCode, StileDiagnostic
+export StileFunctionClassification, StileCheckResult
+export stile_source_may_have_markers, stile_module_has_markers
+export stile_check_module, stile_validate_module_if_active
+export stile_check_source, stile_validate_source_if_active

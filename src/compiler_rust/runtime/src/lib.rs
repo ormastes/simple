@@ -55,6 +55,7 @@ mod runtime_export_scan;
 mod runtime_signature_scan;
 
 pub mod hir_core;
+pub mod sandbox_exit;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;
@@ -69,6 +70,7 @@ pub mod cache_daemon_host_authority_v1;
 pub mod cache_daemon_process_v1;
 pub mod cache_host_authority_v1;
 pub mod fork_shared_heap_v1;
+mod cuda_processing_buffer_probe;
 pub mod cuda_runtime;
 pub mod process_observation_v4_twins;
 pub mod process_tree_observation_v1;
@@ -190,6 +192,10 @@ static SIMPLE_KEEP_RT_OPT_BOOL_TO_STRING: extern "C" fn(i64) -> RuntimeValue = v
 static SIMPLE_KEEP_RT_OPT_F64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = value::rt_opt_f64_to_string;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
+static SIMPLE_KEEP_RT_OPT_F64_VALUE_TO_STRING: extern "C" fn(RuntimeValue) -> RuntimeValue =
+    value::rt_opt_f64_value_to_string;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
 static SIMPLE_KEEP_RT_HEAP_REGISTRY_COUNT: extern "C" fn() -> i64 = value::heap::rt_heap_registry_count;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
@@ -210,6 +216,7 @@ unsafe extern "C" {
     pub fn rt_pool_uses_global_fifo_queue() -> i64;
     pub fn rt_pool_uses_work_stealing() -> i64;
     pub fn rt_pool_safepoint() -> i64;
+    pub fn rt_pool_worker_active() -> i64;
     pub fn rt_pool_submitted_count() -> i64;
     pub fn rt_pool_completed_count() -> i64;
     pub fn rt_pool_pending_count() -> i64;
@@ -248,6 +255,9 @@ static SIMPLE_KEEP_RT_POOL_BLOCKED_COUNT: unsafe extern "C" fn() -> i64 = rt_poo
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_POOL_SAFEPOINT: unsafe extern "C" fn() -> i64 = rt_pool_safepoint;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
+static SIMPLE_KEEP_RT_POOL_WORKER_ACTIVE: unsafe extern "C" fn() -> i64 = rt_pool_worker_active;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_POOL_STATE_CREATE: unsafe extern "C" fn(i64) -> i64 = rt_pool_state_create_v1;
@@ -560,6 +570,7 @@ fn runtime_symbol_table_excludes_disabled_tls_providers() {
         "rt_tls_server_read_checked",
         "rt_tls_server_shutdown",
         "rt_tls_server_upgrade_tcp",
+        "rt_tls_client_upgrade_tcp",
         "rt_tls_server_write",
         "rt_tls_server_write_bytes",
     ];
@@ -768,7 +779,7 @@ pub extern "C" fn rt_store_barrier() {
 // no implementation". `rt_read_cr3` returns 0 — the current address space on
 // the host is a fiction the specs never assert against.
 #[no_mangle]
-pub extern "C" fn rt_read_cr3() -> i64 {
+pub extern "C" fn rt_read_cr3() -> u64 {
     0
 }
 
@@ -801,23 +812,23 @@ pub extern "C" fn rt_black_box(value: i64) -> i64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_volatile_read_u8(addr: i64) -> i64 {
-    (addr as usize as *const u8).read_volatile() as i64
+pub unsafe extern "C" fn rt_volatile_read_u8(addr: i64) -> u8 {
+    (addr as usize as *const u8).read_volatile()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_volatile_read_u16(addr: i64) -> i64 {
-    (addr as usize as *const u16).read_volatile() as i64
+pub unsafe extern "C" fn rt_volatile_read_u16(addr: i64) -> u16 {
+    (addr as usize as *const u16).read_volatile()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_volatile_read_u32(addr: i64) -> i64 {
-    (addr as usize as *const u32).read_volatile() as i64
+pub unsafe extern "C" fn rt_volatile_read_u32(addr: i64) -> u32 {
+    (addr as usize as *const u32).read_volatile()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_volatile_read_u64(addr: i64) -> i64 {
-    (addr as usize as *const u64).read_volatile() as i64
+pub unsafe extern "C" fn rt_volatile_read_u64(addr: i64) -> u64 {
+    (addr as usize as *const u64).read_volatile()
 }
 
 #[no_mangle]
@@ -1044,8 +1055,14 @@ pub use value::{
     rt_enum_discriminant,
     rt_enum_id,
     rt_enum_new,
+    rt_enum_new_none,
+    rt_is_none_variant,
     rt_enum_register_name,
     rt_enum_payload,
+    rt_enum_release_fresh,
+    rt_option_float_bits,
+    rt_option_float_pack,
+    rt_option_float_tag,
     rt_free,
     // Memory operations (raw pointer)
     rt_memcpy,
@@ -1082,6 +1099,13 @@ pub use value::{
     rt_typed_words_i64_push,
     rt_typed_words_i64_set,
     rt_typed_words_byte_write_trap,
+    rt_trap_index_oob,
+    rt_trap_div_zero,
+    rt_array_new_with_cap_f64,
+    rt_typed_f64_at,
+    rt_typed_f64_push,
+    rt_typed_f64_set,
+    rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,
     rt_get,
@@ -1144,6 +1168,7 @@ pub use value::{
     rt_value_int,
     rt_value_u64,
     // Value type checking
+    rt_value_is_array,
     rt_value_is_bool,
     rt_value_is_float,
     rt_value_is_heap,
@@ -1173,6 +1198,7 @@ pub use value::rt_i64_to_hex;
 pub use value::rt_opt_value_to_string;
 pub use value::rt_opt_bool_to_string;
 pub use value::rt_opt_f64_to_string;
+pub use value::rt_opt_f64_value_to_string;
 
 // Re-export network SFFI functions used by compiled host SMFs.
 pub use value::{
@@ -1183,6 +1209,7 @@ pub use value::{
     rt_browser_http_job_cancel, rt_browser_http_job_free, rt_browser_http_job_poll, rt_browser_http_job_start,
     rt_browser_http_job_start_public_limited, rt_browser_http_job_take_error, rt_browser_http_job_take_response,
     rt_dns_lookup, rt_dns_lookup_timeout_ms, rt_io_tcp_connect, rt_io_tcp_connect_timeout, rt_io_tcp_drain_line, rt_io_tcp_flush,
+    rt_io_tcp_probe_peer,
     rt_io_tcp_local_addr, rt_io_tcp_peer_addr, rt_io_tcp_read, rt_io_tcp_read_exact, rt_io_tcp_read_exact_len,
     rt_io_tcp_read_line, rt_io_tcp_set_nodelay, rt_io_tcp_set_read_timeout, rt_io_tcp_set_write_timeout,
     rt_io_tcp_shutdown, rt_io_tcp_write, rt_io_tcp_write_text, rt_io_tcp_write_text_read_exact_len, rt_io_udp_bind,
@@ -1198,7 +1225,7 @@ pub use value::{
     rt_tls_client_write, rt_tls_client_write_timeout, rt_tls_get_cipher_suite, rt_tls_get_negotiated_alpn,
     rt_tls_get_protocol_version, rt_tls_is_handshake_complete, rt_tls_server_accept, rt_tls_server_close_connection,
     rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_read_checked, rt_tls_server_shutdown,
-    rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
+    rt_tls_client_upgrade_tcp, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
 };
 
 // Re-export contract violation types and SFFI functions (CTR-050-054)

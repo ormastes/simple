@@ -284,6 +284,7 @@ fn codegen_method_call_virtual() {
             dest: Some(dest),
             receiver: recv,
             vtable_slot: 0,
+            trait_name: None,
             param_types: vec![],
             return_type: TypeId::I64,
             args: vec![],
@@ -1456,6 +1457,30 @@ fn codegen_inline_bytes_u64_le_at_does_not_emit_runtime_symbol() {
     });
 
     assert!(!object_relocates_to_symbol(&object, "rt_bytes_u64_le_at"));
+}
+
+/// Only the JIT backend sets `jit_runtime_errors` (`JitCompiler`); an AOT
+/// object keeps the reader's absent value and never calls the JIT's error
+/// reporter, whatever the module type's name is.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 7)
+#[test]
+fn codegen_aot_inline_reader_does_not_call_the_jit_error_reporter() {
+    let object = aot_object("inline_typed_bytes_u8_at_aot", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let dest = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 0 });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_typed_bytes_u8_at"),
+            args: vec![array, index],
+        });
+        dest
+    });
+
+    assert!(!object_relocates_to_symbol(&object, "rt_trap_index_oob"));
 }
 
 #[test]

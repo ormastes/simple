@@ -14,12 +14,13 @@
 #   `0:00 / 0:00` time text (painted by the Draw IR producer) whose advance
 #   depends on the device scale; the two numbers are its place with the
 #   default sans face.
-# - audio volume: `volume_up` (speaker polygon, a disc of radius 4.5 and a
-#   7..9 ring about (12,12), both right of x = 14), icon box at (w - 68,
+# - audio volume: `volume_up` (the Material SVG path: speaker polygon and
+#   two cubic arcs right of x = 14, Skia AAA), icon box at (w - 68,
 #   h/2 - 10), black at 30 %.
 # - audio kebab: `more_vert`, three r = 2 dots 6 units apart, icon box at
 #   (w - 36, h/2 - 10), black.
-# - video timeline: stadium x 16 .. w - 16, y h - 24 .. h - 20, white at 30 %.
+# - video timeline: x 16 .. w - 16, y h - 24 .. h - 20, white at 30 %, an
+#   rrect of radius 2 filled by Skia's analytic AA walk (not a stadium).
 # - video kebab: the same dots centred on (w - 24, h - 48), white at 30 %.
 #
 # A wider video also shows a play button, the time text, volume and
@@ -29,6 +30,8 @@
 # 1/64 device px, so every lane rasterizes the same spans.
 
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid, engine2d_rrect_fill_aaa_corner_cells}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage}
 
 val _MCC_DISABLED_DARK: u32 = 0x4D000000u32
 val _MCC_TRACK_DARK: u32 = 0x33000000u32
@@ -36,16 +39,12 @@ val _MCC_SOLID_DARK: u32 = 0xFF000000u32
 val _MCC_DISABLED_LIGHT: u32 = 0x4DFFFFFFu32
 
 # kind 0: even-odd polygon `pts` (x, y pairs).
-# kind 1: ring r0..r1 about (cx, cy), kept right of clip_x (r0 == 0: a disc).
 # kind 2: stadium x0..x1 of radius r1 centred on cy.
 struct _MccShape:
     kind: i32
     pts: [i64]
-    cx: i64
     cy: i64
-    r0: i64
     r1: i64
-    clip_x: i64
     x0: i64
     x1: i64
 
@@ -88,25 +87,8 @@ fn _mcc_row_intervals(s: _MccShape, ys: i64) -> [i64]:
     if dy >= s.r1:
         return out
     val outer = _mcc_isqrt(s.r1 * s.r1 - dy * dy)
-    if s.kind == 2:
-        out.push(s.x0 + s.r1 - outer)
-        out.push(s.x1 - s.r1 + outer)
-        return out
-    if dy >= s.r0:
-        val a = if s.cx - outer > s.clip_x: s.cx - outer else: s.clip_x
-        if s.cx + outer > a:
-            out.push(a)
-            out.push(s.cx + outer)
-        return out
-    val inner = _mcc_isqrt(s.r0 * s.r0 - dy * dy)
-    val left = if s.cx - outer > s.clip_x: s.cx - outer else: s.clip_x
-    if s.cx - inner > left:
-        out.push(left)
-        out.push(s.cx - inner)
-    val right = if s.cx + inner > s.clip_x: s.cx + inner else: s.clip_x
-    if s.cx + outer > right:
-        out.push(right)
-        out.push(s.cx + outer)
+    out.push(s.x0 + s.r1 - outer)
+    out.push(s.x1 - s.r1 + outer)
     out
 
 fn _mcc_scale_alpha(color: u32, coverage: i32) -> u32:
@@ -204,25 +186,238 @@ fn _mcc_append(acc: ChromeSpans, s: _MccShape, bx0: i64, by0: i64, bx1: i64, by1
 fn _mcc_icon(origin: i64, hundredths: i64, k: i64) -> i64:
     origin * k + hundredths * 64 * k / 120
 
-fn _mcc_ring(cx: i64, cy: i64, r0: i64, r1: i64, clip_x: i64) -> _MccShape:
-    _MccShape(kind: 1, pts: [], cx: cx, cy: cy, r0: r0, r1: r1, clip_x: clip_x, x0: 0, x1: 0)
+fn _mcc_f32(v: f64) -> f64:
+    ((v as f32) as f64)
 
-# The three `more_vert` dots of the icon box at (ox, oy), 1/64 CSS px.
+# Material `volume_up` (24-unit viewBox), as the SVG path parser builds it:
+# relative operands summed in f32, `s` reflecting the previous control.
+#   M3 9v6h4l5 5V4L7 9H3z
+#   m13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z
+#   M14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06
+#     c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z
+# Returns [verbs, xs, ys] (verbs: 0 move, 1 line, 3 cubic).
+fn _mcc_volume_up_path() -> ([i64], [f64], [f64]):
+    val verbs: [i64] = [0, 1, 1, 1, 1, 1, 1, 0, 3, 1, 3, 0, 1, 3, 3, 1, 3, 3]
+    var xs: [f64] = [3.0, 3.0, 7.0, 12.0, 12.0, 7.0, 3.0]
+    var ys: [f64] = [9.0, 15.0, 15.0, 20.0, 4.0, 9.0, 9.0]
+    # m13.5 3 from the closed contour's start (3, 9).
+    val ax = _mcc_f32(3.0 + 13.5)
+    val ay = _mcc_f32(9.0 + 3.0)
+    xs.push(ax)
+    ys.push(ay)
+    xs.push(_mcc_f32(ax + 0.0))
+    ys.push(_mcc_f32(ay - 1.77))
+    xs.push(_mcc_f32(ax - 1.02))
+    ys.push(_mcc_f32(ay - 3.29))
+    val bx = _mcc_f32(ax - 2.5)
+    val by = _mcc_f32(ay - 4.03)
+    xs.push(bx)
+    ys.push(by)
+    val cy = _mcc_f32(by + 8.05)
+    xs.push(bx)
+    ys.push(cy)
+    xs.push(_mcc_f32(bx + 1.48))
+    ys.push(_mcc_f32(cy - 0.73))
+    xs.push(_mcc_f32(bx + 2.5))
+    ys.push(_mcc_f32(cy - 2.25))
+    xs.push(_mcc_f32(bx + 2.5))
+    ys.push(_mcc_f32(cy - 4.02))
+    # M14 3.23 v2.06
+    xs.push(14.0)
+    ys.push(_mcc_f32(3.23))
+    val dy0 = _mcc_f32(_mcc_f32(3.23) + 2.06)
+    xs.push(14.0)
+    ys.push(dy0)
+    # c2.89.86 5 3.54 5 6.71
+    val c1x = _mcc_f32(14.0 + 2.89)
+    val c1y = _mcc_f32(dy0 + 0.86)
+    val c2x = _mcc_f32(14.0 + 5.0)
+    val c2y = _mcc_f32(dy0 + 3.54)
+    val ex = _mcc_f32(14.0 + 5.0)
+    val ey = _mcc_f32(dy0 + 6.71)
+    xs.push(c1x)
+    ys.push(c1y)
+    xs.push(c2x)
+    ys.push(c2y)
+    xs.push(ex)
+    ys.push(ey)
+    # s-2.11 5.85-5 6.71: first control reflects (c2x, c2y) about (ex, ey).
+    xs.push(_mcc_f32(ex + _mcc_f32(ex - c2x)))
+    ys.push(_mcc_f32(ey + _mcc_f32(ey - c2y)))
+    val s2x = _mcc_f32(ex - 2.11)
+    val s2y = _mcc_f32(ey + 5.85)
+    val fx = _mcc_f32(ex - 5.0)
+    val fy = _mcc_f32(ey + 6.71)
+    xs.push(s2x)
+    ys.push(s2y)
+    xs.push(fx)
+    ys.push(fy)
+    # v2.06
+    val gy = _mcc_f32(fy + 2.06)
+    xs.push(fx)
+    ys.push(gy)
+    # c4.01-.91 7-4.49 7-8.77
+    val k2x = _mcc_f32(fx + 7.0)
+    val k2y = _mcc_f32(gy - 4.49)
+    val hx = _mcc_f32(fx + 7.0)
+    val hy = _mcc_f32(gy - 8.77)
+    xs.push(_mcc_f32(fx + 4.01))
+    ys.push(_mcc_f32(gy - 0.91))
+    xs.push(k2x)
+    ys.push(k2y)
+    xs.push(hx)
+    ys.push(hy)
+    # s-2.99-7.86-7-8.77
+    xs.push(_mcc_f32(hx + _mcc_f32(hx - k2x)))
+    ys.push(_mcc_f32(hy + _mcc_f32(hy - k2y)))
+    xs.push(_mcc_f32(hx - 2.99))
+    ys.push(_mcc_f32(hy - 7.86))
+    xs.push(_mcc_f32(hx - 7.0))
+    ys.push(_mcc_f32(hy - 8.77))
+    (verbs, xs, ys)
+
+# The `volume_up` icon of the box at device (ox, oy), drawn at 20 CSS px
+# (k x 20/24 device px a unit), filled by Skia's analytic AA scan converter
+# (sfnt_aaa_fill_path_coverage): Chrome rasterises the SVG path itself, so
+# its arcs are cubics walked in 16.16 chords, not circles. 1x 4 px and 4x
+# ~30 px of the animation page were this icon's exact-disc model.
+fn _mcc_append_volume_up(acc: ChromeSpans, ox: f64, oy: f64, k: i32, color: u32) -> ChromeSpans:
+    var out = acc
+    val path = _mcc_volume_up_path()
+    val scale = _mcc_f32(_mcc_f32(20.0 / 24.0) * (k as f64))
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var minx = 1.0e9
+    var miny = 1.0e9
+    var maxx = -1.0e9
+    var maxy = -1.0e9
+    var i = 0
+    # cpu-lane-loop-ok: the points of one icon path
+    while i < path.1.len():
+        val x = _mcc_f32(_mcc_f32(path.1[i] * scale) + ox)
+        val y = _mcc_f32(_mcc_f32(path.2[i] * scale) + oy)
+        xs.push(x)
+        ys.push(y)
+        if x < minx: minx = x
+        if y < miny: miny = y
+        if x > maxx: maxx = x
+        if y > maxy: maxy = y
+        i = i + 1
+    val gx = minx.floor()
+    val gy = miny.floor()
+    val gw = (maxx.ceil() - gx) as i64 + 1
+    val gh = (maxy.ceil() - gy) as i64 + 1
+    var rx: [f64] = []
+    var ry: [f64] = []
+    i = 0
+    while i < xs.len():
+        rx.push(xs[i] - gx)
+        ry.push(ys[i] - gy)
+        i = i + 1
+    val cov = sfnt_aaa_fill_path_coverage(path.0, rx, ry, gw, gh)
+    val x0 = gx as i32
+    val y0 = gy as i32
+    var c = 0
+    # cpu-lane-loop-ok: the coverage cells of one icon (about 20k x 20k / 576 per device scale squared)
+    while c < cov.len():
+        if cov[c] > 0:
+            out.xs.push(x0 + (c % gw) as i32)
+            out.ys.push(y0 + (c / gw) as i32)
+            out.ws.push(1)
+            out.hs.push(1)
+            out.colors.push(_mcc_scale_alpha(color, cov[c] as i32))
+        c = c + 1
+    out
+
+# The three `more_vert` dots of the icon box at (ox, oy), 1/64 CSS px. Each
+# dot is a circle of radius 2 x 20/24 CSS px filled by Skia's analytic AA
+# walk (engine2d_oval_fill_aaa_grid): Chrome 159's 1x dot is left/right
+# asymmetric (dd 69 69 dd / 78 00 00 80), which the exact-area disc missed.
 fn _mcc_append_kebab(acc: ChromeSpans, ox: i64, oy: i64, k: i64, color: u32) -> ChromeSpans:
     var out = acc
-    val r = _mcc_icon(0, 200, k)
+    val d = 10.0 * (k as f64) / 3.0
     val cx = _mcc_icon(ox, 1200, k)
     # cpu-lane-loop-ok: the three dots of one kebab icon
     for unit_y in [600, 1200, 1800]:
         val cy = _mcc_icon(oy, unit_y as i64, k)
-        out = _mcc_append(out, _mcc_ring(cx, cy, 0, r, cx - r), cx - r, cy - r, cx + r, cy + r, color)
+        out = _mcc_append_dot(out, (cx as f64) / 64.0 - d * 0.5, (cy as f64) / 64.0 - d * 0.5, d, color)
+    out
+
+# One AAA-filled circle of diameter d whose box starts at device (l, t), as
+# 1 x 1 spans of its coverage.
+fn _mcc_append_dot(acc: ChromeSpans, l: f64, t: f64, d: f64, color: u32) -> ChromeSpans:
+    var out = acc
+    val gx = l.floor() as i32
+    val gy = t.floor() as i32
+    val fl = l - (gx as f64)
+    val ft = t - (gy as f64)
+    var n = ((if fl > ft: fl else: ft) + d).ceil() as i32
+    n = n + (n % 2)
+    val cells = engine2d_oval_fill_aaa_grid(fl, ft, d, n)
+    var i = 0
+    # cpu-lane-loop-ok: the cells of one dot (about 4 x 4 per device scale)
+    while i < n * n:
+        val c = cells[i]
+        if c > 0:
+            out.xs.push(gx + i % n)
+            out.ys.push(gy + i / n)
+            out.ws.push(1)
+            out.hs.push(1)
+            out.colors.push(_mcc_scale_alpha(color, c - 1))
+        i = i + 1
     out
 
 fn _mcc_append_track(acc: ChromeSpans, x0: i64, x1: i64, cy: i64, r: i64, color: u32) -> ChromeSpans:
     if x1 - x0 < r * 2:
         return acc
-    val track = _MccShape(kind: 2, pts: [], cx: 0, cy: cy, r0: 0, r1: r, clip_x: 0, x0: x0, x1: x1)
+    val track = _MccShape(kind: 2, pts: [], cy: cy, r1: r, x0: x0, x1: x1)
     _mcc_append(acc, track, x0, cy - r, x1, cy + r, color)
+
+# A track on whole device px (x0, cy - r)-(x1, cy + r), 1/64 device px, filled
+# as Chrome 159's CPU raster fills an rrect of radius r: Skia's analytic AA
+# walk (engine2d_rrect_fill_aaa_corner_cells). Straight rows and the middle
+# band are solid spans; each end's corner cells are 1 x 1 spans.
+fn _mcc_append_aaa_track(acc: ChromeSpans, x0: i64, x1: i64, cy: i64, r: i64, color: u32) -> ChromeSpans:
+    var out = acc
+    val left = (x0 / 64) as i32
+    val top = ((cy - r) / 64) as i32
+    val w = ((x1 - x0) / 64) as i32
+    val h = ((2 * r) / 64) as i32
+    val rr = (r / 64) as i32
+    val cells = engine2d_rrect_fill_aaa_corner_cells(w, h, rr, rr, rr, rr)
+    val n = rr * rr
+    if w - 2 * rr > 0:
+        out.xs.push(left + rr)
+        out.ys.push(top)
+        out.ws.push(w - 2 * rr)
+        out.hs.push(h)
+        out.colors.push(color)
+    if h - 2 * rr > 0:
+        out.xs.push(left)
+        out.ys.push(top + rr)
+        out.ws.push(rr)
+        out.hs.push(h - 2 * rr)
+        out.colors.push(color)
+        out.xs.push(left + w - rr)
+        out.ys.push(top + rr)
+        out.ws.push(rr)
+        out.hs.push(h - 2 * rr)
+        out.colors.push(color)
+    var i = 0
+    # cpu-lane-loop-ok: the 4 r x r corner blocks of one track
+    while i < 4 * n:
+        val c = cells[i]
+        if c > 0:
+            val blk = i / n
+            val cx = (i % n) % rr + (if blk == 1 or blk == 2: w - rr else: 0)
+            val cyy = (i % n) / rr + (if blk >= 2: h - rr else: 0)
+            out.xs.push(left + cx)
+            out.ys.push(top + cyy)
+            out.ws.push(1)
+            out.hs.push(1)
+            out.colors.push(_mcc_scale_alpha(color, if c >= 256: 255 else: c - 1))
+        i = i + 1
+    out
 
 var g_mcc_cache_keys: [text] = []
 var g_mcc_cache_vals: [ChromeSpans] = []
@@ -267,7 +462,7 @@ pub fn chrome_audio_control_spans(w: i32, h: i32, k: i32) -> ChromeSpans:
             _mcc_icon(play_x, 800, kk), _mcc_icon(oy, 1900, kk),
             _mcc_icon(play_x, 1900, kk), _mcc_icon(oy, 1200, kk)
         ],
-        cx: 0, cy: 0, r0: 0, r1: 0, clip_x: 0, x0: 0, x1: 0)
+        cy: 0, r1: 0, x0: 0, x1: 0)
     out = _mcc_append(
         out, play, _mcc_icon(play_x, 800, kk), _mcc_icon(oy, 500, kk),
         _mcc_icon(play_x, 1900, kk), _mcc_icon(oy, 1900, kk), _MCC_DISABLED_DARK)
@@ -275,31 +470,7 @@ pub fn chrome_audio_control_spans(w: i32, h: i32, k: i32) -> ChromeSpans:
         out, (if k == 1: 12908 else: 12927) * 64 * kk / 100, ((w - 90) as i64) * 64 * kk,
         (h as i64) * 32 * kk, 128 * kk, _MCC_TRACK_DARK)
     val vol_x = ((w - 68) as i64) * 64
-    val speaker = _MccShape(
-        kind: 0,
-        pts: [
-            _mcc_icon(vol_x, 300, kk), _mcc_icon(oy, 900, kk),
-            _mcc_icon(vol_x, 300, kk), _mcc_icon(oy, 1500, kk),
-            _mcc_icon(vol_x, 700, kk), _mcc_icon(oy, 1500, kk),
-            _mcc_icon(vol_x, 1200, kk), _mcc_icon(oy, 2000, kk),
-            _mcc_icon(vol_x, 1200, kk), _mcc_icon(oy, 400, kk),
-            _mcc_icon(vol_x, 700, kk), _mcc_icon(oy, 900, kk)
-        ],
-        cx: 0, cy: 0, r0: 0, r1: 0, clip_x: 0, x0: 0, x1: 0)
-    out = _mcc_append(
-        out, speaker, _mcc_icon(vol_x, 300, kk), _mcc_icon(oy, 400, kk),
-        _mcc_icon(vol_x, 1200, kk), _mcc_icon(oy, 2000, kk), _MCC_DISABLED_DARK)
-    val wave_cx = _mcc_icon(vol_x, 1200, kk)
-    val wave_cy = _mcc_icon(oy, 1200, kk)
-    val wave_clip = _mcc_icon(vol_x, 1400, kk)
-    val near_r = _mcc_icon(0, 450, kk)
-    val far_r = _mcc_icon(0, 900, kk)
-    out = _mcc_append(
-        out, _mcc_ring(wave_cx, wave_cy, 0, near_r, wave_clip),
-        wave_clip, wave_cy - near_r, wave_cx + near_r, wave_cy + near_r, _MCC_DISABLED_DARK)
-    out = _mcc_append(
-        out, _mcc_ring(wave_cx, wave_cy, _mcc_icon(0, 700, kk), far_r, wave_clip),
-        wave_clip, wave_cy - far_r, wave_cx + far_r, wave_cy + far_r, _MCC_DISABLED_DARK)
+    out = _mcc_append_volume_up(out, ((vol_x * kk) as f64) / 64.0, ((oy * kk) as f64) / 64.0, k, _MCC_DISABLED_DARK)
     out = _mcc_append_kebab(out, ((w - 36) as i64) * 64, oy, kk, _MCC_SOLID_DARK)
     _mcc_remember(key, out)
 
@@ -317,7 +488,7 @@ pub fn chrome_video_control_spans(w: i32, h: i32, k: i32) -> ChromeSpans:
         return g_mcc_cache_vals[hit]
     val kk = k as i64
     out = _mcc_append_kebab(out, ((w - 34) as i64) * 64, ((h - 58) as i64) * 64, kk, _MCC_DISABLED_LIGHT)
-    out = _mcc_append_track(
+    out = _mcc_append_aaa_track(
         out, 16 * 64 * kk, ((w - 16) as i64) * 64 * kk,
         ((h - 22) as i64) * 64 * kk, 128 * kk, _MCC_DISABLED_LIGHT)
     _mcc_remember(key, out)

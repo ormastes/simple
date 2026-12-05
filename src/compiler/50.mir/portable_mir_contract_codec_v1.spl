@@ -1,0 +1,134 @@
+# Bounded verification predicates for the portable MIR provider boundary.
+use compiler.hir.hir_definitions.{HirCallArg, HirContractBlock, HirContractClause,
+    HirContractClauseKind, HirContractOutcome, HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
+use compiler.hir.hir_types.{HirType, SymbolId}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_hir_type_codec_v1.{portable_mir_hir_type_decode_v1, portable_mir_hir_type_encode_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_span_decode_v1, portable_mir_span_encode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{portable_mir_array_v1, portable_mir_bool_v1,
+    portable_mir_int_v1, portable_mir_text_v1}
+use std.common.sdn.value.{SdnValue}
+
+val CONTRACT_DEPTH_V1: i64 = 12
+val CONTRACT_CLAUSES_V1 = [HirContractClauseKind.Requires, HirContractClauseKind.StatePredicate,
+    HirContractClauseKind.EnsuresNormal, HirContractClauseKind.EnsuresError, HirContractClauseKind.Decreases]
+val CONTRACT_OUTCOMES_V1 = [HirContractOutcome.Plain, HirContractOutcome.Result]
+val CONTRACT_BINOPS_V1 = [HirBinOp.Add, HirBinOp.Sub, HirBinOp.Mul, HirBinOp.BitAnd,
+    HirBinOp.BitOr, HirBinOp.BitXor, HirBinOp.And, HirBinOp.Or, HirBinOp.Eq, HirBinOp.NotEq,
+    HirBinOp.Lt, HirBinOp.LtEq, HirBinOp.Gt, HirBinOp.GtEq]
+val CONTRACT_UNOPS_V1 = [HirUnaryOp.Not, HirUnaryOp.Neg, HirUnaryOp.BitNot]
+
+fn contract_tag_encode_v1<T>(value: T, domain: [T]) -> Result<SdnValue, text>:
+    for index in 0..domain.len():
+        if domain[index] == value:
+            return Ok(SdnValue.Int(index))
+    Err("unsupported portable MIR verification contract tag")
+
+fn contract_tag_decode_v1<T>(value: SdnValue, domain: [T]) -> Result<T, text>:
+    val index = portable_mir_int_v1(value)?
+    if index < 0 or index >= domain.len():
+        return Err("unknown portable MIR verification contract tag")
+    Ok(domain[index])
+
+fn contract_expr_encode_v1(expr: HirExpr, depth: i64) -> Result<SdnValue, text>:
+    if depth >= CONTRACT_DEPTH_V1:
+        return Err("portable MIR verification contract exceeds depth limit")
+    if expr.is_uninit_marker or expr.bracket_slice or expr.arrow_update:
+        return Err("unsupported portable MIR verification contract expression flags")
+    val child_depth = depth + 1
+    val body: [SdnValue] = match expr.kind:
+        case HirExprKind.IntLit(value, suffix):
+            val encoded_suffix = match suffix:
+                case Some(text_value): SdnValue.String(text_value)
+                case None: SdnValue.Null
+            [SdnValue.Int(0), SdnValue.Int(value), encoded_suffix]
+        case HirExprKind.BoolLit(value): [SdnValue.Int(1), SdnValue.Bool(value)]
+        case HirExprKind.NamedVar(symbol, name): [SdnValue.Int(2), SdnValue.Int(symbol.id), SdnValue.String(name)]
+        case HirExprKind.Var(symbol): [SdnValue.Int(3), SdnValue.Int(symbol.id)]
+        case HirExprKind.Unary(op, operand):
+            [SdnValue.Int(4), contract_tag_encode_v1(op, CONTRACT_UNOPS_V1)?,
+                contract_expr_encode_v1(operand, child_depth)?]
+        case HirExprKind.Binary(op, left, right):
+            [SdnValue.Int(5), contract_tag_encode_v1(op, CONTRACT_BINOPS_V1)?,
+                contract_expr_encode_v1(left, child_depth)?, contract_expr_encode_v1(right, child_depth)?]
+        case HirExprKind.Call(callee, args, types):
+            var arguments: [SdnValue] = []
+            for arg in args:
+                arguments.push(SdnValue.Array([SdnValue.Bool(arg.has_name), SdnValue.String(arg.name),
+                    contract_expr_encode_v1(arg.value, child_depth)?, portable_mir_span_encode_v1(arg.span)]))
+            var type_args: [SdnValue] = []
+            for type_ in types:
+                type_args.push(portable_mir_hir_type_encode_v1(type_)?)
+            [SdnValue.Int(6), contract_expr_encode_v1(callee, child_depth)?,
+                SdnValue.Array(arguments), SdnValue.Array(type_args)]
+        case _: return Err("unsupported portable MIR verification contract expression")
+    Ok(SdnValue.Array([SdnValue.Array(body), SdnValue.Bool(expr.has_type_),
+        portable_mir_hir_type_encode_v1(expr.type_)?, portable_mir_span_encode_v1(expr.span)]))
+
+fn contract_expr_kind_decode_v1(value: SdnValue, depth: i64) -> Result<HirExprKind, text>:
+    val body = portable_mir_array_v1(value)?
+    if body.len() == 0:
+        return Err("missing portable MIR verification contract expression tag")
+    val tag = portable_mir_int_v1(body[0])?
+    match (tag, body.len()):
+        case (0, 3):
+            val suffix: text? = match body[2]:
+                case SdnValue.Null: None
+                case _: Some(portable_mir_text_v1(body[2])?)
+            Ok(HirExprKind.IntLit(portable_mir_int_v1(body[1])?, suffix))
+        case (1, 2): Ok(HirExprKind.BoolLit(portable_mir_bool_v1(body[1])?))
+        case (2, 3):
+            Ok(HirExprKind.NamedVar(SymbolId(id: portable_mir_int_v1(body[1])?), portable_mir_text_v1(body[2])?))
+        case (3, 2): Ok(HirExprKind.Var(SymbolId(id: portable_mir_int_v1(body[1])?)))
+        case (4, 3):
+            Ok(HirExprKind.Unary(contract_tag_decode_v1(body[1], CONTRACT_UNOPS_V1)?,
+                contract_expr_decode_v1(body[2], depth)?))
+        case (5, 4):
+            Ok(HirExprKind.Binary(contract_tag_decode_v1(body[1], CONTRACT_BINOPS_V1)?,
+                contract_expr_decode_v1(body[2], depth)?, contract_expr_decode_v1(body[3], depth)?))
+        case (6, 4):
+            var arguments: [HirCallArg] = []
+            for item in portable_mir_array_v1(body[2])?:
+                val arg = portable_mir_fields_v1(item, 4, "verification contract argument")?
+                arguments.push(HirCallArg(has_name: portable_mir_bool_v1(arg[0])?, name: portable_mir_text_v1(arg[1])?,
+                    value: contract_expr_decode_v1(arg[2], depth)?, span: portable_mir_span_decode_v1(arg[3])?))
+            val type_records = portable_mir_array_v1(body[3])?
+            var types: [HirType] = []
+            for record in type_records:
+                types.push(portable_mir_hir_type_decode_v1(record)?)
+            Ok(HirExprKind.Call(contract_expr_decode_v1(body[1], depth)?, arguments, types))
+        case _: Err("invalid portable MIR verification contract expression tag or fields")
+
+fn contract_expr_decode_v1(value: SdnValue, depth: i64) -> Result<HirExpr, text>:
+    if depth >= CONTRACT_DEPTH_V1:
+        return Err("portable MIR verification contract exceeds depth limit")
+    val fields = portable_mir_fields_v1(value, 4, "verification contract expression")?
+    Ok(HirExpr(kind: contract_expr_kind_decode_v1(fields[0], depth + 1)?,
+        has_type_: portable_mir_bool_v1(fields[1])?, type_: portable_mir_hir_type_decode_v1(fields[2])?,
+        span: portable_mir_span_decode_v1(fields[3])?))
+
+pub fn portable_mir_contract_encode_v1(value: HirContractBlock?) -> Result<SdnValue, text>:
+    match value:
+        case None: Ok(SdnValue.Null)
+        case Some(contract):
+            var clauses: [SdnValue] = []
+            for clause in contract.clauses:
+                clauses.push(SdnValue.Array([contract_tag_encode_v1(clause.kind, CONTRACT_CLAUSES_V1)?,
+                    contract_expr_encode_v1(clause.predicate, 0)?, SdnValue.String(clause.binding_name),
+                    portable_mir_span_encode_v1(clause.span)]))
+            Ok(SdnValue.Array([SdnValue.Array(clauses), SdnValue.String(contract.proof_uses),
+                contract_tag_encode_v1(contract.outcome, CONTRACT_OUTCOMES_V1)?]))
+
+pub fn portable_mir_contract_decode_v1(value: SdnValue) -> Result<HirContractBlock?, text>:
+    if value.is_null(): return Ok(None)
+    val fields = portable_mir_fields_v1(value, 3, "verification contract")?
+    val records = portable_mir_array_v1(fields[0])?
+    var clauses: [HirContractClause] = []
+    for record in records:
+        val clause = portable_mir_fields_v1(record, 4, "verification contract clause")?
+        clauses.push(HirContractClause(kind: contract_tag_decode_v1(clause[0], CONTRACT_CLAUSES_V1)?,
+            predicate: contract_expr_decode_v1(clause[1], 0)?, binding_name: portable_mir_text_v1(clause[2])?,
+            span: portable_mir_span_decode_v1(clause[3])?))
+    Ok(Some(HirContractBlock(clauses: clauses, proof_uses: portable_mir_text_v1(fields[1])?,
+        outcome: contract_tag_decode_v1(fields[2], CONTRACT_OUTCOMES_V1)?)))

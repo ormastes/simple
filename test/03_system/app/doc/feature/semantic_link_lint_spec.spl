@@ -42,7 +42,12 @@ describe "semantic Markdown source link lint and fix":
             expect(plan.diagnostics[0].rule).to_equal("W-DOC-AST-001")
             expect(plan.diagnostics[0].severity).to_equal("warn")
             expect(fixed).to_contain("[a](spl:fn@sample.value~")
-            expect(fixed).to_contain("[r]: spl:fn@sample.value~")
+            # GitHub destinations are read outside the repository, so the planner
+            # emits the package-qualified form (semantic_links_from_lines_v1
+            # package_qualified=remote); repository-local links stay short.
+            expect(fixed).to_contain("[a](spl:fn@sample.value~a242f4e9ee17)")
+            expect(fixed).to_contain("[r]: spl://pkg/sample#fn:value~a242f4e9ee17")
+            expect(fixed.contains("[r]: spl:fn@")).to_equal(false)
             step("Reject the negative control")
             robust_06_semantic_docs_assert_refusal(apply_semantic_markdown_links_v1(markdown + "changed", plan))
             expect(file_delete(file)).to_equal(true)
@@ -233,8 +238,8 @@ describe "semantic Markdown source link lint and fix":
             step("Inspect the observed result")
             match plan_semantic_markdown_links_v1(markdown, bindings, false):
                 case Err(error):
-                    expect(error.message).to_contain("{prefix.len()}:{prefix.len() + bad.len()} " + bad)
-                    expect(error.message.contains("{first_prefix.len()}:{first_prefix.len() + good.len()} " + good)).to_equal(false)
+                    expect(error.message).to_contain("{prefix.byte_len()}:{prefix.byte_len() + bad.byte_len()} " + bad)
+                    expect(error.message.contains("{first_prefix.byte_len()}:{first_prefix.byte_len() + good.byte_len()} " + good)).to_equal(false)
                 case Ok(_): panic("invalid later Markdown target must refuse planning")
             expect(file_delete(file)).to_equal(true)
 
@@ -310,3 +315,18 @@ describe "semantic Markdown source link lint and fix":
             expect(run_lint_command(["lint", markdown_file, "--fix"] + authority)).to_equal(1)
             expect(file_read(markdown_file)).to_equal(markdown)
             expect(dir_remove(root, true)).to_equal(true)
+
+        it "should scan a trailing destination after multibyte text with byte-offset bounds":
+            step("Prepare the production input")
+            val source = "fn value() -> i64:\n    1\n"
+            val file = robust_06_semantic_docs_setup(source)
+            val document = open_semantic_link_document_v1("pkg", "sample", file, sha256_text(source)).unwrap()
+            val bindings = [SemanticMarkdownSourceV1(local_file: "src/sample.spl", remote_file: "", document: document)]
+            val markdown = "π\n[r]: src/sample.spl#L2"
+            step("Exercise the production boundary")
+            val plan = plan_semantic_markdown_links_v1(markdown, bindings, false).unwrap()
+            step("Inspect the observed result")
+            expect(plan.diagnostics.len()).to_equal(1)
+            expect(plan.diagnostics[0].target).to_equal("src/sample.spl#L2")
+            expect(plan.diagnostics[0].end).to_equal(markdown.byte_len())
+            expect(file_delete(file)).to_equal(true)

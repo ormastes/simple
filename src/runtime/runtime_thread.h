@@ -61,8 +61,11 @@ int64_t rt_thread_id(int64_t handle);
 void    rt_thread_free(int64_t handle);
 void    rt_thread_sleep(int64_t millis);
 void    rt_thread_yield(void);
-/* Raw scalar TLS. Unset/invalid reads return zero; handles are never reused. */
+/* Thread-local slots. Tagged value reads return RT_NIL (0x3) and raw i64 reads
+ * return 0 when unset or invalid; handles are never reused. */
 int64_t rt_thread_local_new(void);
+int64_t rt_thread_local_get(int64_t handle);
+void    rt_thread_local_set(int64_t handle, int64_t value);
 int64_t rt_thread_local_get_i64(int64_t handle);
 void    rt_thread_local_set_i64(int64_t handle, int64_t value);
 void    rt_thread_local_free(int64_t handle);
@@ -74,6 +77,7 @@ int64_t rt_pool_get_parallelism(void);
 int64_t rt_pool_uses_global_fifo_queue(void);
 int64_t rt_pool_uses_work_stealing(void);
 int64_t rt_pool_safepoint(void);
+int64_t rt_pool_worker_active(void);
 int64_t rt_pool_submitted_count(void);
 int64_t rt_pool_completed_count(void);
 int64_t rt_pool_pending_count(void);

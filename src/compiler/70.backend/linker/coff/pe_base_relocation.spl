@@ -4,40 +4,59 @@ val PE_BASE_RELOCATION_HIGHLOW: i64 = 3
 val PE_BASE_RELOCATION_DIR64: i64 = 10
 val PE_BASE_RELOCATION_PAGE_SIZE: i64 = 0x1000
 
-fn _pbr_put_u16(bytes: [u8], value: i64) -> [u8]:
-    bytes.push((value & 0xff) as u8).push(((value >> 8) & 0xff) as u8)
-
-fn _pbr_put_u32(bytes: [u8], value: i64) -> [u8]:
-    var result = bytes
-    var i: i64 = 0
-    while i < 4:
-        result = result.push(((value >> (i * 8)) & 0xff) as u8)
-        i = i + 1
-    result
-
 fn pe_build_amd64_base_relocations(relocation_rvas: [i64]) -> Result<[u8], text>:
     """Build deterministic IMAGE_REL_BASED_DIR64 blocks from patch RVAs."""
     pe_build_base_relocations(relocation_rvas, PE_BASE_RELOCATION_DIR64)
+
+fn _pbr_sort_i64(values: [i64]) -> [i64]:
+    val n = values.len()
+    if n <= 1:
+        return values
+    var cur: [i64] = []
+    for value in values:
+        cur.push(value)
+    var scratch = [0; n]
+    var width: i64 = 1
+    while width < n:
+        var left: i64 = 0
+        while left < n:
+            var mid = left + width
+            if mid > n:
+                mid = n
+            var right = left + width + width
+            if right > n:
+                right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or cur[a] <= cur[b]):
+                    scratch[k] = cur[a]
+                    a = a + 1
+                else:
+                    scratch[k] = cur[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = cur
+        cur = scratch
+        scratch = swapped
+        width = width + width
+    cur
 
 fn pe_build_base_relocations(relocation_rvas: [i64], kind: i64) -> Result<[u8], text>:
     """Build deterministic base-relocation blocks (HIGHLOW for PE32, DIR64 for PE32+)."""
     if kind != PE_BASE_RELOCATION_HIGHLOW and kind != PE_BASE_RELOCATION_DIR64:
         return Err("unsupported PE base-relocation type {kind}")
-    var sorted: [i64] = []
+    var seen: {i64: bool} = {}
+    var unique: [i64] = []
     for rva in relocation_rvas:
         if rva < 0 or rva >= 4294967296:
             return Err("PE base-relocation RVA {rva} is outside the PE32+ RVA range")
-        if not sorted.contains(rva): sorted = sorted.push(rva)
-    var a: i64 = 0
-    while a < sorted.len():
-        var b = a + 1
-        while b < sorted.len():
-            if sorted[b] < sorted[a]:
-                val temporary = sorted[a]
-                sorted[a] = sorted[b]
-                sorted[b] = temporary
-            b = b + 1
-        a = a + 1
+        if not seen.has(rva):
+            seen[rva] = true
+            unique.push(rva)
+    val sorted = _pbr_sort_i64(unique)
 
     var output: [u8] = []
     var index: i64 = 0
@@ -49,14 +68,24 @@ fn pe_build_base_relocations(relocation_rvas: [i64], kind: i64) -> Result<[u8], 
             end = end + 1
         val entry_count = end - index
         val padded_count = if entry_count % 2 == 0: entry_count else: entry_count + 1
-        output = _pbr_put_u32(output, page)
-        output = _pbr_put_u32(output, 8 + padded_count * 2)
+        val block_size = 8 + padded_count * 2
+        var byte_idx: i64 = 0
+        while byte_idx < 4:
+            output.push(((page >> (byte_idx * 8)) & 0xff) as u8)
+            byte_idx = byte_idx + 1
+        byte_idx = 0
+        while byte_idx < 4:
+            output.push(((block_size >> (byte_idx * 8)) & 0xff) as u8)
+            byte_idx = byte_idx + 1
         var entry = index
         while entry < end:
-            output = _pbr_put_u16(output,
-                (kind << 12) | (sorted[entry] - page))
+            val entry_val = (kind << 12) | (sorted[entry] - page)
+            output.push((entry_val & 0xff) as u8)
+            output.push(((entry_val >> 8) & 0xff) as u8)
             entry = entry + 1
-        if entry_count % 2 != 0: output = _pbr_put_u16(output, 0)
+        if entry_count % 2 != 0:
+            output.push(0)
+            output.push(0)
         index = end
     Ok(output)
 

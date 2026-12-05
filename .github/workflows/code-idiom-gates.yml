@@ -499,6 +499,12 @@ jobs:
           # rt_* debt stays a red verdict (non-required job: it cannot block a
           # PR, it reports).
           run_gate scripts/check/check-rt-dual-implementation-ratchet.shs --rev "$head"
+          # Direct rt_* call-site ratchet, as a DELTA vs the PR base (same
+          # arguments as the advisory push row `push-no-direct-rt`). The push
+          # row only runs under MUST_CHECK_ADVISORY=1, so until this line no
+          # automatic lane ran the guard at all. See
+          # doc/08_tracking/bug/rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18.md.
+          run_gate scripts/check/check-no-direct-rt.shs --roots src --rev "$head" --baseline-rev "$base"
           # Option slots read with `== nil` (None == nil is false in compiled
           # code). FROZEN here for the same reason: fast-gates runs the delta
           # vs the merge base, so a reader that slipped in through a branch cut
@@ -603,6 +609,14 @@ jobs:
         run: |
           sh scripts/check/check-cpu-hotloop-idiom.shs
 
+      # UNSAFE-CALL-001 ratchet: no src .spl file may gain a call to an
+      # @unsafe fn outside an unsafe scope granting its capabilities
+      # (sh/awk twin of lint unsafe_call_site; whole-tree, ~17-40 s).
+      - name: Unsafe call-site ratchet
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-unsafe-call-site-ratchet|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/check-unsafe-call-site-ratchet.shs
+
       # dual_fs effect-comparison gate: the switchable pure-Simple <-> native
       # file I/O wrapper (src/lib/nogc_sync_mut/dual_fs/) must keep defaulting
       # to today's native provider, and its acceptance spec must keep asserting
@@ -629,6 +643,13 @@ jobs:
         if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-ui-backend-isolation|')) && steps.classify.outputs.docs_only != 'true' }}
         run: |
           sh scripts/check/check-ui-backend-isolation.shs
+
+      # `param?` on a heap T? parameter fails on the seed (native accepts it).
+      # Baseline-ratcheted (scripts/check/optional_param_try_baseline.txt, empty).
+      - name: Optional-param try ratchet gate
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-optional-param-try|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/check-optional-param-try.shs
 
       # Standalone TUI import-closure: the generated TUI lane must route through
       # the narrow app.ui.tui.screen facade and must not pull web/tauri/electron
@@ -1021,8 +1042,8 @@ jobs:
         if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-non-optional-nil-return|')) && steps.classify.outputs.docs_only != 'true' }}
         run: |
           sh scripts/check/check-non-optional-nil-return.shs
-          python3 -I scripts/check/check-rt-pointer-ref-map.py --selftest && python3 -I scripts/check/check-rt-pointer-ref-map.py
-          python3 -I scripts/check/check-rt-host-map.py --selftest && python3 -I scripts/check/check-rt-host-map.py
+          sh scripts/check/check-rt-pointer-ref-map.shs --selftest && sh scripts/check/check-rt-pointer-ref-map.shs
+          sh scripts/check/check-rt-host-map.shs --selftest && sh scripts/check/check-rt-host-map.shs
 
       # Stage-4 generated-facade hint-scan fast path: the exact-marker guard
       # must precede the empty return, which must precede the line split, and
@@ -1279,6 +1300,25 @@ jobs:
         run: |
           sh scripts/check/check-file-map-c.shs
 
+      # Runtime hot-path selfchecks (enum intern index, float slab, TCP read-line
+      # peek, typed-word cache) were registered `none` and ran nowhere.
+      - name: Runtime hot-path C selfchecks run
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/check/check-runtime-hotpath-selfchecks.shs
+
+      # 95 C runtime symbols have two bodies in the hosted bundle. On ELF the
+      # native link puts runtime.o first under --allow-multiple-definition, so
+      # the runtime.c body runs (weak copies aside); on Mach-O the other one.
+      # rt_bytes_to_text diverged that way and sha256_text returned nil in every
+      # Stage 2 native binary. Every pair must be identical or carry a reviewed,
+      # body-hashed row; the behaviour selfchecks run with runtime.o first and
+      # last.
+      - name: C runtime twin bodies agree or are reviewed (both link orders)
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/check/check-runtime-c-twin-bodies.shs
+
       # Pins the riscv64 baremetal rt_unwrap_or_trap. It checked only
       # `value == NIL_VALUE` and returned everything else unchanged, so a boxed
       # Some(x) came back as the WRAPPER and None/Err never trapped. In-guest
@@ -1360,3 +1400,10 @@ jobs:
       - name: Library unit source ownership gate (selftest)
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-source-ownership.shs --selftest
+
+      # Backend pluggable-architecture coupling ratchet (frontend layers 00-60).
+      # Baseline-ratcheted (scripts/check/backend_pluggable_arch_baseline.txt);
+      # advisory first per doc/04_architecture/compiler/backend_pluggable_arch_audit_2026-12-01.md.
+      - name: Backend pluggable-architecture coupling ratchet (advisory)
+        if: ${{ !cancelled() && steps.classify.outputs.docs_only != 'true' }}
+        run: sh scripts/check/check-backend-pluggable-arch.shs --advisory

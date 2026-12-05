@@ -13,6 +13,52 @@ use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     adaptive_set_workload_profile_matches
 }
 
+fn adaptive_text_sort_entries_v1(entries: [OrderedTextEntry]) -> [OrderedTextEntry]:
+    val n = entries.len()
+    if n <= 1:
+        return entries
+    if n <= 24:
+        var small = entries
+        var i = 1
+        while i < n:
+            val cur = small[i]
+            var j = i - 1
+            while j >= 0 and small[j].key > cur.key:
+                small[j + 1] = small[j]
+                j = j - 1
+            small[j + 1] = cur
+            i = i + 1
+        return small
+    val mid = n / 2
+    var left_part: [OrderedTextEntry] = []
+    var right_part: [OrderedTextEntry] = []
+    var idx = 0
+    while idx < mid:
+        left_part.push(entries[idx])
+        idx = idx + 1
+    while idx < n:
+        right_part.push(entries[idx])
+        idx = idx + 1
+    val left = adaptive_text_sort_entries_v1(left_part)
+    val right = adaptive_text_sort_entries_v1(right_part)
+    var out: [OrderedTextEntry] = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if left[li].key <= right[ri].key:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
 class AdaptiveTextMap:
     """Text-keyed map with one active physical representation per instance."""
     profile: AdaptiveSetProfile
@@ -221,23 +267,30 @@ class AdaptiveTextMap:
             collection_capture_note_materialization(self.site_id, self.target_profile_id)
         self.snapshot_keys_unmeasured()
 
+    fn storage_has_key(key: text) -> bool:
+        match self.algorithm:
+            case AdaptiveSetAlgorithm.Linear:
+                for k in self.linear_keys:
+                    if k == key:
+                        return true
+                return false
+            case AdaptiveSetAlgorithm.Hash:
+                return self.hash_entries.contains_key(key)
+            case AdaptiveSetAlgorithm.Ordered:
+                return self.ordered_entries.contains_key(key)
+        false
+
+    fn frozen_lookup() -> AdaptiveTextMapFrozenLookup:
+        """Read-only live view of one AdaptiveTextMap; exposes no `me` method (COL-09)."""
+        AdaptiveTextMapFrozenLookup(source: self)
+
     fn entries() -> [OrderedTextEntry]:
         """Stable sorted key/value snapshot under all three representations."""
         if self.site_id != "":
             collection_capture_note_materialization(self.site_id, self.target_profile_id)
         if self.algorithm == AdaptiveSetAlgorithm.Ordered:
             return self.ordered_entries.entries()
-        var sorted = OrderedTextSet.new()
-        if self.algorithm == AdaptiveSetAlgorithm.Linear:
-            val n = self.linear_keys.len()
-            var i = 0
-            while i < n:
-                sorted.put_value(self.linear_keys[i], self.linear_values[i])
-                i = i + 1
-        else:
-            for pair in self.hash_entries.entries():
-                sorted.put_value(pair[0], pair[1])
-        sorted.entries()
+        adaptive_text_sort_entries_v1(self.storage_entries())
 
     me get(key: text) -> text?:
         self.observed_lookups = self.observed_lookups + 1
@@ -266,16 +319,16 @@ class AdaptiveTextMap:
             self.observe_live_hash_lookup(observed.probes, observed.collisions)
         else:
             found = self.storage_get(key)
-        if not found.?:
+        if found.is_none():
             self.observed_misses = self.observed_misses + 1
         else:
             self.observed_hits = self.observed_hits + 1
         if self.site_id != "":
-            collection_capture_note_lookup(self.site_id, self.target_profile_id, found.?)
+            collection_capture_note_lookup(self.site_id, self.target_profile_id, found.is_some())
         found
 
     me contains_key(key: text) -> bool:
-        self.get(key).?
+        self.get(key).is_some()
 
     me observe_live_hash_lookup(probes: i64, collisions: i64):
         if self.attribute != AdaptiveSetAttribute.Auto or
@@ -331,7 +384,7 @@ class AdaptiveTextMap:
 
     me remove(key: text) -> text?:
         val previous = self.storage_get(key)
-        if not previous.?:
+        if previous.is_none():
             return None
         match self.algorithm:
             case AdaptiveSetAlgorithm.Linear:
@@ -452,7 +505,7 @@ class AdaptiveTextMap:
         if self.size == 0:
             if self.attribute == AdaptiveSetAttribute.Hash or
                     (self.attribute == AdaptiveSetAttribute.Auto and self.prefer_hash_from_profile):
-                self.hash_entries = HashMap.with_capacity(16)
+                self.hash_entries = HashMap.new()
                 self.algorithm = AdaptiveSetAlgorithm.Hash
                 self.live_hash_lookups = 0
                 self.live_high_collision_lookups = 0
@@ -536,4 +589,21 @@ class AdaptiveTextMap:
         self.live_hash_lookups = 0
         self.live_high_collision_lookups = 0
 
+struct AdaptiveTextMapFrozenLookup:
+    """Read-only view over one AdaptiveTextMap; exposes no `me` method so reads never promote or capture."""
+    source: AdaptiveTextMap
+
+    fn get(key: text) -> text?:
+        self.source.storage_get(key)
+
+    fn contains_key(key: text) -> bool:
+        self.source.storage_has_key(key)
+
+    fn len() -> i64:
+        self.source.len()
+
+    fn selected_algorithm() -> AdaptiveSetAlgorithm:
+        self.source.algorithm
+
 export AdaptiveTextMap
+export AdaptiveTextMapFrozenLookup

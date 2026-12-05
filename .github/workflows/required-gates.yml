@@ -111,6 +111,7 @@ jobs:
             src/runtime
             src/compiler
             src/compiler_rust/compiler
+            src/compiler_rust/driver
             src/compiler_rust/runtime
             src/compiler_rust/native_all
             src/compiler_rust/native_loader
@@ -272,6 +273,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_COMMITS: ${{ github.event.pull_request.commits }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT: ${{ vars.ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT }}
         run: |
           # `shell: sh` is `sh -e`; without this a red runner exit aborts the
           # step before background subshells are waited and checked below.
@@ -299,6 +303,27 @@ jobs:
 
           _bg_fail=0
           _unified_pid=""
+          _perm_pid=""
+
+          if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            (
+              set -e
+              sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+              _perm_script="scripts/check/check-protected-bootstrap-user-permission.shs"
+              if git cat-file -e "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" 2>/dev/null; then
+                git show "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" > "$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+                _perm_script="$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+              fi
+              sh "$_perm_script" --root "$PWD" \
+                --base "$BASE_SHA" --head "$HEAD_SHA" --require-permission
+            ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
+            _perm_pid=$!
+          elif [ "$_promoted" -eq 0 ]; then
+            (
+              sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+            ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
+            _perm_pid=$!
+          fi
 
           (
             sh scripts/check/check-llvm-nm-resolve-selftest.shs
@@ -327,7 +352,7 @@ jobs:
             _run_unified=2
           elif [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
             _run_unified=1
-          elif git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/bootstrap/|scripts/check/check-bootstrap-unified-scripts-contract\.shs$|scripts/check/fast-verify-bootstrap-scripts\.shs$)'; then
+          elif git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/bootstrap/|scripts/check/check-bootstrap-unified-scripts-contract\.shs$|scripts/check/fast-verify-bootstrap-scripts\.shs$|scripts/check/check-protected-bootstrap-user-permission\.shs$)'; then
             _run_unified=1
           fi
           if [ "$_run_unified" -eq 1 ]; then
@@ -441,10 +466,21 @@ jobs:
               echo "fast-gates: PASS — release promotion: range gates not run; conflict-tree, tree-size, SDN seal and conflict-marker checks of the promoted tree passed"
             fi
           elif [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
-            PRIVATE_IMPORT_BASE="$BASE_SHA" sh scripts/check/run-gate-tier.shs --tier local \
-                --range "$BASE_SHA..$HEAD_SHA" --ref "$HEAD_SHA" --base "$BASE_SHA" \
-                --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
-            _tier_rc=$?
+            # Trust closure (§18.3): extract run-trusted-base-gate.shs (and all
+            # scripts/check + config/check) from BASE_SHA when present on BASE so
+            # candidate HEAD cannot weaken the dispatcher or checker scripts.
+            if git cat-file -e "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" 2>/dev/null; then
+              _trusted_launcher="$RUNNER_TEMP/run-trusted-base-gate.shs"
+              git show "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" > "$_trusted_launcher"
+              sh "$_trusted_launcher" --base "$BASE_SHA" --ref "$HEAD_SHA" \
+                  --tier local --range "$BASE_SHA..$HEAD_SHA" --jobs 8 --budget 240
+              _tier_rc=$?
+            else
+              PRIVATE_IMPORT_BASE="$BASE_SHA" sh scripts/check/run-gate-tier.shs --tier local \
+                  --range "$BASE_SHA..$HEAD_SHA" --ref "$HEAD_SHA" --base "$BASE_SHA" \
+                  --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
+              _tier_rc=$?
+            fi
           else
             echo "fast-gates: not a pull_request event, no PR range; the extended job is the lane for push/main"
           fi
@@ -465,6 +501,7 @@ jobs:
           wait_bg "$_pid_capsule" "Pure provider runtime capsule admission contract controls" "$RUNNER_TEMP/fg-capsule.log"
           wait_bg "$_pid_copy_closure" "Bootstrap sandbox copy-list closure gate" "$RUNNER_TEMP/fg-copy-closure.log"
           wait_bg "$_pid_land_range" "Landing target range regression" "$RUNNER_TEMP/fg-land-range.log"
+          wait_bg "$_perm_pid" "Protected bootstrap script user-permission gate" "$RUNNER_TEMP/fg-bootstrap-perm.log"
           wait_bg "$_unified_pid" "Unified bootstrap build-scripts contract gate" "$RUNNER_TEMP/fg-unified.log"
 
           if [ "$_tier_rc" -ne 0 ]; then

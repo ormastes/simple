@@ -1,10 +1,11 @@
 # Process Execution - Pure Simple I/O
 # Extracted from mod.spl for modularity
 
-use std.nogc_sync_mut.io.process_governor (proc_slot_acquire, proc_slot_release)
+use std.nogc_sync_mut.io.process_governor (proc_slot_acquire, proc_slot_release, proc_slot_acquire_until)
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 use std.nogc_sync_mut.fs.host_path.{host_path_native, host_is_windows_host, host_path_is_absolute}
 use std.nogc_sync_mut.sffi.process_capture.{process_capture_bounded_native}
-use std.nogc_sync_mut.sffi.process_environment_capture.{process_environment_capture_native_v1, process_environment_spawn_native_v1, process_capture_admitted_native_v1, process_capture_observed_native_v1}
+use std.nogc_sync_mut.sffi.process_environment_capture.{process_environment_capture_native_v1, process_capture_admitted_native_v1, process_capture_observed_native_v1}
 use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
 use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_spawn, windows_redirected_wait, windows_redirected_is_running, windows_redirected_kill}
 use std.common.process.observation_v1.{
@@ -78,6 +79,8 @@ extern fn rt_process_pin_executable_owned_value(path: text) -> i64
 extern fn rt_process_close_pinned_executable_owned_value(handle: i64) -> i32
 @unsafe(reason: "native executable image digest; interpreter rejects this provider", capabilities: [ffi])
 extern fn rt_process_pinned_executable_sha256_value(handle: i64) -> [u8]?
+@unsafe(reason: "native pin producer identity; fails closed when it cannot bind the loaded compiler", capabilities: [ffi])
+extern fn rt_process_pinned_executable_producer_sha256_value(handle: i64) -> [u8]?
 @unsafe(reason: "native-owned opaque pinned process start; interpreter rejects this provider", capabilities: [ffi])
 extern fn rt_process_owned_v3_start_pinned_value(handle: i64, args: [text], input: [u8], timeout_ms: i64, term_grace_ms: i64, max_output_bytes: i64) -> [i64]
 @unsafe(reason: "native observation capability projection; query has no process side effect", capabilities: [ffi])
@@ -192,6 +195,19 @@ pub class OwnedExecutablePin:
         val bytes = digest.unwrap()
         if bytes.len() != OWNED_EXECUTABLE_SHA256_BYTES:
             return Err("owned executable pin returned an invalid SHA-256 digest")
+        Ok(bytes)
+
+    @representation_boundary(kind: "ffi", reason: "Verify pin against the loaded compiler producer", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    pub fn producer_digest(self) -> Result<[u8], text>:
+        if self.closed:
+            return Err("owned executable pin is closed")
+        val digest: [u8]? = unsafe(capabilities: [ffi]):
+            rt_process_pinned_executable_producer_sha256_value(self.handle)
+        if digest == None:
+            return Err("owned executable pin differs from the loaded producer")
+        val bytes = digest.unwrap()
+        if bytes.len() != OWNED_EXECUTABLE_SHA256_BYTES:
+            return Err("owned executable pin returned an invalid producer SHA-256 digest")
         Ok(bytes)
 
     pub fn start(self, args: [text], input: [u8], timeout_ms: i64, term_grace_ms: i64, max_output_bytes: i64) -> Result<OwnedProcessReceipt, text>:
@@ -986,6 +1002,12 @@ extern fn rt_process_session_is_running(pid: i64) -> i64
 extern fn rt_process_kill_tree(pid: i64) -> i64
 @unsafe(reason: "child-side parent-death signal; 0 armed, -errno failed, -100000 no arm on this host", capabilities: [ffi])
 extern fn rt_child_set_pdeathsig(signo: i32) -> i64
+@unsafe(reason: "piped spawn with explicit child environment; PID > 0, -22 rejected, -1 spawn failure", capabilities: [ffi])
+extern fn rt_process_spawn_piped_environment_v1(cmd: text, args: [text], environment: [text], mode: i64) -> i64
+@unsafe(reason: "async spawn with explicit child environment into the rt_process_wait registry; PID > 0, -22 rejected, -1 spawn failure", capabilities: [ffi])
+extern fn rt_process_spawn_async_env_v1(cmd: text, args: [text], environment: [text], mode: i64) -> i64
+@unsafe(reason: "bounded piped-stream readiness; 1 ready, 0 timeout, -2 unknown, -3 not piped, -5 OS error, -22 invalid", capabilities: [ffi])
+extern fn rt_process_wait_readable_v1(pid: i64, stream: i64, timeout_ms: i64) -> i64
 @unsafe(reason: "raw piped-child spawn; positive PID is owned and -1 is the failure sentinel", capabilities: [ffi])
 extern fn rt_process_spawn_piped(cmd: text, args: [text]) -> i64
 extern fn rt_browser_renderer_spawn_sandboxed(cmd: text, args: [text]) -> i64
@@ -1069,14 +1091,21 @@ use std.nogc_sync_mut.io.file_ops.{file_read_text}
 use std.nogc_sync_mut.shell.shebang_script.{shebang_interpreter_argv, shebang_is_posix_shell,
     shebang_msys_safe_word, shebang_source_script}
 use std.io_runtime.{file_delete}
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, is_dir}
 use std.io_runtime.{time_now_unix_micros}
 use std.io_runtime.{getpid}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
 extern fn rt_stderr_flush()
 
+fn _win_is_file(path: text) -> bool:
+    file_exists(path) and not is_dir(path)
+
 fn _shebang_prefix(path: text) -> [text]:
-    if path.lower().ends_with(".exe") or not file_exists(path):
+    # Only explicit paths can resolve a workspace script; a bare name must never
+    # read or execute a shebang file planted in the current working directory.
+    if path == "" or (not path.contains("/") and not path.contains("\\") and not path.contains(":")):
+        return []
+    if path.lower().ends_with(".exe") or not _win_is_file(path):
         return []
     # ponytail: whole read, a positioned read reports ENOSYS (-38) on the Windows
     # seed. Read a bounded prefix once the seed has a working partial read.
@@ -1131,6 +1160,16 @@ pub fn _resolve_posix_tool(cmd: text, args: [text]) -> (text, [text]):
         if script_shell == "cmd.exe":
             return (cmd, args)
         return _shebang_shell_invocation(script_shell, script_prefix, cmd, args)
+    if unix == "sh" or unix == "bash":
+        val sh = _windows_posix_shell_path()
+        if sh == "cmd.exe":
+            return (cmd, args)
+        if unix == "bash":
+            val sh_norm = sh.replace("\\", "/")
+            val bash_exe = sh_norm.substring(0, sh_norm.rfind("/") + 1) + "bash.exe"
+            if file_exists(bash_exe):
+                return (bash_exe, args)
+        return (sh, args)
     if not unix.starts_with("/bin/") and not unix.starts_with("/usr/bin/"):
         return (cmd, args)
     val parts = unix.split("/")
@@ -1214,6 +1253,98 @@ fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
     _test_child_env_scrub_put_back("SIMPLE_RUNTIME_MODE", saved.runtime_mode)
     _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, saved.marker)
 
+struct WindowsPosixPathSave:
+    changed: bool
+    prev: text?
+    msys_changed: bool
+    prev_msys: text?
+
+fn _windows_posix_path_empty_save() -> WindowsPosixPathSave:
+    WindowsPosixPathSave(changed: false, prev: None, msys_changed: false, prev_msys: None)
+
+fn _windows_posix_shell_bin_dirs() -> [text]:
+    val sh = _windows_posix_shell_path()
+    if sh == "cmd.exe":
+        return []
+    val sh_norm = sh.replace("\\", "/")
+    val slash = sh_norm.rfind("/")
+    if slash <= 0:
+        return []
+    val dir = sh_norm.substring(0, slash)
+    var dirs: [text] = [host_path_native(dir)]
+    if (sh_norm.ends_with("/bin/sh.exe") or sh_norm.ends_with("/bin/bash.exe")) and
+       not sh_norm.ends_with("/usr/bin/sh.exe") and not sh_norm.ends_with("/usr/bin/bash.exe"):
+        val root = sh_norm.substring(0, slash - 4)
+        val usr_bin = root + "/usr/bin"
+        if is_dir(usr_bin):
+            dirs = dirs.push(host_path_native(usr_bin))
+    dirs
+
+fn _is_windows_posix_tool_path(native_cmd: text) -> bool:
+    if not _is_windows_platform():
+        return false
+    val sh = _windows_posix_shell_path()
+    if sh == "cmd.exe":
+        return false
+    val native_norm = native_cmd.replace("\\", "/").lower()
+    val sh_norm = sh.replace("\\", "/").lower()
+    if native_norm == sh_norm:
+        return true
+    if native_norm.ends_with("/sh.exe") or native_norm.ends_with("/bash.exe"):
+        return true
+    val slash = sh_norm.rfind("/")
+    if slash > 0:
+        val sh_dir = sh_norm.substring(0, slash + 1)
+        if native_norm.starts_with(sh_dir):
+            return true
+    false
+
+fn _windows_path_has_dir(path_val: text, target_dir: text) -> bool:
+    val target_norm = target_dir.replace("\\", "/").lower()
+    for raw_seg in path_val.split(";"):
+        val seg = raw_seg.trim().replace("\"", "").replace("\\", "/").lower()
+        if seg == target_norm:
+            return true
+    false
+
+fn _windows_posix_path_take(native_cmd: text) -> WindowsPosixPathSave:
+    if not _is_windows_posix_tool_path(native_cmd):
+        return _windows_posix_path_empty_save()
+    val dirs = _windows_posix_shell_bin_dirs()
+    val prev = env_get("PATH")
+    val cur = prev ?? ""
+    var prefix: [text] = []
+    for d in dirs:
+        if not _windows_path_has_dir(cur, d):
+            prefix = prefix.push(d)
+    var path_changed = false
+    if prefix.len() > 0:
+        val updated = if cur != "": prefix.join(";") + ";" + cur else: prefix.join(";")
+        val _ = env_set_process("PATH", updated)
+        path_changed = true
+    val prev_msys = env_get("MSYS")
+    var msys_changed = false
+    if (prev_msys ?? "") == "":
+        val _ = env_set_process("MSYS", "winsymlinks:nativestrict")
+        msys_changed = true
+    if not path_changed and not msys_changed:
+        return _windows_posix_path_empty_save()
+    WindowsPosixPathSave(changed: path_changed, prev: prev, msys_changed: msys_changed, prev_msys: prev_msys)
+
+fn _windows_posix_path_restore(saved: WindowsPosixPathSave):
+    if saved.changed:
+        match saved.prev:
+            case Some(value):
+                val _ = env_set_process("PATH", value)
+            case None:
+                val _ = env_remove_process("PATH")
+    if saved.msys_changed:
+        match saved.prev_msys:
+            case Some(value):
+                val _ = env_set_process("MSYS", value)
+            case None:
+                val _ = env_remove_process("MSYS")
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_run_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     val tool: (text, [text]) = _resolve_posix_tool(cmd, args)
@@ -1221,6 +1352,7 @@ pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     val native_arguments: [text] = tool.1
     val scrub_env = _test_child_env_scrub_active()
     val saved_env = if scrub_env: _test_child_env_scrub_take() else: _test_child_env_scrub_empty_save()
+    val saved_posix_path = _windows_posix_path_take(native_command)
     val result: (text, text, i64) = if _is_windows_platform():
         # On Windows the C rt_process_run popen()s a POSIX single-quoted command
         # line through cmd.exe and decodes _pclose's raw code with `>> 8`, so every
@@ -1233,6 +1365,7 @@ pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     else:
         unsafe(capabilities: [ffi]):
             rt_process_run(native_command, native_arguments)
+    _windows_posix_path_restore(saved_posix_path)
     if scrub_env:
         _test_child_env_scrub_restore(saved_env)
     result
@@ -1258,8 +1391,11 @@ pub fn process_run_bounded_spec_child(cmd: text, args: [text], timeout_ms: i64, 
     val tool: (text, [text]) = _resolve_posix_tool(cmd, args)
     val native_command: text = host_path_native(tool.0 + "")
     val native_arguments: [text] = tool.1
-    unsafe(capabilities: [ffi]):
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val result = unsafe(capabilities: [ffi]):
         rt_process_run_bounded(native_command, native_arguments, timeout_ms, max_output_bytes)
+    _windows_posix_path_restore(saved_posix_path)
+    result
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_is_running_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_is_running_raw(pid: i64) -> bool:
@@ -1269,10 +1405,13 @@ pub fn _process_is_running_raw(pid: i64) -> bool:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_async_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_spawn_async_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
+    val native_command = host_path_native(rcmd)
     val scrub_env = _test_child_env_scrub_active()
     val saved_env = if scrub_env: _test_child_env_scrub_take() else: _test_child_env_scrub_empty_save()
+    val saved_posix_path = _windows_posix_path_take(native_command)
     val pid = unsafe(capabilities: [ffi]):
-        rt_process_spawn_async_value(host_path_native(rcmd), rargs)
+        rt_process_spawn_async_value(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
     if scrub_env:
         _test_child_env_scrub_restore(saved_env)
     pid
@@ -1301,8 +1440,12 @@ fn _process_tree_support_raw() -> i64:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_session_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_spawn_session_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
-    unsafe(capabilities: [ffi]):
-        rt_process_spawn_session_value(host_path_native(rcmd), rargs)
+    val native_command = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val pid = unsafe(capabilities: [ffi]):
+        rt_process_spawn_session_value(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
+    pid
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_session_wait_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_session_wait_raw(pid: i64, timeout_ms: i64) -> i64:
@@ -1348,8 +1491,12 @@ fn _session_forget(pid: i64):
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_piped_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_spawn_piped_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
-    unsafe(capabilities: [ffi]):
-        rt_process_spawn_piped(host_path_native(rcmd), rargs)
+    val native_command = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val pid = unsafe(capabilities: [ffi]):
+        rt_process_spawn_piped(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
+    pid
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_write_stdin_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_write_stdin_raw(pid: i64, data: text) -> bool:
@@ -1940,24 +2087,46 @@ fn _windows_path_exts() -> [text]:
     exts
 
 
+fn _windows_leaf_after_sep(cmd: text) -> text:
+    var last = ""
+    for part in cmd.split("/"):
+        last = part
+    var leaf = ""
+    for part in last.split("\\"):
+        leaf = part
+    var after_drive = ""
+    for part in leaf.split(":"):
+        after_drive = part
+    after_drive
+
 fn _windows_resolve_cmd(cmd: text) -> text:
-    """Resolve a bare command name the way cmd.exe does: for each PATH
-    directory (cwd first), try each PATHEXT extension. Directory order wins
-    over extension order, so a fixture `curl.cmd` earlier on PATH beats a
-    System32 `curl.exe`. `.cmd`/`.bat` results need no wrapper here: the
-    runtime already launches batch files via `cmd.exe /d /c` with safe
-    argument escaping."""
+    """Resolve a command strictly without searching the current directory for bare names.
+
+    Explicit paths (containing `/`, `\\`, or `:`) probe exact `cmd` then PATHEXT
+    suffixes when a non-empty, non-dot filename leaf is present. Bare names (with or
+    without a PATHEXT suffix like `rg.exe` or `probe.bat`) search PATH directories in
+    order and fail closed (`\"\"`) when unresolved so CreateProcess never falls back to CWD."""
+    if cmd == "" or cmd.contains("\u{0}"):
+        return ""
     val exts = _windows_path_exts()
     val lower = cmd.lower()
+    var has_ext = false
     for e in exts:
         if lower.ends_with(e.lower()):
+            has_ext = true
+    if cmd.contains("/") or cmd.contains("\\") or cmd.contains(":"):
+        val leaf = _windows_leaf_after_sep(cmd)
+        if leaf == "" or leaf == "." or leaf == "..":
+            return ""
+        if _win_is_file(cmd):
             return cmd
-    if cmd.contains("/") or cmd.contains("\\"):
         for e in exts:
-            if file_exists(cmd + e):
+            if _win_is_file(cmd + e):
                 return cmd + e
-        return cmd
-    var dirs: [text] = ["."]
+        return ""
+    if cmd == "." or cmd == "..":
+        return ""
+    var dirs: [text] = []
     val path_env = env_get("PATH")
     if path_env != None:
         for d in path_env.split(";"):
@@ -1965,11 +2134,17 @@ fn _windows_resolve_cmd(cmd: text) -> text:
             if dir != "":
                 dirs.push(dir)
     for dir in dirs:
-        for e in exts:
-            val candidate = dir + "\\" + cmd + e
-            if file_exists(candidate):
-                return candidate
-    cmd
+        val sep = if dir.ends_with("\\") or dir.ends_with("/"): "" else: "\\"
+        if has_ext:
+            val direct = dir + sep + cmd
+            if _win_is_file(direct):
+                return direct
+        else:
+            for e in exts:
+                val candidate = dir + sep + cmd + e
+                if _win_is_file(candidate):
+                    return candidate
+    ""
 
 
 pub fn _resolve_process_cmd(cmd: text) -> text:
@@ -1984,16 +2159,33 @@ pub fn _resolve_process_cmd(cmd: text) -> text:
     resolved_cmd
 
 pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
-    val resolved_cmd = _resolve_process_cmd(cmd)
+    val pre: (text, [text]) = _resolve_posix_tool(cmd, args)
+    val resolved_cmd = _resolve_process_cmd(pre.0)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
     proc_slot_acquire()
-    val result = _process_run_raw(resolved_cmd, args)
+    val result = _process_run_raw(resolved_cmd, pre.1)
     proc_slot_release()
     result
 
 pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64):
-    val resolved_cmd = _resolve_process_cmd(cmd)
-    proc_slot_acquire()
-    val (stdout, stderr, exit_code) = _process_run_bounded_raw(resolved_cmd, args, timeout_ms, max_output_bytes)
+    val started = time_now_micros()
+    val pre: (text, [text]) = _resolve_posix_tool(cmd, args)
+    val resolved_cmd = _resolve_process_cmd(pre.0)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
+    var remaining_ms = timeout_ms
+    if timeout_ms > 0:
+        val deadline = started + timeout_ms * 1000
+        if not proc_slot_acquire_until(deadline):
+            return ("", "NOT_RUN: process admission deadline expired; no child launched", -1)
+        remaining_ms = (deadline - time_now_micros()) / 1000
+        if remaining_ms <= 0:
+            proc_slot_release()
+            return ("", "NOT_RUN: process admission deadline expired; no child launched", -1)
+    else:
+        proc_slot_acquire()
+    val (stdout, stderr, exit_code) = _process_run_bounded_raw(resolved_cmd, pre.1, remaining_ms, max_output_bytes)
     proc_slot_release()
     (stdout, stderr, exit_code)
 
@@ -2038,14 +2230,14 @@ pub fn process_run_bounded_environment_v1(command: text, args: [text], environme
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_spawn_environment_overlay_native_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn process_spawn_environment_overlay_native_v1(command: text, args: [text], environment: [text]) -> i64:
-    if not host_is_windows_host(): return -95
-    val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
-    val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
-    if interpreted or jit: return -95
+    # The -95 this used to return under the interpreter/JIT was a missing
+    # backing, not a host limit: the (ptr, len) extern has no interpreter form.
+    # rt_process_spawn_async_env_v1 is the text-ABI twin every lane backs.
     # Match _process_spawn_async_raw: retain the existing shebang/POSIX-tool
     # routing policy; ordinary async does not call _resolve_process_cmd.
     val (resolved_command, resolved_arguments) = _resolve_posix_tool(command, args)
-    process_environment_spawn_native_v1(host_path_native(resolved_command), resolved_arguments, environment, 0)
+    unsafe(capabilities: [ffi]):
+        rt_process_spawn_async_env_v1(host_path_native(resolved_command), resolved_arguments, environment, 0)
 
 # Exact executable admission, independent of the running process timeout.
 # No shell/tool lookup. Admission is sampled AFTER governor wait; native capture
@@ -2146,8 +2338,11 @@ pub fn process_run_bounded_native(cmd: text, args: [text], timeout_ms: i64, max_
     """
     if timeout_ms <= 0 or max_output_bytes <= 0:
         return ("", "native bounded capture requires positive timeout and output limits", -1)
-    val resolved_command: text = _resolve_process_cmd(cmd + "")
-    val tool: (text, [text]) = _resolve_posix_tool(resolved_command, args)
+    val pre: (text, [text]) = _resolve_posix_tool(cmd + "", args)
+    val resolved_command: text = _resolve_process_cmd(pre.0)
+    if resolved_command == "":
+        return ("", "native bounded capture command resolution returned empty text", -1)
+    val tool: (text, [text]) = _resolve_posix_tool(resolved_command, pre.1)
     val native_command: text = host_path_native(tool.0 + "")
     val native_arguments: [text] = tool.1
     if native_command == "":
@@ -2192,28 +2387,9 @@ pub fn process_last_child_cpu_ms() -> i64:
 
 pub fn process_windows_executable(cmd: text) -> text?:
     if not host_is_windows_host() or cmd == "": return None
-    if cmd.contains("/") or cmd.contains("\\") or cmd.contains(":"):
-        if file_exists(cmd): return Some(cmd)
-        for suffix in _windows_path_exts():
-            if file_exists(cmd + suffix): return Some(cmd + suffix)
-        return None
-    var names: [text] = []
-    var has_extension = false
-    for suffix in _windows_path_exts():
-        if cmd.lower().ends_with(suffix.lower()): has_extension = true
-    if has_extension: names.push(cmd)
-    else:
-        for suffix in _windows_path_exts(): names.push(cmd + suffix)
-    var dirs: [text] = ["."]
-    val path = env_get("PATH") ?? ""
-    for raw in path.split(";"):
-        val dir = raw.trim().replace("\"", "")
-        if dir != "": dirs.push(dir)
-    for dir in dirs:
-        for name in names:
-            val candidate = "{dir}\\{name}"
-            if file_exists(candidate): return Some(candidate)
-    None
+    val resolved = _windows_resolve_cmd(cmd)
+    if resolved == "": return None
+    Some(resolved)
 
 # --------------------------------------------------------------------------
 # Timeout-vs-kill discrimination for process_run_bounded results.
@@ -2637,6 +2813,70 @@ pub fn process_close_piped_result(pid: i64) -> Result<(), text>:
     if pid <= 0: return Err("invalid_process_handle")
     if not _process_close_piped_raw(pid): return Err("process_close_failed")
     Ok(())
+
+# Explicit child environment for piped spawn. Overlay keeps the parent
+# environment and replaces/adds the given keys; Replace passes exactly the
+# given entries. Keys are validated here and again by every runtime lane.
+pub enum ChildEnvironmentModeV1:
+    Overlay
+    Replace
+
+# @allow(primitive_api): pid is the same raw handle as the sibling piped API; timeout_ms is a bounded millisecond count
+pub fn process_spawn_piped_environment_result(cmd: text, args: [text], environment: [(text, text)], mode: ChildEnvironmentModeV1) -> Result<i64, text>:
+    if cmd == "": return Err("empty_process_command")
+    var entries: [text] = []
+    for pair in environment:
+        if not process_environment_key_valid_v1(pair.0) or pair.1.contains("\u{0}"):
+            return Err("invalid_child_environment_entry")
+        entries.push(pair.0 + "=" + pair.1)
+    val code = match mode:
+        ChildEnvironmentModeV1.Overlay: 0
+        ChildEnvironmentModeV1.Replace: 1
+    val pid = unsafe(capabilities: [ffi]): rt_process_spawn_piped_environment_v1(cmd, args, entries, code)
+    if pid == -22: return Err("invalid_child_environment")
+    if pid <= 0: return Err("process_spawn_failed")
+    Ok(pid)
+
+# Bounded read of a piped stream. Timeout, EOF and a chunk of data are
+# distinct variants; errors stay in Err.
+pub enum PipedReadV1:
+    Data(text)
+    Eof
+    Timeout
+
+# @allow(primitive_api): pid is the same raw handle as the sibling piped API; timeout_ms is a bounded millisecond count
+pub fn process_read_stdout_timeout_result(pid: i64, timeout_ms: i64) -> Result<PipedReadV1, text>:
+    if pid <= 0: return Err("invalid_process_handle")
+    if timeout_ms < 0: return Err("invalid_timeout")
+    val deadline = time_now_unix_micros() + timeout_ms * 1000
+    var remaining = timeout_ms
+    while true:
+        val ready = unsafe(capabilities: [ffi]): rt_process_wait_readable_v1(pid, 1, remaining)
+        if ready == 0: return Ok(PipedReadV1.Timeout)
+        if ready == -2: return Err("unknown_process_handle")
+        if ready == -3: return Err("stdout_not_available")
+        if ready != 1: return Err("process_wait_failed")
+        val chunk = _process_read_stdout_raw(pid)
+        if chunk != "": return Ok(PipedReadV1.Data(chunk))
+        val state = _process_stdout_state_raw(pid)
+        if state == 1: return Ok(PipedReadV1.Eof)
+        if state == -1: return Err("process_read_failed")
+        # Ready with no decodable bytes (e.g. a held UTF-8 tail): wait out the
+        # rest of the budget instead of reporting an early timeout.
+        remaining = (deadline - time_now_unix_micros()) / 1000
+        if remaining <= 0: return Ok(PipedReadV1.Timeout)
+    Ok(PipedReadV1.Timeout)
+
+# @allow(primitive_api): pid is the same raw handle as the sibling piped API; timeout_ms is a bounded millisecond count
+pub fn process_read_stderr_timeout_result(pid: i64, timeout_ms: i64) -> Result<PipedReadV1, text>:
+    if pid <= 0: return Err("invalid_process_handle")
+    if timeout_ms < 0: return Err("invalid_timeout")
+    val ready = unsafe(capabilities: [ffi]): rt_process_wait_readable_v1(pid, 2, timeout_ms)
+    if ready == -3: return Err("stderr_not_piped")
+    if ready == -2: return Err("unknown_process_handle")
+    if ready == 0: return Ok(PipedReadV1.Timeout)
+    # ponytail: stderr read itself lands with the stderr-pipe lane (gap 1).
+    Err("stderr_read_unavailable")
 
 pub fn process_run_timeout_unix(cmd: text, args: [text], timeout_ms: i64) -> (text, text, i32):
     """Unix implementation using the native async process facade."""
@@ -3127,6 +3367,9 @@ fn _windows_posix_shell_path_uncached() -> text:
         "C:/Program Files/Git/bin/sh.exe",
         "C:/Program Files (x86)/Git/usr/bin/sh.exe",
         "C:/Program Files (x86)/Git/bin/sh.exe",
+        "C:/dev/tool/msys2/usr/bin/sh.exe",
+        "C:/dev/tool/Git/usr/bin/sh.exe",
+        "C:/dev/tool/Git/bin/sh.exe",
         "C:/msys64/usr/bin/sh.exe",
         "C:/cygwin64/bin/sh.exe"
     ]
@@ -3504,7 +3747,15 @@ pub fn process_run_direct(cmd: text, args: [text]) -> (text, text, i64):
 
 pub fn process_run_inherit(cmd: text, args: [text]) -> i64:
     # Foreground delegation: preserve the caller's stdin/stdout/stderr.
-    _process_run_inherit_raw(cmd, args)
+    # Windows: resolve without a current-directory-first lookup; the native
+    # runtime also resolves and batch-gates the resolved program. POSIX keeps
+    # execvp's own PATH search (no extra `which` spawn).
+    var resolved = cmd
+    if _is_windows_platform():
+        resolved = _windows_resolve_cmd(cmd)
+        if resolved == "":
+            return -1
+    _process_run_inherit_raw(resolved, args)
 
 pub fn process_spawn_inherit() -> i64:
     # Spawn the canonical MCP wrapper as a transparent stdio child.
@@ -3567,3 +3818,163 @@ pub fn _shell_signed_int_or(value: text, default: i64) -> i64:
     if trimmed == "-":
         return default
     int(trimmed)
+
+# ===== Split-stderr / byte-safe piped family =====
+# Backed by src/runtime/runtime_process.c (C lane), the Rust observer provider
+# compiler_rust/runtime/src/piped_process_observer.rs, and the interpreter in
+# compiler_rust/compiler/src/interpreter_extern/system.rs. Every extern is ONE
+# nonblocking step; the pump below polls stdin, stdout and stderr in turn, so a
+# child that fills one pipe while we wait on another cannot deadlock us.
+# stderr state: -2 not separately piped, -1 unknown/error, 0 open, 1 EOF.
+# ponytail: no stdin-close extern yet, so exchange suits children that know the
+# input length (or read none). Add rt_process_close_stdin_v1 when a caller needs EOF.
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+
+@unsafe(reason: "raw split-stderr piped spawn; positive PID is owned and -1 is the failure sentinel", capabilities: [ffi])
+extern fn rt_process_spawn_piped_split_v1(cmd: text, cmd_len: i64, args: [text]) -> i64
+@unsafe(reason: "raw nonblocking stdout bytes; empty array means nothing buffered, consult stdout state", capabilities: [ffi])
+extern fn rt_process_read_stdout_bytes_v1(pid: i64, max_bytes: i64) -> [u8]
+@unsafe(reason: "raw nonblocking stderr bytes; empty array means nothing buffered, consult stderr state", capabilities: [ffi])
+extern fn rt_process_read_stderr_bytes_v1(pid: i64, max_bytes: i64) -> [u8]
+@unsafe(reason: "raw nonblocking stderr text; empty sentinel conflates no data with EOF or failure", capabilities: [ffi])
+extern fn rt_process_read_stderr(pid: i64) -> text
+@unsafe(reason: "raw stderr stream state: -2 not piped, -1 error, 0 open, 1 EOF", capabilities: [ffi])
+extern fn rt_process_stderr_state_v1(pid: i64) -> i64
+@unsafe(reason: "raw nonblocking [u8] stdin write at offset; count accepted, 0 pipe full, -1 failure", capabilities: [ffi])
+extern fn rt_process_write_stdin_bytes_some_v1(pid: i64, data: [u8], offset: i64, max_bytes: i64) -> i64
+
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub val PIPED_BYTES_CHUNK_V1: i64 = 65536
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_spawn_piped_split_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_spawn_piped_split_result(cmd: text, args: [text]) -> Result<i64, text>:
+    if cmd == "": return Err("empty_process_command")
+    val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
+    val native = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native)
+    var pid: i64 = -1
+    unsafe(capabilities: [ffi]):
+        pid = rt_process_spawn_piped_split_v1(native, str_len(native), rargs)
+    _windows_posix_path_restore(saved_posix_path)
+    if pid <= 0: return Err("process_spawn_failed")
+    Ok(pid)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_stderr_state_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_stderr_state_v1(pid: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_stderr_state_v1(pid)
+
+fn _stderr_state_error(state: i64) -> text:
+    if state == 1: return "process_stderr_eof"
+    if state == -2: return "process_stderr_not_piped"
+    if state < 0: return "process_stderr_read_failed"
+    ""
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_read_stderr_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_read_stderr_result(pid: i64) -> Result<text?, text>:
+    var chunk = ""
+    unsafe(capabilities: [ffi]):
+        chunk = rt_process_read_stderr(pid)
+    if chunk.len() > 0: return Ok(Some(chunk))
+    val reason = _stderr_state_error(process_stderr_state_v1(pid))
+    if reason != "": return Err(reason)
+    Ok(None)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_read_stdout_bytes_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_read_stdout_bytes_result(pid: i64, max_bytes: i64) -> Result<[u8]?, text>:
+    var chunk: [u8] = []
+    unsafe(capabilities: [ffi]):
+        chunk = rt_process_read_stdout_bytes_v1(pid, max_bytes)
+    if chunk.len() > 0: return Ok(Some(chunk))
+    val state = _process_stdout_state_raw(pid)
+    if state == 1: return Err("process_stdout_eof")
+    if state < 0: return Err("process_stdout_read_failed")
+    Ok(None)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_read_stderr_bytes_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_read_stderr_bytes_result(pid: i64, max_bytes: i64) -> Result<[u8]?, text>:
+    var chunk: [u8] = []
+    unsafe(capabilities: [ffi]):
+        chunk = rt_process_read_stderr_bytes_v1(pid, max_bytes)
+    if chunk.len() > 0: return Ok(Some(chunk))
+    val reason = _stderr_state_error(process_stderr_state_v1(pid))
+    if reason != "": return Err(reason)
+    Ok(None)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_write_stdin_bytes_some_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_write_stdin_bytes_some_result(pid: i64, data: [u8], offset: i64, max_bytes: i64) -> Result<i64, text>:
+    var accepted: i64 = -1
+    unsafe(capabilities: [ffi]):
+        accepted = rt_process_write_stdin_bytes_some_v1(pid, data, offset, max_bytes)
+    if accepted < 0: return Err("process_stdin_write_failed")
+    Ok(accepted)
+
+# One pump step: at most one stdin write and one read of each stream.
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub struct PipedPumpV1:
+    written: i64
+    stdout_chunk: [u8]
+    stderr_chunk: [u8]
+    stdout_eof: bool
+    stderr_eof: bool
+
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_piped_pump_bytes_v1(pid: i64, input: [u8], offset: i64) -> Result<PipedPumpV1, text>:
+    var written: i64 = 0
+    if offset < input.len():
+        val w = process_write_stdin_bytes_some_result(pid, input, offset, PIPED_BYTES_CHUNK_V1)
+        if w.is_err(): return Err(w.unwrap_err())
+        written = w.unwrap()
+    var out_chunk: [u8] = []
+    var err_chunk: [u8] = []
+    var stdout_eof = false
+    var stderr_eof = false
+    val o = process_read_stdout_bytes_result(pid, PIPED_BYTES_CHUNK_V1)
+    if o.is_err():
+        if o.unwrap_err() != "process_stdout_eof": return Err(o.unwrap_err())
+        stdout_eof = true
+    else:
+        val got = o.unwrap()
+        if got.?: out_chunk = got.unwrap()
+    val e = process_read_stderr_bytes_result(pid, PIPED_BYTES_CHUNK_V1)
+    if e.is_err():
+        val reason = e.unwrap_err()
+        if reason != "process_stderr_eof" and reason != "process_stderr_not_piped": return Err(reason)
+        stderr_eof = true
+    else:
+        val got = e.unwrap()
+        if got.?: err_chunk = got.unwrap()
+    Ok(PipedPumpV1(written: written, stdout_chunk: out_chunk, stderr_chunk: err_chunk,
+        stdout_eof: stdout_eof, stderr_eof: stderr_eof))
+
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub struct PipedExchangeV1:
+    stdout: [u8]
+    stderr: [u8]
+
+# Write all of `input` while draining stdout and stderr until both reach EOF.
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
+pub fn process_piped_exchange_bytes_v1(pid: i64, input: [u8], timeout_ms: i64) -> Result<PipedExchangeV1, text>:
+    var out: [u8] = []
+    var err: [u8] = []
+    var offset: i64 = 0
+    val deadline = time_now_unix_micros() + timeout_ms * 1000
+    while true:
+        val step = process_piped_pump_bytes_v1(pid, input, offset)
+        if step.is_err(): return Err(step.unwrap_err())
+        val s = step.unwrap()
+        offset = offset + s.written
+        out.extend(s.stdout_chunk)
+        err.extend(s.stderr_chunk)
+        if s.stdout_eof and s.stderr_eof and offset >= input.len():
+            return Ok(PipedExchangeV1(stdout: out, stderr: err))
+        if s.written == 0 and s.stdout_chunk.len() == 0 and s.stderr_chunk.len() == 0:
+            if time_now_unix_micros() > deadline: return Err("process_exchange_timeout")
+            sleep_ms(1)
+    Err("process_exchange_timeout")

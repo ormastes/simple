@@ -17,10 +17,13 @@
 # counter on the bulk state records I/O done WHILE deferring (always 0);
 # the reconcile's own counter is returned on ScvBulkEndResult.status.
 
+use app.io.mod.{file_exists, file_read, dir_exists}
+use std.nogc_sync_mut.database.atomic.{atomic_write}
+use std.convert.{try_parse_int}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use std.scv.event_coalesce.{ScvCoalescer, scv_coalesce_bulk_begin, scv_coalesce_bulk_end}
 use std.scv.core.{scv_rel_path}
-use std.scv.worktree_index.{ScvWtIndex, scv_wtindex_bump_dirty_gen, scv_wtindex_get}
+use std.scv.worktree_index.{ScvWtIndex, scv_wtindex_bump_dirty_gen, scv_wtindex_get, scv_wtindex_path, scv_wtindex_save}
 use std.scv.warm_status.{ScvIoCounter, ScvWarmStatusResult, scv_io_counter_new, scv_warm_fold_events, scv_warm_status}
 
 struct ScvBulkGeneration:
@@ -83,4 +86,71 @@ fn scv_bulk_end(root: text, b: ScvBulkGeneration) -> ScvBulkEndResult:
     next.deferred = []
     val status = scv_warm_status(root, next.index, work)
     next.index = status.index
+    if dir_exists("{root}/.scv/meta"):
+        val _saved = scv_bulk_record_end(root, next.index)
     ScvBulkEndResult(bulk: next, status: status)
+
+pub fn scv_bulk_gen_path(root: text) -> text:
+    "{root}/.scv/meta/bulk_generation.sdn"
+
+# Read the persisted bulk-update generation state: (generation, active).
+# Returns (0, false) when no bulk generation file exists yet, or (-1, true)
+# on corrupt content so callers fail closed to a full refresh.
+@allow(primitive_api)  # Bulk state generation and active flag tuple
+pub fn scv_bulk_read_state(root: text) -> (i64, bool):
+    val path = scv_bulk_gen_path(root)
+    if not file_exists(path):
+        return (0, false)
+    val content = file_read(path)
+    var gen: i64 = -1
+    var active = true
+    var saw_gen = false
+    var saw_active = false
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("generation:"):
+            val raw = trimmed[11:].trim()
+            val parsed = try_parse_int(raw)
+            if parsed.is_none():
+                return (-1, true)
+            gen = parsed ?? -1
+            saw_gen = true
+        elif trimmed.starts_with("active:"):
+            val raw = trimmed[7:].trim()
+            if raw == "false":
+                active = false
+                saw_active = true
+            elif raw == "true":
+                active = true
+                saw_active = true
+            else:
+                return (-1, true)
+    if not saw_gen or not saw_active or gen < 0:
+        return (-1, true)
+    (gen, active)
+
+@allow(primitive_api)  # Bulk generation match predicate
+pub fn scv_bulk_generation_matches(root: text, idx: ScvWtIndex) -> bool:
+    val (gen, active) = scv_bulk_read_state(root)
+    if active or gen < 0:
+        return false
+    idx.dirty_generation == gen
+
+@allow(primitive_api)  # Bulk generation recording generation/success API
+pub fn scv_bulk_record_begin(root: text, generation: i64) -> bool:
+    if not dir_exists("{root}/.scv/meta") or generation < 0:
+        return false
+    atomic_write(scv_bulk_gen_path(root), "generation: {generation}\nactive: true\n")
+
+@allow(primitive_api)  # Bulk end recording success flag
+pub fn scv_bulk_record_end(root: text, idx: ScvWtIndex) -> bool:
+    if not dir_exists("{root}/.scv/meta"):
+        return false
+    if not scv_wtindex_save(scv_wtindex_path(root), idx):
+        return false
+    atomic_write(scv_bulk_gen_path(root), "generation: {idx.dirty_generation}\nactive: false\n")
+
+export ScvBulkGeneration, ScvBulkEndResult
+export scv_bulk_begin, scv_bulk_active, scv_bulk_deferred_count, scv_bulk_defer, scv_bulk_end
+export scv_bulk_gen_path, scv_bulk_read_state, scv_bulk_generation_matches
+export scv_bulk_record_begin, scv_bulk_record_end

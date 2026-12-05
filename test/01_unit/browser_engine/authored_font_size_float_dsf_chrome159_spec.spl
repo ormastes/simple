@@ -1,0 +1,126 @@
+"""
+## Purpose and audience
+Purpose: Pin text whose CSS font size milli-px cannot hold, at device scale
+3 and 4, to Chrome 159. Chrome keeps a font size as a float (f32) and
+multiplies that float by the device scale in f32, so `13.333333px` is
+exactly 40.0 px at 3x (Simple: milli 13333, 39.999 px, one 26.6 step
+short) and `14.666666px` is 44.0 px (an f32 tie that rounds to even).
+An em / % child takes f32(parent float x factor), the factor a double:
+`0.9em` of the UA control font is exactly 12.0 px (Chrome paints it like
+`12px`, not like `11.999999px`), where Simple's milli path gave 11999.
+The device advances must be measured at that same device size, or the
+pens of a 43.998 px model put `a` of "Alpha" one device px early against
+44.0 px outlines (`doc/08_tracking/bug/authored_font_size_sub_milli_3x_2026-12-05.md`).
+AC-3 is the second cause found on the way: an unhinted (k > 1) LCD run
+whose LAST device advance absorbs the run-width anchoring
+(`_dir_anchor_device_advances`) no longer drops every glyph's quarter
+phase. The gray lane already ignored that advance; the LCD lane declined
+the whole run, so a UA button "Alpha Bxg" at 3x was 904 px off.
+Audience: `Style.font_size_nano` (declarations.spl
+`_apply_authored_font_size_nano`), the Draw IR `font-size-nano` prop,
+`draw_ir_font_device_size_milli` (device glyph size and device advances),
+and `FontRenderer._lcd_apply_pen_phases`.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=3|4 --window-size=300,370`, 2026-12-05). Each
+cell is one the base (b374ee3bd03) missed by more than 8 levels.
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-AUTHORED-FONT-SIZE-FLOAT-001 — an authored or em-derived font size keeps Chrome's f32 value, device-scaled in f32, for both glyph outlines and device advances.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+# @cover src/lib/common/ui/draw_ir_device_scale.spl 1%
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 170
+
+# Row 1: authored 13.333333px button / div. Row 2: 10.666667px div (32.0 px
+# at 3x), authored 13.333px div. Row 3: a 0.9em and a 1em span in a UA
+# button. Row 4: 0.9em and 110% (14.666666, 44.0 px at 3x) block children
+# of a 13.333333px div.
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:10px;top:10px;font-size:13.333333px\">Alpha</button><div class=\"a\" style=\"left:110px;top:10px;font:13.333333px Arial\">Alpha</div><div class=\"a\" style=\"left:10px;top:50px;font:10.666667px Arial\">Alpha Bxg</div><div class=\"a\" style=\"left:110px;top:50px;font:13.333px Arial\">Alpha</div><button class=\"a\" style=\"left:10px;top:90px;width:120px;text-align:left\"><span style=\"font-size:0.9em\">Alpha Bxg</span></button><button class=\"a\" style=\"left:150px;top:90px;width:120px;text-align:left\"><span style=\"font-size:1em\">Alpha Bxg</span></button><div class=\"a\" style=\"left:10px;top:130px;font:13.333333px Arial\"><div style=\"font-size:0.9em\">Alpha Bxg</div></div><div class=\"a\" style=\"left:150px;top:130px;font:13.333333px Arial\"><div style=\"font-size:110%\">Alpha Bxg</div></div></body></html>"
+
+# A UA-font button label long enough that its device run width is anchored
+# on the last advance, then 13px / 12px Arial divs (whole sizes).
+val LONG: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:10px;top:10px\">Alpha Bxg</button><div class=\"a\" style=\"left:10px;top:50px;font:13px Arial\">Alpha Bxg</div><div class=\"a\" style=\"left:10px;top:80px;font:12px Arial\">Alpha Bxg</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "(x,y)=(r,g,b)" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+# PAGE at 3x: authored 13.333333px button (2) and div (2).
+val PX_PTS: [[i32]] = [[94, 52], [92, 52], [370, 43], [368, 43]]
+val PX_RGB: [[i32]] = [[179, 179, 179], [209, 186, 179], [191, 191, 191], [223, 199, 191]]
+
+# PAGE at 3x: 0.9em span in the button (2), 0.9em block child (2), 110%
+# block child (2, the 44.0 px tie).
+val EM_PTS: [[i32]] = [[139, 304], [140, 304], [115, 413], [116, 413], [593, 410], [549, 417]]
+val EM_RGB: [[i32]] = [[89, 89, 67], [29, 0, 0], [95, 95, 71], [31, 0, 0], [207, 167, 111], [71, 79, 87]]
+
+# LONG at 3x: the UA button label (3); PAGE at 3x: the 10.666667px div (2)
+# and the 1em span in the button (2).
+val LONG_PTS: [[i32]] = [[105, 69], [174, 50], [187, 64]]
+val LONG_RGB: [[i32]] = [[164, 82, 22], [37, 104, 186], [239, 224, 179]]
+val LAST_PTS: [[i32]] = [[74, 167], [71, 170], [611, 308], [610, 292]]
+val LAST_RGB: [[i32]] = [[15, 71, 159], [255, 223, 167], [7, 59, 141], [59, 141, 201]]
+
+# PAGE at 4x: the 10.666667px div (2), the 0.9em span (2), the 0.9em block
+# child (2).
+val K4_PTS: [[i32]] = [[192, 233], [197, 226], [160, 400], [164, 401], [116, 538], [128, 543]]
+val K4_RGB: [[i32]] = [[255, 231, 191], [239, 199, 119], [179, 97, 37], [0, 22, 74], [0, 15, 71], [191, 103, 39]]
+
+describe "Authored and em-derived font sizes keep Chrome's float at device scale (Chrome 159)":
+    it "AC-1: 3x authored 13.333333px labels are drawn at 40.0 px":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 3 * CSS_H * 3) as i64)
+        expect(_cells(px, CSS_W * 3, PX_PTS, PX_RGB)).to_equal(_want(PX_PTS, PX_RGB))
+
+    it "AC-2: 3x em / % children take f32(parent float x factor), glyphs and advances":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(_cells(px, CSS_W * 3, EM_PTS, EM_RGB)).to_equal(_want(EM_PTS, EM_RGB))
+
+    it "AC-3: 3x LCD runs keep their quarter phases when the last advance absorbs the run width":
+        val long = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LONG, 200, 110, 3, "cpu_simd")
+        expect(long.len()).to_equal((200 * 3 * 110 * 3) as i64)
+        expect(_cells(long, 200 * 3, LONG_PTS, LONG_RGB)).to_equal(_want(LONG_PTS, LONG_RGB))
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(_cells(px, CSS_W * 3, LAST_PTS, LAST_RGB)).to_equal(_want(LAST_PTS, LAST_RGB))
+
+    it "AC-4: at 4x the same runs match":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_cells(px, CSS_W * 4, K4_PTS, K4_RGB)).to_equal(_want(K4_PTS, K4_RGB))

@@ -1,0 +1,488 @@
+# ============================================================================
+# common/structural/identity/stable_handle_v1.spl — Stable handle contract v1
+#
+# Reference: adaptive_storage_stable_pointers_2026-12-03.md (§2, §3, §10
+# PTR-LIFE-01 / PTR-API-01).
+#
+# Companion to the frozen entity_id.spl wire contract (entity_id.spl is never
+# edited in place). Provides pure value types and free functions for:
+#   1. StableHandleV1        — owner/incarnation/slot/generation identity that
+#                              deliberately omits representation_epoch so handle
+#                              equality and 64-bit hash stay invariant across
+#                              physical backing switches.
+#   2. OwnerVersionTripletV1 — explicit 3-version separation between
+#                              owner_incarnation (pool reset), slot_generation
+#                              (slot reuse), and representation_epoch (physical
+#                              conversion/rehash).
+#   3. SnapshotLeaseV1       — leased snapshot access scope.
+#   4. ScopedPhysicalPinV1   — FFI/GPU/DMA physical projection pin that blocks
+#                              incompatible relocation while active.
+#
+# Pure value structs & free functions only — no OS/IO imports, no inheritance,
+# no `any`/`nil` types.
+# ============================================================================
+
+val STABLE_HANDLE_CONTRACT_V1: i64 = 1
+
+# Exact unsigned upper bounds for version axes (prevent wraparound to 0).
+val STABLE_U32_MAX: u32 = 4294967295
+val STABLE_U64_MAX: u64 = (-1) as u64
+
+# FNV-1a 64-bit parameters (0xcbf29ce484222325 as signed i64, 0x100000001b3).
+val _STABLE_FNV1A_OFFSET_BASIS: i64 = -3750763034362895579
+val _STABLE_FNV1A_PRIME: i64 = 1099511628211
+
+# ----------------------------------------------------------------------------
+# Unsigned comparison & saturating-increment helpers
+#
+# Mirrors placement_contracts.spl `place_u64_lt`: works identically whether
+# the runtime carries u64/u32 in signed i64 bit patterns (interpreter) or
+# native unsigned registers (LLVM/Cranelift), without sign-bit inversion or
+# signed overflow at 2^31 / 2^63 / MAX.
+# ----------------------------------------------------------------------------
+
+fn _u32_to_nonneg_i64(v: u32) -> i64:
+    (v as i64) & 0xFFFFFFFF
+
+fn _u32_gt(a: u32, b: u32) -> bool:
+    _u32_to_nonneg_i64(a) > _u32_to_nonneg_i64(b)
+
+fn _u32_saturating_inc(v: u32) -> u32:
+    val n = _u32_to_nonneg_i64(v)
+    if n >= 4294967295:
+        return STABLE_U32_MAX
+    (n + 1) as u32
+
+fn _u64_lt(a: u64, b: u64) -> bool:
+    val ai = a as i64
+    val bi = b as i64
+    if (ai < 0) != (bi < 0):
+        return bi < 0
+    ai < bi
+
+fn _u64_gt(a: u64, b: u64) -> bool:
+    _u64_lt(b, a)
+
+fn _u64_saturating_inc(v: u64) -> u64:
+    val vi = v as i64
+    if vi == -1:
+        return STABLE_U64_MAX
+    if vi == 9223372036854775807:
+        # 0x7FFFFFFFFFFFFFFF + 1 == 0x8000000000000000 without signed overflow
+        return (-9223372036854775807 - 1) as u64
+    (vi + 1) as u64
+
+# ----------------------------------------------------------------------------
+# Status enum — distinct rejection codes for every lifetime/authority failure
+# ----------------------------------------------------------------------------
+
+enum StableHandleStatusV1:
+    """Validation and transition status for stable handles, leases, and pins."""
+    Valid
+    OutOfRange
+    WrongOwner
+    RetiredOwner
+    SlotFree
+    StaleGeneration
+    GenerationExhausted
+    ExpiredLease
+    PinnedBlocked
+
+# ----------------------------------------------------------------------------
+# Core pure value records
+# ----------------------------------------------------------------------------
+
+struct StableHandleV1:
+    """Owner- and incarnation-qualified logical slot handle.
+
+    Intentionally omits `representation_epoch` so that handle equality and
+    64-bit hash values remain invariant across physical backing switches and
+    rehashes (§3, PTR-API-01).
+    """
+    owner_id: u64
+    owner_incarnation: u64
+    slot_index: u32
+    slot_generation: u32
+
+struct OwnerVersionTripletV1:
+    """The three distinct version axes defined in §3:
+      - owner_incarnation:    bumps on pool replacement/reset
+      - slot_generation:      bumps on slot reuse
+      - representation_epoch: bumps on physical backing conversion/rehash
+    """
+    owner_incarnation: u64
+    slot_generation: u32
+    representation_epoch: u32
+
+struct SnapshotLeaseV1:
+    """Bounded reader lease pinned to an owner incarnation and physical epoch."""
+    owner_id: u64
+    owner_incarnation: u64
+    representation_epoch: u32
+    lease_id: u64
+    active: bool
+
+struct ScopedPhysicalPinV1:
+    """Scoped physical projection (FFI, GPU, or DMA) that blocks incompatible
+    backing relocation until explicitly released."""
+    owner_id: u64
+    representation_epoch: u32
+    address_space: text
+    alignment: i64
+    byte_len: i64
+    pin_id: u64
+    active: bool
+
+# ----------------------------------------------------------------------------
+# Constructors
+# ----------------------------------------------------------------------------
+
+fn stable_handle_v1(
+    owner_id: u64,
+    owner_incarnation: u64,
+    slot_index: u32,
+    slot_generation: u32
+) -> StableHandleV1:
+    StableHandleV1(
+        owner_id: owner_id,
+        owner_incarnation: owner_incarnation,
+        slot_index: slot_index,
+        slot_generation: slot_generation
+    )
+
+fn owner_version_triplet_v1(
+    owner_incarnation: u64,
+    slot_generation: u32,
+    representation_epoch: u32
+) -> OwnerVersionTripletV1:
+    OwnerVersionTripletV1(
+        owner_incarnation: owner_incarnation,
+        slot_generation: slot_generation,
+        representation_epoch: representation_epoch
+    )
+
+fn snapshot_lease_v1(
+    owner_id: u64,
+    owner_incarnation: u64,
+    representation_epoch: u32,
+    lease_id: u64,
+    active: bool
+) -> SnapshotLeaseV1:
+    SnapshotLeaseV1(
+        owner_id: owner_id,
+        owner_incarnation: owner_incarnation,
+        representation_epoch: representation_epoch,
+        lease_id: lease_id,
+        active: active
+    )
+
+fn scoped_physical_pin_v1(
+    owner_id: u64,
+    representation_epoch: u32,
+    address_space: text,
+    alignment: i64,
+    byte_len: i64,
+    pin_id: u64,
+    active: bool
+) -> ScopedPhysicalPinV1:
+    ScopedPhysicalPinV1(
+        owner_id: owner_id,
+        representation_epoch: representation_epoch,
+        address_space: address_space,
+        alignment: alignment,
+        byte_len: byte_len,
+        pin_id: pin_id,
+        active: active
+    )
+
+# ----------------------------------------------------------------------------
+# Handle equality and deterministic 64-bit FNV-1a hash (backing-invariant)
+# ----------------------------------------------------------------------------
+
+fn _fnv1a_step_byte(acc: i64, byte_val: i64) -> i64:
+    val mixed = acc xor (byte_val & 0xFF)
+    ((mixed as u64) * (_STABLE_FNV1A_PRIME as u64)) as i64
+
+fn _fnv1a_mix_u32_le(acc: i64, v: i64) -> i64:
+    var h = acc
+    h = _fnv1a_step_byte(h, v & 0xFF)
+    h = _fnv1a_step_byte(h, (v >> 8) & 0xFF)
+    h = _fnv1a_step_byte(h, (v >> 16) & 0xFF)
+    h = _fnv1a_step_byte(h, (v >> 24) & 0xFF)
+    h
+
+fn _fnv1a_mix_u64_le(acc: i64, v: i64) -> i64:
+    var h = acc
+    var i = 0
+    while i < 8:
+        h = _fnv1a_step_byte(h, (v >> (i * 8)) & 0xFF)
+        i = i + 1
+    h
+
+fn stable_handle_equal_v1(a: StableHandleV1, b: StableHandleV1) -> bool:
+    """Structural equality over the 4 logical identity fields only.
+    Invariant across representation_epoch changes."""
+    a.owner_id == b.owner_id
+        and a.owner_incarnation == b.owner_incarnation
+        and a.slot_index == b.slot_index
+        and a.slot_generation == b.slot_generation
+
+fn stable_handle_hash_v1(h: StableHandleV1) -> u64:
+    """Deterministic 64-bit FNV-1a hash over (owner_id, owner_incarnation,
+    slot_index, slot_generation) in little-endian byte order.
+    Independent of physical representation_epoch."""
+    var acc = _STABLE_FNV1A_OFFSET_BASIS
+    acc = _fnv1a_mix_u64_le(acc, h.owner_id as i64)
+    acc = _fnv1a_mix_u64_le(acc, h.owner_incarnation as i64)
+    acc = _fnv1a_mix_u32_le(acc, h.slot_index as i64)
+    acc = _fnv1a_mix_u32_le(acc, h.slot_generation as i64)
+    acc as u64
+
+# ----------------------------------------------------------------------------
+# Three-version separation transitions and predicates
+# ----------------------------------------------------------------------------
+
+fn version_triplet_equal_v1(a: OwnerVersionTripletV1, b: OwnerVersionTripletV1) -> bool:
+    a.owner_incarnation == b.owner_incarnation
+        and a.slot_generation == b.slot_generation
+        and a.representation_epoch == b.representation_epoch
+
+fn version_triplet_can_advance_epoch_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when representation_epoch is strictly below u32::MAX."""
+    _u32_to_nonneg_i64(v.representation_epoch) < 4294967295
+
+fn version_triplet_can_advance_slot_gen_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when slot_generation is strictly below u32::MAX."""
+    _u32_to_nonneg_i64(v.slot_generation) < 4294967295
+
+fn version_triplet_can_advance_incarnation_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when owner_incarnation is strictly below u64::MAX."""
+    (v.owner_incarnation as i64) != -1
+
+fn version_triplet_on_backing_switch_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
+    """Physical conversion or rehash: bumps ONLY representation_epoch
+    (saturates at u32::MAX, never wraps to 0)."""
+    OwnerVersionTripletV1(
+        owner_incarnation: v.owner_incarnation,
+        slot_generation: v.slot_generation,
+        representation_epoch: _u32_saturating_inc(v.representation_epoch)
+    )
+
+fn version_triplet_on_slot_reuse_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
+    """Slot recycle: bumps ONLY slot_generation
+    (saturates at u32::MAX, never wraps to 0)."""
+    OwnerVersionTripletV1(
+        owner_incarnation: v.owner_incarnation,
+        slot_generation: _u32_saturating_inc(v.slot_generation),
+        representation_epoch: v.representation_epoch
+    )
+
+fn version_triplet_on_owner_reset_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
+    """Pool replacement/reset: bumps owner_incarnation
+    (saturates at u64::MAX, never wraps to 0)."""
+    OwnerVersionTripletV1(
+        owner_incarnation: _u64_saturating_inc(v.owner_incarnation),
+        slot_generation: v.slot_generation,
+        representation_epoch: v.representation_epoch
+    )
+
+fn is_pure_representation_switch_v1(
+    before: OwnerVersionTripletV1,
+    after: OwnerVersionTripletV1
+) -> bool:
+    """True when only representation_epoch strictly advanced (live logical
+    handles retain their identity; returns false on saturation)."""
+    after.owner_incarnation == before.owner_incarnation
+        and after.slot_generation == before.slot_generation
+        and _u32_gt(after.representation_epoch, before.representation_epoch)
+
+fn is_slot_reuse_transition_v1(
+    before: OwnerVersionTripletV1,
+    after: OwnerVersionTripletV1
+) -> bool:
+    """True when only slot_generation strictly advanced (old slot handle must
+    fail even if backing stayed identical; returns false on saturation)."""
+    after.owner_incarnation == before.owner_incarnation
+        and _u32_gt(after.slot_generation, before.slot_generation)
+        and after.representation_epoch == before.representation_epoch
+
+fn is_owner_reset_transition_v1(
+    before: OwnerVersionTripletV1,
+    after: OwnerVersionTripletV1
+) -> bool:
+    """True when owner_incarnation strictly advanced using unsigned 64-bit
+    order (all prior handles retired; returns false on saturation)."""
+    _u64_gt(after.owner_incarnation, before.owner_incarnation)
+
+fn handle_survives_version_transition_v1(
+    before: OwnerVersionTripletV1,
+    after: OwnerVersionTripletV1
+) -> bool:
+    """A live handle survives a physical representation switch, but NEVER
+    survives slot reuse or owner incarnation reset."""
+    before.owner_incarnation == after.owner_incarnation
+        and before.slot_generation == after.slot_generation
+
+# ----------------------------------------------------------------------------
+# Snapshot lease helpers
+# ----------------------------------------------------------------------------
+
+fn snapshot_lease_release_v1(lease: SnapshotLeaseV1) -> SnapshotLeaseV1:
+    """Return a released (inactive) copy of the snapshot lease."""
+    SnapshotLeaseV1(
+        owner_id: lease.owner_id,
+        owner_incarnation: lease.owner_incarnation,
+        representation_epoch: lease.representation_epoch,
+        lease_id: lease.lease_id,
+        active: false
+    )
+
+fn snapshot_lease_validate_v1(
+    lease: SnapshotLeaseV1,
+    expected_owner_id: u64,
+    expected_incarnation: u64,
+    expected_epoch: u32
+) -> StableHandleStatusV1:
+    """Check whether a snapshot lease is still valid for the given owner,
+    incarnation, and representation epoch."""
+    if lease.owner_id != expected_owner_id:
+        return StableHandleStatusV1.WrongOwner
+    if lease.owner_incarnation != expected_incarnation:
+        return StableHandleStatusV1.RetiredOwner
+    if not lease.active:
+        return StableHandleStatusV1.ExpiredLease
+    if lease.representation_epoch != expected_epoch:
+        return StableHandleStatusV1.ExpiredLease
+    StableHandleStatusV1.Valid
+
+fn snapshot_lease_allows_handle_v1(
+    lease: SnapshotLeaseV1,
+    handle: StableHandleV1
+) -> StableHandleStatusV1:
+    """Check whether a handle may be dereferenced under the given snapshot lease."""
+    if handle.owner_id != lease.owner_id:
+        return StableHandleStatusV1.WrongOwner
+    if handle.owner_incarnation != lease.owner_incarnation:
+        return StableHandleStatusV1.RetiredOwner
+    if not lease.active:
+        return StableHandleStatusV1.ExpiredLease
+    StableHandleStatusV1.Valid
+
+# ----------------------------------------------------------------------------
+# Scoped physical pin helpers
+# ----------------------------------------------------------------------------
+
+fn physical_pin_blocks_relocation_v1(pin: ScopedPhysicalPinV1) -> bool:
+    """An active physical projection pin (FFI/GPU/DMA) blocks incompatible
+    backing relocation until released."""
+    pin.active
+
+fn physical_pin_release_v1(pin: ScopedPhysicalPinV1) -> ScopedPhysicalPinV1:
+    """Return a released (inactive) copy of the physical pin."""
+    ScopedPhysicalPinV1(
+        owner_id: pin.owner_id,
+        representation_epoch: pin.representation_epoch,
+        address_space: pin.address_space,
+        alignment: pin.alignment,
+        byte_len: pin.byte_len,
+        pin_id: pin.pin_id,
+        active: false
+    )
+
+fn physical_pin_check_relocation_v1(
+    pin: ScopedPhysicalPinV1,
+    target_owner_id: u64
+) -> StableHandleStatusV1:
+    """Verify whether relocation is permitted given the pin state."""
+    if pin.owner_id != target_owner_id:
+        return StableHandleStatusV1.WrongOwner
+    if pin.active:
+        return StableHandleStatusV1.PinnedBlocked
+    StableHandleStatusV1.Valid
+
+# ----------------------------------------------------------------------------
+# Pure handle validator and status helpers
+# ----------------------------------------------------------------------------
+
+fn stable_handle_validate_v1(
+    h: StableHandleV1,
+    expected_owner_id: u64,
+    expected_incarnation: u64,
+    slot_capacity: u32,
+    slot_live: bool,
+    stored_generation: u32,
+    slot_retired: bool
+) -> StableHandleStatusV1:
+    """Pure validation predicate distinguishing wrong owner, retired owner,
+    out-of-range index, generation exhaustion (including stored_generation == 0),
+    free slot, and stale generation (including h.slot_generation == 0)."""
+    if h.owner_id != expected_owner_id:
+        return StableHandleStatusV1.WrongOwner
+    if h.owner_incarnation != expected_incarnation:
+        return StableHandleStatusV1.RetiredOwner
+    val idx_u = _u32_to_nonneg_i64(h.slot_index)
+    val cap_u = _u32_to_nonneg_i64(slot_capacity)
+    if (h.slot_index as i64) < 0 or idx_u >= cap_u:
+        return StableHandleStatusV1.OutOfRange
+    val h_gen = _u32_to_nonneg_i64(h.slot_generation)
+    val s_gen = _u32_to_nonneg_i64(stored_generation)
+    if s_gen == 0:
+        return StableHandleStatusV1.GenerationExhausted
+    if slot_retired:
+        if h_gen < s_gen:
+            return StableHandleStatusV1.StaleGeneration
+        return StableHandleStatusV1.GenerationExhausted
+    if h_gen == 0:
+        return StableHandleStatusV1.StaleGeneration
+    if not slot_live:
+        if h_gen != s_gen:
+            return StableHandleStatusV1.StaleGeneration
+        return StableHandleStatusV1.SlotFree
+    if h_gen != s_gen:
+        return StableHandleStatusV1.StaleGeneration
+    StableHandleStatusV1.Valid
+
+fn stable_handle_is_valid_v1(status: StableHandleStatusV1) -> bool:
+    match status:
+        case StableHandleStatusV1.Valid:
+            true
+        case _:
+            false
+
+fn stable_handle_status_name_v1(status: StableHandleStatusV1) -> text:
+    match status:
+        case StableHandleStatusV1.Valid:
+            "valid"
+        case StableHandleStatusV1.OutOfRange:
+            "out_of_range"
+        case StableHandleStatusV1.WrongOwner:
+            "wrong_owner"
+        case StableHandleStatusV1.RetiredOwner:
+            "retired_owner"
+        case StableHandleStatusV1.SlotFree:
+            "slot_free"
+        case StableHandleStatusV1.StaleGeneration:
+            "stale_generation"
+        case StableHandleStatusV1.GenerationExhausted:
+            "generation_exhausted"
+        case StableHandleStatusV1.ExpiredLease:
+            "expired_lease"
+        case StableHandleStatusV1.PinnedBlocked:
+            "pinned_blocked"
+
+export STABLE_HANDLE_CONTRACT_V1, STABLE_U32_MAX, STABLE_U64_MAX
+export StableHandleStatusV1
+export StableHandleV1, OwnerVersionTripletV1, SnapshotLeaseV1, ScopedPhysicalPinV1
+export stable_handle_v1, owner_version_triplet_v1, snapshot_lease_v1, scoped_physical_pin_v1
+export stable_handle_equal_v1, stable_handle_hash_v1
+export version_triplet_equal_v1
+export version_triplet_can_advance_epoch_v1, version_triplet_can_advance_slot_gen_v1
+export version_triplet_can_advance_incarnation_v1
+export version_triplet_on_backing_switch_v1, version_triplet_on_slot_reuse_v1
+export version_triplet_on_owner_reset_v1
+export is_pure_representation_switch_v1, is_slot_reuse_transition_v1
+export is_owner_reset_transition_v1, handle_survives_version_transition_v1
+export snapshot_lease_release_v1, snapshot_lease_validate_v1, snapshot_lease_allows_handle_v1
+export physical_pin_blocks_relocation_v1, physical_pin_release_v1
+export physical_pin_check_relocation_v1
+export stable_handle_validate_v1, stable_handle_is_valid_v1, stable_handle_status_name_v1

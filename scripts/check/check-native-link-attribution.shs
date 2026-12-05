@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 LC_ALL=C
 export LC_ALL
 
 fail() { echo "STATUS: FAIL native-link-attribution — $*" >&2; exit 1; }
 hash_file() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
-    else shasum -a 256 "$1" | awk '{print $1}'; fi
+    host_sha256_file "$1" || :
 }
 field() {
     [ "$(grep -c "^$2=" "$1" 2>/dev/null || true)" -eq 1 ] || return 1
@@ -14,9 +15,97 @@ field() {
 }
 eq_field() { actual=$(field "$1" "$2") || fail "missing-$2"; [ "$actual" = "$3" ] || fail "$2-mismatch"; }
 
+run_selftest() {
+    st_dir=$(mktemp -d "${TMPDIR:-/tmp}/native-link-attribution-selftest.XXXXXX")
+    trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
+    st_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    st_self="$st_script_dir/$(basename -- "$0")"
+    st_prod="$st_script_dir/produce-native-link-attribution.shs"
+    [ -f "$st_prod" ] || fail "missing-producer-$st_prod"
+
+    printf 'ELF_FIXTURE' >"$st_dir/bin"
+    printf 'action=test\n' >"$st_dir/action.env"
+    printf 'closure=test\n' >"$st_dir/closure.env"
+    printf 'retained-section\t128\t.text\nretained-section\t32\t.init_array\n' >"$st_dir/link-map.tsv"
+    printf 'removed-section\t64\t.text.dead\n' >"$st_dir/removed.tsv"
+    printf 'symbol\t128\t_start\n' >"$st_dir/symbols.tsv"
+    printf 'dso\t0\tlibc.so.6\n' >"$st_dir/dsos.tsv"
+    printf 'constructor\t8\t__init_fn\n' >"$st_dir/constructors.tsv"
+    printf 'export\t16\tmain\n' >"$st_dir/exports.tsv"
+    cat >"$st_dir/reasons.tsv" <<'EOF'
+retained-section	.text	entry	reachable from _start
+retained-section	.init_array	root	ELF constructor array
+removed-section	.text.dead	gc	unreachable orphan section
+symbol	_start	entry	executable entrypoint
+dso	libc.so.6	runtime	standard C library
+constructor	__init_fn	init	registered in .init_array
+export	main	entry	public main symbol
+EOF
+
+    (cd "$st_dir" && sh "$st_prod" \
+        --output-dir out --binary bin --link-map link-map.tsv \
+        --removed-sections removed.tsv --symbols symbols.tsv \
+        --dsos dsos.tsv --constructors constructors.tsv \
+        --exports exports.tsv --action-receipt action.env \
+        --runtime-closure closure.env --reason-ledger reasons.tsv >/dev/null)
+
+    # 1. Positive verification
+    sh "$st_self" \
+        --receipt "$st_dir/out/receipt.env" --attribution "$st_dir/out/attribution.tsv" \
+        --binary "$st_dir/bin" --link-map "$st_dir/link-map.tsv" \
+        --removed-sections "$st_dir/removed.tsv" --symbols "$st_dir/symbols.tsv" \
+        --dsos "$st_dir/dsos.tsv" --constructors "$st_dir/constructors.tsv" \
+        --exports "$st_dir/exports.tsv" --action-receipt "$st_dir/action.env" \
+        --runtime-closure "$st_dir/closure.env" --reason-ledger "$st_dir/reasons.tsv" >/dev/null
+
+    # 2. Tampered binary must fail
+    printf 'TAMPERED' >"$st_dir/bin_bad"
+    if sh "$st_self" \
+        --receipt "$st_dir/out/receipt.env" --attribution "$st_dir/out/attribution.tsv" \
+        --binary "$st_dir/bin_bad" --link-map "$st_dir/link-map.tsv" \
+        --removed-sections "$st_dir/removed.tsv" --symbols "$st_dir/symbols.tsv" \
+        --dsos "$st_dir/dsos.tsv" --constructors "$st_dir/constructors.tsv" \
+        --exports "$st_dir/exports.tsv" --action-receipt "$st_dir/action.env" \
+        --runtime-closure "$st_dir/closure.env" --reason-ledger "$st_dir/reasons.tsv" >/dev/null 2>&1; then
+        fail selftest-accepted-tampered-binary
+    fi
+
+    # 3. Empty binary_path in receipt must fail
+    sed 's/^binary_path=.*/binary_path=/' "$st_dir/out/receipt.env" >"$st_dir/receipt_empty_path.env"
+    if sh "$st_self" \
+        --receipt "$st_dir/receipt_empty_path.env" --attribution "$st_dir/out/attribution.tsv" \
+        --binary "$st_dir/bin" --link-map "$st_dir/link-map.tsv" \
+        --removed-sections "$st_dir/removed.tsv" --symbols "$st_dir/symbols.tsv" \
+        --dsos "$st_dir/dsos.tsv" --constructors "$st_dir/constructors.tsv" \
+        --exports "$st_dir/exports.tsv" --action-receipt "$st_dir/action.env" \
+        --runtime-closure "$st_dir/closure.env" --reason-ledger "$st_dir/reasons.tsv" >/dev/null 2>&1; then
+        fail selftest-accepted-empty-binary-path
+    fi
+
+    # 4. Duplicate reason identity must fail in producer
+    cp "$st_dir/reasons.tsv" "$st_dir/reasons_dup.tsv"
+    printf 'symbol\t_start\tdup\tduplicate reason\n' >>"$st_dir/reasons_dup.tsv"
+    if (cd "$st_dir" && sh "$st_prod" \
+        --output-dir out_dup --binary bin --link-map link-map.tsv \
+        --removed-sections removed.tsv --symbols symbols.tsv \
+        --dsos dsos.tsv --constructors constructors.tsv \
+        --exports exports.tsv --action-receipt action.env \
+        --runtime-closure closure.env --reason-ledger reasons_dup.tsv >/dev/null 2>&1); then
+        fail selftest-accepted-duplicate-reason
+    fi
+    if [ -d "$st_dir/out_dup" ]; then
+        fail selftest-leaked-failed-output-dir
+    fi
+
+    echo "STATUS: PASS native-link-attribution-selftest (4/4)"
+    exit 0
+}
+
+SELFTEST=0
 RECEIPT= ATTRIBUTION= BINARY= LINK_MAP= REMOVED= SYMBOLS= DSOS= CONSTRUCTORS= EXPORTS= ACTION_RECEIPT= RUNTIME_CLOSURE= REASONS=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --selftest) SELFTEST=1; shift 1;;
         --receipt) RECEIPT=$2; shift 2;; --attribution) ATTRIBUTION=$2; shift 2;;
         --binary) BINARY=$2; shift 2;; --link-map) LINK_MAP=$2; shift 2;;
         --removed-sections) REMOVED=$2; shift 2;; --symbols) SYMBOLS=$2; shift 2;;
@@ -26,11 +115,17 @@ while [ "$#" -gt 0 ]; do
         *) fail "unknown-argument-$1";;
     esac
 done
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+fi
+
 for input in "$RECEIPT" "$ATTRIBUTION" "$BINARY" "$LINK_MAP" "$REMOVED" "$SYMBOLS" "$DSOS" "$CONSTRUCTORS" "$EXPORTS" "$ACTION_RECEIPT" "$RUNTIME_CLOSURE" "$REASONS"; do
     [ -f "$input" ] && [ ! -L "$input" ] || fail missing-or-symlinked-input
 done
 [ "$(wc -l <"$RECEIPT" | tr -d ' ')" -eq 18 ] || fail receipt-field-count
 eq_field "$RECEIPT" schema simple.native-link-attribution/v1
+binary_path_val=$(field "$RECEIPT" binary_path) || fail missing-binary_path
+[ -n "$binary_path_val" ] || fail empty-binary_path
 eq_field "$RECEIPT" binary_sha256 "$(hash_file "$BINARY")"
 eq_field "$RECEIPT" binary_bytes "$(wc -c <"$BINARY" | tr -d ' ')"
 eq_field "$RECEIPT" action_receipt_sha256 "$(hash_file "$ACTION_RECEIPT")"
@@ -48,23 +143,35 @@ eq_field "$RECEIPT" retained_section_bytes "$(awk -F '\t' '$1=="retained-section
 eq_field "$RECEIPT" removed_section_bytes "$(awk -F '\t' '$1=="removed-section" { total += $2 } END { print total+0 }' "$ATTRIBUTION")"
 eq_field "$RECEIPT" final_verdict PASS
 
+work=$(mktemp -d "${TMPDIR:-/tmp}/native-link-attribution-check.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
 awk -F '\t' '
     NF != 5 || $1 !~ /^(retained-section|removed-section|symbol|dso|constructor|export)$/ ||
-        $2 !~ /^(0|[1-9][0-9]*)$/ || $3 == "" || $4 == "" || $5 == "" { exit 2 }
+        $2 !~ /^(0|[1-9][0-9]*)$/ || $3 == "" || $4 == "" || $5 == "" ||
+        $3 ~ /\r/ || $4 ~ /\r/ || $5 ~ /\r/ { exit 2 }
     { key=$1 SUBSEP $3; if (seen[key]++) exit 3; print $0 }
-' "$ATTRIBUTION" >"${TMPDIR:-/tmp}/native-link-attribution-check.$$" || { rm -f "${TMPDIR:-/tmp}/native-link-attribution-check.$$"; fail malformed-or-duplicate-attribution; }
-trap 'rm -f "${TMPDIR:-/tmp}/native-link-attribution-check.$$"' EXIT HUP INT TERM
-LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k3,3 "${TMPDIR:-/tmp}/native-link-attribution-check.$$" | cmp -s - "$ATTRIBUTION" || fail noncanonical-attribution-order
+' "$ATTRIBUTION" >"$work/check.tsv" || fail malformed-or-duplicate-attribution
+LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k3,3 "$work/check.tsv" | cmp -s - "$ATTRIBUTION" || fail noncanonical-attribution-order
 
-expected=$(mktemp "${TMPDIR:-/tmp}/native-link-attribution-expected.XXXXXX")
-trap 'rm -f "${TMPDIR:-/tmp}/native-link-attribution-check.$$" "$expected"' EXIT HUP INT TERM
+expected="$work/expected.tsv"
+: >"$expected"
 for spec in retained-section:"$LINK_MAP" removed-section:"$REMOVED" symbol:"$SYMBOLS" dso:"$DSOS" constructor:"$CONSTRUCTORS" export:"$EXPORTS"; do
     category=${spec%%:*}; path=${spec#*:}
-    awk -F '\t' -v category="$category" 'NF==3 && $1==category { print $1 "\t" $2 "\t" $3 }' "$path" >>"$expected"
+    awk -F '\t' -v category="$category" '
+        NF != 3 || $1 != category || $2 !~ /^(0|[1-9][0-9]*)$/ || $3 == "" || $3 ~ /[\r]/ { exit 2 }
+        { print $1 "\t" $2 "\t" $3 }
+    ' "$path" >>"$expected" || fail "invalid-$category-inventory"
 done
 LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k3,3 "$expected" -o "$expected"
 cut -f1-3 "$ATTRIBUTION" | cmp -s - "$expected" || fail inventory-projection-mismatch
-awk -F '\t' 'NR==FNR { reasons[$1 SUBSEP $2]=$3 "\t" $4; next }
+awk -F '\t' 'NR==FNR {
+        if (NF != 4 || $1 == "" || $2 == "" || $3 == "" || $4 == "" || $1 ~ /\r/ || $2 ~ /\r/ || $3 ~ /\r/ || $4 ~ /\r/) exit 4
+        key=$1 SUBSEP $2
+        if (key in reasons) exit 5
+        reasons[key]=$3 "\t" $4
+        next
+    }
     { key=$1 SUBSEP $3; if (!(key in reasons) || $4 "\t" $5 != reasons[key]) exit 2; used[key]=1 }
     END { for (key in reasons) if (!(key in used)) exit 3 }
 ' "$REASONS" "$ATTRIBUTION" || fail reason-ledger-mismatch

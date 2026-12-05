@@ -1,0 +1,41 @@
+use app.io.execution_intent.{ExecutionIntentV1}
+use app.io.execution_intent_env.{cli_execution_intent_v1}
+use app.io.cli_ops.{_cli_eprint}
+use app.io.strict_jit_witness.{strict_jit_exit_status_v1}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1}
+use compiler.common.driver_core_types.{CompileResult}
+use lazy compiler.driver.driver_api_compile_single.{jit_file}
+use std.io_runtime.{env_get}
+
+# reason: boolean predicate selects the explicit strict command branch
+@allow(primitive_api)
+pub fn cli_backend_jit_required_v1() -> bool:
+    match cli_execution_intent_v1():
+        case ExecutionIntentV1.JitRequired: true
+        case _: false
+
+fn strict_jit_error(message: text) -> i64:
+    _cli_eprint("E-EXECUTION-JIT-REQUIRED: " + message)
+    1
+
+# reason: command arguments and exit code follow the existing CLI boundary
+@allow(primitive_api)
+pub fn cli_strict_jit_run_v1(args: [text], gc_log: bool, gc_off: bool) -> i64:
+    if args.len() != 1 or gc_log or gc_off:
+        return strict_jit_error("expected one source file without program arguments, capture, or GC overrides")
+    if not args[0].ends_with(".spl"):
+        return strict_jit_error("expected a .spl source file")
+    if installed_k1_jit_lane_name_v1() != "cranelift":
+        return strict_jit_error("static Cranelift provider is unavailable")
+    val result = jit_file(args[0], true)
+    match result:
+        case CompileResult.Success(payload):
+            val code = strict_jit_exit_status_v1(payload ?? "")
+            if code == -2:
+                return strict_jit_error("command main must return an exit status from 0 through 255")
+            if code >= 0:
+                if (env_get("SIMPLE_EXECUTION_MODE_RECEIPT") ?? "") == "1":
+                    _cli_eprint("simple_execution_mode_v1 requested=jit actual=jit fallback=false provider=cranelift-foreign-backed witness=finalized-native-entry-returned")
+                return code
+            strict_jit_error("compiler returned without a native entry result")
+        case _: strict_jit_error(result.get_errors().join("; "))

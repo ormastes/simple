@@ -2,7 +2,7 @@
 # Ord must describe the same equality as Eq; this is the ordinary Ord contract.
 
 use std.hash.Hash
-use std.nogc_sync_mut.sffi.ordered_key_cmp.{ordered_key_native_usable}
+use std.nogc_sync_mut.sffi.ordered_key_cmp.{ordered_key_native_cmp, ordered_key_native_usable}
 use std.nogc_sync_mut.src.map.Map
 use std.nogc_sync_mut.src.collections.ordered_map.{OrderedMap, OrderedMapEntry}
 use std.nogc_sync_mut.sffi.collection_capture.{collection_capture_note_size, collection_capture_note_lookup, collection_capture_note_materialization, collection_capture_note_hash_probe}
@@ -28,6 +28,52 @@ fn as_entry_pairs_v1<K, V>(pairs: [(K, V)]) -> [(K, V)]:
 
 fn as_entries_v1<K, V>(entries: [OrderedMapEntry<K, V>]) -> [OrderedMapEntry<K, V>]:
     entries
+
+fn adaptive_sort_entries_v1<K, V>(entries: [OrderedMapEntry<K, V>]) -> [OrderedMapEntry<K, V>] where K: Ord + Eq:
+    val n = entries.len()
+    if n <= 1:
+        return entries
+    if n <= 24:
+        var small = entries
+        var i = 1
+        while i < n:
+            val cur = small[i]
+            var j = i - 1
+            while j >= 0 and ordered_key_native_cmp(small[j].key, cur.key) > 0:
+                small[j + 1] = small[j]
+                j = j - 1
+            small[j + 1] = cur
+            i = i + 1
+        return small
+    val mid = n / 2
+    var left_part: [OrderedMapEntry<K, V>] = []
+    var right_part: [OrderedMapEntry<K, V>] = []
+    var idx = 0
+    while idx < mid:
+        left_part.push(entries[idx])
+        idx = idx + 1
+    while idx < n:
+        right_part.push(entries[idx])
+        idx = idx + 1
+    val left = adaptive_sort_entries_v1(left_part)
+    val right = adaptive_sort_entries_v1(right_part)
+    var out: [OrderedMapEntry<K, V>] = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if ordered_key_native_cmp(left[li].key, right[ri].key) <= 0:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
 
 struct AdaptiveMap<K, V> where K: Hash + Eq + Ord:
     profile: AdaptiveSetProfile
@@ -248,11 +294,12 @@ struct AdaptiveMap<K, V> where K: Hash + Eq + Ord:
                     keys.push(current.key)
                 return keys
         # Keys with native order retain the same sorted snapshot under every
-        # physical representation.
-        var sorted: OrderedMap<K, bool> = OrderedMap.new()
-        for entry in entries:
-            sorted.put(entry.key, true)
-        sorted.keys()
+        # physical representation without allocating a temporary AVL tree.
+        val sorted = adaptive_sort_entries_v1(entries)
+        var out_keys: [K] = []
+        for entry in sorted:
+            out_keys.push(entry.key)
+        out_keys
 
     fn keys() -> [K]:
         if self.site_id != "":
@@ -279,10 +326,7 @@ struct AdaptiveMap<K, V> where K: Hash + Eq + Ord:
         for entry in entries:
             if not ordered_key_native_usable(entry.key):
                 return entries
-        var sorted: OrderedMap<K, V> = OrderedMap.new()
-        for entry in entries:
-            sorted.put(entry.key, entry.value)
-        sorted.entries()
+        adaptive_sort_entries_v1(entries)
 
     fn frozen_lookup() -> AdaptiveMapFrozenLookup<K, V>:
         """Read-only snapshot for shared readers; it never promotes or migrates (COL-09).

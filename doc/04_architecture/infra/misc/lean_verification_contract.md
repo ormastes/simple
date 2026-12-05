@@ -166,3 +166,11 @@ Runtime and verification concerns are independent:
 - **Lake:** Must match Lean version compatibility
 - **Mathlib:** Optional dependency, version pinned in `lakefile.lean`
 - Environment failures (missing Lean, wrong version) are reported distinctly from proof failures
+
+## 8. Host-Access Formal Obligations
+
+- Normative specification: [Simple host access through SoSIX and HAL](../../runtime/rt_api/host_access_sosix_hal.md) §7
+- Pure policy decision & narrowing proofs: `src/verification/host_access/src/HostAccessPolicy.lean`
+- Finite-state startup/handoff/prefetch model: `src/verification/host_access/tla/StartupHostAccess.tla` (`StartupHostAccess.cfg`)
+- Shared evaluator golden vectors: `src/verification/host_access/golden/host_access_golden_vectors.sdn`
+

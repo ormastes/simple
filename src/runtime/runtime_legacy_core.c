@@ -133,6 +133,51 @@ int64_t rt_mprotect(int64_t addr, int64_t length, int64_t prot) {
 #endif
 }
 
+int64_t rt_madvise_raw(int64_t addr, int64_t length, int64_t advice) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32) || defined(__simpleos__)
+    (void)advice;
+    return -1; /* No equivalent on Windows/SimpleOS; never fabricate success. */
+#else
+    return (int64_t)madvise((void*)(uintptr_t)addr, (size_t)length, (int)advice);
+#endif
+}
+
+int64_t rt_msync_flags(int64_t addr, int64_t length, int64_t flags) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    (void)flags;
+    return FlushViewOfFile((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    (void)flags;
+    return -1;
+#else
+    return (int64_t)msync((void*)(uintptr_t)addr, (size_t)length, (int)flags);
+#endif
+}
+
+int64_t rt_mlock(int64_t addr, int64_t length) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    return VirtualLock((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    return -1;
+#else
+    return (int64_t)mlock((void*)(uintptr_t)addr, (size_t)length);
+#endif
+}
+
+int64_t rt_munlock(int64_t addr, int64_t length) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    return VirtualUnlock((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    return -1;
+#else
+    return (int64_t)munlock((void*)(uintptr_t)addr, (size_t)length);
+#endif
+}
+
 int64_t spl_thread_cpu_count(void) {
     return rt_thread_available_parallelism();
 }
@@ -850,7 +895,9 @@ bool rt_is_dir(const char* path) {
 #if defined(_WIN32)
 #include "platform/runtime_win_remove_tree.h"
 static bool core_dir_remove_all_impl(const char* path) {
-    return rt_win_remove_tree_utf8(path, true, true);
+    /* files_ok=false: a regular-file ROOT is refused (Rust seed parity);
+       files inside a removed tree are still deleted. */
+    return rt_win_remove_tree_utf8(path, true, false);
 }
 #else
 static bool core_dir_remove_all_impl(const char* path) {
@@ -881,6 +928,17 @@ static bool core_dir_remove_all_impl(const char* path) {
 bool rt_dir_remove_all(const uint8_t* path_ptr, uint64_t path_len) {
     char path[4096];
     if (!legacy_copy_text_path(path, sizeof(path), path_ptr, path_len)) return false;
+#if !defined(_WIN32)
+    /* Refuse a regular-file (or other non-directory) ROOT, matching the Rust
+     * seed (directory.rs: std::fs::remove_dir_all fails on a file). The
+     * recursive worker still unlinks files INSIDE the tree. Unchanged: an
+     * absent root reports removed (ENOENT), and a root symlink is unlinked
+     * without following it. Windows enforces the same via files_ok=false. */
+    struct stat root_metadata;
+    if (lstat(path, &root_metadata) == 0 && !S_ISDIR(root_metadata.st_mode) &&
+            !S_ISLNK(root_metadata.st_mode))
+        return false;
+#endif
     return core_dir_remove_all_impl(path);
 }
 

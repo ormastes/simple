@@ -1,0 +1,54 @@
+"""Cold CUDA allocation observation for an explicitly admitted deployment."""
+
+use std.nogc_sync_mut.cuda.device_snapshot_v1.{CudaProcessingDeviceSnapshotV1}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, rt_ptr_read_i64, rt_ptr_write_u8}
+
+@unsafe(reason: "the owner provides the exact writable CUDA probe packet", capabilities: [ffi, raw_ptr])
+extern fn rt_cuda_processing_buffer_probe_begin_v1(ordinal: i64, bytes: i64, packet: i64, size: i64) -> i64
+
+@unsafe(reason: "the exclusive owner retries its own retained CUDA probe packet", capabilities: [ffi, raw_ptr])
+extern fn rt_cuda_processing_buffer_probe_drain_v1(packet: i64, size: i64) -> i64
+
+pub class CudaProcessingBufferProbeV1:
+    # @allow(primitive_api): opaque native cleanup token held for the CUDA worker's retry ABI
+    cleanup_packet: i64
+    # @allow(primitive_api): exact byte count acknowledged by the admitted CUDA probe ABI
+    verified_bytes: u64
+    # @allow(primitive_api): native CUDA probe status retained for the owner's diagnostic
+    status: i64
+
+    # @allow(primitive_api): probe owner predicate on the retained native token
+    fn has_pending_cleanup() -> bool:
+        self.cleanup_packet != 0
+
+    @unsafe(reason: "caller exclusively owns this probe and retries on the creating host thread", capabilities: [ffi, raw_ptr])
+    # @allow(primitive_api): reports whether native cleanup released the token so the owner can retry
+    me drain() -> bool:
+        if self.cleanup_packet == 0: return true
+        val status = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_cuda_processing_buffer_probe_drain_v1(self.cleanup_packet, 24)
+        if status != 0: return false
+        raw_free(self.cleanup_packet, 24)
+        self.cleanup_packet = 0
+        true
+
+@unsafe(reason: "caller has admitted this bounded device probe, holds the sole cleanup owner and can retry on the same host thread", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api): native CUDA visible-device ordinal and exact requested allocation bytes
+pub fn cuda_processing_buffer_probe_v1(ordinal: u32, device: CudaProcessingDeviceSnapshotV1,
+    required_bytes: u64) -> CudaProcessingBufferProbeV1:
+    if device.uuid.len() != 16 or device.identity <= 0 or ordinal >= device.visible_devices or
+       required_bytes == 0u64 or required_bytes > 1073741824u64 or required_bytes > device.total_memory_bytes:
+        return CudaProcessingBufferProbeV1(cleanup_packet: 0, verified_bytes: 0u64, status: -1)
+    val packet = raw_alloc(24)
+    if packet == 0:
+        return CudaProcessingBufferProbeV1(cleanup_packet: 0, verified_bytes: 0u64, status: -1)
+    for index in 0..16:
+        rt_ptr_write_u8(packet, index, device.uuid[index] as i64)
+    raw_write_i64(packet, 16, 0)
+    val status = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_cuda_processing_buffer_probe_begin_v1(ordinal as i64, required_bytes as i64, packet, 24)
+    if rt_ptr_read_i64(packet, 16) != 0:
+        return CudaProcessingBufferProbeV1(cleanup_packet: packet, verified_bytes: 0u64, status: status)
+    raw_free(packet, 24)
+    val verified = if status == 0: required_bytes else: 0u64
+    CudaProcessingBufferProbeV1(cleanup_packet: 0, verified_bytes: verified, status: status)

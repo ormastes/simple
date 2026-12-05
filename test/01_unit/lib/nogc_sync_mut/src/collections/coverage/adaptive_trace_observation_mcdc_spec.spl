@@ -1,0 +1,178 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_trace_observation.spl 95%
+"""
+## Purpose and audience
+adaptive_trace_observation turns one adaptive-container observation into trace
+data records and folds drained records back into a workload prior. Readers are
+trace-provider and collection authors who need the exact record set per binding
+and the exact fold rules, including the cases where nothing is emitted.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_trace_observation_mcdc_spec.spl
+## Compatibility and limitations
+Observations are built as plain values, never from a live container, so the spec
+does not depend on the collection-capture externs of the interpreter seed.
+## Verification guidance and troubleshooting
+A RED record-count scenario means a zero site id stopped suppressing its record;
+a RED fold scenario means the ordered-epoch rule or the missing-record rule moved.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive trace observation
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetObservation, AdaptiveSetProfile
+}
+use std.nogc_sync_mut.src.collections.adaptive_trace_observation.*
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_observation_sink_v1.DataObservationSinkV1
+
+class BufferSink:
+    records: [DataObservationV1]
+    on: bool
+    admit: bool
+
+impl DataObservationSinkV1 for BufferSink:
+    me record(observation: DataObservationV1) -> bool:
+        if not self.admit:
+            return false
+        self.records.push(observation)
+        true
+    fn enabled() -> bool:
+        self.on
+
+fn profile() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn binding(lookup: u32, size: u32, transition: u32) -> AdaptiveTraceBindingV1:
+    AdaptiveTraceBindingV1(generation: 7, module_instance: 3, schema_index: 1,
+        lookup_site_id: lookup, size_site_id: size, transition_site_id: transition)
+
+fn observed(algorithm: AdaptiveSetAlgorithm, lookups: i64, misses: i64, peak: i64) -> AdaptiveSetObservation:
+    AdaptiveSetObservation(site_id: "ast://trace#1", target_profile_id: "t", size: peak, peak_size: peak,
+        lookups: lookups, hits: lookups - misses, misses: misses, algorithm: algorithm)
+
+fn record_at(site: u32, count: DataMetricV1, aux: DataMetricV1) -> DataObservationV1:
+    DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+        site_id: site, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup,
+        count: count, aux: aux, representation_epoch: 1)
+
+fn measured(value: i64) -> DataMetricV1:
+    data_metric_measured_v1(value as u64)
+
+describe "Adaptive trace observation":
+    it "maps each representation to its own epoch":
+        # @req REQ-PSC-003
+        step("Ask for the epoch of linear, hash and ordered storage")
+        val linear = adaptive_trace_epoch_v1(AdaptiveSetAlgorithm.Linear)
+        val hash = adaptive_trace_epoch_v1(AdaptiveSetAlgorithm.Hash)
+        val ordered = adaptive_trace_epoch_v1(AdaptiveSetAlgorithm.Ordered)
+        # @capture(exec): they are the documented 1, 2, 3
+        step("Verify they are the documented 1, 2, 3")
+        expect(linear).to_equal(1)  # oracle: epoch table, linear first
+        expect(hash).to_equal(2)  # oracle: epoch table, hash second
+        expect(ordered).to_equal(3)  # oracle: epoch table, ordered third
+
+    it "emits one record per non-zero site id and none for zero ids":
+        # @req REQ-PSC-003
+        step("Build records for a full binding, then each binding with one site id zeroed")
+        val seen = observed(AdaptiveSetAlgorithm.Hash, 10, 4, 6)
+        val all = adaptive_trace_records_v1(seen, binding(21, 22, 23))
+        val no_lookup = adaptive_trace_records_v1(seen, binding(0, 22, 23))
+        val no_size = adaptive_trace_records_v1(seen, binding(21, 0, 23))
+        val no_transition = adaptive_trace_records_v1(seen, binding(21, 22, 0))
+        val none = adaptive_trace_records_v1(seen, binding(0, 0, 0))
+        # @capture(exec): the record counts and the lookup record payload
+        step("Verify the record counts and the lookup record payload")
+        expect(all.len()).to_equal(3)  # oracle: lookup, size and transition each present
+        expect(no_lookup.len()).to_equal(2)  # oracle: the lookup record is dropped
+        expect(no_size.len()).to_equal(2)  # oracle: the size record is dropped
+        expect(no_transition.len()).to_equal(2)  # oracle: the transition record is dropped
+        expect(none.len()).to_equal(0)  # oracle: every site id is zero
+        expect(all[0].representation_epoch).to_equal(2)  # oracle: hash epoch
+
+    it "publishes through an enabled sink and counts only admitted records":
+        # @req REQ-PSC-003
+        step("Publish three records to an admitting sink, a refusing sink and a disabled sink")
+        val seen = observed(AdaptiveSetAlgorithm.Linear, 3, 1, 2)
+        val open = BufferSink(records: [], on: true, admit: true)
+        val refusing = BufferSink(records: [], on: true, admit: false)
+        val closed = BufferSink(records: [], on: false, admit: true)
+        val admitted = adaptive_trace_publish_v1(seen, binding(21, 22, 23), open)
+        val refused = adaptive_trace_publish_v1(seen, binding(21, 22, 23), refusing)
+        val skipped = adaptive_trace_publish_v1(seen, binding(21, 22, 23), closed)
+        # @capture(exec): admission counts and that a disabled sink was never touched
+        step("Verify admission counts and that a disabled sink was never touched")
+        expect(admitted).to_equal(3)  # oracle: three non-zero site ids, all admitted
+        expect(open.records.len()).to_equal(3)
+        expect(refused).to_equal(0)  # oracle: the sink admits nothing
+        expect(skipped).to_equal(0)  # oracle: disabled sink returns early
+        expect(closed.records.len()).to_equal(0)
+
+    it "folds lookup and size records into a prior":
+        # @req REQ-PSC-004
+        step("Publish a hash-epoch observation and fold the drained records")
+        val sink = BufferSink(records: [], on: true, admit: true)
+        adaptive_trace_publish_v1(observed(AdaptiveSetAlgorithm.Hash, 10, 4, 6), binding(21, 22, 23), sink)
+        val prior = adaptive_workload_profile_from_records_v1(sink.records, binding(21, 22, 23), "ast://trace#1", "t", profile()).unwrap()
+        # @capture(exec): counts and that a hash epoch carries no probe or collision evidence
+        step("Verify counts and that a hash epoch carries no probe or collision evidence")
+        expect(prior.lookup_count_p95).to_equal(10)  # oracle: lookup record count
+        expect(prior.miss_count_p95).to_equal(4)  # oracle: lookup record aux
+        expect(prior.hit_count_p95).to_equal(6)  # oracle: lookups minus misses
+        expect(prior.size_p95).to_equal(6)  # oracle: size record count is the peak
+        expect(prior.hash_probe_count_p95).to_equal(-1)  # oracle: -1 means not measured
+
+    it "turns an ordered epoch into probe and collision evidence at the larger of lookups and the promotion count":
+        # @req REQ-PSC-004
+        step("Fold an ordered observation with many lookups and one with few")
+        val many = BufferSink(records: [], on: true, admit: true)
+        adaptive_trace_publish_v1(observed(AdaptiveSetAlgorithm.Ordered, 9, 1, 3), binding(21, 22, 23), many)
+        val few = BufferSink(records: [], on: true, admit: true)
+        adaptive_trace_publish_v1(observed(AdaptiveSetAlgorithm.Ordered, 2, 0, 3), binding(21, 22, 23), few)
+        val high = adaptive_workload_profile_from_records_v1(many.records, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        val low = adaptive_workload_profile_from_records_v1(few.records, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        # @capture(exec): the probe count is max(lookups, promotion count) and collisions equal it
+        step("Verify the probe count is max(lookups, promotion count) and collisions equal it")
+        expect(high.hash_probe_count_p95).to_equal(9)  # oracle: 9 lookups exceed the promotion count 4
+        expect(high.hash_collision_count_p95).to_equal(9)
+        expect(low.hash_probe_count_p95).to_equal(4)  # oracle: 2 lookups are below the promotion count 4
+        expect(low.hash_collision_count_p95).to_equal(4)
+
+    it "returns no prior when neither a lookup nor a size record is present":
+        # @req REQ-PSC-004
+        step("Fold an empty record list and a list holding only an unrelated site")
+        val unrelated = [record_at(99, measured(5), measured(0))]
+        # @capture(exec): both give None
+        step("Verify both give None")
+        expect(adaptive_workload_profile_from_records_v1([], binding(21, 22, 23), "s", "t", profile()).is_none()).to_be(true)
+        expect(adaptive_workload_profile_from_records_v1(unrelated, binding(21, 22, 23), "s", "t", profile()).is_none()).to_be(true)
+
+    it "folds with only a size record or only a lookup record":
+        # @req REQ-PSC-004
+        step("Fold a list with just the size site, then one with just the lookup site")
+        val only_size = [record_at(22, measured(5), measured(0))]
+        val only_lookup = [record_at(21, measured(8), measured(3))]
+        val size_prior = adaptive_workload_profile_from_records_v1(only_size, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        val lookup_prior = adaptive_workload_profile_from_records_v1(only_lookup, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        # @capture(exec): the missing half reads as zero
+        step("Verify the missing half reads as zero")
+        expect(size_prior.size_p95).to_equal(5)  # oracle: size record count
+        expect(size_prior.lookup_count_p95).to_equal(0)  # oracle: no lookup record
+        expect(lookup_prior.lookup_count_p95).to_equal(8)  # oracle: lookup record count
+        expect(lookup_prior.size_p95).to_equal(0)  # oracle: no size record
+
+    it "treats a record with an unmeasured count as absent and an unmeasured aux as zero":
+        # @req REQ-PSC-004
+        step("Fold a lookup record whose count is not measured, then one whose aux is not measured")
+        val bad_count = [record_at(21, data_metric_not_measured_v1(), measured(1)),
+            record_at(22, measured(2), measured(0))]
+        val bad_aux = [record_at(21, measured(6), data_metric_not_measured_v1())]
+        val absent = adaptive_workload_profile_from_records_v1(bad_count, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        val zero_aux = adaptive_workload_profile_from_records_v1(bad_aux, binding(21, 22, 23), "s", "t", profile()).unwrap()
+        # @capture(exec): the unmeasured count yields zero lookups and the unmeasured aux yields zero misses
+        step("Verify the unmeasured count yields zero lookups and the unmeasured aux yields zero misses")
+        expect(absent.lookup_count_p95).to_equal(0)  # oracle: an unmeasured count is reported as not found
+        expect(absent.size_p95).to_equal(2)  # oracle: the size record is still measured
+        expect(zero_aux.lookup_count_p95).to_equal(6)  # oracle: lookup count is measured
+        expect(zero_aux.miss_count_p95).to_equal(0)  # oracle: unmeasured aux falls back to zero

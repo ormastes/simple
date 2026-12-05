@@ -1,0 +1,95 @@
+#![allow(primitive_api)] # SSH callback tunnel planner exposes host strings and port numbers
+# Dedicated OAuth localhost callback SSH tunnel planner.
+# Intentionally separate from app.orchestrator.server_ssh_transport_v1 (which
+# enforces ClearAllForwardings=yes for gateway RPC traffic).
+
+pub struct SshCallbackTunnelPlanV1:
+    ssh_target: text
+    local_port: i64
+    remote_port: i64
+    argv: [text]
+    user_command: text
+
+fn _is_ssh_token_char(b: i64) -> bool:
+    val is_num = b >= 48 and b <= 57
+    val is_upper = b >= 65 and b <= 90
+    val is_lower = b >= 97 and b <= 122
+    val is_punct = b == 45 or b == 46 or b == 95
+    is_num or is_upper or is_lower or is_punct
+
+fn _is_valid_ssh_user(user: text) -> bool:
+    if user.byte_len() < 1 or user.byte_len() > 64:
+        return false
+    if user.starts_with("-") or user.starts_with(".") or user.contains(".."):
+        return false
+    for b in user.bytes():
+        if not _is_ssh_token_char(b):
+            return false
+    true
+
+fn _is_valid_ssh_host(host: text) -> bool:
+    if host.byte_len() < 1 or host.byte_len() > 253:
+        return false
+    if host.starts_with("-") or host.starts_with(".") or host.ends_with("-") or host.ends_with("."):
+        return false
+    if host.contains(".."):
+        return false
+    for b in host.bytes():
+        if not _is_ssh_token_char(b):
+            return false
+    true
+
+pub fn ssh_target_is_safe_v1(ssh_target: text) -> bool:
+    if ssh_target.byte_len() < 1 or ssh_target.byte_len() > 255:
+        return false
+    if ssh_target.starts_with("-"):
+        return false
+    for b in ssh_target.bytes():
+        if b <= 32 or b >= 127:
+            return false
+    val parts = ssh_target.split("@")
+    if parts.len() == 1:
+        return _is_valid_ssh_host(parts[0])
+    if parts.len() == 2:
+        return _is_valid_ssh_user(parts[0]) and _is_valid_ssh_host(parts[1])
+    false
+
+pub fn ssh_callback_port_is_valid_v1(port: i64) -> bool:
+    port >= 1024 and port <= 65535
+
+pub fn ssh_callback_tunnel_plan_v1(
+    ssh_target: text,
+    local_port: i64,
+    remote_port: i64,
+) -> Result<SshCallbackTunnelPlanV1, text>:
+    if not ssh_target_is_safe_v1(ssh_target):
+        return Err("ssh-tunnel-invalid-target")
+    if not ssh_callback_port_is_valid_v1(local_port):
+        return Err("ssh-tunnel-invalid-local-port")
+    if not ssh_callback_port_is_valid_v1(remote_port):
+        return Err("ssh-tunnel-invalid-remote-port")
+
+    val forward_spec = local_port.to_text() + ":127.0.0.1:" + remote_port.to_text()
+    val argv: [text] = [
+        "ssh",
+        "-N",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-L",
+        forward_spec,
+        "--",
+        ssh_target,
+    ]
+    val user_command = "ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L " + forward_spec + " -- " + ssh_target
+    Ok(SshCallbackTunnelPlanV1(
+        ssh_target: ssh_target,
+        local_port: local_port,
+        remote_port: remote_port,
+        argv: argv,
+        user_command: user_command,
+    ))
+
+export SshCallbackTunnelPlanV1
+export ssh_target_is_safe_v1, ssh_callback_port_is_valid_v1, ssh_callback_tunnel_plan_v1

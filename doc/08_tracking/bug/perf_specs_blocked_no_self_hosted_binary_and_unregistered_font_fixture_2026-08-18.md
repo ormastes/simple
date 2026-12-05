@@ -158,3 +158,14 @@ Tip `79445b063c4`, Rust seed sha256 prefix `fb80903917d6d5f5`.
   - `test/01_unit/lib/common/encoding/font_registry_metadata_path_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
   - `test/05_perf/graphics_2d/simple_2d_vector_fonts_perf_spec.spl` (provenance-gated `load_font_bytes`): `cold_p50_ns=50076500 warm_p50_ns=42123300 bitmap_p50_ns=51518900 bitmap_checksum=772523490 warm_hits=651/217 warm_misses=0 warm_rasterizations=0 cache_entries=2 cache_bytes=336 checksum=562346002 checksum_mismatches=0` (`EXIT=1` on remaining interpreter cold/warm `4212330000 < 3755737501`, `651 == 217` tracked separately under `vector_font_perf_spec_masked_reds_2026-11-15.md`, and 4 unset `SIMPLE_2D_BITMAP_BASELINE_*` assertions).
 - `waiting-for:` Deployed pure-Simple `bin/release/<triple>/simple` binary for `multicore_green_fanout_spec.spl` (`expect(stderr).to_equal("")`) and native throughput of `simple_2d_vector_fonts_perf_spec.spl`, plus host-pinned `SIMPLE_2D_BITMAP_BASELINE_NS` / `SIMPLE_2D_BITMAP_BASELINE_CHECKSUM`.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **fix-implemented-verification-pending** (unchanged — seed-blocked on host).
+- Re-verified on Linux aarch64 interim seed `f43f68c218e` (`bin/release/` absent):
+  - `test/01_unit/lib/common/text_layout/font_fixture_registration_spec.spl`: `2 total, 2 passed, 0 failed`.
+  - `test/01_unit/lib/common/encoding/font_registry_metadata_path_spec.spl`: `2 total, 2 passed, 0 failed`.
+  - `test/05_perf/graphics_2d/simple_2d_vector_fonts_perf_spec.spl`: vector-cache assertions pass (`cold_p50_ns=12986450`, `warm_p50_ns=5167211`, `warm_hits=217/217`, `warm_misses=0`, `checksum=562346002`, `checksum_mismatches=0`), failing 4 assertions solely due to unset `SIMPLE_2D_BITMAP_BASELINE_NS` / `SIMPLE_2D_BITMAP_BASELINE_CHECKSUM`.
+  - `test/05_perf/stress/multicore_green_fanout_spec.spl`: `3 total, 1 passed, 2 failed`, both failures solely on `expect(stderr).to_equal("")` caused by the seed's mandatory stderr banner.
+- Still waiting for a deployed pure-Simple `bin/release/<triple>/simple` binary and host-pinned `SIMPLE_2D_BITMAP_BASELINE_*` values.

@@ -202,3 +202,23 @@ native-build worker's RSS blowup (the `native_build_interpreted_worker_rss_blowu
 / `_fixed_2_4gb_floor` family), which is architectural and owned by the
 bootstrap-redesign / seed-retention lanes. Causes 1 and 3 remain non-reproducing
 per this record's own narrowing. Not attempted here.
+
+## 2026-11-29 p3-wd — new evidence: the Rust engine rejects the fixture by design; Cause 2 remains blocked
+
+Windows seed built from this branch (`C:/dev/lanes/p3-wb-target/release/simple.exe`, 68700672 B):
+
+```
+$ SIMPLE_NATIVE_BUILD_RUST=1 simple.exe native-build --source test/fixtures --entry-closure \
+    --entry test/fixtures/native_trailing_default_param/main.spl -o build/tmp/ntdp.exe
+FAILED ... hir: Unsupported feature: call to `cross` omits argument 4 whose default is not a
+call-site constant; a cross-module/native call cannot evaluate it, pass the argument explicitly
+(rc!=0, 2.3s)
+```
+
+So the fast Rust engine (`hir/lower/expr/calls.rs:845,889`) intentionally fail-closes on the
+fixture's `computed: i64 = dep_seven()` cross-module call default (pinned by
+`const_default_callsite_tests.rs` / `imported_default_metadata_tests.rs`). The guard's subject
+(pure-Simple MIR padding) therefore cannot be exercised through the Rust engine, and the
+interpreted pure-Simple driver is still the unbounded-RSS/timeout path (Cause 2, unchanged).
+No in-seed fix: relaxing the Rust rejection would be a behaviour change contradicting its pinned
+tests. Status stays OPEN, owner: pure-Simple driver performance lane.

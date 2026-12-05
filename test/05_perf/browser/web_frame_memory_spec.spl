@@ -1,0 +1,141 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend.spl 10%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_software.spl 5%
+# @tag: perf, web, rendering, engine2d, vulkan, cuda_vulkan, gpu_offload, rss
+"""Simple Web frames keep host memory bounded when the caller releases them.
+
+`simple_web_render_html_to_readback_with_engine2d_backend` hands its caller
+one fresh frame; the frame is the caller's. Under the seed JIT the render
+also left arrays nobody held: at 1920x1080 software grew 6.9 frames per
+frame (the readback checksum's row copies and block slices, the fill
+scratch of every clear and rect, the legacy writeback snapshot) and the
+GPU lanes 2.15 (two font-atlas copies on a face switch, plus the frame).
+
+This spec is a caller that keeps each frame for one more render, re-checks
+it against the software oracle after the next render (a released or shared
+buffer would have changed), and then releases it. The page alternates
+between two documents so a wrongly reused buffer cannot pass as the same
+pixels. Over 30 steady frames per lane it requires, on every frame, 0 px
+against software, `device_readback` on the GPU lanes, the previous frame
+unchanged, and array capacity growth below `MAX_CAPACITY_KB_PER_FRAME`;
+RSS per frame is printed and bounded loosely (skipped under
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`, which never returns freed memory).
+
+The font-atlas copies (about 17 MB per frame on every lane, independent of
+the frame size) are removed by the font-atlas face-switch change
+(branch `work/font-atlas-switch-20261201`); every lane stays above the bound
+until it lands.
+
+The interpreter owns arrays by value and never retained these frames, so
+the spec requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/web_frame_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val PAGE_W: i32 = 1920
+val PAGE_H: i32 = 1080
+val LIST_ROWS: i64 = 20
+val WARM_FRAMES: i64 = 2
+val STEADY_FRAMES: i64 = 30
+# One JIT frame here is 16,200 KB. Under half a frame: any one frame-sized
+# array that survives a frame fails. What stays is per-frame layout and Draw
+# IR work that does not scale with the frame (measured 2.2 MB static, 4.4 MB
+# alternating on vulkan, 6.2 MB on software, the same at 960x540).
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 8100
+# Loose: RSS per frame varies by several MB between runs of one binary.
+val MAX_RSS_KB_PER_FRAME: i64 = 16200
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn page_html(variant: i64) -> text:
+    val head_color = if variant == 0: "#1d4ed8" else: "#b91c1c"
+    var out = "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+        "<h1 style=\"color:" + head_color + "\">Inbox</h1><ul>"
+    var i: i64 = 0
+    while i < LIST_ROWS:
+        val bg = if ((i + variant) % 2) == 0: "#e0e7ff" else: "#ffffff"
+        out = out + "<li style=\"background:" + bg + "\">Row " + i.to_string() +
+            " alpha beta gamma delta " + (i * 37).to_string() + "</li>"
+        i = i + 1
+    out + "</ul></body></html>"
+
+fn render(variant: i64, lane: text) -> [u32]:
+    simple_web_render_html_to_readback_with_engine2d_backend(
+        page_html(variant), PAGE_W, PAGE_H, lane).pixels
+
+describe "Simple Web frames released by their caller":
+    it "keep array capacity and RSS bounded over 30 frames at 1920x1080 on software, vulkan and cuda_vulkan":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        step("Software oracles for both documents")
+        val oracle0 = simple_web_render_html_to_readback_with_engine2d_backend(
+            page_html(0), PAGE_W, PAGE_H, "software")
+        val oracle1 = simple_web_render_html_to_readback_with_engine2d_backend(
+            page_html(1), PAGE_W, PAGE_H, "software")
+        expect(oracle0.pixels.len()).to_equal(PAGE_W.to_i64() * PAGE_H.to_i64())
+        expect(gpu_perf_count_mismatches(oracle0.pixels, oracle1.pixels) > 0).to_equal(true)
+        val frame_kb = (PAGE_W.to_i64() * PAGE_H.to_i64() * 8) / 1024
+        for lane in ["software", "vulkan", "cuda_vulkan"]:
+            if lane != "software" and not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[web-frame-memory] {lane}: not exercised (probe not initialized)"
+            else:
+                step("{lane}: warm frames, then 30 steady frames, each released by its caller")
+                var k: i64 = 0
+                while k < WARM_FRAMES:
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(render(k % 2, lane))
+                    k = k + 1
+                val cap0 = heap_array_capacity_bytes()
+                val rss0 = _rss_kb()
+                val want_source = if lane == "software": "cpu_mirror" else: "device_readback"
+                var mismatches: i64 = 0
+                var kept_changed: i64 = 0
+                var wrong_source: i64 = 0
+                var prev = simple_web_render_html_to_readback_with_engine2d_backend(
+                    page_html(0), PAGE_W, PAGE_H, lane)
+                var prev_variant: i64 = 0
+                var n: i64 = 1
+                while n <= STEADY_FRAMES:
+                    val variant = n % 2
+                    val rb = simple_web_render_html_to_readback_with_engine2d_backend(
+                        page_html(variant), PAGE_W, PAGE_H, lane)
+                    if rb.source != want_source:
+                        wrong_source = wrong_source + 1
+                    mismatches = mismatches + gpu_perf_count_mismatches(
+                        rb.pixels, if variant == 0: oracle0.pixels else: oracle1.pixels)
+                    kept_changed = kept_changed + gpu_perf_count_mismatches(
+                        prev.pixels, if prev_variant == 0: oracle0.pixels else: oracle1.pixels)
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(prev.pixels)
+                    prev = rb
+                    prev_variant = variant
+                    n = n + 1
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(prev.pixels)
+                val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+                val rss_kb = (_rss_kb() - rss0) / STEADY_FRAMES
+                print "[web-frame-memory] {lane} {PAGE_W}x{PAGE_H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} mismatches={mismatches} kept_changed={kept_changed} wrong_source={wrong_source}"
+                expect(wrong_source).to_equal(0)
+                expect(mismatches).to_equal(0)
+                expect(kept_changed).to_equal(0)
+                expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+                if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") != "1":
+                    expect(rss_kb < MAX_RSS_KB_PER_FRAME).to_equal(true)

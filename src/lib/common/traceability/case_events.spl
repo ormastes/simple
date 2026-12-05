@@ -1,3 +1,5 @@
+#![allow(primitive_api)]
+# reason: Attempt observation wire transport uses sequence/count integers and boundary flags matching existing SDN case-event schema.
 # Actual framework events are transport, not trusted qualification receipts.
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -68,6 +70,61 @@ pub struct TraceCaseFacts:
     failure_code: TestFailureCode? = None
     definition_digest: TestDefinitionDigest? = None
     binary_digest: TestBinaryDigest? = None
+    attempt_id: text? = None
+    parameter_digest: text? = None
+    capture_completeness: text? = None
+    module_hits: [text] = []
+
+pub enum TraceCaptureCompletenessV1:
+    Complete
+    Partial
+    NotCollected
+    NoHitWithinCompleteCapture
+    UnsupportedBoundary
+
+pub fn trace_capture_completeness_name(c: TraceCaptureCompletenessV1) -> text:
+    match c:
+        case TraceCaptureCompletenessV1.Complete: "complete"
+        case TraceCaptureCompletenessV1.Partial: "partial"
+        case TraceCaptureCompletenessV1.NotCollected: "not_collected"
+        case TraceCaptureCompletenessV1.NoHitWithinCompleteCapture: "no_hit_within_complete_capture"
+        case TraceCaptureCompletenessV1.UnsupportedBoundary: "unsupported_boundary"
+
+pub fn parse_trace_capture_completeness(name: text) -> TraceCaptureCompletenessV1?:
+    if name == "complete": return Some(TraceCaptureCompletenessV1.Complete)
+    if name == "partial": return Some(TraceCaptureCompletenessV1.Partial)
+    if name == "not_collected": return Some(TraceCaptureCompletenessV1.NotCollected)
+    if name == "no_hit_within_complete_capture": return Some(TraceCaptureCompletenessV1.NoHitWithinCompleteCapture)
+    if name == "unsupported_boundary": return Some(TraceCaptureCompletenessV1.UnsupportedBoundary)
+    None
+
+pub struct TraceTransitionEventV1:
+    step: i64
+    worker_id: text
+    sequence: i64
+    causal_parent: i64
+    action: text
+    module_id: text
+    source_locator: text
+    before_state: text
+    after_state: text
+    state_delta: text
+
+pub struct TraceAttemptObservationBundleV1:
+    run_id: text
+    attempt_id: text
+    attempt_number: i64
+    case_name: text
+    parameter_digest: text
+    revision_id: text
+    backend: text
+    target: text
+    test_outcome: text
+    capture_completeness: TraceCaptureCompletenessV1
+    dropped_events: i64
+    outliving_tasks: i64
+    module_hits: [text]
+    transitions: [TraceTransitionEventV1]
 
 pub struct TraceCaseEvent:
     case_name: text
@@ -104,6 +161,20 @@ pub fn encode_trace_case_event(event: TraceCaseEvent) -> text:
             match facts.binary_digest:
                 case Some(digest): fields["binary_digest"] = SdnValue.String(digest.value)
                 case None: pass
+            match facts.attempt_id:
+                case Some(aid): fields["attempt_id"] = SdnValue.String(aid)
+                case None: pass
+            match facts.parameter_digest:
+                case Some(pd): fields["parameter_digest"] = SdnValue.String(pd)
+                case None: pass
+            match facts.capture_completeness:
+                case Some(cc): fields["capture_completeness"] = SdnValue.String(cc)
+                case None: pass
+            if facts.module_hits.len() > 0:
+                var hit_vals: [SdnValue] = []
+                for h in facts.module_hits:
+                    hit_vals.push(SdnValue.String(h))
+                fields["module_hits"] = SdnValue.Array(hit_vals)
         case None: pass
     sdn_encode_canonical(SdnValue.Dict(fields))
 
@@ -146,7 +217,7 @@ fn event_optional_text(fields: Dict<text, SdnValue>, name: text) -> Result<text?
 # error, an absent key is an absent fact.
 fn decode_event_facts(fields: Dict<text, SdnValue>) -> Result<TraceCaseFacts?, text>:
     for key in fields.keys():
-        if key != "schema" and key != "case_name" and key != "phase" and key != "outcome" and key != "at_micros" and key != "failure" and key != "host" and key != "backend" and key != "failure_code" and key != "definition_digest" and key != "binary_digest":
+        if key != "schema" and key != "case_name" and key != "phase" and key != "outcome" and key != "at_micros" and key != "failure" and key != "host" and key != "backend" and key != "failure_code" and key != "definition_digest" and key != "binary_digest" and key != "attempt_id" and key != "parameter_digest" and key != "capture_completeness" and key != "module_hits":
             return Err("unsupported case-event field: " + key)
     var at: TestEventAtMicros? = None
     if fields.contains_key("at_micros"):
@@ -189,9 +260,23 @@ fn decode_event_facts(fields: Dict<text, SdnValue>) -> Result<TraceCaseFacts?, t
     match binary_raw:
         case Some(text_value): binary_digest = Some(TestBinaryDigest(value: text_value))
         case None: pass
+    val attempt_id = event_optional_text(fields, "attempt_id")?
+    val parameter_digest = event_optional_text(fields, "parameter_digest")?
+    val capture_completeness = event_optional_text(fields, "capture_completeness")?
+    var module_hits: [text] = []
+    if fields.contains_key("module_hits"):
+        match fields["module_hits"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(mod_id):
+                            if mod_id != "" and not module_hits.contains(mod_id):
+                                module_hits.push(mod_id)
+                        case _: return Err("case-event module_hits entries must be text")
+            case _: return Err("case-event field must be an array: module_hits")
     if fields.len() == 4:
         return Ok(None)
-    Ok(Some(TraceCaseFacts(at: at, failure: failure, host: host, backend: backend, failure_code: failure_code, definition_digest: definition_digest, binary_digest: binary_digest)))
+    Ok(Some(TraceCaseFacts(at: at, failure: failure, host: host, backend: backend, failure_code: failure_code, definition_digest: definition_digest, binary_digest: binary_digest, attempt_id: attempt_id, parameter_digest: parameter_digest, capture_completeness: capture_completeness, module_hits: module_hits)))
 
 pub fn decode_trace_case_events(source: text) -> Result<[TraceCaseEvent], text>:
     if source == "" or source.len() > 4194304:
@@ -251,3 +336,81 @@ pub fn trace_case_events_completed(events: [TraceCaseEvent]) -> Result<[TraceCas
     if started.len() == 0 or started.len() != finished.len():
         return Err("case-event stream is empty or interrupted")
     Ok(finished)
+
+pub fn deduplicate_module_hits_v1(hits: [text]) -> [text]:
+    var out: [text] = []
+    for h in hits:
+        if h != "" and not out.contains(h):
+            out.push(h)
+    out
+
+pub fn resolve_attempt_capture_completeness_v1(facts: TraceCaseFacts?, dropped_events: i64, outliving_tasks: i64, unsupported_boundary: bool) -> TraceCaptureCompletenessV1:
+    if unsupported_boundary:
+        return TraceCaptureCompletenessV1.UnsupportedBoundary
+    if dropped_events > 0 or outliving_tasks > 0:
+        return TraceCaptureCompletenessV1.Partial
+    match facts:
+        case None: TraceCaptureCompletenessV1.NotCollected
+        case Some(f):
+            match f.capture_completeness:
+                case Some(cc):
+                    match parse_trace_capture_completeness(cc):
+                        case Some(parsed):
+                            if parsed == TraceCaptureCompletenessV1.Complete and f.module_hits.len() == 0:
+                                return TraceCaptureCompletenessV1.NoHitWithinCompleteCapture
+                            return parsed
+                        case None:
+                            TraceCaptureCompletenessV1.Partial
+                case None:
+                    if f.module_hits.len() > 0:
+                        return TraceCaptureCompletenessV1.Complete
+                    TraceCaptureCompletenessV1.NotCollected
+
+pub fn build_attempt_observation_bundles_v1(
+    events: [TraceCaseEvent],
+    run_id: text,
+    revision_id: text,
+    target: text,
+    transitions: [TraceTransitionEventV1] = [],
+    dropped_events: i64 = 0,
+    outliving_tasks: i64 = 0
+) -> [TraceAttemptObservationBundleV1]:
+    var bundles: [TraceAttemptObservationBundleV1] = []
+    var attempt_seq: i64 = 0
+    for ev in events:
+        if ev.phase != "finished":
+            continue
+        attempt_seq = attempt_seq + 1
+        var aid = "attempt-" + attempt_seq.to_text()
+        var p_digest = ""
+        var backend = "unknown"
+        var hits: [text] = []
+        match ev.facts:
+            case Some(f):
+                if val a = f.attempt_id:
+                    if a != "":
+                        aid = a
+                if val pd = f.parameter_digest:
+                    p_digest = pd
+                if val b = f.backend:
+                    backend = b.value
+                hits = deduplicate_module_hits_v1(f.module_hits)
+            case None: pass
+        val cc = resolve_attempt_capture_completeness_v1(ev.facts, dropped_events, outliving_tasks, false)
+        bundles.push(TraceAttemptObservationBundleV1(
+            run_id: run_id,
+            attempt_id: aid,
+            attempt_number: attempt_seq,
+            case_name: ev.case_name,
+            parameter_digest: p_digest,
+            revision_id: revision_id,
+            backend: backend,
+            target: target,
+            test_outcome: ev.outcome,
+            capture_completeness: cc,
+            dropped_events: dropped_events,
+            outliving_tasks: outliving_tasks,
+            module_hits: hits,
+            transitions: transitions
+        ))
+    bundles

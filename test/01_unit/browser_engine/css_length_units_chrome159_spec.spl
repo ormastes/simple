@@ -1,0 +1,246 @@
+"""
+## Purpose and audience
+Purpose: `text-indent`, `outline-offset` and the logical insets
+(`inset-inline-start`, `inset-block-start`, the `inset` shorthand) resolve
+their units. They were read with `_decl_signed_int_or_zero`, which keeps only
+the first digit run, so `text-indent:2em` indented by 2px, `10%` by 10px and
+`calc(100% - 150px)` by 100px. Follow-up (d) of
+`web_render_negative_css_lengths_parsed_positive_2026-11-29`.
+Audience: style parsing (`simple_web_html_layout_renderer_decl_apply.spl`).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=K`, window
+400x300 CSS px, PNG read back through a canvas. Same font both sides
+('Liberation Sans' 16px, root font-size 20px so `rem` differs from `em`;
+only the text-indent rows paint text). R `#aa0000`, G `#00aa00`,
+B `#0000aa`, W the white page. Device px, k=1 shown (k=4 pinned below).
+
+Page A, text-indent: one 300px-wide 30px band per case, text `HHHH`; the
+probe is the ink x extent in CSS rows band..band+23.
+
+| case | Chrome k=1 | Chrome k=4 |
+|------|-----------|-----------|
+| `text-indent:2em` (32px) | 32..77 | 133..307 |
+| `text-indent:1.5rem` (30px) | 30..75 | 125..299 |
+| `text-indent:10%` on a 200px block in a 300px band (20px: the block's own width) | 20..65 | 85..259 |
+| `text-indent:10.5px` | 11..56 | 47..221 |
+| `text-indent:calc(100% - 150px)` on a 200px block (50px) | 50..95 | 205..379 |
+| `padding-left:40px;text-indent:-0.75em` (28px) | 28..73 | 117..291 |
+
+Page A, outline-offset: two 100x30 G boxes at top 200, `outline:4px solid B`;
+left 50 `outline-offset:-0.5em` (-8px), left 220 `outline-offset:2.5px`.
+Chrome truncates the offset in device px: 2px at k=1, 10px at k=4.
+
+Page B, insets: 40x20 boxes in absolute 200x50 containers at left 50, top
+5 / 65 / 125 / 185; the probe is the colour's bounding box. The `%` rows (box 1,
+and the 10% left of box 2) are pinned by the in-development hand-off spec
+`css_length_percent_insets_chrome159_spec.spl`: a `%` inset needs the
+containing block, which only layout_foundation knows.
+
+| case | Chrome k=1 (x, y) | Chrome k=4 |
+|------|------|------|
+| R `inset-inline-start:2em;inset-block-start:0.5em` | 82..121, 13..32 | 328..487, 52..131 |
+| R `inset-inline-start:10%;inset-block-start:10%` (block % of the 50px height) | 70..109, 70..89 | 280..439, 280..359 |
+| B `inset:0.5em auto auto 10%` | 70..109, 133..152 | 280..439, 532..611 |
+| R `inset-inline-start:-1.5em;inset-block-start:2.5px` | 26..65, 188..207 | 104..263, 750..829 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — text-indent, outline-offset and logical insets resolve em, rem, %, fractional px and calc() (CSS Text 3 text-indent, CSS UI 4 outline-offset, CSS Logical 1 inset-*).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE_A: text = "<!doctype html><html style=\"font-size:20px\"><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans';color:#172033}}.t{{height:30px;width:300px}}.w{{width:200px}}.o{{position:absolute;top:200px;width:100px;height:30px;background:#00aa00;outline:4px solid #0000aa}}</style></head><body><div class=\"t\" style=\"text-indent:2em\">HHHH</div><div class=\"t\" style=\"text-indent:1.5rem\">HHHH</div><div class=\"t\"><div class=\"w\" style=\"text-indent:10%\">HHHH</div></div><div class=\"t\" style=\"text-indent:10.5px\">HHHH</div><div class=\"t\"><div class=\"w\" style=\"text-indent:calc(100% - 150px)\">HHHH</div></div><div class=\"t\" style=\"padding-left:40px;box-sizing:border-box;text-indent:-0.75em\">HHHH</div><div class=\"o\" style=\"left:50px;outline-offset:-0.5em\"></div><div class=\"o\" style=\"left:220px;outline-offset:2.5px\"></div></body></html>"
+
+val PAGE_B: text = "<!doctype html><html style=\"font-size:20px\"><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.c{{position:absolute;width:200px;height:50px}}.d{{position:absolute;width:100px;height:50px}}.a{{position:absolute;width:40px;height:20px}}</style></head><body><div class=\"c\" style=\"left:50px;top:5px\"><div class=\"a\" style=\"inset-inline-start:2em;inset-block-start:0.5em;background:#aa0000\"></div></div><div class=\"c\" style=\"left:50px;top:65px\"><div class=\"a\" style=\"inset-inline-start:10%;inset-block-start:10%;background:#aa0000\"></div></div><div class=\"c\" style=\"left:50px;top:125px\"><div class=\"a\" style=\"inset:0.5em auto auto 10%;background:#0000aa\"></div></div><div class=\"c\" style=\"left:50px;top:185px\"><div class=\"a\" style=\"inset-inline-start:-1.5em;inset-block-start:2.5px;background:#aa0000\"></div></div><div class=\"d\" style=\"left:280px;top:5px\"><div class=\"a\" style=\"left:10%;top:10%;background:#aa0000\"></div></div><div class=\"d\" style=\"left:280px;top:65px\"><div style=\"width:calc(100% - 10px);height:20px;background:#00aa00\"></div></div></body></html>"
+
+var g_a4: [u32] = []
+var g_a1: [u32] = []
+var g_a0: [u32] = []
+var g_b4: [u32] = []
+var g_b1: [u32] = []
+var g_b0: [u32] = []
+
+# k = 0 is the 1x catalog entry (`web_render_page_ppm.spl` at K=1 renders
+# through `simple_web_render_html_to_pixels_with_engine2d_backend`).
+fn _render(page: text, k: i32) -> [u32]:
+    if k == 0:
+        return simple_web_render_html_to_pixels_with_engine2d_backend(page, CSS_W, CSS_H, "cpu_simd")
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+
+fn _pa(k: i32) -> [u32]:
+    if k == 4:
+        if g_a4.len() == 0:
+            g_a4 = _render(PAGE_A, 4)
+        return g_a4
+    if k == 0:
+        if g_a0.len() == 0:
+            g_a0 = _render(PAGE_A, 0)
+        return g_a0
+    if g_a1.len() == 0:
+        g_a1 = _render(PAGE_A, 1)
+    g_a1
+
+fn _pb(k: i32) -> [u32]:
+    if k == 4:
+        if g_b4.len() == 0:
+            g_b4 = _render(PAGE_B, 4)
+        return g_b4
+    if k == 0:
+        if g_b0.len() == 0:
+            g_b0 = _render(PAGE_B, 0)
+        return g_b0
+    if g_b1.len() == 0:
+        g_b1 = _render(PAGE_B, 1)
+    g_b1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xFFFFFFu32: return "W"
+    if v == 0xAA0000u32: return "R"
+    if v == 0x00AA00u32: return "G"
+    if v == 0x0000AAu32: return "B"
+    "?"
+
+fn _scale(k: i32) -> i32:
+    if k == 0: 1 else: k
+
+# Colour runs along CSS row css_y for CSS x x0..x1-1, as device px.
+fn _row(px: [u32], k: i32, css_y: i32, x0: i32, x1: i32) -> text:
+    val s = _scale(k)
+    val w = CSS_W * s
+    val y = css_y * s
+    var x = x0 * s
+    var start = x
+    var cur = _name(px[y * w + x])
+    var out = ""
+    x = x + 1
+    while x < x1 * s:
+        val n = _name(px[y * w + x])
+        if n != cur:
+            out = out + "{cur}:{start}..{x - 1} "
+            cur = n
+            start = x
+        x = x + 1
+    out + "{cur}:{start}..{x - 1}"
+
+# Colour runs down CSS column css_x for CSS y y0..y1-1, as device px.
+fn _col(px: [u32], k: i32, css_x: i32, y0: i32, y1: i32) -> text:
+    val s = _scale(k)
+    val w = CSS_W * s
+    val x = css_x * s
+    var y = y0 * s
+    var start = y
+    var cur = _name(px[y * w + x])
+    var out = ""
+    y = y + 1
+    while y < y1 * s:
+        val n = _name(px[y * w + x])
+        if n != cur:
+            out = out + "{cur}:{start}..{y - 1} "
+            cur = n
+            start = y
+        y = y + 1
+    out + "{cur}:{start}..{y - 1}"
+
+# "first..last" device x of any non-white pixel in band i (CSS rows
+# 30i..30i+23, x 0..299): the ink extent of `HHHH`.
+fn _ink(k: i32, band: i32) -> text:
+    val s = _scale(k)
+    val px = _pa(k)
+    val w = CSS_W * s
+    var first = 1000000
+    var last = -1
+    var y = band * 30 * s
+    while y < (band * 30 + 24) * s:
+        var x = 0
+        while x < 300 * s:
+            if _name(px[y * w + x]) != "W":
+                if x < first:
+                    first = x
+                if x > last:
+                    last = x
+            x = x + 1
+        y = y + 1
+    "{first}..{last}"
+
+# "x0..x1 y0..y1" device bounding box of colour want in CSS rect.
+fn _bbox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val s = _scale(k)
+    val px = _pb(k)
+    val w = CSS_W * s
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * s
+    while y < y1 * s:
+        var x = x0 * s
+        while x < x1 * s:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _inks(k: i32) -> text:
+    "{_ink(k, 0)} {_ink(k, 1)} {_ink(k, 2)} {_ink(k, 3)} {_ink(k, 4)} {_ink(k, 5)}"
+
+# The `em` / fractional-px cases: R box 0, R box 3, and the top of the B
+# `inset` shorthand box (its 10% left is in the hand-off spec).
+fn _insets(k: i32) -> text:
+    val b0 = _bbox(k, 0, 0, 280, 60, "R")
+    val b2 = _bbox(k, 0, 120, 280, 180, "B").split(" ")
+    val b3 = _bbox(k, 0, 180, 280, 250, "R")
+    "{b0} | y {b2[1]} | {b3}"
+
+describe "text-indent resolves em, rem, %, fractional px and calc() (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_pa(4).len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_inks(4)).to_equal("133..307 125..299 85..259 47..221 205..379 117..291")
+    it "AC-2: k=1":
+        expect(_inks(1)).to_equal("32..77 30..75 20..65 11..56 50..95 28..73")
+    it "AC-3: the 1x catalog entry":
+        expect(_inks(0)).to_equal("32..77 30..75 20..65 11..56 50..95 28..73")
+
+describe "outline-offset resolves em and fractional px (Chrome 159)":
+    it "AC-4: k=4":
+        val px = _pa(4)
+        expect(_row(px, 4, 215, 0, 400)).to_equal("W:0..199 G:200..215 B:216..231 G:232..567 B:568..583 G:584..599 W:600..853 B:854..869 W:870..879 G:880..1279 W:1280..1289 B:1290..1305 W:1306..1599")
+        expect(_col(px, 4, 100, 180, 250)).to_equal("W:720..799 G:800..815 B:816..831 G:832..887 B:888..903 G:904..919 W:920..999")
+        expect(_col(px, 4, 270, 180, 250)).to_equal("W:720..773 B:774..789 W:790..799 G:800..919 W:920..929 B:930..945 W:946..999")
+    it "AC-5: k=1 and the 1x catalog entry":
+        val want_row = "W:0..49 G:50..53 B:54..57 G:58..141 B:142..145 G:146..149 W:150..213 B:214..217 W:218..219 G:220..319 W:320..321 B:322..325 W:326..399"
+        val want_col = "W:180..193 B:194..197 W:198..199 G:200..229 W:230..231 B:232..235 W:236..249"
+        expect(_row(_pa(1), 1, 215, 0, 400)).to_equal(want_row)
+        expect(_col(_pa(1), 1, 100, 180, 250)).to_equal("W:180..199 G:200..203 B:204..207 G:208..221 B:222..225 G:226..229 W:230..249")
+        expect(_col(_pa(1), 1, 270, 180, 250)).to_equal(want_col)
+        expect(_row(_pa(0), 0, 215, 0, 400)).to_equal(want_row)
+        expect(_col(_pa(0), 0, 270, 180, 250)).to_equal(want_col)
+
+describe "Logical insets and the inset shorthand resolve em and fractional px (Chrome 159)":
+    it "AC-6: k=4":
+        expect(_pb(4).len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_insets(4)).to_equal("328..487 52..131 | y 532..611 | 104..263 750..829")
+    it "AC-7: k=1":
+        expect(_insets(1)).to_equal("82..121 13..32 | y 133..152 | 26..65 188..207")
+    it "AC-8: the 1x catalog entry":
+        expect(_insets(0)).to_equal("82..121 13..32 | y 133..152 | 26..65 188..207")

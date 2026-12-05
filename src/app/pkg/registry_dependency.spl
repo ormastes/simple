@@ -1,0 +1,129 @@
+# Declarative dependencies decoded only after their parent sidecar is bound to
+# authenticated metadata. No build expressions, source fallback or credentials.
+use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
+use app.pkg.registry_version.{RegistryVersionConstraint, parse_registry_version_constraint}
+use std.common.sdn.value.{SdnValue}
+
+val PACKAGE_REGISTRY_DEPENDENCY_LIMIT = 256
+val PACKAGE_REGISTRY_DEPENDENCY_HOST_LIMIT = 32
+
+pub struct PackageRegistryDependency:
+    registry: text
+    name: text
+    constraint: text
+    parsed_constraint: RegistryVersionConstraint
+    kind: text
+    role: text
+    hosts: [text]
+
+fn _registry_dependency_text(record: SdnValue, field: text, limit: i64) -> Result<text, text>:
+    match record.get(field):
+        case Some(SdnValue.String(value)):
+            if value.byte_len() > 0 and value.byte_len() <= limit:
+                return Ok(value)
+        case _: ()
+    Err("Registry dependency requires bounded nonempty text for '{field}'")
+
+fn _registry_dependency_label(value: text, field: text) -> Result<(), text>:
+    if not registration_component(value, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64):
+        return Err("Registry dependency '{field}' must be a lowercase ASCII identifier")
+    if not "abcdefghijklmnopqrstuvwxyz".contains(value[0:1]):
+        return Err("Registry dependency '{field}' must begin with a letter")
+    Ok(())
+
+fn _registry_dependency_host(value: text) -> Result<(), text>:
+    if value.byte_len() > 128:
+        return Err("Registry dependency host triple exceeds its byte limit")
+    val parts = value.split("-")
+    if parts.len() < 3 or parts.len() > 6:
+        return Err("Registry dependency hosts require explicit canonical host triples")
+    for part in parts:
+        if not registration_component(part, "abcdefghijklmnopqrstuvwxyz0123456789_", 64):
+            return Err("Registry dependency host triple contains an invalid component")
+    Ok(())
+
+pub fn decode_registry_dependency(record: SdnValue) -> Result<PackageRegistryDependency, text>:
+    match record:
+        case SdnValue.Dict(fields):
+            for key in fields.keys():
+                if key != "registry" and key != "name" and key != "constraint" and key != "kind" and key != "role" and key != "hosts":
+                    return Err("Unsupported registry dependency field '{key}'")
+        case _: return Err("Registry dependency declarations must be mappings")
+    val registry = _registry_dependency_text(record, "registry", 128)?
+    val name = _registry_dependency_text(record, "name", 130)?
+    validate_registration_registry_id(registry)?
+    validate_registration_package(name)?
+    val constraint = _registry_dependency_text(record, "constraint", 4096)?
+    val parsed_constraint = parse_registry_version_constraint(constraint)?
+    val kind = _registry_dependency_text(record, "kind", 64)?
+    val role = _registry_dependency_text(record, "role", 64)?
+    _registry_dependency_label(kind, "kind")?
+    _registry_dependency_label(role, "role")?
+    var hosts: [text] = []
+    match record.get("hosts"):
+        case None: ()
+        case Some(SdnValue.Array(entries)):
+            if entries.len() == 0 or entries.len() > PACKAGE_REGISTRY_DEPENDENCY_HOST_LIMIT:
+                return Err("Explicit registry dependency hosts require between 1 and 32 triples")
+            for entry in entries:
+                val host = match entry:
+                    case SdnValue.String(value): value
+                    case _: return Err("Registry dependency hosts must be text triples")
+                _registry_dependency_host(host)?
+                for previous in hosts:
+                    if previous == host:
+                        return Err("Registry dependency host triples must be unique")
+                hosts.push(host)
+        case _: return Err("Registry dependency hosts must be an array")
+    Ok(PackageRegistryDependency(registry: registry, name: name, constraint: constraint,
+        parsed_constraint: parsed_constraint, kind: kind, role: role, hosts: hosts))
+
+pub fn decode_registry_dependencies(record: SdnValue) -> Result<[PackageRegistryDependency], text>:
+    val entries = match record.get("dependencies"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Release sidecar requires an explicit dependencies array")
+    if entries.len() > PACKAGE_REGISTRY_DEPENDENCY_LIMIT:
+        return Err("Registry dependency list exceeds its 256-edge limit")
+    var result: [PackageRegistryDependency] = []
+    for entry in entries:
+        result.push(decode_registry_dependency(entry)?)
+    Ok(result)
+
+# Build the exact wire shape without reparsing an already authenticated
+# declaration. The public encoder still validates before serialization.
+fn _registry_dependency_record(dependency: PackageRegistryDependency) -> SdnValue:
+    var fields: Dict<text, SdnValue> = {
+        "registry": SdnValue.String(dependency.registry), "name": SdnValue.String(dependency.name),
+        "constraint": SdnValue.String(dependency.constraint), "kind": SdnValue.String(dependency.kind),
+        "role": SdnValue.String(dependency.role),
+    }
+    if dependency.hosts.len() > 0:
+        var hosts: [SdnValue] = []
+        for host in dependency.hosts:
+            hosts.push(SdnValue.String(host))
+        fields["hosts"] = SdnValue.Array(hosts)
+    SdnValue.Dict(fields)
+
+# Encoding goes through the same validator; callers cannot serialize an
+# unvalidated alternate source, executable field, or inconsistent wire type.
+pub fn encode_registry_dependency(dependency: PackageRegistryDependency) -> Result<SdnValue, text>:
+    val record = _registry_dependency_record(dependency)
+    decode_registry_dependency(record)?
+    Ok(record)
+
+pub fn encode_registry_dependencies(dependencies: [PackageRegistryDependency]) -> Result<SdnValue, text>:
+    if dependencies.len() > PACKAGE_REGISTRY_DEPENDENCY_LIMIT:
+        return Err("Registry dependency list exceeds its 256-edge limit")
+    var entries: [SdnValue] = []
+    for dependency in dependencies:
+        entries.push(encode_registry_dependency(dependency)?)
+    Ok(SdnValue.Array(entries))
+
+# @allow(primitive_api) reason: a dependency edge either applies to the exact host triple or is skipped.
+pub fn registry_dependency_applies_to_host(dependency: PackageRegistryDependency, host: text) -> bool:
+    if dependency.hosts.len() == 0:
+        return true
+    for compatible in dependency.hosts:
+        if compatible == host:
+            return true
+    false

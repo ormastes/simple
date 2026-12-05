@@ -1,6 +1,10 @@
+use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
 use app.cli.native_build_main.{native_build_coordinator_cache_lease,
     native_build_coordinator_cache_finish, native_build_coordinator_may_sweep}
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_lease_begin}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
+    native_build_cache_admission_restore_v1}
 @unsafe(reason: "raw bootstrap argument-vector ABI", capabilities: [ffi])
 extern fn sys_get_args() -> [text]
 
@@ -18,10 +22,8 @@ use app.cli.bootstrap_driver_provider_client_v1.{
     BootstrapDriverProviderRouteV1, BootstrapDriverProviderOutcomeV1,
     bootstrap_driver_provider_route_v1, bootstrap_driver_provider_compile_v1
 }
-use app.cli.bootstrap_surface_inspection_v1.{bootstrap_surface_inspection_plan_v1,
-    bootstrap_surface_inspection_reserve_v1}
-use app.cli.bootstrap_focused_native_build.{run_focused_native_surface_inspection_v1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_handoff_clear_v1}
+use app.cli.bootstrap_surface_inspection_route_v1.{bootstrap_shard_child_active,
+    bootstrap_coordinator_publish_authority_v1, run_bootstrap_surface_inspection_v1}
 use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
 use compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1,
     selected_k1_backend_policy_v1, selected_k1_backend_table_diagnostic_v1}
@@ -34,29 +36,27 @@ use app.cli.bootstrap_internal_worker_routing.{bootstrap_internal_worker_entry_v
     bootstrap_internal_worker_args_v1}
 use app.cli.bootstrap_focused_native_build.{run_exact_stage3_focused_capsule, run_exact_stage4_focused_capsule}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_profile_v1, focused_native_build_cache_dir,
-    focused_native_build_profile_cache_dir_v1,
+    focused_native_build_profile_cache_dir_v1, focused_native_build_selects_composition,
     focused_native_build_runtime_path, focused_native_build_runtime_bundle,
     focused_native_build_target, focused_native_build_arg_value, focused_native_build_opt_level,
     focused_native_build_strip, focused_native_build_has_flag}
 use app.io.native_build_cache.{native_build_cache_snapshot, native_build_cache_bind, native_build_cache_restore}
 use app.cli.bootstrap_native_output_args.{native_build_flag_needs_value, bootstrap_native_build_output_mode,
-    bootstrap_native_build_missing_artifact_v1}
+    bootstrap_native_build_missing_artifact_v1, bootstrap_stage4_backend_shared_output_v1}
 use app.io.native_build_output_mode.{native_build_output_mode_snapshot, native_build_output_mode_bind, native_build_output_mode_restore}
 use app.cli.bootstrap_source_authority_route.{bootstrap_source_authority_refresh_route_v1}
 use app.cli.file_worker_pool_refusal.{shard_aggregate_failure_line_v1}
 use app.cli.native_build_main.{run_native_build_worker, run_native_build_entry_v1,
+    native_build_register_inprocess_worker_v1,
+    native_build_try_preclosure_warm_v1,
+    native_build_cache_flag_positions_v1,
     native_build_focused_capsule_shards_v1, native_build_shard_aggregate_fail_reason_v1, run_native_file_worker_v1,
-    native_build_authority_source_roots_v1, native_build_coordinator_prepublish_closure_v1,
+    native_build_coordinator_prepublish_closure_v1,
     native_build_capsule_admit_preclosed_v1,
     native_build_memory_admission_refusal_v1, native_build_child_bind_parent_v1,
-    native_build_cache_scope_retention_at_start_v1}
+    native_build_cache_scope_retention_at_start_v1, native_build_closure_selected_count_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_stage3_capsule_shard_entry_selected_v1,
     native_build_stage3_capsule_mir_route_v1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
-    compiler_source_authority_publish_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
-    compile_source_inventory_checkout_cache_root_v1}
-use app.io.file_ops.{path_absolute}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FILE_WORKER_INC_DIR_ENV_V1,
     FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_commit_v1}
@@ -70,7 +70,8 @@ use compiler.driver.driver_build.library_unit_link_v1.{
     library_unit_select_build_mode_v1, library_unit_env_bindings_for_inputs_v1}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
-use app.io._CliCompile.compile_targets.{cli_native_build_option_error}
+use app.io._CliCompile.compile_targets.{cli_native_build_option_error, cli_native_build_parse_options_v1, cli_native_build_resolve_mode_v1}
+use compiler.common.build_mode_resolver.{build_mode_resolve_from_args_v1, build_mode_explain_sdn_v1}
 use app.io._CliCompile.compile_options.{cli_print_shared_optimization_inventory}
 use app.cli.native_build_output_plan.{native_build_apply_failure_policy_v1, native_build_output_format_v1}
 use app.cli.bootstrap_backend_installer.{bootstrap_install_worker_backends_v1,
@@ -79,7 +80,7 @@ use app.cli.bootstrap_backend_installer.{bootstrap_install_worker_backends_v1,
 use app.io.env_ops.{env_get, env_set}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_size, remove_file_if_exists, dir_create}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_size, remove_file_if_exists, dir_create}
 use std.nogc_sync_mut.io.env_ops.{host_os, host_arch}
 
 fn native_build_help() -> i64:
@@ -183,10 +184,17 @@ pub fn bootstrap_internal_parse_shard_run_requested(
 ) -> bool:
     bootstrap_internal_worker_is_parse_v1(args, worker_marker)
 
+fn _bootstrap_run_inprocess_worker_v1(wargs: [text]) -> i64:
+    if not bootstrap_install_worker_backends_v1():
+        return 1
+    native_build_declare_linked_worker_entry_v1()
+    run_native_build_worker_entry(wargs)
+
 fn run_bootstrap_stage3_process_route(args: [text]) -> i64:
     val worker_args = bootstrap_native_build_worker_args(args)
     if worker_args.len() == 0:
         return 1
+    native_build_register_inprocess_worker_v1(_bootstrap_run_inprocess_worker_v1)
     val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
     val old_marker = native_build_env_saved_v1(marker)
     env_set(marker, "1")
@@ -236,12 +244,6 @@ fn bootstrap_file_worker_requested(args: [text]) -> bool:
 fn bootstrap_capsule_shard_prepass(args: [text], allow_mir: bool) -> bool:
     bootstrap_capsule_shard_prepass_routed(args, allow_mir, false)
 
-# A shard child (or an externally driven link) never runs the pool itself;
-# the prepass returns "" for it by design, which is not a missing verdict.
-fn bootstrap_shard_child_active() -> bool:
-    (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
-        (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != ""
-
 # Role-flag twin of bootstrap_shard_child_active for argv: shard/worker
 # children re-enter this binary with their role flag in argv and no role env
 # (the flag->env translation happens on the routes that spawn them). A child
@@ -273,7 +275,7 @@ pub fn bootstrap_pool_worker_count_usable(args: [text]) -> bool:
 fn bootstrap_capsule_shard_prepass_routed(args: [text], allow_mir: bool, per_file: bool) -> bool:
     val strict = per_file and not bootstrap_shard_child_active()
     var base: [text] = ["native-build"]
-    for arg in bootstrap_native_build_worker_args(args):
+    for arg in bootstrap_capsule_prepass_worker_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""):
         base = base.push(arg)
     val ledger = native_build_focused_capsule_shards_v1(base, base, allow_mir)
     if not native_bootstrap_stage3_pool_result_accepts_v1(ledger, strict):
@@ -289,7 +291,14 @@ fn bootstrap_capsule_shard_prepass_routed(args: [text], allow_mir: bool, per_fil
 # File-worker P-E: when every object hash is unchanged the coordinator already
 # placed the cached output at -o, so the link is skipped; otherwise link and
 # record the new output for the next incremental run.
+# Contract: receives unstripped `args` so `bootstrap_output_from_args` and
+# `run_exact_stage4_focused_capsule` (`focused_native_build_error` / `-o`) see
+# the original flags, while `native_build_capsule_admit_preclosed_v1` receives
+# `stage4_closure_args` (with `--source` stripped to match Stage 4's root cut).
 fn bootstrap_stage4_link_or_place_v1(args: [text]) -> i64:
+    if args.contains("--no-startup-extensions"):
+        eprint "--no-startup-extensions is unavailable on the Stage4 capsule"
+        return 2
     val inc_dir = env_get(FILE_WORKER_INC_DIR_ENV_V1) ?? ""
     val inc_producer = env_get(FILE_WORKER_INC_PRODUCER_ENV_V1) ?? ""
     val output = bootstrap_output_from_args(args, 0)
@@ -312,7 +321,12 @@ fn bootstrap_stage4_link_or_place_v1(args: [text]) -> i64:
 # default workspace cut (`focused_native_build_effective_sources`). Strip
 # `--source` when publishing/admitting Stage4's preclosed closure so the signed
 # request matches the capsule's exact default root cut (`src/os` included).
+# Exception: an argv naming a `src/compositions/*` root keeps every `--source`,
+# matching the capsule (focused_native_build_selects_composition). Stripping it
+# linked the fail-closed K1 stub into Phase 4 (PLUG-E-K1-POLICY, 2026-12-04).
 pub fn bootstrap_stage4_closure_worker_args_v1(worker_args: [text]) -> [text]:
+    if focused_native_build_selects_composition(worker_args):
+        return worker_args
     var out: [text] = []
     var i = 0
     while i < worker_args.len():
@@ -327,28 +341,17 @@ pub fn bootstrap_stage4_closure_worker_args_v1(worker_args: [text]) -> [text]:
         i = i + 1
     out
 
-pub fn bootstrap_coordinator_needs_authority_v1(shard_child: bool, snapshot_root: text) -> bool:
-    not shard_child and snapshot_root == ""
-
-fn bootstrap_coordinator_publish_authority_v1(worker_args: [text]) -> bool:
-    if not bootstrap_coordinator_needs_authority_v1(bootstrap_shard_child_active(),
-            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""):
-        return true
-    val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
-    val source_roots = native_build_authority_source_roots_v1(worker_args, scv_root)
-    if source_roots.len() == 0:
-        eprint "SCV-E-ADMISSION: source-inventory-scope-unsupported (entry and --source dirs must live under the git checkout root " + scv_root + ")"
-        return false
-    val authority = compiler_source_authority_acquire_v1(scv_root,
-        compile_source_inventory_checkout_cache_root_v1(scv_root), source_roots,
-        (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1")
-    if not authority.valid:
-        eprint "SCV-E-ADMISSION: " + authority.reason
-        return false
-    if not compiler_source_authority_publish_v1(authority):
-        eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
-        return false
-    true
+# Stage 4 exact capsules strip `--source` when publishing/admitting their
+# preclosed closure; the shard prepass must forward the same stripped worker
+# args so file/HIR shard workers match the published closure request, while
+# Stage 3 and plain coordinators preserve `--source`.
+# reason: raw CLI argv token list and env flag text for Stage 4 prepass arg normalization
+@allow(primitive_api)
+pub fn bootstrap_capsule_prepass_worker_args_v1(args: [text], stage4_env: text) -> [text]:
+    val worker_args = bootstrap_native_build_worker_args(args)
+    if stage4_env == "1" and native_build_entry_from_args(args, 0) != "":
+        return bootstrap_stage4_closure_worker_args_v1(worker_args)
+    worker_args
 
 fn _bootstrap_admit_native_build_memory_v1(args: [text], lease: NativeCacheLease) -> bool:
     val memory_refusal = native_build_memory_admission_refusal_v1(args)
@@ -361,26 +364,22 @@ fn _bootstrap_admit_native_build_memory_v1(args: [text], lease: NativeCacheLease
     native_build_cache_scope_retention_at_start_v1(args, lease)
     true
 
-fn run_bootstrap_surface_inspection_v1(args: [text]) -> i64:
-    val parsed_plan = match bootstrap_surface_inspection_plan_v1(args):
-        case Ok(value): value
-        case Err(reason):
-            print "error: surface inspection: {reason}"
-            return 1
-    val plan = match bootstrap_surface_inspection_reserve_v1(parsed_plan):
-        case Ok(value): value
-        case Err(reason):
-            print "error: surface inspection: {reason}"
-            return 1
-    # This is a coordinator request, not a parse/HIR/MIR worker lease.
-    native_entry_closure_handoff_clear_v1()
-    var code = 1
-    if bootstrap_coordinator_publish_authority_v1(plan.native_args):
-        if native_build_coordinator_prepublish_closure_v1(plan.native_args):
-            if native_build_capsule_admit_preclosed_v1(plan.native_args):
-                code = run_focused_native_surface_inspection_v1(plan.native_args, plan.request)
-    native_entry_closure_handoff_clear_v1()
-    code
+# Only an automatic request with a published one-file closure can skip the pool.
+# reason: testable CLI routing predicate over the optional environment value and published closure count
+@allow(primitive_api)
+pub fn bootstrap_native_build_auto_pool_needed_v1(file_workers: text?, closure_files: i64) -> bool:
+    file_workers != None or closure_files != 1
+
+fn bootstrap_native_build_pool_required_v1(args: [text], file_workers: text?) -> bool:
+    if bootstrap_native_build_auto_pool_needed_v1(file_workers, native_build_closure_selected_count_v1()):
+        return true
+    if bootstrap_native_build_artifact_owner_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") == 0:
+        return true
+    (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_HIR_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_MIR_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_FILE_FIBERS") ?? "") == "1" or
+        native_file_worker_single_unit_low_memory_admitted_from_env_v1(1, "")
 
 fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease) -> i64:
     # The pool re-executes this binary with the same argv plus the role flag;
@@ -400,20 +399,27 @@ fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease)
     # pool when selected; the in-process build then links the per-module
     # objects from the sealed ledger (SIMPLE_MIR_SHARD_LINK). A FAILED or
     # OBJECT-PENDING module blocks the link (prepass returns false).
-    if bootstrap_pool_worker_count_usable(args) and
+    val file_workers = env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1)
+    if not bootstrap_build_role_child_requested(args) and
+            bootstrap_pool_worker_count_usable(args) and
             native_bootstrap_stage3_per_file_selected_v1(
-            env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
+            file_workers ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
             env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? ""):
-        print "[coordinator-route] per-file worker pool + per-module link"
         if not bootstrap_coordinator_publish_authority_v1(worker_args):
             return 1
+        if native_build_try_preclosure_warm_v1(worker_args) == 0:
+            return 0
         # Publish the parse closure once, after authority and BEFORE the
         # prepass: its children only consume, and the in-process worker below
         # reuses this publication instead of walking again.
         if not native_build_coordinator_prepublish_closure_v1(worker_args):
             return 1
-        if not bootstrap_capsule_shard_prepass_routed(args, true, true):
-            return 1
+        if bootstrap_native_build_pool_required_v1(args, file_workers):
+            print "[coordinator-route] per-file worker pool + per-module link"
+            if not bootstrap_capsule_shard_prepass_routed(args, true, true):
+                return 1
+        else:
+            print "[coordinator-route] single-file closure, skipping per-file pool"
     run_bootstrap_stage3_process_route(args)
 
 fn native_build_runtime_bundle_is_removed(bundle: text) -> i64:
@@ -515,8 +521,87 @@ fn native_build_no_borrow_check_from_args(args: [text], i: i64) -> bool:
     else:
         native_build_no_borrow_check_from_args(args, i + 1)
 
+fn _bootstrap_try_fast_readonly_action_v1(args: [text]) -> i64:
+    val action = native_build_policy_action_from_args(args, 0)
+    if action == "--help" or action == "-h":
+        print "Usage: simple native-build <file>.spl [-o <output>] [--backend=<{bootstrap_backend_choices_v1()}>]"
+        print ""
+        print "Options:"
+        print "  -o <output>                 Output artifact path (default build/native/<stem>)"
+        print "  --emit-object               Emit a relocatable object"
+        print "  --emit-entry-object         Emit the admitted entry module object before linking"
+        print "  --emit-archive              Emit a static archive"
+        print "  --emit-shared               Emit a shared library"
+        print "  --backend=<{bootstrap_backend_choices_v1()}>  Codegen backend (default auto)"
+        print "  --mode=<dynload|one-binary> Link mode"
+        print "  (default build mode: per-file worker pool; opt out with"
+        print "   SIMPLE_FILE_WORKERS=0 two-pass shards, or"
+        print "   SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 whole-program)"
+        print "  --no-borrow-check           Skip the borrow checker"
+        print "  --profile <dev|debug|release|prod>  Native target profile"
+        print "  --explain-profile           Print effective build-mode resolution as SDN"
+        print "  --lto <off|thin|full>       Link-time optimization mode"
+        print "  --spy <off|balanced|full_functions>  Spy instrumentation mode"
+        print "  --debug-info <none|line-tables|minimal|full>  Debug metadata level"
+        print "  --debug-storage <auto|embedded|external|split-dwarf|pdb>  Debug storage"
+        print "  --linker <auto|internal|lld|lld-link|mold|ld|native_prefer_mold>  Linker"
+        print "  --entry <file.spl>          Explicit entry module"
+        print "  --source <dir>              Bound the scanned source roots"
+        print "  --refresh-source-authority  Admit current checkout sources in the coordinator"
+        print "  --list-optimizations        List available MIR optimizations"
+        print "  -h, --help                  Show this help"
+        return 0
+    if action == "--list-optimizations":
+        cli_print_shared_optimization_inventory("native-build")
+        return 0
+    if action == "--explain-profile" or args.contains("--explain-profile"):
+        val explain_args = bootstrap_native_build_worker_args(args)
+        val explain_err = cli_native_build_option_error(explain_args, false)
+        if explain_err != "":
+            print "Error: {explain_err}"
+            return 2
+        val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(explain_args, sdn_text):
+            case Err(msg):
+                print "Error: " + msg
+                return 2
+            case Ok(resolved):
+                print build_mode_explain_sdn_v1(resolved)
+                return 0
+    -1
+
 # Native commands use the pure driver or its compiled CLI coordinator.
 pub fn run_native_build_bootstrap(args: [text]) -> i64:
+    val startup_error = if args.contains("--no-startup-extensions"):
+        native_startup_extension_request_error(args, (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1")
+    else: ""
+    if startup_error != "":
+        eprint startup_error
+        return 2
+    if not bootstrap_build_role_child_requested(args) and not args.contains("--group-manifest") and not bootstrap_file_worker_requested(args):
+        val fast_rc = _bootstrap_try_fast_readonly_action_v1(args)
+        if fast_rc >= 0:
+            return fast_rc
+    val invocation_cwd = match native_build_cache_invocation_cwd_v1():
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    val plan = match native_build_cache_admit_at_v1(args, native_build_cache_flag_positions_v1(args), invocation_cwd):
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    if not native_build_cache_admission_apply_v1(plan):
+        eprint("native-build cache admission could not bind admitted paths")
+        return 1
+    val code = run_native_build_bootstrap_admitted_v1(plan.args)
+    if not native_build_cache_admission_restore_v1(plan):
+        eprint("native-build cache admission could not restore parent environment")
+        return 1
+    code
+
+fn run_native_build_bootstrap_admitted_v1(args: [text]) -> i64:
     if not native_build_child_bind_parent_v1():
         val _r = native_build_worker_publish_failure_receipt_v1(args, 1, "native-build child failed parent death binding")
         return 1
@@ -591,30 +676,9 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     # Note: native_build_help() cannot carry this text -- its body is hardcoded
     # to `return 0` in bootstrap MIR lowering (module_lowering.spl), so edits to
     # its .spl source are ignored in the capsule.
-    if removed_bundle == "--help" or removed_bundle == "-h":
-        print "Usage: simple native-build <file>.spl [-o <output>] [--backend=<{bootstrap_backend_choices_v1()}>]"
-        print ""
-        print "Options:"
-        print "  -o <output>                 Output artifact path (default build/native/<stem>)"
-        print "  --emit-object               Emit a relocatable object"
-        print "  --emit-entry-object         Emit the admitted entry module object before linking"
-        print "  --emit-archive              Emit a static archive"
-        print "  --emit-shared               Emit a shared library"
-        print "  --backend=<{bootstrap_backend_choices_v1()}>  Codegen backend (default auto)"
-        print "  --mode=<dynload|one-binary> Link mode"
-        print "  (default build mode: per-file worker pool; opt out with"
-        print "   SIMPLE_FILE_WORKERS=0 two-pass shards, or"
-        print "   SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 whole-program)"
-        print "  --no-borrow-check           Skip the borrow checker"
-        print "  --entry <file.spl>          Explicit entry module"
-        print "  --source <dir>              Bound the scanned source roots"
-        print "  --refresh-source-authority  Admit current checkout sources in the coordinator"
-        print "  --list-optimizations        List available MIR optimizations"
-        print "  -h, --help                  Show this help"
-        return 0
-    if removed_bundle == "--list-optimizations":
-        cli_print_shared_optimization_inventory("native-build")
-        return 0
+    val fast_rc = _bootstrap_try_fast_readonly_action_v1(args)
+    if fast_rc >= 0:
+        return fast_rc
     # There is nothing to build, so fail like `compile` does.
     if args.len() < 3:
         print "error: missing source file"
@@ -631,10 +695,22 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     if requested_output_mode == "conflict":
         print "Error: --emit-object, --emit-entry-object, --emit-archive, and --emit-shared are mutually exclusive"
         return 1
+    val explicit_entry = native_build_entry_from_args(args, 0)
     if requested_output_mode != "" and env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
+        if bootstrap_stage4_backend_shared_output_v1(requested_output_mode, explicit_entry) and
+                env_get("SIMPLE_BOOTSTRAP_STAGE3") != "1":
+            # The Stage 4 executable capsule and the backend shared output
+            # each need their own route. Workers inherit the coordinator route.
+            val stage4_marker = "SIMPLE_BOOTSTRAP_STAGE4"
+            val previous_stage4 = native_build_env_saved_v1(stage4_marker)
+            if not env_set(stage4_marker, "0"):
+                print "Error: could not select the Stage4 backend shared build route"
+                return 1
+            val result = run_bootstrap_native_build_coordinator(args, lease)
+            native_build_env_restore_v1(stage4_marker, previous_stage4)
+            return result
         print "Error: Stage4 strict profile does not support object, entry object, archive, or shared output"
         return 1
-    val explicit_entry = native_build_entry_from_args(args, 0)
     if explicit_entry != "":
         if env_get("SIMPLE_BOOTSTRAP_STAGE3") == "1" or env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
             # --file-worker=i/n: a claim-loop worker
@@ -642,6 +718,17 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
             if bootstrap_file_worker_requested(args):
                 return run_native_file_worker_v1(args)
         if env_get("SIMPLE_BOOTSTRAP_STAGE3") == "1":
+            if mode == "one-binary" and (explicit_entry == "src/app/cli/bootstrap_main.spl" or explicit_entry == "src/app/cli/main.spl") and
+                    env_get("SIMPLE_BOOTSTRAP_STAGE4") != "1":
+                # The focused Stage 3 capsule accepts only dynload. Use the
+                # native coordinator for the explicit host-static compiler
+                # build and its children.
+                val stage3_marker = "SIMPLE_BOOTSTRAP_STAGE3"
+                val previous_stage3 = native_build_env_saved_v1(stage3_marker)
+                env_set(stage3_marker, "0")
+                val result = run_bootstrap_native_build_coordinator(args, lease)
+                native_build_env_restore_v1(stage3_marker, previous_stage3)
+                return result
             val worker_args = bootstrap_native_build_worker_args(args)
             val option_error = cli_native_build_option_error(worker_args, true)
             if option_error != "":
@@ -795,6 +882,11 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     # the whole build itself).
     if bootstrap_file_worker_requested(args):
         return run_native_file_worker_v1(args)
+    if not bootstrap_build_role_child_requested(args):
+        val pos_opt_err = cli_native_build_option_error(bootstrap_native_build_worker_args(args), false)
+        if pos_opt_err != "":
+            print "Error: {pos_opt_err}"
+            return 2
     if not _bootstrap_admit_native_build_memory_v1(args, lease):
         return 3
     bootstrap_capsule_shard_child_env(args)
@@ -817,6 +909,8 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
         val pool_worker_args = bootstrap_native_build_worker_args(args)
         if not bootstrap_coordinator_publish_authority_v1(pool_worker_args):
             return 1
+        if native_build_try_preclosure_warm_v1(pool_worker_args) == 0:
+            return 0
         if not native_build_coordinator_prepublish_closure_v1(pool_worker_args):
             return 1
         if not bootstrap_capsule_shard_prepass_routed(args, true, true):
@@ -907,24 +1001,34 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     options.native_target = positional_target
     options.backend_plugin_path = native_build_backend_plugin_from_args(args, 0)
     options.low_memory = native_build_low_memory_from_args(args)
-    val target_selection = focused_native_build_target_profile_v1(args)
-    if target_selection.is_err():
-        print target_selection.unwrap_err()
-        return 1
-    val target_profile = target_selection.unwrap()
-    options.release = target_profile.release
-    options.debug_info = if positional_debug_flag: true else: not target_profile.release
+    val pos_parsed = cli_native_build_parse_options_v1(bootstrap_native_build_worker_args(args))
+    if not pos_parsed.ok:
+        return pos_parsed.status
+    val target_selection = focused_native_build_target_profile_v1(args, pos_parsed.release)
+    var target_profile = match target_selection:
+        case Ok(v): v
+        case Err(msg):
+            print msg
+            return 1
+    if focused_native_build_arg_value(args, "--backend") == "" and pos_parsed.backend != "":
+        options.backend = pos_parsed.backend
+    options.release = pos_parsed.release
+    options.debug_info = pos_parsed.debug_info
     options.strip_output = focused_native_build_strip(args, false)
-    options.xray_enabled = positional_xray
+    options.xray_enabled = pos_parsed.xray_enabled or positional_xray
     options.xray_startup_consumer_v1 = positional_xray_startup
-    options.profile = target_profile.profile
+    options.disable_startup_extensions = args.contains("--no-startup-extensions")
+    options.profile = pos_parsed.profile
     options.managed_build_phase = target_profile.managed_build_phase
-    # Cranelift V2 has exact O0/O1/O2 readback and rejects O3. Select its
-    # highest supported mode here instead of asking the provider to substitute.
-    options.opt_level = if not target_profile.release: 0 elif backend == "cranelift": 2 else: 3
-    if focused_native_build_arg_value(args, "--opt-level") != "":
-        options.opt_level = focused_native_build_opt_level(args)
+    options.opt_level = pos_parsed.opt_level
     options.no_borrow_check = native_build_no_borrow_check_from_args(args, 0)
+    options.lto_mode = pos_parsed.lto_mode
+    options.spy_mode = pos_parsed.spy_mode
+    options.debug_info_level = pos_parsed.debug_info_level
+    options.debug_storage = pos_parsed.debug_storage
+    options.linker_choice = pos_parsed.linker_choice
+    if options.spy_mode == "off" and options.xray_enabled:
+        options.spy_mode = "full_functions"
     options = compileoptions_normalize_mir_optimization(options)
     # Positional builds enter the driver directly. Bind the same CLI-over-env
     # cache selection used by focused builds before any driver/cache work.
@@ -952,12 +1056,23 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     # link (Windows-MSVC, 2026-10-11). Bind them like the --entry route does.
     val positional_runtime_path = focused_native_build_runtime_path(args)
     val positional_runtime_bundle = focused_native_build_runtime_bundle(args)
+    val old_pos_target = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
     val old_runtime_path = native_build_env_saved_v1("SIMPLE_RUNTIME_PATH")
     val old_runtime_bundle = native_build_env_saved_v1("SIMPLE_NATIVE_RUNTIME_BUNDLE")
     val old_pos_build_mode = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_MODE")
     val old_pos_lib_units = native_build_env_saved_v1(LIBRARY_UNITS_ENV_V1)
     val old_pos_stage3_dynlib = native_build_env_saved_v1(STAGE3_LIB_DYNLIB_ENV_V1)
     val old_pos_dynlib_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT")
+    val old_pos_linker = native_build_env_saved_v1("SIMPLE_LINKER")
+    val old_pos_lto = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO")
+    val old_pos_dbg_storage = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE")
+    val old_pos_dbg_info = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
+    env_set("SIMPLE_NATIVE_BUILD_LTO", options.lto_mode)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", options.debug_storage)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", options.debug_info_level)
+    env_set("SIMPLE_LINKER", pos_parsed.linker_env_export)
+    if positional_target != "":
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", positional_target)
     if positional_runtime_path != "":
         env_set("SIMPLE_RUNTIME_PATH", positional_runtime_path)
     if positional_runtime_bundle != "":
@@ -990,6 +1105,7 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
         val result = compiler_driver_run_compile(driver)
         compile_ok = compile_result_is_success(result)
         compile_errors = compile_result_errors(result)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", old_pos_target)
     if positional_runtime_path != "":
         native_build_env_restore_v1("SIMPLE_RUNTIME_PATH", old_runtime_path)
     if positional_runtime_bundle != "":
@@ -998,6 +1114,10 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     native_build_env_restore_v1(LIBRARY_UNITS_ENV_V1, old_pos_lib_units)
     native_build_env_restore_v1(STAGE3_LIB_DYNLIB_ENV_V1, old_pos_stage3_dynlib)
     native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_pos_dynlib_explicit)
+    native_build_env_restore_v1("SIMPLE_LINKER", old_pos_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", old_pos_lto)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", old_pos_dbg_storage)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", old_pos_dbg_info)
     # Restore before every result-dependent return, including compile failure
     # and missing/stub output refusal. Absent and empty are distinct states.
     val output_restored = native_build_output_mode_restore(previous_output_mode)
@@ -1180,7 +1300,10 @@ fn main() -> i64:
         print "       simple native-build <file>.spl [-o <output>] [--backend=<{bootstrap_backend_choices_v1()}>]"
         return 0
     val first = all_args[1]
-    val native_worker_marker = env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? ""
+    val native_worker_marker = if first == "run" or first == "native-build":
+        env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? ""
+    else:
+        ""
     if bootstrap_internal_native_build_run_requested(
             all_args, native_worker_marker):
         # Deliberately not a general bootstrap `run` command. Only children

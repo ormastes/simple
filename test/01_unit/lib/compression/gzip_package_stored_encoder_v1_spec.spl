@@ -1,0 +1,102 @@
+use std.spec.*
+use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{GzipStoredEncoderV1,
+    GzipStoredEncodeLimitsV1, GzipStoredEncodeErrorV1, gzip_stored_encoded_size_v1}
+use std.nogc_sync_mut.compression.gzip.header.{gzip_footer_create}
+use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
+
+fn stored_encode_fixture(data: [u8], split: i64) -> [u8]:
+    val size = gzip_stored_encoded_size_v1(data.len()).unwrap()
+    var encoder = GzipStoredEncoderV1.create(GzipStoredEncodeLimitsV1(
+        max_input_bytes: data.len(), max_output_bytes: size, max_chunk_bytes: split)).unwrap()
+    var wire = encoder.start().unwrap()
+    var position = 0
+    while position < data.len():
+        var input: [u8] = []
+        while input.len() < split and position < data.len():
+            input.push(data[position])
+            position = position + 1
+        val emitted = encoder.update(input).unwrap()
+        expect(emitted.len()).to_be_less_than(32774)
+        expect(encoder.pending.len()).to_be_less_than(32768)
+        for byte in emitted: wire.push(byte)
+    for byte in encoder.finish().unwrap(): wire.push(byte)
+    val receipt = encoder.receipt().unwrap()
+    expect(receipt.input_bytes).to_equal(data.len())
+    expect(receipt.output_bytes).to_equal(wire.len())
+    expect(wire.len()).to_equal(size)
+    expect(encoder.update([]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.AlreadyFinished)
+    expect(encoder.finish().unwrap_err()).to_equal(GzipStoredEncodeErrorV1.AlreadyFinished)
+    wire
+
+fn stored_limits(input: i64, output: i64, chunk: i64) -> GzipStoredEncodeLimitsV1:
+    GzipStoredEncodeLimitsV1(max_input_bytes: input, max_output_bytes: output, max_chunk_bytes: chunk)
+
+describe "deterministic bounded stored gzip encoder":
+    it "emits the independently specified empty and abc gzip wire vectors":
+        expect(stored_encode_fixture([], 1)).to_equal([
+            31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,255u8,
+            1u8,0u8,0u8,255u8,255u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8])
+        expect(stored_encode_fixture([97u8,98u8,99u8], 1)).to_equal([
+            31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,255u8,
+            1u8,3u8,0u8,252u8,255u8,97u8,98u8,99u8,194u8,65u8,36u8,53u8,3u8,0u8,0u8,0u8])
+
+    it "keeps bytes deterministic across caller splits and all stored-block boundaries":
+        for length in [32767,32768,32769,66000]:
+            var payload: [u8] = []
+            for index in 0..length: payload.push((index % 256) as u8)
+            val wire = stored_encode_fixture(payload, 8192)
+            expect(stored_encode_fixture(payload, 511)).to_equal(wire)
+            expect(gzip_decompress_single_bounded(wire, length).unwrap()).to_equal(payload)
+            if length >= 32768:
+                expect(wire[10]).to_equal(0u8)
+                expect(wire[11]).to_equal(0u8)
+                expect(wire[12]).to_equal(128u8)
+                expect(wire[13]).to_equal(255u8)
+                expect(wire[14]).to_equal(127u8)
+                expect(wire[32783]).to_equal(if length >= 65536: 0u8 else: 1u8)
+
+    it "preflights chunk and input quotas and permanently refuses a failed stream":
+        var chunked = GzipStoredEncoderV1.create(stored_limits(4, 27, 1)).unwrap()
+        chunked.start().unwrap()
+        expect(chunked.update([1u8,2u8]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.ChunkLimit)
+        expect(chunked.update([]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.Failed)
+        expect(chunked.finish().unwrap_err()).to_equal(GzipStoredEncodeErrorV1.Failed)
+        expect(chunked.receipt().is_err()).to_be(true)
+        var limited = GzipStoredEncoderV1.create(stored_limits(1, 24, 2)).unwrap()
+        limited.start().unwrap()
+        expect(limited.update([1u8,2u8]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.InputLimit)
+        expect(limited.input_bytes).to_equal(0)
+
+    it "reserves the exact final block and footer before committing input":
+        var limited = GzipStoredEncoderV1.create(stored_limits(10, 24, 8)).unwrap()
+        limited.start().unwrap()
+        expect(limited.update([1u8]).unwrap().len()).to_equal(0)
+        expect(limited.update([2u8]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.OutputLimit)
+        expect(limited.input_bytes).to_equal(1)
+        expect(limited.finish().is_err()).to_be(true)
+        var crossing = GzipStoredEncoderV1.create(stored_limits(32768, 32795, 8192)).unwrap()
+        crossing.start().unwrap()
+        var block: [u8] = []
+        for index in 0..8192: block.push(0u8)
+        for index in 0..3: crossing.update(block).unwrap()
+        expect(crossing.update(block).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.OutputLimit)
+        expect(crossing.input_bytes).to_equal(24576)
+
+    it "rejects invalid limits and invalid lifecycle transitions without yielding a receipt":
+        for limits in [stored_limits(-1, 23, 1), stored_limits(0, 22, 1), stored_limits(0, 23, 0),
+                stored_limits(0, 23, 8193), stored_limits(1099511627777, 23, 1)]:
+            expect(GzipStoredEncoderV1.create(limits).is_err()).to_be(true)
+        var before = GzipStoredEncoderV1.create(stored_limits(0, 23, 1)).unwrap()
+        expect(before.update([]).unwrap_err()).to_equal(GzipStoredEncodeErrorV1.NotStarted)
+        expect(before.start().unwrap_err()).to_equal(GzipStoredEncodeErrorV1.Failed)
+        var repeated = GzipStoredEncoderV1.create(stored_limits(0, 23, 1)).unwrap()
+        repeated.start().unwrap()
+        expect(repeated.start().unwrap_err()).to_equal(GzipStoredEncodeErrorV1.AlreadyStarted)
+        expect(repeated.receipt().is_err()).to_be(true)
+
+    it "uses the shared little-endian footer owner with modulo-2^32 ISIZE":
+        expect(gzip_footer_create(0x352441c2, 4294967299)).to_equal([
+            194u8,65u8,36u8,53u8,3u8,0u8,0u8,0u8])
+        expect(gzip_stored_encoded_size_v1(0).unwrap()).to_equal(23)
+        expect(gzip_stored_encoded_size_v1(32768).unwrap()).to_equal(32796)
+        expect(gzip_stored_encoded_size_v1(-1).is_err()).to_be(true)

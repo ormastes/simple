@@ -2,8 +2,14 @@ use std.spec
 use std.async.poll.{Poll}
 use compiler.driver.cache.daemon.cache_single_flight_v1.{CacheSingleFlightV1,
     cache_single_flight_key_v1, SINGLE_FLIGHT_LEADER_V1, SINGLE_FLIGHT_WAITER_V1}
-use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost}
+use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost, CacheDaemonWaiterV1}
 use std.service.daemon_base.{daemon_config_new}
+
+fn reply_paths(waiters: [CacheDaemonWaiterV1]) -> [text]:
+    var paths: [text] = []
+    for waiter in waiters:
+        paths.push(waiter.reply_to)
+    paths
 
 describe "cache single-flight table":
     it "wakes 39 waiters exactly once when the one leader completes":
@@ -133,7 +139,7 @@ describe "cache daemon host artifact flights":
         expect(host.complete_artifact("tldr", "sha256:d9", "req-a", Some([4u8, 2u8]), 3)).to_equal(flight)
         expect(host.lifecycle.request_count).to_equal(0)
         val (replies, _blob) = host.take_woken_replies(flight)
-        expect(replies).to_equal(["q/b"])
+        expect(reply_paths(replies)).to_equal(["q/b"])
         val (again, _b2) = host.take_woken_replies(flight)
         expect(again.len()).to_equal(0)
 
@@ -150,7 +156,7 @@ describe "cache single-flight wake and release (T-SF1)":
         host.park_waiter("wb", "q/b")
         expect(host.complete_artifact("tldr", "sha256:e1", "lead", Some([7u8]), 4)).to_equal(flight)
         val (replies, blob) = host.take_woken_replies(flight)
-        expect(replies).to_equal(["q/a", "q/b"])
+        expect(reply_paths(replies)).to_equal(["q/a", "q/b"])
         val got = match blob:
             case Some(bytes): bytes.len()
             case None: -1
@@ -182,3 +188,58 @@ describe "cache single-flight wake and release (T-SF1)":
         expect(host.artifact_flights.participants.len()).to_equal(0)
         val (again, _fd) = host.join_artifact("tldr", "sha256:e2", "next", 5)
         expect(again).to_equal(SINGLE_FLIGHT_LEADER_V1)
+
+describe "single-flight lease fencing and isolation (B-T5)":
+    it "rejects late stale-leader completion after redrive promotes a waiter and preserves the promoted publication":
+        val table = CacheSingleFlightV1.create()
+        val key = cache_single_flight_key_v1("mir", "sha256:bt5-a")
+        val (r_lead, flight) = table.join_at(key, "req-lead", 0)
+        val (r_w1, f_w1) = table.join_at(key, "req-w1", 10)
+        val (r_w2, f_w2) = table.join_at(key, "req-w2", 20)
+        expect(r_lead).to_equal(SINGLE_FLIGHT_LEADER_V1)
+        expect(r_w1).to_equal(SINGLE_FLIGHT_WAITER_V1)
+        expect(r_w2).to_equal(SINGLE_FLIGHT_WAITER_V1)
+        expect(f_w1).to_equal(flight)
+        expect(f_w2).to_equal(flight)
+
+        val promoted = table.redrive(150, 100)
+        expect(promoted).to_equal(["{flight}\u0000req-w1"])
+        # Stale leader arrives late and must be rejected without touching waiters or result
+        expect(table.complete(key, "req-lead", Some([99u8]))).to_equal(false)
+        expect(table.inflight_count()).to_equal(1)
+
+        # Promoted leader publishes cleanly; stale replay afterwards is also rejected
+        expect(table.complete(key, "req-w1", Some([42u8]))).to_equal(true)
+        expect(table.complete(key, "req-lead", Some([77u8]))).to_equal(false)
+        expect(table.take_woken(flight)).to_equal(["req-w2"])
+        val got = match table.future(flight).poll():
+            case Poll.Ready(blob):
+                match blob:
+                    case Some(bytes): bytes[0] as i64
+                    case None: -1
+            case Poll.Pending: -2
+        expect(got).to_equal(42)
+
+    it "isolates a failed key from healthy independent keys on CacheDaemonHost":
+        val host = CacheDaemonHost.create(daemon_config_new("p.pid", "p.sock", 1000), 0)
+        host.package_admission_open = true
+        val (_r1, f_fail) = host.join_artifact("hir", "sha256:bt5-fail", "lead-1", 1)
+        val (_r2, _f2) = host.join_artifact("hir", "sha256:bt5-fail", "w-fail", 2)
+        host.park_waiter("w-fail", "q/fail")
+
+        val (_r3, f_ok) = host.join_artifact("hir", "sha256:bt5-ok", "lead-2", 3)
+        val (_r4, _f4) = host.join_artifact("hir", "sha256:bt5-ok", "w-ok", 4)
+        host.park_waiter("w-ok", "q/ok")
+
+        # Failing lead-1 wakes only f_fail waiters with nil; f_ok remains active and commits cleanly
+        expect(host.complete_artifact("hir", "sha256:bt5-fail", "lead-1", nil, 5)).to_equal(f_fail)
+        val (fail_replies, fail_blob) = host.take_woken_replies(f_fail)
+        expect(reply_paths(fail_replies)).to_equal(["q/fail"])
+        expect(fail_blob.is_none()).to_equal(true)
+        expect(host.artifact_flights.inflight_count()).to_equal(1)
+
+        expect(host.complete_artifact("hir", "sha256:bt5-ok", "lead-2", Some([8u8, 9u8]), 6)).to_equal(f_ok)
+        val (ok_replies, ok_blob) = host.take_woken_replies(f_ok)
+        expect(reply_paths(ok_replies)).to_equal(["q/ok"])
+        expect(ok_blob.unwrap().len()).to_equal(2)
+        expect(host.artifact_flights.inflight_count()).to_equal(0)

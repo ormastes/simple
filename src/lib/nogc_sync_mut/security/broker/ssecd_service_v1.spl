@@ -1,0 +1,284 @@
+# `ssecd` Local Security Broker Service (Phase 1)
+#
+# Provides:
+#   - Incarnation-bound unforgeable caller handles (rejects wrong caller or stale incarnation)
+#   - Bounded indexed session & lease tables tagged with session generation
+#   - Single-flight refresh gate per session family
+#   - Lock / logout revocation that wipes unlocked keys and advances session generation
+#   - Lazy initialization (never initialized on ordinary compiler/local-build paths)
+
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1,
+    CredentialLeaseV1,
+    DeviceId,
+    PrincipalId,
+    RealmId,
+    SessionId
+}
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    KeyPurpose,
+    ProviderErrorCode,
+    ProviderErrorV1,
+    ProviderRequirementV1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.security.algorithm_selector.{AlgorithmPolicyV1}
+use std.nogc_sync_mut.security.providers.registry_v1.{
+    BoundKeyHandleV1,
+    ProviderRegistryV1,
+    PurposeSignatureV1
+}
+
+pub struct BrokerClientHandleV1:
+    handle_token: text
+    caller_identity: text
+    incarnation: i64
+    session_id: text
+    session_generation: i64
+
+pub struct BrokerLeaseRequestV1:
+    target: text
+    purpose: text
+    audience: text
+    scope: text
+    ttl_ms: i64
+
+pub class SsecdBrokerV1:
+    incarnation: i64
+    realm: text
+    registry: ProviderRegistryV1
+    max_sessions: i64
+    max_leases: i64
+    next_seq: i64
+    sessions: Dict<text, AuthenticatedSessionV1>
+    handles: Dict<text, BrokerClientHandleV1>
+    leases: Dict<text, CredentialLeaseV1>
+    key_handles: Dict<text, BoundKeyHandleV1>
+    inflight_refreshes: Dict<text, bool>
+    locked: bool
+
+    pub static fn new(incarnation: i64, realm: text, max_sessions: i64, max_leases: i64) -> SsecdBrokerV1:
+        SsecdBrokerV1(
+            incarnation: incarnation,
+            realm: realm,
+            registry: ProviderRegistryV1.new(incarnation),
+            max_sessions: max_sessions,
+            max_leases: max_leases,
+            next_seq: 1,
+            sessions: {},
+            handles: {},
+            leases: {},
+            key_handles: {},
+            inflight_refreshes: {},
+            locked: false
+        )
+
+    pub me open_session_handle(
+        caller_identity: text,
+        principal: text,
+        device_id: text,
+        assurance: AssuranceLevel,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<BrokerClientHandleV1, ProviderErrorV1>:
+        if self.locked:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                "ssecd",
+                "broker is locked; unlock required"
+            ))
+        if caller_identity == "" or principal == "" or ttl_ms <= 0:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                "ssecd",
+                "invalid caller, principal, or ttl"
+            ))
+        if self.sessions.len() >= self.max_sessions:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.ProviderUnavailable,
+                "ssecd",
+                "broker session table capacity reached"
+            ))
+
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        val sid = "ssecd-sess-{self.incarnation}-{seq}"
+        val token = sha256_text("{self.incarnation}|{caller_identity}|{sid}|{now_ms}")
+        val session = AuthenticatedSessionV1(
+            session_id: SessionId(value: sid),
+            realm: RealmId(value: self.realm),
+            principal: PrincipalId(value: principal),
+            device_id: DeviceId(value: device_id),
+            session_generation: 1,
+            policy_revision: 1,
+            expires_at_ms: now_ms + ttl_ms,
+            revoked: false,
+            assurance: assurance.to_text()
+        )
+        val handle = BrokerClientHandleV1(
+            handle_token: token,
+            caller_identity: caller_identity,
+            incarnation: self.incarnation,
+            session_id: sid,
+            session_generation: 1
+        )
+        self.sessions[sid] = session
+        self.handles[token] = handle
+        Ok(handle)
+
+    fn _authorize_handle(caller_identity: text, handle: BrokerClientHandleV1, now_ms: i64) -> Result<AuthenticatedSessionV1, ProviderErrorV1>:
+        if self.locked:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                "ssecd",
+                "broker is locked"
+            ))
+        if handle.incarnation != self.incarnation:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.KeyInvalidated,
+                "ssecd",
+                "stale handle from prior broker incarnation"
+            ))
+        if not self.handles.contains_key(handle.handle_token):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                "ssecd",
+                "unknown or revoked broker handle"
+            ))
+        val stored_handle = self.handles[handle.handle_token]
+        if stored_handle.caller_identity != caller_identity:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                "ssecd",
+                "caller identity '{caller_identity}' does not own broker handle"
+            ))
+        if not self.sessions.contains_key(stored_handle.session_id):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                "ssecd",
+                "session missing or revoked"
+            ))
+        val sess = self.sessions[stored_handle.session_id]
+        if not sess.is_active_at(now_ms, stored_handle.session_generation, 1):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                "ssecd",
+                "session expired, revoked, or generation mismatch"
+            ))
+        Ok(sess)
+
+    pub me bind_session_key(
+        caller_identity: text,
+        handle: BrokerClientHandleV1,
+        provider_id: text,
+        key_id: text,
+        req_purpose: KeyPurpose,
+        seed_32: [u8],
+        now_ms: i64
+    ) -> Result<BoundKeyHandleV1, ProviderErrorV1>:
+        val _sess = self._authorize_handle(caller_identity, handle, now_ms)?
+        val req = ProviderRequirementV1.software_identity(req_purpose)
+        val bound = self.registry.open_software_key(provider_id, key_id, req, AlgorithmPolicyV1.default_policy(), seed_32)?
+        self.key_handles[key_id] = bound
+        Ok(bound)
+
+    pub me acquire_lease(
+        caller_identity: text,
+        handle: BrokerClientHandleV1,
+        req: BrokerLeaseRequestV1,
+        now_ms: i64
+    ) -> Result<CredentialLeaseV1, ProviderErrorV1>:
+        val sess = self._authorize_handle(caller_identity, handle, now_ms)?
+        if self.leases.len() >= self.max_leases:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.ProviderUnavailable,
+                "ssecd",
+                "broker lease table capacity reached"
+            ))
+        if req.ttl_ms <= 0:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "ssecd",
+                "lease ttl must be positive"
+            ))
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        var lease_exp = now_ms + req.ttl_ms
+        if lease_exp > sess.expires_at_ms:
+            lease_exp = sess.expires_at_ms
+        val lid = "lease-{self.incarnation}-{seq}"
+        val lease = CredentialLeaseV1(
+            lease_id: lid,
+            session_id: sess.session_id,
+            session_generation: sess.session_generation,
+            target: req.target,
+            purpose: req.purpose,
+            audience: req.audience,
+            scope: req.scope,
+            expires_at_ms: lease_exp
+        )
+        self.leases[lid] = lease
+        Ok(lease)
+
+    pub fn sign_with_bound_key(
+        caller_identity: text,
+        handle: BrokerClientHandleV1,
+        key_id: text,
+        purpose: KeyPurpose,
+        payload: [u8],
+        now_ms: i64
+    ) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        val _sess = self._authorize_handle(caller_identity, handle, now_ms)?
+        if not self.key_handles.contains_key(key_id):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.KeyInvalidated,
+                "ssecd",
+                "bound key '{key_id}' not found"
+            ))
+        val kh = self.key_handles[key_id]
+        match purpose:
+            KeyPurpose.SshUserAuth: self.registry.sign_ssh_auth(kh, payload)
+            KeyPurpose.DeviceEnrollment: self.registry.sign_device_challenge(kh, payload)
+            KeyPurpose.GrantIssuance: self.registry.sign_grant(kh, payload)
+            KeyPurpose.OidcSigning: self.registry.sign_oidc_assertion(kh, payload)
+            KeyPurpose.TrustBundlePublication: self.registry.sign_trust_bundle(kh, payload)
+            _:
+                Err(ProviderErrorV1.new(
+                    ProviderErrorCode.UnsupportedRequirement,
+                    "ssecd",
+                    "purpose '{purpose.domain_label()}' is not a direct signing operation"
+                ))
+
+    pub me try_begin_single_flight_refresh(session_id: text) -> bool:
+        if self.inflight_refreshes.contains_key(session_id) and self.inflight_refreshes[session_id]:
+            return false
+        self.inflight_refreshes[session_id] = true
+        true
+
+    pub me finish_single_flight_refresh(session_id: text):
+        self.inflight_refreshes[session_id] = false
+
+    # Lock / logout: revokes all active handles & leases, advances session generation, and wipes keys.
+    pub me lock_and_revoke_all():
+        self.locked = true
+        self.registry.wipe_all_software_keys()
+        for sid in self.sessions.keys():
+            val old = self.sessions[sid]
+            self.sessions[sid] = AuthenticatedSessionV1(
+                session_id: old.session_id,
+                realm: old.realm,
+                principal: old.principal,
+                device_id: old.device_id,
+                session_generation: old.session_generation + 1,
+                policy_revision: old.policy_revision,
+                expires_at_ms: old.expires_at_ms,
+                revoked: true,
+                assurance: old.assurance
+            )
+        self.handles = {}
+        self.leases = {}
+        self.inflight_refreshes = {}
+
+    pub me unlock():
+        self.locked = false

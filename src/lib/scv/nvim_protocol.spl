@@ -22,11 +22,13 @@
 # `new_text` is everything after the first "\nnew_text:\n" marker so edit
 # payloads may contain newlines.
 
+use app.io.mod.{file_exists}
 use std.scv.parser_session.{scv_parser_session_open, scv_parser_session_apply_edit,
     scv_parser_session_changed_ranges, scv_parser_session_checkpoint,
     scv_session_source, scv_session_tree_root, scv_session_edit_count,
     scv_session_last_edit}
 use std.scv.store.{scv_write_text}
+use std.scv.editor_ipc.{EditorIpc, ScvEditorEvent, scv_editor_ipc_open, scv_editor_ipc_poll, scv_editor_ipc_flush}
 
 fn scv_nvim_protocol_version() -> text:
     "scv/editor/v1"
@@ -274,6 +276,77 @@ fn scv_nvim_serve(root: text, requests: [text]) -> [text]:
         responses.push(resp)
     responses
 
+fn _scv_nvim_ipc_event_to_request(state: Dict<text, text>, ev: ScvEditorEvent) -> text:
+    if ev.kind == "buffer_open":
+        return scv_nvim_request("open_buffer", [
+            "path: {ev.path}", "language: simple", "grammar: simple",
+            "version: 1", "parser_hash: ipc"
+        ], ev.payload)
+    if ev.kind == "edit":
+        if state.contains_key(ev.path):
+            val old_len = scv_session_source(state[ev.path]).len()
+            return scv_nvim_request("apply_edit", [
+                "path: {ev.path}", "start_byte: 0", "old_end_byte: {old_len}"
+            ], ev.payload)
+        return scv_nvim_request("open_buffer", [
+            "path: {ev.path}", "language: simple", "grammar: simple",
+            "version: 1", "parser_hash: ipc"
+        ], ev.payload)
+    if ev.kind == "save_end" or ev.kind == "save":
+        return scv_nvim_request("save", ["path: {ev.path}"], "")
+    if ev.kind == "path_rename":
+        return scv_nvim_request("rename", ["path: {ev.path}", "to: {ev.path2}"], "")
+    if ev.kind == "refactor_txn":
+        var edit_fields: [text] = []
+        for ent in ev.entities:
+            val sep = ent.index_of("\t")
+            if sep >= 0:
+                val ep = ent[0:sep]
+                val body = ent[sep + 1:]
+                val parts = body.split("|")
+                if parts.len() >= 3:
+                    edit_fields.push("edit: {ep}|{parts[0]}|{parts[1]}|{parts[2]}")
+                elif state.contains_key(ep):
+                    val old_len = scv_session_source(state[ep]).len()
+                    edit_fields.push("edit: {ep}|0|{old_len}|{body}")
+        return scv_nvim_request("refactor_transaction", edit_fields, "")
+    if ev.kind == "nvim_request":
+        return ev.payload
+    ""
+
+pub fn scv_nvim_poll_ipc(root: text, state: Dict<text, text>, ipc: EditorIpc) -> (Dict<text, text>, EditorIpc, [text]):
+    val (polled_ipc, events) = scv_editor_ipc_poll(ipc)
+    var next_ipc = polled_ipc
+    var cur_state = state
+    var responses: [text] = []
+    for ev in events:
+        if ev.kind == "save_begin":
+            responses.push("status: ok\nop: save_begin\npath: {ev.path}\nauthority: {scv_nvim_authority()}\n")
+        elif ev.kind == "flush":
+            val (flushed_ipc, _drained) = scv_editor_ipc_flush(next_ipc)
+            next_ipc = flushed_ipc
+            responses.push("status: ok\nop: flush\nauthority: {scv_nvim_authority()}\n")
+        else:
+            val req = _scv_nvim_ipc_event_to_request(cur_state, ev)
+            if req == "":
+                responses.push(_scv_nvim_error(ev.kind, "unsupported ipc event"))
+            else:
+                val (next_state, resp) = scv_nvim_handle(root, cur_state, req)
+                cur_state = next_state
+                responses.push(resp)
+    (cur_state, next_ipc, responses)
+
+pub fn scv_nvim_serve_ipc(root: text, spool_path: text) -> text:
+    if spool_path == "" or not file_exists(spool_path):
+        return _scv_nvim_error("serve_ipc", "spool not found: {spool_path}")
+    val ipc = scv_editor_ipc_open(spool_path)
+    val state: Dict<text, text> = {}
+    val (_next_state, _next_ipc, responses) = scv_nvim_poll_ipc(root, state, ipc)
+    if responses.len() == 0:
+        return "status: ok\nop: serve_ipc\nresponses: 0\nauthority: {scv_nvim_authority()}\n"
+    responses.join("\n")
+
 export scv_nvim_protocol_version, scv_nvim_authority
 export scv_nvim_request, scv_nvim_req_field, scv_nvim_req_new_text, scv_nvim_resp_field
 export scv_nvim_hint_status, scv_nvim_handle, scv_nvim_serve
+export scv_nvim_poll_ipc, scv_nvim_serve_ipc

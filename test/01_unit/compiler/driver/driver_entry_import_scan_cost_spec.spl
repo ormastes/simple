@@ -31,11 +31,36 @@ use compiler.driver.driver_source_loading.{
     driver_entry_scan_cache_hit_count
 }
 use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
+use std.io_runtime.{env_get_nullable, env_remove_process}
 
 extern fn rt_file_read_text(path: text) -> text?
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_dir_create(path: text, recursive: bool) -> bool
 extern fn rt_env_set(key: text, value: text) -> bool
+
+fn _with_fallback_snapshot(root: text) -> (text?, text?, text?):
+    val prev_root = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT")
+    val prev_fallback = env_get_nullable("SIMPLE_SCV_FREEZE_FALLBACK")
+    val prev_mcdc = env_get_nullable("SIMPLE_MCDC_MODE")
+    val _ = rt_env_set("SIMPLE_SCV_SNAPSHOT_ROOT", root)
+    val _ = rt_env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    val _ = env_remove_process("SIMPLE_MCDC_MODE")
+    (prev_root, prev_fallback, prev_mcdc)
+
+fn _restore_fallback_snapshot(saved: (text?, text?, text?)):
+    val (prev_root, prev_fallback, prev_mcdc) = saved
+    if val root = prev_root:
+        val _ = rt_env_set("SIMPLE_SCV_SNAPSHOT_ROOT", root)
+    else:
+        val _ = env_remove_process("SIMPLE_SCV_SNAPSHOT_ROOT")
+    if val fallback = prev_fallback:
+        val _ = rt_env_set("SIMPLE_SCV_FREEZE_FALLBACK", fallback)
+    else:
+        val _ = env_remove_process("SIMPLE_SCV_FREEZE_FALLBACK")
+    if val mcdc = prev_mcdc:
+        val _ = rt_env_set("SIMPLE_MCDC_MODE", mcdc)
+    else:
+        val _ = env_remove_process("SIMPLE_MCDC_MODE")
 
 fn _fixture_source() -> text:
     var lines: [text] = [
@@ -82,21 +107,19 @@ fn check_fast_reject_is_wired() -> text:
     it, in the same idiom entry_closure_physical_source_dedup_spec.spl uses for
     the bucket set: the whole-content early-out, and a trimmed-line fast reject
     that returns BEFORE the comment scan on every non-import line."""
-    val loading = read_file_text("src/compiler/80.driver/driver_source_loading.spl")
+    val loading = read_file_text("src/compiler/80.driver/driver_entry_closure_core.spl")
     if loading == "":
-        return "could not read driver_source_loading.spl"
-    if not loading.contains("if not content.contains(\"use \") and not content.contains(\"import \"):"):
+        return "could not read driver_entry_closure_core.spl"
+    if not loading.contains("if not content.contains(\"use \") and not content.contains(\"import \") and") or not loading.contains("not content.contains(\" from \") and not content.contains(\"export \"):"):
         return "whole-content early-out missing from the import scan"
-    if not loading.contains("_driver_entry_import_line_needs_materialization"):
-        return "allocation-free per-line fast reject missing from the import scan"
-    if not loading.contains("content.index_of(\"\\n\", start) ?? content.len()"):
+    if not loading.contains("content.index_of(\"\\n\", start)"):
         return "runtime-text newline cursor missing from the import scan"
-    if not loading.contains("var next_triple_quote = content.index_of(\"\\\"\\\"\\\"\", 0) ?? -1"):
-        return "forward triple-quote cursor missing from the import scan"
+    if not loading.contains("var next_at: [i64] = [-2, -2, -2, -2, -2]"):
+        return "cached forward needle cursor missing from the import scan"
     if loading.contains("content.find(\"\\n\", start)") or loading.contains("content.find(\"\\\"\\\"\\\"\","):
         return "offset scans must use index_of; interpreter find ignores its start argument"
-    val reject_at = _spec_index_of(loading, "if not materialize_line:")
-    val slice_at = _spec_index_of(loading, "val raw_line = content[current_start:line_end]")
+    val reject_at = _spec_index_of(loading, "if not in_doc and not candidate:")
+    val slice_at = _spec_index_of(loading, "val (raw_line, line_char_end) = _driver_line_slice_v1(")
     val comment_at = _spec_index_of(loading, "val comment_at = _driver_text_index_of(scan_line, \"#\")")
     if reject_at < 0 or slice_at < 0 or comment_at < 0:
         return "could not locate fast reject, source slice, and comment scan"
@@ -171,19 +194,26 @@ describe "entry-closure import scan":
         val _ = rt_file_write_text(entry, "use dep\nfn main() -> i64:\n    1\n")
         val _ = rt_file_write_text(dep, "fn dep_value() -> i64:\n    2\n")
         driver_entry_scan_cache_reset()
+        val prev_native_entry = env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY")
         val _ = rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY", entry)
+        val saved_snapshot = _with_fallback_snapshot(dir + "/_fake_scv")
 
         val closure = _native_build_entry_closure(entry, [dir])
+        _restore_fallback_snapshot(saved_snapshot)
         expect(closure).to_equal([entry, dep])
+        # Within the BFS walk, importer_module(entry), import_specs(dep) after
+        # native_owner(dep), and importer_module(dep) reuse the 2 scanned entries
+        # (plus 1 traced-entry hit when SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1).
+        val expected_closure_hits = if (env_get_nullable("SIMPLE_NATIVE_BUILD_TRACE_CLOSURE") ?? "") == "1": 4 else: 3
         expect(driver_entry_scan_cache_read_count()).to_equal(2)
         expect(driver_entry_scan_cache_scan_count()).to_equal(2)
-        expect(driver_entry_scan_cache_hit_count()).to_equal(0)
+        expect(driver_entry_scan_cache_hit_count()).to_equal(expected_closure_hits)
 
         expect(_driver_collect_sources(entry).len()).to_be_greater_than(0)
         expect(_driver_collect_sources(dep).len()).to_be_greater_than(0)
         expect(driver_entry_scan_cache_read_count()).to_equal(2)
         expect(driver_entry_scan_cache_scan_count()).to_equal(2)
-        expect(driver_entry_scan_cache_hit_count()).to_equal(2)
+        expect(driver_entry_scan_cache_hit_count()).to_equal(expected_closure_hits + 2)
 
         # Once the closure paths have been materialized, releasing payloads
         # retains diagnostic counters but forces later parsing to own a fresh
@@ -192,29 +222,33 @@ describe "entry-closure import scan":
         expect(_driver_collect_sources(entry).len()).to_be_greater_than(0)
         expect(driver_entry_scan_cache_read_count()).to_equal(3)
         expect(driver_entry_scan_cache_scan_count()).to_equal(3)
-        expect(driver_entry_scan_cache_hit_count()).to_equal(2)
-        val _reset_env = rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY", "")
+        expect(driver_entry_scan_cache_hit_count()).to_equal(expected_closure_hits + 2)
+        if val saved_entry = prev_native_entry:
+            val _reset_env = rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY", saved_entry)
+        else:
+            val _reset_env = env_remove_process("SIMPLE_NATIVE_BUILD_ENTRY")
 
     it "wires the shared build-local scan cache into both closure BFS walkers":
         val driver = rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? ""
         val native_build = rt_file_read_text("src/app/io/_CliCompile/native_build_closure.spl") ?? ""
         val compile_targets = rt_file_read_text("src/app/io/_CliCompile/compile_targets.spl") ?? ""
-        val loading = rt_file_read_text("src/compiler/80.driver/driver_source_loading.spl") ?? ""
+        val closure_core = rt_file_read_text("src/compiler/80.driver/driver_entry_closure_core.spl") ?? ""
 
         expect(_native_build_entry_closure("", []).len()).to_equal(1)
-        # The cached vector remains immutable; closure-owned synthetic imports
-        # are appended to its explicit mutable copy below.
-        expect(driver).to_contain("val (_, cached_closure_imports, _, _) = _driver_cached_entry_source_scan(closure_src.path)")
-        expect(driver).to_contain("var closure_imports = cached_closure_imports")
+        expect(driver).to_contain("var closure_imports = driver_closure_import_specs_v1(closure_src.path)")
         expect(driver).to_not_contain("val closure_imports = _driver_entry_import_module_paths(closure_src.content)")
-        expect(native_build).to_contain("val (content, imports, siblings, _) = _driver_cached_entry_source_scan(f)")
+        expect(closure_core).to_contain("val (_, imports, siblings, _) = _driver_cached_entry_source_scan(path)")
+        expect(native_build).to_contain("var module_paths = driver_closure_import_specs_v1(f)")
+        expect(native_build).to_contain("if trace_closure and f == frozen_entry:\n            val (content, _, _, _) = _driver_cached_entry_source_scan(f)")
+        expect(native_build).to_not_contain("content_len=\{content.len()\}")
+        expect(native_build).to_not_contain("_driver_cached_entry_source_scan(f)\n            _cli_eprint(\"[native-build] closure timing")
         expect(native_build).to_not_contain("var import_scan_cache: Dict<text, [text]> = {}")
         expect(native_build).to_not_contain("var sibling_scan_cache: Dict<text, [text]> = {}")
         expect(native_build).to_not_contain("var module_paths = _driver_entry_import_module_paths(content)")
         expect(compile_targets).to_contain("driver_entry_scan_cache_reset()")
         expect(compile_targets).to_contain("driver_entry_scan_cache_release()")
-        expect(loading).to_contain("native_entry = rt_env_get(\"SIMPLE_NATIVE_BUILD_ENTRY\")")
-        expect(loading).to_contain("val (cached_content, _, _, _) = _driver_cached_entry_source_scan(p)")
-        expect(loading).to_contain("SIMPLE_NATIVE_BUILD_TRACE_CLOSURE_SCAN_PHASES")
-        expect(loading).to_contain("[closure-scan] phase={phase} path={path}")
+        expect(closure_core).to_contain("native_entry = sosix_env_get_nullable(\"SIMPLE_NATIVE_BUILD_ENTRY\")")
+        expect(closure_core).to_contain("val (cached_content, _, _, _) = _driver_cached_entry_source_scan(p)")
+        expect(closure_core).to_contain("SIMPLE_NATIVE_BUILD_TRACE_CLOSURE_SCAN_PHASES")
+        expect(closure_core).to_contain("[closure-scan] phase=\{phase\} path=\{path\}")
         expect(native_build).to_contain("driver_closure_scan_phase_trace(\"closure_node:start\", f)")

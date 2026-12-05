@@ -10,11 +10,10 @@ use compiler.frontend.core.ast_expr.*
 use std.string_core.{char_code}
 use compiler.frontend.trace_policy.{frontend_trace_suppressed}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_set, env_remove_process, file_read_nullable}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_set, env_remove_process}
 use compiler.core.types.{int_to_str}
 use compiler.frontend.core.flat_pool_codec.*
-use compiler.common.data.attribute_schema_v1.{AttributeStoreV1, AttrPlacementV1, attr_placement_from_token_v1, attr_placement_token_v1, attr_layout_from_token_v1, attr_store_detached_v1}
-use compiler.common.data.data_schema_resolver.{data_attr_storage_resolve_v1, data_policy_rules_from_sdn_v1}
+use compiler.frontend.core._AstExpr.expr_attr_switch.{expr_attr_switch_apply_env, expr_attr_switch_apply_config, expr_attr_switch_apply_sdn, expr_attr_switch_driver_latch, expr_attr_any_active, expr_attr_int_routed, expr_attr_extra_on, expr_attr_extra_read_routed, expr_attr_extra_write_routed, expr_attr_extra_read, expr_attr_extra_write, expr_attr_extra_rebuild, expr_attr_s_val_on, expr_attr_s_val_read_routed, expr_attr_s_val_write_routed, expr_attr_s_val_read, expr_attr_s_val_write, expr_attr_s_val_rebuild, expr_attr_op_on, expr_attr_op_note_read, expr_attr_op_note_write, expr_attr_op_read, expr_attr_op_write, expr_attr_op_retire, expr_attr_op_rebuild_begin}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}  # explicit: a glob is not an import-origin for surface projection
 
 # ===== Expression Kind Tags =====
@@ -105,16 +104,29 @@ var expr_args: [[i64]] = []
 var expr_call_type_args: [[i64]] = []
 var expr_arg_names: [[text]] = []
 var expr_stmts: [[i64]] = []
-var expr_asm_kinds: [[text]] = []
-var expr_asm_locations: [[text]] = []
-var expr_asm_clobbers: [[text]] = []
-var expr_asm_outputs: [[i64]] = []
+# Sparse side tables for EXPR_ASM metadata (<0.1% of nodes) to avoid dense empty list slots.
+var expr_asm_kinds: Dict<i64, [text]> = {}
+var expr_asm_locations: Dict<i64, [text]> = {}
+var expr_asm_clobbers: Dict<i64, [text]> = {}
+var expr_asm_outputs: Dict<i64, [i64]> = {}
 var expr_empty_i64: [i64] = []
 var expr_empty_text: [text] = []
 var expr_count_slot: [i64] = [0]
 var expr_mode_slots_ready: bool = false
 var expr_env_mirror_cached: bool = false
 var expr_trace_tags_cached: bool = false
+
+# Bridge-scoped arena read mode (flat_ast_bridge_phase3_snapshot_throughput_
+# 2026-08-31): while a flat_ast_to_module conversion holds this scope, expr
+# getters read the arena arrays instead of the SIMPLE_BOOTSTRAP_EXPR_* env
+# mirror (same lockstep contract as ast_decl_bridge_scope in decl_nodes.spl).
+var expr_bridge_scope: bool = false
+
+pub fn expr_bridge_scope_enter():
+    expr_bridge_scope = true
+
+pub fn expr_bridge_scope_exit():
+    expr_bridge_scope = false
 
 # ===== Arena Generation Diagnostics (lane L6, 2026-07-29) =====
 # Monotonic generation counter shared by the expr/stmt/decl parallel-array
@@ -206,6 +218,8 @@ fn expr_i64_list_split(raw: text) -> [i64]:
     result
 
 fn expr_env_mirror_enabled() -> bool:
+    if expr_bridge_scope:
+        return false
     if expr_mode_slots_ready:
         return expr_env_mirror_cached
     # Interpreter module variables may not persist between calls. Preserve its
@@ -381,335 +395,72 @@ fn expr_owner_span_set(idx: i64, value: i64):
     expr_span[idx] = value
     expr_i64_set(idx, "SPAN", value)
 pub fn expr_owner_int(idx: i64) -> i64:
-    if expr_attr_int_route[0] == 0:
+    if expr_attr_active[0] == 0 or not expr_attr_int_routed():
         return expr_i_val[idx]
     expr_op_or_int_get(idx)
 pub fn expr_owner_float(idx: i64) -> text: expr_f_val[idx]
 pub fn expr_owner_str(idx: i64) -> text: expr_s_val_get(idx)
 pub fn expr_owner_left(idx: i64) -> i64: expr_left[idx]
 pub fn expr_owner_right(idx: i64) -> i64: expr_right[idx]
-# Node attribute `extra` (AttrId compiler.ast#extra): 0.4% populated in real
-# parses, so it may live in a column or sparse-hash store instead of the owner
-# array. Default OFF (mode 0): no store is built and accessors take the array path.
-# Config text `extra=<direct|column|sparse_hash>` (env SIMPLE_NODE_ATTR) is resolved
-# once per expr_reset into the mode slot (an array slot, so the value persists
-# across interpreter calls).
-var expr_attr_extra_mode: [i64] = [0]
-var expr_attr_extra_stores: [AttributeStoreV1<i64>] = []
-var expr_attr_s_val_mode: [i64] = [0]
-var expr_attr_s_val_stores: [AttributeStoreV1<text>] = []
-# Node attribute `op` (AttrId compiler.ast#op): the `i_val` slot of BINARY (7),
-# UNARY (8) and COMPOUND_ASSIGN (24) nodes, 7.9% of the global id space, so
-# sparse_hash is the placement choice; column is supported for parity only (it
-# wins only with a per-tag-family index). Other tags keep `i_val` in the array.
-var expr_attr_op_mode: [i64] = [0]
-var expr_attr_op_stores: [AttributeStoreV1<i64>] = []
-# 1 when op is placed off the array or access counting is on: the only extra
-# per-read cost of `expr_owner_int` on the default path is this slot read.
-var expr_attr_int_route: [i64] = [0]
-# Access counters (env SIMPLE_NODE_ATTR_COUNT=1, resolved at expr_reset; default
-# off). Slots: extra reads, extra writes, s_val reads, s_val writes, op reads,
-# op writes. Cumulative for the process while on; zeroed when switched on.
-var expr_attr_count_on: [i64] = [0]
-var expr_attr_counts: [i64] = [0, 0, 0, 0, 0, 0]
-# Driver latch (C.2): [SIMPLE_NODE_ATTR, SIMPLE_NODE_ATTR_SDN, SIMPLE_NODE_ATTR_COUNT]
-# captured once by expr_attr_driver_latch; empty = read the env at each expr_reset.
-var expr_attr_latch: [text] = []
-# Side-array data layout (0 = soa, 1 = aos) from `layout=`; single-field stores
-# answer identically in both, multi-field AttrGroupStoreV1 stores honour it.
-var expr_attr_side_layout_mode: [i64] = [0]
+# 0 while every attribute is direct and counting is off: the accessors below then
+# read the owner arrays without calling the switch module. Refreshed after every
+# config change, all of which go through the wrappers in this file.
+var expr_attr_active: [i64] = [0]
 
-fn expr_attr_mode_of(token: text) -> Result<i64, text>:
-    match attr_placement_from_token_v1(token):
-        case Ok(p):
-            match p:
-                case Embedded: Ok(0)
-                case Column: Ok(1)
-                case SparseHash: Ok(2)
-                case ArrayIndex: Ok(3)
-                case _: Err("node-attr: {token} is unsupported: no safe element reference survives side-array growth or hash rehash")
-        case Err(e): Err(e)
+fn expr_attr_active_refresh():
+    var active = 0
+    if expr_attr_any_active():
+        active = 1
+    expr_attr_active = [active]
 
-fn expr_attr_layout_mode_of(token: text) -> Result<i64, text>:
-    match attr_layout_from_token_v1(token):
-        case Ok(l):
-            match l:
-                case Soa: Ok(0)
-                case Aos: Ok(1)
-        case Err(e): Err(e)
-
-# Side-array data layout selected by `layout=` (aos | soa); soa when unset.
-pub fn expr_attr_side_layout() -> text:
-    if expr_attr_side_layout_mode[0] == 1: return "aos"
-    "soa"
-
-fn expr_attr_nil_guard():
-    if expr_attr_extra_mode == nil or expr_attr_extra_mode.len() == 0:
-        expr_attr_extra_mode = [0]
-    if expr_attr_s_val_mode == nil or expr_attr_s_val_mode.len() == 0:
-        expr_attr_s_val_mode = [0]
-    if expr_attr_extra_stores == nil:
-        expr_attr_extra_stores = []
-    if expr_attr_s_val_stores == nil:
-        expr_attr_s_val_stores = []
-    if expr_attr_op_mode == nil or expr_attr_op_mode.len() == 0:
-        expr_attr_op_mode = [0]
-    if expr_attr_op_stores == nil:
-        expr_attr_op_stores = []
-    if expr_attr_int_route == nil or expr_attr_int_route.len() == 0:
-        expr_attr_int_route = [0]
-    if expr_attr_count_on == nil or expr_attr_count_on.len() == 0:
-        expr_attr_count_on = [0]
-    if expr_attr_counts == nil or expr_attr_counts.len() != 6:
-        expr_attr_counts = [0, 0, 0, 0, 0, 0]
-    if expr_attr_latch == nil:
-        expr_attr_latch = []
-    if expr_attr_side_layout_mode == nil or expr_attr_side_layout_mode.len() == 0:
-        expr_attr_side_layout_mode = [0]
-
-fn expr_attr_placement_of(mode: i64) -> AttrPlacementV1:
-    if mode == 1: return AttrPlacementV1.Column
-    if mode == 3: return AttrPlacementV1.ArrayIndex
-    AttrPlacementV1.SparseHash
-
-# Fail-closed gate: a pre-fix native build can corrupt generic store payloads
-# (doc/08_tracking/bug/native_erased_generic_optional_return_2026-11-15.md),
-# so a non-direct placement is used only after a fresh store round-trips
-# wide, small, negative, 3 (nil-sentinel collision check), and zero values.
-fn expr_attr_i64_round_trips(placement: AttrPlacementV1) -> bool:
-    match attr_store_detached_v1<i64>("self_check", placement):
-        case Ok(s):
-            var store = s
-            val _a = store.set(3, 9000000000)
-            val _b = store.set(5, 7)
-            val _c = store.set(8, -5)
-            val _d = store.set(9, 3)
-            val _e = store.set(0, 0)
-            val g3: Result<i64, text> = store.get(3)
-            val g5: Result<i64, text> = store.get(5)
-            val g8: Result<i64, text> = store.get(8)
-            val g9: Result<i64, text> = store.get(9)
-            val g0: Result<i64, text> = store.get(0)
-            match g3:
-                case Ok(v3):
-                    match g5:
-                        case Ok(v5):
-                            match g8:
-                                case Ok(v8):
-                                    match g9:
-                                        case Ok(v9):
-                                            match g0:
-                                                case Ok(v0):
-                                                    return v3 == 9000000000 and v5 == 7 and v8 == -5 and v9 == 3 and v0 == 0 and store.len() == 5 and store.retire(9) and not store.has(9)
-                                                case Err(_): return false
-                                        case Err(_): return false
-                                case Err(_): return false
-                        case Err(_): return false
-                case Err(_): return false
-        case Err(_): return false
-
-fn expr_attr_text_round_trips(placement: AttrPlacementV1) -> bool:
-    match attr_store_detached_v1<text>("self_check", placement):
-        case Ok(s):
-            var store = s
-            val _a = store.set(3, "round-trip")
-            val g: Result<text, text> = store.get(3)
-            match g:
-                case Ok(v): return v == "round-trip" and store.len() == 1
-                case Err(_): return false
-        case Err(_): return false
-
-fn expr_attr_self_check_failed(mode: i64):
-    val token = attr_placement_token_v1(expr_attr_placement_of(mode))
-    eprint("node-attr: {token} store failed its round-trip self-check on this build; staying on direct storage (see doc/08_tracking/bug/native_erased_generic_optional_return_2026-11-15.md)")
-
-# Config text: comma list of `<attr>=<direct|column|array_index|sparse_hash>` for
-# attr in extra, s_val, op, plus `layout=<aos|soa>` for multi-field side arrays
-# (default soa). Unknown attrs are ignored; an unknown or unsupported token
-# (array_ptr, hash_ptr) turns everything off.
+# Config entry points. They live here, not in the switch module, so the cached
+# flag can never be stale: apply, then refresh.
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
 pub fn expr_attr_apply_config(spec: text) -> Result<bool, text>:
-    expr_attr_nil_guard()
-    expr_attr_side_layout_mode[0] = 0
-    var extra_mode = 0
-    var s_mode = 0
-    var op_mode = 0
-    var layout_mode = 0
-    for part in spec.split(","):
-        val kv = part.trim().split("=")
-        if kv.len() != 2:
-            continue
-        val key = kv[0].trim()
-        if key != "extra" and key != "s_val" and key != "op" and key != "layout":
-            continue
-        val parsed = if key == "layout": expr_attr_layout_mode_of(kv[1].trim()) else: expr_attr_mode_of(kv[1].trim())
-        match parsed:
-            case Ok(m):
-                if key == "layout":
-                    layout_mode = m
-                elif key == "extra":
-                    extra_mode = m
-                elif key == "op":
-                    op_mode = m
-                else:
-                    s_mode = m
-            case Err(e):
-                expr_attr_side_layout_mode[0] = 0
-                expr_attr_extra_mode[0] = 0
-                expr_attr_s_val_mode[0] = 0
-                expr_attr_op_mode[0] = 0
-                expr_attr_int_route[0] = expr_attr_count_on[0]
-                unsafe:
-                    if expr_attr_extra_stores == nil:
-                        expr_attr_extra_stores = []
-                    else:
-                        expr_attr_extra_stores.clear()
-                    if expr_attr_s_val_stores == nil:
-                        expr_attr_s_val_stores = []
-                    else:
-                        expr_attr_s_val_stores.clear()
-                    if expr_attr_op_stores == nil:
-                        expr_attr_op_stores = []
-                    else:
-                        expr_attr_op_stores.clear()
-                return Err(e)
-    if op_mode != 0 and not expr_attr_i64_round_trips(expr_attr_placement_of(op_mode)):
-        expr_attr_self_check_failed(op_mode)
-        op_mode = 0
-    # Store first, then mode + route: a failed store must never leave mode != 0
-    # with an empty store list (next [0] access would be out of bounds).
-    expr_attr_op_mode[0] = 0
-    expr_attr_int_route[0] = expr_attr_count_on[0]
-    unsafe:
-        if expr_attr_op_stores == nil:
-            expr_attr_op_stores = []
-        else:
-            expr_attr_op_stores.clear()
-    if op_mode != 0:
-        match attr_store_detached_v1<i64>("op", expr_attr_placement_of(op_mode)):
-            case Ok(store): expr_attr_op_stores.push(store)
-            case Err(e): return Err(e)
-        expr_attr_op_mode[0] = op_mode
-        expr_attr_int_route[0] = 1
-    if extra_mode != 0 and not expr_attr_i64_round_trips(expr_attr_placement_of(extra_mode)):
-        expr_attr_self_check_failed(extra_mode)
-        extra_mode = 0
-    if s_mode != 0 and not expr_attr_text_round_trips(expr_attr_placement_of(s_mode)):
-        expr_attr_self_check_failed(s_mode)
-        s_mode = 0
-    expr_attr_extra_mode[0] = 0
-    expr_attr_s_val_mode[0] = 0
-    unsafe:
-        if expr_attr_extra_stores == nil:
-            expr_attr_extra_stores = []
-        else:
-            expr_attr_extra_stores.clear()
-        if expr_attr_s_val_stores == nil:
-            expr_attr_s_val_stores = []
-        else:
-            expr_attr_s_val_stores.clear()
-    if extra_mode != 0:
-        val placement = expr_attr_placement_of(extra_mode)
-        match attr_store_detached_v1<i64>("extra", placement):
-            case Ok(store): expr_attr_extra_stores.push(store)
-            case Err(e): return Err(e)
-        expr_attr_extra_mode[0] = extra_mode
-    if s_mode != 0:
-        val placement = expr_attr_placement_of(s_mode)
-        match attr_store_detached_v1("s_val", placement):
-            case Ok(store): expr_attr_s_val_stores.push(store)
-            case Err(e): return Err(e)
-        expr_attr_s_val_mode[0] = s_mode
-    expr_attr_side_layout_mode[0] = layout_mode
-    Ok(true)
+    val applied = expr_attr_switch_apply_config(spec)
+    expr_attr_active_refresh()
+    applied
 
-pub val EXPR_ATTR_TREE: text = "compiler.ast"
-pub val EXPR_ATTR_VIEW: text = "compiler.ast.Expr"
-
-# Placement selected by SDN `data_policy.rules` layout rows (subject
-# `compiler.ast.Expr.<attr>` site, `compiler.ast.Expr` type, `compiler.ast`
-# module or project), resolved through data_attr_storage_resolve_v1. The
-# `override_spec` (env SIMPLE_NODE_ATTR text) is applied after the rules, so it wins.
-# No rules and an empty override is the off identity. Any error leaves the switch off.
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
 pub fn expr_attr_apply_sdn(source: text, path: text, override_spec: text) -> Result<bool, text>:
-    var spec = ""
-    if source.trim() != "":
-        match data_policy_rules_from_sdn_v1(source, path, EXPR_ATTR_TREE):
-            case Ok(rules):
-                for attr in ["extra", "s_val", "op"]:
-                    match data_attr_storage_resolve_v1(EXPR_ATTR_TREE, EXPR_ATTR_VIEW, attr, rules, "direct"):
-                        case Ok(choice): spec = spec + attr + "=" + choice.choice + ","
-                        case Err(d):
-                            expr_attr_apply_config("")
-                            return Err("{d.subject}: {d.message}")
-            case Err(diags):
-                expr_attr_apply_config("")
-                var parts: [text] = []
-                for d in diags:
-                    parts.push("{d.subject}: {d.message}")
-                return Err(parts.join("; "))
-    expr_attr_apply_config(spec + override_spec)
+    val applied = expr_attr_switch_apply_sdn(source, path, override_spec)
+    expr_attr_active_refresh()
+    applied
 
-# expr_reset entry: rule file from env SIMPLE_NODE_ATTR_SDN (optional), then the
-# SIMPLE_NODE_ATTR override. Both unset is the off identity. When the driver has
-# latched (expr_attr_driver_latch), the latched values are used and env is not read.
-fn expr_attr_setting(slot: i64, name: text) -> text:
-    if expr_attr_latch.len() == 3:
-        return expr_attr_latch[slot]
-    env_get_nullable(name) ?? ""
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_apply_env() -> Result<bool, text>:
+    val applied = expr_attr_switch_apply_env()
+    expr_attr_active_refresh()
+    applied
 
-fn expr_attr_apply_env() -> Result<bool, text>:
-    expr_attr_nil_guard()
-    val override_spec = expr_attr_setting(0, "SIMPLE_NODE_ATTR")
-    val sdn_path = expr_attr_setting(1, "SIMPLE_NODE_ATTR_SDN")
-    val count_on = if expr_attr_setting(2, "SIMPLE_NODE_ATTR_COUNT") == "1": 1 else: 0
-    if count_on == 1 and expr_attr_count_on[0] == 0:
-        var i = 0
-        while i < 6:
-            expr_attr_counts[i] = 0
-            i = i + 1
-    expr_attr_count_on[0] = count_on
-    if sdn_path == "":
-        return expr_attr_apply_config(override_spec)
-    match file_read_nullable(sdn_path):
-        case Some(source): expr_attr_apply_sdn(source, sdn_path, override_spec)
-        case None:
-            expr_attr_apply_config("")
-            Err("SIMPLE_NODE_ATTR_SDN file not readable: {sdn_path}")
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_driver_latch() -> Result<bool, text>:
+    val applied = expr_attr_switch_driver_latch()
+    expr_attr_active_refresh()
+    applied
 
-pub fn expr_attr_extra_placement() -> text:
-    if expr_attr_extra_mode[0] == 1: return "column"
-    if expr_attr_extra_mode[0] == 2: return "sparse_hash"
-    if expr_attr_extra_mode[0] == 3: return "array_index"
-    "direct"
-
-# Entries held by the extra store; -1 when the switch is off (no store exists).
-pub fn expr_attr_extra_present() -> i64:
-    if expr_attr_extra_mode[0] == 0: return -1
-    expr_attr_extra_stores[0].len()
-
+# Node attributes `extra`, `s_val` and `op` may live off the owner arrays, in a
+# store held by expr_attr_switch.spl (default OFF: every accessor below takes the
+# array path). This file owns the arrays; the switch module owns the modes, the
+# stores, the counters and the config, and is reached through functions only.
 fn expr_extra_get(idx: i64) -> i64:
-    if expr_attr_count_on[0] != 0:
-        expr_attr_counts[0] = expr_attr_counts[0] + 1
-    if expr_attr_extra_mode[0] == 0:
-        return expr_extra[idx]
-    match expr_attr_extra_stores[0].get(idx):
-        case Ok(v): v
-        case Err(_): -1
+    if expr_attr_active[0] != 0 and expr_attr_extra_read_routed():
+        return expr_attr_extra_read(idx)
+    expr_extra[idx]
 
 fn expr_extra_put(idx: i64, value: i64):
-    if expr_attr_count_on[0] != 0:
-        expr_attr_counts[1] = expr_attr_counts[1] + 1
-    if expr_attr_extra_mode[0] == 0:
-        expr_extra[idx] = value
+    if expr_attr_active[0] != 0 and expr_attr_extra_write_routed():
+        expr_attr_extra_write(idx, value)
         return
-    if value == -1:
-        expr_attr_extra_stores[0].retire(idx)
-    else:
-        expr_attr_extra_stores[0].set(idx, value)
+    expr_extra[idx] = value
 
 # Dense array view for the pool snapshot codec.
 fn expr_extra_dense() -> [i64]:
-    if expr_attr_extra_mode[0] == 0:
+    if not expr_attr_extra_on():
         return expr_extra
     var out: [i64] = []
     var i = 0
@@ -720,59 +471,23 @@ fn expr_extra_dense() -> [i64]:
     out
 
 fn expr_extra_load(values: [i64]):
-    expr_attr_nil_guard()
-    if expr_attr_extra_mode[0] == 0:
+    if not expr_attr_extra_rebuild(values):
         expr_extra = values
-        return
-    unsafe:
-        if expr_attr_extra_stores == nil:
-            expr_attr_extra_stores = []
-        else:
-            expr_attr_extra_stores.clear()
-    match attr_store_detached_v1<i64>("extra", expr_attr_placement_of(expr_attr_extra_mode[0])):
-        case Ok(store): expr_attr_extra_stores.push(store)
-        case Err(_):
-            expr_attr_extra_mode[0] = 0
-            expr_extra = values
-            return
-    var i = 0
-    while i < values.len():
-        if values[i] != -1:
-            expr_attr_extra_stores[0].set(i, values[i])
-        i = i + 1
-
-pub fn expr_attr_s_val_placement() -> text:
-    if expr_attr_s_val_mode[0] == 1: return "column"
-    if expr_attr_s_val_mode[0] == 2: return "sparse_hash"
-    if expr_attr_s_val_mode[0] == 3: return "array_index"
-    "direct"
-
-pub fn expr_attr_s_val_present() -> i64:
-    if expr_attr_s_val_mode[0] == 0: return -1
-    expr_attr_s_val_stores[0].len()
+    expr_attr_active_refresh()
 
 fn expr_s_val_get(idx: i64) -> text:
-    if expr_attr_count_on[0] != 0:
-        expr_attr_counts[2] = expr_attr_counts[2] + 1
-    if expr_attr_s_val_mode[0] == 0:
-        return expr_s_val[idx]
-    match expr_attr_s_val_stores[0].get(idx):
-        case Ok(v): v
-        case Err(_): ""
+    if expr_attr_active[0] != 0 and expr_attr_s_val_read_routed():
+        return expr_attr_s_val_read(idx)
+    expr_s_val[idx]
 
 fn expr_s_val_put(idx: i64, value: text):
-    if expr_attr_count_on[0] != 0:
-        expr_attr_counts[3] = expr_attr_counts[3] + 1
-    if expr_attr_s_val_mode[0] == 0:
-        expr_s_val[idx] = value
+    if expr_attr_active[0] != 0 and expr_attr_s_val_write_routed():
+        expr_attr_s_val_write(idx, value)
         return
-    if value == "":
-        expr_attr_s_val_stores[0].retire(idx)
-    else:
-        expr_attr_s_val_stores[0].set(idx, value)
+    expr_s_val[idx] = value
 
 fn expr_s_val_dense() -> [text]:
-    if expr_attr_s_val_mode[0] == 0:
+    if not expr_attr_s_val_on():
         return expr_s_val
     var out: [text] = []
     var i = 0
@@ -783,70 +498,40 @@ fn expr_s_val_dense() -> [text]:
     out
 
 fn expr_s_val_load(values: [text]):
-    expr_attr_nil_guard()
-    if expr_attr_s_val_mode[0] == 0:
+    if not expr_attr_s_val_rebuild(values):
         expr_s_val = values
-        return
-    unsafe:
-        if expr_attr_s_val_stores == nil:
-            expr_attr_s_val_stores = []
-        else:
-            expr_attr_s_val_stores.clear()
-    match attr_store_detached_v1("s_val", expr_attr_placement_of(expr_attr_s_val_mode[0])):
-        case Ok(store): expr_attr_s_val_stores.push(store)
-        case Err(_):
-            expr_attr_s_val_mode[0] = 0
-            expr_s_val = values
-            return
-    var i = 0
-    while i < values.len():
-        if values[i] != "":
-            expr_attr_s_val_stores[0].set(i, values[i])
-        i = i + 1
+    expr_attr_active_refresh()
 
-pub fn expr_attr_op_placement() -> text:
-    if expr_attr_op_mode[0] == 1: return "column"
-    if expr_attr_op_mode[0] == 2: return "sparse_hash"
-    if expr_attr_op_mode[0] == 3: return "array_index"
-    "direct"
-
-# Entries held by the op store (one per op-family node); -1 when op is direct.
-pub fn expr_attr_op_present() -> i64:
-    if expr_attr_op_mode[0] == 0: return -1
-    expr_attr_op_stores[0].len()
-
+# `op` is the `i_val` slot of BINARY (7), UNARY (8) and COMPOUND_ASSIGN (24) nodes.
 fn expr_is_op_tag(idx: i64) -> bool:
     val t = expr_tag[idx]
     t == 7 or t == EXPR_UNARY or t == EXPR_COMPOUND_ASSIGN
 
 # Uncounted op/i_val read and write, used by the routed accessors and tag moves.
 fn expr_int_raw_get(idx: i64) -> i64:
-    if expr_attr_op_mode[0] == 0 or not expr_is_op_tag(idx):
+    if not expr_attr_op_on() or not expr_is_op_tag(idx):
         return expr_i_val[idx]
-    match expr_attr_op_stores[0].get(idx):
-        case Ok(v): v
-        case Err(_): 0
+    expr_attr_op_read(idx)
 
 fn expr_int_raw_set(idx: i64, value: i64):
-    if expr_attr_op_mode[0] == 0 or not expr_is_op_tag(idx):
+    if not expr_attr_op_on() or not expr_is_op_tag(idx):
         expr_i_val[idx] = value
         return
     expr_i_val[idx] = 0
-    expr_attr_op_stores[0].set(idx, value)
+    expr_attr_op_write(idx, value)
 
 fn expr_op_or_int_get(idx: i64) -> i64:
-    if expr_attr_count_on[0] != 0 and expr_is_op_tag(idx):
-        expr_attr_counts[4] = expr_attr_counts[4] + 1
+    if expr_is_op_tag(idx):
+        expr_attr_op_note_read()
     expr_int_raw_get(idx)
 
 fn expr_op_put(idx: i64, value: i64):
-    if expr_attr_count_on[0] != 0:
-        expr_attr_counts[5] = expr_attr_counts[5] + 1
+    expr_attr_op_note_write()
     expr_int_raw_set(idx, value)
 
 # Dense i_val view (op merged back) for the pool snapshot codec.
 fn expr_i_val_dense() -> [i64]:
-    if expr_attr_op_mode[0] == 0:
+    if not expr_attr_op_on():
         return expr_i_val
     var out: [i64] = []
     var i = 0
@@ -857,97 +542,48 @@ fn expr_i_val_dense() -> [i64]:
 
 # Split a dense i_val back into array + op store; expr_tag must already be installed.
 fn expr_i_val_load(values: [i64]):
-    expr_attr_nil_guard()
     expr_i_val = values
-    if expr_attr_op_mode[0] == 0:
+    # values is dense (op included), so staying direct is lossless.
+    val op_stored = expr_attr_op_rebuild_begin()
+    expr_attr_active_refresh()
+    if not op_stored:
         return
-    unsafe:
-        if expr_attr_op_stores == nil:
-            expr_attr_op_stores = []
-        else:
-            expr_attr_op_stores.clear()
-    match attr_store_detached_v1<i64>("op", expr_attr_placement_of(expr_attr_op_mode[0])):
-        case Ok(store): expr_attr_op_stores.push(store)
-        case Err(_):
-            # values is dense (op included), so falling back to direct is lossless.
-            expr_attr_op_mode[0] = 0
-            expr_attr_int_route[0] = expr_attr_count_on[0]
-            return
     var i = 0
     while i < values.len():
         if expr_is_op_tag(i):
             expr_int_raw_set(i, values[i])
         i = i + 1
 
-# [reads, writes] for attr extra / s_val / op; [-1, -1] when counting is off.
-pub fn expr_attr_access_counts(attr: text) -> [i64]:
-    expr_attr_nil_guard()
-    if expr_attr_count_on[0] == 0:
-        return [-1, -1]
-    var base = 4
-    if attr == "extra":
-        base = 0
-    if attr == "s_val":
-        base = 2
-    [expr_attr_counts[base], expr_attr_counts[base + 1]]
-
-# One line per process for placement decisions; "" when counting is off.
-pub fn expr_attr_access_summary() -> text:
-    expr_attr_nil_guard()
-    if expr_attr_count_on[0] == 0:
-        return ""
-    var parts: [text] = []
-    for attr in ["extra", "s_val", "op"]:
-        val c = expr_attr_access_counts(attr)
-        parts.push("{attr} reads={c[0]} writes={c[1]}")
-    "node-attr access: " + parts.join("; ")
-
-# C.2 driver adoption: capture SIMPLE_NODE_ATTR / SIMPLE_NODE_ATTR_SDN /
-# SIMPLE_NODE_ATTR_COUNT once (first call wins) and apply them; later expr_reset
-# calls reuse the latched values. A bad config is reported once and leaves it off.
-pub fn expr_attr_driver_latch() -> Result<bool, text>:
-    expr_attr_nil_guard()
-    if expr_attr_latch.len() == 3:
-        return Ok(true)
-    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR") ?? "")
-    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR_SDN") ?? "")
-    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR_COUNT") ?? "")
-    val r = expr_attr_apply_env()
-    match r:
-        case Ok(_): pass
-        case Err(e):
-            eprint("node-attr: config rejected, staying on direct storage: {e}")
-            expr_attr_latch[0] = ""
-            expr_attr_latch[1] = ""
-    r
-
-# Drop the driver latch so expr_reset reads the env again (tests, tool reuse).
-pub fn expr_attr_latch_clear():
-    expr_attr_nil_guard()
-    expr_attr_latch.clear()
-
 pub fn expr_owner_extra(idx: i64) -> i64: expr_extra_get(idx)
 pub fn expr_owner_args(idx: i64) -> [i64]: expr_args[idx]
 pub fn expr_owner_arg_names(idx: i64) -> [text]: expr_arg_names[idx]
-fn expr_owner_asm_kinds(idx: i64) -> [text]: expr_asm_kinds[idx]
-fn expr_owner_asm_clobbers(idx: i64) -> [text]: expr_asm_clobbers[idx]
-fn expr_owner_asm_outputs(idx: i64) -> [i64]: expr_asm_outputs[idx]
-fn expr_owner_asm_locations(idx: i64) -> [text]: expr_asm_locations[idx]
+fn expr_owner_asm_kinds(idx: i64) -> [text]:
+    if expr_asm_kinds.contains_key(idx): return expr_asm_kinds[idx]
+    expr_empty_text
+fn expr_owner_asm_clobbers(idx: i64) -> [text]:
+    if expr_asm_clobbers.contains_key(idx): return expr_asm_clobbers[idx]
+    expr_empty_text
+fn expr_owner_asm_outputs(idx: i64) -> [i64]:
+    if expr_asm_outputs.contains_key(idx): return expr_asm_outputs[idx]
+    expr_empty_i64
+fn expr_owner_asm_locations(idx: i64) -> [text]:
+    if expr_asm_locations.contains_key(idx): return expr_asm_locations[idx]
+    expr_empty_text
 pub fn expr_owner_stmts(idx: i64) -> [i64]: expr_stmts[idx]
 fn expr_owner_tag_set(idx: i64, value: i64):
-    if expr_attr_op_mode[0] == 0:
+    if expr_attr_active[0] == 0 or not expr_attr_op_on():
         expr_tag[idx] = value
         return
     # op placed off the array: move the i_val between store and array with the tag.
     val v = expr_int_raw_get(idx)
     if expr_is_op_tag(idx):
-        expr_attr_op_stores[0].retire(idx)
+        expr_attr_op_retire(idx)
     expr_tag[idx] = value
     expr_int_raw_set(idx, v)
 fn expr_owner_args_set(idx: i64, value: [i64]):
     expr_args[idx] = value
 pub fn expr_owner_int_set(idx: i64, value: i64):
-    if expr_attr_int_route[0] == 0:
+    if expr_attr_active[0] == 0 or not expr_attr_int_routed():
         expr_i_val[idx] = value
         return
     if expr_is_op_tag(idx):
@@ -1096,22 +732,10 @@ pub fn expr_reset():
         expr_stmts = []
     else:
         expr_stmts.clear()
-    if expr_asm_kinds == nil:
-        expr_asm_kinds = []
-    else:
-        expr_asm_kinds.clear()
-    if expr_asm_clobbers == nil:
-        expr_asm_clobbers = []
-    else:
-        expr_asm_clobbers.clear()
-    if expr_asm_outputs == nil:
-        expr_asm_outputs = []
-    else:
-        expr_asm_outputs.clear()
-    if expr_asm_locations == nil:
-        expr_asm_locations = []
-    else:
-        expr_asm_locations.clear()
+    expr_asm_kinds = {}
+    expr_asm_clobbers = {}
+    expr_asm_outputs = {}
+    expr_asm_locations = {}
     if expr_empty_i64 == nil:
         expr_empty_i64 = []
     if expr_empty_text == nil:
@@ -1166,20 +790,16 @@ fn expr_alloc(tag: i64, span_id: i64) -> i64:
     expr_span.push(span_id)
     expr_i_val.push(0)
     expr_f_val.push("")
-    if expr_attr_s_val_mode[0] == 0:
+    if expr_attr_active[0] == 0 or not expr_attr_s_val_on():
         expr_s_val.push("")
     expr_left.push(-1)
     expr_right.push(-1)
-    if expr_attr_extra_mode[0] == 0:
+    if expr_attr_active[0] == 0 or not expr_attr_extra_on():
         expr_extra.push(-1)
     expr_args.push(expr_empty_i64)
     expr_call_type_args.push(expr_empty_i64)
     expr_arg_names.push(expr_empty_text)
     expr_stmts.push(expr_empty_i64)
-    expr_asm_kinds.push(expr_empty_text)
-    expr_asm_clobbers.push(expr_empty_text)
-    expr_asm_outputs.push(expr_empty_i64)
-    expr_asm_locations.push(expr_empty_text)
     if expr_env_mirror_enabled():
         expr_i64_set(idx, "TAG", tag)
         expr_i64_set(idx, "SPAN", span_id)
@@ -1681,6 +1301,50 @@ pub fn expr_cast(value: i64, type_tag: i64, span_id: i64) -> i64:
 # which derives the pool list from this file and fails when one is not both
 # encoded and decoded. Do not add a pool here by hand without running it.
 
+fn flat_pool_enc_sparse_text_list(sparse: Dict<i64, [text]>) -> text:
+    val count = expr_tag.len()
+    var out: [[text]] = []
+    var i = 0
+    while i < count:
+        if sparse.contains_key(i):
+            out.push(sparse[i])
+        else:
+            out.push(expr_empty_text)
+        i = i + 1
+    flat_pool_enc_text_list(out)
+
+fn flat_pool_enc_sparse_i64_list(sparse: Dict<i64, [i64]>) -> text:
+    val count = expr_tag.len()
+    var out: [[i64]] = []
+    var i = 0
+    while i < count:
+        if sparse.contains_key(i):
+            out.push(sparse[i])
+        else:
+            out.push(expr_empty_i64)
+        i = i + 1
+    flat_pool_enc_i64_list(out)
+
+fn flat_pool_dec_sparse_text_list(r: FlatPoolReader) -> Dict<i64, [text]>:
+    val dense = flat_pool_dec_text_list(r)
+    var out: Dict<i64, [text]> = {}
+    var i = 0
+    while i < dense.len():
+        if dense[i].len() > 0:
+            out[i] = dense[i]
+        i = i + 1
+    out
+
+fn flat_pool_dec_sparse_i64_list(r: FlatPoolReader) -> Dict<i64, [i64]>:
+    val dense = flat_pool_dec_i64_list(r)
+    var out: Dict<i64, [i64]> = {}
+    var i = 0
+    while i < dense.len():
+        if dense[i].len() > 0:
+            out[i] = dense[i]
+        i = i + 1
+    out
+
 pub fn flat_expr_pools_dump() -> text:
     # Sub-blobs are collected and joined once. `out = out + <sub-blob>` across
     # ~165 pools re-copied the whole growing multi-megabyte blob on every pool,
@@ -1705,10 +1369,10 @@ pub fn flat_expr_pools_dump() -> text:
     parts = parts.push(flat_pool_enc_text_list(expr_arg_names))
     parts = parts.push(flat_pool_enc_i64_list(expr_args))
     parts = parts.push(flat_pool_enc_i64_list(expr_call_type_args))
-    parts = parts.push(flat_pool_enc_text_list(expr_asm_clobbers))
-    parts = parts.push(flat_pool_enc_text_list(expr_asm_kinds))
-    parts = parts.push(flat_pool_enc_text_list(expr_asm_locations))
-    parts = parts.push(flat_pool_enc_i64_list(expr_asm_outputs))
+    parts = parts.push(flat_pool_enc_sparse_text_list(expr_asm_clobbers))
+    parts = parts.push(flat_pool_enc_sparse_text_list(expr_asm_kinds))
+    parts = parts.push(flat_pool_enc_sparse_text_list(expr_asm_locations))
+    parts = parts.push(flat_pool_enc_sparse_i64_list(expr_asm_outputs))
     parts = parts.push(flat_pool_enc_i64(expr_count_slot))
     parts = parts.push(flat_pool_enc_i64(expr_empty_i64))
     parts = parts.push(flat_pool_enc_text(expr_empty_text))
@@ -1745,10 +1409,10 @@ pub fn flat_expr_pools_restore(r: FlatPoolReader) -> bool:
     expr_arg_names = flat_pool_dec_text_list_into(expr_arg_names, r)
     expr_args = flat_pool_dec_i64_list_into(expr_args, r)
     expr_call_type_args = flat_pool_dec_i64_list_into(expr_call_type_args, r)
-    expr_asm_clobbers = flat_pool_dec_text_list_into(expr_asm_clobbers, r)
-    expr_asm_kinds = flat_pool_dec_text_list_into(expr_asm_kinds, r)
-    expr_asm_locations = flat_pool_dec_text_list_into(expr_asm_locations, r)
-    expr_asm_outputs = flat_pool_dec_i64_list_into(expr_asm_outputs, r)
+    expr_asm_clobbers = flat_pool_dec_sparse_text_list(r)
+    expr_asm_kinds = flat_pool_dec_sparse_text_list(r)
+    expr_asm_locations = flat_pool_dec_sparse_text_list(r)
+    expr_asm_outputs = flat_pool_dec_sparse_i64_list(r)
     expr_count_slot = flat_pool_dec_i64_into(expr_count_slot, r)
     expr_empty_i64 = flat_pool_dec_i64_into(expr_empty_i64, r)
     expr_empty_text = flat_pool_dec_text_into(expr_empty_text, r)
@@ -1772,6 +1436,7 @@ pub fn flat_expr_pools_clear_chunks_v1() -> [text]:
     [ flat_pool_enc_i64(ast_gen_last_report_slot), flat_pool_enc_i64(ast_gen_slot), flat_pool_enc_i64(expr_env_mirror_high_slot)]
 
 export flat_expr_pools_dump, flat_expr_pools_restore, flat_expr_pools_clear_chunks_v1
+export expr_bridge_scope_enter, expr_bridge_scope_exit
 
 export expr_set_call_type_args, expr_owner_call_type_args
 
@@ -1793,10 +1458,10 @@ pub struct ExprStoreState:
     expr_call_type_args: [[i64]]
     expr_arg_names: [[text]]
     expr_stmts: [[i64]]
-    expr_asm_kinds: [[text]]
-    expr_asm_locations: [[text]]
-    expr_asm_clobbers: [[text]]
-    expr_asm_outputs: [[i64]]
+    expr_asm_kinds: Dict<i64, [text]>
+    expr_asm_locations: Dict<i64, [text]>
+    expr_asm_clobbers: Dict<i64, [text]>
+    expr_asm_outputs: Dict<i64, [i64]>
     expr_count_slot: [i64]
     asm_arm_archs: [[text]]
     asm_arm_os: [text]
@@ -1853,10 +1518,10 @@ pub fn expr_store_state_take() -> ExprStoreState:
     expr_call_type_args = []
     expr_arg_names = []
     expr_stmts = []
-    expr_asm_kinds = []
-    expr_asm_locations = []
-    expr_asm_clobbers = []
-    expr_asm_outputs = []
+    expr_asm_kinds = {}
+    expr_asm_locations = {}
+    expr_asm_clobbers = {}
+    expr_asm_outputs = {}
     expr_count_slot = [0]
     # bug=node_attr_expr_take_reuses_detached_values_2026_11_14:
     # The returned snapshot owns dense values. Replace the active detached
@@ -1864,6 +1529,8 @@ pub fn expr_store_state_take() -> ExprStoreState:
     # Keep the selected placement; these loaders also handle direct storage.
     expr_extra_load([])
     expr_s_val_load([])
+    # op too: expr_tag is empty here, so this only swaps in a fresh op store.
+    expr_i_val_load([])
     asm_arm_archs = []
     asm_arm_os = []
     asm_arm_abi = []

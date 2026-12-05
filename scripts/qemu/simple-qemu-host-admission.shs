@@ -1,6 +1,8 @@
 #!/bin/sh
 # Admit a QEMU host/accelerator pair without allowing host relabelling.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 settings_cmd=${script_dir}/simple-qemu-settings.shs
@@ -92,17 +94,17 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-if command -v "${qemu_binary}" >/dev/null 2>&1 || [ -x "${qemu_binary}" ]; then
-    if [ -x "${qemu_binary}" ]; then
+if command -v "${qemu_binary}" >/dev/null 2>&1 || { [ -f "${qemu_binary}" ] && [ -x "${qemu_binary}" ]; }; then
+    if [ -f "${qemu_binary}" ] && [ -x "${qemu_binary}" ]; then
         qemu_binary_resolved=$(CDPATH= cd -- "$(dirname -- "${qemu_binary}")" && pwd)/$(basename -- "${qemu_binary}")
     else
         qemu_binary_resolved=$(command -v "${qemu_binary}")
     fi
-    qemu_sha256=$(sha256sum "${qemu_binary_resolved}" | awk '{print $1}')
-    qemu_version=$("${qemu_binary_resolved}" --version 2>&1 | sed -n '1p')
+    qemu_sha256=$(host_sha256_file "${qemu_binary_resolved}" || :)
+    qemu_version=$("${qemu_binary_resolved}" --version </dev/null 2>&1 | sed -n '1p')
     [ -n "${qemu_version}" ] || qemu_version=unavailable
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-qemu-admission.XXXXXX")
-    if "${qemu_binary}" -accel help >"${scratch}/accel-help" 2>&1; then
+    if "${qemu_binary}" -accel help </dev/null >"${scratch}/accel-help" 2>&1; then
         if sed 's/[^A-Za-z0-9_]/ /g' "${scratch}/accel-help" | tr ' ' '\n' | grep -qx "${requested_accelerator}"; then
             advertised_status=pass
             advertised_reason=advertised
@@ -135,7 +137,7 @@ if command -v "${qemu_binary}" >/dev/null 2>&1 || [ -x "${qemu_binary}" ]; then
                 : >"${scratch}/probe-timed-out"
                 kill "${probe_pid}" 2>/dev/null || :
             fi
-        ) &
+        ) >/dev/null 2>&1 &
         watchdog_pid=$!
         if wait "${probe_pid}"; then
             probe_rc=0

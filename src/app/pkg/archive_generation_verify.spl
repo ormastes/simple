@@ -1,0 +1,77 @@
+# Verify the bytes of the members listed by an already authenticated active receipt.
+# The caller supplies a stable owned generation root and binds the receipt first.
+use app.pkg.archive_generation.{PACKAGE_GENERATION_MEMBER_INTEGRITY}
+use app.pkg.archive_paths.{PackageArchivePathSetV1}
+use app.pkg.release_sidecar.{_release_integer, _release_text}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1,
+    retained_file_read_exact_at, retained_file_identity_unchanged}
+
+@allow(primitive_api) # reason: exact verified count and byte total for receipt-listed files
+pub struct PackageGenerationByteProof:
+    file_count: i64
+    bytes: i64
+
+struct PackageGenerationMemberProof:
+    path: text
+    sha256: text
+    @allow(primitive_api) # reason: signed-archive-derived file byte count bounds only that retained file
+    size: i64
+
+fn verify_bound_generation_member_bytes(payload_root: text, receipt: SdnValue) -> Result<PackageGenerationByteProof, text>:
+    match receipt.get("member_integrity"):
+        case None: return Err("Active package receipt predates per-member SHA-256 evidence")
+        case Some(SdnValue.String(scheme)):
+            if scheme != PACKAGE_GENERATION_MEMBER_INTEGRITY:
+                return Err("Unsupported active package member integrity scheme")
+        case _: return Err("Invalid active package member integrity scheme")
+    val entries = match receipt.get("members"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Missing active package member inventory")
+    if entries.len() < 2 or entries.len() > 8194:
+        return Err("Active package member count exceeds archive contract")
+    if _release_text(entries[0], "path")? != "metadata/package.sdn" or
+            _release_text(entries[1], "path")? != "metadata/integrity.sdn":
+        return Err("Active package inventory lacks canonical metadata members")
+    var members: [PackageGenerationMemberProof] = []
+    var paths = PackageArchivePathSetV1.create()
+    var total = 0
+    for entry in entries:
+        val path = _release_text(entry, "path")?
+        paths.accept(path)?
+        val size = _release_integer(entry, "bytes")?
+        val sha256 = _release_text(entry, "sha256")?
+        if size < 0 or size > 1073741824 - total or not sha256_lower_hex_valid(sha256):
+            return Err("Invalid active package member byte evidence for '{path}'")
+        total = size + total
+        members.push(PackageGenerationMemberProof(path: path, sha256: sha256, size: size))
+    for member in members:
+        _verify_generation_member(payload_root, member)?
+    Ok(PackageGenerationByteProof(file_count: members.len(), bytes: total))
+
+fn _verify_generation_member(root: text, member: PackageGenerationMemberProof) -> Result<(), text>:
+    var retained = retained_file_open_under_root_v1(root, member.path, member.size as u64)?
+    val result = _verify_retained_generation_member(retained, member)
+    if not retained.close(): return Err("Cannot close verified package member '{member.path}'")
+    result
+
+fn _verify_retained_generation_member(retained: RetainedFile, member: PackageGenerationMemberProof) -> Result<(), text>:
+    if retained.size != member.size as u64:
+        return Err("Installed package member length differs for '{member.path}'")
+    var hash = sha256_stream_v1_new()
+    var offset = 0
+    while offset < member.size:
+        val remaining = member.size - offset
+        val count = if remaining < 65536: remaining else: 65536
+        val bytes = retained_file_read_exact_at(retained, offset as u64, count)?
+        if bytes.len() != count or not hash.update(bytes):
+            return Err("Cannot hash installed package member '{member.path}'")
+        offset = count + offset
+    retained_file_identity_unchanged(retained)?
+    match hash.finish_hex():
+        case Some(digest):
+            if digest == member.sha256: return Ok(())
+        case None: ()
+    Err("Installed package member SHA-256 differs for '{member.path}'")

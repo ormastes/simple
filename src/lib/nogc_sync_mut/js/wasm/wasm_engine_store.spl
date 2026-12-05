@@ -1,0 +1,209 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the interpreter hot loop.
+#![allow(primitive_api)]
+# Per-interpreter cache of decoded + instantiated wasm modules, keyed by the
+# JS instance object id (or module id for module-level probes), plus the
+# JS <-> slot value conversions the JS host bridge needs. Keeps the
+# host-side hook in interpreter_native.spl small.
+
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_f64, wasm_f64_bits, wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64}
+
+class WasmEngineStore:
+    instance_ids: [i64]
+    instances: [WasmInstance]
+    rejected_ids: [i64]
+    rejected_reasons: [text]
+    export_fn_ids: [i64]
+    export_fn_instance_ids: [i64]
+    last_slot: i64
+
+    static fn create() -> WasmEngineStore:
+        WasmEngineStore(instance_ids: [], instances: [], rejected_ids: [], rejected_reasons: [], export_fn_ids: [], export_fn_instance_ids: [], last_slot: -1)
+
+    me register_export_fn(fn_id: i64, instance_id: i64):
+        self.export_fn_ids.push(fn_id)
+        self.export_fn_instance_ids.push(instance_id)
+
+    fn instance_for_export_fn(fn_id: i64) -> i64:
+        var i = 0
+        while i < self.export_fn_ids.len():
+            if self.export_fn_ids[i] == fn_id:
+                return self.export_fn_instance_ids[i]
+            i = i + 1
+        -1
+
+    me find(instance_id: i64) -> i64:
+        val last = self.last_slot
+        if last >= 0 and last < self.instance_ids.len() and self.instance_ids[last] == instance_id:
+            return last
+        var i = 0
+        while i < self.instance_ids.len():
+            if self.instance_ids[i] == instance_id:
+                self.last_slot = i
+                return i
+            i = i + 1
+        return -1
+
+    fn rejection(instance_id: i64) -> text:
+        var i = 0
+        while i < self.rejected_ids.len():
+            if self.rejected_ids[i] == instance_id:
+                return self.rejected_reasons[i]
+            i = i + 1
+        ""
+
+    me reject(instance_id: i64, reason: text):
+        self.rejected_ids.push(instance_id)
+        self.rejected_reasons.push(reason)
+
+    me add(instance_id: i64, inst: WasmInstance) -> i64:
+        self.instance_ids.push(instance_id)
+        self.instances.push(inst)
+        self.last_slot = self.instance_ids.len() - 1
+        self.last_slot
+
+    # Drop entries whose JS owner object id is in `freed`, returning how many
+    # instantiated WasmInstance stores were reclaimed.
+    me sweep_freed(freed: [bool]) -> i64:
+        var keep_ids: [i64] = []
+        var keep_instances: [WasmInstance] = []
+        var removed = 0
+        var i = 0
+        while i < self.instance_ids.len():
+            val oid = self.instance_ids[i]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                removed = removed + 1
+            else:
+                keep_ids.push(oid)
+                keep_instances.push(self.instances[i])
+            i = i + 1
+        if removed > 0:
+            self.instance_ids = keep_ids
+            self.instances = keep_instances
+            self.last_slot = -1
+        var keep_rej_ids: [i64] = []
+        var keep_rej_reasons: [text] = []
+        var rej_removed = false
+        var ri = 0
+        while ri < self.rejected_ids.len():
+            val oid = self.rejected_ids[ri]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                rej_removed = true
+            else:
+                keep_rej_ids.push(oid)
+                keep_rej_reasons.push(self.rejected_reasons[ri])
+            ri = ri + 1
+        if rej_removed:
+            self.rejected_ids = keep_rej_ids
+            self.rejected_reasons = keep_rej_reasons
+        var keep_fn_ids: [i64] = []
+        var keep_fn_insts: [i64] = []
+        var fn_removed = false
+        var fi = 0
+        while fi < self.export_fn_ids.len():
+            val oid = self.export_fn_instance_ids[fi]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                fn_removed = true
+            else:
+                keep_fn_ids.push(self.export_fn_ids[fi])
+                keep_fn_insts.push(oid)
+            fi = fi + 1
+        if fn_removed:
+            self.export_fn_ids = keep_fn_ids
+            self.export_fn_instance_ids = keep_fn_insts
+        removed
+
+# Outcome of one engine call made on behalf of a JS export.
+class WasmJsCall:
+    handled: bool
+    status: i64
+    trap: text
+    results: [i64]
+    result_types: [i64]
+
+    static fn unhandled() -> WasmJsCall:
+        WasmJsCall(handled: false, status: 0, trap: "", results: [], result_types: [])
+
+# Decode `payload_hex` into an unlinked instance. Function and global imports
+# are resolved by the embedder (wasm_engine_link); table/memory imports are
+# not bridged yet and set an "unbridged: " trap. Malformed modules set
+# "decode: " so the bridge fails closed without running the legacy walker.
+pub fn wasm_engine_decode(payload_hex: text) -> WasmInstance:
+    val m = wasm_decode_module(wasm_hex_to_bytes(payload_hex))
+    var inst = wasm_instance_new(m)
+    if m.error != "":
+        inst.trap = "decode: " + m.error
+        return inst
+    if m.table_import_count > 0 or m.memory_import_count > 0:
+        inst.trap = "unbridged: table/memory imports are not bridged yet"
+    inst
+
+# Bind imported global values (JS numbers, in import order) and run the
+# module initialisers.
+pub fn wasm_engine_link(inst: WasmInstance, global_values: [f64]) -> WasmInstance:
+    if inst.trap != "":
+        return inst
+    var gi = 0
+    while gi < inst.module.global_import_count and gi < global_values.len():
+        inst.globals[gi] = wasm_js_number_to_slot(inst.module.globals[gi].value_type, global_values[gi])
+        gi = gi + 1
+    val init = wasm_instance_initialize(inst)
+    if init != "":
+        inst.trap = "init: " + init
+    inst
+
+# Index into `m.imports` of the n-th import of `kind`, or -1.
+pub fn wasm_import_of_kind(m: WasmModule, kind: i64, n: i64) -> i64:
+    var seen = 0
+    var i = 0
+    while i < m.imports.len():
+        if m.imports[i].kind == kind:
+            if seen == n:
+                return i
+            seen = seen + 1
+        i = i + 1
+    return -1
+
+# JS number -> slot value for a wasm value type (ToInt32 / ToNumber semantics
+# for i32/f32/f64; i64 takes the integral double until the BigInt boundary lands).
+pub fn wasm_js_number_to_slot(value_type: i64, x: f64) -> i64:
+    if value_type == WASM_T_F64:
+        return wasm_f64_bits(x)
+    if value_type == WASM_T_F32:
+        return wasm_f64_to_f32_bits(x)
+    val pos_inf = wasm_f64(0x7FF0000000000000)
+    val neg_inf = wasm_f64(0xFFF0000000000000)
+    if x != x or x == pos_inf or x == neg_inf:
+        return 0
+    val t = wasm_trunc_f64(x)
+    if value_type == WASM_T_I64:
+        if t >= 9223372036854775807.0 or t <= -9223372036854775808.0:
+            return 0
+        return t.to_i64()
+    # ToInt32: modulo 2^32
+    var m = t
+    if m >= 4294967296.0 or m <= -4294967296.0:
+        val q = wasm_trunc_f64(m / 4294967296.0)
+        m = m - q * 4294967296.0
+    wasm_wrap32(m.to_i64())
+
+# slot value -> JS number for a wasm value type.
+pub fn wasm_slot_to_js_number(value_type: i64, v: i64) -> f64:
+    if value_type == WASM_T_F64:
+        return wasm_f64(v)
+    if value_type == WASM_T_F32:
+        return wasm_f32_to_f64(v)
+    v.to_f64()
+
+# "out of bounds memory access" -> "out-of-bounds-memory-access"
+pub fn wasm_trap_slug(trap: text) -> text:
+    trap.replace(" ", "-")
+
+export WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug

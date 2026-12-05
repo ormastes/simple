@@ -1,0 +1,346 @@
+"""
+## Purpose and audience
+Unit specification for handle-backed node attribute stores (`StableAttrI64StoreV2`,
+`StableAttrTextStoreV2`, `StableAttrStoreV2<T>`) across all 6 placements including
+`array_ptr` and `hash_ptr`, transactional live backing switches, handle lifetime
+rejection (wrong owner, incarnation reset, stale handle, generation exhaustion),
+snapshot lease retention/reclamation, physical pins, and migration budget guards.
+Category: Compiler / Data Storage.
+"""
+# @cover src/compiler/00.common/data/stable_attr_store_v2.spl
+# @cover src/compiler/00.common/data/representation_migration.spl
+# @req PTR-SWITCH-01 PTR-TX-01 PTR-API-01 PTR-LIFE-01
+
+use std.spec.*
+use compiler.common.data.attribute_schema_v1.{
+    AttrPlacementV1, attr_placement_from_token_v1, attr_placement_token_v1
+}
+use compiler.common.data.representation_migration.{
+    MigrationReceiptV1, MigrationBudgetGuardV1,
+    migration_coordinator_new_v1, migration_budget_guard_new_v1,
+    migration_guard_record_op_v1, migration_guard_record_switch_v1,
+    migration_guard_check_v1,
+    migration_acquire_physical_pin_v1, migration_release_physical_pin_v1,
+    migration_has_physical_pin_v1,
+    migration_stage_v1, migration_validate_v1, migration_commit_v1,
+    migration_commit_receipt_v1
+}
+use compiler.common.data.stable_attr_store_v2.{
+    AttrHandleV2, attr_handle_equal_v2, attr_handle_key_v2,
+    HandleAccessErrorV2, handle_access_error_token_v2,
+    stable_attr_i64_store_v2, stable_attr_i64_store_with_owner_v2, stable_attr_i64_store_for_token_v2,
+    stable_attr_text_store_v2, stable_attr_text_store_for_token_v2,
+    stable_attr_store_v2
+}
+
+val ALL_SIX_TOKENS = ["direct", "column", "array_index", "sparse_hash", "array_ptr", "hash_ptr"]
+
+describe "StableAttrI64StoreV2 across all 6 placements (PTR-SWITCH-01, PTR-API-01)":
+    it "supports read, write, valid zero, wide values, negative values, and retire on all 6 placements":
+        # @req PTR-SWITCH-01 PTR-API-01
+        step("Exercise every placement token including array_ptr and hash_ptr")
+        for token in ALL_SIX_TOKENS:
+            var s = stable_attr_i64_store_for_token_v2("weight", token).unwrap()
+            expect(s.placement_token()).to_equal(token)
+            expect(s.has(0)).to_equal(false)
+            expect(s.get(0).is_err()).to_equal(true)
+
+            val h0 = s.set(0, 0).unwrap()
+            val h1 = s.set(1, 9000000000).unwrap()
+            val h2 = s.set(2, -5).unwrap()
+            expect(s.len()).to_equal(3)
+            expect(s.has(0)).to_equal(true)
+            expect(s.get(0).unwrap()).to_equal(0)
+            expect(s.get_handle(h0).unwrap()).to_equal(0)
+            expect(s.get_handle(h1).unwrap()).to_equal(9000000000)
+            expect(s.get_handle(h2).unwrap()).to_equal(-5)
+
+            expect(s.set_handle(h2, 77).unwrap()).to_equal(true)
+            expect(s.get(2).unwrap()).to_equal(77)
+            expect(s.len()).to_equal(3)
+
+            expect(s.retire(1).unwrap()).to_equal(true)
+            expect(s.has(1)).to_equal(false)
+            expect(s.len()).to_equal(2)
+            expect(s.retire(1).is_err()).to_equal(true)
+            expect(s.set(-1, 5).is_err()).to_equal(true)
+            expect(s.get(-1).is_err()).to_equal(true)
+
+            match s.get_handle(h1):
+                case Ok(_): expect(false).to_equal(true)
+                case Err(e): expect(handle_access_error_token_v2(e)).to_equal("stale")
+
+    it "preserves empty string distinct from absent on StableAttrTextStoreV2 and works on generic StableAttrStoreV2":
+        # @req PTR-API-01 PTR-SWITCH-01
+        step("Verify text store empty string presence and backing switch, plus generic store")
+        var ts = stable_attr_text_store_for_token_v2("label", "array_ptr").unwrap()
+        val h_empty = ts.set(4, "").unwrap()
+        val h_name = ts.set(9, "alpha").unwrap()
+        expect(ts.has(4)).to_equal(true)
+        expect(ts.has(5)).to_equal(false)
+        expect(ts.get(4).unwrap()).to_equal("")
+        expect(ts.get_handle(h_empty).unwrap()).to_equal("")
+        val receipt = ts.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
+        expect(receipt.committed).to_equal(true)
+        expect(ts.get_handle(h_empty).unwrap()).to_equal("")
+        expect(ts.get_handle(h_name).unwrap()).to_equal("alpha")
+
+        var gs = stable_attr_store_v2<i64>("gen_attr", AttrPlacementV1.ArrayPointer)
+        val gh = gs.set(3, 123).unwrap()
+        expect(gs.get_handle(gh).unwrap()).to_equal(123)
+        expect(gs.switch_backing_v2(AttrPlacementV1.HashPointer).is_ok()).to_equal(true)
+        expect(gs.get_handle(gh).unwrap()).to_equal(123)
+        expect(gs.semantic_revision).to_equal(1)
+        expect(gs.representation_epoch).to_equal(2)
+
+    it "bypasses hash probes on cached handle deref for hash_ptr and preserves handle map keys across switches":
+        # @req PTR-API-01 PTR-SWITCH-01
+        step("Verify handle equality and map-key stability across all 6 backings and hash-probe bypass")
+        var s = stable_attr_i64_store_v2("sym", AttrPlacementV1.ArrayPointer)
+        val h_a = s.set(10, 41).unwrap()
+        val key_before = attr_handle_key_v2(h_a)
+        var handle_map: Dict<text, i64> = {}
+        handle_map[key_before] = 4100
+
+        for target in [AttrPlacementV1.HashPointer, AttrPlacementV1.Column, AttrPlacementV1.SparseHash, AttrPlacementV1.Embedded, AttrPlacementV1.ArrayIndex, AttrPlacementV1.HashPointer]:
+            val r = s.switch_backing_v2(target, false, false, false)
+            expect(r.is_ok()).to_equal(true)
+            val h_now = s.handle_for(10).unwrap()
+            expect(attr_handle_equal_v2(h_a, h_now)).to_equal(true)
+            val key_now = attr_handle_key_v2(h_now)
+            expect(key_now).to_equal(key_before)
+            expect(handle_map.contains_key(key_now)).to_equal(true)
+            val mapped: i64 = handle_map[key_now]
+            expect(mapped).to_equal(4100)
+            expect(s.get_handle(h_a).unwrap()).to_equal(41)
+
+        # On hash_ptr: get(node) probes the hash table, get_handle(h) bypasses it.
+        val probes_before_node_get = s.hash_probe_count
+        expect(s.get(10).unwrap()).to_equal(41)
+        expect(s.hash_probe_count).to_equal(probes_before_node_get + 1)
+
+        val probes_before_handle_get = s.hash_probe_count
+        expect(s.get_handle(h_a).unwrap()).to_equal(41)
+        expect(s.hash_probe_count).to_equal(probes_before_handle_get)
+
+describe "Handle lifetime identity, owner checks, reset, and generation exhaustion (PTR-LIFE-01)":
+    it "rejects wrong-owner handles with identical slot and generation, and rejects handles after reset":
+        # @req PTR-LIFE-01
+        step("Create two independent stores with identical slot 0 / generation 1 and cross-deref")
+        var s1 = stable_attr_i64_store_with_owner_v2("x", 101, AttrPlacementV1.ArrayPointer, 100)
+        var s2 = stable_attr_i64_store_with_owner_v2("x", 202, AttrPlacementV1.ArrayPointer, 100)
+        val h1 = s1.set(0, 111).unwrap()
+        val h2 = s2.set(0, 222).unwrap()
+        expect(h1.slot_index).to_equal(h2.slot_index)
+        expect(h1.slot_generation).to_equal(h2.slot_generation)
+
+        match s2.get_handle(h1):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(handle_access_error_token_v2(e)).to_equal("wrong_owner")
+        expect(s2.get_handle(h2).unwrap()).to_equal(222)
+
+        step("Reset store 1 and verify incarnation bump rejects prior handles without affecting store 2")
+        val inc_before = s1.owner_incarnation
+        s1.reset()
+        expect(s1.owner_incarnation).to_equal(inc_before + 1)
+        match s1.get_handle(h1):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(handle_access_error_token_v2(e)).to_equal("retired_owner")
+        expect(s2.get_handle(h2).unwrap()).to_equal(222)
+
+    it "permanently retires a slot when generation saturates max_generation":
+        # @req PTR-LIFE-01
+        step("Use max_generation=3, recycle slot 0 until saturation, and verify slot 0 is permanently retired")
+        var s = stable_attr_i64_store_with_owner_v2("sat", 303, AttrPlacementV1.ArrayPointer, 3)
+        val h_gen1 = s.set(1, 10).unwrap()
+        expect(h_gen1.slot_index).to_equal(0)
+        expect(h_gen1.slot_generation).to_equal(1)
+        expect(s.retire(1).unwrap()).to_equal(true)
+
+        val h_gen2 = s.set(2, 20).unwrap()
+        expect(h_gen2.slot_index).to_equal(0)
+        expect(h_gen2.slot_generation).to_equal(2)
+        expect(s.retire(2).unwrap()).to_equal(true)
+
+        val h_gen3 = s.set(3, 30).unwrap()
+        expect(h_gen3.slot_index).to_equal(0)
+        expect(h_gen3.slot_generation).to_equal(3)
+        expect(s.retire(3).unwrap()).to_equal(true)
+
+        expect(s.is_slot_permanently_retired(0)).to_equal(true)
+        expect(s.exhausted_slot_count).to_equal(1)
+
+        match s.get_handle(h_gen3):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(handle_access_error_token_v2(e)).to_equal("generation_exhausted")
+
+        # Next allocation must allocate fresh slot 1 rather than reusing exhausted slot 0.
+        val h_fresh = s.set(4, 40).unwrap()
+        expect(h_fresh.slot_index).to_equal(1)
+        expect(h_fresh.slot_generation).to_equal(1)
+        expect(s.get_handle(h_fresh).unwrap()).to_equal(40)
+
+describe "Transactional backing switch, pins, snapshots, and budget guards (PTR-TX-01)":
+    it "aborts cleanly on OOM, cancel, and corrupt staging without changing epoch, revision, or values":
+        # @req PTR-TX-01
+        step("Populate store, inject OOM / cancel / corrupt switches, and assert zero partial mutation")
+        var s = stable_attr_i64_store_v2("tx", AttrPlacementV1.ArrayPointer)
+        val h1 = s.set(1, 100).unwrap()
+        val h2 = s.set(2, 200).unwrap()
+        val epoch0 = s.representation_epoch
+        val rev0 = s.semantic_revision
+        val calls0 = s.user_setter_calls
+
+        val oom_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, true, false, false)
+        expect(oom_res.unwrap_err()).to_equal("oom-during-stage")
+        expect(s.placement_token()).to_equal("array_ptr")
+        expect(s.representation_epoch).to_equal(epoch0)
+        expect(s.semantic_revision).to_equal(rev0)
+        expect(s.user_setter_calls).to_equal(calls0)
+
+        val cancel_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, true, false)
+        expect(cancel_res.unwrap_err()).to_equal("cancelled-before-publish")
+        expect(s.placement_token()).to_equal("array_ptr")
+        expect(s.representation_epoch).to_equal(epoch0)
+
+        val corrupt_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true)
+        expect(corrupt_res.unwrap_err()).to_equal("corrupt-staged-candidate")
+        expect(s.placement_token()).to_equal("array_ptr")
+        expect(s.representation_epoch).to_equal(epoch0)
+        expect(s.get_handle(h1).unwrap()).to_equal(100)
+        expect(s.get_handle(h2).unwrap()).to_equal(200)
+
+        step("Verify inject_corrupt still fails closed when first two entries hold equal values (0 and 0) and on text sentinel")
+        var eq_store = stable_attr_i64_store_v2("eq_corrupt", AttrPlacementV1.ArrayPointer)
+        val _e0 = eq_store.set(0, 0).unwrap()
+        val _e1 = eq_store.set(1, 0).unwrap()
+        expect(eq_store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true).unwrap_err()).to_equal("corrupt-staged-candidate")
+        expect(eq_store.representation_epoch).to_equal(1)
+
+        var txt_corrupt = stable_attr_text_store_v2("txt_corrupt", AttrPlacementV1.ArrayPointer)
+        val _tc = txt_corrupt.set(0, "__corrupt__").unwrap()
+        expect(txt_corrupt.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true).unwrap_err()).to_equal("corrupt-staged-candidate")
+        expect(txt_corrupt.get(0).unwrap()).to_equal("__corrupt__")
+
+        step("Verify pure committed switch bumps only representation_epoch, not semantic_revision or user_setter_calls")
+        val ok_receipt = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
+        expect(ok_receipt.committed).to_equal(true)
+        expect(ok_receipt.old_epoch).to_equal(epoch0)
+        expect(ok_receipt.new_epoch).to_equal(epoch0 + 1)
+        expect(ok_receipt.old_repr).to_equal("array_ptr")
+        expect(ok_receipt.new_repr).to_equal("hash_ptr")
+        expect(ok_receipt.element_count).to_equal(2)
+        expect(s.representation_epoch).to_equal(epoch0 + 1)
+        expect(s.semantic_revision).to_equal(rev0)
+        expect(s.user_setter_calls).to_equal(calls0)
+
+    it "blocks switch while physically pinned and retains leased snapshots across post-publish live writes":
+        # @req PTR-TX-01
+        step("Acquire physical pin, assert switch fails closed, then release pin")
+        var s = stable_attr_i64_store_v2("pin_snap", AttrPlacementV1.ArrayPointer)
+        s.set_max_retained_epochs(1)
+        val h1 = s.set(7, 42).unwrap()
+        val pin = s.acquire_physical_pin()
+        expect(s.has_physical_pin()).to_equal(true)
+        val blocked = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false)
+        expect(blocked.unwrap_err()).to_equal("pinned-address-blocks-switch")
+        expect(s.release_physical_pin(pin)).to_equal(true)
+        expect(s.has_physical_pin()).to_equal(false)
+
+        step("Acquire snapshot lease on epoch 1, switch to epoch 2, write live value 999, read old 42 from snapshot")
+        val lease1 = s.acquire_snapshot_lease()
+        val r1 = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
+        expect(r1.new_epoch).to_equal(2)
+        expect(s.retained_snapshot_count()).to_equal(1)
+
+        expect(s.set_handle(h1, 999).unwrap()).to_equal(true)
+        expect(s.get_handle(h1).unwrap()).to_equal(999)
+        expect(s.read_snapshot_v2(lease1, 7).unwrap()).to_equal(42)
+
+        step("Hit max_retained_epochs=1 cap with a second lease, then release lease1 to reclaim and proceed")
+        val lease2 = s.acquire_snapshot_lease()
+        val cap_err = s.switch_backing_v2(AttrPlacementV1.Column, false, false, false)
+        expect(cap_err.unwrap_err()).to_equal("retired-retention-cap-exceeded")
+        expect(s.representation_epoch).to_equal(2)
+
+        expect(s.release_snapshot_lease(lease1.lease_id)).to_equal(true)
+        expect(s.retained_snapshot_count()).to_equal(0)
+        match s.read_snapshot_v2(lease1, 7):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(handle_access_error_token_v2(e)).to_equal("snapshot_expired")
+
+        val r2 = s.switch_backing_v2(AttrPlacementV1.Column, false, false, false).unwrap()
+        expect(r2.new_epoch).to_equal(3)
+        expect(s.retained_snapshot_count()).to_equal(1)
+        expect(s.read_snapshot_v2(lease2, 7).unwrap()).to_equal(999)
+        expect(s.release_snapshot_lease(lease2.lease_id)).to_equal(true)
+        expect(s.retained_snapshot_count()).to_equal(0)
+
+    it "enforces migration budget guards, oscillation cooldowns, negative-param fail-closed, physical pins, and stale-commit-epoch":
+        # @req PTR-TX-01
+        step("Verify MigrationBudgetGuardV1 exact rejection reasons and negative parameter fail-closed checks")
+        var g = migration_budget_guard_new_v1(5, 3, 2, 2)
+        expect(migration_guard_check_v1(g, 2, 0).unwrap_err()).to_equal("insufficient-observation-window")
+        expect(migration_guard_check_v1(g, 5, 2).unwrap_err()).to_equal("retained-epoch-cap-exceeded")
+        expect(migration_guard_check_v1(g, -1, 0).unwrap_err()).to_equal("invalid-observation-param")
+        expect(migration_guard_check_v1(g, 5, -1).unwrap_err()).to_equal("invalid-observation-param")
+        expect(migration_guard_check_v1(g, 5, 0).is_ok()).to_equal(true)
+
+        # Clamped negative constructor params & zero max_retained_epochs boundary fail closed.
+        val clamped = migration_budget_guard_new_v1(-5, -3, -2, -1)
+        expect(clamped.min_obs_ops).to_equal(0)
+        expect(clamped.cooldown_ops).to_equal(0)
+        expect(clamped.max_switches).to_equal(0)
+        expect(clamped.max_retained_epochs).to_equal(0)
+        expect(migration_guard_check_v1(clamped, 10, 0).unwrap_err()).to_equal("invalid-budget-guard-param")
+
+        val bad_literal = MigrationBudgetGuardV1(
+            min_obs_ops: -1,
+            cooldown_ops: 0,
+            max_switches: 2,
+            max_retained_epochs: 2,
+            switches_done: 0,
+            ops_since_last_switch: 0
+        )
+        expect(migration_guard_check_v1(bad_literal, 10, 0).unwrap_err()).to_equal("invalid-budget-guard-param")
+
+        val zero_cap = migration_budget_guard_new_v1(0, 0, 2, 0)
+        expect(migration_guard_check_v1(zero_cap, 10, 0).unwrap_err()).to_equal("retained-epoch-cap-exceeded")
+
+        g = migration_guard_record_switch_v1(g)
+        expect(migration_guard_check_v1(g, 6, 0).unwrap_err()).to_equal("cooldown-active")
+        g = migration_guard_record_op_v1(g, 3)
+        expect(migration_guard_check_v1(g, 9, 0).is_ok()).to_equal(true)
+        g = migration_guard_record_switch_v1(g)
+        g = migration_guard_record_op_v1(g, 10)
+        expect(migration_guard_check_v1(g, 19, 0).unwrap_err()).to_equal("max-switches-reached")
+
+        step("Verify store refuses rapid oscillation when budget guard is enabled")
+        var s = stable_attr_i64_store_v2("osc", AttrPlacementV1.ArrayPointer)
+        s.set_budget_guard(migration_budget_guard_new_v1(2, 3, 2, 2))
+        val _h0 = s.set(1, 10).unwrap()
+        expect(s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap_err()).to_equal("insufficient-observation-window")
+        val _h1 = s.set(2, 20).unwrap()
+        expect(s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).is_ok()).to_equal(true)
+        # Immediate oscillation back is blocked by cooldown-active.
+        expect(s.switch_backing_v2(AttrPlacementV1.ArrayPointer, false, false, false).unwrap_err()).to_equal("cooldown-active")
+
+        step("Verify MigrationCoordinatorV1 physical pins, receipt emission, and stale-commit-epoch")
+        val coord = migration_coordinator_new_v1("array_ptr", 10, 555)
+        val cpin = migration_acquire_physical_pin_v1(coord)
+        expect(migration_has_physical_pin_v1(coord)).to_equal(true)
+        expect(migration_stage_v1(coord, 1, "hash_ptr", 10, 555, false, false).unwrap_err()).to_equal("incompatible-physical-pin-blocks-migration")
+        expect(migration_release_physical_pin_v1(coord, cpin)).to_equal(true)
+
+        expect(migration_stage_v1(coord, 1, "hash_ptr", 10, 555, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        # Simulate root advancing before commit -> must reject with stale-commit-epoch.
+        coord.root.epoch = 99
+        expect(migration_commit_v1(coord).unwrap_err()).to_equal("stale-commit-epoch")
+        coord.root.epoch = 1
+        val receipt = migration_commit_receipt_v1(coord).unwrap()
+        expect(receipt.committed).to_equal(true)
+        expect(receipt.old_epoch).to_equal(1)
+        expect(receipt.new_epoch).to_equal(2)
+        expect(receipt.old_repr).to_equal("array_ptr")
+        expect(receipt.new_repr).to_equal("hash_ptr")

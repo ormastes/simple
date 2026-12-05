@@ -4,6 +4,7 @@
 # Validation rules for MIR-to-VHDL lowering, package emission,
 # and tuple type handling. Extension of VhdlBackend via impl block.
 
+use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_types.{MirTypeKind}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
@@ -85,7 +86,7 @@ impl VhdlBackend:
                     if not target.? or not self.active_function_by_name.has(target.unwrap()):
                         return false
                     val callee = self.active_function_by_name[target.unwrap()]
-                    if vhdl_function_is_hardware_entity(callee) and callee.vhdl_metadata.has_clocked:
+                    if vhdl_function_is_hardware_entity(callee) and cold_vhdl_metadata_v1(callee.cold).has_clocked:
                         return false
                 case _:
                     return false
@@ -167,7 +168,7 @@ impl VhdlBackend:
                             val target = self.direct_vhdl_call_target(operand)
                             if target.? and self.active_function_by_name.has(target.unwrap()):
                                 val callee = self.active_function_by_name[target.unwrap()]
-                                val entity_boundary = caller.vhdl_metadata.has_clocked and vhdl_function_is_hardware_entity(callee)
+                                val entity_boundary = cold_vhdl_metadata_v1(caller.cold).has_clocked and vhdl_function_is_hardware_entity(callee)
                                 if not entity_boundary:
                                     helper_reachable[target.unwrap()] = true
                         case _: ()
@@ -185,7 +186,7 @@ impl VhdlBackend:
                                 val target = self.direct_vhdl_call_target(operand)
                                 if target.? and self.active_function_by_name.has(target.unwrap()):
                                     val callee = self.active_function_by_name[target.unwrap()]
-                                    if vhdl_function_is_hardware_entity(callee) and callee.vhdl_metadata.has_clocked:
+                                    if vhdl_function_is_hardware_entity(callee) and cold_vhdl_metadata_v1(callee.cold).has_clocked:
                                         continue
                                     if not helper_reachable.has(target.unwrap()):
                                         helper_reachable[target.unwrap()] = true
@@ -324,7 +325,7 @@ impl VhdlBackend:
         var blocks: Dict<i64, MirBlock> = {}
         for block in func.blocks:
             blocks[block.id.id] = block
-        val allow_clocked_state = func.has_vhdl_metadata and func.vhdl_metadata.has_clocked and not func.vhdl_metadata.clocked.has_reset
+        val allow_clocked_state = cold_has_vhdl_metadata_v1(func.cold) and cold_vhdl_metadata_v1(func.cold).has_clocked and not cold_vhdl_metadata_v1(func.cold).clocked.has_reset
         if allow_clocked_state and self.function_static_symbols(func).len() > 0:
             match self.validate_clocked_state_owner(func, blocks):
                 case Ok(_): pass
@@ -428,9 +429,9 @@ impl VhdlBackend:
             return Ok(())
         match func.signature.return_type.kind:
             case Tuple(elements):
-                if not func.has_vhdl_metadata:
+                if not cold_has_vhdl_metadata_v1(func.cold):
                     return Err(self.backend_error_at("Anonymous VHDL hardware tuple outputs require labels; write the return type as `(name: type, ...)` so output ports have a stable public API", Some(func.span)))
-                val fields = func.vhdl_metadata.return_fields
+                val fields = cold_vhdl_metadata_v1(func.cold).return_fields
                 if fields.len() < elements.len():
                     return Err(self.backend_error_at("Anonymous VHDL hardware tuple outputs require labels; write the return type as `(name: type, ...)` so output ports have a stable public API", Some(func.span)))
                 var field_index = 0
@@ -862,8 +863,8 @@ impl VhdlBackend:
         result
 
     fn vhdl_return_field_name(func: MirFunction, index: i64) -> text:
-        if func.has_vhdl_metadata:
-            val meta = func.vhdl_metadata
+        if cold_has_vhdl_metadata_v1(func.cold):
+            val meta = cold_vhdl_metadata_v1(func.cold)
             if index < meta.return_fields.len():
                 val label = meta.return_fields[index].label
                 if label.len() > 0:
@@ -892,7 +893,7 @@ impl VhdlBackend:
                     idx = idx + 1
                 Ok(VhdlReturnAbi(is_tuple: true, fields: fields))
             case Struct(symbol):
-                if not func.has_vhdl_metadata or not func.vhdl_metadata.flatten_struct_output:
+                if not cold_has_vhdl_metadata_v1(func.cold) or not cold_vhdl_metadata_v1(func.cold).flatten_struct_output:
                     return Ok(VhdlReturnAbi(is_tuple: false, fields: [
                         VhdlReturnField(name: "result_out",
                             type_: func.signature.return_type, index: 0,
@@ -945,7 +946,7 @@ impl VhdlBackend:
                     case _:
                         Err(self.backend_error("@flatten_struct_output requires a struct return type"))
             case _:
-                if func.has_vhdl_metadata and func.vhdl_metadata.flatten_struct_output:
+                if cold_has_vhdl_metadata_v1(func.cold) and cold_vhdl_metadata_v1(func.cold).flatten_struct_output:
                     return Err(self.backend_error("@flatten_struct_output requires a struct return type"))
                 Ok(VhdlReturnAbi(is_tuple: false, fields: [
                     VhdlReturnField(

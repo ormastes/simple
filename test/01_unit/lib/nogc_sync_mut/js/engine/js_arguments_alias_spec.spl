@@ -1,0 +1,167 @@
+# Sloppy-mode `arguments` aliasing (todo 632), node v22 as the oracle.
+# A mapped arguments object reads and writes the parameter bindings for the
+# indices that were passed; strict-mode functions and functions with
+# non-simple parameters get an unmapped snapshot. Each case runs on both the
+# tree-walking interpreter and the bytecode tier.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text; `bytecode` selects the tier.
+fn run_js_tier(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-arguments-alias-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            interpreter.bytecode.enabled = bytecode
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Bytecode functions compiled while running `source` on the chosen tier.
+fn bc_code_count(source: text, bytecode: bool) -> i64:
+    val logger = JsLogger.new("js-arguments-alias-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            interpreter.bytecode.enabled = bytecode
+            match interpreter.execute(statements):
+                Ok(_): interpreter.bytecode.codes.len()
+                Err(_): -1
+        Err(_): -2
+
+fn both_tiers(source: text) -> text:
+    val tree = run_js_tier(source, false)
+    val bc = run_js_tier(source, true)
+    if tree == bc:
+        return tree
+    "tree={tree} bytecode={bc}"
+
+describe "sloppy-mode arguments aliasing":
+    it "writes through arguments[i] to the parameter":
+        expect(both_tiers("function f(a){ arguments[0]=2; return a } var r = f(1);")).to_equal("2")
+        expect(both_tiers("function f(a, b){ arguments[1]='x'; return a + b } var r = f(1, 2);")).to_equal("1x")
+
+    it "reads a parameter write through arguments[i]":
+        expect(both_tiers("function f(a){ a=3; return arguments[0] } var r = f(1);")).to_equal("3")
+        expect(both_tiers("function f(a, b){ a = 10; b = 20; return Array.prototype.slice.call(arguments).join(',') } var r = f(1, 2);")).to_equal("10,20")
+        expect(both_tiers("function g(x){ return x } function f(a){ a = 9; return g.apply(null, arguments) } var r = f(1);")).to_equal("9")
+
+    it "maps only the indices that were passed":
+        expect(both_tiers("function f(a, b){ b=3; return String(arguments[1]) + arguments.length } var r = f(1);")).to_equal("undefined1")
+        expect(both_tiers("function f(a){ arguments[0]=5; return String(a) } var r = f();")).to_equal("undefined")
+
+    it "aliases through a callee that mutates the object":
+        expect(both_tiers("function g(x){ x[0]=9 } function f(a){ g(arguments); return a } var r = f(1);")).to_equal("9")
+
+    it "aliases through an arrow function's shared arguments":
+        expect(both_tiers("function f(a){ var g = () => { arguments[0] = 4; }; g(); return a } var r = f(1);")).to_equal("4")
+
+    it "keeps the last values after the call returns":
+        expect(both_tiers("function f(a){ a = 2; return arguments } var o = f(1); function h(z){ var q = z + 1; return q } h(7); var r = o[0];")).to_equal("2")
+
+    it "is unmapped after delete":
+        expect(both_tiers("function f(a){ delete arguments[0]; arguments[0]=5; return a } var r = f(1);")).to_equal("1")
+
+describe "unmapped arguments":
+    it "does not alias in a strict-mode function":
+        expect(both_tiers("function f(a){ 'use strict'; arguments[0]=2; return a } var r = f(1);")).to_equal("1")
+        expect(both_tiers("function f(a){ 'use strict'; a=2; return arguments[0] } var r = f(1);")).to_equal("1")
+
+    it "does not alias with non-simple parameters":
+        expect(both_tiers("function f(a, b=1){ arguments[0]=2; return a } var r = f(1);")).to_equal("1")
+        expect(both_tiers("function f(a, ...rest){ a=2; return arguments[0] } var r = f(1, 5);")).to_equal("1")
+
+    it "does not alias in a function nested in strict code":
+        expect(both_tiers("var r = (function(){ 'use strict'; function f(a){ arguments[0]=2; return a } return f(1); })();")).to_equal("1")
+        expect(both_tiers("class A { m(a){ arguments[0]=2; return a } } var r = new A().m(1);")).to_equal("1")
+
+describe "mapped arguments edge cases":
+    it "aliases update and compound assignment and var redeclaration":
+        expect(both_tiers("function f(a){ a++; a += 1; return arguments[0] } var r = f(1);")).to_equal("3")
+        expect(both_tiers("function f(a){ var a = 5; return arguments[0] } var r = f(1);")).to_equal("5")
+
+    it "does not write through to a returned call's reused frame":
+        expect(both_tiers("function f(a){return arguments} var o=f(1); function h(z){o[0]=9; return z} var r=h(7) + ',' + o[0];")).to_equal("7,9")
+
+    it "keeps active mapped arguments rooted across GC and sweeps unmapped ones":
+        for use_bc in [false, true]:
+            val logger = JsLogger.new("js-arguments-alias-gc", LogLevel.Error)
+            var interp = JsInterpreter.new(logger)
+            interp.bytecode.enabled = use_bc
+            val setup_keep = JsParser.new("var getA = (function(a){ arguments; arguments = null; return function(){ return a; }; })(10);", logger)
+            match setup_keep.parse_program():
+                Ok(stmts):
+                    val _ = interp.execute(stmts)
+                Err(e):
+                    expect(e.message).to_equal("")
+            expect(interp.margs_obj.len()).to_equal(1)
+            val kept_id = interp.margs_obj[0]
+            val _ = interp.collect_garbage()
+            expect(interp.margs_obj.len()).to_equal(1)
+            expect(interp.margs_index[kept_id]).to_equal(0)
+            val alloc_keep = JsParser.new("var o = {}; o[0] = 999; var r = getA();", logger)
+            match alloc_keep.parse_program():
+                Ok(stmts):
+                    val _ = interp.execute(stmts)
+                Err(e):
+                    expect(e.message).to_equal("")
+            match interp.lookup_global_value("r"):
+                Some(v): expect(js_to_string(v)).to_equal("10")
+                None: expect("missing r").to_equal("")
+
+            var interp2 = JsInterpreter.new(logger)
+            interp2.bytecode.enabled = use_bc
+            val setup_sweep = JsParser.new("var getB = (function(a){ var x = arguments; delete x[0]; x = null; arguments = null; return function(){ return a; }; })(10);", logger)
+            match setup_sweep.parse_program():
+                Ok(stmts):
+                    val _ = interp2.execute(stmts)
+                Err(e):
+                    expect(e.message).to_equal("")
+            expect(interp2.margs_obj.len()).to_equal(1)
+            val dead_id = interp2.margs_obj[0]
+            val reclaimed = interp2.collect_garbage()
+            expect(reclaimed >= 1).to_equal(true)
+            expect(interp2.margs_obj.len()).to_equal(0)
+            expect(interp2.margs_index[dead_id]).to_equal(-1)
+            val alloc_sweep = JsParser.new("var o = {}; o[0] = 999; var r = getB();", logger)
+            match alloc_sweep.parse_program():
+                Ok(stmts):
+                    val _ = interp2.execute(stmts)
+                Err(e):
+                    expect(e.message).to_equal("")
+            match interp2.lookup_global_value("r"):
+                Some(v): expect(js_to_string(v)).to_equal("10")
+                None: expect("missing r").to_equal("")
+
+    it "unmaps without clobbering parameter when Object.defineProperty installs an accessor":
+        expect(both_tiers("var r = (function(a){ Object.defineProperty(arguments, 0, { get: function(){ return 99; } }); var before = a; a = 55; return before + ':' + arguments[0] + ':' + a; })(10);")).to_equal("10:99:55")
+        expect(both_tiers("var r = (function(a){ Object.defineProperty(arguments, 0, { get: function(){ return 99; }, enumerable: false }); return a + ':' + arguments[0]; })(10);")).to_equal("10:99")
+        expect(both_tiers("var r = (function(a){ var seen = 0; Object.defineProperty(arguments, 0, { set: function(v){ seen = v; } }); arguments[0] = 77; return a + ':' + seen + ':' + String(arguments[0]); })(10);")).to_equal("10:77:undefined")
+        expect(both_tiers("var r = (function(a){ Object.defineProperty(arguments, 0, { value: 42 }); var mid = arguments[0]; a = 55; return mid + ':' + arguments[0] + ':' + a; })(10);")).to_equal("42:55:55")
+
+    it "reads live mapped parameter values in reflection, spread, assign, Array.from, and JSON":
+        expect(both_tiers("var r = (function(a){ var args = arguments; a = 77; return Object.getOwnPropertyDescriptor(args, 0).value + ':' + Object.values(args)[0] + ':' + Object.entries(args)[0][1] + ':' + Object.assign({}, args)[0] + ':' + ({...args})[0] + ':' + JSON.parse(JSON.stringify(args))[0] + ':' + Array.from(args)[0]; })(10);")).to_equal("77:77:77:77:77:77:77")
+        expect(both_tiers("var r = (function(a){ var args = arguments; delete args[0]; return String(Object.getOwnPropertyDescriptor(args, 0)); })(10);")).to_equal("undefined")
+
+    it "keeps directive prologue ending at var or function declarations before use strict":
+        expect(both_tiers("var r = (function(a){ var x = 1; 'use strict'; arguments[0] = 2; return a; })(1);")).to_equal("2")
+        expect(both_tiers("var r = (function(a){ var x; 'use strict'; arguments[0] = 2; return a; })(1);")).to_equal("2")
+        expect(both_tiers("var r = (function(a){ function g(){} 'use strict'; arguments[0] = 2; return a; })(1);")).to_equal("2")
+        expect(both_tiers("var r = (function(a){ 'use strict'; var x = 1; arguments[0] = 2; return a; })(1);")).to_equal("1")
+        expect(both_tiers("var r = (function(a){ 'use strict'; var x; arguments[0] = 2; return a; })(1);")).to_equal("1")
+
+describe "tier toggle":
+    it "really switches the bytecode tier":
+        expect(bc_code_count("function g(x){ return x + 1 } var r = g(1);", true) > 0).to_equal(true)
+        expect(bc_code_count("function g(x){ return x + 1 } var r = g(1);", false)).to_equal(0)

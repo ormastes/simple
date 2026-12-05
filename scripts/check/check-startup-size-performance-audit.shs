@@ -43,30 +43,12 @@ section_dec() {
     fi
 }
 
-avg_ms() {
-    cmd="$1"
-    runs="$2"
-    if ! have date; then
-        echo "n/a"
-        return
+measure_startup() {
+    if ! have python3; then
+        echo "status=unavailable reason=python3-missing"
+        return 2
     fi
-    i=0
-    total=0
-    ok=0
-    while [ "$i" -lt "$runs" ]; do
-        start="$(date +%s%N)"
-        if sh -c "$cmd" >/dev/null 2>&1; then
-            end="$(date +%s%N)"
-            total=$((total + (end - start)))
-            ok=$((ok + 1))
-        fi
-        i=$((i + 1))
-    done
-    if [ "$ok" -eq 0 ]; then
-        echo "fail"
-    else
-        awk "BEGIN {printf \"%.3f\", ($total / $ok) / 1000000}"
-    fi
+    python3 "$ROOT_DIR/scripts/check/lib/startup_process_measure.py" "$@"
 }
 
 write_sources() {
@@ -470,6 +452,10 @@ build_all() {
 marker_summary() {
     path="$1"
     if [ -f "$path" ]; then
+        if ! have strings || ! have rg; then
+            echo "unavailable"
+            return
+        fi
         markers="$(strings "$path" | rg -o 'rustls|openssl|boringssl|mbedtls|gnutls|ureq|regex|ratatui|crossterm|tauri|electron|browser|html_widgets|simple_native_all|libsimple_native_all' | sort | uniq -c | awk '{print $2 ":" $1}' | paste -sd ', ' - 2>/dev/null || true)"
         if [ -n "$markers" ]; then
             echo "$markers"
@@ -525,42 +511,6 @@ loaded_lib_bytes() {
     fi
 }
 
-run_status() {
-    cmd="$1"
-    if sh -c "$cmd" >/dev/null 2>&1; then
-        echo "ok"
-    else
-        echo "exit:$?"
-    fi
-}
-
-time_samples() {
-    cmd="$1"
-    out_path="$2"
-    runs="$3"
-    : >"$out_path"
-    if [ ! -x /usr/bin/time ] || ! have date; then
-        echo "sample=1 elapsed_s=0.000 max_rss_kb=0" >"$out_path"
-        return 0
-    fi
-    i=1
-    while [ "$i" -le "$runs" ]; do
-        start_ns="$(date +%s%N)"
-        time_line="$({ /usr/bin/time -f "max_rss_kb=%M" sh -c "$cmd" >/dev/null; } 2>&1 || true)"
-        end_ns="$(date +%s%N)"
-        elapsed_ns=$((end_ns - start_ns))
-        if [ "$elapsed_ns" -le 0 ]; then
-            elapsed_ns=1000
-        fi
-        elapsed_s="$(awk "BEGIN {printf \"%.6f\", $elapsed_ns / 1000000000}")"
-        max_rss="$(printf '%s\n' "$time_line" | sed -n 's/.*max_rss_kb=\([0-9][0-9]*\).*/\1/p' | tail -1)"
-        if [ -z "$max_rss" ]; then
-            max_rss=0
-        fi
-        echo "sample=$i elapsed_s=$elapsed_s max_rss_kb=$max_rss" >>"$out_path"
-        i=$((i + 1))
-    done
-}
 
 write_normalized_backend_samples() {
     sample_runs="${NORMALIZED_RUNS:-3}"
@@ -569,7 +519,14 @@ write_normalized_backend_samples() {
         echo "normalized_backend_samples_status=skip"
         return 0
     fi
-    time_samples "$BUILD_DIR/simple_tui_standalone" "$time_path" "$sample_runs"
+    if ! measure_startup --format samples --runs "$sample_runs" -- "$BUILD_DIR/simple_tui_standalone" >"$time_path"; then
+        echo "normalized_backend_samples_status=unavailable-or-failed"
+        return 0
+    fi
+    if grep -q 'max_rss_kb=unavailable' "$time_path"; then
+        echo "normalized_backend_samples_status=unavailable-rss"
+        return 0
+    fi
     with_timeout env SIMPLE_LIB="$ROOT_DIR/src" "$SIMPLE_BINARY" run src/app/wm_compare/backend_measurement_export.spl \
         --time-output "$time_path" \
         --out "$NORMALIZED_REPORT_PATH" \
@@ -620,13 +577,21 @@ write_gpu_device_backend_samples() {
 row() {
     name="$1"
     path="$2"
-    run_cmd="$3"
+    shift 2
+    elapsed="unavailable"
+    status="unavailable"
+    if result=$(measure_startup --format mean-ms --runs "$RUNS" "$@"); then
+        elapsed="$result"
+        status="ok"
+    else
+        status="${result:-status=unavailable reason=measurer-no-result}"
+    fi
     printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
         "$name" \
         "$(bytes_of "$path")" \
         "$(section_dec "$path")" \
-        "$(run_status "$run_cmd")" \
-        "$(avg_ms "$run_cmd" "$RUNS")" \
+        "$status" \
+        "$elapsed" \
         "$path" \
         "$(loaded_libs "$path")" \
         "$(loaded_lib_bytes "$path")" \
@@ -642,7 +607,8 @@ write_report() {
         echo "## Scope"
         echo
         echo "- Compares minimized C/asm counters with Simple hello and TUI lanes."
-        echo "- Measures stripped file size, \`size\` decimal sections, and average process runtime over $RUNS runs."
+        echo "- Measures stripped file size, \`size\` decimal sections, and mean direct launch-to-exit time over $RUNS successful runs (any failed run invalidates the row)."
+        echo "- Timing uses a monotonic clock. GNU time peak RSS observations for normalized samples run separately and unsupported collectors are unavailable."
         echo "- C mmap+argparse is the current baseline for preload-cache startup work."
         echo "- Network rows are minimal C socket baselines for future Simple TCP/UDP/HTTP/S size targets."
         echo
@@ -650,23 +616,23 @@ write_report() {
         echo
         echo "| Artifact | Bytes | Dec Section Bytes | Run Status | Avg Runtime ms | Path | Loaded Libs | Loaded Lib Bytes | Heavy Markers |"
         echo "|---|---:|---:|---|---:|---|---|---:|---|"
-        row "asm hello syscall" "$BUILD_DIR/hello_asm" "$BUILD_DIR/hello_asm"
-        row "C hello write" "$BUILD_DIR/hello_c" "$BUILD_DIR/hello_c"
-        row "C termios TUI" "$BUILD_DIR/tui_termios_c" "$BUILD_DIR/tui_termios_c"
-        row "C mmap preload argparse" "$BUILD_DIR/mmap_preload_argparse_c" "$BUILD_DIR/mmap_preload_argparse_c -f $BUILD_DIR/preload_fixture.bin"
-        row "Simple mmap preload argparse" "$BUILD_DIR/simple_mmap_preload" "$BUILD_DIR/simple_mmap_preload -f $BUILD_DIR/preload_fixture.bin"
-        row "C TCP connect" "$BUILD_DIR/tcp_connect_c" "$BUILD_DIR/tcp_connect_c"
-        row "Simple TCP connect" "$BUILD_DIR/simple_tcp_connect" "$BUILD_DIR/simple_tcp_connect"
-        row "C UDP send" "$BUILD_DIR/udp_send_c" "$BUILD_DIR/udp_send_c"
-        row "Simple UDP send" "$BUILD_DIR/simple_udp_send" "$BUILD_DIR/simple_udp_send"
-        row "C HTTP plain connect" "$BUILD_DIR/http_plain_c" "$BUILD_DIR/http_plain_c"
-        row "Simple HTTP plain connect" "$BUILD_DIR/simple_http_plain" "$BUILD_DIR/simple_http_plain"
-        row "C HTTPS OpenSSL connect" "$BUILD_DIR/https_openssl_c" "$BUILD_DIR/https_openssl_c"
-        row "Simple HTTPS OpenSSL core-c connect" "$BUILD_DIR/simple_https_openssl" "$BUILD_DIR/simple_https_openssl"
-        row "Simple HTTPS TLS core-c connect" "$BUILD_DIR/simple_https_tls" "$BUILD_DIR/simple_https_tls"
-        row "Simple hello core-c-bootstrap" "$BUILD_DIR/hello_simple" "$BUILD_DIR/hello_simple"
-        row "Simple standalone TUI core-c-bootstrap" "$BUILD_DIR/simple_tui_standalone" "$BUILD_DIR/simple_tui_standalone"
-        row "Simple full TUI app core-c-bootstrap" "$BUILD_DIR/simple_tui_app" "printf 'quit\\n' | $BUILD_DIR/simple_tui_app"
+        row "asm hello syscall" "$BUILD_DIR/hello_asm" --stdout-hex 48656c6c6f20576f726c640a --stderr-hex '' -- "$BUILD_DIR/hello_asm"
+        row "C hello write" "$BUILD_DIR/hello_c" --stdout-hex 48656c6c6f20576f726c640a --stderr-hex '' -- "$BUILD_DIR/hello_c"
+        row "C termios TUI" "$BUILD_DIR/tui_termios_c" -- "$BUILD_DIR/tui_termios_c"
+        row "C mmap preload argparse" "$BUILD_DIR/mmap_preload_argparse_c" -- "$BUILD_DIR/mmap_preload_argparse_c" -f "$BUILD_DIR/preload_fixture.bin"
+        row "Simple mmap preload argparse" "$BUILD_DIR/simple_mmap_preload" -- "$BUILD_DIR/simple_mmap_preload" -f "$BUILD_DIR/preload_fixture.bin"
+        row "C TCP connect" "$BUILD_DIR/tcp_connect_c" -- "$BUILD_DIR/tcp_connect_c"
+        row "Simple TCP connect" "$BUILD_DIR/simple_tcp_connect" -- "$BUILD_DIR/simple_tcp_connect"
+        row "C UDP send" "$BUILD_DIR/udp_send_c" -- "$BUILD_DIR/udp_send_c"
+        row "Simple UDP send" "$BUILD_DIR/simple_udp_send" -- "$BUILD_DIR/simple_udp_send"
+        row "C HTTP plain connect" "$BUILD_DIR/http_plain_c" -- "$BUILD_DIR/http_plain_c"
+        row "Simple HTTP plain connect" "$BUILD_DIR/simple_http_plain" -- "$BUILD_DIR/simple_http_plain"
+        row "C HTTPS OpenSSL connect" "$BUILD_DIR/https_openssl_c" -- "$BUILD_DIR/https_openssl_c"
+        row "Simple HTTPS OpenSSL core-c connect" "$BUILD_DIR/simple_https_openssl" -- "$BUILD_DIR/simple_https_openssl"
+        row "Simple HTTPS TLS core-c connect" "$BUILD_DIR/simple_https_tls" -- "$BUILD_DIR/simple_https_tls"
+        row "Simple hello core-c-bootstrap" "$BUILD_DIR/hello_simple" --stdout-hex 48656c6c6f20576f726c640a --stderr-hex '' -- "$BUILD_DIR/hello_simple"
+        row "Simple standalone TUI core-c-bootstrap" "$BUILD_DIR/simple_tui_standalone" -- "$BUILD_DIR/simple_tui_standalone"
+        row "Simple full TUI app core-c-bootstrap" "$BUILD_DIR/simple_tui_app" --stdin-hex 717569740a -- "$BUILD_DIR/simple_tui_app"
         echo
         echo "## Windows And SimpleOS Counterpart Notes"
         echo

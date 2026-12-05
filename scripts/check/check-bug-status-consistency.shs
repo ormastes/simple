@@ -1,8 +1,3 @@
-    # Sharded bug DB: scan the merged view (legacy + <dir>/db/*.sdn shards).
-    if [ -f "$scan_db" ] && [ -d "$scan_dir/db" ]; then
-        scan_merged=$(mktemp); sh "$(dirname "$0")/bug-db-shard.shs" merged "$scan_db" > "$scan_merged" || exit 2
-        scan_db="$scan_merged"
-    fi
 #!/bin/sh
 # check-bug-status-consistency.shs
 #
@@ -49,6 +44,7 @@ set -u
 
 ROOT=""
 SELFTEST_ONLY=0
+SELFTEST_FIXTURES=12
 while [ $# -gt 0 ]; do
     case "$1" in
         --root) ROOT="$2"; shift 2 ;;
@@ -60,10 +56,17 @@ done
 # ---------------------------------------------------------------- scan engine
 # Emits offender lines on stdout and the checked count on the last line as
 # "CHECKED <n>". Never prints a verdict itself.
-scan() {
+scan() (
     scan_dir="$1"
     scan_db="$scan_dir/bug_db.sdn"
-    [ -f "$scan_db" ] || scan_db=/dev/null
+    if [ -d "$scan_dir/db" ]; then
+        scan_merged=$(mktemp) || exit 2
+        trap 'rm -f "$scan_merged"' 0
+        sh "$(dirname "$0")/bug-db-shard.shs" merged "$scan_db" > "$scan_merged" || exit 2
+        scan_db="$scan_merged"
+    elif [ ! -f "$scan_db" ]; then
+        scan_db=/dev/null
+    fi
 
     nice -n 19 awk -v dbfile="$scan_db" -v dir="$scan_dir" '
     function normdoc(s) {
@@ -148,7 +151,7 @@ scan() {
         close(cmd)
         printf "CHECKED %d\n", checked + 0
     }'
-}
+)
 
 # ------------------------------------------------------------------ selftest
 selftest() {
@@ -249,12 +252,30 @@ DBEOF
         fails=$((fails + 1))
     fi
 
+    # 12 a shard supersedes the legacy status, and shard-only rows are checked.
+    d="$tdir/f12"; mkdir -p "$d/db"; mk_db "$d"
+    cat > "$d/db/fixture_open_bug.sdn" <<'DBEOF'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    fixture_open_bug, P1, fix-implemented-verification-pending, "a landed fix", src/x.spl, 0, NONE, 2026-08-17, 2026-08-18, true
+DBEOF
+    cat > "$d/db/fixture_shard_only.sdn" <<'DBEOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    fixture_shard_only, P2, open, "a sharded bug", src/z.spl, 0, NONE, 2026-08-18, 2026-08-18, true
+DBEOF
+    printf '# x\n\nStatus: FIXED\n' > "$d/fixture_open_bug.md"
+    printf '# z\n\nStatus: OPEN (P2)\n' > "$d/fixture_shard_only.md"
+    _out=$(scan "$d")
+    if [ "$?" -ne 0 ] || [ "$_out" != 'CHECKED 2' ]; then
+        echo "selftest FAIL: sharded status expected 2 checked/0 offenders, got: $_out"
+        fails=$((fails + 1))
+    fi
+
     rm -rf "$tdir"
     if [ "$fails" -ne 0 ]; then
         echo "selftest: $fails fixture(s) failed"
         return 1
     fi
-    echo "selftest: 11 fixtures passed"
+    echo "selftest: $SELFTEST_FIXTURES fixtures passed"
     return 0
 }
 
@@ -266,7 +287,7 @@ if [ "$SELFTEST_RC" -ne 0 ]; then
     exit 2
 fi
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 10 fixture(s) checked, 0 disagreement(s)"
+    echo "PASS — $SELFTEST_FIXTURES fixture(s) checked, 0 disagreement(s)"
     exit 0
 fi
 
@@ -285,7 +306,7 @@ if [ ! -d "$BUGDIR" ]; then
     exit 2
 fi
 
-OUT=$(scan "$BUGDIR")
+OUT=$(scan "$BUGDIR") || { echo "ERROR — nothing was checked"; exit 2; }
 CHECKED=$(printf '%s\n' "$OUT" | sed -n 's/^CHECKED //p')
 OFFENDERS=$(printf '%s\n' "$OUT" | grep -v '^CHECKED ')
 BAD=$(printf '%s\n' "$OUT" | grep -cv '^CHECKED ')

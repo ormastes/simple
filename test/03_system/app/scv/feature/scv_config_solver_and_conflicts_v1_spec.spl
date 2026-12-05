@@ -1,0 +1,424 @@
+# @req SCVN-C05
+# @req SCVN-P04
+# @req SCVN-P05
+# @req SCVN-H01
+# @req SCVN-H02
+# @req SCVN-H03
+# @req SCVN-H04
+# @cover src/lib/scv/solver_config_v1.spl 80%
+# @cover src/lib/scv/solver_conflict_store_v1.spl 80%
+# @cover src/lib/scv/solver_registered_host_v1.spl 80%
+# @cover src/lib/scv/hash_v1.spl 80%
+# @cover src/app/scv/solver_commands_v1.spl 80%
+# @manual_section SCV config 3-way solver, conflict store guarded reuse, validated host, and multi-hash
+
+"""
+# SCV Config Solver, Conflict Store, Validated Host, and Multi-Hash Specification
+
+**Requirements:** doc/02_requirements/feature/scv_full_phase2_2026-10-27.md
+**Plan:** doc/03_plan/app/tools/scv_sdn_solver_gateway_master_plan_2026-10-26.md
+**Design:** doc/05_design/scv_solver_host_v1_2026-10-27.md
+**Research:** doc/01_research/local/scv_full_phase2_2026-10-27.md
+
+## Overview
+
+Covers end-to-end acceptance for SDN 3-way config merging (`solve_config_v1`,
+`scv solve config`), durable conflict storage and guarded resolution reuse
+(`solver_conflict_store_v1`, `scv solve conflicts` / `resolve`), registered
+validated solving (`solve_registered_validated_v1`,
+`solve_registered_config_validated_v1`), and purpose-separated multi-hashing
+(`hash_v1` SHA-256, BLAKE3-256, XXH3-128, and GXHash-128 capability status).
+
+## Examples
+
+```simple
+val solved = solve_config_v1(req, pol, base, left, right)
+expect(solved.result.conflicts).to_equal([])
+expect(solved.candidate_sdn).to_contain("edit_debounce_ms: 250")
+```
+
+- Disjoint non-protected `config.sdn` edits merge cleanly and pass validated solve with a deterministic result key.
+- Protected security/privacy policy downgrades emit `CONFIG_POLICY_DOWNGRADE` and refuse candidate output.
+- Resolved conflict entries allow guarded reuse only when `base_model_id`, `left_model_id`, `right_model_id`, `policy_revision`, and `input_binding_key` match identically.
+- `hash_v1` produces consistent SHA-256, BLAKE3-256, and XXH3-128 digests and refuses malformed or mismatched alias verification fail-closed.
+
+## Recovery and troubleshooting
+
+- If `CONFIG_POLICY_DOWNGRADE` occurs, revert weakening edits to `allow_secure_downgrade`, `record_private_transcripts`, `llm_proposals`, `mandatory_grammar_download`, or `nested_thread_pools`.
+- If `scv_conflict_reuse_guarded_v1` returns `""`, the conflict is either unresolved or one of the model digests, `policy_revision`, or `routing_revision` changed; re-run conflict resolution under the new binding.
+- If `solve_registered_validated_v1` returns `needs_inputs`, verify `--lock-sha256` matches the SHA-256 of `config/scv-providers.lock.sdn`.
+"""
+
+use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact, check_full_pattern, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.common.spec.evidence.format.text_protocol.{
+    ProtocolDirection, protocol_frame, protocol_trace, trace_to_evidence
+}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.scv.solver_contract_v1.*
+use std.scv.solver_host_v1.{solver_builtin_ids_v1}
+use std.scv.solver_config_v1.{ConfigSolveV1, solve_config_v1}
+use std.scv.solver_conflict_store_v1.*
+use std.scv.solver_registered_host_v1.{solve_registered_validated_v1, solve_registered_config_validated_v1}
+use std.scv.hash_v1.{
+    ScvMultiDigestV1, scv_multi_hash_bytes_v1, scv_multi_hash_text_v1,
+    scv_digest_alias_verify_v1, scv_hash_for_purpose_v1
+}
+use app.scv.solver_commands_v1.{scv_solver_command_v1}
+use test.fixtures.scv.scv_config_fixture_v1.{scv_config_fixture_source_v1}
+
+val EMPTY_SHA256_V1 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+val EMPTY_BLAKE3_V1 = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+val EMPTY_XXH3_V1 = "99aa06d3014798d86001c324468d497f"
+
+val HELLO_SHA256_V1 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+val HELLO_BLAKE3_V1 = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+val HELLO_XXH3_V1 = "b5e9c1ad071b3e7fc779cfaa5e523818"
+
+fn cfg_solver_temp_root_v1(prefix: text) -> text:
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, prefix)
+    expect(root.len()).to_be_greater_than(0)
+    expect(dir_create_all(root + "/config")).to_equal(true)
+    root
+
+fn write_config_lock_fixtures_v1(root: text, policy_rev: text) -> (text, text, text, text):
+    expect(dir_create_all(root + "/plugins/cfg/parser")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/cfg/model")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/cfg/solver")).to_equal(true)
+    val p_bytes = "cfg-parser-v1".bytes()
+    val m_bytes = "cfg-model-v1".bytes()
+    val s_bytes = "cfg-solver-v1".bytes()
+    val p_sha = sha256_u8_hex(p_bytes)
+    val m_sha = sha256_u8_hex(m_bytes)
+    val s_sha = sha256_u8_hex(s_bytes)
+    val p_man = "schema_version: 1\nprovider_id: \"scv.parser.sdn-strict.v1\"\ndomain: \"config.sdn\"\nrole: \"parser\"\nartifact_path: \"plugins/cfg/parser/p.bin\"\nartifact_sha256: \"{p_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val m_man = "schema_version: 1\nprovider_id: \"scv.model.scv-config-v1.v1\"\ndomain: \"config.sdn\"\nrole: \"model\"\nartifact_path: \"plugins/cfg/model/m.bin\"\nartifact_sha256: \"{m_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val s_man = "schema_version: 1\nprovider_id: \"scv.solver.scv-config-v1.v1\"\ndomain: \"config.sdn\"\nrole: \"solver\"\nartifact_path: \"plugins/cfg/solver/s.bin\"\nartifact_sha256: \"{s_sha}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"scv-config-v1\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val lock = [
+        "schema_version: 1",
+        "providers |provider_id, domain, role, plugin_manifest, manifest_sha256, artifact_path, artifact_sha256, lock_digest, build_identity, abi_version, provider_schema, policy_revision, host_capability|",
+        "    \"scv.parser.sdn-strict.v1\", \"config.sdn\", \"parser\", \"plugins/cfg/parser/plugin.sdn\", \"{sha256_u8_hex(p_man.bytes())}\", \"plugins/cfg/parser/p.bin\", \"{p_sha}\", \"{p_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.model.scv-config-v1.v1\", \"config.sdn\", \"model\", \"plugins/cfg/model/plugin.sdn\", \"{sha256_u8_hex(m_man.bytes())}\", \"plugins/cfg/model/m.bin\", \"{m_sha}\", \"{m_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"scv.solver.scv-config-v1.v1\", \"config.sdn\", \"solver\", \"plugins/cfg/solver/plugin.sdn\", \"{sha256_u8_hex(s_man.bytes())}\", \"plugins/cfg/solver/s.bin\", \"{s_sha}\", \"{s_sha}\", \"b1\", \"scv-provider-abi-v1\", \"scv-config-v1\", \"{policy_rev}\", \"host:builtin-in-process-v1\""
+    ].join("\n") + "\n"
+    expect(file_write_bytes(root + "/plugins/cfg/parser/plugin.sdn", p_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/cfg/model/plugin.sdn", m_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/cfg/solver/plugin.sdn", s_man.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/cfg/parser/p.bin", p_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/cfg/model/m.bin", m_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/cfg/solver/s.bin", s_bytes)).to_equal(true)
+    expect(file_write_bytes(root + "/config/scv-providers.lock.sdn", lock.bytes())).to_equal(true)
+    (sha256_u8_hex(lock.bytes()), p_sha, m_sha, s_sha)
+
+fn make_cfg_solve_req_policy_v1(base_sdn: text, left_sdn: text, right_sdn: text,
+        policy_rev: text, p_sha: text, m_sha: text, s_sha: text) -> (SolveRequestV1, SolverHostPolicyV1):
+    val base_id = sha256_u8_hex(base_sdn.bytes())
+    val left_id = sha256_u8_hex(left_sdn.bytes())
+    val right_id = sha256_u8_hex(right_sdn.bytes())
+    val binding = SolveBindingV1(
+        repository: "repo-A",
+        namespace: "ns-A",
+        domain: "config.sdn",
+        base_revision: "cfg-base-r1",
+        left_revision: "cfg-left-r2",
+        right_revision: "cfg-right-r2",
+        base_model_id: base_id,
+        left_model_id: left_id,
+        right_model_id: right_id,
+        expected_root: base_id,
+        schema_revision: "scv-config-v1",
+        policy_revision: policy_rev,
+        routing_revision: "route-1",
+        identity_map_revision: "id-1",
+        parser_lock_digest: p_sha,
+        solver_lock_digest: s_sha,
+        profile_digest: "prof-1",
+        configuration_digest: base_id,
+        operation_bundle_digest: "ops-1",
+        authorization_scope: "config-merge"
+    )
+    val ids = solver_builtin_ids_v1("config.sdn")
+    val policy = SolverHostPolicyV1(
+        expected: binding,
+        parser: ParserProvider(provider_id: ids[0], lock_digest: p_sha),
+        model: DomainModelProvider(provider_id: ids[1], lock_digest: m_sha),
+        solver: SolverProvider(provider_id: ids[2], lock_digest: s_sha),
+        validators: [],
+        publisher: Publisher(provider_id: "unavailable", lock_digest: "")
+    )
+    (SolveRequestV1(request_id: "cfg-req-1", binding: binding, logical_work_budget: 10000000, memory_budget: 10000000, cancelled: false), policy)
+
+fn make_conflict_req_v1(base_m: text, left_m: text, right_m: text, policy_rev: text) -> SolveRequestV1:
+    val binding = SolveBindingV1(
+        repository: "repo-A",
+        namespace: "ns-A",
+        domain: "source.bytes",
+        base_revision: "b1",
+        left_revision: "l1",
+        right_revision: "r1",
+        base_model_id: base_m,
+        left_model_id: left_m,
+        right_model_id: right_m,
+        expected_root: base_m,
+        schema_revision: "raw-bytes-v1",
+        policy_revision: policy_rev,
+        routing_revision: "route-1",
+        identity_map_revision: "id-1",
+        parser_lock_digest: "p-lock",
+        solver_lock_digest: "s-lock",
+        profile_digest: "prof-1",
+        configuration_digest: "cfg-1",
+        operation_bundle_digest: "ops-1",
+        authorization_scope: "draft"
+    )
+    SolveRequestV1(request_id: "req-cs-1", binding: binding, logical_work_budget: 100000, memory_budget: 100000, cancelled: false)
+
+describe "SCV config solver, validated host, conflict store, and multi-hash v1":
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Ensure edits to config.sdn touch disjoint non-protected keys and pass registered lock verification.)
+    it "merges disjoint config preferences cleanly and runs validated scv solve config":
+        # @req SCVN-C05
+        # @req SCVN-P04
+        # @req AT-C01
+        # @req AT-C03
+        step("Prepare base, left, and right config.sdn variants plus registered provider lock")
+        val root = cfg_solver_temp_root_v1("scv-cfg-solve-")
+        val (lock_pin, p_sha, m_sha, s_sha) = write_config_lock_fixtures_v1(root, "policy-v1")
+        val base = scv_config_fixture_source_v1()
+        val left = base.replace("gateway_profile: \"team_gateway\"", "gateway_profile: \"edge_gateway\"")
+        val right = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 250")
+
+        step("Verify direct solve_config_v1 and validated registered solve_registered_config_validated_v1")
+        val (req, pol) = make_cfg_solve_req_policy_v1(base, left, right, "policy-v1", p_sha, m_sha, s_sha)
+        val solved = solve_config_v1(req, pol, base, left, right)
+        expect(solved.result.conflicts).to_equal([])
+        expect(solved.candidate.is_some()).to_equal(true)
+        expect(solved.candidate_sdn).to_contain("edge_gateway")
+        expect(solved.candidate_sdn).to_contain("edit_debounce_ms: 250")
+        expect(solved.result.execution_status).to_equal("unqualified-builtin-execution")
+
+        val validated = solve_registered_config_validated_v1(root, lock_pin, req, pol, base, left, right, SdnStrictLimitsV1())
+        expect(validated.result.status).to_equal("proposed")
+        expect(validated.result.complete_proposal).to_equal(true)
+        expect(validated.result.validation_status).to_equal("validated")
+        expect(validated.result.deterministic_result_key.len()).to_equal(64)
+        expect(validated.result.required_checks.len()).to_equal(4)
+
+        step("Execute scv solve config CLI with --validate and capture merged SDN artifact")
+        expect(file_write_bytes(root + "/base.sdn", base.bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/left.sdn", left.bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/right.sdn", right.bytes())).to_equal(true)
+        val out_path = root + "/merged.sdn"
+        val cli = scv_solver_command_v1(root, [
+            "config", "--base", root + "/base.sdn", "--left", root + "/left.sdn", "--right", root + "/right.sdn",
+            "--lock-sha256", lock_pin, "--validate", "--out", out_path
+        ])
+        expect(cli.exit_code).to_equal(0)
+        expect(cli.output).to_contain("status: proposed")
+        expect(cli.output).to_contain("validation_status: validated")
+
+        val file_ev = file_capture_to_evidence(capture_file(out_path), "scv.cfg.merged")
+        val file_spec = oracle_spec(
+            "scv.cfg.merged",
+            [
+                check_exact("scv.cfg.merged.path", out_path),
+                check_exact("scv.cfg.merged.exists", "true"),
+                check_full_pattern("scv.cfg.merged.size_bytes", "digit:*"),
+                check_full_pattern("scv.cfg.merged.sha256", "hex:64")
+            ]
+        )
+        expect(compare_evidence(file_ev, file_spec).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Protected policy flags cannot be weakened during 3-way merge; resolve conflicts explicitly.)
+    it "emits CONFIG_KEY_CONFLICT and CONFIG_POLICY_DOWNGRADE and enforces validated lock gates":
+        # @req SCVN-C05
+        # @req SCVN-P04
+        # @req AT-C02
+        # @req AT-C04
+        # @req AT-C05
+        step("Verify CONFIG_KEY_CONFLICT on conflicting edits to the same config key")
+        val root = cfg_solver_temp_root_v1("scv-cfg-conflict-")
+        val (lock_pin, p_sha, m_sha, s_sha) = write_config_lock_fixtures_v1(root, "policy-v1")
+        val base = scv_config_fixture_source_v1()
+        val left_k = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 200")
+        val right_k = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 300")
+        val (req_k, pol_k) = make_cfg_solve_req_policy_v1(base, left_k, right_k, "policy-v1", p_sha, m_sha, s_sha)
+        val solved_k = solve_config_v1(req_k, pol_k, base, left_k, right_k)
+        expect(solved_k.candidate.is_none()).to_equal(true)
+        expect(solved_k.result.conflicts.len()).to_equal(1)
+        expect(solved_k.result.conflicts[0].code).to_equal("CONFIG_KEY_CONFLICT")
+        expect(solved_k.result.conflicts[0].subject).to_equal("scv.capture.edit_debounce_ms")
+
+        step("Verify protected-policy monotonicity across all five security/privacy flags")
+        var left_d = base.replace("allow_secure_downgrade: false", "allow_secure_downgrade: true")
+        left_d = left_d.replace("record_private_transcripts: false", "record_private_transcripts: true")
+        left_d = left_d.replace("llm_proposals: false", "llm_proposals: true")
+        var right_d = base.replace("mandatory_grammar_download: false", "mandatory_grammar_download: true")
+        right_d = right_d.replace("nested_thread_pools: false", "nested_thread_pools: true")
+        val (req_d, pol_d) = make_cfg_solve_req_policy_v1(base, left_d, right_d, "policy-v1", p_sha, m_sha, s_sha)
+        val solved_d = solve_config_v1(req_d, pol_d, base, left_d, right_d)
+        expect(solved_d.candidate.is_none()).to_equal(true)
+        expect(solved_d.result.conflicts.len()).to_equal(5)
+        for c in solved_d.result.conflicts:
+            expect(c.code).to_equal("CONFIG_POLICY_DOWNGRADE")
+
+        step("Verify wrong lock SHA-256 fails closed to needs_inputs and bad policy invariant fails closed to conflicted")
+        val (req_v, pol_v) = make_cfg_solve_req_policy_v1(base, base, base, "policy-v1", p_sha, m_sha, s_sha)
+        val valid_cfg = "schema_version: 1\nallow_secure_downgrade: false\n"
+        val bad_lock = solve_registered_validated_v1(root, "0".repeat(64), req_v, pol_v, valid_cfg, valid_cfg, [], SdnStrictLimitsV1())
+        expect(bad_lock.status).to_equal("needs_inputs")
+        expect(bad_lock.deterministic_result_key).to_equal("")
+
+        val bad_cfg = "schema_version: 1\nallow_secure_downgrade: true\n"
+        val bad_val = solve_registered_validated_v1(root, lock_pin, req_v, pol_v, valid_cfg, bad_cfg, [], SdnStrictLimitsV1())
+        expect(bad_val.status).to_equal("conflicted")
+        expect(bad_val.conflicts[0].code).to_equal("VALIDATOR_FAILED:config.sdn:policy-invariants")
+
+        val trace = protocol_trace(
+            "scv-config-solver",
+            "policy-guard-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "policy-guard-1", "cfg-2",
+                "CFG-SOLVER/1.0 guarded\r\nDowngrade-Conflicts: 5\r\nBad-Lock-Status: {bad_lock.status}\r\nValidator-Status: {bad_val.status}\r\n\r\n{bad_val.conflicts[0].code}\r\n",
+                "scv.cfg.guard/1")]
+        )
+        val proto_ev = trace_to_evidence(trace, "scv.cfg.guard/1")
+        val proto_spec = oracle_spec(
+            "scv.cfg.guard/1",
+            [
+                check_exact("response.start_line", "CFG-SOLVER/1.0 guarded"),
+                check_exact("response.headers.downgrade-conflicts", "5"),
+                check_exact("response.headers.bad-lock-status", "needs_inputs"),
+                check_exact("response.headers.validator-status", "conflicted"),
+                check_exact("response.body.lines", "VALIDATOR_FAILED:config.sdn:policy-invariants")
+            ]
+        )
+        expect(compare_evidence(proto_ev, proto_spec).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    # @manual: show
+    # @capture(artifact)
+    # @troubleshooting(Re-resolve conflict keys whenever any model digest, policy_revision, or routing_revision changes.)
+    it "persists conflicts and refuses guarded reuse on any binding or policy revision change":
+        # @req SCVN-P05
+        # @req AT-P02
+        # @req AT-P06
+        step("Save a bound conflict under .scv/conflicts and verify unresolved refusal")
+        val root = cfg_solver_temp_root_v1("scv-conflict-reuse-")
+        val req = make_conflict_req_v1("base-digest-1", "left-digest-1", "right-digest-1", "policy-rev-1")
+        val key = scv_conflict_binding_key_v1(req)
+        val conflict = SolverConflictV1(domain: "source.bytes", code: "SOURCE_BYTE_CONFLICT", subject: "file-A", input_key: key)
+        val saved_path = scv_conflict_store_save_bound_v1(root, req, conflict, "", "policy-rev-1")
+        expect(saved_path).to_contain(".scv/conflicts/" + key + ".sdn")
+        expect(scv_conflict_store_load_v1(root, key)).to_contain("status: unresolved")
+        expect(scv_conflict_reuse_guarded_v1(root, req, "policy-rev-1")).to_equal("")
+
+        step("Resolve conflict and verify reuse succeeds ONLY on exact binding and policy match")
+        val resolved_digest = scv_conflict_resolve_v1(root, key, "resolved-root-abc", "reviewer-alice")
+        expect(resolved_digest.len()).to_equal(64)
+        expect(scv_conflict_reuse_guarded_v1(root, req, "policy-rev-1")).to_equal("resolved-root-abc")
+
+        expect(scv_conflict_reuse_guarded_v1(root, make_conflict_req_v1("base-digest-2", "left-digest-1", "right-digest-1", "policy-rev-1"), "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(root, make_conflict_req_v1("base-digest-1", "left-digest-2", "right-digest-1", "policy-rev-1"), "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(root, make_conflict_req_v1("base-digest-1", "left-digest-1", "right-digest-2", "policy-rev-1"), "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(root, req, "policy-rev-2")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(root, make_conflict_req_v1("base-digest-1", "left-digest-1", "right-digest-1", "policy-rev-2"), "policy-rev-1")).to_equal("")
+        var diff_route = req
+        diff_route.binding.routing_revision = "route-2"
+        expect(scv_conflict_reuse_guarded_v1(root, diff_route, "policy-rev-1")).to_equal("")
+
+        step("Verify scv solve conflicts and resolve CLI plus capture conflict SDN artifact")
+        val cli_save = scv_solver_command_v1(root, [
+            "conflicts", "--save", "--key", "cli-conflict-1", "--domain", "config.sdn",
+            "--code", "CONFIG_KEY_CONFLICT", "--subject", "scv.capture.edit_debounce_ms",
+            "--policy-revision", "policy-rev-1"
+        ])
+        expect(cli_save.exit_code).to_equal(0)
+        expect(scv_solver_command_v1(root, ["conflicts"]).output).to_contain("cli-conflict-1")
+        val cli_res = scv_solver_command_v1(root, [
+            "resolve", "--key", "cli-conflict-1", "--resolution-root", "sha256_res_1", "--resolver", "reviewer-1"
+        ])
+        expect(cli_res.exit_code).to_equal(0)
+        expect(cli_res.output).to_contain("conflict_resolved")
+
+        val file_ev = file_capture_to_evidence(capture_file(saved_path), "scv.conflict.record")
+        val file_spec = oracle_spec(
+            "scv.conflict.record",
+            [
+                check_exact("scv.conflict.record.path", saved_path),
+                check_exact("scv.conflict.record.exists", "true"),
+                check_full_pattern("scv.conflict.record.size_bytes", "digit:*"),
+                check_full_pattern("scv.conflict.record.sha256", "hex:64")
+            ]
+        )
+        expect(compare_evidence(file_ev, file_spec).status).to_equal(EvidenceStatus.passed)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    # @manual: show
+    # @capture(text)
+    # @troubleshooting(Ensure durable identity uses BLAKE3-256 or dual SHA-256 + BLAKE3 aliases, never non-cryptographic XXH3.)
+    it "computes SHA-256, BLAKE3-256, and XXH3-128 digests and verifies dual aliases fail-closed":
+        # @req SCVN-H01
+        # @req SCVN-H02
+        # @req SCVN-H03
+        # @req SCVN-H04
+        # @req AT-M01
+        # @req AT-M05
+        step("Compute multi-hash digests for empty and hello inputs")
+        val empty_d = scv_multi_hash_bytes_v1([])
+        expect(empty_d.sha256).to_equal(EMPTY_SHA256_V1)
+        expect(empty_d.blake3).to_equal(EMPTY_BLAKE3_V1)
+        expect(empty_d.xxh3).to_equal(EMPTY_XXH3_V1)
+
+        val hello_d = scv_multi_hash_text_v1("hello")
+        expect(hello_d.sha256).to_equal(HELLO_SHA256_V1)
+        expect(hello_d.blake3).to_equal(HELLO_BLAKE3_V1)
+        expect(hello_d.xxh3).to_equal(HELLO_XXH3_V1)
+
+        step("Verify dual SHA-256 + BLAKE3 alias admission and fail-closed rejection on mismatch/non-crypto")
+        expect(scv_digest_alias_verify_v1(HELLO_SHA256_V1, HELLO_BLAKE3_V1, "hello")).to_equal(true)
+        expect(scv_digest_alias_verify_v1(EMPTY_SHA256_V1, HELLO_BLAKE3_V1, "hello")).to_equal(false)
+        expect(scv_digest_alias_verify_v1(HELLO_SHA256_V1, EMPTY_BLAKE3_V1, "hello")).to_equal(false)
+        expect(scv_digest_alias_verify_v1(HELLO_XXH3_V1, HELLO_BLAKE3_V1, "hello")).to_equal(false)
+        expect(scv_digest_alias_verify_v1("Z".repeat(64), HELLO_BLAKE3_V1, "hello")).to_equal(false)
+
+        val durable = scv_hash_for_purpose_v1("durable", "hello".bytes())
+        expect(durable.status).to_equal("ok")
+        expect(durable.hex).to_equal(HELLO_BLAKE3_V1)
+        val gxhash = scv_hash_for_purpose_v1("lookup-gxhash", "hello".bytes())
+        expect(gxhash.status == "unavailable" or gxhash.status == "ok").to_equal(true)
+
+        val trace = protocol_trace(
+            "scv-hash-v1",
+            "multi-hash-1",
+            [protocol_frame(0, ProtocolDirection.server_to_client, "multi-hash-1", "hash-1",
+                "SCV-HASH/1.0 ok\r\nSHA256: {hello_d.sha256}\r\nBLAKE3: {hello_d.blake3}\r\nXXH3: {hello_d.xxh3}\r\nAlias-Valid: true\r\n\r\nverified\r\n",
+                "scv.hash.v1/1")]
+        )
+        val proto_ev = trace_to_evidence(trace, "scv.hash.v1/1")
+        val proto_spec = oracle_spec(
+            "scv.hash.v1/1",
+            [
+                check_exact("response.start_line", "SCV-HASH/1.0 ok"),
+                check_exact("response.headers.sha256", HELLO_SHA256_V1),
+                check_exact("response.headers.blake3", HELLO_BLAKE3_V1),
+                check_exact("response.headers.xxh3", HELLO_XXH3_V1),
+                check_exact("response.headers.alias-valid", "true"),
+                check_exact("response.body.lines", "verified")
+            ]
+        )
+        expect(compare_evidence(proto_ev, proto_spec).status).to_equal(EvidenceStatus.passed)

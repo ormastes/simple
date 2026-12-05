@@ -1,0 +1,240 @@
+# @jit_spec_entry
+# @req REQ-PERF-INTERP-JIT-001
+# @tag: perf, compiler, interpreter, execir
+# @manual_section: HIR Interpreter and ExecIR Hotpath Performance
+"""
+## Purpose and audience
+Purpose: Benchmark critical pure-Simple HIR interpreter and ExecIR hotpaths
+to establish BEFORE/AFTER microsecond baselines across:
+1. HIR `eval_binop` arithmetic loop (5,000 calls with trace OFF).
+2. HIR `try_construct_struct` on a 50-type module (25 structs + 25 classes, 500 constructions).
+3. `MirInterpreter` + `ExecIR` repeated-call throughput (`execute_function` 200 times on 500-iter `sum_loop`).
+4. `ExecIR` inner loop execution (`execir_run` on 50,000 iterations).
+Audience: compiler, interpreter, and runtime performance engineers.
+
+## Workflow
+1. Run `.\bin\simple.cmd test --no-db test/05_perf/interp_jit/hir_interp_and_execir_perf_spec.spl`
+   before editing compiler sources to record BEFORE microsecond baselines.
+2. Apply hotpath optimizations and re-run to measure AFTER microsecond timings and speedup.
+
+## Limitations
+- Wall-clock timings include interpreter/JIT host variance under loaded environments.
+- Thresholds are generous upper-bound sanity guards (`< 600_000_000` us); real evaluation compares BEFORE vs AFTER `[perf]` output.
+
+## Troubleshooting
+- Ensure `SIMPLE_BINARY` points to the target binary and pass `--no-db` when running `simple test`.
+- Ensure `SIMPLE_INTERP_TRACE` is `"0"` before running the `eval_binop` trace-off benchmark.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_set_process}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_refresh_trace_cache}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.interp.execir.{ExecIrProgram, execir_encode, execir_run}
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn perf_lower_module(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn perf_build_50_types_source() -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < 25:
+        parts.push("struct PerfStruct{i}:\n    x: i64\n    y: i64\n\n")
+        i = i + 1
+    i = 0
+    while i < 25:
+        parts.push("class PerfClass{i}:\n    x: i64\n    y: i64\n\n")
+        i = i + 1
+    parts.push("fn main() -> i64:\n    0\n")
+    parts.join("")
+
+fn perf_mir_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn perf_mir_fn(name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(-1),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId.new(0),
+        span: nil,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn perf_mir_inst(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: nil)
+
+fn perf_mir_blk(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: nil, instructions: insts, terminator: term)
+
+fn perf_mir_lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn perf_sum_loop_fn(n: i64) -> MirFunction:
+    val locals = [
+        perf_mir_local(0, LocalKind.Var),
+        perf_mir_local(1, LocalKind.Var),
+        perf_mir_local(2, LocalKind.Temp)
+    ]
+    val b0 = perf_mir_blk(0, [
+        perf_mir_inst(MirInstKind.Const(perf_mir_lid(0), MirConstValue.Int(0), MirType.i64())),
+        perf_mir_inst(MirInstKind.Const(perf_mir_lid(1), MirConstValue.Int(0), MirType.i64()))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b1 = perf_mir_blk(1, [
+        perf_mir_inst(MirInstKind.BinOp(perf_mir_lid(2), MirBinOp.Lt, mir_operand_copy(perf_mir_lid(0)), mir_operand_const_int(n)))
+    ], MirTerminator.If(mir_operand_copy(perf_mir_lid(2)), BlockId.new(2), BlockId.new(3)))
+    val b2 = perf_mir_blk(2, [
+        perf_mir_inst(MirInstKind.BinOp(perf_mir_lid(1), MirBinOp.Add, mir_operand_copy(perf_mir_lid(1)), mir_operand_copy(perf_mir_lid(0)))),
+        perf_mir_inst(MirInstKind.BinOp(perf_mir_lid(0), MirBinOp.Add, mir_operand_copy(perf_mir_lid(0)), mir_operand_const_int(1)))
+    ], MirTerminator.Goto(BlockId.new(1)))
+    val b3 = perf_mir_blk(3, [], MirTerminator.Ret(Some(mir_operand_copy(perf_mir_lid(1)))))
+    perf_mir_fn("sum_loop", locals, [b0, b1, b2, b3])
+
+describe "HIR Interpreter and ExecIR hotpath performance":
+    it "(a) HIR eval_binop arithmetic loop (5,000 calls, trace OFF)":
+        # @req REQ-PERF-INTERP-JIT-001
+        # @capture(exec): [perf] hir_eval_binop_5000 elapsed microseconds and sum oracle
+        step("Benchmark 5,000 HIR eval_binop Add calls with trace disabled")
+        env_set_process("SIMPLE_INTERP_TRACE", "0")
+        interp_refresh_trace_cache()
+        val backend = InterpreterBackendImpl.new()
+        val span = Span.empty()
+        val one = Value.Int(1)
+        var acc = Value.Int(0)
+
+        val start_us = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < 5000:
+            match backend.eval_binop(HirBinOp.Add, acc, one, span, false, false):
+                case Ok(next_v):
+                    acc = next_v
+                case Err(_):
+                    expect(false).to_equal(true)
+            i = i + 1
+        val elapsed_us = rt_time_now_unix_micros() - start_us
+
+        var final_int: i64 = -1
+        match acc:
+            case Value.Int(v): final_int = v
+            case _: ()
+        print "[perf] hir_eval_binop_5000: {elapsed_us} us (result={final_int})"
+        expect(final_int).to_equal(5000)  # oracle: 5000 additions starting from 0
+        expect(elapsed_us).to_be_less_than(600000000)
+
+    it "(b) HIR try_construct_struct across 50 structs/classes (500 constructions)":
+        # @req REQ-PERF-INTERP-JIT-001
+        # @capture(exec): [perf] hir_try_construct_struct_500 elapsed microseconds and construction count
+        step("Benchmark 500 try_construct_struct calls on a 50-type module")
+        val src = perf_build_50_types_source()
+        val hir = perf_lower_module(src, "perf_50_types.spl", "perf_50_types")
+        val backend = InterpreterBackendImpl.new()
+        val env = Environment.new()
+        val base_ctx = EvalContext(env: env, module: hir, backend: backend)
+        val ctx = backend.module_context(hir, base_ctx)
+
+        val dummy_expr = HirExpr(
+            kind: HirExprKind.IntLit(0, nil),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+            span: Span.empty()
+        )
+        val call_args = [
+            HirCallArg(has_name: false, name: "", value: dummy_expr, span: Span.empty()),
+            HirCallArg(has_name: false, name: "", value: dummy_expr, span: Span.empty())
+        ]
+        var struct_names: [text] = []
+        var class_names: [text] = []
+        var k: i64 = 0
+        while k < 25:
+            struct_names.push("PerfStruct{k}")
+            class_names.push("PerfClass{k}")
+            k = k + 1
+
+        val start_us = rt_time_now_unix_micros()
+        var constructed: i64 = 0
+        var i: i64 = 0
+        while i < 250:
+            val idx = i % 25
+            val args_vals = [Value.Int(i), Value.Int(i + 1)]
+            val s_res = backend.try_construct_struct(struct_names[idx], call_args, args_vals, ctx)
+            if s_res.is_some():
+                constructed = constructed + 1
+            val c_res = backend.try_construct_struct(class_names[idx], call_args, args_vals, ctx)
+            if c_res.is_some():
+                constructed = constructed + 1
+            i = i + 1
+        val elapsed_us = rt_time_now_unix_micros() - start_us
+
+        print "[perf] hir_try_construct_struct_500: {elapsed_us} us (constructed={constructed})"
+        expect(constructed).to_equal(500)  # oracle: 250 structs + 250 classes
+        expect(elapsed_us).to_be_less_than(600000000)
+
+    it "(c) MirInterpreter + ExecIR repeated-call throughput (200x 500-iter sum_loop)":
+        # @req REQ-PERF-INTERP-JIT-001
+        # @capture(exec): [perf] mir_execir_200x500_calls elapsed microseconds, memo size, and probe count
+        step("Benchmark 200 execute_function calls on 500-iter sum_loop via ExecIR tier")
+        rt_env_set("SIMPLE_EXECIR", "1")
+        var interp = MirInterpreter.create()
+        val f = perf_sum_loop_fn(500)
+
+        val start_us = rt_time_now_unix_micros()
+        var total: i64 = 0
+        var i: i64 = 0
+        while i < 200:
+            val res = interp.execute_function(f)
+            total = total + (res[0] ?? -1)
+            i = i + 1
+        val elapsed_us = rt_time_now_unix_micros() - start_us
+
+        print "[perf] mir_execir_200x500_calls: {elapsed_us} us (total={total})"
+        expect(total).to_equal(24950000)  # oracle: 200 * (499 * 500 / 2)
+        expect(interp.execir_memo_size()).to_equal(1)  # oracle: 1 memoized entry
+        expect(interp.execir_probe_count_value()).to_equal(1)  # oracle: 1 cold probe
+        expect(elapsed_us).to_be_less_than(600000000)
+
+    it "(d) ExecIR inner loop execution (execir_run on 50,000 iterations)":
+        # @req REQ-PERF-INTERP-JIT-001
+        # @capture(exec): [perf] execir_run_50000 elapsed microseconds and arithmetic sum oracle
+        step("Benchmark execir_run on 50,000-iteration sum_loop")
+        val f = perf_sum_loop_fn(50000)
+        val prog_opt = execir_encode(f)
+        expect(prog_opt.is_some()).to_equal(true)
+        val prog = prog_opt.unwrap()
+
+        val start_us = rt_time_now_unix_micros()
+        val out = execir_run(prog)
+        val elapsed_us = rt_time_now_unix_micros() - start_us
+
+        print "[perf] execir_run_50000: {elapsed_us} us (result={out})"
+        expect(out).to_equal(1249975000)  # oracle: 49999 * 50000 / 2
+        expect(elapsed_us).to_be_less_than(600000000)

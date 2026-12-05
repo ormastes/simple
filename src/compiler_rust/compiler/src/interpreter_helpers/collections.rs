@@ -1,5 +1,6 @@
 //! Collection operations (map, filter, reduce, etc.)
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::value::{Env, Value, BUILTIN_RANGE};
@@ -621,9 +622,10 @@ pub(crate) fn range_object_values(start: i64, end: i64, inclusive: bool, step: i
 
 /// Helper for binding sequence patterns (Tuple and Array) during comprehensions
 pub(crate) fn bind_sequence_pattern(value: &Value, patterns: &[Pattern], env: &mut Env, allow_tuple: bool) -> bool {
-    let values: &[Value] = match value {
-        Value::Tuple(vals) if allow_tuple => vals,
-        Value::Array(vals) => vals,
+    let values: Cow<'_, [Value]> = match value {
+        Value::Tuple(vals) if allow_tuple => Cow::Borrowed(vals.as_slice()),
+        Value::Array(vals) | Value::FrozenArray(vals) => Cow::Borrowed(vals.as_slice()),
+        Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Cow::Owned(Value::byte_array_values(bytes)),
         _ => return false,
     };
 

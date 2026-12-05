@@ -9,8 +9,12 @@
 #error Assertions must remain enabled
 #endif
 #ifndef _WIN32
-#error This regression exercises Windows VirtualQuery and CreateThread
-#endif
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: windows_thread_code_dispatch_test exercises Windows VirtualQuery and CreateThread");
+    return 77;
+}
+#else
 #include <assert.h>
 #include "../runtime_thread.c"
 
@@ -79,3 +83,4 @@ int main(void) {
     puts("windows_thread_code_dispatch: PASS");
     return 0;
 }
+#endif

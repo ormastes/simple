@@ -15,3 +15,26 @@ To do: codemod the sites to `{{`/`}}` (or raw strings), then flip `warn_brace`
 (seed `lexer/strings.rs`, `literals.rs`) and `interpolation_note_malformed_region`
 (self-hosted `string_interpolation_expand.spl`) to errors. A lone `}` stays
 accepted unless the owner extends the rule.
+
+## Addendum 2026-11-30 (lane p3-x1, work/p3-x1-20261129) — still live, blocked on corpus scale
+
+- **Reproduced at tip.** `bin/simple.exe run` on a probe containing
+  `print "a {x y} b"` and `print "lone { here"` prints two `W-STR-BRACE-001`
+  warnings, exits 0, and prints both strings verbatim. Still a warning.
+- **Fresh census** (`BRACE_SCAN_ROOTS=src,test cargo test -p simple-parser --lib
+  brace_corpus_scan -- --ignored --nocapture`, 1561 s):
+  `BRACE_TOTAL files=46645 offenders=18394`, spread over **2,763 files**, up
+  from 15,033 on 2026-11-09. So the population is still growing. Partial
+  breakdown from the warning text: 6,862 "`{` followed by an escape", 2,209
+  "followed by a quote", 1,271 "empty `{}`", 512 "unmatched or malformed". The
+  other ~7,540 are mostly "not a valid interpolation" groups, but the census
+  cuts each line at 100 characters, so they were not classified exactly.
+  The heaviest files are browser/CSS specs under `test/01_unit/lib/gc_async_mut/gpu/browser_engine/`.
+- **Why not done in-lane:** flipping `warn_brace` (seed `lexer/strings.rs`) or
+  `interpolation_note_malformed_region` (`10.frontend/_FlatAstBridge/convert_nodes.spl:961`)
+  now would reject all 18k sites. The codemod has to come first. It would touch
+  2.7k files on a shared release line, which needs a dedicated lane that can
+  freeze those files. The fix rule already exists:
+  `src/compiler/90.tools/fix/rules/impl_/lint_str_brace.spl`. Order:
+  codemod (re-run the census to 0), then the flip, plus a spec that a
+  malformed `{` is an error.

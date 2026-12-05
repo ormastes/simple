@@ -1,4 +1,8 @@
+use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
+use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS, collection_site_selected_count_v1}
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
+use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
 use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
@@ -38,6 +42,8 @@ use compiler.mir._MirLowering.exact_extern_provenance.*
 use compiler.mir._MirLowering.provider_globals.*
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLowering.short_call_contracts.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.native_trait_thunks.*
@@ -85,8 +91,8 @@ use compiler.types.type_layout.{LayoutAttr}
 use compiler.types.layout_field_identity_v1.{layout_field_offsets_by_declaration_v1}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.common.native_layout_trace.{MirExternalLayoutTraceV1}
-use compiler.common._Attributes.decl_attrs.{DriverManifestAttr, DriverManifestAttrKind, vhdl_hardware_metadata_default}
-use compiler.common._Attributes.decl_attrs.{driver_manifest_attr_absent_shared_v1, vhdl_hardware_metadata_absent_shared_v1, function_attr_absent_shared_v1}
+use compiler.common._Attributes.decl_attrs.{DriverManifestAttrKind, vhdl_hardware_metadata_default}
+use compiler.common._Attributes.decl_attrs.{function_attr_absent_shared_v1}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.cache.reverse_reference_facts.{
     reverse_reference_owner_mark_known_v1,
@@ -103,6 +109,10 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_mir_store_discard_pending()
     val aborted = reverse_reference_module_abort_v1(token)
     val ended = transient_array_scope_end_v1()
+    # Drop any unpromoted transient entries written into cross-module global
+    # dicts after the scope ends so replacement handles live outside the scope.
+    mir_lambda_lift_counters_discard_if_dirty_v1()
+    mir_no_mangle_leaf_owners_discard_if_dirty_v1()
     aborted and ended
 
 pub fn module_lowering_publish_initializer_dependency_v1(subject: text,
@@ -793,6 +803,7 @@ impl MirLowering:
             local_hir_type_resource_states: [],
             fn_return_types: {},
             extern_fn_symbols: {},
+            extern_fn_symbols_alt: if collection_site_selected_count_v1() == 0: -1 else: site_alt_i64_bool_open_v1(COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS),
             extern_result_locals: {},
             static_scalar_locals: {},
             current_function_symbols: [],
@@ -802,7 +813,14 @@ impl MirLowering:
             errors: empty_errors,
             current_module_id: "",
             native_trait_layouts: [],
+            native_trait_layout_indices: {},
             native_trait_implementations: [],
+            native_trait_impl_pair_indices: {},
+            native_trait_impl_concrete_indices: {},
+            native_trait_impl_indexed_len: 0,
+            native_trait_cast_id_built_len: 0,
+            native_trait_cast_id_first: {},
+            native_trait_cast_id_second: {},
             native_trait_thunks: [],
             composite_layout_digests: {},
             composite_layout_owner_counts: {},
@@ -861,6 +879,7 @@ impl MirLowering:
             struct_method_return_is_array: {},
             struct_method_return_is_optional: {},
             trait_impl_owners: {},
+            trait_impl_owner_seen: {},
             trait_impl_methods: {},
             trait_impl_closure_complete: false,
             devirtualized_calls: 0,
@@ -882,6 +901,7 @@ impl MirLowering:
             array_element_struct_syms: {},
             runtime_value_local_ids: [],
             tagged_text_locals: {},
+            fresh_text_temps: {},
             decoded_text_option_locals: {},
             exists_collection_locals: {},
             exists_scalar_word_locals: {},
@@ -908,6 +928,7 @@ impl MirLowering:
             lambda_capture_snapshot: {},
             current_has_vhdl_metadata: false,
             current_gpu_kernel_target: "",
+            current_gpu_lowering_caps: gpu_kernel_lowering_caps_none(),
             current_fn_returns_bool: false,
             current_fn_is_method: false,
             canonical_type_symbols: {},
@@ -1879,18 +1900,10 @@ impl MirLowering:
                 is_const: false,
                 is_extern: true,
                 func_attr: function_attr_absent_shared_v1(),
-                has_export_attr: false,
-                export_attr: None,
-                has_driver_manifest_attr: false,
-                # Shared permanent absent default replaces fresh DriverManifestAttr(...) allocation.
-                driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
                 has_suspension: false,
-                has_vhdl_metadata: false,
-                vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
                 has_doc_comment: false,
                 doc_comment: "",
-                span: Span.empty(),
-                verification_contract: None
+                span: Span.empty()
             )
         # Cycle-91 playbook form: materialized keys + guard-first double access.
         val function_keys_39_values: [HirFunction] = module.functions.values()
@@ -1916,17 +1929,10 @@ impl MirLowering:
             is_const: false,
             is_extern: true,
             func_attr: function_attr_absent_shared_v1(),
-            has_export_attr: false,
-            export_attr: None,
-            has_driver_manifest_attr: false,
-            driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
             has_suspension: false,
-            has_vhdl_metadata: false,
-            vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
             has_doc_comment: false,
             doc_comment: "",
-            span: Span.empty(),
-            verification_contract: None
+            span: Span.empty()
         )
 
     fn hir_function_is_extern(fn_: HirFunction) -> bool:
@@ -2382,7 +2388,7 @@ impl MirLowering:
                 val tp_fn: HirFunction = raw_tp_fn
                 if tp_fn.type_params.len() > 0:
                     val tp_call_name = mir_provider_function_name_fields_v1(module_name, module_symbols,
-                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, tp_fn.has_export_attr, tp_fn.func_attr, false)
+                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, cold_has_export_attr_v1(tp_fn.cold), tp_fn.func_attr, false)
                     mir_register_fn_type_param_names_v1(module_name, tp_fn.name, tp_call_name, tp_fn.type_params)
             # Register RTI rows for closure module functions
             match rti_rows_from_hir_v1(prescan_module_value):
@@ -2994,7 +3000,14 @@ impl MirLowering:
         # Detach only the lookup roots while the scope still owns allocations;
         # do not free their children, which may alias completed MIR or HIR.
         self.native_trait_layouts = []
+        self.native_trait_layout_indices = {}
         self.native_trait_implementations = []
+        self.native_trait_impl_pair_indices = {}
+        self.native_trait_impl_concrete_indices = {}
+        self.native_trait_impl_indexed_len = 0
+        self.native_trait_cast_id_built_len = 0
+        self.native_trait_cast_id_first = {}
+        self.native_trait_cast_id_second = {}
         # Provider method dispatch rows contain consumer-local SymbolIds and
         # return-shape hints, rebuilt by lower_module for every consumer.
         # All synchronous method/lambda lowering has completed. Keep the MIR
@@ -3025,6 +3038,7 @@ impl MirLowering:
         # root stay reachable and are promoted through that root.
         if not self.ambient_bootstrap_enabled() or not is_entry_module:
             self.trait_impl_owners = {}
+            self.trait_impl_owner_seen = {}
             self.trait_impl_methods = {}
             self.global_symbol_ids = {}
             self.imported_global_initializers = {}
@@ -3042,6 +3056,8 @@ impl MirLowering:
             self.field_map = {}
             self.bitfield_map = {}
             self.extern_fn_symbols = {}
+            if self.extern_fn_symbols_alt >= 0:
+                site_alt_i64_bool_clear_v1(self.extern_fn_symbols_alt)
             self.array_global_mutation_warned = {}
         # Only lower_module's completed prescan/emission loops read this
         # .values() scratch array. Do not promote a second owner of HIR bodies.
@@ -3113,10 +3129,25 @@ impl MirLowering:
             return Err("bootstrap MIR registry promotion failed for {module.name}")
         scope_decisions = scope_decisions | 16
         mir_section_profile_mark("s4_promote_mir_registries", module.name)
+        # A selected extern table lives in the collection-site pools (module
+        # globals no owner root reaches); its clear/put above allocated in this
+        # scope, so publish the pools before the arena is freed.
+        if self.extern_fn_symbols_alt >= 0 and not site_alt_pools_promote_v1():
+            val _ended_site_pools = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 5))
+            return Err("collection site pool promotion failed for {module.name}")
         if not bootstrap_fn_registries_promote():
             val _ended_fn_registries = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
             return Err("bootstrap fn registry promotion failed for {module.name}: failed registries [{bootstrap_fn_registries_failed_names_v1()}]")
+        if not mir_lambda_lift_counters_promote_v1():
+            val _ended_lambda_lift = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
+            return Err("lambda lift counter promotion failed for {module.name}")
+        if not mir_no_mangle_leaf_owners_promote_v1():
+            val _ended_no_mangle = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
+            return Err("no-mangle leaf owner promotion failed for {module.name}")
         scope_decisions = scope_decisions | 32
         mir_section_profile_mark("s4_promote_fn_registries", module.name)
         if not reverse_reference_module_seal_v1(reverse_token):
@@ -3137,6 +3168,7 @@ impl MirLowering:
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 9))
             return Err("reverse-reference publication failed for {module.name}")
         scope_decisions = scope_decisions | 256
+        self.provider_session_needs_promotion = false
         mir_section_profile_mark("s5_scope_end", module.name)
         # Success path only, after the scope has ended: the MirModule already
         # holds the relocated ids, and the rebuilt maps must be persistent.
@@ -3155,7 +3187,7 @@ impl MirLowering:
         # never certifies a semantic RuntimeValue facade.
         val runtime_abi: i64 = declaration.extern_runtime_value_abi
         if runtime_abi != 0:
-            var admitted = declaration.is_extern and not declaration.is_method and not declaration.is_static and not declaration.is_async and not declaration.has_export_attr and declaration.type_params.len() == 0 and not declaration.is_generic_template and declaration.symbol.id >= 0
+            var admitted = declaration.is_extern and not declaration.is_method and not declaration.is_static and not declaration.is_async and not cold_has_export_attr_v1(declaration.cold) and declaration.type_params.len() == 0 and not declaration.is_generic_template and declaration.symbol.id >= 0
             if runtime_abi == 1:
                 admitted = admitted and declaration.name == "rt_dict_contains" and declaration.params.len() == 2 and declaration.return_type.kind == HirTypeKind.Bool
                 if admitted: admitted = declaration.params[0].type_.kind == HirTypeKind.Int(64, true)
@@ -3291,7 +3323,14 @@ impl MirLowering:
         # Provider SymbolIds are module-local: rebuild and relocate trait
         # metadata whenever the active consumer symbol table changes.
         self.native_trait_layouts = []
+        self.native_trait_layout_indices = {}
         self.native_trait_implementations = []
+        self.native_trait_impl_pair_indices = {}
+        self.native_trait_impl_concrete_indices = {}
+        self.native_trait_impl_indexed_len = 0
+        self.native_trait_cast_id_built_len = 0
+        self.native_trait_cast_id_first = {}
+        self.native_trait_cast_id_second = {}
         var retained_thunks: [MirFunction] = []
         # Cycle-169 (candidate-seednew 2026-10-19): the bare for-in read of the
         # defaulted `archive_trait_thunks` parameter drew erased on the first
@@ -3386,7 +3425,7 @@ impl MirLowering:
             # Cycle-101: same defective callee draw as the prescan site above.
             self.register_provider_callable_link_fields_v1(module.name, module.symbols,
                 func.symbol, func.name, func.is_extern, func.is_method,
-                func.is_static, func.has_export_attr, func.func_attr, is_entry_module)
+                func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module)
             val provider_call_name = mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
             function_names.push(provider_call_name)
             if func.is_method and not func.is_static:
@@ -3462,6 +3501,7 @@ impl MirLowering:
         self.struct_method_return_is_array = {}
         self.struct_method_return_is_optional = {}
         self.trait_impl_owners = {}
+        self.trait_impl_owner_seen = {}
         self.trait_impl_methods = {}
         # Provider arrays belong to the driver and are borrowed for this pass;
         # retain only relocated field/default metadata in the MIR owner roots.
@@ -3793,6 +3833,8 @@ impl MirLowering:
             # before any body is lowered -- same order as the non-bootstrap
             # path. Bug mir_bootstrap_dict_global_no_binding_2026-10-25.
             self.lower_runtime_module_initializers(module, bs_const_vals, 0)
+            self.rsf_ensure_bootstrap_composites_v1(module)
+            self.compute_fresh_struct_returns_v1(module)
             val bootstrap_function_values: [HirFunction] = module.functions.values()
             val bootstrap_function_indices = hir_function_symbol_order(bootstrap_function_values)
             val bootstrap_function_count = bootstrap_function_indices.len()
@@ -3830,14 +3872,17 @@ impl MirLowering:
                 # function. Every `T`-typed slot lowers to the tagged runtime
                 # word (`lower_type` TypeParam arm); callers box into it and
                 # typed consumers decode out of it, the same contract `Any`
-                # already has. No specialization, no substitution.
+                # already has. Exception (owner decision 2026-12-05): a plain call of a
+                # free generic fn with a VALUE-STRUCT `T` calls a `name$__spec_N` clone
+                # keyed (fn, struct) (generic_struct_spec_v1.spl, drained after the
+                # module function loop in lower_module_emit_all_v1; this flat bootstrap branch never
+                # arms it); every other `T` keeps the one erased body.
                 if not self.hir_function_is_extern(fn_):
                     if bootstrap_trace:
                         print "[mir-lower] function:start {fn_.name}"
                     var mir_fn = self.lower_function(fn_)
-                    if fn_.has_vhdl_metadata:
-                        mir_fn.has_vhdl_metadata = true
-                        mir_fn.vhdl_metadata = fn_.vhdl_metadata
+                    if cold_has_vhdl_metadata_v1(fn_.cold):
+                        mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))
                     bootstrap_mir_functions_add(mir_fn.name, mir_fn, 0)
                     var bldr = self.builder
                     var bldr_module = bldr.module
@@ -3865,6 +3910,8 @@ impl MirLowering:
         self.field_map = {}
         self.bitfield_map = {}
         self.extern_fn_symbols = {}
+        if self.extern_fn_symbols_alt >= 0:
+            site_alt_i64_bool_clear_v1(self.extern_fn_symbols_alt)
         self.array_global_mutation_warned = {}
         # Build field map from struct and class definitions
         # (use while loops - for-in broken in compiled native code)
@@ -4284,7 +4331,10 @@ impl MirLowering:
                     # declaration, so a caller lowered earlier saw the extern's
                     # `-> i64` result as a declared scalar: `ext() == nil` folded
                     # to false and `take(ext())` boxed a nil word as Some.
-                    self.extern_fn_symbols[prescan_fn.symbol.id] = true
+                    if self.extern_fn_symbols_alt < 0:
+                        self.extern_fn_symbols[prescan_fn.symbol.id] = true
+                    else:
+                        site_alt_i64_bool_set_v1(self.extern_fn_symbols_alt, prescan_fn.symbol.id, true)
                 if prescan_trace:
                     eprint("[mir-prescan-function] done module={module.name} index={psi} name={prescan_fn.name}")
             psi = psi + 1
@@ -4300,6 +4350,7 @@ impl MirLowering:
         if self.verification_capture_enabled:
             self.verification_prepare_calls_v1(module)
             if self.verification_capture_error != "": return self.builder.module
+        self.compute_fresh_struct_returns_v1(module)
         self.lower_module_emit_all_v1(module, archive_function_symbols, bootstrap_trace, trace_enabled)
 
         if bootstrap_trace:
@@ -4335,6 +4386,7 @@ impl MirLowering:
         # fn_values' (cycle-104); only the owner-field form promotes. The
         # assignment is the per-module reset (sequential lowering, one module
         # at a time; the next module's assignment replaces these entries).
+        self.generic_spec_begin_v1(archive_function_symbols)
         self.lower_emit_fn_values = module.functions.values()
         # Cycle-103: per-iteration body moved to lower_module_emit_fn_v1
         # (param-feed split, cycle-102 pattern). The loop-head named
@@ -4357,6 +4409,7 @@ impl MirLowering:
                 self.lower_module_emit_fn_v1(module, emit_fn,
                         archive_function_symbols, bootstrap_trace, trace_enabled, fni)
             fni = fni + 1
+        self.generic_spec_drain_v1()
 
     # Cycle-103: per-function emission step for lower_module_emit_all_v1.
     # fn_ is the by-value param (callee-prologue copy, the proven
@@ -4375,7 +4428,10 @@ impl MirLowering:
             # Record the extern's symbol so call-result locals can be
             # excluded from nil-free scalar reasoning (see
             # extern_fn_symbols in mir_lowering_types.spl).
-            self.extern_fn_symbols[fn_.symbol.id] = true
+            if self.extern_fn_symbols_alt < 0:
+                self.extern_fn_symbols[fn_.symbol.id] = true
+            else:
+                site_alt_i64_bool_set_v1(self.extern_fn_symbols_alt, fn_.symbol.id, true)
             return
             # skip extern functions
         else:
@@ -4392,19 +4448,18 @@ impl MirLowering:
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
                 eprint("[enum-reg] fn-start module={module.name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
             var mir_fn = self.lower_function(fn_)
-            if fn_.has_vhdl_metadata:
-                mir_fn.has_vhdl_metadata = true
-                mir_fn.vhdl_metadata = fn_.vhdl_metadata
+            if cold_has_vhdl_metadata_v1(fn_.cold):
+                mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))
                 if trace_enabled:
-                    print "[mir-vhdl-store] before name={fn_.name} hardware={mir_fn.has_vhdl_metadata}"
+                    print "[mir-vhdl-store] before name={fn_.name} hardware={cold_has_vhdl_metadata_v1(mir_fn.cold)}"
             # Copy-modify-reassign: nested field mutations don't propagate in the
             # bootstrap interpreter, so update builder.module.functions explicitly.
             var bldr = self.builder
             var bldr_module = bldr.module
             var functions = bldr_module.functions
             functions[mir_fn.symbol] = mir_fn
-            if fn_.has_vhdl_metadata and trace_enabled:
-                print "[mir-vhdl-store] after name={fn_.name} hardware={functions[mir_fn.symbol].has_vhdl_metadata}"
+            if cold_has_vhdl_metadata_v1(fn_.cold) and trace_enabled:
+                print "[mir-vhdl-store] after name={fn_.name} hardware={cold_has_vhdl_metadata_v1(functions[mir_fn.symbol].cold)}"
             bldr_module.functions = functions
             bldr.module = bldr_module
             self.builder = bldr

@@ -420,10 +420,7 @@ fn text_receiver_join_is_not_typed_as_unrelated_user_join_method() {
 #[test]
 fn text_rfind_uses_string_method_lowering() {
     let module = parse_and_lower(
-        r#"struct text:
-    data: i64
-
-impl text:
+        r#"impl text:
     fn replace(old: text, new: text) -> text:
         return self
 
@@ -445,10 +442,7 @@ fn parent(path: text) -> i64:
 #[test]
 fn uppercase_string_is_empty_uses_string_method_lowering() {
     let module = parse_and_lower(
-        r#"struct String:
-    data: i64
-
-impl String:
+        r#"impl String:
     fn trim() -> String:
         return self
 
@@ -465,6 +459,46 @@ fn empty(value: String) -> bool:
     assert!(
         matches!(&expr.kind, HirExprKind::MethodCall { dispatch: DispatchMode::Static, method, .. } if method == "is_empty")
     );
+}
+
+#[test]
+fn builtin_type_name_shadowing_declarations_are_rejected() {
+    let cases = [
+        ("struct text:\n    data: i64\n", "struct", "text"),
+        ("struct String:\n    data: i64\n", "struct", "String"),
+        ("class i64:\n    v: i64\n", "class", "i64"),
+        ("enum Option:\n    Some(i64)\n    None\n", "enum", "Option"),
+        ("enum Result:\n    Ok(i64)\n    Err(text)\n", "enum", "Result"),
+        ("trait Float:\n    fn zero() -> f64\n", "trait", "Float"),
+        ("type Bool = bool\n", "type", "Bool"),
+    ];
+    for (src, kind, name) in cases {
+        let err = parse_and_lower(src).expect_err(&format!("expected error for `{kind} {name}`"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(kind) && msg.contains(name) && msg.contains("built-in type name"),
+            "unexpected diagnostic for `{kind} {name}`: {msg}"
+        );
+    }
+}
+
+#[test]
+fn canonical_stdlib_builtin_type_definitions_are_exempt() {
+    use simple_parser::Parser;
+    let cases = [
+        ("src/compiler_rust/lib/std/src/core/option.spl", "enum Option<T>:\n    Some(T)\n    None\n"),
+        ("src/compiler_rust/lib/std/src/core/result.spl", "enum Result<T, E>:\n    Ok(T)\n    Err(E)\n"),
+        ("src/compiler_rust/lib/std/src/core/string_core.spl", "struct text:\n    len: i64\n"),
+    ];
+    for (path, src) in cases {
+        let mut parser = Parser::new(src);
+        let ast = parser.parse().expect("parse failed");
+        let lowerer = Lowerer::with_module_resolver(
+            crate::module_resolver::ModuleResolver::single_file(std::path::Path::new(path)),
+            std::path::PathBuf::from(path),
+        );
+        lowerer.lower_module(&ast).expect(&format!("expected canonical exemption for {path}"));
+    }
 }
 
 #[test]
@@ -664,6 +698,82 @@ fn test_lower_empty_array() {
 
     let func = &module.functions[0];
     assert_eq!(func.locals.len(), 1);
+}
+
+#[test]
+fn test_empty_array_nested_target_type_propagation() {
+    let assert_u64_empty_array = |module: &HirModule, expr: &HirExpr, label: &str| {
+        assert!(
+            matches!(&expr.kind, HirExprKind::Array(items) if items.is_empty()),
+            "{label}: expected empty array expr, got {:?}",
+            expr.kind
+        );
+        assert_eq!(
+            module.types.get(expr.ty),
+            Some(&HirType::Array {
+                element: TypeId::U64,
+                size: Some(0),
+            }),
+            "{label}: inner `[]` must receive `[u64; 0]`, got {:?}",
+            module.types.get(expr.ty)
+        );
+    };
+
+    let cases = [
+        (
+            "nested_single",
+            "fn test() -> i64:\n    var rows: [[u64]] = [[]]\n    return 0\n",
+            vec![0usize],
+        ),
+        (
+            "nested_after_nonempty",
+            "fn test() -> i64:\n    var rows: [[u64]] = [[1u64], []]\n    return 0\n",
+            vec![1usize],
+        ),
+        (
+            "nested_after_call",
+            "fn make_row() -> [u64]:\n    return []\n\nfn test() -> i64:\n    var rows: [[u64]] = [make_row(), []]\n    return 0\n",
+            vec![1usize],
+        ),
+        (
+            "nested_repeat",
+            "fn test() -> i64:\n    var rows: [[u64]] = [[]; 2]\n    return 0\n",
+            vec![0usize, 1usize],
+        ),
+    ];
+
+    for (name, src, empty_indices) in cases {
+        let module = parse_and_lower(src).expect(name);
+        let func = module.functions.iter().find(|f| f.name == "test").expect(name);
+        let init = func
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                HirStmt::Let { value: Some(expr), .. } => Some(expr),
+                _ => None,
+            })
+            .expect(name);
+
+        let HirExprKind::Array(elements) = &init.kind else {
+            panic!("{name}: expected outer array expr, got {:?}", init.kind);
+        };
+        for idx in empty_indices {
+            assert_u64_empty_array(&module, &elements[idx], &format!("{name}[{idx}]"));
+        }
+
+        let Some(HirType::Array { element: outer_elem, .. }) = module.types.get(init.ty) else {
+            panic!("{name}: expected outer array type, got {:?}", module.types.get(init.ty));
+        };
+        assert_eq!(
+            module.types.get(*outer_elem).and_then(|ty| match ty {
+                HirType::Array { element, .. } => Some(*element),
+                _ => None,
+            }),
+            Some(TypeId::U64),
+            "{name}: outer array element must be `[u64]` (not nested `[[u64]]` or `VOID`), got {:?}",
+            module.types.get(*outer_elem)
+        );
+    }
 }
 
 #[test]
@@ -2349,4 +2459,38 @@ fn record_unit_spl_unit_002_ambiguous_signature_is_unchecked() {
     assert_eq!(lowerer.fn_sig_type_names["g"].1.as_deref(), Some("A"));
     lowerer.register_unit_sig("g".to_string(), &b);
     assert_eq!(lowerer.fn_sig_type_names["g"], (Vec::new(), None));
+}
+
+// method_call_on_result_returns_garbage_sentinel_2026-09-06: a method that is
+// not a member of `Result` and is declared nowhere must be a strict lowering
+// error naming the unwrap/match remedy, not `<value:0xffffffffffffffff>`.
+#[test]
+fn unknown_method_on_result_is_rejected() {
+    let mk = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\n";
+
+    let err = parse_and_lower(&format!("{mk}fn bad() -> i64:\n    val r = mk(true)\n    return r.len()\n"))
+        .expect_err("`.len()` on a Result must not lower");
+    let msg = format!("{err}");
+    assert!(msg.contains("SIMPLE_JIT_STRICT:"), "must not be demotable to the interpreter: {msg}");
+    assert!(msg.contains("no method `len`") && msg.contains("unwrap or match"), "{msg}");
+
+    // Real Result members and the unwrap-then-call form stay admitted.
+    for body in [
+        "return mk(true).unwrap()",
+        "return mk(true).unwrap_or(0)",
+        "if mk(true).is_ok():\n        return 1\n    return 0",
+        "if mk(true).is_err():\n        return 1\n    return 0",
+        "return mk(true).map(\\x: x + 1).unwrap_or(0)",
+    ] {
+        parse_and_lower(&format!("{mk}fn ok() -> i64:\n    {body}\n"))
+            .unwrap_or_else(|e| panic!("`{body}` must lower: {e}"));
+    }
+}
+
+// A free function taking a Result as its first parameter is reachable through
+// UFCS (`r.describe()`); the unknown-method check must admit its bare name.
+#[test]
+fn ufcs_free_function_on_result_is_not_rejected() {
+    let src = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\nfn describe(r: Result<i64, text>) -> text:\n    \"result\"\n\nfn use_it() -> text:\n    val r = mk(true)\n    return r.describe()\n";
+    parse_and_lower(src).unwrap_or_else(|e| panic!("UFCS free function on a Result must lower: {e}"));
 }

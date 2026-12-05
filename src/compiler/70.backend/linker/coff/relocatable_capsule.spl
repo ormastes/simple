@@ -1,0 +1,350 @@
+# Provisional classic AMD64 COFF relocatable writer. No PE image or process IO.
+# Deliberately not connected to capsule dispatch until native acceptance passes.
+use compiler.backend.linker.coff.coff_object.{CoffObject, coff_parse_object, coff_is_bigobj, coff_symbol_at_table_index}
+use compiler.backend.linker.coff.relocatable_capsule_selection.{coff_capsule_select_sections_v1}
+use compiler.backend.linker.coff.relocatable_capsule_metadata.{coff_capsule_addrsig_v1, coff_capsule_excluded_symbols_v1}
+
+struct CoffCapsuleObjectV1:
+    origin: text
+    bytes: [u8]
+
+fn _cc_read(bytes: [u8], at: i64, width: i64) -> i64:
+    var result: i64 = 0
+    for i in 0..width:
+        result = result | ((bytes[at + i] as i64) << (8 * i))
+    result
+
+fn _cc_write(bytes: [u8], at: i64, value: i64, width: i64) -> [u8]:
+    var result = bytes
+    for i in 0..width:
+        result[at + i] = ((value >> (8 * i)) & 255) as u8
+    result
+
+fn _cc_append(bytes: [u8], more: [u8]) -> [u8]:
+    var result = bytes
+    for byte in more: result = result.push(byte)
+    result
+
+fn _cc_copy(bytes: [u8]) -> [u8]:
+    var result: [u8] = []
+    for byte in bytes: result = result.push(byte)
+    result
+
+fn _cc_zeros(count: i64) -> [u8]:
+    var result: [u8] = []
+    for i in 0..count: result = result.push(0)
+    result
+
+fn _cc_public(names: [text], name: text) -> bool:
+    for item in names:
+        if item == name: return true
+    false
+
+fn _cc_defined_name(name: text, definitions: {text: i64}, weak_targets: {text: text}) -> text:
+    if definitions.has(name): return name
+    if weak_targets.has(name) and definitions.has(weak_targets[name]): return weak_targets[name]
+    name
+
+# Every symbol-table slot, including auxiliary slots, has a stable mapping.
+# Relocations and index-bearing auxiliaries must additionally target primaries.
+fn _cc_primary(object: CoffObject, slot: i64) -> bool:
+    coff_symbol_at_table_index(object, slot).is_ok()
+
+fn _cc_index(object: CoffObject, index: i64, slots: [i64]) -> Result<i64, text>:
+    if index == 0: return Ok(0)
+    if not _cc_primary(object, index): return Err("capsule auxiliary index targets a non-primary symbol")
+    if slots[index] < 0: return Err("capsule auxiliary references a discarded symbol")
+    Ok(slots[index])
+
+fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text]) -> Result<[u8], text>:
+    """Emit an AMD64 relocatable object; unsupported semantics fail closed.
+
+    Inputs are read-only logical byte values. Output is a new byte array.
+    Archive closure must already be complete. Weak library-search policy is
+    preserved when unresolved; present strong definitions override weak names.
+    """
+    if objects.len() == 0: return Err("capsule requires at least one object")
+    var parsed: [CoffObject] = []
+    var symbol_bases: [i64] = []
+    var string_bases: [i64] = []
+    var strings: [u8] = _cc_zeros(4)
+    var excluded_names: [text] = []
+    var input_definitions: {text: bool} = {}
+    var section_count: i64 = 0
+    var symbol_count: i64 = 0
+    for input in objects:
+        if coff_is_bigobj(input.bytes): return Err("{input.origin}: capsule bigobj is unsupported")
+        val checked = coff_parse_object(input.bytes)
+        if checked.is_err(): return Err("{input.origin}: {checked.unwrap_err()}")
+        val object = checked.unwrap()
+        if object.machine != 0x8664: return Err("{input.origin}: capsule requires AMD64")
+        if object.symbol_table_count == 0: return Err("{input.origin}: capsule requires a symbol table")
+        symbol_bases = symbol_bases.push(symbol_count)
+        string_bases = string_bases.push(strings.len() - 4)
+        section_count = section_count + object.sections.len()
+        symbol_count = symbol_count + object.symbol_table_count
+        if symbol_count > 0xffffffff:
+            return Err("capsule exceeds classic COFF index limits")
+        val string_at = object.symbol_table_offset + object.symbol_table_count * 18
+        val string_size = _cc_read(input.bytes, string_at, 4)
+        strings = _cc_append(strings, input.bytes[string_at + 4:string_at + string_size])
+        if strings.len() > 0xffffffff: return Err("capsule string table exceeds classic COFF limits")
+        for section in object.sections:
+            if ((section.characteristics >> 20) & 15) == 15:
+                return Err("{input.origin}: capsule reserved section alignment")
+            val known_metadata = section.name == ".llvmbc" or section.name == ".llvmcmd" or section.name == ".llvm_addrsig" or section.name == ".drectve"
+            if (section.name.starts_with(".llvm") and not known_metadata) or section.name == ".sxdata" or section.name.starts_with(".gfids$") or section.name.starts_with(".giats$") or section.name.starts_with(".gljmp$") or section.name.starts_with(".gehcont$"):
+                return Err("{input.origin}: capsule index-bearing metadata section '{section.name}' is unsupported")
+            if known_metadata:
+                val embedded = section.name == ".llvmbc" or section.name == ".llvmcmd"
+                # Clang -fembed-bitcode emits DISCARDABLE, non-allocated LLVM
+                # sidecars (0x02100000); Rust also uses LNK_REMOVE sidecars.
+                val discardable_embedded = embedded and (section.characteristics & 0x02000000) != 0 and (section.characteristics & 0xe00000e0) == 0
+                if ((section.characteristics & 0x800) == 0 and not discardable_embedded) or (section.characteristics & 0x1000) != 0 or section.relocations.len() != 0:
+                    return Err("{input.origin}: capsule metadata must be non-COMDAT removed/non-allocated sidecar without relocations")
+                if section.name == ".drectve":
+                    if (section.characteristics & 0x200) == 0: return Err("{input.origin}: capsule directives require LNK_INFO")
+                    val excludes = coff_capsule_excluded_symbols_v1(section.data)
+                    if excludes.is_err(): return Err("{input.origin}: {excludes.unwrap_err()}")
+                    for name in excludes.unwrap(): excluded_names = excluded_names.push(name)
+            if (section.characteristics & 0x1000000) != 0:
+                return Err("{input.origin}: capsule relocation overflow is unsupported")
+            if (section.characteristics & 0xa00) != 0 and not known_metadata:
+                return Err("{input.origin}: capsule linker directives/removal sections require explicit handling")
+        for symbol in object.symbols:
+            if symbol.section_number > 0:
+                if symbol.section_number > object.sections.len(): return Err("{input.origin}: invalid capsule symbol section")
+                val owner = object.sections[symbol.section_number - 1].name
+                if symbol.storage_class == 2 and (owner == ".llvmbc" or owner == ".llvmcmd" or owner == ".drectve" or owner == ".llvm_addrsig"):
+                    return Err("{input.origin}: capsule metadata contains an external definition")
+                if symbol.storage_class == 2 or symbol.storage_class == 3: input_definitions[symbol.name] = true
+            if symbol.storage_class != 2 and symbol.storage_class != 3 and symbol.storage_class != 103 and symbol.storage_class != 105:
+                return Err("{input.origin}: capsule unsupported symbol storage class")
+            if symbol.storage_class == 103 and (symbol.value != 0 or symbol.section_number != -2):
+                return Err("{input.origin}: capsule unsupported file-symbol index/value")
+            if symbol.storage_class == 2 and symbol.section_number == -2:
+                return Err("{input.origin}: capsule external debug symbol is unsupported")
+            if symbol.section_number == 0 and symbol.value != 0:
+                return Err("{input.origin}: capsule common symbol allocation is unsupported")
+            if symbol.section_number > object.sections.len() or symbol.section_number < -2:
+                return Err("{input.origin}: invalid capsule symbol section")
+            if symbol.auxiliary_count > 0:
+                var section_aux = false
+                if symbol.storage_class == 3 and symbol.section_number > 0 and symbol.symbol_type == 0 and symbol.value == 0:
+                    section_aux = symbol.name == object.sections[symbol.section_number - 1].name
+                val function_aux = symbol.storage_class == 2 and symbol.section_number > 0 and symbol.symbol_type == 32
+                val file_aux = symbol.storage_class == 103 and symbol.section_number == -2
+                val weak_aux = symbol.storage_class == 105
+                if weak_aux:
+                    if symbol.weak_characteristics < 1 or symbol.weak_characteristics > 3:
+                        return Err("{input.origin}: capsule unsupported weak search policy")
+                    val fallback = coff_symbol_at_table_index(object, symbol.weak_default_index)
+                    if fallback.is_err(): return Err("{input.origin}: capsule weak fallback is not a primary")
+                    if fallback.unwrap().storage_class == 105 or fallback.unwrap().name == symbol.name:
+                        return Err("{input.origin}: capsule cyclic/chained weak fallback is unsupported")
+                    if fallback.unwrap().storage_class != 2 and fallback.unwrap().storage_class != 3:
+                        return Err("{input.origin}: capsule unsupported weak fallback storage class")
+                if not file_aux and (symbol.auxiliary_count != 1 or (not section_aux and not function_aux and not weak_aux)):
+                    return Err("{input.origin}: capsule unknown auxiliary layout")
+                if section_aux:
+                    val aux = object.symbol_table_offset + (symbol.table_index + 1) * 18
+                    if _cc_read(input.bytes, aux + 15, 1) != 0 or _cc_read(input.bytes, aux + 16, 2) != 0:
+                        return Err("{input.origin}: nonzero reserved section auxiliary bytes")
+                    val owner_section = object.sections[symbol.section_number - 1]
+                    val number = _cc_read(input.bytes, aux + 12, 2)
+                    if owner_section.comdat_selection != 5 and number != 0 and number != symbol.section_number:
+                        return Err("{input.origin}: unsupported section auxiliary Number index")
+                    if (owner_section.characteristics & 0x1000) == 0 and _cc_read(input.bytes, aux + 14, 1) != 0:
+                        return Err("{input.origin}: unexpected COMDAT selection on ordinary section")
+        parsed = parsed.push(object)
+
+    for name in excluded_names:
+        if _cc_public(public_symbols, name): return Err("capsule EXCLUDE-SYMBOLS conflicts with public manifest '{name}'")
+        if not input_definitions.has(name): return Err("capsule excluded symbol '{name}' has no input definition")
+
+    val selection_result = coff_capsule_select_sections_v1(parsed)
+    if selection_result.is_err(): return Err(selection_result.unwrap_err())
+    var accepted = selection_result.unwrap()
+    # Native COFF is authoritative. These explicitly linker-removed sidecars
+    # must not retain alternate LLVM IR definitions after native privatization.
+    # EXCLUDE-SYMBOLS is discharged only for proven input-private definitions.
+    for oi in 0..parsed.len():
+        for si in 0..parsed[oi].sections.len():
+            val name = parsed[oi].sections[si].name
+            if name == ".llvmbc" or name == ".llvmcmd" or name == ".drectve": accepted[oi][si] = false
+    var section_numbers: [[i64]] = []
+    section_count = 0
+    for oi in 0..parsed.len():
+        var numbers: [i64] = []
+        for si in 0..parsed[oi].sections.len():
+            if accepted[oi][si]:
+                section_count = section_count + 1
+                numbers = numbers.push(section_count)
+            else:
+                numbers = numbers.push(-1)
+        section_numbers = section_numbers.push(numbers)
+    if section_count > 32767: return Err("capsule selected sections exceed classic COFF index limits")
+
+    # Resolve all external definitions before privacy changes. Duplicate strong
+    # definitions fail; duplicate local names are intentionally independent.
+    var definition_names: [text] = []
+    var definition_index: {text: i64} = {}
+    var definition_slots: [i64] = []
+    for oi in 0..parsed.len():
+        for symbol in parsed[oi].symbols:
+            if symbol.storage_class == 2 and symbol.section_number != 0:
+                if symbol.section_number > 0 and not accepted[oi][symbol.section_number - 1]: continue
+                if definition_index.has(symbol.name): return Err("capsule duplicate strong definition '{symbol.name}'")
+                definition_index[symbol.name] = definition_names.len()
+                definition_names = definition_names.push(symbol.name)
+                definition_slots = definition_slots.push(symbol_bases[oi] + symbol.table_index)
+    var weak_targets: {text: text} = {}
+    for object in parsed:
+        for symbol in object.symbols:
+            if symbol.storage_class != 105: continue
+            val fallback = coff_symbol_at_table_index(object, symbol.weak_default_index).unwrap().name
+            if weak_targets.has(symbol.name) and weak_targets[symbol.name] != fallback:
+                return Err("capsule conflicting weak fallback for '{symbol.name}'")
+            weak_targets[symbol.name] = fallback
+    for name in public_symbols:
+        if not definition_index.has(name): return Err("capsule public symbol '{name}' has no definition")
+
+    # Keep raw auxiliary groups intact, but omit symbols belonging to discarded
+    # contributions and resolved external declarations. All original slots get
+    # an explicit output index or -1; dropped external leaders map to winners.
+    var keep_symbols: [[bool]] = []
+    var mappings: [[i64]] = []
+    symbol_count = 0
+    for oi in 0..parsed.len():
+        val object = parsed[oi]
+        var slots: [i64] = []
+        for slot in 0..object.symbol_table_count: slots = slots.push(-1)
+        var keeps: [bool] = []
+        for symbol in object.symbols:
+            var keep = true
+            if symbol.section_number > 0 and not accepted[oi][symbol.section_number - 1]: keep = false
+            if symbol.storage_class == 2 and symbol.section_number == 0 and definition_index.has(_cc_defined_name(symbol.name, definition_index, weak_targets)): keep = false
+            if symbol.storage_class == 105:
+                val fallback = coff_symbol_at_table_index(object, symbol.weak_default_index).unwrap()
+                if definition_index.has(symbol.name) or definition_index.has(fallback.name): keep = false
+            keeps = keeps.push(keep)
+            if keep:
+                for ai in 0..1 + symbol.auxiliary_count:
+                    slots[symbol.table_index + ai] = symbol_count
+                    symbol_count = symbol_count + 1
+        mappings = mappings.push(slots)
+        keep_symbols = keep_symbols.push(keeps)
+    # Definition table originally stored stable input slots. Translate those
+    # using the owning object, then use it to resolve every removed external.
+    for di in 0..definition_slots.len():
+        val original = definition_slots[di]
+        for oi in 0..parsed.len():
+            if original >= symbol_bases[oi] and original < symbol_bases[oi] + parsed[oi].symbol_table_count:
+                definition_slots[di] = mappings[oi][original - symbol_bases[oi]]
+    for oi in 0..parsed.len():
+        for symbol in parsed[oi].symbols:
+            if mappings[oi][symbol.table_index] >= 0: continue
+            if symbol.storage_class == 2 or symbol.storage_class == 105:
+                var name = symbol.name
+                if symbol.storage_class == 105 and not definition_index.has(name):
+                    name = coff_symbol_at_table_index(parsed[oi], symbol.weak_default_index).unwrap().name
+                else:
+                    name = _cc_defined_name(name, definition_index, weak_targets)
+                if definition_index.has(name): mappings[oi][symbol.table_index] = definition_slots[definition_index[name]]
+
+    var out = _cc_zeros(20 + section_count * 40)
+    out = _cc_write(out, 0, 0x8664, 2)
+    out = _cc_write(out, 2, section_count, 2)
+    var payload_sizes: [[i64]] = []
+    for oi in 0..parsed.len():
+        val object = parsed[oi]
+        val slots = mappings[oi]
+        var sizes: [i64] = []
+        for section in object.sections: sizes = sizes.push(section.raw_size)
+        for si in 0..object.sections.len():
+            if not accepted[oi][si]: continue
+            val section = object.sections[si]
+            val source_header = 20 + si * 40
+            var header: [u8] = _cc_copy(objects[oi].bytes[source_header:source_header + 40])
+            header = _cc_write(header, 36, section.characteristics & ~0x1000, 4)
+            var payload = section.data
+            if section.name == ".llvm_addrsig":
+                val rewritten = coff_capsule_addrsig_v1(payload, object, slots)
+                if rewritten.is_err(): return Err(rewritten.unwrap_err())
+                payload = rewritten.unwrap()
+                sizes[si] = payload.len()
+                header = _cc_write(header, 16, payload.len(), 4)
+            # Long section names use decimal offsets into the new string table.
+            if header[0] == 47:
+                # Decode the original decimal header, not the resolved name.
+                var offset: i64 = 0
+                for ni in 1..8:
+                    val ch = header[ni] as i64
+                    if ch == 0: break
+                    if ch < 48 or ch > 57: return Err("capsule invalid long section offset")
+                    offset = offset * 10 + ch - 48
+                val encoded = "/{offset + string_bases[oi]}".to_bytes()
+                if encoded.len() > 8: return Err("capsule long section offset exceeds header")
+                for ni in 0..8: header[ni] = 0
+                for ni in 0..encoded.len(): header[ni] = encoded[ni]
+            if _cc_read(header, 28, 4) != 0 or _cc_read(header, 34, 2) != 0:
+                return Err("capsule legacy line-number records are unsupported")
+            header = _cc_write(header, 20, if payload.len() > 0: out.len() else: 0, 4)
+            out = _cc_append(out, payload)
+            header = _cc_write(header, 24, if section.relocations.len() > 0: out.len() else: 0, 4)
+            for relocation in section.relocations:
+                if not _cc_primary(object, relocation.symbol_index): return Err("capsule relocation targets auxiliary slot")
+                if slots[relocation.symbol_index] < 0: return Err("capsule live relocation targets discarded local symbol")
+                if relocation.relocation_type > 12: return Err("capsule unsupported AMD64 relocation")
+                val width = if relocation.relocation_type == 0: 0 else: if relocation.relocation_type == 1: 8 else: if relocation.relocation_type == 10: 2 else: if relocation.relocation_type == 12: 1 else: 4
+                if relocation.virtual_address + width > section.raw_size: return Err("capsule relocation exceeds section")
+                var row = _cc_zeros(10)
+                row = _cc_write(row, 0, relocation.virtual_address, 4)
+                row = _cc_write(row, 4, slots[relocation.symbol_index], 4)
+                row = _cc_write(row, 8, relocation.relocation_type, 2)
+                out = _cc_append(out, row)
+            val target_header = 20 + (section_numbers[oi][si] - 1) * 40
+            for hi in 0..40: out[target_header + hi] = header[hi]
+        payload_sizes = payload_sizes.push(sizes)
+    if out.len() + symbol_count * 18 + strings.len() > 0xffffffff:
+        return Err("capsule output exceeds classic COFF file offsets")
+    out = _cc_write(out, 8, out.len(), 4)
+    out = _cc_write(out, 12, symbol_count, 4)
+    for oi in 0..parsed.len():
+        val object = parsed[oi]
+        for pi in 0..object.symbols.len():
+            val symbol = object.symbols[pi]
+            if not keep_symbols[oi][pi]: continue
+            val start = object.symbol_table_offset + symbol.table_index * 18
+            var rows: [u8] = _cc_copy(objects[oi].bytes[start:start + (1 + symbol.auxiliary_count) * 18])
+            if _cc_read(rows, 0, 4) == 0:
+                rows = _cc_write(rows, 4, _cc_read(rows, 4, 4) + string_bases[oi], 4)
+            var section = symbol.section_number
+            if section > 0: section = section_numbers[oi][section - 1]
+            rows = _cc_write(rows, 12, section, 2)
+            if symbol.storage_class == 2 and section != 0 and not _cc_public(public_symbols, symbol.name): rows[16] = 3
+            if symbol.auxiliary_count == 1 and symbol.storage_class == 105:
+                val target = mappings[oi][symbol.weak_default_index]
+                if target < 0: return Err("capsule weak fallback was discarded")
+                rows = _cc_write(rows, 18, target, 4)
+            if symbol.auxiliary_count == 1 and symbol.storage_class == 3 and symbol.section_number > 0 and symbol.symbol_type == 0:
+                # Selection is complete, so the output contribution is ordinary
+                # STATIC COFF. Its old association index no longer has meaning.
+                val original_number = _cc_read(rows, 30, 2)
+                rows = _cc_write(rows, 30, if original_number != 0: section else: 0, 2)
+                rows[32] = 0
+                rows = _cc_write(rows, 18, payload_sizes[oi][symbol.section_number - 1], 4)
+            if symbol.auxiliary_count == 1 and symbol.storage_class == 2 and symbol.symbol_type == 32:
+                val tag = _cc_index(object, _cc_read(rows, 18, 4), mappings[oi])
+                if tag.is_err(): return Err(tag.unwrap_err())
+                val next = _cc_index(object, _cc_read(rows, 30, 4), mappings[oi])
+                if next.is_err(): return Err(next.unwrap_err())
+                if _cc_read(rows, 26, 4) != 0: return Err("capsule function auxiliary line pointer is unsupported")
+                rows = _cc_write(rows, 18, tag.unwrap(), 4)
+                rows = _cc_write(rows, 30, next.unwrap(), 4)
+            out = _cc_append(out, rows)
+    strings = _cc_write(strings, 0, strings.len(), 4)
+    out = _cc_append(out, strings)
+    Ok(out)
+
+export CoffCapsuleObjectV1, coff_capsule_merge_v1

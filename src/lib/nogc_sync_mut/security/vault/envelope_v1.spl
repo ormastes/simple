@@ -1,0 +1,317 @@
+# Encrypted Vault Envelope & Argon2id Key Wrapping (Phase 1)
+#
+# Provides:
+#   - Argon2KdfPolicyV1 with hard pre-allocation bounds (never silently weakens KDF)
+#   - VaultEnvelopeV1 using ChaCha20-Poly1305 with canonical AAD binding
+#     (format_version || realm || record_id || purpose || revision)
+#   - Monotonic nonce allocator with per-key usage limit
+#   - Anti-rollback revision verification
+#   - Explicit zeroization via `secure_zero_u8_slots`
+
+use std.common.contracts.security.provider_v1.{
+    KeyPurpose,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+use std.common.crypto.argon2.{argon2id_bytes}
+use std.common.crypto.chacha20_poly1305.{chacha20_poly1305_seal, chacha20_poly1305_open}
+use std.common.crypto.secure_memory.{SecureZeroReport, secure_zero_u8_slots}
+use std.common.crypto.types.{crypto_text_to_bytes}
+
+pub val VAULT_FORMAT_VERSION_V1: i64 = 1
+pub val DEFAULT_MAX_NONCE_USES_PER_KEY: i64 = 1048576
+
+pub struct Argon2KdfParamsV1:
+    m_cost_kib: i64
+    t_cost: i64
+    parallelism: i64
+    salt: [u8]
+    output_len: i64
+
+pub struct Argon2KdfPolicyV1:
+    min_m_cost_kib: i64
+    max_m_cost_kib: i64
+    min_t_cost: i64
+    max_t_cost: i64
+    min_parallelism: i64
+    max_parallelism: i64
+    required_salt_len: i64
+    required_output_len: i64
+
+impl Argon2KdfPolicyV1:
+    # RFC 9106 memory-constrained profile floor: m=64 MiB, t=3, p=4, 16-byte salt, 32-byte key.
+    pub static fn rfc9106_floor() -> Argon2KdfPolicyV1:
+        Argon2KdfPolicyV1(
+            min_m_cost_kib: 65536,
+            max_m_cost_kib: 262144,
+            min_t_cost: 3,
+            max_t_cost: 32,
+            min_parallelism: 4,
+            max_parallelism: 16,
+            required_salt_len: 16,
+            required_output_len: 32
+        )
+
+    # Calibrated minimal policy for interpreter unit verification only.
+    pub static fn test_calibrated() -> Argon2KdfPolicyV1:
+        Argon2KdfPolicyV1(
+            min_m_cost_kib: 8,
+            max_m_cost_kib: 262144,
+            min_t_cost: 1,
+            max_t_cost: 32,
+            min_parallelism: 1,
+            max_parallelism: 16,
+            required_salt_len: 16,
+            required_output_len: 32
+        )
+
+    # Validate untrusted KDF parameters BEFORE allocating any KDF memory.
+    # Never silently lowers strength under memory pressure.
+    pub fn validate(params: Argon2KdfParamsV1) -> Result<(), ProviderErrorV1>:
+        if params.salt.len() != self.required_salt_len as u64:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "invalid Argon2id salt length: expected {self.required_salt_len}"
+            ))
+        if params.output_len != self.required_output_len:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "invalid Argon2id output length: expected {self.required_output_len}"
+            ))
+        if params.m_cost_kib < self.min_m_cost_kib:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UnsupportedRequirement,
+                "vault.kdf",
+                "Argon2id m_cost below security floor ({params.m_cost_kib} < {self.min_m_cost_kib}); refusing silent downgrade"
+            ))
+        if params.m_cost_kib > self.max_m_cost_kib:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "Argon2id m_cost exceeds allocation cap ({params.m_cost_kib} > {self.max_m_cost_kib})"
+            ))
+        if params.t_cost < self.min_t_cost or params.t_cost > self.max_t_cost:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "Argon2id t_cost out of bounds ({params.t_cost})"
+            ))
+        if params.parallelism < self.min_parallelism or params.parallelism > self.max_parallelism:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "Argon2id parallelism out of bounds ({params.parallelism})"
+            ))
+        if params.m_cost_kib < 8 * params.parallelism:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.kdf",
+                "Argon2id m_cost must be >= 8 * parallelism"
+            ))
+        Ok(())
+
+pub fn derive_vault_wrapping_key(
+    password: [u8],
+    params: Argon2KdfParamsV1,
+    policy: Argon2KdfPolicyV1
+) -> Result<[u8], ProviderErrorV1>:
+    policy.validate(params)?
+    val derived = argon2id_bytes(
+        password,
+        params.salt,
+        params.t_cost,
+        params.m_cost_kib,
+        params.parallelism,
+        params.output_len
+    )
+    if derived.len() != 32u64:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.kdf",
+            "Argon2id produced invalid key length"
+        ))
+    Ok(derived)
+
+pub struct VaultEnvelopeV1:
+    format_version: i64
+    suite_id: text
+    realm: text
+    record_id: text
+    purpose: KeyPurpose
+    revision: i64
+    nonce: [u8]
+    ciphertext: [u8]
+    tag: [u8]
+
+pub struct VaultNonceAllocatorV1:
+    key_epoch: i64
+    counter: i64
+    max_uses: i64
+
+impl VaultNonceAllocatorV1:
+    pub static fn new(key_epoch: i64, max_uses: i64) -> VaultNonceAllocatorV1:
+        VaultNonceAllocatorV1(
+            key_epoch: key_epoch,
+            counter: 1,
+            max_uses: max_uses
+        )
+
+    pub me next_nonce() -> Result<[u8], ProviderErrorV1>:
+        if self.counter > self.max_uses:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.NonceLimitExceeded,
+                "vault.nonce",
+                "AEAD per-key nonce limit exceeded; key rotation required"
+            ))
+        val seq = self.counter
+        self.counter = self.counter + 1
+        val epoch = self.key_epoch
+        # 12-byte deterministic unique nonce: 4-byte epoch (LE) || 8-byte monotonic counter (LE)
+        var nonce: [u8] = [
+            (epoch & 0xFF).to_u8(),
+            ((epoch >> 8) & 0xFF).to_u8(),
+            ((epoch >> 16) & 0xFF).to_u8(),
+            ((epoch >> 24) & 0xFF).to_u8(),
+            (seq & 0xFF).to_u8(),
+            ((seq >> 8) & 0xFF).to_u8(),
+            ((seq >> 16) & 0xFF).to_u8(),
+            ((seq >> 24) & 0xFF).to_u8(),
+            ((seq >> 32) & 0xFF).to_u8(),
+            ((seq >> 40) & 0xFF).to_u8(),
+            ((seq >> 48) & 0xFF).to_u8(),
+            ((seq >> 56) & 0xFF).to_u8()
+        ]
+        Ok(nonce)
+
+pub fn build_vault_aad(
+    format_version: i64,
+    suite_id: text,
+    realm: text,
+    record_id: text,
+    purpose: KeyPurpose,
+    revision: i64
+) -> [u8]:
+    val header = "v={format_version}|suite={suite_id}|realm={realm}|id={record_id}|purpose={purpose.domain_label()}|rev={revision}"
+    crypto_text_to_bytes(header)
+
+pub fn seal_vault_envelope(
+    master_key: [u8],
+    nonce: [u8],
+    realm: text,
+    record_id: text,
+    purpose: KeyPurpose,
+    revision: i64,
+    plaintext: [u8]
+) -> Result<VaultEnvelopeV1, ProviderErrorV1>:
+    if master_key.len() != 32u64:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "master key must be 32 bytes"
+        ))
+    if nonce.len() != 12u64:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "nonce must be 12 bytes"
+        ))
+    if revision < 1 or realm == "" or record_id == "":
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "invalid envelope metadata"
+        ))
+    val suite_id = "chacha20-poly1305-v1"
+    val aad = build_vault_aad(VAULT_FORMAT_VERSION_V1, suite_id, realm, record_id, purpose, revision)
+    val sealed = chacha20_poly1305_seal(master_key, nonce, aad, plaintext)
+    val ct = sealed.0
+    val tag = sealed.1
+    Ok(VaultEnvelopeV1(
+        format_version: VAULT_FORMAT_VERSION_V1,
+        suite_id: suite_id,
+        realm: realm,
+        record_id: record_id,
+        purpose: purpose,
+        revision: revision,
+        nonce: nonce,
+        ciphertext: ct,
+        tag: tag
+    ))
+
+pub fn open_vault_envelope(
+    master_key: [u8],
+    envelope: VaultEnvelopeV1,
+    expected_realm: text,
+    expected_record_id: text,
+    expected_purpose: KeyPurpose,
+    min_trusted_revision: i64
+) -> Result<[u8], ProviderErrorV1>:
+    if envelope.format_version != VAULT_FORMAT_VERSION_V1 or envelope.suite_id != "chacha20-poly1305-v1":
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "unsupported vault envelope version or suite"
+        ))
+    if envelope.realm != expected_realm or envelope.record_id != expected_record_id:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "envelope identity mismatch"
+        ))
+    if envelope.purpose.domain_label() != expected_purpose.domain_label():
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "envelope purpose mismatch"
+        ))
+    if envelope.revision < min_trusted_revision:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.RollbackDetected,
+            "vault.aead",
+            "vault rollback detected: revision {envelope.revision} < trusted {min_trusted_revision}"
+        ))
+    if master_key.len() != 32u64:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.InvalidEnvelope,
+            "vault.aead",
+            "master key must be 32 bytes"
+        ))
+    val aad = build_vault_aad(
+        envelope.format_version,
+        envelope.suite_id,
+        envelope.realm,
+        envelope.record_id,
+        envelope.purpose,
+        envelope.revision
+    )
+    val plain_opt = chacha20_poly1305_open(master_key, envelope.nonce, aad, envelope.ciphertext, envelope.tag)
+    match plain_opt:
+        Some(pt): Ok(pt)
+        None:
+            Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                "vault.aead",
+                "AEAD authentication failed"
+            ))
+
+pub fn wrap_master_key(
+    wrapping_key: [u8],
+    nonce: [u8],
+    realm: text,
+    revision: i64,
+    master_key: [u8]
+) -> Result<VaultEnvelopeV1, ProviderErrorV1>:
+    seal_vault_envelope(wrapping_key, nonce, realm, "__master_key__", KeyPurpose.VaultMasterWrap, revision, master_key)
+
+pub fn unwrap_master_key(
+    wrapping_key: [u8],
+    wrapped: VaultEnvelopeV1,
+    realm: text,
+    min_trusted_revision: i64
+) -> Result<[u8], ProviderErrorV1>:
+    open_vault_envelope(wrapping_key, wrapped, realm, "__master_key__", KeyPurpose.VaultMasterWrap, min_trusted_revision)
+
+pub fn wipe_secret_bytes(mut secret: [u8]) -> SecureZeroReport:
+    secure_zero_u8_slots(secret)
